@@ -1,0 +1,1434 @@
+//! `vitals` TUI: a port of the Python vitals layout (one column on a narrow
+//! terminal, two on a wide one, graphs that grow with the space) plus history
+//! zoom and scrollback from the daemon's rollups, a jobs view, host switching
+//! and a power/cost line. Falls back to sampling locally when no daemon runs.
+const std = @import("std");
+const sys = @import("sys.zig");
+const codec = @import("codec.zig");
+const term = @import("term.zig");
+const proto = @import("proto.zig");
+const series = @import("series.zig");
+const config = @import("config.zig");
+const collect = @import("collect.zig");
+const jobsview = @import("jobsview.zig");
+const c = sys.c;
+const Allocator = std.mem.Allocator;
+const Screen = term.Screen;
+const Style = term.Style;
+
+const HIST = 600;
+const blocks = [_]u21{ ' ', 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x2587, 0x2588 };
+
+// ---------------------------------------------------------------- helpers
+
+pub fn pctColor(p: ?f64) Style {
+    const v = p orelse return Style.dim_;
+    if (v >= 85) return Style.fgc(.red);
+    if (v >= 60) return Style.fgc(.yellow);
+    return Style.fgc(.green);
+}
+
+/// Compact binary size: 7.1G, 512M, 660B.
+pub fn human(buf: []u8, n_in: f64, suffix: []const u8) []const u8 {
+    var n = n_in;
+    const units = [_][]const u8{ "B", "K", "M", "G", "T" };
+    for (units, 0..) |u, i| {
+        if (@abs(n) < 1000 or i == units.len - 1) {
+            if (i == 0) return std.fmt.bufPrint(buf, "{d:.0}B{s}", .{ n, suffix }) catch "?";
+            if (@abs(n) < 100) return std.fmt.bufPrint(buf, "{d:.1}{s}{s}", .{ n, u, suffix }) catch "?";
+            return std.fmt.bufPrint(buf, "{d:.0}{s}{s}", .{ n, u, suffix }) catch "?";
+        }
+        n /= 1024;
+    }
+    return "?";
+}
+
+pub fn wattsStr(buf: []u8, w: f64) []const u8 {
+    if (w < 10) return std.fmt.bufPrint(buf, "{d:.1}W", .{w}) catch "?";
+    return std.fmt.bufPrint(buf, "{d:.0}W", .{w}) catch "?";
+}
+
+fn ulen(s: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(s) catch s.len;
+}
+
+pub const Hist = struct {
+    v: [HIST]f32 = undefined,
+    head: usize = 0,
+    len: usize = 0,
+
+    pub fn push(h: *Hist, x: ?f64) void {
+        h.v[h.head] = if (x) |y| @floatCast(y) else std.math.nan(f32);
+        h.head = (h.head + 1) % HIST;
+        h.len = @min(h.len + 1, HIST);
+    }
+    pub fn clear(h: *Hist) void {
+        h.len = 0;
+        h.head = 0;
+    }
+    /// i-th of the last n values (0 = oldest); null if missing.
+    pub fn at(h: *const Hist, n: usize, i: usize) ?f32 {
+        if (n > h.len) {
+            const pad = n - h.len;
+            if (i < pad) return null;
+            return h.at(h.len, i - pad);
+        }
+        const idx = (h.head + HIST - n + i) % HIST;
+        const x = h.v[idx];
+        return if (std.math.isNan(x)) null else x;
+    }
+    pub fn max(h: *const Hist, n: usize) f32 {
+        var m: f32 = 0;
+        for (0..@min(n, h.len)) |i| if (h.at(@min(n, h.len), i)) |x| {
+            m = @max(m, x);
+        };
+        return m;
+    }
+};
+
+// ---------------------------------------------------------------- data model
+
+const max_gpus = 4;
+
+/// Name -> index for the current series directory.
+const Dir = struct {
+    gpa: Allocator,
+    arena: std.heap.ArenaAllocator,
+    names: [][]const u8 = &.{},
+    scales: []u32 = &.{},
+    vals: []i64 = &.{},
+    map: std.StringHashMapUnmanaged(u32) = .empty,
+
+    fn init(gpa: Allocator) Dir {
+        return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
+    }
+    fn deinit(d: *Dir) void {
+        d.arena.deinit();
+    }
+    fn reset(d: *Dir, n: usize) !void {
+        _ = d.arena.reset(.retain_capacity);
+        const a = d.arena.allocator();
+        d.names = try a.alloc([]const u8, n);
+        d.scales = try a.alloc(u32, n);
+        d.vals = try a.alloc(i64, n);
+        @memset(d.vals, series.MISSING);
+        d.map = .empty;
+        try d.map.ensureTotalCapacity(a, @intCast(n));
+    }
+    fn set(d: *Dir, i: usize, name: []const u8, scale: u32) !void {
+        const a = d.arena.allocator();
+        d.names[i] = try a.dupe(u8, name);
+        d.scales[i] = if (scale == 0) 1 else scale;
+        d.map.putAssumeCapacity(d.names[i], @intCast(i));
+    }
+    fn get(d: *const Dir, name: []const u8) ?f64 {
+        const i = d.map.get(name) orelse return null;
+        const v = d.vals[i];
+        if (v == series.MISSING) return null;
+        return @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(d.scales[i]));
+    }
+};
+
+/// Info text from the daemon or local collector (key=value lines).
+const Info = struct {
+    buf: [8192]u8 = undefined,
+    len: usize = 0,
+
+    fn set(i: *Info, text: []const u8) void {
+        i.len = @min(text.len, i.buf.len);
+        @memcpy(i.buf[0..i.len], text[0..i.len]);
+    }
+    fn get(i: *const Info, key: []const u8) ?[]const u8 {
+        var it = std.mem.splitScalar(u8, i.buf[0..i.len], '\n');
+        while (it.next()) |line| {
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            if (std.mem.eql(u8, line[0..eq], key)) return line[eq + 1 ..];
+        }
+        return null;
+    }
+    fn num(i: *const Info, key: []const u8) ?f64 {
+        return std.fmt.parseFloat(f64, i.get(key) orelse return null) catch null;
+    }
+    fn iter(i: *const Info) std.mem.SplitIterator(u8, .scalar) {
+        return std.mem.splitScalar(u8, i.buf[0..i.len], '\n');
+    }
+};
+
+/// Derived values used by panels and graphs, computed from any name lookup.
+pub const Derived = struct {
+    cpu: ?f64 = null,
+    gpu: [max_gpus]?f64 = @splat(null),
+    watts: ?f64 = null,
+    rx: ?f64 = null, // bytes/s, physical interfaces
+    tx: ?f64 = null,
+};
+
+const PowerPart = struct { label: []const u8, w: ?f64, limit: ?f64 = null };
+const Power = struct {
+    total: ?f64 = null,
+    label: []const u8 = "",
+    parts: [8]PowerPart = undefined,
+    n: usize = 0,
+    note: []const u8 = "",
+    fn add(p: *Power, label: []const u8, w: ?f64, limit: ?f64) void {
+        if (p.n < p.parts.len) {
+            p.parts[p.n] = .{ .label = label, .w = w, .limit = limit };
+            p.n += 1;
+        }
+    }
+};
+
+const GpuKind = enum { nvidia, amd, apple };
+const GpuDesc = struct { prefix: [8]u8 = undefined, plen: usize = 0, kind: GpuKind, name: []const u8 };
+
+// ---------------------------------------------------------------- sources
+
+const Local = struct {
+    reg: series.Registry,
+    col: collect.Collector,
+    sample: series.Sample,
+};
+
+const Mode = enum { live, h1, d1, w1, mo1 };
+const mode_span = [_]i64{ 0, 3600, 86400, 7 * 86400, 30 * 86400 };
+const mode_name = [_][]const u8{ "live", "1h", "1d", "1w", "1mo" };
+
+pub const App = struct {
+    gpa: Allocator,
+    cfg: *config.Config,
+    scr: Screen,
+    t: term.Term = .{},
+    dir: Dir,
+    info: Info = .{},
+    local: ?*Local = null,
+    conn: ?proto.Conn = null,
+    hosts: std.ArrayList(config.Host) = .empty,
+    host_i: usize = 0,
+    // history rings
+    h_cpu: Hist = .{},
+    h_gpu: [max_gpus]Hist = @splat(.{}),
+    h_watts: Hist = .{},
+    h_rx: Hist = .{},
+    h_tx: Hist = .{},
+    // zoom data (bucketed)
+    mode: Mode = .live,
+    offset: i64 = 0, // seconds back from now (scrollback)
+    z: struct {
+        n: usize = 0,
+        cpu: [2048]f32 = undefined,
+        gpu: [max_gpus][2048]f32 = undefined,
+        watts: [2048]f32 = undefined,
+        rx: [2048]f32 = undefined,
+        tx: [2048]f32 = undefined,
+        kwh: f64 = 0,
+        start: i64 = 0,
+        end: i64 = 0,
+        tier: [8]u8 = undefined,
+        tier_len: usize = 0,
+    } = .{},
+    z_dirty: bool = true,
+    z_last_ns: u64 = 0,
+    z_width: usize = 0,
+    last_t: i64 = 0,
+    status_msg: [128]u8 = undefined,
+    status_len: usize = 0,
+    show_jobs: bool = false,
+    jobs: jobsview.View,
+    interval_s: u32 = 1,
+    wake: [2]c.fd_t = .{ -1, -1 },
+    frames: u64 = 0,
+    bytes_out: u64 = 0,
+
+    fn setStatus(app: *App, comptime f: []const u8, args: anytype) void {
+        const s = std.fmt.bufPrint(&app.status_msg, f, args) catch "";
+        app.status_len = s.len;
+    }
+
+    // ------------------------------------------------------------ connection
+
+    fn connectHost(app: *App) void {
+        if (app.conn) |*cn| cn.deinit();
+        app.conn = null;
+        app.h_cpu.clear();
+        for (&app.h_gpu) |*h| h.clear();
+        app.h_watts.clear();
+        app.h_rx.clear();
+        app.h_tx.clear();
+        app.z_dirty = true;
+        const h = app.hosts.items[app.host_i];
+        const fd = proto.connect(h.addr) catch {
+            if (app.host_i == 0) {
+                app.startLocal() catch {};
+                app.setStatus("no daemon on {s}: sampling locally", .{h.addr});
+            } else {
+                app.setStatus("cannot connect to {s} ({s})", .{ h.name, h.addr });
+                app.info.set("");
+                app.dir.reset(0) catch {};
+            }
+            return;
+        };
+        app.stopLocal();
+        app.conn = .{ .fd = fd, .gpa = app.gpa };
+        var b = codec.Buf.init(app.gpa);
+        defer b.deinit();
+        var at = proto.begin(&b, 'i') catch return;
+        proto.end(&b, at);
+        at = proto.begin(&b, 's') catch return;
+        proto.end(&b, at);
+        app.conn.?.send(b.items()) catch {};
+        app.status_len = 0;
+        app.prefill();
+    }
+
+    fn startLocal(app: *App) !void {
+        if (app.local != null) return;
+        const l = try app.gpa.create(Local);
+        l.reg = series.Registry.init(app.gpa);
+        l.col = try collect.Collector.init(app.gpa, &l.reg);
+        l.sample = series.Sample.init(app.gpa);
+        app.local = l;
+        app.interval_s = app.cfg.interval;
+        var ib = codec.Buf.init(app.gpa);
+        defer ib.deinit();
+        var hb: [128]u8 = undefined;
+        var tmp: [256]u8 = undefined;
+        try ib.bytes(try std.fmt.bufPrint(&tmp, "host={s}\nsource=local\n", .{sys.hostname(&hb)}));
+        l.sample.reset(l.reg.count(), sys.now());
+        try l.col.sample(&l.sample);
+        try l.col.info(&ib);
+        if (app.cfg.price_per_kwh) |p| try ib.bytes(try std.fmt.bufPrint(&tmp, "price_per_kwh={d}\ncurrency={s}\n", .{ p, app.cfg.currency }));
+        try ib.bytes(try std.fmt.bufPrint(&tmp, "baseline_watts={d}\npsu_efficiency={d}\n", .{ app.cfg.baseline_watts, app.cfg.psu_efficiency }));
+        app.info.set(ib.items());
+    }
+
+    fn stopLocal(app: *App) void {
+        const l = app.local orelse return;
+        l.col.deinit();
+        l.reg.deinit();
+        l.sample.deinit();
+        app.gpa.destroy(l);
+        app.local = null;
+    }
+
+    fn localSample(app: *App) void {
+        const l = app.local orelse return;
+        l.sample.reset(l.reg.count(), sys.now());
+        l.col.sample(&l.sample) catch return;
+        if (app.dir.names.len != l.reg.count()) {
+            app.dir.reset(l.reg.count()) catch return;
+            for (l.reg.list.items, 0..) |s, i| app.dir.set(i, s.name, s.scale) catch return;
+        }
+        for (l.sample.vals.items, 0..) |v, i| if (i < app.dir.vals.len) {
+            app.dir.vals[i] = v;
+        };
+        app.last_t = l.sample.t;
+        app.pushHist();
+    }
+
+    /// Fill the live rings from the daemon's recent raw history.
+    fn prefill(app: *App) void {
+        var cn = &(app.conn orelse return);
+        // wait for info + directory first
+        const info = cn.await(app.gpa, .info, 3000) catch return;
+        defer app.gpa.free(info);
+        app.info.set(info);
+        app.interval_s = @intFromFloat(app.info.num("interval") orelse 1);
+        app.drainFrames();
+        var names_buf: [64][]const u8 = undefined;
+        const names = app.graphNames(&names_buf);
+        const now = sys.now();
+        const iv: i64 = app.interval_s;
+        const start = now - HIST * iv;
+        var b = codec.Buf.init(app.gpa);
+        defer b.deinit();
+        proto.encodeQuery(&b, start, now, @intCast(iv), names) catch return;
+        cn.send(b.items()) catch return;
+        const payload = cn.await(app.gpa, .result, 5000) catch return;
+        defer app.gpa.free(payload);
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        const f = proto.decodeResult(arena.allocator(), payload) catch return;
+        for (0..f.nb) |i| {
+            const look = struct {
+                f: *const proto.RFrame,
+                i: usize,
+                pub fn get(self: @This(), name: []const u8) ?f64 {
+                    const s = self.f.find(name) orelse return null;
+                    const bk = s.b[self.i];
+                    if (bk.n == 0) return null;
+                    return @as(f64, @floatFromInt(bk.avg)) / @as(f64, @floatFromInt(s.scale));
+                }
+            }{ .f = &f, .i = i };
+            const d = app.derive(look);
+            app.pushDerived(d);
+        }
+    }
+
+    /// Process every buffered frame from the daemon (directory, live, results).
+    fn drainFrames(app: *App) void {
+        var cn = &(app.conn orelse return);
+        while (cn.poll() catch null) |fr| {
+            switch (fr.ty) {
+                'D' => app.onDirectory(fr.payload) catch {},
+                'L' => app.onLive(fr.payload) catch {},
+                'I' => app.info.set(fr.payload),
+                'J' => app.jobs.onJobs(fr.payload),
+                'R' => app.onResult(fr.payload),
+                else => {},
+            }
+        }
+    }
+
+    fn onDirectory(app: *App, p: []const u8) !void {
+        var r = codec.Reader.init(p);
+        _ = try r.int(u32);
+        const n = try r.int(u16);
+        try app.dir.reset(n);
+        for (0..n) |i| {
+            const name = try proto.readStr16(&r);
+            const scale = try r.int(u32);
+            try app.dir.set(i, name, scale);
+        }
+    }
+
+    fn onLive(app: *App, p: []const u8) !void {
+        var r = codec.Reader.init(p);
+        const t = try r.int(i64);
+        const n = try r.int(u16);
+        for (0..n) |i| {
+            const v = try r.int(i32);
+            if (i < app.dir.vals.len) app.dir.vals[i] = if (v == proto.NONE) series.MISSING else v;
+        }
+        app.last_t = t;
+        app.pushHist();
+    }
+
+    fn pushHist(app: *App) void {
+        const d = app.derive(&app.dir);
+        app.pushDerived(d);
+    }
+
+    fn pushDerived(app: *App, d: Derived) void {
+        app.h_cpu.push(d.cpu);
+        for (0..max_gpus) |i| app.h_gpu[i].push(d.gpu[i]);
+        app.h_watts.push(d.watts);
+        app.h_rx.push(d.rx);
+        app.h_tx.push(d.tx);
+    }
+
+    // ------------------------------------------------------------ derivations
+
+    fn gpus(app: *App, out: []GpuDesc) usize {
+        var n: usize = 0;
+        var it = app.info.iter();
+        while (it.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "gpu.")) continue;
+            const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+            if (n == out.len) break;
+            const pre = line[4..eq];
+            var g = GpuDesc{ .kind = if (pre[0] == 'g') .nvidia else if (pre[0] == 'a') .amd else .apple, .name = line[eq + 1 ..] };
+            g.plen = @min(pre.len, g.prefix.len);
+            @memcpy(g.prefix[0..g.plen], pre[0..g.plen]);
+            out[n] = g;
+            n += 1;
+        }
+        return n;
+    }
+
+    fn ifaceKind(app: *App, name: []const u8) []const u8 {
+        var kb: [64]u8 = undefined;
+        const key = std.fmt.bufPrint(&kb, "if.{s}", .{name}) catch return "";
+        return app.info.get(key) orelse "";
+    }
+
+    /// Names of the underlying series needed for graphs (for history queries).
+    fn graphNames(app: *App, buf: [][]const u8) [][]const u8 {
+        var n: usize = 0;
+        const fixed = [_][]const u8{ "cpu", "p.pkg", "p.apu", "p.sys", "p.cpu", "p.gpu", "p.ane" };
+        for (fixed) |f| {
+            buf[n] = f;
+            n += 1;
+        }
+        for (app.dir.names) |name| {
+            if (n + 1 >= buf.len) break;
+            const is_gpu = (name.len > 2 and (name[0] == 'g' or name[0] == 'a') and std.ascii.isDigit(name[1]) and
+                (std.mem.endsWith(u8, name, ".u") or std.mem.endsWith(u8, name, ".pw")));
+            const is_net = std.mem.startsWith(u8, name, "n.") and (std.mem.endsWith(u8, name, ".rx") or std.mem.endsWith(u8, name, ".tx"));
+            if (is_gpu or is_net) {
+                buf[n] = name;
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
+    /// Compute Derived from a lookup (current values or one history bucket).
+    fn derive(app: *App, look: anytype) Derived {
+        var d = Derived{ .cpu = look.get("cpu") };
+        var gd: [max_gpus]GpuDesc = undefined;
+        const ng = app.gpus(&gd);
+        for (gd[0..ng], 0..) |g, i| {
+            var kb: [32]u8 = undefined;
+            d.gpu[i] = look.get(std.fmt.bufPrint(&kb, "{s}.u", .{g.prefix[0..g.plen]}) catch continue);
+        }
+        d.watts = app.power(look).total;
+        var rx: f64 = 0;
+        var tx: f64 = 0;
+        var any = false;
+        for (app.dir.names) |name| {
+            if (!std.mem.startsWith(u8, name, "n.")) continue;
+            const is_rx = std.mem.endsWith(u8, name, ".rx");
+            if (!is_rx and !std.mem.endsWith(u8, name, ".tx")) continue;
+            const ifname = name[2 .. name.len - 3];
+            const kind = app.ifaceKind(ifname);
+            if (!std.mem.eql(u8, kind, "ether") and !std.mem.eql(u8, kind, "wifi")) continue;
+            const v = look.get(name) orelse continue;
+            any = true;
+            if (is_rx) rx += v * 1024 else tx += v * 1024;
+        }
+        if (any) {
+            d.rx = rx;
+            d.tx = tx;
+        }
+        return d;
+    }
+
+    fn power(app: *App, look: anytype) Power {
+        var p = Power{};
+        if (look.get("p.sys")) |sysw| {
+            // macOS: whole-machine from the battery controller
+            p.add("CPU", look.get("p.cpu"), null);
+            p.add("GPU", look.get("p.gpu"), null);
+            if (look.get("p.ane")) |a| if (a > 0.05) p.add("ANE", a, null);
+            if (look.get("p.dram")) |a| p.add("DRAM", a, null);
+            var known: f64 = 0;
+            for (p.parts[0..p.n]) |pt| known += pt.w orelse 0;
+            if (sysw - known > 0.05) p.add("Other", sysw - known, null);
+            p.total = sysw;
+            p.label = "whole Mac";
+            return p;
+        }
+        if (look.get("p.apu")) |apu| {
+            const gfx = look.get("p.apu.gfx");
+            p.add("CPU", look.get("p.apu.cpu"), null);
+            if (gfx) |g| {
+                p.add("GPU", g, null);
+                p.add("SoC", look.get("p.apu.soc"), null);
+            } else p.add("GPU+SoC", look.get("p.apu.soc"), null);
+            p.total = apu;
+            p.label = "chip";
+            return p;
+        }
+        if (look.get("p.cpu")) |cpuw| {
+            p.add("CPU", cpuw, null);
+            p.add("GPU", look.get("p.gpu"), null);
+            p.total = cpuw + (look.get("p.gpu") orelse 0) + (look.get("p.ane") orelse 0);
+            p.label = "chip";
+            return p;
+        }
+        const pkg = look.get("p.pkg");
+        p.add("CPU", pkg, null);
+        var gsum: f64 = 0;
+        var ng: usize = 0;
+        var gd: [max_gpus]GpuDesc = undefined;
+        const n = app.gpus(&gd);
+        for (gd[0..n]) |g| {
+            var kb: [32]u8 = undefined;
+            var lb: [32]u8 = undefined;
+            const w = look.get(std.fmt.bufPrint(&kb, "{s}.pw", .{g.prefix[0..g.plen]}) catch continue);
+            const lim = look.get(std.fmt.bufPrint(&lb, "{s}.pl", .{g.prefix[0..g.plen]}) catch continue);
+            p.add("GPU", w, lim);
+            if (w) |x| {
+                gsum += x;
+                ng += 1;
+            }
+        }
+        if (pkg != null and ng > 0) {
+            p.total = pkg.? + gsum;
+            p.label = "CPU+GPU";
+        } else if (ng > 0) {
+            p.total = gsum;
+            p.label = "GPU only";
+            p.note = app.info.get("note.rapl") orelse "CPU power: RAPL is root-only (install vitals-rapl)";
+        } else if (pkg) |x| {
+            p.total = x;
+            p.label = "CPU";
+        }
+        return p;
+    }
+
+    // ------------------------------------------------------------ zoom queries
+
+    fn refreshZoom(app: *App, width: usize) void {
+        app.z_dirty = false;
+        app.z_last_ns = sys.monoNs();
+        app.z_width = width;
+        var cn = &(app.conn orelse {
+            app.z.n = 0;
+            app.setStatus("history needs the daemon (vitals daemon)", .{});
+            return;
+        });
+        const span = mode_span[@intFromEnum(app.mode)];
+        const end = sys.now() - app.offset;
+        const start = end - span;
+        const nb = @max(@min(width, app.z.cpu.len), 8);
+        const step: u32 = @intCast(@max(@divFloor(span, @as(i64, @intCast(nb))), 1));
+        var names_buf: [64][]const u8 = undefined;
+        const names = app.graphNames(&names_buf);
+        var b = codec.Buf.init(app.gpa);
+        defer b.deinit();
+        proto.encodeQuery(&b, start, end, step, names) catch return;
+        cn.send(b.items()) catch return;
+        // the answer arrives through drainFrames -> onResult
+    }
+
+    fn onResult(app: *App, payload: []const u8) void {
+        var arena = std.heap.ArenaAllocator.init(app.gpa);
+        defer arena.deinit();
+        const f = proto.decodeResult(arena.allocator(), payload) catch return;
+        const n = @min(f.nb, app.z.cpu.len);
+        app.z.n = n;
+        app.z.start = f.start;
+        app.z.end = f.start + @as(i64, f.nb) * f.step;
+        app.z.tier_len = @min(f.tier.len, app.z.tier.len);
+        @memcpy(app.z.tier[0..app.z.tier_len], f.tier[0..app.z.tier_len]);
+        var kwh: f64 = 0;
+        for (0..n) |i| {
+            const look = struct {
+                f: *const proto.RFrame,
+                i: usize,
+                pub fn get(self: @This(), name: []const u8) ?f64 {
+                    const s = self.f.find(name) orelse return null;
+                    const bk = s.b[self.i];
+                    if (bk.n == 0) return null;
+                    return @as(f64, @floatFromInt(bk.avg)) / @as(f64, @floatFromInt(s.scale));
+                }
+            }{ .f = &f, .i = i };
+            const d = app.derive(look);
+            const nan = std.math.nan(f32);
+            app.z.cpu[i] = if (d.cpu) |x| @floatCast(x) else nan;
+            for (0..max_gpus) |g| app.z.gpu[g][i] = if (d.gpu[g]) |x| @floatCast(x) else nan;
+            app.z.watts[i] = if (d.watts) |x| @floatCast(x) else nan;
+            app.z.rx[i] = if (d.rx) |x| @floatCast(x) else nan;
+            app.z.tx[i] = if (d.tx) |x| @floatCast(x) else nan;
+            if (d.watts) |w| kwh += w * @as(f64, @floatFromInt(f.step)) / 3.6e6;
+        }
+        app.z.kwh = kwh;
+    }
+
+    // ------------------------------------------------------------ main loop
+
+    pub fn run(app: *App) !void {
+        app.t.enter();
+        defer app.t.leave();
+        if (c.pipe(&app.wake) == 0) {
+            wake_fd = app.wake[1];
+            var act = std.mem.zeroes(c.Sigaction);
+            act.handler = .{ .handler = onWinch };
+            _ = c.sigaction(c.SIG.WINCH, &act, null);
+            _ = c.sigaction(c.SIG.TERM, &act, null);
+            const fl = c.fcntl(app.wake[1], c.F.GETFL);
+            _ = c.fcntl(app.wake[1], c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+        }
+        app.connectHost();
+        var next_local_ns: u64 = sys.monoNs() + 300 * std.time.ns_per_ms;
+        var dirty = true;
+        while (!quit_flag) {
+            const sz = app.t.size();
+            if (sz[0] != app.scr.w or sz[1] != app.scr.h) {
+                try app.scr.resize(sz[0], sz[1]);
+                dirty = true;
+                if (app.mode != .live) app.z_dirty = true;
+            }
+            if (app.mode != .live and (app.z_dirty or sys.monoNs() - app.z_last_ns > 30 * std.time.ns_per_s)) {
+                app.refreshZoom(app.graphWidth());
+            }
+            if (dirty) {
+                app.draw();
+                app.bytes_out += app.scr.flush(app.t.fd_out);
+                app.frames += 1;
+                dirty = false;
+            }
+            var pfds: [3]c.pollfd = undefined;
+            var np: usize = 0;
+            pfds[np] = .{ .fd = 0, .events = c.POLL.IN, .revents = 0 };
+            np += 1;
+            pfds[np] = .{ .fd = app.wake[0], .events = c.POLL.IN, .revents = 0 };
+            np += 1;
+            if (app.conn) |cn| {
+                pfds[np] = .{ .fd = cn.fd, .events = c.POLL.IN, .revents = 0 };
+                np += 1;
+            }
+            var timeout: c_int = 1000;
+            if (app.local != null) {
+                const now = sys.monoNs();
+                timeout = if (next_local_ns > now) @intCast((next_local_ns - now) / std.time.ns_per_ms + 1) else 0;
+            }
+            _ = c.poll(&pfds, @intCast(np), timeout);
+            if (pfds[0].revents & c.POLL.IN != 0) {
+                var kb: [64]u8 = undefined;
+                const n = c.read(0, &kb, kb.len);
+                if (n <= 0) break;
+                if (app.onKeys(kb[0..@intCast(n)])) dirty = true;
+            }
+            if (pfds[1].revents & c.POLL.IN != 0) {
+                var wb: [64]u8 = undefined;
+                _ = c.read(app.wake[0], &wb, wb.len);
+                dirty = true;
+            }
+            if (np == 3 and pfds[2].revents & (c.POLL.IN | c.POLL.HUP) != 0) {
+                var cn = &app.conn.?;
+                const alive = cn.fill(0) catch true;
+                if (!alive) {
+                    app.setStatus("daemon connection closed; press r to reconnect", .{});
+                    cn.deinit();
+                    app.conn = null;
+                } else app.drainFrames();
+                dirty = true;
+            }
+            if (app.local != null and sys.monoNs() >= next_local_ns) {
+                app.localSample();
+                next_local_ns = sys.monoNs() + @as(u64, app.interval_s) * std.time.ns_per_s;
+                dirty = true;
+            }
+            if (app.show_jobs and app.conn != null) app.jobs.maybeRequest(&app.conn.?);
+        }
+    }
+
+    fn graphWidth(app: *App) usize {
+        const cols = app.scr.w;
+        if (cols < 84) return @min(cols, 72);
+        return (cols - 3) / 2;
+    }
+
+    /// Returns true when the screen needs a redraw.
+    fn onKeys(app: *App, keys: []const u8) bool {
+        var i: usize = 0;
+        var changed = false;
+        while (i < keys.len) : (i += 1) {
+            const k = keys[i];
+            if (k == 0x1b and i + 2 < keys.len and keys[i + 1] == '[') {
+                const a = keys[i + 2];
+                i += 2;
+                if (a == 'D') app.scroll(1) else if (a == 'C') app.scroll(-1) else if (a == 'Z') app.prevHost() else continue;
+                changed = true;
+                continue;
+            }
+            switch (k) {
+                'q', 'Q', 3 => quit_flag = true,
+                '\t' => app.nextHost(),
+                '+', '=', 'z' => app.zoom(1),
+                '-', '_', 'Z' => app.zoom(-1),
+                'h' => app.scroll(1),
+                'l' => app.scroll(-1),
+                'L', 'g' => {
+                    app.mode = .live;
+                    app.offset = 0;
+                },
+                'j', 'J' => {
+                    app.show_jobs = !app.show_jobs;
+                    app.jobs.last_req_ns = 0;
+                },
+                'r' => app.connectHost(),
+                '1'...'9' => {
+                    const idx: usize = k - '1';
+                    if (idx < app.hosts.items.len and idx != app.host_i) {
+                        app.host_i = idx;
+                        app.connectHost();
+                    }
+                },
+                else => continue,
+            }
+            changed = true;
+        }
+        return changed;
+    }
+
+    fn nextHost(app: *App) void {
+        if (app.hosts.items.len < 2) return;
+        app.host_i = (app.host_i + 1) % app.hosts.items.len;
+        app.connectHost();
+    }
+    fn prevHost(app: *App) void {
+        if (app.hosts.items.len < 2) return;
+        app.host_i = (app.host_i + app.hosts.items.len - 1) % app.hosts.items.len;
+        app.connectHost();
+    }
+
+    fn zoom(app: *App, dir: i32) void {
+        const m: i32 = @intFromEnum(app.mode);
+        const nm = std.math.clamp(m + dir, 0, @as(i32, mode_span.len - 1));
+        app.mode = @enumFromInt(nm);
+        if (app.mode == .live) app.offset = 0;
+        app.z_dirty = true;
+    }
+
+    fn scroll(app: *App, dir: i32) void {
+        if (app.mode == .live) {
+            if (dir > 0) {
+                app.mode = .h1;
+                app.offset = 0;
+                app.z_dirty = true;
+            }
+            return;
+        }
+        const span = mode_span[@intFromEnum(app.mode)];
+        app.offset = @max(0, app.offset + @divFloor(span, 2) * dir);
+        app.z_dirty = true;
+    }
+
+    // ------------------------------------------------------------ drawing
+
+    fn draw(app: *App) void {
+        const s = &app.scr;
+        s.clear();
+        if (s.w < 20 or s.h < 5) {
+            _ = s.text(0, 0, "vitals: too small", Style.dim_, s.w);
+            return;
+        }
+        if (app.show_jobs) {
+            app.jobs.draw(s, app.hostName(), app.conn != null);
+            return;
+        }
+        const cols = s.w;
+        const rows = s.h;
+        const ncol: usize = if (cols < 84) 1 else 2;
+        const colw: usize = if (ncol == 1) @min(cols, 72) else (cols - 3) / 2;
+        // graphs grow with the space: the tallest that still fits
+        var gh: usize = std.math.clamp(rows / 3, 8, 30);
+        var heights: [16]usize = undefined;
+        var np: usize = 0;
+        while (true) : (gh -= 1) {
+            np = app.panels(.{ .scr = s, .x = 0, .w = colw, .y = 0, .dry = true }, gh, &heights);
+            const body = if (ncol == 1) sum(heights[0..np]) else twoColHeight(heights[0..np]);
+            if (body + 2 <= rows or gh == 0) break;
+        }
+        // header
+        const d = app.derive(&app.dir);
+        app.header(d, if (ncol == 1) colw else cols);
+        if (ncol == 1) {
+            var y: usize = 1;
+            var pi: usize = 0;
+            while (pi < np) : (pi += 1) {
+                _ = app.panel(pi, .{ .scr = s, .x = 0, .w = colw, .y = y, .dry = false }, gh);
+                y += heights[pi];
+            }
+            app.footer(y, colw);
+        } else {
+            var yl: usize = 1;
+            var yr: usize = 1;
+            var hl: usize = 0;
+            var hr: usize = 0;
+            for (0..np) |pi| {
+                if (hl <= hr) {
+                    _ = app.panel(pi, .{ .scr = s, .x = 0, .w = colw, .y = yl, .dry = false }, gh);
+                    yl += heights[pi];
+                    hl += heights[pi];
+                } else {
+                    _ = app.panel(pi, .{ .scr = s, .x = colw + 3, .w = colw, .y = yr, .dry = false }, gh);
+                    yr += heights[pi];
+                    hr += heights[pi];
+                }
+            }
+            const bottom = @max(yl, yr);
+            for (1..@min(bottom, rows)) |y| s.put(colw + 1, y, 0x2502, Style.dim_);
+            app.footer(bottom, cols);
+        }
+    }
+
+    fn sum(h: []const usize) usize {
+        var t: usize = 0;
+        for (h) |x| t += x;
+        return t;
+    }
+
+    fn twoColHeight(h: []const usize) usize {
+        var hl: usize = 0;
+        var hr: usize = 0;
+        for (h) |x| {
+            if (hl <= hr) hl += x else hr += x;
+        }
+        return @max(hl, hr);
+    }
+
+    fn hostName(app: *App) []const u8 {
+        return app.info.get("host") orelse app.hosts.items[app.host_i].name;
+    }
+
+    fn header(app: *App, d: Derived, w: usize) void {
+        const s = &app.scr;
+        const host = app.hostName();
+        var clock_b: [16]u8 = undefined;
+        const tm = sys.localTm(if (app.last_t > 0) app.last_t else sys.now());
+        const clock = std.fmt.bufPrint(&clock_b, "{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)), @as(u32, @intCast(tm.sec)) }) catch "";
+        var pw_b: [32]u8 = undefined;
+        var wb: [16]u8 = undefined;
+        const pw: []const u8 = if (d.watts) |x| std.fmt.bufPrint(&pw_b, "↯{s}", .{wattsStr(&wb, x)}) catch "" else "";
+        const used = ulen(host) + clock.len + ulen(pw);
+        const gap = if (w > used) w - used else 1;
+        var x = s.text(0, 0, host, Style.bold_, w);
+        x += gap / 2;
+        x += s.text(x, 0, pw, Style.fgc(.yellow), w - @min(x, w));
+        x += gap - gap / 2;
+        _ = s.text(x, 0, clock, Style.dim_, w - @min(x, w));
+    }
+
+    fn footer(app: *App, y: usize, w: usize) void {
+        const s = &app.scr;
+        if (y >= s.h) return;
+        var b: [256]u8 = undefined;
+        if (app.status_len > 0) {
+            _ = s.text(0, y, app.status_msg[0..app.status_len], Style.fgc(.yellow), w);
+            return;
+        }
+        const m = mode_name[@intFromEnum(app.mode)];
+        var ob: [32]u8 = undefined;
+        const off: []const u8 = if (app.offset > 0) std.fmt.bufPrint(&ob, " -{d}h", .{@divFloor(app.offset, 3600)}) catch "" else "";
+        const hosts_hint: []const u8 = if (app.hosts.items.len > 1) " · tab host" else "";
+        const txt = std.fmt.bufPrint(&b, "q quits · {s}{s} · +/- zoom · ←→ scroll · j jobs{s} · {d}s", .{ m, off, hosts_hint, app.interval_s }) catch "";
+        _ = s.text(0, y, txt, Style.dim_, w);
+    }
+
+    const P = struct {
+        scr: *Screen,
+        x: usize,
+        w: usize,
+        y: usize,
+        dry: bool,
+        lines: usize = 0,
+
+        fn row(p: *P) usize {
+            return p.y + p.lines;
+        }
+        fn nl(p: *P) void {
+            p.lines += 1;
+        }
+        fn txt(p: *P, col: usize, s: []const u8, st: Style) usize {
+            if (p.dry or col >= p.w) return ulen(s);
+            return p.scr.text(p.x + col, p.row(), s, st, p.w - col);
+        }
+        fn rep(p: *P, col: usize, ch: u21, n: usize, st: Style) void {
+            if (p.dry) return;
+            var i: usize = 0;
+            while (i < n and col + i < p.w) : (i += 1) p.scr.put(p.x + col + i, p.row(), ch, st);
+        }
+        fn put(p: *P, col: usize, ch: u21, st: Style) void {
+            if (p.dry or col >= p.w) return;
+            p.scr.put(p.x + col, p.row(), ch, st);
+        }
+    };
+
+    fn section(p: *P, title: []const u8) void {
+        var x = p.txt(0, "─ ", Style.dim_);
+        x += p.txt(x, title, Style.bold_);
+        x += p.txt(x, " ", Style.plain);
+        if (x < p.w) p.rep(x, 0x2500, p.w - x, Style.dim_);
+        p.nl();
+    }
+
+    fn bar(p: *P, col: usize, pct: ?f64, bw: usize) void {
+        const v = pct orelse {
+            p.rep(col, 0x00B7, bw, Style.dim_);
+            return;
+        };
+        const n: usize = @intFromFloat(@round(std.math.clamp(v, 0, 100) / 100 * @as(f64, @floatFromInt(bw))));
+        p.rep(col, 0x2588, n, pctColor(v));
+        p.rep(col + n, 0x2591, bw - n, Style.dim_);
+    }
+
+    /// LABEL ████░░░ 42% right   (bar fills the width left over).
+    fn barLine(p: *P, label: []const u8, pct: ?f64, right: []const u8, rw: usize, value_in: ?[]const u8, lw: usize) void {
+        var vb: [16]u8 = undefined;
+        const value = value_in orelse if (pct) |v| (std.fmt.bufPrint(&vb, "{d:3.0}%", .{v}) catch "") else " n/a";
+        const vw = @max(4, ulen(value));
+        const need = lw + 1 + 1 + vw + 1 + rw;
+        const bw = if (p.w > need + 4) p.w - need else 4;
+        _ = p.txt(0, label, Style.bold_);
+        var x = lw + 1;
+        bar(p, x, pct, bw);
+        x += bw + 1;
+        x += vw - ulen(value);
+        x += p.txt(x, value, pctColor(pct));
+        x += 1;
+        const rl = ulen(right);
+        if (rw > rl) x += rw - rl;
+        _ = p.txt(x, right, Style.plain);
+        p.nl();
+    }
+
+    /// Multi-row block graph of the last w values, h rows tall.
+    fn graph(p: *P, src: anytype, h: usize, top: f64, tint: ?Style) void {
+        const w = p.w;
+        var r: usize = h;
+        while (r > 0) {
+            r -= 1;
+            if (!p.dry) {
+                for (0..w) |i| {
+                    const v = src.at(w, i);
+                    var lv: usize = 0;
+                    if (v) |x| {
+                        const frac = if (top > 0) @max(0, @as(f64, x)) / top else 0;
+                        lv = @intFromFloat(@round(@min(1.0, frac) * @as(f64, @floatFromInt(h * 8))));
+                        if (x > 0 and lv == 0) lv = 1;
+                    }
+                    const cell = if (lv > r * 8) @min(8, lv - r * 8) else 0;
+                    if (cell > 0) {
+                        const st = tint orelse (if (top == 100) pctColor(if (v) |x| @as(f64, x) else null) else Style.dim_);
+                        p.put(i, blocks[cell], st);
+                    } else if (r == 0) {
+                        p.put(i, 0x2581, Style.dim_);
+                    }
+                }
+            }
+            p.nl();
+        }
+    }
+
+    const ZSrc = struct {
+        v: []const f32,
+        pub fn at(z: ZSrc, n: usize, i: usize) ?f32 {
+            const len = z.v.len;
+            if (n > len) {
+                if (i < n - len) return null;
+                return z.at(len, i - (n - len));
+            }
+            const x = z.v[len - n + i];
+            return if (std.math.isNan(x)) null else x;
+        }
+        fn max(z: ZSrc, n: usize) f32 {
+            var m: f32 = 0;
+            const k = @min(n, z.v.len);
+            for (z.v[z.v.len - k ..]) |x| if (!std.math.isNan(x)) {
+                m = @max(m, x);
+            };
+            return m;
+        }
+    };
+
+    fn zoomed(app: *App) bool {
+        return app.mode != .live and app.z.n > 0;
+    }
+
+    fn coreStrip(p: *P, cores: []const f64, h: usize, groups: ?[2]usize) void {
+        const n = cores.len;
+        if (n == 0) return;
+        const w = p.w;
+        const gap: usize = if (2 * n - 1 <= w) 1 else 0;
+        const room = w - (if (groups != null) @as(usize, 1) else 0);
+        const cw = std.math.clamp((room + gap) / n -| gap, 1, 5);
+        const per_line = @max(1, (w + gap) / (cw + gap));
+        var brk: ?usize = null;
+        if (groups) |g| if (gap == 1 and n * (cw + gap) + 1 <= w) {
+            brk = g[0];
+        };
+        var start: usize = 0;
+        while (start < n) : (start += per_line) {
+            const chunk = cores[start..@min(n, start + per_line)];
+            var r: usize = h;
+            while (r > 0) {
+                r -= 1;
+                var x: usize = 0;
+                for (chunk, 0..) |v, i| {
+                    if (brk) |b| if (start + i == b) {
+                        p.put(x, 0x2502, Style.dim_);
+                        x += 1;
+                    };
+                    var lv: usize = @intFromFloat(@round(std.math.clamp(v, 0, 100) / 100 * @as(f64, @floatFromInt(h * 8))));
+                    if (v >= 1 and lv == 0) lv = 1;
+                    const cell = if (lv > r * 8) @min(8, lv - r * 8) else 0;
+                    if (cell > 0) p.rep(x, blocks[cell], cw, pctColor(v)) else if (r == 0) p.rep(x, 0x2581, cw, Style.dim_);
+                    x += cw;
+                    if (gap == 1 and i < chunk.len - 1) x += 1;
+                }
+                p.nl();
+            }
+        }
+    }
+
+    fn panels(app: *App, p0: P, gh: usize, heights: []usize) usize {
+        var n: usize = 0;
+        var i: usize = 0;
+        while (i < 2 + max_gpus + 2) : (i += 1) {
+            const h = app.panel(i, p0, gh);
+            if (h == null) continue;
+            heights[n] = h.?;
+            n += 1;
+        }
+        return n;
+    }
+
+    /// Draw panel `idx` (0 cpu, 1..4 gpus, 5 power, 6 network); null if absent.
+    /// Panel indices are compacted: the k-th existing panel.
+    fn panel(app: *App, k: usize, p0: P, gh: usize) ?usize {
+        var gd: [max_gpus]GpuDesc = undefined;
+        const ng = app.gpus(&gd);
+        var p = p0;
+        // map compact index -> kind
+        if (k == 0) {
+            app.cpuPanel(&p, gh);
+        } else if (k <= ng) {
+            app.gpuPanel(&p, gh, gd[k - 1], k - 1);
+        } else if (k == ng + 1) {
+            app.powerPanel(&p, gh);
+        } else if (k == ng + 2) {
+            app.netPanel(&p, gh);
+        } else return null;
+        return p.lines;
+    }
+
+    fn rightWidth(w: usize) usize {
+        return std.math.clamp(w / 3, 6, 13);
+    }
+
+    fn cpuPanel(app: *App, p: *P, gh: usize) void {
+        const d = &app.dir;
+        section(p, app.info.get("cpu") orelse "CPU");
+        const rw = rightWidth(p.w);
+        var tb: [16]u8 = undefined;
+        const temp: []const u8 = if (d.get("t.cpu")) |t| std.fmt.bufPrint(&tb, "{d:.0}°C", .{t}) catch "" else "";
+        const cpu = if (app.zoomed()) lastZ(app.z.cpu[0..app.z.n]) else d.get("cpu");
+        barLine(p, "CPU", cpu, temp, rw, null, 4);
+        if (gh > 0) {
+            if (app.zoomed()) graph(p, ZSrc{ .v = app.z.cpu[0..app.z.n] }, gh, 100, null) else graph(p, &app.h_cpu, gh, 100, null);
+        }
+        var cores_buf: [256]f64 = undefined;
+        var nc: usize = 0;
+        while (nc < cores_buf.len) : (nc += 1) {
+            var nb: [16]u8 = undefined;
+            const v = d.get(std.fmt.bufPrint(&nb, "c.{d}", .{nc}) catch break) orelse {
+                if (d.map.get(std.fmt.bufPrint(&nb, "c.{d}", .{nc}) catch break) == null) break;
+                cores_buf[nc] = 0;
+                continue;
+            };
+            cores_buf[nc] = v;
+        }
+        if (nc > 0) {
+            const ch: usize = if (gh == 0) 1 else if (gh <= 4) 2 else 3;
+            var groups: ?[2]usize = null;
+            if (app.info.num("cores.e")) |e| groups = .{ @intFromFloat(e), nc - @as(usize, @intFromFloat(e)) };
+            coreStrip(p, cores_buf[0..nc], ch, groups);
+            var top: usize = 0;
+            var hot: usize = 0;
+            for (cores_buf[0..nc], 0..) |v, i| {
+                if (v > cores_buf[top]) top = i;
+                if (v >= 90) hot += 1;
+            }
+            var lb: [160]u8 = undefined;
+            var eb: [48]u8 = undefined;
+            var detail: []const u8 = "";
+            if (d.get("cpu.e")) |e| if (d.get("cpu.p")) |pp| {
+                detail = std.fmt.bufPrint(&eb, "E {d:.0}%  P {d:.0}%  ·  ", .{ e, pp }) catch "";
+            };
+            const line = if (hot > 0)
+                std.fmt.bufPrint(&lb, "{s}max c{d} {d:.0}%  ·  {d} of {d} ≥90%", .{ detail, top, cores_buf[top], hot, nc }) catch ""
+            else
+                std.fmt.bufPrint(&lb, "{s}max c{d} {d:.0}%  ·  {d} cores", .{ detail, top, cores_buf[top], nc }) catch "";
+            _ = p.txt(0, line, Style.dim_);
+            p.nl();
+        }
+        // RAM / swap (MiB series)
+        if (d.get("mem.total")) |mt| {
+            const mu = d.get("mem.used") orelse 0;
+            var b1: [16]u8 = undefined;
+            var b2: [16]u8 = undefined;
+            var rb: [40]u8 = undefined;
+            const right = std.fmt.bufPrint(&rb, "{s}/{s}", .{ human(&b1, mu * 1048576, ""), human(&b2, mt * 1048576, "") }) catch "";
+            barLine(p, "RAM", if (mt > 0) 100 * mu / mt else null, right, rw, null, 4);
+        }
+        if (d.get("swap.total")) |st| if (st > 0) {
+            const su = d.get("swap.used") orelse 0;
+            var b1: [16]u8 = undefined;
+            var b2: [16]u8 = undefined;
+            var rb: [40]u8 = undefined;
+            const right = std.fmt.bufPrint(&rb, "{s}/{s}", .{ human(&b1, su * 1048576, ""), human(&b2, st * 1048576, "") }) catch "";
+            barLine(p, "SWAP", 100 * su / st, right, rw, null, 4);
+        };
+        if (d.get("psi.mem")) |pm| if (pm >= 1) {
+            var lb: [96]u8 = undefined;
+            _ = p.txt(0, std.fmt.bufPrint(&lb, "memory pressure {d:.0}% stalled  io {d:.0}%", .{ pm, d.get("psi.io") orelse 0 }) catch "", Style.fgc(.yellow));
+            p.nl();
+        };
+    }
+
+    fn lastZ(v: []const f32) ?f64 {
+        var i = v.len;
+        while (i > 0) {
+            i -= 1;
+            if (!std.math.isNan(v[i])) return v[i];
+        }
+        return null;
+    }
+
+    fn gpuPanel(app: *App, p: *P, gh: usize, g: GpuDesc, gi: usize) void {
+        const d = &app.dir;
+        const pre = g.prefix[0..g.plen];
+        section(p, g.name);
+        const rw = rightWidth(p.w);
+        var kb: [32]u8 = undefined;
+        var tb: [16]u8 = undefined;
+        const tkey = if (g.kind == .amd) "t.agpu" else std.fmt.bufPrint(&kb, "{s}.t", .{pre}) catch "";
+        const temp: []const u8 = if (d.get(tkey)) |t| std.fmt.bufPrint(&tb, "{d:.0}°C", .{t}) catch "" else "";
+        var ub: [32]u8 = undefined;
+        const util = if (app.zoomed()) lastZ(app.z.gpu[gi][0..app.z.n]) else d.get(std.fmt.bufPrint(&ub, "{s}.u", .{pre}) catch "");
+        barLine(p, "GPU", util, temp, rw, null, 4);
+        if (gh > 0) {
+            if (app.zoomed()) graph(p, ZSrc{ .v = app.z.gpu[gi][0..app.z.n] }, gh, 100, null) else graph(p, &app.h_gpu[gi], gh, 100, null);
+        }
+        const mems = switch (g.kind) {
+            .nvidia => [_][3][]const u8{ .{ "VRAM", "mem", "memt" }, .{ "", "", "" } },
+            .amd => [_][3][]const u8{ .{ "VRAM", "vram", "vramt" }, .{ "SHRD", "gtt", "gttt" } },
+            .apple => [_][3][]const u8{ .{ "GMEM", "mem", "memt" }, .{ "", "", "" } },
+        };
+        for (mems) |m| {
+            if (m[0].len == 0) continue;
+            var k1: [32]u8 = undefined;
+            var k2: [32]u8 = undefined;
+            const used = d.get(std.fmt.bufPrint(&k1, "{s}.{s}", .{ pre, m[1] }) catch continue) orelse continue;
+            const total = d.get(std.fmt.bufPrint(&k2, "{s}.{s}", .{ pre, m[2] }) catch continue) orelse continue;
+            if (total <= 0) continue;
+            var b1: [16]u8 = undefined;
+            var b2: [16]u8 = undefined;
+            var rb: [40]u8 = undefined;
+            const right = std.fmt.bufPrint(&rb, "{s}/{s}", .{ human(&b1, used * 1048576, ""), human(&b2, total * 1048576, "") }) catch "";
+            barLine(p, m[0], 100 * used / total, right, rw, null, 4);
+        }
+        if (g.kind == .nvidia) {
+            var k1: [32]u8 = undefined;
+            var k2: [32]u8 = undefined;
+            var lb: [96]u8 = undefined;
+            const sm = d.get(std.fmt.bufPrint(&k1, "{s}.sm", .{pre}) catch "");
+            const thr = d.get(std.fmt.bufPrint(&k2, "{s}.thr", .{pre}) catch "");
+            if (sm) |clk| {
+                const t: u32 = if (thr) |x| @intFromFloat(x) else 0;
+                const why: []const u8 = if (t & 0x20 != 0 or t & 0x40 != 0) "  thermal throttle" else if (t & 0x4 != 0) "  power cap" else "";
+                _ = p.txt(0, std.fmt.bufPrint(&lb, "{d:.0} MHz{s}", .{ clk, why }) catch "", if (why.len > 0) Style.fgc(.yellow) else Style.dim_);
+                p.nl();
+            }
+        }
+    }
+
+    fn powerPanel(app: *App, p: *P, gh: usize) void {
+        const pw = app.power(&app.dir);
+        section(p, "Power");
+        var x = p.txt(0, "↯ ", Style.fgc(.yellow));
+        var wb: [16]u8 = undefined;
+        var lb: [96]u8 = undefined;
+        if (pw.total) |t| {
+            x += p.txt(x, wattsStr(&wb, t), Style.bold_);
+            x += p.txt(x, std.fmt.bufPrint(&lb, " total · {s}", .{pw.label}) catch "", Style.dim_);
+        } else x += p.txt(x, "total n/a", Style.dim_);
+        // extras (right aligned)
+        var eb: [96]u8 = undefined;
+        var extra: []const u8 = "";
+        if (app.dir.get("batt")) |b| {
+            const ac = app.dir.get("ac") orelse 0;
+            extra = std.fmt.bufPrint(&eb, "batt {d:.0}%{s}", .{ b, if (ac > 0) " AC" else "" }) catch "";
+        }
+        if (extra.len > 0 and x + 2 + ulen(extra) <= p.w) _ = p.txt(p.w - ulen(extra), extra, Style.dim_);
+        p.nl();
+        if (gh > 0) {
+            if (app.zoomed()) {
+                const z = ZSrc{ .v = app.z.watts[0..app.z.n] };
+                graph(p, z, @max(1, gh / 2), @max(z.max(p.w), 1), Style.fgc(.yellow));
+            } else if (app.h_watts.max(p.w) > 0) {
+                var limits: f64 = 0;
+                for (pw.parts[0..pw.n]) |pt| limits += pt.limit orelse 0;
+                graph(p, &app.h_watts, @max(1, gh / 2), @max(@max(app.h_watts.max(p.w), limits), 1), Style.fgc(.yellow));
+            }
+        }
+        var ref: f64 = pw.total orelse 1;
+        var lw: usize = 4;
+        for (pw.parts[0..pw.n]) |pt| {
+            ref = @max(ref, pt.w orelse 0);
+            lw = @max(lw, pt.label.len);
+        }
+        const rw = rightWidth(p.w);
+        for (pw.parts[0..pw.n]) |pt| {
+            const w = pt.w orelse {
+                barLine(p, pt.label, null, "", rw, "n/a", lw);
+                continue;
+            };
+            var rb: [32]u8 = undefined;
+            var vb: [16]u8 = undefined;
+            const right = if (pt.limit) |l| std.fmt.bufPrint(&rb, "of {d:.0}W", .{l}) catch "" else if (pw.total != null) std.fmt.bufPrint(&rb, "{d:.0}% of total", .{100 * w / ref}) catch "" else "";
+            barLine(p, pt.label, 100 * w / (pt.limit orelse ref), right, rw, wattsStr(&vb, w), lw);
+        }
+        // cost line
+        if (app.info.num("price_per_kwh")) |price| {
+            const cur = app.info.get("currency") orelse "$";
+            var cb: [128]u8 = undefined;
+            if (app.zoomed()) {
+                const line = std.fmt.bufPrint(&cb, "{s} window: {d:.2} kWh = {s}{d:.2} ({s}{d:.2}/kWh)", .{ mode_name[@intFromEnum(app.mode)], app.z.kwh, cur, app.z.kwh * price, cur, price }) catch "";
+                _ = p.txt(0, line, Style.dim_);
+                p.nl();
+            } else if (pw.total) |t| {
+                const wall_known = std.mem.eql(u8, pw.label, "whole Mac");
+                const base = app.info.num("baseline_watts") orelse 30;
+                const eff = app.info.num("psu_efficiency") orelse 0.9;
+                const wall = if (app.dir.get("p.wall")) |pl| pl else if (wall_known) t else (t + base) / eff;
+                const line = std.fmt.bufPrint(&cb, "{s}{d:.3}/h · {s}{d:.2}/day at {s}{d:.0}W{s}", .{ cur, wall / 1000 * price, cur, wall * 24 / 1000 * price, if (app.dir.get("p.wall") != null or wall_known) "" else "≈", wall, if (app.dir.get("p.wall") != null) " wall" else if (wall_known) "" else " wall est." }) catch "";
+                _ = p.txt(0, line, Style.dim_);
+                p.nl();
+            }
+        }
+        if (pw.note.len > 0) {
+            _ = p.txt(0, pw.note, Style.dim_);
+            p.nl();
+        }
+    }
+
+    fn netPanel(app: *App, p: *P, gh: usize) void {
+        section(p, "Network");
+        const d = app.derive(&app.dir);
+        var b1: [24]u8 = undefined;
+        var b2: [24]u8 = undefined;
+        const half = p.w / 2;
+        var x = p.txt(0, "▼ ", Style.fgc(.cyan));
+        _ = p.txt(x, human(&b1, d.rx orelse 0, "/s"), Style.bold_);
+        x = half;
+        x += p.txt(x, "▲ ", Style.fgc(.magenta));
+        _ = p.txt(x, human(&b2, d.tx orelse 0, "/s"), Style.bold_);
+        p.nl();
+        const nh: usize = if (gh > 0) @max(1, gh / 2) else 1;
+        var top: f64 = 1;
+        if (app.zoomed()) {
+            const zr = ZSrc{ .v = app.z.rx[0..app.z.n] };
+            const zt = ZSrc{ .v = app.z.tx[0..app.z.n] };
+            top = @max(1, @max(zr.max(p.w), zt.max(p.w)));
+            graph(p, zr, nh, top, Style.fgc(.cyan));
+            graph(p, zt, nh, top, Style.fgc(.magenta));
+        } else {
+            top = @max(1, @max(app.h_rx.max(p.w), app.h_tx.max(p.w)));
+            graph(p, &app.h_rx, nh, top, Style.fgc(.cyan));
+            graph(p, &app.h_tx, nh, top, Style.fgc(.magenta));
+        }
+        var lb: [96]u8 = undefined;
+        var pb: [24]u8 = undefined;
+        var line: []const u8 = std.fmt.bufPrint(&lb, "peak {s}", .{human(&pb, top, "/s")}) catch "";
+        // tailscale separately
+        var ts_rx: ?f64 = null;
+        var ts_tx: ?f64 = null;
+        for (app.dir.names) |name| {
+            if (!std.mem.startsWith(u8, name, "n.tailscale")) continue;
+            if (std.mem.endsWith(u8, name, ".rx")) ts_rx = (ts_rx orelse 0) + (app.dir.get(name) orelse 0) * 1024;
+            if (std.mem.endsWith(u8, name, ".tx")) ts_tx = (ts_tx orelse 0) + (app.dir.get(name) orelse 0) * 1024;
+        }
+        var lb2: [128]u8 = undefined;
+        if (ts_rx != null or ts_tx != null) {
+            var t1: [24]u8 = undefined;
+            var t2: [24]u8 = undefined;
+            line = std.fmt.bufPrint(&lb2, "{s}  ·  tailscale ▼{s} ▲{s}", .{ line, human(&t1, ts_rx orelse 0, "/s"), human(&t2, ts_tx orelse 0, "/s") }) catch line;
+        }
+        if (app.zoomed()) {
+            var lb3: [160]u8 = undefined;
+            var tb1: [24]u8 = undefined;
+            var tb2: [24]u8 = undefined;
+            line = std.fmt.bufPrint(&lb3, "{s}  ·  {s} → {s} ({s})", .{ line, sys.fmtLocal(&tb1, app.z.start)[5..], sys.fmtLocal(&tb2, app.z.end)[5..], app.z.tier[0..app.z.tier_len] }) catch line;
+        }
+        _ = p.txt(0, line, Style.dim_);
+        p.nl();
+    }
+};
+
+var quit_flag: bool = false;
+var wake_fd: c.fd_t = -1;
+
+fn onWinch(sig: c.SIG) callconv(.c) void {
+    if (sig == c.SIG.TERM) quit_flag = true;
+    if (wake_fd >= 0) _ = c.write(wake_fd, "x", 1);
+}
+
+/// Render frames as plain text (testing/screenshots): `vitals --dump 120x40`.
+fn dump(app: *App, spec: []const u8, frames: usize) !void {
+    const x = std.mem.indexOfScalar(u8, spec, 'x') orelse return error.BadSize;
+    const w = try std.fmt.parseInt(usize, spec[0..x], 10);
+    const h = try std.fmt.parseInt(usize, spec[x + 1 ..], 10);
+    try app.scr.resize(w, h);
+    app.connectHost();
+    var out = sys.Out{};
+    defer out.flush();
+    for (0..frames) |_| {
+        // gather ~2 samples
+        const until = sys.monoNs() + 2500 * std.time.ns_per_ms;
+        while (sys.monoNs() < until) {
+            if (app.local != null) {
+                app.localSample();
+                sys.sleepMs(app.interval_s * 1000);
+            } else if (app.conn) |*cn| {
+                _ = cn.fill(200) catch {};
+                app.drainFrames();
+            }
+        }
+        if (app.mode != .live) {
+            app.refreshZoom(app.graphWidth());
+            if (app.conn) |*cn| {
+                const t_end = sys.monoNs() + 3000 * std.time.ns_per_ms;
+                while (app.z.n == 0 and sys.monoNs() < t_end) {
+                    _ = cn.fill(200) catch {};
+                    app.drainFrames();
+                }
+            }
+        }
+        app.draw();
+        for (0..h) |y| {
+            var line: [4096]u8 = undefined;
+            var n: usize = 0;
+            for (0..w) |xx| {
+                const cell = app.scr.back[y * w + xx];
+                n += std.unicode.utf8Encode(cell.ch, line[n..][0..4]) catch 0;
+            }
+            out.write(std.mem.trimEnd(u8, line[0..n], " "));
+            out.write("\n");
+        }
+        out.write("----\n");
+    }
+}
+
+pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
+    var app = App{
+        .gpa = gpa,
+        .cfg = cfg,
+        .scr = .{ .gpa = gpa },
+        .dir = Dir.init(gpa),
+        .jobs = jobsview.View.init(gpa),
+    };
+    defer {
+        app.scr.deinit();
+        app.dir.deinit();
+        app.jobs.deinit();
+        app.stopLocal();
+        if (app.conn) |*cn| cn.deinit();
+        app.hosts.deinit(gpa);
+    }
+    try app.hosts.append(gpa, .{ .name = "local", .addr = cfg.socket });
+    for (cfg.hosts) |h| try app.hosts.append(gpa, h);
+    if (host_arg) |h| {
+        var found = false;
+        for (app.hosts.items, 0..) |x, i| if (std.mem.eql(u8, x.name, h)) {
+            app.host_i = i;
+            found = true;
+        };
+        if (!found) {
+            try app.hosts.append(gpa, .{ .name = h, .addr = h });
+            app.host_i = app.hosts.items.len - 1;
+        }
+    }
+    if (dump_spec) |spec| {
+        if (dump_zoom > 0) app.mode = @enumFromInt(dump_zoom);
+        if (dump_jobs) app.show_jobs = true;
+        return dump(&app, spec, 1);
+    }
+    const t0 = sys.monoNs();
+    try app.run();
+    if (sys.getenv("VITALS_STATS") != null) {
+        const ru = std.posix.getrusage(0);
+        const cpu_us = (ru.utime.sec + ru.stime.sec) * 1000000 + ru.utime.usec + ru.stime.usec;
+        const wall_s = @as(f64, @floatFromInt(sys.monoNs() - t0)) / 1e9;
+        const rss_kib = if (sys.is_macos) @divFloor(ru.maxrss, 1024) else ru.maxrss;
+        sys.eprint("tui: {d:.1}s wall, {d} ms CPU ({d:.3}% of a core), max RSS {d} KiB, {d} frames, {d} bytes out\n", .{ wall_s, @divFloor(cpu_us, 1000), @as(f64, @floatFromInt(cpu_us)) / 1e4 / wall_s, rss_kib, app.frames, app.bytes_out });
+    }
+}
+
+pub var dump_spec: ?[]const u8 = null;
+pub var dump_zoom: u8 = 0;
+pub var dump_jobs: bool = false;

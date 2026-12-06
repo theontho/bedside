@@ -283,6 +283,7 @@ pub const Linux = struct {
     nv_ids: [nvml_mod.max_devs][12]u32 = undefined,
     nv_slow: [nvml_mod.max_devs][3]?f64 = @splat(.{ null, null, null }),
     last_slow_dev: u64 = 0,
+    nv_paged: usize = 0,
     rapl: Rapl = .{},
     last_scan: u64 = 0,
     last_slow: u64 = 0,
@@ -342,6 +343,8 @@ pub const Linux = struct {
         l.readCpuName();
         l.nv = nvml_mod.Nvml.load();
         if (l.nv) |*nv| {
+            _ = nv.read(0, true);
+            l.nv_paged = nvml_mod.Nvml.pageOutInitMemory();
             for (0..nv.n) |i| {
                 const names = [_][]const u8{ "u", "mu", "mem", "memt", "pw", "pl", "t", "sm", "mclk", "thr", "fan", "ps" };
                 const scales = [_]u32{ 1, 1, 1, 1, 10, 1, 1, 1, 1, 1, 1, 1 };
@@ -899,6 +902,7 @@ pub const Linux = struct {
         if (l.rapl.problem.len > 0 and l.rapl.mode == .none) try out.bytes(try std.fmt.bufPrint(&tmp, "note.rapl={s}\n", .{l.rapl.problem}));
         if (l.rapl.mode == .helper) try out.bytes(if (l.rapl.legacy) "rapl=helper-legacy\n" else "rapl=helper\n");
         if (l.rapl.mode == .direct) try out.bytes("rapl=direct\n");
+        if (l.nv_paged > 0) try out.bytes(try std.fmt.bufPrint(&tmp, "nvml_paged_kib={d}\n", .{l.nv_paged / 1024}));
     }
 };
 

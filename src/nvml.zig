@@ -112,6 +112,37 @@ pub const Nvml = struct {
         return self;
     }
 
+    /// nvmlInit touches ~18 MiB of libnvidia-ml's .bss and never reads it
+    /// again. Ask the kernel to page those anonymous mappings out
+    /// (MADV_PAGEOUT, Linux 5.4+): contents are preserved in swap/zram, where
+    /// zero pages cost nothing. Without swap this is a no-op.
+    pub fn pageOutInitMemory() usize {
+        const builtin = @import("builtin");
+        if (builtin.os.tag != .linux) return 0;
+        const sys = @import("sys.zig");
+        var mb: [65536]u8 = undefined;
+        const fd = sys.openRead("/proc/self/maps") catch return 0;
+        defer sys.close(fd);
+        const maps = sys.preadAll(fd, &mb) catch return 0;
+        var it = std.mem.splitScalar(u8, maps, '\n');
+        var prev_nv = false;
+        var total: usize = 0;
+        while (it.next()) |l| {
+            var f = std.mem.tokenizeScalar(u8, l, ' ');
+            const range = f.next() orelse continue;
+            for (0..4) |_| _ = f.next();
+            const path = f.next() orelse "";
+            const dash = std.mem.indexOfScalar(u8, range, '-') orelse continue;
+            const lo = std.fmt.parseInt(usize, range[0..dash], 16) catch continue;
+            const hi = std.fmt.parseInt(usize, range[dash + 1 ..], 16) catch continue;
+            if (path.len == 0 and prev_nv and hi - lo >= 1 << 20) {
+                if (c.madvise(@ptrFromInt(lo), hi - lo, 21) == 0) total += hi - lo;
+            }
+            prev_nv = std.mem.indexOf(u8, path, "libnvidia-ml") != null or std.mem.indexOf(u8, path, "libcuda") != null;
+        }
+        return total;
+    }
+
     fn strip(s: []const u8, prefix: []const u8) []const u8 {
         return if (std.mem.startsWith(u8, s, prefix)) s[prefix.len..] else s;
     }

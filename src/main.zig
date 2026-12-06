@@ -63,7 +63,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
     const cmd: []const u8 = if (argv.len > 1 and argv[1][0] != '-') argv[1] else "tui";
     const eql = std.mem.eql;
-    if (eql(u8, cmd, "daemon")) {
+    if (eql(u8, cmd, "tui")) {
+        const tui = @import("tui.zig");
+        tui.dump_spec = args.opt("--dump");
+        if (args.opt("--zoom")) |z| tui.dump_zoom = std.fmt.parseInt(u8, z, 10) catch 0;
+        tui.dump_jobs = args.flag("--jobs");
+        try tui.main(gpa, &cfg, args.opt("--host"));
+    } else if (eql(u8, cmd, "daemon")) {
         daemon.main(gpa, &cfg) catch std.process.exit(1);
     } else if (eql(u8, cmd, "bench-sample")) {
         try benchSample(gpa, &args);
@@ -124,5 +130,6 @@ test {
     _ = @import("parse.zig");
     _ = @import("config.zig");
     _ = @import("proto.zig");
+    _ = @import("term.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");
 }
