@@ -330,3 +330,62 @@ test "parseDuration" {
     try std.testing.expectEqual(@as(?i64, 1800), parseDuration("30m"));
     try std.testing.expectEqual(@as(?i64, null), parseDuration("x"));
 }
+
+pub const Tm = extern struct {
+    sec: c_int,
+    min: c_int,
+    hour: c_int,
+    mday: c_int,
+    mon: c_int,
+    year: c_int,
+    wday: c_int,
+    yday: c_int,
+    isdst: c_int,
+    gmtoff: c_long,
+    zone: ?[*:0]const u8,
+};
+extern "c" fn localtime_r(t: *const c.time_t, out: *Tm) ?*Tm;
+extern "c" fn mktime(tm: *Tm) c.time_t;
+
+pub fn localTm(t: i64) Tm {
+    var tm: Tm = std.mem.zeroes(Tm);
+    const tt: c.time_t = @intCast(t);
+    _ = localtime_r(&tt, &tm);
+    return tm;
+}
+
+/// "2026-12-06 14:05" in local time.
+pub fn fmtLocal(buf: []u8, t: i64) []const u8 {
+    const tm = localTm(t);
+    return std.fmt.bufPrint(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ @as(u32, @intCast(tm.year + 1900)), @as(u32, @intCast(tm.mon + 1)), @as(u32, @intCast(tm.mday)), @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)) }) catch "?";
+}
+
+/// Parse an absolute time: epoch seconds, "YYYY-MM-DD", "YYYY-MM-DDTHH:MM[:SS]" (local).
+pub fn parseTime(s: []const u8, now_s: i64) ?i64 {
+    if (parseDuration(s)) |d| {
+        // a bare number is epoch seconds when it's large
+        if (std.mem.indexOfAny(u8, s, "smhdwy") == null and d > 1_000_000_000) return d;
+        return now_s - d;
+    }
+    if (s.len < 10 or s[4] != '-' or s[7] != '-') return null;
+    var tm: Tm = std.mem.zeroes(Tm);
+    tm.year = (std.fmt.parseInt(c_int, s[0..4], 10) catch return null) - 1900;
+    tm.mon = (std.fmt.parseInt(c_int, s[5..7], 10) catch return null) - 1;
+    tm.mday = std.fmt.parseInt(c_int, s[8..10], 10) catch return null;
+    tm.isdst = -1;
+    if (s.len >= 16 and (s[10] == 'T' or s[10] == ' ')) {
+        tm.hour = std.fmt.parseInt(c_int, s[11..13], 10) catch return null;
+        tm.min = std.fmt.parseInt(c_int, s[14..16], 10) catch return null;
+        if (s.len >= 19) tm.sec = std.fmt.parseInt(c_int, s[17..19], 10) catch 0;
+    }
+    return @intCast(mktime(&tm));
+}
+
+pub fn humanBytes(buf: []u8, n: f64) []const u8 {
+    const units = [_][]const u8{ "B", "KiB", "MiB", "GiB", "TiB" };
+    var v = n;
+    var i: usize = 0;
+    while (@abs(v) >= 1024 and i + 1 < units.len) : (i += 1) v /= 1024;
+    if (i == 0) return std.fmt.bufPrint(buf, "{d:.0} B", .{v}) catch "?";
+    return std.fmt.bufPrint(buf, "{d:.1} {s}", .{ v, units[i] }) catch "?";
+}

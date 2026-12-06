@@ -47,23 +47,32 @@ pub const Registry = struct {
 
 /// A sample: one value per registry id (MISSING when not measured).
 pub const Sample = struct {
+    gpa: Allocator,
     t: i64 = 0,
     vals: std.ArrayList(i64) = .empty,
 
-    pub fn reset(s: *Sample, gpa: Allocator, n: usize, t: i64) !void {
-        try s.vals.resize(gpa, n);
+    pub fn init(gpa: Allocator) Sample {
+        return .{ .gpa = gpa };
+    }
+    pub fn reset(s: *Sample, n: usize, t: i64) void {
+        s.vals.resize(s.gpa, n) catch {};
         @memset(s.vals.items, MISSING);
         s.t = t;
     }
     pub fn set(s: *Sample, id: u32, v: i64) void {
-        if (id < s.vals.items.len) s.vals.items[id] = v;
+        while (id >= s.vals.items.len) s.vals.append(s.gpa, MISSING) catch return;
+        s.vals.items[id] = v;
     }
+    /// Store a real value: stored = round(v * scale).
     pub fn setF(s: *Sample, id: u32, scale: u32, v: f64) void {
         if (!std.math.isFinite(v)) return;
         s.set(id, @intFromFloat(@round(std.math.clamp(v * @as(f64, @floatFromInt(scale)), -2e9, 2e9))));
     }
-    pub fn deinit(s: *Sample, gpa: Allocator) void {
-        s.vals.deinit(gpa);
+    pub fn get(s: *const Sample, id: u32) i64 {
+        return if (id < s.vals.items.len) s.vals.items[id] else MISSING;
+    }
+    pub fn deinit(s: *Sample) void {
+        s.vals.deinit(s.gpa);
     }
 };
 

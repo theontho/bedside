@@ -1,7 +1,118 @@
 const std = @import("std");
+const sys = @import("sys.zig");
+const config = @import("config.zig");
+const daemon = @import("daemon.zig");
+const status = @import("status.zig");
+
+const usage =
+    \\vitals: compact system stats daemon and TUI
+    \\
+    \\usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
+    \\       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
+    \\       vitals status                                     daemon and storage status
+    \\       vitals summary --since 7d [--json]                metric statistics, power and cost
+    \\       vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
+    \\       vitals export --since 2h [--until T] [--step S] [--metrics a,b] --csv
+    \\       vitals fsck                                       verify stored chunks
+    \\       vitals import-host-telemetry DIR                  import host-telemetry archives
+    \\
+;
+
+pub const Args = struct {
+    list: []const [:0]const u8,
+    i: usize = 0,
+    pub fn next(a: *Args) ?[:0]const u8 {
+        if (a.i >= a.list.len) return null;
+        a.i += 1;
+        return a.list[a.i - 1];
+    }
+    /// Value of --name (or --name=value) anywhere in the arguments.
+    pub fn opt(a: *const Args, name: []const u8) ?[]const u8 {
+        for (a.list, 0..) |x, i| {
+            if (std.mem.eql(u8, x, name) and i + 1 < a.list.len) return a.list[i + 1];
+            if (std.mem.startsWith(u8, x, name) and x.len > name.len and x[name.len] == '=') return x[name.len + 1 ..];
+        }
+        return null;
+    }
+    pub fn flag(a: *const Args, name: []const u8) bool {
+        for (a.list) |x| if (std.mem.eql(u8, x, name)) return true;
+        return false;
+    }
+};
 
 pub fn main(init: std.process.Init.Minimal) !void {
-    _ = init;
+    const gpa = std.heap.c_allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const argv = try init.args.toSlice(arena.allocator());
+    var args = Args{ .list = argv[1..] };
+    if (args.flag("-h") or args.flag("--help")) {
+        sys.writeAll(1, usage) catch {};
+        return;
+    }
+    var cfg = config.load(gpa, args.opt("--config")) catch |e| {
+        sys.eprint("vitals: config: {s}\n", .{@errorName(e)});
+        std.process.exit(2);
+    };
+    defer cfg.deinit();
+    if (args.opt("--data")) |d| cfg.data_dir = d;
+    if (args.opt("--socket")) |s| cfg.socket = s;
+    if (args.opt("--interval")) |s| {
+        cfg.interval = std.fmt.parseInt(u32, s, 10) catch cfg.interval;
+        cfg.tiers.raw.interval = cfg.interval;
+    }
+    const cmd: []const u8 = if (argv.len > 1 and argv[1][0] != '-') argv[1] else "tui";
+    const eql = std.mem.eql;
+    if (eql(u8, cmd, "daemon")) {
+        daemon.main(gpa, &cfg) catch std.process.exit(1);
+    } else if (eql(u8, cmd, "bench-sample")) {
+        try benchSample(gpa, &args);
+    } else if (eql(u8, cmd, "status")) {
+        try status.status(gpa, &cfg, &args);
+    } else if (eql(u8, cmd, "fsck")) {
+        const bad = try status.fsck(gpa, &cfg);
+        if (bad > 0) std.process.exit(1);
+    } else {
+        sys.eprint("vitals: unknown command '{s}'\n\n{s}", .{ cmd, usage });
+        std.process.exit(2);
+    }
+}
+
+fn benchSample(gpa: std.mem.Allocator, args: *Args) !void {
+    const series = @import("series.zig");
+    const collect = @import("collect.zig");
+    const n = std.fmt.parseInt(usize, args.opt("-n") orelse "20", 10) catch 20;
+    var reg = series.Registry.init(gpa);
+    defer reg.deinit();
+    var col = try collect.Collector.init(gpa, &reg);
+    defer col.deinit();
+    var s = series.Sample.init(gpa);
+    defer s.deinit();
+    s.reset(reg.count(), sys.now());
+    try col.sample(&s);
+    if (sys.is_linux) @import("collect_linux.zig").Linux.profile = true;
+    const t0 = sys.monoNs();
+    const r0 = std.posix.getrusage(0);
+    for (0..n) |_| {
+        sys.sleepMs(100);
+        s.reset(reg.count(), sys.now());
+        try col.sample(&s);
+    }
+    const el = sys.monoNs() - t0 - n * 100 * std.time.ns_per_ms;
+    var out = sys.Out{};
+    defer out.flush();
+    const r1 = std.posix.getrusage(0);
+    const cpu_us = (r1.utime.sec - r0.utime.sec + r1.stime.sec - r0.stime.sec) * 1000000 + (r1.utime.usec - r0.utime.usec) + (r1.stime.usec - r0.stime.usec);
+    out.print("{d} series, {d} samples, avg {d} us/sample wall, {d} us/sample CPU\n", .{ reg.count(), n, el / n / 1000, @divFloor(cpu_us, @as(i64, @intCast(n))) });
+    if (sys.is_linux) {
+        const names = [_][]const u8{ "temps", "rapl", "nvml", "amd", "procs", "stat", "psi", "mem", "disk+net" };
+        for (names, 0..) |nm, i| out.print("  {s:<9} {d} us\n", .{ nm, @import("collect_linux.zig").Linux.prof_ns[i] / n / 1000 });
+    }
+    for (reg.list.items, 0..) |sr, i| {
+        const v = s.get(@intCast(i));
+        if (v == series.MISSING) out.print("{s}=-  ", .{sr.name}) else out.print("{s}={d}/{d}  ", .{ sr.name, v, sr.scale });
+    }
+    out.print("\n", .{});
 }
 
 test {
@@ -10,4 +121,8 @@ test {
     _ = @import("sys.zig");
     _ = @import("series.zig");
     _ = @import("db.zig");
+    _ = @import("parse.zig");
+    _ = @import("config.zig");
+    _ = @import("proto.zig");
+    if (sys.is_linux) _ = @import("collect_linux.zig");
 }
