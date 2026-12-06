@@ -1,0 +1,610 @@
+//! Chunk files, rollup tiers, retention and range queries. See docs/FORMAT.md.
+const std = @import("std");
+const codec = @import("codec.zig");
+const sys = @import("sys.zig");
+const Allocator = std.mem.Allocator;
+const Buf = codec.Buf;
+const MISSING = codec.MISSING;
+
+pub const magic = "VTLC";
+pub const version: u16 = 1;
+pub const Kind = enum(u8) { raw = 0, rollup = 1 };
+
+/// Rollup columns per series.
+pub const col_n = 0;
+pub const col_min = 1;
+pub const col_avg = 2;
+pub const col_max = 3;
+
+pub const Tier = struct {
+    name: []const u8,
+    interval: u32, // seconds per slot (raw tier: sampling interval)
+    chunk_secs: u32,
+    retention: i64, // seconds
+
+    pub fn slots(t: Tier) u32 {
+        return t.chunk_secs / t.interval;
+    }
+    pub fn chunkStart(t: Tier, ts: i64) i64 {
+        return ts - @mod(ts, @as(i64, t.chunk_secs));
+    }
+};
+
+pub const Tiers = struct {
+    raw: Tier = .{ .name = "raw", .interval = 1, .chunk_secs = 3600, .retention = 30 * 86400 },
+    m1: Tier = .{ .name = "1m", .interval = 60, .chunk_secs = 86400, .retention = 2 * 365 * 86400 },
+    m15: Tier = .{ .name = "15m", .interval = 900, .chunk_secs = 7 * 86400, .retention = 10 * 365 * 86400 },
+
+    pub fn rollups(t: *const Tiers) [2]Tier {
+        return .{ t.m1, t.m15 };
+    }
+};
+
+// ---------------------------------------------------------------- writer
+
+pub const ChunkWriter = struct {
+    out: Buf,
+    body: Buf,
+    scratch: *codec.Scratch,
+    nseries: u32 = 0,
+    ncols: u8,
+
+    pub fn init(gpa: Allocator, scratch: *codec.Scratch, kind: Kind, start: i64, interval: u32, slots: u32) !ChunkWriter {
+        var w = ChunkWriter{ .out = Buf.init(gpa), .body = Buf.init(gpa), .scratch = scratch, .ncols = if (kind == .raw) 1 else 4 };
+        try w.out.bytes(magic);
+        try w.out.int(u16, version);
+        try w.out.byte(@intFromEnum(kind));
+        try w.out.byte(0);
+        try w.out.int(i64, start);
+        try w.out.int(u32, interval);
+        try w.out.int(u32, slots);
+        try w.out.int(u32, 0); // nseries, patched in finish
+        return w;
+    }
+
+    pub fn deinit(w: *ChunkWriter) void {
+        w.out.deinit();
+        w.body.deinit();
+    }
+
+    pub fn addSeries(w: *ChunkWriter, name: []const u8, scale: u32, cols: []const []const i64) !void {
+        std.debug.assert(cols.len == w.ncols);
+        w.body.clear();
+        for (cols) |col| try codec.encodeColumn(w.scratch, &w.body, col);
+        try w.out.str(name);
+        try w.out.varint(scale);
+        try w.out.byte(w.ncols);
+        try w.out.varint(w.body.len());
+        try w.out.bytes(w.body.items());
+        w.nseries += 1;
+    }
+
+    /// Patch the series count, append the CRC; returns the encoded file.
+    pub fn finish(w: *ChunkWriter) ![]const u8 {
+        std.mem.writeInt(u32, w.out.items()[24..28], w.nseries, .little);
+        const crc = std.hash.Crc32.hash(w.out.items());
+        try w.out.int(u32, crc);
+        return w.out.items();
+    }
+};
+
+pub const header_len = 28;
+
+// ---------------------------------------------------------------- reader
+
+pub const Entry = struct {
+    name: []const u8,
+    scale: u32,
+    ncols: u8,
+    body: []const u8,
+};
+
+pub const ChunkReader = struct {
+    data: []const u8,
+    kind: Kind,
+    start: i64,
+    interval: u32,
+    slots: u32,
+    nseries: u32,
+    r: codec.Reader,
+    seen: u32 = 0,
+
+    pub fn open(data: []const u8) codec.Error!ChunkReader {
+        if (data.len < header_len + 4) return error.Corrupt;
+        if (!std.mem.eql(u8, data[0..4], magic)) return error.Corrupt;
+        const body = data[0 .. data.len - 4];
+        const crc = std.mem.readInt(u32, data[data.len - 4 ..][0..4], .little);
+        if (std.hash.Crc32.hash(body) != crc) return error.Corrupt;
+        var r = codec.Reader.init(body);
+        _ = try r.take(4);
+        if (try r.int(u16) != version) return error.Corrupt;
+        const kind = std.enums.fromInt(Kind, try r.byte()) orelse return error.Corrupt;
+        _ = try r.byte();
+        const start = try r.int(i64);
+        const interval = try r.int(u32);
+        const slots = try r.int(u32);
+        const nseries = try r.int(u32);
+        if (interval == 0 or slots == 0 or slots > 1 << 20) return error.Corrupt;
+        return .{ .data = data, .kind = kind, .start = start, .interval = interval, .slots = slots, .nseries = nseries, .r = r };
+    }
+
+    pub fn next(cr: *ChunkReader) codec.Error!?Entry {
+        if (cr.seen >= cr.nseries) return null;
+        const name = try cr.r.str();
+        const scale = try cr.r.varint();
+        const ncols = try cr.r.byte();
+        const blen = try cr.r.varint();
+        if (blen > cr.r.rest()) return error.Corrupt;
+        const body = try cr.r.take(@intCast(blen));
+        cr.seen += 1;
+        if (ncols != (if (cr.kind == .raw) @as(u8, 1) else 4)) return error.Corrupt;
+        return .{ .name = name, .scale = @intCast(@min(scale, std.math.maxInt(u32))), .ncols = ncols, .body = body };
+    }
+
+    pub fn end(cr: *const ChunkReader) i64 {
+        return cr.start + @as(i64, cr.slots) * cr.interval;
+    }
+};
+
+/// Decode all columns of an entry. `outs.len` must equal e.ncols, each of slot length.
+pub fn decodeEntry(e: Entry, outs: [][]i64, u: *std.ArrayList(u64), gpa: Allocator) codec.Error!void {
+    var r = codec.Reader.init(e.body);
+    for (outs) |o| try codec.decodeColumn(&r, o, u, gpa);
+}
+
+// ---------------------------------------------------------------- paths
+
+pub fn tierDir(buf: []u8, root: []const u8, tier: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, "{s}/{s}", .{ root, tier }) catch unreachable;
+}
+
+pub fn chunkName(buf: []u8, start: i64) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}.vch", .{start}) catch unreachable;
+}
+
+/// Parse "<start>.vch".
+pub fn parseChunkName(name: []const u8) ?i64 {
+    if (!std.mem.endsWith(u8, name, ".vch")) return null;
+    return std.fmt.parseInt(i64, name[0 .. name.len - 4], 10) catch null;
+}
+
+/// Sorted chunk start times in a tier directory.
+pub fn listChunks(gpa: Allocator, dir: []const u8) ![]i64 {
+    var list: std.ArrayList(i64) = .empty;
+    errdefer list.deinit(gpa);
+    var it = sys.DirIter.open(dir) orelse return list.toOwnedSlice(gpa);
+    defer it.close();
+    while (it.next()) |name| {
+        if (parseChunkName(name)) |s| try list.append(gpa, s);
+    }
+    std.mem.sort(i64, list.items, {}, std.sort.asc(i64));
+    return list.toOwnedSlice(gpa);
+}
+
+pub fn readChunk(gpa: Allocator, dir: []const u8, start: i64) ![]u8 {
+    var pbuf: [1024]u8 = undefined;
+    const p = try sys.fmtz(&pbuf, "{s}/{d}.vch", .{ dir, start });
+    return sys.readFileAlloc(gpa, p, 256 << 20);
+}
+
+// ---------------------------------------------------------------- rollups
+
+/// One raw series as input to rollups (slots at raw interval).
+pub const RawSeries = struct {
+    name: []const u8,
+    scale: u32,
+    vals: []const i64,
+};
+
+/// Merge buckets computed from a raw window into the rollup chunk for `tier`.
+/// The raw window starts at `raw_start` with `raw_interval` seconds per slot.
+/// Rewrites the tier chunk atomically. Streams one series at a time.
+pub fn rollupInto(
+    gpa: Allocator,
+    scratch: *codec.Scratch,
+    root: []const u8,
+    tier: Tier,
+    raw_start: i64,
+    raw_interval: u32,
+    raw: []const RawSeries,
+) !void {
+    var dbuf: [1024]u8 = undefined;
+    const dir = tierDir(&dbuf, root, tier.name);
+    try sys.mkdirp(dir);
+    const cstart = tier.chunkStart(raw_start);
+    const slots = tier.slots();
+    const raw_len: usize = if (raw.len > 0) raw[0].vals.len else 0;
+    const raw_end = raw_start + @as(i64, @intCast(raw_len)) * raw_interval;
+
+    const old_data: ?[]u8 = readChunk(gpa, dir, cstart) catch null;
+    defer if (old_data) |d| gpa.free(d);
+    var old: ?ChunkReader = null;
+    if (old_data) |d| {
+        old = ChunkReader.open(d) catch blk: {
+            preserveCorrupt(dir, cstart);
+            break :blk null;
+        };
+        if (old) |o| if (o.slots != slots or o.interval != tier.interval or o.start != cstart or o.kind != .rollup) {
+            preserveCorrupt(dir, cstart);
+            old = null;
+        };
+    }
+
+    var w = try ChunkWriter.init(gpa, scratch, .rollup, cstart, tier.interval, slots);
+    defer w.deinit();
+    const colbuf = try gpa.alloc(i64, 4 * @as(usize, slots));
+    defer gpa.free(colbuf);
+    var cols: [4][]i64 = .{ colbuf[0..slots], colbuf[slots .. 2 * slots], colbuf[2 * slots .. 3 * slots], colbuf[3 * slots ..] };
+    var u: std.ArrayList(u64) = .empty;
+    defer u.deinit(gpa);
+    const used = try gpa.alloc(bool, raw.len);
+    defer gpa.free(used);
+    @memset(used, false);
+
+    if (old) |*o| {
+        while (o.next() catch null) |e| {
+            decodeEntry(e, &cols, &u, gpa) catch continue;
+            var scale = e.scale;
+            for (raw, 0..) |rs, i| {
+                if (!used[i] and std.mem.eql(u8, rs.name, e.name)) {
+                    used[i] = true;
+                    bucketize(&cols, cstart, tier.interval, rs.vals, raw_start, raw_interval, e.scale, rs.scale);
+                    scale = e.scale;
+                    break;
+                }
+            }
+            try w.addSeries(e.name, scale, &cols);
+        }
+    }
+    for (raw, 0..) |rs, i| {
+        if (used[i]) continue;
+        var all_missing = true;
+        for (rs.vals) |v| if (v != MISSING) {
+            all_missing = false;
+            break;
+        };
+        if (all_missing) continue;
+        for (&cols) |col| @memset(col, MISSING);
+        bucketize(&cols, cstart, tier.interval, rs.vals, raw_start, raw_interval, rs.scale, rs.scale);
+        try w.addSeries(rs.name, rs.scale, &cols);
+    }
+    _ = raw_end;
+    var nbuf: [64]u8 = undefined;
+    try sys.writeAtomic(dir, chunkName(&nbuf, cstart), try w.finish());
+}
+
+fn rescale(v: i64, from: u32, to: u32) i64 {
+    if (from == to) return v;
+    const f = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(to)) / @as(f64, @floatFromInt(from));
+    return @intFromFloat(@round(f));
+}
+
+/// Overwrite the buckets covered by the raw window with n/min/avg/max of raw values.
+fn bucketize(cols: *[4][]i64, cstart: i64, interval: u32, vals: []const i64, raw_start: i64, raw_interval: u32, to_scale: u32, from_scale: u32) void {
+    const slots = cols[0].len;
+    var i: usize = 0;
+    while (i < vals.len) {
+        const t = raw_start + @as(i64, @intCast(i)) * raw_interval;
+        const b_i = @divFloor(t - cstart, interval);
+        const b_end_t = cstart + (b_i + 1) * interval;
+        var n: i64 = 0;
+        var lo: i64 = std.math.maxInt(i64);
+        var hi: i64 = std.math.minInt(i64);
+        var sum: i128 = 0;
+        while (i < vals.len and raw_start + @as(i64, @intCast(i)) * raw_interval < b_end_t) : (i += 1) {
+            const v = vals[i];
+            if (v == MISSING) continue;
+            n += 1;
+            lo = @min(lo, v);
+            hi = @max(hi, v);
+            sum += v;
+        }
+        if (b_i < 0 or b_i >= slots) continue;
+        const b: usize = @intCast(b_i);
+        if (n == 0) {
+            // keep whatever an earlier merge stored for this bucket
+            continue;
+        }
+        const avg: i64 = @intCast(@divFloor(sum * 2 + n, 2 * @as(i128, n)));
+        cols[col_n][b] = n;
+        cols[col_min][b] = rescale(lo, from_scale, to_scale);
+        cols[col_avg][b] = rescale(avg, from_scale, to_scale);
+        cols[col_max][b] = rescale(hi, from_scale, to_scale);
+    }
+}
+
+/// Move an unreadable chunk aside (name.bad) instead of overwriting it.
+pub fn preserveCorrupt(dir: []const u8, start: i64) void {
+    var a: [1024]u8 = undefined;
+    var b: [1024]u8 = undefined;
+    const from = sys.fmtz(&a, "{s}/{d}.vch", .{ dir, start }) catch return;
+    const to = sys.fmtz(&b, "{s}/{d}.vch.bad", .{ dir, start }) catch return;
+    _ = sys.c.rename(from.ptr, to.ptr);
+}
+
+// ---------------------------------------------------------------- retention
+
+/// Delete chunks whose whole span is older than now - retention. Returns count removed.
+pub fn applyRetention(gpa: Allocator, root: []const u8, tier: Tier, now: i64) !usize {
+    var dbuf: [1024]u8 = undefined;
+    const dir = tierDir(&dbuf, root, tier.name);
+    const starts = try listChunks(gpa, dir);
+    defer gpa.free(starts);
+    var removed: usize = 0;
+    for (starts) |s| {
+        if (s + tier.chunk_secs <= now - tier.retention) {
+            var pbuf: [1024]u8 = undefined;
+            const p = try sys.fmtz(&pbuf, "{s}/{d}.vch", .{ dir, s });
+            sys.unlink(p);
+            removed += 1;
+        }
+    }
+    return removed;
+}
+
+// ---------------------------------------------------------------- queries
+
+pub const Agg = struct {
+    n: i64 = 0,
+    min: i64 = std.math.maxInt(i64),
+    max: i64 = std.math.minInt(i64),
+    sum: f64 = 0,
+
+    pub fn addRaw(a: *Agg, v: i64) void {
+        a.n += 1;
+        a.min = @min(a.min, v);
+        a.max = @max(a.max, v);
+        a.sum += @floatFromInt(v);
+    }
+    pub fn addRollup(a: *Agg, n: i64, lo: i64, mean: i64, hi: i64) void {
+        a.n += n;
+        a.min = @min(a.min, lo);
+        a.max = @max(a.max, hi);
+        a.sum += @as(f64, @floatFromInt(mean)) * @as(f64, @floatFromInt(n));
+    }
+    pub fn avg(a: Agg) ?f64 {
+        if (a.n == 0) return null;
+        return a.sum / @as(f64, @floatFromInt(a.n));
+    }
+};
+
+pub const SeriesResult = struct {
+    name: []const u8,
+    scale: u32 = 1,
+    aggs: []Agg,
+};
+
+pub const Result = struct {
+    gpa: Allocator,
+    start: i64,
+    step: u32,
+    nb: usize,
+    series: []SeriesResult,
+    tier: []const u8,
+
+    pub fn deinit(r: *Result) void {
+        for (r.series) |s| {
+            r.gpa.free(s.aggs);
+            r.gpa.free(s.name);
+        }
+        r.gpa.free(r.series);
+    }
+
+    pub fn find(r: *const Result, name: []const u8) ?*const SeriesResult {
+        for (r.series) |*s| if (std.mem.eql(u8, s.name, name)) return s;
+        return null;
+    }
+
+    /// Add raw slots (e.g. from the in-memory open chunk) into the buckets.
+    pub fn addRawSlots(r: *Result, si: usize, start: i64, interval: u32, vals: anytype, scale: u32) void {
+        const s = &r.series[si];
+        if (s.scale == 0) s.scale = scale;
+        for (vals, 0..) |v_any, i| {
+            const v: i64 = v_any;
+            if (v == MISSING or v == std.math.minInt(i32)) continue;
+            const t = start + @as(i64, @intCast(i)) * interval;
+            if (t < r.start) continue;
+            const b = @divFloor(t - r.start, @as(i64, r.step));
+            if (b >= r.nb) continue;
+            s.aggs[@intCast(b)].addRaw(rescale(v, scale, s.scale));
+        }
+    }
+};
+
+pub fn newResult(gpa: Allocator, names: []const []const u8, start: i64, end: i64, step_in: u32, tier: []const u8) !Result {
+    const step: u32 = @max(step_in, 1);
+    const span = @max(end - start, 0);
+    const nb: usize = @intCast(@divFloor(span + step - 1, step));
+    const series = try gpa.alloc(SeriesResult, names.len);
+    for (names, series) |n, *s| {
+        s.* = .{ .name = try gpa.dupe(u8, n), .scale = 0, .aggs = try gpa.alloc(Agg, nb) };
+        @memset(s.aggs, .{});
+    }
+    return .{ .gpa = gpa, .start = start, .step = step, .nb = nb, .series = series, .tier = tier };
+}
+
+/// Choose the coarsest tier with slot interval <= step that still retains `start`.
+pub fn pickTier(tiers: *const Tiers, start: i64, step: u32, now: i64) Tier {
+    const all = [_]Tier{ tiers.raw, tiers.m1, tiers.m15 };
+    var i: usize = all.len;
+    while (i > 0) {
+        i -= 1;
+        const t = all[i];
+        if (t.interval <= step and start >= now - t.retention) return t;
+    }
+    // Step finer than any tier that still holds the data: use the finest that does.
+    for (all) |t| if (start >= now - t.retention) return t;
+    return tiers.m15;
+}
+
+/// Fill `res` from chunk files of `tier` under root.
+pub fn queryFiles(gpa: Allocator, root: []const u8, tier: Tier, res: *Result) !void {
+    var dbuf: [1024]u8 = undefined;
+    const dir = tierDir(&dbuf, root, tier.name);
+    const starts = try listChunks(gpa, dir);
+    defer gpa.free(starts);
+    const end = res.start + @as(i64, @intCast(res.nb)) * res.step;
+    var cols_buf: std.ArrayList(i64) = .empty;
+    defer cols_buf.deinit(gpa);
+    var u: std.ArrayList(u64) = .empty;
+    defer u.deinit(gpa);
+    for (starts) |s| {
+        if (s >= end or s + tier.chunk_secs <= res.start) continue;
+        const data = readChunk(gpa, dir, s) catch continue;
+        defer gpa.free(data);
+        var cr = ChunkReader.open(data) catch continue;
+        while (cr.next() catch null) |e| {
+            const si = blk: {
+                for (res.series, 0..) |rs, i| if (std.mem.eql(u8, rs.name, e.name)) break :blk i;
+                continue;
+            };
+            const slots: usize = cr.slots;
+            try cols_buf.resize(gpa, slots * e.ncols);
+            var outs: [4][]i64 = undefined;
+            for (0..e.ncols) |k| outs[k] = cols_buf.items[k * slots .. (k + 1) * slots];
+            decodeEntry(e, outs[0..e.ncols], &u, gpa) catch continue;
+            const sr = &res.series[si];
+            if (sr.scale == 0) sr.scale = e.scale;
+            for (0..slots) |i| {
+                const t = cr.start + @as(i64, @intCast(i)) * cr.interval;
+                if (t < res.start or t >= end) continue;
+                const b: usize = @intCast(@divFloor(t - res.start, @as(i64, res.step)));
+                if (cr.kind == .raw) {
+                    const v = outs[0][i];
+                    if (v == MISSING) continue;
+                    sr.aggs[b].addRaw(rescale(v, e.scale, sr.scale));
+                } else {
+                    const n = outs[col_n][i];
+                    if (n == MISSING or n <= 0) continue;
+                    sr.aggs[b].addRollup(n, rescale(outs[col_min][i], e.scale, sr.scale), rescale(outs[col_avg][i], e.scale, sr.scale), rescale(outs[col_max][i], e.scale, sr.scale));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+pub fn tmpDir(buf: []u8, tag: []const u8) ![]const u8 {
+    const base = sys.getenv("TMPDIR") orelse "/tmp";
+    const p = try std.fmt.bufPrint(buf, "{s}/vitals-test-{s}-{d}-{d}", .{ std.mem.trimEnd(u8, base, "/"), tag, sys.c.getpid(), @as(u64, @truncate(sys.monoNs())) });
+    try sys.mkdirp(p);
+    return p;
+}
+
+pub fn rmTree(path: []const u8) void {
+    var it = sys.DirIter.open(path) orelse return;
+    var names: [256][256]u8 = undefined;
+    var lens: [256]usize = undefined;
+    var n: usize = 0;
+    while (it.next()) |name| {
+        if (n == names.len) break;
+        @memcpy(names[n][0..name.len], name);
+        lens[n] = name.len;
+        n += 1;
+    }
+    it.close();
+    for (0..n) |i| {
+        var buf: [1024]u8 = undefined;
+        const p = sys.fmtz(&buf, "{s}/{s}", .{ path, names[i][0..lens[i]] }) catch continue;
+        if (sys.c.unlink(p.ptr) != 0) rmTree(p);
+    }
+    var buf: [1024]u8 = undefined;
+    const p = sys.z(&buf, path) catch return;
+    _ = sys.c.rmdir(p.ptr);
+}
+
+test "chunk write/read round trip and crc" {
+    const gpa = testing.allocator;
+    var s = codec.Scratch.init(gpa);
+    defer s.deinit();
+    var w = try ChunkWriter.init(gpa, &s, .raw, 3600, 1, 3600);
+    defer w.deinit();
+    var a: [3600]i64 = undefined;
+    for (&a, 0..) |*v, i| v.* = @intCast(i % 100);
+    var b: [3600]i64 = undefined;
+    @memset(&b, MISSING);
+    b[5] = -7;
+    try w.addSeries("cpu", 10, &.{&a});
+    try w.addSeries("n.eth0.rx", 1, &.{&b});
+    const data = try w.finish();
+    var cr = try ChunkReader.open(data);
+    try testing.expectEqual(@as(u32, 2), cr.nseries);
+    var out: [3600]i64 = undefined;
+    var u: std.ArrayList(u64) = .empty;
+    defer u.deinit(gpa);
+    var outs = [_][]i64{&out};
+    const e1 = (try cr.next()).?;
+    try testing.expectEqualStrings("cpu", e1.name);
+    try testing.expectEqual(@as(u32, 10), e1.scale);
+    try decodeEntry(e1, &outs, &u, gpa);
+    try testing.expectEqualSlices(i64, &a, &out);
+    const e2 = (try cr.next()).?;
+    try decodeEntry(e2, &outs, &u, gpa);
+    try testing.expectEqualSlices(i64, &b, &out);
+    try testing.expect((try cr.next()) == null);
+    // flip a byte: CRC must catch it
+    const copy = try gpa.dupe(u8, data);
+    defer gpa.free(copy);
+    copy[40] ^= 0x10;
+    try testing.expectError(error.Corrupt, ChunkReader.open(copy));
+}
+
+test "rollups merge hours and queries read them" {
+    const gpa = testing.allocator;
+    var pbuf: [512]u8 = undefined;
+    const root = try tmpDir(&pbuf, "rollup");
+    defer rmTree(root);
+    var s = codec.Scratch.init(gpa);
+    defer s.deinit();
+    const tiers = Tiers{};
+    const day: i64 = 1_796_515_200; // a UTC midnight
+    var vals: [3600]i64 = undefined;
+    // hour 0: ramp 0..3599 ; hour 1: constant 50 with a gap
+    for (&vals, 0..) |*v, i| v.* = @intCast(i);
+    try rollupInto(gpa, &s, root, tiers.m1, day, 1, &.{.{ .name = "x", .scale = 1, .vals = &vals }});
+    try rollupInto(gpa, &s, root, tiers.m15, day, 1, &.{.{ .name = "x", .scale = 1, .vals = &vals }});
+    for (&vals, 0..) |*v, i| v.* = if (i < 600) MISSING else 50;
+    try rollupInto(gpa, &s, root, tiers.m1, day + 3600, 1, &.{ .{ .name = "x", .scale = 1, .vals = &vals }, .{ .name = "y", .scale = 10, .vals = &vals } });
+
+    var res = try newResult(gpa, &.{ "x", "y", "z" }, day, day + 7200, 60, "1m");
+    defer res.deinit();
+    try queryFiles(gpa, root, tiers.m1, &res);
+    const x = res.find("x").?;
+    try testing.expectEqual(@as(i64, 60), x.aggs[0].n);
+    try testing.expectEqual(@as(i64, 0), x.aggs[0].min);
+    try testing.expectEqual(@as(i64, 59), x.aggs[0].max);
+    try testing.expectApproxEqAbs(@as(f64, 29.5), x.aggs[0].avg().?, 0.51);
+    try testing.expectEqual(@as(i64, 0), x.aggs[60].n); // gap in hour 1
+    try testing.expectEqual(@as(i64, 50), x.aggs[70].min);
+    const y = res.find("y").?;
+    try testing.expectEqual(@as(u32, 10), y.scale);
+    try testing.expectEqual(@as(i64, 0), y.aggs[0].n);
+    try testing.expectEqual(@as(i64, 60), y.aggs[100].n);
+    try testing.expectEqual(@as(i64, 0), res.find("z").?.aggs[0].n);
+
+    // 15m tier, one bucket of 900 at 2h step
+    var r2 = try newResult(gpa, &.{"x"}, day, day + 3600, 3600, "15m");
+    defer r2.deinit();
+    try queryFiles(gpa, root, tiers.m15, &r2);
+    try testing.expectEqual(@as(i64, 3600), r2.series[0].aggs[0].n);
+    try testing.expectEqual(@as(i64, 3599), r2.series[0].aggs[0].max);
+    try testing.expectApproxEqAbs(@as(f64, 1799.5), r2.series[0].aggs[0].avg().?, 0.6);
+
+    // retention removes old 1m day files
+    var t2 = tiers.m1;
+    t2.retention = 86400;
+    try testing.expectEqual(@as(usize, 0), try applyRetention(gpa, root, t2, day + 86400 + 100));
+    try testing.expectEqual(@as(usize, 1), try applyRetention(gpa, root, t2, day + 2 * 86400 + 100));
+}
+
+test "pickTier" {
+    const t = Tiers{};
+    const now: i64 = 1_800_000_000;
+    try testing.expectEqualStrings("raw", pickTier(&t, now - 3600, 1, now).name);
+    try testing.expectEqualStrings("1m", pickTier(&t, now - 86400, 120, now).name);
+    try testing.expectEqualStrings("1m", pickTier(&t, now - 40 * 86400, 1, now).name);
+    try testing.expectEqualStrings("15m", pickTier(&t, now - 30 * 86400, 3600, now).name);
+}
