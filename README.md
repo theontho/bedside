@@ -38,7 +38,8 @@ every 30 s):
 - CPU: total, per core, and the user/system/iowait/nice split; load; PSI
   pressure.
 - Memory: memory, swap and zram; ZFS ARC.
-- Devices: disks and network. Tailscale is reported separately; virtual
+- Devices: disk I/O (read/write rate, busy %), space per filesystem
+  (`fs.<label>.used/size`, one entry per device, ZFS pool or APFS container), and network. Tailscale is reported separately; virtual
   interfaces are skipped.
 - Temperatures.
 - NVIDIA GPUs through NVML, loaded with dlopen: utilization, memory, power,
@@ -50,11 +51,15 @@ every 30 s):
 
 **macOS** (every 2 s, no sudo):
 - CPU per core with efficiency/performance cluster averages.
-- Memory as Activity Monitor computes it, and swap.
+- Memory as Activity Monitor computes it, split into app, wired, compressed,
+  cached files and free, and swap.
 - Wi-Fi, Ethernet and Tailscale traffic, separately.
 - Disks.
 - From IOReport: CPU, GPU, ANE and DRAM power, and GPU utilization.
-- Whole-machine power from the battery controller.
+- GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics).
+- From the SMC (no sudo): whole-system power (`PSTR`, every sample) and
+  built-in display power (`PDBR`/`PBwo`).
+- Whole-machine power from the battery controller when the SMC is unavailable.
 - Temperatures (IOHID sensors), thermal pressure, battery and AC state.
 
 Nothing spawns a process per sample. Optionally, a Shelly or Tasmota smart

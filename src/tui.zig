@@ -159,6 +159,7 @@ pub const Derived = struct {
     cpu: ?f64 = null,
     gpu: [max_gpus]?f64 = @splat(null),
     watts: ?f64 = null,
+    ram: ?f64 = null, // % of memory used
     rx: ?f64 = null, // bytes/s, physical interfaces
     tx: ?f64 = null,
 };
@@ -208,6 +209,7 @@ pub const App = struct {
     h_cpu: Hist = .{},
     h_gpu: [max_gpus]Hist = @splat(.{}),
     h_watts: Hist = .{},
+    h_ram: Hist = .{},
     h_rx: Hist = .{},
     h_tx: Hist = .{},
     // zoom data (bucketed)
@@ -218,6 +220,7 @@ pub const App = struct {
         cpu: [2048]f32 = undefined,
         gpu: [max_gpus][2048]f32 = undefined,
         watts: [2048]f32 = undefined,
+        ram: [2048]f32 = undefined,
         rx: [2048]f32 = undefined,
         tx: [2048]f32 = undefined,
         kwh: f64 = 0,
@@ -438,6 +441,7 @@ pub const App = struct {
         app.h_cpu.push(d.cpu);
         for (0..max_gpus) |i| app.h_gpu[i].push(d.gpu[i]);
         app.h_watts.push(d.watts);
+        app.h_ram.push(d.ram);
         app.h_rx.push(d.rx);
         app.h_tx.push(d.tx);
     }
@@ -470,7 +474,7 @@ pub const App = struct {
     /// Names of the underlying series needed for graphs (for history queries).
     fn graphNames(app: *App, buf: [][]const u8) [][]const u8 {
         var n: usize = 0;
-        const fixed = [_][]const u8{ "cpu", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.wall" };
+        const fixed = [_][]const u8{ "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.wall" };
         for (fixed) |f| {
             buf[n] = f;
             n += 1;
@@ -491,6 +495,9 @@ pub const App = struct {
     /// Compute Derived from a lookup (current values or one history bucket).
     fn derive(app: *App, look: anytype) Derived {
         var d = Derived{ .cpu = look.get("cpu") };
+        if (look.get("mem.used")) |u| if (look.get("mem.total")) |t| if (t > 0) {
+            d.ram = 100 * u / t;
+        };
         var gd: [max_gpus]GpuDesc = undefined;
         const ng = app.gpus(&gd);
         for (gd[0..ng], 0..) |g, i| {
@@ -527,6 +534,7 @@ pub const App = struct {
             p.add("GPU", look.get("p.gpu"), null);
             if (look.get("p.ane")) |a| if (a > 0.05) p.add("ANE", a, null);
             if (look.get("p.dram")) |a| p.add("DRAM", a, null);
+            if (look.get("p.display")) |a| if (a > 0.05) p.add("Display", a, null);
             var known: f64 = 0;
             for (p.parts[0..p.n]) |pt| known += pt.w orelse 0;
             if (sysw - known > 0.05) p.add("Other", sysw - known, null);
@@ -637,6 +645,7 @@ pub const App = struct {
             app.z.watts[i] = if (d.watts) |x| @floatCast(x) else nan;
             app.z.rx[i] = if (d.rx) |x| @floatCast(x) else nan;
             app.z.tx[i] = if (d.tx) |x| @floatCast(x) else nan;
+            app.z.ram[i] = if (d.ram) |x| @floatCast(x) else nan;
             if (d.watts) |w| kwh += w * @as(f64, @floatFromInt(f.step)) / 3.6e6;
         }
         app.z.kwh = kwh;
@@ -965,6 +974,64 @@ pub const App = struct {
         p.rep(col + n, 0x2591, bw - n, Style.dim_);
     }
 
+    /// macOS RAM as Activity Monitor splits it: app, wired, compressed,
+    /// cached files and free, as one stacked bar plus a legend line.
+    fn ramStacked(p: *P, d: *const Dir, mt: f64, right: []const u8, rw: usize) void {
+        const Seg = struct { name: []const u8, v: f64, st: Style };
+        const app_ = d.get("mem.app") orelse 0;
+        const wired = d.get("mem.wired") orelse 0;
+        const comp = d.get("mem.comp") orelse 0;
+        const free = d.get("mem.free") orelse 0;
+        const cache = @max(0, mt - app_ - wired - comp - free);
+        const segs = [_]Seg{
+            .{ .name = "app", .v = app_, .st = Style.fgc(.yellow) },
+            .{ .name = "wired", .v = wired, .st = Style.fgc(.red) },
+            .{ .name = "comp", .v = comp, .st = Style.fgc(.magenta) },
+            .{ .name = "cache", .v = cache, .st = Style.fgc(.cyan) },
+        };
+        const used = app_ + wired + comp;
+        const pct = 100 * used / mt;
+        var vb: [16]u8 = undefined;
+        const value = std.fmt.bufPrint(&vb, "{d:3.0}%", .{pct}) catch "";
+        const vw = @max(4, ulen(value));
+        const need = 4 + 1 + 1 + vw + 1 + rw;
+        const bw = if (p.w > need + 4) p.w - need else 4;
+        _ = p.txt(0, "RAM", Style.bold_);
+        var x: usize = 5;
+        var acc: f64 = 0;
+        var drawn: usize = 0;
+        for (segs) |sg| {
+            acc += sg.v;
+            const upto: usize = @intFromFloat(@round(std.math.clamp(acc / mt, 0, 1) * @as(f64, @floatFromInt(bw))));
+            if (upto > drawn) {
+                p.rep(x + drawn, 0x2588, upto - drawn, sg.st);
+                drawn = upto;
+            }
+        }
+        if (bw > drawn) p.rep(x + drawn, 0x2591, bw - drawn, Style.dim_);
+        x += bw + 1;
+        x += vw - ulen(value);
+        x += p.txt(x, value, pctColor(pct));
+        x += 1;
+        const rl = ulen(right);
+        if (rw > rl) x += rw - rl;
+        _ = p.txt(x, right, Style.plain);
+        p.nl();
+        // legend
+        var lx: usize = 4;
+        for (segs ++ [_]Seg{.{ .name = "free", .v = free, .st = Style.dim_ }}) |sg| {
+            var hb: [16]u8 = undefined;
+            var tb: [32]u8 = undefined;
+            const t = std.fmt.bufPrint(&tb, "{s} {s}", .{ sg.name, human(&hb, sg.v * 1048576, "") }) catch continue;
+            if (lx > 5) lx += 1;
+            if (lx + 1 + ulen(t) > p.w) break;
+            lx += p.txt(lx, "■", sg.st);
+            lx += p.txt(lx, t, Style.dim_);
+            lx += 1;
+        }
+        p.nl();
+    }
+
     /// LABEL ████░░░ 42% right   (bar fills the width left over).
     fn barLine(p: *P, label: []const u8, pct: ?f64, right: []const u8, rw: usize, value_in: ?[]const u8, lw: usize) void {
         var vb: [16]u8 = undefined;
@@ -1098,7 +1165,7 @@ pub const App = struct {
     fn panels(app: *App, p0: P, gh: usize, heights: []usize) usize {
         var n: usize = 0;
         var i: usize = 0;
-        while (i < 2 + max_gpus + 2) : (i += 1) {
+        while (i < 2 + max_gpus + 3) : (i += 1) {
             const h = app.panel(i, p0, gh);
             if (h == null) continue;
             heights[n] = h.?;
@@ -1107,7 +1174,7 @@ pub const App = struct {
         return n;
     }
 
-    /// Draw panel `idx` (0 cpu, 1..4 gpus, 5 power, 6 network); null if absent.
+    /// Draw panel `idx` (cpu, gpus, power, network, disk); null if absent.
     /// Panel indices are compacted: the k-th existing panel.
     fn panel(app: *App, k: usize, p0: P, gh: usize) ?usize {
         var gd: [max_gpus]GpuDesc = undefined;
@@ -1122,6 +1189,8 @@ pub const App = struct {
             app.powerPanel(&p, gh);
         } else if (k == ng + 2) {
             app.netPanel(&p, gh);
+        } else if (k == ng + 3) {
+            if (!app.diskPanel(&p)) return null;
         } else return null;
         return p.lines;
     }
@@ -1183,7 +1252,13 @@ pub const App = struct {
             var b2: [16]u8 = undefined;
             var rb: [40]u8 = undefined;
             const right = std.fmt.bufPrint(&rb, "{s}/{s}", .{ human(&b1, mu * 1048576, ""), human(&b2, mt * 1048576, "") }) catch "";
-            barLine(p, "RAM", if (mt > 0) 100 * mu / mt else null, right, rw, null, 4);
+            if (d.get("mem.app") != null and mt > 0) {
+                ramStacked(p, d, mt, right, rw);
+            } else barLine(p, "RAM", if (mt > 0) 100 * mu / mt else null, right, rw, null, 4);
+            if (gh > 0) {
+                const rh = @max(1, gh / 2);
+                if (app.zoomed()) graph(p, ZSrc{ .v = app.z.ram[0..app.z.n] }, rh, 100, null) else graph(p, &app.h_ram, rh, 100, null);
+            }
         }
         if (d.get("swap.total")) |st| if (st > 0) {
             const su = d.get("swap.used") orelse 0;
@@ -1325,6 +1400,53 @@ pub const App = struct {
             _ = p.txt(0, pw.note, Style.dim_);
             p.nl();
         }
+    }
+
+    /// Disks: read/write rates and busy % per physical disk, then space per
+    /// filesystem. Returns false when the host reports neither.
+    fn diskPanel(app: *App, p: *P) bool {
+        const d = &app.dir;
+        var any = false;
+        for (d.names) |name| if (std.mem.startsWith(u8, name, "d.") or std.mem.startsWith(u8, name, "fs.")) {
+            any = true;
+            break;
+        };
+        if (!any) return false;
+        section(p, "Disk");
+        const rw = rightWidth(p.w);
+        // I/O, busiest first is overkill: keep the kernel's order, skip idle
+        // disks that have never shown activity in this view.
+        var lw: usize = 4;
+        for (d.names) |name| if (std.mem.startsWith(u8, name, "d.") and std.mem.endsWith(u8, name, ".u")) {
+            lw = @max(lw, @min(name.len - 4, 10));
+        };
+        for (d.names) |name| {
+            if (!std.mem.startsWith(u8, name, "d.") or !std.mem.endsWith(u8, name, ".u")) continue;
+            const dn = name[2 .. name.len - 2];
+            var kb: [64]u8 = undefined;
+            const r = d.get(std.fmt.bufPrint(&kb, "d.{s}.r", .{dn}) catch continue) orelse 0;
+            const w = d.get(std.fmt.bufPrint(&kb, "d.{s}.w", .{dn}) catch continue) orelse 0;
+            const u = d.get(name);
+            var b1: [16]u8 = undefined;
+            var b2: [16]u8 = undefined;
+            var rb: [48]u8 = undefined;
+            const right = std.fmt.bufPrint(&rb, "▼{s} ▲{s}", .{ human(&b1, r * 1024, ""), human(&b2, w * 1024, "") }) catch "";
+            barLine(p, dn[0..@min(dn.len, lw)], u, right, @max(rw, ulen(right)), null, lw);
+        }
+        // space
+        for (d.names) |name| {
+            if (!std.mem.startsWith(u8, name, "fs.") or !std.mem.endsWith(u8, name, ".size")) continue;
+            const lbl = name[3 .. name.len - 5];
+            var kb: [64]u8 = undefined;
+            const size = d.get(name) orelse continue;
+            const used = d.get(std.fmt.bufPrint(&kb, "fs.{s}.used", .{lbl}) catch continue) orelse continue;
+            var b1: [16]u8 = undefined;
+            var b2: [16]u8 = undefined;
+            var rb: [40]u8 = undefined;
+            const right = std.fmt.bufPrint(&rb, "{s}/{s}", .{ human(&b1, used * 1048576, ""), human(&b2, size * 1048576, "") }) catch "";
+            barLine(p, lbl[0..@min(lbl.len, lw)], if (size > 0) 100 * used / size else null, right, @max(rw, ulen(right)), null, lw);
+        }
+        return true;
     }
 
     fn netPanel(app: *App, p: *P, gh: usize) void {

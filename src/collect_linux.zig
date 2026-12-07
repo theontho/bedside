@@ -7,6 +7,7 @@ const parse = @import("parse.zig");
 const series = @import("series.zig");
 const nvml_mod = @import("nvml.zig");
 const codec = @import("codec.zig");
+const fsmod = @import("fs.zig");
 const c = sys.c;
 const Allocator = std.mem.Allocator;
 const Registry = series.Registry;
@@ -287,6 +288,7 @@ pub const Linux = struct {
     rapl: Rapl = .{},
     last_scan: u64 = 0,
     last_slow: u64 = 0,
+    fs: fsmod.Fs = .{},
     cpu_name: Name = .{},
     shared: Shared = .{},
     // fixed ids
@@ -861,6 +863,7 @@ pub const Linux = struct {
 
         mark(3, &pt);
         if (slow_tick) l.last_slow_dev = now_ns;
+        l.fs.sample(l.reg, s, now_ns);
         // sparse: process and agent counts
         if (now_ns - l.last_slow >= slow_ns) {
             l.last_slow = now_ns;
@@ -891,6 +894,7 @@ pub const Linux = struct {
     pub fn info(l: *Linux, out: *codec.Buf) !void {
         var tmp: [256]u8 = undefined;
         try out.bytes("os=linux\n");
+        try l.fs.info(out);
         try out.bytes(try std.fmt.bufPrint(&tmp, "cpu={s}\ncores={d}\n", .{ l.cpu_name.get(), l.ncores }));
         if (l.nv) |*nv| for (0..nv.n) |i| {
             try out.bytes(try std.fmt.bufPrint(&tmp, "gpu.g{d}={s}\n", .{ i, nv.devName(i) }));

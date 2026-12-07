@@ -167,6 +167,86 @@ pub extern "c" fn IORegistryEntryCreateCFProperty(e: io_object_t, key: CFStringR
 pub extern "c" fn IORegistryEntrySearchCFProperty(e: io_object_t, plane: [*:0]const u8, key: CFStringRef, alloc: ?*anyopaque, opts: u32) ?CFTypeRef;
 pub extern "c" fn IORegistryEntryGetChildEntry(e: io_object_t, plane: [*:0]const u8, child: *io_object_t) kern_return_t;
 
+pub extern "c" fn IORegistryEntryGetName(e: io_object_t, name: *[128]u8) kern_return_t;
+pub extern "c" fn IOServiceOpen(svc: io_object_t, task: mach_port_t, ty: u32, conn: *io_object_t) kern_return_t;
+pub extern "c" fn IOServiceClose(conn: io_object_t) kern_return_t;
+pub extern "c" fn IOConnectCallStructMethod(conn: io_object_t, sel: u32, in: *const anyopaque, in_size: usize, out: *anyopaque, out_size: *usize) kern_return_t;
+
+// ---------------------------------------------------------------- SMC
+// AppleSMC user client (no root needed), as used by macmon: open the
+// "AppleSMCKeysEndpoint" service and call selector 2 with SMCKeyData_t.
+
+pub const SmcKeyData = extern struct {
+    key: u32 = 0,
+    vers: [8]u8 = @splat(0), // major, minor, build, reserved, u16 release, 2 pad
+    plimit: [16]u8 = @splat(0),
+    info_size: u32 = 0,
+    info_type: u32 = 0,
+    info_attr: u8 = 0,
+    _pad0: [3]u8 = @splat(0),
+    result: u8 = 0,
+    status: u8 = 0,
+    data8: u8 = 0,
+    _pad1: u8 = 0,
+    data32: u32 = 0,
+    bytes: [32]u8 = @splat(0),
+};
+
+comptime {
+    if (@sizeOf(SmcKeyData) != 80) @compileError("SMCKeyData_t must be 80 bytes");
+}
+
+pub fn fourcc(k: *const [4]u8) u32 {
+    return @as(u32, k[0]) << 24 | @as(u32, k[1]) << 16 | @as(u32, k[2]) << 8 | k[3];
+}
+
+pub const Smc = struct {
+    conn: io_object_t,
+
+    pub fn open() ?Smc {
+        var it: io_object_t = 0;
+        if (IOServiceGetMatchingServices(0, IOServiceMatching("AppleSMC"), &it) != 0) return null;
+        defer _ = IOObjectRelease(it);
+        while (true) {
+            const o = IOIteratorNext(it);
+            if (o == 0) return null;
+            defer _ = IOObjectRelease(o);
+            var nb: [128]u8 = undefined;
+            if (IORegistryEntryGetName(o, &nb) != 0) continue;
+            if (!std.mem.eql(u8, std.mem.sliceTo(&nb, 0), "AppleSMCKeysEndpoint")) continue;
+            var conn: io_object_t = 0;
+            if (IOServiceOpen(o, mach_task_self(), 0, &conn) != 0) return null;
+            return .{ .conn = conn };
+        }
+    }
+
+    pub fn close(s: *Smc) void {
+        _ = IOServiceClose(s.conn);
+    }
+
+    fn call(s: *Smc, in: *const SmcKeyData) ?SmcKeyData {
+        var out = SmcKeyData{};
+        var sz: usize = @sizeOf(SmcKeyData);
+        if (IOConnectCallStructMethod(s.conn, 2, in, @sizeOf(SmcKeyData), &out, &sz) != 0) return null;
+        if (out.result != 0) return null;
+        return out;
+    }
+
+    /// Key info (size, type) for `key`, or null if the key does not exist.
+    pub fn keyInfo(s: *Smc, key: u32) ?[2]u32 {
+        const out = s.call(&.{ .key = key, .data8 = 9 }) orelse return null;
+        return .{ out.info_size, out.info_type };
+    }
+
+    /// Read a 'flt ' key (little-endian f32). `info` comes from keyInfo.
+    pub fn readFloat(s: *Smc, key: u32, info: [2]u32) ?f32 {
+        if (info[0] != 4 or info[1] != fourcc("flt ")) return null;
+        const out = s.call(&.{ .key = key, .info_size = info[0], .info_type = info[1], .data8 = 5 }) orelse return null;
+        const v: f32 = @bitCast(std.mem.readInt(u32, out.bytes[0..4], .little));
+        return if (std.math.isFinite(v)) v else null;
+    }
+};
+
 // ---------------------------------------------------------------- private (dlsym)
 
 pub const IOReport = struct {

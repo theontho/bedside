@@ -84,6 +84,7 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 | `cores.e` | `2` | efficiency cores (Apple Silicon; they are `c.0 .. c.(e-1)`) |
 | `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA, `aN` AMD, `m0` Apple |
 | `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale` or `vpn` (WireGuard) |
+| `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used` / `fs.<label>.size` (MiB) |
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper`, `helper-legacy` |
 | `note.rapl` | text | why CPU power is unavailable |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |

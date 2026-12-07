@@ -191,6 +191,7 @@ fn benchSample(gpa: std.mem.Allocator, args: *Args) !void {
 
 test {
     _ = @import("codec.zig");
+    _ = @import("fs.zig");
     _ = @import("store.zig");
     _ = @import("sys.zig");
     _ = @import("series.zig");

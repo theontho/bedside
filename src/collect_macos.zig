@@ -15,6 +15,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const series = @import("series.zig");
 const codec = @import("codec.zig");
+const fsmod = @import("fs.zig");
 const parse = @import("parse.zig");
 const d = @import("darwin.zig");
 const agentKind = @import("collect_linux.zig").agentKind;
@@ -93,6 +94,15 @@ pub const Mac = struct {
     ncores: usize = 0,
     n_e: usize = 0,
     cpu_name: Name = .{},
+    fs: fsmod.Fs = .{},
+    smc: ?d.Smc = null,
+    smc_sys: ?[2]u32 = null, // PSTR key info
+    smc_disp_key: u32 = 0,
+    smc_disp: ?[2]u32 = null, // PDBR / PBwo key info
+    agx: d.io_object_t = 0,
+    k_perf: d.CFStringRef = undefined,
+    k_gin: d.CFStringRef = undefined,
+    k_galloc: d.CFStringRef = undefined,
     prev: [max_cores]Ticks = undefined,
     have_prev: bool = false,
     prev_vm: ?d.VmStats64 = null,
@@ -156,6 +166,10 @@ pub const Mac = struct {
         mavail: u32,
         mused: u32,
         mcache: u32,
+        mapp: u32,
+        mwired: u32,
+        mcomp: u32,
+        mfree: u32,
         swtotal: u32,
         swused: u32,
         swin: u32,
@@ -168,6 +182,9 @@ pub const Mac = struct {
         p_ane: u32,
         p_dram: u32,
         p_sys: u32,
+        p_disp: u32,
+        gmem: u32,
+        gmemt: u32,
         gpu_u: u32,
         t: [4]u32,
         batt: u32,
@@ -216,6 +233,10 @@ pub const Mac = struct {
             .mavail = try reg.add("mem.avail", 1),
             .mused = try reg.add("mem.used", 1),
             .mcache = try reg.add("mem.cache", 1),
+            .mapp = try reg.add("mem.app", 1),
+            .mwired = try reg.add("mem.wired", 1),
+            .mcomp = try reg.add("mem.comp", 1),
+            .mfree = try reg.add("mem.free", 1),
             .swtotal = try reg.add("swap.total", 1),
             .swused = try reg.add("swap.used", 1),
             .swin = try reg.add("swap.in", 1),
@@ -228,6 +249,9 @@ pub const Mac = struct {
             .p_ane = try reg.add("p.ane", 10),
             .p_dram = try reg.add("p.dram", 10),
             .p_sys = try reg.add("p.sys", 10),
+            .p_disp = try reg.add("p.display", 10),
+            .gmem = try reg.add("m0.mem", 1),
+            .gmemt = try reg.add("m0.memt", 1),
             .gpu_u = try reg.add("m0.u", 1),
             .t = .{ try reg.add("t.cpu", 1), try reg.add("m0.t", 1), try reg.add("t.ssd", 1), try reg.add("t.batt", 1) },
             .batt = try reg.add("batt", 1),
@@ -239,6 +263,11 @@ pub const Mac = struct {
         m.initIOReport();
         m.initTemps();
         m.batt = d.IOServiceGetMatchingService(0, d.IOServiceMatching("AppleSmartBattery"));
+        m.initSmc();
+        m.agx = d.IOServiceGetMatchingService(0, d.IOServiceMatching("AGXAccelerator"));
+        m.k_perf = d.cfstr("PerformanceStatistics");
+        m.k_gin = d.cfstr("In use system memory");
+        m.k_galloc = d.cfstr("Alloc system memory");
         var tok: c_int = 0;
         if (d.notify_register_check("com.apple.system.thermalpressurelevel", &tok) == 0) m.thermal_token = tok;
         try m.scan();
@@ -248,6 +277,8 @@ pub const Mac = struct {
     pub fn deinit(m: *Mac) void {
         for (m.disks[0..m.ndisks]) |*dk| _ = d.IOObjectRelease(dk.obj);
         if (m.batt != 0) _ = d.IOObjectRelease(m.batt);
+        if (m.agx != 0) _ = d.IOObjectRelease(m.agx);
+        if (m.smc) |*sm| sm.close();
         if (m.ior_prev) |p| d.CFRelease(p);
         if (m.hid_services) |s| d.CFRelease(s);
         m.gpa.free(m.rtbuf);
@@ -486,6 +517,7 @@ pub const Mac = struct {
         m.sampleNet(s, dt);
         mark(3, &pt);
         m.sampleDisk(s, dt);
+        m.fs.sample(m.reg, s, now_ns);
         mark(4, &pt);
         // IOReport sampling costs ~4.5 ms of CPU (mostly inside the Energy
         // Model driver), so it runs every 4 s; counters are cumulative, so
@@ -496,6 +528,8 @@ pub const Mac = struct {
         m.shared.gpu_w[0] = m.power_last[1];
         mark(5, &pt);
         m.sampleBattery(s);
+        m.sampleSmc(s);
+        m.sampleGpuMem(s);
         mark(6, &pt);
         if (now_ns - m.last_slow >= 10 * std.time.ns_per_s or m.last_slow == 0) {
             m.last_slow = now_ns;
@@ -579,6 +613,10 @@ pub const Mac = struct {
             s.set(m.id.mused, @intCast(used >> 20));
             s.set(m.id.mavail, @intCast((m.mem_total -| used) >> 20));
             s.set(m.id.mcache, @intCast(cache >> 20));
+            s.set(m.id.mapp, @intCast(app >> 20));
+            s.set(m.id.mwired, @intCast(wired >> 20));
+            s.set(m.id.mcomp, @intCast(compressed >> 20));
+            s.set(m.id.mfree, @intCast((@as(u64, vm.free_count) + vm.speculative_count) * pg >> 20));
             if (m.prev_vm) |p| if (dt > 0) {
                 s.setF(m.id.swin, 1, parse.sig(@as(f64, @floatFromInt(vm.swapins -| p.swapins)) / dt, 2));
                 s.setF(m.id.swout, 1, parse.sig(@as(f64, @floatFromInt(vm.swapouts -| p.swapouts)) / dt, 2));
@@ -684,12 +722,55 @@ pub const Mac = struct {
         m.power_last = .{ cpu_j / dt, gpu_j / dt, ane_j / dt, dram_j / dt, if (gpu_all > 0) 100 * gpu_busy / gpu_all else null };
     }
 
+    /// SMC power keys (as macmon reads them): PSTR = whole-system power,
+    /// PDBR (M1-M4) or PBwo (M5) = built-in display backlight. Both are
+    /// instantaneous watts, read every sample.
+    fn initSmc(m: *Mac) void {
+        var sm = d.Smc.open() orelse return;
+        m.smc_sys = sm.keyInfo(d.fourcc("PSTR"));
+        for ([_]*const [4]u8{ "PDBR", "PBwo" }) |k| {
+            if (sm.keyInfo(d.fourcc(k))) |inf| {
+                m.smc_disp_key = d.fourcc(k);
+                m.smc_disp = inf;
+                break;
+            }
+        }
+        if (m.smc_sys == null and m.smc_disp == null) {
+            sm.close();
+            return;
+        }
+        m.smc = sm;
+    }
+
+    fn sampleSmc(m: *Mac, s: *Sample) void {
+        const sm = &(m.smc orelse return);
+        if (m.smc_sys) |inf| if (sm.readFloat(d.fourcc("PSTR"), inf)) |w| {
+            if (w > 0) s.setF(m.id.p_sys, 10, w);
+        };
+        if (m.smc_disp) |inf| if (sm.readFloat(m.smc_disp_key, inf)) |w| {
+            if (w >= 0) s.setF(m.id.p_disp, 10, w);
+        };
+    }
+
+    /// Unified memory the GPU has in use / has allocated (bytes -> MiB).
+    fn sampleGpuMem(m: *Mac, s: *Sample) void {
+        if (m.agx == 0) return;
+        const ps = d.IORegistryEntryCreateCFProperty(m.agx, m.k_perf, null, 0) orelse return;
+        defer d.CFRelease(ps);
+        if (d.CFGetTypeID(ps) != d.CFDictionaryGetTypeID()) return;
+        const used = d.dictI64(ps, m.k_gin) orelse return;
+        const alloc = d.dictI64(ps, m.k_galloc) orelse return;
+        if (used < 0 or alloc <= 0) return;
+        s.set(m.id.gmem, used >> 20);
+        s.set(m.id.gmemt, alloc >> 20);
+    }
+
     fn sampleBattery(m: *Mac, s: *Sample) void {
         if (m.batt == 0) return;
         if (d.IORegistryEntryCreateCFProperty(m.batt, m.k.telemetry, null, 0)) |t| {
             defer d.CFRelease(t);
             if (d.CFGetTypeID(t) == d.CFDictionaryGetTypeID()) {
-                if (d.dictI64(t, m.k.sys_load)) |mw| if (mw > 0) s.setF(m.id.p_sys, 10, @as(f64, @floatFromInt(mw)) / 1000);
+                if (m.smc_sys == null) if (d.dictI64(t, m.k.sys_load)) |mw| if (mw > 0) s.setF(m.id.p_sys, 10, @as(f64, @floatFromInt(mw)) / 1000);
             }
         }
         const cur = m.prop(m.k.cur_cap);
@@ -744,6 +825,7 @@ pub const Mac = struct {
     pub fn info(m: *Mac, out: *codec.Buf) !void {
         var tmp: [256]u8 = undefined;
         try out.bytes("os=macos\n");
+        try m.fs.info(out);
         try out.bytes(try std.fmt.bufPrint(&tmp, "cpu={s}\ncores={d}\n", .{ m.cpu_name.get(), m.ncores }));
         if (m.n_e > 0) try out.bytes(try std.fmt.bufPrint(&tmp, "cores.e={d}\n", .{m.n_e}));
         if (m.ior != null) try out.bytes(try std.fmt.bufPrint(&tmp, "gpu.m0={s} GPU\n", .{m.cpu_name.get()}));
