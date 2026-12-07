@@ -1559,6 +1559,7 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
 }
 
 pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
+    term.color_mode = term.detectColorMode();
     var app = App{
         .gpa = gpa,
         .cfg = cfg,
