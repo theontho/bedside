@@ -7,8 +7,10 @@
 ## not move between frames: wide (CPU on top, mem | disks | net below),
 ## medium (CPU on top, mem over disks beside net) and narrow (stacked).
 
-import std/[strutils, math]
+import std/[strutils, math, algorithm]
 import sys, term, graph, btheme, tuiapp
+from procs import keyNames, keyCpu, keyMem, keyDisk, keyNet, keyEnergy, Row
+from sensors import Entry, groups, groupRank
 
 type
   Rect* = object
@@ -20,49 +22,102 @@ type
     kind*: Kind
     cpu*, mem*, disks*, net*: Rect
     gpu*, power*: Rect   ## h = 0 when absent
+    procs*, sensors*: Rect   ## h = 0 when absent or toggled off
     footerY*: int
+
+  BoxOpts* = object
+    ## Which boxes exist. `flip` is the `o` key: it turns the process and
+    ## sensors boxes off where they are on by default (wide, narrow, strip)
+    ## and on where they are off (medium, where they take net and disks).
+    hasGpu*, hasPower*, procs*, sensors*, flip*: bool
 
 proc fits*(w, h: int): bool =
   ## Smallest terminal the btop view draws on.
   w >= 16 and h >= 2
 
-proc stripPlan(w, avail: int, hasPower: bool): Plan =
-  ## One row of boxes, full height: cpu, mem, disks, net, power.
-  const mins = [30, 22, 22, 22, 24]   # cpu mem disks net power
-  const weights = [60, 16, 12, 14, 14]
-  const order = [0, 1, 3, 4, 2]
-  let present = [true, true, true, true, hasPower]
-  var on: array[5, bool]
+proc kindOf*(w, h: int): Kind =
+  ## The kind of layout a size gets (the `o` key's meaning depends on it).
+  if h < 6: return kTicker
+  if h < 24 and w >= 48: return kStrip
+  if w >= 150: return kWide
+  if w >= 100: return kMedium
+  if h < 12: return kStrip
+  kNarrow
+
+proc stripPlan(w, avail: int, hasPower: bool, o: BoxOpts): Plan =
+  ## One row of boxes, full height: cpu, mem, disks, net, power, procs,
+  ## sensors. Boxes join in priority order while their minimum widths fit;
+  ## the spare width is shared by weight.
+  const mins = [30, 22, 22, 22, 24, 44, 28]   # cpu mem disks net power procs sensors
+  const weights = [60, 16, 12, 14, 14, 40, 18]
+  const order = [0, 1, 3, 4, 2, 5, 6]
+  let present = [true, true, true, true, hasPower, o.procs, o.sensors]
+  var on: array[7, bool]
   var used = 0
   for i in order:
     if not present[i] or (i != 0 and used + mins[i] > w): continue
     on[i] = true
     used += min(mins[i], w)
   var wsum = 0
-  for i in 0..4:
+  for i in 0..6:
     if on[i]: wsum += weights[i]
   let spare = max(0, w - used)
-  var ws: array[5, int]
+  var ws: array[7, int]
   var left = spare
-  for i in 0..4:
+  for i in 0..6:
     if on[i]:
       let extra = spare * weights[i] div wsum
       ws[i] = min(mins[i], w) + extra
       left -= extra
   ws[0] += left
-  var rects: array[5, Rect]
+  var rects: array[7, Rect]
   var x = 0
-  for i in 0..4:
+  for i in 0..6:
     rects[i] = Rect(x: x, w: ws[i], h: (if on[i]: avail else: 0))
     x += ws[i]
-  Plan(kind: kStrip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], power: rects[4], footerY: avail)
+  Plan(kind: kStrip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], power: rects[4],
+       procs: rects[5], sensors: rects[6], footerY: avail)
 
-proc plan*(w, h: int, hasGpu, hasPower: bool): Plan =
+proc widePanels(w, avail: int, o: BoxOpts): Plan =
+  ## Wide with the process and sensors boxes: cpu on top; on the left a row
+  ## of mem | disks | net and a row of power | sensors; processes take the
+  ## right 36% at full height.
+  let ch = max(10, avail * 34 div 100)
+  let rest = avail - ch
+  let pw = if o.procs: w * 36 div 100 else: 0
+  let lw = w - pw
+  let row2 = o.hasPower or o.sensors
+  let mh = if row2: rest * 48 div 100 else: rest
+  let bh = rest - mh
+  var p = Plan(kind: kWide, cpu: Rect(w: w, h: ch), footerY: avail)
+  let mw = lw * 32 div 100
+  let dw = lw * 32 div 100
+  p.mem = Rect(y: ch, w: mw, h: mh)
+  p.disks = Rect(x: mw, y: ch, w: dw, h: mh)
+  p.net = Rect(x: mw + dw, y: ch, w: lw - mw - dw, h: mh)
+  let by = ch + mh
+  if o.hasPower and o.sensors:
+    let ww = lw * 38 div 100
+    p.power = Rect(y: by, w: ww, h: bh)
+    p.sensors = Rect(x: ww, y: by, w: lw - ww, h: bh)
+  elif o.hasPower:
+    p.power = Rect(y: by, w: lw, h: bh)
+  elif o.sensors:
+    p.sensors = Rect(y: by, w: lw, h: bh)
+  if o.procs: p.procs = Rect(x: lw, y: ch, w: pw, h: rest)
+  p
+
+proc planWith*(w, h: int, o: BoxOpts): Plan =
   ## Box placement from the terminal size and which boxes exist, never from
   ## their content.
+  let hasGpu = o.hasGpu
+  let hasPower = o.hasPower
+  let panels = (o.procs or o.sensors) and not hasGpu
   if h < 6: return Plan(kind: kTicker, footerY: h)
+  # short panes give the footer row to the boxes
   let avail = if h >= 12: h - 1 else: h
-  if h < 24 and w >= 48: return stripPlan(w, avail, hasPower)
+  if h < 24 and w >= 48: return stripPlan(w, avail, hasPower, (if panels and not o.flip: o else: BoxOpts()))
+  if w >= 150 and panels and not o.flip: return widePanels(w, avail, o)
   let bottom = hasGpu or hasPower
   if w >= 100:
     let wide = w >= 150
@@ -93,37 +148,77 @@ proc plan*(w, h: int, hasGpu, hasPower: bool): Plan =
       p.gpu = Rect(y: by, w: w, h: bh)
     elif hasPower:
       p.power = Rect(y: by, w: w, h: bh)
+    # medium with `o`: processes in the net area, sensors in the disks one
+    if not wide and panels and o.flip:
+      if o.procs:
+        p.procs = p.net
+        p.net = Rect()
+        if o.sensors:
+          p.sensors = p.disks
+          p.disks = Rect()
+      else:
+        p.sensors = p.net
+        p.net = Rect()
     return p
-  if h < 12: return stripPlan(w, avail, hasPower)
+  if h < 12: return stripPlan(w, avail, hasPower, (if panels and not o.flip: o else: BoxOpts()))
   # narrow: stacked; boxes join in priority order while their minimum
   # heights fit, then the rest is shared by weight
-  const order = [0, 1, 3, 4, 5, 2]          # cpu mem net gpu power disks
-  const mins = [8, 4, 4, 5, 5, 5]            # cpu mem disks net gpu power
-  const weights = [30, 14, 12, 14, 15, 15]
-  let present = [true, true, true, true, hasGpu, hasPower]
-  var on: array[6, bool]
+  const order = [0, 1, 3, 4, 5, 2, 6, 7]          # cpu mem net gpu power disks procs sensors
+  const mins = [8, 4, 4, 5, 5, 5, 6, 5]            # cpu mem disks net gpu power procs sensors
+  const weights = [30, 14, 12, 14, 15, 15, 24, 14]
+  let onP = panels and not o.flip
+  let present = [true, true, true, true, hasGpu, hasPower, onP and o.procs, onP and o.sensors]
+  var on: array[8, bool]
   var used = 0
   for i in order:
     if not present[i] or used + mins[i] > avail: continue
     on[i] = true
     used += mins[i]
   var wsum = 0
-  for i in 0..5:
+  for i in 0..7:
     if on[i]: wsum += weights[i]
-  var hs: array[6, int]
+  var hs: array[8, int]
   var left = avail - used
-  for i in 0..5:
+  for i in 0..7:
     if on[i]:
       hs[i] = mins[i] + (avail - used) * weights[i] div wsum
       left -= hs[i] - mins[i]
   hs[0] += left
-  var rects: array[6, Rect]
+  var rects: array[8, Rect]
   var y = 0
-  for i in 0..5:
+  for i in 0..7:
     rects[i] = Rect(y: y, w: (if on[i]: w else: 0), h: hs[i])
     y += hs[i]
   Plan(kind: kNarrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4],
-       power: rects[5], footerY: avail)
+       power: rects[5], procs: rects[6], sensors: rects[7], footerY: avail)
+
+proc plan*(w, h: int, hasGpu, hasPower: bool): Plan =
+  planWith(w, h, BoxOpts(hasGpu: hasGpu, hasPower: hasPower))
+
+const tallH = [14, 8, 7, 8, 9, 9, 14, 9]
+  ## Heights a stacked box needs to be readable (cpu mem disks net gpu power
+  ## procs sensors). A narrow window that cannot give every present box this
+  ## much (a phone in portrait, a short split) gets a page this tall that
+  ## scrolls, instead of dropping or squeezing boxes.
+
+proc tallPlan*(w, avail: int, o: BoxOpts, p: var Plan): bool =
+  ## The narrow plan as a page taller than `avail` rows; false when the
+  ## boxes fit (the normal narrow plan is used).
+  let panels = (o.procs or o.sensors) and not o.hasGpu and not o.flip
+  let present = [true, true, true, true, o.hasGpu, o.hasPower, panels and o.procs, panels and o.sensors]
+  var total = 0
+  for i in 0..7:
+    if present[i]: total += tallH[i]
+  if total <= avail: return false
+  var rects: array[8, Rect]
+  var y = 0
+  for i in 0..7:
+    let hh = if present[i]: tallH[i] else: 0
+    rects[i] = Rect(y: y, w: (if present[i]: w else: 0), h: hh)
+    y += hh
+  p = Plan(kind: kNarrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4],
+           power: rects[5], procs: rects[6], sensors: rects[7], footerY: total)
+  true
 
 # ---------------------------------------------------------------- colours
 
@@ -1351,6 +1446,364 @@ proc netBox(app: App, r: Rect) =
 
 # ---------------------------------------------------------------- frame
 
+# ---------------------------------------------------------------- process and sensors boxes
+
+proc rateTxt(v: float64): string =
+  ## A byte rate for a column headed "/s": "1.2M", "0".
+  if v.isNaN: return "-"
+  if v < 0.5: return "0"
+  human(v, "")
+
+proc argsTail*(name, args: string): string =
+  ## The command line without what the name already says: arguments after
+  ## argv[0] when argv[0] is the program itself, else argv[0]'s base name
+  ## and the arguments.
+  # a path with spaces ("/Applications/Brave Browser.app/…/Brave Browser")
+  if args.len > 0 and args[0] == '/' and name.len > 0:
+    var pos = 0
+    while true:
+      let at = args.find(name, pos)
+      if at < 0: break
+      let e = at + name.len
+      if at > 0 and args[at - 1] == '/' and (e == args.len or args[e] == ' '):
+        if ' ' notin args[0 ..< at] or ".app/" in args[0 ..< at]:
+          return args[e .. ^1].strip(trailing = false, chars = {' '})
+      pos = at + 1
+  let spi = args.find(' ')
+  let sp = if spi < 0: args.len else: spi
+  let argv0 = args[0 ..< sp]
+  let sl = argv0.rfind('/')
+  if sl < 0: return args
+  let base = argv0[sl + 1 .. ^1]
+  let rest = args[sp .. ^1].strip(trailing = false, chars = {' '})
+  # macOS truncates p_comm to 16 bytes
+  if base == name or (name.len >= 15 and base.startsWith(name)): return rest
+  args[argv0.len - base.len .. ^1]
+
+type Col = enum colPid, colName, colUser, colCpu, colMem, colDisk, colNet, colEnergy
+
+proc isSortCol(c: Col, k: int): bool =
+  case k
+  of keyCpu: c == colCpu
+  of keyMem: c == colMem
+  of keyDisk: c == colDisk
+  of keyNet: c == colNet
+  of keyEnergy: c == colEnergy
+  else: false
+
+proc procName(inr: Reg, x, y, w: int, row: Row, i: int) =
+  ## Program name, then (privacy off, room left) its command line dimmed.
+  ## Privacy 1 hides command lines and users, 2 also program names.
+  if w < 2: return
+  let name = if privacy >= 2: "process " & $(i + 1) elif row.name.len > 0: row.name else: "?"
+  let nw = min(ulen(name), w - 1)
+  inr.text(x, y, ucut(name, nw), plain)
+  if privacy > 0 or row.args.len == 0: return
+  let room = max(0, w - (nw + 2))
+  if room < 6: return
+  let tail = argsTail(row.name, row.args)
+  if tail.len > 0: inr.text(x + nw + 1, y, ucut(tail, room), inactive())
+
+proc procBox*(app: App, r: Rect) =
+  ## The process box: a header row and one row per process, sorted by the
+  ## chosen key; the sort keys the host offers are tags in the top border,
+  ## the scroll position in the bottom one.
+  let s = app.scr
+  app.pv.wantProcs = true
+  # the wheel over the box scrolls the list
+  app.procsOnScreen = app.hits.add(r.x, r.y, r.w, r.h, procsAct())
+  let col = T().procBox
+  let inr = box(s, r, col, "", "proc")
+  # sort keys, right-aligned in the top border: "c cpu" with the hotkey lit;
+  # narrower: "c▼ m d"; narrower still: only the active key. The title
+  # ("proc", 8 columns with its corner) is never overwritten.
+  block:
+    var fullW, shortW = 0
+    for i in 0 ..< sortKeys.len:
+      if not hasKey(app.info, i): continue
+      fullW += 2 + 2 + keyNames[i].len + (if app.pv.key == i: 1 else: 0)
+      shortW += 2 + 1 + (if app.pv.key == i: 1 else: 0)
+    const titleW = 9
+    let mode = if fullW + titleW <= r.w: 2 elif shortW + titleW <= r.w: 1 else: 0
+    var e = max(0, r.w - 1)
+    var i = sortKeys.len
+    while i > 0:
+      dec i
+      if not hasKey(app.info, i): continue
+      let active = app.pv.key == i
+      if mode == 0 and not active: continue
+      let segs = [seg($sortKeys[i], hiSt()),
+                  seg((if mode == 2: " " & keyNames[i] & (if active: "▼" else: "") elif active: "▼" else: ""),
+                      (if active: titleSt() else: inactive()))]
+      if e < titleW + tagWidth(segs): break
+      let w = tagR(s, r, e, 0, col, segs, false)
+      if w == 0: break
+      # a click on the tag sorts as its key does
+      app.hits.add(r.x + e - w, r.y, w, 1, keyAct(sortKeys[i]))
+      e -= w
+  if inr.r.w < 14 or inr.r.h < 2: return
+  if not app.pv.haveProcs:
+    var m = app.loadingMsg()
+    if m.len == 0: m = "loading…"
+    inr.text(max(0, inr.r.w - ulen(m)) div 2, inr.r.h div 2, ucut(m, inr.r.w), plain)
+    return
+  let W = inr.r.w
+  let H = inr.r.h
+  app.pv.visible = H - 1
+  if app.pv.scroll > app.pv.maxScroll(): app.pv.scroll = app.pv.maxScroll()
+  let hdr = app.pv.hdr
+  # command lines come only over the Unix socket (proc_args = "local")
+  var anyArgs, netData = false
+  for row in app.pv.rows:
+    if row.args.len > 0: anyArgs = true
+    if not row.rx.isNaN or not row.tx.isNaN: netData = true
+  # columns (what is dropped first when narrow: see dropOrder)
+  let want = [(colPid, 8, true), (colUser, 9, privacy == 0 and W >= 66), (colCpu, 6, true), (colMem, 7, true),
+              (colDisk, 8, hdr.keys[keyDisk]), (colNet, 8, hdr.keys[keyNet] and (netData or app.pv.key == keyNet)),
+              (colEnergy, 7, hdr.keys[keyEnergy])]
+  var on: array[7, bool]
+  for i, x in want: on[i] = x[2]
+  const nameMin = 14
+  const dropOrder = [colUser, colNet, colDisk, colEnergy, colPid, colMem]
+  while true:
+    var used = 0
+    for i, x in want:
+      if on[i]: used += x[1]
+    if used + nameMin <= W: break
+    var dropped = false
+    for dc in dropOrder:
+      for i, x in want:
+        if x[0] == dc and on[i] and not isSortCol(dc, app.pv.key):
+          on[i] = false
+          dropped = true
+          break
+      if dropped: break
+    if not dropped: break
+  var fixed = 0
+  for i, x in want:
+    if on[i]: fixed += x[1]
+  let nameW = max(0, W - fixed)
+  # header row
+  block:
+    var x = 0
+    let hs = titleSt()
+    for i, c in want:
+      if not on[i]: continue
+      if c[0] == colPid:
+        inr.textR(x + c[1] - 1, 0, "Pid", hs)
+        x += c[1]
+        inr.text(x, 0, (if privacy == 0 and anyArgs and nameW >= 18: "Program  Command" else: "Program"), hs)
+        x += nameW
+        continue
+      let label = case c[0]
+        of colUser: "User"
+        of colCpu: "Cpu%"
+        of colMem: "Mem"
+        of colDisk: "Disk/s"
+        of colNet: "Net/s"
+        of colEnergy: (if hdr.energyEst: "W est" else: "Watts")
+        else: ""
+      if c[0] == colUser: inr.text(x, 0, label, hs)
+      else: inr.textR(x + c[1], 0, label, (if isSortCol(c[0], app.pv.key): hiSt() else: hs))
+      x += c[1]
+    if not on[0]:
+      # no pid column: the name header starts at 0
+      inr.text(0, 0, "Program", hs)
+  # rows
+  var y = 1
+  var ri = app.pv.scroll
+  while y < H and ri < app.pv.rows.len:
+    let row = app.pv.rows[ri]
+    var x = 0
+    if not on[0]:
+      procName(inr, 0, y, nameW, row, ri)
+      x = nameW
+    for i, c in want:
+      if not on[i]: continue
+      case c[0]
+      of colPid:
+        inr.textR(x + c[1] - 1, y, $row.pid, gtext())
+        x += c[1]
+        procName(inr, x, y, nameW, row, ri)
+        x += nameW
+        continue
+      of colUser: inr.text(x, y, ucut(row.user, c[1] - 1), inactive())
+      of colCpu:
+        inr.textR(x + c[1], y, (if row.cpu.isNaN: "-" elif row.cpu >= 100: zfmt(row.cpu, 0) else: zfmt(row.cpu, 1)),
+                  pctStyle(if row.cpu.isNaN: NaN else: min(row.cpu, 100.0)))
+      of colMem: inr.textR(x + c[1], y, (if row.mem.isNaN: "-" else: human(row.mem, "")), plain)
+      of colDisk:
+        inr.textR(x + c[1], y, (if row.rd.isNaN and row.wr.isNaN: "-"
+                                else: rateTxt((if row.rd.isNaN: 0.0 else: row.rd) + (if row.wr.isNaN: 0.0 else: row.wr))), plain)
+      of colNet:
+        inr.textR(x + c[1], y, (if row.rx.isNaN and row.tx.isNaN: "-"
+                                else: rateTxt((if row.rx.isNaN: 0.0 else: row.rx) + (if row.tx.isNaN: 0.0 else: row.tx))), plain)
+      of colEnergy:
+        inr.textR(x + c[1], y, (if row.watts.isNaN: "-" elif row.watts >= 10: zfmt(row.watts, 1) else: zfmt(row.watts, 2)), plain)
+      else: discard
+      x += c[1]
+    inc y
+    inc ri
+  if app.pv.rows.len == 0: inr.text(0, 1, "no readable processes", inactive())
+  # bottom border: position and what was not readable
+  if not bare and r.h >= 3:
+    let nrows = app.pv.rows.len
+    let total = max(max(0, hdr.procs - hdr.unreadable), nrows)
+    let first = min(app.pv.scroll + 1, nrows)
+    let last = min(app.pv.scroll + H - 1, nrows)
+    let scrollable = total > H - 1
+    let pos = if scrollable: "↑↓ " & $first & "-" & $last & "/" & $total else: $total & " processes"
+    let w1 = tag(s, r, 2, r.h - 1, col, [seg(pos, gtext())], true)
+    if hdr.unreadable > 0:
+      let t = $hdr.unreadable & " other users' not readable"
+      if 2 + w1 + ulen(t) + 6 <= r.w: tagR(s, r, max(0, r.w - 1), r.h - 1, col, [seg(t, inactive())], true)
+
+proc unitText(e: Entry): string =
+  let v = e.value
+  if v.isNaN: return (if e.text.len > 0: e.text else: "-")
+  case e.unit
+  of "C": zfmt(v, 0) & "°C"
+  of "rpm": zfmt(v, 0) & "rpm"
+  of "V": zfmt(v, 2) & "V"
+  of "A": zfmt(v, 2) & "A"
+  of "W": (if abs(v) < 10: zfmt(v, 2) & "W" else: zfmt(v, 1) & "W")
+  of "%": zfmt(v, 0) & "%"
+  of "min":
+    let m = uint64(clampInt(max(v, 0.0), high(int)))
+    $(m div 60) & "h" & align($(m mod 60), 2, '0') & "m"
+  of "mAh": zfmt(v, 0) & "mAh"
+  of "Wh": zfmt(v, 1) & "Wh"
+  else: zfmt(v, 0)
+
+proc valueStyle(e: Entry): Style =
+  let v = e.value
+  if v.isNaN: return inactive()
+  if e.unit == "C": return tempStyle(v)
+  if not e.max.isNaN and e.max > 0: return pctStyle(100 * v / e.max)
+  plain
+
+type GroupSpan = object
+  name: string
+  first, n, shown: int
+  max: float64   ## NaN: none
+  temps: bool
+
+proc sensorsBox*(app: App, r: Rect) =
+  ## The sensors box: groups (cpu, gpu, soc, memory, drives, battery, fans,
+  ## board, power, other, voltage, current) flowing down columns. When not
+  ## every reading fits, each group shows its hottest (largest) readings and
+  ## how many more it has.
+  let s = app.scr
+  app.pv.wantSensors = true
+  let col = T().cpuBox
+  let inr = box(s, r, col, "", "sensors")
+  if inr.r.w < 12 or inr.r.h < 1: return
+  if not app.pv.haveSensors:
+    var m = app.loadingMsg()
+    if m.len == 0: m = "loading…"
+    inr.text(max(0, inr.r.w - ulen(m)) div 2, inr.r.h div 2, ucut(m, inr.r.w), plain)
+    return
+  let ents = app.pv.ents
+  if ents.len == 0:
+    inr.text(0, 0, "no sensors readable on this host", inactive())
+    return
+  let n = ents.len
+  var idx = newSeq[int](n)
+  for i in 0 ..< n: idx[i] = i
+  idx.sort(proc (a, b: int): int =
+    let ga = groupRank(ents[a].group)
+    let gb = groupRank(ents[b].group)
+    if ga != gb: return cmp(ga, gb)
+    if ga == groups.len:
+      let o = cmp(ents[a].group, ents[b].group)
+      if o != 0: return o
+    cmp(a, b))
+  var spans: seq[GroupSpan]
+  for i, e in idx:
+    let g = ents[e].group
+    if spans.len == 0 or spans[^1].name != g:
+      if spans.len == 32: break
+      spans.add GroupSpan(name: g, first: i, max: NaN)
+    inc spans[^1].n
+    let v = ents[e].value
+    if not v.isNaN and ents[e].unit == "C":
+      spans[^1].temps = true
+      spans[^1].max = if spans[^1].max.isNaN: v else: max(spans[^1].max, v)
+  let ns = spans.len
+  const cwMin = 24
+  let ncols = max(1, min(inr.r.w div cwMin, 6))
+  let cw = inr.r.w div ncols
+  let budget = ncols * inr.r.h
+  # too little room for a header and a reading per group: one summary line
+  # per group (its hottest or largest reading)
+  if budget < 2 * ns:
+    for gi, sp in spans:
+      let cx = gi div inr.r.h
+      if cx >= ncols: break
+      let g = inr.sub(cx * cw, 0, cw - 1, inr.r.h)
+      let y = gi mod inr.r.h
+      var best = -1
+      for e in idx[sp.first ..< sp.first + sp.n]:
+        let v = ents[e].value
+        if v.isNaN: continue
+        if sp.temps and ents[e].unit != "C": continue
+        if best < 0 or v > ents[best].value: best = e
+      g.text(0, y, sp.name, titleSt())
+      let cnt = " " & $sp.n
+      if ulen(sp.name) + ulen(cnt) + 10 <= g.r.w: g.text(ulen(sp.name), y, cnt, inactive())
+      if best >= 0: g.textR(g.r.w, y, unitText(ents[best]), valueStyle(ents[best]))
+    return
+  # one header line per group, then entries round-robin across groups
+  var left = max(0, budget - ns)
+  var progress = true
+  while left > 0 and progress:
+    progress = false
+    for sp in spans.mitems:
+      if left == 0: break
+      if sp.shown < sp.n:
+        inc sp.shown
+        dec left
+        progress = true
+  # a group whose header alone would end a column moves to the next one
+  var cx, cy = 0
+  for sp in spans:
+    if cx >= ncols: break
+    if cy + 1 >= inr.r.h and sp.shown > 0 and cy > 0:
+      inc cx
+      cy = 0
+      if cx >= ncols: break
+    let g = inr.sub(cx * cw, 0, cw - 1, inr.r.h)
+    # header: name, and "+N" / max temperature when entries are hidden
+    g.text(0, cy, sp.name, titleSt())
+    if sp.shown < sp.n:
+      let more = if sp.temps and not sp.max.isNaN: "+" & $(sp.n - sp.shown) & " max " & zfmt(sp.max, 0) & "°C"
+                 else: "+" & $(sp.n - sp.shown)
+      if ulen(sp.name) + 1 + ulen(more) <= g.r.w: g.textR(g.r.w, cy, more, inactive())
+    inc cy
+    # the shown entries: all in order, or the largest values first
+    var pick = idx[sp.first ..< sp.first + sp.n]
+    if sp.shown < sp.n:
+      pick.sort(proc (a, b: int): int =
+        let va = if ents[a].value.isNaN: -1e9 else: ents[a].value
+        let vb = if ents[b].value.isNaN: -1e9 else: ents[b].value
+        cmp(vb, va))
+    var shown = 0
+    for k, e in pick:
+      if shown == sp.shown: break
+      if cy >= inr.r.h:
+        inc cx
+        cy = 0
+        if cx >= ncols: break
+      let gg = inr.sub(cx * cw, 0, cw - 1, inr.r.h)
+      let ent = ents[e]
+      let val = unitText(ent)
+      let label = if privacy >= 2: sp.name & " " & $(k + 1) else: ent.label
+      let room = max(0, gg.r.w - (ulen(val) + 1))
+      gg.text(0, cy, ucut(label, room), plain)
+      gg.textR(gg.r.w, cy, val, valueStyle(ent))
+      inc cy
+      inc shown
+
 proc drawTicker(app: App) =
   ## Under 6 rows: no boxes, one line each for CPU, RAM and GPUs.
   let s = app.scr
@@ -1405,8 +1858,48 @@ proc drawLoading(app: App, msg: string) =
   app.footer(p.footerY, s.w)
   paintTheme(s)
 
+proc boxOpts*(app: App, hasPower: bool): BoxOpts =
+  ## Which boxes the btop layout has for this host.
+  BoxOpts(hasPower: hasPower, procs: supportsProcs(app.info), sensors: supportsSensors(app.info), flip: app.panelsFlip)
+
+proc drawBoxes(app: App, p: Plan, pw: Power) =
+  cpuBox(app, p.cpu, p.kind == kNarrow or (p.kind == kStrip and p.cpu.w < 90))
+  if p.mem.h > 0: memBox(app, p.mem)
+  if p.disks.h > 0: diskBox(app, p.disks)
+  if p.net.h > 0: netBox(app, p.net)
+  if p.power.h > 0: powerBox(app, p.power, pw)
+  if p.procs.h > 0: procBox(app, p.procs)
+  if p.sensors.h > 0: sensorsBox(app, p.sensors)
+
+proc drawPaged(app: App, tp: Plan, avail: int, pw: Power) =
+  ## Draw the tall page off screen, then show its rows from app.vscroll.
+  let w = app.scr.w
+  let total = tp.footerY
+  app.vscr.resizeGrid(w, total)
+  app.vmax = total - avail
+  app.vpage = avail
+  app.vscroll = clamp(app.vscroll, 0, app.vmax)
+  app.vscr.clear()
+  app.vscr.clipped = 0
+  swap(app.scr, app.vscr)
+  app.hits.dy = app.vscroll
+  app.hits.clipH = avail
+  drawBoxes(app, tp, pw)
+  paintTheme(app.scr)
+  swap(app.scr, app.vscr)
+  app.hits.dy = 0
+  app.hits.clipH = high(int)
+  let s = app.scr
+  s.clipped += app.vscr.clipped
+  for i in 0 ..< avail * w: s.back[i] = app.vscr.back[app.vscroll * w + i]
+  app.footer(avail, w)
+  paintTheme(s)
+
 proc draw*(app: App) =
   let s = app.scr
+  # a page taller than the window only where drawPaged says so
+  app.vmax = 0
+  app.vpage = 0
   let lm = app.loadingMsg()
   if lm.len > 0:
     drawLoading(app, lm)
@@ -1417,15 +1910,20 @@ proc draw*(app: App) =
   for name in app.dir.names:
     if name.startsWith("p.") or (name.len > 3 and name[1] in {'0'..'9'} and name.endsWith(".pw")): hasPower = true
   # the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
-  let p = plan(s.w, s.h, false, hasPower)
+  let o = app.boxOpts(hasPower)
+  let p = planWith(s.w, s.h, o)
+  app.pv.wantProcs = false
+  app.pv.wantSensors = false
   bare = s.w < bareBelow and p.kind == kNarrow
   if p.kind == kTicker:
     drawTicker(app)
     return
-  cpuBox(app, p.cpu, p.kind == kNarrow or (p.kind == kStrip and p.cpu.w < 90))
-  if p.mem.h > 0: memBox(app, p.mem)
-  if p.disks.h > 0: diskBox(app, p.disks)
-  if p.net.h > 0: netBox(app, p.net)
-  if p.power.h > 0: powerBox(app, p.power, pw)
+  if p.kind == kNarrow:
+    var tp: Plan
+    if tallPlan(s.w, p.footerY, o, tp):
+      drawPaged(app, tp, p.footerY, pw)
+      return
+  app.vscroll = 0
+  drawBoxes(app, p, pw)
   app.footer(p.footerY, s.w)
   paintTheme(s)

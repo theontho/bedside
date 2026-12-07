@@ -3,7 +3,7 @@
 ## platform collector module exists; build with -d:tuiNoLocal to leave it out.
 
 import std/os
-import sys, series
+import sys, series, procs, panelstate
 
 const collectorFile = currentSourcePath.parentDir /
   (when defined(linux): "collect_linux.nim" else: "collect_macos.nim")
@@ -16,14 +16,18 @@ when haveLocal:
     reg*: Registry
     col: Collector
     sample*: Sample
+    procs*: Scanner
 
   proc newLocal*(): LocalSrc =
     ## A collector for this machine; nil when it cannot be set up.
     try:
       let reg = newRegistry()
-      result = LocalSrc(reg: reg, col: newCollector(reg))
+      result = LocalSrc(reg: reg, col: newCollector(reg), procs: newScanner())
     except CatchableError:
       result = nil
+
+  proc refreshPanels*(l: LocalSrc, pv: var PanelState, cpuW: float64) =
+    pv.localRefresh(l.procs, l.col, l.sample, cpuW)
 
   proc sampleNow*(l: LocalSrc): bool =
     l.sample.reset(l.reg.count, nowS())
@@ -40,10 +44,14 @@ when haveLocal:
   proc close*(l: LocalSrc) =
     try: l.col.close()
     except CatchableError: discard
+    l.procs.close()
 else:
   type LocalSrc* = ref object
     reg*: Registry
     sample*: Sample
+    procs*: Scanner
+
+  proc refreshPanels*(l: LocalSrc, pv: var PanelState, cpuW: float64) = discard
 
   proc newLocal*(): LocalSrc = nil
   proc sampleNow*(l: LocalSrc): bool = false

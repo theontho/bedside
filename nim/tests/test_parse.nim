@@ -242,7 +242,67 @@ suite "fs":
     check p[0].mount == long
     check p[0].label.len == 80
 
+  test "disk lists hold more than a dozen disks":
+    var s = ""
+    for i in 0 ..< 40: appendDisk(s, "nvme" & $i & "n1")
+    appendDisk(s, "nvme3n1")
+    check s.split(',').len == 40
+    check s.endsWith(",nvme39n1")
+    var big = ""
+    for i in 0 ..< 400: appendDisk(big, "nvme" & $i & "n1")
+    check big.len <= 1024
+
+  test "udev records past 4 KiB and long pool names still match":
+    var rec = ""
+    for i in 0 ..< 120: rec.add "S:disk/by-id/wwn-0x5000c500" & align($i, 8, '0') & "-part1\n"
+    rec.add "E:ID_FS_TYPE=zfs_member\n"
+    let pool = repeat('p', 200)
+    rec.add "E:ID_FS_LABEL=" & pool & "\n"
+    check rec.len > 4096
+    check zfsMemberOf(rec, pool)
+    check not zfsMemberOf(rec, "p")
+    check not zfsMemberOf("E:ID_FS_LABEL=tank\n", "tank")
+    check zfsMemberOf("E:ID_FS_TYPE=zfs_member\nE:ID_FS_LABEL=tank", "tank")
+
+  test "label suffixes are kept near the 80-byte limit":
+    let long = repeat('L', 80)
+    let sfx = suffixed(long, 2)
+    check sfx.len == 80 and sfx.endsWith("L-2")
+    check suffixed("data", 12) == "data-12"
+    let path = "/" & repeat('m', 79)
+    let g = 1'u64 shl 30
+    let p = pickAll([Mnt(key: "/dev/sda1", mount: path, size: 2 * g, avail: g, used: g),
+                     Mnt(key: "/dev/sdb1", mount: path, size: 2 * g, avail: g, used: g)])
+    check p.len == 2
+    check p[0].label != p[1].label
+    check p[1].label.endsWith("-2")
+
+  test "three filesystems at the same path: data, data-2, data-3":
+    let g = 1'u64 shl 30
+    var m: seq[Mnt]
+    for k in ["/dev/sda1", "/dev/sdb1", "/dev/sdc1", "/dev/sdd1"]:
+      m.add Mnt(key: k, mount: "/data", size: 2 * g, avail: g, used: g)
+    let p = pickAll(m)
+    check p[0].label == "data" and p[1].label == "data-2" and p[2].label == "data-3" and p[3].label == "data-4"
+
   when defined(linux):
+    test "mounts with paths longer than 1024 bytes are skipped, not measured cut":
+      var seen: seq[string]
+      proc fake2(path: string, size, avail, used: var uint64): bool =
+        seen.add path
+        size = 4'u64 shl 30
+        avail = 2'u64 shl 30
+        used = 2'u64 shl 30
+        true
+      var text = "/dev/nvme0n1p2 / ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/sda1 /mnt/" & repeat('x', 1100) &
+        " xfs rw 0 0\n/dev/sdb1 /mnt/a\\040b" & repeat('y', 1020 - 8) & " ext4 rw 0 0\ntank/home /home zfs rw 0 0\n"
+      let m = parseMounts(text, fake2)
+      check m.len == 3 and seen.len == 3
+      check m[0].mount == "/"
+      check m[1].mount.len == 1020 and m[1].mount.startsWith("/mnt/a b")
+      check m[2].key == "tank"
+      for s in seen: check s.len < 1100
+
     test "mount table":
       proc fake(path: string, size, avail, used: var uint64): bool =
         size = 4'u64 shl 30

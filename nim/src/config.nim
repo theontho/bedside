@@ -33,13 +33,16 @@ type
     memGraphs*: string    ## btop memory box: "merged" or "split"
     btopTheme*: string    ## btop theme name or path ("" = btop.conf)
     cacheTtl*: int64      ## TUI: how long a host switched away from keeps its state
+    mouse*: bool          ## TUI: mouse reporting (clicks, wheel, swipes)
+    procArgs*: string     ## [api] proc_args: "local" (Unix socket only), "all" or "none"
 
   ConfigError* = object of CatchableError
 
 proc defaultConfig*(): Config =
   Config(interval: (if isMacos: 2 else: 1), fsyncSeconds: 5, currency: "$", baselineWatts: 30,
          psuEfficiency: 0.9, tiers: defaultTiers(), jobsRetention: 180 * 86400,
-         plug: PlugCfg(interval: 10), jobs: true, style: "btop", memGraphs: "merged", cacheTtl: 900)
+         plug: PlugCfg(interval: 10), jobs: true, style: "btop", memGraphs: "merged", cacheTtl: 900,
+         mouse: true, procArgs: "local")
 
 proc expand(p: string): string =
   if p.startsWith("~/"): homePath(p[2 .. ^1]) else: p
@@ -129,6 +132,7 @@ proc apply*(cfg: var Config, text: string) =
       of "cgroup_root": cfg.cgroupRoot = val
       of "jobs": cfg.jobs = val != "false"
       of "style": cfg.style = val
+      of "mouse": cfg.mouse = val != "false"
       of "mem_graphs": cfg.memGraphs = val
       of "btop_theme": cfg.btopTheme = expand(val)
       else: discard
@@ -148,6 +152,7 @@ proc apply*(cfg: var Config, text: string) =
     elif section == "api":
       if key == "socket": cfg.socket = expand(val)
       elif key == "listen": cfg.listen = parseArray(valRaw)
+      elif key == "proc_args": cfg.procArgs = val
     elif section == "hosts":
       hosts.add Host(name: key, address: val)
     elif section == "plug" or section == "power.plug":

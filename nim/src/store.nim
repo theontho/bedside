@@ -298,6 +298,108 @@ proc rollupInto*(s: var Scratch, root: string, tier: Tier, rawStart: int64, rawI
   if ok: ok = writeAtomic(dir, $cstart & ".vch", w.data)
   ok
 
+type
+  BucketSeries* = object
+    ## Pre-aggregated buckets for one series (e.g. imported rollups): n, min,
+    ## avg, max at `interval` seconds per bucket from `start`; buckets with
+    ## n <= 0 are absent.
+    name*: string
+    scale*: uint32
+    start*: int64
+    interval*: uint32
+    n*, min*, avg*, max*: seq[int64]
+
+proc combine(cols: var array[4, seq[int64]], sums: var seq[float64], hit: var seq[bool], cstart: int64,
+             interval: uint32, bs: BucketSeries, toScale: uint32): bool =
+  ## Fold `bs` into the rollup columns of the chunk at `cstart`, replacing
+  ## every bucket it has data for; whether any bucket received data.
+  let slots = cols[0].len
+  let cend = cstart + int64(slots) * int64(interval)
+  for x in sums.mitems: x = 0
+  for x in hit.mitems: x = false
+  if not saneTime(bs.start): return false
+  for i, n in bs.n:
+    if n <= 0: continue
+    let t = bs.start + int64(i) * int64(bs.interval)
+    if t < cstart or t >= cend: continue
+    let b = int(floorDiv64(t - cstart, int64(interval)))
+    if not hit[b]:
+      hit[b] = true
+      cols[colN][b] = 0
+      cols[colMin][b] = high(int64)
+      cols[colMax][b] = low(int64)
+    cols[colN][b] = satAdd(cols[colN][b], n)
+    cols[colMin][b] = min(cols[colMin][b], rescale(bs.min[i], bs.scale, toScale))
+    cols[colMax][b] = max(cols[colMax][b], rescale(bs.max[i], bs.scale, toScale))
+    sums[b] += float64(rescale(bs.avg[i], bs.scale, toScale)) * float64(n)
+    result = true
+  for b in 0 ..< slots:
+    if hit[b]: cols[colAvg][b] = satI64(round(sums[b] / float64(cols[colN][b])))
+
+proc mergeBuckets*(s: var Scratch, root: string, tier: Tier, inp: openArray[BucketSeries]): bool =
+  ## Merge pre-aggregated buckets into the `tier` chunk(s) they fall in:
+  ## n summed, n-weighted avg, min of mins, max of maxes; tier buckets that
+  ## receive input are replaced, others kept. `inp.interval` must divide
+  ## `tier.interval`. False when a chunk could not be written.
+  result = true
+  if inp.len == 0: return
+  let dir = tierDir(root, tier.name)
+  discard mkdirp(dir)
+  var lo = high(int64)
+  var hi = low(int64)
+  for bs in inp:
+    if bs.n.len == 0 or not saneTime(bs.start): continue
+    lo = min(lo, tier.chunkStart(bs.start))
+    hi = max(hi, tier.chunkStart(satAdd(bs.start, satMul(int64(bs.n.len - 1), int64(bs.interval)))))
+  if lo > hi: return
+  let slots = int(tier.slots)
+  var cols: array[4, seq[int64]]
+  for c in cols.mitems: c = newSeq[int64](slots)
+  var sums = newSeq[float64](slots)
+  var hit = newSeq[bool](slots)
+  var u: seq[uint64]
+  var used = newSeq[bool](inp.len)
+  var cstart = lo
+  while cstart <= hi:
+    var oldData: string
+    var old: ChunkReader
+    var haveOld = false
+    if readChunk(dir, cstart, oldData):
+      try:
+        old = openChunk(oldData)
+        if old.slots != tier.slots or old.interval != tier.interval or old.start != cstart or old.kind != kRollup:
+          preserveCorrupt(dir, cstart)
+        else:
+          haveOld = true
+      except CorruptError:
+        preserveCorrupt(dir, cstart)
+    var w = initChunkWriter(kRollup, cstart, tier.interval, tier.slots)
+    for x in used.mitems: x = false
+    var any = false
+    var ok = true
+    if haveOld:
+      var e: Entry
+      while old.tryNext(e):
+        try: decodeEntry(e, cols, slots, u)
+        except CorruptError: continue
+        for i, bs in inp:
+          if not used[i] and bs.name == e.name:
+            used[i] = true
+            discard combine(cols, sums, hit, cstart, tier.interval, bs, e.scale)
+        if not w.addSeries(s, e.name, e.scale, cols): ok = false
+        any = true
+    for i, bs in inp:
+      if used[i]: continue
+      for c in cols.mitems:
+        for v in c.mitems: v = MISSING
+      if not combine(cols, sums, hit, cstart, tier.interval, bs, bs.scale): continue
+      if not w.addSeries(s, bs.name, bs.scale, cols): ok = false
+      any = true
+    if any:
+      w.finish()
+      if not ok or not writeAtomic(dir, $cstart & ".vch", w.data): result = false
+    cstart += int64(tier.chunkSecs)
+
 # ---------------------------------------------------------------- queries
 
 type

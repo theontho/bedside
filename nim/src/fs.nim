@@ -26,6 +26,7 @@ const
   refreshNs = 30'u64 * 1_000_000_000'u64
   minSize = 1'u64 shl 30
   labelCap = 80   ## Zig's label buffer
+  pathMax = 1024  ## Zig's path buffer: longer mount paths are skipped; disk lists stop here
 
 type
   Entry = object
@@ -94,10 +95,15 @@ proc labelFor*(mount: string, parts: int): string =
     rest = if en < rest.len: rest[en + 1 .. ^1] else: ""
   sanitize(tb)
 
-proc unescapeMount*(s: string): string =
+proc unescapeMount*(s: string, ok: var bool): string =
   ## Undo the octal escapes /proc/self/mounts uses for space, tab, \n and \\.
+  ## `ok` is false when the path does not fit in Zig's 1024-byte buffer.
+  ok = true
   var i = 0
   while i < s.len:
+    if result.len == pathMax:
+      ok = false
+      return ""
     if s[i] == '\\' and i + 3 < s.len and s[i + 1] in {'0'..'7'} and s[i + 2] in {'0'..'7'} and
         s[i + 3] in {'0'..'7'}:
       let v = (ord(s[i + 1]) - 48) * 64 + (ord(s[i + 2]) - 48) * 8 + (ord(s[i + 3]) - 48)
@@ -108,10 +114,37 @@ proc unescapeMount*(s: string): string =
     result.add s[i]
     inc i
 
-proc withSuffix(label: string, k: int, ok: var bool): string =
-  ## "<label>-<k>" when it fits Zig's 80-byte buffer.
-  result = label & "-" & $k
-  ok = result.len <= labelCap
+proc unescapeMount*(s: string): string =
+  var ok: bool
+  unescapeMount(s, ok)
+
+proc suffixed*(base: string, k: int): string =
+  ## `base` with "-k" appended, `base` cut so the whole fits in a label: the
+  ## suffix is never dropped, or two filesystems would write the same series.
+  let suf = "-" & $k
+  base[0 ..< min(base.len, labelCap - suf.len)] & suf
+
+proc zfsMemberOf*(text, pool: string): bool =
+  ## Whether a udev record (/run/udev/data/bM:N) is a member of ZFS pool `pool`.
+  var typeOk, labelOk = false
+  for line in text.split('\n'):
+    if line == "E:ID_FS_TYPE=zfs_member": typeOk = true
+    if line.startsWith("E:ID_FS_LABEL=") and line.len - 14 == pool.len and line.endsWith(pool): labelOk = true
+  typeOk and labelOk
+
+proc appendDisk*(outp: var string, disk: string) =
+  ## Add `disk` to the comma-separated list unless it is there (or the list
+  ## is full: 1024 bytes, about 100 disk names).
+  for x in outp.split(','):
+    if x == disk: return
+  let sep = ord(outp.len > 0)
+  if disk.len == 0 or outp.len + sep + disk.len > pathMax: return
+  if sep == 1: outp.add ','
+  outp.add disk
+
+proc labelIn(ps: openArray[Pick], label: string): bool =
+  for q in ps:
+    if q.label == label: return true
 
 proc uniqueLabels*(ps: var seq[Pick]) =
   ## Picks sharing a label take one more path component each round
@@ -127,14 +160,14 @@ proc uniqueLabels*(ps: var seq[Pick]) =
     if not clash: return
     for i in 0 ..< ps.len:
       if hit[i]: ps[i].label = labelFor(ps[i].mount, depth)
+  # still equal (the same path): the first keeps the label, the others
+  # get -2, -3, ... in order ("data", "data-2", "data-3")
   for i in 0 ..< ps.len:
+    let base = ps[i].label
     var k = 2
-    for j in 0 ..< i:
-      if ps[i].label == ps[j].label:
-        var ok: bool
-        let s = withSuffix(ps[i].label, k, ok)
-        if ok: ps[i].label = s
-        inc k
+    while labelIn(ps.toOpenArray(0, i - 1), ps[i].label):
+      ps[i].label = suffixed(base, k)
+      inc k
 
 proc pickAll*(mnts: openArray[Mnt]): seq[Pick] =
   ## One pick per key (device, ZFS pool, APFS container): its size, its
@@ -192,12 +225,17 @@ when defined(linux):
       let (dev, mntEsc, ty) = (toks[0], toks[1], toks[2])
       if mntEsc == "/boot" or mntEsc == "/efi" or mntEsc.startsWith("/boot/"): continue
       if ty notin linuxTypes: continue
-      let mnt = unescapeMount(mntEsc)
+      # a path too long to keep is skipped (Zig's buffer is 1024 bytes):
+      # cut, statfs would measure another directory
+      var fits: bool
+      let mnt = unescapeMount(mntEsc, fits)
+      if not fits: continue
       var size, avail, used: uint64
       if not statf(mnt, size, avail, used): continue
       let isZfs = ty == "zfs"
       let slash = dev.find('/')
       let key = if isZfs and slash >= 0: dev[0 ..< slash] else: dev
+      if isZfs and key.len > pathMax: continue
       result.add Mnt(key: key, mount: mnt, zfs: isZfs, size: size, avail: avail, used: used)
 
   proc statLinux(path: string, size, avail, used: var uint64): bool =
@@ -230,10 +268,7 @@ when defined(linux):
         let prev = if last == 0: -1 else: lb.rfind('/', last = last - 1)
         if prev < 0: return
         disk = lb[prev + 1 ..< last]
-    for x in outp.split(','):
-      if x == disk: return
-    if outp.len > 0: outp.add ','
-    outp.add disk
+    appendDisk(outp, disk)
 
   proc leaves(outp: var string, name: string, depth: int) =
     if depth > 4: return
@@ -248,20 +283,14 @@ when defined(linux):
     ## map to their disk, device-mapper/md devices to their slaves, and a ZFS
     ## pool to the disks whose udev record says zfs_member with the pool label.
     if isZfs:
-      let want = "E:ID_FS_LABEL=" & key & "\n"
       for name in listDir("/sys/class/block"):
         var ok: bool
         let dev = readSmallOpt("/sys/class/block/" & name & "/dev", ok)
         if not ok: continue
-        let fd = posix.open(cstring("/run/udev/data/b" & dev), O_RDONLY or O_CLOEXEC)
-        if fd < 0: continue
-        var ub = newString(4096)
-        let n = preadAll(fd, ub)
-        discard posix.close(fd)
-        if n < 0: continue
-        ub.setLen(n)
-        if "E:ID_FS_TYPE=zfs_member\n" notin ub: continue
-        if want notin ub: continue
+        # a udev record lists every symlink: it can pass 4 KiB
+        var ub: string
+        if not readFileMax("/run/udev/data/b" & dev.strip, 1 shl 20, ub): continue
+        if not zfsMemberOf(ub, key): continue
         addDisk(result, name)
       return
     if not key.startsWith("/dev/") or '\0' in key: return
@@ -347,10 +376,7 @@ proc refresh(f: Fs, reg: Registry) =
       var label = pk.label
       var k = 2
       while f.labelUsed(label):
-        var ok: bool
-        let s = withSuffix(pk.label, k, ok)
-        if not ok: break
-        label = s
+        label = suffixed(pk.label, k)
         inc k
       var e = Entry(key: pk.key, label: label)
       e.usedId = reg.add("fs." & label & ".used", 1)

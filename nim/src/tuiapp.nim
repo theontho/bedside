@@ -4,9 +4,10 @@
 ## tui.nim; the views are btop.nim, tui_classic.nim, fleet.nim, jobsview.nim.
 
 import std/[strutils, tables, math]
-import sys, term, proto, series, config, graph, tuidata, jobsview, fleet, tuilocal
+import sys, term, proto, series, config, graph, tuidata, jobsview, fleet, tuilocal, hits, panelstate
+from procs import keysText
 
-export tuidata
+export tuidata, hits, panelstate
 
 const
   ZCAP* = 2048
@@ -107,10 +108,25 @@ type
     pendLive*: string       ## live frame received while waiting for the prefill
     fleet*: Fleet
     showFleet*: bool
+    keyPend*: string        ## an escape sequence cut at the end of a read
+    keyPendNs*: uint64      ## when a lone ESC at the end of a read was held back
+    awaitLive*: bool        ## status says "reconnected; waiting for data" until a live frame
+    pv*: PanelState         ## process and sensors boxes (btop view)
+    panelsFlip*: bool       ## `o`: the boxes off where on by default, on where off
+    hits*: Hits             ## clickable areas of the last frame
+    vscroll*, vmax*, vpage*: int   ## host view page taller than the window
+    vscr*: Screen           ## the tall page is drawn here, then its rows copied
+    procsOnScreen*: bool    ## the process box has rows on screen this frame
+    pressed*: bool          ## a left-button press: click on release, drag if it moved
+    pressX*, pressY*, pressLastY*, pressAcc*: int
+    pressMoved*: bool
+    pressTarget*: Act
+    pressHasTarget*: bool
 
 proc newApp*(cfg: Config): App =
-  App(cfg: cfg, scr: newScreen(), t: initTerm(), dir: newDir(), jobs: newView(), intervalS: 1,
-      wake: [-1.cint, -1], loaded: -1, cacheTtl: 900, zDirty: true, style: asBtop)
+  App(cfg: cfg, scr: newScreen(), vscr: newScreen(), t: initTerm(), dir: newDir(), jobs: newView(), intervalS: 1,
+      wake: [-1.cint, -1], loaded: -1, cacheTtl: 900, zDirty: true, style: asBtop, pv: initPanelState(),
+      hits: initHits())
 
 # ---------------------------------------------------------------- tracks
 
@@ -192,6 +208,7 @@ proc switchState*(app: App, since: var int64): bool =
   ## True (with the snapshot's time) when restored.
   app.saveHost()
   app.jobs.reset()
+  app.pv.reset()
   let restored = app.restoreHost(app.hostI, since)
   app.cachedAt = if restored: since else: 0
   if not restored:
@@ -331,6 +348,9 @@ proc onLive*(app: App, p: openArray[char]) =
   except CorruptError: return
   app.haveData = true
   app.cachedAt = 0
+  if app.awaitLive:
+    app.awaitLive = false
+    app.statusMsg = ""
   app.pushHist()
 
 proc onResult*(app: App, payload: openArray[char]) =
@@ -380,6 +400,7 @@ proc startLocal*(app: App): bool =
   var ib = "host=" & hostnameShort() & "\nsource=local\n"
   discard l.sampleNow()
   ib.add l.infoText()
+  ib.add "procs=" & l.procs.keysText() & "\n"
   if app.cfg.hasPrice:
     ib.add "price_per_kwh=" & zfmt(app.cfg.pricePerKwh) & "\ncurrency=" & app.cfg.currency & "\n"
   ib.add "baseline_watts=" & zfmt(app.cfg.baselineWatts) & "\npsu_efficiency=" & zfmt(app.cfg.psuEfficiency) & "\n"
@@ -390,6 +411,15 @@ proc stopLocal*(app: App) =
   if app.local == nil: return
   app.local.close()
   app.local = nil
+
+proc localPanels*(app: App) =
+  ## Standalone mode: the process and sensors boxes from in-process readers.
+  let l = app.local
+  if l == nil: return
+  if not app.pv.wantProcs and not app.pv.wantSensors: return
+  var cpuW = app.dir.get("p.pkg")
+  if cpuW.isNaN: cpuW = app.dir.get("p.apu.cpu")
+  l.refreshPanels(app.pv, cpuW)
 
 proc localSample*(app: App) =
   let l = app.local
@@ -404,6 +434,7 @@ proc localSample*(app: App) =
   app.haveData = true
   app.lastT = l.sample.t
   app.pushHist()
+  app.localPanels()
 
 # ---------------------------------------------------------------- labels
 
@@ -442,24 +473,42 @@ proc loadingMsg*(app: App): string =
     return (if m.len > 96: "still waiting…" else: m)
   "loading…"
 
+proc panelsAvail*(app: App): bool =
+  ## The host offers process or sensor lists and the btop layout at this
+  ## size can show them (every layout but the ticker, under 6 rows).
+  if not supportsProcs(app.info) and not supportsSensors(app.info): return false
+  app.scr.h >= 6
+
 proc footer*(app: App, y, w: int) =
   let s = app.scr
   if y >= s.h: return
+  # a page taller than the window: rows above and below, kept in view
+  let up = if app.vscroll > 0: "▲ " & $app.vscroll & " rows" else: ""
+  let down = if app.vscroll < app.vmax: "▼ " & $(app.vmax - app.vscroll) & " rows" else: ""
   if app.statusMsg.len > 0:
-    discard s.text(0, y, app.statusMsg, fgc(cYellow), w)
+    let segs = [hint(app.statusMsg, fgc(cYellow)), hint(up, navAct(navPageUp)), hint(down, navAct(navPageDown))]
+    hintLine(s, y, w, segs, 1, addr app.hits)
     return
   let m = modeName[ord(app.mode)]
-  let off = if app.offset > 0: " -" & $floorDiv64(app.offset, 3600) & "h" else: ""
-  let hostsHint = if app.hosts.len > 1: " · tab host" else: ""
-  let sty = if app.style == asBtop: "b classic" else: "b btop"
-  let syncHint = if app.style == asBtop: (if app.netSync: " · s unsync" else: " · s sync") else: ""
-  let priv = case privacy
-    of 0: " · p privacy"
-    of 1: " · p privacy:names"
-    else: " · p privacy:all"
-  let txt = "q quits · " & m & off & " · +/- zoom · ←→ scroll · " & sty & syncHint & " · j jobs" & hostsHint &
-            priv & " · " & $app.intervalS & "s"
-  discard s.text(0, y, (if txt.len > 256: "" else: txt), stDim, w)
+  let mode = if app.offset > 0: m & " -" & $floorDiv64(app.offset, 3600) & "h" else: m
+  let btop = app.style == asBtop
+  let segs = [
+    hint("q quits"), hint(mode),
+    hint("+", keyAct('+')), hintJ("/"), hint("-", keyAct('-'), true), hintJ(" zoom"),
+    hint("←", keyAct('h')), hint("→", keyAct('l'), true), hintJ(" scroll"),
+    hint((if btop: "b classic" else: "b btop"), keyAct('b')),
+    hint((if not btop: "" elif app.netSync: "s unsync" else: "s sync"), keyAct('s')),
+    hint((if not (btop and app.panelsAvail()): "" elif app.pv.wantProcs or app.pv.wantSensors: "o hide procs"
+          else: "o procs"), keyAct('o')),
+    hint((if app.hosts.len > 1: "tab host" else: ""), keyAct('\t')),
+    hint("j jobs", keyAct('j')),
+    hint((case privacy
+          of 0: "p privacy"
+          of 1: "p privacy:names"
+          else: "p privacy:all"), keyAct('p')),
+    hint($app.intervalS & "s"),
+    hint(up, navAct(navPageUp)), hint(down, navAct(navPageDown))]
+  hintLine(s, y, w, segs, segs.len - 2, addr app.hits)
 
 proc clockStr*(app: App): string =
   let tm = localTm(if app.lastT > 0: app.lastT else: nowS())

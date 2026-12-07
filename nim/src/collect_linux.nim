@@ -11,7 +11,7 @@
 ## counters from files saturate instead of panicking.
 
 import std/[posix, options, math, strutils]
-import sys, series, parse, fs, nvml, rapl
+import sys, series, parse, fs, nvml, rapl, sensors
 
 export nvml.maxDevs
 
@@ -105,6 +105,12 @@ type
     shared*: Shared
     id: Ids
     coreIds: array[maxCores, int]
+    hw: Hwmon                 ## every hwmon reading: the sensors panel, t.board and fan.N
+    boardId: int
+    fanIds: array[16, int]
+    fanItems: array[16, int]
+    nfans: int
+    battId: int
 
 var profileEnabled* = false
 var profNs*: array[12, uint64]
@@ -441,6 +447,53 @@ proc scanAmd(c: Collector) =
       a.ids[8] = c.reg.add("p.apu.gfx", 10)
     c.amd.add a
 
+proc scanSensors(c: Collector) =
+  ## Board temperatures and chassis fans become series (t.board, fan.N); a
+  ## battery gives batt.w. The rest of hwmon is read only for the panel.
+  c.hw.scan()
+  c.hw.scanNs = monoNs()
+  c.nfans = 0
+  for i, it in c.hw.items:
+    if it.board and c.boardId < 0: c.boardId = c.reg.add("t.board", 1)
+    if it.kind == kFan and it.group == "fans" and c.nfans < c.fanIds.len:
+      c.fanIds[c.nfans] = c.reg.add("fan." & $c.nfans, 1)
+      c.fanItems[c.nfans] = i
+      inc c.nfans
+  var b: Battery
+  if c.battId < 0 and linuxBattery(b): c.battId = c.reg.add("batt.w", 10)
+
+proc sval(reg: Registry, s: Sample, id: int): float64 =
+  ## A sample value in real units, or NaN.
+  if id < 0 or id >= reg.count: return NaN
+  let v = s.get(id)
+  if v == MISSING: return NaN
+  float64(v) / float64(reg.get(id).scale)
+
+proc sensorList*(c: Collector, outp: var string, s: Sample) =
+  ## Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`).
+  c.hw.refreshAll(monoNs())
+  c.hw.write(outp)
+  if c.rapl.mode != rmNone:
+    writeRow(outp, "cpu", "CPU package", "W", sval(c.reg, s, c.id.pkg))
+    writeRow(outp, "cpu", "CPU cores", "W", sval(c.reg, s, c.id.core))
+  if c.nv != nil:
+    for i in 0 ..< c.nv.n:
+      let ids = c.nvIds[i]
+      let name = c.nv.devName(i)
+      template lab(suffix, dflt: string): string =
+        (if name.len + suffix.len <= 96: name & suffix else: dflt)
+      writeRow(outp, "gpu", lab(" temperature", "GPU temperature"), "C", sval(c.reg, s, ids[6]))
+      writeRow(outp, "gpu", lab(" fan", "GPU fan"), "%", sval(c.reg, s, ids[10]), 100)
+      writeRow(outp, "gpu", lab(" power", "GPU power"), "W", sval(c.reg, s, ids[4]), sval(c.reg, s, ids[5]))
+  for a in c.amd:
+    if a.apu:
+      writeRow(outp, "power", "APU package", "W", sval(c.reg, s, a.ids[5]))
+      writeRow(outp, "power", "APU CPU", "W", sval(c.reg, s, a.ids[6]))
+      writeRow(outp, "power", "APU SoC", "W", sval(c.reg, s, a.ids[7]))
+      writeRow(outp, "power", "APU GFX", "W", sval(c.reg, s, a.ids[8]))
+  var b: Battery
+  if linuxBattery(b): b.write(outp)
+
 proc rescan(c: Collector) =
   c.scanDisks()
   c.scanNets()
@@ -448,9 +501,11 @@ proc rescan(c: Collector) =
   c.ctScanned = true   # coretemp inputs are fixed; map them once
   c.scanZram()
   c.scanAmd()
+  c.scanSensors()
 
 proc newCollector*(reg: Registry): Collector =
-  let c = Collector(reg: reg, buf: newString(256 * 1024), fdCpuinfo: -1, fs: newFs())
+  let c = Collector(reg: reg, buf: newString(256 * 1024), fdCpuinfo: -1, fs: newFs(), hw: newHwmon(), boardId: -1,
+                    battId: -1)
   c.coresPrev = newSeq[CpuTicks](maxCores)
   c.coresCur = newSeq[CpuTicks](maxCores)
   for x in c.ctOfCpu.mitems: x = -1
@@ -488,6 +543,7 @@ proc newCollector*(reg: Registry): Collector =
 proc close*(c: Collector) =
   ## Release file descriptors and the RAPL helper.
   c.rapl.close()
+  c.hw.close()
   for fd in [addr c.fdStat, addr c.fdLoad, addr c.fdMem, addr c.fdVm, addr c.fdDisk, addr c.fdNet,
              addr c.fdArc, addr c.fdCpuinfo, addr c.fdPsi[0], addr c.fdPsi[1], addr c.fdPsi[2]]:
     closeFd(fd[])
@@ -698,6 +754,16 @@ proc sample*(c: Collector, s: var Sample) =
       if slot < 0: continue
       if c.ctLast[slot].isSome: s.set(c.ctIds[cpu], c.ctLast[slot].get)
   if c.mhzLast.isSome: s.setF(id.mhz, 1, c.mhzLast.get)
+  if slowTick: c.hw.refreshStored()
+  if c.boardId >= 0:
+    let v = c.hw.boardMax()
+    if not v.isNaN: s.set(c.boardId, int64(round(v)))
+  for k in 0 ..< c.nfans:
+    let v = c.hw.valueAt(c.fanItems[k])
+    if not v.isNaN: s.set(c.fanIds[k], int64(round(v)))
+  if c.battId >= 0:
+    var b: Battery
+    if linuxBattery(b) and not b.watts.isNaN: s.setF(c.battId, 10, b.watts)
   mark(0, pt)
 
   # RAPL
@@ -794,6 +860,11 @@ proc info*(c: Collector, outp: var string) =
   if c.rapl.problem.len > 0 and c.rapl.mode == rmNone: outp.add "note.rapl=" & c.rapl.problem & "\n"
   if c.rapl.mode == rmHelper: outp.add(if c.rapl.legacy: "rapl=helper-legacy\n" else: "rapl=helper\n")
   if c.rapl.mode == rmDirect: outp.add "rapl=direct\n"
+  for k in 0 ..< c.nfans:
+    let it = c.hw.items[c.fanItems[k]]
+    outp.add "fan." & $k & "=" & it.label & "\n"
+    if not it.max.isNaN: outp.add "fan." & $k & ".max=" & zfmt(it.max, 0) & "\n"
+  outp.add "sensors=1\n"
   if c.nvPaged > 0: outp.add "nvml_paged_kib=" & $(c.nvPaged div 1024) & "\n"
 
 proc profileReport*(c: Collector, n: int): string =

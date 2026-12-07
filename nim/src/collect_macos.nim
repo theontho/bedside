@@ -19,7 +19,7 @@
 ## HID client and a few CFStrings).
 
 import std/[math, posix, strutils]
-import sys, series, darwin, fs, parse
+import sys, series, darwin, fs, parse, sensors
 
 const
   maxCores = 64
@@ -28,6 +28,7 @@ const
   maxTemps = 16
   iorEveryNs = 3900'u64 * 1_000_000'u64
   profNames* = ["scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs"]
+  maxFans = 4
 
 type
   Shared* = object
@@ -58,7 +59,17 @@ type
 
   Key = enum
     kStats, kBytesR, kBytesW, kTimeR, kTimeW, kBsd, kTelemetry, kSysLoad, kCurCap, kMaxCap,
-    kExt, kChannels, kProduct, kProtoChars, kPhysIc, kPerf, kGin, kGalloc
+    kExt, kChannels, kProduct, kProtoChars, kPhysIc, kPerf, kGin, kGalloc,
+    kVoltage, kAmperage, kCycles, kDesignCycles, kToEmpty, kToFull, kCharging, kFull, kData,
+    kDesignCap, kRawMax, kNominal, kAdapter, kWatts, kTemp
+
+  SmcKey = object
+    ## An SMC key in the sensors panel (enumerated on the first request).
+    key: uint32
+    info: SmcInfo
+    group, what: string
+    value: float64      ## NaN: none
+    rail: bool          ## P/V/I (8 per refresh) or a temperature (40 per refresh)
 
   Ids = object
     cpu, usr, sys, nice, cpuE, cpuP, load1, load5, load15: int
@@ -113,6 +124,18 @@ type
     coreIds: array[maxCores, int]
     profNs: array[profNames.len, uint64]
     closed: bool
+    # fans (SMC F<n>Ac) and battery power, every 10 s
+    fanInfo: array[maxFans, SmcInfo]
+    fanIds: array[maxFans, int]
+    fanMax, fanMin, fanLast: array[maxFans, float64]   ## NaN = none
+    nfans: int
+    battWId: int
+    battWLast: float64
+    # sensors panel: every SMC temperature, power, voltage and current key
+    smcList: seq[SmcKey]
+    smcEnumerated: bool
+    smcTempsNs: uint64
+    smcTcur, smcRcur: int
 
 var profileEnabled*: bool
   ## Interface parity with the Linux collector: on macOS the per-phase CPU
@@ -122,7 +145,25 @@ const keyNames: array[Key, string] = ["Statistics", "Bytes (Read)", "Bytes (Writ
   "Total Time (Read)", "Total Time (Write)", "BSD Name", "PowerTelemetryData", "SystemLoad",
   "CurrentCapacity", "MaxCapacity", "ExternalConnected", "IOReportChannels", "Product",
   "Protocol Characteristics", "Physical Interconnect", "PerformanceStatistics",
-  "In use system memory", "Alloc system memory"]
+  "In use system memory", "Alloc system memory",
+  "Voltage", "Amperage", "CycleCount", "DesignCycleCount9C", "AvgTimeToEmpty", "AvgTimeToFull",
+  "IsCharging", "FullyCharged", "BatteryData", "DesignCapacity", "AppleRawMaxCapacity",
+  "NominalChargeCapacity", "AdapterDetails", "Watts", "Temperature"]
+
+proc smcPlausible(kind: char, v: float64): bool =
+  ## A reading worth listing: absent temperature sensors read 0 or a few
+  ## degrees, rails at 0 are off or unused, and round values of 100 W or
+  ## more, huge voltages or currents are limits or flags, not measurements.
+  case kind
+  of 'T': v > 10 and v < 150
+  of 'P': v != 0 and abs(v) < 400 and not (abs(v) >= 100 and v == round(v))
+  of 'V': v != 0 and abs(v) <= 60
+  else: v != 0 and abs(v) <= 40
+
+proc plausibleTemp*(v: float64): bool =
+  ## A HID temperature worth keeping: NaN fails every comparison, so it is
+  ## tested the positive way.
+  v > 0 and v <= 150
 
 proc clock_gettime_thread(): uint64 =
   var ts: Timespec
@@ -297,10 +338,37 @@ proc initSmc(c: Collector) =
       c.smcDispKey = fourcc(k)
       c.haveSmcDisp = true
       break
-  if not c.haveSmcSys and not c.haveSmcDisp:
-    sm.close()
-    return
+  # kept open even without power keys: fans and the sensors panel use it
   c.smc = sm
+
+proc clampUsize(v: float64, mx: int): int =
+  if v.isNaN or v <= 0: return 0
+  if v >= float64(mx): return mx
+  int(v)
+
+proc initFans(c: Collector) =
+  ## Fans from the SMC: F<n>Ac (actual rpm), F<n>Mn / F<n>Mx (limits).
+  if c.smc.conn == 0: return
+  var n = 0
+  var inf: SmcInfo
+  if c.smc.keyInfo(fourcc("FNum"), inf):
+    var v: float64
+    n = clampUsize(if c.smc.readValue(fourcc("FNum"), inf, v): v else: 0.0, maxFans)
+  for i in 0 ..< min(n, maxFans):
+    let key = fourcc("F" & $i & "Ac")
+    if not c.smc.keyInfo(key, inf): continue
+    if not numericType(inf): continue
+    let k = c.nfans
+    c.fanInfo[k] = inf
+    c.fanIds[k] = c.reg.add("fan." & $k, 1)
+    for j, ch in ['x', 'n']:
+      let lk = fourcc("F" & $i & "M" & $ch)
+      var li: SmcInfo
+      if not c.smc.keyInfo(lk, li): continue
+      var v: float64
+      let x = if c.smc.readValue(lk, li, v): v else: NaN
+      if j == 0: c.fanMax[k] = x else: c.fanMin[k] = x
+    inc c.nfans
 
 proc rtFetch(c: Collector): int =
   ## Fill the interface list (NET_RT_IFLIST2), growing the buffer to what
@@ -415,7 +483,11 @@ proc scan(c: Collector) =
   if c.disks.len == 0: c.scanDisks()
 
 proc newCollector*(reg: Registry): Collector =
-  let c = Collector(reg: reg, host: mach_host_self(), fs: newFs())
+  let c = Collector(reg: reg, host: mach_host_self(), fs: newFs(), battWId: -1, battWLast: NaN)
+  for k in 0 ..< maxFans:
+    c.fanMax[k] = NaN
+    c.fanMin[k] = NaN
+    c.fanLast[k] = NaN
   for k in Key: c.k[k] = cfstr(keyNames[k])
   c.rtbuf = newString(64 * 1024)
   for v in c.powerLast.mitems: v = NaN
@@ -451,6 +523,8 @@ proc newCollector*(reg: Registry): Collector =
   c.initTemps()
   c.batt = IOServiceGetMatchingService(0, IOServiceMatching("AppleSmartBattery"))
   c.initSmc()
+  if c.batt != 0: c.battWId = reg.add("batt.w", 10)
+  c.initFans()
   c.agx = IOServiceGetMatchingService(0, IOServiceMatching("AGXAccelerator"))
   var tok: cint
   if notify_register_check("com.apple.system.thermalpressurelevel", addr tok) == 0:
@@ -485,6 +559,10 @@ proc close*(c: Collector) =
     discard notify_cancel(c.thermalToken)
     c.haveThermal = false
   for k in Key: release(c.k[k])
+  # mach_host_self() returned a send right
+  if c.host != 0:
+    discard mach_port_deallocate(mach_task_self(), c.host)
+    c.host = 0
 
 # ---------------------------------------------------------------- sampling
 
@@ -691,7 +769,7 @@ proc readTemps(c: Collector) =
     if ev == nil: continue
     let v = c.hid.eventGetFloatValue(ev, 15 shl 16)
     release(ev)
-    if not (v > 0 and v <= 150): continue
+    if not plausibleTemp(v): continue
     let k = ord(t.kind)
     sum[k] += v
     cnt[k] += 1
@@ -700,12 +778,130 @@ proc readTemps(c: Collector) =
     # CPU: hottest die sensor (matches what throttling reacts to); others: average
     c.tempLast[k] = (if cnt[k] == 0: NaN elif k == 0: mx[k] else: sum[k] / cnt[k])
 
-var pidBuf: array[8192, cint]
+proc readFans(c: Collector) =
+  if c.smc.conn == 0: return
+  for k in 0 ..< c.nfans:
+    var v: float64
+    c.fanLast[k] = if c.smc.readValue(fourcc("F" & $k & "Ac"), c.fanInfo[k], v): (if v >= 0 and v < 30000: v else: NaN)
+                   else: NaN
+
+proc batteryWatts(c: Collector): float64 =
+  ## Battery power: + charging, - discharging (Voltage mV x Amperage mA).
+  if c.batt == 0: return NaN
+  var v, a: int64
+  if not c.battProp(c.k[kVoltage], v) or not c.battProp(c.k[kAmperage], a): return NaN
+  float64(v) * float64(a) / 1e6
+
+proc battery(c: Collector, s: Sample, b: var Battery): bool =
+  if c.batt == 0: return false
+  b = newBattery()
+  var cur, mx, x: int64
+  let hc = c.battProp(c.k[kCurCap], cur)
+  let hm = c.battProp(c.k[kMaxCap], mx)
+  if hc and hm and mx > 0: b.pct = 100 * float64(cur) / float64(mx)
+  if c.battProp(c.k[kCycles], x): b.cycles = float64(x)
+  if c.battProp(c.k[kDesignCycles], x): b.designCycles = float64(x)
+  if c.battProp(c.k[kVoltage], x): b.volts = float64(x) / 1000
+  if c.battProp(c.k[kAmperage], x): b.amps = float64(x) / 1000
+  if not b.volts.isNaN and not b.amps.isNaN: b.watts = b.volts * b.amps
+  let ext = c.battProp(c.k[kExt], x) and x != 0
+  let charging = c.battProp(c.k[kCharging], x) and x != 0
+  let full = c.battProp(c.k[kFull], x) and x != 0
+  b.state = if charging: "charging" elif full: "full" elif ext: "on AC, not charging" else: "discharging"
+  var t: int64
+  let hasT = if charging: c.battProp(c.k[kToFull], t) elif not ext: c.battProp(c.k[kToEmpty], t) else: false
+  if hasT and t > 0 and t < 65535: b.minutes = float64(t)
+  var dd = IORegistryEntryCreateCFProperty(c.batt, c.k[kData], nil, 0)
+  if dd != nil:
+    if CFGetTypeID(dd) == CFDictionaryGetTypeID():
+      var design, raw: int64
+      let hd = dictI64(dd, c.k[kDesignCap], design)
+      let hr = dictI64(dd, c.k[kRawMax], raw) or dictI64(dd, c.k[kNominal], raw)
+      if hd: b.designMah = float64(design)
+      if hr: b.fullMah = float64(raw)
+      if hd and hr and design > 0: b.health = 100 * float64(raw) / float64(design)
+    release(dd)
+  var ad = IORegistryEntryCreateCFProperty(c.batt, c.k[kAdapter], nil, 0)
+  if ad != nil:
+    if ext and CFGetTypeID(ad) == CFDictionaryGetTypeID():
+      var w: int64
+      if dictI64(ad, c.k[kWatts], w): b.adapterW = float64(w)
+    release(ad)
+  # Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
+  if c.battProp(c.k[kTemp], x): b.temp = float64(x) / 100
+  elif s.get(c.id.t[3]) != MISSING: b.temp = float64(s.get(c.id.t[3]))
+  true
+
+proc enumerateSmc(c: Collector) =
+  ## Every SMC temperature, power, voltage and current key, once (about
+  ## 0.4 s on an M1 Pro: 2000+ keys, one call each).
+  c.smcEnumerated = true
+  if c.smc.conn == 0: return
+  let n = c.smc.keyCount()
+  var i = 0'u32
+  while i < n and i < 8192:
+    var key: uint32
+    if c.smc.keyAt(i, key):
+      let kb = $char(key shr 24) & $char((key shr 16) and 0xff) & $char((key shr 8) and 0xff) & $char(key and 0xff)
+      var grp, what: string
+      var inf: SmcInfo
+      var v: float64
+      if smcGroup(kb, grp, what) and c.smc.keyInfo(key, inf) and numericType(inf) and c.smc.readValue(key, inf, v) and
+         smcPlausible(kb[0], v):
+        c.smcList.add SmcKey(key: key, info: inf, group: grp, what: what, value: v, rail: kb[0] != 'T')
+    inc i
+  c.smcTempsNs = monoNs()
+
+proc sensorList*(c: Collector, outp: var string, s: Sample) =
+  ## Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`). SMC reads
+  ## cost about 90 us each and there are hundreds of keys, so each refresh
+  ## (at most every 4 s, however many clients ask) re-reads a slice of them
+  ## in turn: 40 temperatures and 8 rails.
+  if not c.smcEnumerated: c.enumerateSmc()
+  let now = monoNs()
+  if now - min(now, c.smcTempsNs) >= 4_000_000_000'u64:
+    c.smcTempsNs = now
+    if c.smc.conn != 0:
+      let n = c.smcList.len
+      var temps, rails, i = 0
+      # temperatures from one cursor, rails from the other
+      while i < n and temps < 40:
+        c.smcTcur = (c.smcTcur + 1) mod n
+        inc i
+        if c.smcList[c.smcTcur].rail: continue
+        var v: float64
+        c.smcList[c.smcTcur].value = if c.smc.readValue(c.smcList[c.smcTcur].key, c.smcList[c.smcTcur].info, v): v else: NaN
+        inc temps
+      i = 0
+      while i < n and rails < 8:
+        c.smcRcur = (c.smcRcur + 1) mod n
+        inc i
+        if not c.smcList[c.smcRcur].rail: continue
+        var v: float64
+        c.smcList[c.smcRcur].value = if c.smc.readValue(c.smcList[c.smcRcur].key, c.smcList[c.smcRcur].info, v): v else: NaN
+        inc rails
+  for k in c.smcList:
+    let kb = $char(k.key shr 24) & $char((k.key shr 16) and 0xff) & $char((k.key shr 8) and 0xff) & $char(k.key and 0xff)
+    let label = if k.what.len > 0: k.what & " " & kb else: kb
+    let unit = case kb[0]
+      of 'T': "C"
+      of 'P': "W"
+      of 'V': "V"
+      else: "A"
+    let v = if not k.value.isNaN and smcPlausible(kb[0], k.value): k.value else: NaN
+    writeRow(outp, k.group, label, unit, v)
+  for k in 0 ..< c.nfans:
+    writeRow(outp, "fans", "Fan " & $(k + 1), "rpm", c.fanLast[k], c.fanMax[k])
+  var b: Battery
+  if c.battery(s, b): b.write(outp)
+
+var pidBuf: seq[cint]
 
 proc scanProcs(c: Collector, s: var Sample) =
-  var n = int(proc_listallpids(addr pidBuf[0], cint(sizeof(pidBuf))))
+  # sized from the kernel's count: a fixed buffer cut the list on hosts
+  # with more processes
+  let n = listAllPids(pidBuf)
   if n <= 0: return
-  n = min(n, pidBuf.len)
   var ag: array[3, int64]
   var nb: array[64, char]
   for i in 0 ..< n:
@@ -759,8 +955,11 @@ proc sample*(c: Collector, s: var Sample) =
   if c.lastSlow == 0 or now - c.lastSlow >= 10_000_000_000'u64:
     c.lastSlow = now
     c.readTemps()
-  for i, t in c.tempLast:
-    if not t.isNaN: s.set(c.id.t[i], int64(round(t)))
+    c.readFans()
+    c.battWLast = c.batteryWatts()
+  for k in 0 ..< c.nfans: s.setF(c.fanIds[k], 1, c.fanLast[k])
+  if c.battWId >= 0: s.setF(c.battWId, 10, c.battWLast)
+  for i, t in c.tempLast: s.setF(c.id.t[i], 1, t)
   c.mark(7, pt)
   if c.haveThermal:
     var st: uint64 = 0
@@ -787,6 +986,10 @@ proc info*(c: Collector, outp: var string) =
     let a = ipv4Of(n.name)
     if a.len > 0: outp.add "addr." & n.name & "=" & a & "\n"
   if not c.haveIor: outp.add "note.power=IOReport unavailable\n"
+  for k in 0 ..< c.nfans:
+    outp.add "fan." & $k & "=Fan " & $(k + 1) & "\n"
+    if not c.fanMax[k].isNaN: outp.add "fan." & $k & ".max=" & zfmt(c.fanMax[k], 0) & "\n"
+  if c.smc.conn != 0 or c.batt != 0: outp.add "sensors=1\n"
 
 proc profileReport*(c: Collector, n: int): string =
   ## bench-sample's per-phase CPU lines. `n` is the number of timed samples;
