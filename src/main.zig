@@ -112,7 +112,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         tui.dump_ansi = args.opt("--dump-ansi") != null;
         tui.dump_spec = args.opt("--dump") orelse args.opt("--dump-ansi");
-        if (args.opt("--zoom")) |z| tui.dump_zoom = std.fmt.parseInt(u8, z, 10) catch 0;
+        if (args.opt("--zoom")) |z| {
+            tui.dump_zoom = std.fmt.parseInt(u8, z, 10) catch 0;
+            if (tui.zoomMode(tui.dump_zoom) == null) {
+                sys.eprint("vitals: --zoom takes 0 to {d}\n", .{tui.mode_span.len - 1});
+                std.process.exit(2);
+            }
+        }
         tui.dump_jobs = args.flag("--jobs");
         tui.style_override = args.opt("--style");
         if (args.opt("--privacy")) |pv| tui.privacy = @min(2, std.fmt.parseInt(u8, pv, 10) catch 1);
@@ -247,6 +253,9 @@ test {
     _ = @import("btop.zig");
     _ = @import("fleet.zig");
     _ = @import("btheme.zig");
+    _ = @import("tui_hostile_test.zig");
+    _ = @import("tui.zig");
+    _ = @import("jobsview.zig");
     _ = @import("jobs.zig");
     _ = @import("energy.zig");
     _ = @import("plug.zig");
