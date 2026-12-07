@@ -58,6 +58,9 @@ static uint64_t u64opt(VTArgs *a, NSString *name, uint64_t dflt) {
 }
 
 static int run(int argc, char **argv) {
+    // every command, not only the TUI and the daemon (status, summary and
+    // jobs talk to the daemon too)
+    VTIgnoreSigpipe();
     NSMutableArray<NSString *> *list = [NSMutableArray array];
     for (int i = 1; i < argc; i++) [list addObject:VTString(argv[i], strlen(argv[i]))];
     VTArgs *args = [VTArgs new];

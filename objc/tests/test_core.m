@@ -12,7 +12,10 @@
 #import "VTProto.h"
 #import "VTStore.h"
 
+#include <errno.h>
+#include <signal.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 static uint64_t seed = 0xC0FFEE;
 static uint64_t rnd(void) {
@@ -393,4 +396,19 @@ TEST(job_files) {
     for (size_t i = 0; i < r.nb; i++) n += r.series[0].aggs[i].n;
     CHECK_EQ(n, 100);
     VTTestRmtree(dir);
+}
+
+// Regression: CLI commands (status, summary, jobs) were killed by SIGPIPE
+// when the daemon closed first; only the TUI and the daemon ignored it.
+TEST(sigpipe_ignored_process_wide) {
+    signal(SIGPIPE, SIG_DFL);
+    VTIgnoreSigpipe();
+    struct sigaction cur;
+    sigaction(SIGPIPE, NULL, &cur);
+    CHECK(cur.sa_handler == SIG_IGN);
+    int fds[2];
+    CHECK(pipe(fds) == 0);
+    close(fds[0]);
+    CHECK_EQ(vt_write_all(fds[1], "x", 1), -EPIPE);
+    close(fds[1]);
 }

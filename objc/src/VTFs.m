@@ -99,7 +99,8 @@ NSString *VTFsSanitize(const char *s, size_t n) {
 
 // The last `parts` path components joined with '-', sanitised; "/" is root.
 NSString *VTFsLabelFor(NSData *mountData, size_t parts) {
-    const char *m = mountData.bytes;
+    // an empty NSData may have NULL bytes (GNUstep): m + 0 on NULL is UB
+    const char *m = mountData.length ? mountData.bytes : "";
     size_t len = mountData.length;
     if (len == 1 && m[0] == '/') return @"root";
     while (len > 0 && m[len - 1] == '/') len--;
