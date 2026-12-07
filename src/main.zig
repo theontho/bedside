@@ -269,6 +269,7 @@ test {
     _ = @import("procs.zig");
     _ = @import("sensors.zig");
     _ = @import("panels.zig");
+    _ = @import("nvml.zig");
     if (@import("sys.zig").is_macos) _ = @import("collect_macos.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");
 }
