@@ -153,17 +153,44 @@ jobs view · `r` reconnect.
 
 `vitals --style btop`, `style = "btop"` in the config, or `b` at any time
 switches to a view modelled on [btop](https://github.com/aristocratos/btop)
-(without its process list): rounded boxes; a braille CPU graph beside
-per-core rows with history, % and temperature, GPU rows and load; memory
-parts with their own graphs; disks per filesystem with an I/O sparkline of
-the disks underneath, rates, size and a used bar, plus swap; and a mirrored
-download/upload graph with auto scale, current rate in MiB/s and Mbps, the
-top of the shown window and totals since boot. The layout adapts to the
-terminal: CPU across the top with memory, disks and network side by side
-(150+ columns), memory over disks beside the network (100+), or stacked.
-Zoom, scrollback and host switching work as in the classic view. Colours
-use 24-bit SGR when `COLORTERM` is `truecolor` or `24bit`, else the
-256-colour palette. Terminals smaller than 40×24 fall back to classic.
+(without its process list), keeping vitals' own panels:
+
+- **cpu**: braille graph of total CPU, with the GPU total mirrored below
+  (`total ▲▼ gpu-totals`) on hosts with a discrete or Apple GPU, or the
+  CPU mirrored on others; a centred info box with the CPU row (meter,
+  temperature history, °C, W), per-core rows in columns with history and
+  % (and temperature where the host reports it per core), load and GPU
+  rows, E/P averages and the busiest core. The top border holds the host,
+  clock, total power, battery and `- 2000ms +` (the sample interval, or the
+  zoom window when zoomed).
+- **mem**: one stacked bar and one stacked braille graph of app, wired,
+  compressed and cache (`mem_graphs = "split"` for a graph per kind).
+- **disks**: per filesystem the I/O rates and size, an `IO%` sparkline of
+  the disks underneath, and Used/Free meters as room allows; swap, and
+  disks without a filesystem.
+- **net**: download up and upload down around the centre with auto scale
+  (`s` syncs the two scales), and a rates box with rate, top and total.
+- **gpu** and **power** boxes as in the classic view.
+
+The layout adapts (CPU across the top, then memory/disks/network, then
+GPU/power; or everything stacked when narrow) and depends only on the
+terminal size and which boxes the host has, so values never move it.
+
+Colours and a few options come from your btop setup: `color_theme` in
+`~/.config/btop/btop.conf` (looked up in `~/.config/btop/themes/`, then
+`/usr/share`, `/usr/local/share` and `/opt/homebrew/share/btop/themes/`;
+`Default` is btop's built-in palette), and `theme_background`,
+`rounded_corners`, `cpu_single_graph`, `cpu_invert_lower`, `show_coretemp`,
+`show_cpu_freq`, `show_battery`, `show_uptime`, `net_sync`, `swap_disk` and
+`show_io_stat`. `btop_theme = "name or path"` in the vitals config picks a
+theme regardless of btop.conf. The theme is the viewing machine's, also for
+remote hosts. Graphs colour each row by its height on the theme's gradient
+(cpu, download, upload), mini graphs and meters by value along their length;
+memory kinds use used (app), available (wired), a used/cached blend
+(compressed) and cached (cache). Without btop installed the default palette
+is used. Colours use 24-bit SGR when `COLORTERM` is `truecolor` or `24bit`,
+else the 256-colour palette. Terminals smaller than 40×24 fall back to
+classic.
 
 ## Configuration
 
@@ -177,6 +204,7 @@ psu_efficiency = 0.9
 interval = 1                  # seconds (macOS default 2)
 style = "classic"             # TUI look: "classic" or "btop"
 mem_graphs = "merged"         # btop memory box: "merged" (stacked) or "split"
+btop_theme = ""               # btop view theme name or path ("" = btop.conf's)
 data_dir = "~/.local/state/vitals"
 
 [retention]                   # bare numbers are days; 30d, 2y, ... also work

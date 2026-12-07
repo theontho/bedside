@@ -11,6 +11,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const term = @import("term.zig");
 const graph = @import("graph.zig");
+pub const btheme = @import("btheme.zig");
 const tui = @import("tui.zig");
 const Screen = term.Screen;
 const Style = term.Style;
@@ -124,29 +125,64 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) Plan {
 
 // ---------------------------------------------------------------- colours
 
-const c_cpu = Ink.rgb(0x5f, 0x8f, 0x6f);
-const c_mem = Ink.rgb(0x8f, 0x8a, 0x5a);
-const c_net = Ink.rgb(0x76, 0x70, 0xb0);
-const c_num = Ink.rgb(0xe0, 0x62, 0x5c);
-const c_label = Ink.rgb(0x9a, 0x9e, 0xa8);
-const c_inner = Ink.rgb(0x4c, 0x50, 0x58);
-const c_dl = Ink.rgb(0x6a, 0xb0, 0xe0);
-const c_ul = Ink.rgb(0xd0, 0x7a, 0xc8);
-
+/// The theme in use (btheme.load reads the user's btop.conf and theme).
+fn T() *const btheme.Theme {
+    return &btheme.cur;
+}
 fn st(k: Ink) Style {
     return .{ .fg = k };
 }
-const label_st = Style{ .fg = c_label };
+/// Text styles. Default fg/bg are painted with main_fg/main_bg after the
+/// frame is drawn, so `plain` is the theme's main text colour.
 const plain = Style{};
 const bold = Style{ .bold = true };
-
+fn titleSt() Style {
+    return .{ .fg = T().title, .bold = true };
+}
+fn hiSt() Style {
+    return .{ .fg = T().hi_fg, .bold = true };
+}
+fn gtext() Style {
+    return st(T().graph_text);
+}
+fn divSt() Style {
+    return st(T().div_line);
+}
+fn inactive() Style {
+    return st(T().inactive_fg);
+}
+fn warnSt() Style {
+    return st(T().available.e);
+}
+/// Number coloured by value on the cpu gradient (btop colours percentages so).
 fn pctStyle(p: ?f64) Style {
-    const v = p orelse return label_st;
-    return st(graph.gradient(v / 100));
+    const v = p orelse return inactive();
+    return st(T().cpu.at(v / 100));
+}
+fn tempStyle(t: f64) Style {
+    return st(T().temp.at(t / 100));
+}
+/// GPU and power boxes have no btop theme key: proc_box for the GPU, and
+/// a blend of mem_box and proc_box for power.
+fn gpuBoxInk() Ink {
+    return T().proc_box;
+}
+fn pwrBoxInk() Ink {
+    const a = T().mem_box;
+    const b = T().proc_box;
+    return Ink.rgb(@intCast((@as(u16, a.r8()) + b.r8()) / 2), @intCast((@as(u16, a.g8()) + b.g8()) / 2), @intCast((@as(u16, a.b8()) + b.b8()) / 2));
 }
 
-fn tempStyle(t: f64) Style {
-    return st(graph.gradient((t - 30) / 65));
+/// Fill default colours with the theme's: main_fg for text, main_bg for the
+/// background when theme_background is on.
+fn paintTheme(s: *Screen) void {
+    const fg = T().main_fg;
+    const bgk = T().main_bg;
+    const paint_bg = btheme.opts.background;
+    for (s.back) |*c| {
+        if (c.st.fg.kind == .default) c.st.fg = fg;
+        if (paint_bg and c.st.bg.kind == .default) c.st.bg = bgk;
+    }
 }
 
 // ---------------------------------------------------------------- region writer
@@ -193,24 +229,28 @@ const Reg = struct {
         graph.draw(g.s, g.r.x + x, g.r.y + y, w, h, src, o);
     }
     fn meterAt(g: Reg, x: usize, y: usize, w: usize, pct: ?f64) void {
+        g.meterG(x, y, w, pct, T().cpu);
+    }
+    fn meterG(g: Reg, x: usize, y: usize, w: usize, pct: ?f64, grad: graph.Grad) void {
         if (w == 0) return;
         if (x + w > g.r.w or y >= g.r.h) {
             g.s.clipped += 1;
             return;
         }
-        graph.meter(g.s, g.r.x + x, g.r.y + y, w, pct, .{});
+        graph.meter(g.s, g.r.x + x, g.r.y + y, w, pct, .{ .grad = grad, .empty = T().meter_bg });
     }
 };
 
-/// Rounded box with a title set into the top border; returns the inner region.
-fn box(s: *Screen, r: Rect, col: Ink, num: []const u8, title: []const u8) Reg {
+/// Box frame in `col` (rounded corners unless btop.conf says otherwise).
+fn frame(s: *Screen, r: Rect, col: Ink) void {
     const g = Reg{ .s = s, .r = r };
-    if (r.w < 4 or r.h < 2) return g.sub(0, 0, 0, 0);
+    if (r.w < 2 or r.h < 2) return;
     const b = st(col);
-    g.put(0, 0, 0x256D, b);
-    g.put(r.w - 1, 0, 0x256E, b);
-    g.put(0, r.h - 1, 0x2570, b);
-    g.put(r.w - 1, r.h - 1, 0x256F, b);
+    const rd = btheme.opts.rounded;
+    g.put(0, 0, if (rd) 0x256D else 0x250C, b);
+    g.put(r.w - 1, 0, if (rd) 0x256E else 0x2510, b);
+    g.put(0, r.h - 1, if (rd) 0x2570 else 0x2514, b);
+    g.put(r.w - 1, r.h - 1, if (rd) 0x256F else 0x2518, b);
     for (1..r.w - 1) |x| {
         g.put(x, 0, 0x2500, b);
         g.put(x, r.h - 1, 0x2500, b);
@@ -219,14 +259,45 @@ fn box(s: *Screen, r: Rect, col: Ink, num: []const u8, title: []const u8) Reg {
         g.put(0, y, 0x2502, b);
         g.put(r.w - 1, y, 0x2502, b);
     }
-    var x: usize = 2;
-    if (x + 2 + ulen(num) + ulen(title) < r.w) {
-        x += g.text(x, 0, " ", plain);
-        x += g.text(x, 0, num, st(c_num));
-        x += g.text(x, 0, title, bold);
-        _ = g.text(x, 0, " ", plain);
-    }
+}
+
+/// btop's box: frame plus "─┐¹cpu┌─" (index in hi_fg, title bold); returns
+/// the inner region.
+fn box(s: *Screen, r: Rect, col: Ink, num: []const u8, title: []const u8) Reg {
+    const g = Reg{ .s = s, .r = r };
+    if (r.w < 4 or r.h < 2) return g.sub(0, 0, 0, 0);
+    frame(s, r, col);
+    _ = tag(s, r, 2, 0, col, &.{ .{ .t = num, .st = hiSt() }, .{ .t = title, .st = titleSt() } }, false);
     return g.sub(1, 1, r.w - 2, r.h - 2);
+}
+
+/// A piece of a border tag: text and its style (hotkey letters in hi_fg).
+const Seg = struct { t: []const u8, st: Style };
+
+fn tagWidth(segs: []const Seg) usize {
+    var n: usize = 2;
+    for (segs) |sg| n += ulen(sg.t);
+    return n;
+}
+
+/// "┐text┌" set into the top border (or "┘text└" into the bottom one) of r
+/// at column x; skipped when it does not fit. Returns its width (0 if not).
+fn tag(s: *Screen, r: Rect, x: usize, y: usize, col: Ink, segs: []const Seg, bottom: bool) usize {
+    const w = tagWidth(segs);
+    if (x < 1 or x + w + 1 > r.w or w == 2) return 0;
+    const g = Reg{ .s = s, .r = r };
+    g.put(x, y, if (bottom) 0x2518 else 0x2510, st(col));
+    var cx = x + 1;
+    for (segs) |sg| cx += g.text(cx, y, sg.t, sg.st);
+    g.put(cx, y, if (bottom) 0x2514 else 0x250C, st(col));
+    return w;
+}
+
+/// A tag right-aligned to end before column `end`.
+fn tagR(s: *Screen, r: Rect, end: usize, y: usize, col: Ink, segs: []const Seg, bottom: bool) usize {
+    const w = tagWidth(segs);
+    if (end < w + 1) return 0;
+    return tag(s, r, end - w, y, col, segs, bottom);
 }
 
 /// Text set into a border row of `r` at column x (skipped if it won't fit).
@@ -365,6 +436,7 @@ pub fn draw(app: *App) void {
     if (p.gpu.h > 0) gpuBox(app, p.gpu, gd[0..ng]);
     if (p.power.h > 0) powerBox(app, p.power, &pw);
     app.footer(p.footer_y, s.w);
+    paintTheme(s);
 }
 
 /// Box frames with the message in each body until the host's data arrives
@@ -373,34 +445,32 @@ fn drawLoading(app: *App, msg: []const u8) void {
     const s = &app.scr;
     const p = plan(s.w, s.h, false, false);
     const boxes = [_]struct { r: Rect, col: Ink, num: []const u8, t: []const u8 }{
-        .{ .r = p.cpu, .col = c_cpu, .num = "¹", .t = "cpu" },
-        .{ .r = p.mem, .col = c_mem, .num = "²", .t = "mem" },
-        .{ .r = p.disks, .col = c_mem, .num = "", .t = "disks" },
-        .{ .r = p.net, .col = c_net, .num = "³", .t = "net" },
+        .{ .r = p.cpu, .col = T().cpu_box, .num = "¹", .t = "cpu" },
+        .{ .r = p.mem, .col = T().mem_box, .num = "²", .t = "mem" },
+        .{ .r = p.disks, .col = T().mem_box, .num = "", .t = "disks" },
+        .{ .r = p.net, .col = T().net_box, .num = "³", .t = "net" },
     };
     for (boxes) |b| {
         if (b.r.h == 0) continue;
         const in = box(s, b.r, b.col, b.num, b.t);
         if (in.r.w == 0 or in.r.h == 0) continue;
         const m = msg[0..@min(msg.len, in.r.w)];
-        _ = in.text((in.r.w -| ulen(m)) / 2, in.r.h / 2, m, label_st);
+        _ = in.text((in.r.w -| ulen(m)) / 2, in.r.h / 2, m, plain);
     }
     const host = app.hostName();
-    borderText(s, p.cpu, 9, 0, host, bold);
+    _ = tag(s, p.cpu, 8, 0, T().cpu_box, &.{.{ .t = host, .st = titleSt() }}, false);
     app.footer(p.footer_y, s.w);
+    paintTheme(s);
 }
 
 // ---------------------------------------------------------------- GPU
 
-const c_gpu = Ink.rgb(0x5a, 0x8a, 0x9a);
-const c_pwr = Ink.rgb(0xa0, 0x80, 0x50);
-const warn_st = Style{ .fg = Ink.rgb(0xe8, 0xc8, 0x40) };
 
 /// One section per GPU: name, clocks and throttle reason; a braille
 /// utilization graph; memory bars with history; power against its limit.
 fn gpuBox(app: *App, r: Rect, gd: []const tui.GpuDesc) void {
     const s = &app.scr;
-    const in = box(s, r, c_gpu, "⁴", "gpu");
+    const in = box(s, r, gpuBoxInk(), "⁴", "gpu");
     if (in.r.w < 12 or in.r.h < 2 or gd.len == 0) return;
     const hs = in.r.h / gd.len;
     for (gd, 0..) |g, gi| gpuSection(app, in.sub(0, gi * hs, in.r.w, hs), g, gi);
@@ -434,7 +504,7 @@ fn gpuSection(app: *App, g: Reg, gdesc: tui.GpuDesc, gi: usize) void {
         const why: []const u8 = if (thr & 0x20 != 0 or thr & 0x40 != 0) " thermal throttle" else if (thr & 0x4 != 0) " power cap" else "";
         var cb: [48]u8 = undefined;
         const t = fmt(&cb, "{d:.0} MHz{s}", .{ clk, why });
-        if (x + 2 + ulen(t) <= g.r.w) g.textR(g.r.w, 0, t, if (why.len > 0) warn_st else label_st);
+        if (x + 2 + ulen(t) <= g.r.w) g.textR(g.r.w, 0, t, if (why.len > 0) warnSt() else plain);
     };
     // memory rows: VRAM/GMEM/SHRD
     const mems = switch (gdesc.kind) {
@@ -451,7 +521,7 @@ fn gpuSection(app: *App, g: Reg, gdesc: tui.GpuDesc, gi: usize) void {
     var y: usize = 1;
     if (gh > 0) {
         const src = pick(app, &app.h_gpu[gi], app.z.gpu[gi][0..app.z.n]);
-        g.graphAt(0, y, g.r.w, gh, src, .{});
+        g.graphAt(0, y, g.r.w, gh, src, .{ .grad = T().cpu });
         y += gh;
     }
     for (mems) |m| {
@@ -489,10 +559,10 @@ fn meterLine(g: Reg, label: []const u8, pct: ?f64, hist: Src, top: f64, right: [
     const room = w -| (lw + 5 + 1 + rw);
     const spark: usize = if (hist != .none and room >= 20) room / 3 else 0;
     const mw = room -| (if (spark > 0) spark + 1 else 0);
-    if (mw > 0) g.meterAt(lw, 0, mw, pct);
+    if (mw > 0) g.meterG(lw, 0, mw, pct, T().used);
     var pb: [8]u8 = undefined;
     g.textR(lw + mw + 5, 0, if (pct) |p| fmt(&pb, "{d:.0}%", .{p}) else "n/a", pctStyle(pct));
-    if (spark > 0) g.graphAt(lw + mw + 6, 0, spark, 1, hist, .{ .top = top, .color = .value });
+    if (spark > 0) g.graphAt(lw + mw + 6, 0, spark, 1, hist, .{ .top = top, .color = .value, .grad = T().used, .baseline = T().inactive_fg });
     g.textR(w, 0, right, plain);
 }
 
@@ -502,20 +572,20 @@ fn meterLine(g: Reg, label: []const u8, pct: ?f64, hist: Src, top: f64, right: [
 /// bars, the cost line (or the zoom window's kWh and cost) and any note.
 fn powerBox(app: *App, r: Rect, pw: *const tui.Power) void {
     const s = &app.scr;
-    const in = box(s, r, c_pwr, "⁵", "power");
+    const in = box(s, r, pwrBoxInk(), "⁵", "power");
     if (in.r.w < 12 or in.r.h < 1) return;
     const d = &app.dir;
     var wb: [16]u8 = undefined;
     var lb: [96]u8 = undefined;
-    var x = in.text(0, 0, "↯ ", warn_st);
+    var x = in.text(0, 0, "↯ ", warnSt());
     if (pw.total) |t| {
         x += in.text(x, 0, tui.wattsStr(&wb, t), bold);
-        x += in.text(x, 0, fmt(&lb, " total · {s}", .{pw.label}), label_st);
-    } else x += in.text(x, 0, "total n/a", label_st);
+        x += in.text(x, 0, fmt(&lb, " total · {s}", .{pw.label}), plain);
+    } else x += in.text(x, 0, "total n/a", plain);
     if (d.get("batt")) |b| {
         var eb: [32]u8 = undefined;
         const e = fmt(&eb, "batt {d:.0}%{s}", .{ b, if ((d.get("ac") orelse 0) > 0) " AC" else "" });
-        if (x + 2 + ulen(e) <= in.r.w) in.textR(in.r.w, 0, e, label_st);
+        if (x + 2 + ulen(e) <= in.r.w) in.textR(in.r.w, 0, e, plain);
     }
     // bottom-up: note, cost, parts; the graph takes what is left
     const price = app.info.num("price_per_kwh");
@@ -530,9 +600,9 @@ fn powerBox(app: *App, r: Rect, pw: *const tui.Power) void {
         var limits: f64 = 0;
         for (pw.parts[0..pw.n]) |pt| limits += pt.limit orelse 0;
         const top = graph.niceTop(@max(@max(src.max(2 * in.r.w), limits), 1));
-        in.graphAt(0, y, in.r.w, gh, src, .{ .top = top });
+        in.graphAt(0, y, in.r.w, gh, src, .{ .top = top, .grad = T().cpu });
         var tb: [16]u8 = undefined;
-        if (in.r.w > 10) _ = in.text(0, y, tui.wattsStr(&tb, top), label_st);
+        if (in.r.w > 10) _ = in.text(0, y, tui.wattsStr(&tb, top), plain);
         y += gh;
     }
     var ref: f64 = pw.total orelse 1;
@@ -546,7 +616,7 @@ fn powerBox(app: *App, r: Rect, pw: *const tui.Power) void {
         y += 1;
         _ = g.text(0, 0, pt.label, bold);
         const w = pt.w orelse {
-            g.textR(g.r.w, 0, "n/a", label_st);
+            g.textR(g.r.w, 0, "n/a", plain);
             continue;
         };
         var rb: [40]u8 = undefined;
@@ -570,10 +640,10 @@ fn powerBox(app: *App, r: Rect, pw: *const tui.Power) void {
             const wall = if (plug) |pl| pl else if (wall_known) t else (t + base) / eff;
             break :blk fmt(&cb, "{s}{d:.3}/h · {s}{d:.2}/day at {s}{d:.0}W{s}", .{ cur, wall / 1000 * price.?, cur, wall * 24 / 1000 * price.?, if (plug != null or wall_known) "" else "≈", wall, if (plug != null) " wall" else if (wall_known) "" else " wall est." });
         };
-        _ = in.text(0, y, line, label_st);
+        _ = in.text(0, y, line, plain);
         y += 1;
     }
-    if (has_note and y < in.r.h) _ = in.text(0, y, pw.note, label_st);
+    if (has_note and y < in.r.h) _ = in.text(0, y, pw.note, plain);
 }
 
 /// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%" (the classic CPU detail line).
@@ -618,7 +688,20 @@ fn coreTemp(app: *App, i: usize) ?f64 {
     return app.dir.get(nameIdx(&nb, "t.c.{d}", i)) orelse app.dir.get("t.cpu");
 }
 
-const GpuRow = struct { label: []const u8, util: ?f64, used: ?f64, total: ?f64, temp: ?f64, watts: ?f64, gi: usize };
+const GpuRow = struct {
+    label: []const u8,
+    pfx: [8]u8 = undefined,
+    plen: usize = 0,
+    util: ?f64,
+    used: ?f64,
+    total: ?f64,
+    temp: ?f64,
+    watts: ?f64,
+    gi: usize,
+    fn prefix(r: *const GpuRow) []const u8 {
+        return r.pfx[0..r.plen];
+    }
+};
 
 fn gpuRows(app: *App, out: []GpuRow, lb: [][8]u8) usize {
     var gd: [tui.max_gpus]tui.GpuDesc = undefined;
@@ -651,6 +734,8 @@ fn gpuRows(app: *App, out: []GpuRow, lb: [][8]u8) usize {
                 row.watts = d.get("p.gpu");
             },
         }
+        row.plen = @min(pre.len, row.pfx.len);
+        @memcpy(row.pfx[0..row.plen], pre[0..row.plen]);
         out[n] = row;
         n += 1;
     }
@@ -660,62 +745,66 @@ fn gpuRows(app: *App, out: []GpuRow, lb: [][8]u8) usize {
 fn cpuBox(app: *App, r: Rect, narrow: bool) void {
     const s = &app.scr;
     const d = &app.dir;
-    const in = box(s, r, c_cpu, "¹", "cpu");
+    const col = T().cpu_box;
+    const in = box(s, r, col, "¹", "cpu");
     if (in.r.w == 0 or in.r.h == 0) return;
-    // border: host, clock, power, zoom
+    // top border: host (and cache age), clock, then from the right the
+    // interval/zoom control, battery and total power
     {
         var x: usize = 9;
+        var cb: [48]u8 = undefined;
+        const cl = app.cachedLabel(&cb);
         const host = app.hostName();
-        if (x + ulen(host) + 3 < r.w) {
-            borderText(s, r, x, 0, " ", plain);
-            borderText(s, r, x + 1, 0, host, bold);
-            borderText(s, r, x + 1 + ulen(host), 0, " ", plain);
-            x += ulen(host) + 2;
-            var cb: [48]u8 = undefined;
-            const cl = app.cachedLabel(&cb);
-            if (cl.len > 0 and x + ulen(cl) + 30 < r.w) {
-                borderText(s, r, x - 1, 0, cl, label_st);
-                x += ulen(cl);
-            }
-        }
-        var cb: [16]u8 = undefined;
+        x += tag(s, r, x, 0, col, &.{ .{ .t = host, .st = titleSt() }, .{ .t = cl, .st = gtext() } }, false);
+        var tb: [16]u8 = undefined;
         const tm = sys.localTm(if (app.last_t > 0) app.last_t else sys.now());
-        const clock = fmt(&cb, " {d:0>2}:{d:0>2}:{d:0>2} ", .{ @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)), @as(u32, @intCast(tm.sec)) });
-        const cx = (r.w -| ulen(clock)) / 2;
-        if (cx > x) borderText(s, r, cx, 0, clock, bold);
-        var zb: [32]u8 = undefined;
-        const z = fmt(&zb, " - {s} + ", .{tui.mode_name[@intFromEnum(app.mode)]});
-        const zx = r.w -| (ulen(z) + 2);
-        if (zx > cx + ulen(clock) + 1) borderText(s, r, zx, 0, z, label_st);
-        var pb: [24]u8 = undefined;
-        var wb: [16]u8 = undefined;
-        const pw = app.power(&app.dir).total;
-        if (pw) |w| {
-            const t = fmt(&pb, " ↯{s} ", .{tui.wattsStr(&wb, w)});
-            const px = zx -| (ulen(t) + 1);
-            if (px > cx + ulen(clock) + 1) borderText(s, r, px, 0, t, st(graph.gradient(0.5)));
-        }
-        if (app.info.num("boot")) |boot| {
-            var ub: [32]u8 = undefined;
-            const now = if (app.last_t > 0) app.last_t else sys.now();
-            var ub2: [40]u8 = undefined;
-            const u = fmt(&ub2, " {s} ", .{uptimeStr(&ub, now - @as(i64, @intFromFloat(boot)))});
-            borderText(s, r, r.w -| (ulen(u) + 2), r.h - 1, u, label_st);
+        const clock = fmt(&tb, "{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)), @as(u32, @intCast(tm.sec)) });
+        const cw = ulen(clock) + 2;
+        const cx = (r.w -| cw) / 2;
+        if (cx > x + 1) _ = tag(s, r, cx, 0, col, &.{.{ .t = clock, .st = titleSt() }}, false);
+        // "- 2000ms +" live (the sample interval), "- 1h +" zoomed
+        var zb: [24]u8 = undefined;
+        const zl = if (app.zoomed()) fmt(&zb, " {s} ", .{tui.mode_name[@intFromEnum(app.mode)]}) else fmt(&zb, " {d}ms ", .{app.interval_s * 1000});
+        var end = r.w - 1;
+        const zw = tagR(s, r, end, 0, col, &.{ .{ .t = "-", .st = hiSt() }, .{ .t = zl, .st = titleSt() }, .{ .t = "+", .st = hiSt() } }, false);
+        end -|= zw;
+        if (btheme.opts.battery) if (d.get("batt")) |b| {
+            var bb: [24]u8 = undefined;
+            const charging = (d.get("ac") orelse 0) > 0;
+            const sym: []const u8 = if (b >= 99.5 and charging) "■" else if (charging) "▲" else "▼";
+            const bt = fmt(&bb, "BAT{s} {d:.0}% ", .{ sym, b });
+            const mw: usize = 10;
+            const w = tagWidth(&.{.{ .t = bt, .st = plain }}) + mw;
+            if (end > cx + cw + w + 2) {
+                const bx = end - w;
+                _ = tag(s, r, bx, 0, col, &.{.{ .t = bt, .st = titleSt() }}, false);
+                // the meter sits inside the tag, before its closing corner
+                const g = Reg{ .s = s, .r = r };
+                const mx = bx + 1 + ulen(bt);
+                g.put(mx + mw, 0, 0x250C, st(col));
+                graph.meter(s, r.x + mx, r.y, mw, b, .{ .grad = T().cpu, .empty = T().meter_bg, .reverse = true });
+                end = bx;
+            }
+        };
+        if (app.power(&app.dir).total) |w| {
+            var pb: [24]u8 = undefined;
+            var wb: [16]u8 = undefined;
+            const t = fmt(&pb, "↯{s}", .{tui.wattsStr(&wb, w)});
+            if (end > cx + cw + ulen(t) + 4) _ = tagR(s, r, end, 0, col, &.{.{ .t = t, .st = warnSt() }}, false);
         }
     }
     if (app.zoomed()) {
         var tb1: [24]u8 = undefined;
         var tb2: [24]u8 = undefined;
         var zb: [80]u8 = undefined;
-        const zl = fmt(&zb, " {s} → {s} ({s}) ", .{ sys.fmtLocal(&tb1, app.z.start)[5..], sys.fmtLocal(&tb2, app.z.end)[5..], app.z.tier[0..app.z.tier_len] });
-        borderText(s, r, 2, r.h - 1, zl, warn_st);
+        const zl = fmt(&zb, "{s} → {s} ({s})", .{ sys.fmtLocal(&tb1, app.z.start)[5..], sys.fmtLocal(&tb2, app.z.end)[5..], app.z.tier[0..app.z.tier_len] });
+        _ = tag(s, r, 2, r.h - 1, col, &.{.{ .t = zl, .st = warnSt() }}, true);
     }
     const nc = countCores(app);
     var gr: [tui.max_gpus]GpuRow = undefined;
     var glb: [tui.max_gpus][8]u8 = undefined;
     const ng = gpuRows(app, &gr, &glb);
-    const has_load = d.get("load1") != null;
-    const cpu_src = pick(app, &app.h_cpu, app.z.cpu[0..app.z.n]);
+    const has_load = d.map.contains("load1");
 
     if (narrow) {
         // graph on top, then the CPU line, compact per-core numbers, GPUs, load
@@ -725,16 +814,16 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
         const summary_on = nc > 0 and in.r.h >= lines + 4;
         if (summary_on) lines += 1;
         const gh = if (in.r.h > lines + 1) in.r.h - lines else 1;
-        in.graphAt(0, 0, w, gh, cpu_src, .{});
+        cpuGraph(app, in.sub(0, 0, w, gh), ng);
         var y = gh;
         if (y < in.r.h) {
-            cpuLine(app, in.sub(0, y, w, 1), cpu_src);
+            cpuLine(app, in.sub(0, y, w, 1));
             y += 1;
         }
         if (y < in.r.h) y += coreNumbers(app, in.sub(0, y, w, in.r.h - y), nc);
         if (summary_on and y < in.r.h) {
             var sb: [128]u8 = undefined;
-            _ = in.text(0, y, coreSummary(app, &sb, nc), label_st);
+            _ = in.text(0, y, coreSummary(app, &sb, nc), gtext());
             y += 1;
         }
         for (gr[0..ng]) |g| {
@@ -742,133 +831,183 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
             gpuLine(app, in.sub(0, y, w, 1), g);
             y += 1;
         }
-        if (has_load and y < in.r.h) loadLine(app, in.sub(0, y, w, 1));
+        if (has_load and y < in.r.h) loadLine(app, in.sub(0, y, w, 1), false);
         return;
     }
 
-    // info panel on the right: inner box with model and frequency
+    // inner info box on the right, sized to its content and centred
     var lwb: [8]u8 = undefined;
-    const lw = ulen(nameIdx(&lwb, "C{d}", nc -| 1));
+    const lw = @max(3, ulen(nameIdx(&lwb, "C{d}", nc -| 1)));
     const fixed_rows = 1 + ng + @as(usize, if (has_load) 1 else 0);
-    const rows_avail = @max(1, in.r.h -| (2 + fixed_rows));
-    const cols = @max(1, (nc + rows_avail - 1) / rows_avail);
-    // from the directory, so the panel width does not follow the values
-    const have_temp = d.map.contains("t.cpu") or d.map.contains("t.c.0");
-    const max_panel = in.r.w * 55 / 100;
-    var gw: usize = 0;
-    var temp_on = false;
+    const avail_rows = in.r.h -| (2 + fixed_rows);
+    var cols: usize = if (nc >= 4) 2 else 1;
+    while (avail_rows > 0 and cols * avail_rows < nc) cols += 1;
+    const core_rows = if (nc == 0) 0 else @min(avail_rows, (nc + cols - 1) / cols);
+    // per-core temperatures only where the host reports them
+    const temp_on = btheme.opts.coretemp and d.map.contains("t.c.0");
+    const max_panel = in.r.w * 48 / 100;
+    // entry: "C0  ⣀⣀⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣀⣤  56°C"
+    const temp_w: usize = if (temp_on) 1 + 5 + 6 else 0;
+    var gw: usize = if (temp_on) 10 else 16;
+    var ew: usize = 0;
     var panel_w: usize = 0;
-    const gws = [_]usize{ 8, 6, 4, 0 };
-    outer: for ([_]bool{ true, false }) |tmp| {
-        if (tmp and !have_temp) continue;
-        for (gws) |g| {
-            const ew = lw + 1 + g + (if (g > 0) @as(usize, 1) else 0) + 4 + (if (tmp) @as(usize, 4) else 0);
-            const pw = cols * ew + (cols - 1) + 2;
-            if (pw <= max_panel) {
-                gw = g;
-                temp_on = tmp;
-                panel_w = pw;
-                break :outer;
-            }
-        }
+    while (true) : (gw -= 1) {
+        ew = lw + 1 + gw + 5 + temp_w;
+        panel_w = cols * ew + (cols - 1) + 2;
+        if (panel_w <= max_panel or gw == 0) break;
     }
-    if (panel_w == 0) panel_w = max_panel; // cores are cut; still show what fits
-    panel_w = @max(panel_w, @min(42, max_panel));
+    panel_w = @min(max_panel, @max(panel_w, 44));
+    ew = (panel_w - 2 - (cols - 1)) / cols;
+    gw = ew -| (lw + 1 + 5 + temp_w);
+    const panel_h = @min(in.r.h, 2 + 1 + core_rows + ng + @as(usize, if (has_load) 1 else 0));
     const graph_w = in.r.w - panel_w;
-    in.graphAt(0, 0, graph_w, in.r.h, cpu_src, .{});
-    const pr = Rect{ .x = in.r.x + graph_w, .y = in.r.y, .w = panel_w, .h = in.r.h };
-    var title_b: [96]u8 = undefined;
-    var fb: [24]u8 = undefined;
-    const freq: []const u8 = if (d.get("cpu.mhz")) |m| (if (m >= 1000) fmt(&fb, " {d:.1} GHz", .{m / 1000}) else fmt(&fb, " {d:.0} MHz", .{m})) else "";
-    const model = app.info.get("cpu") orelse "CPU";
-    const title = fmt(&title_b, "{s}{s}", .{ model[0..@min(model.len, panel_w -| (ulen(freq) + 6))], freq });
-    const pin = box(s, pr, c_inner, "", title);
-    if (pin.r.w == 0) return;
+    cpuGraph(app, in.sub(0, 0, graph_w, in.r.h), ng);
+    const pr = Rect{ .x = in.r.x + graph_w, .y = in.r.y + (in.r.h - panel_h) / 2, .w = panel_w, .h = panel_h };
+    frame(s, pr, T().div_line);
+    const pin = (Reg{ .s = s, .r = pr }).sub(1, 1, pr.w -| 2, pr.h -| 2);
     {
+        const model = app.info.get("cpu") orelse "CPU";
+        var fb: [24]u8 = undefined;
+        const freq: []const u8 = if (!btheme.opts.cpu_freq) "" else if (d.get("cpu.mhz")) |m| (if (m >= 1000) fmt(&fb, "{d:.1} GHz", .{m / 1000}) else fmt(&fb, "{d:.0} MHz", .{m})) else "";
+        const fw = if (freq.len > 0) ulen(freq) + 3 else 0;
+        const mlen = @min(model.len, pr.w -| (fw + 6));
+        _ = tag(s, pr, 2, 0, T().div_line, &.{.{ .t = model[0..mlen], .st = titleSt() }}, false);
+        if (freq.len > 0) _ = tagR(s, pr, pr.w - 1, 0, T().div_line, &.{.{ .t = freq, .st = titleSt() }}, false);
         var sb: [128]u8 = undefined;
-        var sb2: [132]u8 = undefined;
         const sum = coreSummary(app, &sb, nc);
-        if (sum.len > 0) borderText(s, pr, 1, pr.h - 1, fmt(&sb2, " {s} ", .{sum}), label_st);
+        if (sum.len > 0 and pr.h > 2) _ = tag(s, pr, 2, pr.h - 1, T().div_line, &.{.{ .t = sum, .st = gtext() }}, true);
     }
+    if (pin.r.w == 0 or pin.r.h == 0) return;
     var y: usize = 0;
-    cpuLine(app, pin.sub(0, y, pin.r.w, 1), cpu_src);
+    cpuLine(app, pin.sub(0, y, pin.r.w, 1));
     y += 1;
-    // cores in columns
-    const core_rows = @min(rows_avail, pin.r.h -| fixed_rows);
-    if (core_rows > 0 and nc > 0) {
-        const ew = (pin.r.w + 1) / cols -| 1;
-        // spare width goes to the per-core history (up to 16 cells)
-        const base = lw + 1 + 1 + 4 + (if (temp_on) @as(usize, 4) else 0);
-        if (ew >= base + 3) gw = @min(16, ew - base - 1) else if (ew < base + gw + 1) gw = 0;
+    if (core_rows > 0) {
         for (0..nc) |i| {
-            const col = i / core_rows;
+            const c = i / core_rows;
             const row = i % core_rows;
-            if (col >= cols) break;
-            coreEntry(app, pin.sub(col * (ew + 1), y + row, ew, 1), i, lw, gw, temp_on);
+            if (c >= cols or y + row >= pin.r.h) continue;
+            const x0 = c * (ew + 1);
+            if (c > 0) pin.put(x0 - 1, y + row, 0x2502, divSt());
+            coreEntry(app, pin.sub(x0, y + row, ew, 1), i, lw, gw, temp_on);
         }
-        y += @min(core_rows, nc);
+        y += core_rows;
+    }
+    if (has_load and y < pin.r.h) {
+        loadLine(app, pin.sub(0, y, pin.r.w, 1), true);
+        y += 1;
     }
     for (gr[0..ng]) |g| {
         if (y >= pin.r.h) break;
         gpuLine(app, pin.sub(0, y, pin.r.w, 1), g);
         y += 1;
     }
-    if (has_load and y < pin.r.h) loadLine(app, pin.sub(0, y, pin.r.w, 1));
 }
 
-/// "CPU ■■■■■■  45% ⣀⣤⣶ 65°C 80W": meter, %, a short history, temperature
-/// and package power, dropping the history first when narrow.
-fn cpuLine(app: *App, g: Reg, src: Src) void {
+/// btop's CPU graph: total CPU upward; the lower half shows the GPU total
+/// downward on GPU hosts (labelled "total ▲▼ gpu-totals"), or the CPU again
+/// inverted (cpu_invert_lower), or nothing with cpu_single_graph.
+fn cpuGraph(app: *App, g: Reg, ng: usize) void {
+    const w = g.r.w;
+    const h = g.r.h;
+    if (w == 0 or h == 0) return;
+    const cpu_src = pick(app, &app.h_cpu, app.z.cpu[0..app.z.n]);
+    const grad = T().cpu;
+    const uptime_on = btheme.opts.uptime;
+    defer if (uptime_on) if (app.info.num("boot")) |boot| {
+        var ub: [32]u8 = undefined;
+        const now = if (app.last_t > 0) app.last_t else sys.now();
+        var ub2: [40]u8 = undefined;
+        const u = fmt(&ub2, " {s}", .{uptimeStr(&ub, now - @as(i64, @intFromFloat(boot)))});
+        if (h >= 3 and w > ulen(u) + 2) _ = g.text(0, h - 1, u, gtext());
+    };
+    if (btheme.opts.single_graph or h < 4) {
+        g.graphAt(0, 0, w, h, cpu_src, .{ .grad = grad });
+        return;
+    }
+    // GPU totals below for discrete/Apple GPUs; an APU's iGPU is left out
+    // (as btop's Auto does), so the CPU is mirrored instead
+    var gd: [tui.max_gpus]tui.GpuDesc = undefined;
+    var ms = MaxSrc{};
+    for (gd[0..@min(ng, app.gpus(&gd))], 0..) |gdesc, gi| {
+        if (gdesc.kind == .amd or ms.n == ms.srcs.len) continue;
+        ms.srcs[ms.n] = pick(app, &app.h_gpu[gi], app.z.gpu[gi][0..app.z.n]);
+        ms.n += 1;
+    }
+    if (ms.n > 0) {
+        const up = (h - 1) / 2;
+        const dn = h - 1 - up;
+        g.graphAt(0, 0, w, up, cpu_src, .{ .grad = grad });
+        // separator: "────total─▲▼─gpu-totals────"
+        for (0..w) |x| g.put(x, up, 0x2500, divSt());
+        const lbl = "total ▲▼ gpu-totals";
+        const lx = (w -| ulen(lbl)) / 2;
+        if (w > ulen(lbl) + 2) _ = g.text(lx, up, lbl, gtext());
+        g.graphAt(0, up + 1, w, dn, &ms, .{ .grad = grad, .dir = if (btheme.opts.invert_lower) .down else .up });
+        return;
+    }
+    const up = (h + 1) / 2;
+    g.graphAt(0, 0, w, up, cpu_src, .{ .grad = grad });
+    g.graphAt(0, up, w, h - up, cpu_src, .{ .grad = grad, .dir = if (btheme.opts.invert_lower) .down else .up });
+}
+
+/// "CPU ■■■■■■  45% ⣀⣤⣶⣿ 65°C 80W": meter, %, temperature history and
+/// temperature, package power; the history goes first when narrow.
+fn cpuLine(app: *App, g: Reg) void {
     const d = &app.dir;
     const w = g.r.w;
     const cpu = d.get("cpu");
+    const temp = d.get("t.cpu");
     var tb: [16]u8 = undefined;
     var wb: [16]u8 = undefined;
-    var wb2: [16]u8 = undefined;
-    const temp: []const u8 = if (d.get("t.cpu")) |t| fmt(&tb, "{d:.0}°C", .{t}) else "";
-    const watts: []const u8 = if (cpuWatts(app)) |x| fmt(&wb2, "{s}", .{tui.wattsStr(&wb, x)}) else "";
+    const ttxt: []const u8 = if (temp) |t| fmt(&tb, "{d:.0}°C", .{t}) else "";
+    const watts: []const u8 = if (cpuWatts(app)) |x| tui.wattsStr(&wb, x) else "";
     var right: usize = 5; // " 100%"
-    if (temp.len > 0) right += 1 + ulen(temp);
+    if (ttxt.len > 0) right += 1 + ulen(ttxt);
     if (watts.len > 0) right += 1 + ulen(watts);
-    const room = w -| (4 + right);
-    const spark = if (room >= 16) room * 2 / 5 else 0;
-    const mw = room -| (spark + @as(usize, if (spark > 0) 1 else 0));
+    const spark: usize = if (temp != null and w >= 4 + right + 16) 5 else 0;
+    const mw = w -| (4 + right + (if (spark > 0) spark + 1 else 0));
     _ = g.text(0, 0, "CPU", bold);
     if (mw > 0) g.meterAt(4, 0, mw, cpu);
     var x = 4 + mw;
     var pb: [8]u8 = undefined;
-    const pct = if (cpu) |v| fmt(&pb, "{d:.0}%", .{v}) else "n/a";
-    g.textR(x + 5, 0, pct, pctStyle(cpu));
+    g.textR(x + 5, 0, if (cpu) |v| fmt(&pb, "{d:.0}%", .{v}) else "", pctStyle(cpu));
     x += 5;
     if (spark > 0) {
-        g.graphAt(x + 1, 0, spark, 1, src, .{ .color = .value });
+        g.graphAt(x + 1, 0, spark, 1, track(app, "t.cpu"), .{ .grad = T().temp, .color = .value, .baseline = T().inactive_fg });
         x += spark + 1;
     }
-    if (temp.len > 0) {
+    if (ttxt.len > 0) {
         x += 1;
-        x += g.text(x, 0, temp, tempStyle(d.get("t.cpu").?));
+        x += g.text(x, 0, ttxt, tempStyle(temp.?));
     }
-    if (watts.len > 0 and x + 1 + ulen(watts) <= w) _ = g.text(x + 1, 0, watts, label_st);
+    if (watts.len > 0 and x + 1 + ulen(watts) <= w) _ = g.text(x + 1, 0, watts, plain);
 }
 
+/// "C0  ⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣤  56°C"
 fn coreEntry(app: *App, g: Reg, i: usize, lw: usize, gw: usize, temp_on: bool) void {
     var nb: [16]u8 = undefined;
     var lb: [8]u8 = undefined;
-    _ = g.text(0, 0, nameIdx(&lb, "C{d}", i), label_st);
+    _ = g.text(0, 0, nameIdx(&lb, "C{d}", i), bold);
     var x = lw + 1;
     const name = nameIdx(&nb, "c.{d}", i);
     if (gw > 0) {
-        g.graphAt(x, 0, gw, 1, track(app, name), .{ .color = .value });
-        x += gw + 1;
+        g.graphAt(x, 0, gw, 1, track(app, name), .{ .grad = T().cpu, .color = .value, .baseline = T().inactive_fg });
+        x += gw;
     }
     const v = app.dir.get(name);
     var pb: [8]u8 = undefined;
-    g.textR(x + 4, 0, if (v) |p| fmt(&pb, "{d:.0}%", .{p}) else "-", pctStyle(v));
-    x += 4;
-    if (temp_on) if (coreTemp(app, i)) |t| {
-        var tb: [8]u8 = undefined;
-        g.textR(x + 4, 0, fmt(&tb, "{d:.0}°", .{t}), tempStyle(t));
-    };
+    g.textR(x + 5, 0, if (v) |p| fmt(&pb, "{d:.0}%", .{p}) else "", pctStyle(v));
+    x += 5;
+    if (temp_on) {
+        var tn: [16]u8 = undefined;
+        const tname = nameIdx(&tn, "t.c.{d}", i);
+        if (x + 6 <= g.r.w) g.graphAt(x + 1, 0, 5, 1, track(app, tname), .{ .grad = T().temp, .color = .value, .baseline = T().inactive_fg });
+        x += 6;
+        if (app.dir.get(tname)) |t| {
+            var tb: [16]u8 = undefined;
+            g.textR(@min(g.r.w, x + 6), 0, fmt(&tb, "{d:.0}°C", .{t}), tempStyle(t));
+        }
+    }
 }
 
 /// Per-core percentages as compact numbers ("51 50 │ 72 53 ..."), wrapping.
@@ -909,7 +1048,7 @@ fn coreNumbers(app: *App, g: Reg, nc: usize) usize {
         if (y >= g.r.h) return y;
         if (x > 0) x += 1;
         if (sep) {
-            g.put(x, y, 0x2502, label_st);
+            g.put(x, y, 0x2502, plain);
             x += 2;
         }
         x += g.text(x, y, t, pctStyle(v));
@@ -917,8 +1056,10 @@ fn coreNumbers(app: *App, g: Reg, nc: usize) usize {
     return y + 1;
 }
 
+/// "GPU ■■■ 10% ⣀⣀⣿⣿ 26G/32G ⣀⣀⣤⣤ 57°C 0.06W": meter, %, utilization
+/// history, memory, temperature history and temperature, power; fields go
+/// from the right when narrow.
 fn gpuLine(app: *App, g: Reg, row: GpuRow) void {
-    _ = app;
     const w = g.r.w;
     var mb: [32]u8 = undefined;
     var b1: [16]u8 = undefined;
@@ -929,34 +1070,53 @@ fn gpuLine(app: *App, g: Reg, row: GpuRow) void {
     var wb: [16]u8 = undefined;
     const watts: []const u8 = if (row.watts) |x| tui.wattsStr(&wb, x) else "";
     const lw = @max(4, ulen(row.label) + 1);
-    // fields dropped from the right when narrow: watts, temp, memory
-    var parts = [_][]const u8{ mem, temp, watts };
+    // optional parts, dropped from the right: watts, temp, temp history,
+    // memory, util history
+    var lens = [_]usize{ 6, ulen(mem), 6, ulen(temp), ulen(watts) };
+    if (mem.len == 0) lens[1] = 0;
+    if (row.temp == null) lens[2] = 0;
     var right: usize = 5;
-    for (parts) |p| if (p.len > 0) {
-        right += 1 + ulen(p);
+    for (lens) |l| if (l > 0) {
+        right += 1 + l;
     };
-    var k: usize = parts.len;
+    var k: usize = lens.len;
     while (k > 0 and lw + 8 + right > w) {
         k -= 1;
-        if (parts[k].len > 0) right -= 1 + ulen(parts[k]);
-        parts[k] = "";
+        if (lens[k] > 0) right -= 1 + lens[k];
+        lens[k] = 0;
     }
     const mw = w -| (lw + right);
     _ = g.text(0, 0, row.label, bold);
     if (mw > 0) g.meterAt(lw, 0, mw, row.util);
     var x = lw + mw;
     var pb: [8]u8 = undefined;
-    g.textR(x + 5, 0, if (row.util) |u| fmt(&pb, "{d:.0}%", .{u}) else "n/a", pctStyle(row.util));
+    g.textR(x + 5, 0, if (row.util) |u| fmt(&pb, "{d:.0}%", .{u}) else "", pctStyle(row.util));
     x += 5;
-    for (parts, 0..) |p, i| {
-        if (p.len == 0) continue;
+    var tn: [32]u8 = undefined;
+    if (lens[0] > 0) {
+        g.graphAt(x + 1, 0, 5, 1, pick(app, &app.h_gpu[row.gi], app.z.gpu[row.gi][0..app.z.n]), .{ .grad = T().cpu, .color = .value, .baseline = T().inactive_fg });
+        x += 6;
+    }
+    if (lens[1] > 0) {
         x += 1;
-        const sty = if (i == 1) tempStyle(row.temp.?) else label_st;
-        x += g.text(x, 0, p, sty);
+        x += g.text(x, 0, mem, plain);
+    }
+    if (lens[2] > 0) {
+        g.graphAt(x + 1, 0, 5, 1, track(app, fmt(&tn, "{s}.t", .{row.prefix()})), .{ .grad = T().temp, .color = .value, .baseline = T().inactive_fg });
+        x += 6;
+    }
+    if (lens[3] > 0) {
+        x += 1;
+        x += g.text(x, 0, temp, tempStyle(row.temp.?));
+    }
+    if (lens[4] > 0) {
+        x += 1;
+        x += g.text(x, 0, watts, plain);
     }
 }
 
-fn loadLine(app: *App, g: Reg) void {
+/// "Load avg: 9.32 9.42 9.36", right-aligned in the info box.
+fn loadLine(app: *App, g: Reg, right: bool) void {
     const d = &app.dir;
     var lb: [64]u8 = undefined;
     const l1 = d.get("load1") orelse return;
@@ -964,8 +1124,9 @@ fn loadLine(app: *App, g: Reg) void {
         fmt(&lb, "{d:.2} {d:.2} {d:.2}", .{ l1, l5, d.get("load15") orelse 0 })
     else
         fmt(&lb, "{d:.2}", .{l1});
-    const x = g.text(0, 0, "Load avg: ", label_st);
     const nc: f64 = app.info.num("cores") orelse 1;
+    const x0 = if (right) g.r.w -| (10 + ulen(t)) else 0;
+    const x = x0 + g.text(x0, 0, "Load avg: ", plain);
     _ = g.text(x, 0, t, pctStyle(100 * l1 / @max(nc, 1)));
 }
 
@@ -975,23 +1136,32 @@ const MemItem = struct { label: []const u8, series: []const u8 };
 
 // Memory kinds of the merged view, bottom of the stack first (vitals'
 // classic colours, as truecolour).
-const mem_inks = [4]Ink{ Ink.rgb(0xe0, 0xc0, 0x40), Ink.rgb(0xe0, 0x50, 0x50), Ink.rgb(0xc0, 0x60, 0xd0), Ink.rgb(0x40, 0xc0, 0xd0) };
+/// vitals' four memory kinds in the theme's hues: app = used, wired =
+/// available, comp = a blend of used and cached, cache = cached.
+fn memInks() [4]Ink {
+    const t = T();
+    const u = t.used.e;
+    const c = t.cached.e;
+    const comp = Ink.rgb(@intCast((@as(u16, u.r8()) + c.r8()) / 2), @intCast((@as(u16, u.g8()) + c.g8()) / 2), @intCast((@as(u16, u.b8()) + c.b8()) / 2));
+    return .{ u, t.available.e, comp, t.cached.m };
+}
 const mem_names = [4][]const u8{ "app", "wired", "comp", "cache" };
 
 fn memBox(app: *App, r: Rect) void {
     const s = &app.scr;
     const d = &app.dir;
-    const in = box(s, r, c_mem, "²", "mem");
+    const in = box(s, r, T().mem_box, "²", "mem");
     if (in.r.w < 8 or in.r.h == 0) return;
     if (d.get("psi.mem")) |pm| if (pm >= 1) {
         var pb: [64]u8 = undefined;
-        borderText(s, r, 2, r.h - 1, fmt(&pb, " memory pressure {d:.0}% stalled · io {d:.0}% ", .{ pm, d.get("psi.io") orelse 0 }), warn_st);
+        borderText(s, r, 2, r.h - 1, fmt(&pb, " memory pressure {d:.0}% stalled · io {d:.0}% ", .{ pm, d.get("psi.io") orelse 0 }), warnSt());
     };
     const total = d.get("mem.total") orelse {
-        _ = in.text(0, 0, "no memory data", label_st);
+        _ = in.text(0, 0, "no memory data", plain);
         return;
     };
     if (app.mem_split) return memSplit(app, in, total);
+    const mem_inks = memInks();
     // segment values: app, wired, comp (mem.comp or zram), cache (capped)
     const comp_name: ?[]const u8 = if (d.map.contains("mem.comp")) "mem.comp" else if (d.map.contains("zram.mem")) "zram.mem" else null;
     var v: [4]f64 = .{ d.get("mem.app") orelse 0, d.get("mem.wired") orelse 0, if (comp_name) |c| d.get(c) orelse 0 else 0, 0 };
@@ -1016,7 +1186,7 @@ fn memBox(app: *App, r: Rect) void {
             const upto: usize = @intFromFloat(@round(std.math.clamp(acc / total, 0, 1) * @as(f64, @floatFromInt(bw))));
             while (drawn < upto) : (drawn += 1) in.put(4 + drawn, 0, 0x25A0, .{ .fg = mem_inks[k] });
         }
-        while (drawn < bw) : (drawn += 1) in.put(4 + drawn, 0, 0x25A0, .{ .fg = graph.meter_bg });
+        while (drawn < bw) : (drawn += 1) in.put(4 + drawn, 0, 0x25A0, .{ .fg = T().meter_bg });
     }
     var pb: [8]u8 = undefined;
     in.textR(4 + bw + 5, 0, fmt(&pb, "{d:.0}%", .{pct}), pctStyle(pct));
@@ -1031,6 +1201,7 @@ fn memBox(app: *App, r: Rect) void {
         var hb: [16]u8 = undefined;
         var lb: [32]u8 = undefined;
         const t = if (k < 4) fmt(&lb, "{s} {s}", .{ mem_names[k], mib(&hb, v[k]) }) else fmt(&lb, "free {s}", .{mib(&hb, free)});
+        const tst: Style = if (k < 4) plain else st(T().free.m);
         const need = ulen(t) + @as(usize, if (k < 4) 1 else 0);
         if (x > 0 and x + need > in.r.w) {
             if (ly + 1 >= in.r.h -| 1) break;
@@ -1038,7 +1209,7 @@ fn memBox(app: *App, r: Rect) void {
             x = 0;
         }
         if (k < 4) x += in.text(x, ly, "■", .{ .fg = mem_inks[k] });
-        x += in.text(x, ly, t, label_st) + 1;
+        x += in.text(x, ly, t, tst) + 1;
     }
     if (in.r.h < ly + 2) return;
     // the rest: the same stack over time, as a braille area chart
@@ -1069,7 +1240,7 @@ fn stackedGraph(g: Reg, srcs: []const Src, inks: []const Ink, top: f64) void {
             const base = (h - 1 - row) * 4; // dots below this row
             const fl: u8 = @intCast(@min(4, cum[0][ns] -| base));
             const fr: u8 = @intCast(@min(4, cum[1][ns] -| base));
-            var cs = Style{ .bg = graph.bg };
+            var cs = Style{};
             if (fl == 0 and fr == 0) {
                 g.put(cx, row, ' ', cs);
                 continue;
@@ -1092,6 +1263,15 @@ fn stackedGraph(g: Reg, srcs: []const Src, inks: []const Ink, top: f64) void {
             g.put(cx, row, graph.cell(fl, fr, .up), cs);
         }
     }
+}
+
+/// btop's gradient for a memory kind (split view).
+fn memGrad(series: []const u8) graph.Grad {
+    const e = std.mem.endsWith;
+    if (e(u8, series, ".avail")) return T().available;
+    if (e(u8, series, ".cache")) return T().cached;
+    if (e(u8, series, ".free")) return T().free;
+    return T().used;
 }
 
 /// mem_graphs = "split": one labelled history per kind.
@@ -1128,21 +1308,21 @@ fn memSplit(app: *App, in: Reg, total: f64) void {
             // "Used:      42%      13.3G" then its history below
             const y = 1 + i * per;
             var lb: [16]u8 = undefined;
-            const x = in.text(0, y, fmt(&lb, "{s}:", .{it.label}), label_st);
+            const x = in.text(0, y, fmt(&lb, "{s}:", .{it.label}), plain);
             in.textR(@max(x + 5, 16), y, ptxt, pctStyle(pct));
             in.textR(in.r.w, y, val, plain);
-            in.graphAt(0, y + 1, in.r.w, per - 1, src, .{ .top = total, .color = .value });
+            in.graphAt(0, y + 1, in.r.w, per - 1, src, .{ .top = total, .grad = memGrad(it.series) });
         } else {
             const y = 1 + i;
             if (y >= in.r.h) break;
             const lw: usize = if (in.r.w >= 30) 12 else 6;
             var lb: [16]u8 = undefined;
             const lab = fmt(&lb, "{s}:", .{it.label[0..@min(it.label.len, lw - 1)]});
-            _ = in.text(0, y, lab, label_st);
+            _ = in.text(0, y, lab, plain);
             in.textR(lw + 4, y, ptxt, pctStyle(pct));
             const vw = ulen(val);
             const gx = lw + 5;
-            if (in.r.w > gx + vw + 2) in.graphAt(gx, y, in.r.w - gx - vw - 1, 1, src, .{ .top = total, .color = .value });
+            if (in.r.w > gx + vw + 2) in.graphAt(gx, y, in.r.w - gx - vw - 1, 1, src, .{ .top = total, .color = .value, .grad = memGrad(it.series) });
             in.textR(in.r.w, y, val, plain);
         }
     }
@@ -1150,27 +1330,35 @@ fn memSplit(app: *App, in: Reg, total: f64) void {
 
 // ---------------------------------------------------------------- disks
 
+const DiskEnt = struct {
+    label: []const u8,
+    kind: enum { fs, swap, bare },
+    size: f64 = 0,
+    used: f64 = 0,
+    ms: MaxSrc = .{},
+    has_io: bool = false,
+    rd: f64 = 0,
+    wr: f64 = 0,
+    util: ?f64 = null,
+
+    /// Rows this entry takes in layout mode m (4: name, IO, Used, Free;
+    /// 3: no Free; 2: name with rates, Used; 1: one line).
+    fn rows(e: *const DiskEnt, m: usize) usize {
+        return switch (e.kind) {
+            .fs => m,
+            .swap => if (m == 4) 3 else if (m >= 2) 2 else 1,
+            .bare => if (m >= 2) 2 else 1,
+        };
+    }
+};
+
 fn diskBox(app: *App, r: Rect) void {
     const s = &app.scr;
     const d = &app.dir;
-    const in = box(s, r, c_mem, "", "disks");
+    const in = box(s, r, T().mem_box, "", "disks");
     if (in.r.w < 12 or in.r.h == 0) return;
-    // entries: filesystems, then swap
-    var labels: [20][]const u8 = undefined;
+    var ents: [24]DiskEnt = undefined;
     var n: usize = 0;
-    for (d.names) |name| {
-        if (n == labels.len - 1) break;
-        if (!std.mem.startsWith(u8, name, "fs.") or !std.mem.endsWith(u8, name, ".size")) continue;
-        labels[n] = name[3 .. name.len - 5];
-        n += 1;
-    }
-    const swap_total = d.get("swap.total") orelse 0;
-    const has_swap = swap_total > 0;
-    const k = n + @as(usize, if (has_swap) 1 else 0);
-    if (k == 0) {
-        _ = in.text(0, 0, "no filesystems", label_st);
-        return;
-    }
     // the only disk, when filesystems do not name theirs (macOS)
     var only_disk: ?[]const u8 = null;
     var ndisk: usize = 0;
@@ -1179,125 +1367,154 @@ fn diskBox(app: *App, r: Rect) void {
         only_disk = name[2 .. name.len - 2];
     };
     if (ndisk != 1) only_disk = null;
-    // disks under no listed filesystem get an I/O-only row (as classic shows them)
-    var bare: [16][]const u8 = undefined;
-    var nbare: usize = 0;
+    for (d.names) |name| {
+        if (n + 2 >= ents.len) break;
+        if (!std.mem.startsWith(u8, name, "fs.") or !std.mem.endsWith(u8, name, ".size")) continue;
+        const label = name[3 .. name.len - 5];
+        var e = DiskEnt{ .label = label, .kind = .fs };
+        var kb: [96]u8 = undefined;
+        e.size = d.get(name) orelse 0;
+        e.used = d.get(fmt(&kb, "fs.{s}.used", .{label})) orelse 0;
+        var it = std.mem.splitScalar(u8, app.info.get(fmt(&kb, "fs.{s}.dev", .{label})) orelse (only_disk orelse ""), ',');
+        while (it.next()) |dev| {
+            if (dev.len == 0) continue;
+            var nb: [96]u8 = undefined;
+            const src = track(app, fmt(&nb, "d.{s}.u", .{dev}));
+            if (src == .none) continue;
+            if (e.ms.n < e.ms.srcs.len) {
+                e.ms.srcs[e.ms.n] = src;
+                e.ms.n += 1;
+            }
+            e.has_io = true;
+            e.rd += d.get(fmt(&nb, "d.{s}.r", .{dev})) orelse 0;
+            e.wr += d.get(fmt(&nb, "d.{s}.w", .{dev})) orelse 0;
+        }
+        ents[n] = e;
+        n += 1;
+    }
+    const swap_total = d.get("swap.total") orelse 0;
+    if (btheme.opts.swap_disk and swap_total > 0) {
+        ents[n] = .{ .label = "swap", .kind = .swap, .size = swap_total, .used = d.get("swap.used") orelse 0 };
+        n += 1;
+    }
+    // disks under no listed filesystem get an I/O entry (as classic shows)
     if (only_disk == null) for (d.names) |name| {
-        if (!std.mem.startsWith(u8, name, "d.") or !std.mem.endsWith(u8, name, ".u") or nbare == bare.len) continue;
+        if (n == ents.len) break;
+        if (!std.mem.startsWith(u8, name, "d.") or !std.mem.endsWith(u8, name, ".u")) continue;
         const dev = name[2 .. name.len - 2];
         var claimed = false;
-        for (labels[0..n]) |lbl| {
+        for (ents[0..n]) |e| {
+            if (e.kind != .fs) continue;
             var kb: [96]u8 = undefined;
-            var it = std.mem.splitScalar(u8, app.info.get(fmt(&kb, "fs.{s}.dev", .{lbl})) orelse "", ',');
+            var it = std.mem.splitScalar(u8, app.info.get(fmt(&kb, "fs.{s}.dev", .{e.label})) orelse "", ',');
             while (it.next()) |x| if (std.mem.eql(u8, x, dev)) {
                 claimed = true;
             };
         }
-        if (!claimed) {
-            bare[nbare] = dev;
-            nbare += 1;
-        }
-    };
-    const two = in.r.h >= 2 * k + nbare;
-    var y: usize = 0;
-    for (0..k) |i| {
-        if (y >= in.r.h) break;
-        const is_swap = i == n;
-        const label = if (is_swap) "swap" else labels[i];
-        var kb: [96]u8 = undefined;
-        const size = if (is_swap) swap_total else d.get(fmt(&kb, "fs.{s}.size", .{label})) orelse 0;
-        const used = if (is_swap) d.get("swap.used") orelse 0 else d.get(fmt(&kb, "fs.{s}.used", .{label})) orelse 0;
-        const pct: ?f64 = if (size > 0) 100 * used / size else null;
-        // I/O of the disks underneath
-        var ms = MaxSrc{};
-        var rd: f64 = 0;
-        var wr: f64 = 0;
-        var has_io = false;
-        if (!is_swap) {
-            var devs_it = std.mem.splitScalar(u8, app.info.get(fmt(&kb, "fs.{s}.dev", .{label})) orelse (only_disk orelse ""), ',');
-            while (devs_it.next()) |dev| {
-                if (dev.len == 0) continue;
-                var nb: [96]u8 = undefined;
-                const src = track(app, fmt(&nb, "d.{s}.u", .{dev}));
-                if (src == .none) continue;
-                if (ms.n < ms.srcs.len) {
-                    ms.srcs[ms.n] = src;
-                    ms.n += 1;
-                }
-                has_io = true;
-                rd += d.get(fmt(&nb, "d.{s}.r", .{dev})) orelse 0;
-                wr += d.get(fmt(&nb, "d.{s}.w", .{dev})) orelse 0;
-            }
-        }
-        var sb: [16]u8 = undefined;
-        var ub: [16]u8 = undefined;
-        const lw = @min(@max(ulen(label), 4), 10);
-        var pb: [8]u8 = undefined;
-        const ptxt = if (pct) |p| fmt(&pb, "{d:.0}%", .{p}) else "-";
-        if (two) {
-            // name  IO ⣀⣤⣶  ▼1.2M ▲300K      1.9T
-            _ = in.text(0, y, label[0..@min(label.len, lw)], bold);
-            const size_s = mib(&sb, size);
-            in.textR(in.r.w, y, size_s, label_st);
-            if (has_io) {
-                var rb: [40]u8 = undefined;
-                var r1: [16]u8 = undefined;
-                var r2: [16]u8 = undefined;
-                const rates = fmt(&rb, "▼{s} ▲{s}", .{ human(&r1, rd * 1024, ""), human(&r2, wr * 1024, "") });
-                const end = in.r.w -| (ulen(size_s) + 1);
-                const rx = end -| ulen(rates);
-                if (rx > lw + 1) _ = in.text(rx, y, rates, label_st);
-                const gx = lw + 4;
-                if (rx > gx + 2) {
-                    _ = in.text(lw + 1, y, "IO", label_st);
-                    in.graphAt(gx, y, rx - gx - 1, 1, &ms, .{ .color = .value });
-                }
-            }
-            if (y + 1 < in.r.h) {
-                const x = in.text(0, y + 1, "Used:", label_st);
-                in.textR(x + 5, y + 1, ptxt, pctStyle(pct));
-                const ustr = mib(&ub, used);
-                const mx = x + 6;
-                if (in.r.w > mx + ulen(ustr) + 2) in.meterAt(mx, y + 1, in.r.w - mx - ulen(ustr) - 1, pct);
-                in.textR(in.r.w, y + 1, ustr, plain);
-            }
-            y += 2;
-        } else {
-            // name ■■■■ 45% 420G/1.9T
-            _ = in.text(0, y, label[0..@min(label.len, lw)], bold);
-            var tb: [40]u8 = undefined;
-            const tail = fmt(&tb, "{s}/{s}", .{ mib(&ub, used), mib(&sb, size) });
-            const mx = lw + 1;
-            const room = in.r.w -| (mx + 5 + ulen(tail) + 1);
-            if (room > 0) in.meterAt(mx, y, room, pct);
-            in.textR(mx + room + 5, y, ptxt, pctStyle(pct));
-            in.textR(in.r.w, y, tail, plain);
-            y += 1;
-        }
-    }
-    // name IO ⣀⣤⣶ ▼1.2M ▲300K busy%
-    for (bare[0..nbare]) |dev| {
-        if (y >= in.r.h) break;
+        if (claimed) continue;
+        var e = DiskEnt{ .label = dev, .kind = .bare, .has_io = true };
+        e.ms.srcs[0] = track(app, name);
+        e.ms.n = 1;
         var nb: [96]u8 = undefined;
-        const u = d.get(fmt(&nb, "d.{s}.u", .{dev}));
-        const rd = d.get(fmt(&nb, "d.{s}.r", .{dev})) orelse 0;
-        const wr = d.get(fmt(&nb, "d.{s}.w", .{dev})) orelse 0;
-        const lw = @min(@max(ulen(dev), 4), 10);
-        _ = in.text(0, y, dev[0..@min(dev.len, lw)], bold);
-        var rb: [48]u8 = undefined;
-        var r1: [16]u8 = undefined;
-        var r2: [16]u8 = undefined;
-        var pb: [8]u8 = undefined;
-        const tail = fmt(&rb, "▼{s} ▲{s} {s}", .{ human(&r1, rd * 1024, ""), human(&r2, wr * 1024, ""), if (u) |v| fmt(&pb, "{d:3.0}%", .{v}) else "  -" });
-        const tx = in.r.w -| ulen(tail);
-        if (tx > lw + 1) in.textR(in.r.w, y, tail, label_st);
-        const gx = lw + 4;
-        if (tx > gx + 2) {
-            _ = in.text(lw + 1, y, "IO", label_st);
-            in.graphAt(gx, y, tx - gx - 1, 1, track(app, fmt(&nb, "d.{s}.u", .{dev})), .{ .color = .value });
-        }
+        e.rd = d.get(fmt(&nb, "d.{s}.r", .{dev})) orelse 0;
+        e.wr = d.get(fmt(&nb, "d.{s}.w", .{dev})) orelse 0;
+        e.util = d.get(name);
+        ents[n] = e;
+        n += 1;
+    };
+    if (n == 0) {
+        _ = in.text(0, 0, "no filesystems", plain);
+        return;
+    }
+    // the most detailed mode that fits every entry
+    var mode: usize = 4;
+    while (mode > 1) : (mode -= 1) {
+        var need: usize = 0;
+        for (ents[0..n]) |*e| need += e.rows(mode);
+        if (need <= in.r.h) break;
+    }
+    var y: usize = 0;
+    for (ents[0..n]) |*e| {
+        if (y >= in.r.h) break;
+        const g = in.sub(0, y, in.r.w, e.rows(mode));
+        y += e.rows(mode);
+        diskEntry(app, g, e, mode);
+    }
+}
+
+fn diskEntry(app: *App, g: Reg, e: *const DiskEnt, mode: usize) void {
+    _ = app;
+    const w = g.r.w;
+    const lw: usize = @min(@max(ulen(e.label), 4), 12);
+    const pct: ?f64 = if (e.size > 0) 100 * e.used / e.size else null;
+    var sb: [16]u8 = undefined;
+    var ub: [16]u8 = undefined;
+    var pb: [8]u8 = undefined;
+    if (mode == 1) {
+        // name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
+        _ = g.text(0, 0, e.label[0..@min(e.label.len, lw)], titleSt());
+        if (e.kind == .bare) return ioLine(g, lw + 1, e, true);
+        var tb: [40]u8 = undefined;
+        const tail = fmt(&tb, "{s}/{s}", .{ mib(&ub, e.used), mib(&sb, e.size) });
+        const mx = lw + 1;
+        const room = w -| (mx + 5 + ulen(tail) + 1);
+        if (room > 0) g.meterG(mx, 0, room, pct, T().used);
+        g.textR(mx + room + 5, 0, if (pct) |p| fmt(&pb, "{d:.0}%", .{p}) else "", pctStyle(pct));
+        g.textR(w, 0, tail, plain);
+        return;
+    }
+    // header: "name ───── ▼1.2M ▲300K ── 1.81T"
+    _ = g.text(0, 0, e.label[0..@min(e.label.len, lw)], titleSt());
+    const size_s: []const u8 = if (e.kind == .bare) "" else mib(&sb, e.size);
+    var x: usize = @min(e.label.len, lw);
+    const end = w -| (ulen(size_s) + 1);
+    var rb: [48]u8 = undefined;
+    var r1: [16]u8 = undefined;
+    var r2: [16]u8 = undefined;
+    const rates: []const u8 = if (e.has_io and btheme.opts.io_stat) fmt(&rb, " ▼{s} ▲{s} ", .{ human(&r1, e.rd * 1024, ""), human(&r2, e.wr * 1024, "") }) else "";
+    const rx = end -| ulen(rates);
+    while (x < w -| ulen(size_s)) : (x += 1) g.put(x, 0, 0x2500, divSt());
+    if (rates.len > 0 and rx > lw + 2) _ = g.text(rx, 0, rates, plain);
+    if (size_s.len > 0) g.textR(w, 0, size_s, plain);
+    var y: usize = 1;
+    // IO row (modes 3 and 4)
+    if (mode >= 3 or e.kind == .bare) if (e.has_io and y < g.r.h) {
+        ioLine(g.sub(0, y, w, 1), 0, e, false);
+        y += 1;
+    };
+    if (e.kind == .bare) return;
+    // Used / Free
+    const rows_left = g.r.h -| y;
+    const fields = [_]struct { l: []const u8, v: f64, grad: graph.Grad }{
+        .{ .l = "Used:", .v = e.used, .grad = T().used },
+        .{ .l = "Free:", .v = @max(0, e.size - e.used), .grad = T().free },
+    };
+    for (fields[0..@min(rows_left, 2)]) |f| {
+        const fp: ?f64 = if (e.size > 0) 100 * f.v / e.size else null;
+        const vs = mib(&ub, f.v);
+        _ = g.text(1, y, f.l, plain);
+        g.textR(11, y, if (fp) |p| fmt(&pb, "{d:.0}%", .{p}) else "", pctStyle(fp));
+        const mx: usize = 12;
+        if (w > mx + ulen(vs) + 2) g.meterG(mx, y, w - mx - ulen(vs) - 1, fp, f.grad);
+        g.textR(w, y, vs, plain);
         y += 1;
     }
+}
+
+/// " IO% ⣀⣀⣤⣶" (and with `rates`: "▼1M ▲2M 12%" at the end).
+fn ioLine(g: Reg, x0: usize, e: *const DiskEnt, rates: bool) void {
+    const w = g.r.w;
+    var tail_b: [48]u8 = undefined;
+    var r1: [16]u8 = undefined;
+    var r2: [16]u8 = undefined;
+    var pb: [8]u8 = undefined;
+    const tail: []const u8 = if (rates) fmt(&tail_b, "▼{s} ▲{s} {s}", .{ human(&r1, e.rd * 1024, ""), human(&r2, e.wr * 1024, ""), if (e.util) |v| fmt(&pb, "{d:3.0}%", .{v}) else "" }) else "";
+    const tx = w -| ulen(tail);
+    if (tail.len > 0 and tx > x0 + 1) g.textR(w, 0, tail, plain);
+    _ = g.text(x0 + 1, 0, "IO%", plain);
+    const gx = x0 + 5;
+    const gend = if (tail.len > 0) tx -| 1 else w -| 1;
+    if (gend > gx + 2) g.graphAt(gx, 0, gend - gx, 1, &e.ms, .{ .grad = T().cpu, .color = .value, .baseline = T().inactive_fg });
 }
 
 // ---------------------------------------------------------------- network
@@ -1305,7 +1522,8 @@ fn diskBox(app: *App, r: Rect) void {
 fn netBox(app: *App, r: Rect) void {
     const s = &app.scr;
     const d = &app.dir;
-    const in = box(s, r, c_net, "³", "net");
+    const col = T().net_box;
+    const in = box(s, r, col, "³", "net");
     if (in.r.w < 10 or in.r.h < 2) return;
     // physical interfaces: the busiest names the box, totals are summed
     var best: []const u8 = "";
@@ -1338,12 +1556,17 @@ fn netBox(app: *App, r: Rect) void {
             }
         };
     }
-    if (best.len > 0) {
-        var tb: [96]u8 = undefined;
+    // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐auto┌┐en0┌"
+    {
+        var x: usize = 2 + tagWidth(&.{ .{ .t = "³", .st = plain }, .{ .t = "net", .st = plain } });
         var kb: [64]u8 = undefined;
-        const ip = app.info.get(fmt(&kb, "addr.{s}", .{best})) orelse "";
-        const t = if (ip.len > 0) fmt(&tb, " {s} {s} ", .{ best, ip }) else fmt(&tb, " {s} ", .{best});
-        borderText(s, r, r.w -| (ulen(t) + 2), 0, t, label_st);
+        const ip = if (best.len > 0) app.info.get(fmt(&kb, "addr.{s}", .{best})) orelse "" else "";
+        x += tag(s, r, x, 0, col, &.{.{ .t = ip, .st = titleSt() }}, false);
+        var end = r.w - 1;
+        end -|= tagR(s, r, end, 0, col, &.{.{ .t = best, .st = titleSt() }}, false);
+        end -|= tagR(s, r, end, 0, col, &.{.{ .t = "auto", .st = titleSt() }}, false);
+        const sync_st: Style = if (app.net_sync) titleSt() else inactive();
+        if (end > x + 8) _ = tagR(s, r, end, 0, col, &.{ .{ .t = "s", .st = hiSt() }, .{ .t = "ync", .st = sync_st } }, false);
     }
     {
         var ts_rx: ?f64 = null;
@@ -1360,19 +1583,19 @@ fn netBox(app: *App, r: Rect) void {
             var a1: [24]u8 = undefined;
             var a2: [24]u8 = undefined;
             var tl: [80]u8 = undefined;
-            const t = fmt(&tl, " tailscale ▼{s} ▲{s} ", .{ rateStr(&a1, ts_rx orelse 0), rateStr(&a2, ts_tx orelse 0) });
-            borderText(s, r, r.w -| (ulen(t) + 2), r.h - 1, t, label_st);
+            const t = fmt(&tl, "tailscale ▼{s} ▲{s}", .{ rateStr(&a1, ts_rx orelse 0), rateStr(&a2, ts_tx orelse 0) });
+            _ = tagR(s, r, r.w - 1, r.h - 1, col, &.{.{ .t = t, .st = gtext() }}, true);
         }
     }
     const der = app.derive(&app.dir);
     const zoomed = app.zoomed();
     const rx_src = pick(app, &app.h_rx, app.z.rx[0..app.z.n]);
     const tx_src = pick(app, &app.h_tx, app.z.tx[0..app.z.n]);
-    // info column on the right when there is room, else below the graph
-    const side = in.r.w >= 46;
-    const info_w: usize = if (side) 23 else in.r.w;
+    // rates box on the right when there is room, else two lines below
+    const ib_w: usize = 27;
+    const side = in.r.w >= ib_w + 20 and in.r.h >= 6;
     const info_rows: usize = if (side) 0 else @as(usize, @min(2, in.r.h -| 2));
-    const gw = if (side) in.r.w - info_w - 1 else in.r.w;
+    const gw = if (side) in.r.w - ib_w else in.r.w;
     const gh_total = in.r.h - info_rows;
     const up_h = (gh_total + 1) / 2;
     const dn_h = gh_total - up_h;
@@ -1385,21 +1608,29 @@ fn netBox(app: *App, r: Rect) void {
         rtop = @max(rtop, ttop);
         ttop = rtop;
     }
-    in.graphAt(0, 0, gw, up_h, rx_src, .{ .top = rtop, .dir = .up });
-    in.graphAt(0, up_h, gw, dn_h, tx_src, .{ .top = ttop, .dir = .down });
+    in.graphAt(0, 0, gw, up_h, rx_src, .{ .top = rtop, .dir = .up, .grad = T().download });
+    in.graphAt(0, up_h, gw, dn_h, tx_src, .{ .top = ttop, .dir = .down, .grad = T().upload });
+    // scale labels: top-left and bottom-left
     var lb1: [24]u8 = undefined;
     var lb2: [24]u8 = undefined;
-    if (gw > 12) {
-        _ = in.text(0, 0, rateStr(&lb1, rtop), st(c_dl));
-        if (dn_h > 0) _ = in.text(0, up_h + dn_h - 1, rateStr(&lb2, ttop), st(c_ul));
+    if (gw > 8) {
+        _ = in.text(0, 0, human(&lb1, rtop, ""), gtext());
+        if (dn_h > 0) _ = in.text(0, gh_total - 1, human(&lb2, ttop, ""), gtext());
     }
     const rx = der.rx orelse 0;
     const tx = der.tx orelse 0;
     if (side) {
-        const g = in.sub(gw + 1, 0, info_w, in.r.h);
-        const per_dir: usize = @min(4, g.r.h / 2);
-        netInfo(g, 0, per_dir, "▼", c_dl, rx, rx_max, rx_tot, zoomed, if (app.net_sync) "sync" else "auto");
-        netInfo(g, per_dir + @as(usize, if (g.r.h >= 2 * per_dir + 1) 1 else 0), per_dir, "▲", c_ul, tx, tx_max, tx_tot, zoomed, "");
+        // "▼ 5.97 KiB/s (0.05 Mbps)" / "▼ Top: …" / "▼ Total: …", then ▲
+        const per: usize = if (in.r.h >= 10) 3 else if (in.r.h >= 8) 2 else 1;
+        const gap: usize = if (in.r.h >= 2 * per + 3) 1 else 0;
+        const bh = 2 * per + gap + 2;
+        const br = Rect{ .x = in.r.x + gw, .y = in.r.y + (in.r.h -| bh) / 2, .w = ib_w, .h = @min(bh, in.r.h) };
+        frame(s, br, T().div_line);
+        _ = tag(s, br, 2, 0, T().div_line, &.{.{ .t = "download", .st = titleSt() }}, false);
+        _ = tag(s, br, 2, br.h - 1, T().div_line, &.{.{ .t = "upload", .st = titleSt() }}, true);
+        const g = (Reg{ .s = s, .r = br }).sub(1, 1, br.w - 2, br.h -| 2);
+        netInfo(g, 0, per, "▼", T().download.e, rx, rx_max, rx_tot, zoomed);
+        netInfo(g, per + gap, per, "▲", T().upload.e, tx, tx_max, tx_tot, zoomed);
     } else if (info_rows > 0) {
         var a: [24]u8 = undefined;
         var b: [24]u8 = undefined;
@@ -1415,28 +1646,29 @@ fn netBox(app: *App, r: Rect) void {
                 fmt(&line2, "Total ▼ {s} ▲ {s}", .{ mib(&c1, rx_tot.?), mib(&c2, tx_tot orelse 0) })
             else
                 fmt(&line2, "Top ▼ {s} ▲ {s}", .{ rateStr(&c1, rx_max), rateStr(&c2, tx_max) });
-            _ = in.text(0, y0 + 1, t2, label_st);
+            _ = in.text(0, y0 + 1, t2, plain);
         }
     }
 }
 
-fn netInfo(g: Reg, y: usize, rows: usize, arrow: []const u8, col: Ink, now: f64, top: f64, total: ?f64, zoomed: bool, mode: []const u8) void {
-    if (rows == 0) return;
+fn netInfo(g: Reg, y: usize, rows: usize, arrow: []const u8, col: Ink, now: f64, top: f64, total: ?f64, zoomed: bool) void {
+    if (rows == 0 or y >= g.r.h) return;
     var a: [24]u8 = undefined;
     var b: [24]u8 = undefined;
+    var lb: [64]u8 = undefined;
     _ = g.text(0, y, arrow, st(col));
-    _ = g.text(2, y, rateStr(&a, now), bold);
-    if (mode.len > 0) g.textR(g.r.w, y, mode, label_st);
-    if (rows > 1) g.textR(g.r.w, y + 1, mbps(&b, now), label_st);
-    if (rows > 2) {
+    _ = g.text(2, y, fmt(&lb, "{s} ({s})", .{ rateStr(&a, now), mbps(&b, now) }), plain);
+    if (rows > 1 and y + 1 < g.r.h) {
         var c1: [24]u8 = undefined;
-        _ = g.text(0, y + 2, if (zoomed) "Peak:" else "Top:", label_st);
-        g.textR(g.r.w, y + 2, rateStr(&c1, top), plain);
+        _ = g.text(0, y + 1, arrow, st(col));
+        _ = g.text(2, y + 1, if (zoomed) "Peak:" else "Top:", plain);
+        g.textR(g.r.w, y + 1, rateStr(&c1, top), plain);
     }
-    if (rows > 3) if (total) |t| {
+    if (rows > 2 and y + 2 < g.r.h) if (total) |t| {
         var c2: [24]u8 = undefined;
-        _ = g.text(0, y + 3, "Total:", label_st);
-        g.textR(g.r.w, y + 3, mib(&c2, t), plain);
+        _ = g.text(0, y + 2, arrow, st(col));
+        _ = g.text(2, y + 2, "Total:", plain);
+        g.textR(g.r.w, y + 2, mib(&c2, t), plain);
     };
 }
 
@@ -1575,16 +1807,16 @@ test "btop boxes do not move when values change" {
     defer freeApp(app);
     try app.scr.resize(160, 50);
     var first: [160 * 50]bool = undefined;
-    for (0..12) |frame| {
+    for (0..12) |fr| {
         // values that add or drop lines in classic: n/a fields, pressure, parts
-        for (app.dir.vals, 0..) |*v, i| v.* = if ((i + frame) % 5 == 0) series_missing else @intCast(5 + (i * 13 + frame * 29) % 95);
+        for (app.dir.vals, 0..) |*v, i| v.* = if ((i + fr) % 5 == 0) series_missing else @intCast(5 + (i * 13 + fr * 29) % 95);
         app.scr.clear();
         app.scr.clipped = 0;
         draw(app);
         try testing.expectEqual(@as(usize, 0), app.scr.clipped);
         for (app.scr.back, 0..) |c, i| {
             const corner = c.ch == 0x256D or c.ch == 0x256F;
-            if (frame == 0) first[i] = corner else try testing.expectEqual(first[i], corner);
+            if (fr == 0) first[i] = corner else try testing.expectEqual(first[i], corner);
         }
     }
 }

@@ -205,6 +205,7 @@ test {
     _ = @import("term.zig");
     _ = @import("graph.zig");
     _ = @import("btop.zig");
+    _ = @import("btheme.zig");
     _ = @import("jobs.zig");
     _ = @import("energy.zig");
     _ = @import("plug.zig");

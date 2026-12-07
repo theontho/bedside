@@ -37,6 +37,8 @@ pub const Config = struct {
     style: []const u8 = "classic",
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split"
     mem_graphs: []const u8 = "merged",
+    /// btop view theme: a btop theme name or path ("" = what btop.conf says)
+    btop_theme: []const u8 = "",
     /// TUI: how long a host switched away from keeps its state ([cache] ttl)
     cache_ttl: i64 = 900,
 
@@ -152,7 +154,7 @@ pub fn apply(cfg: *Config, text: []const u8) !void {
             }
         }.f;
         if (section.len == 0 or eql(u8, section, "power")) {
-            if (eql(u8, key, "data_dir") or eql(u8, key, "dir")) cfg.data_dir = try expand(a, val) else if (eql(u8, key, "interval")) cfg.interval = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "fsync_seconds")) cfg.fsync_seconds = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "price_per_kwh")) cfg.price_per_kwh = try num(val) else if (eql(u8, key, "currency")) cfg.currency = try a.dupe(u8, val) else if (eql(u8, key, "baseline_watts")) cfg.baseline_watts = try num(val) else if (eql(u8, key, "psu_efficiency")) cfg.psu_efficiency = try num(val) else if (eql(u8, key, "agent_coord_dir")) cfg.agent_coord_dir = try expand(a, val) else if (eql(u8, key, "cgroup_root")) cfg.cgroup_root = try a.dupe(u8, val) else if (eql(u8, key, "jobs")) cfg.jobs = !eql(u8, val, "false") else if (eql(u8, key, "style")) cfg.style = try a.dupe(u8, val) else if (eql(u8, key, "mem_graphs")) cfg.mem_graphs = try a.dupe(u8, val);
+            if (eql(u8, key, "data_dir") or eql(u8, key, "dir")) cfg.data_dir = try expand(a, val) else if (eql(u8, key, "interval")) cfg.interval = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "fsync_seconds")) cfg.fsync_seconds = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "price_per_kwh")) cfg.price_per_kwh = try num(val) else if (eql(u8, key, "currency")) cfg.currency = try a.dupe(u8, val) else if (eql(u8, key, "baseline_watts")) cfg.baseline_watts = try num(val) else if (eql(u8, key, "psu_efficiency")) cfg.psu_efficiency = try num(val) else if (eql(u8, key, "agent_coord_dir")) cfg.agent_coord_dir = try expand(a, val) else if (eql(u8, key, "cgroup_root")) cfg.cgroup_root = try a.dupe(u8, val) else if (eql(u8, key, "jobs")) cfg.jobs = !eql(u8, val, "false") else if (eql(u8, key, "style")) cfg.style = try a.dupe(u8, val) else if (eql(u8, key, "mem_graphs")) cfg.mem_graphs = try a.dupe(u8, val) else if (eql(u8, key, "btop_theme")) cfg.btop_theme = try expand(a, val);
         } else if (eql(u8, section, "retention")) {
             const d = try duration(val);
             if (eql(u8, key, "raw")) cfg.tiers.raw.retention = d else if (eql(u8, key, "1m")) cfg.tiers.m1.retention = d else if (eql(u8, key, "15m")) cfg.tiers.m15.retention = d else if (eql(u8, key, "jobs")) cfg.jobs_retention = d;

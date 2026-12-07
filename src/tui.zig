@@ -2069,6 +2069,8 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
     if (std.mem.eql(u8, cfg.style, "btop")) app.style = .btop;
     app.mem_split = std.mem.eql(u8, cfg.mem_graphs, "split");
     app.cache_ttl = cfg.cache_ttl;
+    btop.btheme.load(cfg.btop_theme);
+    app.net_sync = btop.btheme.opts.net_sync;
     if (style_override) |st| app.style = if (std.mem.eql(u8, st, "btop")) .btop else .classic;
     defer {
         app.scr.deinit();
