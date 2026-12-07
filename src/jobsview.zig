@@ -177,7 +177,7 @@ pub const View = struct {
     }
 
     fn dur(buf: []u8, s_in: f64) []const u8 {
-        const s: u64 = @intFromFloat(@max(s_in, 0));
+        const s: u64 = sys.clampUsize(s_in, std.math.maxInt(u64));
         if (s < 3600) return std.fmt.bufPrint(buf, "{d}m{d:0>2}s", .{ s / 60, s % 60 }) catch "?";
         if (s < 86400) return std.fmt.bufPrint(buf, "{d}h{d:0>2}m", .{ s / 3600, s % 3600 / 60 }) catch "?";
         return std.fmt.bufPrint(buf, "{d}d{d:0>2}h", .{ s / 86400, s % 86400 / 3600 }) catch "?";
@@ -193,7 +193,8 @@ pub const View = struct {
         var y: usize = 0;
         _ = s.text(0, y, host, Style.bold_, s.w);
         const title = " · jobs";
-        const tx = host.len + s.text(host.len, y, title, Style.dim_, s.w -| host.len);
+        const hw = tui.ulen(host); // columns, not bytes
+        const tx = hw + s.text(hw, y, title, Style.dim_, s.w -| hw);
         if (v.cached_at != 0 and v.have) {
             var ab: [48]u8 = undefined;
             const age = @max(0, sys.now() - v.cached_at);
@@ -252,7 +253,7 @@ pub const View = struct {
             for (0..sw) |i| {
                 const idx = r.spark.len - sw + i;
                 const val = r.spark[idx] orelse continue;
-                const lvl: usize = @intFromFloat(@min(8, @round(val / top * 8)));
+                const lvl: usize = sys.clampUsize(@round(val / top * 8), 8);
                 const sty = if (r.res_cores > 0 and val > r.res_cores * 1.05) Style.fgc(.red) else Style.fgc(.cyan);
                 s.put(x + i, y, ([_]u21{ ' ', 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x2587, 0x2588 })[lvl], sty);
             }
@@ -288,7 +289,7 @@ pub const View = struct {
             _ = s.text(0, y, name(r), Style.plain, name_w);
             var db: [32]u8 = undefined;
             var pb: [16]u8 = undefined;
-            const tm = sys.localTm(@intFromFloat(r.end));
+            const tm = sys.localTm(sys.satI64(r.end));
             const line = std.fmt.bufPrint(&lb, "{d:0>2}:{d:0>2} {s:>7} cores {d:.1}/{d:.1} p95 {d:.1}  pk {s}  {d:.1}Wh{s}", .{
                 @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)),
                 dur(&db, r.wall),         r.cores_avg,
@@ -341,4 +342,25 @@ test "untracked host says so instead of 'no jobs'; unknown host says loading" {
     s.clear();
     v.draw(&s, "gpu-box", true, true);
     try testing.expect(has(&s, "no agent-coord jobs running"));
+    // " · jobs" follows the host name by columns, not bytes
+    s.clear();
+    v.draw(&s, "h\u{00f6}st", true, true);
+    try testing.expectEqual(@as(u21, ' '), s.back[4].ch);
+    try testing.expectEqual(@as(u21, 0xB7), s.back[5].ch);
+}
+
+test "hostile job values (negative spark, huge wall and end) draw without panicking" {
+    const testing = std.testing;
+    var s = term.Screen{ .gpa = testing.allocator };
+    defer s.deinit();
+    try s.resize(140, 20);
+    var v = View.init(testing.allocator);
+    defer v.deinit();
+    v.onJobs(
+        \\{"live":[{"label":"a","wall":1e300,"res_cores":2,"spark":[-1,-1e30,1e30,3],"now":{"cpu":1}}],
+        \\ "done":[{"label":"b","end":1e300,"wall":-1e300},{"label":"c","end":-1e300,"wall":1e999}]}
+    );
+    try testing.expectEqual(@as(usize, 1), v.n_live);
+    s.clear();
+    v.draw(&s, "h", true, true);
 }

@@ -42,8 +42,13 @@ fn specName(spec: []const u8) []const u8 {
 
 fn specScale(spec: []const u8) u32 {
     const i = std.mem.indexOfScalar(u8, spec, '/') orelse return 1;
-    return std.fmt.parseInt(u32, spec[i + 1 ..], 10) catch 1;
+    // "x/0" would write chunks with scale 0
+    return @max(1, std.fmt.parseInt(u32, spec[i + 1 ..], 10) catch 1);
 }
+
+/// Timestamps an archive may hold: 1970 to about 2514. Others cannot be
+/// real, and the hour and bucket loops over them would overflow or not end.
+const max_import_time: i64 = 1 << 34;
 
 /// Parse decompressed .htz text or live .csv text (allocations in `a`).
 pub fn parseTable(a: Allocator, text: []const u8, archive: bool) !Table {
@@ -120,6 +125,9 @@ pub fn parseTable(a: Allocator, text: []const u8, archive: bool) !Table {
             col.* = grown;
         }
     }
+    for (t.segments.items) |sg| if (sg.cols.len > 0) for (sg.cols[0]) |ts| {
+        if (ts < 0 or ts >= max_import_time) return error.Corrupt;
+    };
     return t;
 }
 
@@ -162,7 +170,7 @@ fn convert(v: i64, from_scale: u32, tgt: Target) i64 {
     const scale = if (tgt.scale == 0) from_scale else tgt.scale;
     if (scale == from_scale and tgt.mul == 1) return v;
     const real = @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(@max(from_scale, 1))) * tgt.mul;
-    return @intFromFloat(@round(real * @as(f64, @floatFromInt(scale))));
+    return sys.satI64(@round(real * @as(f64, @floatFromInt(scale))));
 }
 
 const Stats = struct { hours: usize = 0, skipped: usize = 0, raw_chunks: usize = 0, buckets_files: usize = 0, rows: usize = 0 };
@@ -382,6 +390,8 @@ fn importBuckets(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *co
             if (d > 0 and (width == 0 or d < width)) width = d;
         }
         if (width <= 0) width = if (rows > 0 and @mod(times[0], 900) == 0) 900 else 60;
+        // buckets wider than the 15m tier's chunk cannot be merged anywhere
+        if (width > 7 * 86400) continue;
         const start = times[0];
         const span: usize = @intCast(@divFloor(times[rows - 1] - start, width) + 1);
         var n_col: ?[]i64 = null;
@@ -482,4 +492,34 @@ test "metric name mapping and conversion" {
     try testing.expectEqual(@as(i64, 7), convert(7, 1, u));
     try testing.expect((try mapName(a, "psi.cpu")) == null);
     try testing.expectEqualStrings("cpu.nice", (try mapName(a, "nic")).?.name);
+    // regression: 9e18 in a cpu/1 column (scale 10) panicked @intFromFloat
+    const cpu = (try mapName(a, "cpu")).?;
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), convert(9_000_000_000_000_000_000, 1, cpu));
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), convert(-9_000_000_000_000_000_000, 1, cpu));
+    try testing.expectEqual(@as(u32, 1), specScale("cpu/0"));
+}
+
+test "archives with impossible timestamps are corrupt" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.Corrupt, parseTable(a,
+        \\#cols t,cpu/10
+        \\#rows 2
+        \\-9000000000000000000,1
+        \\9000000000000000000,1
+        \\
+    , true));
+    try testing.expectError(error.Corrupt, parseTable(a,
+        \\#cols t,cpu/10
+        \\#rows 2
+        \\,1
+        \\1,1
+        \\
+    , true));
+    try testing.expectError(error.Corrupt, parseTable(a,
+        \\#cols t,cpu/10
+        \\9000000000000000000,5
+        \\
+    , false));
 }
