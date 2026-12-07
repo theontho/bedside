@@ -1,22 +1,1052 @@
-//! macOS sampler (stub; see collect/mod.rs for the API).
-use super::Shared;
+//! macOS sampler (Apple Silicon and Intel), no sudo, no subprocesses.
+//!
+//! - CPU: host_processor_info ticks per core; E/P cluster averages.
+//! - Memory: host_statistics64 (Activity Monitor's "used" = app + wired +
+//!   compressed), vm.swapusage, swap in/out and page-in rates.
+//! - Network: sysctl NET_RT_IFLIST2 64-bit counters; Wi-Fi vs Ethernet from
+//!   SystemConfiguration, Tailscale = utun with a 100.64/10 address.
+//! - Disk: IOBlockStorageDriver "Statistics" (bytes and busy time).
+//! - Power and GPU: IOReport "Energy Model" (CPU/GPU/ANE/DRAM energy) and
+//!   "GPU Stats" residency, as macmon does; whole-machine power from
+//!   AppleSmartBattery PowerTelemetryData (SystemLoad).
+//! - Temperatures: IOHIDEventSystem sensors (no SMC, no sudo), every 10 s.
+//! - Thermal pressure via notify(3); battery percent and AC state.
+use super::darwin::{self as d, Cf, CFTypeRef, io_object_t};
+use super::{Shared, agent_kind};
 use crate::series::{Registry, Sample};
+use crate::sys::{mono_ns, thread_cpu_ns};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::io;
+
+const MAX_CORES: usize = 64;
+const MAX_NETS: usize = 8;
+const MAX_DISKS: usize = 4;
+const MAX_TEMPS: usize = 16;
+const SEC: u64 = 1_000_000_000;
+const IOR_EVERY_NS: u64 = 3_900_000_000;
+const PROF_NAMES: [&str; 10] = ["scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs"];
+
+/// Significant-digit rounding for rates (vitals `parse.sig`).
+fn sig(v: f64, digits: u8) -> f64 {
+    if v.is_nan() || v <= 0.0 {
+        return 0.0;
+    }
+    let mag = v.log10().floor() + 1.0;
+    let p = 10f64.powf(mag - digits as f64);
+    if p <= 1.0 { v.round() } else { (v / p).round() * p }
+}
+
+struct Net {
+    name: String,
+    kind: &'static str,
+    index: u32,
+    rx: u32,
+    tx: u32,
+    prev: Option<(u64, u64)>,
+    seen: bool,
+}
+
+struct Disk {
+    obj: io_object_t,
+    r: u32,
+    w: u32,
+    u: u32,
+    prev: Option<[u64; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempKind {
+    Cpu = 0,
+    Gpu = 1,
+    Ssd = 2,
+    Batt = 3,
+}
+
+struct Keys {
+    stats: Cf,
+    bytes_r: Cf,
+    bytes_w: Cf,
+    time_r: Cf,
+    time_w: Cf,
+    bsd: Cf,
+    telemetry: Cf,
+    sys_load: Cf,
+    cur_cap: Cf,
+    max_cap: Cf,
+    ext: Cf,
+    channels: Cf,
+    product: Cf,
+    protocol: Cf,
+    interconnect: Cf,
+}
+
+struct Ids {
+    cpu: u32,
+    usr: u32,
+    sys: u32,
+    nice: u32,
+    cpu_e: u32,
+    cpu_p: u32,
+    load1: u32,
+    mtotal: u32,
+    mavail: u32,
+    mused: u32,
+    mcache: u32,
+    swtotal: u32,
+    swused: u32,
+    swin: u32,
+    swout: u32,
+    majflt: u32,
+    procs: u32,
+    ag: [u32; 3],
+    /// p.cpu p.gpu p.ane p.dram m0.u, in power_last order
+    power: [u32; 5],
+    p_sys: u32,
+    t: [u32; 4],
+    batt: u32,
+    ac: u32,
+    thermal: u32,
+}
+
+struct Ior {
+    r: d::IOReport,
+    /// IOReportSubscriptionRef; kept for the process lifetime (never released, as in vitals).
+    sub: *const c_void,
+    chans: Cf,
+    prev: Option<Cf>,
+    prev_ns: u64,
+}
+
+struct Temps {
+    h: d::Hid,
+    _client: Cf,
+    /// Owns the service clients that `list` borrows.
+    _services: Cf,
+    list: Vec<(CFTypeRef, TempKind)>,
+}
 
 pub struct Mac {
     pub shared: Shared,
+    host: d::mach_port_t,
+    page: u64,
+    ncores: usize,
+    n_e: usize,
+    cpu_name: String,
+    prev: Vec<[u32; 4]>,
+    prev_vm: Option<d::VmStats64>,
+    prev_ns: u64,
+    mem_total: u64,
+    nets: Vec<Net>,
+    disks: Vec<Disk>,
+    rtbuf: Vec<u8>,
+    last_scan: u64,
+    last_slow: u64,
+    last_procs: u64,
+    ior: Option<Ior>,
+    power_last: [Option<f64>; 5],
+    temps: Option<Temps>,
+    temp_last: [Option<f64>; 4],
+    batt: io_object_t,
+    thermal_token: Option<c_int>,
+    k: Keys,
+    id: Ids,
+    core_ids: Vec<u32>,
+    profiling: bool,
+    prof_ns: [u64; 10],
+}
+
+// SAFETY: the raw pointers are CF/IOReport/IOHID objects owned by this value and
+// only used through `&mut self`; moving them to another thread is fine (CF
+// reference counting is thread-safe), and Mac is not Sync.
+unsafe impl Send for Mac {}
+
+impl Drop for Mac {
+    fn drop(&mut self) {
+        for dk in &self.disks {
+            d::IOObjectRelease(dk.obj);
+        }
+        if self.batt != 0 {
+            d::IOObjectRelease(self.batt);
+        }
+    }
 }
 
 impl Mac {
-    pub fn new(_reg: &mut Registry) -> io::Result<Mac> {
-        Ok(Mac { shared: Shared::default() })
+    pub fn new(reg: &mut Registry) -> io::Result<Mac> {
+        let page = d::sysctl_int::<u64>("hw.pagesize").unwrap_or(16384);
+        let mem_total = d::sysctl_int::<u64>("hw.memsize").unwrap_or(0);
+        let ncores = (d::sysctl_int::<u32>("hw.ncpu").unwrap_or(1) as usize).min(MAX_CORES);
+        // On Apple Silicon the efficiency cores come first.
+        let n_e = if d::sysctl_int::<u32>("hw.nperflevels").unwrap_or(1) > 1 {
+            d::sysctl_int::<u32>("hw.perflevel1.logicalcpu").unwrap_or(0) as usize
+        } else {
+            0
+        };
+        let cpu_name = d::sysctl_str("machdep.cpu.brand_string").unwrap_or_else(|| "Mac".into());
+        let id = Ids {
+            cpu: reg.add("cpu", 10),
+            usr: reg.add("cpu.usr", 1),
+            sys: reg.add("cpu.sys", 1),
+            nice: reg.add("cpu.nice", 1),
+            cpu_e: reg.add("cpu.e", 1),
+            cpu_p: reg.add("cpu.p", 1),
+            load1: reg.add("load1", 100),
+            mtotal: reg.add("mem.total", 1),
+            mavail: reg.add("mem.avail", 1),
+            mused: reg.add("mem.used", 1),
+            mcache: reg.add("mem.cache", 1),
+            swtotal: reg.add("swap.total", 1),
+            swused: reg.add("swap.used", 1),
+            swin: reg.add("swap.in", 1),
+            swout: reg.add("swap.out", 1),
+            majflt: reg.add("majflt", 1),
+            procs: reg.add("procs", 1),
+            ag: [reg.add("ag.claude", 1), reg.add("ag.codex", 1), reg.add("ag.node", 1)],
+            power: [reg.add("p.cpu", 10), reg.add("p.gpu", 10), reg.add("p.ane", 10), reg.add("p.dram", 10), 0],
+            p_sys: reg.add("p.sys", 10),
+            t: [0; 4],
+            batt: 0,
+            ac: 0,
+            thermal: 0,
+        };
+        let mut id = id;
+        id.power[4] = reg.add("m0.u", 1);
+        id.t = [reg.add("t.cpu", 1), reg.add("m0.t", 1), reg.add("t.ssd", 1), reg.add("t.batt", 1)];
+        id.batt = reg.add("batt", 1);
+        id.ac = reg.add("ac", 1);
+        id.thermal = reg.add("thermal", 1);
+        let core_ids = (0..ncores).map(|i| reg.add(&format!("c.{i}"), 1)).collect();
+        let k = Keys {
+            stats: d::cfstr("Statistics"),
+            bytes_r: d::cfstr("Bytes (Read)"),
+            bytes_w: d::cfstr("Bytes (Write)"),
+            time_r: d::cfstr("Total Time (Read)"),
+            time_w: d::cfstr("Total Time (Write)"),
+            bsd: d::cfstr("BSD Name"),
+            telemetry: d::cfstr("PowerTelemetryData"),
+            sys_load: d::cfstr("SystemLoad"),
+            cur_cap: d::cfstr("CurrentCapacity"),
+            max_cap: d::cfstr("MaxCapacity"),
+            ext: d::cfstr("ExternalConnected"),
+            channels: d::cfstr("IOReportChannels"),
+            product: d::cfstr("Product"),
+            protocol: d::cfstr("Protocol Characteristics"),
+            interconnect: d::cfstr("Physical Interconnect"),
+        };
+        let mut m = Mac {
+            shared: Shared::default(),
+            host: d::mach_host_self(),
+            page,
+            ncores,
+            n_e,
+            cpu_name,
+            prev: Vec::new(),
+            prev_vm: None,
+            prev_ns: 0,
+            mem_total,
+            nets: Vec::new(),
+            disks: Vec::new(),
+            rtbuf: vec![0; 64 * 1024],
+            last_scan: mono_ns(),
+            last_slow: 0,
+            last_procs: 0,
+            ior: None,
+            power_last: [None; 5],
+            temps: None,
+            temp_last: [None; 4],
+            batt: 0,
+            thermal_token: None,
+            k,
+            id,
+            core_ids,
+            profiling: false,
+            prof_ns: [0; 10],
+        };
+        m.ior = m.init_ioreport();
+        m.temps = m.init_temps();
+        // SAFETY: literal class name; the matching dictionary is consumed by the call.
+        m.batt = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AppleSmartBattery".as_ptr())) };
+        let mut tok: c_int = 0;
+        // SAFETY: literal notification name; tok is a valid out-pointer.
+        if unsafe { d::notify_register_check(c"com.apple.system.thermalpressurelevel".as_ptr(), &mut tok) } == 0 {
+            m.thermal_token = Some(tok);
+        }
+        m.scan(reg);
+        Ok(m)
     }
-    pub fn sample(&mut self, _reg: &mut Registry, _s: &mut Sample) {}
+
+    // ------------------------------------------------------------ setup
+
+    fn init_ioreport(&self) -> Option<Ior> {
+        let r = d::IOReport::load()?;
+        let groups: [(&str, Option<&str>); 2] = [("Energy Model", None), ("GPU Stats", Some("GPU Performance States"))];
+        let mut all: Option<Cf> = None;
+        for (g, sub) in groups {
+            let (g, sub) = (d::cfstr(g), sub.map(d::cfstr));
+            let subp = sub.as_ref().map_or(std::ptr::null(), Cf::ptr);
+            // SAFETY: CFString arguments; the result is +1 (Copy rule).
+            let Some(ch) = Cf::new(unsafe { (r.copy_channels_in_group)(g.ptr(), subp, 0, 0, 0) }) else { continue };
+            match &all {
+                // SAFETY: ch is a CFDictionary; the copy is +1.
+                None => all = Cf::new(unsafe { d::CFDictionaryCreateMutableCopy(std::ptr::null(), d::CFDictionaryGetCount(ch.ptr()), ch.ptr()) }),
+                // SAFETY: both are IOReport channel dictionaries; `a` is mutable.
+                Some(a) => unsafe { (r.merge_channels)(a.ptr(), ch.ptr(), std::ptr::null()) },
+            }
+        }
+        let all = all?;
+        // Subscribe only to the channels we read: sampling cost scales with
+        // the channel count (~180 on an M1 Pro, mostly per-state "DTL" ones).
+        // SAFETY: all is a CFDictionary; the copy is +1.
+        let ch = Cf::new(unsafe { d::CFDictionaryCreateMutableCopy(std::ptr::null(), 0, all.ptr()) })?;
+        let arr = d::dict_get(all.ptr(), &self.k.channels);
+        if !arr.is_null() {
+            // SAFETY: kCFTypeArrayCallBacks is the CF-provided callbacks struct; result is +1.
+            let keep = Cf::new(unsafe { d::CFArrayCreateMutable(std::ptr::null(), 0, &d::kCFTypeArrayCallBacks) })?;
+            for it in d::array_items(arr) {
+                // SAFETY: it is an IOReport channel dictionary; Get rule (borrowed).
+                let name = d::to_string(unsafe { (r.channel_get_channel_name)(it) });
+                if want_channel(&name) {
+                    // SAFETY: keep is a mutable CFArray retaining its values.
+                    unsafe { d::CFArrayAppendValue(keep.ptr(), it) };
+                }
+            }
+            // SAFETY: ch is a mutable CFDictionary with CFType callbacks.
+            unsafe { d::CFDictionarySetValue(ch.ptr(), self.k.channels.ptr(), keep.ptr()) };
+        }
+        let mut subbed: CFTypeRef = std::ptr::null();
+        // SAFETY: ch is a channel dictionary; subbed is a valid out-pointer.
+        let sub = unsafe { (r.create_subscription)(std::ptr::null(), ch.ptr(), &mut subbed, 0, std::ptr::null()) };
+        // `subbed` is leaked as in vitals (a one-off at startup).
+        if sub.is_null() {
+            return None;
+        }
+        Some(Ior { r, sub, chans: ch, prev: None, prev_ns: 0 })
+    }
+
+    fn init_temps(&self) -> Option<Temps> {
+        let h = d::Hid::load()?;
+        // SAFETY: default allocator; result is +1.
+        let client = Cf::new(unsafe { (h.client_create)(std::ptr::null()) })?;
+        // SAFETY: CF-provided callback structs; result is +1.
+        let matching = Cf::new(unsafe {
+            d::CFDictionaryCreateMutable(std::ptr::null(), 0, &d::kCFTypeDictionaryKeyCallBacks, &d::kCFTypeDictionaryValueCallBacks)
+        })?;
+        for (key, v) in [("PrimaryUsagePage", 0xff00i32), ("PrimaryUsage", 5)] {
+            // SAFETY: v is a valid i32 for kCFNumberSInt32Type; result is +1.
+            let n = Cf::new(unsafe { d::CFNumberCreate(std::ptr::null(), d::kCFNumberSInt32Type, &v as *const i32 as *const c_void) })?;
+            let key = d::cfstr(key);
+            // SAFETY: matching is a mutable CFDictionary that retains key and value.
+            unsafe { d::CFDictionarySetValue(matching.ptr(), key.ptr(), n.ptr()) };
+        }
+        // SAFETY: client and matching are live CF objects.
+        unsafe { (h.set_matching)(client.ptr(), matching.ptr()) };
+        // SAFETY: client is live; result is +1.
+        let services = Cf::new(unsafe { (h.copy_services)(client.ptr()) })?;
+        // Keep a handful of sensors per kind: reading each one is an IPC.
+        let mut per = [0usize; 4];
+        let mut list = Vec::new();
+        for s in d::array_items(services.ptr()) {
+            // SAFETY: s is an IOHIDServiceClient; result is +1.
+            let Some(p) = Cf::new(unsafe { (h.service_copy_property)(s, self.k.product.ptr()) }) else { continue };
+            let Some(kind) = classify_temp(&d::to_string(p.ptr())) else { continue };
+            let cap = match kind {
+                TempKind::Cpu => 6,
+                TempKind::Gpu => 4,
+                _ => 1,
+            };
+            if per[kind as usize] >= cap || list.len() == MAX_TEMPS {
+                continue;
+            }
+            per[kind as usize] += 1;
+            list.push((s, kind));
+        }
+        Some(Temps { h, _client: client, _services: services, list })
+    }
+
+    /// Discover interfaces and disks (startup and every 60 s).
+    fn scan(&mut self, reg: &mut Registry) {
+        self.scan_nets(reg);
+        if self.disks.is_empty() {
+            self.scan_disks(reg);
+        }
+    }
+
+    fn scan_nets(&mut self, reg: &mut Registry) {
+        // interface kinds from SystemConfiguration: "IEEE80211" or "Ethernet"
+        let mut wifi = Vec::new();
+        let mut ether = Vec::new();
+        if let Some(sc) = d::Sc::load()
+            // SAFETY: no arguments; result is +1.
+            && let Some(all) = Cf::new(unsafe { (sc.copy_all)() })
+        {
+            for ifc in d::array_items(all.ptr()) {
+                // SAFETY: ifc is an SCNetworkInterface; both getters follow the Get rule.
+                let (bsd, ty) = unsafe { (d::to_string((sc.get_bsd_name)(ifc)), d::to_string((sc.get_type)(ifc))) };
+                if bsd.is_empty() {
+                    continue;
+                }
+                if ty == "IEEE80211" && wifi.len() < 8 {
+                    wifi.push(bsd);
+                } else if ty == "Ethernet" && ether.len() < 8 {
+                    ether.push(bsd);
+                }
+            }
+        }
+        let ts_name = tailscale_if();
+        for n in &mut self.nets {
+            n.seen = false;
+        }
+        for e in rt_entries(&mut self.rtbuf) {
+            let Some(name) = index_name(e.index) else { continue };
+            let kind = if ts_name.as_deref() == Some(name.as_str()) {
+                "tailscale"
+            } else if wifi.contains(&name) {
+                "wifi"
+            } else if ether.contains(&name) {
+                "ether"
+            } else {
+                continue;
+            };
+            // only interfaces that are up and have carried traffic
+            if e.flags & 1 == 0 || (e.ibytes == 0 && e.obytes == 0) {
+                continue;
+            }
+            if let Some(n) = self.nets.iter_mut().find(|n| n.name == name) {
+                n.seen = true;
+                n.index = e.index;
+                continue;
+            }
+            if self.nets.len() == MAX_NETS {
+                continue;
+            }
+            let rx = reg.add(&format!("n.{name}.rx"), 1);
+            let tx = reg.add(&format!("n.{name}.tx"), 1);
+            self.nets.push(Net { name, kind, index: e.index, rx, tx, prev: None, seen: true });
+        }
+    }
+
+    fn scan_disks(&mut self, reg: &mut Registry) {
+        let mut iter: io_object_t = 0;
+        // SAFETY: literal class name; matching dict consumed; iter is a valid out-pointer.
+        if unsafe { d::IOServiceGetMatchingServices(0, d::IOServiceMatching(c"IOBlockStorageDriver".as_ptr()), &mut iter) } != 0 {
+            return;
+        }
+        loop {
+            let obj = d::IOIteratorNext(iter);
+            if obj == 0 {
+                break;
+            }
+            let mut child: io_object_t = 0;
+            let mut nm = String::new();
+            // SAFETY: obj is a live registry entry; child is a valid out-pointer.
+            if unsafe { d::IORegistryEntryGetChildEntry(obj, c"IOService".as_ptr(), &mut child) } == 0 {
+                if let Some(p) = d::io_property(child, &self.k.bsd) {
+                    nm = d::to_string(p.ptr());
+                }
+                d::IOObjectRelease(child);
+            }
+            // physical disks only: skip disk images ("Virtual Interface") and idle readers
+            if nm.is_empty() || self.disks.len() == MAX_DISKS || self.is_virtual(obj) || !self.disk_has_io(obj) {
+                d::IOObjectRelease(obj);
+                continue;
+            }
+            let r = reg.add(&format!("d.{nm}.r"), 1);
+            let w = reg.add(&format!("d.{nm}.w"), 1);
+            let u = reg.add(&format!("d.{nm}.u"), 1);
+            self.disks.push(Disk { obj, r, w, u, prev: None });
+        }
+        d::IOObjectRelease(iter);
+    }
+
+    fn is_virtual(&self, obj: io_object_t) -> bool {
+        // SAFETY: obj is live; plane literal; key is a CFString; result is +1.
+        // Options 3 = kIORegistryIterateRecursively | kIORegistryIterateParents.
+        let pc = unsafe { d::IORegistryEntrySearchCFProperty(obj, c"IOService".as_ptr(), self.k.protocol.ptr(), std::ptr::null(), 3) };
+        let Some(pc) = Cf::new(pc) else { return false };
+        d::to_string(d::dict_get(pc.ptr(), &self.k.interconnect)) == "Virtual Interface"
+    }
+
+    fn disk_has_io(&self, obj: io_object_t) -> bool {
+        self.disk_stats(obj).is_some_and(|st| st[0] + st[1] > 0)
+    }
+
+    fn disk_stats(&self, obj: io_object_t) -> Option<[u64; 3]> {
+        let p = d::io_property(obj, &self.k.stats)?;
+        if d::type_of(p.ptr()) != d::CFDictionaryGetTypeID() {
+            return None;
+        }
+        let get = |k: &Cf| d::dict_i64(p.ptr(), k).unwrap_or(0).max(0) as u64;
+        Some([get(&self.k.bytes_r), get(&self.k.bytes_w), get(&self.k.time_r) + get(&self.k.time_w)])
+    }
+
+    // ------------------------------------------------------------ sampling
+
+    fn mark(&mut self, slot: usize, t: &mut u64) {
+        if self.profiling {
+            let n = thread_cpu_ns();
+            self.prof_ns[slot] += n - *t;
+            *t = n;
+        }
+    }
+
+    pub fn sample(&mut self, reg: &mut Registry, s: &mut Sample) {
+        let now_ns = mono_ns();
+        let dt = if self.prev_ns > 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
+        self.prev_ns = now_ns;
+        self.shared = Shared { dt_s: dt, ..Shared::default() };
+        let mut pt = if self.profiling { thread_cpu_ns() } else { 0 };
+        if now_ns - self.last_scan > 60 * SEC {
+            self.last_scan = now_ns;
+            self.scan(reg);
+        }
+        self.mark(0, &mut pt);
+        self.sample_cpu(s);
+        let mut la = [0f64; 3];
+        // SAFETY: la holds 3 doubles; we ask for 1.
+        if unsafe { libc::getloadavg(la.as_mut_ptr(), 1) } == 1 {
+            s.set_f(self.id.load1, 100, la[0]);
+        }
+        self.mark(1, &mut pt);
+        self.sample_mem(s, dt);
+        self.mark(2, &mut pt);
+        self.sample_net(s, dt);
+        self.mark(3, &mut pt);
+        self.sample_disk(s, dt);
+        self.mark(4, &mut pt);
+        // IOReport sampling costs ~4.5 ms of CPU (mostly inside the Energy
+        // Model driver), so it runs every 4 s; counters are cumulative, so
+        // energy stays exact and the held power is the 4 s average.
+        if let Some(ior) = &self.ior
+            && (ior.prev_ns == 0 || now_ns - ior.prev_ns >= IOR_EVERY_NS)
+        {
+            self.sample_power(now_ns);
+        }
+        for (i, v) in self.power_last.iter().enumerate() {
+            if let Some(w) = v {
+                s.set_f(self.id.power[i], if i == 4 { 1 } else { 10 }, *w);
+            }
+        }
+        self.shared.pkg_w = self.power_last[0];
+        self.shared.gpu_w[0] = self.power_last[1];
+        self.mark(5, &mut pt);
+        self.sample_battery(s);
+        self.mark(6, &mut pt);
+        if self.last_slow == 0 || now_ns - self.last_slow >= 10 * SEC {
+            self.last_slow = now_ns;
+            self.read_temps();
+        }
+        for (i, t) in self.temp_last.iter().enumerate() {
+            if let Some(v) = t {
+                s.set(self.id.t[i], v.round() as i64);
+            }
+        }
+        self.mark(7, &mut pt);
+        if let Some(tok) = self.thermal_token {
+            let mut st = 0u64;
+            // SAFETY: tok came from notify_register_check; st is a valid out-pointer.
+            if unsafe { d::notify_get_state(tok, &mut st) } == 0 {
+                s.set(self.id.thermal, st.min(100) as i64);
+            }
+        }
+        self.mark(8, &mut pt);
+        if self.last_procs == 0 || now_ns - self.last_procs >= 30 * SEC {
+            self.last_procs = now_ns;
+            self.scan_procs(s);
+        }
+        self.mark(9, &mut pt);
+    }
+
+    fn sample_cpu(&mut self, s: &mut Sample) {
+        let mut ncpu: d::natural_t = 0;
+        let mut info: *mut c_int = std::ptr::null_mut();
+        let mut cnt: c_uint = 0;
+        // SAFETY: all three are valid out-pointers.
+        if unsafe { d::host_processor_info(self.host, d::PROCESSOR_CPU_LOAD_INFO, &mut ncpu, &mut info, &mut cnt) } != 0 || info.is_null() {
+            return;
+        }
+        let n = (ncpu as usize).min(self.ncores);
+        // SAFETY: the kernel returned `cnt` ints (4 per CPU, n <= ncpu) at `info`.
+        let ticks = unsafe { std::slice::from_raw_parts(info as *const u32, cnt as usize) };
+        let cur: Vec<[u32; 4]> = (0..n.min(ticks.len() / 4)).map(|i| [ticks[i * 4], ticks[i * 4 + 1], ticks[i * 4 + 2], ticks[i * 4 + 3]]).collect();
+        // SAFETY: the array was vm_allocate'd for us; `ticks` is not used after this.
+        unsafe { d::vm_deallocate(d::mach_task_self(), info as usize, cnt as usize * size_of::<c_int>()) };
+        if self.prev.len() == cur.len() {
+            let mut tot = [0u64; 4]; // user, system, idle, nice
+            let mut grp = [[0f64; 2]; 2]; // [e/p][busy, total]
+            for (i, (c, p)) in cur.iter().zip(&self.prev).enumerate() {
+                // u32 counters wrap
+                let dl: [u64; 4] = std::array::from_fn(|k| c[k].wrapping_sub(p[k]) as u64);
+                let all: u64 = dl.iter().sum();
+                for k in 0..4 {
+                    tot[k] += dl[k];
+                }
+                if all == 0 {
+                    continue;
+                }
+                let busy = all - dl[2];
+                s.set_f(self.core_ids[i], 1, 100.0 * busy as f64 / all as f64);
+                let g = if i < self.n_e { 0 } else { 1 };
+                grp[g][0] += busy as f64;
+                grp[g][1] += all as f64;
+            }
+            let all: u64 = tot.iter().sum();
+            if all > 0 {
+                let f = 100.0 / all as f64;
+                s.set_f(self.id.cpu, 10, (all - tot[2]) as f64 * f);
+                s.set_f(self.id.usr, 1, tot[0] as f64 * f);
+                s.set_f(self.id.sys, 1, tot[1] as f64 * f);
+                s.set_f(self.id.nice, 1, tot[3] as f64 * f);
+                // ticks are 1/100 s
+                self.shared.busy_us = (all - tot[2]) as f64 * 10000.0;
+            }
+            if self.n_e > 0 && grp[0][1] > 0.0 {
+                s.set_f(self.id.cpu_e, 1, 100.0 * grp[0][0] / grp[0][1]);
+            }
+            if self.n_e > 0 && grp[1][1] > 0.0 {
+                s.set_f(self.id.cpu_p, 1, 100.0 * grp[1][0] / grp[1][1]);
+            }
+        }
+        self.prev = cur;
+    }
+
+    fn sample_mem(&mut self, s: &mut Sample, dt: f64) {
+        let mut vm = d::VmStats64::default();
+        let mut cnt = (size_of::<d::VmStats64>() / size_of::<c_int>()) as c_uint;
+        // SAFETY: vm is a host_vm_info64 buffer of `cnt` integers.
+        if unsafe { d::host_statistics64(self.host, d::HOST_VM_INFO64, &mut vm as *mut _ as *mut c_void, &mut cnt) } == 0 {
+            let pg = self.page;
+            let app = (vm.internal_page_count as u64).saturating_sub(vm.purgeable_count as u64) * pg;
+            let wired = vm.wire_count as u64 * pg;
+            let compressed = vm.compressor_page_count as u64 * pg;
+            let used = app + wired + compressed;
+            let cache = (vm.external_page_count as u64 + vm.purgeable_count as u64) * pg;
+            s.set(self.id.mtotal, (self.mem_total >> 20) as i64);
+            s.set(self.id.mused, (used >> 20) as i64);
+            s.set(self.id.mavail, (self.mem_total.saturating_sub(used) >> 20) as i64);
+            s.set(self.id.mcache, (cache >> 20) as i64);
+            if let Some(p) = self.prev_vm
+                && dt > 0.0
+            {
+                let rate = |a: u64, b: u64| sig(a.saturating_sub(b) as f64 / dt, 2);
+                s.set_f(self.id.swin, 1, rate(vm.swapins, p.swapins));
+                s.set_f(self.id.swout, 1, rate(vm.swapouts, p.swapouts));
+                s.set_f(self.id.majflt, 1, rate(vm.pageins, p.pageins));
+            }
+            self.prev_vm = Some(vm);
+        }
+        if let Some(xs) = d::sysctl_int::<d::XswUsage>("vm.swapusage") {
+            s.set(self.id.swtotal, (xs.total >> 20) as i64);
+            s.set(self.id.swused, (xs.used >> 20) as i64);
+        }
+    }
+
+    fn sample_net(&mut self, s: &mut Sample, dt: f64) {
+        if self.nets.is_empty() {
+            return;
+        }
+        for e in rt_entries(&mut self.rtbuf) {
+            for n in self.nets.iter_mut().filter(|n| n.index == e.index && n.seen) {
+                if let Some((pi, po)) = n.prev
+                    && dt > 0.0
+                    && e.ibytes >= pi
+                    && e.obytes >= po
+                {
+                    s.set_f(n.rx, 1, sig((e.ibytes - pi) as f64 / 1024.0 / dt, 2));
+                    s.set_f(n.tx, 1, sig((e.obytes - po) as f64 / 1024.0 / dt, 2));
+                }
+                n.prev = Some((e.ibytes, e.obytes));
+            }
+        }
+    }
+
+    fn sample_disk(&mut self, s: &mut Sample, dt: f64) {
+        for i in 0..self.disks.len() {
+            let Some(cur) = self.disk_stats(self.disks[i].obj) else { continue };
+            let dk = &mut self.disks[i];
+            if let Some(p) = dk.prev
+                && dt > 0.0
+            {
+                s.set_f(dk.r, 1, sig(cur[0].saturating_sub(p[0]) as f64 / 1024.0 / dt, 2));
+                s.set_f(dk.w, 1, sig(cur[1].saturating_sub(p[1]) as f64 / 1024.0 / dt, 2));
+                s.set_f(dk.u, 1, (cur[2].saturating_sub(p[2]) as f64 / 1e7 / dt).min(100.0));
+            }
+            dk.prev = Some(cur);
+        }
+    }
+
+    fn sample_power(&mut self, now_ns: u64) {
+        let Some(ior) = &mut self.ior else { return };
+        let r = ior.r;
+        // SAFETY: sub and chans came from a successful IOReportCreateSubscription; result is +1.
+        let Some(cur) = Cf::new(unsafe { (r.create_samples)(ior.sub, ior.chans.ptr(), std::ptr::null()) }) else { return };
+        let prev_ns = ior.prev_ns;
+        ior.prev_ns = now_ns;
+        let Some(prev) = ior.prev.replace(cur) else { return };
+        let dt = (now_ns - prev_ns) as f64 / 1e9;
+        if dt <= 0.0 {
+            return;
+        }
+        let cur = ior.prev.as_ref().map_or(std::ptr::null(), Cf::ptr);
+        // SAFETY: two sample dictionaries from the same subscription; result is +1.
+        let Some(delta) = Cf::new(unsafe { (r.create_samples_delta)(prev.ptr(), cur, std::ptr::null()) }) else { return };
+        let arr = d::dict_get(delta.ptr(), &self.k.channels);
+        let (mut cpu_j, mut gpu_j, mut ane_j, mut dram_j, mut gpu0_j) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut gpu_busy, mut gpu_all) = (0.0, 0.0);
+        let mut have_gpu_energy = false;
+        for it in d::array_items(arr) {
+            // SAFETY: it is a channel dictionary from the delta sample; Get rule.
+            let (grp, name) = unsafe { (d::to_string((r.channel_get_group)(it)), d::to_string((r.channel_get_channel_name)(it))) };
+            if grp == "Energy Model" {
+                // skip the per-state "DTL" breakdowns quickly
+                if name.contains("DTL") {
+                    continue;
+                }
+                // SAFETY: it is a simple (integer) Energy Model channel.
+                let (unit, v) = unsafe { (d::to_string((r.channel_get_unit_label)(it)), (r.simple_get_integer_value)(it, 0)) };
+                let j = energy_j(v as f64, &unit);
+                if name == "CPU Energy" {
+                    cpu_j += j;
+                } else if name == "GPU Energy" {
+                    gpu_j += j;
+                    have_gpu_energy = true;
+                } else if name.starts_with("GPU") && !name.starts_with("GPU SRAM") {
+                    gpu0_j += j;
+                } else if name.starts_with("ANE") {
+                    ane_j += j;
+                } else if name.starts_with("DRAM") {
+                    dram_j += j;
+                }
+            } else if grp == "GPU Stats" && name == "GPUPH" {
+                // SAFETY: GPUPH is a state channel; indices stay below its count.
+                unsafe {
+                    for k in 0..(r.state_get_count)(it) {
+                        let res = (r.state_get_residency)(it, k) as f64;
+                        let st = d::to_string((r.state_get_name_for_index)(it, k));
+                        gpu_all += res;
+                        if st != "OFF" && st != "IDLE" && st != "DOWN" {
+                            gpu_busy += res;
+                        }
+                    }
+                }
+            }
+        }
+        if !have_gpu_energy {
+            gpu_j = gpu0_j;
+        }
+        let util = (gpu_all > 0.0).then(|| 100.0 * gpu_busy / gpu_all);
+        self.power_last = [Some(cpu_j / dt), Some(gpu_j / dt), Some(ane_j / dt), Some(dram_j / dt), util];
+    }
+
+    fn sample_battery(&self, s: &mut Sample) {
+        if self.batt == 0 {
+            return;
+        }
+        if let Some(t) = d::io_property(self.batt, &self.k.telemetry)
+            && let Some(mw) = d::dict_i64(t.ptr(), &self.k.sys_load)
+            && mw > 0
+        {
+            s.set_f(self.id.p_sys, 10, mw as f64 / 1000.0);
+        }
+        let prop = |k: &Cf| d::io_property(self.batt, k).and_then(|p| d::to_i64(p.ptr()));
+        if let (Some(cur), Some(max)) = (prop(&self.k.cur_cap), prop(&self.k.max_cap))
+            && max > 0
+        {
+            s.set_f(self.id.batt, 1, 100.0 * cur as f64 / max as f64);
+        }
+        if let Some(e) = prop(&self.k.ext) {
+            s.set(self.id.ac, e);
+        }
+    }
+
+    fn read_temps(&mut self) {
+        let Some(t) = &self.temps else { return };
+        let mut sum = [0f64; 4];
+        let mut max = [-1000f64; 4];
+        let mut cnt = [0u32; 4];
+        for &(svc, kind) in &t.list {
+            // SAFETY: svc is a service client kept alive by t._services; result is +1.
+            let Some(ev) = Cf::new(unsafe { (t.h.service_copy_event)(svc, 15, 0, 0) }) else { continue };
+            // SAFETY: ev is a temperature event (type 15); field 15 << 16 is its level.
+            let v = unsafe { (t.h.event_get_float_value)(ev.ptr(), 15 << 16) };
+            if v <= 0.0 || v > 150.0 {
+                continue;
+            }
+            let k = kind as usize;
+            sum[k] += v;
+            cnt[k] += 1;
+            max[k] = max[k].max(v);
+        }
+        for k in 0..4 {
+            // CPU: hottest die sensor (matches what throttling reacts to); others: average
+            self.temp_last[k] = match cnt[k] {
+                0 => None,
+                _ if k == 0 => Some(max[k]),
+                c => Some(sum[k] / c as f64),
+            };
+        }
+    }
+
+    fn scan_procs(&self, s: &mut Sample) {
+        let mut pids = vec![0 as c_int; 8192];
+        // SAFETY: pids is writable for the byte size passed.
+        let n = unsafe { d::proc_listallpids(pids.as_mut_ptr() as *mut c_void, (pids.len() * size_of::<c_int>()) as c_int) };
+        if n <= 0 {
+            return;
+        }
+        let mut ag = [0i64; 3];
+        for &pid in &pids[..(n as usize).min(pids.len())] {
+            let mut nb = [0u8; 64];
+            // SAFETY: nb is writable for its length.
+            let k = unsafe { d::proc_name(pid, nb.as_mut_ptr() as *mut c_void, nb.len() as u32) };
+            if k <= 0 {
+                continue;
+            }
+            if let Some(a) = agent_kind(&String::from_utf8_lossy(&nb[..k as usize])) {
+                ag[a] += 1;
+            }
+        }
+        s.set(self.id.procs, n as i64);
+        for (&id, &c) in self.id.ag.iter().zip(&ag) {
+            s.set(id, c);
+        }
+    }
+
+    /// Host description for clients (key=value lines; see docs/PROTOCOL.md).
     pub fn info(&self, out: &mut String) {
+        use std::fmt::Write as _;
         out.push_str("os=macos\n");
+        let _ = write!(out, "cpu={}\ncores={}\n", self.cpu_name, self.ncores);
+        if self.n_e > 0 {
+            let _ = writeln!(out, "cores.e={}", self.n_e);
+        }
+        if self.ior.is_some() {
+            let _ = writeln!(out, "gpu.m0={} GPU", self.cpu_name);
+        }
+        for n in &self.nets {
+            let _ = writeln!(out, "if.{}={}", n.name, n.kind);
+        }
+        if self.ior.is_none() {
+            out.push_str("note.power=IOReport unavailable\n");
+        }
     }
-    pub fn set_profile(&mut self, _on: bool) {}
+
+    pub fn set_profile(&mut self, on: bool) {
+        self.profiling = on;
+        self.prof_ns = [0; 10];
+    }
+
     pub fn profile(&self) -> Vec<(&'static str, u64)> {
-        Vec::new()
+        PROF_NAMES.iter().copied().zip(self.prof_ns).collect()
+    }
+}
+
+fn want_channel(name: &str) -> bool {
+    !name.contains("DTL")
+        && (name == "CPU Energy" || name == "GPU Energy" || name == "GPUPH" || name.starts_with("ANE") || name.starts_with("DRAM") || name == "GPU0")
+}
+
+fn energy_j(v: f64, unit: &str) -> f64 {
+    match unit {
+        "uJ" => v / 1e6,
+        "nJ" => v / 1e9,
+        _ => v / 1e3, // mJ and unlabelled
+    }
+}
+
+/// Sensor product name -> kind, for Apple Silicon generations seen so far:
+/// M1/M1 Pro "PMU tdie*" (CPU die) and "PMU TP*g" (GPU); M2+ "pACC/eACC MTR
+/// Temp Sensor*" and "GPU MTR Temp Sensor*"; "NAND CH0 temp"; "gas gauge battery".
+pub fn classify_temp(name: &str) -> Option<TempKind> {
+    if name.starts_with("PMU tdie") || name.contains("ACC MTR Temp") {
+        Some(TempKind::Cpu)
+    } else if name.starts_with("GPU MTR Temp") || (name.starts_with("PMU TP") && name.len() > 6 && name.ends_with('g')) {
+        Some(TempKind::Gpu)
+    } else if name.starts_with("NAND") {
+        Some(TempKind::Ssd)
+    } else if name == "gas gauge battery" {
+        Some(TempKind::Batt)
+    } else {
+        None
+    }
+}
+
+/// Name of the Tailscale interface: a utun with an IPv4 address in 100.64.0.0/10.
+fn tailscale_if() -> Option<String> {
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: ifap is a valid out-pointer.
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        return None;
+    }
+    let mut found = None;
+    let mut it = ifap;
+    while !it.is_null() {
+        // SAFETY: it is a node of the list getifaddrs returned (freed below).
+        let ifa = unsafe { &*it };
+        it = ifa.ifa_next;
+        if ifa.ifa_addr.is_null() {
+            continue;
+        }
+        // SAFETY: ifa_addr is non-null and its family says whether it is a sockaddr_in.
+        let a = unsafe {
+            if (*ifa.ifa_addr).sa_family as c_int != libc::AF_INET {
+                continue;
+            }
+            (*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr.to_ne_bytes()
+        };
+        // SAFETY: ifa_name is a NUL-terminated C string.
+        let nm = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+        if nm.starts_with("utun") && a[0] == 100 && (a[1] & 0xc0) == 64 {
+            found = Some(nm.into_owned());
+        }
+    }
+    // SAFETY: ifap came from getifaddrs and is not used afterwards.
+    unsafe { libc::freeifaddrs(ifap) };
+    found
+}
+
+fn index_name(index: u32) -> Option<String> {
+    let mut nb = [0 as c_char; libc::IF_NAMESIZE];
+    // SAFETY: nb holds IF_NAMESIZE bytes as if_indextoname requires.
+    let p = unsafe { libc::if_indextoname(index, nb.as_mut_ptr()) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: on success nb holds a NUL-terminated name.
+    Some(unsafe { CStr::from_ptr(nb.as_ptr()) }.to_string_lossy().into_owned())
+}
+
+#[derive(Clone, Copy)]
+struct RtEntry {
+    index: u32,
+    flags: u32,
+    ibytes: u64,
+    obytes: u64,
+}
+
+/// sysctl NET_RT_IFLIST2 RTM_IFINFO2 messages (struct if_msghdr2 with
+/// struct if_data64 at offset 32: ibytes at +64, obytes at +72).
+fn rt_entries(buf: &mut [u8]) -> Vec<RtEntry> {
+    let mut mib: [c_int; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+    let mut len = buf.len();
+    // SAFETY: buf is writable for len bytes.
+    let r = unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
+    if r != 0 {
+        return Vec::new();
+    }
+    parse_rt(&buf[..len.min(buf.len())])
+}
+
+fn parse_rt(buf: &[u8]) -> Vec<RtEntry> {
+    let rd = |m: &[u8], at: usize, n: usize| m[at..at + n].iter().rev().fold(0u64, |acc, &b| acc << 8 | b as u64);
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos + 4 <= buf.len() {
+        let msg = &buf[pos..];
+        let mlen = rd(msg, 0, 2) as usize;
+        if mlen < 4 || mlen > msg.len() {
+            break;
+        }
+        pos += mlen;
+        if msg[3] != libc::RTM_IFINFO2 as u8 || mlen < 32 + 80 {
+            continue;
+        }
+        out.push(RtEntry { flags: rd(msg, 8, 4) as u32, index: rd(msg, 12, 2) as u32, ibytes: rd(msg, 96, 8), obytes: rd(msg, 104, 8) });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_temp_names() {
+        assert_eq!(classify_temp("PMU tdie3"), Some(TempKind::Cpu));
+        assert_eq!(classify_temp("PMU TP2g"), Some(TempKind::Gpu));
+        assert_eq!(classify_temp("PMU TP2s"), None);
+        assert_eq!(classify_temp("pACC MTR Temp Sensor4"), Some(TempKind::Cpu));
+        assert_eq!(classify_temp("GPU MTR Temp Sensor1"), Some(TempKind::Gpu));
+        assert_eq!(classify_temp("NAND CH0 temp"), Some(TempKind::Ssd));
+        assert_eq!(classify_temp("gas gauge battery"), Some(TempKind::Batt));
+    }
+
+    #[test]
+    fn sig_and_energy() {
+        assert_eq!(sig(0.0, 2), 0.0);
+        assert_eq!(sig(f64::NAN, 2), 0.0);
+        assert_eq!(sig(7.4, 2), 7.0);
+        assert_eq!(sig(1234.0, 2), 1200.0);
+        assert_eq!(energy_j(5000.0, "mJ"), 5.0);
+        assert_eq!(energy_j(5e6, "uJ"), 5.0);
+        assert!(want_channel("ANE0") && !want_channel("GPU SRAM") && !want_channel("CPU Energy DTL"));
+    }
+
+    fn collect_two() -> (Registry, Sample, Mac) {
+        let mut reg = Registry::new();
+        let mut m = Mac::new(&mut reg).expect("collector");
+        let mut s = Sample::new();
+        s.reset(reg.count(), 0);
+        m.sample(&mut reg, &mut s);
+        std::thread::sleep(std::time::Duration::from_millis(2100));
+        s.reset(reg.count(), 0);
+        m.sample(&mut reg, &mut s);
+        (reg, s, m)
+    }
+
+    #[test]
+    fn samples_twice() {
+        let (reg, s, m) = collect_two();
+        let get = |n: &str| reg.find(n).map(|id| s.get(id)).filter(|&v| v != crate::series::MISSING);
+        let cpu = get("cpu").expect("cpu");
+        assert!((0..=1000).contains(&cpu), "cpu {cpu}");
+        assert!(get("mem.total").expect("mem.total") > 0);
+        assert!(get("c.0").is_some());
+        assert!(m.shared.dt_s > 2.0);
+        let mut info = String::new();
+        m.info(&mut info);
+        assert!(info.starts_with("os=macos\ncpu="));
+        // registration order matches vitals
+        let names: Vec<&str> = (0..reg.count() as u32).map(|i| reg.get(i).name.as_str()).collect();
+        assert_eq!(&names[..8], ["cpu", "cpu.usr", "cpu.sys", "cpu.nice", "cpu.e", "cpu.p", "load1", "mem.total"]);
+        assert_eq!(names[33], "c.0");
+    }
+
+    /// Throwaway comparison against `vitals-zig bench-sample`:
+    /// `cargo test --release dump_sample -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn dump_sample() {
+        let (reg, s, mut m) = collect_two();
+        for i in 0..reg.count() as u32 {
+            let sr = reg.get(i);
+            let v = s.get(i);
+            if v != crate::series::MISSING {
+                println!("{:<16} {}", sr.name, v as f64 / sr.scale as f64);
+            }
+        }
+        let mut info = String::new();
+        m.info(&mut info);
+        print!("{info}");
+        // per-sample CPU cost (thread time), ~20 samples 100 ms apart
+        let mut reg2 = reg;
+        let mut s2 = Sample::new();
+        m.set_profile(true);
+        let n = 20;
+        let t0 = thread_cpu_ns();
+        for _ in 0..n {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            s2.reset(reg2.count(), 0);
+            m.sample(&mut reg2, &mut s2);
+        }
+        let per = (thread_cpu_ns() - t0) as f64 / n as f64 / 1e3;
+        println!("per-sample cpu: {per:.1} us (n={n})");
+        for name in ["p.cpu", "p.gpu", "p.ane", "p.dram", "m0.u", "procs", "ag.claude"] {
+            if let Some(id) = reg2.find(name) {
+                println!("  last {name} = {}", s2.get(id) as f64 / reg2.get(id).scale as f64);
+            }
+        }
+        for (name, ns) in m.profile() {
+            println!("  {name:<9} {:.1} us", ns as f64 / n as f64 / 1e3);
+        }
     }
 }
