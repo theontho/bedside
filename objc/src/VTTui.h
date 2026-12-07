@@ -11,7 +11,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) NSString *style; // "btop" | "classic" override
 @property(nonatomic) BOOL fleet;                      // start in the fleet view
 @property(nonatomic) int privacy;                     // --privacy 1|2
+@property(nonatomic, copy, nullable) NSString *keys;  // dump: keys (and SGR mouse reports) applied first
+@property(nonatomic) BOOL noMouse;                    // --no-mouse
+@property(nonatomic) size_t scroll;                   // dump: --scroll N rows
 @end
+
+// --dump WxH as Zig parses it (at most 900x1000); NO when malformed.
+BOOL VTParseDumpSize(NSString *spec, size_t *_Nullable w, size_t *_Nullable h);
 
 int VTTuiMain(VTConfig *cfg, NSString *_Nullable host, VTTuiOptions *opts);
 

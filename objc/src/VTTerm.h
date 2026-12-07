@@ -91,6 +91,8 @@ typedef struct {
     size_t clipped; // writes that fell outside the screen; layout tests expect 0
 }
 - (void)resizeWidth:(size_t)w height:(size_t)h;
+// Back buffer only: a grid drawn into but never flushed.
+- (void)resizeGridWidth:(size_t)w height:(size_t)h;
 - (void)clear;
 // Emit changed cells to fd and swap; returns the bytes written.
 - (size_t)flushTo:(int)fd;
@@ -118,11 +120,34 @@ static inline void scr_repeat(VTScreen *s, size_t x, size_t y, uint32_t ch, size
 void scr_sgr(char *buf, size_t *pos, VTStyle st);
 
 // ------------------------------------------------------------ terminal mode
+// Mouse reporting: presses and releases (1000), motion while a button is
+// held (1002, touch drags), SGR coordinates (1006). Wheel and swipe arrive
+// as buttons 64/65.
+#define VT_MOUSE_ON "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+#define VT_MOUSE_OFF "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+#define VT_SCREEN_ON "\x1b[?1049h\x1b[?25l"
+#define VT_SCREEN_OFF "\x1b[0m\x1b[?25h\x1b[?1049l"
+
 @interface VTTerminal : NSObject
 @property(nonatomic) int fdIn, fdOut;
-- (void)enter; // raw mode, alternate screen, hidden cursor
+@property(nonatomic) BOOL mouse; // mouse reporting wanted (before enter)
+// Raw mode, alternate screen, hidden cursor and (on a terminal, when
+// wanted) mouse reporting.
+- (void)enter;
+// Undo enter: mouse reporting off first, then the main screen, the cursor
+// and the saved mode. A second call writes nothing.
 - (void)leave;
+// enter without touching the input's mode: the alternate screen and, when
+// outTty and wanted, mouse reporting (tests; SIGCONT uses the C form)
+- (void)enterTty:(BOOL)outTty;
 - (void)getWidth:(size_t *)w height:(size_t *)h;
 @end
+
+// The terminal mode as plain C, for signal handlers: VTTermLeaveNow is
+// async-signal-safe; VTTermEnterTty takes the terminal back (SIGCONT).
+void VTTermLeaveNow(void);
+void VTTermEnterTty(bool outTty);
+bool VTTermActive(void);
+bool VTTermMouseActive(void);
 
 NS_ASSUME_NONNULL_END
