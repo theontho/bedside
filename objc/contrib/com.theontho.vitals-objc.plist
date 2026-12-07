@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>com.theontho.vitals-objc</string>
+	<key>Nice</key>
+	<integer>5</integer>
+	<key>ProcessType</key>
+	<string>Standard</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/mac/.local/bin/vitals-objc</string>
+		<string>daemon</string>
+		<string>--data</string>
+		<string>/Users/mac/.local/state/vitals-objc</string>
+		<string>--socket</string>
+		<string>/Users/mac/.local/state/vitals-objc/sock</string>
+		<string>--listen</string>
+		<string>100.103.80.104:7785</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/Users/mac/Library/Logs/vitals-objc.log</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+</dict>
+</plist>
