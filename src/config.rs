@@ -1,0 +1,271 @@
+//! ~/.config/vitals-rs/config.toml: the same small TOML subset as vitals.
+//! `[section]`, `key = value` with numbers, "strings", true/false and
+//! ["string", ...] arrays, and # comments.
+use crate::store::Tiers;
+use crate::sys;
+use std::io;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+pub struct Host {
+    pub name: String,
+    pub addr: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct Plug {
+    pub kind: String,
+    pub url: String,
+    pub channel: u32,
+    pub interval: u32,
+}
+
+impl Default for Plug {
+    fn default() -> Self {
+        Plug { kind: String::new(), url: String::new(), channel: 0, interval: 10 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub socket: String,
+    pub interval: u32,
+    pub fsync_seconds: u32,
+    pub price_per_kwh: Option<f64>,
+    pub currency: String,
+    pub baseline_watts: f64,
+    pub psu_efficiency: f64,
+    pub tiers: Tiers,
+    pub jobs_retention: i64,
+    pub listen: Vec<String>,
+    pub hosts: Vec<Host>,
+    pub plug: Plug,
+    pub agent_coord_dir: PathBuf,
+    pub cgroup_root: PathBuf,
+    pub jobs: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            data_dir: PathBuf::new(),
+            socket: String::new(),
+            interval: if sys::IS_MACOS { 2 } else { 1 },
+            fsync_seconds: 5,
+            price_per_kwh: None,
+            currency: "$".into(),
+            baseline_watts: 30.0,
+            psu_efficiency: 0.9,
+            tiers: Tiers::default(),
+            jobs_retention: 180 * 86400,
+            listen: Vec::new(),
+            hosts: Vec::new(),
+            plug: Plug::default(),
+            agent_coord_dir: PathBuf::new(),
+            cgroup_root: PathBuf::new(),
+            jobs: true,
+        }
+    }
+}
+
+/// Name used for the default config, state and socket paths.
+pub const APP: &str = "vitals-rs";
+
+fn expand(p: &str) -> String {
+    match p.strip_prefix("~/") {
+        Some(rest) => format!("{}/{rest}", sys::home()),
+        None => p.to_string(),
+    }
+}
+
+pub fn default_socket(data_dir: &std::path::Path) -> String {
+    match sys::getenv("XDG_RUNTIME_DIR") {
+        Some(x) => format!("{x}/{APP}.sock"),
+        None => data_dir.join("sock").to_string_lossy().into_owned(),
+    }
+}
+
+/// Load the config from `path` (or the default location); a missing default file = defaults.
+pub fn load(path: Option<&str>) -> io::Result<Config> {
+    let mut cfg = Config::default();
+    let p = match path {
+        Some(p) => p.to_string(),
+        None => match sys::getenv("XDG_CONFIG_HOME") {
+            Some(x) => format!("{x}/{APP}/config.toml"),
+            None => format!("{}/.config/{APP}/config.toml", sys::home()),
+        },
+    };
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_none() => String::new(),
+        Err(e) => return Err(e),
+    };
+    apply(&mut cfg, &text).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    finish(&mut cfg);
+    Ok(cfg)
+}
+
+/// Fill in path defaults that depend on the environment.
+pub fn finish(cfg: &mut Config) {
+    if cfg.data_dir.as_os_str().is_empty() {
+        cfg.data_dir = match sys::getenv("XDG_STATE_HOME") {
+            Some(x) => PathBuf::from(format!("{x}/{APP}")),
+            None => PathBuf::from(format!("{}/.local/state/{APP}", sys::home())),
+        };
+    }
+    if cfg.socket.is_empty() {
+        cfg.socket = default_socket(&cfg.data_dir);
+    }
+    if cfg.agent_coord_dir.as_os_str().is_empty() {
+        cfg.agent_coord_dir = PathBuf::from(format!("{}/.local/state/agent-coord", sys::home()));
+    }
+    if cfg.cgroup_root.as_os_str().is_empty() {
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        cfg.cgroup_root = PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"));
+    }
+    cfg.tiers.raw.interval = cfg.interval;
+}
+
+fn unquote(v: &str) -> &str {
+    let b = v.as_bytes();
+    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
+        &v[1..v.len() - 1]
+    } else {
+        v
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = 0u8;
+    for (i, ch) in line.bytes().enumerate() {
+        if in_str != 0 {
+            if ch == in_str {
+                in_str = 0;
+            }
+        } else if ch == b'"' || ch == b'\'' {
+            in_str = ch;
+        } else if ch == b'#' {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn parse_array(v: &str) -> Vec<String> {
+    v.trim_matches(|c| c == ' ' || c == '[' || c == ']')
+        .split(',')
+        .map(|item| unquote(item.trim_matches(' ')).to_string())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// A bare number in the retention section means days.
+fn duration(v: &str) -> Result<i64, String> {
+    if let Ok(n) = v.parse::<i64>() {
+        return Ok(n * 86400);
+    }
+    sys::parse_duration(v).ok_or_else(|| format!("bad duration '{v}'"))
+}
+
+fn num(v: &str) -> Result<f64, String> {
+    v.parse::<f64>().map_err(|_| format!("bad number '{v}'"))
+}
+
+pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
+    let mut section = String::new();
+    for (lineno, raw) in text.split('\n').enumerate() {
+        let line = strip_comment(raw).trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') {
+            section = line.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
+            continue;
+        }
+        let Some(eq) = line.find('=') else {
+            return Err(format!("config line {}: expected key = value", lineno + 1));
+        };
+        let key = unquote(line[..eq].trim_matches(|c| c == ' ' || c == '\t'));
+        let val_raw = line[eq + 1..].trim_matches(|c| c == ' ' || c == '\t');
+        let val = unquote(val_raw);
+        match section.as_str() {
+            "" | "power" => match key {
+                "data_dir" | "dir" => cfg.data_dir = PathBuf::from(expand(val)),
+                "interval" => cfg.interval = num(val)?.max(1.0) as u32,
+                "fsync_seconds" => cfg.fsync_seconds = num(val)?.max(1.0) as u32,
+                "price_per_kwh" => cfg.price_per_kwh = Some(num(val)?),
+                "currency" => cfg.currency = val.to_string(),
+                "baseline_watts" => cfg.baseline_watts = num(val)?,
+                "psu_efficiency" => cfg.psu_efficiency = num(val)?,
+                "agent_coord_dir" => cfg.agent_coord_dir = PathBuf::from(expand(val)),
+                "cgroup_root" => cfg.cgroup_root = PathBuf::from(val),
+                "jobs" => cfg.jobs = val != "false",
+                _ => {}
+            },
+            "retention" => {
+                let d = duration(val)?;
+                match key {
+                    "raw" => cfg.tiers.raw.retention = d,
+                    "1m" => cfg.tiers.m1.retention = d,
+                    "15m" => cfg.tiers.m15.retention = d,
+                    "jobs" => cfg.jobs_retention = d,
+                    _ => {}
+                }
+            }
+            "api" => match key {
+                "socket" => cfg.socket = expand(val),
+                "listen" => cfg.listen = parse_array(val_raw),
+                _ => {}
+            },
+            "hosts" => cfg.hosts.push(Host { name: key.to_string(), addr: val.to_string() }),
+            "plug" | "power.plug" => match key {
+                "type" => cfg.plug.kind = val.to_string(),
+                "url" => cfg.plug.url = val.to_string(),
+                "channel" => cfg.plug.channel = num(val)? as u32,
+                "interval" => cfg.plug.interval = num(val)?.max(1.0) as u32,
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn config_parse() {
+        let mut cfg = Config::default();
+        apply(
+            &mut cfg,
+            r#"# vitals config
+price_per_kwh = 0.55   # USD
+baseline_watts = 25
+[retention]
+raw = "14d"
+1m = 365
+[api]
+listen = ["100.64.0.1:7778", "127.0.0.1:7779"]
+[hosts]
+gpu-box = "100.64.0.1:7778"
+nas = "nas.example:7778"
+[plug]
+type = "shelly"
+url = "http://192.0.2.10"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.price_per_kwh, Some(0.55));
+        assert_eq!(cfg.baseline_watts, 25.0);
+        assert_eq!(cfg.tiers.raw.retention, 14 * 86400);
+        assert_eq!(cfg.tiers.m1.retention, 365 * 86400);
+        assert_eq!(cfg.listen, vec!["100.64.0.1:7778", "127.0.0.1:7779"]);
+        assert_eq!(cfg.hosts.len(), 2);
+        assert_eq!(cfg.hosts[1].name, "nas");
+        assert_eq!(cfg.plug.kind, "shelly");
+        assert!(apply(&mut cfg, "nonsense").is_err());
+    }
+}

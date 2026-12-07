@@ -1,0 +1,240 @@
+//! OS helpers: time, files, atomic writes, local time, durations, sizes.
+//! Most of this is std; libc is used for localtime/mktime and hostname.
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::Path;
+use std::sync::OnceLock;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub const IS_LINUX: bool = cfg!(target_os = "linux");
+pub const IS_MACOS: bool = cfg!(target_os = "macos");
+
+/// Unix seconds (wall clock).
+pub fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Unix nanoseconds (wall clock).
+pub fn now_ns() -> i128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
+}
+
+/// Monotonic nanoseconds since the first call (never 0 after that call).
+pub fn mono_ns() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    let t0 = T0.get_or_init(|| Instant::now() - std::time::Duration::from_secs(1));
+    t0.elapsed().as_nanos() as u64
+}
+
+/// CPU time of the calling thread in ns (for per-phase profiles).
+pub fn thread_cpu_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: ts is a valid out-pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+/// Read a whole file, failing if it exceeds `max` bytes.
+pub fn read_file(path: impl AsRef<Path>, max: usize) -> io::Result<Vec<u8>> {
+    let mut f = File::open(path)?;
+    let mut v = Vec::new();
+    let n = (&mut f).take(max as u64 + 1).read_to_end(&mut v)?;
+    if n > max {
+        return Err(io::Error::other("file too large"));
+    }
+    Ok(v)
+}
+
+/// Read a small sysfs-style file, trimmed. None on any error.
+pub fn read_small(path: impl AsRef<Path>) -> Option<String> {
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = f.read(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf[..n]).trim().to_string())
+}
+
+pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+pub fn fsync_dir(dir: impl AsRef<Path>) {
+    if let Ok(f) = File::open(dir) {
+        let _ = f.sync_all();
+    }
+}
+
+/// Write `data` to dir/name atomically: temp file, fsync, rename, fsync dir.
+pub fn write_atomic(dir: impl AsRef<Path>, name: &str, data: &[u8]) -> io::Result<()> {
+    let dir = dir.as_ref();
+    let tmp = dir.join(format!(".tmp-{name}"));
+    let res = (|| {
+        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, dir.join(name))?;
+    fsync_dir(dir);
+    Ok(())
+}
+
+/// Open for append (create, 0600).
+pub fn open_append(path: impl AsRef<Path>) -> io::Result<File> {
+    OpenOptions::new().append(true).create(true).mode(0o600).open(path)
+}
+
+pub fn file_size(path: impl AsRef<Path>) -> Option<u64> {
+    fs::metadata(path).ok().map(|m| m.len())
+}
+
+/// Directory entry names (skips unreadable entries); empty when missing.
+pub fn list_dir(path: impl AsRef<Path>) -> Vec<String> {
+    match fs::read_dir(path) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).filter_map(|e| e.file_name().into_string().ok()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+pub fn hostname() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: buf is valid for buf.len() bytes.
+    let r = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if r != 0 {
+        return "localhost".into();
+    }
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let s = String::from_utf8_lossy(&buf[..n]).to_string();
+    match s.find('.') {
+        Some(i) => s[..i].to_string(),
+        None => s,
+    }
+}
+
+pub fn getenv(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+pub fn home() -> String {
+    getenv("HOME").unwrap_or_else(|| "/tmp".into())
+}
+
+// ---------------------------------------------------------------- local time
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Tm {
+    pub year: i32,
+    pub mon: u32,
+    pub mday: u32,
+    pub hour: u32,
+    pub min: u32,
+    pub sec: u32,
+}
+
+pub fn local_tm(t: i64) -> Tm {
+    let tt = t as libc::time_t;
+    // SAFETY: zeroed tm is a valid value; localtime_r only writes into it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&tt, &mut tm) };
+    Tm {
+        year: tm.tm_year + 1900,
+        mon: (tm.tm_mon + 1) as u32,
+        mday: tm.tm_mday as u32,
+        hour: tm.tm_hour as u32,
+        min: tm.tm_min as u32,
+        sec: tm.tm_sec as u32,
+    }
+}
+
+/// "2026-12-06 14:05" in local time.
+pub fn fmt_local(t: i64) -> String {
+    let tm = local_tm(t);
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.year, tm.mon, tm.mday, tm.hour, tm.min)
+}
+
+/// Parse a duration like 30s, 15m, 12h, 7d, 2w, 3mo, 1y -> seconds.
+pub fn parse_duration(s: &str) -> Option<i64> {
+    let digits = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let n: i64 = s[..digits].parse().ok()?;
+    let mult = match &s[digits..] {
+        "" | "s" => 1,
+        "m" | "min" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        "w" => 7 * 86400,
+        "mo" => 30 * 86400,
+        "y" => 365 * 86400,
+        _ => return None,
+    };
+    n.checked_mul(mult)
+}
+
+/// Parse an absolute or relative time: a duration back from now, epoch
+/// seconds, "YYYY-MM-DD" or "YYYY-MM-DD[T ]HH:MM[:SS]" (local).
+pub fn parse_time(s: &str, now_s: i64) -> Option<i64> {
+    if let Some(d) = parse_duration(s) {
+        if !s.contains(['s', 'm', 'h', 'd', 'w', 'y']) && d > 1_000_000_000 {
+            return Some(d);
+        }
+        return Some(now_s - d);
+    }
+    let b = s.as_bytes();
+    if b.len() < 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    // SAFETY: zeroed tm is valid; mktime reads and normalizes it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = s.get(0..4)?.parse::<i32>().ok()? - 1900;
+    tm.tm_mon = s.get(5..7)?.parse::<i32>().ok()? - 1;
+    tm.tm_mday = s.get(8..10)?.parse().ok()?;
+    tm.tm_isdst = -1;
+    if b.len() >= 16 && (b[10] == b'T' || b[10] == b' ') {
+        tm.tm_hour = s.get(11..13)?.parse().ok()?;
+        tm.tm_min = s.get(14..16)?.parse().ok()?;
+        if b.len() >= 19 {
+            tm.tm_sec = s.get(17..19).and_then(|x| x.parse().ok()).unwrap_or(0);
+        }
+    }
+    Some(unsafe { libc::mktime(&mut tm) } as i64)
+}
+
+/// "1.5 KiB" style sizes (binary units).
+pub fn human_bytes(n: f64) -> String {
+    let units = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = n;
+    let mut i = 0;
+    while v.abs() >= 1024.0 && i + 1 < units.len() {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 { format!("{v:.0} B") } else { format!("{v:.1} {}", units[i]) }
+}
+
+/// Prefix for messages on stderr.
+pub const PROG: &str = "vitals-rs";
+
+#[macro_export]
+macro_rules! elog {
+    ($($arg:tt)*) => { eprintln!("{}: {}", $crate::sys::PROG, format_args!($($arg)*)) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("7d"), Some(7 * 86400));
+        assert_eq!(parse_duration("90"), Some(90));
+        assert_eq!(parse_duration("30m"), Some(1800));
+        assert_eq!(parse_duration("x"), None);
+        assert_eq!(parse_time("1h", 10_000), Some(10_000 - 3600));
+        assert_eq!(parse_time("1796600000", 1), Some(1_796_600_000));
+        assert!(parse_time("2026-12-01 08:00", 0).is_some());
+    }
+}

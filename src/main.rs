@@ -1,0 +1,144 @@
+//! vitals-rs: compact system stats daemon, columnar store and TUI.
+//! A Rust implementation of vitals (same on-disk format and wire protocol).
+mod codec;
+mod collect;
+mod config;
+mod daemon;
+mod db;
+mod energy;
+mod import;
+mod jobs;
+mod json;
+mod plug;
+mod proto;
+mod report;
+mod series;
+mod status;
+mod store;
+mod sys;
+mod tui;
+
+use std::process::exit;
+
+const USAGE: &str = "vitals-rs: compact system stats daemon and TUI
+
+usage: vitals-rs [--host NAME|ADDR] [--config PATH]         TUI (default)
+       vitals-rs daemon [--data DIR] [--socket PATH]        collector + read-only API
+       vitals-rs status                                     daemon and storage status
+       vitals-rs summary --since 7d [--json]                metric statistics, power and cost
+       vitals-rs jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
+       vitals-rs export --since 2h [--until T] [--step S] [--metrics a,b] --csv
+       vitals-rs fsck                                       verify stored chunks
+       vitals-rs import-host-telemetry DIR                  import host-telemetry archives
+";
+
+/// Command-line options: `--name value` or `--name=value` anywhere.
+pub struct Args {
+    pub list: Vec<String>,
+}
+
+impl Args {
+    pub fn opt(&self, name: &str) -> Option<&str> {
+        for (i, x) in self.list.iter().enumerate() {
+            if x == name && i + 1 < self.list.len() {
+                return Some(&self.list[i + 1]);
+            }
+            if let Some(v) = x.strip_prefix(name).and_then(|r| r.strip_prefix('=')) {
+                return Some(v);
+            }
+        }
+        None
+    }
+    pub fn flag(&self, name: &str) -> bool {
+        self.list.iter().any(|x| x == name)
+    }
+}
+
+fn fail(e: std::io::Error) -> ! {
+    if e.kind() != std::io::ErrorKind::InvalidInput {
+        elog!("{e}");
+    }
+    exit(1);
+}
+
+fn main() {
+    let argv: Vec<String> = std::env::args().collect();
+    let args = Args { list: argv[1..].to_vec() };
+    if args.flag("-h") || args.flag("--help") {
+        print!("{USAGE}");
+        return;
+    }
+    let mut cfg = match config::load(args.opt("--config")) {
+        Ok(c) => c,
+        Err(e) => {
+            elog!("config: {e}");
+            exit(2);
+        }
+    };
+    if let Some(d) = args.opt("--data") {
+        cfg.data_dir = d.into();
+    }
+    if let Some(s) = args.opt("--socket") {
+        cfg.socket = s.into();
+    }
+    if let Some(s) = args.opt("--interval") {
+        cfg.interval = s.parse().unwrap_or(cfg.interval);
+        cfg.tiers.raw.interval = cfg.interval;
+    }
+    let cmd = match argv.get(1) {
+        Some(c) if !c.starts_with('-') => c.as_str(),
+        _ => "tui",
+    };
+    let host = args.opt("--host");
+    let res = match cmd {
+        "tui" => {
+            let dump = args.opt("--dump").map(|spec| tui::Dump {
+                spec: spec.to_string(),
+                zoom: args.opt("--zoom").and_then(|z| z.parse().ok()).unwrap_or(0),
+                jobs: args.flag("--jobs"),
+            });
+            tui::main(&cfg, host, dump)
+        }
+        "daemon" => {
+            if daemon::main(&cfg).is_err() {
+                exit(1);
+            }
+            Ok(())
+        }
+        "summary" => report::summary(&cfg, host, args.opt("--since"), args.flag("--json")),
+        "jobs" => report::jobs(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--json")),
+        "export" => report::export_csv(
+            &cfg,
+            host,
+            args.opt("--since"),
+            args.opt("--until"),
+            args.opt("--step"),
+            args.opt("--metrics"),
+            args.flag("--wall"),
+        ),
+        "import-host-telemetry" => match argv.get(2) {
+            Some(d) if !d.starts_with('-') => import::run(&cfg, d),
+            _ => {
+                elog!("usage: vitals-rs import-host-telemetry DIR [--data DIR]");
+                exit(2);
+            }
+        },
+        "chunk-stats" => status::chunk_stats(argv.get(2).map(String::as_str).unwrap_or("")),
+        "bench-sample" => status::bench_sample(&args),
+        "bench-jobs" => status::bench_jobs(&cfg, &args),
+        "fuzz-chunks" => status::fuzz_chunks(&args),
+        "status" => status::status(&cfg),
+        "fsck" => match status::fsck(&cfg) {
+            Ok(0) => Ok(()),
+            Ok(_) => exit(1),
+            Err(e) => Err(e),
+        },
+        _ => {
+            elog!("unknown command '{cmd}'\n\n{USAGE}");
+            exit(2);
+        }
+    };
+    if let Err(e) = res {
+        fail(e);
+    }
+}

@@ -1,0 +1,99 @@
+//! Platform collectors. Each exposes the same API (see `Collector` below):
+//!
+//! ```ignore
+//! impl Collector {
+//!     pub fn new(reg: &mut Registry) -> io::Result<Collector>;
+//!     /// Sample every source into `s` (values indexed by registry id; new
+//!     /// series may be registered on the way).
+//!     pub fn sample(&mut self, reg: &mut Registry, s: &mut Sample);
+//!     /// Host description, `key=value\n` lines (docs/PROTOCOL.md, "Info keys").
+//!     pub fn info(&self, out: &mut String);
+//!     pub shared: Shared;                       // for the job tracker
+//!     pub fn set_profile(&mut self, on: bool);  // bench-sample
+//!     pub fn profile(&self) -> Vec<(&'static str, u64)>; // ns per phase
+//! }
+//! ```
+pub mod parse;
+
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+pub mod nvml;
+#[cfg(target_os = "linux")]
+pub mod rapl;
+#[cfg(target_os = "linux")]
+pub use linux::Linux as Collector;
+
+#[cfg(target_os = "macos")]
+mod darwin;
+#[cfg(target_os = "macos")]
+pub mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::Mac as Collector;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+compile_error!("vitals-rs supports Linux and macOS");
+
+pub const MAX_GPUS: usize = 8;
+
+/// Latest whole-machine readings for the job tracker.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Shared {
+    pub dt_s: f64,
+    /// all-CPU busy time during the last interval, microseconds
+    pub busy_us: f64,
+    pub pkg_w: Option<f64>,
+    pub gpu_w: [Option<f64>; MAX_GPUS],
+}
+
+/// Agent process classification from comm: 0 claude, 1 codex, 2 node.
+pub fn agent_kind(comm: &str) -> Option<usize> {
+    if comm == "claude" {
+        return Some(0);
+    }
+    // Claude Code's native binary is named after its version (e.g. 2.1.3)
+    if !comm.is_empty() && comm.bytes().all(|c| c == b'.' || c.is_ascii_digit()) && comm.matches('.').count() == 2 {
+        return Some(0);
+    }
+    if comm == "codex" {
+        return Some(1);
+    }
+    if comm == "node" || comm.starts_with("node-") {
+        return Some(2);
+    }
+    None
+}
+
+/// "AMD Ryzen 5 5600X 6-Core Processor" -> "Ryzen 5 5600X 6-Core" (first four words).
+pub fn clean_cpu_name(raw: &str) -> String {
+    const JUNK: [&str; 8] = ["AMD ", "Intel(R) ", "Core(TM) ", "(R)", "(TM)", " Processor", " CPU", " with Radeon Graphics"];
+    let mut tmp = String::new();
+    let mut rest = raw;
+    'outer: while !rest.is_empty() {
+        for j in JUNK {
+            if let Some(r) = rest.strip_prefix(j) {
+                rest = r;
+                continue 'outer;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        tmp.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    let mut out: String = tmp.split(' ').filter(|w| !w.is_empty()).take(4).collect::<Vec<_>>().join(" ");
+    out.truncate(48);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn agent_kind_and_cpu_name() {
+        assert_eq!(agent_kind("2.1.30"), Some(0));
+        assert_eq!(agent_kind("claude"), Some(0));
+        assert_eq!(agent_kind("node-MainThread"), Some(2));
+        assert_eq!(agent_kind("bash"), None);
+        assert_eq!(clean_cpu_name("AMD Ryzen 5 5600X 6-Core Processor"), "Ryzen 5 5600X 6-Core");
+    }
+}

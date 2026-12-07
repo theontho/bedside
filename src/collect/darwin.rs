@@ -1,0 +1,1 @@
+//! macOS FFI declarations (stub).
