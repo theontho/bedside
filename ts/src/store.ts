@@ -390,17 +390,18 @@ export function rescale(v: number, from: number, to: number): number {
 
 function bucketize(cols: Float64Array[], cstart: number, interval: number, vals: ArrayLike<number>, rawStart: number, rawInterval: number, toScale: number, fromScale: number): void {
   const slots = cols[0]!.length;
+  // offsets from cstart stay small and exact even when the starts are huge
+  const rel0 = rawStart - cstart;
   let i = 0;
   while (i < vals.length) {
-    const t = rawStart + i * rawInterval;
-    const bi = Math.floor((t - cstart) / interval);
-    const bEndT = cstart + (bi + 1) * interval;
+    const bi = Math.floor((rel0 + i * rawInterval) / interval);
+    const bEnd = (bi + 1) * interval;
     let n = 0;
     let lo = Infinity;
     let hi = -Infinity;
     let sum = 0;
     let sumBig: bigint | null = null;
-    while (i < vals.length && rawStart + i * rawInterval < bEndT) {
+    while (i < vals.length && rel0 + i * rawInterval < bEnd) {
       const v = vals[i]!;
       i++;
       if (v === MISSING) continue;

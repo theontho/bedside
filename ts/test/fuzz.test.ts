@@ -228,3 +228,26 @@ test("vmstat and arcstats fast parsers match the line-by-line reference", async 
     expect(parse.parseArcstats(t)).toEqual(ref(t, ["size", "hits", "misses"], 2) as never);
   }
 });
+
+// Found by the WAL fuzzer: a header start of -504402606713087200 (inside
+// Zig's 2^62 bound, beyond a double's exact range) made the rollup bucket
+// loop stop advancing, so the daemon hung at startup.
+test("WAL with a start beyond 2^53 does not hang recovery", () => {
+  const root = tmp("walbig");
+  const now = 1_796_594_400 + 300;
+  for (const start of [-504402606713087200n, 504402606713087200n, -(2n ** 53n) + 3600n * 2n ** 30n]) {
+    const reg = new Registry();
+    const db = new Db(root, store.defaultTiers(), reg);
+    db.log = () => {};
+    const wal = new Buf(), p = new Buf();
+    const rec = () => { wal.u32(p.len); wal.u32(crc32(p.items())); wal.bytes(p.items()); };
+    p.byte(0x48); p.i64(start); p.u32(db.interval); rec();
+    p.clear(); p.byte(0x44); p.varint(0); p.varint(10); p.str("cpu"); rec();
+    for (let slot = 0; slot < 50; slot++) { p.clear(); p.byte(0x53); p.varint(slot); p.varint(1); p.varint(3); rec(); }
+    sys.writeAtomic(root, "wal", wal.items());
+    db.recover(now);
+    expect(db.openStart).toBe(store.chunkStart(db.tiers.raw, now));
+    db.close();
+  }
+  fs.rmSync(root, { recursive: true });
+});

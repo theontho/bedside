@@ -88,7 +88,14 @@ CRCs recomputed after mutation so the decoders see them):
 | xz archives (Python `lzma` output, mutated) | decode or `XzError` |
 | vmstat/arcstats fast parsers vs a line-by-line reference | identical |
 
-Results of the 20 000-iteration campaign are in the final report.
+A 20 000-iteration campaign (95 million checks, 93 s) passes. Its first
+run found one real bug: a CRC-valid WAL header with the start
+-504402606713087200 (inside Zig's 2^62 bound) hung recovery for good. A
+double cannot hold such a time exactly, so the rollup bucket loop computed
+`start + i` equal to `start` and never advanced. The bucket loop now works
+on small offsets from the chunk start, and a WAL whose start is beyond
+±2^53 (years past 285 million) is dropped the way Zig drops one beyond
+2^62. A regression test keeps it fixed; Zig handles the same WAL.
 
 ### Zig bugs reproduced
 
@@ -172,9 +179,9 @@ Daemon cost over the same 60 s, both installed daemons side by side (with
 
 | host | CPU (vitals-ts / Zig) | RSS (vitals-ts / Zig) |
 |---|---|---|
-| Mac, M1 Pro | see report | see report |
-| gpu-box, NVIDIA + RAPL + jobs | see report | see report |
-| nas, AMD APU + ZFS | see report | see report |
+| Mac, M1 Pro | 0.38% / 0.20% | 83 MB / 12 MB |
+| gpu-box, NVIDIA + RAPL + jobs | 0.45% / 0.15% | 76 MB / 15 MB |
+| nas, AMD APU + ZFS | 0.40% / 0.10% | 127 MB / 32 MB |
 
 Throwaway daemons (empty config) for 60 s after a 20 s warm-up, nas:
 1.27% CPU with JSC defaults, 0.35% with one GC marker, Zig 0.08%. gpu-box:

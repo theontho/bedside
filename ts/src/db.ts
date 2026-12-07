@@ -209,7 +209,10 @@ export class Db {
               return { ok: false, torn: true, samples: 0 };
             }
             if (iv !== this.interval) return { ok: false, torn: false, samples: 0 };
-            if (!(st > -(1n << 62n) && st < 1n << 62n)) return { ok: false, torn: false, samples: 0 };
+            // Zig accepts |start| < 2^62; a double holds times exactly only
+            // below 2^53, so beyond that (years past 285 million) the WAL is
+            // dropped like Zig drops one beyond 2^62.
+            if (!(st > -(1n << 53n) && st < 1n << 53n)) return { ok: false, torn: false, samples: 0 };
             this.openStart = Number(st);
             haveHeader = true;
             break;
