@@ -1,0 +1,961 @@
+//! Fleet view: every host in the hosts table at once, one btop-style box
+//! each. The view keeps its own connections (one per host, opened while it
+//! is shown, separate from the main single-host connection) with the same
+//! reconnect backoff as the main view, and a short in-memory history per
+//! host from live frames.
+const std = @import("std");
+const sys = @import("sys.zig");
+const codec = @import("codec.zig");
+const term = @import("term.zig");
+const proto = @import("proto.zig");
+const series = @import("series.zig");
+const config = @import("config.zig");
+const graph = @import("graph.zig");
+const btheme = @import("btheme.zig");
+const tui = @import("tui.zig");
+const c = sys.c;
+const Allocator = std.mem.Allocator;
+const Screen = term.Screen;
+const Style = term.Style;
+const Ink = term.Ink;
+const Hist = tui.Hist;
+const ulen = tui.ulen;
+
+pub const max_hosts = 16;
+const max_gpu_rows = 2;
+
+pub const State = enum { idle, connecting, live, down };
+
+pub const Host = struct {
+    name: []const u8,
+    addr: []const u8,
+    /// App host index (the key that opens this host in the main view).
+    idx: usize,
+    conn: ?proto.Conn = null,
+    /// non-blocking connect in progress
+    pend_fd: c.fd_t = -1,
+    pend_until_ns: u64 = 0,
+    state: State = .idle,
+    dir: tui.Dir,
+    info: tui.Info = .{},
+    have: bool = false,
+    last_t: i64 = 0,
+    last_frame_ns: u64 = 0,
+    reconnect_at_ns: u64 = 0,
+    backoff_ms: u64 = 0,
+    interval_s: u32 = 1,
+    /// Same machine as an earlier entry (e.g. "local" and its tailnet
+    /// address): hidden and not reconnected.
+    dup: bool = false,
+    /// history asked for since the connection opened
+    prefilled: bool = false,
+    /// ... and received
+    filled: bool = false,
+    h_cpu: Hist = .{},
+    h_gpu: [max_gpu_rows]Hist = @splat(.{}),
+    h_ram: Hist = .{},
+    h_watts: Hist = .{},
+
+    fn label(h: *const Host) []const u8 {
+        return h.info.get("host") orelse h.name;
+    }
+};
+
+pub const Fleet = struct {
+    gpa: Allocator,
+    hosts: []Host,
+    /// pollfd index -> host index, as filled by fds()
+    fd_host: [max_hosts]usize = undefined,
+    fd_n: usize = 0,
+    open_: bool = false,
+
+    pub fn init(gpa: Allocator, hosts: []const config.Host) !*Fleet {
+        const f = try gpa.create(Fleet);
+        const n = @min(hosts.len, max_hosts);
+        const hs = try gpa.alloc(Host, n);
+        for (hosts[0..n], 0..) |h, i| hs[i] = .{ .name = h.name, .addr = h.addr, .idx = i, .dir = tui.Dir.init(gpa) };
+        f.* = .{ .gpa = gpa, .hosts = hs };
+        return f;
+    }
+
+    pub fn deinit(f: *Fleet) void {
+        f.close();
+        for (f.hosts) |*h| h.dir.deinit();
+        f.gpa.free(f.hosts);
+        f.gpa.destroy(f);
+    }
+
+    /// Start connecting to every host (non-blocking).
+    pub fn open(f: *Fleet) void {
+        f.open_ = true;
+        for (f.hosts) |*h| {
+            h.backoff_ms = 0;
+            h.reconnect_at_ns = 0;
+            if (h.conn == null and h.pend_fd < 0 and !h.dup) f.startConnect(h);
+        }
+    }
+
+    /// Close every connection (values and history stay for the next open).
+    pub fn close(f: *Fleet) void {
+        f.open_ = false;
+        for (f.hosts) |*h| {
+            if (h.conn) |*cn| cn.deinit();
+            h.conn = null;
+            if (h.pend_fd >= 0) sys.close(h.pend_fd);
+            h.pend_fd = -1;
+            h.reconnect_at_ns = 0;
+            h.state = .idle;
+        }
+    }
+
+    // ------------------------------------------------------------ connections
+
+    fn startConnect(f: *Fleet, h: *Host) void {
+        h.state = .connecting;
+        const addr = h.addr;
+        var path = addr;
+        if (std.mem.startsWith(u8, addr, "unix:")) path = addr[5..];
+        if (path.len > 0 and (path[0] == '/' or path[0] == '.')) {
+            const fd = proto.connect(addr) catch return f.failed(h);
+            return f.established(h, fd);
+        }
+        var host = addr;
+        var port: []const u8 = "7777";
+        if (std.mem.lastIndexOfScalar(u8, addr, ':')) |colon| {
+            host = addr[0..colon];
+            port = addr[colon + 1 ..];
+        }
+        host = std.mem.trim(u8, host, "[]");
+        var hb: [256]u8 = undefined;
+        var pb: [16]u8 = undefined;
+        const hz = sys.z(&hb, host) catch return f.failed(h);
+        const pz = sys.z(&pb, port) catch return f.failed(h);
+        var hints = std.mem.zeroes(c.addrinfo);
+        hints.socktype = c.SOCK.STREAM;
+        var res: ?*c.addrinfo = null;
+        if (@intFromEnum(c.getaddrinfo(hz.ptr, pz.ptr, &hints, &res)) != 0) return f.failed(h);
+        defer c.freeaddrinfo(res.?);
+        const ai = res.?;
+        const fd = c.socket(@intCast(ai.family), c.SOCK.STREAM, 0);
+        if (fd < 0) return f.failed(h);
+        const fl = c.fcntl(fd, c.F.GETFL);
+        _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+        if (c.connect(fd, ai.addr.?, ai.addrlen) == 0) {
+            _ = c.fcntl(fd, c.F.SETFL, fl);
+            return f.established(h, fd);
+        }
+        if (sys.errnoValue() != .INPROGRESS) {
+            sys.close(fd);
+            return f.failed(h);
+        }
+        h.pend_fd = fd;
+        h.pend_until_ns = sys.monoNs() + 3 * std.time.ns_per_s;
+    }
+
+    fn established(f: *Fleet, h: *Host, fd: c.fd_t) void {
+        h.conn = .{ .fd = fd, .gpa = f.gpa };
+        var b = codec.Buf.init(f.gpa);
+        defer b.deinit();
+        var at = proto.begin(&b, 'i') catch return f.lost(h);
+        proto.end(&b, at);
+        at = proto.begin(&b, 's') catch return f.lost(h);
+        proto.end(&b, at);
+        h.conn.?.send(b.items()) catch return f.lost(h);
+        h.state = .live;
+        h.prefilled = false;
+        h.filled = false;
+        h.backoff_ms = 0;
+        h.reconnect_at_ns = 0;
+        h.last_frame_ns = sys.monoNs();
+    }
+
+    fn schedule(h: *Host) void {
+        h.backoff_ms = if (h.backoff_ms == 0) 1000 else @min(h.backoff_ms * 2, 10_000);
+        h.reconnect_at_ns = sys.monoNs() + h.backoff_ms * std.time.ns_per_ms;
+        h.state = .down;
+    }
+
+    fn failed(f: *Fleet, h: *Host) void {
+        _ = f;
+        if (h.pend_fd >= 0) sys.close(h.pend_fd);
+        h.pend_fd = -1;
+        schedule(h);
+    }
+
+    fn lost(f: *Fleet, h: *Host) void {
+        _ = f;
+        if (h.conn) |*cn| cn.deinit();
+        h.conn = null;
+        schedule(h);
+    }
+
+    /// The pollfds to wait on (connections and pending connects).
+    pub fn fds(f: *Fleet, out: []c.pollfd) usize {
+        f.fd_n = 0;
+        if (!f.open_) return 0;
+        for (f.hosts, 0..) |*h, i| {
+            if (f.fd_n == out.len) break;
+            if (h.conn) |cn| {
+                out[f.fd_n] = .{ .fd = cn.fd, .events = c.POLL.IN, .revents = 0 };
+            } else if (h.pend_fd >= 0) {
+                out[f.fd_n] = .{ .fd = h.pend_fd, .events = c.POLL.OUT, .revents = 0 };
+            } else continue;
+            f.fd_host[f.fd_n] = i;
+            f.fd_n += 1;
+        }
+        return f.fd_n;
+    }
+
+    /// Handle poll results for the fds() set; true when something changed.
+    pub fn handle(f: *Fleet, pfds: []const c.pollfd) bool {
+        var changed = false;
+        for (pfds[0..@min(pfds.len, f.fd_n)], 0..) |p, k| {
+            if (p.revents == 0) continue;
+            const h = &f.hosts[f.fd_host[k]];
+            changed = true;
+            if (h.pend_fd >= 0 and p.fd == h.pend_fd) {
+                var err: c_int = 0;
+                var elen: c.socklen_t = @sizeOf(c_int);
+                _ = c.getsockopt(h.pend_fd, c.SOL.SOCKET, c.SO.ERROR, @ptrCast(&err), &elen);
+                if (err != 0 or p.revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL) != 0) {
+                    f.failed(h);
+                    continue;
+                }
+                const fd = h.pend_fd;
+                h.pend_fd = -1;
+                const fl = c.fcntl(fd, c.F.GETFL);
+                _ = c.fcntl(fd, c.F.SETFL, fl & ~@as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+                f.established(h, fd);
+                continue;
+            }
+            if (h.conn) |*cn| {
+                if (cn.fill(0)) |alive| {
+                    if (!alive) {
+                        f.lost(h);
+                        continue;
+                    }
+                    h.last_frame_ns = sys.monoNs();
+                    f.drain(h);
+                } else |_| {}
+            }
+        }
+        return changed;
+    }
+
+    /// Timers: pending connects that took too long, silent connections,
+    /// reconnects that are due. True when something changed.
+    pub fn tick(f: *Fleet) bool {
+        if (!f.open_) return false;
+        const now = sys.monoNs();
+        var changed = false;
+        for (f.hosts) |*h| {
+            if (h.dup) continue;
+            if (h.pend_fd >= 0 and now >= h.pend_until_ns) {
+                f.failed(h);
+                changed = true;
+            }
+            if (h.conn != null) {
+                const quiet = @max(3 * @as(u64, h.interval_s) * std.time.ns_per_s, 10 * std.time.ns_per_s);
+                if (now -| h.last_frame_ns > quiet) {
+                    f.lost(h);
+                    changed = true;
+                }
+            }
+            if (h.conn == null and h.pend_fd < 0 and h.reconnect_at_ns != 0 and now >= h.reconnect_at_ns) {
+                h.reconnect_at_ns = 0;
+                f.startConnect(h);
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
+    /// Milliseconds until the next timer (capped at 1000).
+    pub fn timeoutMs(f: *Fleet) c_int {
+        if (!f.open_) return 1000;
+        const now = sys.monoNs();
+        var t: u64 = 1000 * std.time.ns_per_ms;
+        for (f.hosts) |*h| {
+            if (h.reconnect_at_ns != 0) t = @min(t, h.reconnect_at_ns -| now);
+            if (h.pend_fd >= 0) t = @min(t, h.pend_until_ns -| now);
+        }
+        return @intCast(t / std.time.ns_per_ms + 1);
+    }
+
+    /// Headless: wait until every visible host has a live frame (or failed),
+    /// at most `ms`.
+    pub fn gather(f: *Fleet, ms: u64) void {
+        const until = sys.monoNs() + ms * std.time.ns_per_ms;
+        while (sys.monoNs() < until) {
+            var done = true;
+            for (f.hosts) |*h| {
+                if (!h.dup and !(h.have and h.filled) and h.state != .down) done = false;
+            }
+            if (done) break;
+            var pfds: [max_hosts]c.pollfd = undefined;
+            const n = f.fds(&pfds);
+            if (n == 0) break;
+            _ = c.poll(&pfds, @intCast(n), 100);
+            _ = f.handle(pfds[0..n]);
+            // only pending-connect timeouts here: no reconnects in a dump
+            const now = sys.monoNs();
+            for (f.hosts) |*h| if (h.pend_fd >= 0 and now >= h.pend_until_ns) f.failed(h);
+        }
+    }
+
+    // ------------------------------------------------------------ frames
+
+    fn drain(f: *Fleet, h: *Host) void {
+        var cn = &(h.conn orelse return);
+        while (cn.poll() catch null) |fr| {
+            switch (fr.ty) {
+                'D' => {
+                    onDirectory(h, fr.payload) catch {};
+                    if (!h.prefilled) f.prefill(h);
+                },
+                'L' => onLive(h, fr.payload) catch {},
+                'R' => f.onResult(h, fr.payload),
+                'I' => {
+                    h.info.set(fr.payload);
+                    if (h.info.num("interval")) |iv| h.interval_s = @intFromFloat(@max(1, iv));
+                    f.markDup(h);
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// Ask for the last few minutes so the histories start full (the
+    /// answer replaces the rings in onResult).
+    fn prefill(f: *Fleet, h: *Host) void {
+        h.prefilled = true;
+        var cn = &(h.conn orelse return);
+        var names: [24][]const u8 = undefined;
+        var n: usize = 0;
+        for (prefill_names) |x| {
+            names[n] = x;
+            n += 1;
+        }
+        var gd: [tui.max_gpus]tui.GpuDesc = undefined;
+        const ng = tui.App.gpusOf(&h.info, &gd);
+        var kb: [tui.max_gpus][2][16]u8 = undefined;
+        for (gd[0..ng], 0..) |g, i| {
+            if (n + 2 > names.len) break;
+            names[n] = fmt(&kb[i][0], "{s}.u", .{g.prefix[0..g.plen]});
+            names[n + 1] = fmt(&kb[i][1], "{s}.pw", .{g.prefix[0..g.plen]});
+            n += 2;
+        }
+        const step: u32 = h.interval_s;
+        const end = sys.now();
+        var b = codec.Buf.init(f.gpa);
+        defer b.deinit();
+        proto.encodeQuery(&b, end - @as(i64, prefill_samples) * step, end, step, names[0..n]) catch return;
+        cn.send(b.items()) catch {};
+    }
+
+    fn onResult(f: *Fleet, h: *Host, payload: []const u8) void {
+        var arena = std.heap.ArenaAllocator.init(f.gpa);
+        defer arena.deinit();
+        const r = proto.decodeResult(arena.allocator(), payload) catch return;
+        const Look = struct {
+            r: *const proto.RFrame,
+            i: usize,
+            pub fn get(self: @This(), name: []const u8) ?f64 {
+                const s = self.r.find(name) orelse return null;
+                const bk = s.b[self.i];
+                if (bk.n == 0) return null;
+                return @as(f64, @floatFromInt(bk.avg)) / @as(f64, @floatFromInt(if (s.scale == 0) 1 else s.scale));
+            }
+        };
+        var gd: [tui.max_gpus]tui.GpuDesc = undefined;
+        const ng = tui.App.gpusOf(&h.info, &gd);
+        h.h_cpu.clear();
+        h.h_ram.clear();
+        h.h_watts.clear();
+        for (&h.h_gpu) |*g| g.clear();
+        for (0..r.nb) |i| {
+            const lk = Look{ .r = &r, .i = i };
+            h.h_cpu.push(lk.get("cpu"));
+            for (0..max_gpu_rows) |gi| {
+                var kb: [16]u8 = undefined;
+                h.h_gpu[gi].push(if (gi < ng) lk.get(fmt(&kb, "{s}.u", .{gd[gi].prefix[0..gd[gi].plen]})) else null);
+            }
+            h.h_ram.push(ramPct(lk));
+            h.h_watts.push(tui.App.powerOf(&h.info, lk).total);
+        }
+        // the newest live value, so the rings end where the meters are
+        if (h.have) pushHist(h);
+        h.filled = true;
+    }
+
+    /// Hide a host that reports the same name as an earlier, visible one.
+    fn markDup(f: *Fleet, h: *Host) void {
+        const name = h.info.get("host") orelse return;
+        for (f.hosts) |*o| {
+            if (o == h) break;
+            if (o.dup) continue;
+            const on = o.info.get("host") orelse continue;
+            if (std.mem.eql(u8, on, name)) {
+                h.dup = true;
+                if (h.conn) |*cn| cn.deinit();
+                h.conn = null;
+                h.state = .idle;
+                return;
+            }
+        }
+    }
+
+    fn onDirectory(h: *Host, p: []const u8) !void {
+        var r = codec.Reader.init(p);
+        _ = try r.int(u32);
+        const n = try r.int(u16);
+        try h.dir.reset(n);
+        for (0..n) |i| {
+            const name = try proto.readStr16(&r);
+            const scale = try r.int(u32);
+            try h.dir.set(i, name, scale);
+        }
+    }
+
+    fn onLive(h: *Host, p: []const u8) !void {
+        var r = codec.Reader.init(p);
+        const t = try r.int(i64);
+        const n = try r.int(u16);
+        for (0..n) |i| {
+            const v = try r.int(i32);
+            if (i < h.dir.vals.len) h.dir.vals[i] = if (v == proto.NONE) series.MISSING else v;
+        }
+        h.last_t = t;
+        h.have = true;
+        pushHist(h);
+    }
+};
+
+/// Append the current values to the host's history rings.
+pub fn pushHist(h: *Host) void {
+    const d = &h.dir;
+    h.h_cpu.push(d.get("cpu"));
+    var gd: [tui.max_gpus]tui.GpuDesc = undefined;
+    const ng = tui.App.gpusOf(&h.info, &gd);
+    for (0..max_gpu_rows) |i| {
+        var kb: [32]u8 = undefined;
+        h.h_gpu[i].push(if (i < ng) d.get(std.fmt.bufPrint(&kb, "{s}.u", .{gd[i].prefix[0..gd[i].plen]}) catch "") else null);
+    }
+    h.h_ram.push(ramPct(d));
+    h.h_watts.push(tui.App.powerOf(&h.info, d).total);
+}
+
+fn ramPct(look: anytype) ?f64 {
+    const u = look.get("mem.used") orelse return null;
+    const t = look.get("mem.total") orelse return null;
+    return if (t > 0) 100 * u / t else null;
+}
+
+const prefill_samples = 300;
+const prefill_names = [_][]const u8{ "cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg" };
+
+// ---------------------------------------------------------------- drawing
+
+fn T() *const btheme.Theme {
+    return &btheme.cur;
+}
+fn st(k: Ink) Style {
+    return .{ .fg = k };
+}
+fn titleSt() Style {
+    return .{ .fg = T().title, .bold = true };
+}
+fn hiSt() Style {
+    return .{ .fg = T().hi_fg, .bold = true };
+}
+fn gtext() Style {
+    return st(T().graph_text);
+}
+fn warnSt() Style {
+    return st(T().available.e);
+}
+fn pctStyle(p: ?f64) Style {
+    const v = p orelse return st(T().inactive_fg);
+    return st(T().cpu.at(v / 100));
+}
+fn fmt(buf: []u8, comptime f: []const u8, args: anytype) []const u8 {
+    return std.fmt.bufPrint(buf, f, args) catch "";
+}
+
+const Rect = struct { x: usize, y: usize, w: usize, h: usize };
+
+/// Writes clipped to a rectangle; a write starting outside it counts in
+/// Screen.clipped (the layout test requires none).
+const Reg = struct {
+    s: *Screen,
+    r: Rect,
+
+    fn put(g: Reg, x: usize, y: usize, ch: u21, sty: Style) void {
+        if (x >= g.r.w or y >= g.r.h) {
+            g.s.clipped += 1;
+            return;
+        }
+        g.s.put(g.r.x + x, g.r.y + y, ch, sty);
+    }
+    fn text(g: Reg, x: usize, y: usize, str: []const u8, sty: Style) usize {
+        if (str.len == 0) return 0;
+        if (x >= g.r.w or y >= g.r.h) {
+            g.s.clipped += 1;
+            return 0;
+        }
+        return g.s.text(g.r.x + x, g.r.y + y, str, sty, g.r.w - x);
+    }
+    fn textR(g: Reg, end: usize, y: usize, str: []const u8, sty: Style) void {
+        const n = ulen(str);
+        if (n == 0 or n > end) return;
+        _ = g.text(end - n, y, str, sty);
+    }
+    fn sub(g: Reg, x: usize, y: usize, w: usize, h: usize) Reg {
+        const cx = @min(x, g.r.w);
+        const cy = @min(y, g.r.h);
+        return .{ .s = g.s, .r = .{ .x = g.r.x + cx, .y = g.r.y + cy, .w = @min(w, g.r.w - cx), .h = @min(h, g.r.h - cy) } };
+    }
+    fn graphAt(g: Reg, x: usize, y: usize, w: usize, h: usize, src: anytype, o: graph.Opts) void {
+        if (w == 0 or h == 0) return;
+        if (x + w > g.r.w or y + h > g.r.h) {
+            g.s.clipped += 1;
+            return;
+        }
+        graph.draw(g.s, g.r.x + x, g.r.y + y, w, h, src, o);
+    }
+    fn meter(g: Reg, x: usize, w: usize, pct: ?f64, grad: graph.Grad) void {
+        if (w == 0) return;
+        if (x + w > g.r.w or g.r.h == 0) {
+            g.s.clipped += 1;
+            return;
+        }
+        graph.meter(g.s, g.r.x + x, g.r.y, w, pct, .{ .grad = grad, .empty = T().meter_bg });
+    }
+};
+
+fn frame(s: *Screen, r: Rect, col: Ink) void {
+    const g = Reg{ .s = s, .r = r };
+    if (r.w < 2 or r.h < 2) return;
+    const b = st(col);
+    const rd = btheme.opts.rounded;
+    g.put(0, 0, if (rd) 0x256D else 0x250C, b);
+    g.put(r.w - 1, 0, if (rd) 0x256E else 0x2510, b);
+    g.put(0, r.h - 1, if (rd) 0x2570 else 0x2514, b);
+    g.put(r.w - 1, r.h - 1, if (rd) 0x256F else 0x2518, b);
+    for (1..r.w - 1) |x| {
+        g.put(x, 0, 0x2500, b);
+        g.put(x, r.h - 1, 0x2500, b);
+    }
+    for (1..r.h - 1) |y| {
+        g.put(0, y, 0x2502, b);
+        g.put(r.w - 1, y, 0x2502, b);
+    }
+}
+
+const Seg = struct { t: []const u8, st: Style };
+
+fn tagWidth(segs: []const Seg) usize {
+    var n: usize = 2;
+    for (segs) |sg| n += ulen(sg.t);
+    return n;
+}
+
+/// "┐text┌" in row y of r at column x; skipped when it does not fit.
+fn tag(s: *Screen, r: Rect, x: usize, y: usize, col: Ink, segs: []const Seg) usize {
+    const w = tagWidth(segs);
+    if (x < 1 or x + w + 1 > r.w or w == 2) return 0;
+    const g = Reg{ .s = s, .r = r };
+    const bottom = y > 0;
+    g.put(x, y, if (bottom) 0x2518 else 0x2510, st(col));
+    var cx = x + 1;
+    for (segs) |sg| cx += g.text(cx, y, sg.t, sg.st);
+    g.put(cx, y, if (bottom) 0x2514 else 0x250C, st(col));
+    return w;
+}
+
+fn tagR(s: *Screen, r: Rect, end: usize, y: usize, col: Ink, segs: []const Seg) usize {
+    const w = tagWidth(segs);
+    if (end < w + 1) return 0;
+    return tag(s, r, end - w, y, col, segs);
+}
+
+fn paintTheme(s: *Screen) void {
+    const fg = T().main_fg;
+    const bgk = T().main_bg;
+    for (s.back) |*cl| {
+        if (cl.st.fg.kind == .default) cl.st.fg = fg;
+        if (btheme.opts.background and cl.st.bg.kind == .default) cl.st.bg = bgk;
+    }
+}
+
+fn boxInk(i: usize) Ink {
+    const t = T();
+    return switch (i % 4) {
+        0 => t.cpu_box,
+        1 => t.mem_box,
+        2 => t.net_box,
+        else => t.proc_box,
+    };
+}
+
+const superscript = [_][]const u8{ "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹" };
+
+/// The whole fleet view: boxes in a grid, then the footer (or `status`).
+pub fn draw(f: *Fleet, s: *Screen, status: []const u8) void {
+    var vis: [max_hosts]*Host = undefined;
+    var nv: usize = 0;
+    for (f.hosts) |*h| {
+        if (h.dup) continue;
+        vis[nv] = h;
+        nv += 1;
+    }
+    const avail_h = s.h -| 1;
+    var shown = nv;
+    // columns: two on wide screens, or when one column would leave boxes
+    // shorter than their content
+    const cols: usize = if (nv >= 2 and (s.w >= 160 or (s.w >= 100 and avail_h / nv < 6))) 2 else 1;
+    var rows = (shown + cols - 1) / @max(cols, 1);
+    // drop hosts that do not fit (each box needs 3 rows)
+    while (rows > 0 and avail_h / rows < 3) {
+        shown -= @min(shown, cols);
+        rows = (shown + cols - 1) / cols;
+    }
+    var y: usize = 0;
+    for (0..rows) |ri| {
+        const bh = avail_h / rows + @as(usize, if (ri < avail_h % rows) 1 else 0);
+        const first = ri * cols;
+        const in_row = @min(cols, shown - first);
+        var x: usize = 0;
+        for (0..in_row) |ci| {
+            const bw = s.w / in_row + @as(usize, if (ci < s.w % in_row) 1 else 0);
+            hostBox(s, .{ .x = x, .y = y, .w = bw, .h = bh }, vis[first + ci], first + ci);
+            x += bw;
+        }
+        y += bh;
+    }
+    // footer
+    if (s.h > 0) {
+        const fy = s.h - 1;
+        if (status.len > 0) {
+            _ = s.text(0, fy, status, st(T().available.e), s.w);
+        } else {
+            var b: [160]u8 = undefined;
+            var mb: [24]u8 = undefined;
+            const more: []const u8 = if (shown < nv) fmt(&mb, " · +{d} not shown", .{nv - shown}) else "";
+            const t = fmt(&b, "q quits · f host view · 1-{d} open a host · {d} hosts{s}", .{ @max(@min(f.hosts.len, 9), 1), nv, more });
+            _ = s.text(0, fy, t, Style.dim_, s.w);
+        }
+    }
+    paintTheme(s);
+}
+
+fn stateLabel(h: *const Host, buf: []u8) struct { t: []const u8, warn: bool } {
+    const now = sys.monoNs();
+    return switch (h.state) {
+        .live => if (h.have) blk: {
+            const age = (now -| h.last_frame_ns) / std.time.ns_per_s;
+            break :blk if (age > 2 * @as(u64, h.interval_s)) .{ .t = fmt(buf, "{d}s ago", .{age}), .warn = true } else .{ .t = "live", .warn = false };
+        } else .{ .t = "loading…", .warn = false },
+        .connecting => .{ .t = "connecting…", .warn = false },
+        .idle => .{ .t = if (h.have) "paused" else "", .warn = false },
+        .down => blk: {
+            const secs = @max(1, (h.reconnect_at_ns -| now + std.time.ns_per_s - 1) / std.time.ns_per_s);
+            break :blk .{ .t = if (h.have) fmt(buf, "lost · retrying in {d}s", .{secs}) else fmt(buf, "unreachable, retrying in {d}s", .{secs}), .warn = true };
+        },
+    };
+}
+
+fn hostBox(s: *Screen, r: Rect, h: *Host, i: usize) void {
+    if (r.w < 4 or r.h < 2) return;
+    const col = boxInk(i);
+    frame(s, r, col);
+    const num: []const u8 = if (h.idx < superscript.len) superscript[h.idx] else "";
+    const name = h.label();
+    const nl = @min(name.len, r.w -| 6);
+    var x: usize = 2;
+    x += tag(s, r, x, 0, col, &.{ .{ .t = num, .st = hiSt() }, .{ .t = name[0..nl], .st = titleSt() } });
+    var sb: [64]u8 = undefined;
+    const sl = stateLabel(h, &sb);
+    var pw: ?f64 = null;
+    if (h.have) pw = tui.App.powerOf(&h.info, &h.dir).total;
+    var end = r.w - 1;
+    if (pw) |w| {
+        var pb: [24]u8 = undefined;
+        var wb: [16]u8 = undefined;
+        const t = fmt(&pb, "↯{s}", .{tui.wattsStr(&wb, w)});
+        if (end > x + ulen(t) + 4) end -|= tagR(s, r, end, 0, col, &.{.{ .t = t, .st = st(T().available.e) }});
+    }
+    if (sl.t.len > 0 and end > x + ulen(sl.t) + 3) _ = tagR(s, r, end, 0, col, &.{.{ .t = sl.t, .st = if (sl.warn) warnSt() else gtext() }});
+    // bottom border: CPU model
+    if (h.info.get("cpu")) |model| if (r.h > 2) {
+        const ml = @min(model.len, r.w -| 8);
+        if (ml > 4) _ = tag(s, r, 2, r.h - 1, col, &.{.{ .t = model[0..ml], .st = gtext() }});
+    };
+    const in = (Reg{ .s = s, .r = r }).sub(1, 1, r.w - 2, r.h - 2);
+    if (in.r.w == 0 or in.r.h == 0) return;
+    if (!h.have) {
+        const msg = if (sl.t.len > 0) sl.t else "waiting…";
+        const m = msg[0..@min(msg.len, in.r.w)];
+        _ = in.text((in.r.w -| ulen(m)) / 2, in.r.h / 2, m, if (sl.warn) warnSt() else gtext());
+        return;
+    }
+    body(in, h);
+}
+
+fn body(in: Reg, h: *Host) void {
+    const d = &h.dir;
+    var gd: [tui.max_gpus]tui.GpuDesc = undefined;
+    const ng_all = tui.App.gpusOf(&h.info, &gd);
+    const H = in.r.h;
+    // rows by priority: CPU, RAM, info, first GPU, more GPUs
+    const has_ram = d.map.contains("mem.total");
+    var want_gpu = @min(ng_all, max_gpu_rows);
+    var left = H;
+    left -|= 1; // cpu
+    const ram_on = has_ram and left > 0;
+    if (ram_on) left -= 1;
+    const info_on = left > 0;
+    if (info_on) left -= 1;
+    want_gpu = @min(want_gpu, left);
+    left -= want_gpu;
+    const meters = 1 + @as(usize, if (ram_on) 1 else 0) + @as(usize, if (info_on) 1 else 0) + want_gpu;
+    var y: usize = 0;
+    // spare rows: CPU history above the meters, GPU mirrored below it
+    if (left >= 2) {
+        const gh = left;
+        const w = in.r.w;
+        const mirror = want_gpu > 0 and gh >= 4;
+        const up_h = if (mirror) gh - gh / 2 else gh;
+        in.graphAt(0, 0, w, up_h, &h.h_cpu, .{ .grad = T().cpu });
+        if (mirror) in.graphAt(0, up_h, w, gh - up_h, &h.h_gpu[0], .{ .grad = T().cpu, .dir = .down });
+        // labels over the graph's left edge
+        _ = in.text(0, 0, "cpu", gtext());
+        if (mirror) _ = in.text(0, gh - 1, "gpu", gtext());
+        y = gh;
+    }
+    _ = meters;
+    // CPU ■■■■■■ 42% ⣀⣤⣶ 66°C
+    {
+        var tb: [16]u8 = undefined;
+        const right: []const u8 = if (d.get("t.cpu")) |t| fmt(&tb, "{d:.0}°C", .{t}) else "";
+        meterRow(in.sub(0, y, in.r.w, 1), "CPU", d.get("cpu"), &h.h_cpu, right, T().cpu);
+        y += 1;
+    }
+    for (0..want_gpu) |gi| {
+        const g = gd[gi];
+        const pre = g.prefix[0..g.plen];
+        var k: [3][32]u8 = undefined;
+        const used = d.get(fmt(&k[0], "{s}.{s}", .{ pre, if (g.kind == .amd) "vram" else "mem" }));
+        const total = d.get(fmt(&k[1], "{s}.{s}", .{ pre, if (g.kind == .amd) "vramt" else "memt" }));
+        var rb: [40]u8 = undefined;
+        var b1: [16]u8 = undefined;
+        var b2: [16]u8 = undefined;
+        const right: []const u8 = if (used != null and total != null and total.? > 0) fmt(&rb, "{s}/{s}", .{ tui.human(&b1, used.? * 1048576, ""), tui.human(&b2, total.? * 1048576, "") }) else "";
+        var lb: [8]u8 = undefined;
+        const label = if (ng_all > 1) fmt(&lb, "GPU{d}", .{gi}) else "GPU";
+        meterRow(in.sub(0, y, in.r.w, 1), label, d.get(fmt(&k[2], "{s}.u", .{pre})), &h.h_gpu[gi], right, T().cpu);
+        y += 1;
+    }
+    if (ram_on) {
+        ramRow(in.sub(0, y, in.r.w, 1), d);
+        y += 1;
+    }
+    if (info_on) infoRow(in.sub(0, y, in.r.w, 1), h);
+}
+
+/// "LBL ■■■■■■ 42% ⣀⣤⣶ right": label, meter, %, optional history, right text
+/// (dropped first when narrow).
+fn meterRow(g: Reg, label: []const u8, pct: ?f64, hist: *const Hist, right_in: []const u8, grad: graph.Grad) void {
+    const w = g.r.w;
+    const lw: usize = @max(ulen(label), 3) + 1;
+    if (w < lw + 5) {
+        var pb: [8]u8 = undefined;
+        _ = g.text(0, 0, label, .{ .bold = true });
+        g.textR(w, 0, if (pct) |p| fmt(&pb, "{d:.0}%", .{p}) else "n/a", pctStyle(pct));
+        return;
+    }
+    var right = right_in;
+    if (w < lw + 5 + 4 + ulen(right) + 1) right = "";
+    const rw = if (right.len > 0) ulen(right) + 1 else 0;
+    const room = w - lw - 5 - rw;
+    const spark: usize = if (room >= 24) room / 3 else 0;
+    const mw = room -| (if (spark > 0) spark + 1 else 0);
+    _ = g.text(0, 0, label, .{ .bold = true });
+    if (mw > 0) g.meter(lw, mw, pct, grad);
+    var pb: [8]u8 = undefined;
+    g.textR(lw + mw + 5, 0, if (pct) |p| fmt(&pb, "{d:.0}%", .{p}) else "n/a", pctStyle(pct));
+    if (spark > 0) g.graphAt(lw + mw + 6, 0, spark, 1, hist, .{ .top = 100, .color = .value, .grad = grad, .baseline = T().inactive_fg });
+    if (right.len > 0) g.textR(w, 0, right, .{});
+}
+
+/// vitals' four memory kinds in the theme's hues (as the btop mem box).
+fn memInks() [4]Ink {
+    const t = T();
+    const u = t.used.e;
+    const cc = t.cached.e;
+    const comp = Ink.rgb(@intCast((@as(u16, u.r8()) + cc.r8()) / 2), @intCast((@as(u16, u.g8()) + cc.g8()) / 2), @intCast((@as(u16, u.b8()) + cc.b8()) / 2));
+    return .{ u, t.available.e, comp, t.cached.m };
+}
+
+/// RAM ■■■■■■■■ 33% 20.4G/62.7G with app / wired / comp / cache stacked.
+fn ramRow(g: Reg, d: *const tui.Dir) void {
+    const total = d.get("mem.total") orelse return;
+    const comp_name: ?[]const u8 = if (d.map.contains("mem.comp")) "mem.comp" else if (d.map.contains("zram.mem")) "zram.mem" else null;
+    var v: [4]f64 = .{ d.get("mem.app") orelse 0, d.get("mem.wired") orelse 0, if (comp_name) |cn| d.get(cn) orelse 0 else 0, 0 };
+    // hosts without the split: everything used is "app"
+    if (v[0] == 0 and v[1] == 0) v[0] = d.get("mem.used") orelse 0;
+    const free = d.get("mem.free") orelse 0;
+    const rest = @max(0, total - v[0] - v[1] - v[2] - free);
+    v[3] = @min(d.get("mem.cache") orelse rest, rest);
+    const used = v[0] + v[1] + v[2];
+    const pct = 100 * used / @max(total, 1);
+    const w = g.r.w;
+    var b1: [16]u8 = undefined;
+    var b2: [16]u8 = undefined;
+    var tb: [40]u8 = undefined;
+    var right = fmt(&tb, "{s}/{s}", .{ tui.human(&b1, used * 1048576, ""), tui.human(&b2, total * 1048576, "") });
+    if (w < 4 + 5 + 4 + ulen(right) + 1) right = "";
+    const rw = if (right.len > 0) ulen(right) + 1 else 0;
+    _ = g.text(0, 0, "RAM", .{ .bold = true });
+    const bw = w -| (4 + 5 + rw);
+    const inks = memInks();
+    if (bw > 0) {
+        var acc: f64 = 0;
+        var drawn: usize = 0;
+        for (0..4) |k| {
+            acc += v[k];
+            const upto: usize = @intFromFloat(@round(std.math.clamp(acc / total, 0, 1) * @as(f64, @floatFromInt(bw))));
+            while (drawn < upto) : (drawn += 1) g.put(4 + drawn, 0, 0x25A0, .{ .fg = inks[k] });
+        }
+        while (drawn < bw) : (drawn += 1) g.put(4 + drawn, 0, 0x25A0, .{ .fg = T().meter_bg });
+    }
+    var pb: [8]u8 = undefined;
+    if (w >= 4 + bw + 5) g.textR(4 + bw + 5, 0, fmt(&pb, "{d:.0}%", .{pct}), pctStyle(pct));
+    if (right.len > 0) g.textR(w, 0, right, .{});
+}
+
+/// "▼ 38K/s ▲ 14K/s · disk 12% · max 76°C · load 11.8", parts that do not
+/// fit are left out.
+fn infoRow(g: Reg, h: *Host) void {
+    const d = &h.dir;
+    var bufs: [4][48]u8 = undefined;
+    var parts: [4][]const u8 = undefined;
+    var np: usize = 0;
+    // network: physical interfaces only (as the main view's totals)
+    var rx: f64 = 0;
+    var tx: f64 = 0;
+    var any_net = false;
+    var disk: ?f64 = null;
+    var tmax: ?f64 = null;
+    for (d.names) |name| {
+        if (std.mem.startsWith(u8, name, "n.")) {
+            const is_rx = std.mem.endsWith(u8, name, ".rx");
+            if (!is_rx and !std.mem.endsWith(u8, name, ".tx")) continue;
+            var kb: [64]u8 = undefined;
+            const kind = h.info.get(fmt(&kb, "if.{s}", .{name[2 .. name.len - 3]})) orelse "";
+            if (!std.mem.eql(u8, kind, "ether") and !std.mem.eql(u8, kind, "wifi")) continue;
+            const v = d.get(name) orelse continue;
+            any_net = true;
+            if (is_rx) rx += v * 1024 else tx += v * 1024;
+        } else if (std.mem.startsWith(u8, name, "d.") and std.mem.endsWith(u8, name, ".u")) {
+            if (d.get(name)) |u| disk = @max(disk orelse 0, u);
+        } else if (std.mem.startsWith(u8, name, "t.") or (name.len > 3 and std.ascii.isDigit(name[1]) and std.mem.endsWith(u8, name, ".t"))) {
+            if (d.get(name)) |t| if (t > 0 and t < 150) {
+                tmax = @max(tmax orelse 0, t);
+            };
+        }
+    }
+    if (any_net) {
+        var b1: [16]u8 = undefined;
+        var b2: [16]u8 = undefined;
+        parts[np] = fmt(&bufs[np], "▼{s} ▲{s}", .{ tui.human(&b1, rx, "/s"), tui.human(&b2, tx, "/s") });
+        np += 1;
+    }
+    if (disk) |u| {
+        parts[np] = fmt(&bufs[np], "disk {d:.0}%", .{u});
+        np += 1;
+    }
+    if (tmax) |t| {
+        parts[np] = fmt(&bufs[np], "max {d:.0}°C", .{t});
+        np += 1;
+    }
+    if (d.get("load1")) |l| {
+        parts[np] = fmt(&bufs[np], "load {d:.1}", .{l});
+        np += 1;
+    }
+    var x: usize = 0;
+    for (parts[0..np], 0..) |t, i| {
+        const sep: usize = if (i > 0) 3 else 0;
+        if (x + sep + ulen(t) > g.r.w) continue;
+        if (i > 0 and x > 0) x += g.text(x, 0, " · ", gtext());
+        x += g.text(x, 0, t, .{});
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+fn fakeHost(gpa: Allocator, f: *Fleet, i: usize, kind: u8) !void {
+    const h = &f.hosts[i];
+    if (kind == 'x') {
+        h.state = .down;
+        h.reconnect_at_ns = sys.monoNs() + 4 * std.time.ns_per_s;
+        return;
+    }
+    const names = [_][]const u8{ "cpu", "load1", "t.cpu", "mem.total", "mem.used", "mem.free", "mem.app", "mem.wired", "mem.comp", "mem.cache", "g0.u", "g0.mem", "g0.memt", "g0.t", "g0.pw", "g0.pl", "p.pkg", "d.nvme0n1.u", "n.eno1.rx", "n.eno1.tx" };
+    try h.dir.reset(names.len);
+    for (names, 0..) |nm, k| {
+        try h.dir.set(k, nm, 1);
+        h.dir.vals[k] = @intCast(5 + (k * 37) % 90);
+    }
+    h.dir.vals[3] = 64000;
+    h.info.set(if (kind == 'g')
+        "host=gpu-box\ncpu=Ryzen 5 5600X 6-Core\ngpu.g0=RTX 3090\nif.eno1=ether\ninterval=1\n"
+    else
+        "host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n");
+    h.have = true;
+    h.state = .live;
+    h.last_frame_ns = sys.monoNs();
+    for (0..300) |_| pushHist(h);
+    _ = gpa;
+}
+
+test "fleet layout writes stay inside the screen at every size" {
+    const gpa = testing.allocator;
+    const hosts = [_]config.Host{
+        .{ .name = "local", .addr = "/nonexistent" },
+        .{ .name = "gpu-box", .addr = "127.0.0.1:1" },
+        .{ .name = "nas", .addr = "127.0.0.1:2" },
+        .{ .name = "away", .addr = "127.0.0.1:3" },
+    };
+    const f = try Fleet.init(gpa, &hosts);
+    defer f.deinit();
+    try fakeHost(gpa, f, 0, 'g');
+    try fakeHost(gpa, f, 1, 'g');
+    f.hosts[1].info.set("host=gpu-box2\ngpu.g0=RTX 3090\n");
+    try fakeHost(gpa, f, 2, 'n');
+    try fakeHost(gpa, f, 3, 'x');
+    var s = Screen{ .gpa = gpa };
+    defer s.deinit();
+    const sizes = [_][2]usize{ .{ 200, 55 }, .{ 120, 40 }, .{ 80, 24 }, .{ 40, 60 }, .{ 60, 40 }, .{ 30, 20 }, .{ 20, 5 }, .{ 160, 12 }, .{ 100, 10 } };
+    for (sizes) |sz| {
+        try s.resize(sz[0], sz[1]);
+        s.clear();
+        s.clipped = 0;
+        draw(f, &s, "");
+        if (s.clipped != 0) std.debug.print("fleet clipped at {d}x{d}: {d}\n", .{ sz[0], sz[1], s.clipped });
+        try testing.expectEqual(@as(usize, 0), s.clipped);
+    }
+}
+
+test "fleet hides a host that reports the same name as an earlier one" {
+    const gpa = testing.allocator;
+    const hosts = [_]config.Host{ .{ .name = "local", .addr = "/x" }, .{ .name = "mac", .addr = "/y" } };
+    const f = try Fleet.init(gpa, &hosts);
+    defer f.deinit();
+    f.hosts[0].info.set("host=MacBookPro\n");
+    f.hosts[1].info.set("host=MacBookPro\n");
+    f.markDup(&f.hosts[1]);
+    try testing.expect(!f.hosts[0].dup and f.hosts[1].dup);
+}

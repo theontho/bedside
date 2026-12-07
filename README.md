@@ -147,7 +147,19 @@ TUI keys: `q` quit · `tab`/`shift-tab` or `1`–`9` switch host · `-`/`+`
 (or `Z`/`z`) zoom out/in: live ↔ 1h ↔ 1d ↔ 1w ↔ 1mo · `←`/`→` (`h`/`l`) scroll back
 and forth · `L`/`g` back to live · `b` switch between the classic and the
 btop-style view · `s` one scale for download and upload (btop view) · `j`
-jobs view · `r` reconnect.
+jobs view · `f` fleet view · `r` reconnect.
+
+### Fleet view
+
+`f` (or `vitals --fleet`) shows every host in `[hosts]` at once, one box
+each: CPU, GPU and RAM meters with short histories, a CPU graph (GPU
+mirrored below) when there is room, power in the border, and network,
+busiest disk, hottest sensor and load on one line. It opens its own
+connection to each daemon while shown, retries unreachable hosts with the
+same backoff as the main view, and fills the graphs with the last few
+minutes on connect. A host listed twice (the local socket and its tailnet
+address) is shown once. `1`–`9` opens that host in the normal view; `f`
+goes back. `--dump WxH --fleet` renders it as text.
 
 ### btop-style view
 

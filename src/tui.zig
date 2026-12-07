@@ -12,6 +12,7 @@ const config = @import("config.zig");
 const collect = @import("collect.zig");
 const jobsview = @import("jobsview.zig");
 const btop = @import("btop.zig");
+const fleet = @import("fleet.zig");
 const c = sys.c;
 const Allocator = std.mem.Allocator;
 const Screen = term.Screen;
@@ -445,6 +446,9 @@ pub const App = struct {
     /// Live frame received while waiting for the prefill result; applied
     /// after the history so it stays in time order.
     pend_live: std.ArrayList(u8) = .empty,
+    /// Fleet view (f): every host at once over its own connections.
+    fleet: ?*fleet.Fleet = null,
+    show_fleet: bool = false,
 
     const max_cached = 10;
     const HostCache = struct {
@@ -836,8 +840,12 @@ pub const App = struct {
     // ------------------------------------------------------------ derivations
 
     pub fn gpus(app: *App, out: []GpuDesc) usize {
+        return gpusOf(&app.info, out);
+    }
+
+    pub fn gpusOf(info: *const Info, out: []GpuDesc) usize {
         var n: usize = 0;
-        var it = app.info.iter();
+        var it = info.iter();
         while (it.next()) |line| {
             if (!std.mem.startsWith(u8, line, "gpu.")) continue;
             const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
@@ -919,6 +927,12 @@ pub const App = struct {
     }
 
     pub fn power(app: *App, look: anytype) Power {
+        return powerOf(&app.info, look);
+    }
+
+    /// Power breakdown from a host's info and a value lookup (the fleet view
+    /// keeps one Info and Dir per host).
+    pub fn powerOf(info: *const Info, look: anytype) Power {
         var p = Power{};
         if (look.get("p.sys")) |sysw| {
             // macOS: whole-machine from the battery controller
@@ -957,7 +971,7 @@ pub const App = struct {
         var gsum: f64 = 0;
         var ng: usize = 0;
         var gd: [max_gpus]GpuDesc = undefined;
-        const n = app.gpus(&gd);
+        const n = gpusOf(info, &gd);
         for (gd[0..n]) |g| {
             var kb: [32]u8 = undefined;
             var lb: [32]u8 = undefined;
@@ -975,7 +989,7 @@ pub const App = struct {
         } else if (ng > 0) {
             p.total = gsum;
             p.label = "GPU only";
-            p.note = app.info.get("note.rapl") orelse "CPU power: RAPL is root-only (install vitals-rapl)";
+            p.note = info.get("note.rapl") orelse "CPU power: RAPL is root-only (install vitals-rapl)";
         } else if (pkg) |x| {
             p.total = x;
             p.label = "CPU";
@@ -1109,7 +1123,7 @@ pub const App = struct {
                 app.slow_painted = true; // "still waiting for data from …"
                 dirty = true;
             }
-            if ((app.cached_at != 0 or app.jobs.cached_at != 0) and sys.now() != last_age_s) {
+            if ((app.cached_at != 0 or app.jobs.cached_at != 0 or app.show_fleet) and sys.now() != last_age_s) {
                 last_age_s = sys.now(); // the "cached Ns ago" label ticks
                 dirty = true;
             }
@@ -1119,17 +1133,19 @@ pub const App = struct {
                 app.frames += 1;
                 dirty = false;
             }
-            var pfds: [3]c.pollfd = undefined;
+            // stdin, wake pipe, the main connection (fd -1 when there is
+            // none: poll skips it), then the fleet view's connections
+            var pfds: [3 + fleet.max_hosts]c.pollfd = undefined;
             var np: usize = 0;
             pfds[np] = .{ .fd = 0, .events = c.POLL.IN, .revents = 0 };
             np += 1;
             pfds[np] = .{ .fd = app.wake[0], .events = c.POLL.IN, .revents = 0 };
             np += 1;
-            if (app.conn) |cn| {
-                pfds[np] = .{ .fd = cn.fd, .events = c.POLL.IN, .revents = 0 };
-                np += 1;
-            }
+            pfds[np] = .{ .fd = if (app.conn) |cn| cn.fd else -1, .events = c.POLL.IN, .revents = 0 };
+            np += 1;
+            if (app.fleet) |f| np += f.fds(pfds[3..]);
             var timeout: c_int = 1000;
+            if (app.fleet) |f| timeout = @min(timeout, f.timeoutMs());
             if (app.local != null) {
                 const now = sys.monoNs();
                 timeout = if (next_local_ns > now) @intCast((next_local_ns - now) / std.time.ns_per_ms + 1) else 0;
@@ -1154,7 +1170,11 @@ pub const App = struct {
                 _ = c.read(app.wake[0], &wb, wb.len);
                 dirty = true;
             }
-            if (np == 3 and pfds[2].revents & (c.POLL.IN | c.POLL.HUP) != 0) {
+            if (app.fleet) |f| {
+                if (f.handle(pfds[3..np]) and app.show_fleet) dirty = true;
+                if (f.tick() and app.show_fleet) dirty = true;
+            }
+            if (app.conn != null and pfds[2].revents & (c.POLL.IN | c.POLL.HUP) != 0) {
                 var cn = &app.conn.?;
                 // timeout/interrupt: nothing new yet, the liveness check decides
                 if (cn.fill(0)) |alive| {
@@ -1237,8 +1257,11 @@ pub const App = struct {
                     if (app.mode != .live) app.z_dirty = true;
                 },
                 's', 'S' => app.net_sync = !app.net_sync,
+                'f', 'F' => app.toggleFleet(),
                 '1'...'9' => {
                     const idx: usize = k - '1';
+                    // in the fleet view a number opens that host
+                    if (app.show_fleet and idx < app.hosts.items.len) app.toggleFleet();
                     if (idx < app.hosts.items.len and idx != app.host_i) {
                         app.host_i = idx;
                         app.connectHost();
@@ -1249,6 +1272,20 @@ pub const App = struct {
             changed = true;
         }
         return changed;
+    }
+
+    /// Show or leave the fleet view; its connections are open only while
+    /// it is shown.
+    pub fn toggleFleet(app: *App) void {
+        if (app.show_fleet) {
+            app.show_fleet = false;
+            if (app.fleet) |f| f.close();
+            app.layout.valid = false;
+            return;
+        }
+        if (app.fleet == null) app.fleet = fleet.Fleet.init(app.gpa, app.hosts.items) catch return;
+        app.fleet.?.open();
+        app.show_fleet = true;
     }
 
     fn nextHost(app: *App) void {
@@ -1293,6 +1330,7 @@ pub const App = struct {
             _ = s.text(0, 0, "vitals: too small", Style.dim_, s.w);
             return;
         }
+        if (app.show_fleet) if (app.fleet) |f| return fleet.draw(f, s, app.status_msg[0..app.status_len]);
         if (app.show_jobs) {
             app.jobs.price = app.info.num("price_per_kwh");
             app.jobs.currency = app.info.get("currency") orelse "$";
@@ -2065,13 +2103,15 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
     const w = try std.fmt.parseInt(usize, spec[0..x], 10);
     const h = try std.fmt.parseInt(usize, spec[x + 1 ..], 10);
     try app.scr.resize(w, h);
-    app.connectHost();
+    if (!app.show_fleet) app.connectHost();
     var out = sys.Out{};
     defer out.flush();
     for (0..frames) |_| {
+        // fleet: one live frame from every host, at most 3 s
+        if (app.show_fleet) if (app.fleet) |f| f.gather(3000);
         // gather ~2 samples
         const until = sys.monoNs() + 2500 * std.time.ns_per_ms;
-        while (sys.monoNs() < until) {
+        while (!app.show_fleet and sys.monoNs() < until) {
             if (app.local != null) {
                 app.localSample();
                 sys.sleepMs(app.interval_s * 1000);
@@ -2140,6 +2180,7 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
         app.pend_live.deinit(gpa);
         app.stopLocal();
         if (app.conn) |*cn| cn.deinit();
+        if (app.fleet) |f| f.deinit();
         app.hosts.deinit(gpa);
     }
     try app.hosts.append(gpa, .{ .name = "local", .addr = cfg.socket });
@@ -2155,6 +2196,7 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
             app.host_i = app.hosts.items.len - 1;
         }
     }
+    if (fleet_start) app.toggleFleet();
     if (dump_spec) |spec| {
         if (dump_zoom > 0) app.mode = @enumFromInt(dump_zoom);
         if (dump_jobs) app.show_jobs = true;
@@ -2177,3 +2219,5 @@ pub var dump_jobs: bool = false;
 /// --dump-ansi: the dump keeps its colours (truecolor SGR per style change)
 pub var dump_ansi: bool = false;
 pub var style_override: ?[]const u8 = null;
+/// --fleet: start in the fleet view
+pub var fleet_start: bool = false;
