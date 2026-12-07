@@ -433,6 +433,12 @@ pub const App = struct {
     /// A connection attempt is in progress (painted as "connecting to …").
     connecting: bool = false,
     connect_ns: u64 = 0,
+    // automatic reconnection: when the daemon connection drops, goes silent
+    // or cannot be made, retry with backoff (1 s doubling to 10 s); while the
+    // local daemon is down, sample locally and keep retrying
+    reconnect_at_ns: u64 = 0,
+    backoff_ms: u64 = 0,
+    last_frame_ns: u64 = 0,
     /// The terminal is set up (connect progress can be painted).
     tty: bool = false,
     slow_painted: bool = false,
@@ -572,16 +578,22 @@ pub const App = struct {
         defer app.connecting = false;
         const h = app.hosts.items[app.host_i];
         const fd = proto.connect(h.addr) catch {
+            const wait = app.scheduleReconnect();
             if (app.host_i == 0) {
                 app.startLocal() catch {};
-                app.setStatus("no daemon on {s}: sampling locally", .{h.addr});
+                app.setStatus("no daemon on {s}: sampling locally, retrying in {d}s", .{ h.addr, wait });
             } else {
-                app.setStatus("cannot connect to {s} ({s})", .{ h.name, h.addr });
-                app.info.set("");
-                app.dir.reset(0) catch {};
+                app.setStatus("cannot connect to {s} ({s}); retrying in {d}s (r now)", .{ h.name, h.addr, wait });
+                if (!app.have_data) {
+                    app.info.set("");
+                    app.dir.reset(0) catch {};
+                }
             }
             return;
         };
+        app.reconnect_at_ns = 0;
+        app.backoff_ms = 0;
+        app.last_frame_ns = sys.monoNs();
         app.stopLocal();
         app.conn = .{ .fd = fd, .gpa = app.gpa };
         var b = codec.Buf.init(app.gpa);
@@ -600,6 +612,20 @@ pub const App = struct {
             app.onLive(app.pend_live.items) catch {};
             app.pend_live.clearRetainingCapacity();
         }
+    }
+
+    /// Arm the next reconnection attempt; returns the wait in seconds.
+    fn scheduleReconnect(app: *App) u64 {
+        app.backoff_ms = if (app.backoff_ms == 0) 1000 else @min(app.backoff_ms * 2, 10_000);
+        app.reconnect_at_ns = sys.monoNs() + app.backoff_ms * std.time.ns_per_ms;
+        return app.backoff_ms / 1000;
+    }
+
+    fn connLost(app: *App, why: []const u8) void {
+        if (app.conn) |*cn| cn.deinit();
+        app.conn = null;
+        const wait = app.scheduleReconnect();
+        app.setStatus("daemon connection {s}; reconnecting in {d}s (r now)", .{ why, wait });
     }
 
     fn startLocal(app: *App) !void {
@@ -1108,7 +1134,15 @@ pub const App = struct {
                 const now = sys.monoNs();
                 timeout = if (next_local_ns > now) @intCast((next_local_ns - now) / std.time.ns_per_ms + 1) else 0;
             }
+            if (app.reconnect_at_ns != 0) {
+                const now = sys.monoNs();
+                const until: c_int = if (app.reconnect_at_ns > now) @intCast((app.reconnect_at_ns - now) / std.time.ns_per_ms + 1) else 0;
+                timeout = @min(timeout, until);
+            }
             _ = c.poll(&pfds, @intCast(np), timeout);
+            // the terminal went away (hangup, closed or invalid fd): leave
+            // instead of spinning on a poll that returns at once
+            if (pfds[0].revents & (c.POLL.HUP | c.POLL.ERR | c.POLL.NVAL) != 0 and pfds[0].revents & c.POLL.IN == 0) break;
             if (pfds[0].revents & c.POLL.IN != 0) {
                 var kb: [64]u8 = undefined;
                 const n = c.read(0, &kb, kb.len);
@@ -1122,12 +1156,30 @@ pub const App = struct {
             }
             if (np == 3 and pfds[2].revents & (c.POLL.IN | c.POLL.HUP) != 0) {
                 var cn = &app.conn.?;
-                const alive = cn.fill(0) catch true;
-                if (!alive) {
-                    app.setStatus("daemon connection closed; press r to reconnect", .{});
-                    cn.deinit();
-                    app.conn = null;
-                } else app.drainFrames();
+                // timeout/interrupt: nothing new yet, the liveness check decides
+                if (cn.fill(0)) |alive| {
+                    if (!alive) {
+                        app.connLost("closed");
+                    } else {
+                        app.last_frame_ns = sys.monoNs();
+                        app.drainFrames();
+                    }
+                } else |_| {}
+                dirty = true;
+            }
+            // a connection that silently died (network change, sleep) sends
+            // nothing: live frames arrive every interval, so give up after 3
+            // intervals or 10 s, whichever is longer
+            if (app.conn != null) {
+                const quiet = @max(3 * @as(u64, app.interval_s) * std.time.ns_per_s, 10 * std.time.ns_per_s);
+                if (sys.monoNs() -| app.last_frame_ns > quiet) {
+                    app.connLost("went silent");
+                    dirty = true;
+                }
+            }
+            if (app.reconnect_at_ns != 0 and sys.monoNs() >= app.reconnect_at_ns) {
+                app.reconnect_at_ns = 0;
+                app.connectHost();
                 dirty = true;
             }
             if (app.local != null and sys.monoNs() >= next_local_ns) {
@@ -1174,7 +1226,11 @@ pub const App = struct {
                     app.show_jobs = !app.show_jobs;
                     app.jobs.last_req_ns = 0;
                 },
-                'r' => app.connectHost(),
+                'r' => {
+                    app.backoff_ms = 0;
+                    app.reconnect_at_ns = 0;
+                    app.connectHost();
+                },
                 'b', 'B' => {
                     app.style = if (app.style == .classic) .btop else .classic;
                     app.layout.valid = false;

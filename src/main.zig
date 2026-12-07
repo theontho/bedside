@@ -14,6 +14,7 @@ const usage =
     \\vitals: compact system stats daemon and TUI
     \\
     \\usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
+    \\       vitals --version | --help
     \\              [--style btop|classic]                   TUI look (b toggles it; config: style)
     \\       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
     \\       vitals status                                     daemon and storage status
@@ -57,6 +58,34 @@ pub fn main(init: std.process.Init.Minimal) !void {
         sys.writeAll(1, usage) catch {};
         return;
     }
+    if (args.flag("-V") or args.flag("--version")) {
+        sys.writeAll(1, "vitals " ++ daemon.version_string ++ "\n") catch {};
+        return;
+    }
+    // reject unknown options rather than ignoring them (an unknown flag used
+    // to fall through to the TUI, which then ran without a terminal)
+    {
+        const with_value = [_][]const u8{ "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--until", "--zoom", "-n" };
+        const flags = [_][]const u8{ "--jobs", "--json", "--wall", "--csv" };
+        var i: usize = 0;
+        while (i < args.list.len) : (i += 1) {
+            const x = args.list[i];
+            if (x.len < 2 or x[0] != '-') continue;
+            const name = if (std.mem.indexOfScalar(u8, x, '=')) |e| x[0..e] else x;
+            var known = false;
+            for (with_value) |o| if (std.mem.eql(u8, o, name)) {
+                known = true;
+                if (name.len == x.len) i += 1; // skip its value
+            };
+            for (flags) |o| if (std.mem.eql(u8, o, x)) {
+                known = true;
+            };
+            if (!known) {
+                sys.eprint("vitals: unknown option {s}\n\n{s}", .{ x, usage });
+                std.process.exit(2);
+            }
+        }
+    }
     var cfg = config.load(gpa, args.opt("--config")) catch |e| {
         sys.eprint("vitals: config: {s}\n", .{@errorName(e)});
         std.process.exit(2);
@@ -72,6 +101,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const eql = std.mem.eql;
     if (eql(u8, cmd, "tui")) {
         const tui = @import("tui.zig");
+        if (args.opt("--dump") == null and args.opt("--dump-ansi") == null and
+            (std.c.isatty(0) == 0 or std.c.isatty(1) == 0))
+        {
+            sys.eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n", .{});
+            std.process.exit(2);
+        }
         tui.dump_ansi = args.opt("--dump-ansi") != null;
         tui.dump_spec = args.opt("--dump") orelse args.opt("--dump-ansi");
         if (args.opt("--zoom")) |z| tui.dump_zoom = std.fmt.parseInt(u8, z, 10) catch 0;
