@@ -87,6 +87,12 @@ the Zig binary for imports.
 | mac | LaunchAgent `com.theontho.vitals-objc` (log `~/Library/Logs/vitals-objc.log`) | `~/.local/state/vitals-objc` | `~/.local/state/vitals-objc/sock` | tailnet IP `:7785` |
 | gpu-box, nas | systemd user unit `vitals-objc.service` | `~/.local/state/vitals-objc` | `$XDG_RUNTIME_DIR/vitals-objc.sock` | tailnet IP `:7785` |
 
+The service files are in `contrib/`. The LaunchAgent uses ProcessType
+Standard and normal I/O priority, because Background starved the daemon
+under heavy load. In the systemd unit, replace `TAILNET_IP`. Install the
+binary with `install -m 0755 build/vitals-objc ~/.local/bin/vitals-objc.new &&
+mv -f ~/.local/bin/vitals-objc.new ~/.local/bin/vitals-objc`.
+
 The binary is `~/.local/bin/vitals-objc`. Example:
 `vitals-objc --host 100.86.204.19:7785`, or `vitals-zig --host 100.86.204.19:7785`.
 
