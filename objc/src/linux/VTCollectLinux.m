@@ -77,6 +77,9 @@ static uint64_t subs(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 static int64_t milli_to_unit(int64_t v) { return vt_div_floor(vt_sat_add(v, 500), 1000); }
 static int64_t kib_to_mib(uint64_t kb) { return u2i(kb / 1024 + (kb % 1024 >= 512)); }
 
+// NAME_MAX, as Zig main: longer device names are skipped rather than cut.
+static BOOL name_fits(NSString *name) { return VTBytes(name).length <= 255; }
+
 static BOOL same_bytes(NSData *d, VTText t) { return d.length == t.n && (t.n == 0 || memcmp(d.bytes, t.p, t.n) == 0); }
 
 @implementation VTLinuxCollector {
@@ -258,8 +261,8 @@ static NSString *_Nullable link_base(NSString *path) {
         size_t slot = _nct++;
         _ctFds[slot] = fd;
         for (size_t cpu = 0; cpu < MAX_CORES; cpu++) {
-            // Zig reads core_id and physical_package_id into one buffer, so it
-            // compares the package id twice; this follows the stated intent.
+            // as Zig main readCpuTopo: core_id and physical_package_id read
+            // separately, a missing package id counts as 0
             uint64_t cid, ppid;
             if (!topo_value(cpu, @"core_id", &cid)) break;
             if (!topo_value(cpu, @"physical_package_id", &ppid) || ppid == UINT64_MAX) ppid = 0;
@@ -317,7 +320,7 @@ static VTText text_of(NSData *d) { return vt_text(d.bytes, d.length); }
         BOOL bad = NO;
         for (size_t k = 0; k < VT_ARRAY_LEN(skip); k++)
             if (vt_text_starts(text_of(b), skip[k])) bad = YES;
-        if (bad) continue;
+        if (bad || !name_fits(name)) continue;
         if (!VTPathExists([NSString stringWithFormat:@"/sys/block/%@/device", name])) continue;
         VTLinuxDisk *d = [self findDisk:text_of(b)];
         if (!d) {
@@ -339,6 +342,7 @@ static VTText text_of(NSData *d) { return vt_text(d.bytes, d.length); }
     if (!names) return;
     for (VTLinuxNet *n in _nets) n->seen = NO;
     for (NSString *name in names) {
+        if (!name_fits(name)) continue;
         NSString *kind;
         if ([name hasPrefix:@"tailscale"]) {
             kind = @"tailscale";
@@ -370,6 +374,7 @@ static VTText text_of(NSData *d) { return vt_text(d.bytes, d.length); }
 }
 
 - (void)addTemp:(NSString *)name path:(NSString *)path {
+    if (!name_fits(name)) return;
     for (VTLinuxTemp *t in _temps)
         if ([t->name isEqualToString:name]) return;
     if (_temps.count == MAX_ITEMS) return;
@@ -758,7 +763,7 @@ static VTText text_of(NSData *d) { return vt_text(d.bytes, d.length); }
     BOOL havePrev = _prevNs != 0;
     double dt = havePrev ? (double)(nowNs - _prevNs) / 1e9 : 0;
     _shared.dtS = dt;
-    _shared.busyUs = 0; // Zig keeps the previous value when /proc/stat fails
+    _shared.busyUs = 0; // as Zig main: a failed /proc/stat read counts no busy time
 
     [self sampleCpu:s dt:dt];
     [self mark:P_STAT since:&pt];

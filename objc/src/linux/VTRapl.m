@@ -263,9 +263,7 @@ static BOOL tok_u64(VTFields *f, uint64_t *v) {
         has[i] = NO;
         w[i] = 0;
         if (he[i] && _hasPrev[i] && dt > 0.05) {
-            uint64_t cur = e[i], p = _prev[i], d;
-            if (cur >= p) d = cur - p;
-            else d = _max[i] > p ? _max[i] - p + cur : 0; // counter wrapped
+            uint64_t d = vt_wrap_delta(e[i], _prev[i], _max[i]);
             w[i] = (double)d / 1e6 / dt;
             has[i] = YES;
         }

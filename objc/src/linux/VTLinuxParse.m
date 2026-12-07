@@ -347,6 +347,19 @@ BOOL vt_core_label(const char *label, size_t n, uint32_t *out) {
     return YES;
 }
 
+uint64_t vt_wrap_delta(uint64_t cur, uint64_t prev, uint64_t max) {
+    if (cur >= prev) return cur - prev;
+    if (max == 0 || prev > max) return 0;
+    return sat_addu(cur, max - prev);
+}
+
+size_t vt_utf8_prefix(const char *s, size_t n, size_t max) {
+    if (n <= max) return n;
+    size_t k = max;
+    while (k > 0 && ((unsigned char)s[k] & 0xC0) == 0x80) k--;
+    return k;
+}
+
 BOOL vt_parse_gpu_metrics_v2(const uint8_t *b, size_t n, VTApuSplit *out) {
     if (n < 64 || b[2] != 2) return NO;
     uint16_t sock = vt_le16(b + 40), cpu = vt_le16(b + 42), soc = vt_le16(b + 44), gfx = vt_le16(b + 46);
@@ -440,6 +453,12 @@ NSString *VTCleanCpuName(const char *raw, size_t len) {
         if (hit) continue;
         if (n < sizeof tmp) tmp[n++] = raw[i];
         i++;
+    }
+    if (n == sizeof tmp) {
+        // cut at tmp's end: drop a trailing partial UTF-8 sequence (as Zig main,
+        // this also drops a complete multi-byte character ending exactly there)
+        while (n > 0 && ((unsigned char)tmp[n - 1] & 0xC0) == 0x80) n--;
+        if (n > 0 && (unsigned char)tmp[n - 1] >= 0xC0) n--;
     }
     // keep the first four words, within 48 bytes
     size_t o = 0, words = 0, k = 0, cap = sizeof out;

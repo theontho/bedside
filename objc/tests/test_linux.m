@@ -247,7 +247,37 @@ TEST(linux_agent_kind_and_cpu_name) {
     NSString *cut = CN("\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9"
                        "\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9\xc3\xa9x");
     CHECK(VTBytes(cut).length == 48 && [cut hasPrefix:@"é"]);
+    // 256-byte work buffer ending inside 'é' (Zig main: the partial sequence
+    // is dropped before splitting into words)
+    {
+        char raw[300];
+        memset(raw, 'a', 255);
+        raw[255] = '\xc3';
+        raw[256] = '\xa9';
+        NSString *c2 = VTCleanCpuName(raw, 257);
+        CHECK(VTBytes(c2).length == 48 && [c2 hasPrefix:@"aaa"]);
+    }
 #undef CN
+}
+
+// Zig main: wrapDelta and utf8Prefix
+TEST(linux_wrap_delta_and_utf8_prefix) {
+    CHECK(vt_wrap_delta(15, 10, 100) == 5);
+    CHECK(vt_wrap_delta(5, 90, 100) == 15);
+    CHECK(vt_wrap_delta(5, 90, 0) == 0);
+    CHECK(vt_wrap_delta(5, 500, 100) == 0); // previous above the stated maximum
+    CHECK(vt_wrap_delta(UINT64_MAX, 1, UINT64_MAX) == UINT64_MAX - 1);
+    CHECK(vt_utf8_prefix("ab", 2, 5) == 2);
+    CHECK(vt_utf8_prefix("a\xc3\xa9", 3, 2) == 1);
+    CHECK(vt_utf8_prefix("a\xc3\xa9" "b", 4, 3) == 3);
+    CHECK(vt_utf8_prefix("\xe2\x82\xac", 3, 2) == 0);
+    CHECK(vt_utf8_prefix("abc", 3, 0) == 0);
+    char lng[300];
+    memset(lng, 'u', sizeof lng);
+    lng[254] = '\xe2';
+    lng[255] = '\x82';
+    lng[256] = '\xac';
+    CHECK(vt_utf8_prefix(lng, sizeof lng, 255) == 254);
 }
 
 // Random and mutated input through every parser (run under ASan + UBSan).
@@ -540,6 +570,31 @@ TEST(linux_jobs_hostile_state) {
         CHECK(VTJSONParse(j) != nil);
         CHECK([VTStringFromData(j) rangeOfString:@"\"lease\":\"Lx\""].location != NSNotFound);
         CHECK([t seriesForKey:VTBytes(@"nope")] != nil);
+    }
+    // well-formed state with a label straddling 255 bytes, an absurd grant and
+    // an extreme retention (Zig main: utf8Prefix cut, grantTime, now -| retention)
+    NSMutableString *label = [NSMutableString string];
+    for (int i = 0; i < 254; i++) [label appendString:@"a"];
+    [label appendString:@"é"];
+    put(ac, @"state.json", [NSString stringWithFormat:@"{\"leases\": [{\"id\": \"Lx\", \"label\": \"%@\", "
+                                                     @"\"granted\": 1e300}]}", label]);
+    put([data stringByAppendingPathComponent:@"jobs"], @"live.state", @"");
+    put([data stringByAppendingPathComponent:@"jobs"], @"9223372036854775807.vjs", @"x");
+    put(scope, @"cpu.stat", @"usage_usec 5\n");
+    cfg.jobsRetention = INT64_MAX;
+    @autoreleasepool {
+        VTRegistry *reg = [VTRegistry new];
+        id<VTCollector> col = VTCollectorCreate(reg);
+        VTJobTracker *t = [VTJobTracker trackerWithConfig:cfg collector:col];
+        int64_t now = VTNowS();
+        now -= now % 2;
+        [t tick:now collector:col];
+        NSMutableData *j = [NSMutableData data];
+        [t appendJSON:j since:1];
+        CHECK(VTJSONParse(j) != nil);
+        NSString *js = VTStringFromData(j);
+        NSString *want = [NSString stringWithFormat:@"\"%@\"", [label substringToIndex:254]];
+        CHECK([js rangeOfString:want].location != NSNotFound);
     }
     rm_tree(root);
 }

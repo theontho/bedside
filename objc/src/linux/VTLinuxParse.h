@@ -117,6 +117,13 @@ void vt_parse_cpu_stat(const char *text, size_t n, VTCgCpuStat *c);
 void vt_parse_io_stat(const char *text, size_t n, uint64_t out[_Nonnull 2]); // rbytes, wbytes
 BOOL vt_cgroup_v2_path(const char *text, size_t n, VTText *out);
 
+// Increase of a counter that wraps at `max` (RAPL energy_uj); 0 when the
+// range is unknown or the previous value lies above it (Zig main wrapDelta).
+uint64_t vt_wrap_delta(uint64_t cur, uint64_t prev, uint64_t max);
+// Length of the longest prefix of s[0..n) of at most max bytes that does not
+// end inside a UTF-8 sequence (Zig main sys.utf8Prefix).
+size_t vt_utf8_prefix(const char *s, size_t n, size_t max);
+
 // ------------------------------------------------------------ collector helpers
 
 // 0 claude, 1 codex, 2 node, -1 other (from /proc/PID/comm, trimmed).

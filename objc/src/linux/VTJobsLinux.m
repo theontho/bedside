@@ -143,6 +143,27 @@ static void mark(int slot, uint64_t *t) {
     *t = n;
 }
 
+static int64_t sat_sub(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_sub_overflow(a, b, &r)) return b < 0 ? INT64_MAX : INT64_MIN;
+    return r;
+}
+
+// Unix time of a lease's grant (a float from state.json), or `now` when it is
+// missing or implausible (Zig main grantTime: satI64 then saneTime).
+static int64_t grant_time(double g, int64_t now) {
+    if (!(g > 0)) return now;
+    int64_t t = g >= 0x1p63 ? INT64_MAX : (int64_t)g;
+    return VT_SANE_TIME(t) ? t : now;
+}
+
+// Lease strings are cut to 255 bytes on a UTF-8 boundary (Zig main Str).
+static NSString *cut255(NSString *s) {
+    NSData *b = VTBytes(s);
+    if (b.length <= 255) return s;
+    return VTString(b.bytes, vt_utf8_prefix(b.bytes, b.length, 255));
+}
+
 static uint64_t subs(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 
 // ------------------------------------------------------------ JSON helpers
@@ -319,24 +340,30 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
         if (![o isKindOfClass:[NSDictionary class]]) continue;
         NSDictionary *d = o;
         VTLinuxLease *l = [VTLinuxLease new];
-        l.leaseId = VTJSONStr(d[@"id"]);
-        l.agent = VTJSONStr(d[@"agent"]);
-        l.label = VTJSONStr(d[@"label"]);
-        l.repo = VTJSONStr(d[@"repo"]);
-        l.runUnit = VTJSONStr(d[@"run_unit"]);
-        l.unit = VTJSONStr(d[@"unit"]);
+        l.leaseId = cut255(VTJSONStr(d[@"id"]));
+        l.agent = cut255(VTJSONStr(d[@"agent"]));
+        l.label = cut255(VTJSONStr(d[@"label"]));
+        l.repo = cut255(VTJSONStr(d[@"repo"]));
+        l.runUnit = cut255(VTJSONStr(d[@"run_unit"]));
+        l.unit = cut255(VTJSONStr(d[@"unit"]));
         l.cores = VTJSONNum(d[@"cores"]);
         l.mem = VTJSONNum(d[@"mem"]);
         l.granted = VTJSONNum(d[@"granted"]);
-        NSMutableArray<NSString *> *locks = [NSMutableArray array];
+        // Zig joins the locks into 96 bytes and stops at the first that does
+        // not fit (after the "gpu" check of that lock)
+        NSMutableData *locks = [NSMutableData data];
         id lk = d[@"locks"];
         if ([lk isKindOfClass:[NSArray class]])
             for (id x in (NSArray *)lk) {
                 if (![x isKindOfClass:[NSString class]]) continue;
                 if ([x isEqualToString:@"gpu"]) l.gpuLock = YES;
-                [locks addObject:x];
+                NSData *xb = VTBytes(x);
+                size_t add = xb.length + (locks.length ? 1 : 0);
+                if (locks.length + add > 96) break;
+                if (locks.length) [locks appendBytes:"," length:1];
+                [locks appendData:xb];
             }
-        l.locks = [locks componentsJoinedByString:@","];
+        l.locks = VTStringFromData(locks);
         if (l.leaseId.length) [out addObject:l];
     }
     _leases = out;
@@ -381,9 +408,7 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
     }
     VTLinuxJob *j = [VTLinuxJob new];
     j.lease = lease;
-    // granted comes from another program's file: only a sane time is used
-    double g = lease.granted;
-    j->start = (g > 0 && g < 4e18 && VT_SANE_TIME((int64_t)g)) ? (int64_t)g : now;
+    j->start = grant_time(lease.granted, now);
     j->seenStart = now;
     j->lastSeen = now;
     j.unit = unit;
@@ -403,6 +428,8 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
             BOOL isScope = [unit hasPrefix:@"agent-coord-L"] && [unit hasSuffix:@".scope"];
             BOOL isService = [unit hasSuffix:@".service"] && ![unit isEqualToString:@"agent-coord.service"];
             if (!isScope && !isService) continue;
+            // NAME_MAX: a unit name is kept whole so findJob matches it again
+            if (VTBytes(unit).length > 255) continue;
             VTLinuxJob *existing = [self findJob:unit];
             if (existing) {
                 existing->lastSeen = now;
@@ -546,7 +573,7 @@ static uint64_t tok_u(const char **p, const char *end) {
 }
 
 - (void)retention:(int64_t)now {
-    int64_t cutoff = vt_wsub(now, _cfg.jobsRetention);
+    int64_t cutoff = sat_sub(now, _cfg.jobsRetention); // Zig: now -| retention
     for (NSString *name in VTListDir(_jobsDir) ?: @[]) {
         NSData *nb = VTBytes(name);
         const char *s = nb.bytes;
@@ -554,8 +581,8 @@ static uint64_t tok_u(const char **p, const char *end) {
         BOOL old = NO;
         int64_t v;
         if ([name hasSuffix:@".vjs"]) {
-            if (!vt_parse_i64(s, n - 4, &v) || !VT_SANE_TIME(v)) continue;
-            old = v + 86400 < cutoff;
+            if (!vt_parse_i64(s, n - 4, &v)) continue;
+            old = vt_sat_add(v, 86400) < cutoff;
         } else if ([name hasSuffix:@".jsonl"] && n == 13) {
             // YYYY-MM.jsonl: drop when the whole month is past the cutoff
             int64_t y, m;

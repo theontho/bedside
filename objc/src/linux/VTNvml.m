@@ -1,5 +1,6 @@
 // NVML through dlopen (port of nvml.zig via the C port).
 #import "VTNvml.h"
+#import "VTLinuxParse.h"
 
 #include <dlfcn.h>
 #include <stdlib.h>
@@ -93,8 +94,8 @@ static const char *strip(const char *s, const char *prefix) {
         const char *name = "NVIDIA GPU";
         if (f.name && f.name(h, buf, sizeof buf - 1) == 0) name = buf;
         name = strip(strip(name, "NVIDIA "), "GeForce ");
-        // Zig keeps 64 bytes of the name
-        size_t nl = strnlen(name, 64);
+        // Zig keeps 63 bytes, cut on a UTF-8 boundary
+        size_t nl = vt_utf8_prefix(name, strlen(name), 63);
         [nv->_names addObject:VTString(name, nl)];
     }
     return nv->_names.count ? nv : nil;
