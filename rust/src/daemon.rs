@@ -461,6 +461,16 @@ impl<'a> Daemon<'a> {
             }
             self.clients[i].out = out;
             start += 4 + len;
+            // A client that sends requests without reading the answers must
+            // not grow the daemon's memory: once its unread output is over
+            // the cap, stop answering its further requests and drop it.
+            if self.clients[i].out.len() > MAX_OUT {
+                self.clients[i].flush();
+                if self.clients[i].out.len() > MAX_OUT || self.clients[i].dead {
+                    self.clients[i].dead = true;
+                    return;
+                }
+            }
         }
         let c = &mut self.clients[i];
         c.inbuf = inbuf;
@@ -489,13 +499,11 @@ impl<'a> Daemon<'a> {
                 let (start, stop) = (r.i64le().map_err(|_| "Corrupt")?, r.i64le().map_err(|_| "Corrupt")?);
                 let step = r.u32le().map_err(|_| "Corrupt")?.max(1);
                 let n = r.u16le().map_err(|_| "Corrupt")?;
-                if stop <= start || (stop - start) / step as i64 > 200_000 {
-                    return Err("BadRange");
-                }
                 let mut names = Vec::with_capacity(n as usize);
                 for _ in 0..n {
                     names.push(proto::read_str16(&mut r).map_err(|_| "Corrupt")?);
                 }
+                check_query(start, stop, step, &names)?;
                 let res = self.db.query(&self.reg, &names, start, stop, step);
                 proto::encode_result(out, &res);
             }
@@ -519,6 +527,31 @@ impl<'a> Daemon<'a> {
         }
         Ok(())
     }
+}
+
+/// Validate a client's query before any arithmetic on it. Every field comes
+/// from the socket or the TCP port, so extreme times must not overflow, and
+/// the answer must fit in one frame rather than allocate without bound.
+pub fn check_query(start: i64, stop: i64, step: u32, names: &[&str]) -> Result<(), &'static str> {
+    if !sys::sane_time(start) || !sys::sane_time(stop) || stop <= start {
+        return Err("BadRange");
+    }
+    let span = (stop - start) as u64;
+    let step = step.max(1) as u64;
+    if span / step > 200_000 {
+        return Err("BadRange");
+    }
+    let nb = span.div_ceil(step);
+    // 'R' frame: type, start, step, nb, tier, count, then per series its
+    // name, scale and 16 bytes per bucket
+    let mut size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for nm in names {
+        size += 2 + nm.len() as u64 + 4 + nb * 16;
+    }
+    if size > proto::MAX_FRAME as u64 {
+        return Err("TooLarge");
+    }
+    Ok(())
 }
 
 impl Drop for Daemon<'_> {
@@ -597,5 +630,87 @@ mod tests {
         assert!(held.len() <= LISTEN_BACKLOG as usize + 2, "{} connects queued", held.len());
         drop(l);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_daemon(cfg: &Config) -> Daemon<'_> {
+        Daemon::new(cfg).unwrap()
+    }
+
+    fn test_cfg(tag: &str) -> (crate::store::TmpDir, Config) {
+        let root = crate::store::TmpDir::new(tag);
+        let cfg = Config { data_dir: root.0.clone(), interval: 1, jobs: false, ..Config::default() };
+        (root, cfg)
+    }
+
+    fn query_frame(start: i64, stop: i64, step: u32, names: &[&str]) -> Vec<u8> {
+        let mut b = Vec::new();
+        let at = proto::begin(&mut b, req::QUERY);
+        b.i64le(start);
+        b.i64le(stop);
+        b.u32le(step);
+        b.u16le(names.len() as u16);
+        for n in names {
+            proto::str16(&mut b, n);
+        }
+        proto::end(&mut b, at);
+        b
+    }
+
+    fn attach(d: &mut Daemon) -> UnixStream {
+        let (a, b) = UnixStream::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        d.clients.push(Client { stream: proto::Stream::Unix(b), inbuf: Vec::new(), out: Vec::new(), subscribed: false, dir_gen: u32::MAX, dead: false });
+        a
+    }
+
+    /// Regression: `q` with start = i64::MIN, end = i64::MAX overflowed
+    /// `stop - start` and killed the daemon (hostile-client q-i64-full,
+    /// q-near-i64min).
+    #[test]
+    fn extreme_query_times_get_bad_range_not_a_panic() {
+        let (_root, cfg) = test_cfg("dq");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        for (a, b, step) in [(i64::MIN, i64::MAX, 1), (i64::MIN, i64::MAX, u32::MAX), (i64::MIN, i64::MIN + 60, 1), (i64::MAX - 60, i64::MAX, 1)] {
+            c.write_all(&query_frame(a, b, step, &["cpu"])).unwrap();
+            d.read_client(0);
+            assert!(!d.clients[0].dead);
+            let mut buf = [0u8; 64];
+            let n = c.read(&mut buf).unwrap();
+            assert_eq!(&buf[4..n], b"EBadRange", "{a} {b} {step}");
+        }
+    }
+
+    #[test]
+    fn check_query_rejects_extreme_or_oversized_ranges() {
+        let names = ["cpu", "mem.used"];
+        assert!(check_query(1_800_000_000, 1_800_003_600, 1, &names).is_ok());
+        assert_eq!(check_query(i64::MIN, i64::MAX, 1, &names), Err("BadRange"));
+        assert_eq!(check_query(i64::MIN, 0, u32::MAX, &names), Err("BadRange"));
+        assert_eq!(check_query(0, i64::MAX, u32::MAX, &names), Err("BadRange"));
+        assert_eq!(check_query(5, 5, 1, &names), Err("BadRange"));
+        assert_eq!(check_query(0, 200_001, 1, &names), Err("BadRange"));
+        assert!(check_query(0, 200_000, 1, &names[..1]).is_ok());
+        let many = ["x"; 80];
+        assert_eq!(check_query(0, 200_000, 1, &many), Err("TooLarge"));
+        assert!(check_query(0, 3600, 1, &many).is_ok());
+    }
+
+    /// Regression (hostile-client q-big-answer): a client pipelining large
+    /// queries without reading had every answer buffered (Rust 333 MB).
+    #[test]
+    fn unread_output_is_capped_while_answering() {
+        let (_root, cfg) = test_cfg("dcap");
+        let mut d = test_daemon(&cfg);
+        let c = attach(&mut d);
+        let now = sys::now();
+        let mut reqs = Vec::new();
+        for _ in 0..20 {
+            reqs.extend(query_frame(now - 200_000, now, 1, &["cpu"]));
+        }
+        (&c).write_all(&reqs).unwrap();
+        d.read_client(0);
+        assert!(d.clients[0].dead);
+        assert!(d.clients[0].out.len() <= MAX_OUT + proto::MAX_FRAME as usize, "{} bytes buffered", d.clients[0].out.len());
     }
 }

@@ -208,6 +208,9 @@ pub const Conn = struct {
     gpa: Allocator,
     in: std.ArrayList(u8) = .empty,
     start: usize = 0,
+    /// A write failed (EPIPE: the daemon closed first): the connection is
+    /// lost even if nothing has been read from it yet.
+    broken: bool = false,
 
     pub fn deinit(cn: *Conn) void {
         sys.close(cn.fd);
@@ -215,7 +218,10 @@ pub const Conn = struct {
     }
 
     pub fn send(cn: *Conn, data: []const u8) !void {
-        try sys.writeAll(cn.fd, data);
+        sys.writeAll(cn.fd, data) catch |e| {
+            cn.broken = true;
+            return e;
+        };
     }
 
     /// Return the next complete frame (type, payload) already buffered, if any.
@@ -305,4 +311,16 @@ test "result encoding saturates extreme averages from disk" {
     const f = try decodeResult(arena.allocator(), b.items()[5..]);
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), f.series[0].b[0].avg);
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), f.series[0].b[0].n);
+}
+
+test "send to a daemon that closed first fails with EPIPE and marks the connection lost" {
+    // regression: the TUI died of SIGPIPE when the daemon closed first
+    sys.ignoreSigpipe();
+    var fds: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+    sys.close(fds[1]);
+    var cn = Conn{ .fd = fds[0], .gpa = std.testing.allocator };
+    defer cn.deinit();
+    if (cn.send("\x01\x00\x00\x00i")) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expect(cn.broken);
 }

@@ -83,7 +83,9 @@ pub fn clean_cpu_name(raw: &str) -> String {
         rest = &rest[ch.len_utf8()..];
     }
     let mut out: String = tmp.split(' ').filter(|w| !w.is_empty()).take(4).collect::<Vec<_>>().join(" ");
-    out.truncate(48);
+    // String::truncate panics inside a character
+    let n = crate::sys::str_prefix(&out, 48).len();
+    out.truncate(n);
     out
 }
 
@@ -97,5 +99,13 @@ mod tests {
         assert_eq!(agent_kind("node-MainThread"), Some(2));
         assert_eq!(agent_kind("bash"), None);
         assert_eq!(clean_cpu_name("AMD Ryzen 5 5600X 6-Core Processor"), "Ryzen 5 5600X 6-Core");
+    }
+
+    #[test]
+    fn clean_cpu_name_cuts_on_a_char_boundary() {
+        // regression: String::truncate(48) inside a multi-byte character panicked
+        let raw = format!("AMD {} {}", "a".repeat(46), "\u{e9}\u{e9}");
+        let out = clean_cpu_name(&raw);
+        assert!(out.len() <= 48 && out.starts_with("aaaa"), "{out}");
     }
 }

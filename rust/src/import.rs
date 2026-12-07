@@ -45,8 +45,13 @@ fn spec_name(spec: &str) -> &str {
 }
 
 fn spec_scale(spec: &str) -> u32 {
-    spec.split_once('/').and_then(|(_, s)| s.parse().ok()).unwrap_or(1)
+    // "x/0" would write chunks with scale 0
+    spec.split_once('/').and_then(|(_, s)| s.parse().ok()).unwrap_or(1).max(1)
 }
+
+/// Timestamps an archive may hold: 1970 to about 2514. Others cannot be
+/// real, and the hour and bucket loops over them would overflow or not end.
+const MAX_IMPORT_TIME: i64 = 1 << 34;
 
 /// Parse decompressed .htz text or live .csv text.
 fn parse_table(text: &str, archive: bool) -> Result<Table, Corrupt> {
@@ -110,6 +115,13 @@ fn parse_table(text: &str, archive: bool) -> Result<Table, Corrupt> {
         }
         for (col, v) in seg.cols.iter_mut().zip(vals) {
             col.push(v);
+        }
+    }
+    for sg in &t.segments {
+        if let Some(ts) = sg.cols.first()
+            && ts.iter().any(|&t| !(0..MAX_IMPORT_TIME).contains(&t))
+        {
+            return Err(Corrupt);
         }
     }
     Ok(t)
@@ -393,6 +405,10 @@ fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tie
         if width <= 0 {
             width = if times[0].rem_euclid(900) == 0 { 900 } else { 60 };
         }
+        // buckets wider than the 15m tier's chunk cannot be merged anywhere
+        if width > 7 * 86400 {
+            continue;
+        }
         let start = times[0];
         let span = ((times[rows - 1] - start).div_euclid(width) + 1) as usize;
         let n_col = sg.specs.iter().position(|sp| spec_name(sp) == "n").map(|i| &sg.cols[i]);
@@ -511,5 +527,14 @@ mod tests {
         // a second run skips the hours vitals already has
         run(&cfg, src.to_str().unwrap()).unwrap();
         assert_eq!(store::list_chunks(&root.0.join("data/raw")).len(), 2);
+    }
+
+    #[test]
+    fn archives_with_impossible_timestamps_are_corrupt() {
+        assert!(parse_table("#cols t,cpu/10\n#rows 2\n-9000000000000000000,1\n9000000000000000000,1\n", true).is_err());
+        assert!(parse_table("#cols t,cpu/10\n#rows 2\n,1\n1,1\n", true).is_err());
+        assert!(parse_table("#cols t,cpu/10\n9000000000000000000,5\n", false).is_err());
+        assert!(parse_table("#cols t,cpu/10\n1796594400,5\n", false).is_ok());
+        assert_eq!(spec_scale("cpu/0"), 1);
     }
 }

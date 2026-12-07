@@ -57,7 +57,7 @@ impl<'a> Source<'a> {
                     r.u32le().map_err(corrupt)?;
                 }
                 let mut s = Source { cfg, conn: Some(cn), info, names, interval: 1, label: String::new() };
-                s.interval = s.num("interval").unwrap_or(1.0) as u32;
+                s.interval = remote_interval(s.num("interval"));
                 s.label = s.get("host").unwrap_or(addr).to_string();
                 Ok(s)
             }
@@ -105,7 +105,12 @@ impl<'a> Source<'a> {
             let mut b = Vec::new();
             proto::encode_query(&mut b, start, end, step, names);
             let payload = cn.request(&b, resp::RESULT, 60_000)?;
-            return Ok(proto::decode_result(&payload)?);
+            let f = proto::decode_result(&payload)?;
+            // callers index series by position: a daemon must answer every name
+            if f.series.len() != names.len() {
+                return Err(crate::codec::Corrupt.into());
+            }
+            return Ok(f);
         }
         let tier = store::pick_tier(&self.cfg.tiers, start, step, sys::now());
         let mut res = QueryResult::new(names, start, end, step, tier.name);
@@ -154,10 +159,18 @@ fn bucket_avg(s: &RSeries, i: usize) -> Option<f64> {
     s.avg(i)
 }
 
+/// The daemon's sampling interval, clamped to 1 s .. 1 day: 0 divided by
+/// zero in `summary`, and a huge value is not an interval.
+fn remote_interval(v: Option<f64>) -> u32 {
+    // f64::max/min ignore NaN
+    v.unwrap_or(1.0).max(1.0).min(86400.0) as u32
+}
+
 pub fn pick_step(interval: u32, span: i64, cap: i64) -> u32 {
     let interval = interval.max(1);
-    let per = (span + cap - 1).div_euclid(cap);
-    let step = per.max(interval as i64) as u32;
+    let per = span.saturating_add(cap - 1).div_euclid(cap);
+    // at most a year per bucket (a span of thousands of years is not data)
+    let step = per.clamp(interval as i64, (365 * 86400).max(interval as i64)) as u32;
     // round to a whole multiple of the interval (and of a minute past a minute)
     if step > 60 { step.div_ceil(60) * 60 } else { step.div_ceil(interval) * interval }
 }
@@ -582,9 +595,17 @@ pub fn export_csv(
     if end <= start_raw {
         return Err(bad_args("--until must be after --since".into()));
     }
+    // the store cannot hold times outside ±2^62 s; refusing them here keeps
+    // the bucket arithmetic below from overflowing
+    if !sys::sane_time(start_raw) || !sys::sane_time(end) {
+        return Err(bad_args(format!("bad --since '{}'", since.unwrap_or("1d"))));
+    }
     let span = end - start_raw;
     let mut step = match step_arg {
-        Some(s) => sys::parse_duration(s).ok_or_else(|| bad_args(format!("bad --step '{s}'")))?.clamp(1, u32::MAX as i64) as u32,
+        Some(s) => {
+            let v = sys::parse_duration(s).ok_or_else(|| bad_args(format!("bad --step '{s}'")))?;
+            u32::try_from(v).map_err(|_| bad_args(format!("bad --step '{s}'")))?.max(1)
+        }
         None => pick_step(src.interval, span, 200_000),
     };
     step = step.max(src.interval);
@@ -668,5 +689,19 @@ mod tests {
         assert_eq!(dur(7200.0), "2h00m");
         assert_eq!(dur(3.0 * 86400.0), "3d00h");
         assert_eq!(truncate("héllo", 2), "h");
+    }
+    #[test]
+    fn remote_interval_and_huge_spans_saturate() {
+        assert_eq!(remote_interval(None), 1);
+        assert_eq!(remote_interval(Some(0.0)), 1);
+        assert_eq!(remote_interval(Some(-5.0)), 1);
+        assert_eq!(remote_interval(Some(f64::NAN)), 1);
+        assert_eq!(remote_interval(Some(1e30)), 86400);
+        assert_eq!(remote_interval(Some(f64::INFINITY)), 86400);
+        assert_eq!(remote_interval(Some(2.0)), 2);
+        // regression: span + cap - 1 overflowed
+        assert_eq!(pick_step(1, i64::MAX, 50_000), 365 * 86400);
+        assert_eq!(dur(-1e300), "0m00s");
+        assert_eq!(dur(f64::NAN), "0m00s");
     }
 }

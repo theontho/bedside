@@ -240,6 +240,11 @@ impl Db {
                     if iv != self.interval {
                         return Replay { ok: false, torn: false, samples: 0 };
                     }
+                    // a CRC-valid header with an absurd start would overflow
+                    // slot times (start + slot * interval) and the seal check
+                    if !sys::sane_time(start) {
+                        return Replay { ok: false, torn: false, samples: 0 };
+                    }
                     self.open_start = start;
                     have_header = true;
                 }
@@ -249,7 +254,7 @@ impl Db {
                         break;
                     }
                     let name = String::from_utf8_lossy(name);
-                    map.push(reg.add(&name, scale.min(1 << 30) as u32));
+                    map.push(reg.add(&name, scale.clamp(1, 1 << 30) as u32));
                     prev.push(0);
                 }
                 b'S' => {
@@ -502,5 +507,51 @@ mod tests {
         let mut db = Db::new(&root.0, Tiers::default()).unwrap();
         db.recover(&mut reg, 1_796_594_400 + 5).unwrap();
         assert!(reg.find("x").is_some());
+    }
+
+    #[test]
+    fn wal_replay_ignores_a_crc_valid_header_with_an_absurd_start() {
+        // regression: start + slot * interval overflowed i64 (daemon crash loop)
+        let now: i64 = 1_796_594_400 + 5;
+        for start in [i64::MAX - 100, i64::MIN + 7, 1_796_594_400] {
+            let root = TmpDir::new("walstart");
+            let mut w = Vec::new();
+            let mut rec = |p: &[u8]| {
+                w.u32le(p.len() as u32);
+                w.u32le(codec::crc32(p));
+                w.extend_from_slice(p);
+            };
+            let mut h = vec![b'H'];
+            h.i64le(start);
+            h.u32le(1);
+            rec(&h);
+            let mut d = vec![b'D'];
+            d.varint(0);
+            d.varint(0); // scale 0 is invalid too
+            d.vstr(b"x");
+            rec(&d);
+            let mut sm = vec![b'S'];
+            sm.varint(3599);
+            sm.varint(1);
+            sm.varint(5);
+            rec(&sm);
+            sys::write_atomic(&root.0, "wal", &w).unwrap();
+            let mut reg = Registry::new();
+            let mut db = Db::new(&root.0, Tiers::default()).unwrap();
+            db.quiet = true;
+            db.recover(&mut reg, now).unwrap();
+            assert_eq!(db.open_start, Tiers::default().raw.chunk_start(now));
+            match reg.find("x") {
+                Some(id) => {
+                    assert!(sys::sane_time(start));
+                    assert_eq!(reg.get(id).scale, 1);
+                    db.append(&mut reg, now + 1, &[7]).unwrap();
+                }
+                None => {
+                    assert!(!sys::sane_time(start));
+                    db.append(&mut reg, now + 1, &[]).unwrap();
+                }
+            }
+        }
     }
 }

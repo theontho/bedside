@@ -52,6 +52,7 @@ pub const Args = struct {
 };
 
 pub fn main(init: std.process.Init.Minimal) !void {
+    sys.ignoreSigpipe();
     const gpa = std.heap.c_allocator;
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
