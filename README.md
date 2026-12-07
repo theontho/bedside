@@ -313,6 +313,7 @@ TUI reads any daemon and the daemons can take over each other's data.
 | `c/` | C | `vitals-c` | `cd c && make` |
 | `cpp/` | C++ | `vitals-cpp` | `cd cpp && make -j4` |
 | `nim/` | Nim | `vitals-nim` | `cd nim && ./build.sh` |
+| `objc/` | Objective-C | `vitals-objc` | see objc/README.md (GNUstep on Linux) |
 | `swift/` | Swift | `vitals-swift` | `cd swift && swift build -c release` |
 | `python/` | Python (the original, no daemon) | `vitals` | none |
 
