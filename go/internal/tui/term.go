@@ -317,10 +317,24 @@ func writeAll(f *os.File, b []byte) {
 
 // ---------------------------------------------------------------- terminal
 
+// Mouse reporting: button presses and releases (1000), motion while a
+// button is held (1002, touch drags), SGR coordinates (1006: no 223-column
+// limit, releases say which button). Wheel and swipe arrive as buttons 64/65.
+const (
+	mouseOn   = "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+	mouseOff  = "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+	screenOn  = "\x1b[?1049h\x1b[?25l"
+	screenOff = "\x1b[0m\x1b[?25h\x1b[?1049l"
+)
+
 // Term is the raw-mode terminal.
 type Term struct {
 	in, out *os.File
-	saved   *syscall.Termios
+	saved   *syscall.Termios // the mode before Enter (restored by Leave)
+	// Mouse: reporting wanted (on unless --no-mouse or mouse = false)
+	Mouse       bool
+	mouseActive bool
+	active      bool // in the alternate screen with the raw mode set
 }
 
 func ioctl(fd uintptr, req uintptr, arg unsafe.Pointer) bool {
@@ -338,16 +352,44 @@ func (t *Term) Enter() {
 	if ioctl(t.in.Fd(), ioGet, unsafe.Pointer(&tio)) {
 		saved := tio
 		t.saved = &saved
+	}
+	t.enterTty(isatty(t.out))
+}
+
+// enterTty sets raw mode, the alternate screen, a hidden cursor and (on a
+// terminal, when wanted) mouse reporting. Also used on SIGCONT: the saved
+// mode stays the one from before the first Enter.
+func (t *Term) enterTty(outTty bool) {
+	if t.saved != nil {
+		tio := *t.saved
 		tio.Lflag &^= syscall.ICANON | syscall.ECHO
 		tio.Cc[syscall.VMIN] = 1
 		tio.Cc[syscall.VTIME] = 0
 		ioctl(t.in.Fd(), ioSetFlush, unsafe.Pointer(&tio))
 	}
-	writeAll(t.out, []byte("\x1b[?1049h\x1b[?25l"))
+	b := []byte(screenOn)
+	t.mouseActive = t.Mouse && outTty
+	if t.mouseActive {
+		b = append(b, mouseOn...)
+	}
+	t.active = true
+	writeAll(t.out, b)
 }
 
+// Leave undoes Enter: mouse reporting off first (so a terminal never stays
+// in mouse mode), then the main screen, the cursor and the saved mode. A
+// second call writes nothing.
 func (t *Term) Leave() {
-	writeAll(t.out, []byte("\x1b[0m\x1b[?25h\x1b[?1049l"))
+	if !t.active {
+		return
+	}
+	var b []byte
+	if t.mouseActive {
+		b = append(b, mouseOff...)
+	}
+	b = append(b, screenOff...)
+	writeAll(t.out, b)
+	t.mouseActive, t.active = false, false
 	if t.saved != nil {
 		ioctl(t.in.Fd(), ioSetFlush, unsafe.Pointer(t.saved))
 	}
@@ -361,4 +403,14 @@ func (t *Term) Size() (int, int) {
 		return int(ws.Col), int(ws.Row)
 	}
 	return 80, 24
+}
+
+// resizeGrid sizes a grid that is drawn into but never flushed (the host
+// view's page taller than the window).
+func (s *Screen) resizeGrid(w, h int) {
+	if w == s.W && h == s.H && s.Back != nil {
+		return
+	}
+	s.Back = make([]Cell, w*h)
+	s.W, s.H = w, h
 }

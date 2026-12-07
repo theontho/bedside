@@ -29,6 +29,8 @@ type fconn struct {
 	in    []byte
 	start int
 	eof   bool
+	// broken: a send failed (the main loop treats it as a lost connection)
+	broken bool
 }
 
 func newFconn(nc net.Conn, out chan chunk) *fconn {
@@ -70,8 +72,14 @@ func (c *fconn) close() {
 func (c *fconn) send(b []byte) error {
 	c.nc.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, err := c.nc.Write(b)
+	if err != nil {
+		c.broken = true
+	}
 	return err
 }
+
+// sendBg sends a request whose failure the main loop notices (broken).
+func (c *fconn) sendBg(b []byte) { _ = c.send(b) }
 
 // add appends a received chunk; false at end of stream.
 func (c *fconn) add(k chunk) bool {

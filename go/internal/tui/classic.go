@@ -13,6 +13,12 @@ import (
 func (a *App) draw() {
 	s := &a.scr
 	s.Clear()
+	a.hits.clear()
+	// only the btop host view has a page taller than the window
+	a.vmax, a.vpage = 0, 0
+	a.procsOnScreen = false
+	// the boxes drawn below ask again: none shown means no requests
+	a.pv.wantProcs, a.pv.wantSensors = false, false
 	var tiny bool
 	if a.style == styleBtop && !a.showJobs {
 		tiny = s.W < 16 || s.H < 2
@@ -24,7 +30,7 @@ func (a *App) draw() {
 		return
 	}
 	if a.showFleet && a.fleet != nil {
-		a.fleet.draw(s, a.status)
+		a.fleet.draw(s, a.status, &a.hits)
 		return
 	}
 	if a.showJobs {
@@ -43,6 +49,16 @@ func (a *App) draw() {
 			}
 		}
 		a.jobs.draw(s, a.hostName(), a.conn != nil, tracked)
+		// its footer, when drawn, starts with "j back"
+		if s.W >= 6 {
+			ok := true
+			for i, ch := range "j back" {
+				ok = ok && s.Back[(s.H-1)*s.W+i].Ch == ch
+			}
+			if ok {
+				a.hits.add(0, s.H-1, 6, 1, Act{kind: actKey, n: 'j'})
+			}
+		}
 		return
 	}
 	if a.style == styleBtop && btopFits(s.W, s.H) {
@@ -144,40 +160,74 @@ func (a *App) footer(y, w int) {
 	if y >= s.H {
 		return
 	}
+	// a page taller than the window: rows above and below, kept in view
+	up, down := "", ""
+	if a.vscroll > 0 {
+		up = "▲ " + strconv.Itoa(a.vscroll) + " rows"
+	}
+	if a.vscroll < a.vmax {
+		down = "▼ " + strconv.Itoa(a.vmax-a.vscroll) + " rows"
+	}
+	pgUp := &Act{kind: actNav, n: navPageUp}
+	pgDn := &Act{kind: actNav, n: navPageDown}
 	if a.status != "" {
-		s.Text(0, y, a.status, fgc(ColYellow), w)
+		hintLine(s, y, w, []Hint{{t: a.status, st: stylep(fgc(ColYellow))}, {t: up, act: pgUp}, {t: down, act: pgDn}}, 1, &a.hits)
 		return
 	}
-	m := modeName[a.mode]
-	off := ""
+	mode := modeName[a.mode]
 	if a.offset > 0 {
-		off = " -" + strconv.FormatInt(floorDiv64(a.offset, 3600), 10) + "h"
+		mode += " -" + strconv.FormatInt(floorDiv64(a.offset, 3600), 10) + "h"
 	}
-	hostsHint := ""
-	if len(a.hosts) > 1 {
-		hostsHint = " · tab host"
-	}
+	isBtop := a.style == styleBtop
+	key := func(k byte) *Act { return &Act{kind: actKey, n: int(k)} }
 	sty := "b btop"
-	syncHint := ""
-	if a.style == styleBtop {
+	syncT := ""
+	if isBtop {
 		sty = "b classic"
-		syncHint = " · s sync"
+		syncT = "s sync"
 		if a.netSync {
-			syncHint = " · s unsync"
+			syncT = "s unsync"
 		}
 	}
-	priv := " · p privacy:all"
+	oT := ""
+	if isBtop && a.panelsAvail() {
+		oT = "o procs"
+		if a.pv.wantProcs || a.pv.wantSensors {
+			oT = "o hide procs"
+		}
+	}
+	hostT := ""
+	if len(a.hosts) > 1 {
+		hostT = "tab host"
+	}
+	priv := "p privacy:all"
 	switch privacy {
 	case 0:
-		priv = " · p privacy"
+		priv = "p privacy"
 	case 1:
-		priv = " · p privacy:names"
+		priv = "p privacy:names"
 	}
-	txt := fmt.Sprintf("q quits · %s%s · +/- zoom · ←→ scroll · %s%s · j jobs%s%s · %ds", m, off, sty, syncHint, hostsHint, priv, a.intervalS)
-	if len(txt) > 256 {
-		txt = ""
+	segs := []Hint{
+		{t: "q quits"},
+		{t: mode},
+		{t: "+", act: key('+')},
+		{t: "/", join: true},
+		{t: "-", act: key('-'), join: true},
+		{t: " zoom", join: true},
+		{t: "←", act: key('h')},
+		{t: "→", act: key('l'), join: true},
+		{t: " scroll", join: true},
+		{t: sty, act: key('b')},
+		{t: syncT, act: key('s')},
+		{t: oT, act: key('o')},
+		{t: hostT, act: key('\t')},
+		{t: "j jobs", act: key('j')},
+		{t: priv, act: key('p')},
+		{t: strconv.FormatUint(uint64(a.intervalS), 10) + "s"},
+		{t: up, act: pgUp},
+		{t: down, act: pgDn},
 	}
-	s.Text(0, y, txt, dimSt, w)
+	hintLine(s, y, w, segs, len(segs)-2, &a.hits)
 }
 
 // P is a classic panel writer (dry: only measure lines).

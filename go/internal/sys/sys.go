@@ -329,3 +329,28 @@ func IsLocalAddr(addr string) bool {
 	}
 	return false
 }
+
+// Utf8Prefix is the longest prefix of s of at most max bytes that does not
+// end inside a UTF-8 sequence (Zig sys.utf8Prefix).
+func Utf8Prefix(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	n := max
+	for n > 0 && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
+}
+
+// FmtCut is Zig sys.fmtCut for a buffer of n bytes: s when it fits, else
+// its first n-3 bytes (on a character boundary) and "…".
+func FmtCut(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n < 3 {
+		return Utf8Prefix(s[:n], n-1)
+	}
+	return Utf8Prefix(s[:n], n-3) + "…"
+}

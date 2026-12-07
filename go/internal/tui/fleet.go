@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"net"
 	"strconv"
 	"strings"
@@ -8,11 +10,14 @@ import (
 
 	"vitals/internal/codec"
 	"vitals/internal/config"
+	"vitals/internal/procs"
 	"vitals/internal/proto"
 	"vitals/internal/sys"
 )
 
-const maxFleetHosts = 16
+// maxFleetHosts: hosts the fleet view connects to and shows (more are
+// counted in the footer); the view scrolls when they do not fit.
+const maxFleetHosts = 256
 const maxGpuRows = 2
 
 type fstate int
@@ -55,6 +60,13 @@ type FHost struct {
 	hGpu          [maxGpuRows]Hist
 	hRam          Hist
 	hWatts        Hist
+	// liveSeen: a live frame arrived on the current connection (until then
+	// a reconnected host is not "live", whatever it showed before)
+	liveSeen bool
+	// busiest process (daemons with procs= in their info), every 5 s
+	topName  string
+	topCPU   opt
+	topReqNs uint64
 }
 
 func (h *FHost) label() string {
@@ -68,11 +80,16 @@ type Fleet struct {
 	data   chan chunk
 	dials  chan dialRes
 	gen    uint64
+	// extra: hosts in the table beyond maxFleetHosts (named in the footer)
+	extra int
+	// scroll: first card row shown; grid: the grid of the last frame
+	scroll int
+	grid   Grid
 }
 
 func newFleet(hosts []config.Host) *Fleet {
 	n := min(len(hosts), maxFleetHosts)
-	f := &Fleet{data: make(chan chunk, 64), dials: make(chan dialRes, maxFleetHosts)}
+	f := &Fleet{data: make(chan chunk, 64), dials: make(chan dialRes, maxFleetHosts), extra: len(hosts) - n}
 	for i, h := range hosts[:n] {
 		f.hosts = append(f.hosts, &FHost{name: h.Name, addr: h.Addr, idx: i, dir: newDir(), intervalS: 1})
 	}
@@ -117,13 +134,40 @@ func (f *Fleet) startConnect(h *FHost) {
 	f.gen++
 	h.pending = true
 	h.pendGen = f.gen
-	h.pendUntilNs = sys.MonoNs() + 3_000_000_000
+	// the lookup and every address it gives (in order, as Zig: up to 10 s
+	// for the lookup, then 3 s per address) run off the UI thread
+	h.pendUntilNs = sys.MonoNs() + 20_000_000_000
 	gen, addr, ch := f.gen, h.addr, f.dials
 	go func() {
 		host, port := proto.SplitHostPort(addr)
-		nc, err := net.DialTimeout("tcp", net.JoinHostPort(host, port), 3*time.Second)
+		nc, err := dialEach(host, port)
 		ch <- dialRes{h: h, gen: gen, nc: nc, err: err}
 	}()
+}
+
+// dialEach resolves host (at most 10 s) and connects to its addresses in
+// order (3 s each) until one answers.
+func dialEach(host, port string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) > 8 {
+		ips = ips[:8]
+	}
+	for _, ip := range ips {
+		nc, e := net.DialTimeout("tcp", net.JoinHostPort(ip.String(), port), 3*time.Second)
+		if e == nil {
+			return nc, nil
+		}
+		err = e
+	}
+	if err == nil {
+		err = errors.New("no address")
+	}
+	return nil, err
 }
 
 func (f *Fleet) established(h *FHost, nc net.Conn) {
@@ -133,6 +177,7 @@ func (f *Fleet) established(h *FHost, nc net.Conn) {
 		return
 	}
 	h.state = fsLive
+	h.liveSeen = false
 	h.prefilled = false
 	h.filled = false
 	h.backoffMs = 0
@@ -213,6 +258,12 @@ func (f *Fleet) tick() bool {
 			f.failed(h)
 			changed = true
 		}
+		if h.conn != nil && h.have {
+			if v, _ := h.info.get("procs"); v != "" && now-min(now, h.topReqNs) >= 5_000_000_000 {
+				h.topReqNs = now
+				_ = h.conn.send([]byte{4, 0, 0, 0, 'p', 0, 1, 0}) // cpu, n = 1
+			}
+		}
 		if h.conn != nil {
 			quiet := max(3*uint64(h.intervalS)*1_000_000_000, 10_000_000_000)
 			if now-min(now, h.lastFrameNs) > quiet {
@@ -253,7 +304,7 @@ func (f *Fleet) gather(ms uint64) {
 		done := true
 		active := false
 		for _, h := range f.hosts {
-			if !h.dup && !(h.have && h.filled) && h.state != fsDown {
+			if !h.dup && !(h.liveSeen && h.filled) && h.state != fsDown {
 				done = false
 			}
 			if f.isOpen && (h.conn != nil || h.pending) {
@@ -298,12 +349,14 @@ func (f *Fleet) drain(h *FHost) {
 			_ = fOnLive(h, fr.payload)
 		case 'R':
 			f.onResult(h, fr.payload)
+		case 'P':
+			onTop(h, fr.payload)
 		case 'I':
 			h.info.set(fr.payload)
 			if iv := h.info.num("interval"); iv.ok {
 				h.intervalS = uint32(max(1, sys.ClampInt(iv.v, 3600)))
 			}
-			f.markDup(h)
+			f.markDups()
 			if h.conn != cn {
 				return
 			}
@@ -369,32 +422,49 @@ func (f *Fleet) onResult(h *FHost, payload []byte) {
 	h.filled = true
 }
 
-func (f *Fleet) markDup(h *FHost) {
-	name, ok := h.info.get("host")
-	if !ok {
-		return
-	}
-	for _, o := range f.hosts {
-		if o == h {
-			break
-		}
-		if o.dup {
+// markDups hides every host that reports the same name as an earlier,
+// visible one. Run over all hosts after each info frame, so the earlier
+// entry wins whichever host answers first.
+func (f *Fleet) markDups() {
+	for i, h := range f.hosts {
+		if h.dup {
 			continue
 		}
-		on, ok := o.info.get("host")
+		name, ok := h.info.get("host")
 		if !ok {
 			continue
 		}
-		if on == name {
-			h.dup = true
-			if h.conn != nil {
-				h.conn.close()
+		for _, o := range f.hosts[:i] {
+			if o.dup {
+				continue
 			}
-			h.conn = nil
-			h.state = fsIdle
-			return
+			if on, ok := o.info.get("host"); ok && on == name {
+				// hidden for good: its connection and a reconnect in progress
+				h.dup = true
+				if h.conn != nil {
+					h.conn.close()
+				}
+				h.conn = nil
+				h.pending = false
+				h.reconnectAtNs = 0
+				h.state = fsIdle
+				break
+			}
 		}
 	}
+}
+
+// onTop keeps the busiest process: 32 characters, then at most 32 bytes
+// ending on a character boundary (a daemon other than ours may send any
+// name).
+func onTop(h *FHost, payload []byte) {
+	_, rows := procs.Parse(string(payload), 1)
+	if len(rows) == 0 {
+		h.topName = ""
+		return
+	}
+	h.topName = sys.Utf8Prefix(ucut(rows[0].Name, 32), 32)
+	h.topCPU = opt{rows[0].CPU.V, rows[0].CPU.Ok}
 }
 
 func fOnDirectory(h *FHost, p []byte) error {
@@ -430,6 +500,7 @@ func fOnLive(h *FHost, p []byte) error {
 	}
 	h.lastT = t
 	h.have = true
+	h.liveSeen = true
 	pushFHist(h)
 	return nil
 }
@@ -523,7 +594,65 @@ func boxInk(i int) Ink {
 
 var superscript = [...]string{"¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"}
 
-func (f *Fleet) draw(s *Screen, status string) {
+// cardMin is the smallest card that shows CPU, RAM and the info line
+// (border included): below it the view scrolls instead of squeezing.
+const cardMin = 5
+
+// Grid is cards in a grid: cols per row, rows in all, vis of them on screen
+// from row first; avail rows for the cards (the rest is the footer).
+type Grid struct {
+	cols, rows, vis, first, avail int
+	footer                        bool
+}
+
+func (g Grid) scrolls() bool   { return g.vis < g.rows }
+func (g Grid) maxFirst() int   { return g.rows - g.vis }
+func (g Grid) above() int      { return g.first * g.cols }
+func (g Grid) below(n int) int { return max(0, n-(g.first+g.vis)*g.cols) }
+
+// rowH is the height of visible row ri (the first rows get the remainder).
+func (g Grid) rowH(ri int) int {
+	if g.vis == 0 {
+		return 0
+	}
+	h := g.avail / g.vis
+	if ri < g.avail%g.vis {
+		h++
+	}
+	return h
+}
+
+func gridFor(w, h, n, scroll int) Grid {
+	g := Grid{cols: 1, footer: h >= 12}
+	g.avail = h
+	if g.footer {
+		g.avail = h - 1
+	}
+	switch {
+	case n == 0:
+		g.cols = 1
+	case h < 24:
+		g.cols = min(max(w/32, 1), n)
+	case n >= 2 && (w >= 160 || (w >= 100 && g.avail/n < 6)):
+		g.cols = 2
+	}
+	g.rows = (n + g.cols - 1) / g.cols
+	g.vis = g.rows
+	if g.rows > 0 && g.avail/g.rows < cardMin {
+		// a short pane that scrolls gets a footer row for the "more" counts
+		if !g.footer && h >= 4 {
+			g.footer = true
+			g.avail = h - 1
+		}
+		g.vis = min(max(g.avail/cardMin, 1), g.rows)
+	}
+	g.first = min(scroll, g.rows-g.vis)
+	return g
+}
+
+// draw is the whole fleet view: cards in a grid, then the footer (or
+// status). Clickable things go to hits.
+func (f *Fleet) draw(s *Screen, status string, hits *Hits) {
 	var vis []*FHost
 	for _, h := range f.hosts {
 		if !h.dup {
@@ -531,55 +660,58 @@ func (f *Fleet) draw(s *Screen, status string) {
 		}
 	}
 	nv := len(vis)
-	footer := s.H >= 12
-	availH := s.H
-	if footer {
-		availH = max(0, s.H-1)
-	}
-	shown := nv
-	cols := 1
-	if nv == 0 {
-		cols = 1
-	} else if s.H < 24 {
-		cols = min(max(s.W/32, 1), nv)
-	} else if nv >= 2 && (s.W >= 160 || (s.W >= 100 && availH/nv < 6)) {
-		cols = 2
-	}
-	rows := (shown + cols - 1) / max(cols, 1)
-	for rows > 0 && availH/rows < 3 {
-		shown -= min(shown, cols)
-		rows = (shown + cols - 1) / cols
-	}
+	g := gridFor(s.W, s.H, nv, f.scroll)
+	f.grid = g
+	f.scroll = g.first
 	y := 0
-	for ri := 0; ri < rows; ri++ {
-		bh := availH / rows
-		if ri < availH%rows {
-			bh++
-		}
-		first := ri * cols
-		inRow := min(cols, shown-first)
+	for vi := 0; vi < g.vis; vi++ {
+		ri := g.first + vi
+		bh := g.rowH(vi)
+		first := ri * g.cols
+		inRow := min(g.cols, nv-first)
 		x := 0
 		for ci := 0; ci < inRow; ci++ {
 			bw := s.W / inRow
 			if ci < s.W%inRow {
 				bw++
 			}
-			hostBox(s, Rect{x, y, bw, bh}, vis[first+ci], first+ci)
+			h := vis[first+ci]
+			hostBox(s, Rect{x, y, bw, bh}, h, first+ci)
+			if hits != nil {
+				hits.add(x, y, bw, bh, Act{kind: actHost, n: h.idx})
+			}
 			x += bw
 		}
 		y += bh
 	}
-	if footer {
+	if g.footer {
 		fy := s.H - 1
+		up, down := g.above(), g.below(nv)
+		var more [2]Hint
+		more[0] = Hint{act: &Act{kind: actNav, n: navPageUp}}
+		more[1] = Hint{act: &Act{kind: actNav, n: navPageDown}}
+		if up > 0 {
+			more[0].t = "▲ " + strconv.Itoa(up) + " more"
+		}
+		if down > 0 {
+			more[1].t = "▼ " + strconv.Itoa(down) + " more"
+		}
 		if status != "" {
-			s.Text(0, fy, status, st(cur.Available.E), s.W)
+			hintLine(s, fy, s.W, []Hint{{t: status, st: stylep(st(cur.Available.E))}, more[0], more[1]}, 1, hits)
 		} else {
-			more := ""
-			if shown < nv {
-				more = " · +" + strconv.Itoa(nv-shown) + " not shown"
+			extra := ""
+			if f.extra > 0 {
+				extra = "+" + strconv.Itoa(f.extra) + " not shown"
 			}
-			t := "q quits · f host view · 1-" + strconv.Itoa(max(min(len(f.hosts), 9), 1)) + " open a host · " + strconv.Itoa(nv) + " hosts" + more
-			s.Text(0, fy, t, dimSt, s.W)
+			segs := []Hint{
+				{t: "q quits"},
+				{t: "f host view", act: &Act{kind: actKey, n: 'f'}},
+				{t: "1-" + strconv.Itoa(max(min(len(f.hosts), 9), 1)) + " open a host"},
+				{t: strconv.Itoa(nv) + " hosts"},
+				{t: extra},
+				more[0], more[1],
+			}
+			hintLine(s, fy, s.W, segs, len(segs)-2, hits)
 		}
 	}
 	paintTheme(s)
@@ -589,12 +721,15 @@ func stateLabel(h *FHost) (string, bool) {
 	now := sys.MonoNs()
 	switch h.state {
 	case fsLive:
-		if h.have {
+		if h.have && h.liveSeen {
 			age := (now - min(now, h.lastFrameNs)) / 1_000_000_000
 			if age > 2*uint64(h.intervalS) {
 				return strconv.FormatUint(age, 10) + "s ago", true
 			}
 			return "live", false
+		}
+		if h.have {
+			return "reconnected · waiting…", true
 		}
 		return "loading…", false
 	case fsConnecting:
@@ -948,6 +1083,14 @@ func infoRow(g Reg, h *FHost) {
 	}
 	if l := d.get("load1"); l.ok {
 		parts = append(parts, cap48("load "+sys.ZF(l.v, 1)))
+	}
+	// the busiest process (its name hidden at privacy 2)
+	if h.topName != "" && h.topCPU.ok {
+		if privacy >= 2 {
+			parts = append(parts, cap48("top "+sys.ZF(h.topCPU.v, 0)+"%"))
+		} else {
+			parts = append(parts, cap48("top "+h.topName+" "+sys.ZF(h.topCPU.v, 0)+"%"))
+		}
 	}
 	x := 0
 	for i, t := range parts {

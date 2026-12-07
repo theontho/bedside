@@ -25,12 +25,44 @@ const (
 type bplan struct {
 	kind                           bkind
 	cpu, mem, disks, net, gpu, pwr Rect
-	footerY                        int
+	// process and sensors boxes (h = 0 when absent or toggled off)
+	procs, sensors Rect
+	footerY        int
+}
+
+// bopts says which boxes exist. flip is the o key: it turns the process and
+// sensors boxes off where they are on by default (wide, narrow, strip) and
+// on where they are off (medium, where they take the net and disks areas).
+type boxOptsT struct {
+	hasGpu, hasPower, procs, sensors, flip bool
 }
 
 func btopFits(w, h int) bool { return w >= 16 && h >= 2 }
 
 func bplanFor(w, h int, hasGpu, hasPower bool) bplan {
+	return planWith(w, h, boxOptsT{hasGpu: hasGpu, hasPower: hasPower})
+}
+
+// kindOf is the kind of layout a size gets (the o key depends on it).
+func kindOf(w, h int) bkind {
+	switch {
+	case h < 6:
+		return kTicker
+	case h < 24 && w >= 48:
+		return kStrip
+	case w >= 150:
+		return kWide
+	case w >= 100:
+		return kMedium
+	case h < 12:
+		return kStrip
+	}
+	return kNarrow
+}
+
+func planWith(w, h int, o boxOptsT) bplan {
+	hasGpu, hasPower := o.hasGpu, o.hasPower
+	panels := (o.procs || o.sensors) && !hasGpu
 	if h < 6 {
 		return bplan{kind: kTicker, footerY: h}
 	}
@@ -38,8 +70,15 @@ func bplanFor(w, h int, hasGpu, hasPower bool) bplan {
 	if h >= 12 {
 		avail = h - 1
 	}
+	stripO := boxOptsT{}
+	if panels && !o.flip {
+		stripO = o
+	}
 	if h < 24 && w >= 48 {
-		return stripPlan(w, avail, hasPower)
+		return stripPlan(w, avail, hasPower, stripO)
+	}
+	if w >= 150 && panels && !o.flip {
+		return widePanels(w, avail, o)
 	}
 	bottom := hasGpu || hasPower
 	if w >= 100 {
@@ -85,16 +124,33 @@ func bplanFor(w, h int, hasGpu, hasPower bool) bplan {
 		} else if hasPower {
 			p.pwr = Rect{y: by, w: w, h: bh}
 		}
+		// medium with o: processes in the net area, sensors in the disks one
+		if !wide && panels && o.flip {
+			if o.procs {
+				p.procs = p.net
+				p.net = Rect{}
+				if o.sensors {
+					p.sensors = p.disks
+					p.disks = Rect{}
+				}
+			} else {
+				p.sensors = p.net
+				p.net = Rect{}
+			}
+		}
 		return p
 	}
 	if h < 12 {
-		return stripPlan(w, avail, hasPower)
+		return stripPlan(w, avail, hasPower, stripO)
 	}
-	order := [...]int{0, 1, 3, 4, 5, 2}
-	mins := [...]int{8, 4, 4, 5, 5, 5}
-	weights := [...]int{30, 14, 12, 14, 15, 15}
-	present := [...]bool{true, true, true, true, hasGpu, hasPower}
-	var on [6]bool
+	// narrow: stacked; boxes join in priority order while their minimum
+	// heights fit, then the rest is shared by weight
+	order := [...]int{0, 1, 3, 4, 5, 2, 6, 7}
+	mins := [...]int{8, 4, 4, 5, 5, 5, 6, 5}
+	weights := [...]int{30, 14, 12, 14, 15, 15, 24, 14}
+	onP := panels && !o.flip
+	present := [...]bool{true, true, true, true, hasGpu, hasPower, onP && o.procs, onP && o.sensors}
+	var on [8]bool
 	used := 0
 	for _, i := range order {
 		if !present[i] || used+mins[i] > avail {
@@ -104,38 +160,79 @@ func bplanFor(w, h int, hasGpu, hasPower bool) bplan {
 		used += mins[i]
 	}
 	wsum := 0
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 8; i++ {
 		if on[i] {
 			wsum += weights[i]
 		}
 	}
-	var hs [6]int
+	var hs [8]int
 	left := avail - used
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 8; i++ {
 		if on[i] {
 			hs[i] = mins[i] + (avail-used)*weights[i]/wsum
 			left -= hs[i] - mins[i]
 		}
 	}
 	hs[0] += left
-	var rects [6]Rect
+	var rects [8]Rect
 	y := 0
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 8; i++ {
 		rects[i] = Rect{y: y, h: hs[i]}
 		if on[i] {
 			rects[i].w = w
 		}
 		y += hs[i]
 	}
-	return bplan{kind: kNarrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], pwr: rects[5], footerY: avail}
+	return bplan{kind: kNarrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], pwr: rects[5], procs: rects[6], sensors: rects[7], footerY: avail}
 }
 
-func stripPlan(w, avail int, hasPower bool) bplan {
-	mins := [...]int{30, 22, 22, 22, 24}
-	weights := [...]int{60, 16, 12, 14, 14}
-	order := [...]int{0, 1, 3, 4, 2}
-	present := [...]bool{true, true, true, true, hasPower}
-	var on [5]bool
+// widePanels: wide with the process and sensors boxes: cpu on top; on the
+// left a row of mem | disks | net and a row of power | sensors; processes
+// take the right 36% at full height.
+func widePanels(w, avail int, o boxOptsT) bplan {
+	ch := max(10, avail*34/100)
+	rest := avail - ch
+	pw := 0
+	if o.procs {
+		pw = w * 36 / 100
+	}
+	lw := w - pw
+	row2 := o.hasPower || o.sensors
+	mh := rest
+	if row2 {
+		mh = rest * 48 / 100
+	}
+	bh := rest - mh
+	p := bplan{kind: kWide, cpu: Rect{w: w, h: ch}, footerY: avail}
+	mw := lw * 32 / 100
+	dw := lw * 32 / 100
+	p.mem = Rect{y: ch, w: mw, h: mh}
+	p.disks = Rect{x: mw, y: ch, w: dw, h: mh}
+	p.net = Rect{x: mw + dw, y: ch, w: lw - mw - dw, h: mh}
+	by := ch + mh
+	if o.hasPower && o.sensors {
+		ww := lw * 38 / 100
+		p.pwr = Rect{y: by, w: ww, h: bh}
+		p.sensors = Rect{x: ww, y: by, w: lw - ww, h: bh}
+	} else if o.hasPower {
+		p.pwr = Rect{y: by, w: lw, h: bh}
+	} else if o.sensors {
+		p.sensors = Rect{y: by, w: lw, h: bh}
+	}
+	if o.procs {
+		p.procs = Rect{x: lw, y: ch, w: pw, h: rest}
+	}
+	return p
+}
+
+// stripPlan: one row of boxes, full height. Boxes join in priority order
+// while their minimum widths fit; the spare width is shared by weight.
+func stripPlan(w, avail int, hasPower bool, o boxOptsT) bplan {
+	mins := [...]int{30, 22, 22, 22, 24, 44, 28}
+	weights := [...]int{60, 16, 12, 14, 14, 40, 18}
+	order := [...]int{0, 1, 3, 4, 2, 5, 6}
+	present := [...]bool{true, true, true, true, hasPower, o.procs, o.sensors}
+	var on [7]bool
 	used := 0
 	for _, i := range order {
 		if !present[i] || (i != 0 && used+mins[i] > w) {
@@ -145,15 +242,15 @@ func stripPlan(w, avail int, hasPower bool) bplan {
 		used += min(mins[i], w)
 	}
 	wsum := 0
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 7; i++ {
 		if on[i] {
 			wsum += weights[i]
 		}
 	}
 	spare := max(0, w-used)
-	var ws [5]int
+	var ws [7]int
 	left := spare
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 7; i++ {
 		if on[i] {
 			extra := spare * weights[i] / wsum
 			ws[i] = min(mins[i], w) + extra
@@ -161,16 +258,16 @@ func stripPlan(w, avail int, hasPower bool) bplan {
 		}
 	}
 	ws[0] += left
-	var rects [5]Rect
+	var rects [7]Rect
 	x := 0
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 7; i++ {
 		rects[i] = Rect{x: x, w: ws[i]}
 		if on[i] {
 			rects[i].h = avail
 		}
 		x += ws[i]
 	}
-	return bplan{kind: kStrip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], pwr: rects[4], footerY: avail}
+	return bplan{kind: kStrip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], pwr: rects[4], procs: rects[5], sensors: rects[6], footerY: avail}
 }
 
 // ---------------------------------------------------------------- colours
@@ -520,6 +617,8 @@ func tcname(i int) string { return "t.c." + strconv.Itoa(i) }
 
 func btopDraw(a *App) {
 	s := &a.scr
+	// a page taller than the window only where drawPaged says so
+	a.vmax, a.vpage = 0, 0
 	if lm, ok := a.loadingMsg(); ok {
 		drawLoading(a, lm)
 		return
@@ -531,12 +630,27 @@ func btopDraw(a *App) {
 			hasPower = true
 		}
 	}
-	p := bplanFor(s.W, s.H, false, hasPower)
+	o := a.boxOpts(hasPower)
+	p := planWith(s.W, s.H, o)
+	a.pv.wantProcs, a.pv.wantSensors = false, false
 	bare = s.W < bareBelow && p.kind == kNarrow
 	if p.kind == kTicker {
 		drawTicker(a)
 		return
 	}
+	if p.kind == kNarrow {
+		if tp, ok := tallPlan(s.W, p.footerY, o); ok {
+			drawPaged(a, tp, p.footerY, &pw)
+			return
+		}
+	}
+	a.vscroll = 0
+	drawBoxes(a, p, &pw)
+	a.footer(p.footerY, s.W)
+	paintTheme(s)
+}
+
+func drawBoxes(a *App, p bplan, pw *Power) {
 	cpuBox(a, p.cpu, p.kind == kNarrow || (p.kind == kStrip && p.cpu.w < 90))
 	if p.mem.h > 0 {
 		memBox(a, p.mem)
@@ -548,9 +662,73 @@ func btopDraw(a *App) {
 		netBox(a, p.net)
 	}
 	if p.pwr.h > 0 {
-		powerBox(a, p.pwr, &pw)
+		powerBox(a, p.pwr, pw)
 	}
-	a.footer(p.footerY, s.W)
+	if p.procs.h > 0 {
+		procBox(a, p.procs)
+	}
+	if p.sensors.h > 0 {
+		sensorsBox(a, p.sensors)
+	}
+}
+
+// tallH: heights a stacked box needs to be readable (cpu mem disks net gpu
+// power procs sensors). A narrow window that cannot give every present box
+// this much gets a page this tall that scrolls.
+var tallH = [8]int{14, 8, 7, 8, 9, 9, 14, 9}
+
+// tallPlan is the narrow plan as a page taller than avail rows (false when
+// the boxes fit).
+func tallPlan(w, avail int, o boxOptsT) (bplan, bool) {
+	panels := (o.procs || o.sensors) && !o.hasGpu && !o.flip
+	present := [8]bool{true, true, true, true, o.hasGpu, o.hasPower, panels && o.procs, panels && o.sensors}
+	total := 0
+	for i, on := range present {
+		if on {
+			total += tallH[i]
+		}
+	}
+	if total <= avail {
+		return bplan{}, false
+	}
+	var rects [8]Rect
+	y := 0
+	for i := 0; i < 8; i++ {
+		hh := 0
+		if present[i] {
+			hh = tallH[i]
+			rects[i] = Rect{y: y, w: w, h: hh}
+		} else {
+			rects[i] = Rect{y: y}
+		}
+		y += hh
+	}
+	return bplan{kind: kNarrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], pwr: rects[5], procs: rects[6], sensors: rects[7], footerY: total}, true
+}
+
+// drawPaged draws the tall page off screen, then shows its rows from
+// a.vscroll.
+func drawPaged(a *App, tp bplan, avail int, pw *Power) {
+	w := a.scr.W
+	total := tp.footerY
+	a.vscr.resizeGrid(w, total)
+	a.vmax = total - avail
+	a.vpage = avail
+	a.vscroll = min(a.vscroll, a.vmax)
+	a.vscr.Clear()
+	a.vscr.Clipped = 0
+	a.scr, a.vscr = a.vscr, a.scr
+	a.hits.dy = a.vscroll
+	a.hits.clipH = avail
+	drawBoxes(a, tp, pw)
+	paintTheme(&a.scr)
+	a.scr, a.vscr = a.vscr, a.scr
+	a.hits.dy = 0
+	a.hits.clipH = -1
+	s := &a.scr
+	s.Clipped += a.vscr.Clipped
+	copy(s.Back[:avail*w], a.vscr.Back[a.vscroll*w:a.vscroll*w+avail*w])
+	a.footer(avail, w)
 	paintTheme(s)
 }
 

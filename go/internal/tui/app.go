@@ -46,6 +46,7 @@ type local struct {
 	reg    *series.Registry
 	col    collect.Collector
 	sample series.Sample
+	procs  *collect.ProcScanner
 }
 
 type zoomData struct {
@@ -126,21 +127,49 @@ type App struct {
 	showFleet     bool
 	quit          bool
 	dumpAnsi      bool
+	// keyPend: an escape sequence cut at the end of a read
+	keyPend   []byte
+	keyPendNs uint64
+	// awaitLive: the status line says "reconnected; waiting for data"
+	// until a live frame arrives
+	awaitLive bool
+	// process and sensors boxes (btop view): answers and key state
+	pv pvState
+	// panelsFlip: o, the boxes off where they are on by default and on
+	// where they are off (medium)
+	panelsFlip bool
+	hits       Hits // clickable areas of the last frame
+	// host view page taller than the window: first row shown, the largest
+	// first row (0: the page fits), rows shown; drawn into vscr
+	vscroll, vmax, vpage int
+	vscr                 Screen
+	procsOnScreen        bool
+	press                *press
+	// --keys / --scroll for a dump
+	dumpKeys   string
+	dumpScroll int
+	redrawAll  bool
 }
 
 func newApp(cfg *config.Config) *App {
 	return &App{cfg: cfg, dir: newDir(), jobs: newJobsView(), tracks: newTracks(), intervalS: 1,
 		zDirty: true, style: styleBtop, loaded: -1, cacheTTL: 900,
-		t: Term{in: os.Stdin, out: os.Stdout}}
+		t: Term{in: os.Stdin, out: os.Stdout}, pv: newPv(), hits: Hits{clipH: -1}}
 }
 
-// setStatus mirrors Zig's 128-byte status buffer (too long: empty).
+// statusMax: bytes kept of a status line message; a longer one keeps its
+// first statusMax-3 bytes (on a character boundary) and "…".
+const statusMax = 512
+
+// setStatus cuts, never drops: "cannot connect to …" must show for a long
+// address.
 func (a *App) setStatus(f string, args ...any) {
-	s := fmt.Sprintf(f, args...)
-	if len(s) > 128 {
-		s = ""
-	}
-	a.status = s
+	a.status = sys.FmtCut(fmt.Sprintf(f, args...), statusMax)
+}
+
+// boxOpts says which boxes the btop layout has for this host.
+func (a *App) boxOpts(hasPower bool) boxOptsT {
+	return boxOptsT{hasPower: hasPower, procs: supportsProcs(&a.info), sensors: supportsSensors(&a.info), flip: a.panelsFlip}
 }
 
 func (a *App) saveHost() {
@@ -191,6 +220,7 @@ func (a *App) restoreHost(i int) (int64, bool) {
 func (a *App) switchState() (int64, bool) {
 	a.saveHost()
 	a.jobs.reset()
+	a.pv.reset()
 	since, ok := a.restoreHost(a.hostI)
 	a.cachedAt = 0
 	if ok {
@@ -227,6 +257,9 @@ func (a *App) closeConn() {
 
 func (a *App) connectHost() {
 	a.closeConn()
+	// a retry after a lost or failed connection (the status line says so):
+	// keep saying it until data arrives, not a plain "loading…"
+	retry := a.status != "" && a.loaded == a.hostI
 	since, haveSince := a.switchState()
 	a.connecting = true
 	a.paintNow()
@@ -262,6 +295,10 @@ func (a *App) connectHost() {
 	a.conn = c
 	_ = c.send(append(proto.SimpleReq(proto.ReqInfo), proto.SimpleReq(proto.ReqSubscribe)...))
 	a.status = ""
+	a.awaitLive = retry
+	if retry {
+		a.setStatus("reconnected; waiting for data from %s…", a.hostName())
+	}
 	a.pendLive = a.pendLive[:0]
 	a.connecting = false
 	a.paintNow()
@@ -297,7 +334,7 @@ func (a *App) startLocal() error {
 	if err != nil {
 		return err
 	}
-	l := &local{reg: reg, col: col}
+	l := &local{reg: reg, col: col, procs: collect.NewProcScanner()}
 	a.intervalS = a.cfg.Interval
 	var ib codec.Buf
 	ib.String("host=" + sys.Hostname() + "\nsource=local\n")
@@ -308,6 +345,7 @@ func (a *App) startLocal() error {
 	}
 	a.local = l
 	col.Info(&ib)
+	ib.String("procs=" + l.procs.KeysText() + "\n")
 	if a.cfg.PricePerKwh != nil {
 		ib.String("price_per_kwh=" + sys.ZF(*a.cfg.PricePerKwh, -1) + "\ncurrency=" + a.cfg.Currency + "\n")
 	}
@@ -321,6 +359,7 @@ func (a *App) stopLocal() {
 		return
 	}
 	a.local.col.Close()
+	a.local.procs.Reset()
 	a.local = nil
 }
 
@@ -348,6 +387,21 @@ func (a *App) localSample() {
 	a.haveData = true
 	a.lastT = l.sample.T
 	a.pushHist()
+	a.localPanels()
+}
+
+// localPanels: standalone mode, the process and sensors boxes from
+// in-process readers.
+func (a *App) localPanels() {
+	l := a.local
+	if l == nil || (!a.pv.wantProcs && !a.pv.wantSensors) {
+		return
+	}
+	cpuW := a.dir.get("p.pkg")
+	if !cpuW.ok {
+		cpuW = a.dir.get("p.apu.cpu")
+	}
+	a.pv.localRefresh(l.procs, l.col, &l.sample, cpuW)
 }
 
 // rlook reads one bucket of a result frame.
@@ -512,6 +566,10 @@ func (a *App) drainFrames() {
 			a.jobs.onJobs(fr.payload)
 		case 'R':
 			a.onResult(fr.payload)
+		case 'P':
+			a.pv.onProcs(fr.payload)
+		case 'N':
+			a.pv.onSensors(fr.payload)
 		}
 	}
 }
@@ -611,6 +669,10 @@ func (a *App) onLive(p []byte) error {
 	a.lastT = t
 	a.haveData = true
 	a.cachedAt = 0
+	if a.awaitLive {
+		a.awaitLive = false
+		a.status = ""
+	}
 	a.pushHist()
 	return nil
 }
@@ -868,19 +930,46 @@ func msUntil(at, now uint64) time.Duration {
 }
 
 func (a *App) run() error {
+	sigCh := make(chan os.Signal, 8)
+	signal.Notify(sigCh, syscall.SIGWINCH, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP, syscall.SIGQUIT, syscall.SIGCONT)
+	defer signal.Stop(sigCh)
+	// ^Z: give the terminal back (mouse reporting off, main screen, the
+	// saved mode), stop as the default action would, and take it again on
+	// fg. When the stop is discarded (an orphaned process group) the
+	// terminal is taken back at once.
+	tstp := make(chan os.Signal, 1)
+	signal.Notify(tstp, syscall.SIGTSTP)
+	defer signal.Stop(tstp)
+	// a crash signal sent from outside: restore the terminal, then die of
+	// the same signal (faults in Go code are panics: the deferred Leave
+	// restores it on the way out)
+	crash := make(chan os.Signal, 1)
+	crashSigs := []os.Signal{syscall.SIGSEGV, syscall.SIGBUS, syscall.SIGILL, syscall.SIGFPE, syscall.SIGABRT}
+	signal.Notify(crash, crashSigs...)
+	defer signal.Stop(crash)
+	go func() {
+		sg, ok := <-crash
+		if !ok {
+			return
+		}
+		a.t.Leave()
+		signal.Reset(sg)
+		_ = syscall.Kill(os.Getpid(), sg.(syscall.Signal))
+	}()
+	// the terminal is taken only once every signal above is caught
 	a.t.Enter()
 	a.tty = true
 	defer a.t.Leave()
-	sigCh := make(chan os.Signal, 8)
-	signal.Notify(sigCh, syscall.SIGWINCH, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
 	keyCh := make(chan []byte, 16)
 	go func() {
 		for {
-			b := make([]byte, 64)
+			b := make([]byte, readMax)
 			n, err := os.Stdin.Read(b)
 			if n > 0 {
 				keyCh <- b[:n]
+			}
+			if err == syscall.EINTR {
+				continue
 			}
 			if err != nil || n == 0 {
 				keyCh <- nil
@@ -914,6 +1003,11 @@ func (a *App) run() error {
 			dirty = true
 		}
 		if dirty {
+			if a.redrawAll {
+				// back from ^Z: the terminal was in another state meanwhile
+				a.redrawAll = false
+				a.scr.Full = true
+			}
 			a.draw()
 			a.bytesOut += uint64(a.scr.Flush(a.t.out))
 			a.frames++
@@ -949,9 +1043,10 @@ func (a *App) run() error {
 		case keys = <-keyCh:
 			gotKeys = true
 		case sg := <-sigCh:
-			if sg == syscall.SIGTERM {
-				a.quit = true
-			}
+			a.onSignal(sg)
+			woke = true
+		case <-tstp:
+			a.suspend(tstp)
 			woke = true
 		case ck = <-connCh:
 			gotConn = true
@@ -979,9 +1074,7 @@ func (a *App) run() error {
 		for more := true; more; {
 			select {
 			case sg := <-sigCh:
-				if sg == syscall.SIGTERM {
-					a.quit = true
-				}
+				a.onSignal(sg)
 				woke = true
 			default:
 				more = false
@@ -1016,6 +1109,10 @@ func (a *App) run() error {
 			if a.fleet.tick() && a.showFleet {
 				dirty = true
 			}
+		}
+		if a.conn != nil && a.conn.broken {
+			a.connLost("closed")
+			dirty = true
 		}
 		if a.conn != nil && (gotConn || len(a.conn.out) > 0) {
 			alive := true
@@ -1060,8 +1157,40 @@ func (a *App) run() error {
 				_ = a.conn.send(b)
 			}
 		}
+		if !a.showJobs && !a.showFleet && a.conn != nil {
+			a.pv.maybeRequest(a.conn, &a.info, a.intervalS)
+		}
+
 	}
 	return nil
+}
+
+func (a *App) onSignal(sg os.Signal) {
+	switch sg {
+	case syscall.SIGWINCH:
+	case syscall.SIGCONT:
+		a.retake()
+	default: // TERM, INT, HUP, QUIT
+		a.quit = true
+	}
+}
+
+// suspend is ^Z: the terminal back, stop, and take it again after fg.
+func (a *App) suspend(tstp chan os.Signal) {
+	a.t.Leave()
+	signal.Reset(syscall.SIGTSTP)
+	_ = syscall.Kill(os.Getpid(), syscall.SIGTSTP) // stops here until fg
+	signal.Notify(tstp, syscall.SIGTSTP)
+	a.retake()
+}
+
+// retake: fg (also a SIGCONT after an outside SIGSTOP): repaint, and take
+// the terminal again if it was given back.
+func (a *App) retake() {
+	if !a.t.active {
+		a.t.enterTty(isatty(a.t.out))
+	}
+	a.redrawAll = true
 }
 
 func (a *App) graphWidth() int {
@@ -1070,83 +1199,6 @@ func (a *App) graphWidth() int {
 		return min(cols, 72)
 	}
 	return (cols - 3) / 2
-}
-
-func (a *App) onKeys(keys []byte) bool {
-	changed := false
-	for i := 0; i < len(keys); i++ {
-		k := keys[i]
-		if k == 0x1b && i+2 < len(keys) && keys[i+1] == '[' {
-			c := keys[i+2]
-			i += 2
-			switch c {
-			case 'D':
-				a.scroll(1)
-			case 'C':
-				a.scroll(-1)
-			case 'Z':
-				a.prevHost()
-			default:
-				continue
-			}
-			changed = true
-			continue
-		}
-		switch {
-		case k == 'q' || k == 'Q' || k == 3:
-			a.quit = true
-		case k == '\t':
-			a.nextHost()
-		case k == '+' || k == '=' || k == 'z':
-			a.zoom(-1)
-		case k == '-' || k == '_' || k == 'Z':
-			a.zoom(1)
-		case k == 'h':
-			a.scroll(1)
-		case k == 'l':
-			a.scroll(-1)
-		case k == 'L' || k == 'g':
-			a.mode = modeLive
-			a.offset = 0
-		case k == 'j' || k == 'J':
-			a.showJobs = !a.showJobs
-			a.jobs.lastReqNs = 0
-		case k == 'r':
-			a.backoffMs = 0
-			a.reconnectAtNs = 0
-			a.connectHost()
-		case k == 'b' || k == 'B':
-			if a.style == styleClassic {
-				a.style = styleBtop
-			} else {
-				a.style = styleClassic
-			}
-			a.layout.valid = false
-			if a.mode != modeLive {
-				a.zDirty = true
-			}
-		case k == 's' || k == 'S':
-			a.netSync = !a.netSync
-		case k == 'f' || k == 'F':
-			a.toggleFleet()
-		case k == 'p' || k == 'P':
-			privacy = (privacy + 1) % 3
-			a.layout.valid = false
-		case k >= '1' && k <= '9':
-			idx := int(k - '1')
-			if a.showFleet && idx < len(a.hosts) {
-				a.toggleFleet()
-			}
-			if idx < len(a.hosts) && idx != a.hostI {
-				a.hostI = idx
-				a.connectHost()
-			}
-		default:
-			continue
-		}
-		changed = true
-	}
-	return changed
 }
 
 func (a *App) toggleFleet() {
@@ -1199,7 +1251,11 @@ func (a *App) scroll(dir int) {
 		return
 	}
 	span := modeSpan[a.mode]
-	a.offset = max(0, a.offset+span/2*int64(dir))
+	// no further back than the longest retention: beyond it there is
+	// never data
+	t := a.cfg.Tiers
+	oldest := max(t.M15.Retention, t.M1.Retention, t.Raw.Retention, 0)
+	a.offset = min(max(satAdd(a.offset, span/2*int64(dir)), 0), oldest)
 	a.zDirty = true
 }
 
@@ -1293,6 +1349,50 @@ func (a *App) dump(spec string) error {
 		}
 	}
 	a.draw()
+	// --scroll N: card rows (fleet) or page rows (host view) scrolled
+	if a.dumpScroll > 0 {
+		if a.showFleet {
+			if a.fleet != nil {
+				a.fleet.scroll = a.dumpScroll
+			}
+		} else {
+			a.vscroll = a.dumpScroll
+		}
+		a.draw()
+	}
+	// --keys: keys pressed before the screenshot (o, sort keys, arrows,
+	// mouse reports such as "\e[<65;10;5M" for a wheel step down)
+	if ks := []byte(a.dumpKeys); len(ks) > 0 {
+		for i := 0; i < len(ks); {
+			_, n := parseKey(ks[i:])
+			a.onKeys(ks[i : i+n])
+			a.draw()
+			i += n
+		}
+	}
+	// the process and sensors boxes ask once they are on screen
+	if !a.showFleet && !a.showJobs && (a.pv.wantProcs || a.pv.wantSensors) {
+		if a.local != nil {
+			a.localPanels()
+			if a.pv.wantProcs {
+				time.Sleep(time.Second) // a second scan: rates
+				a.localPanels()
+			}
+		} else if cn := a.conn; cn != nil {
+			a.pv.maybeRequest(cn, &a.info, a.intervalS)
+			tEnd := sys.MonoNs() + 4_000_000_000
+			for sys.MonoNs() < tEnd && ((a.pv.wantProcs && supportsProcs(&a.info) && (!a.pv.haveProcs || a.pv.hdr.Window == 0)) ||
+				(a.pv.wantSensors && supportsSensors(&a.info) && !a.pv.haveSensors)) {
+				alive, err := cn.fill(200 * time.Millisecond)
+				if err == nil && !alive {
+					break
+				}
+				a.drainFrames()
+				a.pv.maybeRequest(cn, &a.info, a.intervalS) // rates: a second answer
+			}
+		}
+		a.draw()
+	}
 	var line []byte
 	for y := 0; y < h; y++ {
 		line = line[:0]
@@ -1372,6 +1472,9 @@ func Main(cfg *config.Config, host string, o Options) error {
 	if cfg.Style == "classic" {
 		a.style = styleClassic
 	}
+	a.t.Mouse = cfg.Mouse && !o.NoMouse
+	a.dumpKeys = o.Keys
+	a.dumpScroll = max(o.Scroll, 0)
 	a.memSplit = cfg.MemGraphs == "split"
 	a.cacheTTL = cfg.CacheTTL
 	loadTheme(cfg.BtopTheme)

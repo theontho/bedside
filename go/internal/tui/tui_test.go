@@ -455,6 +455,7 @@ func TestFleetLayout(t *testing.T) {
 			h.info.set([]byte("host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n"))
 		}
 		h.have = true
+		h.liveSeen = true
 		h.state = fsLive
 		h.lastFrameNs = sysMono()
 		for i := 0; i < 300; i++ {
@@ -471,7 +472,7 @@ func TestFleetLayout(t *testing.T) {
 		s.Resize(sz[0], sz[1])
 		s.Clear()
 		s.Clipped = 0
-		f.draw(&s, "")
+		f.draw(&s, "", nil)
 		if s.Clipped != 0 {
 			t.Errorf("fleet clipped at %v: %d", sz, s.Clipped)
 		}
@@ -479,7 +480,7 @@ func TestFleetLayout(t *testing.T) {
 	g := newFleet([]config.Host{{Name: "local", Addr: "/x"}, {Name: "mac", Addr: "/y"}})
 	g.hosts[0].info.set([]byte("host=MacBookPro\n"))
 	g.hosts[1].info.set([]byte("host=MacBookPro\n"))
-	g.markDup(g.hosts[1])
+	g.markDups()
 	if g.hosts[0].dup || !g.hosts[1].dup {
 		t.Error("dup")
 	}

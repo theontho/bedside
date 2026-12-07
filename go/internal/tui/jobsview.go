@@ -262,7 +262,7 @@ func (v *JobsView) draw(s *Screen, host string, connected bool, tracked int) {
 		}
 		s.Text(0, y, r.name(), bold, nameW)
 		x := nameW + 1
-		s.Text(x, y, r.as+" "+r.lease, dimSt, max(0, w-x))
+		s.Text(x, y, sys.FmtCut(r.as+" "+r.lease, 256), dimSt, max(0, w-x))
 		wall := jobDur(r.wall)
 		if w > len(wall) {
 			s.Text(w-len(wall), y, wall, dimSt, len(wall))
