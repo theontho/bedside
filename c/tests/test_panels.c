@@ -88,7 +88,7 @@ TEST(procs_top_n_each_key_unknown_last) {
 
 TEST(procs_payload_round_trip) {
     buf_t b = {0};
-    buf_cstr(&b, "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\nfuture=ignored\n\n");
+    buf_cstr(&b, "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n");
     proc_t p;
     memset(&p, 0, sizeof p);
     p.pid = 77;
@@ -114,6 +114,7 @@ TEST(procs_payload_round_trip) {
     CHECK(h.energy_est);
     CHECK_EQ(h.procs, 412);
     CHECK_EQ(h.unreadable, 3);
+    CHECK(h.interval == 4);
     CHECK_EQ(rows[0].pid, 77);
     CHECK(str_is(rows[0].user, "alice"));
     CHECK(fabs(rows[0].cpu - 12.3) < 0.001);
@@ -297,3 +298,125 @@ TEST(series_units_rpm_batt) {
     CHECK_EQ(unit_of("t.board"), U_CELSIUS);
     CHECK_STR(unit_suffix(U_RPM), "rpm");
 }
+
+/* procs.zig "scan period: 2 s up to about 1,000 processes, 4 s above, with
+ * hysteresis" */
+TEST(procs_scan_period_and_power_mean) {
+    const uint64_t S = PROCS_PERIOD_SMALL_NS, L = PROCS_PERIOD_LARGE_NS;
+    CHECK(procs_next_period(S, 0) == S);
+    CHECK(procs_next_period(S, 1100) == S);
+    CHECK(procs_next_period(S, 1101) == L);
+    CHECK(procs_next_period(L, 1101) == L);
+    CHECK(procs_next_period(L, 1000) == L); /* between: no flapping */
+    CHECK(procs_next_period(L, 900) == L);
+    CHECK(procs_next_period(L, 899) == S);
+    CHECK(procs_next_period(S, 1000) == S);
+    power_mean_t m = {0};
+    double w = -1;
+    CHECK(power_mean_take(&m, true, 7, &w) && w == 7);
+    CHECK(!power_mean_take(&m, false, 0, &w));
+    power_mean_add(&m, true, 10);
+    power_mean_add(&m, false, 50);
+    power_mean_add(&m, true, NAN);
+    power_mean_add(&m, true, 20);
+    CHECK(power_mean_take(&m, true, 99, &w) && w == 15);
+    CHECK(power_mean_take(&m, true, 99, &w) && w == 99); /* cleared */
+}
+
+#if IS_LINUX
+static void fake_proc(const char *root, int pid, unsigned long long ticks, unsigned long long start, unsigned long long rd) {
+    char rel[64], text[256];
+    snprintf(rel, sizeof rel, "%d/stat", pid);
+    snprintf(text, sizeof text, "%d (x y) S 1 1 1 0 -1 0 0 0 0 0 %llu 0 0 0 20 0 1 0 %llu 100 25 0\n", pid, ticks, start);
+    put(root, rel, text);
+    snprintf(rel, sizeof rel, "%d/io", pid);
+    snprintf(text, sizeof text, "rchar: 1\nread_bytes: %llu\nwrite_bytes: 0\n", rd);
+    put(root, rel, text);
+}
+
+static void fake_stat_only(const char *root, int pid) {
+    char rel[64], text[256];
+    snprintf(rel, sizeof rel, "%d/stat", pid);
+    snprintf(text, sizeof text, "%d (idle) S 1 1 1 0 -1 0 0 0 0 0 5 0 0 0 20 0 1 0 %d 100 25 0\n", pid, pid);
+    put(root, rel, text);
+}
+
+static void fake_gone(const char *root, int pid) {
+    char *p = xasprintf("%s/%d", root, pid);
+    test_rmtree(p);
+    free(p);
+}
+
+static const proc_t *find_proc(const pscanner_t *s, int pid) {
+    for (size_t i = 0; i < pscanner_count(s); i++)
+        if (pscanner_list(s)[i].pid == pid) return &pscanner_list(s)[i];
+    return NULL;
+}
+
+/* procs.zig "Linux fake proc root: the period follows the process count;
+ * rates over the elapsed time" */
+TEST(procs_linux_fake_proc_period_follows_count_rates_over_elapsed_time) {
+    char *root = test_tmpdir("fakeproc-period");
+    fake_proc(root, 100, 1000, 77, 0);
+    fake_proc(root, 200, 500, 88, 0);
+    /* 1,148 idle processes: 1,150 in all */
+    for (int i = 0; i < 1148; i++) fake_stat_only(root, 1000 + i);
+    pscanner_t *s = pscanner_new_at(root);
+    const uint64_t ms = 1000000ULL;
+    CHECK(pscanner_period_ns(s) == PROCS_PERIOD_SMALL_NS);
+    pscanner_scan(s, 1000 * ms, true, 10);
+    CHECK_EQ(pscanner_count(s), 1150);
+    /* above 1,100: 4 s, but the scan after a first reading comes at 2 s */
+    CHECK(pscanner_period_ns(s) == PROCS_PERIOD_LARGE_NS);
+    CHECK(pscanner_period_now(s) == PROCS_PERIOD_SMALL_NS);
+    CHECK(!pscanner_due(s, 2900 * ms, 0) && pscanner_due(s, 3000 * ms, 0));
+    pscanner_scan(s, 3000 * ms, true, 10);
+    CHECK(pscanner_period_now(s) == PROCS_PERIOD_LARGE_NS);
+    CHECK(!pscanner_due(s, 6900 * ms, 0) && pscanner_due(s, 6900 * ms, 100 * ms) && pscanner_due(s, 7000 * ms, 0));
+    buf_t b = {0};
+    pscanner_write(s, &b, PK_CPU, 1, false);
+    phdr_t h;
+    prow_t rows[1];
+    procs_parse((const char *)b.p, b.len, &h, rows, 1);
+    CHECK(h.interval == 4);
+    CHECK_EQ(h.procs, 1150);
+    buf_free(&b);
+    /* 100 runs 200 ticks and reads 8192 bytes in 4 s; 200 runs 200 ticks
+     * too; package power over the window is 12 W: rates are per second of
+     * the 4 s, not of 2 s */
+    fake_proc(root, 100, 1200, 77, 8192);
+    fake_proc(root, 200, 700, 88, 0);
+    pscanner_scan(s, 7000 * ms, true, 12);
+    const proc_t *p = find_proc(s, 100);
+    CHECK(fabs(pscanner_window(s) - 4) < 1e-9);
+    CHECK(p && p->has_cpu && fabsf(p->cpu - 50) < 0.001f);
+    CHECK(p && p->has_rd && p->rd == 2048);
+    CHECK(p && p->has_watts && fabsf(p->watts - 6) < 0.001f); /* half the ticks */
+    p = find_proc(s, 200);
+    CHECK(p && p->has_watts && fabsf(p->watts - 6) < 0.001f);
+    p = find_proc(s, 1000);
+    CHECK(p && p->has_cpu && p->cpu == 0);
+    /* down to 950 (between the thresholds): stays at 4 s */
+    for (int i = 948; i < 1148; i++) fake_gone(root, 1000 + i);
+    pscanner_scan(s, 11000 * ms, true, 10);
+    CHECK_EQ(pscanner_count(s), 950);
+    CHECK(pscanner_period_ns(s) == PROCS_PERIOD_LARGE_NS);
+    /* below 900: back to 2 s */
+    for (int i = 848; i < 948; i++) fake_gone(root, 1000 + i);
+    pscanner_scan(s, 15000 * ms, true, 10);
+    CHECK_EQ(pscanner_count(s), 850);
+    CHECK(pscanner_period_ns(s) == PROCS_PERIOD_SMALL_NS);
+    /* up to 1,050 (between): stays at 2 s */
+    for (int i = 848; i < 1048; i++) fake_stat_only(root, 1000 + i);
+    pscanner_scan(s, 17000 * ms, true, 10);
+    CHECK_EQ(pscanner_count(s), 1050);
+    CHECK(pscanner_period_ns(s) == PROCS_PERIOD_SMALL_NS);
+    /* a pause keeps the period (it follows the host) but needs a new window */
+    pscanner_reset(s);
+    CHECK(pscanner_due(s, 17001 * ms, 0));
+    CHECK(pscanner_period_now(s) == PROCS_PERIOD_SMALL_NS);
+    pscanner_free(s);
+    test_rmtree(root);
+    free(root);
+}
+#endif

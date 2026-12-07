@@ -1677,6 +1677,52 @@ decodes the original text, Python rejects it, xzText returns ReadFailed;
 all 440 single-bit flips of the chunk data are rejected, as by Python (std
 accepted 20 of them with the right text).
 
+## C copies zig-fixes3 (branch c-fixes3, 7 December 2026, C only)
+
+The rules of "Fixes on branch zig-fixes3", in vitals-c:
+
+| rule | change |
+|---|---|
+| scan period | `procs_next_period` with `PROCS_PERIOD_SMALL_NS`/`PROCS_PERIOD_LARGE_NS` 2 s/4 s, `PROCS_LARGE_ABOVE` 1,100, `PROCS_SMALL_BELOW` 900, from `len + unreadable` after every scan; the scanner's `period_ns` starts at 2 s and survives `pscanner_reset` (which now also clears the window). |
+| due | `pscanner_due(now, slack)` / `pscanner_period_now` (2 s while the window is 0); the tick scans with 100 ms slack, a request with none. |
+| energy | `power_mean_t`: the daemon adds `p.pkg`/`p.apu.cpu` every tick while asked, takes the mean at each scan (current sample when empty), clears it on reset and on a cold request. |
+| protocol | `interval=<2\|4>` after `window=`; `phdr_t.interval` parsed; the TUI asks every `max(interval_s, 2, interval)` s (1 s while `window=0`). |
+| standalone TUI | scans every refresh at 2 s; at 4 s only when due, re-sorting the last scan when the key or scroll changed. |
+| LZMA end check | `src/xz.c` `lzma2_chunk`: after the size checks, `rc.code != 0` is corrupt (ReadFailed). |
+
+Tests: the Zig tests ported (`procs_next_period`/`power_mean`, the
+1,150-process fake `/proc` with `pscanner_new_at(root)`, `interval=4` in the
+P round trip, the LZMA fixture and its 440 bit flips). `make test` (ASan +
+UBSan): 130 passed, clean, on mac and lin-big-omarchy; `make check` (plus the
+WAL fuzz pass) clean on mac.
+
+Verification (release builds against the installed vitals-zig c08c61d):
+
+- `P` from a scratch vitals-c daemon and the installed vitals-zig daemon on
+  lin-big-omarchy (about 2,890 processes): both `interval=4`, same header
+  keys and 11 columns; vitals-c answered `window=0`, then 2.09, then 4.03.
+- LZMA bit-flip set (the 440 flips of the Zig fixture plus 1,152 flips of two
+  300-row archives at presets 0 and 6): identical to vitals-zig, all
+  `ReadFailed`, on mac and lin-big-omarchy; the old vitals-c differed on 55.
+- `cpp/tests/compare-import.py`: 150 corpora on mac and 100 on
+  lin-big-omarchy, all identical.
+- `parity/run.sh --quick vitals-zig <new vitals-c>`: every row identical/ok
+  on mac and lin-big-omarchy.
+
+Daemon CPU (% of one core, 120 s), old (installed, main) and new release
+daemons side by side on lin-big-omarchy with temp data dirs and an empty
+config, each with a btop vitals-c TUI in a 200x60 tmux pane showing the
+process box sorted by cpu:
+
+| procs | old | new |
+|---|---|---|
+| 3167-2510 (other agents' load) | 1.275 | 0.858 |
+| 2299-4404 (+1,700 idle `sleep` children) | 1.300 | 0.817 |
+
+About 35% lower; the rest is mostly answering the TUI's live frames.
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

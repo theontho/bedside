@@ -525,6 +525,7 @@ struct local_src {
     collector_t *col;
     sample_t sample;
     pscanner_t *procs;
+    power_mean_t procs_w; /* CPU package power since the last process scan (energy split) */
 };
 
 struct host_cache {
@@ -1033,10 +1034,24 @@ static void local_panels(app_t *app) {
     if (is_nil(cw)) cw = dir_get(&app->dir, "p.apu.cpu");
     buf_t b = {0};
     if (pv->want_procs) {
+        power_mean_add(&l->procs_w, has(cw), has(cw) ? cw : 0);
         if (pv->key == PK_NET) pscanner_want_net(l->procs, mono_ns());
-        pscanner_scan(l->procs, mono_ns(), has(cw), has(cw) ? cw : 0);
-        pscanner_write(l->procs, &b, pv->key, pv_want_rows(pv), true);
-        pv_on_procs(pv, b.p, b.len);
+        /* every refresh on small hosts (as before); at the long period on
+         * hosts with many processes, re-sorting the last scan in between
+         * when the key or the scroll position changed */
+        uint64_t now0 = mono_ns();
+        bool scan = pscanner_period_ns(l->procs) <= PROCS_PERIOD_SMALL_NS || pscanner_window(l->procs) == 0 ||
+                    pscanner_due(l->procs, now0, 100000000ULL);
+        if (scan) {
+            double w = 0;
+            bool hw = power_mean_take(&l->procs_w, has(cw), has(cw) ? cw : 0, &w);
+            pscanner_scan(l->procs, now0, hw, w);
+        }
+        if (scan || pv->p_req_ns == 0) {
+            pv->p_req_ns = now0;
+            pscanner_write(l->procs, &b, pv->key, pv_want_rows(pv), true);
+            pv_on_procs(pv, b.p, b.len);
+        }
     }
     uint64_t now = mono_ns();
     if (pv->want_sensors && (pv->s_req_ns == 0 || (now > pv->s_req_ns && now - pv->s_req_ns >= 5000000000ULL))) {

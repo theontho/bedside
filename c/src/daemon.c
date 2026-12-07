@@ -300,9 +300,8 @@ typedef struct {
     /* process panel: scanned every tick while a client asked within 10 s */
     pscanner_t *procs;
     uint64_t procs_until_ns;
+    power_mean_t procs_w; /* CPU package power over the current scan window (energy split) */
 } daemon_t;
-
-#define PROCS_PERIOD_NS 2000000000ULL
 
 static void build_info(daemon_t *d) {
     buf_t *b = &d->info;
@@ -335,9 +334,12 @@ static bool cpu_watts(daemon_t *d, double *w) {
     return false;
 }
 
-static void procs_scan(daemon_t *d, uint64_t now) {
+/* A scan with the mean package power since the last one (mean: false, the
+ * current sample: the first scan after a pause). */
+static void procs_scan(daemon_t *d, uint64_t now, bool mean) {
     double w = 0;
     bool has = cpu_watts(d, &w);
+    if (mean) has = power_mean_take(&d->procs_w, has, w, &w);
     pscanner_scan(d->procs, now, has, w);
 }
 
@@ -357,9 +359,11 @@ static void answer_procs(daemon_t *d, client_t *c, const uint8_t *payload, size_
     if (key == PK_NET) pscanner_want_net(d->procs, now);
     if (now >= d->procs_until_ns || pscanner_last_ns(d->procs) == 0) {
         pscanner_reset(d->procs);
-        procs_scan(d, now);
-    } else if (now - pscanner_last_ns(d->procs) >= PROCS_PERIOD_NS) {
-        procs_scan(d, now);
+        d->procs_w = (power_mean_t){0};
+        procs_scan(d, now, false);
+    } else if (pscanner_due(d->procs, now, 0)) {
+        /* a request before the next tick: fresh rates */
+        procs_scan(d, now, true);
     }
     d->procs_until_ns = mono_ns() + 10000000000ULL;
     const char *pa = d->cfg->proc_args;
@@ -533,11 +537,19 @@ static void tick(daemon_t *d, int64_t t) {
     collector_sample(d->col, &d->sample);
     if (d->plug) plug_sample(d->plug, &d->sample);
     if (d->jobs) tracker_tick(d->jobs, t, d->col);
-    /* processes: every tick while asked, but at most every 2 s (a scan reads
-     * a few files per process); nobody asking: drop the kept /proc fds */
-    if (mono_ns() < d->procs_until_ns && mono_ns() - pscanner_last_ns(d->procs) >= PROCS_PERIOD_NS - 100000000ULL)
-        procs_scan(d, mono_ns());
-    if (mono_ns() >= d->procs_until_ns && pscanner_last_ns(d->procs) != 0) pscanner_reset(d->procs);
+    /* processes: while asked, every 2 s, or 4 s on hosts with many
+     * processes (procs_next_period; a scan reads a file or two per
+     * process); nobody asking: drop the kept /proc fds */
+    if (mono_ns() < d->procs_until_ns) {
+        double w = 0;
+        bool has = cpu_watts(d, &w);
+        power_mean_add(&d->procs_w, has, w);
+        if (pscanner_due(d->procs, mono_ns(), 100000000ULL)) procs_scan(d, mono_ns(), true);
+    }
+    if (mono_ns() >= d->procs_until_ns && pscanner_last_ns(d->procs) != 0) {
+        pscanner_reset(d->procs);
+        d->procs_w = (power_mean_t){0};
+    }
     if (db_append(&d->db, t, d->sample.vals, d->sample.n)) eprint("vitals: tick failed: append\n");
     d->sample_ns_total += mono_ns() - t0;
     d->ticks++;

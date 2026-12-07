@@ -251,6 +251,8 @@ size_t procs_parse(const char *text, size_t len, phdr_t *hdr, prow_t *rows, size
             hdr->unreadable = parse_u64(v.p, v.n, &u) ? (size_t)u : 0;
         } else if (str_eqc(k, "window")) {
             if (!opt_num(v, &hdr->window)) hdr->window = 0;
+        } else if (str_eqc(k, "interval")) {
+            if (!opt_num(v, &hdr->interval)) hdr->interval = 0;
         }
     }
     size_t n = 0;
@@ -424,6 +426,27 @@ typedef struct {
     char name[24];
 } user_t;
 
+/* ------------------------------------------------------------ scan period */
+
+uint64_t procs_next_period(uint64_t cur, size_t procs) {
+    if (cur == PROCS_PERIOD_LARGE_NS) return procs < PROCS_SMALL_BELOW ? PROCS_PERIOD_SMALL_NS : PROCS_PERIOD_LARGE_NS;
+    return procs > PROCS_LARGE_ABOVE ? PROCS_PERIOD_LARGE_NS : PROCS_PERIOD_SMALL_NS;
+}
+
+void power_mean_add(power_mean_t *m, bool has, double w) {
+    if (!has || !isfinite(w)) return;
+    m->sum += w;
+    m->n++;
+}
+
+bool power_mean_take(power_mean_t *m, bool has_fallback, double fallback, double *out) {
+    bool has = m->n > 0 || has_fallback;
+    *out = m->n > 0 ? m->sum / (double)m->n : has_fallback ? fallback : 0;
+    m->sum = 0;
+    m->n = 0;
+    return has;
+}
+
 /* ------------------------------------------------------------ scanner */
 
 struct pscanner {
@@ -433,6 +456,8 @@ struct pscanner {
     uint64_t last_ns;
     double window_s;
     size_t unreadable;
+    uint64_t period_ns; /* procs_next_period of the last scan's count */
+    char *root;         /* "/proc", or a fake one in tests */
     user_t *users;
     size_t nusers;
     bool energy_est;
@@ -466,14 +491,18 @@ static const char *user_name(pscanner_t *s, uint32_t uid) {
     return u->name;
 }
 
-pscanner_t *pscanner_new(void) {
+pscanner_t *pscanner_new(void) { return pscanner_new_at("/proc"); }
+
+pscanner_t *pscanner_new_at(const char *root) {
     pscanner_t *s = xcalloc(1, sizeof *s);
+    s->root = xstrdup(root);
+    s->period_ns = PROCS_PERIOD_SMALL_NS;
     s->proc_fd = -1;
     s->page = 4096;
     s->tb_num = s->tb_den = 1;
     s->energy_est = IS_LINUX;
 #if IS_LINUX
-    s->proc_fd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    s->proc_fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     long ps = sysconf(_SC_PAGESIZE);
     if (ps > 0) s->page = (uint64_t)ps;
     struct rlimit rl;
@@ -520,6 +549,7 @@ void pscanner_free(pscanner_t *s) {
     free(s->net_prev.s);
     free(s->net_rates.s);
     free(s->args_buf);
+    free(s->root);
     free(s);
 }
 
@@ -527,6 +557,17 @@ void pscanner_reset(pscanner_t *s) {
     close_fds(s, &s->prev);
     pm_clear(&s->prev);
     s->last_ns = 0;
+    s->window_s = 0;
+}
+
+uint64_t pscanner_period_ns(const pscanner_t *s) { return s->period_ns; }
+double pscanner_window(const pscanner_t *s) { return s->window_s; }
+
+uint64_t pscanner_period_now(const pscanner_t *s) { return s->window_s == 0 ? PROCS_PERIOD_SMALL_NS : s->period_ns; }
+
+bool pscanner_due(const pscanner_t *s, uint64_t now_ns, uint64_t slack_ns) {
+    uint64_t el = now_ns > s->last_ns ? now_ns - s->last_ns : 0;
+    return s->last_ns == 0 || el + slack_ns >= pscanner_period_now(s);
 }
 
 void pscanner_keys(const pscanner_t *s, bool out[PK_COUNT]) {
@@ -593,7 +634,7 @@ static long read_at(int dirfd, const char *path, char *buf, size_t cap) {
 #if IS_LINUX
 static void scan_linux(pscanner_t *s, double dt, bool has_w, double cpu_w) {
     if (s->proc_fd < 0) return;
-    DIR *dir = opendir("/proc");
+    DIR *dir = opendir(s->root);
     if (!dir) return;
     uint64_t total_dticks = 0;
     char buf[1024];
@@ -878,6 +919,7 @@ void pscanner_scan(pscanner_t *s, uint64_t now_ns, bool has_cpu_w, double cpu_w)
     s->next = t;
     s->window_s = dt;
     s->last_ns = now_ns;
+    s->period_ns = procs_next_period(s->period_ns, s->len + s->unreadable);
 #if IS_MACOS
     if (now_ns < s->net_until_ns && now_ns - s->net_last_ns >= 4900ULL * 1000000ULL) sample_net(s, now_ns);
     if (s->net_rates.count > 0 && now_ns < s->net_until_ns) {
@@ -910,9 +952,9 @@ void pscanner_want_net(pscanner_t *s, uint64_t now_ns) {
 void pscanner_write(pscanner_t *s, buf_t *out, int key, size_t n, bool args) {
     char kb[64], wb[64];
     pscanner_keys_text(s, kb, sizeof kb);
-    buf_printf(out, "sort=%s\nkeys=%s\nenergy=%s\nprocs=%zu\nunreadable=%zu\nwindow=%s\n\n", pkey_name(key), kb,
-               s->energy_est ? "est" : "measured", s->len + s->unreadable, s->unreadable,
-               zfmt(wb, sizeof wb, s->window_s, 2));
+    buf_printf(out, "sort=%s\nkeys=%s\nenergy=%s\nprocs=%zu\nunreadable=%zu\nwindow=%s\ninterval=%llu\n\n",
+               pkey_name(key), kb, s->energy_est ? "est" : "measured", s->len + s->unreadable, s->unreadable,
+               zfmt(wb, sizeof wb, s->window_s, 2), (unsigned long long)(s->period_ns / 1000000000ULL));
     uint32_t *top;
     size_t k = procs_top_n(s->list, s->len, key, n < 500 ? n : 500, &top);
     char ab[512];
