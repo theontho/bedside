@@ -276,8 +276,8 @@ impl<'a> Daemon<'a> {
                 continue;
             }
             let nl = self.listeners.len();
-            for i in 0..nl {
-                if pfds[i].revents & libc::POLLIN != 0 {
+            for (i, p) in pfds[..nl].iter().enumerate() {
+                if p.revents & libc::POLLIN != 0 {
                     self.accept(i);
                 }
             }
@@ -534,7 +534,7 @@ pub fn main(cfg: &Config) -> io::Result<()> {
     elog!(
         "stopping after {} samples (avg {} us/sample)",
         d.ticks,
-        if d.ticks > 0 { d.sample_ns_total / d.ticks / 1000 } else { 0 }
+        d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000
     );
     Ok(())
 }

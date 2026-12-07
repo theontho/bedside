@@ -103,6 +103,8 @@ pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
 #[derive(Clone, Copy, Debug)]
 pub struct Bucket {
     pub n: i32,
+    /// decoded for completeness; no current client displays bucket minimums
+    #[allow(dead_code)]
     pub min: i32,
     pub avg: i32,
     pub max: i32,

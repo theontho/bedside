@@ -145,7 +145,9 @@ fn http_get(host: &str, port: u16, path: &str) -> Option<String> {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
-    write!(s, "GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: vitals-rs\r\nConnection: close\r\n\r\n").ok()?;
+    // one write: an unbuffered write! would send each format piece as its own segment
+    let req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: vitals-rs\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).ok()?;
     let mut resp = Vec::new();
     let _ = s.take(16 * 1024).read_to_end(&mut resp);
     let resp = String::from_utf8_lossy(&resp);
@@ -187,9 +189,14 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let srv = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
+            let mut req = Vec::new();
             let mut buf = [0u8; 512];
-            let n = c.read(&mut buf).unwrap();
-            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("GET /rpc/Switch.GetStatus?id=0 "));
+            while !req.ends_with(b"\r\n\r\n") {
+                let n = c.read(&mut buf).unwrap();
+                assert!(n > 0);
+                req.extend_from_slice(&buf[..n]);
+            }
+            assert!(String::from_utf8_lossy(&req).starts_with("GET /rpc/Switch.GetStatus?id=0 "));
             c.write_all(b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"apower\": 42.5}").unwrap();
         });
         let mut reg = Registry::new();

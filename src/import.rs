@@ -339,9 +339,8 @@ fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut
                         raws.len() - 1
                     }
                 };
-                for row in first..r {
-                    let v = sg.cols[ci][row];
-                    let slot = (times[row] - h).div_euclid(iv) as usize;
+                for (&v, &t) in sg.cols[ci][first..r].iter().zip(&times[first..r]) {
+                    let slot = (t - h).div_euclid(iv) as usize;
                     if v == MISSING || slot >= slots {
                         continue;
                     }

@@ -85,6 +85,7 @@ impl Db {
     }
 
     /// Value of series `id` at the slot for time t, or MISSING.
+    #[cfg(test)]
     pub fn value_at(&self, id: u32, t: i64) -> i64 {
         let Some(Some(c)) = self.cols.get(id as usize) else { return MISSING };
         if t < self.open_start {

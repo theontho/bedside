@@ -181,10 +181,6 @@ impl<'a> ChunkReader<'a> {
         }
         Ok(Some(Entry { name, scale: scale.min(u32::MAX as u64) as u32, ncols, body }))
     }
-
-    pub fn end(&self) -> i64 {
-        self.start + self.slots as i64 * self.interval as i64
-    }
 }
 
 /// Decode all columns of an entry into `cols` (ncols * slots values, column-major).
@@ -549,6 +545,7 @@ impl QueryResult {
         QueryResult { start, step, nb, tier: tier.to_string(), series }
     }
 
+    #[cfg(test)]
     pub fn find(&self, name: &str) -> Option<&SeriesResult> {
         self.series.iter().find(|s| s.name == name)
     }
@@ -641,7 +638,9 @@ pub fn query_files(root: &Path, tier: &Tier, res: &mut QueryResult) {
 // ---------------------------------------------------------------- tests
 
 /// A fresh temp directory for tests (removed by the guard's Drop).
+#[cfg(test)]
 pub struct TmpDir(pub PathBuf);
+#[cfg(test)]
 impl TmpDir {
     pub fn new(tag: &str) -> TmpDir {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -656,6 +655,7 @@ impl TmpDir {
         TmpDir(p)
     }
 }
+#[cfg(test)]
 impl Drop for TmpDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

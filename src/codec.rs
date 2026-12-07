@@ -501,6 +501,7 @@ impl Rng {
     pub fn below(&mut self, n: u64) -> u64 {
         if n == 0 { 0 } else { self.next() % n }
     }
+    #[cfg(test)]
     pub fn range(&mut self, lo: i64, hi: i64) -> i64 {
         lo.wrapping_add(self.below((hi.wrapping_sub(lo) as u64).wrapping_add(1)) as i64)
     }

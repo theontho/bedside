@@ -192,6 +192,8 @@ pub fn chunk_stats(path: &str) -> io::Result<()> {
     print(&o)
 }
 
+// timeval field types differ between Linux and macOS
+#[allow(clippy::unnecessary_cast)]
 fn rusage_us() -> i64 {
     // SAFETY: zeroed rusage is valid; getrusage writes it.
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
