@@ -105,7 +105,7 @@ pub const MemInfo = struct {
 
     /// Kernel memory that cannot be reclaimed (kB): the Linux "wired".
     pub fn wired(m: MemInfo) u64 {
-        return m.sunreclaim + m.kernel_stack + m.page_tables + m.percpu;
+        return m.sunreclaim +| m.kernel_stack +| m.page_tables +| m.percpu;
     }
 };
 
@@ -328,8 +328,8 @@ pub fn parseIoStat(text: []const u8) [2]u64 {
         var f = fields(line);
         _ = f.next() orelse continue;
         while (f.next()) |kv| {
-            if (std.mem.startsWith(u8, kv, "rbytes=")) out[0] += parseU64(kv[7..]) orelse 0;
-            if (std.mem.startsWith(u8, kv, "wbytes=")) out[1] += parseU64(kv[7..]) orelse 0;
+            if (std.mem.startsWith(u8, kv, "rbytes=")) out[0] +|= parseU64(kv[7..]) orelse 0;
+            if (std.mem.startsWith(u8, kv, "wbytes=")) out[1] +|= parseU64(kv[7..]) orelse 0;
         }
     }
     return out;
@@ -342,6 +342,30 @@ pub fn cgroupV2Path(text: []const u8) ?[]const u8 {
         if (std.mem.startsWith(u8, line, "0::")) return line[3..];
     }
     return null;
+}
+
+/// Increase of a counter that wraps at `max` (RAPL energy_uj): a counter
+/// that went down wrapped once, unless the range is unknown or the previous
+/// value lies above the stated maximum (then the delta is unknown: 0).
+pub fn wrapDelta(cur: u64, prev: u64, max: u64) u64 {
+    if (cur >= prev) return cur - prev;
+    if (max == 0 or prev > max) return 0;
+    return cur +| (max - prev);
+}
+
+/// Topology of logical CPU `cpu` under `root` (normally
+/// /sys/devices/system/cpu): core_id and physical_package_id (0 if absent).
+/// Null when the CPU has no core_id (past the last CPU).
+pub const Topo = struct { core: u64, pkg: u64 };
+pub fn readCpuTopo(root: []const u8, cpu: usize) ?Topo {
+    const sys = @import("sys.zig");
+    var pb: [512]u8 = undefined;
+    // separate buffers: the first value must survive the second read
+    var cb: [16]u8 = undefined;
+    var kb: [16]u8 = undefined;
+    const cid = sys.readSmall(sys.fmtz(&pb, "{s}/cpu{d}/topology/core_id", .{ root, cpu }) catch return null, &cb) orelse return null;
+    const pid = sys.readSmall(sys.fmtz(&pb, "{s}/cpu{d}/topology/physical_package_id", .{ root, cpu }) catch return null, &kb) orelse "0";
+    return .{ .core = parseU64(cid) orelse 999999, .pkg = parseU64(pid) orelse 0 };
 }
 
 // ---------------------------------------------------------------- tests
@@ -487,4 +511,44 @@ test "sig and gpu_metrics" {
     try testing.expectApproxEqAbs(@as(f64, 6), s.cpu, 1e-9);
     try testing.expect(s.gfx == null);
     try testing.expectEqual(@as(?f64, 15), s.socket);
+}
+
+test "saturating sums: io.stat and wired" {
+    const io = parseIoStat("8:0 rbytes=18446744073709551615 wbytes=1\n8:16 rbytes=5 wbytes=2\n");
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), io[0]);
+    try testing.expectEqual(@as(u64, 3), io[1]);
+    const m = MemInfo{ .sunreclaim = std.math.maxInt(u64), .percpu = 10 };
+    try testing.expectEqual(@as(u64, std.math.maxInt(u64)), m.wired());
+}
+
+test "wrapDelta" {
+    try testing.expectEqual(@as(u64, 5), wrapDelta(15, 10, 100));
+    try testing.expectEqual(@as(u64, 15), wrapDelta(5, 90, 100));
+    try testing.expectEqual(@as(u64, 0), wrapDelta(5, 90, 0));
+    // previous reading above the stated maximum: unknown, not a panic
+    try testing.expectEqual(@as(u64, 0), wrapDelta(5, 500, 100));
+}
+
+test "readCpuTopo reads core_id and physical_package_id separately" {
+    const sys = @import("sys.zig");
+    var rb: [512]u8 = undefined;
+    const base = sys.getenv("TMPDIR") orelse "/tmp";
+    const root = try std.fmt.bufPrint(&rb, "{s}/vitals-test-topo-{d}", .{ std.mem.trimEnd(u8, base, "/"), sys.c.getpid() });
+    var pb: [600]u8 = undefined;
+    try sys.mkdirp(try std.fmt.bufPrint(&pb, "{s}/cpu0/topology", .{root}));
+    try sys.writeAtomic(try std.fmt.bufPrint(&pb, "{s}/cpu0/topology", .{root}), "core_id", "3\n");
+    try sys.writeAtomic(try std.fmt.bufPrint(&pb, "{s}/cpu0/topology", .{root}), "physical_package_id", "1\n");
+    defer {
+        var b2: [600]u8 = undefined;
+        sys.unlink(sys.fmtz(&b2, "{s}/cpu0/topology/core_id", .{root}) catch unreachable);
+        sys.unlink(sys.fmtz(&b2, "{s}/cpu0/topology/physical_package_id", .{root}) catch unreachable);
+        for ([_][]const u8{ "/cpu0/topology", "/cpu0", "" }) |sub| {
+            const d = sys.fmtz(&b2, "{s}{s}", .{ root, sub }) catch unreachable;
+            _ = sys.c.rmdir(d.ptr);
+        }
+    }
+    const t = readCpuTopo(root, 0).?;
+    try testing.expectEqual(@as(u64, 3), t.core);
+    try testing.expectEqual(@as(u64, 1), t.pkg);
+    try testing.expect(readCpuTopo(root, 1) == null);
 }

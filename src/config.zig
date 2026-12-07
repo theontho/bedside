@@ -122,8 +122,20 @@ fn parseArray(a: Allocator, v: []const u8) ![]const []const u8 {
 
 fn duration(v: []const u8) !i64 {
     // a bare number in the retention section means days
-    if (std.fmt.parseInt(i64, v, 10)) |n| return n * 86400 else |_| {}
-    return sys.parseDuration(v) orelse error.BadConfig;
+    const d = if (std.fmt.parseInt(i64, v, 10)) |n|
+        std.math.mul(i64, n, 86400) catch return error.BadConfig
+    else |_|
+        sys.parseDuration(v) orelse return error.BadConfig;
+    // `now - retention` must not overflow
+    return std.math.clamp(d, 0, sys.sane_time);
+}
+
+/// A config number as u32 in [lo, hi]: NaN is lo, and huge values saturate
+/// instead of panicking the float-to-int cast.
+fn toU32(v: f64, lo: u32, hi: u32) u32 {
+    if (!(v >= @as(f64, @floatFromInt(lo)))) return lo;
+    if (v >= @as(f64, @floatFromInt(hi))) return hi;
+    return @intFromFloat(v);
 }
 
 pub fn apply(cfg: *Config, text: []const u8) !void {
@@ -154,7 +166,7 @@ pub fn apply(cfg: *Config, text: []const u8) !void {
             }
         }.f;
         if (section.len == 0 or eql(u8, section, "power")) {
-            if (eql(u8, key, "data_dir") or eql(u8, key, "dir")) cfg.data_dir = try expand(a, val) else if (eql(u8, key, "interval")) cfg.interval = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "fsync_seconds")) cfg.fsync_seconds = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "price_per_kwh")) cfg.price_per_kwh = try num(val) else if (eql(u8, key, "currency")) cfg.currency = try a.dupe(u8, val) else if (eql(u8, key, "baseline_watts")) cfg.baseline_watts = try num(val) else if (eql(u8, key, "psu_efficiency")) cfg.psu_efficiency = try num(val) else if (eql(u8, key, "agent_coord_dir")) cfg.agent_coord_dir = try expand(a, val) else if (eql(u8, key, "cgroup_root")) cfg.cgroup_root = try a.dupe(u8, val) else if (eql(u8, key, "jobs")) cfg.jobs = !eql(u8, val, "false") else if (eql(u8, key, "style")) cfg.style = try a.dupe(u8, val) else if (eql(u8, key, "mem_graphs")) cfg.mem_graphs = try a.dupe(u8, val) else if (eql(u8, key, "btop_theme")) cfg.btop_theme = try expand(a, val);
+            if (eql(u8, key, "data_dir") or eql(u8, key, "dir")) cfg.data_dir = try expand(a, val) else if (eql(u8, key, "interval")) cfg.interval = toU32(try num(val), 1, 3600) else if (eql(u8, key, "fsync_seconds")) cfg.fsync_seconds = toU32(try num(val), 1, std.math.maxInt(u32)) else if (eql(u8, key, "price_per_kwh")) cfg.price_per_kwh = try num(val) else if (eql(u8, key, "currency")) cfg.currency = try a.dupe(u8, val) else if (eql(u8, key, "baseline_watts")) cfg.baseline_watts = try num(val) else if (eql(u8, key, "psu_efficiency")) cfg.psu_efficiency = try num(val) else if (eql(u8, key, "agent_coord_dir")) cfg.agent_coord_dir = try expand(a, val) else if (eql(u8, key, "cgroup_root")) cfg.cgroup_root = try a.dupe(u8, val) else if (eql(u8, key, "jobs")) cfg.jobs = !eql(u8, val, "false") else if (eql(u8, key, "style")) cfg.style = try a.dupe(u8, val) else if (eql(u8, key, "mem_graphs")) cfg.mem_graphs = try a.dupe(u8, val) else if (eql(u8, key, "btop_theme")) cfg.btop_theme = try expand(a, val);
         } else if (eql(u8, section, "retention")) {
             const d = try duration(val);
             if (eql(u8, key, "raw")) cfg.tiers.raw.retention = d else if (eql(u8, key, "1m")) cfg.tiers.m1.retention = d else if (eql(u8, key, "15m")) cfg.tiers.m15.retention = d else if (eql(u8, key, "jobs")) cfg.jobs_retention = d;
@@ -165,7 +177,7 @@ pub fn apply(cfg: *Config, text: []const u8) !void {
         } else if (eql(u8, section, "hosts")) {
             try hosts.append(a, .{ .name = try a.dupe(u8, key), .addr = try a.dupe(u8, val) });
         } else if (eql(u8, section, "plug") or eql(u8, section, "power.plug")) {
-            if (eql(u8, key, "type")) cfg.plug.kind = try a.dupe(u8, val) else if (eql(u8, key, "url")) cfg.plug.url = try a.dupe(u8, val) else if (eql(u8, key, "channel")) cfg.plug.channel = @intFromFloat(try num(val)) else if (eql(u8, key, "interval")) cfg.plug.interval = @intFromFloat(@max(1, try num(val)));
+            if (eql(u8, key, "type")) cfg.plug.kind = try a.dupe(u8, val) else if (eql(u8, key, "url")) cfg.plug.url = try a.dupe(u8, val) else if (eql(u8, key, "channel")) cfg.plug.channel = toU32(try num(val), 0, std.math.maxInt(u32)) else if (eql(u8, key, "interval")) cfg.plug.interval = toU32(try num(val), 1, std.math.maxInt(u32));
         }
     }
     if (hosts.items.len > 0) cfg.hosts = try hosts.toOwnedSlice(a);
@@ -206,4 +218,29 @@ test "config parse" {
     try std.testing.expectEqual(@as(usize, 2), cfg.hosts.len);
     try std.testing.expectEqualStrings("nas", cfg.hosts[1].name);
     try std.testing.expectEqualStrings("shelly", cfg.plug.kind);
+}
+
+test "config numbers out of range saturate" {
+    // regression: a huge or NaN interval / fsync_seconds panicked @intFromFloat
+    var cfg = Config{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) };
+    defer cfg.deinit();
+    try apply(&cfg,
+        \\interval = 1e30
+        \\fsync_seconds = nan
+        \\[retention]
+        \\raw = 999999999y
+        \\1m = -106751991167300
+        \\[plug]
+        \\channel = -3
+        \\interval = inf
+    );
+    try std.testing.expectEqual(@as(u32, 3600), cfg.interval);
+    try std.testing.expectEqual(@as(u32, 1), cfg.fsync_seconds);
+    try std.testing.expectEqual(@as(u32, 0), cfg.plug.channel);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), cfg.plug.interval);
+    try std.testing.expectEqual(@as(i64, 0), cfg.tiers.m1.retention);
+    try std.testing.expectError(error.BadConfig, apply(&cfg, "[retention]\nraw = 999999999999999999"));
+    try apply(&cfg, "interval = 2.5\nfsync_seconds = 1e10");
+    try std.testing.expectEqual(@as(u32, 2), cfg.interval);
+    try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), cfg.fsync_seconds);
 }

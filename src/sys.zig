@@ -326,8 +326,8 @@ pub fn isLocalAddr(addr: []const u8) bool {
 /// For values that come from another host or from disk.
 pub fn satI64(v: f64) i64 {
     if (std.math.isNan(v)) return 0;
-    if (v >= 9.2e18) return std.math.maxInt(i64);
-    if (v <= -9.2e18) return std.math.minInt(i64);
+    if (v >= 0x1p63) return std.math.maxInt(i64);
+    if (v <= -0x1p63) return std.math.minInt(i64);
     return @intFromFloat(v);
 }
 
@@ -337,6 +337,32 @@ pub fn clampUsize(v: f64, max: usize) usize {
     const m: f64 = @floatFromInt(max);
     if (v >= m) return max;
     return @intFromFloat(v);
+}
+
+/// Times from disk or the network outside ±2^62 s cannot be real and would
+/// overflow slot arithmetic (start + i * interval); callers skip them.
+pub const sane_time: i64 = 1 << 62;
+pub fn saneTime(t: i64) bool {
+    return t > -sane_time and t < sane_time;
+}
+
+/// The longest prefix of `s` of at most `max` bytes that does not end in the
+/// middle of a UTF-8 sequence.
+pub fn utf8Prefix(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var n = max;
+    // back off continuation bytes (10xxxxxx), then the lead byte if its
+    // sequence does not fit
+    while (n > 0 and s[n] & 0xC0 == 0x80) n -= 1;
+    return s[0..n];
+}
+
+test "utf8Prefix" {
+    try std.testing.expectEqualStrings("ab", utf8Prefix("ab", 5));
+    try std.testing.expectEqualStrings("a", utf8Prefix("a\u{00e9}", 2)); // é is 2 bytes
+    try std.testing.expectEqualStrings("a\u{00e9}", utf8Prefix("a\u{00e9}b", 3));
+    try std.testing.expectEqualStrings("", utf8Prefix("\u{20ac}", 2));
+    try std.testing.expectEqualStrings("", utf8Prefix("abc", 0));
 }
 
 /// Buffered stdout writer for CLI output (no std.Io dependency).
@@ -401,7 +427,7 @@ pub fn parseDuration(s: []const u8) ?i64 {
         365 * 86400
     else
         return null;
-    return n * mult;
+    return std.math.mul(i64, n, mult) catch null;
 }
 
 test "parseDuration" {
@@ -409,6 +435,7 @@ test "parseDuration" {
     try std.testing.expectEqual(@as(?i64, 90), parseDuration("90"));
     try std.testing.expectEqual(@as(?i64, 1800), parseDuration("30m"));
     try std.testing.expectEqual(@as(?i64, null), parseDuration("x"));
+    try std.testing.expectEqual(@as(?i64, null), parseDuration("999999999999999999y")); // overflowed
 }
 
 pub const Tm = extern struct {
@@ -429,9 +456,20 @@ extern "c" fn mktime(tm: *Tm) c.time_t;
 
 pub fn localTm(t: i64) Tm {
     var tm: Tm = std.mem.zeroes(Tm);
-    const tt: c.time_t = @intCast(t);
+    // years 0..9999 only: callers print tm.year + 1900 as unsigned, and times
+    // can come from another host or from disk
+    const tt: c.time_t = @intCast(std.math.clamp(t, -62_167_219_200 + 86400, 253_402_300_799 - 86400));
     _ = localtime_r(&tt, &tm);
     return tm;
+}
+
+test "localTm stays within printable years" {
+    for ([_]i64{ std.math.minInt(i64), -1e15, 0, std.math.maxInt(i64) }) |t| {
+        const tm = localTm(t);
+        try std.testing.expect(tm.year + 1900 >= 0 and tm.year + 1900 <= 9999);
+    }
+    var b: [32]u8 = undefined;
+    _ = fmtLocal(&b, std.math.minInt(i64));
 }
 
 /// "2026-12-06 14:05" in local time.
