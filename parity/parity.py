@@ -32,7 +32,7 @@ sys.path.insert(0, HERE)
 import vproto as vp  # noqa: E402
 import fakedaemon  # noqa: E402
 
-GROUPS = ["cli", "flags", "dump", "daemon", "hostile-daemon", "hostile-client", "stall", "nodaemon", "keys"]
+GROUPS = ["cli", "flags", "dump", "dump-hist", "daemon", "hostile-daemon", "hostile-client", "stall", "nodaemon", "keys"]
 SIZES = ["200x60", "160x50", "120x40", "100x30", "80x24", "60x20", "40x12", "30x10", "24x8", "16x5", "100x4", "120x2"]
 QUICK_SIZES = ["160x50", "80x24", "40x12", "16x5", "120x2"]
 CRASH_RE = re.compile(r"panic|panicked|Segmentation fault|SIGSEGV|AddressSanitizer|stack overflow|"
@@ -235,11 +235,17 @@ def setup(ctx):
     ctx.env = env
     s = os.path.join(w, "s")
     ctx.sock = {"local": os.path.join(s, "fk-local.sock"), "gpu-box": os.path.join(s, "fk-gpu.sock"),
-                "nas": os.path.join(s, "fk-nas.sock")}
+                "nas": os.path.join(s, "fk-nas.sock"), "mac-hist": os.path.join(s, "fk-mhist.sock"),
+                "lin-hist": os.path.join(s, "fk-lhist.sock")}
     ctx.cfg_fake = os.path.join(w, "cfg", "fake.toml")
     with open(ctx.cfg_fake, "w") as f:
         f.write('price_per_kwh = 0.55\ncurrency = "$"\n[api]\nsocket = "%s"\n[hosts]\ngpu-box = "%s"\nnas = "%s"\n'
                 % (ctx.sock["local"], ctx.sock["gpu-box"], ctx.sock["nas"]))
+    # real recorded history (record.py --history): the Mac one local, the
+    # Linux one a remote host for the fleet view
+    ctx.cfg_hist = os.path.join(w, "cfg", "hist.toml")
+    with open(ctx.cfg_hist, "w") as f:
+        f.write('[api]\nsocket = "%s"\n[hosts]\nlin-hist = "%s"\n' % (ctx.sock["mac-hist"], ctx.sock["lin-hist"]))
     ctx.cfg_empty = os.path.join(w, "cfg", "empty.toml")
     open(ctx.cfg_empty, "w").close()
     ctx.fakes = []
@@ -283,6 +289,8 @@ def start_fakes(ctx):
     start_fake(ctx, ctx.sock["local"], "mac")
     start_fake(ctx, ctx.sock["gpu-box"], "gpu-box")
     start_fake(ctx, ctx.sock["nas"], "nas")
+    start_fake(ctx, ctx.sock["mac-hist"], "mac-hist")
+    start_fake(ctx, ctx.sock["lin-hist"], "lin-hist")
 
 
 def tui_argv(ctx, impl, size, view="btop", privacy=0, host="local", extra=()):
@@ -460,6 +468,34 @@ def group_dump(ctx, res):
     for view, cs in by_view.items():
         compare_group(ctx, res, "dump-fake-" + view, cs, runner,
                       lambda i, r: norm_text(ctx, r["out"], i, [mask_clock]) + ("" if r["rc"] == 0 else "\nrc=%s %s" % (r["rc"], r["err"][-300:])))
+
+
+def group_dump_hist(ctx, res):
+    """Graphs and per-core history from real recorded query results (gaps,
+    multi-sample and partial buckets, min != max, 1m/15m tiers): host views
+    at every size and zoom level, and the fleet view."""
+    sizes = QUICK_SIZES if ctx.quick else SIZES
+    cases = []
+    for host in ("mac-hist", "lin-hist"):
+        for view in ("btop", "classic"):
+            for sz in sizes:
+                cases.append(("%s-%s-%s" % (view, host, sz), host, sz, ["--style", view]))
+            for z in range(1, 5):
+                # zoom steps depend on the width: these are the ones recorded
+                for sz in ("120x40", "80x24") + (("200x60",) if view == "classic" else ()):
+                    cases.append(("%s-%s-z%d-%s" % (view, host, z, sz), host, sz, ["--style", view, "--zoom", str(z)]))
+    for sz in sizes:
+        cases.append(("fleet-%s" % sz, "mac-hist", sz, ["--fleet"]))
+
+    def runner(impl, case):
+        _, host, sz, extra = case
+        a = [impl, "--config", ctx.cfg_hist, "--socket", ctx.sock["mac-hist"],
+             "--data", os.path.join(ctx.work, "nodata"), "--dump", sz] + extra
+        if host != "mac-hist":
+            a += ["--host", host]
+        return run(ctx, a, timeout=40)
+    compare_group(ctx, res, "dump-real-history", cases, runner,
+                  lambda i, r: norm_text(ctx, r["out"], i, [mask_clock]) + ("" if r["rc"] == 0 else "\nrc=%s %s" % (r["rc"], r["err"][-300:])))
 
 
 def start_daemon(ctx, impl, tag):
@@ -1097,7 +1133,8 @@ def main():
             t0 = time.time()
             log(ctx, "== group", g)
             try:
-                {"cli": group_cli, "flags": group_flags, "dump": group_dump, "daemon": group_daemon,
+                {"cli": group_cli, "flags": group_flags, "dump": group_dump, "dump-hist": group_dump_hist,
+                 "daemon": group_daemon,
                  "hostile-daemon": group_hostile_daemon, "hostile-client": group_hostile_client,
                  "stall": group_stall, "nodaemon": group_nodaemon, "keys": group_keys}[g](ctx, res)
             except Exception as e:  # noqa: BLE001
