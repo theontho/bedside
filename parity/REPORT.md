@@ -672,6 +672,130 @@ Found while porting (Zig, not fixed here):
 | RC2 | Z6's cause, above: status messages over 128 bytes are dropped. | low |
 | RC3 | `fleet.zig` `markDup` runs only when a host's own `I` frame arrives and compares it with the hosts listed before it. If the later entry's info arrives first (load, a slower local socket), neither host is marked and the same machine shows twice. vitals-rs re-checks every host after each frame, so the result does not depend on arrival order. | low |
 
+## TypeScript catch-up to main (branch ts-catchup, 7 December 2026)
+
+vitals-ts now follows Zig `main` at d304a77: the fix-up behaviours above,
+the process and sensors collectors with the daemon's `p`/`n` requests and
+the series `fan.N`, `batt.w` and `t.board`, the TUI's process and sensors
+boxes, mouse and touch, narrow pages and the scrolling fleet.
+
+The reference here is vitals-zig built from d304a77, not the installed
+`~/.local/bin/vitals-zig`: that binary was replaced during this work (06:12,
+on the Mac and lin-big-omarchy) by a build of branch zig-fixes2, whose
+process box aligns its header differently below 35 columns. A sweep
+against the replaced binary showed 46 differences, all from that change.
+
+### Re-run (`parity/run.sh --quick vitals-zig vitals-ts`, ts from ts-catchup: the Mac bundle run by bun, the Linux `bun build --compile` executable)
+
+mac:
+
+```
+check                       | vitals-zig       | vitals-ts       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | identical       
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-ts  | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+lin-big-omarchy (x86_64, RTX 3090), the same executable installed on
+lin-omarchy:
+
+```
+check                       | vitals-zig       | vitals-ts       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | identical       
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-ts  | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+`hostile-client` failed `rss-growth` on the Mac before this branch's last
+commit (115 MB to 390 MB), and with the installed pre-catch-up build too
+(60 MB to 300 MB); the limit is 200 MB of growth, Zig went from 12 MB to
+65 MB. After an 11 MB answer
+the daemon kept the grown output buffer and its garbage until the heap
+next grew. It now gives a big answer's client a fresh buffer and runs a
+full collection once the answer is written: 116 MB to 232 MB in this run
+(60 to 235 and 61 to 233 in two others). On Linux the growth was within
+the limit throughout (121 MB to 189 MB before the fix, none after).
+
+Process and sensors boxes: the same `--dump` sweep as the Rust section
+(fake daemons that also answer `p` and `n`; three hosts; 14 sizes from
+16x5 to 200x55; btop, classic, jobs, fleet; privacy 0 to 2; 18 `--keys`
+cases; `--scroll` 3 and 40), vitals-zig from d304a77 against vitals-ts:
+
+| host | cases | identical | differ |
+|---|---|---|---|
+| mac (local fixture `mac`) | 1218 (btop 924, classic 126, fleet 126, jobs 42) | 1218 | 0 |
+| lin-big-omarchy (local fixture `gpu-box`) | 1218 (the same) | 1176 | 42, all fleet |
+
+The 42 fleet differences are RC3: the local fixture and `gpu-box` report
+the same host name, and which card is hidden depends on which info frame
+arrives first. Under the sweep's load Zig showed 3 cards where vitals-ts
+showed 2 in 22 cases, and the reverse in 12. One at a time, both show the
+same 3 cards 8 times of 8. vitals-ts ports `markDup` as Zig has it.
+
+Mouse mode in a pty (120x40, a job-control parent so that `SIGTSTP` stops
+the TUI; vitals-ts and vitals-zig the same): the SGR modes 1000/1002/1006
+are on at start and off before the alternate screen is left on `q`,
+`SIGTERM`, `^Z` and an outside `SIGTSTP`, and on again after `SIGCONT`;
+`--no-mouse` never turns them on.
+
+Daemon cost, throwaway daemons (empty config, one GC marker), 60 s after
+a 20 s warm-up, CPU / RSS, idle and with a client asking for `p` (40 rows)
+and `n` every 2 s: mac 0.25% / 75 MB and 0.76% / 102 MB (Zig 0.12% /
+13 MB and 0.38% / 14 MB); lin-big-omarchy 0.55% / 110 MB and 1.12% /
+125 MB (Zig 0.20% / 17 MB and 0.58% / 17 MB). Idle before → after this
+branch, lin-big-omarchy over 180 s: 0.37% → 0.43%, the same RSS. A process
+scan with its answer takes 3.0 ms for 620 processes on the Mac and 8.7 ms
+for 572 on lin-big-omarchy, with no heap growth over 30 scans.
+
+TS reproduces RC2 on purpose (statuses over 128 bytes are dropped, as in
+Zig), so `flags` is identical. RC1 cannot happen in TS: the name is cut
+by code points into a string, with no fixed buffer to overrun. No new Zig
+findings. The Mac sensors list first looked different (21 more rows in
+vitals-ts): the SMC is enumerated once and rails that read 0 then are left
+out; fresh daemons started together list the same 312 rows.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
