@@ -56,14 +56,15 @@ final class Sample {
 }
 
 enum Unit {
-    case pct, mib, kibps, watts, celsius, count, mhz, load
+    case pct, mib, kibps, watts, celsius, count, mhz, load, rpm
 }
 
 /// Display unit from a series name (see docs/PROTOCOL.md, "Series").
 func unitOf(_ name: String) -> Unit {
     let sw = { (p: String) in name.hasPrefix(p) }
     let ew = { (p: String) in name.hasSuffix(p) }
-    if sw("p.") { return .watts }
+    if sw("p.") || name == "batt.w" { return .watts }
+    if sw("fan.") { return .rpm }
     if sw("t.") || ew(".temp") { return .celsius }
     if sw("n.") && (ew(".rxtot") || ew(".txtot")) { return .mib }
     if name == "cpu.mhz" { return .mhz }
@@ -87,6 +88,7 @@ func unitSuffix(_ u: Unit) -> String {
     case .watts: return "W"
     case .celsius: return "C"
     case .mhz: return "MHz"
+    case .rpm: return "rpm"
     default: return ""
     }
 }

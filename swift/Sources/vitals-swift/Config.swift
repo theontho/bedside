@@ -39,6 +39,12 @@ struct Config {
     var btopTheme = ""
     /// TUI: how long a host switched away from keeps its state ([cache] ttl).
     var cacheTtl: Int64 = 900
+    /// TUI: mouse reporting (clicks, wheel, swipes). Off keeps the
+    /// terminal's own text selection without holding Shift.
+    var mouse = true
+    /// [api] proc_args: who gets process command lines: "local" (the Unix
+    /// socket only; TCP clients get names), "all" or "none".
+    var procArgs = "local"
 }
 
 /// Name used for the default config, state and socket paths (shared with
@@ -189,6 +195,7 @@ func applyConfig(_ cfg: inout Config, _ text: String) throws {
             case "cgroup_root": cfg.cgroupRoot = val
             case "jobs": cfg.jobs = val != "false"
             case "style": cfg.style = val
+            case "mouse": cfg.mouse = val != "false"
             case "mem_graphs": cfg.memGraphs = val
             case "btop_theme": cfg.btopTheme = expand(val)
             default: break
@@ -211,6 +218,7 @@ func applyConfig(_ cfg: inout Config, _ text: String) throws {
             switch key {
             case "socket": cfg.socket = expand(val)
             case "listen": cfg.listen = parseArray(valRaw)
+            case "proc_args": cfg.procArgs = val
             default: break
             }
         case "hosts":

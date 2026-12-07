@@ -337,7 +337,10 @@ private func importBuckets(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ ta
         if width > 7 * 86400 { continue }
         let start = times[0]
         let spanL = divFloor(times[rows - 1] - start, width) + 1
-        if spanL <= 0 || spanL > 1 << 24 { throw VError.corrupt }
+        // rows out of time order: those before the first row are skipped,
+        // and a segment whose last row is before its first has no span
+        if spanL <= 0 { continue }
+        if spanL > 1 << 24 { throw VError.corrupt }
         let span = Int(spanL)
         let nCol = sg.specs.firstIndex { specName($0) == "n" }.map { sg.cols[$0] }
         let m = mapSegment(sg)

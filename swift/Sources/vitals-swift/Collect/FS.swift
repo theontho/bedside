@@ -19,8 +19,9 @@ private let FS_MIN_SIZE: UInt64 = 1 << 30
 private let FS_PATH_MAX = 1024
 private let FS_MAX_MOUNTS = 512
 private let FS_LABEL_MAX = 80
-/// The block-device list (`fs.X.dev`) is kept to 96 bytes, as Zig's.
-private let FS_DEVS_MAX = 96
+/// The block-device list (`fs.X.dev`) is kept to 1024 bytes (about 100
+/// disk names), as Zig's.
+private let FS_DEVS_MAX = 1024
 
 /// One mounted filesystem as listed by the OS.
 struct FsMount {
@@ -100,9 +101,7 @@ final class FsCollector {
                 var label = pk.label
                 var k = 2
                 while entries.contains(where: { $0.label == label }) {
-                    let next = "\(pk.label)-\(k)"
-                    if next.utf8.count > FS_LABEL_MAX { break } // as Zig: no room for the suffix
-                    label = next
+                    label = fsSuffixed(pk.label, k)
                     k += 1
                 }
                 var e = FsEntry(label: label, key: pk.key, usedId: reg.add("fs.\(label).used", 1), sizeId: reg.add("fs.\(label).size", 1))
@@ -164,14 +163,24 @@ private func fsUniqueLabels(_ ps: inout [FsPick]) {
         if !hit.contains(true) { return }
         for i in ps.indices where hit[i] { ps[i].label = fsLabelFor(ps[i].mount, depth) }
     }
+    // still equal (the same path): the first keeps the label, the others
+    // get -2, -3, ... in order ("data", "data-2", "data-3")
     for i in ps.indices {
+        let base = ps[i].label
         var k = 2
-        for j in 0..<i where ps[i].label == ps[j].label {
-            let next = "\(ps[i].label)-\(k)"
-            if next.utf8.count <= FS_LABEL_MAX { ps[i].label = next }
+        while ps[0..<i].contains(where: { $0.label == ps[i].label }) {
+            ps[i].label = fsSuffixed(base, k)
             k += 1
         }
     }
+}
+
+/// `base` with "-k" appended, `base` cut so the whole fits in a label: the
+/// suffix is never dropped, or two filesystems would write the same series.
+func fsSuffixed(_ base: String, _ k: Int) -> String {
+    let suf = Array("-\(k)".utf8)
+    let keep = Array(base.utf8).prefix(FS_LABEL_MAX - suf.count)
+    return String(decoding: Array(keep) + suf, as: UTF8.self)
 }
 
 /// The last `parts` path components joined with '-', sanitised; "/" is root.
@@ -201,6 +210,13 @@ func fsSanitize<C: Collection>(_ s: C) -> String where C.Element == UInt8 {
 
 func fsSanitize(_ s: String) -> String { fsSanitize(Array(s.utf8)) }
 
+/// Undo the octal escapes /proc/self/mounts uses for space, tab, \n and \\;
+/// nil when the result is longer than `max` bytes.
+func fsUnescapeMax<C: Collection>(_ s: C, _ max: Int) -> String? where C.Element == UInt8 {
+    let r = fsUnescape(s)
+    return r.utf8.count > max ? nil : r
+}
+
 /// Undo the octal escapes /proc/self/mounts uses for space, tab, \n and \\.
 func fsUnescape<C: Collection>(_ s: C) -> String where C.Element == UInt8 {
     let b = Array(s)
@@ -224,13 +240,32 @@ func fsUnescape<C: Collection>(_ s: C) -> String where C.Element == UInt8 {
 }
 
 #if os(Linux)
+func fsList() -> [FsMount] {
+    // the mount table can be large (containers, snaps): read it whole
+    guard let raw = try? readFile("/proc/self/mounts", max: 64 << 20) else { return [] }
+    return fsParseMounts(raw) { path in
+        // statvfs: the Glibc module does not export statfs (same numbers on Linux)
+        var st = statvfs()
+        if statvfs(path, &st) != 0 { return nil }
+        let bs = st.f_frsize > 0 ? UInt64(st.f_frsize) : UInt64(st.f_bsize)
+        return FsStat(bsize: bs, blocks: UInt64(st.f_blocks), bfree: UInt64(st.f_bfree), bavail: UInt64(st.f_bavail))
+    }
+}
+#endif
+
 private let FS_TYPES: Set<String> = ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "zfs", "ntfs3", "ntfs", "exfat",
                                      "fuseblk", "vfat", "jfs", "reiserfs"]
 
-func fsList() -> [FsMount] {
+struct FsStat {
+    var bsize: UInt64
+    var blocks: UInt64
+    var bfree: UInt64
+    var bavail: UInt64
+}
+
+/// The filesystems of a /proc/self/mounts text, measured with `statfs`.
+func fsParseMounts(_ raw: [UInt8], _ statfs: (String) -> FsStat?) -> [FsMount] {
     var out: [FsMount] = []
-    // the mount table can be large (containers, snaps): read it whole
-    guard let raw = try? readFile("/proc/self/mounts", max: 64 << 20) else { return out }
     forEachLine(raw[...]) { line in
         if out.count == FS_MAX_MOUNTS { return }
         var it = Fields(line)
@@ -238,21 +273,42 @@ func fsList() -> [FsMount] {
         if eq(mntEsc, "/boot") || eq(mntEsc, "/efi") || startsWith(mntEsc, "/boot/") { return }
         let tys = String(decoding: ty, as: UTF8.self)
         if !FS_TYPES.contains(tys) { return }
-        let mnt = fsUnescape(mntEsc)
-        // statvfs: the Glibc module does not export statfs (same numbers on Linux)
-        var st = statvfs()
-        if statvfs(mnt, &st) != 0 { return }
-        let bs = st.f_frsize > 0 ? UInt64(st.f_frsize) : UInt64(st.f_bsize)
+        // a path too long to keep is skipped: cut, statfs would measure
+        // another directory (or fail)
+        guard let mnt = fsUnescapeMax(mntEsc, FS_PATH_MAX) else { return }
+        guard let st = statfs(mnt) else { return }
+        let bs = st.bsize
         let zfs = tys == "zfs"
         var key = dev
         if zfs, let slash = indexOf(dev, UInt8(ascii: "/")) { key = dev[dev.startIndex..<slash] }
-        let blocks = UInt64(st.f_blocks), bfree = UInt64(st.f_bfree), bavail = UInt64(st.f_bavail)
-        out.append(FsMount(key: utf8Prefix(Array(key), FS_PATH_MAX), mount: utf8Prefix(mnt, FS_PATH_MAX), zfs: zfs,
-                           size: mulSat(blocks, bs), avail: mulSat(bavail, bs), used: mulSat(blocks > bfree ? blocks - bfree : 0, bs)))
+        if key.count > FS_PATH_MAX { return }
+        out.append(FsMount(key: utf8Prefix(Array(key), FS_PATH_MAX), mount: mnt, zfs: zfs,
+                           size: mulSat(st.blocks, bs), avail: mulSat(st.bavail, bs), used: mulSat(st.blocks > st.bfree ? st.blocks - st.bfree : 0, bs)))
     }
     return out
 }
 
+/// Whether a udev record (/run/udev/data/bM:N) is a member of ZFS pool `pool`.
+func fsZfsMemberOf(_ text: [UInt8], _ pool: String) -> Bool {
+    var typeOk = false, labelOk = false
+    let want = Array("E:ID_FS_LABEL=\(pool)".utf8)
+    for line in text.split(separator: UInt8(ascii: "\n"), omittingEmptySubsequences: false) {
+        if line.elementsEqual("E:ID_FS_TYPE=zfs_member".utf8) { typeOk = true }
+        if line.elementsEqual(want) { labelOk = true }
+    }
+    return typeOk && labelOk
+}
+
+/// Add `disk` to the comma-separated list unless it is there (or the list
+/// is full: 1024 bytes, about 100 disk names).
+func fsAppendDisk(_ out: inout String, _ disk: String) {
+    if out.split(separator: ",").contains(where: { $0 == disk }) { return }
+    let sep = out.isEmpty ? 0 : 1
+    if disk.isEmpty || out.utf8.count + sep + disk.utf8.count > FS_DEVS_MAX { return }
+    out = out.isEmpty ? disk : "\(out),\(disk)"
+}
+
+#if os(Linux)
 /// Block devices (as in the `d.<d>` series) under a filesystem: partitions
 /// map to their disk, device-mapper/md devices to their slaves, and a ZFS
 /// pool to the disks whose udev record says zfs_member with the pool label.
@@ -261,9 +317,9 @@ func fsDevs(_ key: String, _ zfs: Bool) -> String {
     if zfs {
         for name in listDir("/sys/class/block") {
             guard let dev = readSmall("/sys/class/block/\(name)/dev"),
-                  let udev = try? readFile("/run/udev/data/b\(dev)", max: 4096) else { continue }
-            let text = String(decoding: udev, as: UTF8.self)
-            if !text.contains("E:ID_FS_TYPE=zfs_member\n") || !text.contains("E:ID_FS_LABEL=\(key)\n") { continue }
+                  // a udev record lists every symlink: it can pass 4 KiB
+                  let udev = try? readFile("/run/udev/data/b\(dev)", max: 1 << 20) else { continue }
+            if !fsZfsMemberOf(udev, key) { continue }
             fsAddDisk(&out, name)
         }
         return out
@@ -298,9 +354,7 @@ private func fsAddDisk(_ out: inout String, _ name: String) {
         if parts.count < 3 { return }
         disk = String(parts[parts.count - 2])
     }
-    if out.split(separator: ",").contains(where: { $0 == disk }) { return }
-    let s = out.isEmpty ? disk : "\(out),\(disk)"
-    if s.utf8.count <= FS_DEVS_MAX { out = s }
+    fsAppendDisk(&out, disk)
 }
 #elseif os(macOS)
 private func tupleString<T>(_ t: T) -> String {

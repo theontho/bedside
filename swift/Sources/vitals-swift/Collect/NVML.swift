@@ -151,9 +151,7 @@ final class Nvml {
         forEachLine(maps[...]) { line in
             var f = Fields(line)
             guard let range = f.next() else { return }
-            var path: Bytes = []
-            for _ in 0..<4 { _ = f.next() }
-            if let p = f.next() { path = p }
+            let path = mapsPath(line)
             defer {
                 let ps = String(decoding: path, as: UTF8.self)
                 prevNv = ps.contains("libnvidia-ml") || ps.contains("libcuda")
@@ -242,3 +240,15 @@ final class Nvml {
     }
 }
 #endif
+
+/// The path of a /proc/self/maps line: everything after the five fields
+/// (address, perms, offset, dev, inode), spaces included.
+func mapsPath<C: Collection>(_ line: C) -> C.SubSequence where C.Element == UInt8 {
+    var i = line.startIndex
+    for _ in 0..<5 {
+        while i < line.endIndex && line[i] == 32 { i = line.index(after: i) }
+        while i < line.endIndex && line[i] != 32 { i = line.index(after: i) }
+    }
+    while i < line.endIndex && line[i] == 32 { i = line.index(after: i) }
+    return line[i...]
+}

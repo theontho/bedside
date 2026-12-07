@@ -10,6 +10,8 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
+              [--no-mouse]                             no clicks/wheel; the terminal keeps its
+                                                       own selection (config: mouse = false)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
        vitals status                                     daemon and storage status
        vitals summary --since 7d [--json]                metric statistics, power and cost
@@ -35,6 +37,36 @@ struct Args {
     func flag(_ name: String) -> Bool { list.contains(name) }
 }
 
+let withValueOpts: Set<String> = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--listen", "--metrics",
+                                  "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--scroll", "--until", "--zoom", "-n",
+                                  "--out", "--seed", "--from"]
+let flagOpts: Set<String> = ["--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse"]
+
+/// The positional words of `list` (command, then its arguments), skipping
+/// options and their values; `.failure(i)` for an unknown option at index i.
+struct UnknownOption: Error { let index: Int }
+
+func splitArgs(_ list: [String]) -> Result<[String], UnknownOption> {
+    var out: [String] = []
+    var i = 0
+    while i < list.count {
+        let x = list[i]
+        if x.utf8.count < 2 || !x.hasPrefix("-") {
+            out.append(x)
+            i += 1
+            continue
+        }
+        let name = x.firstIndex(of: "=").map { String(x[..<$0]) } ?? x
+        if withValueOpts.contains(name) {
+            if name == x { i += 1 } // skip its value
+        } else if !flagOpts.contains(x) {
+            return .failure(UnknownOption(index: i))
+        }
+        i += 1
+    }
+    return .success(out)
+}
+
 /// Print an error the way vitals does and exit 1.
 func fail(_ e: Error) -> Never {
     let name = (e as? VError)?.name ?? "\(e)"
@@ -53,25 +85,16 @@ func runMain() -> Int32 {
         say("\(IMPL) \(VERSION)\n")
         return 0
     }
-    // reject unknown options rather than ignoring them
-    let withValue: Set<String> = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--listen", "--metrics",
-                                  "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n",
-                                  "--out", "--seed", "--from"]
-    let flags: Set<String> = ["--jobs", "--json", "--wall", "--csv", "--fleet"]
-    var i = 0
-    while i < args.list.count {
-        let x = args.list[i]
-        i += 1
-        if x.utf8.count < 2 || !x.hasPrefix("-") { continue }
-        let name = x.firstIndex(of: "=").map { String(x[..<$0]) } ?? x
-        if withValue.contains(name) {
-            if name == x { i += 1 } // skip its value
-            continue
-        }
-        if !flags.contains(x) {
-            eprint("\(PROG): unknown option \(x)\n\n\(usage)")
-            return 2
-        }
+    // reject unknown options rather than ignoring them; the command and its
+    // arguments are the words that are not options or option values,
+    // wherever they are (`vitals --data D daemon`)
+    let pos: [String]
+    switch splitArgs(args.list) {
+    case .failure(let bad):
+        eprint("\(PROG): unknown option \(args.list[bad.index])\n\n\(usage)")
+        return 2
+    case .success(let p):
+        pos = p
     }
     var cfg: Config
     do {
@@ -91,13 +114,17 @@ func runMain() -> Int32 {
     if let l = args.opt("--listen") {
         cfg.listen = l == "none" ? [] : l.split(separator: ",").map(String.init)
     }
-    let cmd = argv.count > 1 && !argv[1].hasPrefix("-") ? argv[1] : "tui"
+    let cmd = pos.first ?? "tui"
     let host = args.opt("--host")
     do {
         switch cmd {
         case "tui":
             let ansi = args.opt("--dump-ansi")
             let spec = args.opt("--dump") ?? ansi
+            if let sp = spec, parseDumpSize(sp) == nil {
+                eprint("\(PROG): bad --dump size '\(sp)' (want WxH)\n")
+                return 2
+            }
             if spec == nil && (isatty(0) == 0 || isatty(1) == 0) {
                 eprint("\(PROG): the TUI needs a terminal (use --dump WxH for text output)\n")
                 return 2
@@ -110,6 +137,15 @@ func runMain() -> Int32 {
             opts.style = args.opt("--style")
             if let pv = args.opt("--privacy") { opts.privacy = min(2, UInt8(pv) ?? 1) }
             opts.fleet = args.flag("--fleet")
+            opts.noMouse = args.flag("--no-mouse")
+            opts.dumpKeys = args.opt("--keys")
+            if let sc = args.opt("--scroll") {
+                guard let v = Int(sc), v >= 0 else {
+                    eprint("\(PROG): --scroll takes a number of rows\n")
+                    return 2
+                }
+                opts.dumpScroll = v
+            }
             return tuiMain(cfg, host, opts)
         case "daemon":
             return daemonMain(cfg)
@@ -120,17 +156,17 @@ func runMain() -> Int32 {
         case "export":
             try exportCsv(cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall"))
         case "import-host-telemetry":
-            if argv.count < 3 || argv[2].hasPrefix("-") {
+            if pos.count < 2 {
                 eprint("usage: vitals import-host-telemetry DIR [--data DIR]\n")
                 return 2
             }
-            try importHostTelemetry(cfg, argv[2])
+            try importHostTelemetry(cfg, pos[1])
         case "chunk-stats":
-            try chunkStats(argv.count > 2 ? argv[2] : "")
+            try chunkStats(pos.count > 1 ? pos[1] : "")
         case "recode":
-            return recode(argv.count > 2 ? argv[2] : "", argv.count > 3 ? argv[3] : "")
+            return recode(pos.count > 1 ? pos[1] : "", pos.count > 2 ? pos[2] : "")
         case "rebuild-rollups":
-            return rebuildRollups(argv.count > 2 ? argv[2] : "", argv.count > 3 ? argv[3] : "", cfg)
+            return rebuildRollups(pos.count > 1 ? pos[1] : "", pos.count > 2 ? pos[2] : "", cfg)
         case "fuzz-chunks":
             return fuzzChunks(args)
         case "fuzz-wal":

@@ -16,6 +16,8 @@ enum Req {
     static let query = UInt8(ascii: "q")
     static let jobs = UInt8(ascii: "j")
     static let jobSeries = UInt8(ascii: "k")
+    static let procs = UInt8(ascii: "p")
+    static let sensors = UInt8(ascii: "n")
 }
 
 enum Resp {
@@ -24,6 +26,8 @@ enum Resp {
     static let live = UInt8(ascii: "L")
     static let result = UInt8(ascii: "R")
     static let jobs = UInt8(ascii: "J")
+    static let procs = UInt8(ascii: "P")
+    static let sensors = UInt8(ascii: "N")
     static let err = UInt8(ascii: "E")
 }
 
@@ -411,4 +415,21 @@ final class Conn {
         try send(frame)
         return try awaitFrame(want, timeoutMs)
     }
+}
+
+/// Validate a query before any arithmetic on it (the daemon's limits; the
+/// CLI applies them when it reads the data files itself). Every field may
+/// come from the network: extreme times must not overflow, and the answer
+/// must fit in one frame. Returns the error name, or nil when acceptable.
+func checkQuery(_ start: Int64, _ stop: Int64, _ step0: UInt32, _ names: [String]) -> String? {
+    let step = max(step0, 1)
+    if start >= SANE_TIME || start <= -SANE_TIME || stop >= SANE_TIME || stop <= -SANE_TIME || stop <= start { return "BadRange" }
+    let span = stop - start
+    if span / Int64(step) > 200_000 { return "BadRange" }
+    // the 'R' frame: header, then per series name, scale and 16 bytes a bucket
+    let nb = Int((span + Int64(step) - 1) / Int64(step))
+    var size = 1 + 8 + 4 + 4 + 2 + 3 + 2
+    for nm in names { size += 2 + nm.utf8.count + 4 + nb * 16 }
+    if size > Int(MAX_FRAME) { return "TooLarge" }
+    return nil
 }

@@ -7,3 +7,9 @@
 #elseif canImport(Musl)
 @_exported import Musl
 #endif
+
+#if canImport(Glibc)
+let rlimitNofile = __rlimit_resource_t(RLIMIT_NOFILE.rawValue)
+#elseif canImport(Musl)
+let rlimitNofile = RLIMIT_NOFILE
+#endif
