@@ -152,7 +152,7 @@ func threadCpuNs() -> UInt64 {
 /// Process CPU time (user + system) in microseconds.
 func processCpuUs() -> Int64 {
     var ru = rusage()
-    #if os(Linux)
+    #if canImport(Glibc)
     getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &ru)
     #else
     getrusage(RUSAGE_SELF, &ru)

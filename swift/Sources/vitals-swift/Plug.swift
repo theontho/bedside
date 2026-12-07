@@ -87,7 +87,14 @@ final class Plug {
         pthread_attr_setstacksize(&attr, 256 * 1024)
         defer { pthread_attr_destroy(&attr) }
         let arg = Unmanaged.passRetained(st).toOpaque()
-        #if os(Linux)
+        #if canImport(Musl)
+        var t: pthread_t? = nil
+        let rc = pthread_create(&t, &attr, { p in
+            let st = Unmanaged<PlugState>.fromOpaque(p!).takeRetainedValue()
+            plugPoll(st)
+            return nil
+        }, arg)
+        #elseif os(Linux)
         var t = pthread_t()
         let rc = pthread_create(&t, &attr, { p in
             let st = Unmanaged<PlugState>.fromOpaque(p!).takeRetainedValue()

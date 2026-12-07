@@ -27,7 +27,7 @@ enum Resp {
     static let err = UInt8(ascii: "E")
 }
 
-#if os(Linux)
+#if canImport(Glibc)
 let SOCK_STREAM_: Int32 = Int32(SOCK_STREAM.rawValue)
 #else
 let SOCK_STREAM_: Int32 = SOCK_STREAM
