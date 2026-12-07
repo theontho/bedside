@@ -37,6 +37,8 @@ pub const Config = struct {
     style: []const u8 = "classic",
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split"
     mem_graphs: []const u8 = "merged",
+    /// TUI: how long a host switched away from keeps its state ([cache] ttl)
+    cache_ttl: i64 = 900,
 
     pub fn deinit(c: *Config) void {
         c.arena.deinit();
@@ -154,6 +156,8 @@ pub fn apply(cfg: *Config, text: []const u8) !void {
         } else if (eql(u8, section, "retention")) {
             const d = try duration(val);
             if (eql(u8, key, "raw")) cfg.tiers.raw.retention = d else if (eql(u8, key, "1m")) cfg.tiers.m1.retention = d else if (eql(u8, key, "15m")) cfg.tiers.m15.retention = d else if (eql(u8, key, "jobs")) cfg.jobs_retention = d;
+        } else if (eql(u8, section, "cache")) {
+            if (eql(u8, key, "ttl")) cfg.cache_ttl = sys.parseDuration(val) orelse return error.BadConfig;
         } else if (eql(u8, section, "api")) {
             if (eql(u8, key, "socket")) cfg.socket = try expand(a, val) else if (eql(u8, key, "listen")) cfg.listen = try parseArray(a, val_raw);
         } else if (eql(u8, section, "hosts")) {
@@ -177,6 +181,8 @@ test "config parse" {
         \\[retention]
         \\raw = "14d"
         \\1m = 365
+        \\[cache]
+        \\ttl = "10m"
         \\[api]
         \\listen = ["100.64.0.1:7777", "127.0.0.1:7778"]
         \\[hosts]
@@ -190,6 +196,7 @@ test "config parse" {
     try std.testing.expectEqual(@as(f64, 25), cfg.baseline_watts);
     try std.testing.expectEqualStrings("btop", cfg.style);
     try std.testing.expectEqualStrings("split", cfg.mem_graphs);
+    try std.testing.expectEqual(@as(i64, 600), cfg.cache_ttl);
     try std.testing.expectEqual(@as(i64, 14 * 86400), cfg.tiers.raw.retention);
     try std.testing.expectEqual(@as(i64, 365 * 86400), cfg.tiers.m1.retention);
     try std.testing.expectEqual(@as(usize, 2), cfg.listen.len);

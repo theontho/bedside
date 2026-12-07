@@ -53,7 +53,7 @@ pub const Style = packed struct(u64) {
     pub fn ink(k: Ink) Style {
         return .{ .fg = k };
     }
-    fn bits(st: Style) u64 {
+    pub fn bits(st: Style) u64 {
         return @bitCast(st);
     }
 };
@@ -196,7 +196,7 @@ pub const Screen = struct {
     /// Longest SGR sequence: "\x1b[0;1;2;38;2;255;255;255;48;2;255;255;255m".
     pub const max_sgr = 48;
 
-    fn sgr(buf: []u8, pos: *usize, st: Style) void {
+    pub fn sgr(buf: []u8, pos: *usize, st: Style) void {
         var tmp: [64]u8 = undefined;
         var n: usize = 0;
         add(&tmp, &n, "\x1b[0");

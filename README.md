@@ -176,6 +176,7 @@ baseline_watts = 30           # added to measured parts for the wall estimate
 psu_efficiency = 0.9
 interval = 1                  # seconds (macOS default 2)
 style = "classic"             # TUI look: "classic" or "btop"
+mem_graphs = "merged"         # btop memory box: "merged" (stacked) or "split"
 data_dir = "~/.local/state/vitals"
 
 [retention]                   # bare numbers are days; 30d, 2y, ... also work
@@ -183,6 +184,10 @@ raw = 30
 "1m" = "2y"
 "15m" = "10y"
 jobs = 180
+
+[cache]
+ttl = "15m"                   # TUI: a host you tab away from keeps its graphs
+                              # and values this long; returning only fetches the gap
 
 [api]
 listen = ["100.x.y.z:7777"]   # read-only TCP listeners, e.g. on the tailnet address

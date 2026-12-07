@@ -72,7 +72,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const eql = std.mem.eql;
     if (eql(u8, cmd, "tui")) {
         const tui = @import("tui.zig");
-        tui.dump_spec = args.opt("--dump");
+        tui.dump_ansi = args.opt("--dump-ansi") != null;
+        tui.dump_spec = args.opt("--dump") orelse args.opt("--dump-ansi");
         if (args.opt("--zoom")) |z| tui.dump_zoom = std.fmt.parseInt(u8, z, 10) catch 0;
         tui.dump_jobs = args.flag("--jobs");
         tui.style_override = args.opt("--style");

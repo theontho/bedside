@@ -88,6 +88,9 @@ pub const Tracks = struct {
         const ew = std.mem.endsWith;
         if (sw(u8, name, "c.") and name.len > 2 and std.ascii.isDigit(name[2])) return true;
         if (sw(u8, name, "d.") and ew(u8, name, ".u")) return true;
+        // temperatures (btop sparklines): CPU, per core, GPU
+        if (sw(u8, name, "t.c.") or std.mem.eql(u8, name, "t.cpu")) return true;
+        if (name.len > 2 and (name[0] == 'g' or name[0] == 'm') and std.ascii.isDigit(name[1]) and ew(u8, name, ".t")) return true;
         // GPU memory in use (VRAM/GMEM/SHRD history in the btop GPU box)
         if (name.len > 2 and (name[0] == 'g' or name[0] == 'a' or name[0] == 'm') and std.ascii.isDigit(name[1]) and
             (ew(u8, name, ".mem") or ew(u8, name, ".vram") or ew(u8, name, ".gtt"))) return true;
@@ -417,6 +420,93 @@ pub const App = struct {
     net_sync: bool = false,
     /// Single-column (narrow) layout this frame: compact per-core numbers.
     narrow: bool = false,
+    /// State of hosts switched away from, restored on return within the TTL.
+    cache: [max_cached]?*HostCache = @splat(null),
+    /// Host whose state is loaded (null before the first connect).
+    loaded: ?usize = null,
+    cache_ttl: i64 = 900,
+    /// Live frame received while waiting for the prefill result; applied
+    /// after the history so it stays in time order.
+    pend_live: std.ArrayList(u8) = .empty,
+
+    const max_cached = 10;
+    const HostCache = struct {
+        saved: i64,
+        last_t: i64,
+        interval_s: u32,
+        dir: Dir,
+        info: Info,
+        tracks: Tracks,
+        h_cpu: Hist,
+        h_gpu: [max_gpus]Hist,
+        h_watts: Hist,
+        h_ram: Hist,
+        h_rx: Hist,
+        h_tx: Hist,
+    };
+
+    fn freeCached(app: *App, i: usize) void {
+        const hc = app.cache[i] orelse return;
+        hc.dir.deinit();
+        hc.tracks.deinit();
+        app.gpa.destroy(hc);
+        app.cache[i] = null;
+    }
+
+    /// Move the loaded host's state (directory, values, info, histories)
+    /// into the cache, leaving the app empty.
+    fn saveHost(app: *App) void {
+        const i = app.loaded orelse return;
+        app.loaded = null;
+        if (i >= max_cached or app.dir.names.len == 0) return;
+        app.freeCached(i);
+        const hc = app.gpa.create(HostCache) catch return;
+        hc.* = .{
+            .saved = sys.now(),
+            .last_t = app.last_t,
+            .interval_s = app.interval_s,
+            .dir = app.dir,
+            .info = app.info,
+            .tracks = app.tracks,
+            .h_cpu = app.h_cpu,
+            .h_gpu = app.h_gpu,
+            .h_watts = app.h_watts,
+            .h_ram = app.h_ram,
+            .h_rx = app.h_rx,
+            .h_tx = app.h_tx,
+        };
+        app.dir = Dir.init(app.gpa);
+        app.tracks = Tracks.init(app.gpa);
+        app.cache[i] = hc;
+    }
+
+    /// Restore host `i` from the cache if it is younger than the TTL;
+    /// returns when it was saved (the start of the gap to prefill).
+    fn restoreHost(app: *App, i: usize) ?i64 {
+        if (i >= max_cached) return null;
+        const hc = app.cache[i] orelse return null;
+        if (sys.now() - hc.saved > app.cache_ttl) {
+            app.freeCached(i);
+            return null;
+        }
+        app.dir.deinit();
+        app.tracks.deinit();
+        app.dir = hc.dir;
+        app.tracks = hc.tracks;
+        app.info = hc.info;
+        app.last_t = hc.last_t;
+        app.interval_s = hc.interval_s;
+        app.h_cpu = hc.h_cpu;
+        app.h_gpu = hc.h_gpu;
+        app.h_watts = hc.h_watts;
+        app.h_ram = hc.h_ram;
+        app.h_rx = hc.h_rx;
+        app.h_tx = hc.h_tx;
+        const saved = hc.saved;
+        app.gpa.destroy(hc);
+        app.cache[i] = null;
+        return saved;
+    }
 
     fn setStatus(app: *App, comptime f: []const u8, args: anytype) void {
         const s = std.fmt.bufPrint(&app.status_msg, f, args) catch "";
@@ -428,13 +518,22 @@ pub const App = struct {
     fn connectHost(app: *App) void {
         if (app.conn) |*cn| cn.deinit();
         app.conn = null;
-        app.h_cpu.clear();
-        for (&app.h_gpu) |*h| h.clear();
-        app.h_watts.clear();
-        app.h_rx.clear();
-        app.h_tx.clear();
-        app.h_ram.clear();
-        app.tracks.clear();
+        app.saveHost();
+        const since = app.restoreHost(app.host_i);
+        if (since == null) {
+            app.h_cpu.clear();
+            for (&app.h_gpu) |*h| h.clear();
+            app.h_watts.clear();
+            app.h_rx.clear();
+            app.h_tx.clear();
+            app.h_ram.clear();
+            app.tracks.clear();
+            // a fresh directory comes with the subscription
+            app.dir.reset(0) catch {};
+            app.info.set("");
+            app.last_t = 0;
+        }
+        app.loaded = app.host_i;
         app.z_dirty = true;
         const h = app.hosts.items[app.host_i];
         const fd = proto.connect(h.addr) catch {
@@ -458,7 +557,12 @@ pub const App = struct {
         proto.end(&b, at);
         app.conn.?.send(b.items()) catch {};
         app.status_len = 0;
-        app.prefill();
+        app.pend_live.clearRetainingCapacity();
+        app.prefill(since);
+        if (app.pend_live.items.len > 0) {
+            app.onLive(app.pend_live.items) catch {};
+            app.pend_live.clearRetainingCapacity();
+        }
     }
 
     fn startLocal(app: *App) !void {
@@ -508,7 +612,10 @@ pub const App = struct {
     }
 
     /// Fill the live rings from the daemon's recent raw history.
-    fn prefill(app: *App) void {
+    /// Load history for every graphed series (the whole ring, or only the gap
+    /// since `since` for a host restored from the cache), then seed values
+    /// still missing from the newest bucket so bars show numbers at once.
+    fn prefill(app: *App, since: ?i64) void {
         var cn = &(app.conn orelse return);
         // wait for info + directory first
         // Wait for info, then the series directory; frames that arrive in the
@@ -526,7 +633,11 @@ pub const App = struct {
         const names = app.graphNames(&names_buf);
         const now = sys.now();
         const iv: i64 = app.interval_s;
-        const start = now - HIST * iv;
+        var start = now - HIST * iv;
+        if (since) |s0| {
+            if (now - s0 < iv) return;
+            start = @max(start, s0);
+        }
         var b = codec.Buf.init(app.gpa);
         defer b.deinit();
         proto.encodeQuery(&b, start, now, @intCast(iv), names) catch return;
@@ -551,6 +662,19 @@ pub const App = struct {
             app.pushDerived(d);
             app.tracks.push(look);
         }
+        for (app.dir.names, 0..) |name, di| {
+            if (app.dir.vals[di] != series.MISSING) continue;
+            const sr = f.find(name) orelse continue;
+            var k = f.nb;
+            while (k > 0) {
+                k -= 1;
+                const bk = sr.b[k];
+                if (bk.n == 0) continue;
+                const v = @as(f64, @floatFromInt(bk.avg)) / @as(f64, @floatFromInt(sr.scale));
+                app.dir.vals[di] = @intFromFloat(@round(v * @as(f64, @floatFromInt(app.dir.scales[di]))));
+                break;
+            }
+        }
     }
 
     /// Wait for one frame of type `want` and return a copy of its payload.
@@ -565,6 +689,10 @@ pub const App = struct {
                     'D' => app.onDirectory(fr.payload) catch {},
                     'I' => app.info.set(fr.payload),
                     'J' => app.jobs.onJobs(fr.payload),
+                    'L' => {
+                        app.pend_live.clearRetainingCapacity();
+                        app.pend_live.appendSlice(app.gpa, fr.payload) catch {};
+                    },
                     'E' => return error.ServerError,
                     else => {},
                 }
@@ -592,6 +720,16 @@ pub const App = struct {
         var r = codec.Reader.init(p);
         _ = try r.int(u32);
         const n = try r.int(u16);
+        // the same directory again (resubscribe, restored host): keep values
+        if (n == app.dir.names.len and n > 0) same: {
+            var r2 = r;
+            for (0..n) |i| {
+                const name = proto.readStr16(&r2) catch break :same;
+                const scale = r2.int(u32) catch break :same;
+                if (!std.mem.eql(u8, name, app.dir.names[i]) or (if (scale == 0) 1 else scale) != app.dir.scales[i]) break :same;
+            }
+            return app.tracks.sync(app.dir.names);
+        }
         try app.dir.reset(n);
         for (0..n) |i| {
             const name = try proto.readStr16(&r);
@@ -1799,13 +1937,22 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
         }
         app.draw();
         for (0..h) |y| {
-            var line: [4096]u8 = undefined;
+            var line: [65536]u8 = undefined;
             var n: usize = 0;
+            var cur: ?u64 = null;
             for (0..w) |xx| {
                 const cell = app.scr.back[y * w + xx];
+                if (dump_ansi and (cur == null or cur.? != cell.st.bits())) {
+                    term.Screen.sgr(&line, &n, cell.st);
+                    cur = cell.st.bits();
+                }
                 n += std.unicode.utf8Encode(cell.ch, line[n..][0..4]) catch 0;
             }
-            out.write(std.mem.trimEnd(u8, line[0..n], " "));
+            if (dump_ansi) {
+                @memcpy(line[n..][0..4], "\x1b[0m");
+                n += 4;
+            }
+            out.write(if (dump_ansi) line[0..n] else std.mem.trimEnd(u8, line[0..n], " "));
             out.write("\n");
         }
         out.write("----\n");
@@ -1813,7 +1960,7 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
 }
 
 pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
-    term.color_mode = term.detectColorMode();
+    term.color_mode = if (dump_ansi) .truecolor else term.detectColorMode();
     var app = App{
         .gpa = gpa,
         .cfg = cfg,
@@ -1824,12 +1971,15 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
     };
     if (std.mem.eql(u8, cfg.style, "btop")) app.style = .btop;
     app.mem_split = std.mem.eql(u8, cfg.mem_graphs, "split");
+    app.cache_ttl = cfg.cache_ttl;
     if (style_override) |st| app.style = if (std.mem.eql(u8, st, "btop")) .btop else .classic;
     defer {
         app.scr.deinit();
         app.dir.deinit();
         app.jobs.deinit();
         app.tracks.deinit();
+        for (0..App.max_cached) |i| app.freeCached(i);
+        app.pend_live.deinit(gpa);
         app.stopLocal();
         if (app.conn) |*cn| cn.deinit();
         app.hosts.deinit(gpa);
@@ -1866,4 +2016,6 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
 pub var dump_spec: ?[]const u8 = null;
 pub var dump_zoom: u8 = 0;
 pub var dump_jobs: bool = false;
+/// --dump-ansi: the dump keeps its colours (truecolor SGR per style change)
+pub var dump_ansi: bool = false;
 pub var style_override: ?[]const u8 = null;
