@@ -31,7 +31,7 @@ test("chunk round trip and crc", () => {
   store.decodeEntry(cr.next()!, [out]);
   expect(Array.from(out)).toEqual(b);
   expect(cr.next()).toBeNull();
-  data[40] ^= 0x10;
+  data[40] = data[40]! ^ 0x10;
   expect(() => store.ChunkReader.open(data)).toThrow();
 });
 
