@@ -63,12 +63,14 @@ proc hasKey*(info: Info, k: int): bool =
   false
 
 proc maybeRequest*(p: var PanelState, cn: var Conn, info: Info, intervalS: uint32) =
-  ## Ask for what the visible boxes show: processes every sampling interval
-  ## (at least 2 s), sensors every 5 s. The first answer after a pause has
-  ## no rates (window=0): ask again in 1 s.
+  ## Ask for what the visible boxes show: processes every sampling interval,
+  ## at least 2 s and at least the daemon's scan interval (`interval=` in the
+  ## P header: 4 s on hosts with many processes), sensors every 5 s. The
+  ## first answer after a pause has no rates (window=0): ask again in 1 s.
   let now = monoNs()
+  let scanS = if p.hdr.interval >= 1 and p.hdr.interval <= 60: uint64(p.hdr.interval) else: 0'u64
   let every = if p.haveProcs and p.hdr.window == 0: 1_000_000_000'u64
-              else: uint64(max(intervalS, 2'u32)) * 1_000_000_000'u64
+              else: max(max(uint64(intervalS), 2'u64), scanS) * 1_000_000_000'u64
   if p.wantProcs and supportsProcs(info) and (p.pReqNs == 0 or satSubU64(now, p.pReqNs) >= every):
     p.pReqNs = now
     let n = p.wantRows()
@@ -102,14 +104,24 @@ proc scrollBy*(p: var PanelState, n: int) =
   p.scroll = clamp(p.scroll + n, 0, p.maxScroll())
   p.pReqNs = 0
 
-proc localRefresh*[C](p: var PanelState, sc: Scanner, col: C, sample: auto, cpuW: float64) =
+proc localRefresh*[C](p: var PanelState, sc: Scanner, pw: var PowerMean, col: C, sample: auto, cpuW: float64) =
   ## Standalone TUI: the same answers from an in-process scanner and collector.
   if p.wantProcs:
     if p.key == keyNet: sc.wantNet(monoNs())
-    sc.scan(monoNs(), cpuW, not cpuW.isNaN)
-    var b = ""
-    sc.write(b, p.key, p.wantRows(), true)
-    p.onProcs(b)
+    # every refresh on small hosts (as before); at the long period on hosts
+    # with many processes, re-sorting the last scan in between when the key
+    # or the scroll position changed
+    let now0 = monoNs()
+    let scan = sc.periodNs <= periodSmallNs or sc.windowS == 0 or sc.due(now0, 100_000_000'u64)
+    if scan:
+      var w = 0.0
+      let has = pw.take(cpuW, not cpuW.isNaN, w)
+      sc.scan(now0, w, has)
+    if scan or p.pReqNs == 0:
+      p.pReqNs = now0
+      var b = ""
+      sc.write(b, p.key, p.wantRows(), true)
+      p.onProcs(b)
   let now = monoNs()
   if p.wantSensors and (p.sReqNs == 0 or satSubU64(now, p.sReqNs) >= 5_000_000_000'u64):
     p.sReqNs = now

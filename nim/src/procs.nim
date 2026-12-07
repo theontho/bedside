@@ -247,6 +247,7 @@ type
     procs*: int
     unreadable*: int
     window*: float64
+    interval*: float64   ## seconds between the daemon's scans (0: not sent, an older daemon)
 
   Row* = object
     pid*: int32
@@ -317,6 +318,9 @@ proc parse*(text: string, hdr: var Header, rows: var seq[Row], maxRows: int) =
     of "window":
       let w = optNum(v)
       hdr.window = if w.isNaN: 0 else: w
+    of "interval":
+      let w = optNum(v)
+      hdr.interval = if w.isNaN: 0 else: w
     else: discard
   while li < lines.len:
     let line = lines[li]
@@ -389,6 +393,50 @@ proc writeRow*(outp: var string, p: Proc, user, args: string) =
 
 # ---------------------------------------------------------------- scanner
 
+# ---------------------------------------------------------------- scan period
+
+const
+  ## How often to scan while a client wants process data. A scan costs about
+  ## the same per process (mostly the kernel generating /proc/<pid>/stat),
+  ## so a host with many processes scans half as often: every 2 s up to
+  ## about 1,000 processes, every 4 s above. The choice is made from the last
+  ## scan's count (processes seen, unreadable ones included) with hysteresis
+  ## so it does not flap: 2 s -> 4 s above `largeAbove`, 4 s -> 2 s below
+  ## `smallBelow`. Rates are always over the actual time between scans.
+  periodSmallNs* = 2_000_000_000'u64
+  periodLargeNs* = 4_000_000_000'u64
+  largeAbove* = 1100
+  smallBelow* = 900
+
+proc nextPeriod*(cur: uint64, procs: int): uint64 =
+  ## The period after a scan that saw `procs` processes, from the current one.
+  if cur == periodLargeNs:
+    return (if procs < smallBelow: periodSmallNs else: periodLargeNs)
+  if procs > largeAbove: periodLargeNs else: periodSmallNs
+
+type
+  PowerMean* = object
+    ## The mean CPU package power over a scan window, for the Linux energy
+    ## split: add each sample taken since the last scan, take the mean at the
+    ## next one, so a 4 s window splits 4 s of power, not the last second's.
+    sum: float64
+    n: uint32
+
+proc add*(m: var PowerMean, w: float64, has: bool) =
+  if not has or w.isNaN or w == Inf or w == NegInf: return
+  m.sum += w
+  inc m.n
+
+proc take*(m: var PowerMean, fallback: float64, fhas: bool, w: var float64): bool =
+  ## The mean since the last take (`fallback` when nothing was added); clears.
+  if m.n > 0:
+    w = m.sum / float64(m.n)
+    result = true
+  else:
+    w = fallback
+    result = fhas
+  m = PowerMean()
+
 type
   Prev = object
     start: uint64
@@ -406,6 +454,8 @@ type
     lastNs*: uint64
     windowS*: float64
     unreadable*: int
+    periodNs*: uint64    ## scan period chosen from the last scan's process count (nextPeriod)
+    root: string         ## Linux: the proc root ("/proc"; a fake one in tests)
     users: Table[uint32, string]
     energyEst*: bool
     procFd: cint
@@ -426,11 +476,11 @@ var O_DIRECTORY {.importc, header: "<fcntl.h>".}: cint
 
 proc openat(dirfd: cint, path: cstring, flags: cint): cint {.importc, header: "<fcntl.h>", varargs.}
 
-proc newScanner*(): Scanner =
-  result = Scanner(energyEst: isLinux, procFd: -1, page: 4096, tbNum: 1, tbDen: 1)
+proc newScanner*(root = "/proc"): Scanner =
+  result = Scanner(energyEst: isLinux, procFd: -1, page: 4096, tbNum: 1, tbDen: 1, periodNs: periodSmallNs, root: root)
   result.readBuf = newString(1024)
   when isLinux:
-    result.procFd = posix.open("/proc", O_RDONLY or O_DIRECTORY or O_CLOEXEC)
+    result.procFd = posix.open(cstring(root), O_RDONLY or O_DIRECTORY or O_CLOEXEC)
     let ps = sysconf(SC_PAGESIZE)
     if ps > 0: result.page = uint64(ps)
     # room for a stat fd per process: raise the soft limit toward the hard
@@ -467,10 +517,22 @@ proc close*(s: Scanner) =
 
 proc reset*(s: Scanner) =
   ## Forget previous readings (a scan after a long pause would average rates
-  ## over the whole pause).
+  ## over the whole pause). The period is kept: it follows the host's
+  ## process count, not the client.
   s.closeFds(s.prev)
   s.prev.clear()
   s.lastNs = 0
+  s.windowS = 0
+
+proc periodNow*(s: Scanner): uint64 =
+  ## Time from the last scan to the next one. A scan without rates (the
+  ## first after a pause) is followed by one at the short period, so a
+  ## client that just opened the box sees rates as soon as on a small host.
+  if s.windowS == 0: periodSmallNs else: s.periodNs
+
+proc due*(s: Scanner, now, slack: uint64): bool =
+  ## A scan is due at `now` (`slack`: how early a periodic caller may be).
+  s.lastNs == 0 or now - min(now, s.lastNs) + slack >= s.periodNow()
 
 proc keys*(s: Scanner): array[5, bool] =
   ## Sort keys this host can answer.
@@ -496,7 +558,7 @@ proc readAt(dirfd: cint, path: string, cap: int, outp: var string): bool =
 
 proc scanLinux(s: Scanner, dt: float64, cpuW: float64, hasW: bool) =
   if s.procFd < 0: return
-  let dir = opendir("/proc")
+  let dir = opendir(cstring(s.root))
   if dir == nil: return
   defer: discard closedir(dir)
   var totalDticks = 0'u64
@@ -712,6 +774,7 @@ proc scan*(s: Scanner, now: uint64, cpuW: float64, hasW: bool) =
   swap(s.prev, s.next)
   s.windowS = dt
   s.lastNs = now
+  s.periodNs = nextPeriod(s.periodNs, s.list.len + s.unreadable)
   if isMacos and now < s.netUntilNs and now - min(now, s.netLastNs) >= 4_900_000_000'u64: s.sampleNet(now)
   if isMacos and s.netRates.len > 0 and now < s.netUntilNs:
     for p in s.list.mitems:
@@ -731,7 +794,8 @@ proc write*(s: Scanner, outp: var string, key, n: int, args: bool) =
   ## Answer: header, then the top `n` rows for `key`.
   outp.add "sort=" & keyName(key) & "\nkeys=" & s.keysText() & "\nenergy=" &
     (if s.energyEst: "est" else: "measured") & "\nprocs=" & $(s.list.len + s.unreadable) & "\nunreadable=" &
-    $s.unreadable & "\nwindow=" & zfmt(s.windowS, 2) & "\n\n"
+    $s.unreadable & "\nwindow=" & zfmt(s.windowS, 2) &
+    "\ninterval=" & $(s.periodNs div 1_000_000_000'u64) & "\n\n"
   let top = topN(s.list, key, min(n, 500))
   var t: string
   for i in top:

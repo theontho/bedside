@@ -2,7 +2,7 @@
 ## platform Collector (collect.nim). It is wired in automatically once the
 ## platform collector module exists; build with -d:tuiNoLocal to leave it out.
 
-import std/os
+import std/[os, math]
 import sys, series, procs, panelstate
 
 const collectorFile = currentSourcePath.parentDir /
@@ -17,6 +17,7 @@ when haveLocal:
     col: Collector
     sample*: Sample
     procs*: Scanner
+    procsW: PowerMean   ## CPU package power since the last process scan (energy split)
 
   proc newLocal*(): LocalSrc =
     ## A collector for this machine; nil when it cannot be set up.
@@ -27,7 +28,8 @@ when haveLocal:
       result = nil
 
   proc refreshPanels*(l: LocalSrc, pv: var PanelState, cpuW: float64) =
-    pv.localRefresh(l.procs, l.col, l.sample, cpuW)
+    if pv.wantProcs: l.procsW.add(cpuW, not cpuW.isNaN)
+    pv.localRefresh(l.procs, l.procsW, l.col, l.sample, cpuW)
 
   proc sampleNow*(l: LocalSrc): bool =
     l.sample.reset(l.reg.count, nowS())

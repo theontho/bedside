@@ -46,7 +46,7 @@ suite "procs":
     check list[all[3]].pid == 12
 
   test "P payload round trip":
-    var b = "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\nfuture=ignored\n\n"
+    var b = "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n"
     let p = Proc(pid: 77, cpu: 12.34, mem: float64(1 shl 30), rd: 512, wr: NaN, rx: NaN, tx: NaN, watts: 1.5,
                  name: "my\tproc")
     writeRow(b, p, "alice", "my proc --flag\twith tab")
@@ -57,7 +57,7 @@ suite "procs":
     check rows.len == 2
     check hdr.sort == 1
     check hdr.keys[2] and not hdr.keys[3]
-    check hdr.energyEst and hdr.procs == 412 and hdr.unreadable == 3
+    check hdr.energyEst and hdr.procs == 412 and hdr.unreadable == 3 and hdr.interval == 4
     check rows[0].pid == 77 and rows[0].user == "alice"
     check abs(rows[0].cpu - 12.3) < 0.001
     check rows[0].mem == float64(1 shl 30)
@@ -92,6 +92,106 @@ suite "procs":
     check rows.len > 0 and rows.len <= 5
     check rows[0].name.len > 0
     if rows.len > 1: check rows[0].mem >= rows[1].mem
+
+  test "scan period: 2 s up to about 1,000 processes, 4 s above, with hysteresis":
+    const S = periodSmallNs
+    const L = periodLargeNs
+    check nextPeriod(S, 0) == S
+    check nextPeriod(S, 1100) == S
+    check nextPeriod(S, 1101) == L
+    check nextPeriod(L, 1101) == L
+    check nextPeriod(L, 1000) == L   # between: no flapping
+    check nextPeriod(L, 900) == L
+    check nextPeriod(L, 899) == S
+    check nextPeriod(S, 1000) == S
+    var m: PowerMean
+    var w = 0.0
+    check m.take(7, true, w) and w == 7
+    check not m.take(0, false, w)
+    m.add(10, true)
+    m.add(5, false)
+    m.add(NaN, true)
+    m.add(20, true)
+    check m.take(99, true, w) and w == 15
+    check m.take(99, true, w) and w == 99   # cleared
+
+  when defined(linux):
+    proc put(dir, name, text: string) =
+      createDir(dir)
+      writeFile(dir / name, text)
+
+    proc fakeProc(root: string, pid: int, ticks, start, rd: uint64) =
+      put(root / $pid, "stat", $pid & " (x y) S 1 1 1 0 -1 0 0 0 0 0 " & $ticks & " 0 0 0 20 0 1 0 " & $start & " 100 25 0\n")
+      put(root / $pid, "io", "rchar: 1\nread_bytes: " & $rd & "\nwrite_bytes: 0\n")
+
+    proc fakeStatOnly(root: string, pid: int) =
+      put(root / $pid, "stat", $pid & " (idle) S 1 1 1 0 -1 0 0 0 0 0 5 0 0 0 20 0 1 0 " & $pid & " 100 25 0\n")
+
+    proc findProc(s: Scanner, pid: int32): Proc =
+      for p in s.list:
+        if p.pid == pid: return p
+      raise newException(KeyError, "pid " & $pid)
+
+    test "Linux fake proc root: the period follows the process count; rates over the elapsed time":
+      let root = createTempDir("vitals-nim-", "-fakeproc-period")
+      defer: removeDir(root)
+      fakeProc(root, 100, 1000, 77, 0)
+      fakeProc(root, 200, 500, 88, 0)
+      # 1,148 idle processes: 1,150 in all
+      for i in 0 ..< 1148: fakeStatOnly(root, 1000 + i)
+      let s = newScanner(root)
+      defer: s.close()
+      const ms = 1_000_000'u64
+      check s.periodNs == periodSmallNs
+      s.scan(1000 * ms, 10, true)
+      check s.list.len == 1150
+      # above 1,100: 4 s, but the scan after a first reading comes at 2 s
+      check s.periodNs == periodLargeNs
+      check s.periodNow() == periodSmallNs
+      check not s.due(2900 * ms, 0) and s.due(3000 * ms, 0)
+      s.scan(3000 * ms, 10, true)
+      check s.periodNow() == periodLargeNs
+      check not s.due(6900 * ms, 0) and s.due(6900 * ms, 100 * ms) and s.due(7000 * ms, 0)
+      var b = ""
+      s.write(b, 0, 1, false)
+      var hdr: Header
+      var rows: seq[Row]
+      parse(b, hdr, rows, 1)
+      check hdr.interval == 4 and hdr.procs == 1150
+
+      # 100 runs 200 ticks and reads 8192 bytes in 4 s; 200 runs 200 ticks
+      # too; package power over the window is 12 W: rates are per second of
+      # the 4 s, not of 2 s
+      fakeProc(root, 100, 1200, 77, 8192)
+      fakeProc(root, 200, 700, 88, 0)
+      s.scan(7000 * ms, 12, true)
+      let p = findProc(s, 100)
+      check abs(s.windowS - 4) < 1e-9
+      check abs(p.cpu - 50) < 0.001
+      check p.rd == 2048
+      check abs(p.watts - 6) < 0.001   # half the ticks
+      check abs(findProc(s, 200).watts - 6) < 0.001
+      check findProc(s, 1000).cpu == 0
+
+      # down to 950 (between the thresholds): stays at 4 s
+      for i in 948 ..< 1148: removeDir(root / $(1000 + i))
+      s.scan(11000 * ms, 10, true)
+      check s.list.len == 950
+      check s.periodNs == periodLargeNs
+      # below 900: back to 2 s
+      for i in 848 ..< 948: removeDir(root / $(1000 + i))
+      s.scan(15000 * ms, 10, true)
+      check s.list.len == 850
+      check s.periodNs == periodSmallNs
+      # up to 1,050 (between): stays at 2 s
+      for i in 848 ..< 1048: fakeStatOnly(root, 1000 + i)
+      s.scan(17000 * ms, 10, true)
+      check s.list.len == 1050
+      check s.periodNs == periodSmallNs
+      # a pause keeps the period (it follows the host) but needs a new window
+      s.reset()
+      check s.due(17001 * ms, 0)
+      check s.periodNow() == periodSmallNs
 
 suite "sensors":
   test "N payload round trip":
