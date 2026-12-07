@@ -65,6 +65,7 @@ pub fn agent_kind(comm: &str) -> Option<usize> {
 }
 
 /// "AMD Ryzen 5 5600X 6-Core Processor" -> "Ryzen 5 5600X 6-Core" (first four words).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn clean_cpu_name(raw: &str) -> String {
     const JUNK: [&str; 8] = ["AMD ", "Intel(R) ", "Core(TM) ", "(R)", "(TM)", " Processor", " CPU", " with Radeon Graphics"];
     let mut tmp = String::new();

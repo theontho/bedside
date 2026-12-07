@@ -257,17 +257,22 @@ pub fn bench_jobs(cfg: &Config, args: &Args) -> io::Result<()> {
         t += 2;
         std::thread::sleep(std::time::Duration::from_millis(1000));
     }
-    let mut spent = 0u64;
+    tr.reset_profile();
     for _ in 0..n {
         std::thread::sleep(std::time::Duration::from_millis(2000));
         s.reset(reg.count(), sys::now());
         col.sample(&mut reg, &mut s);
-        let c0 = sys::thread_cpu_ns();
         tr.tick(t, &mut col);
-        spent += sys::thread_cpu_ns() - c0;
         t += 2;
     }
-    print(&format!("total: {} us/tick CPU\n", spent / n / 1000))
+    let mut o = String::new();
+    let mut total = 0;
+    for (name, ns) in tr.profile() {
+        let _ = writeln!(o, "{name}: {} us/tick", ns / n / 1000);
+        total += ns;
+    }
+    let _ = writeln!(o, "total: {} us/tick ({} jobs)", total / n / 1000, tr.job_count());
+    print(&o)
 }
 
 // ---------------------------------------------------------------- fuzzing

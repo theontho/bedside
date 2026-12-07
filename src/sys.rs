@@ -4,8 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
-use std::sync::OnceLock;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const IS_LINUX: bool = cfg!(target_os = "linux");
 pub const IS_MACOS: bool = cfg!(target_os = "macos");
@@ -20,11 +19,13 @@ pub fn now_ns() -> i128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
 }
 
-/// Monotonic nanoseconds since the first call (never 0 after that call).
+/// CLOCK_MONOTONIC in nanoseconds (time since boot, as in vitals): large from
+/// the first call, so "last run at 0" means "due now" for periodic work.
 pub fn mono_ns() -> u64 {
-    static T0: OnceLock<Instant> = OnceLock::new();
-    let t0 = T0.get_or_init(|| Instant::now() - std::time::Duration::from_secs(1));
-    t0.elapsed().as_nanos() as u64
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: valid out-pointer; CLOCK_MONOTONIC always exists.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 /// CPU time of the calling thread in ns (for per-phase profiles).
@@ -47,6 +48,7 @@ pub fn read_file(path: impl AsRef<Path>, max: usize) -> io::Result<Vec<u8>> {
 }
 
 /// Read a small sysfs-style file, trimmed. None on any error.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn read_small(path: impl AsRef<Path>) -> Option<String> {
     let mut f = File::open(path).ok()?;
     let mut buf = [0u8; 256];
