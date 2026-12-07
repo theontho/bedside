@@ -416,6 +416,14 @@ and `~/.local/state/vitals`.
 Each port's README and docs/COMPARISON.md describe its build, install and
 how it compares (size, CPU/RAM, safety, bugs found in the others).
 
+To watch them side by side, `tools/wall.sh` opens every port's TUI in one
+[Rex](https://rex.sh) tab, a 4×3 grid of equal panes, with
+`tools/wall-mon.py` in the twelfth pane showing each TUI's and daemon's CPU
+(over the last 5 s and since it started) and memory. `tools/wall.sh HOST`
+runs them on another machine over ssh; `WALL_ARGS="--fleet" tools/wall.sh`
+passes arguments to every TUI. The monitor also runs alone in any terminal:
+`python3 tools/wall-mon.py`.
+
 ## History
 
 `python/original/vitals` is the original single-file Python monitor this
