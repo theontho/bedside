@@ -329,6 +329,10 @@ proc lzma2(d: openArray[char], start, stop: int, o: var Output): int =
     # chunk must use exactly its packed size
     rc.normalize(d)
     if rc.pos != rc.stop: fail()
+    # the range coder must end at code 0 (liblzma's rc_is_finished, Zig since
+    # zig-fixes3): damage in the chunk's last bytes that decodes to the same
+    # bytes is still corrupt
+    if rc.code != 0: fail()
     pos += packed
 
 proc leb128(d: openArray[char], pos: var int, stop: int): uint64 =

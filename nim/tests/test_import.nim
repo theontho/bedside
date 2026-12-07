@@ -97,6 +97,31 @@ suite "xz":
     check hex(sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     check hex(sha256(repeat('a', 1000))) == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
 
+suite "xz end code":
+  test "an LZMA chunk whose range coder does not end at code 0 is corrupt":
+    # zig-fixes3: python lzma.compress(text, check=CHECK_CRC32, preset=0),
+    # one LZMA chunk, its data at bytes 30..85
+    proc err(d: string): string =
+      try:
+        discard xzDecode(d)
+        ""
+      except XzError as e: e.msg
+    let text = "#ht1 host=t\n#cols t,cpu/10\n#rows 4\n1796600000,1\n1,2\n1,2\n1,2\n"
+    let good = unhex("fd377a585a0000016922de36020021010c0000008f98419ce0003b00365d00119a0a8310454aa1c6894a9ec32ca1cf9deaf00d6fde5965c17fa6277bb7a101c430f4502c8490f15652b9a918490d41e0041d682000000000f115ef7e00014e3c27ab13619042990d010000000001595a")
+    check xzDecode(good) == text
+    # the last data byte 0x00 -> 0x01: same text, but code != 0 at the end
+    var bad = good
+    bad[84] = char(ord(bad[84]) xor 1)
+    check err(bad) == "ReadFailed"
+    # every one of the 440 single-bit flips of the LZMA data is rejected
+    var decoded = 0
+    for i in 30 ..< 85:
+      for bit in 0 ..< 8:
+        var y = good
+        y[i] = char(ord(y[i]) xor (1 shl bit))
+        if err(y) == "": inc decoded
+    check decoded == 0
+
 suite "import":
   test "parse host-telemetry archive and csv text":
     let t = parseTable("#ht1 host=gpu-box os=Linux interval=1\n#meta {\"if\":{\"eth0\":\"ether\"}}\n#cols t,cpu/10,mused\n#rows 3\n1796600000,1,1\n455,,5\n20000,0,-100\n", true)

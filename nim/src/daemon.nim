@@ -252,6 +252,7 @@ type
     lastListenTryNs: uint64
     procs: Scanner               ## process panel: scanned while a client asked within 10 s
     procsUntilNs: uint64
+    procsW: PowerMean   ## CPU package power over the current scan window (energy split)
 
 proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
 var LOCK_EX {.importc, header: "<sys/file.h>".}: cint
@@ -299,8 +300,6 @@ proc writeLive(d: Daemon, b: var string) =
     b.addI32(if v == MISSING: NONE else: clamp32(v))
   frameEnd(b, at)
 
-const procsPeriod = 2_000_000_000'u64
-
 proc cpuWatts(d: Daemon, w: var float64): bool =
   ## CPU package power for the Linux per-process energy estimate.
   for name in ["p.pkg", "p.apu.cpu"]:
@@ -315,6 +314,14 @@ proc cpuWatts(d: Daemon, w: var float64): bool =
 proc procScan(d: Daemon, now: uint64) =
   var w = 0.0
   let has = d.cpuWatts(w)
+  d.procs.scan(now, w, has)
+
+proc procScanMean(d: Daemon, now: uint64) =
+  ## A scan whose energy split uses the mean package power of the window.
+  var w0 = 0.0
+  let has0 = d.cpuWatts(w0)
+  var w = 0.0
+  let has = d.procsW.take(w0, has0, w)
   d.procs.scan(now, w, has)
 
 proc answerProcs(d: Daemon, cl: Client, payload: openArray[char]) =
@@ -334,10 +341,11 @@ proc answerProcs(d: Daemon, cl: Client, payload: openArray[char]) =
   if key == keyNet: d.procs.wantNet(now)
   if now >= d.procsUntilNs or d.procs.lastNs == 0:
     d.procs.reset()
+    d.procsW = PowerMean()
     d.procScan(now)
-  elif now - min(now, d.procs.lastNs) >= procsPeriod:
-    # a second request before the next tick: fresh rates
-    d.procScan(now)
+  elif d.procs.due(now, 0):
+    # a request before the next tick: fresh rates
+    d.procScanMean(now)
   d.procsUntilNs = monoNs() + 10_000_000_000'u64
   let args = if d.cfg.procArgs == "all": true elif d.cfg.procArgs == "none": false else: not cl.tcp
   let at = frameBegin(cl.outp, respProcs)
@@ -437,12 +445,18 @@ proc tick(d: Daemon, t: int64) =
   if d.tracker != nil:
     try: d.tracker.tick(t, d.col)
     except CatchableError as e: eprint("vitals: jobs: " & e.msg & "\n")
-  # processes: every tick while asked, but at most every 2 s (a scan reads
-  # a few files per process)
-  let mn = monoNs()
-  if mn < d.procsUntilNs and mn - min(mn, d.procs.lastNs) >= procsPeriod - 100_000_000'u64: d.procScan(mn)
+  # processes: while asked, every 2 s, or 4 s on hosts with many processes
+  # (procs.nextPeriod; a scan reads a file or two per process)
+  if monoNs() < d.procsUntilNs:
+    var w = 0.0
+    let has = d.cpuWatts(w)
+    d.procsW.add(w, has)
+    let mn = monoNs()
+    if d.procs.due(mn, 100_000_000'u64): d.procScanMean(mn)
   # nobody is asking any more: drop the kept /proc fds and old readings
-  if monoNs() >= d.procsUntilNs and d.procs.lastNs != 0: d.procs.reset()
+  if monoNs() >= d.procsUntilNs and d.procs.lastNs != 0:
+    d.procs.reset()
+    d.procsW = PowerMean()
   d.db.append(t, d.sample.vals)
   d.sampleNsTotal += monoNs() - t0
   inc d.ticks
