@@ -180,3 +180,28 @@ suite "sys":
     check parseDuration("90") == 90
     check parseDuration("30m") == 1800
     check parseDuration("x") == -1
+    check parseDuration("999999999999999999y") == -1   # overflowed
+
+  test "utf8Prefix":
+    check utf8Prefix("ab", 5) == "ab"
+    check utf8Prefix("aé", 2) == "a"
+    check utf8Prefix("aéb", 3) == "aé"
+    check utf8Prefix("€", 2) == ""
+    check utf8Prefix("abc", 0) == ""
+
+  test "localTm stays within printable years":
+    for t in [low(int64), -1_000_000_000_000_000'i64, 0, high(int64)]:
+      let tm = localTm(t)
+      check tm.tm_year + 1900 >= 0 and tm.tm_year + 1900 <= 9999
+    discard fmtLocal(low(int64))
+
+suite "store hardening (Zig main 8b786d5)":
+  test "rescale saturates":
+    check rescale(5, 0, 10) == high(int64)
+    check rescale(-5, 0, 10) == low(int64)
+    check rescale(0, 0, 10) == 0
+    check rescale(high(int64), 1, 1000) == high(int64)
+
+  test "newResult saturates extreme ranges":
+    check newResult(["x"], high(int64) - 10, low(int64), 1, "raw").nb == 0
+    check newResult(["x"], high(int64) - 10, high(int64), high(uint32), "raw").nb == 1

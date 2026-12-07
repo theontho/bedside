@@ -140,8 +140,11 @@ proc query(s: var Source, names: openArray[string], start, stop: int64, step: ui
     encodeQuery(b, start, stop, step, names)
     discard s.conn.send(b)
     let payload = s.conn.awaitOrFail(respResult, 60_000)
-    try: return decodeResult(payload)
+    try: result = decodeResult(payload)
     except CorruptError: fail("Corrupt")
+    # callers index series by position: a daemon must answer every name
+    if result.series.len != names.len: fail("Corrupt")
+    return
   let tier = pickTier(s.cfg.tiers, start, step, nowS())
   var res = newResult(names, start, stop, step, tier.name)
   queryFiles(s.cfg.dataDir, tier, res)
@@ -162,8 +165,9 @@ proc jobsJson(s: var Source, since: int64): string =
 proc real(v: int32, scale: uint32): float64 = float64(v) / float64(max(scale, 1'u32))
 
 proc pickStep(interval: uint32, span: int64, cap: int): uint32 =
-  let per = floorDiv64(satAdd(span, int64(cap) - 1), int64(cap))
-  var step = uint64(min(max(per, int64(interval)), int64(high(uint32))))
+  let per = floorDiv64(satAdd(span, int64(cap)) - 1, int64(cap))
+  # at most a year per bucket (Zig main)
+  var step = uint64(clamp(per, int64(interval), 365'i64 * 86400))
   # round to a whole multiple of the interval (and of a minute past an hour)
   if step > 60: step = (step + 59) div 60 * 60
   else: step = (step + uint64(interval) - 1) div uint64(interval) * uint64(interval)
@@ -381,19 +385,12 @@ proc jnum(o: JsonNode, k: string): float64 =
   else: 0
 
 proc dur(s0: float64): string =
-  let s = uint64(clamp(if s0 != s0: 0.0 else: s0, 0.0, 1.8e19))
+  let s = uint64(satI64(max(s0, 0.0)))   # NaN -> 0, huge -> i64 max
   if s < 3600: return $(s div 60) & "m" & align($(s mod 60), 2, '0') & "s"
   if s < 86400 * 2: return $(s div 3600) & "h" & align($(s mod 3600 div 60), 2, '0') & "m"
   $(s div 86400) & "d" & align($(s mod 86400 div 3600), 2, '0') & "h"
 
 proc bytesTxt(n: float64): string = humanBytes(max(n, 0))
-
-proc utf8Prefix(s: string, n: int): string =
-  ## At most n bytes of s, not cutting a UTF-8 sequence (Zig cuts bytes).
-  if s.len <= n: return s
-  var e = n
-  while e > 0 and (ord(s[e]) and 0xC0) == 0x80: dec e
-  s[0 ..< e]
 
 proc jobsCmd*(cfg: Config, host: string, hasHost: bool, since: string, hasSince: bool, by: string, hasBy: bool,
               asJson: bool) =
@@ -490,6 +487,8 @@ proc exportCsv*(cfg: Config, host: string, hasHost: bool, since: string, hasSinc
   var stop = nowS()
   if hasUntil and not parseTime(until, nowS(), stop): fail("BadArgs")
   if stop <= startRaw: fail("BadArgs")
+  # the store cannot hold times outside +-2^62 s (Zig main)
+  if not saneTime(startRaw) or not saneTime(stop): fail("BadArgs")
   let span = satSub(stop, startRaw)
   var step: uint32
   if hasStep:

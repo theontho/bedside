@@ -61,6 +61,18 @@ proc satMul*(a, b: int64): int64 =
     return (if (a < 0) == (b < 0): high(int64) else: low(int64))
   r
 
+const saneLimit* = 1'i64 shl 62
+
+proc utf8Prefix*(s: string, n: int): string =
+  ## The longest prefix of s of at most n bytes that does not end inside a
+  ## UTF-8 sequence (Zig main sys.utf8Prefix).
+  if s.len <= n: return s
+  var e = n
+  while e > 0 and (ord(s[e]) and 0xC0) == 0x80: dec e
+  s[0 ..< e]
+
+proc satAddU*(a, b: uint64): uint64 {.inline.} =
+  if a > high(uint64) - b: high(uint64) else: a + b
 proc saneTime*(t: int64): bool {.inline.} =
   ## Untrusted times beyond +-2^62 s are rejected before any arithmetic.
   t > -(1'i64 shl 62) and t < (1'i64 shl 62)
@@ -79,8 +91,8 @@ proc f2i*(x: float64): int64 =
 proc satI64*(v: float64): int64 =
   ## Zig sys.satI64: truncating float -> i64 that cannot fail.
   if v.isNaN: return 0
-  if v >= 9.2e18: return high(int64)
-  if v <= -9.2e18: return low(int64)
+  if v >= 9223372036854775808.0: return high(int64)
+  if v <= -9223372036854775808.0: return low(int64)
   int64(v)
 
 proc clampInt*(v: float64, max: int): int =
@@ -456,7 +468,8 @@ proc parseTime*(s: string, now: int64, outp: var int64): bool =
   true
 
 proc localTm*(t: int64): Tm =
-  var tt = Time(t)
+  # years 0..9999 only (Zig main): times can come from another host or disk
+  var tt = Time(clamp(t, -62_167_219_200'i64 + 86400, 253_402_300_799'i64 - 86400))
   discard localtime_r(tt, result)
 
 proc pad2(v: int): string =

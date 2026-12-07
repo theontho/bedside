@@ -225,15 +225,17 @@ proc handle(d: Daemon, cl: Client, ty: char, payload: openArray[char]): string =
       let stop = r.i64()
       let step = max(r.u32(), 1'u32)
       let n = int(r.u16())
-      # Zig computes stop - start unchecked: an extreme range panics it
-      if not saneTime(start) or not saneTime(stop) or stop <= start or
-          floorDiv64(stop - start, int64(step)) > 200_000:
-        return "BadRange"
-      # bound the response (16 bytes per bucket per series) by the 16 MiB
-      # frame limit before allocating anything
-      if floorDiv64(stop - start + int64(step) - 1, int64(step)) * int64(n) > 1_000_000: return "TooLarge"
       var names = newSeq[string](n)
       for i in 0 ..< n: names[i] = r.str16()
+      # Zig main checkQuery: no arithmetic on extreme times, and the answer
+      # must fit in one frame
+      if not saneTime(start) or not saneTime(stop) or stop <= start: return "BadRange"
+      let span = stop - start
+      if span div int64(step) > 200_000: return "BadRange"
+      let nb = (span + int64(step) - 1) div int64(step)
+      var size = 1'i64 + 8 + 4 + 4 + 2 + 3 + 2
+      for nm in names: size += 2 + int64(nm.len) + 4 + nb * 16
+      if size > int64(maxFrame): return "TooLarge"
       let res = d.db.query(names, start, stop, step)
       encodeResult(cl.outp, res)
     of reqJobs:

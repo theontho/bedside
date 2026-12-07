@@ -94,12 +94,14 @@ proc main(): int =
     for t in v.split(','):
       if t.len > 0 and t != "none": cfg.listen.add t
   if args.opt("--interval", v):
+    # Zig main: parse as u32 (keep the config value on failure), clamp 1..3600
+    var iv = int64(cfg.interval)
     try:
-      let iv = parseInt(v)
-      if iv > 0 and iv < 86400:
-        cfg.interval = uint32(iv)
-        cfg.tiers.raw.interval = cfg.interval
+      let p = parseBiggestInt(v)
+      if p >= 0 and p <= int64(high(uint32)): iv = p
     except ValueError: discard
+    cfg.interval = uint32(clamp(iv, 1'i64, 3600'i64))
+    cfg.tiers.raw.interval = cfg.interval
   let cmd = if argv.len > 0 and argv[0].len > 0 and argv[0][0] != '-': argv[0] else: "tui"
   var host: string
   let hasHost = args.opt("--host", host)

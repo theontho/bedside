@@ -374,7 +374,7 @@ proc diskStats(c: Collector, obj: IoObject, outp: var array[3, uint64]): bool =
   for i, key in [kBytesR, kBytesW, kTimeR, kTimeW]:
     var x: int64
     v[i] = (if dictI64(p, c.k[key], x) and x > 0: uint64(x) else: 0)
-  outp = [v[0], v[1], v[2] + v[3]]
+  outp = [v[0], v[1], satAddU(v[2], v[3])]
   true
 
 proc isVirtual(c: Collector, obj: IoObject): bool =
@@ -403,7 +403,7 @@ proc scanDisks(c: Collector) =
     # physical disks only: skip disk images ("Virtual Interface") and idle readers
     var st: array[3, uint64]
     if nm.len == 0 or c.disks.len == maxDisks or c.isVirtual(obj) or not c.diskStats(obj, st) or
-        st[0] + st[1] == 0:
+        satAddU(st[0], st[1]) == 0:
       discard IOObjectRelease(obj)
       continue
     c.disks.add Disk(obj: obj, name: nm, r: c.reg.add("d." & nm & ".r", 1),
@@ -428,7 +428,7 @@ proc newCollector*(reg: Registry): Collector =
   # On Apple Silicon the efficiency cores come first.
   if sysctlU64("hw.nperflevels", v) and v > 1 and sysctlU64("hw.perflevel1.logicalcpu", v):
     c.nE = int(min(v, uint64(c.ncores)))
-  c.cpuName = sysctlStr("machdep.cpu.brand_string")
+  c.cpuName = utf8Prefix(sysctlStr("machdep.cpu.brand_string"), 32)   # Zig Name: 32 bytes
   if c.cpuName.len == 0: c.cpuName = "Mac"
   template a(name: string, scale: uint32): int = reg.add(name, scale)
   c.id = Ids(cpu: a("cpu", 10), usr: a("cpu.usr", 1), sys: a("cpu.sys", 1), nice: a("cpu.nice", 1),

@@ -326,7 +326,7 @@ proc addRaw*(a: var Agg, v: int64) {.inline.} =
   a.sum += float64(v)
 
 proc addRollup*(a: var Agg, n, lo, mean, hi: int64) {.inline.} =
-  a.n = wrapAdd(a.n, n)
+  a.n = satAdd(a.n, n)   # n comes from disk
   a.min = min(a.min, lo)
   a.max = max(a.max, hi)
   a.sum += float64(mean) * float64(n)
@@ -338,10 +338,10 @@ proc avg*(a: Agg, ok: var bool): float64 =
 proc newResult*(names: openArray[string], start, stop: int64, step0: uint32, tier: string): QResult =
   ## The caller guarantees stop - start does not overflow and nb is bounded.
   let step = max(step0, 1'u32)
-  let span = max(stop - start, 0)
+  let span = max(satSub(stop, start), 0)
   result.start = start
   result.step = step
-  result.nb = int(floorDiv64(span + int64(step) - 1, int64(step)))
+  result.nb = int(span div int64(step) + (if span mod int64(step) != 0: 1 else: 0))
   result.tier = tier
   for n in names:
     result.series.add SeriesResult(name: n, scale: 0, aggs: newSeq[Agg](result.nb))
@@ -377,7 +377,7 @@ proc pickTier*(tiers: Tiers, start: int64, step: uint32, now: int64): Tier =
 proc queryFiles*(root: string, tier: Tier, res: var QResult) =
   ## Fill res from chunk files of `tier` under root.
   let dir = tierDir(root, tier.name)
-  let stop = res.start + int64(res.nb) * int64(res.step)
+  let stop = satAdd(res.start, satMul(int64(res.nb), int64(res.step)))
   var data: string
   var outs: array[4, seq[int64]]
   var u: seq[uint64]
@@ -401,7 +401,9 @@ proc queryFiles*(root: string, tier: Tier, res: var QResult) =
       for i in 0 ..< slots:
         let t = cr.start + int64(i) * int64(cr.interval)
         if t < res.start or t >= stop: continue
+        if t - res.start < 0: continue
         let b = int(floorDiv64(t - res.start, int64(res.step)))
+        if b >= res.nb: continue
         if cr.kind == kRaw:
           let v = outs[0][i]
           if v == MISSING: continue

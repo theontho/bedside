@@ -68,21 +68,28 @@ proc bad(msg = "BadConfig") {.noreturn.} =
 proc num(v: string): float64 =
   try: parseFloat(v) except ValueError: bad()
 
-proc toU32(d: float64): uint32 =
-  ## Zig @intFromFloat truncates (and panics out of range); this saturates.
-  if not (d >= 0): return 0
-  if d >= 4294967295.0: return high(uint32)
+proc toU32(d: float64, lo, hi: uint32): uint32 =
+  ## A config number as u32 in [lo, hi]: NaN is lo, huge values saturate
+  ## (Zig main 8b786d5).
+  if not (d >= float64(lo)): return lo
+  if d >= float64(hi): return hi
   uint32(d)
 
 proc duration(v: string): int64 =
-  ## A bare number in the retention section means days.
+  ## A bare number in the retention section means days. Overflow is an
+  ## error; the result is clamped to 0..2^62 so `now - retention` is safe.
+  var d: int64
+  var bare = false
   try:
     let n = parseBiggestInt(v)
-    return satMul(n, 86400)
+    bare = true
+    if n > high(int64) div 86400 or n < low(int64) div 86400: bad()
+    d = n * 86400
   except ValueError: discard
-  let d = parseDuration(v)
-  if d < 0: bad()
-  d
+  if not bare:
+    d = parseDuration(v)
+    if d < 0: bad()
+  clamp(d, 0'i64, saneLimit)
 
 proc defaultSocket*(dataDir: string): string =
   let x = getenvOr("XDG_RUNTIME_DIR", "")
@@ -110,8 +117,8 @@ proc apply*(cfg: var Config, text: string) =
     if section.len == 0 or section == "power":
       case key
       of "data_dir", "dir": cfg.dataDir = expand(val)
-      of "interval": cfg.interval = toU32(max(1.0, num(val)))
-      of "fsync_seconds": cfg.fsyncSeconds = toU32(max(1.0, num(val)))
+      of "interval": cfg.interval = toU32(num(val), 1, 3600)
+      of "fsync_seconds": cfg.fsyncSeconds = toU32(num(val), 1, high(uint32))
       of "price_per_kwh":
         cfg.pricePerKwh = num(val)
         cfg.hasPrice = true
@@ -147,8 +154,8 @@ proc apply*(cfg: var Config, text: string) =
       case key
       of "type": cfg.plug.kind = val
       of "url": cfg.plug.url = val
-      of "channel": cfg.plug.channel = toU32(num(val))
-      of "interval": cfg.plug.interval = toU32(max(1.0, num(val)))
+      of "channel": cfg.plug.channel = toU32(num(val), 0, high(uint32))
+      of "interval": cfg.plug.interval = toU32(num(val), 1, high(uint32))
       else: discard
   if hosts.len > 0: cfg.hosts = hosts
 

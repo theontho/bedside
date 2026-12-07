@@ -157,7 +157,7 @@ proc replay(db: Db, data: string): ReplayResult =
         let scale = pr.varint()
         let name = pr.strV()
         if id != uint64(map.len): break
-        map.add db.reg.add(name, uint32(min(scale, 1'u64 shl 30)))
+        map.add db.reg.add(name, uint32(clamp(scale, 1'u64, 1'u64 shl 30)))
         prev.add 0
       of 'S':
         if not haveHeader: break
