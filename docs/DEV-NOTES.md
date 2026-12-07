@@ -173,6 +173,20 @@ both. The TUI in Rust takes a few hundredths of a percent more CPU than
 Zig's; its per-frame path allocates one `Vec` per received frame, which is
 the obvious thing to remove.
 
+December 2026, after the second round (Zig f6546f1), with both daemons
+installed as services side by side on each host (Zig on 7777, Rust on
+7778), sampled over the same 5 minutes:
+
+| daemon | Rust CPU | Zig CPU | Rust RSS | Zig RSS |
+|---|---|---|---|---|
+| mac, 2 s | 0.18% | 0.22% | 12.5 MB | 28.6 MB |
+| gpu-box, 1 s, job tracking, loaded by batch jobs | 0.19% | 0.19% | 12.5 MB | 13.4 MB |
+| nas, 1 s | 0.09% | 0.10% | 30.8 MB | 30.9 MB |
+
+The Rust daemons had been running for a few minutes, the Zig ones for
+days; the Zig daemon on the mac also serves other clients, so its RSS is
+not a like-for-like figure. CPU is the same within noise.
+
 On nas both daemons hold about 23 MB of anonymous memory, against about
 4 MB on gpu-box. The cause is the same in both implementations and was not
 investigated further; it is probably the amdgpu/DRM side of `gpu_metrics`

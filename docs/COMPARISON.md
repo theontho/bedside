@@ -37,6 +37,9 @@ Hosts:
 | daemon CPU, nas (1 s) | 0.093% | 0.094% |
 | daemon CPU, mac (2 s) | 0.085% | 0.083% |
 | daemon RSS, gpu-box / mac | 13.2 / 11.2 MB | 13.4 / 11.3 MB |
+| December 2026 (f6546f1): release binary, mac / Linux x86_64 | 1.02 MB / 1.28 MB | 1.05 MB / 1.41 MB |
+| December 2026: installed daemon CPU, mac / gpu-box / nas (5 min) | 0.22% / 0.19% / 0.10% | 0.18% / 0.19% / 0.09% |
+| December 2026: installed daemon RSS, mac / gpu-box / nas | 28.6 / 13.4 / 30.9 MB | 12.5 / 12.5 / 30.8 MB |
 | TUI on its daemon, CPU / RSS, gpu-box | 0.024% / 3.4 MB | 0.032% / 4.0 MB |
 | per-sample cost, gpu-box (CPU) | 514–567 µs | 551–575 µs |
 | raw storage per day, gpu-box / mac (same hour, side by side) | 3.11 / 1.33 MB | 3.12 / 1.33 MB |
