@@ -173,7 +173,7 @@ fn parse_since(arg: Option<&str>, default: &str) -> io::Result<i64> {
 fn json_num(out: &mut String, v: Option<f64>) {
     match v {
         Some(x) if x.is_finite() => {
-            let _ = write!(out, "{x:.3}");
+            let _ = write!(out, "{x:.3}", x = crate::sys::zf(x));
         }
         _ => out.push_str("null"),
     }
@@ -356,30 +356,29 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         src.label,
         sys::fmt_local(start),
         sys::fmt_local(now)
-    );
+    , coverage = crate::sys::zf(coverage));
     let _ = writeln!(o, "{:<18} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9}  time above", "series", "unit", "avg", "p5", "p50", "p95", "max");
     for s in &stats {
         let above = match (s.above, s.thr) {
-            (Some(p), Some(t)) => format!("{p:>5.1}% >{t}"),
+            (Some(p), Some(t)) => format!("{p:>5.1}% >{t}", p = crate::sys::zf(p)),
             _ => String::new(),
         };
         let _ = writeln!(
             o,
             "{:<18} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1}  {above}",
-            s.name, s.unit, s.avg, s.p5, s.p50, s.p95, s.max
-        );
+            s.name, s.unit, crate::sys::zf(s.avg), crate::sys::zf(s.p5), crate::sys::zf(s.p50), crate::sys::zf(s.p95), crate::sys::zf(s.max));
     }
     o.push('\n');
     match es.method {
         Some(m) => {
-            let _ = writeln!(o, "energy   {:.2} kWh over {:.1} h  ·  avg {:.0} W  ·  {}", es.kwh, es.covered_s / 3600.0, es.avg_w, m.text());
+            let _ = writeln!(o, "energy   {:.2} kWh over {:.1} h  ·  avg {:.0} W  ·  {}", crate::sys::zf(es.kwh), crate::sys::zf(es.covered_s / 3600.0), crate::sys::zf(es.avg_w), m.text());
             if let Some(p) = price {
-                let _ = writeln!(o, "cost     {cur}{:.2} at {cur}{p}/kWh", es.kwh * p);
+                let _ = writeln!(o, "cost     {cur}{:.2} at {cur}{p}/kWh", crate::sys::zf(es.kwh * p));
             }
             if let Some(w) = es.idle_w {
-                let _ = write!(o, "idle     floor (p5) {w:.0} W  ·  {:.0} kWh/year", w * 8.766);
+                let _ = write!(o, "idle     floor (p5) {w:.0} W  ·  {:.0} kWh/year", crate::sys::zf(w * 8.766), w = crate::sys::zf(w));
                 if let Some(p) = price {
-                    let _ = write!(o, "  ·  {cur}{:.0}/year", w * 8.766 * p);
+                    let _ = write!(o, "  ·  {cur}{:.0}/year", crate::sys::zf(w * 8.766 * p));
                 }
                 o.push('\n');
             }
@@ -491,16 +490,15 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
                 json::quote(&r.key),
                 r.count,
                 r.live,
-                r.wall,
-                r.res_core_s / 3600.0,
-                r.used_core_s / 3600.0,
-                r.p95_max,
-                r.mem_peak,
-                r.res_mem,
-                r.vram_peak,
-                r.gpu_s,
-                r.wh
-            );
+                crate::sys::zf(r.wall),
+                crate::sys::zf(r.res_core_s / 3600.0),
+                crate::sys::zf(r.used_core_s / 3600.0),
+                crate::sys::zf(r.p95_max),
+                crate::sys::zf(r.mem_peak),
+                crate::sys::zf(r.res_mem),
+                crate::sys::zf(r.vram_peak),
+                crate::sys::zf(r.gpu_s),
+                crate::sys::zf(r.wh));
             json_num(&mut o, price.map(|p| r.wh / 1000.0 * p));
             o.push('}');
         }
@@ -541,9 +539,9 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
             r.count,
             dur(r.wall),
             format!("{:.1}/{:.1}", r.used_core_s / 3600.0, r.res_core_s / 3600.0),
-            r.p95_max,
+            crate::sys::zf(r.p95_max),
             if r.vram_peak > 0.0 { sys::human_bytes(r.vram_peak) } else { "-".into() },
-            r.gpu_s / 3600.0,
+            crate::sys::zf(r.gpu_s / 3600.0),
             format!("{:.1}Wh", r.wh),
             price.map_or("-".into(), |p| format!("{cur}{:.2}", r.wh / 1000.0 * p)),
             if r.live > 0 { "  (running)" } else { "" }
@@ -642,7 +640,7 @@ pub fn export_csv(
                 if c[i].is_nan() { write!(so, ",")? } else { write!(so, ",{}", c[i])? }
             }
             if let Some(wc) = &wall_col {
-                if wc[i].is_nan() { write!(so, ",")? } else { write!(so, ",{:.1}", wc[i])? }
+                if wc[i].is_nan() { write!(so, ",")? } else { write!(so, ",{:.1}", crate::sys::zf(wc[i]))? }
             }
             writeln!(so)?;
         }

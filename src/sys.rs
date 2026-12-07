@@ -263,11 +263,113 @@ pub fn human_bytes(n: f64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{v:.0} B") } else { format!("{v:.1} {}", units[i]) }
+    if i == 0 { format!("{v:.0} B", v = zf(v)) } else { format!("{v:.1} {}", units[i], v = zf(v)) }
 }
 
 /// Prefix for messages on stderr.
 pub const PROG: &str = "vitals-rs";
+
+/// A float formatted as the Zig twin does with a precision (`{:.1}`): the
+/// shortest round-trip decimal rounded half up, so 1.25 shows as 1.3 and
+/// 42.5 as 43 (Rust's own formatting rounds the exact binary value, ties to
+/// even). Keeps both TUIs' text identical for the same data.
+#[derive(Clone, Copy, Debug)]
+pub struct Z(pub f64);
+
+pub fn zf<T: Into<f64>>(v: T) -> Z {
+    Z(v.into())
+}
+
+impl std::fmt::Display for Z {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let txt = match f.precision() {
+            Some(p) => fixed_half_up(self.0, p),
+            None => format!("{}", self.0),
+        };
+        let n = txt.chars().count();
+        let w = f.width().unwrap_or(0);
+        if n >= w {
+            return f.write_str(&txt);
+        }
+        let pad = w - n;
+        let fill = f.fill();
+        let (l, r) = match f.align() {
+            Some(std::fmt::Alignment::Left) => (0, pad),
+            Some(std::fmt::Alignment::Center) => (pad / 2, pad - pad / 2),
+            _ => (pad, 0),
+        };
+        for _ in 0..l {
+            std::fmt::Write::write_char(f, fill)?;
+        }
+        f.write_str(&txt)?;
+        for _ in 0..r {
+            std::fmt::Write::write_char(f, fill)?;
+        }
+        Ok(())
+    }
+}
+
+/// `v` with `prec` decimals, rounding its shortest decimal form half up.
+fn fixed_half_up(v: f64, prec: usize) -> String {
+    if !v.is_finite() {
+        return format!("{v:.prec$}");
+    }
+    let neg = v < 0.0;
+    let e = format!("{:e}", v.abs()); // "1.45e0", "4.25e1", "0e0"
+    let (mant, exp) = e.split_once('e').unwrap_or((&e, "0"));
+    let exp: i64 = exp.parse().unwrap_or(0);
+    let mut digits: Vec<u8> = mant.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
+    // digits d0 d1 ... with the decimal point after d0, times 10^exp; keep
+    // the digits up to 10^-prec
+    let mut point = exp + 1; // digits before the decimal point
+    let keep = point + prec as i64;
+    if keep < 0 {
+        digits.clear();
+    } else {
+        let keep = keep as usize;
+        let up = digits.get(keep).is_some_and(|&d| d >= 5);
+        digits.resize(keep, 0);
+        if up {
+            let mut i = keep;
+            loop {
+                if i == 0 {
+                    digits.insert(0, 1);
+                    point += 1;
+                    break;
+                }
+                i -= 1;
+                if digits[i] == 9 {
+                    digits[i] = 0;
+                } else {
+                    digits[i] += 1;
+                    break;
+                }
+            }
+        }
+    }
+    // integer part: digits before the point (zero-padded), then the fraction
+    let mut out = String::new();
+    if neg {
+        out.push('-');
+    }
+    let at = |i: i64| -> char {
+        if i < 0 || i as usize >= digits.len() { '0' } else { (b'0' + digits[i as usize]) as char }
+    };
+    if point <= 0 {
+        out.push('0');
+    } else {
+        for i in 0..point {
+            out.push(at(i));
+        }
+    }
+    if prec > 0 {
+        out.push('.');
+        for k in 0..prec as i64 {
+            out.push(at(point + k));
+        }
+    }
+    out
+}
 
 #[macro_export]
 macro_rules! elog {
@@ -277,6 +379,18 @@ macro_rules! elog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn floats_round_like_the_zig_twin() {
+        for (v, p, want) in [
+            (1.25, 1, "1.3"), (1.45, 1, "1.5"), (42.5, 0, "43"), (0.5, 0, "1"), (0.04, 1, "0.0"), (9.96, 1, "10.0"),
+            (99.5, 0, "100"), (0.0, 2, "0.00"), (-1.25, 1, "-1.3"), (1234.5678, 2, "1234.57"), (0.0005, 3, "0.001"), (3.0, 0, "3"),
+            (1e-9, 2, "0.00"), (12345678.0, 0, "12345678"),
+        ] {
+            assert_eq!(format!("{:.*}", p, super::Z(v)), want, "{v} .{p}");
+        }
+        assert_eq!(format!("{:>6.1}|{:<5.0}|{:3.0}", super::Z(2.25), super::Z(7.5), super::Z(4.0)), "   2.3|8    |  4");
+    }
+
     #[test]
     fn durations() {
         assert_eq!(parse_duration("7d"), Some(7 * 86400));

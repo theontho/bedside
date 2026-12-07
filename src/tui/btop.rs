@@ -11,7 +11,8 @@
 //! (under 6 rows: unboxed lines).
 use super::graph::{self, ColorBy, Grad};
 use super::term::{Ink, Screen, Style};
-use super::{GpuKind, Hist, Power, Src, State, btheme, human, sf, sys, ulen, watts_str};
+use super::{zf, GpuKind, Hist, Power, Src, State, btheme, human, sf, sys, ulen, watts_str};
+use std::borrow::Cow;
 use std::cell::Cell;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -178,7 +179,7 @@ fn draw_ticker(st: &State, s: &mut Screen) {
     // line 0: host (cache age) and the totals the other lines may not reach
     {
         let cl = st.cached_label();
-        let mut x = g.text(s, 0, 0, st.host_name(), title_st());
+        let mut x = g.text(s, 0, 0, &st.host_name(), title_st());
         if !cl.is_empty() {
             x += g.text(s, x, 0, &cl, gtext());
         }
@@ -519,13 +520,13 @@ pub fn rate_str(bps: f64) -> super::SBuf<24> {
         i += 1;
     }
     if i == 0 {
-        sf!(24, "{v:.0} {}", UNITS[0])
+        sf!(24, "{v:.0} {}", UNITS[0], v = zf(v))
     } else if v < 10.0 {
-        sf!(24, "{v:.2} {}", UNITS[i])
+        sf!(24, "{v:.2} {}", UNITS[i], v = zf(v))
     } else if v < 100.0 {
-        sf!(24, "{v:.1} {}", UNITS[i])
+        sf!(24, "{v:.1} {}", UNITS[i], v = zf(v))
     } else {
-        sf!(24, "{v:.0} {}", UNITS[i])
+        sf!(24, "{v:.0} {}", UNITS[i], v = zf(v))
     }
 }
 
@@ -541,11 +542,11 @@ pub fn nice_rate(max: f64) -> f64 {
 fn mbps(bps: f64) -> super::SBuf<24> {
     let m = bps * 8.0 / 1e6;
     if m < 10.0 {
-        sf!(24, "{m:.2} Mbps")
+        sf!(24, "{m:.2} Mbps", m = zf(m))
     } else if m < 1000.0 {
-        sf!(24, "{m:.1} Mbps")
+        sf!(24, "{m:.1} Mbps", m = zf(m))
     } else {
-        sf!(24, "{:.2} Gbps", m / 1000.0)
+        sf!(24, "{:.2} Gbps", zf(m / 1000.0))
     }
 }
 
@@ -606,7 +607,7 @@ fn draw_loading(st: &State, s: &mut Screen, msg: &str) {
     let p = plan(s.w, s.h, false, false);
     BARE.with(|b| b.set(s.w < BARE_BELOW && p.kind == Kind::Narrow));
     if p.kind == Kind::Ticker {
-        s.text(0, 0, st.host_name(), title_st(), s.w);
+        s.text(0, 0, &st.host_name(), title_st(), s.w);
         if s.h > 1 {
             s.text(0, 1, msg, PLAIN, s.w);
         }
@@ -624,7 +625,7 @@ fn draw_loading(st: &State, s: &mut Screen, msg: &str) {
         let m = cut(msg, in_.r.w);
         in_.text(s, in_.r.w.saturating_sub(ulen(m)) / 2, in_.r.h / 2, m, PLAIN);
     }
-    tag(s, p.cpu, 8, 0, th.cpu_box, &[(st.host_name(), title_st())], false);
+    tag(s, p.cpu, 8, 0, th.cpu_box, &[(&st.host_name(), title_st())], false);
     st.footer(s, p.footer_y, s.w);
     paint_theme(s);
 }
@@ -642,7 +643,7 @@ fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &BSrc
         g.meter_g(s, lw, 0, mw, pct, t().used);
     }
     let pt = match pct {
-        Some(p) => sf!(8, "{p:.0}%"),
+        Some(p) => sf!(8, "{p:.0}%", p = zf(p)),
         None => sf!(8, "n/a"),
     };
     g.text_r(s, lw + mw + 5, 0, &pt, pct_style(pct));
@@ -670,7 +671,7 @@ fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
         x += in_.text(s, x, 0, "total n/a", PLAIN);
     }
     if let Some(b) = d.get("batt") {
-        let e = sf!(32, "batt {b:.0}%{}", if d.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" });
+        let e = sf!(32, "batt {b:.0}%{}", if d.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" }, b = zf(b));
         if x + 2 + ulen(&e) <= in_.r.w {
             in_.text_r(s, in_.r.w, 0, &e, PLAIN);
         }
@@ -709,8 +710,8 @@ fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
             continue;
         };
         let share = match (pt.limit, pw.total) {
-            (Some(l), _) => sf!(40, "{} of {l:.0}W", watts_str(w)),
-            (None, Some(_)) => sf!(40, "{} {:3.0}%", watts_str(w), 100.0 * w / reference),
+            (Some(l), _) => sf!(40, "{} of {l:.0}W", watts_str(w), l = zf(l)),
+            (None, Some(_)) => sf!(40, "{} {:3.0}%", watts_str(w), zf(100.0 * w / reference)),
             _ => sf!(40, "{}", watts_str(w)),
         };
         let rw = ulen(&share);
@@ -724,7 +725,7 @@ fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
         let cur = st.info.get("currency").unwrap_or("$");
         let line = if st.zoomed() {
             let kwh = st.z.kwh;
-            sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", st.mode.name(), kwh * price)
+            sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", st.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price))
         } else {
             let tot = pw.total.unwrap_or(0.0);
             let wall_known = pw.label == "whole Mac";
@@ -740,7 +741,7 @@ fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
             } else {
                 " wall est."
             };
-            sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tg}", wall / 1000.0 * price, wall * 24.0 / 1000.0 * price)
+            sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tg}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall))
         };
         in_.text(s, 0, y, &line, PLAIN);
         y += 1;
@@ -768,11 +769,11 @@ fn core_summary(st: &State, nc: usize) -> super::SBuf<128> {
         }
     }
     let ep = match (d.get("cpu.e"), d.get("cpu.p")) {
-        (Some(e), Some(p)) => sf!(40, "E {e:.0}% P {p:.0}% · "),
+        (Some(e), Some(p)) => sf!(40, "E {e:.0}% P {p:.0}% · ", e = zf(e), p = zf(p)),
         _ => sf!(40, ""),
     };
     let hots = if hot > 0 { sf!(32, " · {hot} of {nc} ≥90%") } else { sf!(32, "") };
-    sf!(128, "{ep}max c{top} {topv:.0}%{hots}")
+    sf!(128, "{ep}max c{top} {topv:.0}%{hots}", topv = zf(topv))
 }
 
 fn count_cores(st: &State) -> usize {
@@ -837,7 +838,7 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
     {
         let mut x = 9;
         let cl = st.cached_label();
-        x += tag(s, r, x, 0, col, &[(st.host_name(), title_st()), (&cl, gtext())], false);
+        x += tag(s, r, x, 0, col, &[(&st.host_name(), title_st()), (&cl, gtext())], false);
         let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
         let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
         let cw = ulen(&clock) + 2;
@@ -863,7 +864,7 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
             } else {
                 "▼"
             };
-            let bt = sf!(24, "BAT{sym} {b:.0}% ");
+            let bt = sf!(24, "BAT{sym} {b:.0}% ", b = zf(b));
             let mw = 10;
             let w = tag_width(&[(&bt, PLAIN)]) + mw;
             if end > cx + cw + w + 2 {
@@ -973,10 +974,10 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
     frame(s, pr, th.div_line);
     let pin = Reg { r: pr }.sub(1, 1, pr.w.saturating_sub(2), pr.h.saturating_sub(2));
     {
-        let model = st.info.get("cpu").unwrap_or("CPU");
+        let model = st.cpu_model();
         let freq = match d.get("cpu.mhz").filter(|_| btheme::opts().cpu_freq) {
-            Some(m) if m >= 1000.0 => sf!(24, "{:.1} GHz", m / 1000.0),
-            Some(m) => sf!(24, "{m:.0} MHz"),
+            Some(m) if m >= 1000.0 => sf!(24, "{:.1} GHz", zf(m / 1000.0)),
+            Some(m) => sf!(24, "{m:.0} MHz", m = zf(m)),
             None => sf!(24, ""),
         };
         let fw = if freq.is_empty() { 0 } else { ulen(&freq) + 3 };
@@ -1060,12 +1061,12 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
         if !why.is_empty() {
             warn = true;
         }
-        parts.push(sf!(48, "{clk:.0} MHz{why}"));
+        parts.push(sf!(48, "{clk:.0} MHz{why}", clk = zf(clk)));
     }
     if let (Some(w), Some(l)) = (row.watts, k("pl"))
         && l > 0.0
     {
-        parts.push(sf!(48, "{} of {l:.0}W ({:.0}%)", watts_str(w), 100.0 * w / l));
+        parts.push(sf!(48, "{} of {l:.0}W ({:.0}%)", watts_str(w), zf(100.0 * w / l), l = zf(l)));
     }
     if row.kind == GpuKind::Amd
         && let (Some(u), Some(tt)) = (k("gtt"), k("gttt"))
@@ -1157,7 +1158,7 @@ fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
     let w = g.r.w;
     let cpu = d.get("cpu");
     let temp = d.get("t.cpu");
-    let ttxt = temp.map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
+    let ttxt = temp.map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C", c = zf(c)));
     let watts = cpu_watts(st).map_or(sf!(16, ""), watts_str);
     let mut right = 5; // " 100%"
     if !ttxt.is_empty() {
@@ -1173,7 +1174,7 @@ fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
         g.meter_at(s, 4, 0, mw, cpu);
     }
     let mut x = 4 + mw;
-    let pt = cpu.map_or(sf!(8, ""), |v| sf!(8, "{v:.0}%"));
+    let pt = cpu.map_or(sf!(8, ""), |v| sf!(8, "{v:.0}%", v = zf(v)));
     g.text_r(s, x + 5, 0, &pt, pct_style(cpu));
     x += 5;
     if spark > 0 {
@@ -1200,7 +1201,7 @@ fn core_entry(st: &State, s: &mut Screen, g: Reg, i: usize, lw: usize, gw: usize
         x += gw;
     }
     let v = st.dir.get(&name);
-    g.text_r(s, x + 5, 0, &v.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%")), pct_style(v));
+    g.text_r(s, x + 5, 0, &v.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%", p = zf(p))), pct_style(v));
     x += 5;
     if temp_on {
         let tname = sf!(16, "t.c.{i}");
@@ -1209,7 +1210,7 @@ fn core_entry(st: &State, s: &mut Screen, g: Reg, i: usize, lw: usize, gw: usize
         }
         x += 6;
         if let Some(c) = st.dir.get(&tname) {
-            g.text_r(s, g.r.w.min(x + 6), 0, &sf!(16, "{c:.0}°C"), temp_style(c));
+            g.text_r(s, g.r.w.min(x + 6), 0, &sf!(16, "{c:.0}°C", c = zf(c)), temp_style(c));
         }
     }
 }
@@ -1252,7 +1253,7 @@ fn core_numbers(st: &State, s: &mut Screen, g: Reg, nc: usize) -> usize {
     let (mut x, mut y) = (0, 0);
     for i in 0..nc {
         let v = st.dir.get(&sf!(16, "c.{i}"));
-        let txt = sf!(8, "{:.0}", v.unwrap_or(0.0).clamp(0.0, 100.0));
+        let txt = sf!(8, "{:.0}", zf(v.unwrap_or(0.0).clamp(0.0, 100.0)));
         let sep = brk == Some(i) && i > 0;
         let need = usize::from(x > 0) + if sep { 2 } else { 0 } + txt.len();
         if x > 0 && x + need > g.r.w {
@@ -1283,7 +1284,7 @@ fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         (Some(u), Some(tt)) => sf!(32, "{}/{}", mib(u), mib(tt)),
         _ => sf!(32, ""),
     };
-    let temp = row.temp.map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
+    let temp = row.temp.map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C", c = zf(c)));
     let watts = row.watts.map_or(sf!(16, ""), watts_str);
     let lw = (ulen(&row.label) + 1).max(4);
     // optional parts, dropped from the right: watts, temp, temp history,
@@ -1310,7 +1311,7 @@ fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         g.meter_at(s, lw, 0, mw, row.util);
     }
     let mut x = lw + mw;
-    g.text_r(s, x + 5, 0, &row.util.map_or(sf!(8, ""), |u| sf!(8, "{u:.0}%")), pct_style(row.util));
+    g.text_r(s, x + 5, 0, &row.util.map_or(sf!(8, ""), |u| sf!(8, "{u:.0}%", u = zf(u))), pct_style(row.util));
     x += 5;
     if lens[0] > 0 {
         let z = &st.z;
@@ -1340,8 +1341,8 @@ fn load_line(st: &State, s: &mut Screen, g: Reg, right: bool) {
     let d = &st.dir;
     let Some(l1) = d.get("load1") else { return };
     let txt = match d.get("load5") {
-        Some(l5) => sf!(64, "{l1:.2} {l5:.2} {:.2}", d.get("load15").unwrap_or(0.0)),
-        None => sf!(64, "{l1:.2}"),
+        Some(l5) => sf!(64, "{l1:.2} {l5:.2} {:.2}", zf(d.get("load15").unwrap_or(0.0)), l1 = zf(l1), l5 = zf(l5)),
+        None => sf!(64, "{l1:.2}", l1 = zf(l1)),
     };
     let nc = st.info.num("cores").unwrap_or(1.0);
     let x0 = if right { g.r.w.saturating_sub(10 + ulen(&txt)) } else { 0 };
@@ -1373,7 +1374,7 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
     if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0)
         && !bare()
     {
-        border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", d.get("psi.io").unwrap_or(0.0)), warn_st());
+        border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), warn_st());
     }
     let Some(total) = d.get("mem.total") else {
         in_.text(s, 0, 0, "no memory data", PLAIN);
@@ -1421,7 +1422,7 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
             drawn += 1;
         }
     }
-    in_.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%"), pct_style(Some(pct)));
+    in_.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%", pct = zf(pct)), pct_style(Some(pct)));
     in_.text_r(s, in_.r.w, 0, &right, PLAIN);
     if in_.r.h < 2 {
         return;
@@ -1544,7 +1545,7 @@ fn mem_split(st: &State, s: &mut Screen, in_: Reg, total: f64) {
         let v = d.get(series);
         let pct = v.map(|x| 100.0 * x / total.max(1.0));
         let val = v.map_or(sf!(24, "-"), mib);
-        let ptxt = pct.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%"));
+        let ptxt = pct.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%", p = zf(p)));
         let src = track(st, series);
         if per >= 2 {
             // "Used:      42%      13.3G" then its history below
@@ -1581,7 +1582,7 @@ enum DiskKind {
 }
 
 struct DiskEnt<'a> {
-    label: &'a str,
+    label: Cow<'a, str>,
     kind: DiskKind,
     size: f64,
     used: f64,
@@ -1594,7 +1595,7 @@ struct DiskEnt<'a> {
 
 impl<'a> DiskEnt<'a> {
     fn new(label: &'a str, kind: DiskKind) -> Self {
-        DiskEnt { label, kind, size: 0.0, used: 0.0, ms: MaxSrc::default(), has_io: false, rd: 0.0, wr: 0.0, util: None }
+        DiskEnt { label: Cow::Borrowed(label), kind, size: 0.0, used: 0.0, ms: MaxSrc::default(), has_io: false, rd: 0.0, wr: 0.0, util: None }
     }
     /// Rows this entry takes in layout mode m (4: name, IO, Used, Free;
     /// 3: no Free; 2: name with rates, Used; 1: one line).
@@ -1674,7 +1675,7 @@ fn disk_box(st: &State, s: &mut Screen, r: Rect) {
             if ents.len() == MAX_ENTS {
                 break;
             }
-            let claimed = ents.iter().any(|e| e.kind == DiskKind::Fs && dev_list(st, e.label).unwrap_or("").split(',').any(|x| x == dev));
+            let claimed = ents.iter().any(|e| e.kind == DiskKind::Fs && dev_list(st, &e.label).unwrap_or("").split(',').any(|x| x == dev));
             if claimed {
                 continue;
             }
@@ -1700,9 +1701,12 @@ fn disk_box(st: &State, s: &mut Screen, r: Rect) {
         mode -= 1;
     }
     let mut y = 0;
-    for e in &ents {
+    for (ei, e) in ents.iter_mut().enumerate() {
         if y >= in_.r.h {
             break;
+        }
+        if e.kind != DiskKind::Swap {
+            e.label = Cow::Owned(super::masked(2, "disk", ei + 1, &e.label).into_owned());
         }
         let g = in_.sub(0, y, in_.r.w, e.rows(mode));
         y += e.rows(mode);
@@ -1712,10 +1716,10 @@ fn disk_box(st: &State, s: &mut Screen, r: Rect) {
 
 fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
     let w = g.r.w;
-    let lw = ulen(e.label).clamp(4, 12);
+    let lw = ulen(&e.label).clamp(4, 12);
     let pct = (e.size > 0.0).then(|| 100.0 * e.used / e.size);
-    let pt = pct.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%"));
-    let label = cut(e.label, lw);
+    let pt = pct.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%", p = zf(p)));
+    let label = cut(&e.label, lw);
     if mode == 1 {
         // name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
         g.text(s, 0, 0, label, title_st());
@@ -1766,7 +1770,7 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
         let fp = (e.size > 0.0).then(|| 100.0 * v / e.size);
         let vs = mib(v);
         g.text(s, 1, y, l, PLAIN);
-        g.text_r(s, 11, y, &fp.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%")), pct_style(fp));
+        g.text_r(s, 11, y, &fp.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%", p = zf(p))), pct_style(fp));
         let mx = 12;
         if w > mx + ulen(&vs) + 2 {
             g.meter_g(s, mx, y, w - mx - ulen(&vs) - 1, fp, grad);
@@ -1780,7 +1784,7 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
 fn io_line(s: &mut Screen, g: Reg, x0: usize, e: &DiskEnt, rates: bool) {
     let w = g.r.w;
     let tail = if rates {
-        let u = e.util.map_or(sf!(8, ""), |v| sf!(8, "{v:3.0}%"));
+        let u = e.util.map_or(sf!(8, ""), |v| sf!(8, "{v:3.0}%", v = zf(v)));
         sf!(48, "▼{} ▲{} {u}", human(e.rd * 1024.0, ""), human(e.wr * 1024.0, ""))
     } else {
         sf!(48, "")
@@ -1834,10 +1838,12 @@ fn net_box(st: &State, s: &mut Screen, r: Rect) {
     // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐en0┌"
     {
         let mut x = 2 + tag_width(&[("net", PLAIN)]);
-        let ip = if best.is_empty() { "" } else { st.info.get2("addr.", best).unwrap_or("") };
+        let ip = if best.is_empty() || super::privacy() > 0 { "" } else { st.info.get2("addr.", best).unwrap_or("") };
         x += tag(s, r, x, 0, col, &[(ip, title_st())], false);
         let mut end = r.w - 1;
-        end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(best, title_st())], false));
+        if super::privacy() < 2 {
+            end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(best, title_st())], false));
+        }
         let sync_st = if st.net_sync { title_st() } else { inactive() };
         if end > x + 8 {
             tag_r(s, r, end, 0, col, &[("s", hi_st()), ("ync", sync_st)], false);
@@ -2225,6 +2231,37 @@ mod tests {
                 assert!(!screen_has(&s, "cached"));
             }
         }
+    }
+
+    #[test]
+    fn privacy_modes_hide_names_then_hardware() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        let mut s = Screen::default();
+        for sty in [ViewStyle::Btop, ViewStyle::Classic] {
+            st.style = sty;
+            for (w, h) in [(200, 55), (120, 40), (60, 40), (160, 12)] {
+                s.resize(w, h);
+                for lvl in 0..3 {
+                    super::super::set_privacy(lvl);
+                    s.clear();
+                    st.draw(&mut s);
+                    // the names are there to hide in the first place
+                    if lvl == 0 && sty == ViewStyle::Btop && w == 200 {
+                        assert!(screen_has(&s, "gpu-box") && screen_has(&s, "Ryzen"));
+                    }
+                    if lvl >= 1 {
+                        assert!(!screen_has(&s, "gpu-box") && !screen_has(&s, "192.168"), "{sty:?} {w}x{h} {lvl}");
+                    }
+                    if lvl >= 2 {
+                        for bad in ["Ryzen", "RTX", "models", "nvme"] {
+                            assert!(!screen_has(&s, bad), "{bad} at {sty:?} {w}x{h}");
+                        }
+                    }
+                }
+            }
+        }
+        super::super::set_privacy(0);
     }
 
     #[test]

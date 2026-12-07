@@ -14,6 +14,8 @@ use crate::config::{Config, Host};
 use crate::proto::{self, Conn, ConnError, resp};
 use crate::series::{MISSING, Registry, Sample};
 use crate::sys;
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write as _};
@@ -40,6 +42,28 @@ pub struct Dump {
     pub ansi: bool,
 }
 
+pub use crate::sys::zf;
+
+thread_local! {
+    /// Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names
+    /// and IP addresses ("host 2", tab number); 2 also hides hardware and OS
+    /// identity: CPU/GPU models, interface, disk and volume names.
+    static PRIVACY: Cell<u8> = const { Cell::new(0) };
+}
+
+pub(crate) fn privacy() -> u8 {
+    PRIVACY.with(Cell::get)
+}
+
+pub(crate) fn set_privacy(level: u8) {
+    PRIVACY.with(|c| c.set(level.min(2)));
+}
+
+/// `real`, or "prefix N" when privacy is at least `level`.
+pub(crate) fn masked<'a>(level: u8, prefix: &str, n: usize, real: &'a str) -> Cow<'a, str> {
+    if privacy() < level { Cow::Borrowed(real) } else { Cow::Owned(format!("{prefix}{n}")) }
+}
+
 /// TUI options from the command line.
 #[derive(Clone, Debug, Default)]
 pub struct Opts {
@@ -47,6 +71,8 @@ pub struct Opts {
     pub style: Option<String>,
     /// --fleet: start in the fleet view.
     pub fleet: bool,
+    /// --privacy 1|2 (p cycles it).
+    pub privacy: u8,
 }
 
 const HIST: usize = 600;
@@ -122,9 +148,9 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
     for (i, u) in UNITS.iter().enumerate() {
         if n.abs() < 1000.0 || i == UNITS.len() - 1 {
             return match i {
-                0 => sf!(24, "{n:.0}B{suffix}"),
-                _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}"),
-                _ => sf!(24, "{n:.0}{u}{suffix}"),
+                0 => sf!(24, "{n:.0}B{suffix}", n = zf(n)),
+                _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}", n = zf(n)),
+                _ => sf!(24, "{n:.0}{u}{suffix}", n = zf(n)),
             };
         }
         n /= 1024.0;
@@ -133,7 +159,7 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
 }
 
 pub(crate) fn watts_str(w: f64) -> SBuf<16> {
-    if w < 10.0 { sf!(16, "{w:.1}W") } else { sf!(16, "{w:.0}W") }
+    if w < 10.0 { sf!(16, "{w:.1}W", w = zf(w)) } else { sf!(16, "{w:.0}W", w = zf(w)) }
 }
 
 pub(crate) fn ulen(s: &str) -> usize {
@@ -367,7 +393,8 @@ impl Info {
         self.get2("", key)
     }
     fn num(&self, key: &str) -> Option<f64> {
-        self.get(key)?.trim().parse().ok()
+        // remote text: non-finite values are treated as absent
+        self.get(key)?.trim().parse().ok().filter(|v: &f64| v.is_finite())
     }
     fn is_linux(&self) -> bool {
         self.get("os") == Some("linux")
@@ -899,7 +926,11 @@ impl<'c> State<'c> {
         let h = self.hosts[self.host_i].clone();
         if self.host_i == 0 {
             self.start_local();
-            self.set_status(format_args!("no daemon on {}: sampling locally, retrying in {wait}s", h.addr));
+            let addr = if privacy() >= 1 { "this host" } else { &h.addr };
+            self.set_status(format_args!("no daemon on {addr}: sampling locally, retrying in {wait}s"));
+        } else if privacy() >= 1 {
+            let name = self.host_name().into_owned();
+            self.set_status(format_args!("cannot connect to {name}; retrying in {wait}s (r now)"));
         } else {
             self.set_status(format_args!("cannot connect to {} ({}); retrying in {wait}s (r now)", h.name, h.addr));
             if !self.have_data {
@@ -989,7 +1020,7 @@ impl<'c> State<'c> {
     fn prefill(&mut self, since: Option<i64>) {
         let Ok(info) = self.await_frame(resp::INFO, 3000) else { return };
         self.info.set(&info);
-        self.interval_s = self.info.num("interval").unwrap_or(1.0).max(1.0) as u32;
+        self.interval_s = self.info.num("interval").unwrap_or(1.0).clamp(1.0, 3600.0) as u32;
         if self.dir.names.is_empty() {
             let Ok(d) = self.await_frame(resp::DIRECTORY, 3000) else { return };
             self.on_directory(&d);
@@ -1292,6 +1323,10 @@ impl<'c> State<'c> {
                 }
                 b's' | b'S' => self.net_sync = !self.net_sync,
                 b'f' | b'F' => self.toggle_fleet(),
+                b'p' | b'P' => {
+                    set_privacy((privacy() + 1) % 3);
+                    self.layout.valid = false;
+                }
                 b'1'..=b'9' => {
                     let idx = (k - b'1') as usize;
                     // in the fleet view a number opens that host
@@ -1361,8 +1396,13 @@ impl<'c> State<'c> {
         self.z_dirty = true;
     }
 
-    fn host_name(&self) -> &str {
-        self.info.get("host").unwrap_or(&self.hosts[self.host_i].name)
+    fn host_name(&self) -> Cow<'_, str> {
+        masked(1, "host ", self.host_i + 1, self.info.get("host").unwrap_or(&self.hosts[self.host_i].name))
+    }
+
+    /// The CPU model, or "CPU" at privacy 2.
+    fn cpu_model(&self) -> &str {
+        if privacy() >= 2 { "CPU" } else { self.info.get("cpu").unwrap_or("CPU") }
     }
 
     /// What panels show while the loaded host has no data yet, or None.
@@ -1370,7 +1410,7 @@ impl<'c> State<'c> {
         if self.have_data || self.local.is_some() {
             return None;
         }
-        let host = &self.hosts[self.host_i].name;
+        let host = masked(1, "host ", self.host_i + 1, &self.hosts[self.host_i].name);
         if self.connecting {
             return Some(sf!(96, "connecting to {host}…"));
         }
@@ -1460,7 +1500,7 @@ impl P<'_> {
     /// `LABEL ████░░░ 42% right` (the bar takes the width left over).
     fn bar_line(&mut self, label: &str, pct: Option<f64>, right: &str, rw: usize, value: Option<&str>, lw: usize) {
         let vb = match pct {
-            Some(v) => sf!(16, "{v:3.0}%"),
+            Some(v) => sf!(16, "{v:3.0}%", v = zf(v)),
             None => sf!(16, " n/a"),
         };
         let value = value.unwrap_or(&vb);
@@ -1528,7 +1568,7 @@ impl P<'_> {
         let segs: Vec<_> = all.iter().enumerate().filter(|(i, _)| *i != 2 || comp_v.is_some()).map(|(_, s)| *s).collect();
         let used = app + wired + comp;
         let pct = 100.0 * used / mt;
-        let value = sf!(16, "{pct:3.0}%");
+        let value = sf!(16, "{pct:3.0}%", pct = zf(pct));
         let vw = ulen(&value).max(4);
         let need = 4 + 1 + 1 + vw + 1 + rw;
         let bw = if self.w > need + 4 { self.w - need } else { 4 };
@@ -1705,14 +1745,14 @@ impl State<'_> {
         if self.show_jobs {
             let cur = self.info.get("currency").unwrap_or("$");
             if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
-                s.text(0, 0, self.host_name(), Style::BOLD, s.w);
+                s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
                 s.text(0, 2, &lm, Style::DIM, s.w);
                 return;
             }
             // the daemon advertises job tracking with jobs=1 (Linux cgroups
             // only); only judge once the host's info has arrived
             let tracked = self.info.get("host").map(|_| self.info.get("jobs").is_some());
-            self.jobs.draw(s, self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur);
+            self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur);
             return;
         }
         if self.style == ViewStyle::Btop && btop::fits(s.w, s.h) {
@@ -1721,7 +1761,7 @@ impl State<'_> {
         }
         if let Some(lm) = self.loading_msg() {
             // classic has no frames to keep: host line, message, footer
-            s.text(0, 0, self.host_name(), Style::BOLD, s.w);
+            s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
             s.text(s.w.saturating_sub(ulen(&lm)) / 2, s.h / 2, &lm, Style::DIM, s.w);
             self.footer(s, s.h - 1, s.w);
             return;
@@ -1781,6 +1821,7 @@ impl State<'_> {
 
     fn header(&self, s: &mut Screen, d: Derived, w: usize) {
         let host = self.host_name();
+        let host = host.as_ref();
         let tm = sys::local_tm(if self.last_t > 0 { self.last_t } else { sys::now() });
         let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
         let pw = match d.watts {
@@ -1817,7 +1858,12 @@ impl State<'_> {
             (true, true) => " · s unsync",
             (true, false) => " · s sync",
         };
-        let txt = sf!(256, "q quits · {}{off} · +/- zoom · ←→ scroll · {sty}{sync} · j jobs{hint} · {}s", self.mode.name(), self.interval_s);
+        let pv = match privacy() {
+            0 => " · p privacy",
+            1 => " · p privacy:names",
+            _ => " · p privacy:all",
+        };
+        let txt = sf!(256, "q quits · {}{off} · +/- zoom · ←→ scroll · {sty}{sync} · j jobs{hint}{pv} · {}s", self.mode.name(), self.interval_s);
         s.text(0, y, &txt, Style::DIM, w);
     }
 
@@ -1841,9 +1887,9 @@ impl State<'_> {
 
     fn cpu_panel(&self, p: &mut P, gh: usize) {
         let d = &self.dir;
-        p.section(self.info.get("cpu").unwrap_or("CPU"));
+        p.section(self.cpu_model());
         let rw = right_width(p.w);
-        let temp = d.get("t.cpu").map_or_else(SBuf::new, |t| sf!(16, "{t:.0}°C"));
+        let temp = d.get("t.cpu").map_or_else(SBuf::new, |t| sf!(16, "{t:.0}°C", t = zf(t)));
         let z = &self.z;
         let cpu = if self.zoomed() { last_z(&z.cpu[..z.n]) } else { d.get("cpu") };
         p.bar_line("CPU", cpu, &temp, rw, None, 4);
@@ -1872,7 +1918,8 @@ impl State<'_> {
                 1..=4 => 2,
                 _ => 3,
             };
-            let e_cores = self.info.num("cores.e").map(|e| e.max(0.0) as usize);
+            // cores.e comes from the daemon: never more than the cores shown
+            let e_cores = self.info.num("cores.e").map(|e| (e.max(0.0) as usize).min(cores.len()));
             if self.narrow {
                 p.core_numbers(cores, e_cores);
             } else {
@@ -1886,13 +1933,13 @@ impl State<'_> {
             }
             let hot = cores.iter().filter(|&&v| v >= 90.0).count();
             let detail = match (d.get("cpu.e"), d.get("cpu.p")) {
-                (Some(e), Some(pp)) => sf!(48, "E {e:.0}%  P {pp:.0}%  ·  "),
+                (Some(e), Some(pp)) => sf!(48, "E {e:.0}%  P {pp:.0}%  ·  ", e = zf(e), pp = zf(pp)),
                 _ => SBuf::new(),
             };
             let line = if hot > 0 {
-                sf!(160, "{detail}max c{top} {:.0}%  ·  {hot} of {nc} ≥90%", cores[top])
+                sf!(160, "{detail}max c{top} {:.0}%  ·  {hot} of {nc} ≥90%", zf(cores[top]))
             } else {
-                sf!(160, "{detail}max c{top} {:.0}%  ·  {nc} cores", cores[top])
+                sf!(160, "{detail}max c{top} {:.0}%  ·  {nc} cores", zf(cores[top]))
             };
             p.txt(0, &line, Style::DIM);
             p.nl();
@@ -1921,7 +1968,7 @@ impl State<'_> {
             p.bar_line("SWAP", Some(100.0 * su / st), &right, rw, None, 4);
         }
         if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
-            p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", d.get("psi.io").unwrap_or(0.0)), Style::fg(Color::Yellow));
+            p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), Style::fg(Color::Yellow));
             p.nl();
         }
     }
@@ -1929,10 +1976,10 @@ impl State<'_> {
     fn gpu_panel(&self, p: &mut P, gh: usize, g: Gpu, gi: usize) {
         let d = &self.dir;
         let pre = g.prefix;
-        p.section(g.name);
+        p.section(if privacy() >= 2 { "GPU" } else { g.name });
         let rw = right_width(p.w);
         let tkey = if g.kind == GpuKind::Amd { sf!(32, "t.agpu") } else { sf!(32, "{pre}.t") };
-        let temp = d.get(&tkey).map_or_else(SBuf::new, |t| sf!(16, "{t:.0}°C"));
+        let temp = d.get(&tkey).map_or_else(SBuf::new, |t| sf!(16, "{t:.0}°C", t = zf(t)));
         let z = &self.z;
         let util = if self.zoomed() { last_z(&z.gpu[gi][..z.n]) } else { d.get(&sf!(32, "{pre}.u")) };
         p.bar_line("GPU", util, &temp, rw, None, 4);
@@ -1966,7 +2013,7 @@ impl State<'_> {
                 } else {
                     ""
                 };
-                p.txt(0, &sf!(96, "{clk:.0} MHz{why}"), if why.is_empty() { Style::DIM } else { Style::fg(Color::Yellow) });
+                p.txt(0, &sf!(96, "{clk:.0} MHz{why}", clk = zf(clk)), if why.is_empty() { Style::DIM } else { Style::fg(Color::Yellow) });
                 p.nl();
             }
     }
@@ -1985,7 +2032,7 @@ impl State<'_> {
         // extras (right aligned)
         if let Some(b) = self.dir.get("batt") {
             let ac = if self.dir.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
-            let extra = sf!(96, "batt {b:.0}%{ac}");
+            let extra = sf!(96, "batt {b:.0}%{ac}", b = zf(b));
             let el = ulen(&extra);
             if x + 2 + el <= p.w {
                 p.txt(p.w - el, &extra, Style::DIM);
@@ -2014,8 +2061,8 @@ impl State<'_> {
                 continue;
             };
             let right = match (pt.limit, pw.total) {
-                (Some(l), _) => sf!(32, "of {l:.0}W"),
-                (None, Some(_)) => sf!(32, "{:.0}% of total", 100.0 * w / reference),
+                (Some(l), _) => sf!(32, "of {l:.0}W", l = zf(l)),
+                (None, Some(_)) => sf!(32, "{:.0}% of total", zf(100.0 * w / reference)),
                 _ => SBuf::new(),
             };
             p.bar_line(pt.label, Some(100.0 * w / pt.limit.unwrap_or(reference)), &right, rw, Some(&watts_str(w)), lw);
@@ -2025,7 +2072,7 @@ impl State<'_> {
             let cur = self.info.get("currency").unwrap_or("$");
             if self.zoomed() {
                 let kwh = self.z.kwh;
-                p.txt(0, &sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price), Style::DIM);
+                p.txt(0, &sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price)), Style::DIM);
                 p.nl();
             } else if let Some(t) = pw.total {
                 let plug = self.dir.get("p.wall");
@@ -2041,7 +2088,7 @@ impl State<'_> {
                 } else {
                     " wall est."
                 };
-                let line = sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", wall / 1000.0 * price, wall * 24.0 / 1000.0 * price);
+                let line = sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall));
                 p.txt(0, &line, Style::DIM);
                 p.nl();
             }
@@ -2063,17 +2110,22 @@ impl State<'_> {
         let rw = right_width(p.w);
         let busy = |n: &&String| n.starts_with("d.") && n.ends_with(".u");
         let lw = d.names.iter().filter(busy).map(|n| (n.len() - 4).min(10)).fold(4, usize::max);
-        for name in d.names.iter().filter(busy) {
-            let dn = &name[2..name.len() - 2];
+        for (di, name) in d.names.iter().filter(busy).enumerate() {
+            let dn = masked(2, "disk", di + 1, &name[2..name.len() - 2]);
+            let dn = dn.as_ref();
             let r = d.get(&sf!(64, "d.{dn}.r")).unwrap_or(0.0);
             let w = d.get(&sf!(64, "d.{dn}.w")).unwrap_or(0.0);
             let right = sf!(48, "▼{} ▲{}", human(r * 1024.0, ""), human(w * 1024.0, ""));
             p.bar_line(cut(dn, lw), d.get(name), &right, rw.max(ulen(&right)), None, lw);
         }
+        let mut vol_i = 0;
         for name in &d.names {
             let Some(lbl) = name.strip_prefix("fs.").and_then(|x| x.strip_suffix(".size")) else { continue };
             let Some(size) = d.get(name) else { continue };
             let Some(used) = d.get(&sf!(64, "fs.{lbl}.used")) else { continue };
+            vol_i += 1;
+            let lbl = masked(2, "vol", vol_i, lbl);
+            let lbl = lbl.as_ref();
             let right = sf!(40, "{}/{}", human(used * 1048576.0, ""), human(size * 1048576.0, ""));
             p.bar_line(cut(lbl, lw), (size > 0.0).then(|| 100.0 * used / size), &right, rw.max(ulen(&right)), None, lw);
         }
@@ -2407,6 +2459,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     btheme::load(&cfg.btop_theme);
     let mut st = State::new(cfg);
     st.net_sync = btheme::opts().net_sync;
+    set_privacy(opts.privacy);
     if let Some(s) = &opts.style {
         st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
     }
@@ -2451,10 +2504,10 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         eprintln!(
             "tui: {wall_s:.1}s wall, {} ms CPU ({:.3}% of a core), max RSS {rss_kib} KiB, {} frames, {} bytes out",
             cpu_us / 1000,
-            cpu_us as f64 / 1e4 / wall_s,
+            zf(cpu_us as f64 / 1e4 / wall_s),
             app.frames,
             app.bytes_out
-        );
+        , wall_s = zf(wall_s));
     }
     Ok(())
 }
@@ -2468,7 +2521,7 @@ mod tests {
         assert_eq!(&*human(660.0, ""), "660B");
         assert_eq!(&*human(7.1 * 1024.0 * 1024.0 * 1024.0, ""), "7.1G");
         assert_eq!(&*human(512.0 * 1048576.0, "/s"), "512M/s");
-        assert_eq!(&*watts_str(4.25), "4.2W");
+        assert_eq!(&*watts_str(4.25), "4.3W"); // half up, as the Zig twin
         assert_eq!(&*watts_str(142.0), "142W");
         let s = sf!(4, "héllo");
         assert_eq!(&*s, "hél");

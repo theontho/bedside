@@ -26,6 +26,8 @@ const USAGE: &str = "vitals-rs: compact system stats daemon and TUI
 
 usage: vitals-rs [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--style btop|classic]                      TUI look (b toggles it; config: style)
+              [--privacy 1|2]                             for screenshots: 1 hides host names and
+                                                          IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                   every host at once (f toggles it)
               [--dump WxH | --dump-ansi WxH]              render one frame as text and exit
        vitals-rs --version | --help
@@ -81,7 +83,7 @@ fn main() {
     // reject unknown options rather than ignoring them (an unknown flag used
     // to fall through to the TUI, which then ran without a terminal)
     {
-        const WITH_VALUE: [&str; 16] = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--until", "--zoom", "-n"];
+        const WITH_VALUE: [&str; 17] = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n"];
         const FLAGS: [&str; 5] = ["--jobs", "--json", "--wall", "--csv", "--fleet"];
         let mut i = 0;
         while i < args.list.len() {
@@ -140,7 +142,7 @@ fn main() {
                 jobs: args.flag("--jobs"),
                 ansi: ansi.is_some(),
             });
-            let opts = tui::Opts { style: args.opt("--style").map(str::to_string), fleet: args.flag("--fleet") };
+            let opts = tui::Opts { style: args.opt("--style").map(str::to_string), fleet: args.flag("--fleet"), privacy: args.opt("--privacy").map_or(0, |v| v.parse::<u8>().unwrap_or(1).min(2)) };
             tui::main(&cfg, host, dump, opts)
         }
         "daemon" => {

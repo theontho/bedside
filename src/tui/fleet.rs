@@ -6,7 +6,7 @@
 use super::btop::{self, Reg, Rect, paint_theme, tag, tag_r};
 use super::graph::{self, ColorBy, Grad};
 use super::term::{Ink, Screen, Style};
-use super::{Dir, GpuKind, Hist, Info, btheme, gpus_of, human, power_of, sf, ulen, watts_str};
+use super::{zf, Dir, GpuKind, Hist, Info, btheme, gpus_of, human, power_of, sf, ulen, watts_str};
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, ConnError, Stream, resp};
 use crate::sys;
@@ -58,8 +58,8 @@ pub struct FHost {
 }
 
 impl FHost {
-    fn label(&self) -> &str {
-        self.info.get("host").unwrap_or(&self.name)
+    fn label(&self) -> std::borrow::Cow<'_, str> {
+        super::masked(1, "host ", self.idx + 1, self.info.get("host").unwrap_or(&self.name))
     }
 
     fn schedule(&mut self) {
@@ -417,7 +417,7 @@ fn drain(h: &mut FHost) {
             resp::INFO => {
                 h.info.set(&p);
                 if let Some(iv) = h.info.num("interval") {
-                    h.interval_s = iv.max(1.0) as u32;
+                    h.interval_s = iv.clamp(1.0, 3600.0) as u32;
                 }
             }
             _ => {}
@@ -604,7 +604,7 @@ fn host_box(s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     btop::frame(s, r, col);
     let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or("");
     let name = h.label();
-    let name = super::cut(name, r.w.saturating_sub(6));
+    let name = super::cut(&name, r.w.saturating_sub(6));
     let mut x = 2;
     x += tag(s, r, x, 0, col, &[(num, hi_st()), (name, title_st())], false);
     let (sl, warn) = state_label(h);
@@ -628,7 +628,7 @@ fn host_box(s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         } else {
             "▼"
         };
-        let bt = sf!(24, "BAT{sym} {bp:.0}%");
+        let bt = sf!(24, "BAT{sym} {bp:.0}%", bp = zf(bp));
         let bst = if bp < 20.0 && !charging { warn_st() } else { title_st() };
         let mw = 8;
         if end > x + ulen(&bt) + mw + 3 + 12 {
@@ -651,6 +651,7 @@ fn host_box(s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     // bottom border: CPU model
     if let Some(model) = h.info.get("cpu")
         && r.h > 2
+        && super::privacy() < 2
     {
         let ml = model.len().min(r.w.saturating_sub(8));
         if ml > 4 {
@@ -708,7 +709,7 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
     }
     // CPU ■■■■■■ 42% ⣀⣤⣶ 66°C
     {
-        let right = d.get("t.cpu").map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
+        let right = d.get("t.cpu").map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C", c = zf(c)));
         meter_row(s, in_.sub(0, y, in_.r.w, 1), "CPU", d.get("cpu"), &h.h_cpu, &right, t().cpu);
         y += 1;
     }
@@ -739,7 +740,7 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
 fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist, right_in: &str, grad: Grad) {
     let w = g.r.w;
     let lw = ulen(label).max(3) + 1;
-    let pt = pct.map_or(sf!(8, "n/a"), |p| sf!(8, "{p:.0}%"));
+    let pt = pct.map_or(sf!(8, "n/a"), |p| sf!(8, "{p:.0}%", p = zf(p)));
     if w < lw + 5 {
         g.text(s, 0, 0, label, Style::BOLD);
         g.text_r(s, w, 0, &pt, pct_style(pct));
@@ -808,7 +809,7 @@ fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
         }
     }
     if w >= 4 + bw + 5 {
-        g.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%"), pct_style(Some(pct)));
+        g.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%", pct = zf(pct)), pct_style(Some(pct)));
     }
     if !right.is_empty() {
         g.text_r(s, w, 0, &right, Style::PLAIN);
@@ -856,13 +857,13 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
         parts.push(sf!(48, "▼{} ▲{}", human(rx, "/s"), human(tx, "/s")));
     }
     if let Some(u) = disk {
-        parts.push(sf!(48, "disk {u:.0}%"));
+        parts.push(sf!(48, "disk {u:.0}%", u = zf(u)));
     }
     if let Some(c) = tmax {
-        parts.push(sf!(48, "max {c:.0}°C"));
+        parts.push(sf!(48, "max {c:.0}°C", c = zf(c)));
     }
     if let Some(l) = d.get("load1") {
-        parts.push(sf!(48, "load {l:.1}"));
+        parts.push(sf!(48, "load {l:.1}", l = zf(l)));
     }
     let mut x = 0;
     for (i, p) in parts.iter().enumerate() {

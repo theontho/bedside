@@ -2,7 +2,7 @@
 //! power, energy) plus jobs that ended in the last 24 h. Data comes from the
 //! daemon's 'j' request every 2 s.
 use super::term::{Color, Screen, Style};
-use super::{BLOCKS, SBuf, human, pct_color, sf, watts_str};
+use super::{BLOCKS, zf, SBuf, human, pct_color, sf, watts_str};
 use crate::json::{self, Value};
 use crate::proto::{Conn, req};
 use crate::sys;
@@ -163,7 +163,7 @@ impl View {
     /// daemon does not track agent-coord jobs (e.g. macOS, no cgroups).
     pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str) {
         let cost = |wh: f64| match price {
-            Some(p) => sf!(32, " {}{:.2}", cur, wh / 1000.0 * p),
+            Some(p) => sf!(32, " {}{:.2}", cur, zf(wh / 1000.0 * p)),
             None => SBuf::new(),
         };
         let mut y = 0;
@@ -218,7 +218,7 @@ impl View {
             // cores: used/reserved + sparkline
             let cn = r.cores_now.unwrap_or(0.0);
             let pct = (r.res_cores > 0.0).then(|| cn / r.res_cores * 100.0);
-            let mut x = s.text(0, y, &sf!(32, "CPU {:>5.2}/{:<4.1}", cn, r.res_cores), pct_color(pct), w) + 1;
+            let mut x = s.text(0, y, &sf!(32, "CPU {:>5.2}/{:<4.1}", zf(cn), zf(r.res_cores)), pct_color(pct), w) + 1;
             let sw = (w / 4).min(30).min(r.spark.len());
             let top = r.spark.iter().flatten().fold(r.res_cores.max(1.0) as f32, |m, &q| m.max(q));
             for i in 0..sw {
@@ -232,10 +232,10 @@ impl View {
             let mem = sf!(64, "mem {} pk {}/{}", human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""), human(r.mem_peak, ""), res);
             x += s.text(x, y, &mem, Style::PLAIN, w.saturating_sub(x)) + 2;
             if r.vram.is_some() || r.vram_peak > 0.0 {
-                let g = sf!(48, "GPU {:.0}% {}", r.sm.unwrap_or(0.0), human(r.vram.unwrap_or(0.0) * 1048576.0, ""));
+                let g = sf!(48, "GPU {:.0}% {}", zf(r.sm.unwrap_or(0.0)), human(r.vram.unwrap_or(0.0) * 1048576.0, ""));
                 x += s.text(x, y, &g, pct_color(r.sm), w.saturating_sub(x)) + 2;
             }
-            let pw = sf!(64, "{} {:.1}Wh{}", watts_str(r.watts.unwrap_or(0.0)), r.e_wh, cost(r.e_wh));
+            let pw = sf!(64, "{} {:.1}Wh{}", watts_str(r.watts.unwrap_or(0.0)), zf(r.e_wh), cost(r.e_wh));
             let pl = pw.chars().count();
             if w > x + pl {
                 s.text(w - pl, y, &pw, Style::fg(Color::Yellow), pl);
@@ -262,11 +262,11 @@ impl View {
                 tm.hour,
                 tm.min,
                 &*dur(r.wall),
-                r.cores_avg,
-                r.res_cores,
-                r.cores_p95,
+                zf(r.cores_avg),
+                zf(r.res_cores),
+                zf(r.cores_p95),
                 human(r.mem_peak, ""),
-                r.e_wh,
+                zf(r.e_wh),
                 cost(r.e_wh)
             );
             let over = r.res_cores > 0.0 && r.cores_p95 > r.res_cores * 1.1;
