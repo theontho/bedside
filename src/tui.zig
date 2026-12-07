@@ -54,6 +54,19 @@ pub fn ulen(s: []const u8) usize {
     return std.unicode.utf8CountCodepoints(s) catch s.len;
 }
 
+/// The first `n` codepoints of `s` (labels cut to a column width without
+/// splitting a UTF-8 sequence; invalid UTF-8 counts bytes).
+pub fn ucut(s: []const u8, n: usize) []const u8 {
+    var k: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and k < n) : (k += 1) {
+        const l = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        if (i + l > s.len) break;
+        i += l;
+    }
+    return s[0..i];
+}
+
 /// Per-series history for the btop view (cores, memory parts, disk busy):
 /// a live ring and zoom buckets for each wanted directory name. The
 /// directory only grows, so tracks are only appended (cleared on host switch).
@@ -182,6 +195,13 @@ pub const Dir = struct {
         d.map = .empty;
         try d.map.ensureTotalCapacity(a, @intCast(n));
     }
+    /// Keep only the first `n` entries (a directory frame cut short: the
+    /// names after it were never set).
+    pub fn keep(d: *Dir, n: usize) void {
+        d.names = d.names[0..n];
+        d.scales = d.scales[0..n];
+        d.vals = d.vals[0..n];
+    }
     pub fn set(d: *Dir, i: usize, name: []const u8, scale: u32) !void {
         const a = d.arena.allocator();
         d.names[i] = try a.dupe(u8, name);
@@ -262,6 +282,26 @@ const Local = struct {
 pub const Style_ = enum { classic, btop };
 pub const Mode = enum { live, h1, d1, w1, mo1 };
 pub const mode_span = [_]i64{ 0, 3600, 86400, 7 * 86400, 30 * 86400 };
+
+/// `--zoom N` as a mode; null when N names none (an unchecked @enumFromInt
+/// would panic).
+pub fn zoomMode(n: u8) ?Mode {
+    return std.enums.fromInt(Mode, n);
+}
+
+test "ucut cuts labels on codepoint boundaries" {
+    try std.testing.expectEqualStrings("ab", ucut("abc", 2));
+    try std.testing.expectEqualStrings("\u{20ac}\u{20ac}", ucut("\u{20ac}\u{20ac}\u{20ac}", 2)); // never mid-sequence
+    try std.testing.expectEqualStrings("\u{20ac}", ucut("\u{20ac}", 9));
+    try std.testing.expectEqualStrings("a", ucut("a\xe2\x82", 3)); // a sequence cut short is dropped
+}
+
+test "zoomMode rejects levels past the last mode" {
+    try std.testing.expectEqual(@as(?Mode, .mo1), zoomMode(4));
+    try std.testing.expectEqual(@as(?Mode, .live), zoomMode(0));
+    try std.testing.expectEqual(@as(?Mode, null), zoomMode(5));
+    try std.testing.expectEqual(@as(?Mode, null), zoomMode(255));
+}
 pub const mode_name = [_][]const u8{ "live", "1h", "1d", "1w", "1mo" };
 
 /// What a cached layout depends on; any change re-plans from scratch.
@@ -775,7 +815,7 @@ pub const App = struct {
     }
 
     /// Process every buffered frame from the daemon (directory, live, results).
-    fn drainFrames(app: *App) void {
+    pub fn drainFrames(app: *App) void {
         var cn = &(app.conn orelse return);
         while (cn.poll() catch null) |fr| {
             switch (fr.ty) {
@@ -805,6 +845,7 @@ pub const App = struct {
         }
         try app.dir.reset(n);
         for (0..n) |i| {
+            errdefer app.dir.keep(i);
             const name = try proto.readStr16(&r);
             const scale = try r.int(u32);
             try app.dir.set(i, name, scale);
@@ -854,6 +895,7 @@ pub const App = struct {
             if (!std.mem.startsWith(u8, line, "gpu.")) continue;
             const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
             if (n == out.len) break;
+            if (eq <= 4) continue; // "gpu.=x": no prefix
             const pre = line[4..eq];
             var g = GpuDesc{ .kind = if (pre[0] == 'g') .nvidia else if (pre[0] == 'a') .amd else .apple, .name = line[eq + 1 ..] };
             g.plen = @min(pre.len, g.prefix.len);
@@ -915,7 +957,7 @@ pub const App = struct {
         for (app.dir.names) |name| {
             if (!std.mem.startsWith(u8, name, "n.")) continue;
             const is_rx = std.mem.endsWith(u8, name, ".rx");
-            if (!is_rx and !std.mem.endsWith(u8, name, ".tx")) continue;
+            if ((!is_rx and !std.mem.endsWith(u8, name, ".tx")) or name.len < 5) continue;
             const ifname = name[2 .. name.len - 3];
             const kind = app.ifaceKind(ifname);
             if (!std.mem.eql(u8, kind, "ether") and !std.mem.eql(u8, kind, "wifi")) continue;
@@ -1035,7 +1077,7 @@ pub const App = struct {
         const n = @min(f.nb, app.z.cpu.len);
         app.z.n = n;
         app.z.start = f.start;
-        app.z.end = f.start + @as(i64, f.nb) * f.step;
+        app.z.end = f.start +| @as(i64, f.nb) *| f.step;
         app.z.tier_len = @min(f.tier.len, app.z.tier.len);
         @memcpy(app.z.tier[0..app.z.tier_len], f.tier[0..app.z.tier_len]);
         var kwh: f64 = 0;
@@ -2026,11 +2068,11 @@ pub const App = struct {
         // disks that have never shown activity in this view.
         var lw: usize = 4;
         for (d.names) |name| if (std.mem.startsWith(u8, name, "d.") and std.mem.endsWith(u8, name, ".u")) {
-            lw = @max(lw, @min(name.len - 4, 10));
+            lw = @max(lw, @min(ulen(name) -| 4, 10));
         };
         var disk_i: usize = 0;
         for (d.names) |name| {
-            if (!std.mem.startsWith(u8, name, "d.") or !std.mem.endsWith(u8, name, ".u")) continue;
+            if (!std.mem.startsWith(u8, name, "d.") or !std.mem.endsWith(u8, name, ".u") or name.len < 4) continue;
             const dn = name[2 .. name.len - 2];
             var kb: [64]u8 = undefined;
             const r = d.get(std.fmt.bufPrint(&kb, "d.{s}.r", .{dn}) catch continue) orelse 0;
@@ -2043,12 +2085,12 @@ pub const App = struct {
             disk_i += 1;
             var mb: [16]u8 = undefined;
             const shown = masked(&mb, 2, "disk", disk_i, dn);
-            barLine(p, shown[0..@min(shown.len, lw)], u, right, @max(rw, ulen(right)), null, lw);
+            barLine(p, ucut(shown, lw), u, right, @max(rw, ulen(right)), null, lw);
         }
         var vol_i: usize = 0;
         // space
         for (d.names) |name| {
-            if (!std.mem.startsWith(u8, name, "fs.") or !std.mem.endsWith(u8, name, ".size")) continue;
+            if (!std.mem.startsWith(u8, name, "fs.") or !std.mem.endsWith(u8, name, ".size") or name.len < 8) continue;
             const lbl = name[3 .. name.len - 5];
             var kb: [64]u8 = undefined;
             const size = d.get(name) orelse continue;
@@ -2060,7 +2102,7 @@ pub const App = struct {
             vol_i += 1;
             var vb: [16]u8 = undefined;
             const vl = masked(&vb, 2, "vol", vol_i, lbl);
-            barLine(p, vl[0..@min(vl.len, lw)], if (size > 0) 100 * used / size else null, right, @max(rw, ulen(right)), null, lw);
+            barLine(p, ucut(vl, lw), if (size > 0) 100 * used / size else null, right, @max(rw, ulen(right)), null, lw);
         }
         return true;
     }
@@ -2132,6 +2174,8 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
     const x = std.mem.indexOfScalar(u8, spec, 'x') orelse return error.BadSize;
     const w = try std.fmt.parseInt(usize, spec[0..x], 10);
     const h = try std.fmt.parseInt(usize, spec[x + 1 ..], 10);
+    // a row (up to 4 bytes and a 64-byte SGR per cell) must fit `line`
+    if (w > 900 or h > 1000) return error.BadSize;
     try app.scr.resize(w, h);
     if (!app.show_fleet) app.connectHost();
     var out = sys.Out{};
@@ -2149,7 +2193,7 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
                 if (app.show_jobs) app.jobs.maybeRequest(cn);
                 _ = cn.fill(200) catch {};
                 app.drainFrames();
-            }
+            } else sys.sleepMs(50); // no daemon: wait out the window, do not spin
         }
         if (app.mode != .live) {
             app.refreshZoom(app.graphWidth());
@@ -2237,7 +2281,7 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
     }
     if (fleet_start) app.toggleFleet();
     if (dump_spec) |spec| {
-        if (dump_zoom > 0) app.mode = @enumFromInt(dump_zoom);
+        if (dump_zoom > 0) app.mode = zoomMode(dump_zoom) orelse .mo1;
         if (dump_jobs) app.show_jobs = true;
         return dump(&app, spec, 1);
     }

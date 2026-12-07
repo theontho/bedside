@@ -570,7 +570,7 @@ fn drawLoading(app: *App, msg: []const u8) void {
         if (b.r.h == 0) continue;
         const in = box(s, b.r, b.col, b.num, b.t);
         if (in.r.w == 0 or in.r.h == 0) continue;
-        const m = msg[0..@min(msg.len, in.r.w)];
+        const m = tui.ucut(msg, in.r.w);
         _ = in.text((in.r.w -| ulen(m)) / 2, in.r.h / 2, m, plain);
     }
     const host = app.hostName();
@@ -841,7 +841,7 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
             if (host_w <= room) {
                 x += tag(s, r, hx, 0, col, &.{ .{ .t = host, .st = titleSt() }, .{ .t = cl, .st = gtext() } }, false);
             } else if (room >= 5) {
-                x += tag(s, r, hx, 0, col, &.{.{ .t = host[0..@min(host.len, room - 2)], .st = titleSt() }}, false);
+                x += tag(s, r, hx, 0, col, &.{.{ .t = tui.ucut(host, room - 2), .st = titleSt() }}, false);
             }
         }
         var tb: [16]u8 = undefined;
@@ -942,8 +942,7 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
         var fb: [24]u8 = undefined;
         const freq: []const u8 = if (!btheme.opts.cpu_freq) "" else if (d.get("cpu.mhz")) |m| (if (m >= 1000) fmt(&fb, "{d:.1} GHz", .{m / 1000}) else fmt(&fb, "{d:.0} MHz", .{m})) else "";
         const fw = if (freq.len > 0) ulen(freq) + 3 else 0;
-        const mlen = @min(model.len, pr.w -| (fw + 6));
-        _ = tag(s, pr, 2, 0, T().div_line, &.{.{ .t = model[0..mlen], .st = titleSt() }}, false);
+        _ = tag(s, pr, 2, 0, T().div_line, &.{.{ .t = tui.ucut(model, pr.w -| (fw + 6)), .st = titleSt() }}, false);
         if (freq.len > 0) _ = tagR(s, pr, pr.w - 1, 0, T().div_line, &.{.{ .t = freq, .st = titleSt() }}, false);
         var sb: [128]u8 = undefined;
         const sum = coreSummary(app, &sb, nc);
@@ -1043,7 +1042,7 @@ fn cpuGraph(app: *App, g: Reg, ng: usize) void {
         var ub: [32]u8 = undefined;
         const now = if (app.last_t > 0) app.last_t else sys.now();
         var ub2: [40]u8 = undefined;
-        const u = fmt(&ub2, " {s}", .{uptimeStr(&ub, now - sys.satI64(boot))});
+        const u = fmt(&ub2, " {s}", .{uptimeStr(&ub, now -| sys.satI64(boot))});
         if (h >= 3 and w > ulen(u) + 2) _ = g.text(0, h - 1, u, gtext());
     };
     if (btheme.opts.single_graph or h < 4) {
@@ -1459,7 +1458,7 @@ fn memSplit(app: *App, in: Reg, total: f64) void {
             if (y >= in.r.h) break;
             const lw: usize = if (in.r.w >= 30) 12 else 6;
             var lb: [16]u8 = undefined;
-            const lab = fmt(&lb, "{s}:", .{it.label[0..@min(it.label.len, lw - 1)]});
+            const lab = fmt(&lb, "{s}:", .{tui.ucut(it.label, lw - 1)});
             _ = in.text(0, y, lab, plain);
             in.textR(lw + 4, y, ptxt, pctStyle(pct));
             const vw = ulen(val);
@@ -1504,14 +1503,14 @@ fn diskBox(app: *App, r: Rect) void {
     // the only disk, when filesystems do not name theirs (macOS)
     var only_disk: ?[]const u8 = null;
     var ndisk: usize = 0;
-    for (d.names) |name| if (std.mem.startsWith(u8, name, "d.") and std.mem.endsWith(u8, name, ".u")) {
+    for (d.names) |name| if (std.mem.startsWith(u8, name, "d.") and std.mem.endsWith(u8, name, ".u") and name.len >= 4) {
         ndisk += 1;
         only_disk = name[2 .. name.len - 2];
     };
     if (ndisk != 1) only_disk = null;
     for (d.names) |name| {
         if (n + 2 >= ents.len) break;
-        if (!std.mem.startsWith(u8, name, "fs.") or !std.mem.endsWith(u8, name, ".size")) continue;
+        if (!std.mem.startsWith(u8, name, "fs.") or !std.mem.endsWith(u8, name, ".size") or name.len < 8) continue;
         const label = name[3 .. name.len - 5];
         var e = DiskEnt{ .label = label, .kind = .fs };
         var kb: [96]u8 = undefined;
@@ -1542,7 +1541,7 @@ fn diskBox(app: *App, r: Rect) void {
     // disks under no listed filesystem get an I/O entry (as classic shows)
     if (only_disk == null) for (d.names) |name| {
         if (n == ents.len) break;
-        if (!std.mem.startsWith(u8, name, "d.") or !std.mem.endsWith(u8, name, ".u")) continue;
+        if (!std.mem.startsWith(u8, name, "d.") or !std.mem.endsWith(u8, name, ".u") or name.len < 4) continue;
         const dev = name[2 .. name.len - 2];
         var claimed = false;
         for (ents[0..n]) |e| {
@@ -1597,7 +1596,7 @@ fn diskEntry(app: *App, g: Reg, e: *const DiskEnt, mode: usize) void {
     var pb: [8]u8 = undefined;
     if (mode == 1) {
         // name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
-        _ = g.text(0, 0, e.label[0..@min(e.label.len, lw)], titleSt());
+        _ = g.text(0, 0, tui.ucut(e.label, lw), titleSt());
         if (e.kind == .bare) return ioLine(g, lw + 1, e, true);
         var tb: [40]u8 = undefined;
         const tail = fmt(&tb, "{s}/{s}", .{ mib(&ub, e.used), mib(&sb, e.size) });
@@ -1609,7 +1608,7 @@ fn diskEntry(app: *App, g: Reg, e: *const DiskEnt, mode: usize) void {
         return;
     }
     // header: "name ───── ▼1.2M ▲300K ── 1.81T"
-    _ = g.text(0, 0, e.label[0..@min(e.label.len, lw)], titleSt());
+    _ = g.text(0, 0, tui.ucut(e.label, lw), titleSt());
     const size_s: []const u8 = if (e.kind == .bare) "" else mib(&sb, e.size);
     var x: usize = @min(e.label.len, lw);
     const end = w -| (ulen(size_s) + 1);
@@ -1676,7 +1675,7 @@ fn netBox(app: *App, r: Rect) void {
     var rx_tot: ?f64 = null;
     var tx_tot: ?f64 = null;
     for (d.names) |name| {
-        if (!std.mem.startsWith(u8, name, "n.") or !std.mem.endsWith(u8, name, ".rxtot")) continue;
+        if (!std.mem.startsWith(u8, name, "n.") or !std.mem.endsWith(u8, name, ".rxtot") or name.len < 8) continue;
         const ifn = name[2 .. name.len - 6];
         const kind = app.ifaceKind(ifn);
         if (!std.mem.eql(u8, kind, "ether") and !std.mem.eql(u8, kind, "wifi")) continue;
@@ -1692,7 +1691,7 @@ fn netBox(app: *App, r: Rect) void {
     }
     if (best.len == 0) {
         // no totals yet (older daemon): first physical interface with a rate
-        for (d.names) |name| if (std.mem.startsWith(u8, name, "n.") and std.mem.endsWith(u8, name, ".rx")) {
+        for (d.names) |name| if (std.mem.startsWith(u8, name, "n.") and std.mem.endsWith(u8, name, ".rx") and name.len >= 5) {
             const ifn = name[2 .. name.len - 3];
             const kind = app.ifaceKind(ifn);
             if (std.mem.eql(u8, kind, "ether") or std.mem.eql(u8, kind, "wifi")) {
@@ -1870,7 +1869,7 @@ test "zoom source resamples the whole window" {
     try testing.expectEqual(@as(?f32, 8), src.at(16, 15));
 }
 
-fn fakeApp(gpa: std.mem.Allocator, cfg: *@import("config.zig").Config, mac: bool) !*App {
+pub fn fakeApp(gpa: std.mem.Allocator, cfg: *@import("config.zig").Config, mac: bool) !*App {
     const app = try gpa.create(App);
     app.* = App{
         .gpa = gpa,
@@ -1911,7 +1910,7 @@ fn fakeApp(gpa: std.mem.Allocator, cfg: *@import("config.zig").Config, mac: bool
     return app;
 }
 
-fn freeApp(app: *App) void {
+pub fn freeApp(app: *App) void {
     const gpa = app.gpa;
     app.scr.deinit();
     app.dir.deinit();

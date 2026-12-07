@@ -320,6 +320,8 @@ pub const Fleet = struct {
                     h.info.set(fr.payload);
                     if (h.info.num("interval")) |iv| h.interval_s = @intCast(@max(1, sys.clampUsize(iv, 3600)));
                     f.markDup(h);
+                    // a duplicate's connection is closed: `cn` is gone
+                    if (h.conn == null) return;
                 },
                 else => {},
             }
@@ -412,6 +414,7 @@ pub const Fleet = struct {
         const n = try r.int(u16);
         try h.dir.reset(n);
         for (0..n) |i| {
+            errdefer h.dir.keep(i);
             const name = try proto.readStr16(&r);
             const scale = try r.int(u32);
             try h.dir.set(i, name, scale);
@@ -676,9 +679,8 @@ fn hostBox(s: *Screen, r: Rect, h: *Host, i: usize) void {
     frame(s, r, col);
     const num: []const u8 = if (h.idx < superscript.len) superscript[h.idx] else "";
     const name = h.label();
-    const nl = @min(name.len, r.w -| 6);
     var x: usize = 2;
-    x += tag(s, r, x, 0, col, &.{ .{ .t = num, .st = hiSt() }, .{ .t = name[0..nl], .st = titleSt() } });
+    x += tag(s, r, x, 0, col, &.{ .{ .t = num, .st = hiSt() }, .{ .t = tui.ucut(name, r.w -| 6), .st = titleSt() } });
     var sb: [64]u8 = undefined;
     const sl = stateLabel(h, &sb);
     var pw: ?f64 = null;
@@ -713,14 +715,14 @@ fn hostBox(s: *Screen, r: Rect, h: *Host, i: usize) void {
     if (sl.t.len > 0 and end > x + ulen(sl.t) + 3) _ = tagR(s, r, end, 0, col, &.{.{ .t = sl.t, .st = if (sl.warn) warnSt() else gtext() }});
     // bottom border: CPU model
     if (h.info.get("cpu")) |model| if (r.h > 2 and tui.privacy < 2) {
-        const ml = @min(model.len, r.w -| 8);
-        if (ml > 4) _ = tag(s, r, 2, r.h - 1, col, &.{.{ .t = model[0..ml], .st = gtext() }});
+        const mc = tui.ucut(model, r.w -| 8);
+        if (ulen(mc) > 4) _ = tag(s, r, 2, r.h - 1, col, &.{.{ .t = mc, .st = gtext() }});
     };
     const in = (Reg{ .s = s, .r = r }).sub(1, 1, r.w - 2, r.h - 2);
     if (in.r.w == 0 or in.r.h == 0) return;
     if (!h.have) {
         const msg = if (sl.t.len > 0) sl.t else "waiting…";
-        const m = msg[0..@min(msg.len, in.r.w)];
+        const m = tui.ucut(msg, in.r.w);
         _ = in.text((in.r.w -| ulen(m)) / 2, in.r.h / 2, m, if (sl.warn) warnSt() else gtext());
         return;
     }
@@ -875,7 +877,7 @@ fn infoRow(g: Reg, h: *Host) void {
     for (d.names) |name| {
         if (std.mem.startsWith(u8, name, "n.")) {
             const is_rx = std.mem.endsWith(u8, name, ".rx");
-            if (!is_rx and !std.mem.endsWith(u8, name, ".tx")) continue;
+            if ((!is_rx and !std.mem.endsWith(u8, name, ".tx")) or name.len < 5) continue;
             var kb: [64]u8 = undefined;
             const kind = h.info.get(fmt(&kb, "if.{s}", .{name[2 .. name.len - 3]})) orelse "";
             if (!std.mem.eql(u8, kind, "ether") and !std.mem.eql(u8, kind, "wifi")) continue;
@@ -971,6 +973,86 @@ test "fleet layout writes stay inside the screen at every size" {
         draw(f, &s, "");
         if (s.clipped != 0) std.debug.print("fleet clipped at {d}x{d}: {d}\n", .{ sz[0], sz[1], s.clipped });
         try testing.expectEqual(@as(usize, 0), s.clipped);
+    }
+}
+
+fn feedHost(f: *Fleet, h: *Host, frames: []const struct { ty: u8, p: []const u8 }) !void {
+    if (h.conn == null) h.conn = .{ .fd = -1, .gpa = f.gpa };
+    var cn = &h.conn.?;
+    for (frames) |fr| {
+        var hdr: [5]u8 = undefined;
+        std.mem.writeInt(u32, hdr[0..4], @intCast(fr.p.len + 1), .little);
+        hdr[4] = fr.ty;
+        try cn.in.appendSlice(f.gpa, &hdr);
+        try cn.in.appendSlice(f.gpa, fr.p);
+    }
+    f.drain(h);
+    if (h.conn) |*c2| {
+        c2.in.clearRetainingCapacity();
+        c2.start = 0;
+    }
+}
+
+fn dropConns(f: *Fleet) void {
+    for (f.hosts) |*h| if (h.conn) |*cn| {
+        cn.in.deinit(f.gpa); // fd -1: nothing to close
+        h.conn = null;
+    };
+}
+
+test "fleet: a host found to be a duplicate mid-drain stops reading its closed connection" {
+    const gpa = testing.allocator;
+    const hosts = [_]config.Host{ .{ .name = "local", .addr = "/x" }, .{ .name = "mac", .addr = "/y" } };
+    const f = try Fleet.init(gpa, &hosts);
+    defer f.deinit();
+    defer dropConns(f);
+    f.hosts[0].info.set("host=MacBookPro\n");
+    var live: [10]u8 = undefined;
+    std.mem.writeInt(i64, live[0..8], 1, .little);
+    std.mem.writeInt(u16, live[8..10], 0, .little);
+    // the info frame closes the connection; the live frame behind it was
+    // read from freed memory
+    f.hosts[1].conn = .{ .fd = -100, .gpa = gpa }; // deinit closes it: an fd that is never open
+    try feedHost(f, &f.hosts[1], &.{ .{ .ty = 'I', .p = "host=MacBookPro\n" }, .{ .ty = 'L', .p = &live }, .{ .ty = 'L', .p = &live } });
+    try testing.expect(f.hosts[1].dup and f.hosts[1].conn == null and !f.hosts[1].have);
+}
+
+test "fleet survives hostile and truncated frames" {
+    const gpa = testing.allocator;
+    const hosts = [_]config.Host{ .{ .name = "local", .addr = "/x" }, .{ .name = "h\xc3\xa9h\xc3\xa9h\xc3\xa9h\xc3\xa9h\xc3\xa9h\xc3\xa9h\xc3\xa9h\xc3\xa9h\xc3\xa9h\xc3\xa9", .addr = "/y" } };
+    const f = try Fleet.init(gpa, &hosts);
+    defer f.deinit();
+    defer dropConns(f);
+    const h = &f.hosts[0];
+    var d = codec.Buf.init(gpa);
+    defer d.deinit();
+    const names = [_][]const u8{ "cpu", "n.rx", "n.tx", "d.u", "g0.u", "g0.pw", "t.cpu", "mem.total", "mem.used", "load1" };
+    try d.int(u32, 1);
+    try d.int(u16, names.len);
+    for (names) |n| {
+        try proto.str16(&d, n);
+        try d.int(u32, 1);
+    }
+    var l = codec.Buf.init(gpa);
+    defer l.deinit();
+    try l.int(i64, std.math.maxInt(i64));
+    try l.int(u16, names.len);
+    for (0..names.len) |i| try l.int(i32, if (i % 2 == 0) std.math.maxInt(i32) else std.math.minInt(i32) + 1);
+    const info = "host=\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\nint=1\ninterval=1e300\ngpu.=x\ngpu.g0=G\nif.=ether\ncpu=\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac\n";
+    try feedHost(f, h, &.{ .{ .ty = 'I', .p = info }, .{ .ty = 'D', .p = d.items() }, .{ .ty = 'L', .p = l.items() } });
+    var s = Screen{ .gpa = gpa };
+    defer s.deinit();
+    for ([_][2]usize{ .{ 120, 40 }, .{ 50, 20 }, .{ 23, 9 } }) |sz| {
+        try s.resize(sz[0], sz[1]);
+        s.clear();
+        draw(f, &s, "");
+    }
+    // a cut directory keeps only whole entries
+    for (1..d.len()) |cut| {
+        try feedHost(f, h, &.{ .{ .ty = 'D', .p = d.items()[0..cut] }, .{ .ty = 'L', .p = l.items() } });
+        for (h.dir.names) |n| _ = n.len;
+        s.clear();
+        draw(f, &s, "");
     }
 }
 

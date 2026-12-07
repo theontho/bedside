@@ -153,11 +153,21 @@ pub const Screen = struct {
     /// Write text at (x, y), clipped at `maxw` cells; returns cells used.
     pub fn text(s: *Screen, x: usize, y: usize, str: []const u8, st: Style, maxw: usize) usize {
         var n: usize = 0;
-        var it = std.unicode.Utf8View.initUnchecked(str).iterator();
-        while (it.nextCodepoint()) |cp| {
+        var i: usize = 0;
+        // text from other hosts may be invalid UTF-8: each bad byte is U+FFFD
+        while (i < str.len) {
             if (n >= maxw) break;
+            var cp: u21 = 0xFFFD;
+            var l: usize = 1;
+            if (std.unicode.utf8ByteSequenceLength(str[i])) |sl| {
+                if (i + sl <= str.len) if (std.unicode.utf8Decode(str[i..][0..sl])) |d| {
+                    cp = d;
+                    l = sl;
+                } else |_| {};
+            } else |_| {}
             s.put(x + n, y, cp, st);
             n += 1;
+            i += l;
         }
         return n;
     }
@@ -334,4 +344,17 @@ test "256-colour mapping and colour SGR" {
     color_mode = .truecolor;
     Screen.sgr(&buf, &n, .{ .fg = Ink.rgb(255, 255, 255), .bg = Ink.rgb(255, 255, 255), .bold = true, .dim = true });
     try std.testing.expect(n <= Screen.max_sgr);
+}
+
+test "text from other hosts: invalid UTF-8 shows U+FFFD, never panics" {
+    var s = Screen{ .gpa = std.testing.allocator };
+    defer s.deinit();
+    try s.resize(8, 1);
+    s.clear();
+    // a sequence cut short at the end, a stray continuation byte, a valid é
+    try std.testing.expectEqual(@as(usize, 3), s.text(0, 0, "a\xe2\x82", .{}, 8));
+    try std.testing.expectEqual(@as(usize, 2), s.text(3, 0, "\x80\xc3\xa9", .{}, 8));
+    try std.testing.expectEqual(@as(u21, 'a'), s.back[0].ch);
+    for (1..4) |i| try std.testing.expectEqual(@as(u21, 0xFFFD), s.back[i].ch);
+    try std.testing.expectEqual(@as(u21, 0xE9), s.back[4].ch);
 }

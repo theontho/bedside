@@ -241,9 +241,13 @@ pub const Db = struct {
             const ty = pr.byte() catch unreachable;
             switch (ty) {
                 'H' => {
-                    db.open_start = pr.int(i64) catch return .{ .ok = false, .torn = true, .samples = 0 };
+                    const st = pr.int(i64) catch return .{ .ok = false, .torn = true, .samples = 0 };
                     const iv = pr.int(u32) catch return .{ .ok = false, .torn = true, .samples = 0 };
                     if (iv != db.interval) return .{ .ok = false, .torn = false, .samples = 0 };
+                    // a CRC-valid header with an absurd start would overflow
+                    // slot times (start + slot * interval) and the seal check
+                    if (!sys.saneTime(st)) return .{ .ok = false, .torn = false, .samples = 0 };
+                    db.open_start = st;
                     have_header = true;
                 },
                 'D' => {
@@ -251,7 +255,7 @@ pub const Db = struct {
                     const scale = pr.varint() catch break;
                     const name = pr.str() catch break;
                     if (id != map.items.len) break;
-                    try map.append(db.gpa, try db.reg.add(name, @intCast(@min(scale, 1 << 30))));
+                    try map.append(db.gpa, try db.reg.add(name, @intCast(std.math.clamp(scale, 1, 1 << 30))));
                     try prev.append(db.gpa, 0);
                 },
                 'S' => {
@@ -545,4 +549,59 @@ test "WAL replay survives CRC-valid records with overflowing deltas" {
     }
     try sys.writeAtomic(root, "wal", wal.items());
     try db.recover(now);
+}
+
+test "WAL replay ignores a CRC-valid header with an absurd start" {
+    // regression: start + slot * interval overflowed i64 (daemon crash loop)
+    const gpa = testing.allocator;
+    var pbuf: [512]u8 = undefined;
+    const root = try store.tmpDir(&pbuf, "walstart");
+    defer store.rmTree(root);
+    const now: i64 = 1_796_594_400 + 5;
+    for ([_]i64{ std.math.maxInt(i64) - 100, std.math.minInt(i64) + 7, 1_796_594_400 }) |start| {
+        var reg = series.Registry.init(gpa);
+        defer reg.deinit();
+        var db = try Db.init(gpa, root, .{}, &reg);
+        defer db.deinit();
+        db.log = quietLog;
+        var wal = Buf.init(gpa);
+        defer wal.deinit();
+        var p = Buf.init(gpa);
+        defer p.deinit();
+        const rec = struct {
+            fn add(w: *Buf, payload: []const u8) !void {
+                try w.int(u32, @intCast(payload.len));
+                try w.int(u32, std.hash.Crc32.hash(payload));
+                try w.bytes(payload);
+            }
+        }.add;
+        try p.byte('H');
+        try p.int(i64, start);
+        try p.int(u32, db.interval);
+        try rec(&wal, p.items());
+        p.clear();
+        try p.byte('D');
+        try p.varint(0);
+        try p.varint(0); // scale 0 is invalid too
+        try p.str("x");
+        try rec(&wal, p.items());
+        p.clear();
+        try p.byte('S');
+        try p.varint(3599);
+        try p.varint(1);
+        try p.varint(5);
+        try rec(&wal, p.items());
+        try sys.writeAtomic(root, "wal", wal.items());
+        try db.recover(now);
+        try testing.expectEqual(db.tiers.raw.chunkStart(now), db.open_start);
+        if (reg.find("x")) |id| {
+            try testing.expect(sys.saneTime(start)); // replayed only from a sane header
+            try testing.expectEqual(@as(u32, 1), reg.get(id).scale);
+            try testing.expectEqual(@as(i64, 2), db.valueAt(id, start + 3599)); // unzigzag(5 - 1)
+            try db.append(now + 1, &.{7});
+        } else {
+            try testing.expect(!sys.saneTime(start));
+            try db.append(now + 1, &.{});
+        }
+    }
 }

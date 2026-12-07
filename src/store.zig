@@ -300,9 +300,9 @@ pub fn mergeBuckets(gpa: Allocator, scratch: *codec.Scratch, root: []const u8, t
     var lo: i64 = std.math.maxInt(i64);
     var hi: i64 = std.math.minInt(i64);
     for (in) |bs| {
-        if (bs.n.len == 0) continue;
+        if (bs.n.len == 0 or !sys.saneTime(bs.start)) continue;
         lo = @min(lo, tier.chunkStart(bs.start));
-        hi = @max(hi, tier.chunkStart(bs.start + @as(i64, @intCast(bs.n.len - 1)) * bs.interval));
+        hi = @max(hi, tier.chunkStart(bs.start +| @as(i64, @intCast(bs.n.len - 1)) *| bs.interval));
     }
     if (lo > hi) return;
     const slots = tier.slots();
@@ -369,6 +369,7 @@ fn combine(cols: *[4][]i64, sums: []f64, hit: []bool, cstart: i64, interval: u32
     @memset(sums, 0);
     @memset(hit, false);
     var touched = false;
+    if (!sys.saneTime(bs.start)) return false;
     for (bs.n, 0..) |n, i| {
         if (n <= 0) continue;
         const t = bs.start + @as(i64, @intCast(i)) * bs.interval;
@@ -380,22 +381,24 @@ fn combine(cols: *[4][]i64, sums: []f64, hit: []bool, cstart: i64, interval: u32
             cols[col_min][b] = std.math.maxInt(i64);
             cols[col_max][b] = std.math.minInt(i64);
         }
-        cols[col_n][b] += n;
+        cols[col_n][b] +|= n;
         cols[col_min][b] = @min(cols[col_min][b], rescale(bs.min[i], bs.scale, to_scale));
         cols[col_max][b] = @max(cols[col_max][b], rescale(bs.max[i], bs.scale, to_scale));
         sums[b] += @as(f64, @floatFromInt(rescale(bs.avg[i], bs.scale, to_scale))) * @as(f64, @floatFromInt(n));
         touched = true;
     }
     for (0..slots) |b| {
-        if (hit[b]) cols[col_avg][b] = @intFromFloat(@round(sums[b] / @as(f64, @floatFromInt(cols[col_n][b]))));
+        if (hit[b]) cols[col_avg][b] = sys.satI64(@round(sums[b] / @as(f64, @floatFromInt(cols[col_n][b]))));
     }
     return touched;
 }
 
-fn rescale(v: i64, from: u32, to: u32) i64 {
+/// Convert a scaled value between scales. Scales come from disk, so a
+/// corrupt one (0, or a huge ratio) saturates instead of panicking.
+pub fn rescale(v: i64, from: u32, to: u32) i64 {
     if (from == to) return v;
     const f = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(to)) / @as(f64, @floatFromInt(from));
-    return @intFromFloat(@round(f));
+    return sys.satI64(@round(f));
 }
 
 /// Overwrite the buckets covered by the raw window with n/min/avg/max of raw values.
@@ -451,7 +454,7 @@ pub fn applyRetention(gpa: Allocator, root: []const u8, tier: Tier, now: i64) !u
     defer gpa.free(starts);
     var removed: usize = 0;
     for (starts) |s| {
-        if (s + tier.chunk_secs <= now - tier.retention) {
+        if (s +| tier.chunk_secs <= now - tier.retention) {
             var pbuf: [1024]u8 = undefined;
             const p = try sys.fmtz(&pbuf, "{s}/{d}.vch", .{ dir, s });
             sys.unlink(p);
@@ -476,7 +479,7 @@ pub const Agg = struct {
         a.sum += @floatFromInt(v);
     }
     pub fn addRollup(a: *Agg, n: i64, lo: i64, mean: i64, hi: i64) void {
-        a.n += n;
+        a.n +|= n; // n comes from disk
         a.min = @min(a.min, lo);
         a.max = @max(a.max, hi);
         a.sum += @as(f64, @floatFromInt(mean)) * @as(f64, @floatFromInt(n));
@@ -521,9 +524,9 @@ pub const Result = struct {
         for (vals, 0..) |v_any, i| {
             const v: i64 = v_any;
             if (v == MISSING or v == std.math.minInt(i32)) continue;
-            const t = start + @as(i64, @intCast(i)) * interval;
+            const t = start +| @as(i64, @intCast(i)) *| interval;
             if (t < r.start) continue;
-            const b = @divFloor(t - r.start, @as(i64, r.step));
+            const b = @divFloor(std.math.sub(i64, t, r.start) catch continue, @as(i64, r.step));
             if (b >= r.nb) continue;
             s.aggs[@intCast(b)].addRaw(rescale(v, scale, s.scale));
         }
@@ -532,8 +535,9 @@ pub const Result = struct {
 
 pub fn newResult(gpa: Allocator, names: []const []const u8, start: i64, end: i64, step_in: u32, tier: []const u8) !Result {
     const step: u32 = @max(step_in, 1);
-    const span = @max(end - start, 0);
-    const nb: usize = @intCast(@divFloor(span + step - 1, step));
+    // saturating: start and end may come from a client or the command line
+    const span = @max(end -| start, 0);
+    const nb: usize = @intCast(@divFloor(span, step) + @intFromBool(@mod(span, step) != 0));
     const series = try gpa.alloc(SeriesResult, names.len);
     for (names, series) |n, *s| {
         s.* = .{ .name = try gpa.dupe(u8, n), .scale = 0, .aggs = try gpa.alloc(Agg, nb) };
@@ -562,16 +566,19 @@ pub fn queryFiles(gpa: Allocator, root: []const u8, tier: Tier, res: *Result) !v
     const dir = tierDir(&dbuf, root, tier.name);
     const starts = try listChunks(gpa, dir);
     defer gpa.free(starts);
-    const end = res.start + @as(i64, @intCast(res.nb)) * res.step;
+    const end = res.start +| @as(i64, @intCast(res.nb)) *| res.step;
     var cols_buf: std.ArrayList(i64) = .empty;
     defer cols_buf.deinit(gpa);
     var u: std.ArrayList(u64) = .empty;
     defer u.deinit(gpa);
     for (starts) |s| {
-        if (s >= end or s + tier.chunk_secs <= res.start) continue;
+        if (s >= end or s +| tier.chunk_secs <= res.start) continue;
         const data = readChunk(gpa, dir, s) catch continue;
         defer gpa.free(data);
         var cr = ChunkReader.open(data) catch continue;
+        // A CRC-valid header with an absurd start (far from the file name)
+        // would overflow the slot times below; it cannot hold real data.
+        if (!sys.saneTime(cr.start)) continue;
         while (cr.next() catch null) |e| {
             const si = blk: {
                 for (res.series, 0..) |rs, i| if (std.mem.eql(u8, rs.name, e.name)) break :blk i;
@@ -587,7 +594,9 @@ pub fn queryFiles(gpa: Allocator, root: []const u8, tier: Tier, res: *Result) !v
             for (0..slots) |i| {
                 const t = cr.start + @as(i64, @intCast(i)) * cr.interval;
                 if (t < res.start or t >= end) continue;
-                const b: usize = @intCast(@divFloor(t - res.start, @as(i64, res.step)));
+                const off = std.math.sub(i64, t, res.start) catch continue;
+                const b: usize = @intCast(@divFloor(off, @as(i64, res.step)));
+                if (b >= res.nb) continue;
                 if (cr.kind == .raw) {
                     const v = outs[0][i];
                     if (v == MISSING) continue;
@@ -762,4 +771,67 @@ test "mergeBuckets folds 1m buckets into the 15m tier" {
     // avg of 10..24 without 15 -> (sum(10..24) - 15) / 14
     const want: f64 = @as(f64, @floatFromInt(@as(i64, 255 - 15))) / 14.0;
     try std.testing.expectApproxEqAbs(want, s.aggs[0].sum / @as(f64, @floatFromInt(s.aggs[0].n)), 0.5);
+}
+
+test "queries survive CRC-valid chunks with scale 0 or an absurd start" {
+    // regressions: rescale from scale 0 panicked ("integer part of floating
+    // point value out of bounds"), and a header start near maxInt(i64)
+    // overflowed `cr.start + i * interval`; both reach export and daemon queries
+    const gpa = testing.allocator;
+    var pbuf: [512]u8 = undefined;
+    const root = try tmpDir(&pbuf, "badchunks");
+    defer rmTree(root);
+    var s = codec.Scratch.init(gpa);
+    defer s.deinit();
+    const tiers = Tiers{};
+    const hour: i64 = 1_796_594_400;
+    var dbuf: [1024]u8 = undefined;
+    const dir = tierDir(&dbuf, root, "raw");
+    try sys.mkdirp(dir);
+    var vals: [3600]i64 = undefined;
+    @memset(&vals, 50);
+    const chunks = [_]struct { name_start: i64, hdr_start: i64, scale: u32 }{
+        .{ .name_start = hour, .hdr_start = hour, .scale = 10 },
+        .{ .name_start = hour + 3600, .hdr_start = hour + 3600, .scale = 0 },
+        .{ .name_start = hour + 7200, .hdr_start = hour + 7200, .scale = 10 },
+        .{ .name_start = hour + 10800, .hdr_start = std.math.maxInt(i64) - 100, .scale = 10 },
+        .{ .name_start = hour + 14400, .hdr_start = std.math.minInt(i64) + 100, .scale = 10 },
+    };
+    for (chunks) |ch| {
+        var w = try ChunkWriter.init(gpa, &s, .raw, ch.hdr_start, 1, 3600);
+        defer w.deinit();
+        try w.addSeries("x", ch.scale, &.{&vals});
+        var nbuf: [64]u8 = undefined;
+        try sys.writeAtomic(dir, chunkName(&nbuf, ch.name_start), try w.finish());
+    }
+    // a stray file name near maxInt(i64) must not overflow `s + chunk_secs`
+    {
+        var nbuf: [64]u8 = undefined;
+        try sys.writeAtomic(dir, chunkName(&nbuf, std.math.maxInt(i64) - 5), "junk");
+    }
+    for ([_]u32{ 1, 2, 3600 }) |step| {
+        var res = try newResult(gpa, &.{"x"}, hour, hour + 5 * 3600, step, "raw");
+        defer res.deinit();
+        try queryFiles(gpa, root, tiers.raw, &res);
+        const x = res.find("x").?;
+        try testing.expectEqual(@as(u32, 10), x.scale);
+        try testing.expectEqual(@as(i64, 50), x.aggs[0].min);
+        // the scale-0 hour saturates instead of panicking
+        try testing.expect(x.aggs[@intCast(@divFloor(3600 + 5, step))].n > 0);
+    }
+    try testing.expectEqual(@as(usize, 0), try applyRetention(gpa, root, tiers.raw, hour));
+    // rescale saturates, and maps NaN (0 * inf) to 0
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), rescale(5, 0, 10));
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), rescale(-5, 0, 10));
+    try testing.expectEqual(@as(i64, 0), rescale(0, 0, 10));
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), rescale(std.math.maxInt(i64), 1, 1000));
+}
+
+test "newResult saturates extreme ranges" {
+    var res = try newResult(testing.allocator, &.{"x"}, std.math.maxInt(i64) - 10, std.math.minInt(i64), 1, "raw");
+    defer res.deinit();
+    try testing.expectEqual(@as(usize, 0), res.nb);
+    var r2 = try newResult(testing.allocator, &.{"x"}, std.math.maxInt(i64) - 10, std.math.maxInt(i64), std.math.maxInt(u32), "raw");
+    defer r2.deinit();
+    try testing.expectEqual(@as(usize, 1), r2.nb);
 }
