@@ -320,6 +320,7 @@ and `~/.local/state/vitals`.
 | `nim/` | Nim | `vitals-nim` | `cd nim && ./build.sh` |
 | `objc/` | Objective-C | `vitals-objc` | see objc/README.md (GNUstep on Linux) |
 | `swift/` | Swift | `vitals-swift` | `cd swift && swift build -c release` |
+| `ts/` | TypeScript (Bun) | `vitals-ts` | see ts/README.md |
 | `python/` | Python (port; stdlib only) | `vitals-py` | none (`cd python && ./install.sh`) |
 | `python/original/` | Python (the original, no daemon) | `vitals` | none |
 
