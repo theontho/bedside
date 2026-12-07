@@ -200,6 +200,7 @@ test {
     _ = @import("config.zig");
     _ = @import("proto.zig");
     _ = @import("term.zig");
+    _ = @import("graph.zig");
     _ = @import("jobs.zig");
     _ = @import("energy.zig");
     _ = @import("plug.zig");
