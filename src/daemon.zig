@@ -44,14 +44,33 @@ const Client = struct {
     fd: c.fd_t,
     in: std.ArrayList(u8) = .empty,
     out: codec.Buf,
+    /// bytes of `out` already written to the socket
+    out_pos: usize = 0,
     subscribed: bool = false,
     dir_gen: u32 = std.math.maxInt(u32),
     tcp: bool,
     dead: bool = false,
+    /// last accept, complete request or successful write (monotonic ns)
+    active_ns: u64 = 0,
+
+    fn pending(cl: *const Client) usize {
+        return cl.out.len() - cl.out_pos;
+    }
 };
 
-const max_clients = 64;
-const max_out = 8 << 20;
+pub const max_clients = 64;
+/// Requests are not answered while more than this much output is unread;
+/// one answer (at most `proto.max_frame`) may go beyond it.
+pub const max_out = 8 << 20;
+/// A client whose unread output passes this is dropped (cannot happen to a
+/// client that sends requests: see `max_out`; a stalled subscriber is
+/// dropped at `max_out`).
+pub const max_out_hard = max_out + proto.max_frame + (1 << 20);
+/// Largest request frame (type + payload), as in docs/PROTOCOL.md.
+pub const max_req = 1 << 20;
+/// A client that has not subscribed and has neither sent a request nor
+/// taken output for this long is closed.
+pub const idle_ns: u64 = 30 * std.time.ns_per_s;
 
 pub const Server = struct {
     gpa: Allocator,
@@ -137,39 +156,128 @@ pub const Server = struct {
         while (true) {
             const fd = c.accept(lfd, null, null);
             if (fd < 0) return;
-            if (s.clients.items.len >= max_clients) {
-                sys.close(fd);
-                continue;
-            }
-            _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-            setNonblock(fd);
-            const cl = s.gpa.create(Client) catch {
-                sys.close(fd);
-                return;
-            };
-            cl.* = .{ .fd = fd, .out = codec.Buf.init(s.gpa), .tcp = tcp };
-            s.clients.append(s.gpa, cl) catch {
-                s.freeClient(cl);
-                return;
-            };
+            s.addClient(fd, tcp, sys.monoNs()) catch {};
+        }
+    }
+
+    /// Serve a new connection. When all slots are taken, the client that
+    /// has been idle longest (not subscribed) makes room; if every client
+    /// is subscribed, the new one is closed.
+    fn addClient(s: *Server, fd: c.fd_t, tcp: bool, now: u64) !void {
+        errdefer sys.close(fd);
+        s.reap();
+        if (s.clients.items.len >= max_clients) {
+            const victim = s.oldestIdle() orelse return error.Full;
+            const cl = s.clients.swapRemove(victim);
+            s.freeClient(cl);
+        }
+        _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        setNonblock(fd);
+        const cl = try s.gpa.create(Client);
+        cl.* = .{ .fd = fd, .out = codec.Buf.init(s.gpa), .tcp = tcp, .active_ns = now };
+        s.clients.append(s.gpa, cl) catch |e| {
+            cl.out.deinit();
+            s.gpa.destroy(cl);
+            return e;
+        };
+    }
+
+    fn oldestIdle(s: *Server) ?usize {
+        var best: ?usize = null;
+        for (s.clients.items, 0..) |cl, i| {
+            if (cl.subscribed) continue;
+            if (best == null or cl.active_ns < s.clients.items[best.?].active_ns) best = i;
+        }
+        return best;
+    }
+
+    /// Close clients that have not subscribed and have been idle for
+    /// `idle_ns` (no request, no output taken): idle or half-open
+    /// connections must not hold the 64 slots.
+    fn sweepIdle(s: *Server, now: u64) void {
+        for (s.clients.items) |cl| {
+            if (!cl.subscribed and now -| cl.active_ns >= idle_ns) cl.dead = true;
         }
     }
 
     fn flushClient(cl: *Client) void {
-        while (cl.out.len() > 0) {
-            const n = c.write(cl.fd, cl.out.items().ptr, cl.out.len());
+        while (cl.pending() > 0) {
+            const n = c.write(cl.fd, cl.out.items().ptr + cl.out_pos, cl.pending());
             if (n < 0) {
                 const e = sys.errnoValue();
                 if (e == .AGAIN or e == .INTR) break;
                 cl.dead = true;
                 return;
             }
-            const k: usize = @intCast(n);
-            const rest = cl.out.len() - k;
-            std.mem.copyForwards(u8, cl.out.items()[0..rest], cl.out.items()[k..]);
-            cl.out.list.items.len = rest;
+            if (n > 0) cl.active_ns = sys.monoNs();
+            cl.out_pos += @intCast(n);
         }
-        if (cl.out.len() > max_out) cl.dead = true;
+        if (cl.out_pos == cl.out.len()) {
+            cl.out.clear();
+            cl.out_pos = 0;
+        } else if (cl.out_pos >= 1 << 20) {
+            const rest = cl.pending();
+            std.mem.copyForwards(u8, cl.out.items()[0..rest], cl.out.items()[cl.out_pos..]);
+            cl.out.list.items.len = rest;
+            cl.out_pos = 0;
+        }
+        if (cl.pending() > max_out_hard) cl.dead = true;
+    }
+
+    /// Read what the socket has, keeping at most one full request frame
+    /// buffered beyond what has been answered. While a client's unread
+    /// output is over `max_out` nothing is read (back-pressure).
+    fn readInput(s: *Server, cl: *Client) void {
+        var buf: [16384]u8 = undefined;
+        while (cl.pending() <= max_out and cl.in.items.len < 4 + max_req) {
+            const room = @min(buf.len, 4 + max_req - cl.in.items.len);
+            const n = c.read(cl.fd, &buf, room);
+            if (n == 0) {
+                cl.dead = true;
+                return;
+            }
+            if (n < 0) {
+                const e = sys.errnoValue();
+                if (e == .AGAIN or e == .INTR) break;
+                cl.dead = true;
+                return;
+            }
+            cl.in.appendSlice(s.gpa, buf[0..@intCast(n)]) catch {
+                cl.dead = true;
+                return;
+            };
+            // whole frames are taken out by nextFrame between reads
+            if (cl.in.items.len >= 4) {
+                const len = std.mem.readInt(u32, cl.in.items[0..4], .little);
+                if (len == 0 or len > max_req) {
+                    cl.dead = true;
+                    return;
+                }
+                if (cl.in.items.len >= 4 + len) break;
+            }
+        }
+    }
+
+    const Frame = struct { ty: u8, payload: []const u8, size: usize };
+
+    /// The next complete request, if the client may be answered now (its
+    /// unread output is at most `max_out`). Call `consume` after handling.
+    fn nextFrame(cl: *Client) ?Frame {
+        if (cl.dead or cl.pending() > max_out or cl.in.items.len < 4) return null;
+        const len = std.mem.readInt(u32, cl.in.items[0..4], .little);
+        if (len == 0 or len > max_req) {
+            cl.dead = true;
+            return null;
+        }
+        if (cl.in.items.len < 4 + len) return null;
+        return .{ .ty = cl.in.items[4], .payload = cl.in.items[5 .. 4 + len], .size = 4 + len };
+    }
+
+    fn consume(cl: *Client, f: Frame) void {
+        const rest = cl.in.items.len - f.size;
+        std.mem.copyForwards(u8, cl.in.items[0..rest], cl.in.items[f.size..]);
+        cl.in.items.len = rest;
+        cl.active_ns = sys.monoNs();
     }
 
     fn reap(s: *Server) void {
@@ -302,24 +410,36 @@ pub const Daemon = struct {
             pfds.clearRetainingCapacity();
             for (d.server.listeners.items) |fd| try pfds.append(d.gpa, .{ .fd = fd, .events = c.POLL.IN, .revents = 0 });
             for (d.server.clients.items) |cl| {
-                var ev: i16 = c.POLL.IN;
-                if (cl.out.len() > 0) ev |= c.POLL.OUT;
+                // over the output cap: only write until the client catches up
+                var ev: i16 = if (cl.pending() > max_out) 0 else c.POLL.IN;
+                if (cl.pending() > 0) ev |= c.POLL.OUT;
                 try pfds.append(d.gpa, .{ .fd = cl.fd, .events = ev, .revents = 0 });
             }
             const ms: c_int = @intCast(@min(@divFloor(wait_ns, std.time.ns_per_ms) + 1, 1000));
             const n = c.poll(pfds.items.ptr, @intCast(pfds.items.len), ms);
-            if (n <= 0) continue;
-            const nl = d.server.listeners.items.len;
-            for (pfds.items[0..nl], 0..) |p, i| {
-                if (p.revents & c.POLL.IN != 0) d.server.accept(p.fd, d.server.tcp_listeners.items[i]);
+            d.server.sweepIdle(sys.monoNs());
+            if (n <= 0) {
+                d.server.reap();
+                continue;
             }
+            const nl = d.server.listeners.items.len;
+            // clients first: accepting may evict one and reorder the list
             const ncl = pfds.items.len - nl;
             for (pfds.items[nl..][0..ncl], 0..) |p, i| {
                 const cl = d.server.clients.items[i];
                 if (p.revents & (c.POLL.IN | c.POLL.HUP | c.POLL.ERR) != 0) d.readClient(cl);
-                if (p.revents & c.POLL.OUT != 0) Server.flushClient(cl);
+                if (p.revents & c.POLL.OUT != 0) {
+                    Server.flushClient(cl);
+                    // requests held back by the output cap
+                    d.answer(cl);
+                }
+                // the peer is gone while output is held back: nothing to read
+                if (p.revents & (c.POLL.HUP | c.POLL.ERR) != 0 and cl.pending() > max_out) cl.dead = true;
             }
             d.server.reap();
+            for (pfds.items[0..nl], 0..) |p, i| {
+                if (p.revents & c.POLL.IN != 0) d.server.accept(p.fd, d.server.tcp_listeners.items[i]);
+            }
         }
         d.db.sync();
     }
@@ -360,6 +480,11 @@ pub const Daemon = struct {
         // live stream
         for (d.server.clients.items) |cl| {
             if (!cl.subscribed or cl.dead) continue;
+            // a subscriber that stopped reading
+            if (cl.pending() > max_out) {
+                cl.dead = true;
+                continue;
+            }
             if (cl.dir_gen != d.reg.generation) {
                 d.writeDirectory(&cl.out) catch {};
                 cl.dir_gen = d.reg.generation;
@@ -429,46 +554,23 @@ pub const Daemon = struct {
     }
 
     fn readClient(d: *Daemon, cl: *Client) void {
-        var buf: [16384]u8 = undefined;
-        while (true) {
-            const n = c.read(cl.fd, &buf, buf.len);
-            if (n == 0) {
-                cl.dead = true;
-                return;
-            }
-            if (n < 0) {
-                const e = sys.errnoValue();
-                if (e == .AGAIN or e == .INTR) break;
-                cl.dead = true;
-                return;
-            }
-            cl.in.appendSlice(d.gpa, buf[0..@intCast(n)]) catch {
-                cl.dead = true;
-                return;
-            };
-            if (cl.in.items.len > 1 << 20) {
-                cl.dead = true;
-                return;
-            }
+        while (!cl.dead) {
+            const before = cl.in.items.len;
+            d.server.readInput(cl);
+            d.answer(cl);
+            // stop when the socket had nothing new or output is over the cap
+            if (cl.in.items.len == before or cl.pending() > max_out) break;
         }
-        var start: usize = 0;
-        while (cl.in.items.len - start >= 4) {
-            const len = std.mem.readInt(u32, cl.in.items[start..][0..4], .little);
-            if (len == 0 or len > 1 << 20) {
-                cl.dead = true;
-                return;
-            }
-            if (cl.in.items.len - start < 4 + len) break;
-            const ty = cl.in.items[start + 4];
-            const payload = cl.in.items[start + 5 .. start + 4 + len];
-            d.handle(cl, ty, payload) catch |e| {
+    }
+
+    /// Answer buffered requests while the client's unread output allows.
+    fn answer(d: *Daemon, cl: *Client) void {
+        while (Server.nextFrame(cl)) |f| {
+            d.handle(cl, f.ty, f.payload) catch |e| {
                 d.sendError(cl, @errorName(e));
             };
-            start += 4 + len;
+            Server.consume(cl, f);
         }
-        const rest = cl.in.items.len - start;
-        std.mem.copyForwards(u8, cl.in.items[0..rest], cl.in.items[start..]);
-        cl.in.items.len = rest;
         Server.flushClient(cl);
     }
 
@@ -579,4 +681,140 @@ pub fn main(gpa: Allocator, cfg: *config.Config) !void {
     sys.eprint("vitals: daemon on {s}: {d} series, data in {s}, socket {s}\n", .{ d.host, d.reg.count(), cfg.data_dir, cfg.socket });
     try d.run();
     sys.eprint("vitals: stopping after {d} samples (avg {d} us/sample)\n", .{ d.ticks, if (d.ticks > 0) d.sample_ns_total / d.ticks / 1000 else 0 });
+}
+
+fn testPair() ![2]c.fd_t {
+    var fds: [2]c.fd_t = undefined;
+    if (std.c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds) != 0) return error.SocketPair;
+    return fds;
+}
+
+test "idle clients are closed after 30 s and evicted when all slots are taken" {
+    // regression: 64 idle connections locked every other client out
+    const t = std.testing;
+    sys.ignoreSigpipe();
+    var s = Server{ .gpa = t.allocator };
+    defer s.deinit();
+    var peers: [max_clients + 2]c.fd_t = undefined;
+    defer for (peers) |p| sys.close(p);
+    for (0..max_clients) |i| {
+        const fds = try testPair();
+        peers[i] = fds[1];
+        try s.addClient(fds[0], true, 1000 + i);
+    }
+    // the TUI keeps its subscription however long it is quiet
+    s.clients.items[0].subscribed = true;
+    const sub_fd = s.clients.items[0].fd;
+    const oldest_idle_fd = s.clients.items[1].fd;
+    {
+        const fds = try testPair();
+        peers[max_clients] = fds[1];
+        try s.addClient(fds[0], true, 5000);
+    }
+    try t.expectEqual(@as(usize, max_clients), s.clients.items.len);
+    var have_sub = false;
+    for (s.clients.items) |cl| {
+        try t.expect(cl.fd != oldest_idle_fd);
+        if (cl.fd == sub_fd) have_sub = true;
+    }
+    try t.expect(have_sub);
+    // every slot subscribed: the newcomer is refused, nobody is evicted
+    for (s.clients.items) |cl| cl.subscribed = true;
+    {
+        const fds = try testPair();
+        peers[max_clients + 1] = fds[1];
+        try t.expectError(error.Full, s.addClient(fds[0], true, 6000));
+    }
+    try t.expectEqual(@as(usize, max_clients), s.clients.items.len);
+    // idle sweep: only clients without a subscription
+    for (s.clients.items[1..]) |cl| cl.subscribed = false;
+    s.sweepIdle(5000 + idle_ns - 1);
+    s.reap();
+    // left: the subscriber and the newest client (active at 5000)
+    try t.expectEqual(@as(usize, 2), s.clients.items.len);
+    s.sweepIdle(5000 + idle_ns);
+    s.reap();
+    try t.expectEqual(@as(usize, 1), s.clients.items.len);
+    try t.expectEqual(sub_fd, s.clients.items[0].fd);
+    s.sweepIdle(std.math.maxInt(u64));
+    s.reap();
+    try t.expectEqual(@as(usize, 1), s.clients.items.len);
+}
+
+test "a request of exactly 1 MiB is served, a larger one drops the client" {
+    // regression: the buffered frame, header included, was compared to 1 MiB
+    const t = std.testing;
+    var s = Server{ .gpa = t.allocator };
+    defer s.deinit();
+    for ([_]u32{ max_req, max_req + 1 }) |len| {
+        const fds = try testPair();
+        defer sys.close(fds[1]);
+        setNonblock(fds[1]);
+        try s.addClient(fds[0], false, 0);
+        const cl = s.clients.items[s.clients.items.len - 1];
+        const frame = try t.allocator.alloc(u8, 4 + len);
+        defer t.allocator.free(frame);
+        @memset(frame, 0);
+        std.mem.writeInt(u32, frame[0..4], len, .little);
+        frame[4] = 'i';
+        var sent: usize = 0;
+        var got: ?Server.Frame = null;
+        while (!cl.dead and got == null) {
+            if (sent < frame.len) {
+                const n = c.write(fds[1], frame.ptr + sent, frame.len - sent);
+                if (n > 0) sent += @intCast(n);
+            }
+            s.readInput(cl);
+            got = Server.nextFrame(cl);
+        }
+        if (len == max_req) {
+            try t.expect(!cl.dead);
+            try t.expectEqual(@as(u8, 'i'), got.?.ty);
+            try t.expectEqual(@as(usize, max_req - 1), got.?.payload.len);
+            Server.consume(cl, got.?);
+            try t.expectEqual(@as(usize, 0), cl.in.items.len);
+        } else try t.expect(cl.dead);
+    }
+}
+
+test "an answer over the 8 MiB backlog is delivered; requests wait until it drains" {
+    // regression: an 8-16 MiB answer the socket could not take at once
+    // dropped the client without an R or E frame
+    const t = std.testing;
+    sys.ignoreSigpipe();
+    var s = Server{ .gpa = t.allocator };
+    defer s.deinit();
+    const fds = try testPair();
+    defer sys.close(fds[1]);
+    try s.addClient(fds[0], false, 0);
+    const cl = s.clients.items[0];
+    // an 11 MB answer (65 535 one-letter names over 10 buckets) passes checkQuery
+    var names: [65535][]const u8 = undefined;
+    @memset(&names, "x");
+    try checkQuery(0, 10, 1, &names);
+    const answer_len: usize = 11 << 20;
+    try cl.out.list.appendNTimes(t.allocator, 'R', answer_len);
+    // a second request is already buffered
+    try t.expectEqual(@as(isize, 5), c.write(fds[1], "\x01\x00\x00\x00i", 5));
+    s.readInput(cl);
+    Server.flushClient(cl);
+    try t.expect(!cl.dead);
+    try t.expect(cl.pending() > max_out);
+    try t.expect(Server.nextFrame(cl) == null);
+    // the client reads its answer; then the next request is answered
+    setNonblock(fds[1]);
+    var buf: [65536]u8 = undefined;
+    var got: usize = 0;
+    while (got < answer_len) {
+        const n = c.read(fds[1], &buf, buf.len);
+        if (n > 0) got += @intCast(n);
+        Server.flushClient(cl);
+        try t.expect(!cl.dead);
+    }
+    s.readInput(cl);
+    try t.expectEqual(@as(u8, 'i'), Server.nextFrame(cl).?.ty);
+    // past the hard cap (a client that never reads) it is dropped
+    try cl.out.list.appendNTimes(t.allocator, 'L', max_out_hard + (4 << 20));
+    Server.flushClient(cl);
+    try t.expect(cl.dead);
 }
