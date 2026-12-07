@@ -194,7 +194,11 @@ func main() {
 			o.Privacy = int(min(2, v))
 		}
 		if err := tui.Main(cfg, a.optS("--host"), o); err != nil {
-			fail(err)
+			// Zig returns TUI errors from main, which prints "error: Name"
+			if !errors.Is(err, report.ErrBadArgs) && !errors.Is(err, report.ErrConnect) {
+				sys.Eprintf("error: %s\n", errName(err))
+			}
+			os.Exit(1)
 		}
 	case "daemon":
 		if err := daemon.Main(cfg); err != nil {

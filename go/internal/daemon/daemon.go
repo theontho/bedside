@@ -59,12 +59,15 @@ type client struct {
 	dead       atomic.Bool
 }
 
-// queue appends frame bytes for the writer; a client whose unread output
-// exceeds 8 MiB is dropped.
+// queue appends frame bytes for the writer. As in Zig, a single answer (up
+// to the 16 MiB frame limit) is streamed out; a client is dropped when more
+// than 8 MiB is waiting behind output it has not read yet.
 func (cl *client) queue(b []byte) {
 	cl.mu.Lock()
-	cl.out = append(cl.out, b...)
-	over := len(cl.out) > maxOut
+	over := len(cl.out) > 0 && len(cl.out)+len(b) > maxOut
+	if !over {
+		cl.out = append(cl.out, b...)
+	}
 	cl.mu.Unlock()
 	if over {
 		cl.kill()
@@ -448,6 +451,9 @@ func (d *Daemon) query(names []string, start, stop int64, step uint32) *store.Re
 	tier := store.PickTier(&d.cfg.Tiers, start, step, sys.Now())
 	res := store.NewResult(names, start, stop, step, tier.Name)
 	var opens []open
+	// one copy per series, shared by repeated names (a client may ask for
+	// the same name 65535 times)
+	copies := map[uint32][]int32{}
 	d.mu.Lock()
 	openStart, iv := d.db.OpenStart, d.db.Interval
 	for si := range res.Series {
@@ -455,8 +461,15 @@ func (d *Daemon) query(names []string, start, stop int64, step uint32) *store.Re
 		if !ok {
 			continue
 		}
-		if c := d.db.Col(id); c != nil {
-			opens = append(opens, open{si, append([]int32(nil), c...), d.reg.Get(id).Scale})
+		col, seen := copies[id]
+		if !seen {
+			if c := d.db.Col(id); c != nil {
+				col = append([]int32(nil), c...)
+			}
+			copies[id] = col
+		}
+		if col != nil {
+			opens = append(opens, open{si, col, d.reg.Get(id).Scale})
 		}
 	}
 	d.mu.Unlock()
