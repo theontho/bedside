@@ -801,6 +801,19 @@ func (d *Daemon) Run() error {
 		<-sigs
 		close(d.stop)
 	}()
+	// unsubscribed clients idle past their limit are closed (checked every s)
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-d.stop:
+				return
+			case <-t.C:
+				d.sweepIdle(sys.MonoNs())
+			}
+		}
+	}()
 	now := sys.Now()
 	d.mu.Lock()
 	err := d.db.Recover(now)
