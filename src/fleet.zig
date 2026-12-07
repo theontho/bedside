@@ -50,7 +50,7 @@ const Resolve = struct {
         r.* = .{};
         @memcpy(r.host[0 .. hz.len + 1], hz.ptr[0 .. hz.len + 1]);
         @memcpy(r.port[0 .. pz.len + 1], pz.ptr[0 .. pz.len + 1]);
-        const th = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, run, .{r}) catch {
+        const th = std.Thread.spawn(.{}, run, .{r}) catch {
             // no thread: resolve here (blocking, as before)
             r.lookup();
             r.state.store(done, .release);
