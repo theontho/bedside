@@ -9,6 +9,7 @@
 #import "VTTerm.h"
 #import "VTTuiApp.h"
 #import "test.h"
+#import "VTJSON.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -662,6 +663,22 @@ TEST(tui_jobs_untracked_host_says_so) {
     [s clear];
     [v draw:s host:"gpu-box" connected:YES tracked:1];
     CHECK([s contains:@"no agent-coord jobs running"]);
+}
+
+// Regression (hostile-daemon json-bomb on Linux): a 100 000-deep "J" reply
+// overflowed the stack in GNUstep's recursive NSJSONSerialization (SIGSEGV).
+TEST(tui_jobs_deep_json_is_rejected_not_a_crash) {
+    NSMutableData *bomb = [NSMutableData data];
+    for (int i = 0; i < 100000; i++) [bomb appendBytes:"[" length:1];
+    for (int i = 0; i < 100000; i++) [bomb appendBytes:"]" length:1];
+    CHECK(!VTJSONDepthOK(bomb));
+    CHECK(VTJSONParse(bomb) == nil);
+    CHECK(VTJSONDepthOK([NSData dataWithBytes:"{\"a\":\"[[[[\",\"b\":[[1]]}" length:22]));
+    VTScreen *s = screen(120, 10);
+    VTJobsView *v = [VTJobsView new];
+    [v onJobs:bomb.bytes length:bomb.length];
+    [v draw:s host:"gpu-box" connected:YES tracked:1];
+    CHECK_EQ(s->clipped, 0);
 }
 
 TEST(tui_jobs_hostile_values_do_not_crash) {
