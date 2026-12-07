@@ -430,6 +430,54 @@ mode on/off around `q`, `^Z`, `SIGTERM`/`INT`/`HUP`/`QUIT`/`SEGV` and
 overflow on multi-byte names, procs header misaligned below 35 columns,
 process requests continuing in classic view).
 
+## Odin catch-up to main (branch odin-catchup, 7 December 2026, Odin only)
+
+vitals-odin ported zig-fixes, zig-panels (process and sensors boxes, daemon
+`p`/`n` requests, privacy, fleet top process) and zig-mouse (SGR mouse,
+`^Z`, scrolling fleet and host pages, `--scroll`, `--keys`);
+`import-host-telemetry` was already there. Re-run
+(`parity/run.sh --quick vitals-zig vitals-odin-new`, mac, reference =
+installed vitals-zig from main):
+
+```
+check                            | vitals-zig       | vitals-odin-new
+---------------------------------+------------------+-----------------
+cli                              | identical        | identical
+flags                            | identical        | differs 1/29
+flags-notty                      | identical        | identical
+flags-daemon-interval0           | identical        | identical
+dump-fake-btop                   | identical        | identical
+dump-fake-classic                | identical        | identical
+dump-fake-jobs                   | identical        | identical
+dump-fake-fleet                  | identical        | identical
+daemon-start                     | ok               | ok
+daemon-info-keys                 | identical        | identical
+daemon-series                    | identical        | identical
+daemon-live                      | ok               | ok
+dump-real-daemon-vitals-zig      | identical        | identical
+dump-real-daemon-vitals-odin-new | identical        | identical
+hostile-daemon                   | ok               | ok
+hostile-client                   | ok               | ok
+hostile-client-answers           | -                | identical
+stall-recover                    | ok               | ok
+nodaemon-dump                    | identical        | identical
+nodaemon-pty                     | ok               | ok
+keys: shift-right                | ok               | ok
+keys: F1                         | ok               | ok
+keys: F2                         | ok               | ok
+```
+
+The one `flags` difference is the expected `host-unknown` (Z6: Odin shows
+the connection error). Beyond the harness, `odin/tests/compare-dump.py`
+compared 522 `--dump` cases against fake daemons with fixed process and
+sensor answers (29 modes: privacy, hosts with and without panels, sort keys,
+`o`, arrows, wheel, click, F-keys, `--scroll`, classic, jobs, zoom, fleets of
+3 and 40 hosts; × 18 sizes down to 1x1): all identical to vitals-zig.
+`odin/tests/pty-mouse.py` (mouse mode on/off around `q`, `^Z`,
+`SIGTERM`/`INT`/`HUP`/`QUIT`/`SEGV`, `--no-mouse`) passed for both. The
+daemons' `n` sensor rows and info keys match Zig on lin-big-omarchy,
+lin-omarchy and mac. See `odin/docs/COMPARISON.md` for CPU/RSS and friction.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
