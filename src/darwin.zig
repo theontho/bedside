@@ -18,6 +18,21 @@ pub extern "c" fn sysctl(name: [*]const c_int, namelen: c_uint, oldp: ?*anyopaqu
 pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
 pub extern "c" fn proc_listallpids(buf: ?*anyopaque, size: c_int) c_int;
 pub extern "c" fn proc_name(pid: c_int, buf: [*]u8, size: u32) c_int;
+
+/// Every pid, in a buffer grown to what the kernel reports (plus slack for
+/// processes started meanwhile; a full buffer is grown and asked again).
+pub fn listAllPids(gpa: std.mem.Allocator, buf: *std.ArrayList(c_int)) []const c_int {
+    while (true) {
+        const need = proc_listallpids(null, 0);
+        const want: usize = @intCast(@max(need, 64) + 64);
+        if (buf.items.len < want) buf.resize(gpa, want + want / 4) catch return &.{};
+        const n = proc_listallpids(buf.items.ptr, @intCast(buf.items.len * @sizeOf(c_int)));
+        if (n <= 0) return &.{};
+        const k: usize = @intCast(n);
+        if (k < buf.items.len) return buf.items[0..k];
+        buf.resize(gpa, buf.items.len * 2) catch return buf.items[0..k];
+    }
+}
 pub extern "c" fn if_indextoname(index: c_uint, name: [*]u8) ?[*:0]u8;
 pub extern "c" fn notify_register_check(name: [*:0]const u8, token: *c_int) u32;
 pub extern "c" fn notify_get_state(token: c_int, state: *u64) u32;

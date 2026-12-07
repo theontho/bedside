@@ -120,6 +120,7 @@ pub const Mac = struct {
     sys_from_smc: bool = false,
     last_slow: u64 = 0,
     last_procs: u64 = 0,
+    pids: std.ArrayList(c_int) = .empty,
     // IOReport
     ior: ?d.IOReport = null,
     ior_sub: ?*anyopaque = null,
@@ -304,6 +305,7 @@ pub const Mac = struct {
         inline for (@typeInfo(Keys).@"struct".field_names) |f| d.CFRelease(@field(m.k, f));
         for ([_]d.CFStringRef{ m.k_perf, m.k_gin, m.k_galloc }) |k| d.CFRelease(k);
         m.gpa.free(m.rtbuf);
+        m.pids.deinit(m.gpa);
     }
 
     // ------------------------------------------------------------ setup
@@ -875,11 +877,13 @@ pub const Mac = struct {
     }
 
     fn scanProcs(m: *Mac, s: *Sample) void {
-        var pids: [8192]c_int = undefined;
-        const n = d.proc_listallpids(&pids, @sizeOf(@TypeOf(pids)));
-        if (n <= 0) return;
+        // sized from the kernel's count: a fixed 8192-entry buffer cut the
+        // list (and the counts) on hosts with more processes
+        const pids = d.listAllPids(m.gpa, &m.pids);
+        if (pids.len == 0) return;
+        const n: i64 = @intCast(pids.len);
         var ag = [3]i64{ 0, 0, 0 };
-        for (pids[0..@intCast(n)]) |pid| {
+        for (pids) |pid| {
             var nb: [64]u8 = undefined;
             const k = d.proc_name(pid, &nb, nb.len);
             if (k <= 0) continue;
