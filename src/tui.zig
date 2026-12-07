@@ -475,6 +475,9 @@ pub const App = struct {
     /// or local sample). Until then panels say loading, never n/a or 0.
     have_data: bool = false,
     /// Shown values come from the host cache, saved at this time (0: fresh).
+    /// (key_pend: an escape sequence cut at the end of a read)
+    key_pend: [key_pend_max]u8 = undefined,
+    key_pend_len: usize = 0,
     cached_at: i64 = 0,
     /// A connection attempt is in progress (painted as "connecting to …").
     connecting: bool = false,
@@ -1298,24 +1301,43 @@ pub const App = struct {
     }
 
     /// Returns true when the screen needs a redraw.
-    fn onKeys(app: *App, keys: []const u8) bool {
+    fn onKeys(app: *App, keys_in: []const u8) bool {
+        // a sequence cut by the previous read comes first
+        var jb: [key_pend_max + 256]u8 = undefined;
+        var keys = keys_in;
+        if (app.key_pend_len > 0) {
+            const n = @min(keys_in.len, jb.len - app.key_pend_len);
+            @memcpy(jb[0..app.key_pend_len], app.key_pend[0..app.key_pend_len]);
+            @memcpy(jb[app.key_pend_len..][0..n], keys_in[0..n]);
+            keys = jb[0 .. app.key_pend_len + n];
+            app.key_pend_len = 0;
+        }
         var i: usize = 0;
         var changed = false;
-        while (i < keys.len) : (i += 1) {
-            const k = keys[i];
-            if (k == 0x1b and i + 2 < keys.len and keys[i + 1] == '[') {
-                const a = keys[i + 2];
-                i += 2;
-                if (a == 'D') app.scroll(1) else if (a == 'C') app.scroll(-1) else if (a == 'Z') app.prevHost() else if ((a == 'A' or a == 'B') and app.pv.want_procs) {
-                    app.pv.scrollBy(if (a == 'A') -1 else 1);
-                } else if ((a == '5' or a == '6') and i + 1 < keys.len and keys[i + 1] == '~' and app.pv.want_procs) {
-                    i += 1;
-                    const page: isize = @intCast(@max(app.pv.visible, 2) - 1);
-                    app.pv.scrollBy(if (a == '5') -page else page);
-                } else continue;
-                changed = true;
-                continue;
-            }
+        while (i < keys.len) {
+            const pk = parseKey(keys[i..]);
+            const k = switch (pk.key) {
+                .byte => |b| b,
+                .incomplete => {
+                    // wait for the rest (terminals write a sequence at once,
+                    // so this is a read boundary, not a typed ESC)
+                    if (pk.len <= key_pend_max) {
+                        @memcpy(app.key_pend[0..pk.len], keys[i..][0..pk.len]);
+                        app.key_pend_len = pk.len;
+                    }
+                    break;
+                },
+                .ignored => {
+                    i += pk.len;
+                    continue;
+                },
+                .csi, .ss3 => {
+                    i += pk.len;
+                    if (app.onSequence(pk.key)) changed = true;
+                    continue;
+                },
+            };
+            i += pk.len;
             // process box sort keys (only those the host offers, only while shown)
             if (app.pv.want_procs and !app.show_jobs and !app.show_fleet and app.pv.onKey(k, &app.info)) {
                 changed = true;
@@ -1372,6 +1394,28 @@ pub const App = struct {
             changed = true;
         }
         return changed;
+    }
+
+    /// Arrows, shift-tab and page keys; every other complete sequence (F1,
+    /// F2, modified arrows, ...) is ignored rather than read as its bytes.
+    fn onSequence(app: *App, key: Key) bool {
+        const a: u8, const params: []const u8 = switch (key) {
+            .csi => |q| .{ q.final, q.params },
+            .ss3 => |f| .{ f, "" }, // application cursor keys: ESC O C
+            else => return false,
+        };
+        if (params.len == 0) {
+            if (a == 'D') app.scroll(1) else if (a == 'C') app.scroll(-1) else if (a == 'Z' and key == .csi) app.prevHost() else if ((a == 'A' or a == 'B') and app.pv.want_procs) {
+                app.pv.scrollBy(if (a == 'A') -1 else 1);
+            } else return false;
+            return true;
+        }
+        if (key == .csi and a == '~' and (std.mem.eql(u8, params, "5") or std.mem.eql(u8, params, "6")) and app.pv.want_procs) {
+            const page: isize = @intCast(@max(app.pv.visible, 2) - 1);
+            app.pv.scrollBy(if (params[0] == '5') -page else page);
+            return true;
+        }
+        return false;
     }
 
     /// Show or leave the fleet view; its connections are open only while
@@ -2219,6 +2263,48 @@ pub const App = struct {
     }
 };
 
+const key_pend_max = 32;
+
+pub const Key = union(enum) {
+    byte: u8,
+    /// ESC [ params final
+    csi: struct { params: []const u8, final: u8 },
+    /// ESC O final (F1-F4, application-mode arrows)
+    ss3: u8,
+    /// alt+key, a lone ESC, a malformed sequence: skipped
+    ignored,
+    /// ESC [ or ESC O whose end is not in this read
+    incomplete,
+};
+
+/// The next key in `b` (non-empty) and its length in bytes. Complete CSI
+/// and SS3 sequences are one key, so F2 (ESC O Q) is not ESC, O, Q.
+pub fn parseKey(b: []const u8) struct { key: Key, len: usize } {
+    if (b[0] != 0x1b) return .{ .key = .{ .byte = b[0] }, .len = 1 };
+    if (b.len == 1) return .{ .key = .ignored, .len = 1 };
+    switch (b[1]) {
+        '[' => {
+            var i: usize = 2;
+            while (i < b.len and b[i] >= 0x30 and b[i] <= 0x3f) i += 1; // parameters
+            const pend = i;
+            while (i < b.len and b[i] >= 0x20 and b[i] <= 0x2f) i += 1; // intermediates
+            if (i == b.len) return .{ .key = .incomplete, .len = b.len };
+            if (b[i] >= 0x40 and b[i] <= 0x7e) return .{ .key = .{ .csi = .{ .params = b[2..pend], .final = b[i] } }, .len = i + 1 };
+            return .{ .key = .ignored, .len = i }; // broken: drop what was read
+        },
+        'O' => {
+            var i: usize = 2;
+            while (i < b.len and (std.ascii.isDigit(b[i]) or b[i] == ';')) i += 1; // modifiers
+            if (i == b.len) return .{ .key = .incomplete, .len = b.len };
+            if (b[i] >= 0x40 and b[i] <= 0x7e) return .{ .key = .{ .ss3 = if (i == 2) b[i] else 0 }, .len = i + 1 };
+            return .{ .key = .ignored, .len = i };
+        },
+        // ESC ESC [ C (alt+arrow): the second ESC starts the sequence
+        0x1b => return .{ .key = .ignored, .len = 1 },
+        else => return .{ .key = .ignored, .len = 2 }, // alt+key
+    }
+}
+
 var quit_flag: bool = false;
 var wake_fd: c.fd_t = -1;
 
@@ -2268,7 +2354,7 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
         if (dump_keys) |ks| {
             var i: usize = 0;
             while (i < ks.len) {
-                const n: usize = if (ks[i] == 0x1b and i + 2 < ks.len) (if (i + 3 < ks.len and ks[i + 3] == '~') 4 else 3) else 1;
+                const n = parseKey(ks[i..]).len;
                 _ = app.onKeys(ks[i .. i + n]);
                 app.draw();
                 i += n;
@@ -2406,3 +2492,56 @@ pub fn masked(buf: []u8, level: u8, prefix: []const u8, n: usize, real: []const 
 }
 /// --fleet: start in the fleet view
 pub var fleet_start: bool = false;
+
+test "escape sequences are parsed whole" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 'Q'), parseKey("\x1bOQ").key.ss3);
+    try t.expectEqual(@as(usize, 3), parseKey("\x1bOQq").len);
+    const sr = parseKey("\x1b[1;2Cx");
+    try t.expectEqual(@as(usize, 6), sr.len);
+    try t.expectEqualStrings("1;2", sr.key.csi.params);
+    try t.expectEqual(@as(u8, 'C'), sr.key.csi.final);
+    try t.expectEqual(@as(usize, 5), parseKey("\x1b[15~").len);
+    try t.expect(parseKey("\x1b[1;").key == .incomplete);
+    try t.expect(parseKey("\x1bO").key == .incomplete);
+    try t.expectEqual(@as(usize, 2), parseKey("\x1bq").len); // alt+q: not q
+    try t.expectEqual(@as(usize, 1), parseKey("\x1b\x1b[C").len);
+    try t.expectEqual(@as(u8, 'q'), parseKey("q").key.byte);
+}
+
+test "F1, F2 and modified arrows are not read as their bytes" {
+    // regression: F1 (ESC O P) cycled privacy, F2 (ESC O Q) quit and
+    // shift+right (ESC [ 1 ; 2 C) switched to host 2
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    try app.hosts.append(gpa, .{ .name = "two", .addr = "/nonexistent-2" });
+    try app.hosts.append(gpa, .{ .name = "five", .addr = "/nonexistent-5" });
+    const priv0 = privacy;
+    defer privacy = priv0;
+    defer quit_flag = false;
+    for ([_][]const u8{ "\x1bOP", "\x1bOQ", "\x1bOS", "\x1b[1;2C", "\x1b[1;5C", "\x1b[15~", "\x1b[2~", "\x1b[1;2D" }) |seq| {
+        _ = app.onKeys(seq);
+        try t.expectEqual(priv0, privacy);
+        try t.expect(!quit_flag);
+        try t.expectEqual(@as(usize, 0), app.host_i);
+        try t.expectEqual(Mode.live, app.mode);
+        try t.expect(!app.net_sync);
+    }
+    // a sequence split across two reads is still one key
+    _ = app.onKeys("\x1b[1;");
+    _ = app.onKeys("2Q");
+    try t.expect(!quit_flag);
+    try t.expectEqual(priv0, privacy);
+    // plain arrows still work (left scrolls back), also in application mode
+    _ = app.onKeys("\x1b[D");
+    try t.expectEqual(Mode.h1, app.mode);
+    app.mode = .live;
+    _ = app.onKeys("\x1bOD");
+    try t.expectEqual(Mode.h1, app.mode);
+    _ = app.onKeys("q");
+    try t.expect(quit_flag);
+}
