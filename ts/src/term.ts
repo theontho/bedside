@@ -115,6 +115,18 @@ export class Screen {
   full = true;
   clipped = 0;
 
+  /** A grid that is drawn into but never flushed (the host view's page
+   * taller than the window). */
+  resizeGrid(w: number, h: number): void {
+    if (w === this.w && h === this.h) return;
+    const n = w * h;
+    this.ch = new Uint32Array(n);
+    this.a = new Uint32Array(n);
+    this.b = new Uint32Array(n);
+    this.w = w;
+    this.h = h;
+  }
+
   resize(w: number, h: number): void {
     if (w === this.w && h === this.h) return;
     const n = w * h;
@@ -221,24 +233,57 @@ export class Screen {
 
 // ---------------------------------------------------------------- terminal mode
 
+/** Mouse reporting: button presses and releases (1000), motion while a
+ * button is held (1002, touch drags), SGR coordinates (1006: no 223-column
+ * limit, releases say which button). Wheel and swipe arrive as buttons 64/65. */
+export const MOUSE_ON = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+export const MOUSE_OFF = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+export const SCREEN_ON = "\x1b[?1049h\x1b[?25l";
+export const SCREEN_OFF = "\x1b[0m\x1b[?25h\x1b[?1049l";
+
 export class Term {
   fdOut = 1;
+  /** mouse reporting wanted (on unless --no-mouse or `mouse = false`) */
+  mouse = false;
+  /** mouse reporting is on now (leave turns it off) */
+  mouseActive = false;
+  /** in the alternate screen with the raw mode set */
   entered = false;
+  /** raw mode is set on stdin (tests use a pipe and no tty) */
+  rawIn = true;
 
   enter(): void {
-    if (process.stdin.isTTY) (process.stdin as tty.ReadStream).setRawMode(true);
-    sys.writeAllFd(this.fdOut, Buffer.from("\x1b[?1049h\x1b[?25l"));
-    this.entered = true;
+    this.enterTty(!!(process.stdout as tty.WriteStream).isTTY);
   }
 
+  /** Raw mode, alternate screen, hidden cursor and (on a terminal, when
+   * wanted) mouse reporting. Also used on SIGCONT. */
+  enterTty(outTty: boolean): void {
+    if (this.rawIn && process.stdin.isTTY) {
+      try {
+        (process.stdin as tty.ReadStream).setRawMode(true);
+      } catch {}
+    }
+    this.mouseActive = this.mouse && outTty;
+    this.entered = true;
+    try {
+      sys.writeAllFd(this.fdOut, Buffer.from(this.mouseActive ? SCREEN_ON + MOUSE_ON : SCREEN_ON));
+    } catch {}
+  }
+
+  /** Undo enter: mouse reporting off first (so a terminal never stays in
+   * mouse mode), then the main screen, the cursor and the saved mode. A
+   * second call writes nothing. */
   leave(): void {
     if (!this.entered) return;
     this.entered = false;
+    const seq = this.mouseActive ? MOUSE_OFF + SCREEN_OFF : SCREEN_OFF;
+    this.mouseActive = false;
     try {
-      sys.writeAllFd(this.fdOut, Buffer.from("\x1b[0m\x1b[?25h\x1b[?1049l"));
+      sys.writeAllFd(this.fdOut, Buffer.from(seq));
     } catch {}
     try {
-      if (process.stdin.isTTY) (process.stdin as tty.ReadStream).setRawMode(false);
+      if (this.rawIn && process.stdin.isTTY) (process.stdin as tty.ReadStream).setRawMode(false);
     } catch {}
   }
 

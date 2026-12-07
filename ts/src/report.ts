@@ -91,6 +91,8 @@ export class Source {
       if (f.series.length !== names.length) throw new SysError("Corrupt");
       return f;
     }
+    // the daemon's limits: a huge --since must not allocate gigabytes
+    proto.checkQuery(bigOf(start), bigOf(end), step, names);
     const tier = store.pickTier(this.cfg.tiers, start, step, sys.now());
     const res = store.newResult(names, start, end, step, tier.name);
     store.queryFiles(this.cfg.data_dir, tier, res);
@@ -370,7 +372,7 @@ export async function summary(cfg: Config, host: string | null, sinceArg: string
 
 // ---------------------------------------------------------------- jobs
 
-interface JobRow {
+export interface JobRow {
   key: string;
   count: number;
   live: number;
@@ -393,6 +395,57 @@ function jnum(v: unknown): number {
   return typeof v === "number" ? v : 0;
 }
 
+/** Group the daemon's `J` reply into rows. The reply comes from the socket
+ * or the network: anything but a JSON object is Corrupt. */
+export function jobRows(text: string, keyField: string | null): JobRow[] {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    throw new SysError("Corrupt");
+  }
+  if (!v || typeof v !== "object" || Array.isArray(v)) throw new SysError("Corrupt");
+  const obj = v as Record<string, unknown>;
+  const rows: JobRow[] = [];
+  for (const part of ["live", "done"]) {
+    const arr = obj[part];
+    if (!Array.isArray(arr)) continue;
+    for (const o of arr) {
+      if (!o || typeof o !== "object" || Array.isArray(o)) continue;
+      const m = o as Record<string, unknown>;
+      const key = keyField !== null ? jstr(m[keyField]) : jstr(m["lease"]);
+      let row: JobRow | null = null;
+      if (keyField !== null) for (const r of rows) if (r.key === key) row = r;
+      if (!row) {
+        row = {
+          key: keyField === null && jstr(m["label"]).length > 0 ? jstr(m["label"]) : key,
+          count: 0, live: 0, wall: 0, res_core_s: 0, used_core_s: 0, p95_max: 0, mem_peak: 0, res_mem: 0, vram_peak: 0, gpu_s: 0, wh: 0, last_end: 0,
+        };
+        rows.push(row);
+      }
+      const wall = jnum(m["wall"]);
+      row.count++;
+      if (part === "live") row.live++;
+      row.wall += wall;
+      row.res_core_s += jnum(m["res_cores"]) * wall;
+      row.used_core_s += jnum(m["cores_avg"]) * wall;
+      row.p95_max = Math.max(row.p95_max, jnum(m["cores_p95"]));
+      row.mem_peak = Math.max(row.mem_peak, jnum(m["mem_peak"]));
+      row.res_mem = Math.max(row.res_mem, jnum(m["res_mem"]));
+      row.vram_peak = Math.max(row.vram_peak, jnum(m["vram_peak"]));
+      row.gpu_s += jnum(m["gpu_active_s"]);
+      row.wh += jnum(m["e_wh"]);
+      row.last_end = Math.max(row.last_end, "end" in m ? jnum(m["end"]) : sys.now());
+    }
+  }
+  return rows;
+}
+
+function bigOf(t: number): bigint {
+  if (!Number.isFinite(t)) throw new SysError("BadRange");
+  return BigInt(Math.trunc(t));
+}
+
 export async function jobs(cfg: Config, host: string | null, sinceArg: string | null, by: string | null, asJson: boolean): Promise<void> {
   const src = await Source.open(cfg, host);
   try {
@@ -404,12 +457,6 @@ export async function jobs(cfg: Config, host: string | null, sinceArg: string | 
       out.flush();
       return;
     }
-    let v: unknown;
-    try {
-      v = JSON.parse(text);
-    } catch {
-      throw new SysError("SyntaxError");
-    }
     let keyField: string | null = null;
     if (by !== null) {
       if (by === "label" || by === "as" || by === "repo") keyField = by;
@@ -419,39 +466,7 @@ export async function jobs(cfg: Config, host: string | null, sinceArg: string | 
         throw new SysError("BadArgs");
       }
     }
-    const rows: JobRow[] = [];
-    const obj = (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Record<string, unknown>;
-    for (const part of ["live", "done"]) {
-      const arr = obj[part];
-      if (!Array.isArray(arr)) continue;
-      for (const o of arr) {
-        if (!o || typeof o !== "object" || Array.isArray(o)) continue;
-        const m = o as Record<string, unknown>;
-        const key = keyField !== null ? jstr(m[keyField]) : jstr(m["lease"]);
-        let row: JobRow | null = null;
-        if (keyField !== null) for (const r of rows) if (r.key === key) row = r;
-        if (!row) {
-          row = {
-            key: keyField === null && jstr(m["label"]).length > 0 ? jstr(m["label"]) : key,
-            count: 0, live: 0, wall: 0, res_core_s: 0, used_core_s: 0, p95_max: 0, mem_peak: 0, res_mem: 0, vram_peak: 0, gpu_s: 0, wh: 0, last_end: 0,
-          };
-          rows.push(row);
-        }
-        const wall = jnum(m["wall"]);
-        row.count++;
-        if (part === "live") row.live++;
-        row.wall += wall;
-        row.res_core_s += jnum(m["res_cores"]) * wall;
-        row.used_core_s += jnum(m["cores_avg"]) * wall;
-        row.p95_max = Math.max(row.p95_max, jnum(m["cores_p95"]));
-        row.mem_peak = Math.max(row.mem_peak, jnum(m["mem_peak"]));
-        row.res_mem = Math.max(row.res_mem, jnum(m["res_mem"]));
-        row.vram_peak = Math.max(row.vram_peak, jnum(m["vram_peak"]));
-        row.gpu_s += jnum(m["gpu_active_s"]);
-        row.wh += jnum(m["e_wh"]);
-        row.last_end = Math.max(row.last_end, "end" in m ? jnum(m["end"]) : sys.now());
-      }
-    }
+    const rows = jobRows(text, keyField);
     rows.sort((x, y) => (x.wh > y.wh ? -1 : y.wh > x.wh ? 1 : 0));
     const price = src.num("price_per_kwh");
     const cur = src.get("currency") ?? "$";
@@ -519,6 +534,8 @@ export async function exportCsv(cfg: Config, host: string | null, sinceArg: stri
     step = Math.max(step, src.interval);
     if (Math.floor(span / step) > 200_000) step = pickStep(src.interval, span, 200_000);
     const start = startRaw - sys.mod(startRaw, step);
+    // before the columns are allocated (daemon or not)
+    proto.checkQuery(bigOf(start), bigOf(end), step, []);
     const names: string[] = [];
     if (seriesArg !== null) {
       for (const n of seriesArg.split(",")) if (n.length > 0) names.push(n);

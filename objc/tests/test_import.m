@@ -63,12 +63,12 @@ TEST(xz_errors_are_zigs) {
     memcpy(bad, xz_hello, sizeof bad);
     bad[20] ^= 1; // block header CRC
     CHECK(xz_is(bad, sizeof bad, NULL, "ReadFailed"));
-    // Zig does not verify the block check: a wrong CRC32 still decodes
+    // the block check is verified: a wrong CRC32 is an error
     memcpy(bad, xz_hello, sizeof bad);
     bad[44] ^= 0xFF;
-    CHECK(xz_is(bad, sizeof bad, "Hello\nWorld!\n", NULL));
-    // cut inside the check field: allocRemaining ends without that block
-    CHECK(xz_is(xz_hello, 46, "", NULL));
+    CHECK(xz_is(bad, sizeof bad, NULL, "ReadFailed"));
+    // cut inside the check field: an error (Zig's std decoder ended quietly)
+    CHECK(xz_is(xz_hello, 46, NULL, "ReadFailed"));
     // cut in the index or footer
     CHECK(xz_is(xz_hello, sizeof xz_hello - 1, NULL, "ReadFailed"));
     CHECK(xz_is(xz_rows, 100, NULL, "ReadFailed"));
@@ -89,6 +89,100 @@ TEST(xz_errors_are_zigs) {
             xz_decode(flip, sizeof flip, &out, &err);
             buf_free(&out);
         }
+}
+
+static size_t unhex(const char *h, uint8_t *out) {
+    size_t n = 0;
+    for (; h[0] && h[1]; h += 2) {
+        unsigned v;
+        sscanf(h, "%2x", &v);
+        out[n++] = (uint8_t)v;
+    }
+    return n;
+}
+
+TEST(xz_block_checks_index_and_footer_are_verified_any_cut_is_an_error) {
+    // the Zig reference's "xz: block checks, index and footer are verified;
+    // any cut is an error": python lzma (preset 0: one stored LZMA2 chunk, so
+    // a flipped data byte still decodes) with each check, and `xz -0
+    // --block-size=20` (three blocks with sizes)
+    const char *text = "#ht1 host=t\n#cols t,cpu/10\n#rows 2\n1796600000,1\n1,2\n";
+    const char *hex[] = {
+        "fd377a585a0000016922de36020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00c5ce86fe00014834938492399042990d010000000001595a",
+        "fd377a585a000004e6d6b446020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a0024ee4bd575fd57cf00014c349741fe5d1fb6f37d010000000004595a",
+        "fd377a585a00000ae1fb0ca1020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00e3255f241603f5ab22c31c19e6df8378469f924aa5d522ca8636ab701fd3238e000164343defa300189b4b9a01000000000a595a",
+        "fd377a585a000000ff12d941020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00000144349fcb279506729e7a010000000000595a",
+        "fd377a585a0000016922de3602c0181421010c004b1b06240100132368743120686f73743d740a23636f6c7320742c009265731d02c0181421010c004b1b06240100136370752f31300a23726f777320320a3137393636001d99075002c0100c21010c006545c59801000b30303030302c310a312c320a008ea8777d000328142814200c1997cec83e300d8b020000000001595a",
+    };
+    for (size_t xi = 0; xi < 5; xi++) {
+        uint8_t x[256], y[300];
+        size_t n = unhex(hex[xi], x);
+        CHECK(xz_is(x, n, text, NULL));
+        // trailing bytes after the footer are ignored
+        memcpy(y, x, n);
+        memcpy(y + n, "\0\0\0\0junk", 8);
+        CHECK(xz_is(y, n + 8, text, NULL));
+        // every cut is an error
+        for (size_t k = 0; k < n; k++) {
+            buf_t out = {0};
+            const char *err;
+            if (xz_decode(x, k, &out, &err) == 0) {
+                fprintf(stderr, "  cut at %zu of %zu decoded\n", k, n);
+                CHECK(false);
+            }
+            buf_free(&out);
+        }
+        // a data byte changed ("1,2" -> "1,3"): the check rejects it
+        if (xi != 3) {
+            memcpy(y, x, n);
+            uint8_t *at = NULL;
+            for (size_t k = 0; k + 4 <= n; k++)
+                if (!memcmp(y + k, "1,2\n", 4)) at = y + k;
+            CHECK(at != NULL);
+            if (at) at[2] = '3';
+            CHECK(xz_is(y, n, NULL, "ReadFailed"));
+        }
+        // a flipped bit anywhere after the stream header is caught (a block
+        // with check none relies on the index's sizes and CRC)
+        for (size_t k = 12; k < n; k++) {
+            memcpy(y, x, n);
+            y[k] ^= 0x10;
+            buf_t out = {0};
+            const char *err;
+            if (xz_decode(y, n, &out, &err) == 0 && xi != 3 && (out.len != strlen(text) || memcmp(out.p, text, out.len))) {
+                fprintf(stderr, "  flip at %zu decoded wrong text\n", k);
+                CHECK(false);
+            }
+            buf_free(&out);
+        }
+        if (xi == 0) {
+            // std's decoder accepted this archive cut inside its check field
+            CHECK(xz_is(x, 12 + 12 + 3 + 52 + 1 + 2, NULL, "ReadFailed"));
+            CHECK(xz_is(x, 8, NULL, "EndOfStream"));
+        }
+    }
+}
+
+TEST(xz_sha256_known_answers) {
+    uint8_t h[32];
+    char hex[65];
+    struct {
+        const char *in;
+        size_t reps;
+        const char *want;
+    } cases[] = {
+        {"", 1, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
+        {"abc", 1, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"},
+        {"a", 1000, "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"},
+    };
+    for (size_t i = 0; i < 3; i++) {
+        buf_t b = {0};
+        for (size_t k = 0; k < cases[i].reps; k++) buf_cstr(&b, cases[i].in);
+        vt_sha256(b.p ? b.p : (const uint8_t *)"", b.len, h);
+        for (int k = 0; k < 32; k++) snprintf(hex + 2 * k, 3, "%02x", h[k]);
+        CHECK_CSTR(hex, cases[i].want);
+        buf_free(&b);
+    }
 }
 
 TEST(import_parse_archive_and_csv_text) {

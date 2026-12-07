@@ -11,15 +11,25 @@ import type { Config } from "./config.ts";
 import { Db } from "./db.ts";
 import { flock, LOCK_EX, LOCK_NB, setBacklog } from "./libc_any.ts";
 import * as proto from "./proto.ts";
+import { ReqError, checkQuery } from "./proto.ts";
+import { Scanner } from "./procs.ts";
 import { Registry, Sample } from "./series.ts";
 import type { Result } from "./store.ts";
 import * as sys from "./sys.ts";
 
 export const VERSION_STRING = "0.1.0";
-const MAX_CLIENTS = 64;
-const MAX_OUT = 8 << 20;
-const MAX_IN = 1 << 20;
+export const MAX_CLIENTS = 64;
+/** Requests are not answered while more than this much output is unread;
+ * one answer (at most proto.MAX_FRAME) may go beyond it. A subscriber whose
+ * unread output passes it is dropped. */
+export const MAX_OUT = 8 << 20;
+/** Largest request frame (type + payload), as in docs/PROTOCOL.md. */
+export const MAX_REQ = 1 << 20;
+/** A client that has not subscribed and has neither sent a request nor
+ * taken output for this long is closed. */
+export const IDLE_NS = 30e9;
 const BACKLOG = 16;
+const PROCS_PERIOD_NS = 2e9;
 
 /** The Linux job tracker as the daemon uses it (jobs.ts). */
 export interface JobTracker {
@@ -29,28 +39,21 @@ export interface JobTracker {
   close(): void;
 }
 
-interface Client {
+export interface Client {
   sock: net.Socket;
   inb: Buffer;
   out: Buf;
   subscribed: boolean;
   dirGen: number;
   dead: boolean;
+  tcp: boolean;
+  /** last accept, complete request or write taken by the socket (monotonic ns) */
+  activeNs: number;
+  /** reading stopped: its unread output is over MAX_OUT (back-pressure) */
+  held: boolean;
 }
 
-export class ReqError extends Error {}
-
-/** Validate a client's query before any arithmetic on it (BadRange / TooLarge). */
-export function checkQuery(start: bigint, stop: bigint, step: number, names: string[]): void {
-  if (!sys.saneTimeBig(start) || !sys.saneTimeBig(stop) || stop <= start) throw new ReqError("BadRange");
-  const span = stop - start;
-  const st = BigInt(Math.max(step, 1));
-  if (span / st > 200000n) throw new ReqError("BadRange");
-  const nb = (span + st - 1n) / st;
-  let size = BigInt(1 + 8 + 4 + 4 + 2 + 3 + 2);
-  for (const nm of names) size += BigInt(2 + Buffer.byteLength(nm) + 4) + nb * 16n;
-  if (size > BigInt(proto.MAX_FRAME)) throw new ReqError("TooLarge");
-}
+export { ReqError, checkQuery };
 
 function listenErr(e: unknown): string {
   const code = (e as { code?: string })?.code;
@@ -82,6 +85,9 @@ export class Daemon {
   private liveBuf = new Buf(4096);
   private dirBuf = new Buf(4096);
   private dirBufGen = -1;
+  /** process panel: scanned every tick while a client asked within 10 s */
+  procs = new Scanner();
+  procsUntilNs = 0;
 
   constructor(public cfg: Config) {
     sys.mkdirp(cfg.data_dir);
@@ -114,6 +120,7 @@ export class Daemon {
     this.clients.clear();
     if (this.socketPath.length > 0) sys.unlink(this.socketPath);
     this.col.close();
+    this.procs.close();
     if (this.lockFd >= 0) fs.closeSync(this.lockFd);
   }
 
@@ -124,6 +131,7 @@ export class Daemon {
     if (c.price_per_kwh !== null) s += `price_per_kwh=${sys.fmtD(c.price_per_kwh)}\ncurrency=${c.currency}\n`;
     s += `baseline_watts=${sys.fmtD(c.baseline_watts)}\npsu_efficiency=${sys.fmtD(c.psu_efficiency)}\n`;
     if (this.jobs) s += "jobs=1\n";
+    s += `procs=${this.procs.keysText()}\n`;
     this.info.clear();
     this.info.bytes(sys.utf8(s));
   }
@@ -144,7 +152,7 @@ export class Daemon {
     sys.unlink(path);
     const slash = path.lastIndexOf("/");
     if (slash > 0) sys.mkdirp(path.slice(0, slash));
-    const srv = this.makeServer();
+    const srv = this.makeServer(false);
     await new Promise<void>((resolve, reject) => {
       srv.once("error", (e) => reject(new Error(listenErr(e))));
       srv.listen({ path, backlog: BACKLOG }, () => resolve());
@@ -168,7 +176,7 @@ export class Daemon {
     host = host.replace(/^[[\]]+|[[\]]+$/g, "");
     const pn = /^[0-9]+$/.test(port) ? Number(port) : NaN;
     if (!(pn >= 0 && pn <= 65535) || net.isIP(host) === 0) throw new Error("Resolve");
-    const srv = this.makeServer();
+    const srv = this.makeServer(true);
     await new Promise<void>((resolve, reject) => {
       srv.once("error", (e) => reject(new Error(listenErr(e))));
       srv.listen({ host, port: pn, backlog: BACKLOG, exclusive: true }, () => resolve());
@@ -179,23 +187,41 @@ export class Daemon {
     this.servers.push(srv);
   }
 
-  private makeServer(): net.Server {
-    const srv = net.createServer({ pauseOnConnect: false, noDelay: true }, (sock) => this.accept(sock));
+  private makeServer(tcp: boolean): net.Server {
+    const srv = net.createServer({ pauseOnConnect: false, noDelay: true }, (sock) => this.accept(sock, tcp));
     srv.on("error", () => {});
     return srv;
   }
 
-  private accept(sock: net.Socket): void {
-    if (this.clients.size >= MAX_CLIENTS || this.stopping) {
-      sock.destroy();
-      return;
+  private accept(sock: net.Socket, tcp: boolean): void {
+    if (this.stopping || !this.addClient(sock, tcp, sys.monoNs())) sock.destroy();
+  }
+
+  /** Serve a new connection. When all slots are taken, the client that has
+   * been idle longest (not subscribed) makes room; if every client is
+   * subscribed, the new one is refused (false). */
+  addClient(sock: net.Socket, tcp: boolean, now: number): boolean {
+    if (this.clients.size >= MAX_CLIENTS) {
+      let victim: Client | null = null;
+      for (const c of this.clients) if (!c.subscribed && !c.dead && (victim === null || c.activeNs < victim.activeNs)) victim = c;
+      if (victim === null) return false;
+      this.kill(victim);
     }
-    const cl: Client = { sock, inb: Buffer.alloc(0), out: new Buf(256), subscribed: false, dirGen: 0xffffffff, dead: false };
+    const cl: Client = { sock, inb: Buffer.alloc(0), out: new Buf(256), subscribed: false, dirGen: 0xffffffff, dead: false, tcp, activeNs: now, held: false };
     this.clients.add(cl);
     sock.on("data", (d: Buffer) => this.readClient(cl, d));
+    sock.on("drain", () => this.onDrain(cl));
     sock.on("error", () => this.kill(cl));
     sock.on("close", () => this.kill(cl));
     sock.on("end", () => this.kill(cl));
+    return true;
+  }
+
+  /** Close clients that have not subscribed and have been idle for IDLE_NS
+   * (no request, no output taken): idle or half-open connections must not
+   * hold the 64 slots. */
+  sweepIdle(now: number): void {
+    for (const c of this.clients) if (!c.subscribed && now - c.activeNs >= IDLE_NS) this.kill(c);
   }
 
   private kill(cl: Client): void {
@@ -206,21 +232,32 @@ export class Daemon {
     this.clients.delete(cl);
   }
 
+  /** Unread output: what the socket has not taken yet, plus what is
+   * buffered here. */
+  pending(cl: Client): number {
+    return cl.sock.writableLength + cl.out.len;
+  }
+
   private flush(cl: Client): void {
-    if (cl.dead) return;
-    // Zig drops a client whose unsent output exceeds MAX_OUT after a
-    // non-blocking write. Bun queues a write without trying the socket first,
-    // so judge only what is still queued from earlier writes: a client that
-    // reads one big answer (up to a 16 MiB frame) is served, one that stops
-    // reading is dropped at the next write.
-    if (cl.sock.writableLength > MAX_OUT) {
-      this.kill(cl);
-      return;
-    }
-    if (cl.out.len > 0) {
-      cl.sock.write(cl.out.toBytes());
-      cl.out.clear();
-    }
+    if (cl.dead || cl.out.len === 0) return;
+    const big = cl.out.len > 4 << 20;
+    cl.sock.write(cl.out.toBytes(), (err) => {
+      if (!err) cl.activeNs = sys.monoNs();
+      // a big answer left megabytes of garbage: collect it now rather than
+      // whenever the heap next grows (rare; a full collection costs ms)
+      if (big) Bun.gc(true);
+    });
+    if (big) cl.out = new Buf(4096);
+    else cl.out.clear();
+  }
+
+  /** The socket took its queued output: answer the requests held back. */
+  private onDrain(cl: Client): void {
+    cl.activeNs = sys.monoNs();
+    if (!cl.held || cl.dead) return;
+    cl.held = false;
+    cl.sock.resume();
+    this.answer(cl);
   }
 
   // ------------------------------------------------------------ requests
@@ -228,17 +265,28 @@ export class Daemon {
   private readClient(cl: Client, d: Buffer): void {
     if (cl.dead) return;
     cl.inb = cl.inb.length === 0 ? d : Buffer.concat([cl.inb, d]);
-    if (cl.inb.length > MAX_IN) {
-      this.kill(cl);
-      return;
-    }
+    this.answer(cl);
+  }
+
+  /** Answer buffered requests while the client's unread output allows; over
+   * MAX_OUT, stop reading its socket (back-pressure) until it drains. At
+   * most one request frame (header plus 1 MiB) is buffered beyond that. */
+  answer(cl: Client): void {
     let start = 0;
     const b = cl.inb;
-    while (b.length - start >= 4) {
+    while (!cl.dead && b.length - start >= 4) {
       const len = b.readUInt32LE(start);
-      if (len === 0 || len > MAX_IN) {
+      if (len === 0 || len > MAX_REQ) {
         this.kill(cl);
         return;
+      }
+      if (this.pending(cl) > MAX_OUT) {
+        this.flush(cl);
+        if (!cl.held) {
+          cl.held = true;
+          cl.sock.pause();
+        }
+        break;
       }
       if (b.length - start < 4 + len) break;
       const ty = b[start + 4]!;
@@ -254,17 +302,16 @@ export class Daemon {
         proto.end(cl.out, at);
       }
       start += 4 + len;
-      // A client that pipelines requests without reading the answers must
-      // not grow the daemon's memory (hostile-client q-big-answer: 133 ->
-      // 499 MB): once the answers pass the cap, hand them to the socket,
-      // which drops the client at the next one if they stay unread (O3).
-      if (cl.out.len > MAX_OUT) {
-        this.flush(cl);
-        if (cl.dead) return;
-      }
+      cl.activeNs = sys.monoNs();
     }
-    cl.inb = start === b.length ? Buffer.alloc(0) : Buffer.from(b.subarray(start));
+    if (cl.dead) return;
+    cl.inb = start === b.length ? Buffer.alloc(0) : start === 0 ? b : Buffer.from(b.subarray(start));
     this.flush(cl);
+    // over the cap with a frame still to come: wait for the drain
+    if (!cl.held && this.pending(cl) > MAX_OUT) {
+      cl.held = true;
+      cl.sock.pause();
+    }
   }
 
   private handle(cl: Client, ty: number, payload: Uint8Array): void {
@@ -305,6 +352,15 @@ export class Daemon {
         proto.end(cl.out, at);
         return;
       }
+      case proto.Req.procs:
+        this.answerProcs(cl, payload);
+        return;
+      case proto.Req.sensors: {
+        const at = proto.begin(cl.out, proto.Resp.sensors);
+        cl.out.bytes(sys.utf8(`t=${this.sample.t}\n\n${this.col.sensorList(this.sample)}`));
+        proto.end(cl.out, at);
+        return;
+      }
       case proto.Req.job_series: {
         const r = new Reader(payload);
         const key = proto.readStr16(r);
@@ -315,6 +371,42 @@ export class Daemon {
       default:
         throw new ReqError("UnknownRequest");
     }
+  }
+
+  /** CPU package power for the Linux per-process energy estimate. */
+  cpuWatts(): number | null {
+    for (const name of ["p.pkg", "p.apu.cpu"]) {
+      const id = this.reg.find(name);
+      if (id === null) continue;
+      const v = this.sample.get(id);
+      if (v === MISSING) continue;
+      return v / this.reg.get(id).scale;
+    }
+    return null;
+  }
+
+  /** Answer a process request. A cold start (nobody asked in the last 10 s)
+   * scans once and answers without rates (window=0); clients ask again a
+   * second later. The daemon never sleeps for a client. */
+  private answerProcs(cl: Client, payload: Uint8Array): void {
+    const kraw = payload.length >= 1 ? payload[0]! : 0;
+    const n = payload.length >= 3 ? payload[1]! | (payload[2]! << 8) : 20;
+    const key = kraw < 5 && this.procs.keys()[kraw] ? kraw : 0;
+    const now = sys.monoNs();
+    if (key === 3) this.procs.wantNet(now);
+    if (now >= this.procsUntilNs || this.procs.lastNs === 0) {
+      this.procs.reset();
+      this.procs.scan(now, this.cpuWatts());
+    } else if (now - this.procs.lastNs >= PROCS_PERIOD_NS) {
+      // a second request before the next tick: fresh rates
+      this.procs.scan(now, this.cpuWatts());
+    }
+    this.procsUntilNs = sys.monoNs() + 10e9;
+    const pa = this.cfg.proc_args;
+    const args = pa === "all" ? true : pa === "none" ? false : !cl.tcp;
+    const at = proto.begin(cl.out, proto.Resp.procs);
+    this.procs.write(cl.out, key, Math.max(n, 1), args);
+    proto.end(cl.out, at);
   }
 
   private directory(): Uint8Array {
@@ -430,6 +522,12 @@ export class Daemon {
         sys.eprint(`vitals: jobs: ${sys.errName(e)}\n`);
       }
     }
+    // processes: every tick while asked, but at most every 2 s (a scan reads
+    // a file or two per process)
+    const pn = sys.monoNs();
+    if (pn < this.procsUntilNs && pn - this.procs.lastNs >= PROCS_PERIOD_NS - 100e6) this.procs.scan(pn, this.cpuWatts());
+    // nobody is asking any more: drop the kept /proc fds and old readings
+    if (pn >= this.procsUntilNs && this.procs.lastNs !== 0) this.procs.reset();
     this.db.append(t, this.sample.vals);
     this.sampleNsTotal += sys.monoNs() - t0;
     this.ticks++;
@@ -443,9 +541,15 @@ export class Daemon {
       } catch {}
       this.lastInfoNs = sys.monoNs();
     }
+    this.sweepIdle(sys.monoNs());
     let liveBytes: Uint8Array | null = null;
     for (const cl of this.clients) {
       if (!cl.subscribed || cl.dead) continue;
+      // a subscriber that stopped reading
+      if (this.pending(cl) > MAX_OUT) {
+        this.kill(cl);
+        continue;
+      }
       if (cl.dirGen !== this.reg.generation) {
         cl.out.bytes(this.directory());
         cl.dirGen = this.reg.generation;

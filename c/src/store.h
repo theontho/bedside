@@ -92,6 +92,24 @@ int rollup_into(scratch_t *s, const char *root, const tier_t *tier, int64_t raw_
 
 int64_t rescale(int64_t v, uint32_t from, uint32_t to);
 
+/* Pre-aggregated buckets for one series (e.g. imported rollups): n, min, avg
+ * and max at `interval` seconds per bucket from `start`; n <= 0 = absent. */
+typedef struct {
+    const char *name;
+    size_t name_len;
+    uint32_t scale;
+    int64_t start;
+    uint32_t interval;
+    size_t len;
+    const int64_t *n, *min, *avg, *max;
+} bucket_series_t;
+
+/* Merge buckets into the `tier` chunks they fall in (store.zig mergeBuckets):
+ * input buckets are combined into tier buckets (n summed, n-weighted avg,
+ * min of mins, max of maxes); tier buckets that receive input are replaced,
+ * others kept. 0, or -errno when a chunk cannot be written. */
+int merge_buckets(scratch_t *s, const char *root, const tier_t *tier, const bucket_series_t *in, size_t nin);
+
 /* ------------------------------------------------------------ queries */
 
 typedef struct {

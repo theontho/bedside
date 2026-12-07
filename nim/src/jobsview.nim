@@ -194,7 +194,7 @@ proc draw*(v: View, s: Screen, host: string, connected: bool, tracked: int) =
     if y + 2 >= s.h: break
     discard s.text(0, y, name(r), stBold, nameW)
     var x = nameW + 1
-    discard s.text(x, y, r.who & " " & r.lease, stDim, max(0, w - x))
+    discard s.text(x, y, cutText(r.who & " " & r.lease, 256), stDim, max(0, w - x))
     let wall = dur(r.wall)
     if w > wall.len: discard s.text(w - wall.len, y, wall, stDim, wall.len)
     inc y

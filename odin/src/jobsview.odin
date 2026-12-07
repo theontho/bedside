@@ -224,7 +224,8 @@ jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, trac
 		if y + 2 >= s.h do break
 		scr_text(s, 0, y, row_name(&r), ST_BOLD, name_w)
 		x := name_w + 1
-		scr_text(s, x, y, tprintf("%s %s", r.as, r.lease), ST_DIM, max(w - x, 0))
+		lb: [256]u8
+		scr_text(s, x, y, fmt_cut(lb[:], tprintf("%s %s", r.as, r.lease)), ST_DIM, max(w - x, 0))
 		wall := dur(r.wall)
 		if w > len(wall) do scr_text(s, w - len(wall), y, wall, ST_DIM, len(wall))
 		y += 1

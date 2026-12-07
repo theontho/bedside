@@ -556,7 +556,7 @@ suite "fleet":
     let f = newFleet([Host(name: "local", address: "/x"), Host(name: "mac", address: "/y")])
     f.hosts[0].info.set("host=MacBookPro\n")
     f.hosts[1].info.set("host=MacBookPro\n")
-    f.markDup(f.hosts[1])
+    f.markDups()
     check not f.hosts[0].dup and f.hosts[1].dup
 
 # ---------------------------------------------------------------- jobs view
@@ -1468,3 +1468,107 @@ suite "fleet scrolling (Zig main)":
     s.clear()
     fleet.draw(f, s, "")
     check "+4 not shown" in screenRow(s, s.h - 1)
+
+# ---------------------------------------------------------------- zig-fixes2
+
+proc asciiRow(sc: Screen, y: int): string =
+  ## One screen row as ASCII ('?' for anything else), for column checks.
+  for x in 0 ..< sc.w:
+    let ch = sc.back[y * sc.w + x].ch
+    result.add(if ch < 128: char(ch) else: '?')
+
+suite "zig-fixes2":
+  test "cutText keeps what fits and ends a cut text with an ellipsis":
+    check cutText("abc 12", 10) == "abc 12"
+    check cutText("0123456789", 10) == "0123456789"   # exactly full
+    check cutText("0123456789a", 10) == "0123456…"
+    # never inside a character: "é" (2 bytes) would straddle byte 7
+    check cutText("abcdefééé", 10) == "abcdef…"
+    check cutText("€€€€", 10) == "€€…"
+    check cutText("abc", 2) == "a"
+
+  test "a status message too long for its buffer is cut with an ellipsis, not dropped":
+    # regression (Z6/RC2): a status over 128 bytes was emptied, so "cannot
+    # connect to …" never showed for a long address
+    let app = fakeApp(false)
+    let address = "/private/var/folders/xy/" & repeat("d", 120) & "/T/vitals-parity/host-unknown/vitals.sock"
+    app.setStatus("cannot connect to nope (" & address & "); retrying in 1s (r now)")
+    check app.statusMsg.startsWith("cannot connect to nope (/private")
+    check app.statusMsg.endsWith("retrying in 1s (r now)")
+    app.setStatus("cannot connect to " & repeat("€", 300))
+    let m2 = app.statusMsg
+    check m2.len <= statusMax and m2.len > statusMax - 6
+    check m2.endsWith("€…")
+
+  test "leaving the btop view stops the process and sensor requests":
+    # regression: wantProcs was reset only when the btop view drew, so after
+    # `b` (classic) or `j` (jobs) the TUI kept asking every interval
+    let app = fakeApp(false)
+    fakePanels(app)
+    app.scr.resize(200, 55)
+    tui.draw(app)
+    check app.pv.wantProcs and app.pv.wantSensors
+    app.style = asClassic
+    tui.draw(app)
+    check not app.pv.wantProcs and not app.pv.wantSensors
+    # the sort keys do nothing in the classic view
+    let before = app.pv.key
+    discard app.onKeys("m")
+    check app.pv.key == before
+    app.style = asBtop
+    tui.draw(app)
+    check app.pv.wantProcs
+    app.showJobs = true
+    tui.draw(app)
+    check not app.pv.wantProcs and not app.pv.wantSensors
+    app.showJobs = false
+    # `o` hides the boxes
+    app.panelsFlip = true
+    tui.draw(app)
+    check not app.pv.wantProcs and not app.pv.wantSensors
+    app.panelsFlip = false
+    tui.draw(app)
+    check app.pv.wantProcs
+    # too small to draw anything
+    app.scr.resize(10, 1)
+    tui.draw(app)
+    check not app.pv.wantProcs and not app.pv.wantSensors
+
+  test "process box below 35 columns: the header lines up with the rows":
+    # regression: without the pid column the header drew its titles from
+    # x = 0 and then wrote "Program" over them
+    let app = fakeApp(false)
+    fakePanels(app)
+    for w in [22, 28, 30, 34, 36, 40, 60]:
+      app.scr.resize(w, 12)
+      app.scr.clear()
+      procBox(app, btop.Rect(x: 0, y: 0, w: w, h: 12))
+      let head = asciiRow(app.scr, 1)
+      let row = asciiRow(app.scr, 2)
+      # fakePanels' first row: cpu 99.5, name sshd-session
+      check head.find("Cpu%") >= 0 and head.find("Cpu%") == row.find("99.5")
+      check head.find("Program") >= 0 and head.find("Program") == row.find("sshd-session")
+
+  test "fleet: the top process name is cut to 32 bytes on a character boundary":
+    # regression (Zig RC1): 32 characters could be more than 32 bytes
+    let f = newFleet([Host(name: "local", address: "/x")])
+    let h = f.hosts[0]
+    let cases = [(repeat("Ä", 20), repeat("Ä", 16)),     # 2-byte: 32 bytes exactly
+                 (repeat("€", 20), repeat("€", 10)),     # 3-byte: 30, not 33
+                 (repeat("\u{1f600}", 9), repeat("\u{1f600}", 8)),  # 4-byte: 32
+                 (repeat("a", 40), repeat("a", 32)),
+                 (repeat("x", 31) & "Ä", repeat("x", 31)),    # a character straddling byte 32
+                 ("short Ä", "short Ä")]
+    for cs in cases:
+      feedHost(f, h, [('P', "sort=cpu\n\n1\troot\t50\t\t\t\t\t\t\t" & cs[0] & "\t\n")])
+      check h.topName == cs[1]
+
+  test "fleet: duplicate hosts do not depend on which info frame arrives first":
+    # regression (Zig RC3): the later entry's info arriving first left both shown
+    for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]]:
+      let f = newFleet([Host(name: "local", address: "/x"), Host(name: "mac", address: "/y"),
+                        Host(name: "other", address: "/z")])
+      let names = ["host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"]
+      for i in order: feedHost(f, f.hosts[i], [('I', names[i])])
+      check not f.hosts[0].dup and f.hosts[1].dup and not f.hosts[2].dup
+      check not f.hosts[1].hasConn

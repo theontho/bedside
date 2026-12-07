@@ -5,6 +5,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "daemon.h"
 #include "jobs.h"
 #include "json.h"
 #include "series.h"
@@ -161,6 +162,7 @@ eparams_t source_params(const source_t *s) {
 }
 
 int source_query(source_t *s, const str_t *names, size_t n, int64_t start, int64_t end, uint32_t step, rframe_t *f, buf_t *own) {
+    s->err = NULL;
     if (s->has_conn) {
         buf_t b = {0};
         encode_query(&b, start, end, step, names, n);
@@ -175,6 +177,8 @@ int source_query(source_t *s, const str_t *names, size_t n, int64_t start, int64
         }
         return 0;
     }
+    /* the daemon's limits: a huge --since must not allocate gigabytes */
+    if ((s->err = check_query(start, end, step, names, n))) return -1;
     tier_t tier = pick_tier(&s->cfg->tiers, start, step, now_s());
     result_t res;
     result_init(&res, names, n, start, end, step, tier.name);
@@ -381,7 +385,7 @@ int cmd_summary(config_t *cfg, const char *host, const char *since_arg, bool as_
         buf_t own = {0};
         if (source_query(&src, &nm, 1, start, now, step, &f, &own)) {
             buf_free(&own);
-            eprint("vitals: query failed\n");
+            eprint("vitals: %s\n", src.err ? src.err : "query failed");
             rc = 1;
             break;
         }
@@ -572,9 +576,18 @@ int cmd_jobs(config_t *cfg, const char *host, const char *since_arg, const char 
             return 1;
         }
     }
+    /* the reply comes from the socket or the network: anything but a JSON
+     * object is Corrupt */
     jval_t v;
     if (json_parse((const char *)text.p, text.len, &v)) {
-        eprint("vitals: SyntaxError\n");
+        eprint("vitals: Corrupt\n");
+        buf_free(&text);
+        source_close(&src);
+        return 1;
+    }
+    if (v.type != J_OBJ) {
+        json_free(&v);
+        eprint("vitals: Corrupt\n");
         buf_free(&text);
         source_close(&src);
         return 1;
@@ -714,6 +727,12 @@ int cmd_export(config_t *cfg, const char *host, const char *since_arg, const cha
     if (step < src.interval) step = src.interval;
     if (div_floor(span, step) > 200000) step = pick_step(src.interval, span, 200000);
     int64_t start = start_raw - mod_floor(start_raw, step);
+    /* before the columns are allocated (daemon or not) */
+    const char *bad = check_query(start, end, step, NULL, 0);
+    if (bad) {
+        eprint("vitals: %s\n", bad);
+        goto done;
+    }
     if (metrics) {
         mcopy = xstrdup(metrics);
         names = xmalloc((strlen(metrics) / 2 + 2) * sizeof *names);
@@ -739,7 +758,7 @@ int cmd_export(config_t *cfg, const char *host, const char *since_arg, const cha
         buf_t own = {0};
         if (source_query(&src, &names[c], 1, start, end, step, &f, &own)) {
             buf_free(&own);
-            eprint("vitals: query failed\n");
+            eprint("vitals: %s\n", src.err ? src.err : "query failed");
             goto done;
         }
         if (f.ns > 0) {

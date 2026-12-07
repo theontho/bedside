@@ -5,6 +5,8 @@
 #include <fcntl.h>
 #include <math.h>
 #include <netdb.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -22,6 +24,8 @@ static const char *const prefill_names[] = {"cpu",     "mem.used", "mem.total", 
 fleet_t *fleet_new(const host_t *hosts, size_t n) {
     fleet_t *f = xcalloc(1, sizeof *f);
     f->n = n < FLEET_MAX_HOSTS ? n : FLEET_MAX_HOSTS;
+    f->extra = n - f->n;
+    f->grid.cols = 1;
     f->hosts = xcalloc(f->n ? f->n : 1, sizeof *f->hosts);
     for (size_t i = 0; i < f->n; i++) {
         fhost_t *h = &f->hosts[i];
@@ -44,6 +48,71 @@ void fleet_free(fleet_t *f) {
 
 /* ------------------------------------------------------------ connections */
 
+/* A name lookup on its own thread, so slow DNS never freezes the UI. The
+ * fleet abandons a lookup it no longer wants; whichever side finishes last
+ * frees it (state: running -> done or abandoned). */
+enum { RES_RUNNING, RES_DONE, RES_ABANDONED };
+struct resolve {
+    atomic_int state;
+    char host[256], port[16];
+    size_t n;
+    struct sockaddr_storage addrs[FLEET_MAX_ADDRS];
+    socklen_t lens[FLEET_MAX_ADDRS];
+    int fams[FLEET_MAX_ADDRS];
+};
+
+static void res_lookup(struct resolve *r) {
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(r->host, r->port, &hints, &res) != 0 || !res) return;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (r->n == FLEET_MAX_ADDRS) break;
+        if (!ai->ai_addr || ai->ai_addrlen > sizeof(struct sockaddr_storage)) continue;
+        memset(&r->addrs[r->n], 0, sizeof r->addrs[r->n]);
+        memcpy(&r->addrs[r->n], ai->ai_addr, ai->ai_addrlen);
+        r->lens[r->n] = ai->ai_addrlen;
+        r->fams[r->n] = ai->ai_family;
+        r->n++;
+    }
+    freeaddrinfo(res);
+}
+
+static void *res_run(void *arg) {
+    struct resolve *r = arg;
+    res_lookup(r);
+    /* the fleet gave up on it meanwhile: free it here */
+    int want = RES_RUNNING;
+    if (!atomic_compare_exchange_strong(&r->state, &want, RES_DONE)) free(r);
+    return NULL;
+}
+
+static struct resolve *res_start(const char *host, const char *port) {
+    struct resolve *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    atomic_init(&r->state, RES_RUNNING);
+    snprintf(r->host, sizeof r->host, "%s", host);
+    snprintf(r->port, sizeof r->port, "%s", port);
+    pthread_t th;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &at, res_run, r);
+    pthread_attr_destroy(&at);
+    if (rc != 0) {
+        /* no thread: resolve here (blocking, as before) */
+        res_lookup(r);
+        atomic_store(&r->state, RES_DONE);
+    }
+    return r;
+}
+
+/* The fleet no longer wants the answer. */
+static void res_abandon(struct resolve *r) {
+    int want = RES_RUNNING;
+    if (!atomic_compare_exchange_strong(&r->state, &want, RES_ABANDONED)) free(r);
+}
+
 static void schedule(fhost_t *h) {
     h->backoff_ms = h->backoff_ms == 0 ? 1000 : (h->backoff_ms * 2 < 10000 ? h->backoff_ms * 2 : 10000);
     h->reconnect_at_ns = mono_ns() + h->backoff_ms * 1000000ull;
@@ -53,16 +122,19 @@ static void schedule(fhost_t *h) {
 static void failed(fhost_t *h) {
     if (h->pend_fd >= 0) close(h->pend_fd);
     h->pend_fd = -1;
+    if (h->res) res_abandon(h->res);
+    h->res = NULL;
     schedule(h);
 }
 
-static void lost(fhost_t *h) {
+void fleet_lost(fhost_t *h) {
     if (h->has_conn) conn_close(&h->conn);
     h->has_conn = false;
     schedule(h);
 }
+#define lost fleet_lost
 
-static void established(fhost_t *h, int fd) {
+void fleet_established(fhost_t *h, int fd) {
     conn_init(&h->conn, fd);
     h->has_conn = true;
     buf_t b = {0};
@@ -77,14 +149,67 @@ static void established(fhost_t *h, int fd) {
         return;
     }
     h->state = FS_LIVE;
+    h->live_seen = false;
     h->prefilled = false;
     h->filled = false;
     h->backoff_ms = 0;
     h->reconnect_at_ns = 0;
     h->last_frame_ns = mono_ns();
 }
+#define established fleet_established
 
-static void start_connect(fhost_t *h) {
+/* Non-blocking connect to the next address of the lookup; every address
+ * failed: down (retried with backoff). */
+void fleet_connect_next(fleet_t *f, fhost_t *h) {
+    (void)f;
+    for (; h->addr_i < h->n_addrs; h->addr_i++) {
+        size_t i = h->addr_i;
+        int fd = socket(h->fams[i], SOCK_STREAM, 0);
+        if (fd < 0) continue;
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        int fl = fcntl(fd, F_GETFL);
+        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        int cr = connect(fd, (const struct sockaddr *)&h->addrs[i], h->lens[i]);
+        int err = errno;
+        if (cr == 0) {
+            fcntl(fd, F_SETFL, fl);
+            established(h, fd);
+            return;
+        }
+        if (err != EINPROGRESS) {
+            close(fd);
+            continue;
+        }
+        h->pend_fd = fd;
+        h->pend_until_ns = mono_ns() + 3000000000ull;
+        return;
+    }
+    failed(h);
+}
+
+/* The pending connect failed or timed out: the next address, if any. */
+static void pend_failed(fleet_t *f, fhost_t *h) {
+    if (h->pend_fd >= 0) close(h->pend_fd);
+    h->pend_fd = -1;
+    h->addr_i++;
+    fleet_connect_next(f, h);
+}
+
+/* A finished lookup: connect to its first address. */
+static void take_resolve(fleet_t *f, fhost_t *h) {
+    struct resolve *r = h->res;
+    if (!r || atomic_load(&r->state) != RES_DONE) return;
+    h->res = NULL;
+    h->n_addrs = r->n;
+    memcpy(h->addrs, r->addrs, r->n * sizeof *r->addrs);
+    memcpy(h->lens, r->lens, r->n * sizeof *r->lens);
+    memcpy(h->fams, r->fams, r->n * sizeof *r->fams);
+    free(r);
+    h->addr_i = 0;
+    fleet_connect_next(f, h);
+}
+
+static void start_connect(fleet_t *f, fhost_t *h) {
     h->state = FS_CONNECTING;
     const char *addr = h->addr;
     const char *path = starts_with(addr, "unix:") ? addr + 5 : addr;
@@ -94,51 +219,29 @@ static void start_connect(fhost_t *h) {
         else established(h, fd);
         return;
     }
-    char host[256], port[16] = "7777";
     const char *colon = strrchr(addr, ':');
+    const char *hp = addr, *pp = colon ? colon + 1 : "7777";
     size_t hl = colon ? (size_t)(colon - addr) : strlen(addr);
-    if (hl >= sizeof host || (colon && strlen(colon + 1) >= sizeof port)) {
+    /* std.mem.trim(host, "[]") */
+    while (hl > 0 && (*hp == '[' || *hp == ']')) hp++, hl--;
+    while (hl > 0 && (hp[hl - 1] == '[' || hp[hl - 1] == ']')) hl--;
+    char host[256], port[16];
+    if (hl >= sizeof host || strlen(pp) >= sizeof port) {
         failed(h);
         return;
     }
-    memcpy(host, addr, hl);
+    memcpy(host, hp, hl);
     host[hl] = 0;
-    if (colon) snprintf(port, sizeof port, "%s", colon + 1);
-    char *hp = host;
-    while (*hp == '[' || *hp == ']') hp++;
-    size_t n = strlen(hp);
-    while (n > 0 && (hp[n - 1] == ']' || hp[n - 1] == '[')) hp[--n] = 0;
-    struct addrinfo hints, *res = NULL;
-    memset(&hints, 0, sizeof hints);
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(hp, port, &hints, &res) != 0 || !res) {
+    snprintf(port, sizeof port, "%s", pp);
+    /* resolved again on every attempt (addresses change); the answer is
+     * picked up by tick() */
+    h->res = res_start(host, port);
+    if (!h->res) {
         failed(h);
         return;
     }
-    int fd = socket(res->ai_family, SOCK_STREAM, 0);
-    if (fd < 0) {
-        freeaddrinfo(res);
-        failed(h);
-        return;
-    }
-    fcntl(fd, F_SETFD, FD_CLOEXEC);
-    int fl = fcntl(fd, F_GETFL);
-    fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-    int cr = connect(fd, res->ai_addr, res->ai_addrlen);
-    int err = errno;
-    freeaddrinfo(res);
-    if (cr == 0) {
-        fcntl(fd, F_SETFL, fl);
-        established(h, fd);
-        return;
-    }
-    if (err != EINPROGRESS) {
-        close(fd);
-        failed(h);
-        return;
-    }
-    h->pend_fd = fd;
-    h->pend_until_ns = mono_ns() + 3000000000ull;
+    h->pend_until_ns = mono_ns() + 10000000000ull;
+    take_resolve(f, h);
 }
 
 void fleet_open(fleet_t *f) {
@@ -147,7 +250,7 @@ void fleet_open(fleet_t *f) {
         fhost_t *h = &f->hosts[i];
         h->backoff_ms = 0;
         h->reconnect_at_ns = 0;
-        if (!h->has_conn && h->pend_fd < 0 && !h->dup) start_connect(h);
+        if (!h->has_conn && h->pend_fd < 0 && !h->res && !h->dup) start_connect(f, h);
     }
 }
 
@@ -159,6 +262,8 @@ void fleet_close(fleet_t *f) {
         h->has_conn = false;
         if (h->pend_fd >= 0) close(h->pend_fd);
         h->pend_fd = -1;
+        if (h->res) res_abandon(h->res);
+        h->res = NULL;
         h->reconnect_at_ns = 0;
         h->state = FS_IDLE;
     }
@@ -290,7 +395,9 @@ static void on_directory(fhost_t *h, const uint8_t *p, size_t len) {
     dir_index(&h->dir);
 }
 
-static void on_live(fhost_t *h, const uint8_t *p, size_t len) {
+void fleet_on_live(fhost_t *h, const uint8_t *p, size_t len);
+#define on_live fleet_on_live
+void fleet_on_live(fhost_t *h, const uint8_t *p, size_t len) {
     rd_t r = rd_init(p, len);
     int64_t t;
     uint16_t n;
@@ -302,7 +409,23 @@ static void on_live(fhost_t *h, const uint8_t *p, size_t len) {
     }
     h->last_t = t;
     h->have = true;
+    h->live_seen = true;
     fleet_push_hist(h);
+}
+
+static void on_top(fhost_t *h, const uint8_t *p, size_t len) {
+    phdr_t hdr;
+    prow_t row;
+    if (procs_parse((const char *)p, len, &hdr, &row, 1) == 0) {
+        h->top_len = 0;
+        return;
+    }
+    size_t n = ucut(row.name.p, row.name.n, 32);
+    memcpy(h->top_name, row.name.p, n);
+    h->top_name[n] = 0;
+    h->top_len = n;
+    h->has_top_cpu = row.has_cpu;
+    h->top_cpu = row.cpu;
 }
 
 static void drain(fleet_t *f, fhost_t *h) {
@@ -317,6 +440,7 @@ static void drain(fleet_t *f, fhost_t *h) {
             break;
         case 'L': on_live(h, p, n); break;
         case 'R': on_result(h, p, n); break;
+        case 'P': on_top(h, p, n); break;
         case 'I': {
             info_set(&h->info, (const char *)p, n);
             double iv = info_num(&h->info, "interval");
@@ -341,7 +465,7 @@ bool fleet_handle(fleet_t *f, const struct pollfd *pfds, size_t n) {
             socklen_t elen = sizeof err;
             getsockopt(h->pend_fd, SOL_SOCKET, SO_ERROR, &err, &elen);
             if (err != 0 || (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                failed(h);
+                pend_failed(f, h);
                 continue;
             }
             int fd = h->pend_fd;
@@ -372,9 +496,23 @@ bool fleet_tick(fleet_t *f) {
     for (size_t i = 0; i < f->n; i++) {
         fhost_t *h = &f->hosts[i];
         if (h->dup) continue;
+        if (h->res) {
+            take_resolve(f, h);
+            if (!h->res) changed = true;
+            else if (now >= h->pend_until_ns) {
+                failed(h); /* a lookup that does not finish */
+                changed = true;
+            }
+        }
         if (h->pend_fd >= 0 && now >= h->pend_until_ns) {
-            failed(h);
+            pend_failed(f, h);
             changed = true;
+        }
+        const char *pk = info_get(&h->info, "procs");
+        if (h->has_conn && h->have && pk && pk[0] && (now < h->top_req_ns ? 0 : now - h->top_req_ns) >= 5000000000ull) {
+            h->top_req_ns = now;
+            static const uint8_t req[8] = {4, 0, 0, 0, 'p', 0, 1, 0}; /* cpu, n = 1 */
+            conn_send(&h->conn, req, 8);
         }
         if (h->has_conn) {
             uint64_t quiet = 3ull * h->interval_s * 1000000000ull;
@@ -386,7 +524,7 @@ bool fleet_tick(fleet_t *f) {
         }
         if (!h->has_conn && h->pend_fd < 0 && h->reconnect_at_ns != 0 && now >= h->reconnect_at_ns) {
             h->reconnect_at_ns = 0;
-            start_connect(h);
+            start_connect(f, h);
             changed = true;
         }
     }
@@ -401,6 +539,8 @@ int fleet_timeout_ms(fleet_t *f) {
         fhost_t *h = &f->hosts[i];
         if (h->reconnect_at_ns != 0) t = minz(t, subz(h->reconnect_at_ns, now));
         if (h->pend_fd >= 0) t = minz(t, subz(h->pend_until_ns, now));
+        /* a lookup is checked for its answer every 50 ms */
+        if (h->res) t = minz(t, 50000000ull);
     }
     return (int)(t / 1000000ull + 1);
 }
@@ -408,20 +548,25 @@ int fleet_timeout_ms(fleet_t *f) {
 void fleet_gather(fleet_t *f, uint64_t ms) {
     uint64_t until = mono_ns() + ms * 1000000ull;
     while (mono_ns() < until) {
-        bool done = true;
+        bool done = true, resolving = false;
         for (size_t i = 0; i < f->n; i++) {
             fhost_t *h = &f->hosts[i];
-            if (!h->dup && !(h->have && h->filled) && h->state != FS_DOWN) done = false;
+            if (!h->dup && !(h->live_seen && h->filled) && h->state != FS_DOWN) done = false;
+            if (h->res) {
+                take_resolve(f, h);
+                resolving = resolving || h->res;
+            }
         }
         if (done) break;
         struct pollfd pfds[FLEET_MAX_HOSTS];
         size_t n = fleet_fds(f, pfds, FLEET_MAX_HOSTS);
-        if (n == 0) break;
-        poll(pfds, (nfds_t)n, 100);
+        if (n == 0 && !resolving) break;
+        poll(pfds, (nfds_t)n, resolving ? 20 : 100);
         fleet_handle(f, pfds, n);
+        /* only pending-connect timeouts here: no reconnects in a dump */
         uint64_t now = mono_ns();
         for (size_t i = 0; i < f->n; i++)
-            if (f->hosts[i].pend_fd >= 0 && now >= f->hosts[i].pend_until_ns) failed(&f->hosts[i]);
+            if (f->hosts[i].pend_fd >= 0 && now >= f->hosts[i].pend_until_ns) pend_failed(f, &f->hosts[i]);
     }
 }
 
@@ -568,18 +713,22 @@ static const char *host_label(fhost_t *h) {
     return masked(h->pbuf, sizeof h->pbuf, 1, "host ", h->idx + 1, n ? n : h->name);
 }
 
-static const char *state_label(const fhost_t *h, char *buf, size_t cap, bool *warn) {
+const char *fleet_state_label(const fhost_t *h, char *buf, size_t cap, bool *warn) {
     uint64_t now = mono_ns();
     *warn = false;
     switch (h->state) {
     case FS_LIVE:
-        if (h->have) {
+        if (h->have && h->live_seen) {
             uint64_t age = subz(now, h->last_frame_ns) / 1000000000ull;
             if (age > 2ull * h->interval_s) {
                 *warn = true;
                 return fmtb(buf, cap, "%llus ago", (unsigned long long)age);
             }
             return "live";
+        }
+        if (h->have) {
+            *warn = true;
+            return "reconnected · waiting…";
         }
         return "loading…";
     case FS_CONNECTING: return "connecting…";
@@ -667,8 +816,8 @@ static void ram_row(freg_t g, const dir_t *d) {
 
 static void info_row(freg_t g, fhost_t *h) {
     const dir_t *d = &h->dir;
-    char bufs[4][48];
-    const char *parts[4];
+    char bufs[5][48];
+    const char *parts[5];
     size_t np = 0;
     double rx = 0, tx = 0, disk = nil(), tmax = nil();
     bool any_net = false;
@@ -713,6 +862,12 @@ static void info_row(freg_t g, fhost_t *h) {
     double l = dir_get(d, "load1");
     if (has(l)) {
         parts[np] = fmtb(bufs[np], 48, "load %s", zd(l, 1));
+        np++;
+    }
+    /* the busiest process (its name hidden at privacy 2) */
+    if (h->top_len > 0 && h->has_top_cpu) {
+        parts[np] = g_privacy >= 2 ? fmtb(bufs[np], 48, "top %s%%", zd(h->top_cpu, 0))
+                                   : fmtb(bufs[np], 48, "top %s %s%%", h->top_name, zd(h->top_cpu, 0));
         np++;
     }
     size_t x = 0;
@@ -797,7 +952,7 @@ static void host_box(screen_t *s, frect_t r, fhost_t *h, size_t i) {
     x += tag(s, r, x, 0, col, ts, 2);
     char sb[64];
     bool warn;
-    const char *sl = state_label(h, sb, sizeof sb, &warn);
+    const char *sl = fleet_state_label(h, sb, sizeof sb, &warn);
     double pw = nil();
     if (h->have) {
         look_t l = look_dir(&h->dir);
@@ -850,49 +1005,113 @@ static void host_box(screen_t *s, frect_t r, fhost_t *h, size_t i) {
     body(in, h);
 }
 
-void fleet_draw(fleet_t *f, screen_t *s, const char *status, size_t status_len) {
-    fhost_t *vis[FLEET_MAX_HOSTS];
+size_t fgrid_row_h(fgrid_t g, size_t ri) {
+    if (g.vis == 0) return 0;
+    return g.avail / g.vis + (ri < g.avail % g.vis ? 1 : 0);
+}
+
+fgrid_t fleet_grid_for(size_t w, size_t h, size_t n, size_t scroll) {
+    /* columns: in a short pane (under 24 rows) the hosts sit side by side,
+     * as many as get 32 columns each; otherwise two on wide screens, or when
+     * one column would leave boxes shorter than their content */
+    fgrid_t g = {1, 0, 0, 0, 0, h >= 12};
+    g.avail = g.footer ? h - 1 : h;
+    if (n == 0) g.cols = 1;
+    else if (h < 24) {
+        g.cols = w / 32;
+        if (g.cols < 1) g.cols = 1;
+        if (g.cols > n) g.cols = n;
+    } else g.cols = n >= 2 && (w >= 160 || (w >= 100 && g.avail / n < 6)) ? 2 : 1;
+    g.rows = (n + g.cols - 1) / g.cols;
+    g.vis = g.rows;
+    if (g.rows > 0 && g.avail / g.rows < FLEET_CARD_MIN) {
+        /* a short pane that scrolls gets a footer row for the "more" counts */
+        if (!g.footer && h >= 4) {
+            g.footer = true;
+            g.avail = h - 1;
+        }
+        g.vis = g.avail / FLEET_CARD_MIN;
+        if (g.vis < 1) g.vis = 1;
+        if (g.vis > g.rows) g.vis = g.rows;
+    }
+    g.first = minz(scroll, g.rows - g.vis);
+    return g;
+}
+
+/* Scrolling by card rows; true when something moved. */
+bool fleet_nav(fleet_t *f, nav_t n) {
+    fgrid_t g = f->grid;
+    if (!fgrid_scrolls(g)) return false;
+    size_t step = n == NAV_UP || n == NAV_DOWN ? 1 : n == NAV_PAGE_UP || n == NAV_PAGE_DOWN ? maxz(g.vis, 2) - 1 : g.rows;
+    size_t old = f->scroll;
+    if (n == NAV_UP || n == NAV_PAGE_UP || n == NAV_HOME) f->scroll = subz(f->scroll, step);
+    else f->scroll = minz(f->scroll + step, fgrid_max_first(g));
+    return f->scroll != old;
+}
+
+size_t fleet_row_h(fleet_t *f) { return fgrid_row_h(f->grid, 0); }
+void fleet_set_scroll(fleet_t *f, size_t n) { f->scroll = n; }
+
+/* The whole fleet view: boxes in a grid, then the footer (or `status`). */
+void fleet_draw(fleet_t *f, screen_t *s, const char *status, size_t status_len, hits_t *hits) {
+    fhost_t **vis = xmalloc((f->n ? f->n : 1) * sizeof *vis);
     size_t nv = 0;
     for (size_t i = 0; i < f->n; i++)
         if (!f->hosts[i].dup) vis[nv++] = &f->hosts[i];
-    bool footer = s->h >= 12;
-    size_t avail_h = footer ? subz(s->h, 1) : s->h;
-    size_t shown = nv;
-    size_t cols;
-    if (nv == 0) cols = 1;
-    else if (s->h < 24) {
-        cols = s->w / 32;
-        if (cols < 1) cols = 1;
-        if (cols > nv) cols = nv;
-    } else cols = nv >= 2 && (s->w >= 160 || (s->w >= 100 && avail_h / nv < 6)) ? 2 : 1;
-    size_t rows = (shown + cols - 1) / maxz(cols, 1);
-    while (rows > 0 && avail_h / rows < 3) {
-        shown -= minz(shown, cols);
-        rows = (shown + cols - 1) / cols;
-    }
+    fgrid_t g = fleet_grid_for(s->w, s->h, nv, f->scroll);
+    f->grid = g;
+    f->scroll = g.first;
     size_t y = 0;
-    for (size_t ri = 0; ri < rows; ri++) {
-        size_t bh = avail_h / rows + (ri < avail_h % rows ? 1 : 0);
-        size_t first = ri * cols;
-        size_t in_row = minz(cols, shown - first);
+    for (size_t vi = 0; vi < g.vis; vi++) {
+        size_t ri = g.first + vi;
+        size_t bh = fgrid_row_h(g, vi);
+        size_t first = ri * g.cols;
+        size_t in_row = minz(g.cols, nv - first);
         size_t x = 0;
         for (size_t ci = 0; ci < in_row; ci++) {
             size_t bw = s->w / in_row + (ci < s->w % in_row ? 1 : 0);
-            host_box(s, (frect_t){x, y, bw, bh}, vis[first + ci], first + ci);
+            fhost_t *h = vis[first + ci];
+            host_box(s, (frect_t){x, y, bw, bh}, h, first + ci);
+            if (hits) hits_add(hits, x, y, bw, bh, act_host(h->idx));
             x += bw;
         }
         y += bh;
     }
-    if (footer) {
+    if (g.footer) {
         size_t fy = s->h - 1;
-        if (status_len > 0) scr_textn(s, 0, fy, status, status_len, st(T->available.e), s->w);
-        else {
-            char b[160], mb[24] = "";
-            if (shown < nv) fmtb(mb, sizeof mb, " · +%zu not shown", nv - shown);
+        char ab[24] = "", bb[24] = "";
+        size_t up = fgrid_above(g), down = fgrid_below(g, nv);
+        /* only while there is something to scroll to; kept in view */
+        if (up > 0) fmtb(ab, sizeof ab, "▲ %zu more", up);
+        if (down > 0) fmtb(bb, sizeof bb, "▼ %zu more", down);
+        if (status_len > 0) {
+            char sm[256];
+            size_t sl = status_len < sizeof sm - 1 ? status_len : sizeof sm - 1;
+            memcpy(sm, status, sl);
+            sm[sl] = 0;
+            hint_t segs[3] = {
+                {.t = sm, .has_st = true, .st = st(T->available.e)},
+                {.t = ab, .act = act_nav(NAV_PAGE_UP)},
+                {.t = bb, .act = act_nav(NAV_PAGE_DOWN)},
+            };
+            hint_line(s, fy, s->w, segs, 3, 1, hits);
+        } else {
+            char nb[32], hb[32], mb[32] = "";
             size_t nh = minz(f->n, 9);
-            fmtb(b, sizeof b, "q quits · f host view · 1-%zu open a host · %zu hosts%s", nh < 1 ? 1 : nh, nv, mb);
-            scr_text(s, 0, fy, b, st_dim(), s->w);
+            if (f->extra > 0) fmtb(mb, sizeof mb, "+%zu not shown", f->extra);
+            hint_t segs[7] = {
+                {.t = "q quits"},
+                {.t = "f host view", .act = act_key('f')},
+                {.t = fmtb(nb, sizeof nb, "1-%zu open a host", nh < 1 ? 1 : nh)},
+                {.t = fmtb(hb, sizeof hb, "%zu hosts", nv)},
+                /* past FLEET_MAX_HOSTS: counted, never shown */
+                {.t = mb},
+                {.t = ab, .act = act_nav(NAV_PAGE_UP)},
+                {.t = bb, .act = act_nav(NAV_PAGE_DOWN)},
+            };
+            hint_line(s, fy, s->w, segs, 7, 5, hits);
         }
     }
+    free(vis);
     paint_theme(s);
 }

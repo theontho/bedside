@@ -197,6 +197,10 @@ char *home_path(const char *rel);
 char *zfmt(char *buf, size_t cap, double v, int prec);
 void human_bytes(char *buf, size_t cap, double n);
 
+/* std.fmt.parseInt(uN, s, 10): optional sign ("-" only for zero), digits
+ * with underscores anywhere but first or last; -1 when malformed or above max. */
+long long zparse_uint(const char *s, size_t n, unsigned long long max);
+
 /* Buffered stdout. */
 void out_write(const void *p, size_t n);
 void out_str(const char *s);

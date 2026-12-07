@@ -230,9 +230,14 @@ proc switchState*(app: App, since: var int64): bool =
   app.statusMsg = ""
   restored
 
+const statusMax* = 512
+  ## Bytes kept of a status line message: a longer one keeps its first
+  ## statusMax - 3 bytes (cut on a character boundary) and "…".
+
 proc setStatus*(app: App, msg: string) =
-  ## Zig formats into a 128-byte buffer and shows "" when it does not fit.
-  app.statusMsg = if msg.len > 128: "" else: msg
+  ## Cut, not dropped (Zig fmtCut into a 512-byte buffer): "cannot connect
+  ## to …" must show for a long address.
+  app.statusMsg = cutText(msg, statusMax)
 
 # ---------------------------------------------------------------- derivations
 

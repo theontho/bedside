@@ -334,10 +334,16 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     }
     let fixed: usize = want.iter().zip(on).filter(|(_, o)| *o).map(|(x, _)| x.1).sum();
     let name_w = w_.saturating_sub(fixed);
-    // header row
+    // header row, laid out as the rows are: without the pid column the
+    // name comes first
     {
         let mut x = 0;
         let hs = btop::title_st();
+        let prog = if privacy() == 0 && any_args && name_w >= 18 { "Program  Command" } else { "Program" };
+        if !on[0] {
+            in_.text(s, 0, 0, prog, hs);
+            x = name_w;
+        }
         for (i, c) in want.iter().enumerate() {
             if !on[i] {
                 continue;
@@ -345,7 +351,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             if c.0 == Col::Pid {
                 in_.text_r(s, x + c.1 - 1, 0, "Pid", hs);
                 x += c.1;
-                in_.text(s, x, 0, if privacy() == 0 && any_args && name_w >= 18 { "Program  Command" } else { "Program" }, hs);
+                in_.text(s, x, 0, prog, hs);
                 x += name_w;
                 continue;
             }
@@ -370,10 +376,6 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                 in_.text_r(s, x + c.1, 0, label, if is_sort_col(c.0, pv.key) { btop::hi_st() } else { hs });
             }
             x += c.1;
-        }
-        if !on[0] {
-            // no pid column: the name header starts at 0
-            in_.text(s, 0, 0, "Program", hs);
         }
     }
     // rows
@@ -683,7 +685,7 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
             let gg = in_.sub(cx * cw, 0, cw - 1, in_.r.h);
             let ent = &ents[e];
             let val = unit_text(ent);
-            let masked = sf!(32, "{} {}", sp.name, k + 1);
+            let masked = super::fmt_cut(32, format_args!("{} {}", sp.name, k + 1));
             let label: &str = if privacy() >= 2 { &masked } else { &ent.label };
             let room = gg.r.w.saturating_sub(ulen(&val) + 1);
             gg.text(s, 0, cy, cut(label, room), PLAIN);

@@ -111,7 +111,7 @@ public:
     void gather(uint64_t ms);
     // Clickable things (cards, the footer's keys and "more" counts) go to hits.
     void draw(Screen& s, std::string_view status, Hits* hits);
-    void mark_dup(FHost& h);
+    void mark_dups();
     static void push_hist(FHost& h);
 
     // (exposed for the unit tests)
@@ -119,6 +119,8 @@ public:
     void established(FHost& h, Fd fd);
     void lost(FHost& h);
     static void on_live(FHost& h, std::string_view p);
+    // Handle the frames buffered on h's connection.
+    void drain(FHost& h);
 
     std::vector<FHost> hosts;
     bool is_open = false;
@@ -130,7 +132,6 @@ public:
     Grid grid;
 
 private:
-    void drain(FHost& h);
     void take_resolve(FHost& h);
     void pend_failed(FHost& h);
     std::array<size_t, kMaxHosts> fd_host_{};

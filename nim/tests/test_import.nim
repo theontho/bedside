@@ -34,6 +34,69 @@ suite "xz":
       m[i] = char(ord(m[i]) xor 0x5a)
       discard err(m)   # never a crash
 
+  test "block checks, index and footer are verified; any cut is an error":
+    # Zig import.zig "xz: block checks, index and footer are verified; any
+    # cut is an error": python lzma (preset 0: one stored LZMA2 chunk, so a
+    # flipped data byte still decodes) with each check, and `xz -0
+    # --block-size=20` (three blocks with sizes)
+    proc ok(d: string): bool =
+      try:
+        discard xzDecode(d)
+        true
+      except XzError: false
+    proc err(d: string): string =
+      try:
+        discard xzDecode(d)
+        ""
+      except XzError as e: e.msg
+    let text = "#ht1 host=t\n#cols t,cpu/10\n#rows 2\n1796600000,1\n1,2\n"
+    let crc32x = unhex("fd377a585a0000016922de36020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00c5ce86fe00014834938492399042990d010000000001595a")
+    let crc64x = unhex("fd377a585a000004e6d6b446020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a0024ee4bd575fd57cf00014c349741fe5d1fb6f37d010000000004595a")
+    let sha = unhex("fd377a585a00000ae1fb0ca1020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00e3255f241603f5ab22c31c19e6df8378469f924aa5d522ca8636ab701fd3238e000164343defa300189b4b9a01000000000a595a")
+    let none = unhex("fd377a585a000000ff12d941020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00000144349fcb279506729e7a010000000000595a")
+    let multi = unhex("fd377a585a0000016922de3602c0181421010c004b1b06240100132368743120686f73743d740a23636f6c7320742c009265731d02c0181421010c004b1b06240100136370752f31300a23726f777320320a3137393636001d99075002c0100c21010c006545c59801000b30303030302c310a312c320a008ea8777d000328142814200c1997cec83e300d8b020000000001595a")
+    let all = [crc32x, crc64x, sha, none, multi]
+    for x in all:
+      check xzDecode(x) == text
+      # trailing bytes after the footer are ignored
+      check xzDecode(x & "\0\0\0\0junk") == text
+      # every cut is an error
+      for n in 0 ..< x.len:
+        if ok(x[0 ..< n]):
+          checkpoint("cut at " & $n & " of " & $x.len & " decoded")
+          fail()
+    # Zig's std decoder accepted the CRC32 archive cut inside its check field
+    check err(crc32x[0 ..< 12 + 12 + 3 + 52 + 1 + 2]) == "ReadFailed"
+    # a data byte changed ("1,2" -> "1,3"): the check rejects it
+    for x in [crc32x, crc64x, sha, multi]:
+      var bad = x
+      bad[bad.rfind("1,2\n") + 2] = '3'
+      check err(bad) == "ReadFailed"
+    # a flipped bit anywhere after the stream header is caught (a block with
+    # check none relies on the index's sizes and CRC)
+    for xi, x in all:
+      for i in 12 ..< x.len:
+        var bad = x
+        bad[i] = char(ord(bad[i]) xor 0x10)
+        try:
+          if xzDecode(bad) != text and xi != 3:
+            checkpoint("flip at " & $i & " decoded wrong text")
+            fail()
+        except XzError: discard
+    # the stream header keeps std's error names
+    check err("not xz at all") == "NotXzStream"
+    check err(crc32x[0 ..< 8]) == "EndOfStream"
+    var hb = crc32x
+    hb[7] = '\x04'
+    check err(hb) == "WrongChecksum"
+
+  test "sha256 known answers":
+    proc hex(a: array[32, uint8]): string =
+      for b in a: result.add toHex(b, 2).toLowerAscii
+    check hex(sha256("")) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    check hex(sha256("abc")) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    check hex(sha256(repeat('a', 1000))) == "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3"
+
 suite "import":
   test "parse host-telemetry archive and csv text":
     let t = parseTable("#ht1 host=gpu-box os=Linux interval=1\n#meta {\"if\":{\"eth0\":\"ether\"}}\n#cols t,cpu/10,mused\n#rows 3\n1796600000,1,1\n455,,5\n20000,0,-100\n", true)
@@ -67,6 +130,17 @@ suite "import":
       expect ImportError: discard parseTable(text, true)
     expect ImportError: discard parseTable("#cols t,cpu/10\n9000000000000000000,5\n", false)
     expect ImportError: discard parseTable("#cols t,cpu/10\n#rows 99999999999\n1\n1\n", true)
+
+  test "a column line with too few fields names a bad field first, as Zig":
+    # Zig allocates the column and parses the fields before it counts them
+    proc err(text: string): string =
+      try:
+        discard parseTable(text, true)
+        ""
+      except ImportError as e: e.msg
+    check err("#cols t,x\n#rows 9999999\nabc\n1\n") == "InvalidCharacter"
+    check err("#cols t,x\n#rows 3\n1,2,3\n5,-\n") == "InvalidCharacter"
+    check err("#cols t,x\n#rows 3\n1,2,3\n5,6\n") == "Corrupt"
 
   test "rows out of time order are skipped, not a crash":
     let root = createTempDir("vitals-import", "")

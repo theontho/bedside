@@ -2421,6 +2421,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
+        // regression (Zig): want_procs was reset only when the btop view drew,
+        // so after `b` (classic) or `j` (jobs) the TUI kept asking every
+        // interval; here a loading screen kept the last frame's flags
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        st.draw(&mut s);
+        assert!(st.pv.want_procs && st.pv.want_sensors);
+        st.style = ViewStyle::Classic;
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && !st.pv.want_sensors);
+        // the sort keys do nothing in the classic view
+        let key = st.pv.key;
+        st.on_keys(b"m");
+        assert_eq!(st.pv.key, key);
+        st.style = ViewStyle::Btop;
+        st.draw(&mut s);
+        assert!(st.pv.want_procs);
+        st.show_jobs = true;
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && !st.pv.want_sensors);
+        st.show_jobs = false;
+        // `o` hides the boxes
+        st.panels_flip = true;
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && !st.pv.want_sensors);
+        st.panels_flip = false;
+        st.draw(&mut s);
+        assert!(st.pv.want_procs);
+        // too small to draw anything
+        s.resize(10, 1);
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && !st.pv.want_sensors);
+    }
+
+    #[test]
+    fn process_box_below_35_columns_the_header_lines_up_with_the_rows() {
+        // regression (Zig, copied here): without the pid column the header
+        // drew its titles from x = 0 and then wrote "Program" over them
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        let mut s = Screen::default();
+        for w in [22, 28, 30, 34, 36, 40, 60] {
+            s.resize(w, 12);
+            s.clear();
+            super::super::panels::proc_box(&mut st, &mut s, Rect { x: 0, y: 0, w, h: 12 });
+            let row = |y: usize| -> String { s.back[y * s.w..(y + 1) * s.w].iter().map(|c| if c.ch.is_ascii() { c.ch } else { '?' }).collect() };
+            let (head, first) = (row(1), row(2));
+            // fake_panels' first row: cpu 99.5, name sshd-session
+            assert_eq!(head.find("Cpu%"), first.find("99.5"), "width {w}: {head:?} / {first:?}");
+            assert!(head.find("Cpu%").is_some());
+            assert_eq!(head.find("Program"), first.find("sshd-session"), "width {w}: {head:?} / {first:?}");
+            assert!(head.find("Program").is_some());
+        }
+    }
+
+    #[test]
     fn btop_boxes_do_not_move_when_values_change() {
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);

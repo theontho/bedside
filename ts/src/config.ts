@@ -33,6 +33,12 @@ export interface Config {
   agent_coord_dir: string;
   cgroup_root: string;
   jobs: boolean;
+  /** TUI: mouse reporting (clicks, wheel, swipes). Off keeps the terminal's
+   * own text selection without holding Shift. */
+  mouse: boolean;
+  /** [api] proc_args: who gets process command lines: "local" (the Unix
+   * socket only; TCP clients get names), "all" or "none" */
+  proc_args: string;
   style: string;
   mem_graphs: string;
   btop_theme: string;
@@ -63,6 +69,8 @@ export function defaults(): Config {
     agent_coord_dir: "",
     cgroup_root: "",
     jobs: true,
+    mouse: true,
+    proc_args: "local",
     style: "btop",
     mem_graphs: "merged",
     btop_theme: "",
@@ -210,6 +218,7 @@ export function apply(cfg: Config, text: string): void {
       else if (key === "cgroup_root") cfg.cgroup_root = val;
       else if (key === "jobs") cfg.jobs = val !== "false";
       else if (key === "style") cfg.style = val;
+      else if (key === "mouse") cfg.mouse = val !== "false";
       else if (key === "mem_graphs") cfg.mem_graphs = val;
       else if (key === "btop_theme") cfg.btop_theme = expand(val);
     } else if (section === "retention") {
@@ -227,6 +236,7 @@ export function apply(cfg: Config, text: string): void {
     } else if (section === "api") {
       if (key === "socket") cfg.socket = expand(val);
       else if (key === "listen") cfg.listen = parseArray(valRaw);
+      else if (key === "proc_args") cfg.proc_args = val;
     } else if (section === "hosts") {
       hosts.push({ name: key, addr: val });
     } else if (section === "plug" || section === "power.plug") {

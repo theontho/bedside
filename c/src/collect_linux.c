@@ -3,6 +3,7 @@
  * through the vitals-rapl helper. No process is spawned per sample. */
 #ifdef __linux__
 #include <ctype.h>
+#include <math.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -15,6 +16,7 @@
 #include "fs.h"
 #include "parse.h"
 #include "rapl.h"
+#include "sensors.h"
 
 #define MAX_CORES 256
 #define MAX_ITEMS 32
@@ -116,6 +118,13 @@ struct collector {
     uint32_t core_ids[MAX_CORES];
     bool profile;
     uint64_t prof_ns[P_COUNT];
+    /* every hwmon reading: the sensors panel (on demand), t.board and fan.N */
+    hwmon_t hw;
+    bool has_board_id, has_batt_id;
+    uint32_t board_id, batt_id;
+    uint32_t fan_ids[16];
+    uint16_t fan_items[16];
+    size_t nfans;
 };
 
 static int open_ro(const char *p) { return open(p, O_RDONLY | O_CLOEXEC); }
@@ -490,6 +499,31 @@ static void scan_zram(collector_t *c) {
     }
 }
 
+/* Board temperatures and chassis fans become series (t.board, fan.N); a
+ * battery gives batt.w. The rest of hwmon is read only for the panel. */
+static void scan_sensors(collector_t *c) {
+    hwmon_scan(&c->hw);
+    c->hw.scan_ns = mono_ns();
+    c->nfans = 0;
+    for (size_t i = 0; i < c->hw.n; i++) {
+        const sitem_t *it = &c->hw.items[i];
+        if (it->board && !c->has_board_id) {
+            c->board_id = reg_add(c->reg, "t.board", 1);
+            c->has_board_id = true;
+        }
+        if (it->kind == SK_FAN && !strcmp(it->group, "fans") && c->nfans < ARRAY_LEN(c->fan_ids)) {
+            c->fan_ids[c->nfans] = reg_addf(c->reg, 1, "fan.%zu", c->nfans);
+            c->fan_items[c->nfans] = (uint16_t)i;
+            c->nfans++;
+        }
+    }
+    battery_t b;
+    if (!c->has_batt_id && sensors_linux_battery(&b)) {
+        c->batt_id = reg_add(c->reg, "batt.w", 10);
+        c->has_batt_id = true;
+    }
+}
+
 static void rescan(collector_t *c) {
     scan_disks(c);
     scan_nets(c);
@@ -497,6 +531,7 @@ static void rescan(collector_t *c) {
     c->ct_scanned = true; /* coretemp inputs are fixed; map them once */
     scan_zram(c);
     amd_scan(&c->amd, c->reg);
+    scan_sensors(c);
 }
 
 collector_t *collector_new(registry_t *reg) {
@@ -512,6 +547,7 @@ collector_t *collector_new(registry_t *reg) {
     for (size_t i = 0; i < MAX_CORETEMPS; i++) c->ct_fds[i] = -1;
     for (size_t i = 0; i < ARRAY_LEN(c->zram); i++) c->zram[i] = -1;
     c->fd_cpuinfo = -1;
+    hwmon_init(&c->hw);
     c->fd_stat = open_ro("/proc/stat");
     c->fd_load = open_ro("/proc/loadavg");
     c->fd_mem = open_ro("/proc/meminfo");
@@ -549,6 +585,7 @@ collector_t *collector_new(registry_t *reg) {
 void collector_free(collector_t *c) {
     if (!c) return;
     rapl_free(&c->rapl);
+    hwmon_free(&c->hw);
     int fds[] = {c->fd_stat, c->fd_load, c->fd_mem, c->fd_vm, c->fd_disk, c->fd_net,
                  c->fd_psi[0], c->fd_psi[1], c->fd_psi[2], c->fd_arc, c->fd_cpuinfo};
     for (size_t i = 0; i < ARRAY_LEN(fds); i++)
@@ -872,6 +909,15 @@ int collector_sample(collector_t *c, sample_t *s) {
         }
     }
     if (c->has_mhz) sample_setf(s, c->id.mhz, 1, c->mhz_last);
+    if (slow_tick) hwmon_refresh_stored(&c->hw);
+    double bv;
+    if (c->has_board_id && hwmon_board_max(&c->hw, &bv)) sample_set(s, c->board_id, (int64_t)round(bv));
+    for (size_t k = 0; k < c->nfans; k++) {
+        const sitem_t *it = &c->hw.items[c->fan_items[k]];
+        if (it->has_value) sample_set(s, c->fan_ids[k], (int64_t)round(it->value));
+    }
+    battery_t batt;
+    if (c->has_batt_id && sensors_linux_battery(&batt) && batt.has_watts) sample_setf(s, c->batt_id, 10, batt.watts);
     mark(c, P_TEMPS, &pt);
 
     if (c->rapl.mode != RAPL_NONE) {
@@ -932,7 +978,61 @@ void collector_info(collector_t *c, buf_t *out) {
     if (c->rapl.problem[0] && c->rapl.mode == RAPL_NONE) buf_printf(out, "note.rapl=%s\n", c->rapl.problem);
     if (c->rapl.mode == RAPL_HELPER) buf_cstr(out, c->rapl.legacy ? "rapl=helper-legacy\n" : "rapl=helper\n");
     if (c->rapl.mode == RAPL_DIRECT) buf_cstr(out, "rapl=direct\n");
+    for (size_t k = 0; k < c->nfans; k++) {
+        const sitem_t *it = &c->hw.items[c->fan_items[k]];
+        buf_printf(out, "fan.%zu=%s\n", k, it->label);
+        char mb[64];
+        if (it->has_max) buf_printf(out, "fan.%zu.max=%s\n", k, zfmt(mb, sizeof mb, it->max, 0));
+    }
+    buf_cstr(out, "sensors=1\n");
     if (c->nv_paged > 0) buf_printf(out, "nvml_paged_kib=%zu\n", c->nv_paged / 1024);
+}
+
+/* A sample value in real units. */
+static bool sval(const registry_t *reg, const sample_t *s, uint32_t id, double *out) {
+    if (id >= reg->n) return false;
+    int64_t v = sample_get(s, id);
+    if (v == MISSING) return false;
+    *out = (double)v / (double)reg->list[id].scale;
+    return true;
+}
+
+static void row_id(buf_t *out, const registry_t *reg, const sample_t *s, const char *g, const char *label,
+                   const char *unit, uint32_t id, bool has_max_id, uint32_t max_id, bool has_max, double max) {
+    double v = 0, m = max;
+    bool hv = sval(reg, s, id, &v);
+    if (has_max_id) has_max = sval(reg, s, max_id, &m);
+    sensors_write_row(out, g, label, unit, hv, v, has_max, m);
+}
+
+void collector_sensor_list(collector_t *c, buf_t *out, const sample_t *s) {
+    hwmon_refresh_all(&c->hw, mono_ns());
+    hwmon_write(&c->hw, out);
+    if (c->rapl.mode != RAPL_NONE) {
+        row_id(out, c->reg, s, "cpu", "CPU package", "W", c->id.pkg, false, 0, false, 0);
+        row_id(out, c->reg, s, "cpu", "CPU cores", "W", c->id.core, false, 0, false, 0);
+    }
+    for (size_t i = 0; i < nvml_count(c->nv); i++) {
+        const uint32_t *ids = c->nv_ids[i];
+        char lb[200];
+        const char *name = nvml_name(c->nv, i);
+        snprintf(lb, sizeof lb, "%s temperature", name);
+        row_id(out, c->reg, s, "gpu", strlen(lb) <= 96 ? lb : "GPU temperature", "C", ids[6], false, 0, false, 0);
+        snprintf(lb, sizeof lb, "%s fan", name);
+        row_id(out, c->reg, s, "gpu", strlen(lb) <= 96 ? lb : "GPU fan", "%", ids[10], false, 0, true, 100);
+        snprintf(lb, sizeof lb, "%s power", name);
+        row_id(out, c->reg, s, "gpu", strlen(lb) <= 96 ? lb : "GPU power", "W", ids[4], true, ids[5], false, 0);
+    }
+    for (size_t i = 0; i < c->amd.n; i++) {
+        const amd_gpu_t *a = &c->amd.g[i];
+        if (!a->apu) continue;
+        row_id(out, c->reg, s, "power", "APU package", "W", a->ids[5], false, 0, false, 0);
+        row_id(out, c->reg, s, "power", "APU CPU", "W", a->ids[6], false, 0, false, 0);
+        row_id(out, c->reg, s, "power", "APU SoC", "W", a->ids[7], false, 0, false, 0);
+        row_id(out, c->reg, s, "power", "APU GFX", "W", a->ids[8], false, 0, false, 0);
+    }
+    battery_t b;
+    if (sensors_linux_battery(&b)) battery_write(&b, out);
 }
 
 void collector_profile(collector_t *c, bool enable, size_t n) {

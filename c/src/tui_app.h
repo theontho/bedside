@@ -6,6 +6,8 @@
 #include "config.h"
 #include "graph.h"
 #include "jobsview.h"
+#include "procs.h"
+#include "sensors.h"
 #include "proto.h"
 #include "series.h"
 #include "term.h"
@@ -122,6 +124,123 @@ typedef struct {
 size_t gpus_of(const info_t *info, gpudesc_t *out, size_t cap);
 power_t power_of(const info_t *info, const look_t *l);
 
+/* ------------------------------------------------------------ clicks */
+/* Scrolling that keys, the wheel, swipes and the "more" counts share. */
+typedef enum { NAV_UP, NAV_DOWN, NAV_PAGE_UP, NAV_PAGE_DOWN, NAV_HOME, NAV_END } nav_t;
+
+/* What a click does: a key, a host (its number key or tab), scrolling, or
+ * the process list (the wheel scrolls it; a click does nothing). */
+typedef enum { ACT_NONE, ACT_KEY, ACT_HOST, ACT_NAV, ACT_PROCS } act_kind_t;
+typedef struct {
+    act_kind_t kind;
+    size_t v; /* key byte, host index or nav_t */
+} act_t;
+static inline act_t act_key(uint8_t k) { return (act_t){ACT_KEY, k}; }
+static inline act_t act_host(size_t i) { return (act_t){ACT_HOST, i}; }
+static inline act_t act_nav(nav_t n) { return (act_t){ACT_NAV, (size_t)n}; }
+static inline act_t act_procs(void) { return (act_t){ACT_PROCS, 0}; }
+static inline bool act_eq(act_t a, act_t b) { return a.kind == b.kind && a.v == b.v; }
+
+typedef struct {
+    size_t x, y, w, h;
+    act_t act;
+} hit_t;
+
+/* The clickable areas of the last frame, in screen cells. A page taller
+ * than the window is drawn with dy rows scrolled away and clip_h rows shown:
+ * areas are moved and cut to what is on screen. */
+#define HITS_MAX 320
+typedef struct {
+    hit_t items[HITS_MAX];
+    size_t n, dy, clip_h;
+} hits_t;
+void hits_clear(hits_t *h);
+bool hits_add(hits_t *h, size_t x, size_t y, size_t w, size_t hh, act_t act); /* any of it on screen */
+act_t hits_at(const hits_t *h, size_t x, size_t y); /* ACT_NONE when nothing */
+bool hits_has(const hits_t *h, act_t a);
+
+/* A footer hint ("b classic"); with an action it is clickable. join: no
+ * " · " before it. */
+typedef struct {
+    const char *t;
+    act_t act;
+    bool join;
+    bool has_st;
+    style_t st; /* used when has_st, else dim */
+} hint_t;
+/* Hints joined by " · " on row y; hints from `pin` on are kept in view. */
+void hint_line(screen_t *s, size_t y, size_t w, const hint_t *segs, size_t n, size_t pin, hits_t *hits);
+
+/* ------------------------------------------------------------ input */
+#define KEY_PEND_MAX 32
+#define READ_MAX 1024                /* bytes per read of the terminal */
+#define WHEEL_LINES 3                /* rows a wheel step scrolls the host view */
+#define ESC_JOIN_NS 50000000ULL      /* a lone ESC and the next read are one sequence within this */
+
+typedef enum { MEV_PRESS, MEV_RELEASE, MEV_DRAG, MEV_MOVE, MEV_WHEEL_UP, MEV_WHEEL_DOWN, MEV_OTHER } mev_t;
+/* A mouse report; 0-based cells. button: 0 left, 1 middle, 2 right. */
+typedef struct {
+    mev_t ev;
+    uint8_t button;
+    size_t x, y;
+} mouse_t;
+/* From the button byte (minus 32 in legacy reports), 1-based coordinates
+ * and, for SGR, whether the final was 'm'. */
+mouse_t mouse_decode(uint32_t cb, size_t x1, size_t y1, bool released);
+
+typedef enum { KEY_BYTE, KEY_CSI, KEY_SS3, KEY_MOUSE, KEY_IGNORED, KEY_INCOMPLETE } key_kind_t;
+typedef struct {
+    key_kind_t kind;
+    uint8_t byte;          /* KEY_BYTE */
+    const uint8_t *params; /* KEY_CSI */
+    size_t nparams;
+    uint8_t final; /* KEY_CSI, KEY_SS3 (0: an SS3 with modifiers) */
+    mouse_t m;     /* KEY_MOUSE */
+    size_t len;
+} keyev_t;
+/* The next key in b (n > 0) and its length. */
+keyev_t parse_key(const uint8_t *b, size_t n);
+
+/* ------------------------------------------------------------ panels */
+#define PV_MAX_ROWS 500
+#define PV_MAX_SENSORS 1024
+extern const uint8_t pv_sort_keys[PK_COUNT];
+
+/* The btop view's process and sensors boxes: answers and key state
+ * (panels.zig State). */
+typedef struct {
+    int key;
+    size_t scroll;
+    buf_t praw;
+    phdr_t hdr;
+    prow_t rows[PV_MAX_ROWS];
+    size_t nrows;
+    bool have_procs;
+    buf_t sraw;
+    sentry_t ents[PV_MAX_SENSORS];
+    size_t nents;
+    bool have_sensors;
+    uint64_t p_req_ns, s_req_ns;
+    bool want_procs, want_sensors; /* set while drawing: the boxes are on screen */
+    size_t visible;                /* process rows that fit in the box */
+} pview_t;
+
+void pv_init(pview_t *p);
+void pv_free(pview_t *p);
+void pv_reset(pview_t *p);
+void pv_on_procs(pview_t *p, const uint8_t *payload, size_t len);
+void pv_on_sensors(pview_t *p, const uint8_t *payload, size_t len);
+size_t pv_want_rows(const pview_t *p);
+size_t pv_max_scroll(const pview_t *p);
+bool pv_supports_procs(const info_t *info);
+bool pv_supports_sensors(const info_t *info);
+bool pv_has_key(const info_t *info, int k);
+void pv_maybe_request(pview_t *p, conn_t *cn, const info_t *info, uint32_t interval_s);
+bool pv_on_key(pview_t *p, uint8_t k, const info_t *info);
+void pv_scroll_by(pview_t *p, long n);
+/* The command line without what the name already says. */
+str_t pv_args_tail(str_t name, str_t args);
+
 /* ------------------------------------------------------------ app */
 typedef enum { STYLE_CLASSIC, STYLE_BTOP } style_kind_t;
 typedef enum { M_LIVE, M_H1, M_D1, M_W1, M_MO1 } mode_t_;
@@ -196,6 +315,30 @@ typedef struct app {
     struct fleet *fleet;
     bool show_fleet;
     char priv_host[24];
+    /* an escape sequence cut at the end of a read, and when a lone ESC was held */
+    uint8_t key_pend[32];
+    size_t key_pend_len;
+    uint64_t key_pend_ns;
+    /* the status line says "reconnected; waiting for data" until a live frame */
+    bool await_live;
+    /* process and sensors boxes (btop view) */
+    pview_t pv;
+    bool panels_flip; /* `o` */
+    hits_t hits;      /* clickable areas of the last frame */
+    /* host view page taller than the window: first row shown, the largest
+     * first row (0: the page fits), rows shown */
+    size_t vscroll, vmax, vpage;
+    screen_t vscr; /* the tall page is drawn here */
+    bool procs_on_screen;
+    /* a left-button press: a click on release if it did not move, a drag
+     * (touch scrolling) if it did */
+    struct {
+        bool on;
+        size_t x, y, last_y;
+        bool moved;
+        long acc;
+        act_t target;
+    } press;
 } app_t;
 
 derived_t app_derive(app_t *app, const look_t *l);
@@ -230,9 +373,23 @@ typedef size_t (*layout_measure_fn)(void *ctx, size_t gh, size_t *out);
 size_t layout_plan(layout_t *l, layout_key_t key, size_t rows, size_t ncol, layout_measure_fn measure, void *ctx,
                    size_t *heights);
 
+/* tui.c: input (true when the screen needs a redraw) */
+bool app_on_keys(app_t *app, const uint8_t *keys, size_t n);
+bool app_nav(app_t *app, nav_t n, bool page);
+bool app_on_mouse(app_t *app, mouse_t m);
+bool app_act(app_t *app, act_t a);
+void app_connect_host(app_t *app);
+void app_conn_lost(app_t *app, const char *why);
+bool tui_parse_dump_size(const char *spec, size_t *w, size_t *h);
+void tui_emergency_restore(void);
+bool tui_quit_requested(void); /* tests */
+void tui_quit_reset(void);
+
 /* btop.c */
 bool btop_fits(size_t w, size_t h);
 void btop_draw(app_t *app);
+/* the host offers process or sensor lists and the btop layout at this size can show them */
+bool app_panels_avail(app_t *app);
 
 /* local time pieces */
 void local_hms(int64_t t, char *buf, size_t cap); /* HH:MM:SS */

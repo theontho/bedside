@@ -14,6 +14,8 @@ export interface Collector {
   shared: Shared;
   sample(s: Sample): void;
   info(): string;
+  /** Sensor list for the sensors panel (`N` rows, see docs/PROTOCOL.md). */
+  sensorList(s: Sample): string;
   close(): void;
 }
 

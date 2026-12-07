@@ -92,6 +92,7 @@ typedef struct {
 #define MAX_SGR 48
 
 void scr_resize(screen_t *s, size_t w, size_t h);
+void scr_resize_grid(screen_t *s, size_t w, size_t h);
 void scr_free(screen_t *s);
 void scr_clear(screen_t *s);
 void scr_put(screen_t *s, size_t x, size_t y, uint32_t ch, style_t st);
@@ -104,13 +105,29 @@ void scr_sgr(char *buf, size_t *pos, style_t st);
 size_t scr_flush(screen_t *s, int fd);
 
 /* ------------------------------------------------------------ terminal mode */
+/* Mouse reporting: presses and releases (1000), motion while a button is
+ * held (1002, touch drags), SGR coordinates (1006). Wheel and swipe arrive
+ * as buttons 64/65. */
+#define MOUSE_ON "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+#define MOUSE_OFF "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+#define SCREEN_ON "\x1b[?1049h\x1b[?25l"
+#define SCREEN_OFF "\x1b[0m\x1b[?25h\x1b[?1049l"
+
 typedef struct {
     int fd_in, fd_out;
     bool saved_ok;
-    struct termios saved;
+    struct termios saved; /* the mode before enter (restored by leave) */
+    bool mouse;           /* mouse reporting wanted */
+    volatile bool mouse_active; /* mouse reporting is on now */
+    volatile bool active;       /* in the alternate screen with raw mode set */
 } term_t;
 
 void term_enter(term_t *t);
+/* Raw mode, alternate screen, hidden cursor and (on a terminal, when wanted)
+ * mouse reporting; also used on SIGCONT. */
+void term_enter_tty(term_t *t, bool out_tty);
+/* Undo enter: mouse reporting off first, then the main screen, the cursor
+ * and the saved mode. Async-signal-safe; a second call writes nothing. */
 void term_leave(term_t *t);
 void term_size(term_t *t, size_t *w, size_t *h);
 

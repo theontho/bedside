@@ -1,6 +1,8 @@
 /* Terminal output: diffed cell grid, SGR encoding and raw mode (term.zig). */
 #include "term.h"
 
+#include <errno.h>
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
@@ -147,6 +149,16 @@ void scr_resize(screen_t *s, size_t w, size_t h) {
     scr_clear(s);
 }
 
+/* A grid that is drawn into but never flushed (the host view's page taller
+ * than the window): no front buffer, no output buffer. */
+void scr_resize_grid(screen_t *s, size_t w, size_t h) {
+    if (w == s->w && h == s->h && s->back) return;
+    free(s->back);
+    s->back = xcalloc(w * h != 0 ? w * h : 1, sizeof(cell_t));
+    s->w = w;
+    s->h = h;
+}
+
 void scr_free(screen_t *s) {
     free(s->back);
     free(s->front);
@@ -262,19 +274,55 @@ void term_enter(term_t *t) {
         if (tcgetattr(t->fd_in, &tio) == 0) {
             t->saved = tio;
             t->saved_ok = true;
-            tio.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
-            tio.c_cc[VMIN] = 1;
-            tio.c_cc[VTIME] = 0;
-            tcsetattr(t->fd_in, TCSAFLUSH, &tio);
         }
     }
-    const char *s = "\x1b[?1049h\x1b[?25l";
-    write_all(t->fd_out, s, strlen(s));
+    term_enter_tty(t, isatty(t->fd_out));
+}
+
+/* write(2) only: also called from signal handlers */
+static void raw_write(int fd, const char *p, size_t n) {
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) return;
+        p += w;
+        n -= (size_t)w;
+    }
+}
+
+void term_enter_tty(term_t *t, bool out_tty) {
+    if (t->saved_ok) {
+        struct termios tio = t->saved;
+        tio.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        tio.c_cc[VMIN] = 1;
+        tio.c_cc[VTIME] = 0;
+        tcsetattr(t->fd_in, TCSAFLUSH, &tio);
+    }
+    char b[64];
+    size_t n = sizeof SCREEN_ON - 1;
+    memcpy(b, SCREEN_ON, n);
+    t->mouse_active = t->mouse && out_tty;
+    if (t->mouse_active) {
+        memcpy(b + n, MOUSE_ON, sizeof MOUSE_ON - 1);
+        n += sizeof MOUSE_ON - 1;
+    }
+    t->active = true;
+    raw_write(t->fd_out, b, n);
 }
 
 void term_leave(term_t *t) {
-    const char *s = "\x1b[0m\x1b[?25h\x1b[?1049l";
-    write_all(t->fd_out, s, strlen(s));
+    if (!t->active) return;
+    char b[64];
+    size_t n = 0;
+    if (t->mouse_active) {
+        memcpy(b, MOUSE_OFF, sizeof MOUSE_OFF - 1);
+        n = sizeof MOUSE_OFF - 1;
+    }
+    memcpy(b + n, SCREEN_OFF, sizeof SCREEN_OFF - 1);
+    n += sizeof SCREEN_OFF - 1;
+    raw_write(t->fd_out, b, n);
+    t->mouse_active = false;
+    t->active = false;
     if (t->saved_ok) tcsetattr(t->fd_in, TCSAFLUSH, &t->saved);
 }
 

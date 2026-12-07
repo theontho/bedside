@@ -5,7 +5,8 @@ import * as d from "./darwin.ts";
 import { toArrayBuffer } from "bun:ffi";
 import { Fs } from "./fs.ts";
 import { sig, agentKind } from "./parse.ts";
-import type { Registry, Sample } from "./series.ts";
+import * as sensors from "./sensors.ts";
+import { MISSING, type Registry, type Sample } from "./series.ts";
 import * as sys from "./sys.ts";
 
 const MAX_CORES = 64;
@@ -60,6 +61,40 @@ function name32(s: string): string {
   return sys.utf8Prefix(s, 32);
 }
 
+/** An SMC key in the sensors panel (enumerated on the first request). */
+interface SmcKey {
+  key: number;
+  kb: string;
+  info: [number, number];
+  group: string;
+  label: string;
+  value: number | null;
+  /** P/V/I (8 per refresh) or a temperature (40 per refresh) */
+  rail: boolean;
+}
+const MAX_FANS = 4;
+
+/** A reading worth listing: absent temperature sensors read 0 or a few
+ * degrees, rails at 0 are off or unused, and round values of 100 W or more,
+ * huge voltages or currents are limits or flags, not measurements. */
+export function smcPlausible(kb: string, v: number): boolean {
+  switch (kb[0]) {
+    case "T":
+      return v > 10 && v < 150;
+    case "P":
+      return v !== 0 && Math.abs(v) < 400 && !(Math.abs(v) >= 100 && v === Math.round(v));
+    case "V":
+      return v !== 0 && Math.abs(v) <= 60;
+  }
+  return v !== 0 && Math.abs(v) <= 40;
+}
+
+/** A HID temperature worth keeping: NaN fails every comparison, so it is
+ * tested the positive way. */
+export function plausibleTemp(v: number): boolean {
+  return v > 0 && v <= 150;
+}
+
 export class Mac {
   shared: Shared = { dt_s: 0, busy_us: 0, pkg_w: null, gpu_w: new Array(8).fill(null) };
   host: number;
@@ -99,6 +134,21 @@ export class Mac {
   temps: Temp[] = [];
   tempLast: (number | null)[] = [null, null, null, null];
   batt = 0;
+  // fans (SMC F<n>Ac) and battery power, every 10 s
+  fanInfo: [number, number][] = [];
+  fanIds: number[] = [];
+  fanMax: (number | null)[] = [];
+  fanMin: (number | null)[] = [];
+  fanLast: (number | null)[] = [];
+  battWId: number | null = null;
+  battWLast: number | null = null;
+  // sensors panel: every SMC temperature, power, voltage and current key
+  smcList: SmcKey[] = [];
+  smcEnumerated = false;
+  smcTempsNs = 0;
+  smcTcur = 0;
+  smcRcur = 0;
+  bk: Record<string, d.Ref> = {};
   thermalToken: number | null = null;
   k: Record<string, d.Ref>;
   id: Record<string, number>;
@@ -114,7 +164,7 @@ export class Mac {
   private xsw = new BigUint64Array(4);
   private la = new Float64Array(3);
   private st = new BigUint64Array(1);
-  private pids = new Int32Array(8192);
+  private pidBox = { buf: new Int32Array(1024) };
   private pname = Buffer.alloc(64);
   private ifname = Buffer.alloc(32);
   private mib = new Int32Array([4, 17, 0, 0, 6, 0]);
@@ -197,6 +247,26 @@ export class Mac {
     this.initTemps();
     this.batt = d.IOK.IOServiceGetMatchingService(0, d.IOK.IOServiceMatching(d.cz("AppleSmartBattery")));
     this.initSmc();
+    const bks: Record<string, string> = {
+      voltage: "Voltage",
+      amperage: "Amperage",
+      cycles: "CycleCount",
+      design_cycles: "DesignCycleCount9C",
+      to_empty: "AvgTimeToEmpty",
+      to_full: "AvgTimeToFull",
+      charging: "IsCharging",
+      full: "FullyCharged",
+      data: "BatteryData",
+      design_cap: "DesignCapacity",
+      raw_max: "AppleRawMaxCapacity",
+      nominal: "NominalChargeCapacity",
+      adapter: "AdapterDetails",
+      watts: "Watts",
+      temp: "Temperature",
+    };
+    for (const [k, v] of Object.entries(bks)) this.bk[k] = d.cfstr(v);
+    if (this.batt !== 0) this.battWId = reg.add("batt.w", 10);
+    this.initFans();
     this.agx = d.IOK.IOServiceGetMatchingService(0, d.IOK.IOServiceMatching(d.cz("AGXAccelerator")));
     const tok = new Int32Array(1);
     if (d.libc.notify_register_check(d.cz("com.apple.system.thermalpressurelevel"), tok) === 0) this.thermalToken = tok[0]!;
@@ -212,6 +282,9 @@ export class Mac {
     for (const r of [this.iorPrev, this.iorSub, this.iorChans, this.iorSubbed, this.hidServices, this.hidClient]) if (r !== 0n) d.CF.CFRelease(r);
     if (this.thermalToken !== null) d.libc.notify_cancel(this.thermalToken);
     for (const v of Object.values(this.k)) d.CF.CFRelease(v);
+    for (const v of Object.values(this.bk)) d.CF.CFRelease(v);
+    // mach_host_self() returned a send right
+    d.libc.mach_port_deallocate(d.libc.mach_task_self(), this.host);
   }
 
   // ------------------------------------------------------------ setup
@@ -519,9 +592,16 @@ export class Mac {
     if (nowNs - this.lastSlow >= 10e9 || this.lastSlow === 0) {
       this.lastSlow = nowNs;
       this.readTemps();
+      this.readFans();
+      this.battWLast = this.batteryWatts();
     }
+    this.fanIds.forEach((id, k) => {
+      const v = this.fanLast[k];
+      if (v !== null && v !== undefined) s.setF(id, 1, v);
+    });
+    if (this.battWId !== null && this.battWLast !== null) s.setF(this.battWId, 10, this.battWLast);
     this.tempLast.forEach((t, i) => {
-      if (t !== null) s.set(this.t[i]!, Math.round(t));
+      if (t !== null) s.setF(this.t[i]!, 1, t);
     });
     mark(7);
     if (this.thermalToken !== null) {
@@ -734,10 +814,7 @@ export class Mac {
         break;
       }
     }
-    if (this.smcSys === null && this.smcDisp === null) {
-      sm.close();
-      return;
-    }
+    // kept open even without power keys: fans and the sensors panel use it
     this.smc = sm;
   }
 
@@ -799,6 +876,163 @@ export class Mac {
     return v;
   }
 
+  /** Fans from the SMC: F<n>Ac (actual rpm), F<n>Mn / F<n>Mx (limits). */
+  private initFans(): void {
+    const sm = this.smc;
+    if (!sm) return;
+    let n = 0;
+    const fnum = d.fourcc("FNum");
+    const fi = sm.keyInfo(fnum);
+    if (fi) n = sys.clampUsize(sm.readValue(fnum, fi) ?? 0, MAX_FANS);
+    for (let i = 0; i < Math.min(n, MAX_FANS); i++) {
+      const key = d.fourcc(`F${i}Ac`);
+      const inf = sm.keyInfo(key);
+      if (!inf || !d.Smc.numericType(inf)) continue;
+      const k = this.fanIds.length;
+      this.fanInfo.push(inf);
+      this.fanIds.push(this.reg.add(`fan.${k}`, 1));
+      this.fanMax.push(null);
+      this.fanMin.push(null);
+      this.fanLast.push(null);
+      ["x", "n"].forEach((ch, j) => {
+        const lk = d.fourcc(`F${i}M${ch}`);
+        const li = sm.keyInfo(lk);
+        if (!li) return;
+        const v = sm.readValue(lk, li);
+        if (j === 0) this.fanMax[k] = v;
+        else this.fanMin[k] = v;
+      });
+    }
+  }
+
+  private readFans(): void {
+    const sm = this.smc;
+    if (!sm) return;
+    for (let k = 0; k < this.fanIds.length; k++) {
+      const v = sm.readValue(d.fourcc(`F${k}Ac`), this.fanInfo[k]!);
+      this.fanLast[k] = v !== null && v >= 0 && v < 30000 ? v : null;
+    }
+  }
+
+  /** Battery power: + charging, - discharging (Voltage mV x Amperage mA). */
+  private batteryWatts(): number | null {
+    if (this.batt === 0) return null;
+    const v = this.prop(this.bk.voltage!);
+    if (v === null) return null;
+    const a = this.prop(this.bk.amperage!);
+    if (a === null) return null;
+    return (v * a) / 1e6;
+  }
+
+  private battery(s: Sample): sensors.Battery | null {
+    if (this.batt === 0) return null;
+    const b = sensors.emptyBattery();
+    const cur = this.prop(this.k.cur_cap!);
+    const max = this.prop(this.k.max_cap!);
+    if (cur !== null && max !== null && max > 0) b.pct = (100 * cur) / max;
+    const bk = this.bk;
+    b.cycles = this.prop(bk.cycles!);
+    b.design_cycles = this.prop(bk.design_cycles!);
+    const vv = this.prop(bk.voltage!);
+    if (vv !== null) b.volts = vv / 1000;
+    const aa = this.prop(bk.amperage!);
+    if (aa !== null) b.amps = aa / 1000;
+    if (b.volts !== null && b.amps !== null) b.watts = b.volts * b.amps;
+    const ext = (this.prop(this.k.ext!) ?? 0) !== 0;
+    const charging = (this.prop(bk.charging!) ?? 0) !== 0;
+    const full = (this.prop(bk.full!) ?? 0) !== 0;
+    b.state = charging ? "charging" : full ? "full" : ext ? "on AC, not charging" : "discharging";
+    const mins = charging ? this.prop(bk.to_full!) : !ext ? this.prop(bk.to_empty!) : null;
+    if (mins !== null && mins > 0 && mins < 65535) b.minutes = mins;
+    const dd = d.IOK.IORegistryEntryCreateCFProperty(this.batt, bk.data!, 0n, 0);
+    if (dd !== 0n) {
+      if (d.isDict(dd)) {
+        const design = d.dictI64(dd, bk.design_cap!);
+        const raw = d.dictI64(dd, bk.raw_max!) ?? d.dictI64(dd, bk.nominal!);
+        b.design_mah = design;
+        b.full_mah = raw;
+        if (design !== null && raw !== null && design > 0) b.health = (100 * raw) / design;
+      }
+      d.CF.CFRelease(dd);
+    }
+    const ad = d.IOK.IORegistryEntryCreateCFProperty(this.batt, bk.adapter!, 0n, 0);
+    if (ad !== 0n) {
+      if (ext && d.isDict(ad)) b.adapter_w = d.dictI64(ad, bk.watts!);
+      d.CF.CFRelease(ad);
+    }
+    // Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
+    const t = this.prop(bk.temp!);
+    if (t !== null) b.temp = t / 100;
+    else if (s.get(this.t[3]!) !== MISSING) b.temp = s.get(this.t[3]!);
+    return b;
+  }
+
+  /** Every SMC temperature, power, voltage and current key, once (about
+   * 0.4 s on an M1 Pro: 2000+ keys, one call each). */
+  private enumerateSmc(): void {
+    this.smcEnumerated = true;
+    const sm = this.smc;
+    if (!sm) return;
+    const n = sm.keyCount();
+    for (let i = 0; i < n && i < 8192; i++) {
+      const key = sm.keyAt(i);
+      if (key === null) continue;
+      const kb = String.fromCharCode((key >>> 24) & 0xff, (key >>> 16) & 0xff, (key >>> 8) & 0xff, key & 0xff);
+      const grp = sensors.smcGroup(kb);
+      if (!grp) continue;
+      const inf = sm.keyInfo(key);
+      if (!inf || !d.Smc.numericType(inf)) continue;
+      const v = sm.readValue(key, inf);
+      if (v === null) continue;
+      if (!smcPlausible(kb, v)) continue;
+      this.smcList.push({ key, kb, info: inf, group: grp.group, label: grp.what.length > 0 ? `${grp.what} ${kb}` : kb, value: v, rail: kb[0] !== "T" });
+    }
+    this.smcTempsNs = sys.monoNs();
+  }
+
+  /** Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`). SMC
+   * reads cost about 90 us each and there are hundreds of keys, so each
+   * refresh (at most every 4 s, however many clients ask) re-reads a slice
+   * of them in turn: 40 temperatures and 8 rails, about 4 ms. */
+  sensorList(s: Sample): string {
+    if (!this.smcEnumerated) this.enumerateSmc();
+    const now = sys.monoNs();
+    const sm = this.smc;
+    if (now - this.smcTempsNs >= 4e9) {
+      this.smcTempsNs = now;
+      if (sm) {
+        const n = this.smcList.length;
+        let temps = 0,
+          rails = 0;
+        // temperatures from one cursor, rails from the other
+        for (let i = 0; i < n && temps < 40; i++) {
+          this.smcTcur = (this.smcTcur + 1) % n;
+          const k = this.smcList[this.smcTcur]!;
+          if (k.rail) continue;
+          k.value = sm.readValue(k.key, k.info);
+          temps++;
+        }
+        for (let i = 0; i < n && rails < 8; i++) {
+          this.smcRcur = (this.smcRcur + 1) % n;
+          const k = this.smcList[this.smcRcur]!;
+          if (!k.rail) continue;
+          k.value = sm.readValue(k.key, k.info);
+          rails++;
+        }
+      }
+    }
+    let out = "";
+    for (const k of this.smcList) {
+      const unit = k.kb[0] === "T" ? "C" : k.kb[0] === "P" ? "W" : k.kb[0] === "V" ? "V" : "A";
+      const v = k.value !== null && smcPlausible(k.kb, k.value) ? k.value : null;
+      out += sensors.row(k.group, k.label, unit, v, null);
+    }
+    for (let k = 0; k < this.fanIds.length; k++) out += sensors.row("fans", `Fan ${k + 1}`, "rpm", this.fanLast[k] ?? null, this.fanMax[k] ?? null);
+    const b = this.battery(s);
+    if (b) out += sensors.batteryRows(b);
+    return out;
+  }
+
   private readTemps(): void {
     const h = this.hid;
     if (!h) return;
@@ -810,7 +1044,7 @@ export class Mac {
       if (ev === 0n) continue;
       const v = h.IOHIDEventGetFloatValue(ev, 15 << 16);
       d.CF.CFRelease(ev);
-      if (v <= 0 || v > 150) continue;
+      if (!plausibleTemp(v)) continue;
       sum[t.kind]! += v;
       cnt[t.kind]!++;
       max[t.kind] = Math.max(max[t.kind]!, v);
@@ -819,11 +1053,14 @@ export class Mac {
   }
 
   private scanProcs(s: Sample): void {
-    const n = d.libc.proc_listallpids(this.pids, this.pids.byteLength);
+    // sized from the kernel's count: a fixed 8192-entry buffer cut the list
+    // (and the counts) on hosts with more processes
+    const n = d.listAllPids(this.pidBox);
     if (n <= 0) return;
+    const pids = this.pidBox.buf;
     const ag = [0, 0, 0];
-    for (let i = 0; i < n && i < this.pids.length; i++) {
-      const k = d.libc.proc_name(this.pids[i]!, this.pname, 64);
+    for (let i = 0; i < n; i++) {
+      const k = d.libc.proc_name(pids[i]!, this.pname, 64);
       if (k <= 0) continue;
       const a = agentKind(this.pname.toString("utf8", 0, k));
       if (a !== null) ag[a]!++;
@@ -846,6 +1083,12 @@ export class Mac {
       if (a !== null) out += `addr.${n.name}=${a}\n`;
     }
     if (!this.ior) out += "note.power=IOReport unavailable\n";
+    this.fanIds.forEach((_, k) => {
+      out += `fan.${k}=Fan ${k + 1}\n`;
+      const mx = this.fanMax[k];
+      if (mx !== null && mx !== undefined) out += `fan.${k}.max=${sys.fmtD(mx, 0)}\n`;
+    });
+    if (this.smc !== null || this.batt !== 0) out += "sensors=1\n";
     return out;
   }
 }

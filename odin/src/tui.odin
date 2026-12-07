@@ -616,7 +616,8 @@ App :: struct {
 	z_last_ns:       u64,
 	z_width:         int,
 	last_t:          i64,
-	status_buf:      [160]u8,
+	// a longer status keeps its first STATUS_MAX - 3 bytes and "…"
+	status_buf:      [STATUS_MAX]u8,
 	status_len:      int,
 	show_jobs:       bool,
 	mem_split:       bool,
@@ -676,8 +677,12 @@ App :: struct {
 
 app_status :: proc(app: ^App) -> string {return string(app.status_buf[:app.status_len])}
 
+// Bytes kept of a status line message (Zig's status_max): a longer one is
+// cut on a character boundary with "…" (fmt_cut), never dropped.
+STATUS_MAX :: 512
+
 app_set_status :: proc(app: ^App, format: string, args: ..any) {
-	app.status_len = copy(app.status_buf[:], tprintf(format, ..args))
+	app.status_len = len(fmt_cut(app.status_buf[:], tprintf(format, ..args)))
 }
 
 app_gpus :: proc(app: ^App, out: []Gpu_Desc) -> int {return gpus_of(&app.info, out)}
@@ -1862,6 +1867,10 @@ app_draw :: proc(app: ^App) {
 	app.vmax = 0
 	app.vpage = 0
 	app.procs_on_screen = false
+	// the boxes drawn below ask again: none shown (classic, jobs, fleet,
+	// `o`, too small) means no process or sensor requests
+	app.pv.want_procs = false
+	app.pv.want_sensors = false
 	tiny := app.style == .Btop && !app.show_jobs ? (s.w < 16 || s.h < 2) : (s.w < 20 || s.h < 5)
 	if tiny {
 		scr_text(s, 0, 0, "vitals: too small", ST_DIM, s.w)

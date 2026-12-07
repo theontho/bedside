@@ -1933,17 +1933,23 @@ static void proc_box(VTTuiApp *app, VTRect r) {
     for (size_t i = 0; i < 7; i++)
         if (want[i].on) fixed += want[i].w;
     size_t name_w = subz(W, fixed);
-    /* header row */
+    /* header row, laid out as the rows are: without the pid column the name
+       comes first */
     {
         size_t x = 0;
         VTStyle hs = title_st();
+        const char *prog = vt_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program";
+        if (!want[0].on) {
+            g_text(in, 0, 0, prog, hs);
+            x = name_w;
+        }
         for (size_t i = 0; i < 7; i++) {
             if (!want[i].on) continue;
             int c = want[i].c;
             if (c == COL_PID) {
                 g_text_r(in, x + want[i].w - 1, 0, "Pid", hs);
                 x += want[i].w;
-                g_text(in, x, 0, vt_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program", hs);
+                g_text(in, x, 0, prog, hs);
                 x += name_w;
                 continue;
             }
@@ -1958,8 +1964,6 @@ static void proc_box(VTTuiApp *app, VTRect r) {
             else g_text_r(in, x + want[i].w, 0, label, is_sort_col(c, pv->key) ? hi_st() : hs);
             x += want[i].w;
         }
-        /* no pid column: the name header starts at 0 */
-        if (!want[0].on) g_text(in, 0, 0, "Program", hs);
     }
     /* rows */
     for (size_t y = 1, ri = pv->scroll; y < H && ri < pv->nrows; y++, ri++) {
@@ -2226,15 +2230,12 @@ static void sensors_box(VTTuiApp *app, VTRect r) {
             }
             reg_t gg = g_sub(in, cx * cw, 0, cw - 1, in.r.h);
             const sentry_t *ent = &pv->ents[pick[k]];
-            char vb[24], nb[32];
+            char vb[24], nb[33];
             const char *val = unit_text(vb, sizeof vb, ent);
             str_t label = ent->label;
             if (vt_privacy >= 2) {
-                char gn[24];
-                size_t gl = sp->name.n < sizeof gn - 1 ? sp->name.n : sizeof gn - 1;
-                memcpy(gn, sp->name.p, gl);
-                gn[gl] = 0;
-                label = str_c(fmtb(nb, sizeof nb, "%s %zu", gn, k + 1));
+                fmtcut(nb, 32, "%.*s %zu", (int)sp->name.n, sp->name.p, k + 1);
+                label = str_c(nb);
             }
             size_t room = subz(gg.r.w, ulen(val) + 1);
             g_cut(gg, 0, cy, label, room, plain);
@@ -2409,3 +2410,5 @@ bool app_panels_avail(VTTuiApp *app) {
     if (!pv_supports_procs(app->info) && !pv_supports_sensors(app->info)) return false;
     return btop_kind_of(app->scr->w, app->scr->h) != K_TICKER;
 }
+
+void btop_proc_box(VTTuiApp *app, VTRect r) { proc_box(app, r); }

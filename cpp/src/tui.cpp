@@ -18,6 +18,7 @@
 #include "cli.hpp"
 #include "collect.hpp"
 #include "fleet.hpp"
+#include "parse.hpp"
 #include "tui_app.hpp"
 
 namespace vitals {
@@ -31,6 +32,15 @@ std::string zdw(double v, int prec, size_t width, char align) {
     if (t.size() >= width) return t;
     std::string pad(width - t.size(), ' ');
     return align == '<' ? t + pad : pad + t;
+}
+
+std::string cut_text(std::string s, size_t cap) {
+    if (s.size() <= cap) return s;
+    constexpr std::string_view ell = "\u2026";
+    if (cap < ell.size()) return std::string(utf8_prefix(std::string_view(s).substr(0, cap), cap > 0 ? cap - 1 : 0));
+    std::string out(utf8_prefix(s, cap - ell.size()));
+    out += ell;
+    return out;
 }
 
 std::string human(double n, std::string_view suffix) {
@@ -898,6 +908,10 @@ void App::draw() {
     vmax = 0;
     vpage = 0;
     procs_on_screen = false;
+    // the boxes drawn below ask again: none shown (classic, jobs, fleet,
+    // `o`, too small) means no process or sensor requests
+    pv.want_procs = false;
+    pv.want_sensors = false;
     bool tiny = style == StyleKind::Btop && !show_jobs ? (s.w < 16 || s.h < 2) : (s.w < 20 || s.h < 5);
     if (tiny) {
         s.text(0, 0, "vitals: too small", Style::dimmed(), s.w);

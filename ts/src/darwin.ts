@@ -19,6 +19,11 @@ export const libc = dlopen("/usr/lib/libSystem.B.dylib", {
   sysctlbyname: { args: [P, P, P, P, T.u64], returns: T.i32 },
   proc_listallpids: { args: [P, T.i32], returns: T.i32 },
   proc_name: { args: [T.i32, P, T.u32], returns: T.i32 },
+  proc_pid_rusage: { args: [T.i32, T.i32, P], returns: T.i32 },
+  proc_pidinfo: { args: [T.i32, T.i32, T.u64, P, T.i32], returns: T.i32 },
+  mach_timebase_info: { args: [P], returns: T.i32 },
+  mach_port_deallocate: { args: [T.u32, T.u32], returns: T.i32 },
+  getpwuid: { args: [T.u32], returns: P },
   if_indextoname: { args: [T.u32, P], returns: P },
   notify_register_check: { args: [P, P], returns: T.u32 },
   notify_get_state: { args: [T.i32, P], returns: T.u32 },
@@ -175,6 +180,28 @@ export function fourcc(k: string): number {
   return ((k.charCodeAt(0) << 24) | (k.charCodeAt(1) << 16) | (k.charCodeAt(2) << 8) | k.charCodeAt(3)) >>> 0;
 }
 
+const FLT = fourcc("flt ");
+const SP78 = fourcc("sp78");
+const FPE2 = fourcc("fpe2");
+const UI8 = fourcc("ui8 ");
+const UI16 = fourcc("ui16");
+const UI32 = fourcc("ui32");
+
+/** Every pid, in a buffer grown to what the kernel reports (plus slack for
+ * processes started meanwhile; a full buffer is grown and asked again).
+ * Returns the count; the pids are in `box.buf`. */
+export function listAllPids(box: { buf: Int32Array }): number {
+  for (;;) {
+    const need = libc.proc_listallpids(null, 0);
+    const want = Math.max(need, 64) + 64;
+    if (box.buf.length < want) box.buf = new Int32Array(want + (want >> 2));
+    const n = libc.proc_listallpids(box.buf, box.buf.byteLength);
+    if (n <= 0) return 0;
+    if (n < box.buf.length) return n;
+    box.buf = new Int32Array(box.buf.length * 2);
+  }
+}
+
 /** AppleSMC user client ("AppleSMCKeysEndpoint", selector 2, SMCKeyData_t). */
 export class Smc {
   private inb = Buffer.alloc(80);
@@ -213,13 +240,14 @@ export class Smc {
   // SMCKeyData_t: key u32 @0, vers[8] @4, plimit[16] @12, info_size u32 @28,
   // info_type u32 @32, info_attr u8 @36, result u8 @40, status @41,
   // data8 u8 @42, data32 u32 @44, bytes[32] @48
-  private call(key: number, infoSize: number, infoType: number, data8: number): Buffer | null {
+  private call(key: number, infoSize: number, infoType: number, data8: number, data32 = 0): Buffer | null {
     const i = this.inb;
     i.fill(0);
     i.writeUInt32LE(key, 0);
     i.writeUInt32LE(infoSize, 28);
     i.writeUInt32LE(infoType, 32);
     i[42] = data8;
+    i.writeUInt32LE(data32 >>> 0, 44);
     this.outb.fill(0);
     this.sz[0] = 80n;
     if (IOK.IOConnectCallStructMethod(this.conn, 2, i, 80, this.outb, this.sz) !== 0) return null;
@@ -231,6 +259,62 @@ export class Smc {
     const o = this.call(key, 0, 0, 9);
     if (!o) return null;
     return [o.readUInt32LE(28), o.readUInt32LE(32)];
+  }
+
+  /** The key at `index` (0 .. keyCount), for enumeration. */
+  keyAt(index: number): number | null {
+    const o = this.call(0, 0, 0, 8, index);
+    return o ? o.readUInt32LE(0) : null;
+  }
+
+  /** Number of keys ('#KEY', big-endian ui32). */
+  keyCount(): number {
+    const k = fourcc("#KEY");
+    const inf = this.keyInfo(k);
+    if (!inf) return 0;
+    const o = this.call(k, inf[0], inf[1], 5);
+    return o ? o.readUInt32BE(48) : 0;
+  }
+
+  /** Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78'
+   * (Intel temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'. */
+  readValue(key: number, info: [number, number]): number | null {
+    if (!Smc.numericType(info)) return null;
+    if (info[1] === FLT) {
+      const f = this.readFloat(key, info);
+      return f === null ? null : Math.fround(f);
+    }
+    const o = this.call(key, info[0], info[1], 5);
+    if (!o) return null;
+    switch (info[1]) {
+      case SP78:
+        return o.readInt16BE(48) / 256;
+      case FPE2:
+        return o.readUInt16BE(48) / 4;
+      case UI8:
+        return o[48]!;
+      case UI16:
+        return o.readUInt16BE(48);
+      case UI32:
+        return o.readUInt32BE(48);
+    }
+    return null;
+  }
+
+  static numericType(info: [number, number]): boolean {
+    switch (info[1]) {
+      case FLT:
+        return info[0] === 4;
+      case SP78:
+      case FPE2:
+      case UI16:
+        return info[0] === 2;
+      case UI8:
+        return info[0] === 1;
+      case UI32:
+        return info[0] === 4;
+    }
+    return false;
   }
 
   readFloat(key: number, info: [number, number]): number | null {

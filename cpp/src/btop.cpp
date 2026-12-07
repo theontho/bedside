@@ -576,17 +576,23 @@ void proc_box(App& app, Rect r) {
     for (size_t i = 0; i < want.size(); i++)
         if (on[i]) fixed += want[i].w;
     const size_t name_w = subz(W, fixed);
-    // header row
+    // header row, laid out as the rows are: without the pid column the
+    // name comes first
     {
         size_t x = 0;
         const Style hs = title_st();
+        const std::string_view prog = g_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program";
+        if (!on[0]) {
+            in.text(0, 0, prog, hs);
+            x = name_w;
+        }
         for (size_t i = 0; i < want.size(); i++) {
             if (!on[i]) continue;
             const Want& c = want[i];
             if (c.c == PCol::Pid) {
                 in.text_r(x + c.w - 1, 0, "Pid", hs);
                 x += c.w;
-                in.text(x, 0, g_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program", hs);
+                in.text(x, 0, prog, hs);
                 x += name_w;
                 continue;
             }
@@ -606,8 +612,6 @@ void proc_box(App& app, Rect r) {
                 in.text_r(x + c.w, 0, label, is_sort_col(c.c, pv.key) ? hi_st() : hs);
             x += c.w;
         }
-        // no pid column: the name header starts at 0
-        if (!on[0]) in.text(0, 0, "Program", hs);
     }
     // rows
     for (size_t y = 1, ri = pv.scroll; y < H && ri < pv.rows.size(); y++, ri++) {
@@ -825,7 +829,7 @@ void sensors_box(App& app, Rect r) {
             std::string lb;
             std::string_view label = ent.label;
             if (g_privacy >= 2) {
-                lb = std::format("{} {}", sp.name, k + 1);
+                lb = fmt_cut(32, "{} {}", sp.name, k + 1);
                 label = lb;
             }
             const size_t room = subz(gg.r.w, ulen(val) + 1);
@@ -2162,5 +2166,7 @@ void btop_draw(App& app) {
     app.footer(p.footer_y, s.w);
     paint_theme(s);
 }
+
+void btop_proc_box(App& app, Rect r) { proc_box(app, r); }
 
 }  // namespace vitals

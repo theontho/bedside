@@ -52,6 +52,15 @@ const char *zdw(double v, int prec, int width, char align);
 // snprintf that yields "" when the text does not fit (as Zig's bufPrint
 // "catch \"\""); returns buf.
 const char *fmtb(char *buf, size_t cap, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+// Text for a buffer of `limit` bytes (Zig sys.fmtCut), into buf (limit + 1
+// bytes, NUL-terminated): kept whole when it fits, otherwise cut rather than
+// dropped: the longest prefix that ends on a UTF-8 boundary and leaves room
+// for "…" (3 bytes), then "…". A limit under 3 keeps the cut prefix only.
+// Returns the length.
+size_t cut_text(char *buf, size_t limit, const char *s, size_t n);
+size_t fmtcut(char *buf, size_t limit, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+// Bytes kept of a status line message (setStatus).
+#define VT_STATUS_MAX 512
 const char *human(char *buf, size_t cap, double n, const char *suffix);
 const char *watts_str(char *buf, size_t cap, double w);
 VTStyle pct_color(double p);
@@ -343,7 +352,7 @@ str_t pv_args_tail(str_t name, str_t args);
     uint64_t z_last_ns;
     size_t z_width;
     int64_t last_t;
-    char status_msg[128];
+    char status_msg[VT_STATUS_MAX + 1];
     size_t status_len;
     bool show_jobs;
     bool mem_split;

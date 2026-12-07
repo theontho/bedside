@@ -2,6 +2,7 @@
 import * as config from "./config.ts";
 import * as sys from "./sys.ts";
 import { SysError, errName } from "./sys.ts";
+import { UnknownOption, splitArgs } from "./args.ts";
 
 export const VERSION = "0.1.0";
 
@@ -13,6 +14,8 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
+              [--no-mouse]                             no clicks/wheel; the terminal keeps its
+                                                       own selection (config: mouse = false)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
        vitals status                                     daemon and storage status
        vitals summary --since 7d [--json]                metric statistics, power and cost
@@ -60,25 +63,15 @@ export async function main(argv: string[]): Promise<void> {
     sys.writeAllFd(1, Buffer.from(`vitals ${VERSION}\n`));
     return;
   }
-  {
-    const withValue = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n"];
-    const flags = ["--jobs", "--json", "--wall", "--csv", "--fleet"];
-    for (let i = 0; i < argv.length; i++) {
-      const x = argv[i]!;
-      if (x.length < 2 || x[0] !== "-") continue;
-      const eq = x.indexOf("=");
-      const name = eq >= 0 ? x.slice(0, eq) : x;
-      let known = false;
-      if (withValue.includes(name)) {
-        known = true;
-        if (name.length === x.length) i++;
-      }
-      if (flags.includes(x)) known = true;
-      if (!known) {
-        sys.eprint(`vitals: unknown option ${x}\n\n${USAGE}`);
-        exit(2);
-      }
-    }
+  // reject unknown options rather than ignoring them; the command and its
+  // arguments are the words that are not options or option values,
+  // wherever they are (`vitals --data D daemon`)
+  let pos: string[];
+  try {
+    pos = splitArgs(argv);
+  } catch (e) {
+    if (e instanceof UnknownOption) sys.eprint(`vitals: unknown option ${argv[e.index]}\n\n${USAGE}`);
+    exit(2);
   }
   let cfg: config.Config;
   try {
@@ -96,14 +89,14 @@ export async function main(argv: string[]): Promise<void> {
     cfg.interval = sys.clamp(sys.parseU32(iv) ?? cfg.interval, 1, 3600);
     cfg.tiers.raw.interval = cfg.interval;
   }
-  const cmd = argv.length > 0 && argv[0]![0] !== "-" ? argv[0]! : "tui";
+  const cmd = pos.length > 0 ? pos[0]! : "tui";
   try {
     switch (cmd) {
       case "tui": {
         const tui = await import("./tui.ts");
         const dumpSpec = args.opt("--dump") ?? args.opt("--dump-ansi");
-        if (dumpSpec === null && (!process.stdin.isTTY || !process.stdout.isTTY)) {
-          sys.eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n");
+        if (dumpSpec !== null && tui.parseDumpSize(dumpSpec) === null) {
+          sys.eprint(`vitals: bad --dump size '${dumpSpec}' (want WxH)\n`);
           exit(2);
         }
         const opts: import("./tui.ts").TuiOptions = {
@@ -114,6 +107,9 @@ export async function main(argv: string[]): Promise<void> {
           styleOverride: args.opt("--style"),
           privacy: 0,
           fleetStart: args.flag("--fleet"),
+          dumpKeys: args.opt("--keys"),
+          dumpScroll: 0,
+          noMouse: args.flag("--no-mouse"),
         };
         const z = args.opt("--zoom");
         if (z !== null) {
@@ -125,6 +121,19 @@ export async function main(argv: string[]): Promise<void> {
         }
         const pv = args.opt("--privacy");
         if (pv !== null) opts.privacy = Math.min(2, sys.parseU8(pv) ?? 1);
+        const sc = args.opt("--scroll");
+        if (sc !== null) {
+          const v = tui.parseUsizeOrNull(sc);
+          if (v === null) {
+            sys.eprint("vitals: --scroll takes a number of rows\n");
+            exit(2);
+          }
+          opts.dumpScroll = v;
+        }
+        if (dumpSpec === null && (!process.stdin.isTTY || !process.stdout.isTTY)) {
+          sys.eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n");
+          exit(2);
+        }
         await tui.main(cfg, args.opt("--host"), opts);
         break;
       }
@@ -147,14 +156,14 @@ export async function main(argv: string[]): Promise<void> {
         await (await import("./report.ts")).exportCsv(cfg, args.opt("--host"), args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall"));
         break;
       case "import-host-telemetry":
-        if (argv.length < 2 || argv[1]![0] === "-") {
+        if (pos.length < 2) {
           sys.eprint("usage: vitals import-host-telemetry DIR [--data DIR]\n");
           exit(2);
         }
-        await (await import("./import.ts")).run(cfg, argv[1]!);
+        await (await import("./import.ts")).run(cfg, pos[1]!);
         break;
       case "chunk-stats":
-        (await import("./status.ts")).chunkStats(argv.length > 1 ? argv[1]! : "");
+        (await import("./status.ts")).chunkStats(pos.length > 1 ? pos[1]! : "");
         break;
       case "bench-sample":
         await (await import("./devtools.ts")).benchSample(args);

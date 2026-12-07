@@ -45,6 +45,17 @@ std::string fmtc(size_t cap, std::format_string<A...> f, A&&... a) {
     if (s.size() >= cap) s.clear();
     return s;
 }
+// Text for a cap-byte buffer (Zig sys.fmtCut): kept whole when it fits,
+// otherwise cut rather than dropped: the longest prefix that ends on a UTF-8
+// boundary and leaves room for "…" (3 bytes), then "…". A cap under 3 keeps
+// the cut prefix only.
+std::string cut_text(std::string s, size_t cap);
+template <class... A>
+std::string fmt_cut(size_t cap, std::format_string<A...> f, A&&... a) {
+    return cut_text(std::format(f, std::forward<A>(a)...), cap);
+}
+// Bytes kept of a status line message (set_status).
+inline constexpr size_t kStatusMax = 512;
 // Compact binary size: 7.1G, 512M, 660B.
 std::string human(double n, std::string_view suffix = "");
 std::string watts_str(double w);
@@ -452,7 +463,8 @@ struct App {
     bool on_mouse(const Mouse& m);
     bool drag_by(long d, Press& p);
     bool act(const Act& a);
-    void set_status(std::string s) { status_msg = s.size() >= 128 ? std::string() : std::move(s); }
+    // cut, not dropped: "cannot connect to …" must show for a long address
+    void set_status(std::string s) { status_msg = cut_text(std::move(s), kStatusMax); }
     void draw();
 };
 
@@ -478,5 +490,7 @@ void scroll(App& app, int dir);
 // btop.cpp
 bool btop_fits(size_t w, size_t h);
 void btop_draw(App& app);
+// The process box alone at r (for the unit tests).
+void btop_proc_box(App& app, Rect r);
 
 }  // namespace vitals

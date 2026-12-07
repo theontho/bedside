@@ -90,7 +90,9 @@ and touch input and `import-host-telemetry`:
   run on a thread, and every resolved address is tried in turn.
 - `import-host-telemetry DIR` imports host-telemetry archives. It uses its
   own xz/LZMA2 decoder (`src/VTXz.m`), and its output matches Zig's byte for
-  byte.
+  byte. Block checks (CRC32, CRC64, SHA-256), the index and the footer are
+  verified; an archive that fails any check or is cut anywhere prints
+  `PATH: ReadFailed` and is skipped.
 
 `--listen` (as in vitals-c) replaces `[api] listen` from the config, so a
 second daemon can serve its own port without changing the shared config;

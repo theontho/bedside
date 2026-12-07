@@ -12,9 +12,10 @@ the same wire protocol as the Zig original:
 - each TUI works against the other's daemon;
 - `vitals-ts --dump WxH` renders the same text as `vitals --dump WxH`.
 
-The parity target is vitals at main 8ac1005, including the 8b786d5
-hardening. See [docs/COMPARISON.md](docs/COMPARISON.md) for what was checked
-and what the port found.
+The parity target is vitals at main (d304a77): the fix-ups, the process
+and sensors boxes (daemon requests `p` and `n`), and mouse, touch and
+scrolling. See [docs/COMPARISON.md](docs/COMPARISON.md) for what was
+checked and what the port found.
 
 There are no runtime dependencies beyond Bun itself; the platform code
 (IOKit, IOReport, SMC, Mach, NVML, `flock`, `ioctl`) goes through `bun:ffi`.
@@ -79,6 +80,8 @@ vitals-ts                       # TUI (btop style; b toggles classic)
 vitals-ts --host gpu-box        # a remote daemon from [hosts]
 vitals-ts --fleet               # every host at once
 vitals-ts --dump 120x40         # print one frame and exit
+vitals-ts --dump 120x40 --keys o --scroll 3   # keys and page scroll before the frame
+vitals-ts --no-mouse            # keep the terminal's own selection (config: mouse = false)
 vitals-ts daemon                # collector and API (normally run by the service)
 vitals-ts status | fsck
 vitals-ts summary --since 7d [--json]
@@ -115,6 +118,8 @@ against the other's daemon, pass `--socket` or `--host`. The daemon adds
 | `src/proto.ts`, `src/daemon.ts` | wire protocol, connection, daemon |
 | `src/collect_linux.ts`, `src/collect_macos.ts`, `src/darwin.ts`, `src/nvml.ts`, `src/parse.ts` | collectors |
 | `src/jobs.ts`, `src/plug.ts`, `src/energy.ts` | agent-coord job tracking, smart plugs, energy |
+| `src/procs.ts`, `src/sensors.ts`, `src/panels.ts` | process scanner, sensor lists, the process and sensors boxes |
+| `src/args.ts` | option table and positional words |
 | `src/tui.ts`, `src/btop.ts`, `src/fleet.ts`, `src/jobsview.ts`, `src/graph.ts`, `src/term.ts`, `src/btheme.ts` | TUI |
 | `src/report.ts`, `src/status.ts`, `src/import.ts`, `src/xz.ts` | reports, status and fsck, import |
 | `test/` | `bun test` suites, including fuzzing with CRC-valid mutations |
