@@ -1,6 +1,7 @@
 # vitals-go compared with vitals (Zig), vitals-rs, vitals-odin and vitals-c
 
-vitals-go is a port of the Zig program at 783f5bc. It keeps the same storage
+vitals-go is a port of the Zig program, started at 783f5bc and brought up to
+Zig main after its hardening merge (8b786d5). It keeps the same storage
 format, wire protocol, CLI, config file and TUI output. It uses only the Go
 standard library. On macOS it needs cgo for IOKit, CoreFoundation, IOReport
 and IOHID. On Linux everything is pure Go through `syscall` except NVML, which
@@ -19,7 +20,28 @@ needs `dlopen` and therefore cgo.
 | Zig CLI against the Go daemon over TCP and the Go CLI against the Zig daemon | works; `status` info lines identical to Zig's |
 | collector series names, order and info lines vs Zig `bench-sample`/`status` | identical on the Mac (65 series), gpu-box (92) and nas (86) |
 | Zig float formatting (`{d}`, `{d:.N}`, f32) on 4000 values printed by Zig 0.17.1 | identical (unit test with the Zig output as test data) |
-| TUI `--dump WxH` vs `vitals-zig --dump` | see "TUI" below |
+| TUI `--dump WxH` and `--dump-ansi` vs `vitals-zig`, fake daemons (sane, hostile, truncated directory, no GPU) and real ones, every style, zoom, privacy level, `--jobs`, sizes 30x10 to 160x50 | byte-identical |
+| `parity/run.sh --quick vitals-zig vitals-go` (main's harness) | identical in cli, flags, dump (btop, classic, jobs, fleet), daemon info and series, real-daemon dumps, no-daemon and stall checks; see below for the rest |
+
+## Parity harness
+
+`parity/run.sh --quick vitals-zig vitals-go` on the Mac. Remaining
+differences, all deliberate:
+
+- `--help` and the unknown-option usage list `--listen` (as vitals-c does).
+- `summary --json` differs only in `start`/`end` (the runs are a second apart).
+- `len-exactly-1MiB`: a query frame whose length is exactly 1 MiB, the
+  documented maximum (`docs/PROTOCOL.md`), is answered by Go; Zig closes the
+  connection because its input-buffer check counts the 4-byte header.
+- `hostile-daemon`: Zig crashes twice (SIGPIPE, rc -13, when a daemon closes
+  the connection during `--dump`); Go is ok.
+- `100-idle-conns` fails for both: idle clients can hold all 64 slots.
+- The three `keys` checks fail identically for both.
+
+The harness found two Go bugs, both fixed: a query naming one series 65535
+times copied the open-hour column per name (RSS 16 MB to 587 MB, now 88 MB
+against Zig's 57 MB), and a single answer over 8 MiB dropped the client where
+Zig streams it.
 
 ## Safety: Zig bugs not copied
 
@@ -44,6 +66,11 @@ New ones found by this port:
 - The jobs tracker's `jobOfPid` matches a unit name as any substring of the
   cgroup path, so `a.service` also claims processes of `xa.service`. Go
   requires a whole path component.
+- `readJobSeries` (jobs.zig, still on main): a CRC-valid `.vjs` block with a
+  start time near 2^61 makes `step = span / 4000` overflow its u32 cast
+  (panic); without the cast it would allocate about a billion buckets. Go
+  accepts block times only in [0, 2^40).
+- A request frame of exactly 1 MiB is refused (see the parity section).
 - `import-host-telemetry`: a `#rows` count or delta sum that overflows panics
   (Go returns Corrupt with a checked add), `@intFromFloat` in the value
   conversion panics on huge values (Go saturates), and an archive with
@@ -113,20 +140,27 @@ runtime, cgo and the macOS frameworks.
 | source lines (cloc) | 16,704 incl. tests | 21,630 incl. tests (Go 20,983, C 649) |
 | release binary, macOS arm64 | 1.0 MB | 4.3 MB |
 | release binary, Linux x86_64 | 1.3 MB | 4.8 MB (cgo for NVML), 4.7 MB (static, no NVML) |
-| clean build, debug / release | about 14 s ReleaseSafe | 6.3 s / 5.2 s |
-| rebuild after a one-line edit in `store`, debug / release | | 1.25 s / 0.89 s |
-| build cache | | 74 MB |
+| clean build, debug / release | about 14 s ReleaseSafe | 4.3 s / 3.6 s |
+| rebuild after a one-line edit in `store` (or `tui`), debug / release | | 1.04 s (0.93 s) / 0.46 s (0.37 s) |
+| build cache (GOCACHE) per mode | | 83 MB |
 
 Build times are on the M1 Pro with `-p 4`, while other agents kept the load
 between 13 and 30.
 
-Daemon cost over the same 60 s, installed daemons running side by side:
+Daemon cost over the same 60 s, installed daemons running side by side
+(final binaries, after several hours of uptime):
 
 | host | CPU Go / Zig / C / Rust | RSS Go / Zig / C / Rust |
 |---|---|---|
-| Mac, M1 Pro | 0.18% / 0.20% / 0.18% / - | 18.2 / 49.8 / 10.3 / - MiB |
-| gpu-box, NVIDIA | 0.17% / 0.23% / 0.12% / 0.15% | 21.7 / 22.5 / 11.7 / 14.5 MiB |
-| nas, AMD APU + ZFS | 0.15% / 0.23% / 0.12% / 0.08% | 35.5 / 33.1 / 29.3 / 30.3 MiB |
+| Mac, M1 Pro | 0.27% / 0.52% / 0.62% / 0.22% | 24.0 / 20.5 / 17.2 / 11.1 MiB |
+| gpu-box, NVIDIA | 0.20% / 0.18% / 0.18% / 0.18% | 22.1 / 15.6 / 12.7 / 13.0 MiB |
+| nas, AMD APU + ZFS | 0.10% / 0.07% / 0.08% / 0.10% | 18.2 / 7.1 / 6.1 / 5.7 MiB |
+
+An earlier run, a few minutes after start, gave Go 0.18% / 18.2 MiB on the
+Mac (Zig 0.20% / 49.8 MiB), 0.17% / 21.7 MiB on gpu-box and 0.15% / 35.5 MiB
+on nas; CPU is within noise of the other implementations, and Go's RSS is
+consistently 5 to 11 MiB above C and Rust (runtime, GC headroom, goroutine
+stacks).
 
 Go's per-sample work is a little slower than Zig's (gpu-box: 1.4 ms against
 0.96 ms, most of it the RAPL helper round trip; Mac: 1.1 ms against 0.56 ms
