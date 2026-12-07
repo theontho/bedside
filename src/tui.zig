@@ -478,6 +478,9 @@ pub const App = struct {
     /// (key_pend: an escape sequence cut at the end of a read)
     key_pend: [key_pend_max]u8 = undefined,
     key_pend_len: usize = 0,
+    /// The status line says "reconnected; waiting for data" until a live
+    /// frame arrives.
+    await_live: bool = false,
     cached_at: i64 = 0,
     /// A connection attempt is in progress (painted as "connecting to …").
     connecting: bool = false,
@@ -631,6 +634,9 @@ pub const App = struct {
     fn connectHost(app: *App) void {
         if (app.conn) |*cn| cn.deinit();
         app.conn = null;
+        // a retry after a lost or failed connection (the status line says
+        // so): keep saying it until data arrives, not a plain "loading…"
+        const retry = app.status_len > 0 and app.loaded != null and app.loaded.? == app.host_i;
         const since = app.switchState();
         app.connecting = true;
         app.paintNow();
@@ -663,6 +669,8 @@ pub const App = struct {
         proto.end(&b, at);
         app.conn.?.send(b.items()) catch {};
         app.status_len = 0;
+        app.await_live = retry;
+        if (retry) app.setStatus("reconnected; waiting for data from {s}…", .{app.hostName()});
         app.pend_live.clearRetainingCapacity();
         app.connecting = false;
         app.paintNow();
@@ -896,6 +904,10 @@ pub const App = struct {
         app.last_t = t;
         app.have_data = true;
         app.cached_at = 0;
+        if (app.await_live) {
+            app.await_live = false;
+            app.status_len = 0;
+        }
         app.pushHist();
     }
 
@@ -2544,4 +2556,56 @@ test "F1, F2 and modified arrows are not read as their bytes" {
     try t.expectEqual(Mode.h1, app.mode);
     _ = app.onKeys("q");
     try t.expect(quit_flag);
+}
+
+test "after a reconnect the status says so until data arrives" {
+    // regression: the status line was cleared on reconnect, so a stalled
+    // daemon showed a plain "loading…"
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    defer if (app.conn) |*cn| {
+        cn.deinit();
+        app.conn = null;
+    };
+    defer for (&app.cache) |*hc| if (hc.*) |h| {
+        h.jobs.deinit(gpa);
+        h.dir.deinit();
+        h.tracks.deinit();
+        gpa.destroy(h);
+        hc.* = null;
+    };
+    // a daemon that accepts and never answers
+    var pb: [104]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "/tmp/vitals-test-stall-{d}.sock", .{c.getpid()});
+    var zb: [128]u8 = undefined;
+    const pz = try sys.z(&zb, path);
+    sys.unlink(pz);
+    defer sys.unlink(pz);
+    const sa = try proto.unixAddr(path);
+    const lfd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    defer sys.close(lfd);
+    try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)));
+    try t.expectEqual(@as(c_int, 0), c.listen(lfd, 4));
+    app.hosts.items[0].addr = path;
+    app.loaded = 0;
+    app.have_data = true;
+    app.connLost("went silent");
+    app.connectHost();
+    try t.expect(app.conn != null);
+    try t.expect(std.mem.indexOf(u8, app.status_msg[0..app.status_len], "waiting for data") != null);
+    // the first live frame clears it
+    var lb: [10]u8 = undefined;
+    std.mem.writeInt(i64, lb[0..8], 1_800_000_000, .little);
+    std.mem.writeInt(u16, lb[8..10], 0, .little);
+    try app.onLive(&lb);
+    try t.expectEqual(@as(usize, 0), app.status_len);
+    // a host switch (not a retry) starts with an empty status line
+    app.setStatus("x", .{});
+    app.loaded = 1;
+    app.connectHost();
+    try t.expectEqual(@as(usize, 0), app.status_len);
 }
