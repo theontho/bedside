@@ -3,7 +3,8 @@
 // third-party packages. The LZMA2/LZMA data follows Zig 0.17's
 // std.compress.{lzma2,lzma} (as cpp/src/xz.cpp does: the window is everything
 // since the last dictionary reset, the range decoder normalizes after each
-// bit, and each chunk's packed size must match exactly); the container
+// bit, each chunk's packed size must match exactly, and its range coder
+// must end with code 0, as liblzma's rc_is_finished); the container
 // follows the Zig reference's xzText/xzBody in src/import.zig and verifies
 // everything:
 // - each block header's CRC32, its reserved flag bits, and the sizes it
@@ -361,6 +362,10 @@ function lzma2(i: In, out: Out): number {
     lz.decodeChunk(rc, out, dict, expected);
     if (out.len - dict !== expected) bad(); // DecompressedSizeMismatch
     if (i.pos - rcStart !== packed) bad(); // CompressedSizeMismatch
+    // the range coder must end at code 0, as liblzma's rc_is_finished (Zig's
+    // import.zig lzma2Decompress; std accepted a chunk whose damaged last
+    // bytes decoded to the same text)
+    if (rc.code !== 0) bad();
   }
 }
 

@@ -80,12 +80,17 @@ export class State {
   }
 
   /** Ask the daemon for what the visible boxes show: processes every
-   * sampling interval (at least 2 s), sensors every 5 s. Old daemons (no
-   * info key) are never asked. */
+   * sampling interval, at least 2 s and at least the daemon's scan interval
+   * (`interval=` in the P header: 4 s on hosts with many processes),
+   * sensors every 5 s. Old daemons (no info key) are never asked. */
   maybeRequest(cn: Sender, info: Info, intervalS: number): void {
     const now = sys.monoNs();
     // the first answer after a pause has no rates (window=0): ask again in 1 s
-    const every = this.have_procs && this.hdr.window === 0 ? 1e9 : Math.max(intervalS, 2) * 1e9;
+    // (the daemon rescans at most every `interval` s, so asking faster gains
+    // nothing)
+    const iv = this.hdr.interval;
+    const scanS = iv >= 1 && iv <= 60 ? Math.floor(iv) : 0;
+    const every = this.have_procs && this.hdr.window === 0 ? 1e9 : Math.max(intervalS, 2, scanS) * 1e9;
     if (this.want_procs && supportsProcs(info) && (this.p_req_ns === 0 || now - this.p_req_ns >= every)) {
       this.p_req_ns = now;
       const b = new Uint8Array(8);
@@ -108,13 +113,21 @@ export class State {
   }
 
   /** Standalone TUI: the same answers from an in-process scanner and collector. */
-  localRefresh(sc: procs.Scanner, col: Collector, sample: Sample, cpuW: number | null): void {
+  localRefresh(sc: procs.Scanner, pw: procs.PowerMean, col: Collector, sample: Sample, cpuW: number | null): void {
     if (this.want_procs) {
       if (this.key === procs.Key.net) sc.wantNet(sys.monoNs());
-      sc.scan(sys.monoNs(), cpuW);
-      const b = new Buf(4096);
-      sc.write(b, this.key, this.wantRows(), true);
-      this.onProcs(b.toBytes());
+      // every refresh on small hosts (as before); at the long period on
+      // hosts with many processes, re-sorting the last scan in between when
+      // the key or the scroll position changed
+      const now0 = sys.monoNs();
+      const scan = sc.periodNs <= procs.PERIOD_SMALL_NS || sc.windowS === 0 || sc.due(now0, 100e6);
+      if (scan) sc.scan(now0, pw.take(cpuW));
+      if (scan || this.p_req_ns === 0) {
+        this.p_req_ns = now0;
+        const b = new Buf(4096);
+        sc.write(b, this.key, this.wantRows(), true);
+        this.onProcs(b.toBytes());
+      }
     }
     const now = sys.monoNs();
     if (this.want_sensors && (this.s_req_ns === 0 || now - this.s_req_ns >= 5e9)) {

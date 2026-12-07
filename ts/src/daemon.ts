@@ -12,7 +12,7 @@ import { Db } from "./db.ts";
 import { flock, LOCK_EX, LOCK_NB, setBacklog } from "./libc_any.ts";
 import * as proto from "./proto.ts";
 import { ReqError, checkQuery } from "./proto.ts";
-import { Scanner } from "./procs.ts";
+import { PowerMean, Scanner } from "./procs.ts";
 import { Registry, Sample } from "./series.ts";
 import type { Result } from "./store.ts";
 import * as sys from "./sys.ts";
@@ -29,7 +29,6 @@ export const MAX_REQ = 1 << 20;
  * taken output for this long is closed. */
 export const IDLE_NS = 30e9;
 const BACKLOG = 16;
-const PROCS_PERIOD_NS = 2e9;
 
 /** The Linux job tracker as the daemon uses it (jobs.ts). */
 export interface JobTracker {
@@ -88,6 +87,8 @@ export class Daemon {
   /** process panel: scanned every tick while a client asked within 10 s */
   procs = new Scanner();
   procsUntilNs = 0;
+  /** CPU package power over the current scan window (energy split) */
+  procsW = new PowerMean();
 
   constructor(public cfg: Config) {
     sys.mkdirp(cfg.data_dir);
@@ -396,10 +397,11 @@ export class Daemon {
     if (key === 3) this.procs.wantNet(now);
     if (now >= this.procsUntilNs || this.procs.lastNs === 0) {
       this.procs.reset();
+      this.procsW.clear();
       this.procs.scan(now, this.cpuWatts());
-    } else if (now - this.procs.lastNs >= PROCS_PERIOD_NS) {
-      // a second request before the next tick: fresh rates
-      this.procs.scan(now, this.cpuWatts());
+    } else if (this.procs.due(now, 0)) {
+      // a request before the next tick: fresh rates
+      this.procs.scan(now, this.procsW.take(this.cpuWatts()));
     }
     this.procsUntilNs = sys.monoNs() + 10e9;
     const pa = this.cfg.proc_args;
@@ -522,12 +524,19 @@ export class Daemon {
         sys.eprint(`vitals: jobs: ${sys.errName(e)}\n`);
       }
     }
-    // processes: every tick while asked, but at most every 2 s (a scan reads
-    // a file or two per process)
+    // processes: while asked, every 2 s, or 4 s on hosts with many
+    // processes (procs.nextPeriod; a scan reads a file or two per process)
     const pn = sys.monoNs();
-    if (pn < this.procsUntilNs && pn - this.procs.lastNs >= PROCS_PERIOD_NS - 100e6) this.procs.scan(pn, this.cpuWatts());
+    if (pn < this.procsUntilNs) {
+      const cw = this.cpuWatts();
+      this.procsW.add(cw);
+      if (this.procs.due(pn, 100e6)) this.procs.scan(pn, this.procsW.take(cw));
+    }
     // nobody is asking any more: drop the kept /proc fds and old readings
-    if (pn >= this.procsUntilNs && this.procs.lastNs !== 0) this.procs.reset();
+    if (pn >= this.procsUntilNs && this.procs.lastNs !== 0) {
+      this.procs.reset();
+      this.procsW.clear();
+    }
     this.db.append(t, this.sample.vals);
     this.sampleNsTotal += sys.monoNs() - t0;
     this.ticks++;

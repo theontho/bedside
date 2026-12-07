@@ -1677,6 +1677,47 @@ decodes the original text, Python rejects it, xzText returns ReadFailed;
 all 440 single-bit flips of the chunk data are rejected, as by Python (std
 accepted 20 of them with the right text).
 
+## TypeScript copies zig-fixes3
+
+vitals-ts (branch ts-fixes3) copies "Fixes on branch zig-fixes3".
+`src/procs.ts`: `nextPeriod` (2 s / 4 s, up above 1,100, down below
+900, from the last scan's `procs`), `PowerMean`, `Scanner.periodNs`
+(kept across `reset`, which now also clears `windowS`), `periodNow`/`due`,
+`interval=` in the header and `Header.interval`; `new Scanner(root)`
+takes a fake proc root for the tests. `src/daemon.ts`: the tick scans when
+`due` (100 ms early allowed) and splits the mean package power of the
+ticks since the last scan; a request scans when `due` with no slack.
+`src/panels.ts`: the TUI asks every `max(sample interval, 2, interval)` s
+(1 s while `window=0`); the standalone TUI scans every refresh at 2 s and
+at the period above the threshold, re-sorting the last scan when the key
+or scroll changes. `src/xz.ts`: after each LZMA chunk's size checks,
+`rc.code !== 0` is `ReadFailed` (liblzma's `rc_is_finished`); without it
+the new test sees the byte-84 fixture and other flips decode. Tests:
+`ts/test/fixes3.test.ts` (the Zig units, the 1,150-process fake `/proc`,
+the request rate, the 440 bit flips).
+
+| check (Mac unless named) | result |
+|---|---|
+| `bun test`, typecheck | 65 pass + 1 skip (fake `/proc`) on the Mac; 66 pass on lin-big-omarchy and lin-omarchy (compiled binary, `BUN_BE_BUN=1`); tsc clean |
+| `parity/run.sh --quick vitals-zig vitals-ts` | identical / ok in every row |
+| `P` vs vitals-zig on lin-big-omarchy (4,378-4,833 processes: 1,650 idle children plus other agents' jobs) | both `interval=4`, `window` about 4.00, the same 11 columns |
+| import vs vitals-zig: the fixture and its 440 bit flips (442 files), `cpp/tests/compare-import.py` (40 cases) | identical (441 `ReadFailed`); 40/40 identical |
+
+Daemon CPU (% of one core) on lin-big-omarchy, 120 s, main and this
+branch (compiled binaries, `BUN_JSC_numberOfGCMarkers=1`) side by side
+with temp data dirs, each with its own TUI in a 200x60 tmux pane showing
+the process box sorted by cpu, 1,650 idle children added:
+
+| procs | main | ts-fixes3 |
+|---|---|---|
+| 4291-4445 | 3.108 | 1.908 (-39%) |
+| 4523-3390 | 2.492 | 1.567 (-37%) |
+
+Installed per ts/README.md on the Mac (bundle), lin-big-omarchy and
+lin-omarchy (compiled binary) and the service restarted; the installed
+daemons answer `interval=2` (Mac, 927 processes; lin-omarchy, 459) and
+`interval=4` (lin-big-omarchy, 2,221).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
