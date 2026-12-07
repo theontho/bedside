@@ -118,6 +118,18 @@ type Mac struct {
 	id         macIds
 	coreIDs    []uint32
 	profNs     [10]uint64
+	// fans (SMC F<n>Ac) and battery power, every 10 s
+	fans    []macFan
+	battW   uint32
+	hasBW   bool
+	battWv  float64
+	battWok bool
+	// sensors panel: every SMC temperature, power, voltage and current key
+	smcList       []smcKey
+	smcEnumerated bool
+	smcTempsNs    uint64
+	smcTcur       int
+	smcRcur       int
 }
 
 func sysctlU64(name string) (uint64, bool) {
@@ -188,6 +200,10 @@ func New(reg *series.Registry) (Collector, error) {
 	m.hid = C.vg_hid_open(&nt)
 	m.batt = svc("AppleSmartBattery")
 	m.initSmc()
+	if m.batt != 0 {
+		m.battW, m.hasBW = reg.Add("batt.w", 10), true
+	}
+	m.initFans()
 	m.agx = svc("AGXAccelerator")
 	var tok C.int
 	if C.vg_thermal_open(&tok) == 0 {
@@ -240,10 +256,7 @@ func (m *Mac) initSmc() {
 			break
 		}
 	}
-	if !m.hasSys && !m.hasDisp {
-		C.vg_smc_close(conn)
-		return
-	}
+	// kept open even without power keys: fans and the sensors panel use it
 	m.smc, m.hasSmc = conn, true
 }
 
@@ -532,10 +545,20 @@ func (m *Mac) Sample(s *series.Sample) error {
 	if nowNs-m.lastSlow >= 10*nsPerS || m.lastSlow == 0 {
 		m.lastSlow = nowNs
 		m.readTemps()
+		m.readFans()
+		m.battWv, m.battWok = m.batteryWatts()
+	}
+	for k := range m.fans {
+		if m.fans[k].lastOk {
+			s.SetF(m.fans[k].id, 1, m.fans[k].last)
+		}
+	}
+	if m.hasBW && m.battWok {
+		s.SetF(m.battW, 10, m.battWv)
 	}
 	for i := range m.tempLast {
 		if m.tempHas[i] {
-			s.Set(m.id.t[i], int64(math.Round(m.tempLast[i])))
+			s.SetF(m.id.t[i], 1, m.tempLast[i])
 		}
 	}
 	m.mark(7, &pt)
@@ -839,5 +862,14 @@ func (m *Mac) Info(b *codec.Buf) {
 	}
 	if m.ior == nil {
 		b.String("note.power=IOReport unavailable\n")
+	}
+	for k, f := range m.fans {
+		b.String("fan." + sys.Itoa(int64(k)) + "=Fan " + sys.Itoa(int64(k+1)) + "\n")
+		if f.maxOk {
+			b.String("fan." + sys.Itoa(int64(k)) + ".max=" + sys.ZF(f.max, 0) + "\n")
+		}
+	}
+	if m.hasSmc || m.batt != 0 {
+		b.String("sensors=1\n")
 	}
 }

@@ -62,4 +62,29 @@ void vg_thermal_close(int token);
 int vg_procs(char **names, int *len);
 void vg_free(void *p);
 
+// sensors panel
+int vg_smc_numeric(uint32_t size, uint32_t type);
+int vg_smc_value(uint32_t conn, uint32_t key, uint32_t size, uint32_t type, double *v);
+int vg_smc_keyat(uint32_t conn, uint32_t index, uint32_t *key);
+uint32_t vg_smc_keycount(uint32_t conn);
+// v: 0 Voltage, 1 Amperage, 2 CycleCount, 3 DesignCycleCount9C,
+// 4 AvgTimeToEmpty, 5 AvgTimeToFull, 6 IsCharging, 7 FullyCharged,
+// 8 Temperature, 9 CurrentCapacity, 10 MaxCapacity, 11 ExternalConnected,
+// 12 BatteryData.DesignCapacity, 13 AppleRawMaxCapacity (or
+// NominalChargeCapacity), 14 AdapterDetails.Watts
+typedef struct {
+    uint32_t has;
+    int64_t v[15];
+} vg_batt;
+int vg_battery_details(uint32_t obj, vg_batt *b);
+
+// processes panel
+int vg_listpids(int *buf, int cap);
+int vg_listpids_need(void);
+int vg_rusage(int pid, int flavor, uint64_t *f80);
+int vg_timebase(uint32_t *num, uint32_t *den);
+int vg_proc_name(int pid, char *buf, int cap);
+int vg_proc_short(int pid, uint32_t *uid, char *comm17);
+long vg_procargs(int pid, char *buf, long cap);
+
 #endif

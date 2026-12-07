@@ -13,11 +13,13 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unsafe"
 
 	"vitals/internal/codec"
+	"vitals/internal/sensors"
 	"vitals/internal/series"
 	"vitals/internal/sys"
 )
@@ -106,6 +108,15 @@ type Linux struct {
 	nets  []*netState
 	temps []*tempState
 	amd   []*amdState
+
+	// every hwmon reading: the sensors panel (on demand), t.board and fan.N
+	hw       *sensors.Hwmon
+	boardID  uint32
+	hasBoard bool
+	fanIDs   []uint32
+	fanItems []int
+	battID   uint32
+	hasBatt  bool
 
 	nv      *Nvml
 	nvIDs   [][12]uint32
@@ -477,6 +488,85 @@ func (l *Linux) rescan() {
 	l.ctScanned = true
 	l.scanZram()
 	l.scanAmd()
+	l.scanSensors()
+}
+
+// scanSensors: board temperatures and chassis fans become series (t.board,
+// fan.N); a battery gives batt.w. The rest of hwmon is read only for the
+// sensors panel.
+func (l *Linux) scanSensors() {
+	if l.hw == nil {
+		l.hw = sensors.NewHwmon()
+	}
+	l.hw.Scan()
+	l.hw.ScanNs = sys.MonoNs()
+	l.fanIDs, l.fanItems = l.fanIDs[:0], l.fanItems[:0]
+	for i, it := range l.hw.Items {
+		if it.Board && !l.hasBoard {
+			l.boardID, l.hasBoard = l.reg.Add("t.board", 1), true
+		}
+		if it.Kind == sensors.KindFan && it.Group == "fans" && len(l.fanIDs) < 16 {
+			l.fanIDs = append(l.fanIDs, l.reg.Addf(1, "fan.%d", len(l.fanIDs)))
+			l.fanItems = append(l.fanItems, i)
+		}
+	}
+	if !l.hasBatt {
+		if _, ok := sensors.LinuxBattery(); ok {
+			l.battID, l.hasBatt = l.reg.Add("batt.w", 10), true
+		}
+	}
+}
+
+// sval is a sample value in real units.
+func (l *Linux) sval(s *series.Sample, id uint32) sensors.Opt {
+	if int(id) >= l.reg.Count() {
+		return sensors.Opt{}
+	}
+	v := s.Get(id)
+	if v == codec.Missing {
+		return sensors.Opt{}
+	}
+	return sensors.Some(float64(v) / float64(l.reg.Get(id).Scale))
+}
+
+// SensorList is the sensors panel (see docs/PROTOCOL.md, N).
+func (l *Linux) SensorList(out *codec.Buf, s *series.Sample) {
+	if l.hw == nil {
+		l.hw = sensors.NewHwmon()
+	}
+	l.hw.RefreshAll(sys.MonoNs())
+	l.hw.Write(out)
+	if l.rapl.mode != raplNone {
+		sensors.WriteRow(out, "cpu", "CPU package", "W", l.sval(s, l.id.pkg), sensors.Opt{})
+		sensors.WriteRow(out, "cpu", "CPU cores", "W", l.sval(s, l.id.core), sensors.Opt{})
+	}
+	if l.nv != nil {
+		for i := 0; i < l.nv.N(); i++ {
+			ids := l.nvIDs[i]
+			name := l.nv.DevName(i)
+			lb := func(what, def string) string {
+				// Zig formats into 96 bytes
+				if t := name + " " + what; len(t) <= 96 {
+					return t
+				}
+				return def
+			}
+			sensors.WriteRow(out, "gpu", lb("temperature", "GPU temperature"), "C", l.sval(s, ids[6]), sensors.Opt{})
+			sensors.WriteRow(out, "gpu", lb("fan", "GPU fan"), "%", l.sval(s, ids[10]), sensors.Some(100))
+			sensors.WriteRow(out, "gpu", lb("power", "GPU power"), "W", l.sval(s, ids[4]), l.sval(s, ids[5]))
+		}
+	}
+	for _, a := range l.amd {
+		if a.apu {
+			sensors.WriteRow(out, "power", "APU package", "W", l.sval(s, a.ids[5]), sensors.Opt{})
+			sensors.WriteRow(out, "power", "APU CPU", "W", l.sval(s, a.ids[6]), sensors.Opt{})
+			sensors.WriteRow(out, "power", "APU SoC", "W", l.sval(s, a.ids[7]), sensors.Opt{})
+			sensors.WriteRow(out, "power", "APU GFX", "W", l.sval(s, a.ids[8]), sensors.Opt{})
+		}
+	}
+	if b, ok := sensors.LinuxBattery(); ok {
+		b.Write(out)
+	}
 }
 
 func (l *Linux) scanDisks() {
@@ -942,6 +1032,26 @@ func (l *Linux) Sample(s *series.Sample) error {
 	if l.hasMhz && l.hasMhzID {
 		s.SetF(id.mhz, 1, l.mhzLast)
 	}
+	if l.hw != nil {
+		if slowTick {
+			l.hw.RefreshStored()
+		}
+		if l.hasBoard {
+			if v := l.hw.BoardMax(); v.Ok {
+				s.Set(l.boardID, int64(math.Round(v.V)))
+			}
+		}
+		for k, it := range l.fanItems {
+			if it < len(l.hw.Items) && l.hw.Items[it].Value.Ok {
+				s.Set(l.fanIDs[k], int64(math.Round(l.hw.Items[it].Value.V)))
+			}
+		}
+	}
+	if l.hasBatt {
+		if b, ok := sensors.LinuxBattery(); ok && b.Watts.Ok {
+			s.SetF(l.battID, 10, b.Watts.V)
+		}
+	}
 	l.mark(0, &pt)
 
 	// RAPL
@@ -1142,6 +1252,15 @@ func (l *Linux) Info(b *codec.Buf) {
 	case raplDirect:
 		b.String("rapl=direct\n")
 	}
+	if l.hw != nil {
+		for k, it := range l.fanItems {
+			fmt.Fprintf(bufW{b}, "fan.%d=%s\n", k, l.hw.Items[it].Label)
+			if mx := l.hw.Items[it].Max; mx.Ok {
+				b.String("fan." + strconv.Itoa(k) + ".max=" + sys.ZF(mx.V, 0) + "\n")
+			}
+		}
+	}
+	b.String("sensors=1\n")
 	if l.nvPaged > 0 {
 		fmt.Fprintf(bufW{b}, "nvml_paged_kib=%d\n", l.nvPaged/1024)
 	}

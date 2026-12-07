@@ -26,6 +26,8 @@ type Collector interface {
 	Sample(s *series.Sample) error
 	// Info appends key=value host description lines (PROTOCOL.md "Info keys").
 	Info(b *codec.Buf)
+	// SensorList appends the sensors panel rows (docs/PROTOCOL.md, N).
+	SensorList(b *codec.Buf, s *series.Sample)
 	// Shared returns the readings shared with the job tracker.
 	Shared() *Shared
 	// Close releases OS resources.

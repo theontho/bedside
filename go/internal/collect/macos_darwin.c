@@ -678,3 +678,147 @@ int vg_procs(char **names, int *len) {
 }
 
 void vg_free(void *p) { free(p); }
+
+// ------------------------------------------------------------ sensors panel
+
+#define FCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
+
+int vg_smc_numeric(uint32_t size, uint32_t type) {
+    switch (type) {
+    case FCC('f', 'l', 't', ' '): return size == 4;
+    case FCC('s', 'p', '7', '8'): case FCC('f', 'p', 'e', '2'): case FCC('u', 'i', '1', '6'): return size == 2;
+    case FCC('u', 'i', '8', ' '): return size == 1;
+    case FCC('u', 'i', '3', '2'): return size == 4;
+    }
+    return 0;
+}
+
+// a numeric key of a known type (Zig's Smc.readValue)
+int vg_smc_value(uint32_t conn, uint32_t key, uint32_t size, uint32_t type, double *v) {
+    if (!vg_smc_numeric(size, type)) return -1;
+    if (type == FCC('f', 'l', 't', ' ')) {
+        float f;
+        if (vg_smc_float(conn, key, size, type, &f) != 0) return -1;
+        *v = f;
+        return 0;
+    }
+    smc_key_data in = {0}, out;
+    in.key = key;
+    in.info_size = size;
+    in.info_type = type;
+    in.data8 = 5;
+    if (smc_call(conn, &in, &out) != 0) return -1;
+    const uint8_t *b = out.bytes;
+    switch (type) {
+    case FCC('s', 'p', '7', '8'): *v = (double)(int16_t)(b[0] << 8 | b[1]) / 256; return 0;
+    case FCC('f', 'p', 'e', '2'): *v = (double)(uint16_t)(b[0] << 8 | b[1]) / 4; return 0;
+    case FCC('u', 'i', '8', ' '): *v = b[0]; return 0;
+    case FCC('u', 'i', '1', '6'): *v = (uint16_t)(b[0] << 8 | b[1]); return 0;
+    case FCC('u', 'i', '3', '2'): *v = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3]; return 0;
+    }
+    return -1;
+}
+
+int vg_smc_keyat(uint32_t conn, uint32_t index, uint32_t *key) {
+    smc_key_data in = {0}, out;
+    in.data8 = 8;
+    in.data32 = index;
+    if (smc_call(conn, &in, &out) != 0) return -1;
+    *key = out.key;
+    return 0;
+}
+
+uint32_t vg_smc_keycount(uint32_t conn) {
+    uint32_t size, type;
+    uint32_t k = FCC('#', 'K', 'E', 'Y');
+    if (vg_smc_keyinfo(conn, k, &size, &type) != 0) return 0;
+    smc_key_data in = {0}, out;
+    in.key = k;
+    in.info_size = size;
+    in.info_type = type;
+    in.data8 = 5;
+    if (smc_call(conn, &in, &out) != 0) return 0;
+    return (uint32_t)out.bytes[0] << 24 | (uint32_t)out.bytes[1] << 16 | (uint32_t)out.bytes[2] << 8 | out.bytes[3];
+}
+
+static int prop_i64(uint32_t obj, const char *key, int64_t *out) {
+    CFTypeRef p = reg_prop(obj, key);
+    if (!p) return -1;
+    int r = cf_i64(p, out);
+    CFRelease(p);
+    return r;
+}
+
+// AppleSmartBattery details; has: bit per field in vg_batt order
+int vg_battery_details(uint32_t obj, vg_batt *b) {
+    memset(b, 0, sizeof *b);
+    const char *keys[] = {"Voltage", "Amperage", "CycleCount", "DesignCycleCount9C", "AvgTimeToEmpty", "AvgTimeToFull",
+                          "IsCharging", "FullyCharged", "Temperature", "CurrentCapacity", "MaxCapacity", "ExternalConnected"};
+    for (int i = 0; i < 12; i++)
+        if (prop_i64(obj, keys[i], &b->v[i]) == 0) b->has |= 1u << i;
+    CFTypeRef dd = reg_prop(obj, "BatteryData");
+    if (dd) {
+        if (CFGetTypeID(dd) == CFDictionaryGetTypeID()) {
+            if (dict_i64(dd, "DesignCapacity", &b->v[12]) == 0) b->has |= 1u << 12;
+            if (dict_i64(dd, "AppleRawMaxCapacity", &b->v[13]) == 0 || dict_i64(dd, "NominalChargeCapacity", &b->v[13]) == 0)
+                b->has |= 1u << 13;
+        }
+        CFRelease(dd);
+    }
+    CFTypeRef ad = reg_prop(obj, "AdapterDetails");
+    if (ad) {
+        if (CFGetTypeID(ad) == CFDictionaryGetTypeID() && dict_i64(ad, "Watts", &b->v[14]) == 0) b->has |= 1u << 14;
+        CFRelease(ad);
+    }
+    return 0;
+}
+
+// ------------------------------------------------------------ processes panel
+
+#include <libproc.h>
+#include <sys/resource.h>
+#include <mach/mach_time.h>
+
+int vg_listpids(int *buf, int cap) { return proc_listallpids(buf, cap * (int)sizeof(int)); }
+
+int vg_listpids_need(void) { return proc_listallpids(NULL, 0); }
+
+// proc_pid_rusage into 80 u64 fields after the 16-byte uuid
+int vg_rusage(int pid, int flavor, uint64_t *f80) {
+    struct {
+        uint8_t uuid[16];
+        uint64_t f[80];
+    } ri;
+    memset(&ri, 0, sizeof ri);
+    if (proc_pid_rusage(pid, flavor, (rusage_info_t *)&ri) != 0) return -1;
+    memcpy(f80, ri.f, sizeof ri.f);
+    return 0;
+}
+
+int vg_timebase(uint32_t *num, uint32_t *den) {
+    mach_timebase_info_data_t tb;
+    if (mach_timebase_info(&tb) != 0 || tb.denom == 0) return -1;
+    *num = tb.numer;
+    *den = tb.denom;
+    return 0;
+}
+
+int vg_proc_name(int pid, char *buf, int cap) { return proc_name(pid, buf, (uint32_t)cap); }
+
+// uid and comm from PROC_PIDTBSDSHORTINFO; 0 on success
+int vg_proc_short(int pid, uint32_t *uid, char *comm17) {
+    struct proc_bsdshortinfo si;
+    if (proc_pidinfo(pid, PROC_PIDT_SHORTBSDINFO, 0, &si, sizeof si) != (int)sizeof si) return -1;
+    *uid = si.pbsi_uid;
+    memcpy(comm17, si.pbsi_comm, 16);
+    comm17[16] = 0;
+    return 0;
+}
+
+// KERN_PROCARGS2 into buf; returns its length or -1
+long vg_procargs(int pid, char *buf, long cap) {
+    int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+    size_t len = (size_t)cap;
+    if (sysctl(mib, 3, buf, &len, NULL, 0) != 0) return -1;
+    return (long)len;
+}

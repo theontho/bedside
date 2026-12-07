@@ -28,6 +28,7 @@ import (
 	"vitals/internal/config"
 	"vitals/internal/jobs"
 	"vitals/internal/plug"
+	"vitals/internal/procs"
 	"vitals/internal/proto"
 	"vitals/internal/series"
 	"vitals/internal/store"
@@ -196,6 +197,9 @@ type Daemon struct {
 	jobs   *jobs.Tracker
 	plug   *plug.Plug
 	lock   *os.File
+	// process panel: scanned every tick while a client asked within 10 s
+	procs      *collect.ProcScanner
+	procsUntil uint64
 
 	clientsMu sync.Mutex
 	clients   map[*client]bool
@@ -222,7 +226,7 @@ func SetGC() {
 }
 
 func New(cfg *config.Config) (*Daemon, error) {
-	d := &Daemon{cfg: cfg, host: sys.Hostname(), clients: map[*client]bool{}, stop: make(chan struct{})}
+	d := &Daemon{cfg: cfg, host: sys.Hostname(), clients: map[*client]bool{}, stop: make(chan struct{}), procs: collect.NewProcScanner()}
 	if err := sys.Mkdirp(cfg.DataDir); err != nil {
 		return nil, err
 	}
@@ -295,6 +299,9 @@ func (d *Daemon) buildInfo() {
 	b.String("baseline_watts=" + sys.ZF(d.cfg.BaselineWatts, -1) + "\npsu_efficiency=" + sys.ZF(d.cfg.PsuEfficiency, -1) + "\n")
 	if d.jobs != nil {
 		b.String("jobs=1\n")
+	}
+	if d.procs != nil {
+		b.String("procs=" + d.procs.KeysText() + "\n")
 	}
 	d.info = b.B
 }
@@ -564,6 +571,17 @@ func (d *Daemon) handle(cl *client, ty byte, payload []byte) error {
 		}
 		d.mu.Unlock()
 		proto.End(&b, at)
+	case proto.ReqProcs:
+		d.mu.Lock()
+		d.answerProcs(cl, payload, &b)
+		d.mu.Unlock()
+	case proto.ReqSensors:
+		at := proto.Begin(&b, proto.RespSensors)
+		d.mu.Lock()
+		b.String("t=" + sys.Itoa(d.sample.T) + "\n\n")
+		d.col.SensorList(&b, &d.sample)
+		d.mu.Unlock()
+		proto.End(&b, at)
 	case proto.ReqJobSeries:
 		r := codec.NewReader(payload)
 		key, err := proto.ReadStr16(r)
@@ -585,6 +603,68 @@ func (d *Daemon) handle(cl *client, ty byte, payload []byte) error {
 	}
 	cl.queue(b.B)
 	return nil
+}
+
+const procsPeriod = 2e9
+
+// cpuWatts is the CPU package power for the Linux per-process energy
+// estimate (d.mu held).
+func (d *Daemon) cpuWatts() (float64, bool) {
+	for _, name := range []string{"p.pkg", "p.apu.cpu"} {
+		id, ok := d.reg.Find(name)
+		if !ok {
+			continue
+		}
+		v := d.sample.Get(id)
+		if v == codec.Missing {
+			continue
+		}
+		return float64(v) / float64(d.reg.Get(id).Scale), true
+	}
+	return 0, false
+}
+
+// answerProcs answers a process request (d.mu held). A cold start (nobody
+// asked in the last 10 s) scans once and answers without rates (window=0);
+// clients ask again a second later. The daemon never sleeps for a client.
+func (d *Daemon) answerProcs(cl *client, payload []byte, b *codec.Buf) {
+	r := codec.NewReader(payload)
+	kraw, err := r.Byte()
+	if err != nil {
+		kraw = 0
+	}
+	n, err := r.U16()
+	if err != nil {
+		n = 20
+	}
+	key := int(kraw)
+	if key >= procs.NKeys || !d.procs.Keys()[key] {
+		key = procs.KeyCPU
+	}
+	now := sys.MonoNs()
+	if key == procs.KeyNet {
+		d.procs.WantNet(now)
+	}
+	if now >= d.procsUntil || d.procs.LastNs == 0 {
+		d.procs.Reset()
+		w, ok := d.cpuWatts()
+		d.procs.Scan(now, w, ok)
+	} else if now-min(now, d.procs.LastNs) >= procsPeriod {
+		// a second request before the next tick: fresh rates
+		w, ok := d.cpuWatts()
+		d.procs.Scan(now, w, ok)
+	}
+	d.procsUntil = sys.MonoNs() + 10e9
+	args := !cl.tcp
+	switch d.cfg.ProcArgs {
+	case "all":
+		args = true
+	case "none":
+		args = false
+	}
+	at := proto.Begin(b, proto.RespProcs)
+	d.procs.Write(b, collect.ProcOpts{Key: key, N: max(int(n), 1), Args: args})
+	proto.End(b, at)
 }
 
 // query reads the tier's files without holding the sampler's lock; the open
@@ -642,6 +722,18 @@ func (d *Daemon) tick(t int64) {
 	if d.jobs != nil {
 		if err := d.jobs.Tick(t, d.col); err != nil {
 			sys.Eprintf("vitals: jobs: %v\n", err)
+		}
+	}
+	if d.procs != nil {
+		// processes: every tick while asked, but at most every 2 s
+		now := sys.MonoNs()
+		if now < d.procsUntil && now-min(now, d.procs.LastNs) >= procsPeriod-100e6 {
+			w, ok := d.cpuWatts()
+			d.procs.Scan(sys.MonoNs(), w, ok)
+		}
+		// nobody is asking any more: drop the kept /proc fds and old readings
+		if sys.MonoNs() >= d.procsUntil && d.procs.LastNs != 0 {
+			d.procs.Reset()
 		}
 	}
 	sealing := t >= d.db.OpenStart+int64(d.cfg.Tiers.Raw.ChunkSecs)

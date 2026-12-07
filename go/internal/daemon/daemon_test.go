@@ -4,12 +4,15 @@ import (
 	"encoding/binary"
 	"math"
 	"net"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"vitals/internal/codec"
 	"vitals/internal/collect"
 	"vitals/internal/config"
+	"vitals/internal/procs"
 	"vitals/internal/proto"
 	"vitals/internal/series"
 	"vitals/internal/store"
@@ -31,7 +34,10 @@ func (f *fakeCol) Sample(s *series.Sample) error {
 }
 func (f *fakeCol) Info(b *codec.Buf)       { b.String("os=test\n") }
 func (f *fakeCol) Shared() *collect.Shared { return &f.sh }
-func (f *fakeCol) Close()                  {}
+func (f *fakeCol) SensorList(b *codec.Buf, s *series.Sample) {
+	b.String("cpu\tfake\tC\t50.00\n")
+}
+func (f *fakeCol) Close() {}
 
 func newTestDaemon(t *testing.T) (*Daemon, string) {
 	dir := t.TempDir()
@@ -46,7 +52,7 @@ func newTestDaemon(t *testing.T) (*Daemon, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := &Daemon{cfg: cfg, host: "test", clients: map[*client]bool{}, stop: make(chan struct{}), reg: reg, db: db, col: &fakeCol{reg: reg}}
+	d := &Daemon{cfg: cfg, host: "test", clients: map[*client]bool{}, stop: make(chan struct{}), reg: reg, db: db, col: &fakeCol{reg: reg}, procs: collect.NewProcScanner()}
 	if err := d.db.Recover(time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
@@ -272,5 +278,39 @@ func TestStalledSubscriberDropped(t *testing.T) {
 	c2.queue(make([]byte, maxOutHard+1))
 	if !c2.dead.Load() {
 		t.Fatal("past the hard cap")
+	}
+}
+
+func TestProcsAndSensors(t *testing.T) {
+	_, sock := newTestDaemon(t)
+	cn := dial(t, sock)
+	cn.Send(proto.SimpleReq(proto.ReqInfo))
+	info, err := cn.Await(proto.RespInfo, 2*time.Second)
+	if err != nil || !strings.Contains(string(info), "\nprocs=cpu,mem,disk,") {
+		t.Fatal(string(info), err)
+	}
+	for k := byte(0); k < 6; k++ {
+		cn.Send(proto.Frame(proto.ReqProcs, []byte{k, 5, 0}))
+		p, err := cn.Await(proto.RespProcs, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, rows := procs.Parse(string(p), 50)
+		if len(rows) == 0 || len(rows) > 5 || h.Procs == 0 || rows[0].Name == "" {
+			t.Fatal(k, string(p))
+		}
+		// unknown keys fall back to cpu; net only where supported
+		if (k == 5 || (k == procs.KeyNet && !h.Keys[procs.KeyNet])) != (h.Sort == procs.KeyCPU && k != procs.KeyCPU) {
+			t.Fatal("sort", k, h.Sort)
+		}
+		// command lines go to Unix-socket clients
+		if k == 1 && rows[0].Args == "" && rows[0].Pid == int32(os.Getpid()) {
+			t.Fatal("no args over the socket")
+		}
+	}
+	cn.Send(proto.SimpleReq(proto.ReqSensors))
+	p, err := cn.Await(proto.RespSensors, 2*time.Second)
+	if err != nil || !strings.HasPrefix(string(p), "t=") || !strings.Contains(string(p), "\n\ncpu\tfake") {
+		t.Fatal(string(p), err)
 	}
 }
