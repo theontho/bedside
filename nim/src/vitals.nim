@@ -21,7 +21,6 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
-              [--listen ADDR[,ADDR]]                   TCP listeners (replaces [api] listen)
        vitals status                                     daemon and storage status
        vitals summary --since 7d [--json]                metric statistics, power and cost
        vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency

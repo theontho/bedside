@@ -384,6 +384,7 @@ proc run(d: Daemon) =
 
 proc close(d: Daemon) =
   d.db.close()
+  if d.tracker != nil: d.tracker.close()
   if d.plug != nil: d.plug.close()
   d.server.close()
   if d.col != nil: d.col.close()
