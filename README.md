@@ -216,7 +216,7 @@ busiest disk, hottest sensor and load on one line. It opens its own
 connection to each daemon while shown, retries unreachable hosts with the
 same backoff as the main view, and fills the graphs with the last few
 minutes on connect. A host listed twice (the local socket and its tailnet
-address) is shown once. `1`–`9` (or a click on its card) opens that host in
+address) is shown once, as its first entry in `[hosts]`. `1`–`9` (or a click on its card) opens that host in
 the normal view; `f` goes back. With more hosts than fit (each card keeps at
 least 5 rows: CPU, RAM and the info line) the view scrolls by card rows
 with `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End`, the wheel or a swipe, and the

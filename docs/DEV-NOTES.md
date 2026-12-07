@@ -225,6 +225,32 @@ the table.
   started at boot before Tailscale had its address stayed off the tailnet.
   Found by the reviewer of the first real install. Fix: failed listen
   addresses are retried every 30 s (tested with a port held busy for 12 s).
+- **Found by the ports while catching up (fixed on zig-fixes2):**
+  - the fleet's top-process name was cut to 32 *characters* and copied into
+    a 32-*byte* buffer, so a daemon sending a long multi-byte name crashed
+    the fleet view (`index out of bounds: index 40, len 32`). Now 32
+    characters, then at most 32 bytes on a character boundary;
+  - status messages over 128 bytes became empty (`bufPrint … catch ""`), so
+    "cannot connect to …" vanished for a long address. The buffer holds
+    512 bytes and a longer message is cut on a character boundary with "…"
+    (`sys.fmtCut`, also used for the jobs view's requester and lease and
+    the privacy-2 sensor labels);
+  - fleet duplicates were checked only when a host's own info arrived,
+    against hosts listed before it: if the later entry answered first, the
+    machine showed twice. All hosts are re-checked after each info frame;
+    the earlier entry always wins;
+  - process and sensor requests continued after leaving the btop view
+    (classic, too small) because only the btop view reset them; every draw
+    resets them now. Sort keys pressed in the classic view no longer change
+    the hidden process list's sort;
+  - below 35 columns (no pid column) the process header drew its titles
+    from x = 0 and wrote "Program" over them; it now follows the rows;
+  - `import-host-telemetry`: std's xz decoder skips block checks and takes
+    an archive cut inside a check field as a clean end (the block is lost
+    with no error). The import now verifies every check, the index and the
+    footer, and any cut is an error. CSV rows were appended by copying each
+    column (quadratic memory in the arena: 11 GB for 9,065 rows); columns
+    now grow as lists.
 - **Development-environment problems, not bugs in vitals:**
   - the TUI was stopped by SIGTTOU when run in a background process group
     over ssh (use `timeout --foreground` with `ssh -tt`);
@@ -250,8 +276,10 @@ There were no crashes (panics or segfaults) on the test hosts.
 - `b.args` passthrough for `zig build run -- args` was removed.
 - The array repetition operator `**` was removed; use `@splat`.
 - `std.compress.zstd` decompresses only. `std.compress.flate` has a
-  compressor, and `std.compress.xz` a decompressor, which
-  `import-host-telemetry` uses.
+  compressor, and `std.compress.xz` a decompressor that does not verify
+  block checks (CRC32/CRC64/SHA-256 are TODOs) and ends cleanly on an
+  archive cut inside a check field. `import-host-telemetry` therefore reads
+  the xz container itself and uses only `std.compress.lzma2` from std.
 - `@ptrCast` of a `dlsym` result needs `@alignCast`.
 - "Pointless discard" (`_ = x;` for a used `x`) and "local variable is never
   mutated" are errors, not warnings.
