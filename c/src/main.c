@@ -10,6 +10,7 @@
 #include "config.h"
 #include "daemon.h"
 #include "dev.h"
+#include "import.h"
 #include "jobs.h"
 #include "report.h"
 #include "status.h"

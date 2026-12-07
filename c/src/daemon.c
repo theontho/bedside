@@ -19,6 +19,7 @@
 #include "db.h"
 #include "jobs.h"
 #include "plug.h"
+#include "procs.h"
 #include "proto.h"
 
 static volatile sig_atomic_t stop_flag;
@@ -296,7 +297,12 @@ typedef struct {
     int lock_fd;
     uint64_t last_info_ns, ticks, sample_ns_total, last_listen_try_ns;
     strv_t pending_listen;
+    /* process panel: scanned every tick while a client asked within 10 s */
+    pscanner_t *procs;
+    uint64_t procs_until_ns;
 } daemon_t;
+
+#define PROCS_PERIOD_NS 2000000000ULL
 
 static void build_info(daemon_t *d) {
     buf_t *b = &d->info;
@@ -310,6 +316,57 @@ static void build_info(daemon_t *d) {
     buf_printf(b, "baseline_watts=%s\npsu_efficiency=%s\n", zfmt(t1, sizeof t1, d->cfg->baseline_watts, -1),
                zfmt(t2, sizeof t2, d->cfg->psu_efficiency, -1));
     if (d->jobs) buf_cstr(b, "jobs=1\n");
+    char kb[64];
+    pscanner_keys_text(d->procs, kb, sizeof kb);
+    buf_printf(b, "procs=%s\n", kb);
+}
+
+/* CPU package power for the Linux per-process energy estimate. */
+static bool cpu_watts(daemon_t *d, double *w) {
+    static const char *const names[2] = {"p.pkg", "p.apu.cpu"};
+    for (int i = 0; i < 2; i++) {
+        int id = reg_find(&d->reg, names[i]);
+        if (id < 0) continue;
+        int64_t v = sample_get(&d->sample, (uint32_t)id);
+        if (v == MISSING) continue;
+        *w = (double)v / (double)d->reg.list[id].scale;
+        return true;
+    }
+    return false;
+}
+
+static void procs_scan(daemon_t *d, uint64_t now) {
+    double w = 0;
+    bool has = cpu_watts(d, &w);
+    pscanner_scan(d->procs, now, has, w);
+}
+
+/* Answer a process request. A cold start (nobody asked in the last 10 s)
+ * scans once and answers without rates (window=0); clients ask again a
+ * second later. The daemon never sleeps for a client. */
+static void answer_procs(daemon_t *d, client_t *c, const uint8_t *payload, size_t len) {
+    rd_t r = rd_init(payload, len);
+    uint8_t kraw = 0;
+    uint16_t n = 20;
+    if (rd_byte(&r, &kraw)) kraw = 0;
+    if (rd_u16(&r, &n)) n = 20;
+    bool keys[PK_COUNT];
+    pscanner_keys(d->procs, keys);
+    int key = kraw >= PK_COUNT || !keys[kraw] ? PK_CPU : kraw;
+    uint64_t now = mono_ns();
+    if (key == PK_NET) pscanner_want_net(d->procs, now);
+    if (now >= d->procs_until_ns || pscanner_last_ns(d->procs) == 0) {
+        pscanner_reset(d->procs);
+        procs_scan(d, now);
+    } else if (now - pscanner_last_ns(d->procs) >= PROCS_PERIOD_NS) {
+        procs_scan(d, now);
+    }
+    d->procs_until_ns = mono_ns() + 10000000000ULL;
+    const char *pa = d->cfg->proc_args;
+    bool args = !strcmp(pa, "all") ? true : !strcmp(pa, "none") ? false : !c->tcp;
+    size_t at = frame_begin(&c->out, 'P');
+    pscanner_write(d->procs, &c->out, key, n ? n : 1, args);
+    frame_end(&c->out, at);
 }
 
 static void write_directory(daemon_t *d, buf_t *b) {
@@ -420,6 +477,16 @@ static const char *handle(daemon_t *d, client_t *c, uint8_t ty, const uint8_t *p
         result_free(&res);
         return NULL;
     }
+    case 'p':
+        answer_procs(d, c, payload, len);
+        return NULL;
+    case 'n': {
+        size_t at = frame_begin(&c->out, 'N');
+        buf_printf(&c->out, "t=%lld\n\n", (long long)d->sample.t);
+        collector_sensor_list(d->col, &c->out, &d->sample);
+        frame_end(&c->out, at);
+        return NULL;
+    }
     default:
         return "UnknownRequest";
     }
@@ -466,6 +533,11 @@ static void tick(daemon_t *d, int64_t t) {
     collector_sample(d->col, &d->sample);
     if (d->plug) plug_sample(d->plug, &d->sample);
     if (d->jobs) tracker_tick(d->jobs, t, d->col);
+    /* processes: every tick while asked, but at most every 2 s (a scan reads
+     * a few files per process); nobody asking: drop the kept /proc fds */
+    if (mono_ns() < d->procs_until_ns && mono_ns() - pscanner_last_ns(d->procs) >= PROCS_PERIOD_NS - 100000000ULL)
+        procs_scan(d, mono_ns());
+    if (mono_ns() >= d->procs_until_ns && pscanner_last_ns(d->procs) != 0) pscanner_reset(d->procs);
     if (db_append(&d->db, t, d->sample.vals, d->sample.n)) eprint("vitals: tick failed: append\n");
     d->sample_ns_total += mono_ns() - t0;
     d->ticks++;
@@ -588,6 +660,7 @@ int daemon_main(config_t *cfg) {
     db_init(&d->db, cfg->data_dir, cfg->tiers, &d->reg);
     d->db.sync_every_ns = (uint64_t)cfg->fsync_seconds * 1000000000ULL;
     d->col = collector_new(&d->reg);
+    d->procs = pscanner_new();
     if (cfg->plug.url[0]) d->plug = plug_new(&cfg->plug, &d->reg);
     if (IS_LINUX && cfg->jobs) d->jobs = tracker_new(cfg, d->col);
     eprint("vitals: daemon on %s: %zu series, data in %s, socket %s\n", d->host, d->reg.n, cfg->data_dir, cfg->socket);
@@ -600,6 +673,7 @@ int daemon_main(config_t *cfg) {
     if (d->plug) plug_free(d->plug);
     server_free(&d->server);
     collector_free(d->col);
+    pscanner_free(d->procs);
     db_free(&d->db);
     reg_free(&d->reg);
     sample_free(&d->sample);

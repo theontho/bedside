@@ -28,6 +28,8 @@ typedef struct {
     plug_cfg_t plug;
     char *agent_coord_dir, *cgroup_root;
     bool jobs;
+    bool mouse; /* TUI mouse reporting */
+    char *proc_args; /* [api] proc_args: local, all or none */
     char *style, *mem_graphs, *btop_theme;
     int64_t cache_ttl;
 } config_t;

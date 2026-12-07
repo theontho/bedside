@@ -34,6 +34,7 @@
 
 #include "collect.h"
 #include "fs.h"
+#include "sensors.h"
 
 #define MAX_CORES 64
 #define MAX_NETS 8
@@ -210,6 +211,89 @@ static bool smc_read_float(io_connect_t c, uint32_t key, const uint32_t info[2],
     return isfinite(*v);
 }
 
+/* Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78'
+ * (Intel temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'. */
+static bool smc_numeric_type(const uint32_t info[2]) {
+    uint32_t t = info[1];
+    if (t == fourcc("flt ")) return info[0] == 4;
+    if (t == fourcc("sp78") || t == fourcc("fpe2") || t == fourcc("ui16")) return info[0] == 2;
+    if (t == fourcc("ui8 ")) return info[0] == 1;
+    if (t == fourcc("ui32")) return info[0] == 4;
+    return false;
+}
+
+static bool smc_read_value(io_connect_t c, uint32_t key, const uint32_t info[2], double *v) {
+    if (!smc_numeric_type(info)) return false;
+    if (info[1] == fourcc("flt ")) {
+        float f;
+        /* Zig: readFloat (finite only) widened to f64 */
+        if (!smc_read_float(c, key, info, &f)) return false;
+        *v = (double)f;
+        return true;
+    }
+    smc_key_data_t in, out;
+    memset(&in, 0, sizeof in);
+    in.key = key;
+    in.info_size = info[0];
+    in.info_type = info[1];
+    in.data8 = 5;
+    if (!smc_call(c, &in, &out)) return false;
+    const uint8_t *b = out.bytes;
+    uint32_t t = info[1];
+    if (t == fourcc("sp78")) *v = (double)(int16_t)(uint16_t)(b[0] << 8 | b[1]) / 256;
+    else if (t == fourcc("fpe2")) *v = (double)(uint16_t)(b[0] << 8 | b[1]) / 4;
+    else if (t == fourcc("ui8 ")) *v = b[0];
+    else if (t == fourcc("ui16")) *v = (uint16_t)(b[0] << 8 | b[1]);
+    else *v = (double)((uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3]);
+    return true;
+}
+
+/* The key at index (0 .. keyCount), for enumeration. */
+static bool smc_key_at(io_connect_t c, uint32_t index, uint32_t *key) {
+    smc_key_data_t in, out;
+    memset(&in, 0, sizeof in);
+    in.data8 = 8;
+    in.data32 = index;
+    if (!smc_call(c, &in, &out)) return false;
+    *key = out.key;
+    return true;
+}
+
+static uint32_t smc_key_count(io_connect_t c) {
+    uint32_t inf[2];
+    if (!smc_key_info(c, fourcc("#KEY"), inf)) return 0;
+    smc_key_data_t in, out;
+    memset(&in, 0, sizeof in);
+    in.key = fourcc("#KEY");
+    in.info_size = inf[0];
+    in.info_type = inf[1];
+    in.data8 = 5;
+    if (!smc_call(c, &in, &out)) return 0;
+    return (uint32_t)out.bytes[0] << 24 | (uint32_t)out.bytes[1] << 16 | (uint32_t)out.bytes[2] << 8 | out.bytes[3];
+}
+
+/* A reading worth listing: absent temperature sensors read 0 or a few
+ * degrees, rails at 0 are off or unused, and round values of 100 W or more,
+ * huge voltages or currents are limits or flags, not measurements. */
+static bool smc_plausible(char kind, double v) {
+    switch (kind) {
+    case 'T': return v > 10 && v < 150;
+    case 'P': return v != 0 && fabs(v) < 400 && !(fabs(v) >= 100 && v == round(v));
+    case 'V': return v != 0 && fabs(v) <= 60;
+    default: return v != 0 && fabs(v) <= 40;
+    }
+}
+
+/* An SMC key in the sensors panel (enumerated on the first request). */
+typedef struct {
+    uint32_t key, info[2];
+    const char *group, *what;
+    bool has_value, rail;
+    double value;
+} smc_entry_t;
+
+#define MAX_FANS 4
+
 /* ------------------------------------------------------------ state */
 
 typedef struct {
@@ -231,6 +315,13 @@ typedef struct {
     const void *svc;
     int kind;
 } temp_t;
+
+enum { B_VOLTAGE, B_AMPERAGE, B_CYCLES, B_DESIGN_CYCLES, B_TO_EMPTY, B_TO_FULL, B_CHARGING, B_FULL, B_DATA,
+       B_DESIGN_CAP, B_RAW_MAX, B_NOMINAL, B_ADAPTER, B_WATTS, B_TEMP, NBKEYS };
+static const char *bkey_names[NBKEYS] = {"Voltage",        "Amperage",       "CycleCount",          "DesignCycleCount9C",
+                                         "AvgTimeToEmpty", "AvgTimeToFull",  "IsCharging",          "FullyCharged",
+                                         "BatteryData",    "DesignCapacity", "AppleRawMaxCapacity", "NominalChargeCapacity",
+                                         "AdapterDetails", "Watts",          "Temperature"};
 
 enum { K_STATS, K_BYTES_R, K_BYTES_W, K_TIME_R, K_TIME_W, K_BSD, K_TELEMETRY, K_SYS_LOAD, K_CUR_CAP, K_MAX_CAP, K_EXT,
        K_CHANNELS, K_PRODUCT, K_PROTO_CHARS, K_PHYS_IC, K_PERF, K_GIN, K_GALLOC, NKEYS };
@@ -292,6 +383,26 @@ struct collector {
     } id;
     uint32_t core_ids[MAX_CORES];
     uint64_t prof_ns[NPROF];
+    CFStringRef bk[NBKEYS];
+    pid_t *pids;
+    size_t npids;
+    /* fans (SMC F<n>Ac) and battery power, every 10 s */
+    uint32_t fan_info[MAX_FANS][2], fan_ids[MAX_FANS];
+    bool fan_has_max[MAX_FANS], fan_has_min[MAX_FANS], fan_has_last[MAX_FANS];
+    double fan_max[MAX_FANS], fan_min[MAX_FANS], fan_last[MAX_FANS];
+    size_t nfans;
+    bool has_batt_w_id, has_batt_w_last;
+    uint32_t batt_w_id;
+    double batt_w_last;
+    /* sensors panel: every SMC temperature, power, voltage and current key */
+    smc_entry_t *smc_list;
+    size_t smc_n, smc_cap;
+    bool smc_enumerated;
+    uint64_t smc_temps_ns;
+    size_t smc_tcur, smc_rcur;
+    /* SystemConfiguration, loaded on the first interface scan and kept */
+    bool sc_tried, sc_ok;
+    sc_t sc;
 };
 
 static uint64_t cpu_ns(void) {
@@ -504,19 +615,70 @@ static void init_smc(collector_t *m) {
             m->have_smc_disp = true;
             break;
         }
-    if (!m->have_smc_sys && !m->have_smc_disp) {
-        IOServiceClose(c);
-        return;
-    }
+    /* kept open even without power keys: fans and the sensors panel use it */
     m->smc = c;
+}
+
+/* Fans from the SMC: F<n>Ac (actual rpm), F<n>Mn / F<n>Mx (limits). */
+static void init_fans(collector_t *m) {
+    if (!m->smc) return;
+    size_t n = 0;
+    uint32_t inf[2];
+    double v;
+    if (smc_key_info(m->smc, fourcc("FNum"), inf)) {
+        if (!smc_read_value(m->smc, fourcc("FNum"), inf, &v)) v = 0;
+        /* sys.clampUsize: NaN and negatives are 0 */
+        n = !(v > 0) ? 0 : v >= MAX_FANS ? MAX_FANS : (size_t)v;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char kb[8];
+        snprintf(kb, sizeof kb, "F%zuAc", i);
+        uint32_t key = fourcc(kb);
+        if (!smc_key_info(m->smc, key, inf) || !smc_numeric_type(inf)) continue;
+        size_t k = m->nfans;
+        m->fan_info[k][0] = inf[0];
+        m->fan_info[k][1] = inf[1];
+        m->fan_ids[k] = reg_addf(m->reg, 1, "fan.%zu", k);
+        static const char lim[2] = {'x', 'n'};
+        for (int j = 0; j < 2; j++) {
+            snprintf(kb, sizeof kb, "F%zuM%c", i, lim[j]);
+            uint32_t lk = fourcc(kb), li[2];
+            if (!smc_key_info(m->smc, lk, li)) continue;
+            bool ok = smc_read_value(m->smc, lk, li, &v);
+            if (j == 0) {
+                m->fan_has_max[k] = ok;
+                m->fan_max[k] = v;
+            } else {
+                m->fan_has_min[k] = ok;
+                m->fan_min[k] = v;
+            }
+        }
+        m->nfans++;
+    }
+}
+
+static void read_fans(collector_t *m) {
+    if (!m->smc) return;
+    for (size_t k = 0; k < m->nfans; k++) {
+        char kb[8];
+        snprintf(kb, sizeof kb, "F%zuAc", k);
+        double v;
+        bool ok = smc_read_value(m->smc, fourcc(kb), m->fan_info[k], &v);
+        m->fan_has_last[k] = ok && v >= 0 && v < 30000;
+        m->fan_last[k] = m->fan_has_last[k] ? v : 0;
+    }
 }
 
 static void scan_nets(collector_t *m) {
     /* interface kinds from SystemConfiguration: "IEEE80211" or "Ethernet" */
     char wifi[8][32], ether[8][32];
     size_t nwifi = 0, nether = 0;
-    sc_t sc;
-    if (sc_load(&sc)) {
+    if (!m->sc_tried) {
+        m->sc_tried = true;
+        m->sc_ok = sc_load(&m->sc);
+    }
+    sc_t sc = m->sc;
+    if (m->sc_ok) {
         CFArrayRef all = sc.copyAll();
         if (all) {
             CFIndex n = CFArrayGetCount(all);
@@ -724,6 +886,12 @@ collector_t *collector_new(registry_t *reg) {
     init_temps(m);
     m->batt = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
     init_smc(m);
+    for (int i = 0; i < NBKEYS; i++) m->bk[i] = cfstr(bkey_names[i]);
+    if (m->batt) {
+        m->batt_w_id = reg_add(reg, "batt.w", 10);
+        m->has_batt_w_id = true;
+    }
+    init_fans(m);
     m->agx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
     int tok;
     if (notify_register_check("com.apple.system.thermalpressurelevel", &tok) == NOTIFY_STATUS_OK) {
@@ -750,6 +918,11 @@ void collector_free(collector_t *m) {
     if (m->hid_client) CFRelease((CFTypeRef)m->hid_client);
     if (m->have_thermal) notify_cancel(m->thermal_token);
     for (int i = 0; i < NKEYS; i++) CFRelease(m->k[i]);
+    for (int i = 0; i < NBKEYS; i++) CFRelease(m->bk[i]);
+    free(m->pids);
+    free(m->smc_list);
+    /* mach_host_self() returned a send right */
+    mach_port_deallocate(mach_task_self(), m->host);
     fs_free(m->fs);
     free(m->rtbuf);
     free(m);
@@ -990,6 +1163,14 @@ static void sample_battery(collector_t *m, sample_t *s) {
     if (batt_prop(m, m->k[K_EXT], &e)) sample_set(s, m->id.ac, e);
 }
 
+/* Battery power: + charging, - discharging (Voltage mV x Amperage mA). */
+static bool battery_watts(collector_t *m, double *w) {
+    int64_t v, a;
+    if (!m->batt || !batt_prop(m, m->bk[B_VOLTAGE], &v) || !batt_prop(m, m->bk[B_AMPERAGE], &a)) return false;
+    *w = (double)v * (double)a / 1e6;
+    return true;
+}
+
 static void read_temps(collector_t *m) {
     if (!m->have_hid) return;
     double sum[4] = {0}, max[4] = {-1000, -1000, -1000, -1000}, cnt[4] = {0};
@@ -998,7 +1179,8 @@ static void read_temps(collector_t *m) {
         if (!ev) continue;
         double v = m->hid.eventGetFloatValue(ev, 15 << 16);
         CFRelease(ev);
-        if (v <= 0 || v > 150) continue;
+        /* NaN fails every comparison: test the positive way */
+        if (!(v > 0 && v <= 150)) continue;
         int k = m->temps[i].kind;
         sum[k] += v;
         cnt[k] += 1;
@@ -1011,11 +1193,30 @@ static void read_temps(collector_t *m) {
     }
 }
 
+/* Every pid, in a buffer grown to what the kernel reports (plus slack for
+ * processes started meanwhile; a full buffer is grown and asked again). */
+static int list_all_pids(collector_t *m) {
+    for (;;) {
+        int need = proc_listallpids(NULL, 0);
+        size_t want = (size_t)(need > 64 ? need : 64) + 64;
+        if (m->npids < want) {
+            m->npids = want + want / 4;
+            m->pids = xrealloc(m->pids, m->npids * sizeof *m->pids);
+        }
+        int n = proc_listallpids(m->pids, (int)(m->npids * sizeof *m->pids));
+        if (n <= 0) return 0;
+        if ((size_t)n < m->npids) return n;
+        m->npids *= 2;
+        m->pids = xrealloc(m->pids, m->npids * sizeof *m->pids);
+    }
+}
+
 static void scan_procs(collector_t *m, sample_t *s) {
-    static pid_t pids[8192];
-    int n = proc_listallpids(pids, sizeof pids);
+    /* sized from the kernel's count: a fixed 8192-entry buffer cut the list
+     * (and the counts) on hosts with more processes */
+    int n = list_all_pids(m);
     if (n <= 0) return;
-    if (n > (int)ARRAY_LEN(pids)) n = (int)ARRAY_LEN(pids);
+    pid_t *pids = m->pids;
     int64_t ag[3] = {0, 0, 0};
     for (int i = 0; i < n; i++) {
         char nb[64];
@@ -1069,9 +1270,14 @@ int collector_sample(collector_t *m, sample_t *s) {
     if (m->last_slow == 0 || now - m->last_slow >= 10000000000ULL) {
         m->last_slow = now;
         read_temps(m);
+        read_fans(m);
+        m->has_batt_w_last = battery_watts(m, &m->batt_w_last);
     }
+    for (size_t k = 0; k < m->nfans; k++)
+        if (m->fan_has_last[k]) sample_setf(s, m->fan_ids[k], 1, m->fan_last[k]);
+    if (m->has_batt_w_id && m->has_batt_w_last) sample_setf(s, m->batt_w_id, 10, m->batt_w_last);
     for (int i = 0; i < 4; i++)
-        if (m->temp_have[i]) sample_set(s, m->id.t[i], (int64_t)round(m->temp_last[i]));
+        if (m->temp_have[i]) sample_setf(s, m->id.t[i], 1, m->temp_last[i]);
     mark(m, 7, &pt);
     if (m->have_thermal) {
         uint64_t st = 0;
@@ -1113,6 +1319,146 @@ void collector_info(collector_t *m, buf_t *out) {
         if (ipv4_of(m->nets[i].name, ab, sizeof ab)) buf_printf(out, "addr.%s=%s\n", m->nets[i].name, ab);
     }
     if (!m->have_ior) buf_cstr(out, "note.power=IOReport unavailable\n");
+    for (size_t k = 0; k < m->nfans; k++) {
+        buf_printf(out, "fan.%zu=Fan %zu\n", k, k + 1);
+        char mb[64];
+        if (m->fan_has_max[k]) buf_printf(out, "fan.%zu.max=%s\n", k, zfmt(mb, sizeof mb, m->fan_max[k], 0));
+    }
+    if (m->smc || m->batt) buf_cstr(out, "sensors=1\n");
+}
+
+static bool battery(collector_t *m, const sample_t *s, battery_t *b) {
+    if (!m->batt) return false;
+    memset(b, 0, sizeof *b);
+    int64_t cur, max, v;
+    if (batt_prop(m, m->k[K_CUR_CAP], &cur) && batt_prop(m, m->k[K_MAX_CAP], &max) && max > 0) {
+        b->has_pct = true;
+        b->pct = 100 * (double)cur / (double)max;
+    }
+    if ((b->has_cycles = batt_prop(m, m->bk[B_CYCLES], &v))) b->cycles = (double)v;
+    if ((b->has_design_cycles = batt_prop(m, m->bk[B_DESIGN_CYCLES], &v))) b->design_cycles = (double)v;
+    if ((b->has_volts = batt_prop(m, m->bk[B_VOLTAGE], &v))) b->volts = (double)v / 1000;
+    if ((b->has_amps = batt_prop(m, m->bk[B_AMPERAGE], &v))) b->amps = (double)v / 1000;
+    if (b->has_volts && b->has_amps) {
+        b->has_watts = true;
+        b->watts = b->volts * b->amps;
+    }
+    bool ext = batt_prop(m, m->k[K_EXT], &v) && v != 0;
+    bool charging = batt_prop(m, m->bk[B_CHARGING], &v) && v != 0;
+    bool full = batt_prop(m, m->bk[B_FULL], &v) && v != 0;
+    b->state = charging ? "charging" : full ? "full" : ext ? "on AC, not charging" : "discharging";
+    bool hm = false;
+    int64_t mins = 0;
+    if (charging) hm = batt_prop(m, m->bk[B_TO_FULL], &mins);
+    else if (!ext) hm = batt_prop(m, m->bk[B_TO_EMPTY], &mins);
+    if (hm && mins > 0 && mins < 65535) {
+        b->has_minutes = true;
+        b->minutes = (double)mins;
+    }
+    CFTypeRef dd = IORegistryEntryCreateCFProperty(m->batt, m->bk[B_DATA], NULL, 0);
+    if (dd) {
+        if (CFGetTypeID(dd) == CFDictionaryGetTypeID()) {
+            int64_t design, raw;
+            bool hd = dict_i64(dd, m->bk[B_DESIGN_CAP], &design);
+            bool hr = dict_i64(dd, m->bk[B_RAW_MAX], &raw) || dict_i64(dd, m->bk[B_NOMINAL], &raw);
+            if ((b->has_design_mah = hd)) b->design_mah = (double)design;
+            if ((b->has_full_mah = hr)) b->full_mah = (double)raw;
+            if (hd && hr && design > 0) {
+                b->has_health = true;
+                b->health = 100 * (double)raw / (double)design;
+            }
+        }
+        CFRelease(dd);
+    }
+    CFTypeRef ad = IORegistryEntryCreateCFProperty(m->batt, m->bk[B_ADAPTER], NULL, 0);
+    if (ad) {
+        if (ext && CFGetTypeID(ad) == CFDictionaryGetTypeID() && dict_i64(ad, m->bk[B_WATTS], &v)) {
+            b->has_adapter_w = true;
+            b->adapter_w = (double)v;
+        }
+        CFRelease(ad);
+    }
+    /* Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor */
+    if (batt_prop(m, m->bk[B_TEMP], &v)) {
+        b->has_temp = true;
+        b->temp = (double)v / 100;
+    } else if (sample_get(s, m->id.t[3]) != MISSING) {
+        b->has_temp = true;
+        b->temp = (double)sample_get(s, m->id.t[3]);
+    }
+    return true;
+}
+
+/* Every SMC temperature, power, voltage and current key, once (about 0.4 s
+ * on an M1 Pro: 2000+ keys, one call each). */
+static void enumerate_smc(collector_t *m) {
+    m->smc_enumerated = true;
+    if (!m->smc) return;
+    uint32_t n = smc_key_count(m->smc);
+    for (uint32_t i = 0; i < n && i < 8192; i++) {
+        uint32_t key, inf[2];
+        if (!smc_key_at(m->smc, i, &key)) continue;
+        char kb[4] = {(char)(key >> 24), (char)(key >> 16), (char)(key >> 8), (char)key};
+        const char *grp, *what;
+        if (!sensors_smc_group(kb, 4, &grp, &what)) continue;
+        if (!smc_key_info(m->smc, key, inf) || !smc_numeric_type(inf)) continue;
+        double v;
+        if (!smc_read_value(m->smc, key, inf, &v)) continue;
+        if (!smc_plausible(kb[0], v)) continue;
+        if (m->smc_n == m->smc_cap) {
+            m->smc_cap = m->smc_cap ? m->smc_cap * 2 : 64;
+            m->smc_list = xrealloc(m->smc_list, m->smc_cap * sizeof *m->smc_list);
+        }
+        m->smc_list[m->smc_n++] =
+            (smc_entry_t){.key = key, .info = {inf[0], inf[1]}, .group = grp, .what = what, .has_value = true, .rail = kb[0] != 'T', .value = v};
+    }
+    m->smc_temps_ns = mono_ns();
+}
+
+/* Sensor list for the sensors panel (docs/PROTOCOL.md, `N`). SMC reads cost
+ * about 90 us each and there are hundreds of keys, so each refresh (at most
+ * every 4 s, however many clients ask) re-reads a slice of them in turn: 40
+ * temperatures and 8 rails, about 4 ms. */
+void collector_sensor_list(collector_t *m, buf_t *out, const sample_t *s) {
+    if (!m->smc_enumerated) enumerate_smc(m);
+    uint64_t now = mono_ns();
+    if (now > m->smc_temps_ns && now - m->smc_temps_ns >= 4000000000ULL) {
+        m->smc_temps_ns = now;
+        if (m->smc) {
+            size_t n = m->smc_n, temps = 0, rails = 0;
+            for (size_t i = 0; i < n && temps < 40; i++) {
+                m->smc_tcur = (m->smc_tcur + 1) % n;
+                smc_entry_t *k = &m->smc_list[m->smc_tcur];
+                if (k->rail) continue;
+                k->has_value = smc_read_value(m->smc, k->key, k->info, &k->value);
+                temps++;
+            }
+            for (size_t i = 0; i < n && rails < 8; i++) {
+                m->smc_rcur = (m->smc_rcur + 1) % n;
+                smc_entry_t *k = &m->smc_list[m->smc_rcur];
+                if (!k->rail) continue;
+                k->has_value = smc_read_value(m->smc, k->key, k->info, &k->value);
+                rails++;
+            }
+        }
+    }
+    for (size_t i = 0; i < m->smc_n; i++) {
+        const smc_entry_t *k = &m->smc_list[i];
+        char kb[5] = {(char)(k->key >> 24), (char)(k->key >> 16), (char)(k->key >> 8), (char)k->key, 0};
+        char lb[64];
+        if (k->what[0]) snprintf(lb, sizeof lb, "%s %s", k->what, kb);
+        else snprintf(lb, sizeof lb, "%s", kb);
+        const char *unit = kb[0] == 'T' ? "C" : kb[0] == 'P' ? "W" : kb[0] == 'V' ? "V" : "A";
+        bool hv = k->has_value && smc_plausible(kb[0], k->value);
+        sensors_write_row(out, k->group, lb, unit, hv, k->value, false, 0);
+    }
+    for (size_t k = 0; k < m->nfans; k++) {
+        char lb[16];
+        snprintf(lb, sizeof lb, "Fan %zu", k + 1);
+        sensors_write_row(out, "fans", lb, "rpm", m->fan_has_last[k], m->fan_last[k], m->fan_has_max[k], m->fan_max[k]);
+    }
+    battery_t b;
+    if (battery(m, s, &b)) battery_write(&b, out);
 }
 
 void collector_profile(collector_t *m, bool enable, size_t n) {

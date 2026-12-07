@@ -86,7 +86,8 @@ unit_t unit_of(const char *n) {
 #define SW(p) starts_with(n, p)
 #define EW(p) ends_with(n, p)
 #define EQ(p) (strcmp(n, p) == 0)
-    if (SW("p.")) return U_WATTS;
+    if (SW("p.") || EQ("batt.w")) return U_WATTS;
+    if (SW("fan.")) return U_RPM;
     if (SW("t.") || EW(".temp")) return U_CELSIUS;
     if (SW("n.") && (EW(".rxtot") || EW(".txtot"))) return U_MIB;
     if (EQ("cpu.mhz")) return U_MHZ;
@@ -111,6 +112,7 @@ const char *unit_suffix(unit_t u) {
     case U_CELSIUS: return "C";
     case U_MHZ: return "MHz";
     case U_MBYTES: return "MB";
+    case U_RPM: return "rpm";
     default: return "";
     }
 }
