@@ -20,11 +20,18 @@ const slow_ns = 30 * std.time.ns_per_s;
 const user_hz = 100;
 
 const Name = struct {
-    buf: [48]u8 = undefined,
+    // NAME_MAX: any directory entry fits, so a stored name always compares
+    // equal to the name it came from (a cut name never matched again, and the
+    // entry was added anew on every rescan)
+    buf: [255]u8 = undefined,
     len: usize = 0,
+    fn fits(s: []const u8) bool {
+        return s.len <= @as(Name, .{}).buf.len;
+    }
     fn set(n: *Name, s: []const u8) void {
-        n.len = @min(s.len, n.buf.len);
-        @memcpy(n.buf[0..n.len], s[0..n.len]);
+        const v = sys.utf8Prefix(s, n.buf.len);
+        n.len = v.len;
+        @memcpy(n.buf[0..n.len], v);
     }
     fn get(n: *const Name) []const u8 {
         return n.buf[0..n.len];
@@ -242,8 +249,7 @@ pub const Rapl = struct {
         const dt = @as(f64, @floatFromInt(now_ns -% r.prev_ns)) / 1e9;
         for (0..2) |i| {
             if (e[i]) |cur| if (r.prev[i]) |p| if (dt > 0.05) {
-                var d: u64 = cur -% p;
-                if (cur < p) d = if (r.max[i] > 0) cur + r.max[i] - p else 0;
+                const d = parse.wrapDelta(cur, p, r.max[i]);
                 out[i] = @as(f64, @floatFromInt(d)) / 1e6 / dt;
             };
             r.prev[i] = e[i];
@@ -490,11 +496,8 @@ pub const Linux = struct {
             l.nct += 1;
             var cpu: usize = 0;
             while (cpu < max_cores) : (cpu += 1) {
-                var tb: [16]u8 = undefined;
-                const cid = sys.readSmall(sys.fmtz(&pb, "/sys/devices/system/cpu/cpu{d}/topology/core_id", .{cpu}) catch break, &tb) orelse break;
-                const pid = sys.readSmall(sys.fmtz(&pb, "/sys/devices/system/cpu/cpu{d}/topology/physical_package_id", .{cpu}) catch break, &tb) orelse "0";
-                if ((parse.parseU64(std.mem.trim(u8, cid, " \n")) orelse 999999) != core) continue;
-                if ((parse.parseU64(std.mem.trim(u8, pid, " \n")) orelse 0) != pkg) continue;
+                const topo = parse.readCpuTopo("/sys/devices/system/cpu", cpu) orelse break;
+                if (topo.core != core or topo.pkg != pkg) continue;
                 l.ct_of_cpu[cpu] = @intCast(slot);
                 l.ct_ids[cpu] = try l.reg.addFmt(1, "t.c.{d}", .{cpu});
             }
@@ -504,7 +507,8 @@ pub const Linux = struct {
     fn readCpuName(l: *Linux) void {
         if (sys.openRead("/proc/stat")) |fd| {
             defer sys.close(fd);
-            if (sys.preadAll(fd, l.buf[0..65536])) |text| l.boot_time = parse.parseBtime(text) else |_| {}
+            // btime comes after the per-CPU and intr lines: read it whole
+            if (l.readFd(fd)) |text| l.boot_time = parse.parseBtime(text);
         } else |_| {}
         const fd = sys.openRead("/proc/cpuinfo") catch return;
         defer sys.close(fd);
@@ -541,7 +545,7 @@ pub const Linux = struct {
             for (skip) |p| if (std.mem.startsWith(u8, name, p)) {
                 bad = true;
             };
-            if (bad) continue;
+            if (bad or !Name.fits(name)) continue;
             var pb: [256]u8 = undefined;
             const dev = sys.fmtz(&pb, "/sys/block/{s}/device", .{name}) catch continue;
             if (!sys.exists(dev)) continue;
@@ -570,6 +574,7 @@ pub const Linux = struct {
         defer it.close();
         for (l.nets[0..l.nnets]) |*n| n.seen = false;
         while (it.next()) |name| {
+            if (!Name.fits(name)) continue;
             var kind: []const u8 = "";
             var pb: [256]u8 = undefined;
             if (std.mem.startsWith(u8, name, "tailscale")) {
@@ -604,6 +609,7 @@ pub const Linux = struct {
     }
 
     fn addTemp(l: *Linux, name: []const u8, path: [:0]const u8) !void {
+        if (!Name.fits(name)) return;
         for (l.temps[0..l.ntemps]) |t| if (std.mem.eql(u8, t.name.get(), name)) return;
         if (l.ntemps == max_items) return;
         const fd = sys.openRead(path) catch return;
@@ -724,9 +730,17 @@ pub const Linux = struct {
 
     // ------------------------------------------------------------ sampling
 
+    /// Read a whole /proc or /sys file; the buffer grows (up to 64 MiB)
+    /// rather than cutting a long file such as /proc/stat on many cores.
     fn readFd(l: *Linux, fd: c.fd_t) ?[]const u8 {
         if (fd < 0) return null;
-        return sys.preadAll(fd, l.buf) catch null;
+        while (true) {
+            const text = sys.preadAll(fd, l.buf) catch return null;
+            if (text.len < l.buf.len or l.buf.len >= 64 << 20) return text;
+            const bigger = l.gpa.alloc(u8, l.buf.len * 2) catch return text;
+            l.gpa.free(l.buf);
+            l.buf = bigger;
+        }
     }
 
     fn readNum(fd: c.fd_t) ?u64 {
@@ -762,6 +776,9 @@ pub const Linux = struct {
         const have_prev = l.prev_ns != 0;
         const dt: f64 = if (have_prev) @as(f64, @floatFromInt(now_ns - l.prev_ns)) / 1e9 else 0;
         l.shared.dt_s = dt;
+        // a failed /proc/stat read must not leave the last busy figure to be
+        // counted again in job energy
+        l.shared.busy_us = 0;
         const id = &l.id;
 
         // CPU
@@ -792,8 +809,8 @@ pub const Linux = struct {
             l.total_prev = st.total;
             l.ncores = st.ncores;
             std.mem.swap([]parse.CpuTicks, &l.cores_prev, &l.cores_cur);
-            s.set(id.run, @intCast(st.procs_running));
-            s.set(id.blk, @intCast(st.procs_blocked));
+            s.set(id.run, toI64(st.procs_running));
+            s.set(id.blk, toI64(st.procs_blocked));
             if (l.forks_prev) |fp| if (dt > 0) s.setF(id.forks, 1, parse.sig(@as(f64, @floatFromInt(st.forks -| fp)) / dt, 2));
             l.forks_prev = st.forks;
         }
@@ -825,13 +842,13 @@ pub const Linux = struct {
             meminfo = m;
             const mib = struct {
                 fn f(kb: u64) i64 {
-                    return @intCast((kb + 512) / 1024);
+                    return @intCast((kb +| 512) / 1024);
                 }
             }.f;
             s.set(id.mtotal, mib(m.total));
             s.set(id.mavail, mib(m.available));
             s.set(id.mused, mib(m.total -| m.available));
-            s.set(id.mcache, mib(m.buffers + m.cached + m.sreclaimable));
+            s.set(id.mcache, mib(m.buffers +| m.cached +| m.sreclaimable));
             s.set(id.swtotal, mib(m.swap_total));
             s.set(id.swused, mib(m.swap_total -| m.swap_free));
             s.set(id.mfree, mib(m.free));
@@ -853,22 +870,22 @@ pub const Linux = struct {
             for (l.zram[0..l.nzram]) |fd| {
                 const text = l.readFd(fd) orelse continue;
                 const mm = parse.parseMmStat(text) orelse continue;
-                orig += mm[0];
-                used += mm[2];
+                orig +|= mm[0];
+                used +|= mm[2];
             }
             s.set(id.zorig, @intCast(orig >> 20));
             s.set(id.zmem, @intCast(used >> 20));
             zram_kb = used >> 10;
         }
         // app = used - wired - compressed (zram), as macOS splits it
-        if (meminfo) |m| s.set(id.mapp, @intCast((m.total -| m.available -| m.wired() -| zram_kb + 512) / 1024));
+        if (meminfo) |m| s.set(id.mapp, @intCast((m.total -| m.available -| m.wired() -| zram_kb +| 512) / 1024));
         if (l.fd_arc >= 0) if (l.readFd(l.fd_arc)) |text| {
             const a = parse.parseArcstats(text);
             s.set(id.arc, @intCast(a.size >> 20));
             if (l.arc_prev) |p| {
                 const h = a.hits -| p.hits;
                 const m = a.misses -| p.misses;
-                if (h + m > 0) s.setF(id.archit, 1, 100 * @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(h + m)));
+                if (h +| m > 0) s.setF(id.archit, 1, 100 * @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(h +| m)));
             }
             l.arc_prev = a;
         };
@@ -911,14 +928,14 @@ pub const Linux = struct {
         const slow_tick = now_ns - l.last_slow_dev >= 10 * std.time.ns_per_s;
         for (l.temps[0..l.ntemps]) |*t| {
             if (slow_tick or t.last == null or std.mem.eql(u8, t.name.get(), "cpu")) {
-                if (readSigned(t.fd)) |v| t.last = @divFloor(v + 500, 1000);
+                if (readSigned(t.fd)) |v| t.last = @divFloor(v +| 500, 1000);
             }
             if (t.last) |v| s.set(t.id, v);
         }
         const medium_tick = now_ns - l.last_medium >= medium_ns;
         if (medium_tick) {
             l.last_medium = now_ns;
-            for (l.ct_fds[0..l.nct], 0..) |fd, k| l.ct_last[k] = if (readSigned(fd)) |v| @divFloor(v + 500, 1000) else null;
+            for (l.ct_fds[0..l.nct], 0..) |fd, k| l.ct_last[k] = if (readSigned(fd)) |v| @divFloor(v +| 500, 1000) else null;
             if (l.nfreq > 0 or l.fd_cpuinfo >= 0) l.mhz_last = l.readMhz();
         }
         if (l.nct > 0) for (l.ct_of_cpu[0..@min(l.ncores, max_cores)], 0..) |slot, cpu| {
@@ -970,12 +987,12 @@ pub const Linux = struct {
         mark(2, &pt);
         // AMD
         for (l.amd[0..l.namd]) |*a| {
-            if (readNum(a.busy)) |v| s.set(a.ids[0], @intCast(v));
+            if (readNum(a.busy)) |v| s.set(a.ids[0], toI64(v));
             if (readNum(a.vram)) |v| s.set(a.ids[1], @intCast(v >> 20));
             s.set(a.ids[2], @intCast(a.vram_total >> 20));
             if (readNum(a.gtt)) |v| s.set(a.ids[3], @intCast(v >> 20));
             s.set(a.ids[4], @intCast(a.gtt_total >> 20));
-            if (readSigned(a.temp)) |v| s.set(a.ids[9], @divFloor(v + 500, 1000));
+            if (readSigned(a.temp)) |v| s.set(a.ids[9], @divFloor(v +| 500, 1000));
             var pw: ?f64 = null;
             if (readNum(a.power)) |v| pw = @as(f64, @floatFromInt(v)) / 1e6;
             if (a.apu and a.metrics >= 0) {
@@ -1024,7 +1041,7 @@ pub const Linux = struct {
 
     /// Host description for clients (key=value lines; see docs/PROTOCOL.md).
     pub fn info(l: *Linux, out: *codec.Buf) !void {
-        var tmp: [256]u8 = undefined;
+        var tmp: [1024]u8 = undefined;
         try out.bytes("os=linux\n");
         try l.fs.info(out);
         try out.bytes(try std.fmt.bufPrint(&tmp, "cpu={s}\ncores={d}\n", .{ l.cpu_name.get(), l.ncores }));
@@ -1046,6 +1063,10 @@ pub const Linux = struct {
         if (l.nv_paged > 0) try out.bytes(try std.fmt.bufPrint(&tmp, "nvml_paged_kib={d}\n", .{l.nv_paged / 1024}));
     }
 };
+
+fn toI64(v: u64) i64 {
+    return @intCast(@min(v, std.math.maxInt(i64)));
+}
 
 /// Agent process classification from comm: 0 claude, 1 codex, 2 node.
 pub fn agentKind(comm: []const u8) ?usize {
@@ -1080,6 +1101,11 @@ pub fn cleanCpuName(raw: []const u8, out: []u8) []const u8 {
         i += 1;
     }
     // keep the first four words
+    if (n == tmp.len) {
+        // cut at tmp's end: drop a trailing partial UTF-8 sequence
+        while (n > 0 and tmp[n - 1] & 0xC0 == 0x80) n -= 1;
+        if (n > 0 and tmp[n - 1] >= 0xC0) n -= 1;
+    }
     var words: usize = 0;
     var o: usize = 0;
     var it = std.mem.tokenizeScalar(u8, tmp[0..n], ' ');
@@ -1089,9 +1115,9 @@ pub fn cleanCpuName(raw: []const u8, out: []u8) []const u8 {
             out[o] = ' ';
             o += 1;
         }
-        const k = @min(w.len, out.len - o);
-        @memcpy(out[o..][0..k], w[0..k]);
-        o += k;
+        const k = sys.utf8Prefix(w, out.len - o);
+        @memcpy(out[o..][0..k.len], k);
+        o += k.len;
         words += 1;
     }
     return out[0..o];
@@ -1104,4 +1130,19 @@ test "agentKind and cleanCpuName" {
     try std.testing.expectEqual(@as(?usize, null), agentKind("bash"));
     var buf: [48]u8 = undefined;
     try std.testing.expectEqualStrings("Ryzen 5 5600X 6-Core", cleanCpuName("AMD Ryzen 5 5600X 6-Core Processor", &buf));
+}
+
+test "cleanCpuName cuts on a UTF-8 boundary" {
+    var buf: [7]u8 = undefined;
+    // one byte left after "Ryzen ": the 2-byte 'é' must not be split
+    const out = cleanCpuName("AMD Ryzen \u{00e9}\u{00e9}", &buf);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    try std.testing.expectEqualStrings("Ryzen ", out);
+    var long: [256]u8 = @splat('a');
+    try std.testing.expect(Name.fits(long[0..255]) and !Name.fits(&long));
+    long[254] = 0xc3; // 'é' straddling the 255-byte limit
+    long[255] = 0xa9;
+    var n: Name = .{};
+    n.set(&long);
+    try std.testing.expectEqual(@as(usize, 254), n.len);
 }
