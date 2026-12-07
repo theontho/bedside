@@ -139,8 +139,7 @@ macOS, `~/Library/LaunchAgents/com.theontho.vitals-rs.plist`:
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>ProcessType</key><string>Background</string>
-  <key>LowPriorityIO</key><true/>
+  <key>ProcessType</key><string>Standard</string>
   <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/vitals-rs.log</string>
 </dict></plist>
 ```

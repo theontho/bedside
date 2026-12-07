@@ -42,11 +42,19 @@ const S = struct {
 const NS = series_names.len;
 
 const Str = struct {
-    buf: [96]u8 = undefined,
+    // NAME_MAX: a unit name always fits whole, so findJob matches it again
+    // (a cut name never matched and the job was added anew every 2 s)
+    buf: [255]u8 = undefined,
     len: usize = 0,
+    fn fits(v: []const u8) bool {
+        return v.len <= @as(Str, .{}).buf.len;
+    }
+    /// Longer values (labels, repos) are cut on a UTF-8 boundary so the
+    /// JSON stays valid.
     fn set(s: *Str, v: []const u8) void {
-        s.len = @min(v.len, s.buf.len);
-        @memcpy(s.buf[0..s.len], v[0..s.len]);
+        const k = sys.utf8Prefix(v, s.buf.len);
+        s.len = k.len;
+        @memcpy(s.buf[0..s.len], k);
     }
     fn get(s: *const Str) []const u8 {
         return s.buf[0..s.len];
@@ -265,6 +273,7 @@ pub const Tracker = struct {
                 const is_scope = std.mem.startsWith(u8, unit, "agent-coord-L") and std.mem.endsWith(u8, unit, ".scope");
                 const is_service = std.mem.endsWith(u8, unit, ".service") and !std.mem.eql(u8, unit, "agent-coord.service");
                 if (!is_scope and !is_service) continue;
+                if (!Str.fits(unit)) continue;
                 if (t.findJob(unit)) |j| {
                     j.last_seen = now;
                     continue;
@@ -311,7 +320,7 @@ pub const Tracker = struct {
             }
         }
         const j = try t.gpa.create(Job);
-        j.* = .{ .lease = lease, .start = if (lease.granted > 0) @intFromFloat(lease.granted) else now, .seen_start = now, .last_seen = now };
+        j.* = .{ .lease = lease, .start = grantTime(lease.granted, now), .seen_start = now, .last_seen = now };
         j.unit.set(unit);
         j.clearBlock(now - @mod(now, interval));
         t.openFds(j, cdir);
@@ -637,7 +646,8 @@ pub const Tracker = struct {
             var f = std.mem.tokenizeScalar(u8, line, ' ');
             const unit = f.next() orelse continue;
             if (!std.mem.eql(u8, unit, j.unit.get())) continue;
-            j.start = std.fmt.parseInt(i64, f.next() orelse "0", 10) catch j.start;
+            const st = std.fmt.parseInt(i64, f.next() orelse "0", 10) catch j.start;
+            if (sys.saneTime(st)) j.start = st;
             j.e_cpu_j = std.fmt.parseFloat(f64, f.next() orelse "0") catch 0;
             j.e_gpu_j = std.fmt.parseFloat(f64, f.next() orelse "0") catch 0;
             j.cores_max = std.fmt.parseFloat(f64, f.next() orelse "0") catch 0;
@@ -653,14 +663,14 @@ pub const Tracker = struct {
     fn retention(t: *Tracker, now: i64) void {
         var it = sys.DirIter.open(t.jobs_dir) orelse return;
         defer it.close();
-        const cutoff = now - t.cfg.jobs_retention;
+        const cutoff = now -| t.cfg.jobs_retention;
         var names: std.ArrayList([64]u8) = .empty;
         defer names.deinit(t.gpa);
         while (it.next()) |name| {
             var old = false;
             if (std.mem.endsWith(u8, name, ".vjs")) {
                 const s = std.fmt.parseInt(i64, name[0 .. name.len - 4], 10) catch continue;
-                old = s + 86400 < cutoff;
+                old = s +| 86400 < cutoff;
             } else if (std.mem.endsWith(u8, name, ".jsonl") and name.len == 13) {
                 // YYYY-MM.jsonl: drop when the whole month is past the cutoff
                 const y = std.fmt.parseInt(i32, name[0..4], 10) catch continue;
@@ -751,6 +761,7 @@ pub fn readJobSeries(gpa: Allocator, dir: []const u8, key: []const u8, start_hin
         while (it.next()) |name| {
             if (!std.mem.endsWith(u8, name, ".vjs")) continue;
             const d = std.fmt.parseInt(i64, name[0 .. name.len - 4], 10) catch continue;
+            if (!sys.saneTime(d)) continue;
             if (start_hint > 0 and d + 86400 < start_hint) continue;
             try files.append(gpa, d);
         }
@@ -772,12 +783,14 @@ pub fn readJobSeries(gpa: Allocator, dir: []const u8, key: []const u8, start_hin
             const unit = r.str() catch continue;
             if (!std.mem.eql(u8, lease, key) and !std.mem.eql(u8, unit, key)) continue;
             const st = r.int(i64) catch continue;
+            // a CRC-valid block with an absurd start would overflow below
+            if (!sys.saneTime(st)) continue;
             lo = @min(lo, st);
             hi = @max(hi, st + block_slots * interval);
             try blocks.append(gpa, try gpa.dupe(u8, payload));
         }
     }
-    if (start_hint > 0) {
+    if (start_hint > 0 and sys.saneTime(start_hint)) {
         lo = @min(lo, start_hint - @mod(start_hint, interval));
         hi = @max(hi, sys.now() + interval);
     }
@@ -808,6 +821,7 @@ pub fn readJobSeries(gpa: Allocator, dir: []const u8, key: []const u8, start_hin
             const name = r.str() catch break;
             const scale = r.varint() catch break;
             codec.decodeColumn(&r, &col, &u, gpa) catch break;
+            if (scale == 0 or scale > std.math.maxInt(u32)) continue;
             for (series_names, 0..) |sn, si| if (std.mem.eql(u8, sn, name)) {
                 res.addRawSlots(si, st, iv, &col, @intCast(scale));
             };
@@ -989,11 +1003,23 @@ fn liveJson(b: *codec.Buf, j: *const Job, now: i64) !void {
     try b.bytes("]}");
 }
 
+/// Unix time of a lease's grant (a float from state.json), or `now` when it
+/// is missing or not a plausible time.
+fn grantTime(granted: f64, now: i64) i64 {
+    if (!(granted > 0)) return now;
+    const t = sys.satI64(granted);
+    return if (sys.saneTime(t)) t else now;
+}
+
+/// Latest time monthName handles: the end of year 9999. Larger times (a
+/// client's `since`) would overflow the u16 year and loop for a long time.
+const max_month_ts: i64 = 253_402_300_799;
+
 pub fn monthName(ts: i64) []const u8 {
     const S2 = struct {
         threadlocal var buf: [16]u8 = undefined;
     };
-    const es = std.time.epoch.EpochSeconds{ .secs = @intCast(@max(ts, 0)) };
+    const es = std.time.epoch.EpochSeconds{ .secs = @intCast(std.math.clamp(ts, 0, max_month_ts)) };
     const yd = es.getEpochDay().calculateYearDay();
     const md = yd.calculateMonthDay();
     return std.fmt.bufPrint(&S2.buf, "{d:0>4}-{d:0>2}", .{ yd.year, md.month.numeric() }) catch "0000-00";
@@ -1024,6 +1050,12 @@ pub fn appendSummaries(gpa: Allocator, dir: []const u8, since: i64, out: *codec.
             try names.append(gpa, nb);
         }
     }
+    // directory order depends on the filesystem: sort for stable output
+    std.mem.sort([16]u8, names.items, {}, struct {
+        fn lt(_: void, a: [16]u8, b: [16]u8) bool {
+            return std.mem.order(u8, a[0..13], b[0..13]) == .lt;
+        }
+    }.lt);
     const since_month = monthName(since);
     var first = true;
     for (names.items) |*nb| {
@@ -1098,4 +1130,96 @@ test "job block encode and read back" {
 test "monthName and monthStart" {
     try testing.expectEqualStrings("2026-12", monthName(1_796_600_000));
     try testing.expectEqual(@as(i64, 1_796_083_200), monthStart(2026, 12));
+}
+
+test "monthName clamps extreme times" {
+    try testing.expectEqualStrings("1970-01", monthName(std.math.minInt(i64)));
+    try testing.expectEqualStrings("9999-12", monthName(std.math.maxInt(i64)));
+}
+
+test "appendSummaries: month files in order, extreme since" {
+    const gpa = testing.allocator;
+    var pbuf: [512]u8 = undefined;
+    const dir = try store.tmpDir(&pbuf, "jobsum");
+    defer store.rmTree(dir);
+    // created out of order; most filesystems list them in creation or hash order
+    try sys.writeAtomic(dir, "2026-11.jsonl", "{\"lease\":\"b\",\"end\":1793000000}\n");
+    try sys.writeAtomic(dir, "2027-01.jsonl", "{\"lease\":\"c\",\"end\":1799000000}\n");
+    try sys.writeAtomic(dir, "2026-10.jsonl", "{\"lease\":\"a\",\"end\":1790000000}\n");
+    var out = codec.Buf.init(gpa);
+    defer out.deinit();
+    try appendSummaries(gpa, dir, 1, &out);
+    try testing.expectEqualStrings("{\"lease\":\"a\",\"end\":1790000000},{\"lease\":\"b\",\"end\":1793000000},{\"lease\":\"c\",\"end\":1799000000}", out.items());
+    out.clear();
+    try appendSummaries(gpa, dir, std.math.maxInt(i64), &out);
+    try testing.expectEqual(@as(usize, 0), out.len());
+    try appendSummaries(gpa, dir, std.math.minInt(i64), &out);
+    try testing.expect(out.len() > 0);
+}
+
+test "grantTime rejects implausible grants" {
+    try testing.expectEqual(@as(i64, 5), grantTime(0, 5));
+    try testing.expectEqual(@as(i64, 5), grantTime(std.math.nan(f64), 5));
+    try testing.expectEqual(@as(i64, 5), grantTime(1e300, 5));
+    try testing.expectEqual(@as(i64, 5), grantTime(std.math.inf(f64), 5));
+    try testing.expectEqual(@as(i64, 1_790_000_000), grantTime(1_790_000_000.5, 5));
+}
+
+test "Str keeps whole names and cuts long text on a UTF-8 boundary" {
+    var long: [300]u8 = @splat('u');
+    try testing.expect(Str.fits(long[0..255]) and !Str.fits(&long));
+    long[254] = 0xe2; // a 3-byte character starting at the limit
+    long[255] = 0x82;
+    long[256] = 0xac;
+    var s: Str = .{};
+    s.set(&long);
+    try testing.expectEqual(@as(usize, 254), s.len);
+    try testing.expect(std.unicode.utf8ValidateSlice(s.get()));
+}
+
+test "readJobSeries skips blocks with absurd start times or scales" {
+    const gpa = testing.allocator;
+    var pbuf: [512]u8 = undefined;
+    const dir = try store.tmpDir(&pbuf, "jobsbad");
+    defer store.rmTree(dir);
+    var scratch = codec.Scratch.init(gpa);
+    defer scratch.deinit();
+    var block: [NS][block_slots]i32 = undefined;
+    for (&block) |*col| @memset(col, 7);
+    var frame = codec.Buf.init(gpa);
+    defer frame.deinit();
+    const good: i64 = 1_796_600_000;
+    for ([_]i64{ std.math.maxInt(i64) - 100, std.math.minInt(i64) + 5, good }) |st| {
+        var p = codec.Buf.init(gpa);
+        defer p.deinit();
+        try encodeBlock(&p, &scratch, "L9", "u", st, &block);
+        try frame.int(u32, @intCast(p.len()));
+        try frame.int(u32, std.hash.Crc32.hash(p.items()));
+        try frame.bytes(p.items());
+    }
+    // a block whose cpu series claims a scale beyond u32
+    {
+        var p = codec.Buf.init(gpa);
+        defer p.deinit();
+        try p.str("L9");
+        try p.str("u");
+        try p.int(i64, good + 300);
+        try p.int(u32, interval);
+        try p.int(u32, block_slots);
+        try p.varint(1);
+        try p.str("cpu");
+        try p.varint(1 << 40);
+        var v64: [block_slots]i64 = @splat(1);
+        try codec.encodeColumn(&scratch, &p, &v64);
+        try frame.int(u32, @intCast(p.len()));
+        try frame.int(u32, std.hash.Crc32.hash(p.items()));
+        try frame.bytes(p.items());
+    }
+    var nb: [64]u8 = undefined;
+    try sys.writeAtomic(dir, try std.fmt.bufPrint(&nb, "{d}.vjs", .{good - @mod(good, 86400)}), frame.items());
+    // a file name near the i64 limits
+    try sys.writeAtomic(dir, "9223372036854775807.vjs", frame.items());
+    var res = try readJobSeries(gpa, dir, "L9", 1_796_000_000);
+    defer res.deinit();
+    try testing.expect(res.find("cpu").?.aggs.len > 0);
 }

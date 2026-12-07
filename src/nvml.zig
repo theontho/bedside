@@ -103,9 +103,9 @@ pub const Nvml = struct {
                 name = std.mem.sliceTo(&buf, 0);
             };
             name = strip(strip(name, "NVIDIA "), "GeForce ");
-            const l = @min(name.len, 63);
-            @memcpy(self.names[self.n][0..l], name[0..l]);
-            self.name_lens[self.n] = l;
+            const kept = @import("sys.zig").utf8Prefix(name, 63);
+            @memcpy(self.names[self.n][0..kept.len], kept);
+            self.name_lens[self.n] = kept.len;
             self.n += 1;
         }
         if (self.n == 0) return null;
@@ -120,10 +120,10 @@ pub const Nvml = struct {
         const builtin = @import("builtin");
         if (builtin.os.tag != .linux) return 0;
         const sys = @import("sys.zig");
-        var mb: [65536]u8 = undefined;
-        const fd = sys.openRead("/proc/self/maps") catch return 0;
-        defer sys.close(fd);
-        const maps = sys.preadAll(fd, &mb) catch return 0;
+        // read the whole map: a cut table could end in the middle of the
+        // NVIDIA mappings (the C allocator is fine here: this runs once)
+        const maps = sys.readFileAlloc(std.heap.c_allocator, "/proc/self/maps", 64 << 20) catch return 0;
+        defer std.heap.c_allocator.free(maps);
         var it = std.mem.splitScalar(u8, maps, '\n');
         var prev_nv = false;
         var total: usize = 0;
@@ -207,7 +207,8 @@ pub const Nvml = struct {
         inline for (.{ self.f.compute, self.f.graphics }) |maybe| {
             if (maybe) |f| {
                 var cnt: c_uint = @intCast(out.len - n);
-                if (cnt > 0 and f(self.devs[i], &cnt, out[n..].ptr) == 0) n += cnt;
+                // trust the driver's count only up to the room it was given
+                if (cnt > 0 and f(self.devs[i], &cnt, out[n..].ptr) == 0) n += @min(cnt, out.len - n);
             }
         }
         return n;
@@ -219,6 +220,7 @@ pub const Nvml = struct {
         var cnt: c_uint = @intCast(out.len);
         const r = f(self.devs[i], out.ptr, &cnt, self.last_putil_ts[i]);
         if (r != 0) return 0;
+        cnt = @min(cnt, out.len);
         var newest = self.last_putil_ts[i];
         for (out[0..cnt]) |p| newest = @max(newest, p.timestamp);
         self.last_putil_ts[i] = newest;

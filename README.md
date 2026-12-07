@@ -1,5 +1,7 @@
 # vitals
 
+![vitals running in five layouts: a wide host view, the fleet view, a narrow sidebar and a bottom strip](docs/screenshot.png)
+
 A small native system monitor for Linux and macOS, written in Zig with no
 third-party dependencies. It has three parts:
 
