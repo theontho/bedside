@@ -118,6 +118,11 @@ proc main(): int =
       if args.opt("--zoom", v):
         try: o.dumpZoom = parseInt(v) except ValueError: o.dumpZoom = 0
         if o.dumpZoom < 0 or o.dumpZoom > 255: o.dumpZoom = 0   # Zig: parseInt(u8) catch 0
+        if o.dumpZoom > 4:
+          # Zig 783f5bc panics here ("invalid enum value"); the installed
+          # vitals-zig rejects it with this message
+          eprint("vitals: --zoom takes 0 to 4\n")
+          return 2
       o.dumpJobs = args.flag("--jobs")
       o.styleOverride = args.optOr("--style", "")
       if args.opt("--privacy", v):
