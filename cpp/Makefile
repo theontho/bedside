@@ -70,6 +70,7 @@ test: build/unit-tests
 check: test build/vitals-cpp-asan
 	./build/vitals-cpp-asan fuzz-wal -n 3000 --seed 1
 	./build/vitals-cpp-asan fuzz-parsers -n 100000 --seed 1 2>/dev/null
+	./build/vitals-cpp-asan fuzz-xz -n 20000 --seed 1
 	@if [ -d "$(FUZZ_DATA)/raw" ]; then ./build/vitals-cpp-asan fuzz-chunks --from "$(FUZZ_DATA)" -n 5000 --seed 1; fi
 
 clean:

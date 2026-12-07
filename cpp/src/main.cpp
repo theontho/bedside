@@ -10,6 +10,7 @@
 #include "config.hpp"
 #include "daemon.hpp"
 #include "dev.hpp"
+#include "import.hpp"
 #include "jobs.hpp"
 #include "report.hpp"
 #include "status.hpp"
@@ -172,8 +173,7 @@ int main(int argc, char** argv) {
             eprint("usage: vitals import-host-telemetry DIR [--data DIR]\n");
             return 2;
         }
-        eprint("vitals: import-host-telemetry is not supported in vitals-cpp (use vitals-zig)\n");
-        rc = 2;
+        rc = import_ht::run(cfg, posarg(1));
     } else if (cmd == "chunk-stats") {
         rc = cmd_chunk_stats(posarg(1));
     } else if (cmd == "bench-jobs") {
@@ -192,6 +192,8 @@ int main(int argc, char** argv) {
         rc = dev_fuzz_chunks(args.opt("--from"), args.opt("--out"), opt_u64(args, "-n", 10000), opt_u64(args, "--seed", 7));
     } else if (cmd == "fuzz-wal") {
         rc = dev_fuzz_wal(opt_u64(args, "-n", 2000), opt_u64(args, "--seed", 7));
+    } else if (cmd == "fuzz-xz") {
+        rc = dev_fuzz_xz(args.opt("--from"), opt_u64(args, "-n", 20000), opt_u64(args, "--seed", 7));
     } else if (cmd == "fuzz-parsers") {
         rc = dev_fuzz_parsers(opt_u64(args, "-n", 30000), opt_u64(args, "--seed", 7));
     } else {

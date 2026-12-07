@@ -1,0 +1,195 @@
+#include <unistd.h>
+
+#include "codec.hpp"
+#include "import.hpp"
+#include "store.hpp"
+#include "test.hpp"
+#include "xz.hpp"
+
+using namespace vitals;
+using namespace vitals::import_ht;
+
+namespace {
+
+// python3 lzma.compress(text * 3, check=lzma.CHECK_CRC32), text below
+const std::string kText =
+    "#ht1 host=box os=Linux interval=1\n#cols t,cpu/10,mused,st.iof\n#rows 4\n1796600000,1,1,0\n1,,5,3\n1,2,-1,\n1,0,0,7\n";
+const std::string kXz(
+        "\xfd\x37\x7a\x58\x5a\x00\x00\x01\x69\x22\xde\x36\x02\x00\x21\x01\x16\x00\x00\x00\x74\x2f\xe5\xa3\xe0\x01\x49\x00\x69\x5d\x00\x11\x9a\x0a\x83\x10\x45\x4a\xa1\xc6\x89\x4a\x95\x11\x3d\x85\x39\xaa\xa2\x27\x52\x3e\x3b\x15\x07\x0d\x22\x45\xcd\x16\x8a\x9b\x31\x09\x4e\x18\x1c\x9b\xe3\x0c\xa6\xb6\xf3\x2c\x84\x31\xce\xaf\xf0\x81\xcb\x95\x98\x6c\xc1\x86\x32\x0b\x42\x72\xdd\x91\x3e\x54\x16\xb8\x3b\xb6\x99\xa0"
+        "\xa0\x16\xea\x44\x0e\x47\x75\x1c\x83\x17\xd7\x1c\x61\x17\x37\x66\xac\x5d\x71\x1d\x25\xfb\xf8\x37\x31\x02\x99\x7a\x8e\x97\xfb\xe9\x0c\x62\xc0\x00\x00\x00\x00\x00\x18\x89\x1b\xca\x00\x01\x81\x01\xca\x02\x00\x00\x1c\xe0\xad\x31\x3e\x30\x0d\x8b\x02\x00\x00\x00\x00\x01\x59\x5a",
+    168);
+
+// A stream of one block holding LZMA2 `data`, with valid header CRCs.
+std::string xz_wrap(std::string_view data, uint8_t check = 0) {
+    auto le32s = [](uint32_t v) {
+        std::string s(4, '\0');
+        for (size_t i = 0; i < 4; i++) s[i] = static_cast<char>(v >> (8 * i));
+        return s;
+    };
+    std::string out("\xFD" "7zXZ\0", 6);
+    const std::string flags{'\0', static_cast<char>(check)};
+    out += flags + le32s(crc32(flags));
+    std::string hdr{'\x02', '\0', '\x21', '\x01', '\x16', '\0', '\0', '\0'};
+    out += hdr + le32s(crc32(hdr));
+    out += data;
+    const size_t unpadded = hdr.size() + 4 + data.size();
+    out.append((4 - unpadded % 4) % 4, '\0');
+    const size_t check_len = check == 1 ? 4 : 0;
+    out.append(check_len, '\0');
+    std::string idx{'\0', '\x01'};
+    // unpadded size (header + data, no check) and uncompressed size: small
+    idx += static_cast<char>(unpadded + check_len);
+    idx += '\x05';  // ignored by the decoder
+    idx.append((4 - idx.size() % 4) % 4, '\0');
+    idx += le32s(crc32(idx));
+    out += idx;
+    std::string foot = le32s(static_cast<uint32_t>(idx.size() / 4 - 1)) + flags;
+    out += le32s(crc32(foot)) + foot + "YZ";
+    return out;
+}
+
+// parse_table of a literal (static text)
+std::expected<Table, std::string_view> pt(std::string_view text, bool archive) { return parse_table(text, archive); }
+
+std::string tmp_root(std::string_view tag) {
+    std::string r = std::format("{}/vitals-cpp-test-{}-{}", getenv_or("TMPDIR", "/tmp"), tag, ::getpid());
+    (void)mkdirp(r);
+    return r;
+}
+
+void rm_tree(const std::string& root) {
+    for (const char* sub : {"raw", "1m", "15m"}) {
+        const std::string d = root + "/" + sub;
+        for (const auto& n : list_dir(d).value_or(std::vector<std::string>{})) ::unlink((d + "/" + n).c_str());
+        ::rmdir(d.c_str());
+    }
+    for (const auto& n : list_dir(root).value_or(std::vector<std::string>{})) ::unlink((root + "/" + n).c_str());
+    ::rmdir(root.c_str());
+}
+
+}  // namespace
+
+TEST(xz_decodes_python_lzma_output) {
+    auto x = xz_decode(kXz);
+    CHECK(x.has_value());
+    CHECK_EQ(*x, kText + kText + kText);
+    // data after the footer is ignored
+    CHECK_EQ(*xz_decode(kXz + "trailing"), kText + kText + kText);
+}
+
+TEST(xz_lzma2_uncompressed_chunks) {
+    // Zig's lzma2 "hello world" stream: two stored chunks, the first resets
+    const std::string data("\x01\x00\x05Hello\n\x02\x00\x06World!\n\x00", 20);
+    auto x = xz_decode(xz_wrap(data));
+    CHECK(x.has_value());
+    CHECK_EQ(*x, std::string("Hello\nWorld!\n"));
+    CHECK_EQ(*xz_decode(xz_wrap(data, 1)), std::string("Hello\nWorld!\n"));
+}
+
+TEST(xz_errors_match_zig) {
+    CHECK_EQ(xz_decode("").error(), std::string_view("EndOfStream"));
+    CHECK_EQ(xz_decode("\xFD" "7zX").error(), std::string_view("EndOfStream"));
+    CHECK_EQ(xz_decode("hello world, not xz").error(), std::string_view("NotXzStream"));
+    std::string b = kXz;
+    b[7] = 4;  // stream flags no longer match their CRC
+    CHECK_EQ(xz_decode(b).error(), std::string_view("WrongChecksum"));
+    b = kXz;
+    b[14] ^= 1;  // block header CRC
+    CHECK_EQ(xz_decode(b).error(), std::string_view("ReadFailed"));
+    b = kXz;
+    b[40] ^= 0x55;  // LZMA data
+    CHECK(!xz_decode(b).has_value() || *xz_decode(b) != kText + kText + kText);
+    b = kXz;
+    b[b.size() - 1] = 'X';  // footer magic
+    CHECK_EQ(xz_decode(b).error(), std::string_view("ReadFailed"));
+    // the input ends inside the block's check: Zig ends there with the text
+    // of the blocks before (none)
+    const std::string data("\x01\x00\x01hi\x00", 6);
+    std::string w = xz_wrap(data, 1);
+    const size_t check_at = 12 + 12 + 8;
+    CHECK_EQ(*xz_decode(std::string_view(w).substr(0, check_at + 2)), std::string());
+    // ... and inside the index: an error
+    CHECK_EQ(xz_decode(std::string_view(w).substr(0, check_at + 6)).error(), std::string_view("ReadFailed"));
+    // unknown check type 2: refused after the first block
+    CHECK_EQ(xz_decode(xz_wrap(data, 2)).error(), std::string_view("ReadFailed"));
+    // every truncation fails or ends early, never crashes
+    for (size_t n = 0; n < kXz.size(); n++) (void)xz_decode(std::string_view(kXz).substr(0, n));
+}
+
+TEST(import_parse_archive_and_csv) {
+    const std::string archive =
+        "#ht1 host=gpu-box os=Linux interval=1\n#meta {\"if\":{\"eth0\":\"ether\"}}\n#cols t,cpu/10,mused\n#rows 3\n"
+        "1796600000,1,1\n455,,5\n20000,0,-100\n";
+    auto t = parse_table(archive, true);
+    CHECK(t.has_value());
+    CHECK_EQ(t->host, std::string_view("gpu-box"));
+    const Segment& sg = t->segments[0];
+    CHECK_EQ(sg.rows(), size_t{3});
+    CHECK_EQ(sg.cols[0][2], int64_t{1796600002});
+    CHECK_EQ(sg.cols[1][1], kMissing);
+    CHECK_EQ(sg.cols[1][2], int64_t{460});
+    CHECK_EQ(sg.cols[2][2], int64_t{19900});
+    const std::string csv =
+        "#ht1 host=gpu-box os=Linux interval=1\n#cols t,cpu/10,load1/100\n1796600000,455,120\n1796600001,,130\n1796600002,44";
+    auto c = parse_table(csv, false);
+    CHECK_EQ(c->segments[0].rows(), size_t{2});  // torn last line dropped
+    CHECK_EQ(c->segments[0].cols[1][1], kMissing);
+    // Zig's error names, in Zig's order
+    CHECK_EQ(pt("#cols t,x\n#rows 9999999\nabc\n1\n", true).error(), std::string_view("InvalidCharacter"));
+    CHECK_EQ(pt("#cols t,x\n#rows 3\n1,2\n1,2,3\n", true).error(), std::string_view("Corrupt"));
+    CHECK_EQ(pt("#cols t,x\n#rows 1_0\n", true).error(), std::string_view("Corrupt"));
+    CHECK_EQ(pt("#cols t\n#rows 99999999999999999999\n", true).error(), std::string_view("Overflow"));
+    CHECK_EQ(pt("#cols t\n#rows 1\n9223372036854775807\n", true).error(), std::string_view("Corrupt"));
+    CHECK_EQ(pt("#cols t\n#rows 2\n9223372036854775807,1\n", true).error(), std::string_view("Corrupt"));
+}
+
+TEST(import_impossible_timestamps_are_corrupt) {
+    CHECK_EQ(pt("#cols t,cpu/10\n#rows 2\n-9000000000000000000,1\n9000000000000000000,1\n", true).error(),
+             std::string_view("Corrupt"));
+    CHECK_EQ(pt("#cols t,cpu/10\n#rows 2\n,1\n1,1\n", true).error(), std::string_view("Corrupt"));
+    CHECK_EQ(pt("#cols t,cpu/10\n9000000000000000000,5\n", false).error(), std::string_view("Corrupt"));
+}
+
+TEST(import_metric_names_and_conversion) {
+    auto io = map_name("st.iof");
+    CHECK_EQ(io->name, std::string("psi.io.f"));
+    CHECK_EQ(convert(250, 1, *io), int64_t{25});
+    auto t = map_name("t.cpu");
+    CHECK_EQ(convert(731, 10, *t), int64_t{73});
+    auto u = map_name("cbusy");
+    CHECK_EQ(u->name, std::string("ht.cbusy"));
+    CHECK_EQ(convert(7, 1, *u), int64_t{7});
+    CHECK(!map_name("psi.cpu").has_value());
+    CHECK_EQ(map_name("nic")->name, std::string("cpu.nice"));
+    CHECK_EQ(map_name("p.in")->name, std::string("ht.p.in"));
+    CHECK_EQ(map_name("g0.pw")->scale, uint32_t{10});
+    auto cpu = map_name("cpu");
+    CHECK_EQ(convert(9'000'000'000'000'000'000, 1, *cpu), INT64_MAX);
+    CHECK_EQ(convert(-9'000'000'000'000'000'000, 1, *cpu), INT64_MIN);
+    CHECK_EQ(spec_scale("cpu/0"), uint32_t{1});
+    CHECK_EQ(spec_scale("cpu/10"), uint32_t{10});
+}
+
+TEST(import_rows_out_of_time_order_are_skipped) {
+    const std::string root = tmp_root("import");
+    Config cfg;
+    cfg.data_dir = root;
+    Scratch s;
+    Stats st;
+    const int64_t base = 1796594400;
+    const std::string raw_text = std::format("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 3700, base + 100, base + 7300);
+    auto raw = parse_table(raw_text, false);
+    CHECK(import_raw(cfg, s, *raw, base + 30 * 86400, st).has_value());
+    CHECK_EQ(st.hours, size_t{2});
+    const std::array<Tier, 2> both = {cfg.tiers.m1, cfg.tiers.m15};
+    const std::string m1_text = std::format("#cols t,cpu/10\n{},5\n{},6\n", base + 1000, base + 100);
+    auto m1 = parse_table(m1_text, false);
+    CHECK(import_buckets(cfg, s, *m1, both, base + 86400, st).has_value());
+    const std::string m1b_text = std::format("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 120, base + 60, base + 240);
+    auto m1b = parse_table(m1b_text, false);
+    CHECK(import_buckets(cfg, s, *m1b, both, base + 86400, st).has_value());
+    // the 1m bucket at base+120 holds the imported value (scale 10 -> 10)
+    auto d = read_chunk(tier_dir(root, "1m"), cfg.tiers.m1.chunk_start(base));
+    CHECK(d.has_value());
+    rm_tree(root);
+}
