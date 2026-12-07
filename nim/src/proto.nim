@@ -1,0 +1,235 @@
+## Daemon wire protocol (read-only), docs/PROTOCOL.md.
+## Frame: u32 LE length N, then N bytes: u8 type, payload.
+
+import std/[posix, strutils]
+import sys, store
+
+const
+  maxFrame* = 16'u32 shl 20
+  protoVersion* = 1
+  portDefault* = 7777
+  NONE* = low(int32)
+
+  reqInfo* = 'i'
+  reqSubscribe* = 's'
+  reqQuery* = 'q'
+  reqJobs* = 'j'
+  reqJobSeries* = 'k'
+  respInfo* = 'I'
+  respDirectory* = 'D'
+  respLive* = 'L'
+  respResult* = 'R'
+  respJobs* = 'J'
+  respErr* = 'E'
+
+type
+  ProtoError* = object of CatchableError
+  ServerError* = object of ProtoError
+  TimeoutError* = object of ProtoError
+  ClosedError* = object of ProtoError
+
+proc frameBegin*(b: var string, ty: char): int =
+  ## Start a frame of type ty; returns the offset to pass to frameEnd.
+  result = b.len
+  b.addU32(0)
+  b.add ty
+
+proc frameEnd*(b: var string, at: int) =
+  b.wrLe32(at, uint32(b.len - at - 4))
+
+proc encodeResult*(b: var string, res: QResult) =
+  let at = frameBegin(b, respResult)
+  b.addI64(res.start)
+  b.addU32(res.step)
+  b.addU32(uint32(res.nb))
+  b.addStr16(res.tier)
+  let ns = min(res.series.len, 0xffff)
+  b.addU16(uint16(ns))
+  for k in 0 ..< ns:
+    let s = res.series[k]
+    b.addStr16(s.name)
+    b.addU32(if s.scale == 0: 1'u32 else: s.scale)
+    for a in s.aggs:
+      if a.n == 0:
+        b.addI32(0); b.addI32(NONE); b.addI32(NONE); b.addI32(NONE)
+      else:
+        b.addI32(int32(min(a.n, int64(high(int32)))))
+        b.addI32(clamp32(a.min))
+        b.addI32(clamp32(f2i(a.sum / float64(a.n))))
+        b.addI32(clamp32(a.max))
+  frameEnd(b, at)
+
+type
+  Bucket* = object
+    n*, min*, avg*, max*: int32
+  RSeries* = object
+    name*: string
+    scale*: uint32
+    b*: seq[Bucket]
+  RFrame* = object
+    start*: int64
+    step*, nb*: uint32
+    tier*: string
+    series*: seq[RSeries]
+
+proc find*(f: RFrame, name: string): int =
+  for i, s in f.series:
+    if s.name == name: return i
+  -1
+
+proc decodeResult*(payload: openArray[char]): RFrame =
+  ## Decode an 'R' payload (after the type byte). Raises CorruptError.
+  var r = initReader(payload)
+  result.start = r.i64()
+  result.step = r.u32()
+  result.nb = r.u32()
+  result.tier = r.str16()
+  let ns = int(r.u16())
+  result.series = newSeq[RSeries](ns)
+  for s in result.series.mitems:
+    s.name = r.str16()
+    s.scale = r.u32()
+    if uint64(result.nb) * 16 > uint64(r.rest): corrupt()
+    s.b = newSeq[Bucket](result.nb)
+    for bk in s.b.mitems:
+      bk = Bucket(n: r.i32(), min: r.i32(), avg: r.i32(), max: r.i32())
+
+proc resultToFrame*(res: QResult): RFrame =
+  ## A local result as if it had come over the wire.
+  var b: string
+  encodeResult(b, res)
+  decodeResult(b.toOpenArray(5, b.len - 1))
+
+proc encodeQuery*(b: var string, start, stop: int64, step: uint32, names: openArray[string]) =
+  let at = frameBegin(b, reqQuery)
+  b.addI64(start)
+  b.addI64(stop)
+  b.addU32(step)
+  let n = min(names.len, 0xffff)
+  b.addU16(uint16(n))
+  for i in 0 ..< n: b.addStr16(names[i])
+  frameEnd(b, at)
+
+# ---------------------------------------------------------------- connections
+
+proc connectTimeout(fd: cint, address: ptr SockAddr, len: SockLen, ms: cint): bool =
+  let fl = fcntl(fd, F_GETFL)
+  discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
+  defer: discard fcntl(fd, F_SETFL, fl)
+  if connect(SocketHandle(fd), address, len) == 0: return true
+  if errno != EINPROGRESS: return false
+  var pfd = [TPollfd(fd: fd, events: POLLOUT, revents: 0)]
+  if poll(addr pfd[0], 1, ms) <= 0: return false
+  var err: cint = 0
+  var elen = SockLen(sizeof(cint))
+  discard getsockopt(SocketHandle(fd), SOL_SOCKET, SO_ERROR, addr err, addr elen)
+  err == 0
+
+proc unixAddr*(path: string, sa: var Sockaddr_un): bool =
+  zeroMem(addr sa, sizeof(sa))
+  sa.sun_family = TSa_Family(AF_UNIX)
+  if path.len >= sizeof(sa.sun_path): return false
+  for i, c in path: sa.sun_path[i] = c
+  true
+
+proc connectUnix(path: string): cint =
+  var sa: Sockaddr_un
+  if not unixAddr(path, sa): return -1
+  let fd = cint(socket(AF_UNIX, SOCK_STREAM, 0))
+  if fd < 0: return -1
+  if connect(SocketHandle(fd), cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) != 0:
+    discard close(fd)
+    return -1
+  discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+  fd
+
+proc protoConnect*(address: string): cint =
+  ## Connect to "unix:/path", "/path" or "host:port" (default port 7777); -1 on failure.
+  var path = address
+  if address.startsWith("unix:"): path = address[5 .. ^1]
+  if path.len > 0 and (path[0] == '/' or path[0] == '.'): return connectUnix(path)
+  var host = address
+  var port = "7777"
+  let colon = address.rfind(':')
+  if colon >= 0:
+    host = address[0 ..< colon]
+    port = address[colon + 1 .. ^1]
+  host = host.strip(chars = {'[', ']'})
+  var hints: AddrInfo
+  hints.ai_socktype = SOCK_STREAM
+  var res: ptr AddrInfo
+  if getaddrinfo(host.cstring, port.cstring, addr hints, res) != 0: return -1
+  defer: freeaddrinfo(res)
+  var it = res
+  while it != nil:
+    let fd = cint(socket(it.ai_family, SOCK_STREAM, 0))
+    if fd >= 0:
+      if connectTimeout(fd, it.ai_addr, it.ai_addrlen, 3000):
+        discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+        return fd
+      discard close(fd)
+    it = it.ai_next
+  -1
+
+type
+  Conn* = object
+    ## Blocking frame reader for clients.
+    fd*: cint
+    inp*: string
+    start*: int
+
+proc initConn*(fd: cint): Conn = Conn(fd: fd)
+
+proc close*(c: var Conn) =
+  if c.fd >= 0:
+    discard posix.close(c.fd)
+    c.fd = -1
+
+proc send*(c: var Conn, data: openArray[char]): bool = writeAllFd(c.fd, data)
+
+proc pollFrame*(c: var Conn, ty: var char, payload: var Slice[int]): bool =
+  ## True with the next complete buffered frame: payload is the index range
+  ## into c.inp, valid until the next fill. Raises CorruptError.
+  let avail = c.inp.len - c.start
+  if avail < 4: return false
+  let n = rdLe32(c.inp, c.start)
+  if n == 0 or n > maxFrame: corrupt()
+  if uint64(avail) < 4'u64 + n: return false
+  ty = c.inp[c.start + 4]
+  payload = (c.start + 5) .. (c.start + 4 + int(n) - 1)
+  c.start += 4 + int(n)
+  true
+
+proc fill*(c: var Conn, timeoutMs: cint): bool =
+  ## Read more bytes (after pollFrame returned false). False on EOF/error;
+  ## raises TimeoutError.
+  if c.start > 0:
+    let rest = c.inp.len - c.start
+    if rest > 0: moveMem(addr c.inp[0], addr c.inp[c.start], rest)
+    c.inp.setLen(rest)
+    c.start = 0
+  var pfd = [TPollfd(fd: c.fd, events: POLLIN, revents: 0)]
+  let pr = poll(addr pfd[0], 1, timeoutMs)
+  if pr == 0: raise newException(TimeoutError, "Timeout")
+  if pr < 0: return errno == EINTR
+  let old = c.inp.len
+  c.inp.setLen(old + 65536)
+  let k = read(c.fd, addr c.inp[old], 65536)
+  if k <= 0:
+    c.inp.setLen(old)
+    return false
+  c.inp.setLen(old + k)
+  true
+
+proc await*(c: var Conn, want: char, timeoutMs: cint): string =
+  ## Wait for a frame of type `want` (skipping live frames); its payload.
+  ## Raises ServerError, ClosedError, TimeoutError or CorruptError.
+  while true:
+    var ty: char
+    var p: Slice[int]
+    while c.pollFrame(ty, p):
+      if ty == want: return c.inp[p]
+      if ty == respErr:
+        eprint("vitals: server error: " & c.inp[p] & "\n")
+        raise newException(ServerError, c.inp[p])
+    if not c.fill(timeoutMs): raise newException(ClosedError, "Closed")
