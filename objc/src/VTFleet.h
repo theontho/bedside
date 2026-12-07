@@ -97,7 +97,7 @@ static inline size_t fgrid_below(VTFGrid g, size_t n) {
 // Scrolling by card rows; YES when something moved.
 - (BOOL)nav:(VTNav)n;
 - (size_t)rowH;
-- (void)markDup:(VTFleetHost *)h;
+- (void)markDups;
 @end
 
 void fleet_push_hist(VTFleetHost *h);

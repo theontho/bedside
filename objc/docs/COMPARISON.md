@@ -191,6 +191,41 @@ RSS grew by 5 MB once, at startup, and then stays flat (sampled for several
 minutes). It is anonymous heap; where it is allocated was not tracked down. Zig's RSS on the
 Mac moved between 13 and 21 MB between runs, so the Mac numbers are noisy.
 
+## zig-fixes2 copied (bbb632a, 7 December 2026)
+
+The port copies the Zig fixes of branch zig-fixes2:
+
+- the status line keeps up to 512 bytes and cuts a longer message on a
+  UTF-8 boundary with "…" (`cut_text`/`fmtcut`; it dropped messages of 128+
+  bytes); so do the jobs view's "REQUESTER LEASE" line (256 bytes) and the
+  privacy-2 sensor labels (32 bytes; the group name was cut at 23 bytes
+  without a boundary check before). The fleet footer now shows the whole
+  status (it copied at most 255 bytes);
+- the fleet's top-process name is cut to 32 characters and then to 32
+  bytes on a character boundary. Before, 32 characters of a multibyte name
+  (up to 128 bytes) were copied into the 33-byte `top_name`: Zig's RC1, a
+  buffer overrun here (a hostile daemon's `P` answer could trigger it);
+- `markDups` re-checks every host after each info frame (the earlier entry
+  wins whatever answers first), and a hidden host drops its pending connect
+  and lookup;
+- `draw` clears `want_procs`/`want_sensors` every frame, so classic, jobs,
+  fleet, `o` and too-small screens send no process or sensor requests, and
+  the sort keys do nothing in the classic view;
+- the process header below 35 columns is laid out as the rows;
+- `VTXz.m` now walks the container as Zig's `xzText` does (it copied std's
+  skipped checks on purpose): block header CRC32, reserved bits and sizes,
+  each block's CRC32/CRC64/SHA-256 (own CRC64 and SHA-256), the index
+  records, padding and CRC32, and the footer; any failure or cut is
+  `ReadFailed`.
+
+| check | result |
+|---|---|
+| unit tests (ASan + UBSan), with the Zig tests ported | Mac 117, lin-big-omarchy 125: all pass |
+| `--dump` against the Zig daemon: 17 sizes (incl. 22–40 columns with the process box) × 10 modes; duplicate-host fleets; long socket paths, up to 600 columns | 200 of 200 byte-identical |
+| import vs vitals-zig: `cpp/tests/compare-import.py` 200 cases; every prefix and bit flip of six archives (4,070 files) | identical |
+| xz fuzz under ASan + UBSan (lin-big-omarchy, a scratch harness over `xz_decode`: four seeds with each check type and three blocks, and the real host-telemetry archive) | 303,000 inputs, no reports |
+| `parity/run.sh --quick vitals-zig vitals-objc` | identical or ok in every row, `flags` included (`host-unknown`) |
+
 ### Friction met while porting these features
 
 - **C was the right source, not Zig.** The new code is mostly byte buffers,

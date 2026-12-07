@@ -329,7 +329,9 @@ static void on_top(VTFleetHost *h, const uint8_t *p, size_t len) {
         h->top_len = 0;
         return;
     }
-    size_t n = ucutn(row.name.p, row.name.n, 32);
+    // 32 characters, then at most 32 bytes ending on a character boundary (a
+    // daemon other than ours may send any name)
+    size_t n = utf8_prefix(row.name.p, ucutn(row.name.p, row.name.n, 32), 32);
     memcpy(h->top_name, row.name.p, n);
     h->top_name[n] = 0;
     h->top_len = n;
@@ -919,7 +921,7 @@ VTFGrid fleet_grid_for(size_t w, size_t h, size_t n, size_t scroll) {
             double iv = info_num(h->info, "interval");
             // Zig 4b59f09: @intFromFloat(@max(1, iv)) panics on huge values
             if (has(iv)) h->interval_s = iv >= 3600 ? 3600 : iv < 1 ? 1 : (uint32_t)iv;
-            [self markDup:h];
+            [self markDups];
             break;
         }
         default: break;
@@ -1040,20 +1042,33 @@ VTFGrid fleet_grid_for(size_t w, size_t h, size_t n, size_t scroll) {
     }
 }
 
-- (void)markDup:(VTFleetHost *)h {
-    const char *name = info_get(h->info, "host");
-    if (!name) return;
-    for (VTFleetHost *o in _hosts) {
-        if (o == h) break;
-        if (o->dup) continue;
-        const char *on = info_get(o->info, "host");
-        if (!on) continue;
-        if (!strcmp(on, name)) {
+// Hide every host that reports the same name as an earlier, visible one.
+// Run over all hosts after each info frame, so the earlier entry wins
+// whichever host answers first (Zig markDups).
+- (void)markDups {
+    NSUInteger nh = _hosts.count;
+    for (NSUInteger i = 0; i < nh; i++) {
+        VTFleetHost *h = _hosts[i];
+        if (h->dup) continue;
+        const char *name = info_get(h->info, "host");
+        if (!name) continue;
+        for (NSUInteger j = 0; j < i; j++) {
+            VTFleetHost *o = _hosts[j];
+            if (o->dup) continue;
+            const char *on = info_get(o->info, "host");
+            if (!on || strcmp(on, name)) continue;
+            // hidden for good: drop its connection, and a reconnect in
+            // progress (its info is kept from the last connection)
             h->dup = true;
             [h->conn close];
             h->conn = nil;
+            if (h->pend_fd >= 0) close(h->pend_fd);
+            h->pend_fd = -1;
+            if (h->res) res_abandon(h->res);
+            h->res = NULL;
+            h->reconnect_at_ns = 0;
             h->state = FS_IDLE;
-            return;
+            break;
         }
     }
 }
@@ -1108,7 +1123,7 @@ VTFGrid fleet_grid_for(size_t w, size_t h, size_t n, size_t scroll) {
         if (up > 0) fmtb(ab, sizeof ab, "▲ %zu more", up);
         if (down > 0) fmtb(bb, sizeof bb, "▼ %zu more", down);
         if (status_len > 0) {
-            char sm[256];
+            char sm[VT_STATUS_MAX + 1];
             size_t sl = status_len < sizeof sm - 1 ? status_len : sizeof sm - 1;
             memcpy(sm, status, sl);
             sm[sl] = 0;

@@ -56,6 +56,49 @@ const char *fmtb(char *buf, size_t cap, const char *fmt, ...) {
     return buf;
 }
 
+size_t cut_text(char *buf, size_t limit, const char *s, size_t n) {
+    static const char ell[] = "\xe2\x80\xa6"; // "…"
+    size_t k;
+    if (n <= limit) {
+        k = n;
+        memmove(buf, s, k);
+    } else if (limit < 3) {
+        k = utf8_prefix(s, limit, limit ? limit - 1 : 0);
+        memmove(buf, s, k);
+    } else {
+        k = utf8_prefix(s, n, limit - 3);
+        memmove(buf, s, k);
+        memcpy(buf + k, ell, 3);
+        k += 3;
+    }
+    buf[k] = 0;
+    return k;
+}
+
+size_t fmtcut(char *buf, size_t limit, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char small[1024];
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(small, sizeof small, fmt, ap);
+    va_end(ap);
+    size_t k;
+    if (n < 0) {
+        k = 0;
+        buf[0] = 0;
+    } else if ((size_t)n < sizeof small) {
+        k = cut_text(buf, limit, small, (size_t)n);
+    } else {
+        char *big = xcalloc(1, (size_t)n + 1);
+        vsnprintf(big, (size_t)n + 1, fmt, ap2);
+        k = cut_text(buf, limit, big, (size_t)n);
+        free(big);
+    }
+    va_end(ap2);
+    return k;
+}
+
 // fmtb, but "?" when the text does not fit (Zig's `catch "?"`).
 static const char *fmtq(char *buf, size_t cap, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static const char *fmtq(char *buf, size_t cap, const char *fmt, ...) {
@@ -666,9 +709,23 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
 - (void)setStatus:(const char *)fmt, ... {
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(status_msg, sizeof status_msg, fmt, ap);
+    char small[1024];
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
-    status_len = n < 0 || (size_t)n >= sizeof status_msg ? 0 : (size_t)n;
+    // cut, not dropped: "cannot connect to …" must show for a long address
+    if (n < 0) {
+        status_len = 0;
+    } else if ((size_t)n < sizeof small) {
+        status_len = cut_text(status_msg, VT_STATUS_MAX, small, (size_t)n);
+    } else {
+        char *big = xcalloc(1, (size_t)n + 1);
+        vsnprintf(big, (size_t)n + 1, fmt, ap2);
+        status_len = cut_text(status_msg, VT_STATUS_MAX, big, (size_t)n);
+        free(big);
+    }
+    va_end(ap2);
 }
 
 // Move the loaded host's state into the cache, leaving the app empty.
@@ -1012,6 +1069,10 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
     vmax = 0;
     vpage = 0;
     procs_on_screen = false;
+    // the boxes drawn below ask again: none shown (classic, jobs, fleet, `o`,
+    // too small) means no process or sensor requests
+    pv->want_procs = false;
+    pv->want_sensors = false;
     bool tiny = style == STYLE_BTOP && !show_jobs ? (s->w < 16 || s->h < 2) : (s->w < 20 || s->h < 5);
     if (tiny) {
         scr_text(s, 0, 0, "vitals: too small", st_dim(), s->w);

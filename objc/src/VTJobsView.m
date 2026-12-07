@@ -203,10 +203,11 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
     static const uint32_t blocks[] = {' ', 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x2587, 0x2588};
     for (VTJobsViewRow *r in _live) {
         if (y + 2 >= s->h) break;
-        char lb[256];
+        char lb[257];
         scr_text(s, 0, y, row_name(r), st_bold(), name_w);
         size_t x = name_w + 1;
-        scr_text(s, x, y, fmtb(lb, sizeof lb, "%s %s", r.as.UTF8String, r.lease.UTF8String), st_dim(), w > x ? w - x : 0);
+        fmtcut(lb, 256, "%s %s", r.as.UTF8String, r.lease.UTF8String);
+        scr_text(s, x, y, lb, st_dim(), w > x ? w - x : 0);
         char db[32];
         const char *wall = dur(db, sizeof db, r->wall);
         if (w > strlen(wall)) scr_text(s, w - strlen(wall), y, wall, st_dim(), strlen(wall));
