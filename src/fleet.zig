@@ -464,7 +464,7 @@ pub const Fleet = struct {
                 'I' => {
                     h.info.set(fr.payload);
                     if (h.info.num("interval")) |iv| h.interval_s = @intCast(@max(1, sys.clampUsize(iv, 3600)));
-                    f.markDup(h);
+                    f.markDups();
                     // a duplicate's connection is closed: `cn` is gone
                     if (h.conn == null) return;
                 },
@@ -480,7 +480,9 @@ pub const Fleet = struct {
             h.top_len = 0;
             return;
         }
-        const n = tui.ucut(rows[0].name, h.top_name.len).len;
+        // 32 characters, then at most 32 bytes ending on a character
+        // boundary (a daemon other than ours may send any name)
+        const n = sys.utf8Prefix(tui.ucut(rows[0].name, h.top_name.len), h.top_name.len).len;
         @memcpy(h.top_name[0..n], rows[0].name[0..n]);
         h.top_len = n;
         h.top_cpu = rows[0].cpu;
@@ -549,19 +551,30 @@ pub const Fleet = struct {
         h.filled = true;
     }
 
-    /// Hide a host that reports the same name as an earlier, visible one.
-    fn markDup(f: *Fleet, h: *Host) void {
-        const name = h.info.get("host") orelse return;
-        for (f.hosts) |*o| {
-            if (o == h) break;
-            if (o.dup) continue;
-            const on = o.info.get("host") orelse continue;
-            if (std.mem.eql(u8, on, name)) {
-                h.dup = true;
-                if (h.conn) |*cn| cn.deinit();
-                h.conn = null;
-                h.state = .idle;
-                return;
+    /// Hide every host that reports the same name as an earlier, visible
+    /// one. Run over all hosts after each info frame, so the earlier entry
+    /// wins whichever host answers first.
+    fn markDups(f: *Fleet) void {
+        for (f.hosts, 0..) |*h, i| {
+            if (h.dup) continue;
+            const name = h.info.get("host") orelse continue;
+            for (f.hosts[0..i]) |*o| {
+                if (o.dup) continue;
+                const on = o.info.get("host") orelse continue;
+                if (std.mem.eql(u8, on, name)) {
+                    // hidden for good: drop its connection, and a reconnect
+                    // in progress (its info is kept from the last connection)
+                    h.dup = true;
+                    if (h.conn) |*cn| cn.deinit();
+                    h.conn = null;
+                    if (h.pend_fd >= 0) sys.close(h.pend_fd);
+                    h.pend_fd = -1;
+                    if (h.res) |r| r.abandon();
+                    h.res = null;
+                    h.reconnect_at_ns = 0;
+                    h.state = .idle;
+                    break;
+                }
             }
         }
     }
@@ -1288,6 +1301,46 @@ test "fleet survives hostile and truncated frames" {
     }
 }
 
+test "fleet: the top process name is cut to 32 bytes on a character boundary" {
+    // regression: ucut counted characters, so 20 × "Ä" (40 bytes) overran
+    // the 32-byte top_name ("index out of bounds: index 40, len 32")
+    const gpa = testing.allocator;
+    const hosts = [_]config.Host{.{ .name = "local", .addr = "/x" }};
+    const f = try Fleet.init(gpa, &hosts);
+    defer f.deinit();
+    defer dropConns(f);
+    const h = &f.hosts[0];
+    const cases = [_]struct { name: []const u8, want: []const u8 }{
+        .{ .name = sys.repeat("\u{c4}", 20), .want = sys.repeat("\u{c4}", 16) }, // 2-byte: 32 bytes exactly
+        .{ .name = sys.repeat("\u{20ac}", 20), .want = sys.repeat("\u{20ac}", 10) }, // 3-byte: 30, not 33
+        .{ .name = sys.repeat("\u{1f600}", 9), .want = sys.repeat("\u{1f600}", 8) }, // 4-byte: 32
+        .{ .name = sys.repeat("a", 40), .want = sys.repeat("a", 32) },
+        .{ .name = sys.repeat("x", 31) ++ "\u{c4}", .want = sys.repeat("x", 31) }, // a character straddling byte 32
+        .{ .name = "short \u{c4}", .want = "short \u{c4}" },
+    };
+    for (cases) |cs| {
+        var b: [256]u8 = undefined;
+        const p = try std.fmt.bufPrint(&b, "sort=cpu\n\n1\troot\t50\t\t\t\t\t\t\t{s}\t\n", .{cs.name});
+        try feedHost(f, h, &.{.{ .ty = 'P', .p = p }});
+        try testing.expectEqualStrings(cs.want, h.top_name[0..h.top_len]);
+    }
+}
+
+test "fleet: duplicate hosts do not depend on which info frame arrives first" {
+    // regression (RC3): the later entry's info arriving first left both shown
+    const gpa = testing.allocator;
+    const hosts = [_]config.Host{ .{ .name = "local", .addr = "/x" }, .{ .name = "mac", .addr = "/y" }, .{ .name = "other", .addr = "/z" } };
+    for ([_][3]usize{ .{ 0, 1, 2 }, .{ 1, 0, 2 }, .{ 2, 1, 0 }, .{ 1, 2, 0 } }) |order| {
+        const f = try Fleet.init(gpa, &hosts);
+        defer f.deinit();
+        defer dropConns(f);
+        const names = [_][]const u8{ "host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n" };
+        for (order) |i| try feedHost(f, &f.hosts[i], &.{.{ .ty = 'I', .p = names[i] }});
+        try testing.expect(!f.hosts[0].dup and f.hosts[1].dup and !f.hosts[2].dup);
+        try testing.expect(f.hosts[1].conn == null);
+    }
+}
+
 test "fleet hides a host that reports the same name as an earlier one" {
     const gpa = testing.allocator;
     const hosts = [_]config.Host{ .{ .name = "local", .addr = "/x" }, .{ .name = "mac", .addr = "/y" } };
@@ -1295,7 +1348,7 @@ test "fleet hides a host that reports the same name as an earlier one" {
     defer f.deinit();
     f.hosts[0].info.set("host=MacBookPro\n");
     f.hosts[1].info.set("host=MacBookPro\n");
-    f.markDup(&f.hosts[1]);
+    f.markDups();
     try testing.expect(!f.hosts[0].dup and f.hosts[1].dup);
 }
 

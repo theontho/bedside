@@ -765,6 +765,82 @@ in output and chunk files; unit tests under ASan + UBSan pass on the Mac
 and `--no-mouse` matches vitals-zig on both. Details in
 `objc/docs/COMPARISON.md`.
 
+## Fixes on branch zig-fixes2 (7 December 2026, Zig only)
+
+The Zig bugs the Swift, C++, Odin, Rust and C catch-ups found (RC1–RC3,
+Z6, the ports' COMPARISON.md files). Each was reproduced first: the new
+unit test was run against the unfixed code (RC1 panicked with exactly
+`index out of bounds: index 40, len 32`; the others failed their
+assertions), and the xz cut was also reproduced with the installed
+binary ("raw/….htz: 0 rows", exit 0). Swift's "leaked DNS lookup in
+Fleet.open" cannot happen and was not changed.
+
+| finding | change | regression test |
+|---|---|---|
+| RC1 | The fleet's top-process name: `ucut(name, 32)` (32 characters), then `utf8Prefix(…, 32)` (at most 32 bytes, backing off over continuation bytes). The C++ and Odin rule; same text as before for ASCII names. | `fleet` "the top process name is cut to 32 bytes on a character boundary" |
+| RC2 / Z6 | `status_msg` is 512 bytes; a longer status keeps its first 509 bytes cut on a UTF-8 boundary, then "…" (`sys.fmtCut`), instead of becoming empty. The same `fmtCut` replaces `catch ""` for the jobs view's "REQUESTER LEASE" line (256 bytes) and privacy-2 sensor labels "GROUP N" (32 bytes). | `tui` "a status message too long for its buffer is cut with an ellipsis…", `sys` "fmtCut…"; harness `host-unknown` now identical for Rust and Odin |
+| RC3 | `markDups` runs over every host after each `I` frame: a host is hidden when an earlier, still-visible entry reports the same `host`; the earlier entry always wins. A host hidden this way also drops a pending connect or lookup. | `fleet` "duplicate hosts do not depend on which info frame arrives first" (4 arrival orders) |
+| procs in classic | `App.draw` clears `want_procs`/`want_sensors` before every frame (only btop's draw did): classic, a too-small screen and `o` send no `p`/`n` requests, and the sort keys `c m d n e` no longer act on the hidden list in the classic view. | `btop` "leaving the btop view stops the process and sensor requests" |
+| procs header < 35 columns | Without the pid column the header is laid out as the rows: the name title at 0 ("Program", or "Program  Command" under the same rule as with pid: privacy 0, a row has args, name column ≥ 18), then the other titles after the name column. | `btop` "process box below 35 columns: the header lines up with the rows" (widths 22–60) |
+| xz checks (C++ #10, Nim) | `import-host-telemetry` reads the xz container itself (`std.compress.lzma2` for the data) and verifies each block header CRC32, reserved flag bits and declared sizes; each block's CRC32/CRC64/SHA-256; the index (record count, each record's unpadded and uncompressed size against the block, zero padding, CRC32); the footer (CRC32, backward size, flags equal to the header's, `YZ`). Every cut is an error, including one inside a check field (std returned the text so far: the block was lost, "0 rows", exit 0). Errors after the stream header print `ReadFailed` as before and skip the file; bytes after the footer are still ignored. | `import` "xz: block checks, index and footer are verified; any cut is an error" (python-lzma CRC32/CRC64/SHA-256/none and a 3-block `xz` archive: every prefix, every bit flip, a changed data byte that std accepts) |
+| CSV memory (C catch-up) | CSV columns grow as lists instead of being copied one element longer per row into the arena (quadratic: 11 GB for 9,065 rows on the Mac). | `import` "csv rows: memory grows linearly with the row count" (500/1000/2000 rows; fails before the fix) |
+
+Other instances looked for: copies of character-count cuts into fixed
+buffers (none left: every other `@memcpy` into a fixed buffer is bounded
+in bytes); `catch ""` on user-visible text (the remaining ones format
+numbers or fixed labels into buffers that fit them; the btop theme source
+path and keys built for lookups are not shown); per-frame-only checks (the
+fleet dup check was the only cross-host one).
+
+Behaviour the ports should copy:
+
+1. Fleet top process: cut the name to 32 characters (lead-byte lengths as
+   `ucut`), then, if that is over 32 bytes, to 32 bytes backing off over
+   continuation bytes (`s[n] & 0xC0 == 0x80`). C++ and Odin already do
+   this; Rust, Swift and Nim keep 32 characters (differs only for names
+   over 32 bytes).
+2. Status line: keep up to 512 bytes; a longer message becomes its first
+   509 bytes cut back to a UTF-8 boundary, then "…" (U+2026, 3 bytes). Nim,
+   C and C++ drop messages of 128+ bytes (Zig's old bug); Odin cuts at 160
+   bytes without a boundary check; Rust and Swift keep the whole string
+   (identical on any terminal under ~500 columns).
+3. Jobs view "REQUESTER LEASE" (256-byte buffer) and privacy-2 sensor
+   labels "GROUP N" (32-byte buffer): the same cut-with-"…" rule instead of
+   an empty string.
+4. Fleet duplicates: after each info frame, re-check all hosts in table
+   order; hide a host whose `host` equals that of an earlier visible host
+   (Rust already does this after each read).
+5. Process/sensor requests only while the btop view draws those boxes;
+   sort keys do nothing in the classic view.
+6. Process header without the pid column: "Program" (or "Program  Command")
+   at x = 0, then Cpu%/Mem/… right-aligned at the same ends as the row
+   values. Any port that copied the overwritten header changes its dumps
+   below 35 columns.
+7. `import-host-telemetry`: reject (print `PATH: ReadFailed`, skip the
+   file) any xz archive whose block check, index or footer fails, or that
+   is cut anywhere. Nim already rejects bad CRC32/CRC64 (also check
+   SHA-256 and the index record sizes); C++ copied Zig's skip on purpose
+   and should verify now.
+8. CSV import memory must be linear in rows.
+
+### Re-run (`parity/run.sh --quick vitals-zig vitals-rs vitals-odin`, mac, installed builds; vitals-zig from zig-fixes2)
+
+```
+check                        | vitals-zig       | vitals-rs        | vitals-odin
+-----------------------------+------------------+------------------+-----------------
+cli                          | identical        | differs 1/26     | differs 1/26
+flags                        | identical        | identical        | identical
+(every other row)            | identical / ok   | identical / ok   | identical / ok
+```
+
+Changed rows: `flags` for vitals-rs and vitals-odin, `differs 1/29` →
+`identical` (`host-unknown`, Z6: Zig now shows the "cannot connect"
+status as they do). The `cli` difference is `summary-1d-json`, whose
+window ends at the current second: a re-run of the group alone was
+identical for both, and another showed it for Odin only, so it is timing,
+not a change. Every other row is as before. Ports that still drop long
+status messages (Nim, C, C++) will now differ on `host-unknown`.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
