@@ -116,6 +116,16 @@ static void mark(int slot, uint64_t *t) {
 
 static uint64_t subs(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 
+/* jobs.Str: lease text is kept to 255 bytes (NAME_MAX), cut on a UTF-8
+ * boundary so the JSON stays valid */
+static char *str_cut(const char *v) {
+    size_t n = utf8_prefix(v, strlen(v), 255);
+    char *r = xmalloc(n + 1);
+    memcpy(r, v, n);
+    r[n] = 0;
+    return r;
+}
+
 static void lease_free(lease_t *l) {
     free(l->id);
     free(l->agent);
@@ -188,12 +198,12 @@ static void refresh_leases(tracker_t *t, bool force) {
         const jval_t *o = &v.items[i];
         if (o->type != J_OBJ) continue;
         lease_t l = {0};
-        l.id = xstrdup(json_str(json_get(o, "id")));
-        l.agent = xstrdup(json_str(json_get(o, "agent")));
-        l.label = xstrdup(json_str(json_get(o, "label")));
-        l.repo = xstrdup(json_str(json_get(o, "repo")));
-        l.run_unit = xstrdup(json_str(json_get(o, "run_unit")));
-        l.unit = xstrdup(json_str(json_get(o, "unit")));
+        l.id = str_cut(json_str(json_get(o, "id")));
+        l.agent = str_cut(json_str(json_get(o, "agent")));
+        l.label = str_cut(json_str(json_get(o, "label")));
+        l.repo = str_cut(json_str(json_get(o, "repo")));
+        l.run_unit = str_cut(json_str(json_get(o, "run_unit")));
+        l.unit = str_cut(json_str(json_get(o, "unit")));
         l.cores = json_num(json_get(o, "cores"));
         l.mem = json_num(json_get(o, "mem"));
         l.granted = json_num(json_get(o, "granted"));
@@ -208,7 +218,7 @@ static void refresh_leases(tracker_t *t, bool force) {
             }
         }
         buf_byte(&lb, 0);
-        l.locks = xstrdup((const char *)lb.p);
+        l.locks = str_cut((const char *)lb.p);
         buf_free(&lb);
         if (l.id[0]) t->leases[t->nleases++] = l;
         else lease_free(&l);

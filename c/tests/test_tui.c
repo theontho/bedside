@@ -636,3 +636,67 @@ TEST(tui_jobs_hostile_values_do_not_crash) {
     jobs_free(&v);
     scr_free(&s);
 }
+
+TEST(tui_ucut_cuts_labels_on_codepoint_boundaries) {
+    CHECK_EQ(ucut("abc", 3, 2), 2);
+    CHECK_EQ(ucut("\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac", 9, 2), 6);
+    CHECK_EQ(ucut("\xe2\x82\xac", 3, 9), 3);
+    CHECK_EQ(ucut("a\xe2\x82", 3, 3), 1);
+}
+
+TEST(tui_privacy_modes_hide_names_then_hardware) {
+    app_t *app = fake_app(false);
+    static const size_t sizes[][2] = {{200, 55}, {120, 40}, {60, 40}, {160, 12}};
+    for (int sty = 0; sty < 2; sty++) {
+        app->style = sty ? STYLE_CLASSIC : STYLE_BTOP;
+        for (size_t k = 0; k < ARRAY_LEN(sizes); k++) {
+            scr_resize(&app->scr, sizes[k][0], sizes[k][1]);
+            app->layout.valid = false;
+            for (uint8_t lvl = 0; lvl < 3; lvl++) {
+                g_privacy = lvl;
+                scr_clear(&app->scr);
+                app_draw(app);
+                if (lvl == 0 && !sty && sizes[k][0] == 200) {
+                    CHECK(screen_has(&app->scr, "gpu-box"));
+                    CHECK(screen_has(&app->scr, "Ryzen"));
+                }
+                if (lvl >= 1) {
+                    CHECK(!screen_has(&app->scr, "gpu-box"));
+                    CHECK(!screen_has(&app->scr, "192.168"));
+                }
+                if (lvl >= 2) {
+                    CHECK(!screen_has(&app->scr, "Ryzen"));
+                    CHECK(!screen_has(&app->scr, "RTX"));
+                    CHECK(!screen_has(&app->scr, "models"));
+                    CHECK(!screen_has(&app->scr, "nvme"));
+                }
+                if (sizes[k][0] == 200 && sizes[k][1] == 55)
+                    CHECK(screen_has(&app->scr, lvl == 0 ? "p privacy ·" : lvl == 1 ? "p privacy:names" : "p privacy:all"));
+            }
+        }
+    }
+    /* the loading messages mask the host too */
+    g_privacy = 1;
+    app->have_data = false;
+    app->connecting = true;
+    scr_resize(&app->scr, 120, 40);
+    scr_clear(&app->scr);
+    app_draw(app);
+    CHECK(screen_has(&app->scr, "connecting to host 1"));
+    CHECK(!screen_has(&app->scr, "connecting to local"));
+    g_privacy = 0;
+    free_app(app);
+}
+
+TEST(tui_jobs_title_follows_host_by_columns) {
+    screen_t s = {0};
+    scr_resize(&s, 40, 5);
+    jobsview_t v;
+    jobs_init(&v);
+    scr_clear(&s);
+    jobs_draw(&v, &s, "h\xc3\xb6st", true, 1);
+    CHECK_EQ(s.back[4].ch, ' ');
+    CHECK_EQ(s.back[5].ch, 0xB7);
+    jobs_free(&v);
+    scr_free(&s);
+}

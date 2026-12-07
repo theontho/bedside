@@ -1,0 +1,98 @@
+# vitals-cpp
+
+A port of [vitals](https://github.com/theontho/vitals) (Zig) to C++23: a small
+system-stats daemon with a columnar time-series store and a terminal UI. It
+uses the same on-disk format (`docs/FORMAT.md` at the repo root), the same
+wire protocol (`docs/PROTOCOL.md`), the same CLI and the same
+`~/.config/vitals/config.toml`, so the Zig, Rust, Odin, C, Nim and C++
+daemons and TUIs read each other's data and talk to each other.
+
+The only dependencies are libc, the C++ standard library and the OS
+frameworks:
+
+- macOS: IOKit and CoreFoundation, linked; IOReport and IOHID, loaded with `dlsym`.
+- Linux: NVML, loaded with `dlopen`, and the existing `vitals-rapl` setcap
+  helper for RAPL.
+
+## Build
+
+Needs a C++23 compiler with `std::expected` and `std::format`: Apple clang 17+
+or GCC 14+ (tested with Apple clang 21 and GCC 16). It's a plain Makefile;
+header dependencies are tracked, so `make -jN` rebuilds only what changed.
+
+```sh
+make -j4        # build/vitals-cpp (-O2, stripped; -Wall -Wextra -Werror -Wshadow)
+make debug      # build/vitals-cpp-debug (-O0 -g)
+make asan       # build/vitals-cpp-asan, the whole program with ASan + UBSan
+make test       # unit tests (tests/*.cpp) built with ASan + UBSan
+make check      # tests plus short WAL, parser and chunk fuzz passes under the sanitizers
+```
+
+Platform files are picked by name: `*_macos.cpp` builds on macOS only,
+`*_linux.cpp` on Linux only, `*_none.cpp` everywhere except Linux.
+
+## Usage
+
+The commands are the same as vitals:
+
+```
+vitals-cpp [--host NAME|ADDR] [--style btop|classic] [--fleet] [--privacy 1|2]   TUI
+vitals-cpp daemon [--data DIR] [--socket PATH] [--listen ADDR[,ADDR]|none]
+vitals-cpp status | fsck
+vitals-cpp summary --since 7d [--json]
+vitals-cpp jobs [--since 7d] [--by label|as|repo] [--json]
+vitals-cpp export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
+```
+
+`--listen` (as in vitals-c) replaces `[api] listen` from the config, so a
+second daemon can serve its own port without changing the shared config.
+`--listen none` turns TCP off.
+
+Development commands, not in the usage text: `chunk-stats FILE`,
+`recode IN OUT`, `rebuild-rollups SRC DST`, `fuzz-chunks --from DATA [-n N] [--seed S]`,
+`fuzz-wal [-n N] [--seed S]`, `fuzz-parsers [-n N] [--seed S]`,
+`bench-sample [-n N] [--sleep-ms MS]`, `bench-jobs`, and
+`--dump WxH [--zoom N] [--jobs] [--fleet]` / `--dump-ansi WxH` for the TUI.
+
+`import-host-telemetry` is not ported: it needs an xz decoder, and the port
+takes no third-party code. It prints a message and exits 2; use the Zig
+binary for imports.
+
+## Error handling
+
+Functions that can fail for reasons the caller must handle return
+`Result<T>` = `std::expected<T, Error>` (`src/util.hpp`), where `Error`
+carries an errno value and a message with context. `std::optional<T>` is used
+when "absent or malformed" is all there is to say, which is the case for every
+decoder of untrusted bytes (`Reader`, chunk entries, protocol frames, JSON,
+/proc text). vitals-cpp code never throws; the only exception that can escape
+is `std::bad_alloc` from the standard library, which terminates the program
+just as Zig's OutOfMemory panic would.
+
+Every OS resource has an owner: `Fd` for file descriptors, `CF<T>` /
+`IOObj` / `IOConn` for CoreFoundation and IOKit objects, `DlLib` for
+`dlopen` handles, `ScopeExit` for the odd C API without one.
+
+## Installed instances
+
+Each instance is named after its implementation, so it runs beside the others:
+
+| host | service | data | socket | TCP |
+|---|---|---|---|---|
+| mac | LaunchAgent `com.theontho.vitals-cpp` (log `~/Library/Logs/vitals-cpp.log`) | `~/.local/state/vitals-cpp` | `~/.local/state/vitals-cpp/sock` | tailnet IP `:7781` |
+| gpu-box, nas | systemd user unit `vitals-cpp.service` | `~/.local/state/vitals-cpp` | `$XDG_RUNTIME_DIR/vitals-cpp.sock` | tailnet IP `:7781` |
+
+The binary is `~/.local/bin/vitals-cpp`. The service definitions are in
+`contrib/` (`@HOME@` and `@TAILNET_IP@` are filled in at install time). The
+LaunchAgent uses `ProcessType` Standard with normal I/O priority and `Nice` 5;
+the systemd unit uses `Nice=5` and `CPUWeight=20`.
+
+Example: `vitals-cpp --host 100.86.204.19:7781`, or
+`vitals-zig --host 100.86.204.19:7781`.
+
+See `docs/COMPARISON.md` for how the C++ version compares with the Zig, Rust,
+Odin and C versions.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

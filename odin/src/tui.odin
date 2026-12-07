@@ -1,7 +1,8 @@
 // `vitals` TUI: the btop-style view (btop.odin), the classic view
 // (tui_classic.odin), history zoom and scrollback from the daemon's rollups,
 // a jobs view, a fleet view, host switching with a per-host cache, and
-// automatic reconnection. `--dump WxH` renders one frame as text.
+// automatic reconnection. Without a local daemon it samples this machine
+// itself until the daemon answers again. `--dump WxH` renders one frame as text.
 package vitals
 
 import "base:runtime"
@@ -424,8 +425,17 @@ Host_Cache :: struct {
 	jobs:       [dynamic]u8,
 }
 
+// Sampling this machine in the TUI while no local daemon runs.
+Tui_Local :: struct {
+	reg:    Registry,
+	col:    Collector,
+	sample: Sample,
+}
+
 App :: struct {
 	cfg:             ^Config,
+	// sampling locally (host 0 while its daemon cannot be reached), or nil
+	local:           ^Tui_Local,
 	scr:             Screen,
 	t:               Term,
 	dir:             ^Tui_Dir,
@@ -649,21 +659,26 @@ app_connect_host :: proc(app: ^App) {
 	if !ok {
 		wait := schedule_reconnect(app)
 		if app.host_i == 0 {
-			app_set_status(app, "no daemon on %s; retrying in %ds (r now)", tui_privacy >= 1 ? "this host" : h.addr, wait)
-		} else if tui_privacy >= 1 {
-			app_set_status(app, "cannot connect to %s; retrying in %ds (r now)", app_host_name(app), wait)
+			// no daemon here: sample this machine directly meanwhile
+			start_local(app)
+			app_set_status(app, "no daemon on %s: sampling locally, retrying in %ds", tui_privacy >= 1 ? "this host" : h.addr, wait)
 		} else {
-			app_set_status(app, "cannot connect to %s (%s); retrying in %ds (r now)", h.name, h.addr, wait)
-		}
-		if !app.have_data {
-			tinfo_set(&app.info, "")
-			dir_reset(app.dir, 0)
+			if tui_privacy >= 1 {
+				app_set_status(app, "cannot connect to %s; retrying in %ds (r now)", app_host_name(app), wait)
+			} else {
+				app_set_status(app, "cannot connect to %s (%s); retrying in %ds (r now)", h.name, h.addr, wait)
+			}
+			if !app.have_data {
+				tinfo_set(&app.info, "")
+				dir_reset(app.dir, 0)
+			}
 		}
 		return
 	}
 	app.reconnect_at_ns = 0
 	app.backoff_ms = 0
 	app.last_frame_ns = mono_ns()
+	stop_local(app)
 	app.conn = new(Conn)
 	app.conn.fd = fd
 	b := buf_make(context.temp_allocator)
@@ -696,6 +711,59 @@ conn_lost :: proc(app: ^App, why: string) {
 	conn_close(app)
 	wait := schedule_reconnect(app)
 	app_set_status(app, "daemon connection %s; reconnecting in %ds (r now)", why, wait)
+}
+
+// Start sampling this machine (host 0 without a daemon); its info says
+// source=local. A no-op while already sampling.
+start_local :: proc(app: ^App) {
+	if app.local != nil do return
+	l := new(Tui_Local)
+	if !collector_init(&l.col, &l.reg) {
+		reg_destroy(&l.reg)
+		free(l)
+		return
+	}
+	app.local = l
+	app.interval_s = max(app.cfg.interval, 1)
+	hb: [128]u8
+	ib := buf_make(context.temp_allocator)
+	buf_string(&ib, tprintf("host=%s\nsource=local\n", hostname(hb[:])))
+	// prime the rate counters; the first values come with local_sample
+	sample_reset(&l.sample, reg_count(&l.reg), now())
+	collector_sample(&l.col, &l.sample)
+	collector_info(&l.col, &ib)
+	if p, ok := app.cfg.price_per_kwh.?; ok do buf_string(&ib, tprintf("price_per_kwh=%s\ncurrency=%s\n", fmt_float(p, -1), app.cfg.currency))
+	buf_string(&ib, tprintf("baseline_watts=%s\npsu_efficiency=%s\n", fmt_float(app.cfg.baseline_watts, -1), fmt_float(app.cfg.psu_efficiency, -1)))
+	tinfo_set(&app.info, string(buf_items(&ib)))
+}
+
+stop_local :: proc(app: ^App) {
+	l := app.local
+	if l == nil do return
+	collector_destroy(&l.col)
+	reg_destroy(&l.reg)
+	sample_destroy(&l.sample)
+	free(l)
+	app.local = nil
+}
+
+// One local sample into the shown values and histories.
+local_sample :: proc(app: ^App) {
+	l := app.local
+	if l == nil do return
+	sample_reset(&l.sample, reg_count(&l.reg), now())
+	collector_sample(&l.col, &l.sample)
+	n := reg_count(&l.reg)
+	if len(app.dir.names) != n {
+		dir_reset(app.dir, n)
+		for sr, i in l.reg.list do dir_set(app.dir, i, sr.name, sr.scale)
+		tracks_sync(app.tracks, app.dir.names)
+	}
+	for v, i in l.sample.vals do if i < len(app.dir.vals) do app.dir.vals[i] = v
+	app.have_data = true
+	app.last_t = l.sample.t
+	push_derived(app, app_derive(app, app_look(app)))
+	tracks_push(app.tracks, app_look(app))
 }
 
 // Fill the live rings from the daemon's recent raw history (or only the gap
@@ -965,7 +1033,7 @@ paint_now :: proc(app: ^App) {
 
 // What panels show while the loaded host has no data yet, or "".
 app_loading_msg :: proc(app: ^App) -> (string, bool) {
-	if app.have_data do return "", false
+	if app.have_data || app.local != nil do return "", false
 	host := app.hosts[app.host_i].name
 	if app.connecting do return tprintf("connecting to %s…", host), true
 	if app.conn == nil do return "", false // failed: the status line explains
@@ -997,6 +1065,7 @@ app_run :: proc(app: ^App) {
 		set_nonblock(app.wake[0], true)
 	}
 	app_connect_host(app)
+	next_local_ns := mono_ns() + 300 * 1_000_000
 	dirty := true
 	last_age_s: i64 = 0
 	for !tui_quit {
@@ -1035,6 +1104,10 @@ app_run :: proc(app: ^App) {
 		if app.fleet != nil do np += fleet_fds(app.fleet, pfds[3:])
 		timeout: c.int = 1000
 		if app.fleet != nil do timeout = min(timeout, fleet_timeout_ms(app.fleet))
+		if app.local != nil {
+			t := mono_ns()
+			timeout = next_local_ns > t ? c.int((next_local_ns - t) / 1_000_000 + 1) : 0
+		}
 		if app.reconnect_at_ns != 0 {
 			t := mono_ns()
 			until: c.int = app.reconnect_at_ns > t ? c.int((app.reconnect_at_ns - t) / 1_000_000 + 1) : 0
@@ -1080,6 +1153,11 @@ app_run :: proc(app: ^App) {
 		if app.reconnect_at_ns != 0 && mono_ns() >= app.reconnect_at_ns {
 			app.reconnect_at_ns = 0
 			app_connect_host(app)
+			dirty = true
+		}
+		if app.local != nil && mono_ns() >= next_local_ns {
+			local_sample(app)
+			next_local_ns = mono_ns() + u64(app.interval_s) * 1_000_000_000
 			dirty = true
 		}
 		if app.show_jobs && app.conn != nil do jobs_maybe_request(&app.jobs, app.conn)
@@ -1312,7 +1390,10 @@ dump :: proc(app: ^App, spec: string, ansi: bool) -> bool {
 	// gather ~2 samples
 	until := mono_ns() + 2500 * 1_000_000
 	for !app.show_fleet && mono_ns() < until {
-		if app.conn != nil {
+		if app.local != nil {
+			local_sample(app)
+			sleep_ms(u64(app.interval_s) * 1000)
+		} else if app.conn != nil {
 			if app.show_jobs do jobs_maybe_request(&app.jobs, app.conn)
 			conn_fill(app.conn, 200)
 			drain_frames(app)

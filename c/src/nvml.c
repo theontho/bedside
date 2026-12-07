@@ -95,7 +95,7 @@ nvml_t *nvml_load(void) {
         const char *name = "NVIDIA GPU";
         if (f.name && f.name(h, buf, sizeof buf - 1) == 0) name = buf;
         name = strip(strip(name, "NVIDIA "), "GeForce ");
-        size_t nl = strlen(name) < sizeof nv->names[0] - 1 ? strlen(name) : sizeof nv->names[0] - 1;
+        size_t nl = utf8_prefix(name, strlen(name), sizeof nv->names[0] - 1);
         memcpy(nv->names[nv->n], name, nl);
         nv->names[nv->n][nl] = 0;
         nv->n++;
