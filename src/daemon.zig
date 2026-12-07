@@ -344,6 +344,8 @@ pub const Daemon = struct {
         // processes: every tick while asked, but at most every 2 s (a scan
         // reads a few files per process: ~5 ms for 600 processes)
         if (sys.monoNs() < d.procs_until_ns and sys.monoNs() -| d.procs.last_ns >= procs_period - 100 * std.time.ns_per_ms) d.procs.scan(sys.monoNs(), d.cpuWatts());
+        // nobody is asking any more: drop the kept /proc fds and old readings
+        if (sys.monoNs() >= d.procs_until_ns and d.procs.last_ns != 0) d.procs.reset();
         try d.db.append(t, d.sample.vals.items);
         d.sample_ns_total += sys.monoNs() - t0;
         d.ticks += 1;

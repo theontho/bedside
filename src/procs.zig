@@ -389,6 +389,9 @@ const Prev = struct {
     wr: ?u64 = null,
     energy: ?u64 = null, // nJ
     io_denied: bool = false,
+    /// Linux: /proc/<pid>/stat kept open (pread is ~2.5x cheaper than
+    /// openat + read + close); owned by whichever map holds the entry
+    stat_fd: c.fd_t = -1,
 };
 
 pub const Scanner = struct {
@@ -404,6 +407,9 @@ pub const Scanner = struct {
     // Linux
     proc_fd: c.fd_t = -1,
     page: u64 = 4096,
+    /// stat files kept open, and how many may be (below RLIMIT_NOFILE)
+    open_fds: usize = 0,
+    fd_budget: usize = 0,
     // macOS
     pids: std.ArrayList(c_int) = .empty,
     tb_num: u64 = 1,
@@ -424,6 +430,18 @@ pub const Scanner = struct {
             s.proc_fd = c.open("/proc", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true });
             const ps = c.sysconf(@intFromEnum(c._SC.PAGESIZE));
             if (ps > 0) s.page = @intCast(ps);
+            // room for a stat fd per process: raise the soft limit toward
+            // the hard one, and leave 512 for clients and collectors
+            var rl: c.rlimit = undefined;
+            if (c.getrlimit(.NOFILE, &rl) == 0) {
+                const want: c.rlim_t = @min(rl.max, 16384);
+                if (rl.cur < want) {
+                    rl.cur = want;
+                    _ = c.setrlimit(.NOFILE, &rl);
+                    _ = c.getrlimit(.NOFILE, &rl);
+                }
+                s.fd_budget = @intCast(@min(rl.cur, 16384) -| 512);
+            }
         }
         if (sys.is_macos) {
             var tb: d.TimebaseInfo = .{};
@@ -436,7 +454,18 @@ pub const Scanner = struct {
         return s;
     }
 
+    fn closeFds(s: *Scanner, m: *std.AutoHashMapUnmanaged(i32, Prev)) void {
+        var it = m.valueIterator();
+        while (it.next()) |v| if (v.stat_fd >= 0) {
+            sys.close(v.stat_fd);
+            v.stat_fd = -1;
+            s.open_fds -|= 1;
+        };
+    }
+
     pub fn deinit(s: *Scanner) void {
+        s.closeFds(&s.prev);
+        s.closeFds(&s.next);
         if (s.proc_fd >= 0) sys.close(s.proc_fd);
         s.list.deinit(s.gpa);
         s.prev.deinit(s.gpa);
@@ -451,6 +480,7 @@ pub const Scanner = struct {
     /// Forget previous readings (a scan after a long pause would average
     /// rates over the whole pause).
     pub fn reset(s: *Scanner) void {
+        s.closeFds(&s.prev);
         s.prev.clearRetainingCapacity();
         s.last_ns = 0;
     }
@@ -485,6 +515,7 @@ pub const Scanner = struct {
         s.next.clearRetainingCapacity();
         s.unreadable = 0;
         if (sys.is_linux) s.scanLinux(dt, cpu_w) else if (sys.is_macos) s.scanMac(dt);
+        s.closeFds(&s.prev); // processes that are gone
         std.mem.swap(std.AutoHashMapUnmanaged(i32, Prev), &s.prev, &s.next);
         s.window_s = dt;
         s.last_ns = now_ns;
@@ -507,21 +538,61 @@ pub const Scanner = struct {
             if (name.len == 0 or !std.ascii.isDigit(name[0])) continue;
             const pid = std.fmt.parseInt(i32, name, 10) catch continue;
             var pb: [48]u8 = undefined;
-            const text = readAt(s.proc_fd, sys.fmtz(&pb, "{s}/stat", .{name}) catch continue, &buf) orelse continue;
-            const st = parseStat(text) orelse continue;
+            // the stat fd kept from the last scan (a read fails once its
+            // process is gone, even if the pid was reused), else open it
+            var fd: c.fd_t = -1;
+            var text: ?[]const u8 = null;
+            if (s.prev.getPtr(pid)) |o| if (o.stat_fd >= 0) {
+                fd = o.stat_fd;
+                o.stat_fd = -1;
+                text = sys.preadAll(fd, &buf) catch null;
+                if (text == null) {
+                    sys.close(fd);
+                    s.open_fds -|= 1;
+                    fd = -1;
+                }
+            };
+            if (text == null) {
+                const z = sys.fmtz(&pb, "{s}/stat", .{name}) catch continue;
+                fd = c.openat(s.proc_fd, z.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(c.mode_t, 0));
+                if (fd < 0) continue;
+                text = sys.preadAll(fd, &buf) catch null;
+                if (text == null or s.open_fds >= s.fd_budget) {
+                    sys.close(fd);
+                    fd = -1;
+                } else s.open_fds += 1;
+            }
+            const st = parseStat(text orelse continue) orelse {
+                if (fd >= 0) {
+                    sys.close(fd);
+                    s.open_fds -|= 1;
+                }
+                continue;
+            };
             var p = Proc{ .pid = pid, .mem = st.rss_pages * s.page };
             p.setName(st.comm);
             const old = s.prev.get(pid);
             const same = old != null and old.?.start == st.start;
-            var np = Prev{ .start = st.start, .cpu = st.ticks };
+            var np = Prev{ .start = st.start, .cpu = st.ticks, .stat_fd = fd };
             if (same and dt > 0) {
                 const dtk = st.ticks -| old.?.cpu;
                 total_dticks += dtk;
                 p.cpu = @floatCast(@as(f64, @floatFromInt(dtk)) / 100.0 / dt * 100);
             }
             // storage I/O: readable for our own processes only; a denied
-            // process is not retried
-            if (!(same and old.?.io_denied)) {
+            // process is not retried. /proc/<pid>/io sums every thread and
+            // costs as much as stat, so a process that used no CPU since the
+            // last scan (it cannot have issued I/O) keeps its counters
+            const idle = same and st.ticks == old.?.cpu and !old.?.io_denied;
+            if (idle) {
+                np.rd = old.?.rd;
+                np.wr = old.?.wr;
+                np.io_denied = old.?.io_denied;
+                if (dt > 0 and np.rd != null) {
+                    p.rd = 0;
+                    p.wr = 0;
+                }
+            } else if (!(same and old.?.io_denied)) {
                 var ib: [512]u8 = undefined;
                 if (readAt(s.proc_fd, sys.fmtz(&pb, "{s}/io", .{name}) catch continue, &ib)) |io_text| {
                     if (parseIo(io_text)) |io| {
@@ -534,7 +605,10 @@ pub const Scanner = struct {
                     }
                 } else np.io_denied = true;
             } else np.io_denied = true;
-            s.next.put(s.gpa, pid, np) catch {};
+            s.next.put(s.gpa, pid, np) catch if (np.stat_fd >= 0) {
+                sys.close(np.stat_fd);
+                s.open_fds -|= 1;
+            };
             s.list.append(s.gpa, p) catch {};
         }
         // energy estimate: package power split by each process's CPU time
@@ -845,4 +919,25 @@ test "a live scan of this machine" {
     try testing.expect(n > 0 and n <= 5);
     try testing.expect(rows[0].name.len > 0);
     if (n > 1) try testing.expect(rows[0].mem.? >= rows[1].mem.?);
+}
+
+test "Linux keeps stat fds between scans and drops them on reset" {
+    if (!sys.is_linux) return error.SkipZigTest;
+    var s = Scanner.init(testing.allocator);
+    defer s.deinit();
+    s.scan(sys.monoNs(), null);
+    const n1 = s.open_fds;
+    try testing.expect(n1 > 0 and n1 <= s.fd_budget);
+    sys.sleepMs(20);
+    s.scan(sys.monoNs(), 10);
+    // the same processes reuse their fds: no growth beyond new arrivals
+    try testing.expect(s.open_fds <= n1 + 64);
+    var held: usize = 0;
+    var it = s.prev.valueIterator();
+    while (it.next()) |v| {
+        if (v.stat_fd >= 0) held += 1;
+    }
+    try testing.expectEqual(s.open_fds, held);
+    s.reset();
+    try testing.expectEqual(@as(usize, 0), s.open_fds);
 }
