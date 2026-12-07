@@ -267,7 +267,7 @@ static void core_strip(P *p, const double *cores, size_t n, size_t h, bool has_g
                     x += 1;
                 }
                 unsigned pct = (unsigned)round(clampd(v, 0, 100));
-                char nb[16];
+                char nb[32];
                 if (cw >= 4) snprintf(nb, sizeof nb, "%u%%", pct);
                 else snprintf(nb, sizeof nb, "%u", pct < (cw >= 3 ? 100u : 99u) ? pct : (cw >= 3 ? 100u : 99u));
                 size_t pad = subz(cw, strlen(nb));
@@ -306,7 +306,7 @@ static void cpu_panel(app_t *app, P *p, size_t gh) {
     double cores[256];
     size_t nc = 0;
     for (; nc < 256; nc++) {
-        char nb[16];
+        char nb[32];
         snprintf(nb, sizeof nb, "c.%zu", nc);
         double v = dir_get(d, nb);
         if (is_nil(v)) {
@@ -676,13 +676,22 @@ static bool key_eq(const layout_key_t *a, const layout_key_t *b) {
     return a->w == b->w && a->h == b->h && a->host == b->host && a->np == b->np && a->ng == b->ng && a->style == b->style;
 }
 
+struct measure_ctx {
+    app_t *app;
+    P p0;
+};
+static size_t measure_panels(void *ctx, size_t gh, size_t *out) {
+    struct measure_ctx *m = ctx;
+    return panels(m->app, m->p0, gh, out);
+}
+
 /* Sticky panel layout: graph height and each panel's column are chosen once
  * per key; when the cached layout no longer fits, gh shrinks first. */
-static size_t layout_plan(layout_t *l, layout_key_t key, size_t rows, size_t ncol, app_t *app, P p0, size_t *heights) {
+size_t layout_plan(layout_t *l, layout_key_t key, size_t rows, size_t ncol, layout_measure_fn measure, void *ctx, size_t *heights) {
     if (l->valid && key_eq(&l->key, &key)) {
         size_t gh = l->gh;
         for (;;) {
-            size_t np = panels(app, p0, gh, heights);
+            size_t np = measure(ctx, gh, heights);
             if (np != key.np) break;
             if (layout_body(l, heights, np, ncol) + 2 <= rows) {
                 l->gh = gh;
@@ -697,7 +706,7 @@ static size_t layout_plan(layout_t *l, layout_key_t key, size_t rows, size_t nco
     if (gh > 30) gh = 30;
     size_t np = 0;
     for (;;) {
-        np = panels(app, p0, gh, heights);
+        np = measure(ctx, gh, heights);
         size_t b = ncol == 1 ? sum_h(heights, np) : two_col_height(heights, np);
         if (b + 2 <= rows || gh == 0) break;
         gh--;
@@ -755,7 +764,8 @@ void classic_draw(app_t *app) {
     P p0 = {s, 0, colw, 0, true, 0};
     gpudesc_t gd[MAX_GPUS];
     layout_key_t key = {cols, rows, app->host_i, panels(app, p0, 0, heights), app_gpus(app, gd), 0};
-    size_t np = layout_plan(&app->layout, key, rows, ncol, app, p0, heights);
+    struct measure_ctx mc = {app, p0};
+    size_t np = layout_plan(&app->layout, key, rows, ncol, measure_panels, &mc, heights);
     size_t gh = app->layout.gh;
     look_t l = look_dir(&app->dir);
     derived_t d = app_derive(app, &l);

@@ -350,7 +350,7 @@ double nice_rate(double max) {
     return nice_top(fmax(max, 1024) / unit) * unit;
 }
 
-static const char *mbps(char *buf, size_t cap, double bps) {
+const char *mbps(char *buf, size_t cap, double bps) {
     double m = bps * 8 / 1e6;
     if (m < 10) return fmtb(buf, cap, "%s Mbps", zd(m, 2));
     if (m < 1000) return fmtb(buf, cap, "%s Mbps", zd(m, 1));
@@ -415,7 +415,7 @@ static size_t gpu_rows(app_t *app, gpurow_t *out) {
             break;
         }
         row.kind = gd[gi].kind;
-        snprintf(row.pfx, sizeof row.pfx, "%s", pre);
+        memcpy(row.pfx, gd[gi].prefix, sizeof row.pfx); /* both char[9] */
         out[n++] = row;
     }
     return n;
@@ -558,7 +558,7 @@ static void load_line(app_t *app, reg_t g, bool right) {
 static size_t count_cores(app_t *app) {
     size_t n = 0;
     for (; n < 512; n++) {
-        char nb[16];
+        char nb[32];
         snprintf(nb, sizeof nb, "c.%zu", n);
         if (!dir_has(&app->dir, nb)) break;
     }
@@ -580,7 +580,7 @@ static const char *core_summary(app_t *app, char *buf, size_t cap, size_t nc) {
     size_t top = 0, hot = 0;
     double topv = -1;
     for (size_t i = 0; i < nc; i++) {
-        char nb[16];
+        char nb[32];
         snprintf(nb, sizeof nb, "c.%zu", i);
         double v = or_else(dir_get(d, nb), 0);
         if (v > topv) {
@@ -600,7 +600,7 @@ static size_t core_number_rows(app_t *app, size_t nc, size_t w) {
     size_t rows = 1, x = 0, brk = 0;
     bool hb = e_break(app, nc, &brk);
     for (size_t i = 0; i < nc; i++) {
-        char nb[16];
+        char nb[32];
         snprintf(nb, sizeof nb, "c.%zu", i);
         double v = or_else(dir_get(&app->dir, nb), 0);
         size_t len = v >= 99.5 ? 3 : v >= 9.5 ? 2 : 1;
@@ -619,7 +619,7 @@ static size_t core_numbers(app_t *app, reg_t g, size_t nc) {
     size_t x = 0, y = 0, brk = 0;
     bool hb = e_break(app, nc, &brk);
     for (size_t i = 0; i < nc; i++) {
-        char nb[16];
+        char nb[32];
         snprintf(nb, sizeof nb, "c.%zu", i);
         double v = dir_get(&app->dir, nb);
         double c = fmax(0, fmin(or_else(v, 0), 100));
@@ -760,7 +760,7 @@ static void cpu_graph(app_t *app, reg_t g, size_t ng) {
 
 /* "C0  ⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣤  56°C" */
 static void core_entry(app_t *app, reg_t g, size_t i, size_t lw, size_t gw, bool temp_on) {
-    char nb[16], lb[16];
+    char nb[32], lb[32];
     g_text(g, 0, 0, fmtb(lb, sizeof lb, "C%zu", i), bold);
     size_t x = lw + 1;
     snprintf(nb, sizeof nb, "c.%zu", i);
@@ -775,7 +775,7 @@ static void core_entry(app_t *app, reg_t g, size_t i, size_t lw, size_t gw, bool
     g_text_r(g, x + 5, 0, has(v) ? pctf(pb, sizeof pb, v) : "", pct_style(v));
     x += 5;
     if (temp_on) {
-        char tn[16];
+        char tn[32];
         snprintf(tn, sizeof tn, "t.c.%zu", i);
         if (x + 6 <= g.r.w) {
             src_t s = track(app, tn);
@@ -1070,8 +1070,13 @@ static void mem_inks(ink_t out[4]) {
     out[3] = T->cached.m;
 }
 
+static void stacked_graph(reg_t g, const src_t *srcs, size_t ns, const ink_t *inks, double top);
+
 /* Braille stacked area chart: each sample stacks srcs from the bottom; a
  * cell takes the colour of the segment covering most of its dots. */
+void btop_stacked_graph(screen_t *s, rect_t r, const src_t *srcs, size_t ns, const ink_t *inks, double top) {
+    stacked_graph((reg_t){s, r}, srcs, ns, inks, top);
+}
 static void stacked_graph(reg_t g, const src_t *srcs, size_t ns, const ink_t *inks, double top) {
     size_t w = g.r.w, h = g.r.h;
     if (w == 0 || h == 0 || !(top > 0)) return;

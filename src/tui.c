@@ -550,7 +550,7 @@ void app_free(app_t *app) {
     if (app->wake[1] >= 0) close(app->wake[1]);
 }
 
-static void add_host(app_t *app, const char *name, const char *addr) {
+void app_add_host(app_t *app, const char *name, const char *addr) {
     app->hosts = xrealloc(app->hosts, (app->nhosts + 1) * sizeof *app->hosts);
     app->hosts[app->nhosts].name = xstrdup(name);
     app->hosts[app->nhosts].addr = xstrdup(addr);
@@ -1517,14 +1517,14 @@ int tui_main(config_t *cfg, const char *host_arg, const tui_opts_t *opts) {
     btheme_load(cfg->btop_theme ? cfg->btop_theme : "");
     app->net_sync = btheme_opts.net_sync;
     if (opts->style) app->style = !strcmp(opts->style, "classic") ? STYLE_CLASSIC : STYLE_BTOP;
-    add_host(app, "local", cfg->socket);
+    app_add_host(app, "local", cfg->socket);
     const char *self_name = NULL;
     for (size_t i = 0; i < cfg->nhosts; i++) {
         if (is_local_addr(cfg->hosts[i].addr)) {
             self_name = cfg->hosts[i].name;
             continue;
         }
-        add_host(app, cfg->hosts[i].name, cfg->hosts[i].addr);
+        app_add_host(app, cfg->hosts[i].name, cfg->hosts[i].addr);
     }
     if (host_arg) {
         bool found = self_name && !strcmp(self_name, host_arg);
@@ -1534,7 +1534,7 @@ int tui_main(config_t *cfg, const char *host_arg, const tui_opts_t *opts) {
                 found = true;
             }
         if (!found) {
-            add_host(app, host_arg, host_arg);
+            app_add_host(app, host_arg, host_arg);
             app->host_i = app->nhosts - 1;
         }
     }

@@ -13,48 +13,59 @@
 #define RGB(v) ((3u << 24) | (uint32_t)(v))
 #define G3(a, b, c) {RGB(a), RGB(b), RGB(c)}
 
-const theme_t default_theme = {
-    .main_bg = RGB(0x000000),
-    .main_fg = RGB(0xcccccc),
-    .title = RGB(0xeeeeee),
-    .hi_fg = RGB(0xb54040),
-    .inactive_fg = RGB(0x404040),
-    .graph_text = RGB(0x606060),
-    .meter_bg = RGB(0x404040),
-    .div_line = RGB(0x303030),
-    .cpu_box = RGB(0x556d59),
-    .mem_box = RGB(0x6c6c4b),
-    .net_box = RGB(0x5c588d),
-    .proc_box = RGB(0x805252),
-    .temp = G3(0x4897d4, 0x5474e8, 0xff40b6),
-    .cpu = G3(0x77ca9b, 0xcbc06c, 0xdc4c4c),
-    .free = G3(0x384f21, 0xb5e685, 0xdcff85),
-    .cached = G3(0x163350, 0x74e6fc, 0x26c5ff),
-    .available = G3(0x4e3f0e, 0xffd77a, 0xffb814),
-    .used = G3(0x592b26, 0xd9626d, 0xff4769),
-    .download = G3(0x291f75, 0x4f43a3, 0xb0a9de),
-    .upload = G3(0x620665, 0x7d4180, 0xdcafde),
-    .process = G3(0x80d0a3, 0xdcd179, 0xd45454),
-};
+#define DEFAULT_THEME_INIT { \
+    .main_bg = RGB(0x000000), \
+    .main_fg = RGB(0xcccccc), \
+    .title = RGB(0xeeeeee), \
+    .hi_fg = RGB(0xb54040), \
+    .inactive_fg = RGB(0x404040), \
+    .graph_text = RGB(0x606060), \
+    .meter_bg = RGB(0x404040), \
+    .div_line = RGB(0x303030), \
+    .cpu_box = RGB(0x556d59), \
+    .mem_box = RGB(0x6c6c4b), \
+    .net_box = RGB(0x5c588d), \
+    .proc_box = RGB(0x805252), \
+    .temp = G3(0x4897d4, 0x5474e8, 0xff40b6), \
+    .cpu = G3(0x77ca9b, 0xcbc06c, 0xdc4c4c), \
+    .free = G3(0x384f21, 0xb5e685, 0xdcff85), \
+    .cached = G3(0x163350, 0x74e6fc, 0x26c5ff), \
+    .available = G3(0x4e3f0e, 0xffd77a, 0xffb814), \
+    .used = G3(0x592b26, 0xd9626d, 0xff4769), \
+    .download = G3(0x291f75, 0x4f43a3, 0xb0a9de), \
+    .upload = G3(0x620665, 0x7d4180, 0xdcafde), \
+    .process = G3(0x80d0a3, 0xdcd179, 0xd45454), \
+}
 
-theme_t btheme_cur;
-bopts_t btheme_opts;
+const theme_t default_theme = DEFAULT_THEME_INIT;
+
+theme_t btheme_cur = DEFAULT_THEME_INIT;
+#define BOPTS_INIT {.background = true, \
+                 .rounded = true, \
+                 .single_graph = false, \
+                 .invert_lower = true, \
+                 .coretemp = true, \
+                 .cpu_freq = true, \
+                 .battery = true, \
+                 .battery_watts = true, \
+                 .net_sync = true, \
+                 .swap_disk = true, \
+                 .io_stat = true, \
+                 .uptime = true, \
+                 .update_ms = 2000}
+bopts_t btheme_opts = BOPTS_INIT;
 char btheme_source[512] = "Default";
 
+/* Zig: bufPrint(&source_buf, "{s}", ...) catch "" */
+static void set_source(const char *s) {
+    size_t n = strlen(s);
+    if (n >= sizeof btheme_source) n = 0;
+    memcpy(btheme_source, s, n);
+    btheme_source[n] = 0;
+}
+
 bopts_t bopts_default(void) {
-    bopts_t o = {.background = true,
-                 .rounded = true,
-                 .single_graph = false,
-                 .invert_lower = true,
-                 .coretemp = true,
-                 .cpu_freq = true,
-                 .battery = true,
-                 .battery_watts = true,
-                 .net_sync = true,
-                 .swap_disk = true,
-                 .io_stat = true,
-                 .uptime = true,
-                 .update_ms = 2000};
+    bopts_t o = BOPTS_INIT;
     return o;
 }
 
@@ -273,7 +284,7 @@ void btheme_load(const char *override) {
     if (strchr(name, '/')) {
         text = read_small_file(name, 64 * 1024, &n);
         if (!text) return;
-        snprintf(btheme_source, sizeof btheme_source, "%s", name);
+        set_source(name);
     } else {
         const char *dirs[] = {dir, "/usr/share/btop", "/usr/local/share/btop", "/opt/homebrew/share/btop"};
         for (size_t i = 0; i < 4 && !text; i++) {
@@ -281,7 +292,7 @@ void btheme_load(const char *override) {
             char p[1100];
             snprintf(p, sizeof p, "%s/themes/%s.theme", dirs[i], name);
             text = read_small_file(p, 64 * 1024, &n);
-            if (text) snprintf(btheme_source, sizeof btheme_source, "%s", p);
+            if (text) set_source(p);
         }
         if (!text) return;
     }

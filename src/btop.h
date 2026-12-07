@@ -8,6 +8,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#include "graph.h"
+
 typedef struct {
     size_t x, y, w, h;
 } rect_t;
@@ -26,5 +28,8 @@ bplan_t btop_plan(size_t w, size_t h, bool has_gpu, bool has_power);
 const char *rate_str(char *buf, size_t cap, double bps);
 double nice_rate(double max);
 const char *uptime_str(char *buf, size_t cap, long long secs);
+const char *mbps(char *buf, size_t cap, double bps);
+/* braille stacked area chart of srcs (bottom first) inside r */
+void btop_stacked_graph(screen_t *s, rect_t r, const src_t *srcs, size_t ns, const ink_t *inks, double top);
 
 #endif

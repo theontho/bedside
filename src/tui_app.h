@@ -211,10 +211,15 @@ void app_draw(app_t *app);
 size_t app_switch_state(app_t *app, int64_t *since);
 void app_on_live(app_t *app, const uint8_t *p, size_t n);
 void app_init(app_t *app, config_t *cfg);
+void app_add_host(app_t *app, const char *name, const char *addr);
 void app_free(app_t *app);
 
 /* tui_classic.c */
 void classic_draw(app_t *app);
+/* panel heights for graph height gh into out; returns the panel count */
+typedef size_t (*layout_measure_fn)(void *ctx, size_t gh, size_t *out);
+size_t layout_plan(layout_t *l, layout_key_t key, size_t rows, size_t ncol, layout_measure_fn measure, void *ctx,
+                   size_t *heights);
 
 /* btop.c */
 bool btop_fits(size_t w, size_t h);

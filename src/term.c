@@ -123,7 +123,8 @@ void scr_resize(screen_t *s, size_t w, size_t h) {
     free(s->back);
     free(s->front);
     free(s->out);
-    size_t n = w * h ? w * h : 1;
+    size_t n = w * h;
+    if (n == 0) n = 1;
     s->back = xcalloc(n, sizeof(cell_t));
     s->front = xcalloc(n, sizeof(cell_t));
     /* worst case per cell: cursor move (12) + SGR + 4 bytes UTF-8 */
