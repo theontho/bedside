@@ -37,10 +37,14 @@ struct Args {
     func flag(_ name: String) -> Bool { list.contains(name) }
 }
 
-let withValueOpts: Set<String> = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--listen", "--metrics",
+/// Static, so it is set up on first use: top-level globals of main.swift
+/// are only initialised when main runs, never in the tests.
+enum Opts {
+static let withValue: Set<String> = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--listen", "--metrics",
                                   "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--scroll", "--until", "--zoom", "-n",
                                   "--out", "--seed", "--from"]
-let flagOpts: Set<String> = ["--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse"]
+static let flag: Set<String> = ["--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse"]
+}
 
 /// The positional words of `list` (command, then its arguments), skipping
 /// options and their values; `.failure(i)` for an unknown option at index i.
@@ -57,9 +61,9 @@ func splitArgs(_ list: [String]) -> Result<[String], UnknownOption> {
             continue
         }
         let name = x.firstIndex(of: "=").map { String(x[..<$0]) } ?? x
-        if withValueOpts.contains(name) {
+        if Opts.withValue.contains(name) {
             if name == x { i += 1 } // skip its value
-        } else if !flagOpts.contains(x) {
+        } else if !Opts.flag.contains(x) {
             return .failure(UnknownOption(index: i))
         }
         i += 1

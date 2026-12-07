@@ -252,13 +252,20 @@ final class P {
 extension TState {
     func draw(_ s: Screen) {
         s.clear()
+        hits.clear()
+        scrW = s.w
+        scrH = s.h
+        // only the btop host view has a page taller than the window
+        vmax = 0
+        vpage = 0
+        procsOnScreen = false
         let tiny = style == .btop && !showJobs ? (s.w < 16 || s.h < 2) : (s.w < 20 || s.h < 5)
         if tiny {
             s.text(0, 0, "vitals: too small", .dim_, s.w)
             return
         }
         if showFleet, let f = fleet {
-            f.draw(s, status)
+            f.draw(s, status, &hits)
             return
         }
         if showJobs {
@@ -270,6 +277,11 @@ extension TState {
             }
             let tracked: Bool? = info.get("host").map { _ in info.get("jobs") != nil }
             jobs.draw(s, hostName(), conn != nil, tracked, info.num("price_per_kwh"), cur)
+            // its footer, when drawn, starts with "j back"
+            if s.w >= 6 {
+                let row = s.back[((s.h - 1) * s.w)..<((s.h - 1) * s.w + 6)].map { $0.ch }
+                if row == Array("j back".unicodeScalars) { hits.add(0, s.h - 1, 6, 1, .key(UInt8(ascii: "j"))) }
+            }
             return
         }
         if style == .btop && btopFits(s.w, s.h) {
@@ -352,18 +364,38 @@ extension TState {
 
     func footer(_ s: Screen, _ y: Int, _ w: Int) {
         if y >= s.h || y < 0 { return }
+        // a page taller than the window: rows above and below, kept in view
+        let up = vscroll > 0 ? "▲ \(vscroll) rows" : ""
+        let down = vscroll < vmax ? "▼ \(vmax - vscroll) rows" : ""
         if !status.isEmpty {
-            s.text(0, y, status, .fg(.yellow), w)
+            let segs = [Hint(t: status, st: .fg(.yellow)), Hint(t: up, act: .nav(.pageUp)), Hint(t: down, act: .nav(.pageDown))]
+            hintLine(s, y, w, segs, 1, &hits)
             return
         }
-        let off = offset > 0 ? " -\(offset >= 0 ? offset / 3600 : (offset - 3599) / 3600)h" : ""
-        let hint = hosts.count > 1 ? " · tab host" : ""
+        let m = offset > 0 ? "\(mode.name) -\(offset / 3600)h" : mode.name
         let btop = style == .btop
-        let sty = btop ? "b classic" : "b btop"
-        let sync = !btop ? "" : netSync ? " · s unsync" : " · s sync"
-        let pv = gPrivacy == 0 ? " · p privacy" : gPrivacy == 1 ? " · p privacy:names" : " · p privacy:all"
-        let txt = "q quits · \(mode.name)\(off) · +/- zoom · ←→ scroll · \(sty)\(sync) · j jobs\(hint)\(pv) · \(intervalS)s"
-        s.text(0, y, txt, .dim_, w)
+        let o = !(btop && panelsAvail()) ? "" : pv.wantProcs || pv.wantSensors ? "o hide procs" : "o procs"
+        let segs = [
+            Hint(t: "q quits"),
+            Hint(t: m),
+            Hint(t: "+", act: .key(UInt8(ascii: "+"))),
+            Hint(t: "/", join: true),
+            Hint(t: "-", act: .key(UInt8(ascii: "-")), join: true),
+            Hint(t: " zoom", join: true),
+            Hint(t: "←", act: .key(UInt8(ascii: "h"))),
+            Hint(t: "→", act: .key(UInt8(ascii: "l")), join: true),
+            Hint(t: " scroll", join: true),
+            Hint(t: btop ? "b classic" : "b btop", act: .key(UInt8(ascii: "b"))),
+            Hint(t: !btop ? "" : netSync ? "s unsync" : "s sync", act: .key(UInt8(ascii: "s"))),
+            Hint(t: o, act: .key(UInt8(ascii: "o"))),
+            Hint(t: hosts.count > 1 ? "tab host" : "", act: .key(UInt8(ascii: "\t"))),
+            Hint(t: "j jobs", act: .key(UInt8(ascii: "j"))),
+            Hint(t: gPrivacy == 0 ? "p privacy" : gPrivacy == 1 ? "p privacy:names" : "p privacy:all", act: .key(UInt8(ascii: "p"))),
+            Hint(t: "\(intervalS)s"),
+            Hint(t: up, act: .nav(.pageUp)),
+            Hint(t: down, act: .nav(.pageDown)),
+        ]
+        hintLine(s, y, w, segs, segs.count - 2, &hits)
     }
 
     /// Lay out the k-th panel (cpu, each gpu, power, network, disk); nil past the end.
