@@ -382,6 +382,90 @@ here.
 - The zig-fixes behaviour changes listed under "For the other ports to
   follow".
 
+## vitals-nim caught up to main (branch nim-catchup, 7 December 2026)
+
+vitals-nim was brought up to main 75c4048. The new parts are:
+
+- the process and sensors boxes;
+- mouse, touch and scrolling;
+- the scrolling fleet;
+- `import-host-telemetry`;
+- the fs label rules;
+- daemon back-pressure;
+- the TUI fix-ups.
+
+Details are in `nim/docs/COMPARISON.md`. The harness ran as `parity/run.sh --quick vitals-zig nim/build/vitals-nim`, with the installed vitals-zig built from main as the reference.
+
+mac:
+
+```
+check                       | vitals-zig       | vitals-nim      
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | identical       
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-nim | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+lin-big-omarchy (gpu-box):
+
+```
+check                       | vitals-zig       | vitals-nim      
+----------------------------+------------------+-----------------
+cli                         | identical        | differs 1/26    
+flags                       | identical        | identical       
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-nim | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+The `cli` difference on gpu-box is `summary-abs-json`. Its `end` is one
+second later, because the two runs straddled a second boundary. Rerunning
+`--only cli` gave `identical`.
+
+An extra `--dump` sweep ran against fake daemons that also answer `p`/`n`.
+It covered 910 cases: views × hosts × privacy × 14 sizes, `--keys` (sort
+keys, `o`, arrows, PgDn, End, wheel, a click, F1/F2), `--scroll`, and a
+15-host fleet. The Zig main build and vitals-nim were identical in 910 of
+910 cases, on the Mac and on gpu-box.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

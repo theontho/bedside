@@ -2,7 +2,9 @@
 
 vitals-nim is a port of vitals (Zig) to Nim 2.4.2. It was written against
 783f5bc, then brought up to Zig main 8ac1005, which includes the hardening
-merge 8b786d5. It uses only the Nim standard library, libc, and the
+merge 8b786d5. The parity target is now Zig main (75c4048): the process
+and sensors panels, mouse and touch input, the scrolling fleet and host
+views, and `import-host-telemetry` (see "Catch-up to main" below). It uses only the Nim standard library, libc, and the
 OS frameworks and libraries that Zig also uses (IOKit, CoreFoundation,
 IOReport, libnvidia-ml through `dlopen`). It reads and writes the same chunks
 (FORMAT.md), speaks the same protocol (PROTOCOL.md), and takes the same CLI
@@ -187,6 +189,77 @@ runs, and every one matched when rerun. The Mac's load average was about
   --dump size` and exits 2. Zig main ends with the unhandled `error:
   BadSize` and exit 1.
 
+## Catch-up to main (75c4048)
+
+A second session brought the port up to Zig main 75c4048:
+
+- the fs label rules;
+- `import-host-telemetry`, with a standard-library xz/LZMA2 decoder (`src/xz.nim`);
+- the process and sensor collectors, and the daemon's back-pressure and idle limits;
+- the process and sensors boxes in every btop layout;
+- mouse, touch and scrolling;
+- the Zig fix-ups (whole CSI/SS3 parsing, the reconnect status, the retention clamp, address fallback, lookups off the UI thread).
+
+| check | result |
+|---|---|
+| `--dump` against the Zig main build, fake daemons that also answer `p`/`n`: btop, classic and jobs views × 3 hosts × 3 privacy levels × 14 sizes; 11 `--keys` sequences (`o`, sort keys, arrows, PgDn, End, wheel, a click, F1/F2) and 3 `--scroll` values per size for two hosts; the fleet view with 15 hosts (privacy, `--scroll`, keys) | 910 of 910 identical on the Mac and on gpu-box |
+| interactive pty check | 13 of 13 on both hosts, for Nim and Zig alike. Mouse reporting is on only when wanted (`--no-mouse`, `mouse = false`). Mouse reporting is turned off before the main screen on `q`, SIGTERM, SIGHUP, SIGINT and SIGQUIT. ^Z hands the terminal back. SIGSEGV restores the terminal and dies of the signal. |
+| ^Z under a job-control shell (`bash -i` in a pty) | stopped with the terminal restored; `fg` takes it again with mouse reporting on; `q` restores (both hosts, Nim and Zig) |
+| unit tests | all pass on the Mac and on gpu-box. Zig's new TUI, mouse, fleet and panel tests are ported. |
+| `import-host-telemetry` | byte-identical to Zig on generated archives. Over 30 mutated-archive seeds, the only differences are CRC errors (see below). |
+
+**Daemon cost.** Each figure is CPU over 120 s and RSS at the end of
+the window. Nim and Zig ran side by side. On Linux the figures come from
+`/proc/PID/stat` and `VmRSS`; on the Mac from `ps` TIME and RSS (`ps` TIME
+has 10 ms resolution). "Before" is the vitals-nim installed from
+port-fixes; "after" is this branch. Each daemon was measured once, on hosts
+shared with other agents' builds.
+
+| host | Nim before | Nim after | Zig (main) |
+|---|---|---|---|
+| Mac, idle | 0.18%, 9.1 MB | 0.21%, 13.6 MB | 0.21% (1.17% in the first window), 10.8 MB (20.9 MB) |
+| Mac, a btop TUI on each daemon at 200x55 (process and sensors boxes shown) | | 0.78%, 14.3 MB | 0.78%, 12.1 MB |
+| gpu-box, idle | 0.16%, 17.6 MB | 0.17%, 16.2 MB | 0.19% (0.20%), 19.2 MB (16.9 MB) |
+| nas (lin-omarchy), idle | 0.09%, 10.9 MB | 0.09%, 9.2 MB | 0.11% (0.10%), 6.7 MB (8.6 MB) |
+
+On the Mac, the new daemon's RSS includes the process scanner's tables.
+Those were allocated by the TUI checks that asked it for processes before
+the idle window.
+
+The stripped binary is now 938 KB on macOS arm64. On Linux it is 1.5 MB
+when built natively with gcc on gpu-box; the 956 KB figure above was
+cross-compiled with `zig cc`.
+
+**Deliberate differences.** Zig's `std.compress.xz` does not check block
+CRC32/CRC64 values. A corrupted archive whose LZMA data still decodes is
+imported by Zig and rejected by Nim. Both reject a bad index or footer.
+
+**Friction met while porting**
+
+- **Name clashes.** Zig nests names in their files. In Nim, the btop
+  layout options (`Opts`) clashed with `graph.Opts` in the same module and
+  became `BoxOpts`. The key type `Key` clashed with `posix.Key` and became
+  `TermKey`.
+- **Signal plumbing.** `raise` is a keyword, and `posix.sigprocmask`
+  wants `var Sigset` arguments where Zig passes null. Both were declared
+  with `importc` (`cRaise`, `cSigprocmask`). Nim installs its own SIGSEGV
+  handler, which `installSignals` replaces so the terminal is restored
+  first.
+- **Panics.** Zig needs a panic handler to restore the terminal. In Nim a
+  failed check raises a Defect, and Defects unwind through `defer`, so
+  `run`'s `defer: app.t.leave()` covers that path.
+- **Detached lookup threads.** `std/typedthreads` needs the `Thread`
+  object to outlive the thread and has no detach. The fleet's name
+  lookups use `pthread_create`/`pthread_detach` directly. Their state lives
+  in `calloc` memory with `std/atomics`, and the thread runs no code that
+  allocates on the Nim heap. Whichever side finishes last frees it, as in
+  Zig.
+- **Off-screen page.** Zig swaps two `Screen` values. Nim's `Screen` is a
+  `ref`, so `swap(app.scr, app.vscr)` exchanges the pointers. The views
+  re-read `app.scr` on every call, so nothing kept a stale reference.
+- **Tests and private fields.** `import x {.all.}` still does not expose
+  private object fields, so the fleet's address fields are exported.
+
 ## Size and cost
 
 | | Zig (783f5bc) | Nim |
@@ -234,6 +307,7 @@ TUI. The coordinator wrote the storage, protocol, daemon and CLI.
 | macOS collector | 33 | 9 min |
 | Linux collectors, fs and jobs, plus the Zig-main follow-up | 120 | 42 min |
 | TUI, plus the Zig-main follow-up and dump sweeps on three hosts | 172 | 54 min |
+| catch-up to main 75c4048 (one agent, no sub-agents): fs, import-host-telemetry and xz, process and sensor collectors, daemon limits, panels, mouse and scrolling, fleet, tests, sweeps, install | about 435 | 110 min, much of it queued behind other agents' leases |
 
 That is about 570 tool calls and just over an hour of wall time, with the
 agents running in parallel. The timings come from the session transcripts.
@@ -245,7 +319,5 @@ build, and the single `Reader` meant fuzzing found no decoder crashes.
 
 ## Not ported
 
-- `import-host-telemetry`. The command exists and prints that it is not
-  implemented (exit 2).
 - `--listen` is accepted as a service flag but is not in the usage text,
   because the usage text matches Zig byte for byte.
