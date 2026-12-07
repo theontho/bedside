@@ -1,0 +1,101 @@
+# vitals-nim
+
+A port of [vitals](https://github.com/theontho/vitals) (Zig) to Nim 2. It is a
+small system-stats daemon with a columnar time-series store and a terminal UI.
+It uses the same on-disk format (`docs/FORMAT.md` in the repo root), the same
+wire protocol (`docs/PROTOCOL.md`), the same CLI and the same
+`~/.config/vitals/config.toml`, so the Zig, Rust, Odin, C and Nim daemons and
+TUIs read each other's data and talk to each other.
+
+The only dependencies are the Nim standard library, libc and the OS frameworks:
+
+- macOS: IOKit and CoreFoundation, linked; IOReport, IOHIDEventSystem and
+  SystemConfiguration, loaded with `dlopen`/`dlsym`.
+- Linux: NVML, loaded with `dlopen`, and the existing `vitals-rapl` setcap
+  helper for RAPL (or direct powercap reads when they are readable).
+
+No nimble packages are used.
+
+## Build
+
+Nim 2.x (tested with 2.4.2; `brew install nim` on macOS, the official
+tarball under `~/.local/opt` on Linux) and a C compiler.
+
+```sh
+./build.sh            # build/vitals-nim: -d:release --mm:orc, stripped
+./build.sh debug      # build/vitals-nim-debug: debug build with native debugger info
+./build.sh test       # unit tests (checks on)
+./build.sh danger     # build/vitals-nim-danger: -d:danger, runtime checks OFF (benchmarks only)
+MM=arc ./build.sh     # use ARC instead of ORC
+```
+
+The shipped build is `-d:release`, which keeps Nim's runtime checks on:
+bounds checks, integer overflow checks, range checks on conversions, nil
+checks and assertions. A failed check is a Defect and stops the program with
+a message instead of continuing with corrupt state. Untrusted input (chunk
+files, the WAL, network frames, /proc, NVML, IOReport) is validated before any
+arithmetic or conversion, so these checks should never fire; intentional
+two's-complement arithmetic uses explicit wrapping helpers (`wrapAdd`, ...).
+
+Cross-compiling the Linux binary from a Mac works with `zig cc` as the C
+compiler (see `docs/COMPARISON.md`); the binaries on the Linux hosts were
+built natively with the user-level Nim install.
+
+## Usage
+
+The commands are the same as vitals:
+
+```
+vitals-nim [--host NAME|ADDR] [--style btop|classic] [--fleet] [--privacy 1|2]   TUI
+vitals-nim daemon [--data DIR] [--socket PATH] [--listen ADDR[,ADDR]]
+vitals-nim status | fsck
+vitals-nim summary --since 7d [--json]
+vitals-nim jobs [--since 7d] [--by label|as|repo] [--json]
+vitals-nim export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
+```
+
+`--listen` is an extension (as in vitals-c). It replaces `[api] listen` from
+the config, so a second daemon can serve its own port without changing the
+shared config. `--listen none` turns TCP off. It is not in the usage text, so
+that the usage text stays byte-identical to Zig's.
+
+Development commands (not in the usage text):
+
+- `chunk-stats FILE`
+- `recode IN OUT`: decode and re-encode a chunk, report whether the bytes are identical.
+- `rebuild-rollups SRC DST`: rebuild the 1m and 15m tiers from raw chunks.
+- `fuzz-chunks --from DATA [--out DIR] [-n N] [--seed S]`: mutate real chunks (CRC fixed up) and decode them.
+- `fuzz-wal [-n N] [--seed S]`: replay CRC-valid mutated WALs.
+- `bench-sample [-n N] [--sleep-ms MS]`, `bench-jobs [-n N]`
+- `--dump WxH`, `--dump-ansi WxH` with `--zoom N`, `--jobs`, `--style`, `--fleet`, `--privacy`.
+
+`import-host-telemetry` is not ported: it needs an xz decoder, which the Nim
+standard library does not have. Use the Zig binary for imports.
+
+## Installed instances
+
+Each instance is named after its implementation, so it runs beside the Zig daemon:
+
+| host | service | data | socket | TCP |
+|---|---|---|---|---|
+| mac | LaunchAgent `com.theontho.vitals-nim` (log `~/Library/Logs/vitals-nim.log`) | `~/.local/state/vitals-nim` | `~/.local/state/vitals-nim/sock` | tailnet IP `:7784` |
+| gpu-box, nas | systemd user unit `vitals-nim.service` | `~/.local/state/vitals-nim` | `$XDG_RUNTIME_DIR/vitals-nim.sock` | tailnet IP `:7784` |
+
+The binary is `~/.local/bin/vitals-nim`. Example:
+`vitals-nim --host 100.86.204.19:7784`, or `vitals-zig --host 100.86.204.19:7784`.
+
+## Layout
+
+`src/` mirrors the Zig modules: `codec`, `store`, `db` (WAL), `series`,
+`config`, `proto`, `daemon`, `status`, `report`, `energy`, `plug`, `collect`
+(`collect_macos` + `darwin`, `collect_linux` + `parse`, `nvml`, `rapl`), `fs`,
+`jobs`, and the TUI (`term`, `graph`, `btheme`, `btop`, `tui`, `tui_classic`,
+`fleet`, `jobsview`). `dev.nim` holds the development commands. Tests are in
+`tests/`.
+
+See `docs/COMPARISON.md` for how the Nim version compares with the Zig, Rust,
+Odin and C versions.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

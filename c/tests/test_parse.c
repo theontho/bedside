@@ -231,15 +231,19 @@ TEST(agent_kind_and_cpu_name) {
 }
 
 TEST(fs_labels) {
-    char b[65];
-    fs_label_for("/", b, sizeof b);
+    char b[81];
+    fs_label_for("/", 1, b, sizeof b);
     CHECK_STR(b, "root");
-    fs_label_for("/mnt/models", b, sizeof b);
+    fs_label_for("/mnt/models", 1, b, sizeof b);
     CHECK_STR(b, "models");
-    fs_label_for("/Volumes/My Disk", b, sizeof b);
+    fs_label_for("/Volumes/My Disk", 1, b, sizeof b);
     CHECK_STR(b, "My_Disk");
-    fs_label_for("/mnt/", b, sizeof b);
-    CHECK_STR(b, "fs");
+    fs_label_for("/mnt/", 1, b, sizeof b);
+    CHECK_STR(b, "mnt");
+    fs_label_for("/mnt/a/data", 2, b, sizeof b);
+    CHECK_STR(b, "a-data");
+    fs_label_for("/mnt/a/data", 5, b, sizeof b);
+    CHECK_STR(b, "mnt-a-data");
     char u[64];
     unescape_mount(S("/mnt/a\\040b"), u, sizeof u);
     CHECK_STR(u, "/mnt/a b");
@@ -426,8 +430,30 @@ TEST(parse_fuzz) {
         agent_kind(z);
         clean_cpu_name(z, o, sizeof o);
         CHECK(strlen(o) < sizeof o);
-        fs_label_for(z, o, sizeof o);
+        fs_label_for(z, 3, o, sizeof o);
         unescape_mount(buf, n, o, sizeof o);
         CHECK(strlen(o) < sizeof o);
     }
+}
+
+TEST(fs_same_last_component_gets_distinct_labels) {
+    const char *m[] = {"/mnt/a/data", "/mnt/b/data", "/srv/models", "/x/data", "/y/data"};
+    char out[5][81];
+    fs_pick_labels(m, 5, out);
+    CHECK_STR(out[0], "a-data");
+    CHECK_STR(out[1], "b-data");
+    CHECK_STR(out[2], "models");
+    CHECK_STR(out[3], "x-data");
+    CHECK_STR(out[4], "y-data");
+    /* the same path twice: whole paths still clash, so "-2" */
+    const char *d[] = {"/mnt/data", "/mnt/data"};
+    fs_pick_labels(d, 2, out);
+    CHECK_STR(out[0], "mnt-data");
+    CHECK_STR(out[1], "mnt-data-2");
+}
+
+TEST(clean_cpu_name_cuts_on_utf8_boundary) {
+    char buf[8]; /* 7 bytes, as Zig's [7]u8 */
+    clean_cpu_name("AMD Ryzen \xc3\xa9\xc3\xa9", buf, sizeof buf);
+    CHECK_STR(buf, "Ryzen ");
 }

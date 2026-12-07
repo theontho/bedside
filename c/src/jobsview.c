@@ -154,7 +154,7 @@ static const char *cost_str(jobsview_t *v, double wh) {
 void jobs_draw(jobsview_t *v, screen_t *s, const char *host, bool connected, int tracked) {
     size_t y = 0;
     scr_text(s, 0, y, host, st_bold(), s->w);
-    size_t hl = strlen(host);
+    size_t hl = ulen(host); /* columns, not bytes */
     size_t tx = hl + scr_text(s, hl, y, " · jobs", st_dim(), s->w > hl ? s->w - hl : 0);
     if (v->cached_at != 0 && v->have) {
         char ab[48];
@@ -250,11 +250,8 @@ void jobs_draw(jobsview_t *v, screen_t *s, const char *host, bool connected, int
         char lb[256];
         scr_text(s, 0, y, row_name(r), st_plain(), name_w);
         char db[32], pb[16], dw[16];
-        /* Zig: @intFromFloat(r.end) panics on a huge remote value */
-        time_t tt = (time_t)clamp_i64(f2i(trunc(r->end)), -(INT64_C(1) << 40), INT64_C(1) << 40);
         struct tm tm;
-        memset(&tm, 0, sizeof tm);
-        localtime_r(&tt, &tm);
+        local_tm(f2i(trunc(r->end)), &tm);
         snprintf(dw, sizeof dw, "%7s", dur(db, sizeof db, r->wall));
         const char *line =
             fmtb(lb, sizeof lb, "%02d:%02d %s cores %s/%s p95 %s  pk %s  %sWh%s", tm.tm_hour, tm.tm_min, dw,

@@ -66,6 +66,10 @@ uint8_t to256(uint8_t r, uint8_t g, uint8_t b);
 /* Code points in s (its byte length when it is not valid UTF-8). */
 size_t ulen(const char *s);
 size_t ulenn(const char *s, size_t n);
+/* Bytes in the first n code points of s[0..len] (tui.ucut: labels cut to a
+ * column width never split a UTF-8 sequence; a lead byte without its
+ * sequence counts as one). */
+size_t ucut(const char *s, size_t len, size_t n);
 /* Decode one code point at s[*i] (n bytes); invalid input yields U+FFFD. */
 uint32_t utf8_next(const char *s, size_t n, size_t *i);
 size_t utf8_put(char *out, uint32_t cp);

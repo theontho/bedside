@@ -167,7 +167,13 @@ int source_query(source_t *s, const str_t *names, size_t n, int64_t start, int64
         int rc = conn_send(&s->conn, b.p, b.len);
         buf_free(&b);
         if (rc || conn_await(&s->conn, 'R', 60000, own)) return -1;
-        return decode_result(own->p, own->len, f);
+        if (decode_result(own->p, own->len, f)) return -1;
+        /* callers index series by position: a daemon must answer every name */
+        if (f->ns != n) {
+            rframe_free(f);
+            return -1;
+        }
+        return 0;
     }
     tier_t tier = pick_tier(&s->cfg->tiers, start, step, now_s());
     result_t res;
@@ -192,9 +198,10 @@ bool frame_look(void *ctx, const char *name, double *out) {
 
 uint32_t pick_step(uint32_t interval, int64_t span, size_t cap) {
     if (interval == 0) interval = 1;
-    int64_t per = div_floor(span + (int64_t)cap - 1, (int64_t)cap);
+    int64_t per = div_floor(sat_add(span, (int64_t)cap) - 1, (int64_t)cap);
+    /* at most a year per bucket (a span of thousands of years is not data) */
     int64_t st = per > interval ? per : interval;
-    if (st > UINT32_MAX) st = UINT32_MAX;
+    if (st > 365 * 86400) st = 365 * 86400;
     uint32_t step = (uint32_t)st;
     if (step > 60) step = (uint32_t)(((uint64_t)step + 59) / 60 * 60);
     else step = (step + interval - 1) / interval * interval;
@@ -511,7 +518,8 @@ typedef struct {
 } job_row_t;
 
 static void dur(char *buf, size_t cap, double s_in) {
-    uint64_t s = s_in > 0 ? (s_in >= 1.8e19 ? UINT64_MAX : (uint64_t)s_in) : 0;
+    /* sys.satI64(@max(s_in, 0)): NaN, inf or 1e300 saturate at 2^63 - 1 */
+    uint64_t s = s_in > 0 ? (uint64_t)f2i(trunc(s_in)) : 0;
     if (s < 3600) snprintf(buf, cap, "%llum%02llus", (unsigned long long)(s / 60), (unsigned long long)(s % 60));
     else if (s < 86400 * 2) snprintf(buf, cap, "%lluh%02llum", (unsigned long long)(s / 3600), (unsigned long long)(s % 3600 / 60));
     else snprintf(buf, cap, "%llud%02lluh", (unsigned long long)(s / 86400), (unsigned long long)(s % 86400 / 3600));
@@ -652,7 +660,7 @@ int cmd_jobs(config_t *cfg, const char *host, const char *since_arg, const char 
             job_row_t *r = &rows[i];
             char key[31], wb[32], cb[160], mb[96], m1[48], m2[48], vb[48], eb[96], kb[96];
             const char *k = *r->key ? r->key : "(none)";
-            snprintf(key, sizeof key, "%s", k);
+            snprintf(key, sizeof key, "%.*s", (int)utf8_prefix(k, strlen(k), 30), k);
             dur(wb, sizeof wb, r->wall);
             snprintf(cb, sizeof cb, "%s/%s", zfmt(n1, 64, r->used_core_s / 3600, 1), zfmt(n2, 64, r->res_core_s / 3600, 1));
             bytes_h(m1, sizeof m1, r->mem_peak);
@@ -691,6 +699,9 @@ int cmd_export(config_t *cfg, const char *host, const char *since_arg, const cha
     if (parse_since(since_arg, "1d", &start_raw)) goto done;
     if (until_arg && !parse_time(until_arg, now_s(), &end)) goto done;
     if (end <= start_raw) goto done;
+    /* the store cannot hold times outside ±2^62 s: refusing them keeps the
+     * bucket arithmetic below from overflowing */
+    if (!SANE_TIME(start_raw) || !SANE_TIME(end)) goto done;
     int64_t span = end - start_raw;
     uint32_t step;
     if (step_arg) {
@@ -777,9 +788,8 @@ int cmd_export(config_t *cfg, const char *host, const char *since_arg, const cha
         for (size_t c = 0; c < nn; c++) any = any || !isnan(cols[c][i]);
         if (!any) continue;
         int64_t ts = start + (int64_t)i * step;
-        time_t tt = (time_t)ts;
         struct tm tm;
-        localtime_r(&tt, &tm);
+        local_tm(ts, &tm);
         out_printf("%04d-%02d-%02dT%02d:%02d:%02d,%lld", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
                    tm.tm_sec, (long long)ts);
         for (size_t c = 0; c < nn; c++) {

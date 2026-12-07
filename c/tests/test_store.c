@@ -9,6 +9,7 @@
 #include "proto.h"
 #include "store.h"
 #include "test.h"
+#include "daemon.h"
 
 TEST(chunk_round_trip_and_crc) {
     scratch_t s = {0};
@@ -399,4 +400,58 @@ TEST(json_parse_and_escape) {
     json_escape(&b, "a\"b\\\x01", 5);
     CHECK(b.len == 14 && !memcmp(b.p, "\"a\\\"b\\\\\\u0001\"", 14));
     buf_free(&b);
+}
+
+TEST(check_query_rejects_extreme_or_oversized_ranges) {
+    str_t names[80];
+    names[0] = str_c("cpu");
+    names[1] = str_c("mem.used");
+    CHECK(check_query(1800000000, 1800003600, 1, names, 2) == NULL);
+    CHECK_STR(check_query(INT64_MIN, INT64_MAX, 1, names, 2), "BadRange");
+    CHECK_STR(check_query(INT64_MIN, 0, UINT32_MAX, names, 2), "BadRange");
+    CHECK_STR(check_query(0, INT64_MAX, UINT32_MAX, names, 2), "BadRange");
+    CHECK_STR(check_query(5, 5, 1, names, 2), "BadRange");
+    CHECK_STR(check_query(0, 200001, 1, names, 2), "BadRange");
+    CHECK(check_query(0, 200000, 1, names, 1) == NULL);
+    for (size_t i = 0; i < 80; i++) names[i] = str_c("x");
+    CHECK_STR(check_query(0, 200000, 1, names, 80), "TooLarge");
+    CHECK(check_query(0, 3600, 1, names, 80) == NULL);
+}
+
+TEST(hardening_helpers_match_zig) {
+    CHECK_EQ(parse_duration("999999999999999999y"), -1);
+    CHECK_EQ(parse_duration("9223372036854775807"), INT64_MAX);
+    CHECK_EQ(parse_duration("9223372036854775808"), -1);
+    CHECK_EQ(utf8_prefix("ab", 2, 5), 2);
+    CHECK_EQ(utf8_prefix("a\xc3\xa9", 3, 2), 1);
+    CHECK_EQ(utf8_prefix("a\xc3\xa9" "b", 4, 3), 3);
+    CHECK_EQ(utf8_prefix("\xe2\x82\xac", 3, 2), 0);
+    char m[8];
+    month_name(INT64_MIN, m);
+    CHECK_STR(m, "1970-01");
+    month_name(INT64_MAX, m);
+    CHECK_STR(m, "9999-12");
+    char b[64];
+    fmt_local(b, sizeof b, INT64_MIN);
+    CHECK(strlen(b) == 16);
+    fmt_local(b, sizeof b, INT64_MAX);
+    CHECK(!strncmp(b, "9999-12-", 8));
+}
+
+TEST(config_numbers_out_of_range_saturate) {
+    config_t c;
+    config_defaults(&c);
+    CHECK_EQ(config_apply(&c, "interval = 1e30\nfsync_seconds = nan\n[retention]\nraw = 999999999y\n1m = -106751991167300\n"
+                             "[plug]\nchannel = -3\ninterval = inf\n"),
+             0);
+    CHECK_EQ(c.interval, 3600);
+    CHECK_EQ(c.fsync_seconds, 1);
+    CHECK_EQ(c.plug.channel, 0);
+    CHECK_EQ(c.plug.interval, UINT32_MAX);
+    CHECK_EQ(c.tiers.m1.retention, 0);
+    CHECK(config_apply(&c, "[retention]\nraw = 999999999999999999") != 0);
+    CHECK_EQ(config_apply(&c, "interval = 2.5\nfsync_seconds = 1e10\n"), 0);
+    CHECK_EQ(c.interval, 2);
+    CHECK_EQ(c.fsync_seconds, UINT32_MAX);
+    config_free(&c);
 }
