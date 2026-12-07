@@ -1,0 +1,2 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max
+mac,fleet,300,4.53,2.39,7.12,1007,1005,1010

@@ -1,0 +1,4 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max
+gpu-box,tui,600,4.39,1.95,8.03,1583,599,3103
+mac,tui,600,11.32,3.97,24.84,992,975,1003
+nas,tui,600,8.87,3.57,24.63,444,431,469
