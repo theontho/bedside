@@ -30,7 +30,8 @@ needs `dlopen` and therefore cgo.
 `parity/run.sh --quick vitals-zig vitals-go` on the Mac. Remaining
 differences, all deliberate:
 
-- `--help` and the unknown-option usage list `--listen` (as vitals-c does).
+- (fixed on branch fixes4) `--help` and the usage text are Zig's byte for byte;
+  `--listen` is still accepted but no longer listed, as in vitals-c.
 - `summary --json` differs only in `start`/`end` (the runs are a second apart).
 - `len-exactly-1MiB`: a query frame whose length is exactly 1 MiB, the
   documented maximum (`docs/PROTOCOL.md`), is answered by Go; Zig closes the
@@ -59,7 +60,7 @@ bytes, lease line at 256, duplicate fleet hosts, reconnect states).
 
 | check | result |
 |---|---|
-| `parity/run.sh vitals-zig vitals-go` (full, Mac) | identical / ok in every row except `flags` 3/29: the `--listen` usage line (deliberate, above) |
+| `parity/run.sh vitals-zig vitals-go` (full, Mac) | identical / ok in every row except `flags` 3/29: the `--listen` usage line (deliberate then; dropped on branch fixes4) |
 | `--dump` vs Zig, fake and real daemons, every style, privacy level, `--scroll`, `--keys` with key and mouse input (`compare-dump.py`) | 522/522 byte-identical; the extra long-socket-path dumps identical |
 | process box header lines at narrow sizes (20x40 to 40x50, 3 privacy levels) | 42/42 the same (15 sizes show no process box in either) |
 | `import-host-telemetry` vs Zig (`compare-import.py`, including 26 corrupt archives) | 40/40 identical output and data |

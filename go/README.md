@@ -54,6 +54,7 @@ vitals-go import-host-telemetry DIR [--data DIR]
 
 `--listen` (as in vitals-c) replaces `[api] listen` from the config, so a
 second daemon can serve its own port without changing the shared config.
+Like vitals-c, the usage text leaves it out, so `--help` is Zig's byte for byte.
 
 The TUI follows Zig main, including the parts added after the first port:
 
