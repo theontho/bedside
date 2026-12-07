@@ -339,6 +339,32 @@ pub fn clampUsize(v: f64, max: usize) usize {
     return @intFromFloat(v);
 }
 
+/// Times from disk or the network outside ±2^62 s cannot be real and would
+/// overflow slot arithmetic (start + i * interval); callers skip them.
+pub const sane_time: i64 = 1 << 62;
+pub fn saneTime(t: i64) bool {
+    return t > -sane_time and t < sane_time;
+}
+
+/// The longest prefix of `s` of at most `max` bytes that does not end in the
+/// middle of a UTF-8 sequence.
+pub fn utf8Prefix(s: []const u8, max: usize) []const u8 {
+    if (s.len <= max) return s;
+    var n = max;
+    // back off continuation bytes (10xxxxxx), then the lead byte if its
+    // sequence does not fit
+    while (n > 0 and s[n] & 0xC0 == 0x80) n -= 1;
+    return s[0..n];
+}
+
+test "utf8Prefix" {
+    try std.testing.expectEqualStrings("ab", utf8Prefix("ab", 5));
+    try std.testing.expectEqualStrings("a", utf8Prefix("a\u{00e9}", 2)); // é is 2 bytes
+    try std.testing.expectEqualStrings("a\u{00e9}", utf8Prefix("a\u{00e9}b", 3));
+    try std.testing.expectEqualStrings("", utf8Prefix("\u{20ac}", 2));
+    try std.testing.expectEqualStrings("", utf8Prefix("abc", 0));
+}
+
 /// Buffered stdout writer for CLI output (no std.Io dependency).
 pub const Out = struct {
     fd: c.fd_t = 1,
