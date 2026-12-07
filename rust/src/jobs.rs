@@ -228,7 +228,7 @@ impl Files {
         if f.write_all(&frame).is_err() {
             return;
         }
-        let _ = f.sync_all();
+        let _ = sys::fsync(&f);
         j.block_used = false;
     }
 }
@@ -600,7 +600,7 @@ impl Tracker {
         let path = self.files.dir.join(format!("{}.jsonl", month_name(now)));
         let Ok(mut f) = sys::open_append(&path) else { return };
         if f.write_all(b.as_bytes()).is_ok() {
-            let _ = f.sync_all();
+            let _ = sys::fsync(&f);
         }
     }
 

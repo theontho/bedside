@@ -60,9 +60,23 @@ pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
     fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
+/// Make a file's data and metadata durable, like fsync. On macOS fsync()
+/// only hands the data to the drive, which may keep it in its write cache;
+/// F_FULLFSYNC also flushes that cache. It falls back to fsync() where the
+/// file system does not support it.
+pub fn fsync(f: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = f.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
+        return Ok(());
+    }
+    if unsafe { libc::fsync(fd) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
 pub fn fsync_dir(dir: impl AsRef<Path>) {
     if let Ok(f) = File::open(dir) {
-        let _ = f.sync_all();
+        let _ = fsync(&f);
     }
 }
 
@@ -73,7 +87,7 @@ pub fn write_atomic(dir: impl AsRef<Path>, name: &str, data: &[u8]) -> io::Resul
     let res = (|| {
         let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
         f.write_all(data)?;
-        f.sync_all()
+        fsync(&f)
     })();
     if let Err(e) = res {
         let _ = fs::remove_file(&tmp);
