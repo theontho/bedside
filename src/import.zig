@@ -349,8 +349,10 @@ fn importRaw(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.
                 for (first..r) |row| {
                     const v = sg.cols[ci][row];
                     if (v == MISSING) continue;
-                    const slot: usize = @intCast(@divFloor(times[row] - h, iv));
-                    if (slot >= slots) continue;
+                    // rows out of time order can fall before the hour: skipped
+                    const slot_i = @divFloor(times[row] - h, iv);
+                    if (slot_i < 0 or slot_i >= slots) continue;
+                    const slot: usize = @intCast(slot_i);
                     slot_vals.?[slot] = convert(v, mp.from_scale, mp.tgt);
                     any = true;
                 }
@@ -393,7 +395,11 @@ fn importBuckets(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *co
         // buckets wider than the 15m tier's chunk cannot be merged anywhere
         if (width > 7 * 86400) continue;
         const start = times[0];
-        const span: usize = @intCast(@divFloor(times[rows - 1] - start, width) + 1);
+        // rows out of time order: those before the first row are skipped,
+        // and a segment whose last row is before its first has no span
+        const span_i = @divFloor(times[rows - 1] - start, width) + 1;
+        if (span_i <= 0) continue;
+        const span: usize = @intCast(span_i);
         var n_col: ?[]i64 = null;
         for (sg.specs, 0..) |sp, i| if (std.mem.eql(u8, specName(sp), "n")) {
             n_col = sg.cols[i];
@@ -416,8 +422,9 @@ fn importBuckets(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *co
             for (0..rows) |r| {
                 const v = sg.cols[ci][r];
                 if (v == MISSING) continue;
-                const b: usize = @intCast(@divFloor(times[r] - start, width));
-                if (b >= span) continue;
+                const b_i = @divFloor(times[r] - start, width);
+                if (b_i < 0 or b_i >= span) continue;
+                const b: usize = @intCast(b_i);
                 const cnt = if (n_col) |nc| (if (nc[r] == MISSING) 1 else nc[r]) else 1;
                 n[b] = @max(cnt, 1);
                 avg[b] = convert(v, mp.from_scale, mp.tgt);
@@ -522,4 +529,32 @@ test "archives with impossible timestamps are corrupt" {
         \\9000000000000000000,5
         \\
     , false));
+}
+
+test "rows out of time order are skipped, not a panic" {
+    // regression: raw rows 3700,100,7300 and 1m rows 1000,100 panicked on
+    // a negative slot / span cast
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pbuf: [512]u8 = undefined;
+    const root = try store.tmpDir(&pbuf, "import");
+    defer store.rmTree(root);
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa), .data_dir = root };
+    defer cfg.deinit();
+    var scratch = codec.Scratch.init(gpa);
+    defer scratch.deinit();
+    var st = Stats{};
+    const base: i64 = 1_796_594_400; // an hour boundary
+    const raw_text = try std.fmt.allocPrint(a, "#cols t,cpu/10\n{d},5\n{d},6\n{d},7\n", .{ base + 3700, base + 100, base + 7300 });
+    const raw = try parseTable(a, raw_text, false);
+    try importRaw(gpa, a, &cfg, &scratch, &raw, base + 30 * 86400, &st);
+    try testing.expectEqual(@as(usize, 2), st.hours);
+    const m1_text = try std.fmt.allocPrint(a, "#cols t,cpu/10\n{d},5\n{d},6\n", .{ base + 1000, base + 100 });
+    const m1 = try parseTable(a, m1_text, false);
+    try importBuckets(gpa, a, &cfg, &scratch, &m1, &.{ cfg.tiers.m1, cfg.tiers.m15 }, base + 86400, &st);
+    const m1b_text = try std.fmt.allocPrint(a, "#cols t,cpu/10\n{d},5\n{d},6\n{d},7\n", .{ base + 120, base + 60, base + 240 });
+    const m1b = try parseTable(a, m1b_text, false);
+    try importBuckets(gpa, a, &cfg, &scratch, &m1b, &.{ cfg.tiers.m1, cfg.tiers.m15 }, base + 86400, &st);
 }

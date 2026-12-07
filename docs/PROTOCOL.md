@@ -19,8 +19,27 @@ payload[len - 1]
 `str16` = `u16 n` followed by `n` bytes of UTF-8. A client may pipeline
 requests; responses come in request order, interleaved with live frames if
 the client subscribed. Errors produce an `E` frame instead of the expected
-response. Clients that send malformed frames are disconnected; so are clients
-whose unread output exceeds 8 MiB. At most 64 clients are served.
+response. Clients that send malformed frames (len 0 or over 1 MiB) are
+disconnected.
+
+Limits:
+
+- **Response size.** No response is larger than 16 MiB. A query whose `R`
+  frame would be larger (16 bytes per bucket per series, plus names) gets
+  `E TooLarge`; one over 200 000 buckets, or with times outside ±2^62 s or
+  `end <= start`, gets `E BadRange`. The CLI applies the same rule to
+  `--since`/`--until` when it reads the data files itself.
+- **Back-pressure.** While more than 8 MiB of a client's output is unread,
+  the daemon stops reading that client's requests (pipelined requests wait
+  in the socket); it answers them once the client has read enough. So one
+  answer of up to 16 MiB always goes out whole, beyond the 8 MiB backlog.
+  A subscriber whose unread output passes 8 MiB (it stopped reading the
+  live stream) is disconnected.
+- **Clients.** At most 64 clients are served. A client that has not
+  subscribed and for 30 s has neither sent a request nor read any output is
+  disconnected. When all 64 slots are taken, a new connection displaces the
+  longest-idle client that has not subscribed; only if all 64 are
+  subscribed is the new connection closed at once.
 
 ## Requests
 

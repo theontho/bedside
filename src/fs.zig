@@ -108,10 +108,10 @@ pub const Fs = struct {
                 if (f.n == max_fs) continue;
                 // a label taken by an earlier filesystem (one that went away
                 // or was relabelled) gets a numeric suffix
-                var lb2: [80]u8 = undefined;
+                var lb2: [label_max]u8 = undefined;
                 var label = pk.label.get();
                 var k: usize = 2;
-                while (f.labelUsed(label)) : (k += 1) label = std.fmt.bufPrint(&lb2, "{s}-{d}", .{ pk.label.get(), k }) catch break;
+                while (f.labelUsed(label)) : (k += 1) label = suffixed(&lb2, pk.label.get(), k);
                 const e = &f.entries[f.n];
                 e.* = .{};
                 e.key.set(pk.key);
@@ -150,8 +150,22 @@ const Pick = struct {
     avail: u64,
     label: Lbl = .{},
 };
+/// Longest label (fs.<label>.used must stay a short series name).
+const label_max = 80;
+
+/// `base` with "-k" appended, `base` cut so the whole fits in a label: the
+/// suffix is never dropped, or two filesystems would write the same series.
+fn suffixed(buf: *[label_max]u8, base: []const u8, k: usize) []const u8 {
+    var sb: [24]u8 = undefined;
+    const suf = std.fmt.bufPrint(&sb, "-{d}", .{k}) catch unreachable;
+    const keep_n = @min(base.len, label_max - suf.len);
+    @memcpy(buf[0..keep_n], base[0..keep_n]);
+    @memcpy(buf[keep_n..][0..suf.len], suf);
+    return buf[0 .. keep_n + suf.len];
+}
+
 const Lbl = struct {
-    buf: [80]u8 = undefined,
+    buf: [label_max]u8 = undefined,
     len: usize = 0,
     fn get(l: *const Lbl) []const u8 {
         return l.buf[0..l.len];
@@ -195,7 +209,7 @@ fn pickAll(mnts: []const Mnt, out: []Pick) usize {
         }
         if (size < min_size or n == out.len) continue;
         out[n] = .{ .key = m.key, .mount = mount, .zfs = m.zfs_pool != null, .size = size, .avail = avail };
-        var lb: [80]u8 = undefined;
+        var lb: [label_max]u8 = undefined;
         out[n].label.set(if (m.zfs_pool) |pool| sanitize(&lb, pool) else labelFor(&lb, mount, 1));
         n += 1;
     }
@@ -219,18 +233,26 @@ fn uniqueLabels(ps: []Pick) void {
         }
         if (!clash) return;
         for (ps, 0..) |*p, i| if (hit[i]) {
-            var lb: [80]u8 = undefined;
+            var lb: [label_max]u8 = undefined;
             p.label.set(labelFor(&lb, p.mount, depth));
         };
     }
+    // still equal (the same path): the first keeps the label, the others
+    // get -2, -3, ... in order ("data", "data-2", "data-3")
     for (ps, 0..) |*p, i| {
+        var base: Lbl = .{};
+        base.set(p.label.get());
         var k: usize = 2;
-        for (ps[0..i]) |q| if (std.mem.eql(u8, p.label.get(), q.label.get())) {
-            var lb: [80]u8 = undefined;
-            p.label.set(std.fmt.bufPrint(&lb, "{s}-{d}", .{ p.label.get(), k }) catch p.label.get());
-            k += 1;
-        };
+        while (labelIn(ps[0..i], p.label.get())) : (k += 1) {
+            var lb: [label_max]u8 = undefined;
+            p.label.set(suffixed(&lb, base.get(), k));
+        }
     }
+}
+
+fn labelIn(ps: []const Pick, label: []const u8) bool {
+    for (ps) |q| if (std.mem.eql(u8, q.label.get(), label)) return true;
+    return false;
 }
 
 /// The last `parts` path components joined with '-', sanitised; "/" is root.
@@ -244,7 +266,7 @@ fn labelFor(buf: []u8, mount: []const u8, parts: usize) []const u8 {
         if (k + 1 < parts and start > 0) continue;
     }
     var rest = std.mem.trimStart(u8, trimmed[start..], "/");
-    var tb: [80]u8 = undefined;
+    var tb: [label_max]u8 = undefined;
     var n: usize = 0;
     while (rest.len > 0 and n < tb.len) {
         const e = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
@@ -298,10 +320,12 @@ const LinuxStatfs = extern struct {
 };
 
 /// Undo the octal escapes /proc/self/mounts uses for space, tab, \n and \\.
-fn unescape(buf: []u8, s: []const u8) []const u8 {
+/// Null if the path does not fit in `buf`.
+fn unescape(buf: []u8, s: []const u8) ?[]const u8 {
     var n: usize = 0;
     var i: usize = 0;
-    while (i < s.len and n < buf.len) {
+    while (i < s.len) {
+        if (n == buf.len) return null;
         if (s[i] == '\\' and i + 3 < s.len) {
             if (std.fmt.parseInt(u8, s[i + 1 .. i + 4], 8)) |v| {
                 buf[n] = v;
@@ -333,6 +357,21 @@ fn listLinux(out: []Mnt, store: [][path_max]u8) []Mnt {
         gpa.free(tb);
         tb = gpa.alloc(u8, cap) catch return out[0..0];
     }
+    return parseMounts(text, out, store, linuxStatfs);
+}
+
+const StatfsFn = *const fn (path: [:0]const u8) ?LinuxStatfs;
+
+fn linuxStatfs(path: [:0]const u8) ?LinuxStatfs {
+    if (comptime !sys.is_linux) return null;
+    var st: LinuxStatfs = undefined;
+    const rc = std.os.linux.syscall2(.statfs, @intFromPtr(path.ptr), @intFromPtr(&st));
+    if (@as(isize, @bitCast(rc)) < 0) return null;
+    return st;
+}
+
+/// The filesystems of a /proc/self/mounts text, measured with `statfs`.
+fn parseMounts(text: []const u8, out: []Mnt, store: [][path_max]u8, statfs: StatfsFn) []Mnt {
     var n: usize = 0;
     var lines = std.mem.splitScalar(u8, text, '\n');
     while (lines.next()) |line| {
@@ -347,16 +386,17 @@ fn listLinux(out: []Mnt, store: [][path_max]u8) []Mnt {
             ok = true;
         };
         if (!ok) continue;
+        // a path too long to keep is skipped: cut, statfs would measure
+        // another directory (or fail)
         var mb: [path_max]u8 = undefined;
-        const mnt = unescape(&mb, mnt_esc);
+        const mnt = unescape(&mb, mnt_esc) orelse continue;
         var pb: [path_max + 4]u8 = undefined;
         const path = sys.z(&pb, mnt) catch continue;
-        var st: LinuxStatfs = undefined;
-        const rc = std.os.linux.syscall2(.statfs, @intFromPtr(path.ptr), @intFromPtr(&st));
-        if (@as(isize, @bitCast(rc)) < 0) continue;
+        const st = statfs(path) orelse continue;
         const bs: u64 = @intCast(if (st.f_frsize > 0) st.f_frsize else st.f_bsize);
         const is_zfs = std.mem.eql(u8, ty, "zfs");
         const pool = if (is_zfs) (if (std.mem.indexOfScalar(u8, dev, '/')) |k| dev[0..k] else dev) else dev;
+        if (pool.len > path_max) continue;
         const key = keep(&store[2 * n], if (is_zfs) pool else dev);
         out[n] = .{
             .key = key,
@@ -383,14 +423,10 @@ fn linuxDevs(key: []const u8, is_zfs: bool, out: *Str) void {
             var pb: [256]u8 = undefined;
             var db: [32]u8 = undefined;
             const dev = sys.readSmall(sys.fmtz(&pb, "/sys/class/block/{s}/dev", .{name}) catch continue, &db) orelse continue;
-            var ub: [4096]u8 = undefined;
-            const fd = sys.openRead(sys.fmtz(&pb, "/run/udev/data/b{s}", .{std.mem.trim(u8, dev, " \n")}) catch continue) catch continue;
-            defer sys.close(fd);
-            const text = sys.preadAll(fd, &ub) catch continue;
-            if (std.mem.indexOf(u8, text, "E:ID_FS_TYPE=zfs_member\n") == null) continue;
-            var lb: [128]u8 = undefined;
-            const want = std.fmt.bufPrint(&lb, "E:ID_FS_LABEL={s}\n", .{key}) catch continue;
-            if (std.mem.indexOf(u8, text, want) == null) continue;
+            // a udev record lists every symlink: it can pass 4 KiB
+            const text = sys.readFileAlloc(std.heap.c_allocator, sys.fmtz(&pb, "/run/udev/data/b{s}", .{std.mem.trim(u8, dev, " \n")}) catch continue, 1 << 20) catch continue;
+            defer std.heap.c_allocator.free(text);
+            if (!zfsMemberOf(text, key)) continue;
             addDisk(out, name);
         }
         return;
@@ -420,6 +456,18 @@ fn leaves(out: *Str, name: []const u8, depth: usize) void {
     if (!any) addDisk(out, name);
 }
 
+/// Whether a udev record (/run/udev/data/bM:N) is a member of ZFS pool `pool`.
+fn zfsMemberOf(text: []const u8, pool: []const u8) bool {
+    var type_ok = false;
+    var label_ok = false;
+    var it = std.mem.splitScalar(u8, text, '\n');
+    while (it.next()) |line| {
+        if (std.mem.eql(u8, line, "E:ID_FS_TYPE=zfs_member")) type_ok = true;
+        if (std.mem.startsWith(u8, line, "E:ID_FS_LABEL=") and std.mem.eql(u8, line["E:ID_FS_LABEL=".len..], pool)) label_ok = true;
+    }
+    return type_ok and label_ok;
+}
+
 /// Append the whole disk of block device `name` (a partition's parent).
 fn addDisk(out: *Str, name: []const u8) void {
     var pb: [256]u8 = undefined;
@@ -434,11 +482,19 @@ fn addDisk(out: *Str, name: []const u8) void {
             disk = t[prev + 1 .. last];
         }
     }
+    appendDisk(out, disk);
+}
+
+/// Add `disk` to the comma-separated list unless it is there (or the list
+/// is full: path_max bytes, about 100 disk names).
+fn appendDisk(out: *Str, disk: []const u8) void {
     var it = std.mem.splitScalar(u8, out.get(), ',');
     while (it.next()) |x| if (std.mem.eql(u8, x, disk)) return;
-    var tmp: [96]u8 = undefined;
-    const s = if (out.len == 0) std.fmt.bufPrint(&tmp, "{s}", .{disk}) catch return else std.fmt.bufPrint(&tmp, "{s},{s}", .{ out.get(), disk }) catch return;
-    out.set(s);
+    const sep: usize = @intFromBool(out.len > 0);
+    if (disk.len == 0 or out.len + sep + disk.len > out.buf.len) return;
+    if (sep == 1) out.buf[out.len] = ',';
+    @memcpy(out.buf[out.len + sep ..][0..disk.len], disk);
+    out.len += sep + disk.len;
 }
 
 // ------------------------------------------------------------------ macOS
@@ -526,7 +582,7 @@ test "labels" {
     try std.testing.expectEqualStrings("a-data", labelFor(&b, "/mnt/a/data", 2));
     try std.testing.expectEqualStrings("mnt-a-data", labelFor(&b, "/mnt/a/data", 5));
     var u: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("/mnt/a b", unescape(&u, "/mnt/a\\040b"));
+    try std.testing.expectEqualStrings("/mnt/a b", unescape(&u, "/mnt/a\\040b").?);
 }
 
 test "same last component gets distinct labels" {
@@ -552,4 +608,120 @@ test "mount paths longer than the old 96-byte cap are kept" {
     const long = "/Volumes/" ++ @as([200]u8, @splat('a'));
     e.mount.set(long);
     try std.testing.expectEqualStrings(long, e.mount.get());
+}
+
+test "disk lists hold more than a dozen disks" {
+    // regression: the list was joined in 96 bytes; disks after ~12 were dropped
+    var s: Str = .{};
+    var nb: [16]u8 = undefined;
+    for (0..40) |i| appendDisk(&s, std.fmt.bufPrint(&nb, "nvme{d}n1", .{i}) catch unreachable);
+    appendDisk(&s, "nvme3n1");
+    var it = std.mem.splitScalar(u8, s.get(), ',');
+    var n: usize = 0;
+    while (it.next()) |_| n += 1;
+    try std.testing.expectEqual(@as(usize, 40), n);
+    try std.testing.expect(std.mem.endsWith(u8, s.get(), ",nvme39n1"));
+}
+
+test "udev records past 4 KiB and long pool names still match" {
+    // regression: records were read into 4 KiB and the wanted line built in 128 bytes
+    const gpa = std.testing.allocator;
+    var rec: std.ArrayList(u8) = .empty;
+    defer rec.deinit(gpa);
+    for (0..120) |i| try rec.print(gpa, "S:disk/by-id/wwn-0x5000c500{d:0>8}-part1\n", .{i});
+    try rec.appendSlice(gpa, "E:ID_FS_TYPE=zfs_member\n");
+    const pool: []const u8 = &@as([200]u8, @splat('p'));
+    try rec.print(gpa, "E:ID_FS_LABEL={s}\n", .{pool});
+    try std.testing.expect(rec.items.len > 4096);
+    try std.testing.expect(zfsMemberOf(rec.items, pool));
+    try std.testing.expect(!zfsMemberOf(rec.items, "p"));
+    try std.testing.expect(!zfsMemberOf("E:ID_FS_LABEL=tank\n", "tank"));
+    try std.testing.expect(zfsMemberOf("E:ID_FS_TYPE=zfs_member\nE:ID_FS_LABEL=tank", "tank"));
+}
+
+var statfs_seen: [8][path_max]u8 = undefined;
+var statfs_lens: [8]usize = undefined;
+var statfs_n: usize = 0;
+
+fn fakeStatfs(path: [:0]const u8) ?LinuxStatfs {
+    if (statfs_n < statfs_seen.len) {
+        @memcpy(statfs_seen[statfs_n][0..path.len], path);
+        statfs_lens[statfs_n] = path.len;
+        statfs_n += 1;
+    }
+    var st = std.mem.zeroes(LinuxStatfs);
+    st.f_bsize = 4096;
+    st.f_blocks = 1 << 20;
+    st.f_bfree = 1 << 19;
+    st.f_bavail = 1 << 19;
+    return st;
+}
+
+test "mounts with paths longer than 1024 bytes are skipped, not measured cut" {
+    // regression: the path was cut to 1024 bytes before statfs, measuring
+    // (and labelling) a different directory
+    const gpa = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.appendSlice(gpa, "/dev/nvme0n1p2 / ext4 rw 0 0\n");
+    try text.appendSlice(gpa, "proc /proc proc rw 0 0\n");
+    try text.appendSlice(gpa, "/dev/sda1 /mnt/");
+    try text.appendNTimes(gpa, 'x', 1100);
+    try text.appendSlice(gpa, " xfs rw 0 0\n");
+    // 1020 bytes, of which one escape: fits after unescaping
+    try text.appendSlice(gpa, "/dev/sdb1 /mnt/a\\040b");
+    try text.appendNTimes(gpa, 'y', 1020 - "/mnt/a b".len);
+    try text.appendSlice(gpa, " ext4 rw 0 0\n");
+    try text.appendSlice(gpa, "tank/home /home zfs rw 0 0\n");
+    var out: [8]Mnt = undefined;
+    const store = try gpa.alloc([path_max]u8, 16);
+    defer gpa.free(store);
+    statfs_n = 0;
+    const m = parseMounts(text.items, &out, store, fakeStatfs);
+    try std.testing.expectEqual(@as(usize, 3), m.len);
+    try std.testing.expectEqual(@as(usize, 3), statfs_n);
+    try std.testing.expectEqualStrings("/", m[0].mount);
+    try std.testing.expectEqual(@as(usize, 1020), m[1].mount.len);
+    try std.testing.expect(std.mem.startsWith(u8, m[1].mount, "/mnt/a b"));
+    try std.testing.expectEqualStrings("tank", m[2].key);
+    try std.testing.expectEqualStrings("tank", m[2].zfs_pool.?);
+    for (statfs_lens[0..statfs_n]) |l| try std.testing.expect(l < 1100);
+}
+
+test "label suffixes are kept near the 80-byte limit" {
+    // regression: "{label}-2" did not fit in 80 bytes and the suffix was
+    // dropped, so two filesystems wrote the same series
+    var b: [label_max]u8 = undefined;
+    const long: []const u8 = &@as([label_max]u8, @splat('L'));
+    const sfx = suffixed(&b, long, 2);
+    try std.testing.expectEqual(@as(usize, label_max), sfx.len);
+    try std.testing.expect(std.mem.endsWith(u8, sfx, "L-2"));
+    try std.testing.expectEqualStrings("data-12", suffixed(&b, "data", 12));
+    // two filesystems at the same 80-character path (a 79-byte label)
+    const path = "/" ++ @as([79]u8, @splat('m'));
+    const mnts = [_]Mnt{
+        .{ .key = "/dev/sda1", .mount = path, .size = 2 << 30, .avail = 1 << 30, .used = 1 << 30 },
+        .{ .key = "/dev/sdb1", .mount = path, .size = 2 << 30, .avail = 1 << 30, .used = 1 << 30 },
+    };
+    var picks: [4]Pick = undefined;
+    const n = pickAll(&mnts, &picks);
+    try std.testing.expectEqual(@as(usize, 2), n);
+    try std.testing.expect(!std.mem.eql(u8, picks[0].label.get(), picks[1].label.get()));
+    try std.testing.expect(std.mem.endsWith(u8, picks[1].label.get(), "-2"));
+}
+
+test "three filesystems at the same path: data, data-2, data-3" {
+    // regression: the third was labelled data-2-3
+    const mnts = [_]Mnt{
+        .{ .key = "/dev/sda1", .mount = "/data", .size = 2 << 30, .avail = 1 << 30, .used = 1 << 30 },
+        .{ .key = "/dev/sdb1", .mount = "/data", .size = 2 << 30, .avail = 1 << 30, .used = 1 << 30 },
+        .{ .key = "/dev/sdc1", .mount = "/data", .size = 2 << 30, .avail = 1 << 30, .used = 1 << 30 },
+        .{ .key = "/dev/sdd1", .mount = "/data", .size = 2 << 30, .avail = 1 << 30, .used = 1 << 30 },
+    };
+    var picks: [4]Pick = undefined;
+    _ = pickAll(&mnts, &picks);
+    try std.testing.expectEqualStrings("data", picks[0].label.get());
+    try std.testing.expectEqualStrings("data-2", picks[1].label.get());
+    try std.testing.expectEqualStrings("data-3", picks[2].label.get());
+    try std.testing.expectEqualStrings("data-4", picks[3].label.get());
 }
