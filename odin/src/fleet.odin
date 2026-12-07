@@ -283,7 +283,6 @@ pend_failed :: proc(h: ^Fleet_Host) {
 	connect_next(h)
 }
 
-@(private = "file")
 established :: proc(h: ^Fleet_Host, fd: posix.FD) {
 	h.conn = new(Conn)
 	h.conn.fd = fd
@@ -481,12 +480,11 @@ drain :: proc(f: ^Fleet, h: ^Fleet_Host) {
 		case RESP_INFO:
 			tinfo_set(&h.info, string(fr.payload))
 			if iv, ok := tinfo_num(&h.info, "interval").?; ok do h.interval_s = u32(max(1, clamp_usize(iv, 3600)))
-			mark_dup(f, h)
+			mark_dups(f)
 		}
 	}
 }
 
-@(private = "file")
 on_top :: proc(h: ^Fleet_Host, payload: []u8) {
 	hdr: Procs_Header
 	rows: [1]Proc_Row
@@ -554,21 +552,31 @@ on_result :: proc(h: ^Fleet_Host, payload: []u8) {
 	h.filled = true
 }
 
-// Hide a host that reports the same name as an earlier, visible one.
-@(private = "file")
-mark_dup :: proc(f: ^Fleet, h: ^Fleet_Host) {
-	name, ok := tinfo_get(&h.info, "host")
-	if !ok do return
-	for &o in f.hosts {
-		if &o == h do break
-		if o.dup do continue
-		on, ok2 := tinfo_get(&o.info, "host")
-		if !ok2 do continue
-		if on == name {
-			h.dup = true
-			drop_conn(h)
-			h.state = .Idle
-			return
+// Hide every host that reports the same name as an earlier, visible one.
+// Run over all hosts after each info frame, so the earlier entry wins
+// whichever host answers first.
+mark_dups :: proc(f: ^Fleet) {
+	outer: for &h, i in f.hosts {
+		if h.dup do continue
+		name, ok := tinfo_get(&h.info, "host")
+		if !ok do continue
+		for &o in f.hosts[:i] {
+			if o.dup do continue
+			on, ok2 := tinfo_get(&o.info, "host")
+			if !ok2 do continue
+			if on == name {
+				// hidden for good: drop its connection, and a reconnect in
+				// progress (its info is kept from the last connection)
+				h.dup = true
+				drop_conn(&h)
+				if h.pend_fd >= 0 do posix.close(h.pend_fd)
+				h.pend_fd = -1
+				if h.res != nil do resolve_abandon(h.res)
+				h.res = nil
+				h.reconnect_at_ns = 0
+				h.state = .Idle
+				continue outer
+			}
 		}
 	}
 }

@@ -803,3 +803,9 @@ test_fleet_lookups_off_thread :: proc(t: ^testing.T) {
 	testing.expect(t, f.hosts[1].res == nil)
 	free_all(context.temp_allocator)
 }
+
+// For the tests in other files (fixes2_test.odin).
+fake_app_for_tests :: proc(mac: bool) -> ^App {return fake_app(mac)}
+fake_panels_for_tests :: proc(app: ^App) {fake_panels(app)}
+sync_tui_lock :: proc() {sync.mutex_lock(&tui_globals)}
+sync_tui_unlock :: proc() {sync.mutex_unlock(&tui_globals)}

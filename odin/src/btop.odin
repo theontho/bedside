@@ -1960,16 +1960,22 @@ proc_box :: proc(app: ^App, r: Rect) {
 	fixed := 0
 	for x, i in want do if on[i] do fixed += x.w
 	name_w := max(W - fixed, 0)
-	// header row
+	// header row, laid out as the rows are: without the pid column the
+	// name comes first
 	{
 		x := 0
 		hs := title_st()
+		prog := tui_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program"
+		if !on[0] {
+			reg_text(in_, 0, 0, prog, hs)
+			x = name_w
+		}
 		for c_, i in want {
 			if !on[i] do continue
 			if c_.c == .Pid {
 				reg_text_r(in_, x + c_.w - 1, 0, "Pid", hs)
 				x += c_.w
-				reg_text(in_, x, 0, tui_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program", hs)
+				reg_text(in_, x, 0, prog, hs)
 				x += name_w
 				continue
 			}
@@ -1995,8 +2001,6 @@ proc_box :: proc(app: ^App, r: Rect) {
 			}
 			x += c_.w
 		}
-		// no pid column: the name header starts at 0
-		if !on[0] do reg_text(in_, 0, 0, "Program", hs)
 	}
 	// rows
 	y := 1
@@ -2264,7 +2268,8 @@ sensors_box :: proc(app: ^App, r: Rect) {
 			gg := reg_sub(in_, cx * cw, 0, cw - 1, in_.r.h)
 			ent := &pv.ents[e]
 			val := unit_text(ent)
-			label := tui_privacy >= 2 ? tprintf("%s %d", sp.name, k + 1) : ent.label
+			nb: [32]u8
+			label := tui_privacy >= 2 ? fmt_cut(nb[:], tprintf("%s %d", sp.name, k + 1)) : ent.label
 			room := max(gg.r.w - (ulen(val) + 1), 0)
 			reg_text(gg, 0, cy, ucut(label, room), PLAIN)
 			reg_text_r(gg, gg.r.w, cy, val, value_style(ent))

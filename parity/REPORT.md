@@ -1168,6 +1168,59 @@ build `--static-swift-stdlib`):
 
 Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
 
+## Odin copies zig-fixes2 (branch odin-fixes2, 7 December 2026, Odin only)
+
+The eight rules of "Fixes on branch zig-fixes2", in vitals-odin:
+
+| rule | change |
+|---|---|
+| 1 top process | already 32 characters then at most 32 bytes on a boundary; test added. |
+| 2 status line | `status_buf` is `STATUS_MAX = 512` bytes and `app_set_status` goes through `fmt_cut`: the first 509 bytes on a UTF-8 boundary and "…" (was cut at 160 bytes anywhere, possibly inside a character). |
+| 3 lease / GROUP N | `fmt_cut` into 256- and 32-byte buffers (were not cut). |
+| 4 duplicates | `mark_dup` (on a host's own info frame, against earlier hosts) became `mark_dups` over every host after each info frame; a hidden host also drops a pending connect, a lookup and a scheduled reconnect. |
+| 5 procs in classic | `app_draw` clears `want_procs`/`want_sensors` before every frame. |
+| 6 header < 35 cols | name title first at 0, then the other titles after the name column. |
+| 7 xz | `xz_text` walks the container as Zig's xzText, with `core:compress/lzma`'s raw LZMA2 decoder for the data (`core:compress/xz` read every stream after the first, accepted BCJ/Delta filters and printed its own error names): block header CRC32/reserved bits/sizes, CRC32/CRC64/SHA-256 checks, index, footer, bytes after the footer ignored; chunk headers checked as Zig's decoder does (exact packed sizes, properties under 225, range coder starting with 0) and no dictionary-size limit on distances. Errors are Zig's names (`EndOfStream`, `NotXzStream`, `WrongChecksum`, `ReadFailed`). |
+| 8 CSV memory | already linear (dynamic arrays); test added. |
+
+Also found by `cpp/tests/compare-import.py` and fixed: `strings.split_iterator`
+drops a trailing empty field, so an archive column ending in a missing value
+was one value short (the file `Corrupt`) and a CSV row ending in one was
+skipped (229 of 300 random corpora differed from vitals-zig, most for this);
+fields are now split as Zig's `splitScalar`. Integers are read as Zig's
+`parseInt` with its error names (`InvalidCharacter`, `Overflow`) instead of
+`Corrupt`.
+
+Leak: `nv_load_from` cloned each GPU name (`strings.clone`, nvml.odin:150)
+and nothing freed it, so every Linux test that made a collector on a host
+with an NVIDIA GPU warned "leak 8B" (reproduced on lin-big-omarchy);
+`collector_destroy` now deletes them.
+
+Tests: `src/fixes2_test.odin`, the Zig tests ported (fmt_cut, status cut,
+top name 32 bytes, duplicates in 4 arrival orders, leaving btop stops
+requests, header below 35 columns, xz every cut/every bit flip/changed data
+byte/trailing bytes/second stream/stream-header names over the same five
+archives, CSV memory) plus trailing empty fields and Zig integer errors.
+`./build.sh test`: 82 tests pass on mac and lin-big-omarchy, with no leak
+warnings on Linux.
+
+Verification (release builds against the installed vitals-zig bbb632a):
+
+- `parity/run.sh --quick vitals-zig <new vitals-odin>` on mac and
+  lin-big-omarchy: every row identical/ok (flags incl. host-unknown).
+- import (`cpp/tests/compare-import.py`): 300 random corpora on mac and 200
+  on lin-big-omarchy with valid, truncated and mutated archives: all
+  identical (stdout, rc, every chunk file).
+- dumps: the parity fakes at 14 sizes of 20-40 columns × 3 hosts × 3
+  privacy levels (btop and classic), fleets with duplicate hosts, long socket
+  paths and host names: identical except one case whose clock second ticked
+  between the two runs (classic 20x30, "##:##:0" / "##:##:1"); process-box
+  headers at 20-40 columns against a scratch vitals-zig daemon: identical; a
+  900-column "cannot connect" status for a 600-byte path is cut exactly as
+  Zig's (the old build cut it at 160 bytes).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

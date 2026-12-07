@@ -368,6 +368,27 @@ utf8_prefix :: proc(s: string, max_len: int) -> string {
 	return s[:n]
 }
 
+// `s` copied into `buf` as Zig's sys.fmtCut formats into a fixed buffer:
+// text that does not fit is cut rather than dropped, to the longest prefix
+// that ends on a UTF-8 boundary and leaves room for "…" (3 bytes), then "…".
+// A buffer under 3 bytes keeps the cut prefix only.
+fmt_cut :: proc(buf: []u8, s: string) -> string {
+	if len(s) <= len(buf) {
+		copy(buf, s)
+		return string(buf[:len(s)])
+	}
+	ELL :: "\u2026"
+	if len(buf) < len(ELL) {
+		k := len(utf8_prefix(s, max(len(buf) - 1, 0)))
+		copy(buf, s[:k])
+		return string(buf[:k])
+	}
+	k := len(utf8_prefix(s, len(buf) - len(ELL)))
+	copy(buf, s[:k])
+	copy(buf[k:], ELL)
+	return string(buf[:k + len(ELL)])
+}
+
 // Float to int clamped to [0, m] (NaN is 0).
 clamp_usize :: proc(v: f64, m: int) -> int {
 	if math.is_nan(v) || v <= 0 do return 0
