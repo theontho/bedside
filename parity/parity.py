@@ -83,7 +83,9 @@ def norm_text(ctx, s, impl, extra=None):
     s = s.replace(ctx.work, "<W>")
     s = s.replace(os.path.realpath(ctx.work), "<W>")
     base = os.path.basename(impl)
-    s = re.sub(r"\b" + re.escape(base) + r"\b", "vitals", s)
+    # the binary's own name (usage, "vitals-rs: …" messages), not job labels
+    # such as "vitals-rs-build" that merely start with it
+    s = re.sub(r"(?<![\w.-])" + re.escape(base) + r"(?=[:\s]|$)", "vitals", s, flags=re.M)
     s = re.sub(r"\bvitals \d+\.\d+\.\d+( \([^)]*\))?", "vitals X.Y.Z", s)
     for f in extra or []:
         s = f(s)

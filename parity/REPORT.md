@@ -8,7 +8,7 @@ between 22:14 and 22:37, after the tui-fix and c-parity merges). Source
 references are to main at e9b88f5.
 
 Hosts: **mac** (M1 Pro, macOS), **nas** (Ryzen 5350GE APU, ZFS, Arch),
-**gpu-box** (Ryzen 5600X, RTX 3090, RAPL helper, Arch).
+**gpu-box** (Ryzen 5600X, RTX 3090, RAPL helper, Arch; full run).
 
 How the results were obtained is in [How to run the harness](#how-to-run-the-harness).
 "Reproduced" means a harness check shows it; "by reading" means found in
@@ -84,7 +84,7 @@ between "N cores" and "N of M ≥90%" with load.
 
 | # | impl | finding | repro |
 |---|------|---------|-------|
-| Z5 | all six | **Escape sequences the TUI does not parse are read as keys.** Only `ESC [ C/D/Z` are recognised (src/tui.zig `onKeys`); any other sequence falls through byte by byte: F1 (`ESC O P`) cycles privacy, **F2 (`ESC O Q`) quits**, F4 toggles net sync, shift/ctrl+arrow (`ESC [ 1 ; 2 C`) switches to host 2, F5 (`ESC [ 1 5 ~`) to host 5. | `keys` group (pty): all three checks fail for every implementation |
+| Z5 | all six | **Escape sequences the TUI does not parse are read as keys.** Only `ESC [ C/D/Z` are recognised (src/tui.zig `onKeys`); any other sequence falls through byte by byte: F1 (`ESC O P`) cycles privacy, **F2 (`ESC O Q`) quits**, shift+right (`ESC [ 1 ; 2 C`) switches to host 2 (reproduced); by the same path F4 (`ESC O S`) toggles net sync, ctrl+arrows switch to host 5, F5 (`ESC [ 1 5 ~`) to host 5 (by reading). | `keys` group (pty): all three checks fail for every implementation |
 | Z6 | zig (c and nim copy it) | `--dump` against an unreachable `--host` shows an empty frame and the key footer, without the "cannot connect" status. Rust, Odin and Swift show the error. | `flags` `host-unknown` |
 | Z7 | zig | Bad `--dump` sizes print raw error names: `--dump x` → `error: InvalidCharacter`, `--dump 99999x1` → `error: BadSize` (exit 1); `--dump 0x0` prints an empty frame and exits 0. C and Nim print "bad --dump size … (want WxH)" and exit 2; Odin rejects 0x0. | `flags` `dump-x`, `dump-huge`, `dump-0x0` |
 | Z8 | zig | Options placed before the subcommand hide it: `vitals --data D daemon` starts the TUI (`cmd` is `argv[1]` only when it does not start with `-`, src/main.zig). By reading. | `vitals-zig --config X status` runs the TUI |
@@ -97,6 +97,7 @@ between "N cores" and "N of M ≥90%" with load.
 | O4 | odin | The btop top border drops the power tag (`↯39W`) at 80 columns and the battery tag at 40 columns, where Zig keeps both. Odin's TUI follows f6546f1; a758771 ("battery keeps its place in narrow CPU borders") is not ported. Also seen against real daemons. | `dump-fake-btop` `btop-local-*-80x24`, `*-40x12` |
 | O5 | odin | `daemon --interval 0` runs at the platform default (2 s on macOS) instead of Zig's clamp to 1; `--dump 0x0` is rejected (Zig prints an empty frame). | `flags-daemon-interval0`, `flags` `dump-0x0` |
 | C1 | c, nim | `import-host-telemetry` is not implemented (message, exit 2). The C and Odin usage texts list a `--listen` option; C's omits `import-host-telemetry`. | `flags` `help` |
+| R8 | rs | `jobs` tables round ties half to even (`0.25` → `0.2`; Zig `0.3`); see [gpu-box run](#gpu-box-run). | `cli` `jobs` on gpu-box |
 | S1 | swift | Config read errors say `FileNotFound` (Zig `NotFound`; Rust prints the OS error). | `flags` `config-missing` |
 | X1 | all six | At privacy 1 a filesystem label equal to the host name (nas's ZFS pool `nas`) is still shown, because labels are masked only at level 2, as documented. Noted because a level-1 screenshot of nas still reads "nas". | `dump-fake-*` `*-nas-p1-160x50` |
 
@@ -175,7 +176,27 @@ Odin also lacks a758771 (O4). C now follows Zig main, privacy included.
 
 ## gpu-box run
 
-GPU_BOX_RESULTS
+Full run (all 12 sizes, three seeds per randomized hostile scenario) on
+gpu-box, binaries built 6 December 21:20-22:37. It confirms every mac/nas
+row and adds:
+
+- **Dumps at all 12 sizes**: C, Nim and Swift identical to Zig in all 108
+  btop, 108 classic, 108 jobs and 36 fleet dumps. Rust differs in 22
+  classic dumps (R4 at every size ≥100x30 at privacy 2, R6 at 16x5) and 9
+  jobs dumps (R6); Odin in 18 btop dumps (O4 at 30x10 to 80x24).
+- **Daemon series** on the NVIDIA/RAPL host (74 series): identical names
+  and scales for all six daemons.
+- **Hostile daemon** (125 runs per implementation): same crashes as on
+  mac (Z1 for Zig, C, Swift; O2 eight times for Odin; R2 twice for Rust;
+  Nim none). No hangs.
+- **CLI on gpu-box data, which has agent-coord jobs**: one more Rust
+  difference, R8 below. The other CLI differences are `summary --json` run
+  a second apart.
+
+| # | impl | finding | repro |
+|---|------|---------|-------|
+| R8 | rs | `jobs` tables round ties differently: a `cores_p95` of exactly 0.25 prints as `0.2` (Rust `{:.1}` rounds half to even) where Zig and the other ports print `0.3`. The JSON values are identical. | `cli` `jobs`, `jobs-30d` on gpu-box (job `steer-collect`: `0.1/0.3` vs `0.1/0.2`) |
+
 
 ## How to run the harness
 
