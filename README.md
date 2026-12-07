@@ -54,6 +54,9 @@ every 30 s):
   split.
 - CPU package power from RAPL, via the `vitals-rapl` helper.
 - Process count and coding-agent process counts.
+- Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
+  sensors box; chassis fans (`fan.N`), the hottest motherboard sensor
+  (`t.board`) and battery power (`batt.w`) are also stored.
 
 **macOS** (every 2 s, no sudo):
 - CPU per core with efficiency/performance cluster averages; 1/5/15-minute
@@ -68,6 +71,23 @@ every 30 s):
   built-in display power (`PDBR`/`PBwo`).
 - Whole-machine power from the battery controller when the SMC is unavailable.
 - Temperatures (IOHID sensors), thermal pressure, battery and AC state.
+- Fans (`fan.N`) and battery power (`batt.w`, + charging / − discharging);
+  for the sensors box every SMC temperature, power, voltage and current key
+  and the battery's health, cycles, charge rate, time remaining and adapter
+  watts.
+
+**Processes** (both, on request only): the process box asks the daemon for
+the top processes by CPU, memory, disk I/O, network (macOS) or energy; the
+daemon reads them only while some client is asking (10 s after the last
+request) and stores nothing. What each system can measure without root:
+
+| sort key | Linux | macOS |
+|----------|-------|-------|
+| CPU % | every process (`/proc/<pid>/stat`) | own user's processes (`proc_pid_rusage`); others are counted as not readable |
+| memory | every process (resident, `statm`) | own user's (physical footprint) |
+| disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) |
+| network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from one `nettop -L 1` run every 5 s, only while sorted by net |
+| energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes |
 
 Nothing spawns a process per sample. Optionally, a Shelly or Tasmota smart
 plug gives power measured at the wall.
@@ -149,7 +169,10 @@ TUI keys: `q` quit · `tab`/`shift-tab` or `1`–`9` switch host · `-`/`+`
 (or `Z`/`z`) zoom out/in: live ↔ 1h ↔ 1d ↔ 1w ↔ 1mo · `←`/`→` (`h`/`l`) scroll back
 and forth · `L`/`g` back to live · `b` switch between the classic and the
 btop-style view · `s` one scale for download and upload (btop view) · `j`
-jobs view · `f` fleet view · `r` reconnect.
+jobs view · `f` fleet view · `r` reconnect. With the process box on screen:
+`c`/`m`/`d`/`n`/`e` sort by CPU, memory, disk, network or energy (only the
+keys the host supports are shown in the box's border and respond), `↑`/`↓`
+and `PgUp`/`PgDn` scroll; `o` shows or hides the process and sensors boxes.
 
 ### Fleet view
 
@@ -167,15 +190,16 @@ goes back. `--dump WxH --fleet` renders it as text.
 
 `p` cycles the privacy level (also `--privacy 1|2`); the footer shows it.
 Level 1 hides host names and IP addresses: hosts become `host 1`, `host 2`
-… by tab order, in every view including fleet and status messages. Level 2
-also hides hardware and OS identity: CPU and GPU models, network interface
-names, and disk/volume names (`disk1`, `vol1`). Job labels in the jobs view
-are not masked.
+… by tab order, in every view including fleet and status messages; the
+process box drops its user column and command lines. Level 2 also hides
+hardware and OS identity: CPU and GPU models, network interface names,
+disk/volume names (`disk1`, `vol1`), program names (`process 3`) and sensor
+labels (`cpu 2`). Job labels in the jobs view are not masked.
 
 ### btop-style view
 
-The default view is modelled on [btop](https://github.com/aristocratos/btop)
-(without its process list), keeping vitals' own panels. The original
+The default view is modelled on [btop](https://github.com/aristocratos/btop),
+keeping vitals' own panels and adding a sensors box. The original
 layout is still there: `b` toggles it, or start with `--style classic` or
 `style = "classic"` in the config. It adapts to the pane it is in: under 24
 rows the boxes sit side by side in one row (a bottom pane, the footer goes
@@ -207,10 +231,30 @@ comp/cache/free. The btop view has:
   row (meter, %, history, memory, temperature, watts) and, when there is
   room, a detail line (NVIDIA clock and throttle reason, power against the
   limit, AMD shared memory). The **power** box is as in the classic view.
+- **proc**: the top processes with pid, program and command line, user,
+  CPU %, memory, disk and network rates and watts; columns the host cannot
+  measure are left out, and narrow boxes drop user, network, disk, energy
+  and pid (never the sort column). The top border holds the sort keys the
+  host supports, the bottom one the scroll position and how many processes
+  could not be read (other users' on macOS).
+- **sensors**: every temperature, fan, voltage, current and power reading,
+  grouped (cpu, gpu, soc, memory, drives, battery, fans, board, power, other,
+  voltage, current) and flowing down columns. When not everything fits each
+  group shows its hottest readings and how many more it has; when even that
+  does not fit, one line per group with its hottest value.
+
+Where they go: wide terminals (150+ columns) put processes on the right at
+full height and sensors beside power; medium ones (100–149) keep the usual
+boxes and `o` swaps processes into the net area and sensors into the disks
+area; narrow stacks and strips add them after the other boxes when there is
+room. `o` turns them off where they are on by default. They appear only for
+daemons that offer them (older daemons are never asked), and are requested
+only while on screen: processes every sample interval (at least 2 s),
+sensors every 5 s.
 
 The layout adapts (CPU across the top, then memory/disks/network, then
 GPU/power; or everything stacked when narrow) and depends only on the
-terminal size and which boxes the host has, so values never move it.
+terminal size, which boxes the host has and `o`, so values never move it.
 
 Colours and a few options come from your btop setup: `color_theme` in
 `~/.config/btop/btop.conf` (looked up in `~/.config/btop/themes/`, then
@@ -255,6 +299,7 @@ ttl = "15m"                   # TUI: a host you tab away from keeps its graphs
 
 [api]
 listen = ["100.x.y.z:7777"]   # read-only TCP listeners, e.g. on the tailnet address
+proc_args = "local"           # process command lines: "local" (Unix socket only), "all", "none"
 
 [hosts]                       # TUI tab / number keys, and --host NAME
 gpu-box = "100.x.y.z:7777"
