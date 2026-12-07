@@ -3,9 +3,9 @@
 A port of vitals (the Zig program at the repository root) to Go. It is a
 small system-stats daemon with a columnar time-series store and a terminal
 UI. It uses the same on-disk format (`docs/FORMAT.md`), the same wire
-protocol (`docs/PROTOCOL.md`), the same CLI and the same
-`~/.config/vitals/config.toml`, so Zig, Rust, Odin, C and Go daemons and
-TUIs read each other's data and talk to each other.
+protocol (`docs/PROTOCOL.md`), the same CLI and the same config keys, so
+Zig, Rust, Odin, C and Go daemons and TUIs read each other's data and talk to
+each other.
 
 It uses only the Go standard library and the OS:
 
@@ -79,6 +79,18 @@ Each instance is named after its implementation, so it runs beside the others:
 |---|---|---|---|---|
 | mac | LaunchAgent `com.theontho.vitals-go` (log `~/Library/Logs/vitals-go.log`) | `~/.local/state/vitals-go` | `~/.local/state/vitals-go/sock` | tailnet IP `:7782` |
 | gpu-box, nas | systemd user unit `vitals-go.service` | `~/.local/state/vitals-go` | `$XDG_RUNTIME_DIR/vitals-go.sock` | tailnet IP `:7782` |
+
+By default `vitals-go` reads `~/.config/vitals-go/config.toml` (or
+`$XDG_CONFIG_HOME/vitals-go/config.toml`), keeps its data in
+`~/.local/state/vitals-go` and uses the socket `$XDG_RUNTIME_DIR/vitals-go.sock`
+(`sock` in the data directory when `XDG_RUNTIME_DIR` is unset), so its TUI
+and CLI talk to the vitals-go daemon rather than the Zig one. That config
+takes the same keys as vitals; `[api] listen` and every `[hosts]` entry point
+at port 7782 so the fleet view also reads vitals-go daemons. `--config`,
+`--socket` or `--host` reach another implementation.
+
+The LaunchAgent runs as `ProcessType` `Standard` without `LowPriorityIO`;
+the systemd units use `Nice=5` and `CPUWeight=20`.
 
 The binary is `~/.local/bin/vitals-go`. Example:
 `vitals-go --host 100.86.204.19:7782`, or `vitals-zig --host 100.86.204.19:7782`.

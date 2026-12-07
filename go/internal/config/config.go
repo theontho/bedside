@@ -1,4 +1,4 @@
-// Package config reads ~/.config/vitals/config.toml, a small TOML subset:
+// Package config reads ~/.config/vitals-go/config.toml, a small TOML subset:
 // [section], key = value with numbers, "strings", true/false and
 // ["string", ...] arrays, and # comments.
 package config
@@ -95,9 +95,9 @@ func Load(path string) (*Config, error) {
 	p := path
 	if p == "" {
 		if x, ok := sys.Getenv("XDG_CONFIG_HOME"); ok {
-			p = x + "/vitals/config.toml"
+			p = x + "/vitals-go/config.toml"
 		} else {
-			p = HomePath(".config/vitals/config.toml")
+			p = HomePath(".config/vitals-go/config.toml")
 		}
 	}
 	text, err := sys.ReadFileMax(p, 1<<20)
@@ -116,9 +116,9 @@ func Load(path string) (*Config, error) {
 	}
 	if c.DataDir == "" {
 		if x, ok := sys.Getenv("XDG_STATE_HOME"); ok {
-			c.DataDir = x + "/vitals"
+			c.DataDir = x + "/vitals-go"
 		} else {
-			c.DataDir = HomePath(".local/state/vitals")
+			c.DataDir = HomePath(".local/state/vitals-go")
 		}
 	}
 	if c.Socket == "" {
@@ -137,7 +137,7 @@ func Load(path string) (*Config, error) {
 
 func DefaultSocket(dataDir string) string {
 	if x, ok := sys.Getenv("XDG_RUNTIME_DIR"); ok {
-		return x + "/vitals.sock"
+		return x + "/vitals-go.sock"
 	}
 	return dataDir + "/sock"
 }
