@@ -17,6 +17,7 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #ifdef GNUSTEP
@@ -685,6 +686,56 @@ TEST(tui_jobs_deep_json_is_rejected_not_a_crash) {
     [v onJobs:bomb.bytes length:bomb.length];
     [v draw:s host:"gpu-box" connected:YES tracked:1];
     CHECK_EQ(s->clipped, 0);
+}
+
+// A corrupt jobs frame (parity hostile-daemon bitflip) fails the JSON parse,
+// and GNUstep's parse error creates NSUserDefaults. Its exit clean-up then
+// ran after libobjc2 had destroyed its weak-reference table and segfaulted
+// now and then (about 1 exit in 100). VTExitProcess, which main ends with,
+// skips the atexit handlers under GNUstep: a child that registers one must
+// leave with its exit code and without running it, every time.
+static int exit_marker_fd = -1;
+static void exit_marker(void) {
+    if (exit_marker_fd >= 0) (void)!write(exit_marker_fd, "x", 1);
+}
+
+TEST(tui_jobs_corrupt_frame_then_exit_is_clean) {
+    const char bad[] = "{\"live\":[{\"label\":\"L1\",\"wall\":1108,\"spark\":[1.08,1.0(]}],\"done\":[]}";
+    enum { N = 40 };
+    int crashed = 0, wrong_rc = 0, handlers_ran = 0;
+    for (int i = 0; i < N; i++) {
+        int pfd[2];
+        CHECK(pipe(pfd) == 0);
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(pfd[0]);
+            exit_marker_fd = pfd[1];
+            atexit(exit_marker);
+            @autoreleasepool {
+                VTJobsView *v = [VTJobsView new];
+                [v onJobs:(const uint8_t *)bad length:sizeof bad - 1];
+                [v onJobs:(const uint8_t *)bad length:sizeof bad - 1];
+                __weak VTJobsView *w = v; // the weak table exists, as in the app
+                (void)w;
+            }
+            VTExitProcess(7);
+        }
+        close(pfd[1]);
+        int st = 0;
+        CHECK(waitpid(pid, &st, 0) == pid);
+        char c;
+        if (read(pfd[0], &c, 1) == 1) handlers_ran++;
+        close(pfd[0]);
+        if (WIFSIGNALED(st)) crashed++;
+        else if (!WIFEXITED(st) || WEXITSTATUS(st) != 7) wrong_rc++;
+    }
+    CHECK_EQ(crashed, 0);
+    CHECK_EQ(wrong_rc, 0);
+#ifdef GNUSTEP
+    CHECK_EQ(handlers_ran, 0); // GNUstep's handleExit is skipped too
+#else
+    CHECK_EQ(handlers_ran, N); // Apple Foundation: a normal exit
+#endif
 }
 
 TEST(tui_jobs_hostile_values_do_not_crash) {

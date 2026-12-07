@@ -168,6 +168,9 @@ void VTOutData(NSData *d);
 void VTOutF(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 void VTOutC(const char *s);
 void VTOutFlush(void);
+// End the process with rc after flushing stdout. With GNUstep it skips the
+// atexit handlers (see VTCommon.m): GNUstep's exit clean-up can crash.
+_Noreturn void VTExitProcess(int rc);
 // Pad to width: align '<' left, '>' right (width counts bytes, like Zig).
 void VTOutPad(NSString *s, int width, char align);
 void VTErr(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);

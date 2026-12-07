@@ -621,6 +621,28 @@ void VTOutFlush(void) {
     olen = 0;
 }
 
+// libobjc2 2.2 keeps its weak-reference table in a function-local static, so
+// its C++ destructor is registered (__cxa_atexit) when the first __weak
+// reference is made. GNUstep registers its own clean-up (handleExit) earlier,
+// at +[NSString initialize]. Exit handlers run in reverse order, so the table
+// is destroyed first, and then handleExit releases objects that have weak
+// references (NSUserDefaults, whose notification observer is weak) and
+// objc_delete_weak_refs looks them up in the destroyed table: a use after
+// free that segfaults now and then (about 1 exit in 60 to 300, depending on
+// the heap). Any failed NSJSONSerialization parse creates NSUserDefaults (its
+// error message is localized), so a corrupt jobs frame from a daemon made
+// `--dump --jobs` crash on exit (parity hostile-daemon bitflip). Nothing of
+// ours needs the atexit handlers, so skip them: flush and _exit.
+_Noreturn void VTExitProcess(int rc) {
+    VTOutFlush();
+    fflush(NULL);
+#ifdef GNUSTEP
+    _exit(rc);
+#else
+    exit(rc);
+#endif
+}
+
 void VTOutBytes(const void *p, size_t n) {
     if (n > sizeof obuf - olen) VTOutFlush();
     if (n > sizeof obuf) {
