@@ -54,3 +54,12 @@ TEST(series_registry) {
     CHECK_EQ(s.get(a), int64_t{123});
     CHECK(unit_of("p.cpu") == Unit::Watts);
 }
+
+TEST(util_fmt_local_extremes) {
+    for (int64_t t : {std::numeric_limits<int64_t>::min(), int64_t{-1000000000000000}, int64_t{0},
+                      std::numeric_limits<int64_t>::max()}) {
+        auto s = fmt_local(t);
+        CHECK_EQ(s.size(), size_t{16});
+    }
+    CHECK(!parse_duration("999999999999999999y"));
+}

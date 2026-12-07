@@ -343,7 +343,9 @@ std::optional<int64_t> parse_time(std::string_view s, int64_t now) {
 }
 
 std::string fmt_local(int64_t t) {
-    time_t tt = static_cast<time_t>(t);
+    // Years 0..9999 only (as Zig sys.localTm): times can come from another
+    // host or from disk.
+    time_t tt = static_cast<time_t>(clamp_i64(t, -62'167'219'200 + 86400, 253'402'300'799 - 86400));
     std::tm tm{};
     localtime_r(&tt, &tm);
     return std::format("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
