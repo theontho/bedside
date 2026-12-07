@@ -428,12 +428,13 @@ pub fn draw(app: *App) void {
     for (app.dir.names) |name| {
         if (std.mem.startsWith(u8, name, "p.") or (name.len > 3 and std.ascii.isDigit(name[1]) and std.mem.endsWith(u8, name, ".pw"))) has_power = true;
     }
-    const p = plan(s.w, s.h, ng > 0, has_power);
+    // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
+    _ = ng;
+    const p = plan(s.w, s.h, false, has_power);
     cpuBox(app, p.cpu, p.kind == .narrow);
     if (p.mem.h > 0) memBox(app, p.mem);
     if (p.disks.h > 0) diskBox(app, p.disks);
     if (p.net.h > 0) netBox(app, p.net);
-    if (p.gpu.h > 0) gpuBox(app, p.gpu, gd[0..ng]);
     if (p.power.h > 0) powerBox(app, p.power, &pw);
     app.footer(p.footer_y, s.w);
     paintTheme(s);
@@ -468,88 +469,6 @@ fn drawLoading(app: *App, msg: []const u8) void {
 
 /// One section per GPU: name, clocks and throttle reason; a braille
 /// utilization graph; memory bars with history; power against its limit.
-fn gpuBox(app: *App, r: Rect, gd: []const tui.GpuDesc) void {
-    const s = &app.scr;
-    const in = box(s, r, gpuBoxInk(), "⁴", "gpu");
-    if (in.r.w < 12 or in.r.h < 2 or gd.len == 0) return;
-    const hs = in.r.h / gd.len;
-    for (gd, 0..) |g, gi| gpuSection(app, in.sub(0, gi * hs, in.r.w, hs), g, gi);
-}
-
-fn gpuSection(app: *App, g: Reg, gdesc: tui.GpuDesc, gi: usize) void {
-    if (g.r.h == 0) return;
-    const d = &app.dir;
-    const pre = gdesc.prefix[0..gdesc.plen];
-    var k: [6][32]u8 = undefined;
-    const util = d.get(fmt(&k[0], "{s}.u", .{pre}));
-    const temp = if (gdesc.kind == .amd) d.get("t.agpu") orelse d.get(fmt(&k[1], "{s}.t", .{pre})) else d.get(fmt(&k[1], "{s}.t", .{pre}));
-    const watts: ?f64 = switch (gdesc.kind) {
-        .nvidia => d.get(fmt(&k[2], "{s}.pw", .{pre})),
-        .amd => d.get("p.apu.gfx") orelse d.get(fmt(&k[2], "{s}.pw", .{pre})),
-        .apple => d.get("p.gpu"),
-    };
-    const limit = d.get(fmt(&k[3], "{s}.pl", .{pre}));
-    // row 0: name · util % · temp   ...   SM clock · throttle
-    var x = g.text(0, 0, gdesc.name, bold);
-    var pb: [8]u8 = undefined;
-    x += 1;
-    x += g.text(x, 0, if (util) |u| fmt(&pb, "{d:.0}%", .{u}) else "n/a", pctStyle(util));
-    if (temp) |t| {
-        var tb: [16]u8 = undefined;
-        x += 1;
-        x += g.text(x, 0, fmt(&tb, "{d:.0}°C", .{t}), tempStyle(t));
-    }
-    if (gdesc.kind == .nvidia) if (d.get(fmt(&k[4], "{s}.sm", .{pre}))) |clk| {
-        const thr: u32 = if (d.get(fmt(&k[5], "{s}.thr", .{pre}))) |v| @intFromFloat(v) else 0;
-        const why: []const u8 = if (thr & 0x20 != 0 or thr & 0x40 != 0) " thermal throttle" else if (thr & 0x4 != 0) " power cap" else "";
-        var cb: [48]u8 = undefined;
-        const t = fmt(&cb, "{d:.0} MHz{s}", .{ clk, why });
-        if (x + 2 + ulen(t) <= g.r.w) g.textR(g.r.w, 0, t, if (why.len > 0) warnSt() else plain);
-    };
-    // memory rows: VRAM/GMEM/SHRD
-    const mems = switch (gdesc.kind) {
-        .nvidia => [_][3][]const u8{ .{ "VRAM", "mem", "memt" }, .{ "", "", "" } },
-        .amd => [_][3][]const u8{ .{ "VRAM", "vram", "vramt" }, .{ "SHRD", "gtt", "gttt" } },
-        .apple => [_][3][]const u8{ .{ "GMEM", "mem", "memt" }, .{ "", "", "" } },
-    };
-    var nmem: usize = 0;
-    for (mems) |m| {
-        if (m[0].len > 0 and d.get(fmt(&k[0], "{s}.{s}", .{ pre, m[2] })) != null) nmem += 1;
-    }
-    const fixed = 1 + nmem + 1; // name row, memory rows, power row
-    const gh = g.r.h -| fixed;
-    var y: usize = 1;
-    if (gh > 0) {
-        const src = pick(app, &app.h_gpu[gi], app.z.gpu[gi][0..app.z.n]);
-        g.graphAt(0, y, g.r.w, gh, src, .{ .grad = T().cpu });
-        y += gh;
-    }
-    for (mems) |m| {
-        if (m[0].len == 0 or y >= g.r.h) continue;
-        const used = d.get(fmt(&k[0], "{s}.{s}", .{ pre, m[1] })) orelse continue;
-        const total = d.get(fmt(&k[1], "{s}.{s}", .{ pre, m[2] })) orelse continue;
-        if (total <= 0) continue;
-        meterLine(g.sub(0, y, g.r.w, 1), m[0], 100 * used / total, track(app, fmt(&k[2], "{s}.{s}", .{ pre, m[1] })), total, blk: {
-            var b1: [16]u8 = undefined;
-            var b2: [16]u8 = undefined;
-            break :blk fmt(&k[3], "{s}/{s}", .{ mib(&b1, used), mib(&b2, total) });
-        });
-        y += 1;
-    }
-    if (y < g.r.h) if (watts) |w| {
-        var wb: [16]u8 = undefined;
-        var rb: [40]u8 = undefined;
-        const right = if (limit) |l| fmt(&rb, "{s} of {d:.0}W", .{ tui.wattsStr(&wb, w), l }) else tui.wattsStr(&wb, w);
-        const gg = g.sub(0, y, g.r.w, 1);
-        _ = gg.text(0, 0, "PWR", bold);
-        const rw = ulen(right);
-        if (limit) |l| {
-            if (gg.r.w > 5 + rw + 6) gg.meterAt(5, 0, gg.r.w - 5 - rw - 1, 100 * w / @max(l, 1));
-        }
-        gg.textR(gg.r.w, 0, right, plain);
-    };
-}
-
 /// "LBL ■■■■■■ 31% ⣀⣤⣶ right": meter, % and an optional history (top = `top`).
 fn meterLine(g: Reg, label: []const u8, pct: ?f64, hist: Src, top: f64, right: []const u8) void {
     const w = g.r.w;
@@ -698,6 +617,7 @@ const GpuRow = struct {
     temp: ?f64,
     watts: ?f64,
     gi: usize,
+    kind: tui.GpuKind = .nvidia,
     fn prefix(r: *const GpuRow) []const u8 {
         return r.pfx[0..r.plen];
     }
@@ -734,6 +654,7 @@ fn gpuRows(app: *App, out: []GpuRow, lb: [][8]u8) usize {
                 row.watts = d.get("p.gpu");
             },
         }
+        row.kind = g.kind;
         row.plen = @min(pre.len, row.pfx.len);
         @memcpy(row.pfx[0..row.plen], pre[0..row.plen]);
         out[n] = row;
@@ -810,7 +731,12 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
         // graph on top, then the CPU line, compact per-core numbers, GPUs, load
         const w = in.r.w;
         const num_rows = coreNumberRows(app, nc, w);
-        var lines = 1 + num_rows + ng + @as(usize, if (has_load) 1 else 0);
+        var nd: usize = 0;
+        for (gr[0..ng]) |g| {
+            if (hasDetail(app, g)) nd += 1;
+        }
+        const ndet: usize = if (nd > 0 and in.r.h >= 1 + num_rows + ng + nd + @as(usize, if (has_load) 1 else 0) + 4) 1 else 0;
+        var lines = 1 + num_rows + ng + ndet * nd + @as(usize, if (has_load) 1 else 0);
         const summary_on = nc > 0 and in.r.h >= lines + 4;
         if (summary_on) lines += 1;
         const gh = if (in.r.h > lines + 1) in.r.h - lines else 1;
@@ -830,6 +756,7 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
             if (y >= in.r.h) break;
             gpuLine(app, in.sub(0, y, w, 1), g);
             y += 1;
+            if (ndet == 1 and y < in.r.h and gpuDetail(app, in.sub(0, y, w, 1), g)) y += 1;
         }
         if (has_load and y < in.r.h) loadLine(app, in.sub(0, y, w, 1), false);
         return;
@@ -838,7 +765,15 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
     // inner info box on the right, sized to its content and centred
     var lwb: [8]u8 = undefined;
     const lw = @max(3, ulen(nameIdx(&lwb, "C{d}", nc -| 1)));
-    const fixed_rows = 1 + ng + @as(usize, if (has_load) 1 else 0);
+    // the GPU detail line is optional: only when the cores still fit in two
+    // columns with it
+    const base_rows = 1 + ng + @as(usize, if (has_load) 1 else 0);
+    var ndet_rows: usize = 0;
+    for (gr[0..ng]) |g| {
+        if (hasDetail(app, g)) ndet_rows += 1;
+    }
+    const det: usize = if (ndet_rows > 0 and in.r.h >= 2 + base_rows + ndet_rows + (nc + 1) / 2) 1 else 0;
+    const fixed_rows = base_rows + det * ndet_rows;
     const avail_rows = in.r.h -| (2 + fixed_rows);
     var cols: usize = if (nc >= 4) 2 else 1;
     while (avail_rows > 0 and cols * avail_rows < nc) cols += 1;
@@ -859,7 +794,7 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
     panel_w = @min(max_panel, @max(panel_w, 44));
     ew = (panel_w - 2 - (cols - 1)) / cols;
     gw = ew -| (lw + 1 + 5 + temp_w);
-    const panel_h = @min(in.r.h, 2 + 1 + core_rows + ng + @as(usize, if (has_load) 1 else 0));
+    const panel_h = @min(in.r.h, 2 + core_rows + fixed_rows);
     const graph_w = in.r.w - panel_w;
     cpuGraph(app, in.sub(0, 0, graph_w, in.r.h), ng);
     const pr = Rect{ .x = in.r.x + graph_w, .y = in.r.y + (in.r.h - panel_h) / 2, .w = panel_w, .h = panel_h };
@@ -900,7 +835,63 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
         if (y >= pin.r.h) break;
         gpuLine(app, pin.sub(0, y, pin.r.w, 1), g);
         y += 1;
+        if (det == 1 and y < pin.r.h and gpuDetail(app, pin.sub(0, y, pin.r.w, 1), g)) y += 1;
     }
+}
+
+/// The GPU details that used to have their own box, as one dim line under
+/// the GPU row: SM clock and throttle reason (NVIDIA), power against its
+/// limit, and the shared-memory pool (AMD GTT). False when there is nothing.
+fn hasDetail(app: *App, row: GpuRow) bool {
+    const d = &app.dir;
+    var k: [32]u8 = undefined;
+    const pre = row.prefix();
+    return switch (row.kind) {
+        .nvidia => d.map.contains(fmt(&k, "{s}.sm", .{pre})) or d.map.contains(fmt(&k, "{s}.pl", .{pre})),
+        .amd => d.map.contains(fmt(&k, "{s}.gttt", .{pre})) or d.map.contains(fmt(&k, "{s}.pl", .{pre})),
+        .apple => d.map.contains(fmt(&k, "{s}.pl", .{pre})),
+    };
+}
+
+fn gpuDetail(app: *App, g: Reg, row: GpuRow) bool {
+    const d = &app.dir;
+    const pre = row.prefix();
+    var k: [6][32]u8 = undefined;
+    var parts: [4][]const u8 = undefined;
+    var np: usize = 0;
+    var warn = false;
+    var cb: [48]u8 = undefined;
+    if (row.kind == .nvidia) if (d.get(fmt(&k[0], "{s}.sm", .{pre}))) |clk| {
+        const thr: u32 = if (d.get(fmt(&k[1], "{s}.thr", .{pre}))) |v| @intFromFloat(@max(0, v)) else 0;
+        const why: []const u8 = if (thr & 0x20 != 0 or thr & 0x40 != 0) " · thermal throttle" else if (thr & 0x4 != 0) " · power cap" else "";
+        if (why.len > 0) warn = true;
+        parts[np] = fmt(&cb, "{d:.0} MHz{s}", .{ clk, why });
+        np += 1;
+    };
+    var pb: [40]u8 = undefined;
+    if (row.watts) |w| if (d.get(fmt(&k[2], "{s}.pl", .{pre}))) |l| if (l > 0) {
+        var wb: [16]u8 = undefined;
+        parts[np] = fmt(&pb, "{s} of {d:.0}W ({d:.0}%)", .{ tui.wattsStr(&wb, w), l, 100 * w / l });
+        np += 1;
+    };
+    var sb: [40]u8 = undefined;
+    if (row.kind == .amd) if (d.get(fmt(&k[3], "{s}.gtt", .{pre}))) |u| if (d.get(fmt(&k[4], "{s}.gttt", .{pre}))) |t| if (t > 0) {
+        var b1: [16]u8 = undefined;
+        var b2: [16]u8 = undefined;
+        parts[np] = fmt(&sb, "shared {s}/{s}", .{ mib(&b1, u), mib(&b2, t) });
+        np += 1;
+    };
+    if (np == 0) return false;
+    var x: usize = 4;
+    for (parts[0..np], 0..) |t, i| {
+        if (i > 0) {
+            if (x + 3 >= g.r.w) break;
+            x += g.text(x, 0, " · ", gtext());
+        }
+        if (x + ulen(t) > g.r.w) break;
+        x += g.text(x, 0, t, if (warn and i == 0) warnSt() else gtext());
+    }
+    return true;
 }
 
 /// btop's CPU graph: total CPU upward; the lower half shows the GPU total

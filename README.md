@@ -170,7 +170,10 @@ switches to a view modelled on [btop](https://github.com/aristocratos/btop)
   disks without a filesystem.
 - **net**: download up and upload down around the centre with auto scale
   (`s` syncs the two scales), and a rates box with rate, top and total.
-- **gpu** and **power** boxes as in the classic view.
+- the GPU is part of the **cpu** box: its total below the CPU graph, a GPU
+  row (meter, %, history, memory, temperature, watts) and, when there is
+  room, a detail line (NVIDIA clock and throttle reason, power against the
+  limit, AMD shared memory). The **power** box is as in the classic view.
 
 The layout adapts (CPU across the top, then memory/disks/network, then
 GPU/power; or everything stacked when narrow) and depends only on the
