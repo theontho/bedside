@@ -297,6 +297,23 @@ Measured on the machines it was developed on (details in DEV-NOTES):
 | TUI against the daemon, Linux | ≈0.03% | 3.1 MB |
 | TUI sampling by itself, Linux | ≈0.27% | 29 MB (NVML loaded in-process) |
 
+## Implementations
+
+One repo holds every version while they are compared; one language will
+be kept. They share the on-disk format and wire protocol (docs/), so any
+TUI reads any daemon and the daemons can take over each other's data.
+
+| dir | language | binary | build |
+|---|---|---|---|
+| `src/` (root) | Zig | `vitals-zig` | `zig build -Drelease` |
+| `rust/` | Rust | `vitals-rs` | `cd rust && cargo build --release` |
+| `odin/` | Odin | `vitals-odin` | `cd odin && ./build.sh` |
+| `c/` | C | `vitals-c` | `cd c && make` |
+| `python/` | Python (the original, no daemon) | `vitals` | none |
+
+Each port's README and docs/COMPARISON.md describe its build, install and
+how it compares (size, CPU/RAM, safety, bugs found in the others).
+
 ## History
 
 `python/vitals` is the original single-file Python monitor this project
