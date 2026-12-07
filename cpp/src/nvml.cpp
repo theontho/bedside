@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <cstring>
 
@@ -65,6 +66,9 @@ Nvml::~Nvml() {
 }
 
 std::unique_ptr<Nvml> Nvml::load() {
+    // no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+    // first, which stays mapped after dlclose (as Zig)
+    if (::access("/proc/driver/nvidia/version", F_OK) != 0) return nullptr;
     void* h = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY);
     if (!h) return nullptr;
     std::unique_ptr<Nvml> nv(new Nvml());  // private constructor: no make_unique

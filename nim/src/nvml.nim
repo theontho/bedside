@@ -2,7 +2,7 @@
 ## nvml.zig). No process is ever spawned. Every symbol is optional except
 ## init/count/handle.
 
-import std/[dynlib, options, strutils]
+import std/[dynlib, options, os, strutils]
 import sys
 
 const maxDevs* = 8
@@ -73,13 +73,16 @@ proc strip(s, prefix: string): string = (if s.startsWith(prefix): s[prefix.len .
 proc loadDevices(): Nvml
 
 proc load*(): Nvml =
-  ## nil when the library or a GPU is missing. Unlike Zig, a library that
+  ## nil when the library or a GPU is missing. As in Zig, a library that
   ## finds no GPU is shut down and unloaded: on a host with NVIDIA's
   ## userspace but no NVIDIA GPU, nvmlInit's ~18 MiB of .bss would otherwise
   ## stay resident for the daemon's lifetime.
   loadDevices()
 
 proc loadDevices(): Nvml =
+  # no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+  # first, which stays mapped after dlclose (as Zig)
+  if not fileExists("/proc/driver/nvidia/version"): return nil
   let lib = loadLib("libnvidia-ml.so.1")
   if lib == nil: return nil
   var inited = false

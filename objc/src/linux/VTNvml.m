@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 typedef int VTNvRet;
 typedef void *VTNvDev;
@@ -55,9 +56,26 @@ static const char *strip(const char *s, const char *prefix) {
 }
 
 + (instancetype)open {
-    // The library stays loaded for the life of the process.
+    // A library that found a GPU stays loaded for the life of the process.
+    // As in Zig, one that finds none is shut down and unloaded: on a host
+    // with NVIDIA's userspace but no NVIDIA GPU, nvmlInit's ~18 MiB would
+    // otherwise stay resident in the daemon.
+    // no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+    // first, which stays mapped after dlclose (as Zig)
+    if (access("/proc/driver/nvidia/version", F_OK) != 0) return nil;
     void *lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
     if (!lib) return nil;
+    VTNvml *nv = [self openLib:lib];
+    if (!nv) {
+        VTNvRet (*shutdown)(void) = NULL;
+        SYM(lib, shutdown, "nvmlShutdown");
+        if (shutdown) shutdown(); // NOT_INITIALIZED when nvmlInit failed
+        dlclose(lib);
+    }
+    return nv;
+}
+
++ (instancetype)openLib:(void *)lib {
     VTNvFns f;
     memset(&f, 0, sizeof f);
     SYM(lib, f.init, "nvmlInit_v2");

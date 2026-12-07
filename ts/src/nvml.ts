@@ -1,6 +1,7 @@
 // NVIDIA Management Library through dlopen("libnvidia-ml.so.1"). No process
 // is ever spawned. Every symbol is optional except init/count/handle.
 // Mirrors src/nvml.zig.
+import * as fs from "node:fs";
 import { CFunction, FFIType as T, type Pointer } from "bun:ffi";
 import { dl } from "./libc_linux.ts";
 import * as sys from "./sys.ts";
@@ -52,9 +53,28 @@ export class Nvml {
     return this.devs.length;
   }
 
+  /**
+   * A library that found a GPU stays loaded for the life of the process.
+   * As in Zig, one that finds none is shut down and unloaded: on a host with
+   * NVIDIA's userspace but no NVIDIA GPU, nvmlInit's ~18 MiB would otherwise
+   * stay resident in the daemon.
+   */
   static load(): Nvml | null {
+    // no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+    // first, which stays mapped after dlclose (as Zig)
+    if (!fs.existsSync("/proc/driver/nvidia/version")) return null;
     const lib = dl.dlopen(cz("libnvidia-ml.so.1"), 1);
     if (lib === 0n) return null;
+    const nv = Nvml.loadFrom(lib);
+    if (nv) return nv;
+    const p = dl.dlsym(lib, cz("nvmlShutdown"));
+    // NOT_INITIALIZED when nvmlInit failed
+    if (p !== 0n) CFunction({ ptr: Number(p) as Pointer, args: [], returns: T.i32 })();
+    dl.dlclose(lib);
+    return null;
+  }
+
+  private static loadFrom(lib: bigint): Nvml | null {
     const self = new Nvml();
     const sym = (names: string[], args: T[]): Fn | null => {
       for (const nm of names) {

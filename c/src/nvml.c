@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 typedef int ret_t;
 typedef void *dev_t_;
@@ -56,9 +57,29 @@ static const char *strip(const char *s, const char *prefix) {
     return starts_with(s, prefix) ? s + strlen(prefix) : s;
 }
 
+static nvml_t *load_from(void *lib);
+
+/* A library that found a GPU stays loaded for the life of the process.
+ * As in Zig, one that finds none is shut down and unloaded: on a host with
+ * NVIDIA's userspace but no NVIDIA GPU, nvmlInit's ~18 MiB would otherwise
+ * stay resident in the daemon. */
 nvml_t *nvml_load(void) {
+    /* no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+     * first, which stays mapped after dlclose (as Zig) */
+    if (access("/proc/driver/nvidia/version", F_OK) != 0) return NULL;
     void *lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
     if (!lib) return NULL;
+    nvml_t *nv = load_from(lib);
+    if (!nv) {
+        ret_t (*shutdown)(void) = NULL;
+        SYM(lib, shutdown, "nvmlShutdown");
+        if (shutdown) shutdown(); /* NOT_INITIALIZED when nvmlInit failed */
+        dlclose(lib);
+    }
+    return nv;
+}
+
+static nvml_t *load_from(void *lib) {
     fns_t f;
     memset(&f, 0, sizeof f);
     SYM(lib, f.init, "nvmlInit_v2");

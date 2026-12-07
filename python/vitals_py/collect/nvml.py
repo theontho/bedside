@@ -5,6 +5,7 @@ No process is ever spawned. Every symbol is optional except init/count/handle.
 from __future__ import annotations
 
 import ctypes as C
+import os
 from ctypes import byref, c_int, c_uint, c_ulonglong, c_void_p
 from dataclasses import dataclass
 from typing import Any
@@ -56,6 +57,15 @@ def _sym(lib: Any, *names: str) -> Any:
     return None
 
 
+def _dlclose(lib: Any) -> None:
+    try:
+        import _ctypes
+
+        _ctypes.dlclose(lib._handle)
+    except (ImportError, AttributeError, OSError):
+        pass
+
+
 def _strip(s: str, prefix: str) -> str:
     return s[len(prefix):] if s.startswith(prefix) else s
 
@@ -91,10 +101,28 @@ class Nvml:
 
     @classmethod
     def load(cls) -> Nvml | None:
+        """A library that found a GPU stays loaded for the life of the process.
+        As in Zig, one that finds none is shut down and unloaded: on a host with
+        NVIDIA's userspace but no NVIDIA GPU, nvmlInit's ~18 MiB would otherwise
+        stay resident in the daemon."""
+        # no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+        # first, which stays mapped after dlclose (as Zig)
+        if not os.path.exists("/proc/driver/nvidia/version"):
+            return None
         try:
             lib = C.CDLL("libnvidia-ml.so.1", mode=C.RTLD_LOCAL)
         except OSError:
             return None
+        nv = cls._load_from(lib)
+        if nv is None:
+            shutdown = _sym(lib, "nvmlShutdown")
+            if shutdown is not None:
+                shutdown()  # NOT_INITIALIZED when nvmlInit failed
+            _dlclose(lib)
+        return nv
+
+    @classmethod
+    def _load_from(cls, lib: Any) -> Nvml | None:
         init = _sym(lib, "nvmlInit_v2")
         count = _sym(lib, "nvmlDeviceGetCount_v2")
         handle = _sym(lib, "nvmlDeviceGetHandleByIndex_v2")
