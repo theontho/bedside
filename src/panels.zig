@@ -267,6 +267,11 @@ pub fn procBox(app: *App, r: Rect) void {
             return h.keys[@intFromEnum(k)];
         }
     }.f;
+    // command lines come only over the Unix socket (proc_args = "local")
+    var any_args = false;
+    for (pv.rows[0..pv.nrows]) |row| if (row.args.len > 0) {
+        any_args = true;
+    };
     var net_data = false;
     for (pv.rows[0..pv.nrows]) |row| if (row.rx != null or row.tx != null) {
         net_data = true;
@@ -316,7 +321,7 @@ pub fn procBox(app: *App, r: Rect) void {
             if (c_.c == .pid) {
                 in.textR(x + c_.w - 1, 0, "Pid", hs);
                 x += c_.w;
-                _ = in.text(x, 0, if (tui.privacy == 0 and name_w >= 18) "Program  Command" else "Program", hs);
+                _ = in.text(x, 0, if (tui.privacy == 0 and any_args and name_w >= 18) "Program  Command" else "Program", hs);
                 x += name_w;
                 continue;
             }
