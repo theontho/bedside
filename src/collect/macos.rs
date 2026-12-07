@@ -581,8 +581,10 @@ impl Mac {
         self.shared.pkg_w = self.power_last[0];
         self.shared.gpu_w[0] = self.power_last[1];
         self.mark(5, &mut pt);
-        self.sample_battery(s);
-        self.sample_smc(s);
+        // SMC first: the battery's SystemLoad is the fallback when PSTR is
+        // missing or fails to read this sample
+        let sys_from_smc = self.sample_smc(s);
+        self.sample_battery(s, sys_from_smc);
         self.sample_gpu_mem(s);
         self.mark(6, &mut pt);
         if self.last_slow == 0 || now_ns - self.last_slow >= 10 * SEC {
@@ -815,13 +817,16 @@ impl Mac {
         }
     }
 
-    fn sample_smc(&self, s: &mut Sample) {
-        let Some(sm) = &self.smc else { return };
+    /// SMC system and display power; true when p.sys came from PSTR.
+    fn sample_smc(&self, s: &mut Sample) -> bool {
+        let Some(sm) = &self.smc else { return false };
+        let mut sys = false;
         if let Some(inf) = self.smc_sys
             && let Some(w) = sm.read_float(d::fourcc(b"PSTR"), inf)
             && w > 0.0
         {
             s.set_f(self.id.p_sys, 10, w as f64);
+            sys = true;
         }
         if let Some(inf) = self.smc_disp
             && let Some(w) = sm.read_float(self.smc_disp_key, inf)
@@ -829,6 +834,7 @@ impl Mac {
         {
             s.set_f(self.id.p_disp, 10, w as f64);
         }
+        sys
     }
 
     /// Unified memory the GPU has in use / has allocated (bytes -> MiB).
@@ -847,11 +853,11 @@ impl Mac {
         s.set(self.id.gmemt, alloc >> 20);
     }
 
-    fn sample_battery(&self, s: &mut Sample) {
+    fn sample_battery(&self, s: &mut Sample, sys_from_smc: bool) {
         if self.batt == 0 {
             return;
         }
-        if self.smc_sys.is_none()
+        if !sys_from_smc
             && let Some(t) = d::io_property(self.batt, &self.k.telemetry)
             && let Some(mw) = d::dict_i64(t.ptr(), &self.k.sys_load)
             && mw > 0
