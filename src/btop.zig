@@ -13,6 +13,7 @@ const term = @import("term.zig");
 const graph = @import("graph.zig");
 pub const btheme = @import("btheme.zig");
 const tui = @import("tui.zig");
+const pbox = @import("panels.zig");
 const Screen = term.Screen;
 const Style = term.Style;
 const Ink = term.Ink;
@@ -46,7 +47,21 @@ pub const Plan = struct {
     /// h = 0 when absent (no GPU / no power data, or no room when narrow)
     gpu: Rect = .{},
     power: Rect = .{},
+    /// process and sensors boxes (h = 0 when absent or toggled off)
+    procs: Rect = .{},
+    sensors: Rect = .{},
     footer_y: usize,
+};
+
+/// Which boxes exist. `flip` is the `o` key: it turns the process and
+/// sensors boxes off where they are on by default (wide, narrow, strip) and
+/// on where they are off (medium, where they take the net and disks areas).
+pub const Opts = struct {
+    has_gpu: bool = false,
+    has_power: bool = false,
+    procs: bool = false,
+    sensors: bool = false,
+    flip: bool = false,
 };
 
 /// Smallest terminal the btop view draws on; smaller ones use classic.
@@ -59,10 +74,28 @@ pub fn fits(w: usize, h: usize) bool {
 /// layout is sticky by construction (it changes only with the size, the
 /// host's GPU/power presence or the style).
 pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) Plan {
+    return planWith(w, h, .{ .has_gpu = has_gpu, .has_power = has_power });
+}
+
+/// The kind of layout a size gets (the `o` key's meaning depends on it).
+pub fn kindOf(w: usize, h: usize) Kind {
+    if (h < 6) return .ticker;
+    if (h < 24 and w >= 48) return .strip;
+    if (w >= 150) return .wide;
+    if (w >= 100) return .medium;
+    if (h < 12) return .strip;
+    return .narrow;
+}
+
+pub fn planWith(w: usize, h: usize, o: Opts) Plan {
+    const has_gpu = o.has_gpu;
+    const has_power = o.has_power;
+    const panels = (o.procs or o.sensors) and !has_gpu;
     if (h < 6) return .{ .kind = .ticker, .cpu = .{}, .mem = .{}, .disks = .{}, .net = .{}, .footer_y = h };
     // short panes give the footer row to the boxes
     const avail = if (h >= 12) h - 1 else h;
-    if (h < 24 and w >= 48) return stripPlan(w, avail, has_power);
+    if (h < 24 and w >= 48) return stripPlan(w, avail, has_power, if (panels and !o.flip) o else .{});
+    if (w >= 150 and panels and !o.flip) return widePanels(w, avail, o);
     const bottom = has_gpu or has_power;
     if (w >= 100) {
         const wide = w >= 150;
@@ -94,16 +127,31 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) Plan {
         } else if (has_power) {
             p.power = .{ .y = by, .w = w, .h = bh };
         }
+        // medium with `o`: processes in the net area, sensors in the disks one
+        if (!wide and panels and o.flip) {
+            if (o.procs) {
+                p.procs = p.net;
+                p.net = .{};
+                if (o.sensors) {
+                    p.sensors = p.disks;
+                    p.disks = .{};
+                }
+            } else {
+                p.sensors = p.net;
+                p.net = .{};
+            }
+        }
         return p;
     }
-    if (h < 12) return stripPlan(w, avail, has_power);
+    if (h < 12) return stripPlan(w, avail, has_power, if (panels and !o.flip) o else .{});
     // narrow: stacked; boxes join in priority order while their minimum
     // heights fit, then the rest is shared by weight
-    const order = [_]usize{ 0, 1, 3, 4, 5, 2 }; // cpu mem net gpu power disks
-    const mins = [_]usize{ 8, 4, 4, 5, 5, 5 }; // cpu mem disks net gpu power
-    const weights = [_]usize{ 30, 14, 12, 14, 15, 15 };
-    const present = [_]bool{ true, true, true, true, has_gpu, has_power };
-    var on: [6]bool = @splat(false);
+    const order = [_]usize{ 0, 1, 3, 4, 5, 2, 6, 7 }; // cpu mem net gpu power disks procs sensors
+    const mins = [_]usize{ 8, 4, 4, 5, 5, 5, 6, 5 }; // cpu mem disks net gpu power procs sensors
+    const weights = [_]usize{ 30, 14, 12, 14, 15, 15, 24, 14 };
+    const on_p = panels and !o.flip;
+    const present = [_]bool{ true, true, true, true, has_gpu, has_power, on_p and o.procs, on_p and o.sensors };
+    var on: [8]bool = @splat(false);
     var used: usize = 0;
     for (order) |i| {
         if (!present[i] or used + mins[i] > avail) continue;
@@ -111,34 +159,65 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) Plan {
         used += mins[i];
     }
     var wsum: usize = 0;
-    for (0..6) |i| {
+    for (0..8) |i| {
         if (on[i]) wsum += weights[i];
     }
-    var hs: [6]usize = @splat(0);
+    var hs: [8]usize = @splat(0);
     var left = avail - used;
-    for (0..6) |i| if (on[i]) {
+    for (0..8) |i| if (on[i]) {
         hs[i] = mins[i] + (avail - used) * weights[i] / wsum;
         left -= hs[i] - mins[i];
     };
     hs[0] += left; // rounding goes to the CPU box
-    var rects: [6]Rect = undefined;
+    var rects: [8]Rect = undefined;
     var y: usize = 0;
-    for (0..6) |i| {
+    for (0..8) |i| {
         rects[i] = .{ .y = y, .w = if (on[i]) w else 0, .h = hs[i] };
         y += hs[i];
     }
-    return .{ .kind = .narrow, .cpu = rects[0], .mem = rects[1], .disks = rects[2], .net = rects[3], .gpu = rects[4], .power = rects[5], .footer_y = avail };
+    return .{ .kind = .narrow, .cpu = rects[0], .mem = rects[1], .disks = rects[2], .net = rects[3], .gpu = rects[4], .power = rects[5], .procs = rects[6], .sensors = rects[7], .footer_y = avail };
+}
+
+/// Wide with the process and sensors boxes: cpu on top; on the left a row
+/// of mem | disks | net and a row of power | sensors; processes take the
+/// right 36% at full height.
+fn widePanels(w: usize, avail: usize, o: Opts) Plan {
+    const ch = @max(10, avail * 34 / 100);
+    const rest = avail - ch;
+    const pw = if (o.procs) w * 36 / 100 else 0;
+    const lw = w - pw;
+    const row2 = o.has_power or o.sensors;
+    const mh = if (row2) rest * 48 / 100 else rest;
+    const bh = rest - mh;
+    var p = Plan{ .kind = .wide, .cpu = .{ .w = w, .h = ch }, .mem = .{}, .disks = .{}, .net = .{}, .footer_y = avail };
+    const mw = lw * 32 / 100;
+    const dw = lw * 32 / 100;
+    p.mem = .{ .y = ch, .w = mw, .h = mh };
+    p.disks = .{ .x = mw, .y = ch, .w = dw, .h = mh };
+    p.net = .{ .x = mw + dw, .y = ch, .w = lw - mw - dw, .h = mh };
+    const by = ch + mh;
+    if (o.has_power and o.sensors) {
+        const ww = lw * 38 / 100;
+        p.power = .{ .y = by, .w = ww, .h = bh };
+        p.sensors = .{ .x = ww, .y = by, .w = lw - ww, .h = bh };
+    } else if (o.has_power) {
+        p.power = .{ .y = by, .w = lw, .h = bh };
+    } else if (o.sensors) {
+        p.sensors = .{ .y = by, .w = lw, .h = bh };
+    }
+    if (o.procs) p.procs = .{ .x = lw, .y = ch, .w = pw, .h = rest };
+    return p;
 }
 
 /// One row of boxes, full height: cpu, mem, disks, net, power from the left.
 /// Boxes join in priority order (cpu mem net power disks) while their
 /// minimum widths fit; the spare width is shared by weight.
-fn stripPlan(w: usize, avail: usize, has_power: bool) Plan {
-    const mins = [_]usize{ 30, 22, 22, 22, 24 }; // cpu mem disks net power
-    const weights = [_]usize{ 60, 16, 12, 14, 14 };
-    const order = [_]usize{ 0, 1, 3, 4, 2 };
-    const present = [_]bool{ true, true, true, true, has_power };
-    var on: [5]bool = @splat(false);
+fn stripPlan(w: usize, avail: usize, has_power: bool, o: Opts) Plan {
+    const mins = [_]usize{ 30, 22, 22, 22, 24, 44, 28 }; // cpu mem disks net power procs sensors
+    const weights = [_]usize{ 60, 16, 12, 14, 14, 40, 18 };
+    const order = [_]usize{ 0, 1, 3, 4, 2, 5, 6 };
+    const present = [_]bool{ true, true, true, true, has_power, o.procs, o.sensors };
+    var on: [7]bool = @splat(false);
     var used: usize = 0;
     for (order) |i| {
         if (!present[i] or (i != 0 and used + mins[i] > w)) continue;
@@ -146,25 +225,25 @@ fn stripPlan(w: usize, avail: usize, has_power: bool) Plan {
         used += @min(mins[i], w);
     }
     var wsum: usize = 0;
-    for (0..5) |i| {
+    for (0..7) |i| {
         if (on[i]) wsum += weights[i];
     }
     const spare = w -| used;
-    var ws: [5]usize = @splat(0);
+    var ws: [7]usize = @splat(0);
     var left = spare;
-    for (0..5) |i| if (on[i]) {
+    for (0..7) |i| if (on[i]) {
         const extra = spare * weights[i] / wsum;
         ws[i] = @min(mins[i], w) + extra;
         left -= extra;
     };
     ws[0] += left;
-    var rects: [5]Rect = undefined;
+    var rects: [7]Rect = undefined;
     var x: usize = 0;
-    for (0..5) |i| {
+    for (0..7) |i| {
         rects[i] = .{ .x = x, .w = ws[i], .h = if (on[i]) avail else 0 };
         x += ws[i];
     }
-    return .{ .kind = .strip, .cpu = rects[0], .mem = rects[1], .disks = rects[2], .net = rects[3], .power = rects[4], .footer_y = avail };
+    return .{ .kind = .strip, .cpu = rects[0], .mem = rects[1], .disks = rects[2], .net = rects[3], .power = rects[4], .procs = rects[5], .sensors = rects[6], .footer_y = avail };
 }
 
 /// Under 6 rows: no boxes, one line each for CPU, GPUs, RAM and net/power,
@@ -222,40 +301,40 @@ fn drawTicker(app: *App) void {
 // ---------------------------------------------------------------- colours
 
 /// The theme in use (btheme.load reads the user's btop.conf and theme).
-fn T() *const btheme.Theme {
+pub fn T() *const btheme.Theme {
     return &btheme.cur;
 }
-fn st(k: Ink) Style {
+pub fn st(k: Ink) Style {
     return .{ .fg = k };
 }
 /// Text styles. Default fg/bg are painted with main_fg/main_bg after the
 /// frame is drawn, so `plain` is the theme's main text colour.
-const plain = Style{};
-const bold = Style{ .bold = true };
-fn titleSt() Style {
+pub const plain = Style{};
+pub const bold = Style{ .bold = true };
+pub fn titleSt() Style {
     return .{ .fg = T().title, .bold = true };
 }
-fn hiSt() Style {
+pub fn hiSt() Style {
     return .{ .fg = T().hi_fg, .bold = true };
 }
-fn gtext() Style {
+pub fn gtext() Style {
     return st(T().graph_text);
 }
-fn divSt() Style {
+pub fn divSt() Style {
     return st(T().div_line);
 }
-fn inactive() Style {
+pub fn inactive() Style {
     return st(T().inactive_fg);
 }
-fn warnSt() Style {
+pub fn warnSt() Style {
     return st(T().available.e);
 }
 /// Number coloured by value on the cpu gradient (btop colours percentages so).
-fn pctStyle(p: ?f64) Style {
+pub fn pctStyle(p: ?f64) Style {
     const v = p orelse return inactive();
     return st(T().cpu.at(v / 100));
 }
-fn tempStyle(t: f64) Style {
+pub fn tempStyle(t: f64) Style {
     return st(T().temp.at(t / 100));
 }
 /// GPU and power boxes have no btop theme key: proc_box for the GPU, and
@@ -285,11 +364,11 @@ fn paintTheme(s: *Screen) void {
 
 /// Writes clipped to a rectangle; a write that starts outside it counts in
 /// Screen.clipped (layout tests require none).
-const Reg = struct {
+pub const Reg = struct {
     s: *Screen,
     r: Rect,
 
-    fn put(g: Reg, x: usize, y: usize, ch: u21, sty: Style) void {
+    pub fn put(g: Reg, x: usize, y: usize, ch: u21, sty: Style) void {
         if (x >= g.r.w or y >= g.r.h) {
             g.s.clipped += 1;
             return;
@@ -297,7 +376,7 @@ const Reg = struct {
         g.s.put(g.r.x + x, g.r.y + y, ch, sty);
     }
     /// Text at (x, y), cut at the region's right edge; returns cells used.
-    fn text(g: Reg, x: usize, y: usize, str: []const u8, sty: Style) usize {
+    pub fn text(g: Reg, x: usize, y: usize, str: []const u8, sty: Style) usize {
         if (str.len == 0) return 0;
         if (x >= g.r.w or y >= g.r.h) {
             g.s.clipped += 1;
@@ -306,17 +385,17 @@ const Reg = struct {
         return g.s.text(g.r.x + x, g.r.y + y, str, sty, g.r.w - x);
     }
     /// Right-aligned text ending at column `end` (exclusive).
-    fn textR(g: Reg, end: usize, y: usize, str: []const u8, sty: Style) void {
+    pub fn textR(g: Reg, end: usize, y: usize, str: []const u8, sty: Style) void {
         const n = ulen(str);
         if (n > end) return;
         _ = g.text(end - n, y, str, sty);
     }
-    fn sub(g: Reg, x: usize, y: usize, w: usize, h: usize) Reg {
+    pub fn sub(g: Reg, x: usize, y: usize, w: usize, h: usize) Reg {
         const cx = @min(x, g.r.w);
         const cy = @min(y, g.r.h);
         return .{ .s = g.s, .r = .{ .x = g.r.x + cx, .y = g.r.y + cy, .w = @min(w, g.r.w - cx), .h = @min(h, g.r.h - cy) } };
     }
-    fn graphAt(g: Reg, x: usize, y: usize, w: usize, h: usize, src: anytype, o: graph.Opts) void {
+    pub fn graphAt(g: Reg, x: usize, y: usize, w: usize, h: usize, src: anytype, o: graph.Opts) void {
         if (w == 0 or h == 0) return;
         if (x + w > g.r.w or y + h > g.r.h) {
             g.s.clipped += 1;
@@ -324,10 +403,10 @@ const Reg = struct {
         }
         graph.draw(g.s, g.r.x + x, g.r.y + y, w, h, src, o);
     }
-    fn meterAt(g: Reg, x: usize, y: usize, w: usize, pct: ?f64) void {
+    pub fn meterAt(g: Reg, x: usize, y: usize, w: usize, pct: ?f64) void {
         g.meterG(x, y, w, pct, T().cpu);
     }
-    fn meterG(g: Reg, x: usize, y: usize, w: usize, pct: ?f64, grad: graph.Grad) void {
+    pub fn meterG(g: Reg, x: usize, y: usize, w: usize, pct: ?f64, grad: graph.Grad) void {
         if (w == 0) return;
         if (x + w > g.r.w or y >= g.r.h) {
             g.s.clipped += 1;
@@ -341,10 +420,10 @@ const Reg = struct {
 /// Skinny terminals (under 40 columns): boxes keep only their top rule with
 /// its tags ("──┐cpu┌──── ↯15W ──"); no sides or bottom, so the content gets
 /// the full width and one more row.
-var bare = false;
+pub var bare = false;
 pub const bare_below: usize = 40;
 
-fn frame(s: *Screen, r: Rect, col: Ink) void {
+pub fn frame(s: *Screen, r: Rect, col: Ink) void {
     const g = Reg{ .s = s, .r = r };
     if (r.w < 2 or r.h < 2) return;
     if (bare) {
@@ -369,7 +448,7 @@ fn frame(s: *Screen, r: Rect, col: Ink) void {
 
 /// btop's box: frame plus "─┐cpu┌─" (title bold; no btop-style hotkey number, as no key selects a box); returns
 /// the inner region.
-fn box(s: *Screen, r: Rect, col: Ink, num: []const u8, title: []const u8) Reg {
+pub fn box(s: *Screen, r: Rect, col: Ink, num: []const u8, title: []const u8) Reg {
     const g = Reg{ .s = s, .r = r };
     if (r.w < 4 or r.h < 2) return g.sub(0, 0, 0, 0);
     frame(s, r, col);
@@ -379,9 +458,9 @@ fn box(s: *Screen, r: Rect, col: Ink, num: []const u8, title: []const u8) Reg {
 }
 
 /// A piece of a border tag: text and its style (hotkey letters in hi_fg).
-const Seg = struct { t: []const u8, st: Style };
+pub const Seg = struct { t: []const u8, st: Style };
 
-fn tagWidth(segs: []const Seg) usize {
+pub fn tagWidth(segs: []const Seg) usize {
     var n: usize = 2;
     for (segs) |sg| n += ulen(sg.t);
     return n;
@@ -389,7 +468,7 @@ fn tagWidth(segs: []const Seg) usize {
 
 /// "┐text┌" set into the top border (or "┘text└" into the bottom one) of r
 /// at column x; skipped when it does not fit. Returns its width (0 if not).
-fn tag(s: *Screen, r: Rect, x: usize, y: usize, col: Ink, segs: []const Seg, bottom: bool) usize {
+pub fn tag(s: *Screen, r: Rect, x: usize, y: usize, col: Ink, segs: []const Seg, bottom: bool) usize {
     const w = tagWidth(segs);
     if (x < 1 or x + w + 1 > r.w or w == 2) return 0;
     const g = Reg{ .s = s, .r = r };
@@ -401,14 +480,14 @@ fn tag(s: *Screen, r: Rect, x: usize, y: usize, col: Ink, segs: []const Seg, bot
 }
 
 /// A tag right-aligned to end before column `end`.
-fn tagR(s: *Screen, r: Rect, end: usize, y: usize, col: Ink, segs: []const Seg, bottom: bool) usize {
+pub fn tagR(s: *Screen, r: Rect, end: usize, y: usize, col: Ink, segs: []const Seg, bottom: bool) usize {
     const w = tagWidth(segs);
     if (end < w + 1) return 0;
     return tag(s, r, end - w, y, col, segs, bottom);
 }
 
 /// Text set into a border row of `r` at column x (skipped if it won't fit).
-fn borderText(s: *Screen, r: Rect, x: usize, y: usize, str: []const u8, sty: Style) void {
+pub fn borderText(s: *Screen, r: Rect, x: usize, y: usize, str: []const u8, sty: Style) void {
     const n = ulen(str);
     if (x < 1 or x + n + 1 > r.w) return;
     const g = Reg{ .s = s, .r = r };
@@ -474,7 +553,7 @@ fn track(app: *App, name: []const u8) Src {
 
 // ---------------------------------------------------------------- formatting
 
-fn fmt(buf: []u8, comptime f: []const u8, args: anytype) []const u8 {
+pub fn fmt(buf: []u8, comptime f: []const u8, args: anytype) []const u8 {
     return std.fmt.bufPrint(buf, f, args) catch "";
 }
 
@@ -504,7 +583,7 @@ fn mbps(buf: []u8, bps: f64) []const u8 {
     return fmt(buf, "{d:.2} Gbps", .{m / 1000});
 }
 
-fn mib(buf: []u8, v: f64) []const u8 {
+pub fn mib(buf: []u8, v: f64) []const u8 {
     return human(buf, v * 1048576, "");
 }
 
@@ -537,7 +616,9 @@ pub fn draw(app: *App) void {
     }
     // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
     _ = ng;
-    const p = plan(s.w, s.h, false, has_power);
+    const p = planWith(s.w, s.h, app.boxOpts(has_power));
+    app.pv.want_procs = false;
+    app.pv.want_sensors = false;
     bare = s.w < bare_below and p.kind == .narrow;
     if (p.kind == .ticker) return drawTicker(app);
     cpuBox(app, p.cpu, p.kind == .narrow or (p.kind == .strip and p.cpu.w < 90));
@@ -545,6 +626,8 @@ pub fn draw(app: *App) void {
     if (p.disks.h > 0) diskBox(app, p.disks);
     if (p.net.h > 0) netBox(app, p.net);
     if (p.power.h > 0) powerBox(app, p.power, &pw);
+    if (p.procs.h > 0) pbox.procBox(app, p.procs);
+    if (p.sensors.h > 0) pbox.sensorsBox(app, p.sensors);
     app.footer(p.footer_y, s.w);
     paintTheme(s);
 }
@@ -1837,7 +1920,35 @@ test "plan: boxes tile the screen at every size" {
         // wide and medium always show every box
         if (sz[0] >= 100) try testing.expect(p.disks.h > 0 and (p.gpu.h > 0) == hp[0] and (p.power.h > 0) == hp[1]);
         }
+        // with the process and sensors boxes, both ways of the `o` key
+        for ([_]Opts{ .{ .has_power = true, .procs = true, .sensors = true }, .{ .procs = true }, .{ .has_power = true, .sensors = true } }) |o0| for ([_]bool{ false, true }) |flip| {
+            var o = o0;
+            o.flip = flip;
+            const p = planWith(sz[0], sz[1], o);
+            var cover: [200 * 60]u8 = @splat(0);
+            for ([_]Rect{ p.cpu, p.mem, p.disks, p.net, p.gpu, p.power, p.procs, p.sensors }) |r| {
+                if (r.h == 0 or r.w == 0) continue;
+                try testing.expect(r.w >= 4 and r.h >= 3);
+                try testing.expect(r.x + r.w <= sz[0] and r.y + r.h <= p.footer_y);
+                for (r.y..r.y + r.h) |y| for (r.x..r.x + r.w) |x| {
+                    cover[y * 200 + x] += 1;
+                };
+            }
+            for (0..p.footer_y) |y| for (0..sz[0]) |x| try testing.expectEqual(@as(u8, 1), cover[y * 200 + x]);
+            const on = (p.procs.h > 0) or (p.sensors.h > 0);
+            switch (p.kind) {
+                // wide: on unless toggled off; medium: off unless toggled on
+                .wide => try testing.expectEqual(!flip, on),
+                .medium => try testing.expectEqual(flip, on),
+                else => if (flip) try testing.expect(!on),
+            }
+        };
     }
+    // narrow 60x40 has room for the process box after the others
+    try testing.expect(planWith(60, 40, .{ .has_power = true, .procs = true, .sensors = true }).procs.h >= 6);
+    // a strip 200 wide takes both
+    const sp = planWith(200, 14, .{ .has_power = true, .procs = true, .sensors = true });
+    try testing.expect(sp.procs.h > 0 and sp.sensors.h > 0);
     try testing.expectEqual(Kind.wide, plan(200, 55, true, true).kind);
     try testing.expectEqual(Kind.wide, plan(160, 50, true, true).kind);
     try testing.expectEqual(Kind.medium, plan(120, 40, true, true).kind);
@@ -1910,11 +2021,34 @@ pub fn fakeApp(gpa: std.mem.Allocator, cfg: *@import("config.zig").Config, mac: 
     return app;
 }
 
+/// Give a fake app the process and sensors boxes: the info keys a new
+/// daemon sends and one answer of each.
+pub fn fakePanels(app: *App) void {
+    var ib: [4096]u8 = undefined;
+    const cur = app.info.buf[0..app.info.len];
+    app.info.set(std.fmt.bufPrint(&ib, "{s}procs=cpu,mem,disk,energy\nsensors=1\n", .{cur}) catch unreachable);
+    var pb: [8192]u8 = undefined;
+    var n: usize = 0;
+    const head = "sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=37\nwindow=2.00\n\n";
+    @memcpy(pb[0..head.len], head);
+    n = head.len;
+    for (0..60) |i| {
+        const row = std.fmt.bufPrint(pb[n..], "{d}\tsecretuser\t{d}.5\t{d}\t{d}\t{d}\t-\t-\t{d}.25\tsshd-session\t/usr/sbin/sshd-session --token=hunter2 -D\n", .{ 1000 + i, 99 - i, (60 - i) * 1048576, i * 4096, i * 512, i % 7 }) catch break;
+        n += row.len;
+    }
+    app.pv.onProcs(app.gpa, pb[0..n]);
+    const sens = "t=1\n\ncpu\tk10temp Tctl\tC\t71.50\t95\ncpu\tk10temp Tccd1\tC\t68.00\ngpu\tRTX 3090 temperature\tC\t55\ndrives\tnvme0 Composite\tC\t41.85\t84.85\n" ++
+        "board\tgigabyte_wmi temp1\tC\t38\nfans\tnct6798 fan2\trpm\t1203\t2400\nvoltage\tnct6798 in0\tV\t1.218\npower\tCPU package\tW\t45.20\n" ++
+        "battery\tCharge\t%\t80\t100\nbattery\tState\t\tcharging\nbattery\tTime to full\tmin\t75\nother\tacpitz temp1\tC\t16.80\n";
+    app.pv.onSensors(app.gpa, sens);
+}
+
 pub fn freeApp(app: *App) void {
     const gpa = app.gpa;
     app.scr.deinit();
     app.dir.deinit();
     app.jobs.deinit();
+    app.pv.deinit(gpa);
     app.tracks.deinit();
     app.hosts.deinit(gpa);
     gpa.destroy(app);
@@ -1927,23 +2061,88 @@ test "btop layout writes stay inside their boxes at every size" {
     const sizes = [_][2]usize{ .{ 200, 55 }, .{ 160, 50 }, .{ 120, 40 }, .{ 80, 30 }, .{ 40, 60 }, .{ 60, 40 }, .{ 100, 24 }, .{ 150, 24 },
         // strip (bottom pane), sidebar, ticker and in-between sizes
         .{ 200, 10 }, .{ 160, 12 }, .{ 120, 16 }, .{ 100, 8 }, .{ 60, 20 }, .{ 48, 6 }, .{ 24, 50 }, .{ 34, 40 }, .{ 16, 30 }, .{ 30, 12 }, .{ 120, 4 }, .{ 80, 3 }, .{ 20, 2 } };
-    for ([_]bool{ false, true }) |mac| {
+    for ([_]bool{ false, true }) |mac| for ([_]u8{ 0, 1, 2 }) |pmode| {
         const app = try fakeApp(gpa, &cfg, mac);
         defer freeApp(app);
+        // 0: an old daemon (no panels); 1: panels as default; 2: `o` pressed
+        if (pmode > 0) fakePanels(app);
+        app.panels_flip = pmode == 2;
         for (sizes) |sz| {
             try app.scr.resize(sz[0], sz[1]);
             app.scr.clear();
             app.scr.clipped = 0;
             draw(app);
-            if (app.scr.clipped != 0) std.debug.print("clipped writes at {d}x{d} mac={}: {d}\n", .{ sz[0], sz[1], mac, app.scr.clipped });
+            if (app.scr.clipped != 0) std.debug.print("clipped writes at {d}x{d} mac={} panels={d}: {d}\n", .{ sz[0], sz[1], mac, pmode, app.scr.clipped });
             try testing.expectEqual(@as(usize, 0), app.scr.clipped);
             // the CPU box has its rounded corner and the last row is used
             // (footer, or a box bottom in short panes); the ticker is unboxed
             const want: u21 = if (sz[0] < bare_below and sz[1] >= 6 and plan(sz[0], sz[1], false, true).kind == .narrow) 0x2500 else 0x256D;
             if (sz[1] >= 6) try testing.expectEqual(want, app.scr.back[0].ch);
             if (sz[1] >= 6 and sz[0] >= bare_below) try testing.expect(app.scr.back[(sz[1] - 1) * sz[0]].ch != ' ');
+            // the boxes show their rows wherever the layout gave them room
+            const p = planWith(sz[0], sz[1], app.boxOpts(true));
+            if (p.procs.h >= 4 and p.procs.w >= 30 and !screenHas(&app.scr, "sshd-session")) {
+                std.debug.print("no process rows at {d}x{d} mac={} panels={d}\n", .{ sz[0], sz[1], mac, pmode });
+                var line: [4096]u8 = undefined;
+                for (0..app.scr.h) |y| {
+                    var n: usize = 0;
+                    for (0..app.scr.w) |x| n += std.unicode.utf8Encode(app.scr.back[y * app.scr.w + x].ch, line[n..][0..4]) catch 0;
+                    std.debug.print("{s}\n", .{line[0..n]});
+                }
+                return error.TestUnexpectedResult;
+            }
+            if (p.sensors.h >= 3 and p.sensors.w >= 24) try testing.expect(screenHas(&app.scr, "cpu"));
         }
-    }
+    };
+}
+
+test "process box: sort keys, scrolling, only offered keys shown" {
+    const gpa = testing.allocator;
+    var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try fakeApp(gpa, &cfg, false);
+    defer freeApp(app);
+    fakePanels(app);
+    try app.scr.resize(200, 55);
+    app.scr.clear();
+    draw(app);
+    try testing.expect(app.pv.want_procs and app.pv.want_sensors);
+    try testing.expect(screenHas(&app.scr, "c cpu"));
+    try testing.expect(screenHas(&app.scr, "e energy"));
+    try testing.expect(!screenHas(&app.scr, "n net")); // not offered by this host
+    try testing.expect(screenHas(&app.scr, "W est"));
+    try testing.expect(screenHas(&app.scr, "37 other users"));
+    try testing.expect(screenHas(&app.scr, "↑↓ 1-"));
+    // keys: m sorts by memory, n (not offered) does nothing, ↓ scrolls
+    try testing.expect(app.pv.onKey('m', &app.info));
+    try testing.expect(!app.pv.onKey('n', &app.info));
+    try testing.expectEqual(@import("procs.zig").Key.mem, app.pv.key);
+    app.pv.scrollBy(5);
+    try testing.expectEqual(@as(usize, 5), app.pv.scroll);
+    app.pv.scrollBy(-100);
+    try testing.expectEqual(@as(usize, 0), app.pv.scroll);
+    app.pv.scrollBy(10_000); // clamped to the last page
+    try testing.expect(app.pv.scroll + app.pv.visible <= 412);
+    app.scr.clear();
+    app.scr.clipped = 0;
+    draw(app);
+    try testing.expectEqual(@as(usize, 0), app.scr.clipped);
+}
+
+test "classic and fleet views do not ask for processes or sensors" {
+    const gpa = testing.allocator;
+    var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try fakeApp(gpa, &cfg, true);
+    defer freeApp(app);
+    fakePanels(app);
+    app.style = .classic;
+    try app.scr.resize(200, 55);
+    app.pv.want_procs = false;
+    app.pv.want_sensors = false;
+    app.scr.clear();
+    app.draw();
+    try testing.expect(!app.pv.want_procs and !app.pv.want_sensors);
 }
 
 test "btop boxes do not move when values change" {
@@ -2105,6 +2304,7 @@ test "privacy modes hide names, then hardware" {
     const app = try fakeApp(gpa, &cfg, false);
     defer freeApp(app);
     defer tui.privacy = 0;
+    fakePanels(app);
     for ([_]tui.Style_{ .btop, .classic }) |sty| {
         app.style = sty;
         for ([_][2]usize{ .{ 200, 55 }, .{ 120, 40 }, .{ 60, 40 }, .{ 160, 12 } }) |sz| {
@@ -2118,10 +2318,18 @@ test "privacy modes hide names, then hardware" {
                     try testing.expect(screenHas(&app.scr, "gpu-box"));
                     try testing.expect(screenHas(&app.scr, "Ryzen"));
                 }
+                if (lvl == 0 and sty == .btop and sz[0] == 200) {
+                    try testing.expect(screenHas(&app.scr, "secretus"));
+                    try testing.expect(screenHas(&app.scr, "--token"));
+                }
                 if (lvl >= 1) {
                     try testing.expect(!screenHas(&app.scr, "gpu-box"));
                     try testing.expect(!screenHas(&app.scr, "192.168"));
+                    // process owners and command lines
+                    try testing.expect(!screenHas(&app.scr, "secretus"));
+                    try testing.expect(!screenHas(&app.scr, "--token"));
                 }
+                if (lvl >= 2) try testing.expect(!screenHas(&app.scr, "sshd")); // program names
                 if (lvl >= 2) {
                     try testing.expect(!screenHas(&app.scr, "Ryzen"));
                     try testing.expect(!screenHas(&app.scr, "RTX"));
@@ -2132,3 +2340,4 @@ test "privacy modes hide names, then hardware" {
         }
     }
 }
+
