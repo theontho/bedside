@@ -2,6 +2,7 @@
 // with valid CRCs and wild deltas, and float formatting against Zig output.
 package vitals
 
+import "base:runtime"
 import "core:math/rand"
 import "core:mem"
 import "core:sys/posix"
@@ -597,4 +598,50 @@ test_fmt_float_corpus :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, bad == 0, "%d mismatches in %d values", bad, n)
 	testing.expect(t, n > 0)
+}
+
+// Without a daemon the TUI samples this machine (host 0) and says so; once
+// the daemon's socket accepts again it drops the local sampler.
+@(test)
+tui_local_fallback_without_daemon :: proc(t: ^testing.T) {
+	// the app outlives the test (as in run_tui): keep it off the leak tracker
+	context.allocator = runtime.heap_allocator()
+	cfg := new(Config)
+	config_defaults(cfg)
+	dir := tprintf("/tmp/vitals-odin-local-%d", posix.getpid())
+	posix.mkdir(strings.clone_to_cstring(dir, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR})
+	sock := tprintf("%s/sock", dir)
+	app := new(App)
+	app.cfg = cfg
+	app.loaded = -1
+	app.interval_s = 1
+	app.wake = {-1, -1}
+	app.dir = dir_new()
+	dir_reset(app.dir, 0)
+	app.tracks = tracks_new()
+	jobs_init(&app.jobs)
+	append(&app.hosts, Host{name = "local", addr = sock})
+	app_connect_host(app)
+	testing.expect(t, app.local != nil, "no local sampler without a daemon")
+	testing.expect(t, strings.contains(app_status(app), "sampling locally"), app_status(app))
+	_, loading := app_loading_msg(app)
+	testing.expect(t, !loading, "panels say loading while sampling locally")
+	src, _ := tinfo_get(&app.info, "source")
+	testing.expect_value(t, src, "local")
+	local_sample(app)
+	testing.expect(t, app.have_data)
+	testing.expect(t, dir_get(app.dir, "cpu") != nil || dir_has(app.dir, "cpu"), "no cpu series")
+	// a daemon appears (a listener that never answers is enough to connect)
+	fd := posix.socket(.UNIX, .STREAM)
+	sa: posix.sockaddr_un
+	sa.sun_family = .UNIX
+	copy(sa.sun_path[:], sock)
+	testing.expect(t, posix.bind(fd, (^posix.sockaddr)(&sa), size_of(sa)) == .OK)
+	testing.expect(t, posix.listen(fd, 4) == .OK)
+	app_connect_host(app)
+	testing.expect(t, app.local == nil, "still sampling locally with a daemon")
+	testing.expect(t, app.conn != nil)
+	posix.close(fd)
+	posix.unlink(strings.clone_to_cstring(sock, context.temp_allocator))
+	posix.rmdir(strings.clone_to_cstring(dir, context.temp_allocator))
 }
