@@ -194,6 +194,14 @@ proc resize*(s: Screen, w, h: int) =
   s.h = h
   s.full = true
 
+proc resizeGrid*(s: Screen, w, h: int) =
+  ## A grid drawn into but never flushed (the host view's page taller than
+  ## the window): no front buffer.
+  if w == s.w and h == s.h: return
+  s.back = newSeq[Cell](w * h)
+  s.w = w
+  s.h = h
+
 proc clear*(s: Screen) =
   for c in s.back.mitems: c = blankCell
 
@@ -282,13 +290,50 @@ proc flush*(s: Screen, fd: cint): int =
 
 # ---------------------------------------------------------------- terminal mode
 
+const
+  mouseOn* = "\e[?1000h\e[?1002h\e[?1006h"
+    ## Mouse reporting: presses and releases (1000), motion while a button is
+    ## held (1002, touch drags), SGR coordinates (1006: no 223-column limit,
+    ## releases say which button). Wheel and swipe arrive as buttons 64/65.
+  mouseOff* = "\e[?1006l\e[?1002l\e[?1000l"
+  screenOn* = "\e[?1049h\e[?25l"
+  screenOff* = "\e[0m\e[?25h\e[?1049l"
+
 type
   Term* = object
     fdIn*, fdOut*: cint
     saved: Termios
     haveSaved: bool
+    mouse*: bool        ## mouse reporting wanted (unless --no-mouse / mouse = false)
+    mouseActive*: bool  ## mouse reporting is on now (leave turns it off)
+    active*: bool       ## in the alternate screen with the raw mode set
 
 proc initTerm*(): Term = Term(fdIn: 0, fdOut: 1)
+
+proc rawWrite(fd: cint, s: static string) =
+  ## Constant bytes, no allocation: usable from signal handlers.
+  var off = 0
+  while off < s.len:
+    let r = posix.write(fd, cast[pointer](cast[uint](cstring(s)) + uint(off)), s.len - off)
+    if r <= 0:
+      if r < 0 and errno == EINTR: continue
+      return
+    off += r
+
+proc enterTty*(t: var Term, outTty: bool) =
+  ## Raw mode, alternate screen, hidden cursor and (on a terminal, when
+  ## wanted) mouse reporting. Also used on SIGCONT: the saved mode stays the
+  ## one from before the first enter.
+  if t.haveSaved:
+    var tio = t.saved
+    tio.c_lflag = tio.c_lflag and not Cflag(ICANON or ECHO)
+    tio.c_cc[VMIN] = char(1)
+    tio.c_cc[VTIME] = char(0)
+    discard tcSetAttr(t.fdIn, TCSAFLUSH, addr tio)
+  t.mouseActive = t.mouse and outTty
+  t.active = true
+  if t.mouseActive: rawWrite(t.fdOut, screenOn & mouseOn)
+  else: rawWrite(t.fdOut, screenOn)
 
 proc enter*(t: var Term) =
   if isatty(t.fdIn) != 0:
@@ -296,14 +341,18 @@ proc enter*(t: var Term) =
     if tcGetAttr(t.fdIn, addr tio) == 0:
       t.saved = tio
       t.haveSaved = true
-      tio.c_lflag = tio.c_lflag and not Cflag(ICANON or ECHO)
-      tio.c_cc[VMIN] = char(1)
-      tio.c_cc[VTIME] = char(0)
-      discard tcSetAttr(t.fdIn, TCSAFLUSH, addr tio)
-  discard writeAllFd(t.fdOut, "\e[?1049h\e[?25l")
+  t.enterTty(isatty(t.fdOut) != 0)
 
 proc leave*(t: var Term) =
-  discard writeAllFd(t.fdOut, "\e[0m\e[?25h\e[?1049l")
+  ## Undo enter: mouse reporting off first (a terminal never stays in mouse
+  ## mode), then the main screen, the cursor and the saved mode. Idempotent
+  ## and async-signal-safe (write and tcsetattr only): also used from the
+  ## signal and crash paths.
+  if not t.active: return
+  if t.mouseActive: rawWrite(t.fdOut, mouseOff & screenOff)
+  else: rawWrite(t.fdOut, screenOff)
+  t.mouseActive = false
+  t.active = false
   if t.haveSaved: discard tcSetAttr(t.fdIn, TCSAFLUSH, addr t.saved)
 
 proc size*(t: Term): (int, int) =
