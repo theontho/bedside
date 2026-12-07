@@ -2,15 +2,8 @@
 
 import std/[os, posix, strutils]
 import sys, config, daemon, status, report, dev
-when defined(stubJobs): import jobs_stub as jobs
-else: import jobs
-when not defined(stubTui): import tui
-else:
-  type TuiOpts = object
-    dumpSpec, styleOverride: string
-    dumpAnsi, dumpJobs, fleetStart: bool
-    dumpZoom, privacy: int
-  proc runTui(cfg: Config, host: string, o: TuiOpts) = eprint("vitals: TUI not built (stubTui)\n")
+import jobs
+import tui
 
 const usage = """vitals: compact system stats daemon and TUI
 

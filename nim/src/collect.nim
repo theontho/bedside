@@ -11,24 +11,9 @@
 ##   var profileEnabled*: bool
 
 import sys
-when not defined(stubCollector) and isLinux:
+when isLinux:
   import collect_linux
   export collect_linux
-elif not defined(stubCollector):
+else:
   import collect_macos
   export collect_macos
-else:
-  # placeholder until the platform collector lands (development only)
-  import series
-  type
-    Shared* = object
-      dtS*, busyUs*, pkgW*: float64
-      gpuW*: array[8, float64]
-    Collector* = ref object
-      shared*: Shared
-  var profileEnabled*: bool
-  proc newCollector*(reg: Registry): Collector = Collector()
-  proc sample*(c: Collector, s: var Sample) = discard
-  proc info*(c: Collector, outp: var string) = discard
-  proc close*(c: Collector) = discard
-  proc profileReport*(c: Collector, n: int): string = ""

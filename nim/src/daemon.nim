@@ -3,8 +3,7 @@
 
 import std/[posix, strutils]
 import sys, series, store, db, proto, config, collect, plug
-when defined(stubJobs): import jobs_stub as jobs
-else: import jobs
+import jobs
 
 var stopFlag {.volatile.}: bool
 

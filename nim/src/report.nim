@@ -6,8 +6,7 @@
 
 import std/[algorithm, json, math, strutils, posix]
 import sys, codec, proto, store, series, config, energy
-when defined(stubJobs): import jobs_stub as jobs
-else: import jobs
+import jobs
 
 const maxBuckets = 50_000
   ## Max buckets per series fetched for statistics.
