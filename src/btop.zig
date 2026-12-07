@@ -2219,6 +2219,77 @@ test "classic and fleet views do not ask for processes or sensors" {
     try testing.expect(!app.pv.want_procs and !app.pv.want_sensors);
 }
 
+test "leaving the btop view stops the process and sensor requests" {
+    // regression: want_procs was reset only when the btop view drew, so after
+    // `b` (classic) or `j` (jobs) the TUI kept asking every interval
+    const gpa = testing.allocator;
+    var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try fakeApp(gpa, &cfg, false);
+    defer freeApp(app);
+    fakePanels(app);
+    try app.scr.resize(200, 55);
+    app.draw();
+    try testing.expect(app.pv.want_procs and app.pv.want_sensors);
+    app.style = .classic;
+    app.draw();
+    try testing.expect(!app.pv.want_procs and !app.pv.want_sensors);
+    app.style = .btop;
+    app.draw();
+    try testing.expect(app.pv.want_procs);
+    app.show_jobs = true;
+    app.draw();
+    try testing.expect(!app.pv.want_procs and !app.pv.want_sensors);
+    app.show_jobs = false;
+    // `o` hides the boxes
+    app.panels_flip = true;
+    app.draw();
+    try testing.expect(!app.pv.want_procs and !app.pv.want_sensors);
+    app.panels_flip = false;
+    app.draw();
+    try testing.expect(app.pv.want_procs);
+    // too small to draw anything
+    try app.scr.resize(10, 1);
+    app.draw();
+    try testing.expect(!app.pv.want_procs and !app.pv.want_sensors);
+}
+
+test "process box below 35 columns: the header lines up with the rows" {
+    // regression: without the pid column the header drew its titles from
+    // x = 0 and then wrote "Program" over them
+    const gpa = testing.allocator;
+    var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try fakeApp(gpa, &cfg, false);
+    defer freeApp(app);
+    fakePanels(app);
+    for ([_]usize{ 22, 28, 30, 34, 36, 40, 60 }) |w| {
+        try app.scr.resize(w, 12);
+        app.scr.clear();
+        pbox.procBox(app, .{ .x = 0, .y = 0, .w = w, .h = 12 });
+        var hb: [512]u8 = undefined;
+        var rb: [512]u8 = undefined;
+        const head = screenRow(&app.scr, 1, &hb);
+        const row = screenRow(&app.scr, 2, &rb);
+        // fakePanels' first row: cpu 99.5, name sshd-session
+        const hc = std.mem.indexOf(u8, head, "Cpu%") orelse return error.TestUnexpectedResult;
+        const rc = std.mem.indexOf(u8, row, "99.5") orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(hc, rc);
+        const hp = std.mem.indexOf(u8, head, "Program") orelse return error.TestUnexpectedResult;
+        const rp = std.mem.indexOf(u8, row, "sshd-session") orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(hp, rp);
+    }
+}
+
+/// One screen row as ASCII ('?' for anything else), for column checks.
+fn screenRow(sc: *const Screen, y: usize, buf: []u8) []const u8 {
+    for (0..sc.w) |x| {
+        const ch = sc.back[y * sc.w + x].ch;
+        buf[x] = if (ch < 128) @intCast(ch) else '?';
+    }
+    return buf[0..sc.w];
+}
+
 test "btop boxes do not move when values change" {
     const gpa = testing.allocator;
     var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };

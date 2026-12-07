@@ -1836,6 +1836,10 @@ pub const App = struct {
         app.vmax = 0;
         app.vpage = 0;
         app.procs_on_screen = false;
+        // the boxes drawn below ask again: none shown (classic, jobs, fleet,
+        // `o`, too small) means no process or sensor requests
+        app.pv.want_procs = false;
+        app.pv.want_sensors = false;
         const tiny = if (app.style == .btop and !app.show_jobs) (s.w < 16 or s.h < 2) else (s.w < 20 or s.h < 5);
         if (tiny) {
             _ = s.text(0, 0, "vitals: too small", Style.dim_, s.w);
