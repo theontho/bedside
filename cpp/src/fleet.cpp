@@ -9,8 +9,13 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstring>
+
+#include <pthread.h>
 
 #include "btheme.hpp"
+#include "parse.hpp"
+#include "procs.hpp"
 
 namespace vitals {
 
@@ -34,15 +39,60 @@ void schedule(FHost& h) {
 
 void failed(FHost& h) {
     h.pend.reset();
+    h.res.reset();  // a lookup in flight is abandoned (its thread frees it)
     schedule(h);
 }
 
-void lost(FHost& h) {
+void* resolve_thread(void* arg) {
+    // the thread's own reference: the lookup outlives an abandoning fleet
+    std::unique_ptr<std::shared_ptr<Resolve>> r(static_cast<std::shared_ptr<Resolve>*>(arg));
+    (*r)->lookup();
+    (*r)->done.store(true, std::memory_order_release);
+    return nullptr;
+}
+
+}  // namespace
+
+std::shared_ptr<Resolve> Resolve::start(std::string host_, std::string port_) {
+    auto r = std::make_shared<Resolve>();
+    r->host = std::move(host_);
+    r->port = std::move(port_);
+    auto* ref = new std::shared_ptr<Resolve>(r);
+    pthread_t th{};
+    if (pthread_create(&th, nullptr, resolve_thread, ref) != 0) {
+        delete ref;
+        // no thread: resolve here (blocking, as before)
+        r->lookup();
+        r->done.store(true, std::memory_order_release);
+        return r;
+    }
+    pthread_detach(th);
+    return r;
+}
+
+void Resolve::lookup() {
+    struct addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    struct addrinfo* res = nullptr;
+    if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || res == nullptr) return;
+    ScopeExit free_res([&] { freeaddrinfo(res); });
+    for (struct addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
+        if (n == kMaxAddrs) break;
+        if (ai->ai_addr == nullptr || ai->ai_addrlen > sizeof(sockaddr_storage)) continue;
+        addrs[n] = sockaddr_storage{};
+        std::memcpy(&addrs[n], ai->ai_addr, ai->ai_addrlen);
+        lens[n] = ai->ai_addrlen;
+        fams[n] = ai->ai_family;
+        n++;
+    }
+}
+
+void Fleet::lost(FHost& h) {
     h.conn.reset();
     schedule(h);
 }
 
-void established(FHost& h, Fd fd) {
+void Fleet::established(FHost& h, Fd fd) {
     h.conn.emplace(std::move(fd));
     std::string b;
     { FrameBuilder f(b, 'i'); }
@@ -52,6 +102,7 @@ void established(FHost& h, Fd fd) {
         return;
     }
     h.state = FState::Live;
+    h.live_seen = false;
     h.prefilled = false;
     h.filled = false;
     h.backoff_ms = 0;
@@ -59,14 +110,61 @@ void established(FHost& h, Fd fd) {
     h.last_frame_ns = mono_ns();
 }
 
-void start_connect(FHost& h) {
+// A finished lookup: connect to its first address.
+void Fleet::take_resolve(FHost& h) {
+    if (!h.res || !h.res->done.load(std::memory_order_acquire)) return;
+    const Resolve& r = *h.res;
+    h.n_addrs = r.n;
+    h.addrs = r.addrs;
+    h.lens = r.lens;
+    h.fams = r.fams;
+    h.res.reset();
+    h.addr_i = 0;
+    connect_next(h);
+}
+
+// Non-blocking connect to the next address of the lookup; every address
+// failed: down (retried with backoff).
+void Fleet::connect_next(FHost& h) {
+    for (; h.addr_i < h.n_addrs; h.addr_i++) {
+        const size_t i = h.addr_i;
+        Fd fd(::socket(h.fams[i], SOCK_STREAM, 0));
+        if (!fd) continue;
+        fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
+        const int fl = fcntl(fd.get(), F_GETFL);
+        fcntl(fd.get(), F_SETFL, fl | O_NONBLOCK);
+        const int cr = ::connect(fd.get(), reinterpret_cast<const sockaddr*>(&h.addrs[i]), h.lens[i]);
+        const int err = errno;
+        if (cr == 0) {
+            fcntl(fd.get(), F_SETFL, fl);
+            established(h, std::move(fd));
+            return;
+        }
+        if (err != EINPROGRESS) continue;
+        h.pend = std::move(fd);
+        h.pend_until_ns = mono_ns() + 3000000000ull;
+        return;
+    }
+    failed(h);
+}
+
+// The pending connect failed or timed out: the next address, if any.
+void Fleet::pend_failed(FHost& h) {
+    h.pend.reset();
+    h.addr_i++;
+    connect_next(h);
+}
+
+namespace {
+
+void start_connect(Fleet& f, FHost& h) {
     h.state = FState::Connecting;
     std::string_view addr = h.addr;
     std::string_view path = addr.starts_with("unix:") ? addr.substr(5) : addr;
     if (!path.empty() && (path[0] == '/' || path[0] == '.')) {
         auto fd = proto_connect(addr);
         if (!fd) failed(h);
-        else established(h, std::move(*fd));
+        else f.established(h, std::move(*fd));
         return;
     }
     size_t colon = addr.rfind(':');
@@ -79,36 +177,10 @@ void start_connect(FHost& h) {
     std::string_view hp = host;
     while (!hp.empty() && (hp.front() == '[' || hp.front() == ']')) hp.remove_prefix(1);
     while (!hp.empty() && (hp.back() == ']' || hp.back() == '[')) hp.remove_suffix(1);
-    std::string hs(hp);
-    struct addrinfo hints{};
-    hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo* res = nullptr;
-    if (getaddrinfo(hs.c_str(), port.c_str(), &hints, &res) != 0 || res == nullptr) {
-        failed(h);
-        return;
-    }
-    ScopeExit free_res([&] { freeaddrinfo(res); });
-    Fd fd(::socket(res->ai_family, SOCK_STREAM, 0));
-    if (!fd) {
-        failed(h);
-        return;
-    }
-    fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
-    int fl = fcntl(fd.get(), F_GETFL);
-    fcntl(fd.get(), F_SETFL, fl | O_NONBLOCK);
-    int cr = ::connect(fd.get(), res->ai_addr, res->ai_addrlen);
-    int err = errno;
-    if (cr == 0) {
-        fcntl(fd.get(), F_SETFL, fl);
-        established(h, std::move(fd));
-        return;
-    }
-    if (err != EINPROGRESS) {
-        failed(h);
-        return;
-    }
-    h.pend = std::move(fd);
-    h.pend_until_ns = mono_ns() + 3000000000ull;
+    // resolved again on every attempt (addresses change); the answer is
+    // picked up by tick()
+    h.res = Resolve::start(std::string(hp), port);
+    h.pend_until_ns = mono_ns() + 10000000000ull;
 }
 
 OptD ram_pct(const Look& l) {
@@ -175,7 +247,26 @@ void on_directory(FHost& h, std::string_view p) {
     h.dir.index();
 }
 
-void on_live(FHost& h, std::string_view p) {
+}  // namespace
+
+namespace {
+
+// The busiest process, from a `p` answer of one row.
+void on_top(FHost& h, std::string_view payload) {
+    procs::Header hdr;
+    auto rows = procs::parse(payload, hdr, 1);
+    if (rows.empty()) {
+        h.top_name.clear();
+        return;
+    }
+    // Zig copies ucut(name, 32) into a 32-byte buffer: also cut to 32 bytes
+    h.top_name = std::string(utf8_prefix(ucut(rows[0].name, 32), 32));
+    h.top_cpu = rows[0].cpu;
+}
+
+}  // namespace
+
+void Fleet::on_live(FHost& h, std::string_view p) {
     Reader r(p);
     auto t = r.i64();
     auto n = t ? r.u16() : std::nullopt;
@@ -187,10 +278,9 @@ void on_live(FHost& h, std::string_view p) {
     }
     h.last_t = *t;
     h.have = true;
+    h.live_seen = true;
     Fleet::push_hist(h);
 }
-
-}  // namespace
 
 std::string FHost::label() const { return masked(1, "host ", idx + 1, info.get("host").value_or(name)); }
 
@@ -202,6 +292,7 @@ Fleet::Fleet(std::span<const HostCfg> hs) {
         hosts[i].addr = hs[i].addr;
         hosts[i].idx = i;
     }
+    extra = hs.size() - n;
 }
 
 void Fleet::open() {
@@ -209,7 +300,7 @@ void Fleet::open() {
     for (FHost& h : hosts) {
         h.backoff_ms = 0;
         h.reconnect_at_ns = 0;
-        if (!h.conn && !h.pend && !h.dup) start_connect(h);
+        if (!h.conn && !h.pend && !h.res && !h.dup) start_connect(*this, h);
     }
 }
 
@@ -218,6 +309,7 @@ void Fleet::close() {
     for (FHost& h : hosts) {
         h.conn.reset();
         h.pend.reset();
+        h.res.reset();  // abandoned: its thread frees it
         h.reconnect_at_ns = 0;
         h.state = FState::Idle;
     }
@@ -276,6 +368,7 @@ void Fleet::drain(FHost& h) {
             break;
         case 'L': on_live(h, fr->payload); break;
         case 'R': on_result(h, fr->payload); break;
+        case 'P': on_top(h, fr->payload); break;
         case 'I': {
             h.info.set(fr->payload);
             // remote value: clamped (Zig 4b59f09 panicked on huge values)
@@ -299,7 +392,7 @@ bool Fleet::handle(std::span<const pollfd> pfds) {
             socklen_t elen = sizeof err;
             getsockopt(h.pend.get(), SOL_SOCKET, SO_ERROR, &err, &elen);
             if (err != 0 || (pfds[k].revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                failed(h);
+                pend_failed(h);
                 continue;
             }
             Fd fd = std::move(h.pend);
@@ -329,9 +422,23 @@ bool Fleet::tick() {
     bool changed = false;
     for (FHost& h : hosts) {
         if (h.dup) continue;
+        if (h.res) {
+            take_resolve(h);
+            if (!h.res) {
+                changed = true;
+            } else if (now >= h.pend_until_ns) {
+                failed(h);  // a lookup that does not finish
+                changed = true;
+            }
+        }
         if (h.pend && now >= h.pend_until_ns) {
-            failed(h);
+            pend_failed(h);
             changed = true;
+        }
+        if (h.conn && h.have && !h.info.get("procs").value_or("").empty() && subz(now, h.top_req_ns) >= 5000000000ull) {
+            h.top_req_ns = now;
+            static constexpr char req[8] = {4, 0, 0, 0, 'p', 0, 1, 0};  // cpu, n = 1
+            (void)h.conn->send(std::string_view(req, sizeof req));
         }
         if (h.conn) {
             uint64_t quiet = std::max<uint64_t>(3ull * h.interval_s * 1000000000ull, 10000000000ull);
@@ -340,9 +447,9 @@ bool Fleet::tick() {
                 changed = true;
             }
         }
-        if (!h.conn && !h.pend && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns) {
+        if (!h.conn && !h.pend && !h.res && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns) {
             h.reconnect_at_ns = 0;
-            start_connect(h);
+            start_connect(*this, h);
             changed = true;
         }
     }
@@ -356,6 +463,8 @@ int Fleet::timeout_ms() const {
     for (const FHost& h : hosts) {
         if (h.reconnect_at_ns != 0) t = std::min(t, h.reconnect_at_ns > now ? h.reconnect_at_ns - now : 0);
         if (h.pend) t = std::min(t, h.pend_until_ns > now ? h.pend_until_ns - now : 0);
+        // a lookup is checked for its answer every 50 ms
+        if (h.res) t = std::min<uint64_t>(t, 50000000ull);
     }
     return static_cast<int>(t / 1000000ull + 1);
 }
@@ -364,16 +473,23 @@ void Fleet::gather(uint64_t ms) {
     uint64_t until = mono_ns() + ms * 1000000ull;
     std::array<pollfd, kMaxHosts> pfds{};
     while (mono_ns() < until) {
-        bool done = std::ranges::all_of(
-            hosts, [](const FHost& h) { return h.dup || (h.have && h.filled) || h.state == FState::Down; });
+        bool done = true, resolving = false;
+        for (FHost& h : hosts) {
+            if (!h.dup && !(h.live_seen && h.filled) && h.state != FState::Down) done = false;
+            if (h.res) {
+                take_resolve(h);
+                resolving = resolving || h.res != nullptr;
+            }
+        }
         if (done) break;
         size_t n = fds(pfds);
-        if (n == 0) break;
-        ::poll(pfds.data(), static_cast<nfds_t>(n), 100);
+        if (n == 0 && !resolving) break;
+        ::poll(pfds.data(), static_cast<nfds_t>(n), resolving ? 20 : 100);
         handle(std::span(pfds).first(n));
+        // only pending-connect timeouts here: no reconnects in a dump
         uint64_t now = mono_ns();
         for (FHost& h : hosts)
-            if (h.pend && now >= h.pend_until_ns) failed(h);
+            if (h.pend && now >= h.pend_until_ns) pend_failed(h);
     }
 }
 
@@ -517,13 +633,17 @@ std::string state_label(const FHost& h, bool& warn) {
     warn = false;
     switch (h.state) {
     case FState::Live:
-        if (h.have) {
+        if (h.have && h.live_seen) {
             uint64_t age = subz(now, h.last_frame_ns) / 1000000000ull;
             if (age > 2ull * h.interval_s) {
                 warn = true;
                 return std::format("{}s ago", age);
             }
             return "live";
+        }
+        if (h.have) {
+            warn = true;
+            return "reconnected · waiting…";
         }
         return "loading…";
     case FState::Connecting: return "connecting…";
@@ -637,6 +757,10 @@ void info_row(const FReg& g, const FHost& h) {
     if (disk) parts.push_back(fmtc(48, "disk {}%", zd(*disk, 0)));
     if (tmax) parts.push_back(fmtc(48, "max {}°C", zd(*tmax, 0)));
     if (OptD l = d.get("load1")) parts.push_back(fmtc(48, "load {}", zd(*l, 1)));
+    // the busiest process (its name hidden at privacy 2)
+    if (!h.top_name.empty() && h.top_cpu)
+        parts.push_back(g_privacy >= 2 ? fmtc(48, "top {}%", zd(*h.top_cpu, 0))
+                                       : fmtc(48, "top {} {}%", h.top_name, zd(*h.top_cpu, 0)));
     size_t x = 0;
     for (size_t i = 0; i < parts.size(); i++) {
         size_t sep = i > 0 ? 3 : 0;
@@ -756,45 +880,83 @@ void host_box(Screen& s, FRect r, const FHost& h, size_t i) {
 
 }  // namespace
 
-void Fleet::draw(Screen& s, std::string_view status) const {
+Grid grid_for(size_t w, size_t h, size_t n, size_t scroll) {
+    // columns: in a short pane (under 24 rows) the hosts sit side by side, as
+    // many as get 32 columns each, like the host view's strip; otherwise two
+    // on wide screens, or when one column would leave boxes shorter than
+    // their content
+    Grid g;
+    g.footer = h >= 12;
+    g.avail = g.footer ? h - 1 : h;
+    if (n == 0) g.cols = 1;
+    else if (h < 24) g.cols = std::clamp<size_t>(w / 32, 1, n);
+    else g.cols = n >= 2 && (w >= 160 || (w >= 100 && g.avail / n < 6)) ? 2 : 1;
+    g.rows = (n + g.cols - 1) / g.cols;
+    g.vis = g.rows;
+    if (g.rows > 0 && g.avail / g.rows < kCardMin) {
+        // a short pane that scrolls gets a footer row for the "more" counts
+        if (!g.footer && h >= 4) {
+            g.footer = true;
+            g.avail = h - 1;
+        }
+        g.vis = std::clamp<size_t>(g.avail / kCardMin, 1, g.rows);
+    }
+    g.first = minz(scroll, g.rows - g.vis);
+    return g;
+}
+
+void Fleet::draw(Screen& s, std::string_view status, Hits* hits) {
     std::vector<const FHost*> vis;
     for (const FHost& h : hosts)
         if (!h.dup) vis.push_back(&h);
-    size_t nv = vis.size();
-    bool footer = s.h >= 12;
-    size_t avail_h = footer ? subz(s.h, 1) : s.h;
-    size_t shown = nv;
-    size_t cols = 1;
-    if (nv == 0) cols = 1;
-    else if (s.h < 24) cols = std::clamp<size_t>(s.w / 32, 1, nv);
-    else cols = nv >= 2 && (s.w >= 160 || (s.w >= 100 && avail_h / nv < 6)) ? 2 : 1;
-    size_t rows = (shown + cols - 1) / maxz(cols, 1);
-    while (rows > 0 && avail_h / rows < 3) {
-        shown -= minz(shown, cols);
-        rows = (shown + cols - 1) / cols;
-    }
+    const size_t nv = vis.size();
+    const Grid g = grid_for(s.w, s.h, nv, scroll);
+    grid = g;
+    scroll = g.first;
     size_t y = 0;
-    for (size_t ri = 0; ri < rows; ri++) {
-        size_t bh = avail_h / rows + (ri < avail_h % rows ? 1 : 0);
-        size_t first = ri * cols;
-        size_t in_row = minz(cols, shown - first);
+    for (size_t vi = 0; vi < g.vis; vi++) {
+        const size_t ri = g.first + vi;
+        const size_t bh = g.row_h(vi);
+        const size_t first = ri * g.cols;
+        const size_t in_row = minz(g.cols, nv - first);
         size_t x = 0;
         for (size_t ci = 0; ci < in_row; ci++) {
-            size_t bw = s.w / in_row + (ci < s.w % in_row ? 1 : 0);
-            host_box(s, FRect{x, y, bw, bh}, *vis[first + ci], first + ci);
+            const size_t bw = s.w / in_row + (ci < s.w % in_row ? 1 : 0);
+            const FHost& h = *vis[first + ci];
+            host_box(s, FRect{x, y, bw, bh}, h, first + ci);
+            if (hits != nullptr) hits->add(x, y, bw, bh, Act::h(h.idx));
             x += bw;
         }
         y += bh;
     }
-    if (footer) {
-        size_t fy = s.h - 1;
+    if (g.footer) {
+        const size_t fy = s.h - 1;
+        const size_t up = g.above(), down = g.below(nv);
+        // only while there is something to scroll to; kept in view (the
+        // other hints, or a status message, give way to them)
+        const std::string ut = up > 0 ? fmtc(24, "▲ {} more", up) : std::string();
+        const std::string dt = down > 0 ? fmtc(24, "▼ {} more", down) : std::string();
+        const Hint more_up{ut, Act::n(Nav::PageUp)};
+        const Hint more_down{dt, Act::n(Nav::PageDown)};
         if (!status.empty()) {
-            s.text(0, fy, status, st(T().available.e), s.w);
+            const std::array<Hint, 3> segs = {{{status, std::nullopt, false, st(T().available.e)}, more_up, more_down}};
+            hint_line(s, fy, s.w, segs, 1, hits);
         } else {
-            std::string mb = shown < nv ? fmtc(24, " · +{} not shown", nv - shown) : std::string();
-            size_t nh = minz(hosts.size(), 9);
-            s.text(0, fy, fmtc(160, "q quits · f host view · 1-{} open a host · {} hosts{}", nh < 1 ? 1 : nh, nv, mb),
-                   Style::dimmed(), s.w);
+            const size_t nh = minz(hosts.size(), 9);
+            const std::string nb = fmtc(24, "1-{} open a host", nh < 1 ? 1 : nh);
+            const std::string hb = fmtc(24, "{} hosts", nv);
+            // past kMaxHosts: counted, never shown
+            const std::string mb = extra > 0 ? fmtc(32, "+{} not shown", extra) : std::string();
+            const std::array<Hint, 7> segs = {{
+                {"q quits"},
+                {"f host view", Act::k('f')},
+                {nb},
+                {hb},
+                {mb},
+                more_up,
+                more_down,
+            }};
+            hint_line(s, fy, s.w, segs, segs.size() - 2, hits);
         }
     }
     paint_theme(s);
