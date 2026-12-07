@@ -609,11 +609,15 @@ pub fn draw(f: *Fleet, s: *Screen, status: []const u8) void {
         vis[nv] = h;
         nv += 1;
     }
-    const avail_h = s.h -| 1;
+    // short panes (as the host view's strip) give the footer row to the boxes
+    const footer = s.h >= 12;
+    const avail_h = if (footer) s.h -| 1 else s.h;
     var shown = nv;
-    // columns: two on wide screens, or when one column would leave boxes
-    // shorter than their content
-    const cols: usize = if (nv >= 2 and (s.w >= 160 or (s.w >= 100 and avail_h / nv < 6))) 2 else 1;
+    // columns: in a short pane (under 24 rows) the hosts sit side by side,
+    // as many as get 32 columns each, like the host view's strip; otherwise
+    // two on wide screens, or when one column would leave boxes shorter
+    // than their content
+    const cols: usize = if (nv == 0) 1 else if (s.h < 24) std.math.clamp(s.w / 32, 1, nv) else if (nv >= 2 and (s.w >= 160 or (s.w >= 100 and avail_h / nv < 6))) 2 else 1;
     var rows = (shown + cols - 1) / @max(cols, 1);
     // drop hosts that do not fit (each box needs 3 rows)
     while (rows > 0 and avail_h / rows < 3) {
@@ -634,7 +638,7 @@ pub fn draw(f: *Fleet, s: *Screen, status: []const u8) void {
         y += bh;
     }
     // footer
-    if (s.h > 0) {
+    if (footer) {
         const fy = s.h - 1;
         if (status.len > 0) {
             _ = s.text(0, fy, status, st(T().available.e), s.w);
