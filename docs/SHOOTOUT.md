@@ -11,10 +11,10 @@ that decision needs.
 The raw numbers behind every table are in [shootout/](shootout/) and the
 scripts that produced them in [tools/shootout/](../tools/shootout/).
 
-**Status of this document:** sections 4 to 6 (build, correctness and
-safety, developer experience) are complete. Sections 1 to 3 (idle cost,
-daemon + TUI cost, latency) and the overall ranking are being measured and
-will be added next.
+All numbers are from 7 December 2026, measured with the binaries
+installed on each host at the time. The summary ranking and the
+conclusion are at the end ([Summary](#summary) and
+[Which to keep](#which-to-keep)).
 
 ## Machines
 
@@ -29,8 +29,14 @@ jobs, not benchmark rigs. Every timed window records the load average, the
 process count and the busiest other processes, and the runtime comparisons
 run all eleven implementations side by side so they see the same
 conditions. Heavy jobs went through the machines' job coordinator
-(`agent-coord`): builds and parity runs with 4 cores and 4 GB reserved,
-timed windows with the whole machine reserved.
+(`agent-coord`): builds and parity runs with 4 cores and 4 GB reserved.
+**The runtime windows (sections 1 to 3) were measured under load.** The
+owner decided not to wait for idle machines or reserve them, so each
+window ran next to the parity harness and other people's jobs. Each table
+gives the load average, the process count and what else was running. The
+ports are compared with one another inside a window, and every port saw
+the same conditions; the absolute numbers would be lower on quiet
+machines.
 
 Each port is installed as `~/.local/bin/vitals-<impl>` with its own daemon
 (a LaunchAgent on the Mac, a systemd user unit with `Nice=5` on Linux), its
@@ -229,7 +235,114 @@ box.
 
 ## 3. Latency
 
-To be added.
+**Measured under load**, one port at a time against its own installed
+daemon (`tools/shootout/latency.sh`), 5 runs of each command, median in
+milliseconds. The full spread and the CPU time and peak RSS of every run
+are in [shootout/latency.csv](shootout/latency.csv) and
+[shootout/raw/latency/](shootout/raw/latency/).
+
+| host | when | load average (1 min): mean (min-max) | processes | what else was running |
+|---|---|---|---|---|
+| Mac (M1 Pro) | 12:41 to 12:49 | 6.3 (4.1-7.9) | 980-1,016 | the parity harness, a backup agent |
+| gpu-box | 12:58 to 13:12 | 14.2 (6.7-25.5) | 616-2,756 | other users' batch jobs, the parity harness's last groups |
+| nas | 12:36 to 12:49 | 7.6 (5.6-9.5) | 426-449 | other users' jobs |
+
+What each column measures:
+
+- **first paint**: from exec to the first drawn TUI screen (the footer
+  line), in a 160x48 pty read by a terminal emulator
+  (`tools/shootout/first-frame.py`, pyte).
+- **full frame**: until that screen also shows the clock, at least three
+  process rows and the sensors box with readings.
+- **--dump**: `--dump 160x48`.
+- **export**: `export --since 1d|7d --csv`, all series as raw rows.
+  **MB/s** is the export's output size divided by its time, because each
+  port exports its own daemon's history and the sizes differ by up to 1.6
+  times.
+- **summary**: `summary --since 1d|7d`.
+- **import**: `import-host-telemetry` of the same real archive (one
+  compressed day plus a frozen 72,551-row live CSV from gpu-box, 77,159
+  rows in all) into a new scratch data directory for every run.
+
+**Mac (M1 Pro)** (median of 5, ms)
+
+| port | first paint | full frame | --dump | export 1d | export 1d MB/s | export 7d | summary 1d | summary 7d | import (ms) | import rows/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Zig | 45 | 913 | 2615 | 688 | 12.6 | 722 | 470 | 369 | 282 | 274k |
+| Rust | 46 | 1129 | 2602 | 377 | 18.8 | 517 | 314 | 294 | 1235 | 62k |
+| C | 45 | 1134 | 2586 | 1083 | 6.5 | 958 | 332 | 309 | 244 | 316k |
+| C++ | 45 | 931 | 2642 | 374 | 16.4 | 599 | 312 | 319 | 277 | 278k |
+| Odin | 48 | 970 | 2638 | 453 | 15.7 | 824 | 223 | 196 | 489 | 158k |
+| Go | 49 | 1064 | 2613 | 410 | 16.0 | 705 | 308 | 271 | 1306 | 59k |
+| Nim | 47 | 1137 | 2680 | 737 | 9.0 | 1206 | 572 | 494 | 463 | 167k |
+| Swift | 48 | 839 | 2627 | 822 | 8.0 | 977 | 414 | 370 | 705 | 109k |
+| Objective-C | 48 | 1147 | 2651 | 1008 | 6.5 | 987 | 406 | 349 | 278 | 278k |
+| Python | 108 | 1294 | 2773 | 2515 | 2.2 | 3706 | 2345 | 1478 | 8195 | 9k |
+| TypeScript | 84 | 209 | 2745 | 1308 | 4.2 | 1966 | 1055 | 1000 | 1466 | 53k |
+
+**gpu-box** (median of 5, ms)
+
+| port | first paint | full frame | --dump | export 1d | export 1d MB/s | export 7d | summary 1d | summary 7d | import (ms) | import rows/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Zig | 37 | 918 | 2610 | 1795 | 14.1 | 1448 | 846 | 738 | 404 | 191k |
+| Rust | 23 | 917 | 2585 | 863 | 23.4 | 797 | 606 | 597 | 432 | 179k |
+| C | 41 | 909 | 2593 | 4447 | 4.5 | 1621 | 793 | 587 | 345 | 224k |
+| C++ | 42 | 926 | 2613 | 1015 | 16.4 | 1078 | 630 | 568 | 372 | 207k |
+| Odin | 44 | 928 | 2602 | 1822 | 11.1 | 1672 | 405 | 372 | 1425 | 54k |
+| Go | 36 | 924 | 2602 | 1449 | 12.8 | 2168 | 673 | 634 | 513 | 150k |
+| Nim | 26 | 944 | 2595 | 2099 | 8.9 | 1933 | 907 | 884 | 565 | 137k |
+| Swift | 33 | 908 | 2601 | 2499 | 7.4 | 1677 | 820 | 731 | 896 | 86k |
+| Objective-C | 55 | 912 | 2591 | 4645 | 4.0 | 2448 | 1064 | 870 | 474 | 163k |
+| Python | 123 | 876 | 2820 | 11551 | 1.3 | 12165 | 8428 | 4348 | 16187 | 5k |
+| TypeScript | 105 | 206 | 2746 | 4134 | 3.8 | 4796 | 2660 | 2417 | 2399 | 32k |
+
+**nas** (median of 5, ms)
+
+| port | first paint | full frame | --dump | export 1d | export 1d MB/s | export 7d | summary 1d | summary 7d | import (ms) | import rows/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| Zig | 33 | 901 | 2593 | 1960 | 12.2 | 1669 | 950 | 857 | 415 | 186k |
+| Rust | 32 | 892 | 2592 | 978 | 19.3 | 1009 | 751 | 712 | 412 | 187k |
+| C | 31 | 874 | 2605 | 3813 | 4.9 | 1779 | 799 | 635 | 358 | 216k |
+| C++ | 35 | 878 | 2601 | 1099 | 14.7 | 1227 | 661 | 608 | 374 | 206k |
+| Odin | 31 | 890 | 2597 | 1392 | 13.5 | 1126 | 293 | 281 | 1316 | 59k |
+| Go | 35 | 888 | 2594 | 1503 | 11.6 | 1846 | 830 | 960 | 562 | 137k |
+| Nim | 32 | 882 | 2602 | 2044 | 8.5 | 1898 | 1025 | 1030 | 668 | 115k |
+| Swift | 34 | 882 | 2593 | 2906 | 6.0 | 1830 | 697 | 644 | 809 | 95k |
+| Objective-C | 41 | 905 | 2604 | 3391 | 5.1 | 1795 | 784 | 681 | 343 | 225k |
+| Python | 96 | 916 | 2810 | 14474 | 1.0 | 9871 | 5844 | 3207 | 17839 | 4k |
+| TypeScript | 95 | 160 | 2798 | 3854 | 3.7 | 3344 | 1870 | 1808 | 2177 | 35k |
+
+Reading:
+
+- **Start-up.** Every compiled port draws its first screen in 25 to 55
+  ms. Python and TypeScript take 85 to 125 ms (interpreter and JIT
+  start-up). The full frame comes at about 0.9 to 1.1 s for every port
+  except TypeScript, because it waits for the daemon's next process scan;
+  the port does not set that time. TypeScript's TUI shows the process
+  rows the daemon already holds as soon as it connects (about 0.2 s), a
+  behaviour difference worth copying rather than a speed difference.
+- **`--dump`** takes 2.6 s in every port by design (it waits for a CPU
+  sample interval), and Python and TypeScript add 0.15 to 0.2 s.
+- **Export and summary.** Rust is the fastest exporter on every host (19
+  to 23 MB/s), followed by C++, Go and Odin. C and Objective-C are the
+  slowest compiled exporters (4 to 6.5 MB/s), 3 to 5 times behind Rust:
+  their shared C formatting path is the likely cause, but this was not
+  profiled. TypeScript is 4 to 6 times slower than Rust and Python 8 to 18
+  times slower. For `summary`, Odin is fastest, the other compiled
+  ports are within about 2 times of each other, TypeScript takes 3 to 4
+  times as long as the fast ones and Python 7 to 12 times.
+- **Import.**
+  - C, C++, Objective-C and Zig import 160,000 to 320,000 rows/s, and Rust
+    matches them on Linux.
+  - On the Mac, Rust and Go are 4 to 5 times slower (about 60,000 rows/s).
+    Their standard libraries' `sync_data`/`File.Sync` issue `F_FULLFSYNC`
+    on macOS, which also flushes the drive's write cache on every sync. The
+    C-family `fsync()` does not do that, so the slower ports are the ones
+    doing the more durable write. On Linux they are level with the
+    others.
+  - Odin is slow on Linux (54,000 to 59,000 rows/s).
+  - TypeScript manages 32,000 to 53,000 rows/s and Python 4,000 to 9,000:
+    a day of one-second data takes Python 8 to 18 s.
 
 ## 4. Build, size and dependencies
 
@@ -616,11 +729,124 @@ Per port, the friction and the notable bugs each document reports:
   CPU until the launcher set one); compiled executables are killed by code
   signing on this macOS, so the Mac runs a bundle with a pinned `bun`.
 
+## Summary
+
+Each column ranks the ports on one axis, best first, with ties in one
+cell. The rankings come from the sections above. The runtime columns were
+measured under load, so ports in the same cell are not distinguishable.
+
+| axis | best | middle | worst |
+|---|---|---|---|
+| idle daemon CPU (§1) | C, C++, Odin, Rust, Zig, Nim, Objective-C, Swift (0.17-0.20% Mac/gpu-box, 0.09-0.10% nas) | Go (+20-55%) | Python (+40-85%), TypeScript (1.4-3.5x) |
+| idle daemon memory (§1) | C, Rust, C++ (5-16 MB) | Zig, Odin, Nim, Swift (8-20 MB) | Go, Objective-C on Linux (17-30 MB), Python (25-37 MB), TypeScript (77-126 MB) |
+| TUI cost (§2) | Zig, C++, Odin, Rust (0.05-0.09%) | Nim, Go, Swift, C, Objective-C (0.09-0.17%) | TypeScript (about 0.6%, 85-130 MB), Python (about 1%, 1.9% in the fleet view) |
+| daemon cost with a client (§2) | all compiled ports except Go (0.29-0.65%) | Go (+40-80% on Linux) | Python, TypeScript (1.5-2x) |
+| start-up (§3) | all compiled ports (25-55 ms) | | Python, TypeScript (85-125 ms) |
+| export / summary (§3) | Rust, then C++, Odin, Go | Zig, Nim, Swift; C and Objective-C exports | TypeScript (3-6x), Python (7-18x) |
+| import (§3) | C, C++, Objective-C, Zig; Rust on Linux | Nim, Go (Linux), Swift, Odin (Mac) | Rust and Go on the Mac (durable syncs), Odin on Linux, TypeScript, Python |
+| clean build (§4) | Python, TypeScript (none), C, Objective-C, Go, Nim (under 6 s) | C++, Odin, Rust, Zig with std cached (13-28 s) | Swift (40-62 s), Zig from empty caches (80-136 s) |
+| incremental build (§4) | all except Odin (under 2.5 s) | | Odin (full rebuild every time, 18-38 s) |
+| size and deployment (§4) | C (0.4-0.5 MB, no runtime) | Objective-C (Mac), Nim, C++, Rust, Zig, Odin (1-2 MB, self-contained) | Go (5 MB), Swift on Linux (8.7 MB), Objective-C on Linux (GNUstep built from source), Python and TypeScript (60-100 MB runtime) |
+| parity with Zig (§5) | Rust (every check) | C, C++, Odin, Nim, Swift, TypeScript (only the timing-dependent CLI summary) | Python (one load-related timeout), Go (two behaviour differences), Objective-C (one intermittent crash on Linux) |
+| run-time safety checks (§5) | Rust, Swift, Nim, Zig (bounds and overflow checked); Python, TypeScript (memory-safe) | Go, Odin (bounds checked, overflow wraps) | C, C++, Objective-C (nothing checked; they rely on ASan/UBSan runs and fuzzing) |
+| Zig bugs found (§5) | Rust (17), C (8 + about 20), C++ (10) | Odin, Go (7), Swift (5) | Nim (3), Objective-C (2), Python (1), TypeScript (0); later ports started from the earlier lists |
+| first-version effort (§6) | Python, Odin, TypeScript, Rust (1.6-2.2 active h) | Swift, Nim (2.4-2.6 h) | C, Go, Objective-C, Zig, C++ (3.2-3.9 h) |
+| source size (§4) | Nim, Swift, Python (15-16.5k lines) | TypeScript, Zig, Odin, C++, Rust (17-19.5k) | Objective-C, C (21k), Go (23k) |
+
+## Which to keep
+
+At run time the measurements do not separate the eight compiled ports
+without a garbage collector: Zig, Rust, C, C++, Odin, Nim, Swift and
+Objective-C. Their daemons cost the same 0.17 to 0.20% of a core at idle,
+and the remaining cost is the kernel work of sampling, which every port
+does the same way. Their TUIs differ by hundredths of a percent, and they
+all start in under 60 ms. The decision therefore rests on safety, parity,
+tooling and deployment, not speed. A few ports drop out on runtime cost
+alone:
+
+- **Python and TypeScript** cost 1.5 to 3.5 times as much CPU, 2 to 10
+  times as much memory, and a 60 to 100 MB runtime for a tool meant to run
+  always. Python's TUI alone uses 1 to 2% of a core. Both were the
+  cheapest to write and are useful as executable specifications, but
+  neither fits the "near-zero overhead" goal.
+- **Go** works well and builds fast, but costs 20 to 55% more CPU and twice
+  the memory of the leaders. It also has the largest source and binary,
+  and two small behaviour differences from Zig.
+- **Objective-C** is fine on macOS but needs a hand-built GNUstep on Linux,
+  and it had the only crash in the shootout's hostile tests.
+- **Swift** runs well, but on Linux it ships an 8.7 MB runtime, its builds
+  are the slowest, and Arch is not an official platform.
+
+That leaves five ports, each with a clear trade-off:
+
+- **Zig** (the reference). Small, self-contained binaries; bounds and
+  overflow checks stay on in the installed build; cross-compiling needs no
+  setup (`zig cc` already cross-compiles Go's cgo part). Against it:
+  the toolchain is pre-1.0 (about 15 breaking changes in the move to
+  0.17), clean builds are the slowest when the caches are empty, and the
+  ports found about 80 real bugs in it, with 11 more from the parity
+  harness.
+- **Rust**. The only port with every parity check passing. It has the
+  strongest compile-time guarantees and overflow checks left on in
+  release, and it was the fastest exporter. As the first port it found
+  17 Zig bugs. It has a mature and stable toolchain, and uses one dependency
+  (`libc`). Against it: 118 `unsafe` blocks at the OS boundary, a 19 to
+  28 s release build, and slower imports on macOS because of its stricter
+  syncs.
+- **C**. The smallest binary (430 KB), a 2 to 4 s build, no runtime, and
+  one of the fastest imports. Its fuzzing and sanitizer coverage is the deepest,
+  and it found the most serious Zig bug. Against it: nothing is checked at
+  run time, so its safety depends on sanitizer and fuzz discipline being
+  kept up for every change. Its export is also 3 to 5 times slower than
+  Rust's.
+- **C++**. Nearly C's footprint with RAII and `std::expected`. Against it:
+  overflow is unchecked as in C, and builds are slow on GCC.
+- **Nim** and **Odin**. Both are compact and quick to write. Nim keeps
+  bounds, overflow and range checks in release; Odin checks bounds only.
+  Against them: smaller ecosystems, Nim's identifier-style clashes and
+  Odin's lack of incremental builds and of overflow checks.
+
+**Recommendation.**
+
+- If one implementation is kept, **Rust** has the best combined record
+  here. It ties for the lowest runtime cost and passes every parity check.
+  Its run-time checks are equal to Zig's and backed by stronger
+  compile-time ones, and its toolchain will not move under it. That
+  stability is the main practical difference from Zig.
+- **Zig** is the close alternative. It is the reference, it is just as
+  cheap at run time, and it is better at cross-compiling. Keeping it means
+  accepting a pre-1.0 language and standard library.
+- Keep **C** only if the smallest footprint matters more than run-time
+  checks.
+- The rest of the ports cost the same as these or more at run time, and
+  none has an advantage that would outweigh the others.
+- Whichever is kept, the parity harness (`parity/`) and at least one
+  independent port are worth keeping in CI as an oracle. Writing the ports
+  found more Zig bugs than any other activity in the project.
+
 ## Caveats
 
 - The machines are shared and were not idle: build times carry the load of
   other jobs (recorded in the agent-coord history), so differences under
   about 20% between ports in the build table are not meaningful.
+- **Sections 1 to 3 were measured under load** (load averages of 4 to 11
+  on the hosts, with peaks above 20), with no machine reserved. CPU
+  percentages are process CPU time, which load barely affects. Latencies
+  are wall-clock times, which load does affect, so differences under about
+  25% between ports there are not meaningful. The tables compare ports
+  measured together, not against numbers from other days.
+- The idle windows are 15 minutes, not 30, and the TUI windows are 10
+  minutes. The spread between sub-windows is shown and is small for every
+  port except TypeScript (its garbage collector runs in bursts).
+- Each port's CLI reads its own daemon's history, which goes back a
+  different length of time for each port (Zig's is the longest). The export
+  and summary times therefore cover different amounts of data; the export
+  MB/s column corrects for that.
+- The runtime windows and latency runs took no lease on any host. They
+  only sample, or run one short command at a time. nas could not have been
+  reserved anyway, because a permanent service lease holds part of it.
+- Go and TypeScript cannot be built on gpu-box (no toolchain there); their
+  Linux binaries are cross-compiled on the Mac.
 - The ports were written by Claude agents in a few hours each. The effort
   figures come from the session logs with a heuristic attribution of each
   tool call to a port (section 6); the bug and friction figures come from
@@ -639,4 +865,21 @@ python3 tools/shootout/build-table.py docs/shootout/builds.csv builds.csv
 agent-coord run --cores 4 --mem 4G --label vitals-shootout-parity -- \
   parity/run.sh vitals-zig vitals-rs vitals-c vitals-cpp vitals-odin \
   vitals-go vitals-nim vitals-swift vitals-objc vitals-py vitals-ts
+python3 tools/shootout/parity-csv.py mac /path/to/out/results.json parity.csv
+
+# runtime windows (each host; START = a shared epoch so the hosts line up)
+tools/shootout/idle-window.sh OUT idle 900 START          # idle daemons
+CHILDREN=1700 tools/shootout/idle-window.sh OUT procs 900  # + idle processes
+tools/shootout/tui-window.sh OUT tui 600 START             # 11 TUIs, 160x48
+tools/shootout/tui-window.sh OUT fleet 300 -- --fleet      # fleet view
+python3 tools/shootout/summarize.py --header --windows 3 --host mac \
+  --window-label idle OUT/idle > idle.csv
+python3 tools/shootout/table.py idle.csv daemon            # Markdown table
+
+# latency (needs pyte for the first-frame check: pip install pyte)
+PYTHON=venv/bin/python tools/shootout/latency.sh OUT lat ARCHIVE_DIR 5
+python3 tools/shootout/lat-table.py lat.csv mac=OUT/lat-latency.jsonl
 ```
+
+`ARCHIVE_DIR` is a copy of a host-telemetry archive (`raw/`, `1m/`, `15m/`);
+the import always goes into a new scratch data directory.
