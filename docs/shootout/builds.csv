@@ -1,0 +1,93 @@
+host,port,kind,seconds,command
+mac,c,clean,1.74,cd c && make -j4
+mac,c,noop,0.05,cd c && make -j4
+mac,cpp,clean,12.98,cd cpp && make -j4
+mac,cpp,noop,0.08,cd cpp && make -j4
+mac,odin,clean,18.78,cd odin && ./build.sh release
+mac,odin,noop,18.80,cd odin && ./build.sh release
+mac,go,clean,5.14,cd go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,go,noop,0.14,cd go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,nim,clean,6.01,cd nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+mac,nim,noop,1.98,cd nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+mac,swift,clean,42.57,cd swift && swift build -c release -j 4 --scratch-path $C/swift
+mac,swift,noop,1.42,cd swift && swift build -c release -j 4 --scratch-path $C/swift
+mac,objc,clean,3.70,cd objc && make -j4
+mac,objc,noop,0.05,cd objc && make -j4
+mac,ts,clean,0.20,cd ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,ts,noop,0.07,cd ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,py,clean,0.29,cd python && python3 -m compileall -q -j 4 vitals_py
+mac,py,noop,0.22,cd python && python3 -m compileall -q -j 4 vitals_py
+mac,zig,clean,84.56,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+mac,zig,noop,0.24,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+mac,c,clean,1.58,cd c && make -j4
+mac,c,noop,0.05,cd c && make -j4
+mac,cpp,clean,13.47,cd cpp && make -j4
+mac,cpp,noop,0.07,cd cpp && make -j4
+mac,odin,clean,18.82,cd odin && ./build.sh release
+mac,odin,noop,17.84,cd odin && ./build.sh release
+mac,go,clean,5.53,cd go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,go,noop,0.14,cd go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+mac,nim,clean,5.54,cd nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+mac,nim,noop,1.96,cd nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+mac,swift,clean,38.51,cd swift && swift build -c release -j 4 --scratch-path $C/swift
+mac,swift,noop,1.55,cd swift && swift build -c release -j 4 --scratch-path $C/swift
+mac,objc,clean,3.51,cd objc && make -j4
+mac,objc,noop,0.06,cd objc && make -j4
+mac,ts,clean,0.12,cd ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,ts,noop,0.07,cd ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh local
+mac,py,clean,0.26,cd python && python3 -m compileall -q -j 4 vitals_py
+mac,py,noop,0.20,cd python && python3 -m compileall -q -j 4 vitals_py
+mac,zig,clean,80.58,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+mac,zig,noop,0.23,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+mac,rs,clean,19.45,cd rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+mac,rs,noop,0.06,cd rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+mac,rs,clean,19.21,cd rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+mac,rs,noop,0.06,cd rust && CARGO_TARGET_DIR=$C/target CARGO_BUILD_BUILD_DIR=$C/build cargo build --release --offline -j 4
+mac,zig,clean,73.14,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+mac,zig,noop,0.21,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+mac,zig-warm,clean,19.96,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+mac,zig-warm,noop,0.22,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+mac,zig-warm,clean,20.55,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+mac,zig-warm,noop,0.22,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,rs,clean,28.24,cd rust && CARGO_TARGET_DIR=$C/target cargo build --release --offline -j 4
+gpu-box,rs,noop,0.07,cd rust && CARGO_TARGET_DIR=$C/target cargo build --release --offline -j 4
+gpu-box,c,clean,3.54,cd c && make -j4
+gpu-box,c,noop,0.02,cd c && make -j4
+gpu-box,cpp,clean,44.09,cd cpp && make -j4
+gpu-box,cpp,noop,0.07,cd cpp && make -j4
+gpu-box,odin,clean,37.18,cd odin && ./build.sh release
+gpu-box,odin,noop,38.91,cd odin && ./build.sh release
+gpu-box,nim,clean,18.08,cd nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+gpu-box,nim,noop,2.54,cd nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+gpu-box,swift,clean,59.94,cd swift && swift build -c release -j 4 --static-swift-stdlib --scratch-path $C/swift
+gpu-box,swift,noop,0.51,cd swift && swift build -c release -j 4 --static-swift-stdlib --scratch-path $C/swift
+gpu-box,objc,clean,4.56,cd objc && make -j4
+gpu-box,objc,noop,0.02,cd objc && make -j4
+gpu-box,py,clean,0.38,cd python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,py,noop,0.24,cd python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,zig,clean,150.05,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+gpu-box,zig,noop,0.07,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+gpu-box,rs,clean,28.53,cd rust && CARGO_TARGET_DIR=$C/target cargo build --release --offline -j 4
+gpu-box,rs,noop,0.05,cd rust && CARGO_TARGET_DIR=$C/target cargo build --release --offline -j 4
+gpu-box,c,clean,4.65,cd c && make -j4
+gpu-box,c,noop,0.02,cd c && make -j4
+gpu-box,cpp,clean,57.56,cd cpp && make -j4
+gpu-box,cpp,noop,0.05,cd cpp && make -j4
+gpu-box,odin,clean,36.87,cd odin && ./build.sh release
+gpu-box,odin,noop,38.18,cd odin && ./build.sh release
+gpu-box,nim,clean,17.44,cd nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+gpu-box,nim,noop,2.40,cd nim && NIMCACHE=$C/nim JOBS=4 ./build.sh release
+gpu-box,swift,clean,64.36,cd swift && swift build -c release -j 4 --static-swift-stdlib --scratch-path $C/swift
+gpu-box,swift,noop,0.65,cd swift && swift build -c release -j 4 --static-swift-stdlib --scratch-path $C/swift
+gpu-box,objc,clean,5.35,cd objc && make -j4
+gpu-box,objc,noop,0.02,cd objc && make -j4
+gpu-box,py,clean,0.36,cd python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,py,noop,0.23,cd python && python3 -m compileall -q -j 4 vitals_py
+gpu-box,zig,clean,128.79,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+gpu-box,zig,noop,0.07,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$C/zig-global zig build -Drelease -j4
+gpu-box,zig,clean,129.07,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,zig,noop,0.04,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,zig-warm,clean,25.87,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,zig-warm,noop,0.04,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,zig-warm,clean,25.31,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,zig-warm,noop,0.04,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
