@@ -5,17 +5,28 @@
 //! Only local, persistent filesystems at least 1 GiB in size are listed, and
 //! each device (Linux), ZFS pool or APFS container (macOS) appears once, under
 //! its shortest mount point. Labels: "/" -> "root", otherwise the last path
-//! component (sanitised); a ZFS pool is labelled with the pool name.
+//! component (sanitised); a ZFS pool is labelled with the pool name. When two
+//! filesystems would share a label (/mnt/a/data and /mnt/b/data), both take
+//! more of their path ("a-data", "b-data"); a label, once given to a
+//! filesystem, is kept while the daemon runs.
 //!
 //! The mount table and statfs are refreshed every 30 s; between refreshes the
 //! cached values are written every sample so live views always have them.
 use crate::series::{Registry, Sample};
 
-pub const MAX_FS: usize = 16;
+pub const MAX_FS: usize = 32;
 const REFRESH_NS: u64 = 30_000_000_000;
 const MIN_SIZE: u64 = 1 << 30;
-/// Name fields are kept to 96 bytes, as the Zig version's fixed buffers.
-const NAME_MAX: usize = 96;
+/// Longest mount path or key kept (PATH_MAX on macOS; longer Linux paths are
+/// cut), as the Zig version.
+const PATH_MAX: usize = 1024;
+/// Mounts considered per refresh.
+const MAX_MOUNTS: usize = 512;
+/// Labels are at most this many bytes.
+const LABEL_MAX: usize = 80;
+/// The block-device list (`fs.X.dev`) is kept to 96 bytes, as Zig's.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DEVS_MAX: usize = 96;
 
 #[derive(Default)]
 struct Entry {
@@ -88,45 +99,29 @@ impl Fs {
         for e in self.entries.iter_mut() {
             e.seen = false;
         }
-        // group: first by key; ZFS datasets of one pool share the pool's space.
-        for (i, m) in mnts.iter().enumerate() {
-            if mnts[..i].iter().any(|p| p.key == m.key) {
-                continue;
-            }
-            let mut size = m.size;
-            let mut avail = m.avail;
-            let mut mount = m.mount.as_str();
-            if m.zfs {
-                // pool: size = avail + sum of used over its mounted datasets
-                let mut used = 0u64;
-                avail = u64::MAX;
-                for o in mnts[i..].iter().filter(|o| o.key == m.key) {
-                    used += o.used;
-                    avail = avail.min(o.avail);
-                    if o.mount.len() < mount.len() {
-                        mount = &o.mount;
-                    }
-                }
-                size = used + avail;
-            } else {
-                for o in mnts[i..].iter().filter(|o| o.key == m.key) {
-                    if o.mount.len() < mount.len() {
-                        mount = &o.mount;
-                    }
-                }
-            }
-            if size < MIN_SIZE {
-                continue;
-            }
-            let label = if m.zfs { sanitize(&m.key) } else { label_for(mount) };
-            let idx = match self.entries.iter().position(|e| e.key == m.key) {
+        // the filesystems this refresh will list (one per key) and their
+        // labels, made unique among themselves before any is registered
+        for pk in pick_all(&mnts) {
+            let idx = match self.entries.iter().position(|e| e.key == pk.key) {
                 Some(k) => k,
                 None => {
                     if self.entries.len() == MAX_FS {
                         continue;
                     }
+                    // a label taken by an earlier filesystem (one that went
+                    // away or was relabelled) gets a numeric suffix
+                    let mut label = pk.label.clone();
+                    let mut k = 2;
+                    while self.entries.iter().any(|e| e.label == label) {
+                        let next = format!("{}-{k}", pk.label);
+                        if next.len() > LABEL_MAX {
+                            break; // as Zig: no room for the suffix
+                        }
+                        label = next;
+                        k += 1;
+                    }
                     let mut e = Entry {
-                        key: m.key.clone(),
+                        key: pk.key.to_string(),
                         used_id: reg.add(&format!("fs.{label}.used"), 1),
                         size_id: reg.add(&format!("fs.{label}.size"), 1),
                         label,
@@ -134,7 +129,7 @@ impl Fs {
                     };
                     #[cfg(target_os = "linux")]
                     {
-                        e.devs = linux::devs(&m.key, m.zfs);
+                        e.devs = linux::devs(pk.key, pk.zfs);
                     }
                     #[cfg(not(target_os = "linux"))]
                     let _ = &mut e;
@@ -143,30 +138,116 @@ impl Fs {
                 }
             };
             let e = &mut self.entries[idx];
-            e.mount = clip(mount, NAME_MAX);
+            e.mount = pk.mount.to_string();
             e.seen = true;
-            e.size_mib = Some((size >> 20) as i64);
-            e.used_mib = Some((size.saturating_sub(avail) >> 20) as i64);
+            e.size_mib = Some((pk.size >> 20) as i64);
+            e.used_mib = Some((pk.size.saturating_sub(pk.avail) >> 20) as i64);
         }
     }
 }
 
-fn label_for(mount: &str) -> String {
+/// One filesystem to list: its key, shortest mount, space and label.
+struct Pick<'a> {
+    key: &'a str,
+    mount: &'a str,
+    zfs: bool,
+    size: u64,
+    avail: u64,
+    label: String,
+}
+
+/// One pick per key (device, ZFS pool, APFS container): its size, its
+/// shortest mount, and a label unique among the picks.
+fn pick_all(mnts: &[Mnt]) -> Vec<Pick<'_>> {
+    let mut out: Vec<Pick> = Vec::new();
+    // group: first by key; ZFS datasets of one pool share the pool's space.
+    for (i, m) in mnts.iter().enumerate() {
+        if mnts[..i].iter().any(|p| p.key == m.key) {
+            continue;
+        }
+        let mut size = m.size;
+        let mut avail = m.avail;
+        let mut mount = m.mount.as_str();
+        if m.zfs {
+            // pool: size = avail + sum of used over its mounted datasets
+            let mut used = 0u64;
+            avail = u64::MAX;
+            for o in mnts[i..].iter().filter(|o| o.key == m.key) {
+                used += o.used;
+                avail = avail.min(o.avail);
+                if o.mount.len() < mount.len() {
+                    mount = &o.mount;
+                }
+            }
+            size = used.saturating_add(avail);
+        } else {
+            for o in mnts[i..].iter().filter(|o| o.key == m.key) {
+                if o.mount.len() < mount.len() {
+                    mount = &o.mount;
+                }
+            }
+        }
+        if size < MIN_SIZE || out.len() == MAX_FS {
+            continue;
+        }
+        let label = if m.zfs { sanitize(&m.key) } else { label_for(mount, 1) };
+        out.push(Pick { key: &m.key, mount, zfs: m.zfs, size, avail, label });
+    }
+    unique_labels(&mut out);
+    out
+}
+
+/// Picks sharing a label take one more path component each round
+/// ("data" -> "a-data"), up to 16; any left equal get "-2", "-3"...
+fn unique_labels(ps: &mut [Pick]) {
+    for depth in 2..=16 {
+        // find every clashing pick first, then lengthen them together
+        let hit: Vec<bool> = (0..ps.len()).map(|i| !ps[i].zfs && (0..ps.len()).any(|j| j != i && ps[i].label == ps[j].label)).collect();
+        if !hit.contains(&true) {
+            return;
+        }
+        for (p, h) in ps.iter_mut().zip(&hit) {
+            if *h {
+                p.label = label_for(p.mount, depth);
+            }
+        }
+    }
+    for i in 0..ps.len() {
+        let mut k = 2;
+        for j in 0..i {
+            if ps[i].label == ps[j].label {
+                let next = format!("{}-{k}", ps[i].label);
+                if next.len() <= LABEL_MAX {
+                    ps[i].label = next;
+                }
+                k += 1;
+            }
+        }
+    }
+}
+
+/// The last `parts` path components joined with '-', sanitised; "/" is root.
+fn label_for(mount: &str, parts: usize) -> String {
     if mount == "/" {
         return "root".into();
     }
-    let base = match mount.rfind('/') {
-        Some(i) => &mount[i + 1..],
-        None => mount,
-    };
-    sanitize(base)
+    let trimmed = mount.trim_end_matches('/');
+    let mut start = trimmed.len();
+    for _ in 0..parts {
+        if start == 0 {
+            break;
+        }
+        start = trimmed[..start].rfind('/').unwrap_or(0);
+    }
+    let joined = trimmed[start..].trim_start_matches('/').split('/').collect::<Vec<_>>().join("-");
+    sanitize(&joined)
 }
 
-/// Keep [A-Za-z0-9_-], replace other bytes by '_', at most 64 bytes.
+/// Keep [A-Za-z0-9_-], replace other bytes by '_', at most 80 bytes.
 fn sanitize(s: &str) -> String {
     let out: String = s
         .bytes()
-        .take(64)
+        .take(LABEL_MAX)
         .map(|ch| if ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_' { ch as char } else { '_' })
         .collect();
     if out.is_empty() { "fs".into() } else { out }
@@ -204,7 +285,7 @@ fn list() -> Vec<Mnt> {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{Mnt, NAME_MAX, clip, unescape};
+    use super::{DEVS_MAX, MAX_MOUNTS, Mnt, PATH_MAX, clip, unescape};
     use std::ffi::CString;
 
     const TYPES: [&str; 15] = [
@@ -214,10 +295,11 @@ mod linux {
 
     pub(super) fn list() -> Vec<Mnt> {
         let mut out = Vec::new();
-        let Ok(raw) = crate::sys::read_file("/proc/self/mounts", 65536) else { return out };
+        // the mount table can be large (containers, snaps): read it whole
+        let Ok(raw) = std::fs::read("/proc/self/mounts") else { return out };
         let text = String::from_utf8_lossy(&raw);
         for line in text.split('\n') {
-            if out.len() == 64 {
+            if out.len() == MAX_MOUNTS {
                 break;
             }
             let mut it = line.split(' ').filter(|x| !x.is_empty());
@@ -241,8 +323,8 @@ mod linux {
             let key = if zfs { dev.split('/').next().unwrap_or(dev) } else { dev };
             let (blocks, bfree, bavail) = (st.f_blocks as u64, st.f_bfree as u64, st.f_bavail as u64);
             out.push(Mnt {
-                key: clip(key, NAME_MAX),
-                mount: clip(&mnt, NAME_MAX),
+                key: clip(key, PATH_MAX),
+                mount: clip(&mnt, PATH_MAX),
                 zfs,
                 size: blocks * bs,
                 avail: bavail * bs,
@@ -307,7 +389,7 @@ mod linux {
             return;
         }
         let s = if out.is_empty() { disk } else { format!("{out},{disk}") };
-        if s.len() <= NAME_MAX {
+        if s.len() <= DEVS_MAX {
             *out = s;
         }
     }
@@ -315,7 +397,7 @@ mod linux {
 
 #[cfg(target_os = "macos")]
 mod mac {
-    use super::{Mnt, NAME_MAX, clip};
+    use super::{MAX_MOUNTS, Mnt, PATH_MAX, clip};
 
     const MNT_LOCAL: u32 = 0x1000;
     const MNT_DONTBROWSE: u32 = 0x100000;
@@ -328,8 +410,14 @@ mod mac {
 
     pub(super) fn list() -> Vec<Mnt> {
         let mut out = Vec::new();
+        // as many entries as are mounted (getfsstat with no buffer counts them)
+        // SAFETY: a null buffer only asks for the count.
+        let want = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, MNT_NOWAIT) };
+        if want <= 0 {
+            return out;
+        }
         // SAFETY: statfs is plain old data.
-        let mut buf: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; 48];
+        let mut buf: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; want as usize + 16];
         let bytes = (buf.len() * std::mem::size_of::<libc::statfs>()) as libc::c_int;
         // SAFETY: buf holds `bytes` bytes of statfs records.
         let cnt = unsafe { libc::getfsstat(buf.as_mut_ptr(), bytes, MNT_NOWAIT) };
@@ -337,7 +425,7 @@ mod mac {
             return out;
         }
         for st in &buf[..cnt as usize] {
-            if out.len() == 64 {
+            if out.len() == MAX_MOUNTS {
                 break;
             }
             if st.f_flags & MNT_LOCAL == 0 {
@@ -366,8 +454,8 @@ mod mac {
             let key = if ty == "apfs" { &dn[..e] } else { dn };
             let bs = st.f_bsize as u64;
             out.push(Mnt {
-                key: clip(key, NAME_MAX),
-                mount: clip(&mnt, NAME_MAX),
+                key: clip(key, PATH_MAX),
+                mount: clip(&mnt, PATH_MAX),
                 zfs: false,
                 size: st.f_blocks * bs,
                 avail: st.f_bavail * bs,
@@ -384,14 +472,46 @@ mod tests {
 
     #[test]
     fn labels() {
-        assert_eq!(label_for("/"), "root");
-        assert_eq!(label_for("/mnt/models"), "models");
-        assert_eq!(label_for("/Volumes/My Disk"), "My_Disk");
+        assert_eq!(label_for("/", 1), "root");
+        assert_eq!(label_for("/mnt/models", 1), "models");
+        assert_eq!(label_for("/Volumes/My Disk", 1), "My_Disk");
+        assert_eq!(label_for("/mnt/a/data", 2), "a-data");
+        assert_eq!(label_for("/mnt/a/data", 5), "mnt-a-data");
         assert_eq!(unescape("/mnt/a\\040b"), "/mnt/a b");
     }
 
     fn mnt(key: &str, mount: &str, zfs: bool, size_g: u64, avail_g: u64, used_g: u64) -> Mnt {
         Mnt { key: key.into(), mount: mount.into(), zfs, size: size_g << 30, avail: avail_g << 30, used: used_g << 30 }
+    }
+
+    #[test]
+    fn same_last_component_gets_distinct_labels() {
+        let mnts: Vec<Mnt> = [("/dev/sda1", "/mnt/a/data"), ("/dev/sdb1", "/mnt/b/data"), ("/dev/sdc1", "/srv/models"), ("/dev/sdd1", "/x/data"), ("/dev/sde1", "/y/data")]
+            .iter()
+            .map(|&(k, m)| mnt(k, m, false, 2, 1, 1))
+            .collect();
+        let labels: Vec<String> = pick_all(&mnts).into_iter().map(|p| p.label).collect();
+        assert_eq!(labels, ["a-data", "b-data", "models", "x-data", "y-data"]);
+        // identical paths (two devices on one mount point) end with suffixes
+        let same: Vec<Mnt> = [("/dev/sda1", "/m/data"), ("/dev/sdb1", "/m/data")].iter().map(|&(k, m)| mnt(k, m, false, 2, 1, 1)).collect();
+        let labels: Vec<String> = pick_all(&same).into_iter().map(|p| p.label).collect();
+        assert_eq!(labels, ["m-data", "m-data-2"]);
+        // a label already taken this run gets a numeric suffix
+        let mut f = Fs::default();
+        let mut reg = Registry::new();
+        f.refresh(&mut reg, vec![mnt("/dev/sda1", "/data", false, 2, 1, 1)]);
+        f.refresh(&mut reg, vec![mnt("/dev/sdb1", "/data", false, 2, 1, 1)]);
+        let labels: Vec<&str> = f.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["data", "data-2"]);
+    }
+
+    #[test]
+    fn mount_paths_longer_than_the_old_96_byte_cap_are_kept() {
+        let long = format!("/Volumes/{}", "a".repeat(200));
+        let mut f = Fs::default();
+        let mut reg = Registry::new();
+        f.refresh(&mut reg, vec![mnt("disk9", &long, false, 2, 1, 1)]);
+        assert_eq!(f.entries[0].mount, long);
     }
 
     #[test]
