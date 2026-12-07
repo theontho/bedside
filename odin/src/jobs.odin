@@ -729,7 +729,8 @@ job_restore :: proc(t: ^Tracker, j: ^Job) {
 job_retention :: proc(t: ^Tracker, now: i64) {
 	names, ok := list_dir(t.jobs_dir, context.temp_allocator)
 	if !ok do return
-	cutoff := sat_sub(now, t.cfg.jobs_retention)
+	// retention is clamped to 0..2^62 s when the config is read
+	cutoff := now - t.cfg.jobs_retention
 	for name in names {
 		old := false
 		if strings.has_suffix(name, ".vjs") {
