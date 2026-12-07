@@ -1311,7 +1311,8 @@ pub const App = struct {
         var ts_rx: ?f64 = null;
         var ts_tx: ?f64 = null;
         for (app.dir.names) |name| {
-            if (!std.mem.startsWith(u8, name, "n.tailscale")) continue;
+            if (!std.mem.startsWith(u8, name, "n.") or name.len < 6) continue;
+            if (!std.mem.eql(u8, app.ifaceKind(name[2 .. name.len - 3]), "tailscale")) continue;
             if (std.mem.endsWith(u8, name, ".rx")) ts_rx = (ts_rx orelse 0) + (app.dir.get(name) orelse 0) * 1024;
             if (std.mem.endsWith(u8, name, ".tx")) ts_tx = (ts_tx orelse 0) + (app.dir.get(name) orelse 0) * 1024;
         }

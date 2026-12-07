@@ -1,0 +1,251 @@
+//! macOS FFI: Mach host statistics, sysctl, libproc, notify, CoreFoundation and
+//! IOKit (linked), plus private IOReport / IOHIDEventSystem symbols that are
+//! resolved with dlopen/dlsym at runtime (the SDK ships no stubs for them).
+const std = @import("std");
+
+pub const kern_return_t = c_int;
+pub const mach_port_t = c_uint;
+pub const natural_t = c_uint;
+
+pub extern "c" fn mach_host_self() mach_port_t;
+pub extern "c" fn mach_task_self() mach_port_t;
+pub extern "c" fn host_processor_info(host: mach_port_t, flavor: c_int, out_count: *natural_t, info: *?[*]c_int, info_count: *c_uint) kern_return_t;
+pub extern "c" fn host_statistics64(host: mach_port_t, flavor: c_int, info: *anyopaque, count: *c_uint) kern_return_t;
+pub extern "c" fn vm_deallocate(task: mach_port_t, addr: usize, size: usize) kern_return_t;
+pub extern "c" fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) kern_return_t;
+pub extern "c" fn getloadavg(loads: [*]f64, n: c_int) c_int;
+pub extern "c" fn sysctl(name: [*]const c_int, namelen: c_uint, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
+pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
+pub extern "c" fn proc_listallpids(buf: ?*anyopaque, size: c_int) c_int;
+pub extern "c" fn proc_name(pid: c_int, buf: [*]u8, size: u32) c_int;
+pub extern "c" fn if_indextoname(index: c_uint, name: [*]u8) ?[*:0]u8;
+pub extern "c" fn notify_register_check(name: [*:0]const u8, token: *c_int) u32;
+pub extern "c" fn notify_get_state(token: c_int, state: *u64) u32;
+pub extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
+pub extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
+
+pub const SockAddr = extern struct { len: u8, family: u8, data: [14]u8 };
+pub const IfAddrs = extern struct {
+    next: ?*IfAddrs,
+    name: [*:0]const u8,
+    flags: c_uint,
+    addr: ?*SockAddr,
+    netmask: ?*SockAddr,
+    dstaddr: ?*SockAddr,
+    data: ?*anyopaque,
+};
+pub extern "c" fn getifaddrs(ifap: *?*IfAddrs) c_int;
+pub extern "c" fn freeifaddrs(ifa: ?*IfAddrs) void;
+pub const AF_INET: u8 = 2;
+
+pub const PROCESSOR_CPU_LOAD_INFO: c_int = 2;
+pub const HOST_VM_INFO64: c_int = 4;
+
+pub const VmStats64 = extern struct {
+    free_count: natural_t,
+    active_count: natural_t,
+    inactive_count: natural_t,
+    wire_count: natural_t,
+    zero_fill_count: u64,
+    reactivations: u64,
+    pageins: u64,
+    pageouts: u64,
+    faults: u64,
+    cow_faults: u64,
+    lookups: u64,
+    hits: u64,
+    purges: u64,
+    purgeable_count: natural_t,
+    speculative_count: natural_t,
+    decompressions: u64,
+    compressions: u64,
+    swapins: u64,
+    swapouts: u64,
+    compressor_page_count: natural_t,
+    throttled_count: natural_t,
+    external_page_count: natural_t,
+    internal_page_count: natural_t,
+    total_uncompressed_pages_in_compressor: u64,
+};
+
+pub const XswUsage = extern struct {
+    total: u64,
+    avail: u64,
+    used: u64,
+    pagesize: u32,
+    encrypted: u32,
+};
+
+pub fn sysctlInt(comptime T: type, name: [*:0]const u8) ?T {
+    var v: T = 0;
+    var len: usize = @sizeOf(T);
+    if (sysctlbyname(name, &v, &len, null, 0) != 0) return null;
+    return v;
+}
+
+pub fn sysctlStr(name: [*:0]const u8, buf: []u8) ?[]const u8 {
+    var len: usize = buf.len;
+    if (sysctlbyname(name, buf.ptr, &len, null, 0) != 0 or len == 0) return null;
+    return std.mem.sliceTo(buf[0..len], 0);
+}
+
+// ---------------------------------------------------------------- CoreFoundation
+
+pub const CFTypeRef = *const anyopaque;
+pub const CFStringRef = *const anyopaque;
+pub const CFDictionaryRef = *const anyopaque;
+pub const CFMutableDictionaryRef = *anyopaque;
+pub const CFArrayRef = *const anyopaque;
+pub const CFNumberRef = *const anyopaque;
+pub const CFIndex = isize;
+
+pub extern "c" fn CFRelease(cf: CFTypeRef) void;
+pub extern "c" fn CFRetain(cf: CFTypeRef) CFTypeRef;
+pub extern "c" fn CFGetTypeID(cf: CFTypeRef) usize;
+pub extern "c" fn CFStringGetTypeID() usize;
+pub extern "c" fn CFNumberGetTypeID() usize;
+pub extern "c" fn CFDictionaryGetTypeID() usize;
+pub extern "c" fn CFBooleanGetTypeID() usize;
+pub extern "c" fn CFBooleanGetValue(b: CFTypeRef) u8;
+pub extern "c" fn CFStringCreateWithCString(alloc: ?*anyopaque, s: [*:0]const u8, enc: u32) ?CFStringRef;
+pub extern "c" fn CFStringGetCString(s: CFStringRef, buf: [*]u8, size: CFIndex, enc: u32) u8;
+pub extern "c" fn CFDictionaryGetValue(d: CFDictionaryRef, key: *const anyopaque) ?*const anyopaque;
+pub extern "c" fn CFDictionaryGetCount(d: CFDictionaryRef) CFIndex;
+pub extern "c" fn CFDictionaryCreateMutableCopy(alloc: ?*anyopaque, cap: CFIndex, d: CFDictionaryRef) ?CFMutableDictionaryRef;
+pub extern "c" fn CFDictionaryCreateMutable(alloc: ?*anyopaque, cap: CFIndex, kcb: ?*const anyopaque, vcb: ?*const anyopaque) ?CFMutableDictionaryRef;
+pub extern "c" fn CFDictionarySetValue(d: CFMutableDictionaryRef, key: *const anyopaque, value: *const anyopaque) void;
+pub extern "c" fn CFArrayCreateMutable(alloc: ?*anyopaque, cap: CFIndex, cb: ?*const anyopaque) ?*anyopaque;
+pub extern "c" fn CFArrayAppendValue(a: *anyopaque, v: *const anyopaque) void;
+pub extern "c" var kCFTypeArrayCallBacks: [64]u8;
+pub extern "c" fn CFArrayGetCount(a: CFArrayRef) CFIndex;
+pub extern "c" fn CFArrayGetValueAtIndex(a: CFArrayRef, i: CFIndex) ?*const anyopaque;
+pub extern "c" fn CFNumberCreate(alloc: ?*anyopaque, ty: CFIndex, v: *const anyopaque) ?CFNumberRef;
+pub extern "c" fn CFNumberGetValue(n: CFNumberRef, ty: CFIndex, v: *anyopaque) u8;
+pub extern "c" var kCFTypeDictionaryKeyCallBacks: [64]u8;
+pub extern "c" var kCFTypeDictionaryValueCallBacks: [64]u8;
+
+pub const utf8: u32 = 0x08000100;
+pub const kCFNumberSInt32Type: CFIndex = 3;
+pub const kCFNumberSInt64Type: CFIndex = 4;
+pub const kCFNumberDoubleType: CFIndex = 13;
+
+/// A CFString constant created once (never released: lives for the process).
+pub fn cfstr(s: [*:0]const u8) CFStringRef {
+    return CFStringCreateWithCString(null, s, utf8).?;
+}
+
+pub fn cfToStr(s: ?*const anyopaque, buf: []u8) []const u8 {
+    const x = s orelse return "";
+    if (CFGetTypeID(x) != CFStringGetTypeID()) return "";
+    if (CFStringGetCString(x, buf.ptr, @intCast(buf.len), utf8) == 0) return "";
+    return std.mem.sliceTo(buf, 0);
+}
+
+pub fn cfToI64(v: ?*const anyopaque) ?i64 {
+    const x = v orelse return null;
+    const t = CFGetTypeID(x);
+    if (t == CFBooleanGetTypeID()) return CFBooleanGetValue(x);
+    if (t != CFNumberGetTypeID()) return null;
+    var out: i64 = 0;
+    if (CFNumberGetValue(x, kCFNumberSInt64Type, &out) == 0) return null;
+    return out;
+}
+
+pub fn dictI64(d: CFDictionaryRef, key: CFStringRef) ?i64 {
+    return cfToI64(CFDictionaryGetValue(d, key));
+}
+
+// ---------------------------------------------------------------- IOKit
+
+pub const io_object_t = mach_port_t;
+pub extern "c" fn IOServiceMatching(name: [*:0]const u8) ?CFMutableDictionaryRef;
+pub extern "c" fn IOServiceGetMatchingService(main: mach_port_t, matching: ?CFDictionaryRef) io_object_t;
+pub extern "c" fn IOServiceGetMatchingServices(main: mach_port_t, matching: ?CFDictionaryRef, it: *io_object_t) kern_return_t;
+pub extern "c" fn IOIteratorNext(it: io_object_t) io_object_t;
+pub extern "c" fn IOObjectRelease(o: io_object_t) kern_return_t;
+pub extern "c" fn IORegistryEntryCreateCFProperty(e: io_object_t, key: CFStringRef, alloc: ?*anyopaque, opts: u32) ?CFTypeRef;
+pub extern "c" fn IORegistryEntrySearchCFProperty(e: io_object_t, plane: [*:0]const u8, key: CFStringRef, alloc: ?*anyopaque, opts: u32) ?CFTypeRef;
+pub extern "c" fn IORegistryEntryGetChildEntry(e: io_object_t, plane: [*:0]const u8, child: *io_object_t) kern_return_t;
+
+// ---------------------------------------------------------------- private (dlsym)
+
+pub const IOReport = struct {
+    copyChannelsInGroup: *const fn (?CFStringRef, ?CFStringRef, u64, u64, u64) callconv(.c) ?CFDictionaryRef,
+    mergeChannels: *const fn (CFDictionaryRef, CFDictionaryRef, ?CFTypeRef) callconv(.c) void,
+    createSubscription: *const fn (?*anyopaque, CFMutableDictionaryRef, *?CFMutableDictionaryRef, u64, ?CFTypeRef) callconv(.c) ?*anyopaque,
+    createSamples: *const fn (*anyopaque, CFMutableDictionaryRef, ?CFTypeRef) callconv(.c) ?CFDictionaryRef,
+    createSamplesDelta: *const fn (CFDictionaryRef, CFDictionaryRef, ?CFTypeRef) callconv(.c) ?CFDictionaryRef,
+    channelGetGroup: *const fn (CFDictionaryRef) callconv(.c) ?CFStringRef,
+    channelGetSubGroup: *const fn (CFDictionaryRef) callconv(.c) ?CFStringRef,
+    channelGetChannelName: *const fn (CFDictionaryRef) callconv(.c) ?CFStringRef,
+    channelGetUnitLabel: *const fn (CFDictionaryRef) callconv(.c) ?CFStringRef,
+    simpleGetIntegerValue: *const fn (CFDictionaryRef, i32) callconv(.c) i64,
+    stateGetCount: *const fn (CFDictionaryRef) callconv(.c) i32,
+    stateGetNameForIndex: *const fn (CFDictionaryRef, i32) callconv(.c) ?CFStringRef,
+    stateGetResidency: *const fn (CFDictionaryRef, i32) callconv(.c) i64,
+
+    pub fn load() ?IOReport {
+        const h = dlopen("/usr/lib/libIOReport.dylib", 1) orelse return null;
+        var r: IOReport = undefined;
+        inline for (.{
+            .{ "copyChannelsInGroup", "IOReportCopyChannelsInGroup" },
+            .{ "mergeChannels", "IOReportMergeChannels" },
+            .{ "createSubscription", "IOReportCreateSubscription" },
+            .{ "createSamples", "IOReportCreateSamples" },
+            .{ "createSamplesDelta", "IOReportCreateSamplesDelta" },
+            .{ "channelGetGroup", "IOReportChannelGetGroup" },
+            .{ "channelGetSubGroup", "IOReportChannelGetSubGroup" },
+            .{ "channelGetChannelName", "IOReportChannelGetChannelName" },
+            .{ "channelGetUnitLabel", "IOReportChannelGetUnitLabel" },
+            .{ "simpleGetIntegerValue", "IOReportSimpleGetIntegerValue" },
+            .{ "stateGetCount", "IOReportStateGetCount" },
+            .{ "stateGetNameForIndex", "IOReportStateGetNameForIndex" },
+            .{ "stateGetResidency", "IOReportStateGetResidency" },
+        }) |p| {
+            const sym = dlsym(h, p[1]) orelse return null;
+            @field(r, p[0]) = @ptrCast(@alignCast(sym));
+        }
+        return r;
+    }
+};
+
+pub const Hid = struct {
+    clientCreate: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    setMatching: *const fn (*anyopaque, CFDictionaryRef) callconv(.c) c_int,
+    copyServices: *const fn (*anyopaque) callconv(.c) ?CFArrayRef,
+    serviceCopyProperty: *const fn (*const anyopaque, CFStringRef) callconv(.c) ?CFTypeRef,
+    serviceCopyEvent: *const fn (*const anyopaque, i64, i32, i64) callconv(.c) ?CFTypeRef,
+    eventGetFloatValue: *const fn (CFTypeRef, i32) callconv(.c) f64,
+
+    pub fn load() ?Hid {
+        const h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", 1) orelse return null;
+        var r: Hid = undefined;
+        inline for (.{
+            .{ "clientCreate", "IOHIDEventSystemClientCreate" },
+            .{ "setMatching", "IOHIDEventSystemClientSetMatching" },
+            .{ "copyServices", "IOHIDEventSystemClientCopyServices" },
+            .{ "serviceCopyProperty", "IOHIDServiceClientCopyProperty" },
+            .{ "serviceCopyEvent", "IOHIDServiceClientCopyEvent" },
+            .{ "eventGetFloatValue", "IOHIDEventGetFloatValue" },
+        }) |p| {
+            const sym = dlsym(h, p[1]) orelse return null;
+            @field(r, p[0]) = @ptrCast(@alignCast(sym));
+        }
+        return r;
+    }
+};
+
+pub const SC = struct {
+    copyAll: *const fn () callconv(.c) ?CFArrayRef,
+    getBSDName: *const fn (*const anyopaque) callconv(.c) ?CFStringRef,
+    getType: *const fn (*const anyopaque) callconv(.c) ?CFStringRef,
+
+    pub fn load() ?SC {
+        const h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", 1) orelse return null;
+        return .{
+            .copyAll = @ptrCast(@alignCast(dlsym(h, "SCNetworkInterfaceCopyAll") orelse return null)),
+            .getBSDName = @ptrCast(@alignCast(dlsym(h, "SCNetworkInterfaceGetBSDName") orelse return null)),
+            .getType = @ptrCast(@alignCast(dlsym(h, "SCNetworkInterfaceGetInterfaceType") orelse return null)),
+        };
+    }
+};

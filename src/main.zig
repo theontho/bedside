@@ -71,6 +71,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try tui.main(gpa, &cfg, args.opt("--host"));
     } else if (eql(u8, cmd, "daemon")) {
         daemon.main(gpa, &cfg) catch std.process.exit(1);
+    } else if (eql(u8, cmd, "bench-jobs")) {
+        try benchJobs(gpa, &cfg, &args);
     } else if (eql(u8, cmd, "bench-sample")) {
         try benchSample(gpa, &args);
     } else if (eql(u8, cmd, "status")) {
@@ -84,10 +86,52 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 }
 
+/// Development: CPU per job-tracker tick, by phase (uses --data for job files).
+fn benchJobs(gpa: std.mem.Allocator, cfg: *config.Config, args: *Args) !void {
+    const series = @import("series.zig");
+    const collect = @import("collect.zig");
+    const jobs = @import("jobs.zig");
+    const n = std.fmt.parseInt(usize, args.opt("-n") orelse "20", 10) catch 20;
+    var reg = series.Registry.init(gpa);
+    defer reg.deinit();
+    var col = try collect.Collector.init(gpa, &reg);
+    defer col.deinit();
+    var s = series.Sample.init(gpa);
+    defer s.deinit();
+    var tr = try jobs.Tracker.init(gpa, cfg, &col);
+    defer tr.deinit();
+    var t: i64 = sys.now();
+    t -= @mod(t, 2);
+    for (0..2) |_| {
+        s.reset(reg.count(), sys.now());
+        try col.sample(&s);
+        try tr.tick(t, &col);
+        t += 2;
+        sys.sleepMs(1000);
+    }
+    jobs.prof_ns = @splat(0);
+    for (0..n) |_| {
+        sys.sleepMs(2000);
+        s.reset(reg.count(), sys.now());
+        try col.sample(&s);
+        try tr.tick(t, &col);
+        t += 2;
+    }
+    var out = sys.Out{};
+    defer out.flush();
+    var total: u64 = 0;
+    for (jobs.prof_ns, jobs.prof_names) |ns, name| {
+        out.print("{s}: {d} us/tick\n", .{ name, ns / n / 1000 });
+        total += ns;
+    }
+    out.print("total: {d} us/tick ({d} jobs)\n", .{ total / n / 1000, tr.jobs.items.len });
+}
+
 fn benchSample(gpa: std.mem.Allocator, args: *Args) !void {
     const series = @import("series.zig");
     const collect = @import("collect.zig");
     const n = std.fmt.parseInt(usize, args.opt("-n") orelse "20", 10) catch 20;
+    const pause = std.fmt.parseInt(u32, args.opt("--sleep-ms") orelse "100", 10) catch 100;
     var reg = series.Registry.init(gpa);
     defer reg.deinit();
     var col = try collect.Collector.init(gpa, &reg);
@@ -100,16 +144,20 @@ fn benchSample(gpa: std.mem.Allocator, args: *Args) !void {
     const t0 = sys.monoNs();
     const r0 = std.posix.getrusage(0);
     for (0..n) |_| {
-        sys.sleepMs(100);
+        sys.sleepMs(pause);
         s.reset(reg.count(), sys.now());
         try col.sample(&s);
     }
-    const el = sys.monoNs() - t0 - n * 100 * std.time.ns_per_ms;
+    const el = sys.monoNs() - t0 - n * pause * std.time.ns_per_ms;
     var out = sys.Out{};
     defer out.flush();
     const r1 = std.posix.getrusage(0);
     const cpu_us = (r1.utime.sec - r0.utime.sec + r1.stime.sec - r0.stime.sec) * 1000000 + (r1.utime.usec - r0.utime.usec) + (r1.stime.usec - r0.stime.usec);
     out.print("{d} series, {d} samples, avg {d} us/sample wall, {d} us/sample CPU\n", .{ reg.count(), n, el / n / 1000, @divFloor(cpu_us, @as(i64, @intCast(n))) });
+    if (sys.is_macos) {
+        const mac = @import("collect_macos.zig");
+        for (mac.prof_ns, mac.prof_names) |ns, name| out.print("  {s}: {d} us\n", .{ name, ns / (n + 1) / 1000 });
+    }
     if (sys.is_linux) {
         const names = [_][]const u8{ "temps", "rapl", "nvml", "amd", "procs", "stat", "psi", "mem", "disk+net" };
         for (names, 0..) |nm, i| out.print("  {s:<9} {d} us\n", .{ nm, @import("collect_linux.zig").Linux.prof_ns[i] / n / 1000 });
@@ -132,5 +180,6 @@ test {
     _ = @import("proto.zig");
     _ = @import("term.zig");
     _ = @import("jobs.zig");
+    if (@import("sys.zig").is_macos) _ = @import("collect_macos.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");
 }

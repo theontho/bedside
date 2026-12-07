@@ -21,6 +21,7 @@ const MISSING = codec.MISSING;
 
 pub const interval: u32 = 2;
 pub const block_slots: u32 = 150; // 5 minutes per block
+const gpu_every: i64 = 10;
 const max_jobs = 64;
 
 pub const series_names = [_][]const u8{ "cpu", "cpu.sys", "mem", "io.r", "io.w", "psi.cpu", "psi.mem", "psi.io", "vram", "sm", "w" };
@@ -119,6 +120,20 @@ const Job = struct {
     }
 };
 
+/// Per-phase thread CPU time for `vitals bench-jobs`.
+pub var prof_ns: [8]u64 = @splat(0);
+pub const prof_names = [_][]const u8{ "leases", "discover", "cgroups", "nvml", "files", "other", "nv.procs", "nv.util" };
+fn cpuNs() u64 {
+    var ts: c.timespec = undefined;
+    _ = c.clock_gettime(c.CLOCK.THREAD_CPUTIME_ID, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+fn mark(slot: usize, t: *u64) void {
+    const n = cpuNs();
+    prof_ns[slot] += n - t.*;
+    t.* = n;
+}
+
 pub const Tracker = struct {
     gpa: Allocator,
     cfg: *config.Config,
@@ -132,11 +147,11 @@ pub const Tracker = struct {
     acc_pkg_known: bool = false,
     acc_gpu_j: [nvml_mod.max_devs]f64 = @splat(0),
     last_tick: i64 = 0,
+    last_gpu_query: i64 = 0,
     last_persist: i64 = 0,
     last_retention: i64 = 0,
     jobs_dir: []const u8,
     scratch: codec.Scratch,
-    pid_cache: std.AutoHashMapUnmanaged(u32, ?usize) = .empty,
     procs_buf: []nvml_mod.ProcessInfo,
     putil_buf: []nvml_mod.ProcessUtil,
     restored: bool = false,
@@ -165,7 +180,6 @@ pub const Tracker = struct {
         t.jobs.deinit(t.gpa);
         t.leases.deinit(t.gpa);
         t.scratch.deinit();
-        t.pid_cache.deinit(t.gpa);
         t.gpa.free(t.procs_buf);
         t.gpa.free(t.putil_buf);
     }
@@ -338,8 +352,11 @@ pub const Tracker = struct {
         };
         if (@mod(now, interval) != 0) return;
         if (!t.restored) t.restored = true;
+        var pt = cpuNs();
         t.refreshLeases(false);
+        mark(0, &pt);
         t.discover(now);
+        mark(1, &pt);
         const now_ns = sys.monoNs();
         // per-job cgroup counters
         var total_job_cpu: f64 = 0;
@@ -348,7 +365,9 @@ pub const Tracker = struct {
             t.sampleJob(j, now_ns);
             total_job_cpu += j.cpu_delta_us;
         }
-        t.sampleGpu(col);
+        mark(2, &pt);
+        t.sampleGpu(col, now);
+        mark(3, &pt);
         // energy apportioning
         const busy = @max(t.acc_busy_us, total_job_cpu);
         var sm_total: [nvml_mod.max_devs]f64 = @splat(0);
@@ -393,6 +412,7 @@ pub const Tracker = struct {
                 t.gpa.destroy(j);
             } else i += 1;
         }
+        mark(5, &pt);
         if (now - t.last_persist >= 60) {
             t.persist(now);
             t.last_persist = now;
@@ -401,6 +421,7 @@ pub const Tracker = struct {
             t.retention(now);
             t.last_retention = now;
         }
+        mark(4, &pt);
     }
 
     fn readFd(fd: c.fd_t, buf: []u8) ?[]const u8 {
@@ -468,40 +489,61 @@ pub const Tracker = struct {
     }
 
     /// Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup.
-    fn sampleGpu(t: *Tracker, col: *collect.Collector) void {
-        for (t.jobs.items) |j| {
-            j.vram_now = 0;
-            j.sm_now = 0;
-            j.sm_seen = false;
-        }
+    /// NVML per-process queries cost ~1.5 ms each, so they run every 10 s and the
+    /// values are held in between (also skipped when no job is running).
+    fn sampleGpu(t: *Tracker, col: *collect.Collector, now: i64) void {
         if (comptime !sys.is_linux) return;
         const nv = &(col.nv orelse return);
-        for (0..nv.n) |d| {
-            const np = nv.processes(d, t.procs_buf);
-            for (t.procs_buf[0..np]) |p| {
-                const ji = t.jobOfPid(p.pid) orelse continue;
-                const j = t.jobs.items[ji];
-                if (p.used_gpu_memory < (1 << 50)) j.vram_now += p.used_gpu_memory;
+        var any = false;
+        for (t.jobs.items) |j| any = any or j.alive;
+        if (any and now - t.last_gpu_query >= gpu_every) {
+            t.last_gpu_query = now;
+            for (t.jobs.items) |j| {
+                j.vram_now = 0;
+                j.sm_now = 0;
+                j.sm_seen = false;
             }
-            const nu = nv.processUtil(d, t.putil_buf);
-            for (t.putil_buf[0..nu]) |u| {
-                const ji = t.jobOfPid(u.pid) orelse continue;
-                const j = t.jobs.items[ji];
-                j.sm_now += @floatFromInt(u.sm_util);
-                j.sm_seen = true;
+            for (0..nv.n) |d| {
+                var pt = cpuNs();
+                const np = nv.processes(d, t.procs_buf);
+                mark(6, &pt);
+                for (t.procs_buf[0..np]) |p| {
+                    const ji = t.jobOfPid(p.pid) orelse continue;
+                    const j = t.jobs.items[ji];
+                    if (p.used_gpu_memory < (1 << 50)) j.vram_now += p.used_gpu_memory;
+                }
+                mark(6, &pt);
+                const nu = nv.processUtil(d, t.putil_buf);
+                mark(7, &pt);
+                // several samples per pid are possible: average them per pid
+                const ps = t.putil_buf[0..nu];
+                for (ps, 0..) |u, k| {
+                    var dup = false;
+                    for (ps[0..k]) |e| dup = dup or e.pid == u.pid;
+                    if (dup) continue;
+                    var sum: f64 = 0;
+                    var cnt: f64 = 0;
+                    for (ps[k..]) |e| if (e.pid == u.pid) {
+                        sum += @floatFromInt(e.sm_util);
+                        cnt += 1;
+                    };
+                    const ji = t.jobOfPid(u.pid) orelse continue;
+                    const j = t.jobs.items[ji];
+                    j.sm_now += sum / cnt;
+                    j.sm_seen = true;
+                }
             }
+            for (t.jobs.items) |j| j.sm_now = @min(j.sm_now, 100);
         }
         for (t.jobs.items) |j| {
+            if (!j.alive) continue;
             j.vram_peak = @max(j.vram_peak, j.vram_now);
             if (j.sm_seen) {
-                j.sm_now = @min(j.sm_now, 100);
                 j.sm_sum += j.sm_now;
                 j.sm_n += 1;
                 if (j.sm_now > 0) j.gpu_active_s += interval;
             }
         }
-        // forget pids not seen for a while: cheap full reset when large
-        if (t.pid_cache.count() > 4096) t.pid_cache.clearRetainingCapacity();
     }
 
     fn jobOfPid(t: *Tracker, pid: u32) ?usize {
