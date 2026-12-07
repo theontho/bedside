@@ -205,6 +205,8 @@ collector_destroy :: proc(l: ^Collector) {
 	delete(l.freq_fds)
 	delete(l.ct_fds)
 	delete(l.cpu_name)
+	// the GPU names nv_load cloned (the library itself stays loaded)
+	for i in 0 ..< l.nv.n do delete(l.nv.names[i])
 }
 
 @(private = "file")

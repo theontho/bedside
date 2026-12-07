@@ -6,13 +6,14 @@
 package vitals
 
 import "core:c"
-import "core:compress/xz"
+import "core:compress/lzma"
+import "core:crypto/sha2"
+import "core:hash"
 import "core:mem"
 import "core:slice"
 import "core:strings"
 import vmem "core:mem/virtual"
 
-@(private = "file")
 Segment :: struct {
 	specs: []string,
 	cols:  [][dynamic]i64,
@@ -23,7 +24,6 @@ seg_rows :: proc(s: ^Segment) -> int {
 	return len(s.cols) > 0 ? len(s.cols[0]) : 0
 }
 
-@(private = "file")
 Table :: struct {
 	host:     string,
 	segments: [dynamic]Segment,
@@ -45,9 +45,32 @@ spec_scale :: proc(spec: string) -> u32 {
 	return max(u32(v), 1)
 }
 
-// Parse decompressed .htz text or live .csv text (allocations in a).
+// Comma-separated fields as Zig's splitScalar yields them: "a," is two
+// fields, the second empty ("" is one). strings.split_iterator drops a
+// trailing empty field, so a row or column ending in a missing value was
+// one short and the file Corrupt.
 @(private = "file")
-parse_table :: proc(a: mem.Allocator, text: string, archive: bool) -> (t: Table, ok: bool) {
+Field_Iter :: struct {
+	rest: string,
+	done: bool,
+}
+
+@(private = "file")
+next_field :: proc(it: ^Field_Iter) -> (string, bool) {
+	if it.done do return "", false
+	i := strings.index_byte(it.rest, ',')
+	if i < 0 {
+		it.done = true
+		return it.rest, true
+	}
+	f := it.rest[:i]
+	it.rest = it.rest[i + 1:]
+	return f, true
+}
+
+// Parse decompressed .htz text or live .csv text (allocations in a).
+parse_table :: proc(a: mem.Allocator, text: string, archive: bool) -> (t: Table, err: string) {
+	err = "Corrupt"
 	t.segments = make([dynamic]Segment, a)
 	lines := strings.split(text, "\n", a)
 	li := 0
@@ -71,24 +94,28 @@ parse_table :: proc(a: mem.Allocator, text: string, archive: bool) -> (t: Table,
 				append(&t.segments, Segment{specs = specs, cols = cols})
 				cur = len(t.segments) - 1
 				if archive {
-					rl := next_line(lines, &li) or_return
-					if !strings.has_prefix(rl, "#rows ") do return
-					nrows64 := parse_uint(strings.trim(rl[6:], " \r")) or_return
+					rl, okl := next_line(lines, &li)
+					if !okl || !strings.has_prefix(rl, "#rows ") do return
+					nrows64, ne := zig_int(strings.trim(rl[6:], " \r"), 0, max(i64))
+					if ne != "" do return t, ne
+					// Zig allocates the column; this many rows cannot fit
 					if nrows64 > 1 << 28 do return
 					nrows := int(nrows64)
 					for &col in t.segments[cur].cols {
-						cl := next_line(lines, &li) or_return
+						cl, okc := next_line(lines, &li)
+						if !okc do return
 						resize(&col, nrows)
 						prev: i64 = 0
 						k := 0
 						if nrows > 0 {
-							it := cl
-							for field in strings.split_iterator(&it, ",") {
+							it := Field_Iter{rest = cl}
+							for field in next_field(&it) {
 								if k >= nrows do return
 								if len(field) == 0 {
 									col[k] = MISSING
 								} else {
-									delta := parse_int(field) or_return
+									delta, de := zig_int(field, min(i64), max(i64))
+									if de != "" do return t, de
 									// overflow-checked: a corrupt delta column must
 									// be rejected, not wrap (Zig: std.math.add)
 									sum, of := intrinsics_add_overflow(prev, delta)
@@ -111,8 +138,8 @@ parse_table :: proc(a: mem.Allocator, text: string, archive: bool) -> (t: Table,
 		vals: [512]i64
 		n := 0
 		good := true
-		it := line
-		for field in strings.split_iterator(&it, ",") {
+		it := Field_Iter{rest = line}
+		for field in next_field(&it) {
 			if n >= len(vals) {
 				good = false
 				break
@@ -120,8 +147,8 @@ parse_table :: proc(a: mem.Allocator, text: string, archive: bool) -> (t: Table,
 			if len(field) == 0 {
 				vals[n] = MISSING
 			} else {
-				v, okv := parse_int(field)
-				if !okv {
+				v, ve := zig_int(field, min(i64), max(i64))
+				if ve != "" {
 					good = false
 					break
 				}
@@ -137,9 +164,9 @@ parse_table :: proc(a: mem.Allocator, text: string, archive: bool) -> (t: Table,
 	MAX_IMPORT_TIME :: i64(1) << 34
 	for sg in t.segments {
 		if len(sg.cols) == 0 do continue
-		for ts in sg.cols[0] do if ts < 0 || ts >= MAX_IMPORT_TIME do return t, false
+		for ts in sg.cols[0] do if ts < 0 || ts >= MAX_IMPORT_TIME do return t, "Corrupt"
 	}
-	return t, true
+	return t, ""
 }
 
 @(private = "file")
@@ -298,16 +325,16 @@ import_run :: proc(cfg: ^Config, src_dir: string) -> bool {
 			archive := strings.has_suffix(name, ".htz")
 			text := string(blob)
 			if archive {
-				dec := make([dynamic]u8, a)
-				if xe := xz.decompress(&dec, blob, allocator = a); xe != nil {
-					out_printf(&out, "%s: %v\n", path, xe)
+				dec, xe := xz_text(a, blob)
+				if xe != "" {
+					out_printf(&out, "%s: %s\n", path, xe)
 					continue
 				}
-				text = string(dec[:])
+				text = string(dec)
 			}
-			table, okt := parse_table(a, text, archive)
-			if !okt {
-				out_printf(&out, "%s: Corrupt\n", path)
+			table, terr := parse_table(a, text, archive)
+			if terr != "" {
+				out_printf(&out, "%s: %s\n", path, terr)
 				continue
 			}
 			if len(table.host) > 0 && table.host != me {
@@ -475,4 +502,192 @@ import_buckets :: proc(a: mem.Allocator, cfg: ^Config, scratch: ^Scratch, t: ^Ta
 		merge_buckets(scratch, cfg.data_dir, tier, list[:])
 	}
 	st.buckets_files += 1
+}
+
+// An integer as Zig's std.fmt.parseInt(T, s, 10) reads it, with its error
+// names (shown by `import-host-telemetry`): an optional sign, digits, and
+// underscores between digits; the first digit out of [lo, hi] is an
+// Overflow, before any later invalid character.
+zig_int :: proc(s: string, lo, hi: i64) -> (v: i64, err: string) {
+	d := s
+	neg := false
+	if len(d) > 0 && (d[0] == '-' || d[0] == '+') {
+		neg = d[0] == '-'
+		d = d[1:]
+	}
+	if len(d) == 0 || d[0] == '_' || d[len(d) - 1] == '_' do return 0, "InvalidCharacter"
+	for ch in transmute([]u8)d {
+		if ch == '_' do continue
+		if ch < '0' || ch > '9' do return 0, "InvalidCharacter"
+		k := i64(ch - '0')
+		// v stays within [lo, hi], so v * 10 ± 9 fits in i128
+		r := i128(v) * 10 + (neg ? -i128(k) : i128(k))
+		if r < i128(lo) || r > i128(hi) do return 0, "Overflow"
+		v = i64(r)
+	}
+	return v, ""
+}
+
+// `n` bytes from the front of `r`, or false when it is shorter.
+@(private = "file")
+xz_take :: proc(r: ^[]u8, n: int) -> ([]u8, bool) {
+	if n < 0 || len(r^) < n do return nil, false
+	b := r[:n]
+	r^ = r[n:]
+	return b, true
+}
+
+// An xz multibyte integer, read as Zig's takeLeb128(u64) (at most 64 bits).
+@(private = "file")
+xz_varint :: proc(r: ^[]u8) -> (v: u64, ok: bool) {
+	for i in 0 ..< 10 {
+		b := xz_take(r, 1) or_return
+		if i == 9 && b[0] & 0x7e != 0 do return 0, false
+		v |= u64(b[0] & 0x7f) << uint(7 * i)
+		if b[0] & 0x80 == 0 do return v, true
+	}
+	return 0, false
+}
+
+@(private = "file")
+le_u32 :: proc(b: []u8) -> u32 {return u32(b[0]) | u32(b[1]) << 8 | u32(b[2]) << 16 | u32(b[3]) << 24}
+
+// The (packed, unpacked) sizes of an LZMA2 stream from its chunk headers
+// alone, or false when a header is invalid or cut, or a chunk breaks a rule
+// Zig's decoder checks: properties under 225, a range coder that starts with
+// a zero byte (InvalidRangeCode).
+@(private = "file")
+lzma2_sizes :: proc(b: []u8) -> (packed: int, unpacked: int, ok: bool) {
+	i := 0
+	for {
+		if i >= len(b) do return
+		c := b[i]
+		switch {
+		case c == 0:
+			return i + 1, unpacked, true
+		case c == 1 || c == 2:
+			if i + 3 > len(b) do return
+			n := (int(b[i + 1]) << 8 | int(b[i + 2])) + 1
+			unpacked += n
+			i += 3 + n
+		case c >= 0x80:
+			if i + 5 > len(b) do return
+			unpacked += (int(c & 0x1f) << 16 | int(b[i + 1]) << 8 | int(b[i + 2])) + 1
+			pk := (int(b[i + 3]) << 8 | int(b[i + 4])) + 1
+			props := (c >> 5) & 3 >= 2
+			body := i + 5 + (props ? 1 : 0)
+			if body >= len(b) do return
+			if props && b[i + 5] >= 225 do return
+			if b[body] != 0 do return
+			i = body + pk
+		case:
+			return
+		}
+	}
+}
+
+// The first xz stream of `blob`, decompressed, as Zig's xzText: the container
+// is walked here (LZMA2 data through core:compress/lzma) and verified: each
+// block header's CRC32, its reserved flag bits and the sizes it declares; each
+// block's check (CRC32, CRC64 or SHA-256 of its data); the index (one record
+// per block with the unpadded and uncompressed sizes read, zero padding,
+// CRC32); the footer (CRC32, backward size, the header's stream flags,
+// "YZ"). Bytes after the footer are ignored (core:compress/xz reads further
+// streams and accepts filters other than LZMA2). Errors are named as Zig's:
+// EndOfStream, NotXzStream or WrongChecksum for the 12-byte stream header,
+// ReadFailed for anything after it.
+xz_text :: proc(a: mem.Allocator, blob: []u8) -> (out: []u8, err: string) {
+	if len(blob) < 6 do return nil, "EndOfStream"
+	if string(blob[:6]) != "\xFD7zXZ\x00" do return nil, "NotXzStream"
+	if len(blob) < 12 do return nil, "EndOfStream"
+	if hash.crc32(blob[6:8]) != le_u32(blob[8:12]) do return nil, "WrongChecksum"
+	o, ok := xz_body(a, blob)
+	if !ok do return nil, "ReadFailed"
+	return o, ""
+}
+
+@(private = "file")
+xz_body :: proc(a: mem.Allocator, blob: []u8) -> (res: []u8, ok: bool) {
+	// stream flags: a zero byte, then the check type in the low 4 bits
+	if blob[6] != 0 || blob[7] & 0xf0 != 0 do return
+	check := blob[7]
+	check_len: int
+	switch check {
+	case 0x00: check_len = 0
+	case 0x01: check_len = 4
+	case 0x04: check_len = 8
+	case 0x0a: check_len = 32
+	case: return
+	}
+	r := blob[12:]
+	out := make([dynamic]u8, a)
+	// per block: unpadded size (header + data + check), uncompressed size
+	records := make([dynamic][2]u64, a)
+	dec: lzma.LZMA2_Decoder
+	lzma.lzma2_decoder_init(&dec, a)
+	defer lzma.lzma2_decoder_destroy(&dec)
+	for {
+		if len(r) == 0 do return
+		if r[0] == 0 do break // the index
+		hsize := (int(r[0]) + 1) * 4
+		hdr := xz_take(&r, hsize) or_return
+		if hash.crc32(hdr[:hsize - 4]) != le_u32(hdr[hsize - 4:]) do return
+		flags := hdr[1]
+		if flags & 0x3c != 0 || flags & 0x03 != 0 do return // reserved bits; one filter only
+		hr := hdr[2:hsize - 4]
+		packed_size, unpacked_size: Maybe(u64)
+		if flags & 0x40 != 0 do packed_size = xz_varint(&hr) or_return
+		if flags & 0x80 != 0 do unpacked_size = xz_varint(&hr) or_return
+		if (xz_varint(&hr) or_return) != 0x21 do return // LZMA2 only
+		if (xz_varint(&hr) or_return) != 1 do return
+		xz_take(&hr, 1) or_return // dictionary size (the output grows as needed)
+		for b in hr do if b != 0 do return
+		// Zig's decoder: exactly the chunks' packed sizes, any distance
+		// within the block
+		packed_n, unpacked_n := lzma2_sizes(r) or_return
+		before := len(out)
+		consumed, lerr := lzma.decompress_lzma2_append(&dec, &out, r[:packed_n], max(u32))
+		if lerr != nil || consumed != packed_n do return
+		data := out[before:]
+		if len(data) != unpacked_n do return
+		r = r[packed_n:]
+		if n, have := packed_size.?; have && n != u64(packed_n) do return
+		if n, have := unpacked_size.?; have && n != u64(len(data)) do return
+		pad := (4 - (hsize + packed_n) % 4) % 4
+		for b in xz_take(&r, pad) or_return do if b != 0 do return
+		want := xz_take(&r, check_len) or_return
+		switch check {
+		case 0x01:
+			if hash.crc32(data) != le_u32(want) do return
+		case 0x04:
+			got := hash.crc64_xz(data)
+			for k in 0 ..< 8 do if want[k] != u8(got >> uint(8 * k)) do return
+		case 0x0a:
+			ctx: sha2.Context_256
+			sha2.init_256(&ctx)
+			sha2.update(&ctx, data)
+			digest: [sha2.DIGEST_SIZE_256]u8
+			sha2.final(&ctx, digest[:])
+			if string(digest[:]) != string(want) do return
+		}
+		append(&records, [2]u64{u64(hsize + packed_n + check_len), u64(len(data))})
+	}
+	// index
+	istart := len(blob) - len(r)
+	xz_take(&r, 1) or_return
+	if (xz_varint(&r) or_return) != u64(len(records)) do return
+	for rec in records {
+		if (xz_varint(&r) or_return) != rec[0] do return
+		if (xz_varint(&r) or_return) != rec[1] do return
+	}
+	pad := (4 - (len(blob) - len(r) - istart) % 4) % 4
+	for b in xz_take(&r, pad) or_return do if b != 0 do return
+	iend := len(blob) - len(r)
+	if hash.crc32(blob[istart:iend]) != le_u32(xz_take(&r, 4) or_return) do return
+	// footer: CRC32 of (backward size, flags), backward size, flags, "YZ"
+	foot := xz_take(&r, 12) or_return
+	if hash.crc32(foot[4:10]) != le_u32(foot[:4]) do return
+	if (u64(le_u32(foot[4:8])) + 1) * 4 != u64(iend - istart + 4) do return
+	if foot[8] != blob[6] || foot[9] != blob[7] || foot[10] != 'Y' || foot[11] != 'Z' do return
+	return out[:], true
 }
