@@ -279,6 +279,9 @@ proc summary*(cfg: Config, host: string, hasHost: bool, since: string, hasSince:
   let startRaw = parseSince(since, hasSince, "7d")
   let span = satSub(now, startRaw)
   let step = pickStep(src.interval, span, maxBuckets)
+  # Zig main caps a bucket at a year, so a span of 200 000+ years would
+  # allocate billions of buckets in file mode (a daemon answers BadRange)
+  if floorDiv64(span, int64(step)) > 200_000: fail("BadRange")
   let start = startRaw - floorMod64(startRaw, int64(step))
   var stats: seq[Stats]
   var tier = ""
@@ -499,6 +502,8 @@ proc exportCsv*(cfg: Config, host: string, hasHost: bool, since: string, hasSinc
     step = pickStep(src.interval, span, 200_000)
   step = max(step, src.interval)
   if floorDiv64(span, int64(step)) > 200_000: step = pickStep(src.interval, span, 200_000)
+  # see summary: Zig main would allocate span/1y buckets per column here
+  if floorDiv64(span, int64(step)) > 200_000: fail("BadRange")
   let start = startRaw - floorMod64(startRaw, int64(step))
   var names: seq[string]
   if hasSeries:
