@@ -70,6 +70,7 @@ Development commands, not documented in the usage text:
 | `vitals chunk-stats FILE.vch` | bytes and bits per value for each series |
 | `vitals bench-sample -n N` | times the collector, broken down by subsystem on macOS |
 | `vitals bench-jobs` | times one job-tracker tick |
+| `vitals bench-procs [-n N] [--sleep-ms MS]` | CPU per process scan and per 70-row `p` answer |
 | `vitals --dump WxH [--zoom N] [--jobs]` | renders one TUI frame to stdout. CI uses it. |
 
 ## Footprint (measured)
@@ -141,6 +142,46 @@ a directory, values and about 2.4 KB per graphed series per host (60 to
 added: the daemon appends every sampled series to the store each
 interval, so nothing it samples is "ephemeral"; info keys are re-sent on
 connect and jobs persist on their own.
+
+### Process panel cost
+
+While a client shows the process box, the daemon scans every process
+every 2 s (the TUI asks at that rate; the 10 s request window keeps the
+scan going). Measured on gpu-box with about 2,200 processes (1,500 of them
+idle children of a test program) and a btop TUI sorted by CPU: 1.0 to 1.4%
+of a core, against 0.2 to 0.25% idle. Where it goes (`/proc/<pid>/io`
+read and write counts, utime/stime, `perf -e cpu-clock:u`, and a C model
+of the scan):
+
+- 85% is kernel time. Generating `/proc/<pid>/stat` costs 3 to 9 us per
+  process with cold caches (more when the box is loaded), whatever the
+  reader does; listing `/proc` costs another 0.8 to 2 us per process.
+  Every process must be read on every scan for the rates and the ranking
+  to be right, so this is the floor at a 2 s period: about 0.4 to 0.5% of
+  a core at 2,200 processes on gpu-box.
+- The second `pread` per file (made only to see end of file) was 0.3 to
+  0.8 us each; `openat` + `close` of `/proc/<pid>/io` for processes that
+  ran was about 1.7 us each.
+- User space (field parsing, hash maps, sorting) is about 15%.
+- A 70-row answer costs 1.5 to 2 ms, mostly `/proc/<pid>/status` (for the
+  user) at 10 to 20 us per row.
+
+Branch zig-procs-cost reads each generated file with one `pread`, keeps
+`/proc/<pid>/io` open like `stat` for processes that ran (a first reading
+keeps none), parses `stat` without a tokenizer and splits the energy
+estimate without hash lookups. Read syscalls per 2 s on gpu-box went from
+7,039 to 3,980 (2,980 and 3,284 processes); CPU fell 4 to 8% (table in
+parity/REPORT.md). The answers are byte-identical: old and new scanners
+over the same mutating fake `/proc` give the same `P` payloads.
+
+On macOS the scan is one `proc_pid_rusage` per pid (4.6 us each at 884
+pids, about a third of them other users' and unreadable) and a 70-row
+answer is 1.5 ms; nothing was changed. Sorting by network runs
+`/usr/bin/nettop` once per 5 s: 15 to 17 ms of CPU in nettop per run
+(about 0.35% of a core), 0.3 ms in the daemon for the fork. `posix_spawn`
+saves nothing measurable; a long-running `nettop -L 0` costs far more
+(about 1 s of CPU per sample), and no other source gives per-process
+bytes without nettop's private entitlement.
 
 ## Storage size
 
