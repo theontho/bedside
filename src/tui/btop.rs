@@ -836,23 +836,20 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
     // top border: host (and cache age), clock, then from the right the
     // interval/zoom control, battery and total power
     {
-        let mut x = 9;
+        let hx = 9;
         let cl = st.cached_label();
-        x += tag(s, r, x, 0, col, &[(&st.host_name(), title_st()), (&cl, gtext())], false);
-        let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
-        let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
-        let cw = ulen(&clock) + 2;
-        let cx = r.w.saturating_sub(cw) / 2;
-        if cx > x + 1 {
-            tag(s, r, cx, 0, col, &[(&clock, title_st())], false);
-        }
-        // the sample interval live ("2s"), the zoom window when zoomed
-        // ("zoom 1h"); +/- zoom here, unlike btop where they set the
-        // interval, so no -/+ marks in the tag
+        let host = st.host_name();
+        let host_w = tag_width(&[(&host, PLAIN), (&cl, PLAIN)]);
+        // the right-hand tags may squeeze the host name down to 6 columns
+        let mut x = hx + host_w.min(6);
+        // right to left by priority: interval, battery (its meter goes
+        // first when short of room), power; the centred clock only takes
+        // what is left, so narrow windows keep the battery. The interval
+        // shows live ("2s") or the zoom window ("zoom 1h"); +/- zoom here,
+        // unlike btop where they set the interval, so no -/+ marks.
         let zl = if st.zoomed() { sf!(24, "zoom {}", st.mode.name()) } else { sf!(24, "{}s", st.interval_s) };
         let mut end = r.w - 1;
-        let zw = tag_r(s, r, end, 0, col, &[(&zl, title_st())], false);
-        end = end.saturating_sub(zw);
+        end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&zl, title_st())], false));
         if btheme::opts().battery
             && let Some(b) = d.get("batt")
         {
@@ -865,23 +862,51 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
                 "▼"
             };
             let bt = sf!(24, "BAT{sym} {b:.0}% ", b = zf(b));
+            let bt_short = &bt[..bt.len() - 1];
             let mw = 10;
-            let w = tag_width(&[(&bt, PLAIN)]) + mw;
-            if end > cx + cw + w + 2 {
-                let bx = end - w;
+            let full = tag_width(&[(&bt, PLAIN)]) + mw;
+            let short = tag_width(&[(bt_short, PLAIN)]);
+            if end > x + full + 1 {
+                let bx = end - full;
                 tag(s, r, bx, 0, col, &[(&bt, title_st())], false);
                 // the meter sits inside the tag, before its closing corner
                 let mx = bx + 1 + ulen(&bt);
                 Reg { r }.put(s, mx + mw, 0, '┌', st_(col));
                 graph::meter(s, r.x + mx, r.y, mw, Some(b), graph::MeterOpts { grad: th.cpu, empty: th.meter_bg, reverse: true });
                 end = bx;
+            } else if end > x + short + 1 {
+                end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(bt_short, title_st())], false));
+            } else {
+                // skinny: "■100%"
+                let tiny = sf!(16, "{sym}{b:.0}%", b = zf(b));
+                if end > x + ulen(&tiny) + 3 {
+                    end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&tiny, title_st())], false));
+                }
             }
         }
         if let Some(w) = st.power(&|n| d.get(n)).total {
             let tx = sf!(24, "↯{}", watts_str(w));
-            if end > cx + cw + ulen(&tx) + 4 {
-                tag_r(s, r, end, 0, col, &[(&tx, warn_st())], false);
+            // power does not squeeze the host name (only the battery may)
+            if end > hx + host_w + ulen(&tx) + 3 {
+                end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&tx, warn_st())], false));
             }
+        }
+        // host, truncated to the room the right-hand tags left
+        {
+            let room = end.saturating_sub(hx + 1);
+            x = hx;
+            if host_w <= room {
+                x += tag(s, r, hx, 0, col, &[(&host, title_st()), (&cl, gtext())], false);
+            } else if room >= 5 {
+                x += tag(s, r, hx, 0, col, &[(cut(&host, room - 2), title_st())], false);
+            }
+        }
+        let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
+        let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
+        let cw = ulen(&clock) + 2;
+        let cx = r.w.saturating_sub(cw) / 2;
+        if cx > x + 1 && cx + cw + 1 < end {
+            tag(s, r, cx, 0, col, &[(&clock, title_st())], false);
         }
     }
     if st.zoomed() && !bare() {
