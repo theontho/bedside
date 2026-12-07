@@ -2,7 +2,11 @@ package collect
 
 import (
 	"encoding/binary"
+	"math"
+	"os"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestSig(t *testing.T) {
@@ -152,5 +156,56 @@ func TestGpuMetrics(t *testing.T) {
 	b[2] = 1
 	if _, ok := ParseGpuMetricsV2(b); ok {
 		t.Fatal("v1")
+	}
+}
+
+// ---- ported from Zig main (3ceb4d8)
+
+func TestSaturatingSums(t *testing.T) {
+	io := ParseIoStat("8:0 rbytes=18446744073709551615 wbytes=1\n8:16 rbytes=5 wbytes=2\n")
+	if io != [2]uint64{math.MaxUint64, 3} {
+		t.Fatal(io)
+	}
+	if (MemInfo{SUnreclaim: math.MaxUint64, Percpu: 10}).Wired() != math.MaxUint64 {
+		t.Fatal("wired")
+	}
+	if ToI64(math.MaxUint64) != math.MaxInt64 {
+		t.Fatal("toI64")
+	}
+}
+
+func TestWrapDelta(t *testing.T) {
+	for _, c := range [][4]uint64{{15, 10, 100, 5}, {5, 90, 100, 15}, {5, 90, 0, 0}, {5, 500, 100, 0}} {
+		if got := WrapDelta(c[0], c[1], c[2]); got != c[3] {
+			t.Errorf("%v: %d", c, got)
+		}
+	}
+}
+
+func TestReadCpuTopo(t *testing.T) {
+	root := t.TempDir()
+	os.MkdirAll(root+"/cpu0/topology", 0o700)
+	os.WriteFile(root+"/cpu0/topology/core_id", []byte("3\n"), 0o600)
+	os.WriteFile(root+"/cpu0/topology/physical_package_id", []byte("1\n"), 0o600)
+	if tp, ok := ReadCpuTopo(root, 0); !ok || tp != (Topo{3, 1}) {
+		t.Fatal(tp)
+	}
+	if _, ok := ReadCpuTopo(root, 1); ok {
+		t.Fatal("cpu1")
+	}
+}
+
+func TestUtf8Prefix(t *testing.T) {
+	if Utf8Prefix("ab", 5) != "ab" || Utf8Prefix("aé", 2) != "a" || Utf8Prefix("aéb", 3) != "aé" {
+		t.Fatal("prefix")
+	}
+	long := []byte(strings.Repeat("a", 256))
+	long[254], long[255] = 0xc3, 0xa9 // é straddling the 255-byte limit
+	if s := Utf8Prefix(string(long), 255); len(s) != 254 || !utf8.ValidString(s) {
+		t.Fatal(len(s))
+	}
+	// cleanCpuName keeps valid UTF-8 (Go does not cut names)
+	if s := CleanCpuName("AMD Ryzen éé"); s != "Ryzen éé" {
+		t.Fatal(s)
 	}
 }

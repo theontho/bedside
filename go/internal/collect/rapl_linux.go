@@ -220,15 +220,7 @@ func (r *Rapl) watts(nowNs uint64) (w [2]float64, ok [2]bool) {
 	dt := float64(nowNs-r.prevNs) / 1e9
 	for i := 0; i < 2; i++ {
 		if have[i] && r.hasPrev[i] && dt > 0.05 {
-			cur, p := e[i], r.prev[i]
-			var d uint64
-			if cur >= p {
-				d = cur - p
-			} else if r.max[i] > 0 && p <= r.max[i] {
-				// counter wrapped at max_energy_range_uj (Zig underflows when
-				// the previous value is above the stated maximum)
-				d = cur + (r.max[i] - p)
-			}
+			d := WrapDelta(e[i], r.prev[i], r.max[i])
 			w[i], ok[i] = float64(d)/1e6/dt, true
 		}
 		r.prev[i], r.hasPrev[i] = e[i], have[i]

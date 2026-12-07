@@ -23,9 +23,6 @@ import (
 const (
 	gpuEvery = 10
 	maxJobs  = 64
-	// a granted time outside this range is ignored (Zig's @intFromFloat
-	// trapped on NaN or huge values)
-	maxGranted = 1 << 40
 )
 
 type gpuProc struct {
@@ -110,9 +107,7 @@ func (j *job) clearBlock(start int64) {
 
 func newJob(l Lease, unit string, now int64) *job {
 	j := &job{lease: l, unit: unit, start: now, seenStart: now, lastSeen: now, alive: true}
-	if l.Granted > 0 && l.Granted < maxGranted {
-		j.start = int64(l.Granted)
-	}
+	j.start = grantTime(l.Granted, now)
 	for i := range j.last {
 		j.last[i] = codec.Missing
 	}
@@ -199,12 +194,14 @@ func parseLeases(data []byte) ([]Lease, bool) {
 			continue
 		}
 		l := Lease{
-			ID: jstr(o["id"]), Agent: jstr(o["agent"]), Label: jstr(o["label"]), Repo: jstr(o["repo"]),
-			RunUnit: jstr(o["run_unit"]), Unit: jstr(o["unit"]),
+			ID: strCut(jstr(o["id"])), Agent: strCut(jstr(o["agent"])), Label: strCut(jstr(o["label"])),
+			Repo: strCut(jstr(o["repo"])), RunUnit: strCut(jstr(o["run_unit"])), Unit: strCut(jstr(o["unit"])),
 			Cores: jnum(o["cores"]), Mem: jnum(o["mem"]), Granted: jnum(o["granted"]),
 		}
 		if lk, ok := o["locks"].([]any); ok {
-			var names []string
+			// joined into a 96-byte buffer as in Zig: stop at the first
+			// lock that does not fit
+			var lb []byte
 			for _, it := range lk {
 				s, ok := it.(string)
 				if !ok {
@@ -213,9 +210,16 @@ func parseLeases(data []byte) ([]Lease, bool) {
 				if s == "gpu" {
 					l.GpuLock = true
 				}
-				names = append(names, s)
+				sep := ""
+				if len(lb) > 0 {
+					sep = ","
+				}
+				if len(lb)+len(sep)+len(s) > 96 {
+					break
+				}
+				lb = append(append(lb, sep...), s...)
 			}
-			l.Locks = strings.Join(names, ",")
+			l.Locks = string(lb)
 		}
 		if l.ID != "" {
 			out = append(out, l)
@@ -290,6 +294,9 @@ func (t *Tracker) discover(now int64) {
 			isService := strings.HasSuffix(unit, ".service") && unit != "agent-coord.service"
 			if !isScope && !isService {
 				continue
+			}
+			if !strFits(unit) {
+				continue // a unit is kept whole so findJob matches it again
 			}
 			if j := t.findJob(unit); j != nil {
 				j.lastSeen = now
@@ -744,7 +751,9 @@ func (t *Tracker) restore(j *job) {
 		}
 		pu := func(i int) uint64 { v, _ := strconv.ParseUint(get(i), 10, 64); return v }
 		if s, err := strconv.ParseInt(get(1), 10, 64); err == nil {
-			j.start = s
+			if saneTime(s) {
+				j.start = s
+			}
 		}
 		j.eCpuJ, j.eGpuJ, j.coresMax = pf(2), pf(3), pf(4)
 		j.memPeak, j.vramPeak = pu(5), pu(6)
@@ -754,7 +763,7 @@ func (t *Tracker) restore(j *job) {
 }
 
 func (t *Tracker) retention(now int64) {
-	for _, name := range retentionNames(t.dir, now-t.cfg.JobsRetention) {
+	for _, name := range retentionNames(t.dir, satSubI(now, t.cfg.JobsRetention)) {
 		os.Remove(t.dir + "/" + name)
 	}
 }

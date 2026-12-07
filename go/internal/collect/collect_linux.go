@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -343,7 +344,15 @@ func floorDiv(a, b int64) int64 {
 	return q
 }
 
-func milliC(v int64) int64 { return floorDiv(v+500, 1000) }
+func milliC(v int64) int64 {
+	if v > math.MaxInt64-500 {
+		v = math.MaxInt64 - 500
+	}
+	return floorDiv(v+500, 1000)
+}
+
+// nameFits: a directory entry name kept whole (NAME_MAX), as Zig's Name.
+func nameFits(s string) bool { return len(s) <= 255 }
 
 func (l *Linux) openFreq() {
 	for i := 0; ; i++ {
@@ -387,8 +396,7 @@ func (l *Linux) readMhz() (float64, bool) {
 }
 
 // scanCoreTemps maps coretemp "Core K" inputs of package P to the logical
-// CPUs whose topology says (package P, core K). Zig read core_id and
-// physical_package_id into one buffer, so it compared the package id.
+// CPUs whose topology says (package P, core K).
 func (l *Linux) scanCoreTemps(hw string) {
 	pkg := uint64(0)
 	if target, err := os.Readlink("/sys/class/hwmon/" + hw + "/device"); err == nil {
@@ -416,19 +424,11 @@ func (l *Linux) scanCoreTemps(hw string) {
 		slot := len(l.coreTemps)
 		l.coreTemps = append(l.coreTemps, coreTemp{f: f})
 		for cpu := 0; ; cpu++ {
-			cid, ok := sys.ReadSmall(fmt.Sprintf("/sys/devices/system/cpu/cpu%d/topology/core_id", cpu))
+			topo, ok := ReadCpuTopo("/sys/devices/system/cpu", cpu)
 			if !ok {
 				break
 			}
-			pid, ok := sys.ReadSmall(fmt.Sprintf("/sys/devices/system/cpu/cpu%d/topology/physical_package_id", cpu))
-			if !ok {
-				pid = "0"
-			}
-			c, ok := ParseU64(cid)
-			if !ok || c != uint64(core) {
-				continue
-			}
-			if p, _ := ParseU64(pid); p != pkg {
+			if topo.Core != uint64(core) || topo.Pkg != pkg {
 				continue
 			}
 			for len(l.ctOfCpu) <= cpu {
@@ -490,6 +490,9 @@ func (l *Linux) scanDisks() {
 	skip := [...]string{"loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"}
 outer:
 	for _, name := range names {
+		if !nameFits(name) {
+			continue
+		}
 		for _, p := range skip {
 			if strings.HasPrefix(name, p) {
 				continue outer
@@ -531,6 +534,9 @@ func (l *Linux) scanNets() {
 		n.seen = false
 	}
 	for _, name := range names {
+		if !nameFits(name) {
+			continue
+		}
 		var kind string
 		base := "/sys/class/net/" + name
 		switch {
@@ -572,6 +578,9 @@ func (l *Linux) findNet(name string) *netState {
 }
 
 func (l *Linux) addTemp(name, path string) {
+	if !nameFits(name) {
+		return
+	}
 	for _, t := range l.temps {
 		if t.name == name {
 			return
@@ -764,8 +773,8 @@ func (l *Linux) Sample(s *series.Sample) error {
 		l.totalPrev, l.hasTotal = st.Total, true
 		l.ncores = st.Ncores
 		l.coresPrev, l.coresCur = l.coresCur, l.coresPrev
-		s.Set(id.run, int64(st.ProcsRunning))
-		s.Set(id.blk, int64(st.ProcsBlocked))
+		s.Set(id.run, ToI64(st.ProcsRunning))
+		s.Set(id.blk, ToI64(st.ProcsBlocked))
 		if l.hasForks && dt > 0 {
 			s.SetF(id.forks, 1, Sig(float64(u64sub(st.Forks, l.forksPrev))/dt, 2))
 		}
@@ -803,11 +812,11 @@ func (l *Linux) Sample(s *series.Sample) error {
 	haveMi := false
 	if text, ok := l.readFile(l.fMem); ok {
 		mi, haveMi = ParseMeminfo(text), true
-		mib := func(kb uint64) int64 { return int64((kb + 512) / 1024) }
+		mib := func(kb uint64) int64 { return int64(SatAdd(kb, 512) / 1024) }
 		s.Set(id.mtotal, mib(mi.Total))
 		s.Set(id.mavail, mib(mi.Available))
 		s.Set(id.mused, mib(u64sub(mi.Total, mi.Available)))
-		s.Set(id.mcache, mib(mi.Buffers+mi.Cached+mi.SReclaimable))
+		s.Set(id.mcache, mib(SatAdd(SatAdd(mi.Buffers, mi.Cached), mi.SReclaimable)))
 		s.Set(id.swtotal, mib(mi.SwapTotal))
 		s.Set(id.swused, mib(u64sub(mi.SwapTotal, mi.SwapFree)))
 		s.Set(id.mfree, mib(mi.Free))
@@ -835,8 +844,8 @@ func (l *Linux) Sample(s *series.Sample) error {
 			if !ok {
 				continue
 			}
-			orig += mm[0]
-			used += mm[2]
+			orig = SatAdd(orig, mm[0])
+			used = SatAdd(used, mm[2])
 		}
 		s.Set(id.zorig, int64(orig>>20))
 		s.Set(id.zmem, int64(used>>20))
@@ -844,7 +853,7 @@ func (l *Linux) Sample(s *series.Sample) error {
 	}
 	// app = used - wired - compressed (zram), as macOS splits it
 	if haveMi {
-		s.Set(id.mapp, int64((u64sub(u64sub(u64sub(mi.Total, mi.Available), mi.Wired()), zramKb)+512)/1024))
+		s.Set(id.mapp, int64(SatAdd(u64sub(u64sub(u64sub(mi.Total, mi.Available), mi.Wired()), zramKb), 512)/1024))
 	}
 	if l.fArc != nil {
 		if text, ok := l.readFile(l.fArc); ok {
@@ -853,8 +862,8 @@ func (l *Linux) Sample(s *series.Sample) error {
 			if l.hasArc {
 				h := u64sub(a.Hits, l.arcPrev.Hits)
 				m := u64sub(a.Misses, l.arcPrev.Misses)
-				if h+m > 0 {
-					s.SetF(id.archit, 1, 100*float64(h)/float64(h+m))
+				if SatAdd(h, m) > 0 {
+					s.SetF(id.archit, 1, 100*float64(h)/float64(SatAdd(h, m)))
 				}
 			}
 			l.arcPrev, l.hasArc = a, true
@@ -1010,7 +1019,7 @@ func (l *Linux) Sample(s *series.Sample) error {
 	// AMD
 	for _, a := range l.amd {
 		if v, ok := readNum(a.busy); ok {
-			s.Set(a.ids[0], int64(v))
+			s.Set(a.ids[0], ToI64(v))
 		}
 		if v, ok := readNum(a.vram); ok {
 			s.Set(a.ids[1], int64(v>>20))

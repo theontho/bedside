@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"vitals/internal/codec"
 	"vitals/internal/collect"
@@ -246,5 +247,111 @@ func TestJobOfCgroup(t *testing.T) {
 	}
 	if tr.jobOfCgroup("/user.slice/app.slice/a.service/sub") == nil || tr.jobOfCgroup("/x/a.service") == nil {
 		t.Fatal("no match")
+	}
+}
+
+// ---- ported from Zig main (e778660)
+
+func TestMonthNameClamps(t *testing.T) {
+	if monthName(math.MinInt64) != "1970-01" || monthName(math.MaxInt64) != "9999-12" {
+		t.Fatal(monthName(math.MinInt64), monthName(math.MaxInt64))
+	}
+}
+
+func TestAppendSummariesExtremeSince(t *testing.T) {
+	dir := t.TempDir()
+	os.WriteFile(dir+"/2026-11.jsonl", []byte(`{"lease":"b","end":1793000000}`+"\n"), 0o600)
+	os.WriteFile(dir+"/2027-01.jsonl", []byte(`{"lease":"c","end":1799000000}`+"\n"), 0o600)
+	os.WriteFile(dir+"/2026-10.jsonl", []byte(`{"lease":"a","end":1790000000}`+"\n"), 0o600)
+	var b codec.Buf
+	AppendSummaries(dir, 1, &b)
+	if string(b.B) != `{"lease":"a","end":1790000000},{"lease":"b","end":1793000000},{"lease":"c","end":1799000000}` {
+		t.Fatalf("%s", b.B)
+	}
+	b.Clear()
+	AppendSummaries(dir, math.MaxInt64, &b)
+	if b.Len() != 0 {
+		t.Fatal("max since")
+	}
+	AppendSummaries(dir, math.MinInt64, &b)
+	if b.Len() == 0 {
+		t.Fatal("min since")
+	}
+}
+
+func TestGrantTime(t *testing.T) {
+	for _, g := range []float64{0, math.NaN(), 1e300, math.Inf(1), -5} {
+		if grantTime(g, 5) != 5 {
+			t.Fatal(g)
+		}
+	}
+	if grantTime(1_790_000_000.5, 5) != 1_790_000_000 {
+		t.Fatal("grant")
+	}
+}
+
+func TestStrCut(t *testing.T) {
+	long := []byte(strings.Repeat("u", 300))
+	if !strFits(string(long[:255])) || strFits(string(long)) {
+		t.Fatal("fits")
+	}
+	long[254], long[255], long[256] = 0xe2, 0x82, 0xac // a 3-byte character at the limit
+	s := strCut(string(long))
+	if len(s) != 254 || !utf8.ValidString(s) {
+		t.Fatal(len(s))
+	}
+	ls, _ := parseLeases([]byte(`{"leases":[{"id":"L1","label":"` + string(long) + `","locks":["` + strings.Repeat("x", 60) + `","gpu","` + strings.Repeat("y", 40) + `"]}]}`))
+	if len(ls[0].Label) != 254 || ls[0].Locks != strings.Repeat("x", 60)+",gpu" || !ls[0].GpuLock {
+		t.Fatalf("%d %q", len(ls[0].Label), ls[0].Locks)
+	}
+}
+
+func TestReadJobSeriesHostile(t *testing.T) {
+	dir := t.TempDir()
+	b := emptyBlock()
+	for s := range b {
+		for i := range b[s] {
+			b[s][i] = 7
+		}
+	}
+	good := int64(1_796_600_000)
+	var data []byte
+	var sc codec.Scratch
+	for _, st := range []int64{math.MaxInt64 - 100, math.MinInt64 + 5, good} {
+		var p codec.Buf
+		encodeBlock(&p, &sc, "L9", "u", st, b)
+		data = append(data, frame(p.B)...)
+	}
+	// a block whose cpu series claims a scale beyond u32
+	var p codec.Buf
+	p.Str("L9")
+	p.Str("u")
+	p.I64(good + 300)
+	p.U32(Interval)
+	p.U32(BlockSlots)
+	p.Varint(1)
+	p.Str("cpu")
+	p.Varint(1 << 40)
+	ones := make([]int64, BlockSlots)
+	for i := range ones {
+		ones[i] = 1
+	}
+	sc.EncodeColumn(&p, ones)
+	data = append(data, frame(p.B)...)
+	os.WriteFile(filepath.Join(dir, sysItoa(dayStart(good))+".vjs"), data, 0o600)
+	os.WriteFile(filepath.Join(dir, "9223372036854775807.vjs"), data, 0o600)
+	res := ReadJobSeries(dir, "L9", 1_796_000_000, good+1000)
+	cpu := res.Find("cpu")
+	if countN(res, "cpu") != BlockSlots {
+		t.Fatalf("n=%d", countN(res, "cpu"))
+	}
+	for _, a := range cpu.Aggs {
+		if a.N > 0 && (a.Min != 7 || a.Max != 7) {
+			t.Fatalf("%+v", a)
+		}
+	}
+	// an absurd start hint is ignored
+	if r := ReadJobSeries(dir, "L9", math.MaxInt64-1, good+1000); r.Start != good {
+		t.Fatal(r.Start)
 	}
 }

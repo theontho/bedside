@@ -150,9 +150,7 @@ func loadNvml() *Nvml {
 		}
 		name = strings.TrimPrefix(name, "NVIDIA ")
 		name = strings.TrimPrefix(name, "GeForce ")
-		if len(name) > 63 {
-			name = name[:63]
-		}
+		name = Utf8Prefix(name, 63)
 		nv.devs = append(nv.devs, h)
 		nv.names = append(nv.names, name)
 	}

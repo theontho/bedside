@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"vitals/internal/codec"
+	"vitals/internal/collect"
 	"vitals/internal/store"
 	"vitals/internal/sys"
 )
@@ -57,8 +58,43 @@ const (
 const (
 	minStart = 0
 	maxStart = 1 << 40
-	maxScale = 1_000_000
+	// times from disk outside ±2^62 s cannot be real (Zig sys.saneTime)
+	saneLimit    = int64(1) << 62
+	maxMonthTime = 253_402_300_799 // end of year 9999
+	strMax       = 255             // NAME_MAX: job strings are cut here (Zig Str)
 )
+
+func saneTime(t int64) bool { return t > -saneLimit && t < saneLimit }
+
+// strFits: a unit name longer than this is skipped, not cut.
+func strFits(s string) bool { return len(s) <= strMax }
+
+// strCut cuts lease text to strMax bytes on a UTF-8 boundary.
+func strCut(s string) string { return collect.Utf8Prefix(s, strMax) }
+
+// grantTime is the Unix time of a lease grant (a float from state.json),
+// or now when missing or implausible.
+func grantTime(granted float64, now int64) int64 {
+	if !(granted > 0) {
+		return now
+	}
+	t := sys.SatI64(granted)
+	if !saneTime(t) {
+		return now
+	}
+	return t
+}
+
+func satSubI(a, b int64) int64 {
+	r := a - b
+	if (b > 0 && r > a) || (b < 0 && r < a) {
+		if b > 0 {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	return r
+}
 
 // JSONStr appends s as a JSON string literal, escaped exactly as Zig does.
 func JSONStr(b *codec.Buf, s string) {
@@ -93,7 +129,7 @@ func (w bufW) Write(p []byte) (int, error) { w.b.Bytes(p); return len(p), nil }
 
 // monthName is the UTC "YYYY-MM" of ts (negative times clamp to 1970).
 func monthName(ts int64) string {
-	t := time.Unix(max(ts, 0), 0).UTC()
+	t := time.Unix(min(max(ts, 0), maxMonthTime), 0).UTC()
 	return fmt.Sprintf("%04d-%02d", t.Year(), int(t.Month()))
 }
 
@@ -243,7 +279,7 @@ func ReadJobSeries(dir, key string, startHint, now int64) *store.Result {
 		if err != nil || d < minStart || d > maxStart {
 			continue
 		}
-		if startHint > 0 && d+86400 < startHint {
+		if startHint > 0 && saneTime(startHint) && d+86400 < startHint {
 			continue
 		}
 		days = append(days, d)
@@ -272,7 +308,7 @@ func ReadJobSeries(dir, key string, startHint, now int64) *store.Result {
 			blocks = append(blocks, p)
 		}
 	}
-	if startHint > 0 {
+	if startHint > 0 && saneTime(startHint) {
 		lo = min(lo, store.FloorDiv(startHint, Interval)*Interval)
 		hi = max(hi, now+Interval)
 	}
@@ -315,8 +351,8 @@ func ReadJobSeries(dir, key string, startHint, now int64) *store.Result {
 			if u, err = codec.DecodeColumn(r, col[:], u); err != nil {
 				break
 			}
-			if scale == 0 || scale > maxScale {
-				continue // Zig truncated an oversized scale to u32
+			if scale == 0 || scale > math.MaxUint32 {
+				continue
 			}
 			for si, sn := range SeriesNames {
 				if sn == string(name) {
@@ -383,7 +419,7 @@ func retentionNames(dir string, cutoff int64) []string {
 		switch {
 		case strings.HasSuffix(name, ".vjs"):
 			s, err := strconv.ParseInt(name[:len(name)-4], 10, 64)
-			if err == nil && s < maxStart && s+86400 < cutoff {
+			if err == nil && satSubI(s, -86400) < cutoff {
 				old = append(old, name)
 			}
 		case strings.HasSuffix(name, ".jsonl") && len(name) == 13:

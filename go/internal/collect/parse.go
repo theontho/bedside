@@ -7,6 +7,7 @@ package collect
 import (
 	"encoding/binary"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -172,7 +173,69 @@ type MemInfo struct {
 }
 
 // Wired is kernel memory that cannot be reclaimed (kB).
-func (m MemInfo) Wired() uint64 { return m.SUnreclaim + m.KernelStack + m.PageTables + m.Percpu }
+func (m MemInfo) Wired() uint64 {
+	return SatAdd(SatAdd(SatAdd(m.SUnreclaim, m.KernelStack), m.PageTables), m.Percpu)
+}
+
+// SatAdd is a + b, saturating at the u64 maximum.
+func SatAdd(a, b uint64) uint64 {
+	if a+b < a {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+// ToI64 converts a counter to int64, saturating.
+func ToI64(v uint64) int64 { return int64(min(v, math.MaxInt64)) }
+
+// WrapDelta is the increase of a counter that wraps at max (RAPL
+// energy_uj): a counter that went down wrapped once, unless the range is
+// unknown or the previous value lies above the stated maximum (then the
+// delta is unknown: 0).
+func WrapDelta(cur, prev, max uint64) uint64 {
+	if cur >= prev {
+		return cur - prev
+	}
+	if max == 0 || prev > max {
+		return 0
+	}
+	return SatAdd(cur, max-prev)
+}
+
+// Topo is a logical CPU's core_id and physical_package_id.
+type Topo struct{ Core, Pkg uint64 }
+
+// ReadCpuTopo reads the topology of logical CPU cpu under root (normally
+// /sys/devices/system/cpu); false past the last CPU (no core_id). The
+// package is 0 when absent; an unparsable core_id is 999999 as in Zig.
+func ReadCpuTopo(root string, cpu int) (Topo, bool) {
+	dir := root + "/cpu" + strconv.Itoa(cpu) + "/topology/"
+	cid, err := os.ReadFile(dir + "core_id")
+	if err != nil {
+		return Topo{}, false
+	}
+	t := Topo{Core: 999999}
+	if v, ok := ParseU64(strings.Trim(string(cid), " \t\r\n")); ok {
+		t.Core = v
+	}
+	if pid, err := os.ReadFile(dir + "physical_package_id"); err == nil {
+		t.Pkg, _ = ParseU64(strings.Trim(string(pid), " \t\r\n"))
+	}
+	return t, true
+}
+
+// Utf8Prefix is the longest prefix of s of at most max bytes that does not
+// end inside a UTF-8 sequence (Zig sys.utf8Prefix).
+func Utf8Prefix(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	n := max
+	for n > 0 && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
+}
 
 func ParseMeminfo(text string) MemInfo {
 	var m MemInfo
@@ -546,11 +609,7 @@ func ParseIoStat(text string) [2]uint64 {
 	var out [2]uint64
 	add := func(i int, s string) {
 		v, _ := ParseU64(s)
-		if out[i]+v < out[i] {
-			out[i] = math.MaxUint64
-		} else {
-			out[i] += v
-		}
+		out[i] = SatAdd(out[i], v)
 	}
 	it := lineIter{s: text}
 	for line, ok := it.next(); ok; line, ok = it.next() {
