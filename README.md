@@ -145,7 +145,25 @@ daemon they read the chunk files directly.
 
 TUI keys: `q` quit · `tab`/`shift-tab` or `1`–`9` switch host · `-`/`+`
 (or `Z`/`z`) zoom out/in: live ↔ 1h ↔ 1d ↔ 1w ↔ 1mo · `←`/`→` (`h`/`l`) scroll back
-and forth · `L`/`g` back to live · `j` jobs view · `r` reconnect.
+and forth · `L`/`g` back to live · `b` switch between the classic and the
+btop-style view · `s` one scale for download and upload (btop view) · `j`
+jobs view · `r` reconnect.
+
+### btop-style view
+
+`vitals --style btop`, `style = "btop"` in the config, or `b` at any time
+switches to a view modelled on [btop](https://github.com/aristocratos/btop)
+(without its process list): rounded boxes; a braille CPU graph beside
+per-core rows with history, % and temperature, GPU rows and load; memory
+parts with their own graphs; disks per filesystem with an I/O sparkline of
+the disks underneath, rates, size and a used bar, plus swap; and a mirrored
+download/upload graph with auto scale, current rate in MiB/s and Mbps, the
+top of the shown window and totals since boot. The layout adapts to the
+terminal: CPU across the top with memory, disks and network side by side
+(150+ columns), memory over disks beside the network (100+), or stacked.
+Zoom, scrollback and host switching work as in the classic view. Colours
+use 24-bit SGR when `COLORTERM` is `truecolor` or `24bit`, else the
+256-colour palette. Terminals smaller than 40×24 fall back to classic.
 
 ## Configuration
 
@@ -157,6 +175,7 @@ currency = "$"
 baseline_watts = 30           # added to measured parts for the wall estimate
 psu_efficiency = 0.9
 interval = 1                  # seconds (macOS default 2)
+style = "classic"             # TUI look: "classic" or "btop"
 data_dir = "~/.local/state/vitals"
 
 [retention]                   # bare numbers are days; 30d, 2y, ... also work

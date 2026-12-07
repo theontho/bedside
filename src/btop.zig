@@ -284,7 +284,7 @@ pub fn rateStr(buf: []u8, bps: f64) []const u8 {
 /// Graph scale for a byte rate: 1, 2 or 5 × 10^k of the unit it is shown in.
 pub fn niceRate(max: f64) f64 {
     var unit: f64 = 1024;
-    while (max >= unit * 1000 and unit < 1 << 40) unit *= 1024;
+    while (max >= unit * 512 and unit < 1 << 40) unit *= 1024;
     return graph.niceTop(@max(max, 1024) / unit) * unit;
 }
 
@@ -1000,6 +1000,7 @@ test "formatting" {
     try testing.expectEqualStrings("10.0 MiB/s", rateStr(&b, niceRate(9.54 * 1048576)));
     try testing.expectEqualStrings("1.00 KiB/s", rateStr(&b, niceRate(0)));
     try testing.expectEqualStrings("500 KiB/s", rateStr(&b, niceRate(300 * 1024)));
+    try testing.expectEqualStrings("1.00 MiB/s", rateStr(&b, niceRate(650 * 1024)));
 }
 
 test "zoom source resamples the whole window" {
