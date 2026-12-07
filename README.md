@@ -151,9 +151,10 @@ jobs view · `r` reconnect.
 
 ### btop-style view
 
-`vitals --style btop`, `style = "btop"` in the config, or `b` at any time
-switches to a view modelled on [btop](https://github.com/aristocratos/btop)
-(without its process list), keeping vitals' own panels:
+The default view is modelled on [btop](https://github.com/aristocratos/btop)
+(without its process list), keeping vitals' own panels. The original
+layout is still there: `b` toggles it, or start with `--style classic` or
+`style = "classic"` in the config. The btop view has:
 
 - **cpu**: braille graph of total CPU, with the GPU total mirrored below
   (`total ▲▼ gpu-totals`) on hosts with any GPU (discrete, Apple, or an
@@ -205,7 +206,7 @@ currency = "$"
 baseline_watts = 30           # added to measured parts for the wall estimate
 psu_efficiency = 0.9
 interval = 1                  # seconds (macOS default 2)
-style = "classic"             # TUI look: "classic" or "btop"
+style = "btop"                # TUI look: "btop" (default) or "classic"
 mem_graphs = "merged"         # btop memory box: "merged" (stacked) or "split"
 btop_theme = ""               # btop view theme name or path ("" = btop.conf's)
 data_dir = "~/.local/state/vitals"

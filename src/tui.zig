@@ -414,7 +414,7 @@ pub const App = struct {
     frames: u64 = 0,
     bytes_out: u64 = 0,
     layout: Layout = .{},
-    style: Style_ = .classic,
+    style: Style_ = .btop,
     tracks: Tracks,
     /// btop net graph: one scale for download and upload ("sync").
     net_sync: bool = false,
@@ -2069,12 +2069,12 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
         .jobs = jobsview.View.init(gpa),
         .tracks = Tracks.init(gpa),
     };
-    if (std.mem.eql(u8, cfg.style, "btop")) app.style = .btop;
+    app.style = if (std.mem.eql(u8, cfg.style, "classic")) .classic else .btop;
     app.mem_split = std.mem.eql(u8, cfg.mem_graphs, "split");
     app.cache_ttl = cfg.cache_ttl;
     btop.btheme.load(cfg.btop_theme);
     app.net_sync = btop.btheme.opts.net_sync;
-    if (style_override) |st| app.style = if (std.mem.eql(u8, st, "btop")) .btop else .classic;
+    if (style_override) |st| app.style = if (std.mem.eql(u8, st, "classic")) .classic else .btop;
     defer {
         app.scr.deinit();
         app.dir.deinit();

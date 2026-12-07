@@ -34,7 +34,7 @@ pub const Config = struct {
     cgroup_root: []const u8 = "",
     jobs: bool = true,
     /// TUI look: "classic" or "btop".
-    style: []const u8 = "classic",
+    style: []const u8 = "btop",
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split"
     mem_graphs: []const u8 = "merged",
     /// btop view theme: a btop theme name or path ("" = what btop.conf says)
