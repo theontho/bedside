@@ -3,6 +3,8 @@
 #ifndef VITALS_TUI_APP_H
 #define VITALS_TUI_APP_H
 
+#include <stdarg.h>
+
 #include "config.h"
 #include "graph.h"
 #include "jobsview.h"
@@ -14,6 +16,8 @@
 #include "tui.h"
 
 #define MAX_GPUS 4
+/* bytes kept of a status line message (tui.status_max) */
+#define STATUS_MAX 512
 #define INFO_CAP 8192
 #define ZCAP 2048
 #define MAX_CACHED 10
@@ -26,6 +30,15 @@ const char *zdw(double v, int prec, int width, char align);
 /* snprintf that yields "" when the text does not fit (as Zig's bufPrint
  * "catch \"\""); returns buf. */
 const char *fmtb(char *buf, size_t cap, const char *fmt, ...) PRINTF(3, 4);
+/* Format into buf, keeping at most max bytes of text (buf holds max + 1 for
+ * the NUL). Text that does not fit is cut rather than dropped (Zig
+ * sys.fmtCut): the longest prefix that ends on a UTF-8 boundary and leaves
+ * room for "…" (3 bytes), then "…"; with max under 3 the cut prefix only.
+ * Returns the length. */
+size_t fmt_cut(char *buf, size_t max, const char *fmt, ...) PRINTF(3, 4);
+/* The same cut for the bytes s[0..len] (any bytes, NULs included). */
+size_t cut_text(char *buf, size_t max, const char *s, size_t len);
+size_t vfmt_cut(char *buf, size_t max, const char *fmt, va_list ap) PRINTF(3, 0);
 const char *human(char *buf, size_t cap, double n, const char *suffix);
 const char *watts_str(char *buf, size_t cap, double w);
 style_t pct_color(double p);
@@ -289,7 +302,8 @@ typedef struct app {
     uint64_t z_last_ns;
     size_t z_width;
     int64_t last_t;
-    char status_msg[128];
+    /* up to STATUS_MAX bytes; a longer message is cut with "…" */
+    char status_msg[STATUS_MAX + 1];
     size_t status_len;
     bool show_jobs;
     bool mem_split;

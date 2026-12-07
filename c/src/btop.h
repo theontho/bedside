@@ -44,6 +44,9 @@ double nice_rate(double max);
 const char *uptime_str(char *buf, size_t cap, long long secs);
 const char *mbps(char *buf, size_t cap, double bps);
 /* braille stacked area chart of srcs (bottom first) inside r */
+/* The process box in r (btop_draw; tests draw it alone). */
+struct app;
+void btop_proc_box(struct app *app, rect_t r);
 void btop_stacked_graph(screen_t *s, rect_t r, const src_t *srcs, size_t ns, const ink_t *inks, double top);
 
 #endif

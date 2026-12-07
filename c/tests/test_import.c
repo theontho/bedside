@@ -63,12 +63,12 @@ TEST(xz_errors_are_zigs) {
     memcpy(bad, xz_hello, sizeof bad);
     bad[20] ^= 1; /* block header CRC */
     CHECK(xz_is(bad, sizeof bad, NULL, "ReadFailed"));
-    /* Zig does not verify the block check: a wrong CRC32 still decodes */
+    /* the block check is verified (std.compress.xz skipped it) */
     memcpy(bad, xz_hello, sizeof bad);
     bad[44] ^= 0xFF;
-    CHECK(xz_is(bad, sizeof bad, "Hello\nWorld!\n", NULL));
-    /* cut inside the check field: allocRemaining ends without that block */
-    CHECK(xz_is(xz_hello, 46, "", NULL));
+    CHECK(xz_is(bad, sizeof bad, NULL, "ReadFailed"));
+    /* cut inside the check field: an error (std ended without that block) */
+    CHECK(xz_is(xz_hello, 46, NULL, "ReadFailed"));
     /* cut in the index or footer */
     CHECK(xz_is(xz_hello, sizeof xz_hello - 1, NULL, "ReadFailed"));
     CHECK(xz_is(xz_rows, 100, NULL, "ReadFailed"));
@@ -89,6 +89,109 @@ TEST(xz_errors_are_zigs) {
             xz_decode(flip, sizeof flip, &out, &err);
             buf_free(&out);
         }
+}
+
+static size_t unhex(const char *h, uint8_t *out) {
+    size_t n = strlen(h) / 2;
+    for (size_t i = 0; i < n; i++) {
+        unsigned v;
+        sscanf(h + 2 * i, "%2x", &v);
+        out[i] = (uint8_t)v;
+    }
+    return n;
+}
+
+/* import.zig "xz: block checks, index and footer are verified; any cut is an
+ * error" (regression: std's decoder did not verify block checks, and an
+ * archive cut inside a block's check field decoded as a clean end) */
+TEST(xz_checks_index_and_footer_are_verified_any_cut_is_an_error) {
+    static const char text[] = "#ht1 host=t\n#cols t,cpu/10\n#rows 2\n1796600000,1\n1,2\n";
+    /* python lzma (preset 0: one stored LZMA2 chunk, so a flipped data byte
+     * still decodes) and `xz -0 --block-size=20` (three blocks with sizes) */
+    static const char *hex[5] = {
+        "fd377a585a0000016922de36020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00c5ce86fe00014834938492399042990d010000000001595a",
+        "fd377a585a000004e6d6b446020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a0024ee4bd575fd57cf00014c349741fe5d1fb6f37d010000000004595a",
+        "fd377a585a00000ae1fb0ca1020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00e3255f241603f5ab22c31c19e6df8378469f924aa5d522ca8636ab701fd3238e000164343defa300189b4b9a01000000000a595a",
+        "fd377a585a000000ff12d941020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00000144349fcb279506729e7a010000000000595a",
+        "fd377a585a0000016922de3602c0181421010c004b1b06240100132368743120686f73743d740a23636f6c7320742c009265731d02c0181421010c004b1b06240100136370752f31300a23726f777320320a3137393636001d99075002c0100c21010c006545c59801000b30303030302c310a312c320a008ea8777d000328142814200c1997cec83e300d8b020000000001595a",
+    };
+    uint8_t x[5][256], bad[300];
+    size_t xn[5];
+    for (size_t k = 0; k < 5; k++) xn[k] = unhex(hex[k], x[k]);
+    for (size_t k = 0; k < 5; k++) {
+        CHECK(xz_is(x[k], xn[k], text, NULL));
+        /* trailing bytes after the footer are ignored, as std does */
+        memcpy(bad, x[k], xn[k]);
+        memcpy(bad + xn[k], "\0\0\0\0junk", 8);
+        CHECK(xz_is(bad, xn[k] + 8, text, NULL));
+        /* every cut is an error */
+        for (size_t n = 0; n < xn[k]; n++) {
+            buf_t out = {0};
+            const char *err;
+            if (xz_decode(x[k], n, &out, &err) == 0) {
+                fprintf(stderr, "  cut at %zu of %zu decoded\n", n, xn[k]);
+                CHECK(false);
+            }
+            CHECK_EQ(out.len, 0);
+            buf_free(&out);
+        }
+    }
+    /* the single-block CRC32 archive cut in its check field (std: "0 rows") */
+    CHECK(xz_is(x[0], 12 + 12 + 3 + 52 + 1 + 2, NULL, "ReadFailed"));
+    /* a data byte changed ("1,2" -> "1,3") is caught by the check */
+    static const size_t checked[] = {0, 1, 2, 4};
+    for (size_t c = 0; c < 4; c++) {
+        size_t k = checked[c];
+        memcpy(bad, x[k], xn[k]);
+        size_t at = SIZE_MAX;
+        for (size_t i = 0; i + 4 <= xn[k]; i++)
+            if (!memcmp(bad + i, "1,2\n", 4)) at = i;
+        CHECK(at != SIZE_MAX);
+        bad[at + 2] = '3';
+        CHECK(xz_is(bad, xn[k], NULL, "ReadFailed"));
+    }
+    /* a flipped bit anywhere after the stream header is caught (a block with
+     * check none relies on the index's sizes and CRC) */
+    for (size_t k = 0; k < 5; k++)
+        for (size_t i = 12; i < xn[k]; i++) {
+            memcpy(bad, x[k], xn[k]);
+            bad[i] ^= 0x10;
+            buf_t out = {0};
+            const char *err;
+            if (xz_decode(bad, xn[k], &out, &err) == 0 && k != 3 &&
+                (out.len != strlen(text) || memcmp(out.p, text, out.len))) {
+                fprintf(stderr, "  flip at %zu decoded wrong text\n", i);
+                CHECK(false);
+            }
+            buf_free(&out);
+        }
+    /* the stream header keeps std's error names */
+    CHECK(xz_is((const uint8_t *)"not xz at all", 13, NULL, "NotXzStream"));
+    CHECK(xz_is(x[0], 8, NULL, "EndOfStream"));
+    memcpy(bad, x[0], xn[0]);
+    bad[7] = 4;
+    CHECK(xz_is(bad, xn[0], NULL, "WrongChecksum"));
+}
+
+/* import.zig "csv rows: memory grows linearly with the row count" (C's
+ * columns double; Zig copied each column one row longer per row) */
+TEST(import_csv_memory_is_linear_in_rows) {
+    static const size_t sizes[] = {500, 1000, 2000};
+    for (size_t k = 0; k < 3; k++) {
+        size_t rows = sizes[k];
+        buf_t text = {0};
+        buf_printf(&text, "#ht1 host=t\n#cols t,cpu/10,load1/100,mused,mfree,t.cpu/10\n");
+        for (size_t i = 0; i < rows; i++)
+            buf_printf(&text, "%zu,%zu,%zu,%zu,%zu,%zu\n", 1796600000 + i, i % 1000, i % 300, i, i * 2, 400 + i % 90);
+        table_t t;
+        CHECK(parse_table((const char *)text.p, text.len, false, &t) == NULL);
+        CHECK_EQ(t.segs[0].rows, rows);
+        CHECK_EQ(t.segs[0].cols[0][rows - 1], (int64_t)(1796600000 + rows - 1));
+        CHECK_EQ(t.segs[0].cols[3][rows - 1], (int64_t)(rows - 1));
+        CHECK(t.segs[0].cap < 2 * rows + 64);
+        table_free(&t);
+        buf_free(&text);
+    }
 }
 
 TEST(import_parse_archive_and_csv_text) {
