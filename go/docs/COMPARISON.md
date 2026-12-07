@@ -1,7 +1,9 @@
 # vitals-go compared with vitals (Zig), vitals-rs, vitals-odin and vitals-c
 
-vitals-go is a port of the Zig program, started at 783f5bc and brought up to
-Zig main after its hardening merge (8b786d5). It keeps the same storage
+vitals-go is a port of the Zig program, started at 783f5bc, brought up to
+Zig main after its hardening merge (8b786d5) and then to main at 919da61
+(process and sensors boxes, mouse and touch, narrow pages, the scrolling
+fleet, and the zig-fixes and zig-fixes2 behaviours; see "Catch-up to main"). It keeps the same storage
 format, wire protocol, CLI, config file and TUI output. It uses only the Go
 standard library. On macOS it needs cgo for IOKit, CoreFoundation, IOReport
 and IOHID. On Linux everything is pure Go through `syscall` except NVML, which
@@ -42,6 +44,62 @@ The harness found two Go bugs, both fixed: a query naming one series 65535
 times copied the open-hour column per name (RSS 16 MB to 587 MB, now 88 MB
 against Zig's 57 MB), and a single answer over 8 MiB dropped the client where
 Zig streams it.
+
+## Catch-up to main
+
+Parity target: installed `vitals-zig` built from main. New in Go: the
+process scanner (Linux `/proc` with stat fds kept open and an energy
+estimate shared out by CPU time; macOS `proc_pid_rusage` with measured
+energy and `nettop` only while sorted by net), the sensors list (hwmon,
+RAPL, NVML, APU, battery; SMC keys and fans on macOS), the daemon's `p`
+and `n` requests and `proc_args`, the TUI's process and sensors boxes,
+mouse and touch, whole CSI/SS3 key parsing, paged narrow host views, the
+scrolling fleet (up to 256 hosts), and the fix-up rules (status cut at 512
+bytes, lease line at 256, duplicate fleet hosts, reconnect states).
+
+| check | result |
+|---|---|
+| `parity/run.sh vitals-zig vitals-go` (full, Mac) | identical / ok in every row except `flags` 3/29: the `--listen` usage line (deliberate, above) |
+| `--dump` vs Zig, fake and real daemons, every style, privacy level, `--scroll`, `--keys` with key and mouse input (`compare-dump.py`) | 522/522 byte-identical; the extra long-socket-path dumps identical |
+| process box header lines at narrow sizes (20x40 to 40x50, 3 privacy levels) | 42/42 the same (15 sizes show no process box in either) |
+| `import-host-telemetry` vs Zig (`compare-import.py`, including 26 corrupt archives) | 40/40 identical output and data |
+| xz differential: every prefix and bit flips of the test archives (about 4,100 variants) | identical after one change (below) |
+| daemon `info` keys, `n` labels and `P` answers vs Zig on gpu-box and nas | identical |
+| pty mouse and signal tests | pass on Linux; on macOS all but the SIGSEGV case (below) |
+| `go test ./...` and `-race` (122 tests and fuzz targets) | pass on the Mac and nas |
+
+Zig behaviour found by the xz sweep: Zig's LZMA decoder does not require the
+range coder to end with `code == 0`. liblzma, `xz` and Python's `lzma` reject
+such streams as corrupt; Zig accepts them. 31 of about 4,100 bit-flipped
+variants differed because Go had followed liblzma. Go now matches Zig, with a
+comment, so imports agree.
+
+### Go friction in this round
+
+- **A SIGSEGV sent by `kill` cannot be handled on macOS.** Darwin delivers
+  it with `si_code` 2 rather than `SI_USER`, so the Go runtime treats it as
+  a real memory fault and crashes before `signal.Notify` sees it. Zig
+  restores the terminal (mouse off, main screen) on that signal; Go does on
+  Linux but not on macOS. The standard library offers no way around it.
+- **^Z needs `signal.Reset` plus `syscall.Kill(pid, SIGTSTP)`**: Go has no
+  `raise` with the default action, so the TUI restores the terminal, resets
+  the handler, stops itself, and on `SIGCONT` takes the terminal back and
+  re-registers.
+- **Goroutines instead of a poll loop.** Each connection has a reader
+  goroutine that hands chunks to the main loop; requests for the process
+  and sensors boxes are written from the main loop, and a failed write only
+  marks the connection `broken`, which the loop turns into a reconnect.
+  Zig's single poll loop orders all of this by construction; in Go the same
+  order needed explicit state (`broken`, `awaitLive`, `keyPend` with its
+  timestamp for the 50 ms ESC hold).
+- **Name lookup off the main thread is free in Go.** The fleet resolves
+  with `net.DefaultResolver.LookupIPAddr` under a 10 s context and dials up
+  to 8 addresses with `net.DialTimeout` (3 s each), in a goroutine per host,
+  where Zig needed a resolver thread.
+- **Process scanning without `x/sys`**: `proc_pid_rusage`, `proc_pidinfo`
+  and `KERN_PROCARGS2` need cgo on macOS; on Linux `pread` on kept-open
+  `/proc/<pid>/stat` fds works with plain `syscall`. The open-fd budget is
+  derived from `Getrlimit`.
 
 ## Safety: Zig bugs not copied
 
@@ -137,9 +195,13 @@ runtime, cgo and the macOS frameworks.
 
 | | Zig | Go |
 |---|---|---|
-| source lines (cloc) | 16,704 incl. tests | 21,630 incl. tests (Go 20,983, C 649) |
-| release binary, macOS arm64 | 1.0 MB | 4.3 MB |
-| release binary, Linux x86_64 | 1.3 MB | 4.8 MB (cgo for NVML), 4.7 MB (static, no NVML) |
+| source lines (cloc), at main 919da61 | 20,487 | 27,109 incl. tests (Go 26,318, C 733, header 58) |
+| release binary, macOS arm64, at main 919da61 | 1.4 MB (1,415,032 bytes) | 4.6 MB (4,567,314 bytes) |
+| release binary, Linux x86_64, at main 919da61 | 1.8 MB | 5.4 MB (cgo for NVML) |
+| clean build at main 919da61, release, empty caches incl. std | 73.8 s (`--release=safe`) | 4.0 s (`-trimpath -s -w`); no-op rebuild 0.4 s |
+| source lines (cloc), first port | 16,704 incl. tests | 21,630 incl. tests (Go 20,983, C 649) |
+| release binary, macOS arm64, first port | 1.0 MB | 4.3 MB |
+| release binary, Linux x86_64, first port | 1.3 MB | 4.8 MB (cgo for NVML), 4.7 MB (static, no NVML) |
 | clean build, debug / release | about 14 s ReleaseSafe | 4.3 s / 3.6 s |
 | rebuild after a one-line edit in `store` (or `tui`), debug / release | | 1.04 s (0.93 s) / 0.46 s (0.37 s) |
 | build cache (GOCACHE) per mode | | 83 MB |
@@ -155,6 +217,20 @@ Daemon cost over the same 60 s, installed daemons running side by side
 | Mac, M1 Pro | 0.27% / 0.52% / 0.62% / 0.22% | 24.0 / 20.5 / 17.2 / 11.1 MiB |
 | gpu-box, NVIDIA | 0.20% / 0.18% / 0.18% / 0.18% | 22.1 / 15.6 / 12.7 / 13.0 MiB |
 | nas, AMD APU + ZFS | 0.10% / 0.07% / 0.08% / 0.10% | 18.2 / 7.1 / 6.1 / 5.7 MiB |
+
+After the catch-up to main (Go restarted a few minutes earlier, Zig up
+2 h 17 min; 120 s windows, no TUI attached):
+
+| host | CPU Go / Zig | RSS Go / Zig |
+|---|---|---|
+| Mac, M1 Pro | 0.23% / 0.18% | 18.6 / 22.4 MiB |
+| gpu-box, NVIDIA | 0.28% / 0.62% | 23.9 / 18.4 MiB |
+| nas, AMD APU + ZFS | 0.13% / 0.09% | 13.2 / 6.5 MiB |
+
+With a client showing the process and sensors boxes (`p` every 2 s, `n`
+every 5 s) on the Mac: Go 0.78%, Zig 0.72%. Over the 7.5 h before the
+reinstall, systemd counted 68 s of CPU and a 29 MiB peak for vitals-go on
+gpu-box, 32 s and 36 MiB on nas.
 
 An earlier run, a few minutes after start, gave Go 0.18% / 18.2 MiB on the
 Mac (Zig 0.20% / 49.8 MiB), 0.17% / 21.7 MiB on gpu-box and 0.15% / 35.5 MiB

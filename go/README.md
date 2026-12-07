@@ -55,6 +55,23 @@ vitals-go import-host-telemetry DIR [--data DIR]
 `--listen` (as in vitals-c) replaces `[api] listen` from the config, so a
 second daemon can serve its own port without changing the shared config.
 
+The TUI follows Zig main, including the parts added after the first port:
+
+- The **process box** (btop style, and the classic page) asks the daemon
+  with `p` requests only while it is on screen; the daemon scans processes
+  only while a client asked in the last 10 s, at most every 2 s. Sort keys,
+  `PgUp`/`PgDn` and the wheel work as in vitals. Command lines go only to
+  Unix-socket clients unless `[api] proc_args = "all"` (`"none"` sends none).
+- The **sensors box** (`n` requests) lists every hwmon, RAPL, NVML, APU and
+  battery reading on Linux, and SMC temperatures, rails and fans on macOS
+  (`fan.N` series and info keys, as in Zig). `o` shows or hides both boxes.
+- **Mouse and touch**: clicks on footer hints and sort keys, the wheel and
+  swipes scroll; `--no-mouse` (config `mouse = false`) turns reporting off.
+- Narrow terminals page the host view (`PgUp`/`PgDn`, wheel); the fleet view
+  scrolls by card rows and shows up to 256 hosts.
+- `--dump` takes `--scroll N` and `--keys` (keys and mouse reports, e.g.
+  `--keys $'\e[<65;10;5M'`), as in vitals.
+
 Developer commands, not in the usage text:
 
 - `chunk-stats FILE`
@@ -96,7 +113,8 @@ The binary is `~/.local/bin/vitals-go`. Example:
 `vitals-go --host 100.86.204.19:7782`, or `vitals-zig --host 100.86.204.19:7782`.
 
 See `docs/COMPARISON.md` for how the Go version compares with the Zig, Rust,
-Odin and C versions.
+Odin and C versions, and for the one known gap (on macOS a `kill -SEGV` sent to the
+TUI cannot be caught, so the terminal is not restored).
 
 ## License
 
