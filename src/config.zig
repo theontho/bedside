@@ -35,6 +35,8 @@ pub const Config = struct {
     jobs: bool = true,
     /// TUI look: "classic" or "btop".
     style: []const u8 = "classic",
+    /// btop view memory box: "merged" (stacked bar + stacked graph) or "split"
+    mem_graphs: []const u8 = "merged",
 
     pub fn deinit(c: *Config) void {
         c.arena.deinit();
@@ -148,7 +150,7 @@ pub fn apply(cfg: *Config, text: []const u8) !void {
             }
         }.f;
         if (section.len == 0 or eql(u8, section, "power")) {
-            if (eql(u8, key, "data_dir") or eql(u8, key, "dir")) cfg.data_dir = try expand(a, val) else if (eql(u8, key, "interval")) cfg.interval = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "fsync_seconds")) cfg.fsync_seconds = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "price_per_kwh")) cfg.price_per_kwh = try num(val) else if (eql(u8, key, "currency")) cfg.currency = try a.dupe(u8, val) else if (eql(u8, key, "baseline_watts")) cfg.baseline_watts = try num(val) else if (eql(u8, key, "psu_efficiency")) cfg.psu_efficiency = try num(val) else if (eql(u8, key, "agent_coord_dir")) cfg.agent_coord_dir = try expand(a, val) else if (eql(u8, key, "cgroup_root")) cfg.cgroup_root = try a.dupe(u8, val) else if (eql(u8, key, "jobs")) cfg.jobs = !eql(u8, val, "false") else if (eql(u8, key, "style")) cfg.style = try a.dupe(u8, val);
+            if (eql(u8, key, "data_dir") or eql(u8, key, "dir")) cfg.data_dir = try expand(a, val) else if (eql(u8, key, "interval")) cfg.interval = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "fsync_seconds")) cfg.fsync_seconds = @intFromFloat(@max(1, try num(val))) else if (eql(u8, key, "price_per_kwh")) cfg.price_per_kwh = try num(val) else if (eql(u8, key, "currency")) cfg.currency = try a.dupe(u8, val) else if (eql(u8, key, "baseline_watts")) cfg.baseline_watts = try num(val) else if (eql(u8, key, "psu_efficiency")) cfg.psu_efficiency = try num(val) else if (eql(u8, key, "agent_coord_dir")) cfg.agent_coord_dir = try expand(a, val) else if (eql(u8, key, "cgroup_root")) cfg.cgroup_root = try a.dupe(u8, val) else if (eql(u8, key, "jobs")) cfg.jobs = !eql(u8, val, "false") else if (eql(u8, key, "style")) cfg.style = try a.dupe(u8, val) else if (eql(u8, key, "mem_graphs")) cfg.mem_graphs = try a.dupe(u8, val);
         } else if (eql(u8, section, "retention")) {
             const d = try duration(val);
             if (eql(u8, key, "raw")) cfg.tiers.raw.retention = d else if (eql(u8, key, "1m")) cfg.tiers.m1.retention = d else if (eql(u8, key, "15m")) cfg.tiers.m15.retention = d else if (eql(u8, key, "jobs")) cfg.jobs_retention = d;
@@ -171,6 +173,7 @@ test "config parse" {
         \\price_per_kwh = 0.55   # USD
         \\baseline_watts = 25
         \\style = "btop"
+        \\mem_graphs = "split"
         \\[retention]
         \\raw = "14d"
         \\1m = 365
@@ -186,6 +189,7 @@ test "config parse" {
     try std.testing.expectEqual(@as(?f64, 0.55), cfg.price_per_kwh);
     try std.testing.expectEqual(@as(f64, 25), cfg.baseline_watts);
     try std.testing.expectEqualStrings("btop", cfg.style);
+    try std.testing.expectEqualStrings("split", cfg.mem_graphs);
     try std.testing.expectEqual(@as(i64, 14 * 86400), cfg.tiers.raw.retention);
     try std.testing.expectEqual(@as(i64, 365 * 86400), cfg.tiers.m1.retention);
     try std.testing.expectEqual(@as(usize, 2), cfg.listen.len);

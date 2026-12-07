@@ -39,6 +39,9 @@ pub const Plan = struct {
     mem: Rect,
     disks: Rect,
     net: Rect,
+    /// h = 0 when absent (no GPU / no power data, or no room when narrow)
+    gpu: Rect = .{},
+    power: Rect = .{},
     footer_y: usize,
 };
 
@@ -47,48 +50,76 @@ pub fn fits(w: usize, h: usize) bool {
     return w >= 40 and h >= 24;
 }
 
-pub fn plan(w: usize, h: usize) Plan {
+/// Box placement from the terminal size and which boxes exist, never from
+/// their content: a value that adds or drops a line moves nothing, so the
+/// layout is sticky by construction (it changes only with the size, the
+/// host's GPU/power presence or the style).
+pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) Plan {
     const avail = h - 1; // footer
-    if (w >= 150) {
-        const ch = std.math.clamp(avail * 45 / 100, 10, avail - 10);
-        const bh = avail - ch;
-        const mw = w * 27 / 100;
-        const dw = w * 30 / 100;
-        return .{
-            .kind = .wide,
-            .cpu = .{ .w = w, .h = ch },
-            .mem = .{ .y = ch, .w = mw, .h = bh },
-            .disks = .{ .x = mw, .y = ch, .w = dw, .h = bh },
-            .net = .{ .x = mw + dw, .y = ch, .w = w - mw - dw, .h = bh },
-            .footer_y = avail,
-        };
-    }
+    const bottom = has_gpu or has_power;
     if (w >= 100) {
-        const ch = std.math.clamp(avail * 42 / 100, 10, avail - 12);
-        const bh = avail - ch;
-        const lw = w * 45 / 100;
-        const dh = bh / 2;
-        return .{
-            .kind = .medium,
-            .cpu = .{ .w = w, .h = ch },
-            .mem = .{ .y = ch, .w = lw, .h = bh - dh },
-            .disks = .{ .y = ch + bh - dh, .w = lw, .h = dh },
-            .net = .{ .x = lw, .y = ch, .w = w - lw, .h = bh },
-            .footer_y = avail,
-        };
+        const wide = w >= 150;
+        const ch = if (bottom) @max(10, avail * (if (wide) @as(usize, 34) else 32) / 100) else std.math.clamp(avail * 45 / 100, 10, avail - 10);
+        const rest = avail - ch;
+        const mh = if (bottom) rest * 52 / 100 else rest;
+        const bh = rest - mh;
+        var p = Plan{ .kind = if (wide) .wide else .medium, .cpu = .{ .w = w, .h = ch }, .mem = .{}, .disks = .{}, .net = .{}, .footer_y = avail };
+        if (wide) {
+            const mw = w * 27 / 100;
+            const dw = w * 30 / 100;
+            p.mem = .{ .y = ch, .w = mw, .h = mh };
+            p.disks = .{ .x = mw, .y = ch, .w = dw, .h = mh };
+            p.net = .{ .x = mw + dw, .y = ch, .w = w - mw - dw, .h = mh };
+        } else {
+            const lw = w * 45 / 100;
+            const dh = mh / 2;
+            p.mem = .{ .y = ch, .w = lw, .h = mh - dh };
+            p.disks = .{ .y = ch + mh - dh, .w = lw, .h = dh };
+            p.net = .{ .x = lw, .y = ch, .w = w - lw, .h = mh };
+        }
+        const by = ch + mh;
+        if (has_gpu and has_power) {
+            const gw = w * 55 / 100;
+            p.gpu = .{ .y = by, .w = gw, .h = bh };
+            p.power = .{ .x = gw, .y = by, .w = w - gw, .h = bh };
+        } else if (has_gpu) {
+            p.gpu = .{ .y = by, .w = w, .h = bh };
+        } else if (has_power) {
+            p.power = .{ .y = by, .w = w, .h = bh };
+        }
+        return p;
     }
-    const ch = @max(9, avail * 36 / 100);
-    const mh = @max(5, avail * 22 / 100);
-    const dh = @max(4, avail * 18 / 100);
-    const nh = avail - ch - mh - dh;
-    return .{
-        .kind = .narrow,
-        .cpu = .{ .w = w, .h = ch },
-        .mem = .{ .y = ch, .w = w, .h = mh },
-        .disks = .{ .y = ch + mh, .w = w, .h = dh },
-        .net = .{ .y = ch + mh + dh, .w = w, .h = nh },
-        .footer_y = avail,
+    // narrow: stacked; boxes join in priority order while their minimum
+    // heights fit, then the rest is shared by weight
+    const order = [_]usize{ 0, 1, 3, 4, 5, 2 }; // cpu mem net gpu power disks
+    const mins = [_]usize{ 8, 4, 4, 5, 5, 5 }; // cpu mem disks net gpu power
+    const weights = [_]usize{ 30, 14, 12, 14, 15, 15 };
+    const present = [_]bool{ true, true, true, true, has_gpu, has_power };
+    var on: [6]bool = @splat(false);
+    var used: usize = 0;
+    for (order) |i| {
+        if (!present[i] or used + mins[i] > avail) continue;
+        on[i] = true;
+        used += mins[i];
+    }
+    var wsum: usize = 0;
+    for (0..6) |i| {
+        if (on[i]) wsum += weights[i];
+    }
+    var hs: [6]usize = @splat(0);
+    var left = avail - used;
+    for (0..6) |i| if (on[i]) {
+        hs[i] = mins[i] + (avail - used) * weights[i] / wsum;
+        left -= hs[i] - mins[i];
     };
+    hs[0] += left; // rounding goes to the CPU box
+    var rects: [6]Rect = undefined;
+    var y: usize = 0;
+    for (0..6) |i| {
+        rects[i] = .{ .y = y, .w = if (on[i]) w else 0, .h = hs[i] };
+        y += hs[i];
+    }
+    return .{ .kind = .narrow, .cpu = rects[0], .mem = rects[1], .disks = rects[2], .net = rects[3], .gpu = rects[4], .power = rects[5], .footer_y = avail };
 }
 
 // ---------------------------------------------------------------- colours
@@ -316,12 +347,231 @@ fn nameIdx(buf: []u8, comptime f: []const u8, i: usize) []const u8 {
 
 pub fn draw(app: *App) void {
     const s = &app.scr;
-    const p = plan(s.w, s.h);
+    var gd: [tui.max_gpus]tui.GpuDesc = undefined;
+    const ng = app.gpus(&gd);
+    const pw = app.power(&app.dir);
+    // presence from the series directory, not from this sample's values
+    var has_power = false;
+    for (app.dir.names) |name| {
+        if (std.mem.startsWith(u8, name, "p.") or (name.len > 3 and std.ascii.isDigit(name[1]) and std.mem.endsWith(u8, name, ".pw"))) has_power = true;
+    }
+    const p = plan(s.w, s.h, ng > 0, has_power);
     cpuBox(app, p.cpu, p.kind == .narrow);
-    memBox(app, p.mem);
-    diskBox(app, p.disks);
-    netBox(app, p.net);
+    if (p.mem.h > 0) memBox(app, p.mem);
+    if (p.disks.h > 0) diskBox(app, p.disks);
+    if (p.net.h > 0) netBox(app, p.net);
+    if (p.gpu.h > 0) gpuBox(app, p.gpu, gd[0..ng]);
+    if (p.power.h > 0) powerBox(app, p.power, &pw);
     app.footer(p.footer_y, s.w);
+}
+
+// ---------------------------------------------------------------- GPU
+
+const c_gpu = Ink.rgb(0x5a, 0x8a, 0x9a);
+const c_pwr = Ink.rgb(0xa0, 0x80, 0x50);
+const warn_st = Style{ .fg = Ink.rgb(0xe8, 0xc8, 0x40) };
+
+/// One section per GPU: name, clocks and throttle reason; a braille
+/// utilization graph; memory bars with history; power against its limit.
+fn gpuBox(app: *App, r: Rect, gd: []const tui.GpuDesc) void {
+    const s = &app.scr;
+    const in = box(s, r, c_gpu, "⁴", "gpu");
+    if (in.r.w < 12 or in.r.h < 2 or gd.len == 0) return;
+    const hs = in.r.h / gd.len;
+    for (gd, 0..) |g, gi| gpuSection(app, in.sub(0, gi * hs, in.r.w, hs), g, gi);
+}
+
+fn gpuSection(app: *App, g: Reg, gdesc: tui.GpuDesc, gi: usize) void {
+    if (g.r.h == 0) return;
+    const d = &app.dir;
+    const pre = gdesc.prefix[0..gdesc.plen];
+    var k: [6][32]u8 = undefined;
+    const util = d.get(fmt(&k[0], "{s}.u", .{pre}));
+    const temp = if (gdesc.kind == .amd) d.get("t.agpu") orelse d.get(fmt(&k[1], "{s}.t", .{pre})) else d.get(fmt(&k[1], "{s}.t", .{pre}));
+    const watts: ?f64 = switch (gdesc.kind) {
+        .nvidia => d.get(fmt(&k[2], "{s}.pw", .{pre})),
+        .amd => d.get("p.apu.gfx") orelse d.get(fmt(&k[2], "{s}.pw", .{pre})),
+        .apple => d.get("p.gpu"),
+    };
+    const limit = d.get(fmt(&k[3], "{s}.pl", .{pre}));
+    // row 0: name · util % · temp   ...   SM clock · throttle
+    var x = g.text(0, 0, gdesc.name, bold);
+    var pb: [8]u8 = undefined;
+    x += 1;
+    x += g.text(x, 0, if (util) |u| fmt(&pb, "{d:.0}%", .{u}) else "n/a", pctStyle(util));
+    if (temp) |t| {
+        var tb: [16]u8 = undefined;
+        x += 1;
+        x += g.text(x, 0, fmt(&tb, "{d:.0}°C", .{t}), tempStyle(t));
+    }
+    if (gdesc.kind == .nvidia) if (d.get(fmt(&k[4], "{s}.sm", .{pre}))) |clk| {
+        const thr: u32 = if (d.get(fmt(&k[5], "{s}.thr", .{pre}))) |v| @intFromFloat(v) else 0;
+        const why: []const u8 = if (thr & 0x20 != 0 or thr & 0x40 != 0) " thermal throttle" else if (thr & 0x4 != 0) " power cap" else "";
+        var cb: [48]u8 = undefined;
+        const t = fmt(&cb, "{d:.0} MHz{s}", .{ clk, why });
+        if (x + 2 + ulen(t) <= g.r.w) g.textR(g.r.w, 0, t, if (why.len > 0) warn_st else label_st);
+    };
+    // memory rows: VRAM/GMEM/SHRD
+    const mems = switch (gdesc.kind) {
+        .nvidia => [_][3][]const u8{ .{ "VRAM", "mem", "memt" }, .{ "", "", "" } },
+        .amd => [_][3][]const u8{ .{ "VRAM", "vram", "vramt" }, .{ "SHRD", "gtt", "gttt" } },
+        .apple => [_][3][]const u8{ .{ "GMEM", "mem", "memt" }, .{ "", "", "" } },
+    };
+    var nmem: usize = 0;
+    for (mems) |m| {
+        if (m[0].len > 0 and d.get(fmt(&k[0], "{s}.{s}", .{ pre, m[2] })) != null) nmem += 1;
+    }
+    const fixed = 1 + nmem + 1; // name row, memory rows, power row
+    const gh = g.r.h -| fixed;
+    var y: usize = 1;
+    if (gh > 0) {
+        const src = pick(app, &app.h_gpu[gi], app.z.gpu[gi][0..app.z.n]);
+        g.graphAt(0, y, g.r.w, gh, src, .{});
+        y += gh;
+    }
+    for (mems) |m| {
+        if (m[0].len == 0 or y >= g.r.h) continue;
+        const used = d.get(fmt(&k[0], "{s}.{s}", .{ pre, m[1] })) orelse continue;
+        const total = d.get(fmt(&k[1], "{s}.{s}", .{ pre, m[2] })) orelse continue;
+        if (total <= 0) continue;
+        meterLine(g.sub(0, y, g.r.w, 1), m[0], 100 * used / total, track(app, fmt(&k[2], "{s}.{s}", .{ pre, m[1] })), total, blk: {
+            var b1: [16]u8 = undefined;
+            var b2: [16]u8 = undefined;
+            break :blk fmt(&k[3], "{s}/{s}", .{ mib(&b1, used), mib(&b2, total) });
+        });
+        y += 1;
+    }
+    if (y < g.r.h) if (watts) |w| {
+        var wb: [16]u8 = undefined;
+        var rb: [40]u8 = undefined;
+        const right = if (limit) |l| fmt(&rb, "{s} of {d:.0}W", .{ tui.wattsStr(&wb, w), l }) else tui.wattsStr(&wb, w);
+        const gg = g.sub(0, y, g.r.w, 1);
+        _ = gg.text(0, 0, "PWR", bold);
+        const rw = ulen(right);
+        if (limit) |l| {
+            if (gg.r.w > 5 + rw + 6) gg.meterAt(5, 0, gg.r.w - 5 - rw - 1, 100 * w / @max(l, 1));
+        }
+        gg.textR(gg.r.w, 0, right, plain);
+    };
+}
+
+/// "LBL ■■■■■■ 31% ⣀⣤⣶ right": meter, % and an optional history (top = `top`).
+fn meterLine(g: Reg, label: []const u8, pct: ?f64, hist: Src, top: f64, right: []const u8) void {
+    const w = g.r.w;
+    _ = g.text(0, 0, label, bold);
+    const lw = ulen(label) + 1;
+    const rw = ulen(right);
+    const room = w -| (lw + 5 + 1 + rw);
+    const spark: usize = if (hist != .none and room >= 20) room / 3 else 0;
+    const mw = room -| (if (spark > 0) spark + 1 else 0);
+    if (mw > 0) g.meterAt(lw, 0, mw, pct);
+    var pb: [8]u8 = undefined;
+    g.textR(lw + mw + 5, 0, if (pct) |p| fmt(&pb, "{d:.0}%", .{p}) else "n/a", pctStyle(pct));
+    if (spark > 0) g.graphAt(lw + mw + 6, 0, spark, 1, hist, .{ .top = top, .color = .value });
+    g.textR(w, 0, right, plain);
+}
+
+// ---------------------------------------------------------------- power
+
+/// Total watts and its source, battery, a braille history, the per-part
+/// bars, the cost line (or the zoom window's kWh and cost) and any note.
+fn powerBox(app: *App, r: Rect, pw: *const tui.Power) void {
+    const s = &app.scr;
+    const in = box(s, r, c_pwr, "⁵", "power");
+    if (in.r.w < 12 or in.r.h < 1) return;
+    const d = &app.dir;
+    var wb: [16]u8 = undefined;
+    var lb: [96]u8 = undefined;
+    var x = in.text(0, 0, "↯ ", warn_st);
+    if (pw.total) |t| {
+        x += in.text(x, 0, tui.wattsStr(&wb, t), bold);
+        x += in.text(x, 0, fmt(&lb, " total · {s}", .{pw.label}), label_st);
+    } else x += in.text(x, 0, "total n/a", label_st);
+    if (d.get("batt")) |b| {
+        var eb: [32]u8 = undefined;
+        const e = fmt(&eb, "batt {d:.0}%{s}", .{ b, if ((d.get("ac") orelse 0) > 0) " AC" else "" });
+        if (x + 2 + ulen(e) <= in.r.w) in.textR(in.r.w, 0, e, label_st);
+    }
+    // bottom-up: note, cost, parts; the graph takes what is left
+    const price = app.info.num("price_per_kwh");
+    const has_cost = price != null and (app.zoomed() or pw.total != null);
+    const has_note = pw.note.len > 0;
+    const tail = @as(usize, if (has_cost) 1 else 0) + @as(usize, if (has_note) 1 else 0);
+    const parts_rows = @min(pw.n, in.r.h -| (1 + tail));
+    const gh = in.r.h -| (1 + parts_rows + tail);
+    var y: usize = 1;
+    if (gh > 0) {
+        const src = pick(app, &app.h_watts, app.z.watts[0..app.z.n]);
+        var limits: f64 = 0;
+        for (pw.parts[0..pw.n]) |pt| limits += pt.limit orelse 0;
+        const top = graph.niceTop(@max(@max(src.max(2 * in.r.w), limits), 1));
+        in.graphAt(0, y, in.r.w, gh, src, .{ .top = top });
+        var tb: [16]u8 = undefined;
+        if (in.r.w > 10) _ = in.text(0, y, tui.wattsStr(&tb, top), label_st);
+        y += gh;
+    }
+    var ref: f64 = pw.total orelse 1;
+    var lw: usize = 4;
+    for (pw.parts[0..pw.n]) |pt| {
+        ref = @max(ref, pt.w orelse 0);
+        lw = @max(lw, pt.label.len);
+    }
+    for (pw.parts[0..parts_rows]) |pt| {
+        const g = in.sub(0, y, in.r.w, 1);
+        y += 1;
+        _ = g.text(0, 0, pt.label, bold);
+        const w = pt.w orelse {
+            g.textR(g.r.w, 0, "n/a", label_st);
+            continue;
+        };
+        var rb: [40]u8 = undefined;
+        var vb: [16]u8 = undefined;
+        const share = if (pt.limit) |l| fmt(&rb, "{s} of {d:.0}W", .{ tui.wattsStr(&vb, w), l }) else if (pw.total != null) fmt(&rb, "{s} {d:3.0}%", .{ tui.wattsStr(&vb, w), 100 * w / ref }) else tui.wattsStr(&vb, w);
+        const rw = ulen(share);
+        if (g.r.w > lw + 1 + rw + 2) g.meterAt(lw + 1, 0, g.r.w - lw - 1 - rw - 1, 100 * w / (pt.limit orelse ref));
+        g.textR(g.r.w, 0, share, plain);
+    }
+    if (has_cost and y < in.r.h) {
+        const cur = app.info.get("currency") orelse "$";
+        var cb: [128]u8 = undefined;
+        const line = if (app.zoomed())
+            fmt(&cb, "{s} window: {d:.2} kWh = {s}{d:.2} ({s}{d:.2}/kWh)", .{ tui.mode_name[@intFromEnum(app.mode)], app.z.kwh, cur, app.z.kwh * price.?, cur, price.? })
+        else blk: {
+            const t = pw.total.?;
+            const wall_known = std.mem.eql(u8, pw.label, "whole Mac");
+            const base = app.info.num("baseline_watts") orelse 30;
+            const eff = app.info.num("psu_efficiency") orelse 0.9;
+            const plug = d.get("p.wall");
+            const wall = if (plug) |pl| pl else if (wall_known) t else (t + base) / eff;
+            break :blk fmt(&cb, "{s}{d:.3}/h · {s}{d:.2}/day at {s}{d:.0}W{s}", .{ cur, wall / 1000 * price.?, cur, wall * 24 / 1000 * price.?, if (plug != null or wall_known) "" else "≈", wall, if (plug != null) " wall" else if (wall_known) "" else " wall est." });
+        };
+        _ = in.text(0, y, line, label_st);
+        y += 1;
+    }
+    if (has_note and y < in.r.h) _ = in.text(0, y, pw.note, label_st);
+}
+
+/// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%" (the classic CPU detail line).
+fn coreSummary(app: *App, buf: []u8, nc: usize) []const u8 {
+    if (nc == 0) return "";
+    const d = &app.dir;
+    var top: usize = 0;
+    var topv: f64 = -1;
+    var hot: usize = 0;
+    for (0..nc) |i| {
+        var nb: [16]u8 = undefined;
+        const v = d.get(nameIdx(&nb, "c.{d}", i)) orelse 0;
+        if (v > topv) {
+            topv = v;
+            top = i;
+        }
+        if (v >= 90) hot += 1;
+    }
+    var eb: [40]u8 = undefined;
+    const ep: []const u8 = if (d.get("cpu.e")) |e| (if (d.get("cpu.p")) |pp| fmt(&eb, "E {d:.0}% P {d:.0}% · ", .{ e, pp }) else "") else "";
+    var hb: [32]u8 = undefined;
+    const hots: []const u8 = if (hot > 0) fmt(&hb, " · {d} of {d} ≥90%", .{ hot, nc }) else "";
+    return fmt(buf, "{s}max c{d} {d:.0}%{s}", .{ ep, top, topv, hots });
 }
 
 fn countCores(app: *App) usize {
@@ -422,6 +672,13 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
             borderText(s, r, r.w -| (ulen(u) + 2), r.h - 1, u, label_st);
         }
     }
+    if (app.zoomed()) {
+        var tb1: [24]u8 = undefined;
+        var tb2: [24]u8 = undefined;
+        var zb: [80]u8 = undefined;
+        const zl = fmt(&zb, " {s} → {s} ({s}) ", .{ sys.fmtLocal(&tb1, app.z.start)[5..], sys.fmtLocal(&tb2, app.z.end)[5..], app.z.tier[0..app.z.tier_len] });
+        borderText(s, r, 2, r.h - 1, zl, warn_st);
+    }
     const nc = countCores(app);
     var gr: [tui.max_gpus]GpuRow = undefined;
     var glb: [tui.max_gpus][8]u8 = undefined;
@@ -433,7 +690,9 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
         // graph on top, then the CPU line, compact per-core numbers, GPUs, load
         const w = in.r.w;
         const num_rows = coreNumberRows(app, nc, w);
-        const lines = 1 + num_rows + ng + @as(usize, if (has_load) 1 else 0);
+        var lines = 1 + num_rows + ng + @as(usize, if (has_load) 1 else 0);
+        const summary_on = nc > 0 and in.r.h >= lines + 4;
+        if (summary_on) lines += 1;
         const gh = if (in.r.h > lines + 1) in.r.h - lines else 1;
         in.graphAt(0, 0, w, gh, cpu_src, .{});
         var y = gh;
@@ -442,6 +701,11 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
             y += 1;
         }
         if (y < in.r.h) y += coreNumbers(app, in.sub(0, y, w, in.r.h - y), nc);
+        if (summary_on and y < in.r.h) {
+            var sb: [128]u8 = undefined;
+            _ = in.text(0, y, coreSummary(app, &sb, nc), label_st);
+            y += 1;
+        }
         for (gr[0..ng]) |g| {
             if (y >= in.r.h) break;
             gpuLine(app, in.sub(0, y, w, 1), g);
@@ -457,11 +721,8 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
     const fixed_rows = 1 + ng + @as(usize, if (has_load) 1 else 0);
     const rows_avail = @max(1, in.r.h -| (2 + fixed_rows));
     const cols = @max(1, (nc + rows_avail - 1) / rows_avail);
-    var have_temp = false;
-    for (0..nc) |i| if (coreTemp(app, i) != null) {
-        have_temp = true;
-        break;
-    };
+    // from the directory, so the panel width does not follow the values
+    const have_temp = d.map.contains("t.cpu") or d.map.contains("t.c.0");
     const max_panel = in.r.w * 55 / 100;
     var gw: usize = 0;
     var temp_on = false;
@@ -492,6 +753,12 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
     const title = fmt(&title_b, "{s}{s}", .{ model[0..@min(model.len, panel_w -| (ulen(freq) + 6))], freq });
     const pin = box(s, pr, c_inner, "", title);
     if (pin.r.w == 0) return;
+    {
+        var sb: [128]u8 = undefined;
+        var sb2: [132]u8 = undefined;
+        const sum = coreSummary(app, &sb, nc);
+        if (sum.len > 0) borderText(s, pr, 1, pr.h - 1, fmt(&sb2, " {s} ", .{sum}), label_st);
+    }
     var y: usize = 0;
     cpuLine(app, pin.sub(0, y, pin.r.w, 1), cpu_src);
     y += 1;
@@ -675,15 +942,130 @@ fn loadLine(app: *App, g: Reg) void {
 
 const MemItem = struct { label: []const u8, series: []const u8 };
 
+// Memory kinds of the merged view, bottom of the stack first (vitals'
+// classic colours, as truecolour).
+const mem_inks = [4]Ink{ Ink.rgb(0xe0, 0xc0, 0x40), Ink.rgb(0xe0, 0x50, 0x50), Ink.rgb(0xc0, 0x60, 0xd0), Ink.rgb(0x40, 0xc0, 0xd0) };
+const mem_names = [4][]const u8{ "app", "wired", "comp", "cache" };
+
 fn memBox(app: *App, r: Rect) void {
     const s = &app.scr;
     const d = &app.dir;
     const in = box(s, r, c_mem, "²", "mem");
     if (in.r.w < 8 or in.r.h == 0) return;
+    if (d.get("psi.mem")) |pm| if (pm >= 1) {
+        var pb: [64]u8 = undefined;
+        borderText(s, r, 2, r.h - 1, fmt(&pb, " memory pressure {d:.0}% stalled · io {d:.0}% ", .{ pm, d.get("psi.io") orelse 0 }), warn_st);
+    };
     const total = d.get("mem.total") orelse {
         _ = in.text(0, 0, "no memory data", label_st);
         return;
     };
+    if (app.mem_split) return memSplit(app, in, total);
+    // segment values: app, wired, comp (mem.comp or zram), cache (capped)
+    const comp_name: ?[]const u8 = if (d.map.contains("mem.comp")) "mem.comp" else if (d.map.contains("zram.mem")) "zram.mem" else null;
+    var v: [4]f64 = .{ d.get("mem.app") orelse 0, d.get("mem.wired") orelse 0, if (comp_name) |c| d.get(c) orelse 0 else 0, 0 };
+    const free = d.get("mem.free") orelse 0;
+    const rest = @max(0, total - v[0] - v[1] - v[2] - free);
+    v[3] = @min(d.get("mem.cache") orelse rest, rest);
+    const used = v[0] + v[1] + v[2];
+    const pct = 100 * used / @max(total, 1);
+    // row 0: RAM ■■■■■■■■■■ 38% 23.5G/62.7G
+    var b1: [16]u8 = undefined;
+    var b2: [16]u8 = undefined;
+    var tb: [40]u8 = undefined;
+    const right = fmt(&tb, "{s}/{s}", .{ mib(&b1, used), mib(&b2, total) });
+    _ = in.text(0, 0, "RAM", bold);
+    const bw = in.r.w -| (4 + 5 + ulen(right) + 1);
+    if (bw > 0) {
+        var acc: f64 = 0;
+        var drawn: usize = 0;
+        for (0..4) |k| {
+            if (k == 2 and comp_name == null) continue;
+            acc += v[k];
+            const upto: usize = @intFromFloat(@round(std.math.clamp(acc / total, 0, 1) * @as(f64, @floatFromInt(bw))));
+            while (drawn < upto) : (drawn += 1) in.put(4 + drawn, 0, 0x25A0, .{ .fg = mem_inks[k] });
+        }
+        while (drawn < bw) : (drawn += 1) in.put(4 + drawn, 0, 0x25A0, .{ .fg = graph.meter_bg });
+    }
+    var pb: [8]u8 = undefined;
+    in.textR(4 + bw + 5, 0, fmt(&pb, "{d:.0}%", .{pct}), pctStyle(pct));
+    in.textR(in.r.w, 0, right, plain);
+    if (in.r.h < 2) return;
+    // legend, wrapped onto a second row when the box is narrow:
+    // ■app 18.6G ■wired 1.5G ■comp 3.4G ■cache 37.6G free 1.5G
+    var x: usize = 0;
+    var ly: usize = 1;
+    for (0..5) |k| {
+        if (k == 2 and comp_name == null) continue;
+        var hb: [16]u8 = undefined;
+        var lb: [32]u8 = undefined;
+        const t = if (k < 4) fmt(&lb, "{s} {s}", .{ mem_names[k], mib(&hb, v[k]) }) else fmt(&lb, "free {s}", .{mib(&hb, free)});
+        const need = ulen(t) + @as(usize, if (k < 4) 1 else 0);
+        if (x > 0 and x + need > in.r.w) {
+            if (ly + 1 >= in.r.h -| 1) break;
+            ly += 1;
+            x = 0;
+        }
+        if (k < 4) x += in.text(x, ly, "■", .{ .fg = mem_inks[k] });
+        x += in.text(x, ly, t, label_st) + 1;
+    }
+    if (in.r.h < ly + 2) return;
+    // the rest: the same stack over time, as a braille area chart
+    const srcs = [4]Src{ track(app, "mem.app"), track(app, "mem.wired"), if (comp_name) |c| track(app, c) else .none, track(app, "mem.cache") };
+    stackedGraph(in.sub(0, ly + 1, in.r.w, in.r.h - ly - 1), &srcs, &mem_inks, total);
+}
+
+/// Braille stacked area chart: each sample stacks srcs[0..] from the
+/// bottom; a cell takes the colour of the segment covering most of its dots.
+fn stackedGraph(g: Reg, srcs: []const Src, inks: []const Ink, top: f64) void {
+    const w = g.r.w;
+    const h = g.r.h;
+    if (w == 0 or h == 0 or !(top > 0)) return;
+    const n = 2 * w;
+    const dots = h * 4;
+    var cum: [2][5]usize = undefined;
+    for (0..w) |cx| {
+        for (0..2) |sub| {
+            var acc: f64 = 0;
+            cum[sub][0] = 0;
+            for (srcs, 0..) |src, k| {
+                acc += if (src.at(n, 2 * cx + sub)) |x| @as(f64, x) else 0;
+                cum[sub][k + 1] = @intFromFloat(@round(std.math.clamp(acc / top, 0, 1) * @as(f64, @floatFromInt(dots))));
+            }
+        }
+        const ns = srcs.len;
+        for (0..h) |row| {
+            const base = (h - 1 - row) * 4; // dots below this row
+            const fl: u8 = @intCast(@min(4, cum[0][ns] -| base));
+            const fr: u8 = @intCast(@min(4, cum[1][ns] -| base));
+            var cs = Style{ .bg = graph.bg };
+            if (fl == 0 and fr == 0) {
+                g.put(cx, row, ' ', cs);
+                continue;
+            }
+            var best: usize = 0;
+            var best_n: usize = 0;
+            for (0..ns) |k| {
+                var cnt: usize = 0;
+                for (0..2) |sub| {
+                    const lo = @max(cum[sub][k], base);
+                    const hi = @min(cum[sub][k + 1], base + 4);
+                    cnt += hi -| lo;
+                }
+                if (cnt > best_n) {
+                    best_n = cnt;
+                    best = k;
+                }
+            }
+            cs.fg = inks[best];
+            g.put(cx, row, graph.cell(fl, fr, .up), cs);
+        }
+    }
+}
+
+/// mem_graphs = "split": one labelled history per kind.
+fn memSplit(app: *App, in: Reg, total: f64) void {
+    const d = &app.dir;
     const mac = std.mem.eql(u8, app.info.get("os") orelse "", "macos");
     const items: []const MemItem = if (mac) &.{
         .{ .label = "App", .series = "mem.app" },
@@ -758,7 +1140,6 @@ fn diskBox(app: *App, r: Rect) void {
         _ = in.text(0, 0, "no filesystems", label_st);
         return;
     }
-    const two = in.r.h >= 2 * k;
     // the only disk, when filesystems do not name theirs (macOS)
     var only_disk: ?[]const u8 = null;
     var ndisk: usize = 0;
@@ -767,6 +1148,26 @@ fn diskBox(app: *App, r: Rect) void {
         only_disk = name[2 .. name.len - 2];
     };
     if (ndisk != 1) only_disk = null;
+    // disks under no listed filesystem get an I/O-only row (as classic shows them)
+    var bare: [16][]const u8 = undefined;
+    var nbare: usize = 0;
+    if (only_disk == null) for (d.names) |name| {
+        if (!std.mem.startsWith(u8, name, "d.") or !std.mem.endsWith(u8, name, ".u") or nbare == bare.len) continue;
+        const dev = name[2 .. name.len - 2];
+        var claimed = false;
+        for (labels[0..n]) |lbl| {
+            var kb: [96]u8 = undefined;
+            var it = std.mem.splitScalar(u8, app.info.get(fmt(&kb, "fs.{s}.dev", .{lbl})) orelse "", ',');
+            while (it.next()) |x| if (std.mem.eql(u8, x, dev)) {
+                claimed = true;
+            };
+        }
+        if (!claimed) {
+            bare[nbare] = dev;
+            nbare += 1;
+        }
+    };
+    const two = in.r.h >= 2 * k + nbare;
     var y: usize = 0;
     for (0..k) |i| {
         if (y >= in.r.h) break;
@@ -843,6 +1244,29 @@ fn diskBox(app: *App, r: Rect) void {
             y += 1;
         }
     }
+    // name IO ⣀⣤⣶ ▼1.2M ▲300K busy%
+    for (bare[0..nbare]) |dev| {
+        if (y >= in.r.h) break;
+        var nb: [96]u8 = undefined;
+        const u = d.get(fmt(&nb, "d.{s}.u", .{dev}));
+        const rd = d.get(fmt(&nb, "d.{s}.r", .{dev})) orelse 0;
+        const wr = d.get(fmt(&nb, "d.{s}.w", .{dev})) orelse 0;
+        const lw = @min(@max(ulen(dev), 4), 10);
+        _ = in.text(0, y, dev[0..@min(dev.len, lw)], bold);
+        var rb: [48]u8 = undefined;
+        var r1: [16]u8 = undefined;
+        var r2: [16]u8 = undefined;
+        var pb: [8]u8 = undefined;
+        const tail = fmt(&rb, "▼{s} ▲{s} {s}", .{ human(&r1, rd * 1024, ""), human(&r2, wr * 1024, ""), if (u) |v| fmt(&pb, "{d:3.0}%", .{v}) else "  -" });
+        const tx = in.r.w -| ulen(tail);
+        if (tx > lw + 1) in.textR(in.r.w, y, tail, label_st);
+        const gx = lw + 4;
+        if (tx > gx + 2) {
+            _ = in.text(lw + 1, y, "IO", label_st);
+            in.graphAt(gx, y, tx - gx - 1, 1, track(app, fmt(&nb, "d.{s}.u", .{dev})), .{ .color = .value });
+        }
+        y += 1;
+    }
 }
 
 // ---------------------------------------------------------------- network
@@ -889,6 +1313,25 @@ fn netBox(app: *App, r: Rect) void {
         const ip = app.info.get(fmt(&kb, "addr.{s}", .{best})) orelse "";
         const t = if (ip.len > 0) fmt(&tb, " {s} {s} ", .{ best, ip }) else fmt(&tb, " {s} ", .{best});
         borderText(s, r, r.w -| (ulen(t) + 2), 0, t, label_st);
+    }
+    {
+        var ts_rx: ?f64 = null;
+        var ts_tx: ?f64 = null;
+        for (d.names) |name| {
+            if (!std.mem.startsWith(u8, name, "n.") or name.len < 6) continue;
+            const is_rx = std.mem.endsWith(u8, name, ".rx");
+            if (!is_rx and !std.mem.endsWith(u8, name, ".tx")) continue;
+            if (!std.mem.eql(u8, app.ifaceKind(name[2 .. name.len - 3]), "tailscale")) continue;
+            const v = (d.get(name) orelse 0) * 1024;
+            if (is_rx) ts_rx = (ts_rx orelse 0) + v else ts_tx = (ts_tx orelse 0) + v;
+        }
+        if (ts_rx != null or ts_tx != null) {
+            var a1: [24]u8 = undefined;
+            var a2: [24]u8 = undefined;
+            var tl: [80]u8 = undefined;
+            const t = fmt(&tl, " tailscale ▼{s} ▲{s} ", .{ rateStr(&a1, ts_rx orelse 0), rateStr(&a2, ts_tx orelse 0) });
+            borderText(s, r, r.w -| (ulen(t) + 2), r.h - 1, t, label_st);
+        }
     }
     const der = app.derive(&app.dir);
     const zoomed = app.zoomed();
@@ -973,9 +1416,11 @@ const testing = std.testing;
 test "plan: boxes tile the screen at every size" {
     const sizes = [_][2]usize{ .{ 200, 55 }, .{ 160, 50 }, .{ 120, 40 }, .{ 80, 30 }, .{ 40, 60 }, .{ 60, 40 }, .{ 40, 24 } };
     for (sizes) |sz| {
-        const p = plan(sz[0], sz[1]);
+        for ([_][2]bool{ .{ true, true }, .{ false, true }, .{ false, false } }) |hp| {
+        const p = plan(sz[0], sz[1], hp[0], hp[1]);
         var cover: [200 * 60]u8 = @splat(0);
-        for ([_]Rect{ p.cpu, p.mem, p.disks, p.net }) |r| {
+        for ([_]Rect{ p.cpu, p.mem, p.disks, p.net, p.gpu, p.power }) |r| {
+            if (r.h == 0) continue;
             try testing.expect(r.w >= 4 and r.h >= 3);
             try testing.expect(r.x + r.w <= sz[0] and r.y + r.h <= p.footer_y);
             for (r.y..r.y + r.h) |y| for (r.x..r.x + r.w) |x| {
@@ -983,11 +1428,17 @@ test "plan: boxes tile the screen at every size" {
             };
         }
         for (0..p.footer_y) |y| for (0..sz[0]) |x| try testing.expectEqual(@as(u8, 1), cover[y * 200 + x]);
+        // wide and medium always show every box
+        if (sz[0] >= 100) try testing.expect(p.disks.h > 0 and (p.gpu.h > 0) == hp[0] and (p.power.h > 0) == hp[1]);
+        }
     }
-    try testing.expectEqual(Kind.wide, plan(200, 55).kind);
-    try testing.expectEqual(Kind.wide, plan(160, 50).kind);
-    try testing.expectEqual(Kind.medium, plan(120, 40).kind);
-    try testing.expectEqual(Kind.narrow, plan(80, 30).kind);
+    try testing.expectEqual(Kind.wide, plan(200, 55, true, true).kind);
+    try testing.expectEqual(Kind.wide, plan(160, 50, true, true).kind);
+    try testing.expectEqual(Kind.medium, plan(120, 40, true, true).kind);
+    try testing.expectEqual(Kind.narrow, plan(80, 30, true, true).kind);
+    // narrow at 60x40 still fits all six boxes
+    const n = plan(60, 40, true, true);
+    try testing.expect(n.gpu.h > 0 and n.power.h > 0 and n.disks.h > 0);
 }
 
 test "formatting" {
@@ -1082,4 +1533,46 @@ test "btop layout writes stay inside their boxes at every size" {
             try testing.expect(app.scr.back[(sz[1] - 1) * sz[0]].ch != ' ');
         }
     }
+}
+
+test "btop boxes do not move when values change" {
+    const gpa = testing.allocator;
+    var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try fakeApp(gpa, &cfg, false);
+    defer freeApp(app);
+    try app.scr.resize(160, 50);
+    var first: [160 * 50]bool = undefined;
+    for (0..12) |frame| {
+        // values that add or drop lines in classic: n/a fields, pressure, parts
+        for (app.dir.vals, 0..) |*v, i| v.* = if ((i + frame) % 5 == 0) series_missing else @intCast(5 + (i * 13 + frame * 29) % 95);
+        app.scr.clear();
+        app.scr.clipped = 0;
+        draw(app);
+        try testing.expectEqual(@as(usize, 0), app.scr.clipped);
+        for (app.scr.back, 0..) |c, i| {
+            const corner = c.ch == 0x256D or c.ch == 0x256F;
+            if (frame == 0) first[i] = corner else try testing.expectEqual(first[i], corner);
+        }
+    }
+}
+
+const series_missing = @import("series.zig").MISSING;
+
+test "stacked braille graph colours cells by the segment with most dots" {
+    var s = term.Screen{ .gpa = testing.allocator };
+    defer s.deinit();
+    try s.resize(4, 2);
+    s.clear();
+    const a = [_]f32{ 10, 10, 10, 10, 10, 10, 10, 10 };
+    const b = [_]f32{ 40, 40, 40, 40, 40, 40, 40, 40 };
+    const c = [_]f32{ 50, 50, 50, 50, 50, 50, 50, 50 };
+    const inks = [3]Ink{ Ink.rgb(1, 0, 0), Ink.rgb(2, 0, 0), Ink.rgb(3, 0, 0) };
+    const g = Reg{ .s = &s, .r = .{ .w = 4, .h = 2 } };
+    stackedGraph(g, &[_]Src{ .{ .zoom = &a }, .{ .zoom = &b }, .{ .zoom = &c } }, &inks, 100);
+    try testing.expectEqual(@as(usize, 0), s.clipped);
+    // bottom row: 1 dot of a, 3 of b per column -> b; top row: all c
+    try testing.expectEqual(inks[1], s.back[4].st.fg);
+    try testing.expectEqual(inks[2], s.back[0].st.fg);
+    try testing.expectEqual(graph.cell(4, 4, .up), s.back[0].ch);
 }

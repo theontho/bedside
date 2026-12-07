@@ -88,7 +88,10 @@ pub const Tracks = struct {
         const ew = std.mem.endsWith;
         if (sw(u8, name, "c.") and name.len > 2 and std.ascii.isDigit(name[2])) return true;
         if (sw(u8, name, "d.") and ew(u8, name, ".u")) return true;
-        const fixed = [_][]const u8{ "mem.used", "mem.avail", "mem.cache", "mem.free", "mem.app", "mem.wired", "mem.comp", "swap.used" };
+        // GPU memory in use (VRAM/GMEM/SHRD history in the btop GPU box)
+        if (name.len > 2 and (name[0] == 'g' or name[0] == 'a' or name[0] == 'm') and std.ascii.isDigit(name[1]) and
+            (ew(u8, name, ".mem") or ew(u8, name, ".vram") or ew(u8, name, ".gtt"))) return true;
+        const fixed = [_][]const u8{ "mem.used", "mem.avail", "mem.cache", "mem.free", "mem.app", "mem.wired", "mem.comp", "zram.mem", "swap.used" };
         for (fixed) |f| if (std.mem.eql(u8, f, name)) return true;
         return false;
     }
@@ -400,6 +403,8 @@ pub const App = struct {
     status_msg: [128]u8 = undefined,
     status_len: usize = 0,
     show_jobs: bool = false,
+    /// btop memory box: one graph per kind instead of the stacked one
+    mem_split: bool = false,
     jobs: jobsview.View,
     interval_s: u32 = 1,
     wake: [2]c.fd_t = .{ -1, -1 },
@@ -1818,6 +1823,7 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
         .tracks = Tracks.init(gpa),
     };
     if (std.mem.eql(u8, cfg.style, "btop")) app.style = .btop;
+    app.mem_split = std.mem.eql(u8, cfg.mem_graphs, "split");
     if (style_override) |st| app.style = if (std.mem.eql(u8, st, "btop")) .btop else .classic;
     defer {
         app.scr.deinit();
