@@ -5,6 +5,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include "cli.h"
 #include "collect.h"
 #include "config.h"
 #include "daemon.h"
@@ -23,6 +24,8 @@ static const char usage[] =
     "              [--privacy 1|2]                          for screenshots: 1 hides host names and\n"
     "                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)\n"
     "              [--fleet]                                every host at once (f toggles it)\n"
+    "              [--no-mouse]                             no clicks/wheel; the terminal keeps its\n"
+    "                                                       own selection (config: mouse = false)\n"
     "       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API\n"
     "       vitals status                                     daemon and storage status\n"
     "       vitals summary --since 7d [--json]                metric statistics, power and cost\n"
@@ -88,28 +91,16 @@ int main(int argc, char **argv) {
         out_flush();
         return 0;
     }
-    /* reject unknown options rather than ignoring them */
-    static const char *with_value[] = {"--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval",
-                                       "--listen", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
-                                       "--privacy", "--until", "--zoom", "-n", "--out", "--seed", "--from"};
-    static const char *flags[] = {"--jobs", "--json", "--wall", "--csv", "--fleet"};
-    for (int i = 0; i < args.n; i++) {
-        const char *x = args.list[i];
-        if (strlen(x) < 2 || x[0] != '-') continue;
-        const char *eq = strchr(x, '=');
-        size_t nl = eq ? (size_t)(eq - x) : strlen(x);
-        bool known = false;
-        for (size_t k = 0; k < ARRAY_LEN(with_value); k++)
-            if (strlen(with_value[k]) == nl && !strncmp(with_value[k], x, nl)) {
-                known = true;
-                if (!eq) i++;
-            }
-        for (size_t k = 0; k < ARRAY_LEN(flags); k++)
-            if (!strcmp(flags[k], x)) known = true;
-        if (!known) {
-            eprint("vitals: unknown option %s\n\n%s", x, usage);
-            return 2;
-        }
+    /* reject unknown options rather than ignoring them (an unknown flag used
+     * to fall through to the TUI, which then ran without a terminal); the
+     * command and its arguments are the words that are not options or
+     * option values, wherever they are (`vitals --data D daemon`) */
+    const char *pos[8];
+    int bad = -1;
+    int npos = split_args(args.list, args.n, pos, 8, &bad);
+    if (npos < 0) {
+        eprint("vitals: unknown option %s\n\n%s", args.list[bad], usage);
+        return 2;
     }
     config_t cfg;
     if (config_load(&cfg, opt(&args, "--config"))) return 2;
@@ -138,7 +129,7 @@ int main(int argc, char **argv) {
         cfg.interval = iv < 1 ? 1 : iv > 3600 ? 3600 : (uint32_t)iv;
         cfg.tiers.raw.interval = cfg.interval;
     }
-    const char *cmd = argc > 1 && argv[1][0] != '-' ? argv[1] : "tui";
+    const char *cmd = npos > 0 ? pos[0] : "tui";
     int rc = 0;
     if (!strcmp(cmd, "tui")) {
         tui_opts_t o = {0};
@@ -164,6 +155,17 @@ int main(int argc, char **argv) {
             o.jobs = flag(&args, "--jobs");
             o.style = opt(&args, "--style");
             o.fleet = flag(&args, "--fleet");
+            o.no_mouse = flag(&args, "--no-mouse");
+            o.keys = opt(&args, "--keys");
+            if ((v = opt(&args, "--scroll"))) {
+                long long sc = parse_uint(v, 1000000000);
+                if (sc < 0) {
+                    eprint("vitals: --scroll takes a number of rows\n");
+                    config_free(&cfg);
+                    return 2;
+                }
+                o.scroll = (size_t)sc;
+            }
             rc = tui_main(&cfg, opt(&args, "--host"), &o);
         }
     } else if (!strcmp(cmd, "daemon")) {
@@ -180,11 +182,11 @@ int main(int argc, char **argv) {
     } else if (!strcmp(cmd, "fsck")) {
         rc = cmd_fsck(&cfg) > 0 ? 1 : 0;
     } else if (!strcmp(cmd, "chunk-stats")) {
-        rc = cmd_chunk_stats(argc > 2 ? argv[2] : "");
+        rc = cmd_chunk_stats(npos > 1 ? pos[1] : "");
     } else if (!strcmp(cmd, "recode")) {
-        rc = argc > 3 ? dev_recode(argv[2], argv[3]) : 2;
+        rc = npos > 2 ? dev_recode(pos[1], pos[2]) : 2;
     } else if (!strcmp(cmd, "rebuild-rollups")) {
-        rc = argc > 3 ? dev_rebuild_rollups(&cfg, argv[2], argv[3]) : 2;
+        rc = npos > 2 ? dev_rebuild_rollups(&cfg, pos[1], pos[2]) : 2;
     } else if (!strcmp(cmd, "fuzz-chunks")) {
         const char *n = opt(&args, "-n"), *seed = opt(&args, "--seed");
         rc = dev_fuzz_chunks(opt(&args, "--from"), opt(&args, "--out"), n ? strtoull(n, NULL, 10) : 10000,
@@ -199,8 +201,12 @@ int main(int argc, char **argv) {
         const char *n = opt(&args, "-n");
         tracker_bench(&cfg, n ? atoi(n) : 20);
     } else if (!strcmp(cmd, "import-host-telemetry")) {
-        eprint("vitals: import-host-telemetry is not implemented in vitals-c (use vitals-zig)\n");
-        rc = 2;
+        if (npos < 2) {
+            eprint("usage: vitals import-host-telemetry DIR [--data DIR]\n");
+            rc = 2;
+        } else {
+            rc = cmd_import_host_telemetry(&cfg, pos[1]);
+        }
     } else {
         eprint("vitals: unknown command '%s'\n\n%s", cmd, usage);
         rc = 2;

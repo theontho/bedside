@@ -457,3 +457,97 @@ TEST(clean_cpu_name_cuts_on_utf8_boundary) {
     clean_cpu_name("AMD Ryzen \xc3\xa9\xc3\xa9", buf, sizeof buf);
     CHECK_STR(buf, "Ryzen ");
 }
+
+TEST(fs_disk_lists_hold_more_than_a_dozen_disks) {
+    buf_t s = {0};
+    char nb[16];
+    for (int i = 0; i < 40; i++) {
+        snprintf(nb, sizeof nb, "nvme%dn1", i);
+        fs_append_disk(&s, nb);
+    }
+    fs_append_disk(&s, "nvme3n1");
+    size_t commas = 0;
+    for (size_t i = 0; i < s.len; i++) commas += s.p[i] == ',';
+    CHECK_EQ(commas + 1, 40);
+    CHECK(s.len > 9 && !memcmp(s.p + s.len - 9, ",nvme39n1", 9));
+    buf_free(&s);
+}
+
+TEST(fs_udev_records_past_4KiB_and_long_pool_names_match) {
+    buf_t rec = {0};
+    for (int i = 0; i < 120; i++) buf_printf(&rec, "S:disk/by-id/wwn-0x5000c500%08d-part1\n", i);
+    buf_cstr(&rec, "E:ID_FS_TYPE=zfs_member\n");
+    char pool[201];
+    memset(pool, 'p', 200);
+    pool[200] = 0;
+    buf_printf(&rec, "E:ID_FS_LABEL=%s\n", pool);
+    CHECK(rec.len > 4096);
+    CHECK(fs_zfs_member_of((const char *)rec.p, rec.len, pool));
+    CHECK(!fs_zfs_member_of((const char *)rec.p, rec.len, "p"));
+    CHECK(!fs_zfs_member_of(S("E:ID_FS_LABEL=tank\n"), "tank"));
+    CHECK(fs_zfs_member_of(S("E:ID_FS_TYPE=zfs_member\nE:ID_FS_LABEL=tank"), "tank"));
+    buf_free(&rec);
+}
+
+static int statfs_calls;
+static size_t statfs_maxlen;
+static bool fake_statfs(const char *path, fs_statfs_t *st) {
+    statfs_calls++;
+    if (strlen(path) > statfs_maxlen) statfs_maxlen = strlen(path);
+    st->bsize = 4096;
+    st->blocks = 1 << 20;
+    st->bfree = 1 << 19;
+    st->bavail = 1 << 19;
+    return true;
+}
+
+TEST(fs_mounts_with_paths_longer_than_1024_skipped) {
+    buf_t t = {0};
+    buf_cstr(&t, "/dev/nvme0n1p2 / ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/sda1 /mnt/");
+    for (int i = 0; i < 1100; i++) buf_byte(&t, 'x');
+    buf_cstr(&t, " xfs rw 0 0\n/dev/sdb1 /mnt/a\\040b");
+    for (size_t i = 0; i < 1020 - 8; i++) buf_byte(&t, 'y');
+    buf_cstr(&t, " ext4 rw 0 0\ntank/home /home zfs rw 0 0\n");
+    static char mounts[8][1025], keys[8][1025];
+    statfs_calls = 0;
+    statfs_maxlen = 0;
+    size_t n = fs_test_parse_mounts((const char *)t.p, t.len, fake_statfs, mounts, keys, 8);
+    CHECK_EQ(n, 3);
+    CHECK_EQ(statfs_calls, 3);
+    CHECK_STR(mounts[0], "/");
+    CHECK_EQ(strlen(mounts[1]), 1020);
+    CHECK(starts_with(mounts[1], "/mnt/a b"));
+    CHECK_STR(keys[2], "tank");
+    CHECK(statfs_maxlen < 1100);
+    buf_free(&t);
+}
+
+TEST(fs_label_suffixes_kept_near_80_bytes) {
+    char b[81], lng[81];
+    memset(lng, 'L', 80);
+    lng[80] = 0;
+    fs_suffixed(lng, 2, b);
+    CHECK_EQ(strlen(b), 80);
+    CHECK(ends_with(b, "L-2"));
+    fs_suffixed("data", 12, b);
+    CHECK_STR(b, "data-12");
+    char path[81];
+    path[0] = '/';
+    memset(path + 1, 'm', 79);
+    path[80] = 0;
+    const char *m[] = {path, path};
+    char out[2][81];
+    fs_pick_labels(m, 2, out);
+    CHECK(strcmp(out[0], out[1]) != 0);
+    CHECK(ends_with(out[1], "-2"));
+}
+
+TEST(fs_three_filesystems_at_same_path) {
+    const char *m[] = {"/data", "/data", "/data", "/data"};
+    char out[4][81];
+    fs_pick_labels(m, 4, out);
+    CHECK_STR(out[0], "data");
+    CHECK_STR(out[1], "data-2");
+    CHECK_STR(out[2], "data-3");
+    CHECK_STR(out[3], "data-4");
+}

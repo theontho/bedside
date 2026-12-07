@@ -21,9 +21,6 @@
 #include "plug.h"
 #include "proto.h"
 
-#define MAX_CLIENTS 64
-#define MAX_OUT (8u << 20)
-
 static volatile sig_atomic_t stop_flag;
 
 static void on_signal(int sig) {
@@ -41,22 +38,6 @@ void install_signals(void) {
 }
 
 bool daemon_stopping(void) { return stop_flag != 0; }
-
-typedef struct {
-    int fd;
-    buf_t in, out;
-    bool subscribed, tcp, dead;
-    uint32_t dir_gen;
-} client_t;
-
-typedef struct {
-    int fds[16];
-    bool tcp[16];
-    size_t n;
-    client_t *clients[MAX_CLIENTS];
-    size_t nclients;
-    char *socket_path;
-} server_t;
 
 static void set_nonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
 
@@ -143,14 +124,14 @@ static int listen_tcp(server_t *s, const char *addr) {
     return add_listener(s, fd, true);
 }
 
-static void free_client(client_t *c) {
+void free_client(client_t *c) {
     close(c->fd);
     buf_free(&c->in);
     buf_free(&c->out);
     free(c);
 }
 
-static void server_free(server_t *s) {
+void server_free(server_t *s) {
     for (size_t i = 0; i < s->n; i++) close(s->fds[i]);
     for (size_t i = 0; i < s->nclients; i++) free_client(s->clients[i]);
     if (s->socket_path) unlink(s->socket_path);
@@ -162,39 +143,133 @@ static void server_accept(server_t *s, int lfd, bool tcp) {
     for (;;) {
         int fd = accept(lfd, NULL, NULL);
         if (fd < 0) return;
-        if (s->nclients >= MAX_CLIENTS) {
-            close(fd);
-            continue;
-        }
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-        set_nonblock(fd);
-        client_t *c = xcalloc(1, sizeof *c);
-        c->fd = fd;
-        c->tcp = tcp;
-        c->dir_gen = UINT32_MAX;
-        s->clients[s->nclients++] = c;
+        server_add_client(s, fd, tcp, mono_ns());
     }
 }
 
-static void flush_client(client_t *c) {
-    size_t off = 0;
-    while (off < c->out.len) {
-        ssize_t n = write(c->fd, c->out.p + off, c->out.len - off);
+static int oldest_idle(server_t *s) {
+    int best = -1;
+    for (size_t i = 0; i < s->nclients; i++) {
+        if (s->clients[i]->subscribed) continue;
+        if (best < 0 || s->clients[i]->active_ns < s->clients[best]->active_ns) best = (int)i;
+    }
+    return best;
+}
+
+/* Serve a new connection. When all slots are taken, the client that has been
+ * idle longest (not subscribed) makes room; if every client is subscribed,
+ * the new one is closed (-1). */
+int server_add_client(server_t *s, int fd, bool tcp, uint64_t now) {
+    server_reap(s);
+    if (s->nclients >= MAX_CLIENTS) {
+        int victim = oldest_idle(s);
+        if (victim < 0) {
+            close(fd);
+            return -1;
+        }
+        free_client(s->clients[victim]);
+        s->clients[victim] = s->clients[--s->nclients];
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    set_nonblock(fd);
+    client_t *c = xcalloc(1, sizeof *c);
+    c->fd = fd;
+    c->tcp = tcp;
+    c->dir_gen = UINT32_MAX;
+    c->active_ns = now;
+    s->clients[s->nclients++] = c;
+    return 0;
+}
+
+/* Close clients that have not subscribed and have been idle for IDLE_NS (no
+ * request, no output taken): idle or half-open connections must not hold
+ * the 64 slots. */
+void server_sweep_idle(server_t *s, uint64_t now) {
+    for (size_t i = 0; i < s->nclients; i++) {
+        client_t *c = s->clients[i];
+        if (!c->subscribed && now >= c->active_ns && now - c->active_ns >= IDLE_NS) c->dead = true;
+    }
+}
+
+void client_flush(client_t *c) {
+    while (client_pending(c) > 0) {
+        ssize_t n = write(c->fd, c->out.p + c->out_pos, client_pending(c));
         if (n < 0) {
             if (errno == EAGAIN || errno == EINTR) break;
             c->dead = true;
             return;
         }
-        off += (size_t)n;
+        if (n > 0) c->active_ns = mono_ns();
+        c->out_pos += (size_t)n;
     }
-    if (off > 0) {
-        memmove(c->out.p, c->out.p + off, c->out.len - off);
-        c->out.len -= off;
+    if (c->out_pos == c->out.len) {
+        c->out.len = 0;
+        c->out_pos = 0;
+    } else if (c->out_pos >= (1u << 20)) {
+        size_t rest = client_pending(c);
+        memmove(c->out.p, c->out.p + c->out_pos, rest);
+        c->out.len = rest;
+        c->out_pos = 0;
     }
-    if (c->out.len > MAX_OUT) c->dead = true;
+    if (client_pending(c) > MAX_OUT_HARD) c->dead = true;
 }
 
-static void reap(server_t *s) {
+/* Read what the socket has, keeping at most one full request frame buffered
+ * beyond what has been answered. While the client's unread output is over
+ * MAX_OUT nothing is read (back-pressure). */
+void client_read_input(client_t *c) {
+    uint8_t buf[16384];
+    while (client_pending(c) <= MAX_OUT && c->in.len < 4 + MAX_REQ) {
+        size_t room = 4 + MAX_REQ - c->in.len;
+        if (room > sizeof buf) room = sizeof buf;
+        ssize_t n = read(c->fd, buf, room);
+        if (n == 0) {
+            c->dead = true;
+            return;
+        }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) break;
+            c->dead = true;
+            return;
+        }
+        buf_bytes(&c->in, buf, (size_t)n);
+        /* whole frames are taken out by client_next_frame between reads */
+        if (c->in.len >= 4) {
+            uint32_t len = rd_le32(c->in.p);
+            if (len == 0 || len > MAX_REQ) {
+                c->dead = true;
+                return;
+            }
+            if (c->in.len >= 4 + (size_t)len) break;
+        }
+    }
+}
+
+/* The next complete request, if the client may be answered now (its unread
+ * output is at most MAX_OUT): 1 with *ty, *payload, *len, *size set; call
+ * client_consume(size) after handling it. */
+int client_next_frame(client_t *c, uint8_t *ty, const uint8_t **payload, size_t *len, size_t *size) {
+    if (c->dead || client_pending(c) > MAX_OUT || c->in.len < 4) return 0;
+    uint32_t n = rd_le32(c->in.p);
+    if (n == 0 || n > MAX_REQ) {
+        c->dead = true;
+        return 0;
+    }
+    if (c->in.len < 4 + (size_t)n) return 0;
+    *ty = c->in.p[4];
+    *payload = c->in.p + 5;
+    *len = n - 1;
+    *size = 4 + (size_t)n;
+    return 1;
+}
+
+void client_consume(client_t *c, size_t size) {
+    memmove(c->in.p, c->in.p + size, c->in.len - size);
+    c->in.len -= size;
+    c->active_ns = mono_ns();
+}
+
+void server_reap(server_t *s) {
     for (size_t i = 0; i < s->nclients;) {
         if (s->clients[i]->dead) {
             free_client(s->clients[i]);
@@ -350,40 +425,27 @@ static const char *handle(daemon_t *d, client_t *c, uint8_t ty, const uint8_t *p
     }
 }
 
-static void read_client(daemon_t *d, client_t *c) {
-    uint8_t buf[16384];
-    for (;;) {
-        ssize_t n = read(c->fd, buf, sizeof buf);
-        if (n == 0) {
-            c->dead = true;
-            return;
-        }
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EINTR) break;
-            c->dead = true;
-            return;
-        }
-        buf_bytes(&c->in, buf, (size_t)n);
-        if (c->in.len > (1u << 20)) {
-            c->dead = true;
-            return;
-        }
-    }
-    size_t start = 0;
-    while (c->in.len - start >= 4) {
-        uint32_t len = rd_le32(c->in.p + start);
-        if (len == 0 || len > (1u << 20)) {
-            c->dead = true;
-            return;
-        }
-        if (c->in.len - start < 4 + (size_t)len) break;
-        const char *err = handle(d, c, c->in.p[start + 4], c->in.p + start + 5, len - 1);
+/* Answer buffered requests while the client's unread output allows. */
+static void answer(daemon_t *d, client_t *c) {
+    uint8_t ty;
+    const uint8_t *payload;
+    size_t len, size;
+    while (client_next_frame(c, &ty, &payload, &len, &size)) {
+        const char *err = handle(d, c, ty, payload, len);
         if (err) send_error(c, err);
-        start += 4 + (size_t)len;
+        client_consume(c, size);
     }
-    memmove(c->in.p, c->in.p + start, c->in.len - start);
-    c->in.len -= start;
-    flush_client(c);
+    client_flush(c);
+}
+
+static void read_client(daemon_t *d, client_t *c) {
+    while (!c->dead) {
+        size_t before = c->in.len;
+        client_read_input(c);
+        answer(d, c);
+        /* stop when the socket had nothing new or output is over the cap */
+        if (c->in.len == before || client_pending(c) > MAX_OUT) break;
+    }
 }
 
 static void retry_listeners(daemon_t *d) {
@@ -418,14 +480,19 @@ static void tick(daemon_t *d, int64_t t) {
     for (size_t i = 0; i < d->server.nclients; i++) {
         client_t *c = d->server.clients[i];
         if (!c->subscribed || c->dead) continue;
+        /* a subscriber that stopped reading */
+        if (client_pending(c) > MAX_OUT) {
+            c->dead = true;
+            continue;
+        }
         if (c->dir_gen != d->reg.generation) {
             write_directory(d, &c->out);
             c->dir_gen = d->reg.generation;
         }
         write_live(d, &c->out);
-        flush_client(c);
+        client_flush(c);
     }
-    reap(&d->server);
+    server_reap(&d->server);
 }
 
 static int run(daemon_t *d) {
@@ -468,22 +535,35 @@ static int run(daemon_t *d) {
         for (size_t i = 0; i < d->server.n; i++) pfds[np++] = (struct pollfd){d->server.fds[i], POLLIN, 0};
         for (size_t i = 0; i < d->server.nclients; i++) {
             client_t *c = d->server.clients[i];
-            pfds[np++] = (struct pollfd){c->fd, (short)(POLLIN | (c->out.len ? POLLOUT : 0)), 0};
+            /* over the output cap: only write until the client catches up */
+            short ev = client_pending(c) > MAX_OUT ? 0 : POLLIN;
+            if (client_pending(c) > 0) ev |= POLLOUT;
+            pfds[np++] = (struct pollfd){c->fd, ev, 0};
         }
         int64_t ms = wait_ns / 1000000 + 1;
         if (ms > 1000) ms = 1000;
         int n = poll(pfds, (nfds_t)np, (int)ms);
-        if (n <= 0) continue;
+        server_sweep_idle(&d->server, mono_ns());
+        if (n <= 0) {
+            server_reap(&d->server);
+            continue;
+        }
         size_t nl = d->server.n;
-        for (size_t i = 0; i < nl; i++)
-            if (pfds[i].revents & POLLIN) server_accept(&d->server, pfds[i].fd, d->server.tcp[i]);
-        /* clients accepted above are not in pfds; only walk the polled ones */
+        /* clients first: accepting may evict one and reorder the list */
         for (size_t i = nl; i < np; i++) {
             client_t *c = d->server.clients[i - nl];
             if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) read_client(d, c);
-            if (pfds[i].revents & POLLOUT) flush_client(c);
+            if (pfds[i].revents & POLLOUT) {
+                client_flush(c);
+                /* requests held back by the output cap */
+                answer(d, c);
+            }
+            /* the peer is gone while output is held back: nothing to read */
+            if ((pfds[i].revents & (POLLHUP | POLLERR)) && client_pending(c) > MAX_OUT) c->dead = true;
         }
-        reap(&d->server);
+        server_reap(&d->server);
+        for (size_t i = 0; i < nl; i++)
+            if (pfds[i].revents & POLLIN) server_accept(&d->server, pfds[i].fd, d->server.tcp[i]);
     }
     db_sync(&d->db);
     return 0;

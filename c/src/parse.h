@@ -131,6 +131,7 @@ void fs_label_for(const char *mount, size_t parts, char *out, size_t cap);
 /* [A-Za-z0-9_-] kept, others -> '_'; empty -> "fs". */
 void fs_sanitize(const char *s, char *out, size_t cap);
 /* Undo the octal escapes of /proc/self/mounts (\040 etc.). */
-void unescape_mount(const char *s, size_t n, char *out, size_t cap);
+/* false (out cut) when the path does not fit in cap - 1 bytes */
+bool unescape_mount(const char *s, size_t n, char *out, size_t cap);
 
 #endif
