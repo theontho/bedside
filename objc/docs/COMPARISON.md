@@ -31,6 +31,34 @@ libobjc2, both built from source in the user's home directory (see below).
 implementations it ignores `--until`, so two runs a second apart see
 different windows.
 
+### Parity harness (`parity/` on the parity-audit branch), Mac, `--quick`
+
+| check | vitals-zig | vitals-objc |
+|---|---|---|
+| cli, flags (29 cases), flags-notty, `daemon --interval 0` | reference | identical (once the fixes below were in) |
+| dump-fake btop, classic, jobs, fleet | reference | identical |
+| daemon start, info keys, series, live stream | ok | identical |
+| dumps against the real Zig and objc daemons | reference | identical |
+| hostile-daemon (85 runs) | crashes 2 (SIGPIPE, Z1) | ok |
+| hostile-client (41 probes) | 100 idle connections lock everyone out (Z2); one crash | the same idle lockout, no crash |
+| stall 20 s then recover, sampling with no daemon | ok | ok |
+| keys F1/F2/shift-arrow | fail | fail (the same behaviour, kept on purpose) |
+
+The harness found four objc differences, now fixed:
+
+- the usage text had an extra `--listen` line and lacked the
+  `import-host-telemetry` line;
+- `--dump` parse errors used one generic message instead of Zig's error
+  names;
+- a missing `--config` file printed strerror instead of `NotFound`;
+- a query for 65,535 names (11 MB answer) was dropped.
+
+The last one is worth a note. Zig and objc both cap a client's pending
+output at 8 MiB. Zig serves the 11 MB answer only by accident: its flush
+loop moves the whole remaining buffer after every partial write, which
+gives the reader time to drain the socket before the cap is checked. objc
+now allows one full 16 MiB frame on top of the 8 MiB backlog.
+
 ## Linux: GNUstep built in the user's home directory (option a)
 
 Neither libobjc2 nor GNUstep is packaged on the hosts, and nothing may be
