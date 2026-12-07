@@ -154,7 +154,7 @@ void scr_resize(screen_t *s, size_t w, size_t h) {
 void scr_resize_grid(screen_t *s, size_t w, size_t h) {
     if (w == s->w && h == s->h && s->back) return;
     free(s->back);
-    s->back = xcalloc(w * h ? w * h : 1, sizeof(cell_t));
+    s->back = xcalloc(w * h != 0 ? w * h : 1, sizeof(cell_t));
     s->w = w;
     s->h = h;
 }

@@ -226,7 +226,7 @@ const char *parse_table(const char *text, size_t len, bool archive, table_t *t) 
         }
         if (archive || !cur) continue;
         /* live CSV row; a torn last line has the wrong field count */
-        int64_t vals[512];
+        int64_t vals[512] = {0};
         size_t nf = split_fields(line, &f, &fcap);
         if (nf > 512 || nf != cur->nspecs) continue;
         bool ok = true;

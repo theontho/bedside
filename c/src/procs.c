@@ -384,7 +384,7 @@ typedef struct {
     size_t cap, count;
 } nmap_t;
 
-static nslot_t *nm_get(nmap_t *m, int32_t pid) {
+static inline nslot_t *nm_get(nmap_t *m, int32_t pid) {
     if (!m->cap) return NULL;
     for (size_t i = pm_hash(pid, m->cap);; i = (i + 1) & (m->cap - 1)) {
         if (!m->s[i].used) return NULL;
@@ -392,7 +392,7 @@ static nslot_t *nm_get(nmap_t *m, int32_t pid) {
     }
 }
 
-static nslot_t *nm_put(nmap_t *m, int32_t pid) {
+static inline nslot_t *nm_put(nmap_t *m, int32_t pid) {
     if ((m->count + 1) * 4 > m->cap * 3) {
         nmap_t n = {xcalloc(m->cap ? m->cap * 2 : 256, sizeof(nslot_t)), m->cap ? m->cap * 2 : 256, 0};
         for (size_t i = 0; i < m->cap; i++)
@@ -412,7 +412,7 @@ static nslot_t *nm_put(nmap_t *m, int32_t pid) {
     }
 }
 
-static void nm_clear(nmap_t *m) {
+static inline void nm_clear(nmap_t *m) {
     if (m->cap) memset(m->s, 0, m->cap * sizeof(nslot_t));
     m->count = 0;
 }
@@ -618,7 +618,7 @@ static void scan_linux(pscanner_t *s, double dt, bool has_w, double cpu_w) {
             }
         }
         if (tn < 0) {
-            snprintf(pb, sizeof pb, "%s/stat", name);
+            if ((size_t)snprintf(pb, sizeof pb, "%s/stat", name) >= sizeof pb) continue;
             fd = openat(s->proc_fd, pb, O_RDONLY | O_CLOEXEC);
             if (fd < 0) continue;
             tn = pread_all(fd, buf, sizeof buf);
@@ -672,8 +672,7 @@ static void scan_linux(pscanner_t *s, double dt, bool has_w, double cpu_w) {
             }
         } else if (!(same && old.io_denied)) {
             char ib[512];
-            snprintf(pb, sizeof pb, "%s/io", name);
-            long in = read_at(s->proc_fd, pb, ib, sizeof ib);
+            long in = (size_t)snprintf(pb, sizeof pb, "%s/io", name) >= sizeof pb ? -1 : read_at(s->proc_fd, pb, ib, sizeof ib);
             if (in >= 0) {
                 uint64_t io[2];
                 if (procs_parse_io(ib, (size_t)in, io)) {

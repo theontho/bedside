@@ -1144,7 +1144,7 @@ TEST(tui_after_a_reconnect_the_status_says_so_until_data_arrives) {
     snprintf(path, sizeof path, "%s/s.sock", dir);
     int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un sa = {.sun_family = AF_UNIX};
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
+    CHECK((size_t)snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path) < sizeof sa.sun_path);
     CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0);
     CHECK(listen(lfd, 4) == 0);
     free(app->hosts[0].addr);
@@ -1310,7 +1310,7 @@ TEST(tui_clicks_sort_tags_footer_keys_nothing_else_drags_do_not_click) {
 
 TEST(tui_fleet_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows) {
     app_t *app = fake_app(false);
-    char names[30][8];
+    char names[30][16];
     for (int i = 1; i < 30; i++) {
         snprintf(names[i], sizeof names[i], "h%d", i);
         app_add_host(app, names[i], "/nonexistent-h");
@@ -1566,7 +1566,7 @@ TEST(fleet_scroll_math_every_host_reachable_cards_never_squeezed) {
 
 TEST(fleet_scrolls_past_16_hosts_counts_only_when_there_is_more) {
     host_t hosts[100];
-    char names[100][8];
+    char names[100][16];
     for (int i = 0; i < 100; i++) {
         snprintf(names[i], sizeof names[i], "h%d", i);
         hosts[i] = (host_t){names[i], "/nonexistent"};

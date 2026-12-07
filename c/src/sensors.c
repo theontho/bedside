@@ -288,7 +288,7 @@ static const char *read_trim(const char *path, char *buf, size_t cap) { return r
 
 static void scan_chip(hwmon_t *h, const char *hw) {
     char pb[512], vb[65];
-    snprintf(pb, sizeof pb, "%s/%s/name", h->root, hw);
+    if ((size_t)snprintf(pb, sizeof pb, "%s/%s/name", h->root, hw) >= sizeof pb) return;
     const char *chip_raw = read_trim(pb, vb, sizeof vb);
     if (!chip_raw) return;
     char chip[65];
@@ -296,8 +296,7 @@ static void scan_chip(hwmon_t *h, const char *hw) {
     const char *group = sensors_chip_group(chip);
     if (!strcmp(chip, "nvme")) {
         char lb[257];
-        snprintf(pb, sizeof pb, "%s/%s/device", h->root, hw);
-        ssize_t n = readlink(pb, lb, 256);
+        ssize_t n = (size_t)snprintf(pb, sizeof pb, "%s/%s/device", h->root, hw) >= sizeof pb ? -1 : readlink(pb, lb, 256);
         if (n > 0) {
             lb[n] = 0;
             const char *slash = strrchr(lb, '/');
@@ -305,8 +304,7 @@ static void scan_chip(hwmon_t *h, const char *hw) {
             if (starts_with(base, "nvme")) snprintf(chip, sizeof chip, "%.64s", base);
         }
     } else if (!strcmp(chip, "drivetemp")) {
-        snprintf(pb, sizeof pb, "%s/%s/device/block", h->root, hw);
-        DIR *d = opendir(pb);
+        DIR *d = (size_t)snprintf(pb, sizeof pb, "%s/%s/device/block", h->root, hw) >= sizeof pb ? NULL : opendir(pb);
         if (d) {
             struct dirent *de;
             while ((de = readdir(d)))
@@ -318,7 +316,7 @@ static void scan_chip(hwmon_t *h, const char *hw) {
         }
     }
     char dir[512];
-    snprintf(dir, sizeof dir, "%s/%s", h->root, hw);
+    if ((size_t)snprintf(dir, sizeof dir, "%s/%s", h->root, hw) >= sizeof dir) return;
     char files[128][24];
     size_t nf = 0;
     DIR *d = opendir(dir);

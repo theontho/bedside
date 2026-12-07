@@ -460,7 +460,7 @@ TEST(clean_cpu_name_cuts_on_utf8_boundary) {
 
 TEST(fs_disk_lists_hold_more_than_a_dozen_disks) {
     buf_t s = {0};
-    char nb[16];
+    char nb[24];
     for (int i = 0; i < 40; i++) {
         snprintf(nb, sizeof nb, "nvme%dn1", i);
         fs_append_disk(&s, nb);
