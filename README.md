@@ -311,6 +311,7 @@ TUI reads any daemon and the daemons can take over each other's data.
 | `rust/` | Rust | `vitals-rs` | `cd rust && cargo build --release` |
 | `odin/` | Odin | `vitals-odin` | `cd odin && ./build.sh` |
 | `c/` | C | `vitals-c` | `cd c && make` |
+| `cpp/` | C++ | `vitals-cpp` | `cd cpp && make -j4` |
 | `nim/` | Nim | `vitals-nim` | `cd nim && ./build.sh` |
 | `swift/` | Swift | `vitals-swift` | `cd swift && swift build -c release` |
 | `python/` | Python (the original, no daemon) | `vitals` | none |
