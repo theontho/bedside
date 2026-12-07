@@ -9,11 +9,16 @@ use super::term::{Ink, Screen, Style};
 use super::{zf, Dir, GpuKind, Hist, Info, btheme, gpus_of, human, power_of, sf, ulen, watts_str};
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, ConnError, Stream, resp};
+use super::input::{Act, Hint, Hits, Nav};
 use crate::sys;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::mpsc;
 
-pub const MAX_HOSTS: usize = 16;
+/// Hosts the fleet view connects to and shows (more are counted in the
+/// footer); the view scrolls when they do not fit.
+pub const MAX_HOSTS: usize = 256;
+const MAX_ADDRS: usize = 8;
 const MAX_GPU_ROWS: usize = 2;
 const PREFILL_SAMPLES: i64 = 300;
 const PREFILL_NAMES: [&str; 14] = ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"];
@@ -32,6 +37,12 @@ pub struct FHost {
     /// App host index (the key that opens this host in the main view).
     idx: usize,
     conn: Option<Conn>,
+    /// name lookup in progress (TCP hosts), on its own thread so slow DNS
+    /// never freezes the UI; dropping the receiver abandons it
+    res: Option<mpsc::Receiver<Vec<SocketAddr>>>,
+    /// its addresses, tried in order until one connects
+    addrs: Vec<SocketAddr>,
+    addr_i: usize,
     /// non-blocking connect in progress
     pend: Option<OwnedFd>,
     pend_until_ns: u64,
@@ -39,6 +50,9 @@ pub struct FHost {
     dir: Dir,
     info: Info,
     have: bool,
+    /// a live frame arrived on the current connection (until then a
+    /// reconnected host is not "live", whatever it showed before)
+    live_seen: bool,
     last_t: i64,
     last_frame_ns: u64,
     reconnect_at_ns: u64,
@@ -55,6 +69,10 @@ pub struct FHost {
     h_gpu: [Hist; MAX_GPU_ROWS],
     h_ram: Hist,
     h_watts: Hist,
+    /// busiest process (daemons with `procs=` in their info), every 5 s
+    top_name: String,
+    top_cpu: Option<f64>,
+    top_req_ns: u64,
 }
 
 impl FHost {
@@ -70,6 +88,7 @@ impl FHost {
 
     fn failed(&mut self) {
         self.pend = None;
+        self.res = None;
         self.schedule();
     }
 
@@ -88,6 +107,7 @@ impl FHost {
         }
         self.conn = Some(cn);
         self.state = HostState::Live;
+        self.live_seen = false;
         self.prefilled = false;
         self.filled = false;
         self.backoff_ms = 0;
@@ -105,21 +125,86 @@ impl FHost {
             }
             return;
         }
+        // resolved again on every attempt (addresses change); the answer is
+        // picked up by tick()
         let (host, port) = proto::split_host_port(&self.addr, proto::PORT_DEFAULT);
-        let Some(sa) = (host.as_str(), port).to_socket_addrs().ok().and_then(|mut it| it.next()) else { return self.failed() };
-        match connect_nonblocking(&sa) {
-            Ok((fd, true)) => {
-                // SAFETY: fd is a connected TCP socket we own.
-                let tcp = unsafe { TcpStream::from_raw_fd(fd.into_raw_fd()) };
-                let _ = tcp.set_nonblocking(false);
-                let _ = tcp.set_nodelay(true);
-                self.established(Stream::Tcp(tcp));
+        let (tx, rx) = mpsc::channel();
+        let lookup = move || {
+            let list: Vec<SocketAddr> = (host.as_str(), port).to_socket_addrs().map(|it| it.take(MAX_ADDRS).collect()).unwrap_or_default();
+            // the fleet gave up on it meanwhile: nobody receives
+            let _ = tx.send(list);
+        };
+        if let Err(e) = std::thread::Builder::new().name("fleet-lookup".into()).spawn(lookup) {
+            // no thread: resolve here (blocking, as before)
+            drop(e);
+            let (host, port) = proto::split_host_port(&self.addr, proto::PORT_DEFAULT);
+            self.addrs = (host.as_str(), port).to_socket_addrs().map(|it| it.take(MAX_ADDRS).collect()).unwrap_or_default();
+            self.addr_i = 0;
+            return self.connect_next();
+        }
+        self.res = Some(rx);
+        self.pend_until_ns = sys::mono_ns() + 10_000_000_000;
+        self.take_resolve();
+    }
+
+    /// A finished lookup: connect to its first address.
+    fn take_resolve(&mut self) {
+        let Some(rx) = &self.res else { return };
+        match rx.try_recv() {
+            Ok(list) => {
+                self.res = None;
+                self.addrs = list;
+                self.addr_i = 0;
+                self.connect_next();
             }
-            Ok((fd, false)) => {
-                self.pend = Some(fd);
-                self.pend_until_ns = sys::mono_ns() + 3_000_000_000;
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.res = None;
+                self.addrs.clear();
+                self.addr_i = 0;
+                self.connect_next();
             }
-            Err(_) => self.failed(),
+        }
+    }
+
+    /// Non-blocking connect to the next address of the lookup; every
+    /// address failed: down (retried with backoff).
+    fn connect_next(&mut self) {
+        while self.addr_i < self.addrs.len() {
+            match connect_nonblocking(&self.addrs[self.addr_i]) {
+                Ok((fd, true)) => {
+                    // SAFETY: fd is a connected TCP socket we own.
+                    let tcp = unsafe { TcpStream::from_raw_fd(fd.into_raw_fd()) };
+                    let _ = tcp.set_nonblocking(false);
+                    let _ = tcp.set_nodelay(true);
+                    return self.established(Stream::Tcp(tcp));
+                }
+                Ok((fd, false)) => {
+                    self.pend = Some(fd);
+                    self.pend_until_ns = sys::mono_ns() + 3_000_000_000;
+                    return;
+                }
+                Err(_) => self.addr_i += 1,
+            }
+        }
+        self.failed();
+    }
+
+    /// The pending connect failed or timed out: the next address, if any.
+    fn pend_failed(&mut self) {
+        self.pend = None;
+        self.addr_i += 1;
+        self.connect_next();
+    }
+
+    fn on_top(&mut self, payload: &[u8]) {
+        let (_, rows) = crate::procs::parse(payload, 1);
+        match rows.first() {
+            Some(r) => {
+                self.top_name = sys::ucut(&r.name, 32).to_string();
+                self.top_cpu = r.cpu;
+            }
+            None => self.top_name.clear(),
         }
     }
 }
@@ -179,10 +264,17 @@ pub struct Fleet {
     /// pollfd index (from the first fleet fd) -> host index, as filled by fds()
     fd_host: Vec<usize>,
     open: bool,
+    /// hosts in the table beyond MAX_HOSTS (named in the footer)
+    pub extra: usize,
+    /// first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
+    pub scroll: usize,
+    /// the grid of the last frame (scroll limits, drag step)
+    pub grid: Grid,
 }
 
 impl Fleet {
     pub fn new(hosts: &[CfgHost]) -> Fleet {
+        let extra = hosts.len().saturating_sub(MAX_HOSTS);
         let hosts = hosts
             .iter()
             .take(MAX_HOSTS)
@@ -192,12 +284,16 @@ impl Fleet {
                 addr: h.addr.clone(),
                 idx: i,
                 conn: None,
+                res: None,
+                addrs: Vec::new(),
+                addr_i: 0,
                 pend: None,
                 pend_until_ns: 0,
                 state: HostState::Idle,
                 dir: Dir::default(),
                 info: Info::default(),
                 have: false,
+                live_seen: false,
                 last_t: 0,
                 last_frame_ns: 0,
                 reconnect_at_ns: 0,
@@ -210,9 +306,12 @@ impl Fleet {
                 h_gpu: Default::default(),
                 h_ram: Hist::default(),
                 h_watts: Hist::default(),
+                top_name: String::new(),
+                top_cpu: None,
+                top_req_ns: 0,
             })
             .collect();
-        Fleet { hosts, fd_host: Vec::new(), open: false }
+        Fleet { hosts, fd_host: Vec::new(), open: false, extra, scroll: 0, grid: Grid::default() }
     }
 
     /// Start connecting to every host (non-blocking).
@@ -221,7 +320,7 @@ impl Fleet {
         for h in &mut self.hosts {
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
-            if h.conn.is_none() && h.pend.is_none() && !h.dup {
+            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && !h.dup {
                 h.start_connect();
             }
         }
@@ -233,6 +332,7 @@ impl Fleet {
         for h in &mut self.hosts {
             h.conn = None;
             h.pend = None;
+            h.res = None;
             h.reconnect_at_ns = 0;
             h.state = HostState::Idle;
         }
@@ -273,7 +373,7 @@ impl Fleet {
                 // SAFETY: SO_ERROR writes one c_int into err.
                 unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&mut err as *mut libc::c_int).cast(), &mut elen) };
                 if err != 0 || p.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    h.failed();
+                    h.pend_failed();
                     continue;
                 }
                 let Some(fd) = h.pend.take() else { continue };
@@ -311,9 +411,26 @@ impl Fleet {
             if h.dup {
                 continue;
             }
+            if h.res.is_some() {
+                h.take_resolve();
+                if h.res.is_none() {
+                    changed = true;
+                } else if now >= h.pend_until_ns {
+                    h.failed(); // a lookup that does not finish
+                    changed = true;
+                }
+            }
             if h.pend.is_some() && now >= h.pend_until_ns {
-                h.failed();
+                h.pend_failed();
                 changed = true;
+            }
+            if h.have
+                && h.info.get("procs").is_some_and(|v| !v.is_empty())
+                && now.saturating_sub(h.top_req_ns) >= 5_000_000_000
+                && let Some(cn) = h.conn.as_mut()
+            {
+                h.top_req_ns = now;
+                let _ = cn.send(&[4, 0, 0, 0, b'p', 0, 1, 0]); // cpu, n = 1
             }
             if h.conn.is_some() {
                 let quiet = (3 * h.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
@@ -322,7 +439,7 @@ impl Fleet {
                     changed = true;
                 }
             }
-            if h.conn.is_none() && h.pend.is_none() && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
+            if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && h.reconnect_at_ns != 0 && now >= h.reconnect_at_ns {
                 h.reconnect_at_ns = 0;
                 h.start_connect();
                 changed = true;
@@ -345,6 +462,10 @@ impl Fleet {
             if h.pend.is_some() {
                 t = t.min(h.pend_until_ns.saturating_sub(now));
             }
+            // a lookup is checked for its answer every 50 ms
+            if h.res.is_some() {
+                t = t.min(50_000_000);
+            }
         }
         (t / 1_000_000 + 1) as i32
     }
@@ -355,21 +476,32 @@ impl Fleet {
         let until = sys::mono_ns() + ms * 1_000_000;
         let mut pfds = Vec::new();
         while sys::mono_ns() < until {
-            if self.hosts.iter().all(|h| h.dup || (h.have && h.filled) || h.state == HostState::Down) {
+            let mut done = true;
+            let mut resolving = false;
+            for h in &mut self.hosts {
+                if !h.dup && !(h.live_seen && h.filled) && h.state != HostState::Down {
+                    done = false;
+                }
+                if h.res.is_some() {
+                    h.take_resolve();
+                    resolving |= h.res.is_some();
+                }
+            }
+            if done {
                 break;
             }
             pfds.clear();
             self.fds(&mut pfds);
-            if pfds.is_empty() {
+            if pfds.is_empty() && !resolving {
                 break;
             }
-            super::poll_fds(&mut pfds, 100);
+            super::poll_fds(&mut pfds, if resolving { 20 } else { 100 });
             self.handle(&pfds);
             // only pending-connect timeouts here: no reconnects in a dump
             let now = sys::mono_ns();
             for h in &mut self.hosts {
                 if h.pend.is_some() && now >= h.pend_until_ns {
-                    h.failed();
+                    h.pend_failed();
                 }
             }
         }
@@ -410,10 +542,12 @@ fn drain(h: &mut FHost) {
                 if let Ok(t) = h.dir.on_live(&p) {
                     h.last_t = t;
                     h.have = true;
+                    h.live_seen = true;
                     push_hist(h);
                 }
             }
             resp::RESULT => on_result(h, &p),
+            resp::PROCS => h.on_top(&p),
             resp::INFO => {
                 h.info.set(&p);
                 if let Some(iv) = h.info.num("interval") {
@@ -524,55 +658,123 @@ fn box_ink(i: usize) -> Ink {
 
 const SUPERSCRIPT: [&str; 9] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"];
 
-/// The whole fleet view: boxes in a grid, then the footer (or `status`).
-pub(crate) fn draw(f: &Fleet, s: &mut Screen, status: &str) {
-    btop::set_bare(false);
-    let vis: Vec<(usize, &FHost)> = f.hosts.iter().filter(|h| !h.dup).enumerate().collect();
-    let nv = vis.len();
-    // short panes (as the host view's strip) give the footer row to the boxes
-    let footer = s.h >= 12;
-    let avail_h = if footer { s.h.saturating_sub(1) } else { s.h };
-    let mut shown = nv;
+/// Smallest card that shows CPU, RAM and the info line (border included):
+/// below it the view scrolls instead of squeezing the cards.
+pub const CARD_MIN: usize = 5;
+
+/// Cards in a grid: `cols` per row, `rows` rows in all, `vis` of them on
+/// screen from row `first`; `avail` rows for the cards (the rest is the
+/// footer). Scrolls when every row does not fit at CARD_MIN.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Grid {
+    pub cols: usize,
+    pub rows: usize,
+    pub vis: usize,
+    pub first: usize,
+    pub avail: usize,
+    pub footer: bool,
+}
+
+impl Grid {
+    pub fn scrolls(&self) -> bool {
+        self.vis < self.rows
+    }
+    pub fn max_first(&self) -> usize {
+        self.rows - self.vis
+    }
+    /// Height of visible row `ri` (rows share the space, the first ones get
+    /// the remainder).
+    pub fn row_h(&self, ri: usize) -> usize {
+        if self.vis == 0 {
+            return 0;
+        }
+        self.avail / self.vis + usize::from(ri < self.avail % self.vis)
+    }
+    /// Hosts above and below the visible rows.
+    pub fn above(&self) -> usize {
+        self.first * self.cols
+    }
+    pub fn below(&self, n: usize) -> usize {
+        n.saturating_sub((self.first + self.vis) * self.cols)
+    }
+}
+
+pub fn grid_for(w: usize, h: usize, n: usize, scroll: usize) -> Grid {
     // columns: in a short pane (under 24 rows) the hosts sit side by side,
-    // as many as get 32 columns each; otherwise two on wide screens, or when
-    // one column would leave boxes shorter than their content
-    let cols = if nv == 0 {
+    // as many as get 32 columns each, like the host view's strip; otherwise
+    // two on wide screens, or when one column would leave boxes shorter
+    // than their content
+    let mut g = Grid { footer: h >= 12, ..Grid::default() };
+    g.avail = if g.footer { h - 1 } else { h };
+    g.cols = if n == 0 {
         1
-    } else if s.h < 24 {
-        (s.w / 32).clamp(1, nv)
-    } else if nv >= 2 && (s.w >= 160 || (s.w >= 100 && avail_h / nv < 6)) {
+    } else if h < 24 {
+        (w / 32).clamp(1, n)
+    } else if n >= 2 && (w >= 160 || (w >= 100 && g.avail / n < 6)) {
         2
     } else {
         1
     };
-    let mut rows = shown.div_ceil(cols.max(1));
-    // drop hosts that do not fit (each box needs 3 rows)
-    while rows > 0 && avail_h / rows < 3 {
-        shown -= shown.min(cols);
-        rows = shown.div_ceil(cols);
+    g.rows = n.div_ceil(g.cols);
+    g.vis = g.rows;
+    if g.rows > 0 && g.avail / g.rows < CARD_MIN {
+        // a short pane that scrolls gets a footer row for the "more" counts
+        if !g.footer && h >= 4 {
+            g.footer = true;
+            g.avail = h - 1;
+        }
+        g.vis = (g.avail / CARD_MIN).clamp(1, g.rows);
     }
+    g.first = scroll.min(g.rows - g.vis);
+    g
+}
+
+/// The whole fleet view: boxes in a grid, then the footer (or `status`).
+/// Clickable things (cards, the footer's keys and "more" counts) go to `hits`.
+pub(crate) fn draw(f: &mut Fleet, s: &mut Screen, status: &str, mut hits: Option<&mut Hits>) {
+    btop::set_bare(false);
+    let nv = f.hosts.iter().filter(|h| !h.dup).count();
+    let g = grid_for(s.w, s.h, nv, f.scroll);
+    f.grid = g;
+    f.scroll = g.first;
+    let vis: Vec<(usize, &FHost)> = f.hosts.iter().filter(|h| !h.dup).enumerate().collect();
     let mut y = 0;
-    for ri in 0..rows {
-        let bh = avail_h / rows + usize::from(ri < avail_h % rows);
-        let first = ri * cols;
-        let in_row = cols.min(shown - first);
+    for vi in 0..g.vis {
+        let ri = g.first + vi;
+        let bh = g.row_h(vi);
+        let first = ri * g.cols;
+        let in_row = g.cols.min(nv - first);
         let mut x = 0;
         for ci in 0..in_row {
             let bw = s.w / in_row + usize::from(ci < s.w % in_row);
-            let (vi, h) = vis[first + ci];
-            host_box(s, Rect { x, y, w: bw, h: bh }, h, vi);
+            let (i, h) = vis[first + ci];
+            host_box(s, Rect { x, y, w: bw, h: bh }, h, i);
+            if let Some(ht) = hits.as_deref_mut() {
+                ht.add(x, y, bw, bh, Act::Host(h.idx));
+            }
             x += bw;
         }
         y += bh;
     }
-    if footer {
+    if g.footer {
         let fy = s.h - 1;
+        let up = g.above();
+        let down = g.below(nv);
+        // only while there is something to scroll to; kept in view (the
+        // other hints, or a status message, give way to them)
+        let ab = if up > 0 { sf!(24, "▲ {up} more") } else { sf!(24, "") };
+        let bb = if down > 0 { sf!(24, "▼ {down} more") } else { sf!(24, "") };
+        let more = [Hint::act(&ab, Act::Nav(Nav::PageUp)), Hint::act(&bb, Act::Nav(Nav::PageDown))];
         if !status.is_empty() {
-            s.text(0, fy, status, warn_st(), s.w);
+            let segs = [Hint::new(status).styled(warn_st()), more[0], more[1]];
+            super::input::hint_line(s, fy, s.w, &segs, 1, hits);
         } else {
-            let more = if shown < nv { sf!(24, " · +{} not shown", nv - shown) } else { sf!(24, "") };
-            let txt = sf!(160, "q quits · f host view · 1-{} open a host · {nv} hosts{more}", f.hosts.len().clamp(1, 9));
-            s.text(0, fy, &txt, Style::DIM, s.w);
+            let nb = sf!(24, "1-{} open a host", f.hosts.len().clamp(1, 9));
+            let hb = sf!(24, "{nv} hosts");
+            // past the fleet's MAX_HOSTS: counted, never shown
+            let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
+            let segs = [Hint::new("q quits"), Hint::act("f host view", Act::Key(b'f')), Hint::new(&nb), Hint::new(&hb), Hint::new(&mb), more[0], more[1]];
+            super::input::hint_line(s, fy, s.w, &segs, segs.len() - 2, hits);
         }
     }
     paint_theme(s);
@@ -581,10 +783,11 @@ pub(crate) fn draw(f: &Fleet, s: &mut Screen, status: &str) {
 fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
     let now = sys::mono_ns();
     match h.state {
-        HostState::Live if h.have => {
+        HostState::Live if h.have && h.live_seen => {
             let age = now.saturating_sub(h.last_frame_ns) / 1_000_000_000;
             if age > 2 * h.interval_s as u64 { (sf!(64, "{age}s ago"), true) } else { (sf!(64, "live"), false) }
         }
+        HostState::Live if h.have => (sf!(64, "reconnected · waiting…"), true),
         HostState::Live => (sf!(64, "loading…"), false),
         HostState::Connecting => (sf!(64, "connecting…"), false),
         HostState::Idle => (if h.have { sf!(64, "paused") } else { sf!(64, "") }, false),
@@ -865,6 +1068,12 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     if let Some(l) = d.get("load1") {
         parts.push(sf!(48, "load {l:.1}", l = zf(l)));
     }
+    // the busiest process (its name hidden at privacy 2)
+    if !h.top_name.is_empty()
+        && let Some(cpu) = h.top_cpu
+    {
+        parts.push(if super::privacy() >= 2 { sf!(48, "top {:.0}%", zf(cpu)) } else { sf!(48, "top {} {:.0}%", h.top_name, zf(cpu)) });
+    }
     let mut x = 0;
     for (i, p) in parts.iter().enumerate() {
         let sep = if i > 0 { 3 } else { 0 };
@@ -899,6 +1108,7 @@ mod tests {
         h.dir.vals[3] = 64000;
         h.info.set(if kind == b'g' { b"host=gpu-box\ncpu=Ryzen 5 5600X 6-Core\ngpu.g0=RTX 3090\nif.eno1=ether\ninterval=1\n" } else { b"host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n" });
         h.have = true;
+        h.live_seen = true;
         h.state = HostState::Live;
         h.last_frame_ns = sys::mono_ns();
         for _ in 0..300 {
@@ -924,7 +1134,7 @@ mod tests {
             s.resize(w, h);
             s.clear();
             s.clipped = 0;
-            draw(&f, &mut s, "");
+            draw(&mut f, &mut s, "", None);
             assert_eq!(s.clipped, 0, "fleet clipped at {w}x{h}");
         }
     }
@@ -953,7 +1163,200 @@ mod tests {
         for (w, ht) in [(120, 40), (50, 20), (23, 9)] {
             s.resize(w, ht);
             s.clear();
-            draw(&f, &mut s, "");
+            draw(&mut f, &mut s, "", None);
         }
+    }
+
+    #[test]
+    fn fleet_a_reconnected_host_is_not_live_before_its_first_live_frame() {
+        // regression: established() marked the host live with the old values
+        let hs = hosts(&[("gpu-box", "127.0.0.1:1")]);
+        let mut f = Fleet::new(&hs);
+        fake_host(&mut f, 0, b'g');
+        let h = &mut f.hosts[0];
+        assert_eq!(&*state_label(h).0, "live");
+        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
+        h.lost();
+        h.established(Stream::Unix(a));
+        let (t, warn) = state_label(h);
+        assert_ne!(&*t, "live");
+        assert!(warn);
+        // a live frame (t = 1, no values)
+        let mut fr = vec![11, 0, 0, 0, resp::LIVE];
+        fr.extend_from_slice(&1i64.to_le_bytes());
+        fr.extend_from_slice(&0u16.to_le_bytes());
+        std::io::Write::write_all(&mut b, &fr).unwrap();
+        assert!(matches!(h.conn.as_mut().unwrap().fill(1000), Ok(true)));
+        drain(h);
+        assert_eq!(&*state_label(h).0, "live");
+    }
+
+    #[test]
+    fn fleet_tries_every_address_of_a_host_not_only_the_first() {
+        // regression: fleet used the first lookup result only; a name
+        // resolving to ::1 first failed while the daemon listened on 127.0.0.1
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hs = hosts(&[("x", "localhost:1")]);
+        let mut f = Fleet::new(&hs);
+        f.open = true;
+        let h = &mut f.hosts[0];
+        // a closed port on ::1 (or no IPv6 at all), then the listener
+        h.addrs = vec![SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)), SocketAddr::from(([127, 0, 0, 1], port))];
+        h.addr_i = 0;
+        h.state = HostState::Connecting;
+        h.connect_next();
+        let until = sys::mono_ns() + 3_000_000_000;
+        let mut pfds = Vec::new();
+        while f.hosts[0].conn.is_none() && f.hosts[0].state != HostState::Down && sys::mono_ns() < until {
+            pfds.clear();
+            f.fds(&mut pfds);
+            if pfds.is_empty() {
+                break;
+            }
+            super::super::poll_fds(&mut pfds, 100);
+            f.handle(&pfds);
+        }
+        let h = &f.hosts[0];
+        assert!(h.conn.is_some());
+        assert_eq!(h.state, HostState::Live);
+        assert_eq!(h.addr_i, 1);
+    }
+
+    #[test]
+    fn fleet_lookups_run_off_the_ui_thread_and_resolve_numeric_hosts() {
+        let hs = hosts(&[("a", "127.0.0.1:1"), ("b", "127.0.0.1:2")]);
+        let mut f = Fleet::new(&hs);
+        f.open();
+        let until = sys::mono_ns() + 5_000_000_000;
+        let mut pfds = Vec::new();
+        while (f.hosts[0].state != HostState::Down || f.hosts[1].state != HostState::Down) && sys::mono_ns() < until {
+            pfds.clear();
+            f.fds(&mut pfds);
+            super::super::poll_fds(&mut pfds, 20);
+            f.handle(&pfds);
+            f.tick();
+        }
+        // port 1 and 2 on localhost refuse: both down, lookups done
+        assert_eq!(f.hosts[0].state, HostState::Down);
+        assert!(f.hosts[0].res.is_none());
+        // closing with a lookup in flight abandons it
+        f.hosts[1].reconnect_at_ns = 1;
+        f.tick();
+        f.close();
+        assert!(f.hosts[1].res.is_none());
+    }
+
+    fn screen_line(s: &Screen, y: usize) -> String {
+        s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()
+    }
+
+    #[test]
+    fn fleet_scroll_math_every_host_reachable_cards_never_squeezed() {
+        let sizes = [(40, 80), (80, 24), (120, 40), (200, 60), (50, 100), (60, 40), (100, 10), (30, 5)];
+        for n in [1usize, 16, 40, 100] {
+            for (w, h) in sizes {
+                let g0 = grid_for(w, h, n, 0);
+                assert!(g0.vis >= 1 && g0.vis <= g0.rows);
+                assert!(g0.rows * g0.cols >= n && (g0.rows - 1) * g0.cols < n);
+                // the rows shown share the space exactly
+                let sum: usize = (0..g0.vis).map(|r| g0.row_h(r)).sum();
+                assert_eq!(g0.avail, sum);
+                if g0.scrolls() {
+                    // scrolling instead of squeezing: every card gets CARD_MIN
+                    if g0.avail >= CARD_MIN {
+                        assert!(g0.row_h(g0.vis - 1) >= CARD_MIN);
+                    }
+                    assert!(g0.footer); // the "more" counts have a row
+                    assert_eq!(g0.above(), 0);
+                    assert!(g0.below(n) > 0);
+                    // scrolled to the end: the last host is shown, nothing below
+                    let ge = grid_for(w, h, n, 1 << 20);
+                    assert_eq!(ge.first, ge.rows - ge.vis);
+                    assert_eq!(ge.below(n), 0);
+                    assert!(ge.above() > 0);
+                    // above + shown + below = every host, at every offset
+                    for sc in 0..=ge.first {
+                        let g = grid_for(w, h, n, sc);
+                        let shown = n.min((g.first + g.vis) * g.cols) - g.first * g.cols;
+                        assert_eq!(n, g.above() + shown + g.below(n));
+                    }
+                } else {
+                    assert_eq!(g0.below(n), 0);
+                    if g0.avail >= CARD_MIN * g0.rows {
+                        assert!(g0.row_h(g0.vis - 1) >= CARD_MIN);
+                    }
+                }
+            }
+        }
+        // one host never scrolls; a hundred do where one column holds few
+        assert!(!grid_for(80, 24, 1, 0).scrolls());
+        assert!(!grid_for(200, 60, 16, 0).scrolls());
+        let g = grid_for(80, 24, 100, 0);
+        assert_eq!(g.cols, 1);
+        assert_eq!(g.vis, 4); // 23 rows / 5
+        assert_eq!(grid_for(80, 24, 100, 99).first, 96);
+        assert_eq!(grid_for(200, 60, 100, 0).cols, 2);
+    }
+
+    #[test]
+    fn fleet_scrolls_past_16_hosts_counts_only_when_there_is_more_cards_clickable() {
+        let list: Vec<CfgHost> = (0..100).map(|i| CfgHost { name: format!("h{i}"), addr: "/nonexistent".into() }).collect();
+        for n in [1usize, 16, 40, 100] {
+            let mut f = Fleet::new(&list[..n]);
+            assert_eq!(f.extra, 0);
+            for i in 0..n {
+                fake_host(&mut f, i, [b'g', b'n', b'x'][i % 3]);
+            }
+            let mut s = Screen::default();
+            for (w, h) in [(40, 80), (80, 24), (120, 40), (200, 60)] {
+                s.resize(w, h);
+                let mut sc = 0;
+                loop {
+                    f.scroll = sc;
+                    s.clear();
+                    s.clipped = 0;
+                    let mut hits = Hits::default();
+                    draw(&mut f, &mut s, "", Some(&mut hits));
+                    assert_eq!(s.clipped, 0);
+                    let g = f.grid;
+                    let foot = screen_line(&s, s.h - 1);
+                    // no misleading UI: a count only when it scrolls somewhere
+                    assert_eq!(g.above() > 0, foot.contains('▲'), "{foot}");
+                    assert_eq!(g.below(n) > 0, foot.contains('▼'), "{foot}");
+                    assert!(!foot.contains("not shown"));
+                    // the top-left card is the first host of the first row shown
+                    assert_eq!(hits.at(1, 1), Some(Act::Host(g.first * g.cols)));
+                    if g.below(n) > 0 {
+                        assert!(hits.has(Act::Nav(Nav::PageDown)));
+                    }
+                    if g.above() > 0 {
+                        assert!(hits.has(Act::Nav(Nav::PageUp)));
+                    }
+                    // a hint is clickable exactly when it is shown whole
+                    assert_eq!(foot.contains("f host view"), hits.has(Act::Key(b'f')));
+                    if (sc >= g.first && sc > 0) || !g.scrolls() {
+                        break;
+                    }
+                    sc += 1;
+                }
+                if n == 100 {
+                    assert!(f.grid.scrolls());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fleet_footer_counts_hosts_past_the_ones_it_can_show() {
+        // regression: hosts past the cap were dropped without a word
+        let list: Vec<CfgHost> = (0..MAX_HOSTS + 4).map(|_| CfgHost { name: "h".into(), addr: "/nonexistent".into() }).collect();
+        let mut f = Fleet::new(&list);
+        assert_eq!(f.extra, 4);
+        let mut s = Screen::default();
+        s.resize(200, 60);
+        s.clear();
+        draw(&mut f, &mut s, "", None);
+        assert!(screen_line(&s, s.h - 1).contains("+4 not shown"));
     }
 }
