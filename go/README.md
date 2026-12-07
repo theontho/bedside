@@ -59,7 +59,9 @@ The TUI follows Zig main, including the parts added after the first port:
 
 - The **process box** (btop style, and the classic page) asks the daemon
   with `p` requests only while it is on screen; the daemon scans processes
-  only while a client asked in the last 10 s, at most every 2 s. Sort keys,
+  only while a client asked in the last 10 s, at most every 2 s (every 4 s
+  on hosts with more than about 1,000 processes; the `P` header's
+  `interval=`). Sort keys,
   `PgUp`/`PgDn` and the wheel work as in vitals. Command lines go only to
   Unix-socket clients unless `[api] proc_args = "all"` (`"none"` sends none).
 - The **sensors box** (`n` requests) lists every hwmon, RAPL, NVML, APU and

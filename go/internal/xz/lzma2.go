@@ -288,10 +288,14 @@ func (d *lzmaDec) chunk(in, out []byte, dictStart, pos, end int) error {
 	}
 	r.normalize()
 	d.state, d.rep = state, rep
-	// Zig does not require the range coder to end at code 0 (liblzma
-	// does): a flip in its last bytes that decodes the same is accepted
 	if r.pos != len(in) {
 		return corrupt("LZMA chunk size mismatch")
+	}
+	// the range coder must end at code 0 (liblzma's rc_is_finished, and
+	// Zig's import since zig-fixes3): a flip in the chunk's last bytes that
+	// decodes to the same bytes is still corrupt
+	if r.code != 0 {
+		return corrupt("LZMA chunk does not end at code 0")
 	}
 	return nil
 }

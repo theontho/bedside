@@ -200,6 +200,8 @@ type Daemon struct {
 	// process panel: scanned every tick while a client asked within 10 s
 	procs      *collect.ProcScanner
 	procsUntil uint64
+	// CPU package power over the current scan window (energy split)
+	procsW procs.PowerMean
 
 	clientsMu sync.Mutex
 	clients   map[*client]bool
@@ -605,8 +607,6 @@ func (d *Daemon) handle(cl *client, ty byte, payload []byte) error {
 	return nil
 }
 
-const procsPeriod = 2e9
-
 // cpuWatts is the CPU package power for the Linux per-process energy
 // estimate (d.mu held).
 func (d *Daemon) cpuWatts() (float64, bool) {
@@ -647,11 +647,12 @@ func (d *Daemon) answerProcs(cl *client, payload []byte, b *codec.Buf) {
 	}
 	if now >= d.procsUntil || d.procs.LastNs == 0 {
 		d.procs.Reset()
+		d.procsW = procs.PowerMean{}
 		w, ok := d.cpuWatts()
 		d.procs.Scan(now, w, ok)
-	} else if now-min(now, d.procs.LastNs) >= procsPeriod {
-		// a second request before the next tick: fresh rates
-		w, ok := d.cpuWatts()
+	} else if d.procs.Due(now, 0) {
+		// a request before the next tick: fresh rates
+		w, ok := d.procsW.Take(d.cpuWatts())
 		d.procs.Scan(now, w, ok)
 	}
 	d.procsUntil = sys.MonoNs() + 10e9
@@ -725,15 +726,19 @@ func (d *Daemon) tick(t int64) {
 		}
 	}
 	if d.procs != nil {
-		// processes: every tick while asked, but at most every 2 s
-		now := sys.MonoNs()
-		if now < d.procsUntil && now-min(now, d.procs.LastNs) >= procsPeriod-100e6 {
-			w, ok := d.cpuWatts()
-			d.procs.Scan(sys.MonoNs(), w, ok)
+		// processes: while asked, every 2 s, or 4 s on hosts with many
+		// processes (procs.NextPeriod)
+		if sys.MonoNs() < d.procsUntil {
+			d.procsW.Add(d.cpuWatts())
+			if now := sys.MonoNs(); d.procs.Due(now, 100e6) {
+				w, ok := d.procsW.Take(d.cpuWatts())
+				d.procs.Scan(now, w, ok)
+			}
 		}
 		// nobody is asking any more: drop the kept /proc fds and old readings
 		if sys.MonoNs() >= d.procsUntil && d.procs.LastNs != 0 {
 			d.procs.Reset()
+			d.procsW = procs.PowerMean{}
 		}
 	}
 	sealing := t >= d.db.OpenStart+int64(d.cfg.Tiers.Raw.ChunkSecs)

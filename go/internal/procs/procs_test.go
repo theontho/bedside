@@ -2,6 +2,7 @@ package procs
 
 import (
 	"encoding/binary"
+	"math"
 	"testing"
 
 	"vitals/internal/codec"
@@ -73,13 +74,13 @@ func TestTopN(t *testing.T) {
 
 func TestPRoundTrip(t *testing.T) {
 	var b codec.Buf
-	b.String("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\nfuture=ignored\n\n")
+	b.String("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n")
 	p := Proc{Pid: 77, CPU: Some(F32(12.34)), Mem: Some(1 << 30), Rd: Some(512), Watts: Some(1.5)}
 	p.SetName("my\tproc")
 	WriteRow(&b, &p, "alice", "my proc --flag\twith tab")
 	b.String("88\tbob\t1.0\t-\t-\t-\t-\t-\t-\tsh\t\textra\tcolumns\n")
 	h, rows := Parse(string(b.B), 4)
-	if len(rows) != 2 || h.Sort != KeyMem || !h.Keys[KeyDisk] || h.Keys[KeyNet] || !h.EnergyEst || h.Procs != 412 || h.Unreadable != 3 {
+	if len(rows) != 2 || h.Sort != KeyMem || !h.Keys[KeyDisk] || h.Keys[KeyNet] || !h.EnergyEst || h.Procs != 412 || h.Unreadable != 3 || h.Interval != 4 {
 		t.Fatal(h, rows)
 	}
 	r := rows[0]
@@ -94,5 +95,35 @@ func TestPRoundTrip(t *testing.T) {
 	}
 	if h, rows := Parse("sort=bogus\n\nnot-a-pid\tx\n", 4); len(rows) != 0 || h.Sort != KeyCPU {
 		t.Fatal()
+	}
+}
+
+func TestScanPeriod(t *testing.T) {
+	S, L := PeriodSmallNs, PeriodLargeNs
+	for _, c := range []struct {
+		cur  uint64
+		n    int
+		want uint64
+	}{{S, 0, S}, {S, 1100, S}, {S, 1101, L}, {L, 1101, L}, {L, 1000, L}, {L, 900, L}, {L, 899, S}, {S, 1000, S}} {
+		if got := NextPeriod(c.cur, c.n); got != c.want {
+			t.Errorf("NextPeriod(%d, %d) = %d, want %d", c.cur, c.n, got, c.want)
+		}
+	}
+	var m PowerMean
+	if w, ok := m.Take(7, true); !ok || w != 7 {
+		t.Fatal(w, ok)
+	}
+	if _, ok := m.Take(0, false); ok {
+		t.Fatal("fallback none")
+	}
+	m.Add(10, true)
+	m.Add(5, false)
+	m.Add(math.NaN(), true)
+	m.Add(20, true)
+	if w, ok := m.Take(99, true); !ok || w != 15 {
+		t.Fatal(w, ok)
+	}
+	if w, ok := m.Take(99, true); !ok || w != 99 { // cleared
+		t.Fatal(w, ok)
 	}
 }
