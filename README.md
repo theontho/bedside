@@ -68,3 +68,7 @@ The binary is `~/.local/bin/vitals-c`. Example:
 
 See `docs/COMPARISON.md` for how the C version compares with the Zig and
 Rust versions.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
