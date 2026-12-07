@@ -1086,9 +1086,9 @@ pub const App = struct {
     }
 
     /// What panels show while the loaded host has no data yet, or null.
-    pub fn loadingMsg(app: *const App, buf: []u8) ?[]const u8 {
+    pub fn loadingMsg(app: *App, buf: []u8) ?[]const u8 {
         if (app.have_data or app.local != null) return null;
-        const host = app.hosts.items[app.host_i].name;
+        const host = masked(&app.priv_host, 1, "host ", app.host_i + 1, app.hosts.items[app.host_i].name);
         if (app.connecting) return std.fmt.bufPrint(buf, "connecting to {s}…", .{host}) catch "connecting…";
         if (app.conn == null) return null; // failed: the status line explains
         if (sys.monoNs() -| app.connect_ns > 10 * std.time.ns_per_s)

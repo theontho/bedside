@@ -116,6 +116,7 @@ pub const Mac = struct {
     ndisks: usize = 0,
     rtbuf: []u8,
     last_scan: u64 = 0,
+    sys_from_smc: bool = false,
     last_slow: u64 = 0,
     last_procs: u64 = 0,
     // IOReport
@@ -559,8 +560,10 @@ pub const Mac = struct {
         m.shared.pkg_w = m.power_last[0];
         m.shared.gpu_w[0] = m.power_last[1];
         mark(5, &pt);
-        m.sampleBattery(s);
+        // SMC first: the battery's SystemLoad is the fallback when PSTR
+        // is missing or fails to read this sample
         m.sampleSmc(s);
+        m.sampleBattery(s);
         m.sampleGpuMem(s);
         mark(6, &pt);
         if (now_ns - m.last_slow >= 10 * std.time.ns_per_s or m.last_slow == 0) {
@@ -777,9 +780,13 @@ pub const Mac = struct {
     }
 
     fn sampleSmc(m: *Mac, s: *Sample) void {
+        m.sys_from_smc = false;
         const sm = &(m.smc orelse return);
         if (m.smc_sys) |inf| if (sm.readFloat(d.fourcc("PSTR"), inf)) |w| {
-            if (w > 0) s.setF(m.id.p_sys, 10, w);
+            if (w > 0) {
+                s.setF(m.id.p_sys, 10, w);
+                m.sys_from_smc = true;
+            }
         };
         if (m.smc_disp) |inf| if (sm.readFloat(m.smc_disp_key, inf)) |w| {
             if (w >= 0) s.setF(m.id.p_disp, 10, w);
@@ -804,7 +811,7 @@ pub const Mac = struct {
         if (d.IORegistryEntryCreateCFProperty(m.batt, m.k.telemetry, null, 0)) |t| {
             defer d.CFRelease(t);
             if (d.CFGetTypeID(t) == d.CFDictionaryGetTypeID()) {
-                if (m.smc_sys == null) if (d.dictI64(t, m.k.sys_load)) |mw| if (mw > 0) s.setF(m.id.p_sys, 10, @as(f64, @floatFromInt(mw)) / 1000);
+                if (!m.sys_from_smc) if (d.dictI64(t, m.k.sys_load)) |mw| if (mw > 0) s.setF(m.id.p_sys, 10, @as(f64, @floatFromInt(mw)) / 1000);
             }
         }
         const cur = m.prop(m.k.cur_cap);

@@ -223,8 +223,8 @@ remote hosts. Graphs colour each row by its height on the theme's gradient
 memory kinds use used (app), available (wired), a used/cached blend
 (compressed) and cached (cache). Without btop installed the default palette
 is used. Colours use 24-bit SGR when `COLORTERM` is `truecolor` or `24bit`,
-else the 256-colour palette. Terminals smaller than 40×24 fall back to
-classic.
+else the 256-colour palette. The btop view draws at any size down to
+16×2 (see the layouts above); only `--style classic` or `b` selects classic.
 
 ## Configuration
 
