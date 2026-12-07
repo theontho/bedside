@@ -24,16 +24,17 @@ struct VError: Error, CustomStringConvertible, Equatable {
     var description: String { name }
 
     static let corrupt = VError("Corrupt")
-    static let notFound = VError("FileNotFound")
+    static let notFound = VError("NotFound")
     static let badArgs = VError("BadArgs")
     static let tooLarge = VError("FileTooBig")
 
     /// The Zig error name for an errno value.
     static func errno(_ e: Int32) -> VError {
         switch e {
-        case ENOENT: return VError("FileNotFound")
-        case EACCES, EPERM: return VError("AccessDenied")
-        case EEXIST: return VError("PathAlreadyExists")
+        // file errors as Zig's sys.Error (src/sys.zig)
+        case ENOENT: return VError("NotFound")
+        case EACCES, EPERM: return VError("Access")
+        case EEXIST: return VError("Exists")
         case ENOTDIR: return VError("NotDir")
         case EISDIR: return VError("IsDir")
         case ENOSPC: return VError("NoSpaceLeft")

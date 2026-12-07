@@ -14,7 +14,9 @@ By default `vitals-odin` reads `~/.config/vitals-odin/config.toml` (or
 and CLI talk to the vitals-odin daemon rather than the Zig one. That config takes
 the same keys as vitals; point `[api] listen` and every `[hosts]` entry at
 port 7780 so the fleet view also reads vitals-odin daemons. `--config`,
-`--socket` or `--host` reach another implementation.
+`--socket` or `--host` reach another implementation. `daemon --listen
+ADDR,...` (not in Zig, and not listed in `--help`, which matches Zig's) replaces
+`[api] listen`; `--listen none` turns TCP off.
 
 - Zig: theontho/vitals at 4b59f09 for the storage and protocol work. The TUI
   follows f6546f1 (privacy levels). Dumps were compared against a build of

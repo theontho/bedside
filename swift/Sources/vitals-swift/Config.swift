@@ -69,7 +69,10 @@ func loadConfig(_ path: String?) throws -> Config {
     do {
         text = String(decoding: try readFile(p, max: 1 << 20), as: UTF8.self)
     } catch let e as VError {
-        if !(e == VError.notFound && path == nil) { throw e }
+        // Zig's sys.readFileAlloc fails with NotFound, Access or Sys
+        if e == VError.notFound { if path != nil { throw e } }
+        else if e.name == "Access" { throw e }
+        else { throw VError("Sys") }
     }
     try applyConfig(&cfg, text)
     finishConfig(&cfg)

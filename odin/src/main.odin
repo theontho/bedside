@@ -16,7 +16,6 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
-                     [--listen ADDR,...]               TCP listeners (replaces [api] listen)
        vitals status                                     daemon and storage status
        vitals summary --since 7d [--json]                metric statistics, power and cost
        vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
@@ -84,7 +83,7 @@ main :: proc() {
 	}
 	cfg: Config
 	if e := config_load(&cfg, args_opt(&args, "--config")); e != .None {
-		eprintf("vitals: config: %v\n", e)
+		eprintf("vitals: config: %s\n", config_error_name(e))
 		os.exit(2)
 	}
 	ca := config_allocator(&cfg)
@@ -98,7 +97,7 @@ main :: proc() {
 	}
 	if l, ok := args_opt(&args, "--listen").?; ok {
 		list := make([dynamic]string, ca)
-		for x in strings.split(l, ",", ca) do if len(x) > 0 do append(&list, x)
+		for x in strings.split(l, ",", ca) do if len(x) > 0 && x != "none" do append(&list, x)
 		cfg.listen = list[:]
 	}
 	cmd := len(argv) > 1 && len(argv[1]) > 0 && argv[1][0] != '-' ? argv[1] : "tui"

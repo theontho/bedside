@@ -327,7 +327,8 @@ int config_load(config_t *c, const char *path) {
     if (rc == -ENOENT && !path) {
         rc = 0;
     } else if (rc) {
-        eprint("vitals: config: %s: %s\n", p, strerror(-rc));
+        /* the name Zig prints (its sys.Error from readFileAlloc) */
+        eprint("vitals: config: %s\n", rc == -ENOENT ? "NotFound" : rc == -EACCES || rc == -EPERM ? "Access" : "Sys");
         free(p);
         buf_free(&text);
         return -1;

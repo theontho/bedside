@@ -474,6 +474,24 @@ test_result_frame :: proc(t: ^testing.T) {
 	testing.expect_value(t, cpu.b[1].avg, NONE)
 }
 
+// Regression (flags config-missing): Odin printed its enum ("Not_Found",
+// "Read"); Zig prints NotFound, Access or Sys.
+@(test)
+test_config_errors_use_zig_names :: proc(t: ^testing.T) {
+	{
+		cfg: Config
+		defer config_destroy(&cfg)
+		e := config_load(&cfg, "/nonexistent/vitals/config.toml")
+		testing.expect_value(t, config_error_name(e), "NotFound")
+	}
+	{
+		cfg: Config
+		defer config_destroy(&cfg)
+		e := config_load(&cfg, "/")
+		testing.expect_value(t, config_error_name(e), "Sys")
+	}
+}
+
 @(test)
 test_config_parse :: proc(t: ^testing.T) {
 	cfg: Config
