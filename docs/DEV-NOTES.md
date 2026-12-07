@@ -184,8 +184,8 @@ installed as services side by side on each host (Zig on 7777, Rust on
 | nas, 1 s | 0.09% | 0.10% | 30.8 MB | 30.9 MB |
 
 The Rust daemons had been running for a few minutes, the Zig ones for
-days; the Zig daemon on the mac also serves other clients, so its RSS is
-not a like-for-like figure. CPU is the same within noise.
+days, so the mac RSS difference is not like-for-like (long-running
+caches and heap growth). CPU is the same within noise.
 
 On nas both daemons hold about 23 MB of anonymous memory, against about
 4 MB on gpu-box. The cause is the same in both implementations and was not
