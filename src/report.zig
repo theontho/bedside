@@ -473,27 +473,12 @@ const JobRow = struct {
     last_end: f64 = 0,
 };
 
-pub fn jobs(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_arg: ?[]const u8, by: ?[]const u8, as_json: bool) !void {
-    var src = try Source.open(gpa, cfg, host);
-    defer src.deinit();
-    const since = try parseSince(since_arg, "7d");
-    var arena = std.heap.ArenaAllocator.init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const text = try src.jobsJson(a, since);
-    var out = sys.Out{};
-    defer out.flush();
-    if (as_json and by == null) {
-        out.write(text);
-        out.write("\n");
-        return;
-    }
-    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+/// Group the daemon's `J` reply into rows. The reply comes from the socket
+/// or the network: anything but an object is `Corrupt`.
+fn jobRows(a: Allocator, text: []const u8, key_field: ?[]const u8) !std.ArrayList(JobRow) {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return error.Corrupt;
+    if (v != .object) return error.Corrupt;
     var rows: std.ArrayList(JobRow) = .empty;
-    const key_field: ?[]const u8 = if (by) |b| (if (std.mem.eql(u8, b, "label") or std.mem.eql(u8, b, "as") or std.mem.eql(u8, b, "repo")) b else if (std.mem.eql(u8, b, "agent") or std.mem.eql(u8, b, "requester")) "as" else {
-        sys.eprint("vitals: --by takes label, as (requester) or repo\n", .{});
-        return error.BadArgs;
-    }) else null;
     for ([_][]const u8{ "live", "done" }) |part| {
         const arr = v.object.get(part) orelse continue;
         if (arr != .array) continue;
@@ -525,6 +510,29 @@ pub fn jobs(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_arg: ?
             r.last_end = @max(r.last_end, if (m.get("end") != null) jnum(m.get("end")) else @as(f64, @floatFromInt(sys.now())));
         }
     }
+    return rows;
+}
+
+pub fn jobs(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_arg: ?[]const u8, by: ?[]const u8, as_json: bool) !void {
+    var src = try Source.open(gpa, cfg, host);
+    defer src.deinit();
+    const since = try parseSince(since_arg, "7d");
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try src.jobsJson(a, since);
+    var out = sys.Out{};
+    defer out.flush();
+    if (as_json and by == null) {
+        out.write(text);
+        out.write("\n");
+        return;
+    }
+    const key_field: ?[]const u8 = if (by) |b| (if (std.mem.eql(u8, b, "label") or std.mem.eql(u8, b, "as") or std.mem.eql(u8, b, "repo")) b else if (std.mem.eql(u8, b, "agent") or std.mem.eql(u8, b, "requester")) "as" else {
+        sys.eprint("vitals: --by takes label, as (requester) or repo\n", .{});
+        return error.BadArgs;
+    }) else null;
+    const rows = try jobRows(a, text, key_field);
     std.mem.sort(JobRow, rows.items, {}, struct {
         fn lt(_: void, x: JobRow, y: JobRow) bool {
             return x.wh > y.wh;
@@ -729,4 +737,18 @@ test "file-mode queries refuse a huge --since like the daemon (BadRange)" {
     // an ordinary range still reads the (empty) files
     const f = try src.query(arena.allocator(), &.{"cpu"}, now - 3600, now, 60);
     try std.testing.expectEqual(@as(u32, 60), f.nb);
+}
+
+test "jobs reply that is not a JSON object is Corrupt, not a crash" {
+    // regression: an array or scalar J reply panicked on `.object`
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "[1,2]", "3", "\"x\"", "null", "{", "" }) |text| {
+        try std.testing.expectError(error.Corrupt, jobRows(a, text, null));
+    }
+    const rows = try jobRows(a, "{\"live\":[],\"done\":[{\"lease\":\"L1\",\"label\":\"b\",\"wall\":10,\"e_wh\":2},3,[]]}", null);
+    try std.testing.expectEqual(@as(usize, 1), rows.items.len);
+    try std.testing.expectEqualStrings("b", rows.items[0].key);
+    _ = try jobRows(a, "{\"live\":5,\"done\":{}}", "label");
 }
