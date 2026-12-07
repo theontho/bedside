@@ -655,3 +655,10 @@ proc isLocalAddr*(address: string): bool =
 
 proc posixRename*(a, b: string): bool = cRename(a.cstring, b.cstring) == 0
 proc posixUnlink*(p: string): bool = unlink(p.cstring) == 0
+
+proc addBytes*(s: var string, a: openArray[char]) =
+  ## Append raw bytes (string.add has no openArray[char] overload).
+  if a.len == 0: return
+  let old = s.len
+  s.setLen(old + a.len)
+  copyMem(addr s[old], unsafeAddr a[0], a.len)
