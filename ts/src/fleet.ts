@@ -298,7 +298,8 @@ export class Fleet {
             h.info.set(fr.payload);
             const iv = h.info.num("interval");
             if (iv !== null) h.intervalS = Math.max(1, sys.clampUsize(iv, 3600));
-            this.markDup(h);
+            this.markDups();
+            // a duplicate's connection is closed
             if (h.conn === null) return;
             break;
           }
@@ -349,32 +350,42 @@ export class Fleet {
     h.filled = true;
   }
 
-  private markDup(h: FHost): void {
-    const name = h.info.get("host");
-    if (name === null) return;
-    for (const o of this.hosts) {
-      if (o === h) break;
-      if (o.dup) continue;
-      const on = o.info.get("host");
-      if (on === null) continue;
-      if (on === name) {
+  /** Hide every host that reports the same name as an earlier, visible
+   * one. Run over all hosts after each info frame, so the earlier entry
+   * wins whichever host answers first. */
+  markDups(): void {
+    this.hosts.forEach((h, i) => {
+      if (h.dup) return;
+      const name = h.info.get("host");
+      if (name === null) return;
+      for (const o of this.hosts.slice(0, i)) {
+        if (o.dup) continue;
+        const on = o.info.get("host");
+        if (on === null || on !== name) continue;
+        // hidden for good: drop its connection, and a reconnect in
+        // progress (its info is kept from the last connection)
         h.dup = true;
         h.conn?.close();
         h.conn = null;
+        h.pending = false;
+        h.gen++;
+        h.reconnectAtNs = 0;
         h.state = "idle";
-        return;
+        break;
       }
-    }
+    });
   }
 }
 
-function onTop(h: FHost, payload: Uint8Array): void {
+export function onTop(h: FHost, payload: Uint8Array): void {
   const r = procs.parse(sys.zdec(payload), 1);
   if (r.rows.length === 0) {
     h.topName = "";
     return;
   }
-  h.topName = tui.ucut(r.rows[0]!.name, 32);
+  // 32 characters, then at most 32 bytes ending on a character boundary
+  // (a daemon other than ours may send any name)
+  h.topName = sys.utf8Prefix(tui.ucut(r.rows[0]!.name, 32), 32);
   h.topCpu = r.rows[0]!.cpu;
 }
 

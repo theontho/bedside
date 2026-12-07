@@ -448,6 +448,16 @@ export function utf8Prefix(s: string, max: number): string {
   return b.subarray(0, n).toString("utf8");
 }
 
+/** `s` kept to `max` UTF-8 bytes (Zig's sys.fmtCut into a `max`-byte
+ * buffer): text that does not fit is cut rather than dropped, to the longest
+ * prefix that ends on a UTF-8 boundary and leaves room for "…" (3 bytes),
+ * then "…". Under 3 bytes only the cut prefix is kept. */
+export function fmtCut(max: number, s: string): string {
+  if (s.length * 3 <= max || byteLen(s) <= max) return s;
+  if (max < 3) return utf8Prefix(utf8Prefix(s, max), max - 1);
+  return `${utf8Prefix(s, max - 3)}\u2026`;
+}
+
 // ---------------------------------------------------------------- output
 
 /** Buffered stdout writer for CLI output. */

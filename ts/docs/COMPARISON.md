@@ -275,10 +275,52 @@ Friction met while porting:
 - `ps -o time=` on Linux has one-second resolution; CPU was read from
   `/proc/<pid>/stat`.
 - Matching Zig's fixed buffers means keeping their limits on purpose:
-  statuses over 128 bytes are dropped (`tui.cap`), as in Zig (RC2 in
-  parity/REPORT.md), so the `flags` group stays identical.
+  the status line keeps 512 bytes and cuts a longer message to 509 bytes
+  on a character boundary plus "…" (`sys.fmtCut`), as Zig's `fmtCut` does
+  since zig-fixes2 (it dropped statuses over 128 bytes before: RC2 in
+  parity/REPORT.md, which this port copied until then).
 
 Effort: one session with one context reset, no sub-agents. About half
 went to the TUI (keys, mouse, hit areas, paged layout, fleet grid), a
 quarter to the collectors and daemon, the rest to the sweeps, the cost
 runs and the memory fix.
+
+## zig-fixes2 (bbb632a)
+
+Branch ts-fixes2 copies the rules of "Fixes on branch zig-fixes2" in
+parity/REPORT.md:
+
+- The status line keeps 512 bytes; a longer message is cut to its first
+  509 bytes on a character boundary plus "…" (`sys.fmtCut`), as are the
+  jobs view's "REQUESTER LEASE" line (256 bytes) and privacy-2 sensor
+  labels (32 bytes). Until now the port dropped statuses over 128 bytes on
+  purpose, as Zig did (RC2).
+- The fleet's top process name: 32 characters, then at most 32 bytes on a
+  character boundary (RC1 could not overrun here, but the text now matches).
+- Fleet duplicates: every host is re-checked in table order after each info
+  frame (`markDups`); a hidden host also drops a connect or lookup in
+  progress (RC3).
+- `App.draw` clears the process and sensor requests before every frame, so
+  classic, jobs, fleet, `o` and too-small screens send no `p`/`n` and the
+  sort keys do nothing in the classic view.
+- The process header without the pid column is laid out as the rows.
+- `src/xz.ts` verifies the container as Zig's `xzText` does (block header
+  CRC32, reserved bits and sizes; CRC32, CRC64 and SHA-256 block checks; the
+  index's count, sizes, padding and CRC32; the footer), reads only the first
+  stream, and follows Zig's LZMA2 decoder where a damaged archive could
+  decode differently (window since the last dictionary reset, normalization
+  after each bit, exact packed sizes, a first LZMA chunk without
+  properties). Errors after the stream header are `ReadFailed`. The CRC64
+  check no longer uses BigInt: a 20 MB day decodes in 1.8 s instead of 3.1 s.
+- CSV columns already grew by `push` (linear memory).
+
+The Zig regression tests are ported in `test/fixes2.test.ts`.
+
+| check | result |
+|---|---|
+| `bun test` (61 tests), Mac and lin-big-omarchy (compiled binary, `BUN_BE_BUN=1`) | pass |
+| `--dump` vs vitals-zig (bbb632a): 252 narrow process-box cases (20–40 columns, btop and classic, three hosts, privacy 0–2), 12 fleets with duplicate hosts, 12 long-status cases (socket paths and host names up to 600 columns) | Mac 276 of 276 identical; lin-big-omarchy 275, the other a clock cut at 20 columns (`##:##:4` against `:5`) |
+| the catch-up's 1218-case panel sweep vs vitals-zig (bbb632a), Mac | 1218 identical |
+| import vs vitals-zig: every prefix and bit flip of six archives (none, CRC32, CRC64, SHA-256, two multi-block), 4,070 files | identical on the Mac and lin-big-omarchy (3,889 `ReadFailed`) |
+| import vs vitals-zig: `cpp/tests/compare-import.py` | Mac 200 of 200, lin-big-omarchy 100 of 100 identical |
+| `parity/run.sh --quick vitals-zig vitals-ts` | Mac: identical / ok in every row, `flags` identical (`host-unknown` shows the cut status as Zig does); lin-big-omarchy: the same except `cli` 1/26, `summary-abs-json` ending a second later (timing) |

@@ -1400,6 +1400,31 @@ this is older than this round; the harness's fresh daemons match. Masked,
 117 of 170 host views and 12 of 18 duplicate-host fleet views are identical,
 the rest differ only there.
 
+## TypeScript copies zig-fixes2
+
+vitals-ts (branch ts-fixes2) copies rules 1–8 of "Fixes on branch
+zig-fixes2" (rule 8 held already: CSV columns grow by `push`). It no longer
+reproduces RC2: the status line keeps 512 bytes and cuts a longer message
+on a character boundary with "…" (`sys.fmtCut`), as do "REQUESTER LEASE"
+and "GROUP N". `src/xz.ts` now verifies the xz container as Zig's `xzText`
+does (block header CRC32, reserved bits and sizes; CRC32/CRC64/SHA-256
+block checks; index count, sizes, padding and CRC32; footer), reads only
+the first stream (it decoded concatenated streams before), names errors
+after the stream header `ReadFailed`, and follows Zig's LZMA2 decoder
+where damaged input could decode differently (window since the last
+dictionary reset, range-coder normalization after each bit, exact packed
+chunk sizes, a first LZMA chunk without properties). The Zig regression
+tests are ported (`ts/test/fixes2.test.ts`). The daemon memory fix of
+ebd280f is unchanged.
+
+| check (Mac unless named) | result |
+|---|---|
+| `bun test`, typecheck | 61 pass on the Mac and lin-big-omarchy (compiled binary, `BUN_BE_BUN=1`) |
+| `parity/run.sh --quick vitals-zig vitals-ts` | identical / ok in every row; `flags` identical (`host-unknown`). lin-big-omarchy: the same but `cli` 1/26 (`summary-abs-json` one second later: timing) |
+| `--dump` vs vitals-zig: 14 narrow sizes (20–40 columns) × btop/classic × 3 hosts × privacy 0–2, duplicate-host fleets, long socket paths and host names up to 1000 columns | Mac 276/276 identical; lin-big-omarchy 275, the other a clock cut at 20 columns |
+| the ts-catchup panel sweep (1218 cases) vs vitals-zig | 1218/1218 identical (the ts-catchup build differed in 46, all the header below 35 columns) |
+| import vs vitals-zig: every prefix and bit flip of six archives (4,070 files), `cpp/tests/compare-import.py` (200 Mac + 100 lin-big-omarchy cases) | identical |
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

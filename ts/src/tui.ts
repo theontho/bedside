@@ -53,6 +53,10 @@ export const sub = (a: number, b: number) => (a > b ? a - b : 0);
 const clampF = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 
 /** `s`, or "" when it would not fit a Zig buffer of `n` bytes (bufPrint fails). */
+/** Bytes kept of a status line message: a longer one keeps its first
+ * STATUS_MAX - 3 bytes (cut on a character boundary) and "…" (setStatus). */
+export const STATUS_MAX = 512;
+
 export function cap(n: number, s: string): string {
   if (s.length * 3 <= n) return s;
   return sys.byteLen(s) <= n ? s : "";
@@ -1361,7 +1365,8 @@ export class App {
   }
 
   setStatus(s: string): void {
-    this.status = cap(128, s);
+    // cut, not dropped: "cannot connect to …" must show for a long address
+    this.status = sys.fmtCut(STATUS_MAX, s);
   }
 
   // ------------------------------------------------------------ connection
@@ -2368,6 +2373,10 @@ export class App {
     this.vmax = 0;
     this.vpage = 0;
     this.procs_on_screen = false;
+    // the boxes drawn below ask again: none shown (classic, jobs, fleet,
+    // `o`, too small) means no process or sensor requests
+    this.pv.want_procs = false;
+    this.pv.want_sensors = false;
     const tiny = this.style === "btop" && !this.showJobs ? s.w < 16 || s.h < 2 : s.w < 20 || s.h < 5;
     if (tiny) {
       s.text(0, 0, "vitals: too small", DIM, s.w);

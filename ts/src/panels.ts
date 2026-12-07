@@ -331,17 +331,23 @@ export function procBox(app: App, r: btop.Rect): void {
     if (on[i]) fixed += x.w;
   });
   const nameW = tui.sub(W, fixed);
-  // header row
+  // header row, laid out as the rows are: without the pid column the name
+  // comes first
   {
     let x = 0;
     const hs = btop.titleSt();
+    const prog = tui.privacy === 0 && anyArgs && nameW >= 18 ? "Program  Command" : "Program";
+    if (!on[0]) {
+      inn.text(0, 0, prog, hs);
+      x = nameW;
+    }
     for (let i = 0; i < want.length; i++) {
       if (!on[i]) continue;
       const c = want[i]!;
       if (c.c === Col.pid) {
         inn.textR(x + c.w - 1, 0, "Pid", hs);
         x += c.w;
-        inn.text(x, 0, tui.privacy === 0 && anyArgs && nameW >= 18 ? "Program  Command" : "Program", hs);
+        inn.text(x, 0, prog, hs);
         x += nameW;
         continue;
       }
@@ -351,8 +357,6 @@ export function procBox(app: App, r: btop.Rect): void {
       else inn.textR(x + c.w, 0, label, sortMark ? btop.hiSt() : hs);
       x += c.w;
     }
-    // no pid column: the name header starts at 0
-    if (!on[0]) inn.text(0, 0, "Program", hs);
   }
   // rows
   for (let y = 1, ri = pv.scroll; y < H && ri < pv.nrows; y++, ri++) {
@@ -601,7 +605,7 @@ export function sensorsBox(app: App, r: btop.Rect): void {
       const gg = inn.sub(cx * cw, 0, cw - 1, inn.r.h);
       const ent = ents[pick[k]!]!;
       const val = unitText(ent);
-      const label = tui.privacy >= 2 ? `${sp.name} ${k + 1}` : ent.label;
+      const label = tui.privacy >= 2 ? sys.fmtCut(32, `${sp.name} ${k + 1}`) : ent.label;
       const room = tui.sub(gg.r.w, ulen(val) + 1);
       gg.text(0, cy, cutTo(label, room), btop.plain);
       gg.textR(gg.r.w, cy, val, valueStyle(ent));

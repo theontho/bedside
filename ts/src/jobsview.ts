@@ -218,7 +218,7 @@ export class View {
       if (y + 2 >= s.h) break;
       let x = s.text(0, y, name(r), BOLD, nameW);
       x = nameW + 1;
-      s.text(x, y, cap(256, `${r.as} ${r.lease}`), DIM, sub(w, x));
+      s.text(x, y, sys.fmtCut(256, `${r.as} ${r.lease}`), DIM, sub(w, x));
       const wall = dur(r.wall);
       const wl = sys.byteLen(wall);
       if (w > wl) s.text(w - wl, y, wall, DIM, wl);
