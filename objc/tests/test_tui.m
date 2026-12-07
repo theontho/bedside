@@ -649,7 +649,7 @@ TEST(tui_fleet_hides_duplicate_host_names) {
     const char inf[] = "host=MacBookPro\n";
     [f.hosts[0]->info setBytes:inf length:sizeof inf - 1];
     [f.hosts[1]->info setBytes:inf length:sizeof inf - 1];
-    [f markDup:f.hosts[1]];
+    [f markDups];
     CHECK(!f.hosts[0]->dup && f.hosts[1]->dup);
 }
 
@@ -1578,4 +1578,181 @@ TEST(fleet_footer_counts_hosts_past_the_ones_it_can_show) {
     char *lb = xmalloc(1600);
     CHECK(strstr(screen_row(s, s->h - 1, lb), "+4 not shown") != NULL);
     free(lb);
+}
+
+// ------------------------------------------------------------ zig-fixes2
+
+@interface VTFleet (FixesTest)
+- (void)drain:(VTFleetHost *)h;
+@end
+
+TEST(tui_cut_text_keeps_what_fits_and_ends_a_cut_with_an_ellipsis) {
+    // Zig sys "fmtCut keeps what fits and ends a cut text with an ellipsis"
+    char b[11];
+    CHECK(fmtcut(b, 10, "%s %d", "abc", 12) == 6 && !strcmp(b, "abc 12"));
+    fmtcut(b, 10, "%s", "0123456789"); // exactly full
+    CHECK(!strcmp(b, "0123456789"));
+    fmtcut(b, 10, "%s", "0123456789a");
+    CHECK(!strcmp(b, "0123456…"));
+    // never inside a character: "é" (2 bytes) would straddle byte 7
+    fmtcut(b, 10, "abcdef%s", "ééé");
+    CHECK(!strcmp(b, "abcdef…"));
+    fmtcut(b, 10, "%s", "€€€€");
+    CHECK(!strcmp(b, "€€…"));
+    char t[3];
+    fmtcut(t, 2, "abc");
+    CHECK(!strcmp(t, "a"));
+}
+
+TEST(tui_long_status_is_cut_with_an_ellipsis_not_dropped) {
+    // regression (Z6/RC2): a status of 128+ bytes was emptied, so "cannot
+    // connect to …" never showed for a long address
+    VTTuiApp *app = fake_app(false);
+    char addr[256], d[121];
+    memset(d, 'd', 120);
+    d[120] = 0;
+    snprintf(addr, sizeof addr, "/private/var/folders/xy/%s/T/vitals-parity/host-unknown/vitals.sock", d);
+    [app setStatus:"cannot connect to %s (%s); retrying in %ds (r now)", "nope", addr, 1];
+    CHECK(app->status_len > 40 && !memcmp(app->status_msg, "cannot connect to nope (/private", 32));
+    const char *tail = "retrying in 1s (r now)";
+    CHECK(!strcmp(app->status_msg + app->status_len - strlen(tail), tail));
+    char lng[901] = "";
+    for (int i = 0; i < 300; i++) strcat(lng, "€");
+    [app setStatus:"cannot connect to %s", lng];
+    CHECK(app->status_len <= VT_STATUS_MAX && app->status_len > VT_STATUS_MAX - 6);
+    CHECK(!strcmp(app->status_msg + app->status_len - 6, "€…"));
+}
+
+TEST(tui_leaving_btop_stops_process_and_sensor_requests) {
+    // regression: want_procs was reset only when the btop view drew, so after
+    // `b` (classic) or `j` (jobs) the TUI kept asking every interval
+    VTTuiApp *app = fake_app(false);
+    fake_panels(app);
+    [app->scr resizeWidth:200 height:55];
+    [app draw];
+    CHECK(app->pv->want_procs && app->pv->want_sensors);
+    app->style = STYLE_CLASSIC;
+    [app draw];
+    CHECK(!app->pv->want_procs && !app->pv->want_sensors);
+    // the sort keys do nothing in the classic view
+    int before = (int)app->pv->key;
+    keys(app, "m");
+    CHECK_EQ((int)app->pv->key, before);
+    app->style = STYLE_BTOP;
+    [app draw];
+    CHECK(app->pv->want_procs);
+    app->show_jobs = true;
+    [app draw];
+    CHECK(!app->pv->want_procs && !app->pv->want_sensors);
+    app->show_jobs = false;
+    // `o` hides the boxes
+    app->panels_flip = true;
+    [app draw];
+    CHECK(!app->pv->want_procs && !app->pv->want_sensors);
+    app->panels_flip = false;
+    [app draw];
+    CHECK(app->pv->want_procs);
+    // too small to draw anything
+    [app->scr resizeWidth:10 height:1];
+    [app draw];
+    CHECK(!app->pv->want_procs && !app->pv->want_sensors);
+}
+
+// One screen row as ASCII ('?' for anything else), for column checks.
+static const char *ascii_row(VTScreen *s, size_t y, char *buf) {
+    for (size_t x = 0; x < s->w; x++) {
+        uint32_t ch = s->back[y * s->w + x].ch;
+        buf[x] = ch < 128 ? (char)ch : '?';
+    }
+    buf[s->w] = 0;
+    return buf;
+}
+
+TEST(tui_process_header_below_35_columns_lines_up_with_rows) {
+    // regression: without the pid column the header drew its titles from
+    // x = 0 and then wrote "Program" over them
+    VTTuiApp *app = fake_app(false);
+    fake_panels(app);
+    const size_t ws[] = {22, 28, 30, 34, 36, 40, 60};
+    for (size_t k = 0; k < sizeof ws / sizeof ws[0]; k++) {
+        size_t w = ws[k];
+        [app->scr resizeWidth:w height:12];
+        [app->scr clear];
+        btop_proc_box(app, (VTRect){0, 0, w, 12});
+        char hb[128], rb[128];
+        const char *head = ascii_row(app->scr, 1, hb), *row = ascii_row(app->scr, 2, rb);
+        // fake_panels' first row: cpu 99.5, name sshd-session
+        const char *hc = strstr(head, "Cpu%"), *rc = strstr(row, "99.5");
+        CHECK(hc && rc && hc - head == rc - row);
+        const char *hp = strstr(head, "Program"), *rp = strstr(row, "sshd-session");
+        CHECK(hp && rp && hp - head == rp - row);
+    }
+}
+
+// Connect h to a socket pair and hand it one frame (Zig feedHost).
+static int feed_open(VTFleetHost *h) {
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    fleet_established(h, fds[0]);
+    return fds[1];
+}
+
+static void feed(VTFleet *f, VTFleetHost *h, int peer, char ty, const char *p) {
+    size_t n = strlen(p);
+    uint8_t hdr[5] = {(uint8_t)(n + 1), (uint8_t)((n + 1) >> 8), (uint8_t)((n + 1) >> 16), (uint8_t)((n + 1) >> 24), (uint8_t)ty};
+    CHECK(write(peer, hdr, 5) == 5);
+    CHECK(write(peer, p, n) == (ssize_t)n);
+    if (!h->conn) return;
+    CHECK([h->conn fill:1000] == 1);
+    [f drain:h];
+}
+
+TEST(tui_fleet_top_process_name_cut_to_32_bytes_on_a_character_boundary) {
+    // regression (Zig RC1): 32 characters could be more than 32 bytes
+    VTFleet *f = [[VTFleet alloc] initWithHosts:@[ host(@"local", @"/x") ]];
+    VTFleetHost *h = f.hosts[0];
+    int peer = feed_open(h);
+    struct {
+        const char *unit;
+        int n;
+        const char *want_unit;
+        int want_n;
+        const char *tail;
+    } cases[] = {
+        {"Ä", 20, "Ä", 16, ""},          // 2-byte: 32 bytes exactly
+        {"€", 20, "€", 10, ""},          // 3-byte: 30, not 33
+        {"\U0001f600", 9, "\U0001f600", 8, ""},    // 4-byte: 32
+        {"a", 40, "a", 32, ""},
+        {"x", 31, "x", 31, "Ä"},              // a character straddling byte 32
+        {"short Ä", 1, "short Ä", 1, ""},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        char name[256] = "", want[256] = "", p[512];
+        for (int k = 0; k < cases[i].n; k++) strcat(name, cases[i].unit);
+        strcat(name, cases[i].tail);
+        for (int k = 0; k < cases[i].want_n; k++) strcat(want, cases[i].want_unit);
+        snprintf(p, sizeof p, "sort=cpu\n\n1\troot\t50\t\t\t\t\t\t\t%s\t\n", name);
+        feed(f, h, peer, 'P', p);
+        CHECK(!strcmp(h->top_name, want));
+    }
+    close(peer);
+}
+
+TEST(tui_fleet_duplicates_do_not_depend_on_which_info_frame_arrives_first) {
+    // regression (Zig RC3): the later entry's info arriving first left both shown
+    const int orders[4][3] = {{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}};
+    const char *names[] = {"host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"};
+    for (int o = 0; o < 4; o++) {
+        VTFleet *f = [[VTFleet alloc] initWithHosts:@[ host(@"local", @"/x"), host(@"mac", @"/y"), host(@"other", @"/z") ]];
+        int peers[3];
+        for (int i = 0; i < 3; i++) peers[i] = feed_open(f.hosts[i]);
+        for (int k = 0; k < 3; k++) {
+            int i = orders[o][k];
+            feed(f, f.hosts[i], peers[i], 'I', names[i]);
+        }
+        CHECK(!f.hosts[0]->dup && f.hosts[1]->dup && !f.hosts[2]->dup);
+        CHECK(f.hosts[1]->conn == nil);
+        [f close];
+        for (int i = 0; i < 3; i++) close(peers[i]);
+    }
 }

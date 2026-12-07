@@ -841,6 +841,26 @@ identical for both, and another showed it for Odin only, so it is timing,
 not a change. Every other row is as before. Ports that still drop long
 status messages (Nim, C, C++) will now differ on `host-unknown`.
 
+## Objective-C copies zig-fixes2
+
+vitals-objc (branch objc-fixes2) copies rules 1–8 of "Fixes on branch
+zig-fixes2" (rule 8 held already: CSV columns double). `src/VTXz.m` now
+verifies the xz container as Zig's `xzText` does (it had copied std's
+skipped checks on purpose), with its own CRC64 and SHA-256. Rule 1 fixed a
+real overrun: 32 characters of a multibyte top-process name were copied into
+the 33-byte `top_name` (Zig's RC1). The fleet footer now shows the whole
+status line (it copied at most 255 bytes), and the privacy-2 sensor label no
+longer cuts the group name at 23 bytes. The Zig regression tests are ported
+(`tests/test_import.m`, `tests/test_tui.m`).
+
+| check (Mac unless named) | result |
+|---|---|
+| unit tests, ASan + UBSan | Mac 117, lin-big-omarchy 125: all pass; `make check` clean |
+| `parity/run.sh --quick vitals-zig vitals-objc` | identical / ok in every row; `flags` identical (`host-unknown`) |
+| `--dump` vs vitals-zig: 17 sizes incl. 22–40 columns with the process box × 10 modes; duplicate-host fleets; long socket paths up to 600 columns | 200/200 identical |
+| import vs vitals-zig: `cpp/tests/compare-import.py` (200 cases), every prefix and bit flip of six archives (4,070 files) | identical |
+| xz fuzz, ASan + UBSan (lin-big-omarchy, scratch harness over `xz_decode`) | 303,000 inputs, no reports |
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

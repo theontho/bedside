@@ -40,6 +40,8 @@ double nice_rate(double max);
 const char *uptime_str(char *buf, size_t cap, long long secs);
 const char *mbps(char *buf, size_t cap, double bps);
 // braille stacked area chart of srcs (bottom first) inside r
+// The process box alone at r (for the unit tests).
+void btop_proc_box(VTTuiApp *app, VTRect r);
 void btop_stacked_graph(VTScreen *s, VTRect r, const VTSrc *srcs, size_t ns, const VTInk *inks, double top);
 
 NS_ASSUME_NONNULL_END
