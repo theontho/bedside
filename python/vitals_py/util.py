@@ -7,11 +7,12 @@ half-up rounding on those digits) and `round_half_away` (Zig's `@round`).
 from __future__ import annotations
 
 import math
+import struct
 import os
 import socket
 import sys
 import time
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, Context
 
 IS_LINUX = sys.platform.startswith("linux")
 IS_MACOS = sys.platform == "darwin"
@@ -89,6 +90,10 @@ def utf8_prefix(s: bytes, mx: int) -> bytes:
 _ZCACHE: dict[tuple[float, int], str] = {}
 
 
+_F32 = struct.Struct("<f")
+_DCTX = Context(prec=1000)
+
+
 def zfmt(v: float, prec: int = -1) -> str:
     """Format like Zig's `{d}` (prec < 0) or `{d:.prec}`."""
     v = float(v)
@@ -111,13 +116,39 @@ def zfmt(v: float, prec: int = -1) -> str:
         return r
     # fast path: if the exact-binary rounding agrees with half-up on the
     # shortest digits, the C-level format is right; ties need Decimal
-    s = format(Decimal(repr(v)).quantize(Decimal(1).scaleb(-prec), rounding=ROUND_HALF_UP), "f")
+    s = format(Decimal(repr(v)).quantize(Decimal(1).scaleb(-prec), rounding=ROUND_HALF_UP, context=_DCTX), "f")
     if s.startswith("-") and v == 0 and math.copysign(1.0, v) > 0:
         s = s[1:]
     if len(_ZCACHE) > 4096:
         _ZCACHE.clear()
     _ZCACHE[key] = s
     return s
+
+
+def f32(v: float) -> float:
+    """Round to the nearest float32 (Zig @floatCast to f32); out of range -> inf."""
+    try:
+        return float(_F32.unpack(_F32.pack(v))[0])
+    except OverflowError:
+        return math.copysign(math.inf, v)
+
+
+def _shortest32(v: float) -> str:
+    for p in range(1, 10):
+        t = "%.*g" % (p, v)
+        if float(_F32.unpack(_F32.pack(float(t)))[0]) == v:
+            return t
+    return repr(v)
+
+
+def zfmt32(v: float, prec: int = -1) -> str:
+    """Zig `{d}` / `{d:.prec}` of an f32 value (its shortest f32 digits)."""
+    if v != v or v in (math.inf, -math.inf) or v == 0:
+        return zfmt(v, prec)
+    d = Decimal(_shortest32(v))
+    if prec < 0:
+        return format(d.normalize(), "f") if d != d.to_integral_value() else "%d" % int(d)
+    return format(d.quantize(Decimal(1).scaleb(-prec), rounding=ROUND_HALF_UP, context=_DCTX), "f")
 
 
 def zpad(s: str, width: int, align: str = "<") -> str:

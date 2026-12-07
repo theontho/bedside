@@ -266,7 +266,7 @@ def live_json(b: bytearray, j: Job, now: int) -> None:
         if i > 0:
             b += b","
         x = j.spark[(j.spark_head + i) % n]
-        b += b"null" if math.isnan(x) else util.zfmt(x, 2).encode()
+        b += b"null" if math.isnan(x) else util.zfmt32(x, 2).encode()
     b += b"]}"
 
 

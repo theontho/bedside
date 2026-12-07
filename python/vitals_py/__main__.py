@@ -167,9 +167,6 @@ def main(argv: list[str] | None = None) -> int:
             from . import status
             if status.fsck(cfg) > 0:
                 return 1
-        elif cmd in ("recode", "fuzz-chunks", "fuzz-wal"):
-            from . import devtools
-            return devtools.run(cmd, argv[2:])
         else:
             util.eprint(f"vitals: unknown command '{cmd}'\n\n{USAGE}")
             return 2
