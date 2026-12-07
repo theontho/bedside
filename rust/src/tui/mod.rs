@@ -1240,7 +1240,7 @@ impl<'c> State<'c> {
         let n = (f.nb as usize).min(ZMAX);
         z.n = n;
         z.start = f.start;
-        z.end = f.start + f.nb as i64 * f.step as i64;
+        z.end = f.start.saturating_add((f.nb as i64).saturating_mul(f.step as i64));
         z.tier.clear();
         z.tier.push_str(&f.tier);
         let to = |x: Option<f64>| x.map_or(f32::NAN, |v| v as f32);
@@ -1716,12 +1716,9 @@ impl P<'_> {
 }
 
 /// The first `n` bytes of `s`, cut back to a char boundary.
+/// The first `n` codepoints of `s` (labels cut to a column width).
 fn cut(s: &str, n: usize) -> &str {
-    let mut k = n.min(s.len());
-    while !s.is_char_boundary(k) {
-        k -= 1;
-    }
-    &s[..k]
+    sys::ucut(s, n)
 }
 
 fn right_width(w: usize) -> usize {
@@ -2109,12 +2106,15 @@ impl State<'_> {
         p.section("Disk");
         let rw = right_width(p.w);
         let busy = |n: &&String| n.starts_with("d.") && n.ends_with(".u");
-        let lw = d.names.iter().filter(busy).map(|n| (n.len() - 4).min(10)).fold(4, usize::max);
-        for (di, name) in d.names.iter().filter(busy).enumerate() {
-            let dn = masked(2, "disk", di + 1, &name[2..name.len() - 2]);
+        let lw = d.names.iter().filter(busy).map(|n| (ulen(n).saturating_sub(4)).min(10)).fold(4, usize::max);
+        // "d.u" (3 bytes) names no disk
+        for (di, name) in d.names.iter().filter(busy).filter(|n| n.len() >= 4).enumerate() {
+            // rates are looked up by the real device; privacy masks the label only
+            let real = &name[2..name.len() - 2];
+            let r = d.get(&sf!(64, "d.{real}.r")).unwrap_or(0.0);
+            let w = d.get(&sf!(64, "d.{real}.w")).unwrap_or(0.0);
+            let dn = masked(2, "disk", di + 1, real);
             let dn = dn.as_ref();
-            let r = d.get(&sf!(64, "d.{dn}.r")).unwrap_or(0.0);
-            let w = d.get(&sf!(64, "d.{dn}.w")).unwrap_or(0.0);
             let right = sf!(48, "▼{} ▲{}", human(r * 1024.0, ""), human(w * 1024.0, ""));
             p.bar_line(cut(dn, lw), d.get(name), &right, rw.max(ulen(&right)), None, lw);
         }
@@ -2390,6 +2390,10 @@ impl App<'_> {
         let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)"));
         let (w, h) = spec.split_once('x').ok_or_else(bad)?;
         let (w, h): (usize, usize) = (w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?);
+        // as in Zig: a frame larger than this is not a terminal
+        if w > 900 || h > 1000 {
+            return Err(bad());
+        }
         self.scr.resize(w, h);
         let st = &mut self.st;
         if st.show_fleet {
@@ -2453,6 +2457,9 @@ impl App<'_> {
         out.flush()
     }
 }
+
+/// Zoom levels `--zoom` accepts (0 = live .. 4 = 1 month).
+pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
 pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
     term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
@@ -2629,5 +2636,59 @@ mod tests {
         assert!(all.contains("▼ 100K/s"), "{all}");
         assert!(all.contains("≈"), "{all}"); // estimated wall cost
         assert!(all.contains("q quits · live · +/- zoom"), "{all}");
+    }
+
+    /// Regressions (hostile-daemon `extremes`): `boot=-1e300` overflowed the
+    /// uptime subtraction; `d.u`, `n.rx`, `n.tx` and `fs.size` sliced past
+    /// their ends; a result frame near i64::MAX overflowed the zoom end.
+    #[test]
+    fn hostile_names_and_info_draw_without_panicking() {
+        let cfg = Config::default();
+        for boot in ["-1e300", "1e300", "-9223372036854775808", "nan"] {
+            let mut st = btop::tests::fake_state(&cfg, false);
+            let mut names: Vec<String> = st.dir.names.clone();
+            names.extend(["n.rx", "n.tx", "d.u", "fs.size", "n.rxtot", "fs..size", "d..u"].map(String::from));
+            st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
+            for v in st.dir.vals.iter_mut() {
+                *v = 50;
+            }
+            st.tracks.sync(&st.dir.names);
+            st.info.set(format!("host=x\nos=linux\ncpu=C\nboot={boot}\ngpu.=x\nif.=ether\nif.n=ether\n").as_bytes());
+            let mut s = Screen::default();
+            for style in [ViewStyle::Btop, ViewStyle::Classic] {
+                st.style = style;
+                for (w, h) in [(160, 50), (80, 24), (40, 12)] {
+                    s.resize(w, h);
+                    s.clear();
+                    st.draw(&mut s);
+                }
+            }
+        }
+    }
+
+    /// Regression R4: at privacy 2 the classic disk panel looked up the
+    /// rates of the masked name (`d.disk1.r`) and showed 0 B.
+    #[test]
+    fn classic_disk_rates_use_the_real_device_at_privacy_2() {
+        let cfg = Config::default();
+        let mut st = State::new(&cfg);
+        st.style = ViewStyle::Classic;
+        st.have_data = true;
+        st.hosts.push(Host { name: "local".into(), addr: String::new() });
+        st.info.set(b"host=testbox\ncpu=Test CPU\ninterval=1\n");
+        let names = ["cpu", "mem.used", "mem.total", "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w"];
+        st.dir.set_all(names.iter().map(|&n| (n, 1)));
+        st.dir.vals.copy_from_slice(&[42, 4096, 16384, 30, 4096, 8192]);
+        st.interval_s = 1;
+        st.push_hist();
+        set_privacy(2);
+        let mut s = Screen::default();
+        s.resize(160, 50);
+        st.draw(&mut s);
+        set_privacy(0);
+        let all = (0..50).map(|y| s.back[y * 160..(y + 1) * 160].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("disk1"), "{all}");
+        assert!(!all.contains("nvme0n1"), "{all}");
+        assert!(all.contains("▼4.0M ▲8.0M"), "{all}");
     }
 }

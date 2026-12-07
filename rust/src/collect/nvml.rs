@@ -151,7 +151,8 @@ impl Nvml {
                 s = s.strip_prefix("NVIDIA ").unwrap_or(s);
                 s = s.strip_prefix("GeForce ").unwrap_or(s);
                 let mut s = s.to_string();
-                s.truncate(63);
+                let n = crate::sys::str_prefix(&s, 63).len();
+                s.truncate(n);
                 nv.devs.push(h);
                 nv.names.push(s);
                 nv.last_putil_ts.push(0);
