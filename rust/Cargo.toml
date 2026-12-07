@@ -1,0 +1,33 @@
+[package]
+name = "vitals-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Rust implementation of vitals: a small native system monitor (daemon, columnar store, TUI)"
+repository = "https://github.com/theontho/vitals-rs"
+publish = false
+
+[[bin]]
+name = "vitals-rs"
+path = "src/main.rs"
+
+[dependencies]
+# syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
+# ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
+libc = "0.2"
+# xz decoder for `import-host-telemetry` (.htz archives); pure Rust
+lzma-rs = { version = "0.3", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false
+# keep integer overflow checks on, like Zig's ReleaseSafe
+overflow-checks = true
+
+[profile.dev]
+opt-level = 1

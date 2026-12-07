@@ -1,0 +1,462 @@
+//! Daemon wire protocol (read-only). See docs/PROTOCOL.md.
+//!
+//! Frame: u32 LE length N, then N bytes: u8 type, payload. All integers LE.
+//! Strings (str16): u16 LE length + bytes.
+use crate::codec::{Corrupt, Put, Reader};
+use crate::store::QueryResult;
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+pub const MAX_FRAME: u32 = 16 << 20;
+pub const MAX_REQUEST: u32 = 1 << 20;
+pub const VERSION: u32 = 1;
+/// Default TCP port of vitals-rs (vitals-zig uses 7777; both can run side by side).
+pub const PORT_DEFAULT: u16 = 7778;
+pub const NONE: i32 = i32::MIN;
+
+pub mod req {
+    pub const INFO: u8 = b'i';
+    pub const SUBSCRIBE: u8 = b's';
+    pub const QUERY: u8 = b'q';
+    pub const JOBS: u8 = b'j';
+    pub const JOB_SERIES: u8 = b'k';
+}
+
+pub mod resp {
+    pub const INFO: u8 = b'I';
+    pub const DIRECTORY: u8 = b'D';
+    pub const LIVE: u8 = b'L';
+    pub const RESULT: u8 = b'R';
+    pub const JOBS: u8 = b'J';
+    pub const ERR: u8 = b'E';
+}
+
+/// Start a frame of `ty` in `b`; returns the offset to pass to `end`.
+pub fn begin(b: &mut Vec<u8>, ty: u8) -> usize {
+    let at = b.len();
+    b.u32le(0);
+    b.push(ty);
+    at
+}
+
+pub fn end(b: &mut [u8], at: usize) {
+    let n = (b.len() - at - 4) as u32;
+    b[at..at + 4].copy_from_slice(&n.to_le_bytes());
+}
+
+/// A complete frame with an empty payload.
+pub fn simple(b: &mut Vec<u8>, ty: u8) {
+    let at = begin(b, ty);
+    end(b, at);
+}
+
+pub fn str16(b: &mut Vec<u8>, s: &str) {
+    let n = s.len().min(65535);
+    b.u16le(n as u16);
+    b.extend_from_slice(&s.as_bytes()[..n]);
+}
+
+pub fn read_str16<'a>(r: &mut Reader<'a>) -> Result<&'a str, Corrupt> {
+    let n = r.u16le()? as usize;
+    std::str::from_utf8(r.take(n)?).map_err(|_| Corrupt)
+}
+
+pub fn clamp32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32
+}
+
+/// Encode a query result ('R').
+pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
+    let at = begin(b, resp::RESULT);
+    b.i64le(res.start);
+    b.u32le(res.step);
+    b.u32le(res.nb as u32);
+    str16(b, &res.tier);
+    b.u16le(res.series.len() as u16);
+    for s in &res.series {
+        str16(b, &s.name);
+        b.u32le(if s.scale == 0 { 1 } else { s.scale });
+        for a in &s.aggs {
+            match a.avg() {
+                None => {
+                    b.i32le(0);
+                    b.i32le(NONE);
+                    b.i32le(NONE);
+                    b.i32le(NONE);
+                }
+                Some(avg) => {
+                    b.i32le(a.n.min(i32::MAX as i64) as i32);
+                    b.i32le(clamp32(a.min));
+                    b.i32le(clamp32(avg.round() as i64));
+                    b.i32le(clamp32(a.max));
+                }
+            }
+        }
+    }
+    end(b, at);
+}
+
+/// Decoded 'R' frame. Values are scaled integers; NONE where n == 0.
+#[derive(Clone, Copy, Debug)]
+pub struct Bucket {
+    pub n: i32,
+    /// decoded for completeness; no current client displays bucket minimums
+    #[allow(dead_code)]
+    pub min: i32,
+    pub avg: i32,
+    pub max: i32,
+}
+
+#[derive(Debug)]
+pub struct RSeries {
+    pub name: String,
+    pub scale: u32,
+    pub b: Vec<Bucket>,
+}
+
+impl RSeries {
+    /// Real value of bucket i's average, if it has data.
+    pub fn avg(&self, i: usize) -> Option<f64> {
+        let bk = self.b.get(i)?;
+        if bk.n <= 0 { None } else { Some(bk.avg as f64 / self.scale.max(1) as f64) }
+    }
+}
+
+#[derive(Debug)]
+pub struct RFrame {
+    pub start: i64,
+    pub step: u32,
+    pub nb: u32,
+    pub tier: String,
+    pub series: Vec<RSeries>,
+}
+
+impl RFrame {
+    pub fn find(&self, name: &str) -> Option<&RSeries> {
+        self.series.iter().find(|s| s.name == name)
+    }
+    /// Lookup closure over bucket i (real values).
+    pub fn at(&self, i: usize) -> impl Fn(&str) -> Option<f64> + '_ {
+        move |name| self.find(name).and_then(|s| s.avg(i))
+    }
+
+    /// Convert an in-process query result (the file fallback of the CLI).
+    pub fn from_result(res: &QueryResult) -> RFrame {
+        let mut b = Vec::new();
+        encode_result(&mut b, res);
+        decode_result(&b[5..]).expect("own encoding")
+    }
+}
+
+/// Decode an 'R' payload (after the type byte).
+pub fn decode_result(payload: &[u8]) -> Result<RFrame, Corrupt> {
+    let mut r = Reader::new(payload);
+    let start = r.i64le()?;
+    let step = r.u32le()?;
+    let nb = r.u32le()?;
+    let tier = read_str16(&mut r)?.to_string();
+    let ns = r.u16le()?;
+    let mut series = Vec::with_capacity(ns as usize);
+    for _ in 0..ns {
+        let name = read_str16(&mut r)?.to_string();
+        let scale = r.u32le()?;
+        if nb as u64 * 16 > r.rest() as u64 {
+            return Err(Corrupt);
+        }
+        let mut b = Vec::with_capacity(nb as usize);
+        for _ in 0..nb {
+            b.push(Bucket { n: r.i32le()?, min: r.i32le()?, avg: r.i32le()?, max: r.i32le()? });
+        }
+        series.push(RSeries { name, scale, b });
+    }
+    Ok(RFrame { start, step, nb, tier, series })
+}
+
+pub fn encode_query(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[&str]) {
+    let at = begin(b, req::QUERY);
+    b.i64le(start);
+    b.i64le(stop);
+    b.u32le(step);
+    b.u16le(names.len() as u16);
+    for n in names {
+        str16(b, n);
+    }
+    end(b, at);
+}
+
+pub fn encode_jobs(b: &mut Vec<u8>, since: i64) {
+    let at = begin(b, req::JOBS);
+    b.i64le(since);
+    end(b, at);
+}
+
+// ---------------------------------------------------------------- streams
+
+/// A connected Unix or TCP stream.
+pub enum Stream {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Stream::Unix(s) => s.read(buf),
+            Stream::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Stream::Unix(s) => s.write(buf),
+            Stream::Tcp(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl AsRawFd for Stream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Stream::Unix(s) => s.as_raw_fd(),
+            Stream::Tcp(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+impl Stream {
+    pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
+        match self {
+            Stream::Unix(s) => s.set_nonblocking(nb),
+            Stream::Tcp(s) => s.set_nonblocking(nb),
+        }
+    }
+}
+
+/// Split "host:port" (IPv6 in brackets); the port defaults to `default_port`.
+pub fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
+    if let Some(rest) = addr.strip_prefix('[')
+        && let Some(close) = rest.find(']') {
+            let host = &rest[..close];
+            let port = rest[close + 1..].strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+            return (host.to_string(), port);
+        }
+    match addr.rfind(':') {
+        // a bare IPv6 address has several colons and no port
+        Some(i) if addr[..i].contains(':') => (addr.to_string(), default_port),
+        Some(i) => (addr[..i].to_string(), addr[i + 1..].parse().unwrap_or(default_port)),
+        None => (addr.to_string(), default_port),
+    }
+}
+
+/// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7778).
+pub fn connect(addr: &str) -> io::Result<Stream> {
+    let path = addr.strip_prefix("unix:").unwrap_or(addr);
+    if path.starts_with('/') || path.starts_with('.') {
+        return UnixStream::connect(path).map(Stream::Unix);
+    }
+    let (host, port) = split_host_port(addr, PORT_DEFAULT);
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
+    for sa in (host.as_str(), port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&sa, Duration::from_secs(3)) {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                return Ok(Stream::Tcp(s));
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Wait until `fd` is readable or `timeout_ms` passes (-1 = forever).
+/// Returns Ok(false) on timeout.
+pub fn wait_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
+    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    // SAFETY: one valid pollfd.
+    let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(r > 0)
+}
+
+#[derive(Debug)]
+pub enum ConnError {
+    Io(io::Error),
+    Timeout,
+    Closed,
+    Corrupt,
+    Server(String),
+}
+
+impl std::fmt::Display for ConnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConnError::Io(e) => write!(f, "{e}"),
+            ConnError::Timeout => f.write_str("Timeout"),
+            ConnError::Closed => f.write_str("Closed"),
+            ConnError::Corrupt => f.write_str("Corrupt"),
+            ConnError::Server(s) => write!(f, "server error: {s}"),
+        }
+    }
+}
+impl std::error::Error for ConnError {}
+impl From<io::Error> for ConnError {
+    fn from(e: io::Error) -> Self {
+        ConnError::Io(e)
+    }
+}
+impl From<Corrupt> for ConnError {
+    fn from(_: Corrupt) -> Self {
+        ConnError::Corrupt
+    }
+}
+impl From<ConnError> for io::Error {
+    fn from(e: ConnError) -> Self {
+        match e {
+            ConnError::Io(e) => e,
+            other => io::Error::other(other.to_string()),
+        }
+    }
+}
+
+/// Buffered client connection with frame parsing.
+pub struct Conn {
+    pub stream: Stream,
+    inbuf: Vec<u8>,
+    start: usize,
+}
+
+impl Conn {
+    pub fn new(stream: Stream) -> Conn {
+        Conn { stream, inbuf: Vec::with_capacity(64 * 1024), start: 0 }
+    }
+
+    pub fn open(addr: &str) -> io::Result<Conn> {
+        connect(addr).map(Conn::new)
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
+    pub fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.stream.write_all(data)
+    }
+
+    /// The next complete buffered frame (type, payload), if any.
+    pub fn poll_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, ConnError> {
+        let avail = &self.inbuf[self.start..];
+        if avail.len() < 4 {
+            return Ok(None);
+        }
+        let n = u32::from_le_bytes(avail[..4].try_into().unwrap());
+        if n == 0 || n > MAX_FRAME {
+            return Err(ConnError::Corrupt);
+        }
+        if avail.len() < 4 + n as usize {
+            return Ok(None);
+        }
+        let ty = avail[4];
+        let payload = avail[5..4 + n as usize].to_vec();
+        self.start += 4 + n as usize;
+        Ok(Some((ty, payload)))
+    }
+
+    /// Read more bytes (wait up to timeout_ms). Ok(false) at EOF.
+    pub fn fill(&mut self, timeout_ms: i32) -> Result<bool, ConnError> {
+        if self.start > 0 {
+            self.inbuf.drain(..self.start);
+            self.start = 0;
+        }
+        if !wait_readable(self.fd(), timeout_ms)? {
+            return Err(ConnError::Timeout);
+        }
+        let old = self.inbuf.len();
+        self.inbuf.resize(old + 65536, 0);
+        let r = self.stream.read(&mut self.inbuf[old..]);
+        match r {
+            Ok(0) => {
+                self.inbuf.truncate(old);
+                Ok(false)
+            }
+            Ok(k) => {
+                self.inbuf.truncate(old + k);
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => {
+                self.inbuf.truncate(old);
+                Ok(true)
+            }
+            Err(e) => {
+                self.inbuf.truncate(old);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Wait for a frame of type `want` (skipping live frames); returns its payload.
+    pub fn await_frame(&mut self, want: u8, timeout_ms: i32) -> Result<Vec<u8>, ConnError> {
+        loop {
+            while let Some((ty, p)) = self.poll_frame()? {
+                if ty == want {
+                    return Ok(p);
+                }
+                if ty == resp::ERR {
+                    return Err(ConnError::Server(String::from_utf8_lossy(&p).into()));
+                }
+            }
+            if !self.fill(timeout_ms)? {
+                return Err(ConnError::Closed);
+            }
+        }
+    }
+
+    /// Send a request and wait for its response payload.
+    pub fn request(&mut self, frame: &[u8], want: u8, timeout_ms: i32) -> Result<Vec<u8>, ConnError> {
+        self.send(frame)?;
+        self.await_frame(want, timeout_ms)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_frame_round_trip() {
+        let mut res = QueryResult::new(&["cpu", "mem.used"], 1000, 1060, 10, "raw");
+        res.series[0].scale = 10;
+        res.series[0].aggs[0].add_raw(55);
+        res.series[0].aggs[0].add_raw(65);
+        let mut b = Vec::new();
+        encode_result(&mut b, &res);
+        let n = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+        assert_eq!(n + 4, b.len());
+        assert_eq!(b[4], b'R');
+        let f = decode_result(&b[5..]).unwrap();
+        assert_eq!(f.nb, 6);
+        assert_eq!(f.tier, "raw");
+        let cpu = f.find("cpu").unwrap();
+        assert_eq!(cpu.scale, 10);
+        assert_eq!(cpu.b[0].n, 2);
+        assert_eq!(cpu.b[0].avg, 60);
+        assert_eq!(cpu.b[1].avg, NONE);
+    }
+
+    #[test]
+    fn host_port() {
+        assert_eq!(split_host_port("100.1.2.3:7777", 7778), ("100.1.2.3".into(), 7777));
+        assert_eq!(split_host_port("nas.example", 7778), ("nas.example".into(), 7778));
+        assert_eq!(split_host_port("[::1]:9", 7778), ("::1".into(), 9));
+        assert_eq!(split_host_port("::1", 7778), ("::1".into(), 7778));
+    }
+}

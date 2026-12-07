@@ -1,0 +1,780 @@
+//! Chunk files, rollup tiers, retention and range queries. See docs/FORMAT.md.
+use crate::codec::{self, Corrupt, MISSING, Put, Reader, Scratch};
+use crate::sys;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub const MAGIC: &[u8; 4] = b"VTLC";
+pub const VERSION: u16 = 1;
+pub const HEADER_LEN: usize = 28;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Raw = 0,
+    Rollup = 1,
+}
+
+/// Rollup columns per series.
+pub const COL_N: usize = 0;
+pub const COL_MIN: usize = 1;
+pub const COL_AVG: usize = 2;
+pub const COL_MAX: usize = 3;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Tier {
+    pub name: &'static str,
+    /// seconds per slot (raw tier: sampling interval)
+    pub interval: u32,
+    pub chunk_secs: u32,
+    /// seconds
+    pub retention: i64,
+}
+
+impl Tier {
+    pub fn slots(&self) -> u32 {
+        self.chunk_secs / self.interval
+    }
+    pub fn chunk_start(&self, ts: i64) -> i64 {
+        ts - ts.rem_euclid(self.chunk_secs as i64)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Tiers {
+    pub raw: Tier,
+    pub m1: Tier,
+    pub m15: Tier,
+}
+
+impl Default for Tiers {
+    fn default() -> Self {
+        Tiers {
+            raw: Tier { name: "raw", interval: 1, chunk_secs: 3600, retention: 30 * 86400 },
+            m1: Tier { name: "1m", interval: 60, chunk_secs: 86400, retention: 2 * 365 * 86400 },
+            m15: Tier { name: "15m", interval: 900, chunk_secs: 7 * 86400, retention: 10 * 365 * 86400 },
+        }
+    }
+}
+
+impl Tiers {
+    pub fn rollups(&self) -> [Tier; 2] {
+        [self.m1, self.m15]
+    }
+    pub fn all(&self) -> [Tier; 3] {
+        [self.raw, self.m1, self.m15]
+    }
+}
+
+// ---------------------------------------------------------------- writer
+
+pub struct ChunkWriter {
+    out: Vec<u8>,
+    body: Vec<u8>,
+    nseries: u32,
+    ncols: usize,
+}
+
+impl ChunkWriter {
+    pub fn new(kind: Kind, start: i64, interval: u32, slots: u32) -> Self {
+        let mut out = Vec::with_capacity(64 * 1024);
+        out.extend_from_slice(MAGIC);
+        out.u16le(VERSION);
+        out.push(kind as u8);
+        out.push(0);
+        out.i64le(start);
+        out.u32le(interval);
+        out.u32le(slots);
+        out.u32le(0); // nseries, patched in finish
+        ChunkWriter { out, body: Vec::new(), nseries: 0, ncols: if kind == Kind::Raw { 1 } else { 4 } }
+    }
+
+    pub fn add_series(&mut self, scratch: &mut Scratch, name: &str, scale: u32, cols: &[&[i64]]) -> io::Result<()> {
+        assert_eq!(cols.len(), self.ncols);
+        self.body.clear();
+        for col in cols {
+            codec::encode_column(scratch, &mut self.body, col)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Overflow"))?;
+        }
+        self.out.vstr(name.as_bytes());
+        self.out.varint(scale as u64);
+        self.out.push(self.ncols as u8);
+        self.out.varint(self.body.len() as u64);
+        self.out.extend_from_slice(&self.body);
+        self.nseries += 1;
+        Ok(())
+    }
+
+    /// Patch the series count, append the CRC; returns the encoded file.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.out[24..28].copy_from_slice(&self.nseries.to_le_bytes());
+        let crc = codec::crc32(&self.out);
+        self.out.u32le(crc);
+        self.out
+    }
+}
+
+// ---------------------------------------------------------------- reader
+
+pub struct Entry<'a> {
+    /// UTF-8 per FORMAT.md; invalid bytes are replaced (Zig keeps them raw)
+    pub name: std::borrow::Cow<'a, str>,
+    pub scale: u32,
+    pub ncols: usize,
+    pub body: &'a [u8],
+}
+
+pub struct ChunkReader<'a> {
+    pub kind: Kind,
+    pub start: i64,
+    pub interval: u32,
+    pub slots: u32,
+    pub nseries: u32,
+    pub seen: u32,
+    r: Reader<'a>,
+}
+
+impl<'a> ChunkReader<'a> {
+    pub fn open(data: &'a [u8]) -> Result<Self, Corrupt> {
+        if data.len() < HEADER_LEN + 4 || &data[0..4] != MAGIC {
+            return Err(Corrupt);
+        }
+        let (body, crc) = data.split_at(data.len() - 4);
+        if codec::crc32(body) != u32::from_le_bytes(crc.try_into().unwrap()) {
+            return Err(Corrupt);
+        }
+        let mut r = Reader::new(body);
+        r.take(4)?;
+        if r.u16le()? != VERSION {
+            return Err(Corrupt);
+        }
+        let kind = match r.byte()? {
+            0 => Kind::Raw,
+            1 => Kind::Rollup,
+            _ => return Err(Corrupt),
+        };
+        r.byte()?;
+        let start = r.i64le()?;
+        let interval = r.u32le()?;
+        let slots = r.u32le()?;
+        let nseries = r.u32le()?;
+        if interval == 0 || slots == 0 || slots > 1 << 20 {
+            return Err(Corrupt);
+        }
+        Ok(ChunkReader { kind, start, interval, slots, nseries, seen: 0, r })
+    }
+
+    pub fn next_entry(&mut self) -> Result<Option<Entry<'a>>, Corrupt> {
+        if self.seen >= self.nseries {
+            return Ok(None);
+        }
+        let name = String::from_utf8_lossy(self.r.vstr()?);
+        let scale = self.r.varint()?;
+        let ncols = self.r.byte()? as usize;
+        let blen = self.r.varint()?;
+        if blen > self.r.rest() as u64 {
+            return Err(Corrupt);
+        }
+        let body = self.r.take(blen as usize)?;
+        self.seen += 1;
+        if ncols != if self.kind == Kind::Raw { 1 } else { 4 } {
+            return Err(Corrupt);
+        }
+        Ok(Some(Entry { name, scale: scale.min(u32::MAX as u64) as u32, ncols, body }))
+    }
+}
+
+/// Decode all columns of an entry into `cols` (ncols * slots values, column-major).
+pub fn decode_entry(e: &Entry, cols: &mut [i64], slots: usize, u: &mut Vec<u64>) -> Result<(), Corrupt> {
+    let mut r = Reader::new(e.body);
+    for col in cols[..e.ncols * slots].chunks_mut(slots) {
+        codec::decode_column(&mut r, col, u)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- paths
+
+pub fn tier_dir(root: &Path, tier: &str) -> PathBuf {
+    root.join(tier)
+}
+
+pub fn chunk_name(start: i64) -> String {
+    format!("{start}.vch")
+}
+
+/// Parse "<start>.vch".
+pub fn parse_chunk_name(name: &str) -> Option<i64> {
+    name.strip_suffix(".vch")?.parse().ok()
+}
+
+/// Sorted chunk start times in a tier directory.
+pub fn list_chunks(dir: &Path) -> Vec<i64> {
+    let mut v: Vec<i64> = sys::list_dir(dir).iter().filter_map(|n| parse_chunk_name(n)).collect();
+    v.sort_unstable();
+    v
+}
+
+pub fn read_chunk(dir: &Path, start: i64) -> io::Result<Vec<u8>> {
+    sys::read_file(dir.join(chunk_name(start)), 256 << 20)
+}
+
+/// Move an unreadable chunk aside (name.bad) instead of overwriting it.
+pub fn preserve_corrupt(dir: &Path, start: i64) {
+    let _ = std::fs::rename(dir.join(chunk_name(start)), dir.join(format!("{start}.vch.bad")));
+}
+
+// ---------------------------------------------------------------- rollups
+
+/// One raw series as input to rollups (slots at the raw interval).
+pub struct RawSeries<'a> {
+    pub name: &'a str,
+    pub scale: u32,
+    pub vals: &'a [i64],
+}
+
+pub fn rescale(v: i64, from: u32, to: u32) -> i64 {
+    if from == to {
+        return v;
+    }
+    (v as f64 * to as f64 / from as f64).round() as i64
+}
+
+/// Column-major buffer of the 4 rollup columns of one chunk.
+struct Cols {
+    buf: Vec<i64>,
+    slots: usize,
+}
+
+impl Cols {
+    fn new(slots: usize) -> Self {
+        Cols { buf: vec![MISSING; 4 * slots], slots }
+    }
+    fn col(&mut self, c: usize) -> &mut [i64] {
+        &mut self.buf[c * self.slots..(c + 1) * self.slots]
+    }
+    fn refs(&self) -> [&[i64]; 4] {
+        let s = self.slots;
+        [&self.buf[..s], &self.buf[s..2 * s], &self.buf[2 * s..3 * s], &self.buf[3 * s..]]
+    }
+}
+
+/// Read the existing rollup chunk at `cstart`, if valid; a corrupt or
+/// mismatched one is moved aside.
+fn old_rollup(dir: &Path, tier: &Tier, cstart: i64) -> Option<Vec<u8>> {
+    let data = read_chunk(dir, cstart).ok()?;
+    match ChunkReader::open(&data) {
+        Ok(o) if o.slots == tier.slots() && o.interval == tier.interval && o.start == cstart && o.kind == Kind::Rollup => {
+            Some(data)
+        }
+        _ => {
+            preserve_corrupt(dir, cstart);
+            None
+        }
+    }
+}
+
+/// Merge buckets computed from a raw window into the rollup chunk for `tier`
+/// and rewrite that chunk atomically. Existing series keep their file order
+/// and scale; new series are appended in `raw` order.
+pub fn rollup_into(
+    scratch: &mut Scratch,
+    root: &Path,
+    tier: &Tier,
+    raw_start: i64,
+    raw_interval: u32,
+    raw: &[RawSeries],
+) -> io::Result<()> {
+    let dir = tier_dir(root, tier.name);
+    sys::mkdirp(&dir)?;
+    let cstart = tier.chunk_start(raw_start);
+    let slots = tier.slots() as usize;
+    let old_data = old_rollup(&dir, tier, cstart);
+    let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
+    let mut cols = Cols::new(slots);
+    let mut u = Vec::new();
+    let mut used = vec![false; raw.len()];
+    if let Some(d) = &old_data {
+        let mut o = ChunkReader::open(d).expect("validated above");
+        while let Ok(Some(e)) = o.next_entry() {
+            if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
+                continue;
+            }
+            if let Some(i) = (0..raw.len()).find(|&i| !used[i] && raw[i].name == e.name.as_ref()) {
+                used[i] = true;
+                bucketize(&mut cols, cstart, tier.interval, raw[i].vals, raw_start, raw_interval, e.scale, raw[i].scale);
+            }
+            w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
+        }
+    }
+    for (i, rs) in raw.iter().enumerate() {
+        if used[i] || rs.vals.iter().all(|&v| v == MISSING) {
+            continue;
+        }
+        cols.buf.fill(MISSING);
+        bucketize(&mut cols, cstart, tier.interval, rs.vals, raw_start, raw_interval, rs.scale, rs.scale);
+        w.add_series(scratch, rs.name, rs.scale, &cols.refs())?;
+    }
+    sys::write_atomic(&dir, &chunk_name(cstart), &w.finish())
+}
+
+/// Overwrite the buckets covered by the raw window with n/min/avg/max of the
+/// raw values (avg rounded half up: floor((2*sum + n) / 2n)).
+#[allow(clippy::too_many_arguments)]
+fn bucketize(cols: &mut Cols, cstart: i64, interval: u32, vals: &[i64], raw_start: i64, raw_interval: u32, to_scale: u32, from_scale: u32) {
+    let slots = cols.slots as i64;
+    let iv = interval as i64;
+    let riv = raw_interval as i64;
+    let mut i = 0usize;
+    while i < vals.len() {
+        let t = raw_start + i as i64 * riv;
+        let b = (t - cstart).div_euclid(iv);
+        let b_end_t = cstart + (b + 1) * iv;
+        let (mut n, mut lo, mut hi, mut sum) = (0i64, i64::MAX, i64::MIN, 0i128);
+        while i < vals.len() && raw_start + i as i64 * riv < b_end_t {
+            let v = vals[i];
+            i += 1;
+            if v == MISSING {
+                continue;
+            }
+            n += 1;
+            lo = lo.min(v);
+            hi = hi.max(v);
+            sum += v as i128;
+        }
+        if b < 0 || b >= slots || n == 0 {
+            // n == 0: keep whatever an earlier merge stored for this bucket
+            continue;
+        }
+        let b = b as usize;
+        let avg = (sum * 2 + n as i128).div_euclid(2 * n as i128) as i64;
+        cols.col(COL_N)[b] = n;
+        cols.col(COL_MIN)[b] = rescale(lo, from_scale, to_scale);
+        cols.col(COL_AVG)[b] = rescale(avg, from_scale, to_scale);
+        cols.col(COL_MAX)[b] = rescale(hi, from_scale, to_scale);
+    }
+}
+
+/// Pre-aggregated buckets for one series (e.g. imported rollups); buckets
+/// with n <= 0 are absent.
+pub struct BucketSeries<'a> {
+    pub name: &'a str,
+    pub scale: u32,
+    pub start: i64,
+    pub interval: u32,
+    pub n: &'a [i64],
+    pub min: &'a [i64],
+    pub avg: &'a [i64],
+    pub max: &'a [i64],
+}
+
+/// Merge pre-aggregated buckets into the `tier` chunk(s) they fall in:
+/// n summed, n-weighted avg, min of mins, max of maxes. Tier buckets that
+/// receive input are replaced, others kept. `in.interval` must divide the
+/// tier interval.
+pub fn merge_buckets(scratch: &mut Scratch, root: &Path, tier: &Tier, input: &[BucketSeries]) -> io::Result<()> {
+    let dir = tier_dir(root, tier.name);
+    sys::mkdirp(&dir)?;
+    let mut lo = i64::MAX;
+    let mut hi = i64::MIN;
+    for bs in input.iter().filter(|b| !b.n.is_empty()) {
+        lo = lo.min(tier.chunk_start(bs.start));
+        hi = hi.max(tier.chunk_start(bs.start + (bs.n.len() as i64 - 1) * bs.interval as i64));
+    }
+    if lo > hi {
+        return Ok(());
+    }
+    let slots = tier.slots() as usize;
+    let mut cols = Cols::new(slots);
+    let mut sums = vec![0f64; slots];
+    let mut hit = vec![false; slots];
+    let mut u = Vec::new();
+    let mut cstart = lo;
+    while cstart <= hi {
+        let old_data = old_rollup(&dir, tier, cstart);
+        let mut w = ChunkWriter::new(Kind::Rollup, cstart, tier.interval, slots as u32);
+        let mut used = vec![false; input.len()];
+        let mut any = false;
+        if let Some(d) = &old_data {
+            let mut o = ChunkReader::open(d).expect("validated above");
+            while let Ok(Some(e)) = o.next_entry() {
+                if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
+                    continue;
+                }
+                for (i, bs) in input.iter().enumerate() {
+                    if !used[i] && bs.name == e.name.as_ref() {
+                        used[i] = true;
+                        combine(&mut cols, &mut sums, &mut hit, cstart, tier.interval, bs, e.scale);
+                    }
+                }
+                w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
+                any = true;
+            }
+        }
+        for (i, bs) in input.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            cols.buf.fill(MISSING);
+            if !combine(&mut cols, &mut sums, &mut hit, cstart, tier.interval, bs, bs.scale) {
+                continue;
+            }
+            w.add_series(scratch, bs.name, bs.scale, &cols.refs())?;
+            any = true;
+        }
+        if any {
+            sys::write_atomic(&dir, &chunk_name(cstart), &w.finish())?;
+        }
+        cstart += tier.chunk_secs as i64;
+    }
+    Ok(())
+}
+
+/// Fold `bs` into the rollup columns of the chunk at `cstart`, replacing every
+/// bucket it has data for; returns whether any bucket received data.
+fn combine(cols: &mut Cols, sums: &mut [f64], hit: &mut [bool], cstart: i64, interval: u32, bs: &BucketSeries, to_scale: u32) -> bool {
+    let slots = cols.slots;
+    let cend = cstart + slots as i64 * interval as i64;
+    sums.fill(0.0);
+    hit.fill(false);
+    let mut touched = false;
+    for (i, &n) in bs.n.iter().enumerate() {
+        if n <= 0 {
+            continue;
+        }
+        let t = bs.start + i as i64 * bs.interval as i64;
+        if t < cstart || t >= cend {
+            continue;
+        }
+        let b = (t - cstart).div_euclid(interval as i64) as usize;
+        if !hit[b] {
+            hit[b] = true;
+            cols.col(COL_N)[b] = 0;
+            cols.col(COL_MIN)[b] = i64::MAX;
+            cols.col(COL_MAX)[b] = i64::MIN;
+        }
+        cols.col(COL_N)[b] = cols.col(COL_N)[b].saturating_add(n);
+        let mn = rescale(bs.min[i], bs.scale, to_scale);
+        let mx = rescale(bs.max[i], bs.scale, to_scale);
+        cols.col(COL_MIN)[b] = cols.col(COL_MIN)[b].min(mn);
+        cols.col(COL_MAX)[b] = cols.col(COL_MAX)[b].max(mx);
+        sums[b] += rescale(bs.avg[i], bs.scale, to_scale) as f64 * n as f64;
+        touched = true;
+    }
+    for b in 0..slots {
+        if hit[b] {
+            let n = cols.col(COL_N)[b];
+            cols.col(COL_AVG)[b] = (sums[b] / n as f64).round() as i64;
+        }
+    }
+    touched
+}
+
+// ---------------------------------------------------------------- retention
+
+/// Delete chunks whose whole span is older than now - retention. Returns count removed.
+pub fn apply_retention(root: &Path, tier: &Tier, now: i64) -> usize {
+    let dir = tier_dir(root, tier.name);
+    let mut removed = 0;
+    for s in list_chunks(&dir) {
+        if s + tier.chunk_secs as i64 <= now - tier.retention {
+            let _ = std::fs::remove_file(dir.join(chunk_name(s)));
+            removed += 1;
+        }
+    }
+    removed
+}
+
+// ---------------------------------------------------------------- queries
+
+#[derive(Clone, Copy, Debug)]
+pub struct Agg {
+    pub n: i64,
+    pub min: i64,
+    pub max: i64,
+    pub sum: f64,
+}
+
+impl Default for Agg {
+    fn default() -> Self {
+        Agg { n: 0, min: i64::MAX, max: i64::MIN, sum: 0.0 }
+    }
+}
+
+impl Agg {
+    pub fn add_raw(&mut self, v: i64) {
+        self.n += 1;
+        self.min = self.min.min(v);
+        self.max = self.max.max(v);
+        self.sum += v as f64;
+    }
+    pub fn add_rollup(&mut self, n: i64, lo: i64, mean: i64, hi: i64) {
+        self.n = self.n.saturating_add(n);
+        self.min = self.min.min(lo);
+        self.max = self.max.max(hi);
+        self.sum += mean as f64 * n as f64;
+    }
+    pub fn avg(&self) -> Option<f64> {
+        if self.n == 0 { None } else { Some(self.sum / self.n as f64) }
+    }
+}
+
+pub struct SeriesResult {
+    pub name: String,
+    /// 0 until the first data is seen (then the first source's scale)
+    pub scale: u32,
+    pub aggs: Vec<Agg>,
+}
+
+pub struct QueryResult {
+    pub start: i64,
+    pub step: u32,
+    pub nb: usize,
+    pub tier: String,
+    pub series: Vec<SeriesResult>,
+}
+
+impl QueryResult {
+    pub fn new(names: &[&str], start: i64, end: i64, step: u32, tier: &str) -> Self {
+        let step = step.max(1);
+        let span = (end - start).max(0);
+        let nb = ((span + step as i64 - 1) / step as i64) as usize;
+        let series = names
+            .iter()
+            .map(|n| SeriesResult { name: n.to_string(), scale: 0, aggs: vec![Agg::default(); nb] })
+            .collect();
+        QueryResult { start, step, nb, tier: tier.to_string(), series }
+    }
+
+    #[cfg(test)]
+    pub fn find(&self, name: &str) -> Option<&SeriesResult> {
+        self.series.iter().find(|s| s.name == name)
+    }
+
+    pub fn end(&self) -> i64 {
+        self.start + self.nb as i64 * self.step as i64
+    }
+
+    /// Add raw slots (e.g. the in-memory open chunk) into the buckets.
+    pub fn add_raw_slots(&mut self, si: usize, start: i64, interval: u32, vals: impl Iterator<Item = i64>, scale: u32) {
+        let (rstart, step, nb) = (self.start, self.step as i64, self.nb as i64);
+        let s = &mut self.series[si];
+        if s.scale == 0 {
+            s.scale = scale;
+        }
+        for (i, v) in vals.enumerate() {
+            if v == MISSING || v == i32::MIN as i64 {
+                continue;
+            }
+            let t = start + i as i64 * interval as i64;
+            if t < rstart {
+                continue;
+            }
+            let b = (t - rstart).div_euclid(step);
+            if b >= nb {
+                continue;
+            }
+            s.aggs[b as usize].add_raw(rescale(v, scale, s.scale));
+        }
+    }
+}
+
+/// The coarsest tier with slot interval <= step that still retains `start`;
+/// else the finest tier that does.
+pub fn pick_tier(tiers: &Tiers, start: i64, step: u32, now: i64) -> Tier {
+    let all = tiers.all();
+    if let Some(t) = all.iter().rev().find(|t| t.interval <= step && start >= now - t.retention) {
+        return *t;
+    }
+    all.iter().find(|t| start >= now - t.retention).copied().unwrap_or(tiers.m15)
+}
+
+/// Fill `res` from the chunk files of `tier` under root.
+pub fn query_files(root: &Path, tier: &Tier, res: &mut QueryResult) {
+    let dir = tier_dir(root, tier.name);
+    let end = res.end();
+    let mut cols = Vec::new();
+    let mut u = Vec::new();
+    for s in list_chunks(&dir) {
+        if s >= end || s + tier.chunk_secs as i64 <= res.start {
+            continue;
+        }
+        let Ok(data) = read_chunk(&dir, s) else { continue };
+        let Ok(mut cr) = ChunkReader::open(&data) else { continue };
+        let slots = cr.slots as usize;
+        while let Ok(Some(e)) = cr.next_entry() {
+            let Some(si) = res.series.iter().position(|r| r.name == e.name.as_ref()) else { continue };
+            cols.resize(slots * e.ncols, 0);
+            if decode_entry(&e, &mut cols, slots, &mut u).is_err() {
+                continue;
+            }
+            let sr = &mut res.series[si];
+            if sr.scale == 0 {
+                sr.scale = e.scale;
+            }
+            for i in 0..slots {
+                let t = cr.start + i as i64 * cr.interval as i64;
+                if t < res.start || t >= end {
+                    continue;
+                }
+                let b = ((t - res.start) / res.step as i64) as usize;
+                if cr.kind == Kind::Raw {
+                    let v = cols[i];
+                    if v != MISSING {
+                        sr.aggs[b].add_raw(rescale(v, e.scale, sr.scale));
+                    }
+                } else {
+                    let n = cols[COL_N * slots + i];
+                    if n == MISSING || n <= 0 {
+                        continue;
+                    }
+                    let r = |c: usize| rescale(cols[c * slots + i], e.scale, sr.scale);
+                    sr.aggs[b].add_rollup(n, r(COL_MIN), r(COL_AVG), r(COL_MAX));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- tests
+
+/// A fresh temp directory for tests (removed by the guard's Drop).
+#[cfg(test)]
+pub struct TmpDir(pub PathBuf);
+#[cfg(test)]
+impl TmpDir {
+    pub fn new(tag: &str) -> TmpDir {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let base = std::env::temp_dir();
+        let p = base.join(format!(
+            "vitals-rs-test-{tag}-{}-{}-{}",
+            std::process::id(),
+            sys::mono_ns(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        sys::mkdirp(&p).unwrap();
+        TmpDir(p)
+    }
+}
+#[cfg(test)]
+impl Drop for TmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_round_trip_and_crc() {
+        let mut s = Scratch::new();
+        let mut w = ChunkWriter::new(Kind::Raw, 3600, 1, 3600);
+        let a: Vec<i64> = (0..3600).map(|i| i % 100).collect();
+        let mut b = vec![MISSING; 3600];
+        b[5] = -7;
+        w.add_series(&mut s, "cpu", 10, &[&a]).unwrap();
+        w.add_series(&mut s, "n.eth0.rx", 1, &[&b]).unwrap();
+        let data = w.finish();
+        let mut cr = ChunkReader::open(&data).unwrap();
+        assert_eq!(cr.nseries, 2);
+        let mut out = vec![0i64; 3600];
+        let mut u = Vec::new();
+        let e1 = cr.next_entry().unwrap().unwrap();
+        assert_eq!(e1.name, "cpu");
+        assert_eq!(e1.scale, 10);
+        decode_entry(&e1, &mut out, 3600, &mut u).unwrap();
+        assert_eq!(a, out);
+        let e2 = cr.next_entry().unwrap().unwrap();
+        decode_entry(&e2, &mut out, 3600, &mut u).unwrap();
+        assert_eq!(b, out);
+        assert!(cr.next_entry().unwrap().is_none());
+        let mut copy = data.clone();
+        copy[40] ^= 0x10;
+        assert!(ChunkReader::open(&copy).is_err());
+    }
+
+    #[test]
+    fn rollups_merge_hours_and_queries_read_them() {
+        let root = TmpDir::new("rollup");
+        let root = &root.0;
+        let mut s = Scratch::new();
+        let tiers = Tiers::default();
+        let day: i64 = 1_796_515_200;
+        let mut vals: Vec<i64> = (0..3600).collect();
+        rollup_into(&mut s, root, &tiers.m1, day, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }]).unwrap();
+        rollup_into(&mut s, root, &tiers.m15, day, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }]).unwrap();
+        for (i, v) in vals.iter_mut().enumerate() {
+            *v = if i < 600 { MISSING } else { 50 };
+        }
+        rollup_into(
+            &mut s,
+            root,
+            &tiers.m1,
+            day + 3600,
+            1,
+            &[RawSeries { name: "x", scale: 1, vals: &vals }, RawSeries { name: "y", scale: 10, vals: &vals }],
+        )
+        .unwrap();
+        let mut res = QueryResult::new(&["x", "y", "z"], day, day + 7200, 60, "1m");
+        query_files(root, &tiers.m1, &mut res);
+        let x = res.find("x").unwrap();
+        assert_eq!(x.aggs[0].n, 60);
+        assert_eq!(x.aggs[0].min, 0);
+        assert_eq!(x.aggs[0].max, 59);
+        assert!((x.aggs[0].avg().unwrap() - 29.5).abs() <= 0.51);
+        assert_eq!(x.aggs[60].n, 0);
+        assert_eq!(x.aggs[70].min, 50);
+        let y = res.find("y").unwrap();
+        assert_eq!(y.scale, 10);
+        assert_eq!(y.aggs[0].n, 0);
+        assert_eq!(y.aggs[100].n, 60);
+        assert_eq!(res.find("z").unwrap().aggs[0].n, 0);
+
+        let mut r2 = QueryResult::new(&["x"], day, day + 3600, 3600, "15m");
+        query_files(root, &tiers.m15, &mut r2);
+        assert_eq!(r2.series[0].aggs[0].n, 3600);
+        assert_eq!(r2.series[0].aggs[0].max, 3599);
+        assert!((r2.series[0].aggs[0].avg().unwrap() - 1799.5).abs() <= 0.6);
+
+        let mut t2 = tiers.m1;
+        t2.retention = 86400;
+        assert_eq!(apply_retention(root, &t2, day + 86400 + 100), 0);
+        assert_eq!(apply_retention(root, &t2, day + 2 * 86400 + 100), 1);
+    }
+
+    #[test]
+    fn pick_tier_rules() {
+        let t = Tiers::default();
+        let now = 1_800_000_000;
+        assert_eq!(pick_tier(&t, now - 3600, 1, now).name, "raw");
+        assert_eq!(pick_tier(&t, now - 86400, 120, now).name, "1m");
+        assert_eq!(pick_tier(&t, now - 40 * 86400, 1, now).name, "1m");
+        assert_eq!(pick_tier(&t, now - 30 * 86400, 3600, now).name, "15m");
+    }
+
+    #[test]
+    fn merge_buckets_folds_1m_into_15m() {
+        let root = TmpDir::new("merge");
+        let mut scratch = Scratch::new();
+        let tiers = Tiers::default();
+        let start: i64 = 1_796_601_600;
+        let mut n = [60i64; 30];
+        let mn: Vec<i64> = (0..30).collect();
+        let av: Vec<i64> = (10..40).collect();
+        let mx: Vec<i64> = (100..130).collect();
+        n[5] = 0;
+        let bs = [BucketSeries { name: "cpu", scale: 10, start, interval: 60, n: &n, min: &mn, avg: &av, max: &mx }];
+        merge_buckets(&mut scratch, &root.0, &tiers.m15, &bs).unwrap();
+        let mut res = QueryResult::new(&["cpu"], start, start + 1800, 900, "15m");
+        query_files(&root.0, &tiers.m15, &mut res);
+        let s = res.find("cpu").unwrap();
+        assert_eq!(s.aggs[0].n, 14 * 60);
+        assert_eq!(s.aggs[0].min, 0);
+        assert_eq!(s.aggs[0].max, 114);
+        assert_eq!(s.aggs[1].n, 15 * 60);
+        assert_eq!(s.aggs[1].max, 129);
+        let want = (255 - 15) as f64 / 14.0;
+        assert!((s.aggs[0].sum / s.aggs[0].n as f64 - want).abs() <= 0.5);
+    }
+}
