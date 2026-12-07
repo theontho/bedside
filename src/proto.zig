@@ -136,6 +136,22 @@ pub fn encodeQuery(b: *codec.Buf, start: i64, stop: i64, step: u32, names: []con
     end(b, at);
 }
 
+/// Validate a client's query before any arithmetic on it. Every field comes
+/// from the socket or the TCP port, so extreme times must not overflow, and
+/// the answer must fit in one frame rather than allocate without bound.
+/// The CLI applies the same rule when it reads the data files itself.
+pub fn checkQuery(start: i64, stop: i64, step: u32, names: []const []const u8) !void {
+    if (!sys.saneTime(start) or !sys.saneTime(stop) or stop <= start) return error.BadRange;
+    const span: u64 = @intCast(stop - start);
+    if (span / @max(step, 1) > 200_000) return error.BadRange;
+    const nb = std.math.divCeil(u64, span, @max(step, 1)) catch unreachable;
+    // 'R' frame: type, start, step, nb, tier, count, then per series its
+    // name, scale and 16 bytes per bucket
+    var size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for (names) |nm| size += 2 + nm.len + 4 + nb * 16;
+    if (size > max_frame) return error.TooLarge;
+}
+
 // ---------------------------------------------------------------- connections
 
 /// Connect to "unix:/path", "/path" or "host:port" (default port 7777).

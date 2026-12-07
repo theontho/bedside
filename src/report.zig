@@ -116,6 +116,8 @@ pub const Source = struct {
             if (f.series.len != names.len) return error.Corrupt;
             return f;
         }
+        // the daemon's limits: a huge --since must not allocate gigabytes
+        try proto.checkQuery(start, end, step, names);
         const tier = store.pickTier(&s.cfg.tiers, start, step, sys.now());
         var res = try store.newResult(s.gpa, names, start, end, step, tier.name);
         defer res.deinit();
@@ -615,6 +617,8 @@ pub fn exportCsv(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_a
     step = @max(step, src.interval);
     if (@divFloor(span, step) > 200_000) step = pickStep(src.interval, span, 200_000);
     const start = start_raw - @mod(start_raw, step);
+    // before the columns are allocated (daemon or not)
+    try proto.checkQuery(start, end, step, &.{});
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(gpa);
     if (series_arg) |list| {
@@ -703,4 +707,26 @@ test "pickStep" {
     try std.testing.expectEqual(@as(u32, 13), pickStep(1, 7 * 86400, 50_000));
     try std.testing.expectEqual(@as(u32, 120), pickStep(1, 60 * 86400, 50_000));
     try std.testing.expectEqual(@as(u32, 4), pickStep(2, 3 * 86400, 100_000));
+}
+
+test "file-mode queries refuse a huge --since like the daemon (BadRange)" {
+    // regression: export --since 999999999999d without a daemon allocated
+    // ~22 GB (2.7e9 one-year buckets per column)
+    const gpa = std.testing.allocator;
+    var pbuf: [512]u8 = undefined;
+    const root = try store.tmpDir(&pbuf, "report");
+    defer store.rmTree(root);
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa), .data_dir = root };
+    defer cfg.deinit();
+    var src = Source{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa), .cfg = &cfg };
+    defer src.deinit();
+    const now = sys.now();
+    const start_raw = now - 999999999999 * 86400;
+    const step = pickStep(1, now - start_raw, 200_000);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    try std.testing.expectError(error.BadRange, src.query(arena.allocator(), &.{"cpu"}, start_raw - @mod(start_raw, step), now, step));
+    // an ordinary range still reads the (empty) files
+    const f = try src.query(arena.allocator(), &.{"cpu"}, now - 3600, now, 60);
+    try std.testing.expectEqual(@as(u32, 60), f.nb);
 }
