@@ -23,6 +23,17 @@ i32 range on the wire and in the WAL. A slot may be **missing** (not
 measured). Series names and units are listed in
 [PROTOCOL.md](PROTOCOL.md#series).
 
+What is stored and what is not: temperatures, fans (`fan.N`), battery
+power (`batt.w`) and the hottest motherboard sensor (`t.board`) are series.
+The full sensor list (every voltage, current and SMC/hwmon reading) and the
+process list are **live only**, served on request (`n`, `p`) and never
+written: processes are an unbounded set of short-lived string keys (a
+series per pid would grow the directory without limit and mostly store
+zeros), and per-rail readings are noisy, numerous (hundreds of SMC keys on a
+Mac) and mostly unchanging, so storing them would multiply the size of the
+raw tier for little history worth having. The slow-moving readings people
+look back on (fans, board and battery) are stored.
+
 Time is Unix seconds (UTC). Data are kept in three **tiers**, each split into
 fixed, epoch-aligned **chunks** (`chunk_start = t - t mod chunk_secs`):
 
