@@ -1758,6 +1758,51 @@ lin-omarchy (compiled binary) and the service restarted; the installed
 daemons answer `interval=2` (Mac, 927 processes; lin-omarchy, 459) and
 `interval=4` (lin-big-omarchy, 2,221).
 
+## Odin copies zig-fixes3 (branch odin-fixes3, 7 December 2026, Odin only)
+
+The rules of "Fixes on branch zig-fixes3", in vitals-odin:
+
+| rule | change |
+|---|---|
+| scan period | `procs_next_period` with `PROCS_PERIOD_SMALL`/`PROCS_PERIOD_LARGE` 2 s/4 s, `PROCS_LARGE_ABOVE` 1,100, `PROCS_SMALL_BELOW` 900, from `len(list) + unreadable` after every scan; `Proc_Scanner.period_ns` starts at 2 s and survives `procs_reset` (which now also clears `window_s`). |
+| due | `procs_due(now, slack)` / `procs_period_now` (2 s while `window_s == 0`); the tick scans with 100 ms slack, a request with none. |
+| energy | `Power_Mean`: the daemon adds `p.pkg`/`p.apu.cpu` every tick while asked, takes the mean at each scan (current sample when empty), clears it on reset and on a cold request. |
+| protocol | `interval=<2\|4>` after `window=`; `Procs_Header.interval` parsed; the TUI asks every `max(interval_s, 2, interval)` s (1 s while `window=0`). |
+| standalone TUI | scans every refresh at 2 s; at 4 s only when due, re-sorting the last scan when the key or scroll changed. |
+| LZMA end check | nothing to change: `xz_text` walks the container by hand but decodes the LZMA2 data with `core:compress/lzma`, which already rejects a chunk that does not end with `code == 0` (`Invalid_Chunk`). The installed vitals-odin already matched vitals-zig on all 1,592 archives of the bit-flip set below. The Zig test is ported. |
+
+Tests: the Zig tests ported in `src/fixes3_test.odin` (`procs_next_period`/
+`Power_Mean`, the 1,150-process fake `/proc` with `procs_init_at(root)`,
+the LZMA fixture and its 440 bit flips) and `interval=4` in the P round
+trip. `./build.sh test`: 84 passed on mac, 85 on lin-big-omarchy.
+
+Verification (release builds against the installed vitals-zig c08c61d):
+
+- `P` from a scratch vitals-odin daemon and the installed vitals-zig daemon
+  on lin-big-omarchy with 1,700 idle `sleep` children (about 4,240
+  processes with other agents' jobs): both `interval=4`, same header keys
+  and 11 columns; vitals-odin answered `window=0`, then 2.13, then 4.03.
+- LZMA bit-flip set (the 440 flips of the Zig fixture plus 1,152 flips of two
+  300-row archives at presets 0 and 6): identical to vitals-zig, all
+  `ReadFailed`, on mac and lin-big-omarchy.
+- `cpp/tests/compare-import.py`: 150 corpora on mac and 100 on
+  lin-big-omarchy, all identical.
+- `parity/run.sh --quick vitals-zig <new vitals-odin>`: every row
+  identical/ok on mac and lin-big-omarchy, except once `cli` 1/26 on
+  lin-big-omarchy: `summary-abs-json` ends at the wall-clock second, and
+  the two runs straddled one (`end` 1796670521 vs 1796670522). The `cli`
+  group re-run twice was identical; the old vitals-odin showed the same
+  1/26 once.
+
+Daemon CPU (% of one core, 120 s), old (installed, main) and new release
+daemons side by side on lin-big-omarchy (+1,700 idle children, procs
+2285-2297) with temp data dirs and an empty config, each with a btop
+vitals-odin TUI in a 200x60 tmux pane showing the process box sorted by
+cpu: old 0.950, new 0.608 (36% lower; the rest is mostly answering the
+TUI's live frames).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

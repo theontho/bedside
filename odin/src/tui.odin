@@ -442,10 +442,12 @@ Host_Cache :: struct {
 
 // Sampling this machine in the TUI while no local daemon runs.
 Tui_Local :: struct {
-	reg:    Registry,
-	col:    Collector,
-	sample: Sample,
-	procs:  Proc_Scanner,
+	reg:     Registry,
+	col:     Collector,
+	sample:  Sample,
+	procs:   Proc_Scanner,
+	// CPU package power since the last process scan (energy split)
+	procs_w: Power_Mean,
 }
 
 // ---------------------------------------------------------------- clicks
@@ -975,7 +977,8 @@ local_panels :: proc(app: ^App) {
 	if !app.pv.want_procs && !app.pv.want_sensors do return
 	cpu_w := dir_get(app.dir, "p.pkg")
 	if cpu_w == nil do cpu_w = dir_get(app.dir, "p.apu.cpu")
-	pv_local_refresh(&app.pv, &l.procs, &l.col, &l.sample, cpu_w)
+	if app.pv.want_procs do power_mean_add(&l.procs_w, cpu_w)
+	pv_local_refresh(&app.pv, &l.procs, &l.procs_w, &l.col, &l.sample, cpu_w)
 }
 
 // Which boxes the btop layout has for this host.

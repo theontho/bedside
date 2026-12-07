@@ -79,7 +79,7 @@ test_procs_top_n :: proc(t: ^testing.T) {
 test_procs_payload_round_trip :: proc(t: ^testing.T) {
 	b := buf_make()
 	defer buf_destroy(&b)
-	buf_string(&b, "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\nfuture=ignored\n\n")
+	buf_string(&b, "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n")
 	p := Proc_Info {
 		pid   = 77,
 		cpu   = 12.34,
@@ -99,6 +99,7 @@ test_procs_payload_round_trip :: proc(t: ^testing.T) {
 	testing.expect(t, hdr.energy_est)
 	testing.expect_value(t, hdr.procs, 412)
 	testing.expect_value(t, hdr.unreadable, 3)
+	testing.expect_value(t, hdr.interval, 4)
 	testing.expect_value(t, rows[0].pid, i32(77))
 	testing.expect_value(t, rows[0].user, "alice")
 	cpu, _ := rows[0].cpu.?
