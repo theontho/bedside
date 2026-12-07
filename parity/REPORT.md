@@ -841,6 +841,156 @@ identical for both, and another showed it for Odin only, so it is timing,
 not a change. Every other row is as before. Ports that still drop long
 status messages (Nim, C, C++) will now differ on `host-unknown`.
 
+## vitals-py caught up to main (branch python-catchup, 7 December 2026, Python only)
+
+vitals-py was brought up to main fdc513f, and then to bbb632a once
+zig-fixes2 was merged during the work. The new parts are:
+
+- zig-fixes: daemon idle timeout and eviction, 1 MiB requests, 8 MiB
+  back-pressure, the CLI and fs label rules, and the TUI fixes;
+- the process and sensor collectors, `p`/`n` requests, and the process and
+  sensors boxes;
+- mouse, touch and scrolling, including the scrolling fleet;
+- the zig-fixes2 list: the status cut with "…", fleet duplicates, no
+  requests outside btop, the header below 35 columns, and the xz checks.
+
+Details are in `python/docs/COMPARISON.md`. The harness ran as
+`parity/run.sh --quick vitals-zig vitals-py-new`. `vitals-py-new` is a
+wrapper that runs the `python-catchup` worktree, and the reference is the
+installed vitals-zig built from main bbb632a.
+
+mac:
+
+```
+check                          | vitals-zig       | vitals-py-new   
+-------------------------------+------------------+-----------------
+cli                            | identical        | identical       
+flags                          | identical        | identical       
+flags-notty                    | identical        | identical       
+flags-daemon-interval0         | identical        | identical       
+dump-fake-btop                 | identical        | identical       
+dump-fake-classic              | identical        | identical       
+dump-fake-jobs                 | identical        | identical       
+dump-fake-fleet                | identical        | identical       
+daemon-start                   | ok               | ok              
+daemon-info-keys               | identical        | identical       
+daemon-series                  | identical        | identical       
+daemon-live                    | ok               | ok              
+dump-real-daemon-vitals-zig    | identical        | identical       
+dump-real-daemon-vitals-py-new | identical        | identical       
+hostile-daemon                 | ok               | ok              
+hostile-client                 | ok               | ok              
+hostile-client-answers         | -                | identical       
+stall-recover                  | ok               | ok              
+nodaemon-dump                  | identical        | identical       
+nodaemon-pty                   | ok               | ok              
+keys: shift-right              | ok               | ok              
+keys: F1                       | ok               | ok              
+keys: F2                       | ok               | ok              
+```
+
+lin-big-omarchy (gpu-box):
+
+```
+check                          | vitals-zig       | vitals-py-new   
+-------------------------------+------------------+-----------------
+cli                            | identical        | identical       
+flags                          | identical        | identical       
+flags-notty                    | identical        | identical       
+flags-daemon-interval0         | identical        | identical       
+dump-fake-btop                 | identical        | identical       
+dump-fake-classic              | identical        | identical       
+dump-fake-jobs                 | identical        | identical       
+dump-fake-fleet                | identical        | identical       
+daemon-start                   | ok               | ok              
+daemon-info-keys               | identical        | identical       
+daemon-series                  | identical        | identical       
+daemon-live                    | ok               | ok              
+dump-real-daemon-vitals-zig    | identical        | identical       
+dump-real-daemon-vitals-py-new | identical        | identical       
+hostile-daemon                 | ok               | ok              
+hostile-client                 | ok               | ok              
+hostile-client-answers         | -                | identical       
+stall-recover                  | ok               | ok              
+nodaemon-dump                  | identical        | identical       
+nodaemon-pty                   | ok               | ok              
+keys: shift-right              | ok               | ok              
+keys: F1                       | ok               | ok              
+keys: F2                       | ok               | ok              
+```
+
+An earlier Mac run showed `hostile-client-answers differs 1/41`
+(`pipelined-1.5MiB`: "timed out"). The Python daemon needed 4.2 s to read a
+pipelined burst of 39,321 queries, close to the probe's 5 s socket timeout.
+main's vitals-py takes as long (4.0 s), so this was not a regression.
+`add_raw_slots` now visits only the live slots inside the query's buckets,
+and the burst takes 1.2 s (Zig: 0.1 s).
+
+A `--dump` sweep ran against fake daemons that also answer `p`/`n`
+(`gpu-box`, `mac`, `nas`, and an old daemon without them). It covered 1,520
+cases:
+
+- 20 sizes from 200x55 to 20x2;
+- 25 key sets: sort keys, `o`, arrows, PgDn, End, Home+shift-down, wheel
+  steps, clicks, `b`, `p`, `f`, `j`, F2, shift-right, ←, `s`;
+- `--scroll` 1/5/40, privacy 1 and 2, classic, and `--no-mouse` with
+  `mouse = false`;
+- a 30-host fleet with a duplicate host, scrolled 0/1/3/100 and with a
+  wheel step.
+
+Result: identical in 1,520 of 1,520 cases on the Mac and on gpu-box. Two
+problems turned up on the way:
+
+- **The fleet frame.** After `f` from a narrow host view, Python drew bare
+  fleet cards; Zig's fleet has its own frame function. 4 cases, now fixed.
+- **Duplicate hosts.** Before zig-fixes2, both implementations' handling of
+  duplicate hosts depended on arrival order (18 cases, neither side wrong).
+
+A pty check ran both TUIs on a real terminal: `q`, ^Z then `fg`, SIGTERM,
+^C, `--no-mouse` and `mouse = false`. Mouse reporting was on exactly when
+wanted and off at every exit, and the termios state was restored, for
+vitals-py and vitals-zig alike.
+
+Daemon CPU (share of one core) and RSS by phase, 40 s each. "panels" is a
+subscribed client plus `p` every 2 s and `n` every 5 s, as the TUI with
+both boxes sends:
+
+| host (processes) | impl | idle | subscribed | panels | RSS (panels) |
+|---|---|---|---|---|---|
+| gpu-box (2,167) | vitals-zig | 0.23% | 0.23% | 1.23% | 17.7M |
+| gpu-box (2,167) | vitals-py | 0.28% | 0.28% | 2.00% | 32.2M |
+| gpu-box (3,657) | vitals-zig | 0.25% | 0.23% | 2.29% | 29.5M |
+| gpu-box (3,657) | vitals-py | 0.33% | 0.35% | 3.24% | 34.6M |
+| gpu-box (3,657) | vitals-py from main | 0.33% | 0.23% | 0.30% (no `p`/`n`) | 32.7M |
+| mac (~900) | vitals-zig | 0.18% | 0.14% | 0.29% | 14.2M |
+| mac (~900) | vitals-py | 0.10% | 0.24% | 1.14% | 27.5M |
+
+The gpu-box process counts include 1,600 `sleep` processes started for the
+run. At gpu-box's usual 566 processes (an earlier run, before the last two
+optimisations), the panels phase was 0.70% for vitals-py and 0.52% for
+vitals-zig, and idle was 0.23% for both. Idle stays under 0.5% everywhere.
+With the boxes open, neither implementation stays under 0.5% on gpu-box. One `/proc` scan of about 2,200 processes takes the Python collector
+18.7 ms of CPU (median; 17.4 ms best), against about 3.4 µs per process of
+kernel time to generate `/proc/PID/stat` in any language. The Mac numbers
+were taken while other agents' jobs kept the load average near 7. The
+best-case Mac scan is 2.2 ms, of which 1.6 ms is the `proc_pid_rusage`
+calls through ctypes.
+
+Hot-path changes:
+
+- the energy split reuses each process's tick delta;
+- macOS command lines are copied with `string_at` (not the 256 KiB buffer);
+- the macOS scan unpacks 8 rusage fields instead of 41;
+- queries walk only the live slots in range.
+
+A garbage-collection check found the collector off made no difference
+(18.7 vs 19.4 ms).
+
+Zig bug found: the fleet's top-process name was cut to 32 code points and
+then copied into a 32-byte buffer. A daemon sending 40 × "é" crashed the
+fleet with "index out of bounds: index 64, len 32", reproduced against the
+fdc513f build. zig-fixes2 fixed the same bug independently (RC1).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

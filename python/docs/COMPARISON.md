@@ -1,13 +1,17 @@
 # vitals-py (Python) compared with vitals (Zig) and the other ports
 
-vitals-py is a full port of vitals at Zig main 8ac1005, including the
-hardening merge 8b786d5. It covers:
+vitals-py is a full port of vitals. It was first written against Zig main
+8ac1005 (with the hardening merge 8b786d5) and then caught up to Zig main
+bbb632a, including zig-fixes2 (see "Catch-up to main" below); the parity
+target is now main. It
+covers:
 
 - the daemon and collectors for macOS and Linux;
 - the store and WAL;
 - the CLI reports and `import-host-telemetry`;
 - the TUI: btop and classic styles, plus the fleet and jobs views, zoom,
-  the host cache and privacy levels.
+  the host cache and privacy levels;
+- the process and sensors boxes, mouse, touch and scrolling.
 
 It uses only the Python standard library. Like the other ports it was written
 by Claude in one session, by reading the Zig source, so treat the effort
@@ -19,6 +23,145 @@ Hosts:
 - **gpu-box:** a Ryzen 5600X with an RTX 3090, Arch, Python 3.14.8. It was
   heavily loaded by other agents' jobs during the measurements (load about 24).
 - **nas:** a Ryzen 5 PRO APU with ZFS, Python 3.14.8.
+
+## Catch-up to main (7 December 2026)
+
+Branch `python-catchup`, from main fdc513f, with main bbb632a (zig-fixes2)
+merged in during the work. Ported from the Zig changes since 8ac1005:
+
+- **zig-fixes.** Daemon idle timeout (30 s) and eviction of the longest-idle
+  unsubscribed client at 64; 1 MiB requests; 8 MiB back-pressure. The CLI
+  checks queries in file mode and for CSV export. A bad jobs reply is
+  `Corrupt`. The fs label rules (80 bytes, numbered duplicates, path and pool
+  limits). The TUI: whole CSI/SS3 parsing, the reconnect status, the
+  scroll-back bound at the longest retention, fleet "reconnected · waiting…",
+  every address tried and DNS off the UI thread. A bad `--dump` size exits 2,
+  and the command may follow options.
+- **Process and sensors panels.** `procs.py` and `sensors.py`; daemon `p`/`n`
+  requests and the `procs=`/`sensors=1` info keys; `[api] proc_args`; series
+  `fan.N`, `batt.w` and `t.board`. The TUI boxes appear in every btop layout,
+  with keys c/m/d/n/e, ↑↓ PgUp/PgDn and `o`, the privacy rules, and the fleet's
+  top process.
+- **Mouse, touch and scrolling.** SGR 1000/1002/1006 reporting is turned on
+  only on a tty and only when wanted (`--no-mouse`, `mouse = false`). It is
+  turned off on every exit, on signals (TERM, INT, HUP, QUIT) and on ^Z, and
+  turned back on at SIGCONT. Mouse reports are parsed in SGR and legacy form,
+  also across split reads, with a 50 ms hold for a lone ESC. Clicks act on
+  release. The fleet scrolls by card rows (up to 256 hosts). The narrow host
+  page scrolls. `--scroll N` and `--keys` work in dumps.
+
+- **zig-fixes2** (the list "Behaviour the ports should copy" in
+  `parity/REPORT.md`). A status line of up to 512 bytes, cut with "…"
+  (`util.fmt_cut`, also for the jobs requester line and privacy-2 sensor
+  labels). Fleet duplicates re-checked over all hosts after every info
+  frame. No `p`/`n` requests outside the btop boxes (`App.draw` clears the
+  wants). The process header without the pid column laid out as the rows.
+  `import-host-telemetry` naming xz faults as Zig does: the stream header
+  first (EndOfStream, NotXzStream, WrongChecksum), then ReadFailed for any
+  cut, bad check, index or footer, unknown check type, or filter chain
+  other than LZMA2 alone. liblzma verifies the checks, index and footer
+  itself; only the filter chain and check type need a look of our own.
+  The fleet top-process cut was already right, and CSV columns already
+  grew by appending.
+
+Nothing in the Zig diff was left out. Two parts of Zig had no Python
+equivalent:
+
+- **The crash handler** (SEGV, BUS, ILL, FPE, ABRT restore the terminal, then
+  re-raise). A Python signal handler runs between bytecodes, not in signal
+  context, so it cannot run during a fatal signal. Python's equivalent of a
+  panic is an uncaught exception, and `run()` leaves the terminal in a
+  `finally` block. A fault inside `ctypes` would still leave mouse reporting
+  on.
+- **The detached lookup thread with an atomic state.** A Python lookup
+  thread writes its answer and sets an `Event`. A lookup the fleet no longer
+  wants is dropped and freed by the garbage collector, so the three-state
+  handshake is not needed.
+
+### Checks
+
+Against the installed vitals-zig built from main bbb632a, on the Mac and on
+gpu-box (lin-big-omarchy):
+
+- unit tests: 53 tests under `python3 -X dev -W error` on both; `mypy --strict`
+  is clean for darwin and linux;
+- `parity/run.sh --quick vitals-zig <python-catchup>`: every row identical
+  or ok on both hosts (tables in `parity/REPORT.md`);
+- a `--dump` sweep against fake daemons that answer `p`/`n`, over 20 sizes,
+  25 key sets, `--scroll`, privacy, classic, `--no-mouse` and a 30-host
+  fleet: 1,520 of 1,520 identical on each host;
+- a pty check of the mouse modes (`q`, ^Z/fg, SIGTERM, ^C, `--no-mouse`,
+  `mouse = false`): reporting on only when wanted and off at every exit,
+  termios restored, the same as vitals-zig;
+- `import-host-telemetry` over 155 crafted xz archives: the same output as
+  Zig.
+
+### Cost of the panels
+
+Daemon CPU (share of one core), 40 s per phase. "panels" means one
+subscribed client plus `p` every 2 s and `n` every 5 s:
+
+| host (processes) | vitals-zig | vitals-py | vitals-py RSS |
+|---|---|---|---|
+| gpu-box (2,167), idle / panels | 0.23% / 1.23% | 0.28% / 2.00% | 32 MB |
+| gpu-box (3,657), idle / panels | 0.25% / 2.29% | 0.33% / 3.24% | 35 MB |
+| mac (~900), idle / panels | 0.18% / 0.29% | 0.10% / 1.14% | 28 MB |
+
+Idle (no client), Python stays under 0.5% of a core. With the boxes open,
+the cost is the process scan, which is mostly kernel time on Linux. A
+`/proc` scan of about 2,200 processes takes 18.7 ms of CPU, roughly 1.4–1.6×
+Zig. On macOS the `proc_pid_rusage` calls through ctypes are about 1.7 µs
+per process; Zig makes the same calls without the ctypes layer. The Mac
+figures were taken with a load average near 7 from other jobs. With the
+boxes open, neither implementation stays under 0.5% of a core at these
+process counts. At gpu-box's usual 566 processes (measured before the last
+two optimisations), the panels phase was 0.70% for Python and 0.52% for
+Zig; the scan alone is now 0.25–0.33%.
+
+### Friction met while porting
+
+- **`select.select` and `FD_SETSIZE`.** The Linux process scan keeps one
+  `stat` fd open per process (as Zig does), up to the fd budget of about
+  15,800. `select.select` raises `ValueError` for any fd number of 1024 or
+  more. Every wait in the client, the daemon helpers and the fleet now uses
+  `select.poll`.
+- **No tagged unions.** Zig's `Act` (key, host, nav, procs) and `Key` unions
+  became tuples that compare by value. They are less self-checking: mypy
+  sees `tuple[Any, ...]`.
+- **`ctypes` copies.** `create_string_buffer(256 KiB).raw[:n]` copies the
+  whole 256 KiB buffer before slicing. That happened for every process row's
+  command line on macOS. `ctypes.string_at(buf, n)` copies only `n` bytes.
+- **Hot loops.** The `/proc` scan is mostly kernel time (generating
+  `/proc/PID/stat` costs about 3.4 µs per process on gpu-box, in either
+  language). Python adds about 3 µs per process for the loop itself. The
+  parse is inlined, and `/proc/PID/io` is read only for processes that used
+  CPU since the last scan.
+- **Testing on a macOS pty.** Closing a tty waits until its output has been
+  read, so the pty check must keep reading while the TUI exits. And
+  `tcgetattr` fails once the session leader is gone, so a shell wrapper
+  records `stty -g` before and after.
+- **Fleet dumps with duplicate hosts depended on arrival order** in both
+  implementations until zig-fixes2. The first sweep used 30 hosts over 4
+  sockets and differed in 18 cases, with neither side wrong.
+- **A module-level flag outlived its view.** `btop.bare` (sides off below
+  40 columns) is a global in both implementations, but Zig's fleet draws
+  its cards with its own frame function. Python's fleet reused `btop.frame`,
+  so `f` from a narrow host view drew bare cards. Only `--dump --keys f` at
+  16–34 columns found it.
+- **The reference moved during the work.** zig-fixes2 was merged and
+  `vitals-zig` was reinstalled at 06:12, partway through a sweep. Sweeps
+  and harness runs were redone against the new build.
+- **Shared scratch space.** Another agent's dump sweep ran in the same
+  session scratch tree, and the fake daemons of one of mine died at about
+  the time it started. A sweep now stops when a fake daemon exits, starts
+  them in their own session, and counts a "no daemon" fallback as a
+  difference.
+- **A slow query path, already on main.** A pipelined 1.5 MiB burst
+  (39,321 queries) took the Python daemon 4.2 s to read, against the
+  harness's 5 s socket timeout. One harness run failed on it
+  (`hostile-client-answers`, "timed out"). `add_raw_slots` walked the whole
+  live ring for every query; it now visits only the slots in range, and the
+  burst takes 1.2 s (Zig: 0.1 s).
 
 ## Compatibility checks
 
@@ -53,10 +196,19 @@ of 8ac1005. vitals-py skips such rows and imports the rest. The existing lists
 in the Rust and C comparisons cover the delta-overflow panic in `parseTable`,
 not this one.
 
+**Fleet top-process name (found again during the catch-up; fixed in
+zig-fixes2 as RC1).** `onTop` cut the name to 32 code points, then copied
+that many bytes into a 32-byte buffer. A daemon sending 40 × "é" crashed
+the fleet ("index out of bounds: index 64, len 32", reproduced against the
+installed build of fdc513f with a fake daemon). vitals-py cut to 32 bytes on
+a character boundary from the start.
+
 No other new Zig bugs turned up. The Zig behaviours that look like bugs but
 are reproduced on purpose for byte-identical output are:
 
-- text that overflows a fixed `bufPrint` buffer is dropped or becomes `?`;
+- text that overflows a fixed `bufPrint` buffer is dropped or becomes `?`
+  (since zig-fixes2, the status line, the jobs requester line and privacy-2
+  sensor labels are cut with "…" instead);
 - `clamp` with NaN gives the upper bound;
 - labels are cut by code points but advanced by bytes.
 

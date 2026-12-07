@@ -6,11 +6,13 @@ Python standard library. It uses the same on-disk format and wire
 protocol as vitals (Zig), so either implementation reads the other's data
 and talks to the other's daemon.
 
-The parity target is Zig main at 8ac1005, including the hardening merge
-8b786d5. `--dump WxH` output is byte-identical to the Zig TUI for the same
-data in every view (btop, classic, fleet, jobs, privacy 1 and 2, zoom 1 to 4,
-with and without ANSI). `summary`, `export`, `jobs` and `fsck` match byte for
-byte too. Chunks written by one pass the other's `fsck`, and a data directory
+The parity target is Zig main (bbb632a, 7 December 2026), including the
+process and sensors boxes, mouse, touch and scrolling, the scrolling fleet
+and the zig-fixes and zig-fixes2 hardening. `--dump WxH` output is
+byte-identical to the Zig TUI for the same data in every view (btop,
+classic, fleet, jobs, privacy 1 and 2, zoom 1 to 4, with and without ANSI,
+with `--keys` and `--scroll`). `summary`, `export`, `jobs` and `fsck` match
+byte for byte too. Chunks written by one pass the other's `fsck`, and a data directory
 with its WAL can be handed from one daemon to the other and back. See
 [docs/COMPARISON.md](docs/COMPARISON.md).
 
@@ -72,7 +74,22 @@ vitals-py --fleet                # every host in [hosts]
 vitals-py status | summary --since 1d | jobs | export --since 2h --csv | fsck
 vitals-py import-host-telemetry DIR
 vitals-py --dump 120x40          # render one frame as text (add --style, --jobs, --zoom N, --fleet)
+vitals-py --dump 60x40 --keys m --scroll 20   # keys (and mouse reports) applied first; page scrolled
 ```
+
+In the btop view, the process and sensors boxes appear when the daemon
+offers them (`procs=` and `sensors=1` in its info). `c m d n e` sort the
+process list by CPU, memory, disk, network or energy (the keys the host
+offers), `↑ ↓ PgUp PgDn` scroll it, and `o` turns the boxes off where they are
+shown by default, or on where they are not (medium widths). A narrow window
+too short for every box becomes a page that scrolls (shift+arrows, Home, End).
+
+The mouse works on a terminal: the wheel or a swipe scrolls the process
+list, the page or the fleet, and a click on a footer hint, a sort tag or a
+fleet card does what its key does. `--no-mouse` or `mouse = false` in the
+config leaves the terminal's own selection and scrollback alone. Command
+lines in the process list come only over the Unix socket by default
+(`[api] proc_args = "local"`; `"all"` or `"none"`).
 
 `VITALS_STATS=1 vitals-py` prints the TUI's CPU time, RSS and bytes written
 when it exits.
@@ -113,7 +130,10 @@ The tests cover:
 
 - codec and chunk round trips, and CRC checks;
 - Zig-compatible float formatting;
-- TUI rendering;
+- TUI rendering, including the process and sensors boxes at every size;
+- key, mouse and touch parsing (split reads, bursts, legacy and SGR
+  reports), clicks, scrolling and the terminal modes on every exit path;
+- the fleet grid and its scrolling, address fallback and lookups;
 - fuzzing with CRC-valid mutations of:
   - chunks and WALs;
   - query results and TUI frames from a hostile daemon;
