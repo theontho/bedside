@@ -17,6 +17,7 @@
 #include "db.hpp"
 #include "jobs.hpp"
 #include "plug.hpp"
+#include "procs.hpp"
 #include "proto.hpp"
 
 namespace vitals {
@@ -264,6 +265,8 @@ private:
     void answer(Client& c);
     void retry_listeners();
     void tick(int64_t t);
+    std::optional<double> cpu_watts() const;
+    void answer_procs(Client& c, std::string_view payload);
 
     Config& cfg_;
     Registry reg_;
@@ -276,6 +279,9 @@ private:
     Sample sample_;
     Server server_;
     std::string info_;
+    // process panel: scanned every tick while a client asked within 10 s
+    procs::Scanner procs_;
+    uint64_t procs_until_ns_ = 0;
     std::vector<std::string> pending_listen_;
     uint64_t last_info_ns_ = 0, ticks_ = 0, sample_ns_total_ = 0, last_listen_try_ns_ = 0;
 };
@@ -286,6 +292,41 @@ void Daemon::build_info() {
     if (cfg_.price_per_kwh) info_ += std::format("price_per_kwh={}\ncurrency={}\n", zfmt(*cfg_.price_per_kwh), cfg_.currency);
     info_ += std::format("baseline_watts={}\npsu_efficiency={}\n", zfmt(cfg_.baseline_watts), zfmt(cfg_.psu_efficiency));
     if (jobs_) info_ += "jobs=1\n";
+    info_ += std::format("procs={}\n", procs_.keys_text());
+}
+
+constexpr uint64_t kProcsPeriod = 2'000'000'000ULL;
+
+// CPU package power for the Linux per-process energy estimate.
+std::optional<double> Daemon::cpu_watts() const {
+    for (std::string_view name : {"p.pkg", "p.apu.cpu"}) {
+        auto id = reg_.find(name);
+        if (!id) continue;
+        if (auto v = sval(reg_, sample_, *id)) return v;
+    }
+    return std::nullopt;
+}
+
+// A cold start (nobody asked in the last 10 s) scans once and answers
+// without rates (window=0); clients ask again a second later.
+void Daemon::answer_procs(Client& c, std::string_view payload) {
+    Reader r(payload);
+    const uint8_t kraw = r.u8().value_or(0);
+    const uint16_t n = r.u16().value_or(20);
+    auto key = static_cast<procs::Key>(kraw);
+    if (kraw >= procs::kKeyNames.size() || !procs_.keys()[kraw]) key = procs::Key::Cpu;
+    const uint64_t now = mono_ns();
+    if (key == procs::Key::Net) procs_.want_net(now);
+    if (now >= procs_until_ns_ || procs_.last_ns() == 0) {
+        procs_.reset();
+        procs_.scan(now, cpu_watts());
+    } else if (now - std::min(now, procs_.last_ns()) >= kProcsPeriod) {
+        procs_.scan(now, cpu_watts());  // a second request before the next tick
+    }
+    procs_until_ns_ = mono_ns() + 10'000'000'000ULL;
+    const bool args = cfg_.proc_args == "all" ? true : cfg_.proc_args == "none" ? false : !c.tcp;
+    FrameBuilder f(c.out, 'P');
+    procs_.write(c.out, procs::Opts{key, std::max<size_t>(n, 1), args});
 }
 
 void Daemon::write_directory(std::string& b) {
@@ -359,6 +400,15 @@ std::optional<std::string> Daemon::handle(Client& c, char ty, std::string_view p
         encode_result(c.out, *res);
         return std::nullopt;
     }
+    case 'p':
+        answer_procs(c, payload);
+        return std::nullopt;
+    case 'n': {
+        FrameBuilder f(c.out, 'N');
+        c.out += std::format("t={}\n\n", sample_.t);
+        col_->sensor_list(c.out, sample_);
+        return std::nullopt;
+    }
     default:
         return "UnknownRequest";
     }
@@ -403,6 +453,11 @@ void Daemon::tick(int64_t t) {
     if (auto rc = col_->sample(sample_); !rc) eprint("vitals: tick failed: {}\n", rc.error().msg);
     if (plug_) plug_->sample(sample_);
     if (jobs_) jobs_->tick(t, *col_);
+    // processes: every tick while asked, but at most every 2 s
+    if (mono_ns() < procs_until_ns_ && mono_ns() - std::min(mono_ns(), procs_.last_ns()) >= kProcsPeriod - 100'000'000ULL)
+        procs_.scan(mono_ns(), cpu_watts());
+    // nobody is asking any more: drop the kept /proc fds and old readings
+    if (mono_ns() >= procs_until_ns_ && procs_.last_ns() != 0) procs_.reset();
     if (auto rc = db_.append(t, sample_.vals); !rc) eprint("vitals: tick failed: {}\n", rc.error().msg);
     sample_ns_total_ += mono_ns() - t0;
     ticks_++;

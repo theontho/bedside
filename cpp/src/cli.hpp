@@ -1,6 +1,7 @@
 // Command-line helpers shared by main.cpp, the TUI and the unit tests.
 #pragma once
 
+#include <cstdint>
 #include <expected>
 #include <optional>
 #include <span>

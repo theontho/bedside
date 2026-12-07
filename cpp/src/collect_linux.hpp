@@ -31,6 +31,8 @@ public:
     void scan(Registry& reg);
     void sample(Sample& s);
     void info(std::string& out) const;
+    // APU power rows of the sensors panel.
+    void sensor_list(std::string& out, const Registry& reg, const Sample& s) const;
 
 private:
     struct Gpu {
@@ -52,6 +54,7 @@ public:
 
     Result<> sample(Sample& s) override;
     void info(std::string& out) override;
+    void sensor_list(std::string& out, const Sample& s) override;
     void profile(bool enable, size_t n) override;
 
     [[nodiscard]] const CollectorShared& shared() const;
