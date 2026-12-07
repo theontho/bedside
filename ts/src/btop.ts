@@ -9,6 +9,7 @@ import { type Ink, type Screen, type Style, rgb, r8, g8, b8 } from "./term.ts";
 import type { App, Hist, Power } from "./tui.ts";
 import * as tui from "./tui.ts";
 import { cap, human, sub, ulen, zround } from "./tui.ts";
+import * as pbox from "./panels.ts";
 
 export interface Rect {
   x: number;
@@ -27,7 +28,21 @@ export interface Plan {
   net: Rect;
   gpu: Rect;
   power: Rect;
+  /** process and sensors boxes (h = 0 when absent or toggled off) */
+  procs: Rect;
+  sensors: Rect;
   footer_y: number;
+}
+
+/** Which boxes exist. `flip` is the `o` key: it turns the process and
+ * sensors boxes off where they are on by default (wide, narrow, strip) and
+ * on where they are off (medium, where they take the net and disks areas). */
+export interface Opts {
+  has_gpu?: boolean;
+  has_power?: boolean;
+  procs?: boolean;
+  sensors?: boolean;
+  flip?: boolean;
 }
 
 export function fits(w: number, h: number): boolean {
@@ -38,9 +53,31 @@ const fl = Math.floor;
 const clampI = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 
 export function plan(w: number, h: number, hasGpu: boolean, hasPower: boolean): Plan {
-  if (h < 6) return { kind: "ticker", cpu: R(), mem: R(), disks: R(), net: R(), gpu: R(), power: R(), footer_y: h };
+  return planWith(w, h, { has_gpu: hasGpu, has_power: hasPower });
+}
+
+/** The kind of layout a size gets (the `o` key's meaning depends on it). */
+export function kindOf(w: number, h: number): Kind {
+  if (h < 6) return "ticker";
+  if (h < 24 && w >= 48) return "strip";
+  if (w >= 150) return "wide";
+  if (w >= 100) return "medium";
+  if (h < 12) return "strip";
+  return "narrow";
+}
+
+function emptyPlan(kind: Kind, footer_y: number): Plan {
+  return { kind, cpu: R(), mem: R(), disks: R(), net: R(), gpu: R(), power: R(), procs: R(), sensors: R(), footer_y };
+}
+
+export function planWith(w: number, h: number, o: Opts): Plan {
+  const hasGpu = !!o.has_gpu;
+  const hasPower = !!o.has_power;
+  const panels = (!!o.procs || !!o.sensors) && !hasGpu;
+  if (h < 6) return emptyPlan("ticker", h);
   const avail = h >= 12 ? h - 1 : h;
-  if (h < 24 && w >= 48) return stripPlan(w, avail, hasPower);
+  if (h < 24 && w >= 48) return stripPlan(w, avail, hasPower, panels && !o.flip ? o : {});
+  if (w >= 150 && panels && !o.flip) return widePanels(w, avail, o);
   const bottom = hasGpu || hasPower;
   if (w >= 100) {
     const wide = w >= 150;
@@ -48,7 +85,8 @@ export function plan(w: number, h: number, hasGpu: boolean, hasPower: boolean): 
     const rest = avail - ch;
     const mh = bottom ? fl((rest * 52) / 100) : rest;
     const bh = rest - mh;
-    const p: Plan = { kind: wide ? "wide" : "medium", cpu: R(0, 0, w, ch), mem: R(), disks: R(), net: R(), gpu: R(), power: R(), footer_y: avail };
+    const p = emptyPlan(wide ? "wide" : "medium", avail);
+    p.cpu = R(0, 0, w, ch);
     if (wide) {
       const mw = fl((w * 27) / 100);
       const dw = fl((w * 30) / 100);
@@ -69,14 +107,31 @@ export function plan(w: number, h: number, hasGpu: boolean, hasPower: boolean): 
       p.power = R(gw, by, w - gw, bh);
     } else if (hasGpu) p.gpu = R(0, by, w, bh);
     else if (hasPower) p.power = R(0, by, w, bh);
+    // medium with `o`: processes in the net area, sensors in the disks one
+    if (!wide && panels && o.flip) {
+      if (o.procs) {
+        p.procs = p.net;
+        p.net = R();
+        if (o.sensors) {
+          p.sensors = p.disks;
+          p.disks = R();
+        }
+      } else {
+        p.sensors = p.net;
+        p.net = R();
+      }
+    }
     return p;
   }
-  if (h < 12) return stripPlan(w, avail, hasPower);
-  const order = [0, 1, 3, 4, 5, 2];
-  const mins = [8, 4, 4, 5, 5, 5];
-  const weights = [30, 14, 12, 14, 15, 15];
-  const present = [true, true, true, true, hasGpu, hasPower];
-  const on = [false, false, false, false, false, false];
+  if (h < 12) return stripPlan(w, avail, hasPower, panels && !o.flip ? o : {});
+  // narrow: stacked; boxes join in priority order while their minimum
+  // heights fit, then the rest is shared by weight
+  const order = [0, 1, 3, 4, 5, 2, 6, 7]; // cpu mem net gpu power disks procs sensors
+  const mins = [8, 4, 4, 5, 5, 5, 6, 5];
+  const weights = [30, 14, 12, 14, 15, 15, 24, 14];
+  const onP = panels && !o.flip;
+  const present = [true, true, true, true, hasGpu, hasPower, onP && !!o.procs, onP && !!o.sensors];
+  const on = new Array<boolean>(8).fill(false);
   let used = 0;
   for (const i of order) {
     if (!present[i] || used + mins[i]! > avail) continue;
@@ -84,10 +139,10 @@ export function plan(w: number, h: number, hasGpu: boolean, hasPower: boolean): 
     used += mins[i]!;
   }
   let wsum = 0;
-  for (let i = 0; i < 6; i++) if (on[i]) wsum += weights[i]!;
-  const hs = [0, 0, 0, 0, 0, 0];
+  for (let i = 0; i < 8; i++) if (on[i]) wsum += weights[i]!;
+  const hs = new Array<number>(8).fill(0);
   let left = avail - used;
-  for (let i = 0; i < 6; i++)
+  for (let i = 0; i < 8; i++)
     if (on[i]) {
       hs[i] = mins[i]! + fl(((avail - used) * weights[i]!) / wsum);
       left -= hs[i]! - mins[i]!;
@@ -95,19 +150,51 @@ export function plan(w: number, h: number, hasGpu: boolean, hasPower: boolean): 
   hs[0]! += left;
   const rects: Rect[] = [];
   let y = 0;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     rects.push(R(0, y, on[i] ? w : 0, hs[i]!));
     y += hs[i]!;
   }
-  return { kind: "narrow", cpu: rects[0]!, mem: rects[1]!, disks: rects[2]!, net: rects[3]!, gpu: rects[4]!, power: rects[5]!, footer_y: avail };
+  return { kind: "narrow", cpu: rects[0]!, mem: rects[1]!, disks: rects[2]!, net: rects[3]!, gpu: rects[4]!, power: rects[5]!, procs: rects[6]!, sensors: rects[7]!, footer_y: avail };
 }
 
-function stripPlan(w: number, avail: number, hasPower: boolean): Plan {
-  const mins = [30, 22, 22, 22, 24];
-  const weights = [60, 16, 12, 14, 14];
-  const order = [0, 1, 3, 4, 2];
-  const present = [true, true, true, true, hasPower];
-  const on = [false, false, false, false, false];
+/** Wide with the process and sensors boxes: cpu on top; on the left a row of
+ * mem | disks | net and a row of power | sensors; processes take the right
+ * 36% at full height. */
+function widePanels(w: number, avail: number, o: Opts): Plan {
+  const ch = Math.max(10, fl((avail * 34) / 100));
+  const rest = avail - ch;
+  const pw = o.procs ? fl((w * 36) / 100) : 0;
+  const lw = w - pw;
+  const row2 = !!o.has_power || !!o.sensors;
+  const mh = row2 ? fl((rest * 48) / 100) : rest;
+  const bh = rest - mh;
+  const p = emptyPlan("wide", avail);
+  p.cpu = R(0, 0, w, ch);
+  const mw = fl((lw * 32) / 100);
+  const dw = fl((lw * 32) / 100);
+  p.mem = R(0, ch, mw, mh);
+  p.disks = R(mw, ch, dw, mh);
+  p.net = R(mw + dw, ch, lw - mw - dw, mh);
+  const by = ch + mh;
+  if (o.has_power && o.sensors) {
+    const ww = fl((lw * 38) / 100);
+    p.power = R(0, by, ww, bh);
+    p.sensors = R(ww, by, lw - ww, bh);
+  } else if (o.has_power) p.power = R(0, by, lw, bh);
+  else if (o.sensors) p.sensors = R(0, by, lw, bh);
+  if (o.procs) p.procs = R(lw, ch, pw, rest);
+  return p;
+}
+
+/** One row of boxes, full height: cpu, mem, disks, net, power, procs,
+ * sensors from the left. Boxes join in priority order while their minimum
+ * widths fit; the spare width is shared by weight. */
+function stripPlan(w: number, avail: number, hasPower: boolean, o: Opts): Plan {
+  const mins = [30, 22, 22, 22, 24, 44, 28];
+  const weights = [60, 16, 12, 14, 14, 40, 18];
+  const order = [0, 1, 3, 4, 2, 5, 6];
+  const present = [true, true, true, true, hasPower, !!o.procs, !!o.sensors];
+  const on = new Array<boolean>(7).fill(false);
   let used = 0;
   for (const i of order) {
     if (!present[i] || (i !== 0 && used + mins[i]! > w)) continue;
@@ -115,11 +202,11 @@ function stripPlan(w: number, avail: number, hasPower: boolean): Plan {
     used += Math.min(mins[i]!, w);
   }
   let wsum = 0;
-  for (let i = 0; i < 5; i++) if (on[i]) wsum += weights[i]!;
+  for (let i = 0; i < 7; i++) if (on[i]) wsum += weights[i]!;
   const spare = sub(w, used);
-  const ws = [0, 0, 0, 0, 0];
+  const ws = new Array<number>(7).fill(0);
   let left = spare;
-  for (let i = 0; i < 5; i++)
+  for (let i = 0; i < 7; i++)
     if (on[i]) {
       const extra = fl((spare * weights[i]!) / wsum);
       ws[i] = Math.min(mins[i]!, w) + extra;
@@ -128,30 +215,54 @@ function stripPlan(w: number, avail: number, hasPower: boolean): Plan {
   ws[0]! += left;
   const rects: Rect[] = [];
   let x = 0;
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 7; i++) {
     rects.push(R(x, 0, ws[i]!, on[i] ? avail : 0));
     x += ws[i]!;
   }
-  return { kind: "strip", cpu: rects[0]!, mem: rects[1]!, disks: rects[2]!, net: rects[3]!, gpu: R(), power: rects[4]!, footer_y: avail };
+  return { kind: "strip", cpu: rects[0]!, mem: rects[1]!, disks: rects[2]!, net: rects[3]!, gpu: R(), power: rects[4]!, procs: rects[5]!, sensors: rects[6]!, footer_y: avail };
+}
+
+/** Heights a stacked box needs to be readable (cpu mem disks net gpu power
+ * procs sensors). A narrow window that cannot give every present box this
+ * much gets a page this tall that scrolls, instead of dropping or squeezing
+ * boxes. */
+export const TALL_H = [14, 8, 7, 8, 9, 9, 14, 9];
+
+/** The narrow plan as a page taller than `avail` rows, or null when the
+ * boxes fit (the normal narrow plan is used). */
+export function tallPlan(w: number, avail: number, o: Opts): Plan | null {
+  const panels = (!!o.procs || !!o.sensors) && !o.has_gpu && !o.flip;
+  const present = [true, true, true, true, !!o.has_gpu, !!o.has_power, panels && !!o.procs, panels && !!o.sensors];
+  let total = 0;
+  for (let i = 0; i < 8; i++) if (present[i]) total += TALL_H[i]!;
+  if (total <= avail) return null;
+  const rects: Rect[] = [];
+  let y = 0;
+  for (let i = 0; i < 8; i++) {
+    const hh = present[i] ? TALL_H[i]! : 0;
+    rects.push(R(0, y, present[i] ? w : 0, hh));
+    y += hh;
+  }
+  return { kind: "narrow", cpu: rects[0]!, mem: rects[1]!, disks: rects[2]!, net: rects[3]!, gpu: rects[4]!, power: rects[5]!, procs: rects[6]!, sensors: rects[7]!, footer_y: total };
 }
 
 // ---------------------------------------------------------------- colours
 
-const T = () => btheme.cur;
-const st = (k: Ink): Style => ({ fg: k });
-const plain: Style = {};
-const bold: Style = { bold: true };
-const titleSt = (): Style => ({ fg: T().title, bold: true });
-const hiSt = (): Style => ({ fg: T().hi_fg, bold: true });
-const gtext = () => st(T().graph_text);
-const divSt = () => st(T().div_line);
-const inactive = () => st(T().inactive_fg);
-const warnSt = () => st(T().available.e);
-function pctStyle(p: number | null): Style {
+export const T = () => btheme.cur;
+export const st = (k: Ink): Style => ({ fg: k });
+export const plain: Style = {};
+export const bold: Style = { bold: true };
+export const titleSt = (): Style => ({ fg: T().title, bold: true });
+export const hiSt = (): Style => ({ fg: T().hi_fg, bold: true });
+export const gtext = () => st(T().graph_text);
+export const divSt = () => st(T().div_line);
+export const inactive = () => st(T().inactive_fg);
+export const warnSt = () => st(T().available.e);
+export function pctStyle(p: number | null): Style {
   if (p === null) return inactive();
   return st(T().cpu.at(p / 100));
 }
-const tempStyle = (t: number) => st(T().temp.at(t / 100));
+export const tempStyle = (t: number) => st(T().temp.at(t / 100));
 function pwrBoxInk(): Ink {
   const a = T().mem_box,
     b = T().proc_box;
@@ -222,7 +333,7 @@ function track(app: App, name: string): Src {
 
 // ---------------------------------------------------------------- region writer
 
-class Reg {
+export class Reg {
   constructor(
     public s: Screen,
     public r: Rect,
@@ -273,10 +384,10 @@ class Reg {
   }
 }
 
-let bare = false;
-const BARE_BELOW = 40;
+export let bare = false;
+export const BARE_BELOW = 40;
 
-function frame(s: Screen, r: Rect, col: Ink): void {
+export function frame(s: Screen, r: Rect, col: Ink): void {
   const g = new Reg(s, r);
   if (r.w < 2 || r.h < 2) return;
   if (bare) {
@@ -299,7 +410,7 @@ function frame(s: Screen, r: Rect, col: Ink): void {
   }
 }
 
-function box(s: Screen, r: Rect, col: Ink, num: string, title: string): Reg {
+export function box(s: Screen, r: Rect, col: Ink, num: string, title: string): Reg {
   const g = new Reg(s, r);
   if (r.w < 4 || r.h < 2) return g.sub(0, 0, 0, 0);
   frame(s, r, col);
@@ -319,16 +430,16 @@ function box(s: Screen, r: Rect, col: Ink, num: string, title: string): Reg {
   return g.sub(1, 1, r.w - 2, r.h - 2);
 }
 
-interface Seg {
+export interface Seg {
   t: string;
   st: Style;
 }
-function tagWidth(segs: Seg[]): number {
+export function tagWidth(segs: Seg[]): number {
   let n = 2;
   for (const sg of segs) n += ulen(sg.t);
   return n;
 }
-function tag(s: Screen, r: Rect, x: number, y: number, col: Ink, segs: Seg[], bottom: boolean): number {
+export function tag(s: Screen, r: Rect, x: number, y: number, col: Ink, segs: Seg[], bottom: boolean): number {
   const w = tagWidth(segs);
   if (x < 1 || x + w + 1 > r.w || w === 2) return 0;
   const g = new Reg(s, r);
@@ -338,12 +449,12 @@ function tag(s: Screen, r: Rect, x: number, y: number, col: Ink, segs: Seg[], bo
   g.put(cx, y, bottom ? 0x2514 : 0x250c, st(col));
   return w;
 }
-function tagR(s: Screen, r: Rect, end: number, y: number, col: Ink, segs: Seg[], bottom: boolean): number {
+export function tagR(s: Screen, r: Rect, end: number, y: number, col: Ink, segs: Seg[], bottom: boolean): number {
   const w = tagWidth(segs);
   if (end < w + 1) return 0;
   return tag(s, r, end - w, y, col, segs, bottom);
 }
-function borderText(s: Screen, r: Rect, x: number, y: number, str: string, sty: Style): void {
+export function borderText(s: Screen, r: Rect, x: number, y: number, str: string, sty: Style): void {
   const n = ulen(str);
   if (x < 1 || x + n + 1 > r.w) return;
   new Reg(s, r).text(x, y, str, sty);
@@ -392,6 +503,9 @@ export function uptimeStr(secs: number): string {
 
 export function draw(app: App): void {
   const s = app.scr;
+  // a page taller than the window only where drawPaged says so
+  app.vmax = 0;
+  app.vpage = 0;
   const lm = app.loadingMsg();
   if (lm !== null) return drawLoading(app, lm);
   const pw = app.power(app.dir);
@@ -400,15 +514,63 @@ export function draw(app: App): void {
     const c1 = name.charCodeAt(1);
     if (name.startsWith("p.") || (name.length > 3 && c1 >= 48 && c1 <= 57 && name.endsWith(".pw"))) hasPower = true;
   }
-  const p = plan(s.w, s.h, false, hasPower);
+  const o = app.boxOpts(hasPower);
+  const p = planWith(s.w, s.h, o);
+  app.pv.want_procs = false;
+  app.pv.want_sensors = false;
   bare = s.w < BARE_BELOW && p.kind === "narrow";
   if (p.kind === "ticker") return drawTicker(app);
+  if (p.kind === "narrow") {
+    const tp = tallPlan(s.w, p.footer_y, o);
+    if (tp !== null) return drawPaged(app, tp, p.footer_y, pw);
+  }
+  app.vscroll = 0;
+  drawBoxes(app, p, pw);
+  app.footer(p.footer_y, s.w);
+  paintTheme(s);
+}
+
+function drawBoxes(app: App, p: Plan, pw: Power): void {
   cpuBox(app, p.cpu, p.kind === "narrow" || (p.kind === "strip" && p.cpu.w < 90));
   if (p.mem.h > 0) memBox(app, p.mem);
   if (p.disks.h > 0) diskBox(app, p.disks);
   if (p.net.h > 0) netBox(app, p.net);
   if (p.power.h > 0) powerBox(app, p.power, pw);
-  app.footer(p.footer_y, s.w);
+  if (p.procs.h > 0) pbox.procBox(app, p.procs);
+  if (p.sensors.h > 0) pbox.sensorsBox(app, p.sensors);
+}
+
+/** Draw the tall page off screen, then show its rows from app.vscroll. */
+function drawPaged(app: App, tp: Plan, avail: number, pw: Power): void {
+  const w = app.scr.w;
+  const total = tp.footer_y;
+  app.vscr.resizeGrid(w, total);
+  app.vmax = total - avail;
+  app.vpage = avail;
+  app.vscroll = Math.min(app.vscroll, app.vmax);
+  app.vscr.clear();
+  app.vscr.clipped = 0;
+  const main = app.scr;
+  app.scr = app.vscr;
+  app.hits.dy = app.vscroll;
+  app.hits.clip_h = avail;
+  try {
+    drawBoxes(app, tp, pw);
+    paintTheme(app.scr);
+  } finally {
+    app.scr = main;
+    app.hits.dy = 0;
+    app.hits.clip_h = Number.MAX_SAFE_INTEGER;
+  }
+  const s = app.scr;
+  const v = app.vscr;
+  s.clipped += v.clipped;
+  const from = app.vscroll * w;
+  const n = avail * w;
+  s.ch.set(v.ch.subarray(from, from + n), 0);
+  s.a.set(v.a.subarray(from, from + n), 0);
+  s.b.set(v.b.subarray(from, from + n), 0);
+  app.footer(avail, w);
   paintTheme(s);
 }
 

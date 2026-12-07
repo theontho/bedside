@@ -10,6 +10,10 @@ export const libc = dlopen("libc.so.6", {
   pipe2: { args: [T.ptr, T.i32], returns: T.i32 },
   poll: { args: [T.ptr, T.u64, T.i32], returns: T.i32 },
   kill: { args: [T.i32, T.i32], returns: T.i32 },
+  getrlimit: { args: [T.i32, T.ptr], returns: T.i32 },
+  setrlimit: { args: [T.i32, T.ptr], returns: T.i32 },
+  getpwuid: { args: [T.u32], returns: T.ptr },
+  getuid: { args: [], returns: T.u32 },
 }).symbols;
 
 export const dl = dlopen("libc.so.6", {
