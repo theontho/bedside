@@ -1480,7 +1480,10 @@ pub const App = struct {
             return;
         }
         const span = mode_span[@intFromEnum(app.mode)];
-        app.offset = @max(0, app.offset + @divFloor(span, 2) * dir);
+        // no further back than the longest retention (the 15m tier: 10
+        // years by default): beyond it there is never data
+        const oldest = @max(app.cfg.tiers.m15.retention, app.cfg.tiers.m1.retention, app.cfg.tiers.raw.retention);
+        app.offset = std.math.clamp(app.offset +| @divFloor(span, 2) * dir, 0, @max(oldest, 0));
         app.z_dirty = true;
     }
 
@@ -2608,4 +2611,21 @@ test "after a reconnect the status says so until data arrives" {
     app.loaded = 1;
     app.connectHost();
     try t.expectEqual(@as(usize, 0), app.status_len);
+}
+
+test "scrolling back stops at the longest retention" {
+    // regression: h / left moved the window back without bound
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    app.mode = .mo1;
+    for (0..1000) |_| app.scroll(1);
+    try t.expectEqual(cfg.tiers.m15.retention, app.offset);
+    app.scroll(-1);
+    try t.expect(app.offset < cfg.tiers.m15.retention);
+    for (0..1000) |_| app.scroll(-1);
+    try t.expectEqual(@as(i64, 0), app.offset);
 }
