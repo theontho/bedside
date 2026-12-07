@@ -3,7 +3,8 @@
 ## fake daemon on a unix socket). Any Defect fails the run.
 
 import std/[unittest, strutils, math, posix, os, tables]
-import ../src/[sys, term, graph, btheme, config, proto, store, series]
+import ../src/[sys, term, graph, btheme, config, proto, store, series, keys, hits, panelstate]
+from ../src/procs import keyMem
 import ../src/btop {.all.}
 import ../src/fleet {.all.}
 import ../src/jobsview {.all.}
@@ -196,6 +197,18 @@ proc fakeApp(mac: bool): App =
   app.haveData = true
   app
 
+proc fakePanels(app: App) =
+  app.info.set(app.info.buf & "procs=cpu,mem,disk,energy\nsensors=1\n")
+  var pb = "sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=37\nwindow=2.00\n\n"
+  for i in 0 ..< 60:
+    pb.add $(1000 + i) & "\tsecretuser\t" & $(99 - i) & ".5\t" & $((60 - i) * 1048576) & "\t" & $(i * 4096) & "\t" &
+           $(i * 512) & "\t-\t-\t" & $(i mod 7) & ".25\tsshd-session\t/usr/sbin/sshd-session --token=hunter2 -D\n"
+  app.pv.onProcs(pb)
+  let sens = "t=1\n\ncpu\tk10temp Tctl\tC\t71.50\t95\ncpu\tk10temp Tccd1\tC\t68.00\ngpu\tRTX 3090 temperature\tC\t55\ndrives\tnvme0 Composite\tC\t41.85\t84.85\n" &
+    "board\tgigabyte_wmi temp1\tC\t38\nfans\tnct6798 fan2\trpm\t1203\t2400\nvoltage\tnct6798 in0\tV\t1.218\npower\tCPU package\tW\t45.20\n" &
+    "battery\tCharge\t%\t80\t100\nbattery\tState\t\tcharging\nbattery\tTime to full\tmin\t75\nother\tacpitz temp1\tC\t16.80\n"
+  app.pv.onSensors(sens)
+
 suite "btop":
   test "plan: boxes tile the screen at every size":
     for sz in [(200, 55), (160, 50), (120, 40), (80, 30), (40, 60), (60, 40), (40, 24)]:
@@ -211,6 +224,33 @@ suite "btop":
         for y in 0 ..< p.footerY:
           for x in 0 ..< sz[0]: check cover[y * 200 + x] == 1
         if sz[0] >= 100: check p.disks.h > 0 and (p.gpu.h > 0) == hp[0] and (p.power.h > 0) == hp[1]
+      # with the process and sensors boxes, both ways of the `o` key
+      for o0 in [BoxOpts(hasPower: true, procs: true, sensors: true), BoxOpts(procs: true),
+                 BoxOpts(hasPower: true, sensors: true)]:
+        for flip in [false, true]:
+          var o = o0
+          o.flip = flip
+          let p = planWith(sz[0], sz[1], o)
+          var cover = newSeq[int](200 * 60)
+          for r in [p.cpu, p.mem, p.disks, p.net, p.gpu, p.power, p.procs, p.sensors]:
+            if r.h == 0 or r.w == 0: continue
+            check r.w >= 4 and r.h >= 3
+            check r.x + r.w <= sz[0] and r.y + r.h <= p.footerY
+            for y in r.y ..< r.y + r.h:
+              for x in r.x ..< r.x + r.w: inc cover[y * 200 + x]
+          for y in 0 ..< p.footerY:
+            for x in 0 ..< sz[0]: check cover[y * 200 + x] == 1
+          let on = p.procs.h > 0 or p.sensors.h > 0
+          case p.kind
+          of kWide: check on == not flip
+          of kMedium: check on == flip
+          else:
+            if flip: check not on
+    # narrow 60x40 has room for the process box after the others
+    check planWith(60, 40, BoxOpts(hasPower: true, procs: true, sensors: true)).procs.h >= 6
+    # a strip 200 wide takes both
+    let sp = planWith(200, 14, BoxOpts(hasPower: true, procs: true, sensors: true))
+    check sp.procs.h > 0 and sp.sensors.h > 0
     check plan(200, 55, true, true).kind == kWide
     check plan(160, 50, true, true).kind == kWide
     check plan(120, 40, true, true).kind == kMedium
@@ -244,16 +284,74 @@ suite "btop":
       (200, 10), (160, 12), (120, 16), (100, 8), (60, 20), (48, 6), (24, 50), (34, 40), (16, 30), (30, 12),
       (120, 4), (80, 3), (20, 2)]
     for mac in [false, true]:
-      let app = fakeApp(mac)
-      for sz in sizes:
-        app.scr.resize(sz[0], sz[1])
-        app.scr.clear()
-        app.scr.clipped = 0
-        btop.draw(app)
-        check app.scr.clipped == 0
-        let want = if sz[0] < bareBelow and sz[1] >= 6 and plan(sz[0], sz[1], false, true).kind == kNarrow: 0x2500'u32 else: 0x256D'u32
-        if sz[1] >= 6: check app.scr.back[0].ch == want
-        if sz[1] >= 6 and sz[0] >= bareBelow: check app.scr.back[(sz[1] - 1) * sz[0]].ch != 32
+      for pmode in 0..2:
+        let app = fakeApp(mac)
+        # 0: an old daemon (no panels); 1: panels as default; 2: `o` pressed
+        if pmode > 0: fakePanels(app)
+        app.panelsFlip = pmode == 2
+        for sz in sizes:
+          app.scr.resize(sz[0], sz[1])
+          # a page taller than the window is checked at every position
+          app.vscroll = 0
+          var seenProcs, seenSensors = false
+          while true:
+            app.scr.clear()
+            app.scr.clipped = 0
+            btop.draw(app)
+            if app.scr.clipped != 0:
+              echo "clipped at ", sz, " mac=", mac, " panels=", pmode, " scroll=", app.vscroll, ": ", app.scr.clipped
+            check app.scr.clipped == 0
+            let want = if sz[0] < bareBelow and sz[1] >= 6 and plan(sz[0], sz[1], false, true).kind == kNarrow: 0x2500'u32 else: 0x256D'u32
+            if sz[1] >= 6 and app.vscroll == 0: check app.scr.back[0].ch == want
+            if sz[1] >= 6 and sz[0] >= bareBelow: check app.scr.back[(sz[1] - 1) * sz[0]].ch != 32
+            seenProcs = seenProcs or screenHas(app.scr, "sshd-session")
+            seenSensors = seenSensors or screenHas(app.scr, "cpu")
+            if app.vscroll >= app.vmax: break
+            app.vscroll = min(app.vscroll + 3, app.vmax)
+          # the boxes show their rows wherever the layout gave them room
+          let p = planWith(sz[0], sz[1], app.boxOpts(true))
+          if p.procs.h >= 4 and p.procs.w >= 30:
+            if not seenProcs: echo "no process rows at ", sz, " mac=", mac, " panels=", pmode
+            check seenProcs
+          if p.sensors.h >= 3 and p.sensors.w >= 24: check seenSensors
+
+  test "process box: sort keys, scrolling, only offered keys shown":
+    let app = fakeApp(false)
+    fakePanels(app)
+    app.scr.resize(200, 55)
+    app.scr.clear()
+    btop.draw(app)
+    check app.pv.wantProcs and app.pv.wantSensors
+    check screenHas(app.scr, "c cpu")
+    check screenHas(app.scr, "e energy")
+    check not screenHas(app.scr, "n net")   # not offered by this host
+    check screenHas(app.scr, "W est")
+    check screenHas(app.scr, "37 other users")
+    check screenHas(app.scr, "↑↓ 1-")
+    check app.pv.onKey('m', app.info)
+    check not app.pv.onKey('n', app.info)
+    check app.pv.key == keyMem
+    app.pv.scrollBy(5)
+    check app.pv.scroll == 5
+    app.pv.scrollBy(-100)
+    check app.pv.scroll == 0
+    app.pv.scrollBy(10_000)   # clamped to the last page
+    check app.pv.scroll + app.pv.visible <= 412
+    app.scr.clear()
+    app.scr.clipped = 0
+    btop.draw(app)
+    check app.scr.clipped == 0
+
+  test "classic and fleet views do not ask for processes or sensors":
+    let app = fakeApp(true)
+    fakePanels(app)
+    app.style = asClassic
+    app.scr.resize(200, 55)
+    app.pv.wantProcs = false
+    app.pv.wantSensors = false
+    app.scr.clear()
+    tui.draw(app)
+    check not app.pv.wantProcs and not app.pv.wantSensors
 
   test "btop boxes do not move when values change":
     let app = fakeApp(false)
@@ -432,6 +530,7 @@ proc fakeHost(f: Fleet, i: int, kind: char) =
   h.info.set(if kind == 'g': "host=gpu-box\ncpu=Ryzen 5 5600X 6-Core\ngpu.g0=RTX 3090\nif.eno1=ether\ninterval=1\n"
              else: "host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n")
   h.have = true
+  h.liveSeen = true
   h.state = sLive
   h.lastFrameNs = monoNs()
   for _ in 0 ..< 300: pushHist(h)
@@ -627,7 +726,7 @@ suite "hostile frames":
         let saved = dup(1)
         let nul = devNull()
         discard dup2(nul, 1)
-        discard app.dump("80x24", false)
+        discard app.dump("80x24", false, TuiOpts())
         discard dup2(saved, 1)
         discard posix.close(nul)
         discard posix.close(saved)
@@ -849,3 +948,523 @@ suite "fleet hostile (Zig main)":
       s.clear()
       fleet.draw(f, s, "")
     f.close()
+
+# ---------------------------------------------------------------- input, mouse, scrolling (Zig main)
+
+proc pk(b: string): (TermKey, int) =
+  var n: int
+  let k = parseKey(b, n)
+  (k, n)
+
+proc screenRow(sc: Screen, y: int): string =
+  for x in 0 ..< sc.w: discard utf8Put(result, sc.back[y * sc.w + x].ch)
+
+proc hitOf(app: App, a: Act, h: var Hit): bool =
+  for x in app.hits.items:
+    if x.act == a:
+      h = x
+      return true
+  false
+
+proc click(app: App, x, y: int): bool =
+  result = app.onKeys("\e[<0;" & $(x + 1) & ";" & $(y + 1) & "M")
+  result = app.onKeys("\e[<0;" & $(x + 1) & ";" & $(y + 1) & "m") or result
+  tui.draw(app)
+
+suite "input (Zig main)":
+  test "escape sequences are parsed whole":
+    check pk("\eOQ")[0].kind == kSs3 and pk("\eOQ")[0].final == 'Q'
+    check pk("\eOQq")[1] == 3
+    let sr = pk("\e[1;2Cx")
+    check sr[1] == 6
+    check sr[0].params == "1;2"
+    check sr[0].final == 'C'
+    check pk("\e[15~")[1] == 5
+    check pk("\e[1;")[0].kind == kIncomplete
+    check pk("\eO")[0].kind == kIncomplete
+    check pk("\eq")[1] == 2
+    check pk("\e\e[C")[1] == 1
+    check pk("q")[0].kind == kByte and pk("q")[0].b == 'q'
+
+  test "F1, F2 and modified arrows are not read as their bytes":
+    let app = fakeApp(false)
+    app.hosts.add Host(name: "two", address: "/nonexistent-2")
+    app.hosts.add Host(name: "five", address: "/nonexistent-5")
+    let priv0 = privacy
+    defer:
+      privacy = priv0
+      quitFlag = false
+    for sq in ["\eOP", "\eOQ", "\eOS", "\e[1;2C", "\e[1;5C", "\e[15~", "\e[2~", "\e[1;2D"]:
+      discard app.onKeys(sq)
+      check privacy == priv0
+      check not quitFlag
+      check app.hostI == 0
+      check app.mode == mLive
+      check not app.netSync
+    # a sequence split across two reads is still one key
+    discard app.onKeys("\e[1;")
+    discard app.onKeys("2Q")
+    check not quitFlag
+    check privacy == priv0
+    # plain arrows still work (left scrolls back), also in application mode
+    discard app.onKeys("\e[D")
+    check app.mode == mH1
+    app.mode = mLive
+    discard app.onKeys("\eOD")
+    check app.mode == mH1
+    discard app.onKeys("q")
+    check quitFlag
+
+  test "after a reconnect the status says so until data arrives":
+    let app = fakeApp(false)
+    let path = "/tmp/vitals-nim-test-stall-" & $getpid() & ".sock"
+    discard unlink(path.cstring)
+    defer: discard unlink(path.cstring)
+    let lfd = posix.socket(AF_UNIX, SOCK_STREAM, 0)
+    defer: discard posix.close(cint(lfd))
+    var sa: Sockaddr_un
+    sa.sun_family = TSa_Family(AF_UNIX)
+    for i, c in path: sa.sun_path[i] = c
+    check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+    check listen(lfd, 4) == 0
+    app.hosts[0].address = path
+    app.loaded = 0
+    app.haveData = true
+    app.connLost("went silent")
+    app.connectHost()
+    check app.hasConn
+    check "waiting for data" in app.statusMsg
+    # the first live frame clears it
+    app.onLive(liveFrame(1_800_000_000, []))
+    check app.statusMsg.len == 0
+    # a host switch (not a retry) starts with an empty status line
+    app.setStatus("x")
+    app.loaded = 1
+    app.connectHost()
+    check app.statusMsg.len == 0
+    app.closeConn()
+
+  test "scrolling back stops at the longest retention":
+    let app = fakeApp(false)
+    app.mode = mMo1
+    for _ in 0 ..< 1000: app.scroll(1)
+    check app.offset == app.cfg.tiers.m15.retention
+    app.scroll(-1)
+    check app.offset < app.cfg.tiers.m15.retention
+    for _ in 0 ..< 1000: app.scroll(-1)
+    check app.offset == 0
+
+  test "mouse reports: SGR and legacy, releases, big coordinates, split reads":
+    let p = pk("\e[<0;12;5Mq")
+    check p[1] == 10
+    check p[0].mouse == Mouse(ev: mePress, button: 0, x: 11, y: 4)
+    check pk("\e[<0;12;5m")[0].mouse == Mouse(ev: meRelease, button: 0, x: 11, y: 4)
+    check pk("\e[<64;1;1M")[0].mouse.ev == meWheelUp
+    check pk("\e[<65;1;1M")[0].mouse.ev == meWheelDown
+    check pk("\e[<69;1;1M")[0].mouse.ev == meWheelDown
+    check pk("\e[<32;3;8M")[0].mouse == Mouse(ev: meDrag, button: 0, x: 2, y: 7)
+    check pk("\e[<2;3;8m")[0].mouse.ev == meRelease
+    check pk("\e[<0;300;250M")[0].mouse == Mouse(ev: mePress, button: 0, x: 299, y: 249)
+    for b in ["\e[<0;1M", "\e[<0;1;2;3M", "\e[<;1;1M", "\e[<99999999999;1;1M"]:
+      let r = pk(b)
+      check r[0].kind == kIgnored
+      check r[1] == b.len
+    check pk("\e[<0;12")[0].kind == kIncomplete
+    let x = pk("\e[M" & char(32) & char(32 + 10) & char(32 + 5) & "z")
+    check x[1] == 6
+    check x[0].mouse == Mouse(ev: mePress, button: 0, x: 9, y: 4)
+    check pk("\e[M" & char(35) & char(33) & char(33))[0].mouse.ev == meRelease
+    check pk("\e[M" & char(97) & char(33) & char(33))[0].mouse.ev == meWheelDown
+    check pk("\e[M" & char(32))[0].kind == kIncomplete
+    check pk("\e[M")[0].kind == kIncomplete
+
+  test "mouse reports never act as keys, split or in bursts":
+    let app = fakeApp(false)
+    app.hosts.add Host(name: "two", address: "/nonexistent-2")
+    let priv0 = privacy
+    defer:
+      privacy = priv0
+      quitFlag = false
+    app.scr.resize(120, 40)
+    tui.draw(app)
+    let rep = "\e[<65;21;13M"
+    for cut in 1 ..< rep.len:
+      discard app.onKeys(rep[0 ..< cut])
+      discard app.onKeys(rep[cut .. ^1])
+      check app.keyPend.len == 0
+    let leg = "\e[Mq2p"
+    for cut in 1 ..< leg.len:
+      discard app.onKeys(leg[0 ..< cut])
+      discard app.onKeys(leg[cut .. ^1])
+    # a burst cut by a full read right after an ESC
+    var burst = ""
+    while burst.len + rep.len <= readMax: burst.add rep
+    while burst.len < readMax: burst.add 'x'
+    burst[^1] = '\e'
+    discard app.onKeys(burst)
+    check app.keyPend.len == 1
+    discard app.onKeys(rep[1 .. ^1])
+    check app.keyPend.len == 0
+    check not quitFlag
+    check privacy == priv0
+    check app.hostI == 0
+    # a typed ESC is dropped when the next key comes later: that key works
+    discard app.onKeys("\e")
+    check app.keyPend.len == 1
+    app.keyPendNs = app.keyPendNs - min(app.keyPendNs, 2 * escJoinNs)
+    discard app.onKeys("p")
+    check privacy == (priv0 + 1) mod 3
+
+  test "hint line: clickable hints, pinned scroll counts":
+    let s = newScreen()
+    s.resize(30, 1)
+    s.clear()
+    var hs = initHits()
+    let segs = [hint("q quits"), hint("b classic", keyAct('b')), hint("p privacy", keyAct('p')),
+                hint("▼ 5 more", navAct(navPageDown))]
+    hintLine(s, 0, 30, segs, 3, addr hs)
+    let line = screenRow(s, 0)
+    check line.endsWith("▼ 5 more")
+    check line.startsWith("q quits · b classic   ▼")
+    check not hs.has(keyAct('p'))
+    var a: Act
+    check hs.at(10, 0, a) and a == keyAct('b')
+    check hs.at(29, 0, a) and a == navAct(navPageDown)
+    check not hs.at(0, 0, a)
+
+  test "clicks: sort tags, footer keys, nothing else; drags do not click":
+    let app = fakeApp(true)
+    fakePanels(app)
+    let priv0 = privacy
+    defer:
+      privacy = priv0
+      quitFlag = false
+    app.scr.resize(200, 55)
+    tui.draw(app)
+    var m, ph, bh, bh2: Hit
+    check hitOf(app, keyAct('m'), m)
+    check m.y < app.scr.h - 1
+    check click(app, m.x + 1, m.y)
+    check app.pv.key == keyMem
+    check hitOf(app, keyAct('p'), ph)
+    check ph.y == app.scr.h - 1
+    check click(app, ph.x, ph.y)
+    check privacy == (priv0 + 1) mod 3
+    check hitOf(app, keyAct('b'), bh)
+    discard app.onKeys("\e[<0;1;1M")
+    discard app.onKeys("\e[<0;" & $(bh.x + 1) & ";" & $(bh.y + 1) & "M\e[<32;" & $(bh.x + 1) & ";" & $bh.y &
+                       "M\e[<0;" & $(bh.x + 1) & ";" & $(bh.y + 1) & "m")
+    check app.style == asBtop
+    discard app.onKeys("\e[<0;" & $(bh.x + 1) & ";" & $(bh.y + 1) & "M\e[<0;" & $(ph.x + 1) & ";" & $(ph.y + 1) & "m")
+    check app.style == asBtop
+    check click(app, bh.x, bh.y)
+    check app.style == asClassic
+    check not click(app, 0, app.scr.h - 1)
+    check not quitFlag
+    check not click(app, app.scr.w div 2, app.scr.h div 2)
+    check hitOf(app, keyAct('b'), bh2)
+    discard app.onKeys("\e[<2;" & $(bh2.x + 1) & ";" & $(bh2.y + 1) & "M\e[<2;" & $(bh2.x + 1) & ";" & $(bh2.y + 1) & "m")
+    check app.style == asClassic
+
+  test "fleet: a click on a card opens that host, wheel and keys scroll by rows":
+    let app = fakeApp(false)
+    for i in 1 ..< 30: app.hosts.add Host(name: "h" & $i, address: "/nonexistent-h")
+    let f = newFleet(app.hosts)
+    app.fleet = f
+    app.showFleet = true
+    app.scr.resize(80, 24)
+    tui.draw(app)
+    check f.grid.scrolls()
+    check f.scroll == 0
+    discard app.onKeys("\e[<65;10;10M")
+    check f.scroll == 1
+    discard app.onKeys("\e[B")
+    check f.scroll == 2
+    discard app.onKeys("\e[6~")
+    check f.scroll == 2 + f.grid.vis - 1
+    discard app.onKeys("\e[F")
+    check f.scroll == f.grid.maxFirst()
+    check not app.onKeys("\e[<65;10;10M")
+    discard app.onKeys("\e[H")
+    check f.scroll == 0
+    let rh = f.grid.rowH(0)
+    discard app.onKeys("\e[<0;5;" & $(rh + 2) & "M\e[<32;5;2M\e[<0;5;2m")
+    check f.scroll == 1
+    check app.showFleet
+    tui.draw(app)
+    var more, card: Hit
+    check hitOf(app, navAct(navPageDown), more)
+    check click(app, more.x, more.y)
+    check f.scroll == 1 + f.grid.vis - 1
+    discard app.onKeys("\e[F")
+    tui.draw(app)
+    let last = app.hosts.len - 1
+    check hitOf(app, hostAct(last), card)
+    check click(app, card.x + 2, card.y + 1)
+    check not app.showFleet
+    check app.hostI == last
+    app.closeConn()
+    f.close()
+
+  test "host view: a narrow window too short for every box scrolls the page":
+    let app = fakeApp(true)
+    fakePanels(app)
+    for sz in [(40, 80), (50, 100), (200, 55), (120, 40), (100, 30)]:
+      app.scr.resize(sz[0], sz[1])
+      tui.draw(app)
+      check app.vmax == 0
+      check not app.onKeys("\e[H")
+      check not app.onKeys("\e[1;2B")
+    app.scr.resize(60, 40)
+    app.vscroll = 0
+    tui.draw(app)
+    check app.vmax > 0
+    check app.vpage == 39
+    let foot = screenRow(app.scr, 39)
+    check "▼" in foot and "▲" notin foot
+    check app.onKeys("\e[<65;5;3M")
+    check app.vscroll == 3
+    check app.onKeys("\e[<64;5;3M")
+    check app.vscroll == 0
+    check not app.onKeys("\e[<64;5;3M")
+    discard app.onKeys("\e[F")
+    check app.vscroll == app.vmax
+    tui.draw(app)
+    let foot2 = screenRow(app.scr, 39)
+    check "▲" in foot2 and "▼" notin foot2
+    discard app.onKeys("\e[H")
+    check app.vscroll == 0
+    discard app.onKeys("\e[1;2B")
+    check app.vscroll == 1
+    discard app.onKeys("\e[6;2~")
+    check app.vscroll == min(1 + 38, app.vmax)
+    discard app.onKeys("\e[H")
+    tui.draw(app)
+    check not app.procsOnScreen
+    discard app.onKeys("\e[B")
+    check app.vscroll == 1
+    check app.pv.scroll == 0
+    discard app.onKeys("\e[F")
+    tui.draw(app)
+    check app.procsOnScreen
+    var pr, mm: Hit
+    check hitOf(app, procsAct(), pr)
+    check app.onKeys("\e[<65;" & $(pr.x + 3) & ";" & $(pr.y + 2) & "M")
+    check app.pv.scroll == 3
+    check app.vscroll == app.vmax
+    discard app.onKeys("\e[B")
+    check app.pv.scroll == 4
+    discard app.onKeys("\e[A\e[A\e[A\e[A")
+    check app.pv.scroll == 0
+    check app.vscroll == app.vmax
+    discard app.onKeys("\e[A")
+    check app.vscroll == app.vmax - 1
+    discard app.onKeys("\e[H")
+    tui.draw(app)
+    check not hitOf(app, keyAct('m'), mm)
+    # --no-mouse never turns mouse reporting on
+    var tm = Term(fdIn: -1, fdOut: -1, mouse: false)
+    tm.enterTty(true)
+    check not tm.mouseActive
+
+  test "terminal modes: mouse on only on a terminal, always off on leave":
+    var fds: array[2, cint]
+    check pipe(fds) == 0
+    defer:
+      discard posix.close(fds[0])
+      discard posix.close(fds[1])
+    var buf = newString(256)
+    proc rd(fd: cint, buf: var string): string =
+      let n = posix.read(fd, addr buf[0], buf.len)
+      buf[0 ..< max(0, n)]
+    var tm = Term(fdIn: -1, fdOut: fds[1], mouse: true)
+    tm.enterTty(true)
+    check rd(fds[0], buf) == screenOn & mouseOn
+    tm.leave()
+    let off = rd(fds[0], buf)
+    check off == mouseOff & screenOff
+    check "\e[?1000l" in off and "\e[?1002l" in off and "\e[?1006l" in off
+    # a second leave (signal path, then the normal exit) writes nothing
+    tm.leave()
+    discard fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) or O_NONBLOCK)
+    check posix.read(fds[0], addr buf[0], buf.len) < 0
+    # not a terminal: no mouse reporting
+    tm.enterTty(false)
+    check rd(fds[0], buf) == screenOn
+    check not tm.mouseActive
+    tm.leave()
+    check rd(fds[0], buf) == screenOff
+
+suite "panels (Zig main)":
+  test "command line tail drops the program path":
+    check argsTail("bun", "/opt/bin/bun --x 1") == "--x 1"
+    check argsTail("corespotlightd", "/System/Library/corespotlightd") == ""
+    check argsTail("2.1.337", "claude --flag") == "claude --flag"
+    check argsTail("MainThread", "/usr/bin/node a.js") == "node a.js"
+    check argsTail("identityservice", "/System/x/identityservicesd -l") == "-l"
+    check argsTail("Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser --type=gpu") == "--type=gpu"
+
+  test "sort keys: only offered keys respond":
+    var info: Info
+    info.set("host=x\nprocs=cpu,mem,disk,energy\n")
+    var st = initPanelState()
+    check st.onKey('m', info)
+    check st.key == keyMem
+    check not st.onKey('n', info)
+    check st.key == keyMem
+    check not st.onKey('x', info)
+    info.set("host=x\n")
+    check not st.onKey('c', info)
+    check not supportsProcs(info) and not supportsSensors(info)
+
+suite "fleet scrolling (Zig main)":
+  test "fleet: a reconnected host is not live before its first live frame":
+    let f = newFleet([Host(name: "gpu-box", address: "127.0.0.1:1")])
+    fakeHost(f, 0, 'g')
+    let h = f.hosts[0]
+    var warn: bool
+    check stateLabel(h, warn) == "live"
+    var sp: array[2, cint]
+    check socketpair(AF_UNIX, SOCK_STREAM, 0, sp) == 0
+    defer: discard posix.close(sp[1])
+    lost(h)
+    established(h, sp[0])
+    check stateLabel(h, warn) != "live"
+    check warn
+    onLive(h, liveFrame(1, []))
+    check stateLabel(h, warn) == "live"
+    h.closeConn()
+
+  test "fleet tries every address of a host, not only the first":
+    let lfd = posix.socket(AF_INET, SOCK_STREAM, 0)
+    defer: discard posix.close(cint(lfd))
+    var sa: Sockaddr_in
+    sa.sin_family = TSa_Family(AF_INET)
+    sa.sin_addr.s_addr = htonl(0x7f000001'u32)
+    check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
+    check listen(lfd, 4) == 0
+    var sl = SockLen(sizeof(sa))
+    discard getsockname(lfd, cast[ptr SockAddr](addr sa), addr sl)
+    var sa6: Sockaddr_in6
+    sa6.sin6_family = TSa_Family(AF_INET6)
+    sa6.sin6_port = sa.sin_port
+    sa6.sin6_addr.s6_addr[15] = char(1)
+    let f = newFleet([Host(name: "x", address: "localhost:1")])
+    f.isOpen = true
+    let h = f.hosts[0]
+    h.nAddrs = 2
+    copyMem(addr h.addrs[0], addr sa6, sizeof(sa6))
+    h.lens[0] = SockLen(sizeof(sa6))
+    h.fams[0] = AF_INET6.cint
+    copyMem(addr h.addrs[1], addr sa, sizeof(sa))
+    h.lens[1] = SockLen(sizeof(sa))
+    h.fams[1] = AF_INET.cint
+    h.addrI = 0
+    h.state = sConnecting
+    connectNext(h)
+    let until = monoNs() + 3_000_000_000'u64
+    while not h.hasConn and h.state != sDown and monoNs() < until:
+      var pfds: array[maxHosts, TPollfd]
+      let n = f.fds(pfds)
+      if n == 0: break
+      discard poll(addr pfds[0], Tnfds(n), 100)
+      discard f.handle(pfds.toOpenArray(0, n - 1))
+    check h.hasConn
+    check h.state == sLive
+    check h.addrI == 1
+    f.close()
+
+  test "fleet: lookups run off the UI thread and resolve numeric hosts":
+    let f = newFleet([Host(name: "a", address: "127.0.0.1:1"), Host(name: "b", address: "127.0.0.1:2")])
+    f.open()
+    let until = monoNs() + 5_000_000_000'u64
+    while (f.hosts[0].state != sDown or f.hosts[1].state != sDown) and monoNs() < until:
+      var pfds: array[maxHosts, TPollfd]
+      let n = f.fds(pfds)
+      discard poll((if n > 0: addr pfds[0] else: nil), Tnfds(n), 20)
+      discard f.handle(pfds.toOpenArray(0, n - 1))
+      discard f.tick()
+    check f.hosts[0].state == sDown
+    check f.hosts[0].res == nil
+    f.hosts[1].reconnectAtNs = 1
+    discard f.tick()
+    f.close()
+    check f.hosts[1].res == nil
+
+  test "fleet scroll math: every host reachable, cards never squeezed":
+    let sizes = [(40, 80), (80, 24), (120, 40), (200, 60), (50, 100), (60, 40), (100, 10), (30, 5)]
+    for n in [1, 16, 40, 100]:
+      for sz in sizes:
+        let g0 = gridFor(sz[0], sz[1], n, 0)
+        check g0.vis >= 1 and g0.vis <= g0.rows
+        check g0.rows * g0.cols >= n and (g0.rows - 1) * g0.cols < n
+        var sum = 0
+        for r in 0 ..< g0.vis: sum += g0.rowH(r)
+        check sum == g0.avail
+        if g0.scrolls():
+          if g0.avail >= cardMin: check g0.rowH(g0.vis - 1) >= cardMin
+          check g0.footer
+          check g0.above() == 0
+          check g0.below(n) > 0
+          let ge = gridFor(sz[0], sz[1], n, 1 shl 20)
+          check ge.first == ge.rows - ge.vis
+          check ge.below(n) == 0
+          check ge.above() > 0
+          for sc in 0 .. ge.first:
+            let g = gridFor(sz[0], sz[1], n, sc)
+            let shown = min(n, (g.first + g.vis) * g.cols) - g.first * g.cols
+            check g.above() + shown + g.below(n) == n
+        else:
+          check g0.below(n) == 0
+          if g0.avail >= cardMin * g0.rows: check g0.rowH(g0.vis - 1) >= cardMin
+    check not gridFor(80, 24, 1, 0).scrolls()
+    check not gridFor(200, 60, 16, 0).scrolls()
+    let g = gridFor(80, 24, 100, 0)
+    check g.cols == 1
+    check g.vis == 4
+    check gridFor(80, 24, 100, 99).first == 96
+    check gridFor(200, 60, 100, 0).cols == 2
+
+  test "fleet scrolls past 16 hosts: counts only when there is more, cards clickable":
+    var hosts: seq[Host]
+    for i in 0 ..< 100: hosts.add Host(name: "h" & $i, address: "/nonexistent")
+    for n in [1, 16, 40, 100]:
+      let f = newFleet(hosts[0 ..< n])
+      check f.extra == 0
+      for i in 0 ..< n: fakeHost(f, i, (if i mod 3 == 0: 'g' elif i mod 3 == 1: 'n' else: 'x'))
+      let s = newScreen()
+      for sz in [(40, 80), (80, 24), (120, 40), (200, 60)]:
+        s.resize(sz[0], sz[1])
+        f.scroll = 0
+        var sc = 0
+        while true:
+          f.scroll = sc
+          s.clear()
+          s.clipped = 0
+          var hs = initHits()
+          fleet.draw(f, s, "", addr hs)
+          check s.clipped == 0
+          let g = f.grid
+          let foot = screenRow(s, s.h - 1)
+          check (g.above() > 0) == ("▲" in foot)
+          check (g.below(n) > 0) == ("▼" in foot)
+          check "not shown" notin foot
+          var a: Act
+          check hs.at(1, 1, a) and a == hostAct(g.first * g.cols)
+          if g.below(n) > 0: check hs.has(navAct(navPageDown))
+          if g.above() > 0: check hs.has(navAct(navPageUp))
+          check ("f host view" in foot) == hs.has(keyAct('f'))
+          if sc >= g.first and sc > 0 or not g.scrolls(): break
+          inc sc
+        if n == 100: check f.grid.scrolls()
+
+  test "fleet footer counts hosts past the ones it can show":
+    var hosts: seq[Host]
+    for i in 0 ..< maxHosts + 4: hosts.add Host(name: "h", address: "/nonexistent")
+    let f = newFleet(hosts)
+    check f.extra == 4
+    let s = newScreen()
+    s.resize(200, 60)
+    s.clear()
+    fleet.draw(f, s, "")
+    check "+4 not shown" in screenRow(s, s.h - 1)
