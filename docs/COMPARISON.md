@@ -37,7 +37,21 @@ Hosts:
 
 ### `unsafe` in vitals-rs
 
-<!--UNSAFE-->
+97 `unsafe { }` blocks in 12 819 lines, all at the C boundary:
+
+| where | blocks | for |
+|---|---|---|
+| `collect/macos.rs`, `collect/darwin.rs` | 64 | Mach host statistics, `sysctl`, libproc process list, IOKit registry walks, the IOReport sample/delta API and IOHID sensor reads (both via `dlsym`, since they are private frameworks), CoreFoundation create/get/release, `getifaddrs`. 25 more `unsafe extern` / `unsafe fn` items are the declarations themselves, plus one `unsafe impl Send` for the collector. |
+| `tui/term.rs` | 10 | termios raw mode, `ioctl(TIOCGWINSZ)`, `sigaction` for SIGWINCH/SIGTERM, and a `write(2)` from the handler to the wake socket; `poll`, unbuffered `read`, `getrusage` |
+| `collect/nvml.rs` | 7 | `dlopen`/`dlsym` and the function-pointer casts, NVML device, process and utilization queries, `madvise(MADV_PAGEOUT)` on NVML's init memory |
+| `sys.rs` | 7 | `clock_gettime`, `localtime_r`, `mktime`, `gethostname` |
+| `daemon.rs` | 3 | `flock`, `signal`, `poll` over listeners and clients |
+| `collect/rapl.rs` | 2 | `poll` with the helper timeout, `kill(SIGTERM)` to the helper |
+| `status.rs`, `proto.rs`, `config.rs` | 4 | `getrusage`, `poll`, `getuid` |
+
+Zig has no `unsafe` keyword, so there is no equivalent count. Every
+`extern` call, `@ptrCast` and `@intToPtr` in Zig is the same kind of
+trust-me code, but it is not marked or grep-able as a class.
 
 Each block has a `// SAFETY:` comment. The rest of the program has none: the
 codec, the chunk store, rollups, the WAL, the protocol, the job tracker's
@@ -80,19 +94,116 @@ same. The difference is at compile time:
 
 ### Bugs in the Rust port, and how they were found
 
-<!--RUSTBUGS-->
+See [DEV-NOTES.md](DEV-NOTES.md#bugs-found-while-writing-vitals-rs-and-how).
+In short:
+
+- **Three logic bugs that neither language would catch:** a monotonic-clock
+  origin, an `f64` `sum()` of an empty iterator giving −0.0, and an HTTP
+  request split across `write(2)` calls.
+- **One case where Rust's types forced a decision Zig never made:** non-UTF-8
+  names. The first decision, rejecting the chunk, was the wrong one.
+- **No memory-safety bugs, and no panics on any host.** Both statements hold
+  for the Zig version too. In a program this size, written carefully,
+  neither language's safety story was tested by an actual memory error.
 
 ### Fuzzing
 
-<!--FUZZ-->
+Each fuzzer takes real chunks (raw, 1m and 15m from the mac), applies 1 to
+8 random edits, and **recomputes the CRC** so that the decoder, not the
+checksum, has to cope. The edits are bit flips, random or boundary bytes,
+insertions, deletions, and runs of bytes ≥ 0x80 that make long varints and
+huge counts.
+
+| fuzz pass | Zig (ReleaseSafe) | Rust (release, overflow checks on) |
+|---|---|---|
+| in-process chunk decode, 200 000 mutations (seed 7) | 10 554 decoded, 189 446 rejected, **0 panics** | 12 752 decoded, 187 248 rejected, **0 panics** |
+| 3 000 mutated chunks written as a data directory, then `fsck` | identical report from both; **0 crashes** | |
+| `export --wall` over that corpus, 4 time ranges | identical output bodies; **0 crashes** | |
+| random-bytes column decode (unit tests) | 5 000 iterations, 0 panics | 20 000 iterations, 0 panics |
+| random-bytes WAL replay (unit tests) | 50 iterations, 0 panics | 200 iterations, 0 panics |
+| **CRC-valid WAL records with overflowing deltas** | **panic: integer overflow** (db.zig:266) | handled (`wrapping_add`) |
+| **host-telemetry archive whose delta column overflows i64** | **panic: integer overflow** (`import.parseTable`) | rejected as `Corrupt` (`checked_add`) |
+| OOM | none: both cap slots at 2^20 and frame lengths before allocating | none |
+
+The decoded counts differ for two reasons. The mutations come from different
+PRNGs. Also, Zig accepts names that are not valid UTF-8, while Rust replaces
+the invalid bytes; it no longer rejects the chunk.
+
+Both decoders survived the chunk fuzzing; the codec was designed with
+bounds and overflow checks in both. The two panics are in code that reads
+*other* inputs: the WAL and the import archives. There the Zig code used
+plain `+=` on values from disk. The Rust port uses `wrapping_add` and
+`checked_add` at the same two spots. That was not because the compiler
+required it (it would have panicked too, with overflow checks on). The port
+was a second, adversarial read of the code, and Rust's explicit arithmetic
+methods make the question "what if this overflows?" hard to skip.
 
 ## C interop
 
-<!--CINTEROP-->
+| | Zig | Rust |
+|---|---|---|
+| declaring C functions | `extern "c" fn` / `extern fn` with Zig types; `@cImport` exists but was not used (framework headers are heavy) | `unsafe extern "C" { … }` with `libc` types; `bindgen` exists but was not used |
+| libc | `std.c`, part of std; it changes between releases | the `libc` crate: stable for years, covers Mach, BSD and Linux constants (`RTM_IFINFO2`, `NET_RT_IFLIST2`, `MADV_PAGEOUT`) |
+| dlopen/dlsym of NVML and IOReport | `std.DynLib`, or `dlsym` plus `@ptrCast(@alignCast(...))` | `libc::dlsym` plus `transmute` to a typed `extern "C" fn`, wrapped in a size-checked generic helper |
+| ownership of C objects (CFRelease, fds) | `defer`/`errdefer` at each call site; easy to forget (the Zig version leaks some CFStrings) | an RAII guard type with `Drop`; release happens on every path, including early returns |
+| structs with C layout | `extern struct` | `#[repr(C)] struct` |
+| cross-compiling C-linking code | built in: `zig build release` targets x86_64-linux-gnu from the Mac with no setup | needs a target toolchain and linker; Linux binaries were built on gpu-box |
+| thread safety of C handles | not tracked | `Nvml` holds raw pointers, so it is `!Send` until you assert otherwise; the macOS collector needed one `unsafe impl Send` |
+
+Zig is better at the *mechanics*: it can compile C, cross-compile anything,
+and `@cImport` headers. Rust is better at *lifetimes* across the boundary:
+RAII guards plus `!Send` raw pointers caught by the compiler. Line for line,
+the hand-written FFI declarations cost about the same.
 
 ## Ecosystem and stability
 
-<!--ECO-->
+- **Language and std stability.** Rust 1.x has kept backward compatibility
+  since 2015, and editions are opt-in. Zig is pre-1.0. The Zig version hit
+  about 15 std or build-system breaks going to 0.17: `std.posix` shrank,
+  `std.Thread.sleep` and `**` were removed, and readers and writers were
+  redone. Code written against the current Zig snapshot will need work
+  for 0.18.
+- **Packages.** crates.io has mature crates for all of this program's
+  needs: serde_json, crossterm/ratatui, nvml-wrapper, core-foundation and
+  reqwest. The port used only libc and lzma-rs, to keep the footprint and
+  the supply chain small. Zig has fewer packages, and its std ships more
+  (`std.json`, `std.compress.xz`, `std.hash.Crc32`). For this program that
+  made "zero dependencies" free in Zig and a deliberate choice in Rust.
+- **Supply chain.** vitals-rs builds 5 third-party crates. Their
+  `Cargo.lock`, checksums and `cargo audit` give the usual Rust tooling.
+  Zig has none to audit.
+- **Tooling.** cargo test/clippy/fmt and rust-analyzer are polished. clippy
+  found real cleanups (index loops, manual `checked_div`). Zig's compiler is
+  fast, its error messages for comptime are good, and `zig build` handles
+  cross-compiling; there is no clippy equivalent.
+- **Build speed.** Both are fast for a program of this size. Zig: about
+  15 s for ReleaseSafe on mac. Rust: about 2 s debug, about 13 s for release
+  with fat LTO, about 4 s without LTO. Incremental Rust debug builds are
+  under half a second.
+
+### Where Zig is better
+
+- Cross-compiling with no setup, and `zig cc`.
+- No dependencies are needed for JSON, xz or CRC: std has them.
+- `defer` and error unions make C-heavy code shorter than RAII wrappers.
+- Slightly smaller binaries (822 KB vs 838 KB on mac, 1.05 MB vs 1.09 MB on
+  Linux) without any profile tuning.
+- The TUI uses slightly less CPU (0.024% vs 0.032% on gpu-box) and 0.6 MB
+  less RSS. That reflects code choices more than the language.
+- One language feature covers generics, build scripts and compile-time
+  tables (`comptime`).
+
+### Where Rust is better
+
+- Ownership catches use-after-free, leaks of guarded resources and data
+  races at compile time. Zig ReleaseSafe does not detect use-after-free
+  at all.
+- Stability: no toolchain churn, and a large, stable `libc` crate.
+- `as` saturates float-to-int conversions, which removed one of Zig's
+  remote-input panics.
+- Explicit `wrapping_`, `checked_` and `saturating_` arithmetic,
+  iterators instead of index loops, `&str` vs `&[u8]` at the boundaries,
+  and clippy.
 
 ## Feature gap
 
