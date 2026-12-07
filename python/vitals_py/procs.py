@@ -381,7 +381,11 @@ class Users:
 # Prev entries are lists (cheaper than objects): [start, cpu, rd, wr, energy, io_denied, stat_fd]
 _START, _CPU, _RD, _WR, _EN, _DENIED, _FD = range(7)
 
-_RUSAGE = struct.Struct("<16x41Q")
+# rusage_info_v6 after the 16-byte uuid, only the fields the scan uses:
+# user and system time [0, 1], phys_footprint [7], proc_start_abstime [8],
+# diskio bytes read and written [16, 17], billed energy [31] and
+# energy_nj [40] (v6 only)
+_RUSAGE = struct.Struct("<16x2Q40x2Q56x2Q104xQ64xQ")
 
 
 class Scanner:
@@ -652,16 +656,16 @@ class Scanner:
                     continue
             if energy_ok:
                 self.v6_ok = True
-            f = unpack(mv)
-            cpu_ns = min(f[0] + f[1], (1 << 64) - 1) * tbn // tbd
-            energy = f[40] if energy_ok and f[40] > 0 else (f[31] if f[31] > 0 else None)
-            p = Proc(pid, f[7])
-            np: list[Any] = [f[8], cpu_ns, f[16], f[17], energy, False, -1]
+            ut, st, foot, start, rd, wr, billed, enj = unpack(mv)
+            cpu_ns = min(ut + st, (1 << 64) - 1) * tbn // tbd
+            energy = enj if energy_ok and enj > 0 else (billed if billed > 0 else None)
+            p = Proc(pid, foot)
+            np: list[Any] = [start, cpu_ns, rd, wr, energy, False, -1]
             old = prev.get(pid)
-            if old is not None and old[_START] == f[8] and dt > 0:
+            if old is not None and old[_START] == start and dt > 0:
                 p.cpu = f32(max(cpu_ns - old[_CPU], 0) / 1e9 / dt * 100)
-                p.rd = max(f[16] - (old[_RD] or 0), 0) / dt
-                p.wr = max(f[17] - (old[_WR] or 0), 0) / dt
+                p.rd = max(rd - (old[_RD] or 0), 0) / dt
+                p.wr = max(wr - (old[_WR] or 0), 0) / dt
                 if energy is not None and old[_EN] is not None:
                     p.watts = f32(max(energy - old[_EN], 0) / 1e9 / dt)
             nxt[pid] = np
