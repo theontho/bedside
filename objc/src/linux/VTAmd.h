@@ -12,6 +12,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)sample:(VTSample *)s;
 // gpu.a<i>=Radeon / Radeon (integrated)
 - (void)appendInfo:(NSMutableString *)out;
+// An APU's power series ids (package, CPU, SoC, GFX); NO for a discrete GPU.
+- (BOOL)apuPowerIds:(NSUInteger)i ids:(uint32_t *)out;
 @end
 
 NS_ASSUME_NONNULL_END

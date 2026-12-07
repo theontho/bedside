@@ -15,6 +15,10 @@ void VTFrameEnd(NSMutableData *b, NSUInteger at);
 NSData *VTFrame(uint8_t ty, NSData *_Nullable payload);
 
 void VTEncodeResult(NSMutableData *b, VTResult *res);
+// Zig's checkQuery: NULL when a query may run, else the error name
+// ("BadRange" or "TooLarge"). The daemon applies it to every 'q'; the CLI
+// applies it when it reads the data files itself.
+const char *_Nullable VTCheckQuery(int64_t start, int64_t stop, uint32_t step, NSArray<NSData *> *names);
 void VTEncodeQuery(NSMutableData *b, int64_t start, int64_t stop, uint32_t step, NSArray<NSData *> *names);
 
 typedef struct {

@@ -44,6 +44,8 @@ VTTiers VTTiersDefault(void);
 @property(nonatomic, strong) VTPlugConfig *plug;
 @property(nonatomic, copy) NSString *agentCoordDir, *cgroupRoot;
 @property(nonatomic) BOOL jobs;
+@property(nonatomic) BOOL mouse;              // TUI mouse reporting (default on)
+@property(nonatomic, copy) NSString *procArgs; // [api] proc_args: local, all or none
 @property(nonatomic, copy) NSString *style, *memGraphs, *btopTheme;
 @property(nonatomic) int64_t cacheTTL;
 

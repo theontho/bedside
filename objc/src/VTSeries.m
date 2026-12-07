@@ -139,7 +139,8 @@ VTUnit VTUnitOf(NSString *n) {
 #define SW(p) [n hasPrefix:@p]
 #define EW(p) [n hasSuffix:@p]
 #define EQ(p) [n isEqualToString:@p]
-    if (SW("p.")) return VTUnitWatts;
+    if (SW("p.") || EQ("batt.w")) return VTUnitWatts;
+    if (SW("fan.")) return VTUnitRPM;
     if (SW("t.") || EW(".temp")) return VTUnitCelsius;
     if (SW("n.") && (EW(".rxtot") || EW(".txtot"))) return VTUnitMiB;
     if (EQ("cpu.mhz")) return VTUnitMHz;
@@ -164,6 +165,7 @@ NSString *VTUnitSuffix(VTUnit u) {
     case VTUnitCelsius: return @"C";
     case VTUnitMHz: return @"MHz";
     case VTUnitMBytes: return @"MB";
+    case VTUnitRPM: return @"rpm";
     default: return @"";
     }
 }
