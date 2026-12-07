@@ -97,7 +97,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (args.opt("--data")) |d| cfg.data_dir = d;
     if (args.opt("--socket")) |s| cfg.socket = s;
     if (args.opt("--interval")) |s| {
-        cfg.interval = std.fmt.parseInt(u32, s, 10) catch cfg.interval;
+        // 0 would divide by zero (slots per chunk); as in config.toml, 1..3600
+        cfg.interval = std.math.clamp(std.fmt.parseInt(u32, s, 10) catch cfg.interval, 1, 3600);
         cfg.tiers.raw.interval = cfg.interval;
     }
     const cmd: []const u8 = if (argv.len > 1 and argv[1][0] != '-') argv[1] else "tui";
