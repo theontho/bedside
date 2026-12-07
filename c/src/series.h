@@ -41,7 +41,7 @@ void sample_setf(sample_t *s, uint32_t id, uint32_t scale, double v);
 int64_t sample_get(const sample_t *s, uint32_t id);
 void sample_free(sample_t *s);
 
-typedef enum { U_PCT, U_MIB, U_KIBPS, U_WATTS, U_CELSIUS, U_COUNT, U_MHZ, U_LOAD, U_RATIO, U_MBYTES, U_NONE } unit_t;
+typedef enum { U_PCT, U_MIB, U_KIBPS, U_WATTS, U_CELSIUS, U_COUNT, U_MHZ, U_LOAD, U_RATIO, U_MBYTES, U_RPM, U_NONE } unit_t;
 unit_t unit_of(const char *name);
 const char *unit_suffix(unit_t u);
 /* Default "% time above" threshold for summary; false when none. */

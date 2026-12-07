@@ -1,8 +1,9 @@
 # vitals-c compared with vitals (Zig) and vitals-rs (Rust)
 
-vitals-c is a direct port of vitals (Zig) to C17. It was written from 4b59f09
-and then brought up to parity with Zig main at 8ac1005 (see "Parity with Zig
-main" below). It uses only libc, pthreads and the OS frameworks. This document
+vitals-c is a direct port of vitals (Zig) to C17. It was written from 4b59f09,
+brought up to parity with Zig main at 8ac1005 (see "Parity with Zig main"
+below), and then caught up with main at 75c4048 (see "Catch-up to Zig main
+75c4048"). It uses only libc, pthreads and the OS frameworks. This document
 records what the port showed about the three implementations.
 
 ## Compatibility checks
@@ -32,19 +33,81 @@ Zig changed `src/` in 13 commits after 4b59f09. What vitals-c took from them:
 | 3ceb4d8 Linux collector | per-core temperatures and whole `/proc` reads were already fixed. Ported: `cleanCpuName` cuts on UTF-8 boundaries (into 48 bytes, as Zig), RAPL `wrapDelta`, NVML names cut on UTF-8 boundaries |
 | fa40716 macOS releases | already done in vitals-c |
 
-Remaining differences, all deliberate:
+Remaining differences at 8ac1005, all deliberate (the first two are gone at
+75c4048: the usage texts are identical and Zig adopted the `--dump` message):
 
-- The usage text lists `--listen` (a vitals-c extension) and not
-  `import-host-telemetry` (not ported). Unknown options and commands print it,
-  so those 3 `compare-cli.sh` cases differ.
-- A bad `--dump` size prints "bad --dump size" and exits 2; Zig prints the
-  error name and exits 1.
+- The usage text listed `--listen` (a vitals-c extension) and not
+  `import-host-telemetry` (not ported then). Unknown options and commands
+  print it, so those 3 `compare-cli.sh` cases differed.
+- A bad `--dump` size prints "bad --dump size" and exits 2; Zig printed the
+  error name and exited 1.
 - Zig's labels cut by code points still advance the disk header line by the
   label's byte length; vitals-c does the same, so the dumps match.
 
 No new Zig bugs turned up in main during this round. Zig main at privacy 2
 showed no host, address, interface, CPU, GPU or disk name in any of its
 views on the three hosts.
+
+## Catch-up to Zig main (75c4048)
+
+Zig changed `src/` in 25 commits after 8ac1005. vitals-c now has all of them:
+
+| area | Zig commits | in vitals-c |
+|---|---|---|
+| process and sensors boxes | 06f8e63, 782ea2c, acf00b5, 4e205dc, d9e0797, a6264f4, bc7cf6f | on-demand process scanner (top N by cpu, mem, disk, net, energy; Linux keeps stat fds and skips io reads of idle processes; macOS lists every pid); every temperature, fan, rail and battery reading, `fan.N`, `t.board`, `batt.w`; the daemon answers `p` and `n` and advertises `procs=` and `sensors=1`; the btop view's process and sensors boxes, the process page (`o`), sort keys `c m d n e`; top process per fleet card |
+| mouse, touch, scrolling | b087163, bb957cd | SGR and legacy mouse reports, clicks on tabs, hints and fleet cards, the wheel, touch drags with momentum; pages taller than the window scroll; `--no-mouse` and `mouse = false`; mouse and alternate screen are turned off on every way out (quit, `^Z`, crash signals) |
+| TUI fixes | c8ece59, 46fe623, 9586206 | whole CSI/SS3 parsing (F-keys and modified arrows ignored), the "reconnected; waiting for data" status, scroll stops at the longest retention |
+| fleet | f5a7f10, 6da1b69 | live only after a live frame; name lookups on a detached thread with the default stack, every address tried; up to 256 hosts in a scrolled grid with "+N not shown" |
+| daemon and CLI | e44e6f4, 5b04630, a2690c3, 52ac1f3, 1857c89 | idle clients closed after 30 s and evicted, 1 MiB requests, back-pressure; the command may follow options; file-mode `BadRange`; `J` replies that are not objects are `Corrupt`; SIGPIPE ignored |
+| collectors | 0d0eb43, 317076f, a8c297f, d384d12 | full disk lists, long udev records, label suffixes, `data-3`; RAPL tokens read in place; NVML not loaded without the driver; NaN temperatures skipped |
+| import | 685bd71 | `import-host-telemetry` ported, with an xz/LZMA2 decoder (below) |
+| integer flags | (several) | `std.fmt.parseInt` rules for every integer flag (`+5`, `1_000`, `-0`) |
+
+Checks for this round, against a ReleaseSafe build of main 75c4048:
+
+| check | result |
+|---|---|
+| unit tests under ASan and UBSan | 120 pass on macOS, 119 on Linux (gcc 16) |
+| `--dump` sweep against a fake daemon serving recorded `p`/`n` answers: 14 sizes × privacy 0/1/2 and classic, plus 17 `--keys` sequences (sort keys, `o`, arrows, PgDn, End, wheel, shift-arrow, `p`, `b`, `s`) and `--scroll 1/5/100` at 6 sizes | Mac (Mac fixture and panels) 176 of 176 identical; lin-big-omarchy: Mac fixture 176 of 176, gpu-box fixture with Linux panels 175 of 176 (the one difference is a clock cut to `05:19:1` that the mask does not catch) |
+| fleet and `--host` sweep: three fake daemons and one dead host, `--fleet` at 8 sizes × privacy 0/1/2, 5 key sequences, `--host gpu-box\|nas\|dead` | 88 of 88 identical on the Mac and on Linux |
+| pty: mouse modes | `?1000h ?1002h ?1006h` on start, all three off after `q`, none with `--no-mouse`; same bytes as Zig |
+| `import-host-telemetry` against Zig: the real host-telemetry archives of both hosts, a synthetic state dir with edge cases (other hosts, torn CSV, out-of-order rows, `n`/`~max` columns, cut and non-xz archives, days covered by raw files), the same again into the result, and 2231 fuzzed xz streams as archives | identical stdout, stderr, exit code and every chunk file, on both hosts |
+| xz differential: 2331 streams (seeds from python `lzma` and `xz --block-size` at every check type, odd lc/lp/pb, concatenated streams, plus the libFuzzer corpus) through `xz_decode` and Zig's `std.compress.xz` | 2331 of 2331 identical (text or error name) |
+| libFuzzer under ASan+UBSan on lin-big-omarchy, 4 workers: xz decode + table parse (1.8 M runs), table parse and name mapping (26 M), `procs_parse`/`sensors_parse` (18 M), `parse_key` over key bursts (23 M) | one UBSan report in the first xz run (`memchr` on the NULL buffer of an empty xz stream, fixed and replayed); none after |
+
+The C decoder follows Zig's `std.compress.xz` (0.17) step by step. It does not
+verify block checks either, because Zig does not. A Zig-only error name such as
+`ReadFailed` is what both print for any error inside the stream.
+
+Friction this round:
+
+- **gcc -Werror.** The Mac builds with clang; gcc 16 on Linux adds
+  `-Wformat-truncation` and `-Wmaybe-uninitialized` findings in code and tests
+  that clang accepts. Every fixed-size `snprintf` path now checks its result.
+- **Byte-for-byte xz.** Matching Zig meant copying its decoder's gaps and its
+  reader plumbing (`allocRemaining` turns `EndOfStream` from the check field
+  into a quiet end), not just decoding LZMA2 correctly.
+- **The parity target moved.** It is main now, not a branch. A ReleaseSafe build
+  of main was the reference, because the installed `vitals-zig` was older than
+  the merge.
+
+### Zig bugs found in this round
+
+1. **`import-host-telemetry` needs memory quadratic in the rows of a live CSV.**
+   `parseTable` grows every column by allocating a new slice one row longer
+   and copying, in an arena that frees nothing, so a CSV of n rows and c
+   columns allocates about 4·c·n² bytes. The Mac's 9,065-row CSV peaked at
+   11 GB RSS (C: 13 MB). lin-big-omarchy's 47,000-row, ~100-column CSV
+   passed 38 GB in two minutes and would have needed several hundred GB.
+   C imports it in 0.95 s and 42 MB.
+2. **Zig's xz decoder does not verify block checks.** `std.compress.xz`
+   reads the CRC32, CRC64 or SHA-256 after each block and discards it (a TODO
+   in the standard library), so a corrupted archive imports silently.
+3. **A truncated archive imports as if complete.** When a stream ends inside a
+   block's check field, `allocRemaining` treats the `EndOfStream` as a normal
+   end and drops that block's text without an error. The import prints
+   "N rows" for whatever blocks came before. For a single-block .htz cut in its
+   last bytes, it prints "0 rows" and exits 0.
 
 ## Safety: Zig bugs found while porting
 
@@ -79,7 +142,7 @@ saturates each one.
    samples reports 0 leaks.
 
 The other items on the vitals-rs list were avoided by construction: the import
-delta overflow (import is not ported), the E-core count underflow, float→int
+delta overflow (rejected as `Corrupt`, as Zig now does), the E-core count underflow, float→int
 casts of remote values (all go through a saturating `f2i`), and the fixed
 64 KiB sysctl buffer.
 
@@ -149,11 +212,14 @@ were not fixed in the Zig repo.
 
 ## Size and cost
 
-| | Zig (main 8ac1005) | C |
+| | Zig (main 75c4048) | C |
 |---|---|---|
-| source lines | 17,695 (including inline tests) | 17,988 src + 2,292 tests and scripts |
-| stripped binary, macOS arm64 | 1.1 MB | 330 KB |
-| stripped binary, Linux x86_64 | 1.3 MB | 406 KB |
+| source lines | 23,117 (including inline tests) | 23,923 src + 4,006 tests and scripts |
+| stripped binary, macOS arm64 | 1.4 MB | 416 KB |
+| stripped binary, Linux x86_64 | 1.8 MB | 508 KB |
+
+(At 8ac1005: 17,695 Zig lines and 17,988 C lines; 1.1 MB and 330 KB on macOS,
+1.3 MB and 406 KB on Linux.)
 
 Daemon cost over 60 s, measured with both installed daemons running side by side:
 
@@ -162,6 +228,18 @@ Daemon cost over 60 s, measured with both installed daemons running side by side
 | Mac, M1 Pro | 0.25% / 0.28% | 9.9 MB / 20.6 MB |
 | gpu-box, NVIDIA | 0.25% / 0.22% | 12.3 MB / 15.1 MB |
 | nas, AMD APU + ZFS | 0.10% / 0.10% | 29.0 MB / 32.5 MB |
+
+At 75c4048, over 120 s against the installed `vitals-zig` daemons, before and
+after installing this round's vitals-c (idle daemons; the scanner runs only
+while a client asks for `p`):
+
+| host | before: CPU (C / Zig) | before: RSS (C / Zig) | after: CPU (C / Zig) | after: RSS (C / Zig) |
+|---|---|---|---|---|
+| Mac, M1 Pro | 0.20% / 0.21% | 8.2 MB / 10.6 MB | 0.16% / 0.16% | 10.5 MB / 20.8 MB |
+| lin-big-omarchy | 0.14% / 0.16% | 11.6 MB / 18.9 MB | 0.18% / 0.52%* | 12.3 MB / 19.3 MB |
+| lin-omarchy | 0.08% / 0.08% | 5.9 MB / 6.5 MB | 0.08% / 0.10% | 5.1 MB / 6.5 MB |
+
+`*` other agents were querying the Zig daemon during that window.
 
 The TUI at 120x40 over 60 s used 31 ms of CPU and 7.1 MiB in C, and 24 ms and
 8.2 MiB in Zig. The two wrote byte-identical terminal output.

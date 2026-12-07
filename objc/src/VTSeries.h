@@ -38,7 +38,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (int64_t)get:(uint32_t)id;
 @end
 
-typedef NS_ENUM(int, VTUnit) { VTUnitPct, VTUnitMiB, VTUnitKiBps, VTUnitWatts, VTUnitCelsius, VTUnitCount, VTUnitMHz, VTUnitLoad, VTUnitRatio, VTUnitMBytes, VTUnitNone };
+typedef NS_ENUM(int, VTUnit) { VTUnitPct, VTUnitMiB, VTUnitKiBps, VTUnitWatts, VTUnitCelsius, VTUnitCount, VTUnitMHz, VTUnitLoad, VTUnitRatio, VTUnitMBytes, VTUnitRPM, VTUnitNone };
 VTUnit VTUnitOf(NSString *name);
 NSString *VTUnitSuffix(VTUnit u);
 // Default "% time above" threshold for summary; NO when none.

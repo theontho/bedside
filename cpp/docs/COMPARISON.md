@@ -1,14 +1,51 @@
 # vitals-cpp compared with vitals (Zig), vitals-rs, vitals-odin and vitals-c
 
 vitals-cpp is a port of vitals (Zig) to C++23. It tracks Zig main at
-8ac1005, which includes the hardening merge 8b786d5. It uses only libc, the
+75c4048: the hardening merge, the zig-fixes behaviours, the sensors and
+process panels (zig-panels), mouse, touch and scrolling (zig-mouse), and
+`import-host-telemetry`. It uses only libc, the
 C++ standard library and the OS frameworks. This document records what the
 port showed about the implementations.
 
 ## Compatibility checks
 
-All comparisons are against a release build of Zig main (8ac1005), not the
-installed `vitals-zig`.
+### zig-fixes2 copied (bbb632a, 7 December 2026)
+
+vitals-cpp copies the Zig fixes of branch zig-fixes2: the status line keeps
+up to 512 bytes and cuts a longer message on a UTF-8 boundary with "…"
+(it dropped messages of 128+ bytes), and so do the jobs view's "REQUESTER
+LEASE" line (256 bytes) and the privacy-2 sensor labels (32 bytes); fleet
+duplicates are re-checked over every host after each info frame (the
+earlier entry wins whatever answers first, and a hidden host drops its
+pending connect or lookup); process and sensor requests stop whenever the
+btop boxes are not drawn (classic, jobs, fleet, `o`, too small), so the sort
+keys do nothing in the classic view; the process header below 35 columns
+is laid out as the rows; and `import-host-telemetry` verifies the xz
+container (below). The fleet's top-process cut was already Zig's new rule.
+
+| check | result |
+|---|---|
+| unit tests (ASan + UBSan), with the Zig tests ported (xz checks with every prefix and bit flip, `fmtCut`, status cut, process requests, header widths 22–60, top-process name, duplicates in 4 arrival orders) | 133 on the Mac, all pass; all pass on lin-big-omarchy (GCC 16) |
+| `tests/compare-dump.sh` against the Zig daemon: 17 sizes (1x1, 20x5, 22–40 columns by 40–60 rows with the process box, up to 200x60) × 10 modes (btop, classic, privacy 1/2, jobs, `--scroll`, `--keys m`/`o`/`b`) | 170/170 byte-identical |
+| `--dump` with a fleet config listing the same daemons twice (socket and TCP, and two sockets), privacy 0 and 2; long `--socket` paths (ASCII and 300 × "é") in btop, classic and jobs; 5 sizes up to 600x20 | 30/30 byte-identical |
+| `tests/compare-import.py` (Mac 150 cases, lin-big-omarchy 100) and every prefix and bit flip of six small archives (each check type, multi-block CRC64 and SHA-256), 4,070 files | identical output, exit code and chunk files |
+| `parity/run.sh --quick vitals-zig vitals-cpp` | identical or ok in every row, `flags` included (`host-unknown`) |
+| `make check`; `fuzz-xz -n 200000` and 20,000 on the real archive (ASan + UBSan, lin-big-omarchy) | 0 crashes |
+
+### Catch-up to main (75c4048, 7 December 2026)
+
+Against the installed `vitals-zig` (current main) on the Mac:
+
+| check | result |
+|---|---|
+| `parity/run.sh --quick vitals-zig vitals-cpp` (cli, flags, dumps against fake and real daemons, daemon info keys and series, hostile daemon and client, stall, no-daemon, keys) | identical or ok in every row (table in `parity/REPORT.md`) |
+| `tests/compare-dump.sh` against the Zig daemon: 12 sizes from 1x1 to 250x70, including the narrow 39x60 and 60x100 pages, × 27 host-view modes (btop, classic, jobs, privacy 1/2, zoom, `--no-mouse`, `--keys` with sort keys, `o`, arrows, PgUp/PgDn/End and SGR wheel and click reports, `--scroll` 1 to 1000) and 7 fleet modes (wheel, arrows, `--scroll`, privacy) | 408/408 byte-identical (the fleet modes with both binaries on the same config: the C++ config points the fleet at the C++ daemons) |
+| `tests/compare-import.py`: random host-telemetry directories (python lzma and xz CLI with every check type, multi-block, two streams, lc/lp/pb variants, stored chunks; 40% of archives mutated or truncated; torn CSV; out-of-order rows) imported by both | 300/300 identical in output, exit code and every chunk file; the Mac's real host-telemetry archive too |
+| pty check: mouse modes 1000/1002/1006 on, `--no-mouse`, `q`, SIGTERM, ^Z then SIGCONT | the same escape sequences in the same order as Zig, and the terminal modes restored exactly |
+
+### Earlier checks
+
+These comparisons were against a release build of Zig main (8ac1005).
 
 | check | result |
 |---|---|
@@ -28,9 +65,14 @@ installed `vitals-zig`.
 It is a daemon flag that Zig does not have. The C port added it so a second
 daemon can serve its own TCP port without editing the shared config.
 
-**`import-host-telemetry`.** This command is not ported: it needs an xz
-decoder, and the port takes no third-party code. It prints a message and
-exits 2.
+**`import-host-telemetry`.** The xz/LZMA2 decoder (`src/xz.cpp`, about
+650 lines) decodes LZMA2 as Zig 0.17's `std.compress.lzma2` does (not as
+liblzma), and walks the container as the Zig reference's `xzText` does since
+zig-fixes2, so damaged archives fail exactly as in Zig: block header CRC32,
+reserved bits and declared sizes, each block's CRC32/CRC64/SHA-256, the
+index (record count and sizes, padding, CRC32) and the footer are verified,
+any cut is an error, and every error after the stream header is reported as
+`ReadFailed`. Until zig-fixes2 it copied std's skipped checks on purpose.
 
 ## Safety
 
@@ -73,6 +115,20 @@ real host.
 The CPU-name cut to 32 bytes on Intel Macs is Zig's intended behaviour in
 main (now UTF-8-safe), so vitals-cpp copies it.
 
+Found while porting the catch-up features (7 December 2026):
+
+9. **Fleet top-process name can overflow** (`fleet.zig` `onTop`). The name
+   is cut to 32 code points (`ucut(name, 32)`) and then copied into
+   `top_name: [32]u8`. A process name of 32 multibyte characters is up to
+   128 bytes, which overruns the copy (a panic in a safe build). vitals-cpp
+   cuts at 32 bytes on a UTF-8 boundary, which gives the same text for
+   ASCII names.
+10. **xz block checks are not verified** (Zig std `xz/Decompress.zig`). A
+    corrupt archive whose LZMA2 data still decodes imports wrong values
+    silently, and a truncated archive can import only part of a day without
+    an error. vitals-cpp copied this to keep the output identical; Zig
+    verifies the checks since zig-fixes2, and so does vitals-cpp.
+
 ### Zig bugs from the earlier lists that vitals-cpp avoids
 
 vitals-cpp avoids every bug in `c/docs/COMPARISON.md`,
@@ -102,6 +158,8 @@ the sources mark where the Zig behaviour differed.
 | `fuzz-wal -n 20000` (ASan + UBSan, gpu-box): CRC-valid mutated WALs replayed | 20,000 recovered, 0 crashes |
 | `fuzz-parsers -n 1000000` (ASan + UBSan): mutated protocol frames (`RFrame::decode`), config text and JSON | 141,451 frames, 146,549 configs and 28,402 JSON documents accepted; 0 crashes |
 | `fuzz-chunks -n 50000` (ASan + UBSan): mutated real Zig chunks from gpu-box with the CRC recomputed, so the decoder sees the damage | 7,419 decoded, 42,581 rejected, 0 crashes |
+| `fuzz-xz -n 500000` × 4 seeds (ASan + UBSan, GCC 16, lin-big-omarchy): mutated and truncated xz archives (16 seeds: every check type, multi-block, lc/lp/pb variants, stored chunks, real host-telemetry archives) through the decoder and the archive parser | 2,000,000 inputs, 32,164 decoded, 31,251 parsed, 0 crashes |
+| unit tests under ASan + UBSan after the catch-up | 126 on macOS (clang), 120 on Linux (GCC 16): all pass |
 
 The sanitizers never fired on finished code. The compiler caught one
 dangling reference before the sanitizers had a chance: the first version of
@@ -144,6 +202,29 @@ Compared with C (the closest port):
   - `make_unique` cannot reach a private constructor.
   - Short ASCII CFStrings are tagged pointers, so retain-count tests need
     long strings.
+- **Catch-up friction (panels, mouse, import):**
+  - `-Wextra` includes `-Wmissing-field-initializers` in clang, so partial
+    aggregate initialisation (`Key{Kind::Byte}`, `Hint{...}`) fails under
+    `-Werror`; small constructors or helper lambdas replace Zig's default
+    field values.
+  - GCC 16 rejects `std::span(vec).first(n)` as a constructor argument
+    (class template argument deduction in that position) where clang
+    accepts it; spelling `std::span<const T>` fixes it. Building with both
+    compilers keeps catching these.
+  - The importer's table holds `std::string_view`s into the decompressed
+    text, as Zig's slices do. The first unit test passed a temporary string
+    and ASan caught the use after free; `parse_table(std::string&&) =
+    delete` now makes that a compile error. Zig's arena allocator avoids
+    the question.
+  - Copying Zig's error behaviour (error names, `parseInt` accepting `_`
+    and `+`, the order in which a malformed archive fails) took more care
+    than the decoding itself. `std::expected<T, std::string_view>` carrying
+    the Zig error name kept that simple.
+  - Turning mouse reporting off on every exit path was easy with RAII (the
+    `RawTerm` destructor) plus the signal paths. Resolving host names off
+    the UI thread needed a detached thread and a `shared_ptr` handoff,
+    because `getaddrinfo` cannot be cancelled and the fleet may drop a
+    host while its lookup is still running.
 - **Build speed** is the main cost compared with C: a clean release build
   takes 10.6 s at -j4, and a change to `util.hpp` rebuilds everything. Header-dependency tracking
   (`-MMD`) keeps one-file edits near one second.
@@ -176,6 +257,18 @@ Daemon cost over 60 s, with the installed daemons running side by side:
 Mac CPU figures come from `ps` (10 ms resolution); Linux figures come from
 `/proc/PID/stat` ticks.
 
+After the catch-up (panels, mouse, importer), installed daemons side by
+side, CPU over the same 300 s window, RSS at its end (7 December 2026):
+
+| host | CPU (C++ / Zig) | RSS (C++ / Zig) | before the catch-up, CPU / RSS (C++ / Zig) |
+|---|---|---|---|
+| Mac, M1 Pro (interval 2 s) | 0.16% / 0.16% | 8.5 MB / 9.6 MB | 0.22% / 0.24%, 10.0 MB / 17.1 MB (lifetime averages) |
+| lin-big-omarchy (busy with other builds) | 0.26% / 0.26% | 14.9 MB / 18.8 MB | 0.19% / 0.18%, 14.4 MB / 15.6 MB |
+| lin-omarchy | 0.09% / 0.09% | 7.3 MB / 7.1 MB | not measured |
+
+The process and sensors collectors run only while a client asks for them,
+so an idle daemon costs what it did before.
+
 ## Effort
 
 The port was done in one session. A coordinator wrote the foundation:
@@ -200,6 +293,14 @@ Rough tool-call counts:
 
 Wall time was about 2.5 hours from the first file to the installed daemons,
 not counting the pause.
+
+The catch-up to main (zig-fixes, panels, mouse and scrolling, the
+importer) was one agent in one session, without sub-agents: about 420 tool
+calls and about 1.5 hours of wall time, much of it waiting for agent-coord
+leases on machines shared with the other ports' catch-ups. The TUI work
+(panels and mouse) was the largest part; the xz decoder took little time
+once Zig's decoder had been read, and the differential import test found
+no differences on its first run.
 
 As in the C port, most of the time went to byte-for-byte output: float
 formatting, encoder tie-breaking and TUI layout rules. Very little went to

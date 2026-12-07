@@ -133,6 +133,12 @@ final class LinuxCollector: Collecting {
     private var coreIds = [Int](repeating: 0, count: LX_MAX_CORES)
     private var profileOn = false
     private var profNs = [UInt64](repeating: 0, count: 9)
+    /// every hwmon reading: the sensors panel (on demand), t.board and fan.N
+    private let hw = Hwmon()
+    private var boardId: Int? = nil
+    private var fanIds: [Int] = []
+    private var fanItems: [Int] = []
+    private var battId: Int? = nil
 
     // series ids (-1: not registered)
     private var idCpu = 0, idUsr = 0, idSys = 0, idIow = 0, idNice = 0, idLoad = [0, 0, 0], idMhz = -1
@@ -284,6 +290,60 @@ final class LinuxCollector: Collecting {
         ctScanned = true // coretemp inputs are fixed; map them once
         scanZram(reg)
         scanAmd(reg)
+        scanSensors(reg)
+    }
+
+    /// Board temperatures and chassis fans become series (t.board, fan.N);
+    /// a battery gives batt.w. The rest of hwmon is read only for the panel.
+    private func scanSensors(_ reg: Registry) {
+        hw.scan()
+        hw.scanNs = monoNs()
+        fanIds.removeAll()
+        fanItems.removeAll()
+        for (i, it) in hw.items.enumerated() {
+            if it.board && boardId == nil { boardId = reg.add("t.board", 1) }
+            if it.kind == .fan && it.group == "fans" && fanIds.count < 16 {
+                fanIds.append(reg.add("fan.\(fanIds.count)", 1))
+                fanItems.append(i)
+            }
+        }
+        if battId == nil && linuxBattery() != nil { battId = reg.add("batt.w", 10) }
+    }
+
+    /// A sample value in real units, or nil.
+    private func sval(_ reg: Registry, _ s: Sample, _ id: Int) -> Double? {
+        if id < 0 || id >= reg.count || id >= s.vals.count { return nil }
+        let v = s.vals[id]
+        if v == MISSING { return nil }
+        return Double(v) / Double(reg.list[id].scale)
+    }
+
+    var hasSensors: Bool { true }
+
+    /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`).
+    func sensorList(_ reg: Registry, _ s: Sample, _ out: inout [UInt8]) {
+        hw.refreshAll(monoNs())
+        hw.write(&out)
+        if rapl.mode != .none {
+            sensorRow(&out, "cpu", "CPU package", "W", sval(reg, s, idPkg), nil)
+            sensorRow(&out, "cpu", "CPU cores", "W", sval(reg, s, idCore), nil)
+        }
+        if let nv = nv {
+            for i in 0..<nv.n {
+                let ids = nvIds[i]
+                let name = nv.names[i]
+                sensorRow(&out, "gpu", "\(name) temperature", "C", sval(reg, s, ids[6]), nil)
+                sensorRow(&out, "gpu", "\(name) fan", "%", sval(reg, s, ids[10]), 100)
+                sensorRow(&out, "gpu", "\(name) power", "W", sval(reg, s, ids[4]), sval(reg, s, ids[5]))
+            }
+        }
+        for a in amd where a.apu {
+            sensorRow(&out, "power", "APU package", "W", sval(reg, s, a.ids[5]), nil)
+            sensorRow(&out, "power", "APU CPU", "W", sval(reg, s, a.ids[6]), nil)
+            sensorRow(&out, "power", "APU SoC", "W", sval(reg, s, a.ids[7]), nil)
+            sensorRow(&out, "power", "APU GFX", "W", sval(reg, s, a.ids[8]), nil)
+        }
+        if let b = linuxBattery() { b.write(&out) }
     }
 
     private func scanDisks(_ reg: Registry) {
@@ -464,6 +524,12 @@ final class LinuxCollector: Collecting {
             }
         }
         if let v = mhzLast, idMhz >= 0 { s.setF(idMhz, 1, v) }
+        if slowTick { hw.refreshStored() }
+        if let bid = boardId, let v = hw.boardMax() { s.set(bid, sat64(v.rounded())) }
+        for (k, item) in fanItems.enumerated() {
+            if let v = hw.valueAt(item) { s.set(fanIds[k], sat64(v.rounded())) }
+        }
+        if let bid = battId, let b = linuxBattery(), let w = b.watts { s.setF(bid, 10, w) }
         mark(0, &pt)
 
         if rapl.mode != .none {
@@ -734,6 +800,12 @@ final class LinuxCollector: Collecting {
         case .direct: out += "rapl=direct\n"
         case .none: break
         }
+        for (k, item) in fanItems.enumerated() {
+            let it = hw.items[item]
+            out += "fan.\(k)=\(it.label)\n"
+            if let x = it.max { out += "fan.\(k).max=\(zf(x, 0))\n" }
+        }
+        out += "sensors=1\n"
         if nvPaged > 0 { out += "nvml_paged_kib=\(nvPaged / 1024)\n" }
     }
 

@@ -1,7 +1,10 @@
 # vitals-swift compared with vitals (Zig), vitals-rs (Rust), vitals-odin and vitals-c
 
 vitals-swift is a port of vitals (Zig) to Swift. It started from 783f5bc and
-was brought up to main 8ac1005, including the 8b786d5 hardening merge. It
+was brought up to main 8ac1005, including the 8b786d5 hardening merge. The
+parity target is now Zig `main` (75c4048): the zig-fixes behaviours, the
+process and sensors panels (zig-panels) and mouse, touch and scrolling
+(zig-mouse) are ported; see "Catching up with main" below. It
 uses only the Swift standard library, libc (`Darwin`, `Glibc`, `Musl`) and
 OS frameworks. There are no packages and no Foundation imports. This document
 records what the port showed.
@@ -40,7 +43,7 @@ Fuzzing found no traps in the finished code:
 
 | run | result |
 |---|---|
-| unit tests (20 XCTest cases, macOS and Linux) | pass |
+| unit tests (48 XCTest cases, macOS and Linux) | pass |
 | `fuzz-chunks`, 200 000 mutations of real chunks (release) | 0 traps; 172 005 rejected as corrupt |
 | `fuzz-wal`, 20 000 WALs with CRC-valid mutated records | 0 traps; all recovered |
 | hostile fake daemon (7 scenarios × 14 TUI modes) and 40 s of keys and resizes in a pty | no traps, no spinning |
@@ -58,9 +61,65 @@ Beyond the lists in `c/docs/COMPARISON.md` and the fixes in 8b786d5:
    `IOReportCreateSubscription` returns through its out parameter is never
    released. 8b786d5 fixed the subscription itself, not this dictionary.
 
+Found while porting the panels and fleet changes (Swift copies the
+visible behaviour, so dumps stay identical):
+
+3. **Fleet top-process name can overflow its buffer.** `onTop`
+   (src/fleet.zig) copies `ucut(name, 32)` into a 32-byte array, but
+   `ucut` counts code points: a name of 32 multi-byte characters from the
+   wire is up to 128 bytes. That panics in safe builds and writes past the
+   buffer in ReleaseFast.
+4. **Process box header misaligned without the pid column.** Below 35
+   columns the rows shift left by the dropped pid column, but the header
+   draws the other column titles at x = 0 and then writes "Program" over
+   them.
+5. **Process scans continue in the classic view.** `pv.want_procs` is
+   reset only when the btop view draws, so after `b` to classic the TUI
+   keeps sending `p` requests (and the daemon keeps scanning) every
+   interval.
+
 The xz decoder in Zig's standard library and the one written here agree on
 every test archive. Zig reports a damaged stream header as `WrongChecksum`;
 Swift uses the same error names.
+
+## Catching up with main
+
+The second session brought the port from 8ac1005 to Zig main 75c4048:
+zig-fixes, the process and sensors panels (daemon and TUI) and mouse,
+touch and scrolling.
+
+| check | result |
+|---|---|
+| `--dump` against `vitals-zig` over fake daemons with fixed process and sensor answers: btop at 30 sizes × 3 privacy levels × 3 hosts (panels with estimated energy, panels without, a daemon without panels), sort keys, `o`, wheel and `--scroll` on tall pages, classic, jobs, fleets of 40 and 300 hosts with scrolling | 1018 of 1018 identical |
+| pty check: mouse modes on at start, off before the main screen on `q`, `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, `SIGSEGV` and `^Z`, on again after it; nothing with `--no-mouse` or `mouse = false` | pass (Zig passes the same script) |
+| unit tests (48 XCTest cases, macOS and Linux with Swift 6.2.1) | pass |
+
+Friction met:
+
+- **No Foundation means no threads or atomics library.** The fleet's DNS
+  lookups run on a raw `pthread`. The lookup and the UI share a
+  `pthread_mutex`, and `Unmanaged.passRetained` lets whichever side
+  finishes last free the state, where Zig frees by an atomic flag.
+- **Signal handlers and `^Z`.** Restoring the terminal from a signal
+  handler cannot touch Swift objects, so the terminal state (fds, saved
+  termios, whether the mouse is on) and the byte sequences live in
+  `UnsafeMutablePointer` storage set up before the handlers. Handlers must
+  be top-level functions to convert to `@convention(c)`; a captured
+  closure does not.
+- **Swift traps are signals Zig does not have.** A failed precondition or
+  overflow raises `SIGTRAP` (`SIGILL` on some targets), so the crash
+  handler also restores the terminal on `SIGTRAP`.
+- **Sort stability.** Zig's process and sensor sorts are stable; Swift's
+  `sort` is not documented to be. Both comparisons break ties by input
+  order so the rows match Zig exactly.
+- **Byte versus character indexing.** Command lines are cut and compared
+  by bytes in Zig; `String` indexing is by grapheme, so `argsTail` and the
+  name cut work on `utf8` views.
+- **`main.swift` globals are not initialised under XCTest**: top-level
+  `let`s there run as main's code, so a test calling `splitArgs` read an
+  empty set and crashed. They became `static let`s, which are lazy.
+- **NSObject names inside tests.** In an `XCTestCase` subclass `bind`
+  is NSObject's method, not libc's; tests call it through a free function.
 
 ## What Swift made easier
 
@@ -158,6 +217,20 @@ Zig daemons were also serving TUI clients:
 | gpu-box, NVIDIA + RAPL + jobs | 0.15% / 0.40% | 18.0 MB / 22.5 MB |
 | nas, AMD APU + ZFS | 0.12% / 0.33% | 35.5 MB / 33.1 MB |
 
+After the panels port (the daemon now answers `p`/`n` requests and drops
+idle clients), over 120 s with both installed daemons side by side, no
+client asking for processes:
+
+| host | before: CPU / RSS (Swift vs Zig) | after: CPU / RSS (Swift vs Zig) |
+|---|---|---|
+| Mac, M1 Pro | 0.21% / 10.7 MB vs 0.21% / 17.2 MB | 0.17% / 11.8 MB vs 0.16% / 21.8 MB |
+| lin-big-omarchy (gpu-box) | 0.28% / 18.7 MB vs 0.29% / 16.5 MB | 0.26% / 20.0 MB vs 0.83% / 18.8 MB |
+| lin-omarchy | 0.11% / 10.4 MB vs 0.08% / 8.6 MB | 0.10% / 10.5 MB vs 0.19% / 7.1 MB |
+
+The Zig daemon's Linux figures vary between samples (0.29% then 0.83% on
+gpu-box), most likely with the TUI clients it serves; Swift's own cost did
+not change.
+
 `bench-sample` per sample: 514–535 µs Swift against 562–719 µs Zig on the
 Mac, and 493–558 µs against 514–571 µs on Linux. `bench-jobs` with 4 live
 jobs: 2028 µs against 2288 µs.
@@ -187,3 +260,10 @@ decoders used them. The most expensive surprise was the second compiler:
 code accepted by Swift 6.4 did not build with 6.2.1 on Linux. The other was
 that SwiftPM's release builds are whole-module, which makes release
 iteration slow.
+
+The catch-up to main (zig-fixes, panels, mouse) ran as one agent without
+sub-agents, over two context windows. Most of the time again went to dump
+parity: building fake daemons with fixed process and sensor answers so 1018
+dumps could be compared byte for byte, and matching Zig's stable sorts and
+byte-based cuts. The slowest steps were waiting for shared build and test
+capacity on both machines.

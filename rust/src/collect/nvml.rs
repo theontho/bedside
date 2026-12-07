@@ -97,12 +97,36 @@ unsafe fn sym<T>(lib: *mut c_void, name: &CStr) -> Option<T> {
 impl Nvml {
     pub fn load() -> Option<Nvml> {
         // SAFETY: every symbol is cast to the signature documented in nvml.h;
-        // the library handle is never closed, so the pointers stay valid.
+        // a library that found a GPU is never closed, so the pointers stay
+        // valid. As in Zig, a library that finds no GPU is shut down and
+        // unloaded: on a host with NVIDIA's userspace but no NVIDIA GPU,
+        // nvmlInit's ~18 MiB would otherwise stay resident in the daemon.
         unsafe {
+            // no NVIDIA kernel driver: nvmlInit would fail, and it loads
+            // libcuda first, which stays mapped after dlclose (as Zig)
+            if libc::access(c"/proc/driver/nvidia/version".as_ptr(), libc::F_OK) != 0 {
+                return None;
+            }
             let lib = libc::dlopen(c"libnvidia-ml.so.1".as_ptr(), libc::RTLD_LAZY);
             if lib.is_null() {
                 return None;
             }
+            let nv = Self::load_from(lib);
+            if nv.is_none() {
+                if let Some(shutdown) = sym::<unsafe extern "C" fn() -> Ret>(lib, c"nvmlShutdown") {
+                    // harmless when nvmlInit failed or never ran (NOT_INITIALIZED)
+                    shutdown();
+                }
+                libc::dlclose(lib);
+            }
+            nv
+        }
+    }
+
+    /// # Safety
+    /// `lib` is a live dlopen handle of libnvidia-ml.
+    unsafe fn load_from(lib: *mut c_void) -> Option<Nvml> {
+        unsafe {
             let init: unsafe extern "C" fn() -> Ret = sym(lib, c"nvmlInit_v2")?;
             let f = F {
                 count: sym(lib, c"nvmlDeviceGetCount_v2")?,
@@ -151,7 +175,8 @@ impl Nvml {
                 s = s.strip_prefix("NVIDIA ").unwrap_or(s);
                 s = s.strip_prefix("GeForce ").unwrap_or(s);
                 let mut s = s.to_string();
-                s.truncate(63);
+                let n = crate::sys::str_prefix(&s, 63).len();
+                s.truncate(n);
                 nv.devs.push(h);
                 nv.names.push(s);
                 nv.last_putil_ts.push(0);
@@ -177,9 +202,8 @@ impl Nvml {
         let mut prev_nv = false;
         let mut total = 0;
         for l in maps.lines() {
-            let mut f = l.split(' ').filter(|s| !s.is_empty());
-            let Some(range) = f.next() else { continue };
-            let path = f.nth(4).unwrap_or("");
+            let Some(range) = l.split(' ').next() else { continue };
+            let path = maps_path(l);
             let Some((lo, hi)) = range.split_once('-') else { continue };
             let (Ok(lo), Ok(hi)) = (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16)) else { continue };
             if path.is_empty() && prev_nv && hi - lo >= 1 << 20 {
@@ -292,5 +316,36 @@ impl Nvml {
         let newest = out[..cnt].iter().map(|p| p.timestamp).max().unwrap_or(0);
         self.last_putil_ts[i] = self.last_putil_ts[i].max(newest);
         cnt
+    }
+}
+
+/// The path of a /proc/self/maps line: everything after the five fields
+/// (address, perms, offset, dev, inode), spaces included.
+fn maps_path(line: &str) -> &str {
+    let b = line.as_bytes();
+    let mut i = 0;
+    for _ in 0..5 {
+        while i < b.len() && b[i] == b' ' {
+            i += 1;
+        }
+        while i < b.len() && b[i] != b' ' {
+            i += 1;
+        }
+    }
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    &line[i..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_path_keeps_spaces() {
+        assert_eq!(maps_path("7f00-7f10 r-xp 00000000 103:02 1234   /opt/my libs/libnvidia-ml.so.1"), "/opt/my libs/libnvidia-ml.so.1");
+        assert_eq!(maps_path("7f00-7f10 rw-p 00000000 00:00 0 "), "");
+        assert_eq!(maps_path("7f00-7f10 rw-p 00000000 00:00 0"), "");
     }
 }

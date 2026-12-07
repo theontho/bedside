@@ -33,6 +33,44 @@ proc sysctlbyname*(name: cstring, oldp: pointer, oldlenp: ptr csize_t, newp: poi
                    newlen: csize_t): cint {.importc, cdecl.}
 proc proc_listallpids*(buf: pointer, size: cint): cint {.importc, cdecl.}
 proc proc_name*(pid: cint, buf: pointer, size: uint32): cint {.importc, cdecl.}
+proc proc_pid_rusage*(pid: cint, flavor: cint, buf: pointer): cint {.importc, cdecl.}
+proc proc_pidinfo*(pid: cint, flavor: cint, arg: uint64, buf: pointer, size: cint): cint {.importc, cdecl.}
+
+type
+  TimebaseInfo* = object
+    numer*, denom*: uint32
+
+  RusageV6* = object
+    ## struct rusage_info_v6: a 16-byte UUID, then u64 fields. f[k] is the
+    ## k-th u64: 0 user_time, 1 system_time (mach absolute units), 7
+    ## phys_footprint, 8 proc_start_abstime, 16/17 diskio bytes read/written,
+    ## 31 billed_energy, 40 energy_nj. Sized past every SDK's v6.
+    uuid*: array[16, uint8]
+    f*: array[80, uint64]
+
+  BsdShortInfo* = object
+    ## struct proc_bsdshortinfo (PROC_PIDTBSDSHORTINFO = 13), 64 bytes.
+    pid*, ppid*, pgid*, status*: uint32
+    comm*: array[16, char]
+    flags*, uid*, gid*, ruid*, rgid*, svuid*, svgid*, rfu*: uint32
+
+static: doAssert sizeof(BsdShortInfo) == 64
+
+proc mach_timebase_info*(info: ptr TimebaseInfo): KernReturn {.importc, cdecl.}
+
+proc listAllPids*(buf: var seq[cint]): int =
+  ## Every pid, in a buffer grown to what the kernel reports (plus slack for
+  ## processes started meanwhile; a full buffer is grown and asked again).
+  ## Returns the count (buf[0 ..< result]).
+  while true:
+    let need = int(proc_listallpids(nil, 0))
+    let want = max(need, 64) + 64
+    if buf.len < want: buf.setLen(want + want div 4)
+    let n = int(proc_listallpids(addr buf[0], cint(buf.len * sizeof(cint))))
+    if n <= 0: return 0
+    if n < buf.len: return n
+    buf.setLen(buf.len * 2)
+
 proc if_indextoname*(index: cuint, name: cstring): cstring {.importc, cdecl.}
 proc notify_register_check*(name: cstring, token: ptr cint): uint32 {.importc, cdecl.}
 proc notify_get_state*(token: cint, state: ptr uint64): uint32 {.importc, cdecl.}
@@ -242,6 +280,50 @@ proc keyInfo*(s: Smc, key: uint32, info: var SmcInfo): bool =
   var o: SmcKeyData
   if not s.call(SmcKeyData(key: key, data8: 9), o): return false
   info = (o.infoSize, o.infoType)
+  true
+
+proc keyAt*(s: Smc, index: uint32, key: var uint32): bool =
+  ## The key at `index` (0 .. keyCount), for enumeration.
+  var o: SmcKeyData
+  if not s.call(SmcKeyData(data8: 8, data32: index), o): return false
+  key = o.key
+  true
+
+proc keyCount*(s: Smc): uint32 =
+  ## Number of keys ('#KEY', big-endian ui32).
+  var inf: SmcInfo
+  if not s.keyInfo(fourcc("#KEY"), inf): return 0
+  var o: SmcKeyData
+  if not s.call(SmcKeyData(key: fourcc("#KEY"), infoSize: inf.size, infoType: inf.ty, data8: 5), o): return 0
+  uint32(o.bytes[0]) shl 24 or uint32(o.bytes[1]) shl 16 or uint32(o.bytes[2]) shl 8 or uint32(o.bytes[3])
+
+proc numericType*(info: SmcInfo): bool =
+  if info.ty == fourcc("flt "): info.size == 4
+  elif info.ty == fourcc("sp78") or info.ty == fourcc("fpe2") or info.ty == fourcc("ui16"): info.size == 2
+  elif info.ty == fourcc("ui8 "): info.size == 1
+  elif info.ty == fourcc("ui32"): info.size == 4
+  else: false
+
+proc readFloat*(s: Smc, key: uint32, info: SmcInfo, v: var float32): bool
+
+proc readValue*(s: Smc, key: uint32, info: SmcInfo, v: var float64): bool =
+  ## Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78'
+  ## (Intel temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'.
+  if not numericType(info): return false
+  if info.ty == fourcc("flt "):
+    var f: float32
+    if not s.readFloat(key, info, f): return false
+    v = float64(f)
+    return true
+  var o: SmcKeyData
+  if not s.call(SmcKeyData(key: key, infoSize: info.size, infoType: info.ty, data8: 5), o): return false
+  let b = o.bytes
+  if info.ty == fourcc("sp78"): v = float64(cast[int16](uint16(b[0]) shl 8 or uint16(b[1]))) / 256
+  elif info.ty == fourcc("fpe2"): v = float64(uint16(b[0]) shl 8 or uint16(b[1])) / 4
+  elif info.ty == fourcc("ui8 "): v = float64(b[0])
+  elif info.ty == fourcc("ui16"): v = float64(uint16(b[0]) shl 8 or uint16(b[1]))
+  elif info.ty == fourcc("ui32"): v = float64(uint32(b[0]) shl 24 or uint32(b[1]) shl 16 or uint32(b[2]) shl 8 or uint32(b[3]))
+  else: return false
   true
 
 proc readFloat*(s: Smc, key: uint32, info: SmcInfo, v: var float32): bool =

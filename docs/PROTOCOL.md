@@ -19,8 +19,27 @@ payload[len - 1]
 `str16` = `u16 n` followed by `n` bytes of UTF-8. A client may pipeline
 requests; responses come in request order, interleaved with live frames if
 the client subscribed. Errors produce an `E` frame instead of the expected
-response. Clients that send malformed frames are disconnected; so are clients
-whose unread output exceeds 8 MiB. At most 64 clients are served.
+response. Clients that send malformed frames (len 0 or over 1 MiB) are
+disconnected.
+
+Limits:
+
+- **Response size.** No response is larger than 16 MiB. A query whose `R`
+  frame would be larger (16 bytes per bucket per series, plus names) gets
+  `E TooLarge`; one over 200 000 buckets, or with times outside ±2^62 s or
+  `end <= start`, gets `E BadRange`. The CLI applies the same rule to
+  `--since`/`--until` when it reads the data files itself.
+- **Back-pressure.** While more than 8 MiB of a client's output is unread,
+  the daemon stops reading that client's requests (pipelined requests wait
+  in the socket); it answers them once the client has read enough. So one
+  answer of up to 16 MiB always goes out whole, beyond the 8 MiB backlog.
+  A subscriber whose unread output passes 8 MiB (it stopped reading the
+  live stream) is disconnected.
+- **Clients.** At most 64 clients are served. A client that has not
+  subscribed and for 30 s has neither sent a request nor read any output is
+  disconnected. When all 64 slots are taken, a new connection displaces the
+  longest-idle client that has not subscribed; only if all 64 are
+  subscribed is the new connection closed at once.
 
 ## Requests
 
@@ -31,6 +50,87 @@ whose unread output exceeds 8 MiB. At most 64 clients are served.
 | `q`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `R` |
 | `j`  | jobs        | i64 since (0 = live jobs only) | `J` |
 | `k`  | job series  | str16 key (lease id such as `L123`, or cgroup unit name) | `R` (tier `job`) |
+| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy), u16 n | `P` |
+| `n`  | sensors     | none | `N` |
+
+`p` and `n` are newer than protocol version 1 itself. A daemon that serves
+them says so in its info (`procs=…`, `sensors=1`); clients must not send
+them otherwise, since an older daemon answers an unknown request with `E`.
+Clients of an older daemon simply show no process or sensors box.
+
+### Processes (`p` → `P`)
+
+The daemon reads processes only while someone asks: a `p` request starts a
+10-second window in which the daemon rescans every 2 s (rates are averaged
+over that window); after it the daemon stops reading `/proc` (or
+`proc_pid_rusage`) altogether. Asking more often than every 2 s returns the
+same scan. The first answer
+after a pause has no rates yet (`window=0`, rate columns `-`); ask again a
+second later. Process data is **live only**: nothing is stored.
+
+`P` is text. Header lines `key=value` up to an empty line (unknown keys must
+be ignored), then one row per process, tab-separated, sorted by the key
+(descending), at most n rows:
+
+```
+sort=cpu                       the key actually used (an unsupported key falls back to cpu)
+keys=cpu,mem,disk,energy       sort keys this host supports (net only where per-process
+                               network counters exist: macOS with nettop)
+energy=est|measured            measured: macOS per-process energy (rusage ri_energy_nj);
+                               est: Linux, CPU-time share × CPU package power (RAPL/APU)
+procs=412                      processes seen
+unreadable=3                   processes whose counters could not be read (other users' on macOS)
+window=2.00                    seconds the rates are averaged over (0: first scan, no rates)
+
+pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
+```
+
+A field that is not available is `-` (e.g. disk I/O of another user's process
+on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
+`mem` is resident memory (Linux `statm` resident pages; macOS
+`ri_phys_footprint`). `args` is the command line (spaces between arguments)
+and is sent only to Unix-socket clients unless `[api] proc_args = "all"`
+(`"none"` never sends it): command lines can carry secrets and the TCP API
+has no authentication. More columns may be appended; clients must ignore
+them.
+
+### Sensors (`n` → `N`)
+
+`N` is text: header lines (`t=<unix seconds>`, unknown keys ignored), an
+empty line, then one row per reading:
+
+```
+group  label  unit  value  [max]
+cpu    k10temp Tctl   C    71.50   95
+fans   nct6798 fan2   rpm  1203    2400
+battery  State  (empty unit)  charging        text value
+```
+
+Groups: `cpu`, `gpu`, `soc`, `memory`, `drives`, `battery`, `fans`, `board`,
+`power`, `other`, `voltage`, `current` (clients sort unknown groups last).
+Units: `C`, `rpm`, `V`, `A`, `W`, `%`, `mAh`, `Wh`, `min`, `cycles`, or empty
+for a text value. `max` is a meter's upper bound when known (critical
+temperature, fan maximum, design capacity, 100 for percentages).
+
+Sources:
+
+- **Linux**: every hwmon `temp*/fan*/in*/curr*/power*_input` (power
+  `_average` when there is no `_input`), labelled `<chip> <label>` (nvme and
+  drivetemp chips by their device); readings outside plausible ranges (0,
+  −273 °C) are dropped. RAPL package/core power, NVIDIA temperature/fan/power
+  (NVML), AMD APU power, and the first `power_supply` of type Battery (charge,
+  state, health, cycles, power, voltage, current, temperature, time left).
+  Read at most every 2 s (drive sensors every 10 s) while asked.
+- **macOS**: every SMC key `T*`, `P*`, `V*`, `I*` of a numeric type, found by
+  enumerating the SMC once (about 0.4 s, at the first `n`), grouped by the
+  key's prefix (`Tp`/`Te` P/E cores, `Tg` GPU, `Tm` memory, `Ts` SoC, `TB`
+  battery, `TH` SSD, `Ta` airflow, `TW` Wi-Fi); absent sensors (≤ 10 °C) and
+  limits (round values ≥ 100 W) are dropped. Labels keep the raw key since
+  the meaning of most keys is undocumented. Fans (`F<n>Ac`, max `F<n>Mx`) and
+  the battery (AppleSmartBattery: charge, state, health from
+  `AppleRawMaxCapacity`/`DesignCapacity`, cycles, power, voltage, current,
+  temperature, time remaining, adapter watts). Temperatures re-read at most
+  every 10 s, rails every 30 s (each SMC read costs ~90 µs).
 
 ### Query semantics
 
@@ -51,6 +151,8 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `L`  | live sample | i64 t, u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
 | `R`  | result | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, nb × (i32 n, i32 min, i32 avg, i32 max) |
 | `J`  | jobs | JSON: `{"live":[...],"done":[...]}` |
+| `P`  | processes | text (see "Processes") |
+| `N`  | sensors | text (see "Sensors") |
 | `E`  | error | text (error name) |
 
 In `R`, a bucket with `n = 0` has `min = avg = max = NONE`. Values are
@@ -94,6 +196,9 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
 | `jobs` | `1` | per-job tracking is active |
+| `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
+| `sensors` | `1` | the daemon answers `n` |
+| `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 
 Unknown keys must be ignored.
 
@@ -145,6 +250,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.sys` | W | 10 | whole Mac, battery controller |
 | `p.wall` | W | 10 | smart plug |
 | `batt` | % | 1 | battery charge; `ac` 1 on external power |
+| `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage; every 10 s on macOS) |
+| `fan.N` | rpm | 1 | chassis fans: macOS SMC `F<N>Ac` (every 10 s), Linux hwmon fans of board/EC chips (`fanN_input`, up to 16); labels in info |
+| `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `procs`, `ag.claude`, `ag.codex`, `ag.node` | | 1 | every 30 s |
 

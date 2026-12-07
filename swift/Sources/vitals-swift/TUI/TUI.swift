@@ -15,6 +15,28 @@ struct TUIOptions {
     var style: String? = nil
     var privacy: UInt8 = 0
     var fleet = false
+    var noMouse = false
+    var dumpKeys: String? = nil
+    var dumpScroll = 0
+}
+
+/// "WxH" for --dump: nil when malformed or over 900x1000 (a row must fit
+/// the Zig build's line buffer); "0x0" is an empty frame.
+func parseDumpSize(_ spec: String) -> (Int, Int)? {
+    let b = Array(spec.utf8)
+    guard let x = b.firstIndex(of: UInt8(ascii: "x")) else { return nil }
+    func num(_ s: ArraySlice<UInt8>) -> Int? {
+        if s.isEmpty || s.count > 18 { return nil }
+        var v = 0
+        for c in s {
+            guard c >= 48 && c <= 57 else { return nil }
+            v = v * 10 + Int(c - 48)
+        }
+        return v
+    }
+    guard let w = num(b[..<x]), let h = num(b[(x + 1)...]) else { return nil }
+    if w > 900 || h > 1000 { return nil }
+    return (w, h)
 }
 
 let HIST = 600
@@ -67,6 +89,30 @@ func cut(_ s: String, _ n: Int) -> String {
     if u.count <= n { return s }
     return String(String.UnicodeScalarView(u.prefix(n)))
 }
+
+/// At most `max` UTF-8 bytes of `s`, ending on a character boundary (Zig's
+/// sys.utf8Prefix, for text copied into a fixed buffer there).
+func utf8Cut(_ s: String, _ max: Int) -> String {
+    let b = Array(s.utf8)
+    if b.count <= max { return s }
+    return String(decoding: utf8PrefixBytes(b, max), as: UTF8.self)
+}
+
+/// `s` as Zig's sys.fmtCut formats it into a buffer of `max` bytes: text
+/// that does not fit is cut rather than dropped, to the longest prefix that
+/// ends on a character boundary and leaves room for "…" (3 bytes), then "…".
+/// Under 3 bytes only the cut prefix is kept.
+func fmtCut(_ s: String, _ max: Int) -> String {
+    let b = Array(s.utf8)
+    if b.count <= max { return s }
+    if max < 3 { return String(decoding: utf8PrefixBytes(b, Swift.max(max - 1, 0)), as: UTF8.self) }
+    return String(decoding: utf8PrefixBytes(b, max - 3), as: UTF8.self) + "\u{2026}"
+}
+
+/// Bytes kept of a status line message: a longer one keeps its first
+/// statusMax - 3 bytes (cut on a character boundary) and "…" (as the Zig
+/// TUI's 512-byte status buffer).
+let statusMax = 512
 
 /// Zig `{d:N.P}`: right-aligned in N columns.
 @inline(__always) func zfw(_ v: Double, _ w: Int, _ p: Int) -> String { lpad(zf(v, p), w) }
@@ -432,6 +478,7 @@ struct LocalSampler {
     let reg: Registry
     let col: Collector
     let sample: Sample
+    let procs: ProcScanner
 }
 
 /// What a cached layout depends on; any change re-plans from scratch.
@@ -540,7 +587,10 @@ final class TState {
     var zDirty = true
     var zLastNs: UInt64 = 0
     var lastT: Int64 = 0
-    var status = ""
+    /// The status line: cut with "…" past statusMax bytes (fmtCut).
+    var status = "" {
+        didSet { if status.utf8.count > statusMax { status = fmtCut(status, statusMax) } }
+    }
     var showJobs = false
     let jobs = JobsView()
     var intervalS: UInt32 = 1
@@ -568,6 +618,41 @@ final class TState {
     var wantConnect = false
     /// Draw and flush now (set by the interactive app).
     var paintNow: (() -> Void)? = nil
+    /// an escape sequence cut at the end of a read, and when a lone ESC was
+    /// held back
+    var keyPend: [UInt8] = []
+    var keyPendNs: UInt64 = 0
+    /// The status line says "reconnected; waiting for data" until a live
+    /// frame arrives.
+    var awaitLive = false
+    /// process and sensors boxes (btop view): answers and key state
+    let pv = PanelState()
+    /// `o`: the process/sensors boxes off where they are on by default
+    /// (wide, narrow, strip) and on where they are off (medium)
+    var panelsFlip = false
+    /// clickable areas of the last frame
+    var hits = Hits()
+    /// host view page taller than the window (narrow btop layouts that
+    /// would drop or squeeze boxes): first row shown, the largest first row
+    /// (0: the page fits), rows shown
+    var vscroll = 0
+    var vmax = 0
+    var vpage = 0
+    /// the tall page is drawn here, then its visible rows are copied
+    let vscr = Screen()
+    /// the process box has rows on screen this frame
+    var procsOnScreen = false
+    /// a left-button press: a click on release if it did not move, a drag
+    /// (touch scrolling) if it did
+    struct Press {
+        var x: Int, y: Int, lastY: Int
+        var moved: Bool
+        var acc: Int
+        var target: Act?
+    }
+    var press: Press? = nil
+    /// the screen size of the last frame (panelsAvail)
+    var scrW = 0, scrH = 0
 
     init(_ cfg: Config) {
         self.cfg = cfg
@@ -613,6 +698,7 @@ final class TState {
     func switchState() -> Int64? {
         saveHost()
         jobs.reset()
+        pv.reset()
         let since = restoreHost(hostI)
         cachedAt = since ?? 0
         if since == nil {
@@ -686,6 +772,9 @@ final class TState {
     /// painted while the connection is made.
     func connectHost() {
         conn = nil
+        // a retry after a lost or failed connection (the status line says
+        // so): keep saying it until data arrives, not a plain "loading…"
+        let retry = !status.isEmpty && loaded == hostI
         let since = switchState()
         if tty {
             connecting = true
@@ -696,6 +785,8 @@ final class TState {
         connecting = false
         if let cn = cn {
             connected(cn)
+            awaitLive = retry
+            if retry { status = "reconnected; waiting for data from \(hostName())…" }
             if tty { paintNow?() }
             prefill(since)
             applyPendLive()
@@ -716,12 +807,13 @@ final class TState {
         if local != nil { return }
         let reg = Registry()
         guard let col = try? Collector(reg) else { return }
-        let l = LocalSampler(reg: reg, col: col, sample: Sample())
+        let l = LocalSampler(reg: reg, col: col, sample: Sample(), procs: ProcScanner())
         intervalS = cfg.interval
         var ib = "host=\(hostname())\nsource=local\n"
         l.sample.reset(reg.count, now())
         col.sample(reg, l.sample)
         col.info(&ib)
+        ib += "procs=\(l.procs.keysText)\n"
         if let p = cfg.pricePerKwh { ib += "price_per_kwh=\(zf(p))\ncurrency=\(cfg.currency)\n" }
         ib += "baseline_watts=\(zf(cfg.baselineWatts))\npsu_efficiency=\(zf(cfg.psuEfficiency))\n"
         info.setText(ib)
@@ -740,6 +832,20 @@ final class TState {
         haveData = true
         lastT = l.sample.t
         pushHist()
+        localPanels()
+    }
+
+    /// Standalone mode: the process and sensors boxes from in-process readers.
+    func localPanels() {
+        guard let l = local else { return }
+        if !pv.wantProcs && !pv.wantSensors { return }
+        let cpuW = dir.get("p.pkg") ?? dir.get("p.apu.cpu")
+        pv.localRefresh(l, cpuW)
+    }
+
+    /// Which boxes the btop layout has for this host.
+    func boxOpts(_ hasPower: Bool) -> BoxOpts {
+        BoxOpts(hasPower: hasPower, procs: supportsProcs(info), sensors: supportsSensors(info), flip: panelsFlip)
     }
 
     /// Load history for every graphed series, then seed values still missing
@@ -815,6 +921,8 @@ final class TState {
             case Resp.info: info.set(p)
             case Resp.jobs: jobs.onJobs(p)
             case Resp.result: onResult(p)
+            case Resp.procs: pv.onProcs(p)
+            case Resp.sensors: pv.onSensors(p)
             default: break
             }
         }
@@ -830,6 +938,10 @@ final class TState {
             lastT = t
             haveData = true
             cachedAt = 0
+            if awaitLive {
+                awaitLive = false
+                status = ""
+            }
             pushHist()
         }
     }
@@ -970,22 +1082,53 @@ final class TState {
     // ------------------------------------------------------------ keys
 
     /// Returns true when the screen needs a redraw.
-    func onKeys(_ keys: ArraySlice<UInt8>) -> Bool {
-        let k = Array(keys)
+    func onKeys(_ keysIn: ArraySlice<UInt8>) -> Bool {
+        // a lone ESC held from a read long ago was typed: drop it, so the
+        // next key is not read as alt+key
+        if keyPend.count == 1 && monoNs() > keyPendNs && monoNs() - keyPendNs > ESC_JOIN_NS { keyPend = [] }
+        // a sequence cut by the previous read comes first
+        var keys: [UInt8]
+        if !keyPend.isEmpty {
+            keys = keyPend + keysIn.prefix(KEY_PEND_MAX + READ_MAX - keyPend.count)
+            keyPend = []
+        } else {
+            keys = Array(keysIn)
+        }
         var changed = false
         var i = 0
-        while i < k.count {
-            let c = k[i]
-            i += 1
-            if c == 0x1b && i + 1 < k.count && k[i] == UInt8(ascii: "[") {
-                let a = k[i + 1]
-                i += 2
-                switch a {
-                case UInt8(ascii: "D"): scroll(1)
-                case UInt8(ascii: "C"): scroll(-1)
-                case UInt8(ascii: "Z"): prevHost()
-                default: continue
-                }
+        loop: while i < keys.count {
+            // a read that ends in ESC may have cut a sequence (a burst of
+            // wheel reports): keep the ESC for the next read, which joins it
+            // if it comes at once (a typed ESC does nothing either way)
+            if keys[i] == 0x1b && i + 1 == keys.count {
+                keyPend = [0x1b]
+                keyPendNs = monoNs()
+                break
+            }
+            let (pk, len) = parseKey(keys[i...])
+            let c: UInt8
+            switch pk {
+            case .byte(let b): c = b
+            case .mouse(let m):
+                i += len
+                if onMouse(m) { changed = true }
+                continue loop
+            case .incomplete:
+                // wait for the rest (terminals write a sequence at once, so
+                // this is a read boundary, not a typed ESC)
+                if len <= KEY_PEND_MAX { keyPend = Array(keys[i..<(i + len)]) }
+                break loop
+            case .ignored:
+                i += len
+                continue loop
+            case .csi, .ss3:
+                i += len
+                if onSequence(pk) { changed = true }
+                continue loop
+            }
+            i += len
+            // process box sort keys (only those the host offers, only while shown)
+            if pv.wantProcs && !showJobs && !showFleet && pv.onKey(c, info) {
                 changed = true
                 continue
             }
@@ -1011,12 +1154,17 @@ final class TState {
                 layout.valid = false
                 if mode != .live { zDirty = true }
             case UInt8(ascii: "s"), UInt8(ascii: "S"): netSync.toggle()
+            case UInt8(ascii: "o"), UInt8(ascii: "O"):
+                if style != .btop || !panelsAvail() { continue }
+                panelsFlip.toggle()
+                pv.scroll = 0
             case UInt8(ascii: "f"), UInt8(ascii: "F"): toggleFleet()
             case UInt8(ascii: "p"), UInt8(ascii: "P"):
                 gPrivacy = (gPrivacy + 1) % 3
                 layout.valid = false
             case UInt8(ascii: "1")...UInt8(ascii: "9"):
                 let idx = Int(c - UInt8(ascii: "1"))
+                // in the fleet view a number opens that host
                 if showFleet && idx < hosts.count { toggleFleet() }
                 if idx < hosts.count && idx != hostI {
                     hostI = idx
@@ -1028,6 +1176,186 @@ final class TState {
             changed = true
         }
         return changed
+    }
+
+    /// Arrows, shift-tab, page keys and Home/End; every other complete
+    /// sequence (F1, F2, modified arrows, ...) is ignored rather than read
+    /// as its bytes.
+    func onSequence(_ key: Key) -> Bool {
+        let a: UInt8, params: [UInt8]
+        var isCsi = false
+        switch key {
+        case .csi(let p, let f):
+            a = f
+            params = p
+            isCsi = true
+        case .ss3(let f):
+            a = f // application cursor keys: ESC O C
+            params = []
+        default:
+            return false
+        }
+        if params.isEmpty {
+            switch a {
+            case UInt8(ascii: "D"): scroll(1)
+            case UInt8(ascii: "C"): scroll(-1)
+            case UInt8(ascii: "Z"):
+                if !isCsi { return false }
+                prevHost()
+            case UInt8(ascii: "A"): return nav(.up, false)
+            case UInt8(ascii: "B"): return nav(.down, false)
+            case UInt8(ascii: "H"): return nav(.home, true)
+            case UInt8(ascii: "F"): return nav(.end, true)
+            default: return false
+            }
+            return true
+        }
+        if !isCsi { return false }
+        let p = String(decoding: params, as: UTF8.self)
+        // shift+arrows and shift+PgUp/PgDn: the page, never the process list
+        if p == "1;2" && (a == UInt8(ascii: "A") || a == UInt8(ascii: "B")) { return nav(a == UInt8(ascii: "A") ? .up : .down, true) }
+        if a != UInt8(ascii: "~") { return false }
+        switch p {
+        case "5": return nav(.pageUp, false)
+        case "6": return nav(.pageDown, false)
+        case "5;2": return nav(.pageUp, true)
+        case "6;2": return nav(.pageDown, true)
+        case "1", "7": return nav(.home, true)
+        case "4", "8": return nav(.end, true)
+        default: return false
+        }
+    }
+
+    /// Scrolling by keys, wheel, swipe or a "more" count. The fleet view
+    /// scrolls by card rows. The host view: the process list when its box
+    /// is on screen (unless `page`), else the page when it is taller than
+    /// the window; at either end of the list, the page goes on (as nested
+    /// scroll areas do in a browser). True when something moved.
+    func nav(_ n: Nav, _ page: Bool) -> Bool {
+        if showJobs { return false }
+        if showFleet {
+            guard let f = fleet else { return false }
+            let g = f.grid
+            if !g.scrolls { return false }
+            let step: Int
+            switch n {
+            case .up, .down: step = 1
+            case .pageUp, .pageDown: step = Swift.max(g.vis, 2) - 1
+            case .home, .end: step = g.rows
+            }
+            let old = f.scroll
+            switch n {
+            case .up, .pageUp, .home: f.scroll = Swift.max(f.scroll - step, 0)
+            case .down, .pageDown, .end: f.scroll = Swift.min(f.scroll + step, g.maxFirst)
+            }
+            return f.scroll != old
+        }
+        if !page && pv.wantProcs && procsOnScreen && n != .home && n != .end {
+            let before = pv.scroll
+            let pstep = n == .up || n == .down ? 1 : Swift.max(pv.visible, 2) - 1
+            pv.scrollBy(n == .up || n == .pageUp ? -pstep : pstep)
+            if pv.scroll != before || vmax == 0 { return true }
+        }
+        if vmax == 0 { return false }
+        let step: Int
+        switch n {
+        case .up, .down: step = 1
+        case .pageUp, .pageDown: step = Swift.max(vpage, 2) - 1
+        case .home, .end: step = vmax
+        }
+        let old = vscroll
+        switch n {
+        case .up, .pageUp, .home: vscroll = Swift.max(vscroll - step, 0)
+        case .down, .pageDown, .end: vscroll = Swift.min(vscroll + step, vmax)
+        }
+        return vscroll != old
+    }
+
+    /// Wheel (and phone swipes, which arrive as wheel events): over the
+    /// process list it scrolls the list, elsewhere the page or the fleet. A
+    /// left click acts on release where it was pressed; a press that moves
+    /// is a drag, which scrolls like a swipe (finger up = down).
+    func onMouse(_ m: Mouse) -> Bool {
+        switch m.ev {
+        case .wheelUp, .wheelDown:
+            let up = m.ev == .wheelUp
+            if showFleet { return nav(up ? .up : .down, false) }
+            let onProcs = hits.at(m.x, m.y) == .procs
+            var moved = false
+            for _ in 0..<WHEEL_LINES where nav(up ? .up : .down, !onProcs) { moved = true }
+            return moved
+        case .press:
+            if m.button != 0 { return false }
+            press = Press(x: m.x, y: m.y, lastY: m.y, moved: false, acc: 0, target: hits.at(m.x, m.y))
+            return false
+        case .drag:
+            guard var p = press else { return false }
+            if m.button != 0 || m.y == p.lastY { return false }
+            let d = p.lastY - m.y
+            p.lastY = m.y
+            p.moved = true
+            let r = dragBy(d, &p)
+            press = p
+            return r
+        case .release:
+            guard let p = press else { return false }
+            press = nil
+            if p.moved { return false }
+            // a click: pressed and released on the same target
+            guard let t = p.target, let r = hits.at(m.x, m.y), t == r else { return false }
+            return act(t)
+        case .move, .other:
+            return false
+        }
+    }
+
+    /// Drag scrolling: the fleet by whole card rows, the page or the process
+    /// list (when the drag started on it) by lines.
+    func dragBy(_ d: Int, _ p: inout Press) -> Bool {
+        if showFleet {
+            guard let f = fleet else { return false }
+            p.acc += d
+            let rh = Swift.max(f.grid.rowH(0), 1)
+            var moved = false
+            while p.acc >= rh {
+                moved = nav(.down, false) || moved
+                p.acc -= rh
+            }
+            while p.acc <= -rh {
+                moved = nav(.up, false) || moved
+                p.acc += rh
+            }
+            return moved
+        }
+        let onProcs = p.target == .procs
+        var moved = false
+        for _ in 0..<d.magnitude { moved = nav(d > 0 ? .down : .up, !onProcs) || moved }
+        return moved
+    }
+
+    /// A click on a target: the key it stands for, the host, or scrolling.
+    func act(_ a: Act) -> Bool {
+        switch a {
+        case .key(let k): return onKeys([k][...])
+        case .host(let idx):
+            if idx >= hosts.count { return false }
+            // as its number key does in the fleet view
+            if showFleet { toggleFleet() }
+            if idx != hostI {
+                hostI = idx
+                wantConnect = true
+            }
+            return true
+        case .nav(let n): return nav(n, true)
+        case .procs: return false
+        }
+    }
+
+    /// The host offers process or sensor lists and the btop layout at this
+    /// size can show them.
+    func panelsAvail() -> Bool {
+        if !supportsProcs(info) && !supportsSensors(info) { return false }
+        return btopKindOf(scrW, scrH) != .ticker
     }
 
     func toggleFleet() {
@@ -1071,7 +1399,13 @@ final class TState {
             }
             return
         }
-        offset = Swift.max(0, offset + mode.span / 2 * d)
+        // no further back than the longest retention (the 15m tier: 10 years
+        // by default): beyond it there is never data
+        let oldest = Swift.max(cfg.tiers.m15.retention, cfg.tiers.m1.retention, cfg.tiers.raw.retention)
+        let (v, o) = (mode.span / 2).multipliedReportingOverflow(by: d)
+        let (sum, o2) = offset.addingReportingOverflow(v)
+        let next = o || o2 ? (d > 0 ? Int64.max : Int64.min) : sum
+        offset = Swift.min(Swift.max(next, 0), Swift.max(oldest, 0))
         zDirty = true
     }
 

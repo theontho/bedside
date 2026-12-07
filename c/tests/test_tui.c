@@ -547,6 +547,7 @@ static void fake_host(fleet_t *f, size_t i, char kind) {
                                    : "host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n";
     info_set(&h->info, info, strlen(info));
     h->have = true;
+    h->live_seen = true;
     h->state = FS_LIVE;
     h->last_frame_ns = mono_ns();
     for (int k = 0; k < 300; k++) fleet_push_hist(h);
@@ -568,13 +569,13 @@ TEST(tui_fleet_writes_stay_inside_the_screen) {
         scr_resize(&s, sizes[si][0], sizes[si][1]);
         scr_clear(&s);
         s.clipped = 0;
-        fleet_draw(f, &s, "", 0);
+        fleet_draw(f, &s, "", 0, NULL);
         if (s.clipped) fprintf(stderr, "  fleet clipped at %zux%zu: %zu\n", sizes[si][0], sizes[si][1], s.clipped);
         CHECK_EQ(s.clipped, 0);
     }
     scr_resize(&s, 120, 40);
     scr_clear(&s);
-    fleet_draw(f, &s, "", 0);
+    fleet_draw(f, &s, "", 0, NULL);
     CHECK(screen_has(&s, "unreachable, retrying in"));
     CHECK(screen_has(&s, "4 hosts"));
     scr_free(&s);
@@ -699,4 +700,930 @@ TEST(tui_jobs_title_follows_host_by_columns) {
     CHECK_EQ(s.back[5].ch, 0xB7);
     jobs_free(&v);
     scr_free(&s);
+}
+
+/* ------------------------------------------------------------ SIGPIPE */
+
+#include <signal.h>
+#include <sys/socket.h>
+
+#include "proto.h"
+
+/* regression (Z1): the TUI died of SIGPIPE when the daemon closed first;
+ * with SIGPIPE ignored the write fails and the connection counts as lost */
+TEST(conn_send_to_a_closed_daemon_marks_the_connection_lost) {
+    signal(SIGPIPE, SIG_IGN);
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    close(fds[1]);
+    conn_t c = {.fd = fds[0]};
+    CHECK(conn_send(&c, "\x01\x00\x00\x00i", 5) != 0);
+    CHECK(c.broken);
+    close(fds[0]);
+}
+
+/* ------------------------------------------------------------ panels, input, scrolling
+ * (ports of the btop.zig, panels.zig, tui.zig, term.zig and fleet.zig tests
+ * for the process and sensors boxes, mouse, keys and scrolling) */
+
+#include <sys/un.h>
+#include <netinet/in.h>
+
+static void fake_panels(app_t *app) {
+    char cur[INFO_CAP + 1], ib[INFO_CAP + 64];
+    memcpy(cur, app->info.buf, app->info.len);
+    for (size_t i = 0; i < app->info.len; i++)
+        if (!cur[i]) cur[i] = '\n';
+    cur[app->info.len] = 0;
+    snprintf(ib, sizeof ib, "%sprocs=cpu,mem,disk,energy\nsensors=1\n", cur);
+    info_set(&app->info, ib, strlen(ib));
+    buf_t pb = {0};
+    buf_cstr(&pb, "sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=37\nwindow=2.00\n\n");
+    for (int i = 0; i < 60; i++)
+        buf_printf(&pb, "%d\tsecretuser\t%d.5\t%d\t%d\t%d\t-\t-\t%d.25\tsshd-session\t/usr/sbin/sshd-session --token=hunter2 -D\n",
+                   1000 + i, 99 - i, (60 - i) * 1048576, i * 4096, i * 512, i % 7);
+    pv_on_procs(&app->pv, pb.p, pb.len);
+    buf_free(&pb);
+    const char *sens =
+        "t=1\n\ncpu\tk10temp Tctl\tC\t71.50\t95\ncpu\tk10temp Tccd1\tC\t68.00\ngpu\tRTX 3090 temperature\tC\t55\n"
+        "drives\tnvme0 Composite\tC\t41.85\t84.85\n"
+        "board\tgigabyte_wmi temp1\tC\t38\nfans\tnct6798 fan2\trpm\t1203\t2400\nvoltage\tnct6798 in0\tV\t1.218\n"
+        "power\tCPU package\tW\t45.20\n"
+        "battery\tCharge\t%\t80\t100\nbattery\tState\t\tcharging\nbattery\tTime to full\tmin\t75\nother\tacpitz temp1\tC\t16.80\n";
+    pv_on_sensors(&app->pv, (const uint8_t *)sens, strlen(sens));
+}
+
+static const char *screen_row(const screen_t *s, size_t y, char *buf) {
+    size_t n = 0;
+    for (size_t x = 0; x < s->w; x++) n += utf8_put(buf + n, s->back[y * s->w + x].ch);
+    buf[n] = 0;
+    return buf;
+}
+
+static bool keys(app_t *app, const char *k) { return app_on_keys(app, (const uint8_t *)k, strlen(k)); }
+
+static bool click(app_t *app, size_t x, size_t y) {
+    char b[64];
+    snprintf(b, sizeof b, "\x1b[<0;%zu;%zuM", x + 1, y + 1);
+    bool changed = keys(app, b);
+    snprintf(b, sizeof b, "\x1b[<0;%zu;%zum", x + 1, y + 1);
+    changed = keys(app, b) || changed;
+    app_draw(app);
+    return changed;
+}
+
+static const hit_t *hit_of(const app_t *app, act_t a) {
+    for (size_t i = 0; i < app->hits.n; i++)
+        if (act_eq(app->hits.items[i].act, a)) return &app->hits.items[i];
+    return NULL;
+}
+
+TEST(tui_plan_with_panels_tiles_the_screen_both_ways_of_o) {
+    static const size_t sizes[][2] = {{200, 55}, {160, 50}, {120, 40}, {80, 30}, {40, 60}, {60, 40}, {40, 24}};
+    static unsigned char cover[200 * 60];
+    bplan_opts_t os[3] = {{false, true, true, true, false}, {false, false, true, false, false}, {false, true, false, true, false}};
+    for (size_t si = 0; si < ARRAY_LEN(sizes); si++)
+        for (size_t k = 0; k < 3; k++)
+            for (int flip = 0; flip < 2; flip++) {
+                size_t W = sizes[si][0], H = sizes[si][1];
+                bplan_opts_t o = os[k];
+                o.flip = flip;
+                bplan_t p = btop_plan_with(W, H, o);
+                memset(cover, 0, sizeof cover);
+                rect_t rs[8] = {p.cpu, p.mem, p.disks, p.net, p.gpu, p.power, p.procs, p.sensors};
+                for (size_t i = 0; i < 8; i++) {
+                    rect_t r = rs[i];
+                    if (r.h == 0 || r.w == 0) continue;
+                    CHECK(r.w >= 4 && r.h >= 3);
+                    CHECK(r.x + r.w <= W && r.y + r.h <= p.footer_y);
+                    for (size_t y = r.y; y < r.y + r.h && y < 60; y++)
+                        for (size_t x = r.x; x < r.x + r.w && x < 200; x++) cover[y * 200 + x]++;
+                }
+                size_t bad = 0;
+                for (size_t y = 0; y < p.footer_y; y++)
+                    for (size_t x = 0; x < W; x++) bad += cover[y * 200 + x] != 1;
+                CHECK_EQ(bad, 0);
+                bool on = p.procs.h > 0 || p.sensors.h > 0;
+                if (p.kind == K_WIDE) CHECK_EQ(on, !flip);
+                else if (p.kind == K_MEDIUM) CHECK_EQ(on, (bool)flip);
+                else if (flip) CHECK(!on);
+            }
+    bplan_opts_t all = {false, true, true, true, false};
+    CHECK(btop_plan_with(60, 40, all).procs.h >= 6);
+    bplan_t sp = btop_plan_with(200, 14, all);
+    CHECK(sp.procs.h > 0 && sp.sensors.h > 0);
+}
+
+TEST(tui_btop_with_panels_writes_stay_inside_at_every_size_and_scroll) {
+    static const size_t sizes[][2] = {{200, 55}, {160, 50}, {120, 40}, {80, 30}, {40, 60},  {60, 40}, {100, 24},
+                                      {150, 24}, {200, 10}, {160, 12}, {120, 16}, {100, 8}, {60, 20},  {48, 6},
+                                      {24, 50},  {34, 40},  {16, 30},  {30, 12},  {120, 4}, {80, 3},   {20, 2}};
+    for (int mac = 0; mac < 2; mac++)
+        for (int pmode = 0; pmode < 3; pmode++) {
+            app_t *app = fake_app(mac);
+            if (pmode > 0) fake_panels(app);
+            app->panels_flip = pmode == 2;
+            for (size_t si = 0; si < ARRAY_LEN(sizes); si++) {
+                size_t W = sizes[si][0], H = sizes[si][1];
+                scr_resize(&app->scr, W, H);
+                app->vscroll = 0;
+                bool seen_procs = false, seen_sensors = false;
+                for (;;) {
+                    scr_clear(&app->scr);
+                    app->scr.clipped = 0;
+                    btop_draw(app);
+                    if (app->scr.clipped)
+                        fprintf(stderr, "  clipped at %zux%zu mac=%d panels=%d scroll=%zu: %zu\n", W, H, mac, pmode,
+                                app->vscroll, app->scr.clipped);
+                    CHECK_EQ(app->scr.clipped, 0);
+                    uint32_t want = W < BARE_BELOW && H >= 6 && btop_plan(W, H, false, true).kind == K_NARROW ? 0x2500 : 0x256D;
+                    if (H >= 6 && app->vscroll == 0) CHECK_EQ(app->scr.back[0].ch, want);
+                    if (H >= 6 && W >= BARE_BELOW) CHECK(app->scr.back[(H - 1) * W].ch != ' ');
+                    seen_procs = seen_procs || screen_has(&app->scr, "sshd-session");
+                    seen_sensors = seen_sensors || screen_has(&app->scr, "cpu");
+                    if (app->vscroll >= app->vmax) break;
+                    app->vscroll = app->vscroll + 3 < app->vmax ? app->vscroll + 3 : app->vmax;
+                }
+                bplan_opts_t o = {false, true, pv_supports_procs(&app->info), pv_supports_sensors(&app->info), app->panels_flip};
+                bplan_t p = btop_plan_with(W, H, o);
+                if (p.procs.h >= 4 && p.procs.w >= 30) CHECK(seen_procs);
+                if (p.sensors.h >= 3 && p.sensors.w >= 24) CHECK(seen_sensors);
+            }
+            free_app(app);
+        }
+}
+
+TEST(tui_process_box_sort_keys_scrolling_only_offered_keys) {
+    app_t *app = fake_app(false);
+    fake_panels(app);
+    scr_resize(&app->scr, 200, 55);
+    scr_clear(&app->scr);
+    btop_draw(app);
+    CHECK(app->pv.want_procs && app->pv.want_sensors);
+    CHECK(screen_has(&app->scr, "c cpu"));
+    CHECK(screen_has(&app->scr, "e energy"));
+    CHECK(!screen_has(&app->scr, "n net"));
+    CHECK(screen_has(&app->scr, "W est"));
+    CHECK(screen_has(&app->scr, "37 other users"));
+    CHECK(screen_has(&app->scr, "↑↓ 1-"));
+    CHECK(pv_on_key(&app->pv, 'm', &app->info));
+    CHECK(!pv_on_key(&app->pv, 'n', &app->info));
+    CHECK_EQ(app->pv.key, PK_MEM);
+    pv_scroll_by(&app->pv, 5);
+    CHECK_EQ(app->pv.scroll, 5);
+    pv_scroll_by(&app->pv, -100);
+    CHECK_EQ(app->pv.scroll, 0);
+    pv_scroll_by(&app->pv, 10000);
+    CHECK(app->pv.scroll + app->pv.visible <= 412);
+    scr_clear(&app->scr);
+    app->scr.clipped = 0;
+    btop_draw(app);
+    CHECK_EQ(app->scr.clipped, 0);
+    free_app(app);
+}
+
+TEST(tui_classic_view_does_not_ask_for_panels) {
+    app_t *app = fake_app(true);
+    fake_panels(app);
+    app->style = STYLE_CLASSIC;
+    scr_resize(&app->scr, 200, 55);
+    app->pv.want_procs = app->pv.want_sensors = false;
+    scr_clear(&app->scr);
+    app_draw(app);
+    CHECK(!app->pv.want_procs && !app->pv.want_sensors);
+    free_app(app);
+}
+
+TEST(tui_privacy_hides_process_owners_command_lines_then_names) {
+    app_t *app = fake_app(false);
+    fake_panels(app);
+    static const size_t sizes[][2] = {{200, 55}, {120, 40}, {60, 40}, {160, 12}};
+    for (int sty = 0; sty < 2; sty++) {
+        app->style = sty ? STYLE_CLASSIC : STYLE_BTOP;
+        for (size_t k = 0; k < ARRAY_LEN(sizes); k++) {
+            scr_resize(&app->scr, sizes[k][0], sizes[k][1]);
+            for (uint8_t lvl = 0; lvl < 3; lvl++) {
+                g_privacy = lvl;
+                scr_clear(&app->scr);
+                app_draw(app);
+                if (lvl == 0 && !sty && sizes[k][0] == 200) {
+                    CHECK(screen_has(&app->scr, "secretus"));
+                    CHECK(screen_has(&app->scr, "--token"));
+                }
+                if (lvl >= 1) {
+                    CHECK(!screen_has(&app->scr, "secretus"));
+                    CHECK(!screen_has(&app->scr, "--token"));
+                }
+                if (lvl >= 2) {
+                    CHECK(!screen_has(&app->scr, "sshd"));
+                    CHECK(!screen_has(&app->scr, "nvme"));
+                    CHECK(!screen_has(&app->scr, "RTX"));
+                }
+            }
+        }
+    }
+    g_privacy = 0;
+    free_app(app);
+}
+
+static bool tail_is(const char *name, const char *args, const char *want) {
+    str_t t = pv_args_tail(str_c(name), str_c(args));
+    return t.n == strlen(want) && !memcmp(t.p, want, t.n);
+}
+
+TEST(panels_command_line_tail_drops_the_program_path) {
+    CHECK(tail_is("bun", "/opt/bin/bun --x 1", "--x 1"));
+    CHECK(tail_is("corespotlightd", "/System/Library/corespotlightd", ""));
+    CHECK(tail_is("2.1.337", "claude --flag", "claude --flag"));
+    CHECK(tail_is("MainThread", "/usr/bin/node a.js", "node a.js"));
+    CHECK(tail_is("identityservice", "/System/x/identityservicesd -l", "-l"));
+    CHECK(tail_is("Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser --type=gpu", "--type=gpu"));
+}
+
+TEST(panels_sort_keys_only_offered_keys_respond) {
+    info_t info = {0};
+    info_set(&info, "host=x\nprocs=cpu,mem,disk,energy\n", 32);
+    pview_t *st = xcalloc(1, sizeof *st);
+    pv_init(st);
+    CHECK(pv_on_key(st, 'm', &info));
+    CHECK_EQ(st->key, PK_MEM);
+    CHECK(!pv_on_key(st, 'n', &info));
+    CHECK_EQ(st->key, PK_MEM);
+    CHECK(!pv_on_key(st, 'x', &info));
+    info_set(&info, "host=x\n", 7);
+    CHECK(!pv_on_key(st, 'c', &info));
+    CHECK(!pv_supports_procs(&info) && !pv_supports_sensors(&info));
+    pv_free(st);
+    free(st);
+    info_set(&info, "", 0);
+}
+
+TEST(panels_requests_reach_only_daemons_that_offer_them) {
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    conn_t cn, peer;
+    conn_init(&cn, fds[0]);
+    conn_init(&peer, fds[1]);
+    pview_t *st = xcalloc(1, sizeof *st);
+    pv_init(st);
+    st->want_procs = st->want_sensors = true;
+    info_t info = {0};
+    info_set(&info, "host=x\nproto=1\n", 15);
+    pv_maybe_request(st, &cn, &info, 1);
+    struct pollfd pfd = {fds[1], POLLIN, 0};
+    CHECK_EQ(poll(&pfd, 1, 50), 0);
+    const char *ni = "host=x\nprocs=cpu,mem,disk,energy\nsensors=1\n";
+    info_set(&info, ni, strlen(ni));
+    pv_on_key(st, 'm', &info);
+    pv_maybe_request(st, &cn, &info, 1);
+    uint8_t ty;
+    const uint8_t *p;
+    size_t n;
+    CHECK_EQ(conn_fill(&peer, 500), 1);
+    CHECK_EQ(conn_poll(&peer, &ty, &p, &n), 1);
+    CHECK_EQ(ty, 'p');
+    CHECK_EQ(p[0], PK_MEM);
+    CHECK((p[1] | p[2] << 8) >= 40);
+    if (conn_poll(&peer, &ty, &p, &n) != 1) {
+        conn_fill(&peer, 500);
+        CHECK_EQ(conn_poll(&peer, &ty, &p, &n), 1);
+    }
+    CHECK_EQ(ty, 'n');
+    buf_t b = {0};
+    size_t at = frame_begin(&b, 'P');
+    buf_cstr(&b, "sort=mem\nkeys=cpu,mem\nprocs=2\nwindow=2.00\n\n7\troot\t1.5\t4096\t-\t-\t-\t-\t-\tinit\t/sbin/init\n");
+    frame_end(&b, at);
+    at = frame_begin(&b, 'N');
+    buf_cstr(&b, "t=1\n\nfans\tFan 1\trpm\t1200\t5000\n");
+    frame_end(&b, at);
+    conn_send(&peer, b.p, b.len);
+    buf_free(&b);
+    int got = 0;
+    while (got < 2 && conn_fill(&cn, 500) == 1)
+        while (conn_poll(&cn, &ty, &p, &n) == 1) {
+            if (ty == 'P') pv_on_procs(st, p, n), got++;
+            if (ty == 'N') pv_on_sensors(st, p, n), got++;
+        }
+    CHECK_EQ(got, 2);
+    CHECK_EQ(st->nrows, 1);
+    CHECK(str_eqc(st->rows[0].name, "init"));
+    CHECK(st->rows[0].has_mem && st->rows[0].mem == 4096);
+    CHECK(!st->rows[0].has_rd);
+    CHECK_EQ(st->nents, 1);
+    CHECK(st->ents[0].has_max && st->ents[0].max == 5000);
+    pv_maybe_request(st, &cn, &info, 2);
+    CHECK_EQ(poll(&pfd, 1, 50), 0);
+    pv_free(st);
+    free(st);
+    info_set(&info, "", 0);
+    conn_close(&cn);
+    conn_close(&peer);
+}
+
+static size_t read_all_now(int fd, char *buf, size_t cap) {
+    ssize_t n = read(fd, buf, cap - 1);
+    buf[n < 0 ? 0 : n] = 0;
+    return n < 0 ? 0 : (size_t)n;
+}
+
+TEST(term_mouse_on_only_on_a_terminal_always_off_on_leave) {
+    int fds[2];
+    CHECK(pipe(fds) == 0);
+    char buf[256];
+    term_t tm = {.fd_in = -1, .fd_out = fds[1], .mouse = true};
+    term_enter_tty(&tm, true);
+    read_all_now(fds[0], buf, sizeof buf);
+    CHECK_STR(buf, SCREEN_ON MOUSE_ON);
+    term_leave(&tm);
+    read_all_now(fds[0], buf, sizeof buf);
+    CHECK_STR(buf, MOUSE_OFF SCREEN_OFF);
+    CHECK(strstr(buf, "\x1b[?1000l") && strstr(buf, "\x1b[?1002l") && strstr(buf, "\x1b[?1006l"));
+    term_leave(&tm); /* a second leave writes nothing */
+    term_enter_tty(&tm, true);
+    read_all_now(fds[0], buf, sizeof buf);
+    CHECK_STR(buf, SCREEN_ON MOUSE_ON);
+    term_leave(&tm);
+    read_all_now(fds[0], buf, sizeof buf);
+    CHECK_STR(buf, MOUSE_OFF SCREEN_OFF);
+    term_enter_tty(&tm, false);
+    term_leave(&tm);
+    read_all_now(fds[0], buf, sizeof buf);
+    CHECK_STR(buf, SCREEN_ON SCREEN_OFF);
+    tm.mouse = false;
+    term_enter_tty(&tm, true);
+    term_leave(&tm);
+    read_all_now(fds[0], buf, sizeof buf);
+    CHECK_STR(buf, SCREEN_ON SCREEN_OFF);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+TEST(tui_hint_line_clickable_hints_pinned_scroll_counts) {
+    screen_t s = {0};
+    scr_resize(&s, 30, 1);
+    scr_clear(&s);
+    hits_t hits;
+    hits_clear(&hits);
+    hint_t segs[4] = {{.t = "q quits"},
+                      {.t = "b classic", .act = act_key('b')},
+                      {.t = "p privacy", .act = act_key('p')},
+                      {.t = "▼ 5 more", .act = act_nav(NAV_PAGE_DOWN)}};
+    hint_line(&s, 0, 30, segs, 4, 3, &hits);
+    char lb[256];
+    screen_row(&s, 0, lb);
+    size_t ll = strlen(lb), tl = strlen("▼ 5 more");
+    CHECK(ll >= tl && !strcmp(lb + ll - tl, "▼ 5 more"));
+    CHECK(!strncmp(lb, "q quits · b classic   ▼", strlen("q quits · b classic   ▼")));
+    CHECK(!hits_has(&hits, act_key('p')));
+    CHECK(act_eq(hits_at(&hits, 10, 0), act_key('b')));
+    CHECK(act_eq(hits_at(&hits, 29, 0), act_nav(NAV_PAGE_DOWN)));
+    CHECK_EQ(hits_at(&hits, 0, 0).kind, ACT_NONE);
+    hits_t h2;
+    hits_clear(&h2);
+    h2.dy = 10;
+    h2.clip_h = 5;
+    CHECK(hits_add(&h2, 0, 8, 10, 4, act_procs()));
+    CHECK(!hits_add(&h2, 0, 20, 10, 4, act_key('c')));
+    CHECK_EQ(h2.n, 1);
+    CHECK_EQ(hits_at(&h2, 3, 1).kind, ACT_PROCS);
+    CHECK_EQ(hits_at(&h2, 3, 2).kind, ACT_NONE);
+    scr_free(&s);
+}
+
+static keyev_t pk(const char *s) { return parse_key((const uint8_t *)s, strlen(s)); }
+static keyev_t pkn(const char *s, size_t n) { return parse_key((const uint8_t *)s, n); }
+
+TEST(tui_escape_sequences_are_parsed_whole) {
+    CHECK_EQ(pk("\x1bOQ").final, 'Q');
+    CHECK_EQ(pk("\x1bOQq").len, 3);
+    keyev_t sr = pk("\x1b[1;2Cx");
+    CHECK_EQ(sr.len, 6);
+    CHECK(sr.nparams == 3 && !memcmp(sr.params, "1;2", 3));
+    CHECK_EQ(sr.final, 'C');
+    CHECK_EQ(pk("\x1b[15~").len, 5);
+    CHECK_EQ(pk("\x1b[1;").kind, KEY_INCOMPLETE);
+    CHECK_EQ(pk("\x1bO").kind, KEY_INCOMPLETE);
+    CHECK_EQ(pk("\x1bq").len, 2);
+    CHECK_EQ(pk("\x1b\x1b[C").len, 1);
+    CHECK(pk("q").kind == KEY_BYTE && pk("q").byte == 'q');
+}
+
+TEST(tui_f_keys_and_modified_arrows_are_not_read_as_their_bytes) {
+    app_t *app = fake_app(false);
+    app_add_host(app, "two", "/nonexistent-2");
+    app_add_host(app, "five", "/nonexistent-5");
+    uint8_t priv0 = g_privacy;
+    static const char *seqs[] = {"\x1bOP", "\x1bOQ", "\x1bOS", "\x1b[1;2C", "\x1b[1;5C", "\x1b[15~", "\x1b[2~", "\x1b[1;2D"};
+    for (size_t i = 0; i < ARRAY_LEN(seqs); i++) {
+        keys(app, seqs[i]);
+        CHECK_EQ(g_privacy, priv0);
+        CHECK(!tui_quit_requested());
+        CHECK_EQ(app->host_i, 0);
+        CHECK_EQ(app->mode, M_LIVE);
+        CHECK(!app->net_sync);
+    }
+    keys(app, "\x1b[1;");
+    keys(app, "2Q");
+    CHECK(!tui_quit_requested());
+    CHECK_EQ(g_privacy, priv0);
+    keys(app, "\x1b[D");
+    CHECK_EQ(app->mode, M_H1);
+    app->mode = M_LIVE;
+    keys(app, "\x1bOD");
+    CHECK_EQ(app->mode, M_H1);
+    keys(app, "q");
+    CHECK(tui_quit_requested());
+    tui_quit_reset();
+    free_app(app);
+}
+
+TEST(tui_after_a_reconnect_the_status_says_so_until_data_arrives) {
+    app_t *app = fake_app(false);
+    char *dir = test_tmpdir("stall");
+    char path[200];
+    snprintf(path, sizeof path, "%s/s.sock", dir);
+    int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un sa = {.sun_family = AF_UNIX};
+    CHECK((size_t)snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path) < sizeof sa.sun_path);
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0);
+    CHECK(listen(lfd, 4) == 0);
+    free(app->hosts[0].addr);
+    app->hosts[0].addr = xstrdup(path);
+    app->loaded = 0;
+    app->have_data = true;
+    app_conn_lost(app, "went silent");
+    app_connect_host(app);
+    CHECK(app->has_conn);
+    CHECK(memmem(app->status_msg, app->status_len, "waiting for data", 16) != NULL);
+    uint8_t lb[10] = {0};
+    int64_t t = 1800000000;
+    memcpy(lb, &t, 8);
+    app_on_live(app, lb, 10);
+    CHECK_EQ(app->status_len, 0);
+    app_set_status(app, "x");
+    app->loaded = 1;
+    app_connect_host(app);
+    CHECK_EQ(app->status_len, 0);
+    close(lfd);
+    free_app(app);
+    test_rmtree(dir);
+    free(dir);
+}
+
+TEST(tui_scrolling_back_stops_at_the_longest_retention) {
+    app_t *app = fake_app(false);
+    test_cfg.tiers = tiers_default();
+    app->mode = M_MO1;
+    for (int i = 0; i < 1000; i++) keys(app, "h");
+    CHECK_EQ(app->offset, test_cfg.tiers.m15.retention);
+    keys(app, "l");
+    CHECK(app->offset < test_cfg.tiers.m15.retention);
+    for (int i = 0; i < 1000; i++) keys(app, "l");
+    CHECK_EQ(app->offset, 0);
+    free_app(app);
+}
+
+static bool mouse_is(keyev_t k, mev_t ev, uint8_t b, size_t x, size_t y) {
+    return k.kind == KEY_MOUSE && k.m.ev == ev && k.m.button == b && k.m.x == x && k.m.y == y;
+}
+
+TEST(tui_mouse_reports_sgr_and_legacy_releases_big_coordinates_split_reads) {
+    keyev_t p = pk("\x1b[<0;12;5Mq");
+    CHECK_EQ(p.len, 10);
+    CHECK(mouse_is(p, MEV_PRESS, 0, 11, 4));
+    CHECK(mouse_is(pk("\x1b[<0;12;5m"), MEV_RELEASE, 0, 11, 4));
+    CHECK_EQ(pk("\x1b[<64;1;1M").m.ev, MEV_WHEEL_UP);
+    CHECK_EQ(pk("\x1b[<65;1;1M").m.ev, MEV_WHEEL_DOWN);
+    CHECK_EQ(pk("\x1b[<69;1;1M").m.ev, MEV_WHEEL_DOWN);
+    CHECK(mouse_is(pk("\x1b[<32;3;8M"), MEV_DRAG, 0, 2, 7));
+    CHECK_EQ(pk("\x1b[<2;3;8m").m.ev, MEV_RELEASE);
+    CHECK(mouse_is(pk("\x1b[<0;300;250M"), MEV_PRESS, 0, 299, 249));
+    static const char *bad[] = {"\x1b[<0;1M", "\x1b[<0;1;2;3M", "\x1b[<;1;1M", "\x1b[<99999999999;1;1M"};
+    for (size_t i = 0; i < ARRAY_LEN(bad); i++) {
+        keyev_t r = pk(bad[i]);
+        CHECK_EQ(r.kind, KEY_IGNORED);
+        CHECK_EQ(r.len, strlen(bad[i]));
+    }
+    CHECK_EQ(pk("\x1b[<0;12").kind, KEY_INCOMPLETE);
+    const char x[] = {0x1b, '[', 'M', 32, 32 + 10, 32 + 5, 'z'};
+    keyev_t xk = pkn(x, 7);
+    CHECK_EQ(xk.len, 6);
+    CHECK(mouse_is(xk, MEV_PRESS, 0, 9, 4));
+    const char rel[] = {0x1b, '[', 'M', 35, 33, 33};
+    CHECK_EQ(pkn(rel, 6).m.ev, MEV_RELEASE);
+    const char wd[] = {0x1b, '[', 'M', 97, 33, 33};
+    CHECK_EQ(pkn(wd, 6).m.ev, MEV_WHEEL_DOWN);
+    const char inc[] = {0x1b, '[', 'M', 32};
+    CHECK_EQ(pkn(inc, 4).kind, KEY_INCOMPLETE);
+    CHECK_EQ(pk("\x1b[M").kind, KEY_INCOMPLETE);
+}
+
+TEST(tui_mouse_reports_never_act_as_keys_split_or_in_bursts) {
+    app_t *app = fake_app(false);
+    app_add_host(app, "two", "/nonexistent-2");
+    uint8_t priv0 = g_privacy;
+    scr_resize(&app->scr, 120, 40);
+    app_draw(app);
+    const char *rep = "\x1b[<65;21;13M";
+    size_t rl = strlen(rep);
+    for (size_t cut = 1; cut < rl; cut++) {
+        app_on_keys(app, (const uint8_t *)rep, cut);
+        app_on_keys(app, (const uint8_t *)rep + cut, rl - cut);
+        CHECK_EQ(app->key_pend_len, 0);
+    }
+    const uint8_t leg[] = {0x1b, '[', 'M', 'q', '2', 'p'};
+    for (size_t cut = 1; cut < sizeof leg; cut++) {
+        app_on_keys(app, leg, cut);
+        app_on_keys(app, leg + cut, sizeof leg - cut);
+    }
+    uint8_t burst[READ_MAX];
+    size_t n = 0;
+    while (n + rl <= sizeof burst) {
+        memcpy(burst + n, rep, rl);
+        n += rl;
+    }
+    memset(burst + n, 'x', sizeof burst - n);
+    burst[sizeof burst - 1] = 0x1b;
+    app_on_keys(app, burst, sizeof burst);
+    CHECK_EQ(app->key_pend_len, 1);
+    app_on_keys(app, (const uint8_t *)rep + 1, rl - 1);
+    CHECK_EQ(app->key_pend_len, 0);
+    CHECK(!tui_quit_requested());
+    CHECK_EQ(g_privacy, priv0);
+    CHECK_EQ(app->host_i, 0);
+    keys(app, "\x1b");
+    CHECK_EQ(app->key_pend_len, 1);
+    app->key_pend_ns -= 2 * ESC_JOIN_NS;
+    keys(app, "p");
+    CHECK_EQ(g_privacy, (priv0 + 1) % 3);
+    g_privacy = priv0;
+    free_app(app);
+}
+
+TEST(tui_clicks_sort_tags_footer_keys_nothing_else_drags_do_not_click) {
+    app_t *app = fake_app(true);
+    fake_panels(app);
+    uint8_t priv0 = g_privacy;
+    scr_resize(&app->scr, 200, 55);
+    app_draw(app);
+    const hit_t *m = hit_of(app, act_key('m'));
+    CHECK(m != NULL);
+    if (!m) return;
+    CHECK(m->y < app->scr.h - 1);
+    CHECK(click(app, m->x + 1, m->y));
+    CHECK_EQ(app->pv.key, PK_MEM);
+    const hit_t *ph0 = hit_of(app, act_key('p'));
+    CHECK(ph0 != NULL);
+    if (!ph0) return;
+    hit_t ph = *ph0;
+    CHECK_EQ(ph.y, app->scr.h - 1);
+    CHECK(click(app, ph.x, ph.y));
+    CHECK_EQ(g_privacy, (priv0 + 1) % 3);
+    const hit_t *bh0 = hit_of(app, act_key('b'));
+    CHECK(bh0 != NULL);
+    if (!bh0) return;
+    hit_t bh = *bh0;
+    keys(app, "\x1b[<0;1;1M");
+    char b[128];
+    snprintf(b, sizeof b, "\x1b[<0;%zu;%zuM\x1b[<32;%zu;%zuM\x1b[<0;%zu;%zum", bh.x + 1, bh.y + 1, bh.x + 1, bh.y, bh.x + 1,
+             bh.y + 1);
+    keys(app, b);
+    CHECK_EQ(app->style, STYLE_BTOP);
+    snprintf(b, sizeof b, "\x1b[<0;%zu;%zuM\x1b[<0;%zu;%zum", bh.x + 1, bh.y + 1, ph.x + 1, ph.y + 1);
+    keys(app, b);
+    CHECK_EQ(app->style, STYLE_BTOP);
+    CHECK(click(app, bh.x, bh.y));
+    CHECK_EQ(app->style, STYLE_CLASSIC);
+    CHECK(!click(app, 0, app->scr.h - 1));
+    CHECK(!tui_quit_requested());
+    CHECK(!click(app, app->scr.w / 2, app->scr.h / 2));
+    const hit_t *bh2 = hit_of(app, act_key('b'));
+    CHECK(bh2 != NULL);
+    if (bh2) {
+        snprintf(b, sizeof b, "\x1b[<2;%zu;%zuM\x1b[<2;%zu;%zum", bh2->x + 1, bh2->y + 1, bh2->x + 1, bh2->y + 1);
+        keys(app, b);
+        CHECK_EQ(app->style, STYLE_CLASSIC);
+    }
+    g_privacy = priv0;
+    free_app(app);
+}
+
+TEST(tui_fleet_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows) {
+    app_t *app = fake_app(false);
+    char names[30][16];
+    for (int i = 1; i < 30; i++) {
+        snprintf(names[i], sizeof names[i], "h%d", i);
+        app_add_host(app, names[i], "/nonexistent-h");
+    }
+    fleet_t *f = fleet_new(app->hosts, app->nhosts);
+    app->fleet = f;
+    app->show_fleet = true;
+    scr_resize(&app->scr, 80, 24);
+    app_draw(app);
+    CHECK(fgrid_scrolls(f->grid));
+    CHECK_EQ(f->scroll, 0);
+    keys(app, "\x1b[<65;10;10M");
+    CHECK_EQ(f->scroll, 1);
+    keys(app, "\x1b[B");
+    CHECK_EQ(f->scroll, 2);
+    keys(app, "\x1b[6~");
+    CHECK_EQ(f->scroll, 2 + f->grid.vis - 1);
+    keys(app, "\x1b[F");
+    CHECK_EQ(f->scroll, fgrid_max_first(f->grid));
+    CHECK(!keys(app, "\x1b[<65;10;10M"));
+    keys(app, "\x1b[H");
+    CHECK_EQ(f->scroll, 0);
+    size_t rh = fgrid_row_h(f->grid, 0);
+    char b[96];
+    snprintf(b, sizeof b, "\x1b[<0;5;%zuM\x1b[<32;5;%dM\x1b[<0;5;%dm", rh + 2, 2, 2);
+    keys(app, b);
+    CHECK_EQ(f->scroll, 1);
+    CHECK(app->show_fleet);
+    app_draw(app);
+    const hit_t *more = hit_of(app, act_nav(NAV_PAGE_DOWN));
+    CHECK(more != NULL);
+    if (more) {
+        CHECK(click(app, more->x, more->y));
+        CHECK_EQ(f->scroll, 1 + f->grid.vis - 1);
+    }
+    keys(app, "\x1b[F");
+    app_draw(app);
+    size_t last = app->nhosts - 1;
+    const hit_t *card = hit_of(app, act_host(last));
+    CHECK(card != NULL);
+    if (card) {
+        CHECK(click(app, card->x + 2, card->y + 1));
+        CHECK(!app->show_fleet);
+        CHECK_EQ(app->host_i, last);
+    }
+    free_app(app);
+}
+
+TEST(tui_narrow_window_too_short_for_every_box_scrolls_the_page) {
+    app_t *app = fake_app(true);
+    fake_panels(app);
+    static const size_t fits[][2] = {{40, 80}, {50, 100}, {200, 55}, {120, 40}, {100, 30}};
+    for (size_t i = 0; i < ARRAY_LEN(fits); i++) {
+        scr_resize(&app->scr, fits[i][0], fits[i][1]);
+        app_draw(app);
+        CHECK_EQ(app->vmax, 0);
+        CHECK(!keys(app, "\x1b[H"));
+        CHECK(!keys(app, "\x1b[1;2B"));
+    }
+    scr_resize(&app->scr, 60, 40);
+    app->vscroll = 0;
+    app_draw(app);
+    CHECK(app->vmax > 0);
+    CHECK_EQ(app->vpage, 39);
+    char lb[1024];
+    screen_row(&app->scr, 39, lb);
+    CHECK(strstr(lb, "▼") && !strstr(lb, "▲"));
+    CHECK(keys(app, "\x1b[<65;5;3M"));
+    CHECK_EQ(app->vscroll, 3);
+    CHECK(keys(app, "\x1b[<64;5;3M"));
+    CHECK_EQ(app->vscroll, 0);
+    CHECK(!keys(app, "\x1b[<64;5;3M"));
+    keys(app, "\x1b[F");
+    CHECK_EQ(app->vscroll, app->vmax);
+    app_draw(app);
+    screen_row(&app->scr, 39, lb);
+    CHECK(strstr(lb, "▲") && !strstr(lb, "▼"));
+    keys(app, "\x1b[H");
+    CHECK_EQ(app->vscroll, 0);
+    keys(app, "\x1b[1;2B");
+    CHECK_EQ(app->vscroll, 1);
+    keys(app, "\x1b[6;2~");
+    CHECK_EQ(app->vscroll, 1 + 38 < app->vmax ? 1 + 38 : app->vmax);
+    keys(app, "\x1b[H");
+    app_draw(app);
+    CHECK(!app->procs_on_screen);
+    keys(app, "\x1b[B");
+    CHECK_EQ(app->vscroll, 1);
+    CHECK_EQ(app->pv.scroll, 0);
+    keys(app, "\x1b[F");
+    app_draw(app);
+    CHECK(app->procs_on_screen);
+    const hit_t *pr = hit_of(app, act_procs());
+    CHECK(pr != NULL);
+    if (pr) {
+        char b[64];
+        snprintf(b, sizeof b, "\x1b[<65;%zu;%zuM", pr->x + 3, pr->y + 2);
+        CHECK(keys(app, b));
+        CHECK_EQ(app->pv.scroll, 3);
+        CHECK_EQ(app->vscroll, app->vmax);
+    }
+    keys(app, "\x1b[B");
+    CHECK_EQ(app->pv.scroll, 4);
+    keys(app, "\x1b[A\x1b[A\x1b[A\x1b[A");
+    CHECK_EQ(app->pv.scroll, 0);
+    CHECK_EQ(app->vscroll, app->vmax);
+    keys(app, "\x1b[A");
+    CHECK_EQ(app->vscroll, app->vmax - 1);
+    keys(app, "\x1b[H");
+    app_draw(app);
+    CHECK(hit_of(app, act_key('m')) == NULL);
+    term_t tm = {.fd_in = -1, .fd_out = -1, .mouse = false};
+    term_enter_tty(&tm, true);
+    CHECK(!tm.mouse_active);
+    tm.active = false;
+    free_app(app);
+}
+
+TEST(tui_dump_size_parsing) {
+    size_t w, h;
+    CHECK(tui_parse_dump_size("120x40", &w, &h) && w == 120 && h == 40);
+    CHECK(tui_parse_dump_size("0x0", &w, &h) && w == 0 && h == 0);
+    CHECK(tui_parse_dump_size("+2_0x1__0", &w, &h) && w == 20 && h == 10);
+    static const char *bad[] = {"x", "99999x1", "80", "80x", "x24", "-1x5", "80x24x", "1x1001", "_1x1", "1_x1"};
+    for (size_t i = 0; i < ARRAY_LEN(bad); i++) CHECK(!tui_parse_dump_size(bad[i], &w, &h));
+}
+
+/* ------------------------------------------------------------ fleet scrolling */
+
+TEST(fleet_reconnected_host_is_not_live_before_its_first_live_frame) {
+    signal(SIGPIPE, SIG_IGN);
+    host_t hosts[1] = {{"gpu-box", "127.0.0.1:1"}};
+    fleet_t *f = fleet_new(hosts, 1);
+    fake_host(f, 0, 'g');
+    fhost_t *h = &f->hosts[0];
+    char buf[64];
+    bool warn;
+    CHECK_STR(fleet_state_label(h, buf, sizeof buf, &warn), "live");
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    fleet_lost(h);
+    fleet_established(h, fds[0]);
+    const char *sl = fleet_state_label(h, buf, sizeof buf, &warn);
+    CHECK(strcmp(sl, "live") != 0);
+    CHECK(warn);
+    uint8_t live[10] = {1, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    fleet_on_live(h, live, 10);
+    CHECK_STR(fleet_state_label(h, buf, sizeof buf, &warn), "live");
+    fleet_free(f);
+    close(fds[1]);
+}
+
+TEST(fleet_tries_every_address_of_a_host_not_only_the_first) {
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in sa = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(0x7f000001)};
+    CHECK(bind(lfd, (struct sockaddr *)&sa, sizeof sa) == 0);
+    CHECK(listen(lfd, 4) == 0);
+    socklen_t sl = sizeof sa;
+    getsockname(lfd, (struct sockaddr *)&sa, &sl);
+    struct sockaddr_in6 sa6 = {.sin6_family = AF_INET6, .sin6_port = sa.sin_port};
+    sa6.sin6_addr.s6_addr[15] = 1;
+    host_t hosts[1] = {{"x", "localhost:1"}};
+    fleet_t *f = fleet_new(hosts, 1);
+    f->open_ = true;
+    fhost_t *h = &f->hosts[0];
+    h->n_addrs = 2;
+    memset(h->addrs, 0, sizeof h->addrs);
+    memcpy(&h->addrs[0], &sa6, sizeof sa6);
+    h->lens[0] = sizeof sa6;
+    h->fams[0] = AF_INET6;
+    memcpy(&h->addrs[1], &sa, sizeof sa);
+    h->lens[1] = sizeof sa;
+    h->fams[1] = AF_INET;
+    h->addr_i = 0;
+    h->state = FS_CONNECTING;
+    fleet_connect_next(f, h);
+    uint64_t until = mono_ns() + 3000000000ull;
+    while (!h->has_conn && h->state != FS_DOWN && mono_ns() < until) {
+        struct pollfd pfds[FLEET_MAX_HOSTS];
+        size_t n = fleet_fds(f, pfds, FLEET_MAX_HOSTS);
+        if (n == 0) break;
+        poll(pfds, (nfds_t)n, 100);
+        fleet_handle(f, pfds, n);
+    }
+    CHECK(h->has_conn);
+    CHECK_EQ(h->state, FS_LIVE);
+    CHECK_EQ(h->addr_i, 1);
+    fleet_free(f);
+    close(lfd);
+}
+
+TEST(fleet_lookups_run_off_the_ui_thread_and_resolve_numeric_hosts) {
+    host_t hosts[2] = {{"a", "127.0.0.1:1"}, {"b", "127.0.0.1:2"}};
+    fleet_t *f = fleet_new(hosts, 2);
+    fleet_open(f);
+    uint64_t until = mono_ns() + 5000000000ull;
+    while ((f->hosts[0].state != FS_DOWN || f->hosts[1].state != FS_DOWN) && mono_ns() < until) {
+        struct pollfd pfds[FLEET_MAX_HOSTS];
+        size_t n = fleet_fds(f, pfds, FLEET_MAX_HOSTS);
+        poll(pfds, (nfds_t)n, 20);
+        fleet_handle(f, pfds, n);
+        fleet_tick(f);
+    }
+    CHECK_EQ(f->hosts[0].state, FS_DOWN);
+    CHECK(f->hosts[0].res == NULL);
+    f->hosts[1].reconnect_at_ns = 1;
+    fleet_tick(f);
+    fleet_close(f);
+    CHECK(f->hosts[1].res == NULL);
+    fleet_free(f);
+}
+
+TEST(fleet_scroll_math_every_host_reachable_cards_never_squeezed) {
+    static const size_t sizes[][2] = {{40, 80}, {80, 24}, {120, 40}, {200, 60}, {50, 100}, {60, 40}, {100, 10}, {30, 5}};
+    static const size_t ns[] = {1, 16, 40, 100};
+    for (size_t ni = 0; ni < ARRAY_LEN(ns); ni++)
+        for (size_t si = 0; si < ARRAY_LEN(sizes); si++) {
+            size_t n = ns[ni], W = sizes[si][0], H = sizes[si][1];
+            fgrid_t g0 = fleet_grid_for(W, H, n, 0);
+            CHECK(g0.vis >= 1 && g0.vis <= g0.rows);
+            CHECK(g0.rows * g0.cols >= n && (g0.rows - 1) * g0.cols < n);
+            size_t sum = 0;
+            for (size_t r = 0; r < g0.vis; r++) sum += fgrid_row_h(g0, r);
+            CHECK_EQ(g0.avail, sum);
+            if (fgrid_scrolls(g0)) {
+                if (g0.avail >= FLEET_CARD_MIN) CHECK(fgrid_row_h(g0, g0.vis - 1) >= FLEET_CARD_MIN);
+                CHECK(g0.footer);
+                CHECK_EQ(fgrid_above(g0), 0);
+                CHECK(fgrid_below(g0, n) > 0);
+                fgrid_t ge = fleet_grid_for(W, H, n, 1 << 20);
+                CHECK_EQ(ge.first, ge.rows - ge.vis);
+                CHECK_EQ(fgrid_below(ge, n), 0);
+                CHECK(fgrid_above(ge) > 0);
+                for (size_t sc = 0; sc <= ge.first; sc++) {
+                    fgrid_t g = fleet_grid_for(W, H, n, sc);
+                    size_t end = (g.first + g.vis) * g.cols;
+                    size_t shown = (n < end ? n : end) - g.first * g.cols;
+                    CHECK_EQ(n, fgrid_above(g) + shown + fgrid_below(g, n));
+                }
+            } else {
+                CHECK_EQ(fgrid_below(g0, n), 0);
+                if (g0.avail >= FLEET_CARD_MIN * g0.rows) CHECK(fgrid_row_h(g0, g0.vis - 1) >= FLEET_CARD_MIN);
+            }
+        }
+    CHECK(!fgrid_scrolls(fleet_grid_for(80, 24, 1, 0)));
+    CHECK(!fgrid_scrolls(fleet_grid_for(200, 60, 16, 0)));
+    fgrid_t g = fleet_grid_for(80, 24, 100, 0);
+    CHECK_EQ(g.cols, 1);
+    CHECK_EQ(g.vis, 4);
+    CHECK_EQ(fleet_grid_for(80, 24, 100, 99).first, 96);
+    CHECK_EQ(fleet_grid_for(200, 60, 100, 0).cols, 2);
+}
+
+TEST(fleet_scrolls_past_16_hosts_counts_only_when_there_is_more) {
+    host_t hosts[100];
+    char names[100][16];
+    for (int i = 0; i < 100; i++) {
+        snprintf(names[i], sizeof names[i], "h%d", i);
+        hosts[i] = (host_t){names[i], "/nonexistent"};
+    }
+    static const size_t ns[] = {1, 16, 40, 100};
+    static const size_t sizes[][2] = {{40, 80}, {80, 24}, {120, 40}, {200, 60}};
+    char *lb = xmalloc(1600);
+    for (size_t ni = 0; ni < ARRAY_LEN(ns); ni++) {
+        size_t n = ns[ni];
+        fleet_t *f = fleet_new(hosts, n);
+        CHECK_EQ(f->extra, 0);
+        for (size_t i = 0; i < n; i++) fake_host(f, i, i % 3 == 0 ? 'g' : i % 3 == 1 ? 'n' : 'x');
+        screen_t s = {0};
+        for (size_t si = 0; si < ARRAY_LEN(sizes); si++) {
+            scr_resize(&s, sizes[si][0], sizes[si][1]);
+            for (size_t sc = 0;; sc++) {
+                f->scroll = sc;
+                scr_clear(&s);
+                s.clipped = 0;
+                hits_t *hits = xmalloc(sizeof *hits);
+                hits_clear(hits);
+                fleet_draw(f, &s, "", 0, hits);
+                CHECK_EQ(s.clipped, 0);
+                fgrid_t g = f->grid;
+                screen_row(&s, s.h - 1, lb);
+                CHECK_EQ(fgrid_above(g) > 0, strstr(lb, "▲") != NULL);
+                CHECK_EQ(fgrid_below(g, n) > 0, strstr(lb, "▼") != NULL);
+                CHECK(!strstr(lb, "not shown"));
+                CHECK(act_eq(hits_at(hits, 1, 1), act_host(g.first * g.cols)));
+                if (fgrid_below(g, n) > 0) CHECK(hits_has(hits, act_nav(NAV_PAGE_DOWN)));
+                if (fgrid_above(g) > 0) CHECK(hits_has(hits, act_nav(NAV_PAGE_UP)));
+                CHECK_EQ(strstr(lb, "f host view") != NULL, hits_has(hits, act_key('f')));
+                free(hits);
+                if ((sc >= g.first && sc > 0) || !fgrid_scrolls(g)) break;
+            }
+            if (n == 100) CHECK(fgrid_scrolls(f->grid));
+        }
+        scr_free(&s);
+        fleet_free(f);
+    }
+    free(lb);
+}
+
+TEST(fleet_footer_counts_hosts_past_the_ones_it_can_show) {
+    size_t n = FLEET_MAX_HOSTS + 4;
+    host_t *hosts = xcalloc(n, sizeof *hosts);
+    for (size_t i = 0; i < n; i++) hosts[i] = (host_t){"h", "/nonexistent"};
+    fleet_t *f = fleet_new(hosts, n);
+    CHECK_EQ(f->extra, 4);
+    screen_t s = {0};
+    scr_resize(&s, 200, 60);
+    scr_clear(&s);
+    fleet_draw(f, &s, "", 0, NULL);
+    char *lb = xmalloc(1600);
+    CHECK(strstr(screen_row(&s, s.h - 1, lb), "+4 not shown") != NULL);
+    free(lb);
+    scr_free(&s);
+    fleet_free(f);
+    free(hosts);
 }

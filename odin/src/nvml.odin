@@ -96,9 +96,26 @@ nv_strip :: proc(s: string, prefix: string) -> string {
 	return strings.has_prefix(s, prefix) ? s[len(prefix):] : s
 }
 
+// A library that found a GPU stays loaded for the life of the process.
+// As in Zig, one that finds none is shut down and unloaded: on a host with
+// NVIDIA's userspace but no NVIDIA GPU, nvmlInit's ~18 MiB would otherwise
+// stay resident in the daemon.
 nv_load :: proc(nv: ^Nvml) -> bool {
+	// no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+	// first, which stays mapped after dlclose (as Zig)
+	if posix.access("/proc/driver/nvidia/version", {}) != .OK do return false
 	lib := posix.dlopen("libnvidia-ml.so.1", {.LAZY})
 	if lib == nil do return false
+	if nv_load_from(nv, lib) do return true
+	nv^ = {}
+	shutdown := nv_sym(lib, proc "c" () -> c.int, "nvmlShutdown")
+	if shutdown != nil do shutdown() // NOT_INITIALIZED when nvmlInit failed
+	posix.dlclose(lib)
+	return false
+}
+
+@(private = "file")
+nv_load_from :: proc(nv: ^Nvml, lib: posix.Symbol_Table) -> bool {
 	f: Nv_Fns
 	f.init = nv_sym(lib, type_of(f.init), "nvmlInit_v2")
 	f.count = nv_sym(lib, type_of(f.count), "nvmlDeviceGetCount_v2")

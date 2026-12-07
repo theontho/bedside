@@ -32,6 +32,7 @@
 #define VT_FS_MAX 32
 #define VT_FS_MAX_MOUNTS 512
 #define VT_FS_LABEL_MAX 80
+#define VT_FS_PATH_MAX 1024
 #define REFRESH_NS (30ULL * 1000000000ULL)
 #define MIN_SIZE ((uint64_t)1 << 30)
 
@@ -70,6 +71,10 @@ NS_ASSUME_NONNULL_BEGIN
 NSString *VTFsSanitize(const char *s, size_t n);
 NSString *VTFsLabelFor(NSData *mount, size_t parts);
 NSData *VTFsUnescape(const char *s, size_t n);
+NSString *VTFsSuffixed(NSString *base, size_t k);
+BOOL VTFsZfsMemberOf(NSData *record, NSString *pool);
+typedef BOOL (^VTFsStatfs)(const char *path, uint64_t *bsize, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail);
+NSArray<VTFsMount *> *VTFsParseMounts(NSData *text, VTFsStatfs statfs);
 NSArray<VTFsPick *> *VTFsPickAll(NSArray<VTFsMount *> *mnts);
 VTFsMount *VTFsMountMake(NSString *key, NSString *mount, BOOL zfs, uint64_t size, uint64_t avail, uint64_t used);
 
@@ -99,7 +104,8 @@ NSString *VTFsSanitize(const char *s, size_t n) {
 
 // The last `parts` path components joined with '-', sanitised; "/" is root.
 NSString *VTFsLabelFor(NSData *mountData, size_t parts) {
-    const char *m = mountData.bytes;
+    // an empty NSData may have NULL bytes (GNUstep): m + 0 on NULL is UB
+    const char *m = mountData.length ? mountData.bytes : "";
     size_t len = mountData.length;
     if (len == 1 && m[0] == '/') return @"root";
     while (len > 0 && m[len - 1] == '/') len--;
@@ -162,9 +168,19 @@ VTFsMount *VTFsMountMake(NSString *key, NSString *mount, BOOL zfs, uint64_t size
     return m;
 }
 
-static NSString *suffixed(NSString *label, size_t k) {
-    NSString *s = [NSString stringWithFormat:@"%@-%zu", label, k];
-    return s.length <= VT_FS_LABEL_MAX ? s : nil; // Zig's 80-byte bufPrint fails
+// base with "-k" appended, base cut so the whole fits in a label: the suffix
+// is never dropped, or two filesystems would write the same series (labels
+// are ASCII, so characters are bytes).
+NSString *VTFsSuffixed(NSString *base, size_t k) {
+    NSString *suf = [NSString stringWithFormat:@"-%zu", k];
+    NSUInteger keep = MIN(base.length, VT_FS_LABEL_MAX - suf.length);
+    return [[base substringToIndex:keep] stringByAppendingString:suf];
+}
+
+static BOOL label_in(NSArray<VTFsPick *> *ps, NSUInteger n, NSString *label) {
+    for (NSUInteger i = 0; i < n; i++)
+        if ([ps[i].label isEqualToString:label]) return YES;
+    return NO;
 }
 
 // Picks sharing a label take one more path component each round ("data" ->
@@ -183,13 +199,11 @@ static void unique_labels(NSArray<VTFsPick *> *ps) {
         for (NSUInteger i = 0; i < n; i++)
             if (hit[i]) ps[i].label = VTFsLabelFor(ps[i].mount, depth);
     }
+    // still equal (the same path): the first keeps the label, the others
+    // get -2, -3, ... in order ("data", "data-2", "data-3")
     for (NSUInteger i = 0; i < n; i++) {
-        size_t k = 2;
-        for (NSUInteger j = 0; j < i; j++)
-            if ([ps[i].label isEqualToString:ps[j].label]) {
-                ps[i].label = suffixed(ps[i].label, k) ?: ps[i].label;
-                k++;
-            }
+        NSString *base = ps[i].label;
+        for (size_t k = 2; label_in(ps, i, ps[i].label); k++) ps[i].label = VTFsSuffixed(base, k);
     }
 }
 
@@ -234,8 +248,7 @@ NSArray<VTFsPick *> *VTFsPickAll(NSArray<VTFsMount *> *mnts) {
     return out;
 }
 
-// ------------------------------------------------------------------ Linux
-#if VT_LINUX
+// ------------------------------------------------------------------ mounts text
 
 static const char *linuxTypes[] = {"ext2", "ext3",  "ext4",  "xfs",     "btrfs", "f2fs", "bcachefs", "zfs",
                                    "ntfs3", "ntfs", "exfat", "fuseblk", "vfat",  "jfs",  "reiserfs"};
@@ -256,12 +269,10 @@ static BOOL next_tok(const char **p, const char *end, tok_t *t) {
 
 static BOOL tok_eq(tok_t t, const char *s) { return t.n == strlen(s) && memcmp(t.p, s, t.n) == 0; }
 
-static NSArray<VTFsMount *> *list_os(void) {
+// The filesystems of a /proc/self/mounts text, measured with statfs.
+NSArray<VTFsMount *> *VTFsParseMounts(NSData *text, VTFsStatfs statfs) {
     NSMutableArray<VTFsMount *> *out = [NSMutableArray array];
-    // the mount table can be large (containers, snaps): read it whole
-    NSData *text = VTReadFile(@"/proc/self/mounts", (size_t)64 << 20, NULL);
-    if (!text) return out;
-    const char *p = text.bytes, *end = p + text.length;
+    const char *p = text.length ? text.bytes : "", *end = p + text.length;
     while (p < end && out.count < VT_FS_MAX_MOUNTS) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
         const char *le = nl ? nl : end, *q = p;
@@ -275,23 +286,25 @@ static NSArray<VTFsMount *> *list_os(void) {
             if (tok_eq(ty, linuxTypes[i])) ok = YES;
         if (!ok) continue;
         NSMutableData *mnt = [VTFsUnescape(mntEsc.p, mntEsc.n) mutableCopy];
+        // a path too long to keep is skipped, as in Zig (1024 bytes): cut,
+        // statfs would measure another directory (or fail)
+        if (mnt.length > VT_FS_PATH_MAX) continue;
         if (memchr(mnt.bytes, 0, mnt.length)) continue;
         [mnt appendBytes:"" length:1];
-        struct statfs st;
-        if (statfs(mnt.bytes, &st) != 0) continue;
+        uint64_t bs, blocks, bfree, bavail;
+        if (!statfs(mnt.bytes, &bs, &blocks, &bfree, &bavail)) continue;
         mnt.length -= 1;
-        uint64_t bs = (uint64_t)(st.f_frsize > 0 ? st.f_frsize : st.f_bsize);
         BOOL zfs = tok_eq(ty, "zfs");
         size_t kl = dev.n;
         if (zfs) {
             const char *slash = memchr(dev.p, '/', dev.n);
             if (slash) kl = (size_t)(slash - dev.p);
         }
+        if (kl > VT_FS_PATH_MAX) continue;
         VTFsMount *m = [VTFsMount new];
         m.key = [NSData dataWithBytes:dev.p length:kl];
         m.mount = mnt;
         m.zfs = zfs;
-        uint64_t blocks = (uint64_t)st.f_blocks, bfree = (uint64_t)st.f_bfree, bavail = (uint64_t)st.f_bavail;
         m.size = mul_sat(blocks, bs);
         m.avail = mul_sat(bavail, bs);
         m.used = mul_sat(blocks > bfree ? blocks - bfree : 0, bs);
@@ -300,15 +313,20 @@ static NSArray<VTFsMount *> *list_os(void) {
     return out;
 }
 
-static NSString *_Nullable small_raw(NSString *path, size_t cap) {
-    int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return nil;
-    NSMutableData *b = [NSMutableData dataWithLength:cap];
-    ssize_t n = pread(fd, b.mutableBytes, cap, 0);
-    close(fd);
-    if (n < 0) return nil;
-    b.length = (size_t)n;
-    return VTStringFromData(b);
+#if VT_LINUX
+static NSArray<VTFsMount *> *list_os(void) {
+    // the mount table can be large (containers, snaps): read it whole
+    NSData *text = VTReadFile(@"/proc/self/mounts", (size_t)64 << 20, NULL);
+    if (!text) return @[];
+    return VTFsParseMounts(text, ^BOOL(const char *path, uint64_t *bsize, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail) {
+        struct statfs st;
+        if (statfs(path, &st) != 0) return NO;
+        *bsize = (uint64_t)(st.f_frsize > 0 ? st.f_frsize : st.f_bsize);
+        *blocks = (uint64_t)st.f_blocks;
+        *bfree = (uint64_t)st.f_bfree;
+        *bavail = (uint64_t)st.f_bavail;
+        return YES;
+    });
 }
 
 // Append the whole disk of block device `name` (a partition's parent).
@@ -348,14 +366,12 @@ static NSString *linux_devs(NSData *key, BOOL zfs) {
     NSMutableArray<NSString *> *out = [NSMutableArray array];
     NSString *k = VTStringFromData(key);
     if (zfs) {
-        NSString *want = [NSString stringWithFormat:@"E:ID_FS_LABEL=%@\n", k];
         for (NSString *name in VTListDir(@"/sys/class/block") ?: @[]) {
             NSString *dev = VTReadSmall([NSString stringWithFormat:@"/sys/class/block/%@/dev", name]);
             if (!dev) continue;
-            // the udev record is read raw: the label line ends in '\n'
-            NSString *rec = small_raw([@"/run/udev/data/b" stringByAppendingString:dev], 4096);
-            if (!rec || [rec rangeOfString:@"E:ID_FS_TYPE=zfs_member\n"].location == NSNotFound) continue;
-            if ([rec rangeOfString:want].location == NSNotFound) continue;
+            // a udev record lists every symlink: it can pass 4 KiB
+            NSData *rec = VTReadFile([@"/run/udev/data/b" stringByAppendingString:dev], (size_t)1 << 20, NULL);
+            if (!rec || !VTFsZfsMemberOf(rec, k)) continue;
             add_disk(out, name);
         }
     } else if ([k hasPrefix:@"/dev/"]) {
@@ -415,6 +431,22 @@ static NSString *linux_devs(NSData *key, BOOL zfs) { return @""; }
 
 // ------------------------------------------------------------------ common
 
+// Whether a udev record (/run/udev/data/bM:N) is a member of ZFS pool `pool`:
+// whole lines "E:ID_FS_TYPE=zfs_member" and "E:ID_FS_LABEL=<pool>".
+BOOL VTFsZfsMemberOf(NSData *record, NSString *pool) {
+    NSData *want = VTBytes([@"E:ID_FS_LABEL=" stringByAppendingString:pool]);
+    const char *p = record.length ? record.bytes : "", *end = p + record.length;
+    BOOL typeOk = NO, labelOk = NO;
+    while (p < end) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        size_t n = (size_t)((nl ? nl : end) - p);
+        if (n == 23 && !memcmp(p, "E:ID_FS_TYPE=zfs_member", 23)) typeOk = YES;
+        if (n == want.length && !memcmp(p, want.bytes, n)) labelOk = YES;
+        p = nl ? nl + 1 : end;
+    }
+    return typeOk && labelOk;
+}
+
 @implementation VTFs {
     NSMutableArray<VTFsEntry *> *_entries;
     uint64_t _lastNs;
@@ -446,11 +478,7 @@ static NSString *linux_devs(NSData *key, BOOL zfs) { return @""; }
             // a label taken by an earlier filesystem (one that went away or
             // was relabelled) gets a numeric suffix
             NSString *label = pk.label;
-            for (size_t k = 2; [self labelUsed:label]; k++) {
-                NSString *s = suffixed(pk.label, k);
-                if (!s) break;
-                label = s;
-            }
+            for (size_t k = 2; [self labelUsed:label]; k++) label = VTFsSuffixed(pk.label, k);
             e = [VTFsEntry new];
             e.key = pk.key;
             e.label = label;

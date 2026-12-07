@@ -18,6 +18,7 @@ const codec = @import("codec.zig");
 const fsmod = @import("fs.zig");
 const parse = @import("parse.zig");
 const d = @import("darwin.zig");
+const sensors = @import("sensors.zig");
 const agentKind = @import("collect_linux.zig").agentKind;
 const Allocator = std.mem.Allocator;
 const Registry = series.Registry;
@@ -75,6 +76,29 @@ const Temp = struct { svc: *const anyopaque, kind: TempKind };
 
 const Ticks = [4]u64; // user, system, idle, nice
 
+/// An SMC key in the sensors panel (enumerated on the first request).
+const SmcKey = struct {
+    key: u32,
+    info: [2]u32,
+    group: []const u8,
+    what: []const u8,
+    value: ?f64 = null,
+    rail: bool, // P/V/I (8 per refresh) or a temperature (40 per refresh)
+};
+const max_fans = 4;
+
+/// A reading worth listing: absent temperature sensors read 0 or a few
+/// degrees, rails at 0 are off or unused, and round values of 100 W or more,
+/// huge voltages or currents are limits or flags, not measurements.
+fn smcPlausible(kind: u8, v: f64) bool {
+    return switch (kind) {
+        'T' => v > 10 and v < 150,
+        'P' => v != 0 and @abs(v) < 400 and !(@abs(v) >= 100 and v == @round(v)),
+        'V' => v != 0 and @abs(v) <= 60,
+        else => v != 0 and @abs(v) <= 40,
+    };
+}
+
 pub var prof_ns: [10]u64 = @splat(0);
 pub const prof_names = [_][]const u8{ "scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs" };
 fn cpuNs() u64 {
@@ -120,7 +144,23 @@ pub const Mac = struct {
     sys_from_smc: bool = false,
     last_slow: u64 = 0,
     last_procs: u64 = 0,
-    // IOReport
+    pids: std.ArrayList(c_int) = .empty,
+    // fans (SMC F<n>Ac) and battery power, every 10 s
+    fan_info: [max_fans][2]u32 = undefined,
+    fan_ids: [max_fans]u32 = undefined,
+    fan_max: [max_fans]?f64 = @splat(null),
+    fan_min: [max_fans]?f64 = @splat(null),
+    fan_last: [max_fans]?f64 = @splat(null),
+    nfans: usize = 0,
+    batt_w_id: ?u32 = null,
+    batt_w_last: ?f64 = null,
+    // sensors panel: every SMC temperature, power, voltage and current key
+    smc_list: std.ArrayList(SmcKey) = .empty,
+    smc_enumerated: bool = false,
+    smc_temps_ns: u64 = 0,
+    smc_tcur: usize = 0,
+    smc_rcur: usize = 0,
+    bk: BattKeys = undefined,    // IOReport
     ior: ?d.IOReport = null,
     ior_sub: ?*anyopaque = null,
     ior_chans: ?d.CFMutableDictionaryRef = null,
@@ -131,6 +171,9 @@ pub const Mac = struct {
     power_ids: [5]u32 = undefined,
     // temperatures
     hid: ?d.Hid = null,
+    /// SystemConfiguration, loaded on the first interface scan and kept
+    sc: ?d.SC = null,
+    sc_tried: bool = false,
     hid_client: ?*anyopaque = null,
     hid_services: ?d.CFArrayRef = null,
     temps: [max_temps]Temp = undefined,
@@ -159,6 +202,24 @@ pub const Mac = struct {
         product: d.CFStringRef,
         proto_chars: d.CFStringRef,
         phys_ic: d.CFStringRef,
+    };
+
+    const BattKeys = struct {
+        voltage: d.CFStringRef,
+        amperage: d.CFStringRef,
+        cycles: d.CFStringRef,
+        design_cycles: d.CFStringRef,
+        to_empty: d.CFStringRef,
+        to_full: d.CFStringRef,
+        charging: d.CFStringRef,
+        full: d.CFStringRef,
+        data: d.CFStringRef,
+        design_cap: d.CFStringRef,
+        raw_max: d.CFStringRef,
+        nominal: d.CFStringRef,
+        adapter: d.CFStringRef,
+        watts: d.CFStringRef,
+        temp: d.CFStringRef,
     };
 
     const Ids = struct {
@@ -277,6 +338,25 @@ pub const Mac = struct {
         m.initTemps();
         m.batt = d.IOServiceGetMatchingService(0, d.IOServiceMatching("AppleSmartBattery"));
         m.initSmc();
+        m.bk = .{
+            .voltage = d.cfstr("Voltage"),
+            .amperage = d.cfstr("Amperage"),
+            .cycles = d.cfstr("CycleCount"),
+            .design_cycles = d.cfstr("DesignCycleCount9C"),
+            .to_empty = d.cfstr("AvgTimeToEmpty"),
+            .to_full = d.cfstr("AvgTimeToFull"),
+            .charging = d.cfstr("IsCharging"),
+            .full = d.cfstr("FullyCharged"),
+            .data = d.cfstr("BatteryData"),
+            .design_cap = d.cfstr("DesignCapacity"),
+            .raw_max = d.cfstr("AppleRawMaxCapacity"),
+            .nominal = d.cfstr("NominalChargeCapacity"),
+            .adapter = d.cfstr("AdapterDetails"),
+            .watts = d.cfstr("Watts"),
+            .temp = d.cfstr("Temperature"),
+        };
+        if (m.batt != 0) m.batt_w_id = try reg.add("batt.w", 10);
+        m.initFans();
         m.agx = d.IOServiceGetMatchingService(0, d.IOServiceMatching("AGXAccelerator"));
         m.k_perf = d.cfstr("PerformanceStatistics");
         m.k_gin = d.cfstr("In use system memory");
@@ -303,7 +383,12 @@ pub const Mac = struct {
         if (m.thermal_token) |tok| _ = d.notify_cancel(tok);
         inline for (@typeInfo(Keys).@"struct".field_names) |f| d.CFRelease(@field(m.k, f));
         for ([_]d.CFStringRef{ m.k_perf, m.k_gin, m.k_galloc }) |k| d.CFRelease(k);
+        inline for (@typeInfo(BattKeys).@"struct".field_names) |f| d.CFRelease(@field(m.bk, f));
         m.gpa.free(m.rtbuf);
+        m.pids.deinit(m.gpa);
+        m.smc_list.deinit(m.gpa);
+        // mach_host_self() returned a send right
+        _ = d.mach_port_deallocate(d.mach_task_self(), m.host);
     }
 
     // ------------------------------------------------------------ setup
@@ -411,7 +496,11 @@ pub const Mac = struct {
         var nwifi: usize = 0;
         var ether: [8]Name = undefined;
         var nether: usize = 0;
-        if (d.SC.load()) |sc| if (sc.copyAll()) |all| {
+        if (!m.sc_tried) {
+            m.sc_tried = true;
+            m.sc = d.SC.load();
+        }
+        if (m.sc) |sc| if (sc.copyAll()) |all| {
             defer d.CFRelease(all);
             for (0..@intCast(d.CFArrayGetCount(all))) |i| {
                 const ifc = d.CFArrayGetValueAtIndex(all, @intCast(i)) orelse continue;
@@ -596,8 +685,12 @@ pub const Mac = struct {
         if (now_ns - m.last_slow >= 10 * std.time.ns_per_s or m.last_slow == 0) {
             m.last_slow = now_ns;
             m.readTemps();
+            m.readFans();
+            m.batt_w_last = m.batteryWatts();
         }
-        for (m.temp_last, 0..) |t, i| if (t) |v| s.set(m.id.t[i], @intFromFloat(@round(v)));
+        for (0..m.nfans) |k| if (m.fan_last[k]) |v| s.setF(m.fan_ids[k], 1, v);
+        if (m.batt_w_id) |bid| if (m.batt_w_last) |w| s.setF(bid, 10, w);
+        for (m.temp_last, 0..) |t, i| if (t) |v| s.setF(m.id.t[i], 1, v);
         mark(7, &pt);
         if (m.thermal_token) |tok| {
             var st: u64 = 0;
@@ -799,10 +892,7 @@ pub const Mac = struct {
                 break;
             }
         }
-        if (m.smc_sys == null and m.smc_disp == null) {
-            sm.close();
-            return;
-        }
+        // kept open even without power keys: fans and the sensors panel use it
         m.smc = sm;
     }
 
@@ -853,6 +943,174 @@ pub const Mac = struct {
         return d.cfToI64(p);
     }
 
+    /// Fans from the SMC: F<n>Ac (actual rpm), F<n>Mn / F<n>Mx (limits).
+    fn initFans(m: *Mac) void {
+        const sm = &(m.smc orelse return);
+        var n: usize = 0;
+        if (sm.keyInfo(d.fourcc("FNum"))) |inf| n = sys.clampUsize(sm.readValue(d.fourcc("FNum"), inf) orelse 0, max_fans);
+        for (0..@min(n, max_fans)) |i| {
+            var kb: [4]u8 = undefined;
+            _ = std.fmt.bufPrint(&kb, "F{d}Ac", .{i}) catch continue;
+            const key = d.fourcc(&kb);
+            const inf = sm.keyInfo(key) orelse continue;
+            if (!d.Smc.numericType(inf)) continue;
+            const k = m.nfans;
+            m.fan_info[k] = inf;
+            m.fan_ids[k] = m.reg.addFmt(1, "fan.{d}", .{k}) catch continue;
+            for ([_]u8{ 'x', 'n' }, 0..) |ch, j| {
+                _ = std.fmt.bufPrint(&kb, "F{d}M{c}", .{ i, ch }) catch continue;
+                const lk = d.fourcc(&kb);
+                const li = sm.keyInfo(lk) orelse continue;
+                const v = sm.readValue(lk, li);
+                if (j == 0) m.fan_max[k] = v else m.fan_min[k] = v;
+            }
+            m.nfans += 1;
+        }
+    }
+
+    fn readFans(m: *Mac) void {
+        const sm = &(m.smc orelse return);
+        for (0..m.nfans) |k| {
+            var kb: [4]u8 = undefined;
+            _ = std.fmt.bufPrint(&kb, "F{d}Ac", .{k}) catch continue;
+            const key = d.fourcc(&kb);
+            const v = sm.readValue(key, m.fan_info[k]);
+            m.fan_last[k] = if (v) |x| (if (x >= 0 and x < 30000) x else null) else null;
+        }
+    }
+
+    /// Battery power: + charging, - discharging (Voltage mV x Amperage mA).
+    fn batteryWatts(m: *Mac) ?f64 {
+        if (m.batt == 0) return null;
+        const v = m.prop(m.bk.voltage) orelse return null;
+        const a = m.prop(m.bk.amperage) orelse return null;
+        return @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(a)) / 1e6;
+    }
+
+    fn battery(m: *Mac, s: *const Sample) ?sensors.Battery {
+        if (m.batt == 0) return null;
+        var b = sensors.Battery{};
+        const cur = m.prop(m.k.cur_cap);
+        const max = m.prop(m.k.max_cap);
+        if (cur != null and max != null and max.? > 0) b.pct = 100 * @as(f64, @floatFromInt(cur.?)) / @as(f64, @floatFromInt(max.?));
+        const f = struct {
+            fn x(v: ?i64) ?f64 {
+                return if (v) |y| @floatFromInt(y) else null;
+            }
+        }.x;
+        b.cycles = f(m.prop(m.bk.cycles));
+        b.design_cycles = f(m.prop(m.bk.design_cycles));
+        if (m.prop(m.bk.voltage)) |v| b.volts = @as(f64, @floatFromInt(v)) / 1000;
+        if (m.prop(m.bk.amperage)) |a| b.amps = @as(f64, @floatFromInt(a)) / 1000;
+        if (b.volts != null and b.amps != null) b.watts = b.volts.? * b.amps.?;
+        const ext = (m.prop(m.k.ext) orelse 0) != 0;
+        const charging = (m.prop(m.bk.charging) orelse 0) != 0;
+        const full = (m.prop(m.bk.full) orelse 0) != 0;
+        b.state = if (charging) "charging" else if (full) "full" else if (ext) "on AC, not charging" else "discharging";
+        const mins = if (charging) m.prop(m.bk.to_full) else if (!ext) m.prop(m.bk.to_empty) else null;
+        if (mins) |t| if (t > 0 and t < 65535) {
+            b.minutes = @floatFromInt(t);
+        };
+        if (d.IORegistryEntryCreateCFProperty(m.batt, m.bk.data, null, 0)) |dd| {
+            defer d.CFRelease(dd);
+            if (d.CFGetTypeID(dd) == d.CFDictionaryGetTypeID()) {
+                const design = d.dictI64(dd, m.bk.design_cap);
+                const raw = d.dictI64(dd, m.bk.raw_max) orelse d.dictI64(dd, m.bk.nominal);
+                b.design_mah = f(design);
+                b.full_mah = f(raw);
+                if (design != null and raw != null and design.? > 0) b.health = 100 * @as(f64, @floatFromInt(raw.?)) / @as(f64, @floatFromInt(design.?));
+            }
+        }
+        if (d.IORegistryEntryCreateCFProperty(m.batt, m.bk.adapter, null, 0)) |ad| {
+            defer d.CFRelease(ad);
+            if (ext and d.CFGetTypeID(ad) == d.CFDictionaryGetTypeID()) b.adapter_w = f(d.dictI64(ad, m.bk.watts));
+        }
+        // Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
+        if (m.prop(m.bk.temp)) |t| b.temp = @as(f64, @floatFromInt(t)) / 100 else if (s.get(m.id.t[3]) != series.MISSING) b.temp = @floatFromInt(s.get(m.id.t[3]));
+        return b;
+    }
+
+    /// Every SMC temperature, power, voltage and current key, once (about
+    /// 0.4 s on an M1 Pro: 2000+ keys, one call each).
+    fn enumerateSmc(m: *Mac) void {
+        m.smc_enumerated = true;
+        const sm = &(m.smc orelse return);
+        const n = sm.keyCount();
+        var i: u32 = 0;
+        while (i < n and i < 8192) : (i += 1) {
+            const key = sm.keyAt(i) orelse continue;
+            var kb: [4]u8 = undefined;
+            std.mem.writeInt(u32, &kb, key, .big);
+            const grp = sensors.smcGroup(&kb) orelse continue;
+            const inf = sm.keyInfo(key) orelse continue;
+            if (!d.Smc.numericType(inf)) continue;
+            const v = sm.readValue(key, inf) orelse continue;
+            const rail = kb[0] != 'T';
+            if (!smcPlausible(kb[0], v)) continue;
+            m.smc_list.append(m.gpa, .{ .key = key, .info = inf, .group = grp.group, .what = grp.what, .value = v, .rail = rail }) catch return;
+        }
+        m.smc_temps_ns = sys.monoNs();
+    }
+
+    /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`). SMC
+    /// reads cost about 90 us each and there are hundreds of keys, so each
+    /// refresh (at most every 4 s, however many clients ask) re-reads a
+    /// slice of them in turn: 40 temperatures and 8 rails, about 4 ms.
+    pub fn sensorList(m: *Mac, out: *codec.Buf, s: *const Sample) !void {
+        if (!m.smc_enumerated) m.enumerateSmc();
+        const now = sys.monoNs();
+        if (now -| m.smc_temps_ns >= 4 * std.time.ns_per_s) {
+            m.smc_temps_ns = now;
+            if (m.smc) |*sm| {
+                const n = m.smc_list.items.len;
+                var temps: usize = 0;
+                var rails: usize = 0;
+                var i: usize = 0;
+                // temperatures from one cursor, rails from the other
+                while (i < n and temps < 40) : (i += 1) {
+                    m.smc_tcur = (m.smc_tcur + 1) % n;
+                    const k = &m.smc_list.items[m.smc_tcur];
+                    if (k.rail) continue;
+                    k.value = sm.readValue(k.key, k.info);
+                    temps += 1;
+                }
+                i = 0;
+                while (i < n and rails < 8) : (i += 1) {
+                    m.smc_rcur = (m.smc_rcur + 1) % n;
+                    const k = &m.smc_list.items[m.smc_rcur];
+                    if (!k.rail) continue;
+                    k.value = sm.readValue(k.key, k.info);
+                    rails += 1;
+                }
+            }
+        }
+        for (m.smc_list.items) |k| {
+            var kb: [4]u8 = undefined;
+            std.mem.writeInt(u32, &kb, k.key, .big);
+            var lb: [48]u8 = undefined;
+            const label = if (k.what.len > 0) std.fmt.bufPrint(&lb, "{s} {s}", .{ k.what, &kb }) catch &kb else &kb;
+            const unit: []const u8 = switch (kb[0]) {
+                'T' => "C",
+                'P' => "W",
+                'V' => "V",
+                else => "A",
+            };
+            const v = if (k.value) |x| (if (smcPlausible(kb[0], x)) x else null) else null;
+            try sensors.writeRow(out, k.group, label, unit, v, null);
+        }
+        for (0..m.nfans) |k| {
+            var lb: [16]u8 = undefined;
+            try sensors.writeRow(out, "fans", std.fmt.bufPrint(&lb, "Fan {d}", .{k + 1}) catch "Fan", "rpm", m.fan_last[k], m.fan_max[k]);
+        }
+        if (m.battery(s)) |b| try b.write(out);
+    }
+
+    /// A HID temperature worth keeping: NaN fails every comparison, so it
+    /// is tested the positive way (it reached @intFromFloat before).
+    fn plausibleTemp(v: f64) bool {
+        return v > 0 and v <= 150;
+    }
+
     fn readTemps(m: *Mac) void {
         const h = m.hid orelse return;
         var sum: [4]f64 = @splat(0);
@@ -862,7 +1120,7 @@ pub const Mac = struct {
             const ev = h.serviceCopyEvent(t.svc, 15, 0, 0) orelse continue;
             defer d.CFRelease(ev);
             const v = h.eventGetFloatValue(ev, 15 << 16);
-            if (v <= 0 or v > 150) continue;
+            if (!plausibleTemp(v)) continue;
             const k = @intFromEnum(t.kind);
             sum[k] += v;
             cnt[k] += 1;
@@ -875,11 +1133,13 @@ pub const Mac = struct {
     }
 
     fn scanProcs(m: *Mac, s: *Sample) void {
-        var pids: [8192]c_int = undefined;
-        const n = d.proc_listallpids(&pids, @sizeOf(@TypeOf(pids)));
-        if (n <= 0) return;
+        // sized from the kernel's count: a fixed 8192-entry buffer cut the
+        // list (and the counts) on hosts with more processes
+        const pids = d.listAllPids(m.gpa, &m.pids);
+        if (pids.len == 0) return;
+        const n: i64 = @intCast(pids.len);
         var ag = [3]i64{ 0, 0, 0 };
-        for (pids[0..@intCast(n)]) |pid| {
+        for (pids) |pid| {
             var nb: [64]u8 = undefined;
             const k = d.proc_name(pid, &nb, nb.len);
             if (k <= 0) continue;
@@ -906,6 +1166,11 @@ pub const Mac = struct {
             if (sys.ipv4Of(n.name.get(), &ab)) |a| try out.bytes(try std.fmt.bufPrint(&tmp, "addr.{s}={s}\n", .{ n.name.get(), a }));
         }
         if (m.ior == null) try out.bytes("note.power=IOReport unavailable\n");
+        for (0..m.nfans) |k| {
+            try out.bytes(try std.fmt.bufPrint(&tmp, "fan.{d}=Fan {d}\n", .{ k, k + 1 }));
+            if (m.fan_max[k]) |x| try out.bytes(try std.fmt.bufPrint(&tmp, "fan.{d}.max={d:.0}\n", .{ k, x }));
+        }
+        if (m.smc != null or m.batt != 0) try out.bytes("sensors=1\n");
     }
 };
 
@@ -975,4 +1240,18 @@ test "classifyTemp" {
     try std.testing.expectEqual(TempKind.cpu, classifyTemp("pACC MTR Temp Sensor4").?);
     try std.testing.expectEqual(TempKind.gpu, classifyTemp("GPU MTR Temp Sensor1").?);
     try std.testing.expectEqual(TempKind.batt, classifyTemp("gas gauge battery").?);
+}
+
+test "NaN temperatures are not plausible" {
+    // regression: NaN passed `v <= 0 or v > 150` and reached @intFromFloat
+    try std.testing.expect(!Mac.plausibleTemp(std.math.nan(f64)));
+    try std.testing.expect(!Mac.plausibleTemp(std.math.inf(f64)));
+    try std.testing.expect(!Mac.plausibleTemp(0));
+    try std.testing.expect(Mac.plausibleTemp(45.5));
+    // and a NaN that still got through is not stored
+    var smp = series.Sample.init(std.testing.allocator);
+    defer smp.deinit();
+    smp.reset(1, 0);
+    smp.setF(0, 1, std.math.nan(f64));
+    try std.testing.expectEqual(codec.MISSING, smp.get(0));
 }

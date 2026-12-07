@@ -24,6 +24,7 @@ class NullCollector : public Collector {
 public:
     Result<> sample(Sample&) override { return {}; }
     void info(std::string&) override {}
+    void sensor_list(std::string&, const Sample&) override {}
 };
 
 // Rewrite in place (cgroup files keep their inode; the tracker holds them open).

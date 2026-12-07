@@ -7,6 +7,10 @@ final class TApp {
     var bytesOut: UInt64 = 0
     let term = Term()
 
+    /// --keys and --scroll for a dump
+    var dumpKeys: [UInt8]? = nil
+    var dumpScroll = 0
+
     init(_ st: TState) { self.st = st }
 
     /// Draw and flush now (connect progress, before the event loop runs).
@@ -21,9 +25,11 @@ final class TApp {
     func run() {
         term.enter()
         st.tty = true
+        gActiveTerm.pointee = term.c
         st.paintNow = { [unowned self] in self.paintNow() }
         runLoop()
         st.paintNow = nil
+        gActiveTerm.pointee = nil
         term.leave()
     }
 
@@ -45,7 +51,7 @@ final class TApp {
         var nextLocalNs = monoNs() + 300_000_000
         var dirty = true
         var lastAgeS: Int64 = 0
-        var kb = [UInt8](repeating: 0, count: 64)
+        var kb = [UInt8](repeating: 0, count: READ_MAX)
         var pfds: [pollfd] = []
         pfds.reserveCapacity(3 + MAX_HOSTS)
         while !st.quit && gSig[0] == 0 {
@@ -64,6 +70,12 @@ final class TApp {
             }
             if (st.cachedAt != 0 || st.jobs.cachedAt != 0 || st.showFleet) && now() != lastAgeS {
                 lastAgeS = now()
+                dirty = true
+            }
+            if gSig[2] != 0 {
+                // back from ^Z: the terminal was in another state meanwhile
+                gSig[2] = 0
+                scr.full = true
                 dirty = true
             }
             if dirty {
@@ -94,7 +106,8 @@ final class TApp {
             let r0 = Int32(pfds[0].revents)
             if r0 & Int32(POLLHUP | POLLERR | POLLNVAL) != 0 && r0 & Int32(POLLIN) == 0 { break }
             if r0 & Int32(POLLIN) != 0 {
-                let n = kb.withUnsafeMutableBytes { read(0, $0.baseAddress, 64) }
+                let n = kb.withUnsafeMutableBytes { read(0, $0.baseAddress, READ_MAX) }
+                if n < 0 && errno == EINTR { continue } // ^Z and back, a resize
                 if n <= 0 { break }
                 if st.onKeys(kb[0..<n]) { dirty = true }
                 if st.wantConnect {
@@ -111,6 +124,10 @@ final class TApp {
             if let f = st.fleet {
                 if f.handle(pfds[3...]) && showFleet { dirty = true }
                 if f.tick() && showFleet { dirty = true }
+            }
+            if let cn = st.conn, cn.broken {
+                st.connLost("closed")
+                dirty = true
             }
             if net & Int32(POLLIN | POLLHUP) != 0, let cn = st.conn {
                 do {
@@ -145,19 +162,13 @@ final class TApp {
                 dirty = true
             }
             if st.showJobs, let cn = st.conn { st.jobs.maybeRequest(cn) }
+            if !st.showJobs && !st.showFleet, let cn = st.conn { st.pv.maybeRequest(cn, st.info, st.intervalS) }
         }
     }
 
     /// Render one frame as text (tests and screenshots).
     func dump(_ spec: String, _ ansi: Bool) -> Int32 {
-        // errors as the Zig build reports them (an error name, exit 1)
-        let parts = spec.split(separator: "x", maxSplits: 1, omittingEmptySubsequences: false)
-        if parts.count != 2 { return dumpErr("BadSize") }
-        guard let w = parseUsize(parts[0]), let h = parseUsize(parts[1]) else {
-            return dumpErr(parts.allSatisfy({ $0.utf8.allSatisfy { $0 >= 48 && $0 <= 57 || $0 == 45 || $0 == 43 } && !$0.isEmpty }) ? "Overflow" : "InvalidCharacter")
-        }
-        // a row must fit the Zig build's line buffer
-        if w > 900 || h > 1000 { return dumpErr("BadSize") }
+        guard let (w, h) = parseDumpSize(spec) else { return dumpErr("BadSize") }
         scr.resize(w, h)
         if st.showFleet {
             st.fleet?.gather(3000)
@@ -187,6 +198,52 @@ final class TApp {
             }
         }
         st.draw(scr)
+        // --scroll N: card rows (fleet) or page rows (host view) scrolled
+        if dumpScroll > 0 {
+            if st.showFleet {
+                st.fleet?.scroll = dumpScroll
+            } else {
+                st.vscroll = dumpScroll
+            }
+            st.draw(scr)
+        }
+        // --keys: keys pressed before the screenshot (o, sort keys, arrows,
+        // mouse reports such as "\e[<65;10;5M" for a wheel step down)
+        if let ks = dumpKeys {
+            var i = 0
+            while i < ks.count {
+                let n = parseKey(ks[i...]).len
+                _ = st.onKeys(ks[i..<(i + n)])
+                if st.wantConnect {
+                    st.wantConnect = false
+                    st.connectHost()
+                }
+                st.draw(scr)
+                i += n
+            }
+        }
+        // the process and sensors boxes ask once they are on screen
+        if !st.showFleet && !st.showJobs && (st.pv.wantProcs || st.pv.wantSensors) {
+            if st.local != nil {
+                st.localPanels()
+                if st.pv.wantProcs {
+                    sleepMs(1000) // a second scan: rates
+                    st.localPanels()
+                }
+            } else if let cn = st.conn {
+                let pv = st.pv
+                pv.maybeRequest(cn, st.info, st.intervalS)
+                let tEnd = monoNs() + 4_000_000_000
+                while monoNs() < tEnd && ((pv.wantProcs && supportsProcs(st.info) && (!pv.haveProcs || pv.hdr.window == 0))
+                    || (pv.wantSensors && supportsSensors(st.info) && !pv.haveSensors)) {
+                    // timeout: keep waiting
+                    if let alive = try? cn.fill(200), !alive { break }
+                    st.drainFrames()
+                    pv.maybeRequest(cn, st.info, st.intervalS) // rates: a second answer
+                }
+            }
+            st.draw(scr)
+        }
         var out: [UInt8] = []
         out.reserveCapacity(w * h * 4 + 64)
         for y in 0..<h {
@@ -222,14 +279,6 @@ private func dumpErr(_ name: String) -> Int32 {
     return 1
 }
 
-/// Zig's parseInt(usize): digits with an optional '+'; '-' or too many digits overflow.
-private func parseUsize(_ s: Substring) -> Int? {
-    var t = s
-    if t.hasPrefix("+") { t = t.dropFirst() }
-    if t.isEmpty || !t.utf8.allSatisfy({ $0 >= 48 && $0 <= 57 }) { return nil }
-    return Int(t)
-}
-
 func tuiMain(_ cfg: Config, _ host: String?, _ opts: TUIOptions) -> Int32 {
     gTruecolor = opts.dumpAnsi || detectTruecolor()
     loadBtopTheme(cfg.btopTheme)
@@ -263,6 +312,9 @@ func tuiMain(_ cfg: Config, _ host: String?, _ opts: TUIOptions) -> Int32 {
         return 2
     }
     let app = TApp(st)
+    app.term.mouse = cfg.mouse && !opts.noMouse
+    app.dumpKeys = opts.dumpKeys.map { Array($0.utf8) }
+    app.dumpScroll = opts.dumpScroll
     if let spec = opts.dumpSpec {
         if opts.dumpZoom > 0 { st.mode = ZMode(rawValue: Int(opts.dumpZoom))! }
         st.showJobs = opts.dumpJobs

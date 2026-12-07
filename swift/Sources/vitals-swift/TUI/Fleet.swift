@@ -3,18 +3,137 @@
 // is shown) with the same reconnect backoff as the main view, and a short
 // in-memory history per host from live frames.
 
-let MAX_HOSTS = 16
+/// Hosts the fleet view connects to and shows (more are counted in the
+/// footer); the view scrolls when they do not fit.
+let MAX_HOSTS = 256
 private let MAX_GPU_ROWS = 2
+private let MAX_ADDRS = 8
 private let PREFILL_SAMPLES: Int64 = 300
 private let PREFILL_NAMES = ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"]
 
 enum HostState { case idle, connecting, live, down }
+
+/// One resolved address.
+struct SockAddr {
+    var fam: Int32
+    var sa: sockaddr_storage
+    var len: socklen_t
+}
+
+#if os(Linux)
+private typealias RThread = pthread_t
+#else
+private typealias RThread = pthread_t?
+#endif
+
+/// A name lookup on its own thread, so slow DNS never freezes the UI. The
+/// fleet drops a lookup it no longer wants; the thread holds its own
+/// reference, so whichever side finishes last frees it.
+final class Resolve {
+    let host: String
+    let port: String
+    private let mu = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
+    private var done_ = false
+    private var addrs_: [SockAddr] = []
+
+    init(_ host: String, _ port: String) {
+        self.host = host
+        self.port = port
+        pthread_mutex_init(mu, nil)
+    }
+
+    deinit {
+        pthread_mutex_destroy(mu)
+        mu.deallocate()
+    }
+
+    /// The addresses once the lookup is done (an empty list: it failed).
+    var result: [SockAddr]? {
+        pthread_mutex_lock(mu)
+        defer { pthread_mutex_unlock(mu) }
+        return done_ ? addrs_ : nil
+    }
+
+    func lookup() {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM_
+        hints.ai_family = AF_UNSPEC
+        var res: UnsafeMutablePointer<addrinfo>? = nil
+        var out: [SockAddr] = []
+        if getaddrinfo(host, port, &hints, &res) == 0, res != nil {
+            var it = res
+            while let ai = it {
+                if out.count == MAX_ADDRS { break }
+                it = ai.pointee.ai_next
+                guard let sa = ai.pointee.ai_addr else { continue }
+                let len = ai.pointee.ai_addrlen
+                if Int(len) > MemoryLayout<sockaddr_storage>.size { continue }
+                var ss = sockaddr_storage()
+                withUnsafeMutableBytes(of: &ss) { dst in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(start: UnsafeRawPointer(sa), count: Int(len)))
+                }
+                out.append(SockAddr(fam: ai.pointee.ai_family, sa: ss, len: len))
+            }
+            freeaddrinfo(res)
+        }
+        pthread_mutex_lock(mu)
+        addrs_ = out
+        done_ = true
+        pthread_mutex_unlock(mu)
+    }
+
+    /// Start the lookup on a detached thread (or here when there is none).
+    static func start(_ host: String, _ port: String) -> Resolve {
+        let r = Resolve(host, port)
+        var attr = pthread_attr_t()
+        pthread_attr_init(&attr)
+        pthread_attr_setstacksize(&attr, 256 * 1024)
+        defer { pthread_attr_destroy(&attr) }
+        let arg = Unmanaged.passRetained(r).toOpaque()
+        #if canImport(Musl)
+        var t: pthread_t? = nil
+        let rc = pthread_create(&t, &attr, { p in
+            Unmanaged<Resolve>.fromOpaque(p!).takeRetainedValue().lookup()
+            return nil
+        }, arg)
+        #elseif os(Linux)
+        var t = pthread_t()
+        let rc = pthread_create(&t, &attr, { p in
+            Unmanaged<Resolve>.fromOpaque(p!).takeRetainedValue().lookup()
+            return nil
+        }, arg)
+        #else
+        var t: pthread_t? = nil
+        let rc = pthread_create(&t, &attr, { p in
+            Unmanaged<Resolve>.fromOpaque(p).takeRetainedValue().lookup()
+            return nil
+        }, arg)
+        #endif
+        if rc != 0 {
+            // no thread: resolve here (blocking, as before)
+            Unmanaged<Resolve>.fromOpaque(arg).release()
+            r.lookup()
+            return r
+        }
+        #if canImport(Musl) || !os(Linux)
+        if let tt = t { pthread_detach(tt) }
+        #else
+        pthread_detach(t)
+        #endif
+        return r
+    }
+}
 
 final class FHost {
     let name: String
     let addr: String
     let idx: Int
     var conn: Conn? = nil
+    /// name lookup in progress (TCP hosts)
+    var res: Resolve? = nil
+    /// its addresses, tried in order until one connects
+    var addrs: [SockAddr] = []
+    var addrI = 0
     /// non-blocking connect in progress
     var pend: Int32 = -1
     var pendUntilNs: UInt64 = 0
@@ -22,6 +141,9 @@ final class FHost {
     var dir = Dir()
     var info = Info()
     var have = false
+    /// a live frame arrived on the current connection (until then a
+    /// reconnected host is not "live", whatever it showed before)
+    var liveSeen = false
     var lastT: Int64 = 0
     var lastFrameNs: UInt64 = 0
     var reconnectAtNs: UInt64 = 0
@@ -34,6 +156,10 @@ final class FHost {
     var hGpu = [Hist](repeating: Hist(), count: MAX_GPU_ROWS)
     var hRam = Hist()
     var hWatts = Hist()
+    /// busiest process (daemons with `procs=` in their info), every 5 s
+    var topName = ""
+    var topCpu: Double? = nil
+    var topReqNs: UInt64 = 0
 
     init(_ name: String, _ addr: String, _ idx: Int) {
         self.name = name
@@ -58,6 +184,7 @@ final class FHost {
 
     func failed() {
         dropPend()
+        res = nil
         schedule()
     }
 
@@ -74,6 +201,7 @@ final class FHost {
         if (try? cn.send(b)) == nil { return lost() }
         conn = cn
         state = .live
+        liveSeen = false
         prefilled = false
         filled = false
         backoffMs = 0
@@ -88,44 +216,119 @@ final class FHost {
             if let fd = try? connectAddr(addr) { established(fd) } else { failed() }
             return
         }
-        switch connectNonblocking(addr) {
-        case .connected(let fd): established(fd)
-        case .pending(let fd):
+        // resolved again on every attempt (addresses change); the answer is
+        // picked up by tick()
+        let (host, port) = splitHostPort(addr, PORT_DEFAULT)
+        res = Resolve.start(host, String(port))
+        pendUntilNs = monoNs() + 10_000_000_000
+        takeResolve()
+    }
+
+    /// A finished lookup: connect to its first address.
+    func takeResolve() {
+        guard let r = res, let list = r.result else { return }
+        res = nil
+        addrs = list
+        addrI = 0
+        connectNext()
+    }
+
+    /// Non-blocking connect to the next address of the lookup; every address
+    /// failed: down (retried with backoff).
+    func connectNext() {
+        while addrI < addrs.count {
+            var a = addrs[addrI]
+            let fd = socket(a.fam, SOCK_STREAM_, 0)
+            if fd < 0 {
+                addrI += 1
+                continue
+            }
+            setCloexec(fd)
+            setNonblocking(fd, true)
+            let rc = withUnsafePointer(to: &a.sa) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, a.len) }
+            }
+            if rc == 0 {
+                setNonblocking(fd, false)
+                setNoDelay(fd)
+                return established(fd)
+            }
+            if errno != EINPROGRESS {
+                closeFd(fd)
+                addrI += 1
+                continue
+            }
             pend = fd
             pendUntilNs = monoNs() + 3_000_000_000
-        case .failed: failed()
+            return
         }
+        failed()
+    }
+
+    /// The pending connect failed or timed out: the next address, if any.
+    func pendFailed() {
+        dropPend()
+        addrI += 1
+        connectNext()
     }
 }
 
-private enum NBConnect {
-    case connected(Int32)
-    case pending(Int32)
-    case failed
+/// Cards in a grid: `cols` per row, `rows` rows in all, `vis` of them on
+/// screen from row `first`; `avail` rows for the cards (the rest is the
+/// footer). Scrolls when every row does not fit at CARD_MIN.
+struct Grid {
+    var cols = 1
+    var rows = 0
+    var vis = 0
+    var first = 0
+    var avail = 0
+    var footer = false
+
+    var scrolls: Bool { vis < rows }
+    var maxFirst: Int { rows - vis }
+    /// Height of visible row `ri` (rows share the space, the first ones get
+    /// the remainder).
+    func rowH(_ ri: Int) -> Int {
+        if vis == 0 { return 0 }
+        return avail / vis + (ri < avail % vis ? 1 : 0)
+    }
+    /// Hosts above and below the visible rows.
+    var above: Int { first * cols }
+    func below(_ n: Int) -> Int { Swift.max(n - (first + vis) * cols, 0) }
 }
 
-/// Start a non-blocking TCP connect to the first address of "host[:port]".
-private func connectNonblocking(_ addr: String) -> NBConnect {
-    let (host, port) = splitHostPort(addr, PORT_DEFAULT)
-    var hints = addrinfo()
-    hints.ai_socktype = SOCK_STREAM_
-    hints.ai_family = AF_UNSPEC
-    var res: UnsafeMutablePointer<addrinfo>? = nil
-    if getaddrinfo(host, String(port), &hints, &res) != 0 || res == nil { return .failed }
-    defer { freeaddrinfo(res) }
-    let ai = res!.pointee
-    let fd = socket(ai.ai_family, SOCK_STREAM_, 0)
-    if fd < 0 { return .failed }
-    setCloexec(fd)
-    setNonblocking(fd, true)
-    if connect(fd, ai.ai_addr, ai.ai_addrlen) == 0 {
-        setNonblocking(fd, false)
-        setNoDelay(fd)
-        return .connected(fd)
+/// Smallest card that shows CPU, RAM and the info line (border included):
+/// below it the view scrolls instead of squeezing the cards.
+let CARD_MIN = 5
+
+func gridFor(_ w: Int, _ h: Int, _ n: Int, _ scroll: Int) -> Grid {
+    // columns: in a short pane (under 24 rows) the hosts sit side by side,
+    // as many as get 32 columns each, like the host view's strip; otherwise
+    // two on wide screens, or when one column would leave boxes shorter
+    // than their content
+    var g = Grid(footer: h >= 12)
+    g.avail = g.footer ? h - 1 : h
+    if n == 0 {
+        g.cols = 1
+    } else if h < 24 {
+        g.cols = Swift.min(Swift.max(w / 32, 1), n)
+    } else if n >= 2 && (w >= 160 || (w >= 100 && g.avail / n < 6)) {
+        g.cols = 2
+    } else {
+        g.cols = 1
     }
-    if errno == EINPROGRESS { return .pending(fd) }
-    closeFd(fd)
-    return .failed
+    g.rows = (n + g.cols - 1) / g.cols
+    g.vis = g.rows
+    if g.rows > 0 && g.avail / g.rows < CARD_MIN {
+        // a short pane that scrolls gets a footer row for the "more" counts
+        if !g.footer && h >= 4 {
+            g.footer = true
+            g.avail = h - 1
+        }
+        g.vis = Swift.min(Swift.max(g.avail / CARD_MIN, 1), g.rows)
+    }
+    g.first = Swift.min(scroll, g.rows - g.vis)
+    return g
 }
 
 final class Fleet {
@@ -133,9 +336,16 @@ final class Fleet {
     /// pollfd index (from the first fleet fd) -> host index, as filled by fds()
     var fdHost: [Int] = []
     var isOpen = false
+    /// hosts in the table beyond MAX_HOSTS (named in the footer)
+    var extra = 0
+    /// first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
+    var scroll = 0
+    /// the grid of the last frame (scroll limits, drag step)
+    var grid = Grid()
 
     init(_ list: [Host]) {
         for (i, h) in list.prefix(MAX_HOSTS).enumerated() { hosts.append(FHost(h.name, h.addr, i)) }
+        extra = list.count - hosts.count
     }
 
     func open() {
@@ -152,6 +362,7 @@ final class Fleet {
         for h in hosts {
             h.conn = nil
             h.dropPend()
+            h.res = nil
             h.reconnectAtNs = 0
             h.state = .idle
         }
@@ -184,7 +395,7 @@ final class Fleet {
                 var elen = socklen_t(MemoryLayout<Int32>.size)
                 getsockopt(h.pend, SOL_SOCKET, SO_ERROR, &err, &elen)
                 if err != 0 || Int32(p.revents) & Int32(POLLERR | POLLHUP | POLLNVAL) != 0 {
-                    h.failed()
+                    h.pendFailed()
                     continue
                 }
                 let fd = h.pend
@@ -212,15 +423,29 @@ final class Fleet {
         return changed
     }
 
-    /// Timers: slow connects, silent connections, due reconnects.
+    /// Timers: lookups, slow connects, silent connections, due reconnects,
+    /// the busiest-process requests.
     func tick() -> Bool {
         if !isOpen { return false }
         let nowNs = monoNs()
         var changed = false
         for h in hosts where !h.dup {
+            if h.res != nil {
+                h.takeResolve()
+                if h.res == nil {
+                    changed = true
+                } else if nowNs >= h.pendUntilNs {
+                    h.failed() // a lookup that does not finish
+                    changed = true
+                }
+            }
             if h.pend >= 0 && nowNs >= h.pendUntilNs {
-                h.failed()
+                h.pendFailed()
                 changed = true
+            }
+            if let cn = h.conn, h.have, !(h.info.get("procs") ?? "").isEmpty, nowNs &- h.topReqNs >= 5_000_000_000 || nowNs < h.topReqNs {
+                h.topReqNs = nowNs
+                try? cn.send([4, 0, 0, 0, UInt8(ascii: "p"), 0, 1, 0]) // cpu, n = 1
             }
             if h.conn != nil {
                 let quiet = Swift.max(3 * UInt64(h.intervalS) * 1_000_000_000, 10_000_000_000)
@@ -246,6 +471,8 @@ final class Fleet {
         for h in hosts {
             if h.reconnectAtNs != 0 { t = Swift.min(t, h.reconnectAtNs > nowNs ? h.reconnectAtNs - nowNs : 0) }
             if h.pend >= 0 { t = Swift.min(t, h.pendUntilNs > nowNs ? h.pendUntilNs - nowNs : 0) }
+            // a lookup is checked for its answer every 50 ms
+            if h.res != nil { t = Swift.min(t, 50_000_000) }
         }
         return Int32(t / 1_000_000 + 1)
     }
@@ -255,25 +482,42 @@ final class Fleet {
         let until = monoNs() + ms * 1_000_000
         var pfds: [pollfd] = []
         while monoNs() < until {
-            if hosts.allSatisfy({ $0.dup || ($0.have && $0.filled) || $0.state == .down }) { break }
+            var done = true
+            var resolving = false
+            for h in hosts {
+                if !h.dup && !(h.liveSeen && h.filled) && h.state != .down { done = false }
+                if h.res != nil {
+                    h.takeResolve()
+                    resolving = resolving || h.res != nil
+                }
+            }
+            if done { break }
             pfds = []
             fds(&pfds)
-            if pfds.isEmpty { break }
-            _ = poll(&pfds, nfds_t(pfds.count), 100)
+            if pfds.isEmpty && !resolving { break }
+            _ = poll(&pfds, nfds_t(pfds.count), resolving ? 20 : 100)
             _ = handle(pfds[...])
+            // only pending-connect timeouts here: no reconnects in a dump
             let nowNs = monoNs()
-            for h in hosts where h.pend >= 0 && nowNs >= h.pendUntilNs { h.failed() }
+            for h in hosts where h.pend >= 0 && nowNs >= h.pendUntilNs { h.pendFailed() }
         }
     }
 
-    /// Hide a host that reports the same name as an earlier, visible one.
+    /// Hide every host that reports the same name as an earlier, visible
+    /// one. Run over all hosts after each read, so the earlier entry wins
+    /// whichever host answers first.
     func markDups() {
         for i in hosts.indices where !hosts[i].dup {
             guard let name = hosts[i].info.get("host") else { continue }
             if hosts[0..<i].contains(where: { !$0.dup && $0.info.get("host") == name }) {
+                // hidden for good: drop its connection, and a reconnect in
+                // progress (its info is kept from the last connection)
                 let h = hosts[i]
                 h.dup = true
                 h.conn = nil
+                h.dropPend()
+                h.res = nil
+                h.reconnectAtNs = 0
                 h.state = .idle
             }
         }
@@ -293,10 +537,13 @@ private func drain(_ h: FHost) {
             if let t = try? h.dir.onLive(p) {
                 h.lastT = t
                 h.have = true
+                h.liveSeen = true
                 pushHistF(h)
             }
         case Resp.result:
             onResultF(h, p)
+        case Resp.procs:
+            onTop(h, p)
         case Resp.info:
             h.info.set(p)
             if let iv = h.info.num("interval") { h.intervalS = UInt32(clampInt(iv, 1, 3600)) }
@@ -304,6 +551,18 @@ private func drain(_ h: FHost) {
             break
         }
     }
+}
+
+func onTop(_ h: FHost, _ payload: [UInt8]) {
+    let (_, rows) = parseProcs(payload, 1)
+    guard let r = rows.first else {
+        h.topName = ""
+        return
+    }
+    // 32 characters, then at most 32 bytes ending on a character boundary
+    // (Zig's 32-byte top_name; a daemon other than ours may send any name)
+    h.topName = utf8Cut(cut(r.name, 32), 32)
+    h.topCpu = r.cpu
 }
 
 private func prefill(_ h: FHost) {
@@ -369,49 +628,57 @@ private let SUPERSCRIPT = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", 
 
 extension Fleet {
     /// The whole fleet view: boxes in a grid, then the footer (or `status`).
+    /// Clickable things (cards, the footer's keys and "more" counts) go to
+    /// `hits`.
+    func draw(_ s: Screen, _ status: String, _ hits: inout Hits) {
+        drawH(s, status, { x, y, w, h, a in hits.add(x, y, w, h, a) }, hint: { segs, pin in hintLine(s, s.h - 1, s.w, segs, pin, &hits) })
+    }
+
     func draw(_ s: Screen, _ status: String) {
+        drawH(s, status) { _, _, _, _, _ in } hint: { segs, pin in hintLine(s, s.h - 1, s.w, segs, pin) }
+    }
+
+    private func drawH(_ s: Screen, _ status: String, _ add: (Int, Int, Int, Int, Act) -> Void, hint: ([Hint], Int) -> Void) {
         gBare = false
         let vis = hosts.filter { !$0.dup }
         let nv = vis.count
-        let footer = s.h >= 12
-        let availH = footer ? Swift.max(0, s.h - 1) : s.h
-        var shown = nv
-        let cols: Int
-        if nv == 0 {
-            cols = 1
-        } else if s.h < 24 {
-            cols = Swift.min(Swift.max(s.w / 32, 1), nv)
-        } else if nv >= 2 && (s.w >= 160 || (s.w >= 100 && availH / nv < 6)) {
-            cols = 2
-        } else {
-            cols = 1
-        }
-        var rows = (shown + cols - 1) / Swift.max(cols, 1)
-        while rows > 0 && availH / rows < 3 {
-            shown -= Swift.min(shown, cols)
-            rows = (shown + cols - 1) / cols
-        }
+        let g = gridFor(s.w, s.h, nv, scroll)
+        grid = g
+        scroll = g.first
         var y = 0
-        for ri in 0..<rows {
-            let bh = availH / rows + (ri < availH % rows ? 1 : 0)
-            let first = ri * cols
-            let inRow = Swift.min(cols, shown - first)
+        for vi in 0..<g.vis {
+            let ri = g.first + vi
+            let bh = g.rowH(vi)
+            let first = ri * g.cols
+            let inRow = Swift.min(g.cols, nv - first)
             var x = 0
             for ci in 0..<inRow {
                 let bw = s.w / inRow + (ci < s.w % inRow ? 1 : 0)
-                hostBox(s, Rect(x: x, y: y, w: bw, h: bh), vis[first + ci], first + ci)
+                let h = vis[first + ci]
+                hostBox(s, Rect(x: x, y: y, w: bw, h: bh), h, first + ci)
+                add(x, y, bw, bh, .host(h.idx))
                 x += bw
             }
             y += bh
         }
-        if footer {
-            let fy = s.h - 1
+        if g.footer {
+            let up = g.above
+            let down = g.below(nv)
+            // only while there is something to scroll to; kept in view (the
+            // other hints, or a status message, give way to them)
+            let more = [Hint(t: up > 0 ? "▲ \(up) more" : "", act: .nav(.pageUp)), Hint(t: down > 0 ? "▼ \(down) more" : "", act: .nav(.pageDown))]
             if !status.isEmpty {
-                s.text(0, fy, status, warnSt(), s.w)
+                hint([Hint(t: status, st: warnSt())] + more, 1)
             } else {
-                let more = shown < nv ? " · +\(nv - shown) not shown" : ""
-                let txt = "q quits · f host view · 1-\(Swift.min(Swift.max(hosts.count, 1), 9)) open a host · \(nv) hosts\(more)"
-                s.text(0, fy, txt, .dim_, s.w)
+                let segs = [
+                    Hint(t: "q quits"),
+                    Hint(t: "f host view", act: .key(UInt8(ascii: "f"))),
+                    Hint(t: "1-\(Swift.min(Swift.max(hosts.count, 1), 9)) open a host"),
+                    Hint(t: "\(nv) hosts"),
+                    // past the fleet's MAX_HOSTS: counted, never shown
+                    Hint(t: extra > 0 ? "+\(extra) not shown" : ""),
+                ] + more
+                hint(segs, segs.count - 2)
             }
         }
         paintTheme(s)
@@ -423,6 +690,7 @@ private func stateLabel(_ h: FHost) -> (String, Bool) {
     switch h.state {
     case .live:
         if !h.have { return ("loading…", false) }
+        if !h.liveSeen { return ("reconnected · waiting…", true) }
         let age = nowNs > h.lastFrameNs ? (nowNs - h.lastFrameNs) / 1_000_000_000 : 0
         return age > 2 * UInt64(h.intervalS) ? ("\(age)s ago", true) : ("live", false)
     case .connecting: return ("connecting…", false)
@@ -625,6 +893,10 @@ private func infoRow(_ s: Screen, _ g: Reg, _ h: FHost) {
     if let u = disk { parts.append("disk \(zf(u, 0))%") }
     if let c = tmax { parts.append("max \(zf(c, 0))°C") }
     if let l = d.get("load1") { parts.append("load \(zf(l, 1))") }
+    // the busiest process (its name hidden at privacy 2)
+    if !h.topName.isEmpty, let cpu = h.topCpu {
+        parts.append(gPrivacy >= 2 ? "top \(zf(cpu, 0))%" : "top \(h.topName) \(zf(cpu, 0))%")
+    }
     var x = 0
     for (i, p) in parts.enumerated() {
         let sep = i > 0 ? 3 : 0

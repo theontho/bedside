@@ -45,11 +45,49 @@ fn spec_name(spec: &str) -> &str {
 }
 
 fn spec_scale(spec: &str) -> u32 {
-    spec.split_once('/').and_then(|(_, s)| s.parse().ok()).unwrap_or(1)
+    // "x/0" would write chunks with scale 0
+    spec.split_once('/').and_then(|(_, s)| s.parse().ok()).unwrap_or(1).max(1)
 }
 
+/// Timestamps an archive may hold: 1970 to about 2514. Others cannot be
+/// real, and the hour and bucket loops over them would overflow or not end.
+const MAX_IMPORT_TIME: i64 = 1 << 34;
+
 /// Parse decompressed .htz text or live .csv text.
-fn parse_table(text: &str, archive: bool) -> Result<Table, Corrupt> {
+/// An integer as Zig's std.fmt.parseInt(T, s, 10) reads it, with its error
+/// names (shown by `import-host-telemetry`): an optional sign, digits, and
+/// underscores between digits.
+fn zig_int(s: &str, lo: i128, hi: i128) -> io::Result<i128> {
+    let bad = |name: &str| io::Error::new(io::ErrorKind::InvalidData, name.to_string());
+    let (neg, digits) = match s.as_bytes().first() {
+        Some(b'-') => (true, &s[1..]),
+        Some(b'+') => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let d = digits.as_bytes();
+    if d.is_empty() || d[0] == b'_' || d[d.len() - 1] == b'_' {
+        return Err(bad("InvalidCharacter"));
+    }
+    let mut v: i128 = 0;
+    for &c in d {
+        if c == b'_' {
+            continue;
+        }
+        if !c.is_ascii_digit() {
+            return Err(bad("InvalidCharacter"));
+        }
+        let k = i128::from(c - b'0');
+        v = v * 10 + if neg { -k } else { k };
+        // the first digit out of range is an Overflow, before any later
+        // invalid character (Zig's order)
+        if v < lo || v > hi {
+            return Err(bad("Overflow"));
+        }
+    }
+    Ok(v)
+}
+
+fn parse_table(text: &str, archive: bool) -> io::Result<Table> {
     let mut t = Table::default();
     let mut lines = text.split('\n');
     while let Some(line) = lines.next() {
@@ -65,11 +103,8 @@ fn parse_table(text: &str, archive: bool) -> Result<Table, Corrupt> {
                 let specs: Vec<String> = rest.split(',').map(String::from).collect();
                 let mut cols = vec![Vec::new(); specs.len()];
                 if archive {
-                    let nrows: usize = lines
-                        .next()
-                        .and_then(|l| l.strip_prefix("#rows "))
-                        .and_then(|n| n.trim_matches([' ', '\r']).parse().ok())
-                        .ok_or(Corrupt)?;
+                    let rl = lines.next().and_then(|l| l.strip_prefix("#rows ")).ok_or(Corrupt)?;
+                    let nrows = zig_int(rl.trim_matches([' ', '\r']), 0, usize::MAX as i128)? as usize;
                     for col in &mut cols {
                         let cl = lines.next().ok_or(Corrupt)?;
                         *col = Vec::with_capacity(nrows);
@@ -77,19 +112,19 @@ fn parse_table(text: &str, archive: bool) -> Result<Table, Corrupt> {
                             let mut prev = 0i64;
                             for field in cl.split(',') {
                                 if col.len() >= nrows {
-                                    return Err(Corrupt);
+                                    return Err(Corrupt.into());
                                 }
                                 if field.is_empty() {
                                     col.push(MISSING);
                                 } else {
-                                    let d: i64 = field.parse().map_err(|_| Corrupt)?;
+                                    let d = zig_int(field, i64::MIN.into(), i64::MAX.into())? as i64;
                                     prev = prev.checked_add(d).ok_or(Corrupt)?;
                                     col.push(prev);
                                 }
                             }
                         }
                         if col.len() != nrows {
-                            return Err(Corrupt);
+                            return Err(Corrupt.into());
                         }
                     }
                 }
@@ -102,14 +137,33 @@ fn parse_table(text: &str, archive: bool) -> Result<Table, Corrupt> {
         }
         // live CSV row; a torn last line has the wrong field count
         let Some(seg) = t.segments.last_mut() else { continue };
-        let vals: Option<Vec<i64>> =
-            line.split(',').map(|f| if f.is_empty() { Some(MISSING) } else { f.parse().ok() }).collect();
+        // at most 512 fields, as the Zig twin's row buffer
+        let vals: Option<Vec<i64>> = line
+            .split(',')
+            .enumerate()
+            .map(|(i, f)| {
+                if i >= 512 {
+                    None
+                } else if f.is_empty() {
+                    Some(MISSING)
+                } else {
+                    zig_int(f, i64::MIN.into(), i64::MAX.into()).ok().map(|v| v as i64)
+                }
+            })
+            .collect();
         let Some(vals) = vals else { continue };
         if vals.len() != seg.specs.len() || vals[0] == MISSING {
             continue;
         }
         for (col, v) in seg.cols.iter_mut().zip(vals) {
             col.push(v);
+        }
+    }
+    for sg in &t.segments {
+        if let Some(ts) = sg.cols.first()
+            && ts.iter().any(|&t| !(0..MAX_IMPORT_TIME).contains(&t))
+        {
+            return Err(Corrupt.into());
         }
     }
     Ok(t)
@@ -226,10 +280,292 @@ fn map_segment(sg: &Segment) -> Vec<Option<Mapped>> {
         .collect()
 }
 
+/// The first xz stream of `blob`, decompressed, as the Zig twin's xzText:
+/// the container is walked here (LZMA2 data through lzma-rs's raw decoder)
+/// and everything is verified:
+/// - each block header's CRC32, its reserved flag bits, and the sizes it
+///   declares;
+/// - each block's check (CRC32, CRC64 or SHA-256 of its uncompressed data;
+///   lzma-rs rejects SHA-256 archives as unsupported);
+/// - the index: one record per block whose unpadded and uncompressed sizes
+///   match the blocks read, zero padding, CRC32;
+/// - the footer: CRC32, backward size, the header's stream flags, "YZ".
+///
+/// Bytes after the footer are ignored (lzma-rs rejects them). Errors are
+/// named as Zig's: EndOfStream, NotXzStream or WrongChecksum for the 12-byte
+/// stream header, ReadFailed for anything after it.
 fn xz_text(blob: &[u8]) -> io::Result<String> {
+    let err = |name: &str| io::Error::new(io::ErrorKind::InvalidData, name.to_string());
+    if blob.len() < 6 {
+        return Err(err("EndOfStream"));
+    }
+    if blob[..6] != [0xFD, b'7', b'z', b'X', b'Z', 0x00] {
+        return Err(err("NotXzStream"));
+    }
+    if blob.len() < 12 {
+        return Err(err("EndOfStream"));
+    }
+    if crate::codec::crc32(&blob[6..8]) != u32::from_le_bytes(blob[8..12].try_into().unwrap()) {
+        return Err(err("WrongChecksum"));
+    }
+    let out = xz_body(blob).ok_or_else(|| err("ReadFailed"))?;
+    Ok(text_of(out))
+}
+
+/// Archive or CSV bytes as text. Zig parses bytes: invalid UTF-8 (stored
+/// garbage before the header, say) only fails the lines it is on, so it is
+/// replaced rather than rejecting the whole file.
+fn text_of(b: Vec<u8>) -> String {
+    match String::from_utf8(b) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
+}
+
+/// `n` bytes from the front of `r`, or None when it is shorter.
+fn take<'a>(r: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+    if r.len() < n {
+        return None;
+    }
+    let (a, b) = r.split_at(n);
+    *r = b;
+    Some(a)
+}
+
+/// An xz multibyte integer, read as Zig's takeLeb128(u64) does (LEB128,
+/// at most 64 bits; a longer encoding is an error).
+fn take_varint(r: &mut &[u8]) -> Option<u64> {
+    let mut v = 0u64;
+    for i in 0..10 {
+        let b = *take(r, 1)?.first()?;
+        if i == 9 && b & 0x7e != 0 {
+            return None;
+        }
+        v |= u64::from(b & 0x7f) << (7 * i);
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn xz_body(blob: &[u8]) -> Option<Vec<u8>> {
+    // stream flags: a zero byte, then the check type in the low 4 bits
+    if blob[6] != 0 || blob[7] & 0xf0 != 0 {
+        return None;
+    }
+    let check = blob[7];
+    let check_len = match check {
+        0x00 => 0,
+        0x01 => 4,
+        0x04 => 8,
+        0x0a => 32,
+        _ => return None,
+    };
+    let mut r = &blob[12..];
     let mut out = Vec::new();
-    lzma_rs::xz_decompress(&mut io::BufReader::new(blob), &mut out).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{e:?}")))?;
-    String::from_utf8(out).map_err(|_| io::Error::from(Corrupt))
+    // per block: unpadded size (header + data + check), uncompressed size
+    let mut records: Vec<(u64, u64)> = Vec::new();
+    loop {
+        let first = *r.first()?;
+        if first == 0 {
+            break; // the index
+        }
+        let hsize = (first as usize + 1) * 4;
+        let hdr = take(&mut r, hsize)?;
+        if crate::codec::crc32(&hdr[..hsize - 4]) != u32::from_le_bytes(hdr[hsize - 4..].try_into().ok()?) {
+            return None;
+        }
+        let mut hr = &hdr[2..hsize - 4];
+        let flags = hdr[1];
+        if flags & 0x3c != 0 || flags & 0x03 != 0 {
+            return None; // reserved bits; more than one filter
+        }
+        let packed_size = if flags & 0x40 != 0 { Some(take_varint(&mut hr)?) } else { None };
+        let unpacked_size = if flags & 0x80 != 0 { Some(take_varint(&mut hr)?) } else { None };
+        if take_varint(&mut hr)? != 0x21 || take_varint(&mut hr)? != 1 {
+            return None; // LZMA2 only, one property byte
+        }
+        take(&mut hr, 1)?; // dictionary size (the decoder grows as needed)
+        if hr.iter().any(|&b| b != 0) {
+            return None;
+        }
+        let before = out.len();
+        let left = r.len();
+        let left_data = r;
+        lzma_rs::decompress::raw::Lzma2Decoder::new().decompress(&mut r, &mut out).ok()?;
+        let packed_n = left - r.len();
+        let data = &out[before..];
+        // lzma-rs does not check that a chunk used exactly its packed size
+        // (Zig's decoder does): the chunk headers must add up to what was read
+        if lzma2_sizes(&left_data[..packed_n]) != Some((packed_n, data.len())) {
+            return None;
+        }
+        if packed_size.is_some_and(|n| n != packed_n as u64) || unpacked_size.is_some_and(|n| n != data.len() as u64) {
+            return None;
+        }
+        let pad = (4 - (hsize + packed_n) % 4) % 4;
+        if take(&mut r, pad)?.iter().any(|&b| b != 0) {
+            return None;
+        }
+        let want = take(&mut r, check_len)?;
+        let ok = match check {
+            0x00 => true,
+            0x01 => crate::codec::crc32(data).to_le_bytes() == want,
+            0x04 => crc64(data).to_le_bytes() == want,
+            _ => sha256(data) == want,
+        };
+        if !ok {
+            return None;
+        }
+        records.push(((hsize + packed_n + check_len) as u64, data.len() as u64));
+    }
+    // index
+    let istart = blob.len() - r.len();
+    take(&mut r, 1)?;
+    if take_varint(&mut r)? != records.len() as u64 {
+        return None;
+    }
+    for &(unpadded, size) in &records {
+        if take_varint(&mut r)? != unpadded || take_varint(&mut r)? != size {
+            return None;
+        }
+    }
+    let pad = (4 - (blob.len() - r.len() - istart) % 4) % 4;
+    if take(&mut r, pad)?.iter().any(|&b| b != 0) {
+        return None;
+    }
+    let iend = blob.len() - r.len();
+    if crate::codec::crc32(&blob[istart..iend]).to_le_bytes() != *take(&mut r, 4)? {
+        return None;
+    }
+    // footer: CRC32 of (backward size, flags), backward size, flags, "YZ"
+    let foot = take(&mut r, 12)?;
+    if crate::codec::crc32(&foot[4..10]).to_le_bytes() != foot[..4] {
+        return None;
+    }
+    if (u64::from(u32::from_le_bytes(foot[4..8].try_into().ok()?)) + 1) * 4 != (iend - istart + 4) as u64 {
+        return None;
+    }
+    if foot[8..10] != blob[6..8] || &foot[10..12] != b"YZ" {
+        return None;
+    }
+    Some(out)
+}
+
+/// The (packed, unpacked) sizes of an LZMA2 stream from its chunk headers
+/// alone, or None when a header is invalid or cut, or a chunk breaks a
+/// rule Zig's decoder checks and lzma-rs does not.
+fn lzma2_sizes(b: &[u8]) -> Option<(usize, usize)> {
+    let (mut i, mut out) = (0usize, 0usize);
+    loop {
+        let c = *b.get(i)?;
+        let be16 = |k: usize| -> Option<usize> { Some(usize::from(*b.get(k)?) << 8 | usize::from(*b.get(k + 1)?)) };
+        match c {
+            0 => return Some((i + 1, out)),
+            1 | 2 => {
+                let n = be16(i + 1)? + 1;
+                out += n;
+                i += 3 + n;
+            }
+            0x80.. => {
+                out += (usize::from(c & 0x1f) << 16 | be16(i + 1)?) + 1;
+                let packed = be16(i + 3)? + 1;
+                let props = (c >> 5) & 3 >= 2;
+                if props && *b.get(i + 5)? >= 225 {
+                    return None;
+                }
+                // the range coder's first byte is 0 (Zig: InvalidRangeCode;
+                // lzma-rs skips it)
+                let body = i + 5 + usize::from(props);
+                if *b.get(body)? != 0 {
+                    return None;
+                }
+                i = body + packed;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// CRC-64/XZ (ECMA-182, reflected), the xz block check 0x04.
+fn crc64(data: &[u8]) -> u64 {
+    const fn table() -> [u64; 256] {
+        let mut t = [0u64; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut c = i as u64;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 { 0xC96C_5795_D787_0F42 ^ (c >> 1) } else { c >> 1 };
+                k += 1;
+            }
+            t[i] = c;
+            i += 1;
+        }
+        t
+    }
+    static T: [u64; 256] = table();
+    let mut c = !0u64;
+    for &b in data {
+        c = T[((c ^ b as u64) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+/// SHA-256 (FIPS 180-4), the xz block check 0x0A.
+fn sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+        0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+        0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_be_bytes());
+    for blk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(blk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (x, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *x = x.wrapping_add(v);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, x) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&x.to_be_bytes());
+    }
+    out
 }
 
 pub fn run(cfg: &Config, src_dir: &str) -> io::Result<()> {
@@ -260,8 +596,8 @@ pub fn run(cfg: &Config, src_dir: &str) -> io::Result<()> {
             let path = dir.join(&name);
             let archive = name.ends_with(".htz");
             let table = sys::read_file(&path, 1 << 30)
-                .and_then(|blob| if archive { xz_text(&blob) } else { String::from_utf8(blob).map_err(|_| Corrupt.into()) })
-                .and_then(|text| parse_table(&text, archive).map_err(io::Error::from));
+                .and_then(|blob| if archive { xz_text(&blob) } else { Ok(text_of(blob)) })
+                .and_then(|text| parse_table(&text, archive));
             let table = match table {
                 Ok(t) => t,
                 Err(e) => {
@@ -340,10 +676,12 @@ fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut
                     }
                 };
                 for (&v, &t) in sg.cols[ci][first..r].iter().zip(&times[first..r]) {
-                    let slot = (t - h).div_euclid(iv) as usize;
-                    if v == MISSING || slot >= slots {
+                    // rows out of time order can fall before the hour: skipped
+                    let slot = (t - h).div_euclid(iv);
+                    if v == MISSING || slot < 0 || slot >= slots as i64 {
                         continue;
                     }
+                    let slot = slot as usize;
                     raws[k].2[slot] = convert(v, mp.from_scale, &mp.tgt);
                     any = true;
                 }
@@ -393,8 +731,18 @@ fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tie
         if width <= 0 {
             width = if times[0].rem_euclid(900) == 0 { 900 } else { 60 };
         }
+        // buckets wider than the 15m tier's chunk cannot be merged anywhere
+        if width > 7 * 86400 {
+            continue;
+        }
         let start = times[0];
-        let span = ((times[rows - 1] - start).div_euclid(width) + 1) as usize;
+        // rows out of time order: those before the first row are skipped,
+        // and a segment whose last row is before its first has no span
+        let span = (times[rows - 1] - start).div_euclid(width) + 1;
+        if span <= 0 {
+            continue;
+        }
+        let span = span as usize;
         let n_col = sg.specs.iter().position(|sp| spec_name(sp) == "n").map(|i| &sg.cols[i]);
         for (ci, mp) in map_segment(sg).into_iter().enumerate() {
             let Some(mp) = mp else { continue };
@@ -417,10 +765,11 @@ fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tie
             let mut any = false;
             for r in 0..rows {
                 let v = sg.cols[ci][r];
-                let bi = (times[r] - start).div_euclid(width) as usize;
-                if v == MISSING || bi >= span {
+                let bi = (times[r] - start).div_euclid(width);
+                if v == MISSING || bi < 0 || bi >= span as i64 {
                     continue;
                 }
+                let bi = bi as usize;
                 let cnt = n_col.map_or(1, |nc| if nc[r] == MISSING { 1 } else { nc[r] });
                 b.n[bi] = cnt.max(1);
                 b.avg[bi] = convert(v, mp.from_scale, &mp.tgt);
@@ -452,6 +801,114 @@ fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tie
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unhex(h: &str) -> Vec<u8> {
+        (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn integers_and_their_errors_are_read_as_zig_reads_them() {
+        let e = |s: &str| zig_int(s, i64::MIN.into(), i64::MAX.into()).map_err(|e| e.to_string());
+        assert_eq!(e("12").unwrap(), 12);
+        assert_eq!(e("+1_000").unwrap(), 1000);
+        assert_eq!(e("-9223372036854775808").unwrap(), i64::MIN.into());
+        assert_eq!(e("9223372036854775808").unwrap_err(), "Overflow");
+        assert_eq!(e("99999999999999999999x").unwrap_err(), "Overflow");
+        assert_eq!(e("1x").unwrap_err(), "InvalidCharacter");
+        assert_eq!(e("_1").unwrap_err(), "InvalidCharacter");
+        assert_eq!(e("").unwrap_err(), "InvalidCharacter");
+        assert_eq!(e("-").unwrap_err(), "InvalidCharacter");
+        let r = parse_table("#cols t,x\n#rows 1\n1\n1x\n", true).err().unwrap();
+        assert_eq!(r.to_string(), "InvalidCharacter");
+        let r = parse_table("#cols t,x\n#rows 1a\n", true).err().unwrap();
+        assert_eq!(r.to_string(), "InvalidCharacter");
+        let r = parse_table("#cols t,x\n#rows -1\n", true).err().unwrap();
+        assert_eq!(r.to_string(), "Overflow");
+        let r = parse_table("#cols t,x\nrows 1\n", true).err().unwrap();
+        assert_eq!(r.to_string(), "Corrupt");
+    }
+
+    #[test]
+    fn crc64_and_sha256_known_values() {
+        assert_eq!(crc64(b"123456789"), 0x995D_C9BB_DF19_39FA);
+        assert_eq!(sha256(b"abc")[..4], [0xba, 0x78, 0x16, 0xbf]);
+        assert_eq!(sha256(b"")[28..], [0x78, 0x52, 0xb8, 0x55]);
+        let long = vec![b'a'; 1000];
+        assert_eq!(sha256(&long)[..4], [0x41, 0xed, 0xec, 0xe4]);
+    }
+
+    #[test]
+    fn xz_block_checks_index_and_footer_are_verified_any_cut_is_an_error() {
+        // as the Zig twin: lzma-rs rejected SHA-256 and trailing bytes, and
+        // every failure must be named as Zig names it
+        let text = "#ht1 host=t\n#cols t,cpu/10\n#rows 2\n1796600000,1\n1,2\n";
+        // python lzma (preset 0: one stored LZMA2 chunk, so a flipped data byte
+        // still decodes) and `xz -0 --block-size=20` (three blocks with sizes)
+        let crc32 = unhex("fd377a585a0000016922de36020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00c5ce86fe00014834938492399042990d010000000001595a");
+        let crc64 = unhex("fd377a585a000004e6d6b446020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a0024ee4bd575fd57cf00014c349741fe5d1fb6f37d010000000004595a");
+        let sha = unhex("fd377a585a00000ae1fb0ca1020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00e3255f241603f5ab22c31c19e6df8378469f924aa5d522ca8636ab701fd3238e000164343defa300189b4b9a01000000000a595a");
+        let none = unhex("fd377a585a000000ff12d941020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00000144349fcb279506729e7a010000000000595a");
+        let multi = unhex("fd377a585a0000016922de3602c0181421010c004b1b06240100132368743120686f73743d740a23636f6c7320742c009265731d02c0181421010c004b1b06240100136370752f31300a23726f777320320a3137393636001d99075002c0100c21010c006545c59801000b30303030302c310a312c320a008ea8777d000328142814200c1997cec83e300d8b020000000001595a");
+        let all = [&crc32, &crc64, &sha, &none, &multi];
+        let errname = |b: &[u8]| xz_text(b).err().map(|e| e.to_string());
+        for x in all {
+            assert_eq!(xz_text(x).unwrap(), text);
+            // trailing bytes after the footer are ignored
+            let mut t = x.clone();
+            t.extend_from_slice(b"\x00\x00\x00\x00junk");
+            assert_eq!(xz_text(&t).unwrap(), text);
+            // every cut is an error
+            for n in 0..x.len() {
+                assert!(xz_text(&x[..n]).is_err(), "cut at {n} of {} decoded", x.len());
+            }
+        }
+        // the single-block CRC32 archive cut in its check field
+        let cut = &crc32[..12 + 12 + 3 + 52 + 1 + 2];
+        assert_eq!(errname(cut).as_deref(), Some("ReadFailed"));
+        // a data byte changed ("1,2" -> "1,3"): the check rejects it
+        for x in [&crc32, &crc64, &sha, &multi] {
+            let mut bad = x.clone();
+            let at = bad.windows(4).rposition(|w| w == b"1,2\n").unwrap();
+            bad[at + 2] = b'3';
+            assert_eq!(errname(&bad).as_deref(), Some("ReadFailed"));
+        }
+        for (xi, x) in all.iter().enumerate() {
+            for i in 12..x.len() {
+                // a flipped bit anywhere after the stream header is caught (a
+                // block with check none relies on the index's sizes and CRC)
+                let mut bad = (*x).clone();
+                bad[i] ^= 0x10;
+                if let Ok(got) = xz_text(&bad) {
+                    assert!(got == text || xi == 3, "flip at {i} decoded wrong text");
+                }
+            }
+        }
+        // the stream header keeps Zig's error names
+        assert_eq!(errname(b"not xz at all").as_deref(), Some("NotXzStream"));
+        assert_eq!(errname(&crc32[..8]).as_deref(), Some("EndOfStream"));
+        let mut hb = crc32.clone();
+        hb[7] = 4;
+        assert_eq!(errname(&hb).as_deref(), Some("WrongChecksum"));
+    }
+
+    #[test]
+    fn csv_rows_memory_grows_linearly_with_the_row_count() {
+        // the Zig twin copied every column per row (quadratic); Vec::push is
+        // amortized, this keeps it so
+        for rows in [500usize, 1000, 2000] {
+            let mut text = String::from("#ht1 host=t\n#cols t,cpu/10,load1/100,mused,mfree,t.cpu/10\n");
+            for i in 0..rows {
+                text.push_str(&format!("{},{},{},{},{},{}\n", 1796600000 + i, i % 1000, i % 300, i, i * 2, 400 + i % 90));
+            }
+            let t = parse_table(&text, false).unwrap();
+            let sg = &t.segments[0];
+            assert_eq!(sg.rows(), rows);
+            assert_eq!(sg.cols[0][rows - 1], (1796600000 + rows - 1) as i64);
+            assert_eq!(sg.cols[3][rows - 1], (rows - 1) as i64);
+            let cap: usize = sg.cols.iter().map(Vec::capacity).sum();
+            assert!(cap <= 6 * rows * 2);
+        }
+    }
 
     #[test]
     fn parse_archive_and_csv_text() {
@@ -511,5 +968,32 @@ mod tests {
         // a second run skips the hours vitals already has
         run(&cfg, src.to_str().unwrap()).unwrap();
         assert_eq!(store::list_chunks(&root.0.join("data/raw")).len(), 2);
+    }
+
+    #[test]
+    fn archives_with_impossible_timestamps_are_corrupt() {
+        assert!(parse_table("#cols t,cpu/10\n#rows 2\n-9000000000000000000,1\n9000000000000000000,1\n", true).is_err());
+        assert!(parse_table("#cols t,cpu/10\n#rows 2\n,1\n1,1\n", true).is_err());
+        assert!(parse_table("#cols t,cpu/10\n9000000000000000000,5\n", false).is_err());
+        assert!(parse_table("#cols t,cpu/10\n1796594400,5\n", false).is_ok());
+        assert_eq!(spec_scale("cpu/0"), 1);
+    }
+
+    /// Regression (Zig 685bd71): raw rows 3700,100,7300 and 1m rows 1000,100
+    /// must be skipped, not panic on a negative slot / span.
+    #[test]
+    fn rows_out_of_time_order_are_skipped_not_a_panic() {
+        let root = store::TmpDir::new("import-order");
+        let cfg = Config { data_dir: root.0.clone(), ..Config::default() };
+        let mut scratch = crate::codec::Scratch::new();
+        let mut st = Stats::default();
+        let base: i64 = 1_796_594_400; // an hour boundary
+        let raw = parse_table(&format!("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 3700, base + 100, base + 7300), false).unwrap();
+        import_raw(&cfg, &mut scratch, &raw, base + 30 * 86400, &mut st).unwrap();
+        assert_eq!(st.hours, 2);
+        let m1 = parse_table(&format!("#cols t,cpu/10\n{},5\n{},6\n", base + 1000, base + 100), false).unwrap();
+        import_buckets(&cfg, &mut scratch, &m1, &[cfg.tiers.m1, cfg.tiers.m15], base + 86400, &mut st).unwrap();
+        let m1b = parse_table(&format!("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 120, base + 60, base + 240), false).unwrap();
+        import_buckets(&cfg, &mut scratch, &m1b, &[cfg.tiers.m1, cfg.tiers.m15], base + 86400, &mut st).unwrap();
     }
 }

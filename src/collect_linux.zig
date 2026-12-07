@@ -8,6 +8,7 @@ const series = @import("series.zig");
 const nvml_mod = @import("nvml.zig");
 const codec = @import("codec.zig");
 const fsmod = @import("fs.zig");
+const sensors = @import("sensors.zig");
 const c = sys.c;
 const Allocator = std.mem.Allocator;
 const Registry = series.Registry;
@@ -230,14 +231,23 @@ pub const Rapl = struct {
                     r.problem = "vitals-rapl helper stopped answering";
                     return out;
                 };
-                var f = parse.fields(resp);
-                out[0] = parse.parseU64(f.next() orelse "-");
-                if (!r.legacy) {
-                    out[1] = parse.parseU64(f.next() orelse "-");
-                    if (r.max[0] == 0) r.max[0] = parse.parseU64(f.next() orelse "-") orelse 0;
-                    if (r.max[1] == 0) r.max[1] = parse.parseU64(f.next() orelse "-") orelse 0;
-                }
+                out = parseHelperReply(resp, r.legacy, &r.max);
             },
+        }
+        return out;
+    }
+
+    /// "<pkg_uj> <core_uj> <pkg_max> <core_max>" ("-" if absent; a legacy
+    /// helper sends only pkg). Each token is read in place, so a missing
+    /// core max never takes the package's.
+    fn parseHelperReply(resp: []const u8, legacy: bool, max: *[2]u64) [2]?u64 {
+        var f = parse.fields(resp);
+        var out: [2]?u64 = .{ parse.parseU64(f.next() orelse "-"), null };
+        if (legacy) return out;
+        out[1] = parse.parseU64(f.next() orelse "-");
+        for (max) |*m| {
+            const v = parse.parseU64(f.next() orelse "-");
+            if (m.* == 0) m.* = v orelse 0;
         }
         return out;
     }
@@ -315,6 +325,14 @@ pub const Linux = struct {
     ct_ids: [max_cores]u32 = undefined,
     ct_scanned: bool = false,
     shared: Shared = .{},
+    /// every hwmon reading: the sensors panel (on demand), t.board and fan.N
+    hw: sensors.Hwmon,
+    board_id: ?u32 = null,
+    fan_ids: [16]u32 = undefined,
+    fan_items: [16]u16 = undefined,
+    nfans: usize = 0,
+    batt_id: ?u32 = null,
+    batt_buf: [2048]u8 = undefined,
     // fixed ids
     id: struct {
         cpu: u32,
@@ -360,6 +378,7 @@ pub const Linux = struct {
             .buf = try gpa.alloc(u8, 256 * 1024),
             .cores_prev = try gpa.alloc(parse.CpuTicks, max_cores),
             .cores_cur = try gpa.alloc(parse.CpuTicks, max_cores),
+            .hw = sensors.Hwmon.init(gpa),
         };
         l.fd_stat = sys.openRead("/proc/stat") catch -1;
         l.fd_load = sys.openRead("/proc/loadavg") catch -1;
@@ -396,6 +415,7 @@ pub const Linux = struct {
 
     pub fn deinit(l: *Linux) void {
         l.rapl.deinit();
+        l.hw.deinit();
         l.gpa.free(l.buf);
         l.gpa.free(l.cores_prev);
         l.gpa.free(l.cores_cur);
@@ -533,6 +553,49 @@ pub const Linux = struct {
         l.ct_scanned = true; // coretemp inputs are fixed; map them once
         try l.scanZram();
         try l.scanAmd();
+        l.scanSensors();
+    }
+
+    /// Board temperatures and chassis fans become series (t.board, fan.N);
+    /// a battery gives p.batt. The rest of hwmon is read only for the panel.
+    fn scanSensors(l: *Linux) void {
+        l.hw.scan();
+        l.hw.scan_ns = sys.monoNs();
+        l.nfans = 0;
+        for (l.hw.items.items, 0..) |it, i| {
+            if (it.board and l.board_id == null) l.board_id = l.reg.add("t.board", 1) catch null;
+            if (it.kind == .fan and std.mem.eql(u8, it.group, "fans") and l.nfans < l.fan_ids.len) {
+                l.fan_ids[l.nfans] = l.reg.addFmt(1, "fan.{d}", .{l.nfans}) catch continue;
+                l.fan_items[l.nfans] = @intCast(i);
+                l.nfans += 1;
+            }
+        }
+        if (l.batt_id == null and sensors.linuxBattery(&l.batt_buf) != null) l.batt_id = l.reg.add("batt.w", 10) catch null;
+    }
+
+    /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`).
+    pub fn sensorList(l: *Linux, out: *codec.Buf, s: *const Sample) !void {
+        l.hw.refreshAll(sys.monoNs());
+        try l.hw.write(out);
+        if (l.rapl.mode != .none) {
+            try sensors.writeRow(out, "cpu", "CPU package", "W", sval(l.reg, s, l.id.pkg), null);
+            try sensors.writeRow(out, "cpu", "CPU cores", "W", sval(l.reg, s, l.id.core), null);
+        }
+        if (l.nv) |*nv| for (0..nv.n) |i| {
+            const ids = l.nv_ids[i];
+            var lb: [96]u8 = undefined;
+            const name = nv.devName(i);
+            try sensors.writeRow(out, "gpu", std.fmt.bufPrint(&lb, "{s} temperature", .{name}) catch "GPU temperature", "C", sval(l.reg, s, ids[6]), null);
+            try sensors.writeRow(out, "gpu", std.fmt.bufPrint(&lb, "{s} fan", .{name}) catch "GPU fan", "%", sval(l.reg, s, ids[10]), 100);
+            try sensors.writeRow(out, "gpu", std.fmt.bufPrint(&lb, "{s} power", .{name}) catch "GPU power", "W", sval(l.reg, s, ids[4]), sval(l.reg, s, ids[5]));
+        };
+        for (l.amd[0..l.namd]) |a| if (a.apu) {
+            try sensors.writeRow(out, "power", "APU package", "W", sval(l.reg, s, a.ids[5]), null);
+            try sensors.writeRow(out, "power", "APU CPU", "W", sval(l.reg, s, a.ids[6]), null);
+            try sensors.writeRow(out, "power", "APU SoC", "W", sval(l.reg, s, a.ids[7]), null);
+            try sensors.writeRow(out, "power", "APU GFX", "W", sval(l.reg, s, a.ids[8]), null);
+        };
+        if (sensors.linuxBattery(&l.batt_buf)) |b| try b.write(out);
     }
 
     fn scanDisks(l: *Linux) !void {
@@ -944,6 +1007,10 @@ pub const Linux = struct {
         };
         if (l.mhz_last) |v| s.setF(id.mhz, 1, v);
 
+        if (slow_tick) l.hw.refreshStored(now_ns);
+        if (l.board_id) |bid| if (l.hw.boardMax()) |v| s.set(bid, @intFromFloat(@round(v)));
+        for (0..l.nfans) |k| if (l.hw.valueAt(l.fan_items[k])) |v| s.set(l.fan_ids[k], @intFromFloat(@round(v)));
+        if (l.batt_id) |bid| if (sensors.linuxBattery(&l.batt_buf)) |b| if (b.watts) |w| s.setF(bid, 10, w);
         mark(0, &pt);
         // RAPL
         if (l.rapl.mode != .none) {
@@ -1060,9 +1127,23 @@ pub const Linux = struct {
         if (l.rapl.problem.len > 0 and l.rapl.mode == .none) try out.bytes(try std.fmt.bufPrint(&tmp, "note.rapl={s}\n", .{l.rapl.problem}));
         if (l.rapl.mode == .helper) try out.bytes(if (l.rapl.legacy) "rapl=helper-legacy\n" else "rapl=helper\n");
         if (l.rapl.mode == .direct) try out.bytes("rapl=direct\n");
+        for (0..l.nfans) |k| {
+            const it = &l.hw.items.items[l.fan_items[k]];
+            try out.bytes(try std.fmt.bufPrint(&tmp, "fan.{d}={s}\n", .{ k, it.labelStr() }));
+            if (it.max) |x| try out.bytes(try std.fmt.bufPrint(&tmp, "fan.{d}.max={d:.0}\n", .{ k, x }));
+        }
+        try out.bytes("sensors=1\n");
         if (l.nv_paged > 0) try out.bytes(try std.fmt.bufPrint(&tmp, "nvml_paged_kib={d}\n", .{l.nv_paged / 1024}));
     }
 };
+
+/// A sample value in real units, or null.
+pub fn sval(reg: *const Registry, s: *const Sample, id: u32) ?f64 {
+    if (id >= reg.count()) return null;
+    const v = s.get(id);
+    if (v == series.MISSING) return null;
+    return @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(reg.get(id).scale));
+}
 
 fn toI64(v: u64) i64 {
     return @intCast(@min(v, std.math.maxInt(i64)));
@@ -1145,4 +1226,25 @@ test "cleanCpuName cuts on a UTF-8 boundary" {
     var n: Name = .{};
     n.set(&long);
     try std.testing.expectEqual(@as(usize, 254), n.len);
+}
+
+test "RAPL helper reply: core max never taken from the package max" {
+    // regression: once pkg max was known its token was not consumed, so the
+    // next reply set core max (still 0, no core domain) to the pkg max
+    var max: [2]u64 = .{ 0, 0 };
+    var e = Rapl.parseHelperReply("100 - 262143328850 -", false, &max);
+    try std.testing.expectEqual(@as(?u64, 100), e[0]);
+    try std.testing.expectEqual(@as(?u64, null), e[1]);
+    try std.testing.expectEqual([2]u64{ 262143328850, 0 }, max);
+    e = Rapl.parseHelperReply("200 - 262143328850 -", false, &max);
+    try std.testing.expectEqual(@as(?u64, 200), e[0]);
+    try std.testing.expectEqual([2]u64{ 262143328850, 0 }, max);
+    max = .{ 0, 0 };
+    e = Rapl.parseHelperReply("5 7 1000 2000", false, &max);
+    try std.testing.expectEqual(@as(?u64, 7), e[1]);
+    try std.testing.expectEqual([2]u64{ 1000, 2000 }, max);
+    max = .{ 0, 0 };
+    e = Rapl.parseHelperReply("5", true, &max);
+    try std.testing.expectEqual(@as(?u64, 5), e[0]);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, max);
 }

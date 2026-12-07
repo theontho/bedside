@@ -26,6 +26,10 @@ extern "c" fn flock(fd: sys.c.fd_t, op: c_int) c_int;
 const Segment = struct {
     specs: [][]const u8,
     cols: [][]i64,
+    /// CSV only, while parsing: the columns as growable lists (cols is set
+    /// from them at the end; appending to cols itself copied every column
+    /// on every row, quadratic memory in an arena)
+    grow: []std.ArrayList(i64) = &.{},
     fn rows(s: *const Segment) usize {
         return if (s.cols.len > 0) s.cols[0].len else 0;
     }
@@ -69,7 +73,9 @@ pub fn parseTable(a: Allocator, text: []const u8, archive: bool) !Table {
                 while (it.next()) |sp| try specs.append(a, sp);
                 const cols = try a.alloc([]i64, specs.items.len);
                 for (cols) |*c| c.* = &.{};
-                try t.segments.append(a, .{ .specs = specs.items, .cols = cols });
+                const grow: []std.ArrayList(i64) = if (archive) &.{} else try a.alloc(std.ArrayList(i64), cols.len);
+                for (grow) |*g| g.* = .empty;
+                try t.segments.append(a, .{ .specs = specs.items, .cols = cols, .grow = grow });
                 cur = &t.segments.items[t.segments.items.len - 1];
                 if (archive) {
                     const rl = lines.next() orelse return error.Corrupt;
@@ -117,14 +123,11 @@ pub fn parseTable(a: Allocator, text: []const u8, archive: bool) !Table {
             };
         }
         if (!ok or n != seg.specs.len or vals[0] == MISSING) continue;
-        for (seg.cols, 0..) |*col, i| {
-            const old = col.*;
-            const grown = try a.alloc(i64, old.len + 1);
-            @memcpy(grown[0..old.len], old);
-            grown[old.len] = vals[i];
-            col.* = grown;
-        }
+        for (seg.grow, 0..) |*col, i| try col.append(a, vals[i]);
     }
+    for (t.segments.items) |*sg| for (sg.grow, 0..) |*g, i| {
+        sg.cols[i] = g.items;
+    };
     for (t.segments.items) |sg| if (sg.cols.len > 0) for (sg.cols[0]) |ts| {
         if (ts < 0 or ts >= max_import_time) return error.Corrupt;
     };
@@ -270,11 +273,111 @@ pub fn run(gpa: Allocator, cfg: *config.Config, src_dir: []const u8) !void {
     out.print("imported {d} rows: {d} raw hours ({d} raw chunks written, {d} hours skipped because vitals already has them), {d} rollup-only files\n", .{ st.rows, st.hours, st.raw_chunks, st.skipped, st.buckets_files });
 }
 
+/// The first xz stream of `blob`, decompressed. std.compress.xz skips the
+/// block checks (a TODO there) and treats an archive cut inside a block's
+/// check field as a clean end, so a corrupt or truncated archive imported
+/// part of a day silently. This walks the container itself (LZMA2 data
+/// through std's decoder) and verifies everything:
+/// - each block header's CRC32, its reserved flag bits, and the sizes it
+///   declares;
+/// - each block's check (CRC32, CRC64 or SHA-256 of its uncompressed data);
+/// - the index: one record per block whose unpadded and uncompressed sizes
+///   match the blocks read, zero padding, CRC32;
+/// - the footer: CRC32, backward size, the header's stream flags, "YZ".
+/// Bytes after the footer are ignored (std does the same). Errors are named
+/// as std's are: EndOfStream, NotXzStream or WrongChecksum for the 12-byte
+/// stream header, ReadFailed for anything after it (OutOfMemory as itself).
 fn xzText(a: Allocator, blob: []const u8) ![]u8 {
+    if (blob.len < 6) return error.EndOfStream;
+    if (!std.mem.eql(u8, blob[0..6], &.{ 0xFD, '7', 'z', 'X', 'Z', 0x00 })) return error.NotXzStream;
+    if (blob.len < 12) return error.EndOfStream;
+    if (Crc32.hash(blob[6..8]) != std.mem.readInt(u32, blob[8..12], .little)) return error.WrongChecksum;
+    return xzBody(a, blob) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.ReadFailed,
+    };
+}
+
+const Crc32 = std.hash.crc.@"CRC-32/ISO-HDLC";
+const Crc64 = std.hash.crc.@"CRC-64/XZ";
+const Sha256 = std.crypto.hash.sha2.Sha256;
+
+fn xzBody(a: Allocator, blob: []const u8) ![]u8 {
+    // stream flags: a zero byte, then the check type in the low 4 bits
+    if (blob[6] != 0 or blob[7] & 0xf0 != 0) return error.CorruptInput;
+    const check = blob[7];
+    const check_len: usize = switch (check) {
+        0x00 => 0,
+        0x01 => 4,
+        0x04 => 8,
+        0x0a => Sha256.digest_length,
+        else => return error.Unsupported,
+    };
     var in = std.Io.Reader.fixed(blob);
-    var dec = try std.compress.xz.Decompress.init(&in, a, try a.alloc(u8, 1 << 16));
-    defer dec.deinit();
-    return dec.reader.allocRemaining(a, .unlimited);
+    in.seek = 12;
+    var out = std.Io.Writer.Allocating.init(a);
+    errdefer out.deinit();
+    // per block: unpadded size (header + data + check), uncompressed size
+    var records: std.ArrayList([2]u64) = .empty;
+    defer records.deinit(a);
+    while (true) {
+        const first = try in.peekByte();
+        if (first == 0) break; // the index
+        const hsize = (@as(usize, first) + 1) * 4;
+        const hdr = try in.take(hsize);
+        if (Crc32.hash(hdr[0 .. hsize - 4]) != std.mem.readInt(u32, hdr[hsize - 4 ..][0..4], .little)) return error.WrongChecksum;
+        var hr = std.Io.Reader.fixed(hdr[0 .. hsize - 4]);
+        hr.seek = 1;
+        const flags = try hr.takeByte();
+        if (flags & 0x3c != 0) return error.CorruptInput; // reserved bits
+        if (flags & 0x03 != 0) return error.Unsupported; // more than one filter
+        const packed_size: ?u64 = if (flags & 0x40 != 0) try hr.takeLeb128(u64) else null;
+        const unpacked_size: ?u64 = if (flags & 0x80 != 0) try hr.takeLeb128(u64) else null;
+        if (try hr.takeLeb128(u64) != 0x21) return error.Unsupported; // LZMA2 only
+        if (try hr.takeLeb128(u64) != 1) return error.CorruptInput;
+        _ = try hr.takeByte(); // dictionary size (std's decoder grows as needed)
+        for (hr.buffered()) |b| if (b != 0) return error.CorruptInput;
+
+        const before = out.writer.end;
+        var dec = try std.compress.lzma2.Decode.init(a);
+        defer dec.deinit(a);
+        const packed_n = try dec.decompress(&in, &out);
+        const data = out.written()[before..];
+        if (packed_size) |n| if (n != packed_n) return error.CorruptInput;
+        if (unpacked_size) |n| if (n != data.len) return error.CorruptInput;
+        const pad = (4 - (hsize + packed_n) % 4) % 4;
+        for (try in.take(@intCast(pad))) |b| if (b != 0) return error.CorruptInput;
+        const want = try in.take(check_len);
+        const ok = switch (check) {
+            0x00 => true,
+            0x01 => Crc32.hash(data) == std.mem.readInt(u32, want[0..4], .little),
+            0x04 => Crc64.hash(data) == std.mem.readInt(u64, want[0..8], .little),
+            else => blk: {
+                var h: [Sha256.digest_length]u8 = undefined;
+                Sha256.hash(data, &h, .{});
+                break :blk std.mem.eql(u8, &h, want);
+            },
+        };
+        if (!ok) return error.WrongChecksum;
+        try records.append(a, .{ hsize + packed_n + check_len, data.len });
+    }
+    // index
+    const istart = in.seek;
+    in.toss(1);
+    if (try in.takeLeb128(u64) != records.items.len) return error.CorruptInput;
+    for (records.items) |r| {
+        if (try in.takeLeb128(u64) != r[0]) return error.CorruptInput;
+        if (try in.takeLeb128(u64) != r[1]) return error.CorruptInput;
+    }
+    for (try in.take((4 - (in.seek - istart) % 4) % 4)) |b| if (b != 0) return error.CorruptInput;
+    const isize_ = in.seek - istart;
+    if (Crc32.hash(blob[istart..in.seek]) != try in.takeInt(u32, .little)) return error.WrongChecksum;
+    // footer: CRC32 of (backward size, flags), backward size, flags, "YZ"
+    const foot = try in.take(12);
+    if (Crc32.hash(foot[4..10]) != std.mem.readInt(u32, foot[0..4], .little)) return error.WrongChecksum;
+    if ((@as(u64, std.mem.readInt(u32, foot[4..8], .little)) + 1) * 4 != isize_ + 4) return error.CorruptInput;
+    if (!std.mem.eql(u8, foot[8..10], blob[6..8]) or !std.mem.eql(u8, foot[10..12], "YZ")) return error.CorruptInput;
+    return out.toOwnedSlice();
 }
 
 const Mapped = struct { tgt: Target, from_scale: u32 };
@@ -349,8 +452,10 @@ fn importRaw(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.
                 for (first..r) |row| {
                     const v = sg.cols[ci][row];
                     if (v == MISSING) continue;
-                    const slot: usize = @intCast(@divFloor(times[row] - h, iv));
-                    if (slot >= slots) continue;
+                    // rows out of time order can fall before the hour: skipped
+                    const slot_i = @divFloor(times[row] - h, iv);
+                    if (slot_i < 0 or slot_i >= slots) continue;
+                    const slot: usize = @intCast(slot_i);
                     slot_vals.?[slot] = convert(v, mp.from_scale, mp.tgt);
                     any = true;
                 }
@@ -393,7 +498,11 @@ fn importBuckets(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *co
         // buckets wider than the 15m tier's chunk cannot be merged anywhere
         if (width > 7 * 86400) continue;
         const start = times[0];
-        const span: usize = @intCast(@divFloor(times[rows - 1] - start, width) + 1);
+        // rows out of time order: those before the first row are skipped,
+        // and a segment whose last row is before its first has no span
+        const span_i = @divFloor(times[rows - 1] - start, width) + 1;
+        if (span_i <= 0) continue;
+        const span: usize = @intCast(span_i);
         var n_col: ?[]i64 = null;
         for (sg.specs, 0..) |sp, i| if (std.mem.eql(u8, specName(sp), "n")) {
             n_col = sg.cols[i];
@@ -416,8 +525,9 @@ fn importBuckets(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *co
             for (0..rows) |r| {
                 const v = sg.cols[ci][r];
                 if (v == MISSING) continue;
-                const b: usize = @intCast(@divFloor(times[r] - start, width));
-                if (b >= span) continue;
+                const b_i = @divFloor(times[r] - start, width);
+                if (b_i < 0 or b_i >= span) continue;
+                const b: usize = @intCast(b_i);
                 const cnt = if (n_col) |nc| (if (nc[r] == MISSING) 1 else nc[r]) else 1;
                 n[b] = @max(cnt, 1);
                 avg[b] = convert(v, mp.from_scale, mp.tgt);
@@ -522,4 +632,140 @@ test "archives with impossible timestamps are corrupt" {
         \\9000000000000000000,5
         \\
     , false));
+}
+
+test "rows out of time order are skipped, not a panic" {
+    // regression: raw rows 3700,100,7300 and 1m rows 1000,100 panicked on
+    // a negative slot / span cast
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pbuf: [512]u8 = undefined;
+    const root = try store.tmpDir(&pbuf, "import");
+    defer store.rmTree(root);
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa), .data_dir = root };
+    defer cfg.deinit();
+    var scratch = codec.Scratch.init(gpa);
+    defer scratch.deinit();
+    var st = Stats{};
+    const base: i64 = 1_796_594_400; // an hour boundary
+    const raw_text = try std.fmt.allocPrint(a, "#cols t,cpu/10\n{d},5\n{d},6\n{d},7\n", .{ base + 3700, base + 100, base + 7300 });
+    const raw = try parseTable(a, raw_text, false);
+    try importRaw(gpa, a, &cfg, &scratch, &raw, base + 30 * 86400, &st);
+    try testing.expectEqual(@as(usize, 2), st.hours);
+    const m1_text = try std.fmt.allocPrint(a, "#cols t,cpu/10\n{d},5\n{d},6\n", .{ base + 1000, base + 100 });
+    const m1 = try parseTable(a, m1_text, false);
+    try importBuckets(gpa, a, &cfg, &scratch, &m1, &.{ cfg.tiers.m1, cfg.tiers.m15 }, base + 86400, &st);
+    const m1b_text = try std.fmt.allocPrint(a, "#cols t,cpu/10\n{d},5\n{d},6\n{d},7\n", .{ base + 120, base + 60, base + 240 });
+    const m1b = try parseTable(a, m1b_text, false);
+    try importBuckets(gpa, a, &cfg, &scratch, &m1b, &.{ cfg.tiers.m1, cfg.tiers.m15 }, base + 86400, &st);
+}
+
+fn unhex(comptime h: []const u8) [h.len / 2]u8 {
+    @setEvalBranchQuota(10_000);
+    var out: [h.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, h) catch unreachable;
+    return out;
+}
+
+/// std.compress.xz's own decoder, for the regression checks below.
+fn stdXz(a: Allocator, blob: []const u8) ![]u8 {
+    var in = std.Io.Reader.fixed(blob);
+    var dec = try std.compress.xz.Decompress.init(&in, a, try a.alloc(u8, 1 << 16));
+    defer dec.deinit();
+    return dec.reader.allocRemaining(a, .unlimited);
+}
+
+test "xz: block checks, index and footer are verified; any cut is an error" {
+    // regression: std's decoder does not verify block checks, and an
+    // archive cut inside a block's check field decoded as a clean end, so a
+    // damaged archive imported part of a day without an error
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "#ht1 host=t\n#cols t,cpu/10\n#rows 2\n1796600000,1\n1,2\n";
+    // python lzma (preset 0: one stored LZMA2 chunk, so a flipped data byte
+    // still decodes) and `xz -0 --block-size=20` (three blocks with sizes)
+    const crc32 = unhex("fd377a585a0000016922de36020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00c5ce86fe00014834938492399042990d010000000001595a");
+    const crc64 = unhex("fd377a585a000004e6d6b446020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a0024ee4bd575fd57cf00014c349741fe5d1fb6f37d010000000004595a");
+    const sha = unhex("fd377a585a00000ae1fb0ca1020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00e3255f241603f5ab22c31c19e6df8378469f924aa5d522ca8636ab701fd3238e000164343defa300189b4b9a01000000000a595a");
+    const none = unhex("fd377a585a000000ff12d941020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00000144349fcb279506729e7a010000000000595a");
+    const multi = unhex("fd377a585a0000016922de3602c0181421010c004b1b06240100132368743120686f73743d740a23636f6c7320742c009265731d02c0181421010c004b1b06240100136370752f31300a23726f777320320a3137393636001d99075002c0100c21010c006545c59801000b30303030302c310a312c320a008ea8777d000328142814200c1997cec83e300d8b020000000001595a");
+    const all = [_][]const u8{ &crc32, &crc64, &sha, &none, &multi };
+    for (all) |x| {
+        try testing.expectEqualStrings(text, try xzText(a, x));
+        // trailing bytes after the footer are ignored, as std does
+        try testing.expectEqualStrings(text, try xzText(a, try std.mem.concat(a, u8, &.{ x, "\x00\x00\x00\x00junk" })));
+        // every cut is an error (std's decoder returned the text so far for a
+        // cut inside a check field)
+        for (0..x.len) |n| {
+            if (xzText(a, x[0..n])) |_| {
+                std.debug.print("cut at {d} of {d} decoded\n", .{ n, x.len });
+                return error.TestUnexpectedResult;
+            } else |_| {}
+        }
+    }
+    // std accepted the single-block CRC32 archive cut in its check field:
+    // the block is lost with no error ("0 rows")
+    const cut = crc32[0 .. 12 + 12 + 3 + 52 + 1 + 2];
+    try testing.expectEqualStrings("", try stdXz(a, cut));
+    try testing.expectError(error.ReadFailed, xzText(a, cut));
+    // a data byte changed ("1,2" -> "1,3"): std imports the wrong value,
+    // the check rejects it; so does a changed check or index byte
+    for ([_][]const u8{ &crc32, &crc64, &sha, &multi }) |x| {
+        const bad = try a.dupe(u8, x);
+        const at = std.mem.lastIndexOf(u8, bad, "1,2\n").?;
+        bad[at + 2] = '3';
+        try testing.expect((try stdXz(a, bad)).len == text.len);
+        try testing.expectError(error.ReadFailed, xzText(a, bad));
+    }
+    for (all, 0..) |x, xi| for (12..x.len) |i| {
+        // a flipped bit anywhere after the stream header is caught (a
+        // block with check none relies on the index's sizes and CRC)
+        const bad = try a.dupe(u8, x);
+        bad[i] ^= 0x10;
+        if (xzText(a, bad)) |got| {
+            if (!std.mem.eql(u8, got, text) and xi != 3) {
+                std.debug.print("flip at {d} decoded wrong text\n", .{i});
+                return error.TestUnexpectedResult;
+            }
+        } else |_| {}
+    };
+    // the stream header keeps std's error names
+    try testing.expectError(error.NotXzStream, xzText(a, "not xz at all"));
+    try testing.expectError(error.EndOfStream, xzText(a, crc32[0..8]));
+    var hb = crc32;
+    hb[7] = 4;
+    try testing.expectError(error.WrongChecksum, xzText(a, &hb));
+}
+
+test "csv rows: memory grows linearly with the row count" {
+    // regression: every row copied each column to a new arena slice (the
+    // old one cannot be freed), so a 9,065-row CSV peaked at 11 GB
+    var cap: [3]usize = undefined;
+    for ([_]usize{ 500, 1000, 2000 }, 0..) |rows, k| {
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        try text.appendSlice(testing.allocator, "#ht1 host=t\n#cols t,cpu/10,load1/100,mused,mfree,t.cpu/10\n");
+        for (0..rows) |i| {
+            var lb: [96]u8 = undefined;
+            try text.appendSlice(testing.allocator, try std.fmt.bufPrint(&lb, "{d},{d},{d},{d},{d},{d}\n", .{ 1796600000 + i, i % 1000, i % 300, i, i * 2, 400 + i % 90 }));
+        }
+        const before = arena.queryCapacity();
+        const t = try parseTable(a, text.items, false);
+        try testing.expectEqual(rows, t.segments.items[0].rows());
+        try testing.expectEqual(@as(i64, @intCast(1796600000 + rows - 1)), t.segments.items[0].cols[0][rows - 1]);
+        try testing.expectEqual(@as(i64, @intCast(rows - 1)), t.segments.items[0].cols[3][rows - 1]);
+        cap[k] = arena.queryCapacity() - before;
+        // 6 columns × 8 bytes a row; growth by doubling leaves at most a few
+        // times that (it was rows² / 2 × 48 bytes: 96 MB for 2000 rows)
+        try testing.expect(cap[k] < 6 * 8 * rows * 8 + 64 * 1024);
+    }
+    // four times the rows: not sixteen times the memory (arena block sizes
+    // make the ratio noisy; measured 5.9)
+    try testing.expect(cap[2] < 10 * cap[0]);
 }

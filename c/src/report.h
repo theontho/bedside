@@ -17,6 +17,7 @@ typedef struct {
     size_t nnames;
     uint32_t interval;
     char *label;
+    const char *err; /* why the last source_query failed ("BadRange", ...), or NULL */
 } source_t;
 
 /* 0, or -1 (connect failure with --host, already reported). */

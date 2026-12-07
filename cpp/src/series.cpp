@@ -40,7 +40,8 @@ void Sample::setf(uint32_t id, uint32_t scale, double v) {
 Unit unit_of(std::string_view n) {
     auto sw = [&](std::string_view p) { return n.starts_with(p); };
     auto ew = [&](std::string_view p) { return n.ends_with(p); };
-    if (sw("p.")) return Unit::Watts;
+    if (sw("p.") || n == "batt.w") return Unit::Watts;
+    if (sw("fan.")) return Unit::Rpm;
     if (sw("t.") || ew(".temp")) return Unit::Celsius;
     if (sw("n.") && (ew(".rxtot") || ew(".txtot"))) return Unit::MiB;
     if (n == "cpu.mhz") return Unit::MHz;
@@ -65,6 +66,7 @@ std::string_view unit_suffix(Unit u) {
     case Unit::Celsius: return "C";
     case Unit::MHz: return "MHz";
     case Unit::MBytes: return "MB";
+    case Unit::Rpm: return "rpm";
     default: return "";
     }
 }

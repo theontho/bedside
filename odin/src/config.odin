@@ -3,6 +3,7 @@
 // and # comments.
 package vitals
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
@@ -42,6 +43,12 @@ Config :: struct {
 	mem_graphs:      string,
 	btop_theme:      string,
 	cache_ttl:       i64,
+	// TUI: mouse reporting (clicks, wheel, swipes). Off keeps the terminal's
+	// own text selection without holding Shift.
+	mouse:           bool,
+	// [api] proc_args: who gets process command lines: "local" (the Unix
+	// socket only; TCP clients get names), "all" or "none"
+	proc_args:       string,
 }
 
 config_defaults :: proc(cfg: ^Config) {
@@ -57,6 +64,8 @@ config_defaults :: proc(cfg: ^Config) {
 	cfg.style = "btop"
 	cfg.mem_graphs = "merged"
 	cfg.cache_ttl = 900
+	cfg.mouse = true
+	cfg.proc_args = "local"
 }
 
 home_path :: proc(rel: string, allocator := context.allocator) -> string {
@@ -74,8 +83,26 @@ expand :: proc(p: string, a: mem.Allocator) -> string {
 Config_Error :: enum {
 	None,
 	Not_Found,
+	Access,
 	Read,
 	Bad_Config,
+}
+
+// The name Zig prints for the same error ("vitals: config: NotFound").
+config_error_name :: proc(e: Config_Error) -> string {
+	switch e {
+	case .None:
+		return ""
+	case .Not_Found:
+		return "NotFound"
+	case .Access:
+		return "Access"
+	case .Read:
+		return "Sys"
+	case .Bad_Config:
+		return "BadConfig"
+	}
+	return "Sys"
 }
 
 // Load config from path (or the default location); missing file = defaults.
@@ -95,6 +122,8 @@ config_load :: proc(cfg: ^Config, path: Maybe(string)) -> Config_Error {
 	data, err := read_file(p, 1 << 20, a)
 	if err == .Not_Found {
 		if path != nil do return .Not_Found
+	} else if err == .Access {
+		return .Access
 	} else if err != .None {
 		return .Read
 	} else {
@@ -167,8 +196,18 @@ parse_array :: proc(v: string, a: mem.Allocator) -> []string {
 @(private = "file")
 cfg_duration :: proc(v: string) -> (i64, bool) {
 	// a bare number in the retention section means days
-	if n, ok := parse_int(v); ok do return n * 86400, true
-	return parse_duration(v)
+	d: i64
+	if n, ok := parse_int(v); ok {
+		r, o := intrinsics.overflow_mul(n, 86400)
+		if o do return 0, false
+		d = r
+	} else {
+		ok: bool
+		d, ok = parse_duration(v)
+		if !ok do return 0, false
+	}
+	// `now - retention` must not overflow
+	return clamp(d, 0, SANE_TIME), true
 }
 
 // Zig's std.fmt.parseFloat accepts a leading '+', "inf", "nan" and so on.
@@ -211,10 +250,10 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 				cfg.data_dir = expand(val, a)
 			case "interval":
 				n := num(val) or_return
-				cfg.interval = f2u32(max(1, n))
+				cfg.interval = clamp(f2u32(n), 1, 3600)
 			case "fsync_seconds":
 				n := num(val) or_return
-				cfg.fsync_seconds = f2u32(max(1, n))
+				cfg.fsync_seconds = max(f2u32(n), 1)
 			case "price_per_kwh":
 				n := num(val) or_return
 				cfg.price_per_kwh = n
@@ -232,6 +271,8 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 				cfg.jobs = val != "false"
 			case "style":
 				cfg.style = strings.clone(val, a)
+			case "mouse":
+				cfg.mouse = val != "false"
 			case "mem_graphs":
 				cfg.mem_graphs = strings.clone(val, a)
 			case "btop_theme":
@@ -254,6 +295,7 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 		} else if section == "api" {
 			if key == "socket" do cfg.socket = expand(val, a)
 			else if key == "listen" do cfg.listen = parse_array(val_raw, a)
+			else if key == "proc_args" do cfg.proc_args = strings.clone(val, a)
 		} else if section == "hosts" {
 			append(&hosts, Host{name = strings.clone(key, a), addr = strings.clone(val, a)})
 		} else if section == "plug" || section == "power.plug" {
@@ -267,7 +309,7 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 				cfg.plug.channel = f2u32(n)
 			case "interval":
 				n := num(val) or_return
-				cfg.plug.interval = f2u32(max(1, n))
+				cfg.plug.interval = max(f2u32(n), 1)
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 // Thin libc wrappers and small helpers shared by every part of vitals.
 package vitals
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:c"
 import "core:fmt"
@@ -316,9 +317,76 @@ is_local_addr :: proc(addr: string) -> bool {
 // Float to i64 that cannot trap: NaN is 0, out-of-range values saturate.
 sat_i64 :: proc(v: f64) -> i64 {
 	if math.is_nan(v) do return 0
-	if v >= 9.2e18 do return max(i64)
-	if v <= -9.2e18 do return min(i64)
+	if v >= 9223372036854775808.0 do return max(i64)
+	if v <= -9223372036854775808.0 do return min(i64)
 	return i64(v)
+}
+
+// Times from disk or the network outside ±2^62 s cannot be real and would
+// overflow slot arithmetic (start + i * interval); callers skip them.
+SANE_TIME :: i64(1) << 62
+sane_time :: #force_inline proc(t: i64) -> bool {
+	return t > -SANE_TIME && t < SANE_TIME
+}
+
+// Saturating i64 arithmetic (Zig's +| -| *|). Odin wraps on overflow,
+// which turns an extreme time from a client or a file into a wild index.
+sat_add :: proc(a, b: i64) -> i64 {
+	r, o := intrinsics.overflow_add(a, b)
+	if o do return b > 0 ? max(i64) : min(i64)
+	return r
+}
+sat_sub :: proc(a, b: i64) -> i64 {
+	r, o := intrinsics.overflow_sub(a, b)
+	if o do return b < 0 ? max(i64) : min(i64)
+	return r
+}
+sat_mul :: proc(a, b: i64) -> i64 {
+	r, o := intrinsics.overflow_mul(a, b)
+	if o do return (a < 0) != (b < 0) ? min(i64) : max(i64)
+	return r
+}
+// a - b, or false when it overflows.
+checked_sub :: proc(a, b: i64) -> (i64, bool) {
+	r, o := intrinsics.overflow_sub(a, b)
+	return r, !o
+}
+sat_add_u64 :: proc(a, b: u64) -> u64 {
+	r, o := intrinsics.overflow_add(a, b)
+	return o ? max(u64) : r
+}
+sat_sub_u64 :: #force_inline proc(a, b: u64) -> u64 {
+	return a > b ? a - b : 0
+}
+
+// The longest prefix of s of at most max bytes that does not end in the
+// middle of a UTF-8 sequence.
+utf8_prefix :: proc(s: string, max_len: int) -> string {
+	if len(s) <= max_len do return s
+	n := max_len
+	for n > 0 && s[n] & 0xC0 == 0x80 do n -= 1
+	return s[:n]
+}
+
+// `s` copied into `buf` as Zig's sys.fmtCut formats into a fixed buffer:
+// text that does not fit is cut rather than dropped, to the longest prefix
+// that ends on a UTF-8 boundary and leaves room for "…" (3 bytes), then "…".
+// A buffer under 3 bytes keeps the cut prefix only.
+fmt_cut :: proc(buf: []u8, s: string) -> string {
+	if len(s) <= len(buf) {
+		copy(buf, s)
+		return string(buf[:len(s)])
+	}
+	ELL :: "\u2026"
+	if len(buf) < len(ELL) {
+		k := len(utf8_prefix(s, max(len(buf) - 1, 0)))
+		copy(buf, s[:k])
+		return string(buf[:k])
+	}
+	k := len(utf8_prefix(s, len(buf) - len(ELL)))
+	copy(buf, s[:k])
+	copy(buf[k:], ELL)
+	return string(buf[:k + len(ELL)])
 }
 
 // Float to int clamped to [0, m] (NaN is 0).
@@ -560,12 +628,15 @@ parse_duration :: proc(s: string) -> (i64, bool) {
 	case:
 		return 0, false
 	}
-	return n * mult, true
+	r, o := intrinsics.overflow_mul(n, mult)
+	if o do return 0, false
+	return r, true
 }
 
 local_tm :: proc(t: i64) -> posix.tm {
 	tm: posix.tm
-	tt := posix.time_t(t)
+	// years 0..9999 only: times can come from another host or from disk
+	tt := posix.time_t(clamp(t, -62_167_219_200 + 86400, 253_402_300_799 - 86400))
 	posix.localtime_r(&tt, &tm)
 	return tm
 }

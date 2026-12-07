@@ -3,7 +3,7 @@
 import std/[os, posix, strutils]
 import sys, config, daemon, status, report, dev
 import jobs
-import tui
+import tui, importht
 
 const usage = """vitals: compact system stats daemon and TUI
 
@@ -13,6 +13,8 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
+              [--no-mouse]                             no clicks/wheel; the terminal keeps its
+                                                       own selection (config: mouse = false)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
        vitals status                                     daemon and storage status
        vitals summary --since 7d [--json]                metric statistics, power and cost
@@ -41,6 +43,37 @@ proc optOr(a: Args, name, dflt: string): string =
 
 proc flag(a: Args, name: string): bool = name in a.list
 
+const
+  withValue = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--listen",
+    "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--scroll", "--until", "--zoom",
+    "-n", "--out", "--seed", "--from"]
+  flagOpts = ["--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse"]
+
+proc splitArgs*(list: openArray[string], pos: var seq[string], bad: var int): bool =
+  ## The positional words of `list` (command, then its arguments), skipping
+  ## options and their values (Zig main splitArgs: at most 8 kept). False
+  ## with `bad` set at an unknown option.
+  pos.setLen(0)
+  var i = 0
+  while i < list.len:
+    let x = list[i]
+    if x.len < 2 or x[0] != '-':
+      if pos.len < 8: pos.add x
+      inc i
+      continue
+    let eq = x.find('=')
+    let name = if eq >= 0: x[0 ..< eq] else: x
+    var known = false
+    if name in withValue:
+      known = true
+      if name.len == x.len: inc i   # skip its value
+    if x in flagOpts: known = true
+    if not known:
+      bad = i
+      return false
+    inc i
+  true
+
 proc parseU64(s: string, dflt: uint64): uint64 =
   try: uint64(parseBiggestUInt(s)) except ValueError: dflt
 
@@ -57,27 +90,14 @@ proc main(): int =
     outWrite("vitals " & versionString & " (vitals-nim)\n")
     outFlush()
     return 0
-  # reject unknown options rather than ignoring them
-  block:
-    const withValue = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--listen",
-      "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n",
-      "--out", "--seed", "--from"]
-    const flags = ["--jobs", "--json", "--wall", "--csv", "--fleet"]
-    var i = 0
-    while i < args.list.len:
-      let x = args.list[i]
-      if x.len >= 2 and x[0] == '-':
-        let eq = x.find('=')
-        let name = if eq >= 0: x[0 ..< eq] else: x
-        var known = false
-        if name in withValue:
-          known = true
-          if name.len == x.len: inc i   # skip its value
-        if x in flags: known = true
-        if not known:
-          eprint("vitals: unknown option " & x & "\n\n" & usage)
-          return 2
-      inc i
+  # reject unknown options rather than ignoring them; the command and its
+  # arguments are the words that are not options or option values, wherever
+  # they are (`vitals --data D daemon`)
+  var pos: seq[string]
+  var bad = -1
+  if not splitArgs(args.list, pos, bad):
+    eprint("vitals: unknown option " & args.list[bad] & "\n\n" & usage)
+    return 2
   var cfg: Config
   try:
     cfg = load(args.optOr("--config", ""))
@@ -102,7 +122,7 @@ proc main(): int =
     except ValueError: discard
     cfg.interval = uint32(clamp(iv, 1'i64, 3600'i64))
     cfg.tiers.raw.interval = cfg.interval
-  let cmd = if argv.len > 0 and argv[0].len > 0 and argv[0][0] != '-': argv[0] else: "tui"
+  let cmd = if pos.len > 0: pos[0] else: "tui"
   var host: string
   let hasHost = args.opt("--host", host)
   var since: string
@@ -119,6 +139,11 @@ proc main(): int =
       if o.dumpSpec.len == 0 and (isatty(0) == 0 or isatty(1) == 0):
         eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n")
         return 2
+      if (args.opt("--dump", v) or args.opt("--dump-ansi", v)):
+        var dw, dh: int
+        if not parseDumpSize(v, dw, dh):
+          eprint("vitals: bad --dump size '" & v & "' (want WxH)\n")
+          return 2
       if args.opt("--zoom", v):
         try: o.dumpZoom = parseInt(v) except ValueError: o.dumpZoom = 0
         if o.dumpZoom < 0 or o.dumpZoom > 255: o.dumpZoom = 0   # Zig: parseInt(u8) catch 0
@@ -135,6 +160,18 @@ proc main(): int =
         if p < 0 or p > 255: p = 1   # Zig: parseInt(u8) catch 1
         o.privacy = min(2, p)
       o.fleetStart = args.flag("--fleet")
+      o.noMouse = args.flag("--no-mouse")
+      o.hasKeys = args.opt("--keys", o.dumpKeys)
+      if args.opt("--scroll", v):
+        var ok = v.len > 0
+        for ch in v:
+          if ch notin {'0'..'9'}: ok = false
+        if ok:
+          try: o.dumpScroll = parseInt(v)
+          except ValueError: ok = false
+        if not ok:
+          eprint("vitals: --scroll takes a number of rows\n")
+          return 2
       runTui(cfg, (if hasHost: host else: ""), o)
     of "daemon":
       if not daemonMain(cfg): return 1
@@ -151,20 +188,22 @@ proc main(): int =
       let hm = args.opt("--metrics", metrics)
       exportCsv(cfg, host, hasHost, since, hasSince, until, hu, step, hs, metrics, hm, args.flag("--wall"))
     of "import-host-telemetry":
-      eprint("vitals: import-host-telemetry is not implemented in vitals-nim (no xz decoder; use vitals-zig)\n")
-      return 2
+      if pos.len < 2:
+        eprint("usage: vitals import-host-telemetry DIR [--data DIR]\n")
+        return 2
+      return importHostTelemetry(cfg, pos[1])
     of "status":
       status(cfg)
     of "fsck":
       if fsck(cfg) > 0: return 1
     of "chunk-stats":
-      if not chunkStats(if argv.len > 1: argv[1] else: ""): return 1
+      if not chunkStats(if pos.len > 1: pos[1] else: ""): return 1
     of "recode":
-      if argv.len < 3: return 2
-      return recode(argv[1], argv[2])
+      if pos.len < 3: return 2
+      return recode(pos[1], pos[2])
     of "rebuild-rollups":
-      if argv.len < 3: return 2
-      return rebuildRollups(cfg, argv[1], argv[2])
+      if pos.len < 3: return 2
+      return rebuildRollups(cfg, pos[1], pos[2])
     of "fuzz-chunks":
       return fuzzChunks(args.optOr("--from", ""), args.optOr("--out", ""), parseU64(args.optOr("-n", ""), 10000),
                         parseU64(args.optOr("--seed", ""), 7))

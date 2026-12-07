@@ -33,6 +33,20 @@ static inline VTBucket bucket_of(const VTAgg *a) {
                       vt_clamp32(a->max)};
 }
 
+const char *VTCheckQuery(int64_t start, int64_t stop, uint32_t step, NSArray<NSData *> *names) {
+    if (!VT_SANE_TIME(start) || !VT_SANE_TIME(stop) || stop <= start) return "BadRange";
+    if (step < 1) step = 1;
+    uint64_t span = (uint64_t)(stop - start);
+    if (span / step > 200000) return "BadRange";
+    uint64_t nb = (span + step - 1) / step;
+    // 'R' frame: type, start, step, nb, tier, count, then per series its
+    // name, scale and 16 bytes per bucket
+    uint64_t size = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for (NSData *n in names) size += 2 + n.length + 4 + nb * 16;
+    if (size > VT_PROTO_MAX_FRAME) return "TooLarge";
+    return NULL;
+}
+
 void VTEncodeResult(NSMutableData *b, VTResult *res) {
     NSUInteger at = VTFrameBegin(b, 'R');
     [b vt_i64:res.start];

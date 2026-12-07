@@ -3,8 +3,16 @@
 // everything (poll loop); only the smart plug has its own thread.
 
 let VERSION = "0.1.0"
-private let MAX_CLIENTS = 64
-private let MAX_OUT = 8 << 20
+let MAX_CLIENTS = 64
+/// Requests are not answered while more than this much output is unread;
+/// one answer (at most MAX_FRAME) may go beyond it.
+let MAX_OUT = 8 << 20
+/// A client whose unread output passes this is dropped (a stalled
+/// subscriber is dropped at MAX_OUT).
+let MAX_OUT_HARD = MAX_OUT + Int(MAX_FRAME) + (1 << 20)
+/// A client that has not subscribed and has neither sent a request nor
+/// taken output for this long is closed.
+let IDLE_NS: UInt64 = 30_000_000_000
 private let LISTEN_RETRY_NS: UInt64 = 30_000_000_000
 
 /// Set from the signal handler; read by the main loop.
@@ -30,16 +38,23 @@ func lockDataDir(_ cfg: Config) throws -> Int32 {
     return fd
 }
 
-private final class Client {
+final class Client {
     let fd: Int32
+    let tcp: Bool
     var inbuf: [UInt8] = []
     var out: [UInt8] = []
     var outStart = 0
     var subscribed = false
     var dirGen = UInt32.max
     var dead = false
+    /// last accept, complete request or successful write (monotonic ns)
+    var activeNs: UInt64
 
-    init(fd: Int32) { self.fd = fd }
+    init(fd: Int32, tcp: Bool, now: UInt64) {
+        self.fd = fd
+        self.tcp = tcp
+        activeNs = now
+    }
     deinit { close(fd) }
 
     var pending: Int { out.count - outStart }
@@ -50,18 +65,107 @@ private final class Client {
             let n = out.withUnsafeBytes { write(fd, $0.baseAddress! + outStart, pending) }
             if n > 0 {
                 outStart += n
+                activeNs = monoNs()
                 continue
             }
             if n < 0 && (errno == EAGAIN || errno == EINTR) { break }
             dead = true
             return
         }
-        if outStart > 0 && (outStart == out.count || outStart > 1 << 16) {
+        if outStart == out.count {
+            out.removeAll(keepingCapacity: true)
+            outStart = 0
+        } else if outStart >= 1 << 20 {
             out.removeSubrange(0..<outStart)
             outStart = 0
         }
-        if pending > MAX_OUT { dead = true }
+        if pending > MAX_OUT_HARD { dead = true }
     }
+
+    /// Read what the socket has, keeping at most one full request frame
+    /// buffered beyond what has been answered. While the unread output is
+    /// over MAX_OUT nothing is read (back-pressure).
+    func readInput() {
+        var buf = [UInt8](repeating: 0, count: 16384)
+        let maxIn = 4 + Int(MAX_REQUEST)
+        while pending <= MAX_OUT && inbuf.count < maxIn {
+            let room = min(buf.count, maxIn - inbuf.count)
+            let n = buf.withUnsafeMutableBytes { read(fd, $0.baseAddress!, room) }
+            if n == 0 {
+                dead = true
+                return
+            }
+            if n < 0 {
+                if errno == EAGAIN || errno == EINTR { break }
+                dead = true
+                return
+            }
+            inbuf.append(contentsOf: buf[0..<n])
+            // whole frames are taken out by nextFrame between reads
+            if inbuf.count >= 4 {
+                let len = Int(le32(inbuf, 0))
+                if len == 0 || len > Int(MAX_REQUEST) {
+                    dead = true
+                    return
+                }
+                if inbuf.count >= 4 + len { break }
+            }
+        }
+    }
+
+    /// The next complete request (type, payload, size), if the client may be
+    /// answered now (its unread output is at most MAX_OUT).
+    func nextFrame() -> (ty: UInt8, payload: [UInt8], size: Int)? {
+        if dead || pending > MAX_OUT || inbuf.count < 4 { return nil }
+        let len = Int(le32(inbuf, 0))
+        if len == 0 || len > Int(MAX_REQUEST) {
+            dead = true
+            return nil
+        }
+        if inbuf.count < 4 + len { return nil }
+        return (inbuf[4], Array(inbuf[5..<(4 + len)]), 4 + len)
+    }
+
+    func consume(_ size: Int) {
+        inbuf.removeSubrange(0..<size)
+        activeNs = monoNs()
+    }
+}
+
+/// The connected clients: the 64-slot limit, idle sweep and eviction.
+final class ClientSet {
+    var clients: [Client] = []
+
+    /// Serve a new connection. When all slots are taken, the client idle
+    /// longest (not subscribed) makes room; if every client is subscribed,
+    /// the new one is closed (returns false).
+    @discardableResult
+    func add(fd: Int32, tcp: Bool, now: UInt64) -> Bool {
+        reap()
+        if clients.count >= MAX_CLIENTS {
+            var best: Int? = nil
+            for (i, c) in clients.enumerated() where !c.subscribed {
+                if best == nil || c.activeNs < clients[best!].activeNs { best = i }
+            }
+            guard let victim = best else {
+                close(fd)
+                return false
+            }
+            clients.remove(at: victim)
+        }
+        setCloexec(fd)
+        setNonblocking(fd, true)
+        clients.append(Client(fd: fd, tcp: tcp, now: now))
+        return true
+    }
+
+    /// Close clients that have not subscribed and have been idle for
+    /// IDLE_NS (no request, no output taken).
+    func sweepIdle(_ now: UInt64) {
+        for c in clients where !c.subscribed && (now >= c.activeNs ? now - c.activeNs : 0) >= IDLE_NS { c.dead = true }
+    }
+
+    func reap() { clients.removeAll { $0.dead } }
 }
 
 private func listenUnix(_ path: String) throws -> Int32 {
@@ -131,7 +235,9 @@ final class Daemon {
     var jobs: JobTracker?
     var plug: Plug?
     private var listeners: [Int32] = []
-    private var clients: [Client] = []
+    private var tcpListener: [Bool] = []
+    private let server = ClientSet()
+    private var clients: [Client] { server.clients }
     private var socketPath = ""
     private var info: [UInt8] = []
     let host = hostname()
@@ -143,6 +249,10 @@ final class Daemon {
     /// tailnet address exists, or port in use); retried every 30 s.
     private var pendingListen: [String] = []
     private var lastListenTryNs: UInt64 = 0
+    /// process panel: scanned every tick while a client asked within 10 s
+    private let procs = ProcScanner()
+    private var procsUntilNs: UInt64 = 0
+    private let PROCS_PERIOD: UInt64 = 2_000_000_000
 
     init(_ cfg: Config) throws {
         self.cfg = cfg
@@ -176,6 +286,7 @@ final class Daemon {
         if let p = cfg.pricePerKwh { s += "price_per_kwh=\(zf(p))\ncurrency=\(cfg.currency)\n" }
         s += "baseline_watts=\(zf(cfg.baselineWatts))\npsu_efficiency=\(zf(cfg.psuEfficiency))\n"
         if jobs != nil { s += "jobs=1\n" }
+        s += "procs=\(procs.keysText)\n"
         info = Array(s.utf8)
     }
 
@@ -184,6 +295,7 @@ final class Daemon {
         try db.recover(reg, t0)
         do {
             listeners.append(try listenUnix(cfg.socket))
+            tcpListener.append(false)
             socketPath = cfg.socket
         } catch let e as VError {
             elog("cannot listen on \(cfg.socket): \(e)")
@@ -192,6 +304,7 @@ final class Daemon {
         for addr in cfg.listen {
             do {
                 listeners.append(try listenTcp(addr))
+                tcpListener.append(true)
             } catch {
                 elog("cannot listen on \(addr): \(error); retrying every 30 s")
                 pendingListen.append(addr)
@@ -223,20 +336,36 @@ final class Daemon {
             pfds.removeAll(keepingCapacity: true)
             for l in listeners { pfds.append(pollfd(fd: l, events: Int16(POLLIN), revents: 0)) }
             for c in clients {
-                pfds.append(pollfd(fd: c.fd, events: Int16(POLLIN) | (c.pending > 0 ? Int16(POLLOUT) : 0), revents: 0))
+                // over the output cap: only write until the client catches up
+                var ev: Int16 = c.pending > MAX_OUT ? 0 : Int16(POLLIN)
+                if c.pending > 0 { ev |= Int16(POLLOUT) }
+                pfds.append(pollfd(fd: c.fd, events: ev, revents: 0))
             }
             let ms = Int32(min(waitNs / 1_000_000 + 1, 1000))
             let n = poll(&pfds, nfds_t(pfds.count), ms)
-            if n <= 0 { continue }
+            server.sweepIdle(monoNs())
+            if n <= 0 {
+                server.reap()
+                continue
+            }
             let nl = listeners.count
-            for i in 0..<nl where pfds[i].revents & Int16(POLLIN) != 0 { accept(i) }
+            // clients first: accepting may evict one and reorder the list
             let ncl = pfds.count - nl
+            let cls = clients
             for i in 0..<ncl {
                 let re = pfds[nl + i].revents
-                if re & Int16(POLLIN | POLLHUP | POLLERR) != 0 { readClient(i) }
-                if re & Int16(POLLOUT) != 0 { clients[i].flush() }
+                let c = cls[i]
+                if re & Int16(POLLIN | POLLHUP | POLLERR) != 0 { readClient(c) }
+                if re & Int16(POLLOUT) != 0 {
+                    c.flush()
+                    // requests held back by the output cap
+                    answer(c)
+                }
+                // the peer is gone while output is held back: nothing to read
+                if re & Int16(POLLHUP | POLLERR) != 0 && c.pending > MAX_OUT { c.dead = true }
             }
-            clients.removeAll { $0.dead }
+            server.reap()
+            for i in 0..<nl where pfds[i].revents & Int16(POLLIN) != 0 { accept(i) }
         }
         db.sync()
     }
@@ -245,14 +374,8 @@ final class Daemon {
         while true {
             let fd = Glibc_accept(listeners[li])
             if fd < 0 { return }
-            if clients.count >= MAX_CLIENTS {
-                close(fd) // dropped
-                continue
-            }
-            setCloexec(fd)
-            setNonblocking(fd, true)
-            setNoDelay(fd)
-            clients.append(Client(fd: fd))
+            if tcpListener[li] { setNoDelay(fd) }
+            server.add(fd: fd, tcp: tcpListener[li], now: monoNs())
         }
     }
 
@@ -262,6 +385,7 @@ final class Daemon {
             if let l = try? listenTcp(addr) {
                 elog("now listening on \(addr)")
                 listeners.append(l)
+                tcpListener.append(true)
             } else {
                 still.append(addr)
             }
@@ -275,6 +399,12 @@ final class Daemon {
         col.sample(reg, sample)
         plug?.sample(sample)
         jobs?.tick(t, col)
+        // processes: every tick while asked, but at most every 2 s (a scan
+        // reads a few files per process: ~5 ms for 600 processes)
+        let mn = monoNs()
+        if mn < procsUntilNs && mn &- procs.lastNs >= PROCS_PERIOD - 100_000_000 && mn >= procs.lastNs { procs.scan(mn, cpuWatts()) }
+        // nobody is asking any more: drop the kept /proc fds and old readings
+        if monoNs() >= procsUntilNs && procs.lastNs != 0 { procs.reset() }
         // a series registered after reset() but never set must still get an id slot
         if sample.vals.count < reg.count {
             sample.vals.append(contentsOf: repeatElement(MISSING, count: reg.count - sample.vals.count))
@@ -295,6 +425,11 @@ final class Daemon {
         var dir: [UInt8] = []
         var live: [UInt8] = []
         for c in clients where c.subscribed && !c.dead {
+            // a subscriber that stopped reading
+            if c.pending > MAX_OUT {
+                c.dead = true
+                continue
+            }
             if c.dirGen != generation {
                 if dir.isEmpty { writeDirectory(&dir) }
                 c.out.append(contentsOf: dir)
@@ -304,7 +439,43 @@ final class Daemon {
             c.out.append(contentsOf: live)
             c.flush()
         }
-        clients.removeAll { $0.dead }
+        server.reap()
+    }
+
+    /// CPU package power for the Linux per-process energy estimate.
+    private func cpuWatts() -> Double? {
+        for name in ["p.pkg", "p.apu.cpu"] {
+            guard let id = reg.find(name) else { continue }
+            let v = sample.get(id)
+            if v == MISSING { continue }
+            return Double(v) / Double(reg.list[id].scale)
+        }
+        return nil
+    }
+
+    /// Answer a process request. A cold start (nobody asked in the last
+    /// 10 s) scans once and answers without rates (window=0); clients ask
+    /// again a second later. The daemon never sleeps for a client.
+    private func answerProcs(_ c: Client, _ payload: [UInt8]) {
+        var r = Reader(payload)
+        let kraw = (try? r.byte()) ?? 0
+        let n = (try? r.u16le()) ?? 20
+        var key = ProcKey(rawValue: kraw) ?? .cpu
+        if Int(kraw) >= PROC_KEY_NAMES.count || !procs.keys[Int(kraw)] { key = .cpu }
+        let nowV = monoNs()
+        if key == .net { procs.wantNet(nowV) }
+        if nowV >= procsUntilNs || procs.lastNs == 0 {
+            procs.reset()
+            procs.scan(nowV, cpuWatts())
+        } else if nowV &- procs.lastNs >= PROCS_PERIOD && nowV >= procs.lastNs {
+            // a second request before the next tick: fresh rates
+            procs.scan(nowV, cpuWatts())
+        }
+        procsUntilNs = monoNs() + 10_000_000_000
+        let args = cfg.procArgs == "all" ? true : cfg.procArgs == "none" ? false : !c.tcp
+        let at = frameBegin(&c.out, Resp.procs)
+        procs.write(&c.out, key: key, n: max(Int(n), 1), args: args)
+        frameEnd(&c.out, at)
     }
 
     private func writeDirectory(_ b: inout [UInt8]) {
@@ -328,42 +499,26 @@ final class Daemon {
         frameEnd(&b, at)
     }
 
-    private func readClient(_ i: Int) {
-        let c = clients[i]
-        var buf = [UInt8](repeating: 0, count: 16384)
-        while true {
-            let n = buf.withUnsafeMutableBytes { read(c.fd, $0.baseAddress!, $0.count) }
-            if n > 0 {
-                c.inbuf.append(contentsOf: buf[0..<n])
-                if c.inbuf.count > Int(MAX_REQUEST) + 4 {
-                    c.dead = true
-                    return
-                }
-                continue
-            }
-            if n < 0 && (errno == EAGAIN || errno == EINTR) { break }
-            c.dead = true
-            return
+    private func readClient(_ c: Client) {
+        while !c.dead {
+            let before = c.inbuf.count
+            c.readInput()
+            answer(c)
+            // stop when the socket had nothing new or output is over the cap
+            if c.inbuf.count == before || c.pending > MAX_OUT { break }
         }
-        var start = 0
-        let inbuf = c.inbuf
-        while inbuf.count - start >= 4 {
-            let len = Int(le32(inbuf, start))
-            if len == 0 || len > Int(MAX_REQUEST) {
-                c.dead = true
-                return
-            }
-            if inbuf.count - start < 4 + len { break }
-            let ty = inbuf[start + 4]
-            let payload = Array(inbuf[(start + 5)..<(start + 4 + len)])
-            if let e = handle(c, ty, payload) {
+    }
+
+    /// Answer buffered requests while the client's unread output allows.
+    private func answer(_ c: Client) {
+        while let f = c.nextFrame() {
+            if let e = handle(c, f.ty, f.payload) {
                 let at = frameBegin(&c.out, Resp.err)
                 c.out.append(contentsOf: e.utf8)
                 frameEnd(&c.out, at)
             }
-            start += 4 + len
+            c.consume(f.size)
         }
-        c.inbuf.removeSubrange(0..<start)
         c.flush()
     }
 
@@ -390,15 +545,8 @@ final class Daemon {
                 guard let s = try? r.str16() else { return "Corrupt" }
                 names.append(s)
             }
+            if let e = checkQuery(start, stop, step0, names) { return e }
             let step = max(step0, 1)
-            if start >= SANE_TIME || start <= -SANE_TIME || stop >= SANE_TIME || stop <= -SANE_TIME || stop <= start { return "BadRange" }
-            let span = stop - start
-            if span / Int64(step) > 200_000 { return "BadRange" }
-            // the 'R' frame must fit: header, then per series name, scale and 16 bytes a bucket
-            let nb = Int((span + Int64(step) - 1) / Int64(step))
-            var size = 1 + 8 + 4 + 4 + 2 + 3 + 2
-            for nm in names { size += 2 + nm.utf8.count + 4 + nb * 16 }
-            if size > Int(MAX_FRAME) { return "TooLarge" }
             let res = db.query(reg, names, start, stop, step)
             encodeResult(&c.out, res)
         case Req.jobs:
@@ -418,6 +566,13 @@ final class Daemon {
             guard let key = try? r.str16() else { return "Corrupt" }
             guard let j = jobs else { return "NoJobs" }
             encodeResult(&c.out, j.series(key))
+        case Req.procs:
+            answerProcs(c, payload)
+        case Req.sensors:
+            let at = frameBegin(&c.out, Resp.sensors)
+            c.out.append(contentsOf: "t=\(sample.t)\n\n".utf8)
+            col.sensorList(reg, sample, &c.out)
+            frameEnd(&c.out, at)
         default:
             return "UnknownRequest"
         }

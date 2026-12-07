@@ -6,6 +6,8 @@
 
 #include <termios.h>
 
+#include <csignal>
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -79,6 +81,9 @@ public:
     size_t clipped = 0;  // writes that fell outside the screen; layout tests expect 0
 
     void resize(size_t nw, size_t nh);
+    // A grid drawn into but never flushed (the host view's page taller than
+    // the window): no front buffer.
+    void resize_grid(size_t nw, size_t nh);
     void clear();
     void put(size_t x, size_t y, uint32_t ch, Style st);
     // Text at (x, y), clipped at maxw cells; returns the cells used.
@@ -96,19 +101,43 @@ private:
 
 // ------------------------------------------------------------ terminal mode
 
-// Raw mode (no echo, no line buffering) plus the alternate screen with the
-// cursor hidden; everything is restored on destruction.
+// Mouse reporting: presses and releases (1000), motion while a button is
+// held (1002, touch drags), SGR coordinates (1006). Wheel and swipes arrive
+// as buttons 64/65.
+inline constexpr std::string_view kMouseOn = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+inline constexpr std::string_view kMouseOff = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+inline constexpr std::string_view kScreenOn = "\x1b[?1049h\x1b[?25l";
+inline constexpr std::string_view kScreenOff = "\x1b[0m\x1b[?25h\x1b[?1049l";
+
+// The TUI's terminal: raw mode (no echo, no line buffering), the alternate
+// screen with the cursor hidden and, on a terminal when wanted, mouse
+// reporting. enter_tty and leave are async-signal-safe (write and tcsetattr
+// only), so the signal and crash paths use them too; leave is idempotent.
 class RawTerm {
 public:
-    RawTerm(int fd_in, int fd_out);
-    ~RawTerm();
+    RawTerm(int fd_in, int fd_out, bool mouse) : in_(fd_in), out_(fd_out), mouse_(mouse) {}
+    ~RawTerm() { leave(); }
     RawTerm(const RawTerm&) = delete;
     RawTerm& operator=(const RawTerm&) = delete;
 
+    // Save the terminal's mode (once), then enter_tty.
+    void enter();
+    // Raw mode, alternate screen, cursor hidden, mouse reporting when wanted
+    // and out_tty. Also used on SIGCONT (the saved mode stays the first one).
+    void enter_tty(bool out_tty);
+    // Undo enter_tty: mouse reporting off first, then the main screen, the
+    // cursor and the saved mode. Nothing when not active.
+    void leave();
+    [[nodiscard]] bool active() const { return active_ != 0; }
+    [[nodiscard]] bool mouse_active() const { return mouse_active_ != 0; }
+    [[nodiscard]] int fd_out() const { return out_; }
+
 private:
     int in_, out_;
+    bool mouse_;
     bool saved_ok_ = false;
     struct termios saved_{};
+    volatile sig_atomic_t active_ = 0, mouse_active_ = 0;
 };
 
 // Window size of fd (80x24 when unknown).

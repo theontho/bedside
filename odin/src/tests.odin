@@ -8,6 +8,7 @@ import "core:mem"
 import "core:sys/posix"
 import "core:strings"
 import "core:testing"
+import vmem "core:mem/virtual"
 
 @(private = "file")
 round_trip :: proc(t: ^testing.T, slots: []i64) -> int {
@@ -192,7 +193,6 @@ slice_eq :: proc(a, b: []i64) -> bool {
 	return true
 }
 
-@(private = "file")
 test_dir :: proc(tag: string) -> string {
 	base, ok := getenv("TMPDIR")
 	if !ok do base = "/tmp"
@@ -202,7 +202,6 @@ test_dir :: proc(tag: string) -> string {
 	return p
 }
 
-@(private = "file")
 rm_tree :: proc(path: string) {
 	names, ok := list_dir(path, context.temp_allocator)
 	if !ok do return
@@ -474,6 +473,24 @@ test_result_frame :: proc(t: ^testing.T) {
 	testing.expect_value(t, cpu.b[1].avg, NONE)
 }
 
+// Regression (flags config-missing): Odin printed its enum ("Not_Found",
+// "Read"); Zig prints NotFound, Access or Sys.
+@(test)
+test_config_errors_use_zig_names :: proc(t: ^testing.T) {
+	{
+		cfg: Config
+		defer config_destroy(&cfg)
+		e := config_load(&cfg, "/nonexistent/vitals/config.toml")
+		testing.expect_value(t, config_error_name(e), "NotFound")
+	}
+	{
+		cfg: Config
+		defer config_destroy(&cfg)
+		e := config_load(&cfg, "/")
+		testing.expect_value(t, config_error_name(e), "Sys")
+	}
+}
+
 @(test)
 test_config_parse :: proc(t: ^testing.T) {
 	cfg: Config
@@ -644,4 +661,447 @@ tui_local_fallback_without_daemon :: proc(t: ^testing.T) {
 	posix.close(fd)
 	posix.unlink(strings.clone_to_cstring(sock, context.temp_allocator))
 	posix.rmdir(strings.clone_to_cstring(dir, context.temp_allocator))
+}
+
+// ---------------------------------------------------------------- hardening (Zig 77bf9e6, 627a5cd)
+
+@(private = "file")
+test_daemon_client :: proc(d: ^Daemon) -> posix.FD {
+	fds: [2]posix.FD
+	posix.socketpair(.UNIX, .STREAM, {}, &fds)
+	set_nonblock(fds[1])
+	cl := new(Client)
+	cl^ = Client{fd = fds[1], out = buf_make(), dir_gen = max(u32)}
+	append(&d.server.clients, cl)
+	return fds[0]
+}
+
+// Regression: `q` with start = min(i64), end = max(i64) wrapped `stop - start`
+// and indexed the buckets out of bounds (hostile-client q-i64-full, O1).
+@(test)
+test_daemon_extreme_query_times :: proc(t: ^testing.T) {
+	root := clone_str(test_dir("dq"))
+	defer delete(root)
+	defer rm_tree(root)
+	cfg: Config
+	config_defaults(&cfg)
+	cfg.data_dir = root
+	cfg.interval = 1
+	cfg.tiers.raw.interval = 1
+	cfg.jobs = false
+	d := new(Daemon)
+	defer free(d)
+	testing.expect_value(t, daemon_init(d, &cfg), Daemon_Error.None)
+	defer daemon_destroy(d)
+	db_recover(&d.db, now())
+	cfd := test_daemon_client(d)
+	defer posix.close(cfd)
+	Case :: struct {
+		a, b: i64,
+		step: u32,
+	}
+	cases := [?]Case{{min(i64), max(i64), 1}, {min(i64), max(i64), max(u32)}, {min(i64), min(i64) + 60, 1}, {max(i64) - 60, max(i64), 1}}
+	for cs in cases {
+		q := buf_make()
+		defer buf_destroy(&q)
+		encode_query(&q, cs.a, cs.b, cs.step, {"cpu"})
+		posix.write(cfd, raw_data(q.list), uint(buf_len(&q)))
+		read_client(d, d.server.clients[0])
+		testing.expect(t, !d.server.clients[0].dead)
+		got: [64]u8
+		n := posix.read(cfd, &got[0], len(got))
+		testing.expectf(t, n > 4 && string(got[4:n]) == "EBadRange", "%d %d %d: %v", cs.a, cs.b, cs.step, got[:max(n, 0)])
+	}
+	testing.expect_value(t, check_query(1_800_000_000, 1_800_003_600, 1, {"cpu", "mem.used"}), "")
+	testing.expect_value(t, check_query(0, 200_001, 1, {"cpu"}), "BadRange")
+	testing.expect_value(t, check_query(5, 5, 1, {"cpu"}), "BadRange")
+	testing.expect_value(t, check_query(0, 200_000, 1, {"cpu"}), "")
+	many: [80]string
+	for &m in many do m = "x"
+	testing.expect_value(t, check_query(0, 200_000, 1, many[:]), "TooLarge")
+	testing.expect_value(t, check_query(0, 3600, 1, many[:]), "")
+}
+
+@(private = "file")
+test_pair :: proc() -> (a, b: posix.FD) {
+	fds: [2]posix.FD
+	posix.socketpair(.UNIX, .STREAM, {}, &fds)
+	return fds[0], fds[1]
+}
+
+// Regression (Z2): 64 idle connections locked every other client out.
+@(test)
+test_daemon_idle_clients_closed_and_evicted :: proc(t: ^testing.T) {
+	s: Server
+	defer server_destroy(&s)
+	peers: [MAX_CLIENTS + 2]posix.FD
+	defer for p in peers do posix.close(p)
+	for i in 0 ..< MAX_CLIENTS {
+		a, b := test_pair()
+		peers[i] = b
+		testing.expect(t, server_add_client(&s, a, true, 1000 + u64(i)))
+	}
+	// the TUI keeps its subscription however long it is quiet
+	s.clients[0].subscribed = true
+	sub_fd := s.clients[0].fd
+	oldest_idle_fd := s.clients[1].fd
+	{
+		a, b := test_pair()
+		peers[MAX_CLIENTS] = b
+		testing.expect(t, server_add_client(&s, a, true, 5000))
+	}
+	testing.expect_value(t, len(s.clients), MAX_CLIENTS)
+	have_sub := false
+	for cl in s.clients {
+		testing.expect(t, cl.fd != oldest_idle_fd)
+		if cl.fd == sub_fd do have_sub = true
+	}
+	testing.expect(t, have_sub)
+	// every slot subscribed: the newcomer is refused, nobody is evicted
+	for cl in s.clients do cl.subscribed = true
+	{
+		a, b := test_pair()
+		peers[MAX_CLIENTS + 1] = b
+		testing.expect(t, !server_add_client(&s, a, true, 6000))
+	}
+	testing.expect_value(t, len(s.clients), MAX_CLIENTS)
+	// idle sweep: only clients without a subscription
+	for cl in s.clients do if cl.fd != sub_fd do cl.subscribed = false
+	server_sweep_idle(&s, 5000 + IDLE_NS - 1)
+	server_reap(&s)
+	testing.expect_value(t, len(s.clients), 2)
+	server_sweep_idle(&s, 5000 + IDLE_NS)
+	server_reap(&s)
+	testing.expect_value(t, len(s.clients), 1)
+	testing.expect_value(t, s.clients[0].fd, sub_fd)
+	server_sweep_idle(&s, max(u64))
+	server_reap(&s)
+	testing.expect_value(t, len(s.clients), 1)
+}
+
+// Regression (Z3): the buffered frame, header included, was compared to 1 MiB.
+@(test)
+test_daemon_request_of_1MiB_served :: proc(t: ^testing.T) {
+	s: Server
+	defer server_destroy(&s)
+	for ln in ([2]u32{MAX_REQ, MAX_REQ + 1}) {
+		a, b := test_pair()
+		defer posix.close(b)
+		set_nonblock(b)
+		server_add_client(&s, a, false, 0)
+		cl := s.clients[len(s.clients) - 1]
+		frame := make([]u8, 4 + int(ln))
+		defer delete(frame)
+		put_u32(frame[0:4], ln)
+		frame[4] = 'i'
+		sent := 0
+		got := false
+		ty: u8
+		payload: []u8
+		size: int
+		for !cl.dead && !got {
+			if sent < len(frame) {
+				rem := len(frame) - sent
+				n := posix.write(b, &frame[sent], uint(rem))
+				if n > 0 do sent += int(n)
+			}
+			read_input(cl)
+			ty, payload, size, got = next_frame(cl)
+		}
+		if ln == MAX_REQ {
+			testing.expect(t, !cl.dead)
+			testing.expect_value(t, ty, u8('i'))
+			testing.expect_value(t, len(payload), MAX_REQ - 1)
+			consume(cl, size)
+			testing.expect_value(t, len(cl.input), 0)
+		} else {
+			testing.expect(t, cl.dead)
+		}
+	}
+}
+
+// Regression (Z4, and O3 before it): an 8-16 MiB answer the socket could not
+// take at once dropped the client; now requests wait until it drains.
+@(test)
+test_daemon_backpressure :: proc(t: ^testing.T) {
+	s: Server
+	defer server_destroy(&s)
+	a, b := test_pair()
+	defer posix.close(b)
+	server_add_client(&s, a, false, 0)
+	cl := s.clients[0]
+	many := make([]string, 65535)
+	defer delete(many)
+	for &m in many do m = "x"
+	testing.expect_value(t, check_query(0, 10, 1, many), "")
+	answer_len := 11 << 20
+	for _ in 0 ..< answer_len do append(&cl.out.list, 'R')
+	testing.expect_value(t, posix.write(b, raw_data(string("\x01\x00\x00\x00i")), 5), 5)
+	read_input(cl)
+	flush_client(cl)
+	testing.expect(t, !cl.dead)
+	testing.expect(t, client_pending(cl) > MAX_OUT)
+	_, _, _, ok := next_frame(cl)
+	testing.expect(t, !ok)
+	set_nonblock(b)
+	buf: [65536]u8
+	got := 0
+	for got < answer_len {
+		n := posix.read(b, &buf[0], len(buf))
+		if n > 0 do got += int(n)
+		flush_client(cl)
+		testing.expect(t, !cl.dead)
+		if cl.dead do return
+	}
+	read_input(cl)
+	ty, _, _, ok2 := next_frame(cl)
+	testing.expect(t, ok2 && ty == 'i')
+	for _ in 0 ..< MAX_OUT_HARD + (4 << 20) do append(&cl.out.list, 'L')
+	flush_client(cl)
+	testing.expect(t, cl.dead)
+}
+
+// O3 still holds: pipelined big queries never read are answered only while
+// the unread output is under the cap, so memory stays bounded.
+@(test)
+test_daemon_unread_output_capped :: proc(t: ^testing.T) {
+	root := clone_str(test_dir("dcap"))
+	defer delete(root)
+	defer rm_tree(root)
+	cfg: Config
+	config_defaults(&cfg)
+	cfg.data_dir = root
+	cfg.interval = 1
+	cfg.tiers.raw.interval = 1
+	cfg.jobs = false
+	d := new(Daemon)
+	defer free(d)
+	testing.expect_value(t, daemon_init(d, &cfg), Daemon_Error.None)
+	defer daemon_destroy(d)
+	db_recover(&d.db, now())
+	cfd := test_daemon_client(d)
+	defer posix.close(cfd)
+	q := buf_make()
+	defer buf_destroy(&q)
+	ts := now()
+	for _ in 0 ..< 20 do encode_query(&q, ts - 200_000, ts, 1, {"cpu"})
+	posix.write(cfd, raw_data(q.list), uint(buf_len(&q)))
+	read_client(d, d.server.clients[0])
+	cl := d.server.clients[0]
+	testing.expect(t, !cl.dead)
+	testing.expectf(t, client_pending(cl) <= MAX_OUT + int(MAX_FRAME), "%d bytes buffered", client_pending(cl))
+	testing.expect(t, len(cl.input) > 0)
+}
+
+@(test)
+test_queries_survive_bad_chunks :: proc(t: ^testing.T) {
+	root := clone_str(test_dir("badchunks"))
+	defer delete(root)
+	defer rm_tree(root)
+	s: Scratch
+	defer scratch_destroy(&s)
+	tiers := tiers_default()
+	hour: i64 = 1_796_594_400
+	dir := clone_str(tier_dir(root, "raw"))
+	defer delete(dir)
+	mkdirp(dir)
+	vals := make([]i64, 3600)
+	defer delete(vals)
+	for &v in vals do v = 50
+	Ch :: struct {
+		name_start, hdr_start: i64,
+		scale:                 u32,
+	}
+	chunks := [?]Ch{{hour, hour, 10}, {hour + 3600, hour + 3600, 0}, {hour + 7200, hour + 7200, 10}, {hour + 10800, max(i64) - 100, 10}, {hour + 14400, min(i64) + 100, 10}}
+	for ch in chunks {
+		w := chunk_writer_init(&s, .Raw, ch.hdr_start, 1, 3600)
+		defer chunk_writer_destroy(&w)
+		cols := [1][]i64{vals}
+		chunk_writer_add(&w, "x", ch.scale, cols[:])
+		write_atomic(dir, chunk_name(ch.name_start), chunk_writer_finish(&w))
+	}
+	write_atomic(dir, chunk_name(max(i64) - 5), transmute([]u8)string("junk"))
+	for step in ([?]u32{1, 2, 3600}) {
+		res := new_result({"x"}, hour, hour + 5 * 3600, step, "raw")
+		defer result_destroy(&res)
+		query_files(root, tiers.raw, &res)
+		x := result_find(&res, "x")
+		testing.expect_value(t, x.scale, u32(10))
+		testing.expect_value(t, x.aggs[0].min, i64(50))
+		testing.expect(t, x.aggs[(3600 + 5) / int(step)].n > 0)
+	}
+	testing.expect_value(t, apply_retention(root, tiers.raw, hour), 0)
+	r1 := new_result({"x"}, max(i64) - 10, min(i64), 1, "raw")
+	defer result_destroy(&r1)
+	testing.expect_value(t, r1.nb, 0)
+	r2 := new_result({"x"}, max(i64) - 10, max(i64), max(u32), "raw")
+	defer result_destroy(&r2)
+	testing.expect_value(t, r2.nb, 1)
+	r3 := new_result({"x"}, min(i64) + 10, min(i64) + 20, 1, "raw")
+	defer result_destroy(&r3)
+	v32 := [3]i32{1, 2, 3}
+	result_add_raw_i32(&r3, 0, max(i64) - 5, 1, v32[:], 1)
+	testing.expect_value(t, r3.series[0].aggs[0].n, i64(0))
+	testing.expect(t, sane_time(0) && !sane_time(SANE_TIME) && !sane_time(min(i64)))
+	_, ok := parse_duration("999999999999999999y")
+	testing.expect(t, !ok)
+	testing.expect_value(t, utf8_prefix("a\u00e9", 2), "a")
+	testing.expect_value(t, utf8_prefix("\u20ac", 2), "")
+}
+
+// Regression: a CRC-valid WAL header with an absurd start overflowed slot times.
+@(test)
+test_wal_absurd_header_start :: proc(t: ^testing.T) {
+	now_t: i64 = 1_796_594_400 + 5
+	for start in ([?]i64{max(i64) - 100, min(i64) + 7, 1_796_594_400}) {
+		root := clone_str(test_dir("walstart"))
+		defer delete(root)
+		defer rm_tree(root)
+		w := buf_make()
+		defer buf_destroy(&w)
+		rec :: proc(w: ^Buf, p: []u8) {
+			buf_u32(w, u32(len(p)))
+			buf_u32(w, crc32(p))
+			buf_bytes(w, p)
+		}
+		p := buf_make()
+		defer buf_destroy(&p)
+		buf_byte(&p, 'H')
+		buf_i64(&p, start)
+		buf_u32(&p, 1)
+		rec(&w, buf_items(&p))
+		buf_clear(&p)
+		buf_byte(&p, 'D')
+		buf_varint(&p, 0)
+		buf_varint(&p, 0)
+		buf_str(&p, "x")
+		rec(&w, buf_items(&p))
+		buf_clear(&p)
+		buf_byte(&p, 'S')
+		buf_varint(&p, 3599)
+		buf_varint(&p, 1)
+		buf_varint(&p, 5)
+		rec(&w, buf_items(&p))
+		write_atomic(root, "wal", buf_items(&w))
+		reg: Registry
+		defer reg_destroy(&reg)
+		db, _ := db_init(root, tiers_default(), &reg)
+		defer db_destroy(&db)
+		db.quiet = true
+		testing.expect_value(t, db_recover(&db, now_t), Error.None)
+		testing.expect_value(t, db.open_start, tier_chunk_start(db.tiers.raw, now_t))
+	}
+}
+
+// Regressions (hostile-daemon `extremes`): a 4-byte `n.tx` / `n.rx` sliced
+// past its end (O2, every view died), as did `d.u`, `fs.size` and `n.rxtot`;
+// `boot=-1e300`, negative job sparks and huge job times must draw too.
+@(test)
+test_tui_hostile_names_and_info :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	cfg := new(Config)
+	config_defaults(cfg)
+	app := new(App)
+	app.cfg = cfg
+	app.loaded = -1
+	app.interval_s = 1
+	app.wake = {-1, -1}
+	app.dir = dir_new()
+	app.tracks = tracks_new()
+	jobs_init(&app.jobs)
+	append(&app.hosts, Host{name = "local", addr = "/nonexistent"})
+	names := [?]string{"cpu", "mem.total", "mem.used", "n.rx", "n.tx", "d.u", "fs.size", "n.rxtot", "fs..size", "d..u", "n.eth0.rx", "n.eth0.tx", "batt", "ac"}
+	dir_reset(app.dir, len(names))
+	for n, i in names do dir_set(app.dir, i, n, 1)
+	for &v in app.dir.vals do v = 50
+	tracks_sync(app.tracks, app.dir.names)
+	tinfo_set(&app.info, "host=x\nos=linux\ncpu=C\nboot=-1e300\ngpu.=x\nif.=ether\nif.n=ether\nif.eth0=ether\n")
+	app.have_data = true
+	jobs_on_jobs(&app.jobs, transmute([]u8)string(`{"live":[{"label":"a","wall":1e300,"res_cores":2,"spark":[-1,-1e30,1e30,3],"now":{"cpu":1}}],"done":[{"label":"b","end":1e300,"wall":-1e300},{"label":"c","end":-1e300,"wall":1e999}]}`))
+	sizes := [?][2]int{{160, 50}, {80, 24}, {40, 12}}
+	for style in ([?]Tui_Style{.Btop, .Classic}) {
+		app.style = style
+		for jobs in ([?]bool{false, true}) {
+			app.show_jobs = jobs
+			for sz in sizes {
+				scr_resize(&app.scr, sz[0], sz[1])
+				app_draw(app)
+			}
+		}
+	}
+	// the fleet view reads the same names per host
+	f := fleet_new(app.hosts[:])
+	h := &f.hosts[0]
+	h.dir = app.dir
+	tinfo_set(&h.info, "host=x\nif.=ether\nboot=-1e300\n")
+	h.have = true
+	h.state = .Live
+	for sz in sizes {
+		scr_resize(&app.scr, sz[0], sz[1])
+		fleet_draw(f, &app.scr, "", nil)
+	}
+}
+
+// Regression (Z8): `vitals --data D daemon` started the TUI (the command was
+// argv[1] only).
+@(test)
+test_command_after_options :: proc(t: ^testing.T) {
+	buf: [8]string
+	p, bad := split_args({"--data", "D", "daemon"}, buf[:])
+	testing.expect(t, bad < 0 && len(p) == 1 && p[0] == "daemon")
+	p, bad = split_args({"--config=X", "status"}, buf[:])
+	testing.expect(t, len(p) == 1 && p[0] == "status")
+	p, bad = split_args({"import-host-telemetry", "--data", "D", "DIR"}, buf[:])
+	testing.expect(t, len(p) == 2 && p[1] == "DIR")
+	p, bad = split_args({"--data", "D", "import-host-telemetry", "DIR"}, buf[:])
+	testing.expect(t, len(p) == 2 && p[0] == "import-host-telemetry" && p[1] == "DIR")
+	p, bad = split_args({"--dump", "80x24", "--host", "h"}, buf[:])
+	testing.expect_value(t, len(p), 0)
+	p, bad = split_args({"status", "--nope"}, buf[:])
+	testing.expect_value(t, bad, 1)
+}
+
+// Regression: an array or scalar J reply was read as no jobs (Zig panicked).
+@(test)
+test_jobs_reply_not_an_object_is_corrupt :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	testing.expect(t, vmem.arena_init_growing(&arena) == nil)
+	defer vmem.arena_destroy(&arena)
+	a := vmem.arena_allocator(&arena)
+	for text in ([?]string{"[1,2]", "3", "\"x\"", "null", "{", ""}) {
+		_, e := job_rows(a, text, nil)
+		testing.expectf(t, e == .Corrupt, "%q: %v", text, e)
+	}
+	rows, e := job_rows(a, `{"live":[],"done":[{"lease":"L1","label":"b","wall":10,"e_wh":2},3,[]]}`, nil)
+	testing.expect_value(t, e, Report_Error.None)
+	testing.expect_value(t, len(rows), 1)
+	if len(rows) == 1 do testing.expect_value(t, rows[0].key, "b")
+	_, e = job_rows(a, `{"live":5,"done":{}}`, "label")
+	testing.expect_value(t, e, Report_Error.None)
+}
+
+// Regression: export --since 999999999999d without a daemon allocated
+// ~22 GB (2.7e9 one-year buckets per column).
+@(test)
+test_file_mode_query_refuses_huge_since :: proc(t: ^testing.T) {
+	root := clone_str(test_dir("report"))
+	defer delete(root)
+	defer rm_tree(root)
+	cfg: Config
+	config_defaults(&cfg)
+	cfg.data_dir = root
+	src: Source
+	src.cfg = &cfg
+	arena: vmem.Arena
+	testing.expect(t, vmem.arena_init_growing(&arena) == nil)
+	defer vmem.arena_destroy(&arena)
+	a := vmem.arena_allocator(&arena)
+	n := now()
+	start_raw := n - 999999999999 * 86400
+	step := pick_step(1, n - start_raw, 200_000)
+	_, e := source_query(&src, a, {"cpu"}, start_raw - start_raw %% i64(step), n, step)
+	testing.expect_value(t, e, Report_Error.Bad_Range)
+	f, e2 := source_query(&src, a, {"cpu"}, n - 3600, n, 60)
+	testing.expect_value(t, e2, Report_Error.None)
+	testing.expect_value(t, f.nb, u32(60))
 }

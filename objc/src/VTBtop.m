@@ -7,43 +7,108 @@
 
 bool btop_fits(size_t w, size_t h) { return w >= 16 && h >= 2; }
 
-static VTBPlan strip_plan(size_t w, size_t avail, bool has_power) {
-    static const size_t mins[5] = {30, 22, 22, 22, 24}; /* cpu mem disks net power */
-    static const size_t weights[5] = {60, 16, 12, 14, 14};
-    static const size_t order[5] = {0, 1, 3, 4, 2};
-    bool present[5] = {true, true, true, true, has_power};
-    bool on[5] = {0};
+/* One row of boxes, full height: cpu, mem, disks, net, power, procs,
+ * sensors from the left. Boxes join in priority order while their minimum
+ * widths fit; the spare width is shared by weight. */
+static VTBPlan strip_plan(size_t w, size_t avail, bool has_power, VTBPlanOpts o) {
+    static const size_t mins[7] = {30, 22, 22, 22, 24, 44, 28}; /* cpu mem disks net power procs sensors */
+    static const size_t weights[7] = {60, 16, 12, 14, 14, 40, 18};
+    static const size_t order[7] = {0, 1, 3, 4, 2, 5, 6};
+    bool present[7] = {true, true, true, true, has_power, o.procs, o.sensors};
+    bool on[7] = {0};
     size_t used = 0;
-    for (size_t k = 0; k < 5; k++) {
+    for (size_t k = 0; k < 7; k++) {
         size_t i = order[k];
         if (!present[i] || (i != 0 && used + mins[i] > w)) continue;
         on[i] = true;
         used += minz(mins[i], w);
     }
     size_t wsum = 0;
-    for (size_t i = 0; i < 5; i++)
+    for (size_t i = 0; i < 7; i++)
         if (on[i]) wsum += weights[i];
     size_t spare = subz(w, used);
-    size_t ws[5] = {0};
+    size_t ws[7] = {0};
     size_t left = spare;
-    for (size_t i = 0; i < 5; i++)
+    for (size_t i = 0; i < 7; i++)
         if (on[i]) {
             size_t extra = spare * weights[i] / wsum;
             ws[i] = minz(mins[i], w) + extra;
             left -= extra;
         }
     ws[0] += left;
-    VTRect rects[5];
+    VTRect rects[7];
     size_t x = 0;
-    for (size_t i = 0; i < 5; i++) {
+    for (size_t i = 0; i < 7; i++) {
         rects[i] = (VTRect){x, 0, ws[i], on[i] ? avail : 0};
         x += ws[i];
     }
-    VTBPlan p = {K_STRIP, rects[0], rects[1], rects[2], rects[3], {0, 0, 0, 0}, rects[4], avail};
+    VTBPlan p;
+    memset(&p, 0, sizeof p);
+    p.kind = K_STRIP;
+    p.cpu = rects[0];
+    p.mem = rects[1];
+    p.disks = rects[2];
+    p.net = rects[3];
+    p.power = rects[4];
+    p.procs = rects[5];
+    p.sensors = rects[6];
+    p.footer_y = avail;
     return p;
 }
 
+/* Wide with the process and sensors boxes: cpu on top; on the left a row of
+ * mem | disks | net and a row of power | sensors; processes take the right
+ * 36% at full height. */
+static VTBPlan wide_panels(size_t w, size_t avail, VTBPlanOpts o) {
+    size_t ch = maxz(10, avail * 34 / 100);
+    size_t rest = avail - ch;
+    size_t pw = o.procs ? w * 36 / 100 : 0;
+    size_t lw = w - pw;
+    bool row2 = o.has_power || o.sensors;
+    size_t mh = row2 ? rest * 48 / 100 : rest;
+    size_t bh = rest - mh;
+    VTBPlan p;
+    memset(&p, 0, sizeof p);
+    p.kind = K_WIDE;
+    p.cpu = (VTRect){0, 0, w, ch};
+    p.footer_y = avail;
+    size_t mw = lw * 32 / 100, dw = lw * 32 / 100;
+    p.mem = (VTRect){0, ch, mw, mh};
+    p.disks = (VTRect){mw, ch, dw, mh};
+    p.net = (VTRect){mw + dw, ch, lw - mw - dw, mh};
+    size_t by = ch + mh;
+    if (o.has_power && o.sensors) {
+        size_t ww = lw * 38 / 100;
+        p.power = (VTRect){0, by, ww, bh};
+        p.sensors = (VTRect){ww, by, lw - ww, bh};
+    } else if (o.has_power) {
+        p.power = (VTRect){0, by, lw, bh};
+    } else if (o.sensors) {
+        p.sensors = (VTRect){0, by, lw, bh};
+    }
+    if (o.procs) p.procs = (VTRect){lw, ch, pw, rest};
+    return p;
+}
+
+VTBKind btop_kind_of(size_t w, size_t h) {
+    if (h < 6) return K_TICKER;
+    if (h < 24 && w >= 48) return K_STRIP;
+    if (w >= 150) return K_WIDE;
+    if (w >= 100) return K_MEDIUM;
+    if (h < 12) return K_STRIP;
+    return K_NARROW;
+}
+
 VTBPlan btop_plan(size_t w, size_t h, bool has_gpu, bool has_power) {
+    VTBPlanOpts o = {has_gpu, has_power, false, false, false};
+    return btop_plan_with(w, h, o);
+}
+
+VTBPlan btop_plan_with(size_t w, size_t h, VTBPlanOpts o) {
+    bool has_gpu = o.has_gpu, has_power = o.has_power;
+    bool panels = (o.procs || o.sensors) && !has_gpu;
+    VTBPlanOpts none = {0};
+    VTBPlanOpts strip_o = panels && !o.flip ? o : none;
     VTBPlan p;
     memset(&p, 0, sizeof p);
     if (h < 6) {
@@ -52,7 +117,8 @@ VTBPlan btop_plan(size_t w, size_t h, bool has_gpu, bool has_power) {
         return p;
     }
     size_t avail = h >= 12 ? h - 1 : h;
-    if (h < 24 && w >= 48) return strip_plan(w, avail, has_power);
+    if (h < 24 && w >= 48) return strip_plan(w, avail, has_power, strip_o);
+    if (w >= 150 && panels && !o.flip) return wide_panels(w, avail, o);
     bool bottom = has_gpu || has_power;
     if (w >= 100) {
         bool wide = w >= 150;
@@ -87,35 +153,53 @@ VTBPlan btop_plan(size_t w, size_t h, bool has_gpu, bool has_power) {
             p.power = (VTRect){gw, by, w - gw, bh};
         } else if (has_gpu) p.gpu = (VTRect){0, by, w, bh};
         else if (has_power) p.power = (VTRect){0, by, w, bh};
+        /* medium with `o`: processes in the net area, sensors in the disks one */
+        if (!wide && panels && o.flip) {
+            VTRect zero = {0, 0, 0, 0};
+            if (o.procs) {
+                p.procs = p.net;
+                p.net = zero;
+                if (o.sensors) {
+                    p.sensors = p.disks;
+                    p.disks = zero;
+                }
+            } else {
+                p.sensors = p.net;
+                p.net = zero;
+            }
+        }
         return p;
     }
-    if (h < 12) return strip_plan(w, avail, has_power);
-    static const size_t order[6] = {0, 1, 3, 4, 5, 2};
-    static const size_t mins[6] = {8, 4, 4, 5, 5, 5};
-    static const size_t weights[6] = {30, 14, 12, 14, 15, 15};
-    bool present[6] = {true, true, true, true, has_gpu, has_power};
-    bool on[6] = {0};
+    if (h < 12) return strip_plan(w, avail, has_power, strip_o);
+    /* narrow: stacked; boxes join in priority order while their minimum
+     * heights fit, then the rest is shared by weight */
+    static const size_t order[8] = {0, 1, 3, 4, 5, 2, 6, 7}; /* cpu mem net gpu power disks procs sensors */
+    static const size_t mins[8] = {8, 4, 4, 5, 5, 5, 6, 5};
+    static const size_t weights[8] = {30, 14, 12, 14, 15, 15, 24, 14};
+    bool on_p = panels && !o.flip;
+    bool present[8] = {true, true, true, true, has_gpu, has_power, on_p && o.procs, on_p && o.sensors};
+    bool on[8] = {0};
     size_t used = 0;
-    for (size_t k = 0; k < 6; k++) {
+    for (size_t k = 0; k < 8; k++) {
         size_t i = order[k];
         if (!present[i] || used + mins[i] > avail) continue;
         on[i] = true;
         used += mins[i];
     }
     size_t wsum = 0;
-    for (size_t i = 0; i < 6; i++)
+    for (size_t i = 0; i < 8; i++)
         if (on[i]) wsum += weights[i];
-    size_t hs[6] = {0};
+    size_t hs[8] = {0};
     size_t left = avail - used;
-    for (size_t i = 0; i < 6; i++)
+    for (size_t i = 0; i < 8; i++)
         if (on[i]) {
             hs[i] = mins[i] + (avail - used) * weights[i] / wsum;
             left -= hs[i] - mins[i];
         }
     hs[0] += left;
-    VTRect rects[6];
+    VTRect rects[8];
     size_t y = 0;
-    for (size_t i = 0; i < 6; i++) {
+    for (size_t i = 0; i < 8; i++) {
         rects[i] = (VTRect){0, y, on[i] ? w : 0, hs[i]};
         y += hs[i];
     }
@@ -126,8 +210,42 @@ VTBPlan btop_plan(size_t w, size_t h, bool has_gpu, bool has_power) {
     p.net = rects[3];
     p.gpu = rects[4];
     p.power = rects[5];
+    p.procs = rects[6];
+    p.sensors = rects[7];
     p.footer_y = avail;
     return p;
+}
+
+/* Heights a stacked box needs to be readable (cpu mem disks net gpu power
+ * procs sensors). A narrow window that cannot give every present box this
+ * much gets a page this tall that scrolls. */
+static const size_t tall_h[8] = {14, 8, 7, 8, 9, 9, 14, 9};
+
+bool btop_tall_plan(size_t w, size_t avail, VTBPlanOpts o, VTBPlan *out) {
+    bool panels = (o.procs || o.sensors) && !o.has_gpu && !o.flip;
+    bool present[8] = {true, true, true, true, o.has_gpu, o.has_power, panels && o.procs, panels && o.sensors};
+    size_t total = 0;
+    for (size_t i = 0; i < 8; i++) total += present[i] ? tall_h[i] : 0;
+    if (total <= avail) return false;
+    VTRect rects[8];
+    size_t y = 0;
+    for (size_t i = 0; i < 8; i++) {
+        size_t hh = present[i] ? tall_h[i] : 0;
+        rects[i] = (VTRect){0, y, present[i] ? w : 0, hh};
+        y += hh;
+    }
+    memset(out, 0, sizeof *out);
+    out->kind = K_NARROW;
+    out->cpu = rects[0];
+    out->mem = rects[1];
+    out->disks = rects[2];
+    out->net = rects[3];
+    out->gpu = rects[4];
+    out->power = rects[5];
+    out->procs = rects[6];
+    out->sensors = rects[7];
+    out->footer_y = total;
+    return true;
 }
 
 /* ------------------------------------------------------------ colours */
@@ -1677,6 +1795,459 @@ static void net_box(VTTuiApp *app, VTRect r) {
     }
 }
 
+/* ------------------------------------------------------------ process box */
+/* (panels.zig procBox / sensorsBox) */
+
+static void g_cut(reg_t g, size_t x, size_t y, str_t s, size_t n, VTStyle sty) {
+    g_textn(g, x, y, s.p, ucutn(s.p, s.n, n), sty);
+}
+
+/* A byte rate for a column headed "/s": "1.2M", "0". */
+static const char *prate(char *buf, size_t cap, double x) {
+    if (x < 0.5) return "0";
+    return human(buf, cap, x, "");
+}
+
+enum { COL_PID, COL_NAME, COL_USER, COL_CPU, COL_MEM, COL_DISK, COL_NET, COL_ENERGY };
+
+static bool is_sort_col(int c, int k) {
+    switch (k) {
+    case PK_CPU: return c == COL_CPU;
+    case PK_MEM: return c == COL_MEM;
+    case PK_DISK: return c == COL_DISK;
+    case PK_NET: return c == COL_NET;
+    case PK_ENERGY: return c == COL_ENERGY;
+    default: return false;
+    }
+}
+
+/* Program name, then (privacy off, room left) its command line dimmed.
+ * Privacy 1 hides command lines and users, 2 also program names. */
+static void proc_name(reg_t in, size_t x, size_t y, size_t w, const prow_t *row, size_t i) {
+    if (w < 2) return;
+    char nb[32];
+    str_t name;
+    if (vt_privacy >= 2) name = str_c(fmtb(nb, sizeof nb, "process %zu", i + 1));
+    else if (row->name.n > 0) name = row->name;
+    else name = str_c("?");
+    size_t nw = minz(ulenn(name.p, name.n), w - 1);
+    g_cut(in, x, y, name, nw, plain);
+    if (vt_privacy > 0 || row->args.n == 0) return;
+    size_t room = subz(w, nw + 2);
+    if (room < 6) return;
+    str_t tail = pv_args_tail(row->name, row->args);
+    if (tail.n > 0) g_cut(in, x + nw + 1, y, tail, room, inactive());
+}
+
+/* The process box: a header row and one row per process, sorted by the
+ * chosen key; the sort keys the host offers are tags in the top border, the
+ * scroll position in the bottom one. */
+static void proc_box(VTTuiApp *app, VTRect r) {
+    VTScreen *s = app->scr;
+    pview_t *pv = app->pv;
+    pv->want_procs = true;
+    /* the wheel over the box scrolls the list */
+    app->procs_on_screen = hits_add(&app->hits, r.x, r.y, r.w, r.h, act_procs());
+    VTInk col = T->proc_box;
+    reg_t in = box(s, r, col, "", "proc");
+    /* sort keys, right-aligned in the top border: "c cpu" with the hotkey
+     * lit; narrower: "c▼ m d"; narrower still: only the active key. The
+     * title ("proc", 8 columns with its corner) is never overwritten. */
+    {
+        size_t full_w = 0, short_w = 0;
+        for (int i = 0; i < PK_COUNT; i++) {
+            if (!pv_has_key(app->info, i)) continue;
+            full_w += 2 + 2 + strlen(pkey_names[i]) + (pv->key == i ? 1 : 0);
+            short_w += 2 + 1 + (pv->key == i ? 1 : 0);
+        }
+        const size_t title_w = 9;
+        int mode = full_w + title_w <= r.w ? 2 : short_w + title_w <= r.w ? 1 : 0;
+        size_t end = subz(r.w, 1);
+        for (int i = PK_COUNT; i > 0;) {
+            i--;
+            if (!pv_has_key(app->info, i)) continue;
+            bool active = pv->key == i;
+            if (mode == 0 && !active) continue;
+            char kb[2] = {(char)pv_sort_keys[i], 0};
+            char name_b[16];
+            const char *t2 = mode == 2 ? fmtb(name_b, sizeof name_b, " %s%s", pkey_names[i], active ? "▼" : "") : active ? "▼" : "";
+            seg_t segs[2] = {SEG(kb, hi_st()), SEG(t2, active ? title_st() : inactive())};
+            if (end < title_w + tag_width(segs, 2)) break;
+            size_t w = tag_r(s, r, end, 0, col, segs, 2, false);
+            if (w == 0) break;
+            /* a click on the tag sorts as its key does */
+            hits_add(&app->hits, r.x + end - w, r.y, w, 1, act_key(pv_sort_keys[i]));
+            end -= w;
+        }
+    }
+    if (in.r.w < 14 || in.r.h < 2) return;
+    char lb[96];
+    if (!pv->have_procs) {
+        const char *m = app_loading_msg(app, lb, sizeof lb);
+        if (!m) m = "loading…";
+        g_cut(in, subz(in.r.w, ulen(m)) / 2, in.r.h / 2, str_c(m), in.r.w, plain);
+        return;
+    }
+    size_t W = in.r.w, H = in.r.h;
+    pv->visible = H - 1;
+    if (pv->scroll > pv_max_scroll(pv)) pv->scroll = pv_max_scroll(pv);
+    const phdr_t *hdr = &pv->hdr;
+    /* command lines come only over the Unix socket (proc_args = "local") */
+    bool any_args = false, net_data = false;
+    for (size_t i = 0; i < pv->nrows; i++) {
+        if (pv->rows[i].args.n > 0) any_args = true;
+        if (pv->rows[i].has_rx || pv->rows[i].has_tx) net_data = true;
+    }
+    /* columns (right to left priority: what is dropped first when narrow) */
+    struct {
+        int c;
+        size_t w;
+        bool on;
+    } want[7] = {
+        {COL_PID, 8, true}, /* Linux pids reach 7 digits */
+        {COL_USER, 9, vt_privacy == 0 && W >= 66},
+        {COL_CPU, 6, true},
+        {COL_MEM, 7, true},
+        {COL_DISK, 8, hdr->keys[PK_DISK]},
+        {COL_NET, 8, hdr->keys[PK_NET] && (net_data || pv->key == PK_NET)},
+        {COL_ENERGY, 7, hdr->keys[PK_ENERGY]},
+    };
+    const size_t name_min = 14;
+    static const int drop_order[6] = {COL_USER, COL_NET, COL_DISK, COL_ENERGY, COL_PID, COL_MEM};
+    for (;;) {
+        size_t used = 0;
+        for (size_t i = 0; i < 7; i++)
+            if (want[i].on) used += want[i].w;
+        if (used + name_min <= W) break;
+        bool dropped = false;
+        for (size_t d = 0; d < 6 && !dropped; d++)
+            for (size_t i = 0; i < 7; i++)
+                if (want[i].c == drop_order[d] && want[i].on && !is_sort_col(drop_order[d], pv->key)) {
+                    want[i].on = false;
+                    dropped = true;
+                    break;
+                }
+        if (!dropped) break;
+    }
+    size_t fixed = 0;
+    for (size_t i = 0; i < 7; i++)
+        if (want[i].on) fixed += want[i].w;
+    size_t name_w = subz(W, fixed);
+    /* header row, laid out as the rows are: without the pid column the name
+       comes first */
+    {
+        size_t x = 0;
+        VTStyle hs = title_st();
+        const char *prog = vt_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program";
+        if (!want[0].on) {
+            g_text(in, 0, 0, prog, hs);
+            x = name_w;
+        }
+        for (size_t i = 0; i < 7; i++) {
+            if (!want[i].on) continue;
+            int c = want[i].c;
+            if (c == COL_PID) {
+                g_text_r(in, x + want[i].w - 1, 0, "Pid", hs);
+                x += want[i].w;
+                g_text(in, x, 0, prog, hs);
+                x += name_w;
+                continue;
+            }
+            const char *label = c == COL_USER     ? "User"
+                                : c == COL_CPU    ? "Cpu%"
+                                : c == COL_MEM    ? "Mem"
+                                : c == COL_DISK   ? "Disk/s"
+                                : c == COL_NET    ? "Net/s"
+                                : c == COL_ENERGY ? (hdr->energy_est ? "W est" : "Watts")
+                                                  : "";
+            if (c == COL_USER) g_text(in, x, 0, label, hs);
+            else g_text_r(in, x + want[i].w, 0, label, is_sort_col(c, pv->key) ? hi_st() : hs);
+            x += want[i].w;
+        }
+    }
+    /* rows */
+    for (size_t y = 1, ri = pv->scroll; y < H && ri < pv->nrows; y++, ri++) {
+        const prow_t *row = &pv->rows[ri];
+        size_t x = 0;
+        if (!want[0].on) {
+            proc_name(in, 0, y, name_w, row, ri);
+            x = name_w;
+        }
+        for (size_t i = 0; i < 7; i++) {
+            if (!want[i].on) continue;
+            char b[24];
+            size_t cw = want[i].w;
+            switch (want[i].c) {
+            case COL_PID:
+                g_text_r(in, x + cw - 1, y, fmtb(b, sizeof b, "%d", (int)row->pid), gtext());
+                x += cw;
+                proc_name(in, x, y, name_w, row, ri);
+                x += name_w;
+                continue;
+            case COL_USER: g_cut(in, x, y, row->user, cw - 1, inactive()); break;
+            case COL_CPU: {
+                const char *t = !row->has_cpu ? "-" : zd(row->cpu, row->cpu >= 100 ? 0 : 1);
+                g_text_r(in, x + cw, y, t, row->has_cpu ? pct_style(row->cpu < 100 ? row->cpu : 100) : inactive());
+                break;
+            }
+            case COL_MEM: g_text_r(in, x + cw, y, row->has_mem ? human(b, sizeof b, row->mem, "") : "-", plain); break;
+            case COL_DISK:
+                g_text_r(in, x + cw, y,
+                         !row->has_rd && !row->has_wr ? "-"
+                                                      : prate(b, sizeof b, (row->has_rd ? row->rd : 0) + (row->has_wr ? row->wr : 0)),
+                         plain);
+                break;
+            case COL_NET:
+                g_text_r(in, x + cw, y,
+                         !row->has_rx && !row->has_tx ? "-"
+                                                      : prate(b, sizeof b, (row->has_rx ? row->rx : 0) + (row->has_tx ? row->tx : 0)),
+                         plain);
+                break;
+            case COL_ENERGY:
+                g_text_r(in, x + cw, y, row->has_watts ? zd(row->watts, row->watts >= 10 ? 1 : 2) : "-", plain);
+                break;
+            default: break;
+            }
+            x += cw;
+        }
+    }
+    if (pv->nrows == 0) g_text(in, 0, 1, "no readable processes", inactive());
+    /* bottom border: position and what was not readable */
+    if (!bare && r.h >= 3) {
+        char pb[48];
+        size_t readable = subz(hdr->procs, hdr->unreadable);
+        size_t total = maxz(readable, pv->nrows);
+        size_t first = minz(pv->scroll + 1, pv->nrows), last = minz(pv->scroll + H - 1, pv->nrows);
+        bool scrollable = total > H - 1;
+        const char *pos = scrollable ? fmtb(pb, sizeof pb, "↑↓ %zu-%zu/%zu", first, last, total)
+                                     : fmtb(pb, sizeof pb, "%zu processes", total);
+        seg_t sp = SEG(pos, gtext());
+        size_t w1 = tag(s, r, 2, r.h - 1, col, &sp, 1, true);
+        if (hdr->unreadable > 0) {
+            char ub[48];
+            const char *t = fmtb(ub, sizeof ub, "%zu other users' not readable", hdr->unreadable);
+            seg_t su = SEG(t, inactive());
+            if (2 + w1 + ulen(t) + 6 <= r.w) tag_r(s, r, subz(r.w, 1), r.h - 1, col, &su, 1, true);
+        }
+    }
+}
+
+/* ------------------------------------------------------------ sensors box */
+
+static const char *unit_text(char *buf, size_t cap, const sentry_t *e) {
+    if (!e->has_value) {
+        if (e->text.n > 0) {
+            size_t n = e->text.n < cap - 1 ? e->text.n : cap - 1;
+            memcpy(buf, e->text.p, n);
+            buf[n] = 0;
+            return buf;
+        }
+        return "-";
+    }
+    double v = e->value;
+    str_t u = e->unit;
+    if (str_eqc(u, "C")) return fmtb(buf, cap, "%s°C", zd(v, 0));
+    if (str_eqc(u, "rpm")) return fmtb(buf, cap, "%srpm", zd(v, 0));
+    if (str_eqc(u, "V")) return fmtb(buf, cap, "%sV", zd(v, 2));
+    if (str_eqc(u, "A")) return fmtb(buf, cap, "%sA", zd(v, 2));
+    if (str_eqc(u, "W")) return fmtb(buf, cap, "%sW", zd(v, fabs(v) < 10 ? 2 : 1));
+    if (str_eqc(u, "%")) return fmtb(buf, cap, "%s%%", zd(v, 0));
+    if (str_eqc(u, "min")) {
+        uint64_t m = v > 0 ? (v >= 1.8e19 ? UINT64_MAX : (uint64_t)v) : 0;
+        return fmtb(buf, cap, "%lluh%02llum", (unsigned long long)(m / 60), (unsigned long long)(m % 60));
+    }
+    if (str_eqc(u, "mAh")) return fmtb(buf, cap, "%smAh", zd(v, 0));
+    if (str_eqc(u, "Wh")) return fmtb(buf, cap, "%sWh", zd(v, 1));
+    return zd(v, 0);
+}
+
+static VTStyle value_style(const sentry_t *e) {
+    if (!e->has_value) return inactive();
+    if (str_eqc(e->unit, "C")) return temp_style(e->value);
+    if (e->has_max && e->max > 0) return pct_style(100 * e->value / e->max);
+    return plain;
+}
+
+typedef struct {
+    str_t name;
+    size_t first, n, shown;
+    bool has_max, temps;
+    double max;
+} gspan_t;
+
+static const pview_t *sort_pv;
+static int group_cmp(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    const sentry_t *ea = &sort_pv->ents[x], *eb = &sort_pv->ents[y];
+    size_t ga = sensor_group_rank(ea->group.p, ea->group.n), gb = sensor_group_rank(eb->group.p, eb->group.n);
+    if (ga != gb) return ga < gb ? -1 : 1;
+    if (ga == SENSOR_GROUPS) {
+        size_t n = ea->group.n < eb->group.n ? ea->group.n : eb->group.n;
+        int c = memcmp(ea->group.p, eb->group.p, n);
+        if (c != 0) return c < 0 ? -1 : 1;
+        if (ea->group.n != eb->group.n) return ea->group.n < eb->group.n ? -1 : 1;
+    }
+    return x < y ? -1 : x > y;
+}
+
+/* Zig's std.mem.sort (stable) by value, largest first; unknown last. */
+static void sort_by_value(const pview_t *pv, uint32_t *pick, size_t n) {
+    for (size_t i = 1; i < n; i++) {
+        uint32_t v = pick[i];
+        double kv = pv->ents[v].has_value ? pv->ents[v].value : -1e9;
+        size_t j = i;
+        while (j > 0) {
+            uint32_t u = pick[j - 1];
+            double ku = pv->ents[u].has_value ? pv->ents[u].value : -1e9;
+            if (!(kv > ku)) break;
+            pick[j] = u;
+            j--;
+        }
+        pick[j] = v;
+    }
+}
+
+/* The sensors box: groups flowing down columns. When not every reading
+ * fits, each group shows its hottest (largest) readings and how many more. */
+static void sensors_box(VTTuiApp *app, VTRect r) {
+    VTScreen *s = app->scr;
+    pview_t *pv = app->pv;
+    pv->want_sensors = true;
+    VTInk col = T->cpu_box;
+    reg_t in = box(s, r, col, "", "sensors");
+    if (in.r.w < 12 || in.r.h < 1) return;
+    char lb[96];
+    if (!pv->have_sensors) {
+        const char *m = app_loading_msg(app, lb, sizeof lb);
+        if (!m) m = "loading…";
+        g_cut(in, subz(in.r.w, ulen(m)) / 2, in.r.h / 2, str_c(m), in.r.w, plain);
+        return;
+    }
+    if (pv->nents == 0) {
+        g_text(in, 0, 0, "no sensors readable on this host", inactive());
+        return;
+    }
+    size_t n = pv->nents;
+    uint32_t *idx = xmalloc(n * sizeof *idx);
+    uint32_t *pick = xmalloc(n * sizeof *pick);
+    for (size_t i = 0; i < n; i++) idx[i] = (uint32_t)i;
+    sort_pv = pv;
+    qsort(idx, n, sizeof *idx, group_cmp);
+    gspan_t spans[32];
+    size_t ns = 0;
+    for (size_t i = 0; i < n; i++) {
+        const sentry_t *e = &pv->ents[idx[i]];
+        if (ns == 0 || !str_eq(spans[ns - 1].name, e->group)) {
+            if (ns == 32) break;
+            memset(&spans[ns], 0, sizeof spans[ns]);
+            spans[ns].name = e->group;
+            spans[ns].first = i;
+            ns++;
+        }
+        gspan_t *sp = &spans[ns - 1];
+        sp->n++;
+        if (e->has_value && str_eqc(e->unit, "C")) {
+            sp->temps = true;
+            sp->max = sp->has_max ? fmax(sp->max, e->value) : e->value;
+            sp->has_max = true;
+        }
+    }
+    const size_t cw_min = 24;
+    size_t ncols = maxz(1, minz(in.r.w / cw_min, 6));
+    size_t cw = in.r.w / ncols;
+    size_t budget = ncols * in.r.h;
+    if (budget < 2 * ns) {
+        /* one summary line per group (its hottest or largest reading) */
+        for (size_t gi = 0; gi < ns; gi++) {
+            gspan_t *sp = &spans[gi];
+            size_t cx = gi / in.r.h;
+            if (cx >= ncols) break;
+            reg_t g = g_sub(in, cx * cw, 0, cw - 1, in.r.h);
+            size_t y = gi % in.r.h;
+            long best = -1;
+            for (size_t k = sp->first; k < sp->first + sp->n; k++) {
+                const sentry_t *e = &pv->ents[idx[k]];
+                if (!e->has_value) continue;
+                if (sp->temps && !str_eqc(e->unit, "C")) continue;
+                if (best < 0 || e->value > pv->ents[best].value) best = idx[k];
+            }
+            g_textn(g, 0, y, sp->name.p, sp->name.n, title_st());
+            char cb[16];
+            const char *cnt = fmtb(cb, sizeof cb, " %zu", sp->n);
+            size_t nl = ulenn(sp->name.p, sp->name.n);
+            if (nl + ulen(cnt) + 10 <= g.r.w) g_text(g, nl, y, cnt, inactive());
+            if (best >= 0) {
+                char vb[24];
+                g_text_r(g, g.r.w, y, unit_text(vb, sizeof vb, &pv->ents[best]), value_style(&pv->ents[best]));
+            }
+        }
+        free(idx);
+        free(pick);
+        return;
+    }
+    /* one header line per group, then entries round-robin across groups */
+    size_t left = subz(budget, ns);
+    bool progress = true;
+    while (left > 0 && progress) {
+        progress = false;
+        for (size_t i = 0; i < ns; i++) {
+            if (left == 0) break;
+            if (spans[i].shown < spans[i].n) {
+                spans[i].shown++;
+                left--;
+                progress = true;
+            }
+        }
+    }
+    size_t cx = 0, cy = 0;
+    for (size_t si = 0; si < ns; si++) {
+        gspan_t *sp = &spans[si];
+        if (cx >= ncols) break;
+        /* a group whose header alone would end a column moves to the next one */
+        if (cy + 1 >= in.r.h && sp->shown > 0 && cy > 0) {
+            cx++;
+            cy = 0;
+            if (cx >= ncols) break;
+        }
+        reg_t g = g_sub(in, cx * cw, 0, cw - 1, in.r.h);
+        g_textn(g, 0, cy, sp->name.p, sp->name.n, title_st());
+        if (sp->shown < sp->n) {
+            char hb[32];
+            const char *more = sp->temps && sp->has_max ? fmtb(hb, sizeof hb, "+%zu max %s°C", sp->n - sp->shown, zd(sp->max, 0))
+                                                        : fmtb(hb, sizeof hb, "+%zu", sp->n - sp->shown);
+            if (ulenn(sp->name.p, sp->name.n) + 1 + ulen(more) <= g.r.w) g_text_r(g, g.r.w, cy, more, inactive());
+        }
+        cy++;
+        memcpy(pick, idx + sp->first, sp->n * sizeof *pick);
+        if (sp->shown < sp->n) sort_by_value(pv, pick, sp->n);
+        size_t shown = 0;
+        for (size_t k = 0; k < sp->n; k++) {
+            if (shown == sp->shown) break;
+            if (cy >= in.r.h) {
+                cx++;
+                cy = 0;
+                if (cx >= ncols) break;
+            }
+            reg_t gg = g_sub(in, cx * cw, 0, cw - 1, in.r.h);
+            const sentry_t *ent = &pv->ents[pick[k]];
+            char vb[24], nb[33];
+            const char *val = unit_text(vb, sizeof vb, ent);
+            str_t label = ent->label;
+            if (vt_privacy >= 2) {
+                fmtcut(nb, 32, "%.*s %zu", (int)sp->name.n, sp->name.p, k + 1);
+                label = str_c(nb);
+            }
+            size_t room = subz(gg.r.w, ulen(val) + 1);
+            g_cut(gg, 0, cy, label, room, plain);
+            g_text_r(gg, gg.r.w, cy, val, value_style(ent));
+            cy++;
+            shown++;
+        }
+    }
+    free(idx);
+    free(pick);
+}
+
 /* ------------------------------------------------------------ frame */
 
 /* Under 6 rows: no boxes, one line each for CPU, RAM and GPUs. */
@@ -1750,8 +2321,55 @@ static void draw_loading(VTTuiApp *app, const char *msg) {
     paint_theme(s);
 }
 
+/* Which boxes the btop layout has for this host. */
+static VTBPlanOpts app_box_opts(VTTuiApp *app, bool has_power) {
+    VTBPlanOpts o = {false, has_power, pv_supports_procs(app->info), pv_supports_sensors(app->info), app->panels_flip};
+    return o;
+}
+
+static void draw_boxes(VTTuiApp *app, VTBPlan p, const VTPower *pw) {
+    cpu_box(app, p.cpu, p.kind == K_NARROW || (p.kind == K_STRIP && p.cpu.w < 90));
+    if (p.mem.h > 0) mem_box(app, p.mem);
+    if (p.disks.h > 0) disk_box(app, p.disks);
+    if (p.net.h > 0) net_box(app, p.net);
+    if (p.power.h > 0) power_box(app, p.power, pw);
+    if (p.procs.h > 0) proc_box(app, p.procs);
+    if (p.sensors.h > 0) sensors_box(app, p.sensors);
+}
+
+/* Draw the tall page off screen, then show its rows from app->vscroll. */
+static void draw_paged(VTTuiApp *app, VTBPlan tp, size_t avail, const VTPower *pw) {
+    size_t w = app->scr->w, total = tp.footer_y;
+    [app->vscr resizeGridWidth:w height:total];
+    app->vmax = total - avail;
+    app->vpage = avail;
+    if (app->vscroll > app->vmax) app->vscroll = app->vmax;
+    [app->vscr clear];
+    app->vscr->clipped = 0;
+    VTScreen *tmp = app->scr;
+    app->scr = app->vscr;
+    app->vscr = tmp;
+    app->hits.dy = app->vscroll;
+    app->hits.clip_h = avail;
+    draw_boxes(app, tp, pw);
+    paint_theme(app->scr);
+    tmp = app->scr;
+    app->scr = app->vscr;
+    app->vscr = tmp;
+    app->hits.dy = 0;
+    app->hits.clip_h = SIZE_MAX;
+    VTScreen *s = app->scr;
+    s->clipped += app->vscr->clipped;
+    memcpy(s->back, app->vscr->back + app->vscroll * w, avail * w * sizeof(VTCell));
+    app_footer(app, avail, w);
+    paint_theme(s);
+}
+
 void btop_draw(VTTuiApp *app) {
     VTScreen *s = app->scr;
+    /* a page taller than the window only where draw_paged says so */
+    app->vmax = 0;
+    app->vpage = 0;
     char lb[96];
     const char *lm = app_loading_msg(app, lb, sizeof lb);
     if (lm) {
@@ -1766,17 +2384,31 @@ void btop_draw(VTTuiApp *app) {
         size_t nl = strlen(name);
         if (starts_with(name, "p.") || (nl > 3 && name[1] >= '0' && name[1] <= '9' && ends_with(name, ".pw"))) has_power = true;
     }
-    VTBPlan p = btop_plan(s->w, s->h, false, has_power);
+    VTBPlanOpts o = app_box_opts(app, has_power);
+    VTBPlan p = btop_plan_with(s->w, s->h, o);
+    app->pv->want_procs = false;
+    app->pv->want_sensors = false;
     bare = s->w < BARE_BELOW && p.kind == K_NARROW;
     if (p.kind == K_TICKER) {
         draw_ticker(app);
         return;
     }
-    cpu_box(app, p.cpu, p.kind == K_NARROW || (p.kind == K_STRIP && p.cpu.w < 90));
-    if (p.mem.h > 0) mem_box(app, p.mem);
-    if (p.disks.h > 0) disk_box(app, p.disks);
-    if (p.net.h > 0) net_box(app, p.net);
-    if (p.power.h > 0) power_box(app, p.power, &pw);
+    if (p.kind == K_NARROW) {
+        VTBPlan tp;
+        if (btop_tall_plan(s->w, p.footer_y, o, &tp)) {
+            draw_paged(app, tp, p.footer_y, &pw);
+            return;
+        }
+    }
+    app->vscroll = 0;
+    draw_boxes(app, p, &pw);
     app_footer(app, p.footer_y, s->w);
     paint_theme(s);
 }
+
+bool app_panels_avail(VTTuiApp *app) {
+    if (!pv_supports_procs(app->info) && !pv_supports_sensors(app->info)) return false;
+    return btop_kind_of(app->scr->w, app->scr->h) != K_TICKER;
+}
+
+void btop_proc_box(VTTuiApp *app, VTRect r) { proc_box(app, r); }

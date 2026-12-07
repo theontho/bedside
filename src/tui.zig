@@ -13,6 +13,8 @@ const collect = @import("collect.zig");
 const jobsview = @import("jobsview.zig");
 const btop = @import("btop.zig");
 const fleet = @import("fleet.zig");
+const pbox = @import("panels.zig");
+const procs_mod = @import("procs.zig");
 const c = sys.c;
 const Allocator = std.mem.Allocator;
 const Screen = term.Screen;
@@ -56,6 +58,10 @@ pub fn ulen(s: []const u8) usize {
 
 /// The first `n` codepoints of `s` (labels cut to a column width without
 /// splitting a UTF-8 sequence; invalid UTF-8 counts bytes).
+/// Bytes kept of a status line message: a longer one keeps its first
+/// status_max - 3 bytes (cut on a character boundary) and "…" (setStatus).
+pub const status_max = 512;
+
 pub fn ucut(s: []const u8, n: usize) []const u8 {
     var k: usize = 0;
     var i: usize = 0;
@@ -277,6 +283,7 @@ const Local = struct {
     reg: series.Registry,
     col: collect.Collector,
     sample: series.Sample,
+    procs: procs_mod.Scanner,
 };
 
 pub const Style_ = enum { classic, btop };
@@ -407,6 +414,158 @@ test "layout stays put when panel heights fluctuate" {
     try std.testing.expectEqual(@as(usize, 100), l.key.w);
 }
 
+// ---------------------------------------------------------------- clicks
+
+/// Scrolling that keys, the wheel, swipes and the "more" counts share.
+pub const Nav = enum { up, down, page_up, page_down, home, end };
+
+/// What a click does. Every target is something on screen with a key
+/// equivalent: a key, a host (its number key or tab), or scrolling.
+pub const Act = union(enum) {
+    key: u8,
+    host: usize,
+    nav: Nav,
+    /// the process list: the wheel scrolls it; a click does nothing
+    procs,
+
+    fn eql(a: Act, b: Act) bool {
+        return std.meta.eql(a, b);
+    }
+};
+
+pub const Hit = struct { x: usize, y: usize, w: usize, h: usize, act: Act };
+
+/// The clickable areas of the last frame, in screen cells. A page taller
+/// than the window is drawn with `dy` rows scrolled away and `clip_h` rows
+/// shown: areas are moved and cut to what is on screen.
+pub const Hits = struct {
+    items: [max]Hit = undefined,
+    n: usize = 0,
+    dy: usize = 0,
+    clip_h: usize = std.math.maxInt(usize),
+
+    const max = 320;
+
+    pub fn clear(h: *Hits) void {
+        h.* = .{};
+    }
+
+    /// Returns whether any of it is on screen.
+    pub fn add(h: *Hits, x: usize, y: usize, w: usize, hh: usize, act: Act) bool {
+        if (w == 0 or hh == 0 or h.n == max) return false;
+        const top = @max(y, h.dy);
+        const bot = @min(y + hh, h.dy +| h.clip_h);
+        if (bot <= top) return false;
+        h.items[h.n] = .{ .x = x, .y = top - h.dy, .w = w, .h = bot - top, .act = act };
+        h.n += 1;
+        return true;
+    }
+
+    /// The topmost area at (x, y): later areas (tags in a border) are on
+    /// top of earlier ones (the box).
+    pub fn at(h: *const Hits, x: usize, y: usize) ?Act {
+        var i = h.n;
+        while (i > 0) {
+            i -= 1;
+            const t = h.items[i];
+            if (x >= t.x and x < t.x + t.w and y >= t.y and y < t.y + t.h) return t.act;
+        }
+        return null;
+    }
+
+    pub fn has(h: *const Hits, act: Act) bool {
+        for (h.items[0..h.n]) |t| if (t.act.eql(act)) return true;
+        return false;
+    }
+};
+
+/// A footer hint ("b classic"); with an action it is clickable. `join`:
+/// no " · " before it ("+/- zoom" is "+", "/", "-", " zoom").
+pub const Hint = struct { t: []const u8, act: ?Act = null, join: bool = false, st: Style = Style.dim_ };
+
+/// Hints joined by " · " on row y. Hints from `pin` on (scroll counts) are
+/// kept in view: when the line is too long they are right-aligned and the
+/// others are cut before them.
+pub fn hintLine(s: *Screen, y: usize, w: usize, segs: []const Hint, pin: usize, hits: ?*Hits) void {
+    if (y >= s.h or w == 0) return;
+    const sep = " · ";
+    var total: usize = 0;
+    var pinned: usize = 0;
+    var any = false;
+    for (segs, 0..) |sg, i| {
+        if (sg.t.len == 0) continue;
+        const n = ulen(sg.t) + (if (any and !sg.join) @as(usize, 3) else 0);
+        total += n;
+        if (i >= pin) pinned += ulen(sg.t) + 3;
+        any = true;
+    }
+    const split = total > w and pinned > 0 and pinned < w;
+    var x: usize = 0;
+    var first = true;
+    // out of room: nothing more before the pinned part (no hint after a
+    // gap, no "→" without its "←")
+    var full = false;
+    for (segs, 0..) |sg, i| {
+        if (sg.t.len == 0) continue;
+        if (split and i >= pin and x < w - pinned + 3) {
+            // the pinned part starts at its right-aligned place
+            x = w - pinned + 3;
+            first = true;
+            full = false;
+        }
+        if (full) continue;
+        const lim = if (split and i < pin) w - pinned else w;
+        if (!first and !sg.join) {
+            // no separator without some of the hint after it
+            if (x + 3 >= lim) {
+                full = true;
+                continue;
+            }
+            x += s.text(x, y, sep, Style.dim_, lim - x);
+        }
+        first = false;
+        if (x >= lim) {
+            full = true;
+            continue;
+        }
+        const n = s.text(x, y, sg.t, sg.st, lim - x);
+        if (sg.act) |a| if (hits) |h| if (n == ulen(sg.t)) {
+            _ = h.add(x, y, n, 1, a);
+        };
+        x += n;
+        if (n < ulen(sg.t)) full = true;
+    }
+}
+
+test "hint line: clickable hints, pinned scroll counts" {
+    const t = std.testing;
+    var s = Screen{ .gpa = t.allocator };
+    defer s.deinit();
+    try s.resize(30, 1);
+    s.clear();
+    var hits = Hits{};
+    const segs = [_]Hint{ .{ .t = "q quits" }, .{ .t = "b classic", .act = .{ .key = 'b' } }, .{ .t = "p privacy", .act = .{ .key = 'p' } }, .{ .t = "▼ 5 more", .act = .{ .nav = .page_down } } };
+    hintLine(&s, 0, 30, &segs, 3, &hits);
+    var lb: [128]u8 = undefined;
+    var n: usize = 0;
+    for (s.back[0..30]) |cl| n += std.unicode.utf8Encode(cl.ch, lb[n..]) catch 0;
+    // too long: "p privacy" is cut, "▼ 5 more" stays at the right edge
+    try t.expect(std.mem.endsWith(u8, lb[0..n], "▼ 5 more"));
+    try t.expect(std.mem.startsWith(u8, lb[0..n], "q quits · b classic   ▼"));
+    // the cut hint is not clickable; whole ones are, where they are drawn
+    try t.expect(!hits.has(.{ .key = 'p' }));
+    try t.expectEqual(@as(?Act, .{ .key = 'b' }), hits.at(10, 0));
+    try t.expectEqual(@as(?Act, .{ .nav = .page_down }), hits.at(29, 0));
+    try t.expectEqual(@as(?Act, null), hits.at(0, 0)); // q quits: not a click target
+    // areas moved and cut to the window of a scrolled page
+    var h2 = Hits{ .dy = 10, .clip_h = 5 };
+    try t.expect(h2.add(0, 8, 10, 4, .procs)); // rows 8-11: 10 and 11 on screen as 0 and 1
+    try t.expect(!h2.add(0, 20, 10, 4, .{ .key = 'c' })); // below the window
+    try t.expectEqual(@as(usize, 1), h2.n);
+    try t.expectEqual(@as(?Act, .procs), h2.at(3, 1));
+    try t.expectEqual(@as(?Act, null), h2.at(3, 2));
+}
+
 pub const App = struct {
     gpa: Allocator,
     cfg: *config.Config,
@@ -446,7 +605,7 @@ pub const App = struct {
     z_last_ns: u64 = 0,
     z_width: usize = 0,
     last_t: i64 = 0,
-    status_msg: [128]u8 = undefined,
+    status_msg: [status_max]u8 = undefined,
     status_len: usize = 0,
     show_jobs: bool = false,
     /// btop memory box: one graph per kind instead of the stacked one
@@ -472,6 +631,12 @@ pub const App = struct {
     /// or local sample). Until then panels say loading, never n/a or 0.
     have_data: bool = false,
     /// Shown values come from the host cache, saved at this time (0: fresh).
+    /// (key_pend: an escape sequence cut at the end of a read)
+    key_pend: [key_pend_max]u8 = undefined,
+    key_pend_len: usize = 0,
+    /// The status line says "reconnected; waiting for data" until a live
+    /// frame arrives.
+    await_live: bool = false,
     cached_at: i64 = 0,
     /// A connection attempt is in progress (painted as "connecting to …").
     connecting: bool = false,
@@ -492,6 +657,28 @@ pub const App = struct {
     /// Fleet view (f): every host at once over its own connections.
     fleet: ?*fleet.Fleet = null,
     show_fleet: bool = false,
+    /// process and sensors boxes (btop view): answers and key state
+    pv: pbox.State = .{},
+    /// `o`: the process/sensors boxes off where they are on by default
+    /// (wide, narrow, strip) and on where they are off (medium)
+    panels_flip: bool = false,
+    /// clickable areas of the last frame
+    hits: Hits = .{},
+    /// host view page taller than the window (narrow btop layouts that
+    /// would drop or squeeze boxes): first row shown, the largest first
+    /// row (0: the page fits), rows shown
+    vscroll: usize = 0,
+    vmax: usize = 0,
+    vpage: usize = 0,
+    /// the tall page is drawn here, then its visible rows are copied
+    vscr: Screen,
+    /// the process box has rows on screen this frame
+    procs_on_screen: bool = false,
+    /// a left-button press: a click on release if it did not move, a
+    /// drag (touch scrolling) if it did
+    press: ?struct { x: usize, y: usize, last_y: usize, moved: bool, acc: isize, target: ?Act } = null,
+    /// when a lone ESC at the end of a read was held back
+    key_pend_ns: u64 = 0,
 
     const max_cached = 10;
     const HostCache = struct {
@@ -579,8 +766,8 @@ pub const App = struct {
     }
 
     fn setStatus(app: *App, comptime f: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&app.status_msg, f, args) catch "";
-        app.status_len = s.len;
+        // cut, not dropped: "cannot connect to …" must show for a long address
+        app.status_len = sys.fmtCut(&app.status_msg, f, args).len;
     }
 
     // ------------------------------------------------------------ connection
@@ -592,6 +779,7 @@ pub const App = struct {
     pub fn switchState(app: *App) ?i64 {
         app.saveHost();
         app.jobs.reset();
+        app.pv.reset();
         const since = app.restoreHost(app.host_i);
         app.cached_at = since orelse 0;
         if (since == null) {
@@ -619,6 +807,9 @@ pub const App = struct {
     fn connectHost(app: *App) void {
         if (app.conn) |*cn| cn.deinit();
         app.conn = null;
+        // a retry after a lost or failed connection (the status line says
+        // so): keep saying it until data arrives, not a plain "loading…"
+        const retry = app.status_len > 0 and app.loaded != null and app.loaded.? == app.host_i;
         const since = app.switchState();
         app.connecting = true;
         app.paintNow();
@@ -651,6 +842,8 @@ pub const App = struct {
         proto.end(&b, at);
         app.conn.?.send(b.items()) catch {};
         app.status_len = 0;
+        app.await_live = retry;
+        if (retry) app.setStatus("reconnected; waiting for data from {s}…", .{app.hostName()});
         app.pend_live.clearRetainingCapacity();
         app.connecting = false;
         app.paintNow();
@@ -681,6 +874,7 @@ pub const App = struct {
         l.reg = series.Registry.init(app.gpa);
         l.col = try collect.Collector.init(app.gpa, &l.reg);
         l.sample = series.Sample.init(app.gpa);
+        l.procs = procs_mod.Scanner.init(app.gpa);
         app.local = l;
         app.interval_s = app.cfg.interval;
         var ib = codec.Buf.init(app.gpa);
@@ -691,6 +885,8 @@ pub const App = struct {
         l.sample.reset(l.reg.count(), sys.now());
         try l.col.sample(&l.sample);
         try l.col.info(&ib);
+        var kb: [64]u8 = undefined;
+        try ib.bytes(try std.fmt.bufPrint(&tmp, "procs={s}\n", .{l.procs.keysText(&kb)}));
         if (app.cfg.price_per_kwh) |p| try ib.bytes(try std.fmt.bufPrint(&tmp, "price_per_kwh={d}\ncurrency={s}\n", .{ p, app.cfg.currency }));
         try ib.bytes(try std.fmt.bufPrint(&tmp, "baseline_watts={d}\npsu_efficiency={d}\n", .{ app.cfg.baseline_watts, app.cfg.psu_efficiency }));
         app.info.set(ib.items());
@@ -701,6 +897,7 @@ pub const App = struct {
         l.col.deinit();
         l.reg.deinit();
         l.sample.deinit();
+        l.procs.deinit();
         app.gpa.destroy(l);
         app.local = null;
     }
@@ -720,6 +917,20 @@ pub const App = struct {
         app.have_data = true;
         app.last_t = l.sample.t;
         app.pushHist();
+        app.localPanels();
+    }
+
+    /// Standalone mode: the process and sensors boxes from in-process readers.
+    fn localPanels(app: *App) void {
+        const l = app.local orelse return;
+        if (!app.pv.want_procs and !app.pv.want_sensors) return;
+        const cpu_w = app.dir.get("p.pkg") orelse app.dir.get("p.apu.cpu");
+        app.pv.localRefresh(app.gpa, &l.procs, &l.col, &l.sample, cpu_w);
+    }
+
+    /// Which boxes the btop layout has for this host.
+    pub fn boxOpts(app: *App, has_power: bool) btop.Opts {
+        return .{ .has_power = has_power, .procs = pbox.supportsProcs(&app.info), .sensors = pbox.supportsSensors(&app.info), .flip = app.panels_flip };
     }
 
     /// Fill the live rings from the daemon's recent raw history.
@@ -824,6 +1035,8 @@ pub const App = struct {
                 'I' => app.info.set(fr.payload),
                 'J' => app.jobs.onJobs(fr.payload),
                 'R' => app.onResult(fr.payload),
+                'P' => app.pv.onProcs(app.gpa, fr.payload),
+                'N' => app.pv.onSensors(app.gpa, fr.payload),
                 else => {},
             }
         }
@@ -864,6 +1077,10 @@ pub const App = struct {
         app.last_t = t;
         app.have_data = true;
         app.cached_at = 0;
+        if (app.await_live) {
+            app.await_live = false;
+            app.status_len = 0;
+        }
         app.pushHist();
     }
 
@@ -1141,16 +1358,17 @@ pub const App = struct {
     pub fn run(app: *App) !void {
         app.t.enter();
         app.tty = true;
-        defer app.t.leave();
+        active_term = &app.t;
+        defer {
+            active_term = null;
+            app.t.leave();
+        }
         if (c.pipe(&app.wake) == 0) {
             wake_fd = app.wake[1];
-            var act = std.mem.zeroes(c.Sigaction);
-            act.handler = .{ .handler = onWinch };
-            _ = c.sigaction(c.SIG.WINCH, &act, null);
-            _ = c.sigaction(c.SIG.TERM, &act, null);
             const fl = c.fcntl(app.wake[1], c.F.GETFL);
             _ = c.fcntl(app.wake[1], c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
         }
+        installSignals();
         app.connectHost();
         var next_local_ns: u64 = sys.monoNs() + 300 * std.time.ns_per_ms;
         var dirty = true;
@@ -1171,6 +1389,12 @@ pub const App = struct {
             }
             if ((app.cached_at != 0 or app.jobs.cached_at != 0 or app.show_fleet) and sys.now() != last_age_s) {
                 last_age_s = sys.now(); // the "cached Ns ago" label ticks
+                dirty = true;
+            }
+            if (redraw_all) {
+                // back from ^Z: the terminal was in another state meanwhile
+                redraw_all = false;
+                app.scr.full = true;
                 dirty = true;
             }
             if (dirty) {
@@ -1206,8 +1430,9 @@ pub const App = struct {
             // instead of spinning on a poll that returns at once
             if (pfds[0].revents & (c.POLL.HUP | c.POLL.ERR | c.POLL.NVAL) != 0 and pfds[0].revents & c.POLL.IN == 0) break;
             if (pfds[0].revents & c.POLL.IN != 0) {
-                var kb: [64]u8 = undefined;
+                var kb: [read_max]u8 = undefined;
                 const n = c.read(0, &kb, kb.len);
+                if (n < 0 and sys.errnoValue() == .INTR) continue; // ^Z and back, a resize
                 if (n <= 0) break;
                 if (app.onKeys(kb[0..@intCast(n)])) dirty = true;
             }
@@ -1219,6 +1444,10 @@ pub const App = struct {
             if (app.fleet) |f| {
                 if (f.handle(pfds[3..np]) and app.show_fleet) dirty = true;
                 if (f.tick() and app.show_fleet) dirty = true;
+            }
+            if (app.conn != null and app.conn.?.broken) {
+                app.connLost("closed");
+                dirty = true;
             }
             if (app.conn != null and pfds[2].revents & (c.POLL.IN | c.POLL.HUP) != 0) {
                 var cn = &app.conn.?;
@@ -1254,6 +1483,7 @@ pub const App = struct {
                 dirty = true;
             }
             if (app.show_jobs and app.conn != null) app.jobs.maybeRequest(&app.conn.?);
+            if (!app.show_jobs and !app.show_fleet and app.conn != null) app.pv.maybeRequest(&app.conn.?, &app.info, app.interval_s);
         }
     }
 
@@ -1264,15 +1494,62 @@ pub const App = struct {
     }
 
     /// Returns true when the screen needs a redraw.
-    fn onKeys(app: *App, keys: []const u8) bool {
+    fn onKeys(app: *App, keys_in: []const u8) bool {
+        // a sequence cut by the previous read comes first
+        var jb: [key_pend_max + read_max]u8 = undefined;
+        var keys = keys_in;
+        // a lone ESC held from a read long ago was typed: drop it, so the
+        // next key is not read as alt+key
+        if (app.key_pend_len == 1 and sys.monoNs() -| app.key_pend_ns > esc_join_ns) app.key_pend_len = 0;
+        if (app.key_pend_len > 0) {
+            const n = @min(keys_in.len, jb.len - app.key_pend_len);
+            @memcpy(jb[0..app.key_pend_len], app.key_pend[0..app.key_pend_len]);
+            @memcpy(jb[app.key_pend_len..][0..n], keys_in[0..n]);
+            keys = jb[0 .. app.key_pend_len + n];
+            app.key_pend_len = 0;
+        }
         var i: usize = 0;
         var changed = false;
-        while (i < keys.len) : (i += 1) {
-            const k = keys[i];
-            if (k == 0x1b and i + 2 < keys.len and keys[i + 1] == '[') {
-                const a = keys[i + 2];
-                i += 2;
-                if (a == 'D') app.scroll(1) else if (a == 'C') app.scroll(-1) else if (a == 'Z') app.prevHost() else continue;
+        while (i < keys.len) {
+            // a read that ends in ESC may have cut a sequence (a burst of
+            // wheel reports): keep the ESC for the next read, which joins
+            // it if it comes at once (a typed ESC does nothing either way)
+            if (keys[i] == 0x1b and i + 1 == keys.len) {
+                app.key_pend[0] = 0x1b;
+                app.key_pend_len = 1;
+                app.key_pend_ns = sys.monoNs();
+                break;
+            }
+            const pk = parseKey(keys[i..]);
+            const k = switch (pk.key) {
+                .byte => |b| b,
+                .mouse => |m| {
+                    i += pk.len;
+                    if (app.onMouse(m)) changed = true;
+                    continue;
+                },
+                .incomplete => {
+                    // wait for the rest (terminals write a sequence at once,
+                    // so this is a read boundary, not a typed ESC)
+                    if (pk.len <= key_pend_max) {
+                        @memcpy(app.key_pend[0..pk.len], keys[i..][0..pk.len]);
+                        app.key_pend_len = pk.len;
+                    }
+                    break;
+                },
+                .ignored => {
+                    i += pk.len;
+                    continue;
+                },
+                .csi, .ss3 => {
+                    i += pk.len;
+                    if (app.onSequence(pk.key)) changed = true;
+                    continue;
+                },
+            };
+            i += pk.len;
+            // process box sort keys (only those the host offers, only while shown)
+            if (app.pv.want_procs and !app.show_jobs and !app.show_fleet and app.pv.onKey(k, &app.info)) {
                 changed = true;
                 continue;
             }
@@ -1303,6 +1580,11 @@ pub const App = struct {
                     if (app.mode != .live) app.z_dirty = true;
                 },
                 's', 'S' => app.net_sync = !app.net_sync,
+                'o', 'O' => {
+                    if (app.style != .btop or !app.panelsAvail()) continue;
+                    app.panels_flip = !app.panels_flip;
+                    app.pv.scroll = 0;
+                },
                 'f', 'F' => app.toggleFleet(),
                 'p', 'P' => {
                     privacy = (privacy + 1) % 3;
@@ -1324,6 +1606,169 @@ pub const App = struct {
         return changed;
     }
 
+    /// Arrows, shift-tab, page keys and Home/End; every other complete
+    /// sequence (F1, F2, modified arrows, ...) is ignored rather than read
+    /// as its bytes.
+    fn onSequence(app: *App, key: Key) bool {
+        const a: u8, const params: []const u8 = switch (key) {
+            .csi => |q| .{ q.final, q.params },
+            .ss3 => |f| .{ f, "" }, // application cursor keys: ESC O C
+            else => return false,
+        };
+        const eql = std.mem.eql;
+        if (params.len == 0) {
+            switch (a) {
+                'D' => app.scroll(1),
+                'C' => app.scroll(-1),
+                'Z' => if (key == .csi) app.prevHost() else return false,
+                'A' => return app.nav(.up, false),
+                'B' => return app.nav(.down, false),
+                'H' => return app.nav(.home, true),
+                'F' => return app.nav(.end, true),
+                else => return false,
+            }
+            return true;
+        }
+        if (key != .csi) return false;
+        // shift+arrows and shift+PgUp/PgDn: the page, never the process list
+        if (eql(u8, params, "1;2") and (a == 'A' or a == 'B')) return app.nav(if (a == 'A') .up else .down, true);
+        if (a != '~') return false;
+        if (eql(u8, params, "5")) return app.nav(.page_up, false);
+        if (eql(u8, params, "6")) return app.nav(.page_down, false);
+        if (eql(u8, params, "5;2")) return app.nav(.page_up, true);
+        if (eql(u8, params, "6;2")) return app.nav(.page_down, true);
+        if (eql(u8, params, "1") or eql(u8, params, "7")) return app.nav(.home, true);
+        if (eql(u8, params, "4") or eql(u8, params, "8")) return app.nav(.end, true);
+        return false;
+    }
+
+    /// Scrolling by keys, wheel, swipe or a "more" count. The fleet view
+    /// scrolls by card rows. The host view: the process list when its box
+    /// is on screen (unless `page`), else the page when it is taller than
+    /// the window; at either end of the list, the page goes on (as nested
+    /// scroll areas do in a browser). True when something moved.
+    pub fn nav(app: *App, n: Nav, page: bool) bool {
+        if (app.show_jobs) return false;
+        if (app.show_fleet) {
+            const f = app.fleet orelse return false;
+            const g = f.grid;
+            if (!g.scrolls()) return false;
+            const step: usize = switch (n) {
+                .up, .down => 1,
+                .page_up, .page_down => @max(g.vis, 2) - 1,
+                .home, .end => g.rows,
+            };
+            const old = f.scroll;
+            f.scroll = switch (n) {
+                .up, .page_up, .home => f.scroll -| step,
+                .down, .page_down, .end => @min(f.scroll + step, g.maxFirst()),
+            };
+            return f.scroll != old;
+        }
+        if (!page and app.pv.want_procs and app.procs_on_screen and (n != .home and n != .end)) {
+            const before = app.pv.scroll;
+            const pstep: isize = switch (n) {
+                .up, .down => 1,
+                else => @intCast(@max(app.pv.visible, 2) - 1),
+            };
+            app.pv.scrollBy(if (n == .up or n == .page_up) -pstep else pstep);
+            if (app.pv.scroll != before or app.vmax == 0) return true;
+        }
+        if (app.vmax == 0) return false;
+        const step: usize = switch (n) {
+            .up, .down => 1,
+            .page_up, .page_down => @max(app.vpage, 2) - 1,
+            .home, .end => app.vmax,
+        };
+        const old = app.vscroll;
+        app.vscroll = switch (n) {
+            .up, .page_up, .home => app.vscroll -| step,
+            .down, .page_down, .end => @min(app.vscroll + step, app.vmax),
+        };
+        return app.vscroll != old;
+    }
+
+    /// Wheel (and phone swipes, which arrive as wheel events): over the
+    /// process list it scrolls the list, elsewhere the page or the fleet.
+    /// A left click acts on release where it was pressed; a press that
+    /// moves is a drag, which scrolls like a swipe (finger up = down).
+    pub fn onMouse(app: *App, m: Mouse) bool {
+        switch (m.ev) {
+            .wheel_up, .wheel_down => {
+                const up = m.ev == .wheel_up;
+                if (app.show_fleet) return app.nav(if (up) .up else .down, false);
+                const over = app.hits.at(m.x, m.y);
+                const on_procs = over != null and over.? == .procs;
+                var moved = false;
+                for (0..wheel_lines) |_| {
+                    if (app.nav(if (up) .up else .down, !on_procs)) moved = true;
+                }
+                return moved;
+            },
+            .press => {
+                if (m.button != 0) return false;
+                app.press = .{ .x = m.x, .y = m.y, .last_y = m.y, .moved = false, .acc = 0, .target = app.hits.at(m.x, m.y) };
+                return false;
+            },
+            .drag => {
+                const p = if (app.press) |*x| x else return false;
+                if (m.button != 0 or m.y == p.last_y) return false;
+                const d: isize = @as(isize, @intCast(p.last_y)) - @as(isize, @intCast(m.y));
+                p.last_y = m.y;
+                p.moved = true;
+                return app.dragBy(d, p);
+            },
+            .release => {
+                const p = app.press orelse return false;
+                app.press = null;
+                if (p.moved) return false;
+                // a click: pressed and released on the same target
+                const t = p.target orelse return false;
+                const r = app.hits.at(m.x, m.y) orelse return false;
+                if (!t.eql(r)) return false;
+                return app.act(t);
+            },
+            .move, .other => return false,
+        }
+    }
+
+    /// Drag scrolling: the fleet by whole card rows, the page or the
+    /// process list (when the drag started on it) by lines.
+    fn dragBy(app: *App, d: isize, p: anytype) bool {
+        if (app.show_fleet) {
+            const f = app.fleet orelse return false;
+            p.acc += d;
+            const rh: isize = @intCast(@max(f.grid.rowH(0), 1));
+            var moved = false;
+            while (p.acc >= rh) : (p.acc -= rh) moved = app.nav(.down, false) or moved;
+            while (p.acc <= -rh) : (p.acc += rh) moved = app.nav(.up, false) or moved;
+            return moved;
+        }
+        const on_procs = p.target != null and p.target.? == .procs;
+        var moved = false;
+        for (0..@abs(d)) |_| moved = app.nav(if (d > 0) .down else .up, !on_procs) or moved;
+        return moved;
+    }
+
+    /// A click on a target: the key it stands for, the host, or scrolling.
+    pub fn act(app: *App, a: Act) bool {
+        switch (a) {
+            .key => |k| return app.onKeys(&[_]u8{k}),
+            .host => |idx| {
+                if (idx >= app.hosts.items.len) return false;
+                // as its number key does in the fleet view
+                if (app.show_fleet) app.toggleFleet();
+                if (idx != app.host_i) {
+                    app.host_i = idx;
+                    app.connectHost();
+                }
+                return true;
+            },
+            .nav => |n| return app.nav(n, true),
+            .procs => return false,
+        }
+    }
+
     /// Show or leave the fleet view; its connections are open only while
     /// it is shown.
     pub fn toggleFleet(app: *App) void {
@@ -1336,6 +1781,13 @@ pub const App = struct {
         if (app.fleet == null) app.fleet = fleet.Fleet.init(app.gpa, app.hosts.items) catch return;
         app.fleet.?.open();
         app.show_fleet = true;
+    }
+
+    /// The host offers process or sensor lists and the btop layout at this
+    /// size can show them.
+    pub fn panelsAvail(app: *App) bool {
+        if (!pbox.supportsProcs(&app.info) and !pbox.supportsSensors(&app.info)) return false;
+        return btop.kindOf(app.scr.w, app.scr.h) != .ticker;
     }
 
     fn nextHost(app: *App) void {
@@ -1367,7 +1819,10 @@ pub const App = struct {
             return;
         }
         const span = mode_span[@intFromEnum(app.mode)];
-        app.offset = @max(0, app.offset + @divFloor(span, 2) * dir);
+        // no further back than the longest retention (the 15m tier: 10
+        // years by default): beyond it there is never data
+        const oldest = @max(app.cfg.tiers.m15.retention, app.cfg.tiers.m1.retention, app.cfg.tiers.raw.retention);
+        app.offset = std.math.clamp(app.offset +| @divFloor(span, 2) * dir, 0, @max(oldest, 0));
         app.z_dirty = true;
     }
 
@@ -1376,12 +1831,21 @@ pub const App = struct {
     pub fn draw(app: *App) void {
         const s = &app.scr;
         s.clear();
+        app.hits.clear();
+        // only the btop host view has a page taller than the window
+        app.vmax = 0;
+        app.vpage = 0;
+        app.procs_on_screen = false;
+        // the boxes drawn below ask again: none shown (classic, jobs, fleet,
+        // `o`, too small) means no process or sensor requests
+        app.pv.want_procs = false;
+        app.pv.want_sensors = false;
         const tiny = if (app.style == .btop and !app.show_jobs) (s.w < 16 or s.h < 2) else (s.w < 20 or s.h < 5);
         if (tiny) {
             _ = s.text(0, 0, "vitals: too small", Style.dim_, s.w);
             return;
         }
-        if (app.show_fleet) if (app.fleet) |f| return fleet.draw(f, s, app.status_msg[0..app.status_len]);
+        if (app.show_fleet) if (app.fleet) |f| return fleet.draw(f, s, app.status_msg[0..app.status_len], &app.hits);
         if (app.show_jobs) {
             app.jobs.price = app.info.num("price_per_kwh");
             app.jobs.currency = app.info.get("currency") orelse "$";
@@ -1396,6 +1860,13 @@ pub const App = struct {
             // only judge once the host's info has arrived
             const tracked: ?bool = if (app.info.get("host") == null) null else app.info.get("jobs") != null;
             app.jobs.draw(s, app.hostName(), app.conn != null, tracked);
+            // its footer, when drawn, starts with "j back"
+            if (s.w >= 6) {
+                const row = s.back[(s.h - 1) * s.w ..][0..6];
+                var ok = true;
+                for (row, "j back") |cl, ch| ok = ok and cl.ch == ch;
+                if (ok) _ = app.hits.add(0, s.h - 1, 6, 1, .{ .key = 'j' });
+            }
             return;
         }
         if (app.style == .btop and btop.fits(s.w, s.h)) {
@@ -1511,24 +1982,50 @@ pub const App = struct {
     pub fn footer(app: *App, y: usize, w: usize) void {
         const s = &app.scr;
         if (y >= s.h) return;
-        var b: [256]u8 = undefined;
+        var ab: [24]u8 = undefined;
+        var bb: [24]u8 = undefined;
+        // a page taller than the window: rows above and below, kept in view
+        const up: []const u8 = if (app.vscroll > 0) std.fmt.bufPrint(&ab, "▲ {d} rows", .{app.vscroll}) catch "" else "";
+        const down: []const u8 = if (app.vscroll < app.vmax) std.fmt.bufPrint(&bb, "▼ {d} rows", .{app.vmax - app.vscroll}) catch "" else "";
         if (app.status_len > 0) {
-            _ = s.text(0, y, app.status_msg[0..app.status_len], Style.fgc(.yellow), w);
+            const segs = [_]Hint{
+                .{ .t = app.status_msg[0..app.status_len], .st = Style.fgc(.yellow) },
+                .{ .t = up, .act = .{ .nav = .page_up } },
+                .{ .t = down, .act = .{ .nav = .page_down } },
+            };
+            hintLine(s, y, w, &segs, 1, &app.hits);
             return;
         }
         const m = mode_name[@intFromEnum(app.mode)];
         var ob: [32]u8 = undefined;
-        const off: []const u8 = if (app.offset > 0) std.fmt.bufPrint(&ob, " -{d}h", .{@divFloor(app.offset, 3600)}) catch "" else "";
-        const hosts_hint: []const u8 = if (app.hosts.items.len > 1) " · tab host" else "";
-        const sty: []const u8 = if (app.style == .btop) "b classic" else "b btop";
-        const sync_hint: []const u8 = if (app.style == .btop) (if (app.net_sync) " · s unsync" else " · s sync") else "";
-        const priv: []const u8 = switch (privacy) {
-            0 => " · p privacy",
-            1 => " · p privacy:names",
-            else => " · p privacy:all",
+        const mode: []const u8 = if (app.offset > 0) std.fmt.bufPrint(&ob, "{s} -{d}h", .{ m, @divFloor(app.offset, 3600) }) catch m else m;
+        var ib: [16]u8 = undefined;
+        const btop_ = app.style == .btop;
+        const segs = [_]Hint{
+            .{ .t = "q quits" },
+            .{ .t = mode },
+            .{ .t = "+", .act = .{ .key = '+' } },
+            .{ .t = "/", .join = true },
+            .{ .t = "-", .act = .{ .key = '-' }, .join = true },
+            .{ .t = " zoom", .join = true },
+            .{ .t = "←", .act = .{ .key = 'h' } },
+            .{ .t = "→", .act = .{ .key = 'l' }, .join = true },
+            .{ .t = " scroll", .join = true },
+            .{ .t = if (btop_) "b classic" else "b btop", .act = .{ .key = 'b' } },
+            .{ .t = if (!btop_) "" else if (app.net_sync) "s unsync" else "s sync", .act = .{ .key = 's' } },
+            .{ .t = if (!(btop_ and app.panelsAvail())) "" else if (app.pv.want_procs or app.pv.want_sensors) "o hide procs" else "o procs", .act = .{ .key = 'o' } },
+            .{ .t = if (app.hosts.items.len > 1) "tab host" else "", .act = .{ .key = '\t' } },
+            .{ .t = "j jobs", .act = .{ .key = 'j' } },
+            .{ .t = switch (privacy) {
+                0 => "p privacy",
+                1 => "p privacy:names",
+                else => "p privacy:all",
+            }, .act = .{ .key = 'p' } },
+            .{ .t = std.fmt.bufPrint(&ib, "{d}s", .{app.interval_s}) catch "" },
+            .{ .t = up, .act = .{ .nav = .page_up } },
+            .{ .t = down, .act = .{ .nav = .page_down } },
         };
-        const txt = std.fmt.bufPrint(&b, "q quits · {s}{s} · +/- zoom · ←→ scroll · {s}{s} · j jobs{s}{s} · {d}s", .{ m, off, sty, sync_hint, hosts_hint, priv, app.interval_s }) catch "";
-        _ = s.text(0, y, txt, Style.dim_, w);
+        hintLine(s, y, w, &segs, segs.len - 2, &app.hits);
     }
 
     const P = struct {
@@ -2161,21 +2658,203 @@ pub const App = struct {
     }
 };
 
+const key_pend_max = 32;
+/// bytes per read of the terminal (a burst of wheel reports is ~16 each)
+const read_max = 1024;
+/// lines a wheel step (or a phone swipe's step) scrolls the host view
+const wheel_lines = 3;
+/// a lone ESC and the read after it are one sequence within this time
+const esc_join_ns = 50 * std.time.ns_per_ms;
+
+pub const Key = union(enum) {
+    byte: u8,
+    /// ESC [ params final
+    csi: struct { params: []const u8, final: u8 },
+    /// ESC O final (F1-F4, application-mode arrows)
+    ss3: u8,
+    /// a mouse report (SGR ESC [ < b ; x ; y M/m, or legacy ESC [ M b x y)
+    mouse: Mouse,
+    /// alt+key, a lone ESC, a malformed sequence: skipped
+    ignored,
+    /// ESC [ or ESC O whose end is not in this read
+    incomplete,
+};
+
+/// A mouse report. Coordinates are 0-based cells; wheel events (and the
+/// swipes of phone terminals, which arrive as wheel events) have no release.
+pub const Mouse = struct {
+    ev: Ev,
+    /// 0 left, 1 middle, 2 right (press, release, drag)
+    button: u8 = 0,
+    x: usize,
+    y: usize,
+
+    pub const Ev = enum { press, release, drag, move, wheel_up, wheel_down, other };
+
+    /// From the button byte (`cb`, already minus 32 in legacy reports),
+    /// 1-based coordinates and, for SGR, whether the final was 'm'.
+    pub fn decode(cb: u32, x1: usize, y1: usize, released: bool) Mouse {
+        const x = x1 -| 1;
+        const y = y1 -| 1;
+        const btn: u8 = @intCast(cb & 3);
+        if (cb & 64 != 0 and cb & 128 == 0) {
+            const ev: Ev = switch (btn) {
+                0 => .wheel_up,
+                1 => .wheel_down,
+                else => .other, // horizontal wheel
+            };
+            return .{ .ev = ev, .x = x, .y = y };
+        }
+        if (cb & 128 != 0) return .{ .ev = .other, .x = x, .y = y }; // buttons 8-11
+        if (cb & 32 != 0) return .{ .ev = if (btn == 3) .move else .drag, .button = btn, .x = x, .y = y };
+        if (released) return .{ .ev = .release, .button = btn, .x = x, .y = y };
+        // legacy reports say "released" with button 3, not which one
+        if (btn == 3) return .{ .ev = .release, .button = 0, .x = x, .y = y };
+        return .{ .ev = .press, .button = btn, .x = x, .y = y };
+    }
+};
+
+/// "<b;x;y" with final M (press, drag, wheel) or m (release).
+fn parseSgrMouse(params: []const u8, final: u8) ?Mouse {
+    if (params.len < 2 or params[0] != '<') return null;
+    var it = std.mem.splitScalar(u8, params[1..], ';');
+    var v: [3]u32 = undefined;
+    for (&v) |*x| x.* = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    if (it.next() != null) return null;
+    return Mouse.decode(v[0], v[1], v[2], final == 'm');
+}
+
+/// The next key in `b` (non-empty) and its length in bytes. Complete CSI
+/// and SS3 sequences are one key, so F2 (ESC O Q) is not ESC, O, Q; mouse
+/// reports are one key, so their coordinates are never read as keys.
+pub fn parseKey(b: []const u8) struct { key: Key, len: usize } {
+    if (b[0] != 0x1b) return .{ .key = .{ .byte = b[0] }, .len = 1 };
+    if (b.len == 1) return .{ .key = .ignored, .len = 1 };
+    switch (b[1]) {
+        '[' => {
+            // legacy (X10) mouse: ESC [ M and three bytes, each value + 32
+            if (b.len >= 3 and b[2] == 'M') {
+                if (b.len < 6) return .{ .key = .incomplete, .len = b.len };
+                if (b[3] < 32 or b[4] <= 32 or b[5] <= 32) return .{ .key = .ignored, .len = 6 };
+                return .{ .key = .{ .mouse = Mouse.decode(b[3] - 32, b[4] - 32, b[5] - 32, false) }, .len = 6 };
+            }
+            var i: usize = 2;
+            while (i < b.len and b[i] >= 0x30 and b[i] <= 0x3f) i += 1; // parameters
+            const pend = i;
+            while (i < b.len and b[i] >= 0x20 and b[i] <= 0x2f) i += 1; // intermediates
+            if (i == b.len) return .{ .key = .incomplete, .len = b.len };
+            if (b[i] >= 0x40 and b[i] <= 0x7e) {
+                const params = b[2..pend];
+                if (params.len > 0 and params[0] == '<' and (b[i] == 'M' or b[i] == 'm')) {
+                    // a malformed report is dropped whole, never typed
+                    if (parseSgrMouse(params, b[i])) |m| return .{ .key = .{ .mouse = m }, .len = i + 1 };
+                    return .{ .key = .ignored, .len = i + 1 };
+                }
+                return .{ .key = .{ .csi = .{ .params = params, .final = b[i] } }, .len = i + 1 };
+            }
+            return .{ .key = .ignored, .len = i }; // broken: drop what was read
+        },
+        'O' => {
+            var i: usize = 2;
+            while (i < b.len and (std.ascii.isDigit(b[i]) or b[i] == ';')) i += 1; // modifiers
+            if (i == b.len) return .{ .key = .incomplete, .len = b.len };
+            if (b[i] >= 0x40 and b[i] <= 0x7e) return .{ .key = .{ .ss3 = if (i == 2) b[i] else 0 }, .len = i + 1 };
+            return .{ .key = .ignored, .len = i };
+        },
+        // ESC ESC [ C (alt+arrow): the second ESC starts the sequence
+        0x1b => return .{ .key = .ignored, .len = 1 },
+        else => return .{ .key = .ignored, .len = 2 }, // alt+key
+    }
+}
+
 var quit_flag: bool = false;
 var wake_fd: c.fd_t = -1;
+/// the terminal set up by run (restored by the signal and panic paths)
+var active_term: ?*term.Term = null;
+/// set on SIGCONT: repaint every cell
+var redraw_all: bool = false;
 
 fn onWinch(sig: c.SIG) callconv(.c) void {
-    if (sig == c.SIG.TERM) quit_flag = true;
+    if (sig != c.SIG.WINCH) quit_flag = true; // TERM, INT, HUP, QUIT
     if (wake_fd >= 0) _ = c.write(wake_fd, "x", 1);
+}
+
+/// ^Z: give the terminal back (mouse reporting off, main screen, the
+/// saved mode), stop as the default action would, and take it again on fg.
+/// When the stop is discarded (an orphaned process group: vitals run as the
+/// terminal's own command) the terminal is taken back at once.
+fn onTstp(_: c.SIG) callconv(.c) void {
+    if (active_term) |t| t.leave();
+    var act = std.mem.zeroes(c.Sigaction);
+    act.handler = .{ .handler = c.SIG.DFL };
+    _ = c.sigaction(c.SIG.TSTP, &act, null);
+    var set = std.posix.sigemptyset();
+    std.posix.sigaddset(&set, c.SIG.TSTP);
+    _ = c.sigprocmask(c.SIG.UNBLOCK, &set, null);
+    _ = c.raise(c.SIG.TSTP); // stops here until fg
+    act.handler = .{ .handler = onTstp };
+    _ = c.sigaction(c.SIG.TSTP, &act, null);
+    retake();
+}
+
+/// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+/// terminal again if it was given back.
+fn onCont(_: c.SIG) callconv(.c) void {
+    retake();
+}
+
+fn retake() void {
+    if (active_term) |t| if (!t.active) t.enterTty(c.isatty(t.fd_out) != 0);
+    redraw_all = true;
+    if (wake_fd >= 0) _ = c.write(wake_fd, "x", 1);
+}
+
+/// A crash: restore the terminal, then die of the same signal.
+fn onCrash(sig: c.SIG) callconv(.c) void {
+    emergencyRestore();
+    var dfl = std.mem.zeroes(c.Sigaction);
+    dfl.handler = .{ .handler = c.SIG.DFL };
+    _ = c.sigaction(sig, &dfl, null);
+    _ = c.raise(sig);
+}
+
+/// Leave the TUI's terminal modes (mouse reporting first) from a signal
+/// or panic path; nothing when the TUI is not running.
+pub fn emergencyRestore() void {
+    if (active_term) |t| t.leave();
+}
+
+fn installSignals() void {
+    var act = std.mem.zeroes(c.Sigaction);
+    act.handler = .{ .handler = onWinch };
+    for ([_]c.SIG{ c.SIG.WINCH, c.SIG.TERM, c.SIG.INT, c.SIG.HUP, c.SIG.QUIT }) |sg| _ = c.sigaction(sg, &act, null);
+    act.handler = .{ .handler = onTstp };
+    _ = c.sigaction(c.SIG.TSTP, &act, null);
+    act.handler = .{ .handler = onCont };
+    _ = c.sigaction(c.SIG.CONT, &act, null);
+    act.handler = .{ .handler = onCrash };
+    for ([_]c.SIG{ c.SIG.SEGV, c.SIG.BUS, c.SIG.ILL, c.SIG.FPE, c.SIG.ABRT }) |sg| _ = c.sigaction(sg, &act, null);
+}
+
+/// `WxH` for --dump: at most 900x1000 (a row, up to 4 bytes and a 64-byte
+/// SGR per cell, must fit the line buffer); 0x0 is an empty frame.
+pub fn parseDumpSize(spec: []const u8) ?[2]usize {
+    const x = std.mem.indexOfScalar(u8, spec, 'x') orelse return null;
+    const w = std.fmt.parseInt(usize, spec[0..x], 10) catch return null;
+    const h = std.fmt.parseInt(usize, spec[x + 1 ..], 10) catch return null;
+    if (w > 900 or h > 1000) return null;
+    return .{ w, h };
+}
+
+test "parseDumpSize" {
+    try std.testing.expectEqual(@as(?[2]usize, .{ 120, 40 }), parseDumpSize("120x40"));
+    try std.testing.expectEqual(@as(?[2]usize, .{ 0, 0 }), parseDumpSize("0x0"));
+    for ([_][]const u8{ "x", "99999x1", "80", "80x", "x24", "-1x5", "80x24x", "1x1001" }) |b| try std.testing.expectEqual(@as(?[2]usize, null), parseDumpSize(b));
 }
 
 /// Render frames as plain text (testing/screenshots): `vitals --dump 120x40`.
 fn dump(app: *App, spec: []const u8, frames: usize) !void {
-    const x = std.mem.indexOfScalar(u8, spec, 'x') orelse return error.BadSize;
-    const w = try std.fmt.parseInt(usize, spec[0..x], 10);
-    const h = try std.fmt.parseInt(usize, spec[x + 1 ..], 10);
-    // a row (up to 4 bytes and a 64-byte SGR per cell) must fit `line`
-    if (w > 900 or h > 1000) return error.BadSize;
+    const w, const h = parseDumpSize(spec) orelse return error.BadSize;
     try app.scr.resize(w, h);
     if (!app.show_fleet) app.connectHost();
     var out = sys.Out{};
@@ -2206,6 +2885,44 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
             }
         }
         app.draw();
+        // --scroll N: card rows (fleet) or page rows (host view) scrolled
+        if (dump_scroll > 0) {
+            if (app.show_fleet) {
+                if (app.fleet) |f| f.scroll = dump_scroll;
+            } else app.vscroll = dump_scroll;
+            app.draw();
+        }
+        // --keys: keys pressed before the screenshot (o, sort keys, arrows,
+        // mouse reports such as "\e[<65;10;5M" for a wheel step down)
+        if (dump_keys) |ks| {
+            var i: usize = 0;
+            while (i < ks.len) {
+                const n = parseKey(ks[i..]).len;
+                _ = app.onKeys(ks[i .. i + n]);
+                app.draw();
+                i += n;
+            }
+        }
+        // the process and sensors boxes ask once they are on screen
+        if (!app.show_fleet and !app.show_jobs and (app.pv.want_procs or app.pv.want_sensors)) {
+            if (app.local != null) {
+                app.localPanels();
+                if (app.pv.want_procs) {
+                    sys.sleepMs(1000); // a second scan: rates
+                    app.localPanels();
+                }
+            } else if (app.conn) |*cn| {
+                app.pv.maybeRequest(cn, &app.info, app.interval_s);
+                const t_end = sys.monoNs() + 4000 * std.time.ns_per_ms;
+                while (sys.monoNs() < t_end and ((app.pv.want_procs and pbox.supportsProcs(&app.info) and (!app.pv.have_procs or app.pv.hdr.window == 0)) or (app.pv.want_sensors and pbox.supportsSensors(&app.info) and !app.pv.have_sensors))) {
+                    const alive = cn.fill(200) catch true; // timeout: keep waiting
+                    if (!alive) break;
+                    app.drainFrames();
+                    app.pv.maybeRequest(cn, &app.info, app.interval_s); // rates: a second answer
+                }
+            }
+            app.draw();
+        }
         for (0..h) |y| {
             var line: [65536]u8 = undefined;
             var n: usize = 0;
@@ -2235,11 +2952,13 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
         .gpa = gpa,
         .cfg = cfg,
         .scr = .{ .gpa = gpa },
+        .vscr = .{ .gpa = gpa },
         .dir = Dir.init(gpa),
         .jobs = jobsview.View.init(gpa),
         .tracks = Tracks.init(gpa),
     };
     app.style = if (std.mem.eql(u8, cfg.style, "classic")) .classic else .btop;
+    app.t.mouse = cfg.mouse and !no_mouse;
     app.mem_split = std.mem.eql(u8, cfg.mem_graphs, "split");
     app.cache_ttl = cfg.cache_ttl;
     btop.btheme.load(cfg.btop_theme);
@@ -2247,8 +2966,10 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
     if (style_override) |st| app.style = if (std.mem.eql(u8, st, "classic")) .classic else .btop;
     defer {
         app.scr.deinit();
+        app.vscr.deinit();
         app.dir.deinit();
         app.jobs.deinit();
+        app.pv.deinit(gpa);
         app.tracks.deinit();
         for (0..App.max_cached) |i| app.freeCached(i);
         app.pend_live.deinit(gpa);
@@ -2299,6 +3020,15 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
 pub var dump_spec: ?[]const u8 = null;
 pub var dump_zoom: u8 = 0;
 pub var dump_jobs: bool = false;
+/// --keys STR: keys applied before a --dump screenshot ("\e[B" style
+/// escapes are given literally by the shell)
+pub var dump_keys: ?[]const u8 = null;
+/// --scroll N: a --dump screenshot scrolled N card rows (fleet view) or N
+/// rows (a host view page taller than the window)
+pub var dump_scroll: usize = 0;
+/// --no-mouse or config `mouse = false`: no mouse reporting (the terminal
+/// keeps its own selection and wheel scrollback)
+pub var no_mouse: bool = false;
 /// --dump-ansi: the dump keeps its colours (truecolor SGR per style change)
 pub var dump_ansi: bool = false;
 pub var style_override: ?[]const u8 = null;
@@ -2314,3 +3044,428 @@ pub fn masked(buf: []u8, level: u8, prefix: []const u8, n: usize, real: []const 
 }
 /// --fleet: start in the fleet view
 pub var fleet_start: bool = false;
+
+test "escape sequences are parsed whole" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 'Q'), parseKey("\x1bOQ").key.ss3);
+    try t.expectEqual(@as(usize, 3), parseKey("\x1bOQq").len);
+    const sr = parseKey("\x1b[1;2Cx");
+    try t.expectEqual(@as(usize, 6), sr.len);
+    try t.expectEqualStrings("1;2", sr.key.csi.params);
+    try t.expectEqual(@as(u8, 'C'), sr.key.csi.final);
+    try t.expectEqual(@as(usize, 5), parseKey("\x1b[15~").len);
+    try t.expect(parseKey("\x1b[1;").key == .incomplete);
+    try t.expect(parseKey("\x1bO").key == .incomplete);
+    try t.expectEqual(@as(usize, 2), parseKey("\x1bq").len); // alt+q: not q
+    try t.expectEqual(@as(usize, 1), parseKey("\x1b\x1b[C").len);
+    try t.expectEqual(@as(u8, 'q'), parseKey("q").key.byte);
+}
+
+test "F1, F2 and modified arrows are not read as their bytes" {
+    // regression: F1 (ESC O P) cycled privacy, F2 (ESC O Q) quit and
+    // shift+right (ESC [ 1 ; 2 C) switched to host 2
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    try app.hosts.append(gpa, .{ .name = "two", .addr = "/nonexistent-2" });
+    try app.hosts.append(gpa, .{ .name = "five", .addr = "/nonexistent-5" });
+    const priv0 = privacy;
+    defer privacy = priv0;
+    defer quit_flag = false;
+    for ([_][]const u8{ "\x1bOP", "\x1bOQ", "\x1bOS", "\x1b[1;2C", "\x1b[1;5C", "\x1b[15~", "\x1b[2~", "\x1b[1;2D" }) |seq| {
+        _ = app.onKeys(seq);
+        try t.expectEqual(priv0, privacy);
+        try t.expect(!quit_flag);
+        try t.expectEqual(@as(usize, 0), app.host_i);
+        try t.expectEqual(Mode.live, app.mode);
+        try t.expect(!app.net_sync);
+    }
+    // a sequence split across two reads is still one key
+    _ = app.onKeys("\x1b[1;");
+    _ = app.onKeys("2Q");
+    try t.expect(!quit_flag);
+    try t.expectEqual(priv0, privacy);
+    // plain arrows still work (left scrolls back), also in application mode
+    _ = app.onKeys("\x1b[D");
+    try t.expectEqual(Mode.h1, app.mode);
+    app.mode = .live;
+    _ = app.onKeys("\x1bOD");
+    try t.expectEqual(Mode.h1, app.mode);
+    _ = app.onKeys("q");
+    try t.expect(quit_flag);
+}
+
+test "a status message too long for its buffer is cut with an ellipsis, not dropped" {
+    // regression (Z6/RC2): bufPrint(...) catch "" emptied the status line
+    // for a long address, so "cannot connect to …" never showed
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    const addr = "/private/var/folders/xy/" ++ sys.repeat("d", 120) ++ "/T/vitals-parity/host-unknown/vitals.sock";
+    app.setStatus("cannot connect to {s} ({s}); retrying in {d}s (r now)", .{ "nope", addr, 1 });
+    const msg = app.status_msg[0..app.status_len];
+    try t.expect(std.mem.startsWith(u8, msg, "cannot connect to nope (/private"));
+    try t.expect(std.mem.endsWith(u8, msg, "retrying in 1s (r now)")); // 191 bytes: fits
+    // longer than the buffer: the first status_max - 3 bytes on a character
+    // boundary, then "…"
+    const long = sys.repeat("\u{20ac}", 300);
+    app.setStatus("cannot connect to {s}", .{long});
+    const m2 = app.status_msg[0..app.status_len];
+    try t.expect(m2.len <= status_max and m2.len > status_max - 6);
+    try t.expect(std.mem.endsWith(u8, m2, "\u{20ac}\u{2026}"));
+    try t.expect(std.unicode.utf8ValidateSlice(m2));
+}
+
+test "after a reconnect the status says so until data arrives" {
+    // regression: the status line was cleared on reconnect, so a stalled
+    // daemon showed a plain "loading…"
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    defer if (app.conn) |*cn| {
+        cn.deinit();
+        app.conn = null;
+    };
+    defer for (&app.cache) |*hc| if (hc.*) |h| {
+        h.jobs.deinit(gpa);
+        h.dir.deinit();
+        h.tracks.deinit();
+        gpa.destroy(h);
+        hc.* = null;
+    };
+    // a daemon that accepts and never answers
+    var pb: [104]u8 = undefined;
+    const path = try std.fmt.bufPrint(&pb, "/tmp/vitals-test-stall-{d}.sock", .{c.getpid()});
+    var zb: [128]u8 = undefined;
+    const pz = try sys.z(&zb, path);
+    sys.unlink(pz);
+    defer sys.unlink(pz);
+    const sa = try proto.unixAddr(path);
+    const lfd = c.socket(c.AF.UNIX, c.SOCK.STREAM, 0);
+    defer sys.close(lfd);
+    try t.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), @sizeOf(c.sockaddr.un)));
+    try t.expectEqual(@as(c_int, 0), c.listen(lfd, 4));
+    app.hosts.items[0].addr = path;
+    app.loaded = 0;
+    app.have_data = true;
+    app.connLost("went silent");
+    app.connectHost();
+    try t.expect(app.conn != null);
+    try t.expect(std.mem.indexOf(u8, app.status_msg[0..app.status_len], "waiting for data") != null);
+    // the first live frame clears it
+    var lb: [10]u8 = undefined;
+    std.mem.writeInt(i64, lb[0..8], 1_800_000_000, .little);
+    std.mem.writeInt(u16, lb[8..10], 0, .little);
+    try app.onLive(&lb);
+    try t.expectEqual(@as(usize, 0), app.status_len);
+    // a host switch (not a retry) starts with an empty status line
+    app.setStatus("x", .{});
+    app.loaded = 1;
+    app.connectHost();
+    try t.expectEqual(@as(usize, 0), app.status_len);
+}
+
+test "scrolling back stops at the longest retention" {
+    // regression: h / left moved the window back without bound
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    app.mode = .mo1;
+    for (0..1000) |_| app.scroll(1);
+    try t.expectEqual(cfg.tiers.m15.retention, app.offset);
+    app.scroll(-1);
+    try t.expect(app.offset < cfg.tiers.m15.retention);
+    for (0..1000) |_| app.scroll(-1);
+    try t.expectEqual(@as(i64, 0), app.offset);
+}
+
+test "mouse reports: SGR and legacy, releases, big coordinates, split reads" {
+    const t = std.testing;
+    // SGR press, release (final m), wheel, drag; 1-based in, 0-based out
+    const p = parseKey("\x1b[<0;12;5Mq");
+    try t.expectEqual(@as(usize, 10), p.len);
+    try t.expectEqual(Mouse{ .ev = .press, .button = 0, .x = 11, .y = 4 }, p.key.mouse);
+    try t.expectEqual(Mouse{ .ev = .release, .button = 0, .x = 11, .y = 4 }, parseKey("\x1b[<0;12;5m").key.mouse);
+    try t.expectEqual(Mouse.Ev.wheel_up, parseKey("\x1b[<64;1;1M").key.mouse.ev);
+    try t.expectEqual(Mouse.Ev.wheel_down, parseKey("\x1b[<65;1;1M").key.mouse.ev);
+    try t.expectEqual(Mouse.Ev.wheel_down, parseKey("\x1b[<69;1;1M").key.mouse.ev); // with shift
+    try t.expectEqual(Mouse{ .ev = .drag, .button = 0, .x = 2, .y = 7 }, parseKey("\x1b[<32;3;8M").key.mouse);
+    try t.expectEqual(Mouse.Ev.release, parseKey("\x1b[<2;3;8m").key.mouse.ev); // right button
+    // coordinates past 223 (where legacy reports end)
+    try t.expectEqual(Mouse{ .ev = .press, .button = 0, .x = 299, .y = 249 }, parseKey("\x1b[<0;300;250M").key.mouse);
+    // malformed reports are dropped whole, never typed
+    for ([_][]const u8{ "\x1b[<0;1M", "\x1b[<0;1;2;3M", "\x1b[<;1;1M", "\x1b[<99999999999;1;1M" }) |b| {
+        const r = parseKey(b);
+        try t.expect(r.key == .ignored);
+        try t.expectEqual(b.len, r.len);
+    }
+    try t.expect(parseKey("\x1b[<0;12").key == .incomplete);
+    // legacy (X10): ESC [ M and three bytes + 32; release is button 3
+    const x = parseKey("\x1b[M" ++ [_]u8{ 32, 32 + 10, 32 + 5 } ++ "z");
+    try t.expectEqual(@as(usize, 6), x.len);
+    try t.expectEqual(Mouse{ .ev = .press, .button = 0, .x = 9, .y = 4 }, x.key.mouse);
+    try t.expectEqual(Mouse.Ev.release, parseKey("\x1b[M" ++ [_]u8{ 35, 33, 33 }).key.mouse.ev);
+    try t.expectEqual(Mouse.Ev.wheel_down, parseKey("\x1b[M" ++ [_]u8{ 97, 33, 33 }).key.mouse.ev);
+    try t.expect(parseKey("\x1b[M" ++ [_]u8{32}).key == .incomplete);
+    try t.expect(parseKey("\x1b[M").key == .incomplete);
+}
+
+test "mouse reports never act as keys, split or in bursts" {
+    // coordinates are digits ('1'-'9' open hosts), 'q', 'p', ...: a report
+    // cut by a read or a whole burst of them must not type any of it
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    try app.hosts.append(gpa, .{ .name = "two", .addr = "/nonexistent-2" });
+    const priv0 = privacy;
+    defer privacy = priv0;
+    defer quit_flag = false;
+    try app.scr.resize(120, 40);
+    app.draw();
+    // split anywhere inside an SGR report
+    const rep = "\x1b[<65;21;13M";
+    for (1..rep.len) |cut| {
+        _ = app.onKeys(rep[0..cut]);
+        _ = app.onKeys(rep[cut..]);
+        try t.expectEqual(@as(usize, 0), app.key_pend_len);
+    }
+    // legacy report whose bytes are 'q', '2' and 'p'
+    const leg = "\x1b[M" ++ [_]u8{ 'q', '2', 'p' };
+    for (1..leg.len) |cut| {
+        _ = app.onKeys(leg[0..cut]);
+        _ = app.onKeys(leg[cut..]);
+    }
+    // a burst cut by a full read right after an ESC
+    var burst: [read_max]u8 = undefined;
+    var n: usize = 0;
+    while (n + rep.len <= burst.len) : (n += rep.len) @memcpy(burst[n..][0..rep.len], rep);
+    @memset(burst[n..], 'x'); // filler that does nothing
+    burst[burst.len - 1] = 0x1b;
+    _ = app.onKeys(&burst);
+    try t.expectEqual(@as(usize, 1), app.key_pend_len);
+    _ = app.onKeys(rep[1..]);
+    try t.expectEqual(@as(usize, 0), app.key_pend_len);
+    try t.expect(!quit_flag);
+    try t.expectEqual(priv0, privacy);
+    try t.expectEqual(@as(usize, 0), app.host_i);
+    // a typed ESC is dropped when the next key comes later: that key works
+    _ = app.onKeys("\x1b");
+    try t.expectEqual(@as(usize, 1), app.key_pend_len);
+    app.key_pend_ns -|= 2 * esc_join_ns;
+    _ = app.onKeys("p");
+    try t.expectEqual((priv0 + 1) % 3, privacy);
+}
+
+fn click(app: *App, x: usize, y: usize) bool {
+    var b: [64]u8 = undefined;
+    const press = std.fmt.bufPrint(&b, "\x1b[<0;{d};{d}M", .{ x + 1, y + 1 }) catch unreachable;
+    var changed = app.onKeys(press);
+    var b2: [64]u8 = undefined;
+    const rel = std.fmt.bufPrint(&b2, "\x1b[<0;{d};{d}m", .{ x + 1, y + 1 }) catch unreachable;
+    changed = app.onKeys(rel) or changed;
+    app.draw();
+    return changed;
+}
+
+fn hitOf(app: *const App, a: Act) ?Hit {
+    for (app.hits.items[0..app.hits.n]) |h| if (h.act.eql(a)) return h;
+    return null;
+}
+
+test "clicks: sort tags, footer keys, nothing else; drags do not click" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, true);
+    defer btop.freeApp(app);
+    btop.fakePanels(app);
+    const priv0 = privacy;
+    defer privacy = priv0;
+    defer quit_flag = false;
+    try app.scr.resize(200, 55);
+    app.draw();
+    // sort tags in the process box's border: a click sorts as the key does
+    const m = hitOf(app, .{ .key = 'm' }) orelse return error.NoSortTag;
+    try t.expect(m.y < app.scr.h - 1);
+    try t.expect(click(app, m.x + 1, m.y));
+    try t.expectEqual(procs_mod.Key.mem, app.pv.key);
+    // footer hints: privacy, then the btop/classic switch
+    const ph = hitOf(app, .{ .key = 'p' }) orelse return error.NoPrivacyHint;
+    try t.expectEqual(app.scr.h - 1, ph.y);
+    try t.expect(click(app, ph.x, ph.y));
+    try t.expectEqual((priv0 + 1) % 3, privacy);
+    // a drag that starts on a hint is not a click
+    const bh = hitOf(app, .{ .key = 'b' }) orelse return error.NoStyleHint;
+    _ = app.onKeys("\x1b[<0;1;1M");
+    var b: [64]u8 = undefined;
+    _ = app.onKeys(std.fmt.bufPrint(&b, "\x1b[<0;{d};{d}M\x1b[<32;{d};{d}M\x1b[<0;{d};{d}m", .{ bh.x + 1, bh.y + 1, bh.x + 1, bh.y, bh.x + 1, bh.y + 1 }) catch unreachable);
+    try t.expectEqual(Style_.btop, app.style);
+    // pressed on one hint, released on another: nothing
+    _ = app.onKeys(std.fmt.bufPrint(&b, "\x1b[<0;{d};{d}M\x1b[<0;{d};{d}m", .{ bh.x + 1, bh.y + 1, ph.x + 1, ph.y + 1 }) catch unreachable);
+    try t.expectEqual(Style_.btop, app.style);
+    try t.expect(click(app, bh.x, bh.y));
+    try t.expectEqual(Style_.classic, app.style);
+    // "q quits" and plain text are not click targets; right clicks do nothing
+    try t.expect(!click(app, 0, app.scr.h - 1));
+    try t.expect(!quit_flag);
+    try t.expect(!click(app, app.scr.w / 2, app.scr.h / 2));
+    const bh2 = hitOf(app, .{ .key = 'b' }) orelse return error.NoStyleHint;
+    _ = app.onKeys(std.fmt.bufPrint(&b, "\x1b[<2;{d};{d}M\x1b[<2;{d};{d}m", .{ bh2.x + 1, bh2.y + 1, bh2.x + 1, bh2.y + 1 }) catch unreachable);
+    try t.expectEqual(Style_.classic, app.style);
+}
+
+test "fleet: a click on a card opens that host, wheel and keys scroll by rows" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    defer if (app.conn) |*cn| {
+        cn.deinit();
+        app.conn = null;
+    };
+    var names: [30][8]u8 = undefined;
+    for (1..30) |i| try app.hosts.append(gpa, .{ .name = std.fmt.bufPrint(&names[i], "h{d}", .{i}) catch unreachable, .addr = "/nonexistent-h" });
+    const f = try fleet.Fleet.init(gpa, app.hosts.items);
+    app.fleet = f;
+    defer {
+        f.deinit();
+        app.fleet = null;
+    }
+    app.show_fleet = true;
+    try app.scr.resize(80, 24);
+    app.draw();
+    try t.expect(f.grid.scrolls());
+    try t.expectEqual(@as(usize, 0), f.scroll);
+    // wheel down: one card row; ↓ one more; PgDn a page; End; Home
+    _ = app.onKeys("\x1b[<65;10;10M");
+    try t.expectEqual(@as(usize, 1), f.scroll);
+    _ = app.onKeys("\x1b[B");
+    try t.expectEqual(@as(usize, 2), f.scroll);
+    _ = app.onKeys("\x1b[6~");
+    try t.expectEqual(@as(usize, 2 + f.grid.vis - 1), f.scroll);
+    _ = app.onKeys("\x1b[F");
+    try t.expectEqual(f.grid.maxFirst(), f.scroll);
+    try t.expect(!app.onKeys("\x1b[<65;10;10M")); // at the end: nothing moves
+    _ = app.onKeys("\x1b[H");
+    try t.expectEqual(@as(usize, 0), f.scroll);
+    // a drag up of a card row's height scrolls one row (a finger swipe)
+    const rh = f.grid.rowH(0);
+    var b: [96]u8 = undefined;
+    _ = app.onKeys(std.fmt.bufPrint(&b, "\x1b[<0;5;{d}M\x1b[<32;5;{d}M\x1b[<0;5;{d}m", .{ rh + 2, 2, 2 }) catch unreachable);
+    try t.expectEqual(@as(usize, 1), f.scroll);
+    try t.expect(app.show_fleet); // the drag did not open a card
+    // the "▼ N more" count pages down
+    app.draw();
+    const more = hitOf(app, .{ .nav = .page_down }) orelse return error.NoMoreCount;
+    try t.expect(click(app, more.x, more.y));
+    try t.expectEqual(@as(usize, 1 + f.grid.vis - 1), f.scroll);
+    // a click on the last card opens that host (past 9: no number key)
+    _ = app.onKeys("\x1b[F");
+    app.draw();
+    const last = app.hosts.items.len - 1;
+    const card = hitOf(app, .{ .host = last }) orelse return error.NoCard;
+    try t.expect(click(app, card.x + 2, card.y + 1));
+    try t.expect(!app.show_fleet);
+    try t.expectEqual(last, app.host_i);
+}
+
+test "host view: a narrow window too short for every box scrolls the page" {
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, true);
+    defer btop.freeApp(app);
+    btop.fakePanels(app);
+    // everything fits: the page does not scroll, keys behave as before
+    for ([_][2]usize{ .{ 40, 80 }, .{ 50, 100 }, .{ 200, 55 }, .{ 120, 40 }, .{ 100, 30 } }) |sz| {
+        try app.scr.resize(sz[0], sz[1]);
+        app.draw();
+        try t.expectEqual(@as(usize, 0), app.vmax);
+        try t.expect(!app.onKeys("\x1b[H"));
+        try t.expect(!app.onKeys("\x1b[1;2B"));
+    }
+    // phone portrait, short: a page taller than the window
+    try app.scr.resize(60, 40);
+    app.vscroll = 0;
+    app.draw();
+    try t.expect(app.vmax > 0);
+    try t.expectEqual(@as(usize, 39), app.vpage);
+    var lb: [512]u8 = undefined;
+    const foot = screenRow(&app.scr, 39, &lb);
+    try t.expect(std.mem.indexOf(u8, foot, "▼") != null and std.mem.indexOf(u8, foot, "▲") == null);
+    // the wheel outside the process box scrolls the page by 3 rows
+    try t.expect(app.onKeys("\x1b[<65;5;3M"));
+    try t.expectEqual(@as(usize, 3), app.vscroll);
+    try t.expect(app.onKeys("\x1b[<64;5;3M"));
+    try t.expectEqual(@as(usize, 0), app.vscroll);
+    try t.expect(!app.onKeys("\x1b[<64;5;3M")); // at the top: nothing
+    // End / Home, shift+arrows, shift+PgDn
+    _ = app.onKeys("\x1b[F");
+    try t.expectEqual(app.vmax, app.vscroll);
+    app.draw();
+    const foot2 = screenRow(&app.scr, 39, &lb);
+    try t.expect(std.mem.indexOf(u8, foot2, "▲") != null and std.mem.indexOf(u8, foot2, "▼") == null);
+    _ = app.onKeys("\x1b[H");
+    try t.expectEqual(@as(usize, 0), app.vscroll);
+    _ = app.onKeys("\x1b[1;2B");
+    try t.expectEqual(@as(usize, 1), app.vscroll);
+    _ = app.onKeys("\x1b[6;2~");
+    try t.expectEqual(@min(1 + 38, app.vmax), app.vscroll);
+    _ = app.onKeys("\x1b[H");
+    app.draw();
+    // the process box is off screen: ↓ and PgDn scroll the page
+    try t.expect(!app.procs_on_screen);
+    _ = app.onKeys("\x1b[B");
+    try t.expectEqual(@as(usize, 1), app.vscroll);
+    try t.expectEqual(@as(usize, 0), app.pv.scroll);
+    // scrolled to it: the wheel over the box scrolls the list, ↓ too
+    _ = app.onKeys("\x1b[F");
+    app.draw();
+    try t.expect(app.procs_on_screen);
+    const pr = hitOf(app, .procs) orelse return error.NoProcs;
+    var b: [64]u8 = undefined;
+    try t.expect(app.onKeys(std.fmt.bufPrint(&b, "\x1b[<65;{d};{d}M", .{ pr.x + 3, pr.y + 2 }) catch unreachable));
+    try t.expectEqual(@as(usize, 3), app.pv.scroll);
+    try t.expectEqual(app.vmax, app.vscroll);
+    _ = app.onKeys("\x1b[B");
+    try t.expectEqual(@as(usize, 4), app.pv.scroll);
+    // at the top of the list, ↑ goes on to the page
+    _ = app.onKeys("\x1b[A\x1b[A\x1b[A\x1b[A");
+    try t.expectEqual(@as(usize, 0), app.pv.scroll);
+    try t.expectEqual(app.vmax, app.vscroll);
+    _ = app.onKeys("\x1b[A");
+    try t.expectEqual(app.vmax - 1, app.vscroll);
+    // sort tags scrolled out of view are not clickable
+    _ = app.onKeys("\x1b[H");
+    app.draw();
+    try t.expect(hitOf(app, .{ .key = 'm' }) == null);
+    // --no-mouse never turns mouse reporting on
+    var tm = term.Term{ .fd_in = -1, .fd_out = -1, .mouse = false };
+    tm.enterTty(true);
+    try t.expect(!tm.mouse_active);
+}
+
+fn screenRow(s: *const Screen, y: usize, buf: []u8) []const u8 {
+    var n: usize = 0;
+    for (s.back[y * s.w ..][0..s.w]) |cl| n += std.unicode.utf8Encode(cl.ch, buf[n..]) catch 0;
+    return buf[0..n];
+}

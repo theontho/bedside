@@ -148,6 +148,10 @@ Collector :: struct {
 	have_hid:      bool,
 	hid_client:    rawptr,
 	hid_services:  CFArrayRef,
+	// SystemConfiguration, loaded on the first interface scan and kept
+	sc:            SC,
+	sc_ok:         bool,
+	sc_tried:      bool,
 	temps:         [MAX_TEMPS]MacTemp,
 	ntemps:        int,
 	temp_last:     [4]f64,
@@ -158,6 +162,62 @@ Collector :: struct {
 	k:             MacKeys,
 	id:            MacIds,
 	core_ids:      [MAX_CORES]u32,
+	pids:          [dynamic]c.int,
+	// fans (SMC F<n>Ac) and battery power, every 10 s
+	fan_info:      [MAC_MAX_FANS][2]u32,
+	fan_ids:       [MAC_MAX_FANS]u32,
+	fan_max:       [MAC_MAX_FANS]Maybe(f64),
+	fan_min:       [MAC_MAX_FANS]Maybe(f64),
+	fan_last:      [MAC_MAX_FANS]Maybe(f64),
+	nfans:         int,
+	batt_w_id:     Maybe(u32),
+	batt_w_last:   Maybe(f64),
+	// sensors panel: every SMC temperature, power, voltage and current key
+	smc_list:      [dynamic]Smc_Sensor,
+	smc_enumerated: bool,
+	smc_temps_ns:  u64,
+	smc_tcur:      int,
+	smc_rcur:      int,
+	bk:            BattKeys,
+}
+
+MAC_MAX_FANS :: 4
+
+// An SMC key in the sensors panel (enumerated on the first request).
+@(private = "file")
+Smc_Sensor :: struct {
+	key:   u32,
+	info:  [2]u32,
+	group: string,
+	what:  string,
+	value: Maybe(f64),
+	rail:  bool, // P/V/I (8 per refresh) or a temperature (40 per refresh)
+}
+
+@(private = "file")
+BattKeys :: struct {
+	voltage, amperage, cycles, design_cycles, to_empty, to_full, charging, full, data, design_cap, raw_max, nominal, adapter, watts, temp: CFStringRef,
+}
+
+// A reading worth listing: absent temperature sensors read 0 or a few
+// degrees, rails at 0 are off or unused, and round values of 100 W or more,
+// huge voltages or currents are limits or flags, not measurements.
+smc_plausible :: proc(kind: u8, v: f64) -> bool {
+	switch kind {
+	case 'T':
+		return v > 10 && v < 150
+	case 'P':
+		return v != 0 && abs(v) < 400 && !(abs(v) >= 100 && v == roundf(v))
+	case 'V':
+		return v != 0 && abs(v) <= 60
+	}
+	return v != 0 && abs(v) <= 40
+}
+
+// A HID temperature worth keeping: NaN fails every comparison, so it is
+// tested the positive way.
+plausible_temp :: proc(v: f64) -> bool {
+	return v > 0 && v <= 150
 }
 
 collector_init :: proc(m: ^Collector, reg: ^Registry) -> bool {
@@ -241,6 +301,25 @@ collector_init :: proc(m: ^Collector, reg: ^Registry) -> bool {
 	init_temps(m)
 	m.batt = IOServiceGetMatchingService(0, IOServiceMatching("AppleSmartBattery"))
 	init_smc(m)
+	m.bk = BattKeys {
+		voltage       = cfstr("Voltage"),
+		amperage      = cfstr("Amperage"),
+		cycles        = cfstr("CycleCount"),
+		design_cycles = cfstr("DesignCycleCount9C"),
+		to_empty      = cfstr("AvgTimeToEmpty"),
+		to_full       = cfstr("AvgTimeToFull"),
+		charging      = cfstr("IsCharging"),
+		full          = cfstr("FullyCharged"),
+		data          = cfstr("BatteryData"),
+		design_cap    = cfstr("DesignCapacity"),
+		raw_max       = cfstr("AppleRawMaxCapacity"),
+		nominal       = cfstr("NominalChargeCapacity"),
+		adapter       = cfstr("AdapterDetails"),
+		watts         = cfstr("Watts"),
+		temp          = cfstr("Temperature"),
+	}
+	if m.batt != 0 do m.batt_w_id = reg_add(reg, "batt.w", 10)
+	init_fans(m)
 	m.agx = IOServiceGetMatchingService(0, IOServiceMatching("AGXAccelerator"))
 	tok: c.int
 	if notify_register_check("com.apple.system.thermalpressurelevel", &tok) == 0 {
@@ -264,6 +343,8 @@ collector_destroy :: proc(m: ^Collector) {
 	}
 	if m.batt != 0 do IOObjectRelease(m.batt)
 	if m.agx != 0 do IOObjectRelease(m.agx)
+	// mach_host_self() returned a send right
+	mach_port_deallocate(mach_task_self(), m.host)
 	if m.have_smc do smc_close(&m.smc)
 	cf_release(m.ior_prev)
 	cf_release(m.ior_chans)
@@ -272,6 +353,10 @@ collector_destroy :: proc(m: ^Collector) {
 	cf_release(m.hid_client)
 	keys := m.k
 	for k in transmute([18]CFStringRef)keys do cf_release(k)
+	bkeys := m.bk
+	for k in transmute([15]CFStringRef)bkeys do cf_release(k)
+	delete(m.pids)
+	delete(m.smc_list)
 	delete(m.rtbuf)
 	delete(m.cpu_name)
 }
@@ -415,10 +500,7 @@ init_smc :: proc(m: ^Collector) {
 			break
 		}
 	}
-	if !m.have_smc_sys && !m.have_smc_disp {
-		smc_close(&sm)
-		return
-	}
+	// kept open even without power keys: fans and the sensors panel use it
 	m.smc = sm
 	m.have_smc = true
 }
@@ -484,7 +566,11 @@ scan_nets :: proc(m: ^Collector) {
 	// interface kinds from SystemConfiguration: "IEEE80211" or "Ethernet"
 	wifi := make([dynamic]string, context.temp_allocator)
 	ether := make([dynamic]string, context.temp_allocator)
-	if sc, ok := sc_load(); ok {
+	if !m.sc_tried {
+		m.sc_tried = true
+		m.sc, m.sc_ok = sc_load()
+	}
+	if sc, ok := m.sc, m.sc_ok; ok {
 		if all := sc.copyAll(); all != nil {
 			defer CFRelease(all)
 			for i in 0 ..< CFArrayGetCount(all) {
@@ -658,8 +744,16 @@ collector_sample :: proc(m: ^Collector, s: ^Sample) {
 	if now - m.last_slow >= 10_000_000_000 || m.last_slow == 0 {
 		m.last_slow = now
 		read_temps(m)
+		read_fans(m)
+		m.batt_w_last = battery_watts(m)
 	}
-	for i in 0 ..< 4 do if m.temp_have[i] do sample_set(s, m.id.t[i], round_i64(m.temp_last[i]))
+	for k in 0 ..< m.nfans {
+		if v, ok := m.fan_last[k].?; ok do sample_setf(s, m.fan_ids[k], 1, v)
+	}
+	if bid, ok := m.batt_w_id.?; ok {
+		if w, okw := m.batt_w_last.?; okw do sample_setf(s, bid, 10, w)
+	}
+	for i in 0 ..< 4 do if m.temp_have[i] do sample_setf(s, m.id.t[i], 1, m.temp_last[i])
 	mark(7, &pt)
 	if m.have_thermal {
 		st: u64
@@ -934,7 +1028,7 @@ read_temps :: proc(m: ^Collector) {
 		if ev == nil do continue
 		v := h.eventGetFloatValue(ev, 15 << 16)
 		CFRelease(ev)
-		if !(v > 0 && v <= 150) do continue
+		if !plausible_temp(v) do continue
 		k := int(t.kind)
 		sum[k] += v
 		cnt[k] += 1
@@ -949,12 +1043,13 @@ read_temps :: proc(m: ^Collector) {
 
 @(private = "file")
 scan_procs :: proc(m: ^Collector, s: ^Sample) {
-	pids: [8192]c.int
-	n := proc_listallpids(&pids[0], size_of(pids))
-	if n <= 0 do return
-	n = min(n, len(pids))
+	// sized from the kernel's count: a fixed 8192-entry buffer cut the list
+	// (and the counts) on hosts with more processes
+	pids := list_all_pids(&m.pids)
+	if len(pids) == 0 do return
+	n := len(pids)
 	ag: [3]i64
-	for pid in pids[:n] {
+	for pid in pids {
 		nb: [64]u8
 		k := proc_name(pid, &nb[0], len(nb))
 		if k <= 0 do continue
@@ -979,4 +1074,188 @@ collector_info :: proc(m: ^Collector, out: ^Buf) {
 		if a, ok := ipv4_of(n.name); ok do buf_string(out, tprintf("addr.%s=%s\n", n.name, a))
 	}
 	if !m.have_ior do buf_string(out, "note.power=IOReport unavailable\n")
+	for k in 0 ..< m.nfans {
+		buf_string(out, tprintf("fan.%d=Fan %d\n", k, k + 1))
+		if x, ok := m.fan_max[k].?; ok do buf_string(out, tprintf("fan.%d.max=%s\n", k, fmt_float(x, 0)))
+	}
+	if m.have_smc || m.batt != 0 do buf_string(out, "sensors=1\n")
+}
+
+// Fans from the SMC: F<n>Ac (actual rpm), F<n>Mn / F<n>Mx (limits).
+@(private = "file")
+init_fans :: proc(m: ^Collector) {
+	if !m.have_smc do return
+	sm := &m.smc
+	n := 0
+	if inf, ok := smc_key_info(sm, fourcc("FNum")); ok {
+		v, _ := smc_read_value(sm, fourcc("FNum"), inf)
+		n = clamp_usize(v, MAC_MAX_FANS)
+	}
+	for i in 0 ..< min(n, MAC_MAX_FANS) {
+		key := fourcc(tprintf("F%dAc", i))
+		inf, ok := smc_key_info(sm, key)
+		if !ok || !smc_numeric_type(inf) do continue
+		k := m.nfans
+		m.fan_info[k] = inf
+		m.fan_ids[k] = reg_addf(m.reg, 1, "fan.%d", k)
+		for ch, j in ([2]string{"x", "n"}) {
+			lk := fourcc(tprintf("F%dM%s", i, ch))
+			li, okl := smc_key_info(sm, lk)
+			if !okl do continue
+			v: Maybe(f64)
+			if x, okv := smc_read_value(sm, lk, li); okv do v = x
+			if j == 0 do m.fan_max[k] = v
+			else do m.fan_min[k] = v
+		}
+		m.nfans += 1
+	}
+}
+
+@(private = "file")
+read_fans :: proc(m: ^Collector) {
+	if !m.have_smc do return
+	for k in 0 ..< m.nfans {
+		key := fourcc(tprintf("F%dAc", k))
+		v, ok := smc_read_value(&m.smc, key, m.fan_info[k])
+		m.fan_last[k] = ok && v >= 0 && v < 30000 ? Maybe(f64)(v) : nil
+	}
+}
+
+// Battery power: + charging, - discharging (Voltage mV x Amperage mA).
+@(private = "file")
+battery_watts :: proc(m: ^Collector) -> Maybe(f64) {
+	if m.batt == 0 do return nil
+	v, ok1 := batt_prop(m, m.bk.voltage)
+	a, ok2 := batt_prop(m, m.bk.amperage)
+	if !ok1 || !ok2 do return nil
+	return f64(v) * f64(a) / 1e6
+}
+
+@(private = "file")
+opt_i64 :: proc(v: i64, ok: bool) -> Maybe(f64) {
+	return ok ? Maybe(f64)(f64(v)) : nil
+}
+
+@(private = "file")
+mac_battery :: proc(m: ^Collector, s: ^Sample) -> (b: Battery, ok: bool) {
+	if m.batt == 0 do return
+	cur, ok1 := batt_prop(m, m.k.cur_cap)
+	mx, ok2 := batt_prop(m, m.k.max_cap)
+	if ok1 && ok2 && mx > 0 do b.pct = 100 * f64(cur) / f64(mx)
+	b.cycles = opt_i64(batt_prop(m, m.bk.cycles))
+	b.design_cycles = opt_i64(batt_prop(m, m.bk.design_cycles))
+	if v, okv := batt_prop(m, m.bk.voltage); okv do b.volts = f64(v) / 1000
+	if a, oka := batt_prop(m, m.bk.amperage); oka do b.amps = f64(a) / 1000
+	if v, okv := b.volts.?; okv {
+		if a, oka := b.amps.?; oka do b.watts = v * a
+	}
+	ext_v, _ := batt_prop(m, m.k.ext)
+	chg_v, _ := batt_prop(m, m.bk.charging)
+	full_v, _ := batt_prop(m, m.bk.full)
+	ext, charging, full := ext_v != 0, chg_v != 0, full_v != 0
+	b.state = charging ? "charging" : full ? "full" : ext ? "on AC, not charging" : "discharging"
+	t: i64
+	okt := false
+	if charging do t, okt = batt_prop(m, m.bk.to_full)
+	else if !ext do t, okt = batt_prop(m, m.bk.to_empty)
+	if okt && t > 0 && t < 65535 do b.minutes = f64(t)
+	if dd := IORegistryEntryCreateCFProperty(m.batt, m.bk.data, nil, 0); dd != nil {
+		defer CFRelease(dd)
+		if CFGetTypeID(dd) == CFDictionaryGetTypeID() {
+			design, okd := cf_dict_i64(dd, m.bk.design_cap)
+			raw, okr := cf_dict_i64(dd, m.bk.raw_max)
+			if !okr do raw, okr = cf_dict_i64(dd, m.bk.nominal)
+			b.design_mah = opt_i64(design, okd)
+			b.full_mah = opt_i64(raw, okr)
+			if okd && okr && design > 0 do b.health = 100 * f64(raw) / f64(design)
+		}
+	}
+	if ad := IORegistryEntryCreateCFProperty(m.batt, m.bk.adapter, nil, 0); ad != nil {
+		defer CFRelease(ad)
+		if ext && CFGetTypeID(ad) == CFDictionaryGetTypeID() do b.adapter_w = opt_i64(cf_dict_i64(ad, m.bk.watts))
+	}
+	// Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
+	if tt, okt2 := batt_prop(m, m.bk.temp); okt2 {
+		b.temp = f64(tt) / 100
+	} else if v := sample_get(s, m.id.t[3]); v != MISSING {
+		b.temp = f64(v)
+	}
+	return b, true
+}
+
+// Every SMC temperature, power, voltage and current key, once (about 0.4 s
+// on an M1 Pro: 2000+ keys, one call each).
+@(private = "file")
+enumerate_smc :: proc(m: ^Collector) {
+	m.smc_enumerated = true
+	if !m.have_smc do return
+	sm := &m.smc
+	n := smc_key_count(sm)
+	for i: u32 = 0; i < n && i < 8192; i += 1 {
+		key, ok := smc_key_at(sm, i)
+		if !ok do continue
+		kb := [4]u8{u8(key >> 24), u8(key >> 16), u8(key >> 8), u8(key)}
+		grp, what, okg := smc_group(string(kb[:]))
+		if !okg do continue
+		inf, oki := smc_key_info(sm, key)
+		if !oki || !smc_numeric_type(inf) do continue
+		v, okv := smc_read_value(sm, key, inf)
+		if !okv || !smc_plausible(kb[0], v) do continue
+		append(&m.smc_list, Smc_Sensor{key = key, info = inf, group = grp, what = what, value = v, rail = kb[0] != 'T'})
+	}
+	m.smc_temps_ns = mono_ns()
+}
+
+// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`). SMC reads
+// cost about 90 us each and there are hundreds of keys, so each refresh (at
+// most every 4 s, however many clients ask) re-reads a slice of them in
+// turn: 40 temperatures and 8 rails, about 4 ms.
+collector_sensor_list :: proc(m: ^Collector, out: ^Buf, s: ^Sample) {
+	if !m.smc_enumerated do enumerate_smc(m)
+	now := mono_ns()
+	if sat_sub_u64(now, m.smc_temps_ns) >= 4_000_000_000 {
+		m.smc_temps_ns = now
+		if m.have_smc {
+			n := len(m.smc_list)
+			temps, rails := 0, 0
+			// temperatures from one cursor, rails from the other
+			for i := 0; i < n && temps < 40; i += 1 {
+				m.smc_tcur = (m.smc_tcur + 1) % n
+				k := &m.smc_list[m.smc_tcur]
+				if k.rail do continue
+				v, ok := smc_read_value(&m.smc, k.key, k.info)
+				k.value = ok ? Maybe(f64)(v) : nil
+				temps += 1
+			}
+			for i := 0; i < n && rails < 8; i += 1 {
+				m.smc_rcur = (m.smc_rcur + 1) % n
+				k := &m.smc_list[m.smc_rcur]
+				if !k.rail do continue
+				v, ok := smc_read_value(&m.smc, k.key, k.info)
+				k.value = ok ? Maybe(f64)(v) : nil
+				rails += 1
+			}
+		}
+	}
+	for &k in m.smc_list {
+		kb := [4]u8{u8(k.key >> 24), u8(k.key >> 16), u8(k.key >> 8), u8(k.key)}
+		ks := string(kb[:])
+		label := len(k.what) > 0 ? tprintf("%s %s", k.what, ks) : ks
+		unit: string
+		switch kb[0] {
+		case 'T':
+			unit = "C"
+		case 'P':
+			unit = "W"
+		case 'V':
+			unit = "V"
+		case:
+			unit = "A"
+		}
+		v: Maybe(f64)
+		if x, ok := k.value.?; ok && smc_plausible(kb[0], x) do v = x
+		sensor_write_row(out, k.group, label, unit, v, nil)
+	}
+	for k in 0 ..< m.nfans do sensor_write_row(out, "fans", tprintf("Fan %d", k + 1), "rpm", m.fan_last[k], m.fan_max[k])
+	if b, ok := mac_battery(m, s); ok do battery_write(&b, out)
 }

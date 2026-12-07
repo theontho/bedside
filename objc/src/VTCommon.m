@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -603,6 +604,13 @@ NSString *VTHumanBytes(double n) {
     return [NSString stringWithFormat:@"%@ %s", VTZig(v, 1), units[i]];
 }
 
+void VTIgnoreSigpipe(void) {
+    struct sigaction ign;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &ign, NULL);
+}
+
 // ------------------------------------------------------------ stdout
 
 static char obuf[8192];
@@ -658,3 +666,62 @@ void VTErr(NSString *fmt, ...) {
     NSData *d = VTBytes(s);
     vt_write_all(2, d.bytes, d.length);
 }
+
+// ------------------------------------------------------------ arguments
+
+// Zig's parseInt(usize, s, 10): digits with an optional '+' and '_'
+// separators between digits.
+BOOL VTParseUsize(NSString *s, uint64_t *out) {
+    const char *p = s.UTF8String;
+    if (*p == '+') p++;
+    if (!*p || *p == '_') return NO;
+    uint64_t v = 0;
+    bool lastUnderscore = false;
+    for (; *p; p++) {
+        if (*p == '_') { // as Zig's parseInt: not first or last, repeats allowed
+            lastUnderscore = true;
+            continue;
+        }
+        lastUnderscore = false;
+        if (*p < '0' || *p > '9') return NO;
+        if (__builtin_mul_overflow(v, 10, &v) || __builtin_add_overflow(v, (uint64_t)(*p - '0'), &v)) return NO;
+    }
+    if (lastUnderscore) return NO;
+    *out = v;
+    return YES;
+}
+
+static NSArray<NSString *> *withValueOpts(void) {
+    return @[
+        @"--by", @"--config", @"--data", @"--dump", @"--dump-ansi", @"--host", @"--interval", @"--keys", @"--listen", @"--metrics",
+        @"--since", @"--sleep-ms", @"--socket", @"--step", @"--style", @"--privacy", @"--scroll", @"--until", @"--zoom", @"-n",
+        @"--out", @"--seed", @"--from"
+    ];
+}
+
+NSArray<NSString *> *VTSplitArgs(NSArray<NSString *> *list, NSString *_Nullable *_Nullable bad) {
+    NSSet *withValue = [NSSet setWithArray:withValueOpts()];
+    NSSet *flags = [NSSet setWithArray:@[ @"--jobs", @"--json", @"--wall", @"--csv", @"--fleet", @"--no-mouse" ]];
+    NSMutableArray<NSString *> *pos = [NSMutableArray array];
+    for (NSUInteger i = 0; i < list.count; i++) {
+        NSString *x = list[i];
+        if (x.length < 2 || [x characterAtIndex:0] != '-') {
+            if (pos.count < 8) [pos addObject:x];
+            continue;
+        }
+        NSRange eq = [x rangeOfString:@"="];
+        NSString *name = eq.location == NSNotFound ? x : [x substringToIndex:eq.location];
+        BOOL known = NO;
+        if ([withValue containsObject:name]) {
+            known = YES;
+            if (eq.location == NSNotFound) i++; // skip its value
+        }
+        if ([flags containsObject:x]) known = YES;
+        if (!known) {
+            if (bad) *bad = x;
+            return nil;
+        }
+    }
+    return pos;
+}
+

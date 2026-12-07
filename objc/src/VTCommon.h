@@ -123,6 +123,10 @@ NSMutableData *_Nullable VTReadFile(NSString *path, size_t max, int *_Nullable e
 // Small text file, trimmed of surrounding whitespace; nil when unreadable.
 NSString *_Nullable VTReadSmall(NSString *path);
 int vt_write_all(int fd, const void *p, size_t n); // 0 or -errno
+// Process-wide, as Zig main: a peer that closes first (a daemon restarting or
+// at its client cap, a closed stdout pipe) makes writes fail with EPIPE
+// instead of killing the TUI or a CLI command with SIGPIPE.
+void VTIgnoreSigpipe(void);
 // Write dir/name via dir/.tmp-name, fsync, rename, fsync dir. 0 or -errno.
 int VTWriteAtomic(NSString *dir, NSString *name, NSData *data);
 int VTMkdirP(NSString *path);
@@ -167,5 +171,14 @@ void VTOutFlush(void);
 // Pad to width: align '<' left, '>' right (width counts bytes, like Zig).
 void VTOutPad(NSString *s, int width, char align);
 void VTErr(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+
+// ------------------------------------------------------------ arguments
+
+// Zig's std.fmt.parseInt(usize, s, 10): an optional '+', digits with single
+// '_' separators between them; NO on anything else or overflow.
+BOOL VTParseUsize(NSString *s, uint64_t *out);
+// The positional words of the arguments (command, then its arguments),
+// skipping options and their values; nil for an unknown option (*bad set).
+NSArray<NSString *> *_Nullable VTSplitArgs(NSArray<NSString *> *list, NSString *_Nullable *_Nullable bad);
 
 NS_ASSUME_NONNULL_END

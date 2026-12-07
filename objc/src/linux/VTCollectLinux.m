@@ -3,6 +3,7 @@
 // dlopen, RAPL through powercap or the vitals-rapl helper. No process is
 // spawned per sample and the steady-state sample allocates no objects.
 #import "VTCollectLinux.h"
+#import "VTSensors.h"
 #import "VTAmd.h"
 #import "VTFs.h"
 #import "VTLinuxParse.h"
@@ -140,6 +141,13 @@ static BOOL same_bytes(NSData *d, VTText t) { return d.length == t.n && (t.n == 
     uint32_t _coreIds[MAX_CORES];
     BOOL _profile;
     uint64_t _profNs[P_COUNT];
+    // every hwmon reading: the sensors panel (on demand), t.board and fan.N
+    hwmon_t _hw;
+    BOOL _hasBoardId, _hasBattId;
+    uint32_t _boardId, _battId;
+    uint32_t _fanIds[16];
+    uint16_t _fanItems[16];
+    size_t _nfans;
 }
 
 - (const VTLinuxShared *)shared {
@@ -438,6 +446,32 @@ static VTText text_of(NSData *d) { return vt_text(d.bytes, d.length); }
         _ctScanned = YES; // coretemp inputs are fixed; map them once
         [self scanZram];
         [_amd scan:_reg];
+        [self scanSensors];
+    }
+}
+
+// Board temperatures and chassis fans become series (t.board, fan.N); a
+// battery gives batt.w. The rest of hwmon is read only for the panel.
+- (void)scanSensors {
+    hwmon_scan(&_hw);
+    _hw.scan_ns = VTMonoNs();
+    _nfans = 0;
+    for (size_t i = 0; i < _hw.n; i++) {
+        const sitem_t *it = &_hw.items[i];
+        if (it->board && !_hasBoardId) {
+            _boardId = [_reg add:@"t.board" scale:1];
+            _hasBoardId = YES;
+        }
+        if (it->kind == SK_FAN && !strcmp(it->group, "fans") && _nfans < VT_ARRAY_LEN(_fanIds)) {
+            _fanIds[_nfans] = [_reg scale:1 format:@"fan.%zu", _nfans];
+            _fanItems[_nfans] = (uint16_t)i;
+            _nfans++;
+        }
+    }
+    battery_t b;
+    if (!_hasBattId && sensors_linux_battery(&b)) {
+        _battId = [_reg add:@"batt.w" scale:10];
+        _hasBattId = YES;
     }
 }
 
@@ -458,6 +492,7 @@ static VTText text_of(NSData *d) { return vt_text(d.bytes, d.length); }
     for (size_t i = 0; i < MAX_CORETEMPS; i++) _ctFds[i] = -1;
     for (size_t i = 0; i < VT_ARRAY_LEN(_zram); i++) _zram[i] = -1;
     _fdCpuinfo = -1;
+    hwmon_init(&_hw);
     _fdStat = vt_open_ro(@"/proc/stat");
     _fdLoad = vt_open_ro(@"/proc/loadavg");
     _fdMem = vt_open_ro(@"/proc/meminfo");
@@ -495,6 +530,7 @@ static VTText text_of(NSData *d) { return vt_text(d.bytes, d.length); }
 
 - (void)dealloc {
     [_rapl close];
+    hwmon_free(&_hw);
     int fds[] = {_fdStat, _fdLoad, _fdMem, _fdVm, _fdDisk, _fdNet, _fdPsi[0], _fdPsi[1], _fdPsi[2], _fdArc, _fdCpuinfo};
     for (size_t i = 0; i < VT_ARRAY_LEN(fds); i++)
         if (fds[i] >= 0) close(fds[i]);
@@ -805,6 +841,15 @@ static VTText text_of(NSData *d) { return vt_text(d.bytes, d.length); }
         }
     }
     if (_hasMhz) [s set:_id.mhz scale:1 real:_mhzLast];
+    if (slowTick) hwmon_refresh_stored(&_hw);
+    double bv;
+    if (_hasBoardId && hwmon_board_max(&_hw, &bv)) [s set:_boardId value:(int64_t)round(bv)];
+    for (size_t k = 0; k < _nfans; k++) {
+        const sitem_t *it = &_hw.items[_fanItems[k]];
+        if (it->has_value) [s set:_fanIds[k] value:(int64_t)round(it->value)];
+    }
+    battery_t batt;
+    if (_hasBattId && sensors_linux_battery(&batt) && batt.has_watts) [s set:_battId scale:10 real:batt.watts];
     [self mark:P_TEMPS since:&pt];
 
     if (_rapl.mode != VTRaplNone) {
@@ -867,7 +912,64 @@ static NSString *_Nullable ipv4_of(NSString *name) {
     if (_rapl.problem.length && _rapl.mode == VTRaplNone) [out appendFormat:@"note.rapl=%@\n", _rapl.problem];
     if (_rapl.mode == VTRaplHelper) [out appendString:_rapl.legacy ? @"rapl=helper-legacy\n" : @"rapl=helper\n"];
     if (_rapl.mode == VTRaplDirect) [out appendString:@"rapl=direct\n"];
+    for (size_t k = 0; k < _nfans; k++) {
+        const sitem_t *it = &_hw.items[_fanItems[k]];
+        [out appendFormat:@"fan.%zu=%s\n", k, it->label];
+        if (it->has_max) [out appendFormat:@"fan.%zu.max=%@\n", k, VTZig(it->max, 0)];
+    }
+    [out appendString:@"sensors=1\n"];
     if (_nvPaged > 0) [out appendFormat:@"nvml_paged_kib=%zu\n", _nvPaged / 1024];
+}
+
+// A sample value in real units.
+static BOOL sval(VTRegistry *reg, VTSample *s, uint32_t id, double *out) {
+    if (id >= reg.count) return NO;
+    int64_t v = [s get:id];
+    if (v == VT_MISSING) return NO;
+    *out = (double)v / (double)reg[id].scale;
+    return YES;
+}
+
+static void row_id(buf_t *out, VTRegistry *reg, VTSample *s, const char *g, const char *label, const char *unit, uint32_t id,
+                   BOOL hasMaxId, uint32_t maxId, BOOL hasMax, double max) {
+    double v = 0, m = max;
+    BOOL hv = sval(reg, s, id, &v);
+    if (hasMaxId) hasMax = sval(reg, s, maxId, &m);
+    sensors_write_row(out, g, label, unit, hv, v, hasMax, m);
+}
+
+- (void)appendSensors:(NSMutableData *)outData sample:(VTSample *)s {
+    buf_t out = {0};
+    hwmon_refresh_all(&_hw, VTMonoNs());
+    hwmon_write(&_hw, &out);
+    if (_rapl.mode != VTRaplNone) {
+        row_id(&out, _reg, s, "cpu", "CPU package", "W", _id.pkg, NO, 0, NO, 0);
+        row_id(&out, _reg, s, "cpu", "CPU cores", "W", _id.core, NO, 0, NO, 0);
+    }
+    for (NSUInteger i = 0; i < _nvml.count; i++) {
+        const uint32_t *ids = _nvIds[i];
+        const char *name = [_nvml nameAt:i].UTF8String;
+        char lb[200];
+        // Zig formats into 96 bytes: a longer name gets the generic label
+        snprintf(lb, sizeof lb, "%s temperature", name);
+        row_id(&out, _reg, s, "gpu", strlen(lb) <= 96 ? lb : "GPU temperature", "C", ids[6], NO, 0, NO, 0);
+        snprintf(lb, sizeof lb, "%s fan", name);
+        row_id(&out, _reg, s, "gpu", strlen(lb) <= 96 ? lb : "GPU fan", "%", ids[10], NO, 0, YES, 100);
+        snprintf(lb, sizeof lb, "%s power", name);
+        row_id(&out, _reg, s, "gpu", strlen(lb) <= 96 ? lb : "GPU power", "W", ids[4], YES, ids[5], NO, 0);
+    }
+    for (NSUInteger i = 0; i < _amd.count; i++) {
+        uint32_t ids[4];
+        if (![_amd apuPowerIds:i ids:ids]) continue;
+        row_id(&out, _reg, s, "power", "APU package", "W", ids[0], NO, 0, NO, 0);
+        row_id(&out, _reg, s, "power", "APU CPU", "W", ids[1], NO, 0, NO, 0);
+        row_id(&out, _reg, s, "power", "APU SoC", "W", ids[2], NO, 0, NO, 0);
+        row_id(&out, _reg, s, "power", "APU GFX", "W", ids[3], NO, 0, NO, 0);
+    }
+    battery_t b;
+    if (sensors_linux_battery(&b)) battery_write(&b, &out);
+    if (out.len) [outData appendBytes:out.p length:out.len];
+    buf_free(&out);
 }
 
 - (void)profile:(BOOL)enable samples:(size_t)n {

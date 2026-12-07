@@ -88,19 +88,12 @@ static uint64_t mul_sat(uint64_t a, uint64_t b) {
     return __builtin_mul_overflow(a, b, &r) ? UINT64_MAX : r;
 }
 
-/* ------------------------------------------------------------------ Linux */
-#ifdef __linux__
-
 static const char *linux_types[] = {"ext2", "ext3",    "ext4",  "xfs", "btrfs", "f2fs", "bcachefs", "zfs",
                                     "ntfs3", "ntfs", "exfat", "fuseblk", "vfat", "jfs", "reiserfs"};
 
-static void list_os(mnts_t *out) {
-    buf_t text = {0};
-    if (read_file("/proc/self/mounts", (size_t)16 << 20, &text)) {
-        buf_free(&text);
-        return;
-    }
-    lines_t it = lines_init((const char *)text.p, text.len);
+/* The filesystems of a /proc/self/mounts text, measured with statfs_fn. */
+static void parse_mounts(const char *text, size_t len, mnts_t *out, fs_statfs_fn statfs_fn) {
+    lines_t it = lines_init(text, len);
     str_t line;
     while (lines_next(&it, &line)) {
         if (out->n >= MAX_MOUNTS) break;
@@ -115,25 +108,48 @@ static void list_os(mnts_t *out) {
         for (size_t i = 0; i < ARRAY_LEN(linux_types); i++)
             if (str_eqc(ty, linux_types[i])) ok = true;
         if (!ok) continue;
+        /* a path too long to keep is skipped: cut, statfs would measure
+         * another directory (or fail) */
         char mnt[PATH_MAX_ + 1];
-        unescape_mount(mnt_esc.p, mnt_esc.n, mnt, sizeof mnt);
-        struct statfs st;
-        if (statfs(mnt, &st) != 0) continue;
-        uint64_t bs = (uint64_t)(st.f_frsize > 0 ? st.f_frsize : st.f_bsize);
+        if (!unescape_mount(mnt_esc.p, mnt_esc.n, mnt, sizeof mnt)) continue;
+        fs_statfs_t st;
+        if (!statfs_fn(mnt, &st)) continue;
+        uint64_t bs = st.bsize;
         bool is_zfs = str_eqc(ty, "zfs");
-        char key[512];
         size_t kl = dev.n;
         if (is_zfs) {
             const char *slash = memchr(dev.p, '/', dev.n);
             if (slash) kl = (size_t)(slash - dev.p);
         }
-        if (kl >= sizeof key) kl = sizeof key - 1;
-        memcpy(key, dev.p, kl);
-        key[kl] = 0;
-        uint64_t blocks = (uint64_t)st.f_blocks, bfree = (uint64_t)st.f_bfree, bavail = (uint64_t)st.f_bavail;
+        if (kl > PATH_MAX_) continue;
+        char *key = xstrndup(dev.p, kl);
+        uint64_t blocks = st.blocks, bfree = st.bfree, bavail = st.bavail;
         mnt_push(out, key, mnt, is_zfs, mul_sat(blocks, bs), mul_sat(bavail, bs),
                  mul_sat(blocks > bfree ? blocks - bfree : 0, bs));
+        free(key);
     }
+}
+
+/* ------------------------------------------------------------------ Linux */
+#ifdef __linux__
+
+static bool linux_statfs(const char *path, fs_statfs_t *out) {
+    struct statfs st;
+    if (statfs(path, &st) != 0) return false;
+    out->bsize = (uint64_t)(st.f_frsize > 0 ? st.f_frsize : st.f_bsize);
+    out->blocks = (uint64_t)st.f_blocks;
+    out->bfree = (uint64_t)st.f_bfree;
+    out->bavail = (uint64_t)st.f_bavail;
+    return true;
+}
+
+static void list_os(mnts_t *out) {
+    buf_t text = {0};
+    if (read_file("/proc/self/mounts", (size_t)16 << 20, &text)) {
+        buf_free(&text);
+        return;
+    }
+    parse_mounts((const char *)text.p, text.len, out, linux_statfs);
     buf_free(&text);
 }
 
@@ -156,16 +172,7 @@ static void add_disk(buf_t *out, const char *name) {
             snprintf(disk, sizeof disk, "%s", prev + 1);
         }
     }
-    /* already listed? */
-    size_t dl = strlen(disk), i = 0;
-    while (i < out->len) {
-        size_t j = i;
-        while (j < out->len && out->p[j] != ',') j++;
-        if (j - i == dl && !memcmp(out->p + i, disk, dl)) return;
-        i = j + 1;
-    }
-    if (out->len) buf_byte(out, ',');
-    buf_cstr(out, disk);
+    fs_append_disk(out, disk);
 }
 
 static void leaves(buf_t *out, const char *name, int depth) {
@@ -192,24 +199,20 @@ static char *linux_devs(const char *key, bool is_zfs) {
     if (is_zfs) {
         strv_t names = {0};
         list_dir("/sys/class/block", &names);
-        char want[600];
-        snprintf(want, sizeof want, "E:ID_FS_LABEL=%s\n", key);
+        buf_t ub = {0};
         for (size_t i = 0; i < names.n; i++) {
-            char p[512], db[32], ub[4096];
+            char p[512], db[32];
             snprintf(p, sizeof p, "/sys/class/block/%s/dev", names.v[i]);
             const char *dev = read_small(p, db, sizeof db);
             if (!dev) continue;
             snprintf(p, sizeof p, "/run/udev/data/b%s", dev);
-            /* the udev record is read raw (read_small would trim it) */
-            FILE *fp = fopen(p, "re");
-            if (!fp) continue;
-            size_t n = fread(ub, 1, sizeof ub - 1, fp);
-            fclose(fp);
-            ub[n] = 0;
-            if (!memmem(ub, n, "E:ID_FS_TYPE=zfs_member\n", 24)) continue;
-            if (!memmem(ub, n, want, strlen(want))) continue;
+            /* a udev record lists every symlink: it can pass 4 KiB */
+            buf_clear(&ub);
+            if (read_file(p, (size_t)1 << 20, &ub)) continue;
+            if (!fs_zfs_member_of((const char *)ub.p, ub.len, key)) continue;
             add_disk(&out, names.v[i]);
         }
+        buf_free(&ub);
         strv_free(&names);
     } else if (starts_with(key, "/dev/")) {
         char *real = realpath(key, NULL);
@@ -296,6 +299,25 @@ typedef struct {
     char label[LABEL_CAP];
 } pick_t;
 
+static bool label_in(const pick_t *ps, size_t n, const char *label) {
+    for (size_t i = 0; i < n; i++)
+        if (!strcmp(ps[i].label, label)) return true;
+    return false;
+}
+
+/* base with "-k" appended, base cut so the whole fits in a label: the
+ * suffix is never dropped, or two filesystems would write the same series. */
+void fs_suffixed(const char *base, size_t k, char out[LABEL_CAP]) {
+    char suf[24];
+    int sl = snprintf(suf, sizeof suf, "-%zu", k);
+    size_t keep = strlen(base);
+    if (keep > LABEL_MAX - (size_t)sl) keep = LABEL_MAX - (size_t)sl;
+    char tmp[LABEL_CAP];
+    memcpy(tmp, base, keep);
+    memcpy(tmp + keep, suf, (size_t)sl + 1);
+    memcpy(out, tmp, keep + (size_t)sl + 1);
+}
+
 /* Picks sharing a label take one more path component each round ("data" ->
  * "a-data"), up to 16; any left equal get "-2", "-3"... (fs.uniqueLabels) */
 static void unique_labels(pick_t *ps, size_t n) {
@@ -311,15 +333,12 @@ static void unique_labels(pick_t *ps, size_t n) {
         for (size_t i = 0; i < n; i++)
             if (hit[i]) fs_label_for(ps[i].mount, depth, ps[i].label, sizeof ps[i].label);
     }
+    /* still equal (the same path): the first keeps the label, the others
+     * get -2, -3, ... in order ("data", "data-2", "data-3") */
     for (size_t i = 0; i < n; i++) {
-        size_t k = 2;
-        for (size_t j = 0; j < i; j++)
-            if (!strcmp(ps[i].label, ps[j].label)) {
-                char lb[96];
-                int w = snprintf(lb, sizeof lb, "%s-%zu", ps[i].label, k);
-                if (w > 0 && w <= LABEL_MAX) memcpy(ps[i].label, lb, (size_t)w + 1);
-                k++;
-            }
+        char base[LABEL_CAP];
+        memcpy(base, ps[i].label, sizeof base);
+        for (size_t k = 2; label_in(ps, i, ps[i].label); k++) fs_suffixed(base, k, ps[i].label);
     }
 }
 
@@ -384,13 +403,9 @@ static void refresh(fs_t *f, registry_t *reg) {
             if (f->n == MAX_FS) continue;
             /* a label taken by an earlier filesystem (one that went away or
              * was relabelled) gets a numeric suffix */
-            char label[LABEL_CAP], lb2[96];
+            char label[LABEL_CAP];
             snprintf(label, sizeof label, "%s", pk->label);
-            for (size_t k = 2; label_used(f, label); k++) {
-                int w = snprintf(lb2, sizeof lb2, "%s-%zu", pk->label, k);
-                if (w <= 0 || w > LABEL_MAX) break;
-                memcpy(label, lb2, (size_t)w + 1);
-            }
+            for (size_t k = 2; label_used(f, label); k++) fs_suffixed(pk->label, k, label);
             e = &f->e[f->n];
             memset(e, 0, sizeof *e);
             e->key = xstrdup(pk->key);
@@ -430,6 +445,46 @@ void fs_info(fs_t *f, buf_t *out) {
         buf_printf(out, "fs.%s=%s\n", e->label, e->mount);
         if (e->devs && e->devs[0]) buf_printf(out, "fs.%s.dev=%s\n", e->label, e->devs);
     }
+}
+
+/* Add disk to the comma-separated list unless it is there. */
+void fs_append_disk(buf_t *out, const char *disk) {
+    size_t dl = strlen(disk), i = 0;
+    if (dl == 0) return;
+    while (i < out->len) {
+        size_t j = i;
+        while (j < out->len && out->p[j] != ',') j++;
+        if (j - i == dl && !memcmp(out->p + i, disk, dl)) return;
+        i = j + 1;
+    }
+    if (out->len) buf_byte(out, ',');
+    buf_cstr(out, disk);
+}
+
+/* Whether a udev record (/run/udev/data/bM:N) is a member of ZFS pool pool. */
+bool fs_zfs_member_of(const char *text, size_t len, const char *pool) {
+    bool type_ok = false, label_ok = false;
+    lines_t it = lines_init(text, len);
+    str_t line;
+    size_t pl = strlen(pool);
+    while (lines_next(&it, &line)) {
+        if (str_eqc(line, "E:ID_FS_TYPE=zfs_member")) type_ok = true;
+        if (line.n == 14 + pl && !memcmp(line.p, "E:ID_FS_LABEL=", 14) && !memcmp(line.p + 14, pool, pl)) label_ok = true;
+    }
+    return type_ok && label_ok;
+}
+
+size_t fs_test_parse_mounts(const char *text, size_t len, fs_statfs_fn fn, char (*mounts)[1025], char (*keys)[1025],
+                            size_t cap) {
+    mnts_t m = {0};
+    parse_mounts(text, len, &m, fn);
+    size_t n = m.n < cap ? m.n : cap;
+    for (size_t i = 0; i < n; i++) {
+        snprintf(mounts[i], 1025, "%s", m.v[i].mount);
+        snprintf(keys[i], 1025, "%s", m.v[i].key);
+    }
+    mnts_free(&m);
+    return n;
 }
 
 void fs_pick_labels(const char *const *mounts, size_t n, char (*out)[81]) {

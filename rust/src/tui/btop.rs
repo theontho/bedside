@@ -42,7 +42,22 @@ pub struct Plan {
     /// h = 0 when absent (no GPU / no power data, or no room when narrow)
     pub gpu: Rect,
     pub power: Rect,
+    /// process and sensors boxes (h = 0 when absent or toggled off)
+    pub procs: Rect,
+    pub sensors: Rect,
     pub footer_y: usize,
+}
+
+/// Which boxes exist. `flip` is the `o` key: it turns the process and
+/// sensors boxes off where they are on by default (wide, narrow, strip) and
+/// on where they are off (medium, where they take the net and disks areas).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Opts {
+    pub has_gpu: bool,
+    pub has_power: bool,
+    pub procs: bool,
+    pub sensors: bool,
+    pub flip: bool,
 }
 
 /// Smallest terminal the btop view draws on; smaller ones use classic.
@@ -54,14 +69,47 @@ pub fn fits(w: usize, h: usize) -> bool {
 /// their content: a value that adds or drops a line moves nothing, so the
 /// layout is sticky by construction.
 pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) -> Plan {
+    plan_with(w, h, Opts { has_gpu, has_power, ..Opts::default() })
+}
+
+/// The kind of layout a size gets (the `o` key's meaning depends on it).
+pub fn kind_of(w: usize, h: usize) -> Kind {
+    if h < 6 {
+        Kind::Ticker
+    } else if h < 24 && w >= 48 {
+        Kind::Strip
+    } else if w >= 150 {
+        Kind::Wide
+    } else if w >= 100 {
+        Kind::Medium
+    } else if h < 12 {
+        Kind::Strip
+    } else {
+        Kind::Narrow
+    }
+}
+
+fn empty_plan(kind: Kind, footer_y: usize) -> Plan {
+    let r0 = Rect::default();
+    Plan { kind, cpu: r0, mem: r0, disks: r0, net: r0, gpu: r0, power: r0, procs: r0, sensors: r0, footer_y }
+}
+
+pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
+    let has_gpu = o.has_gpu;
+    let has_power = o.has_power;
+    let panels = (o.procs || o.sensors) && !has_gpu;
     let r0 = Rect::default();
     if h < 6 {
-        return Plan { kind: Kind::Ticker, cpu: r0, mem: r0, disks: r0, net: r0, gpu: r0, power: r0, footer_y: h };
+        return empty_plan(Kind::Ticker, h);
     }
     // short panes give the footer row to the boxes
     let avail = if h >= 12 { h - 1 } else { h };
+    let strip_o = if panels && !o.flip { o } else { Opts::default() };
     if h < 24 && w >= 48 {
-        return strip_plan(w, avail, has_power);
+        return strip_plan(w, avail, has_power, strip_o);
+    }
+    if w >= 150 && panels && !o.flip {
+        return wide_panels(w, avail, o);
     }
     let bottom = has_gpu || has_power;
     if w >= 100 {
@@ -70,7 +118,7 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) -> Plan {
         let rest = avail - ch;
         let mh = if bottom { rest * 52 / 100 } else { rest };
         let bh = rest - mh;
-        let mut p = Plan { kind: if wide { Kind::Wide } else { Kind::Medium }, cpu: Rect { w, h: ch, ..r0 }, mem: r0, disks: r0, net: r0, gpu: r0, power: r0, footer_y: avail };
+        let mut p = Plan { cpu: Rect { w, h: ch, ..r0 }, ..empty_plan(if wide { Kind::Wide } else { Kind::Medium }, avail) };
         if wide {
             let mw = w * 27 / 100;
             let dw = w * 30 / 100;
@@ -94,18 +142,33 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) -> Plan {
         } else if has_power {
             p.power = Rect { x: 0, y: by, w, h: bh };
         }
+        // medium with `o`: processes in the net area, sensors in the disks one
+        if !wide && panels && o.flip {
+            if o.procs {
+                p.procs = p.net;
+                p.net = r0;
+                if o.sensors {
+                    p.sensors = p.disks;
+                    p.disks = r0;
+                }
+            } else {
+                p.sensors = p.net;
+                p.net = r0;
+            }
+        }
         return p;
     }
     if h < 12 {
-        return strip_plan(w, avail, has_power);
+        return strip_plan(w, avail, has_power, strip_o);
     }
     // narrow: stacked; boxes join in priority order while their minimum
     // heights fit, then the rest is shared by weight
-    const ORDER: [usize; 6] = [0, 1, 3, 4, 5, 2]; // cpu mem net gpu power disks
-    const MINS: [usize; 6] = [8, 4, 4, 5, 5, 5]; // cpu mem disks net gpu power
-    const WEIGHTS: [usize; 6] = [30, 14, 12, 14, 15, 15];
-    let present = [true, true, true, true, has_gpu, has_power];
-    let mut on = [false; 6];
+    const ORDER: [usize; 8] = [0, 1, 3, 4, 5, 2, 6, 7]; // cpu mem net gpu power disks procs sensors
+    const MINS: [usize; 8] = [8, 4, 4, 5, 5, 5, 6, 5]; // cpu mem disks net gpu power procs sensors
+    const WEIGHTS: [usize; 8] = [30, 14, 12, 14, 15, 15, 24, 14];
+    let on_p = panels && !o.flip;
+    let present = [true, true, true, true, has_gpu, has_power, on_p && o.procs, on_p && o.sensors];
+    let mut on = [false; 8];
     let mut used = 0;
     for i in ORDER {
         if !present[i] || used + MINS[i] > avail {
@@ -114,34 +177,67 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) -> Plan {
         on[i] = true;
         used += MINS[i];
     }
-    let wsum: usize = (0..6).filter(|&i| on[i]).map(|i| WEIGHTS[i]).sum();
-    let mut hs = [0usize; 6];
+    let wsum: usize = (0..8).filter(|&i| on[i]).map(|i| WEIGHTS[i]).sum();
+    let mut hs = [0usize; 8];
     let mut left = avail - used;
-    for i in 0..6 {
+    for i in 0..8 {
         if on[i] {
             hs[i] = MINS[i] + (avail - used) * WEIGHTS[i] / wsum;
             left -= hs[i] - MINS[i];
         }
     }
     hs[0] += left; // rounding goes to the CPU box
-    let mut rects = [r0; 6];
+    let mut rects = [r0; 8];
     let mut y = 0;
-    for i in 0..6 {
+    for i in 0..8 {
         rects[i] = Rect { x: 0, y, w: if on[i] { w } else { 0 }, h: hs[i] };
         y += hs[i];
     }
-    Plan { kind: Kind::Narrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], power: rects[5], footer_y: avail }
+    Plan { kind: Kind::Narrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], power: rects[5], procs: rects[6], sensors: rects[7], footer_y: avail }
+}
+
+/// Wide with the process and sensors boxes: cpu on top; on the left a row
+/// of mem | disks | net and a row of power | sensors; processes take the
+/// right 36% at full height.
+fn wide_panels(w: usize, avail: usize, o: Opts) -> Plan {
+    let ch = (avail * 34 / 100).max(10);
+    let rest = avail - ch;
+    let pw = if o.procs { w * 36 / 100 } else { 0 };
+    let lw = w - pw;
+    let row2 = o.has_power || o.sensors;
+    let mh = if row2 { rest * 48 / 100 } else { rest };
+    let bh = rest - mh;
+    let mut p = Plan { cpu: Rect { x: 0, y: 0, w, h: ch }, ..empty_plan(Kind::Wide, avail) };
+    let mw = lw * 32 / 100;
+    let dw = lw * 32 / 100;
+    p.mem = Rect { x: 0, y: ch, w: mw, h: mh };
+    p.disks = Rect { x: mw, y: ch, w: dw, h: mh };
+    p.net = Rect { x: mw + dw, y: ch, w: lw - mw - dw, h: mh };
+    let by = ch + mh;
+    if o.has_power && o.sensors {
+        let ww = lw * 38 / 100;
+        p.power = Rect { x: 0, y: by, w: ww, h: bh };
+        p.sensors = Rect { x: ww, y: by, w: lw - ww, h: bh };
+    } else if o.has_power {
+        p.power = Rect { x: 0, y: by, w: lw, h: bh };
+    } else if o.sensors {
+        p.sensors = Rect { x: 0, y: by, w: lw, h: bh };
+    }
+    if o.procs {
+        p.procs = Rect { x: lw, y: ch, w: pw, h: rest };
+    }
+    p
 }
 
 /// One row of boxes, full height: cpu, mem, disks, net, power from the left.
 /// Boxes join in priority order (cpu mem net power disks) while their
 /// minimum widths fit; the spare width is shared by weight.
-fn strip_plan(w: usize, avail: usize, has_power: bool) -> Plan {
-    const MINS: [usize; 5] = [30, 22, 22, 22, 24]; // cpu mem disks net power
-    const WEIGHTS: [usize; 5] = [60, 16, 12, 14, 14];
-    const ORDER: [usize; 5] = [0, 1, 3, 4, 2];
-    let present = [true, true, true, true, has_power];
-    let mut on = [false; 5];
+fn strip_plan(w: usize, avail: usize, has_power: bool, o: Opts) -> Plan {
+    const MINS: [usize; 7] = [30, 22, 22, 22, 24, 44, 28]; // cpu mem disks net power procs sensors
+    const WEIGHTS: [usize; 7] = [60, 16, 12, 14, 14, 40, 18];
+    const ORDER: [usize; 7] = [0, 1, 3, 4, 2, 5, 6];
+    let present = [true, true, true, true, has_power, o.procs, o.sensors];
+    let mut on = [false; 7];
     let mut used = 0;
     for i in ORDER {
         if !present[i] || (i != 0 && used + MINS[i] > w) {
@@ -150,11 +246,11 @@ fn strip_plan(w: usize, avail: usize, has_power: bool) -> Plan {
         on[i] = true;
         used += MINS[i].min(w);
     }
-    let wsum: usize = (0..5).filter(|&i| on[i]).map(|i| WEIGHTS[i]).sum();
+    let wsum: usize = (0..7).filter(|&i| on[i]).map(|i| WEIGHTS[i]).sum();
     let spare = w.saturating_sub(used);
-    let mut ws = [0usize; 5];
+    let mut ws = [0usize; 7];
     let mut left = spare;
-    for i in 0..5 {
+    for i in 0..7 {
         if on[i] {
             let extra = spare * WEIGHTS[i] / wsum;
             ws[i] = MINS[i].min(w) + extra;
@@ -162,13 +258,13 @@ fn strip_plan(w: usize, avail: usize, has_power: bool) -> Plan {
         }
     }
     ws[0] += left;
-    let mut rects = [Rect::default(); 5];
+    let mut rects = [Rect::default(); 7];
     let mut x = 0;
-    for i in 0..5 {
+    for i in 0..7 {
         rects[i] = Rect { x, y: 0, w: ws[i], h: if on[i] { avail } else { 0 } };
         x += ws[i];
     }
-    Plan { kind: Kind::Strip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: Rect::default(), power: rects[4], footer_y: avail }
+    Plan { kind: Kind::Strip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: Rect::default(), power: rects[4], procs: rects[5], sensors: rects[6], footer_y: avail }
 }
 
 /// Under 6 rows: no boxes, one line each for CPU, GPUs, RAM and net/power,
@@ -223,42 +319,42 @@ fn draw_ticker(st: &State, s: &mut Screen) {
 // ---------------------------------------------------------------- colours
 
 /// The theme in use (btheme::load reads the user's btop.conf and theme).
-fn t() -> btheme::Theme {
+pub(crate) fn t() -> btheme::Theme {
     btheme::cur()
 }
-fn st_(k: Ink) -> Style {
+pub(crate) fn st_(k: Ink) -> Style {
     Style::ink(k)
 }
 /// Default fg/bg are painted with main_fg/main_bg after the frame is drawn,
 /// so `PLAIN` is the theme's main text colour.
-const PLAIN: Style = Style::PLAIN;
+pub(crate) const PLAIN: Style = Style::PLAIN;
 const BOLD: Style = Style::BOLD;
-fn title_st() -> Style {
+pub(crate) fn title_st() -> Style {
     Style { fg: t().title, bold: true, ..PLAIN }
 }
-fn hi_st() -> Style {
+pub(crate) fn hi_st() -> Style {
     Style { fg: t().hi_fg, bold: true, ..PLAIN }
 }
-fn gtext() -> Style {
+pub(crate) fn gtext() -> Style {
     st_(t().graph_text)
 }
 fn div_st() -> Style {
     st_(t().div_line)
 }
-fn inactive() -> Style {
+pub(crate) fn inactive() -> Style {
     st_(t().inactive_fg)
 }
 fn warn_st() -> Style {
     st_(t().available.e)
 }
 /// Number coloured by value on the cpu gradient (btop colours percentages so).
-fn pct_style(p: Option<f64>) -> Style {
+pub(crate) fn pct_style(p: Option<f64>) -> Style {
     match p {
         Some(v) => st_(t().cpu.at(v / 100.0)),
         None => inactive(),
     }
 }
-fn temp_style(c: f64) -> Style {
+pub(crate) fn temp_style(c: f64) -> Style {
     st_(t().temp.at(c / 100.0))
 }
 fn blend(a: Ink, b: Ink) -> Ink {
@@ -361,7 +457,7 @@ thread_local! {
 }
 pub const BARE_BELOW: usize = 40;
 
-fn bare() -> bool {
+pub(crate) fn bare() -> bool {
     BARE.with(Cell::get)
 }
 
@@ -398,7 +494,7 @@ pub(crate) fn frame(s: &mut Screen, r: Rect, col: Ink) {
 }
 
 /// btop's box: frame plus "─┐cpu┌─" (title bold); returns the inner region.
-fn box_(s: &mut Screen, r: Rect, col: Ink, title: &str) -> Reg {
+pub(crate) fn box_(s: &mut Screen, r: Rect, col: Ink, title: &str) -> Reg {
     let g = Reg { r };
     if r.w < 4 || r.h < 2 {
         return g.sub(0, 0, 0, 0);
@@ -562,48 +658,124 @@ pub fn uptime_str(secs: i64) -> super::SBuf<32> {
     if d > 0 { sf!(32, "up {d}d {h:02}:{m:02}") } else { sf!(32, "up {h:02}:{m:02}") }
 }
 
-/// The first `n` bytes of `s`, cut back to a char boundary.
+/// The first `n` codepoints of `s`.
 fn cut(s: &str, n: usize) -> &str {
     super::cut(s, n)
 }
 
 // ---------------------------------------------------------------- frame
 
-pub(crate) fn draw(st: &State, s: &mut Screen) {
+pub(crate) fn draw(st: &mut State, s: &mut Screen) {
+    // a page taller than the window only where draw_paged says so
+    st.vmax = 0;
+    st.vpage = 0;
     if let Some(lm) = st.loading_msg() {
         return draw_loading(st, s, &lm);
     }
-    let pw = st.power(&|n| st.dir.get(n));
     // presence from the series directory, not from this sample's values
     let has_power = st.dir.names.iter().any(|n| {
         let b = n.as_bytes();
         n.starts_with("p.") || (b.len() > 3 && b[1].is_ascii_digit() && n.ends_with(".pw"))
     });
     // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
-    let p = plan(s.w, s.h, false, has_power);
+    let o = st.box_opts(has_power);
+    let p = plan_with(s.w, s.h, o);
+    st.pv.want_procs = false;
+    st.pv.want_sensors = false;
     BARE.with(|b| b.set(s.w < BARE_BELOW && p.kind == Kind::Narrow));
     if p.kind == Kind::Ticker {
         return draw_ticker(st, s);
     }
-    cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90));
-    if p.mem.h > 0 {
-        mem_box(st, s, p.mem);
+    if p.kind == Kind::Narrow
+        && let Some(tp) = tall_plan(s.w, p.footer_y, o)
+    {
+        return draw_paged(st, s, tp, p.footer_y);
     }
-    if p.disks.h > 0 {
-        disk_box(st, s, p.disks);
-    }
-    if p.net.h > 0 {
-        net_box(st, s, p.net);
-    }
-    if p.power.h > 0 {
-        power_box(st, s, p.power, &pw);
-    }
+    st.vscroll = 0;
+    draw_boxes(st, s, p);
     st.footer(s, p.footer_y, s.w);
     paint_theme(s);
 }
 
+fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
+    {
+        let st: &State = st;
+        let pw = st.power(&|n| st.dir.get(n));
+        cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90));
+        if p.mem.h > 0 {
+            mem_box(st, s, p.mem);
+        }
+        if p.disks.h > 0 {
+            disk_box(st, s, p.disks);
+        }
+        if p.net.h > 0 {
+            net_box(st, s, p.net);
+        }
+        if p.power.h > 0 {
+            power_box(st, s, p.power, &pw);
+        }
+    }
+    if p.procs.h > 0 {
+        super::panels::proc_box(st, s, p.procs);
+    }
+    if p.sensors.h > 0 {
+        super::panels::sensors_box(st, s, p.sensors);
+    }
+}
+
+/// Heights a stacked box needs to be readable (cpu mem disks net gpu power
+/// procs sensors). A narrow window that cannot give every present box this
+/// much (a phone in portrait, a short split) gets a page this tall that
+/// scrolls, instead of dropping or squeezing boxes.
+const TALL_H: [usize; 8] = [14, 8, 7, 8, 9, 9, 14, 9];
+
+/// The narrow plan as a page taller than `avail` rows, or None when the
+/// boxes fit (the normal narrow plan is used). Depends on the size and the
+/// boxes present only, like every plan.
+pub fn tall_plan(w: usize, avail: usize, o: Opts) -> Option<Plan> {
+    let panels = (o.procs || o.sensors) && !o.has_gpu && !o.flip;
+    let present = [true, true, true, true, o.has_gpu, o.has_power, panels && o.procs, panels && o.sensors];
+    let total: usize = present.iter().zip(TALL_H).map(|(&on, th)| if on { th } else { 0 }).sum();
+    if total <= avail {
+        return None;
+    }
+    let mut rects = [Rect::default(); 8];
+    let mut y = 0;
+    for i in 0..8 {
+        let hh = if present[i] { TALL_H[i] } else { 0 };
+        rects[i] = Rect { x: 0, y, w: if present[i] { w } else { 0 }, h: hh };
+        y += hh;
+    }
+    Some(Plan { kind: Kind::Narrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], power: rects[5], procs: rects[6], sensors: rects[7], footer_y: total })
+}
+
+/// Draw the tall page off screen, then show its rows from st.vscroll.
+fn draw_paged(st: &mut State, s: &mut Screen, tp: Plan, avail: usize) {
+    let w = s.w;
+    let total = tp.footer_y;
+    let mut v = std::mem::take(&mut st.vscr);
+    v.resize_grid(w, total);
+    st.vmax = total - avail;
+    st.vpage = avail;
+    st.vscroll = st.vscroll.min(st.vmax);
+    v.clear();
+    v.clipped = 0;
+    st.hits.dy = st.vscroll;
+    st.hits.clip_h = avail;
+    draw_boxes(st, &mut v, tp);
+    paint_theme(&mut v);
+    st.hits.dy = 0;
+    st.hits.clip_h = usize::MAX;
+    s.clipped += v.clipped;
+    let from = st.vscroll * w;
+    s.back[..avail * w].copy_from_slice(&v.back[from..from + avail * w]);
+    st.vscr = v;
+    st.footer(s, avail, w);
+    paint_theme(s);
+}
+
 /// Box frames with the message in each body until the host's data arrives.
-fn draw_loading(st: &State, s: &mut Screen, msg: &str) {
+fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
     let p = plan(s.w, s.h, false, false);
     BARE.with(|b| b.set(s.w < BARE_BELOW && p.kind == Kind::Narrow));
     if p.kind == Kind::Ticker {
@@ -1129,7 +1301,8 @@ fn cpu_graph(st: &State, s: &mut Screen, g: Reg, ng: usize) {
         && let Some(boot) = st.info.num("boot")
     {
         let now = if st.last_t > 0 { st.last_t } else { sys::now() };
-        let u = sf!(40, " {}", uptime_str(now - boot as i64));
+        // boot comes from the daemon: 1e300 or -1e300 must not overflow
+        let u = sf!(40, " {}", uptime_str(now.saturating_sub(boot as i64)));
         if h >= 3 && w > ulen(&u) + 2 {
             g.text(s, 0, h - 1, &u, gtext());
         }
@@ -1660,7 +1833,7 @@ fn disk_box(st: &State, s: &mut Screen, r: Rect) {
     const MAX_ENTS: usize = 24;
     let mut ents: Vec<DiskEnt> = Vec::new();
     // the only disk, when filesystems do not name theirs (macOS)
-    let disks: Vec<&str> = d.names.iter().filter(|n| n.starts_with("d.") && n.ends_with(".u")).map(|n| &n[2..n.len() - 2]).collect();
+    let disks: Vec<&str> = d.names.iter().filter(|n| n.starts_with("d.") && n.ends_with(".u") && n.len() >= 4).map(|n| &n[2..n.len() - 2]).collect();
     let only_disk = if disks.len() == 1 { Some(disks[0]) } else { None };
     for name in &d.names {
         if ents.len() + 2 >= MAX_ENTS {
@@ -1988,7 +2161,7 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::{Dir, Mode, ViewStyle, jobsview};
     use super::*;
     use crate::config::{Config, Host};
@@ -2022,7 +2195,49 @@ mod tests {
                     assert!(p.disks.h > 0 && (p.gpu.h > 0) == hg && (p.power.h > 0) == hp);
                 }
             }
+            // with the process and sensors boxes, both ways of the `o` key
+            let opts = [
+                Opts { has_power: true, procs: true, sensors: true, ..Opts::default() },
+                Opts { procs: true, ..Opts::default() },
+                Opts { has_power: true, sensors: true, ..Opts::default() },
+            ];
+            for o0 in opts {
+                for flip in [false, true] {
+                    let o = Opts { flip, ..o0 };
+                    let p = plan_with(w, h, o);
+                    let mut cover = vec![0u8; 200 * 60];
+                    for r in [p.cpu, p.mem, p.disks, p.net, p.gpu, p.power, p.procs, p.sensors] {
+                        if r.h == 0 || r.w == 0 {
+                            continue;
+                        }
+                        assert!(r.w >= 4 && r.h >= 3, "{w}x{h} {o:?}");
+                        assert!(r.x + r.w <= w && r.y + r.h <= p.footer_y);
+                        for y in r.y..r.y + r.h {
+                            for x in r.x..r.x + r.w {
+                                cover[y * 200 + x] += 1;
+                            }
+                        }
+                    }
+                    for y in 0..p.footer_y {
+                        for x in 0..w {
+                            assert_eq!(cover[y * 200 + x], 1, "{w}x{h} {o:?} at {x},{y}");
+                        }
+                    }
+                    let on = p.procs.h > 0 || p.sensors.h > 0;
+                    match p.kind {
+                        // wide: on unless toggled off; medium: off unless toggled on
+                        Kind::Wide => assert_eq!(!flip, on),
+                        Kind::Medium => assert_eq!(flip, on),
+                        _ => assert!(!flip || !on),
+                    }
+                }
+            }
         }
+        // narrow 60x40 has room for the process box after the others
+        assert!(plan_with(60, 40, Opts { has_power: true, procs: true, sensors: true, ..Opts::default() }).procs.h >= 6);
+        // a strip 200 wide takes both
+        let sp = plan_with(200, 14, Opts { has_power: true, procs: true, sensors: true, ..Opts::default() });
+        assert!(sp.procs.h > 0 && sp.sensors.h > 0);
         assert_eq!(plan(200, 55, true, true).kind, Kind::Wide);
         assert_eq!(plan(160, 50, true, true).kind, Kind::Wide);
         assert_eq!(plan(120, 40, true, true).kind, Kind::Medium);
@@ -2086,6 +2301,21 @@ mod tests {
         st
     }
 
+    /// A host that offers processes and sensors, with answers in hand.
+    pub(crate) fn fake_panels(st: &mut State) {
+        let cur = st.info.0.clone();
+        st.info.set(format!("{cur}procs=cpu,mem,disk,energy\nsensors=1\n").as_bytes());
+        let mut pb = String::from("sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=37\nwindow=2.00\n\n");
+        for i in 0..60usize {
+            pb.push_str(&format!("{}\tsecretuser\t{}.5\t{}\t{}\t{}\t-\t-\t{}.25\tsshd-session\t/usr/sbin/sshd-session --token=hunter2 -D\n", 1000 + i, 99 - i, (60 - i) * 1048576, i * 4096, i * 512, i % 7));
+        }
+        st.pv.on_procs(pb.as_bytes());
+        let sens = "t=1\n\ncpu\tk10temp Tctl\tC\t71.50\t95\ncpu\tk10temp Tccd1\tC\t68.00\ngpu\tRTX 3090 temperature\tC\t55\ndrives\tnvme0 Composite\tC\t41.85\t84.85\n\
+                    board\tgigabyte_wmi temp1\tC\t38\nfans\tnct6798 fan2\trpm\t1203\t2400\nvoltage\tnct6798 in0\tV\t1.218\npower\tCPU package\tW\t45.20\n\
+                    battery\tCharge\t%\t80\t100\nbattery\tState\t\tcharging\nbattery\tTime to full\tmin\t75\nother\tacpitz temp1\tC\t16.80\n";
+        st.pv.on_sensors(sens.as_bytes());
+    }
+
     #[test]
     fn btop_layout_writes_stay_inside_their_boxes_at_every_size() {
         let cfg = Config::default();
@@ -2095,24 +2325,159 @@ mod tests {
             (200, 10), (160, 12), (120, 16), (100, 8), (60, 20), (48, 6), (24, 50), (34, 40), (16, 30), (30, 12), (120, 4), (80, 3), (20, 2),
         ];
         for mac in [false, true] {
-            let mut st = fake_state(&cfg, mac);
-            let mut s = Screen::default();
-            for (w, h) in sizes {
-                s.resize(w, h);
-                s.clear();
-                s.clipped = 0;
-                st.draw(&mut s);
-                assert_eq!(s.clipped, 0, "clipped writes at {w}x{h} mac={mac}");
-                // the CPU box has its rounded corner and the last row is used
-                // (footer, or a box bottom in short panes); the ticker is unboxed
-                let want = if w < BARE_BELOW && h >= 6 && plan(w, h, false, true).kind == Kind::Narrow { '─' } else { '╭' };
-                if h >= 6 {
-                    assert_eq!(s.back[0].ch, want, "{w}x{h}");
+            // 0: an old daemon (no panels); 1: panels as default; 2: `o` pressed
+            for pmode in 0..3 {
+                let mut st = fake_state(&cfg, mac);
+                if pmode > 0 {
+                    fake_panels(&mut st);
                 }
-                if h >= 6 && w >= BARE_BELOW {
-                    assert_ne!(s.back[(h - 1) * w].ch, ' ', "{w}x{h}");
+                st.panels_flip = pmode == 2;
+                let mut s = Screen::default();
+                for (w, h) in sizes {
+                    s.resize(w, h);
+                    // a page taller than the window is checked at every position
+                    st.vscroll = 0;
+                    let mut seen_procs = false;
+                    let mut seen_sensors = false;
+                    loop {
+                        s.clear();
+                        s.clipped = 0;
+                        st.draw(&mut s);
+                        assert_eq!(s.clipped, 0, "clipped writes at {w}x{h} mac={mac} panels={pmode} scroll={}", st.vscroll);
+                        // the CPU box has its rounded corner and the last row is used
+                        // (footer, or a box bottom in short panes); the ticker is unboxed
+                        let want = if w < BARE_BELOW && h >= 6 && plan(w, h, false, true).kind == Kind::Narrow { '─' } else { '╭' };
+                        if h >= 6 && st.vscroll == 0 {
+                            assert_eq!(s.back[0].ch, want, "{w}x{h}");
+                        }
+                        if h >= 6 && w >= BARE_BELOW {
+                            assert_ne!(s.back[(h - 1) * w].ch, ' ', "{w}x{h}");
+                        }
+                        seen_procs |= screen_has(&s, "sshd-session");
+                        seen_sensors |= screen_has(&s, "cpu");
+                        if st.vscroll >= st.vmax {
+                            break;
+                        }
+                        st.vscroll = (st.vscroll + 3).min(st.vmax);
+                    }
+                    // the boxes show their rows wherever the layout gave them room
+                    let p = plan_with(w, h, st.box_opts(true));
+                    if p.procs.h >= 4 && p.procs.w >= 30 {
+                        assert!(seen_procs, "no process rows at {w}x{h} mac={mac} panels={pmode}");
+                    }
+                    if p.sensors.h >= 3 && p.sensors.w >= 24 {
+                        assert!(seen_sensors, "no sensors at {w}x{h} mac={mac} panels={pmode}");
+                    }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn process_box_sort_keys_scrolling_only_offered_keys_shown() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        s.clear();
+        st.draw(&mut s);
+        assert!(st.pv.want_procs && st.pv.want_sensors);
+        assert!(screen_has(&s, "c cpu"));
+        assert!(screen_has(&s, "e energy"));
+        assert!(!screen_has(&s, "n net")); // not offered by this host
+        assert!(screen_has(&s, "W est"));
+        assert!(screen_has(&s, "37 other users"));
+        assert!(screen_has(&s, "↑↓ 1-"));
+        // keys: m sorts by memory, n (not offered) does nothing, ↓ scrolls
+        assert!(st.pv.on_key(b'm', &st.info));
+        assert!(!st.pv.on_key(b'n', &st.info));
+        assert_eq!(st.pv.key, crate::procs::Key::Mem);
+        st.pv.scroll_by(5);
+        assert_eq!(st.pv.scroll, 5);
+        st.pv.scroll_by(-100);
+        assert_eq!(st.pv.scroll, 0);
+        st.pv.scroll_by(10_000); // clamped to the last page
+        assert!(st.pv.scroll + st.pv.visible <= 412);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+    }
+
+    #[test]
+    fn classic_and_fleet_views_do_not_ask_for_processes_or_sensors() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, true);
+        fake_panels(&mut st);
+        st.style = ViewStyle::Classic;
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        st.pv.want_procs = false;
+        st.pv.want_sensors = false;
+        s.clear();
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && !st.pv.want_sensors);
+    }
+
+    #[test]
+    fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
+        // regression (Zig): want_procs was reset only when the btop view drew,
+        // so after `b` (classic) or `j` (jobs) the TUI kept asking every
+        // interval; here a loading screen kept the last frame's flags
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        st.draw(&mut s);
+        assert!(st.pv.want_procs && st.pv.want_sensors);
+        st.style = ViewStyle::Classic;
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && !st.pv.want_sensors);
+        // the sort keys do nothing in the classic view
+        let key = st.pv.key;
+        st.on_keys(b"m");
+        assert_eq!(st.pv.key, key);
+        st.style = ViewStyle::Btop;
+        st.draw(&mut s);
+        assert!(st.pv.want_procs);
+        st.show_jobs = true;
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && !st.pv.want_sensors);
+        st.show_jobs = false;
+        // `o` hides the boxes
+        st.panels_flip = true;
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && !st.pv.want_sensors);
+        st.panels_flip = false;
+        st.draw(&mut s);
+        assert!(st.pv.want_procs);
+        // too small to draw anything
+        s.resize(10, 1);
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && !st.pv.want_sensors);
+    }
+
+    #[test]
+    fn process_box_below_35_columns_the_header_lines_up_with_the_rows() {
+        // regression (Zig, copied here): without the pid column the header
+        // drew its titles from x = 0 and then wrote "Program" over them
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        let mut s = Screen::default();
+        for w in [22, 28, 30, 34, 36, 40, 60] {
+            s.resize(w, 12);
+            s.clear();
+            super::super::panels::proc_box(&mut st, &mut s, Rect { x: 0, y: 0, w, h: 12 });
+            let row = |y: usize| -> String { s.back[y * s.w..(y + 1) * s.w].iter().map(|c| if c.ch.is_ascii() { c.ch } else { '?' }).collect() };
+            let (head, first) = (row(1), row(2));
+            // fake_panels' first row: cpu 99.5, name sshd-session
+            assert_eq!(head.find("Cpu%"), first.find("99.5"), "width {w}: {head:?} / {first:?}");
+            assert!(head.find("Cpu%").is_some());
+            assert_eq!(head.find("Program"), first.find("sshd-session"), "width {w}: {head:?} / {first:?}");
+            assert!(head.find("Program").is_some());
         }
     }
 

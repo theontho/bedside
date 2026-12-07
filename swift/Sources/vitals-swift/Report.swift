@@ -77,6 +77,8 @@ final class Source {
             if f.series.count != names.count { throw VError.corrupt }
             return f
         }
+        // the daemon's limits: a huge --since must not allocate gigabytes
+        if let e = checkQuery(start, end, step, names) { throw VError(e) }
         let tier = pickTier(cfg.tiers, start, step, now())
         var res = QueryResult(names, start, end, step, tier.name)
         queryFiles(cfg.dataDir, tier, &res)
@@ -350,7 +352,9 @@ func jobsReport(_ cfg: Config, _ host: String?, _ sinceArg: String?, _ by: Strin
         out.put("\n")
         return
     }
-    let v = try JSON.parse(text)
+    // the reply comes from the socket or the network: anything but an
+    // object is Corrupt
+    guard let v = try? JSON.parse(text), case .obj = v else { throw VError.corrupt }
     var keyField: String? = nil
     if let b = by {
         if b == "label" || b == "as" || b == "repo" {
@@ -454,6 +458,8 @@ func exportCsv(_ cfg: Config, _ host: String?, _ sinceArg: String?, _ untilArg: 
     step = max(step, src.interval)
     if span / Int64(step) > 200_000 { step = pickStep(src.interval, span, 200_000) }
     let start = startRaw - modFloor(startRaw, Int64(step))
+    // before the columns are allocated (daemon or not)
+    if let e = checkQuery(start, end, step, []) { throw VError(e) }
     var names: [String] = []
     if let list = seriesArg {
         names = list.split(separator: ",").map(String.init)

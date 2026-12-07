@@ -28,6 +28,8 @@ void config_defaults(config_t *c) {
     c->plug.url = xstrdup("");
     c->plug.interval = 10;
     c->jobs = true;
+    c->mouse = true;
+    c->proc_args = xstrdup("local");
     c->style = xstrdup("btop");
     c->mem_graphs = xstrdup("merged");
     c->btop_theme = xstrdup("");
@@ -49,6 +51,7 @@ void config_free(config_t *c) {
     free(c->agent_coord_dir);
     free(c->cgroup_root);
     free(c->style);
+    free(c->proc_args);
     free(c->mem_graphs);
     free(c->btop_theme);
     memset(c, 0, sizeof *c);
@@ -223,6 +226,7 @@ int config_apply(config_t *c, const char *text) {
             } else if (K("cgroup_root")) set(&c->cgroup_root, val);
             else if (K("jobs")) c->jobs = strcmp(val, "false") != 0;
             else if (K("style")) set(&c->style, val);
+            else if (K("mouse")) c->mouse = strcmp(val, "false") != 0;
             else if (K("mem_graphs")) set(&c->mem_graphs, val);
             else if (K("btop_theme")) {
                 free(c->btop_theme);
@@ -253,7 +257,7 @@ int config_apply(config_t *c, const char *text) {
                 c->socket = expand(val);
             } else if (K("listen")) {
                 parse_array(&c->listen, val_raw);
-            }
+            } else if (K("proc_args")) set(&c->proc_args, val);
         } else if (!strcmp(section, "hosts")) {
             hosts = xrealloc(hosts, (nhosts + 1) * sizeof *hosts);
             hosts[nhosts].name = xstrdup(key);
@@ -327,7 +331,8 @@ int config_load(config_t *c, const char *path) {
     if (rc == -ENOENT && !path) {
         rc = 0;
     } else if (rc) {
-        eprint("vitals: config: %s: %s\n", p, strerror(-rc));
+        /* the name Zig prints (its sys.Error from readFileAlloc) */
+        eprint("vitals: config: %s\n", rc == -ENOENT ? "NotFound" : rc == -EACCES || rc == -EPERM ? "Access" : "Sys");
         free(p);
         buf_free(&text);
         return -1;

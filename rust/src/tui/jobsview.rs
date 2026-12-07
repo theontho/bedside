@@ -209,7 +209,7 @@ impl View {
             }
             s.text(0, y, r.name(), Style::BOLD, name_w);
             let x = name_w + 1;
-            s.text(x, y, &sf!(256, "{} {}", r.who, r.lease), Style::DIM, w.saturating_sub(x));
+            s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", r.who, r.lease)), Style::DIM, w.saturating_sub(x));
             let wall = dur(r.wall);
             if w > wall.len() {
                 s.text(w - wall.len(), y, &wall, Style::DIM, wall.len());

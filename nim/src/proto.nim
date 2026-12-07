@@ -15,11 +15,15 @@ const
   reqQuery* = 'q'
   reqJobs* = 'j'
   reqJobSeries* = 'k'
+  reqProcs* = 'p'
+  reqSensors* = 'n'
   respInfo* = 'I'
   respDirectory* = 'D'
   respLive* = 'L'
   respResult* = 'R'
   respJobs* = 'J'
+  respProcs* = 'P'
+  respSensors* = 'N'
   respErr* = 'E'
 
 type
@@ -100,6 +104,20 @@ proc resultToFrame*(res: QResult): RFrame =
   encodeResult(b, res)
   decodeResult(b.toOpenArray(5, b.len - 1))
 
+proc checkQuery*(start, stop: int64, step: uint32, names: openArray[string]): string =
+  ## Zig proto.checkQuery: "" when a query may be answered, else BadRange or
+  ## TooLarge. No arithmetic on extreme times, and the answer must fit in one
+  ## frame. The CLI applies it too when it reads the data files itself.
+  if not saneTime(start) or not saneTime(stop) or stop <= start: return "BadRange"
+  let st = int64(max(step, 1'u32))
+  let span = stop - start
+  if span div st > 200_000: return "BadRange"
+  let nb = (span + st - 1) div st
+  var size = 1'i64 + 8 + 4 + 4 + 2 + 3 + 2
+  for nm in names: size += 2 + int64(nm.len) + 4 + nb * 16
+  if size > int64(maxFrame): return "TooLarge"
+  ""
+
 proc encodeQuery*(b: var string, start, stop: int64, step: uint32, names: openArray[string]) =
   let at = frameBegin(b, reqQuery)
   b.addI64(start)
@@ -177,6 +195,7 @@ type
     fd*: cint
     inp*: string
     start*: int
+    broken*: bool   ## a write failed (EPIPE: the daemon closed first)
 
 proc initConn*(fd: cint): Conn = Conn(fd: fd)
 
@@ -185,7 +204,10 @@ proc close*(c: var Conn) =
     discard posix.close(c.fd)
     c.fd = -1
 
-proc send*(c: var Conn, data: openArray[char]): bool = writeAllFd(c.fd, data)
+proc send*(c: var Conn, data: openArray[char]): bool =
+  ## False (and the connection marked broken) when the write fails.
+  result = writeAllFd(c.fd, data)
+  if not result: c.broken = true
 
 proc pollFrame*(c: var Conn, ty: var char, payload: var Slice[int]): bool =
   ## True with the next complete buffered frame: payload is the index range

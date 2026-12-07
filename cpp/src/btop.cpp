@@ -16,12 +16,15 @@ size_t maxz(size_t a, size_t b) { return a > b ? a : b; }
 
 // ------------------------------------------------------------ plan
 
-BPlan strip_plan(size_t w, size_t avail, bool has_power) {
-    static constexpr size_t mins[5] = {30, 22, 22, 22, 24};  // cpu mem disks net power
-    static constexpr size_t weights[5] = {60, 16, 12, 14, 14};
-    static constexpr size_t order[5] = {0, 1, 3, 4, 2};
-    bool present[5] = {true, true, true, true, has_power};
-    bool on[5] = {};
+// One row of boxes, full height: cpu, mem, disks, net, power, procs,
+// sensors from the left. Boxes join in priority order while their minimum
+// widths fit; the spare width is shared by weight.
+BPlan strip_plan(size_t w, size_t avail, bool has_power, const BoxOpts& o) {
+    static constexpr size_t mins[7] = {30, 22, 22, 22, 24, 44, 28};  // cpu mem disks net power procs sensors
+    static constexpr size_t weights[7] = {60, 16, 12, 14, 14, 40, 18};
+    static constexpr size_t order[7] = {0, 1, 3, 4, 2, 5, 6};
+    bool present[7] = {true, true, true, true, has_power, o.procs, o.sensors};
+    bool on[7] = {};
     size_t used = 0;
     for (size_t i : order) {
         if (!present[i] || (i != 0 && used + mins[i] > w)) continue;
@@ -29,21 +32,21 @@ BPlan strip_plan(size_t w, size_t avail, bool has_power) {
         used += minz(mins[i], w);
     }
     size_t wsum = 0;
-    for (size_t i = 0; i < 5; i++)
+    for (size_t i = 0; i < 7; i++)
         if (on[i]) wsum += weights[i];
     size_t spare = subz(w, used);
-    size_t ws[5] = {};
+    size_t ws[7] = {};
     size_t left = spare;
-    for (size_t i = 0; i < 5; i++)
+    for (size_t i = 0; i < 7; i++)
         if (on[i]) {
             size_t extra = spare * weights[i] / wsum;
             ws[i] = minz(mins[i], w) + extra;
             left -= extra;
         }
     ws[0] += left;
-    Rect rects[5];
+    Rect rects[7];
     size_t x = 0;
-    for (size_t i = 0; i < 5; i++) {
+    for (size_t i = 0; i < 7; i++) {
         rects[i] = Rect{x, 0, ws[i], on[i] ? avail : 0};
         x += ws[i];
     }
@@ -54,7 +57,62 @@ BPlan strip_plan(size_t w, size_t avail, bool has_power) {
     p.disks = rects[2];
     p.net = rects[3];
     p.power = rects[4];
+    p.procs = rects[5];
+    p.sensors = rects[6];
     p.footer_y = avail;
+    return p;
+}
+
+// Wide with the process and sensors boxes: cpu on top; on the left a row of
+// mem | disks | net and a row of power | sensors; processes take the right
+// 36% at full height.
+BPlan wide_panels(size_t w, size_t avail, const BoxOpts& o) {
+    const size_t ch = maxz(10, avail * 34 / 100);
+    const size_t rest = avail - ch;
+    const size_t pw = o.procs ? w * 36 / 100 : 0;
+    const size_t lw = w - pw;
+    const bool row2 = o.has_power || o.sensors;
+    const size_t mh = row2 ? rest * 48 / 100 : rest;
+    const size_t bh = rest - mh;
+    BPlan p;
+    p.kind = BKind::Wide;
+    p.cpu = Rect{0, 0, w, ch};
+    p.footer_y = avail;
+    const size_t mw = lw * 32 / 100, dw = lw * 32 / 100;
+    p.mem = Rect{0, ch, mw, mh};
+    p.disks = Rect{mw, ch, dw, mh};
+    p.net = Rect{mw + dw, ch, lw - mw - dw, mh};
+    const size_t by = ch + mh;
+    if (o.has_power && o.sensors) {
+        const size_t ww = lw * 38 / 100;
+        p.power = Rect{0, by, ww, bh};
+        p.sensors = Rect{ww, by, lw - ww, bh};
+    } else if (o.has_power) {
+        p.power = Rect{0, by, lw, bh};
+    } else if (o.sensors) {
+        p.sensors = Rect{0, by, lw, bh};
+    }
+    if (o.procs) p.procs = Rect{lw, ch, pw, rest};
+    return p;
+}
+
+// Heights a stacked box needs to be readable (cpu mem disks net gpu power
+// procs sensors): a narrow window that cannot give every present box this
+// much gets a page this tall that scrolls.
+constexpr size_t kTallH[8] = {14, 8, 7, 8, 9, 9, 14, 9};
+
+BPlan from8(BKind kind, const Rect (&r)[8], size_t footer_y) {
+    BPlan p;
+    p.kind = kind;
+    p.cpu = r[0];
+    p.mem = r[1];
+    p.disks = r[2];
+    p.net = r[3];
+    p.gpu = r[4];
+    p.power = r[5];
+    p.procs = r[6];
+    p.sensors = r[7];
+    p.footer_y = footer_y;
     return p;
 }
 
@@ -62,7 +120,25 @@ BPlan strip_plan(size_t w, size_t avail, bool has_power) {
 
 bool btop_fits(size_t w, size_t h) { return w >= 16 && h >= 2; }
 
+BKind btop_kind_of(size_t w, size_t h) {
+    if (h < 6) return BKind::Ticker;
+    if (h < 24 && w >= 48) return BKind::Strip;
+    if (w >= 150) return BKind::Wide;
+    if (w >= 100) return BKind::Medium;
+    if (h < 12) return BKind::Strip;
+    return BKind::Narrow;
+}
+
 BPlan btop_plan(size_t w, size_t h, bool has_gpu, bool has_power) {
+    BoxOpts o;
+    o.has_gpu = has_gpu;
+    o.has_power = has_power;
+    return btop_plan_with(w, h, o);
+}
+
+BPlan btop_plan_with(size_t w, size_t h, const BoxOpts& o) {
+    const bool has_gpu = o.has_gpu, has_power = o.has_power;
+    const bool panels = (o.procs || o.sensors) && !has_gpu;
     BPlan p;
     if (h < 6) {
         p.kind = BKind::Ticker;
@@ -70,7 +146,9 @@ BPlan btop_plan(size_t w, size_t h, bool has_gpu, bool has_power) {
         return p;
     }
     size_t avail = h >= 12 ? h - 1 : h;
-    if (h < 24 && w >= 48) return strip_plan(w, avail, has_power);
+    const BoxOpts none{};
+    if (h < 24 && w >= 48) return strip_plan(w, avail, has_power, panels && !o.flip ? o : none);
+    if (w >= 150 && panels && !o.flip) return wide_panels(w, avail, o);
     bool bottom = has_gpu || has_power;
     if (w >= 100) {
         bool wide = w >= 150;
@@ -109,14 +187,31 @@ BPlan btop_plan(size_t w, size_t h, bool has_gpu, bool has_power) {
         } else if (has_power) {
             p.power = Rect{0, by, w, bh};
         }
+        // medium with `o`: processes in the net area, sensors in the disks one
+        if (!wide && panels && o.flip) {
+            if (o.procs) {
+                p.procs = p.net;
+                p.net = Rect{};
+                if (o.sensors) {
+                    p.sensors = p.disks;
+                    p.disks = Rect{};
+                }
+            } else {
+                p.sensors = p.net;
+                p.net = Rect{};
+            }
+        }
         return p;
     }
-    if (h < 12) return strip_plan(w, avail, has_power);
-    static constexpr size_t order[6] = {0, 1, 3, 4, 5, 2};
-    static constexpr size_t mins[6] = {8, 4, 4, 5, 5, 5};
-    static constexpr size_t weights[6] = {30, 14, 12, 14, 15, 15};
-    bool present[6] = {true, true, true, true, has_gpu, has_power};
-    bool on[6] = {};
+    if (h < 12) return strip_plan(w, avail, has_power, panels && !o.flip ? o : none);
+    // narrow: stacked; boxes join in priority order while their minimum
+    // heights fit, then the rest is shared by weight
+    static constexpr size_t order[8] = {0, 1, 3, 4, 5, 2, 6, 7};
+    static constexpr size_t mins[8] = {8, 4, 4, 5, 5, 5, 6, 5};
+    static constexpr size_t weights[8] = {30, 14, 12, 14, 15, 15, 24, 14};
+    const bool on_p = panels && !o.flip;
+    bool present[8] = {true, true, true, true, has_gpu, has_power, on_p && o.procs, on_p && o.sensors};
+    bool on[8] = {};
     size_t used = 0;
     for (size_t i : order) {
         if (!present[i] || used + mins[i] > avail) continue;
@@ -124,31 +219,39 @@ BPlan btop_plan(size_t w, size_t h, bool has_gpu, bool has_power) {
         used += mins[i];
     }
     size_t wsum = 0;
-    for (size_t i = 0; i < 6; i++)
+    for (size_t i = 0; i < 8; i++)
         if (on[i]) wsum += weights[i];
-    size_t hs[6] = {};
+    size_t hs[8] = {};
     size_t left = avail - used;
-    for (size_t i = 0; i < 6; i++)
+    for (size_t i = 0; i < 8; i++)
         if (on[i]) {
             hs[i] = mins[i] + (avail - used) * weights[i] / wsum;
             left -= hs[i] - mins[i];
         }
     hs[0] += left;
-    Rect rects[6];
+    Rect rects[8];
     size_t y = 0;
-    for (size_t i = 0; i < 6; i++) {
+    for (size_t i = 0; i < 8; i++) {
         rects[i] = Rect{0, y, on[i] ? w : 0, hs[i]};
         y += hs[i];
     }
-    p.kind = BKind::Narrow;
-    p.cpu = rects[0];
-    p.mem = rects[1];
-    p.disks = rects[2];
-    p.net = rects[3];
-    p.gpu = rects[4];
-    p.power = rects[5];
-    p.footer_y = avail;
-    return p;
+    return from8(BKind::Narrow, rects, avail);
+}
+
+std::optional<BPlan> btop_tall_plan(size_t w, size_t avail, const BoxOpts& o) {
+    const bool panels = (o.procs || o.sensors) && !o.has_gpu && !o.flip;
+    const bool present[8] = {true, true, true, true, o.has_gpu, o.has_power, panels && o.procs, panels && o.sensors};
+    size_t total = 0;
+    for (size_t i = 0; i < 8; i++) total += present[i] ? kTallH[i] : 0;
+    if (total <= avail) return std::nullopt;
+    Rect rects[8];
+    size_t y = 0;
+    for (size_t i = 0; i < 8; i++) {
+        const size_t hh = present[i] ? kTallH[i] : 0;
+        rects[i] = Rect{0, y, present[i] ? w : 0, hh};
+        y += hh;
+    }
+    return from8(BKind::Narrow, rects, total);
 }
 
 namespace {
@@ -321,6 +424,421 @@ Reg box(Screen& s, Rect r, Ink col, std::string_view num, std::string_view title
     tag(s, r, 2, 0, col, {{num, hi_st()}, {title, title_st()}}, false);
     if (bare) return g.sub(0, 1, r.w, r.h - 1);
     return g.sub(1, 1, r.w - 2, r.h - 2);
+}
+
+// ------------------------------------------------------------ process and sensors boxes (panels.zig)
+
+constexpr std::array<uint8_t, 5> kSortKeys = {'c', 'm', 'd', 'n', 'e'};
+
+// A byte rate for a column headed "/s": "1.2M", "0".
+std::string prate(OptD v) {
+    if (!v) return "-";
+    if (*v < 0.5) return "0";
+    return human(*v, "");
+}
+
+enum class PCol : uint8_t { Pid, Name, User, Cpu, Mem, Disk, Net, Energy };
+
+bool is_sort_col(PCol c, procs::Key k) {
+    switch (k) {
+    case procs::Key::Cpu: return c == PCol::Cpu;
+    case procs::Key::Mem: return c == PCol::Mem;
+    case procs::Key::Disk: return c == PCol::Disk;
+    case procs::Key::Net: return c == PCol::Net;
+    case procs::Key::Energy: return c == PCol::Energy;
+    }
+    return false;
+}
+
+// Program name, then (privacy off, room left) its command line dimmed.
+// Privacy 1 hides command lines and users, 2 also program names.
+void proc_name(const Reg& in, size_t x, size_t y, size_t w, const procs::Row& row, size_t i) {
+    if (w < 2) return;
+    std::string nb;
+    std::string_view name;
+    if (g_privacy >= 2) {
+        nb = std::format("process {}", i + 1);
+        name = nb;
+    } else {
+        name = row.name.empty() ? std::string_view("?") : row.name;
+    }
+    const size_t nw = minz(ulen(name), w - 1);
+    in.text(x, y, ucut(name, nw), plain);
+    if (g_privacy > 0 || row.args.empty()) return;
+    const size_t room = subz(w, nw + 2);
+    if (room < 6) return;
+    const std::string_view tail = args_tail(row.name, row.args);
+    if (!tail.empty()) in.text(x + nw + 1, y, ucut(tail, room), inactive());
+}
+
+// The process box: a header row and one row per process, sorted by the
+// chosen key; the sort keys the host offers are tags in the top border, the
+// scroll position in the bottom one.
+void proc_box(App& app, Rect r) {
+    Screen& s = app.scr;
+    PanelState& pv = app.pv;
+    pv.want_procs = true;
+    // the wheel over the box scrolls the list
+    app.procs_on_screen = app.hits.add(r.x, r.y, r.w, r.h, Act::procs());
+    const Ink col = T().proc_box;
+    const Reg in = box(s, r, col, "", "proc");
+    // sort keys, right-aligned in the top border: "c cpu" with the hotkey
+    // lit; narrower: "c▼ m d"; narrower still: only the active key. The
+    // title ("proc", 8 columns with its corner) is never overwritten.
+    {
+        size_t full_w = 0, short_w = 0;
+        for (size_t i = 0; i < kSortKeys.size(); i++) {
+            const auto k = static_cast<procs::Key>(i);
+            if (!has_key(app.info, k)) continue;
+            const size_t act = pv.key == k ? 1 : 0;
+            full_w += 2 + 2 + procs::kKeyNames[i].size() + act;
+            short_w += 2 + 1 + act;
+        }
+        constexpr size_t title_w = 9;
+        const int mode = full_w + title_w <= r.w ? 2 : short_w + title_w <= r.w ? 1 : 0;
+        size_t end = subz(r.w, 1);
+        for (size_t i = kSortKeys.size(); i > 0;) {
+            i--;
+            const auto k = static_cast<procs::Key>(i);
+            if (!has_key(app.info, k)) continue;
+            const bool active = pv.key == k;
+            if (mode == 0 && !active) continue;
+            const char kb[1] = {static_cast<char>(kSortKeys[i])};
+            std::string nm;
+            if (mode == 2)
+                nm = std::format(" {}{}", procs::kKeyNames[i], active ? "▼" : "");
+            else if (active)
+                nm = "▼";
+            const Style ns = active ? title_st() : inactive();
+            const std::initializer_list<Seg> segs = {{std::string_view(kb, 1), hi_st()}, {nm, ns}};
+            if (end < title_w + tag_width(segs)) break;
+            const size_t w = tag_r(s, r, end, 0, col, segs, false);
+            if (w == 0) break;
+            // a click on the tag sorts as its key does
+            app.hits.add(r.x + end - w, r.y, w, 1, Act::k(kSortKeys[i]));
+            end -= w;
+        }
+    }
+    if (in.r.w < 14 || in.r.h < 2) return;
+    if (!pv.have_procs) {
+        const std::string m = app.loading_msg().value_or("loading…");
+        in.text(subz(in.r.w, ulen(m)) / 2, in.r.h / 2, ucut(m, in.r.w), plain);
+        return;
+    }
+    const size_t W = in.r.w, H = in.r.h;
+    pv.visible = H - 1;
+    if (pv.scroll > pv.max_scroll()) pv.scroll = pv.max_scroll();
+    const procs::Header& hdr = pv.hdr;
+    auto has = [&](procs::Key k) { return hdr.keys[static_cast<size_t>(k)]; };
+    // command lines come only over the Unix socket (proc_args = "local")
+    bool any_args = false, net_data = false;
+    for (const procs::Row& row : pv.rows) {
+        if (!row.args.empty()) any_args = true;
+        if (row.rx || row.tx) net_data = true;
+    }
+    struct Want {
+        PCol c;
+        size_t w;
+        bool on;
+    };
+    // columns (right to left priority: what is dropped first when narrow)
+    const std::array<Want, 7> want = {{
+        {PCol::Pid, 8, true},  // Linux pids reach 7 digits
+        {PCol::User, 9, g_privacy == 0 && W >= 66},
+        {PCol::Cpu, 6, true},
+        {PCol::Mem, 7, true},
+        {PCol::Disk, 8, has(procs::Key::Disk)},
+        {PCol::Net, 8, has(procs::Key::Net) && (net_data || pv.key == procs::Key::Net)},
+        {PCol::Energy, 7, has(procs::Key::Energy)},
+    }};
+    std::array<bool, 7> on{};
+    for (size_t i = 0; i < want.size(); i++) on[i] = want[i].on;
+    constexpr size_t name_min = 14;
+    constexpr std::array<PCol, 6> drop_order = {PCol::User, PCol::Net, PCol::Disk, PCol::Energy, PCol::Pid, PCol::Mem};
+    while (true) {
+        size_t used = 0;
+        for (size_t i = 0; i < want.size(); i++)
+            if (on[i]) used += want[i].w;
+        if (used + name_min <= W) break;
+        bool dropped = false;
+        for (PCol dc : drop_order) {
+            for (size_t i = 0; i < want.size(); i++)
+                if (want[i].c == dc && on[i] && !is_sort_col(dc, pv.key)) {
+                    on[i] = false;
+                    dropped = true;
+                    break;
+                }
+            if (dropped) break;
+        }
+        if (!dropped) break;
+    }
+    size_t fixed = 0;
+    for (size_t i = 0; i < want.size(); i++)
+        if (on[i]) fixed += want[i].w;
+    const size_t name_w = subz(W, fixed);
+    // header row, laid out as the rows are: without the pid column the
+    // name comes first
+    {
+        size_t x = 0;
+        const Style hs = title_st();
+        const std::string_view prog = g_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program";
+        if (!on[0]) {
+            in.text(0, 0, prog, hs);
+            x = name_w;
+        }
+        for (size_t i = 0; i < want.size(); i++) {
+            if (!on[i]) continue;
+            const Want& c = want[i];
+            if (c.c == PCol::Pid) {
+                in.text_r(x + c.w - 1, 0, "Pid", hs);
+                x += c.w;
+                in.text(x, 0, prog, hs);
+                x += name_w;
+                continue;
+            }
+            std::string_view label;
+            switch (c.c) {
+            case PCol::User: label = "User"; break;
+            case PCol::Cpu: label = "Cpu%"; break;
+            case PCol::Mem: label = "Mem"; break;
+            case PCol::Disk: label = "Disk/s"; break;
+            case PCol::Net: label = "Net/s"; break;
+            case PCol::Energy: label = hdr.energy_est ? "W est" : "Watts"; break;
+            default: break;
+            }
+            if (c.c == PCol::User)
+                in.text(x, 0, label, hs);
+            else
+                in.text_r(x + c.w, 0, label, is_sort_col(c.c, pv.key) ? hi_st() : hs);
+            x += c.w;
+        }
+    }
+    // rows
+    for (size_t y = 1, ri = pv.scroll; y < H && ri < pv.rows.size(); y++, ri++) {
+        const procs::Row& row = pv.rows[ri];
+        size_t x = 0;
+        if (!on[0]) {
+            proc_name(in, 0, y, name_w, row, ri);
+            x = name_w;
+        }
+        for (size_t i = 0; i < want.size(); i++) {
+            if (!on[i]) continue;
+            const Want& c = want[i];
+            switch (c.c) {
+            case PCol::Pid:
+                in.text_r(x + c.w - 1, y, std::format("{}", row.pid), gtext());
+                x += c.w;
+                proc_name(in, x, y, name_w, row, ri);
+                x += name_w;
+                continue;
+            case PCol::User: in.text(x, y, ucut(row.user, c.w - 1), inactive()); break;
+            case PCol::Cpu: {
+                std::string t = row.cpu ? zd(*row.cpu, *row.cpu >= 100 ? 0 : 1) : "-";
+                in.text_r(x + c.w, y, t, pct_style(row.cpu ? OptD(std::min(*row.cpu, 100.0)) : std::nullopt));
+                break;
+            }
+            case PCol::Mem: in.text_r(x + c.w, y, row.mem ? human(*row.mem, "") : "-", plain); break;
+            case PCol::Disk:
+                in.text_r(x + c.w, y, !row.rd && !row.wr ? "-" : prate(row.rd.value_or(0) + row.wr.value_or(0)), plain);
+                break;
+            case PCol::Net:
+                in.text_r(x + c.w, y, !row.rx && !row.tx ? "-" : prate(row.rx.value_or(0) + row.tx.value_or(0)), plain);
+                break;
+            case PCol::Energy:
+                in.text_r(x + c.w, y, row.watts ? zd(*row.watts, *row.watts >= 10 ? 1 : 2) : "-", plain);
+                break;
+            default: break;
+            }
+            x += c.w;
+        }
+    }
+    if (pv.rows.empty()) in.text(0, 1, "no readable processes", inactive());
+    // bottom border: position and what was not readable
+    if (!bare && r.h >= 3) {
+        const size_t nrows = pv.rows.size();
+        const size_t total = std::max(subz(hdr.procs, hdr.unreadable), nrows);
+        const size_t first = minz(pv.scroll + 1, nrows);
+        const size_t last = minz(pv.scroll + H - 1, nrows);
+        const bool scrollable = total > H - 1;
+        const std::string pos =
+            scrollable ? std::format("↑↓ {}-{}/{}", first, last, total) : std::format("{} processes", total);
+        const size_t w1 = tag(s, r, 2, r.h - 1, col, {{pos, gtext()}}, true);
+        if (hdr.unreadable > 0) {
+            const std::string t = std::format("{} other users' not readable", hdr.unreadable);
+            if (2 + w1 + ulen(t) + 6 <= r.w) tag_r(s, r, subz(r.w, 1), r.h - 1, col, {{t, inactive()}}, true);
+        }
+    }
+}
+
+std::string unit_text(const sensors::Entry& e) {
+    if (!e.value) return e.text.empty() ? std::string("-") : std::string(e.text);
+    const double v = *e.value;
+    const std::string_view u = e.unit;
+    if (u == "C") return zd(v, 0) + "°C";
+    if (u == "rpm") return zd(v, 0) + "rpm";
+    if (u == "V") return zd(v, 2) + "V";
+    if (u == "A") return zd(v, 2) + "A";
+    if (u == "W") return std::fabs(v) < 10 ? zd(v, 2) + "W" : zd(v, 1) + "W";
+    if (u == "%") return zd(v, 0) + "%";
+    if (u == "min") {
+        const auto m = static_cast<uint64_t>(std::max(v, 0.0));
+        return std::format("{}h{:02}m", m / 60, m % 60);
+    }
+    if (u == "mAh") return zd(v, 0) + "mAh";
+    if (u == "Wh") return zd(v, 1) + "Wh";
+    return zd(v, 0);
+}
+
+Style value_style(const sensors::Entry& e) {
+    if (!e.value) return inactive();
+    if (e.unit == "C") return temp_style(*e.value);
+    if (e.max && *e.max > 0) return pct_style(100 * *e.value / *e.max);
+    return plain;
+}
+
+struct GroupSpan {
+    std::string_view name;
+    size_t first = 0, n = 0, shown = 0;
+    OptD max;
+    bool temps = false;
+};
+
+// The sensors box: groups (cpu, gpu, soc, memory, drives, battery, fans,
+// board, power, other, voltage, current) flowing down columns. When not
+// every reading fits, each group shows its hottest (largest) readings and
+// how many more it has.
+void sensors_box(App& app, Rect r) {
+    Screen& s = app.scr;
+    PanelState& pv = app.pv;
+    pv.want_sensors = true;
+    const Ink col = T().cpu_box;
+    const Reg in = box(s, r, col, "", "sensors");
+    if (in.r.w < 12 || in.r.h < 1) return;
+    if (!pv.have_sensors) {
+        const std::string m = app.loading_msg().value_or("loading…");
+        in.text(subz(in.r.w, ulen(m)) / 2, in.r.h / 2, ucut(m, in.r.w), plain);
+        return;
+    }
+    if (pv.ents.empty()) {
+        in.text(0, 0, "no sensors readable on this host", inactive());
+        return;
+    }
+    const auto& ents = pv.ents;
+    const size_t n = ents.size();
+    std::vector<uint32_t> idx(n);
+    for (size_t i = 0; i < n; i++) idx[i] = static_cast<uint32_t>(i);
+    std::stable_sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
+        const size_t ga = sensors::group_rank(ents[a].group), gb = sensors::group_rank(ents[b].group);
+        if (ga != gb) return ga < gb;
+        if (ga == sensors::kGroups.size() && ents[a].group != ents[b].group) return ents[a].group < ents[b].group;
+        return a < b;
+    });
+    std::vector<GroupSpan> spans;
+    for (size_t i = 0; i < n; i++) {
+        const sensors::Entry& e = ents[idx[i]];
+        if (spans.empty() || spans.back().name != e.group) {
+            if (spans.size() == 32) break;
+            spans.push_back(GroupSpan{e.group, i, 0, 0, std::nullopt, false});
+        }
+        GroupSpan& sp = spans.back();
+        sp.n++;
+        if (e.value && e.unit == "C") {
+            sp.temps = true;
+            sp.max = sp.max ? std::max(*sp.max, *e.value) : *e.value;
+        }
+    }
+    const size_t ns = spans.size();
+    constexpr size_t cw_min = 24;
+    const size_t ncols = maxz(1, minz(in.r.w / cw_min, 6));
+    const size_t cw = in.r.w / ncols;
+    const size_t budget = ncols * in.r.h;
+    // too little room for a header and a reading per group: one summary line
+    // per group (its hottest or largest reading)
+    if (budget < 2 * ns) {
+        for (size_t gi = 0; gi < ns; gi++) {
+            const GroupSpan& sp = spans[gi];
+            const size_t cx = gi / in.r.h;
+            if (cx >= ncols) break;
+            const Reg g = in.sub(cx * cw, 0, cw - 1, in.r.h);
+            const size_t y = gi % in.r.h;
+            std::optional<uint32_t> best;
+            for (size_t k = sp.first; k < sp.first + sp.n; k++) {
+                const uint32_t e = idx[k];
+                if (!ents[e].value) continue;
+                if (sp.temps && ents[e].unit != "C") continue;
+                if (!best || *ents[e].value > *ents[*best].value) best = e;
+            }
+            g.text(0, y, sp.name, title_st());
+            const std::string cnt = std::format(" {}", sp.n);
+            if (ulen(sp.name) + ulen(cnt) + 10 <= g.r.w) g.text(ulen(sp.name), y, cnt, inactive());
+            if (best) g.text_r(g.r.w, y, unit_text(ents[*best]), value_style(ents[*best]));
+        }
+        return;
+    }
+    // one header line per group, then entries round-robin across groups
+    size_t left = subz(budget, ns);
+    bool progress = true;
+    while (left > 0 && progress) {
+        progress = false;
+        for (GroupSpan& sp : spans) {
+            if (left == 0) break;
+            if (sp.shown < sp.n) {
+                sp.shown++;
+                left--;
+                progress = true;
+            }
+        }
+    }
+    // a group whose header alone would end a column moves to the next one
+    size_t cx = 0, cy = 0;
+    std::vector<uint32_t> pick;
+    for (GroupSpan& sp : spans) {
+        if (cx >= ncols) break;
+        if (cy + 1 >= in.r.h && sp.shown > 0 && cy > 0) {
+            cx++;
+            cy = 0;
+            if (cx >= ncols) break;
+        }
+        const Reg g = in.sub(cx * cw, 0, cw - 1, in.r.h);
+        // header: name, and "+N" / max temperature when entries are hidden
+        g.text(0, cy, sp.name, title_st());
+        if (sp.shown < sp.n) {
+            const std::string more = sp.temps && sp.max
+                                         ? std::format("+{} max {}°C", sp.n - sp.shown, zd(*sp.max, 0))
+                                         : std::format("+{}", sp.n - sp.shown);
+            if (ulen(sp.name) + 1 + ulen(more) <= g.r.w) g.text_r(g.r.w, cy, more, inactive());
+        }
+        cy++;
+        // the shown entries: all in order, or the largest values first
+        pick.assign(idx.begin() + static_cast<long>(sp.first), idx.begin() + static_cast<long>(sp.first + sp.n));
+        if (sp.shown < sp.n)
+            std::stable_sort(pick.begin(), pick.end(), [&](uint32_t a, uint32_t b) {
+                return ents[a].value.value_or(-1e9) > ents[b].value.value_or(-1e9);
+            });
+        size_t shown = 0;
+        for (size_t k = 0; k < pick.size(); k++) {
+            if (shown == sp.shown) break;
+            if (cy >= in.r.h) {
+                cx++;
+                cy = 0;
+                if (cx >= ncols) break;
+            }
+            const Reg gg = in.sub(cx * cw, 0, cw - 1, in.r.h);
+            const sensors::Entry& ent = ents[pick[k]];
+            const std::string val = unit_text(ent);
+            std::string lb;
+            std::string_view label = ent.label;
+            if (g_privacy >= 2) {
+                lb = fmt_cut(32, "{} {}", sp.name, k + 1);
+                label = lb;
+            }
+            const size_t room = subz(gg.r.w, ulen(val) + 1);
+            gg.text(0, cy, ucut(label, room), plain);
+            gg.text_r(gg.r.w, cy, val, value_style(ent));
+            cy++;
+            shown++;
+        }
+    }
 }
 
 // ------------------------------------------------------------ sources
@@ -1576,8 +2094,51 @@ void btop_stacked_graph(Screen& s, Rect r, std::span<const Src> srcs, std::span<
     stacked_graph(Reg{&s, r}, srcs, inks, top);
 }
 
+namespace {
+
+void draw_boxes(App& app, const BPlan& p, const Power& pw) {
+    cpu_box(app, p.cpu, p.kind == BKind::Narrow || (p.kind == BKind::Strip && p.cpu.w < 90));
+    if (p.mem.h > 0) mem_box(app, p.mem);
+    if (p.disks.h > 0) disk_box(app, p.disks);
+    if (p.net.h > 0) net_box(app, p.net);
+    if (p.power.h > 0) power_box(app, p.power, pw);
+    if (p.procs.h > 0) proc_box(app, p.procs);
+    if (p.sensors.h > 0) sensors_box(app, p.sensors);
+}
+
+// Draw the tall page off screen, then show its rows from app.vscroll.
+bool draw_paged(App& app, const BPlan& tp, size_t avail, const Power& pw) {
+    const size_t w = app.scr.w;
+    const size_t total = tp.footer_y;
+    app.vscr.resize_grid(w, total);
+    app.vmax = total - avail;
+    app.vpage = avail;
+    app.vscroll = minz(app.vscroll, app.vmax);
+    app.vscr.clear();
+    app.vscr.clipped = 0;
+    std::swap(app.scr, app.vscr);
+    app.hits.dy = app.vscroll;
+    app.hits.clip_h = avail;
+    draw_boxes(app, tp, pw);
+    paint_theme(app.scr);
+    std::swap(app.scr, app.vscr);
+    app.hits.dy = 0;
+    app.hits.clip_h = SIZE_MAX;
+    Screen& s = app.scr;
+    s.clipped += app.vscr.clipped;
+    std::copy_n(app.vscr.back.begin() + static_cast<long>(app.vscroll * w), avail * w, s.back.begin());
+    app.footer(avail, w);
+    paint_theme(s);
+    return true;
+}
+
+}  // namespace
+
 void btop_draw(App& app) {
     Screen& s = app.scr;
+    // a page taller than the window only where draw_paged says so
+    app.vmax = 0;
+    app.vpage = 0;
     if (auto lm = app.loading_msg()) {
         draw_loading(app, *lm);
         return;
@@ -1588,19 +2149,24 @@ void btop_draw(App& app) {
         size_t nl = name.size();
         if (name.starts_with("p.") || (nl > 3 && name[1] >= '0' && name[1] <= '9' && name.ends_with(".pw"))) has_power = true;
     }
-    BPlan p = btop_plan(s.w, s.h, false, has_power);
+    const BoxOpts o = app.box_opts(has_power);
+    BPlan p = btop_plan_with(s.w, s.h, o);
+    app.pv.want_procs = false;
+    app.pv.want_sensors = false;
     bare = s.w < kBareBelow && p.kind == BKind::Narrow;
     if (p.kind == BKind::Ticker) {
         draw_ticker(app);
         return;
     }
-    cpu_box(app, p.cpu, p.kind == BKind::Narrow || (p.kind == BKind::Strip && p.cpu.w < 90));
-    if (p.mem.h > 0) mem_box(app, p.mem);
-    if (p.disks.h > 0) disk_box(app, p.disks);
-    if (p.net.h > 0) net_box(app, p.net);
-    if (p.power.h > 0) power_box(app, p.power, pw);
+    if (p.kind == BKind::Narrow)
+        if (auto tp = btop_tall_plan(s.w, p.footer_y, o))
+            if (draw_paged(app, *tp, p.footer_y, pw)) return;
+    app.vscroll = 0;
+    draw_boxes(app, p, pw);
     app.footer(p.footer_y, s.w);
     paint_theme(s);
 }
+
+void btop_proc_box(App& app, Rect r) { proc_box(app, r); }
 
 }  // namespace vitals

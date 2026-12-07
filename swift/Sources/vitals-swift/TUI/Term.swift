@@ -117,6 +117,15 @@ final class Screen {
         full = true
     }
 
+    /// A grid that is drawn into but never flushed (the host view's page
+    /// taller than the window): no front buffer, no output buffer.
+    func resizeGrid(_ w: Int, _ h: Int) {
+        if w == self.w && h == self.h && back.count == w * h { return }
+        back = [Cell](repeating: Cell(), count: Swift.max(0, w) &* Swift.max(0, h))
+        self.w = w
+        self.h = h
+    }
+
     func clear() {
         for i in back.indices { back[i] = Cell() }
     }
@@ -224,32 +233,127 @@ final class Screen {
 
 // ---------------------------------------------------------------- terminal mode
 
+/// Mouse reporting: button presses and releases (1000), motion while a
+/// button is held (1002, touch drags), SGR coordinates (1006: no 223-column
+/// limit, releases say which button). Wheel and swipe arrive as buttons 64/65.
+let MOUSE_ON = "\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1006h"
+let MOUSE_OFF = "\u{1b}[?1006l\u{1b}[?1002l\u{1b}[?1000l"
+let SCREEN_ON = "\u{1b}[?1049h\u{1b}[?25l"
+let SCREEN_OFF = "\u{1b}[0m\u{1b}[?25h\u{1b}[?1049l"
+
+/// A C copy of a sequence: written from signal handlers, which must not
+/// touch Swift strings or arrays.
+private func cbytes(_ s: String) -> UnsafeBufferPointer<UInt8> {
+    let a = Array(s.utf8)
+    let p = UnsafeMutablePointer<UInt8>.allocate(capacity: a.count)
+    p.initialize(from: a, count: a.count)
+    return UnsafeBufferPointer(start: p, count: a.count)
+}
+
+private let SEQ_ON = cbytes(SCREEN_ON)
+private let SEQ_ON_MOUSE = cbytes(SCREEN_ON + MOUSE_ON)
+private let SEQ_OFF = cbytes(SCREEN_OFF)
+private let SEQ_OFF_MOUSE = cbytes(MOUSE_OFF + SCREEN_OFF)
+
+/// Terminal state in C storage, so the signal paths (^Z, a crash) can
+/// restore the terminal with write and tcsetattr only.
+struct TermC {
+    var fdIn: Int32 = 0
+    var fdOut: Int32 = 1
+    /// the terminal's mode before enter (restored by leave)
+    var hasSaved = false
+    var saved = termios()
+    /// mouse reporting wanted (the TUI: on unless --no-mouse or `mouse = false`)
+    var mouse = false
+    /// mouse reporting is on now (leave turns it off)
+    var mouseActive = false
+    /// in the alternate screen with the raw mode set
+    var active = false
+}
+
+/// The terminal set up by the TUI's run (restored by the signal paths).
+let gActiveTerm: UnsafeMutablePointer<UnsafeMutablePointer<TermC>?> = {
+    let p = UnsafeMutablePointer<UnsafeMutablePointer<TermC>?>.allocate(capacity: 1)
+    p.initialize(to: nil)
+    return p
+}()
+
+private func rawWrite(_ fd: Int32, _ b: UnsafeBufferPointer<UInt8>) {
+    var off = 0
+    while off < b.count {
+        let n = write(fd, b.baseAddress! + off, b.count - off)
+        if n < 0 && errno == EINTR { continue }
+        if n <= 0 { return }
+        off += n
+    }
+}
+
+/// Raw mode, alternate screen, hidden cursor and (on a terminal, when
+/// wanted) mouse reporting. Also used on SIGCONT: the saved mode stays the
+/// one from before the first enter.
+func termEnterTty(_ t: UnsafeMutablePointer<TermC>, _ outTty: Bool) {
+    if t.pointee.hasSaved {
+        var tio = t.pointee.saved
+        tio.c_lflag &= ~tcflag_t(ICANON | ECHO)
+        withUnsafeMutableBytes(of: &tio.c_cc) { p in
+            p[Int(VMIN)] = 1
+            p[Int(VTIME)] = 0
+        }
+        tcsetattr(t.pointee.fdIn, TCSAFLUSH, &tio)
+    }
+    t.pointee.mouseActive = t.pointee.mouse && outTty
+    t.pointee.active = true
+    rawWrite(t.pointee.fdOut, t.pointee.mouseActive ? SEQ_ON_MOUSE : SEQ_ON)
+}
+
+/// Undo enter: mouse reporting off first (so a terminal never stays in
+/// mouse mode), then the main screen, the cursor and the saved mode.
+/// Async-signal-safe; a second call does nothing.
+func termLeave(_ t: UnsafeMutablePointer<TermC>) {
+    if !t.pointee.active { return }
+    rawWrite(t.pointee.fdOut, t.pointee.mouseActive ? SEQ_OFF_MOUSE : SEQ_OFF)
+    t.pointee.mouseActive = false
+    t.pointee.active = false
+    if t.pointee.hasSaved { tcsetattr(t.pointee.fdIn, TCSAFLUSH, &t.pointee.saved) }
+}
+
 final class Term {
-    var saved: termios? = nil
+    let c: UnsafeMutablePointer<TermC>
+
+    init(fdIn: Int32 = 0, fdOut: Int32 = 1, mouse: Bool = false) {
+        c = UnsafeMutablePointer<TermC>.allocate(capacity: 1)
+        c.initialize(to: TermC(fdIn: fdIn, fdOut: fdOut, mouse: mouse))
+        // the sequences exist before any signal handler may want them
+        _ = SEQ_ON.count + SEQ_ON_MOUSE.count + SEQ_OFF.count + SEQ_OFF_MOUSE.count
+    }
+
+    deinit {
+        if gActiveTerm.pointee == c { gActiveTerm.pointee = nil }
+        c.deinitialize(count: 1)
+        c.deallocate()
+    }
+
+    var mouse: Bool {
+        get { c.pointee.mouse }
+        set { c.pointee.mouse = newValue }
+    }
+    var mouseActive: Bool { c.pointee.mouseActive }
+    var active: Bool { c.pointee.active }
 
     func enter() {
-        if isatty(0) != 0 {
+        if isatty(c.pointee.fdIn) != 0 {
             var tio = termios()
-            if tcgetattr(0, &tio) == 0 {
-                saved = tio
-                tio.c_lflag &= ~tcflag_t(ICANON | ECHO)
-                withUnsafeMutableBytes(of: &tio.c_cc) { p in
-                    p[Int(VMIN)] = 1
-                    p[Int(VTIME)] = 0
-                }
-                tcsetattr(0, TCSAFLUSH, &tio)
+            if tcgetattr(c.pointee.fdIn, &tio) == 0 {
+                c.pointee.saved = tio
+                c.pointee.hasSaved = true
             }
         }
-        _ = writeAll(1, "\u{1b}[?1049h\u{1b}[?25l")
+        enterTty(isatty(c.pointee.fdOut) != 0)
     }
 
-    func leave() {
-        _ = writeAll(1, "\u{1b}[0m\u{1b}[?25h\u{1b}[?1049l")
-        if var tio = saved {
-            tcsetattr(0, TCSAFLUSH, &tio)
-            saved = nil
-        }
-    }
+    func enterTty(_ outTty: Bool) { termEnterTty(c, outTty) }
+
+    func leave() { termLeave(c) }
 
     /// (columns, rows) of the terminal on stdout, 80x24 if unknown.
     func size() -> (Int, Int) {
@@ -262,36 +366,90 @@ final class Term {
 
 // ---------------------------------------------------------------- signals
 
-/// Set by SIGTERM; checked by the main loop. Plain C storage so the handler
-/// touches no Swift runtime (globals are lazily initialized).
+/// Signal state in plain C storage so the handlers touch no Swift runtime
+/// (globals are lazily initialized): [0] quit (TERM, INT, HUP, QUIT),
+/// [1] the wake fd, [2] repaint every cell (back from ^Z).
 let gSig: UnsafeMutablePointer<Int32> = {
-    let p = UnsafeMutablePointer<Int32>.allocate(capacity: 2)
-    p[0] = 0 // quit
-    p[1] = -1 // wake fd
+    let p = UnsafeMutablePointer<Int32>.allocate(capacity: 3)
+    p[0] = 0
+    p[1] = -1
+    p[2] = 0
     return p
 }()
 
-/// Route SIGWINCH and SIGTERM to a byte on `wakeFd` (non-blocking).
+private func wake() {
+    let fd = gSig[1]
+    if fd >= 0 {
+        var b: UInt8 = 120
+        _ = write(fd, &b, 1)
+    }
+}
+
+private func setHandler(_ sig: Int32, _ h: (@convention(c) (Int32) -> Void)?) {
+    var act = sigaction()
+    #if canImport(Musl)
+    act.__sa_handler.sa_handler = h
+    #elseif os(Linux)
+    act.__sigaction_handler.sa_handler = h
+    #else
+    act.__sigaction_u.__sa_handler = h
+    #endif
+    sigaction(sig, &act, nil)
+}
+
+/// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+/// terminal again if it was given back.
+private func retake() {
+    if let t = gActiveTerm.pointee, !t.pointee.active { termEnterTty(t, isatty(t.pointee.fdOut) != 0) }
+    gSig[2] = 1
+    wake()
+}
+
+/// Leave the TUI's terminal modes (mouse reporting first) from a signal
+/// path; nothing when the TUI is not running.
+func emergencyRestore() {
+    if let t = gActiveTerm.pointee { termLeave(t) }
+}
+
+/// Route SIGWINCH to a byte on `wakeFd` (non-blocking); TERM, INT, HUP and
+/// QUIT also quit. ^Z gives the terminal back and takes it again on fg; a
+/// crash restores the terminal, then dies of the same signal.
 func installSignals(_ wakeFd: Int32) {
     gSig[1] = wakeFd
-    let handler: @convention(c) (Int32) -> Void = { sig in
-        if sig == SIGTERM { gSig[0] = 1 }
+    let onWinch: @convention(c) (Int32) -> Void = { sig in
+        if sig != SIGWINCH { gSig[0] = 1 }
         let fd = gSig[1]
         if fd >= 0 {
             var b: UInt8 = 120
             _ = write(fd, &b, 1)
         }
     }
-    var act = sigaction()
-    #if canImport(Musl)
-    act.__sa_handler.sa_handler = handler
-    #elseif os(Linux)
-    act.__sigaction_handler.sa_handler = handler
-    #else
-    act.__sigaction_u.__sa_handler = handler
-    #endif
-    sigaction(SIGWINCH, &act, nil)
-    sigaction(SIGTERM, &act, nil)
+    for sg in [SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGQUIT] { setHandler(sg, onWinch) }
+    setHandler(SIGTSTP, onTstp)
+    setHandler(SIGCONT, { _ in retake() })
+    // Swift's own traps (bounds, overflow, unwrap) are SIGTRAP or SIGILL
+    let onCrash: @convention(c) (Int32) -> Void = { sig in
+        emergencyRestore()
+        setHandler(sig, nil)
+        raise(sig)
+    }
+    for sg in [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGTRAP] { setHandler(sg, onCrash) }
+}
+
+/// ^Z: give the terminal back (mouse reporting off, main screen, the saved
+/// mode), stop as the default action would, and take it again on fg. When
+/// the stop is discarded (an orphaned process group) the terminal is taken
+/// back at once.
+private func onTstp(_ sig: Int32) {
+    emergencyRestore()
+    setHandler(SIGTSTP, nil)
+    var set = sigset_t()
+    sigemptyset(&set)
+    sigaddset(&set, SIGTSTP)
+    sigprocmask(SIG_UNBLOCK, &set, nil)
+    raise(SIGTSTP) // stops here until fg
+    setHandler(SIGTSTP, onTstp)
+    retake()
 }
 
 /// (user+system CPU microseconds, max RSS KiB) of this process.

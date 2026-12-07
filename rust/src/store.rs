@@ -376,9 +376,9 @@ pub fn merge_buckets(scratch: &mut Scratch, root: &Path, tier: &Tier, input: &[B
     sys::mkdirp(&dir)?;
     let mut lo = i64::MAX;
     let mut hi = i64::MIN;
-    for bs in input.iter().filter(|b| !b.n.is_empty()) {
+    for bs in input.iter().filter(|b| !b.n.is_empty() && sys::sane_time(b.start)) {
         lo = lo.min(tier.chunk_start(bs.start));
-        hi = hi.max(tier.chunk_start(bs.start + (bs.n.len() as i64 - 1) * bs.interval as i64));
+        hi = hi.max(tier.chunk_start(bs.start.saturating_add((bs.n.len() as i64 - 1).saturating_mul(bs.interval as i64))));
     }
     if lo > hi {
         return Ok(());
@@ -437,6 +437,9 @@ fn combine(cols: &mut Cols, sums: &mut [f64], hit: &mut [bool], cstart: i64, int
     sums.fill(0.0);
     hit.fill(false);
     let mut touched = false;
+    if !sys::sane_time(bs.start) {
+        return false;
+    }
     for (i, &n) in bs.n.iter().enumerate() {
         if n <= 0 {
             continue;
@@ -476,7 +479,7 @@ pub fn apply_retention(root: &Path, tier: &Tier, now: i64) -> usize {
     let dir = tier_dir(root, tier.name);
     let mut removed = 0;
     for s in list_chunks(&dir) {
-        if s + tier.chunk_secs as i64 <= now - tier.retention {
+        if s.saturating_add(tier.chunk_secs as i64) <= now.saturating_sub(tier.retention) {
             let _ = std::fs::remove_file(dir.join(chunk_name(s)));
             removed += 1;
         }
@@ -536,8 +539,9 @@ pub struct QueryResult {
 impl QueryResult {
     pub fn new(names: &[&str], start: i64, end: i64, step: u32, tier: &str) -> Self {
         let step = step.max(1);
-        let span = (end - start).max(0);
-        let nb = ((span + step as i64 - 1) / step as i64) as usize;
+        // saturating: start and end may come from a client or the command line
+        let span = end.saturating_sub(start).max(0);
+        let nb = (span / step as i64 + (span % step as i64 != 0) as i64) as usize;
         let series = names
             .iter()
             .map(|n| SeriesResult { name: n.to_string(), scale: 0, aggs: vec![Agg::default(); nb] })
@@ -551,7 +555,7 @@ impl QueryResult {
     }
 
     pub fn end(&self) -> i64 {
-        self.start + self.nb as i64 * self.step as i64
+        self.start.saturating_add((self.nb as i64).saturating_mul(self.step as i64))
     }
 
     /// Add raw slots (e.g. the in-memory open chunk) into the buckets.
@@ -565,11 +569,12 @@ impl QueryResult {
             if v == MISSING || v == i32::MIN as i64 {
                 continue;
             }
-            let t = start + i as i64 * interval as i64;
+            let t = start.saturating_add((i as i64).saturating_mul(interval as i64));
             if t < rstart {
                 continue;
             }
-            let b = (t - rstart).div_euclid(step);
+            let Some(off) = t.checked_sub(rstart) else { continue };
+            let b = off.div_euclid(step);
             if b >= nb {
                 continue;
             }
@@ -595,11 +600,16 @@ pub fn query_files(root: &Path, tier: &Tier, res: &mut QueryResult) {
     let mut cols = Vec::new();
     let mut u = Vec::new();
     for s in list_chunks(&dir) {
-        if s >= end || s + tier.chunk_secs as i64 <= res.start {
+        if s >= end || s.saturating_add(tier.chunk_secs as i64) <= res.start {
             continue;
         }
         let Ok(data) = read_chunk(&dir, s) else { continue };
         let Ok(mut cr) = ChunkReader::open(&data) else { continue };
+        // A CRC-valid header with an absurd start (far from the file name)
+        // would overflow the slot times below; it cannot hold real data.
+        if !sys::sane_time(cr.start) {
+            continue;
+        }
         let slots = cr.slots as usize;
         while let Ok(Some(e)) = cr.next_entry() {
             let Some(si) = res.series.iter().position(|r| r.name == e.name.as_ref()) else { continue };
@@ -616,7 +626,11 @@ pub fn query_files(root: &Path, tier: &Tier, res: &mut QueryResult) {
                 if t < res.start || t >= end {
                     continue;
                 }
-                let b = ((t - res.start) / res.step as i64) as usize;
+                let Some(off) = t.checked_sub(res.start) else { continue };
+                let b = (off / res.step as i64) as usize;
+                if b >= res.nb {
+                    continue;
+                }
                 if cr.kind == Kind::Raw {
                     let v = cols[i];
                     if v != MISSING {
@@ -776,5 +790,58 @@ mod tests {
         assert_eq!(s.aggs[1].max, 129);
         let want = (255 - 15) as f64 / 14.0;
         assert!((s.aggs[0].sum / s.aggs[0].n as f64 - want).abs() <= 0.5);
+    }
+
+    #[test]
+    fn queries_survive_scale_0_and_absurd_chunk_starts() {
+        // regressions: a header start near i64::MAX overflowed
+        // `cr.start + i * interval`; a stray file name near i64::MAX
+        // overflowed `s + chunk_secs`
+        let root = TmpDir::new("badchunks");
+        let mut s = Scratch::new();
+        let tiers = Tiers::default();
+        let hour: i64 = 1_796_594_400;
+        let dir = tier_dir(&root.0, "raw");
+        sys::mkdirp(&dir).unwrap();
+        let vals = vec![50i64; 3600];
+        for (name_start, hdr_start, scale) in [
+            (hour, hour, 10),
+            (hour + 3600, hour + 3600, 0),
+            (hour + 7200, hour + 7200, 10),
+            (hour + 10800, i64::MAX - 100, 10),
+            (hour + 14400, i64::MIN + 100, 10),
+        ] {
+            let mut w = ChunkWriter::new(Kind::Raw, hdr_start, 1, 3600);
+            w.add_series(&mut s, "x", scale, &[&vals]).unwrap();
+            sys::write_atomic(&dir, &chunk_name(name_start), &w.finish()).unwrap();
+        }
+        sys::write_atomic(&dir, &chunk_name(i64::MAX - 5), b"junk").unwrap();
+        for step in [1u32, 2, 3600] {
+            let mut res = QueryResult::new(&["x"], hour, hour + 5 * 3600, step, "raw");
+            query_files(&root.0, &tiers.raw, &mut res);
+            let x = res.find("x").unwrap();
+            assert_eq!(x.scale, 10);
+            assert_eq!(x.aggs[0].min, 50);
+            assert!(x.aggs[((3600 + 5) / step) as usize].n > 0);
+        }
+        assert_eq!(apply_retention(&root.0, &tiers.raw, hour), 0);
+        assert_eq!(rescale(5, 0, 10), i64::MAX);
+        assert_eq!(rescale(-5, 0, 10), i64::MIN);
+        assert_eq!(rescale(0, 0, 10), 0);
+        assert_eq!(rescale(i64::MAX, 1, 1000), i64::MAX);
+        // the in-memory open chunk path
+        let mut res = QueryResult::new(&["x"], i64::MIN + 10, i64::MIN + 20, 1, "raw");
+        res.add_raw_slots(0, i64::MAX - 5, 1, [1i64, 2, 3].into_iter(), 1);
+        res.add_raw_slots(0, 0, 1, [1i64].into_iter(), 1);
+        assert_eq!(res.series[0].aggs[0].n, 0);
+    }
+
+    #[test]
+    fn new_result_saturates_extreme_ranges() {
+        let r = QueryResult::new(&["x"], i64::MAX - 10, i64::MIN, 1, "raw");
+        assert_eq!(r.nb, 0);
+        let r2 = QueryResult::new(&["x"], i64::MAX - 10, i64::MAX, u32::MAX, "raw");
+        assert_eq!(r2.nb, 1);
+        let _ = r2.end();
     }
 }

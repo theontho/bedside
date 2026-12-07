@@ -103,6 +103,23 @@ struct RawSeries {
 Result<> rollup_into(Scratch& s, const std::string& root, const Tier& tier, int64_t raw_start, uint32_t raw_interval,
                      std::span<const RawSeries> raw);
 
+// Pre-aggregated buckets for one series (imported rollups): n, min, avg,
+// max at `interval` seconds per bucket from `start`; buckets with n <= 0 are
+// absent.
+struct BucketSeries {
+    std::string name;
+    uint32_t scale = 1;
+    int64_t start = 0;
+    uint32_t interval = 60;
+    std::vector<int64_t> n, min, avg, max;
+};
+
+// Merge pre-aggregated buckets into the `tier` chunks they fall in (Zig
+// mergeBuckets): input buckets are combined into tier buckets (n summed,
+// n-weighted avg, min of mins, max of maxes); tier buckets that receive
+// input are replaced, others kept. `interval` must divide tier.interval.
+Result<> merge_buckets(Scratch& s, const std::string& root, const Tier& tier, std::span<const BucketSeries> in);
+
 // ------------------------------------------------------------------ queries
 
 struct Agg {

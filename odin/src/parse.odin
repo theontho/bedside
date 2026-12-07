@@ -116,7 +116,7 @@ Px_Meminfo :: struct {
 
 // Kernel memory that cannot be reclaimed (kB): the Linux "wired".
 px_wired :: proc(m: Px_Meminfo) -> u64 {
-	return m.sunreclaim + m.kernel_stack + m.page_tables + m.percpu
+	return sat_add_u64(sat_add_u64(sat_add_u64(m.sunreclaim, m.kernel_stack), m.page_tables), m.percpu)
 }
 
 px_meminfo :: proc(text: string) -> Px_Meminfo {
@@ -422,6 +422,15 @@ px_cpu_stat :: proc(text: string) -> Px_Cpu_Stat {
 	return c
 }
 
+// Increase of a counter that wraps at max (RAPL energy_uj): a counter that
+// went down wrapped once, unless the range is unknown or the previous value
+// lies above the stated maximum (then the delta is unknown: 0).
+wrap_delta :: proc(cur, prev, max_v: u64) -> u64 {
+	if cur >= prev do return cur - prev
+	if max_v == 0 || prev > max_v do return 0
+	return sat_add_u64(cur, max_v - prev)
+}
+
 // cgroup io.stat summed over devices: rbytes, wbytes.
 px_io_stat :: proc(text: string) -> [2]u64 {
 	out: [2]u64
@@ -432,11 +441,11 @@ px_io_stat :: proc(text: string) -> [2]u64 {
 		for kv in px_field(&f) {
 			if strings.has_prefix(kv, "rbytes=") {
 				v, _ := px_u64(kv[7:])
-				out[0] += v
+				out[0] = sat_add_u64(out[0], v)
 			}
 			if strings.has_prefix(kv, "wbytes=") {
 				v, _ := px_u64(kv[7:])
-				out[1] += v
+				out[1] = sat_add_u64(out[1], v)
 			}
 		}
 	}

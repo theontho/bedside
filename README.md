@@ -54,6 +54,9 @@ every 30 s):
   split.
 - CPU package power from RAPL, via the `vitals-rapl` helper.
 - Process count and coding-agent process counts.
+- Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
+  sensors box; chassis fans (`fan.N`), the hottest motherboard sensor
+  (`t.board`) and battery power (`batt.w`) are also stored.
 
 **macOS** (every 2 s, no sudo):
 - CPU per core with efficiency/performance cluster averages; 1/5/15-minute
@@ -68,6 +71,23 @@ every 30 s):
   built-in display power (`PDBR`/`PBwo`).
 - Whole-machine power from the battery controller when the SMC is unavailable.
 - Temperatures (IOHID sensors), thermal pressure, battery and AC state.
+- Fans (`fan.N`) and battery power (`batt.w`, + charging / − discharging);
+  for the sensors box every SMC temperature, power, voltage and current key
+  and the battery's health, cycles, charge rate, time remaining and adapter
+  watts.
+
+**Processes** (both, on request only): the process box asks the daemon for
+the top processes by CPU, memory, disk I/O, network (macOS) or energy; the
+daemon reads them only while some client is asking (10 s after the last
+request) and stores nothing. What each system can measure without root:
+
+| sort key | Linux | macOS |
+|----------|-------|-------|
+| CPU % | every process (`/proc/<pid>/stat`) | own user's processes (`proc_pid_rusage`); others are counted as not readable |
+| memory | every process (resident, `statm`) | own user's (physical footprint) |
+| disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) |
+| network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from one `nettop -L 1` run every 5 s, only while sorted by net |
+| energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes |
 
 Nothing spawns a process per sample. Optionally, a Shelly or Tasmota smart
 plug gives power measured at the wall.
@@ -149,7 +169,43 @@ TUI keys: `q` quit · `tab`/`shift-tab` or `1`–`9` switch host · `-`/`+`
 (or `Z`/`z`) zoom out/in: live ↔ 1h ↔ 1d ↔ 1w ↔ 1mo · `←`/`→` (`h`/`l`) scroll back
 and forth · `L`/`g` back to live · `b` switch between the classic and the
 btop-style view · `s` one scale for download and upload (btop view) · `j`
-jobs view · `f` fleet view · `r` reconnect.
+jobs view · `f` fleet view · `r` reconnect. With the process box on screen:
+`c`/`m`/`d`/`n`/`e` sort by CPU, memory, disk, network or energy (only the
+keys the host supports are shown in the box's border and respond), `↑`/`↓`
+and `PgUp`/`PgDn` scroll; `o` shows or hides the process and sensors boxes.
+
+A narrow window too short for every box (a phone in portrait, a short
+split) gets a page taller than the window instead of dropping or squeezing
+boxes: the footer then shows `▲ N rows` / `▼ N rows`, and `Home`/`End`,
+`shift-↑`/`shift-↓`, `shift-PgUp`/`shift-PgDn`, the wheel or a swipe scroll
+it. `↑`/`↓` and `PgUp`/`PgDn` scroll the process list while its box is on
+screen (and the page at either end of the list), the page otherwise. When
+everything fits nothing changes.
+
+### Mouse and touch
+
+The TUI turns on mouse reporting (SGR, xterm modes 1000/1002/1006) and
+turns it off again on every exit, on `^Z` (back on with `fg`), on
+`SIGTERM`/`SIGINT`/`SIGHUP` and on a crash. Every click target is something
+on screen with a key:
+
+- the wheel, a phone terminal's swipe (sent as wheel steps) or a drag with
+  the left button scrolls: the fleet by card rows, the host view's page by
+  3 rows, the process list when the pointer is over it;
+- a click on a fleet card opens that host (as its number key; also hosts
+  past 9);
+- a click on a sort key in the process box's border sorts by it;
+- a click on a footer hint that names a key acts as that key: `b`, `s`,
+  `o`, `+`, `-`, `←`, `→`, `tab host`, `j jobs` (`j back` in the jobs view),
+  `p privacy`, `f host view`, and the `▲`/`▼` counts (a page up or down).
+  `q quits` is not a click target.
+
+A click acts on release, where it was pressed; a press that moves is a
+drag. Mouse reporting stops the terminal's own text selection: hold `Shift`
+to select in most terminals (`Option` in iTerm2), or start with
+`--no-mouse` (config `mouse = false`). Without mouse reporting, terminals
+that turn the wheel into arrow keys in full-screen programs (xterm mode
+1007, on by default in Rex) scroll through the same `↑`/`↓` keys.
 
 ### Fleet view
 
@@ -160,22 +216,32 @@ busiest disk, hottest sensor and load on one line. It opens its own
 connection to each daemon while shown, retries unreachable hosts with the
 same backoff as the main view, and fills the graphs with the last few
 minutes on connect. A host listed twice (the local socket and its tailnet
-address) is shown once. `1`–`9` opens that host in the normal view; `f`
-goes back. `--dump WxH --fleet` renders it as text.
+address) is shown once, as its first entry in `[hosts]`. `1`–`9` (or a click on its card) opens that host in
+the normal view; `f` goes back. With more hosts than fit (each card keeps at
+least 5 rows: CPU, RAM and the info line) the view scrolls by card rows
+with `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End`, the wheel or a swipe, and the
+footer counts the hosts above and below (`▲ 3 more · ▼ 12 more`). It
+shows up to 256 hosts; more are counted in the footer. `--dump WxH
+--fleet` renders it as text.
+
+`--dump` takes `--scroll N` (card rows in the fleet view, rows of a host
+view page) and `--keys`, which also takes mouse reports, e.g.
+`--keys $'\e[<65;10;5M'` for one wheel step down at column 10, row 5.
 
 ### Privacy for screenshots
 
 `p` cycles the privacy level (also `--privacy 1|2`); the footer shows it.
 Level 1 hides host names and IP addresses: hosts become `host 1`, `host 2`
-… by tab order, in every view including fleet and status messages. Level 2
-also hides hardware and OS identity: CPU and GPU models, network interface
-names, and disk/volume names (`disk1`, `vol1`). Job labels in the jobs view
-are not masked.
+… by tab order, in every view including fleet and status messages; the
+process box drops its user column and command lines. Level 2 also hides
+hardware and OS identity: CPU and GPU models, network interface names,
+disk/volume names (`disk1`, `vol1`), program names (`process 3`) and sensor
+labels (`cpu 2`). Job labels in the jobs view are not masked.
 
 ### btop-style view
 
-The default view is modelled on [btop](https://github.com/aristocratos/btop)
-(without its process list), keeping vitals' own panels. The original
+The default view is modelled on [btop](https://github.com/aristocratos/btop),
+keeping vitals' own panels and adding a sensors box. The original
 layout is still there: `b` toggles it, or start with `--style classic` or
 `style = "classic"` in the config. It adapts to the pane it is in: under 24
 rows the boxes sit side by side in one row (a bottom pane, the footer goes
@@ -207,10 +273,30 @@ comp/cache/free. The btop view has:
   row (meter, %, history, memory, temperature, watts) and, when there is
   room, a detail line (NVIDIA clock and throttle reason, power against the
   limit, AMD shared memory). The **power** box is as in the classic view.
+- **proc**: the top processes with pid, program and command line, user,
+  CPU %, memory, disk and network rates and watts; columns the host cannot
+  measure are left out, and narrow boxes drop user, network, disk, energy
+  and pid (never the sort column). The top border holds the sort keys the
+  host supports, the bottom one the scroll position and how many processes
+  could not be read (other users' on macOS).
+- **sensors**: every temperature, fan, voltage, current and power reading,
+  grouped (cpu, gpu, soc, memory, drives, battery, fans, board, power, other,
+  voltage, current) and flowing down columns. When not everything fits each
+  group shows its hottest readings and how many more it has; when even that
+  does not fit, one line per group with its hottest value.
+
+Where they go: wide terminals (150+ columns) put processes on the right at
+full height and sensors beside power; medium ones (100–149) keep the usual
+boxes and `o` swaps processes into the net area and sensors into the disks
+area; narrow stacks and strips add them after the other boxes when there is
+room. `o` turns them off where they are on by default. They appear only for
+daemons that offer them (older daemons are never asked), and are requested
+only while on screen: processes every sample interval (at least 2 s),
+sensors every 5 s.
 
 The layout adapts (CPU across the top, then memory/disks/network, then
 GPU/power; or everything stacked when narrow) and depends only on the
-terminal size and which boxes the host has, so values never move it.
+terminal size, which boxes the host has and `o`, so values never move it.
 
 Colours and a few options come from your btop setup: `color_theme` in
 `~/.config/btop/btop.conf` (looked up in `~/.config/btop/themes/`, then
@@ -239,6 +325,7 @@ baseline_watts = 30           # added to measured parts for the wall estimate
 psu_efficiency = 0.9
 interval = 1                  # seconds (macOS default 2)
 style = "btop"                # TUI look: "btop" (default) or "classic"
+mouse = true                  # TUI clicks, wheel and swipes (false: --no-mouse)
 mem_graphs = "merged"         # btop memory box: "merged" (stacked) or "split"
 btop_theme = ""               # btop view theme name or path ("" = btop.conf's)
 data_dir = "~/.local/state/vitals"
@@ -255,6 +342,7 @@ ttl = "15m"                   # TUI: a host you tab away from keeps its graphs
 
 [api]
 listen = ["100.x.y.z:7777"]   # read-only TCP listeners, e.g. on the tailnet address
+proc_args = "local"           # process command lines: "local" (Unix socket only), "all", "none"
 
 [hosts]                       # TUI tab / number keys, and --host NAME
 gpu-box = "100.x.y.z:7777"
@@ -320,15 +408,20 @@ and `~/.local/state/vitals`.
 | `nim/` | Nim | `vitals-nim` | `cd nim && ./build.sh` |
 | `objc/` | Objective-C | `vitals-objc` | see objc/README.md (GNUstep on Linux) |
 | `swift/` | Swift | `vitals-swift` | `cd swift && swift build -c release` |
-| `python/` | Python (the original, no daemon) | `vitals` | none |
+| `ts/` | TypeScript (Bun) | `vitals-ts` | see ts/README.md |
+| `python/` | Python (port; stdlib only) | `vitals-py` | none (`cd python && ./install.sh`) |
+| `python/original/` | Python (the original, no daemon) | `vitals` | none |
 
 Each port's README and docs/COMPARISON.md describe its build, install and
 how it compares (size, CPU/RAM, safety, bugs found in the others).
 
 ## History
 
-`python/vitals` is the original single-file Python monitor this project
-started from, kept unchanged for comparison (see python/README.md).
+`python/original/vitals` is the original single-file Python monitor this
+project started from, kept unchanged for comparison (see
+python/original/README.md). It moved there from `python/vitals` when
+`python/` became the full Python port (`vitals-py`: daemon, store, CLI and
+TUI, standard library only; see python/README.md).
 
 ## License
 

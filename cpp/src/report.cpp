@@ -5,6 +5,7 @@
 #include <ctime>
 
 #include "jobs.hpp"
+#include "daemon.hpp"
 #include "json.hpp"
 #include "series.hpp"
 #include "status.hpp"
@@ -165,6 +166,8 @@ Result<RFrame> Source::query(std::span<const std::string_view> qnames, int64_t s
         if (f->series.size() != qnames.size()) return fail("Corrupt");
         return std::move(*f);
     }
+    // the daemon's limits: a huge --since must not allocate gigabytes
+    if (const char* e = check_query(start, end, step, qnames)) return fail(e);
     const Tier tier = pick_tier(cfg->tiers, start, step, now_s());
     QueryResult res(qnames, start, end, step, tier.name);
     query_files(cfg->data_dir, tier, res);
@@ -466,9 +469,11 @@ int cmd_jobs(Config& cfg, const std::optional<std::string>& host, const std::opt
             return 1;
         }
     }
+    // the reply comes from the socket or the network: anything but an
+    // object is Corrupt
     auto v = Json::parse(*text);
-    if (!v) {
-        eprint("vitals: SyntaxError\n");
+    if (!v || v->type != Json::Type::Obj) {
+        eprint("vitals: Corrupt\n");
         return 1;
     }
     std::vector<JobRow> rows;
@@ -573,6 +578,8 @@ int cmd_export(Config& cfg, const std::optional<std::string>& host, const std::o
     step = std::max(step, src->interval);
     if (div_floor(span, step) > 200000) step = pick_step(src->interval, span, 200000);
     const int64_t start = *start_raw - mod_floor(*start_raw, step);
+    // before the columns are allocated (daemon or not)
+    if (const char* e = check_query(start, end, step, {})) return report_fail(fail(e).error());
     std::vector<std::string_view> names;
     if (metrics) {
         Split it(*metrics, ',');

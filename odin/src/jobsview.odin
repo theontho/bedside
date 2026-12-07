@@ -165,7 +165,7 @@ fill :: proc(rows: ^[JOBS_MAX_ROWS]Job_Row, arr: json.Value) -> int {
 
 @(private = "file")
 dur :: proc(s_in: f64) -> string {
-	s := u64(max(s_in, 0))
+	s := u64(clamp_usize(s_in, max(int)))
 	if s < 3600 do return tprintf("%dm%02ds", s / 60, s % 60)
 	if s < 86400 do return tprintf("%dh%02dm", s / 3600, s % 3600 / 60)
 	return tprintf("%dd%02dh", s / 86400, s % 86400 / 3600)
@@ -186,7 +186,8 @@ cost_str :: proc(v: ^Jobs_View, wh: f64) -> string {
 jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, tracked: Maybe(bool)) {
 	y := 0
 	scr_text(s, 0, y, host, ST_BOLD, s.w)
-	tx := len(host) + scr_text(s, len(host), y, " · jobs", ST_DIM, max(s.w - len(host), 0))
+	hw := ulen(host) // columns, not bytes
+	tx := hw + scr_text(s, hw, y, " · jobs", ST_DIM, max(s.w - hw, 0))
 	if v.cached_at != 0 && v.have {
 		age := max(0, now() - v.cached_at)
 		scr_text(s, tx, y, tprintf(" · cached %ds ago", age), ST_DIM, max(s.w - tx, 0))
@@ -223,7 +224,8 @@ jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, trac
 		if y + 2 >= s.h do break
 		scr_text(s, 0, y, row_name(&r), ST_BOLD, name_w)
 		x := name_w + 1
-		scr_text(s, x, y, tprintf("%s %s", r.as, r.lease), ST_DIM, max(w - x, 0))
+		lb: [256]u8
+		scr_text(s, x, y, fmt_cut(lb[:], tprintf("%s %s", r.as, r.lease)), ST_DIM, max(w - x, 0))
 		wall := dur(r.wall)
 		if w > len(wall) do scr_text(s, w - len(wall), y, wall, ST_DIM, len(wall))
 		y += 1
@@ -239,7 +241,8 @@ jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, trac
 		for i in 0 ..< sw {
 			val := r.spark[len(r.spark) - sw + i]
 			if math.is_nan(val) do continue
-			lvl := int(min(8, roundf(f64(val / top * 8))))
+			// spark values come from the daemon: negative ones must not index before the table
+			lvl := clamp_usize(roundf(f64(val / top * 8)), 8)
 			sty := r.res_cores > 0 && f64(val) > r.res_cores * 1.05 ? st_fgc(.Red) : st_fgc(.Cyan)
 			scr_put(s, x + i, y, tui_blocks[lvl], sty)
 		}
@@ -264,7 +267,7 @@ jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, trac
 	for &r in v.done[:v.n_done] {
 		if y + 1 >= s.h do break
 		scr_text(s, 0, y, row_name(&r), ST_PLAIN, name_w)
-		tm := local_tm(i64(r.end))
+		tm := local_tm(sat_i64(r.end))
 		line := tprintf("%02d:%02d %s cores %s/%s p95 %s  pk %s  %sWh%s", tm.tm_hour, tm.tm_min, lpad(dur(r.wall), 7), ff(r.cores_avg, 1), ff(r.res_cores, 1), ff(r.cores_p95, 1), human(r.mem_peak, ""), ff(r.e_wh, 1), cost_str(v, r.e_wh))
 		over := r.res_cores > 0 && r.cores_p95 > r.res_cores * 1.1
 		scr_text(s, name_w + 1, y, line, over ? st_fgc(.Yellow) : ST_DIM, max(w - (name_w + 1), 0))

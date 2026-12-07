@@ -14,6 +14,7 @@ pub const ProcessUtil = extern struct { pid: c_uint, timestamp: c_ulonglong, sm_
 
 const F = struct {
     init: *const fn () callconv(.c) Ret,
+    shutdown: ?*const fn () callconv(.c) Ret = null,
     count: *const fn (*c_uint) callconv(.c) Ret,
     handle: *const fn (c_uint, *Dev) callconv(.c) Ret,
     name: ?*const fn (Dev, [*]u8, c_uint) callconv(.c) Ret = null,
@@ -64,13 +65,32 @@ pub const Nvml = struct {
         return @ptrCast(@alignCast(p));
     }
 
+    /// Load NVML and list its devices. Without a usable device (the library
+    /// is installed but there is no NVIDIA GPU, or init fails) NVML is shut
+    /// down and unloaded again: its init leaves ~18 MiB resident.
     pub fn load() ?Nvml {
+        // no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+        // first, which stays mapped after dlclose
+        if (!driverLoaded("/proc/driver/nvidia/version")) return null;
         const lib = c.dlopen("libnvidia-ml.so.1", .{ .LAZY = true }) orelse return null;
-        var f = F{
-            .init = sym(lib, @FieldType(F, "init"), "nvmlInit_v2") orelse return null,
-            .count = sym(lib, @FieldType(F, "count"), "nvmlDeviceGetCount_v2") orelse return null,
-            .handle = sym(lib, @FieldType(F, "handle"), "nvmlDeviceGetHandleByIndex_v2") orelse return null,
+        var inited = false;
+        var f: F = undefined;
+        return loadFrom(lib, &f, &inited) catch {
+            if (inited) if (f.shutdown) |sd| {
+                _ = sd();
+            };
+            _ = c.dlclose(lib);
+            return null;
         };
+    }
+
+    fn loadFrom(lib: *anyopaque, f: *F, inited: *bool) !Nvml {
+        f.* = F{
+            .init = sym(lib, @FieldType(F, "init"), "nvmlInit_v2") orelse return error.NoNvml,
+            .count = sym(lib, @FieldType(F, "count"), "nvmlDeviceGetCount_v2") orelse return error.NoNvml,
+            .handle = sym(lib, @FieldType(F, "handle"), "nvmlDeviceGetHandleByIndex_v2") orelse return error.NoNvml,
+        };
+        f.shutdown = sym(lib, @typeInfo(@FieldType(F, "shutdown")).optional.child, "nvmlShutdown");
         f.name = sym(lib, @typeInfo(@FieldType(F, "name")).optional.child, "nvmlDeviceGetName");
         f.util = sym(lib, @typeInfo(@FieldType(F, "util")).optional.child, "nvmlDeviceGetUtilizationRates");
         f.mem = sym(lib, @typeInfo(@FieldType(F, "mem")).optional.child, "nvmlDeviceGetMemoryInfo");
@@ -88,10 +108,11 @@ pub const Nvml = struct {
         f.graphics = sym(lib, @typeInfo(@FieldType(F, "graphics")).optional.child, "nvmlDeviceGetGraphicsRunningProcesses_v3") orelse
             sym(lib, @typeInfo(@FieldType(F, "graphics")).optional.child, "nvmlDeviceGetGraphicsRunningProcesses_v2");
         f.putil = sym(lib, @typeInfo(@FieldType(F, "putil")).optional.child, "nvmlDeviceGetProcessUtilization");
-        if (f.init() != 0) return null;
-        var self = Nvml{ .lib = lib, .f = f };
+        if (f.init() != 0) return error.NoNvml;
+        inited.* = true;
+        var self = Nvml{ .lib = lib, .f = f.* };
         var count: c_uint = 0;
-        if (f.count(&count) != 0) return null;
+        if (f.count(&count) != 0) return error.NoNvml;
         var i: c_uint = 0;
         while (i < count and self.n < max_devs) : (i += 1) {
             var h: Dev = null;
@@ -108,7 +129,7 @@ pub const Nvml = struct {
             self.name_lens[self.n] = kept.len;
             self.n += 1;
         }
-        if (self.n == 0) return null;
+        if (self.n == 0) return error.NoNvml;
         return self;
     }
 
@@ -128,10 +149,8 @@ pub const Nvml = struct {
         var prev_nv = false;
         var total: usize = 0;
         while (it.next()) |l| {
-            var f = std.mem.tokenizeScalar(u8, l, ' ');
-            const range = f.next() orelse continue;
-            for (0..4) |_| _ = f.next();
-            const path = f.next() orelse "";
+            const range = std.mem.sliceTo(l, ' ');
+            const path = mapsPath(l);
             const dash = std.mem.indexOfScalar(u8, range, '-') orelse continue;
             const lo = std.fmt.parseInt(usize, range[0..dash], 16) catch continue;
             const hi = std.fmt.parseInt(usize, range[dash + 1 ..], 16) catch continue;
@@ -141,6 +160,24 @@ pub const Nvml = struct {
             prev_nv = std.mem.indexOf(u8, path, "libnvidia-ml") != null or std.mem.indexOf(u8, path, "libcuda") != null;
         }
         return total;
+    }
+
+    fn driverLoaded(path: [:0]const u8) bool {
+        const builtin = @import("builtin");
+        if (builtin.os.tag != .linux) return true;
+        return c.access(path.ptr, c.F_OK) == 0;
+    }
+
+    /// The path of a /proc/self/maps line: everything after the five fields
+    /// (address, perms, offset, dev, inode), spaces included.
+    fn mapsPath(line: []const u8) []const u8 {
+        var i: usize = 0;
+        for (0..5) |_| {
+            while (i < line.len and line[i] == ' ') i += 1;
+            while (i < line.len and line[i] != ' ') i += 1;
+        }
+        while (i < line.len and line[i] == ' ') i += 1;
+        return line[i..];
     }
 
     fn strip(s: []const u8, prefix: []const u8) []const u8 {
@@ -227,3 +264,13 @@ pub const Nvml = struct {
         return cnt;
     }
 };
+
+test "maps path keeps spaces" {
+    // regression: the path was the sixth space-separated token, so
+    // "/opt/my libs/libnvidia-ml.so.1" was cut to "/opt/my"
+    const t = std.testing;
+    try t.expectEqualStrings("/opt/my libs/libnvidia-ml.so.1", Nvml.mapsPath("7f0000000000-7f0000100000 r-xp 00000000 08:01 1234                       /opt/my libs/libnvidia-ml.so.1"));
+    try t.expectEqualStrings("", Nvml.mapsPath("7f0000100000-7f0001300000 rw-p 00000000 00:00 0 "));
+    try t.expectEqualStrings("", Nvml.mapsPath("7f0000100000-7f0001300000 rw-p 00000000 00:00 0"));
+    try t.expectEqualStrings("[heap]", Nvml.mapsPath("55d0-55e0 rw-p 00000000 00:00 0      [heap]"));
+}

@@ -37,6 +37,10 @@ private enum TempKind: Int { case cpu = 0, gpu, ssd, batt }
 /// Sensor product name -> kind, for Apple Silicon generations seen so far:
 /// M1/M1 Pro "PMU tdie*" (CPU die) and "PMU TP*g" (GPU); M2+ "pACC/eACC MTR
 /// Temp Sensor*" and "GPU MTR Temp Sensor*"; "NAND CH0 temp"; "gas gauge battery".
+/// A HID temperature worth keeping: NaN fails every comparison, so it is
+/// tested the positive way.
+func macPlausibleTemp(_ v: Double) -> Bool { v > 0 && v <= 150 }
+
 private func classifyTemp(_ name: String) -> TempKind? {
     if name.hasPrefix("PMU tdie") || name.contains("ACC MTR Temp") { return .cpu }
     if name.hasPrefix("GPU MTR Temp") { return .gpu }
@@ -99,6 +103,36 @@ private struct Keys {
 }
 
 /// Thread CPU time for the per-phase profile (bench-sample).
+private let MAX_FANS = 4
+
+/// An SMC key in the sensors panel (enumerated on the first request).
+private struct SmcKey {
+    var key: UInt32
+    var info: (UInt32, UInt32)
+    var group: String
+    var what: String
+    var value: Double?
+    var rail: Bool // P/V/I (8 per refresh) or a temperature (40 per refresh)
+}
+
+private struct BattKeys {
+    let voltage = cfstr("Voltage")
+    let amperage = cfstr("Amperage")
+    let cycles = cfstr("CycleCount")
+    let designCycles = cfstr("DesignCycleCount9C")
+    let toEmpty = cfstr("AvgTimeToEmpty")
+    let toFull = cfstr("AvgTimeToFull")
+    let charging = cfstr("IsCharging")
+    let full = cfstr("FullyCharged")
+    let data = cfstr("BatteryData")
+    let designCap = cfstr("DesignCapacity")
+    let rawMax = cfstr("AppleRawMaxCapacity")
+    let nominal = cfstr("NominalChargeCapacity")
+    let adapter = cfstr("AdapterDetails")
+    let watts = cfstr("Watts")
+    let temp = cfstr("Temperature")
+}
+
 private let profNames = ["scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs"]
 
 final class MacCollector: Collecting {
@@ -149,6 +183,24 @@ final class MacCollector: Collecting {
     private let k = Keys()
     private var coreIds: [Int] = []
     private var profNs = [UInt64](repeating: 0, count: profNames.count)
+    // fans (SMC F<n>Ac) and battery power, every 10 s
+    private var fanInfo: [(UInt32, UInt32)] = []
+    private var fanIds: [Int] = []
+    private var fanMax: [Double?] = []
+    private var fanMin: [Double?] = []
+    private var fanLast: [Double?] = []
+    private var battWId: Int? = nil
+    private var battWLast: Double? = nil
+    private let bk = BattKeys()
+    // sensors panel: every SMC temperature, power, voltage and current key
+    private var smcList: [SmcKey] = []
+    private var smcEnumerated = false
+    private var smcTempsNs: UInt64 = 0
+    private var smcTcur = 0
+    private var smcRcur = 0
+    /// SystemConfiguration, loaded on the first interface scan and kept
+    private var sc: SC? = nil
+    private var scTried = false
 
     // series ids
     private let idCpu, idUsr, idSys, idNice, idCpuE, idCpuP, idLoad1, idLoad5, idLoad15: Int
@@ -212,6 +264,8 @@ final class MacCollector: Collecting {
         initTemps()
         batt = IOServiceGetMatchingService(0, IOServiceMatching("AppleSmartBattery"))
         initSmc()
+        if batt != 0 { battWId = reg.add("batt.w", 10) }
+        initFans(reg)
         agx = IOServiceGetMatchingService(0, IOServiceMatching("AGXAccelerator"))
         notify = Notify.load()
         if let n = notify {
@@ -224,6 +278,8 @@ final class MacCollector: Collecting {
     }
 
     deinit {
+        // mach_host_self() returned a send right
+        mach_port_deallocate(mach_task_self_, host)
         for dk in disks { IOObjectRelease(dk.obj) }
         if batt != 0 { IOObjectRelease(batt) }
         if agx != 0 { IOObjectRelease(agx) }
@@ -305,7 +361,7 @@ final class MacCollector: Collecting {
                 break
             }
         }
-        if smcSys == nil && smcDisp == nil { return }
+        // kept open even without power keys: fans and the sensors panel use it
         smc = sm
     }
 
@@ -319,7 +375,11 @@ final class MacCollector: Collecting {
         // interface kinds from SystemConfiguration: "IEEE80211" or "Ethernet"
         var wifi: [String] = []
         var ether: [String] = []
-        if let sc = SC.load(), let all = sc.copyAll()?.takeRetainedValue() {
+        if !scTried {
+            scTried = true
+            sc = SC.load()
+        }
+        if let sc = sc, let all = sc.copyAll()?.takeRetainedValue() {
             for ifc in cfArrayItems(all) {
                 let bsd = cfString(sc.getBSDName(ifc))
                 let ty = cfString(sc.getType(ifc))
@@ -464,9 +524,15 @@ final class MacCollector: Collecting {
         if nowNs &- lastSlow >= 10 * NS || lastSlow == 0 {
             lastSlow = nowNs
             readTemps()
+            readFans()
+            battWLast = batteryWatts()
         }
+        for (k, v) in fanLast.enumerated() {
+            if let x = v { s.setF(fanIds[k], 1, x) }
+        }
+        if let bid = battWId, let w = battWLast { s.setF(bid, 10, w) }
         for (i, t) in tempLast.enumerated() {
-            if let v = t { s.set(idT[i], sat64(v.rounded())) }
+            if let v = t { s.setF(idT[i], 1, v) }
         }
         mark(7, &pt)
         if let tok = thermalToken, let n = notify {
@@ -688,7 +754,7 @@ final class MacCollector: Collecting {
         for (svc, kind) in temps {
             guard let ev = h.serviceCopyEvent(svc, 15, 0, 0)?.takeRetainedValue() else { continue }
             let v = h.eventGetFloatValue(ev, 15 << 16)
-            if !(v > 0 && v <= 150) { continue }
+            if !macPlausibleTemp(v) { continue }
             let kk = kind.rawValue
             sum[kk] += v
             cnt[kk] += 1
@@ -734,6 +800,160 @@ final class MacCollector: Collecting {
             if let a = ipv4Of(n.name) { out += "addr.\(n.name)=\(a)\n" }
         }
         if ior == nil { out += "note.power=IOReport unavailable\n" }
+        for k in fanIds.indices {
+            out += "fan.\(k)=Fan \(k + 1)\n"
+            if let x = fanMax[k] { out += "fan.\(k).max=\(zf(x, 0))\n" }
+        }
+        if smc != nil || batt != 0 { out += "sensors=1\n" }
+    }
+
+    var hasSensors: Bool { smc != nil || batt != 0 }
+
+    // ------------------------------------------------------------ fans, battery, sensors
+
+    /// Fans from the SMC: F<n>Ac (actual rpm), F<n>Mn / F<n>Mx (limits).
+    private func initFans(_ reg: Registry) {
+        guard let sm = smc else { return }
+        var n = 0
+        if let inf = sm.keyInfo(fourcc("FNum")), let v = sm.readValue(fourcc("FNum"), inf) {
+            n = v.isFinite && v > 0 ? Int(min(v, Double(MAX_FANS))) : 0
+        }
+        for i in 0..<min(n, MAX_FANS) {
+            let key = fourcc("F\(i)Ac")
+            guard let inf = sm.keyInfo(key), Smc.numericType(inf) else { continue }
+            let k = fanIds.count
+            fanInfo.append(inf)
+            fanIds.append(reg.add("fan.\(k)", 1))
+            var mx: Double? = nil, mn: Double? = nil
+            for (j, ch) in ["x", "n"].enumerated() {
+                let lk = fourcc("F\(i)M\(ch)")
+                guard let li = sm.keyInfo(lk) else { continue }
+                let v = sm.readValue(lk, li)
+                if j == 0 { mx = v } else { mn = v }
+            }
+            fanMax.append(mx)
+            fanMin.append(mn)
+            fanLast.append(nil)
+        }
+    }
+
+    private func readFans() {
+        guard let sm = smc else { return }
+        for k in fanIds.indices {
+            let v = sm.readValue(fourcc("F\(k)Ac"), fanInfo[k])
+            fanLast[k] = v.flatMap { $0 >= 0 && $0 < 30000 ? $0 : nil }
+        }
+    }
+
+    private func prop(_ key: CFString) -> Int64? { cfInt(ioProperty(batt, key)) }
+
+    /// Battery power: + charging, - discharging (Voltage mV x Amperage mA).
+    private func batteryWatts() -> Double? {
+        if batt == 0 { return nil }
+        guard let v = prop(bk.voltage), let a = prop(bk.amperage) else { return nil }
+        return Double(v) * Double(a) / 1e6
+    }
+
+    private func battery(_ s: Sample) -> BatteryInfo? {
+        if batt == 0 { return nil }
+        var b = BatteryInfo()
+        if let cur = prop(k.curCap), let mx = prop(k.maxCap), mx > 0 { b.pct = 100 * Double(cur) / Double(mx) }
+        b.cycles = prop(bk.cycles).map { Double($0) }
+        b.designCycles = prop(bk.designCycles).map { Double($0) }
+        if let v = prop(bk.voltage) { b.volts = Double(v) / 1000 }
+        if let a = prop(bk.amperage) { b.amps = Double(a) / 1000 }
+        if let v = b.volts, let a = b.amps { b.watts = v * a }
+        let ext = (prop(k.ext) ?? 0) != 0
+        let charging = (prop(bk.charging) ?? 0) != 0
+        let full = (prop(bk.full) ?? 0) != 0
+        b.state = charging ? "charging" : full ? "full" : ext ? "on AC, not charging" : "discharging"
+        let mins = charging ? prop(bk.toFull) : !ext ? prop(bk.toEmpty) : nil
+        if let t = mins, t > 0 && t < 65535 { b.minutes = Double(t) }
+        if let dd = ioProperty(batt, bk.data), cfIsDict(dd) {
+            let d = unsafeDowncast(dd, to: CFDictionary.self)
+            let design = cfDictInt(d, bk.designCap)
+            let raw = cfDictInt(d, bk.rawMax) ?? cfDictInt(d, bk.nominal)
+            b.designMah = design.map { Double($0) }
+            b.fullMah = raw.map { Double($0) }
+            if let de = design, let r = raw, de > 0 { b.health = 100 * Double(r) / Double(de) }
+        }
+        if let ad = ioProperty(batt, bk.adapter), ext && cfIsDict(ad) {
+            b.adapterW = cfDictInt(unsafeDowncast(ad, to: CFDictionary.self), bk.watts).map { Double($0) }
+        }
+        // Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
+        if let t = prop(bk.temp) {
+            b.temp = Double(t) / 100
+        } else if s.get(idT[3]) != MISSING {
+            b.temp = Double(s.get(idT[3]))
+        }
+        return b
+    }
+
+    /// Every SMC temperature, power, voltage and current key, once (about
+    /// 0.4 s on an M1 Pro: 2000+ keys, one call each).
+    private func enumerateSmc() {
+        smcEnumerated = true
+        guard let sm = smc else { return }
+        let n = sm.keyCount()
+        var i: UInt32 = 0
+        while i < n && i < 8192 {
+            defer { i += 1 }
+            guard let key = sm.keyAt(i) else { continue }
+            let kb: [UInt8] = [UInt8(key >> 24), UInt8((key >> 16) & 0xff), UInt8((key >> 8) & 0xff), UInt8(key & 0xff)]
+            guard let grp = smcGroup(kb), let inf = sm.keyInfo(key), Smc.numericType(inf),
+                  let v = sm.readValue(key, inf) else { continue }
+            if !smcPlausible(kb[0], v) { continue }
+            smcList.append(SmcKey(key: key, info: inf, group: grp.group, what: grp.what, value: v, rail: kb[0] != UInt8(ascii: "T")))
+        }
+        smcTempsNs = monoNs()
+    }
+
+    /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`). SMC
+    /// reads cost about 90 us each and there are hundreds of keys, so each
+    /// refresh (at most every 4 s, however many clients ask) re-reads a
+    /// slice of them in turn: 40 temperatures and 8 rails, about 4 ms.
+    func sensorList(_ reg: Registry, _ s: Sample, _ out: inout [UInt8]) {
+        if !smcEnumerated { enumerateSmc() }
+        let nowV = monoNs()
+        if nowV &- smcTempsNs >= 4 * NS && nowV >= smcTempsNs, let sm = smc {
+            smcTempsNs = nowV
+            let n = smcList.count
+            var temps = 0, rails = 0, i = 0
+            // temperatures from one cursor, rails from the other
+            while i < n && temps < 40 {
+                i += 1
+                smcTcur = (smcTcur + 1) % n
+                if smcList[smcTcur].rail { continue }
+                smcList[smcTcur].value = sm.readValue(smcList[smcTcur].key, smcList[smcTcur].info)
+                temps += 1
+            }
+            i = 0
+            while i < n && rails < 8 {
+                i += 1
+                smcRcur = (smcRcur + 1) % n
+                if !smcList[smcRcur].rail { continue }
+                smcList[smcRcur].value = sm.readValue(smcList[smcRcur].key, smcList[smcRcur].info)
+                rails += 1
+            }
+        }
+        for kk in smcList {
+            let kb: [UInt8] = [UInt8(kk.key >> 24), UInt8((kk.key >> 16) & 0xff), UInt8((kk.key >> 8) & 0xff), UInt8(kk.key & 0xff)]
+            let ks = String(decoding: kb, as: UTF8.self)
+            let label = kk.what.isEmpty ? ks : "\(kk.what) \(ks)"
+            let unit: String
+            switch kb[0] {
+            case UInt8(ascii: "T"): unit = "C"
+            case UInt8(ascii: "P"): unit = "W"
+            case UInt8(ascii: "V"): unit = "V"
+            default: unit = "A"
+            }
+            let v = kk.value.flatMap { smcPlausible(kb[0], $0) ? $0 : nil }
+            sensorRow(&out, kk.group, label, unit, v, nil)
+        }
+        for kf in fanIds.indices {
+            sensorRow(&out, "fans", "Fan \(kf + 1)", "rpm", fanLast[kf], fanMax[kf])
+        }
+        if let b = battery(s) { b.write(&out) }
     }
 
     func setProfile(_ on: Bool) {}

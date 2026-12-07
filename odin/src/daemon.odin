@@ -27,7 +27,6 @@ stopping :: proc() -> bool {
 	return intrinsics.atomic_load(&stop_flag)
 }
 
-@(private = "file")
 Client :: struct {
 	fd:         posix.FD,
 	input:      [dynamic]u8,
@@ -36,10 +35,28 @@ Client :: struct {
 	dir_gen:    u32,
 	tcp:        bool,
 	dead:       bool,
+	// bytes of out already written to the socket
+	out_pos:    int,
+	// last accept, complete request or successful write (monotonic ns)
+	active_ns:  u64,
+}
+
+client_pending :: #force_inline proc(cl: ^Client) -> int {
+	return buf_len(&cl.out) - cl.out_pos
 }
 
 MAX_CLIENTS :: 64
+// Requests are not answered while more than this much output is unread; one
+// answer (at most MAX_FRAME) may go beyond it.
 MAX_OUT :: 8 << 20
+// A client whose unread output passes this is dropped (cannot happen to a
+// client that sends requests; a stalled subscriber is dropped at MAX_OUT).
+MAX_OUT_HARD :: MAX_OUT + int(MAX_FRAME) + (1 << 20)
+// Largest request frame (type + payload), as in docs/PROTOCOL.md.
+MAX_REQ :: 1 << 20
+// A client that has not subscribed and has neither sent a request nor taken
+// output for this long is closed.
+IDLE_NS :: u64(30_000_000_000)
 
 Server :: struct {
 	listeners:     [dynamic]posix.FD,
@@ -139,38 +156,126 @@ server_accept :: proc(s: ^Server, lfd: posix.FD, tcp: bool) {
 	for {
 		fd := posix.accept(lfd, nil, nil)
 		if fd < 0 do return
-		if len(s.clients) >= MAX_CLIENTS {
-			posix.close(fd)
-			continue
-		}
-		set_cloexec(fd)
-		set_nonblock(fd)
-		cl := new(Client)
-		cl^ = Client{fd = fd, out = buf_make(), tcp = tcp, dir_gen = max(u32)}
-		append(&s.clients, cl)
+		server_add_client(s, fd, tcp, mono_ns())
 	}
 }
 
-@(private = "file")
+// Serve a new connection. When all slots are taken, the client that has been
+// idle longest (not subscribed) makes room; if every client is subscribed,
+// the new one is closed (returns false).
+server_add_client :: proc(s: ^Server, fd: posix.FD, tcp: bool, now: u64) -> bool {
+	server_reap(s)
+	if len(s.clients) >= MAX_CLIENTS {
+		victim := server_oldest_idle(s)
+		if victim < 0 {
+			posix.close(fd)
+			return false
+		}
+		cl := s.clients[victim]
+		unordered_remove(&s.clients, victim)
+		free_client(cl)
+	}
+	set_cloexec(fd)
+	set_nonblock(fd)
+	cl := new(Client)
+	cl^ = Client{fd = fd, out = buf_make(), tcp = tcp, dir_gen = max(u32), active_ns = now}
+	append(&s.clients, cl)
+	return true
+}
+
+server_oldest_idle :: proc(s: ^Server) -> int {
+	best := -1
+	for cl, i in s.clients {
+		if cl.subscribed do continue
+		if best < 0 || cl.active_ns < s.clients[best].active_ns do best = i
+	}
+	return best
+}
+
+// Close clients that have not subscribed and have been idle for IDLE_NS (no
+// request, no output taken): idle or half-open connections must not hold the
+// 64 slots.
+server_sweep_idle :: proc(s: ^Server, now: u64) {
+	for cl in s.clients {
+		if !cl.subscribed && sat_sub_u64(now, cl.active_ns) >= IDLE_NS do cl.dead = true
+	}
+}
+
 flush_client :: proc(cl: ^Client) {
-	for buf_len(&cl.out) > 0 {
-		pending := buf_len(&cl.out)
-		n := posix.write(cl.fd, raw_data(cl.out.list), c.size_t(pending))
+	for client_pending(cl) > 0 {
+		n := posix.write(cl.fd, &cl.out.list[cl.out_pos], c.size_t(client_pending(cl)))
 		if n < 0 {
 			e := posix.errno()
 			if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR do break
 			cl.dead = true
 			return
 		}
-		k := int(n)
-		rest := buf_len(&cl.out) - k
-		copy(cl.out.list[0:rest], cl.out.list[k:])
-		resize(&cl.out.list, rest)
+		if n > 0 do cl.active_ns = mono_ns()
+		cl.out_pos += int(n)
 	}
-	if buf_len(&cl.out) > MAX_OUT do cl.dead = true
+	if cl.out_pos == buf_len(&cl.out) {
+		buf_clear(&cl.out)
+		cl.out_pos = 0
+	} else if cl.out_pos >= 1 << 20 {
+		rest := client_pending(cl)
+		copy(cl.out.list[0:rest], cl.out.list[cl.out_pos:])
+		resize(&cl.out.list, rest)
+		cl.out_pos = 0
+	}
+	if client_pending(cl) > MAX_OUT_HARD do cl.dead = true
 }
 
-@(private = "file")
+// Read what the socket has, keeping at most one full request frame buffered
+// beyond what has been answered. While a client's unread output is over
+// MAX_OUT nothing is read (back-pressure).
+read_input :: proc(cl: ^Client) {
+	buf: [16384]u8
+	for client_pending(cl) <= MAX_OUT && len(cl.input) < 4 + MAX_REQ {
+		room := min(len(buf), 4 + MAX_REQ - len(cl.input))
+		n := posix.read(cl.fd, &buf[0], c.size_t(room))
+		if n == 0 {
+			cl.dead = true
+			return
+		}
+		if n < 0 {
+			e := posix.errno()
+			if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR do break
+			cl.dead = true
+			return
+		}
+		append(&cl.input, ..buf[:n])
+		// whole frames are taken out by next_frame between reads
+		if len(cl.input) >= 4 {
+			ln := get_u32(cl.input[0:4])
+			if ln == 0 || ln > MAX_REQ {
+				cl.dead = true
+				return
+			}
+			if len(cl.input) >= 4 + int(ln) do break
+		}
+	}
+}
+
+// The next complete request (type, payload, frame size), if the client may
+// be answered now (its unread output is at most MAX_OUT).
+next_frame :: proc(cl: ^Client) -> (ty: u8, payload: []u8, size: int, ok: bool) {
+	if cl.dead || client_pending(cl) > MAX_OUT || len(cl.input) < 4 do return
+	ln := get_u32(cl.input[0:4])
+	if ln == 0 || ln > MAX_REQ {
+		cl.dead = true
+		return
+	}
+	if len(cl.input) < 4 + int(ln) do return
+	return cl.input[4], cl.input[5:4 + int(ln)], 4 + int(ln), true
+}
+
+consume :: proc(cl: ^Client, size: int) {
+	rest := len(cl.input) - size
+	copy(cl.input[0:rest], cl.input[size:])
+	resize(&cl.input, rest)
+	cl.active_ns = mono_ns()
+}
+
 server_reap :: proc(s: ^Server) {
 	i := 0
 	for i < len(s.clients) {
@@ -202,7 +307,12 @@ Daemon :: struct {
 	sample_ns_total:    u64,
 	pending_listen:     [dynamic]string,
 	last_listen_try_ns: u64,
+	// process panel: scanned every tick while a client asked within 10 s
+	procs:              Proc_Scanner,
+	procs_until_ns:     u64,
 }
+
+PROCS_PERIOD :: u64(2_000_000_000)
 
 Daemon_Error :: enum {
 	None,
@@ -216,6 +326,7 @@ daemon_init :: proc(d: ^Daemon, cfg: ^Config) -> Daemon_Error {
 	d.lock_fd = -1
 	d.info = buf_make()
 	d.host = hostname(d.host_buf[:])
+	procs_init(&d.procs)
 	if mkdirp(cfg.data_dir) != .None do return .Io
 	fd, err := open_flags(tprintf("%s/lock", cfg.data_dir), {.RDWR, .CREAT}, {.IRUSR, .IWUSR})
 	if err != .None do return .Io
@@ -260,6 +371,7 @@ daemon_destroy :: proc(d: ^Daemon) {
 	sample_destroy(&d.sample)
 	buf_destroy(&d.info)
 	delete(d.pending_listen)
+	procs_destroy(&d.procs)
 	if d.lock_fd >= 0 do posix.close(d.lock_fd)
 }
 
@@ -271,6 +383,7 @@ build_info :: proc(d: ^Daemon) {
 	if p, ok := d.cfg.price_per_kwh.?; ok do buf_string(&d.info, tprintf("price_per_kwh=%s\ncurrency=%s\n", fmt_float(p, -1), d.cfg.currency))
 	buf_string(&d.info, tprintf("baseline_watts=%s\npsu_efficiency=%s\n", fmt_float(d.cfg.baseline_watts, -1), fmt_float(d.cfg.psu_efficiency, -1)))
 	if d.jobs != nil do buf_string(&d.info, "jobs=1\n")
+	buf_string(&d.info, tprintf("procs=%s\n", procs_keys_text(&d.procs)))
 }
 
 daemon_run :: proc(d: ^Daemon) -> Daemon_Error {
@@ -313,24 +426,35 @@ daemon_run :: proc(d: ^Daemon) -> Daemon_Error {
 		clear(&pfds)
 		for fd in d.server.listeners do append(&pfds, posix.pollfd{fd = fd, events = {.IN}})
 		for cl in d.server.clients {
-			ev: posix.Poll_Event = {.IN}
-			if buf_len(&cl.out) > 0 do ev += {.OUT}
+			// over the output cap: only write until the client catches up
+			ev: posix.Poll_Event = client_pending(cl) > MAX_OUT ? {} : {.IN}
+			if client_pending(cl) > 0 do ev += {.OUT}
 			append(&pfds, posix.pollfd{fd = cl.fd, events = ev})
 		}
 		ms := c.int(min(wait_ns / 1_000_000 + 1, 1000))
 		n := posix.poll(raw_data(pfds), posix.nfds_t(len(pfds)), ms)
-		if n <= 0 do continue
-		nl := len(d.server.listeners)
-		for p, i in pfds[:nl] {
-			if .IN in p.revents do server_accept(&d.server, p.fd, d.server.tcp_listeners[i])
+		server_sweep_idle(&d.server, mono_ns())
+		if n <= 0 {
+			server_reap(&d.server)
+			continue
 		}
-		// clients accepted above are not in pfds; index only the polled ones
+		nl := len(d.server.listeners)
+		// clients first: accepting may evict one and reorder the list
 		for p, i in pfds[nl:] {
 			cl := d.server.clients[i]
 			if p.revents & {.IN, .HUP, .ERR} != {} do read_client(d, cl)
-			if .OUT in p.revents do flush_client(cl)
+			if .OUT in p.revents {
+				flush_client(cl)
+				// requests held back by the output cap
+				answer(d, cl)
+			}
+			// the peer is gone while output is held back: nothing to read
+			if p.revents & {.HUP, .ERR} != {} && client_pending(cl) > MAX_OUT do cl.dead = true
 		}
 		server_reap(&d.server)
+		for p, i in pfds[:nl] {
+			if .IN in p.revents do server_accept(&d.server, p.fd, d.server.tcp_listeners[i])
+		}
 	}
 	db_sync(&d.db)
 	return .None
@@ -359,6 +483,11 @@ daemon_tick :: proc(d: ^Daemon, t: i64) {
 	when IS_LINUX {
 		if j, ok := d.jobs.?; ok do tracker_tick(j, t, &d.col)
 	}
+	// processes: every tick while asked, but at most every 2 s (a scan reads
+	// a few files per process: ~5 ms for 600 processes)
+	if mono_ns() < d.procs_until_ns && sat_sub_u64(mono_ns(), d.procs.last_ns) >= PROCS_PERIOD - 100_000_000 do procs_scan(&d.procs, mono_ns(), cpu_watts(d))
+	// nobody is asking any more: drop the kept /proc fds and old readings
+	if mono_ns() >= d.procs_until_ns && d.procs.last_ns != 0 do procs_reset(&d.procs)
 	if e := db_append(&d.db, t, d.sample.vals[:]); e != .None do eprintf("vitals: tick failed: %v\n", e)
 	d.sample_ns_total += mono_ns() - t0
 	d.ticks += 1
@@ -372,6 +501,11 @@ daemon_tick :: proc(d: ^Daemon, t: i64) {
 	}
 	for cl in d.server.clients {
 		if !cl.subscribed || cl.dead do continue
+		// a subscriber that stopped reading
+		if client_pending(cl) > MAX_OUT {
+			cl.dead = true
+			continue
+		}
 		if cl.dir_gen != d.reg.generation {
 			write_directory(d, &cl.out)
 			cl.dir_gen = d.reg.generation
@@ -380,6 +514,47 @@ daemon_tick :: proc(d: ^Daemon, t: i64) {
 		flush_client(cl)
 	}
 	server_reap(&d.server)
+}
+
+// CPU package power for the Linux per-process energy estimate.
+@(private = "file")
+cpu_watts :: proc(d: ^Daemon) -> Maybe(f64) {
+	for name in ([2]string{"p.pkg", "p.apu.cpu"}) {
+		id, ok := reg_find(&d.reg, name)
+		if !ok do continue
+		v := sample_get(&d.sample, id)
+		if v == MISSING do continue
+		return f64(v) / f64(reg_get(&d.reg, id).scale)
+	}
+	return nil
+}
+
+// Answer a process request. A cold start (nobody asked in the last 10 s)
+// scans once and answers without rates (window=0); clients ask again a
+// second later. The daemon never sleeps for a client.
+@(private = "file")
+answer_procs :: proc(d: ^Daemon, cl: ^Client, payload: []u8) {
+	r := Reader{data = payload}
+	kraw, okk := rd_byte(&r)
+	if !okk do kraw = 0
+	n, okn := rd_u16(&r)
+	if !okn do n = 20
+	key := Proc_Key.Cpu
+	if int(kraw) < len(PROC_KEY_NAMES) && procs_keys(&d.procs)[kraw] do key = Proc_Key(kraw)
+	now := mono_ns()
+	if key == .Net do procs_want_net(&d.procs, now)
+	if now >= d.procs_until_ns || d.procs.last_ns == 0 {
+		procs_reset(&d.procs)
+		procs_scan(&d.procs, now, cpu_watts(d))
+	} else if sat_sub_u64(now, d.procs.last_ns) >= PROCS_PERIOD {
+		// a second request before the next tick: fresh rates
+		procs_scan(&d.procs, now, cpu_watts(d))
+	}
+	d.procs_until_ns = mono_ns() + 10_000_000_000
+	args := d.cfg.proc_args == "all" ? true : d.cfg.proc_args == "none" ? false : !cl.tcp
+	at := frame_begin(&cl.out, RESP_PROCS)
+	procs_write(&d.procs, &cl.out, {key = key, n = max(int(n), 1), args = args})
+	frame_end(&cl.out, at)
 }
 
 @(private = "file")
@@ -403,43 +578,24 @@ write_live :: proc(d: ^Daemon, b: ^Buf) {
 	frame_end(b, at)
 }
 
-@(private = "file")
 read_client :: proc(d: ^Daemon, cl: ^Client) {
-	buf: [16384]u8
+	for !cl.dead {
+		before := len(cl.input)
+		read_input(cl)
+		answer(d, cl)
+		// stop when the socket had nothing new or output is over the cap
+		if len(cl.input) == before || client_pending(cl) > MAX_OUT do break
+	}
+}
+
+// Answer buffered requests while the client's unread output allows.
+answer :: proc(d: ^Daemon, cl: ^Client) {
 	for {
-		n := posix.read(cl.fd, &buf[0], len(buf))
-		if n == 0 {
-			cl.dead = true
-			return
-		}
-		if n < 0 {
-			e := posix.errno()
-			if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR do break
-			cl.dead = true
-			return
-		}
-		append(&cl.input, ..buf[:n])
-		if len(cl.input) > 1 << 20 {
-			cl.dead = true
-			return
-		}
-	}
-	start := 0
-	for len(cl.input) - start >= 4 {
-		ln := get_u32(cl.input[start:start + 4])
-		if ln == 0 || ln > 1 << 20 {
-			cl.dead = true
-			return
-		}
-		if len(cl.input) - start < 4 + int(ln) do break
-		ty := cl.input[start + 4]
-		payload := cl.input[start + 5:start + 4 + int(ln)]
+		ty, payload, size, ok := next_frame(cl)
+		if !ok do break
 		if msg := daemon_handle(d, cl, ty, payload); len(msg) > 0 do send_error(cl, msg)
-		start += 4 + int(ln)
+		consume(cl, size)
 	}
-	rest := len(cl.input) - start
-	copy(cl.input[0:rest], cl.input[start:])
-	resize(&cl.input, rest)
 	flush_client(cl)
 }
 
@@ -471,13 +627,13 @@ daemon_handle :: proc(d: ^Daemon, cl: ^Client, ty: u8, payload: []u8) -> string 
 		n, ok4 := rd_u16(&r)
 		if !(ok1 && ok2 && ok3 && ok4) do return "Corrupt"
 		step := max(step_raw, 1)
-		if stop <= start || div_floor(stop - start, i64(step)) > 200_000 do return "BadRange"
 		names := make([dynamic]string, 0, int(n), context.temp_allocator)
 		for _ in 0 ..< int(n) {
 			nm, okn := rd_str16(&r)
 			if !okn do return "Corrupt"
 			append(&names, nm)
 		}
+		if msg := check_query(start, stop, step, names[:]); len(msg) > 0 do return msg
 		res := db_query(&d.db, names[:], start, stop, step)
 		defer result_destroy(&res)
 		encode_result(&cl.out, &res)
@@ -505,9 +661,35 @@ daemon_handle :: proc(d: ^Daemon, cl: ^Client, ty: u8, payload: []u8) -> string 
 			defer result_destroy(&res)
 			encode_result(&cl.out, &res)
 		}
+	case REQ_PROCS:
+		answer_procs(d, cl, payload)
+	case REQ_SENSORS:
+		at := frame_begin(&cl.out, RESP_SENSORS)
+		buf_string(&cl.out, tprintf("t=%d\n\n", d.sample.t))
+		collector_sensor_list(&d.col, &cl.out, &d.sample)
+		frame_end(&cl.out, at)
 	case:
 		return "UnknownRequest"
 	}
+	return ""
+}
+
+// Validate a client's query before any arithmetic on it. Every field comes
+// from the socket or the TCP port, so extreme times must not overflow (Odin
+// wraps, and a wrapped span indexed the buckets out of bounds), and the
+// answer must fit in one frame rather than allocate without bound.
+// Returns an error name or "".
+check_query :: proc(start, stop: i64, step: u32, names: []string) -> string {
+	if !sane_time(start) || !sane_time(stop) || stop <= start do return "BadRange"
+	span := u64(stop - start)
+	st := u64(max(step, 1))
+	if span / st > 200_000 do return "BadRange"
+	nb := (span + st - 1) / st
+	// 'R' frame: type, start, step, nb, tier, count, then per series its
+	// name, scale and 16 bytes per bucket
+	size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2
+	for nm in names do size += 2 + u64(len(nm)) + 4 + nb * 16
+	if size > u64(MAX_FRAME) do return "TooLarge"
 	return ""
 }
 

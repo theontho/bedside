@@ -1,7 +1,32 @@
 #import "VTJSON.h"
 
+// Deepest nesting accepted. GNUstep's NSJSONSerialization recurses once per
+// level, so a daemon's 100 000-deep "J" reply overflowed the stack (SIGSEGV
+// in the jobs view on Linux, hostile-daemon json-bomb).
+#define VT_JSON_MAX_DEPTH 512
+
+BOOL VTJSONDepthOK(NSData *data) {
+    const uint8_t *p = data.bytes;
+    size_t n = data.length, depth = 0;
+    BOOL in_str = NO;
+    for (size_t i = 0; i < n; i++) {
+        uint8_t ch = p[i];
+        if (in_str) {
+            if (ch == '\\') i++;
+            else if (ch == '"') in_str = NO;
+        } else if (ch == '"') {
+            in_str = YES;
+        } else if (ch == '[' || ch == '{') {
+            if (++depth > VT_JSON_MAX_DEPTH) return NO;
+        } else if ((ch == ']' || ch == '}') && depth > 0) {
+            depth--;
+        }
+    }
+    return YES;
+}
+
 id VTJSONParse(NSData *data) {
-    if (!data.length) return nil;
+    if (!data.length || !VTJSONDepthOK(data)) return nil;
     NSError *err = nil;
     id v = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingAllowFragments error:&err];
     return err ? nil : v;

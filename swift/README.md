@@ -6,6 +6,9 @@ on-disk format (`docs/FORMAT.md`), the same wire protocol
 (`docs/PROTOCOL.md`), the same CLI and the same config keys.
 Its daemon and TUI interoperate with the Zig, Rust, C and other ports in both
 directions, and two daemons can hand the same data directory back and forth.
+The parity target is Zig `main` (the zig-fixes, zig-panels and zig-mouse
+merges included): process and sensors boxes, mouse and touch, the scrolling
+fleet and host views behave as described in the top-level `README.md`.
 
 It has no package dependencies. It uses only the Swift standard library,
 libc (through the `Darwin`, `Glibc` or `Musl` module) and OS frameworks:
@@ -72,7 +75,7 @@ though, so NVML (NVIDIA GPU) series are missing; use the glibc build on GPU host
 The commands are the same as vitals:
 
 ```
-vitals-swift [--host NAME|ADDR] [--style btop|classic] [--fleet]   TUI
+vitals-swift [--host NAME|ADDR] [--style btop|classic] [--fleet] [--no-mouse]   TUI
 vitals-swift daemon [--data DIR] [--socket PATH] [--listen ADDR[,ADDR]|none]
 vitals-swift status | fsck
 vitals-swift summary --since 7d [--json]
@@ -93,7 +96,25 @@ The development commands are not in the usage text:
 - `fuzz-chunks --from DATA [--out DIR] [-n N] [--seed S]`
 - `fuzz-wal [-n N] [--seed S]`: replays WALs with CRC-valid mutated records.
 - `bench-sample [-n N]`, `bench-jobs [-n N]`
-- `--dump WxH [--zoom N] [--jobs] [--ansi]`: render one TUI frame to stdout.
+- `--dump WxH [--zoom N] [--jobs] [--ansi] [--scroll N] [--keys STR]`:
+  render one TUI frame to stdout. `--scroll` scrolls the fleet by card rows
+  or a tall host page by rows; `--keys` applies keys first, mouse reports
+  included (`--keys $'o\e[<65;10;5M'`).
+
+The TUI as in Zig main:
+
+- **Process and sensors boxes** (btop view) for daemons that advertise
+  `procs=` / `sensors=1`; sort keys `c m d n e`, `↑↓` / `PgUp` / `PgDn`
+  scroll the list, `o` toggles the boxes. The daemon scans processes only
+  while a client asks (`p` requests), and command lines go only to Unix
+  socket clients unless `[api] proc_args = "all"`.
+- **Mouse and touch**: SGR mouse reporting (1000/1002/1006) on a terminal,
+  off with `--no-mouse` or `mouse = false`. It is turned off before the main
+  screen comes back on every exit, `^Z`, `SIGTERM`/`INT`/`HUP`/`QUIT` and
+  crash signal (Swift's own traps, `SIGTRAP`/`SIGILL`, included).
+- **Scrolling**: the fleet shows up to 256 hosts and scrolls by card rows; a
+  narrow host view too short for every box becomes a taller page that
+  scrolls.
 
 ## Installed instances
 

@@ -2,6 +2,7 @@
 
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include <cstring>
 
@@ -65,6 +66,9 @@ Nvml::~Nvml() {
 }
 
 std::unique_ptr<Nvml> Nvml::load() {
+    // no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+    // first, which stays mapped after dlclose (as Zig)
+    if (::access("/proc/driver/nvidia/version", F_OK) != 0) return nullptr;
     void* h = ::dlopen("libnvidia-ml.so.1", RTLD_LAZY);
     if (!h) return nullptr;
     std::unique_ptr<Nvml> nv(new Nvml());  // private constructor: no make_unique
@@ -175,6 +179,16 @@ size_t Nvml::process_util(size_t i, std::span<NvmlProcessUtil> out) {
     return n;
 }
 
+std::string_view Nvml::maps_path(std::string_view line) {
+    size_t i = 0;
+    for (int k = 0; k < 5; k++) {
+        while (i < line.size() && line[i] == ' ') i++;
+        while (i < line.size() && line[i] != ' ') i++;
+    }
+    while (i < line.size() && line[i] == ' ') i++;
+    return line.substr(i);
+}
+
 size_t Nvml::page_out_init_memory() {
 #if VITALS_LINUX
     auto maps = read_file("/proc/self/maps");
@@ -184,18 +198,8 @@ size_t Nvml::page_out_init_memory() {
     Lines it(*maps);
     while (auto line = it.next()) {
         // fields: range perms offset dev inode [path]
-        Split f(*line, ' ');
-        std::string_view range, path;
-        size_t k = 0;
-        while (auto tok = f.next()) {
-            if (tok->empty()) continue;
-            if (k == 0) range = *tok;
-            if (k == 5) {
-                path = *tok;
-                break;
-            }
-            k++;
-        }
+        const std::string_view range = line->substr(0, line->find(' '));
+        const std::string_view path = maps_path(*line);
         if (range.empty()) continue;
         auto dash = range.find('-');
         if (dash == std::string_view::npos) continue;

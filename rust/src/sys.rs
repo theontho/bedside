@@ -184,8 +184,49 @@ pub struct Tm {
     pub sec: u32,
 }
 
+/// Times from disk or the network outside ±2^62 s cannot be real and would
+/// overflow slot arithmetic (start + i * interval); callers skip them.
+pub const SANE_TIME: i64 = 1 << 62;
+pub fn sane_time(t: i64) -> bool {
+    t > -SANE_TIME && t < SANE_TIME
+}
+
+/// The longest prefix of `s` of at most `max` bytes that does not end in the
+/// middle of a UTF-8 sequence.
+pub fn utf8_prefix(s: &[u8], max: usize) -> &[u8] {
+    if s.len() <= max {
+        return s;
+    }
+    let mut n = max;
+    while n > 0 && s[n] & 0xC0 == 0x80 {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+/// The longest prefix of `s` of at most `max` bytes on a char boundary.
+pub fn str_prefix(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut n = max;
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    &s[..n]
+}
+
+/// The first `n` chars of `s` (labels cut to a column width).
+pub fn ucut(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
 pub fn local_tm(t: i64) -> Tm {
-    let tt = t as libc::time_t;
+    // years 0..9999 only: times can come from another host or from disk
+    let tt = t.clamp(-62_167_219_200 + 86400, 253_402_300_799 - 86400) as libc::time_t;
     // SAFETY: zeroed tm is a valid value; localtime_r only writes into it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     unsafe { libc::localtime_r(&tt, &mut tm) };
@@ -267,7 +308,7 @@ pub fn human_bytes(n: f64) -> String {
 }
 
 /// Prefix for messages on stderr.
-pub const PROG: &str = "vitals-rs";
+pub const PROG: &str = "vitals";
 
 /// A float formatted as the Zig twin does with a precision (`{:.1}`): the
 /// shortest round-trip decimal rounded half up, so 1.25 shows as 1.3 and
@@ -389,6 +430,23 @@ mod tests {
             assert_eq!(format!("{:.*}", p, super::Z(v)), want, "{v} .{p}");
         }
         assert_eq!(format!("{:>6.1}|{:<5.0}|{:3.0}", super::Z(2.25), super::Z(7.5), super::Z(4.0)), "   2.3|8    |  4");
+    }
+
+    #[test]
+    fn hardening_helpers() {
+        assert!(sane_time(0) && sane_time((1 << 62) - 1) && !sane_time(1 << 62) && !sane_time(i64::MIN));
+        assert_eq!(utf8_prefix(b"ab", 5), b"ab");
+        assert_eq!(utf8_prefix("a\u{e9}".as_bytes(), 2), b"a");
+        assert_eq!(utf8_prefix("a\u{e9}b".as_bytes(), 3), "a\u{e9}".as_bytes());
+        assert_eq!(utf8_prefix("\u{20ac}".as_bytes(), 2), b"");
+        assert_eq!(str_prefix("a\u{e9}", 2), "a");
+        assert_eq!(ucut("\u{20ac}\u{20ac}\u{20ac}", 2), "\u{20ac}\u{20ac}");
+        assert_eq!(ucut("ab", 9), "ab");
+        for t in [i64::MIN, -1_000_000_000_000_000, 0, i64::MAX] {
+            let tm = local_tm(t);
+            assert!((0..=9999).contains(&tm.year), "{t}: {}", tm.year);
+        }
+        assert_eq!(parse_duration("999999999999999999y"), None);
     }
 
     #[test]

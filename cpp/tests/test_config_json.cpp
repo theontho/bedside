@@ -88,3 +88,16 @@ TEST(jobs_files_helpers) {
     CHECK(!jobs_leases_slice(R"({"leases": 5})"));
     CHECK(!jobs_leases_slice(R"({"leases": [1, 2)"));
 }
+
+// Regression (flags config-missing and friends): the names Zig prints,
+// "vitals: config: NotFound" / "Sys", not IsDir or a strerror text.
+TEST(config_read_errors_use_zig_names) {
+    const std::string missing = "/nonexistent/vitals/config.toml";
+    auto a = Config::load(&missing);
+    CHECK(!a);
+    if (!a) CHECK(a.error().msg == "NotFound");
+    const std::string dir = "/";
+    auto b = Config::load(&dir);
+    CHECK(!b);
+    if (!b) CHECK(b.error().msg == "Sys");
+}

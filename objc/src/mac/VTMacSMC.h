@@ -16,6 +16,14 @@ typedef struct {
 - (BOOL)keyInfo:(uint32_t)key info:(VTSMCKeyInfo *)out;
 // Only 4-byte "flt " keys; NO on error or a non-finite value.
 - (BOOL)readFloat:(uint32_t)key info:(VTSMCKeyInfo)info value:(float *)v;
+// A numeric key of a known type: 'flt ' (Apple Silicon), 'sp78' (Intel
+// temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'.
+- (BOOL)readValue:(uint32_t)key info:(VTSMCKeyInfo)info value:(double *)v;
+// The key at index (0 ..< keyCount), for enumeration.
+- (BOOL)keyAt:(uint32_t)index key:(uint32_t *)key;
+- (uint32_t)keyCount;
 @end
+
+BOOL VTSMCNumericType(VTSMCKeyInfo info);
 
 NS_ASSUME_NONNULL_END

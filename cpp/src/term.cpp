@@ -4,6 +4,8 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -153,6 +155,13 @@ void Screen::resize(size_t nw, size_t nh) {
     clear();
 }
 
+void Screen::resize_grid(size_t nw, size_t nh) {
+    if (nw == w && nh == h && !back.empty()) return;
+    back.assign(std::max<size_t>(nw * nh, 1), Cell{});
+    w = nw;
+    h = nh;
+}
+
 void Screen::clear() {
     for (size_t i = 0; i < w * h; i++) back[i] = Cell{};
 }
@@ -245,23 +254,64 @@ size_t Screen::flush(int fd) {
 
 // ------------------------------------------------------------ terminal mode
 
-RawTerm::RawTerm(int fd_in, int fd_out) : in_(fd_in), out_(fd_out) {
-    if (isatty(in_)) {
+namespace {
+// write(2) until done; async-signal-safe.
+void write_raw(int fd, const char* p, size_t n) {
+    while (n > 0) {
+        const ssize_t r = ::write(fd, p, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return;
+        p += r;
+        n -= static_cast<size_t>(r);
+    }
+}
+}  // namespace
+
+void RawTerm::enter() {
+    if (!saved_ok_ && isatty(in_)) {
         struct termios tio{};
         if (tcgetattr(in_, &tio) == 0) {
             saved_ = tio;
             saved_ok_ = true;
-            tio.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
-            tio.c_cc[VMIN] = 1;
-            tio.c_cc[VTIME] = 0;
-            tcsetattr(in_, TCSAFLUSH, &tio);
         }
     }
-    (void)write_all(out_, "\x1b[?1049h\x1b[?25l");
+    enter_tty(isatty(out_) != 0);
 }
 
-RawTerm::~RawTerm() {
-    (void)write_all(out_, "\x1b[0m\x1b[?25h\x1b[?1049l");
+void RawTerm::enter_tty(bool out_tty) {
+    if (saved_ok_) {
+        struct termios tio = saved_;
+        tio.c_lflag &= ~static_cast<tcflag_t>(ICANON | ECHO);
+        tio.c_cc[VMIN] = 1;
+        tio.c_cc[VTIME] = 0;
+        tcsetattr(in_, TCSAFLUSH, &tio);
+    }
+    char b[64];
+    size_t n = 0;
+    std::memcpy(b, kScreenOn.data(), kScreenOn.size());
+    n = kScreenOn.size();
+    mouse_active_ = mouse_ && out_tty;
+    if (mouse_active_) {
+        std::memcpy(b + n, kMouseOn.data(), kMouseOn.size());
+        n += kMouseOn.size();
+    }
+    active_ = 1;
+    write_raw(out_, b, n);
+}
+
+void RawTerm::leave() {
+    if (!active_) return;
+    char b[64];
+    size_t n = 0;
+    if (mouse_active_) {
+        std::memcpy(b, kMouseOff.data(), kMouseOff.size());
+        n = kMouseOff.size();
+    }
+    std::memcpy(b + n, kScreenOff.data(), kScreenOff.size());
+    n += kScreenOff.size();
+    write_raw(out_, b, n);
+    mouse_active_ = 0;
+    active_ = 0;
     if (saved_ok_) tcsetattr(in_, TCSAFLUSH, &saved_);
 }
 

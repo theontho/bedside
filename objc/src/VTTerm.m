@@ -201,6 +201,17 @@ static void write_all(int fd, const char *p, size_t n) {
     [self clear];
 }
 
+// A grid that is drawn into but never flushed (the host view's page taller
+// than the window): no front buffer, no output buffer.
+- (void)resizeGridWidth:(size_t)nw height:(size_t)nh {
+    if (nw == w && nh == h && back) return;
+    free(back);
+    back = calloc(nw * nh ? nw * nh : 1, sizeof(VTCell));
+    if (!back) abort();
+    w = nw;
+    h = nh;
+}
+
 - (void)clear {
     for (size_t i = 0; i < w * h; i++) back[i] = (VTCell){' ', {0, 0, false, false}};
 }
@@ -258,10 +269,68 @@ static void write_all(int fd, const char *p, size_t n) {
 
 // ------------------------------------------------------------ terminal mode
 
-@implementation VTTerminal {
-    BOOL _savedOK;
-    struct termios _saved;
+// The terminal's mode lives in plain C globals so that signal handlers can
+// restore it with write(2) and tcsetattr(3) only (no message sends).
+static struct {
+    int fdIn, fdOut;
+    bool savedOK;
+    struct termios saved;      // the mode before enter (restored by leave)
+    bool mouse;                // mouse reporting wanted
+    volatile bool mouseActive; // mouse reporting is on now
+    volatile bool active;      // in the alternate screen with raw mode set
+} g_term = {0, 1, false, {0}, false, false, false};
+
+// write(2) only: also called from signal handlers
+static void raw_write(int fd, const char *p, size_t n) {
+    while (n > 0) {
+        ssize_t r = write(fd, p, n);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return;
+        p += r;
+        n -= (size_t)r;
+    }
 }
+
+void VTTermEnterTty(bool outTty) {
+    if (g_term.savedOK) {
+        struct termios tio = g_term.saved;
+        tio.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+        tio.c_cc[VMIN] = 1;
+        tio.c_cc[VTIME] = 0;
+        tcsetattr(g_term.fdIn, TCSAFLUSH, &tio);
+    }
+    char b[64];
+    size_t n = sizeof VT_SCREEN_ON - 1;
+    memcpy(b, VT_SCREEN_ON, n);
+    g_term.mouseActive = g_term.mouse && outTty;
+    if (g_term.mouseActive) {
+        memcpy(b + n, VT_MOUSE_ON, sizeof VT_MOUSE_ON - 1);
+        n += sizeof VT_MOUSE_ON - 1;
+    }
+    g_term.active = true;
+    raw_write(g_term.fdOut, b, n);
+}
+
+void VTTermLeaveNow(void) {
+    if (!g_term.active) return;
+    char b[64];
+    size_t n = 0;
+    if (g_term.mouseActive) {
+        memcpy(b, VT_MOUSE_OFF, sizeof VT_MOUSE_OFF - 1);
+        n = sizeof VT_MOUSE_OFF - 1;
+    }
+    memcpy(b + n, VT_SCREEN_OFF, sizeof VT_SCREEN_OFF - 1);
+    n += sizeof VT_SCREEN_OFF - 1;
+    raw_write(g_term.fdOut, b, n);
+    g_term.mouseActive = false;
+    g_term.active = false;
+    if (g_term.savedOK) tcsetattr(g_term.fdIn, TCSAFLUSH, &g_term.saved);
+}
+
+bool VTTermActive(void) { return g_term.active; }
+bool VTTermMouseActive(void) { return g_term.mouseActive; }
+
+@implementation VTTerminal
 
 - (instancetype)init {
     if ((self = [super init])) {
@@ -271,26 +340,35 @@ static void write_all(int fd, const char *p, size_t n) {
     return self;
 }
 
+- (void)setMouse:(BOOL)m {
+    g_term.mouse = m;
+}
+
+- (BOOL)mouse {
+    return g_term.mouse;
+}
+
 - (void)enter {
+    g_term.fdIn = _fdIn;
+    g_term.fdOut = _fdOut;
     if (isatty(_fdIn)) {
         struct termios tio;
         if (tcgetattr(_fdIn, &tio) == 0) {
-            _saved = tio;
-            _savedOK = YES;
-            tio.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
-            tio.c_cc[VMIN] = 1;
-            tio.c_cc[VTIME] = 0;
-            tcsetattr(_fdIn, TCSAFLUSH, &tio);
+            g_term.saved = tio;
+            g_term.savedOK = true;
         }
     }
-    const char *s = "\x1b[?1049h\x1b[?25l";
-    write_all(_fdOut, s, strlen(s));
+    VTTermEnterTty(isatty(_fdOut));
 }
 
 - (void)leave {
-    const char *s = "\x1b[0m\x1b[?25h\x1b[?1049l";
-    write_all(_fdOut, s, strlen(s));
-    if (_savedOK) tcsetattr(_fdIn, TCSAFLUSH, &_saved);
+    VTTermLeaveNow();
+}
+
+- (void)enterTty:(BOOL)outTty {
+    g_term.fdIn = _fdIn;
+    g_term.fdOut = _fdOut;
+    VTTermEnterTty(outTty);
 }
 
 - (void)getWidth:(size_t *)w height:(size_t *)h {

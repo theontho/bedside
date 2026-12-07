@@ -132,6 +132,16 @@ pub const Screen = struct {
         s.full = true;
     }
 
+    /// A grid that is drawn into but never flushed (the host view's page
+    /// taller than the window): no front buffer, no output buffer.
+    pub fn resizeGrid(s: *Screen, w: usize, h: usize) !void {
+        if (w == s.w and h == s.h) return;
+        s.gpa.free(s.back);
+        s.back = try s.gpa.alloc(Cell, w * h);
+        s.w = w;
+        s.h = h;
+    }
+
     pub fn deinit(s: *Screen) void {
         s.gpa.free(s.back);
         s.gpa.free(s.front);
@@ -266,28 +276,77 @@ pub const Screen = struct {
 
 // ---------------------------------------------------------------- terminal mode
 
+/// Mouse reporting: button presses and releases (1000), motion while a
+/// button is held (1002, touch drags), SGR coordinates (1006: no 223-column
+/// limit, releases say which button). Wheel and swipe arrive as buttons 64/65.
+pub const mouse_on = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+pub const mouse_off = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+const screen_on = "\x1b[?1049h\x1b[?25l";
+const screen_off = "\x1b[0m\x1b[?25h\x1b[?1049l";
+
 pub const Term = struct {
     fd_in: c.fd_t = 0,
     fd_out: c.fd_t = 1,
+    /// the terminal's mode before enter (restored by leave)
     saved: ?c.termios = null,
+    /// mouse reporting wanted (the TUI: on unless --no-mouse or
+    /// `mouse = false`)
+    mouse: bool = false,
+    /// mouse reporting is on now (leave turns it off)
+    mouse_active: bool = false,
+    /// in the alternate screen with the raw mode set
+    active: bool = false,
 
     pub fn enter(t: *Term) void {
         if (c.isatty(t.fd_in) != 0) {
             var tio: c.termios = undefined;
-            if (c.tcgetattr(t.fd_in, &tio) == 0) {
-                t.saved = tio;
-                tio.lflag.ICANON = false;
-                tio.lflag.ECHO = false;
-                tio.cc[@intFromEnum(c.V.MIN)] = 1;
-                tio.cc[@intFromEnum(c.V.TIME)] = 0;
-                _ = c.tcsetattr(t.fd_in, .FLUSH, &tio);
-            }
+            if (c.tcgetattr(t.fd_in, &tio) == 0) t.saved = tio;
         }
-        sys.writeAll(t.fd_out, "\x1b[?1049h\x1b[?25l") catch {};
+        t.enterTty(c.isatty(t.fd_out) != 0);
     }
 
+    /// Raw mode, alternate screen, hidden cursor and (on a terminal, when
+    /// wanted) mouse reporting. Also used on SIGCONT: the saved mode stays
+    /// the one from before the first enter.
+    pub fn enterTty(t: *Term, out_tty: bool) void {
+        if (t.saved) |s0| {
+            var tio = s0;
+            tio.lflag.ICANON = false;
+            tio.lflag.ECHO = false;
+            tio.cc[@intFromEnum(c.V.MIN)] = 1;
+            tio.cc[@intFromEnum(c.V.TIME)] = 0;
+            _ = c.tcsetattr(t.fd_in, .FLUSH, &tio);
+        }
+        var b: [64]u8 = undefined;
+        var n: usize = 0;
+        @memcpy(b[0..screen_on.len], screen_on);
+        n = screen_on.len;
+        t.mouse_active = t.mouse and out_tty;
+        if (t.mouse_active) {
+            @memcpy(b[n..][0..mouse_on.len], mouse_on);
+            n += mouse_on.len;
+        }
+        t.active = true;
+        sys.writeAll(t.fd_out, b[0..n]) catch {};
+    }
+
+    /// Undo enter: mouse reporting off first (so a terminal never stays in
+    /// mouse mode), then the main screen, the cursor and the saved mode.
+    /// Async-signal-safe (write and tcsetattr only): also used from the
+    /// signal and panic paths.
     pub fn leave(t: *Term) void {
-        sys.writeAll(t.fd_out, "\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
+        if (!t.active) return;
+        var b: [64]u8 = undefined;
+        var n: usize = 0;
+        if (t.mouse_active) {
+            @memcpy(b[0..mouse_off.len], mouse_off);
+            n = mouse_off.len;
+        }
+        @memcpy(b[n..][0..screen_off.len], screen_off);
+        n += screen_off.len;
+        sys.writeAll(t.fd_out, b[0..n]) catch {};
+        t.mouse_active = false;
+        t.active = false;
         if (t.saved) |tio| _ = c.tcsetattr(t.fd_in, .FLUSH, &tio);
     }
 
@@ -299,6 +358,45 @@ pub const Term = struct {
         return .{ 80, 24 };
     }
 };
+
+test "terminal modes: mouse on only on a terminal, always off on leave" {
+    const t = std.testing;
+    var fds: [2]c.fd_t = undefined;
+    try t.expectEqual(@as(c_int, 0), c.pipe(&fds));
+    defer _ = c.close(fds[0]);
+    defer _ = c.close(fds[1]);
+    var buf: [256]u8 = undefined;
+    // on a terminal: alternate screen, cursor hidden, mouse reporting on;
+    // leave turns mouse reporting off before leaving the alternate screen
+    var tm = Term{ .fd_in = -1, .fd_out = fds[1], .mouse = true };
+    tm.enterTty(true);
+    var n: usize = @intCast(c.read(fds[0], &buf, buf.len));
+    try t.expectEqualStrings(screen_on ++ mouse_on, buf[0..n]);
+    tm.leave();
+    n = @intCast(c.read(fds[0], &buf, buf.len));
+    try t.expectEqualStrings(mouse_off ++ screen_off, buf[0..n]);
+    try t.expect(std.mem.indexOf(u8, buf[0..n], "\x1b[?1000l") != null);
+    try t.expect(std.mem.indexOf(u8, buf[0..n], "\x1b[?1002l") != null);
+    try t.expect(std.mem.indexOf(u8, buf[0..n], "\x1b[?1006l") != null);
+    // a second leave (signal path, then the normal exit) writes nothing
+    tm.leave();
+    tm.enterTty(true); // SIGCONT: the same sequences again
+    n = @intCast(c.read(fds[0], &buf, buf.len));
+    try t.expectEqualStrings(screen_on ++ mouse_on, buf[0..n]);
+    tm.leave();
+    n = @intCast(c.read(fds[0], &buf, buf.len));
+    try t.expectEqualStrings(mouse_off ++ screen_off, buf[0..n]);
+    // not a terminal, or --no-mouse: never enabled, so not disabled either
+    tm.enterTty(false);
+    tm.leave();
+    n = @intCast(c.read(fds[0], &buf, buf.len));
+    try t.expectEqualStrings(screen_on ++ screen_off, buf[0..n]);
+    tm.mouse = false;
+    tm.enterTty(true);
+    tm.leave();
+    n = @intCast(c.read(fds[0], &buf, buf.len));
+    try t.expectEqualStrings(screen_on ++ screen_off, buf[0..n]);
+}
 
 test "screen diff only writes changes" {
     var s = Screen{ .gpa = std.testing.allocator };

@@ -81,6 +81,9 @@ public:
     // sets corrupt() on an oversized frame.
     std::optional<Frame> poll();
     [[nodiscard]] bool corrupt() const { return corrupt_; }
+    // A write failed (EPIPE: the daemon closed first): the connection is
+    // lost even if nothing has been read from it yet.
+    [[nodiscard]] bool broken() const { return broken_; }
     Fill fill(int timeout_ms);
     // Wait for a frame of type want (skipping others) and return a copy of its
     // payload. An 'E' frame yields Error{msg = its text}.
@@ -91,6 +94,7 @@ private:
     std::string in_;
     size_t start_ = 0;
     bool corrupt_ = false;
+    bool broken_ = false;
 };
 
 }  // namespace vitals

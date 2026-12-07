@@ -23,6 +23,10 @@ pub mod req {
     pub const QUERY: u8 = b'q';
     pub const JOBS: u8 = b'j';
     pub const JOB_SERIES: u8 = b'k';
+    /// u8 sort key, u16 rows: top processes (answer `P`, text)
+    pub const PROCS: u8 = b'p';
+    /// no payload: sensor list (answer `N`, text)
+    pub const SENSORS: u8 = b'n';
 }
 
 pub mod resp {
@@ -32,6 +36,8 @@ pub mod resp {
     pub const RESULT: u8 = b'R';
     pub const JOBS: u8 = b'J';
     pub const ERR: u8 = b'E';
+    pub const PROCS: u8 = b'P';
+    pub const SENSORS: u8 = b'N';
 }
 
 /// Start a frame of `ty` in `b`; returns the offset to pass to `end`.
@@ -70,14 +76,26 @@ pub fn clamp32(v: i64) -> i32 {
 
 /// Encode a query result ('R').
 pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
+    encode_result_raw(b, res, None)
+}
+
+/// As `encode_result`, with each series named by the request's raw bytes.
+pub fn encode_result_raw(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
     let at = begin(b, resp::RESULT);
     b.i64le(res.start);
     b.u32le(res.step);
     b.u32le(res.nb as u32);
     str16(b, &res.tier);
     b.u16le(res.series.len() as u16);
-    for s in &res.series {
-        str16(b, &s.name);
+    for (i, s) in res.series.iter().enumerate() {
+        match raw.and_then(|r| r.get(i)) {
+            Some(nm) => {
+                let n = nm.len().min(65535);
+                b.u16le(n as u16);
+                b.extend_from_slice(&nm[..n]);
+            }
+            None => str16(b, &s.name),
+        }
         b.u32le(if s.scale == 0 { 1 } else { s.scale });
         for a in &s.aggs {
             match a.avg() {
@@ -255,6 +273,33 @@ pub fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
         None => (addr.to_string(), default_port),
     }
 }
+
+/// Validate a client's query before any arithmetic on it. Every field comes
+/// from the socket or the TCP port, so extreme times must not overflow, and
+/// the answer must fit in one frame rather than allocate without bound.
+/// The CLI applies the same rule when it reads the data files itself.
+pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]) -> Result<(), &'static str> {
+    if !crate::sys::sane_time(start) || !crate::sys::sane_time(stop) || stop <= start {
+        return Err("BadRange");
+    }
+    let span = (stop - start) as u64;
+    let step = step.max(1) as u64;
+    if span / step > 200_000 {
+        return Err("BadRange");
+    }
+    let nb = span.div_ceil(step);
+    // 'R' frame: type, start, step, nb, tier, count, then per series its
+    // name, scale and 16 bytes per bucket
+    let mut size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for nm in names {
+        size += 2 + nm.as_ref().len() as u64 + 4 + nb * 16;
+    }
+    if size > MAX_FRAME as u64 {
+        return Err("TooLarge");
+    }
+    Ok(())
+}
+
 
 /// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7778).
 pub fn connect(addr: &str) -> io::Result<Stream> {

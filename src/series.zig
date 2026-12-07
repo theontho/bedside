@@ -76,14 +76,15 @@ pub const Sample = struct {
     }
 };
 
-pub const Unit = enum { pct, mib, kibps, watts, celsius, count, mhz, load, ratio, mbytes, none };
+pub const Unit = enum { pct, mib, kibps, watts, celsius, count, mhz, load, ratio, mbytes, rpm, none };
 
 /// Infer a display unit from a series name (see docs/FORMAT.md, "Series names").
 pub fn unitOf(name: []const u8) Unit {
     const eql = std.mem.eql;
     const sw = std.mem.startsWith;
     const ew = std.mem.endsWith;
-    if (sw(u8, name, "p.")) return .watts;
+    if (sw(u8, name, "p.") or eql(u8, name, "batt.w")) return .watts;
+    if (sw(u8, name, "fan.")) return .rpm;
     if (sw(u8, name, "t.") or ew(u8, name, ".temp")) return .celsius;
     if (sw(u8, name, "n.") and (ew(u8, name, ".rxtot") or ew(u8, name, ".txtot"))) return .mib;
     if (eql(u8, name, "cpu.mhz")) return .mhz;
@@ -108,6 +109,7 @@ pub fn unitSuffix(u: Unit) []const u8 {
         .celsius => "C",
         .mhz => "MHz",
         .mbytes => "MB",
+        .rpm => "rpm",
         else => "",
     };
 }
@@ -133,6 +135,9 @@ test "registry and units" {
     try std.testing.expect(a != b);
     try std.testing.expectEqual(Unit.pct, unitOf("c.3"));
     try std.testing.expectEqual(Unit.watts, unitOf("p.pkg"));
+    try std.testing.expectEqual(Unit.watts, unitOf("batt.w"));
+    try std.testing.expectEqual(Unit.rpm, unitOf("fan.0"));
+    try std.testing.expectEqual(Unit.celsius, unitOf("t.board"));
     try std.testing.expectEqual(Unit.kibps, unitOf("n.eth0.rx"));
     try std.testing.expectEqual(Unit.mib, unitOf("n.eth0.rxtot"));
     try std.testing.expectEqual(Unit.mhz, unitOf("cpu.mhz"));

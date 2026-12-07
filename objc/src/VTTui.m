@@ -56,6 +56,49 @@ const char *fmtb(char *buf, size_t cap, const char *fmt, ...) {
     return buf;
 }
 
+size_t cut_text(char *buf, size_t limit, const char *s, size_t n) {
+    static const char ell[] = "\xe2\x80\xa6"; // "…"
+    size_t k;
+    if (n <= limit) {
+        k = n;
+        memmove(buf, s, k);
+    } else if (limit < 3) {
+        k = utf8_prefix(s, limit, limit ? limit - 1 : 0);
+        memmove(buf, s, k);
+    } else {
+        k = utf8_prefix(s, n, limit - 3);
+        memmove(buf, s, k);
+        memcpy(buf + k, ell, 3);
+        k += 3;
+    }
+    buf[k] = 0;
+    return k;
+}
+
+size_t fmtcut(char *buf, size_t limit, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    char small[1024];
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(small, sizeof small, fmt, ap);
+    va_end(ap);
+    size_t k;
+    if (n < 0) {
+        k = 0;
+        buf[0] = 0;
+    } else if ((size_t)n < sizeof small) {
+        k = cut_text(buf, limit, small, (size_t)n);
+    } else {
+        char *big = xcalloc(1, (size_t)n + 1);
+        vsnprintf(big, (size_t)n + 1, fmt, ap2);
+        k = cut_text(buf, limit, big, (size_t)n);
+        free(big);
+    }
+    va_end(ap2);
+    return k;
+}
+
 // fmtb, but "?" when the text does not fit (Zig's `catch "?"`).
 static const char *fmtq(char *buf, size_t cap, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static const char *fmtq(char *buf, size_t cap, const char *fmt, ...) {
@@ -582,9 +625,13 @@ VTDerived app_derive(VTTuiApp *app, const VTLook *l) {
     VTRegistry *reg;
     id<VTCollector> col;
     VTSample *sample;
+    pscanner_t *_Nullable procs;
 }
 @end
 @implementation VTLocalSource
+- (void)dealloc {
+    if (procs) pscanner_free(procs);
+}
 @end
 
 // A host's state kept for cache_ttl after switching away from it.
@@ -604,6 +651,11 @@ VTDerived app_derive(VTTuiApp *app, const VTLook *l) {
 
 static volatile sig_atomic_t quit_flag;
 static int wake_fd = -1;
+// set on SIGCONT: repaint every cell
+static volatile sig_atomic_t redraw_all;
+bool tui_quit_requested(void) { return quit_flag != 0; }
+void tui_quit_reset(void) { quit_flag = 0; }
+static void local_panels(VTTuiApp *app);
 
 static void connect_host(VTTuiApp *app);
 static void stop_local(VTTuiApp *app);
@@ -629,11 +681,18 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
         style = STYLE_BTOP;
         loaded = -1;
         cache_ttl = 900;
+        vscr = [VTScreen new];
+        pv = malloc(sizeof *pv);
+        if (!pv) abort();
+        pv_init(pv);
+        hits_clear(&hits);
     }
     return self;
 }
 
 - (void)dealloc {
+    pv_free(pv);
+    free(pv);
     stop_local(self);
     [conn close];
     if (wake[0] >= 0) close(wake[0]);
@@ -650,9 +709,23 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
 - (void)setStatus:(const char *)fmt, ... {
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(status_msg, sizeof status_msg, fmt, ap);
+    char small[1024];
+    va_list ap2;
+    va_copy(ap2, ap);
+    int n = vsnprintf(small, sizeof small, fmt, ap);
     va_end(ap);
-    status_len = n < 0 || (size_t)n >= sizeof status_msg ? 0 : (size_t)n;
+    // cut, not dropped: "cannot connect to …" must show for a long address
+    if (n < 0) {
+        status_len = 0;
+    } else if ((size_t)n < sizeof small) {
+        status_len = cut_text(status_msg, VT_STATUS_MAX, small, (size_t)n);
+    } else {
+        char *big = xcalloc(1, (size_t)n + 1);
+        vsnprintf(big, (size_t)n + 1, fmt, ap2);
+        status_len = cut_text(status_msg, VT_STATUS_MAX, big, (size_t)n);
+        free(big);
+    }
+    va_end(ap2);
 }
 
 // Move the loaded host's state into the cache, leaving the app empty.
@@ -705,6 +778,7 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
 }
 
 - (BOOL)switchState:(int64_t *)since {
+    pv_reset(pv);
     [self saveHost];
     [jobs reset];
     int64_t s = 0;
@@ -800,6 +874,10 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
     last_t = t;
     have_data = true;
     cached_at = 0;
+    if (await_live) {
+        await_live = false;
+        status_len = 0;
+    }
     [self pushHist];
 }
 
@@ -853,6 +931,8 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
     case 'L': [self onLive:p length:n]; break;
     case 'I': [info setBytes:p length:n]; break;
     case 'J': [jobs onJobs:p length:n]; break;
+    case 'P': pv_on_procs(pv, p, n); break;
+    case 'N': pv_on_sensors(pv, p, n); break;
     case 'R': [self onResult:p length:n]; break;
     default: break;
     }
@@ -874,6 +954,8 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
             case 'D': [self onDirectory:p length:n]; break;
             case 'I': [info setBytes:p length:n]; break;
             case 'J': [jobs onJobs:p length:n]; break;
+            case 'P': pv_on_procs(pv, p, n); break;
+            case 'N': pv_on_sensors(pv, p, n); break;
             case 'L': [pend_live setData:[NSData dataWithBytes:p length:n]]; break;
             case 'E': return nil;
             default: break;
@@ -982,13 +1064,22 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
 - (void)draw {
     VTScreen *s = scr;
     [s clear];
+    hits_clear(&hits);
+    // only the btop host view has a page taller than the window
+    vmax = 0;
+    vpage = 0;
+    procs_on_screen = false;
+    // the boxes drawn below ask again: none shown (classic, jobs, fleet, `o`,
+    // too small) means no process or sensor requests
+    pv->want_procs = false;
+    pv->want_sensors = false;
     bool tiny = style == STYLE_BTOP && !show_jobs ? (s->w < 16 || s->h < 2) : (s->w < 20 || s->h < 5);
     if (tiny) {
         scr_text(s, 0, 0, "vitals: too small", st_dim(), s->w);
         return;
     }
     if (show_fleet && fleet) {
-        [fleet draw:s status:status_msg length:status_len];
+        [fleet draw:s status:status_msg length:status_len hits:&hits];
         return;
     }
     if (show_jobs) {
@@ -1004,6 +1095,13 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
         }
         int tracked = !info_get(info, "host") ? -1 : info_get(info, "jobs") != NULL;
         [jobs draw:s host:app_host_name(self) connected:conn != nil tracked:tracked];
+        // its footer, when drawn, starts with "j back"
+        if (s->w >= 6) {
+            const VTCell *row = s->back + (s->h - 1) * s->w;
+            bool ok = true;
+            for (size_t i = 0; i < 6; i++) ok = ok && row[i].ch == (uint32_t)"j back"[i];
+            if (ok) hits_add(&hits, 0, s->h - 1, 6, 1, act_key('j'));
+        }
         return;
     }
     if (style == STYLE_BTOP && btop_fits(s->w, s->h)) {
@@ -1058,24 +1156,30 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
         return;
     }
     int64_t span = vt_mode_span[mode];
+    // no further back than the longest retention (the 15m tier: 10 years
+    // by default): beyond it there is never data
+    VTTiers t = cfg.tiers;
+    int64_t oldest = t.m15.retention;
+    if (t.m1.retention > oldest) oldest = t.m1.retention;
+    if (t.raw.retention > oldest) oldest = t.raw.retention;
+    if (oldest < 0) oldest = 0;
     int64_t o = vt_sat_add(offset, vt_div_floor(span, 2) * d);
-    offset = o < 0 ? 0 : o;
+    offset = o < 0 ? 0 : o > oldest ? oldest : o;
     z_dirty = true;
 }
 
 - (BOOL)onKeys:(const uint8_t *)keys length:(size_t)n {
+    return app_on_keys(self, keys, n);
+}
+
+// One typed key byte (after sequences and mouse reports are taken out).
+- (BOOL)onKeyByte:(uint8_t)k {
     BOOL changed = NO;
-    for (size_t i = 0; i < n; i++) {
-        uint8_t k = keys[i];
-        if (k == 0x1b && i + 2 < n && keys[i + 1] == '[') {
-            uint8_t a = keys[i + 2];
-            i += 2;
-            if (a == 'D') [self scroll:1];
-            else if (a == 'C') [self scroll:-1];
-            else if (a == 'Z') [self prevHost];
-            else continue;
+    do {
+        // process box sort keys (only those the host offers, only while shown)
+        if (pv->want_procs && !show_jobs && !show_fleet && pv_on_key(pv, k, info)) {
             changed = YES;
-            continue;
+            break;
         }
         switch (k) {
         case 'q':
@@ -1113,6 +1217,12 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
             break;
         case 's':
         case 'S': net_sync = !net_sync; break;
+        case 'o':
+        case 'O':
+            if (style != STYLE_BTOP || !app_panels_avail(self)) return NO;
+            panels_flip = !panels_flip;
+            pv->scroll = 0;
+            break;
         case 'f':
         case 'F': [self toggleFleet]; break;
         case 'p':
@@ -1131,10 +1241,10 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
                 }
                 break;
             }
-            continue;
+            return NO;
         }
         changed = YES;
-    }
+    } while (0);
     return changed;
 }
 
@@ -1155,6 +1265,10 @@ static void start_local(VTTuiApp *app) {
     [l->sample resetCount:l->reg.count time:VTNowS()];
     [l->col sample:l->sample];
     [l->col appendInfo:ib];
+    l->procs = pscanner_new();
+    char kb[64];
+    pscanner_keys_text(l->procs, kb, sizeof kb);
+    [ib appendFormat:@"procs=%s\n", kb];
     VTConfig *cfg = app->cfg;
     if (cfg.hasPrice) [ib appendFormat:@"price_per_kwh=%@\ncurrency=%@\n", VTZig(cfg.pricePerKwh, -1), cfg.currency];
     [ib appendFormat:@"baseline_watts=%@\npsu_efficiency=%@\n", VTZig(cfg.baselineWatts, -1), VTZig(cfg.psuEfficiency, -1)];
@@ -1183,6 +1297,31 @@ static void local_sample(VTTuiApp *app) {
     app->have_data = true;
     app->last_t = l->sample.t;
     [app pushHist];
+    local_panels(app);
+}
+
+// Standalone mode: the process and sensors boxes from in-process readers.
+static void local_panels(VTTuiApp *app) {
+    VTLocalSource *l = app->local;
+    pview_t *pv = app->pv;
+    if (!l || (!pv->want_procs && !pv->want_sensors)) return;
+    double cw = dir_get(app->dir, "p.pkg");
+    if (!has(cw)) cw = dir_get(app->dir, "p.apu.cpu");
+    if (pv->want_procs) {
+        buf_t b = {0};
+        if (pv->key == PK_NET) pscanner_want_net(l->procs, VTMonoNs());
+        pscanner_scan(l->procs, VTMonoNs(), has(cw), has(cw) ? cw : 0);
+        pscanner_write(l->procs, &b, pv->key, pv_want_rows(pv), true);
+        pv_on_procs(pv, (const uint8_t *)b.p, b.len);
+        buf_free(&b);
+    }
+    uint64_t now = VTMonoNs();
+    if (pv->want_sensors && (pv->s_req_ns == 0 || (now > pv->s_req_ns && now - pv->s_req_ns >= 5000000000ULL))) {
+        pv->s_req_ns = now;
+        NSMutableData *b = [NSMutableData dataWithBytes:"t=0\n\n" length:5];
+        [l->col appendSensors:b sample:l->sample];
+        pv_on_sensors(pv, b.bytes, b.length);
+    }
 }
 
 // ------------------------------------------------------------ connection
@@ -1212,6 +1351,9 @@ static void conn_lost(VTTuiApp *app, const char *why) {
 static void connect_host(VTTuiApp *app) {
     [app->conn close];
     app->conn = nil;
+    // a retry after a lost or failed connection (the status line says so):
+    // keep saying it until data arrives, not a plain "loading…"
+    bool retry = app->status_len > 0 && app->loaded >= 0 && (size_t)app->loaded == app->host_i;
     int64_t since = 0;
     BOOL has_since = [app switchState:&since];
     app->connecting = true;
@@ -1248,6 +1390,8 @@ static void connect_host(VTTuiApp *app) {
     [b appendData:VTFrame('s', nil)];
     [c send:b];
     app->status_len = 0;
+    app->await_live = retry;
+    if (retry) [app setStatus:"reconnected; waiting for data from %s…", app_host_name(app)];
     app->pend_live.length = 0;
     app->connecting = false;
     paint_now(app);
@@ -1259,6 +1403,9 @@ static void connect_host(VTTuiApp *app) {
     }
     app->connecting = false;
 }
+
+void app_connect_host(VTTuiApp *app) { connect_host(app); }
+void app_conn_lost(VTTuiApp *app, const char *why) { conn_lost(app, why); }
 
 // ------------------------------------------------------------ zoom
 
@@ -1336,35 +1483,570 @@ const char *app_loading_msg(VTTuiApp *app, char *buf, size_t cap) {
     return "loading…";
 }
 
+// ------------------------------------------------------------ clicks
+
+void hits_clear(VTHits *h) {
+    h->n = 0;
+    h->dy = 0;
+    h->clip_h = SIZE_MAX;
+}
+
+bool hits_add(VTHits *h, size_t x, size_t y, size_t w, size_t hh, VTAct act) {
+    if (w == 0 || hh == 0 || h->n == HITS_MAX) return false;
+    size_t top = y > h->dy ? y : h->dy;
+    size_t lim = h->clip_h > SIZE_MAX - h->dy ? SIZE_MAX : h->dy + h->clip_h;
+    size_t bot = y + hh < lim ? y + hh : lim;
+    if (bot <= top) return false;
+    h->items[h->n++] = (VTHit){x, top - h->dy, w, bot - top, act};
+    return true;
+}
+
+// The topmost area at (x, y): later areas (tags in a border) are on top of
+// earlier ones (the box).
+VTAct hits_at(const VTHits *h, size_t x, size_t y) {
+    for (size_t i = h->n; i > 0; i--) {
+        const VTHit *t = &h->items[i - 1];
+        if (x >= t->x && x < t->x + t->w && y >= t->y && y < t->y + t->h) return t->act;
+    }
+    return (VTAct){ACT_NONE, 0};
+}
+
+bool hits_has(const VTHits *h, VTAct a) {
+    for (size_t i = 0; i < h->n; i++)
+        if (act_eq(h->items[i].act, a)) return true;
+    return false;
+}
+
+// Hints joined by " · " on row y. Hints from `pin` on (scroll counts) are
+// kept in view: when the line is too long they are right-aligned and the
+// others are cut before them.
+void hint_line(VTScreen *s, size_t y, size_t w, const VTHint *segs, size_t n, size_t pin, VTHits *hits) {
+    if (y >= s->h || w == 0) return;
+    const char *sep = " · ";
+    size_t total = 0, pinned = 0;
+    bool any = false;
+    for (size_t i = 0; i < n; i++) {
+        if (!segs[i].t[0]) continue;
+        total += ulen(segs[i].t) + (any && !segs[i].join ? 3 : 0);
+        if (i >= pin) pinned += ulen(segs[i].t) + 3;
+        any = true;
+    }
+    bool split = total > w && pinned > 0 && pinned < w;
+    size_t x = 0;
+    bool first = true;
+    // out of room: nothing more before the pinned part (no hint after a
+    // gap, no "→" without its "←")
+    bool full = false;
+    for (size_t i = 0; i < n; i++) {
+        const VTHint *sg = &segs[i];
+        if (!sg->t[0]) continue;
+        if (split && i >= pin && x < w - pinned + 3) {
+            x = w - pinned + 3;
+            first = true;
+            full = false;
+        }
+        if (full) continue;
+        size_t lim = split && i < pin ? w - pinned : w;
+        if (!first && !sg->join) {
+            if (x + 3 >= lim) {
+                full = true;
+                continue;
+            }
+            x += scr_text(s, x, y, sep, st_dim(), lim - x);
+        }
+        first = false;
+        if (x >= lim) {
+            full = true;
+            continue;
+        }
+        size_t ul = ulen(sg->t);
+        size_t m = scr_text(s, x, y, sg->t, sg->has_st ? sg->st : st_dim(), lim - x);
+        if (sg->act.kind != ACT_NONE && hits && m == ul) hits_add(hits, x, y, m, 1, sg->act);
+        x += m;
+        if (m < ul) full = true;
+    }
+}
+
 void app_footer(VTTuiApp *app, size_t y, size_t w) {
     VTScreen *s = app->scr;
     if (y >= s->h) return;
+    char ab[24] = "", bb[24] = "";
+    // a page taller than the window: rows above and below, kept in view
+    if (app->vscroll > 0) fmtb(ab, sizeof ab, "▲ %zu rows", app->vscroll);
+    if (app->vscroll < app->vmax) fmtb(bb, sizeof bb, "▼ %zu rows", app->vmax - app->vscroll);
     if (app->status_len > 0) {
-        scr_textn(s, 0, y, app->status_msg, app->status_len, st_fgc(C_YELLOW), w);
+        char sm[sizeof app->status_msg + 1];
+        memcpy(sm, app->status_msg, app->status_len);
+        sm[app->status_len] = 0;
+        VTHint segs[3] = {
+            {.t = sm, .has_st = true, .st = st_fgc(C_YELLOW)},
+            {.t = ab, .act = act_nav(NAV_PAGE_UP)},
+            {.t = bb, .act = act_nav(NAV_PAGE_DOWN)},
+        };
+        hint_line(s, y, w, segs, 3, 1, &app->hits);
         return;
     }
-    char ob[32] = "", b[256];
-    if (app->offset > 0) fmtb(ob, sizeof ob, " -%lldh", (long long)vt_div_floor(app->offset, 3600));
-    const char *hosts_hint = app->hosts.count > 1 ? " · tab host" : "";
-    const char *sty = app->style == STYLE_BTOP ? "b classic" : "b btop";
-    const char *sync_hint = app->style == STYLE_BTOP ? (app->net_sync ? " · s unsync" : " · s sync") : "";
-    const char *priv = vt_privacy == 0 ? " · p privacy" : vt_privacy == 1 ? " · p privacy:names" : " · p privacy:all";
-    fmtb(b, sizeof b, "q quits · %s%s · +/- zoom · ←→ scroll · %s%s · j jobs%s%s · %us", vt_mode_name[app->mode], ob, sty,
-         sync_hint, hosts_hint, priv, app->interval_s);
-    scr_text(s, 0, y, b, st_dim(), w);
+    char ob[48], ib[16];
+    const char *m = vt_mode_name[app->mode];
+    const char *mode = app->offset > 0 ? fmtb(ob, sizeof ob, "%s -%lldh", m, (long long)vt_div_floor(app->offset, 3600)) : m;
+    bool bt = app->style == STYLE_BTOP;
+    VTHint segs[18] = {
+        {.t = "q quits"},
+        {.t = mode},
+        {.t = "+", .act = act_key('+')},
+        {.t = "/", .join = true},
+        {.t = "-", .act = act_key('-'), .join = true},
+        {.t = " zoom", .join = true},
+        {.t = "←", .act = act_key('h')},
+        {.t = "→", .act = act_key('l'), .join = true},
+        {.t = " scroll", .join = true},
+        {.t = bt ? "b classic" : "b btop", .act = act_key('b')},
+        {.t = !bt ? "" : app->net_sync ? "s unsync" : "s sync", .act = act_key('s')},
+        {.t = !(bt && app_panels_avail(app))                      ? ""
+              : app->pv->want_procs || app->pv->want_sensors ? "o hide procs"
+                                                             : "o procs",
+         .act = act_key('o')},
+        {.t = app->hosts.count > 1 ? "tab host" : "", .act = act_key('\t')},
+        {.t = "j jobs", .act = act_key('j')},
+        {.t = vt_privacy == 0 ? "p privacy" : vt_privacy == 1 ? "p privacy:names" : "p privacy:all", .act = act_key('p')},
+        {.t = fmtb(ib, sizeof ib, "%us", app->interval_s)},
+        {.t = ab, .act = act_nav(NAV_PAGE_UP)},
+        {.t = bb, .act = act_nav(NAV_PAGE_DOWN)},
+    };
+    hint_line(s, y, w, segs, 18, 16, &app->hits);
+}
+
+// ------------------------------------------------------------ key parsing
+
+VTMouse mouse_decode(uint32_t cb, size_t x1, size_t y1, bool released) {
+    size_t x = x1 > 0 ? x1 - 1 : 0, y = y1 > 0 ? y1 - 1 : 0;
+    uint8_t btn = (uint8_t)(cb & 3);
+    if ((cb & 64) && !(cb & 128)) {
+        VTMev ev = btn == 0 ? MEV_WHEEL_UP : btn == 1 ? MEV_WHEEL_DOWN : MEV_OTHER; // else: horizontal wheel
+        return (VTMouse){ev, 0, x, y};
+    }
+    if (cb & 128) return (VTMouse){MEV_OTHER, 0, x, y}; // buttons 8-11
+    if (cb & 32) return (VTMouse){btn == 3 ? MEV_MOVE : MEV_DRAG, btn, x, y};
+    if (released) return (VTMouse){MEV_RELEASE, btn, x, y};
+    // legacy reports say "released" with button 3, not which one
+    if (btn == 3) return (VTMouse){MEV_RELEASE, 0, x, y};
+    return (VTMouse){MEV_PRESS, btn, x, y};
+}
+
+// "<b;x;y" with final M (press, drag, wheel) or m (release).
+static bool parse_sgr_mouse(const uint8_t *p, size_t n, uint8_t final, VTMouse *out) {
+    if (n < 2 || p[0] != '<') return false;
+    uint32_t v[3];
+    size_t i = 1;
+    for (int k = 0; k < 3; k++) {
+        size_t start = i;
+        uint64_t x = 0;
+        while (i < n && p[i] != ';') {
+            if (p[i] < '0' || p[i] > '9') return false;
+            x = x * 10 + (uint64_t)(p[i] - '0');
+            if (x > UINT32_MAX) return false;
+            i++;
+        }
+        if (i == start) return false;
+        v[k] = (uint32_t)x;
+        if (k < 2) {
+            if (i == n) return false;
+            i++; // ';'
+        }
+    }
+    if (i != n) return false; // a fourth field
+    *out = mouse_decode(v[0], v[1], v[2], final == 'm');
+    return true;
+}
+
+// The next key in b (n > 0) and its length in bytes. Complete CSI and SS3
+// sequences are one key, so F2 (ESC O Q) is not ESC, O, Q; mouse reports
+// are one key, so their coordinates are never read as keys.
+VTKeyEv parse_key(const uint8_t *b, size_t n) {
+    VTKeyEv k;
+    memset(&k, 0, sizeof k);
+    k.len = 1;
+    if (b[0] != 0x1b) {
+        k.kind = KEY_BYTE;
+        k.byte = b[0];
+        return k;
+    }
+    k.kind = KEY_IGNORED;
+    if (n == 1) return k;
+    if (b[1] == '[') {
+        // legacy (X10) mouse: ESC [ M and three bytes, each value + 32
+        if (n >= 3 && b[2] == 'M') {
+            if (n < 6) {
+                k.kind = KEY_INCOMPLETE;
+                k.len = n;
+                return k;
+            }
+            k.len = 6;
+            if (b[3] < 32 || b[4] <= 32 || b[5] <= 32) return k;
+            k.kind = KEY_MOUSE;
+            k.m = mouse_decode((uint32_t)(b[3] - 32), (size_t)(b[4] - 32), (size_t)(b[5] - 32), false);
+            return k;
+        }
+        size_t i = 2;
+        while (i < n && b[i] >= 0x30 && b[i] <= 0x3f) i++; // parameters
+        size_t pend = i;
+        while (i < n && b[i] >= 0x20 && b[i] <= 0x2f) i++; // intermediates
+        if (i == n) {
+            k.kind = KEY_INCOMPLETE;
+            k.len = n;
+            return k;
+        }
+        if (b[i] >= 0x40 && b[i] <= 0x7e) {
+            k.len = i + 1;
+            const uint8_t *params = b + 2;
+            size_t np = pend - 2;
+            if (np > 0 && params[0] == '<' && (b[i] == 'M' || b[i] == 'm')) {
+                // a malformed report is dropped whole, never typed
+                if (parse_sgr_mouse(params, np, b[i], &k.m)) k.kind = KEY_MOUSE;
+                return k;
+            }
+            k.kind = KEY_CSI;
+            k.params = params;
+            k.nparams = np;
+            k.final = b[i];
+            return k;
+        }
+        k.len = i; // broken: drop what was read
+        return k;
+    }
+    if (b[1] == 'O') {
+        size_t i = 2;
+        while (i < n && ((b[i] >= '0' && b[i] <= '9') || b[i] == ';')) i++; // modifiers
+        if (i == n) {
+            k.kind = KEY_INCOMPLETE;
+            k.len = n;
+            return k;
+        }
+        if (b[i] >= 0x40 && b[i] <= 0x7e) {
+            k.kind = KEY_SS3;
+            k.final = i == 2 ? b[i] : 0;
+            k.len = i + 1;
+            return k;
+        }
+        k.len = i;
+        return k;
+    }
+    // ESC ESC [ C (alt+arrow): the second ESC starts the sequence
+    if (b[1] == 0x1b) return k;
+    k.len = 2; // alt+key
+    return k;
+}
+
+// ------------------------------------------------------------ input
+
+// Scrolling by keys, wheel, swipe or a "more" count. The fleet view
+// scrolls by card rows. The host view: the process list when its box is on
+// screen (unless `page`), else the page when it is taller than the window;
+// at either end of the list, the page goes on. True when something moved.
+bool app_nav(VTTuiApp *app, VTNav n, bool page) {
+    if (app->show_jobs) return false;
+    if (app->show_fleet) return app->fleet ? [app->fleet nav:n] : false;
+    pview_t *pv = app->pv;
+    if (!page && pv->want_procs && app->procs_on_screen && n != NAV_HOME && n != NAV_END) {
+        size_t before = pv->scroll;
+        long pstep = n == NAV_UP || n == NAV_DOWN ? 1 : (long)(pv->visible > 2 ? pv->visible : 2) - 1;
+        pv_scroll_by(pv, n == NAV_UP || n == NAV_PAGE_UP ? -pstep : pstep);
+        if (pv->scroll != before || app->vmax == 0) return true;
+    }
+    if (app->vmax == 0) return false;
+    size_t step = n == NAV_UP || n == NAV_DOWN           ? 1
+                  : n == NAV_PAGE_UP || n == NAV_PAGE_DOWN ? (app->vpage > 2 ? app->vpage : 2) - 1
+                                                           : app->vmax;
+    size_t old = app->vscroll;
+    if (n == NAV_UP || n == NAV_PAGE_UP || n == NAV_HOME) app->vscroll = app->vscroll > step ? app->vscroll - step : 0;
+    else app->vscroll = app->vscroll + step < app->vmax ? app->vscroll + step : app->vmax;
+    return app->vscroll != old;
+}
+
+// Drag scrolling: the fleet by whole card rows, the page or the process
+// list (when the drag started on it) by lines.
+static bool drag_by(VTTuiApp *app, long d) {
+    if (app->show_fleet) {
+        if (!app->fleet) return false;
+        app->press.acc += d;
+        long rh = (long)[app->fleet rowH];
+        if (rh < 1) rh = 1;
+        bool moved = false;
+        for (; app->press.acc >= rh; app->press.acc -= rh) moved = app_nav(app, NAV_DOWN, false) || moved;
+        for (; app->press.acc <= -rh; app->press.acc += rh) moved = app_nav(app, NAV_UP, false) || moved;
+        return moved;
+    }
+    bool on_procs = app->press.target.kind == ACT_PROCS;
+    bool moved = false;
+    for (long i = 0; i < (d < 0 ? -d : d); i++) moved = app_nav(app, d > 0 ? NAV_DOWN : NAV_UP, !on_procs) || moved;
+    return moved;
+}
+
+// Wheel (and phone swipes, which arrive as wheel events): over the process
+// list it scrolls the list, elsewhere the page or the fleet. A left click
+// acts on release where it was pressed; a press that moves is a drag,
+// which scrolls like a swipe (finger up = down).
+bool app_on_mouse(VTTuiApp *app, VTMouse m) {
+    switch (m.ev) {
+    case MEV_WHEEL_UP:
+    case MEV_WHEEL_DOWN: {
+        bool up = m.ev == MEV_WHEEL_UP;
+        if (app->show_fleet) return app_nav(app, up ? NAV_UP : NAV_DOWN, false);
+        bool on_procs = hits_at(&app->hits, m.x, m.y).kind == ACT_PROCS;
+        bool moved = false;
+        for (int i = 0; i < WHEEL_LINES; i++)
+            if (app_nav(app, up ? NAV_UP : NAV_DOWN, !on_procs)) moved = true;
+        return moved;
+    }
+    case MEV_PRESS:
+        if (m.button != 0) return false;
+        app->press.on = true;
+        app->press.x = m.x;
+        app->press.y = m.y;
+        app->press.last_y = m.y;
+        app->press.moved = false;
+        app->press.acc = 0;
+        app->press.target = hits_at(&app->hits, m.x, m.y);
+        return false;
+    case MEV_DRAG: {
+        if (!app->press.on) return false;
+        if (m.button != 0 || m.y == app->press.last_y) return false;
+        long d = (long)app->press.last_y - (long)m.y;
+        app->press.last_y = m.y;
+        app->press.moved = true;
+        return drag_by(app, d);
+    }
+    case MEV_RELEASE: {
+        if (!app->press.on) return false;
+        app->press.on = false;
+        if (app->press.moved) return false;
+        // a click: pressed and released on the same target
+        VTAct t = app->press.target;
+        if (t.kind == ACT_NONE) return false;
+        VTAct r = hits_at(&app->hits, m.x, m.y);
+        if (r.kind == ACT_NONE || !act_eq(t, r)) return false;
+        return app_act(app, t);
+    }
+    default: return false;
+    }
+}
+
+// A click on a target: the key it stands for, the host, or scrolling.
+bool app_act(VTTuiApp *app, VTAct a) {
+    switch (a.kind) {
+    case ACT_KEY: {
+        uint8_t k = (uint8_t)a.v;
+        return app_on_keys(app, &k, 1);
+    }
+    case ACT_HOST:
+        if (a.v >= app->hosts.count) return false;
+        // as its number key does in the fleet view
+        if (app->show_fleet) [app toggleFleet];
+        if (a.v != app->host_i) {
+            app->host_i = a.v;
+            connect_host(app);
+        }
+        return true;
+    case ACT_NAV: return app_nav(app, (VTNav)a.v, true);
+    default: return false;
+    }
+}
+
+static bool params_is(const VTKeyEv *k, const char *s) {
+    size_t n = strlen(s);
+    return k->nparams == n && !memcmp(k->params, s, n);
+}
+
+// Arrows, shift-tab, page keys and Home/End; every other complete sequence
+// (F1, F2, modified arrows, ...) is ignored rather than read as its bytes.
+static bool on_sequence(VTTuiApp *app, const VTKeyEv *k) {
+    uint8_t a = k->final;
+    if (k->kind == KEY_SS3 || k->nparams == 0) {
+        switch (a) {
+        case 'D': [app scroll:1]; return true;
+        case 'C': [app scroll:-1]; return true;
+        case 'Z':
+            if (k->kind != KEY_CSI) return false;
+            [app prevHost];
+            return true;
+        case 'A': return app_nav(app, NAV_UP, false);
+        case 'B': return app_nav(app, NAV_DOWN, false);
+        case 'H': return app_nav(app, NAV_HOME, true);
+        case 'F': return app_nav(app, NAV_END, true);
+        default: return false;
+        }
+    }
+    // shift+arrows and shift+PgUp/PgDn: the page, never the process list
+    if (params_is(k, "1;2") && (a == 'A' || a == 'B')) return app_nav(app, a == 'A' ? NAV_UP : NAV_DOWN, true);
+    if (a != '~') return false;
+    if (params_is(k, "5")) return app_nav(app, NAV_PAGE_UP, false);
+    if (params_is(k, "6")) return app_nav(app, NAV_PAGE_DOWN, false);
+    if (params_is(k, "5;2")) return app_nav(app, NAV_PAGE_UP, true);
+    if (params_is(k, "6;2")) return app_nav(app, NAV_PAGE_DOWN, true);
+    if (params_is(k, "1") || params_is(k, "7")) return app_nav(app, NAV_HOME, true);
+    if (params_is(k, "4") || params_is(k, "8")) return app_nav(app, NAV_END, true);
+    return false;
+}
+
+// Typed bytes: keys, sequences and mouse reports. True when the screen
+// needs a redraw.
+bool app_on_keys(VTTuiApp *app, const uint8_t *keys_in, size_t n_in) {
+    // a sequence cut by the previous read comes first
+    uint8_t jb[KEY_PEND_MAX + READ_MAX];
+    const uint8_t *keys = keys_in;
+    size_t n = n_in;
+    // a lone ESC held from a read long ago was typed: drop it, so the next
+    // key is not read as alt+key
+    uint64_t now = VTMonoNs();
+    if (app->key_pend_len == 1 && now > app->key_pend_ns && now - app->key_pend_ns > ESC_JOIN_NS) app->key_pend_len = 0;
+    if (app->key_pend_len > 0) {
+        size_t m = n_in < sizeof jb - app->key_pend_len ? n_in : sizeof jb - app->key_pend_len;
+        memcpy(jb, app->key_pend, app->key_pend_len);
+        memcpy(jb + app->key_pend_len, keys_in, m);
+        keys = jb;
+        n = app->key_pend_len + m;
+        app->key_pend_len = 0;
+    }
+    bool changed = false;
+    size_t i = 0;
+    while (i < n) {
+        // a read that ends in ESC may have cut a sequence (a burst of wheel
+        // reports): keep the ESC for the next read, which joins it if it
+        // comes at once (a typed ESC does nothing either way)
+        if (keys[i] == 0x1b && i + 1 == n) {
+            app->key_pend[0] = 0x1b;
+            app->key_pend_len = 1;
+            app->key_pend_ns = VTMonoNs();
+            break;
+        }
+        VTKeyEv pk = parse_key(keys + i, n - i);
+        if (pk.kind == KEY_MOUSE) {
+            i += pk.len;
+            if (app_on_mouse(app, pk.m)) changed = true;
+            continue;
+        }
+        if (pk.kind == KEY_INCOMPLETE) {
+            // wait for the rest (terminals write a sequence at once, so this
+            // is a read boundary, not a typed ESC)
+            if (pk.len <= KEY_PEND_MAX) {
+                memcpy(app->key_pend, keys + i, pk.len);
+                app->key_pend_len = pk.len;
+            }
+            break;
+        }
+        if (pk.kind == KEY_IGNORED) {
+            i += pk.len;
+            continue;
+        }
+        if (pk.kind == KEY_CSI || pk.kind == KEY_SS3) {
+            i += pk.len;
+            if (on_sequence(app, &pk)) changed = true;
+            continue;
+        }
+        i += pk.len;
+        if ([app onKeyByte:pk.byte]) changed = true;
+    }
+    return changed;
+}
+
+// ------------------------------------------------------------ signals
+
+// run is in charge of the terminal (the signal and crash paths restore it)
+static volatile sig_atomic_t tui_running;
+
+static void wake(void) {
+    if (wake_fd >= 0) {
+        ssize_t r = write(wake_fd, "x", 1);
+        (void)r;
+    }
+}
+
+static void on_signal(int sig) {
+    int e = errno;
+    if (sig != SIGWINCH) quit_flag = 1; // TERM, INT, HUP, QUIT
+    wake();
+    errno = e;
+}
+
+static void retake(void) {
+    if (tui_running && !VTTermActive()) VTTermEnterTty(isatty(1));
+    redraw_all = 1;
+    wake();
+}
+
+// ^Z: give the terminal back (mouse reporting off, main screen, the saved
+// mode), stop as the default action would, and take it again on fg. When
+// the stop is discarded (an orphaned process group) the terminal is taken
+// back at once.
+static void on_tstp(int sig) {
+    (void)sig;
+    int e = errno;
+    if (tui_running) VTTermLeaveNow();
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = SIG_DFL;
+    sigaction(SIGTSTP, &act, NULL);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTSTP);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    raise(SIGTSTP); // stops here until fg
+    act.sa_handler = on_tstp;
+    sigaction(SIGTSTP, &act, NULL);
+    retake();
+    errno = e;
+}
+
+// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+// terminal again if it was given back.
+static void on_cont(int sig) {
+    (void)sig;
+    int e = errno;
+    retake();
+    errno = e;
+}
+
+// Leave the TUI's terminal modes (mouse reporting first) from a signal or
+// crash path; nothing when the TUI is not running.
+void tui_emergency_restore(void) {
+    if (tui_running) VTTermLeaveNow();
+}
+
+// A crash: restore the terminal, then die of the same signal.
+static void on_crash(int sig) {
+    tui_emergency_restore();
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+
+// An Objective-C exception nobody caught: restore the terminal first.
+static NSUncaughtExceptionHandler *prev_exc_handler;
+static void on_exception(NSException *e) {
+    tui_emergency_restore();
+    if (prev_exc_handler) prev_exc_handler(e);
+}
+
+static void install_signals(void) {
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = on_signal;
+    const int quits[] = {SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGQUIT};
+    for (size_t i = 0; i < sizeof quits / sizeof *quits; i++) sigaction(quits[i], &act, NULL);
+    act.sa_handler = on_tstp;
+    sigaction(SIGTSTP, &act, NULL);
+    act.sa_handler = on_cont;
+    sigaction(SIGCONT, &act, NULL);
+    act.sa_handler = on_crash;
+    const int crashes[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+    for (size_t i = 0; i < sizeof crashes / sizeof *crashes; i++) sigaction(crashes[i], &act, NULL);
+    prev_exc_handler = NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(on_exception);
 }
 
 // ------------------------------------------------------------ main loop
-
-static void on_signal(int sig) {
-    if (sig == SIGTERM || sig == SIGINT) quit_flag = 1;
-    if (wake_fd >= 0) {
-        int e = errno;
-        ssize_t r = write(wake_fd, "x", 1);
-        (void)r;
-        errno = e;
-    }
-}
 
 static int poll_ms(uint64_t until, uint64_t now) {
     if (until <= now) return 0;
@@ -1375,20 +2057,14 @@ static int poll_ms(uint64_t until, uint64_t now) {
 static void run(VTTuiApp *app) {
     [app->term enter];
     app->tty = true;
+    tui_running = 1;
     if (pipe(app->wake) == 0) {
         wake_fd = app->wake[1];
-        struct sigaction act;
-        memset(&act, 0, sizeof act);
-        act.sa_handler = on_signal;
-        sigaction(SIGWINCH, &act, NULL);
-        sigaction(SIGTERM, &act, NULL);
-        // Ctrl-C with ISIG on: quit cleanly (the Zig TUI dies on SIGINT and
-        // leaves the terminal in the alternate screen)
-        sigaction(SIGINT, &act, NULL);
         fcntl(app->wake[1], F_SETFL, fcntl(app->wake[1], F_GETFL) | O_NONBLOCK);
         fcntl(app->wake[0], F_SETFD, FD_CLOEXEC);
         fcntl(app->wake[1], F_SETFD, FD_CLOEXEC);
     }
+    install_signals();
     signal(SIGPIPE, SIG_IGN);
     connect_host(app);
     uint64_t next_local_ns = VTMonoNs() + 300000000ull;
@@ -1412,6 +2088,12 @@ static void run(VTTuiApp *app) {
             }
             if ((app->cached_at != 0 || app->jobs->cached_at != 0 || app->show_fleet) && VTNowS() != last_age_s) {
                 last_age_s = VTNowS();
+                dirty = true;
+            }
+            if (redraw_all) {
+                // back from ^Z: the terminal was in another state meanwhile
+                redraw_all = 0;
+                app->scr->full = true;
                 dirty = true;
             }
             if (dirty) {
@@ -1440,10 +2122,11 @@ static void run(VTTuiApp *app) {
             // the terminal went away: leave instead of spinning
             if ((pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pfds[0].revents & POLLIN)) break;
             if (pfds[0].revents & POLLIN) {
-                uint8_t kb[64];
+                uint8_t kb[READ_MAX];
                 ssize_t n = read(0, kb, sizeof kb);
+                if (n < 0 && errno == EINTR) continue; // ^Z and back, a resize
                 if (n <= 0) break;
-                if ([app onKeys:kb length:(size_t)n]) dirty = true;
+                if (app_on_keys(app, kb, (size_t)n)) dirty = true;
             }
             if (pfds[1].revents & POLLIN) {
                 char wb[64];
@@ -1491,57 +2174,32 @@ static void run(VTTuiApp *app) {
                 dirty = true;
             }
             if (app->show_jobs && app->conn) [app->jobs maybeRequest:app->conn];
+            if (!app->show_jobs && !app->show_fleet && app->conn) pv_maybe_request(app->pv, app->conn, app->info, app->interval_s);
         }
     }
+    tui_running = 0;
     [app->term leave];
     wake_fd = -1;
 }
 
 // ------------------------------------------------------------ dump
 
-// Zig's std.fmt.parseInt(usize, s, 10): an optional '+', digits with single
-// underscores between them; returns NULL or Zig's error name.
-static const char *zig_parse_usize(const char *p, const char *e, uint64_t *out) {
-    if (p < e && *p == '+') p++;
-    if (p == e || *p == '_' || e[-1] == '_') return "InvalidCharacter";
-    uint64_t v = 0;
-    for (; p < e; p++) {
-        if (*p == '_') {
-            if (p[-1] == '_') return "InvalidCharacter";
-            continue;
-        }
-        if (*p < '0' || *p > '9') return "InvalidCharacter";
-        if (__builtin_mul_overflow(v, 10, &v) || __builtin_add_overflow(v, (uint64_t)(*p - '0'), &v)) return "Overflow";
-    }
-    *out = v;
-    return NULL;
-}
-
-// --dump WxH as Zig main parses it: the error names match the ones Zig's
-// runtime prints when main returns them
-static const char *parse_size(NSString *spec, size_t *w, size_t *h) {
-    const char *s = spec.UTF8String;
-    const char *x = strchr(s, 'x');
-    if (!x) return "BadSize";
+BOOL VTParseDumpSize(NSString *spec, size_t *w, size_t *h) {
+    NSRange x = [spec rangeOfString:@"x"];
+    if (x.location == NSNotFound) return NO;
     uint64_t v[2];
-    const char *err = zig_parse_usize(s, x, &v[0]);
-    if (!err) err = zig_parse_usize(x + 1, s + strlen(s), &v[1]);
-    if (err) return err;
+    if (!VTParseUsize([spec substringToIndex:x.location], &v[0])) return NO;
+    if (!VTParseUsize([spec substringFromIndex:x.location + 1], &v[1])) return NO;
     // a row (up to 4 bytes and an SGR per cell) must fit the line buffer
-    if (v[0] > 900 || v[1] > 1000) return "BadSize";
-    *w = (size_t)v[0];
-    *h = (size_t)v[1];
-    return NULL;
+    if (v[0] > 900 || v[1] > 1000) return NO;
+    if (w) *w = (size_t)v[0];
+    if (h) *h = (size_t)v[1];
+    return YES;
 }
 
-static int dump(VTTuiApp *app, NSString *spec, BOOL ansi) {
-    size_t w, h;
-    const char *err = parse_size(spec, &w, &h);
-    if (err) {
-        // Zig main returns the error from main: its runtime prints this, exit 1
-        VTErr(@"error: %s\n", err);
-        return 1;
-    }
+static int dump(VTTuiApp *app, NSString *spec, BOOL ansi, NSString *_Nullable keys, size_t scroll_n) {
+    size_t w = 0, h = 0;
+    if (!VTParseDumpSize(spec, &w, &h)) return 2; // checked in main
     signal(SIGPIPE, SIG_IGN);
     [app->scr resizeWidth:w height:h];
     if (!app->show_fleet) connect_host(app);
@@ -1578,6 +2236,50 @@ static int dump(VTTuiApp *app, NSString *spec, BOOL ansi) {
         }
     }
     [app draw];
+    // --scroll N: card rows (fleet) or page rows (host view) scrolled
+    if (scroll_n > 0) {
+        if (app->show_fleet) [app->fleet setScroll:scroll_n];
+        else app->vscroll = scroll_n;
+        [app draw];
+    }
+    // --keys: keys pressed before the screenshot (o, sort keys, arrows,
+    // mouse reports such as "\e[<65;10;5M" for a wheel step down)
+    if (keys) {
+        NSData *kd = VTBytes(keys);
+        const uint8_t *ks = kd.bytes;
+        size_t kn = kd.length;
+        for (size_t i = 0; i < kn;) {
+            size_t n = parse_key(ks + i, kn - i).len;
+            app_on_keys(app, ks + i, n);
+            [app draw];
+            i += n;
+        }
+    }
+    // the process and sensors boxes ask once they are on screen
+    pview_t *pv = app->pv;
+    if (!app->show_fleet && !app->show_jobs && (pv->want_procs || pv->want_sensors)) {
+        if (app->local) {
+            local_panels(app);
+            if (pv->want_procs) {
+                VTSleepMs(1000); // a second scan: rates
+                local_panels(app);
+            }
+        } else if (app->conn) {
+            pv_maybe_request(pv, app->conn, app->info, app->interval_s);
+            uint64_t t_end = VTMonoNs() + 4000000000ULL;
+            while (VTMonoNs() < t_end &&
+                   ((pv->want_procs && pv_supports_procs(app->info) && (!pv->have_procs || pv->hdr.window == 0)) ||
+                    (pv->want_sensors && pv_supports_sensors(app->info) && !pv->have_sensors))) {
+                @autoreleasepool {
+                    int r = [app->conn fill:200];
+                    if (r == 0 || r == -1) break; // closed or broken; a timeout keeps waiting
+                    [app drainFrames];
+                    pv_maybe_request(pv, app->conn, app->info, app->interval_s); // rates: a second answer
+                }
+            }
+        }
+        [app draw];
+    }
     NSMutableData *line = [NSMutableData dataWithCapacity:w * (4 + 64) + 16];
     char tmp[VT_MAX_SGR + 16];
     for (size_t y = 0; y < h; y++) {
@@ -1648,6 +2350,7 @@ int VTTuiMain(VTConfig *cfg, NSString *host_arg, VTTuiOptions *opts) {
     if (opts.privacy > 0) vt_privacy = opts.privacy > 2 ? 2 : opts.privacy;
     VTTuiApp *app = [[VTTuiApp alloc] initWithConfig:cfg];
     app->style = [cfg.style isEqualToString:@"classic"] ? STYLE_CLASSIC : STYLE_BTOP;
+    app->term.mouse = cfg.mouse && !opts.noMouse;
     app->mem_split = [cfg.memGraphs isEqualToString:@"split"];
     app->cache_ttl = cfg.cacheTTL;
     VTLoadBtopTheme(cfg.btopTheme);
@@ -1679,7 +2382,7 @@ int VTTuiMain(VTConfig *cfg, NSString *host_arg, VTTuiOptions *opts) {
     if (opts.dump) {
         if (zoom > 0) app->mode = (VTMode)zoom;
         if (opts.jobs) app->show_jobs = true;
-        rc = dump(app, opts.dump, opts.dumpAnsi);
+        rc = dump(app, opts.dump, opts.dumpAnsi, opts.keys, opts.scroll);
     } else {
         if (opts.jobs) app->show_jobs = true;
         uint64_t t0 = VTMonoNs();

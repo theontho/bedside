@@ -34,16 +34,40 @@ private func specScale(_ spec: String) -> UInt32 {
     return max(1, UInt32(spec[spec.index(after: i)...]) ?? 1)
 }
 
-/// Zig's std.fmt.parseInt(i64, s, 10): optional sign, digits only.
-private func parseI64(_ s: Substring) -> Int64? {
-    if s.isEmpty { return nil }
-    return Int64(s)
+/// An integer as Zig's std.fmt.parseInt(T, s, 10) reads it, with its error
+/// names (shown by `import-host-telemetry`): an optional sign, digits, and
+/// underscores between digits; the first digit out of [lo, hi] is an
+/// Overflow, before any later invalid character.
+func zigInt(_ s: Substring.UTF8View, _ lo: Int64, _ hi: Int64) throws -> Int64 {
+    var d = s[...]
+    var neg = false
+    if let c = d.first, c == UInt8(ascii: "-") || c == UInt8(ascii: "+") {
+        neg = c == UInt8(ascii: "-")
+        d = d.dropFirst()
+    }
+    guard let f = d.first, let l = d.last, f != UInt8(ascii: "_"), l != UInt8(ascii: "_") else { throw VError("InvalidCharacter") }
+    var v: Int64 = 0
+    for c in d {
+        if c == UInt8(ascii: "_") { continue }
+        guard c >= 48 && c <= 57 else { throw VError("InvalidCharacter") }
+        let k = Int64(c - 48)
+        let (m, o1) = v.multipliedReportingOverflow(by: 10)
+        let (r, o2) = neg ? m.subtractingReportingOverflow(k) : m.addingReportingOverflow(k)
+        if o1 || o2 || r < lo || r > hi { throw VError("Overflow") }
+        v = r
+    }
+    return v
 }
+
+private func parseI64(_ s: Substring) -> Int64? { try? zigInt(s.utf8, Int64.min, Int64.max) }
+
+@inline(__always) private func hasBytePrefix(_ s: Substring, _ p: String) -> Bool { s.utf8.starts(with: p.utf8) }
 
 /// Parse decompressed .htz text or live .csv text.
 func parseTable(_ text: String, _ archive: Bool) throws -> HTTable {
     var t = HTTable()
-    let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+    // split on bytes, as Zig: "\r\n" is one Character in Swift
+    let lines = text.utf8.split(separator: 10, omittingEmptySubsequences: false).map { Substring($0) }
     var li = 0
     var cur: Int? = nil
     func next() -> Substring? {
@@ -53,28 +77,33 @@ func parseTable(_ text: String, _ archive: Bool) throws -> HTTable {
     }
     while let line = next() {
         if line.isEmpty { continue }
-        if line.first == "#" {
-            if line.hasPrefix("#ht1") {
-                for word in line.split(separator: " ") where word.hasPrefix("host=") { t.host = String(word.dropFirst(5)) }
-            } else if line.hasPrefix("#cols ") {
-                let specs = line.dropFirst(6).split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        if line.utf8.first == UInt8(ascii: "#") {
+            if hasBytePrefix(line, "#ht1") {
+                for word in line.utf8.split(separator: 32) where word.starts(with: "host=".utf8) { t.host = String(Substring(word.dropFirst(5))) }
+            } else if hasBytePrefix(line, "#cols ") {
+                let specs = line.utf8.dropFirst(6).split(separator: 44, omittingEmptySubsequences: false).map { String(Substring($0)) }
                 t.segments.append(HTSegment(specs: specs, cols: Array(repeating: [], count: specs.count)))
                 cur = t.segments.count - 1
                 if archive {
-                    guard let rl = next(), rl.hasPrefix("#rows ") else { throw VError.corrupt }
-                    guard let nrows = Int(trimChars(String(rl.dropFirst(6)), " \r")), nrows >= 0, nrows < 1 << 28 else { throw VError.corrupt }
+                    guard let rl = next(), hasBytePrefix(rl, "#rows ") else { throw VError.corrupt }
+                    var rv = rl.utf8.dropFirst(6)
+                    while let c = rv.first, c == 32 || c == 13 { rv = rv.dropFirst() }
+                    while let c = rv.last, c == 32 || c == 13 { rv = rv.dropLast() }
+                    let nrows = Int(try zigInt(Substring(rv).utf8, 0, Int64.max))
+                    // Zig allocates the column; this many rows cannot fit
+                    if nrows >= 1 << 28 { throw VError.corrupt }
                     for c in 0..<specs.count {
                         guard let cl = next() else { throw VError.corrupt }
                         var col = [Int64](repeating: 0, count: nrows)
                         var prev: Int64 = 0
                         var k = 0
                         if nrows > 0 {
-                            for field in cl.split(separator: ",", omittingEmptySubsequences: false) {
+                            for field in cl.utf8.split(separator: 44, omittingEmptySubsequences: false) {
                                 if k >= nrows { throw VError.corrupt }
                                 if field.isEmpty {
                                     col[k] = MISSING
                                 } else {
-                                    guard let delta = parseI64(field) else { throw VError("InvalidCharacter") }
+                                    let delta = try zigInt(field, Int64.min, Int64.max)
                                     // checked: a corrupt archive must not trap (Zig panicked here once)
                                     let (s, o) = prev.addingReportingOverflow(delta)
                                     if o { throw VError.corrupt }
@@ -96,7 +125,7 @@ func parseTable(_ text: String, _ archive: Bool) throws -> HTTable {
         guard let si = cur else { continue }
         var vals: [Int64] = []
         var ok = true
-        for field in line.split(separator: ",", omittingEmptySubsequences: false) {
+        for field in line.utf8.split(separator: 44, omittingEmptySubsequences: false).map({ Substring($0) }) {
             if vals.count >= 512 {
                 ok = false
                 break
@@ -337,7 +366,10 @@ private func importBuckets(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ ta
         if width > 7 * 86400 { continue }
         let start = times[0]
         let spanL = divFloor(times[rows - 1] - start, width) + 1
-        if spanL <= 0 || spanL > 1 << 24 { throw VError.corrupt }
+        // rows out of time order: those before the first row are skipped,
+        // and a segment whose last row is before its first has no span
+        if spanL <= 0 { continue }
+        if spanL > 1 << 24 { throw VError.corrupt }
         let span = Int(spanL)
         let nCol = sg.specs.firstIndex { specName($0) == "n" }.map { sg.cols[$0] }
         let m = mapSegment(sg)

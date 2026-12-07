@@ -14,16 +14,47 @@ enum BKind { case wide, medium, narrow, strip, ticker }
 struct Plan {
     var kind: BKind
     var cpu = Rect(), mem = Rect(), disks = Rect(), net = Rect(), gpu = Rect(), power = Rect()
+    /// process and sensors boxes (h = 0 when absent or toggled off)
+    var procs = Rect(), sensors = Rect()
     var footerY = 0
+}
+
+/// Which boxes exist. `flip` is the `o` key: it turns the process and
+/// sensors boxes off where they are on by default (wide, narrow, strip) and
+/// on where they are off (medium, where they take the net and disks areas).
+struct BoxOpts {
+    var hasGpu = false
+    var hasPower = false
+    var procs = false
+    var sensors = false
+    var flip = false
+}
+
+/// The kind of layout a size gets (the `o` key's meaning depends on it).
+func btopKindOf(_ w: Int, _ h: Int) -> BKind {
+    if h < 6 { return .ticker }
+    if h < 24 && w >= 48 { return .strip }
+    if w >= 150 { return .wide }
+    if w >= 100 { return .medium }
+    if h < 12 { return .strip }
+    return .narrow
 }
 
 /// Smallest terminal the btop view draws on; smaller ones use classic.
 func btopFits(_ w: Int, _ h: Int) -> Bool { w >= 16 && h >= 2 }
 
 func btopPlan(_ w: Int, _ h: Int, _ hasGpu: Bool, _ hasPower: Bool) -> Plan {
+    btopPlanWith(w, h, BoxOpts(hasGpu: hasGpu, hasPower: hasPower))
+}
+
+func btopPlanWith(_ w: Int, _ h: Int, _ o: BoxOpts) -> Plan {
+    let hasGpu = o.hasGpu
+    let hasPower = o.hasPower
+    let panels = (o.procs || o.sensors) && !hasGpu
     if h < 6 { return Plan(kind: .ticker, footerY: h) }
     let avail = h >= 12 ? h - 1 : h
-    if h < 24 && w >= 48 { return stripPlan(w, avail, hasPower) }
+    if h < 24 && w >= 48 { return stripPlan(w, avail, hasPower, panels && !o.flip ? o : BoxOpts()) }
+    if w >= 150 && panels && !o.flip { return widePanels(w, avail, o) }
     let bottom = hasGpu || hasPower
     if w >= 100 {
         let wide = w >= 150
@@ -53,43 +84,95 @@ func btopPlan(_ w: Int, _ h: Int, _ hasGpu: Bool, _ hasPower: Bool) -> Plan {
         } else if hasPower {
             p.power = Rect(x: 0, y: by, w: w, h: bh)
         }
+        // medium with `o`: processes in the net area, sensors in the disks one
+        if !wide && panels && o.flip {
+            if o.procs {
+                p.procs = p.net
+                p.net = Rect()
+                if o.sensors {
+                    p.sensors = p.disks
+                    p.disks = Rect()
+                }
+            } else {
+                p.sensors = p.net
+                p.net = Rect()
+            }
+        }
         return p
     }
-    if h < 12 { return stripPlan(w, avail, hasPower) }
-    let order = [0, 1, 3, 4, 5, 2]
-    let mins = [8, 4, 4, 5, 5, 5]
-    let weights = [30, 14, 12, 14, 15, 15]
-    let present = [true, true, true, true, hasGpu, hasPower]
-    var on = [Bool](repeating: false, count: 6)
+    if h < 12 { return stripPlan(w, avail, hasPower, panels && !o.flip ? o : BoxOpts()) }
+    // narrow: stacked; boxes join in priority order while their minimum
+    // heights fit, then the rest is shared by weight
+    let order = [0, 1, 3, 4, 5, 2, 6, 7] // cpu mem net gpu power disks procs sensors
+    let mins = [8, 4, 4, 5, 5, 5, 6, 5]
+    let weights = [30, 14, 12, 14, 15, 15, 24, 14]
+    let onP = panels && !o.flip
+    let present = [true, true, true, true, hasGpu, hasPower, onP && o.procs, onP && o.sensors]
+    var on = [Bool](repeating: false, count: 8)
     var used = 0
     for i in order where present[i] && used + mins[i] <= avail {
         on[i] = true
         used += mins[i]
     }
     var wsum = 0
-    for i in 0..<6 where on[i] { wsum += weights[i] }
-    var hs = [Int](repeating: 0, count: 6)
+    for i in 0..<8 where on[i] { wsum += weights[i] }
+    var hs = [Int](repeating: 0, count: 8)
     var left = avail - used
-    for i in 0..<6 where on[i] {
+    for i in 0..<8 where on[i] {
         hs[i] = mins[i] + (avail - used) * weights[i] / wsum
         left -= hs[i] - mins[i]
     }
     hs[0] += left
-    var rects = [Rect](repeating: Rect(), count: 6)
+    var rects = [Rect](repeating: Rect(), count: 8)
     var y = 0
-    for i in 0..<6 {
+    for i in 0..<8 {
         rects[i] = Rect(x: 0, y: y, w: on[i] ? w : 0, h: hs[i])
         y += hs[i]
     }
-    return Plan(kind: .narrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], power: rects[5], footerY: avail)
+    return Plan(kind: .narrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], power: rects[5],
+                procs: rects[6], sensors: rects[7], footerY: avail)
 }
 
-private func stripPlan(_ w: Int, _ avail: Int, _ hasPower: Bool) -> Plan {
-    let mins = [30, 22, 22, 22, 24]
-    let weights = [60, 16, 12, 14, 14]
-    let order = [0, 1, 3, 4, 2]
-    let present = [true, true, true, true, hasPower]
-    var on = [Bool](repeating: false, count: 5)
+/// Wide with the process and sensors boxes: cpu on top; on the left a row
+/// of mem | disks | net and a row of power | sensors; processes take the
+/// right 36% at full height.
+private func widePanels(_ w: Int, _ avail: Int, _ o: BoxOpts) -> Plan {
+    let ch = Swift.max(10, avail * 34 / 100)
+    let rest = avail - ch
+    let pw = o.procs ? w * 36 / 100 : 0
+    let lw = w - pw
+    let row2 = o.hasPower || o.sensors
+    let mh = row2 ? rest * 48 / 100 : rest
+    let bh = rest - mh
+    var p = Plan(kind: .wide, cpu: Rect(x: 0, y: 0, w: w, h: ch), footerY: avail)
+    let mw = lw * 32 / 100
+    let dw = lw * 32 / 100
+    p.mem = Rect(x: 0, y: ch, w: mw, h: mh)
+    p.disks = Rect(x: mw, y: ch, w: dw, h: mh)
+    p.net = Rect(x: mw + dw, y: ch, w: lw - mw - dw, h: mh)
+    let by = ch + mh
+    if o.hasPower && o.sensors {
+        let ww = lw * 38 / 100
+        p.power = Rect(x: 0, y: by, w: ww, h: bh)
+        p.sensors = Rect(x: ww, y: by, w: lw - ww, h: bh)
+    } else if o.hasPower {
+        p.power = Rect(x: 0, y: by, w: lw, h: bh)
+    } else if o.sensors {
+        p.sensors = Rect(x: 0, y: by, w: lw, h: bh)
+    }
+    if o.procs { p.procs = Rect(x: lw, y: ch, w: pw, h: rest) }
+    return p
+}
+
+/// One row of boxes, full height: cpu, mem, disks, net, power, procs,
+/// sensors from the left. Boxes join in priority order while their minimum
+/// widths fit; the spare width is shared by weight.
+private func stripPlan(_ w: Int, _ avail: Int, _ hasPower: Bool, _ o: BoxOpts) -> Plan {
+    let mins = [30, 22, 22, 22, 24, 44, 28]
+    let weights = [60, 16, 12, 14, 14, 40, 18]
+    let order = [0, 1, 3, 4, 2, 5, 6]
+    let present = [true, true, true, true, hasPower, o.procs, o.sensors]
+    var on = [Bool](repeating: false, count: 7)
     var used = 0
     for i in order {
         if !present[i] || (i != 0 && used + mins[i] > w) { continue }
@@ -97,23 +180,24 @@ private func stripPlan(_ w: Int, _ avail: Int, _ hasPower: Bool) -> Plan {
         used += Swift.min(mins[i], w)
     }
     var wsum = 0
-    for i in 0..<5 where on[i] { wsum += weights[i] }
+    for i in 0..<7 where on[i] { wsum += weights[i] }
     let spare = Swift.max(0, w - used)
-    var ws = [Int](repeating: 0, count: 5)
+    var ws = [Int](repeating: 0, count: 7)
     var left = spare
-    for i in 0..<5 where on[i] {
+    for i in 0..<7 where on[i] {
         let extra = spare * weights[i] / wsum
         ws[i] = Swift.min(mins[i], w) + extra
         left -= extra
     }
     ws[0] += left
-    var rects = [Rect](repeating: Rect(), count: 5)
+    var rects = [Rect](repeating: Rect(), count: 7)
     var x = 0
-    for i in 0..<5 {
+    for i in 0..<7 {
         rects[i] = Rect(x: x, y: 0, w: ws[i], h: on[i] ? avail : 0)
         x += ws[i]
     }
-    return Plan(kind: .strip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: Rect(), power: rects[4], footerY: avail)
+    return Plan(kind: .strip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: Rect(), power: rects[4],
+                procs: rects[5], sensors: rects[6], footerY: avail)
 }
 
 // ---------------------------------------------------------------- colours
@@ -124,13 +208,13 @@ func titleSt() -> Style { Style(fg: gTheme.title, bold: true) }
 func hiSt() -> Style { Style(fg: gTheme.hiFg, bold: true) }
 func gtext() -> Style { .ink(gTheme.graphText) }
 private func divSt() -> Style { .ink(gTheme.divLine) }
-private func inactive() -> Style { .ink(gTheme.inactiveFg) }
+func inactive() -> Style { .ink(gTheme.inactiveFg) }
 func warnSt() -> Style { .ink(gTheme.available.e) }
 func pctStyle(_ p: Double?) -> Style {
     guard let v = p else { return inactive() }
     return .ink(gTheme.cpu.at(v / 100))
 }
-private func tempStyle(_ c: Double) -> Style { .ink(gTheme.temp.at(c / 100)) }
+func tempStyle(_ c: Double) -> Style { .ink(gTheme.temp.at(c / 100)) }
 private func blend(_ a: Ink, _ b: Ink) -> Ink {
     let (x, y) = (a.rgb8, b.rgb8)
     return .rgb(UInt8((UInt16(x.0) + UInt16(y.0)) / 2), UInt8((UInt16(x.1) + UInt16(y.1)) / 2), UInt8((UInt16(x.2) + UInt16(y.2)) / 2))
@@ -234,7 +318,7 @@ func frame(_ s: Screen, _ r: Rect, _ col: Ink) {
 }
 
 /// btop's box: frame plus "─┐cpu┌─"; returns the inner region.
-private func boxR(_ s: Screen, _ r: Rect, _ col: Ink, _ title: String) -> Reg {
+func boxR(_ s: Screen, _ r: Rect, _ col: Ink, _ title: String) -> Reg {
     let g = Reg(r: r)
     if r.w < 4 || r.h < 2 { return g.sub(0, 0, 0, 0) }
     frame(s, r, col)
@@ -370,21 +454,89 @@ func uptimeStr(_ secs: Int64) -> String {
 // ---------------------------------------------------------------- frame
 
 func btopDraw(_ st: TState, _ s: Screen) {
+    // a page taller than the window only where drawPaged says so
+    st.vmax = 0
+    st.vpage = 0
     if let lm = st.loadingMsg() { return drawLoading(st, s, lm) }
     let pw = st.power(st.look)
     let hasPower = st.dir.names.contains { n in
         let b = Array(n.utf8.prefix(2))
         return n.hasPrefix("p.") || (n.utf8.count > 3 && b[1] >= 48 && b[1] <= 57 && n.hasSuffix(".pw"))
     }
-    let p = btopPlan(s.w, s.h, false, hasPower)
+    let o = st.boxOpts(hasPower)
+    let p = btopPlanWith(s.w, s.h, o)
+    st.pv.wantProcs = false
+    st.pv.wantSensors = false
     gBare = s.w < BARE_BELOW && p.kind == .narrow
     if p.kind == .ticker { return drawTicker(st, s) }
+    if p.kind == .narrow, let tp = tallPlan(s.w, p.footerY, o) {
+        drawPaged(st, s, tp, p.footerY, pw)
+        return
+    }
+    st.vscroll = 0
+    drawBoxes(st, s, p, pw)
+    st.footer(s, p.footerY, s.w)
+    paintTheme(s)
+}
+
+private func drawBoxes(_ st: TState, _ s: Screen, _ p: Plan, _ pw: Power) {
     cpuBox(st, s, p.cpu, p.kind == .narrow || (p.kind == .strip && p.cpu.w < 90))
     if p.mem.h > 0 { memBox(st, s, p.mem) }
     if p.disks.h > 0 { diskBox(st, s, p.disks) }
     if p.net.h > 0 { netBox(st, s, p.net) }
     if p.power.h > 0 { powerBox(st, s, p.power, pw) }
-    st.footer(s, p.footerY, s.w)
+    if p.procs.h > 0 { procBox(st, s, p.procs) }
+    if p.sensors.h > 0 { sensorsBox(st, s, p.sensors) }
+}
+
+/// Heights a stacked box needs to be readable (cpu mem disks net gpu power
+/// procs sensors). A narrow window that cannot give every present box this
+/// much (a phone in portrait, a short split) gets a page this tall that
+/// scrolls, instead of dropping or squeezing boxes.
+private let TALL_H = [14, 8, 7, 8, 9, 9, 14, 9]
+
+/// The narrow plan as a page taller than `avail` rows, or nil when the
+/// boxes fit (the normal narrow plan is used). Depends on the size and the
+/// boxes present only, like every plan.
+func tallPlan(_ w: Int, _ avail: Int, _ o: BoxOpts) -> Plan? {
+    let panels = (o.procs || o.sensors) && !o.hasGpu && !o.flip
+    let present = [true, true, true, true, o.hasGpu, o.hasPower, panels && o.procs, panels && o.sensors]
+    var total = 0
+    for i in 0..<8 where present[i] { total += TALL_H[i] }
+    if total <= avail { return nil }
+    var rects = [Rect](repeating: Rect(), count: 8)
+    var y = 0
+    for i in 0..<8 {
+        let hh = present[i] ? TALL_H[i] : 0
+        rects[i] = Rect(x: 0, y: y, w: present[i] ? w : 0, h: hh)
+        y += hh
+    }
+    return Plan(kind: .narrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], power: rects[5],
+                procs: rects[6], sensors: rects[7], footerY: total)
+}
+
+/// Draw the tall page off screen, then show its rows from st.vscroll.
+private func drawPaged(_ st: TState, _ s: Screen, _ tp: Plan, _ avail: Int, _ pw: Power) {
+    let w = s.w
+    let total = tp.footerY
+    let v = st.vscr
+    v.resizeGrid(w, total)
+    st.vmax = total - avail
+    st.vpage = avail
+    st.vscroll = Swift.min(st.vscroll, st.vmax)
+    v.clear()
+    v.clipped = 0
+    st.hits.dy = st.vscroll
+    st.hits.clipH = avail
+    drawBoxes(st, v, tp, pw)
+    paintTheme(v)
+    st.hits.dy = 0
+    st.hits.clipH = Int.max
+    s.clipped += v.clipped
+    for y in 0..<avail {
+        for x in 0..<w { s.back[y * w + x] = v.back[(st.vscroll + y) * w + x] }
+    }
+    st.footer(s, avail, w)
     paintTheme(s)
 }
 

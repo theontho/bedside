@@ -126,6 +126,8 @@ static BOOL duration(NSString *v, int64_t *out) {
         _agentCoordDir = @"";
         _cgroupRoot = @"";
         _jobs = YES;
+        _mouse = YES;
+        _procArgs = @"local";
         _style = @"btop";
         _memGraphs = @"merged";
         _btopTheme = @"";
@@ -192,6 +194,8 @@ static BOOL duration(NSString *v, int64_t *out) {
                 _jobs = ![val isEqualToString:@"false"];
             } else if (K("style")) {
                 _style = val;
+            } else if (K("mouse")) {
+                _mouse = ![val isEqualToString:@"false"];
             } else if (K("mem_graphs")) {
                 _memGraphs = val;
             } else if (K("btop_theme")) {
@@ -219,6 +223,7 @@ static BOOL duration(NSString *v, int64_t *out) {
         } else if ([section isEqualToString:@"api"]) {
             if (K("socket")) _socket = expand(val);
             else if (K("listen")) _listen = parseArray(valRaw);
+            else if (K("proc_args")) _procArgs = val;
         } else if ([section isEqualToString:@"hosts"]) {
             VTHost *h = [VTHost new];
             h.name = key;

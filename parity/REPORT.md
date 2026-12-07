@@ -48,6 +48,1179 @@ the SIGPIPE bug (Z1); "fail" in hostile-client is the idle-client lockout
 (Z2). "noise" in the real-daemon dumps is the classic E/P line switching
 between "N cores" and "N of M ≥90%" with load.
 
+## Fixes on branch parity-fix (7 December 2026)
+
+Critical and High findings, plus R4 (Medium), are fixed; each fix has a
+regression test that fails before it.
+
+| finding | change | regression test |
+|---|---|---|
+| R1, O1 | Rust and Odin daemons validate a query before any arithmetic, as Zig's `checkQuery`: `BadRange` outside ±2^62 s or over 200 000 buckets, `TooLarge` past one 16 MiB frame. Store bucket, slot and chunk-name math saturates; chunks and WAL headers with an absurd start are skipped. | rs `daemon::tests::extreme_query_times_get_bad_range_not_a_panic`, `check_query_…`, `store::tests::queries_survive_scale_0_and_absurd_chunk_starts`, `db::tests::wal_replay_ignores_…`; odin `test_daemon_extreme_query_times`, `test_queries_survive_bad_chunks`, `test_wal_absurd_header_start` |
+| O2, R2 | Short names (`n.rx`, `n.tx`, `d.u`, `fs.size`, `n.rxtot`) skipped in every view; `boot` uptime and the zoom end saturate; Odin job sparks clamp; labels cut by codepoints. | odin `test_tui_hostile_names_and_info`; rs `tui::tests::hostile_names_and_info_draw_without_panicking`, `fleet::tests::fleet_survives_short_series_names` |
+| Z1 | Zig, C, Odin and Swift ignore SIGPIPE process-wide (as Rust and Nim); a failed write marks the connection broken and the TUI reconnects. C++ already ignored it process-wide and Objective-C in the TUI (its CLI commands still do not); Go is not on main. | zig `proto.zig` "send to a daemon that closed first…", C `conn_send_to_a_closed_daemon_marks_the_connection_lost`, Swift `SigpipeTests`; harness `tui-while-64-held`, hostile-daemon `close-now` |
+| R3, O5 | `--interval` clamps to 1..3600 (Rust panicked, Odin ignored 0); config `interval` too. | rs `config::tests::config_numbers_out_of_range_saturate`; harness `flags-daemon-interval0` |
+| O3 | Rust and Odin stop answering a client once its unread output passes 8 MiB and drop it, checked after each request instead of after all requests of one read. | rs `daemon::tests::unread_output_is_capped_while_answering`, odin `test_daemon_unread_output_capped`; harness `q-big-answer`, `rss-growth` |
+| R4 | Classic disk rates are looked up by the real device; privacy masks only the label. | rs `tui::tests::classic_disk_rates_use_the_real_device_at_privacy_2` |
+| R5 | `--zoom` past 4 rejected in Rust and Odin ("--zoom takes 0 to 4", exit 2). | harness `flags` `zoom-5` … `zoom-10` |
+| O4 | Odin's btop top border follows a758771 (right side first: interval, battery, power; then host and clock). | harness `dump-fake-btop` |
+
+Also ported to Rust and Odin from 4a8b5fd, 3ceb4d8 and e778660: remote
+interval clamped to 1 s..1 day, a result must carry every requested
+series, `pick_step` saturates at a year, export refuses times outside
+±2^62 and `--step` past u32, retention durations saturate, import rejects
+impossible timestamps and scale 0, sorted job summaries (Odin), month names
+clamp to 1970..9999, saturating /proc sums and RAPL `wrap_delta`, and (Rust)
+CPU and NVML names cut on a char boundary (`String::truncate` panicked).
+Not changed: wire and disk formats, series names; Medium Z2-Z4 and the
+Low findings other than R5, O4 and O5's interval part (for Zig, see
+zig-fixes below).
+
+### Re-run (`parity/run.sh --quick`, reference = installed vitals-zig of 6 December)
+
+mac, new builds `vitals-{zig,rs,c,odin,swift}-new`:
+
+```
+check                   | vitals-zig  | zig-new   | rs-new      | c-new     | odin-new  | swift-new
+------------------------+-------------+-----------+-------------+-----------+-----------+----------
+flags-daemon-interval0  | identical   | identical | identical   | identical | identical | identical
+dump-fake-btop          | identical   | identical | identical   | identical | identical | identical
+dump-fake-classic       | identical   | identical | differs*    | identical | identical | identical
+dump-fake-jobs          | identical   | identical | differs*    | identical | identical | identical
+hostile-daemon (85)     | crash 2     | ok        | ok          | ok        | ok        | ok
+hostile-client (41)     | crash 2     | fail 1    | fail 1      | fail 1    | fail 1    | fail 1
+```
+
+`*` only the binary-name prefix (`vitals-rs:` is printed literally and the
+harness masks the basename `vitals-rs-new`) and R6; R4 is gone. The
+remaining hostile-client "fail" is Z2 (idle clients lock others out). RSS
+in `rss-growth`: Odin 12.6 → 72 MB (was 550-945 MB), Rust 11 → 58 MB, Zig
+13 → 63 MB, Swift 11.9 → 85 MB. `tui-while-64-held` passes for all five. Flags differences left
+are the known low items (Z6, Z7, C1, S1, Rust's help text); `zoom-5` …
+`zoom-10` now match.
+
+lin-big-omarchy (x86_64), same binaries built from this branch: the same
+picture. hostile-daemon: the old Zig crashes on 2 of 85 cases, all new
+builds are ok. hostile-client: old Zig crashes 2 of 41 (`tui-while-64-held`
+dies with SIGPIPE, rc=-13); every new build fails only Z2, and
+`tui-while-64-held` returns 0 for all five. `rss-growth`: Zig 33.5 → 45.8 MB,
+Rust 31.5 → 33.0 MB, C 30.9 → 32.1 MB, Odin 18.4 → 37.7 MB, Swift 21.2 →
+42.9 MB. `flags-daemon-interval0`, `dump-fake-btop`, `dump-fake-fleet`,
+`daemon-*`, `stall-recover` and `nodaemon-*` are identical/ok for all; Rust's
+classic/jobs dumps differ only by the binary name and R6.
+
+## Fixes on branch zig-fixes (7 December 2026, Zig only)
+
+The remaining Medium and Low Zig findings, plus Zig bugs listed in the
+ports' COMPARISON.md files. Each fix has a unit test that fails before it
+unless noted ("by reading").
+
+| finding | change | regression test |
+|---|---|---|
+| Z2 | A client that has not subscribed and has sent no request and read no output for 30 s is closed. When all 64 slots are taken, a new connection displaces the longest-idle unsubscribed client; only if all 64 are subscribed is it refused. | `daemon` "idle clients are closed after 30 s and evicted…"; harness `100-idle-conns` ok |
+| Z3 | A request frame of exactly 1 MiB (len = 1 MiB, header not counted) is served; larger ones drop the client. | `daemon` "a request of exactly 1 MiB is served…"; harness `len-exactly-1MiB` now `R` |
+| Z4 | Back-pressure instead of a drop: while more than 8 MiB of output is unread, the daemon stops reading that client's requests and answers them once it has read enough. So one answer of up to 16 MiB (the `checkQuery` limit) is always delivered whole. A subscriber whose unread output passes 8 MiB is still dropped. Documented in docs/PROTOCOL.md (Limits). | `daemon` "an answer over the 8 MiB backlog is delivered…"; harness `q-n65535` now `R` (≈11 MB) |
+| export/summary runaway (nim COMPARISON) | Without a daemon, `export`/`summary` apply the daemon's `checkQuery` (moved to proto.zig): `--since 999999999999d` gives `vitals: BadRange` (exit 1) instead of allocating ~22 GB. | `report` "file-mode queries refuse a huge --since…" |
+| `jobs` reply shape (nim COMPARISON) | A `J` reply that is not a JSON object (or not JSON) is `Corrupt`, not a panic. | `report` "jobs reply that is not a JSON object…" |
+| import order (python COMPARISON) | `import-host-telemetry` skips raw rows before their hour and 1m/15m rows before a segment's first row (as vitals-py) instead of panicking. | `import` "rows out of time order are skipped…" |
+| NVML (nim COMPARISON) | NVML is not loaded when `/proc/driver/nvidia/version` is missing, and is shut down and dlclosed when init or device listing fails. nvmlInit loads libcuda first and touches ~18.8 MiB: on lin-omarchy (libnvidia-ml installed, AMD GPU) the daemon started at 31 MB RSS, now 6 MB. A build from before the panels merge (0388b51) also starts at 31 MB, so the panels merge did not double RSS; lower readings earlier were those untouched pages swapped to zram, which a restart faults back in. | measured with a scratch daemon on lin-omarchy (by hand; no unit test) |
+| NVML maps | `pageOutInitMemory` keeps spaces in /proc/self/maps paths (the 64 KiB read limit was already gone). | `nvml` "maps path keeps spaces" |
+| RAPL helper | Every token of the helper's reply is read in place; once the package max was known, its token was left unread and became the core max. | `collect_linux` "RAPL helper reply: core max never taken…" |
+| fs | Disk lists use the 1024-byte field (were joined in 96 bytes: disks after ~12 dropped); udev records are read whole (were cut at 4 KiB) and the pool label compared per line (was built in 128 bytes); a `-N` suffix cuts the label instead of being dropped near the 80-byte limit (two filesystems wrote the same series); mount paths that do not fit in 1024 bytes are skipped instead of measured at the cut path. | `fs` "disk lists hold more than a dozen disks", "udev records past 4 KiB…", "mounts with paths longer than 1024 bytes are skipped…" (mounts fixture through `parseMounts`), "label suffixes are kept near the 80-byte limit" |
+| fs label numbering | **Series-name change**: the third filesystem with the same label (same mount path) is `data-3`, not `data-2-3` (fourth `data-4`). No host has such a mount (mac: `root`; lin-big-omarchy: `root`, `models`, `windows`; lin-omarchy: `root`, `nas`), so no existing series changes. | `fs` "three filesystems at the same path: data, data-2, data-3" |
+| macOS | A NaN HID temperature is skipped (it passed `v <= 0 or v > 150` and reached `@intFromFloat`); fans and temperatures go through `setF`. SystemConfiguration is loaded once, not every 60 s scan. The `mach_host_self()` port is released. The IOReport subscribed dictionary was already released (fa40716) and the process scan already lists every pid (a6264f4). | `collect_macos` "NaN temperatures are not plausible"; the rest by reading |
+| Z5 | Complete CSI and SS3 sequences are parsed as one key and ignored unless bound (F1, F2, F4, F5, shift/ctrl arrows); arrows also work as `ESC O C/D`; alt+key is skipped; a sequence split across reads waits for the rest. | `tui` "escape sequences are parsed whole", "F1, F2 and modified arrows are not read as their bytes"; harness `keys` ok |
+| reconnect status | After a reconnect the status line says "reconnected; waiting for data from …" until the first live frame, instead of a blank status over "loading…". | `tui` "after a reconnect the status says so until data arrives" |
+| fleet live | A reconnected fleet host shows "reconnected · waiting…" until a live frame, not "live" with its old values; dumps wait for a live frame. | `fleet` "a reconnected host is not live before its first live frame" |
+| Z9 | Fleet resolves names on a short-lived thread (slow DNS no longer freezes the TUI; a lookup over 10 s counts as failed) and tries every address in turn. | `fleet` "tries every address…", "lookups run off the UI thread…" |
+| Z10 | Still at most 16 hosts, but the footer counts the others ("+N not shown"). | `fleet` "fleet footer counts hosts past the 16 it shows" |
+| Z11 | Scrolling back stops at the longest tier retention (10 years by default). | `tui` "scrolling back stops at the longest retention" |
+| Z7 | A bad `--dump` size prints `vitals: bad --dump size 'X' (want WxH)` and exits 2, as C and Nim; `0x0` stays an empty frame. | `tui` "parseDumpSize"; harness `dump-x`, `dump-huge` |
+| Z8 | The command is the first word that is not an option or option value: `vitals --data D daemon` runs the daemon; `import-host-telemetry DIR` takes DIR the same way. | `main` "the command is found after options"; harness `unknown-command` |
+| Z6 | Not changed: not reproduced on current main (the dump's status line shows "cannot connect to …"). | harness `host-unknown` identical |
+
+Not changed: wire and disk formats, and series names except the
+`data-3` numbering above.
+
+**For the other ports to follow** (behaviour changes in Zig, the reference):
+
+1. Daemon: idle timeout (30 s, unsubscribed, no request, no output read)
+   and eviction of the longest-idle unsubscribed client when 64 are
+   connected (Z2).
+2. Daemon: request frames up to and including len = 1 MiB (Z3).
+3. Daemon: back-pressure: stop reading a client's requests while its
+   unread output is over 8 MiB, answer them later; never drop a client for
+   one answer of up to 16 MiB; drop a stalled subscriber at 8 MiB (Z4).
+   docs/PROTOCOL.md "Limits".
+4. CLI without a daemon: `checkQuery` limits (`BadRange`/`TooLarge`) for
+   `export` and `summary`.
+5. `jobs`: a non-object `J` reply is `Corrupt`.
+6. `import-host-telemetry`: skip out-of-order rows (as vitals-py).
+7. NVML: skip without `/proc/driver/nvidia/version`; dlclose (after
+   nvmlShutdown when init succeeded) when no device is usable.
+8. fs: `-N` suffixes cut the label to fit 80 bytes; repeated labels number
+   `data`, `data-2`, `data-3`; skip mount paths over 1024 bytes; unbounded
+   udev records and disk lists.
+9. TUI: CSI/SS3 parsing (Z5); "reconnected; waiting for data" status
+   until a live frame; scroll-back bound; fleet "reconnected · waiting…"
+   until a live frame, every address tried, lookups off the UI thread,
+   "+N not shown" for hosts past 16.
+10. CLI: `bad --dump size` (exit 2); the command may follow options.
+
+### Re-run (`parity/run.sh --quick`, reference = installed vitals-zig)
+
+mac, `vitals-zig` (installed, 6 December) against the zig-fixes build:
+
+```
+check                           | vitals-zig       | vitals-zig-new  
+--------------------------------+------------------+-----------------
+cli                             | identical        | identical       
+flags                           | identical        | differs 3/29    
+flags-notty                     | identical        | identical       
+flags-daemon-interval0          | identical        | identical       
+dump-fake-btop                  | identical        | identical       
+dump-fake-classic               | identical        | identical       
+dump-fake-jobs                  | identical        | identical       
+dump-fake-fleet                 | identical        | identical       
+daemon-start                    | ok               | ok              
+daemon-info-keys                | identical        | identical       
+daemon-series                   | identical        | identical       
+daemon-live                     | ok               | ok              
+dump-real-daemon-vitals-zig     | identical        | identical       
+dump-real-daemon-vitals-zig-new | identical        | identical       
+hostile-daemon                  | ok               | ok              
+hostile-client                  | fail 1/41        | ok              
+hostile-client-answers          | -                | differs 2/40    
+stall-recover                   | ok               | ok              
+nodaemon-dump                   | identical        | identical       
+nodaemon-pty                    | ok               | ok              
+keys: shift-right               | fail             | ok              
+keys: F1                        | fail             | ok              
+keys: F2                        | fail             | ok
+```
+
+Every difference is intended: `flags` are Z7 (`dump-x`, `dump-huge`) and Z8
+(`unknown-command`: the command after the options is now found and
+reported as unknown instead of starting the TUI); `hostile-client-answers`
+are Z3 and Z4 (the old build closed the connection; the new one answers
+`R`).
+
+lin-big-omarchy (x86_64, RTX 3090), the same two builds: the same table,
+with the same intended differences (Z7, Z8; Z3 and Z4 answered; Z2 and
+the three `keys` checks ok for the new build, fail for the old).
+
+## Fixes on branch port-fixes (7 December 2026, ports other than Zig and Go)
+
+Every fix has a unit test that fails before it, unless the table says
+otherwise. The Zig behaviour changes from zig-fixes (Z2, Z3, Z4, Z5, Z8,
+reconnect status, fleet, label numbering) and the panels and sensors series
+are **not** ported. A later change will port them with the panels.
+
+| finding | ports | change | regression test |
+|---|---|---|---|
+| Z1 (CLI) | objc | Every command ignores SIGPIPE. Before, only the daemon and TUI did. | objc `sigpipe_ignored_process_wide` |
+| UBSan | objc | `VTFs.m`: no zero offset is applied to a NULL mount-data pointer. | objc tests under ASan/UBSan on Linux: clean |
+| NVML | rs, odin, c, cpp, nim, swift, objc, py, ts | Matches Zig. NVML is not loaded when `/proc/driver/nvidia/version` is missing. When init or device listing fails, NVML is shut down and dlclosed. | measured by hand (table below) |
+| R6 | rs | "vitals: too small" fits 16 columns as in Zig. | harness `dump-fake-classic`/`-jobs` identical |
+| R7 | rs | Query names are bytes. Names that are not UTF-8 or that contain NUL get empty series, as in Zig, not `E:Corrupt`. | rs `query_names_that_are_not_utf8_get_empty_series`; harness `q-bad-names` |
+| R8 | rs | Jobs tables round ties away from zero (`zf`). | rs `jobs_table_rounds_ties_as_zig` |
+| flags | rs | Zig's usage text, `vitals:` prefix, `version` line, and `bad --dump size` (exit 2). No extra blank line after the usage on errors. | harness `flags` `help`, `dump-x`, `dump-huge`, `unknown-option` |
+| S1 | swift, rs, c, cpp, odin | Config read errors say `NotFound`, `Access` or `Sys`, as Zig does. | rs `config_read_errors_use_zig_names`, cpp `config_read_errors_use_zig_names`, odin `test_config_errors_use_zig_names`, swift `ConfigErrorTests` |
+| C1 (usage) | c, cpp, odin | The usage texts drop `--listen` and list `import-host-telemetry`. The importer itself is still missing in C, Nim and Objective-C (C++ has it since cpp-catchup). | harness `flags` `help` |
+| O5 | odin | `--dump 0x0` is an empty frame. Sizes over 900x1000 are rejected. | harness `flags` `dump-0x0` |
+| launcher | ts | The launcher finds its runtime next to itself (`$0/../opt/vitals-ts`), not through `$HOME`. Every harness case failed because the harness sets `HOME`. | harness (all groups run) |
+| json-bomb | objc | JSON nested deeper than 512 levels is refused before parsing. GNUstep's recursive NSJSONSerialization overflowed the stack on a 100 000-deep `J` reply (SIGSEGV on Linux). | objc `tui_jobs_deep_json_is_rejected_not_a_crash`; harness `hostile-daemon` |
+| O3 | ts | The daemon writes out its answers once unread output passes 8 MiB. Before, it answered all pipelined requests in a read first. `rss-growth` went from 133 to 499 MB; by hand, 59 to 547 MB before the fix and 59 to 166 MB after. | by hand (hostile-client `q-big-answer` pattern) |
+| q-n65535 | py | The open hour is bucketed once per name and merged into each repeat. A query that names `cpu` 65 535 times took 6 s on mac and timed out on Linux, which made five later probes hang. It now takes 0.24 s. | py `tests/test_query.py` (merge equals per-series add) |
+| dump-0x0 | py | `--dump 0x0` prints no blank line before the separator. | harness `flags` `dump-0x0` |
+
+**NVML RSS** on lin-omarchy: libnvidia-ml is installed, the GPU is AMD and there is no NVIDIA driver. Values are daemon RSS in KiB, read from `/proc/PID/status` after restart. "nvml maps" counts the libnvidia-ml/libcuda mappings.
+
+| port | before | nvml maps | after (~10 min) | nvml maps |
+|---|---:|---:|---:|---:|
+| rs | 23444 | 6 | 5812 | 0 |
+| odin | 23632 | 6 | 6888 | 0 |
+| c | 23340 | 6 | 5228 | 0 |
+| cpp | 11688 | 0 | 8160 | 0 |
+| nim | 16092 | 0 | 7688 | 0 |
+| swift | 22460 | 6 | 11352 | 0 |
+| objc | 21484 | 6 | 19416 | 0 |
+| py | 29188 | 6 | 22412 | 0 |
+| ts | 81212 | 6 | 77952 | 0 |
+| zig (for reference, zig-fixes) | 32824 | 6 | 7324 | 0 |
+
+On lin-big-omarchy, which has an RTX 3090, every daemon still loads NVML.
+
+### Re-run (`parity/run.sh --quick`, every port installed from port-fixes after `git merge main`, reference = installed vitals-zig from main)
+
+mac:
+
+```
+check                         | vitals-zig       | vitals-rs        | vitals-odin      | vitals-c         | vitals-cpp       | vitals-swift     | vitals-nim       | vitals-objc      | vitals-py        | vitals-ts       
+------------------------------+------------------+------------------+------------------+------------------+------------------+------------------+------------------+------------------+------------------+-----------------
+cli                           | identical        | differs 6/26     | differs 5/26     | differs 5/26     | differs 5/26     | differs 5/26     | differs 5/26     | differs 5/26     | differs 5/26     | differs 5/26    
+flags                         | identical        | differs 3/29     | differs 2/29     | differs 1/29     | differs 3/29     | differs 4/29     | differs 1/29     | differs 3/29     | differs 4/29     | differs 3/29    
+flags-notty                   | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+flags-daemon-interval0        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-fake-btop                | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-fake-classic             | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-fake-jobs                | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-fake-fleet               | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+daemon-start                  | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok              
+daemon-info-keys              | identical        | differs          | differs          | differs          | differs          | differs          | differs          | differs          | differs          | differs         
+daemon-series                 | identical        | differs          | differs          | differs          | differs          | differs          | differs          | differs          | differs          | differs         
+daemon-live                   | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok              
+dump-real-daemon-vitals-zig   | identical        | differs 2/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 2/4     
+dump-real-daemon-vitals-rs    | identical        | identical        | identical        | identical        | identical        | identical        | differs 1/4      | differs 1/4      | differs 2/4      | differs 2/4     
+dump-real-daemon-vitals-odin  | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-real-daemon-vitals-c     | identical        | identical        | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4     
+dump-real-daemon-vitals-cpp   | identical        | identical        | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4      | differs 2/4      | differs 2/4     
+dump-real-daemon-vitals-swift | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-real-daemon-vitals-nim   | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-real-daemon-vitals-objc  | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-real-daemon-vitals-py    | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-real-daemon-vitals-ts    | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+hostile-daemon                | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok              
+hostile-client                | ok               | fail 1/41        | fail 1/41        | fail 1/41        | fail 1/41        | fail 1/41        | fail 1/41        | fail 1/41        | fail 1/41        | fail 2/41       
+hostile-client-answers        | -                | differs 2/40     | differs 2/40     | differs 2/40     | differs 1/40     | differs 1/40     | differs 2/40     | differs 1/40     | differs 3/40     | differs 1/39    
+stall-recover                 | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok              
+nodaemon-dump                 | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+nodaemon-pty                  | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok              
+keys: shift-right             | ok               | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail            
+keys: F1                      | ok               | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail            
+keys: F2                      | ok               | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail
+```
+
+lin-big-omarchy (x86_64, RTX 3090):
+
+```
+check                         | vitals-zig       | vitals-rs        | vitals-odin      | vitals-c         | vitals-cpp       | vitals-swift     | vitals-nim       | vitals-objc      | vitals-py        | vitals-ts       
+------------------------------+------------------+------------------+------------------+------------------+------------------+------------------+------------------+------------------+------------------+-----------------
+cli                           | identical        | differs 1/26     | identical        | identical        | differs 1/26     | differs 2/26     | differs 2/26     | differs 2/26     | differs 2/26     | differs 2/26    
+flags                         | identical        | differs 3/29     | differs 2/29     | differs 1/29     | differs 3/29     | differs 4/29     | differs 1/29     | differs 3/29     | differs 4/29     | differs 3/29    
+flags-notty                   | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+flags-daemon-interval0        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-fake-btop                | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-fake-classic             | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-fake-jobs                | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-fake-fleet               | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+daemon-start                  | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok              
+daemon-info-keys              | identical        | differs          | differs          | differs          | differs          | differs          | differs          | differs          | differs          | differs         
+daemon-series                 | identical        | differs          | differs          | differs          | differs          | differs          | differs          | differs          | differs          | differs         
+daemon-live                   | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok              
+dump-real-daemon-vitals-zig   | identical        | differs 2/4      | differs 3/4      | differs 3/4      | differs 3/4      | differs 3/4      | differs 3/4      | differs 3/4      | differs 4/4      | differs 4/4     
+dump-real-daemon-vitals-rs    | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-real-daemon-vitals-odin  | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+dump-real-daemon-vitals-c     | identical        | identical        | differs 1/4      | differs 1/4      | identical        | identical        | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4     
+dump-real-daemon-vitals-cpp   | identical        | identical        | differs 1/4      | differs 1/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 1/4      | differs 1/4      | differs 1/4     
+dump-real-daemon-vitals-swift | identical        | identical        | differs 2/4      | differs 2/4      | differs 3/4      | differs 3/4      | differs 2/4      | differs 1/4      | differs 1/4      | differs 1/4     
+dump-real-daemon-vitals-nim   | identical        | identical        | differs 2/4      | differs 2/4      | differs 3/4      | differs 3/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 2/4     
+dump-real-daemon-vitals-objc  | identical        | identical        | differs 2/4      | differs 2/4      | differs 4/4      | differs 4/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 2/4     
+dump-real-daemon-vitals-py    | identical        | identical        | differs 1/4      | differs 1/4      | differs 2/4      | differs 2/4      | differs 1/4      | differs 1/4      | differs 1/4      | differs 1/4     
+dump-real-daemon-vitals-ts    | identical        | identical        | differs 1/4      | differs 1/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 2/4      | differs 1/4      | differs 1/4     
+hostile-daemon                | ok               | ok               | ok               | ok               | ok               | ok               | ok               | crash 1/85       | ok               | ok              
+hostile-client                | ok               | fail 1/41        | fail 1/41        | fail 1/41        | fail 1/41        | fail 1/41        | fail 1/41        | fail 1/41        | hang 6/41        | fail 1/41       
+hostile-client-answers        | -                | differs 2/40     | differs 1/40     | differs 2/40     | differs 1/40     | differs 1/40     | differs 2/40     | differs 1/40     | differs 1/35     | differs 1/40    
+stall-recover                 | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok              
+nodaemon-dump                 | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical        | identical       
+nodaemon-pty                  | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok               | ok              
+keys: shift-right             | ok               | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail            
+keys: F1                      | ok               | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail            
+keys: F2                      | ok               | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail
+```
+
+Then the objc, rs, py and ts fixes above (4706d3b to 4e46904) were
+installed. The affected groups were run again on lin-big-omarchy:
+
+```
+check                  | vitals-zig       | vitals-rs        | vitals-objc      | vitals-py        | vitals-ts       
+-----------------------+------------------+------------------+------------------+------------------+-----------------
+flags                  | identical        | differs 16/29    | differs 18/29    | differs 18/29    | differs 18/29   
+flags-notty            | identical        | identical        | identical        | identical        | identical       
+flags-daemon-interval0 | identical        | identical        | identical        | identical        | identical       
+hostile-daemon         | ok               | ok               | ok               | ok               | ok              
+hostile-client         | ok               | fail 1/41        | fail 1/41        | hang 2/41        | fail 1/41       
+hostile-client-answers | -                | differs 2/40     | differs 1/40     | differs 2/39     | differs 2/40
+```
+
+In this second run, objc's `hostile-daemon` crash is gone, and so are
+Python's five hangs after `q-n65535`. Python's `pipelined-1.5MiB` is still
+slow: it answers `R` but past the harness limit. That case falls under Z3.
+`flags` differs in 16-18 of 29 cases because main moved on between the
+runs: the installed vitals-zig on lin-big-omarchy was rebuilt at 02:58 with
+mouse support (bb957cd), which adds `--no-mouse` to the help text and
+reorders the hint line. That is another Zig-only feature that is not ported
+here.
+
+**The remaining differences are all expected:**
+
+- `cli` `summary-*`: on mac, Zig's summary shows units for `batt.w` and the
+  fans (sensors series from the panels merge). The other differences are
+  the `end`/`start` clock seconds.
+- `cli` `export-reversed` (rs): Rust prints "--until must be after
+  --since". Zig exits 1 without a message.
+- `flags` `unknown-command` (all): Z8. Zig finds the command after the
+  options.
+- `flags` `dump-x`/`dump-huge` (cpp, objc, swift, py, ts): Z7. These
+  ports keep their own message for a bad `--dump` size.
+- `flags` `host-unknown` (rs, odin, swift): these ports show "cannot
+  connect to …" on the status line. Zig's new reconnect status leaves
+  the hint line.
+- `daemon-info-keys`, `daemon-series` and `dump-real-daemon-vitals-zig`:
+  the panels and sensors series and info keys that only Zig has.
+  `dump-real-daemon-<port>` differences are values that moved between
+  frames of real daemons.
+- `hostile-client` `100-idle-conns`: Z2, the idle-client eviction.
+- `hostile-client-answers` `len-exactly-1MiB` and `q-n65535`: Z3 and Z4.
+  The ports close the connection, and Zig answers.
+- `keys` `shift-right`, F1 and F2: Z5, escape-sequence parsing.
+
+**Still open for the ports:**
+
+- The `import-host-telemetry` importer in C, C++, Nim and Objective-C (C1).
+- Python, Objective-C, C++, Swift and TS keep their own `--dump` size
+  messages (Z7).
+- The zig-fixes behaviour changes listed under "For the other ports to
+  follow".
+
+## Swift catch-up to main (branch swift-catchup, 7 December 2026, Swift only)
+
+vitals-swift ported zig-fixes, zig-panels (process and sensors boxes, daemon
+`p`/`n` requests, privacy, fleet top process) and zig-mouse (SGR mouse,
+`^Z`, scrolling fleet and host pages, `--scroll`, `--keys`). Re-run
+(`parity/run.sh --quick vitals-zig vitals-swift-new`, mac, reference =
+installed vitals-zig from main 75c4048):
+
+```
+check                             | vitals-zig       | vitals-swift-new
+----------------------------------+------------------+-----------------
+cli                               | identical        | identical
+flags                             | identical        | differs 2/29
+flags-notty                       | identical        | identical
+flags-daemon-interval0            | identical        | identical
+dump-fake-btop                    | identical        | identical
+dump-fake-classic                 | identical        | identical
+dump-fake-jobs                    | identical        | identical
+dump-fake-fleet                   | identical        | identical
+daemon-start                      | ok               | ok
+daemon-info-keys                  | identical        | identical
+daemon-series                     | identical        | identical
+daemon-live                       | ok               | ok
+dump-real-daemon-vitals-zig       | identical        | identical
+dump-real-daemon-vitals-swift-new | identical        | identical
+hostile-daemon                    | ok               | ok
+hostile-client                    | ok               | ok
+hostile-client-answers            | -                | identical
+stall-recover                     | ok               | ok
+nodaemon-dump                     | identical        | identical
+nodaemon-pty                      | ok               | ok
+keys: shift-right                 | ok               | ok
+keys: F1                          | ok               | ok
+keys: F2                          | ok               | ok
+```
+
+The two `flags` differences are the expected ones: `version` (the binary
+names itself) and `host-unknown` (Z6: Swift shows the connection error).
+Beyond the harness, 1018 `--dump` cases against fake daemons with fixed
+process and sensor answers (sizes × privacy × hosts with and without
+panels, sort keys, `o`, wheel and `--scroll`, classic, jobs, fleets of 40 and
+300 hosts) were all identical to vitals-zig, and a pty script checking mouse
+mode on/off around `q`, `^Z`, `SIGTERM`/`INT`/`HUP`/`QUIT`/`SEGV` and
+`--no-mouse` passed for both on mac and lin-big-omarchy. See
+`swift/docs/COMPARISON.md` for Zig issues found (fleet `onTop` buffer
+overflow on multi-byte names, procs header misaligned below 35 columns,
+process requests continuing in classic view).
+
+### vitals-cpp catch-up to main (branch cpp-catchup, 7 December 2026)
+
+vitals-cpp now has the zig-fixes behaviours, the sensors and process
+panels, mouse, touch and scrolling, and `import-host-telemetry` (its own
+xz/LZMA2 decoder, a port of Zig std's; C1 is fixed for C++). Re-run on the
+Mac, `parity/run.sh --quick vitals-zig cpp/build/vitals-cpp`, reference =
+installed vitals-zig from main:
+
+```
+check                       | vitals-zig       | vitals-cpp
+----------------------------+------------------+-----------------
+cli                         | identical        | identical
+flags                       | identical        | identical
+flags-notty                 | identical        | identical
+flags-daemon-interval0      | identical        | identical
+dump-fake-btop              | identical        | identical
+dump-fake-classic           | identical        | identical
+dump-fake-jobs              | identical        | identical
+dump-fake-fleet             | identical        | identical
+daemon-start                | ok               | ok
+daemon-info-keys            | identical        | identical
+daemon-series               | identical        | identical
+daemon-live                 | ok               | ok
+dump-real-daemon-vitals-zig | identical        | identical
+dump-real-daemon-vitals-cpp | identical        | identical
+hostile-daemon              | ok               | ok
+hostile-client              | ok               | ok
+hostile-client-answers      | -                | identical
+stall-recover               | ok               | ok
+nodaemon-dump               | identical        | identical
+nodaemon-pty                | ok               | ok
+keys: shift-right           | ok               | ok
+keys: F1                    | ok               | ok
+keys: F2                    | ok               | ok
+```
+
+Also: `cpp/tests/compare-dump.sh` 408/408 byte-identical (host view with
+panels, `--keys` incl. SGR mouse reports, `--scroll`, privacy; fleet);
+`cpp/tests/compare-import.py` 300/300 random import directories identical
+in output and chunk files; `fuzz-xz` 2,000,000 mutated archives under
+ASan + UBSan, 0 crashes. Details in `cpp/docs/COMPARISON.md`.
+
+## vitals-nim caught up to main (branch nim-catchup, 7 December 2026)
+
+vitals-nim was brought up to main 75c4048. The new parts are:
+
+- the process and sensors boxes;
+- mouse, touch and scrolling;
+- the scrolling fleet;
+- `import-host-telemetry`;
+- the fs label rules;
+- daemon back-pressure;
+- the TUI fix-ups.
+
+Details are in `nim/docs/COMPARISON.md`. The harness ran as `parity/run.sh --quick vitals-zig nim/build/vitals-nim`, with the installed vitals-zig built from main as the reference.
+
+mac:
+
+```
+check                       | vitals-zig       | vitals-nim      
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | identical       
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-nim | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+lin-big-omarchy (gpu-box):
+
+```
+check                       | vitals-zig       | vitals-nim      
+----------------------------+------------------+-----------------
+cli                         | identical        | differs 1/26    
+flags                       | identical        | identical       
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-nim | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+The `cli` difference on gpu-box is `summary-abs-json`. Its `end` is one
+second later, because the two runs straddled a second boundary. Rerunning
+`--only cli` gave `identical`.
+
+An extra `--dump` sweep ran against fake daemons that also answer `p`/`n`.
+It covered 910 cases: views × hosts × privacy × 14 sizes, `--keys` (sort
+keys, `o`, arrows, PgDn, End, wheel, a click, F1/F2), `--scroll`, and a
+15-host fleet. The Zig main build and vitals-nim were identical in 910 of
+910 cases, on the Mac and on gpu-box.
+
+## Rust catch-up to main (branch rust-catchup, 7 December 2026)
+
+vitals-rs now follows Zig `main` after the zig-fixes, zig-panels and
+zig-mouse merges: the fix-up behaviours above, the process and sensors
+collectors with the daemon's `p`/`n` requests, the TUI's process and
+sensors boxes, mouse and touch, narrow pages and the scrolling fleet.
+
+### Re-run (`parity/run.sh --quick vitals-zig vitals-rs`, rs release build from rust-catchup, reference = installed vitals-zig from main)
+
+mac:
+
+```
+check                       | vitals-zig       | vitals-rs       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | differs 1/29    
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-rs  | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+lin-big-omarchy (x86_64, RTX 3090), the same binary installed on lin-omarchy:
+
+```
+check                       | vitals-zig       | vitals-rs       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | differs 1/29    
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-rs  | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+The one `flags` difference is `host-unknown` (Z6). Its cause: Zig's
+`setStatus` formats into a 128-byte `status_msg` and, when the message
+does not fit, sets it to "" (`bufPrint(...) catch ""`). The harness's
+socket path makes "cannot connect to … (…); retrying in 1s (r now)"
+longer than 128 bytes, so the status vanishes and the hint line shows; a
+short address shows the status in both. vitals-rs keeps the message
+(`String`). Low severity: a long address loses its error message.
+
+Process and sensors boxes (not covered by the harness, whose fake daemon
+does not answer `p`/`n`): `--dump` of vitals-zig and vitals-rs against a
+fake daemon that also answers `p` and `n` with fixed process and sensor
+lists (three hosts: the local fixture with macOS-style keys including net,
+gpu-box and nas with Linux keys and "W est"), over sizes from 16x5 to
+200x60, btop/classic/jobs/fleet, privacy 0–2, `--keys` (`o`, `oo`, sort
+keys, ↓, PgDn, End, shift-↓, a wheel step over the process box, a click
+on a sort tag, `s`, `b`) and `--scroll` 0/3/40:
+
+| host | cases | identical | differ |
+|---|---|---|---|
+| mac (local fixture `mac`, a third of the cases) | 434 (btop 357, classic 21, fleet 35, jobs 21) | 434 | 0 |
+| lin-big-omarchy (local fixture `gpu-box`, every case) | 3162 (btop 2601, classic 153, fleet 255, jobs 153) | 3108 | 54, all fleet |
+
+The 54 fleet differences are a Zig race (RC3 below): there the local
+fixture and the `gpu-box` host report the same host name, and vitals-zig
+sometimes shows both cards where vitals-rs hides the second. Run one at a
+time, both hide it every time (6 of 6 each).
+
+Mouse mode in a pty (120x40, both binaries the same): the SGR mouse
+modes 1000/1002/1006 are turned on at start and off before the alternate
+screen is left on `q`, on `SIGTERM` and on `^Z` (and on again after
+`SIGCONT`); `--no-mouse` never turns them on.
+
+Daemon cost with a TUI showing the process and sensors boxes (5 min,
+installed daemons, CPU / RSS): mac 0.61% / 13.4 MB (Zig 0.61% / 21.6 MB),
+lin-big-omarchy 1.53% / 16.1 MB (Zig 1.46% / 18.8 MB), lin-omarchy
+0.31% / 7.0 MB (Zig 0.30% / 7.1 MB). Idle, before → after this branch:
+mac 0.15% → 0.16%, lin-big-omarchy 0.27% → 0.24%, lin-omarchy 0.088% →
+0.092%.
+
+Found while porting (Zig, not fixed here):
+
+| # | finding | severity |
+|---|---|---|
+| RC1 | `fleet.zig` `onTop` cuts the busiest process name with `tui.ucut(name, 32)`, which counts code points, then copies that many bytes into the 32-byte `top_name`. A daemon that sends a longer multi-byte name (Zig's own caps names at 32 bytes; any other or hostile daemon) crashes the fleet view: 20 × `Ä` gives `panic: index out of bounds: index 40, len 32` in the installed vitals-zig. vitals-rs is not affected. | critical (a hostile daemon crashes the client) |
+| RC2 | Z6's cause, above: status messages over 128 bytes are dropped. | low |
+| RC3 | `fleet.zig` `markDup` runs only when a host's own `I` frame arrives and compares it with the hosts listed before it. If the later entry's info arrives first (load, a slower local socket), neither host is marked and the same machine shows twice. vitals-rs re-checks every host after each frame, so the result does not depend on arrival order. | low |
+
+## Odin catch-up to main (branch odin-catchup, 7 December 2026, Odin only)
+
+vitals-odin ported zig-fixes, zig-panels (process and sensors boxes, daemon
+`p`/`n` requests, privacy, fleet top process) and zig-mouse (SGR mouse,
+`^Z`, scrolling fleet and host pages, `--scroll`, `--keys`);
+`import-host-telemetry` was already there. Re-run
+(`parity/run.sh --quick vitals-zig vitals-odin-new`, mac, reference =
+installed vitals-zig from main):
+
+```
+check                            | vitals-zig       | vitals-odin-new
+---------------------------------+------------------+-----------------
+cli                              | identical        | identical
+flags                            | identical        | differs 1/29
+flags-notty                      | identical        | identical
+flags-daemon-interval0           | identical        | identical
+dump-fake-btop                   | identical        | identical
+dump-fake-classic                | identical        | identical
+dump-fake-jobs                   | identical        | identical
+dump-fake-fleet                  | identical        | identical
+daemon-start                     | ok               | ok
+daemon-info-keys                 | identical        | identical
+daemon-series                    | identical        | identical
+daemon-live                      | ok               | ok
+dump-real-daemon-vitals-zig      | identical        | identical
+dump-real-daemon-vitals-odin-new | identical        | identical
+hostile-daemon                   | ok               | ok
+hostile-client                   | ok               | ok
+hostile-client-answers           | -                | identical
+stall-recover                    | ok               | ok
+nodaemon-dump                    | identical        | identical
+nodaemon-pty                     | ok               | ok
+keys: shift-right                | ok               | ok
+keys: F1                         | ok               | ok
+keys: F2                         | ok               | ok
+```
+
+The one `flags` difference is the expected `host-unknown` (Z6: Odin shows
+the connection error). Beyond the harness, `odin/tests/compare-dump.py`
+compared 522 `--dump` cases against fake daemons with fixed process and
+sensor answers (29 modes: privacy, hosts with and without panels, sort keys,
+`o`, arrows, wheel, click, F-keys, `--scroll`, classic, jobs, zoom, fleets of
+3 and 40 hosts; × 18 sizes down to 1x1): all identical to vitals-zig.
+`odin/tests/pty-mouse.py` (mouse mode on/off around `q`, `^Z`,
+`SIGTERM`/`INT`/`HUP`/`QUIT`/`SEGV`, `--no-mouse`) passed for both. The
+daemons' `n` sensor rows and info keys match Zig on lin-big-omarchy,
+lin-omarchy and mac. See `odin/docs/COMPARISON.md` for CPU/RSS and friction.
+
+### vitals-objc catch-up to main (branch objc-catchup, 7 December 2026)
+
+vitals-objc now has the zig-fixes behaviours, the sensors and process
+panels, mouse, touch and scrolling, and `import-host-telemetry` (its own
+xz/LZMA2 decoder, ported from vitals-c's). Re-run on the Mac,
+`parity/run.sh --quick vitals-zig vitals-objc` (the new build), reference =
+installed vitals-zig from main:
+
+```
+check                        | vitals-zig       | vitals-objc
+-----------------------------+------------------+-----------------
+cli                          | identical        | identical
+flags                        | identical        | identical
+flags-notty                  | identical        | identical
+flags-daemon-interval0       | identical        | identical
+dump-fake-btop               | identical        | identical
+dump-fake-classic            | identical        | identical
+dump-fake-jobs               | identical        | identical
+dump-fake-fleet              | identical        | identical
+daemon-start                 | ok               | ok
+daemon-info-keys             | identical        | identical
+daemon-series                | identical        | identical
+daemon-live                  | ok               | ok
+dump-real-daemon-vitals-zig  | identical        | identical
+dump-real-daemon-vitals-objc | identical        | identical
+hostile-daemon               | ok               | ok
+hostile-client               | ok               | ok
+hostile-client-answers       | -                | identical
+stall-recover                | ok               | ok
+nodaemon-dump                | identical        | identical
+nodaemon-pty                 | ok               | ok
+keys: shift-right            | ok               | ok
+keys: F1                     | ok               | ok
+keys: F2                     | ok               | ok
+```
+
+Also: `objc/tests/compare-dump.py` 468/468 byte-identical on the Mac and
+468/468 on lin-big-omarchy (host view with panels, sort keys, `o`, `--keys`
+incl. SGR mouse reports, `--scroll`, privacy, classic, jobs, fleet);
+`objc/tests/compare-import.py` 300/300 random import directories identical
+in output and chunk files; unit tests under ASan + UBSan pass on the Mac
+(109) and Linux (117); a pty check of mouse mode around `q`, signals, `^Z`
+and `--no-mouse` matches vitals-zig on both. Details in
+`objc/docs/COMPARISON.md`.
+
+## Fixes on branch zig-fixes2 (7 December 2026, Zig only)
+
+The Zig bugs the Swift, C++, Odin, Rust and C catch-ups found (RC1–RC3,
+Z6, the ports' COMPARISON.md files). Each was reproduced first: the new
+unit test was run against the unfixed code (RC1 panicked with exactly
+`index out of bounds: index 40, len 32`; the others failed their
+assertions), and the xz cut was also reproduced with the installed
+binary ("raw/….htz: 0 rows", exit 0). Swift's "leaked DNS lookup in
+Fleet.open" cannot happen and was not changed.
+
+| finding | change | regression test |
+|---|---|---|
+| RC1 | The fleet's top-process name: `ucut(name, 32)` (32 characters), then `utf8Prefix(…, 32)` (at most 32 bytes, backing off over continuation bytes). The C++ and Odin rule; same text as before for ASCII names. | `fleet` "the top process name is cut to 32 bytes on a character boundary" |
+| RC2 / Z6 | `status_msg` is 512 bytes; a longer status keeps its first 509 bytes cut on a UTF-8 boundary, then "…" (`sys.fmtCut`), instead of becoming empty. The same `fmtCut` replaces `catch ""` for the jobs view's "REQUESTER LEASE" line (256 bytes) and privacy-2 sensor labels "GROUP N" (32 bytes). | `tui` "a status message too long for its buffer is cut with an ellipsis…", `sys` "fmtCut…"; harness `host-unknown` now identical for Rust and Odin |
+| RC3 | `markDups` runs over every host after each `I` frame: a host is hidden when an earlier, still-visible entry reports the same `host`; the earlier entry always wins. A host hidden this way also drops a pending connect or lookup. | `fleet` "duplicate hosts do not depend on which info frame arrives first" (4 arrival orders) |
+| procs in classic | `App.draw` clears `want_procs`/`want_sensors` before every frame (only btop's draw did): classic, a too-small screen and `o` send no `p`/`n` requests, and the sort keys `c m d n e` no longer act on the hidden list in the classic view. | `btop` "leaving the btop view stops the process and sensor requests" |
+| procs header < 35 columns | Without the pid column the header is laid out as the rows: the name title at 0 ("Program", or "Program  Command" under the same rule as with pid: privacy 0, a row has args, name column ≥ 18), then the other titles after the name column. | `btop` "process box below 35 columns: the header lines up with the rows" (widths 22–60) |
+| xz checks (C++ #10, Nim) | `import-host-telemetry` reads the xz container itself (`std.compress.lzma2` for the data) and verifies each block header CRC32, reserved flag bits and declared sizes; each block's CRC32/CRC64/SHA-256; the index (record count, each record's unpadded and uncompressed size against the block, zero padding, CRC32); the footer (CRC32, backward size, flags equal to the header's, `YZ`). Every cut is an error, including one inside a check field (std returned the text so far: the block was lost, "0 rows", exit 0). Errors after the stream header print `ReadFailed` as before and skip the file; bytes after the footer are still ignored. | `import` "xz: block checks, index and footer are verified; any cut is an error" (python-lzma CRC32/CRC64/SHA-256/none and a 3-block `xz` archive: every prefix, every bit flip, a changed data byte that std accepts) |
+| CSV memory (C catch-up) | CSV columns grow as lists instead of being copied one element longer per row into the arena (quadratic: 11 GB for 9,065 rows on the Mac). | `import` "csv rows: memory grows linearly with the row count" (500/1000/2000 rows; fails before the fix) |
+
+Other instances looked for: copies of character-count cuts into fixed
+buffers (none left: every other `@memcpy` into a fixed buffer is bounded
+in bytes); `catch ""` on user-visible text (the remaining ones format
+numbers or fixed labels into buffers that fit them; the btop theme source
+path and keys built for lookups are not shown); per-frame-only checks (the
+fleet dup check was the only cross-host one).
+
+Behaviour the ports should copy:
+
+1. Fleet top process: cut the name to 32 characters (lead-byte lengths as
+   `ucut`), then, if that is over 32 bytes, to 32 bytes backing off over
+   continuation bytes (`s[n] & 0xC0 == 0x80`). C++ and Odin already do
+   this; Rust, Swift and Nim keep 32 characters (differs only for names
+   over 32 bytes).
+2. Status line: keep up to 512 bytes; a longer message becomes its first
+   509 bytes cut back to a UTF-8 boundary, then "…" (U+2026, 3 bytes). Nim,
+   C and C++ drop messages of 128+ bytes (Zig's old bug); Odin cuts at 160
+   bytes without a boundary check; Rust and Swift keep the whole string
+   (identical on any terminal under ~500 columns).
+3. Jobs view "REQUESTER LEASE" (256-byte buffer) and privacy-2 sensor
+   labels "GROUP N" (32-byte buffer): the same cut-with-"…" rule instead of
+   an empty string.
+4. Fleet duplicates: after each info frame, re-check all hosts in table
+   order; hide a host whose `host` equals that of an earlier visible host
+   (Rust already does this after each read).
+5. Process/sensor requests only while the btop view draws those boxes;
+   sort keys do nothing in the classic view.
+6. Process header without the pid column: "Program" (or "Program  Command")
+   at x = 0, then Cpu%/Mem/… right-aligned at the same ends as the row
+   values. Any port that copied the overwritten header changes its dumps
+   below 35 columns.
+7. `import-host-telemetry`: reject (print `PATH: ReadFailed`, skip the
+   file) any xz archive whose block check, index or footer fails, or that
+   is cut anywhere. Nim already rejects bad CRC32/CRC64 (also check
+   SHA-256 and the index record sizes); C++ copied Zig's skip on purpose
+   and should verify now.
+8. CSV import memory must be linear in rows.
+
+### Re-run (`parity/run.sh --quick vitals-zig vitals-rs vitals-odin`, mac, installed builds; vitals-zig from zig-fixes2)
+
+```
+check                        | vitals-zig       | vitals-rs        | vitals-odin
+-----------------------------+------------------+------------------+-----------------
+cli                          | identical        | differs 1/26     | differs 1/26
+flags                        | identical        | identical        | identical
+(every other row)            | identical / ok   | identical / ok   | identical / ok
+```
+
+Changed rows: `flags` for vitals-rs and vitals-odin, `differs 1/29` →
+`identical` (`host-unknown`, Z6: Zig now shows the "cannot connect"
+status as they do). The `cli` difference is `summary-1d-json`, whose
+window ends at the current second: a re-run of the group alone was
+identical for both, and another showed it for Odin only, so it is timing,
+not a change. Every other row is as before. Ports that still drop long
+status messages (Nim, C, C++) will now differ on `host-unknown`.
+
+## C++ copies zig-fixes2
+
+vitals-cpp (branch cpp-fixes2) copies rules 1–8 of "Fixes on branch
+zig-fixes2". Rule 1 was already its own; rule 8 holds already (columns are
+`std::vector`s). `src/xz.cpp` now verifies the xz container as Zig's
+`xzText` does (it had copied std's skipped checks on purpose), with its own
+CRC64 and SHA-256. The Zig regression tests are ported (`tests/test_import.cpp`,
+`tests/test_tui.cpp`).
+
+| check (Mac unless named) | result |
+|---|---|
+| unit tests, ASan + UBSan | 133 pass; all pass on lin-big-omarchy |
+| `parity/run.sh --quick vitals-zig vitals-cpp` | identical / ok in every row; `flags` identical (`host-unknown` now shows the cut status as Zig does) |
+| `--dump` vs vitals-zig: 17 sizes incl. 22–40 columns with the process box × 10 modes; duplicate-host fleets; long socket paths up to 600 columns | 200/200 identical |
+| import vs vitals-zig: `compare-import.py` (150 Mac + 100 lin-big-omarchy cases), every prefix and bit flip of six archives (4,070 files) | identical |
+| `fuzz-xz` 220,000 inputs (ASan + UBSan, lin-big-omarchy), `make check` | 0 crashes |
+
+## Nim copies zig-fixes2
+
+vitals-nim (branch nim-fixes2) copies rules 1–8 of "Fixes on branch
+zig-fixes2" (rule 8 held already: columns are `seq`s). `src/xz.nim` already
+verified CRC32/CRC64; it now also verifies SHA-256, the block header's
+reserved bits, declared sizes and padding, the index records' sizes, the
+footer's stream flags and each LZMA chunk's exact packed size, and accepts a
+first LZMA chunk without properties as Zig's decoder does. A column line of
+an archive is now parsed before its field count is checked, so a bad field
+reports `InvalidCharacter` as in Zig (it was `Corrupt`: two
+`compare-import.py` cases out of 150 differed before). The Zig regression
+tests are ported (`tests/test_import.nim`, suite "zig-fixes2" in
+`tests/test_tui.nim`).
+
+| check (Mac unless named) | result |
+|---|---|
+| unit tests | all pass on the Mac and lin-big-omarchy |
+| `parity/run.sh --quick vitals-zig vitals-nim` | identical / ok in every row; `flags` identical (`host-unknown`) |
+| `--dump` vs vitals-zig: 17 sizes incl. 22–40 columns with the process box × 10 modes; duplicate-host fleets; long socket paths up to 600 columns | 200/200 identical |
+| import vs vitals-zig: `cpp/tests/compare-import.py` (200 Mac + 100 lin-big-omarchy cases), every prefix and bit flip of six archives (4,070 files) | identical |
+| xz fuzz, runtime checks on (lin-big-omarchy) | 303,000 inputs, no Defect |
+
+## Objective-C copies zig-fixes2
+
+vitals-objc (branch objc-fixes2) copies rules 1–8 of "Fixes on branch
+zig-fixes2" (rule 8 held already: CSV columns double). `src/VTXz.m` now
+verifies the xz container as Zig's `xzText` does (it had copied std's
+skipped checks on purpose), with its own CRC64 and SHA-256. Rule 1 fixed a
+real overrun: 32 characters of a multibyte top-process name were copied into
+the 33-byte `top_name` (Zig's RC1). The fleet footer now shows the whole
+status line (it copied at most 255 bytes), and the privacy-2 sensor label no
+longer cuts the group name at 23 bytes. The Zig regression tests are ported
+(`tests/test_import.m`, `tests/test_tui.m`).
+
+| check (Mac unless named) | result |
+|---|---|
+| unit tests, ASan + UBSan | Mac 117, lin-big-omarchy 125: all pass; `make check` clean |
+| `parity/run.sh --quick vitals-zig vitals-objc` | identical / ok in every row; `flags` identical (`host-unknown`) |
+| `--dump` vs vitals-zig: 17 sizes incl. 22–40 columns with the process box × 10 modes; duplicate-host fleets; long socket paths up to 600 columns | 200/200 identical |
+| import vs vitals-zig: `cpp/tests/compare-import.py` (200 cases), every prefix and bit flip of six archives (4,070 files) | identical |
+| xz fuzz, ASan + UBSan (lin-big-omarchy, scratch harness over `xz_decode`) | 303,000 inputs, no reports |
+
+## vitals-c caught up with main 75c4048 (7 December 2026, branch c-catchup)
+
+vitals-c now has every Zig change after 8ac1005: process and sensors boxes,
+mouse/touch/scrolling, the fleet rework, the daemon limits, the CLI and
+collector fixes, and `import-host-telemetry` with its own xz decoder (see
+`c/docs/COMPARISON.md`). `parity/run.sh --quick vitals-zig c/build/vitals-c`
+on the Mac:
+
+```
+check                       | vitals-zig       | vitals-c
+----------------------------+------------------+-----------------
+cli                         | identical        | identical
+flags                       | identical        | identical
+flags-notty                 | identical        | identical
+flags-daemon-interval0      | identical        | identical
+dump-fake-btop              | identical        | identical
+dump-fake-classic           | identical        | identical
+dump-fake-jobs              | identical        | identical
+dump-fake-fleet             | identical        | identical
+daemon-start                | ok               | ok
+daemon-info-keys            | identical        | identical
+daemon-series               | identical        | identical
+daemon-live                 | ok               | ok
+dump-real-daemon-vitals-zig | identical        | identical
+dump-real-daemon-vitals-c   | identical        | identical
+hostile-daemon              | ok               | ok
+hostile-client              | ok               | ok
+hostile-client-answers      | -                | identical
+stall-recover               | ok               | ok
+nodaemon-dump               | identical        | identical
+nodaemon-pty                | ok               | ok
+keys: shift-right           | ok               | ok
+keys: F1                    | ok               | ok
+keys: F2                    | ok               | ok
+```
+
+Every C row of the result matrix above that said `differs`, `crash` or
+`FAIL` (flags 5, hostile-daemon SIGPIPE, hostile-client, keys) is now
+`identical`/`ok`. Beyond the harness, on the Mac and on lin-big-omarchy
+against a ReleaseSafe build of main: `--dump` with recorded process and
+sensor panels, `--keys` and `--scroll` (176 cases per fixture; all identical
+but a clock cut too short to mask), fleet and `--host` dumps (88 of 88), and
+`import-host-telemetry` on real and synthetic archives (identical output and
+chunk files).
+
+New Zig findings from this round, not fixed in Zig:
+`import-host-telemetry` needs memory quadratic in the rows of a live CSV
+(11 GB for 9,000 rows on the Mac; it passed 38 GB on lin-big-omarchy's
+47,000-row CSV). `std.compress.xz` never verifies block checks, and an
+archive cut inside a check field imports without that block and without an
+error.
+
+## TypeScript catch-up to main (branch ts-catchup, 7 December 2026)
+
+vitals-ts now follows Zig `main` at d304a77: the fix-up behaviours above,
+the process and sensors collectors with the daemon's `p`/`n` requests and
+the series `fan.N`, `batt.w` and `t.board`, the TUI's process and sensors
+boxes, mouse and touch, narrow pages and the scrolling fleet.
+
+The reference here is vitals-zig built from d304a77, not the installed
+`~/.local/bin/vitals-zig`: that binary was replaced during this work (06:12,
+on the Mac and lin-big-omarchy) by a build of branch zig-fixes2, whose
+process box aligns its header differently below 35 columns. A sweep
+against the replaced binary showed 46 differences, all from that change.
+
+### Re-run (`parity/run.sh --quick vitals-zig vitals-ts`, ts from ts-catchup: the Mac bundle run by bun, the Linux `bun build --compile` executable)
+
+mac:
+
+```
+check                       | vitals-zig       | vitals-ts       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | identical       
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-ts  | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+lin-big-omarchy (x86_64, RTX 3090), the same executable installed on
+lin-omarchy:
+
+```
+check                       | vitals-zig       | vitals-ts       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | identical       
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-ts  | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+`hostile-client` failed `rss-growth` on the Mac before this branch's last
+commit (115 MB to 390 MB), and with the installed pre-catch-up build too
+(60 MB to 300 MB); the limit is 200 MB of growth, Zig went from 12 MB to
+65 MB. After an 11 MB answer
+the daemon kept the grown output buffer and its garbage until the heap
+next grew. It now gives a big answer's client a fresh buffer and runs a
+full collection once the answer is written: 116 MB to 232 MB in this run
+(60 to 235 and 61 to 233 in two others). On Linux the growth was within
+the limit throughout (121 MB to 189 MB before the fix, none after).
+
+Process and sensors boxes: the same `--dump` sweep as the Rust section
+(fake daemons that also answer `p` and `n`; three hosts; 14 sizes from
+16x5 to 200x55; btop, classic, jobs, fleet; privacy 0 to 2; 18 `--keys`
+cases; `--scroll` 3 and 40), vitals-zig from d304a77 against vitals-ts:
+
+| host | cases | identical | differ |
+|---|---|---|---|
+| mac (local fixture `mac`) | 1218 (btop 924, classic 126, fleet 126, jobs 42) | 1218 | 0 |
+| lin-big-omarchy (local fixture `gpu-box`) | 1218 (the same) | 1176 | 42, all fleet |
+
+The 42 fleet differences are RC3: the local fixture and `gpu-box` report
+the same host name, and which card is hidden depends on which info frame
+arrives first. Under the sweep's load Zig showed 3 cards where vitals-ts
+showed 2 in 22 cases, and the reverse in 12. One at a time, both show the
+same 3 cards 8 times of 8. vitals-ts ports `markDup` as Zig has it.
+
+Mouse mode in a pty (120x40, a job-control parent so that `SIGTSTP` stops
+the TUI; vitals-ts and vitals-zig the same): the SGR modes 1000/1002/1006
+are on at start and off before the alternate screen is left on `q`,
+`SIGTERM`, `^Z` and an outside `SIGTSTP`, and on again after `SIGCONT`;
+`--no-mouse` never turns them on.
+
+Daemon cost, throwaway daemons (empty config, one GC marker), 60 s after
+a 20 s warm-up, CPU / RSS, idle and with a client asking for `p` (40 rows)
+and `n` every 2 s: mac 0.25% / 75 MB and 0.76% / 102 MB (Zig 0.12% /
+13 MB and 0.38% / 14 MB); lin-big-omarchy 0.55% / 110 MB and 1.12% /
+125 MB (Zig 0.20% / 17 MB and 0.58% / 17 MB). Idle before → after this
+branch, lin-big-omarchy over 180 s: 0.37% → 0.43%, the same RSS. A process
+scan with its answer takes 3.0 ms for 620 processes on the Mac and 8.7 ms
+for 572 on lin-big-omarchy, with no heap growth over 30 scans.
+
+TS reproduces RC2 on purpose (statuses over 128 bytes are dropped, as in
+Zig), so `flags` is identical. RC1 cannot happen in TS: the name is cut
+by code points into a string, with no fixed buffer to overrun. No new Zig
+findings. The Mac sensors list first looked different (21 more rows in
+vitals-ts): the SMC is enumerated once and rails that read 0 then are left
+out; fresh daemons started together list the same 312 rows.
+
+## Rust copies zig-fixes2 (branch rust-fixes2, 7 December 2026, Rust only)
+
+The eight rules of "Fixes on branch zig-fixes2", in vitals-rs:
+
+| rule | change |
+|---|---|
+| 1 top process | `str_prefix(ucut(name, 32), 32)`: 32 characters, then at most 32 bytes on a character boundary (was 32 characters, up to 128 bytes). |
+| 2 status line | `set_status` goes through `fmt_cut(STATUS_MAX = 512)`: a longer message keeps its first 509 bytes on a boundary and "…" (Rust kept the whole string). |
+| 3 lease / GROUP N | `fmt_cut(256, …)` and `fmt_cut(32, …)` instead of `sf!` (cut at the buffer size with no "…"). |
+| 4 duplicates | `mark_dups` already ran over every host after each read; a hidden host now also drops a pending connect, a lookup and a scheduled reconnect. |
+| 5 procs in classic | `State::draw` clears `want_procs`/`want_sensors` before every frame (a loading screen in btop kept the previous frame's flags; the sort keys then acted). |
+| 6 header < 35 cols | name title first at 0, then the other titles after the name column. |
+| 7 xz | `xz_text` walks the container as Zig's xzText (lzma-rs's raw LZMA2 decoder for the data, `raw_decoder` feature): block header CRC32/reserved bits/sizes, CRC32/CRC64/SHA-256 block checks (hand-written CRC64 and SHA-256), index, footer; bytes after the footer ignored. lzma-rs had rejected every SHA-256 archive and any trailing bytes, and accepted a chunk whose range coder's first byte is not 0 or whose packed size is wrong (now checked from the chunk headers). Errors are Zig's names (`EndOfStream`, `NotXzStream`, `WrongChecksum`, `ReadFailed`). |
+| 8 CSV memory | already linear (`Vec::push`); test added. |
+
+Also found by `cpp/tests/compare-import.py` and fixed: decompressed text with
+invalid UTF-8 (stored garbage before the header) made the whole file
+`Corrupt` where Zig imports it (now replaced, as Zig only fails the lines it is
+on); archive integers are read as Zig's `parseInt` (sign, `_` between digits)
+with its error names `InvalidCharacter`/`Overflow` instead of `Corrupt`; CSV
+rows over 512 fields are skipped as in Zig.
+
+Tests: the Zig tests ported (`fmt_cut…`, status cut, top name 32 bytes,
+duplicates in 4 arrival orders, leaving btop stops requests, header below 35
+columns, xz every cut/every bit flip/changed data byte/stream-header names
+over the same five archives, CSV memory) plus CRC64/SHA-256 vectors and Zig
+integer errors; the top-name and header tests fail without the fix. `cargo
+test`: 149 passed on mac and lin-big-omarchy.
+
+Verification (release builds against the installed vitals-zig bbb632a):
+
+- `parity/run.sh --quick vitals-zig <new vitals-rs>`: every row identical/ok
+  on mac and lin-big-omarchy (flags incl. host-unknown).
+- import (`cpp/tests/compare-import.py`): 300 random corpora on mac and 200
+  on lin-big-omarchy with valid, truncated and mutated archives: all
+  identical (stdout, rc, every chunk file); before the fixes 35 of 150
+  differed.
+- dumps: the parity fakes at 14 sizes of 20-40 columns × 3 hosts × 3
+  privacy levels (btop and classic), fleets with duplicate hosts at 4 sizes
+  × 3 privacy levels, long socket paths and host names at 80-600 columns:
+  identical; process-box headers at 20-40 columns against a scratch vitals-zig
+  daemon (the fakes have no processes): identical; a 900-column "cannot
+  connect" status for a 600-byte path is now cut exactly as Zig's (the old
+  build showed it whole).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
+## Swift copies zig-fixes2 (branch swift-fixes2, 7 December 2026, Swift only)
+
+The eight rules of "Fixes on branch zig-fixes2", in vitals-swift:
+
+| rule | change |
+|---|---|
+| 1 top process | `utf8Cut(cut(name, 32), 32)`: 32 characters, then at most 32 bytes on a character boundary (was 32 characters). |
+| 2 status line | `status` cuts itself in `didSet` with `fmtCut(…, statusMax = 512)`: the first 509 bytes on a boundary and "…" (Swift kept the whole string). |
+| 3 lease / GROUP N | `fmtCut(…, 256)` and `fmtCut(…, 32)` (were not cut). |
+| 4 duplicates | `markDups` already ran over every host after each read; a hidden host now also drops a pending connect, a lookup and a scheduled reconnect. |
+| 5 procs in classic | `draw` clears `pv.wantProcs`/`wantSensors` before every frame. |
+| 6 header < 35 cols | name title first at 0, then the other titles after the name column. |
+| 7 xz | `xzDecode` (the port's own decoder) follows Zig's xzText: first stream only (it read every stream and skipped stream padding), the index records checked against the blocks (they were skipped), zero index padding, index CRC32, footer CRC32/backward size/flags (only "YZ" was checked), SHA-256 block checks (not checked; hand-written SHA-256 added), one filter only, reserved bits. The LZMA2 decoder now counts input as Zig's (range coder normalized after each bit) and rejects a chunk that does not use exactly its packed size, accepts a first LZMA chunk without properties (defaults lc = lp = pb = 0) and no longer rejects an initial code of 0xFFFFFFFF, as Zig. Errors are Zig's names (`EndOfStream`, `NotXzStream`, `WrongChecksum`, `ReadFailed`). |
+| 8 CSV memory | already linear (`Array.append`); test added. |
+
+Also, for `cpp/tests/compare-import.py`: archive and CSV text is split into
+lines and fields on bytes (Swift's `"\r\n"` is one `Character`, so such a
+line was never split), and integers are read as Zig's `parseInt` (`_`
+between digits; `#rows` and delta errors named `InvalidCharacter` /
+`Overflow` as Zig, not `Corrupt`).
+
+Tests: `Tests/VitalsTests/Fixes2Tests.swift`, the Zig tests ported (fmtCut,
+status cut, top name 32 bytes, duplicates in 4 arrival orders, leaving btop
+stops requests, header below 35 columns, xz every cut/every bit flip/changed
+data byte/trailing bytes/second stream/stream-header names over the same
+five archives, CSV memory) plus SHA-256 vectors and Zig integer errors.
+`swift test`: 58 tests pass on mac (Swift 6.4) and lin-big-omarchy (6.2.1).
+
+Verification (release builds against the installed vitals-zig bbb632a; Linux
+build `--static-swift-stdlib`):
+
+- `parity/run.sh --quick vitals-zig <new vitals-swift>`: every row
+  identical/ok on mac and lin-big-omarchy (flags incl. host-unknown).
+- import (`cpp/tests/compare-import.py`): 300 random corpora on mac and 200
+  on lin-big-omarchy with valid, truncated and mutated archives: all
+  identical (stdout, rc, every chunk file).
+- dumps: the parity fakes at 14 sizes of 20-40 columns × 3 hosts × 3
+  privacy levels (btop and classic), fleets with duplicate hosts, long socket
+  paths and host names: identical; process-box headers at 20-40 columns
+  against a scratch vitals-zig daemon: identical; a 900-column "cannot
+  connect" status for a 600-byte path is cut exactly as Zig's (the old build
+  showed it whole).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
+## Odin copies zig-fixes2 (branch odin-fixes2, 7 December 2026, Odin only)
+
+The eight rules of "Fixes on branch zig-fixes2", in vitals-odin:
+
+| rule | change |
+|---|---|
+| 1 top process | already 32 characters then at most 32 bytes on a boundary; test added. |
+| 2 status line | `status_buf` is `STATUS_MAX = 512` bytes and `app_set_status` goes through `fmt_cut`: the first 509 bytes on a UTF-8 boundary and "…" (was cut at 160 bytes anywhere, possibly inside a character). |
+| 3 lease / GROUP N | `fmt_cut` into 256- and 32-byte buffers (were not cut). |
+| 4 duplicates | `mark_dup` (on a host's own info frame, against earlier hosts) became `mark_dups` over every host after each info frame; a hidden host also drops a pending connect, a lookup and a scheduled reconnect. |
+| 5 procs in classic | `app_draw` clears `want_procs`/`want_sensors` before every frame. |
+| 6 header < 35 cols | name title first at 0, then the other titles after the name column. |
+| 7 xz | `xz_text` walks the container as Zig's xzText, with `core:compress/lzma`'s raw LZMA2 decoder for the data (`core:compress/xz` read every stream after the first, accepted BCJ/Delta filters and printed its own error names): block header CRC32/reserved bits/sizes, CRC32/CRC64/SHA-256 checks, index, footer, bytes after the footer ignored; chunk headers checked as Zig's decoder does (exact packed sizes, properties under 225, range coder starting with 0) and no dictionary-size limit on distances. Errors are Zig's names (`EndOfStream`, `NotXzStream`, `WrongChecksum`, `ReadFailed`). |
+| 8 CSV memory | already linear (dynamic arrays); test added. |
+
+Also found by `cpp/tests/compare-import.py` and fixed: `strings.split_iterator`
+drops a trailing empty field, so an archive column ending in a missing value
+was one value short (the file `Corrupt`) and a CSV row ending in one was
+skipped (229 of 300 random corpora differed from vitals-zig, most for this);
+fields are now split as Zig's `splitScalar`. Integers are read as Zig's
+`parseInt` with its error names (`InvalidCharacter`, `Overflow`) instead of
+`Corrupt`.
+
+Leak: `nv_load_from` cloned each GPU name (`strings.clone`, nvml.odin:150)
+and nothing freed it, so every Linux test that made a collector on a host
+with an NVIDIA GPU warned "leak 8B" (reproduced on lin-big-omarchy);
+`collector_destroy` now deletes them.
+
+Tests: `src/fixes2_test.odin`, the Zig tests ported (fmt_cut, status cut,
+top name 32 bytes, duplicates in 4 arrival orders, leaving btop stops
+requests, header below 35 columns, xz every cut/every bit flip/changed data
+byte/trailing bytes/second stream/stream-header names over the same five
+archives, CSV memory) plus trailing empty fields and Zig integer errors.
+`./build.sh test`: 82 tests pass on mac and lin-big-omarchy, with no leak
+warnings on Linux.
+
+Verification (release builds against the installed vitals-zig bbb632a):
+
+- `parity/run.sh --quick vitals-zig <new vitals-odin>` on mac and
+  lin-big-omarchy: every row identical/ok (flags incl. host-unknown).
+- import (`cpp/tests/compare-import.py`): 300 random corpora on mac and 200
+  on lin-big-omarchy with valid, truncated and mutated archives: all
+  identical (stdout, rc, every chunk file).
+- dumps: the parity fakes at 14 sizes of 20-40 columns × 3 hosts × 3
+  privacy levels (btop and classic), fleets with duplicate hosts, long socket
+  paths and host names: identical except one case whose clock second ticked
+  between the two runs (classic 20x30, "##:##:0" / "##:##:1"); process-box
+  headers at 20-40 columns against a scratch vitals-zig daemon: identical; a
+  900-column "cannot connect" status for a 600-byte path is cut exactly as
+  Zig's (the old build cut it at 160 bytes).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
@@ -58,47 +1231,47 @@ between "N cores" and "N of M ≥90%" with load.
 
 | # | impl | finding | repro |
 |---|------|---------|-------|
-| R1 | rs | **One query frame kills the daemon.** `q` with start = i64 min, end = i64 max panics with `attempt to subtract with overflow` at rust/src/daemon.rs:492 (`(stop - start) / step` before any range check; Zig fixed this in 77bf9e6 with `checkQuery`). A start near i64 min with a short span panics at rust/src/store.rs:572 (`t - rstart`). The TCP API is unauthenticated, so anyone who can reach it stops collection. | hostile-client `q-i64-full`, `q-i64-step-max`, `q-near-i64min` (mac and nas) |
-| O1 | odin | **Same in Odin**: `Bounds check failed: -9223372035058148372 is out of range 0..<0` at odin/src/store.odin:526 (bucket index from an overflowed `t - r.start`). | hostile-client `q-i64-full`, `q-i64-step-max`, `q-near-i64min` (mac and nas) |
-| O2 | odin | **TUI panics on a short series name from the daemon**: a directory entry `n.tx` or `n.rx` (4 bytes) panics at odin/src/tui.odin:523 (`name[2:len(name)-3]`, "Invalid slice indices 2:1"). Every view dies (btop, classic, jobs, fleet). Zig fixed this class in 627a5cd. | hostile-daemon `extremes` |
-| R2 | rs | **TUI panics on hostile info**: `boot=-1e300` (any `boot` for which `now - boot` overflows) panics at rust/src/tui/btop.rs:1132 (subtract overflow). Rust lacks the 627a5cd hardening (saneTime/satI64). | hostile-daemon `extremes` (btop views) |
+| R1 | rs | **Fixed** (parity-fix). **One query frame kills the daemon.** `q` with start = i64 min, end = i64 max panics with `attempt to subtract with overflow` at rust/src/daemon.rs:492 (`(stop - start) / step` before any range check; Zig fixed this in 77bf9e6 with `checkQuery`). A start near i64 min with a short span panics at rust/src/store.rs:572 (`t - rstart`). The TCP API is unauthenticated, so anyone who can reach it stops collection. | hostile-client `q-i64-full`, `q-i64-step-max`, `q-near-i64min` (mac and nas) |
+| O1 | odin | **Fixed** (parity-fix). **Same in Odin**: `Bounds check failed: -9223372035058148372 is out of range 0..<0` at odin/src/store.odin:526 (bucket index from an overflowed `t - r.start`). | hostile-client `q-i64-full`, `q-i64-step-max`, `q-near-i64min` (mac and nas) |
+| O2 | odin | **Fixed** (parity-fix). **TUI panics on a short series name from the daemon**: a directory entry `n.tx` or `n.rx` (4 bytes) panics at odin/src/tui.odin:523 (`name[2:len(name)-3]`, "Invalid slice indices 2:1"). Every view dies (btop, classic, jobs, fleet). Zig fixed this class in 627a5cd. | hostile-daemon `extremes` |
+| R2 | rs | **Fixed** (parity-fix). **TUI panics on hostile info**: `boot=-1e300` (any `boot` for which `now - boot` overflows) panics at rust/src/tui/btop.rs:1132 (subtract overflow). Rust lacks the 627a5cd hardening (saneTime/satI64). | hostile-daemon `extremes` (btop views) |
 
 ### High
 
 | # | impl | finding | repro |
 |---|------|---------|-------|
-| Z1 | zig, c, odin, swift | **The TUI is killed by SIGPIPE when the daemon closes the connection before the TUI writes.** Only the daemon ignores SIGPIPE (src/daemon.zig:33). The TUI sends `i`/`s` right after connecting and `q`/`j` later. A daemon restart at the wrong moment, or the 64-client cap (the daemon accepts and closes at once, src/daemon.zig:139), ends the TUI with signal 13 and no message. Rust (ignores SIGPIPE by default) and Nim survive. | `tui-while-64-held` (TUI `--dump --jobs` while 64 idle clients are held: rc=-13); hostile-daemon `close-now` with `--jobs` and `--zoom 2` |
-| R3 | rs | `vitals-rs daemon --interval 0` panics: `attempt to divide by zero` at rust/src/store.rs:35 (`chunk_secs / interval`). Zig clamps to 1..3600 since f5c23e0. | `flags-daemon-interval0` |
-| O3 | odin (rs) | Daemon memory balloons when a client pipelines large queries without reading: Odin RSS 11-18 MB → 550-945 MB on mac (two runs). Every request in one read is answered into the output buffer before the 8 MiB unread-output check runs. Rust grew to 333 MB in one run; Zig stayed at 65 MB. | hostile-client `q-big-answer` (20 × 200 000-bucket queries, never read) and `rss-growth` |
+| Z1 | zig, c, odin, swift | **Fixed** (parity-fix; Objective-C CLI commands in port-fixes). **The TUI is killed by SIGPIPE when the daemon closes the connection before the TUI writes.** Only the daemon ignores SIGPIPE (src/daemon.zig:33). The TUI sends `i`/`s` right after connecting and `q`/`j` later. A daemon restart at the wrong moment, or the 64-client cap (the daemon accepts and closes at once, src/daemon.zig:139), ends the TUI with signal 13 and no message. Rust (ignores SIGPIPE by default) and Nim survive. | `tui-while-64-held` (TUI `--dump --jobs` while 64 idle clients are held: rc=-13); hostile-daemon `close-now` with `--jobs` and `--zoom 2` |
+| R3 | rs | **Fixed** (parity-fix). `vitals-rs daemon --interval 0` panics: `attempt to divide by zero` at rust/src/store.rs:35 (`chunk_secs / interval`). Zig clamps to 1..3600 since f5c23e0. | `flags-daemon-interval0` |
+| O3 | odin (rs) | **Fixed** (parity-fix). Daemon memory balloons when a client pipelines large queries without reading: Odin RSS 11-18 MB → 550-945 MB on mac (two runs). Every request in one read is answered into the output buffer before the 8 MiB unread-output check runs. Rust grew to 333 MB in one run; Zig stayed at 65 MB. | hostile-client `q-big-answer` (20 × 200 000-bucket queries, never read) and `rss-growth` |
 
 ### Medium
 
 | # | impl | finding | repro |
 |---|------|---------|-------|
-| Z2 | all six | **No idle timeout or keepalive on daemon clients**: 64 idle connections lock every other client out (new connections are accepted and closed). On the unauthenticated TCP API this is a trivial denial of service, and half-open TCP connections from laptops that slept accumulate the same way. With Z1, locked-out TUIs also die. | `100-idle-conns`: "new client served=False; after closing them served=True" for all six on mac and nas |
-| R4 | rs | **Classic view at privacy 2 shows 0 B disk read/write rates.** rust/src/tui/mod.rs:2114 looks up `d.<masked name>.r` (`d.disk1.r`) instead of the real device; Zig masks only the label. The same line slices `name[2..len-2]` for any `d.*.u` name and will panic on a 3-byte `d.u` (by reading; Zig skips `name.len < 4`). | `dump-fake-classic` `classic-local-p2-160x50`: Zig `▼4.1M ▲6.5M`, Rust `▼0B ▲0B` |
-| Z3 | zig, rs, c, odin, nim | A request of exactly 1 MiB, the documented maximum (PROTOCOL.md: 1 .. 1 MiB), gets the client dropped: src/daemon.zig:398 rejects when the buffered bytes, header included, exceed 1 MiB, which a full-size frame always does. Swift serves it. | hostile-client `len-exactly-1MiB` |
-| Z4 | all six | An answer between 8 and 16 MiB is never delivered. The unread-output cap (8 MiB, src/daemon.zig:170) is checked right after the first write attempt, so an answer the socket cannot take at once drops the client, although frames up to 16 MiB are allowed. A query for 65 535 names over 10 buckets (≈11 MB) gets the connection closed instead of an `R` or an `E`. Connection close reproduced; cause by reading. | hostile-client `q-n65535` |
+| Z2 | all six | **Fixed in Zig** (zig-fixes). **No idle timeout or keepalive on daemon clients**: 64 idle connections lock every other client out (new connections are accepted and closed). On the unauthenticated TCP API this is a trivial denial of service, and half-open TCP connections from laptops that slept accumulate the same way. With Z1, locked-out TUIs also die. | `100-idle-conns`: "new client served=False; after closing them served=True" for all six on mac and nas |
+| R4 | rs | **Fixed** (parity-fix). **Classic view at privacy 2 shows 0 B disk read/write rates.** rust/src/tui/mod.rs:2114 looks up `d.<masked name>.r` (`d.disk1.r`) instead of the real device; Zig masks only the label. The same line slices `name[2..len-2]` for any `d.*.u` name and will panic on a 3-byte `d.u` (by reading; Zig skips `name.len < 4`). | `dump-fake-classic` `classic-local-p2-160x50`: Zig `▼4.1M ▲6.5M`, Rust `▼0B ▲0B` |
+| Z3 | zig, rs, c, odin, nim | **Fixed in Zig** (zig-fixes). A request of exactly 1 MiB, the documented maximum (PROTOCOL.md: 1 .. 1 MiB), gets the client dropped: src/daemon.zig:398 rejects when the buffered bytes, header included, exceed 1 MiB, which a full-size frame always does. Swift serves it. | hostile-client `len-exactly-1MiB` |
+| Z4 | all six | **Fixed in Zig** (zig-fixes). An answer between 8 and 16 MiB is never delivered. The unread-output cap (8 MiB, src/daemon.zig:170) is checked right after the first write attempt, so an answer the socket cannot take at once drops the client, although frames up to 16 MiB are allowed. A query for 65 535 names over 10 buckets (≈11 MB) gets the connection closed instead of an `R` or an `E`. Connection close reproduced; cause by reading. | hostile-client `q-n65535` |
 
 ### Low
 
 | # | impl | finding | repro |
 |---|------|---------|-------|
-| Z5 | all six | **Escape sequences the TUI does not parse are read as keys.** Only `ESC [ C/D/Z` are recognised (src/tui.zig `onKeys`); any other sequence falls through byte by byte: F1 (`ESC O P`) cycles privacy, **F2 (`ESC O Q`) quits**, shift+right (`ESC [ 1 ; 2 C`) switches to host 2 (reproduced); by the same path F4 (`ESC O S`) toggles net sync, ctrl+arrows switch to host 5, F5 (`ESC [ 1 5 ~`) to host 5 (by reading). | `keys` group (pty): all three checks fail for every implementation |
-| Z6 | zig (c and nim copy it) | `--dump` against an unreachable `--host` shows an empty frame and the key footer, without the "cannot connect" status. Rust, Odin and Swift show the error. | `flags` `host-unknown` |
-| Z7 | zig | Bad `--dump` sizes print raw error names: `--dump x` → `error: InvalidCharacter`, `--dump 99999x1` → `error: BadSize` (exit 1); `--dump 0x0` prints an empty frame and exits 0. C and Nim print "bad --dump size … (want WxH)" and exit 2; Odin rejects 0x0. | `flags` `dump-x`, `dump-huge`, `dump-0x0` |
-| Z8 | zig | Options placed before the subcommand hide it: `vitals --data D daemon` starts the TUI (`cmd` is `argv[1]` only when it does not start with `-`, src/main.zig). By reading. | `vitals-zig --config X status` runs the TUI |
-| Z9 | zig | Fleet connects to the first `getaddrinfo` result only (src/fleet.zig:137, `const ai = res.?`); the main view tries each. A `[hosts]` name that resolves to IPv6 first while the daemon listens on IPv4 works in the main view but fails in fleet. Both resolve synchronously on the UI thread, so slow DNS freezes the TUI. By reading. | none |
-| Z10 | zig | Fleet shows at most 16 hosts (src/fleet.zig:24, 75) and silently drops the rest; number keys reach only hosts 1-9. By reading. | none |
-| Z11 | zig | Scrolling back has no bound: `h` / `←` move the offset past the oldest data indefinitely (src/tui.zig:1370). By reading. | none |
-| R5 | rs, odin | `--zoom 5` … `--zoom 10` are accepted (shown as 1mo); Zig, C, Nim and Swift reject them ("--zoom takes 0 to 4"). Rust at `--zoom 10` also drops the clock from the top border. | `flags` `zoom-5` … `zoom-10` |
-| R6 | rs | "vitals: too small" is cut to `vitals: too s` at 16 columns in the classic and jobs views (Zig: `vitals: too smal`). | `dump-fake-classic`/`-jobs` `*-16x5` |
-| R7 | rs | `q` names that are invalid UTF-8 or contain NUL get `E:Corrupt` (Zig answers with empty series); a range ending 10 s before i64 max gets an `R` (Zig `E:BadRange`). | `hostile-client-answers` |
-| O4 | odin | The btop top border drops the power tag (`↯39W`) at 80 columns and the battery tag at 40 columns, where Zig keeps both. Odin's TUI follows f6546f1; a758771 ("battery keeps its place in narrow CPU borders") is not ported. Also seen against real daemons. | `dump-fake-btop` `btop-local-*-80x24`, `*-40x12` |
-| O5 | odin | `daemon --interval 0` runs at the platform default (2 s on macOS) instead of Zig's clamp to 1; `--dump 0x0` is rejected (Zig prints an empty frame). | `flags-daemon-interval0`, `flags` `dump-0x0` |
-| C1 | c, nim | `import-host-telemetry` is not implemented (message, exit 2). The C and Odin usage texts list a `--listen` option; C's omits `import-host-telemetry`. | `flags` `help` |
-| R8 | rs | `jobs` tables round ties half to even (`0.25` → `0.2`; Zig `0.3`); see [gpu-box run](#gpu-box-run). | `cli` `jobs` on gpu-box |
-| S1 | swift | Config read errors say `FileNotFound` (Zig `NotFound`; Rust prints the OS error). | `flags` `config-missing` |
+| Z5 | all six | **Fixed in Zig** (zig-fixes). **Escape sequences the TUI does not parse are read as keys.** Only `ESC [ C/D/Z` are recognised (src/tui.zig `onKeys`); any other sequence falls through byte by byte: F1 (`ESC O P`) cycles privacy, **F2 (`ESC O Q`) quits**, shift+right (`ESC [ 1 ; 2 C`) switches to host 2 (reproduced); by the same path F4 (`ESC O S`) toggles net sync, ctrl+arrows switch to host 5, F5 (`ESC [ 1 5 ~`) to host 5 (by reading). | `keys` group (pty): all three checks fail for every implementation |
+| Z6 | zig (c and nim copy it) | **Not reproduced on current main** (zig-fixes): Zig at 02a6c68 and the installed build both print "cannot connect to … ; retrying in 1s" on the status line of the dump. `--dump` against an unreachable `--host` shows an empty frame and the key footer, without the "cannot connect" status. Rust, Odin and Swift show the error. | `flags` `host-unknown` |
+| Z7 | zig | **Fixed** (zig-fixes; 0x0 still an empty frame, as C). Bad `--dump` sizes print raw error names: `--dump x` → `error: InvalidCharacter`, `--dump 99999x1` → `error: BadSize` (exit 1); `--dump 0x0` prints an empty frame and exits 0. C and Nim print "bad --dump size … (want WxH)" and exit 2; Odin rejects 0x0. | `flags` `dump-x`, `dump-huge`, `dump-0x0` |
+| Z8 | zig | **Fixed** (zig-fixes). Options placed before the subcommand hide it: `vitals --data D daemon` starts the TUI (`cmd` is `argv[1]` only when it does not start with `-`, src/main.zig). By reading. | `vitals-zig --config X status` runs the TUI |
+| Z9 | zig | **Fixed** (zig-fixes): every address is tried; lookups run on a thread. Fleet connects to the first `getaddrinfo` result only (src/fleet.zig:137, `const ai = res.?`); the main view tries each. A `[hosts]` name that resolves to IPv6 first while the daemon listens on IPv4 works in the main view but fails in fleet. Both resolve synchronously on the UI thread, so slow DNS freezes the TUI. By reading. | none |
+| Z10 | zig | **Fixed in part** (zig-fixes): still 16, but the footer counts the rest ("+N not shown"). Fleet shows at most 16 hosts (src/fleet.zig:24, 75) and silently drops the rest; number keys reach only hosts 1-9. By reading. | none |
+| Z11 | zig | **Fixed** (zig-fixes): bounded at the longest tier retention. Scrolling back has no bound: `h` / `←` move the offset past the oldest data indefinitely (src/tui.zig:1370). By reading. | none |
+| R5 | rs, odin | **Fixed** (parity-fix). `--zoom 5` … `--zoom 10` are accepted (shown as 1mo); Zig, C, Nim and Swift reject them ("--zoom takes 0 to 4"). Rust at `--zoom 10` also drops the clock from the top border. | `flags` `zoom-5` … `zoom-10` |
+| R6 | rs | **Fixed** (port-fixes). "vitals: too small" is cut to `vitals: too s` at 16 columns in the classic and jobs views (Zig: `vitals: too smal`). | `dump-fake-classic`/`-jobs` `*-16x5` |
+| R7 | rs | **Fixed** (port-fixes): names are bytes; the range part was already gone with R1. `q` names that are invalid UTF-8 or contain NUL get `E:Corrupt` (Zig answers with empty series); a range ending 10 s before i64 max gets an `R` (Zig `E:BadRange`). | `hostile-client-answers` |
+| O4 | odin | **Fixed** (parity-fix). The btop top border drops the power tag (`↯39W`) at 80 columns and the battery tag at 40 columns, where Zig keeps both. Odin's TUI follows f6546f1; a758771 ("battery keeps its place in narrow CPU borders") is not ported. Also seen against real daemons. | `dump-fake-btop` `btop-local-*-80x24`, `*-40x12` |
+| O5 | odin | **Fixed** (parity-fix: `--interval 0` clamps to 1; port-fixes: `--dump 0x0` is an empty frame). `daemon --interval 0` runs at the platform default (2 s on macOS) instead of Zig's clamp to 1; `--dump 0x0` is rejected (Zig prints an empty frame). | `flags-daemon-interval0`, `flags` `dump-0x0` |
+| C1 | c, nim | **Fixed in part** (port-fixes: usage texts are Zig's; the importer is still missing in C, C++, Nim and Objective-C). `import-host-telemetry` is not implemented (message, exit 2). The C and Odin usage texts list a `--listen` option; C's omits `import-host-telemetry`. | `flags` `help` |
+| R8 | rs | **Fixed** (port-fixes). `jobs` tables round ties half to even (`0.25` → `0.2`; Zig `0.3`); see [gpu-box run](#gpu-box-run). | `cli` `jobs` on gpu-box |
+| S1 | swift | **Fixed** (port-fixes): NotFound, Access or Sys in Swift, Rust, C, C++ and Odin. Config read errors say `FileNotFound` (Zig `NotFound`; Rust prints the OS error). | `flags` `config-missing` |
 | X1 | all six | At privacy 1 a filesystem label equal to the host name (nas's ZFS pool `nas`) is still shown, because labels are masked only at level 2, as documented. Noted because a level-1 screenshot of nas still reads "nas". | `dump-fake-*` `*-nas-p1-160x50` |
 
 Not findings: CLI `summary` JSON fields that move with the clock; graph
@@ -169,10 +1342,10 @@ empirically (daemon directories, above).
 | series emitted (daemon directories compared on mac and nas) | same | same | same | same | same |
 | privacy levels 0/1/2 | yes (R4) | yes | yes | yes | yes |
 | local fallback without a daemon | yes | yes | yes | yes | yes |
-| TUI ignores SIGPIPE | yes | **no** (Z1) | **no** (Z1) | yes | **no** (Z1) |
-| Zig hardening 6effb4c … e778660 | **partly** (R1-R3) | yes | **partly** (O1, O2) | yes | yes |
+| TUI ignores SIGPIPE | yes | **no** (Z1) → yes (parity-fix) | **no** (Z1) → yes (parity-fix) | yes | **no** (Z1) → yes (parity-fix) |
+| Zig hardening 6effb4c … e778660 | **partly** (R1-R3) → yes (parity-fix) | yes | **partly** (O1, O2) → yes (parity-fix) | yes | yes |
 
-Odin also lacks a758771 (O4). C now follows Zig main, privacy included.
+Odin also lacked a758771 (O4; ported in parity-fix). C now follows Zig main, privacy included.
 
 ## gpu-box run
 

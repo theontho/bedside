@@ -223,7 +223,11 @@ void conn_close(conn_t *c) {
     c->start = 0;
 }
 
-int conn_send(conn_t *c, const void *p, size_t n) { return write_all(c->fd, p, n); }
+int conn_send(conn_t *c, const void *p, size_t n) {
+    int r = write_all(c->fd, p, n);
+    if (r) c->broken = true;
+    return r;
+}
 
 int conn_poll(conn_t *c, uint8_t *ty, const uint8_t **payload, size_t *len) {
     size_t avail = c->in.len - c->start;

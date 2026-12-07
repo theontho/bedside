@@ -24,6 +24,12 @@ typedef struct {
     return _n;
 }
 
+- (BOOL)apuPowerIds:(NSUInteger)i ids:(uint32_t *)out {
+    if (i >= _n || !_g[i].apu) return NO;
+    for (int k = 0; k < 4; k++) out[k] = _g[i].ids[5 + k];
+    return YES;
+}
+
 - (void)dealloc {
     for (NSUInteger i = 0; i < _n; i++) {
         int fds[] = {_g[i].busy, _g[i].vram, _g[i].gtt, _g[i].power, _g[i].metrics, _g[i].temp};

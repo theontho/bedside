@@ -46,13 +46,23 @@ built natively with the user-level Nim install.
 The commands are the same as vitals:
 
 ```
-vitals-nim [--host NAME|ADDR] [--style btop|classic] [--fleet] [--privacy 1|2]   TUI
+vitals-nim [--host NAME|ADDR] [--style btop|classic] [--fleet] [--privacy 1|2] [--no-mouse]   TUI
 vitals-nim daemon [--data DIR] [--socket PATH] [--listen ADDR[,ADDR]]
 vitals-nim status | fsck
 vitals-nim summary --since 7d [--json]
 vitals-nim jobs [--since 7d] [--by label|as|repo] [--json]
 vitals-nim export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
+vitals-nim import-host-telemetry DIR
 ```
+
+The btop view has the process and sensors boxes (keys `c` `m` `d` `n` `e`
+sort, ↑↓ PgUp/PgDn scroll, `o` toggles the boxes) when the daemon offers them
+(`procs=` and `sensors=1` in its info). The TUI takes mouse and touch input:
+clicks on footer hints, sort tags and fleet cards act on release, the wheel
+and drags scroll (3 rows in the host view, a card row in the fleet view).
+`--no-mouse` or `mouse = false` in the config leaves the terminal's own
+selection alone. A narrow window too short for every box gets a page that
+scrolls; the fleet view scrolls when its cards do not fit (up to 256 hosts).
 
 `--listen` is an extension (as in vitals-c). It replaces `[api] listen` from
 the config, so a second daemon can serve its own port without changing the
@@ -67,10 +77,16 @@ Development commands (not in the usage text):
 - `fuzz-chunks --from DATA [--out DIR] [-n N] [--seed S]`: mutate real chunks (CRC fixed up) and decode them.
 - `fuzz-wal [-n N] [--seed S]`: replay CRC-valid mutated WALs.
 - `bench-sample [-n N] [--sleep-ms MS]`, `bench-jobs [-n N]`
-- `--dump WxH`, `--dump-ansi WxH` with `--zoom N`, `--jobs`, `--style`, `--fleet`, `--privacy`.
+- `--dump WxH`, `--dump-ansi WxH` with `--zoom N`, `--jobs`, `--style`, `--fleet`, `--privacy`,
+  `--keys STR` (keys and mouse reports applied before the screenshot, e.g.
+  `--keys o` or `--keys $'\e[<65;10;5M'`) and `--scroll N` (page rows, or
+  fleet card rows).
 
-`import-host-telemetry` is not ported: it needs an xz decoder, which the Nim
-standard library does not have. Use the Zig binary for imports.
+`import-host-telemetry` uses `src/xz.nim`, a small xz/LZMA2 decoder written
+for this port (the Nim standard library has none). It verifies what the Zig
+reference's decoder verifies: block header CRC32, reserved bits and sizes,
+each block's CRC32/CRC64/SHA-256, the index and the footer; an archive that
+fails any check or is cut anywhere prints `PATH: ReadFailed` and is skipped.
 
 ## Installed instances
 
@@ -98,9 +114,11 @@ The binary is `~/.local/bin/vitals-nim`. Example:
 `src/` mirrors the Zig modules: `codec`, `store`, `db` (WAL), `series`,
 `config`, `proto`, `daemon`, `status`, `report`, `energy`, `plug`, `collect`
 (`collect_macos` + `darwin`, `collect_linux` + `parse`, `nvml`, `rapl`), `fs`,
-`jobs`, and the TUI (`term`, `graph`, `btheme`, `btop`, `tui`, `tui_classic`,
-`fleet`, `jobsview`). `dev.nim` holds the development commands. Tests are in
-`tests/`.
+`jobs`, `procs`, `sensors`, `importht` (with `xz`), and the TUI (`term`,
+`graph`, `btheme`, `btop`, `tui`, `tuiapp`, `tui_classic`, `fleet`,
+`jobsview`, `panelstate` for the process and sensors boxes, `keys` for
+terminal input and mouse reports, `hits` for click targets and footer hints).
+`dev.nim` holds the development commands. Tests are in `tests/`.
 
 See `docs/COMPARISON.md` for how the Nim version compares with the Zig, Rust,
 Odin and C versions.

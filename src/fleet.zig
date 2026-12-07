@@ -13,6 +13,7 @@ const config = @import("config.zig");
 const graph = @import("graph.zig");
 const btheme = @import("btheme.zig");
 const tui = @import("tui.zig");
+const procs = @import("procs.zig");
 const c = sys.c;
 const Allocator = std.mem.Allocator;
 const Screen = term.Screen;
@@ -21,10 +22,76 @@ const Ink = term.Ink;
 const Hist = tui.Hist;
 const ulen = tui.ulen;
 
-pub const max_hosts = 16;
+/// Hosts the fleet view connects to and shows (more are counted in the
+/// footer); the view scrolls when they do not fit.
+pub const max_hosts = 256;
 const max_gpu_rows = 2;
 
 pub const State = enum { idle, connecting, live, down };
+
+const max_addrs = 8;
+
+/// A name lookup on its own thread, so slow DNS never freezes the UI. The
+/// fleet abandons a lookup it no longer wants; whichever side finishes last
+/// frees it (state: running -> done or abandoned).
+const Resolve = struct {
+    state: std.atomic.Value(u8) = .init(running),
+    host: [256]u8 = undefined,
+    port: [16]u8 = undefined,
+    n: usize = 0,
+    addrs: [max_addrs]c.sockaddr.storage = undefined,
+    lens: [max_addrs]c.socklen_t = undefined,
+    fams: [max_addrs]c_int = undefined,
+
+    const running = 0;
+    const done = 1;
+    const abandoned = 2;
+
+    fn start(hz: [:0]const u8, pz: [:0]const u8) ?*Resolve {
+        const r = std.heap.c_allocator.create(Resolve) catch return null;
+        r.* = .{};
+        @memcpy(r.host[0 .. hz.len + 1], hz.ptr[0 .. hz.len + 1]);
+        @memcpy(r.port[0 .. pz.len + 1], pz.ptr[0 .. pz.len + 1]);
+        const th = std.Thread.spawn(.{}, run, .{r}) catch {
+            // no thread: resolve here (blocking, as before)
+            r.lookup();
+            r.state.store(done, .release);
+            return r;
+        };
+        th.detach();
+        return r;
+    }
+
+    fn lookup(r: *Resolve) void {
+        var hints = std.mem.zeroes(c.addrinfo);
+        hints.socktype = c.SOCK.STREAM;
+        var res: ?*c.addrinfo = null;
+        if (@intFromEnum(c.getaddrinfo(@ptrCast(&r.host), @ptrCast(&r.port), &hints, &res)) != 0) return;
+        defer c.freeaddrinfo(res.?);
+        var it = res;
+        while (it) |ai| : (it = ai.next) {
+            if (r.n == max_addrs) break;
+            const sa = ai.addr orelse continue;
+            if (ai.addrlen > @sizeOf(c.sockaddr.storage)) continue;
+            r.addrs[r.n] = std.mem.zeroes(c.sockaddr.storage);
+            @memcpy(std.mem.asBytes(&r.addrs[r.n])[0..ai.addrlen], @as([*]const u8, @ptrCast(sa))[0..ai.addrlen]);
+            r.lens[r.n] = ai.addrlen;
+            r.fams[r.n] = @intCast(ai.family);
+            r.n += 1;
+        }
+    }
+
+    fn run(r: *Resolve) void {
+        r.lookup();
+        // the fleet gave up on it meanwhile: free it here
+        if (r.state.cmpxchgStrong(running, done, .acq_rel, .acquire) != null) std.heap.c_allocator.destroy(r);
+    }
+
+    /// The fleet no longer wants the answer.
+    fn abandon(r: *Resolve) void {
+        if (r.state.cmpxchgStrong(running, abandoned, .acq_rel, .acquire) != null) std.heap.c_allocator.destroy(r);
+    }
+};
 
 pub const Host = struct {
     name: []const u8,
@@ -33,6 +100,14 @@ pub const Host = struct {
     idx: usize,
     pbuf: [24]u8 = undefined,
     conn: ?proto.Conn = null,
+    /// name lookup in progress (TCP hosts)
+    res: ?*Resolve = null,
+    /// its addresses, tried in order until one connects
+    addrs: [max_addrs]c.sockaddr.storage = undefined,
+    lens: [max_addrs]c.socklen_t = undefined,
+    fams: [max_addrs]c_int = undefined,
+    n_addrs: usize = 0,
+    addr_i: usize = 0,
     /// non-blocking connect in progress
     pend_fd: c.fd_t = -1,
     pend_until_ns: u64 = 0,
@@ -40,6 +115,9 @@ pub const Host = struct {
     dir: tui.Dir,
     info: tui.Info = .{},
     have: bool = false,
+    /// a live frame arrived on the current connection (until then a
+    /// reconnected host is not "live", whatever it showed before)
+    live_seen: bool = false,
     last_t: i64 = 0,
     last_frame_ns: u64 = 0,
     reconnect_at_ns: u64 = 0,
@@ -56,6 +134,11 @@ pub const Host = struct {
     h_gpu: [max_gpu_rows]Hist = @splat(.{}),
     h_ram: Hist = .{},
     h_watts: Hist = .{},
+    /// busiest process (daemons with `procs=` in their info), every 5 s
+    top_name: [32]u8 = undefined,
+    top_len: usize = 0,
+    top_cpu: ?f64 = null,
+    top_req_ns: u64 = 0,
 
     fn label(h: *Host) []const u8 {
         return tui.masked(&h.pbuf, 1, "host ", h.idx + 1, h.info.get("host") orelse h.name);
@@ -69,13 +152,19 @@ pub const Fleet = struct {
     fd_host: [max_hosts]usize = undefined,
     fd_n: usize = 0,
     open_: bool = false,
+    /// hosts in the table beyond max_hosts (named in the footer)
+    extra: usize = 0,
+    /// first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
+    scroll: usize = 0,
+    /// the grid of the last frame (scroll limits, drag step)
+    grid: Grid = .{},
 
     pub fn init(gpa: Allocator, hosts: []const config.Host) !*Fleet {
         const f = try gpa.create(Fleet);
         const n = @min(hosts.len, max_hosts);
         const hs = try gpa.alloc(Host, n);
         for (hosts[0..n], 0..) |h, i| hs[i] = .{ .name = h.name, .addr = h.addr, .idx = i, .dir = tui.Dir.init(gpa) };
-        f.* = .{ .gpa = gpa, .hosts = hs };
+        f.* = .{ .gpa = gpa, .hosts = hs, .extra = hosts.len - n };
         return f;
     }
 
@@ -104,6 +193,8 @@ pub const Fleet = struct {
             h.conn = null;
             if (h.pend_fd >= 0) sys.close(h.pend_fd);
             h.pend_fd = -1;
+            if (h.res) |r| r.abandon();
+            h.res = null;
             h.reconnect_at_ns = 0;
             h.state = .idle;
         }
@@ -131,26 +222,57 @@ pub const Fleet = struct {
         var pb: [16]u8 = undefined;
         const hz = sys.z(&hb, host) catch return f.failed(h);
         const pz = sys.z(&pb, port) catch return f.failed(h);
-        var hints = std.mem.zeroes(c.addrinfo);
-        hints.socktype = c.SOCK.STREAM;
-        var res: ?*c.addrinfo = null;
-        if (@intFromEnum(c.getaddrinfo(hz.ptr, pz.ptr, &hints, &res)) != 0) return f.failed(h);
-        defer c.freeaddrinfo(res.?);
-        const ai = res.?;
-        const fd = c.socket(@intCast(ai.family), c.SOCK.STREAM, 0);
-        if (fd < 0) return f.failed(h);
-        const fl = c.fcntl(fd, c.F.GETFL);
-        _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
-        if (c.connect(fd, ai.addr.?, ai.addrlen) == 0) {
-            _ = c.fcntl(fd, c.F.SETFL, fl);
-            return f.established(h, fd);
+        // resolved again on every attempt (addresses change); the answer is
+        // picked up by tick()
+        h.res = Resolve.start(hz, pz) orelse return f.failed(h);
+        h.pend_until_ns = sys.monoNs() + 10 * std.time.ns_per_s;
+        f.takeResolve(h);
+    }
+
+    /// A finished lookup: connect to its first address.
+    fn takeResolve(f: *Fleet, h: *Host) void {
+        const r = h.res orelse return;
+        if (r.state.load(.acquire) != Resolve.done) return;
+        h.res = null;
+        h.n_addrs = r.n;
+        @memcpy(h.addrs[0..r.n], r.addrs[0..r.n]);
+        @memcpy(h.lens[0..r.n], r.lens[0..r.n]);
+        @memcpy(h.fams[0..r.n], r.fams[0..r.n]);
+        std.heap.c_allocator.destroy(r);
+        h.addr_i = 0;
+        f.connectNext(h);
+    }
+
+    /// Non-blocking connect to the next address of the lookup; every
+    /// address failed: down (retried with backoff).
+    fn connectNext(f: *Fleet, h: *Host) void {
+        while (h.addr_i < h.n_addrs) : (h.addr_i += 1) {
+            const i = h.addr_i;
+            const fd = c.socket(@intCast(h.fams[i]), c.SOCK.STREAM, 0);
+            if (fd < 0) continue;
+            const fl = c.fcntl(fd, c.F.GETFL);
+            _ = c.fcntl(fd, c.F.SETFL, fl | @as(c_int, @bitCast(c.O{ .NONBLOCK = true })));
+            if (c.connect(fd, @ptrCast(&h.addrs[i]), h.lens[i]) == 0) {
+                _ = c.fcntl(fd, c.F.SETFL, fl);
+                return f.established(h, fd);
+            }
+            if (sys.errnoValue() != .INPROGRESS) {
+                sys.close(fd);
+                continue;
+            }
+            h.pend_fd = fd;
+            h.pend_until_ns = sys.monoNs() + 3 * std.time.ns_per_s;
+            return;
         }
-        if (sys.errnoValue() != .INPROGRESS) {
-            sys.close(fd);
-            return f.failed(h);
-        }
-        h.pend_fd = fd;
-        h.pend_until_ns = sys.monoNs() + 3 * std.time.ns_per_s;
+        f.failed(h);
+    }
+
+    /// The pending connect failed or timed out: the next address, if any.
+    fn pendFailed(f: *Fleet, h: *Host) void {
+        if (h.pend_fd >= 0) sys.close(h.pend_fd);
+        h.pend_fd = -1;
+        h.addr_i += 1;
+        f.connectNext(h);
     }
 
     fn established(f: *Fleet, h: *Host, fd: c.fd_t) void {
@@ -163,6 +285,7 @@ pub const Fleet = struct {
         proto.end(&b, at);
         h.conn.?.send(b.items()) catch return f.lost(h);
         h.state = .live;
+        h.live_seen = false;
         h.prefilled = false;
         h.filled = false;
         h.backoff_ms = 0;
@@ -180,6 +303,8 @@ pub const Fleet = struct {
         _ = f;
         if (h.pend_fd >= 0) sys.close(h.pend_fd);
         h.pend_fd = -1;
+        if (h.res) |r| r.abandon();
+        h.res = null;
         schedule(h);
     }
 
@@ -219,7 +344,7 @@ pub const Fleet = struct {
                 var elen: c.socklen_t = @sizeOf(c_int);
                 _ = c.getsockopt(h.pend_fd, c.SOL.SOCKET, c.SO.ERROR, @ptrCast(&err), &elen);
                 if (err != 0 or p.revents & (c.POLL.ERR | c.POLL.HUP | c.POLL.NVAL) != 0) {
-                    f.failed(h);
+                    f.pendFailed(h);
                     continue;
                 }
                 const fd = h.pend_fd;
@@ -251,10 +376,22 @@ pub const Fleet = struct {
         var changed = false;
         for (f.hosts) |*h| {
             if (h.dup) continue;
+            if (h.res != null) {
+                f.takeResolve(h);
+                if (h.res == null) changed = true else if (now >= h.pend_until_ns) {
+                    f.failed(h); // a lookup that does not finish
+                    changed = true;
+                }
+            }
             if (h.pend_fd >= 0 and now >= h.pend_until_ns) {
-                f.failed(h);
+                f.pendFailed(h);
                 changed = true;
             }
+            if (h.conn) |*cn| if (h.have and (h.info.get("procs") orelse @as([]const u8, "")).len > 0 and now -| h.top_req_ns >= 5 * std.time.ns_per_s) {
+                h.top_req_ns = now;
+                const req = [_]u8{ 4, 0, 0, 0, 'p', 0, 1, 0 }; // cpu, n = 1
+                cn.send(&req) catch {};
+            };
             if (h.conn != null) {
                 const quiet = @max(3 * @as(u64, h.interval_s) * std.time.ns_per_s, 10 * std.time.ns_per_s);
                 if (now -| h.last_frame_ns > quiet) {
@@ -279,6 +416,8 @@ pub const Fleet = struct {
         for (f.hosts) |*h| {
             if (h.reconnect_at_ns != 0) t = @min(t, h.reconnect_at_ns -| now);
             if (h.pend_fd >= 0) t = @min(t, h.pend_until_ns -| now);
+            // a lookup is checked for its answer every 50 ms
+            if (h.res != null) t = @min(t, 50 * std.time.ns_per_ms);
         }
         return @intCast(t / std.time.ns_per_ms + 1);
     }
@@ -289,18 +428,23 @@ pub const Fleet = struct {
         const until = sys.monoNs() + ms * std.time.ns_per_ms;
         while (sys.monoNs() < until) {
             var done = true;
+            var resolving = false;
             for (f.hosts) |*h| {
-                if (!h.dup and !(h.have and h.filled) and h.state != .down) done = false;
+                if (!h.dup and !(h.live_seen and h.filled) and h.state != .down) done = false;
+                if (h.res != null) {
+                    f.takeResolve(h);
+                    resolving = resolving or h.res != null;
+                }
             }
             if (done) break;
             var pfds: [max_hosts]c.pollfd = undefined;
             const n = f.fds(&pfds);
-            if (n == 0) break;
-            _ = c.poll(&pfds, @intCast(n), 100);
+            if (n == 0 and !resolving) break;
+            _ = c.poll(&pfds, @intCast(n), if (resolving) 20 else 100);
             _ = f.handle(pfds[0..n]);
             // only pending-connect timeouts here: no reconnects in a dump
             const now = sys.monoNs();
-            for (f.hosts) |*h| if (h.pend_fd >= 0 and now >= h.pend_until_ns) f.failed(h);
+            for (f.hosts) |*h| if (h.pend_fd >= 0 and now >= h.pend_until_ns) f.pendFailed(h);
         }
     }
 
@@ -316,16 +460,32 @@ pub const Fleet = struct {
                 },
                 'L' => onLive(h, fr.payload) catch {},
                 'R' => f.onResult(h, fr.payload),
+                'P' => onTop(h, fr.payload),
                 'I' => {
                     h.info.set(fr.payload);
                     if (h.info.num("interval")) |iv| h.interval_s = @intCast(@max(1, sys.clampUsize(iv, 3600)));
-                    f.markDup(h);
+                    f.markDups();
                     // a duplicate's connection is closed: `cn` is gone
                     if (h.conn == null) return;
                 },
                 else => {},
             }
         }
+    }
+
+    fn onTop(h: *Host, payload: []const u8) void {
+        var hdr: procs.Header = .{};
+        var rows: [1]procs.Row = undefined;
+        if (procs.parse(payload, &hdr, &rows) == 0) {
+            h.top_len = 0;
+            return;
+        }
+        // 32 characters, then at most 32 bytes ending on a character
+        // boundary (a daemon other than ours may send any name)
+        const n = sys.utf8Prefix(tui.ucut(rows[0].name, h.top_name.len), h.top_name.len).len;
+        @memcpy(h.top_name[0..n], rows[0].name[0..n]);
+        h.top_len = n;
+        h.top_cpu = rows[0].cpu;
     }
 
     /// Ask for the last few minutes so the histories start full (the
@@ -391,19 +551,30 @@ pub const Fleet = struct {
         h.filled = true;
     }
 
-    /// Hide a host that reports the same name as an earlier, visible one.
-    fn markDup(f: *Fleet, h: *Host) void {
-        const name = h.info.get("host") orelse return;
-        for (f.hosts) |*o| {
-            if (o == h) break;
-            if (o.dup) continue;
-            const on = o.info.get("host") orelse continue;
-            if (std.mem.eql(u8, on, name)) {
-                h.dup = true;
-                if (h.conn) |*cn| cn.deinit();
-                h.conn = null;
-                h.state = .idle;
-                return;
+    /// Hide every host that reports the same name as an earlier, visible
+    /// one. Run over all hosts after each info frame, so the earlier entry
+    /// wins whichever host answers first.
+    fn markDups(f: *Fleet) void {
+        for (f.hosts, 0..) |*h, i| {
+            if (h.dup) continue;
+            const name = h.info.get("host") orelse continue;
+            for (f.hosts[0..i]) |*o| {
+                if (o.dup) continue;
+                const on = o.info.get("host") orelse continue;
+                if (std.mem.eql(u8, on, name)) {
+                    // hidden for good: drop its connection, and a reconnect
+                    // in progress (its info is kept from the last connection)
+                    h.dup = true;
+                    if (h.conn) |*cn| cn.deinit();
+                    h.conn = null;
+                    if (h.pend_fd >= 0) sys.close(h.pend_fd);
+                    h.pend_fd = -1;
+                    if (h.res) |r| r.abandon();
+                    h.res = null;
+                    h.reconnect_at_ns = 0;
+                    h.state = .idle;
+                    break;
+                }
             }
         }
     }
@@ -431,6 +602,7 @@ pub const Fleet = struct {
         }
         h.last_t = t;
         h.have = true;
+        h.live_seen = true;
         pushHist(h);
     }
 };
@@ -604,8 +776,67 @@ fn boxInk(i: usize) Ink {
 
 const superscript = [_][]const u8{ "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹" };
 
+/// Smallest card that shows CPU, RAM and the info line (border included):
+/// below it the view scrolls instead of squeezing the cards.
+pub const card_min = 5;
+
+/// Cards in a grid: `cols` per row, `rows` rows in all, `vis` of them on
+/// screen from row `first`; `avail` rows for the cards (the rest is the
+/// footer). Scrolls when every row does not fit at card_min.
+pub const Grid = struct {
+    cols: usize = 1,
+    rows: usize = 0,
+    vis: usize = 0,
+    first: usize = 0,
+    avail: usize = 0,
+    footer: bool = false,
+
+    pub fn scrolls(g: Grid) bool {
+        return g.vis < g.rows;
+    }
+    pub fn maxFirst(g: Grid) usize {
+        return g.rows - g.vis;
+    }
+    /// Height of visible row `ri` (rows share the space, the first ones
+    /// get the remainder).
+    pub fn rowH(g: Grid, ri: usize) usize {
+        if (g.vis == 0) return 0;
+        return g.avail / g.vis + @as(usize, if (ri < g.avail % g.vis) 1 else 0);
+    }
+    /// Hosts above and below the visible rows.
+    pub fn above(g: Grid) usize {
+        return g.first * g.cols;
+    }
+    pub fn below(g: Grid, n: usize) usize {
+        return n -| (g.first + g.vis) * g.cols;
+    }
+};
+
+pub fn gridFor(w: usize, h: usize, n: usize, scroll: usize) Grid {
+    // columns: in a short pane (under 24 rows) the hosts sit side by side,
+    // as many as get 32 columns each, like the host view's strip; otherwise
+    // two on wide screens, or when one column would leave boxes shorter
+    // than their content
+    var g = Grid{ .footer = h >= 12 };
+    g.avail = if (g.footer) h - 1 else h;
+    g.cols = if (n == 0) 1 else if (h < 24) std.math.clamp(w / 32, 1, n) else if (n >= 2 and (w >= 160 or (w >= 100 and g.avail / n < 6))) 2 else 1;
+    g.rows = (n + g.cols - 1) / g.cols;
+    g.vis = g.rows;
+    if (g.rows > 0 and g.avail / g.rows < card_min) {
+        // a short pane that scrolls gets a footer row for the "more" counts
+        if (!g.footer and h >= 4) {
+            g.footer = true;
+            g.avail = h - 1;
+        }
+        g.vis = std.math.clamp(g.avail / card_min, 1, g.rows);
+    }
+    g.first = @min(scroll, g.rows - g.vis);
+    return g;
+}
+
 /// The whole fleet view: boxes in a grid, then the footer (or `status`).
-pub fn draw(f: *Fleet, s: *Screen, status: []const u8) void {
+/// Clickable things (cards, the footer's keys and "more" counts) go to `hits`.
+pub fn draw(f: *Fleet, s: *Screen, status: []const u8, hits: ?*tui.Hits) void {
     var vis: [max_hosts]*Host = undefined;
     var nv: usize = 0;
     for (f.hosts) |*h| {
@@ -613,45 +844,53 @@ pub fn draw(f: *Fleet, s: *Screen, status: []const u8) void {
         vis[nv] = h;
         nv += 1;
     }
-    // short panes (as the host view's strip) give the footer row to the boxes
-    const footer = s.h >= 12;
-    const avail_h = if (footer) s.h -| 1 else s.h;
-    var shown = nv;
-    // columns: in a short pane (under 24 rows) the hosts sit side by side,
-    // as many as get 32 columns each, like the host view's strip; otherwise
-    // two on wide screens, or when one column would leave boxes shorter
-    // than their content
-    const cols: usize = if (nv == 0) 1 else if (s.h < 24) std.math.clamp(s.w / 32, 1, nv) else if (nv >= 2 and (s.w >= 160 or (s.w >= 100 and avail_h / nv < 6))) 2 else 1;
-    var rows = (shown + cols - 1) / @max(cols, 1);
-    // drop hosts that do not fit (each box needs 3 rows)
-    while (rows > 0 and avail_h / rows < 3) {
-        shown -= @min(shown, cols);
-        rows = (shown + cols - 1) / cols;
-    }
+    const g = gridFor(s.w, s.h, nv, f.scroll);
+    f.grid = g;
+    f.scroll = g.first;
     var y: usize = 0;
-    for (0..rows) |ri| {
-        const bh = avail_h / rows + @as(usize, if (ri < avail_h % rows) 1 else 0);
-        const first = ri * cols;
-        const in_row = @min(cols, shown - first);
+    for (0..g.vis) |vi| {
+        const ri = g.first + vi;
+        const bh = g.rowH(vi);
+        const first = ri * g.cols;
+        const in_row = @min(g.cols, nv - first);
         var x: usize = 0;
         for (0..in_row) |ci| {
             const bw = s.w / in_row + @as(usize, if (ci < s.w % in_row) 1 else 0);
-            hostBox(s, .{ .x = x, .y = y, .w = bw, .h = bh }, vis[first + ci], first + ci);
+            const h = vis[first + ci];
+            hostBox(s, .{ .x = x, .y = y, .w = bw, .h = bh }, h, first + ci);
+            if (hits) |ht| _ = ht.add(x, y, bw, bh, .{ .host = h.idx });
             x += bw;
         }
         y += bh;
     }
     // footer
-    if (footer) {
+    if (g.footer) {
         const fy = s.h - 1;
+        var ab: [24]u8 = undefined;
+        var bb: [24]u8 = undefined;
+        const up = g.above();
+        const down = g.below(nv);
+        // only while there is something to scroll to; kept in view (the
+        // other hints, or a status message, give way to them)
+        const more = [_]tui.Hint{
+            .{ .t = if (up > 0) fmt(&ab, "▲ {d} more", .{up}) else "", .act = .{ .nav = .page_up } },
+            .{ .t = if (down > 0) fmt(&bb, "▼ {d} more", .{down}) else "", .act = .{ .nav = .page_down } },
+        };
         if (status.len > 0) {
-            _ = s.text(0, fy, status, st(T().available.e), s.w);
+            tui.hintLine(s, fy, s.w, &(.{tui.Hint{ .t = status, .st = st(T().available.e) }} ++ more), 1, hits);
         } else {
-            var b: [160]u8 = undefined;
-            var mb: [24]u8 = undefined;
-            const more: []const u8 = if (shown < nv) fmt(&mb, " · +{d} not shown", .{nv - shown}) else "";
-            const t = fmt(&b, "q quits · f host view · 1-{d} open a host · {d} hosts{s}", .{ @max(@min(f.hosts.len, 9), 1), nv, more });
-            _ = s.text(0, fy, t, Style.dim_, s.w);
+            var nb: [24]u8 = undefined;
+            var hb: [24]u8 = undefined;
+            var mb: [32]u8 = undefined;
+            const segs = [_]tui.Hint{
+                .{ .t = "q quits" },
+                .{ .t = "f host view", .act = .{ .key = 'f' } },
+                .{ .t = fmt(&nb, "1-{d} open a host", .{@max(@min(f.hosts.len, 9), 1)}) },
+                .{ .t = fmt(&hb, "{d} hosts", .{nv}) },
+                // past the fleet's max_hosts: counted, never shown
+                .{ .t = if (f.extra > 0) fmt(&mb, "+{d} not shown", .{f.extra}) else "" },
+            } ++ more;
+            tui.hintLine(s, fy, s.w, &segs, segs.len - 2, hits);
         }
     }
     paintTheme(s);
@@ -660,10 +899,10 @@ pub fn draw(f: *Fleet, s: *Screen, status: []const u8) void {
 fn stateLabel(h: *const Host, buf: []u8) struct { t: []const u8, warn: bool } {
     const now = sys.monoNs();
     return switch (h.state) {
-        .live => if (h.have) blk: {
+        .live => if (h.have and h.live_seen) blk: {
             const age = (now -| h.last_frame_ns) / std.time.ns_per_s;
             break :blk if (age > 2 * @as(u64, h.interval_s)) .{ .t = fmt(buf, "{d}s ago", .{age}), .warn = true } else .{ .t = "live", .warn = false };
-        } else .{ .t = "loading…", .warn = false },
+        } else if (h.have) .{ .t = "reconnected · waiting…", .warn = true } else .{ .t = "loading…", .warn = false },
         .connecting => .{ .t = "connecting…", .warn = false },
         .idle => .{ .t = if (h.have) "paused" else "", .warn = false },
         .down => blk: {
@@ -865,8 +1104,8 @@ fn ramRow(g: Reg, d: *const tui.Dir) void {
 /// fit are left out.
 fn infoRow(g: Reg, h: *Host) void {
     const d = &h.dir;
-    var bufs: [4][48]u8 = undefined;
-    var parts: [4][]const u8 = undefined;
+    var bufs: [5][48]u8 = undefined;
+    var parts: [5][]const u8 = undefined;
     var np: usize = 0;
     // network: physical interfaces only (as the main view's totals)
     var rx: f64 = 0;
@@ -910,6 +1149,11 @@ fn infoRow(g: Reg, h: *Host) void {
         parts[np] = fmt(&bufs[np], "load {d:.1}", .{l});
         np += 1;
     }
+    // the busiest process (its name hidden at privacy 2)
+    if (h.top_len > 0) if (h.top_cpu) |cpu| {
+        parts[np] = if (tui.privacy >= 2) fmt(&bufs[np], "top {d:.0}%", .{cpu}) else fmt(&bufs[np], "top {s} {d:.0}%", .{ h.top_name[0..h.top_len], cpu });
+        np += 1;
+    };
     var x: usize = 0;
     for (parts[0..np], 0..) |t, i| {
         const sep: usize = if (i > 0) 3 else 0;
@@ -942,6 +1186,7 @@ fn fakeHost(gpa: Allocator, f: *Fleet, i: usize, kind: u8) !void {
     else
         "host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n");
     h.have = true;
+    h.live_seen = true;
     h.state = .live;
     h.last_frame_ns = sys.monoNs();
     for (0..300) |_| pushHist(h);
@@ -970,7 +1215,7 @@ test "fleet layout writes stay inside the screen at every size" {
         try s.resize(sz[0], sz[1]);
         s.clear();
         s.clipped = 0;
-        draw(f, &s, "");
+        draw(f, &s, "", null);
         if (s.clipped != 0) std.debug.print("fleet clipped at {d}x{d}: {d}\n", .{ sz[0], sz[1], s.clipped });
         try testing.expectEqual(@as(usize, 0), s.clipped);
     }
@@ -1045,14 +1290,54 @@ test "fleet survives hostile and truncated frames" {
     for ([_][2]usize{ .{ 120, 40 }, .{ 50, 20 }, .{ 23, 9 } }) |sz| {
         try s.resize(sz[0], sz[1]);
         s.clear();
-        draw(f, &s, "");
+        draw(f, &s, "", null);
     }
     // a cut directory keeps only whole entries
     for (1..d.len()) |cut| {
         try feedHost(f, h, &.{ .{ .ty = 'D', .p = d.items()[0..cut] }, .{ .ty = 'L', .p = l.items() } });
         for (h.dir.names) |n| _ = n.len;
         s.clear();
-        draw(f, &s, "");
+        draw(f, &s, "", null);
+    }
+}
+
+test "fleet: the top process name is cut to 32 bytes on a character boundary" {
+    // regression: ucut counted characters, so 20 × "Ä" (40 bytes) overran
+    // the 32-byte top_name ("index out of bounds: index 40, len 32")
+    const gpa = testing.allocator;
+    const hosts = [_]config.Host{.{ .name = "local", .addr = "/x" }};
+    const f = try Fleet.init(gpa, &hosts);
+    defer f.deinit();
+    defer dropConns(f);
+    const h = &f.hosts[0];
+    const cases = [_]struct { name: []const u8, want: []const u8 }{
+        .{ .name = sys.repeat("\u{c4}", 20), .want = sys.repeat("\u{c4}", 16) }, // 2-byte: 32 bytes exactly
+        .{ .name = sys.repeat("\u{20ac}", 20), .want = sys.repeat("\u{20ac}", 10) }, // 3-byte: 30, not 33
+        .{ .name = sys.repeat("\u{1f600}", 9), .want = sys.repeat("\u{1f600}", 8) }, // 4-byte: 32
+        .{ .name = sys.repeat("a", 40), .want = sys.repeat("a", 32) },
+        .{ .name = sys.repeat("x", 31) ++ "\u{c4}", .want = sys.repeat("x", 31) }, // a character straddling byte 32
+        .{ .name = "short \u{c4}", .want = "short \u{c4}" },
+    };
+    for (cases) |cs| {
+        var b: [256]u8 = undefined;
+        const p = try std.fmt.bufPrint(&b, "sort=cpu\n\n1\troot\t50\t\t\t\t\t\t\t{s}\t\n", .{cs.name});
+        try feedHost(f, h, &.{.{ .ty = 'P', .p = p }});
+        try testing.expectEqualStrings(cs.want, h.top_name[0..h.top_len]);
+    }
+}
+
+test "fleet: duplicate hosts do not depend on which info frame arrives first" {
+    // regression (RC3): the later entry's info arriving first left both shown
+    const gpa = testing.allocator;
+    const hosts = [_]config.Host{ .{ .name = "local", .addr = "/x" }, .{ .name = "mac", .addr = "/y" }, .{ .name = "other", .addr = "/z" } };
+    for ([_][3]usize{ .{ 0, 1, 2 }, .{ 1, 0, 2 }, .{ 2, 1, 0 }, .{ 1, 2, 0 } }) |order| {
+        const f = try Fleet.init(gpa, &hosts);
+        defer f.deinit();
+        defer dropConns(f);
+        const names = [_][]const u8{ "host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n" };
+        for (order) |i| try feedHost(f, &f.hosts[i], &.{.{ .ty = 'I', .p = names[i] }});
+        try testing.expect(!f.hosts[0].dup and f.hosts[1].dup and !f.hosts[2].dup);
+        try testing.expect(f.hosts[1].conn == null);
     }
 }
 
@@ -1063,6 +1348,216 @@ test "fleet hides a host that reports the same name as an earlier one" {
     defer f.deinit();
     f.hosts[0].info.set("host=MacBookPro\n");
     f.hosts[1].info.set("host=MacBookPro\n");
-    f.markDup(&f.hosts[1]);
+    f.markDups();
     try testing.expect(!f.hosts[0].dup and f.hosts[1].dup);
+}
+
+test "fleet: a reconnected host is not live before its first live frame" {
+    // regression: established() marked the host live with the old values
+    const gpa = testing.allocator;
+    sys.ignoreSigpipe();
+    const hosts = [_]config.Host{.{ .name = "gpu-box", .addr = "127.0.0.1:1" }};
+    const f = try Fleet.init(gpa, &hosts);
+    defer f.deinit();
+    try fakeHost(gpa, f, 0, 'g');
+    const h = &f.hosts[0];
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("live", stateLabel(h, &buf).t);
+    var fds: [2]c.fd_t = undefined;
+    try testing.expectEqual(@as(c_int, 0), std.c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+    defer sys.close(fds[1]);
+    f.lost(h);
+    f.established(h, fds[0]);
+    const sl = stateLabel(h, &buf);
+    try testing.expect(!std.mem.eql(u8, sl.t, "live"));
+    try testing.expect(sl.warn);
+    var live: [10]u8 = undefined;
+    std.mem.writeInt(i64, live[0..8], 1, .little);
+    std.mem.writeInt(u16, live[8..10], 0, .little);
+    try Fleet.onLive(h, &live);
+    try testing.expectEqualStrings("live", stateLabel(h, &buf).t);
+}
+
+test "fleet tries every address of a host, not only the first" {
+    // regression: fleet used the first getaddrinfo result only; a name
+    // resolving to ::1 first failed while the daemon listened on 127.0.0.1
+    const gpa = testing.allocator;
+    const lfd = c.socket(c.AF.INET, c.SOCK.STREAM, 0);
+    defer sys.close(lfd);
+    var sa = std.mem.zeroes(c.sockaddr.in);
+    sa.family = c.AF.INET;
+    sa.addr = std.mem.nativeToBig(u32, 0x7f000001);
+    try testing.expectEqual(@as(c_int, 0), c.bind(lfd, @ptrCast(&sa), @sizeOf(c.sockaddr.in)));
+    try testing.expectEqual(@as(c_int, 0), c.listen(lfd, 4));
+    var sl: c.socklen_t = @sizeOf(c.sockaddr.in);
+    _ = c.getsockname(lfd, @ptrCast(&sa), &sl);
+    // a closed port on ::1 (or no IPv6 at all), then the listener
+    var sa6 = std.mem.zeroes(c.sockaddr.in6);
+    sa6.family = c.AF.INET6;
+    sa6.port = sa.port;
+    sa6.addr[15] = 1;
+    const hosts = [_]config.Host{.{ .name = "x", .addr = "localhost:1" }};
+    const f = try Fleet.init(gpa, &hosts);
+    defer f.deinit();
+    f.open_ = true;
+    const h = &f.hosts[0];
+    h.n_addrs = 2;
+    h.addrs[0] = std.mem.zeroes(c.sockaddr.storage);
+    @memcpy(std.mem.asBytes(&h.addrs[0])[0..@sizeOf(c.sockaddr.in6)], std.mem.asBytes(&sa6));
+    h.lens[0] = @sizeOf(c.sockaddr.in6);
+    h.fams[0] = c.AF.INET6;
+    h.addrs[1] = std.mem.zeroes(c.sockaddr.storage);
+    @memcpy(std.mem.asBytes(&h.addrs[1])[0..@sizeOf(c.sockaddr.in)], std.mem.asBytes(&sa));
+    h.lens[1] = @sizeOf(c.sockaddr.in);
+    h.fams[1] = c.AF.INET;
+    h.addr_i = 0;
+    h.state = .connecting;
+    f.connectNext(h);
+    const until = sys.monoNs() + 3 * std.time.ns_per_s;
+    while (h.conn == null and h.state != .down and sys.monoNs() < until) {
+        var pfds: [max_hosts]c.pollfd = undefined;
+        const n = f.fds(&pfds);
+        if (n == 0) break;
+        _ = c.poll(&pfds, @intCast(n), 100);
+        _ = f.handle(pfds[0..n]);
+    }
+    try testing.expect(h.conn != null);
+    try testing.expectEqual(State.live, h.state);
+    try testing.expectEqual(@as(usize, 1), h.addr_i);
+}
+
+test "fleet: lookups run off the UI thread and resolve numeric hosts" {
+    const gpa = testing.allocator;
+    const hosts = [_]config.Host{ .{ .name = "a", .addr = "127.0.0.1:1" }, .{ .name = "b", .addr = "127.0.0.1:2" } };
+    const f = try Fleet.init(gpa, &hosts);
+    defer f.deinit();
+    f.open();
+    const until = sys.monoNs() + 5 * std.time.ns_per_s;
+    while ((f.hosts[0].state != .down or f.hosts[1].state != .down) and sys.monoNs() < until) {
+        var pfds: [max_hosts]c.pollfd = undefined;
+        const n = f.fds(&pfds);
+        _ = c.poll(&pfds, @intCast(n), 20);
+        _ = f.handle(pfds[0..n]);
+        _ = f.tick();
+    }
+    // port 1 and 2 on localhost refuse: both down, lookups freed
+    try testing.expectEqual(State.down, f.hosts[0].state);
+    try testing.expect(f.hosts[0].res == null);
+    // closing with a lookup in flight abandons it (freed by its thread)
+    f.hosts[1].reconnect_at_ns = 1;
+    _ = f.tick();
+    f.close();
+    try testing.expect(f.hosts[1].res == null);
+}
+
+fn screenLine(s: *const Screen, y: usize, buf: []u8) []const u8 {
+    var n: usize = 0;
+    for (s.back[y * s.w ..][0..s.w]) |cl| n += std.unicode.utf8Encode(cl.ch, buf[n..]) catch 0;
+    return buf[0..n];
+}
+
+test "fleet scroll math: every host reachable, cards never squeezed" {
+    const t = testing;
+    const sizes = [_][2]usize{ .{ 40, 80 }, .{ 80, 24 }, .{ 120, 40 }, .{ 200, 60 }, .{ 50, 100 }, .{ 60, 40 }, .{ 100, 10 }, .{ 30, 5 } };
+    for ([_]usize{ 1, 16, 40, 100 }) |n| for (sizes) |sz| {
+        const g0 = gridFor(sz[0], sz[1], n, 0);
+        try t.expect(g0.vis >= 1 and g0.vis <= g0.rows);
+        try t.expect(g0.rows * g0.cols >= n and (g0.rows - 1) * g0.cols < n);
+        // the rows shown share the space exactly
+        var sum: usize = 0;
+        for (0..g0.vis) |r| sum += g0.rowH(r);
+        try t.expectEqual(g0.avail, sum);
+        if (g0.scrolls()) {
+            // scrolling instead of squeezing: every card gets card_min
+            if (g0.avail >= card_min) try t.expect(g0.rowH(g0.vis - 1) >= card_min);
+            try t.expect(g0.footer); // the "more" counts have a row
+            try t.expectEqual(@as(usize, 0), g0.above());
+            try t.expect(g0.below(n) > 0);
+            // scrolled to the end: the last host is shown, nothing below
+            const ge = gridFor(sz[0], sz[1], n, 1 << 20);
+            try t.expectEqual(ge.rows - ge.vis, ge.first);
+            try t.expectEqual(@as(usize, 0), ge.below(n));
+            try t.expect(ge.above() > 0);
+            // above + shown + below = every host, at every offset
+            for (0..ge.first + 1) |sc| {
+                const g = gridFor(sz[0], sz[1], n, sc);
+                const shown = @min(n, (g.first + g.vis) * g.cols) - g.first * g.cols;
+                try t.expectEqual(n, g.above() + shown + g.below(n));
+            }
+        } else {
+            try t.expectEqual(@as(usize, 0), g0.below(n));
+            if (g0.avail >= card_min * g0.rows) try t.expect(g0.rowH(g0.vis - 1) >= card_min);
+        }
+    };
+    // one host never scrolls; a hundred do where one column holds few
+    try t.expect(!gridFor(80, 24, 1, 0).scrolls());
+    try t.expect(!gridFor(200, 60, 16, 0).scrolls());
+    const g = gridFor(80, 24, 100, 0);
+    try t.expectEqual(@as(usize, 1), g.cols);
+    try t.expectEqual(@as(usize, 4), g.vis); // 23 rows / 5
+    try t.expectEqual(@as(usize, 96), gridFor(80, 24, 100, 99).first);
+    try t.expectEqual(@as(usize, 2), gridFor(200, 60, 100, 0).cols);
+}
+
+test "fleet scrolls past 16 hosts: counts only when there is more, cards clickable" {
+    const t = testing;
+    const gpa = t.allocator;
+    var hosts: [100]config.Host = undefined;
+    var names: [100][8]u8 = undefined;
+    for (&hosts, 0..) |*h, i| h.* = .{ .name = fmt(&names[i], "h{d}", .{i}), .addr = "/nonexistent" };
+    for ([_]usize{ 1, 16, 40, 100 }) |n| {
+        const f = try Fleet.init(gpa, hosts[0..n]);
+        defer f.deinit();
+        try t.expectEqual(@as(usize, 0), f.extra);
+        for (0..n) |i| try fakeHost(gpa, f, i, if (i % 3 == 0) 'g' else if (i % 3 == 1) 'n' else 'x');
+        var s = Screen{ .gpa = gpa };
+        defer s.deinit();
+        for ([_][2]usize{ .{ 40, 80 }, .{ 80, 24 }, .{ 120, 40 }, .{ 200, 60 } }) |sz| {
+            try s.resize(sz[0], sz[1]);
+            f.scroll = 0;
+            var sc: usize = 0;
+            while (true) : (sc += 1) {
+                f.scroll = sc;
+                s.clear();
+                s.clipped = 0;
+                var hits = tui.Hits{};
+                draw(f, &s, "", &hits);
+                try t.expectEqual(@as(usize, 0), s.clipped);
+                const g = f.grid;
+                var lb: [1600]u8 = undefined;
+                const foot = screenLine(&s, s.h - 1, &lb);
+                // no misleading UI: a count only when it scrolls somewhere
+                try t.expectEqual(g.above() > 0, std.mem.indexOf(u8, foot, "▲") != null);
+                try t.expectEqual(g.below(n) > 0, std.mem.indexOf(u8, foot, "▼") != null);
+                try t.expect(std.mem.indexOf(u8, foot, "not shown") == null);
+                // the top-left card is the first host of the first row shown
+                try t.expectEqual(@as(?tui.Act, .{ .host = g.first * g.cols }), hits.at(1, 1));
+                if (g.below(n) > 0) try t.expect(hits.has(.{ .nav = .page_down }));
+                if (g.above() > 0) try t.expect(hits.has(.{ .nav = .page_up }));
+                // a hint is clickable exactly when it is shown whole
+                try t.expectEqual(std.mem.indexOf(u8, foot, "f host view") != null, hits.has(.{ .key = 'f' }));
+                if (sc >= g.first and sc > 0 or !g.scrolls()) break;
+            }
+            if (n == 100) try t.expect(f.grid.scrolls());
+        }
+    }
+}
+
+test "fleet footer counts hosts past the ones it can show" {
+    // regression: hosts past the cap were dropped without a word
+    const gpa = testing.allocator;
+    const n = max_hosts + 4;
+    const hosts = try gpa.alloc(config.Host, n);
+    defer gpa.free(hosts);
+    for (hosts) |*h| h.* = .{ .name = "h", .addr = "/nonexistent" };
+    const f = try Fleet.init(gpa, hosts);
+    defer f.deinit();
+    try testing.expectEqual(@as(usize, 4), f.extra);
+    var s = Screen{ .gpa = gpa };
+    defer s.deinit();
+    try s.resize(200, 60);
+    s.clear();
+    draw(f, &s, "", null);
+    var line: [1600]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, screenLine(&s, s.h - 1, &line), "+4 not shown") != null);
 }

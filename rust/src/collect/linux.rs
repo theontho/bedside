@@ -7,6 +7,7 @@ use super::rapl::{Mode, Rapl};
 use super::fs::Fs;
 use super::{Shared, agent_kind, clean_cpu_name};
 use crate::series::{Registry, Sample};
+use crate::sensors::{self, Hwmon};
 use crate::sys;
 use std::fs::File;
 use std::io;
@@ -147,6 +148,12 @@ pub struct Linux {
     core_ids: Vec<u32>,
     profile_on: bool,
     prof_ns: [u64; 9],
+    /// every hwmon reading, for the sensors panel; board temperatures and
+    /// chassis fans also become series (t.board, fan.N)
+    hw: Hwmon,
+    board_id: Option<u32>,
+    fan_ids: Vec<(u32, usize)>,
+    batt_id: Option<u32>,
 }
 
 fn open(path: impl AsRef<Path>) -> Option<File> {
@@ -237,6 +244,10 @@ impl Linux {
             core_ids: vec![0; MAX_CORES],
             profile_on: false,
             prof_ns: [0; 9],
+            hw: Hwmon::default(),
+            board_id: None,
+            fan_ids: Vec::new(),
+            batt_id: None,
         };
         l.register_fixed(reg);
         l.read_cpu_name();
@@ -406,6 +417,55 @@ impl Linux {
         self.ct_scanned = true; // coretemp inputs are fixed; map them once
         self.scan_zram(reg);
         self.scan_amd(reg);
+        self.scan_sensors(reg);
+    }
+
+    /// Board temperatures and chassis fans become series (t.board, fan.N);
+    /// a battery gives batt.w. The rest of hwmon is read only for the panel.
+    fn scan_sensors(&mut self, reg: &mut Registry) {
+        self.hw.scan();
+        self.hw.scan_ns = sys::mono_ns();
+        self.fan_ids.clear();
+        for (i, it) in self.hw.items.iter().enumerate() {
+            if it.board && self.board_id.is_none() {
+                self.board_id = Some(reg.add("t.board", 1));
+            }
+            if it.kind == sensors::Kind::Fan && it.group == "fans" && self.fan_ids.len() < 16 {
+                self.fan_ids.push((reg.add(&format!("fan.{}", self.fan_ids.len()), 1), i));
+            }
+        }
+        if self.batt_id.is_none() && sensors::linux_battery().is_some() {
+            self.batt_id = Some(reg.add("batt.w", 10));
+        }
+    }
+
+    /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`).
+    pub fn sensor_list(&mut self, reg: &Registry, s: &Sample, out: &mut String) {
+        let sval = |id: u32| super::sval(reg, s, id);
+        self.hw.refresh_all(sys::mono_ns());
+        self.hw.write(out);
+        if self.rapl.mode != Mode::None {
+            sensors::write_row(out, "cpu", "CPU package", "W", sval(self.id.pkg), None);
+            sensors::write_row(out, "cpu", "CPU cores", "W", sval(self.id.core), None);
+        }
+        if let Some(nv) = &self.nv {
+            for i in 0..nv.n() {
+                let ids = self.nv_ids[i];
+                let name = nv.dev_name(i);
+                sensors::write_row(out, "gpu", &format!("{name} temperature"), "C", sval(ids[6]), None);
+                sensors::write_row(out, "gpu", &format!("{name} fan"), "%", sval(ids[10]), Some(100.0));
+                sensors::write_row(out, "gpu", &format!("{name} power"), "W", sval(ids[4]), sval(ids[5]));
+            }
+        }
+        for a in self.amd.iter().filter(|a| a.apu) {
+            sensors::write_row(out, "power", "APU package", "W", sval(a.ids[5]), None);
+            sensors::write_row(out, "power", "APU CPU", "W", sval(a.ids[6]), None);
+            sensors::write_row(out, "power", "APU SoC", "W", sval(a.ids[7]), None);
+            sensors::write_row(out, "power", "APU GFX", "W", sval(a.ids[8]), None);
+        }
+        if let Some(b) = sensors::linux_battery() {
+            b.write(out);
+        }
     }
 
     fn scan_disks(&mut self, reg: &mut Registry) {
@@ -613,7 +673,7 @@ impl Linux {
             if slow_tick || t.last.is_none() || t.name == "cpu" {
                 let mut b = [0u8; 64];
                 if let Some(v) = pread_all(&t.file, &mut b).and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?)) {
-                    t.last = Some((v + 500).div_euclid(1000));
+                    t.last = Some(v.saturating_add(500).div_euclid(1000));
                 }
             }
             if let Some(v) = t.last {
@@ -628,7 +688,7 @@ impl Linux {
                 let mut b = [0u8; 64];
                 self.ct_last[k] = pread_all(f, &mut b)
                     .and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?))
-                    .map(|v| (v + 500).div_euclid(1000));
+                    .map(|v| v.saturating_add(500).div_euclid(1000));
             }
             if !self.freq.is_empty() || self.f_cpuinfo.is_some() {
                 self.mhz_last = self.read_mhz(&mut buf);
@@ -643,6 +703,24 @@ impl Linux {
         }
         if let Some(v) = self.mhz_last {
             s.set_f(self.id.mhz, 1, v);
+        }
+        if slow_tick {
+            self.hw.refresh_stored();
+        }
+        if let Some(bid) = self.board_id
+            && let Some(v) = self.hw.board_max()
+        {
+            s.set(bid, v.round() as i64);
+        }
+        for &(id, item) in &self.fan_ids {
+            if let Some(v) = self.hw.value_at(item) {
+                s.set(id, v.round() as i64);
+            }
+        }
+        if let Some(bid) = self.batt_id
+            && let Some(w) = sensors::linux_battery().and_then(|b| b.watts)
+        {
+            s.set_f(bid, 10, w);
         }
         self.mark(0, &mut pt);
 
@@ -679,6 +757,9 @@ impl Linux {
 
     fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64) {
         let id = &self.id;
+        // a failed /proc/stat read must not leave the last busy figure to be
+        // counted again in job energy
+        self.shared.busy_us = 0.0;
         if let Some(text) = read_text(&self.f_stat, buf) {
             let st = parse::parse_stat(text, &mut self.cores_cur);
             for i in self.ncores..st.ncores {
@@ -706,8 +787,8 @@ impl Linux {
             self.total_prev = Some(st.total);
             self.ncores = st.ncores;
             std::mem::swap(&mut self.cores_prev, &mut self.cores_cur);
-            s.set(id.run, st.procs_running as i64);
-            s.set(id.blk, st.procs_blocked as i64);
+            s.set(id.run, st.procs_running.min(i64::MAX as u64) as i64);
+            s.set(id.blk, st.procs_blocked.min(i64::MAX as u64) as i64);
             if let Some(fp) = self.forks_prev
                 && dt > 0.0
             {
@@ -744,11 +825,11 @@ impl Linux {
         if let Some(text) = read_text(&self.f_mem, buf) {
             let m = parse::parse_meminfo(text);
             meminfo = Some(m);
-            let mib = |kb: u64| ((kb + 512) / 1024) as i64;
+            let mib = |kb: u64| (kb.saturating_add(512) / 1024) as i64;
             s.set(id.mtotal, mib(m.total));
             s.set(id.mavail, mib(m.available));
             s.set(id.mused, mib(m.total.saturating_sub(m.available)));
-            s.set(id.mcache, mib(m.buffers + m.cached + m.sreclaimable));
+            s.set(id.mcache, mib(m.buffers.saturating_add(m.cached).saturating_add(m.sreclaimable)));
             s.set(id.swtotal, mib(m.swap_total));
             s.set(id.swused, mib(m.swap_total.saturating_sub(m.swap_free)));
             s.set(id.mfree, mib(m.free));
@@ -772,8 +853,8 @@ impl Linux {
             for f in &self.zram {
                 let Some(text) = pread_all(f, buf).and_then(|b| std::str::from_utf8(b).ok()) else { continue };
                 let Some(mm) = parse::parse_mm_stat(text) else { continue };
-                orig += mm[0];
-                used += mm[2];
+                orig = orig.saturating_add(mm[0]);
+                used = used.saturating_add(mm[2]);
             }
             s.set(id.zorig, (orig >> 20) as i64);
             s.set(id.zmem, (used >> 20) as i64);
@@ -782,7 +863,7 @@ impl Linux {
         // app = used - wired - compressed (zram), as macOS splits it
         if let Some(m) = meminfo {
             let app = m.total.saturating_sub(m.available).saturating_sub(m.wired()).saturating_sub(zram_kb);
-            s.set(id.mapp, ((app + 512) / 1024) as i64);
+            s.set(id.mapp, (app.saturating_add(512) / 1024) as i64);
         }
         if let Some(text) = read_text(&self.f_arc, buf) {
             let a = parse::parse_arcstats(text);
@@ -790,8 +871,8 @@ impl Linux {
             if let Some(p) = self.arc_prev {
                 let h = a.hits.saturating_sub(p.hits);
                 let m = a.misses.saturating_sub(p.misses);
-                if h + m > 0 {
-                    s.set_f(id.archit, 1, 100.0 * h as f64 / (h + m) as f64);
+                if h.saturating_add(m) > 0 {
+                    s.set_f(id.archit, 1, 100.0 * h as f64 / h.saturating_add(m) as f64);
                 }
             }
             self.arc_prev = Some(a);
@@ -884,7 +965,7 @@ impl Linux {
     fn sample_amd(&mut self, s: &mut Sample) {
         for a in &self.amd {
             if let Some(v) = read_num(&a.busy) {
-                s.set(a.ids[0], v as i64);
+                s.set(a.ids[0], v.min(i64::MAX as u64) as i64);
             }
             if let Some(v) = read_num(&a.vram) {
                 s.set(a.ids[1], (v >> 20) as i64);
@@ -895,7 +976,7 @@ impl Linux {
             }
             s.set(a.ids[4], (a.gtt_total >> 20) as i64);
             if let Some(v) = read_signed(&a.temp) {
-                s.set(a.ids[9], (v + 500).div_euclid(1000));
+                s.set(a.ids[9], v.saturating_add(500).div_euclid(1000));
             }
             let mut pw = read_num(&a.power).map(|v| v as f64 / 1e6);
             if a.apu
@@ -976,6 +1057,14 @@ impl Linux {
             Mode::Direct => out.push_str("rapl=direct\n"),
             Mode::None => {}
         }
+        for (k, &(_, item)) in self.fan_ids.iter().enumerate() {
+            let it = &self.hw.items[item];
+            let _ = writeln!(out, "fan.{k}={}", it.label);
+            if let Some(x) = it.max {
+                let _ = writeln!(out, "fan.{k}.max={:.0}", sys::zf(x));
+            }
+        }
+        out.push_str("sensors=1\n");
         if self.nv_paged > 0 {
             let _ = writeln!(out, "nvml_paged_kib={}", self.nv_paged / 1024);
         }

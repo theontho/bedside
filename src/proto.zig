@@ -20,6 +20,8 @@ pub const Req = enum(u8) {
     query = 'q',
     jobs = 'j',
     job_series = 'k',
+    procs = 'p',
+    sensors = 'n',
     _,
 };
 
@@ -29,6 +31,8 @@ pub const Resp = enum(u8) {
     live = 'L',
     result = 'R',
     jobs = 'J',
+    procs = 'P',
+    sensors = 'N',
     err = 'E',
     _,
 };
@@ -132,6 +136,22 @@ pub fn encodeQuery(b: *codec.Buf, start: i64, stop: i64, step: u32, names: []con
     end(b, at);
 }
 
+/// Validate a client's query before any arithmetic on it. Every field comes
+/// from the socket or the TCP port, so extreme times must not overflow, and
+/// the answer must fit in one frame rather than allocate without bound.
+/// The CLI applies the same rule when it reads the data files itself.
+pub fn checkQuery(start: i64, stop: i64, step: u32, names: []const []const u8) !void {
+    if (!sys.saneTime(start) or !sys.saneTime(stop) or stop <= start) return error.BadRange;
+    const span: u64 = @intCast(stop - start);
+    if (span / @max(step, 1) > 200_000) return error.BadRange;
+    const nb = std.math.divCeil(u64, span, @max(step, 1)) catch unreachable;
+    // 'R' frame: type, start, step, nb, tier, count, then per series its
+    // name, scale and 16 bytes per bucket
+    var size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for (names) |nm| size += 2 + nm.len + 4 + nb * 16;
+    if (size > max_frame) return error.TooLarge;
+}
+
 // ---------------------------------------------------------------- connections
 
 /// Connect to "unix:/path", "/path" or "host:port" (default port 7777).
@@ -204,6 +224,9 @@ pub const Conn = struct {
     gpa: Allocator,
     in: std.ArrayList(u8) = .empty,
     start: usize = 0,
+    /// A write failed (EPIPE: the daemon closed first): the connection is
+    /// lost even if nothing has been read from it yet.
+    broken: bool = false,
 
     pub fn deinit(cn: *Conn) void {
         sys.close(cn.fd);
@@ -211,7 +234,10 @@ pub const Conn = struct {
     }
 
     pub fn send(cn: *Conn, data: []const u8) !void {
-        try sys.writeAll(cn.fd, data);
+        sys.writeAll(cn.fd, data) catch |e| {
+            cn.broken = true;
+            return e;
+        };
     }
 
     /// Return the next complete frame (type, payload) already buffered, if any.
@@ -301,4 +327,16 @@ test "result encoding saturates extreme averages from disk" {
     const f = try decodeResult(arena.allocator(), b.items()[5..]);
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), f.series[0].b[0].avg);
     try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), f.series[0].b[0].n);
+}
+
+test "send to a daemon that closed first fails with EPIPE and marks the connection lost" {
+    // regression: the TUI died of SIGPIPE when the daemon closed first
+    sys.ignoreSigpipe();
+    var fds: [2]c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(c.AF.UNIX, c.SOCK.STREAM, 0, &fds));
+    sys.close(fds[1]);
+    var cn = Conn{ .fd = fds[0], .gpa = std.testing.allocator };
+    defer cn.deinit();
+    if (cn.send("\x01\x00\x00\x00i")) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expect(cn.broken);
 }

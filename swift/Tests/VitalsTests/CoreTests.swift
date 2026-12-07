@@ -428,3 +428,34 @@ final class MiscTests: XCTestCase {
         XCTAssertEqual(htConvert(.max, 1, HTTarget(name: "x", scale: 1000)), .max)
     }
 }
+
+final class SigpipeTests: XCTestCase {
+    /// Regression (Z1): the TUI died of SIGPIPE when the daemon closed first.
+    func testSendToAClosedDaemonMarksTheConnectionLost() throws {
+        signal(SIGPIPE, SIG_IGN)
+        var fds: [Int32] = [0, 0]
+        #if os(Linux)
+        let stream = Int32(SOCK_STREAM.rawValue)
+        #else
+        let stream = SOCK_STREAM
+        #endif
+        XCTAssertEqual(socketpair(AF_UNIX, stream, 0, &fds), 0)
+        close(fds[1])
+        let cn = Conn(fd: fds[0])
+        XCTAssertThrowsError(try cn.send([1, 0, 0, 0, 0x69]))
+        XCTAssertTrue(cn.broken)
+    }
+}
+
+final class ConfigErrorTests: XCTestCase {
+    /// Regression (S1): a missing --config said FileNotFound; Zig says NotFound
+    /// (and Access, or Sys for anything else, as its sys.readFileAlloc).
+    func testConfigReadErrorsUseZigNames() {
+        XCTAssertThrowsError(try loadConfig("/nonexistent/vitals/config.toml")) { e in
+            XCTAssertEqual((e as? VError)?.name, "NotFound")
+        }
+        XCTAssertThrowsError(try loadConfig("/")) { e in
+            XCTAssertEqual((e as? VError)?.name, "Sys")
+        }
+    }
+}

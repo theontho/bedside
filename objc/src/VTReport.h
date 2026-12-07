@@ -19,6 +19,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSString *)get:(NSString *)key;
 - (BOOL)num:(NSString *)key value:(double *)out;
 - (VTEnergyParams)params;
+// The error name of the last failed query when it has one (BadRange,
+// TooLarge, Corrupt), for "vitals: NAME".
+@property(nonatomic, readonly, nullable) NSString *queryError;
 - (nullable VTRFrame *)query:(NSArray<NSData *> *)names start:(int64_t)start end:(int64_t)end step:(uint32_t)step;
 @end
 

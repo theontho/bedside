@@ -46,6 +46,12 @@ pub struct Config {
     pub jobs: bool,
     /// TUI look: "classic" or "btop".
     pub style: String,
+    /// TUI: mouse reporting (clicks, wheel, swipes). Off keeps the
+    /// terminal's own text selection without holding Shift.
+    pub mouse: bool,
+    /// [api] proc_args: who gets process command lines: "local" (the Unix
+    /// socket only; TCP clients get names), "all" or "none"
+    pub proc_args: String,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
     /// btop view theme: a btop theme name or path ("" = what btop.conf says).
@@ -74,6 +80,8 @@ impl Default for Config {
             cgroup_root: PathBuf::new(),
             jobs: true,
             style: "btop".into(),
+            mouse: true,
+            proc_args: "local".into(),
             mem_graphs: "merged".into(),
             btop_theme: String::new(),
             cache_ttl: 900,
@@ -108,14 +116,30 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
             None => format!("{}/.config/{APP}/config.toml", sys::home()),
         },
     };
-    let text = match std::fs::read_to_string(&p) {
-        Ok(t) => t,
+    // errors carry the name Zig prints ("vitals: config: NotFound")
+    let text = match sys::read_file(&p, 1 << 20) {
+        Ok(t) => String::from_utf8_lossy(&t).into_owned(),
         Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_none() => String::new(),
-        Err(e) => return Err(e),
+        Err(e) => return Err(io::Error::new(e.kind(), zig_error_name(&e))),
     };
-    apply(&mut cfg, &text).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    if let Err(m) = apply(&mut cfg, &text) {
+        if m.starts_with("config line") {
+            crate::elog!("{m}");
+        }
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "BadConfig"));
+    }
     finish(&mut cfg);
     Ok(cfg)
+}
+
+/// The name of Zig's sys.Error for a failed read (src/sys.zig): NotFound,
+/// Access, or Sys for anything else (a directory, a file over the limit).
+fn zig_error_name(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::NotFound => "NotFound",
+        io::ErrorKind::PermissionDenied => "Access",
+        _ => "Sys",
+    }
 }
 
 /// Fill in path defaults that depend on the environment.
@@ -175,10 +199,12 @@ fn parse_array(v: &str) -> Vec<String> {
 
 /// A bare number in the retention section means days.
 fn duration(v: &str) -> Result<i64, String> {
-    if let Ok(n) = v.parse::<i64>() {
-        return Ok(n * 86400);
-    }
-    sys::parse_duration(v).ok_or_else(|| format!("bad duration '{v}'"))
+    let d = match v.parse::<i64>() {
+        Ok(n) => n.checked_mul(86400).ok_or_else(|| format!("bad duration '{v}'"))?,
+        Err(_) => sys::parse_duration(v).ok_or_else(|| format!("bad duration '{v}'"))?,
+    };
+    // `now - retention` must not overflow
+    Ok(d.clamp(0, sys::SANE_TIME))
 }
 
 fn num(v: &str) -> Result<f64, String> {
@@ -205,7 +231,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
         match section.as_str() {
             "" | "power" => match key {
                 "data_dir" | "dir" => cfg.data_dir = PathBuf::from(expand(val)),
-                "interval" => cfg.interval = num(val)?.max(1.0) as u32,
+                "interval" => cfg.interval = num(val)?.max(1.0).min(3600.0) as u32,
                 "fsync_seconds" => cfg.fsync_seconds = num(val)?.max(1.0) as u32,
                 "price_per_kwh" => cfg.price_per_kwh = Some(num(val)?),
                 "currency" => cfg.currency = val.to_string(),
@@ -215,6 +241,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 "cgroup_root" => cfg.cgroup_root = PathBuf::from(val),
                 "jobs" => cfg.jobs = val != "false",
                 "style" => cfg.style = val.to_string(),
+                "mouse" => cfg.mouse = val != "false",
                 "mem_graphs" => cfg.mem_graphs = val.to_string(),
                 "btop_theme" => cfg.btop_theme = expand(val),
                 _ => {}
@@ -237,6 +264,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
             "api" => match key {
                 "socket" => cfg.socket = expand(val),
                 "listen" => cfg.listen = parse_array(val_raw),
+                "proc_args" => cfg.proc_args = val.to_string(),
                 _ => {}
             },
             "hosts" => cfg.hosts.push(Host { name: key.to_string(), addr: val.to_string() }),
@@ -294,5 +322,30 @@ url = "http://192.0.2.10"
         assert_eq!(cfg.hosts[1].name, "nas");
         assert_eq!(cfg.plug.kind, "shelly");
         assert!(apply(&mut cfg, "nonsense").is_err());
+    }
+
+    #[test]
+    fn config_numbers_out_of_range_saturate() {
+        let mut cfg = Config::default();
+        apply(&mut cfg, "interval = 1e30\nfsync_seconds = nan\n[retention]\nraw = 999999999y\n1m = -106751991167300\n[plug]\nchannel = -3\ninterval = inf\n").unwrap();
+        assert_eq!(cfg.interval, 3600);
+        assert_eq!(cfg.fsync_seconds, 1);
+        assert_eq!(cfg.plug.channel, 0);
+        assert_eq!(cfg.plug.interval, u32::MAX);
+        assert_eq!(cfg.tiers.m1.retention, 0);
+        assert!(apply(&mut cfg, "[retention]\nraw = 999999999999999999").is_err());
+        apply(&mut cfg, "interval = 2.5\nfsync_seconds = 1e10").unwrap();
+        assert_eq!(cfg.interval, 2);
+        assert_eq!(cfg.fsync_seconds, u32::MAX);
+    }
+
+    /// Regression (flags config-missing): Rust printed the OS error text;
+    /// Zig prints NotFound, Access or Sys.
+    #[test]
+    fn config_read_errors_use_zig_names() {
+        let e = load(Some("/nonexistent/vitals/config.toml")).err().unwrap();
+        assert_eq!(e.to_string(), "NotFound");
+        let e = load(Some("/")).err().unwrap();
+        assert_eq!(e.to_string(), "Sys");
     }
 }

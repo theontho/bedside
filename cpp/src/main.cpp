@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <array>
 
+#include "cli.hpp"
 #include "config.hpp"
 #include "daemon.hpp"
 #include "dev.hpp"
+#include "import.hpp"
 #include "jobs.hpp"
 #include "report.hpp"
 #include "status.hpp"
@@ -27,8 +29,9 @@ constexpr std::string_view kUsage =
     "              [--privacy 1|2]                          for screenshots: 1 hides host names and\n"
     "                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)\n"
     "              [--fleet]                                every host at once (f toggles it)\n"
+    "              [--no-mouse]                             no clicks/wheel; the terminal keeps its\n"
+    "                                                       own selection (config: mouse = false)\n"
     "       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API\n"
-    "              [--listen ADDR[,ADDR]|none]              TCP listeners (replaces [api] listen)\n"
     "       vitals status                                     daemon and storage status\n"
     "       vitals summary --since 7d [--json]                metric statistics, power and cost\n"
     "       vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency\n"
@@ -58,32 +61,9 @@ private:
     std::vector<std::string_view> list_;
 };
 
-// Reject unknown options rather than ignoring them (an unknown flag used to
-// fall through to the TUI, which then ran without a terminal).
-bool check_options(const Args& args) {
-    static constexpr std::array<std::string_view, 21> kWithValue = {
-        "--by",       "--config", "--data",  "--dump",  "--dump-ansi", "--host",  "--interval", "--metrics", "--since", "--sleep-ms", "--socket",
-        "--step",     "--style",  "--privacy", "--until", "--zoom",    "-n",      "--listen",   "--out",     "--seed",  "--from"};
-    static constexpr std::array<std::string_view, 5> kFlags = {"--jobs", "--json", "--wall", "--csv", "--fleet"};
-    const auto& l = args.list();
-    for (size_t i = 0; i < l.size(); i++) {
-        const std::string_view x = l[i];
-        if (x.size() < 2 || x[0] != '-') continue;
-        const std::string_view name = x.substr(0, x.find('='));
-        bool known = false;
-        for (auto o : kWithValue)
-            if (o == name) {
-                known = true;
-                if (name.size() == x.size()) i++;  // skip its value
-            }
-        for (auto o : kFlags) known = known || o == x;
-        if (!known) {
-            eprint("vitals: unknown option {}\n\n{}", x, kUsage);
-            return false;
-        }
-    }
-    return true;
-}
+}  // namespace
+
+namespace {
 
 uint64_t opt_u64(const Args& a, std::string_view name, uint64_t dflt) {
     auto v = a.opt(name);
@@ -106,7 +86,12 @@ int main(int argc, char** argv) {
         out_flush();
         return 0;
     }
-    if (!check_options(args)) return 2;
+    std::string_view bad_arg;
+    const auto pos = split_args(args.list(), bad_arg);
+    if (!pos) {
+        eprint("vitals: unknown option {}\n\n{}", bad_arg, kUsage);
+        return 2;
+    }
     const auto cfg_path = args.opt("--config");
     auto loaded = Config::load(cfg_path ? &*cfg_path : nullptr);
     if (!loaded) {
@@ -131,7 +116,8 @@ int main(int argc, char** argv) {
         cfg.interval = static_cast<uint32_t>(std::clamp<uint64_t>(n, 1, 3600));
         cfg.tiers.raw.interval = cfg.interval;
     }
-    const std::string_view cmd = argc > 1 && argv[1][0] != '-' ? std::string_view(argv[1]) : "tui";
+    const std::string_view cmd = !pos->empty() ? (*pos)[0] : "tui";
+    auto posarg = [&](size_t i) { return i < pos->size() ? std::string((*pos)[i]) : std::string(); };
     const auto host = args.opt("--host");
     int rc = 0;
     if (cmd == "tui") {
@@ -141,6 +127,10 @@ int main(int argc, char** argv) {
         if (!o.dump) o.dump = args.opt("--dump-ansi");
         if (!o.dump && (!::isatty(0) || !::isatty(1))) {
             eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n");
+            return 2;
+        }
+        if (o.dump && !parse_dump_size(*o.dump)) {
+            eprint("vitals: bad --dump size '{}' (want WxH)\n", *o.dump);
             return 2;
         }
         if (auto z = args.opt("--zoom")) {
@@ -159,6 +149,16 @@ int main(int argc, char** argv) {
             o.privacy = !p || *p > 255 ? 1 : static_cast<int>(std::min<uint64_t>(*p, 2));
         }
         o.fleet = args.flag("--fleet");
+        o.keys = args.opt("--keys");
+        o.no_mouse = args.flag("--no-mouse");
+        if (auto sc = args.opt("--scroll")) {
+            auto v = parse_dump_usize(*sc);
+            if (!v) {
+                eprint("vitals: --scroll takes a number of rows\n");
+                return 2;
+            }
+            o.scroll = static_cast<size_t>(*v);
+        }
         rc = tui_main(cfg, host, o);
     } else if (cmd == "daemon") {
         rc = daemon_main(cfg);
@@ -169,14 +169,13 @@ int main(int argc, char** argv) {
     } else if (cmd == "export") {
         rc = cmd_export(cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall"));
     } else if (cmd == "import-host-telemetry") {
-        if (argc < 3 || argv[2][0] == '-') {
+        if (pos->size() < 2) {
             eprint("usage: vitals import-host-telemetry DIR [--data DIR]\n");
             return 2;
         }
-        eprint("vitals: import-host-telemetry is not supported in vitals-cpp (use vitals-zig)\n");
-        rc = 2;
+        rc = import_ht::run(cfg, posarg(1));
     } else if (cmd == "chunk-stats") {
-        rc = cmd_chunk_stats(std::string(args.at(1)));
+        rc = cmd_chunk_stats(posarg(1));
     } else if (cmd == "bench-jobs") {
         tracker_bench(cfg, static_cast<int>(std::min<uint64_t>(opt_u64(args, "-n", 20), 1000000)));
     } else if (cmd == "bench-sample") {
@@ -186,13 +185,15 @@ int main(int argc, char** argv) {
     } else if (cmd == "fsck") {
         rc = cmd_fsck(cfg) > 0 ? 1 : 0;
     } else if (cmd == "recode") {
-        rc = argc > 3 ? dev_recode(argv[2], argv[3]) : 2;
+        rc = pos->size() > 2 ? dev_recode(posarg(1), posarg(2)) : 2;
     } else if (cmd == "rebuild-rollups") {
-        rc = argc > 3 ? dev_rebuild_rollups(cfg, argv[2], argv[3]) : 2;
+        rc = pos->size() > 2 ? dev_rebuild_rollups(cfg, posarg(1), posarg(2)) : 2;
     } else if (cmd == "fuzz-chunks") {
         rc = dev_fuzz_chunks(args.opt("--from"), args.opt("--out"), opt_u64(args, "-n", 10000), opt_u64(args, "--seed", 7));
     } else if (cmd == "fuzz-wal") {
         rc = dev_fuzz_wal(opt_u64(args, "-n", 2000), opt_u64(args, "--seed", 7));
+    } else if (cmd == "fuzz-xz") {
+        rc = dev_fuzz_xz(args.opt("--from"), opt_u64(args, "-n", 20000), opt_u64(args, "--seed", 7));
     } else if (cmd == "fuzz-parsers") {
         rc = dev_fuzz_parsers(opt_u64(args, "-n", 30000), opt_u64(args, "--seed", 7));
     } else {
