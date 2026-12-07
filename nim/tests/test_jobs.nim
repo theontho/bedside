@@ -108,6 +108,72 @@ suite "jobs":
     check not t.series("L1", r)
     t.close()
 
+suite "jobs (Zig main)":
+  test "monthName clamps extreme times":
+    check monthName(low(int64)) == "1970-01"
+    check monthName(high(int64)) == "9999-12"
+
+  test "appendSummaries: month files in order, extreme since":
+    let dir = createTempDir("vitals-nim-jobsum", "")
+    defer: removeDir(dir)
+    check writeAtomic(dir, "2026-11.jsonl", "{\"lease\":\"b\",\"end\":1793000000}\n")
+    check writeAtomic(dir, "2027-01.jsonl", "{\"lease\":\"c\",\"end\":1799000000}\n")
+    check writeAtomic(dir, "2026-10.jsonl", "{\"lease\":\"a\",\"end\":1790000000}\n")
+    var o = ""
+    appendSummaries(dir, 1, o)
+    check o == "{\"lease\":\"a\",\"end\":1790000000},{\"lease\":\"b\",\"end\":1793000000},{\"lease\":\"c\",\"end\":1799000000}"
+    o = ""
+    appendSummaries(dir, high(int64), o)
+    check o.len == 0
+    appendSummaries(dir, low(int64), o)
+    check o.len > 0
+
+  test "grantTime rejects implausible grants":
+    check grantTime(0, 5) == 5
+    check grantTime(NaN, 5) == 5
+    check grantTime(1e300, 5) == 5
+    check grantTime(Inf, 5) == 5
+    check grantTime(1_790_000_000.5, 5) == 1_790_000_000
+
+  test "lease text is cut on a UTF-8 boundary; locks stop at 96 bytes":
+    var ls: seq[Lease]
+    let label = repeat('u', 254) & "\xe2\x82\xac" & "tail"
+    let locks = "[\"" & repeat('a', 60) & "\",\"" & repeat('b', 40) & "\",\"gpu\"]"
+    check parseLeases("{\"leases\":[{\"id\":\"L1\",\"label\":\"" & label & "\",\"locks\":" & locks & "}]}", ls)
+    check ls[0].label.len == 254
+    check ls[0].locks == repeat('a', 60)
+    check not ls[0].gpuLock   # Zig breaks before it reaches "gpu"
+
+  test "readJobSeries skips blocks with absurd start times or scales":
+    let dir = createTempDir("vitals-nim-jobsbad", "")
+    defer: removeDir(dir)
+    var scratch: Scratch
+    var blk: array[11, array[int(blockSlots), int32]]
+    for col in blk.mitems:
+      for x in col.mitems: x = 7
+    var data = ""
+    let good = 1_796_600_000'i64
+    for st in [high(int64) - 100, low(int64) + 5, good]:
+      var p = ""
+      check encodeBlock(p, scratch, "L9", "u", st, blk)
+      data.add vjsFrame(p)
+    var p = ""
+    p.addStrV("L9"); p.addStrV("u"); p.addI64(good + 300); p.addU32(interval); p.addU32(blockSlots)
+    p.addVarint(1); p.addStrV("cpu"); p.addVarint(1'u64 shl 40)
+    var v64: array[int(blockSlots), int64]
+    for x in v64.mitems: x = 1
+    check encodeColumn(scratch, p, v64)
+    data.add vjsFrame(p)
+    check writeAtomic(dir, $(good - floorMod64(good, 86400)) & ".vjs", data)
+    check writeAtomic(dir, "9223372036854775807.vjs", data)
+    var res: QResult
+    check readJobSeries(dir, "L9", 1_796_000_000, res)
+    let cpu = res.find("cpu")
+    check res.series[cpu].aggs.len > 0
+    var n = 0'i64
+    for a in res.series[cpu].aggs: n += a.n
+    check n == int64(blockSlots)   # only the good block's 150 slots
+
 suite "fuzz":
   test "mutated CRC-valid .vjs blocks":
     var rnd = initRand(0xb10c)

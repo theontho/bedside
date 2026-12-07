@@ -16,6 +16,7 @@ import sys, series, parse, fs, nvml, rapl
 export nvml.maxDevs
 
 const
+  nameMax = 255   ## Zig Name: NAME_MAX; longer names are skipped
   maxCores* = 256
   maxItems = 32
   maxCoretemps = 128
@@ -252,14 +253,6 @@ proc readMhz(c: Collector): Option[float64] =
     r = parseCpuinfoMhz(text)
   r
 
-proc topoValue(cpu: int, file: string, v: var uint64): bool =
-  ## /sys/devices/system/cpu/cpuN/topology/<file>; false when unreadable.
-  var ok: bool
-  let s = readSmallMax("/sys/devices/system/cpu/cpu" & $cpu & "/topology/" & file, 16, ok)
-  if not ok: return false
-  if not parseU64(s, v): v = high(uint64)
-  true
-
 proc scanCoreTemps(c: Collector, hw: string) =
   ## Map coretemp "Core K" inputs of package P to the logical CPUs whose
   ## topology says (package P, core K). AMD k10temp has no per-core value.
@@ -292,15 +285,11 @@ proc scanCoreTemps(c: Collector, hw: string) =
     c.ctFds.add fd
     c.ctLast.add none(int64)
     for cpu in 0 ..< maxCores:
-      # Zig reads core_id and physical_package_id into one buffer, so it
-      # compares the package id twice; this follows the intent (core K of
-      # package P), as the C port does.
-      var cid, ppid: uint64
-      if not topoValue(cpu, "core_id", cid): break
-      if not topoValue(cpu, "physical_package_id", ppid): ppid = 0
-      if cid == high(uint64): cid = 999999
-      if ppid == high(uint64): ppid = 0
-      if cid != uint64(core.get) or ppid != pkg: continue
+      # core_id and physical_package_id read separately (Zig 783f5bc read
+      # both into one buffer; fixed in Zig main)
+      let topo = readCpuTopo("/sys/devices/system/cpu", cpu)
+      if topo.isNone: break
+      if topo.get.core != uint64(core.get) or topo.get.pkg != pkg: continue
       c.ctOfCpu[cpu] = int16(slot)
       c.ctIds[cpu] = c.reg.add("t.c." & $cpu, 1)
     inc k
@@ -339,7 +328,7 @@ proc scanDisks(c: Collector) =
     var bad = false
     for p in ["loop", "ram", "zram", "dm-", "md", "sr", "fd", "nbd"]:
       if name.startsWith(p): bad = true
-    if bad: continue
+    if bad or name.len > nameMax: continue
     if not pathExists("/sys/block/" & name & "/device"): continue
     var i = c.findDisk(name)
     if i < 0:
@@ -353,6 +342,7 @@ proc scanNets(c: Collector) =
   if not dirExists("/sys/class/net"): return
   for n in c.nets.mitems: n.seen = false
   for name in listDir("/sys/class/net"):
+    if name.len > nameMax: continue
     var kind: string
     if name.startsWith("tailscale"): kind = "tailscale"
     elif name.startsWith("wg"): kind = "vpn"
@@ -371,6 +361,7 @@ proc scanNets(c: Collector) =
     c.nets[i].seen = true
 
 proc addTemp(c: Collector, name, path: string) =
+  if name.len > nameMax: return
   for t in c.temps:
     if t.name == name: return
   if c.temps.len == maxItems: return

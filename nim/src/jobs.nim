@@ -198,9 +198,11 @@ proc nestingOk(s: string, limit: int): bool =
     inc i
   true
 
+const strMax = 255   ## Zig Str: NAME_MAX; text beyond it is cut on a UTF-8 boundary
+
 proc jstr(o: JsonNode, k: string): string =
   let x = o.getOrDefault(k)
-  if x != nil and x.kind == JString: x.getStr else: ""
+  if x != nil and x.kind == JString: utf8Prefix(x.getStr, strMax) else: ""
 
 proc jnum(o: JsonNode, k: string): float64 =
   let x = o.getOrDefault(k)
@@ -234,8 +236,10 @@ proc parseLeases*(data: string, outp: var seq[Lease]): bool =
       for item in lk.elems:
         if item.kind != JString: continue
         if item.getStr == "gpu": l.gpuLock = true
-        if l.locks.len > 0: l.locks.add ','
-        l.locks.add item.getStr
+        # Zig joins them in a 96-byte buffer and stops at the first that overflows
+        let piece = (if l.locks.len > 0: "," else: "") & item.getStr
+        if l.locks.len + piece.len > 96: break
+        l.locks.add piece
     if l.id.len > 0: outp.add l
   true
 
@@ -274,6 +278,13 @@ proc monthStart*(y, m: int64): int64 =
   let doy = floorDiv64(153 * mp + 2, 5)
   let doe = yoe * 365 + floorDiv64(yoe, 4) - floorDiv64(yoe, 100) + doy
   (era * 146097 + doe - 719468) * 86400
+
+proc grantTime*(granted: float64, now: int64): int64 =
+  ## Unix time of a lease's grant (a float from state.json), or `now` when it
+  ## is missing or not a plausible time.
+  if not (granted > 0): return now
+  let t = satI64(granted)
+  if saneTime(t): t else: now
 
 proc dayStart(ts: int64): int64 = ts - floorMod64(ts, 86400)
 
@@ -588,7 +599,9 @@ proc restore(t: Tracker, j: Job) =
     var unit, st: Span
     if not nextTok(data, f, unit, {' '}) or not eq(data, unit, j.unit): continue
     var start: int64
-    if nextTok(data, f, st, {' '}) and parseI64(data, st, start) and saneTime(start): j.start = start
+    # Zig: a missing field reads as "0"; an unparsable one keeps the start
+    if not nextTok(data, f, st, {' '}): j.start = 0
+    elif parseI64(data, st, start) and saneTime(start): j.start = start
     j.eCpuJ = tokF(data, f)
     j.eGpuJ = tokF(data, f)
     j.coresMax = tokF(data, f)
@@ -699,9 +712,8 @@ when isLinux:
         openFds(j, cdir)
         return
     # granted comes from another program's file: only a sane time is used
-    let g = lease.granted
     let j = Job(lease: lease, unit: unit, seenStart: now, lastSeen: now, alive: true,
-                start: if g > 0 and g < 4e18 and saneTime(int64(g)): int64(g) else: now)
+                start: grantTime(lease.granted, now))
     for fd in j.fds.mitems: fd = -1
     for x in j.last.mitems: x = MISSING
     for x in j.spark.mitems: x = NaN.float32
@@ -719,6 +731,7 @@ when isLinux:
         let isScope = unit.startsWith("agent-coord-L") and unit.endsWith(".scope")
         let isService = unit.endsWith(".service") and unit != "agent-coord.service"
         if not isScope and not isService: continue
+        if unit.len > strMax: continue
         let known = t.findJob(unit)
         if known != nil:
           known.lastSeen = now
@@ -732,7 +745,7 @@ when isLinux:
           if li < 0:
             t.refreshLeases(true)
             li = t.findLease(id)
-          lease = if li >= 0: t.leases[li] else: Lease(id: id)
+          lease = if li >= 0: t.leases[li] else: Lease(id: utf8Prefix(id, strMax))
         else:
           let li = t.findLeaseByUnit(unit)
           if li < 0: continue

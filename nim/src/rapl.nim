@@ -193,12 +193,7 @@ proc watts*(r: var Rapl, nowNs: uint64): array[2, Option[float64]] =
     if e[i].isSome and r.prev[i].isSome and dt > 0.05:
       let cur = e[i].get
       let p = r.prev[i].get
-      var d: uint64
-      if cur >= p: d = cur - p
-      # counter wrapped (Zig computes cur + max - p, which underflows when
-      # the previous value is above the stated maximum)
-      elif r.max[i] > p: d = addSatU(r.max[i] - p, cur)
-      else: d = 0
+      let d = wrapDelta(cur, p, r.max[i])
       result[i] = some(float64(d) / 1e6 / dt)
     r.prev[i] = e[i]
   r.prevNs = nowNs

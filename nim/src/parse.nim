@@ -5,6 +5,7 @@
 ## raising (see tests/test_parse.nim, which fuzzes them).
 
 import std/[options, math, parseutils]
+import sys
 
 type
   Span* = object
@@ -485,6 +486,30 @@ proc cgroupV2Path*(text: openArray[char]): Option[string] =
     if startsWith(text, line, "0::"): return some(str(text, Span(a: line.a + 3, b: line.b)))
   none(string)
 
+proc wrapDelta*(cur, prev, max: uint64): uint64 =
+  ## Increase of a counter that wraps at `max` (RAPL energy_uj): a counter
+  ## that went down wrapped once, unless the range is unknown or the previous
+  ## value lies above the stated maximum (then the delta is unknown: 0).
+  if cur >= prev: return cur - prev
+  if max == 0 or prev > max: return 0
+  addSatU(cur, max - prev)
+
+type Topo* = object
+  core*, pkg*: uint64
+
+proc readCpuTopo*(root: string, cpu: int): Option[Topo] =
+  ## core_id and physical_package_id (0 if absent) of logical CPU `cpu` under
+  ## `root` (normally /sys/devices/system/cpu); none past the last CPU.
+  var ok: bool
+  let cid = readSmallOpt(root & "/cpu" & $cpu & "/topology/core_id", ok)
+  if not ok: return none(Topo)
+  let pid = readSmallOpt(root & "/cpu" & $cpu & "/topology/physical_package_id", ok)
+  var t = Topo(core: 999999, pkg: 0)
+  var v: uint64
+  if parseU64(cid, v): t.core = v
+  if ok and parseU64(pid, v): t.pkg = v
+  some(t)
+
 # ---------------------------------------------------------------- shared by both collectors
 
 proc agentKind*(comm: openArray[char]): int =
@@ -531,6 +556,12 @@ proc cleanCpuName*(raw: openArray[char], cap = 48): string =
     if hit: continue
     if tmp.len < 256: tmp.add raw[i]
     inc i
+  if tmp.len == 256:
+    # cut at tmp's end: drop a trailing partial UTF-8 sequence (as Zig main)
+    var n = tmp.len
+    while n > 0 and (ord(tmp[n - 1]) and 0xC0) == 0x80: dec n
+    if n > 0 and ord(tmp[n - 1]) >= 0xC0: dec n
+    tmp.setLen(n)
   # keep the first four words
   var words = 0
   var t = initTok(tmp)
@@ -538,6 +569,5 @@ proc cleanCpuName*(raw: openArray[char], cap = 48): string =
   while nextTok(tmp, t, w, {' '}):
     if words == 4: break
     if result.len > 0 and result.len < cap: result.add ' '
-    let k = min(w.len, cap - result.len)
-    for x in 0 ..< k: result.add tmp[w.a + x]
+    result.add utf8Prefix(tmp[w.a ..< w.b], max(cap - result.len, 0))
     inc words

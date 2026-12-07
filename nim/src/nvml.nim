@@ -127,7 +127,7 @@ proc loadDevices(): Nvml =
           if c == '\0': break
           name.add c
       name = strip(strip(name, "NVIDIA "), "GeForce ")
-      if name.len > 63: name.setLen(63)
+      name = utf8Prefix(name, 63)
       nv.names[nv.n] = name
       inc nv.n
     inc i

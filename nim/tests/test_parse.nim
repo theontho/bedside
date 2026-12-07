@@ -4,7 +4,7 @@
 ## overflow checks on, any Defect fails the run.
 ##   FUZZ_ITERS=N overrides the iteration count (default 20000 per parser).
 
-import std/[unittest, options, random, os, strutils, math]
+import std/[unittest, options, random, os, strutils, math, tempfiles]
 import ../src/[parse, fs]
 
 const statFixture = """cpu  1000 50 300 8000 100 10 20 0 0 0
@@ -168,6 +168,33 @@ suite "parse":
     check cleanCpuName("Intel(R) Core(TM) i7-8700K CPU @ 3.70GHz") == "i7-8700K @ 3.70GHz"
     check cleanCpuName("AMD Ryzen 3 PRO 5350GE with Radeon Graphics") == "Ryzen 3 PRO 5350GE"
     check cleanCpuName(repeat('x', 100)).len == 48
+
+suite "parse (Zig main)":
+  test "saturating sums: io.stat and wired":
+    let io = parseIoStat("8:0 rbytes=18446744073709551615 wbytes=1\n8:16 rbytes=5 wbytes=2\n")
+    check io[0] == high(uint64) and io[1] == 3
+    check MemInfo(sunreclaim: high(uint64), percpu: 10).wired == high(uint64)
+
+  test "wrapDelta":
+    check wrapDelta(15, 10, 100) == 5
+    check wrapDelta(5, 90, 100) == 15
+    check wrapDelta(5, 90, 0) == 0
+    check wrapDelta(5, 500, 100) == 0   # previous above the stated maximum
+
+  test "readCpuTopo reads core_id and physical_package_id separately":
+    let root = createTempDir("vitals-test-topo", "")
+    defer: removeDir(root)
+    createDir(root & "/cpu0/topology")
+    writeFile(root & "/cpu0/topology/core_id", "3\n")
+    writeFile(root & "/cpu0/topology/physical_package_id", "1\n")
+    let t = readCpuTopo(root, 0).get
+    check t.core == 3 and t.pkg == 1
+    check readCpuTopo(root, 1).isNone
+
+  test "cleanCpuName cuts on a UTF-8 boundary":
+    check cleanCpuName("AMD Ryzen \u00e9\u00e9", 7) == "Ryzen "
+    let long = repeat('a', 255) & "\xc3\xa9"
+    check cleanCpuName(long, 300).len == 255
 
 suite "fs":
   test "labels":
