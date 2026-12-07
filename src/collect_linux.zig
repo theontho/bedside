@@ -231,14 +231,23 @@ pub const Rapl = struct {
                     r.problem = "vitals-rapl helper stopped answering";
                     return out;
                 };
-                var f = parse.fields(resp);
-                out[0] = parse.parseU64(f.next() orelse "-");
-                if (!r.legacy) {
-                    out[1] = parse.parseU64(f.next() orelse "-");
-                    if (r.max[0] == 0) r.max[0] = parse.parseU64(f.next() orelse "-") orelse 0;
-                    if (r.max[1] == 0) r.max[1] = parse.parseU64(f.next() orelse "-") orelse 0;
-                }
+                out = parseHelperReply(resp, r.legacy, &r.max);
             },
+        }
+        return out;
+    }
+
+    /// "<pkg_uj> <core_uj> <pkg_max> <core_max>" ("-" if absent; a legacy
+    /// helper sends only pkg). Each token is read in place, so a missing
+    /// core max never takes the package's.
+    fn parseHelperReply(resp: []const u8, legacy: bool, max: *[2]u64) [2]?u64 {
+        var f = parse.fields(resp);
+        var out: [2]?u64 = .{ parse.parseU64(f.next() orelse "-"), null };
+        if (legacy) return out;
+        out[1] = parse.parseU64(f.next() orelse "-");
+        for (max) |*m| {
+            const v = parse.parseU64(f.next() orelse "-");
+            if (m.* == 0) m.* = v orelse 0;
         }
         return out;
     }
@@ -1217,4 +1226,25 @@ test "cleanCpuName cuts on a UTF-8 boundary" {
     var n: Name = .{};
     n.set(&long);
     try std.testing.expectEqual(@as(usize, 254), n.len);
+}
+
+test "RAPL helper reply: core max never taken from the package max" {
+    // regression: once pkg max was known its token was not consumed, so the
+    // next reply set core max (still 0, no core domain) to the pkg max
+    var max: [2]u64 = .{ 0, 0 };
+    var e = Rapl.parseHelperReply("100 - 262143328850 -", false, &max);
+    try std.testing.expectEqual(@as(?u64, 100), e[0]);
+    try std.testing.expectEqual(@as(?u64, null), e[1]);
+    try std.testing.expectEqual([2]u64{ 262143328850, 0 }, max);
+    e = Rapl.parseHelperReply("200 - 262143328850 -", false, &max);
+    try std.testing.expectEqual(@as(?u64, 200), e[0]);
+    try std.testing.expectEqual([2]u64{ 262143328850, 0 }, max);
+    max = .{ 0, 0 };
+    e = Rapl.parseHelperReply("5 7 1000 2000", false, &max);
+    try std.testing.expectEqual(@as(?u64, 7), e[1]);
+    try std.testing.expectEqual([2]u64{ 1000, 2000 }, max);
+    max = .{ 0, 0 };
+    e = Rapl.parseHelperReply("5", true, &max);
+    try std.testing.expectEqual(@as(?u64, 5), e[0]);
+    try std.testing.expectEqual([2]u64{ 0, 0 }, max);
 }
