@@ -240,8 +240,10 @@ static void build_info(daemon_t *d) {
 static void write_directory(daemon_t *d, buf_t *b) {
     size_t at = frame_begin(b, 'D');
     buf_u32(b, d->reg.generation);
-    buf_u16(b, (uint16_t)d->reg.n);
-    for (size_t i = 0; i < d->reg.n; i++) {
+    /* u16 count: a registry inflated by a corrupt WAL is cut, not wrapped */
+    size_t n = d->reg.n < 65535 ? d->reg.n : 65535;
+    buf_u16(b, (uint16_t)n);
+    for (size_t i = 0; i < n; i++) {
         buf_str16(b, d->reg.list[i].name, d->reg.list[i].len);
         buf_u32(b, d->reg.list[i].scale);
     }
@@ -251,8 +253,9 @@ static void write_directory(daemon_t *d, buf_t *b) {
 static void write_live(daemon_t *d, buf_t *b) {
     size_t at = frame_begin(b, 'L');
     buf_i64(b, d->sample.t);
-    buf_u16(b, (uint16_t)d->sample.n);
-    for (size_t i = 0; i < d->sample.n; i++) {
+    size_t n = d->sample.n < 65535 ? d->sample.n : 65535;
+    buf_u16(b, (uint16_t)n);
+    for (size_t i = 0; i < n; i++) {
         int64_t v = d->sample.vals[i];
         buf_i32(b, v == MISSING ? PROTO_NONE : clamp32(v));
     }
@@ -290,6 +293,9 @@ static const char *handle(daemon_t *d, client_t *c, uint8_t ty, const uint8_t *p
         /* Zig computes stop - start unchecked: an extreme range panics it */
         if (!SANE_TIME(start) || !SANE_TIME(stop) || stop <= start || div_floor(stop - start, step) > 200000)
             return "BadRange";
+        /* bound the response (16 bytes per bucket per series) by the
+         * protocol's 16 MiB frame limit before allocating anything */
+        if ((uint64_t)div_floor(stop - start + step - 1, step) * n > 1000000) return "TooLarge";
         str_t *names = xmalloc(((size_t)n + 1) * sizeof *names);
         for (uint16_t i = 0; i < n; i++)
             if (rd_str16(&r, &names[i])) {
