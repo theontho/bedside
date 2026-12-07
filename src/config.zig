@@ -41,6 +41,9 @@ pub const Config = struct {
     btop_theme: []const u8 = "",
     /// TUI: how long a host switched away from keeps its state ([cache] ttl)
     cache_ttl: i64 = 900,
+    /// [api] proc_args: who gets process command lines: "local" (the Unix
+    /// socket only; TCP clients get names), "all" or "none"
+    proc_args: []const u8 = "local",
 
     pub fn deinit(c: *Config) void {
         c.arena.deinit();
@@ -173,7 +176,7 @@ pub fn apply(cfg: *Config, text: []const u8) !void {
         } else if (eql(u8, section, "cache")) {
             if (eql(u8, key, "ttl")) cfg.cache_ttl = sys.parseDuration(val) orelse return error.BadConfig;
         } else if (eql(u8, section, "api")) {
-            if (eql(u8, key, "socket")) cfg.socket = try expand(a, val) else if (eql(u8, key, "listen")) cfg.listen = try parseArray(a, val_raw);
+            if (eql(u8, key, "socket")) cfg.socket = try expand(a, val) else if (eql(u8, key, "listen")) cfg.listen = try parseArray(a, val_raw) else if (eql(u8, key, "proc_args")) cfg.proc_args = try a.dupe(u8, val);
         } else if (eql(u8, section, "hosts")) {
             try hosts.append(a, .{ .name = try a.dupe(u8, key), .addr = try a.dupe(u8, val) });
         } else if (eql(u8, section, "plug") or eql(u8, section, "power.plug")) {

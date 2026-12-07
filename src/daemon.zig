@@ -12,6 +12,7 @@ const config = @import("config.zig");
 const collect = @import("collect.zig");
 const jobs_mod = @import("jobs.zig");
 const plug_mod = @import("plug.zig");
+const procs_mod = @import("procs.zig");
 const c = sys.c;
 const Allocator = std.mem.Allocator;
 
@@ -210,6 +211,9 @@ pub const Daemon = struct {
     /// tailnet address exists, or port in use); retried every 30 s.
     pending_listen: std.ArrayList([]const u8) = .empty,
     last_listen_try_ns: u64 = 0,
+    /// process panel: scanned every tick while a client asked within 10 s
+    procs: procs_mod.Scanner,
+    procs_until_ns: u64 = 0,
 
     pub fn init(d: *Daemon, gpa: Allocator, cfg: *config.Config) !void {
         d.* = .{
@@ -222,6 +226,7 @@ pub const Daemon = struct {
             .server = .{ .gpa = gpa },
             .info = codec.Buf.init(gpa),
             .frame = codec.Buf.init(gpa),
+            .procs = procs_mod.Scanner.init(gpa),
         };
         d.host = sys.hostname(&d.host_buf);
         try sys.mkdirp(cfg.data_dir);
@@ -246,6 +251,7 @@ pub const Daemon = struct {
         d.sample.deinit();
         d.info.deinit();
         d.frame.deinit();
+        d.procs.deinit();
         if (d.lock_fd >= 0) sys.close(d.lock_fd);
     }
 
@@ -257,6 +263,8 @@ pub const Daemon = struct {
         if (d.cfg.price_per_kwh) |p| try d.info.bytes(try std.fmt.bufPrint(&tmp, "price_per_kwh={d}\ncurrency={s}\n", .{ p, d.cfg.currency }));
         try d.info.bytes(try std.fmt.bufPrint(&tmp, "baseline_watts={d}\npsu_efficiency={d}\n", .{ d.cfg.baseline_watts, d.cfg.psu_efficiency }));
         if (d.jobs != null) try d.info.bytes("jobs=1\n");
+        var kb: [64]u8 = undefined;
+        try d.info.bytes(try std.fmt.bufPrint(&tmp, "procs={s}\n", .{d.procs.keysText(&kb)}));
     }
 
     pub fn run(d: *Daemon) !void {
@@ -333,6 +341,11 @@ pub const Daemon = struct {
         try d.col.sample(&d.sample);
         if (d.plug) |*p| p.sample(&d.sample);
         if (d.jobs) |*j| j.tick(t, &d.col) catch |e| sys.eprint("vitals: jobs: {s}\n", .{@errorName(e)});
+        // processes: every tick while asked, but at most every 2 s (a scan
+        // reads a few files per process: ~5 ms for 600 processes)
+        if (sys.monoNs() < d.procs_until_ns and sys.monoNs() -| d.procs.last_ns >= procs_period - 100 * std.time.ns_per_ms) d.procs.scan(sys.monoNs(), d.cpuWatts());
+        // nobody is asking any more: drop the kept /proc fds and old readings
+        if (sys.monoNs() >= d.procs_until_ns and d.procs.last_ns != 0) d.procs.reset();
         try d.db.append(t, d.sample.vals.items);
         d.sample_ns_total += sys.monoNs() - t0;
         d.ticks += 1;
@@ -355,6 +368,44 @@ pub const Daemon = struct {
             Server.flushClient(cl);
         }
         d.server.reap();
+    }
+
+    const procs_period = 2 * std.time.ns_per_s;
+
+    /// CPU package power for the Linux per-process energy estimate.
+    fn cpuWatts(d: *Daemon) ?f64 {
+        for ([_][]const u8{ "p.pkg", "p.apu.cpu" }) |name| {
+            const id = d.reg.find(name) orelse continue;
+            const v = d.sample.get(id);
+            if (v == codec.MISSING) continue;
+            return @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(d.reg.get(id).scale));
+        }
+        return null;
+    }
+
+    /// Answer a process request. A cold start (nobody asked in the last
+    /// 10 s) scans once and answers without rates (window=0); clients ask
+    /// again a second later. The daemon never sleeps for a client.
+    fn answerProcs(d: *Daemon, cl: *Client, payload: []const u8) !void {
+        var r = codec.Reader.init(payload);
+        const kraw = r.byte() catch 0;
+        const n = r.int(u16) catch 20;
+        var key: procs_mod.Key = @enumFromInt(kraw);
+        if (kraw >= procs_mod.key_names.len or !d.procs.keys()[kraw]) key = .cpu;
+        const now = sys.monoNs();
+        if (key == .net) d.procs.wantNet(now);
+        if (now >= d.procs_until_ns or d.procs.last_ns == 0) {
+            d.procs.reset();
+            d.procs.scan(now, d.cpuWatts());
+        } else if (now -| d.procs.last_ns >= procs_period) {
+            // a second request before the next tick: fresh rates
+            d.procs.scan(now, d.cpuWatts());
+        }
+        d.procs_until_ns = sys.monoNs() + 10 * std.time.ns_per_s;
+        const args = if (std.mem.eql(u8, d.cfg.proc_args, "all")) true else if (std.mem.eql(u8, d.cfg.proc_args, "none")) false else !cl.tcp;
+        const at = try proto.begin(&cl.out, @intFromEnum(proto.Resp.procs));
+        try d.procs.write(&cl.out, .{ .key = key, .n = @max(n, 1), .args = args });
+        proto.end(&cl.out, at);
     }
 
     fn writeDirectory(d: *Daemon, b: *codec.Buf) !void {
@@ -470,6 +521,14 @@ pub const Daemon = struct {
                 var res = try j.series(key);
                 defer res.deinit();
                 try proto.encodeResult(&cl.out, &res);
+            },
+            .procs => try d.answerProcs(cl, payload),
+            .sensors => {
+                const at = try proto.begin(&cl.out, @intFromEnum(proto.Resp.sensors));
+                var tb: [32]u8 = undefined;
+                try cl.out.bytes(try std.fmt.bufPrint(&tb, "t={d}\n\n", .{d.sample.t}));
+                try d.col.sensorList(&cl.out, &d.sample);
+                proto.end(&cl.out, at);
             },
             _ => return error.UnknownRequest,
         }

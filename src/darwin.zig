@@ -18,6 +18,57 @@ pub extern "c" fn sysctl(name: [*]const c_int, namelen: c_uint, oldp: ?*anyopaqu
 pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
 pub extern "c" fn proc_listallpids(buf: ?*anyopaque, size: c_int) c_int;
 pub extern "c" fn proc_name(pid: c_int, buf: [*]u8, size: u32) c_int;
+pub extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buf: *RusageV6) c_int;
+pub extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buf: *anyopaque, size: c_int) c_int;
+pub extern "c" fn mach_timebase_info(info: *TimebaseInfo) kern_return_t;
+
+pub const TimebaseInfo = extern struct { numer: u32 = 0, denom: u32 = 0 };
+
+/// struct rusage_info_v6 (sys/resource.h): a 16-byte UUID, then u64 fields.
+/// `f[k]` is the k-th u64: 0 user_time, 1 system_time (mach absolute units),
+/// 7 phys_footprint, 8 proc_start_abstime, 16/17 diskio bytes read/written,
+/// 31 billed_energy, 40 energy_nj. Sized past every SDK's v6 so a newer
+/// kernel's longer struct never overruns it.
+pub const RusageV6 = extern struct {
+    uuid: [16]u8,
+    f: [80]u64,
+};
+
+/// struct proc_bsdshortinfo (PROC_PIDTBSDSHORTINFO = 13), 64 bytes.
+pub const BsdShortInfo = extern struct {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    status: u32,
+    comm: [16]u8,
+    flags: u32,
+    uid: u32,
+    gid: u32,
+    ruid: u32,
+    rgid: u32,
+    svuid: u32,
+    svgid: u32,
+    rfu: u32,
+};
+
+comptime {
+    if (@sizeOf(BsdShortInfo) != 64) @compileError("proc_bsdshortinfo must be 64 bytes");
+}
+
+/// Every pid, in a buffer grown to what the kernel reports (plus slack for
+/// processes started meanwhile; a full buffer is grown and asked again).
+pub fn listAllPids(gpa: std.mem.Allocator, buf: *std.ArrayList(c_int)) []const c_int {
+    while (true) {
+        const need = proc_listallpids(null, 0);
+        const want: usize = @intCast(@max(need, 64) + 64);
+        if (buf.items.len < want) buf.resize(gpa, want + want / 4) catch return &.{};
+        const n = proc_listallpids(buf.items.ptr, @intCast(buf.items.len * @sizeOf(c_int)));
+        if (n <= 0) return &.{};
+        const k: usize = @intCast(n);
+        if (k < buf.items.len) return buf.items[0..k];
+        buf.resize(gpa, buf.items.len * 2) catch return buf.items[0..k];
+    }
+}
 pub extern "c" fn if_indextoname(index: c_uint, name: [*]u8) ?[*:0]u8;
 pub extern "c" fn notify_register_check(name: [*:0]const u8, token: *c_int) u32;
 pub extern "c" fn notify_get_state(token: c_int, state: *u64) u32;
@@ -237,6 +288,46 @@ pub const Smc = struct {
     pub fn keyInfo(s: *Smc, key: u32) ?[2]u32 {
         const out = s.call(&.{ .key = key, .data8 = 9 }) orelse return null;
         return .{ out.info_size, out.info_type };
+    }
+
+    /// The key at `index` (0 .. keyCount), for enumeration.
+    pub fn keyAt(s: *Smc, index: u32) ?u32 {
+        const out = s.call(&.{ .data8 = 8, .data32 = index }) orelse return null;
+        return out.key;
+    }
+
+    /// Number of keys ('#KEY', big-endian ui32).
+    pub fn keyCount(s: *Smc) u32 {
+        const inf = s.keyInfo(fourcc("#KEY")) orelse return 0;
+        const out = s.call(&.{ .key = fourcc("#KEY"), .info_size = inf[0], .info_type = inf[1], .data8 = 5 }) orelse return 0;
+        return std.mem.readInt(u32, out.bytes[0..4], .big);
+    }
+
+    /// Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78'
+    /// (Intel temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'.
+    pub fn readValue(s: *Smc, key: u32, info: [2]u32) ?f64 {
+        if (!numericType(info)) return null;
+        if (info[1] == fourcc("flt ")) return if (s.readFloat(key, info)) |f| @floatCast(f) else null;
+        const out = s.call(&.{ .key = key, .info_size = info[0], .info_type = info[1], .data8 = 5 }) orelse return null;
+        const b = out.bytes;
+        return switch (info[1]) {
+            fourcc("sp78") => @as(f64, @floatFromInt(std.mem.readInt(i16, b[0..2], .big))) / 256,
+            fourcc("fpe2") => @as(f64, @floatFromInt(std.mem.readInt(u16, b[0..2], .big))) / 4,
+            fourcc("ui8 ") => @floatFromInt(b[0]),
+            fourcc("ui16") => @floatFromInt(std.mem.readInt(u16, b[0..2], .big)),
+            fourcc("ui32") => @floatFromInt(std.mem.readInt(u32, b[0..4], .big)),
+            else => null,
+        };
+    }
+
+    pub fn numericType(info: [2]u32) bool {
+        return switch (info[1]) {
+            fourcc("flt ") => info[0] == 4,
+            fourcc("sp78"), fourcc("fpe2"), fourcc("ui16") => info[0] == 2,
+            fourcc("ui8 ") => info[0] == 1,
+            fourcc("ui32") => info[0] == 4,
+            else => false,
+        };
     }
 
     /// Read a 'flt ' key (little-endian f32). `info` comes from keyInfo.

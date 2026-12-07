@@ -13,6 +13,8 @@ const collect = @import("collect.zig");
 const jobsview = @import("jobsview.zig");
 const btop = @import("btop.zig");
 const fleet = @import("fleet.zig");
+const pbox = @import("panels.zig");
+const procs_mod = @import("procs.zig");
 const c = sys.c;
 const Allocator = std.mem.Allocator;
 const Screen = term.Screen;
@@ -277,6 +279,7 @@ const Local = struct {
     reg: series.Registry,
     col: collect.Collector,
     sample: series.Sample,
+    procs: procs_mod.Scanner,
 };
 
 pub const Style_ = enum { classic, btop };
@@ -492,6 +495,11 @@ pub const App = struct {
     /// Fleet view (f): every host at once over its own connections.
     fleet: ?*fleet.Fleet = null,
     show_fleet: bool = false,
+    /// process and sensors boxes (btop view): answers and key state
+    pv: pbox.State = .{},
+    /// `o`: the process/sensors boxes off where they are on by default
+    /// (wide, narrow, strip) and on where they are off (medium)
+    panels_flip: bool = false,
 
     const max_cached = 10;
     const HostCache = struct {
@@ -592,6 +600,7 @@ pub const App = struct {
     pub fn switchState(app: *App) ?i64 {
         app.saveHost();
         app.jobs.reset();
+        app.pv.reset();
         const since = app.restoreHost(app.host_i);
         app.cached_at = since orelse 0;
         if (since == null) {
@@ -681,6 +690,7 @@ pub const App = struct {
         l.reg = series.Registry.init(app.gpa);
         l.col = try collect.Collector.init(app.gpa, &l.reg);
         l.sample = series.Sample.init(app.gpa);
+        l.procs = procs_mod.Scanner.init(app.gpa);
         app.local = l;
         app.interval_s = app.cfg.interval;
         var ib = codec.Buf.init(app.gpa);
@@ -691,6 +701,8 @@ pub const App = struct {
         l.sample.reset(l.reg.count(), sys.now());
         try l.col.sample(&l.sample);
         try l.col.info(&ib);
+        var kb: [64]u8 = undefined;
+        try ib.bytes(try std.fmt.bufPrint(&tmp, "procs={s}\n", .{l.procs.keysText(&kb)}));
         if (app.cfg.price_per_kwh) |p| try ib.bytes(try std.fmt.bufPrint(&tmp, "price_per_kwh={d}\ncurrency={s}\n", .{ p, app.cfg.currency }));
         try ib.bytes(try std.fmt.bufPrint(&tmp, "baseline_watts={d}\npsu_efficiency={d}\n", .{ app.cfg.baseline_watts, app.cfg.psu_efficiency }));
         app.info.set(ib.items());
@@ -701,6 +713,7 @@ pub const App = struct {
         l.col.deinit();
         l.reg.deinit();
         l.sample.deinit();
+        l.procs.deinit();
         app.gpa.destroy(l);
         app.local = null;
     }
@@ -720,6 +733,20 @@ pub const App = struct {
         app.have_data = true;
         app.last_t = l.sample.t;
         app.pushHist();
+        app.localPanels();
+    }
+
+    /// Standalone mode: the process and sensors boxes from in-process readers.
+    fn localPanels(app: *App) void {
+        const l = app.local orelse return;
+        if (!app.pv.want_procs and !app.pv.want_sensors) return;
+        const cpu_w = app.dir.get("p.pkg") orelse app.dir.get("p.apu.cpu");
+        app.pv.localRefresh(app.gpa, &l.procs, &l.col, &l.sample, cpu_w);
+    }
+
+    /// Which boxes the btop layout has for this host.
+    pub fn boxOpts(app: *App, has_power: bool) btop.Opts {
+        return .{ .has_power = has_power, .procs = pbox.supportsProcs(&app.info), .sensors = pbox.supportsSensors(&app.info), .flip = app.panels_flip };
     }
 
     /// Fill the live rings from the daemon's recent raw history.
@@ -824,6 +851,8 @@ pub const App = struct {
                 'I' => app.info.set(fr.payload),
                 'J' => app.jobs.onJobs(fr.payload),
                 'R' => app.onResult(fr.payload),
+                'P' => app.pv.onProcs(app.gpa, fr.payload),
+                'N' => app.pv.onSensors(app.gpa, fr.payload),
                 else => {},
             }
         }
@@ -1258,6 +1287,7 @@ pub const App = struct {
                 dirty = true;
             }
             if (app.show_jobs and app.conn != null) app.jobs.maybeRequest(&app.conn.?);
+            if (!app.show_jobs and !app.show_fleet and app.conn != null) app.pv.maybeRequest(&app.conn.?, &app.info, app.interval_s);
         }
     }
 
@@ -1276,7 +1306,18 @@ pub const App = struct {
             if (k == 0x1b and i + 2 < keys.len and keys[i + 1] == '[') {
                 const a = keys[i + 2];
                 i += 2;
-                if (a == 'D') app.scroll(1) else if (a == 'C') app.scroll(-1) else if (a == 'Z') app.prevHost() else continue;
+                if (a == 'D') app.scroll(1) else if (a == 'C') app.scroll(-1) else if (a == 'Z') app.prevHost() else if ((a == 'A' or a == 'B') and app.pv.want_procs) {
+                    app.pv.scrollBy(if (a == 'A') -1 else 1);
+                } else if ((a == '5' or a == '6') and i + 1 < keys.len and keys[i + 1] == '~' and app.pv.want_procs) {
+                    i += 1;
+                    const page: isize = @intCast(@max(app.pv.visible, 2) - 1);
+                    app.pv.scrollBy(if (a == '5') -page else page);
+                } else continue;
+                changed = true;
+                continue;
+            }
+            // process box sort keys (only those the host offers, only while shown)
+            if (app.pv.want_procs and !app.show_jobs and !app.show_fleet and app.pv.onKey(k, &app.info)) {
                 changed = true;
                 continue;
             }
@@ -1307,6 +1348,11 @@ pub const App = struct {
                     if (app.mode != .live) app.z_dirty = true;
                 },
                 's', 'S' => app.net_sync = !app.net_sync,
+                'o', 'O' => {
+                    if (app.style != .btop or !app.panelsAvail()) continue;
+                    app.panels_flip = !app.panels_flip;
+                    app.pv.scroll = 0;
+                },
                 'f', 'F' => app.toggleFleet(),
                 'p', 'P' => {
                     privacy = (privacy + 1) % 3;
@@ -1340,6 +1386,13 @@ pub const App = struct {
         if (app.fleet == null) app.fleet = fleet.Fleet.init(app.gpa, app.hosts.items) catch return;
         app.fleet.?.open();
         app.show_fleet = true;
+    }
+
+    /// The host offers process or sensor lists and the btop layout at this
+    /// size can show them.
+    pub fn panelsAvail(app: *App) bool {
+        if (!pbox.supportsProcs(&app.info) and !pbox.supportsSensors(&app.info)) return false;
+        return btop.kindOf(app.scr.w, app.scr.h) != .ticker;
     }
 
     fn nextHost(app: *App) void {
@@ -1526,12 +1579,13 @@ pub const App = struct {
         const hosts_hint: []const u8 = if (app.hosts.items.len > 1) " · tab host" else "";
         const sty: []const u8 = if (app.style == .btop) "b classic" else "b btop";
         const sync_hint: []const u8 = if (app.style == .btop) (if (app.net_sync) " · s unsync" else " · s sync") else "";
+        const panels_hint: []const u8 = if (app.style == .btop and app.panelsAvail()) (if (app.pv.want_procs or app.pv.want_sensors) " · o hide procs" else " · o procs") else "";
         const priv: []const u8 = switch (privacy) {
             0 => " · p privacy",
             1 => " · p privacy:names",
             else => " · p privacy:all",
         };
-        const txt = std.fmt.bufPrint(&b, "q quits · {s}{s} · +/- zoom · ←→ scroll · {s}{s} · j jobs{s}{s} · {d}s", .{ m, off, sty, sync_hint, hosts_hint, priv, app.interval_s }) catch "";
+        const txt = std.fmt.bufPrint(&b, "q quits · {s}{s} · +/- zoom · ←→ scroll · {s}{s}{s} · j jobs{s}{s} · {d}s", .{ m, off, sty, sync_hint, panels_hint, hosts_hint, priv, app.interval_s }) catch "";
         _ = s.text(0, y, txt, Style.dim_, w);
     }
 
@@ -2210,6 +2264,36 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
             }
         }
         app.draw();
+        // --keys: keys pressed before the screenshot (o, sort keys, arrows)
+        if (dump_keys) |ks| {
+            var i: usize = 0;
+            while (i < ks.len) {
+                const n: usize = if (ks[i] == 0x1b and i + 2 < ks.len) (if (i + 3 < ks.len and ks[i + 3] == '~') 4 else 3) else 1;
+                _ = app.onKeys(ks[i .. i + n]);
+                app.draw();
+                i += n;
+            }
+        }
+        // the process and sensors boxes ask once they are on screen
+        if (!app.show_fleet and !app.show_jobs and (app.pv.want_procs or app.pv.want_sensors)) {
+            if (app.local != null) {
+                app.localPanels();
+                if (app.pv.want_procs) {
+                    sys.sleepMs(1000); // a second scan: rates
+                    app.localPanels();
+                }
+            } else if (app.conn) |*cn| {
+                app.pv.maybeRequest(cn, &app.info, app.interval_s);
+                const t_end = sys.monoNs() + 4000 * std.time.ns_per_ms;
+                while (sys.monoNs() < t_end and ((app.pv.want_procs and pbox.supportsProcs(&app.info) and (!app.pv.have_procs or app.pv.hdr.window == 0)) or (app.pv.want_sensors and pbox.supportsSensors(&app.info) and !app.pv.have_sensors))) {
+                    const alive = cn.fill(200) catch true; // timeout: keep waiting
+                    if (!alive) break;
+                    app.drainFrames();
+                    app.pv.maybeRequest(cn, &app.info, app.interval_s); // rates: a second answer
+                }
+            }
+            app.draw();
+        }
         for (0..h) |y| {
             var line: [65536]u8 = undefined;
             var n: usize = 0;
@@ -2253,6 +2337,7 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
         app.scr.deinit();
         app.dir.deinit();
         app.jobs.deinit();
+        app.pv.deinit(gpa);
         app.tracks.deinit();
         for (0..App.max_cached) |i| app.freeCached(i);
         app.pend_live.deinit(gpa);
@@ -2303,6 +2388,9 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
 pub var dump_spec: ?[]const u8 = null;
 pub var dump_zoom: u8 = 0;
 pub var dump_jobs: bool = false;
+/// --keys STR: keys applied before a --dump screenshot ("\e[B" style
+/// escapes are given literally by the shell)
+pub var dump_keys: ?[]const u8 = null;
 /// --dump-ansi: the dump keeps its colours (truecolor SGR per style change)
 pub var dump_ansi: bool = false;
 pub var style_override: ?[]const u8 = null;

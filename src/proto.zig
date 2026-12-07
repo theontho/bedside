@@ -20,6 +20,8 @@ pub const Req = enum(u8) {
     query = 'q',
     jobs = 'j',
     job_series = 'k',
+    procs = 'p',
+    sensors = 'n',
     _,
 };
 
@@ -29,6 +31,8 @@ pub const Resp = enum(u8) {
     live = 'L',
     result = 'R',
     jobs = 'J',
+    procs = 'P',
+    sensors = 'N',
     err = 'E',
     _,
 };
