@@ -1,1 +1,373 @@
-//! macOS FFI declarations (stub).
+//! macOS FFI: Mach host statistics, sysctl, libproc, notify, CoreFoundation and
+//! IOKit (linked), plus private IOReport / IOHIDEventSystem / SystemConfiguration
+//! symbols resolved with dlopen/dlsym at runtime (the SDK ships no stubs for
+//! the private ones). Declarations are hand-written; no bindings crate.
+#![allow(non_upper_case_globals, non_camel_case_types, clippy::upper_case_acronyms)]
+
+use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::ptr::NonNull;
+
+pub type kern_return_t = c_int;
+pub type mach_port_t = c_uint;
+pub type natural_t = c_uint;
+pub type io_object_t = mach_port_t;
+pub type CFTypeRef = *const c_void;
+pub type CFIndex = isize;
+
+pub const PROCESSOR_CPU_LOAD_INFO: c_int = 2;
+pub const HOST_VM_INFO64: c_int = 4;
+pub const UTF8: u32 = 0x0800_0100;
+pub const kCFNumberSInt32Type: CFIndex = 3;
+pub const kCFNumberSInt64Type: CFIndex = 4;
+
+/// Opaque C object that is only ever used by address.
+#[repr(C)]
+pub struct Opaque {
+    _p: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VmStats64 {
+    pub free_count: natural_t,
+    pub active_count: natural_t,
+    pub inactive_count: natural_t,
+    pub wire_count: natural_t,
+    pub zero_fill_count: u64,
+    pub reactivations: u64,
+    pub pageins: u64,
+    pub pageouts: u64,
+    pub faults: u64,
+    pub cow_faults: u64,
+    pub lookups: u64,
+    pub hits: u64,
+    pub purges: u64,
+    pub purgeable_count: natural_t,
+    pub speculative_count: natural_t,
+    pub decompressions: u64,
+    pub compressions: u64,
+    pub swapins: u64,
+    pub swapouts: u64,
+    pub compressor_page_count: natural_t,
+    pub throttled_count: natural_t,
+    pub external_page_count: natural_t,
+    pub internal_page_count: natural_t,
+    pub total_uncompressed_pages_in_compressor: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct XswUsage {
+    pub total: u64,
+    pub avail: u64,
+    pub used: u64,
+    pub pagesize: u32,
+    pub encrypted: u32,
+}
+
+// Functions without pointer arguments are declared `safe`.
+unsafe extern "C" {
+    pub safe fn mach_host_self() -> mach_port_t;
+    pub safe fn mach_task_self() -> mach_port_t;
+    pub fn host_processor_info(
+        host: mach_port_t,
+        flavor: c_int,
+        out_count: *mut natural_t,
+        info: *mut *mut c_int,
+        info_count: *mut c_uint,
+    ) -> kern_return_t;
+    pub fn host_statistics64(host: mach_port_t, flavor: c_int, info: *mut c_void, count: *mut c_uint) -> kern_return_t;
+    pub fn vm_deallocate(task: mach_port_t, addr: usize, size: usize) -> kern_return_t;
+    pub fn proc_listallpids(buf: *mut c_void, size: c_int) -> c_int;
+    pub fn proc_name(pid: c_int, buf: *mut c_void, size: u32) -> c_int;
+    pub fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
+    pub fn notify_get_state(token: c_int, state: *mut u64) -> u32;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    pub fn CFRelease(cf: CFTypeRef);
+    pub fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    pub safe fn CFStringGetTypeID() -> usize;
+    pub safe fn CFNumberGetTypeID() -> usize;
+    pub safe fn CFDictionaryGetTypeID() -> usize;
+    pub safe fn CFBooleanGetTypeID() -> usize;
+    pub fn CFBooleanGetValue(b: CFTypeRef) -> u8;
+    pub fn CFStringCreateWithCString(alloc: *const c_void, s: *const c_char, enc: u32) -> CFTypeRef;
+    pub fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, size: CFIndex, enc: u32) -> u8;
+    pub fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
+    pub fn CFDictionaryGetCount(d: CFTypeRef) -> CFIndex;
+    pub fn CFDictionaryCreateMutableCopy(alloc: *const c_void, cap: CFIndex, d: CFTypeRef) -> CFTypeRef;
+    pub fn CFDictionaryCreateMutable(alloc: *const c_void, cap: CFIndex, kcb: *const Opaque, vcb: *const Opaque) -> CFTypeRef;
+    pub fn CFDictionarySetValue(d: CFTypeRef, key: CFTypeRef, value: CFTypeRef);
+    pub fn CFArrayCreateMutable(alloc: *const c_void, cap: CFIndex, cb: *const Opaque) -> CFTypeRef;
+    pub fn CFArrayAppendValue(a: CFTypeRef, v: CFTypeRef);
+    pub fn CFArrayGetCount(a: CFTypeRef) -> CFIndex;
+    pub fn CFArrayGetValueAtIndex(a: CFTypeRef, i: CFIndex) -> CFTypeRef;
+    pub fn CFNumberCreate(alloc: *const c_void, ty: CFIndex, v: *const c_void) -> CFTypeRef;
+    pub fn CFNumberGetValue(n: CFTypeRef, ty: CFIndex, v: *mut c_void) -> u8;
+    pub static kCFTypeArrayCallBacks: Opaque;
+    pub static kCFTypeDictionaryKeyCallBacks: Opaque;
+    pub static kCFTypeDictionaryValueCallBacks: Opaque;
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    pub fn IOServiceMatching(name: *const c_char) -> CFTypeRef;
+    /// Consumes `matching`.
+    pub fn IOServiceGetMatchingService(main: mach_port_t, matching: CFTypeRef) -> io_object_t;
+    /// Consumes `matching`.
+    pub fn IOServiceGetMatchingServices(main: mach_port_t, matching: CFTypeRef, it: *mut io_object_t) -> kern_return_t;
+    pub safe fn IOIteratorNext(it: io_object_t) -> io_object_t;
+    pub safe fn IOObjectRelease(o: io_object_t) -> kern_return_t;
+    pub fn IORegistryEntryCreateCFProperty(e: io_object_t, key: CFTypeRef, alloc: *const c_void, opts: u32) -> CFTypeRef;
+    pub fn IORegistryEntrySearchCFProperty(
+        e: io_object_t,
+        plane: *const c_char,
+        key: CFTypeRef,
+        alloc: *const c_void,
+        opts: u32,
+    ) -> CFTypeRef;
+    pub fn IORegistryEntryGetChildEntry(e: io_object_t, plane: *const c_char, child: *mut io_object_t) -> kern_return_t;
+}
+
+// ---------------------------------------------------------------- CF helpers
+
+/// An owned CoreFoundation object (Create/Copy rule), released on Drop.
+pub struct Cf(NonNull<c_void>);
+
+impl Cf {
+    /// Take ownership of a +1 reference; None for NULL.
+    pub fn new(p: CFTypeRef) -> Option<Cf> {
+        NonNull::new(p as *mut c_void).map(Cf)
+    }
+    pub fn ptr(&self) -> CFTypeRef {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for Cf {
+    fn drop(&mut self) {
+        // SAFETY: we own one reference to a live CF object.
+        unsafe { CFRelease(self.0.as_ptr()) }
+    }
+}
+
+/// A CFString that lives as long as the returned guard.
+pub fn cfstr(s: &str) -> Cf {
+    let c = CString::new(s).expect("no NUL in key");
+    // SAFETY: c is a valid NUL-terminated string; the result is +1.
+    Cf::new(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) }).expect("CFString")
+}
+
+pub fn type_of(p: CFTypeRef) -> usize {
+    if p.is_null() {
+        return 0;
+    }
+    // SAFETY: p is a non-null CF object from a CF/IOKit getter.
+    unsafe { CFGetTypeID(p) }
+}
+
+/// A CFString (or NULL / other type) as a Rust string ("" otherwise).
+pub fn to_string(p: CFTypeRef) -> String {
+    if type_of(p) != CFStringGetTypeID() {
+        return String::new();
+    }
+    let mut buf = [0 as c_char; 256];
+    // SAFETY: p is a CFString; buf is writable for its length.
+    if unsafe { CFStringGetCString(p, buf.as_mut_ptr(), buf.len() as CFIndex, UTF8) } == 0 {
+        return String::new();
+    }
+    // SAFETY: CFStringGetCString NUL-terminated buf.
+    unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+}
+
+/// A CFNumber or CFBoolean as i64.
+pub fn to_i64(p: CFTypeRef) -> Option<i64> {
+    let t = type_of(p);
+    if t == 0 {
+        return None;
+    }
+    if t == CFBooleanGetTypeID() {
+        // SAFETY: p is a CFBoolean.
+        return Some(unsafe { CFBooleanGetValue(p) } as i64);
+    }
+    if t != CFNumberGetTypeID() {
+        return None;
+    }
+    let mut out = 0i64;
+    // SAFETY: p is a CFNumber; out is a valid i64 out-pointer.
+    let ok = unsafe { CFNumberGetValue(p, kCFNumberSInt64Type, &mut out as *mut i64 as *mut c_void) };
+    (ok != 0).then_some(out)
+}
+
+/// Borrowed value for `key` in a CFDictionary (NULL if absent or `d` is not a dictionary).
+pub fn dict_get(d: CFTypeRef, key: &Cf) -> CFTypeRef {
+    if type_of(d) != CFDictionaryGetTypeID() {
+        return std::ptr::null();
+    }
+    // SAFETY: d is a CFDictionary and key a CFString.
+    unsafe { CFDictionaryGetValue(d, key.ptr()) }
+}
+
+pub fn dict_i64(d: CFTypeRef, key: &Cf) -> Option<i64> {
+    to_i64(dict_get(d, key))
+}
+
+/// Borrowed items of a CFArray.
+pub fn array_items(a: CFTypeRef) -> Vec<CFTypeRef> {
+    if a.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: a is a CFArray; indices are within its count.
+    unsafe {
+        let n = CFArrayGetCount(a);
+        (0..n).map(|i| CFArrayGetValueAtIndex(a, i)).filter(|p| !p.is_null()).collect()
+    }
+}
+
+/// Owned IOKit registry property.
+pub fn io_property(obj: io_object_t, key: &Cf) -> Option<Cf> {
+    // SAFETY: key is a CFString; the result follows the Create rule.
+    Cf::new(unsafe { IORegistryEntryCreateCFProperty(obj, key.ptr(), std::ptr::null(), 0) })
+}
+
+/// sysctlbyname for a plain integer value.
+pub fn sysctl_int<T: Copy + Default>(name: &str) -> Option<T> {
+    let c = CString::new(name).ok()?;
+    let mut v = T::default();
+    let mut len = std::mem::size_of::<T>();
+    // SAFETY: v is valid for len bytes.
+    let r = unsafe { libc::sysctlbyname(c.as_ptr(), &mut v as *mut T as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
+    (r == 0).then_some(v)
+}
+
+pub fn sysctl_str(name: &str) -> Option<String> {
+    let c = CString::new(name).ok()?;
+    let mut buf = [0u8; 128];
+    let mut len = buf.len();
+    // SAFETY: buf is valid for len bytes.
+    let r = unsafe { libc::sysctlbyname(c.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
+    if r != 0 || len == 0 {
+        return None;
+    }
+    let n = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+    Some(String::from_utf8_lossy(&buf[..n]).into_owned())
+}
+
+// ---------------------------------------------------------------- dlsym tables
+
+fn dl_open(path: &str) -> Option<*mut c_void> {
+    let c = CString::new(path).ok()?;
+    // SAFETY: valid path string; RTLD_LAZY.
+    let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_LAZY) };
+    (!h.is_null()).then_some(h)
+}
+
+/// Resolve `name` in `h` as a function pointer of type `F`.
+///
+/// # Safety
+/// `F` must be an `extern "C"` fn pointer type matching the symbol's real signature.
+unsafe fn dl_sym<F: Copy>(h: *mut c_void, name: &str) -> Option<F> {
+    assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*mut c_void>());
+    let c = CString::new(name).ok()?;
+    // SAFETY: h is a live dlopen handle.
+    let p = unsafe { libc::dlsym(h, c.as_ptr()) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: caller guarantees F is the symbol's fn pointer type; sizes match.
+    Some(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&p) })
+}
+
+type D = CFTypeRef;
+
+/// Private libIOReport.dylib (what powermetrics and macmon use).
+#[derive(Clone, Copy)]
+pub struct IOReport {
+    pub copy_channels_in_group: unsafe extern "C" fn(D, D, u64, u64, u64) -> D,
+    pub merge_channels: unsafe extern "C" fn(D, D, D),
+    pub create_subscription: unsafe extern "C" fn(*const c_void, D, *mut D, u64, D) -> *const c_void,
+    pub create_samples: unsafe extern "C" fn(*const c_void, D, D) -> D,
+    pub create_samples_delta: unsafe extern "C" fn(D, D, D) -> D,
+    pub channel_get_group: unsafe extern "C" fn(D) -> D,
+    pub channel_get_channel_name: unsafe extern "C" fn(D) -> D,
+    pub channel_get_unit_label: unsafe extern "C" fn(D) -> D,
+    pub simple_get_integer_value: unsafe extern "C" fn(D, i32) -> i64,
+    pub state_get_count: unsafe extern "C" fn(D) -> i32,
+    pub state_get_name_for_index: unsafe extern "C" fn(D, i32) -> D,
+    pub state_get_residency: unsafe extern "C" fn(D, i32) -> i64,
+}
+
+impl IOReport {
+    pub fn load() -> Option<IOReport> {
+        let h = dl_open("/usr/lib/libIOReport.dylib")?;
+        // SAFETY: each type matches the (reverse-engineered, widely used) IOReport signature.
+        unsafe {
+            Some(IOReport {
+                copy_channels_in_group: dl_sym(h, "IOReportCopyChannelsInGroup")?,
+                merge_channels: dl_sym(h, "IOReportMergeChannels")?,
+                create_subscription: dl_sym(h, "IOReportCreateSubscription")?,
+                create_samples: dl_sym(h, "IOReportCreateSamples")?,
+                create_samples_delta: dl_sym(h, "IOReportCreateSamplesDelta")?,
+                channel_get_group: dl_sym(h, "IOReportChannelGetGroup")?,
+                channel_get_channel_name: dl_sym(h, "IOReportChannelGetChannelName")?,
+                channel_get_unit_label: dl_sym(h, "IOReportChannelGetUnitLabel")?,
+                simple_get_integer_value: dl_sym(h, "IOReportSimpleGetIntegerValue")?,
+                state_get_count: dl_sym(h, "IOReportStateGetCount")?,
+                state_get_name_for_index: dl_sym(h, "IOReportStateGetNameForIndex")?,
+                state_get_residency: dl_sym(h, "IOReportStateGetResidency")?,
+            })
+        }
+    }
+}
+
+/// Private IOHIDEventSystemClient API (temperature sensors without SMC or sudo).
+#[derive(Clone, Copy)]
+pub struct Hid {
+    pub client_create: unsafe extern "C" fn(*const c_void) -> D,
+    pub set_matching: unsafe extern "C" fn(D, D) -> c_int,
+    pub copy_services: unsafe extern "C" fn(D) -> D,
+    pub service_copy_property: unsafe extern "C" fn(D, D) -> D,
+    pub service_copy_event: unsafe extern "C" fn(D, i64, i32, i64) -> D,
+    pub event_get_float_value: unsafe extern "C" fn(D, i32) -> f64,
+}
+
+impl Hid {
+    pub fn load() -> Option<Hid> {
+        let h = dl_open("/System/Library/Frameworks/IOKit.framework/IOKit")?;
+        // SAFETY: signatures as used by every IOHID temperature reader.
+        unsafe {
+            Some(Hid {
+                client_create: dl_sym(h, "IOHIDEventSystemClientCreate")?,
+                set_matching: dl_sym(h, "IOHIDEventSystemClientSetMatching")?,
+                copy_services: dl_sym(h, "IOHIDEventSystemClientCopyServices")?,
+                service_copy_property: dl_sym(h, "IOHIDServiceClientCopyProperty")?,
+                service_copy_event: dl_sym(h, "IOHIDServiceClientCopyEvent")?,
+                event_get_float_value: dl_sym(h, "IOHIDEventGetFloatValue")?,
+            })
+        }
+    }
+}
+
+/// SystemConfiguration network interface kinds (public API, loaded lazily).
+#[derive(Clone, Copy)]
+pub struct Sc {
+    pub copy_all: unsafe extern "C" fn() -> D,
+    pub get_bsd_name: unsafe extern "C" fn(D) -> D,
+    pub get_type: unsafe extern "C" fn(D) -> D,
+}
+
+impl Sc {
+    pub fn load() -> Option<Sc> {
+        let h = dl_open("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration")?;
+        // SAFETY: documented SCNetworkInterface signatures.
+        unsafe {
+            Some(Sc {
+                copy_all: dl_sym(h, "SCNetworkInterfaceCopyAll")?,
+                get_bsd_name: dl_sym(h, "SCNetworkInterfaceGetBSDName")?,
+                get_type: dl_sym(h, "SCNetworkInterfaceGetInterfaceType")?,
+            })
+        }
+    }
+}
