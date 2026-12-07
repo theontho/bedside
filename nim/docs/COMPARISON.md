@@ -1,0 +1,251 @@
+# vitals-nim compared with vitals (Zig), vitals-rs, vitals-odin and vitals-c
+
+vitals-nim is a port of vitals (Zig) to Nim 2.4.2. It was written against
+783f5bc, then brought up to Zig main 8ac1005, which includes the hardening
+merge 8b786d5. It uses only the Nim standard library, libc, and the
+OS frameworks and libraries that Zig also uses (IOKit, CoreFoundation,
+IOReport, libnvidia-ml through `dlopen`). It reads and writes the same chunks
+(FORMAT.md), speaks the same protocol (PROTOCOL.md), and takes the same CLI
+and `~/.config/vitals/config.toml`. Daemons and clients of all the ports can
+be mixed. The port was written by Claude from the Zig source, with the Rust,
+Odin and C notes as a list of Zig bugs not to copy. Effort figures are
+indicative only.
+
+Hosts: **mac** is an M1 Pro laptop. **gpu-box** is a Ryzen 5 5600X with an
+RTX 3090 running Arch, usually loaded by batch jobs. **nas** is a Ryzen 5 PRO
+5350GE APU with ZFS. During this port the Mac ran six port agents at once
+(load average 17 to 35), so Mac timings are noisy.
+
+## Build settings and safety
+
+The shipped binary is built with `-d:release --mm:orc`. In Nim 2,
+`-d:release` keeps bounds checks, overflow checks, range checks, nil checks
+and assertions on. Only `-d:danger` removes them. `./build.sh danger` exists
+for benchmarks but is not installed. A failed check raises a `Defect`, which
+ends the process with a stack trace (the Nim version of a Zig safety panic).
+Expected corruption (bad chunks, bad frames, bad WAL records) raises the
+catchable `CorruptError` and never reaches a `Defect`.
+
+ARC and ORC were both measured. `bench-sample` on the Mac gave 478 to 505
+µs of CPU per sample for both, which is within the noise. ARC is 17 KB
+smaller (755 KB against 771 KB). ORC is kept as the default, because the TUI
+and the registry hold `ref` objects that could form cycles in future code.
+
+## Compatibility checks
+
+| check | result |
+|---|---|
+| `recode` of every Zig chunk on the Mac (raw, 1m, 15m: 10 files) | byte-identical |
+| `rebuild-rollups` from Zig raw chunks, compared with Zig's own 1m and 15m files | byte-identical |
+| `c/tests/compare-cli.sh` style run: 14 commands (fsck, status, export, summary, jobs) on a copy of the Mac Zig data | identical output |
+| fsck, 3 exports, summary and status over a 3000-file corrupted corpus (`fuzz-chunks`) | identical output and exit code (fsck: 5575 lines, exit 1) |
+| WAL handoff on one data dir: Zig daemon, then Nim, then Zig, and the reverse | no lost samples, identical exports |
+| Zig and Nim clients (`summary`, `export`, `export --wall`, `jobs`, `status`) against the Nim daemon (TCP 7784) and the Zig daemon (socket), on mac, gpu-box and nas | 28 of 28 comparisons on Linux and 8 of 8 on the Mac byte-identical |
+| series sets: Nim collector against Zig collector | identical names (65 on mac, 92 on gpu-box, 86 on nas) and identical `info` keys |
+| `jobs` JSON, table, `--by` and the `k` response on gpu-box | byte-identical |
+| Zig TUI against the Nim daemon, and the Nim TUI against the Zig daemon | work |
+| Nim TUI `--dump` against Zig `--dump` | see the TUI section |
+| `c/tests/compare-cli.sh` style run against a Zig main (8ac1005) build: 14 commands, including the new edge cases (`--interval 0`, `--interval 99999`, `--zoom 7`, `--step` above u32, `--since 1970-01-01`) | identical output and exit codes |
+| parity harness (`parity/` on the parity-audit branch, a work-in-progress snapshot, `--quick`) against a Zig main build | the groups that ran were identical or ok in both: fake-daemon dumps (btop, classic, jobs, fleet), daemon info keys and series, real-daemon dumps both ways, hostile-client answers, stall recovery, no-daemon dump and pty. The `cli`, `flags` and `hostile-daemon` groups failed inside the harness itself (a Python TypeError) for both binaries |
+
+## Safety: Zig bugs avoided
+
+The bugs already listed in vitals-rs, vitals-odin and vitals-c were all
+avoided in the port, each by rejecting or saturating the input:
+
+- `q` with `start = INT64_MIN`, `end = INT64_MAX`: Nim answers `E BadRange`.
+  Responses that would exceed the 16 MiB frame limit get `E TooLarge`.
+- Chunks with a CRC-valid but absurd start are skipped (`saneTime`, ±2^62),
+  and so are WAL headers with an absurd start.
+- WAL `S` deltas wrap (two's complement), as the format intends.
+- `interval=0` or a huge interval from a daemon is clamped by the client.
+- u16 counts are capped when encoding, `export --step` above u32 is
+  rejected, and `pickStep` saturates.
+- `--zoom` above 4 is rejected with the message the installed vitals-zig
+  prints. Zig 783f5bc itself panics with "invalid enum value".
+
+A hostile-client run against the Nim daemon (bad ranges, oversized
+results, corrupt frames, unknown requests, zero-length and 2 GiB length
+prefixes, 70 clients at once) left it running. Every bad request got its
+`E` reply. The first 64 clients were served and the rest were refused.
+
+In the harness's `rss-growth` hostile-client check, the Nim daemon grew
+from 14 MB to 81 MB, against 15 MB to 58 MB for Zig. Neither failed. Nim's
+allocator keeps freed pages for reuse, and that has not been tuned.
+
+## Zig bugs found in this port that are not in the other lists
+
+1. **NVML stays loaded after a failed init (nas).** On a host where
+   `libnvidia-ml.so` exists but `nvmlInit` fails (nas has the library but
+   no NVIDIA GPU), Zig keeps the library mapped. It costs about 18 MiB of
+   resident memory for the life of the daemon, which is most of why the
+   Zig daemon is 32 to 34 MB on nas. Nim calls `dlclose` when init fails,
+   and its collector drops from 28 MB to 8 MB there.
+2. **`vitals jobs` trusts the reply shape.** The client assumes the `J`
+   reply is a JSON object and indexes it directly. A daemon, or anything on
+   the socket, that answers with an array or a scalar crashes the Zig
+   client. Found by code reading and not reproduced. Nim checks the kind and
+   reports `Corrupt`.
+3. **Runaway `export`/`summary` in Zig main.** 8b786d5 caps `pickStep` at a
+   year per bucket. In file mode (no daemon), `export --since
+   999999999999d` then needs about 2.7e9 buckets, and Zig allocates and
+   fills 8 bytes per bucket for every column, about 22 GB each. It ran for
+   minutes before it was stopped. `summary --since 99999999y` has the same
+   problem, at 1e8 buckets per query. Before the cap, pickStep scaled the
+   step instead. Against a daemon the same request gets `E BadRange`. Nim
+   answers `vitals: BadRange` in file mode as well.
+4. **`parseJson` depth** is a porting hazard rather than a Zig bug. Nim's
+   `std/json` recurses without a limit, so a deeply nested `state.json` or
+   `.jsonl` line would overflow the stack in a direct port. Nim checks the
+   nesting depth (256) before parsing.
+
+## What Nim made easier and harder
+
+**Easier**
+- `-d:release` keeps the checks, so the shipped build has the same safety
+  net as Zig ReleaseSafe without a separate sanitizer build. Fuzzing ran on
+  the shipped binary.
+- Exceptions suit the decoders. One `Reader` (pointer, length, position)
+  raises `CorruptError` on any short read, and the callers that need to
+  survive corruption (fsck, recovery, the daemon request loop) catch it in
+  one place.
+- `importc` and `{.header.}` make the C APIs (IOKit, CoreFoundation,
+  `getifaddrs`, `dlopen`) quick to bind, with no binding generator.
+- Compile times are short. A clean release build takes about 5 s and a
+  one-line edit about 2 s (see below), against about 15 s for a Zig
+  ReleaseSafe build.
+
+**Harder**
+- **Integer semantics.** Overflow checks trap, which is the goal, but the
+  format needs wrapping arithmetic in places (WAL deltas, Simple-8b
+  zigzag). Nim has no wrapping operators for signed integers, so `wrapAdd`
+  and `wrapSub` cast through `uint64`. Unsigned array index types also
+  need explicit conversions everywhere.
+- **`defer` and implicit results.** A proc that ends in an expression and
+  also has a `defer` runs the `defer` before the caller sees the value. In
+  the NVML loader, a `defer: dlclose` meant for the error path also ran on
+  success and unloaded the library, which caused a segfault on the first
+  call. The fix was an explicit `result` and a flag.
+- **Byte buffers.** `string` is the practical byte buffer, but
+  `string.add` does not take an `openArray[char]`, and `setLen` zero-fills,
+  which costs time in hot loops. Helpers (`addBytes`) fill the gaps.
+- **Style-insensitive identifiers.** `getenv` and `os.getEnv` are the same
+  identifier to Nim, so a local helper clashed with the standard library.
+  `AF_UNIX` was ambiguous between `posix` and `nativesockets`. A constant `HIST`
+  clashed with a type `Hist`. `posix` exports `DIR` and `Mode`, which clash
+  with ordinary names, and `SIGWINCH` had to be declared by hand.
+- **Generics and visibility.** Generic procs need `mixin` to find overloads
+  that are defined in the caller's module. `import x {.all.}` exposes
+  private procs to tests, but not private object fields.
+- **Missing POSIX pieces.** `rename`, `struct ifaddrs` and
+  `getifaddrs` are not in `std/posix` and needed `importc` declarations.
+- **Float formatting.** Zig's `{d}` (shortest round trip, then half-up
+  rounding of those digits) and its shortest `f32` formatting have no Nim
+  equivalent. `zfmt` reproduces them from Nim's `$` output, so `summary`,
+  `export` and the TUI match byte for byte.
+
+## Fuzz and test results
+
+| run | result |
+|---|---|
+| unit tests (`./build.sh test`, checks on): codec, store, db, protocol, config, parsers, jobs, macOS collector, TUI | all pass |
+| `fuzz-chunks` 200000 mutations of real chunks (seed 1) | 0 crashes; 28620 decoded, 171380 rejected |
+| `fuzz-wal` 20000 CRC-valid mutated WALs | 0 crashes |
+| parser and jobs fuzzing (mutated CRC-valid `.vjs` blocks, `state.json`, `.jsonl`, `/proc` files) | 0 crashes |
+| `leaks` on the macOS collector | 0 leaks |
+| hostile daemon frames against the Nim TUI | see the TUI section |
+
+## TUI
+
+The TUI (btop, classic, fleet and jobs views, zoom, privacy levels, host
+switching with a cache, reconnects) was compared with `--dump WxH` against
+Zig. Each comparison ran both binaries side by side, at 11 sizes and in 12
+modes, for 320 cases per host:
+
+| host, reference | raw-identical | identical after masking digits | differ |
+|---|---|---|---|
+| Mac, Zig main build (8ac1005) | 313 | 1 | 6 |
+| Mac, installed vitals-zig | 313 | 2 | 5 |
+| gpu-box, installed vitals-zig | 318 | 1 | 1 |
+| nas, installed vitals-zig | 320 | 0 | 0 |
+
+Every difference was a live sample or a second boundary between the two
+runs, and every one matched when rerun. The Mac's load average was about
+150 during the Zig-main sweep.
+
+- Tests: 35 of 35 pass on the Mac and on gpu-box. They include Zig's
+  `tui_hostile_test` cases (hand-picked extremes plus a 2500-iteration
+  fuzz), the two new fleet hostile tests and a fake daemon on a unix socket
+  serving malicious `I`/`D`/`L`/`R`/`J` frames. No Defects.
+- A pty smoke test passed on the Mac and on gpu-box: every key, every view,
+  and resizes down to 0x0 and 1x1. It ran against a local daemon, a remote
+  one, no daemon (local sampling) and an unreachable host.
+- Cost at 120x40 over 60 s: on the Mac, Nim used 26 ms of CPU and 7.6 MiB
+  max RSS, against Zig's 20 ms and 8.0 MiB. On gpu-box it was 37 ms and
+  7.4 MiB against 28 ms and 7.4 MiB. Both wrote identical bytes.
+- One deliberate difference: a bad `--dump` size prints `vitals: bad
+  --dump size` and exits 2. Zig main ends with the unhandled `error:
+  BadSize` and exit 1.
+
+## Size and cost
+
+| | Zig (783f5bc) | Nim |
+|---|---|---|
+| source lines (cloc, code only) | 14,802 (including inline tests) | 11,365 src + 1,581 tests |
+| stripped binary, macOS arm64 | 1.02 MB | 771 KB |
+| stripped binary, Linux x86_64 | 1.28 MB | 956 KB |
+| clean release build, Mac (`--parallelBuild:4`) | about 15 s (ReleaseSafe) | 4.7 s |
+| clean debug build, Mac | about 7 s | 3.4 s |
+| one-line edit, release / debug | | 1.7 s / 1.9 s |
+| generated C cache (`nimcache`) | | 6.7 MB release, 13 MB debug |
+
+Nim compiles to C and then runs clang. The C cache keeps one `.c` and one
+`.o` per module, so a one-line edit recompiles only the module that changed
+and relinks. The Linux binary was cross-compiled on the Mac with `zig cc
+-target x86_64-linux-gnu.2.17` as the C compiler and linker. The full build
+takes about 7 s.
+
+Daemon cost over 60 s, with the installed Nim and Zig daemons running side
+by side. On Linux it is read from `/proc/PID/stat` (10 ms ticks, so ±0.017%),
+and on the Mac from `ps` TIME.
+
+| host | CPU (Nim / Zig) | RSS (Nim / Zig) |
+|---|---|---|
+| Mac, M1 Pro (2 s interval) | 0.18% / 0.32% | 11.3 MB / 51 MB (`ps` RSS; `top` footprint 5.4 MB / 11 MB) |
+| gpu-box, NVIDIA (1 s, NVML, RAPL, jobs) | 0.13% / 0.13% | 14.3 MB / 23.0 MB |
+| nas, AMD APU + ZFS (1 s) | 0.12% / 0.43% | 12.8 MB / 34.3 MB |
+
+The per-sample cost measured with `bench-sample` is close to Zig's: 1.3 ms
+against 1.1 to 1.4 ms on the Mac, 520 to 575 µs against 520 to 530 µs on
+gpu-box, and 800 to 850 µs against 780 to 800 µs on nas. The Zig daemon's
+higher CPU on nas in the 60 s window probably comes from clients attached to
+it at the time. Nim's daemon had none. `bench-jobs` takes 2.19 ms in Nim
+against 1.87 ms in Zig.
+
+## Effort
+
+The port was done in one session by a coordinator and three parallel
+agents: the macOS collector, the Linux collectors with fs and jobs, and the
+TUI. The coordinator wrote the storage, protocol, daemon and CLI.
+
+| part | tool calls | wall time |
+|---|---|---|
+| coordinator: storage, protocol, daemon, CLI, install, measurements, Zig-main merge | about 245 | 63 min |
+| macOS collector | 33 | 9 min |
+| Linux collectors, fs and jobs, plus the Zig-main follow-up | 120 | 42 min |
+| TUI, plus the Zig-main follow-up and dump sweeps on three hosts | 172 | 54 min |
+
+That is about 570 tool calls and just over an hour of wall time, with the
+agents running in parallel. The timings come from the session transcripts.
+
+As with the other ports, most of the time went to matching output byte for
+byte: Zig float formatting, chunk encoder tie-breaking and TUI layout rules.
+Very little went to memory safety. Nim's checks stay on in the release
+build, and the single `Reader` meant fuzzing found no decoder crashes.
+
+## Not ported
+
+- `import-host-telemetry`. The command exists and prints that it is not
+  implemented (exit 2).
+- `--listen` is accepted as a service flag but is not in the usage text,
+  because the usage text matches Zig byte for byte.
