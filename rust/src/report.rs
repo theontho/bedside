@@ -21,6 +21,10 @@ fn bad_args(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
+fn silent_bad_args() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "BadArgs")
+}
+
 pub struct Source<'a> {
     cfg: &'a Config,
     conn: Option<Conn>,
@@ -112,6 +116,8 @@ impl<'a> Source<'a> {
             }
             return Ok(f);
         }
+        // the daemon's limits: a huge --since must not allocate gigabytes
+        proto::check_query(start, end, step, names).map_err(io::Error::other)?;
         let tier = store::pick_tier(&self.cfg.tiers, start, step, sys::now());
         let mut res = QueryResult::new(names, start, end, step, tier.name);
         store::query_files(&self.cfg.data_dir, &tier, &mut res);
@@ -452,7 +458,12 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
         Some("agent" | "requester") => Some("as"),
         Some(_) => return Err(bad_args("--by takes label, as (requester) or repo".into())),
     };
+    // the reply comes from the socket or the network: anything but an
+    // object is Corrupt
     let v = json::parse(&text).map_err(|_| io::Error::from(crate::codec::Corrupt))?;
+    if !matches!(v, json::Value::Obj(_)) {
+        return Err(crate::codec::Corrupt.into());
+    }
     let mut rows: Vec<JobRow> = Vec::new();
     let now = sys::now() as f64;
     for part in ["live", "done"] {
@@ -595,22 +606,23 @@ pub fn export_csv(
     let mut src = Source::open(cfg, host)?;
     let start_raw = parse_since(since, "1d")?;
     let end = match until {
-        Some(u) => sys::parse_time(u, sys::now()).ok_or_else(|| bad_args(format!("bad --until '{u}'")))?,
+        Some(u) => sys::parse_time(u, sys::now()).ok_or_else(silent_bad_args)?,
         None => sys::now(),
     };
+    // as Zig: BadArgs without a message (exit 1)
     if end <= start_raw {
-        return Err(bad_args("--until must be after --since".into()));
+        return Err(silent_bad_args());
     }
     // the store cannot hold times outside ±2^62 s; refusing them here keeps
     // the bucket arithmetic below from overflowing
     if !sys::sane_time(start_raw) || !sys::sane_time(end) {
-        return Err(bad_args(format!("bad --since '{}'", since.unwrap_or("1d"))));
+        return Err(silent_bad_args());
     }
     let span = end - start_raw;
     let mut step = match step_arg {
         Some(s) => {
-            let v = sys::parse_duration(s).ok_or_else(|| bad_args(format!("bad --step '{s}'")))?;
-            u32::try_from(v).map_err(|_| bad_args(format!("bad --step '{s}'")))?.max(1)
+            let v = sys::parse_duration(s).ok_or_else(silent_bad_args)?;
+            u32::try_from(v).map_err(|_| silent_bad_args())?.max(1)
         }
         None => pick_step(src.interval, span, 200_000),
     };
@@ -619,6 +631,8 @@ pub fn export_csv(
         step = pick_step(src.interval, span, 200_000);
     }
     let start = start_raw - start_raw.rem_euclid(step as i64);
+    // before the columns are allocated (daemon or not)
+    proto::check_query::<&str>(start, end, step, &[]).map_err(io::Error::other)?;
     let names: Vec<String> = match metrics {
         Some(list) => list.split(',').filter(|n| !n.is_empty()).map(String::from).collect(),
         None => src.names.iter().filter(|n| wanted(n)).cloned().collect(),

@@ -46,6 +46,12 @@ pub struct Config {
     pub jobs: bool,
     /// TUI look: "classic" or "btop".
     pub style: String,
+    /// TUI: mouse reporting (clicks, wheel, swipes). Off keeps the
+    /// terminal's own text selection without holding Shift.
+    pub mouse: bool,
+    /// [api] proc_args: who gets process command lines: "local" (the Unix
+    /// socket only; TCP clients get names), "all" or "none"
+    pub proc_args: String,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
     /// btop view theme: a btop theme name or path ("" = what btop.conf says).
@@ -74,6 +80,8 @@ impl Default for Config {
             cgroup_root: PathBuf::new(),
             jobs: true,
             style: "btop".into(),
+            mouse: true,
+            proc_args: "local".into(),
             mem_graphs: "merged".into(),
             btop_theme: String::new(),
             cache_ttl: 900,
@@ -233,6 +241,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 "cgroup_root" => cfg.cgroup_root = PathBuf::from(val),
                 "jobs" => cfg.jobs = val != "false",
                 "style" => cfg.style = val.to_string(),
+                "mouse" => cfg.mouse = val != "false",
                 "mem_graphs" => cfg.mem_graphs = val.to_string(),
                 "btop_theme" => cfg.btop_theme = expand(val),
                 _ => {}
@@ -255,6 +264,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
             "api" => match key {
                 "socket" => cfg.socket = expand(val),
                 "listen" => cfg.listen = parse_array(val_raw),
+                "proc_args" => cfg.proc_args = val.to_string(),
                 _ => {}
             },
             "hosts" => cfg.hosts.push(Host { name: key.to_string(), addr: val.to_string() }),

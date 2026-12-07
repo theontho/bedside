@@ -40,6 +40,10 @@ pub struct Dump {
     pub jobs: bool,
     /// --dump-ansi: keep the colours (truecolor SGR per style change).
     pub ansi: bool,
+    /// --keys: key presses (and mouse reports) applied before the frame.
+    pub keys: Option<Vec<u8>>,
+    /// --scroll N: card rows in the fleet view, rows of a host view page.
+    pub scroll: usize,
 }
 
 pub use crate::sys::zf;
@@ -73,6 +77,8 @@ pub struct Opts {
     pub fleet: bool,
     /// --privacy 1|2 (p cycles it).
     pub privacy: u8,
+    /// --no-mouse: no mouse reporting (config `mouse = false` too).
+    pub no_mouse: bool,
 }
 
 const HIST: usize = 600;
