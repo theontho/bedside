@@ -109,6 +109,11 @@ proc utf8Next*(s: openArray[char], i: var int): uint32 =
       inc i
       return 0xFFFD
     cp = (cp shl 6) or uint32(b and 0x3F)
+  # overlong forms, surrogates and values past U+10FFFF are invalid too
+  if (k == 2 and cp < 0x80) or (k == 3 and (cp < 0x800 or cp in 0xD800'u32..0xDFFF'u32)) or
+     (k == 4 and (cp < 0x10000 or cp > 0x10FFFF)):
+    inc i
+    return 0xFFFD
   i += k
   cp
 
@@ -122,6 +127,20 @@ proc ulen*(s: openArray[char]): int =
       if (uint8(s[i + j]) and 0xC0) != 0x80: return s.len
     i += k
     inc result
+
+proc ucut*(s: string, n: int): string =
+  ## The first n code points of s (labels cut to a column width without
+  ## splitting a UTF-8 sequence; a sequence cut short at the end is dropped;
+  ## an invalid lead byte counts as one).
+  var k = 0
+  var i = 0
+  while i < s.len and k < n:
+    var l = seqLen(uint8(s[i]))
+    if l == 0: l = 1
+    if i + l > s.len: break
+    i += l
+    inc k
+  s[0 ..< i]
 
 proc cutBytes*(s: string, n: int): string =
   ## The first n bytes of s (Zig's s[0..n]), backed off to a UTF-8 boundary

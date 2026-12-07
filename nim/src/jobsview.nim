@@ -164,8 +164,8 @@ proc draw*(v: View, s: Screen, host: string, connected: bool, tracked: int) =
   ## not track agent-coord jobs (e.g. macOS, no cgroups), 1 when it does.
   var y = 0
   discard s.text(0, y, host, stBold, s.w)
-  # Zig places the title by the host name's byte length
-  let tx = host.len + s.text(host.len, y, " · jobs", stDim, max(0, s.w - host.len))
+  let hw = ulen(host)  # columns, not bytes
+  let tx = hw + s.text(hw, y, " · jobs", stDim, max(0, s.w - hw))
   if v.cachedAt != 0 and v.have:
     let age = max(0'i64, nowS() - v.cachedAt)
     discard s.text(tx, y, " · cached " & $age & "s ago", stDim, max(0, s.w - tx))

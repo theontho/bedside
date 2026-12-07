@@ -797,7 +797,7 @@ proc cpuBox(app: App, r: Rect, narrow: bool) =
       if hostW <= room:
         x += tag(s, r, hx, 0, col, [seg(host, titleSt()), seg(cl, gtext())], false)
       elif room >= 5:
-        x += tag(s, r, hx, 0, col, [seg(cutBytes(host, min(host.len, room - 2)), titleSt())], false)
+        x += tag(s, r, hx, 0, col, [seg(ucut(host, room - 2), titleSt())], false)
     let clock = app.clockStr()
     let cw = ulen(clock) + 2
     let cx = max(0, r.w - cw) div 2
@@ -879,8 +879,7 @@ proc cpuBox(app: App, r: Rect, narrow: bool) =
       let m = d.get("cpu.mhz")
       if m.has: freq = (if m >= 1000: zfmt(m / 1000, 1) & " GHz" else: zfmt(m, 0) & " MHz")
     let fw = if freq.len > 0: ulen(freq) + 3 else: 0
-    let mlen = min(model.len, max(0, pr.w - (fw + 6)))
-    tag(s, pr, 2, 0, T().divLine, [seg(cutBytes(model, mlen), titleSt())], false)
+    tag(s, pr, 2, 0, T().divLine, [seg(ucut(model, max(0, pr.w - (fw + 6))), titleSt())], false)
     if freq.len > 0: tagR(s, pr, pr.w - 1, 0, T().divLine, [seg(freq, titleSt())], false)
     let sm = coreSummary(app, nc)
     if sm.len > 0 and pr.h > 2: tag(s, pr, 2, pr.h - 1, T().divLine, [seg(sm, gtext())], true)
@@ -994,7 +993,7 @@ proc memSplit(app: App, inr: Reg, total: float64) =
       let y = 1 + i
       if y >= inr.r.h: break
       let lw = if inr.r.w >= 30: 12 else: 6
-      inr.text(0, y, lab[0 ..< min(lab.len, lw - 1)] & ":", plain)
+      inr.text(0, y, ucut(lab, lw - 1) & ":", plain)
       inr.textR(lw + 4, y, ptxt, pctStyle(pct))
       let vw = ulen(val)
       let gx = lw + 5
@@ -1113,7 +1112,7 @@ proc diskEntry(g: Reg, e: DiskEnt, mode: int) =
   let pct = if e.size > 0: 100 * e.used / e.size else: noVal
   if mode == 1:
     # name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
-    g.text(0, 0, cutBytes(e.label, min(e.label.len, lw)), titleSt())
+    g.text(0, 0, ucut(e.label, lw), titleSt())
     if e.kind == dkBare:
       ioLine(g, lw + 1, e, true)
       return
@@ -1125,7 +1124,7 @@ proc diskEntry(g: Reg, e: DiskEnt, mode: int) =
     g.textR(w, 0, tail, plain)
     return
   # header: "name ───── ▼1.2M ▲300K ── 1.81T"
-  g.text(0, 0, cutBytes(e.label, min(e.label.len, lw)), titleSt())
+  g.text(0, 0, ucut(e.label, lw), titleSt())
   let sizeS = if e.kind == dkBare: "" else: mib(e.size)
   var x = min(e.label.len, lw)
   let e2 = max(0, w - (ulen(sizeS) + 1))
@@ -1400,7 +1399,7 @@ proc drawLoading(app: App, msg: string) =
     if r.h == 0: continue
     let inr = box(s, r, col, "", t)
     if inr.r.w == 0 or inr.r.h == 0: continue
-    let m = cutBytes(msg, min(msg.len, inr.r.w))
+    let m = ucut(msg, inr.r.w)
     inr.text(max(0, inr.r.w - ulen(m)) div 2, inr.r.h div 2, m, plain)
   tag(s, p.cpu, 8, 0, T().cpuBox, [seg(app.hostName(), titleSt())], false)
   app.footer(p.footerY, s.w)

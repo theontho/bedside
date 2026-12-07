@@ -290,6 +290,8 @@ proc drain(f: Fleet, h: FHost) =
       let iv = h.info.num("interval")
       if iv.has: h.intervalS = uint32(max(1, clampU(iv, 3600)))
       f.markDup(h)
+      # a duplicate's connection is closed: stop reading it
+      if not h.hasConn: return
     else: discard
 
 proc handle*(f: Fleet, pfds: openArray[TPollfd]): bool =
@@ -650,7 +652,7 @@ proc hostBox(s: Screen, r: Rect, h: FHost, i: int) =
   frame(s, r, col)
   let num = if h.idx < superscript.len: superscript[h.idx] else: ""
   let name = h.label()
-  let nm = cutBytes(name, min(name.len, max(0, r.w - 6)))
+  let nm = ucut(name, max(0, r.w - 6))
   var x = 2
   x += tag(s, r, x, 0, col, [Seg(t: num, st: hiSt()), Seg(t: nm, st: titleSt())])
   var warn: bool
@@ -687,13 +689,13 @@ proc hostBox(s: Screen, r: Rect, h: FHost, i: int) =
   var hasModel: bool
   let model = h.info.get("cpu", hasModel)
   if hasModel and r.h > 2 and privacy < 2:
-    let ml = min(model.len, max(0, r.w - 8))
-    if ml > 4: discard tag(s, r, 2, r.h - 1, col, [Seg(t: cutBytes(model, ml), st: gtext())])
+    let mc = ucut(model, max(0, r.w - 8))
+    if ulen(mc) > 4: discard tag(s, r, 2, r.h - 1, col, [Seg(t: mc, st: gtext())])
   let inr = Reg(s: s, r: r).sub(1, 1, r.w - 2, r.h - 2)
   if inr.r.w == 0 or inr.r.h == 0: return
   if not h.have:
     let msg = if sl.len > 0: sl else: "waiting…"
-    let m = cutBytes(msg, min(msg.len, inr.r.w))
+    let m = ucut(msg, inr.r.w)
     discard inr.text(max(0, inr.r.w - ulen(m)) div 2, inr.r.h div 2, m, (if warn: warnSt() else: gtext()))
     return
   body(inr, h)

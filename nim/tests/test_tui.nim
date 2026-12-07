@@ -638,3 +638,214 @@ suite "hostile frames":
     discard posix.close(lfd)
     rmTree(dir)
     check true
+
+# ---------------------------------------------------------------- Zig main 8b786d5 additions
+
+suite "utf-8 labels (Zig main)":
+  test "ucut cuts labels on codepoint boundaries":
+    check ucut("abc", 2) == "ab"
+    check ucut("€€€", 2) == "€€"
+    check ucut("€", 9) == "€"
+    check ucut("a\xe2\x82", 3) == "a"
+
+  test "text from other hosts: invalid UTF-8 shows U+FFFD, never panics":
+    let s = newScreen()
+    s.resize(8, 1)
+    s.clear()
+    check s.text(0, 0, "a\xe2\x82", stPlain, 8) == 3
+    check s.text(3, 0, "\x80\xc3\xa9", stPlain, 8) == 2
+    check s.back[0].ch == uint32('a')
+    for i in 1 .. 3: check s.back[i].ch == 0xFFFD
+    check s.back[4].ch == 0xE9
+    s.clear()
+    # overlong, surrogate, past U+10FFFF: one U+FFFD per byte like utf8Decode
+    check s.text(0, 0, "\xc0\xaf", stPlain, 8) == 2
+    check s.text(2, 0, "\xed\xa0\x80", stPlain, 8) == 3
+    check s.back[2].ch == 0xFFFD
+
+  test "jobs title follows the host name by columns, not bytes":
+    let s = newScreen()
+    s.resize(100, 6)
+    let v = newView()
+    v.have = true
+    s.clear()
+    v.draw(s, "höst", true, 1)
+    check s.back[4].ch == uint32(' ')
+    check s.back[5].ch == 0xB7
+
+  test "hostile job values (negative spark, huge wall and end) draw without panicking":
+    let s = newScreen()
+    s.resize(140, 20)
+    let v = newView()
+    v.onJobs("{\"live\":[{\"label\":\"a\",\"wall\":1e300,\"res_cores\":2,\"spark\":[-1,-1e30,1e30,3],\"now\":{\"cpu\":1}}]," &
+             " \"done\":[{\"label\":\"b\",\"end\":1e300,\"wall\":-1e300},{\"label\":\"c\",\"end\":-1e300,\"wall\":1e999}]}")
+    check v.live.len == 1
+    s.clear()
+    v.draw(s, "h", true, 1)
+
+proc frameBytes(ty: char, p: openArray[char]): string =
+  result.addU32(uint32(p.len + 1))
+  result.add ty
+  for c in p: result.add c
+
+proc feed(app: App, frames: openArray[(char, string)]) =
+  ## Deliver frames through the client's own path (Conn buffer -> drainFrames).
+  if not app.hasConn:
+    app.conn = initConn(-1)
+    app.hasConn = true
+  for f in frames: app.conn.inp.add frameBytes(f[0], f[1])
+  app.drainFrames()
+  if app.hasConn:
+    app.conn.inp.setLen(0)
+    app.conn.start = 0
+
+proc feedHost(f: Fleet, h: FHost, frames: openArray[(char, string)]) =
+  if not h.hasConn:
+    h.conn = initConn(-1)
+    h.hasConn = true
+  for fr in frames: h.conn.inp.add frameBytes(fr[0], fr[1])
+  f.drain(h)
+  if h.hasConn:
+    h.conn.inp.setLen(0)
+    h.conn.start = 0
+
+const zHostileNames = ["cpu", "mem.used", "mem.total", "n.rx", "n.tx", "n.rxtot", "n.txtot", "d.u", "d.r", "d.w",
+  "fs.size", "fs.used", "fs..size", "g0.thr", "g0.u", "g0.pw", "g0.t", "c.", "c.0", "c.99999999999",
+  "", "n.", "d.", "p.sys", "p.cpu", "load1", "swap.total", "swap.used", "t.cpu", "\xc3",
+  "cpu.mhz", "n.e\xc3\xa9.rx", "d.\xe2\x82.u", "fs.\xc3.size", "a0.u", "m0.u", "mem.avail"]
+
+const zHostileInfo = "host=h" & repeat("é", 22) & "\n" &
+  "os=linux\njobs=1\ninterval=1e300\nboot=-1e300\ncores=12\ncores.e=99\ngpu.=x\ngpu.g0=" & repeat("€", 24) & "\n" &
+  "cpu=" & repeat("€", 23) & "\n" &
+  "if.=ether\nif.e\xc3\xa9=ether\nfs.size.dev=d\nfs..dev=,,\nnote.rapl=x\n"
+
+const zHostileJobs = """{"live":[{"label":"a","lease":"L","wall":1e300,"res_cores":-5,"spark":[-1,-1e30,1e30,0,5,-0.5],"now":{"cpu":-1e300,"mem":1e300,"vram":-1,"sm":1e300,"w":-1e300}},
+ {"label":"b","wall":-1e300,"res_cores":1e-300,"spark":[1e300,-1e300]}],
+ "done":[{"label":"c","end":1e300,"wall":1e300},{"label":"d","end":-1e300},{"end":9.3e18},{"end":-9.3e18},{"end":1e999}]}"""
+
+proc resultPayload(names: openArray[string], start: int64, nb, step: uint32, v: int64): string =
+  var res = newResult(names, 0, int64(nb) * int64(step), step, "raw")
+  res.start = start
+  for s in res.series.mitems:
+    for a in s.aggs.mitems: a.addRaw(v)
+  var fb = ""
+  encodeResult(fb, res)
+  fb[5 .. ^1]
+
+proc zDrawAll(app: App, sizes: openArray[(int, int)]) =
+  for sz in sizes:
+    app.scr.resize(sz[0], sz[1])
+    for sty in [asBtop, asClassic]:
+      for jobs in [false, true]:
+        for m in [mLive, mH1, mMo1]:
+          app.style = sty
+          app.showJobs = jobs
+          app.mode = m
+          app.scr.clear()
+          tui.draw(app)
+  app.mode = mLive
+
+suite "tui_hostile_test (Zig main)":
+  test "TUI survives hostile daemon frames (handpicked extremes)":
+    let app = fakeApp(false)
+    let bd = dirFrame(zHostileNames)
+    var vals: seq[int32]
+    for i in 0 ..< zHostileNames.len:
+      vals.add(case i mod 4
+               of 0: high(int32)
+               of 1: low(int32) + 1
+               of 2: -1'i32
+               else: 0'i32)
+    app.feed([('I', zHostileInfo), ('D', bd), ('L', liveFrame(high(int64), vals)), ('J', zHostileJobs)])
+    let sizes = [(200, 55), (120, 40), (80, 24), (40, 12)]
+    zDrawAll(app, sizes)
+    app.feed([('L', liveFrame(low(int64), vals))])
+    for st in [high(int64) - 100, low(int64), -(1'i64 shl 61), 1'i64 shl 61, 0'i64]:
+      for step in [1'u32, high(uint32)]:
+        app.feed([('R', resultPayload(zHostileNames, st, 8, step, high(int32)))])
+        zDrawAll(app, sizes[1 .. 2])
+    for cut in 1 ..< bd.len:
+      app.feed([('D', bd[0 ..< cut])])
+      for n in app.dir.names: discard n.len
+    zDrawAll(app, sizes[2 .. 2])
+    app.closeConn()
+
+  test "TUI survives truncated and mutated frames (fuzz)":
+    let app = fakeApp(false)
+    let bd = dirFrame(app.dir.names)
+    let bd2 = dirFrame(zHostileNames)
+    var lvals: seq[int32]
+    for v in app.dir.vals: lvals.add int32(clamp(v, int64(low(int32)), int64(high(int32))))
+    let bl = liveFrame(1_800_000_000, lvals)
+    let br = resultPayload(app.dir.names[0 ..< 12], 1_800_000_000, 16, 60, 50)
+    let info = "host=gpu-box\nos=linux\njobs=1\ncpu=Ryzen\ncores=12\ncores.e=2\nboot=1700000000\ninterval=1\ngpu.g0=RTX\nif.eno1=ether\n"
+    let jobs = """{"live":[{"label":"a","lease":"L","wall":100,"res_cores":4,"spark":[1,2,3],"now":{"cpu":2,"mem":100,"w":50}}],"done":[{"label":"c","end":1800000000,"wall":60}]}"""
+    let base = [('D', bd), ('D', bd2), ('L', bl), ('R', br), ('I', info), ('I', zHostileInfo), ('J', jobs), ('J', zHostileJobs)]
+    var rng = 0x5eed'u64
+    proc rnd(n: int): int =
+      rng = rng * 6364136223846793005'u64 + 1442695040888963407'u64
+      int((rng shr 33) mod uint64(max(n, 1)))
+    let sizes = [(160, 50), (100, 30), (60, 20), (30, 10)]
+    let exts = [0'u64, high(uint64), 1'u64 shl 63, (1'u64 shl 63) - 1, 0x80000000'u64, 0x7fffffff'u64, 0xffff'u64]
+    for it in 0 ..< 2500:
+      let f = base[rnd(base.len)]
+      var p = f[1]
+      case rnd(4)
+      of 0: p.setLen(rnd(p.len + 1))
+      of 1:
+        for _ in 0 .. rnd(8):
+          if p.len == 0: break
+          let k = rnd(p.len)
+          p[k] = char(uint8(p[k]) xor uint8(1 shl rnd(8)))
+      of 2:
+        if p.len >= 8:
+          let at = rnd(p.len - 7)
+          let e = exts[rnd(exts.len)]
+          for j in 0 .. 7: p[at + j] = char((e shr (8 * j)) and 0xff)
+      else:
+        for _ in 0 .. rnd(4):
+          if p.len == 0: break
+          p[rnd(p.len)] = char(rnd(256))
+      app.feed([(f[0], p)])
+      if it mod 5 == 0:
+        let sz = sizes[rnd(sizes.len)]
+        app.scr.resize(sz[0], sz[1])
+        app.style = if rnd(2) == 0: asBtop else: asClassic
+        app.showJobs = rnd(4) == 0
+        app.mode = [mLive, mH1, mD1][rnd(3)]
+        app.scr.clear()
+        tui.draw(app)
+    app.mode = mLive
+    app.closeConn()
+
+suite "fleet hostile (Zig main)":
+  test "a host found to be a duplicate mid-drain stops reading its closed connection":
+    let f = newFleet([Host(name: "local", address: "/x"), Host(name: "mac", address: "/y")])
+    f.hosts[0].info.set("host=MacBookPro\n")
+    var live = ""
+    live.addI64(1)
+    live.addU16(0)
+    feedHost(f, f.hosts[1], [('I', "host=MacBookPro\n"), ('L', live), ('L', live)])
+    check f.hosts[1].dup and not f.hosts[1].hasConn and not f.hosts[1].have
+
+  test "fleet survives hostile and truncated frames":
+    let f = newFleet([Host(name: "local", address: "/x"), Host(name: repeat("hé", 10), address: "/y")])
+    let h = f.hosts[0]
+    let names = ["cpu", "n.rx", "n.tx", "d.u", "g0.u", "g0.pw", "t.cpu", "mem.total", "mem.used", "load1"]
+    let d = dirFrame(names)
+    var vals: seq[int32]
+    for i in 0 ..< names.len: vals.add(if i mod 2 == 0: high(int32) else: low(int32) + 1)
+    let l = liveFrame(high(int64), vals)
+    let info = "host=" & repeat("€", 9) & "\nint=1\ninterval=1e300\ngpu.=x\ngpu.g0=G\nif.=ether\ncpu=" & repeat("€", 13) & "\n"
+    feedHost(f, h, [('I', info), ('D', d), ('L', l)])
+    let s = newScreen()
+    for sz in [(120, 40), (50, 20), (23, 9)]:
+      s.resize(sz[0], sz[1])
+      s.clear()
+      fleet.draw(f, s, "")
+    for cut in 1 ..< d.len:
+      feedHost(f, h, [('D', d[0 ..< cut]), ('L', l)])
+      for n in h.dir.names: discard n.len
+      s.clear()
+      fleet.draw(f, s, "")
+    f.close()

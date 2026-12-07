@@ -464,7 +464,7 @@ proc diskPanel(app: App, p: var P): bool =
   var lw = 4
   for name in d.names:
     if name.startsWith("d.") and name.endsWith(".u"):
-      lw = max(lw, min(max(0, name.len - 4), 10))  # Zig: name.len - 4 underflows on "d.u"
+      lw = max(lw, min(max(0, ulen(name) - 4), 10))
   var diskI = 0
   for name in d.names:
     if not name.startsWith("d.") or not name.endsWith(".u"): continue
@@ -475,7 +475,7 @@ proc diskPanel(app: App, p: var P): bool =
     let right = "▼" & human(r * 1024, "") & " ▲" & human(w * 1024, "")
     inc diskI
     let shown = masked(2, "disk", diskI, dn)
-    barLine(p, cutBytes(shown, min(shown.len, lw)), u, right, max(rw, ulen(right)), "", lw)
+    barLine(p, ucut(shown, lw), u, right, max(rw, ulen(right)), "", lw)
   var volI = 0
   for name in d.names:
     if not name.startsWith("fs.") or not name.endsWith(".size"): continue
@@ -487,7 +487,7 @@ proc diskPanel(app: App, p: var P): bool =
     let right = human(used * 1048576, "") & "/" & human(size * 1048576, "")
     inc volI
     let vl = masked(2, "vol", volI, lbl)
-    barLine(p, cutBytes(vl, min(vl.len, lw)), (if size > 0: 100 * used / size else: noVal), right,
+    barLine(p, ucut(vl, lw), (if size > 0: 100 * used / size else: noVal), right,
             max(rw, ulen(right)), "", lw)
   true
 

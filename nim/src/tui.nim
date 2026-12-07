@@ -461,7 +461,9 @@ proc dump(app: App, spec: string, ansi: bool): bool =
   ## Render one frame as plain text (`vitals --dump 120x40`).
   let x = spec.find('x')
   var w, h: int
-  if x < 0 or not parseDim(spec[0 ..< x], w) or not parseDim(spec[x + 1 .. ^1], h) or w > 4096 or h > 4096:
+  if x < 0 or not parseDim(spec[0 ..< x], w) or not parseDim(spec[x + 1 .. ^1], h) or w > 900 or h > 1000:
+    # Zig main caps the size too (a row must fit its line buffer); it ends
+    # with an unhandled `error: BadSize` (rc 1) where this says why
     eprint("vitals: bad --dump size '" & spec & "' (want WxH)\n")
     return false
   app.scr.resize(w, h)
