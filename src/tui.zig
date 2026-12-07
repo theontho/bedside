@@ -787,6 +787,8 @@ pub const App = struct {
             return;
         }
         if (app.show_jobs) {
+            app.jobs.price = app.info.num("price_per_kwh");
+            app.jobs.currency = app.info.get("currency") orelse "$";
             app.jobs.draw(s, app.hostName(), app.conn != null);
             return;
         }
@@ -1355,6 +1357,7 @@ fn dump(app: *App, spec: []const u8, frames: usize) !void {
                 app.localSample();
                 sys.sleepMs(app.interval_s * 1000);
             } else if (app.conn) |*cn| {
+                if (app.show_jobs) app.jobs.maybeRequest(cn);
                 _ = cn.fill(200) catch {};
                 app.drainFrames();
             }

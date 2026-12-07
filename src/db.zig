@@ -389,6 +389,8 @@ pub const Db = struct {
 
 const testing = std.testing;
 
+fn quietLog(_: []const u8) void {}
+
 test "append, recover after crash with torn tail, seal" {
     const gpa = testing.allocator;
     var pbuf: [512]u8 = undefined;
@@ -424,6 +426,7 @@ test "append, recover after crash with torn tail, seal" {
         _ = try reg.add("mem.used", 1);
         var db = try Db.init(gpa, root, .{}, &reg);
         defer db.deinit();
+        db.log = quietLog;
         try db.recover(hour + 200);
         const cpu = reg.find("cpu").?;
         const mem = reg.find("mem.used").?;
@@ -484,6 +487,7 @@ test "WAL garbage is tolerated" {
         defer reg.deinit();
         var db = try Db.init(gpa, root, .{}, &reg);
         defer db.deinit();
+        db.log = quietLog;
         var wbuf: [1024]u8 = undefined;
         const wp = try db.walPath(&wbuf);
         // valid prefix then random garbage

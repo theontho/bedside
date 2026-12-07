@@ -131,5 +131,6 @@ test {
     _ = @import("config.zig");
     _ = @import("proto.zig");
     _ = @import("term.zig");
+    _ = @import("jobs.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");
 }

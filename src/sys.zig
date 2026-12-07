@@ -202,6 +202,20 @@ pub fn fileSize(path: [:0]const u8) ?u64 {
     return @intCast(end);
 }
 
+/// Modification time in ns (statx on Linux, where std.c.Stat is void in 0.17).
+pub fn mtimeNs(path: [:0]const u8) ?i128 {
+    if (comptime is_linux) {
+        const linux = std.os.linux;
+        var sx: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .MTIME = true }, &sx)) != .SUCCESS) return null;
+        return @as(i128, sx.mtime.sec) * std.time.ns_per_s + sx.mtime.nsec;
+    } else {
+        var st: c.Stat = undefined;
+        if (c.stat(path.ptr, &st) != 0) return null;
+        return @as(i128, st.mtime().sec) * std.time.ns_per_s + st.mtime().nsec;
+    }
+}
+
 /// Iterate directory entry names (skips . and ..).
 pub const DirIter = struct {
     dir: *c.DIR,
