@@ -100,7 +100,7 @@ class Fs:
                 label = pk.label
                 k = 2
                 while any(x.label == label for x in self.entries):
-                    label = pk.label + b"-%d" % k
+                    label = suffixed(pk.label, k)
                     k += 1
                 ent = Entry(label=label, key=pk.key[:PATH_MAX])
                 ent.used_id = reg.add(f"fs.{_b2s(label)}.used", 1)
@@ -157,12 +157,21 @@ def unique_labels(ps: list[Pick]) -> None:
         for i, p in enumerate(ps):
             if hit[i]:
                 p.label = label_for(p.mount, depth)[:LBL]
+    # still equal (the same path): the first keeps the label, the others
+    # get -2, -3, ... in order ("data", "data-2", "data-3")
     for i, p in enumerate(ps):
+        base = p.label
         k = 2
-        for q in ps[:i]:
-            if p.label == q.label:
-                p.label = (p.label + b"-%d" % k)[:LBL]
-                k += 1
+        while any(q.label == p.label for q in ps[:i]):
+            p.label = suffixed(base, k)
+            k += 1
+
+
+def suffixed(base: bytes, k: int) -> bytes:
+    """`base` with "-k" appended, `base` cut so the whole fits in a label:
+    the suffix is never dropped, or two filesystems would write the same series."""
+    suf = b"-%d" % k
+    return base[:LBL - len(suf)] + suf
 
 
 def label_for(mount: bytes, parts: int) -> bytes:
@@ -225,6 +234,10 @@ def list_linux() -> list[Mnt]:
         if ty not in LINUX_TYPES:
             continue
         mnt = unescape(mnt_esc)
+        # a path too long to keep is skipped: cut, statfs would measure
+        # another directory (or fail)
+        if len(mnt) > PATH_MAX:
+            continue
         try:
             st = os.statvfs(mnt)
         except (OSError, ValueError):
@@ -232,8 +245,10 @@ def list_linux() -> list[Mnt]:
         bs = st.f_frsize if st.f_frsize > 0 else st.f_bsize
         is_zfs = ty == b"zfs"
         pool = dev.split(b"/", 1)[0] if is_zfs else dev
+        if len(pool) > PATH_MAX:
+            continue
         key = (pool if is_zfs else dev)[:PATH_MAX]
-        out.append(Mnt(key, mnt[:PATH_MAX], key if is_zfs else None, st.f_blocks * bs, st.f_bavail * bs,
+        out.append(Mnt(key, mnt, key if is_zfs else None, st.f_blocks * bs, st.f_bavail * bs,
                        max(st.f_blocks - st.f_bfree, 0) * bs))
     return out
 
@@ -249,17 +264,16 @@ def linux_devs(key: bytes, is_zfs: bool) -> bytes:
             dev = util.read_small(f"/sys/class/block/{_b2s(name)}/dev")
             if dev is None:
                 continue
+            # a udev record lists every symlink: it can pass 4 KiB
             try:
                 with open(f"/run/udev/data/b{dev.strip()}", "rb") as f:
-                    text = f.read(4096)
+                    text = f.read(1 << 20)
             except OSError:
                 continue
-            if b"E:ID_FS_TYPE=zfs_member\n" not in text:
-                continue
-            if b"E:ID_FS_LABEL=" + key + b"\n" not in text:
+            if not zfs_member_of(text, key):
                 continue
             _add_disk(out, name)
-        return b",".join(out)[:PATH_MAX]
+        return b",".join(out)
     if not key.startswith(b"/dev/"):
         return b""
     try:
@@ -267,7 +281,18 @@ def linux_devs(key: bytes, is_zfs: bool) -> bytes:
     except OSError:
         return b""
     _leaves(out, real[real.rfind(b"/") + 1:], 0)
-    return b",".join(out)[:PATH_MAX]
+    return b",".join(out)
+
+
+def zfs_member_of(text: bytes, pool: bytes) -> bool:
+    """Whether a udev record (/run/udev/data/bM:N) is a member of ZFS pool `pool`."""
+    type_ok = label_ok = False
+    for line in text.split(b"\n"):
+        if line == b"E:ID_FS_TYPE=zfs_member":
+            type_ok = True
+        if line.startswith(b"E:ID_FS_LABEL=") and line[14:] == pool:
+            label_ok = True
+    return type_ok and label_ok
 
 
 def _leaves(out: list[bytes], name: bytes, depth: int) -> None:
@@ -298,8 +323,19 @@ def _add_disk(out: list[bytes], name: bytes) -> None:
             if prev < 0:
                 return
             disk = t[prev + 1:last]
-    if disk not in out:
-        out.append(disk)
+    append_disk(out, disk)
+
+
+def append_disk(out: list[bytes], disk: bytes) -> None:
+    """Add `disk` unless it is listed (or the comma-joined list would pass
+    PATH_MAX bytes, about 100 disk names)."""
+    if disk in out:
+        return
+    used = sum(len(x) for x in out) + max(len(out) - 1, 0)
+    sep = 1 if out else 0
+    if not disk or used + sep + len(disk) > PATH_MAX:
+        return
+    out.append(disk)
 
 
 # ------------------------------------------------------------------ macOS
