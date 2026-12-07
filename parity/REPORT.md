@@ -486,15 +486,6 @@ vitals-nim was brought up to main 75c4048. The new parts are:
 
 Details are in `nim/docs/COMPARISON.md`. The harness ran as `parity/run.sh --quick vitals-zig nim/build/vitals-nim`, with the installed vitals-zig built from main as the reference.
 
-## Rust catch-up to main (branch rust-catchup, 7 December 2026)
-
-vitals-rs now follows Zig `main` after the zig-fixes, zig-panels and
-zig-mouse merges: the fix-up behaviours above, the process and sensors
-collectors with the daemon's `p`/`n` requests, the TUI's process and
-sensors boxes, mouse and touch, narrow pages and the scrolling fleet.
-
-### Re-run (`parity/run.sh --quick vitals-zig vitals-rs`, rs release build from rust-catchup, reference = installed vitals-zig from main)
-
 mac:
 
 ```
@@ -502,11 +493,6 @@ check                       | vitals-zig       | vitals-nim
 ----------------------------+------------------+-----------------
 cli                         | identical        | identical       
 flags                       | identical        | identical       
-
-check                       | vitals-zig       | vitals-rs       
-----------------------------+------------------+-----------------
-cli                         | identical        | identical       
-flags                       | identical        | differs 1/29    
 flags-notty                 | identical        | identical       
 flags-daemon-interval0      | identical        | identical       
 dump-fake-btop              | identical        | identical       
@@ -519,8 +505,6 @@ daemon-series               | identical        | identical
 daemon-live                 | ok               | ok              
 dump-real-daemon-vitals-zig | identical        | identical       
 dump-real-daemon-vitals-nim | identical        | identical       
-
-dump-real-daemon-vitals-rs  | identical        | identical       
 hostile-daemon              | ok               | ok              
 hostile-client              | ok               | ok              
 hostile-client-answers      | -                | identical       
@@ -539,14 +523,6 @@ check                       | vitals-zig       | vitals-nim
 ----------------------------+------------------+-----------------
 cli                         | identical        | differs 1/26    
 flags                       | identical        | identical       
-
-lin-big-omarchy (x86_64, RTX 3090), the same binary installed on lin-omarchy:
-
-```
-check                       | vitals-zig       | vitals-rs       
-----------------------------+------------------+-----------------
-cli                         | identical        | identical       
-flags                       | identical        | differs 1/29    
 flags-notty                 | identical        | identical       
 flags-daemon-interval0      | identical        | identical       
 dump-fake-btop              | identical        | identical       
@@ -559,8 +535,6 @@ daemon-series               | identical        | identical
 daemon-live                 | ok               | ok              
 dump-real-daemon-vitals-zig | identical        | identical       
 dump-real-daemon-vitals-nim | identical        | identical       
-
-dump-real-daemon-vitals-rs  | identical        | identical       
 hostile-daemon              | ok               | ok              
 hostile-client              | ok               | ok              
 hostile-client-answers      | -                | identical       
@@ -581,6 +555,75 @@ It covered 910 cases: views × hosts × privacy × 14 sizes, `--keys` (sort
 keys, `o`, arrows, PgDn, End, wheel, a click, F1/F2), `--scroll`, and a
 15-host fleet. The Zig main build and vitals-nim were identical in 910 of
 910 cases, on the Mac and on gpu-box.
+
+## Rust catch-up to main (branch rust-catchup, 7 December 2026)
+
+vitals-rs now follows Zig `main` after the zig-fixes, zig-panels and
+zig-mouse merges: the fix-up behaviours above, the process and sensors
+collectors with the daemon's `p`/`n` requests, the TUI's process and
+sensors boxes, mouse and touch, narrow pages and the scrolling fleet.
+
+### Re-run (`parity/run.sh --quick vitals-zig vitals-rs`, rs release build from rust-catchup, reference = installed vitals-zig from main)
+
+mac:
+
+```
+check                       | vitals-zig       | vitals-rs       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | differs 1/29    
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-rs  | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
+
+lin-big-omarchy (x86_64, RTX 3090), the same binary installed on lin-omarchy:
+
+```
+check                       | vitals-zig       | vitals-rs       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | differs 1/29    
+flags-notty                 | identical        | identical       
+flags-daemon-interval0      | identical        | identical       
+dump-fake-btop              | identical        | identical       
+dump-fake-classic           | identical        | identical       
+dump-fake-jobs              | identical        | identical       
+dump-fake-fleet             | identical        | identical       
+daemon-start                | ok               | ok              
+daemon-info-keys            | identical        | identical       
+daemon-series               | identical        | identical       
+daemon-live                 | ok               | ok              
+dump-real-daemon-vitals-zig | identical        | identical       
+dump-real-daemon-vitals-rs  | identical        | identical       
+hostile-daemon              | ok               | ok              
+hostile-client              | ok               | ok              
+hostile-client-answers      | -                | identical       
+stall-recover               | ok               | ok              
+nodaemon-dump               | identical        | identical       
+nodaemon-pty                | ok               | ok              
+keys: shift-right           | ok               | ok              
+keys: F1                    | ok               | ok              
+keys: F2                    | ok               | ok              
+```
 
 The one `flags` difference is `host-unknown` (Z6). Its cause: Zig's
 `setStatus` formats into a 128-byte `status_msg` and, when the message
