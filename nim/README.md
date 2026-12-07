@@ -83,7 +83,10 @@ Development commands (not in the usage text):
   fleet card rows).
 
 `import-host-telemetry` uses `src/xz.nim`, a small xz/LZMA2 decoder written
-for this port (the Nim standard library has none).
+for this port (the Nim standard library has none). It verifies what the Zig
+reference's decoder verifies: block header CRC32, reserved bits and sizes,
+each block's CRC32/CRC64/SHA-256, the index and the footer; an archive that
+fails any check or is cut anywhere prints `PATH: ReadFailed` and is skipped.
 
 ## Installed instances
 

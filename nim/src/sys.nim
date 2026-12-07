@@ -71,6 +71,16 @@ proc utf8Prefix*(s: string, n: int): string =
   while e > 0 and (ord(s[e]) and 0xC0) == 0x80: dec e
   s[0 ..< e]
 
+proc cutText*(s: string, cap: int): string =
+  ## Text for a cap-byte buffer (Zig sys.fmtCut): kept whole when it fits,
+  ## otherwise cut rather than dropped: the longest prefix that ends on a
+  ## UTF-8 boundary and leaves room for "…" (3 bytes), then "…". A cap
+  ## under 3 keeps the cut prefix only.
+  if s.len <= cap: return s
+  const ell = "\u2026"
+  if cap < ell.len: return utf8Prefix(s[0 ..< cap], max(cap - 1, 0))
+  utf8Prefix(s, cap - ell.len) & ell
+
 proc satAddU*(a, b: uint64): uint64 {.inline.} =
   if a > high(uint64) - b: high(uint64) else: a + b
 proc saneTime*(t: int64): bool {.inline.} =

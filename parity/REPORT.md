@@ -841,6 +841,28 @@ identical for both, and another showed it for Odin only, so it is timing,
 not a change. Every other row is as before. Ports that still drop long
 status messages (Nim, C, C++) will now differ on `host-unknown`.
 
+## Nim copies zig-fixes2
+
+vitals-nim (branch nim-fixes2) copies rules 1–8 of "Fixes on branch
+zig-fixes2" (rule 8 held already: columns are `seq`s). `src/xz.nim` already
+verified CRC32/CRC64; it now also verifies SHA-256, the block header's
+reserved bits, declared sizes and padding, the index records' sizes, the
+footer's stream flags and each LZMA chunk's exact packed size, and accepts a
+first LZMA chunk without properties as Zig's decoder does. A column line of
+an archive is now parsed before its field count is checked, so a bad field
+reports `InvalidCharacter` as in Zig (it was `Corrupt`: two
+`compare-import.py` cases out of 150 differed before). The Zig regression
+tests are ported (`tests/test_import.nim`, suite "zig-fixes2" in
+`tests/test_tui.nim`).
+
+| check (Mac unless named) | result |
+|---|---|
+| unit tests | all pass on the Mac and lin-big-omarchy |
+| `parity/run.sh --quick vitals-zig vitals-nim` | identical / ok in every row; `flags` identical (`host-unknown`) |
+| `--dump` vs vitals-zig: 17 sizes incl. 22–40 columns with the process box × 10 modes; duplicate-host fleets; long socket paths up to 600 columns | 200/200 identical |
+| import vs vitals-zig: `cpp/tests/compare-import.py` (200 Mac + 100 lin-big-omarchy cases), every prefix and bit flip of six archives (4,070 files) | identical |
+| xz fuzz, runtime checks on (lin-big-omarchy) | 303,000 inputs, no Defect |
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

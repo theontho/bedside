@@ -381,22 +381,32 @@ proc onResult(h: FHost, payload: openArray[char]) =
   if h.have: pushHist(h)
   h.filled = true
 
-proc markDup(f: Fleet, h: FHost) =
-  ## Hide a host that reports the same name as an earlier, visible one.
-  var found: bool
-  let name = h.info.get("host", found)
-  if not found: return
-  for o in f.hosts:
-    if o == h: break
-    if o.dup: continue
-    var of2: bool
-    let on = o.info.get("host", of2)
-    if not of2: continue
-    if on == name:
+proc markDups*(f: Fleet) =
+  ## Hide every host that reports the same name as an earlier, visible one.
+  ## Run over all hosts after each info frame, so the earlier entry wins
+  ## whichever host answers first (Zig markDups).
+  for i, h in f.hosts:
+    if h.dup: continue
+    var found: bool
+    let name = h.info.get("host", found)
+    if not found: continue
+    for j in 0 ..< i:
+      let o = f.hosts[j]
+      if o.dup: continue
+      var of2: bool
+      let on = o.info.get("host", of2)
+      if not of2 or on != name: continue
+      # hidden for good: drop its connection, and a reconnect in progress
+      # (its info is kept from the last connection)
       h.dup = true
       h.closeConn()
+      if h.pendFd >= 0: discard posix.close(h.pendFd)
+      h.pendFd = -1
+      if h.res != nil: h.res.abandon()
+      h.res = nil
+      h.reconnectAtNs = 0
       h.state = sIdle
-      return
+      break
 
 proc onDirectory(h: FHost, p: openArray[char]) =
   var r = initReader(p)
@@ -439,7 +449,9 @@ proc onTop(h: FHost, payload: openArray[char]) =
   if rows.len == 0:
     h.topName = ""
     return
-  h.topName = ucut(rows[0].name, 32)
+  # 32 characters, then at most 32 bytes ending on a character boundary (a
+  # daemon other than ours may send any name)
+  h.topName = utf8Prefix(ucut(rows[0].name, 32), 32)
   h.topCpu = rows[0].cpu
 
 proc drain(f: Fleet, h: FHost) =
@@ -465,7 +477,7 @@ proc drain(f: Fleet, h: FHost) =
       h.info.set(pl)
       let iv = h.info.num("interval")
       if iv.has: h.intervalS = uint32(max(1, clampU(iv, 3600)))
-      f.markDup(h)
+      f.markDups()
       # a duplicate's connection is closed: stop reading it
       if not h.hasConn: return
     else: discard
