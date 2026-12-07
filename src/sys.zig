@@ -375,6 +375,45 @@ test "utf8Prefix" {
     try std.testing.expectEqualStrings("", utf8Prefix("abc", 0));
 }
 
+/// `n` copies of `s` (the `**` operator is gone in Zig 0.17).
+pub fn repeat(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    const S = struct {
+        const v: [s.len * n]u8 = blk: {
+            var out: [s.len * n]u8 = undefined;
+            for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+            break :blk out;
+        };
+    };
+    return &S.v;
+}
+
+/// Format into `buf`. Text that does not fit is cut rather than dropped:
+/// the longest prefix that ends on a UTF-8 boundary and leaves room for
+/// "…" (3 bytes), then "…". A buffer under 3 bytes keeps the cut prefix only.
+pub fn fmtCut(buf: []u8, comptime f: []const u8, args: anytype) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    w.print(f, args) catch {
+        const ell = "\u{2026}";
+        if (buf.len < ell.len) return utf8Prefix(buf[0..w.end], w.end -| 1);
+        const keep = utf8Prefix(buf[0..w.end], buf.len - ell.len).len;
+        @memcpy(buf[keep..][0..ell.len], ell);
+        return buf[0 .. keep + ell.len];
+    };
+    return buf[0..w.end];
+}
+
+test "fmtCut keeps what fits and ends a cut text with an ellipsis" {
+    var b: [10]u8 = undefined;
+    try std.testing.expectEqualStrings("abc 12", fmtCut(&b, "{s} {d}", .{ "abc", 12 }));
+    try std.testing.expectEqualStrings("0123456789", fmtCut(&b, "{s}", .{"0123456789"})); // exactly full
+    try std.testing.expectEqualStrings("0123456\u{2026}", fmtCut(&b, "{s}", .{"0123456789a"}));
+    // never inside a character: "é" (2 bytes) would straddle byte 7
+    try std.testing.expectEqualStrings("abcdef\u{2026}", fmtCut(&b, "abcdef{s}", .{"\u{00e9}\u{00e9}\u{00e9}"}));
+    try std.testing.expectEqualStrings("\u{20ac}\u{20ac}\u{2026}", fmtCut(&b, "{s}", .{"\u{20ac}\u{20ac}\u{20ac}\u{20ac}"}));
+    var t: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("a", fmtCut(&t, "abc", .{}));
+}
+
 /// Buffered stdout writer for CLI output (no std.Io dependency).
 pub const Out = struct {
     fd: c.fd_t = 1,

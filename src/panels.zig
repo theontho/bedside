@@ -596,7 +596,7 @@ pub fn sensorsBox(app: *App, r: Rect) void {
             var vb: [24]u8 = undefined;
             const val = unitText(&vb, ent);
             var nb: [32]u8 = undefined;
-            const label = if (tui.privacy >= 2) fmt(&nb, "{s} {d}", .{ sp.name, k + 1 }) else ent.label;
+            const label = if (tui.privacy >= 2) sys.fmtCut(&nb, "{s} {d}", .{ sp.name, k + 1 }) else ent.label;
             const room = gg.r.w -| (ulen(val) + 1);
             _ = gg.text(0, cy, cutTo(label, room), btop.plain);
             gg.textR(gg.r.w, cy, val, valueStyle(ent));
