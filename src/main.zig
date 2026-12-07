@@ -69,7 +69,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // reject unknown options rather than ignoring them (an unknown flag used
     // to fall through to the TUI, which then ran without a terminal)
     {
-        const with_value = [_][]const u8{ "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n" };
+        const with_value = [_][]const u8{ "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n" };
         const flags = [_][]const u8{ "--jobs", "--json", "--wall", "--csv", "--fleet" };
         var i: usize = 0;
         while (i < args.list.len) : (i += 1) {
@@ -122,6 +122,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             }
         }
         tui.dump_jobs = args.flag("--jobs");
+        tui.dump_keys = args.opt("--keys");
         tui.style_override = args.opt("--style");
         if (args.opt("--privacy")) |pv| tui.privacy = @min(2, std.fmt.parseInt(u8, pv, 10) catch 1);
         tui.fleet_start = args.flag("--fleet");
@@ -265,6 +266,9 @@ test {
     _ = @import("report.zig");
     _ = @import("daemon.zig");
     _ = @import("status.zig");
+    _ = @import("procs.zig");
+    _ = @import("sensors.zig");
+    _ = @import("panels.zig");
     if (@import("sys.zig").is_macos) _ = @import("collect_macos.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");
 }

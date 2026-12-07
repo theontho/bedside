@@ -13,6 +13,7 @@ const config = @import("config.zig");
 const graph = @import("graph.zig");
 const btheme = @import("btheme.zig");
 const tui = @import("tui.zig");
+const procs = @import("procs.zig");
 const c = sys.c;
 const Allocator = std.mem.Allocator;
 const Screen = term.Screen;
@@ -56,6 +57,11 @@ pub const Host = struct {
     h_gpu: [max_gpu_rows]Hist = @splat(.{}),
     h_ram: Hist = .{},
     h_watts: Hist = .{},
+    /// busiest process (daemons with `procs=` in their info), every 5 s
+    top_name: [32]u8 = undefined,
+    top_len: usize = 0,
+    top_cpu: ?f64 = null,
+    top_req_ns: u64 = 0,
 
     fn label(h: *Host) []const u8 {
         return tui.masked(&h.pbuf, 1, "host ", h.idx + 1, h.info.get("host") orelse h.name);
@@ -255,6 +261,11 @@ pub const Fleet = struct {
                 f.failed(h);
                 changed = true;
             }
+            if (h.conn) |*cn| if (h.have and (h.info.get("procs") orelse @as([]const u8, "")).len > 0 and now -| h.top_req_ns >= 5 * std.time.ns_per_s) {
+                h.top_req_ns = now;
+                const req = [_]u8{ 4, 0, 0, 0, 'p', 0, 1, 0 }; // cpu, n = 1
+                cn.send(&req) catch {};
+            };
             if (h.conn != null) {
                 const quiet = @max(3 * @as(u64, h.interval_s) * std.time.ns_per_s, 10 * std.time.ns_per_s);
                 if (now -| h.last_frame_ns > quiet) {
@@ -316,6 +327,7 @@ pub const Fleet = struct {
                 },
                 'L' => onLive(h, fr.payload) catch {},
                 'R' => f.onResult(h, fr.payload),
+                'P' => onTop(h, fr.payload),
                 'I' => {
                     h.info.set(fr.payload);
                     if (h.info.num("interval")) |iv| h.interval_s = @intCast(@max(1, sys.clampUsize(iv, 3600)));
@@ -326,6 +338,19 @@ pub const Fleet = struct {
                 else => {},
             }
         }
+    }
+
+    fn onTop(h: *Host, payload: []const u8) void {
+        var hdr: procs.Header = .{};
+        var rows: [1]procs.Row = undefined;
+        if (procs.parse(payload, &hdr, &rows) == 0) {
+            h.top_len = 0;
+            return;
+        }
+        const n = tui.ucut(rows[0].name, h.top_name.len).len;
+        @memcpy(h.top_name[0..n], rows[0].name[0..n]);
+        h.top_len = n;
+        h.top_cpu = rows[0].cpu;
     }
 
     /// Ask for the last few minutes so the histories start full (the
@@ -865,8 +890,8 @@ fn ramRow(g: Reg, d: *const tui.Dir) void {
 /// fit are left out.
 fn infoRow(g: Reg, h: *Host) void {
     const d = &h.dir;
-    var bufs: [4][48]u8 = undefined;
-    var parts: [4][]const u8 = undefined;
+    var bufs: [5][48]u8 = undefined;
+    var parts: [5][]const u8 = undefined;
     var np: usize = 0;
     // network: physical interfaces only (as the main view's totals)
     var rx: f64 = 0;
@@ -910,6 +935,11 @@ fn infoRow(g: Reg, h: *Host) void {
         parts[np] = fmt(&bufs[np], "load {d:.1}", .{l});
         np += 1;
     }
+    // the busiest process (its name hidden at privacy 2)
+    if (h.top_len > 0) if (h.top_cpu) |cpu| {
+        parts[np] = if (tui.privacy >= 2) fmt(&bufs[np], "top {d:.0}%", .{cpu}) else fmt(&bufs[np], "top {s} {d:.0}%", .{ h.top_name[0..h.top_len], cpu });
+        np += 1;
+    };
     var x: usize = 0;
     for (parts[0..np], 0..) |t, i| {
         const sep: usize = if (i > 0) 3 else 0;
