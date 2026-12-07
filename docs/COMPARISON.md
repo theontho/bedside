@@ -7,7 +7,11 @@ by Claude, so neither got a human expert's idioms; treat the "effort" rows as
 indicative only.
 
 - Zig snapshot: [theontho/vitals@24df663](https://github.com/theontho/vitals/commit/24df663),
-  plus the TUI fixes from 9724d45.
+  plus the TUI fixes from 9724d45, for the first port. The second round
+  ported everything up to [f6546f1](https://github.com/theontho/vitals/commit/f6546f1):
+  new collectors, the btop-style and fleet views, the host cache,
+  reconnecting and privacy levels. The "December 2026" rows below are
+  measured at that point.
 - Rust: this repository.
 
 Hosts:
@@ -72,14 +76,17 @@ design decisions had already been made.
 
 ### `unsafe` in vitals-rs
 
-97 `unsafe { }` blocks in 12 819 lines, all at the C boundary:
+118 `unsafe { }` blocks in 18 889 lines (97 in 12 819 at the first port),
+all at the C boundary:
 
 | where | blocks | for |
 |---|---|---|
-| `collect/macos.rs`, `collect/darwin.rs` | 64 | Mach host statistics, `sysctl`, libproc process list, IOKit registry walks, the IOReport sample/delta API and IOHID sensor reads (both via `dlsym`, since they are private frameworks), CoreFoundation create/get/release, `getifaddrs`. 25 more `unsafe extern` / `unsafe fn` items are the declarations themselves, plus one `unsafe impl Send` for the collector. |
-| `tui/term.rs` | 10 | termios raw mode, `ioctl(TIOCGWINSZ)`, `sigaction` for SIGWINCH/SIGTERM, and a `write(2)` from the handler to the wake socket; `poll`, unbuffered `read`, `getrusage` |
+| `collect/macos.rs`, `collect/darwin.rs` | 70 | Mach host statistics, `sysctl`, libproc process list, IOKit registry walks, the IOReport sample/delta API and IOHID sensor reads (both via `dlsym`, since they are private frameworks), CoreFoundation create/get/release, `getifaddrs`. 25 more `unsafe extern` / `unsafe fn` items are the declarations themselves, plus one `unsafe impl Send` for the collector. |
+| `tui/term.rs`, `tui/mod.rs`, `main.rs` | 11 | termios raw mode, `ioctl(TIOCGWINSZ)`, `sigaction` for SIGWINCH/SIGTERM, and a `write(2)` from the handler to the wake socket; `poll`, unbuffered `read`, `getrusage`, `isatty` |
+| `tui/fleet.rs` | 4 | non-blocking `connect(2)` with hand-built `sockaddr_in`/`sockaddr_in6`, `getsockopt(SO_ERROR)`, adopting the connected fd as a `TcpStream` |
+| `collect/fs.rs` | 4 | `statfs`, `getfsstat` |
 | `collect/nvml.rs` | 7 | `dlopen`/`dlsym` and the function-pointer casts, NVML device, process and utilization queries, `madvise(MADV_PAGEOUT)` on NVML's init memory |
-| `sys.rs` | 7 | `clock_gettime`, `localtime_r`, `mktime`, `gethostname` |
+| `sys.rs` | 13 | `clock_gettime`, `localtime_r`, `mktime`, `gethostname`, `getifaddrs` walk |
 | `daemon.rs` | 3 | `flock`, `signal`, `poll` over listeners and clients |
 | `collect/rapl.rs` | 2 | `poll` with the helper timeout, `kill(SIGTERM)` to the helper |
 | `status.rs`, `proto.rs`, `config.rs` | 4 | `getrusage`, `poll`, `getuid` |
@@ -126,6 +133,18 @@ same. The difference is at compile time:
 | 7 | macOS `last_scan` starts at 0, so the first sample re-runs the interface and disk scan that `init` just did. | logic (wasted ~1 ms) | `bench-sample` profile | No. |
 | 8 | Network scan on macOS uses a fixed 64 KiB `sysctl` buffer; if it is too small, every network series silently disappears. | fixed-size buffer | reading the code | Partly: idiomatic Rust uses a `Vec` sized by the first `sysctl` call, so the fixed size would not be written in the first place. |
 | 9 | Spec drift: FORMAT.md said temp files are `name.tmp`; the code writes `.tmp-name`. | docs | porting `write_atomic` | n/a. Fixed in [theontho/vitals#1](https://github.com/theontho/vitals/pull/1). |
+
+Zig fixed 1, 2 and 4 to 8 in [ef10977](https://github.com/theontho/vitals/commit/ef10977).
+
+Found in the second round (December 2026), **not fixed** in Zig at f6546f1:
+
+| # | bug | class | found by | would Rust catch it? |
+|---|---|---|---|---|
+| 10 | `fs.zig` labels a filesystem by the last path component, so two mounts such as `/mnt/a/data` and `/mnt/b/data` get the same series name and duplicate info lines. | logic | porting the collector | No. vitals-rs mirrors the behaviour, to keep series names identical. |
+| 11 | `fs.zig` copies mount points and keys into 96-byte buffers. `addDisk` silently stops past 96 bytes, and `listMac` keeps at most 48 mounts. | fixed-size buffer | porting the collector | Partly: idiomatic Rust uses `String`/`Vec`, so the limits would not be written. vitals-rs keeps them anyway, so both daemons list the same filesystems. |
+| 12 | macOS: if the SMC `PSTR` key exists but reading it fails, `p.sys` disappears. The battery-based fallback is used only when the key is absent. | logic | porting the collector | No. |
+| 13 | At privacy level 1, the "connecting to …" and "still waiting for data from …" loading messages still show the real host name (`loadingMsg` uses `hosts[i].name`, not the masked name). | privacy leak | porting f6546f1 | No. vitals-rs masks them. |
+| 14 | README: "Terminals smaller than 40×24 fall back to classic." The code draws the btop view down to 16×2 (`btop.fits`). | docs | porting the layouts | n/a. |
 
 ### Bugs in the Rust port, and how they were found
 
@@ -242,17 +261,52 @@ the hand-written FFI declarations cost about the same.
 
 ## Feature gap
 
-vitals-rs targets vitals at 9724d45. Features the Zig version gained after
-that snapshot are **not** ported:
+None known as of Zig f6546f1. The second round ported:
 
-- filesystem space series (`fs.<label>.used/size`) and the Disk panel;
-- the macOS memory split (app / wired / compressed / cached / free);
-- macOS GPU unified memory (`AGXAccelerator` GMEM);
-- SMC whole-system and display power;
-- the RAM graph;
-- the btop-style TUI mode, which was in progress at the time.
+- **Collectors:** filesystem space (`fs.<label>.used/size`, ZFS pools
+  summed), the Linux memory split (used/kernel/cache/available), load5 and
+  load15, CPU MHz, per-core temperatures, network totals; on macOS the
+  memory split, GPU unified memory, SMC whole-system and display power,
+  load averages, network totals and filesystems. The series match the Zig
+  daemon's on all three hosts.
+- **TUI:** the btop-style view as the default (themes from btop.conf,
+  truecolor or 256 colours, the merged CPU+GPU box, strip, sidebar and
+  ticker layouts), the fleet view, the per-host cache with age labels and
+  loading states, auto-reconnect with backoff, skipping `[hosts]` entries
+  that are this machine, Linux memory labels, privacy levels.
+- **CLI:** `--version`, unknown options rejected, no TUI without a terminal
+  unless `--dump`/`--dump-ansi WxH`.
 
-None of these change the chunk format or the wire protocol: they add series
-and info keys, which the other implementation stores, serves and ignores
-gracefully. A Rust TUI connected to a newer Zig daemon shows the series it
-knows about.
+### Rendering parity
+
+`--dump WxH` from both TUIs was compared at 200x55, 160x40, 120x40, 80x30,
+60x40, 34x40, 160x12, 100x8 and 120x4. Both clients were started at the
+same moment against the same daemon:
+
+| daemon | views | result |
+|---|---|---|
+| Zig, on mac, gpu-box (NVIDIA) and nas (AMD APU) | btop, classic, jobs, privacy 2 | identical, except values sampled in a different second and the program name in "too small" |
+| Rust, on each of the three hosts (the Zig TUI reading a Rust daemon too) | btop | identical at every size |
+| both, every host | fleet | the remote boxes are identical; "local" differs only because each TUI's local daemon is its own |
+
+Two things had to change to get there:
+
+- **Number rounding.** Rust's `{:.1}` rounds the exact binary value with
+  ties to even, so 1.25 prints as `1.2`. Zig's `{d:.1}` rounds the
+  shortest decimal form half up, so 1.25 prints as `1.3` and 1.45 as
+  `1.5`. Values from the store are scaled integers, so ties are common:
+  the jobs view and some percentages differed in the last digit. vitals-rs
+  now formats such numbers through `sys::Z`, which does what Zig does.
+- **Host numbering under privacy** follows tab order, so both TUIs must
+  read the same `[hosts]` table to agree.
+
+### Deliberate differences
+
+- The fleet view and `--host` use port 7778 for addresses without a port
+  (Rust's default), not 7777.
+- At privacy level 1, the "connecting to …" and "still waiting for data
+  from …" messages also mask the host name. Zig shows the real name there
+  (see the bug list).
+- A read error on a connection (I/O or a corrupt frame) counts as a lost
+  connection at once. Zig ignores it and relies on silence detection,
+  which reconnects up to 10 s later.

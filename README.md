@@ -12,8 +12,11 @@ other's data directory and talk to the other's daemon:
 - Each TUI works against the other's daemon.
 
 The parity target is vitals at
-[9724d45](https://github.com/theontho/vitals/commit/9724d45). Later Zig
-features are listed in [docs/COMPARISON.md](docs/COMPARISON.md#feature-gap).
+[f6546f1](https://github.com/theontho/vitals/commit/f6546f1) (December
+2026): the collectors, the btop-style and fleet views, the host cache,
+auto-reconnect and the privacy levels are all ported, and `--dump WxH`
+renders the same text as the Zig TUI for the same data. See
+[docs/COMPARISON.md](docs/COMPARISON.md#feature-gap).
 
 It has three parts:
 
@@ -24,7 +27,11 @@ It has three parts:
   - a write-ahead log, so a crash loses at most 5 s;
   - a read-only API on a Unix socket and optional TCP listeners.
 - **`vitals-rs`** is a terminal UI:
-  - it uses the local daemon, a remote one, or samples by itself;
+  - a btop-style view (the default) or the classic one, themed from your
+    btop setup;
+  - it uses the local daemon, a remote one, or samples by itself, and
+    reconnects on its own;
+  - a fleet view with every host at once;
   - history zoom (live/1h/1d/1w/1mo) with scrollback;
   - a per-job view;
   - a power and cost line.
@@ -34,17 +41,21 @@ It has three parts:
 What it measures:
 
 - **Linux:**
-  - from `/proc` and `/sys`: CPU, per-core load, pressure (PSI), memory,
-    swap, zram, ZFS ARC, disk and network I/O, temperatures;
+  - from `/proc` and `/sys`: CPU, per-core load, frequency and
+    temperatures, load averages, pressure (PSI), memory (used, kernel,
+    cache, available), swap, zram, ZFS ARC, disk and network I/O and
+    totals, filesystem space;
   - NVIDIA GPUs through NVML (loaded with dlopen at run time);
   - AMD `gpu_metrics`;
   - CPU package power from RAPL, through the existing `vitals-rapl`
     helper;
   - per-cgroup [agent-coord](https://github.com/theontho/skill-dump) job
     tracking, with apportioned energy.
-- **macOS:** from Mach, IOKit, IOReport and IOHID, all without sudo: CPU,
-  E/P clusters, memory, disks, network, CPU/GPU/ANE/DRAM power, GPU
-  utilization, temperatures, battery and thermal pressure.
+- **macOS:** from Mach, IOKit, IOReport, IOHID and the SMC, all without
+  sudo: CPU, E/P clusters, memory (app, wired, compressed, cached, free),
+  disks and filesystem space, network, CPU/GPU/ANE/DRAM power, whole-system
+  and display power, GPU utilization and memory, temperatures, battery and
+  thermal pressure.
 
 Optionally it polls a Shelly or Tasmota smart plug for power measured at
 the wall.
@@ -102,10 +113,14 @@ Linux, `~/.config/systemd/user/vitals-rs.service`:
 ```ini
 [Unit]
 Description=vitals-rs system stats daemon
+After=network-online.target
 [Service]
 ExecStart=%h/.local/bin/vitals-rs daemon
-Restart=on-failure
+Restart=always
+RestartSec=5
 Nice=5
+CPUWeight=20
+IOWeight=10
 [Install]
 WantedBy=default.target
 ```
@@ -122,9 +137,11 @@ macOS, `~/Library/LaunchAgents/com.theontho.vitals-rs.plist`:
   <key>ProgramArguments</key><array>
     <string>/Users/YOU/.local/bin/vitals-rs</string><string>daemon</string>
   </array>
+  <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ProcessType</key><string>Background</string>
-  <key>StandardErrorPath</key><string>/tmp/vitals-rs.log</string>
+  <key>LowPriorityIO</key><true/>
+  <key>StandardErrorPath</key><string>/Users/YOU/Library/Logs/vitals-rs.log</string>
 </dict></plist>
 ```
 
@@ -137,6 +154,10 @@ this. For tests, use `--data DIR --socket PATH`.
 
 ```
 vitals-rs [--host NAME|ADDR]                 TUI (local daemon by default)
+          [--style btop|classic] [--fleet] [--privacy 1|2]
+          [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs]
+                                             one frame as text (with colours), then exit
+vitals-rs --version
 vitals-rs daemon [--data DIR] [--socket P]   collector + read-only API
 vitals-rs status                             daemon, storage use per tier, projection
 vitals-rs summary --since 7d [--json]        avg/p5/p50/p95/max, time above thresholds,
@@ -152,18 +173,103 @@ Every command also accepts `--config PATH`, `--data DIR` and `--socket PATH`.
 `--since` accepts `30m`, `12h`, `7d`, `2w`, `3mo`, `1y`, or a local time such
 as `2026-12-01` or `2026-12-01 08:00`.
 
+Unknown options are rejected. The TUI needs a terminal; without one, use
+`--dump WxH`.
+
 TUI keys:
 
 | Key | Action |
 |---|---|
 | `q` | quit |
-| `tab` / `shift-tab`, or `1`–`9` | switch host |
+| `tab` / `shift-tab`, or `1`–`9` | switch host (in the fleet view, `1`–`9` opens that host) |
 | `+` / `z` | zoom in |
 | `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo) |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
 | `L` / `g` | back to live |
+| `b` | switch between the btop-style and the classic view |
+| `s` | one scale for download and upload (btop view) |
 | `j` | jobs view |
-| `r` | reconnect |
+| `f` | fleet view |
+| `p` | privacy level for screenshots |
+| `r` | reconnect now |
+
+### btop-style view
+
+The default view is modelled on [btop](https://github.com/aristocratos/btop),
+without its process list. It keeps vitals' own panels. `b` switches to the
+classic layout; so do `--style classic` and `style = "classic"` in the
+config.
+
+- **cpu:** a braille graph of total CPU. On hosts with any GPU (discrete,
+  Apple, or an APU's Radeon), the GPU total is mirrored below it; on other
+  hosts, the CPU is. A centred info box holds:
+  - the CPU row and per-core rows with history and %, plus temperatures
+    where the host reports them per core;
+  - load, GPU rows and the GPU detail line (NVIDIA clock and throttle
+    reason, power against the limit, AMD shared memory);
+  - E/P averages and the busiest core.
+
+  The top border shows the host, clock, total power, battery and the sample
+  interval.
+- **mem:** a stacked bar and a stacked braille graph. macOS kinds are
+  app/wired/comp/cache, Linux ones used/kernel/zram/cache, plus free and
+  available. `mem_graphs = "split"` gives one graph per kind.
+- **disks:** I/O rates, an `IO%` sparkline and Used/Free meters per
+  filesystem, plus swap and disks without a filesystem.
+- **net:** download above the centre line and upload below it, with a rates
+  box.
+- **power:** as in the classic view.
+
+The layout depends only on the terminal size, so values never move a box:
+
+- under 24 rows the boxes sit side by side (a bottom pane);
+- under 6 rows it becomes unboxed lines;
+- narrow panes stack the boxes, down to 16 columns;
+- under 40 columns each box keeps only its top rule.
+
+Colours and options come from your btop setup: `color_theme` in
+`~/.config/btop/btop.conf`, looked up in `~/.config/btop/themes/`,
+`/usr/share`, `/usr/local/share` and `/opt/homebrew/share/btop/themes/`.
+`theme_background`, `rounded_corners`, `cpu_single_graph`,
+`cpu_invert_lower`, `show_coretemp`, `show_cpu_freq`, `show_battery`,
+`show_uptime`, `net_sync`, `swap_disk` and `show_io_stat` are read too.
+`btop_theme = "name or path"` in the config overrides the theme. Colours
+are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
+256-colour palette is used.
+
+### Hosts, cache and reconnecting
+
+- Switching back to a host within `[cache] ttl` (15 minutes) shows its last
+  graphs and values at once, marked "cached Ns ago", and fetches only the
+  gap.
+- A host whose data has not arrived yet shows "loading…", never the
+  previous host's values.
+- A dropped, silent or refused connection is retried with backoff from 1 s
+  to 10 s. While the local daemon is down, the TUI samples by itself.
+- A `[hosts]` entry that is this machine is skipped, since the local socket
+  already shows it.
+
+### Fleet view
+
+`f` (or `--fleet`) shows every host in `[hosts]` at once, one box each:
+CPU, GPU and RAM meters with short histories, a CPU graph with the GPU
+mirrored below when there is room, power and battery in the border, and a
+line with network, busiest disk, hottest sensor and load. The view keeps
+its own connections with the same backoff and fills the graphs with the
+last few minutes on connect. A host listed twice is shown once. In short
+panes the hosts sit side by side.
+
+### Privacy for screenshots
+
+`p` cycles the privacy level; `--privacy 1|2` sets it at start, and the
+footer shows it.
+
+- **Level 1** hides host names and IP addresses: hosts become `host 1`,
+  `host 2` … by tab order, in every view and in status messages.
+- **Level 2** also hides CPU and GPU models, network interface names, and
+  disk and volume names (`disk1`, `vol1`).
+
+Job labels are not masked.
 
 ## Configuration
 
@@ -175,11 +281,17 @@ price_per_kwh = 0.55          # enables cost figures
 currency = "$"
 baseline_watts = 30           # unmeasured parts, for the wall estimate
 psu_efficiency = 0.9
+style = "btop"                # TUI look: "btop" (default) or "classic"
+mem_graphs = "merged"         # btop memory box: "merged" or "split"
+btop_theme = ""               # btop view theme name or path ("" = btop.conf's)
 
 [retention]                   # days, or 30d / 2y
 raw = 30
 1m = 730
 15m = 3650
+
+[cache]
+ttl = "15m"                   # TUI: how long a host you tab away from keeps its data
 
 [api]
 listen = ["100.64.0.1:7778"]  # read-only TCP API; retried every 30 s until it binds

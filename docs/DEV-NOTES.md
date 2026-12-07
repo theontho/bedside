@@ -78,22 +78,24 @@ std lacks only JSON, xz and the C bindings.
 
 ## Code size
 
-Rust: 12 819 lines in `src/`, comments and tests included. About 1 160 of
-those are `#[cfg(test)]` modules. Zig: 10 852 lines.
+As of December 2026 (Zig f6546f1): Rust has 18 889 lines in `src/`,
+comments and tests included, of which about 1 950 are `#[cfg(test)]`
+modules. Zig has 16 526, of which about 1 210 are `test` blocks. At the
+first port (Zig 9724d45) the counts were 12 819 and 10 852.
 
 | area | Rust files | Rust lines | Zig lines |
 |---|---|---|---|
-| Linux collector: /proc, /sys, NVML, AMD, RAPL client | `collect/{linux,parse,nvml,rapl}.rs` | 1 889 | 1 716 (incl. the helper) |
-| macOS collector | `collect/{macos,darwin}.rs` | 1 425 | 1 072 |
-| storage: codec, chunks, rollups, WAL, query | `codec`, `store`, `db`, `series` | 2 081 | 1 924 |
-| daemon, wire protocol, smart plug | `daemon`, `proto`, `plug` | 1 221 | 905 |
-| per-job tracking and energy | `jobs`, `energy` | 1 381 | 1 181 |
-| TUI | `tui/{mod,term,jobsview}.rs` | 2 235 | 1 910 |
-| CLI reports, import, config, OS helpers, JSON | `report`, `status`, `import`, `main`, `config`, `sys`, `collect/mod`, `json` | 2 587 | 2 144 |
+| Linux collector: /proc, /sys, NVML, AMD, RAPL client, filesystems | `collect/{linux,parse,nvml,rapl,fs}.rs` | 2 548 | 2 318 (incl. the helper) |
+| macOS collector | `collect/{macos,darwin}.rs` | 1 666 | 1 275 |
+| storage: codec, chunks, rollups, WAL, query | `codec`, `store`, `db`, `series` | 2 091 | 1 977 |
+| daemon, wire protocol, smart plug | `daemon`, `proto`, `plug` | 1 220 | 927 |
+| per-job tracking and energy | `jobs`, `energy` | 1 380 | 1 181 |
+| TUI: classic, btop-style and fleet views, themes, graphs | `tui/*.rs` | 7 166 | 6 572 |
+| CLI reports, import, config, OS helpers, JSON | `report`, `status`, `import`, `main`, `config`, `sys`, `collect/mod`, `json` | 2 818 | 2 276 |
 
-Rust is about 18% longer. Where the extra lines come from:
+Rust is about 14% longer. Where the extra lines come from:
 
-- More tests: 50 against 33.
+- More tests: 75 against 56.
 - `json.rs` (Zig has `std.json`).
 - Explicit `// SAFETY:` comments.
 - The rustfmt-style one-field-per-line struct literals that the forks wrote.
@@ -107,15 +109,19 @@ speaks its protocol and uses the installed binary, as the brief required.
 
 ## Tests
 
-There are 50 unit tests. 47 run on macOS, 44 plus 2 ignored live tests on
-Linux, and one ignored live test on macOS. Compared with the Zig suite:
+There are 75 unit tests. 72 run on macOS (plus one ignored live test), and
+69 on Linux (plus 2 ignored live tests). Compared with the Zig suite:
 
 - **Added:**
   - WAL records with valid CRCs and wild deltas;
   - an end-to-end `import-host-telemetry` run;
   - the plug's HTTP client against a local server;
   - protocol `R` frame round trip;
-  - TUI rendering;
+  - TUI rendering, including every Zig TUI test: no writes outside a box
+    at 21 sizes on Linux and macOS data, boxes that do not move, plan
+    tiling, stacked graph colours, loading states, the A → B → A host
+    switch, fleet layout and duplicates, privacy levels;
+  - Zig-identical number rounding;
   - jobs summary JSON;
   - a live two-sample macOS collector test.
 - **Ported:** all the Zig fixtures and cases.
@@ -139,7 +145,7 @@ Development commands (not in the usage text):
 | `vitals-rs bench-jobs [-n N]` | job-tracker tick cost, per phase |
 | `vitals-rs recode IN OUT` | decode and re-encode a chunk; reports whether the bytes are identical |
 | `vitals-rs fuzz-chunks --from DATA [--out DIR] [-n N] [--seed S]` | mutated chunks with valid CRCs: decoded and queried in-process, optionally written out for any implementation's `fsck` |
-| `vitals-rs --dump WxH [--zoom N] [--jobs]` | render one TUI frame to stdout |
+| `vitals-rs --dump WxH [--zoom N] [--jobs] [--fleet] [--style S] [--privacy N]` | render one TUI frame to stdout (`--dump-ansi` keeps the colours) |
 
 ## Footprint (measured)
 
