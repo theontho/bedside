@@ -412,7 +412,8 @@ struct Tm {
 }
 
 func localTm(_ t: Int64) -> Tm {
-    var tt = time_t(clamping: t)
+    // years 0..9999 only, as Zig main (times can come from another host or disk)
+    var tt = time_t(clamping: min(max(t, -62_167_219_200 + 86400), 253_402_300_799 - 86400))
     var tm = tm()
     localtime_r(&tt, &tm)
     return Tm(year: Int(tm.tm_year) + 1900, mon: Int(tm.tm_mon) + 1, mday: Int(tm.tm_mday),

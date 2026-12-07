@@ -384,16 +384,16 @@ final class Daemon {
             guard let start = try? r.i64le(), let stop = try? r.i64le(), let step0 = try? r.u32le(), let n = try? r.u16le() else {
                 return "Corrupt"
             }
-            let step = max(step0, 1)
-            // checked: a hostile range must not overflow (Zig panics here)
-            let (span, o) = stop.subtractingReportingOverflow(start)
-            if stop <= start || o || span / Int64(step) > 200_000 { return "BadRange" }
-            if start >= SANE_TIME || start <= -SANE_TIME || stop >= SANE_TIME || stop <= -SANE_TIME { return "BadRange" }
+            // names first, then the range (as Zig main's checkQuery)
             var names: [String] = []
             for _ in 0..<n {
                 guard let s = try? r.str16() else { return "Corrupt" }
                 names.append(s)
             }
+            let step = max(step0, 1)
+            if start >= SANE_TIME || start <= -SANE_TIME || stop >= SANE_TIME || stop <= -SANE_TIME || stop <= start { return "BadRange" }
+            let span = stop - start
+            if span / Int64(step) > 200_000 { return "BadRange" }
             // the 'R' frame must fit: header, then per series name, scale and 16 bytes a bucket
             let nb = Int((span + Int64(step) - 1) / Int64(step))
             var size = 1 + 8 + 4 + 4 + 2 + 3 + 2
