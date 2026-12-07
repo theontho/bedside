@@ -1289,7 +1289,8 @@ pub const App = struct {
     pub fn draw(app: *App) void {
         const s = &app.scr;
         s.clear();
-        if (s.w < 20 or s.h < 5) {
+        const tiny = if (app.style == .btop and !app.show_jobs) (s.w < 16 or s.h < 2) else (s.w < 20 or s.h < 5);
+        if (tiny) {
             _ = s.text(0, 0, "vitals: too small", Style.dim_, s.w);
             return;
         }
@@ -1484,7 +1485,7 @@ pub const App = struct {
     /// cached files and free, as one stacked bar plus a legend line. macOS
     /// reports the split directly; on Linux wired is unreclaimable kernel
     /// memory, compressed is zram and app the rest of used.
-    fn ramStacked(p: *P, d: *const Dir, mt: f64, right: []const u8, rw: usize) void {
+    fn ramStacked(p: *P, d: *const Dir, mt: f64, right: []const u8, rw: usize, linux: bool) void {
         const Seg = struct { name: []const u8, v: f64, st: Style };
         const app_ = d.get("mem.app") orelse 0;
         const wired = d.get("mem.wired") orelse 0;
@@ -1494,9 +1495,9 @@ pub const App = struct {
         const rest = @max(0, mt - app_ - wired - comp - free);
         const cache = @min(d.get("mem.cache") orelse rest, rest);
         const all = [_]Seg{
-            .{ .name = "app", .v = app_, .st = Style.fgc(.yellow) },
-            .{ .name = "wired", .v = wired, .st = Style.fgc(.red) },
-            .{ .name = "comp", .v = comp, .st = Style.fgc(.magenta) },
+            .{ .name = if (linux) "used" else "app", .v = app_, .st = Style.fgc(.yellow) },
+            .{ .name = if (linux) "kernel" else "wired", .v = wired, .st = Style.fgc(.red) },
+            .{ .name = if (linux) "zram" else "comp", .v = comp, .st = Style.fgc(.magenta) },
             .{ .name = "cache", .v = cache, .st = Style.fgc(.cyan) },
         };
         var segs_b: [4]Seg = undefined;
@@ -1801,7 +1802,7 @@ pub const App = struct {
             var rb: [40]u8 = undefined;
             const right = std.fmt.bufPrint(&rb, "{s}/{s}", .{ human(&b1, mu * 1048576, ""), human(&b2, mt * 1048576, "") }) catch "";
             if (d.get("mem.app") != null and mt > 0) {
-                ramStacked(p, d, mt, right, rw);
+                ramStacked(p, d, mt, right, rw, std.mem.eql(u8, app.info.get("os") orelse "", "linux"));
             } else barLine(p, "RAM", if (mt > 0) 100 * mu / mt else null, right, rw, null, 4);
             if (gh > 0) {
                 const rh = @max(1, gh / 2);
@@ -2143,9 +2144,18 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
         app.hosts.deinit(gpa);
     }
     try app.hosts.append(gpa, .{ .name = "local", .addr = cfg.socket });
-    for (cfg.hosts) |h| try app.hosts.append(gpa, h);
+    // a hosts entry for this machine (its tailnet address) would be a second
+    // tab of the same host: the local socket already is it
+    var self_name: ?[]const u8 = null;
+    for (cfg.hosts) |h| {
+        if (sys.isLocalAddr(h.addr)) {
+            self_name = h.name;
+            continue;
+        }
+        try app.hosts.append(gpa, h);
+    }
     if (host_arg) |h| {
-        var found = false;
+        var found = self_name != null and std.mem.eql(u8, self_name.?, h);
         for (app.hosts.items, 0..) |x, i| if (std.mem.eql(u8, x.name, h)) {
             app.host_i = i;
             found = true;

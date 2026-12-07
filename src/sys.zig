@@ -302,6 +302,26 @@ pub fn ipv4Of(name: []const u8, buf: []u8) ?[]const u8 {
     return null;
 }
 
+/// True when `addr` ("host:port" or "host") names this machine: localhost,
+/// 127.x, or an IPv4 address of one of its interfaces (e.g. its tailnet IP).
+pub fn isLocalAddr(addr: []const u8) bool {
+    const host = if (std.mem.lastIndexOfScalar(u8, addr, ':')) |i| addr[0..i] else addr;
+    if (std.mem.eql(u8, host, "localhost") or std.mem.startsWith(u8, host, "127.")) return true;
+    var head: ?*IfAddrsC = null;
+    if (getifaddrs_c(&head) != 0) return false;
+    defer freeifaddrs_c(head);
+    var it = head;
+    while (it) |ifa| : (it = ifa.next) {
+        const a = ifa.addr orelse continue;
+        const fam = if (is_macos) a[1] else a[0];
+        if (fam != 2) continue;
+        var buf: [16]u8 = undefined;
+        const t = std.fmt.bufPrint(&buf, "{d}.{d}.{d}.{d}", .{ a[4], a[5], a[6], a[7] }) catch continue;
+        if (std.mem.eql(u8, t, host)) return true;
+    }
+    return false;
+}
+
 /// Buffered stdout writer for CLI output (no std.Io dependency).
 pub const Out = struct {
     fd: c.fd_t = 1,

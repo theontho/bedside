@@ -154,7 +154,12 @@ jobs view · `r` reconnect.
 The default view is modelled on [btop](https://github.com/aristocratos/btop)
 (without its process list), keeping vitals' own panels. The original
 layout is still there: `b` toggles it, or start with `--style classic` or
-`style = "classic"` in the config. The btop view has:
+`style = "classic"` in the config. It adapts to the pane it is in: under 24
+rows the boxes sit side by side in one row (a bottom pane, the footer goes
+under 12 rows), under 6 rows it becomes unboxed CPU/RAM/GPU lines, and
+narrow panes stack the boxes (a sidebar works down to 16 columns). Linux
+memory is labelled used/kernel/zram/cache/free/avail, macOS app/wired/
+comp/cache/free. The btop view has:
 
 - **cpu**: braille graph of total CPU, with the GPU total mirrored below
   (`total ▲▼ gpu-totals`) on hosts with any GPU (discrete, Apple, or an

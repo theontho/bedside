@@ -32,7 +32,10 @@ pub const Rect = struct {
     }
 };
 
-pub const Kind = enum { wide, medium, narrow };
+/// wide/medium: cpu on top, boxes below. narrow: stacked (also the thin
+/// sidebar, down to 16 columns). strip: short and wide, the boxes side by
+/// side in one row (a bottom pane). ticker: under 6 rows, unboxed lines.
+pub const Kind = enum { wide, medium, narrow, strip, ticker };
 
 pub const Plan = struct {
     kind: Kind,
@@ -48,7 +51,7 @@ pub const Plan = struct {
 
 /// Smallest terminal the btop view draws on; smaller ones use classic.
 pub fn fits(w: usize, h: usize) bool {
-    return w >= 40 and h >= 24;
+    return w >= 16 and h >= 2;
 }
 
 /// Box placement from the terminal size and which boxes exist, never from
@@ -56,7 +59,10 @@ pub fn fits(w: usize, h: usize) bool {
 /// layout is sticky by construction (it changes only with the size, the
 /// host's GPU/power presence or the style).
 pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) Plan {
-    const avail = h - 1; // footer
+    if (h < 6) return .{ .kind = .ticker, .cpu = .{}, .mem = .{}, .disks = .{}, .net = .{}, .footer_y = h };
+    // short panes give the footer row to the boxes
+    const avail = if (h >= 12) h - 1 else h;
+    if (h < 24 and w >= 48) return stripPlan(w, avail, has_power);
     const bottom = has_gpu or has_power;
     if (w >= 100) {
         const wide = w >= 150;
@@ -90,6 +96,7 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) Plan {
         }
         return p;
     }
+    if (h < 12) return stripPlan(w, avail, has_power);
     // narrow: stacked; boxes join in priority order while their minimum
     // heights fit, then the rest is shared by weight
     const order = [_]usize{ 0, 1, 3, 4, 5, 2 }; // cpu mem net gpu power disks
@@ -121,6 +128,95 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) Plan {
         y += hs[i];
     }
     return .{ .kind = .narrow, .cpu = rects[0], .mem = rects[1], .disks = rects[2], .net = rects[3], .gpu = rects[4], .power = rects[5], .footer_y = avail };
+}
+
+/// One row of boxes, full height: cpu, mem, disks, net, power from the left.
+/// Boxes join in priority order (cpu mem net power disks) while their
+/// minimum widths fit; the spare width is shared by weight.
+fn stripPlan(w: usize, avail: usize, has_power: bool) Plan {
+    const mins = [_]usize{ 30, 22, 22, 22, 24 }; // cpu mem disks net power
+    const weights = [_]usize{ 60, 16, 12, 14, 14 };
+    const order = [_]usize{ 0, 1, 3, 4, 2 };
+    const present = [_]bool{ true, true, true, true, has_power };
+    var on: [5]bool = @splat(false);
+    var used: usize = 0;
+    for (order) |i| {
+        if (!present[i] or (i != 0 and used + mins[i] > w)) continue;
+        on[i] = true;
+        used += @min(mins[i], w);
+    }
+    var wsum: usize = 0;
+    for (0..5) |i| {
+        if (on[i]) wsum += weights[i];
+    }
+    const spare = w -| used;
+    var ws: [5]usize = @splat(0);
+    var left = spare;
+    for (0..5) |i| if (on[i]) {
+        const extra = spare * weights[i] / wsum;
+        ws[i] = @min(mins[i], w) + extra;
+        left -= extra;
+    };
+    ws[0] += left;
+    var rects: [5]Rect = undefined;
+    var x: usize = 0;
+    for (0..5) |i| {
+        rects[i] = .{ .x = x, .w = ws[i], .h = if (on[i]) avail else 0 };
+        x += ws[i];
+    }
+    return .{ .kind = .strip, .cpu = rects[0], .mem = rects[1], .disks = rects[2], .net = rects[3], .power = rects[4], .footer_y = avail };
+}
+
+/// Under 6 rows: no boxes, one line each for CPU, GPUs, RAM and net/power,
+/// as many as fit.
+fn drawTicker(app: *App) void {
+    const s = &app.scr;
+    const g = Reg{ .s = s, .r = .{ .w = s.w, .h = s.h } };
+    var y: usize = 0;
+    var hb: [64]u8 = undefined;
+    var cb: [48]u8 = undefined;
+    const dv = app.derive(&app.dir);
+    // line 0: host (cache age) and the totals the other lines may not reach
+    {
+        const cl = app.cachedLabel(&cb);
+        var x = g.text(0, 0, app.hostName(), titleSt());
+        if (cl.len > 0) x += g.text(x, 0, cl, gtext());
+        var rb: [24]u8 = undefined;
+        var tb: [24]u8 = undefined;
+        var wb: [16]u8 = undefined;
+        const pw = app.power(&app.dir);
+        const right = fmt(&hb, "{s}▼{s} ▲{s}", .{
+            if (pw.total) |t| fmt(&cb, "↯{s} ", .{tui.wattsStr(&wb, t)}) else "",
+            if (dv.rx) |v| mbps(&rb, v) else "-",
+            if (dv.tx) |v| mbps(&tb, v) else "-",
+        });
+        if (x + 2 + ulen(right) <= s.w) g.textR(s.w, 0, right, plain);
+        y = 1;
+    }
+    if (y < s.h) {
+        cpuLine(app, g.sub(0, y, s.w, 1));
+        y += 1;
+    }
+    var gr: [tui.max_gpus]GpuRow = undefined;
+    var glb: [tui.max_gpus][8]u8 = undefined;
+    const ng = gpuRows(app, &gr, &glb);
+    if (y < s.h and dv.ram != null) {
+        var b1: [16]u8 = undefined;
+        var b2: [16]u8 = undefined;
+        var rt: [40]u8 = undefined;
+        const d = &app.dir;
+        const tot = d.get("mem.total") orelse 0;
+        const right = fmt(&rt, "{s}/{s}", .{ mib(&b1, tot * dv.ram.? / 100), mib(&b2, tot) });
+        meterLine(g.sub(0, y, s.w, 1), "RAM", dv.ram, .none, 100, right);
+        y += 1;
+    }
+    for (gr[0..ng]) |r| {
+        if (y >= s.h) break;
+        gpuLine(app, g.sub(0, y, s.w, 1), r);
+        y += 1;
+    }
+    if (y < s.h and app.status_len > 0) _ = g.text(0, y, app.status_msg[0..app.status_len], warnSt());
+    paintTheme(s);
 }
 
 // ---------------------------------------------------------------- colours
@@ -431,7 +527,8 @@ pub fn draw(app: *App) void {
     // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
     _ = ng;
     const p = plan(s.w, s.h, false, has_power);
-    cpuBox(app, p.cpu, p.kind == .narrow);
+    if (p.kind == .ticker) return drawTicker(app);
+    cpuBox(app, p.cpu, p.kind == .narrow or (p.kind == .strip and p.cpu.w < 90));
     if (p.mem.h > 0) memBox(app, p.mem);
     if (p.disks.h > 0) diskBox(app, p.disks);
     if (p.net.h > 0) netBox(app, p.net);
@@ -445,6 +542,11 @@ pub fn draw(app: *App) void {
 fn drawLoading(app: *App, msg: []const u8) void {
     const s = &app.scr;
     const p = plan(s.w, s.h, false, false);
+    if (p.kind == .ticker) {
+        _ = s.text(0, 0, app.hostName(), titleSt(), s.w);
+        if (s.h > 1) _ = s.text(0, 1, msg, plain, s.w);
+        return paintTheme(s);
+    }
     const boxes = [_]struct { r: Rect, col: Ink, num: []const u8, t: []const u8 }{
         .{ .r = p.cpu, .col = T().cpu_box, .num = "¹", .t = "cpu" },
         .{ .r = p.mem, .col = T().mem_box, .num = "²", .t = "mem" },
@@ -884,11 +986,9 @@ fn gpuDetail(app: *App, g: Reg, row: GpuRow) bool {
     if (np == 0) return false;
     var x: usize = 4;
     for (parts[0..np], 0..) |t, i| {
-        if (i > 0) {
-            if (x + 3 >= g.r.w) break;
-            x += g.text(x, 0, " · ", gtext());
-        }
-        if (x + ulen(t) > g.r.w) break;
+        const sep: usize = if (i > 0) 3 else 0;
+        if (x + sep + ulen(t) > g.r.w) break;
+        if (i > 0) x += g.text(x, 0, " · ", gtext());
         x += g.text(x, 0, t, if (warn and i == 0) warnSt() else gtext());
     }
     return true;
@@ -1137,7 +1237,14 @@ fn memInks() [4]Ink {
     const comp = Ink.rgb(@intCast((@as(u16, u.r8()) + c.r8()) / 2), @intCast((@as(u16, u.g8()) + c.g8()) / 2), @intCast((@as(u16, u.b8()) + c.b8()) / 2));
     return .{ u, t.available.e, comp, t.cached.m };
 }
-const mem_names = [4][]const u8{ "app", "wired", "comp", "cache" };
+/// Segment names as each OS reports them: macOS's Activity Monitor terms,
+/// and on Linux used (anonymous/app), kernel (unreclaimable slab, stacks,
+/// page tables), zram and buffers/cache.
+const mem_names_mac = [4][]const u8{ "app", "wired", "comp", "cache" };
+const mem_names_linux = [4][]const u8{ "used", "kernel", "zram", "cache" };
+fn memNames(app: *App) *const [4][]const u8 {
+    return if (std.mem.eql(u8, app.info.get("os") orelse "", "linux")) &mem_names_linux else &mem_names_mac;
+}
 
 fn memBox(app: *App, r: Rect) void {
     const s = &app.scr;
@@ -1166,7 +1273,9 @@ fn memBox(app: *App, r: Rect) void {
     var b1: [16]u8 = undefined;
     var b2: [16]u8 = undefined;
     var tb: [40]u8 = undefined;
-    const right = fmt(&tb, "{s}/{s}", .{ mib(&b1, used), mib(&b2, total) });
+    // narrow boxes: used only, so the meter keeps at least 6 cells
+    const full = fmt(&tb, "{s}/{s}", .{ mib(&b1, used), mib(&b2, total) });
+    const right = if (in.r.w >= 4 + 6 + 5 + ulen(full) + 1) full else mib(&b2, used);
     _ = in.text(0, 0, "RAM", bold);
     const bw = in.r.w -| (4 + 5 + ulen(right) + 1);
     if (bw > 0) {
@@ -1188,11 +1297,15 @@ fn memBox(app: *App, r: Rect) void {
     // ■app 18.6G ■wired 1.5G ■comp 3.4G ■cache 37.6G free 1.5G
     var x: usize = 0;
     var ly: usize = 1;
-    for (0..5) |k| {
+    const names = memNames(app);
+    const avail = d.get("mem.avail");
+    const linux = names == &mem_names_linux;
+    for (0..6) |k| {
         if (k == 2 and comp_name == null) continue;
+        if (k == 5 and (!linux or avail == null)) continue;
         var hb: [16]u8 = undefined;
         var lb: [32]u8 = undefined;
-        const t = if (k < 4) fmt(&lb, "{s} {s}", .{ mem_names[k], mib(&hb, v[k]) }) else fmt(&lb, "free {s}", .{mib(&hb, free)});
+        const t = if (k < 4) fmt(&lb, "{s} {s}", .{ names[k], mib(&hb, v[k]) }) else if (k == 4) fmt(&lb, "free {s}", .{mib(&hb, free)}) else fmt(&lb, "avail {s}", .{mib(&hb, avail.?)});
         const tst: Style = if (k < 4) plain else st(T().free.m);
         const need = ulen(t) + @as(usize, if (k < 4) 1 else 0);
         if (x > 0 and x + need > in.r.w) {
@@ -1277,10 +1390,12 @@ fn memSplit(app: *App, in: Reg, total: f64) void {
         .{ .label = "Cached", .series = "mem.cache" },
         .{ .label = "Free", .series = "mem.free" },
     } else &.{
-        .{ .label = "Used", .series = "mem.used" },
-        .{ .label = "Available", .series = "mem.avail" },
+        .{ .label = "Used", .series = "mem.app" },
+        .{ .label = "Kernel", .series = "mem.wired" },
+        .{ .label = "Zram", .series = "zram.mem" },
         .{ .label = "Cached", .series = "mem.cache" },
         .{ .label = "Free", .series = "mem.free" },
+        .{ .label = "Available", .series = "mem.avail" },
     };
     var b: [16]u8 = undefined;
     _ = in.text(0, 0, "Total:", bold);
@@ -1773,7 +1888,9 @@ test "btop layout writes stay inside their boxes at every size" {
     const gpa = testing.allocator;
     var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
     defer cfg.deinit();
-    const sizes = [_][2]usize{ .{ 200, 55 }, .{ 160, 50 }, .{ 120, 40 }, .{ 80, 30 }, .{ 40, 60 }, .{ 60, 40 }, .{ 100, 24 }, .{ 150, 24 } };
+    const sizes = [_][2]usize{ .{ 200, 55 }, .{ 160, 50 }, .{ 120, 40 }, .{ 80, 30 }, .{ 40, 60 }, .{ 60, 40 }, .{ 100, 24 }, .{ 150, 24 },
+        // strip (bottom pane), sidebar, ticker and in-between sizes
+        .{ 200, 10 }, .{ 160, 12 }, .{ 120, 16 }, .{ 100, 8 }, .{ 60, 20 }, .{ 48, 6 }, .{ 24, 50 }, .{ 34, 40 }, .{ 16, 30 }, .{ 30, 12 }, .{ 120, 4 }, .{ 80, 3 }, .{ 20, 2 } };
     for ([_]bool{ false, true }) |mac| {
         const app = try fakeApp(gpa, &cfg, mac);
         defer freeApp(app);
@@ -1784,9 +1901,10 @@ test "btop layout writes stay inside their boxes at every size" {
             draw(app);
             if (app.scr.clipped != 0) std.debug.print("clipped writes at {d}x{d} mac={}: {d}\n", .{ sz[0], sz[1], mac, app.scr.clipped });
             try testing.expectEqual(@as(usize, 0), app.scr.clipped);
-            // the CPU box has its rounded corner and the footer is drawn
-            try testing.expectEqual(@as(u21, 0x256D), app.scr.back[0].ch);
-            try testing.expect(app.scr.back[(sz[1] - 1) * sz[0]].ch != ' ');
+            // the CPU box has its rounded corner and the last row is used
+            // (footer, or a box bottom in short panes); the ticker is unboxed
+            if (sz[1] >= 6) try testing.expectEqual(@as(u21, 0x256D), app.scr.back[0].ch);
+            if (sz[1] >= 6) try testing.expect(app.scr.back[(sz[1] - 1) * sz[0]].ch != ' ');
         }
     }
 }
