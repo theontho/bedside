@@ -416,6 +416,9 @@ and `~/.local/state/vitals`.
 
 Each port's README and docs/COMPARISON.md describe its build, install and
 how it compares (size, CPU/RAM, safety, bugs found in the others).
+docs/SHOOTOUT.md is the measured comparison of all eleven: idle and TUI
+cost, latency, build time, size, parity, safety and development effort,
+with a summary of which to keep.
 
 To watch them side by side, `tools/wall.sh` opens every port's TUI in one
 Rex tab, a 4×3 grid of equal panes, with
