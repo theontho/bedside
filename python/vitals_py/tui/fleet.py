@@ -8,6 +8,7 @@ import errno
 import select
 import socket
 import struct
+import threading
 from typing import Any
 
 from .. import proto, util
@@ -15,16 +16,45 @@ from ..codec import MISSING, Corrupt, Reader
 from ..util import round_half_away, zfmt
 from . import btheme, graph
 from . import term as T
-from .btop import Rect, Reg, _fit, frame, tag_width
+from .btop import Rect, Reg, _fit, tag_width
 from .graph import fclamp, fdiv
 from .term import Screen, ucut, ulen
 
-MAX_HOSTS = 16
+# Hosts the fleet view connects to and shows (more are counted in the
+# footer); the view scrolls when they do not fit.
+MAX_HOSTS = 256
 MAX_GPU_ROWS = 2
+MAX_ADDRS = 8
 IDLE, CONNECTING, LIVE, DOWN = range(4)
 PREFILL_SAMPLES = 300
 PREFILL_NAMES = ("cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu",
                  "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg")
+
+
+class Resolve:
+    """A name lookup on its own thread, so slow DNS never freezes the UI. The
+    fleet drops a lookup it no longer wants; the thread's answer is then
+    simply never read."""
+
+    def __init__(self, host: str, port: str) -> None:
+        self.done = threading.Event()
+        self.addrs: list[tuple[int, Any]] = []
+        self.host = host
+        self.port = port
+        try:
+            th = threading.Thread(target=self._run, name="vitals-resolve", daemon=True)
+            th.start()
+        except RuntimeError:
+            # no thread: resolve here (blocking, as before)
+            self._run()
+
+    def _run(self) -> None:
+        try:
+            res = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        except (OSError, UnicodeError, ValueError):
+            res = []
+        self.addrs = [(fam, sa) for fam, _ty, _pr, _cn, sa in res[:MAX_ADDRS]]
+        self.done.set()
 
 
 class Host:
@@ -34,12 +64,21 @@ class Host:
         self.addr = addr
         self.idx = idx
         self.conn: proto.Conn | None = None
+        # name lookup in progress (TCP hosts)
+        self.res: Resolve | None = None
+        # its addresses, tried in order until one connects
+        self.addrs: list[tuple[int, Any]] = []
+        self.addr_i = 0
+        # non-blocking connect in progress
         self.pend: socket.socket | None = None
         self.pend_until_ns = 0
         self.state = IDLE
         self.dir = Dir()
         self.info = Info()
         self.have = False
+        # a live frame arrived on the current connection (until then a
+        # reconnected host is not "live", whatever it showed before)
+        self.live_seen = False
         self.last_t = 0
         self.last_frame_ns = 0
         self.reconnect_at_ns = 0
@@ -52,6 +91,10 @@ class Host:
         self.h_gpu = [Hist() for _ in range(MAX_GPU_ROWS)]
         self.h_ram = Hist()
         self.h_watts = Hist()
+        # busiest process (daemons with `procs=` in their info), every 5 s
+        self.top_name = ""
+        self.top_cpu: float | None = None
+        self.top_req_ns = 0
 
     def label(self) -> str:
         from .app import masked
@@ -64,6 +107,12 @@ class Fleet:
         self.hosts = [Host(h.name, h.addr, i) for i, h in enumerate(hosts[:MAX_HOSTS])]
         self.fd_host: list[int] = []
         self.open_ = False
+        # hosts in the table beyond MAX_HOSTS (named in the footer)
+        self.extra = max(len(hosts) - MAX_HOSTS, 0)
+        # first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
+        self.scroll = 0
+        # the grid of the last frame (scroll limits, drag step)
+        self.grid = Grid()
 
     def open(self) -> None:
         self.open_ = True
@@ -82,6 +131,7 @@ class Fleet:
             if h.pend is not None:
                 h.pend.close()
             h.pend = None
+            h.res = None
             h.reconnect_at_ns = 0
             h.state = IDLE
 
@@ -110,32 +160,57 @@ class Fleet:
                 or "\0" in host or "\0" in port:
             self.failed(h)
             return
-        try:
-            res = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except (OSError, UnicodeError, ValueError):
-            self.failed(h)
+        # resolved again on every attempt (addresses change); the answer is
+        # picked up by tick()
+        h.res = Resolve(host, port)
+        h.pend_until_ns = util.mono_ns() + 10_000_000_000
+        self.take_resolve(h)
+
+    def take_resolve(self, h: Host) -> None:
+        """A finished lookup: connect to its first address."""
+        r = h.res
+        if r is None or not r.done.is_set():
             return
-        if not res:
-            self.failed(h)
+        h.res = None
+        h.addrs = r.addrs
+        h.addr_i = 0
+        self.connect_next(h)
+
+    def connect_next(self, h: Host) -> None:
+        """Non-blocking connect to the next address of the lookup; every
+        address failed: down (retried with backoff)."""
+        while h.addr_i < len(h.addrs):
+            fam, sa = h.addrs[h.addr_i]
+            try:
+                sock = socket.socket(fam, socket.SOCK_STREAM, 0)
+            except OSError:
+                h.addr_i += 1
+                continue
+            sock.setblocking(False)
+            try:
+                err = sock.connect_ex(sa)
+            except OSError:
+                err = errno.ECONNREFUSED
+            if err == 0:
+                sock.setblocking(True)
+                self.established(h, sock)
+                return
+            if err != errno.EINPROGRESS:
+                sock.close()
+                h.addr_i += 1
+                continue
+            h.pend = sock
+            h.pend_until_ns = util.mono_ns() + 3_000_000_000
             return
-        fam, _ty, _pr, _cn, sa = res[0]
-        try:
-            sock = socket.socket(fam, socket.SOCK_STREAM, 0)
-        except OSError:
-            self.failed(h)
-            return
-        sock.setblocking(False)
-        err = sock.connect_ex(sa)
-        if err == 0:
-            sock.setblocking(True)
-            self.established(h, sock)
-            return
-        if err != errno.EINPROGRESS:
-            sock.close()
-            self.failed(h)
-            return
-        h.pend = sock
-        h.pend_until_ns = util.mono_ns() + 3_000_000_000
+        self.failed(h)
+
+    def pend_failed(self, h: Host) -> None:
+        """The pending connect failed or timed out: the next address, if any."""
+        if h.pend is not None:
+            h.pend.close()
+        h.pend = None
+        h.addr_i += 1
+        self.connect_next(h)
 
     def established(self, h: Host, sock: socket.socket) -> None:
         h.conn = proto.Conn(sock)
@@ -148,6 +223,7 @@ class Fleet:
             self.lost(h)
             return
         h.state = LIVE
+        h.live_seen = False
         h.prefilled = False
         h.filled = False
         h.backoff_ms = 0
@@ -164,6 +240,7 @@ class Fleet:
         if h.pend is not None:
             h.pend.close()
         h.pend = None
+        h.res = None
         self.schedule(h)
 
     def lost(self, h: Host) -> None:
@@ -197,7 +274,7 @@ class Fleet:
             if h.pend is not None and fd == h.pend.fileno():
                 err = h.pend.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
                 if err != 0 or rev & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
-                    self.failed(h)
+                    self.pend_failed(h)
                     continue
                 sock = h.pend
                 h.pend = None
@@ -224,15 +301,28 @@ class Fleet:
         for h in self.hosts:
             if h.dup:
                 continue
+            if h.res is not None:
+                self.take_resolve(h)
+                if h.res is None:
+                    changed = True
+                elif now >= h.pend_until_ns:
+                    self.failed(h)  # a lookup that does not finish
+                    changed = True
             if h.pend is not None and now >= h.pend_until_ns:
-                self.failed(h)
+                self.pend_failed(h)
                 changed = True
+            if h.conn is not None and h.have and h.info.get("procs") and now - h.top_req_ns >= 5_000_000_000:
+                h.top_req_ns = now
+                try:
+                    h.conn.send(b"\x04\x00\x00\x00p\x00\x01\x00")  # cpu, n = 1
+                except OSError:
+                    pass
             if h.conn is not None:
                 quiet = max(3 * h.interval_s * 1_000_000_000, 10_000_000_000)
                 if now - h.last_frame_ns > quiet:
                     self.lost(h)
                     changed = True
-            if h.conn is None and h.pend is None and h.reconnect_at_ns != 0 and now >= h.reconnect_at_ns:
+            if h.conn is None and h.pend is None and h.res is None and h.reconnect_at_ns != 0 and now >= h.reconnect_at_ns:
                 h.reconnect_at_ns = 0
                 self.start_connect(h)
                 changed = True
@@ -248,32 +338,40 @@ class Fleet:
                 t = min(t, max(h.reconnect_at_ns - now, 0))
             if h.pend is not None:
                 t = min(t, max(h.pend_until_ns - now, 0))
+            # a lookup is checked for its answer every 50 ms
+            if h.res is not None:
+                t = min(t, 50_000_000)
         return t // 1_000_000 + 1
 
     def gather(self, ms: int) -> None:
         until = util.mono_ns() + ms * 1_000_000
         while util.mono_ns() < until:
             done = True
+            resolving = False
             for h in self.hosts:
-                if not h.dup and not (h.have and h.filled) and h.state != DOWN:
+                if not h.dup and not (h.live_seen and h.filled) and h.state != DOWN:
                     done = False
+                if h.res is not None:
+                    self.take_resolve(h)
+                    resolving = resolving or h.res is not None
             if done:
                 break
             fl = self.fds()
-            if not fl:
+            if not fl and not resolving:
                 break
             p = select.poll()
             for fd, ev in fl:
                 p.register(fd, ev)
             try:
-                evs = dict(p.poll(100))
+                evs = dict(p.poll(20 if resolving else 100))
             except InterruptedError:
                 evs = {}
             self.handle([(fd, evs.get(fd, 0)) for fd, _ in fl])
+            # only pending-connect timeouts here: no reconnects in a dump
             now = util.mono_ns()
             for h in self.hosts:
                 if h.pend is not None and now >= h.pend_until_ns:
-                    self.failed(h)
+                    self.pend_failed(h)
 
     # ------------------------------------------------------------ frames
 
@@ -303,12 +401,14 @@ class Fleet:
                     pass
             elif ty == proto.R_RESULT:
                 self.on_result(h, p)
+            elif ty == proto.R_PROCS:
+                on_top(h, p)
             elif ty == proto.R_INFO:
                 h.info.set(p)
                 iv = h.info.num("interval")
                 if iv is not None:
                     h.interval_s = max(1, util.clamp_usize(iv, 3600))
-                self.mark_dup(h)
+                self.mark_dups()
                 if h.conn is None:
                     return
 
@@ -355,25 +455,33 @@ class Fleet:
             push_hist(h)
         h.filled = True
 
-    def mark_dup(self, h: Host) -> None:
-        name = h.info.get("host")
-        if name is None:
-            return
-        for o in self.hosts:
-            if o is h:
-                break
-            if o.dup:
+    def mark_dups(self) -> None:
+        """Hide every host that reports the same name as an earlier, visible
+        one. Run over all hosts after each info frame, so the earlier entry
+        wins whichever host answers first."""
+        for i, h in enumerate(self.hosts):
+            if h.dup:
                 continue
-            on = o.info.get("host")
-            if on is None:
+            name = h.info.get("host")
+            if name is None:
                 continue
-            if on == name:
-                h.dup = True
-                if h.conn is not None:
-                    h.conn.close()
-                h.conn = None
-                h.state = IDLE
-                return
+            for o in self.hosts[:i]:
+                if o.dup:
+                    continue
+                if o.info.get("host") == name:
+                    # hidden for good: drop its connection, and a reconnect
+                    # in progress (its info is kept from the last connection)
+                    h.dup = True
+                    if h.conn is not None:
+                        h.conn.close()
+                    h.conn = None
+                    if h.pend is not None:
+                        h.pend.close()
+                    h.pend = None
+                    h.res = None  # an abandoned lookup is dropped with its thread
+                    h.reconnect_at_ns = 0
+                    h.state = IDLE
+                    break
 
 
 def on_directory(h: Host, p: bytes) -> None:
@@ -391,6 +499,20 @@ def on_directory(h: Host, p: bytes) -> None:
         h.dir.set(i, name, scale)
 
 
+def on_top(h: Host, payload: bytes) -> None:
+    from .. import procs
+    _hdr, rows = procs.parse(payload.decode("utf-8", "surrogateescape"), 1)
+    if not rows:
+        h.top_name = ""
+        return
+    # a name over 32 bytes (only from a hostile daemon: names are cut to 32
+    # bytes when written) keeps its whole codepoints within 32 bytes
+    name = rows[0].name
+    b = name.encode("utf-8", "surrogateescape")
+    h.top_name = name if len(b) <= 32 else util.utf8_prefix(b, 32).decode("utf-8", "surrogateescape")
+    h.top_cpu = rows[0].cpu
+
+
 def on_live(h: Host, p: bytes) -> None:
     r = Reader(p)
     t = r.i64()
@@ -403,6 +525,7 @@ def on_live(h: Host, p: bytes) -> None:
             vals[i] = MISSING if v == proto.NONE else v
     h.last_t = t
     h.have = True
+    h.live_seen = True
     push_hist(h)
 
 
@@ -501,54 +624,130 @@ def box_ink(i: int) -> int:
 SUPERSCRIPT = ("¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹")
 
 
-def draw(f: Fleet, s: Screen, status: str) -> None:
+# Smallest card that shows CPU, RAM and the info line (border included):
+# below it the view scrolls instead of squeezing the cards.
+CARD_MIN = 5
+
+
+class Grid:
+    """Cards in a grid: `cols` per row, `rows` rows in all, `vis` of them on
+    screen from row `first`; `avail` rows for the cards (the rest is the
+    footer). Scrolls when every row does not fit at CARD_MIN."""
+    __slots__ = ("cols", "rows", "vis", "first", "avail", "footer")
+
+    def __init__(self) -> None:
+        self.cols = 1
+        self.rows = 0
+        self.vis = 0
+        self.first = 0
+        self.avail = 0
+        self.footer = False
+
+    def scrolls(self) -> bool:
+        return self.vis < self.rows
+
+    def max_first(self) -> int:
+        return self.rows - self.vis
+
+    def row_h(self, ri: int) -> int:
+        """Height of visible row `ri` (rows share the space, the first ones
+        get the remainder)."""
+        if self.vis == 0:
+            return 0
+        return self.avail // self.vis + (1 if ri < self.avail % self.vis else 0)
+
+    def above(self) -> int:
+        return self.first * self.cols
+
+    def below(self, n: int) -> int:
+        return max(n - (self.first + self.vis) * self.cols, 0)
+
+
+def grid_for(w: int, h: int, n: int, scroll: int) -> Grid:
+    # columns: in a short pane (under 24 rows) the hosts sit side by side, as
+    # many as get 32 columns each, like the host view's strip; otherwise two
+    # on wide screens, or when one column would leave boxes shorter than
+    # their content
+    g = Grid()
+    g.footer = h >= 12
+    g.avail = h - 1 if g.footer else h
+    if n == 0:
+        g.cols = 1
+    elif h < 24:
+        g.cols = min(max(w // 32, 1), n)
+    elif n >= 2 and (w >= 160 or (w >= 100 and g.avail // n < 6)):
+        g.cols = 2
+    else:
+        g.cols = 1
+    g.rows = (n + g.cols - 1) // g.cols
+    g.vis = g.rows
+    if g.rows > 0 and g.avail // g.rows < CARD_MIN:
+        # a short pane that scrolls gets a footer row for the "more" counts
+        if not g.footer and h >= 4:
+            g.footer = True
+            g.avail = h - 1
+        g.vis = min(max(g.avail // CARD_MIN, 1), g.rows)
+    g.first = min(scroll, g.rows - g.vis)
+    return g
+
+
+def draw(f: Fleet, s: Screen, status: str, hits: Any = None) -> None:
+    """The whole fleet view: boxes in a grid, then the footer (or `status`).
+    Clickable things (cards, the footer's keys and "more" counts) go to `hits`."""
+    from .app import Hint, hint_line
     vis = [h for h in f.hosts if not h.dup]
     nv = len(vis)
-    footer = s.h >= 12
-    avail_h = max(s.h - 1, 0) if footer else s.h
-    shown = nv
-    if nv == 0:
-        cols = 1
-    elif s.h < 24:
-        cols = min(max(s.w // 32, 1), nv)
-    elif nv >= 2 and (s.w >= 160 or (s.w >= 100 and avail_h // nv < 6)):
-        cols = 2
-    else:
-        cols = 1
-    rows = (shown + cols - 1) // max(cols, 1)
-    while rows > 0 and avail_h // rows < 3:
-        shown -= min(shown, cols)
-        rows = (shown + cols - 1) // cols
+    g = grid_for(s.w, s.h, nv, f.scroll)
+    f.grid = g
+    f.scroll = g.first
     y = 0
-    for ri in range(rows):
-        bh = avail_h // rows + (1 if ri < avail_h % rows else 0)
-        first = ri * cols
-        in_row = min(cols, shown - first)
+    for vi in range(g.vis):
+        ri = g.first + vi
+        bh = g.row_h(vi)
+        first = ri * g.cols
+        in_row = min(g.cols, nv - first)
         x = 0
         for ci in range(in_row):
             bw = s.w // in_row + (1 if ci < s.w % in_row else 0)
-            host_box(s, Rect(x, y, bw, bh), vis[first + ci], first + ci)
+            h = vis[first + ci]
+            host_box(s, Rect(x, y, bw, bh), h, first + ci)
+            if hits is not None:
+                hits.add(x, y, bw, bh, ("host", h.idx))
             x += bw
         y += bh
-    if footer:
+    if g.footer:
         fy = s.h - 1
+        up = g.above()
+        down = g.below(nv)
+        # only while there is something to scroll to; kept in view (the
+        # other hints, or a status message, give way to them)
+        more = [Hint(f"▲ {up} more" if up > 0 else "", ("nav", 2)),
+                Hint(f"▼ {down} more" if down > 0 else "", ("nav", 3))]
         if status:
-            s.text(0, fy, status, btheme.cur.available.e, s.w)
+            hint_line(s, fy, s.w, [Hint(status, st=btheme.cur.available.e)] + more, 1, hits)
         else:
-            more = f" · +{nv - shown} not shown" if shown < nv else ""
-            t = _fit(f"q quits · f host view · 1-{max(min(len(f.hosts), 9), 1)} open a host · {nv} hosts{more}", 160)
-            s.text(0, fy, t, T.DIM, s.w)
+            segs = [
+                Hint("q quits"),
+                Hint("f host view", ("key", ord("f"))),
+                Hint(f"1-{max(min(len(f.hosts), 9), 1)} open a host"),
+                Hint(f"{nv} hosts"),
+                # past the fleet's MAX_HOSTS: counted, never shown
+                Hint(f"+{f.extra} not shown" if f.extra > 0 else ""),
+            ] + more
+            hint_line(s, fy, s.w, segs, len(segs) - 2, hits)
     paint_theme(s)
 
 
 def state_label(h: Host) -> tuple[str, bool]:
     now = util.mono_ns()
     if h.state == LIVE:
-        if h.have:
+        if h.have and h.live_seen:
             age = max(now - h.last_frame_ns, 0) // 1_000_000_000
             if age > 2 * h.interval_s:
                 return f"{age}s ago", True
             return "live", False
+        if h.have:
+            return "reconnected · waiting…", True
         return "loading…", False
     if h.state == CONNECTING:
         return "connecting…", False
@@ -556,6 +755,25 @@ def state_label(h: Host) -> tuple[str, bool]:
         return ("paused" if h.have else ""), False
     secs = max(1, (max(h.reconnect_at_ns - now, 0) + 1_000_000_000 - 1) // 1_000_000_000)
     return (f"lost · retrying in {secs}s" if h.have else f"unreachable, retrying in {secs}s"), True
+
+
+def frame(s: Screen, r: Rect, col: int) -> None:
+    """A card's frame: always all four sides (btop.frame drops them on a
+    narrow host view, and that setting outlives the view)."""
+    g = Reg(s, r)
+    if r.w < 2 or r.h < 2:
+        return
+    rd = btheme.opts.rounded
+    g.put(0, 0, 0x256D if rd else 0x250C, col)
+    g.put(r.w - 1, 0, 0x256E if rd else 0x2510, col)
+    g.put(0, r.h - 1, 0x2570 if rd else 0x2514, col)
+    g.put(r.w - 1, r.h - 1, 0x256F if rd else 0x2518, col)
+    for x in range(1, r.w - 1):
+        g.put(x, 0, 0x2500, col)
+        g.put(x, r.h - 1, 0x2500, col)
+    for y in range(1, r.h - 1):
+        g.put(0, y, 0x2502, col)
+        g.put(r.w - 1, y, 0x2502, col)
 
 
 def host_box(s: Screen, r: Rect, h: Host, i: int) -> None:
@@ -786,6 +1004,13 @@ def info_row(g: Reg, h: Host) -> None:
     ld = d.get("load1")
     if ld is not None:
         parts.append(_fit(f"load {zfmt(ld, 1)}", 48))
+    # the busiest process (its name hidden at privacy 2)
+    if h.top_name and h.top_cpu is not None:
+        from . import app as A
+        if A.privacy >= 2:
+            parts.append(_fit(f"top {zfmt(h.top_cpu, 0)}%", 48))
+        else:
+            parts.append(_fit(f"top {h.top_name} {zfmt(h.top_cpu, 0)}%", 48))
     x = 0
     for i, pt in enumerate(parts):
         sep = 3 if i > 0 else 0

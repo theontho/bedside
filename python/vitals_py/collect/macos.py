@@ -10,10 +10,14 @@ from __future__ import annotations
 import ctypes as C
 import struct
 import time
+from typing import Any
 from ctypes import POINTER, byref, c_double, c_int, c_size_t, c_uint, c_uint64
 
 from .. import util
+from ..codec import MISSING
+from ..sensors import Battery, smc_group, write_row
 from ..series import Registry, Sample
+from ..util import zfmt
 from . import darwin as d
 from .common import agent_kind, sig
 from .fs import Fs
@@ -26,6 +30,20 @@ IOR_EVERY_NS = 3_900_000_000
 
 PROF_NAMES = ["scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs"]
 CPU, GPU, SSD, BATT = 0, 1, 2, 3
+MAX_FANS = 4
+
+
+def smc_plausible(kind: str, v: float) -> bool:
+    """A reading worth listing: absent temperature sensors read 0 or a few
+    degrees, rails at 0 are off or unused, and round values of 100 W or
+    more, huge voltages or currents are limits or flags."""
+    if kind == "T":
+        return 10 < v < 150
+    if kind == "P":
+        return v != 0 and abs(v) < 400 and not (abs(v) >= 100 and v == util.round_half_away(v))
+    if kind == "V":
+        return v != 0 and abs(v) <= 60
+    return v != 0 and abs(v) <= 40
 
 
 def classify_temp(name: str) -> int | None:
@@ -149,6 +167,8 @@ class Mac:
         self.prev_ns = 0
         self.nets: list[Net] = []
         self.disks: list[Disk] = []
+        self._sc: Any = None
+        self._sc_tried = False
         self.fs = Fs()
         self.rtbuf = C.create_string_buffer(64 * 1024)
         self.rtlen = c_size_t(0)
@@ -186,6 +206,26 @@ class Mac:
         self.smc_disp: tuple[int, int] | None = None
         self.smc_disp_key = 0
         self._init_smc()
+        for n in ("Voltage", "Amperage", "CycleCount", "DesignCycleCount9C", "AvgTimeToEmpty", "AvgTimeToFull",
+                  "IsCharging", "FullyCharged", "BatteryData", "DesignCapacity", "AppleRawMaxCapacity",
+                  "NominalChargeCapacity", "AdapterDetails", "Watts", "Temperature"):
+            self.k[n] = d.cfstr(n)
+        # fans (SMC F<n>Ac) and battery power, every 10 s
+        self.batt_w_id: int | None = reg.add("batt.w", 10) if self.batt else None
+        self.batt_w_last: float | None = None
+        self.fan_info: list[tuple[int, int]] = []
+        self.fan_ids: list[int] = []
+        self.fan_max: list[float | None] = []
+        self.fan_min: list[float | None] = []
+        self.fan_last: list[float | None] = []
+        self._init_fans()
+        # sensors panel: every SMC temperature, power, voltage and current key
+        self.smc_list: list[list[Any]] = []  # [key, info, group, what, value, rail]
+        self.smc_enumerated = False
+        self.smc_temps_ns = 0
+        self.smc_tcur = 0
+        self.smc_rcur = 0
+        self._pidlist = d.PidList()
         self.agx = d.IOServiceGetMatchingService(0, d.IOServiceMatching(b"AGXAccelerator"))
         tok = c_int(0)
         self.thermal_token: int | None = tok.value if d.notify_register_check(b"com.apple.system.thermalpressurelevel", byref(tok)) == 0 else None
@@ -215,6 +255,10 @@ class Mac:
         for k in self.k.values():
             d.CFRelease(k)
         self.k = {}
+        # mach_host_self() returned a send right
+        if self.host:
+            d.mach_port_deallocate(d.mach_task_self_.value, self.host)
+            self.host = 0
 
     # ------------------------------------------------------------ setup
 
@@ -332,10 +376,183 @@ class Mac:
                 self.smc_disp_key = d.fourcc(k)
                 self.smc_disp = inf
                 break
-        if self.smc_sys is None and self.smc_disp is None:
-            sm.close()
-            return
+        # kept open even without power keys: fans and the sensors panel use it
         self.smc = sm
+
+    def _init_fans(self) -> None:
+        """Fans from the SMC: F<n>Ac (actual rpm), F<n>Mn / F<n>Mx (limits)."""
+        sm = self.smc
+        if sm is None:
+            return
+        n = 0
+        inf = sm.key_info(d.fourcc("FNum"))
+        if inf is not None:
+            v = sm.read_value(d.fourcc("FNum"), inf)
+            n = 0 if v is None else util.clamp_usize(v, MAX_FANS)
+        for i in range(min(n, MAX_FANS)):
+            key = d.fourcc(f"F{i}Ac")
+            inf = sm.key_info(key)
+            if inf is None or not d.numeric_type(inf):
+                continue
+            k = len(self.fan_ids)
+            self.fan_info.append(inf)
+            self.fan_ids.append(self.reg.add(f"fan.{k}", 1))
+            lim: list[float | None] = []
+            for ch in "xn":
+                lk = d.fourcc(f"F{i}M{ch}")
+                li = sm.key_info(lk)
+                lim.append(None if li is None else sm.read_value(lk, li))
+            self.fan_max.append(lim[0])
+            self.fan_min.append(lim[1])
+            self.fan_last.append(None)
+
+    def _read_fans(self) -> None:
+        sm = self.smc
+        if sm is None:
+            return
+        for k in range(len(self.fan_ids)):
+            # Zig reads F<k>Ac with the k-th fan's info (fans are numbered from 0)
+            v = sm.read_value(d.fourcc(f"F{k}Ac"), self.fan_info[k])
+            self.fan_last[k] = v if v is not None and 0 <= v < 30000 else None
+
+    def _battery_watts(self) -> float | None:
+        """Battery power: + charging, - discharging (Voltage mV x Amperage mA)."""
+        if not self.batt:
+            return None
+        v = self._prop("Voltage")
+        if v is None:
+            return None
+        a = self._prop("Amperage")
+        if a is None:
+            return None
+        return float(v) * float(a) / 1e6
+
+    def _battery(self, s: Sample) -> Battery | None:
+        if not self.batt:
+            return None
+        b = Battery()
+        cur = self._prop("CurrentCapacity")
+        mx = self._prop("MaxCapacity")
+        if cur is not None and mx is not None and mx > 0:
+            b.pct = 100 * float(cur) / float(mx)
+
+        def f(v: int | None) -> float | None:
+            return None if v is None else float(v)
+        b.cycles = f(self._prop("CycleCount"))
+        b.design_cycles = f(self._prop("DesignCycleCount9C"))
+        v = self._prop("Voltage")
+        if v is not None:
+            b.volts = float(v) / 1000
+        a = self._prop("Amperage")
+        if a is not None:
+            b.amps = float(a) / 1000
+        if b.volts is not None and b.amps is not None:
+            b.watts = b.volts * b.amps
+        ext = (self._prop("ExternalConnected") or 0) != 0
+        charging = (self._prop("IsCharging") or 0) != 0
+        full = (self._prop("FullyCharged") or 0) != 0
+        b.state = "charging" if charging else "full" if full else "on AC, not charging" if ext else "discharging"
+        mins = self._prop("AvgTimeToFull") if charging else (self._prop("AvgTimeToEmpty") if not ext else None)
+        if mins is not None and 0 < mins < 65535:
+            b.minutes = float(mins)
+        dd = d.IORegistryEntryCreateCFProperty(self.batt, self.k["BatteryData"], None, 0)
+        if dd:
+            try:
+                if d.is_dict(dd):
+                    design = d.dict_i64(dd, self.k["DesignCapacity"])
+                    raw = d.dict_i64(dd, self.k["AppleRawMaxCapacity"])
+                    if raw is None:
+                        raw = d.dict_i64(dd, self.k["NominalChargeCapacity"])
+                    b.design_mah = f(design)
+                    b.full_mah = f(raw)
+                    if design is not None and raw is not None and design > 0:
+                        b.health = 100 * float(raw) / float(design)
+            finally:
+                d.CFRelease(dd)
+        ad = d.IORegistryEntryCreateCFProperty(self.batt, self.k["AdapterDetails"], None, 0)
+        if ad:
+            try:
+                if ext and d.is_dict(ad):
+                    b.adapter_w = f(d.dict_i64(ad, self.k["Watts"]))
+            finally:
+                d.CFRelease(ad)
+        # Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
+        t = self._prop("Temperature")
+        if t is not None:
+            b.temp = float(t) / 100
+        elif s.get(self.i_t[3]) != MISSING:
+            b.temp = float(s.get(self.i_t[3]))
+        return b
+
+    def _enumerate_smc(self) -> None:
+        """Every SMC temperature, power, voltage and current key, once."""
+        self.smc_enumerated = True
+        sm = self.smc
+        if sm is None:
+            return
+        n = sm.key_count()
+        i = 0
+        while i < n and i < 8192:
+            key = sm.key_at(i)
+            i += 1
+            if key is None:
+                continue
+            kb = key.to_bytes(4, "big").decode("latin-1")
+            grp = smc_group(kb)
+            if grp is None:
+                continue
+            inf = sm.key_info(key)
+            if inf is None or not d.numeric_type(inf):
+                continue
+            v = sm.read_value(key, inf)
+            if v is None:
+                continue
+            if not smc_plausible(kb[0], v):
+                continue
+            self.smc_list.append([key, inf, grp[0], grp[1], v, kb[0] != "T", kb])
+        self.smc_temps_ns = util.mono_ns()
+
+    def sensor_list(self, out: bytearray, s: Sample) -> None:
+        """Sensor list for the sensors panel (docs/PROTOCOL.md, `N`). Each
+        refresh (at most every 4 s) re-reads a slice of the SMC keys in turn:
+        40 temperatures and 8 rails."""
+        if not self.smc_enumerated:
+            self._enumerate_smc()
+        now = util.mono_ns()
+        lst = self.smc_list
+        if now - self.smc_temps_ns >= 4_000_000_000:
+            self.smc_temps_ns = now
+            sm = self.smc
+            if sm is not None:
+                n = len(lst)
+                temps = rails = i = 0
+                while i < n and temps < 40:
+                    i += 1
+                    self.smc_tcur = (self.smc_tcur + 1) % n
+                    k = lst[self.smc_tcur]
+                    if k[5]:
+                        continue
+                    k[4] = sm.read_value(k[0], k[1])
+                    temps += 1
+                i = 0
+                while i < n and rails < 8:
+                    i += 1
+                    self.smc_rcur = (self.smc_rcur + 1) % n
+                    k = lst[self.smc_rcur]
+                    if not k[5]:
+                        continue
+                    k[4] = sm.read_value(k[0], k[1])
+                    rails += 1
+        for key, _inf, group, what, val, _rail, kb in lst:
+            label = f"{what} {kb}" if what else kb
+            unit = {"T": "C", "P": "W", "V": "V"}.get(kb[0], "A")
+            v = val if val is not None and smc_plausible(kb[0], val) else None
+            write_row(out, group, label, unit, v, None)
+        for fi in range(len(self.fan_ids)):
+            write_row(out, "fans", f"Fan {fi + 1}", "rpm", self.fan_last[fi], self.fan_max[fi])
+        b = self._battery(s)
+        if b is not None:
+            b.write(out)
 
     def _scan(self) -> None:
         self._scan_nets()
@@ -345,18 +562,22 @@ class Mac:
     def _scan_nets(self) -> None:
         wifi: list[str] = []
         ether: list[str] = []
-        try:
-            sc = d.SC()
-            alls = sc.copyAll()  # type: ignore[misc]
-        except OSError:
-            alls = None
+        # SystemConfiguration, loaded on the first interface scan and kept
+        if not self._sc_tried:
+            self._sc_tried = True
+            try:
+                self._sc = d.SC()
+            except OSError:
+                self._sc = None
+        sc = self._sc
+        alls = sc.copyAll() if sc is not None else None
         if alls:
             for i in range(d.CFArrayGetCount(alls)):
                 ifc = d.CFArrayGetValueAtIndex(alls, i)
                 if not ifc:
                     continue
-                bsd = d.cf_to_str(sc.getBSDName(ifc), 32)  # type: ignore[misc]
-                ty = d.cf_to_str(sc.getType(ifc), 32)  # type: ignore[misc]
+                bsd = d.cf_to_str(sc.getBSDName(ifc), 32)
+                ty = d.cf_to_str(sc.getType(ifc), 32)
                 if not bsd:
                     continue
                 if ty == "IEEE80211" and len(wifi) < 8:
@@ -531,9 +752,17 @@ class Mac:
         if now_ns - self.last_slow >= 10_000_000_000 or self.last_slow == 0:
             self.last_slow = now_ns
             self._read_temps()
+            self._read_fans()
+            self.batt_w_last = self._battery_watts()
+        for k, fid in enumerate(self.fan_ids):
+            fv = self.fan_last[k]
+            if fv is not None:
+                s.set_f(fid, 1, fv)
+        if self.batt_w_id is not None and self.batt_w_last is not None:
+            s.set_f(self.batt_w_id, 10, self.batt_w_last)
         for i, tv in enumerate(self.temp_last):
             if tv is not None:
-                s.set(self.i_t[i], int(util.round_half_away(tv)))
+                s.set_f(self.i_t[i], 1, tv)
         t = tc(); prof[7] += t - pt; pt = t  # noqa: E702
         if self.thermal_token is not None:
             if d.notify_get_state(self.thermal_token, byref(self._tstate)) == 0:
@@ -791,7 +1020,8 @@ class Mac:
                 continue
             v = h.eventGetFloatValue(ev, 15 << 16)
             d.CFRelease(ev)
-            if v <= 0 or v > 150:
+            # NaN fails every comparison: test the positive way
+            if not (0 < v <= 150):
                 continue
             sm[kind] += v
             cnt[kind] += 1
@@ -799,17 +1029,18 @@ class Mac:
         for k in range(4):
             self.temp_last[k] = None if cnt[k] == 0 else (mx[k] if k == 0 else sm[k] / cnt[k])
 
-    _pids = (C.c_int * 8192)()
     _pname = C.create_string_buffer(64)
 
     def _scan_procs(self, s: Sample) -> None:
-        pids = self._pids
-        n = d.proc_listallpids(pids, C.sizeof(pids))
-        if n <= 0:
+        # sized from the kernel's count: a fixed 8192-entry buffer cut the
+        # list (and the counts) on hosts with more processes
+        pids = self._pidlist.list()
+        n = len(pids)
+        if n == 0:
             return
         ag = [0, 0, 0]
         nb = self._pname
-        for pid in pids[:n]:
+        for pid in pids:
             k = d.proc_name(pid, nb, 64)
             if k <= 0:
                 continue
@@ -839,6 +1070,13 @@ class Mac:
                 out += f"addr.{n.name}={a}\n".encode("utf-8", "surrogateescape")
         if self.ior is None:
             out += b"note.power=IOReport unavailable\n"
+        for k in range(len(self.fan_ids)):
+            out += f"fan.{k}=Fan {k + 1}\n".encode()
+            fm = self.fan_max[k]
+            if fm is not None:
+                out += f"fan.{k}.max={zfmt(fm, 0)}\n".encode()
+        if self.smc is not None or self.batt:
+            out += b"sensors=1\n"
 
 
 _PSTR = d.fourcc("PSTR")

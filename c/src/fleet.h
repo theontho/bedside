@@ -103,7 +103,9 @@ void fleet_lost(fhost_t *h);
 void fleet_established(fhost_t *h, int fd);
 void fleet_on_live(fhost_t *h, const uint8_t *p, size_t len);
 const char *fleet_state_label(const fhost_t *h, char *buf, size_t cap, bool *warn);
-void fleet_mark_dup(fleet_t *f, fhost_t *h);
+void fleet_mark_dups(fleet_t *f);
+/* One frame from h's daemon (drain; tests feed frames through it). */
+void fleet_on_frame(fleet_t *f, fhost_t *h, uint8_t ty, const uint8_t *p, size_t n);
 void fleet_push_hist(fhost_t *h);
 
 #endif

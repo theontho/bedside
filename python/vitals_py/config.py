@@ -50,6 +50,12 @@ class Config:
     cgroup_root: str = ""
     jobs: bool = True
     style: str = "btop"
+    # TUI: mouse reporting (clicks, wheel, swipes). Off keeps the terminal's
+    # own text selection without holding Shift.
+    mouse: bool = True
+    # [api] proc_args: who gets process command lines: "local" (the Unix
+    # socket only; TCP clients get names), "all" or "none"
+    proc_args: str = "local"
     mem_graphs: str = "merged"
     btop_theme: str = ""
     cache_ttl: int = 900
@@ -222,6 +228,8 @@ def apply(cfg: Config, text: str) -> None:
                 cfg.jobs = val != "false"
             elif key == "style":
                 cfg.style = val
+            elif key == "mouse":
+                cfg.mouse = val != "false"
             elif key == "mem_graphs":
                 cfg.mem_graphs = val
             elif key == "btop_theme":
@@ -247,6 +255,8 @@ def apply(cfg: Config, text: str) -> None:
                 cfg.socket = _expand(val)
             elif key == "listen":
                 cfg.listen = _parse_array(val_raw)
+            elif key == "proc_args":
+                cfg.proc_args = val
         elif section == "hosts":
             hosts.append(Host(key, val))
         elif section in ("plug", "power.plug"):

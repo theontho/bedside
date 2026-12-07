@@ -83,14 +83,16 @@ class Sample:
 
 # ---------------------------------------------------------------- units
 
-PCT, MIB, KIBPS, WATTS, CELSIUS, COUNT, MHZ, LOAD, RATIO, MBYTES, NONE = range(11)
+PCT, MIB, KIBPS, WATTS, CELSIUS, COUNT, MHZ, LOAD, RATIO, MBYTES, RPM, NONE = range(12)
 
 
 def unit_of(name: str) -> int:
     sw = name.startswith
     ew = name.endswith
-    if sw("p."):
+    if sw("p.") or name == "batt.w":
         return WATTS
+    if sw("fan."):
+        return RPM
     if sw("t.") or ew(".temp"):
         return CELSIUS
     if sw("n.") and (ew(".rxtot") or ew(".txtot")):
@@ -119,7 +121,7 @@ def unit_of(name: str) -> int:
 
 
 def unit_suffix(u: int) -> str:
-    return {PCT: "%", MIB: "MiB", KIBPS: "KiB/s", WATTS: "W", CELSIUS: "C", MHZ: "MHz", MBYTES: "MB"}.get(u, "")
+    return {PCT: "%", MIB: "MiB", KIBPS: "KiB/s", WATTS: "W", CELSIUS: "C", MHZ: "MHz", MBYTES: "MB", RPM: "rpm"}.get(u, "")
 
 
 def default_threshold(name: str) -> float | None:

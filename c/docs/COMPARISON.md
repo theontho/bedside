@@ -2,8 +2,9 @@
 
 vitals-c is a direct port of vitals (Zig) to C17. It was written from 4b59f09,
 brought up to parity with Zig main at 8ac1005 (see "Parity with Zig main"
-below), and then caught up with main at 75c4048 (see "Catch-up to Zig main
-75c4048"). It uses only libc, pthreads and the OS frameworks. This document
+below), then caught up with main at 75c4048 (see "Catch-up to Zig main
+75c4048"), and then copied Zig's fix-up round zig-fixes2 (main bbb632a, see
+"Copy of zig-fixes2"). It uses only libc, pthreads and the OS frameworks. This document
 records what the port showed about the three implementations.
 
 ## Compatibility checks
@@ -108,6 +109,44 @@ Friction this round:
    end and drops that block's text without an error. The import prints
    "N rows" for whatever blocks came before. For a single-block .htz cut in its
    last bytes, it prints "0 rows" and exits 0.
+
+## Copy of zig-fixes2 (main bbb632a)
+
+Zig fixed eight bugs the ports had found (parity/REPORT.md, "Fixes on branch
+zig-fixes2"). vitals-c copies each of them:
+
+| rule | in vitals-c |
+|---|---|
+| 1. fleet top process name | `ucut` to 32 characters, then `utf8_prefix` to 32 bytes. This fixed a real overrun: 32 multi-byte characters were copied into the 33-byte `top_name` |
+| 2. status line | `status_msg` holds 512 bytes; a longer message is cut to 509 bytes on a UTF-8 boundary plus "…" (`fmt_cut`, as `sys.fmtCut`). It used to be dropped at 128 bytes. The fleet footer shows the whole status (it copied at most 255 bytes) |
+| 3. "REQUESTER LEASE", "GROUP N" | `fmt_cut` into 256 and 32 bytes. The privacy-2 sensor label no longer cuts the group name at 23 bytes |
+| 4. fleet duplicates | `fleet_mark_dups` re-checks every host after each info frame; a hidden host drops its connection, pending connect and lookup |
+| 5. process and sensor requests | `app_draw` clears `want_procs`/`want_sensors` before each frame, so the sort keys `c m d n e` do nothing in the classic view |
+| 6. process header below 35 columns | the name title is at x = 0 and the other titles line up with the row values |
+| 7. xz | `src/xz.c` verifies the container as Zig's `xzText` does: block header CRC32, reserved bits and declared sizes; CRC32, CRC64 or SHA-256 of each block (its own CRC64 and SHA-256); the index (count, unpadded and uncompressed sizes, padding, CRC32); and the footer. Any failure or cut is `ReadFailed`. It used to copy std's skipped checks and its quiet end inside a check field |
+| 8. CSV memory | no change needed: the columns already double |
+
+The Zig regression tests are ported (`tests/test_import.c`, the
+"zig-fixes2" section of `tests/test_tui.c`). The new xz test fails with the
+old decoder: 208 bit flips decoded the wrong text, and 56 cuts decoded.
+
+| check | result |
+|---|---|
+| unit tests, ASan + UBSan | 128 on the Mac, 127 on lin-big-omarchy: all pass; `make check` clean on Linux |
+| `parity/run.sh --quick vitals-zig build/vitals-c` (Mac) | identical / ok in every row; `flags` identical (`host-unknown` shows the cut status) |
+| `--dump` with long `--host` socket paths (10 to 600 characters) at 80x24 to 900x20, btop, classic and jobs | 60/60 byte-identical |
+| process box header lines vs vitals-zig (live daemon): widths 22–36, 38, 40, 50, 60 at 60 rows × privacy 0/1/2 and `--keys m`/`d` | 95/95 identical |
+| `--dump` vs vitals-zig, digits and graph cells masked (live daemons): 17 sizes incl. 22–40 columns × 10 modes; fleets with each daemon listed twice (socket and TCP), privacy 0/1/2, 6 sizes | host views 117 of 170, fleets 12 of 18 identical; the rest differ only in history graph cells (below) |
+| `import-host-telemetry` vs vitals-zig: `cpp/tests/compare-import.py` (200 cases on the Mac, 100 on lin-big-omarchy); every prefix and byte flip of the five Zig test archives (1,129 cases) | identical output, exit codes and chunk files |
+| libFuzzer, xz decode + table parse, ASan + UBSan, lin-big-omarchy, 4 workers × 600 s | 10.2 M runs, no reports |
+| xz differential against Zig main's `xzText` (ReleaseSafe), lin-big-omarchy: seeds, the fuzz corpus, and every prefix and 3 bit flips per byte of each seed up to 400 bytes | 34,910 of 34,910 identical (text or error name) |
+
+`--dump` against the long-running Zig daemons is not byte-identical, with or
+without this round: the old and new vitals-c give the same output (except the
+narrow process header), but both differ from vitals-zig in a few history
+graph cells and the values derived from them. vitals-zig against itself
+matches, and the parity harness's fresh daemons match. This is left for a
+later round.
 
 ## Safety: Zig bugs found while porting
 

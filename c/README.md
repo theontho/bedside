@@ -1,7 +1,7 @@
 # vitals-c
 
 A port of [vitals](https://github.com/theontho/vitals) (Zig, at parity with
-main 75c4048) to plain C17. It is a
+main bbb632a) to plain C17. It is a
 small system-stats daemon with a columnar time-series store and a terminal UI.
 It uses the same on-disk format (`docs/FORMAT.md` in the Zig repo), the same
 wire protocol (`docs/PROTOCOL.md`), the same CLI and the same
@@ -64,11 +64,13 @@ The TUI has the btop view's process and sensors boxes (sort keys `c m d n e`,
 scrolling pages, as in vitals. `--no-mouse` (or `mouse = false` in the
 config) leaves the terminal's own selection alone.
 
-`import-host-telemetry` uses its own xz/LZMA2 decoder (`src/xz.c`, about 500
-lines). It accepts and rejects exactly what Zig 0.17's `std.compress.xz` does,
-including its gaps: block checks are not verified, and a stream cut inside a
-check field ends quietly without that block. So both binaries print the same
-lines and write the same chunks for the same archives.
+`import-host-telemetry` uses its own xz/LZMA2 decoder (`src/xz.c`, about 600
+lines). It accepts and rejects exactly what Zig's `xzText` does (its own xz
+container around `std.compress.lzma2`, Zig main bbb632a): block header CRC32,
+reserved bits and sizes, each block's CRC32/CRC64/SHA-256, the index and the
+footer are verified, and any failure or cut prints `PATH: ReadFailed` and
+skips the file. So both binaries print the same lines and write the same
+chunks for the same archives.
 
 ## Installed instances
 

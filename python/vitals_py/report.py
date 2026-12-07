@@ -142,6 +142,8 @@ class Source:
             if len(f.series) != len(names):
                 raise proto.ProtoError("Corrupt")
             return f
+        # the daemon's limits: a huge --since must not allocate gigabytes
+        proto.check_query(start, end, step, names)
         tier = store.pick_tier(self.cfg.tiers, start, step, util.now())
         res = store.Result(names, start, end, step, tier.name)
         store.query_files(self.cfg.data_dir, tier, res)
@@ -375,6 +377,18 @@ def _bytes(n: float) -> str:
     return util.human_bytes(max(n, 0.0))
 
 
+def parse_jobs_reply(text: bytes) -> dict[str, Any]:
+    """The daemon's `J` reply comes from the socket or the network: anything
+    but a JSON object is Corrupt (report.zig jobRows)."""
+    try:
+        v = json.loads(text.decode("utf-8", "surrogateescape"), parse_constant=lambda c: None)
+    except (ValueError, RecursionError):
+        raise proto.ProtoError("Corrupt")
+    if not isinstance(v, dict):
+        raise proto.ProtoError("Corrupt")
+    return v
+
+
 def jobs(cfg: Config, host: str | None, since_arg: str | None, by: str | None, as_json: bool) -> None:
     src = Source(cfg, host)
     try:
@@ -385,11 +399,6 @@ def jobs(cfg: Config, host: str | None, since_arg: str | None, by: str | None, a
             out.write(text + b"\n")
             out.flush()
             return
-        try:
-            v = json.loads(text.decode("utf-8", "surrogateescape"), parse_constant=lambda c: None)
-        except (ValueError, RecursionError):
-            util.eprint("vitals: SyntaxError\n")
-            raise SystemExit(1)
         key_field: str | None = None
         if by is not None:
             if by in ("label", "as", "repo"):
@@ -399,9 +408,10 @@ def jobs(cfg: Config, host: str | None, since_arg: str | None, by: str | None, a
             else:
                 util.eprint("vitals: --by takes label, as (requester) or repo\n")
                 raise BadArgs()
+        v = parse_jobs_reply(text)
         rows: list[dict[str, Any]] = []
         now = float(util.now())
-        if isinstance(v, dict):
+        if True:
             for part in ("live", "done"):
                 arr = v.get(part)
                 if not isinstance(arr, list):
@@ -521,6 +531,8 @@ def export_csv(cfg: Config, host: str | None, since_arg: str | None, until_arg: 
         if span // step > 200_000:
             step = pick_step(src.interval, span, 200_000)
         start = start_raw - start_raw % step
+        # before the columns are allocated (daemon or not)
+        proto.check_query(start, end, step, [])
         names = [n for n in series_arg.split(",") if n] if series_arg is not None else [n for n in src.names if not n.startswith("c.")]
         nb = (end - start + step - 1) // step
         cols: list[list[float]] = []

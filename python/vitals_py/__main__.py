@@ -12,6 +12,8 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
+              [--no-mouse]                             no clicks/wheel; the terminal keeps its
+                                                       own selection (config: mouse = false)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
        vitals status                                     daemon and storage status
        vitals summary --since 7d [--json]                metric statistics, power and cost
@@ -21,9 +23,43 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
        vitals import-host-telemetry DIR                  import host-telemetry archives
 """
 
-WITH_VALUE = ("--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--listen", "--metrics",
-              "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n")
-FLAGS = ("--jobs", "--json", "--wall", "--csv", "--fleet")
+WITH_VALUE = ("--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--listen",
+              "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--scroll", "--until",
+              "--zoom", "-n")
+FLAGS = ("--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse")
+
+
+class UnknownOption(Exception):
+    def __init__(self, index: int) -> None:
+        super().__init__(index)
+        self.index = index
+
+
+def split_args(lst: list[str], limit: int = 8) -> list[str]:
+    """The positional words of `lst` (command, then its arguments), skipping
+    options and their values (main.zig splitArgs). Words past `limit` are
+    dropped; an unknown option raises UnknownOption with its index."""
+    out: list[str] = []
+    i = 0
+    while i < len(lst):
+        x = lst[i]
+        if len(x) < 2 or x[0] != "-":
+            if len(out) < limit:
+                out.append(x)
+            i += 1
+            continue
+        name = x.split("=", 1)[0]
+        known = False
+        if name in WITH_VALUE:
+            known = True
+            if name == x:
+                i += 1
+        if x in FLAGS:
+            known = True
+        if not known:
+            raise UnknownOption(i)
+        i += 1
+    return out
 
 
 class Args:
@@ -59,23 +95,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.flag("-V") or args.flag("--version"):
         util.write_all(1, f"vitals {VERSION}\n".encode())
         return 0
-    i = 0
-    lst = args.list
-    while i < len(lst):
-        x = lst[i]
-        if len(x) >= 2 and x[0] == "-":
-            name = x.split("=", 1)[0]
-            known = False
-            if name in WITH_VALUE:
-                known = True
-                if name == x:
-                    i += 1
-            if x in FLAGS:
-                known = True
-            if not known:
-                util.eprint(f"vitals: unknown option {x}\n\n{USAGE}")
-                return 2
-        i += 1
+    try:
+        pos = split_args(args.list)
+    except UnknownOption as e:
+        util.eprint(f"vitals: unknown option {args.list[e.index]}\n\n{USAGE}")
+        return 2
     from . import config
     try:
         cfg = config.load(args.opt("--config"))
@@ -103,7 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         v = _parse_uint(iv, 32)
         cfg.interval = util.clamp(cfg.interval if v is None else v, 1, 3600)
         cfg.tiers.raw.interval = cfg.interval
-    cmd = argv[1] if len(argv) > 1 and argv[1][:1] != "-" else "tui"
+    cmd = pos[0] if pos else "tui"
     from . import report
     try:
         if cmd == "tui":
@@ -116,6 +140,11 @@ def main(argv: list[str] | None = None) -> int:
             opts = Options()
             opts.dump_ansi = dump_ansi is not None
             opts.dump_spec = dump if dump is not None else dump_ansi
+            if opts.dump_spec is not None:
+                from .tui.app import parse_dump_size
+                if parse_dump_size(opts.dump_spec) is None:
+                    util.eprint(f"vitals: bad --dump size '{opts.dump_spec}' (want WxH)\n")
+                    return 2
             z = args.opt("--zoom")
             if z is not None:
                 zv = _parse_uint(z, 8)
@@ -124,12 +153,21 @@ def main(argv: list[str] | None = None) -> int:
                     util.eprint("vitals: --zoom takes 0 to 4\n")
                     return 2
             opts.dump_jobs = args.flag("--jobs")
+            opts.dump_keys = args.opt("--keys")
             opts.style_override = args.opt("--style")
             pv = args.opt("--privacy")
             if pv is not None:
                 pvv = _parse_uint(pv, 8)
                 opts.privacy = min(2, 1 if pvv is None else pvv)
             opts.fleet_start = args.flag("--fleet")
+            opts.no_mouse = args.flag("--no-mouse")
+            sc = args.opt("--scroll")
+            if sc is not None:
+                scv = _parse_uint(sc, 64)
+                if scv is None:
+                    util.eprint("vitals: --scroll takes a number of rows\n")
+                    return 2
+                opts.dump_scroll = scv
             from .tui.app import main as tui_main
             return tui_main(cfg, args.opt("--host"), opts) or 0
         if cmd == "daemon":
@@ -143,14 +181,14 @@ def main(argv: list[str] | None = None) -> int:
             report.export_csv(cfg, args.opt("--host"), args.opt("--since"), args.opt("--until"), args.opt("--step"),
                               args.opt("--metrics"), args.flag("--wall"))
         elif cmd == "import-host-telemetry":
-            if len(argv) < 3 or argv[2][:1] == "-":
+            if len(pos) < 2:
                 util.eprint("usage: vitals import-host-telemetry DIR [--data DIR]\n")
                 return 2
             from . import importer
-            importer.run(cfg, argv[2])
+            importer.run(cfg, pos[1])
         elif cmd == "chunk-stats":
             from . import status
-            status.chunk_stats(argv[2] if len(argv) > 2 else "")
+            status.chunk_stats(pos[1] if len(pos) > 1 else "")
         elif cmd == "bench-sample":
             from .collect import bench
             n = _parse_uint(args.opt("-n") or "20", 64)

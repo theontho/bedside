@@ -11,6 +11,7 @@ import fcntl
 import os
 import struct
 import termios
+from typing import Any
 
 from .. import util
 
@@ -222,6 +223,17 @@ class Screen:
         self.h = h
         self.full = True
 
+    def resize_grid(self, w: int, h: int) -> None:
+        """A grid that is drawn into but never flushed (the host view's page
+        taller than the window): no front buffer."""
+        if w == self.w and h == self.h:
+            return
+        n = w * h
+        self.ch = [32] * n
+        self.st = [0] * n
+        self.w = w
+        self.h = h
+
     def clear(self) -> None:
         n = self.w * self.h
         self.ch[:] = [32] * n
@@ -307,31 +319,68 @@ class Screen:
         return n
 
 
+# Mouse reporting: button presses and releases (1000), motion while a button
+# is held (1002, touch drags), SGR coordinates (1006: no 223-column limit,
+# releases say which button). Wheel and swipe arrive as buttons 64/65.
+MOUSE_ON = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+MOUSE_OFF = b"\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+SCREEN_ON = b"\x1b[?1049h\x1b[?25l"
+SCREEN_OFF = b"\x1b[0m\x1b[?25h\x1b[?1049l"
+
+
 class Term:
     def __init__(self) -> None:
         self.fd_in = 0
         self.fd_out = 1
+        # the terminal's mode before enter (restored by leave)
         self.saved: list | None = None  # type: ignore[type-arg]
+        # mouse reporting wanted (on unless --no-mouse or `mouse = false`)
+        self.mouse = False
+        # mouse reporting is on now (leave turns it off)
+        self.mouse_active = False
+        # in the alternate screen with the raw mode set
+        self.active = False
 
     def enter(self) -> None:
         if os.isatty(self.fd_in):
             try:
                 tio = termios.tcgetattr(self.fd_in)
                 self.saved = [x[:] if isinstance(x, list) else x for x in tio]
-                tio[3] &= ~(termios.ICANON | termios.ECHO)
-                tio[6][termios.VMIN] = 1
-                tio[6][termios.VTIME] = 0
-                termios.tcsetattr(self.fd_in, termios.TCSAFLUSH, tio)
             except termios.error:
                 self.saved = None
+        self.enter_tty(os.isatty(self.fd_out))
+
+    def enter_tty(self, out_tty: bool) -> None:
+        """Raw mode, alternate screen, hidden cursor and (on a terminal, when
+        wanted) mouse reporting. Also used on SIGCONT: the saved mode stays
+        the one from before the first enter."""
+        if self.saved is not None:
+            tio: list[Any] = [x[:] if isinstance(x, list) else x for x in self.saved]
+            tio[3] &= ~(termios.ICANON | termios.ECHO)
+            tio[6][termios.VMIN] = 1
+            tio[6][termios.VTIME] = 0
+            try:
+                termios.tcsetattr(self.fd_in, termios.TCSAFLUSH, tio)
+            except termios.error:
+                pass
+        self.mouse_active = self.mouse and out_tty
+        self.active = True
         try:
-            util.write_all(self.fd_out, b"\x1b[?1049h\x1b[?25l")
+            util.write_all(self.fd_out, SCREEN_ON + (MOUSE_ON if self.mouse_active else b""))
         except OSError:
             pass
 
     def leave(self) -> None:
+        """Undo enter: mouse reporting off first (so a terminal never stays
+        in mouse mode), then the main screen, the cursor and the saved mode.
+        Also used from the signal paths; a second call writes nothing."""
+        if not self.active:
+            return
+        data = (MOUSE_OFF if self.mouse_active else b"") + SCREEN_OFF
+        self.mouse_active = False
+        self.active = False
         try:
-            util.write_all(self.fd_out, b"\x1b[0m\x1b[?25h\x1b[?1049l")
+            util.write_all(self.fd_out, data)
         except OSError:
             pass
         if self.saved is not None:

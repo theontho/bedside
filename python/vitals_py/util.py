@@ -85,6 +85,20 @@ def utf8_prefix(s: bytes, mx: int) -> bytes:
     return s[:n]
 
 
+def fmt_cut(s: str, cap: int) -> str:
+    """Zig's sys.fmtCut into a `cap`-byte buffer: text that does not fit is
+    cut, not dropped: the longest prefix ending on a UTF-8 boundary that
+    leaves room for "…" (3 bytes), then "…". Under 3 bytes, the cut prefix
+    only."""
+    b = s.encode("utf-8", "surrogateescape")
+    if len(b) <= cap:
+        return s
+    b = b[:cap]
+    if cap < 3:
+        return utf8_prefix(b, max(cap - 1, 0)).decode("utf-8", "surrogateescape")
+    return utf8_prefix(b, cap - 3).decode("utf-8", "surrogateescape") + "\u2026"
+
+
 # ---------------------------------------------------------------- Zig float formatting
 
 _ZCACHE: dict[tuple[float, int], str] = {}

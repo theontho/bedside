@@ -39,6 +39,89 @@ notify_cancel = _fn(libc, "notify_cancel", c_uint32, c_int)
 dlopen = _fn(libc, "dlopen", c_void_p, c_char_p, c_int)
 dlsym = _fn(libc, "dlsym", c_void_p, c_void_p, c_char_p)
 
+proc_pid_rusage = _fn(libc, "proc_pid_rusage", c_int, c_int, c_int, c_void_p)
+proc_pidinfo = _fn(libc, "proc_pidinfo", c_int, c_int, c_int, c_uint64, c_void_p, c_int)
+mach_port_deallocate = _fn(libc, "mach_port_deallocate", c_int, c_uint, c_uint)
+
+
+class TimebaseInfo(Structure):
+    _fields_ = [("numer", c_uint32), ("denom", c_uint32)]
+
+
+mach_timebase_info = _fn(libc, "mach_timebase_info", c_int, POINTER(TimebaseInfo))
+
+
+def make_rusage_buf() -> Any:
+    """struct rusage_info_v6: a 16-byte UUID, then u64 fields (f[k] at
+    16 + 8k): 0 user_time, 1 system_time (mach absolute units), 7
+    phys_footprint, 8 proc_start_abstime, 16/17 diskio bytes read/written,
+    31 billed_energy, 40 energy_nj. Sized past every SDK's v6."""
+    return (C.c_uint8 * (16 + 80 * 8))()
+
+
+class PidList:
+    """Every pid, in a buffer grown to what the kernel reports (plus slack
+    for processes started meanwhile; a full buffer is grown and asked again)."""
+
+    def __init__(self) -> None:
+        self.buf = (c_int * 0)()
+
+    def list(self) -> list[int]:
+        while True:
+            need = proc_listallpids(None, 0)
+            want = max(need, 64) + 64
+            if len(self.buf) < want:
+                self.buf = (c_int * (want + want // 4))()
+            n = proc_listallpids(self.buf, C.sizeof(self.buf))
+            if n <= 0:
+                return []
+            if n < len(self.buf):
+                return self.buf[:n]
+            self.buf = (c_int * (len(self.buf) * 2))()
+
+
+_pname = C.create_string_buffer(64)
+
+
+def proc_name_of(pid: int) -> bytes:
+    k = proc_name(pid, _pname, 64)
+    return _pname.raw[:k] if k > 0 else b""
+
+
+class BsdShortInfo(Structure):
+    _fields_ = [("pid", c_uint32), ("ppid", c_uint32), ("pgid", c_uint32), ("status", c_uint32), ("comm", C.c_char * 16),
+                ("flags", c_uint32), ("uid", c_uint32), ("gid", c_uint32), ("ruid", c_uint32), ("rgid", c_uint32),
+                ("svuid", c_uint32), ("svgid", c_uint32), ("rfu", c_uint32)]
+
+
+assert C.sizeof(BsdShortInfo) == 64
+_bsi = BsdShortInfo()
+
+
+def bsd_short_info(pid: int) -> tuple[int, bytes] | None:
+    """(uid, comm) from PROC_PIDTBSDSHORTINFO (13)."""
+    if proc_pidinfo(pid, 13, 0, byref(_bsi), 64) != 64:
+        return None
+    return _bsi.uid, _bsi.comm
+
+
+_args_buf: Any = None
+
+
+def proc_args2_raw(pid: int) -> bytes | None:
+    """KERN_PROCARGS2: the argument area includes the environment, so it can
+    be far over a page, and a short buffer fails the call."""
+    global _args_buf
+    if _args_buf is None:
+        _args_buf = C.create_string_buffer(256 * 1024)
+    ln = c_size_t(256 * 1024)
+    mib = (c_int * 3)(1, 49, pid)
+    if sysctl(mib, 3, _args_buf, byref(ln), None, 0) != 0:
+        return None
+    # string_at copies only what was written (.raw would copy all 256 KiB)
+    return C.string_at(_args_buf, min(ln.value, 256 * 1024))
+
+
 PROCESSOR_CPU_LOAD_INFO = 2
 HOST_VM_INFO64 = 4
 
@@ -252,7 +335,76 @@ class Smc:
         return v if math.isfinite(v) else None
 
 
+    def key_at(self, index: int) -> int | None:
+        """The key at `index` (0 .. key_count), for enumeration."""
+        C.memset(byref(self._in), 0, 80)
+        self._in.data8 = 8
+        self._in.data32 = index
+        out = self._call()
+        return None if out is None else out.key
+
+    def key_count(self) -> int:
+        """Number of keys ('#KEY', big-endian ui32)."""
+        k = fourcc("#KEY")
+        inf = self.key_info(k)
+        if inf is None:
+            return 0
+        out = self._read(k, inf)
+        if out is None:
+            return 0
+        b = bytes(out.bytes[:4])
+        return b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3]
+
+    def _read(self, key: int, info: tuple[int, int]) -> SmcKeyData | None:
+        C.memset(byref(self._in), 0, 80)
+        self._in.key = key
+        self._in.info_size = info[0]
+        self._in.info_type = info[1]
+        self._in.data8 = 5
+        return self._call()
+
+    def read_value(self, key: int, info: tuple[int, int]) -> float | None:
+        """A numeric key of a known type: 'flt ', 'sp78', 'fpe2', 'ui8 ', 'ui16', 'ui32'."""
+        if not numeric_type(info):
+            return None
+        if info[1] == _FLT:
+            return self.read_float(key, info)
+        out = self._read(key, info)
+        if out is None:
+            return None
+        b = bytes(out.bytes[:4])
+        t = info[1]
+        if t == _SP78:
+            v = b[0] << 8 | b[1]
+            return float(v - 65536 if v >= 32768 else v) / 256
+        if t == _FPE2:
+            return float(b[0] << 8 | b[1]) / 4
+        if t == _UI8:
+            return float(b[0])
+        if t == _UI16:
+            return float(b[0] << 8 | b[1])
+        if t == _UI32:
+            return float(b[0] << 24 | b[1] << 16 | b[2] << 8 | b[3])
+        return None
+
+
 _FLT = fourcc("flt ")
+_SP78 = fourcc("sp78")
+_FPE2 = fourcc("fpe2")
+_UI8 = fourcc("ui8 ")
+_UI16 = fourcc("ui16")
+_UI32 = fourcc("ui32")
+
+
+def numeric_type(info: tuple[int, int]) -> bool:
+    t = info[1]
+    if t == _FLT or t == _UI32:
+        return info[0] == 4
+    if t in (_SP78, _FPE2, _UI16):
+        return info[0] == 2
+    if t == _UI8:
+        return info[0] == 1
+    return False
 
 
 # ---------------------------------------------------------------- dlopen'd private APIs
