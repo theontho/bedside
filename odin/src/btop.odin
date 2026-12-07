@@ -9,6 +9,7 @@
 package vitals
 
 import "core:math"
+import "core:slice"
 import "core:strings"
 
 Rect :: struct {
@@ -27,17 +28,48 @@ Bt_Plan :: struct {
 	kind:                       Bt_Kind,
 	cpu, mem, disks, net:       Rect,
 	gpu, power:                 Rect, // h = 0 when absent
+	// process and sensors boxes (h = 0 when absent or toggled off)
+	procs, sensors:             Rect,
 	footer_y:                   int,
+}
+
+// Which boxes exist. `flip` is the `o` key: it turns the process and sensors
+// boxes off where they are on by default (wide, narrow, strip) and on where
+// they are off (medium, where they take the net and disks areas).
+Box_Opts :: struct {
+	has_gpu:   bool,
+	has_power: bool,
+	procs:     bool,
+	sensors:   bool,
+	flip:      bool,
 }
 
 // Smallest terminal the btop view draws on; smaller ones use classic.
 bt_fits :: proc(w, h: int) -> bool {return w >= 16 && h >= 2}
 
 bt_plan :: proc(w, h: int, has_gpu, has_power: bool) -> Bt_Plan {
+	return bt_plan_with(w, h, {has_gpu = has_gpu, has_power = has_power})
+}
+
+// The kind of layout a size gets (the `o` key's meaning depends on it).
+bt_kind_of :: proc(w, h: int) -> Bt_Kind {
+	if h < 6 do return .Ticker
+	if h < 24 && w >= 48 do return .Strip
+	if w >= 150 do return .Wide
+	if w >= 100 do return .Medium
+	if h < 12 do return .Strip
+	return .Narrow
+}
+
+bt_plan_with :: proc(w, h: int, o: Box_Opts) -> Bt_Plan {
+	has_gpu := o.has_gpu
+	has_power := o.has_power
+	panels := (o.procs || o.sensors) && !has_gpu
 	if h < 6 do return Bt_Plan{kind = .Ticker, footer_y = h}
 	// short panes give the footer row to the boxes
 	avail := h >= 12 ? h - 1 : h
-	if h < 24 && w >= 48 do return strip_plan(w, avail, has_power)
+	if h < 24 && w >= 48 do return strip_plan(w, avail, has_power, panels && !o.flip ? o : {})
+	if w >= 150 && panels && !o.flip do return wide_panels(w, avail, o)
 	bottom := has_gpu || has_power
 	if w >= 100 {
 		wide := w >= 150
@@ -69,16 +101,31 @@ bt_plan :: proc(w, h: int, has_gpu, has_power: bool) -> Bt_Plan {
 		} else if has_power {
 			p.power = {0, by, w, bh}
 		}
+		// medium with `o`: processes in the net area, sensors in the disks one
+		if !wide && panels && o.flip {
+			if o.procs {
+				p.procs = p.net
+				p.net = {}
+				if o.sensors {
+					p.sensors = p.disks
+					p.disks = {}
+				}
+			} else {
+				p.sensors = p.net
+				p.net = {}
+			}
+		}
 		return p
 	}
-	if h < 12 do return strip_plan(w, avail, has_power)
+	if h < 12 do return strip_plan(w, avail, has_power, panels && !o.flip ? o : {})
 	// narrow: stacked; boxes join in priority order while their minimum
 	// heights fit, then the rest is shared by weight
-	order := [6]int{0, 1, 3, 4, 5, 2} // cpu mem net gpu power disks
-	mins := [6]int{8, 4, 4, 5, 5, 5} // cpu mem disks net gpu power
-	weights := [6]int{30, 14, 12, 14, 15, 15}
-	present := [6]bool{true, true, true, true, has_gpu, has_power}
-	on: [6]bool
+	order := [8]int{0, 1, 3, 4, 5, 2, 6, 7} // cpu mem net gpu power disks procs sensors
+	mins := [8]int{8, 4, 4, 5, 5, 5, 6, 5} // cpu mem disks net gpu power procs sensors
+	weights := [8]int{30, 14, 12, 14, 15, 15, 24, 14}
+	on_p := panels && !o.flip
+	present := [8]bool{true, true, true, true, has_gpu, has_power, on_p && o.procs, on_p && o.sensors}
+	on: [8]bool
 	used := 0
 	for i in order {
 		if !present[i] || used + mins[i] > avail do continue
@@ -86,32 +133,64 @@ bt_plan :: proc(w, h: int, has_gpu, has_power: bool) -> Bt_Plan {
 		used += mins[i]
 	}
 	wsum := 0
-	for i in 0 ..< 6 do if on[i] do wsum += weights[i]
-	hs: [6]int
+	for i in 0 ..< 8 do if on[i] do wsum += weights[i]
+	hs: [8]int
 	left := avail - used
-	for i in 0 ..< 6 {
+	for i in 0 ..< 8 {
 		if !on[i] do continue
 		hs[i] = mins[i] + (avail - used) * weights[i] / wsum
 		left -= hs[i] - mins[i]
 	}
 	hs[0] += left // rounding goes to the CPU box
-	rects: [6]Rect
+	rects: [8]Rect
 	y := 0
-	for i in 0 ..< 6 {
+	for i in 0 ..< 8 {
 		rects[i] = {0, y, on[i] ? w : 0, hs[i]}
 		y += hs[i]
 	}
-	return Bt_Plan{kind = .Narrow, cpu = rects[0], mem = rects[1], disks = rects[2], net = rects[3], gpu = rects[4], power = rects[5], footer_y = avail}
+	return Bt_Plan{kind = .Narrow, cpu = rects[0], mem = rects[1], disks = rects[2], net = rects[3], gpu = rects[4], power = rects[5], procs = rects[6], sensors = rects[7], footer_y = avail}
+}
+
+// Wide with the process and sensors boxes: cpu on top; on the left a row of
+// mem | disks | net and a row of power | sensors; processes take the right
+// 36% at full height.
+@(private = "file")
+wide_panels :: proc(w, avail: int, o: Box_Opts) -> Bt_Plan {
+	ch := max(10, avail * 34 / 100)
+	rest := avail - ch
+	pw := o.procs ? w * 36 / 100 : 0
+	lw := w - pw
+	row2 := o.has_power || o.sensors
+	mh := row2 ? rest * 48 / 100 : rest
+	bh := rest - mh
+	p := Bt_Plan{kind = .Wide, cpu = {w = w, h = ch}, footer_y = avail}
+	mw := lw * 32 / 100
+	dw := lw * 32 / 100
+	p.mem = {0, ch, mw, mh}
+	p.disks = {mw, ch, dw, mh}
+	p.net = {mw + dw, ch, lw - mw - dw, mh}
+	by := ch + mh
+	if o.has_power && o.sensors {
+		ww := lw * 38 / 100
+		p.power = {0, by, ww, bh}
+		p.sensors = {ww, by, lw - ww, bh}
+	} else if o.has_power {
+		p.power = {0, by, lw, bh}
+	} else if o.sensors {
+		p.sensors = {0, by, lw, bh}
+	}
+	if o.procs do p.procs = {lw, ch, pw, rest}
+	return p
 }
 
 // One row of boxes, full height: cpu, mem, disks, net, power from the left.
 @(private = "file")
-strip_plan :: proc(w, avail: int, has_power: bool) -> Bt_Plan {
-	mins := [5]int{30, 22, 22, 22, 24} // cpu mem disks net power
-	weights := [5]int{60, 16, 12, 14, 14}
-	order := [5]int{0, 1, 3, 4, 2}
-	present := [5]bool{true, true, true, true, has_power}
-	on: [5]bool
+strip_plan :: proc(w, avail: int, has_power: bool, o: Box_Opts) -> Bt_Plan {
+	mins := [7]int{30, 22, 22, 22, 24, 44, 28} // cpu mem disks net power procs sensors
+	weights := [7]int{60, 16, 12, 14, 14, 40, 18}
+	order := [7]int{0, 1, 3, 4, 2, 5, 6}
+	present := [7]bool{true, true, true, true, has_power, o.procs, o.sensors}
+	on: [7]bool
 	used := 0
 	for i in order {
 		if !present[i] || (i != 0 && used + mins[i] > w) do continue
@@ -119,24 +198,24 @@ strip_plan :: proc(w, avail: int, has_power: bool) -> Bt_Plan {
 		used += min(mins[i], w)
 	}
 	wsum := 0
-	for i in 0 ..< 5 do if on[i] do wsum += weights[i]
+	for i in 0 ..< 7 do if on[i] do wsum += weights[i]
 	spare := max(w - used, 0)
-	ws: [5]int
+	ws: [7]int
 	left := spare
-	for i in 0 ..< 5 {
+	for i in 0 ..< 7 {
 		if !on[i] do continue
 		extra := spare * weights[i] / wsum
 		ws[i] = min(mins[i], w) + extra
 		left -= extra
 	}
 	ws[0] += left
-	rects: [5]Rect
+	rects: [7]Rect
 	x := 0
-	for i in 0 ..< 5 {
+	for i in 0 ..< 7 {
 		rects[i] = {x, 0, ws[i], on[i] ? avail : 0}
 		x += ws[i]
 	}
-	return Bt_Plan{kind = .Strip, cpu = rects[0], mem = rects[1], disks = rects[2], net = rects[3], power = rects[4], footer_y = avail}
+	return Bt_Plan{kind = .Strip, cpu = rects[0], mem = rects[1], disks = rects[2], net = rects[3], power = rects[4], procs = rects[5], sensors = rects[6], footer_y = avail}
 }
 
 // ---------------------------------------------------------------- colours
@@ -404,6 +483,9 @@ pctf :: proc(p: Maybe(f64), none := "") -> string {
 
 bt_draw :: proc(app: ^App) {
 	s := &app.scr
+	// a page taller than the window only where draw_paged says so
+	app.vmax = 0
+	app.vpage = 0
 	if lm, have := app_loading_msg(app); have {
 		draw_loading(app, lm)
 		return
@@ -415,18 +497,87 @@ bt_draw :: proc(app: ^App) {
 		if has_prefix(name, "p.") || (len(name) > 3 && name[1] >= '0' && name[1] <= '9' && has_suffix(name, ".pw")) do has_power = true
 	}
 	// the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
-	p := bt_plan(s.w, s.h, false, has_power)
+	o := app_box_opts(app, has_power)
+	p := bt_plan_with(s.w, s.h, o)
+	app.pv.want_procs = false
+	app.pv.want_sensors = false
 	bare = s.w < BT_BARE_BELOW && p.kind == .Narrow
 	if p.kind == .Ticker {
 		draw_ticker(app)
 		return
 	}
+	if p.kind == .Narrow {
+		if tp, ok := bt_tall_plan(s.w, p.footer_y, o).?; ok {
+			draw_paged(app, tp, p.footer_y, &pw)
+			return
+		}
+	}
+	app.vscroll = 0
+	draw_boxes(app, p, &pw)
+	app_footer(app, p.footer_y, s.w)
+	bt_paint_theme(s)
+}
+
+@(private = "file")
+draw_boxes :: proc(app: ^App, p: Bt_Plan, pw: ^Power) {
 	cpu_box(app, p.cpu, p.kind == .Narrow || (p.kind == .Strip && p.cpu.w < 90))
 	if p.mem.h > 0 do mem_box(app, p.mem)
 	if p.disks.h > 0 do disk_box(app, p.disks)
 	if p.net.h > 0 do net_box(app, p.net)
-	if p.power.h > 0 do power_box(app, p.power, &pw)
-	app_footer(app, p.footer_y, s.w)
+	if p.power.h > 0 do power_box(app, p.power, pw)
+	if p.procs.h > 0 do proc_box(app, p.procs)
+	if p.sensors.h > 0 do sensors_box(app, p.sensors)
+}
+
+// Heights a stacked box needs to be readable (cpu mem disks net gpu power
+// procs sensors). A narrow window that cannot give every present box this
+// much (a phone in portrait, a short split) gets a page this tall that
+// scrolls, instead of dropping or squeezing boxes.
+@(private = "file")
+TALL_H := [8]int{14, 8, 7, 8, 9, 9, 14, 9}
+
+// The narrow plan as a page taller than avail rows, or nil when the boxes
+// fit (the normal narrow plan is used). Depends on the size and the boxes
+// present only, like every plan.
+bt_tall_plan :: proc(w, avail: int, o: Box_Opts) -> Maybe(Bt_Plan) {
+	panels := (o.procs || o.sensors) && !o.has_gpu && !o.flip
+	present := [8]bool{true, true, true, true, o.has_gpu, o.has_power, panels && o.procs, panels && o.sensors}
+	total := 0
+	for on, i in present do if on do total += TALL_H[i]
+	if total <= avail do return nil
+	rects: [8]Rect
+	y := 0
+	for i in 0 ..< 8 {
+		hh := present[i] ? TALL_H[i] : 0
+		rects[i] = {0, y, present[i] ? w : 0, hh}
+		y += hh
+	}
+	return Bt_Plan{kind = .Narrow, cpu = rects[0], mem = rects[1], disks = rects[2], net = rects[3], gpu = rects[4], power = rects[5], procs = rects[6], sensors = rects[7], footer_y = total}
+}
+
+// Draw the tall page off screen, then show its rows from app.vscroll.
+@(private = "file")
+draw_paged :: proc(app: ^App, tp: Bt_Plan, avail: int, pw: ^Power) {
+	w := app.scr.w
+	total := tp.footer_y
+	scr_resize_grid(&app.vscr, w, total)
+	app.vmax = total - avail
+	app.vpage = avail
+	app.vscroll = min(app.vscroll, app.vmax)
+	scr_clear(&app.vscr)
+	app.vscr.clipped = 0
+	app.scr, app.vscr = app.vscr, app.scr
+	app.hits.dy = app.vscroll
+	app.hits.clip_h = avail
+	draw_boxes(app, tp, pw)
+	bt_paint_theme(&app.scr)
+	app.scr, app.vscr = app.vscr, app.scr
+	app.hits.dy = 0
+	app.hits.clip_h = max(int)
+	s := &app.scr
+	s.clipped += app.vscr.clipped
+	copy(s.back[:avail * w], app.vscr.back[app.vscroll * w:][:avail * w])
+	app_footer(app, avail, w)
 	bt_paint_theme(s)
 }
 
@@ -1668,6 +1819,457 @@ net_info :: proc(g: Reg, y, rows: int, arrow: string, col: Ink, now_v, top: f64,
 			reg_text(g, 0, y + 2, arrow, st(col))
 			reg_text(g, 2, y + 2, "Total:", PLAIN)
 			reg_text_r(g, g.r.w, y + 2, mib(t), PLAIN)
+		}
+	}
+}
+
+// ---------------------------------------------------------------- processes
+
+@(private = "file")
+Pcol :: enum {
+	Pid,
+	Name,
+	User,
+	Cpu,
+	Mem,
+	Disk,
+	Net,
+	Energy,
+}
+
+// A byte rate for a column headed "/s": "1.2M", "0".
+@(private = "file")
+prate :: proc(v: Maybe(f64)) -> string {
+	x, ok := v.?
+	if !ok do return "-"
+	if x < 0.5 do return "0"
+	return human(x, "")
+}
+
+@(private = "file")
+is_sort_col :: proc(c: Pcol, k: Proc_Key) -> bool {
+	switch k {
+	case .Cpu:
+		return c == .Cpu
+	case .Mem:
+		return c == .Mem
+	case .Disk:
+		return c == .Disk
+	case .Net:
+		return c == .Net
+	case .Energy:
+		return c == .Energy
+	}
+	return false
+}
+
+// The process box: a header row and one row per process, sorted by the
+// chosen key; the sort keys the host offers are tags in the top border, the
+// scroll position in the bottom one.
+proc_box :: proc(app: ^App, r: Rect) {
+	s := &app.scr
+	pv := &app.pv
+	pv.want_procs = true
+	// the wheel over the box scrolls the list
+	app.procs_on_screen = hits_add(&app.hits, r.x, r.y, r.w, r.h, {kind = .Procs})
+	col := T().proc_box
+	in_ := box(s, r, col, "proc")
+	// sort keys, right-aligned in the top border: "c cpu" with the hotkey
+	// lit; narrower: "c▼ m d"; narrower still: only the active key. The
+	// title ("proc", 8 columns with its corner) is never overwritten.
+	{
+		full_w, short_w := 0, 0
+		for i in 0 ..< len(SORT_KEYS) {
+			if !has_key(&app.info, Proc_Key(i)) do continue
+			act := pv.key == Proc_Key(i) ? 1 : 0
+			full_w += 2 + 2 + len(PROC_KEY_NAMES[i]) + act
+			short_w += 2 + 1 + act
+		}
+		title_w :: 9
+		mode := full_w + title_w <= r.w ? 2 : short_w + title_w <= r.w ? 1 : 0
+		end := max(r.w - 1, 0)
+		for i := len(SORT_KEYS) - 1; i >= 0; i -= 1 {
+			k := Proc_Key(i)
+			if !has_key(&app.info, k) do continue
+			active := pv.key == k
+			if mode == 0 && !active do continue
+			kb := SORT_KEYS[i:i + 1]
+			t2 := mode == 2 ? tprintf(" %s%s", PROC_KEY_NAMES[i], active ? "▼" : "") : active ? "▼" : ""
+			segs := [2]Seg{{string(kb), hi_st()}, {t2, active ? title_st() : inactive()}}
+			if end < title_w + tag_width(segs[:]) do break
+			w := tag_r(s, r, end, 0, col, segs[:], false)
+			if w == 0 do break
+			// a click on the tag sorts as its key does
+			hits_add(&app.hits, r.x + end - w, r.y, w, 1, {kind = .Key, v = int(SORT_KEYS[i])})
+			end -= w
+		}
+	}
+	if in_.r.w < 14 || in_.r.h < 2 do return
+	if !pv.have_procs {
+		m, have := app_loading_msg(app)
+		if !have do m = "loading…"
+		reg_text(in_, max(in_.r.w - ulen(m), 0) / 2, in_.r.h / 2, ucut(m, in_.r.w), PLAIN)
+		return
+	}
+	W := in_.r.w
+	H := in_.r.h
+	pv.visible = H - 1
+	if pv.scroll > pv_max_scroll(pv) do pv.scroll = pv_max_scroll(pv)
+	hdr := &pv.hdr
+	// command lines come only over the Unix socket (proc_args = "local")
+	any_args, net_data := false, false
+	for &row in pv.rows[:pv.nrows] {
+		if len(row.args) > 0 do any_args = true
+		if row.rx != nil || row.tx != nil do net_data = true
+	}
+	// columns (right to left priority: what is dropped first when narrow)
+	Want :: struct {
+		c:  Pcol,
+		w:  int,
+		on: bool,
+	}
+	want := [7]Want {
+		{.Pid, 8, true}, // Linux pids reach 7 digits
+		{.User, 9, tui_privacy == 0 && W >= 66},
+		{.Cpu, 6, true},
+		{.Mem, 7, true},
+		{.Disk, 8, hdr.keys[int(Proc_Key.Disk)]},
+		{.Net, 8, hdr.keys[int(Proc_Key.Net)] && (net_data || pv.key == .Net)},
+		{.Energy, 7, hdr.keys[int(Proc_Key.Energy)]},
+	}
+	on: [7]bool
+	for x, i in want do on[i] = x.on
+	NAME_MIN :: 14
+	drop_order := [6]Pcol{.User, .Net, .Disk, .Energy, .Pid, .Mem}
+	for {
+		used := 0
+		for x, i in want do if on[i] do used += x.w
+		if used + NAME_MIN <= W do break
+		dropped := false
+		drop: for dc in drop_order {
+			for x, i in want {
+				if x.c == dc && on[i] && !is_sort_col(dc, pv.key) {
+					on[i] = false
+					dropped = true
+					break drop
+				}
+			}
+		}
+		if !dropped do break
+	}
+	fixed := 0
+	for x, i in want do if on[i] do fixed += x.w
+	name_w := max(W - fixed, 0)
+	// header row
+	{
+		x := 0
+		hs := title_st()
+		for c_, i in want {
+			if !on[i] do continue
+			if c_.c == .Pid {
+				reg_text_r(in_, x + c_.w - 1, 0, "Pid", hs)
+				x += c_.w
+				reg_text(in_, x, 0, tui_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program", hs)
+				x += name_w
+				continue
+			}
+			label := ""
+			#partial switch c_.c {
+			case .User:
+				label = "User"
+			case .Cpu:
+				label = "Cpu%"
+			case .Mem:
+				label = "Mem"
+			case .Disk:
+				label = "Disk/s"
+			case .Net:
+				label = "Net/s"
+			case .Energy:
+				label = hdr.energy_est ? "W est" : "Watts"
+			}
+			if c_.c == .User {
+				reg_text(in_, x, 0, label, hs)
+			} else {
+				reg_text_r(in_, x + c_.w, 0, label, is_sort_col(c_.c, pv.key) ? hi_st() : hs)
+			}
+			x += c_.w
+		}
+		// no pid column: the name header starts at 0
+		if !on[0] do reg_text(in_, 0, 0, "Program", hs)
+	}
+	// rows
+	y := 1
+	for ri := pv.scroll; y < H && ri < pv.nrows; ri += 1 {
+		row := &pv.rows[ri]
+		x := 0
+		if !on[0] {
+			proc_name(in_, 0, y, name_w, row, ri)
+			x = name_w
+		}
+		for c_, i in want {
+			if !on[i] do continue
+			switch c_.c {
+			case .Pid:
+				reg_text_r(in_, x + c_.w - 1, y, tprintf("%d", row.pid), gtext())
+				x += c_.w
+				proc_name(in_, x, y, name_w, row, ri)
+				x += name_w
+				continue
+			case .User:
+				reg_text(in_, x, y, ucut(row.user, c_.w - 1), inactive())
+			case .Cpu:
+				t := "-"
+				pst: Maybe(f64)
+				if v, ok := row.cpu.?; ok {
+					t = v >= 100 ? fmt_float(v, 0) : fmt_float(v, 1)
+					pst = min(v, 100)
+				}
+				reg_text_r(in_, x + c_.w, y, t, bt_pct_style(pst))
+			case .Mem:
+				t := "-"
+				if v, ok := row.mem.?; ok do t = human(v, "")
+				reg_text_r(in_, x + c_.w, y, t, PLAIN)
+			case .Disk:
+				t := row.rd == nil && row.wr == nil ? "-" : prate((row.rd.? or_else 0) + (row.wr.? or_else 0))
+				reg_text_r(in_, x + c_.w, y, t, PLAIN)
+			case .Net:
+				t := row.rx == nil && row.tx == nil ? "-" : prate((row.rx.? or_else 0) + (row.tx.? or_else 0))
+				reg_text_r(in_, x + c_.w, y, t, PLAIN)
+			case .Energy:
+				t := "-"
+				if v, ok := row.watts.?; ok do t = v >= 10 ? fmt_float(v, 1) : fmt_float(v, 2)
+				reg_text_r(in_, x + c_.w, y, t, PLAIN)
+			case .Name:
+			}
+			x += c_.w
+		}
+		y += 1
+	}
+	if pv.nrows == 0 do reg_text(in_, 0, 1, "no readable processes", inactive())
+	// bottom border: position and what was not readable
+	if !bare && r.h >= 3 {
+		total := max(max(hdr.procs - hdr.unreadable, 0), pv.nrows)
+		first := min(pv.scroll + 1, pv.nrows)
+		last := min(pv.scroll + H - 1, pv.nrows)
+		pos := total > H - 1 ? tprintf("↑↓ %d-%d/%d", first, last, total) : tprintf("%d processes", total)
+		w1 := tag(s, r, 2, r.h - 1, col, {{pos, gtext()}}, true)
+		if hdr.unreadable > 0 {
+			t := tprintf("%d other users' not readable", hdr.unreadable)
+			if 2 + w1 + ulen(t) + 6 <= r.w do tag_r(s, r, max(r.w - 1, 0), r.h - 1, col, {{t, inactive()}}, true)
+		}
+	}
+}
+
+// Program name, then (privacy off, room left) its command line dimmed.
+// Privacy 1 hides command lines and users, 2 also program names.
+@(private = "file")
+proc_name :: proc(in_: Reg, x, y, w: int, row: ^Proc_Row, i: int) {
+	if w < 2 do return
+	name := tui_privacy >= 2 ? tprintf("process %d", i + 1) : len(row.name) > 0 ? row.name : "?"
+	nw := min(ulen(name), w - 1)
+	reg_text(in_, x, y, ucut(name, nw), PLAIN)
+	if tui_privacy > 0 || len(row.args) == 0 do return
+	room := w - (nw + 2)
+	if room < 6 do return
+	tail := args_tail(row.name, row.args)
+	if len(tail) > 0 do reg_text(in_, x + nw + 1, y, ucut(tail, room), inactive())
+}
+
+// ---------------------------------------------------------------- sensors
+
+@(private = "file")
+unit_text :: proc(e: ^Sensor_Entry) -> string {
+	v, ok := e.value.?
+	if !ok do return len(e.text) > 0 ? e.text : "-"
+	switch e.unit {
+	case "C":
+		return tprintf("%s°C", fmt_float(v, 0))
+	case "rpm":
+		return tprintf("%srpm", fmt_float(v, 0))
+	case "V":
+		return tprintf("%sV", fmt_float(v, 2))
+	case "A":
+		return tprintf("%sA", fmt_float(v, 2))
+	case "W":
+		return tprintf("%sW", fmt_float(v, abs(v) < 10 ? 2 : 1))
+	case "%":
+		return tprintf("%s%%", fmt_float(v, 0))
+	case "min":
+		m := u64(max(v, 0))
+		return tprintf("%dh%02dm", m / 60, m % 60)
+	case "mAh":
+		return tprintf("%smAh", fmt_float(v, 0))
+	case "Wh":
+		return tprintf("%sWh", fmt_float(v, 1))
+	}
+	return fmt_float(v, 0)
+}
+
+@(private = "file")
+value_style :: proc(e: ^Sensor_Entry) -> Style {
+	v, ok := e.value.?
+	if !ok do return inactive()
+	if e.unit == "C" do return temp_style(v)
+	if m, okm := e.max.?; okm && m > 0 do return bt_pct_style(100 * v / m)
+	return PLAIN
+}
+
+@(private = "file")
+Group_Span :: struct {
+	name:   string,
+	first:  int,
+	n:      int,
+	shown:  int,
+	max:    Maybe(f64),
+	temps:  bool,
+}
+
+// Entries by group rank (unknown groups by name), then in arrival order.
+@(private = "file")
+group_less :: proc(a, b: u32) -> bool {
+	p := (^Panel_State)(context.user_ptr)
+	ga := sensor_group_rank(p.ents[a].group)
+	gb := sensor_group_rank(p.ents[b].group)
+	if ga != gb do return ga < gb
+	if ga == len(SENSOR_GROUPS) && p.ents[a].group != p.ents[b].group do return p.ents[a].group < p.ents[b].group
+	return a < b
+}
+
+@(private = "file")
+value_greater :: proc(a, b: u32) -> bool {
+	p := (^Panel_State)(context.user_ptr)
+	return (p.ents[a].value.? or_else -1e9) > (p.ents[b].value.? or_else -1e9)
+}
+
+// The sensors box: groups (cpu, gpu, soc, memory, drives, battery, fans,
+// board, power, other, voltage, current) flowing down columns. When not
+// every reading fits, each group shows its hottest (largest) readings and
+// how many more it has.
+sensors_box :: proc(app: ^App, r: Rect) {
+	s := &app.scr
+	pv := &app.pv
+	pv.want_sensors = true
+	col := T().cpu_box
+	in_ := box(s, r, col, "sensors")
+	if in_.r.w < 12 || in_.r.h < 1 do return
+	if !pv.have_sensors {
+		m, have := app_loading_msg(app)
+		if !have do m = "loading…"
+		reg_text(in_, max(in_.r.w - ulen(m), 0) / 2, in_.r.h / 2, ucut(m, in_.r.w), PLAIN)
+		return
+	}
+	if pv.nents == 0 {
+		reg_text(in_, 0, 0, "no sensors readable on this host", inactive())
+		return
+	}
+	n := pv.nents
+	idx := make([]u32, n, context.temp_allocator)
+	for i in 0 ..< n do idx[i] = u32(i)
+	ctx := context
+	context.user_ptr = pv
+	slice.sort_by(idx, group_less)
+	context = ctx
+	spans: [32]Group_Span
+	ns := 0
+	for e, i in idx {
+		g := pv.ents[e].group
+		if ns == 0 || spans[ns - 1].name != g {
+			if ns == len(spans) do break
+			spans[ns] = {name = g, first = i}
+			ns += 1
+		}
+		sp := &spans[ns - 1]
+		sp.n += 1
+		if v, ok := pv.ents[e].value.?; ok && pv.ents[e].unit == "C" {
+			sp.temps = true
+			sp.max = max(sp.max.? or_else v, v)
+		}
+	}
+	CW_MIN :: 24
+	ncols := max(1, min(in_.r.w / CW_MIN, 6))
+	cw := in_.r.w / ncols
+	budget := ncols * in_.r.h
+	// too little room for a header and a reading per group: one summary line
+	// per group (its hottest or largest reading)
+	if budget < 2 * ns {
+		for sp, gi in spans[:ns] {
+			cx := gi / in_.r.h
+			if cx >= ncols do break
+			g := reg_sub(in_, cx * cw, 0, cw - 1, in_.r.h)
+			y := gi % in_.r.h
+			best := -1
+			for e in idx[sp.first:sp.first + sp.n] {
+				v, ok := pv.ents[e].value.?
+				if !ok do continue
+				if sp.temps && pv.ents[e].unit != "C" do continue
+				if best < 0 || v > pv.ents[best].value.? do best = int(e)
+			}
+			reg_text(g, 0, y, sp.name, title_st())
+			cnt := tprintf(" %d", sp.n)
+			if ulen(sp.name) + ulen(cnt) + 10 <= g.r.w do reg_text(g, ulen(sp.name), y, cnt, inactive())
+			if best >= 0 do reg_text_r(g, g.r.w, y, unit_text(&pv.ents[best]), value_style(&pv.ents[best]))
+		}
+		return
+	}
+	// one header line per group, then entries round-robin across groups
+	left := max(budget - ns, 0)
+	progress := true
+	for left > 0 && progress {
+		progress = false
+		for &sp in spans[:ns] {
+			if left == 0 do break
+			if sp.shown < sp.n {
+				sp.shown += 1
+				left -= 1
+				progress = true
+			}
+		}
+	}
+	// a group whose header alone would end a column moves to the next one
+	cx, cy := 0, 0
+	pick := make([]u32, n, context.temp_allocator)
+	for &sp in spans[:ns] {
+		if cx >= ncols do break
+		if cy + 1 >= in_.r.h && sp.shown > 0 && cy > 0 {
+			cx += 1
+			cy = 0
+			if cx >= ncols do break
+		}
+		g := reg_sub(in_, cx * cw, 0, cw - 1, in_.r.h)
+		// header: name, and "+N" / max temperature when entries are hidden
+		reg_text(g, 0, cy, sp.name, title_st())
+		if sp.shown < sp.n {
+			more := tprintf("+%d", sp.n - sp.shown)
+			if mx, ok := sp.max.?; ok && sp.temps do more = tprintf("+%d max %s°C", sp.n - sp.shown, fmt_float(mx, 0))
+			if ulen(sp.name) + 1 + ulen(more) <= g.r.w do reg_text_r(g, g.r.w, cy, more, inactive())
+		}
+		cy += 1
+		// the shown entries: all in order, or the largest values first
+		pk := pick[:sp.n]
+		copy(pk, idx[sp.first:sp.first + sp.n])
+		if sp.shown < sp.n {
+			context.user_ptr = pv
+			slice.sort_by(pk, value_greater)
+			context = ctx
+		}
+		shown := 0
+		for e, k in pk {
+			if shown == sp.shown do break
+			if cy >= in_.r.h {
+				cx += 1
+				cy = 0
+				if cx >= ncols do break
+			}
+			gg := reg_sub(in_, cx * cw, 0, cw - 1, in_.r.h)
+			ent := &pv.ents[e]
+			val := unit_text(ent)
+			label := tui_privacy >= 2 ? tprintf("%s %d", sp.name, k + 1) : ent.label
+			room := max(gg.r.w - (ulen(val) + 1), 0)
+			reg_text(gg, 0, cy, ucut(label, room), PLAIN)
+			reg_text_r(gg, gg.r.w, cy, val, value_style(ent))
+			cy += 1
+			shown += 1
 		}
 	}
 }

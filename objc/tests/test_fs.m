@@ -9,6 +9,7 @@
 
 // Internal VTFs.m helpers (not in VTFs.h).
 @interface VTFsMount : NSObject
+@property(nonatomic) NSData *key, *mount;
 @end
 @interface VTFsPick : NSObject
 @property(nonatomic, copy) NSString *label;
@@ -20,6 +21,10 @@ NSString *VTFsLabelFor(NSData *mount, size_t parts);
 NSData *VTFsUnescape(const char *s, size_t n);
 NSArray<VTFsPick *> *VTFsPickAll(NSArray<VTFsMount *> *mnts);
 VTFsMount *VTFsMountMake(NSString *key, NSString *mount, BOOL zfs, uint64_t size, uint64_t avail, uint64_t used);
+NSString *VTFsSuffixed(NSString *base, size_t k);
+BOOL VTFsZfsMemberOf(NSData *record, NSString *pool);
+typedef BOOL (^VTFsStatfs)(const char *path, uint64_t *bsize, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail);
+NSArray<VTFsMount *> *VTFsParseMounts(NSData *text, VTFsStatfs statfs);
 
 static NSString *label(NSString *m, size_t parts) { return VTFsLabelFor(VTBytes(m), parts); }
 
@@ -73,9 +78,7 @@ TEST(fs_same_last_component_gets_distinct_labels) {
     if (p.count == 3) {
         CHECK([p[0].label isEqualToString:@"data"]);
         CHECK([p[1].label isEqualToString:@"data-2"]);
-        // Zig compares against the already-renamed earlier picks, so the third
-        // becomes "data-2-3" (still unique); kept for identical series names.
-        CHECK([p[2].label isEqualToString:@"data-2-3"]);
+        CHECK([p[2].label isEqualToString:@"data-3"]);
     }
 }
 
@@ -159,4 +162,84 @@ TEST(fs_sample_local) {
     [f sampleInto:s registry:reg now:2];
     CHECK_EQ(reg.count, n);
     if (z >= 0) CHECK([s get:(uint32_t)z] > 1000);
+}
+
+TEST(fs_udev_records_past_4KiB_and_long_pool_names_match) {
+    NSMutableString *rec = [NSMutableString string];
+    for (int i = 0; i < 120; i++) [rec appendFormat:@"S:disk/by-id/wwn-0x5000c500%08d-part1\n", i];
+    [rec appendString:@"E:ID_FS_TYPE=zfs_member\n"];
+    NSString *pool = [@"" stringByPaddingToLength:200 withString:@"p" startingAtIndex:0];
+    [rec appendFormat:@"E:ID_FS_LABEL=%@\n", pool];
+    NSData *r = VTBytes(rec);
+    CHECK(r.length > 4096);
+    CHECK(VTFsZfsMemberOf(r, pool));
+    CHECK(!VTFsZfsMemberOf(r, @"p"));
+    CHECK(!VTFsZfsMemberOf(VTBytes(@"E:ID_FS_LABEL=tank\n"), @"tank"));
+    CHECK(VTFsZfsMemberOf(VTBytes(@"E:ID_FS_TYPE=zfs_member\nE:ID_FS_LABEL=tank"), @"tank"));
+}
+
+TEST(fs_mounts_with_paths_longer_than_1024_skipped) {
+    NSMutableData *t = [NSMutableData data];
+    const char *a = "/dev/nvme0n1p2 / ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/sda1 /mnt/";
+    [t appendBytes:a length:strlen(a)];
+    for (int i = 0; i < 1100; i++) [t appendBytes:"x" length:1];
+    const char *b = " xfs rw 0 0\n/dev/sdb1 /mnt/a\\040b";
+    [t appendBytes:b length:strlen(b)];
+    for (size_t i = 0; i < 1020 - 8; i++) [t appendBytes:"y" length:1];
+    const char *c = " ext4 rw 0 0\ntank/home /home zfs rw 0 0\n";
+    [t appendBytes:c length:strlen(c)];
+    __block int calls = 0;
+    __block size_t maxlen = 0;
+    NSArray<VTFsMount *> *m = VTFsParseMounts(t, ^BOOL(const char *path, uint64_t *bsize, uint64_t *blocks, uint64_t *bfree, uint64_t *bavail) {
+        calls++;
+        if (strlen(path) > maxlen) maxlen = strlen(path);
+        *bsize = 4096;
+        *blocks = 1 << 20;
+        *bfree = 1 << 19;
+        *bavail = 1 << 19;
+        return YES;
+    });
+    CHECK_EQ(m.count, 3);
+    CHECK_EQ(calls, 3);
+    if (m.count == 3) {
+        CHECK([m[0].mount isEqualToData:VTBytes(@"/")]);
+        CHECK_EQ(m[1].mount.length, 1020);
+        CHECK(!memcmp(m[1].mount.bytes, "/mnt/a b", 8));
+        CHECK([m[2].key isEqualToData:VTBytes(@"tank")]);
+    }
+    CHECK(maxlen < 1100);
+}
+
+TEST(fs_label_suffixes_kept_near_80_bytes) {
+    NSString *lng = [@"" stringByPaddingToLength:80 withString:@"L" startingAtIndex:0];
+    NSString *b = VTFsSuffixed(lng, 2);
+    CHECK_EQ(b.length, 80);
+    CHECK([b hasSuffix:@"L-2"]);
+    CHECK_STR(VTFsSuffixed(@"data", 12), @"data-12");
+    NSString *path = [@"/" stringByPaddingToLength:80 withString:@"m" startingAtIndex:0];
+    uint64_t g = (uint64_t)1 << 30;
+    NSArray<VTFsPick *> *p = VTFsPickAll(@[
+        VTFsMountMake(@"/dev/sda1", path, NO, 2 * g, g, g), VTFsMountMake(@"/dev/sdb1", path, NO, 2 * g, g, g)
+    ]);
+    CHECK_EQ(p.count, 2);
+    if (p.count == 2) {
+        CHECK(![p[0].label isEqualToString:p[1].label]);
+        CHECK([p[1].label hasSuffix:@"-2"]);
+        CHECK(p[1].label.length <= 80);
+    }
+}
+
+TEST(fs_four_filesystems_at_same_path) {
+    uint64_t g = (uint64_t)1 << 30;
+    NSMutableArray *m = [NSMutableArray array];
+    for (int i = 0; i < 4; i++)
+        [m addObject:VTFsMountMake([NSString stringWithFormat:@"/dev/sd%c1", 'a' + i], @"/data", NO, 2 * g, g, g)];
+    NSArray<VTFsPick *> *p = VTFsPickAll(m);
+    CHECK_EQ(p.count, 4);
+    if (p.count == 4) {
+        CHECK_STR(p[0].label, @"data");
+        CHECK_STR(p[1].label, @"data-2");
+        CHECK_STR(p[2].label, @"data-3");
+        CHECK_STR(p[3].label, @"data-4");
+    }
 }

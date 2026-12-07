@@ -172,4 +172,13 @@ void VTOutFlush(void);
 void VTOutPad(NSString *s, int width, char align);
 void VTErr(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 
+// ------------------------------------------------------------ arguments
+
+// Zig's std.fmt.parseInt(usize, s, 10): an optional '+', digits with single
+// '_' separators between them; NO on anything else or overflow.
+BOOL VTParseUsize(NSString *s, uint64_t *out);
+// The positional words of the arguments (command, then its arguments),
+// skipping options and their values; nil for an unknown option (*bad set).
+NSArray<NSString *> *_Nullable VTSplitArgs(NSArray<NSString *> *list, NSString *_Nullable *_Nullable bad);
+
 NS_ASSUME_NONNULL_END

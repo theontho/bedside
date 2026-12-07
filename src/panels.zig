@@ -316,16 +316,22 @@ pub fn procBox(app: *App, r: Rect) void {
         fixed += x.w;
     };
     const name_w = W -| fixed;
-    // header row
+    // header row, laid out as the rows are: without the pid column the
+    // name comes first
     {
         var x: usize = 0;
         const hs = btop.titleSt();
+        const prog = if (tui.privacy == 0 and any_args and name_w >= 18) "Program  Command" else "Program";
+        if (!on[0]) {
+            _ = in.text(0, 0, prog, hs);
+            x = name_w;
+        }
         for (want, 0..) |c_, i| {
             if (!on[i]) continue;
             if (c_.c == .pid) {
                 in.textR(x + c_.w - 1, 0, "Pid", hs);
                 x += c_.w;
-                _ = in.text(x, 0, if (tui.privacy == 0 and any_args and name_w >= 18) "Program  Command" else "Program", hs);
+                _ = in.text(x, 0, prog, hs);
                 x += name_w;
                 continue;
             }
@@ -343,10 +349,6 @@ pub fn procBox(app: *App, r: Rect) void {
                 _ = in.text(x, 0, label, hs);
             } else in.textR(x + c_.w, 0, label, if (sort_mark) btop.hiSt() else hs);
             x += c_.w;
-        }
-        if (!on[0]) {
-            // no pid column: the name header starts at 0
-            _ = in.text(0, 0, "Program", hs);
         }
     }
     // rows
@@ -596,7 +598,7 @@ pub fn sensorsBox(app: *App, r: Rect) void {
             var vb: [24]u8 = undefined;
             const val = unitText(&vb, ent);
             var nb: [32]u8 = undefined;
-            const label = if (tui.privacy >= 2) fmt(&nb, "{s} {d}", .{ sp.name, k + 1 }) else ent.label;
+            const label = if (tui.privacy >= 2) sys.fmtCut(&nb, "{s} {d}", .{ sp.name, k + 1 }) else ent.label;
             const room = gg.r.w -| (ulen(val) + 1);
             _ = gg.text(0, cy, cutTo(label, room), btop.plain);
             gg.textR(gg.r.w, cy, val, valueStyle(ent));

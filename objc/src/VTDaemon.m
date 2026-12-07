@@ -8,6 +8,7 @@
 #import "VTDb.h"
 #import "VTJobs.h"
 #import "VTPlug.h"
+#import "VTProcs.h"
 #import "VTProto.h"
 
 #include <errno.h>
@@ -23,14 +24,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#define MAX_CLIENTS 64
 #define MAX_LISTENERS 16
-// Pending output allowed per client: one full 16 MiB answer plus 8 MiB of
-// backlog. Zig uses 8 MiB, but its flush loop moves the whole buffer after
-// every partial write, which in practice gives a reading client time to drain
-// an 11 MB answer; a plain 8 MiB cap here would drop such clients instead.
-#define MAX_OUT ((8u << 20) + VT_PROTO_MAX_FRAME)
-#define MAX_REQUEST (1u << 20)
 
 static volatile sig_atomic_t stopFlag;
 
@@ -51,15 +45,6 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
 
 // ------------------------------------------------------------ clients
 
-@interface VTClient : NSObject {
-@public
-    int fd;
-    NSMutableData *in, *out;
-    BOOL subscribed, tcp, dead;
-    uint32_t dirGen;
-}
-@end
-
 @implementation VTClient
 
 - (instancetype)initWithFD:(int)f tcp:(BOOL)t {
@@ -77,20 +62,8 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
     if (fd >= 0) close(fd);
 }
 
-- (void)flush {
-    size_t off = 0, len = out.length;
-    const uint8_t *p = out.bytes;
-    while (off < len) {
-        ssize_t n = write(fd, p + off, len - off);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EINTR) break;
-            dead = YES;
-            return;
-        }
-        off += (size_t)n;
-    }
-    if (off > 0) [out replaceBytesInRange:NSMakeRange(0, off) withBytes:NULL length:0];
-    if (out.length > MAX_OUT) dead = YES;
+- (size_t)pending {
+    return out.length - outPos;
 }
 
 - (void)sendError:(const char *)msg {
@@ -100,6 +73,118 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
 }
 
 @end
+
+// Swap-remove, as Zig: the order of clients is not meaningful.
+void VTClientsReap(NSMutableArray<VTClient *> *clients) {
+    for (NSUInteger i = 0; i < clients.count;) {
+        if (clients[i]->dead) {
+            [clients exchangeObjectAtIndex:i withObjectAtIndex:clients.count - 1];
+            [clients removeLastObject];
+        } else {
+            i++;
+        }
+    }
+}
+
+BOOL VTClientsAdd(NSMutableArray<VTClient *> *clients, int fd, BOOL tcp, uint64_t now) {
+    VTClientsReap(clients);
+    if (clients.count >= VT_MAX_CLIENTS) {
+        // the longest-idle client without a subscription makes room
+        NSUInteger best = NSNotFound;
+        for (NSUInteger i = 0; i < clients.count; i++) {
+            VTClient *c = clients[i];
+            if (c->subscribed) continue;
+            if (best == NSNotFound || c->activeNs < clients[best]->activeNs) best = i;
+        }
+        if (best == NSNotFound) {
+            close(fd);
+            return NO;
+        }
+        [clients exchangeObjectAtIndex:best withObjectAtIndex:clients.count - 1];
+        [clients removeLastObject];
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    setNonblock(fd);
+    VTClient *c = [[VTClient alloc] initWithFD:fd tcp:tcp];
+    c->activeNs = now;
+    [clients addObject:c];
+    return YES;
+}
+
+void VTClientsSweepIdle(NSArray<VTClient *> *clients, uint64_t now) {
+    for (VTClient *c in clients)
+        if (!c->subscribed && (now > c->activeNs ? now - c->activeNs : 0) >= VT_IDLE_NS) c->dead = YES;
+}
+
+void VTClientFlush(VTClient *c) {
+    const uint8_t *p = c->out.bytes;
+    while (c.pending > 0) {
+        ssize_t n = write(c->fd, p + c->outPos, c.pending);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) break;
+            c->dead = YES;
+            return;
+        }
+        if (n > 0) c->activeNs = VTMonoNs();
+        c->outPos += (size_t)n;
+    }
+    if (c->outPos == c->out.length) {
+        c->out.length = 0;
+        c->outPos = 0;
+    } else if (c->outPos >= (1u << 20)) {
+        [c->out replaceBytesInRange:NSMakeRange(0, c->outPos) withBytes:NULL length:0];
+        c->outPos = 0;
+    }
+    if (c.pending > VT_MAX_OUT_HARD) c->dead = YES;
+}
+
+void VTClientReadInput(VTClient *c) {
+    uint8_t buf[16384];
+    while (c.pending <= VT_MAX_OUT && c->in.length < 4 + VT_MAX_REQ) {
+        size_t room = MIN(sizeof buf, 4 + VT_MAX_REQ - c->in.length);
+        ssize_t n = read(c->fd, buf, room);
+        if (n == 0) {
+            c->dead = YES;
+            return;
+        }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) break;
+            c->dead = YES;
+            return;
+        }
+        [c->in appendBytes:buf length:(size_t)n];
+        // whole frames are taken out by VTClientNextFrame between reads
+        if (c->in.length >= 4) {
+            uint32_t len = vt_le32(c->in.bytes);
+            if (len == 0 || len > VT_MAX_REQ) {
+                c->dead = YES;
+                return;
+            }
+            if (c->in.length >= 4 + (size_t)len) break;
+        }
+    }
+}
+
+BOOL VTClientNextFrame(VTClient *c, uint8_t *ty, const uint8_t *_Nullable *_Nonnull payload, size_t *len, size_t *size) {
+    if (c->dead || c.pending > VT_MAX_OUT || c->in.length < 4) return NO;
+    const uint8_t *p = c->in.bytes;
+    uint32_t flen = vt_le32(p);
+    if (flen == 0 || flen > VT_MAX_REQ) {
+        c->dead = YES;
+        return NO;
+    }
+    if (c->in.length < 4 + (size_t)flen) return NO;
+    *ty = p[4];
+    *payload = p + 5;
+    *len = flen - 1;
+    *size = 4 + (size_t)flen;
+    return YES;
+}
+
+void VTClientConsume(VTClient *c, size_t size) {
+    [c->in replaceBytesInRange:NSMakeRange(0, size) withBytes:NULL length:0];
+    c->activeNs = VTMonoNs();
+}
 
 // ------------------------------------------------------------ daemon
 
@@ -123,7 +208,12 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
     NSString *_socketPath;
     NSMutableArray<NSString *> *_pendingListen;
     uint64_t _lastInfoNs, _ticks, _sampleNsTotal, _lastListenTryNs;
+    // process panel: scanned every tick while a client asked within 10 s
+    pscanner_t *_procs;
+    uint64_t _procsUntilNs;
 }
+
+#define PROCS_PERIOD_NS 2000000000ULL
 
 - (instancetype)initWithConfig:(VTConfig *)cfg {
     if ((self = [super init])) {
@@ -133,8 +223,13 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
         _clients = [NSMutableArray array];
         _pendingListen = [NSMutableArray array];
         _host = VTHostnameShort();
+        _procs = pscanner_new();
     }
     return self;
+}
+
+- (void)dealloc {
+    pscanner_free(_procs);
 }
 
 - (BOOL)addListener:(int)fd tcp:(BOOL)tcp {
@@ -214,21 +309,12 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
     for (;;) {
         int fd = accept(lfd, NULL, NULL);
         if (fd < 0) return;
-        if (_clients.count >= MAX_CLIENTS) {
-            close(fd);
-            continue;
-        }
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-        setNonblock(fd);
-        [_clients addObject:[[VTClient alloc] initWithFD:fd tcp:tcp]];
+        (void)VTClientsAdd(_clients, fd, tcp, VTMonoNs());
     }
 }
 
 - (void)reap {
-    NSIndexSet *dead = [_clients indexesOfObjectsPassingTest:^BOOL(VTClient *c, NSUInteger i, BOOL *stop) {
-        return c->dead;
-    }];
-    if (dead.count) [_clients removeObjectsAtIndexes:dead];
+    VTClientsReap(_clients);
 }
 
 - (void)buildInfo {
@@ -238,7 +324,60 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
     if (_cfg.hasPrice) [b appendFormat:@"price_per_kwh=%@\ncurrency=%@\n", VTZig(_cfg.pricePerKwh, -1), _cfg.currency];
     [b appendFormat:@"baseline_watts=%@\npsu_efficiency=%@\n", VTZig(_cfg.baselineWatts, -1), VTZig(_cfg.psuEfficiency, -1)];
     if (_jobs) [b appendString:@"jobs=1\n"];
+    char kb[64];
+    pscanner_keys_text(_procs, kb, sizeof kb);
+    [b appendFormat:@"procs=%s\n", kb];
     _info = VTBytes(b);
+}
+
+// CPU package power for the Linux per-process energy estimate.
+- (BOOL)cpuWatts:(double *)w {
+    for (NSString *name in @[ @"p.pkg", @"p.apu.cpu" ]) {
+        NSInteger id = [_reg find:name];
+        if (id < 0) continue;
+        int64_t v = [_sample get:(uint32_t)id];
+        if (v == VT_MISSING) continue;
+        *w = (double)v / (double)_reg[(NSUInteger)id].scale;
+        return YES;
+    }
+    return NO;
+}
+
+- (void)scanProcs:(uint64_t)now {
+    double w = 0;
+    BOOL has = [self cpuWatts:&w];
+    pscanner_scan(_procs, now, has, w);
+}
+
+// Answer a process request. A cold start (nobody asked in the last 10 s)
+// scans once and answers without rates (window=0); clients ask again a
+// second later. The daemon never sleeps for a client.
+- (void)answerProcs:(VTClient *)c payload:(const uint8_t *)payload length:(size_t)len {
+    VTCursor r = vt_cursor(payload, len);
+    uint8_t kraw = 0;
+    uint16_t n = 20;
+    if (!vt_byte(&r, &kraw)) kraw = 0;
+    if (!vt_u16(&r, &n)) n = 20;
+    bool keys[PK_COUNT];
+    pscanner_keys(_procs, keys);
+    int key = kraw >= PK_COUNT || !keys[kraw] ? PK_CPU : kraw;
+    uint64_t now = VTMonoNs();
+    if (key == PK_NET) pscanner_want_net(_procs, now);
+    if (now >= _procsUntilNs || pscanner_last_ns(_procs) == 0) {
+        pscanner_reset(_procs);
+        [self scanProcs:now];
+    } else if (now - pscanner_last_ns(_procs) >= PROCS_PERIOD_NS) {
+        [self scanProcs:now];
+    }
+    _procsUntilNs = VTMonoNs() + 10000000000ULL;
+    NSString *pa = _cfg.procArgs;
+    BOOL args = [pa isEqualToString:@"all"] ? YES : [pa isEqualToString:@"none"] ? NO : !c->tcp;
+    buf_t b = {0};
+    pscanner_write(_procs, &b, key, n ? n : 1, args);
+    NSUInteger at = VTFrameBegin(c->out, 'P');
+    if (b.len) [c->out appendBytes:b.p length:b.len];
+    VTFrameEnd(c->out, at);
+    buf_free(&b);
 }
 
 - (void)writeDirectory:(NSMutableData *)b {
@@ -291,22 +430,14 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
         if (!vt_i64(&r, &start) || !vt_i64(&r, &stop) || !vt_u32(&r, &step) || !vt_u16(&r, &n)) return "Corrupt";
         if (step < 1) step = 1;
         NSMutableArray<NSData *> *names = [NSMutableArray arrayWithCapacity:n];
-        uint64_t nameBytes = 0;
         for (uint16_t i = 0; i < n; i++) {
             const uint8_t *p;
             size_t nl;
             if (!vt_str16(&r, &p, &nl)) return "Corrupt";
             [names addObject:[NSData dataWithBytes:p length:nl]];
-            nameBytes += nl;
         }
-        // as Zig main's checkQuery: sane times, at most 200 000 buckets, and an
-        // answer that fits in one frame (16 bytes per bucket per series)
-        if (!VT_SANE_TIME(start) || !VT_SANE_TIME(stop) || stop <= start) return "BadRange";
-        uint64_t span = (uint64_t)(stop - start);
-        if (span / step > 200000) return "BadRange";
-        uint64_t nb = (span + step - 1) / step;
-        uint64_t size = 1 + 8 + 4 + 4 + 2 + 3 + 2 + nameBytes + (uint64_t)n * (2 + 4 + nb * 16);
-        if (size > VT_PROTO_MAX_FRAME) return "TooLarge";
+        const char *bad = VTCheckQuery(start, stop, step, names);
+        if (bad) return bad;
         VTEncodeResult(c->out, [_db query:names start:start end:stop step:step]);
         return NULL;
     }
@@ -329,45 +460,42 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
         VTEncodeResult(c->out, res);
         return NULL;
     }
+    case 'p':
+        [self answerProcs:c payload:payload length:len];
+        return NULL;
+    case 'n': {
+        NSUInteger at = VTFrameBegin(c->out, 'N');
+        [c->out vt_format:@"t=%lld\n\n", (long long)_sample.t];
+        [_col appendSensors:c->out sample:_sample];
+        VTFrameEnd(c->out, at);
+        return NULL;
+    }
     default:
         return "UnknownRequest";
     }
 }
 
 - (void)readClient:(VTClient *)c {
-    uint8_t buf[16384];
-    for (;;) {
-        ssize_t n = read(c->fd, buf, sizeof buf);
-        if (n == 0) {
-            c->dead = YES;
-            return;
-        }
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EINTR) break;
-            c->dead = YES;
-            return;
-        }
-        [c->in appendBytes:buf length:(size_t)n];
-        if (c->in.length > MAX_REQUEST) {
-            c->dead = YES;
-            return;
-        }
+    while (!c->dead) {
+        NSUInteger before = c->in.length;
+        VTClientReadInput(c);
+        [self answer:c];
+        // stop when the socket had nothing new or output is over the cap
+        if (c->in.length == before || c.pending > VT_MAX_OUT) break;
     }
-    size_t start = 0, len = c->in.length;
-    const uint8_t *p = c->in.bytes;
-    while (len - start >= 4) {
-        uint32_t flen = vt_le32(p + start);
-        if (flen == 0 || flen > MAX_REQUEST) {
-            c->dead = YES;
-            return;
-        }
-        if (len - start < 4 + (size_t)flen) break;
-        const char *err = [self handle:c type:p[start + 4] payload:p + start + 5 length:flen - 1];
+}
+
+// Answer buffered requests while the client's unread output allows.
+- (void)answer:(VTClient *)c {
+    uint8_t ty;
+    const uint8_t *payload;
+    size_t len, size;
+    while (VTClientNextFrame(c, &ty, &payload, &len, &size)) {
+        const char *err = [self handle:c type:ty payload:payload length:len];
         if (err) [c sendError:err];
-        start += 4 + (size_t)flen;
+        VTClientConsume(c, size);
     }
-    if (start) [c->in replaceBytesInRange:NSMakeRange(0, start) withBytes:NULL length:0];
-    [c flush];
+    VTClientFlush(c);
 }
 
 - (void)retryListeners {
@@ -385,6 +513,11 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
     [_col sample:_sample];
     if (_plug) [_plug sampleInto:_sample];
     if (_jobs) [_jobs tick:t collector:_col];
+    // processes: every tick while asked, but at most every 2 s (a scan reads
+    // a few files per process); nobody asking: drop the kept /proc fds
+    if (VTMonoNs() < _procsUntilNs && VTMonoNs() - pscanner_last_ns(_procs) >= PROCS_PERIOD_NS - 100000000ULL)
+        [self scanProcs:VTMonoNs()];
+    if (VTMonoNs() >= _procsUntilNs && pscanner_last_ns(_procs) != 0) pscanner_reset(_procs);
     if ([_db append:t values:_sample.values count:_sample.count]) VTErr(@"vitals: tick failed: append\n");
     _sampleNsTotal += VTMonoNs() - t0;
     _ticks++;
@@ -398,12 +531,17 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
     }
     for (VTClient *c in _clients) {
         if (!c->subscribed || c->dead) continue;
+        // a subscriber that stopped reading
+        if (c.pending > VT_MAX_OUT) {
+            c->dead = YES;
+            continue;
+        }
         if (c->dirGen != _reg.generation) {
             [self writeDirectory:c->out];
             c->dirGen = _reg.generation;
         }
         [self writeLive:c->out];
-        [c flush];
+        VTClientFlush(c);
     }
     [self reap];
 }
@@ -434,7 +572,7 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
     _lastInfoNs = VTMonoNs();
     const int64_t iv = (int64_t)_cfg.interval * 1000000000LL;
     int64_t nextNs = vt_div_floor(VTNowNs(), iv) * iv + iv;
-    struct pollfd pfds[MAX_LISTENERS + MAX_CLIENTS];
+    struct pollfd pfds[MAX_LISTENERS + VT_MAX_CLIENTS];
     while (!VTDaemonStopping()) {
         @autoreleasepool {
             int64_t waitNs = nextNs - VTNowNs();
@@ -448,18 +586,36 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
             size_t np = 0;
             for (size_t i = 0; i < _nlisten; i++) pfds[np++] = (struct pollfd){_listenFds[i], POLLIN, 0};
             NSArray<VTClient *> *polled = [_clients copy];
-            for (VTClient *c in polled) pfds[np++] = (struct pollfd){c->fd, (short)(POLLIN | (c->out.length ? POLLOUT : 0)), 0};
+            for (VTClient *c in polled) {
+                // over the output cap: only write until the client catches up
+                short ev = c.pending > VT_MAX_OUT ? 0 : POLLIN;
+                if (c.pending > 0) ev |= POLLOUT;
+                pfds[np++] = (struct pollfd){c->fd, ev, 0};
+            }
             int64_t ms = waitNs / 1000000 + 1;
             if (ms > 1000) ms = 1000;
             int n = poll(pfds, (nfds_t)np, (int)ms);
-            if (n <= 0) continue;
-            for (size_t i = 0; i < _nlisten; i++)
-                if (pfds[i].revents & POLLIN) [self accept:pfds[i].fd tcp:_listenTcp[i]];
+            VTClientsSweepIdle(_clients, VTMonoNs());
+            if (n <= 0) {
+                [self reap];
+                continue;
+            }
+            // clients first: accepting may evict one
             for (size_t i = _nlisten; i < np; i++) {
                 VTClient *c = polled[i - _nlisten];
-                if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) [self readClient:c];
-                if (!c->dead && (pfds[i].revents & POLLOUT)) [c flush];
+                short rev = pfds[i].revents;
+                if (rev & (POLLIN | POLLHUP | POLLERR)) [self readClient:c];
+                if (rev & POLLOUT) {
+                    VTClientFlush(c);
+                    // requests held back by the output cap
+                    [self answer:c];
+                }
+                // the peer is gone while output is held back: nothing to read
+                if ((rev & (POLLHUP | POLLERR)) && c.pending > VT_MAX_OUT) c->dead = YES;
             }
+            [self reap];
+            for (size_t i = 0; i < _nlisten; i++)
+                if (pfds[i].revents & POLLIN) [self accept:pfds[i].fd tcp:_listenTcp[i]];
             [self reap];
         }
     }

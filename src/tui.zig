@@ -58,6 +58,10 @@ pub fn ulen(s: []const u8) usize {
 
 /// The first `n` codepoints of `s` (labels cut to a column width without
 /// splitting a UTF-8 sequence; invalid UTF-8 counts bytes).
+/// Bytes kept of a status line message: a longer one keeps its first
+/// status_max - 3 bytes (cut on a character boundary) and "…" (setStatus).
+pub const status_max = 512;
+
 pub fn ucut(s: []const u8, n: usize) []const u8 {
     var k: usize = 0;
     var i: usize = 0;
@@ -601,7 +605,7 @@ pub const App = struct {
     z_last_ns: u64 = 0,
     z_width: usize = 0,
     last_t: i64 = 0,
-    status_msg: [128]u8 = undefined,
+    status_msg: [status_max]u8 = undefined,
     status_len: usize = 0,
     show_jobs: bool = false,
     /// btop memory box: one graph per kind instead of the stacked one
@@ -762,8 +766,8 @@ pub const App = struct {
     }
 
     fn setStatus(app: *App, comptime f: []const u8, args: anytype) void {
-        const s = std.fmt.bufPrint(&app.status_msg, f, args) catch "";
-        app.status_len = s.len;
+        // cut, not dropped: "cannot connect to …" must show for a long address
+        app.status_len = sys.fmtCut(&app.status_msg, f, args).len;
     }
 
     // ------------------------------------------------------------ connection
@@ -1832,6 +1836,10 @@ pub const App = struct {
         app.vmax = 0;
         app.vpage = 0;
         app.procs_on_screen = false;
+        // the boxes drawn below ask again: none shown (classic, jobs, fleet,
+        // `o`, too small) means no process or sensor requests
+        app.pv.want_procs = false;
+        app.pv.want_sensors = false;
         const tiny = if (app.style == .btop and !app.show_jobs) (s.w < 16 or s.h < 2) else (s.w < 20 or s.h < 5);
         if (tiny) {
             _ = s.text(0, 0, "vitals: too small", Style.dim_, s.w);
@@ -3088,6 +3096,30 @@ test "F1, F2 and modified arrows are not read as their bytes" {
     try t.expectEqual(Mode.h1, app.mode);
     _ = app.onKeys("q");
     try t.expect(quit_flag);
+}
+
+test "a status message too long for its buffer is cut with an ellipsis, not dropped" {
+    // regression (Z6/RC2): bufPrint(...) catch "" emptied the status line
+    // for a long address, so "cannot connect to …" never showed
+    const t = std.testing;
+    const gpa = t.allocator;
+    var cfg = config.Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try btop.fakeApp(gpa, &cfg, false);
+    defer btop.freeApp(app);
+    const addr = "/private/var/folders/xy/" ++ sys.repeat("d", 120) ++ "/T/vitals-parity/host-unknown/vitals.sock";
+    app.setStatus("cannot connect to {s} ({s}); retrying in {d}s (r now)", .{ "nope", addr, 1 });
+    const msg = app.status_msg[0..app.status_len];
+    try t.expect(std.mem.startsWith(u8, msg, "cannot connect to nope (/private"));
+    try t.expect(std.mem.endsWith(u8, msg, "retrying in 1s (r now)")); // 191 bytes: fits
+    // longer than the buffer: the first status_max - 3 bytes on a character
+    // boundary, then "…"
+    const long = sys.repeat("\u{20ac}", 300);
+    app.setStatus("cannot connect to {s}", .{long});
+    const m2 = app.status_msg[0..app.status_len];
+    try t.expect(m2.len <= status_max and m2.len > status_max - 6);
+    try t.expect(std.mem.endsWith(u8, m2, "\u{20ac}\u{2026}"));
+    try t.expect(std.unicode.utf8ValidateSlice(m2));
 }
 
 test "after a reconnect the status says so until data arrives" {

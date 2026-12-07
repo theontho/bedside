@@ -30,6 +30,46 @@ Report_Error :: enum {
 	Bad_Args,
 	Connect,
 	Protocol,
+	Bad_Range,
+	Too_Large,
+	Corrupt,
+	Server_Error,
+}
+
+// Zig's error names, as `vitals: NAME` prints them.
+report_error_name :: proc(e: Report_Error) -> string {
+	switch e {
+	case .None:
+		return ""
+	case .Bad_Args:
+		return "BadArgs"
+	case .Connect:
+		return "Connect"
+	case .Protocol:
+		return "Protocol"
+	case .Bad_Range:
+		return "BadRange"
+	case .Too_Large:
+		return "TooLarge"
+	case .Corrupt:
+		return "Corrupt"
+	case .Server_Error:
+		return "ServerError"
+	}
+	return ""
+}
+
+// check_query's error name as a Report_Error.
+query_error :: proc(msg: string) -> Report_Error {
+	switch msg {
+	case "":
+		return .None
+	case "BadRange":
+		return .Bad_Range
+	case "TooLarge":
+		return .Too_Large
+	}
+	return .Protocol
 }
 
 src_alloc :: proc(s: ^Source) -> mem.Allocator {
@@ -134,41 +174,45 @@ source_params :: proc(s: ^Source) -> Energy_Params {
 }
 
 // Query buckets; the frame lives in a.
-source_query :: proc(s: ^Source, a: mem.Allocator, names: []string, start: i64, end: i64, step: u32) -> (RFrame, bool) {
+source_query :: proc(s: ^Source, a: mem.Allocator, names: []string, start: i64, end: i64, step: u32) -> (RFrame, Report_Error) {
 	if cn, ok := &s.conn.?; ok {
 		b := buf_make(context.temp_allocator)
 		encode_query(&b, start, end, step, names)
-		if !conn_send(cn, buf_items(&b)) do return {}, false
+		if !conn_send(cn, buf_items(&b)) do return {}, .Protocol
 		payload, err := conn_await(cn, a, RESP_RESULT, 60_000)
-		if err != .None do return {}, false
+		if err == .Server_Error do return {}, .Server_Error
+		if err != .None do return {}, .Protocol
 		f, okf := decode_result(a, payload)
 		// callers index series by position: a daemon must answer every name
-		if !okf || len(f.series) != len(names) do return {}, false
-		return f, true
+		if !okf || len(f.series) != len(names) do return {}, .Corrupt
+		return f, .None
 	}
+	// the daemon's limits: a huge --since must not allocate gigabytes
+	if e := query_error(check_query(start, end, step, names)); e != .None do return {}, e
 	tier := pick_tier(&s.cfg.tiers, start, step, now())
 	res := new_result(names, start, end, step, tier.name)
 	defer result_destroy(&res)
 	query_files(s.cfg.data_dir, tier, &res)
-	return to_frame(a, &res), true
+	return to_frame(a, &res), .None
 }
 
-source_jobs_json :: proc(s: ^Source, a: mem.Allocator, since: i64) -> (string, bool) {
+source_jobs_json :: proc(s: ^Source, a: mem.Allocator, since: i64) -> (string, Report_Error) {
 	if cn, ok := &s.conn.?; ok {
 		b: [13]u8
 		put_u32(b[0:4], 9)
 		b[4] = 'j'
 		for i in 0 ..< 8 do b[5 + i] = u8(u64(since) >> (8 * uint(i)))
-		if !conn_send(cn, b[:]) do return "", false
+		if !conn_send(cn, b[:]) do return "", .Protocol
 		payload, err := conn_await(cn, a, RESP_JOBS, 30_000)
-		if err != .None do return "", false
-		return string(payload), true
+		if err == .Server_Error do return "", .Server_Error
+		if err != .None do return "", .Protocol
+		return string(payload), .None
 	}
 	out := buf_make(a)
 	buf_string(&out, "{\"live\":[],\"done\":[")
 	append_summaries(tprintf("%s/jobs", s.cfg.data_dir), since, &out)
 	buf_string(&out, "]}")
-	return string(buf_items(&out)), true
+	return string(buf_items(&out)), .None
 }
 
 to_frame :: proc(a: mem.Allocator, res: ^Result) -> RFrame {
@@ -384,8 +428,8 @@ compute_energy :: proc(src: ^Source, a: mem.Allocator, start: i64, end: i64, ste
 	energy_inputs(src.names, &inputs)
 	es: EnergyStats
 	if len(inputs) == 0 do return es
-	f, ok := source_query(src, a, inputs[:], start, end, step)
-	if !ok do return es
+	f, qe := source_query(src, a, inputs[:], start, end, step)
+	if qe != .None do return es
 	ws := make([dynamic]f64, context.temp_allocator)
 	p := source_params(src)
 	j: f64 = 0
@@ -433,8 +477,8 @@ cmd_summary :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string),
 	for name in src.names {
 		if !summary_wanted(name) do continue
 		vmem.arena_free_all(&qa)
-		f, okq := source_query(&src, vmem.arena_allocator(&qa), {name}, start, now, step)
-		if !okq do return .Protocol
+		f, qe := source_query(&src, vmem.arena_allocator(&qa), {name}, start, now, step)
+		if qe != .None do return qe
 		tier = strings.clone(f.tier, sa)
 		if name == "cpu" {
 			n: f64 = 0
@@ -568,42 +612,15 @@ jnum :: proc(o: json.Object, key: string) -> f64 {
 	return 0
 }
 
-cmd_jobs :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), by: Maybe(string), as_json: bool) -> Report_Error {
-	src: Source
-	if e := source_open(&src, cfg, host); e != .None do return e
-	defer source_destroy(&src)
-	since, ok := parse_since(since_arg, "7d")
-	if !ok do return .Bad_Args
-	arena: vmem.Arena
-	if vmem.arena_init_growing(&arena) != nil do return .Protocol
-	defer vmem.arena_destroy(&arena)
-	a := vmem.arena_allocator(&arena)
-	text, okj := source_jobs_json(&src, a, since)
-	if !okj do return .Protocol
-	out := out_make()
-	defer out_destroy(&out)
-	if as_json && by == nil {
-		out_write(&out, text)
-		out_write(&out, "\n")
-		return .None
-	}
+// Group the daemon's J reply into rows. The reply comes from the socket or
+// the network: anything but a JSON object is Corrupt.
+job_rows :: proc(a: mem.Allocator, text: string, key_field: Maybe(string)) -> ([dynamic]JobRow, Report_Error) {
 	v, perr := json.parse_string(text, json.DEFAULT_SPECIFICATION, true, a)
-	if perr != .None do return .Protocol
-	key_field: Maybe(string)
-	if b, okb := by.?; okb {
-		switch b {
-		case "label", "as", "repo":
-			key_field = b
-		case "agent", "requester":
-			key_field = "as"
-		case:
-			eprintf("vitals: --by takes label, as (requester) or repo\n")
-			return .Bad_Args
-		}
-	}
-	rows := make([dynamic]JobRow, a)
+	if perr != .None do return nil, .Corrupt
 	root, isobj := v.(json.Object)
-	if isobj {
+	if !isobj do return nil, .Corrupt
+	rows := make([dynamic]JobRow, a)
+	{
 		for part in ([2]string{"live", "done"}) {
 			arrv, oka := root[part]
 			if !oka do continue
@@ -640,6 +657,42 @@ cmd_jobs :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), by
 			}
 		}
 	}
+	return rows, .None
+}
+
+cmd_jobs :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), by: Maybe(string), as_json: bool) -> Report_Error {
+	src: Source
+	if e := source_open(&src, cfg, host); e != .None do return e
+	defer source_destroy(&src)
+	since, ok := parse_since(since_arg, "7d")
+	if !ok do return .Bad_Args
+	arena: vmem.Arena
+	if vmem.arena_init_growing(&arena) != nil do return .Protocol
+	defer vmem.arena_destroy(&arena)
+	a := vmem.arena_allocator(&arena)
+	text, je := source_jobs_json(&src, a, since)
+	if je != .None do return je
+	out := out_make()
+	defer out_destroy(&out)
+	if as_json && by == nil {
+		out_write(&out, text)
+		out_write(&out, "\n")
+		return .None
+	}
+	key_field: Maybe(string)
+	if b, okb := by.?; okb {
+		switch b {
+		case "label", "as", "repo":
+			key_field = b
+		case "agent", "requester":
+			key_field = "as"
+		case:
+			eprintf("vitals: --by takes label, as (requester) or repo\n")
+			return .Bad_Args
+		}
+	}
+	rows, re := job_rows(a, text, key_field)
+	if re != .None do return re
 	slice.stable_sort_by(rows[:], proc(x, y: JobRow) -> bool {return x.wh > y.wh})
 	price, has_price := source_num(&src, "price_per_kwh")
 	cur, okc := source_get(&src, "currency")
@@ -737,6 +790,8 @@ cmd_export :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), 
 	step = max(step, src.interval)
 	if div_floor(span, i64(step)) > 200_000 do step = pick_step(src.interval, span, 200_000)
 	start := start_raw - (start_raw %% i64(step))
+	// before the columns are allocated (daemon or not)
+	if e := query_error(check_query(start, end, step, {})); e != .None do return e
 	names := make([dynamic]string)
 	defer delete(names)
 	if list, okl := series_arg.?; okl {
@@ -753,8 +808,8 @@ cmd_export :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), 
 	for n, ci in names {
 		col := make([]f64, nb, a)
 		for &x in col do x = math.nan_f64()
-		f, okq := source_query(&src, a, {n}, start, end, step)
-		if !okq do return .Protocol
+		f, qe := source_query(&src, a, {n}, start, end, step)
+		if qe != .None do return qe
 		s := &f.series[0]
 		for bk, i in s.b do if bk.n > 0 && i < nb do col[i] = real_value(bk.avg, s.scale)
 		cols[ci] = col
@@ -764,8 +819,8 @@ cmd_export :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), 
 		inputs := make([dynamic]string, context.temp_allocator)
 		energy_inputs(src.names, &inputs)
 		if len(inputs) > 0 {
-			f, okq := source_query(&src, a, inputs[:], start, end, step)
-			if !okq do return .Protocol
+			f, qe := source_query(&src, a, inputs[:], start, end, step)
+			if qe != .None do return qe
 			wc := make([]f64, nb, a)
 			for &x in wc do x = math.nan_f64()
 			p := source_params(&src)

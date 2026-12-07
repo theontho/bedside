@@ -1,7 +1,9 @@
 # vitals-objc compared with vitals (Zig), vitals-rs, vitals-odin and vitals-c
 
-vitals-objc ports vitals (Zig, main 783f5bc) to Objective-C with ARC and
-Foundation. It follows vitals-c's structure, which already fixed the Zig
+vitals-objc ports vitals (Zig) to Objective-C with ARC and Foundation. The
+parity target is Zig main, including the fix-ups, the sensors and process
+boxes, mouse and touch input and `import-host-telemetry` (see "Catching up
+with main" below). It follows vitals-c's structure, which already fixed the Zig
 safety bugs listed in `c/docs/COMPARISON.md`.
 
 - The object graph is made of ARC classes: the registry, the database, the
@@ -43,6 +45,11 @@ different windows.
 | hostile-client (41 probes) | 100 idle connections lock everyone out (Z2); one crash | the same idle lockout, no crash |
 | stall 20 s then recover, sampling with no daemon | ok | ok |
 | keys F1/F2/shift-arrow | fail | fail (the same behaviour, kept on purpose) |
+
+Re-run after the catch-up (`parity/run.sh --quick vitals-zig vitals-objc`,
+Mac, reference = installed vitals-zig from main): every check identical or
+ok, including hostile-client (the idle lockout is fixed in both) and the F1,
+F2 and shift-arrow keys (escape sequences are now parsed whole in both).
 
 The harness found four objc differences, now fixed:
 
@@ -126,8 +133,8 @@ Sanitizer and fuzz results, all under ASan and UBSan with
 ### Zig bugs not in the earlier lists
 
 - **Filesystem labels.** With three filesystems mounted at the same path, the
-  third gets the label `data-2-3` instead of `data-3`. The labels are still
-  unique, so the objc port keeps this to preserve series names.
+  third got the label `data-2-3` instead of `data-3`. Zig main fixed this,
+  and the objc port now follows it (`data`, `data-2`, `data-3`).
 - **NVML paging.** When it pages out NVML's init memory, Zig reads only the
   first 64 KiB of `/proc/self/maps` and takes the path as the sixth
   space-separated field, so paths containing spaces are cut. The impact is
@@ -136,6 +143,97 @@ Sanitizer and fuzz results, all under ASan and UBSan with
   both Zig and objc, while `bench-sample` measures 0.8 ms. The difference is
   time spent waiting on a machine at load 20–80, not a defect in either
   implementation.
+
+## Catching up with main (branch objc-catchup, 7 December 2026)
+
+The port started from Zig main 783f5bc. The catch-up brought it to current
+main in five pieces, again following vitals-c's catch-up commits:
+
+- the zig-fixes behaviours: idle clients closed after 30 s and evicted when
+  all 64 slots are taken, 1 MiB requests, output back-pressure, `checkQuery`
+  for the daemon-less CLI, `Corrupt` jobs replies, out-of-order import rows,
+  filesystem label rules, the command after options and the `--dump` size
+  message;
+- process and sensors collectors on both platforms (`VTProcs.m`,
+  `VTSensors.m`, SMC fans and battery power on the Mac, hwmon on Linux), the
+  `p`/`P` and `n`/`N` requests and `[api] proc_args`;
+- the process and sensors boxes in every btop layout, sort keys, `o`, the
+  narrow host page, and the fleet's top process, 256 hosts, resolver thread
+  and card-row scrolling;
+- SGR and legacy mouse input with split reads and the 50 ms lone-ESC hold,
+  clicks on release over the same target, wheel and drag scrolling, `^Z` and
+  `SIGCONT`, and the mouse turned off on every exit path;
+- `import-host-telemetry` with its own xz/LZMA2 decoder (`VTXz.m`).
+
+| check | result |
+|---|---|
+| unit tests (ASan + UBSan), Mac | 109 tests, 0 failures |
+| unit tests (ASan + UBSan), lin-big-omarchy (GNUstep) | 117 tests, 0 failures |
+| `tests/compare-dump.py` against the same Zig daemon, Mac: 18 sizes × 26 modes (btop with panels, classic, jobs, fleet, zoom, privacy 1/2, ANSI, sort keys, `o`, `--keys` with SGR wheel/click/drag reports, `--scroll`, `--no-mouse`) | 468 of 468 byte-identical |
+| the same on lin-big-omarchy (Linux process and sensor boxes) | 468 of 468 byte-identical |
+| `tests/compare-import.py` 300 random import directories (valid, multi-block, two-stream, mutated `.htz`, torn `.csv`) | 300 of 300 identical in output, exit code and every chunk file (203 of them with decode or import errors) |
+| pty check: mouse on/off around `q`, a click, `SIGTERM`, `SIGINT`, `SIGHUP`, `^Z` + `SIGCONT`, `SIGSEGV`, `SIGABRT`, and `--no-mouse` | the same as vitals-zig on the Mac and on lin-big-omarchy: mouse off before the alternate screen is left, termios restored, `^Z` restores the terminal and `SIGCONT` takes it back |
+| `status` info keys of the new daemons on lin-big-omarchy and lin-omarchy, compared with the Zig daemons there | identical (`procs=`, `sensors=1`) |
+| vitals-zig TUI against the objc daemon | process and sensors boxes filled |
+
+Daemon cost of the installed daemons over 110 s, before (main 783f5bc port)
+and after the catch-up, against the installed vitals-zig on the same host:
+
+| host | objc before | objc after | Zig |
+|---|---|---|---|
+| Mac, M1 Pro | 0.17% CPU, 11.6 MB | 0.15% CPU, 11.2 MB | 0.16% CPU, 13.2–20.8 MB |
+| lin-big-omarchy (NVIDIA) | 0.19% CPU, 23.8 MB | 0.21% CPU, 28.8 MB | 0.18–0.22% CPU, 20.0 MB |
+| lin-omarchy (AMD APU) | 0.10% CPU, 13.9 MB | 0.09% CPU, 19.0 MB | 0.09% CPU, 6.4 MB |
+
+CPU is unchanged: like Zig, the daemon scans processes only while a client
+asks for them, and the hwmon files stay open between reads. On Linux the
+RSS grew by 5 MB once, at startup, and then stays flat (sampled for several
+minutes). It is anonymous heap; where it is allocated was not tracked down. Zig's RSS on the
+Mac moved between 13 and 21 MB between runs, so the Mac numbers are noisy.
+
+### Friction met while porting these features
+
+- **C was the right source, not Zig.** The new code is mostly byte buffers,
+  fixed-size tables and integer state machines (the mouse decoder, the xz
+  decoder, the box planner). Translating vitals-c's C was mechanical, because
+  Objective-C is a superset of C: `VTXz.m`, `VTPanels.m` and most of the
+  btop planner are C with the C port's helpers renamed. Rewriting them as
+  classes would have cost message sends in hot loops and bought nothing.
+- **Two worlds meet at every boundary.** The C code passes `char *` and
+  lengths; the objc core passes `NSData` and `NSString`. Each crossing
+  (process names into the panel view, config values into the importer,
+  daemon replies into `pview_t`) needed a small adapter, and each adapter is
+  a place where `NSString`'s UTF-16 view and the bytes on the wire can
+  disagree. Process names and sensor labels stay bytes end to end.
+- **Signal-safe terminal restore.** The mouse-off sequence has to be written
+  from signal handlers, a crash handler and an uncaught-exception handler.
+  None of these may send Objective-C messages, so the terminal state moved
+  out of the `VTTerminal` object into C globals that `VTTermLeaveNow()` reads
+  with plain `write(2)`. The object is now a thin wrapper over that state.
+  Objective-C exceptions are one more exit path than C has; an
+  `NSSetUncaughtExceptionHandler` covers it.
+- **Threads.** The fleet's resolver thread is a plain `pthread` with C11
+  atomics, as in vitals-c. A GCD queue would be shorter on the Mac, but
+  GNUstep's libdispatch is not part of the user-level build here, so the code
+  stays portable.
+- **Tests.** The C port's tests reach into structs (`f->hosts[0]`,
+  `s.clients[i]->fd`). In objc these became `@public` ivars or readwrite
+  properties on the internal classes, which widens their interfaces for the
+  tests' sake. Test macros still need extra parentheses around message sends
+  with commas.
+- **Small API mismatches cost the most time.** The objc helpers differ from
+  C's in small ways (`ucut` takes two arguments, `fill` returns -1 rather than
+  0 on error, an unknown key must not count as a change). Each produced a
+  dump difference or a hang that took longer to find than the code took to
+  port.
+
+Effort: one agent, no sub-agents, about 1 h 25 min of wall time (04:58 to
+06:25 PST) and about 380 tool calls, most of the waiting in agent-coord
+queues behind other ports' sweeps. The C catch-up commits made the port
+largely mechanical; the time went to the test port, the Linux link error
+(GNUstep ivar offset symbols named by type encoding: an ivar of a struct
+pointer type that one file sees complete and another incomplete does not
+link) and the verification runs.
 
 ## What Objective-C made easier and harder
 

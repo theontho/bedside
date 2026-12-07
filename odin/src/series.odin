@@ -90,6 +90,7 @@ Unit :: enum {
 	load,
 	ratio,
 	mbytes,
+	rpm,
 	none,
 }
 
@@ -97,7 +98,8 @@ Unit :: enum {
 unit_of :: proc(name: string) -> Unit {
 	sw :: strings.has_prefix
 	ew :: strings.has_suffix
-	if sw(name, "p.") do return .watts
+	if sw(name, "p.") || name == "batt.w" do return .watts
+	if sw(name, "fan.") do return .rpm
 	if sw(name, "t.") || ew(name, ".temp") do return .celsius
 	if sw(name, "n.") && (ew(name, ".rxtot") || ew(name, ".txtot")) do return .mib
 	if name == "cpu.mhz" do return .mhz
@@ -129,6 +131,8 @@ unit_suffix :: proc(u: Unit) -> string {
 		return "MHz"
 	case .mbytes:
 		return "MB"
+	case .rpm:
+		return "rpm"
 	}
 	return ""
 }

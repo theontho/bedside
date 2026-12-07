@@ -29,8 +29,12 @@ pub mod btheme;
 pub mod btop;
 pub mod fleet;
 pub mod graph;
+pub mod input;
 pub mod jobsview;
+pub mod panels;
 pub mod term;
+
+use input::{Act, Ev, Hint, Hits, Key, Mouse, Nav};
 
 /// `--dump WxH [--zoom N] [--jobs]`: render one frame as text.
 #[derive(Clone, Debug, Default)]
@@ -40,6 +44,10 @@ pub struct Dump {
     pub jobs: bool,
     /// --dump-ansi: keep the colours (truecolor SGR per style change).
     pub ansi: bool,
+    /// --keys: key presses (and mouse reports) applied before the frame.
+    pub keys: Option<Vec<u8>>,
+    /// --scroll N: card rows in the fleet view, rows of a host view page.
+    pub scroll: usize,
 }
 
 pub use crate::sys::zf;
@@ -73,6 +81,8 @@ pub struct Opts {
     pub fleet: bool,
     /// --privacy 1|2 (p cycles it).
     pub privacy: u8,
+    /// --no-mouse: no mouse reporting (config `mouse = false` too).
+    pub no_mouse: bool,
 }
 
 const HIST: usize = 600;
@@ -594,6 +604,17 @@ struct Local {
     reg: Registry,
     col: Collector,
     sample: Sample,
+    procs: crate::procs::Scanner,
+}
+
+/// A left-button press: a click on release if it did not move, a drag
+/// (touch scrolling) if it did.
+#[derive(Clone, Copy, Debug)]
+struct Press {
+    last_y: usize,
+    moved: bool,
+    acc: isize,
+    target: Option<Act>,
 }
 
 /// What a cached layout depends on; any change re-plans from scratch.
@@ -757,6 +778,34 @@ pub(crate) struct State<'c> {
     show_fleet: bool,
     /// A key asked to (re)connect the current host.
     want_connect: bool,
+    /// an escape sequence cut at the end of a read, and when a lone ESC
+    /// at the end of a read was held back
+    key_pend: Vec<u8>,
+    key_pend_ns: u64,
+    /// The status line says "reconnected; waiting for data" until a live
+    /// frame arrives.
+    await_live: bool,
+    /// process and sensors boxes (btop view): answers and key state
+    pv: panels::PanelState,
+    /// `o`: the process/sensors boxes off where they are on by default
+    /// (wide, narrow, strip) and on where they are off (medium)
+    panels_flip: bool,
+    /// clickable areas of the last frame
+    hits: Hits,
+    /// host view page taller than the window (narrow btop layouts that
+    /// would drop or squeeze boxes): first row shown, the largest first row
+    /// (0: the page fits), rows shown
+    vscroll: usize,
+    vmax: usize,
+    vpage: usize,
+    /// the tall page is drawn here, then its visible rows are copied
+    vscr: Screen,
+    /// the process box has rows on screen this frame
+    procs_on_screen: bool,
+    press: Option<Press>,
+    /// the screen size of the last frame
+    scr_w: usize,
+    scr_h: usize,
 }
 
 pub struct App<'c> {
@@ -764,6 +813,8 @@ pub struct App<'c> {
     st: State<'c>,
     frames: u64,
     bytes_out: u64,
+    /// mouse reporting while the TUI runs (config `mouse`, --no-mouse)
+    mouse: bool,
 }
 
 impl<'c> State<'c> {
@@ -815,6 +866,20 @@ impl<'c> State<'c> {
             fleet: None,
             show_fleet: false,
             want_connect: false,
+            key_pend: Vec::with_capacity(input::KEY_PEND_MAX),
+            key_pend_ns: 0,
+            await_live: false,
+            pv: panels::PanelState::new(),
+            panels_flip: false,
+            hits: Hits::default(),
+            vscroll: 0,
+            vmax: 0,
+            vpage: 0,
+            vscr: Screen::default(),
+            procs_on_screen: false,
+            press: None,
+            scr_w: 0,
+            scr_h: 0,
         }
     }
 
@@ -881,6 +946,7 @@ impl<'c> State<'c> {
     fn switch_state(&mut self) -> Option<i64> {
         self.save_host();
         self.jobs.reset();
+        self.pv.reset();
         let since = self.restore_host(self.host_i);
         self.cached_at = since.unwrap_or(0);
         if since.is_none() {
@@ -940,8 +1006,14 @@ impl<'c> State<'c> {
         }
     }
 
+    /// A retry after a lost or failed connection (the status line says so):
+    /// keep saying it until data arrives, not a plain "loading…".
+    fn is_retry(&self) -> bool {
+        !self.status.is_empty() && self.loaded == Some(self.host_i)
+    }
+
     /// Subscribe on a fresh connection.
-    fn connected(&mut self, mut cn: Conn) {
+    fn connected(&mut self, mut cn: Conn, retry: bool) {
         self.reconnect_at_ns = 0;
         self.backoff_ms = 0;
         self.last_frame_ns = sys::mono_ns();
@@ -952,17 +1024,23 @@ impl<'c> State<'c> {
         let _ = cn.send(&b);
         self.conn = Some(cn);
         self.status.clear();
+        self.await_live = retry;
+        if retry {
+            let host = self.host_name().into_owned();
+            self.set_status(format_args!("reconnected; waiting for data from {host}…"));
+        }
         self.pend_live.clear();
     }
 
     /// Without a terminal (dump, tests): the whole connect sequence.
     fn connect_host(&mut self) {
         self.conn = None;
+        let retry = self.is_retry();
         let since = self.switch_state();
         let addr = self.hosts[self.host_i].addr.clone();
         match Conn::open(&addr) {
             Ok(cn) => {
-                self.connected(cn);
+                self.connected(cn, retry);
                 self.prefill(since);
                 self.apply_pend_live();
             }
@@ -983,12 +1061,13 @@ impl<'c> State<'c> {
         }
         let mut reg = Registry::new();
         let Ok(col) = Collector::new(&mut reg) else { return };
-        let mut l = Box::new(Local { reg, col, sample: Sample::new() });
+        let mut l = Box::new(Local { reg, col, sample: Sample::new(), procs: crate::procs::Scanner::new() });
         self.interval_s = self.cfg.interval;
         let mut ib = format!("host={}\nsource=local\n", sys::hostname());
         l.sample.reset(l.reg.count(), sys::now());
         l.col.sample(&mut l.reg, &mut l.sample);
         l.col.info(&mut ib);
+        let _ = writeln!(ib, "procs={}", l.procs.keys_text());
         if let Some(p) = self.cfg.price_per_kwh {
             let _ = write!(ib, "price_per_kwh={p}\ncurrency={}\n", self.cfg.currency);
         }
@@ -1011,6 +1090,23 @@ impl<'c> State<'c> {
         self.have_data = true;
         self.last_t = l.sample.t;
         self.push_hist();
+        self.local_panels();
+    }
+
+    /// Standalone mode: the process and sensors boxes from in-process readers.
+    fn local_panels(&mut self) {
+        let Some(l) = self.local.as_mut() else { return };
+        if !self.pv.want_procs && !self.pv.want_sensors {
+            return;
+        }
+        let cpu_w = self.dir.get("p.pkg").or_else(|| self.dir.get("p.apu.cpu"));
+        let l = &mut **l;
+        self.pv.local_refresh(&mut l.procs, &mut l.col, &l.reg, &l.sample, cpu_w);
+    }
+
+    /// Which boxes the btop layout has for this host.
+    fn box_opts(&self, has_power: bool) -> btop::Opts {
+        btop::Opts { has_gpu: false, has_power, procs: panels::supports_procs(&self.info), sensors: panels::supports_sensors(&self.info), flip: self.panels_flip }
     }
 
     /// Load history for every graphed series (the whole ring, or only the gap
@@ -1095,6 +1191,8 @@ impl<'c> State<'c> {
                 resp::INFO => self.info.set(&p),
                 resp::JOBS => self.jobs.on_jobs(&p),
                 resp::RESULT => self.on_result(&p),
+                proto::resp::PROCS => self.pv.on_procs(&p),
+                proto::resp::SENSORS => self.pv.on_sensors(&p),
                 _ => {}
             }
         }
@@ -1110,6 +1208,10 @@ impl<'c> State<'c> {
             self.last_t = t;
             self.have_data = true;
             self.cached_at = 0;
+            if self.await_live {
+                self.await_live = false;
+                self.status.clear();
+            }
             self.push_hist();
         }
     }
@@ -1275,21 +1377,66 @@ impl<'c> State<'c> {
     // ------------------------------------------------------------ keys
 
     /// Returns true when the screen needs a redraw.
-    fn on_keys(&mut self, keys: &[u8]) -> bool {
+    fn on_keys(&mut self, keys_in: &[u8]) -> bool {
+        // a lone ESC held from a read long ago was typed: drop it, so the
+        // next key is not read as alt+key
+        if self.key_pend.len() == 1 && sys::mono_ns().saturating_sub(self.key_pend_ns) > input::ESC_JOIN_NS {
+            self.key_pend.clear();
+        }
+        // a sequence cut by the previous read comes first
+        let joined: Vec<u8>;
+        let keys: &[u8] = if self.key_pend.is_empty() {
+            keys_in
+        } else {
+            let n = keys_in.len().min(input::KEY_PEND_MAX + input::READ_MAX - self.key_pend.len());
+            let mut j = std::mem::take(&mut self.key_pend);
+            j.extend_from_slice(&keys_in[..n]);
+            joined = j;
+            self.key_pend = Vec::with_capacity(input::KEY_PEND_MAX);
+            &joined
+        };
         let mut changed = false;
         let mut i = 0;
         while i < keys.len() {
-            let k = keys[i];
-            i += 1;
-            if k == 0x1b && i + 1 < keys.len() && keys[i] == b'[' {
-                let a = keys[i + 1];
-                i += 2;
-                match a {
-                    b'D' => self.scroll(1),
-                    b'C' => self.scroll(-1),
-                    b'Z' => self.prev_host(),
-                    _ => continue,
+            // a read that ends in ESC may have cut a sequence (a burst of
+            // wheel reports): keep the ESC for the next read, which joins it
+            // if it comes at once (a typed ESC does nothing either way)
+            if keys[i] == 0x1b && i + 1 == keys.len() {
+                self.key_pend.clear();
+                self.key_pend.push(0x1b);
+                self.key_pend_ns = sys::mono_ns();
+                break;
+            }
+            let (pk, len) = input::parse_key(&keys[i..]);
+            let k = match pk {
+                Key::Byte(b) => b,
+                Key::Mouse(m) => {
+                    i += len;
+                    changed |= self.on_mouse(m);
+                    continue;
                 }
+                Key::Incomplete => {
+                    // wait for the rest (terminals write a sequence at once,
+                    // so this is a read boundary, not a typed ESC)
+                    if len <= input::KEY_PEND_MAX {
+                        self.key_pend.clear();
+                        self.key_pend.extend_from_slice(&keys[i..i + len]);
+                    }
+                    break;
+                }
+                Key::Ignored => {
+                    i += len;
+                    continue;
+                }
+                Key::Csi { .. } | Key::Ss3(_) => {
+                    i += len;
+                    changed |= self.on_sequence(pk);
+                    continue;
+                }
+            };
+            i += len;
+            // process box sort keys (only those the host offers, only while shown)
+            if self.pv.want_procs && !self.show_jobs && !self.show_fleet && self.pv.on_key(k, &self.info) {
                 changed = true;
                 continue;
             }
@@ -1322,6 +1469,13 @@ impl<'c> State<'c> {
                     }
                 }
                 b's' | b'S' => self.net_sync = !self.net_sync,
+                b'o' | b'O' => {
+                    if self.style != ViewStyle::Btop || !self.panels_avail() {
+                        continue;
+                    }
+                    self.panels_flip = !self.panels_flip;
+                    self.pv.scroll = 0;
+                }
                 b'f' | b'F' => self.toggle_fleet(),
                 b'p' | b'P' => {
                     set_privacy((privacy() + 1) % 3);
@@ -1343,6 +1497,215 @@ impl<'c> State<'c> {
             changed = true;
         }
         changed
+    }
+
+    /// Arrows, shift-tab, page keys and Home/End; every other complete
+    /// sequence (F1, F2, modified arrows, ...) is ignored rather than read
+    /// as its bytes.
+    fn on_sequence(&mut self, key: Key) -> bool {
+        let (a, params, csi): (u8, &[u8], bool) = match key {
+            Key::Csi { params, fin } => (fin, params, true),
+            Key::Ss3(f) => (f, b"", false), // application cursor keys: ESC O C
+            _ => return false,
+        };
+        if params.is_empty() {
+            match a {
+                b'D' => self.scroll(1),
+                b'C' => self.scroll(-1),
+                b'Z' if csi => self.prev_host(),
+                b'A' => return self.nav(Nav::Up, false),
+                b'B' => return self.nav(Nav::Down, false),
+                b'H' => return self.nav(Nav::Home, true),
+                b'F' => return self.nav(Nav::End, true),
+                _ => return false,
+            }
+            return true;
+        }
+        if !csi {
+            return false;
+        }
+        // shift+arrows and shift+PgUp/PgDn: the page, never the process list
+        if params == b"1;2" && (a == b'A' || a == b'B') {
+            return self.nav(if a == b'A' { Nav::Up } else { Nav::Down }, true);
+        }
+        if a != b'~' {
+            return false;
+        }
+        match params {
+            b"5" => self.nav(Nav::PageUp, false),
+            b"6" => self.nav(Nav::PageDown, false),
+            b"5;2" => self.nav(Nav::PageUp, true),
+            b"6;2" => self.nav(Nav::PageDown, true),
+            b"1" | b"7" => self.nav(Nav::Home, true),
+            b"4" | b"8" => self.nav(Nav::End, true),
+            _ => false,
+        }
+    }
+
+    /// Scrolling by keys, wheel, swipe or a "more" count. The fleet view
+    /// scrolls by card rows. The host view: the process list when its box is
+    /// on screen (unless `page`), else the page when it is taller than the
+    /// window; at either end of the list, the page goes on (as nested scroll
+    /// areas do in a browser). True when something moved.
+    fn nav(&mut self, n: Nav, page: bool) -> bool {
+        if self.show_jobs {
+            return false;
+        }
+        if self.show_fleet {
+            let Some(f) = self.fleet.as_mut() else { return false };
+            let g = f.grid;
+            if !g.scrolls() {
+                return false;
+            }
+            let step = match n {
+                Nav::Up | Nav::Down => 1,
+                Nav::PageUp | Nav::PageDown => g.vis.max(2) - 1,
+                Nav::Home | Nav::End => g.rows,
+            };
+            let old = f.scroll;
+            f.scroll = match n {
+                Nav::Up | Nav::PageUp | Nav::Home => f.scroll.saturating_sub(step),
+                Nav::Down | Nav::PageDown | Nav::End => (f.scroll + step).min(g.max_first()),
+            };
+            return f.scroll != old;
+        }
+        if !page && self.pv.want_procs && self.procs_on_screen && n != Nav::Home && n != Nav::End {
+            let before = self.pv.scroll;
+            let pstep: isize = match n {
+                Nav::Up | Nav::Down => 1,
+                _ => (self.pv.visible.max(2) - 1) as isize,
+            };
+            self.pv.scroll_by(if n == Nav::Up || n == Nav::PageUp { -pstep } else { pstep });
+            if self.pv.scroll != before || self.vmax == 0 {
+                return true;
+            }
+        }
+        if self.vmax == 0 {
+            return false;
+        }
+        let step = match n {
+            Nav::Up | Nav::Down => 1,
+            Nav::PageUp | Nav::PageDown => self.vpage.max(2) - 1,
+            Nav::Home | Nav::End => self.vmax,
+        };
+        let old = self.vscroll;
+        self.vscroll = match n {
+            Nav::Up | Nav::PageUp | Nav::Home => self.vscroll.saturating_sub(step),
+            Nav::Down | Nav::PageDown | Nav::End => (self.vscroll + step).min(self.vmax),
+        };
+        self.vscroll != old
+    }
+
+    /// Wheel (and phone swipes, which arrive as wheel events): over the
+    /// process list it scrolls the list, elsewhere the page or the fleet. A
+    /// left click acts on release where it was pressed; a press that moves
+    /// is a drag, which scrolls like a swipe (finger up = down).
+    fn on_mouse(&mut self, m: Mouse) -> bool {
+        match m.ev {
+            Ev::WheelUp | Ev::WheelDown => {
+                let up = m.ev == Ev::WheelUp;
+                let dir = if up { Nav::Up } else { Nav::Down };
+                if self.show_fleet {
+                    return self.nav(dir, false);
+                }
+                let on_procs = self.hits.at(m.x, m.y) == Some(Act::Procs);
+                let mut moved = false;
+                for _ in 0..input::WHEEL_LINES {
+                    moved |= self.nav(dir, !on_procs);
+                }
+                moved
+            }
+            Ev::Press => {
+                if m.button != 0 {
+                    return false;
+                }
+                self.press = Some(Press { last_y: m.y, moved: false, acc: 0, target: self.hits.at(m.x, m.y) });
+                false
+            }
+            Ev::Drag => {
+                let Some(mut p) = self.press else { return false };
+                if m.button != 0 || m.y == p.last_y {
+                    return false;
+                }
+                let d = p.last_y as isize - m.y as isize;
+                p.last_y = m.y;
+                p.moved = true;
+                let r = self.drag_by(d, &mut p);
+                self.press = Some(p);
+                r
+            }
+            Ev::Release => {
+                let Some(p) = self.press.take() else { return false };
+                if p.moved {
+                    return false;
+                }
+                // a click: pressed and released on the same target
+                let Some(t) = p.target else { return false };
+                if self.hits.at(m.x, m.y) != Some(t) {
+                    return false;
+                }
+                self.act(t)
+            }
+            Ev::Move | Ev::Other => false,
+        }
+    }
+
+    /// Drag scrolling: the fleet by whole card rows, the page or the process
+    /// list (when the drag started on it) by lines.
+    fn drag_by(&mut self, d: isize, p: &mut Press) -> bool {
+        if self.show_fleet {
+            let Some(f) = self.fleet.as_ref() else { return false };
+            p.acc += d;
+            let rh = f.grid.row_h(0).max(1) as isize;
+            let mut moved = false;
+            while p.acc >= rh {
+                moved = self.nav(Nav::Down, false) || moved;
+                p.acc -= rh;
+            }
+            while p.acc <= -rh {
+                moved = self.nav(Nav::Up, false) || moved;
+                p.acc += rh;
+            }
+            return moved;
+        }
+        let on_procs = p.target == Some(Act::Procs);
+        let mut moved = false;
+        for _ in 0..d.unsigned_abs() {
+            moved = self.nav(if d > 0 { Nav::Down } else { Nav::Up }, !on_procs) || moved;
+        }
+        moved
+    }
+
+    /// A click on a target: the key it stands for, the host, or scrolling.
+    fn act(&mut self, a: Act) -> bool {
+        match a {
+            Act::Key(k) => self.on_keys(&[k]),
+            Act::Host(idx) => {
+                if idx >= self.hosts.len() {
+                    return false;
+                }
+                // as its number key does in the fleet view
+                if self.show_fleet {
+                    self.toggle_fleet();
+                }
+                if idx != self.host_i {
+                    self.host_i = idx;
+                    self.want_connect = true;
+                }
+                true
+            }
+            Act::Nav(n) => self.nav(n, true),
+            Act::Procs => false,
+        }
+    }
+
+    /// The host offers process or sensor lists and the btop layout at this
+    /// size can show them.
+    fn panels_avail(&self) -> bool {
+        if !panels::supports_procs(&self.info) && !panels::supports_sensors(&self.info) {
+            return false;
+        }
+        btop::kind_of(self.scr_w, self.scr_h) != btop::Kind::Ticker
     }
 
     /// Show or leave the fleet view; its connections are open only while
@@ -1392,7 +1755,11 @@ impl<'c> State<'c> {
             }
             return;
         }
-        self.offset = (self.offset + self.mode.span() / 2 * dir).max(0);
+        // no further back than the longest retention (the 15m tier: 10 years
+        // by default): beyond it there is never data
+        let t = &self.cfg.tiers;
+        let oldest = t.m15.retention.max(t.m1.retention).max(t.raw.retention).max(0);
+        self.offset = self.offset.saturating_add(self.mode.span() / 2 * dir).clamp(0, oldest);
         self.z_dirty = true;
     }
 
@@ -1739,15 +2106,22 @@ fn right_width(w: usize) -> usize {
 impl State<'_> {
     fn draw(&mut self, s: &mut Screen) {
         s.clear();
+        self.scr_w = s.w;
+        self.scr_h = s.h;
+        self.hits.clear();
+        // only the btop host view has a page taller than the window
+        self.vmax = 0;
+        self.vpage = 0;
+        self.procs_on_screen = false;
         let tiny = if self.style == ViewStyle::Btop && !self.show_jobs { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
         if tiny {
             s.text(0, 0, "vitals: too small", Style::DIM, s.w);
             return;
         }
         if self.show_fleet
-            && let Some(f) = self.fleet.as_ref()
+            && let Some(f) = self.fleet.as_mut()
         {
-            fleet::draw(f, s, &self.status);
+            fleet::draw(f, s, &self.status, Some(&mut self.hits));
             return;
         }
         if self.show_jobs {
@@ -1761,6 +2135,10 @@ impl State<'_> {
             // only); only judge once the host's info has arrived
             let tracked = self.info.get("host").map(|_| self.info.get("jobs").is_some());
             self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur);
+            // its footer, when drawn, starts with "j back"
+            if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("j back".chars()) {
+                self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'j'));
+            }
             return;
         }
         if self.style == ViewStyle::Btop && btop::fits(s.w, s.h) {
@@ -1849,30 +2227,60 @@ impl State<'_> {
         s.text(x, 0, &clock, Style::DIM, w.saturating_sub(x));
     }
 
-    fn footer(&self, s: &mut Screen, y: usize, w: usize) {
+    fn footer(&mut self, s: &mut Screen, y: usize, w: usize) {
         if y >= s.h {
             return;
         }
+        // a page taller than the window: rows above and below, kept in view
+        let up = if self.vscroll > 0 { sf!(24, "▲ {} rows", self.vscroll) } else { SBuf::new() };
+        let down = if self.vscroll < self.vmax { sf!(24, "▼ {} rows", self.vmax - self.vscroll) } else { SBuf::new() };
         if !self.status.is_empty() {
-            s.text(0, y, &self.status, Style::fg(Color::Yellow), w);
+            let segs = [Hint::new(&self.status).styled(Style::fg(Color::Yellow)), Hint::act(&up, Act::Nav(Nav::PageUp)), Hint::act(&down, Act::Nav(Nav::PageDown))];
+            input::hint_line(s, y, w, &segs, 1, Some(&mut self.hits));
             return;
         }
-        let off = if self.offset > 0 { sf!(32, " -{}h", self.offset.div_euclid(3600)) } else { SBuf::new() };
-        let hint = if self.hosts.len() > 1 { " · tab host" } else { "" };
-        let btop = self.style == ViewStyle::Btop;
-        let sty = if btop { "b classic" } else { "b btop" };
-        let sync = match (btop, self.net_sync) {
+        let m = self.mode.name();
+        let mode = if self.offset > 0 { sf!(32, "{m} -{}h", self.offset.div_euclid(3600)) } else { sf!(32, "{m}") };
+        let ivl = sf!(16, "{}s", self.interval_s);
+        let btop_ = self.style == ViewStyle::Btop;
+        let sync = match (btop_, self.net_sync) {
             (false, _) => "",
-            (true, true) => " · s unsync",
-            (true, false) => " · s sync",
+            (true, true) => "s unsync",
+            (true, false) => "s sync",
+        };
+        let o = if !(btop_ && self.panels_avail()) {
+            ""
+        } else if self.pv.want_procs || self.pv.want_sensors {
+            "o hide procs"
+        } else {
+            "o procs"
         };
         let pv = match privacy() {
-            0 => " · p privacy",
-            1 => " · p privacy:names",
-            _ => " · p privacy:all",
+            0 => "p privacy",
+            1 => "p privacy:names",
+            _ => "p privacy:all",
         };
-        let txt = sf!(256, "q quits · {}{off} · +/- zoom · ←→ scroll · {sty}{sync} · j jobs{hint}{pv} · {}s", self.mode.name(), self.interval_s);
-        s.text(0, y, &txt, Style::DIM, w);
+        let segs = [
+            Hint::new("q quits"),
+            Hint::new(&mode),
+            Hint::act("+", Act::Key(b'+')),
+            Hint::new("/").joined(),
+            Hint::act("-", Act::Key(b'-')).joined(),
+            Hint::new(" zoom").joined(),
+            Hint::act("←", Act::Key(b'h')),
+            Hint::act("→", Act::Key(b'l')).joined(),
+            Hint::new(" scroll").joined(),
+            Hint::act(if btop_ { "b classic" } else { "b btop" }, Act::Key(b'b')),
+            Hint::act(sync, Act::Key(b's')),
+            Hint::act(o, Act::Key(b'o')),
+            Hint::act(if self.hosts.len() > 1 { "tab host" } else { "" }, Act::Key(b'\t')),
+            Hint::act("j jobs", Act::Key(b'j')),
+            Hint::act(pv, Act::Key(b'p')),
+            Hint::new(&ivl),
+            Hint::act(&up, Act::Nav(Nav::PageUp)),
+            Hint::act(&down, Act::Nav(Nav::PageDown)),
+        ];
+        input::hint_line(s, y, w, &segs, segs.len() - 2, Some(&mut self.hits));
     }
 
     /// Lay out the k-th panel (cpu, each gpu, power, network, disk); None past the end.
@@ -2238,6 +2646,7 @@ impl App<'_> {
             return self.st.connect_host();
         }
         self.st.conn = None;
+        let retry = self.st.is_retry();
         let since = self.st.switch_state();
         self.st.connecting = true;
         self.paint_now();
@@ -2246,7 +2655,7 @@ impl App<'_> {
         self.st.connecting = false;
         match res {
             Ok(cn) => {
-                self.st.connected(cn);
+                self.st.connected(cn, retry);
                 self.paint_now();
                 self.st.prefill(since);
                 self.st.apply_pend_live();
@@ -2257,9 +2666,12 @@ impl App<'_> {
 
     fn run(&mut self) -> io::Result<()> {
         let mut t = term::Term::default();
+        t.mouse = self.mouse;
         t.enter();
         self.st.tty = true;
+        term::set_active(Some(&t));
         let r = self.run_loop(&t);
+        term::set_active(None);
         t.leave();
         r
     }
@@ -2274,7 +2686,7 @@ impl App<'_> {
         let mut dirty = true;
         let mut last_age_s = 0;
         let mut stdout = io::stdout();
-        let mut kb = [0u8; 64];
+        let mut kb = [0u8; input::READ_MAX];
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
             let (w, h) = t.size();
@@ -2294,6 +2706,11 @@ impl App<'_> {
             }
             if (self.st.cached_at != 0 || self.st.jobs.cached_at != 0 || self.st.show_fleet) && sys::now() != last_age_s {
                 last_age_s = sys::now(); // the "cached Ns ago" label ticks
+                dirty = true;
+            }
+            if term::REDRAW_ALL.swap(false, Ordering::Relaxed) {
+                // back from ^Z: the terminal was in another state meanwhile
+                self.scr.invalidate();
                 dirty = true;
             }
             if dirty {
@@ -2331,6 +2748,9 @@ impl App<'_> {
             }
             if rev(0) & libc::POLLIN != 0 {
                 let n = term::read_fd(0, &mut kb);
+                if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue; // ^Z and back, a resize
+                }
                 if n <= 0 {
                     break;
                 }
@@ -2392,12 +2812,18 @@ impl App<'_> {
             {
                 self.st.jobs.maybe_request(cn);
             }
+            if !self.st.show_jobs
+                && !self.st.show_fleet
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                self.st.pv.maybe_request(cn, &self.st.info, self.st.interval_s);
+            }
         }
         Ok(())
     }
 
     /// Render one frame as text (tests and screenshots).
-    fn dump(&mut self, spec: &str, ansi: bool) -> io::Result<()> {
+    fn dump(&mut self, spec: &str, ansi: bool, keys: Option<&[u8]>, scroll: usize) -> io::Result<()> {
         let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
         self.scr.resize(w, h);
         let st = &mut self.st;
@@ -2435,6 +2861,60 @@ impl App<'_> {
             }
         }
         st.draw(&mut self.scr);
+        // --scroll N: card rows (fleet) or page rows (host view) scrolled
+        if scroll > 0 {
+            if st.show_fleet {
+                if let Some(f) = st.fleet.as_mut() {
+                    f.scroll = scroll;
+                }
+            } else {
+                st.vscroll = scroll;
+            }
+            st.draw(&mut self.scr);
+        }
+        // --keys: keys pressed before the screenshot (o, sort keys, arrows,
+        // mouse reports such as "\e[<65;10;5M" for a wheel step down)
+        if let Some(ks) = keys {
+            let mut i = 0;
+            while i < ks.len() {
+                let n = input::parse_key(&ks[i..]).1.max(1).min(ks.len() - i);
+                st.on_keys(&ks[i..i + n]);
+                if std::mem::take(&mut st.want_connect) {
+                    st.connect_host();
+                }
+                st.draw(&mut self.scr);
+                i += n;
+            }
+        }
+        // the process and sensors boxes ask once they are on screen
+        if !st.show_fleet && !st.show_jobs && (st.pv.want_procs || st.pv.want_sensors) {
+            if st.local.is_some() {
+                st.local_panels();
+                if st.pv.want_procs {
+                    std::thread::sleep(std::time::Duration::from_secs(1)); // a second scan: rates
+                    st.local_panels();
+                }
+            } else if let Some(cn) = st.conn.as_mut() {
+                st.pv.maybe_request(cn, &st.info, st.interval_s);
+                let t_end = sys::mono_ns() + 4_000_000_000;
+                loop {
+                    let pv = &st.pv;
+                    let waiting = (pv.want_procs && panels::supports_procs(&st.info) && (!pv.have_procs || pv.hdr.window == 0.0)) || (pv.want_sensors && panels::supports_sensors(&st.info) && !pv.have_sensors);
+                    if !waiting || sys::mono_ns() >= t_end {
+                        break;
+                    }
+                    let Some(cn) = st.conn.as_mut() else { break };
+                    match cn.fill(200) {
+                        Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => break,
+                        _ => {}
+                    }
+                    st.drain_frames();
+                    let Some(cn) = st.conn.as_mut() else { break };
+                    st.pv.maybe_request(cn, &st.info, st.interval_s); // rates: a second answer
+                }
+            }
+            st.draw(&mut self.scr);
+        }
         let mut out = io::BufWriter::new(io::stdout().lock());
         let mut line: Vec<u8> = Vec::with_capacity(w * 64);
         for y in 0..h {
@@ -2500,13 +2980,13 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if opts.fleet {
         st.toggle_fleet();
     }
-    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0 };
+    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse };
     if let Some(d) = dump {
         if d.zoom > 0 {
             app.st.mode = Mode::ALL[(d.zoom as usize).min(4)];
         }
         app.st.show_jobs = d.jobs;
-        return app.dump(&d.spec, d.ansi);
+        return app.dump(&d.spec, d.ansi, d.keys.as_deref(), d.scroll);
     }
     let t0 = sys::mono_ns();
     app.run()?;
@@ -2695,5 +3175,373 @@ mod tests {
         assert!(all.contains("disk1"), "{all}");
         assert!(!all.contains("nvme0n1"), "{all}");
         assert!(all.contains("▼4.0M ▲8.0M"), "{all}");
+    }
+
+    // ------------------------------------------------ keys, mouse, scrolling
+
+    use btop::tests::{fake_panels, fake_state, screen_has};
+
+    fn screen_row(s: &Screen, y: usize) -> String {
+        s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect()
+    }
+
+    fn click(st: &mut State, s: &mut Screen, x: usize, y: usize) -> bool {
+        let mut changed = st.on_keys(format!("\x1b[<0;{};{}M", x + 1, y + 1).as_bytes());
+        changed = st.on_keys(format!("\x1b[<0;{};{}m", x + 1, y + 1).as_bytes()) || changed;
+        st.draw(s);
+        changed
+    }
+
+    fn hit_of(st: &State, a: Act) -> Option<input::Hit> {
+        st.hits.items.iter().copied().find(|h| h.act == a)
+    }
+
+    struct PrivacyGuard(u8);
+    impl Drop for PrivacyGuard {
+        fn drop(&mut self) {
+            set_privacy(self.0);
+        }
+    }
+
+    #[test]
+    fn escape_sequences_are_parsed_whole() {
+        use input::parse_key;
+        assert!(matches!(parse_key(b"\x1bOQ").0, Key::Ss3(b'Q')));
+        assert_eq!(parse_key(b"\x1bOQq").1, 3);
+        let (k, n) = parse_key(b"\x1b[1;2Cx");
+        assert_eq!(n, 6);
+        assert!(matches!(k, Key::Csi { params: b"1;2", fin: b'C' }));
+        assert_eq!(parse_key(b"\x1b[15~").1, 5);
+        assert!(matches!(parse_key(b"\x1b[1;").0, Key::Incomplete));
+        assert!(matches!(parse_key(b"\x1bO").0, Key::Incomplete));
+        assert_eq!(parse_key(b"\x1bq").1, 2); // alt+q: not q
+        assert_eq!(parse_key(b"\x1b\x1b[C").1, 1);
+        assert!(matches!(parse_key(b"q").0, Key::Byte(b'q')));
+    }
+
+    #[test]
+    fn f1_f2_and_modified_arrows_are_not_read_as_their_bytes() {
+        // regression: F1 (ESC O P) cycled privacy, F2 (ESC O Q) quit and
+        // shift+right (ESC [ 1 ; 2 C) switched to host 2
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into() });
+        st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into() });
+        let priv0 = privacy();
+        let _g = PrivacyGuard(priv0);
+        for seq in [&b"\x1bOP"[..], b"\x1bOQ", b"\x1bOS", b"\x1b[1;2C", b"\x1b[1;5C", b"\x1b[15~", b"\x1b[2~", b"\x1b[1;2D"] {
+            st.on_keys(seq);
+            assert_eq!(privacy(), priv0);
+            assert!(!st.quit);
+            assert_eq!(st.host_i, 0);
+            assert_eq!(st.mode, Mode::Live);
+            assert!(!st.net_sync);
+        }
+        // a sequence split across two reads is still one key
+        st.on_keys(b"\x1b[1;");
+        st.on_keys(b"2Q");
+        assert!(!st.quit);
+        assert_eq!(privacy(), priv0);
+        // plain arrows still work (left scrolls back), also in application mode
+        st.on_keys(b"\x1b[D");
+        assert_eq!(st.mode, Mode::H1);
+        st.mode = Mode::Live;
+        st.on_keys(b"\x1bOD");
+        assert_eq!(st.mode, Mode::H1);
+        st.on_keys(b"q");
+        assert!(st.quit);
+    }
+
+    #[test]
+    fn after_a_reconnect_the_status_says_so_until_data_arrives() {
+        // regression: the status line was cleared on reconnect, so a stalled
+        // daemon showed a plain "loading…"
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        // a daemon that accepts and never answers
+        let path = format!("/tmp/vitals-rs-test-stall-{}.sock", std::process::id());
+        let _ = std::fs::remove_file(&path);
+        let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        st.hosts[0].addr = path.clone();
+        st.loaded = Some(0);
+        st.have_data = true;
+        st.conn_lost("went silent");
+        st.connect_host();
+        assert!(st.conn.is_some());
+        assert!(st.status.contains("waiting for data"), "{}", st.status);
+        // the first live frame clears it
+        let mut lb = [0u8; 10];
+        lb[..8].copy_from_slice(&1_800_000_000i64.to_le_bytes());
+        st.on_live(&lb);
+        assert!(st.status.is_empty());
+        // a host switch (not a retry) starts with an empty status line
+        st.set_status(format_args!("x"));
+        st.loaded = Some(1);
+        st.connect_host();
+        assert!(st.status.is_empty(), "{}", st.status);
+        st.conn = None;
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn scrolling_back_stops_at_the_longest_retention() {
+        // regression: h / left moved the window back without bound
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        st.mode = Mode::Mo1;
+        for _ in 0..1000 {
+            st.scroll(1);
+        }
+        assert_eq!(st.offset, cfg.tiers.m15.retention);
+        st.scroll(-1);
+        assert!(st.offset < cfg.tiers.m15.retention);
+        for _ in 0..1000 {
+            st.scroll(-1);
+        }
+        assert_eq!(st.offset, 0);
+    }
+
+    #[test]
+    fn mouse_reports_sgr_and_legacy_releases_big_coordinates_split_reads() {
+        use input::parse_key;
+        let m = |b: &[u8]| match parse_key(b).0 {
+            Key::Mouse(m) => m,
+            k => panic!("{k:?}"),
+        };
+        // SGR press, release (final m), wheel, drag; 1-based in, 0-based out
+        let (k, n) = parse_key(b"\x1b[<0;12;5Mq");
+        assert_eq!(n, 10);
+        assert!(matches!(k, Key::Mouse(Mouse { ev: Ev::Press, button: 0, x: 11, y: 4 })));
+        assert_eq!(m(b"\x1b[<0;12;5m"), Mouse { ev: Ev::Release, button: 0, x: 11, y: 4 });
+        assert_eq!(m(b"\x1b[<64;1;1M").ev, Ev::WheelUp);
+        assert_eq!(m(b"\x1b[<65;1;1M").ev, Ev::WheelDown);
+        assert_eq!(m(b"\x1b[<69;1;1M").ev, Ev::WheelDown); // with shift
+        assert_eq!(m(b"\x1b[<32;3;8M"), Mouse { ev: Ev::Drag, button: 0, x: 2, y: 7 });
+        assert_eq!(m(b"\x1b[<2;3;8m").ev, Ev::Release); // right button
+        // coordinates past 223 (where legacy reports end)
+        assert_eq!(m(b"\x1b[<0;300;250M"), Mouse { ev: Ev::Press, button: 0, x: 299, y: 249 });
+        // malformed reports are dropped whole, never typed
+        for b in [&b"\x1b[<0;1M"[..], b"\x1b[<0;1;2;3M", b"\x1b[<;1;1M", b"\x1b[<99999999999;1;1M"] {
+            let (k, n) = parse_key(b);
+            assert!(matches!(k, Key::Ignored));
+            assert_eq!(n, b.len());
+        }
+        assert!(matches!(parse_key(b"\x1b[<0;12").0, Key::Incomplete));
+        // legacy (X10): ESC [ M and three bytes + 32; release is button 3
+        let (k, n) = parse_key(&[0x1b, b'[', b'M', 32, 32 + 10, 32 + 5, b'z']);
+        assert_eq!(n, 6);
+        assert!(matches!(k, Key::Mouse(Mouse { ev: Ev::Press, button: 0, x: 9, y: 4 })));
+        assert_eq!(m(&[0x1b, b'[', b'M', 35, 33, 33]).ev, Ev::Release);
+        assert_eq!(m(&[0x1b, b'[', b'M', 97, 33, 33]).ev, Ev::WheelDown);
+        assert!(matches!(parse_key(&[0x1b, b'[', b'M', 32]).0, Key::Incomplete));
+        assert!(matches!(parse_key(b"\x1b[M").0, Key::Incomplete));
+    }
+
+    #[test]
+    fn mouse_reports_never_act_as_keys_split_or_in_bursts() {
+        // coordinates are digits ('1'-'9' open hosts), 'q', 'p', ...: a report
+        // cut by a read or a whole burst of them must not type any of it
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into() });
+        let priv0 = privacy();
+        let _g = PrivacyGuard(priv0);
+        let mut s = Screen::default();
+        s.resize(120, 40);
+        st.draw(&mut s);
+        // split anywhere inside an SGR report
+        let rep = b"\x1b[<65;21;13M";
+        for cut in 1..rep.len() {
+            st.on_keys(&rep[..cut]);
+            st.on_keys(&rep[cut..]);
+            assert_eq!(st.key_pend.len(), 0);
+        }
+        // legacy report whose bytes are 'q', '2' and 'p'
+        let leg = [0x1b, b'[', b'M', b'q', b'2', b'p'];
+        for cut in 1..leg.len() {
+            st.on_keys(&leg[..cut]);
+            st.on_keys(&leg[cut..]);
+        }
+        // a burst cut by a full read right after an ESC
+        let mut burst = vec![b'x'; input::READ_MAX]; // filler that does nothing
+        let mut n = 0;
+        while n + rep.len() <= burst.len() {
+            burst[n..n + rep.len()].copy_from_slice(rep);
+            n += rep.len();
+        }
+        *burst.last_mut().unwrap() = 0x1b;
+        st.on_keys(&burst);
+        assert_eq!(st.key_pend.len(), 1);
+        st.on_keys(&rep[1..]);
+        assert_eq!(st.key_pend.len(), 0);
+        assert!(!st.quit);
+        assert_eq!(privacy(), priv0);
+        assert_eq!(st.host_i, 0);
+        // a typed ESC is dropped when the next key comes later: that key works
+        st.on_keys(b"\x1b");
+        assert_eq!(st.key_pend.len(), 1);
+        st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
+        st.on_keys(b"p");
+        assert_eq!(privacy(), (priv0 + 1) % 3);
+    }
+
+    #[test]
+    fn clicks_sort_tags_footer_keys_nothing_else_drags_do_not_click() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, true);
+        fake_panels(&mut st);
+        let priv0 = privacy();
+        let _g = PrivacyGuard(priv0);
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        st.draw(&mut s);
+        // sort tags in the process box's border: a click sorts as the key does
+        let m = hit_of(&st, Act::Key(b'm')).expect("sort tag");
+        assert!(m.y < s.h - 1);
+        assert!(click(&mut st, &mut s, m.x + 1, m.y));
+        assert_eq!(st.pv.key, crate::procs::Key::Mem);
+        // footer hints: privacy, then the btop/classic switch
+        let ph = hit_of(&st, Act::Key(b'p')).expect("privacy hint");
+        assert_eq!(ph.y, s.h - 1);
+        assert!(click(&mut st, &mut s, ph.x, ph.y));
+        assert_eq!(privacy(), (priv0 + 1) % 3);
+        // a drag that starts on a hint is not a click
+        let bh = hit_of(&st, Act::Key(b'b')).expect("style hint");
+        st.on_keys(b"\x1b[<0;1;1M");
+        st.on_keys(format!("\x1b[<0;{};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m", bh.x + 1, bh.y + 1, bh.x + 1, bh.y, bh.x + 1, bh.y + 1).as_bytes());
+        assert_eq!(st.style, ViewStyle::Btop);
+        // pressed on one hint, released on another: nothing
+        st.on_keys(format!("\x1b[<0;{};{}M\x1b[<0;{};{}m", bh.x + 1, bh.y + 1, ph.x + 1, ph.y + 1).as_bytes());
+        assert_eq!(st.style, ViewStyle::Btop);
+        assert!(click(&mut st, &mut s, bh.x, bh.y));
+        assert_eq!(st.style, ViewStyle::Classic);
+        // "q quits" and plain text are not click targets; right clicks do nothing
+        assert!(!click(&mut st, &mut s, 0, 54));
+        assert!(!st.quit);
+        assert!(!click(&mut st, &mut s, 100, 27));
+        let bh2 = hit_of(&st, Act::Key(b'b')).expect("style hint");
+        st.on_keys(format!("\x1b[<2;{};{}M\x1b[<2;{};{}m", bh2.x + 1, bh2.y + 1, bh2.x + 1, bh2.y + 1).as_bytes());
+        assert_eq!(st.style, ViewStyle::Classic);
+    }
+
+    #[test]
+    fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        for i in 1..30 {
+            st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into() });
+        }
+        st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
+        st.show_fleet = true;
+        let mut s = Screen::default();
+        s.resize(80, 24);
+        st.draw(&mut s);
+        let f = |st: &State| -> (usize, fleet::Grid) {
+            let f = st.fleet.as_ref().unwrap();
+            (f.scroll, f.grid)
+        };
+        let (sc, g) = f(&st);
+        assert!(g.scrolls());
+        assert_eq!(sc, 0);
+        // wheel down: one card row; ↓ one more; PgDn a page; End; Home
+        st.on_keys(b"\x1b[<65;10;10M");
+        assert_eq!(f(&st).0, 1);
+        st.on_keys(b"\x1b[B");
+        assert_eq!(f(&st).0, 2);
+        st.on_keys(b"\x1b[6~");
+        assert_eq!(f(&st).0, 2 + g.vis - 1);
+        st.on_keys(b"\x1b[F");
+        assert_eq!(f(&st).0, g.max_first());
+        assert!(!st.on_keys(b"\x1b[<65;10;10M")); // at the end: nothing moves
+        st.on_keys(b"\x1b[H");
+        assert_eq!(f(&st).0, 0);
+        // a drag up of a card row's height scrolls one row (a finger swipe)
+        let rh = g.row_h(0);
+        st.on_keys(format!("\x1b[<0;5;{}M\x1b[<32;5;{}M\x1b[<0;5;{}m", rh + 2, 2, 2).as_bytes());
+        assert_eq!(f(&st).0, 1);
+        assert!(st.show_fleet); // the drag did not open a card
+        // the "▼ N more" count pages down
+        st.draw(&mut s);
+        let more = hit_of(&st, Act::Nav(Nav::PageDown)).expect("more count");
+        assert!(click(&mut st, &mut s, more.x, more.y));
+        assert_eq!(f(&st).0, 1 + g.vis - 1);
+        // a click on the last card opens that host (past 9: no number key)
+        st.on_keys(b"\x1b[F");
+        st.draw(&mut s);
+        let last = st.hosts.len() - 1;
+        let card = hit_of(&st, Act::Host(last)).expect("card");
+        assert!(click(&mut st, &mut s, card.x + 2, card.y + 1));
+        assert!(!st.show_fleet);
+        assert_eq!(st.host_i, last);
+    }
+
+    #[test]
+    fn host_view_a_narrow_window_too_short_for_every_box_scrolls_the_page() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, true);
+        fake_panels(&mut st);
+        let mut s = Screen::default();
+        // everything fits: the page does not scroll, keys behave as before
+        for (w, h) in [(40, 80), (50, 100), (200, 55), (120, 40), (100, 30)] {
+            s.resize(w, h);
+            st.draw(&mut s);
+            assert_eq!(st.vmax, 0, "{w}x{h}");
+            assert!(!st.on_keys(b"\x1b[H"));
+            assert!(!st.on_keys(b"\x1b[1;2B"));
+        }
+        // phone portrait, short: a page taller than the window
+        s.resize(60, 40);
+        st.vscroll = 0;
+        st.draw(&mut s);
+        assert!(st.vmax > 0);
+        assert_eq!(st.vpage, 39);
+        let foot = screen_row(&s, 39);
+        assert!(foot.contains('▼') && !foot.contains('▲'), "{foot}");
+        // the wheel outside the process box scrolls the page by 3 rows
+        assert!(st.on_keys(b"\x1b[<65;5;3M"));
+        assert_eq!(st.vscroll, 3);
+        assert!(st.on_keys(b"\x1b[<64;5;3M"));
+        assert_eq!(st.vscroll, 0);
+        assert!(!st.on_keys(b"\x1b[<64;5;3M")); // at the top: nothing
+        // End / Home, shift+arrows, shift+PgDn
+        st.on_keys(b"\x1b[F");
+        assert_eq!(st.vscroll, st.vmax);
+        st.draw(&mut s);
+        let foot2 = screen_row(&s, 39);
+        assert!(foot2.contains('▲') && !foot2.contains('▼'), "{foot2}");
+        st.on_keys(b"\x1b[H");
+        assert_eq!(st.vscroll, 0);
+        st.on_keys(b"\x1b[1;2B");
+        assert_eq!(st.vscroll, 1);
+        st.on_keys(b"\x1b[6;2~");
+        assert_eq!(st.vscroll, (1 + 38).min(st.vmax));
+        st.on_keys(b"\x1b[H");
+        st.draw(&mut s);
+        // the process box is off screen: ↓ and PgDn scroll the page
+        assert!(!st.procs_on_screen);
+        st.on_keys(b"\x1b[B");
+        assert_eq!(st.vscroll, 1);
+        assert_eq!(st.pv.scroll, 0);
+        // scrolled to it: the wheel over the box scrolls the list, ↓ too
+        st.on_keys(b"\x1b[F");
+        st.draw(&mut s);
+        assert!(st.procs_on_screen);
+        let pr = hit_of(&st, Act::Procs).expect("process box");
+        assert!(st.on_keys(format!("\x1b[<65;{};{}M", pr.x + 3, pr.y + 2).as_bytes()));
+        assert_eq!(st.pv.scroll, 3);
+        assert_eq!(st.vscroll, st.vmax);
+        st.on_keys(b"\x1b[B");
+        assert_eq!(st.pv.scroll, 4);
+        // at the top of the list, ↑ goes on to the page
+        st.on_keys(b"\x1b[A\x1b[A\x1b[A\x1b[A");
+        assert_eq!(st.pv.scroll, 0);
+        assert_eq!(st.vscroll, st.vmax);
+        st.on_keys(b"\x1b[A");
+        assert_eq!(st.vscroll, st.vmax - 1);
+        // sort tags scrolled out of view are not clickable
+        st.on_keys(b"\x1b[H");
+        st.draw(&mut s);
+        assert!(hit_of(&st, Act::Key(b'm')).is_none());
+        assert!(screen_has(&s, "cpu"));
     }
 }

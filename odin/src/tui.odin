@@ -445,6 +445,151 @@ Tui_Local :: struct {
 	reg:    Registry,
 	col:    Collector,
 	sample: Sample,
+	procs:  Proc_Scanner,
+}
+
+// ---------------------------------------------------------------- clicks
+
+// Scrolling that keys, the wheel, swipes and the "more" counts share.
+Nav :: enum {
+	Up,
+	Down,
+	Page_Up,
+	Page_Down,
+	Home,
+	End,
+}
+
+Act_Kind :: enum {
+	None,
+	Key, // v: the key
+	Host, // v: host index
+	Nav, // v: Nav
+	Procs, // the process list: the wheel scrolls it; a click does nothing
+}
+
+// What a click does. Every target is something on screen with a key
+// equivalent: a key, a host (its number key or tab), or scrolling.
+Act :: struct {
+	kind: Act_Kind,
+	v:    int,
+}
+
+Hit :: struct {
+	x, y, w, h: int,
+	act:        Act,
+}
+
+HITS_MAX :: 320
+
+// The clickable areas of the last frame, in screen cells. A page taller
+// than the window is drawn with dy rows scrolled away and clip_h rows shown:
+// areas are moved and cut to what is on screen.
+Hits :: struct {
+	items:  [HITS_MAX]Hit,
+	n:      int,
+	dy:     int,
+	clip_h: int,
+}
+
+hits_clear :: proc(h: ^Hits) {
+	h.n = 0
+	h.dy = 0
+	h.clip_h = max(int)
+}
+
+// Returns whether any of it is on screen.
+hits_add :: proc(h: ^Hits, x, y, w, hh: int, act: Act) -> bool {
+	if w <= 0 || hh <= 0 || h.n == HITS_MAX do return false
+	top := max(y, h.dy)
+	bot := min(y + hh, h.clip_h > max(int) - h.dy ? max(int) : h.dy + h.clip_h)
+	if bot <= top do return false
+	h.items[h.n] = Hit{x, top - h.dy, w, bot - top, act}
+	h.n += 1
+	return true
+}
+
+// The topmost area at (x, y): later areas (tags in a border) are on top of
+// earlier ones (the box). Kind .None when nothing is there.
+hits_at :: proc(h: ^Hits, x, y: int) -> Act {
+	for i := h.n - 1; i >= 0; i -= 1 {
+		t := h.items[i]
+		if x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h do return t.act
+	}
+	return {}
+}
+
+hits_has :: proc(h: ^Hits, act: Act) -> bool {
+	for t in h.items[:h.n] do if t.act == act do return true
+	return false
+}
+
+// A footer hint ("b classic"); with an action it is clickable. join: no
+// " · " before it ("+/- zoom" is "+", "/", "-", " zoom"). st nil: dim.
+Hint :: struct {
+	t:    string,
+	act:  Act,
+	join: bool,
+	st:   Maybe(Style),
+}
+
+// Hints joined by " · " on row y. Hints from pin on (scroll counts) are kept
+// in view: when the line is too long they are right-aligned and the others
+// are cut before them.
+hint_line :: proc(s: ^Screen, y, w: int, segs: []Hint, pin: int, hits: ^Hits) {
+	if y >= s.h || w <= 0 do return
+	SEP :: " · "
+	total, pinned := 0, 0
+	any := false
+	for sg, i in segs {
+		if len(sg.t) == 0 do continue
+		total += ulen(sg.t) + (any && !sg.join ? 3 : 0)
+		if i >= pin do pinned += ulen(sg.t) + 3
+		any = true
+	}
+	split := total > w && pinned > 0 && pinned < w
+	x := 0
+	first := true
+	// out of room: nothing more before the pinned part (no hint after a gap,
+	// no "→" without its "←")
+	full := false
+	for sg, i in segs {
+		if len(sg.t) == 0 do continue
+		if split && i >= pin && x < w - pinned + 3 {
+			// the pinned part starts at its right-aligned place
+			x = w - pinned + 3
+			first = true
+			full = false
+		}
+		if full do continue
+		lim := split && i < pin ? w - pinned : w
+		if !first && !sg.join {
+			// no separator without some of the hint after it
+			if x + 3 >= lim {
+				full = true
+				continue
+			}
+			x += scr_text(s, x, y, SEP, ST_DIM, lim - x)
+		}
+		first = false
+		if x >= lim {
+			full = true
+			continue
+		}
+		n := scr_text(s, x, y, sg.t, sg.st.? or_else ST_DIM, lim - x)
+		if sg.act.kind != .None && hits != nil && n == ulen(sg.t) do hits_add(hits, x, y, n, 1, sg.act)
+		x += n
+		if n < ulen(sg.t) do full = true
+	}
+}
+
+// A left-button press: a click on release if it did not move, a drag
+// (touch scrolling) if it did.
+Press :: struct {
+	x, y, last_y: int,
+	moved:        bool,
+	acc:          int,
+	target:       Act,
 }
 
 App :: struct {
@@ -500,6 +645,33 @@ App :: struct {
 	pend_live:       [dynamic]u8,
 	fleet:           ^Fleet,
 	show_fleet:      bool,
+	// an escape sequence cut at the end of a read
+	key_pend:        [KEY_PEND_MAX]u8,
+	key_pend_len:    int,
+	// when a lone ESC at the end of a read was held back
+	key_pend_ns:     u64,
+	// the status line says "reconnected; waiting for data" until a live
+	// frame arrives
+	await_live:      bool,
+	// process and sensors boxes (btop view): answers and key state
+	pv:              Panel_State,
+	// `o`: the process/sensors boxes off where they are on by default (wide,
+	// narrow, strip) and on where they are off (medium)
+	panels_flip:     bool,
+	// clickable areas of the last frame
+	hits:            Hits,
+	// host view page taller than the window (narrow btop layouts that would
+	// drop or squeeze boxes): first row shown, the largest first row (0: the
+	// page fits), rows shown
+	vscroll:         int,
+	vmax:            int,
+	vpage:           int,
+	// the tall page is drawn here, then its visible rows are copied
+	vscr:            Screen,
+	// the process box has rows on screen this frame
+	procs_on_screen: bool,
+	press:           Press,
+	have_press:      bool,
 }
 
 app_status :: proc(app: ^App) -> string {return string(app.status_buf[:app.status_len])}
@@ -631,6 +803,7 @@ restore_host :: proc(app: ^App, i: int) -> Maybe(i64) {
 app_switch_state :: proc(app: ^App) -> Maybe(i64) {
 	save_host(app)
 	jobs_reset(&app.jobs)
+	pv_reset(&app.pv)
 	since := restore_host(app, app.host_i)
 	s, have := since.?
 	app.cached_at = have ? s : 0
@@ -666,6 +839,9 @@ conn_close :: proc(app: ^App) {
 
 app_connect_host :: proc(app: ^App) {
 	conn_close(app)
+	// a retry after a lost or failed connection (the status line says so):
+	// keep saying it until data arrives, not a plain "loading…"
+	retry := app.status_len > 0 && app.loaded == app.host_i
 	since := app_switch_state(app)
 	app.connecting = true
 	paint_now(app)
@@ -704,6 +880,8 @@ app_connect_host :: proc(app: ^App) {
 	frame_end(&b, at)
 	conn_send(app.conn, buf_items(&b))
 	app.status_len = 0
+	app.await_live = retry
+	if retry do app_set_status(app, "reconnected; waiting for data from %s…", app_host_name(app))
 	clear(&app.pend_live)
 	app.connecting = false
 	paint_now(app)
@@ -722,7 +900,6 @@ schedule_reconnect :: proc(app: ^App) -> u64 {
 	return app.backoff_ms / 1000
 }
 
-@(private = "file")
 conn_lost :: proc(app: ^App, why: string) {
 	conn_close(app)
 	wait := schedule_reconnect(app)
@@ -739,6 +916,7 @@ start_local :: proc(app: ^App) {
 		free(l)
 		return
 	}
+	procs_init(&l.procs)
 	app.local = l
 	app.interval_s = max(app.cfg.interval, 1)
 	hb: [128]u8
@@ -748,6 +926,7 @@ start_local :: proc(app: ^App) {
 	sample_reset(&l.sample, reg_count(&l.reg), now())
 	collector_sample(&l.col, &l.sample)
 	collector_info(&l.col, &ib)
+	buf_string(&ib, tprintf("procs=%s\n", procs_keys_text(&l.procs)))
 	if p, ok := app.cfg.price_per_kwh.?; ok do buf_string(&ib, tprintf("price_per_kwh=%s\ncurrency=%s\n", fmt_float(p, -1), app.cfg.currency))
 	buf_string(&ib, tprintf("baseline_watts=%s\npsu_efficiency=%s\n", fmt_float(app.cfg.baseline_watts, -1), fmt_float(app.cfg.psu_efficiency, -1)))
 	tinfo_set(&app.info, string(buf_items(&ib)))
@@ -759,6 +938,7 @@ stop_local :: proc(app: ^App) {
 	collector_destroy(&l.col)
 	reg_destroy(&l.reg)
 	sample_destroy(&l.sample)
+	procs_destroy(&l.procs)
 	free(l)
 	app.local = nil
 }
@@ -780,6 +960,22 @@ local_sample :: proc(app: ^App) {
 	app.last_t = l.sample.t
 	push_derived(app, app_derive(app, app_look(app)))
 	tracks_push(app.tracks, app_look(app))
+	local_panels(app)
+}
+
+// Standalone mode: the process and sensors boxes from in-process readers.
+local_panels :: proc(app: ^App) {
+	l := app.local
+	if l == nil do return
+	if !app.pv.want_procs && !app.pv.want_sensors do return
+	cpu_w := dir_get(app.dir, "p.pkg")
+	if cpu_w == nil do cpu_w = dir_get(app.dir, "p.apu.cpu")
+	pv_local_refresh(&app.pv, &l.procs, &l.col, &l.sample, cpu_w)
+}
+
+// Which boxes the btop layout has for this host.
+app_box_opts :: proc(app: ^App, has_power: bool) -> Box_Opts {
+	return {has_power = has_power, procs = supports_procs(&app.info), sensors = supports_sensors(&app.info), flip = app.panels_flip}
 }
 
 // Fill the live rings from the daemon's recent raw history (or only the gap
@@ -883,6 +1079,10 @@ drain_frames :: proc(app: ^App) {
 			jobs_on_jobs(&app.jobs, fr.payload)
 		case RESP_RESULT:
 			on_result(app, fr.payload)
+		case RESP_PROCS:
+			pv_on_procs(&app.pv, fr.payload)
+		case RESP_SENSORS:
+			pv_on_sensors(&app.pv, fr.payload)
 		}
 	}
 }
@@ -935,6 +1135,10 @@ app_on_live :: proc(app: ^App, p: []u8) -> bool {
 	app.last_t = t
 	app.have_data = true
 	app.cached_at = 0
+	if app.await_live {
+		app.await_live = false
+		app.status_len = 0
+	}
 	d := app_derive(app, app_look(app))
 	push_derived(app, d)
 	tracks_push(app.tracks, app_look(app))
@@ -1057,9 +1261,23 @@ app_loading_msg :: proc(app: ^App) -> (string, bool) {
 	return "loading…", true
 }
 
+KEY_PEND_MAX :: 32
+// bytes per read of the terminal (a burst of wheel reports is ~16 each)
+READ_MAX :: 1024
+// lines a wheel step (or a phone swipe's step) scrolls the host view
+WHEEL_LINES :: 3
+// a lone ESC and the read after it are one sequence within this time
+ESC_JOIN_NS :: 50_000_000
+
+// the terminal set up by app_run (restored by the signal and panic paths)
+tui_active_term: ^Term
+// set on SIGCONT: repaint every cell
+tui_redraw_all := false
+
+SIGWINCH :: posix.Signal(28)
+
 @(private = "file")
-on_signal :: proc "c" (sig: posix.Signal) {
-	if sig == .SIGTERM do tui_quit = true
+wake :: proc "contextless" () {
 	if tui_wake_fd >= 0 {
 		x := u8('x')
 		posix.write(tui_wake_fd, &x, 1)
@@ -1067,19 +1285,98 @@ on_signal :: proc "c" (sig: posix.Signal) {
 }
 
 @(private = "file")
+on_signal :: proc "c" (sig: posix.Signal) {
+	if sig != SIGWINCH do tui_quit = true // TERM, INT, HUP, QUIT
+	wake()
+}
+
+// ^Z: give the terminal back (mouse reporting off, main screen, the saved
+// mode), stop as the default action would, and take it again on fg. When
+// the stop is discarded (an orphaned process group) the terminal is taken
+// back at once.
+@(private = "file")
+on_tstp :: proc "c" (sig: posix.Signal) {
+	if tui_active_term != nil do term_leave(tui_active_term)
+	act: posix.sigaction_t
+	act.sa_handler = auto_cast posix.SIG_DFL
+	posix.sigaction(.SIGTSTP, &act, nil)
+	set: posix.sigset_t
+	posix.sigemptyset(&set)
+	posix.sigaddset(&set, .SIGTSTP)
+	posix.sigprocmask(.UNBLOCK, &set, nil)
+	posix.raise(.SIGTSTP) // stops here until fg
+	act.sa_handler = on_tstp
+	posix.sigaction(.SIGTSTP, &act, nil)
+	retake()
+}
+
+// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+// terminal again if it was given back.
+@(private = "file")
+on_cont :: proc "c" (sig: posix.Signal) {
+	retake()
+}
+
+@(private = "file")
+retake :: proc "contextless" () {
+	if t := tui_active_term; t != nil && !t.active do term_enter_tty(t, bool(posix.isatty(t.fd_out)))
+	tui_redraw_all = true
+	wake()
+}
+
+// A crash (a failed bounds check traps): restore the terminal, then die of
+// the same signal.
+@(private = "file")
+on_crash :: proc "c" (sig: posix.Signal) {
+	tui_emergency_restore()
+	dfl: posix.sigaction_t
+	dfl.sa_handler = auto_cast posix.SIG_DFL
+	posix.sigaction(sig, &dfl, nil)
+	posix.raise(sig)
+}
+
+// Leave the TUI's terminal modes (mouse reporting first) from a signal or
+// panic path; nothing when the TUI is not running.
+tui_emergency_restore :: proc "contextless" () {
+	if tui_active_term != nil do term_leave(tui_active_term)
+}
+
+// A panic or failed assertion: the terminal first, then the default report.
+@(private = "file")
+tui_assertion_failure :: proc(prefix, message: string, loc: runtime.Source_Code_Location) -> ! {
+	tui_emergency_restore()
+	runtime.default_assertion_failure_proc(prefix, message, loc)
+}
+
+@(private = "file")
+install_signals :: proc() {
+	act: posix.sigaction_t
+	act.sa_handler = on_signal
+	for sg in ([?]posix.Signal{SIGWINCH, .SIGTERM, .SIGINT, .SIGHUP, .SIGQUIT}) do posix.sigaction(sg, &act, nil)
+	act.sa_handler = on_tstp
+	posix.sigaction(.SIGTSTP, &act, nil)
+	act.sa_handler = on_cont
+	posix.sigaction(.SIGCONT, &act, nil)
+	act.sa_handler = on_crash
+	for sg in ([?]posix.Signal{.SIGSEGV, .SIGBUS, .SIGILL, .SIGFPE, .SIGABRT, .SIGTRAP}) do posix.sigaction(sg, &act, nil)
+}
+
+@(private = "file")
 app_run :: proc(app: ^App) {
 	term_enter(&app.t)
 	app.tty = true
-	defer term_leave(&app.t)
+	tui_active_term = &app.t
+	context.assertion_failure_proc = tui_assertion_failure
+	defer {
+		tui_active_term = nil
+		term_leave(&app.t)
+	}
 	if posix.pipe(&app.wake) == .OK {
 		tui_wake_fd = app.wake[1]
-		act: posix.sigaction_t
-		act.sa_handler = on_signal
-		posix.sigaction(posix.Signal(28), &act, nil)
-		posix.sigaction(.SIGTERM, &act, nil)
 		set_nonblock(app.wake[1], true)
 		set_nonblock(app.wake[0], true)
 	}
+	install_signals()
 	app_connect_host(app)
 	next_local_ns := mono_ns() + 300 * 1_000_000
 	dirty := true
@@ -1101,6 +1398,12 @@ app_run :: proc(app: ^App) {
 		}
 		if (app.cached_at != 0 || app.jobs.cached_at != 0 || app.show_fleet) && now() != last_age_s {
 			last_age_s = now()
+			dirty = true
+		}
+		if tui_redraw_all {
+			// back from ^Z: the terminal was in another state meanwhile
+			tui_redraw_all = false
+			app.scr.full = true
 			dirty = true
 		}
 		if dirty {
@@ -1133,8 +1436,9 @@ app_run :: proc(app: ^App) {
 		// the terminal went away: leave instead of spinning
 		if pfds[0].revents & {.HUP, .ERR, .NVAL} != {} && .IN not_in pfds[0].revents do break
 		if .IN in pfds[0].revents {
-			kb: [64]u8
+			kb: [READ_MAX]u8
 			n := posix.read(0, &kb[0], len(kb))
+			if n < 0 && posix.errno() == .EINTR do continue // ^Z and back, a resize
 			if n <= 0 do break
 			if on_keys(app, kb[:n]) do dirty = true
 		}
@@ -1181,6 +1485,7 @@ app_run :: proc(app: ^App) {
 			dirty = true
 		}
 		if app.show_jobs && app.conn != nil do jobs_maybe_request(&app.jobs, app.conn)
+		if !app.show_jobs && !app.show_fleet && app.conn != nil do pv_maybe_request(&app.pv, app.conn, &app.info, app.interval_s)
 	}
 }
 
@@ -1191,24 +1496,61 @@ graph_width :: proc(app: ^App) -> int {
 }
 
 // Returns true when the screen needs a redraw.
-@(private = "file")
-on_keys :: proc(app: ^App, keys: []u8) -> bool {
+on_keys :: proc(app: ^App, keys_in: []u8) -> bool {
+	// a sequence cut by the previous read comes first
+	jb: [KEY_PEND_MAX + READ_MAX]u8
+	keys := keys_in
+	// a lone ESC held from a read long ago was typed: drop it, so the next
+	// key is not read as alt+key
+	if app.key_pend_len == 1 && sat_sub_u64(mono_ns(), app.key_pend_ns) > ESC_JOIN_NS do app.key_pend_len = 0
+	if app.key_pend_len > 0 {
+		n := min(len(keys_in), len(jb) - app.key_pend_len)
+		copy(jb[:], app.key_pend[:app.key_pend_len])
+		copy(jb[app.key_pend_len:], keys_in[:n])
+		keys = jb[:app.key_pend_len + n]
+		app.key_pend_len = 0
+	}
+	i := 0
 	changed := false
-	for i := 0; i < len(keys); i += 1 {
-		k := keys[i]
-		if k == 0x1b && i + 2 < len(keys) && keys[i + 1] == '[' {
-			a := keys[i + 2]
-			i += 2
-			switch a {
-			case 'D':
-				scroll(app, 1)
-			case 'C':
-				scroll(app, -1)
-			case 'Z':
-				prev_host(app)
-			case:
-				continue
+	for i < len(keys) {
+		// a read that ends in ESC may have cut a sequence (a burst of wheel
+		// reports): keep the ESC for the next read, which joins it if it
+		// comes at once (a typed ESC does nothing either way)
+		if keys[i] == 0x1b && i + 1 == len(keys) {
+			app.key_pend[0] = 0x1b
+			app.key_pend_len = 1
+			app.key_pend_ns = mono_ns()
+			break
+		}
+		pk := parse_key(keys[i:])
+		k: u8
+		switch pk.kind {
+		case .Byte:
+			k = pk.b
+		case .Mouse:
+			i += pk.len
+			if on_mouse(app, pk.mouse) do changed = true
+			continue
+		case .Incomplete:
+			// wait for the rest (terminals write a sequence at once, so this
+			// is a read boundary, not a typed ESC)
+			if pk.len <= KEY_PEND_MAX {
+				copy(app.key_pend[:], keys[i:i + pk.len])
+				app.key_pend_len = pk.len
 			}
+			i = len(keys)
+			continue
+		case .Ignored:
+			i += pk.len
+			continue
+		case .Csi, .Ss3:
+			i += pk.len
+			if on_sequence(app, pk) do changed = true
+			continue
+		}
+		i += pk.len
+		// process box sort keys (only those the host offers, only while shown)
+		if app.pv.want_procs && !app.show_jobs && !app.show_fleet && pv_on_key(&app.pv, k, &app.info) {
 			changed = true
 			continue
 		}
@@ -1241,6 +1583,10 @@ on_keys :: proc(app: ^App, keys: []u8) -> bool {
 			if app.mode != .Live do app.z_dirty = true
 		case 's', 'S':
 			app.net_sync = !app.net_sync
+		case 'o', 'O':
+			if app.style != .Btop || !panels_avail(app) do continue
+			app.panels_flip = !app.panels_flip
+			app.pv.scroll = 0
 		case 'f', 'F':
 			toggle_fleet(app)
 		case 'p', 'P':
@@ -1260,6 +1606,196 @@ on_keys :: proc(app: ^App, keys: []u8) -> bool {
 		changed = true
 	}
 	return changed
+}
+
+// Arrows, shift-tab, page keys and Home/End; every other complete sequence
+// (F1, F2, modified arrows, ...) is ignored rather than read as its bytes.
+@(private = "file")
+on_sequence :: proc(app: ^App, key: Parsed_Key) -> bool {
+	a := key.final
+	params := key.params
+	if len(params) == 0 {
+		switch a {
+		case 'D':
+			scroll(app, 1)
+		case 'C':
+			scroll(app, -1)
+		case 'Z':
+			if key.kind != .Csi do return false
+			prev_host(app)
+		case 'A':
+			return app_nav(app, .Up, false)
+		case 'B':
+			return app_nav(app, .Down, false)
+		case 'H':
+			return app_nav(app, .Home, true)
+		case 'F':
+			return app_nav(app, .End, true)
+		case:
+			return false
+		}
+		return true
+	}
+	if key.kind != .Csi do return false
+	// shift+arrows and shift+PgUp/PgDn: the page, never the process list
+	if params == "1;2" && (a == 'A' || a == 'B') do return app_nav(app, a == 'A' ? .Up : .Down, true)
+	if a != '~' do return false
+	switch params {
+	case "5":
+		return app_nav(app, .Page_Up, false)
+	case "6":
+		return app_nav(app, .Page_Down, false)
+	case "5;2":
+		return app_nav(app, .Page_Up, true)
+	case "6;2":
+		return app_nav(app, .Page_Down, true)
+	case "1", "7":
+		return app_nav(app, .Home, true)
+	case "4", "8":
+		return app_nav(app, .End, true)
+	}
+	return false
+}
+
+// Scrolling by keys, wheel, swipe or a "more" count. The fleet view scrolls
+// by card rows. The host view: the process list when its box is on screen
+// (unless page), else the page when it is taller than the window; at either
+// end of the list, the page goes on (as nested scroll areas do in a
+// browser). True when something moved.
+app_nav :: proc(app: ^App, n: Nav, page: bool) -> bool {
+	if app.show_jobs do return false
+	if app.show_fleet {
+		f := app.fleet
+		if f == nil do return false
+		g := f.grid
+		if !grid_scrolls(g) do return false
+		step := 1
+		#partial switch n {
+		case .Page_Up, .Page_Down:
+			step = max(g.vis, 2) - 1
+		case .Home, .End:
+			step = g.rows
+		}
+		old := f.scroll
+		if n == .Up || n == .Page_Up || n == .Home {
+			f.scroll = max(f.scroll - step, 0)
+		} else {
+			f.scroll = min(f.scroll + step, grid_max_first(g))
+		}
+		return f.scroll != old
+	}
+	if !page && app.pv.want_procs && app.procs_on_screen && n != .Home && n != .End {
+		before := app.pv.scroll
+		pstep := n == .Up || n == .Down ? 1 : max(app.pv.visible, 2) - 1
+		pv_scroll_by(&app.pv, n == .Up || n == .Page_Up ? -pstep : pstep)
+		if app.pv.scroll != before || app.vmax == 0 do return true
+	}
+	if app.vmax == 0 do return false
+	step := 1
+	#partial switch n {
+	case .Page_Up, .Page_Down:
+		step = max(app.vpage, 2) - 1
+	case .Home, .End:
+		step = app.vmax
+	}
+	old := app.vscroll
+	if n == .Up || n == .Page_Up || n == .Home {
+		app.vscroll = max(app.vscroll - step, 0)
+	} else {
+		app.vscroll = min(app.vscroll + step, app.vmax)
+	}
+	return app.vscroll != old
+}
+
+// Wheel (and phone swipes, which arrive as wheel events): over the process
+// list it scrolls the list, elsewhere the page or the fleet. A left click
+// acts on release where it was pressed; a press that moves is a drag, which
+// scrolls like a swipe (finger up = down).
+on_mouse :: proc(app: ^App, m: Mouse) -> bool {
+	switch m.ev {
+	case .Wheel_Up, .Wheel_Down:
+		up := m.ev == .Wheel_Up
+		if app.show_fleet do return app_nav(app, up ? .Up : .Down, false)
+		on_procs := hits_at(&app.hits, m.x, m.y).kind == .Procs
+		moved := false
+		for _ in 0 ..< WHEEL_LINES do if app_nav(app, up ? .Up : .Down, !on_procs) do moved = true
+		return moved
+	case .Press:
+		if m.button != 0 do return false
+		app.press = Press{x = m.x, y = m.y, last_y = m.y, target = hits_at(&app.hits, m.x, m.y)}
+		app.have_press = true
+		return false
+	case .Drag:
+		if !app.have_press do return false
+		p := &app.press
+		if m.button != 0 || m.y == p.last_y do return false
+		d := p.last_y - m.y
+		p.last_y = m.y
+		p.moved = true
+		return drag_by(app, d, p)
+	case .Release:
+		if !app.have_press do return false
+		app.have_press = false
+		p := app.press
+		if p.moved do return false
+		// a click: pressed and released on the same target
+		if p.target.kind == .None do return false
+		r := hits_at(&app.hits, m.x, m.y)
+		if r.kind == .None || r != p.target do return false
+		return app_act(app, p.target)
+	case .Move, .Other:
+	}
+	return false
+}
+
+// Drag scrolling: the fleet by whole card rows, the page or the process
+// list (when the drag started on it) by lines.
+@(private = "file")
+drag_by :: proc(app: ^App, d: int, p: ^Press) -> bool {
+	if app.show_fleet {
+		f := app.fleet
+		if f == nil do return false
+		p.acc += d
+		rh := max(grid_row_h(f.grid, 0), 1)
+		moved := false
+		for ; p.acc >= rh; p.acc -= rh do moved = app_nav(app, .Down, false) || moved
+		for ; p.acc <= -rh; p.acc += rh do moved = app_nav(app, .Up, false) || moved
+		return moved
+	}
+	on_procs := p.target.kind == .Procs
+	moved := false
+	for _ in 0 ..< abs(d) do moved = app_nav(app, d > 0 ? .Down : .Up, !on_procs) || moved
+	return moved
+}
+
+// A click on a target: the key it stands for, the host, or scrolling.
+app_act :: proc(app: ^App, a: Act) -> bool {
+	switch a.kind {
+	case .Key:
+		kb := [1]u8{u8(a.v)}
+		return on_keys(app, kb[:])
+	case .Host:
+		idx := a.v
+		if idx >= len(app.hosts) do return false
+		// as its number key does in the fleet view
+		if app.show_fleet do toggle_fleet(app)
+		if idx != app.host_i {
+			app.host_i = idx
+			app_connect_host(app)
+		}
+		return true
+	case .Nav:
+		return app_nav(app, Nav(a.v), true)
+	case .Procs, .None:
+	}
+	return false
+}
+
+// The host offers process or sensor lists and the btop layout at this size
+// can show them.
+panels_avail :: proc(app: ^App) -> bool {
+	if !supports_procs(&app.info) && !supports_sensors(&app.info) do return false
+	return bt_kind_of(app.scr.w, app.scr.h) != .Ticker
 }
 
 // Show or leave the fleet view; its connections are open only while shown.
@@ -1309,7 +1845,10 @@ scroll :: proc(app: ^App, dir: int) {
 		return
 	}
 	span := tui_mode_span[app.mode]
-	app.offset = max(0, app.offset + (span / 2) * i64(dir))
+	// no further back than the longest retention (the 15m tier: 10 years by
+	// default): beyond it there is never data
+	oldest := max(app.cfg.tiers.m15.retention, app.cfg.tiers.m1.retention, app.cfg.tiers.raw.retention)
+	app.offset = clamp(sat_add(app.offset, sat_mul(span / 2, i64(dir))), 0, max(oldest, 0))
 	app.z_dirty = true
 }
 
@@ -1318,13 +1857,18 @@ scroll :: proc(app: ^App, dir: int) {
 app_draw :: proc(app: ^App) {
 	s := &app.scr
 	scr_clear(s)
+	hits_clear(&app.hits)
+	// only the btop host view has a page taller than the window
+	app.vmax = 0
+	app.vpage = 0
+	app.procs_on_screen = false
 	tiny := app.style == .Btop && !app.show_jobs ? (s.w < 16 || s.h < 2) : (s.w < 20 || s.h < 5)
 	if tiny {
 		scr_text(s, 0, 0, "vitals: too small", ST_DIM, s.w)
 		return
 	}
 	if app.show_fleet && app.fleet != nil {
-		fleet_draw(app.fleet, s, app_status(app))
+		fleet_draw(app.fleet, s, app_status(app), &app.hits)
 		return
 	}
 	if app.show_jobs {
@@ -1344,6 +1888,13 @@ app_draw :: proc(app: ^App) {
 			tracked = j
 		}
 		jobs_draw(&app.jobs, s, app_host_name(app), app.conn != nil, tracked)
+		// its footer, when drawn, starts with "j back"
+		if s.w >= 6 {
+			row := s.back[(s.h - 1) * s.w:][:6]
+			ok := true
+			for ch, k in "j back" do ok = ok && row[k].ch == ch
+			if ok do hits_add(&app.hits, 0, s.h - 1, 6, 1, {kind = .Key, v = 'j'})
+		}
 		return
 	}
 	if app.style == .Btop && bt_fits(s.w, s.h) {
@@ -1377,32 +1928,178 @@ app_clock :: proc(app: ^App) -> string {
 app_footer :: proc(app: ^App, y: int, w: int) {
 	s := &app.scr
 	if y >= s.h do return
+	// a page taller than the window: rows above and below, kept in view
+	up := app.vscroll > 0 ? tprintf("▲ %d rows", app.vscroll) : ""
+	down := app.vscroll < app.vmax ? tprintf("▼ %d rows", app.vmax - app.vscroll) : ""
 	if app.status_len > 0 {
-		scr_text(s, 0, y, app_status(app), st_fgc(.Yellow), w)
+		segs := [?]Hint{{t = app_status(app), st = st_fgc(.Yellow)}, {t = up, act = {.Nav, int(Nav.Page_Up)}}, {t = down, act = {.Nav, int(Nav.Page_Down)}}}
+		hint_line(s, y, w, segs[:], 1, &app.hits)
 		return
 	}
 	m := tui_mode_name[app.mode]
-	off := app.offset > 0 ? tprintf(" -%dh", app.offset / 3600) : ""
-	hosts_hint := len(app.hosts) > 1 ? " · tab host" : ""
-	sty := app.style == .Btop ? "b classic" : "b btop"
-	sync_hint := app.style == .Btop ? (app.net_sync ? " · s unsync" : " · s sync") : ""
-	priv := tui_privacy == 0 ? " · p privacy" : tui_privacy == 1 ? " · p privacy:names" : " · p privacy:all"
-	txt := tprintf("q quits · %s%s · +/- zoom · ←→ scroll · %s%s · j jobs%s%s · %ds", m, off, sty, sync_hint, hosts_hint, priv, app.interval_s)
-	scr_text(s, 0, y, txt, ST_DIM, w)
+	mode := app.offset > 0 ? tprintf("%s -%dh", m, app.offset / 3600) : m
+	btop := app.style == .Btop
+	sync := !btop ? "" : app.net_sync ? "s unsync" : "s sync"
+	procs := !(btop && panels_avail(app)) ? "" : app.pv.want_procs || app.pv.want_sensors ? "o hide procs" : "o procs"
+	priv := tui_privacy == 0 ? "p privacy" : tui_privacy == 1 ? "p privacy:names" : "p privacy:all"
+	K :: proc(k: u8) -> Act {return {.Key, int(k)}}
+	segs := [?]Hint {
+		{t = "q quits"},
+		{t = mode},
+		{t = "+", act = K('+')},
+		{t = "/", join = true},
+		{t = "-", act = K('-'), join = true},
+		{t = " zoom", join = true},
+		{t = "←", act = K('h')},
+		{t = "→", act = K('l'), join = true},
+		{t = " scroll", join = true},
+		{t = btop ? "b classic" : "b btop", act = K('b')},
+		{t = sync, act = K('s')},
+		{t = procs, act = K('o')},
+		{t = len(app.hosts) > 1 ? "tab host" : "", act = K('\t')},
+		{t = "j jobs", act = K('j')},
+		{t = priv, act = K('p')},
+		{t = tprintf("%ds", app.interval_s)},
+		{t = up, act = {.Nav, int(Nav.Page_Up)}},
+		{t = down, act = {.Nav, int(Nav.Page_Down)}},
+	}
+	hint_line(s, y, w, segs[:], len(segs) - 2, &app.hits)
+}
+
+// ---------------------------------------------------------------- keys
+
+Key_Kind :: enum {
+	Byte,
+	Csi, // ESC [ params final
+	Ss3, // ESC O final (F1-F4, application-mode arrows)
+	Mouse, // a mouse report (SGR ESC [ < b ; x ; y M/m, or legacy ESC [ M b x y)
+	Ignored, // alt+key, a lone ESC, a malformed sequence: skipped
+	Incomplete, // ESC [ or ESC O whose end is not in this read
+}
+
+Parsed_Key :: struct {
+	kind:   Key_Kind,
+	len:    int,
+	b:      u8,
+	params: string,
+	final:  u8,
+	mouse:  Mouse,
+}
+
+Mouse_Ev :: enum {
+	Press,
+	Release,
+	Drag,
+	Move,
+	Wheel_Up,
+	Wheel_Down,
+	Other,
+}
+
+// A mouse report. Coordinates are 0-based cells; wheel events (and the
+// swipes of phone terminals, which arrive as wheel events) have no release.
+Mouse :: struct {
+	ev:     Mouse_Ev,
+	// 0 left, 1 middle, 2 right (press, release, drag)
+	button: u8,
+	x, y:   int,
+}
+
+// From the button byte (cb, already minus 32 in legacy reports), 1-based
+// coordinates and, for SGR, whether the final was 'm'.
+mouse_decode :: proc(cb: u32, x1, y1: int, released: bool) -> Mouse {
+	x := max(x1 - 1, 0)
+	y := max(y1 - 1, 0)
+	btn := u8(cb & 3)
+	if cb & 64 != 0 && cb & 128 == 0 {
+		ev: Mouse_Ev = btn == 0 ? .Wheel_Up : btn == 1 ? .Wheel_Down : .Other // horizontal wheel
+		return {ev = ev, x = x, y = y}
+	}
+	if cb & 128 != 0 do return {ev = .Other, x = x, y = y} // buttons 8-11
+	if cb & 32 != 0 do return {ev = btn == 3 ? .Move : .Drag, button = btn, x = x, y = y}
+	if released do return {ev = .Release, button = btn, x = x, y = y}
+	// legacy reports say "released" with button 3, not which one
+	if btn == 3 do return {ev = .Release, x = x, y = y}
+	return {ev = .Press, button = btn, x = x, y = y}
+}
+
+// "<b;x;y" with final M (press, drag, wheel) or m (release).
+@(private = "file")
+parse_sgr_mouse :: proc(params: string, final: u8) -> (Mouse, bool) {
+	if len(params) < 2 || params[0] != '<' do return {}, false
+	rest := params[1:]
+	v: [3]u32
+	for k in 0 ..< 3 {
+		part, ok := strings.split_iterator(&rest, ";")
+		if !ok || len(part) == 0 do return {}, false
+		n, okn := parse_uint(part)
+		if !okn || n > u64(max(u32)) do return {}, false
+		v[k] = u32(n)
+	}
+	if len(rest) > 0 || strings.has_suffix(params, ";") do return {}, false
+	return mouse_decode(v[0], int(v[1]), int(v[2]), final == 'm'), true
+}
+
+// The next key in b (non-empty) and its length in bytes. Complete CSI and
+// SS3 sequences are one key, so F2 (ESC O Q) is not ESC, O, Q; mouse reports
+// are one key, so their coordinates are never read as keys.
+parse_key :: proc(b: []u8) -> Parsed_Key {
+	if b[0] != 0x1b do return {kind = .Byte, b = b[0], len = 1}
+	if len(b) == 1 do return {kind = .Ignored, len = 1}
+	switch b[1] {
+	case '[':
+		// legacy (X10) mouse: ESC [ M and three bytes, each value + 32
+		if len(b) >= 3 && b[2] == 'M' {
+			if len(b) < 6 do return {kind = .Incomplete, len = len(b)}
+			if b[3] < 32 || b[4] <= 32 || b[5] <= 32 do return {kind = .Ignored, len = 6}
+			return {kind = .Mouse, mouse = mouse_decode(u32(b[3] - 32), int(b[4] - 32), int(b[5] - 32), false), len = 6}
+		}
+		i := 2
+		for i < len(b) && b[i] >= 0x30 && b[i] <= 0x3f do i += 1 // parameters
+		pend := i
+		for i < len(b) && b[i] >= 0x20 && b[i] <= 0x2f do i += 1 // intermediates
+		if i == len(b) do return {kind = .Incomplete, len = len(b)}
+		if b[i] >= 0x40 && b[i] <= 0x7e {
+			params := string(b[2:pend])
+			if len(params) > 0 && params[0] == '<' && (b[i] == 'M' || b[i] == 'm') {
+				// a malformed report is dropped whole, never typed
+				if m, ok := parse_sgr_mouse(params, b[i]); ok do return {kind = .Mouse, mouse = m, len = i + 1}
+				return {kind = .Ignored, len = i + 1}
+			}
+			return {kind = .Csi, params = params, final = b[i], len = i + 1}
+		}
+		return {kind = .Ignored, len = i} // broken: drop what was read
+	case 'O':
+		i := 2
+		for i < len(b) && ((b[i] >= '0' && b[i] <= '9') || b[i] == ';') do i += 1 // modifiers
+		if i == len(b) do return {kind = .Incomplete, len = len(b)}
+		if b[i] >= 0x40 && b[i] <= 0x7e do return {kind = .Ss3, final = i == 2 ? b[i] : 0, len = i + 1}
+		return {kind = .Ignored, len = i}
+	case 0x1b:
+		// ESC ESC [ C (alt+arrow): the second ESC starts the sequence
+		return {kind = .Ignored, len = 1}
+	}
+	return {kind = .Ignored, len = 2} // alt+key
+}
+
+// WxH for --dump: at most 900x1000; 0x0 is an empty frame.
+parse_dump_size :: proc(spec: string) -> (int, int, bool) {
+	x := strings.index_byte(spec, 'x')
+	if x < 0 do return 0, 0, false
+	w, ok1 := parse_uint(spec[:x])
+	h, ok2 := parse_uint(spec[x + 1:])
+	if !ok1 || !ok2 || w > 900 || h > 1000 do return 0, 0, false
+	return int(w), int(h), true
 }
 
 // ---------------------------------------------------------------- dump
 
 // Render one frame as plain text (testing/screenshots): `vitals --dump 120x40`.
 @(private = "file")
-dump :: proc(app: ^App, spec: string, ansi: bool) -> bool {
-	x := strings.index_byte(spec, 'x')
-	if x < 0 do return false
-	w, ok1 := parse_uint(spec[:x])
-	h, ok2 := parse_uint(spec[x + 1:])
-	// as Zig: 0x0 prints an empty frame; over 900x1000 is not a terminal
-	if !ok1 || !ok2 || w > 900 || h > 1000 do return false
-	scr_resize(&app.scr, int(w), int(h))
+dump :: proc(app: ^App, spec: string, ansi: bool, keys: string, scroll_n: int) -> bool {
+	w, h, ok := parse_dump_size(spec)
+	if !ok do return false
+	scr_resize(&app.scr, w, h)
 	if !app.show_fleet do app_connect_host(app)
 	out := out_make(1)
 	defer out_destroy(&out)
@@ -1433,6 +2130,50 @@ dump :: proc(app: ^App, spec: string, ansi: bool) -> bool {
 		}
 	}
 	app_draw(app)
+	// --scroll N: card rows (fleet) or page rows (host view) scrolled
+	if scroll_n > 0 {
+		if app.show_fleet {
+			if app.fleet != nil do app.fleet.scroll = scroll_n
+		} else {
+			app.vscroll = scroll_n
+		}
+		app_draw(app)
+	}
+	// --keys: keys pressed before the screenshot (o, sort keys, arrows,
+	// mouse reports such as "\e[<65;10;5M" for a wheel step down)
+	if len(keys) > 0 {
+		ks := transmute([]u8)keys
+		for i := 0; i < len(ks); {
+			n := parse_key(ks[i:]).len
+			on_keys(app, ks[i:i + n])
+			app_draw(app)
+			i += n
+		}
+	}
+	// the process and sensors boxes ask once they are on screen
+	if !app.show_fleet && !app.show_jobs && (app.pv.want_procs || app.pv.want_sensors) {
+		if app.local != nil {
+			local_panels(app)
+			if app.pv.want_procs {
+				sleep_ms(1000) // a second scan: rates
+				local_panels(app)
+			}
+		} else if app.conn != nil {
+			pv_maybe_request(&app.pv, app.conn, &app.info, app.interval_s)
+			t_end := mono_ns() + 4000 * 1_000_000
+			pending :: proc(app: ^App) -> bool {
+				p := &app.pv
+				return (p.want_procs && supports_procs(&app.info) && (!p.have_procs || p.hdr.window == 0)) || (p.want_sensors && supports_sensors(&app.info) && !p.have_sensors)
+			}
+			for app.conn != nil && mono_ns() < t_end && pending(app) {
+				e := conn_fill(app.conn, 200)
+				if e == .Closed || e == .Corrupt do break
+				drain_frames(app)
+				pv_maybe_request(&app.pv, app.conn, &app.info, app.interval_s) // rates: a second answer
+			}
+		}
+		app_draw(app)
+	}
 	sb := strings.builder_make(context.temp_allocator)
 	for y in 0 ..< app.scr.h {
 		strings.builder_reset(&sb)
@@ -1477,6 +2218,22 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 		eprintf("vitals: the TUI needs a terminal (use --dump WxH for text output)\n")
 		posix.exit(2)
 	}
+	// as Zig: a bad size is refused before anything connects
+	if have_dump {
+		if _, _, ok := parse_dump_size(dump_spec); !ok {
+			eprintf("vitals: bad --dump size '%s' (want WxH)\n", dump_spec)
+			posix.exit(2)
+		}
+	}
+	dump_scroll := 0
+	if sc, ok := args_opt(args, "--scroll").?; ok {
+		v, ok2 := parse_uint(sc)
+		if !ok2 {
+			eprintf("vitals: --scroll takes a number of rows\n")
+			posix.exit(2)
+		}
+		dump_scroll = int(min(v, 1 << 30))
+	}
 	dump_zoom := 0
 	if z, ok := args_opt(args, "--zoom").?; ok {
 		// as Zig: an unparsable level is 0; past the last mode is an error
@@ -1501,7 +2258,8 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 	app.tracks = tracks_new()
 	app.z_dirty = true
 	jobs_init(&app.jobs)
-	app.t = Term{fd_in = 0, fd_out = 1}
+	app.t = Term{fd_in = 0, fd_out = 1, mouse = cfg.mouse && !args_flag(args, "--no-mouse")}
+	pv_init(&app.pv)
 	app.style = cfg.style == "classic" ? .Classic : .Btop
 	app.mem_split = cfg.mem_graphs == "split"
 	app.cache_ttl = cfg.cache_ttl
@@ -1536,7 +2294,7 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 	if have_dump {
 		if dump_zoom > 0 do app.mode = Tui_Mode(dump_zoom)
 		if args_flag(args, "--jobs") do app.show_jobs = true
-		if !dump(app, dump_spec, ansi) {
+		if !dump(app, dump_spec, ansi, args_opt(args, "--keys").? or_else "", dump_scroll) {
 			eprintf("vitals: bad --dump size '%s' (want WxH)\n", dump_spec)
 			posix.exit(2)
 		}

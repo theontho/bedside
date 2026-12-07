@@ -11,7 +11,9 @@ indicative only.
   ported everything up to [f6546f1](https://github.com/theontho/vitals/commit/f6546f1):
   new collectors, the btop-style and fleet views, the host cache,
   reconnecting and privacy levels. The "December 2026" rows below are
-  measured at that point.
+  measured at that point. The third round (the "catch-up" rows) follows
+  vitals `main` after the zig-fixes, zig-panels and zig-mouse merges:
+  process and sensors boxes, mouse and touch, scrolling pages and fleet.
 - Rust: this repository.
 
 Hosts:
@@ -40,6 +42,11 @@ Hosts:
 | December 2026 (f6546f1): release binary, mac / Linux x86_64 | 1.02 MB / 1.28 MB | 1.05 MB / 1.41 MB |
 | December 2026: installed daemon CPU, mac / gpu-box / nas (5 min) | 0.22% / 0.19% / 0.10% | 0.18% / 0.19% / 0.09% |
 | December 2026: installed daemon RSS, mac / gpu-box / nas | 28.6 / 13.4 / 30.9 MB | 12.5 / 12.5 / 30.8 MB |
+| catch-up (main, process and sensors boxes, mouse): release binary, mac / Linux x86_64 | 1.42 MB / 1.76 MB | 1.20 MB / 1.64 MB |
+| catch-up: idle daemon CPU, mac / lin-big-omarchy / lin-omarchy (10 min; before → after) | 0.17% → 0.73% (serving other clients during the second window) / 0.30% → 0.25% / 0.087% → 0.090% | 0.15% → 0.16% / 0.27% → 0.24% / 0.088% → 0.092% |
+| catch-up: idle daemon RSS, same hosts (after) | 21.6 / 16.5 / 8.4 MB | 13.2 / 12.8 / 6.2 MB |
+| catch-up: daemon while a TUI shows the process and sensors boxes (5 min), CPU / RSS, mac / lin-big-omarchy / lin-omarchy | 0.61% / 21.6 MB, 1.46% / 18.8 MB, 0.30% / 7.1 MB | 0.61% / 13.4 MB, 1.53% / 16.1 MB, 0.31% / 7.0 MB |
+| catch-up: lines of Rust (`src/`, with tests), unit tests, `unsafe` blocks | | 25 705, 140, 161 |
 | TUI on its daemon, CPU / RSS, gpu-box | 0.024% / 3.4 MB | 0.032% / 4.0 MB |
 | per-sample cost, gpu-box (CPU) | 514–567 µs | 551–575 µs |
 | raw storage per day, gpu-box / mac (same hour, side by side) | 3.11 / 1.33 MB | 3.12 / 1.33 MB |
@@ -151,6 +158,14 @@ follows both:
 | 12 | macOS: if the SMC `PSTR` key exists but reading it fails, `p.sys` disappears. The battery-based fallback is used only when the key is absent. | logic | porting the collector | No. |
 | 13 | At privacy level 1, the "connecting to …" and "still waiting for data from …" loading messages still show the real host name (`loadingMsg` uses `hosts[i].name`, not the masked name). | privacy leak | porting f6546f1 | No. vitals-rs masked them from the start; Zig does now too. |
 | 14 | README: "Terminals smaller than 40×24 fall back to classic." The code draws the btop view down to 16×2 (`btop.fits`). | docs | porting the layouts | n/a. |
+
+Found in the third round (catch-up to `main`):
+
+| # | bug | class | found by | would Rust catch it? |
+|---|---|---|---|---|
+| 15 | `fleet.zig` `onTop` cuts the busiest process's name with `tui.ucut(name, 32)`, which counts **code points**, then copies that many **bytes** into the 32-byte `top_name`. Zig's own daemon caps names at 32 bytes, but any other daemon (a port, or a hostile one over TCP) can send a longer multi-byte name: 20 × `Ä` (40 bytes) kills the installed Zig TUI's fleet view with `panic: index out of bounds: index 40, len 32` (reproduced with a fake daemon); vitals-rs shows the fleet normally. | buffer overflow, from remote input | porting `onTop` (the Rust `String` made the byte/char distinction explicit) | **Yes**: slicing a `String` is bounds-checked and the port uses `ucut` into an owned `String`. |
+| 16 | `setStatus` formats into a 128-byte buffer and drops the whole message when it does not fit (`bufPrint(...) catch ""`), so "cannot connect to …" disappears for a long address (the harness's `host-unknown` difference, Z6). | fixed-size buffer | the harness difference, traced while porting | Partly: idiomatic Rust formats into a `String`. |
+| 17 | Fleet duplicate detection depends on arrival order: `markDup` checks a host only when its own info arrives, against hosts listed before it, so if the later entry answers first the machine shows twice. | logic / race | 54 of 3162 dump comparisons under load | No. vitals-rs happened to re-check all hosts after each frame. |
 
 ### Bugs in the Rust port, and how they were found
 
@@ -267,7 +282,26 @@ the hand-written FFI declarations cost about the same.
 
 ## Feature gap
 
-None known as of Zig a758771. The second round ported (through f6546f1,
+None known as of Zig `main` (December 2026). The third round ported:
+
+- **Zig fix-ups:** daemon idle eviction (30 s, 64 clients), 1 MiB
+  requests and output back-pressure, CLI range checks without a daemon,
+  import ordering, the filesystem label rules, whole escape sequences,
+  the reconnect status, the retention limit on scrollback, `bad --dump
+  size`, the command after options.
+- **Processes and sensors:** collectors (Linux `/proc` with kept stat fds
+  and an energy estimate; macOS `proc_pid_rusage` with measured energy and
+  `nettop` only while sorted by network), the SMC and hwmon sensor lists,
+  fans and battery power as series, the daemon's `p` and `n` requests and
+  `[api] proc_args`, the TUI boxes in every layout, the fleet's busiest
+  process.
+- **Mouse and touch:** SGR and legacy reports, clicks on release, drags,
+  the wheel, the restore paths (exit, signals, `^Z`, crash, panic),
+  `--no-mouse`, narrow pages taller than the window, a scrolling fleet of
+  up to 256 hosts, `--keys` and `--scroll` in dumps.
+
+The second round ported (through f6546f1,
+then c4cb885, 9a7fb82 and a758771): The second round ported (through f6546f1,
 then c4cb885, 9a7fb82 and a758771):
 
 - **Collectors:** filesystem space (`fs.<label>.used/size`, ZFS pools
@@ -300,6 +334,12 @@ After porting a758771 the mac was compared again at 160x40, 80x40, 60x40,
 40x40, 30x40 and 160x12 against both the Zig and the Rust daemon
 (Zig built at a758771): identical.
 
+After the catch-up to `main` (process and sensors boxes, mouse, pages),
+`--dump` was compared against a fake daemon that also answers the process
+and sensor requests: 434 of 434 cases identical on the mac and 3108 of
+3162 on lin-big-omarchy, where the 54 differences are Zig bug 17 (a race
+in fleet duplicate detection). See parity/REPORT.md, "Rust catch-up".
+
 Two things had to change to get there:
 
 - **Number rounding.** Rust's `{:.1}` rounds the exact binary value with
@@ -310,6 +350,34 @@ Two things had to change to get there:
   now formats such numbers through `sys::Z`, which does what Zig does.
 - **Host numbering under privacy** follows tab order, so both TUIs must
   read the same `[hosts]` table to agree.
+
+### Friction in the third round
+
+- **Drawing that writes state.** Zig's draw functions take `*App` and
+  record click targets, request flags and scroll limits as they go. In
+  Rust `btop::draw` and the footer had to take `&mut State`, and a box
+  that reads one field while writing another (the process box reads
+  `info` and writes `pv` and `hits`) needed the borrows split by hand: the
+  loading message is computed before `pv` is borrowed, and the classic
+  boxes draw from a shared reborrow before the panels take the mutable
+  one. About ten such reorderings; none changed behaviour.
+- **Signal handlers.** Zig keeps a global `?*Term` and calls `leave()`
+  from the handler. Rust needs an `AtomicPtr<Term>`, handlers that only
+  use `libc::write`, and a panic hook for the panic path (Zig's panic
+  handler is a plain function override). Comparable effort, more ceremony.
+- **The DNS thread.** Zig needs an explicit abandon protocol (a
+  heap-allocated result the thread frees if the fleet gave up). In Rust a
+  `std::sync::mpsc` channel whose receiver is dropped does the same thing
+  with no code: the thread's `send` fails and its data is freed.
+- **Per-OS code.** The Linux process and hwmon readers are plain functions
+  with tests on every OS; on macOS rustc warns that they are unused, so
+  the two modules carry `cfg_attr(not(target_os = "linux"),
+  allow(dead_code))`. Zig compiles only what is referenced and never
+  complains.
+- **Fixed buffers.** Zig's process rows, sensor entries and fleet top-name
+  live in fixed arrays (500, 1024, 32 bytes); Rust uses `Vec`/`String`
+  with the same caps applied explicitly so the output stays identical.
+  That mismatch is where the Zig bug below was found.
 
 ### Deliberate differences
 

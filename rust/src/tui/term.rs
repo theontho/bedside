@@ -3,7 +3,7 @@
 //! sized on resize only, so steady-state rendering does not allocate.
 use std::io::{self, Write};
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
 
 /// The 8 basic ANSI colors (the full palette, not all used).
 #[allow(dead_code)]
@@ -148,6 +148,22 @@ impl Screen {
         self.full = true;
     }
 
+    /// A grid that is drawn into but never flushed (the host view's page
+    /// taller than the window): no front buffer, no output buffer.
+    pub fn resize_grid(&mut self, w: usize, h: usize) {
+        if w == self.w && h == self.h && self.back.len() == w * h {
+            return;
+        }
+        self.back = vec![Cell::default(); w * h];
+        self.w = w;
+        self.h = h;
+    }
+
+    /// Repaint every cell on the next flush.
+    pub fn invalidate(&mut self) {
+        self.full = true;
+    }
+
     pub fn clear(&mut self) {
         self.back.fill(Cell::default());
     }
@@ -264,36 +280,111 @@ impl Screen {
 
 // ---------------------------------------------------------------- terminal mode
 
-#[derive(Default)]
+/// Mouse reporting: button presses and releases (1000), motion while a
+/// button is held (1002, touch drags), SGR coordinates (1006: no 223-column
+/// limit, releases say which button). Wheel and swipe arrive as buttons 64/65.
+pub const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
+pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
+const SCREEN_ON: &str = "\x1b[?1049h\x1b[?25l";
+const SCREEN_OFF: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
+
+/// The terminal's modes. `leave` is async-signal-safe (write and tcsetattr
+/// only, flags in atomics): the signal and panic paths use it too.
 pub struct Term {
+    pub fd_in: RawFd,
+    pub fd_out: RawFd,
+    /// the terminal's mode before enter (restored by leave)
     saved: Option<libc::termios>,
+    /// mouse reporting wanted (the TUI: on unless --no-mouse or `mouse = false`)
+    pub mouse: bool,
+    /// mouse reporting is on now (leave turns it off)
+    pub mouse_active: AtomicBool,
+    /// in the alternate screen with the raw mode set
+    pub active: AtomicBool,
+}
+
+impl Default for Term {
+    fn default() -> Self {
+        Term { fd_in: 0, fd_out: 1, saved: None, mouse: false, mouse_active: AtomicBool::new(false), active: AtomicBool::new(false) }
+    }
+}
+
+fn write_all_fd(fd: RawFd, mut b: &[u8]) {
+    while !b.is_empty() {
+        // SAFETY: b is valid for b.len() bytes; write(2) is async-signal-safe.
+        let n = unsafe { libc::write(fd, b.as_ptr().cast(), b.len()) };
+        if n < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if n == 0 {
+            return;
+        }
+        b = &b[n as usize..];
+    }
 }
 
 impl Term {
     pub fn enter(&mut self) {
-        // SAFETY: isatty/tcgetattr/tcsetattr on fd 0 with a valid termios buffer.
+        // SAFETY: isatty/tcgetattr on fd_in with a valid termios buffer.
         unsafe {
-            if libc::isatty(0) != 0 {
+            if libc::isatty(self.fd_in) != 0 {
                 let mut tio: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(0, &mut tio) == 0 {
+                if libc::tcgetattr(self.fd_in, &mut tio) == 0 {
                     self.saved = Some(tio);
-                    tio.c_lflag &= !(libc::ICANON | libc::ECHO);
-                    tio.c_cc[libc::VMIN] = 1;
-                    tio.c_cc[libc::VTIME] = 0;
-                    libc::tcsetattr(0, libc::TCSAFLUSH, &tio);
                 }
             }
         }
-        let _ = io::stdout().write_all(b"\x1b[?1049h\x1b[?25l");
-        let _ = io::stdout().flush();
+        // SAFETY: isatty has no memory arguments.
+        let out_tty = unsafe { libc::isatty(self.fd_out) } != 0;
+        self.enter_tty(out_tty);
     }
 
-    pub fn leave(&mut self) {
-        let _ = io::stdout().write_all(b"\x1b[0m\x1b[?25h\x1b[?1049l");
-        let _ = io::stdout().flush();
-        if let Some(tio) = self.saved.take() {
+    /// Raw mode, alternate screen, hidden cursor and (on a terminal, when
+    /// wanted) mouse reporting. Also used on SIGCONT: the saved mode stays
+    /// the one from before the first enter.
+    pub fn enter_tty(&self, out_tty: bool) {
+        if let Some(mut tio) = self.saved {
+            tio.c_lflag &= !(libc::ICANON | libc::ECHO);
+            tio.c_cc[libc::VMIN] = 1;
+            tio.c_cc[libc::VTIME] = 0;
+            // SAFETY: tio is a valid termios derived from the saved one.
+            unsafe { libc::tcsetattr(self.fd_in, libc::TCSAFLUSH, &tio) };
+        }
+        let mut b = [0u8; 64];
+        let mut n = SCREEN_ON.len();
+        b[..n].copy_from_slice(SCREEN_ON.as_bytes());
+        let on = self.mouse && out_tty;
+        self.mouse_active.store(on, Ordering::SeqCst);
+        if on {
+            b[n..n + MOUSE_ON.len()].copy_from_slice(MOUSE_ON.as_bytes());
+            n += MOUSE_ON.len();
+        }
+        self.active.store(true, Ordering::SeqCst);
+        write_all_fd(self.fd_out, &b[..n]);
+    }
+
+    /// Undo enter: mouse reporting off first (so a terminal never stays in
+    /// mouse mode), then the main screen, the cursor and the saved mode.
+    /// Writes nothing when not entered.
+    pub fn leave(&self) {
+        if !self.active.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let mut b = [0u8; 64];
+        let mut n = 0;
+        if self.mouse_active.swap(false, Ordering::SeqCst) {
+            b[..MOUSE_OFF.len()].copy_from_slice(MOUSE_OFF.as_bytes());
+            n = MOUSE_OFF.len();
+        }
+        b[n..n + SCREEN_OFF.len()].copy_from_slice(SCREEN_OFF.as_bytes());
+        n += SCREEN_OFF.len();
+        write_all_fd(self.fd_out, &b[..n]);
+        if let Some(tio) = self.saved {
             // SAFETY: restores the attributes saved by enter().
-            unsafe { libc::tcsetattr(0, libc::TCSAFLUSH, &tio) };
+            unsafe { libc::tcsetattr(self.fd_in, libc::TCSAFLUSH, &tio) };
         }
     }
 
@@ -306,16 +397,17 @@ impl Term {
     }
 }
 
-// ---------------------------------------------------------------- syscalls
+// ---------------------------------------------------------------- signals
 
-/// Set by SIGTERM; checked by the main loop.
+/// Set by SIGTERM, SIGINT, SIGHUP and SIGQUIT; checked by the main loop.
 pub static QUIT: AtomicBool = AtomicBool::new(false);
+/// Set on SIGCONT: repaint every cell.
+pub static REDRAW_ALL: AtomicBool = AtomicBool::new(false);
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
+/// The terminal set up by the TUI (restored by the signal and panic paths).
+static ACTIVE_TERM: AtomicPtr<Term> = AtomicPtr::new(std::ptr::null_mut());
 
-extern "C" fn on_signal(sig: libc::c_int) {
-    if sig == libc::SIGTERM {
-        QUIT.store(true, Ordering::Relaxed);
-    }
+fn wake() {
     let fd = WAKE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
         // SAFETY: write(2) is async-signal-safe; the buffer is a static byte.
@@ -323,17 +415,108 @@ extern "C" fn on_signal(sig: libc::c_int) {
     }
 }
 
-/// Route SIGWINCH and SIGTERM to a byte on `wake_fd` (a non-blocking socket).
-pub fn install_signals(wake_fd: RawFd) {
-    WAKE_FD.store(wake_fd, Ordering::Relaxed);
-    // SAFETY: a zeroed sigaction with a plain handler is valid; the handler
-    // only touches atomics and calls write(2).
+fn with_term(f: impl FnOnce(&Term)) {
+    let p = ACTIVE_TERM.load(Ordering::SeqCst);
+    if !p.is_null() {
+        // SAFETY: set_active stores a Term that outlives the registration
+        // (cleared before it is dropped); only its atomics and fds are used.
+        f(unsafe { &*p });
+    }
+}
+
+/// Register the TUI's terminal for the signal and panic paths (None: gone).
+pub fn set_active(t: Option<&Term>) {
+    ACTIVE_TERM.store(t.map_or(std::ptr::null_mut(), |t| t as *const Term as *mut Term), Ordering::SeqCst);
+}
+
+/// Leave the TUI's terminal modes (mouse reporting first) from a signal or
+/// panic path; nothing when the TUI is not running.
+pub fn emergency_restore() {
+    with_term(Term::leave);
+}
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    if sig != libc::SIGWINCH {
+        QUIT.store(true, Ordering::Relaxed); // TERM, INT, HUP, QUIT
+    }
+    wake();
+}
+
+fn set_handler(sig: libc::c_int, h: libc::sighandler_t) {
+    // SAFETY: a zeroed sigaction with a plain handler (or SIG_DFL) is valid.
     unsafe {
         let mut act: libc::sigaction = std::mem::zeroed();
-        act.sa_sigaction = on_signal as extern "C" fn(libc::c_int) as usize;
-        libc::sigaction(libc::SIGWINCH, &act, std::ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &act, std::ptr::null_mut());
+        act.sa_sigaction = h;
+        libc::sigaction(sig, &act, std::ptr::null_mut());
     }
+}
+
+/// ^Z: give the terminal back (mouse reporting off, main screen, the saved
+/// mode), stop as the default action would, and take it again on fg. When
+/// the stop is discarded (an orphaned process group) the terminal is taken
+/// back at once.
+extern "C" fn on_tstp(_: libc::c_int) {
+    emergency_restore();
+    set_handler(libc::SIGTSTP, libc::SIG_DFL);
+    // SAFETY: sigset operations on a local set; raise and sigprocmask are
+    // async-signal-safe.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTSTP);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(libc::SIGTSTP); // stops here until fg
+    }
+    set_handler(libc::SIGTSTP, on_tstp as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    retake();
+}
+
+/// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+/// terminal again if it was given back.
+extern "C" fn on_cont(_: libc::c_int) {
+    retake();
+}
+
+fn retake() {
+    with_term(|t| {
+        if !t.active.load(Ordering::SeqCst) {
+            // SAFETY: isatty has no memory arguments.
+            t.enter_tty(unsafe { libc::isatty(t.fd_out) } != 0);
+        }
+    });
+    REDRAW_ALL.store(true, Ordering::SeqCst);
+    wake();
+}
+
+/// A crash: restore the terminal, then die of the same signal.
+extern "C" fn on_crash(sig: libc::c_int) {
+    emergency_restore();
+    set_handler(sig, libc::SIG_DFL);
+    // SAFETY: raise is async-signal-safe.
+    unsafe { libc::raise(sig) };
+}
+
+/// SIGWINCH and the quit signals wake the loop through `wake_fd` (a
+/// non-blocking socket); ^Z and fg give the terminal back and take it again;
+/// crashes and panics restore it before the process dies.
+pub fn install_signals(wake_fd: RawFd) {
+    WAKE_FD.store(wake_fd, Ordering::Relaxed);
+    let h = on_signal as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for sg in [libc::SIGWINCH, libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        set_handler(sg, h);
+    }
+    set_handler(libc::SIGTSTP, on_tstp as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    set_handler(libc::SIGCONT, on_cont as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    let c = on_crash as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for sg in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT] {
+        set_handler(sg, c);
+    }
+    // a panic prints its message on the main screen, mouse reporting off
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        emergency_restore();
+        prev(info);
+    }));
 }
 
 /// read(2) straight from a raw fd (stdin is used unbuffered); <= 0 on EOF/error.
@@ -355,6 +538,50 @@ pub fn rusage() -> (i64, i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_pipe(fd: RawFd) -> String {
+        let mut b = [0u8; 256];
+        let n = read_fd(fd, &mut b);
+        String::from_utf8_lossy(&b[..n.max(0) as usize]).into_owned()
+    }
+
+    #[test]
+    fn terminal_modes_mouse_on_only_on_a_terminal_always_off_on_leave() {
+        let mut fds = [0; 2];
+        // SAFETY: fds holds two ints.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let tm = Term { fd_in: -1, fd_out: fds[1], mouse: true, ..Term::default() };
+        // on a terminal: alternate screen, cursor hidden, mouse reporting on;
+        // leave turns mouse reporting off before leaving the alternate screen
+        tm.enter_tty(true);
+        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}"));
+        tm.leave();
+        let off = read_pipe(fds[0]);
+        assert_eq!(off, format!("{MOUSE_OFF}{SCREEN_OFF}"));
+        for m in ["\x1b[?1000l", "\x1b[?1002l", "\x1b[?1006l"] {
+            assert!(off.contains(m));
+        }
+        // a second leave (signal path, then the normal exit) writes nothing
+        tm.leave();
+        tm.enter_tty(true); // SIGCONT: the same sequences again
+        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}"));
+        tm.leave();
+        assert_eq!(read_pipe(fds[0]), format!("{MOUSE_OFF}{SCREEN_OFF}"));
+        // not a terminal, or --no-mouse: never enabled, so not disabled either
+        tm.enter_tty(false);
+        tm.leave();
+        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{SCREEN_OFF}"));
+        let tm = Term { fd_in: -1, fd_out: fds[1], mouse: false, ..Term::default() };
+        tm.enter_tty(true);
+        assert!(!tm.mouse_active.load(Ordering::SeqCst));
+        tm.leave();
+        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{SCREEN_OFF}"));
+        // SAFETY: both fds are ours.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
     #[test]
     fn screen_diff_only_writes_changes() {
         let mut s = Screen::default();

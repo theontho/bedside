@@ -10,6 +10,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (int)sample:(VTSample *)s;
 // Append host description lines (cpu=, cores=, gpu.*, if.*, fs.*, ...).
 - (void)appendInfo:(NSMutableString *)out;
+// Sensor rows for the sensors panel (docs/PROTOCOL.md, `N`).
+- (void)appendSensors:(NSMutableData *)out sample:(VTSample *)s;
 @optional
 // Development: print per-phase timing collected over n samples.
 - (void)profile:(BOOL)enable samples:(size_t)n;

@@ -83,6 +83,24 @@ int VTRollupInto(VTScratch *s, NSString *root, VTTier tier, int64_t rawStart, ui
                  const VTRawSeries *raw, size_t nraw, size_t rawLen);
 int64_t VTRescale(int64_t v, uint32_t from, uint32_t to);
 
+// Pre-aggregated buckets for one series (e.g. imported rollups): n, min, avg
+// and max at `interval` seconds per bucket from `start`; n <= 0 = absent.
+typedef struct {
+    const uint8_t *name;
+    size_t nameLen;
+    uint32_t scale;
+    int64_t start;
+    uint32_t interval;
+    size_t len;
+    const int64_t *n, *min, *avg, *max;
+} VTBucketSeries;
+
+// Merge buckets into the `tier` chunks they fall in (store.zig mergeBuckets):
+// input buckets are combined into tier buckets (n summed, n-weighted avg,
+// min of mins, max of maxes); tier buckets that receive input are replaced,
+// others kept. 0, or -errno when a chunk cannot be written.
+int VTMergeBuckets(VTScratch *s, NSString *root, VTTier tier, const VTBucketSeries *in, size_t nin);
+
 // ------------------------------------------------------------ queries
 
 typedef struct {

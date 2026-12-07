@@ -515,7 +515,7 @@ int VTRollupInto(VTScratch *s, NSString *root, VTTier tier, int64_t rawStart, ui
                     break;
                 }
             }
-            if (![w addName:e.name length:e.nameLen scale:e.scale columns:(const int64_t *const *)cols slots:slots]) rc = -1;
+            if (![w addName:e.name length:e.nameLen scale:e.scale columns:(const int64_t *const *)cols slots:slots]) rc = -EOVERFLOW;
         }
     }
     for (size_t i = 0; i < nraw; i++) {
@@ -529,10 +529,116 @@ int VTRollupInto(VTScratch *s, NSString *root, VTTier tier, int64_t rawStart, ui
         if (!any) continue;
         for (size_t k = 0; k < 4 * (size_t)slots; k++) colbuf[k] = VT_MISSING;
         bucketize(cols, slots, cstart, tier.interval, raw[i].vals, rawLen, rawStart, rawInterval, raw[i].scale, raw[i].scale);
-        if (![w addName:raw[i].name length:raw[i].nameLen scale:raw[i].scale columns:(const int64_t *const *)cols slots:slots]) rc = -1;
+        if (![w addName:raw[i].name length:raw[i].nameLen scale:raw[i].scale columns:(const int64_t *const *)cols slots:slots]) rc = -EOVERFLOW;
     }
     NSData *file = [w finish];
     if (rc == 0) rc = VTWriteAtomic(dir, [NSString stringWithFormat:@"%lld.vch", (long long)cstart], file);
+    return rc;
+}
+
+// Fold bs into the rollup columns of the chunk at cstart, replacing every
+// bucket it has data for; whether any bucket received data.
+static bool combine(int64_t **cols, size_t slots, double *sums, bool *hit, int64_t cstart, uint32_t interval,
+                    const VTBucketSeries *bs, uint32_t to_scale) {
+    int64_t cend = cstart + (int64_t)slots * interval;
+    for (size_t b = 0; b < slots; b++) sums[b] = 0, hit[b] = false;
+    bool touched = false;
+    if (!VT_SANE_TIME(bs->start)) return false;
+    for (size_t i = 0; i < bs->len; i++) {
+        int64_t n = bs->n[i];
+        if (n <= 0) continue;
+        int64_t t = bs->start + (int64_t)i * bs->interval;
+        if (t < cstart || t >= cend) continue;
+        size_t b = (size_t)vt_div_floor(t - cstart, interval);
+        if (!hit[b]) {
+            hit[b] = true;
+            cols[VTColN][b] = 0;
+            cols[VTColMin][b] = INT64_MAX;
+            cols[VTColMax][b] = INT64_MIN;
+        }
+        cols[VTColN][b] = vt_sat_add(cols[VTColN][b], n);
+        int64_t lo = VTRescale(bs->min[i], bs->scale, to_scale), hi = VTRescale(bs->max[i], bs->scale, to_scale);
+        if (lo < cols[VTColMin][b]) cols[VTColMin][b] = lo;
+        if (hi > cols[VTColMax][b]) cols[VTColMax][b] = hi;
+        sums[b] += (double)VTRescale(bs->avg[i], bs->scale, to_scale) * (double)n;
+        touched = true;
+    }
+    for (size_t b = 0; b < slots; b++)
+        if (hit[b]) cols[VTColAvg][b] = vt_f2i(sums[b] / (double)cols[VTColN][b]);
+    return touched;
+}
+
+static int64_t sat_mul(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) return (a < 0) != (b < 0) ? INT64_MIN : INT64_MAX;
+    return r;
+}
+
+int VTMergeBuckets(VTScratch *s, NSString *root, VTTier tier, const VTBucketSeries *in, size_t nin) {
+    if (nin == 0) return 0;
+    NSString *dir = VTTierDir(root, tier.name);
+    int rc = VTMkdirP(dir);
+    if (rc) return rc;
+    int64_t lo = INT64_MAX, hi = INT64_MIN;
+    for (size_t i = 0; i < nin; i++) {
+        const VTBucketSeries *bs = &in[i];
+        if (bs->len == 0 || !VT_SANE_TIME(bs->start)) continue;
+        int64_t a = VTTierChunkStart(tier, bs->start);
+        int64_t z = VTTierChunkStart(tier, vt_sat_add(bs->start, sat_mul((int64_t)bs->len - 1, bs->interval)));
+        if (a < lo) lo = a;
+        if (z > hi) hi = z;
+    }
+    if (lo > hi) return 0;
+    size_t slots = VTTierSlots(tier);
+    NSMutableData *colData = [NSMutableData dataWithLength:4 * slots * sizeof(int64_t)];
+    int64_t *colbuf = colData.mutableBytes;
+    int64_t *cols[4] = {colbuf, colbuf + slots, colbuf + 2 * slots, colbuf + 3 * slots};
+    NSMutableData *sumsData = [NSMutableData dataWithLength:slots * sizeof(double)];
+    NSMutableData *hitData = [NSMutableData dataWithLength:slots * sizeof(bool)];
+    NSMutableData *uData = [NSMutableData dataWithLength:slots * sizeof(uint64_t)];
+    NSMutableData *usedData = [NSMutableData dataWithLength:nin * sizeof(bool)];
+    double *sums = sumsData.mutableBytes;
+    bool *hit = hitData.mutableBytes, *used = usedData.mutableBytes;
+    for (int64_t cstart = lo; cstart <= hi && rc == 0; cstart += tier.chunkSecs) {
+        @autoreleasepool {
+            VTChunkReader *old = nil;
+            NSData *oldData = VTReadChunk(dir, cstart);
+            if (oldData) {
+                old = [VTChunkReader readerWithData:oldData];
+                if (!old || old.slots != slots || old.interval != tier.interval || old.start != cstart || old.kind != VTKindRollup) {
+                    old = nil;
+                    VTPreserveCorrupt(dir, cstart);
+                }
+            }
+            VTChunkWriter *w = [[VTChunkWriter alloc] initWithKind:VTKindRollup start:cstart interval:tier.interval
+                                                             slots:(uint32_t)slots scratch:s];
+            memset(used, 0, nin * sizeof *used);
+            bool any = false;
+            if (old) {
+                VTEntry e;
+                while ([old next:&e] == 1) {
+                    if (!VTDecodeEntry(&e, cols, slots, uData.mutableBytes)) continue;
+                    for (size_t i = 0; i < nin; i++)
+                        if (!used[i] && in[i].nameLen == e.nameLen && memcmp(in[i].name, e.name, e.nameLen) == 0) {
+                            used[i] = true;
+                            combine(cols, slots, sums, hit, cstart, tier.interval, &in[i], e.scale);
+                        }
+                    if (![w addName:e.name length:e.nameLen scale:e.scale columns:(const int64_t *const *)cols slots:slots])
+                        rc = -EOVERFLOW;
+                    any = true;
+                }
+            }
+            for (size_t i = 0; i < nin; i++) {
+                if (used[i]) continue;
+                for (size_t k = 0; k < 4 * slots; k++) colbuf[k] = VT_MISSING;
+                if (!combine(cols, slots, sums, hit, cstart, tier.interval, &in[i], in[i].scale)) continue;
+                if (![w addName:in[i].name length:in[i].nameLen scale:in[i].scale columns:(const int64_t *const *)cols slots:slots])
+                    rc = -EOVERFLOW;
+                any = true;
+            }
+            if (any && rc == 0) rc = VTWriteAtomic(dir, [NSString stringWithFormat:@"%lld.vch", (long long)cstart], [w finish]);
+        }
+    }
     return rc;
 }
 

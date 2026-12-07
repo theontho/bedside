@@ -18,9 +18,11 @@ port 7780 so the fleet view also reads vitals-odin daemons. `--config`,
 ADDR,...` (not in Zig, and not listed in `--help`, which matches Zig's) replaces
 `[api] listen`; `--listen none` turns TCP off.
 
-- Zig: theontho/vitals at 4b59f09 for the storage and protocol work. The TUI
-  follows f6546f1 (privacy levels). Dumps were compared against a build of
-  f6546f1.
+- Zig: the parity target is now `main` (this repo's root). The first port
+  followed theontho/vitals 4b59f09 (storage and protocol) and f6546f1 (TUI,
+  privacy levels). The catch-up of 7 December 2026 (see below) brought in
+  zig-fixes, the process and sensors boxes and mouse, touch and scrolling;
+  dumps were compared against the installed `vitals-zig` built from `main`.
 - Odin: dev-2026-12 (709b1cf). On the Mac it comes from Homebrew. On the Linux
   hosts it is the release tarball, unpacked under `~/.local/opt`.
 
@@ -28,12 +30,90 @@ Hosts: **mac** is an M1 Pro laptop. **gpu-box** is a Ryzen 5 5600X with an
 RTX 3090 running Arch, usually loaded by batch jobs. **nas** is a Ryzen 5 PRO
 5350GE APU with ZFS.
 
+## Catch-up to Zig main (7 December 2026)
+
+Ported from `main` in three commits on branch odin-catchup:
+
+1. zig-fixes: idle clients dropped, requests up to exactly 1 MiB,
+   back-pressure on unread output, CLI limits, filesystem labels.
+2. The daemon side of the panels: process scanner (`p` requests: sort key,
+   row count, command lines by `[api] proc_args`), sensor list (`n`; hwmon,
+   RAPL, NVML, APU and battery on Linux, SMC and IOHID on macOS), and the
+   `procs=` / `sensors=1` info keys.
+3. The TUI: process and sensors boxes, privacy, mouse and touch (SGR
+   1000/1002/1006, off on every exit, `^Z`, signal and crash), clicks on
+   hints, sort keys and fleet cards, the narrow scrollable host page, the
+   fleet of up to 256 hosts that scrolls by card rows, fleet top process,
+   `--scroll`, `--keys` with mouse reports, `--no-mouse`.
+
+`import-host-telemetry` already existed in Odin.
+
+### Verification
+
+| check | result |
+|---|---|
+| unit tests, mac and lin-big-omarchy | 72 of 72 (Zig's regression tests for parsing, clicks, scrolling, layouts, terminal modes and fleet grid math ported in `tui_test.odin`) |
+| `tests/compare-dump.py vitals-zig vitals-odin`: fake daemons with fixed process and sensor answers, 29 modes (privacy 0-2, three hosts, sort keys, `o`, arrows, PgDn, End, wheel, click, F-keys, shift-scroll, `--scroll`, classic, jobs, zoom, fleets of 3 and 40 hosts with scroll, wheel and End, `--no-mouse`) × 18 sizes from 200x60 to 1x1, clock masked | 522 of 522 identical (the `--quick` subset, 203, also on its own) |
+| `tests/pty-mouse.py` (mouse on after the alternate screen; off before leaving it on `q`, `^Z`, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGSEGV; nothing with `--no-mouse`) | 15 of 15 for Odin, and for Zig |
+| `n` sensor rows and info keys vs the Zig daemon on lin-big-omarchy (hwmon, RAPL, NVML), lin-omarchy (APU) and mac (SMC, 306 rows; both daemons started together, since the SMC list is fixed at the first request) | identical |
+| `parity/run.sh --quick vitals-zig vitals-odin` | every group identical or ok except `flags` 1/29: `host-unknown`, where Odin shows the connection error (Z6, as Rust and Swift); table in parity/REPORT.md |
+
+### Daemon CPU and RSS (120 s, side by side)
+
+| host | Odin before | Odin after | Zig |
+|---|---|---|---|
+| mac (`ps` TIME) | 0.19%, 9.3 MB | 0.17%, 9.0 MB | 1.21% / 0.18%, 20.2 / 20.8 MB |
+| lin-big-omarchy (gpu-box) | 0.175%, 15.4 MB | 0.167%, 16.2 MB | 0.25% / 0.16%, 18.8 / 18.9 MB |
+| lin-omarchy (nas) | 0.083%, 7.3 MB | 0.092%, 7.7 MB | 0.092%, 6.5 MB |
+
+The process scanner runs only while a client asks for processes (and for
+10 s after the last request), so an idle daemon costs the same as before. Where Zig has two figures they
+are the before and after windows; the first Mac window probably had a
+client asking Zig for processes.
+
+### Friction met while porting
+
+- **One package namespace.** The new box options type first took the
+  name `Bt_Opts`, already used by the theme (now `Box_Opts`); the
+  fleet view has its own file-private drawing helpers, so the process and
+  sensors boxes live in btop.odin to reach the btop helpers.
+- **No struct field defaults.** Zig's `style: Style = .dim` became a
+  `Maybe(Style)` with nil meaning dim.
+- **Sorting with state.** `slice.sort_by` takes a plain procedure, so the
+  sort key reaches the comparator through `context.user_ptr`.
+- **Signals and crashes.** Handlers are `proc "c"` without a context, so
+  the terminal restore is `"contextless"` and writes with raw `write(2)`.
+  A failed bounds check is a trap (SIGTRAP or SIGILL, not SIGSEGV), and
+  `context.assertion_failure_proc` runs first, so both restore the
+  terminal.
+- **The test runner is multi-threaded.** Tests that set the TUI's globals
+  (privacy) raced; only the Linux run showed it. They take a lock.
+- **Background lookups.** The fleet resolves names on a detached thread
+  with a heap block and an atomic state (running, done, abandoned), since
+  Odin has no async `getaddrinfo` and a thread cannot be cancelled.
+
+### Effort
+
+One session, no sub-agents: about 350 tool calls and 2 h 15 min of wall
+time (03:29 to 05:45), with 6 165 lines added and 415 removed in `src/`.
+Most of it was the TUI (layouts, hit targets, scrolling); the daemon side
+took about half an hour.
+
+### Zig issues seen (not fixed here)
+
+- Fleet `onTop` copies `ucut(name, 32).len` bytes into a 32-byte buffer:
+  a name with multi-byte characters overflows it (also found by the Swift
+  port). Odin cuts at whole characters within 32 bytes.
+- Odin's dumps keep Zig's other quirks so they stay identical: the process
+  header misaligned below 35 columns, and process requests that continue in
+  the classic view.
+
 ## Headline
 
 | | Zig 0.17.1 | Rust 1.96.1 | Odin dev-2026-12 |
 |---|---|---|---|
-| lines of code (`src/`, with tests) | 16 704 | 18 889 | 16 672 (883 of them tests and fuzzers) |
-| unit tests | 59 | see vitals-rs | 21, plus a 3000-value float-format corpus test against Zig output |
+| lines of code (`src/`, with tests) | 16 704 | 18 889 | 16 672 (883 of them tests and fuzzers); 23 036 (2 401 tests) after the catch-up to main |
+| unit tests | 59 | see vitals-rs | 21, plus a 3000-value float-format corpus test against Zig output; 72 after the catch-up |
 | third-party dependencies | 0 | 5 crates | 0 (core: crc32, xz, json, posix; libc via `foreign import`) |
 | clean release build, mac | about 15 s (ReleaseSafe) | 13 s (fat LTO) | 14.9 s (`-o:speed`), compiler peak 670 MB |
 | clean debug build, mac | about 7 s | 1.9 s | 1.0 s, compiler peak 580 MB |
