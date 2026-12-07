@@ -20,6 +20,7 @@
 
 #import "VTFs.h"
 #import "VTMacSMC.h"
+#import "VTSensors.h"
 
 #include <IOKit/IOKitLib.h>
 #include <arpa/inet.h>
@@ -118,6 +119,29 @@ static BOOL sc_load(VTSCAPI *s) {
     static void *h;
     if (!h) h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
     return load_syms(h, (void **)s, names, VT_ARRAY_LEN(names));
+}
+
+#define MAX_FANS 4
+
+// An SMC key in the sensors panel (enumerated on the first request).
+typedef struct {
+    uint32_t key;
+    VTSMCKeyInfo info;
+    const char *group, *what;
+    BOOL hasValue, rail;
+    double value;
+} VTSMCEntry;
+
+// A reading worth listing: absent temperature sensors read 0 or a few
+// degrees, rails at 0 are off or unused, and round values of 100 W or more,
+// huge voltages or currents are limits or flags, not measurements.
+static BOOL smc_plausible(char kind, double v) {
+    switch (kind) {
+    case 'T': return v > 10 && v < 150;
+    case 'P': return v != 0 && fabs(v) < 400 && !(fabs(v) >= 100 && v == round(v));
+    case 'V': return v != 0 && fabs(v) <= 60;
+    default: return v != 0 && fabs(v) <= 40;
+    }
 }
 
 // ------------------------------------------------------------ CF helpers
@@ -317,6 +341,22 @@ static NSArray<NSString *> *g_prof_names;
     } _id;
     uint32_t _coreIds[MAX_CORES];
     uint64_t _profNs[NPROF];
+    pid_t *_pids;
+    size_t _npids;
+    // fans (SMC F<n>Ac) and battery power, every 10 s
+    VTSMCKeyInfo _fanInfo[MAX_FANS];
+    uint32_t _fanIds[MAX_FANS];
+    BOOL _fanHasMax[MAX_FANS], _fanHasMin[MAX_FANS], _fanHasLast[MAX_FANS];
+    double _fanMax[MAX_FANS], _fanMin[MAX_FANS], _fanLast[MAX_FANS];
+    size_t _nfans;
+    BOOL _hasBattWId, _hasBattWLast;
+    uint32_t _battWId;
+    double _battWLast;
+    // sensors panel: every SMC temperature, power, voltage and current key
+    NSMutableData *_smcList; // VTSMCEntry[]
+    BOOL _smcEnumerated;
+    uint64_t _smcTempsNs;
+    size_t _smcTcur, _smcRcur;
 }
 
 + (NSArray<NSString *> *)profileNames {
@@ -411,6 +451,11 @@ static NSArray<NSString *> *g_prof_names;
     [self initTemps];
     _batt = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
     [self initSmc];
+    if (_batt) {
+        _battWId = [reg add:@"batt.w" scale:10];
+        _hasBattWId = YES;
+    }
+    [self initFans];
     _agx = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
     int tok;
     if (notify_register_check("com.apple.system.thermalpressurelevel", &tok) == NOTIFY_STATUS_OK) {
@@ -424,6 +469,9 @@ static NSArray<NSString *> *g_prof_names;
 }
 
 - (void)dealloc {
+    free(_pids);
+    // mach_host_self() returned a send right
+    mach_port_deallocate(mach_task_self(), _host);
     if (_batt) IOObjectRelease(_batt);
     if (_agx) IOObjectRelease(_agx);
     if (_haveThermal) notify_cancel(_thermalToken);
@@ -511,7 +559,57 @@ static NSArray<NSString *> *g_prof_names;
             _haveSmcDisp = YES;
             break;
         }
-    if (_haveSmcSys || _haveSmcDisp) _smc = smc;
+    // kept open even without power keys: fans and the sensors panel use it
+    _smc = smc;
+}
+
+// Fans from the SMC: F<n>Ac (actual rpm), F<n>Mn / F<n>Mx (limits).
+- (void)initFans {
+    if (!_smc) return;
+    size_t n = 0;
+    VTSMCKeyInfo inf;
+    double v;
+    if ([_smc keyInfo:VTFourCC("FNum") info:&inf]) {
+        if (![_smc readValue:VTFourCC("FNum") info:inf value:&v]) v = 0;
+        // sys.clampUsize: NaN and negatives are 0
+        n = !(v > 0) ? 0 : v >= MAX_FANS ? MAX_FANS : (size_t)v;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char kb[8];
+        snprintf(kb, sizeof kb, "F%zuAc", i);
+        if (![_smc keyInfo:VTFourCC(kb) info:&inf] || !VTSMCNumericType(inf)) continue;
+        size_t k = _nfans;
+        _fanInfo[k] = inf;
+        _fanIds[k] = [_reg scale:1 format:@"fan.%zu", k];
+        static const char lim[2] = {'x', 'n'};
+        for (int j = 0; j < 2; j++) {
+            snprintf(kb, sizeof kb, "F%zuM%c", i, lim[j]);
+            VTSMCKeyInfo li;
+            if (![_smc keyInfo:VTFourCC(kb) info:&li]) continue;
+            v = 0;
+            BOOL ok = [_smc readValue:VTFourCC(kb) info:li value:&v];
+            if (j == 0) {
+                _fanHasMax[k] = ok;
+                _fanMax[k] = v;
+            } else {
+                _fanHasMin[k] = ok;
+                _fanMin[k] = v;
+            }
+        }
+        _nfans++;
+    }
+}
+
+- (void)readFans {
+    if (!_smc) return;
+    for (size_t k = 0; k < _nfans; k++) {
+        char kb[8];
+        snprintf(kb, sizeof kb, "F%zuAc", k);
+        double v = 0;
+        BOOL ok = [_smc readValue:VTFourCC(kb) info:_fanInfo[k] value:&v];
+        _fanHasLast[k] = ok && v >= 0 && v < 30000;
+        _fanLast[k] = _fanHasLast[k] ? v : 0;
+    }
 }
 
 // Interface list from sysctl NET_RT_IFLIST2, with the buffer grown to what
@@ -692,9 +790,14 @@ static BOOL is_virtual(io_object_t obj) {
         if (_lastSlow == 0 || now - _lastSlow >= 10 * NS_PER_S) {
             _lastSlow = now;
             [self readTemps];
+            [self readFans];
+            _hasBattWLast = [self batteryWatts:&_battWLast];
         }
+        for (size_t k = 0; k < _nfans; k++)
+            if (_fanHasLast[k]) [s set:_fanIds[k] scale:1 real:_fanLast[k]];
+        if (_hasBattWId && _hasBattWLast) [s set:_battWId scale:10 real:_battWLast];
         for (int i = 0; i < 4; i++)
-            if (_tempHave[i]) [s set:_id.t[i] value:vt_f2i(_tempLast[i])];
+            if (_tempHave[i]) [s set:_id.t[i] scale:1 real:_tempLast[i]];
         [self mark:7 at:&pt];
         if (_haveThermal) {
             uint64_t st = 0;
@@ -913,6 +1016,14 @@ static BOOL is_virtual(io_object_t obj) {
     if (as_i64(reg_prop(_batt, @"ExternalConnected"), &v)) [s set:_id.ac value:v];
 }
 
+// Battery power: + charging, - discharging (Voltage mV x Amperage mA).
+- (BOOL)batteryWatts:(double *)w {
+    int64_t v, a;
+    if (!_batt || !as_i64(reg_prop(_batt, @"Voltage"), &v) || !as_i64(reg_prop(_batt, @"Amperage"), &a)) return NO;
+    *w = (double)v * (double)a / 1e6;
+    return YES;
+}
+
 - (void)readTemps {
     if (!_haveHid) return;
     double sum[4] = {0}, max[4] = {-1000, -1000, -1000, -1000}, cnt[4] = {0};
@@ -934,25 +1045,43 @@ static BOOL is_virtual(io_object_t obj) {
     }
 }
 
-- (void)scanProcs:(VTSample *)s {
-    enum { MAXP = 8192 };
-    pid_t *pids = malloc(MAXP * sizeof(pid_t));
-    if (!pids) return;
-    int n = proc_listallpids(pids, MAXP * (int)sizeof(pid_t));
-    if (n > MAXP) n = MAXP;
-    if (n > 0) {
-        int64_t ag[3] = {0, 0, 0};
-        for (int i = 0; i < n; i++) {
-            char nb[64];
-            int k = proc_name(pids[i], nb, sizeof nb);
-            if (k <= 0) continue;
-            int a = VTMacAgentKind(nb, k < (int)sizeof nb ? (size_t)k : sizeof nb);
-            if (a >= 0) ag[a]++;
+// Every pid, in a buffer grown to what the kernel reports (plus slack for
+// processes started meanwhile; a full buffer is grown and asked again).
+- (int)listAllPids {
+    for (;;) {
+        int need = proc_listallpids(NULL, 0);
+        size_t want = (size_t)(need > 64 ? need : 64) + 64;
+        if (_npids < want) {
+            _npids = want + want / 4;
+            pid_t *p = realloc(_pids, _npids * sizeof *_pids);
+            if (!p) abort();
+            _pids = p;
         }
-        [s set:_id.procs value:n];
-        for (int k = 0; k < 3; k++) [s set:_id.ag[k] value:ag[k]];
+        int n = proc_listallpids(_pids, (int)(_npids * sizeof *_pids));
+        if (n <= 0) return 0;
+        if ((size_t)n < _npids) return n;
+        _npids *= 2;
+        pid_t *p = realloc(_pids, _npids * sizeof *_pids);
+        if (!p) abort();
+        _pids = p;
     }
-    free(pids);
+}
+
+- (void)scanProcs:(VTSample *)s {
+    // sized from the kernel's count: a fixed 8192-entry buffer cut the list
+    // (and the counts) on hosts with more processes
+    int n = [self listAllPids];
+    if (n <= 0) return;
+    int64_t ag[3] = {0, 0, 0};
+    for (int i = 0; i < n; i++) {
+        char nb[64];
+        int k = proc_name(_pids[i], nb, sizeof nb);
+        if (k <= 0) continue;
+        int a = VTMacAgentKind(nb, k < (int)sizeof nb ? (size_t)k : sizeof nb);
+        if (a >= 0) ag[a]++;
+    }
+    [s set:_id.procs value:n];
+    for (int k = 0; k < 3; k++) [s set:_id.ag[k] value:ag[k]];
 }
 
 // ------------------------------------------------------------ info and profile
@@ -972,6 +1101,147 @@ static BOOL is_virtual(io_object_t obj) {
         if (a) [out appendFormat:@"addr.%@=%@\n", n.name, a];
     }
     if (!_haveIor) [out appendString:@"note.power=IOReport unavailable\n"];
+    for (size_t k = 0; k < _nfans; k++) {
+        [out appendFormat:@"fan.%zu=Fan %zu\n", k, k + 1];
+        if (_fanHasMax[k]) [out appendFormat:@"fan.%zu.max=%@\n", k, VTZig(_fanMax[k], 0)];
+    }
+    if (_smc || _batt) [out appendString:@"sensors=1\n"];
+}
+
+// ------------------------------------------------------------ sensors panel
+
+static BOOL dict_i64(NSDictionary *d, NSString *key, int64_t *out) { return as_i64(d[key], out); }
+
+- (BOOL)battery:(VTSample *)s into:(battery_t *)b {
+    if (!_batt) return NO;
+    memset(b, 0, sizeof *b);
+    b->state = "";
+    int64_t cur, max, v;
+    if (as_i64(reg_prop(_batt, @"CurrentCapacity"), &cur) && as_i64(reg_prop(_batt, @"MaxCapacity"), &max) && max > 0) {
+        b->has_pct = true;
+        b->pct = 100 * (double)cur / (double)max;
+    }
+    if ((b->has_cycles = as_i64(reg_prop(_batt, @"CycleCount"), &v))) b->cycles = (double)v;
+    if ((b->has_design_cycles = as_i64(reg_prop(_batt, @"DesignCycleCount9C"), &v))) b->design_cycles = (double)v;
+    if ((b->has_volts = as_i64(reg_prop(_batt, @"Voltage"), &v))) b->volts = (double)v / 1000;
+    if ((b->has_amps = as_i64(reg_prop(_batt, @"Amperage"), &v))) b->amps = (double)v / 1000;
+    if (b->has_volts && b->has_amps) {
+        b->has_watts = true;
+        b->watts = b->volts * b->amps;
+    }
+    BOOL ext = as_i64(reg_prop(_batt, @"ExternalConnected"), &v) && v != 0;
+    BOOL charging = as_i64(reg_prop(_batt, @"IsCharging"), &v) && v != 0;
+    BOOL full = as_i64(reg_prop(_batt, @"FullyCharged"), &v) && v != 0;
+    b->state = charging ? "charging" : full ? "full" : ext ? "on AC, not charging" : "discharging";
+    BOOL hm = NO;
+    int64_t mins = 0;
+    if (charging) hm = as_i64(reg_prop(_batt, @"AvgTimeToFull"), &mins);
+    else if (!ext) hm = as_i64(reg_prop(_batt, @"AvgTimeToEmpty"), &mins);
+    if (hm && mins > 0 && mins < 65535) {
+        b->has_minutes = true;
+        b->minutes = (double)mins;
+    }
+    NSDictionary *dd = reg_prop(_batt, @"BatteryData");
+    if ([dd isKindOfClass:NSDictionary.class]) {
+        int64_t design, raw;
+        BOOL hd = dict_i64(dd, @"DesignCapacity", &design);
+        BOOL hr = dict_i64(dd, @"AppleRawMaxCapacity", &raw) || dict_i64(dd, @"NominalChargeCapacity", &raw);
+        if ((b->has_design_mah = hd)) b->design_mah = (double)design;
+        if ((b->has_full_mah = hr)) b->full_mah = (double)raw;
+        if (hd && hr && design > 0) {
+            b->has_health = true;
+            b->health = 100 * (double)raw / (double)design;
+        }
+    }
+    NSDictionary *ad = reg_prop(_batt, @"AdapterDetails");
+    if (ext && [ad isKindOfClass:NSDictionary.class] && dict_i64(ad, @"Watts", &v)) {
+        b->has_adapter_w = true;
+        b->adapter_w = (double)v;
+    }
+    // Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
+    if (as_i64(reg_prop(_batt, @"Temperature"), &v)) {
+        b->has_temp = true;
+        b->temp = (double)v / 100;
+    } else if ([s get:_id.t[3]] != VT_MISSING) {
+        b->has_temp = true;
+        b->temp = (double)[s get:_id.t[3]];
+    }
+    return YES;
+}
+
+// Every SMC temperature, power, voltage and current key, once (about 0.4 s
+// on an M1 Pro: 2000+ keys, one call each).
+- (void)enumerateSmc {
+    _smcEnumerated = YES;
+    _smcList = [NSMutableData data];
+    if (!_smc) return;
+    uint32_t n = [_smc keyCount];
+    for (uint32_t i = 0; i < n && i < 8192; i++) {
+        uint32_t key;
+        VTSMCKeyInfo inf;
+        if (![_smc keyAt:i key:&key]) continue;
+        char kb[4] = {(char)(key >> 24), (char)(key >> 16), (char)(key >> 8), (char)key};
+        const char *grp, *what;
+        if (!sensors_smc_group(kb, 4, &grp, &what)) continue;
+        if (![_smc keyInfo:key info:&inf] || !VTSMCNumericType(inf)) continue;
+        double v;
+        if (![_smc readValue:key info:inf value:&v]) continue;
+        if (!smc_plausible(kb[0], v)) continue;
+        VTSMCEntry e = {key, inf, grp, what, YES, kb[0] != 'T', v};
+        [_smcList appendBytes:&e length:sizeof e];
+    }
+    _smcTempsNs = VTMonoNs();
+}
+
+// Sensor list for the sensors panel (docs/PROTOCOL.md, `N`). SMC reads cost
+// about 90 us each and there are hundreds of keys, so each refresh (at most
+// every 4 s, however many clients ask) re-reads a slice of them in turn: 40
+// temperatures and 8 rails, about 4 ms.
+- (void)appendSensors:(NSMutableData *)outData sample:(VTSample *)s {
+    if (!_smcEnumerated) [self enumerateSmc];
+    VTSMCEntry *list = _smcList.mutableBytes;
+    size_t n = _smcList.length / sizeof(VTSMCEntry);
+    uint64_t now = VTMonoNs();
+    if (now > _smcTempsNs && now - _smcTempsNs >= 4000000000ULL) {
+        _smcTempsNs = now;
+        if (_smc && n > 0) {
+            size_t temps = 0, rails = 0;
+            for (size_t i = 0; i < n && temps < 40; i++) {
+                _smcTcur = (_smcTcur + 1) % n;
+                VTSMCEntry *k = &list[_smcTcur];
+                if (k->rail) continue;
+                k->hasValue = [_smc readValue:k->key info:k->info value:&k->value];
+                temps++;
+            }
+            for (size_t i = 0; i < n && rails < 8; i++) {
+                _smcRcur = (_smcRcur + 1) % n;
+                VTSMCEntry *k = &list[_smcRcur];
+                if (!k->rail) continue;
+                k->hasValue = [_smc readValue:k->key info:k->info value:&k->value];
+                rails++;
+            }
+        }
+    }
+    buf_t out = {0};
+    for (size_t i = 0; i < n; i++) {
+        const VTSMCEntry *k = &list[i];
+        char kb[5] = {(char)(k->key >> 24), (char)(k->key >> 16), (char)(k->key >> 8), (char)k->key, 0};
+        char lb[64];
+        if (k->what[0]) snprintf(lb, sizeof lb, "%s %s", k->what, kb);
+        else snprintf(lb, sizeof lb, "%s", kb);
+        const char *unit = kb[0] == 'T' ? "C" : kb[0] == 'P' ? "W" : kb[0] == 'V' ? "V" : "A";
+        BOOL hv = k->hasValue && smc_plausible(kb[0], k->value);
+        sensors_write_row(&out, k->group, lb, unit, hv, k->value, false, 0);
+    }
+    for (size_t k = 0; k < _nfans; k++) {
+        char lb[16];
+        snprintf(lb, sizeof lb, "Fan %zu", k + 1);
+        sensors_write_row(&out, "fans", lb, "rpm", _fanHasLast[k], _fanLast[k], _fanHasMax[k], _fanMax[k]);
+    }
+    battery_t b;
+    if ([self battery:s into:&b]) battery_write(&b, &out);
+    if (out.len) [outData appendBytes:out.p length:out.len];
+    buf_free(&out);
 }
 
 // enable: reset the per-phase counters (bench-sample calls it after the
