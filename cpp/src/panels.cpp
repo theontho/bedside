@@ -43,8 +43,10 @@ size_t PanelState::want_rows() const { return std::min(kMaxRows, std::max<size_t
 void PanelState::maybe_request(Conn& cn, const Info& info, uint32_t interval_s) {
     const uint64_t now = mono_ns();
     // the first answer after a pause has no rates (window=0): ask again in 1 s
-    // (the daemon rescans at most every 2 s, so asking faster gains nothing)
-    const uint64_t every = have_procs && hdr.window == 0 ? kSec : uint64_t{std::max<uint32_t>(interval_s, 2)} * kSec;
+    // (the daemon rescans at most every `interval` s, 4 s on hosts with many
+    // processes, so asking faster gains nothing)
+    const uint64_t scan_s = hdr.interval >= 1 && hdr.interval <= 60 ? static_cast<uint64_t>(hdr.interval) : 0;
+    const uint64_t every = have_procs && hdr.window == 0 ? kSec : std::max<uint64_t>({interval_s, 2, scan_s}) * kSec;
     if (want_procs && supports_procs(info) && (p_req_ns == 0 || subz(now, p_req_ns) >= every)) {
         p_req_ns = now;
         std::string b(8, '\0');
@@ -65,16 +67,24 @@ void PanelState::maybe_request(Conn& cn, const Info& info, uint32_t interval_s) 
     }
 }
 
-void PanelState::local_refresh(procs::Scanner& sc, Collector& col, const Sample& sample, OptD cpu_w) {
+void PanelState::local_refresh(procs::Scanner& sc, procs::PowerMean& pw, Collector& col, const Sample& sample, OptD cpu_w) {
     std::string b;
     if (want_procs) {
         if (key == procs::Key::Net) sc.want_net(mono_ns());
-        sc.scan(mono_ns(), cpu_w);
-        procs::Opts o;
-        o.key = key;
-        o.n = want_rows();
-        sc.write(b, o);
-        on_procs(b);
+        // every refresh on small hosts (as before); at the long period on
+        // hosts with many processes, re-sorting the last scan in between
+        // when the key or the scroll position changed
+        const uint64_t now0 = mono_ns();
+        const bool scan = sc.period_ns() <= procs::kPeriodSmallNs || sc.window_s() == 0 || sc.due(now0, 100'000'000ULL);
+        if (scan) sc.scan(now0, pw.take(cpu_w));
+        if (scan || p_req_ns == 0) {
+            p_req_ns = now0;
+            procs::Opts o;
+            o.key = key;
+            o.n = want_rows();
+            sc.write(b, o);
+            on_procs(b);
+        }
     }
     const uint64_t now = mono_ns();
     if (want_sensors && (s_req_ns == 0 || subz(now, s_req_ns) >= 5 * kSec)) {

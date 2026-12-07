@@ -117,6 +117,32 @@ TEST(xz_errors_match_zig) {
     CHECK_EQ(xz_decode(xz_wrap(data, "hi!", 0)).error(), std::string_view("ReadFailed"));
 }
 
+TEST(xz_lzma_chunk_whose_range_coder_does_not_end_at_code_0_is_corrupt) {
+    // the Zig reference's test of that name: std's LZMA decoder accepted a
+    // chunk whose last bytes were damaged when the decoded bytes came out the
+    // same (the block check then matches too); liblzma, xz and Python reject
+    // it, and so does the import now (PATH: ReadFailed)
+    const std::string text = "#ht1 host=t\n#cols t,cpu/10\n#rows 4\n1796600000,1\n1,2\n1,2\n1,2\n";
+    // python lzma.compress(text, check=CHECK_CRC32, preset=0): one LZMA
+    // chunk, its data at bytes 30..85
+    const std::string good = unhex("fd377a585a0000016922de36020021010c0000008f98419ce0003b00365d00119a0a8310454aa1c6894a9ec32ca1cf9deaf00d6fde5965c17fa6277bb7a101c430f4502c8490f15652b9a918490d41e0041d682000000000f115ef7e00014e3c27ab13619042990d010000000001595a");
+    auto r = xz_decode(good);
+    CHECK(r.has_value());
+    if (r) CHECK_EQ(*r, text);
+    // the last data byte 0x00 -> 0x01: same text, but code != 0 at the end
+    std::string bad = good;
+    bad[84] = static_cast<char>(bad[84] ^ 0x01);
+    CHECK_EQ(xz_decode(bad).error(), std::string_view("ReadFailed"));
+    // python rejects every one of the 440 single-bit flips of the LZMA data;
+    // so does xz_decode (std accepted 20 of them with the right text)
+    for (size_t i = 30; i < 85; i++)
+        for (int bit = 0; bit < 8; bit++) {
+            std::string y = good;
+            y[i] = static_cast<char>(y[i] ^ (1 << bit));
+            if (xz_decode(y)) vt::failed(__FILE__, __LINE__, std::format("flip {}.{} decoded", i, bit));
+        }
+}
+
 TEST(xz_block_checks_index_and_footer_are_verified_any_cut_is_an_error) {
     // the Zig reference's test "xz: block checks, index and footer are
     // verified; any cut is an error": python lzma (preset 0: one stored LZMA2

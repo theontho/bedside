@@ -3,6 +3,7 @@
 // request in the last 10 s). Text format: docs/PROTOCOL.md (`p` / `P`).
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <span>
@@ -77,6 +78,7 @@ struct Header {
     bool energy_est = false;
     size_t procs = 0, unreadable = 0;
     double window = 0;
+    double interval = 0;  // seconds between the daemon's scans (0: not sent, an older daemon)
 };
 
 struct Row {
@@ -103,15 +105,56 @@ private:
 
 // ---------------------------------------------------------------- scanner
 
+// ---------------------------------------------------------------- scan period
+// How often to scan while a client wants process data. A scan costs about
+// the same per process (mostly the kernel generating /proc/<pid>/stat), so a
+// host with many processes scans half as often: every 2 s up to about 1,000
+// processes, every 4 s above. The choice is made from the last scan's count
+// (processes seen, unreadable ones included) with hysteresis so it does not
+// flap: 2 s -> 4 s above kLargeAbove, 4 s -> 2 s below kSmallBelow. Rates
+// are always over the actual time between the two scans, so they stay
+// right at either period.
+inline constexpr uint64_t kPeriodSmallNs = 2'000'000'000ULL;
+inline constexpr uint64_t kPeriodLargeNs = 4'000'000'000ULL;
+inline constexpr size_t kLargeAbove = 1100;
+inline constexpr size_t kSmallBelow = 900;
+
+// The period after a scan that saw `procs` processes, from the current one.
+constexpr uint64_t next_period(uint64_t cur, size_t procs) {
+    if (cur == kPeriodLargeNs) return procs < kSmallBelow ? kPeriodSmallNs : kPeriodLargeNs;
+    return procs > kLargeAbove ? kPeriodLargeNs : kPeriodSmallNs;
+}
+
+// The mean CPU package power over a scan window, for the Linux energy
+// split: add each sample taken since the last scan, take the mean at the
+// next one, so a 4 s window splits 4 s of power, not the last second's.
+struct PowerMean {
+    double sum = 0;
+    uint32_t n = 0;
+    void add(std::optional<double> w);
+    // The mean since the last take (fallback when nothing was added); clears.
+    std::optional<double> take(std::optional<double> fallback);
+};
+
 class Scanner {
 public:
     Scanner();
+    // A scanner reading processes under root (Linux; tests use a fake one).
+    explicit Scanner(std::string root);
     ~Scanner();
     Scanner(const Scanner&) = delete;
     Scanner& operator=(const Scanner&) = delete;
 
-    // Forget previous readings (a scan after a long pause would average over it).
+    // Forget previous readings (a scan after a long pause would average over
+    // it). The period is kept: it follows the host's process count.
     void reset();
+    // Time from the last scan to the next one: the short period after a
+    // scan without rates (the first after a pause), else the chosen period.
+    [[nodiscard]] uint64_t period_now() const { return window_s_ == 0 ? kPeriodSmallNs : period_ns_; }
+    // A scan is due at now (slack: how early a periodic caller may be).
+    [[nodiscard]] bool due(uint64_t now_ns, uint64_t slack_ns) const {
+        return last_ns_ == 0 || now_ns - std::min(now_ns, last_ns_) + slack_ns >= period_now();
+    }
     // Sort keys this host can answer.
     [[nodiscard]] std::array<bool, 5> keys() const;
     [[nodiscard]] std::string keys_text() const;
@@ -124,6 +167,8 @@ public:
     void write(std::string& out, const Opts& o);
 
     [[nodiscard]] uint64_t last_ns() const { return last_ns_; }
+    [[nodiscard]] uint64_t period_ns() const { return period_ns_; }
+    [[nodiscard]] double window_s() const { return window_s_; }
     [[nodiscard]] const std::vector<Proc>& list() const { return list_; }
     [[nodiscard]] size_t open_fds() const { return open_fds_; }
     [[nodiscard]] size_t fd_budget() const { return fd_budget_; }
@@ -147,6 +192,8 @@ private:
     uint64_t last_ns_ = 0;
     double window_s_ = 0;
     size_t unreadable_ = 0;
+    uint64_t period_ns_ = kPeriodSmallNs;  // next_period of the last scan's count
+    std::string root_ = "/proc";           // a fake one in tests
     Users users_;
     bool energy_est_ = VITALS_LINUX;
     Fd proc_fd_;

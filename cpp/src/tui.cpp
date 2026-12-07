@@ -340,6 +340,7 @@ struct LocalSrc {
     std::unique_ptr<Collector> col;
     Sample sample;
     procs::Scanner procs;
+    procs::PowerMean procs_w;  // CPU package power since the last process scan (energy split)
 };
 
 struct HostCache {
@@ -968,7 +969,8 @@ void App::local_panels() {
     if (!pv.want_procs && !pv.want_sensors) return;
     OptD cpu_w = dir.get("p.pkg");
     if (!cpu_w) cpu_w = dir.get("p.apu.cpu");
-    pv.local_refresh(l->procs, *l->col, l->sample, cpu_w);
+    if (pv.want_procs) l->procs_w.add(cpu_w);
+    pv.local_refresh(l->procs, l->procs_w, *l->col, l->sample, cpu_w);
 }
 
 // ------------------------------------------------------------ clicks and keys

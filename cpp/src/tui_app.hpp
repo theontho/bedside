@@ -250,7 +250,7 @@ struct PanelState {
     void on_sensors(std::string_view payload);
     [[nodiscard]] size_t want_rows() const;
     void maybe_request(Conn& cn, const Info& info, uint32_t interval_s);
-    void local_refresh(procs::Scanner& sc, Collector& col, const Sample& sample, OptD cpu_w);
+    void local_refresh(procs::Scanner& sc, procs::PowerMean& pw, Collector& col, const Sample& sample, OptD cpu_w);
     bool on_key(uint8_t k, const Info& info);
     void scroll_by(long n);
     [[nodiscard]] size_t max_scroll() const;
