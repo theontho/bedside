@@ -238,6 +238,8 @@ pub struct Header {
     pub procs: usize,
     pub unreadable: usize,
     pub window: f64,
+    /// seconds between the daemon's scans (0: not sent, an older daemon)
+    pub interval: f64,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -287,6 +289,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
             "procs" => hdr.procs = v.parse().unwrap_or(0),
             "unreadable" => hdr.unreadable = v.parse().unwrap_or(0),
             "window" => hdr.window = opt_num(v).unwrap_or(0.0),
+            "interval" => hdr.interval = opt_num(v).unwrap_or(0.0),
             _ => {}
         }
     }
@@ -402,16 +405,76 @@ impl Default for Prev {
     }
 }
 
+// ---------------------------------------------------------------- scan period
+
+/// How often to scan while a client wants process data. A scan costs about
+/// the same per process (mostly the kernel generating /proc/<pid>/stat), so
+/// a host with many processes scans half as often: every 2 s up to about
+/// 1,000 processes, every 4 s above. The choice is made from the last
+/// scan's count (processes seen, unreadable ones included) with hysteresis
+/// so it does not flap: 2 s -> 4 s above `LARGE_ABOVE`, 4 s -> 2 s below
+/// `SMALL_BELOW`. Rates are always computed over the actual time between
+/// the two scans, so they stay right at either period.
+pub const PERIOD_SMALL_NS: u64 = 2_000_000_000;
+pub const PERIOD_LARGE_NS: u64 = 4_000_000_000;
+pub const LARGE_ABOVE: usize = 1100;
+pub const SMALL_BELOW: usize = 900;
+
+/// The period after a scan that saw `procs` processes, from the current one.
+pub fn next_period(cur: u64, procs: usize) -> u64 {
+    if cur == PERIOD_LARGE_NS {
+        if procs < SMALL_BELOW { PERIOD_SMALL_NS } else { PERIOD_LARGE_NS }
+    } else if procs > LARGE_ABOVE {
+        PERIOD_LARGE_NS
+    } else {
+        PERIOD_SMALL_NS
+    }
+}
+
+/// The mean CPU package power over a scan window, for the Linux energy
+/// split: the caller adds each sample taken since the last scan and takes
+/// the mean at the next one, so a 4 s window splits 4 s of power, not the
+/// last second's.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct PowerMean {
+    sum: f64,
+    n: u32,
+}
+
+impl PowerMean {
+    pub fn add(&mut self, w: Option<f64>) {
+        let Some(x) = w else { return };
+        if !x.is_finite() {
+            return;
+        }
+        self.sum += x;
+        self.n += 1;
+    }
+
+    /// The mean since the last take (`fallback` when nothing was added); clears.
+    pub fn take(&mut self, fallback: Option<f64>) -> Option<f64> {
+        let r = if self.n > 0 { Some(self.sum / self.n as f64) } else { fallback };
+        *self = PowerMean::default();
+        r
+    }
+}
+
+// ---------------------------------------------------------------- scanner
+
 pub struct Scanner {
     pub list: Vec<Proc>,
     prev: HashMap<i32, Prev>,
     next: HashMap<i32, Prev>,
     pub last_ns: u64,
-    window_s: f64,
+    pub window_s: f64,
     unreadable: usize,
+    /// scan period chosen from the last scan's process count (next_period)
+    pub period_ns: u64,
     users: Users,
     energy_est: bool,
     // Linux
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    root: String,
     proc_fd: i32,
     page: u64,
     /// stat files kept open, and how many may be (below RLIMIT_NOFILE)
@@ -442,6 +505,11 @@ impl Default for Scanner {
 
 impl Scanner {
     pub fn new() -> Scanner {
+        Self::new_at("/proc")
+    }
+
+    /// A scanner reading processes under `root` (Linux; tests use a fake one).
+    pub fn new_at(root: &str) -> Scanner {
         let mut s = Scanner {
             list: Vec::new(),
             prev: HashMap::new(),
@@ -449,8 +517,10 @@ impl Scanner {
             last_ns: 0,
             window_s: 0.0,
             unreadable: 0,
+            period_ns: PERIOD_SMALL_NS,
             users: Users::default(),
             energy_est: sys::IS_LINUX,
+            root: root.to_string(),
             proc_fd: -1,
             page: 4096,
             open_fds: 0,
@@ -467,8 +537,9 @@ impl Scanner {
         };
         #[cfg(target_os = "linux")]
         {
-            // SAFETY: literal path; flags are valid for open(2).
-            s.proc_fd = unsafe { libc::open(c"/proc".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+            let croot = std::ffi::CString::new(root).unwrap_or_default();
+            // SAFETY: croot is NUL-terminated; flags are valid for open(2).
+            s.proc_fd = unsafe { libc::open(croot.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
             // SAFETY: sysconf has no memory arguments.
             let ps = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
             if ps > 0 {
@@ -517,11 +588,25 @@ impl Scanner {
     }
 
     /// Forget previous readings (a scan after a long pause would average
-    /// rates over the whole pause).
+    /// rates over the whole pause). The period is kept: it follows the
+    /// host's process count, not the client.
     pub fn reset(&mut self) {
         Self::close_fds(&mut self.prev, &mut self.open_fds);
         self.prev.clear();
         self.last_ns = 0;
+        self.window_s = 0.0;
+    }
+
+    /// Time from the last scan to the next one. A scan without rates (the
+    /// first after a pause) is followed by one at the short period, so a
+    /// client that just opened the box sees rates as soon as on a small host.
+    pub fn period_now(&self) -> u64 {
+        if self.window_s == 0.0 { PERIOD_SMALL_NS } else { self.period_ns }
+    }
+
+    /// A scan is due at `now` (`slack`: how early a periodic caller may be).
+    pub fn due(&self, now_ns: u64, slack_ns: u64) -> bool {
+        self.last_ns == 0 || now_ns.saturating_sub(self.last_ns) + slack_ns >= self.period_now()
     }
 
     /// Sort keys this host can answer.
@@ -554,6 +639,7 @@ impl Scanner {
         std::mem::swap(&mut self.prev, &mut self.next);
         self.window_s = dt;
         self.last_ns = now_ns;
+        self.period_ns = next_period(self.period_ns, self.list.len() + self.unreadable);
         if sys::IS_MACOS && now_ns < self.net_until_ns && now_ns.saturating_sub(self.net_last_ns) >= 4_900_000_000 {
             self.sample_net(now_ns);
         }
@@ -572,7 +658,7 @@ impl Scanner {
         if self.proc_fd < 0 {
             return;
         }
-        let Ok(rd) = std::fs::read_dir("/proc") else { return };
+        let Ok(rd) = std::fs::read_dir(&self.root) else { return };
         let mut total_dticks: u64 = 0;
         let mut buf = [0u8; 1024];
         for ent in rd.flatten() {
@@ -780,13 +866,14 @@ impl Scanner {
     pub fn write(&mut self, out: &mut String, o: Opts) {
         let _ = write!(
             out,
-            "sort={}\nkeys={}\nenergy={}\nprocs={}\nunreadable={}\nwindow={:.2}\n\n",
+            "sort={}\nkeys={}\nenergy={}\nprocs={}\nunreadable={}\nwindow={:.2}\ninterval={}\n\n",
             o.key.name(),
             self.keys_text(),
             if self.energy_est { "est" } else { "measured" },
             self.list.len() + self.unreadable,
             self.unreadable,
-            zf(self.window_s)
+            zf(self.window_s),
+            self.period_ns / 1_000_000_000
         );
         let top = top_n(&self.list, o.key, o.n.min(500));
         for i in top {
@@ -997,7 +1084,7 @@ mod tests {
 
     #[test]
     fn p_payload_round_trip() {
-        let mut b = String::from("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\nfuture=ignored\n\n");
+        let mut b = String::from("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n");
         let mut p = Proc { pid: 77, cpu: Some(12.34), mem: Some(1 << 30), rd: Some(512.0), wr: None, watts: Some(1.5), ..Default::default() };
         p.set_name(b"my\tproc");
         write_row(&mut b, &p, "alice", "my proc --flag\twith tab");
@@ -1009,6 +1096,7 @@ mod tests {
         assert!(hdr.energy_est);
         assert_eq!(hdr.procs, 412);
         assert_eq!(hdr.unreadable, 3);
+        assert_eq!(hdr.interval, 4.0);
         assert_eq!(rows[0].pid, 77);
         assert_eq!(rows[0].user, "alice");
         assert!((rows[0].cpu.unwrap() - 12.3).abs() < 0.001);
@@ -1062,5 +1150,118 @@ mod tests {
         assert_eq!(s.open_fds, held);
         s.reset();
         assert_eq!(s.open_fds, 0);
+    }
+
+    #[test]
+    fn scan_period_2s_up_to_about_1000_processes_4s_above_with_hysteresis() {
+        let (sm, lg) = (PERIOD_SMALL_NS, PERIOD_LARGE_NS);
+        assert_eq!(next_period(sm, 0), sm);
+        assert_eq!(next_period(sm, 1100), sm);
+        assert_eq!(next_period(sm, 1101), lg);
+        assert_eq!(next_period(lg, 1101), lg);
+        assert_eq!(next_period(lg, 1000), lg); // between: no flapping
+        assert_eq!(next_period(lg, 900), lg);
+        assert_eq!(next_period(lg, 899), sm);
+        assert_eq!(next_period(sm, 1000), sm);
+        let mut m = PowerMean::default();
+        assert_eq!(m.take(Some(7.0)), Some(7.0));
+        assert_eq!(m.take(None), None);
+        m.add(Some(10.0));
+        m.add(None);
+        m.add(Some(f64::NAN));
+        m.add(Some(20.0));
+        assert_eq!(m.take(Some(99.0)), Some(15.0));
+        assert_eq!(m.take(Some(99.0)), Some(99.0)); // cleared
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_write(dir: &std::path::Path, name: &str, data: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), data).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_proc(root: &std::path::Path, pid: i32, ticks: u64, start: u64, rd: u64) {
+        let dir = root.join(pid.to_string());
+        fake_write(&dir, "stat", &format!("{pid} (x y) S 1 1 1 0 -1 0 0 0 0 0 {ticks} 0 0 0 20 0 1 0 {start} 100 25 0\n"));
+        fake_write(&dir, "io", &format!("rchar: 1\nread_bytes: {rd}\nwrite_bytes: 0\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fake_stat_only(root: &std::path::Path, pid: i32) {
+        fake_write(&root.join(pid.to_string()), "stat", &format!("{pid} (idle) S 1 1 1 0 -1 0 0 0 0 0 5 0 0 0 20 0 1 0 {pid} 100 25 0\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fake_proc_root_the_period_follows_the_process_count_rates_over_the_elapsed_time() {
+        let root = std::env::temp_dir().join(format!("vitals-rs-fakeproc-period-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        fake_proc(&root, 100, 1000, 77, 0);
+        fake_proc(&root, 200, 500, 88, 0);
+        // 1,148 idle processes: 1,150 in all
+        for i in 0..1148 {
+            fake_stat_only(&root, 1000 + i);
+        }
+        let mut s = Scanner::new_at(root.to_str().unwrap());
+        let ms = 1_000_000u64;
+        let find = |s: &Scanner, pid: i32| s.list.iter().find(|p| p.pid == pid).cloned().unwrap();
+        assert_eq!(s.period_ns, PERIOD_SMALL_NS);
+        s.scan(1000 * ms, Some(10.0));
+        assert_eq!(s.list.len(), 1150);
+        // above 1,100: 4 s, but the scan after a first reading comes at 2 s
+        assert_eq!(s.period_ns, PERIOD_LARGE_NS);
+        assert_eq!(s.period_now(), PERIOD_SMALL_NS);
+        assert!(!s.due(2900 * ms, 0) && s.due(3000 * ms, 0));
+        s.scan(3000 * ms, Some(10.0));
+        assert_eq!(s.period_now(), PERIOD_LARGE_NS);
+        assert!(!s.due(6900 * ms, 0) && s.due(6900 * ms, 100 * ms) && s.due(7000 * ms, 0));
+        {
+            let mut b = String::new();
+            s.write(&mut b, Opts { key: Key::Cpu, n: 1, args: false });
+            let (hdr, _) = parse(b.as_bytes(), 1);
+            assert_eq!(hdr.interval, 4.0);
+            assert_eq!(hdr.procs, 1150);
+        }
+        // 100 runs 200 ticks and reads 8192 bytes in 4 s; 200 runs 200 ticks
+        // too; package power over the window is 12 W: rates are per second of
+        // the 4 s, not of 2 s
+        fake_proc(&root, 100, 1200, 77, 8192);
+        fake_proc(&root, 200, 700, 88, 0);
+        s.scan(7000 * ms, Some(12.0));
+        let p = find(&s, 100);
+        assert!((s.window_s - 4.0).abs() < 1e-9);
+        assert!((p.cpu.unwrap() - 50.0).abs() < 0.001);
+        assert_eq!(p.rd, Some(2048.0));
+        assert!((p.watts.unwrap() - 6.0).abs() < 0.001); // half the ticks
+        assert!((find(&s, 200).watts.unwrap() - 6.0).abs() < 0.001);
+        assert_eq!(find(&s, 1000).cpu, Some(0.0));
+        // down to 950 (between the thresholds): stays at 4 s
+        for i in 948..1148 {
+            std::fs::remove_dir_all(root.join((1000 + i).to_string())).unwrap();
+        }
+        s.scan(11000 * ms, Some(10.0));
+        assert_eq!(s.list.len(), 950);
+        assert_eq!(s.period_ns, PERIOD_LARGE_NS);
+        // below 900: back to 2 s
+        for i in 848..948 {
+            std::fs::remove_dir_all(root.join((1000 + i).to_string())).unwrap();
+        }
+        s.scan(15000 * ms, Some(10.0));
+        assert_eq!(s.list.len(), 850);
+        assert_eq!(s.period_ns, PERIOD_SMALL_NS);
+        // up to 1,050 (between): stays at 2 s
+        for i in 848..1048 {
+            fake_stat_only(&root, 1000 + i);
+        }
+        s.scan(17000 * ms, Some(10.0));
+        assert_eq!(s.list.len(), 1050);
+        assert_eq!(s.period_ns, PERIOD_SMALL_NS);
+        // a pause keeps the period (it follows the host) but needs a new window
+        s.reset();
+        assert!(s.due(17001 * ms, 0));
+        assert_eq!(s.period_now(), PERIOD_SMALL_NS);
+        drop(s);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

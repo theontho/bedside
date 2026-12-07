@@ -51,14 +51,12 @@ ReleaseSafe: arithmetic overflow panics instead of wrapping silently.
 
 ## Dependencies
 
-There are two direct dependencies and 5 crates in total, plus vitals-rs
+There is one direct dependency and 1 crate in total, plus vitals-rs
 itself. Everything is built from source by cargo.
 
 | crate | why | lines of Rust (vendored) |
 |---|---|---|
 | `libc` 0.2 | System calls and C types: termios, poll, flock, getrusage, clock_gettime, dlopen, madvise, sysctl and the Mach types. std does not expose these. Only the target's modules are compiled. | 133 106 (all platforms) |
-| `lzma-rs` 0.3 (no default features) | The xz decoder for `import-host-telemetry` (`.htz` archives). Writing LZMA2 by hand is not worth it, and Zig's std has one built in. Pure Rust. | 4 007 |
-| ↳ `byteorder`, `crc`, `crc-catalog` | Pulled in by lzma-rs. | 5 522 + 1 636 + 3 241 |
 
 Deliberately **not** used, and written by hand instead:
 
@@ -66,6 +64,7 @@ Deliberately **not** used, and written by hand instead:
 |---|---|
 | serde/serde_json | `json.rs`: a 250-line value parser and escaper for agent-coord's `state.json` and the jobs API |
 | crc32fast | a const-built table (`codec.rs`) |
+| lzma-rs | `import.rs`: an LZMA2 decoder of about 300 lines with Zig's rules (lzma-rs was used until December 2026; it did not check that a chunk's range coder ends at code 0, as liblzma and Zig do, and its state is not reachable from outside) |
 | crossterm/ratatui | `tui/term.rs`, about 290 lines: a cell grid with diffed output, the same design as `term.zig` |
 | core-foundation and io-kit-sys | `collect/darwin.rs`: hand-declared `extern "C"` and an RAII guard for CF objects |
 | nvml-wrapper | `collect/nvml.rs`: dlopen and the 15 functions actually used |

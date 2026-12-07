@@ -16,8 +16,6 @@ path = "src/main.rs"
 # syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
 # ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
 libc = "0.2"
-# xz decoder for `import-host-telemetry` (.htz archives); pure Rust
-lzma-rs = { version = "0.3", default-features = false, features = ["raw_decoder"] }
 
 [profile.release]
 opt-level = 3

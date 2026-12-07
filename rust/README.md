@@ -90,10 +90,10 @@ cargo test                       # unit tests
 
 Dependencies:
 
-- `libc`, for system calls;
-- `lzma-rs`, the xz decoder for `import-host-telemetry`.
+- `libc`, for system calls.
 
-Everything else is written by hand, including CRC32, JSON, the terminal UI,
+Everything else is written by hand, including CRC32, the xz/LZMA2 decoder
+for `import-host-telemetry`, JSON, the terminal UI,
 the plug's HTTP client and the macOS framework bindings.
 [docs/DEV-NOTES.md](docs/DEV-NOTES.md) explains why.
 
