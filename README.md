@@ -297,6 +297,11 @@ Measured on the machines it was developed on (details in DEV-NOTES):
 | TUI against the daemon, Linux | ≈0.03% | 3.1 MB |
 | TUI sampling by itself, Linux | ≈0.27% | 29 MB (NVML loaded in-process) |
 
+## History
+
+`python/vitals` is the original single-file Python monitor this project
+started from, kept unchanged for comparison (see python/README.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
