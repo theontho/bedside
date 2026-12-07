@@ -7,7 +7,8 @@ import { Fs } from "./fs.ts";
 import { libc, pollIn } from "./libc_linux.ts";
 import { MAX_DEVS, Nvml } from "./nvml.ts";
 import * as parse from "./parse.ts";
-import type { Registry, Sample } from "./series.ts";
+import * as sensors from "./sensors.ts";
+import { MISSING, type Registry, type Sample } from "./series.ts";
 import * as sys from "./sys.ts";
 import type { Shared } from "./collect.ts";
 
@@ -267,6 +268,14 @@ export class Rapl {
 
 // ------------------------------------------------------------------ Linux
 
+/** A sample value in real units, or null. */
+export function sval(reg: Registry, s: Sample, id: number | undefined): number | null {
+  if (id === undefined || id >= reg.count()) return null;
+  const v = s.get(id);
+  if (v === MISSING) return null;
+  return v / reg.get(id).scale;
+}
+
 export class Linux {
   shared: Shared = { dt_s: 0, busy_us: 0, pkg_w: null, gpu_w: new Array(MAX_DEVS).fill(null) };
   buf = Buffer.alloc(256 * 1024);
@@ -298,6 +307,12 @@ export class Linux {
   amd: AmdState[] = [];
   nv: Nvml | null = null;
   nvIds: number[][] = [];
+  /** every hwmon reading: the sensors panel (on demand), t.board and fan.N */
+  hw = new sensors.Hwmon();
+  boardId: number | null = null;
+  fanIds: number[] = [];
+  fanItems: number[] = [];
+  battId: number | null = null;
   nvSlow: (number | null)[][] = [];
   lastSlowDev = 0;
   nvPaged = 0;
@@ -355,6 +370,7 @@ export class Linux {
 
   close(): void {
     this.rapl.close();
+    this.hw.close();
   }
 
   private registerFixed(): void {
@@ -482,6 +498,56 @@ export class Linux {
     this.ctScanned = true;
     this.scanZram();
     this.scanAmd();
+    this.scanSensors();
+  }
+
+  /** Board temperatures and chassis fans become series (t.board, fan.N); a
+   * battery gives batt.w. The rest of hwmon is read only for the panel. */
+  private scanSensors(): void {
+    this.hw.scan();
+    this.hw.scanNs = sys.monoNs();
+    this.fanIds = [];
+    this.fanItems = [];
+    this.hw.items.forEach((it, i) => {
+      if (it.board && this.boardId === null) this.boardId = this.reg.add("t.board", 1);
+      if (it.kind === sensors.Kind.fan && it.group === "fans" && this.fanIds.length < 16) {
+        this.fanIds.push(this.reg.add(`fan.${this.fanIds.length}`, 1));
+        this.fanItems.push(i);
+      }
+    });
+    if (this.battId === null && sensors.linuxBattery() !== null) this.battId = this.reg.add("batt.w", 10);
+  }
+
+  /** Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`). */
+  sensorList(s: Sample): string {
+    this.hw.refreshAll(sys.monoNs());
+    let out = this.hw.write();
+    const v = (id: number | undefined) => sval(this.reg, s, id);
+    if (this.rapl.mode !== "none") {
+      out += sensors.row("cpu", "CPU package", "W", v(this.id.pkg), null);
+      out += sensors.row("cpu", "CPU cores", "W", v(this.id.core), null);
+    }
+    const nv = this.nv;
+    if (nv) {
+      for (let i = 0; i < nv.n; i++) {
+        const ids = this.nvIds[i]!;
+        const name = nv.devName(i);
+        const lab = (x: string, fb: string) => (sys.byteLen(name) + 1 + x.length > 96 ? fb : `${name} ${x}`);
+        out += sensors.row("gpu", lab("temperature", "GPU temperature"), "C", v(ids[6]), null);
+        out += sensors.row("gpu", lab("fan", "GPU fan"), "%", v(ids[10]), 100);
+        out += sensors.row("gpu", lab("power", "GPU power"), "W", v(ids[4]), v(ids[5]));
+      }
+    }
+    for (const a of this.amd) {
+      if (!a.apu) continue;
+      out += sensors.row("power", "APU package", "W", v(a.ids[5]), null);
+      out += sensors.row("power", "APU CPU", "W", v(a.ids[6]), null);
+      out += sensors.row("power", "APU SoC", "W", v(a.ids[7]), null);
+      out += sensors.row("power", "APU GFX", "W", v(a.ids[8]), null);
+    }
+    const b = sensors.linuxBattery();
+    if (b) out += sensors.batteryRows(b);
+    return out;
   }
 
   private scanDisks(): void {
@@ -869,6 +935,19 @@ export class Linux {
       }
     }
     if (this.mhzLast !== null) s.setF(id.mhz!, 1, this.mhzLast);
+    if (slowTick) this.hw.refreshStored();
+    if (this.boardId !== null) {
+      const bm = this.hw.boardMax();
+      if (bm !== null) s.set(this.boardId, Math.round(bm));
+    }
+    this.fanIds.forEach((fid, k) => {
+      const fv = this.hw.valueAt(this.fanItems[k]!);
+      if (fv !== null) s.set(fid, Math.round(fv));
+    });
+    if (this.battId !== null) {
+      const b = sensors.linuxBattery();
+      if (b && b.watts !== null) s.setF(this.battId, 10, b.watts);
+    }
     mark(0);
 
     if (this.rapl.mode !== "none") {
@@ -985,6 +1064,12 @@ export class Linux {
     if (this.rapl.problem.length > 0 && this.rapl.mode === "none") out += `note.rapl=${this.rapl.problem}\n`;
     if (this.rapl.mode === "helper") out += this.rapl.legacy ? "rapl=helper-legacy\n" : "rapl=helper\n";
     if (this.rapl.mode === "direct") out += "rapl=direct\n";
+    this.fanIds.forEach((_, k) => {
+      const it = this.hw.items[this.fanItems[k]!]!;
+      out += `fan.${k}=${it.label}\n`;
+      if (it.max !== null) out += `fan.${k}.max=${sys.fmtD(it.max, 0)}\n`;
+    });
+    out += "sensors=1\n";
     if (this.nvPaged > 0) out += `nvml_paged_kib=${Math.floor(this.nvPaged / 1024)}\n`;
     return out;
   }

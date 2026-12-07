@@ -320,7 +320,8 @@ function importRaw(cfg: Config, scratch: Scratch, t: Table, now: number, st: Sta
           const v = sg.cols[ci]![row]!;
           if (v === MISSING) continue;
           const slot = Math.floor((times[row]! - h) / iv);
-          if (slot >= slots) continue;
+          // rows out of time order can fall before the hour: skipped
+          if (slot < 0 || slot >= slots) continue;
           vals[slot] = convert(v, mp.fromScale, mp.tgt);
           any = true;
         }
@@ -359,7 +360,10 @@ function importBuckets(cfg: Config, scratch: Scratch, t: Table, targets: store.T
     if (width <= 0) width = sys.mod(times[0]!, 900) === 0 ? 900 : 60;
     if (width > 7 * 86400) continue;
     const start = times[0]!;
+    // rows out of time order: those before the first row are skipped, and a
+    // segment whose last row is before its first has no span
     const span = Math.floor((times[rows - 1]! - start) / width) + 1;
+    if (span <= 0) continue;
     let nCol: number[] | null = null;
     sg.specs.forEach((sp, i) => {
       if (specName(sp) === "n") nCol = sg.cols[i]!;
@@ -381,7 +385,7 @@ function importBuckets(cfg: Config, scratch: Scratch, t: Table, targets: store.T
         const v = sg.cols[ci]![r]!;
         if (v === MISSING) continue;
         const b = Math.floor((times[r]! - start) / width);
-        if (b >= span) continue;
+        if (b < 0 || b >= span) continue;
         const nc = nCol as number[] | null;
         const cnt = nc !== null ? (nc[r] === MISSING ? 1 : nc[r]!) : 1;
         n[b] = Math.max(cnt, 1);

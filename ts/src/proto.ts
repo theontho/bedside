@@ -9,8 +9,27 @@ export const VERSION = 1;
 export const PORT_DEFAULT = 7777;
 export const NONE = -2147483648;
 
-export const Req = { info: 0x69, subscribe: 0x73, query: 0x71, jobs: 0x6a, job_series: 0x6b } as const; // i s q j k
-export const Resp = { info: 0x49, directory: 0x44, live: 0x4c, result: 0x52, jobs: 0x4a, err: 0x45 } as const; // I D L R J E
+export const Req = { info: 0x69, subscribe: 0x73, query: 0x71, jobs: 0x6a, job_series: 0x6b, procs: 0x70, sensors: 0x6e } as const; // i s q j k p n
+export const Resp = { info: 0x49, directory: 0x44, live: 0x4c, result: 0x52, jobs: 0x4a, procs: 0x50, sensors: 0x4e, err: 0x45 } as const; // I D L R J P N E
+
+export class ReqError extends Error {}
+
+/** Validate a query before any arithmetic on it (BadRange / TooLarge). Every
+ * field comes from the socket or the TCP port, so extreme times must not
+ * overflow, and the answer must fit in one frame rather than allocate without
+ * bound. The CLI applies the same rule when it reads the data files itself. */
+export function checkQuery(start: bigint, stop: bigint, step: number, names: string[]): void {
+  if (!sys.saneTimeBig(start) || !sys.saneTimeBig(stop) || stop <= start) throw new ReqError("BadRange");
+  const span = stop - start;
+  const st = BigInt(Math.max(step, 1));
+  if (span / st > 200000n) throw new ReqError("BadRange");
+  const nb = (span + st - 1n) / st;
+  // 'R' frame: type, start, step, nb, tier, count, then per series its name,
+  // scale and 16 bytes per bucket
+  let size = BigInt(1 + 8 + 4 + 4 + 2 + 3 + 2);
+  for (const nm of names) size += BigInt(2 + Buffer.byteLength(nm) + 4) + nb * 16n;
+  if (size > BigInt(MAX_FRAME)) throw new ReqError("TooLarge");
+}
 
 /** Start a frame of `ty`; returns the offset to pass to `end`. */
 export function begin(b: Buf, ty: number): number {
@@ -203,7 +222,9 @@ export class Conn {
         sock.setNoDelay?.(true);
         resolve(new Conn(sock));
       });
-      sock.once("error", () => {
+      // `on`, not `once`: a socket can report more than one error (a second
+      // one with no listener would be thrown)
+      sock.on("error", () => {
         if (done) return;
         done = true;
         clearTimeout(timer);
@@ -249,9 +270,18 @@ export class Conn {
     this.notify?.();
   }
 
+  /** A write failed (the daemon closed first): the connection is lost even
+   * if nothing has been read from it yet. */
+  broken = false;
+
   send(data: Uint8Array): void {
     if (this.closed) throw new ConnError("Closed");
-    this.sock.write(data);
+    try {
+      this.sock.write(data);
+    } catch (e) {
+      this.broken = true;
+      throw e;
+    }
   }
 
   /** The next complete buffered frame, or null. Throws Corrupt on a bad length.

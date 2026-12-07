@@ -1,7 +1,8 @@
 # vitals-ts compared with vitals (Zig), vitals-rs (Rust), vitals-odin and vitals-c
 
 vitals-ts is a port of vitals (Zig) to TypeScript, run by Bun. The parity
-target is Zig main 8ac1005, including the 8b786d5 hardening (BadRange and
+target is now Zig main d304a77 (see "Catch-up to main" at the end); the
+first port followed main 8ac1005, including the 8b786d5 hardening (BadRange and
 TooLarge query errors, `--zoom` above 4 rejected, the `--interval` and
 config clamps, UTF-8-safe label cuts, sorted `done-*.jsonl`, the `--dump`
 retry sleep and size cap). It has no runtime dependencies: the OS interfaces
@@ -205,3 +206,79 @@ fake daemons. The daemon and CLI were quick, the FFI collectors medium
 (IOReport and the SMC structs need exact layouts), and the tail was spent on
 Bun specifics: the listen backlog, queued writes, GC threads and macOS
 executables.
+
+## Catch-up to main (d304a77)
+
+The second round followed Zig main from 8ac1005 to d304a77 (branch
+ts-catchup): the fix-ups (idle and overflowing clients, 1 MiB requests,
+back-pressure at 8 MiB, the command after options, `--dump` size errors,
+jobs replies that are not objects, out-of-order import rows, fs label
+rules, whole escape sequences, the reconnected state, every address of a
+fleet host), the process and sensors collectors with the daemon's `p` and
+`n` requests, the new series `fan.N`, `batt.w` and `t.board`, the process
+and sensors boxes, privacy rules for owners and command lines, the
+fleet's top process, and mouse and touch: SGR mouse modes, `^Z`/`SIGCONT`,
+clicks, wheel and drag scrolling, a paged narrow layout, a fleet of up to
+256 hosts, `--keys`, `--scroll` and `--no-mouse`. New files:
+`src/procs.ts`, `src/sensors.ts`, `src/panels.ts`, `src/args.ts`; tests in
+`test/catchup.test.ts`.
+
+| check | result |
+|---|---|
+| `bun test` (51 tests), Mac and lin-big-omarchy | pass |
+| parity harness `--quick`, reference vitals-zig built from d304a77 | identical (or ok) in every group on the Mac and lin-big-omarchy, after the memory fix below. An earlier Linux run differed once in `summary --since 1d`, whose end is "now": the two binaries ran a second apart |
+| `--dump` against fake daemons that also answer `p` and `n` (three hosts; sizes 16x5 to 200x55; btop, classic, jobs, fleet; privacy 0 to 2; 18 `--keys` cases; `--scroll` 3 and 40) | Mac 1218 of 1218 byte-identical; lin-big-omarchy 1176 of 1218, the 42 others all fleet: there the local fixture and `gpu-box` report one host name, and which of the two cards is hidden depends on which info frame arrives first (RC3 in parity/REPORT.md, ported as Zig has it). Zig hid it in some runs, vitals-ts in others; run one at a time, both show the same 3 cards 8 times of 8 |
+| pty: mouse modes on at start, off before the main screen on `q`, `SIGTERM`, `^Z` and an outside `SIGTSTP`, on again after `SIGCONT`; `--no-mouse` never on | the same as Zig |
+| sensors list (`n`) of fresh daemons started together on the Mac | the same 312 rows and labels |
+
+Cost. A process scan with its 60-row answer takes 3.0 ms for 620
+processes on the Mac and 8.7 ms for 572 on lin-big-omarchy (scan 5.3 ms,
+rows 3.4 ms), with no heap growth over 30 scans: readings live in typed
+arrays that grow by doubling, one Map entry per process is updated in
+place, `/proc/<pid>/stat` fds stay open between scans, and one read
+buffer serves every row. Throwaway daemons (empty config, one GC marker),
+60 s after a 20 s warm-up, CPU and RSS:
+
+| | idle | a client asking for `p` and `n` every 2 s |
+|---|---|---|
+| Mac, vitals-ts | 0.25%, 75 MB | 0.76%, 102 MB |
+| Mac, Zig | 0.12%, 13 MB | 0.38%, 14 MB |
+| lin-big-omarchy, vitals-ts | 0.55%, 110 MB | 1.12%, 125 MB |
+| lin-big-omarchy, Zig | 0.20%, 17 MB | 0.58%, 17 MB |
+
+Over 180 s idle on lin-big-omarchy the new daemon used 0.43% against
+0.37% before this round (same RSS). `bench-sample` is 2.03 ms of CPU per
+sample against 1.93 ms before; the rest is the daemon loop.
+
+The hostile-client probes grew the Mac daemon from 115 MB to 390 MB
+(60 MB to 300 MB before this round; the harness allows 200 MB of growth). An 11 MB answer left
+the client's grown output buffer and its garbage until the heap next
+grew. A big answer now gets a fresh buffer and a full collection once
+written: 60 MB to 235 MB. Handing the buffer itself to the socket
+instead was worse (450 MB): the next big answer grew a new one from
+4 KiB.
+
+Friction met while porting:
+
+- `bun test` fails a test when a Unix-socket connect is refused, even
+  with an `error` listener; the tests connect to a listening socket that
+  never answers instead.
+- A Bun socket can emit `error` twice; `once("error")` let the second one
+  through as an uncaught exception. `Conn.connect` now listens with `on`.
+- `setRawMode` turns off `ISIG`, so `^Z` arrives as byte 0x1a: the TUI
+  leaves the screen, removes its `SIGTSTP` listener, sends itself
+  `SIGTSTP`, and re-enters on `SIGCONT`.
+- A `bun build --compile` executable runs as `bun` with `BUN_BE_BUN=1`,
+  which ran the tests on Linux hosts without Bun installed, but it cannot
+  itself compile (`NoGnuStackSegment`); Linux builds are cross-compiled
+  on the Mac.
+- `ps -o time=` on Linux has one-second resolution; CPU was read from
+  `/proc/<pid>/stat`.
+- Matching Zig's fixed buffers means keeping their limits on purpose:
+  statuses over 128 bytes are dropped (`tui.cap`), as in Zig (RC2 in
+  parity/REPORT.md), so the `flags` group stays identical.
+
+Effort: one session with one context reset, no sub-agents. About half
+went to the TUI (keys, mouse, hit areas, paged layout, fleet grid), a
+quarter to the collectors and daemon, the rest to the sweeps, the cost
+runs and the memory fix.

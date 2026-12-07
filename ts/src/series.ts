@@ -61,13 +61,14 @@ export class Sample {
   }
 }
 
-export type Unit = "pct" | "mib" | "kibps" | "watts" | "celsius" | "count" | "mhz" | "load" | "ratio" | "mbytes" | "none";
+export type Unit = "pct" | "mib" | "kibps" | "watts" | "celsius" | "count" | "mhz" | "load" | "ratio" | "mbytes" | "rpm" | "none";
 
 /** Infer a display unit from a series name. */
 export function unitOf(name: string): Unit {
   const sw = (p: string) => name.startsWith(p);
   const ew = (p: string) => name.endsWith(p);
-  if (sw("p.")) return "watts";
+  if (sw("p.") || name === "batt.w") return "watts";
+  if (sw("fan.")) return "rpm";
   if (sw("t.") || ew(".temp")) return "celsius";
   if (sw("n.") && (ew(".rxtot") || ew(".txtot"))) return "mib";
   if (name === "cpu.mhz") return "mhz";
@@ -99,6 +100,8 @@ export function unitSuffix(u: Unit): string {
       return "MHz";
     case "mbytes":
       return "MB";
+    case "rpm":
+      return "rpm";
     default:
       return "";
   }

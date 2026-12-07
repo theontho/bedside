@@ -1,18 +1,23 @@
 // Fleet view: every host in the hosts table at once, one btop-style box each,
 // over its own connections (opened while the view is shown) with the same
 // reconnect backoff as the main view. Mirrors src/fleet.zig.
+import * as dns from "node:dns";
 import * as btheme from "./btheme.ts";
 import { Buf } from "./codec.ts";
 import type { Host as CfgHost } from "./config.ts";
 import * as graph from "./graph.ts";
+import * as procs from "./procs.ts";
 import * as proto from "./proto.ts";
 import { Conn } from "./proto.ts";
 import * as sys from "./sys.ts";
-import { DIM, type Ink, type Screen, type Style, rgb, r8, g8, b8 } from "./term.ts";
+import { type Ink, type Screen, type Style, rgb, r8, g8, b8 } from "./term.ts";
 import * as tui from "./tui.ts";
 import { BucketLook, Dir, Hist, Info, type Look, cap, decodeResultZ, gpusOf, human, powerOf, readDirectory, readLive, sub, ulen, waker, zround } from "./tui.ts";
 
-export const MAX_HOSTS = 16;
+/** Hosts the fleet view connects to and shows (more are counted in the
+ * footer); the view scrolls when they do not fit. */
+export const MAX_HOSTS = 256;
+const MAX_ADDRS = 8;
 const MAX_GPU_ROWS = 2;
 const PREFILL_SAMPLES = 300;
 const PREFILL_NAMES = ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"];
@@ -28,6 +33,9 @@ export class FHost {
   dir = new Dir();
   info = new Info();
   have = false;
+  /** a live frame arrived on the current connection (until then a
+   * reconnected host is not "live", whatever it showed before) */
+  liveSeen = false;
   lastT = 0;
   lastFrameNs = 0;
   lastRx = 0;
@@ -41,6 +49,10 @@ export class FHost {
   h_gpu = [new Hist(), new Hist()];
   h_ram = new Hist();
   h_watts = new Hist();
+  /** busiest process (daemons with `procs=` in their info), every 5 s */
+  topName = "";
+  topCpu: number | null = null;
+  topReqNs = 0;
   constructor(
     public name: string,
     public addr: string,
@@ -55,9 +67,16 @@ export class Fleet {
   hosts: FHost[];
   isOpen = false;
   private changed = false;
+  /** hosts in the table beyond MAX_HOSTS (named in the footer) */
+  extra: number;
+  /** first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End) */
+  scroll = 0;
+  /** the grid of the last frame (scroll limits, drag step) */
+  grid: Grid = new Grid();
 
   constructor(hosts: CfgHost[]) {
     this.hosts = hosts.slice(0, MAX_HOSTS).map((h, i) => new FHost(h.name, h.addr, i));
+    this.extra = hosts.length - this.hosts.length;
   }
 
   open(): void {
@@ -81,12 +100,32 @@ export class Fleet {
     }
   }
 
+  /** Connect in the background: a TCP host is resolved first (off the UI
+   * thread, again on every attempt) and each of its addresses is tried in
+   * order until one connects; every address failed: down (retried with
+   * backoff). */
   private startConnect(h: FHost): void {
     h.state = "connecting";
     h.pending = true;
-    h.pendUntilNs = sys.monoNs() + 3e9;
     const gen = ++h.gen;
-    Conn.connect(h.addr, 3000).then(
+    const a = proto.parseAddr(h.addr);
+    const run = async (): Promise<Conn> => {
+      if ("path" in a || a.port < 0) {
+        h.pendUntilNs = sys.monoNs() + 3e9;
+        return Conn.connect(h.addr, 3000);
+      }
+      h.pendUntilNs = sys.monoNs() + 10e9; // a lookup that does not finish
+      const addrs = (await dns.promises.lookup(a.host, { all: true, verbatim: true })).slice(0, MAX_ADDRS);
+      for (const ad of addrs) {
+        if (h.gen !== gen) break;
+        h.pendUntilNs = sys.monoNs() + 3e9;
+        try {
+          return await Conn.connect(ad.family === 6 ? `[${ad.address}]:${a.port}` : `${ad.address}:${a.port}`, 3000);
+        } catch {}
+      }
+      throw new Error("Connect");
+    };
+    run().then(
       (cn) => {
         if (h.gen !== gen || !this.isOpen) {
           cn.close();
@@ -119,6 +158,7 @@ export class Fleet {
       return this.lost(h);
     }
     h.state = "live";
+    h.liveSeen = false;
     h.prefilled = false;
     h.filled = false;
     h.backoffMs = 0;
@@ -174,6 +214,13 @@ export class Fleet {
         this.failed(h);
         changed = true;
       }
+      const tc = h.conn;
+      if (tc !== null && h.have && (h.info.get("procs") ?? "").length > 0 && now - h.topReqNs >= 5e9) {
+        h.topReqNs = now;
+        try {
+          tc.send(new Uint8Array([4, 0, 0, 0, 0x70, 0, 1, 0])); // cpu, n = 1
+        } catch {}
+      }
       if (h.conn !== null) {
         const quiet = Math.max(3 * h.intervalS * 1e9, 10e9);
         if (sub(now, h.lastFrameNs) > quiet) {
@@ -206,7 +253,7 @@ export class Fleet {
     const until = sys.monoNs() + ms * 1e6;
     while (sys.monoNs() < until) {
       let done = true;
-      for (const h of this.hosts) if (!h.dup && !(h.have && h.filled) && h.state !== "down") done = false;
+      for (const h of this.hosts) if (!h.dup && !(h.liveSeen && h.filled) && h.state !== "down") done = false;
       if (done) break;
       if (!this.hosts.some((h) => h.conn !== null || h.pending)) break;
       await waker.wait(100);
@@ -238,7 +285,11 @@ export class Fleet {
           case proto.Resp.live:
             h.lastT = readLive(h.dir, fr.payload);
             h.have = true;
+            h.liveSeen = true;
             pushHist(h);
+            break;
+          case proto.Resp.procs:
+            onTop(h, fr.payload);
             break;
           case proto.Resp.result:
             this.onResult(h, fr.payload);
@@ -315,6 +366,16 @@ export class Fleet {
       }
     }
   }
+}
+
+function onTop(h: FHost, payload: Uint8Array): void {
+  const r = procs.parse(sys.zdec(payload), 1);
+  if (r.rows.length === 0) {
+    h.topName = "";
+    return;
+  }
+  h.topName = tui.ucut(r.rows[0]!.name, 32);
+  h.topCpu = r.rows[0]!.cpu;
 }
 
 export function pushHist(h: FHost): void {
@@ -476,38 +537,111 @@ function boxInk(i: number): Ink {
 
 const SUPERSCRIPT = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"];
 
-export function draw(f: Fleet, s: Screen, status: string): void {
+/** Smallest card that shows CPU, RAM and the info line (border included):
+ * below it the view scrolls instead of squeezing the cards. */
+export const CARD_MIN = 5;
+
+/** Cards in a grid: `cols` per row, `rows` rows in all, `vis` of them on
+ * screen from row `first`; `avail` rows for the cards (the rest is the
+ * footer). Scrolls when every row does not fit at CARD_MIN. */
+export class Grid {
+  cols = 1;
+  rows = 0;
+  vis = 0;
+  first = 0;
+  avail = 0;
+  footer = false;
+
+  scrolls(): boolean {
+    return this.vis < this.rows;
+  }
+  maxFirst(): number {
+    return this.rows - this.vis;
+  }
+  /** Height of visible row `ri` (rows share the space, the first ones get
+   * the remainder). */
+  rowH(ri: number): number {
+    if (this.vis === 0) return 0;
+    return fl(this.avail / this.vis) + (ri < this.avail % this.vis ? 1 : 0);
+  }
+  /** Hosts above and below the visible rows. */
+  above(): number {
+    return this.first * this.cols;
+  }
+  below(n: number): number {
+    return sub(n, (this.first + this.vis) * this.cols);
+  }
+}
+
+export function gridFor(w: number, h: number, n: number, scroll: number): Grid {
+  // columns: in a short pane (under 24 rows) the hosts sit side by side, as
+  // many as get 32 columns each, like the host view's strip; otherwise two on
+  // wide screens, or when one column would leave boxes shorter than their
+  // content
+  const g = new Grid();
+  g.footer = h >= 12;
+  g.avail = g.footer ? h - 1 : h;
+  g.cols = n === 0 ? 1 : h < 24 ? Math.min(Math.max(fl(w / 32), 1), n) : n >= 2 && (w >= 160 || (w >= 100 && fl(g.avail / n) < 6)) ? 2 : 1;
+  g.rows = fl((n + g.cols - 1) / g.cols);
+  g.vis = g.rows;
+  if (g.rows > 0 && fl(g.avail / g.rows) < CARD_MIN) {
+    // a short pane that scrolls gets a footer row for the "more" counts
+    if (!g.footer && h >= 4) {
+      g.footer = true;
+      g.avail = h - 1;
+    }
+    g.vis = Math.min(Math.max(fl(g.avail / CARD_MIN), 1), g.rows);
+  }
+  g.first = Math.min(scroll, g.rows - g.vis);
+  return g;
+}
+
+/** The whole fleet view: boxes in a grid, then the footer (or `status`).
+ * Clickable things (cards, the footer's keys and "more" counts) go to `hits`. */
+export function draw(f: Fleet, s: Screen, status: string, hits: tui.Hits | null = null): void {
   const vis = f.hosts.filter((h) => !h.dup);
   const nv = vis.length;
-  const footer = s.h >= 12;
-  const availH = footer ? sub(s.h, 1) : s.h;
-  let shown = nv;
-  const cols = nv === 0 ? 1 : s.h < 24 ? Math.min(Math.max(fl(s.w / 32), 1), nv) : nv >= 2 && (s.w >= 160 || (s.w >= 100 && fl(availH / nv) < 6)) ? 2 : 1;
-  let rows = fl((shown + cols - 1) / Math.max(cols, 1));
-  while (rows > 0 && fl(availH / rows) < 3) {
-    shown -= Math.min(shown, cols);
-    rows = fl((shown + cols - 1) / cols);
-  }
+  const g = gridFor(s.w, s.h, nv, f.scroll);
+  f.grid = g;
+  f.scroll = g.first;
   let y = 0;
-  for (let ri = 0; ri < rows; ri++) {
-    const bh = fl(availH / rows) + (ri < availH % rows ? 1 : 0);
-    const first = ri * cols;
-    const inRow = Math.min(cols, shown - first);
+  for (let vi = 0; vi < g.vis; vi++) {
+    const ri = g.first + vi;
+    const bh = g.rowH(vi);
+    const first = ri * g.cols;
+    const inRow = Math.min(g.cols, nv - first);
     let x = 0;
     for (let ci = 0; ci < inRow; ci++) {
       const bw = fl(s.w / inRow) + (ci < s.w % inRow ? 1 : 0);
-      hostBox(s, { x, y, w: bw, h: bh }, vis[first + ci]!, first + ci);
+      const h = vis[first + ci]!;
+      hostBox(s, { x, y, w: bw, h: bh }, h, first + ci);
+      hits?.add(x, y, bw, bh, { host: h.idx });
       x += bw;
     }
     y += bh;
   }
-  if (footer) {
+  if (g.footer) {
     const fy = s.h - 1;
-    if (status.length > 0) s.text(0, fy, status, st(T().available.e), s.w);
+    const up = g.above();
+    const down = g.below(nv);
+    // only while there is something to scroll to; kept in view (the other
+    // hints, or a status message, give way to them)
+    const more: tui.Hint[] = [
+      { t: up > 0 ? cap(24, `▲ ${up} more`) : "", act: { nav: "page_up" } },
+      { t: down > 0 ? cap(24, `▼ ${down} more`) : "", act: { nav: "page_down" } },
+    ];
+    if (status.length > 0) tui.hintLine(s, fy, s.w, [{ t: status, st: st(T().available.e) }, ...more], 1, hits);
     else {
-      const more = shown < nv ? cap(24, ` · +${nv - shown} not shown`) : "";
-      const t = cap(160, `q quits · f host view · 1-${Math.max(Math.min(f.hosts.length, 9), 1)} open a host · ${nv} hosts${more}`);
-      s.text(0, fy, t, DIM, s.w);
+      const segs: tui.Hint[] = [
+        { t: "q quits" },
+        { t: "f host view", act: { key: 0x66 } },
+        { t: cap(24, `1-${Math.max(Math.min(f.hosts.length, 9), 1)} open a host`) },
+        { t: cap(24, `${nv} hosts`) },
+        // past the fleet's MAX_HOSTS: counted, never shown
+        { t: f.extra > 0 ? cap(32, `+${f.extra} not shown`) : "" },
+        ...more,
+      ];
+      tui.hintLine(s, fy, s.w, segs, segs.length - 2, hits);
     }
   }
   paintTheme(s);
@@ -517,10 +651,11 @@ function stateLabel(h: FHost): { t: string; warn: boolean } {
   const now = sys.monoNs();
   switch (h.state) {
     case "live":
-      if (h.have) {
+      if (h.have && h.liveSeen) {
         const age = fl(sub(now, h.lastFrameNs) / 1e9);
         return age > 2 * h.intervalS ? { t: cap(64, `${age}s ago`), warn: true } : { t: "live", warn: false };
       }
+      if (h.have) return { t: "reconnected · waiting…", warn: true };
       return { t: "loading…", warn: false };
     case "connecting":
       return { t: "connecting…", warn: false };
@@ -732,6 +867,8 @@ function infoRow(g: Reg, h: FHost): void {
   if (tmax !== null) parts.push(cap(48, `max ${sys.fmtD(tmax, 0)}°C`));
   const l = d.get("load1");
   if (l !== null) parts.push(cap(48, `load ${sys.fmtD(l, 1)}`));
+  // the busiest process (its name hidden at privacy 2)
+  if (h.topName.length > 0 && h.topCpu !== null) parts.push(cap(48, tui.privacy >= 2 ? `top ${sys.fmtD(h.topCpu, 0)}%` : `top ${h.topName} ${sys.fmtD(h.topCpu, 0)}%`));
   let x = 0;
   parts.forEach((t, i) => {
     const sep = i > 0 ? 3 : 0;
