@@ -540,27 +540,33 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
         "cost"
     );
     for r in &rows {
-        let key = if r.key.is_empty() { "(none)" } else { truncate(&r.key, 30) };
-        let mem = format!(
-            "{}/{}",
-            sys::human_bytes(r.mem_peak.max(0.0)),
-            if r.res_mem > 0.0 { sys::human_bytes(r.res_mem) } else { "-".into() }
-        );
-        let _ = writeln!(
-            o,
-            "{key:<30} {:>4} {:>8} {:>13} {:>5.1} {mem:>15} {:>7} {:>6.1} {:>9} {:>8}{}",
-            r.count,
-            dur(r.wall),
-            format!("{:.1}/{:.1}", r.used_core_s / 3600.0, r.res_core_s / 3600.0),
-            crate::sys::zf(r.p95_max),
-            if r.vram_peak > 0.0 { sys::human_bytes(r.vram_peak) } else { "-".into() },
-            crate::sys::zf(r.gpu_s / 3600.0),
-            format!("{:.1}Wh", r.wh),
-            price.map_or("-".into(), |p| format!("{cur}{:.2}", r.wh / 1000.0 * p)),
-            if r.live > 0 { "  (running)" } else { "" }
-        );
+        job_row(&mut o, r, price, &cur);
     }
     write_out(&o)
+}
+
+/// One line of the `jobs` table; numbers round as Zig's `{d:.1}` (ties away
+/// from zero on the shortest decimal), not as Rust's `{:.1}`.
+fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
+    let key = if r.key.is_empty() { "(none)" } else { truncate(&r.key, 30) };
+    let mem = format!(
+        "{}/{}",
+        sys::human_bytes(r.mem_peak.max(0.0)),
+        if r.res_mem > 0.0 { sys::human_bytes(r.res_mem) } else { "-".into() }
+    );
+    let _ = writeln!(
+        o,
+        "{key:<30} {:>4} {:>8} {:>13} {:>5.1} {mem:>15} {:>7} {:>6.1} {:>9} {:>8}{}",
+        r.count,
+        dur(r.wall),
+        format!("{:.1}/{:.1}", crate::sys::zf(r.used_core_s / 3600.0), crate::sys::zf(r.res_core_s / 3600.0)),
+        crate::sys::zf(r.p95_max),
+        if r.vram_peak > 0.0 { sys::human_bytes(r.vram_peak) } else { "-".into() },
+        crate::sys::zf(r.gpu_s / 3600.0),
+        format!("{:.1}Wh", crate::sys::zf(r.wh)),
+        price.map_or("-".into(), |p| format!("{cur}{:.2}", crate::sys::zf(r.wh / 1000.0 * p))),
+        if r.live > 0 { "  (running)" } else { "" }
+    );
 }
 
 /// At most `n` bytes, cut at a char boundary.
@@ -703,5 +709,15 @@ mod tests {
         assert_eq!(pick_step(1, i64::MAX, 50_000), 365 * 86400);
         assert_eq!(dur(-1e300), "0m00s");
         assert_eq!(dur(f64::NAN), "0m00s");
+    }
+    #[test]
+    fn jobs_table_rounds_ties_as_zig() {
+        // regression: Rust's {:.1} rounds 0.25 to 0.2; Zig prints 0.3
+        let r = JobRow { key: "steer-collect".into(), count: 1, used_core_s: 0.1 * 3600.0, res_core_s: 0.25 * 3600.0, p95_max: 0.25, wh: 0.25, ..Default::default() };
+        let mut o = String::new();
+        job_row(&mut o, &r, Some(0.125), "$");
+        assert!(o.contains(" 0.1/0.3 "), "{o}");
+        assert!(o.contains("  0.3 "), "{o}");
+        assert!(o.contains("0.3Wh"), "{o}");
     }
 }

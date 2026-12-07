@@ -97,12 +97,36 @@ unsafe fn sym<T>(lib: *mut c_void, name: &CStr) -> Option<T> {
 impl Nvml {
     pub fn load() -> Option<Nvml> {
         // SAFETY: every symbol is cast to the signature documented in nvml.h;
-        // the library handle is never closed, so the pointers stay valid.
+        // a library that found a GPU is never closed, so the pointers stay
+        // valid. As in Zig, a library that finds no GPU is shut down and
+        // unloaded: on a host with NVIDIA's userspace but no NVIDIA GPU,
+        // nvmlInit's ~18 MiB would otherwise stay resident in the daemon.
         unsafe {
+            // no NVIDIA kernel driver: nvmlInit would fail, and it loads
+            // libcuda first, which stays mapped after dlclose (as Zig)
+            if libc::access(c"/proc/driver/nvidia/version".as_ptr(), libc::F_OK) != 0 {
+                return None;
+            }
             let lib = libc::dlopen(c"libnvidia-ml.so.1".as_ptr(), libc::RTLD_LAZY);
             if lib.is_null() {
                 return None;
             }
+            let nv = Self::load_from(lib);
+            if nv.is_none() {
+                if let Some(shutdown) = sym::<unsafe extern "C" fn() -> Ret>(lib, c"nvmlShutdown") {
+                    // harmless when nvmlInit failed or never ran (NOT_INITIALIZED)
+                    shutdown();
+                }
+                libc::dlclose(lib);
+            }
+            nv
+        }
+    }
+
+    /// # Safety
+    /// `lib` is a live dlopen handle of libnvidia-ml.
+    unsafe fn load_from(lib: *mut c_void) -> Option<Nvml> {
+        unsafe {
             let init: unsafe extern "C" fn() -> Ret = sym(lib, c"nvmlInit_v2")?;
             let f = F {
                 count: sym(lib, c"nvmlDeviceGetCount_v2")?,
