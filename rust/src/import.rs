@@ -281,17 +281,16 @@ fn map_segment(sg: &Segment) -> Vec<Option<Mapped>> {
 }
 
 /// The first xz stream of `blob`, decompressed, as the Zig twin's xzText:
-/// the container is walked here (LZMA2 data through lzma-rs's raw decoder)
-/// and everything is verified:
+/// the container is walked here (LZMA2 data decoded by `lzma2_decode`) and
+/// everything is verified:
 /// - each block header's CRC32, its reserved flag bits, and the sizes it
 ///   declares;
-/// - each block's check (CRC32, CRC64 or SHA-256 of its uncompressed data;
-///   lzma-rs rejects SHA-256 archives as unsupported);
+/// - each block's check (CRC32, CRC64 or SHA-256 of its uncompressed data);
 /// - the index: one record per block whose unpadded and uncompressed sizes
 ///   match the blocks read, zero padding, CRC32;
 /// - the footer: CRC32, backward size, the header's stream flags, "YZ".
 ///
-/// Bytes after the footer are ignored (lzma-rs rejects them). Errors are
+/// Bytes after the footer are ignored. Errors are
 /// named as Zig's: EndOfStream, NotXzStream or WrongChecksum for the 12-byte
 /// stream header, ReadFailed for anything after it.
 fn xz_text(blob: &[u8]) -> io::Result<String> {
@@ -391,16 +390,8 @@ fn xz_body(blob: &[u8]) -> Option<Vec<u8>> {
             return None;
         }
         let before = out.len();
-        let left = r.len();
-        let left_data = r;
-        lzma_rs::decompress::raw::Lzma2Decoder::new().decompress(&mut r, &mut out).ok()?;
-        let packed_n = left - r.len();
+        let packed_n = lzma2_decode(&mut r, &mut out)?;
         let data = &out[before..];
-        // lzma-rs does not check that a chunk used exactly its packed size
-        // (Zig's decoder does): the chunk headers must add up to what was read
-        if lzma2_sizes(&left_data[..packed_n]) != Some((packed_n, data.len())) {
-            return None;
-        }
         if packed_size.is_some_and(|n| n != packed_n as u64) || unpacked_size.is_some_and(|n| n != data.len() as u64) {
             return None;
         }
@@ -453,41 +444,339 @@ fn xz_body(blob: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The (packed, unpacked) sizes of an LZMA2 stream from its chunk headers
-/// alone, or None when a header is invalid or cut, or a chunk breaks a
-/// rule Zig's decoder checks and lzma-rs does not.
-fn lzma2_sizes(b: &[u8]) -> Option<(usize, usize)> {
-    let (mut i, mut out) = (0usize, 0usize);
+/// The LZMA2 data of one block, appended to `out`; returns the compressed
+/// bytes read, or None when the data is corrupt or cut. The decoder of the
+/// Zig twin (std.compress.lzma2 on std's LZMA decoder) with its rules:
+/// control bytes 0 (end), 1/2 (uncompressed chunk, 1 with a dictionary
+/// reset), 0x80.. (LZMA chunk with a state/props/dictionary reset level);
+/// properties below 225 with lc + lp <= 4; the range coder's first byte is
+/// 0; a chunk must produce exactly its unpacked size and read exactly its
+/// packed size; distances stay inside what was written since the last
+/// dictionary reset; an end marker inside a chunk is an error. And the check
+/// Zig added (liblzma's rc_is_finished): at the end of each LZMA chunk the
+/// range coder's code must be 0, else a chunk whose last bytes were damaged
+/// but decode to the same bytes would pass.
+fn lzma2_decode(r: &mut &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    let start_len = r.len();
+    let mut dict: Vec<u8> = Vec::new();
+    let mut lz = Lzma::new();
     loop {
-        let c = *b.get(i)?;
-        let be16 = |k: usize| -> Option<usize> { Some(usize::from(*b.get(k)?) << 8 | usize::from(*b.get(k + 1)?)) };
-        match c {
-            0 => return Some((i + 1, out)),
+        let status = take(r, 1)?[0];
+        match status {
+            0 => break,
             1 | 2 => {
-                let n = be16(i + 1)? + 1;
-                out += n;
-                i += 3 + n;
+                let h = take(r, 2)?;
+                let size = (usize::from(h[0]) << 8 | usize::from(h[1])) + 1;
+                if status == 1 {
+                    out.extend_from_slice(&dict);
+                    dict.clear();
+                }
+                dict.extend_from_slice(take(r, size)?);
             }
             0x80.. => {
-                out += (usize::from(c & 0x1f) << 16 | be16(i + 1)?) + 1;
-                let packed = be16(i + 3)? + 1;
-                let props = (c >> 5) & 3 >= 2;
-                if props && *b.get(i + 5)? >= 225 {
+                let h = take(r, 4)?;
+                let unpacked = ((usize::from(status & 0x1f) << 16) | (usize::from(h[0]) << 8 | usize::from(h[1]))) + 1;
+                let packed = (usize::from(h[2]) << 8 | usize::from(h[3])) + 1;
+                let reset = (status >> 5) & 3; // 0 none, 1 state, 2 state+props, 3 all
+                if reset == 3 {
+                    out.extend_from_slice(&dict);
+                    dict.clear();
+                }
+                if reset >= 1 {
+                    let mut props = lz.props;
+                    if reset >= 2 {
+                        let mut b = take(r, 1)?[0];
+                        if b >= 225 {
+                            return None;
+                        }
+                        let lc = u32::from(b % 9);
+                        b /= 9;
+                        let lp = u32::from(b % 5);
+                        b /= 5;
+                        if lc + lp > 4 {
+                            return None;
+                        }
+                        props = (lc, lp, u32::from(b));
+                    }
+                    lz.reset(props);
+                }
+                let want = dict.len() + unpacked;
+                let before = r.len();
+                let mut rc = RangeDec::new(r)?;
+                while dict.len() < want {
+                    lz.step(&mut rc, &mut dict)?;
+                }
+                let code = rc.code;
+                *r = rc.input;
+                if dict.len() != want || before - r.len() != packed || code != 0 {
                     return None;
                 }
-                // the range coder's first byte is 0 (Zig: InvalidRangeCode;
-                // lzma-rs skips it)
-                let body = i + 5 + usize::from(props);
-                if *b.get(body)? != 0 {
-                    return None;
-                }
-                i = body + packed;
             }
             _ => return None,
         }
     }
+    out.extend_from_slice(&dict);
+    Some(start_len - r.len())
 }
 
+struct RangeDec<'a> {
+    input: &'a [u8],
+    range: u32,
+    code: u32,
+}
+
+impl<'a> RangeDec<'a> {
+    fn new(r: &&'a [u8]) -> Option<RangeDec<'a>> {
+        let mut input = *r;
+        let h = take(&mut input, 5)?;
+        if h[0] != 0 {
+            return None; // Zig: InvalidRangeCode
+        }
+        Some(RangeDec { input, range: 0xFFFF_FFFF, code: u32::from_be_bytes([h[1], h[2], h[3], h[4]]) })
+    }
+
+    fn normalize(&mut self) -> Option<()> {
+        if self.range < 0x0100_0000 {
+            self.range <<= 8;
+            self.code = (self.code << 8) ^ u32::from(take(&mut self.input, 1)?[0]);
+        }
+        Some(())
+    }
+
+    fn direct(&mut self, count: u32) -> Option<u32> {
+        let mut v = 0u32;
+        for _ in 0..count {
+            self.range >>= 1;
+            let bit = self.code >= self.range;
+            if bit {
+                self.code -= self.range;
+            }
+            self.normalize()?;
+            v = (v << 1) ^ u32::from(bit);
+        }
+        Some(v)
+    }
+
+    fn bit(&mut self, p: &mut u16) -> Option<bool> {
+        let bound = (self.range >> 11) * u32::from(*p);
+        let b = if self.code < bound {
+            *p += (0x800 - *p) >> 5;
+            self.range = bound;
+            false
+        } else {
+            *p -= *p >> 5;
+            self.code -= bound;
+            self.range -= bound;
+            true
+        };
+        self.normalize()?;
+        Some(b)
+    }
+
+    fn tree(&mut self, probs: &mut [u16], bits: u32) -> Option<u32> {
+        let mut t = 1usize;
+        for _ in 0..bits {
+            t = (t << 1) ^ usize::from(self.bit(&mut probs[t])?);
+        }
+        Some((t - (1 << bits)) as u32)
+    }
+
+    fn rev_tree(&mut self, probs: &mut [u16], offset: usize, bits: u32) -> Option<u32> {
+        let (mut v, mut t) = (0u32, 1usize);
+        for i in 0..bits {
+            let b = self.bit(&mut probs[offset + t])?;
+            t = (t << 1) ^ usize::from(b);
+            v ^= u32::from(b) << i;
+        }
+        Some(v)
+    }
+}
+
+struct LenDec {
+    choice: [u16; 2],
+    low: [[u16; 8]; 16],
+    mid: [[u16; 8]; 16],
+    high: [u16; 256],
+}
+
+impl LenDec {
+    fn new() -> LenDec {
+        LenDec { choice: [0x400; 2], low: [[0x400; 8]; 16], mid: [[0x400; 8]; 16], high: [0x400; 256] }
+    }
+
+    fn decode(&mut self, rc: &mut RangeDec, pos_state: usize) -> Option<usize> {
+        Some(if !rc.bit(&mut self.choice[0])? {
+            rc.tree(&mut self.low[pos_state], 3)? as usize
+        } else if !rc.bit(&mut self.choice[1])? {
+            rc.tree(&mut self.mid[pos_state], 3)? as usize + 8
+        } else {
+            rc.tree(&mut self.high, 8)? as usize + 16
+        })
+    }
+}
+
+/// LZMA decoder state (probabilities, state, reps) kept across chunks.
+struct Lzma {
+    props: (u32, u32, u32), // lc, lp, pb
+    literal: Vec<u16>,
+    pos_slot: [[u16; 64]; 4],
+    align: [u16; 16],
+    pos: [u16; 115],
+    is_match: [u16; 192],
+    is_rep: [u16; 12],
+    is_rep_g0: [u16; 12],
+    is_rep_g1: [u16; 12],
+    is_rep_g2: [u16; 12],
+    is_rep_0long: [u16; 192],
+    state: usize,
+    rep: [usize; 4],
+    len: LenDec,
+    rep_len: LenDec,
+}
+
+impl Lzma {
+    fn new() -> Lzma {
+        Lzma::with((0, 0, 0), Vec::new())
+    }
+
+    /// Fresh state for `props` (lc, lp, pb), reusing `literal`'s memory.
+    fn with(props: (u32, u32, u32), mut literal: Vec<u16>) -> Lzma {
+        literal.clear();
+        literal.resize(0x300 << (props.0 + props.1), 0x400);
+        Lzma {
+            props,
+            literal,
+            pos_slot: [[0x400; 64]; 4],
+            align: [0x400; 16],
+            pos: [0x400; 115],
+            is_match: [0x400; 192],
+            is_rep: [0x400; 12],
+            is_rep_g0: [0x400; 12],
+            is_rep_g1: [0x400; 12],
+            is_rep_g2: [0x400; 12],
+            is_rep_0long: [0x400; 192],
+            state: 0,
+            rep: [0; 4],
+            len: LenDec::new(),
+            rep_len: LenDec::new(),
+        }
+    }
+
+    fn reset(&mut self, props: (u32, u32, u32)) {
+        *self = Lzma::with(props, std::mem::take(&mut self.literal));
+    }
+
+    /// Bytes `dist` back from the end of the dictionary (1: the last).
+    fn back(dict: &[u8], dist: usize) -> Option<u8> {
+        if dist > dict.len() {
+            return None;
+        }
+        Some(dict[dict.len() - dist])
+    }
+
+    fn copy(dict: &mut Vec<u8>, len: usize, dist: usize) -> Option<()> {
+        if dist > dict.len() {
+            return None;
+        }
+        let from = dict.len() - dist;
+        dict.reserve(len);
+        for i in 0..len {
+            let b = dict[from + i];
+            dict.push(b);
+        }
+        Some(())
+    }
+
+    /// One literal or match; None when corrupt.
+    fn step(&mut self, rc: &mut RangeDec, dict: &mut Vec<u8>) -> Option<()> {
+        let (lc, lp, pb) = self.props;
+        let pos_state = dict.len() & ((1 << pb) - 1);
+        let st = self.state;
+        if !rc.bit(&mut self.is_match[(st << 4) + pos_state])? {
+            let prev = dict.last().copied().unwrap_or(0) as usize;
+            let lit_state = ((dict.len() & ((1 << lp) - 1)) << lc) + (prev >> (8 - lc));
+            let probs = &mut self.literal[lit_state * 0x300..][..0x300];
+            let mut result = 1usize;
+            if st >= 7 {
+                let mut m = Self::back(dict, self.rep[0] + 1)? as usize;
+                while result < 0x100 {
+                    let mb = (m >> 7) & 1;
+                    m <<= 1;
+                    let b = usize::from(rc.bit(&mut probs[((1 + mb) << 8) + result])?);
+                    result = (result << 1) ^ b;
+                    if mb != b {
+                        break;
+                    }
+                }
+            }
+            while result < 0x100 {
+                result = (result << 1) ^ usize::from(rc.bit(&mut probs[result])?);
+            }
+            dict.push((result - 0x100) as u8);
+            self.state = if st < 4 {
+                0
+            } else if st < 10 {
+                st - 3
+            } else {
+                st - 6
+            };
+            return Some(());
+        }
+        let len;
+        if rc.bit(&mut self.is_rep[st])? {
+            if !rc.bit(&mut self.is_rep_g0[st])? {
+                if !rc.bit(&mut self.is_rep_0long[(st << 4) + pos_state])? {
+                    self.state = if st < 7 { 9 } else { 11 };
+                    return Self::copy(dict, 1, self.rep[0] + 1);
+                }
+            } else {
+                let idx = if !rc.bit(&mut self.is_rep_g1[st])? {
+                    1
+                } else if !rc.bit(&mut self.is_rep_g2[st])? {
+                    2
+                } else {
+                    3
+                };
+                let d = self.rep[idx];
+                for i in (1..=idx).rev() {
+                    self.rep[i] = self.rep[i - 1];
+                }
+                self.rep[0] = d;
+            }
+            len = self.rep_len.decode(rc, pos_state)?;
+            self.state = if st < 7 { 8 } else { 11 };
+        } else {
+            self.rep[3] = self.rep[2];
+            self.rep[2] = self.rep[1];
+            self.rep[1] = self.rep[0];
+            len = self.len.decode(rc, pos_state)?;
+            self.state = if st < 7 { 7 } else { 10 };
+            let rep0 = self.distance(rc, len)?;
+            self.rep[0] = rep0;
+            if rep0 == 0xFFFF_FFFF {
+                // an end marker: Zig stops the chunk short of its size
+                return None;
+            }
+        }
+        Self::copy(dict, len + 2, self.rep[0] + 1)
+    }
+
+    fn distance(&mut self, rc: &mut RangeDec, len: usize) -> Option<usize> {
+        let slot = rc.tree(&mut self.pos_slot[len.min(3)], 6)? as usize;
+        if slot < 4 {
+            return Some(slot);
+        }
+        let ndb = ((slot >> 1) - 1) as u32;
+        let mut result = (2 ^ (slot & 1)) << ndb;
+        if slot < 14 {
+            result += rc.rev_tree(&mut self.pos, result - slot, ndb)? as usize;
+        } else {
+            result += (rc.direct(ndb - 4)? as usize) << 4;
+            result += rc.rev_tree(&mut self.align, 0, 4)? as usize;
+        }
+        Some(result)
+    }
+}
 /// CRC-64/XZ (ECMA-182, reflected), the xz block check 0x04.
 fn crc64(data: &[u8]) -> u64 {
     const fn table() -> [u64; 256] {
@@ -889,6 +1178,63 @@ mod tests {
         let mut hb = crc32.clone();
         hb[7] = 4;
         assert_eq!(errname(&hb).as_deref(), Some("WrongChecksum"));
+    }
+
+    #[test]
+    fn xz_an_lzma_chunk_whose_range_coder_does_not_end_at_code_0_is_corrupt() {
+        // as the Zig twin: lzma-rs (and Zig's std) accepted a chunk whose
+        // last bytes were damaged when the decoded bytes came out the same
+        // (the block check then matches too); liblzma, xz and Python reject
+        // it, and so does the import now (PATH: ReadFailed)
+        let text = "#ht1 host=t\n#cols t,cpu/10\n#rows 4\n1796600000,1\n1,2\n1,2\n1,2\n";
+        // python lzma.compress(text, check=CHECK_CRC32, preset=0): one LZMA
+        // chunk, its data at bytes 30..85
+        let good = unhex("fd377a585a0000016922de36020021010c0000008f98419ce0003b00365d00119a0a8310454aa1c6894a9ec32ca1cf9deaf00d6fde5965c17fa6277bb7a101c430f4502c8490f15652b9a918490d41e0041d682000000000f115ef7e00014e3c27ab13619042990d010000000001595a");
+        assert_eq!(xz_text(&good).unwrap(), text);
+        // the last data byte 0x00 -> 0x01: same text, but code != 0 at the end
+        let mut bad = good.clone();
+        bad[84] ^= 0x01;
+        assert_eq!(xz_text(&bad).err().map(|e| e.to_string()).as_deref(), Some("ReadFailed"));
+        // python rejects every one of the 440 single-bit flips of the LZMA
+        // data; so does xz_text (Zig's std accepted 20 of them)
+        for i in 30..85 {
+            for bit in 0..8 {
+                let mut y = good.clone();
+                y[i] ^= 1 << bit;
+                assert!(xz_text(&y).is_err(), "flip {i}.{bit} decoded");
+            }
+        }
+    }
+
+    #[test]
+    fn lzma2_decoder_round_trips_multi_chunk_streams() {
+        // `xz -9e` of 200 KB of text with repeats: several LZMA chunks with
+        // state resets, matches, reps and long distances
+        let Ok(o) = std::process::Command::new("xz").args(["--version"]).output() else { return };
+        if !o.status.success() {
+            return;
+        }
+        let mut text = String::new();
+        let mut x: u32 = 1;
+        for i in 0..20000 {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            text += &format!("{},{},{}\n", 1796600000 + i, (x >> 16) % 1000, (x >> 8) % 7);
+        }
+        for args in [&["-0", "-c"][..], &["-9e", "-c"], &["-6", "--check=sha256", "-c", "--block-size=50000"]] {
+            let mut ch = std::process::Command::new("xz")
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            use std::io::Write as _;
+            let mut si = ch.stdin.take().unwrap();
+            let t2 = text.clone();
+            let w = std::thread::spawn(move || si.write_all(t2.as_bytes()));
+            let out = ch.wait_with_output().unwrap();
+            w.join().unwrap().unwrap();
+            assert_eq!(xz_text(&out.stdout).unwrap(), text, "xz {args:?}");
+        }
     }
 
     #[test]
