@@ -503,14 +503,21 @@ final class Fleet {
         }
     }
 
-    /// Hide a host that reports the same name as an earlier, visible one.
+    /// Hide every host that reports the same name as an earlier, visible
+    /// one. Run over all hosts after each read, so the earlier entry wins
+    /// whichever host answers first.
     func markDups() {
         for i in hosts.indices where !hosts[i].dup {
             guard let name = hosts[i].info.get("host") else { continue }
             if hosts[0..<i].contains(where: { !$0.dup && $0.info.get("host") == name }) {
+                // hidden for good: drop its connection, and a reconnect in
+                // progress (its info is kept from the last connection)
                 let h = hosts[i]
                 h.dup = true
                 h.conn = nil
+                h.dropPend()
+                h.res = nil
+                h.reconnectAtNs = 0
                 h.state = .idle
             }
         }
@@ -546,13 +553,15 @@ private func drain(_ h: FHost) {
     }
 }
 
-private func onTop(_ h: FHost, _ payload: [UInt8]) {
+func onTop(_ h: FHost, _ payload: [UInt8]) {
     let (_, rows) = parseProcs(payload, 1)
     guard let r = rows.first else {
         h.topName = ""
         return
     }
-    h.topName = cut(r.name, 32)
+    // 32 characters, then at most 32 bytes ending on a character boundary
+    // (Zig's 32-byte top_name; a daemon other than ours may send any name)
+    h.topName = utf8Cut(cut(r.name, 32), 32)
     h.topCpu = r.cpu
 }
 

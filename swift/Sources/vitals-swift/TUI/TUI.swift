@@ -90,6 +90,30 @@ func cut(_ s: String, _ n: Int) -> String {
     return String(String.UnicodeScalarView(u.prefix(n)))
 }
 
+/// At most `max` UTF-8 bytes of `s`, ending on a character boundary (Zig's
+/// sys.utf8Prefix, for text copied into a fixed buffer there).
+func utf8Cut(_ s: String, _ max: Int) -> String {
+    let b = Array(s.utf8)
+    if b.count <= max { return s }
+    return String(decoding: utf8PrefixBytes(b, max), as: UTF8.self)
+}
+
+/// `s` as Zig's sys.fmtCut formats it into a buffer of `max` bytes: text
+/// that does not fit is cut rather than dropped, to the longest prefix that
+/// ends on a character boundary and leaves room for "…" (3 bytes), then "…".
+/// Under 3 bytes only the cut prefix is kept.
+func fmtCut(_ s: String, _ max: Int) -> String {
+    let b = Array(s.utf8)
+    if b.count <= max { return s }
+    if max < 3 { return String(decoding: utf8PrefixBytes(b, Swift.max(max - 1, 0)), as: UTF8.self) }
+    return String(decoding: utf8PrefixBytes(b, max - 3), as: UTF8.self) + "\u{2026}"
+}
+
+/// Bytes kept of a status line message: a longer one keeps its first
+/// statusMax - 3 bytes (cut on a character boundary) and "…" (as the Zig
+/// TUI's 512-byte status buffer).
+let statusMax = 512
+
 /// Zig `{d:N.P}`: right-aligned in N columns.
 @inline(__always) func zfw(_ v: Double, _ w: Int, _ p: Int) -> String { lpad(zf(v, p), w) }
 
@@ -563,7 +587,10 @@ final class TState {
     var zDirty = true
     var zLastNs: UInt64 = 0
     var lastT: Int64 = 0
-    var status = ""
+    /// The status line: cut with "…" past statusMax bytes (fmtCut).
+    var status = "" {
+        didSet { if status.utf8.count > statusMax { status = fmtCut(status, statusMax) } }
+    }
     var showJobs = false
     let jobs = JobsView()
     var intervalS: UInt32 = 1
