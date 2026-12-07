@@ -352,3 +352,82 @@ TEST(rapl_helper_protocol) {
     test_rmtree(dir);
     free(dir);
 }
+
+/* Random and mutated input through every parser (run under ASan + UBSan). */
+TEST(parse_fuzz) {
+    static const char *seeds[] = {stat_fixture,
+                                  "MemTotal: 1 kB\nSwapFree: 2 kB\n",
+                                  "some avg10=1.5 total=9\nfull total=1\n",
+                                  " 8 0 sda 1 2 3 4 5 6 7 8 9 10 11 12\n",
+                                  "  eth0: 1 2 3 4 5 6 7 8 9 10\n",
+                                  "size 4 5\nhits 4 1\n",
+                                  "0::/a.scope\n",
+                                  "8:0 rbytes=1 wbytes=2\n",
+                                  "cpu MHz : 1.5\n"};
+    uint64_t x = 0x9E3779B97F4A7C15ULL;
+    char buf[300];
+    for (int it = 0; it < 20000; it++) {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        size_t n;
+        if (it % 2) {
+            n = x % sizeof buf;
+            for (size_t i = 0; i < n; i++) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                static const char alpha[] = "0123456789 \t\n:=-+.cpuMHzsometotal\\";
+                buf[i] = (it % 4 == 1) ? (char)(x & 0xff) : alpha[x % (sizeof alpha - 1)];
+            }
+        } else {
+            const char *s = seeds[x % ARRAY_LEN(seeds)];
+            n = strlen(s) < sizeof buf ? strlen(s) : sizeof buf;
+            memcpy(buf, s, n);
+            if (n) buf[(x >> 8) % n] = (char)(x >> 16);
+            n = n ? (x >> 24) % (n + 1) : 0;
+        }
+        cpu_ticks_t cores[2];
+        proc_stat_t st;
+        parse_stat(buf, n, cores, 2, &st);
+        meminfo_t m;
+        parse_meminfo(buf, n, &m);
+        vmstat_t v;
+        parse_vmstat(buf, n, &v);
+        pressure_t p;
+        parse_pressure(buf, n, &p);
+        lines_t li = lines_init(buf, n);
+        disk_line_t d;
+        while (diskstats_next(&li, &d)) CHECK(d.name.p >= buf && d.name.p + d.name.n <= buf + n);
+        li = lines_init(buf, n);
+        net_line_t nl;
+        while (netdev_next(&li, &nl)) CHECK(nl.name.p >= buf && nl.name.p + nl.name.n <= buf + n);
+        arc_t a;
+        parse_arcstats(buf, n, &a);
+        uint64_t mm[3], io[2];
+        parse_mm_stat(buf, n, mm);
+        double l[3], mhz;
+        parse_load(buf, n, l);
+        parse_cpuinfo_mhz(buf, n, &mhz);
+        int64_t bt;
+        parse_btime(buf, n, &bt);
+        cg_cpu_stat_t cs;
+        parse_cpu_stat(buf, n, &cs);
+        parse_io_stat(buf, n, io);
+        str_t cg;
+        if (cgroup_v2_path(buf, n, &cg)) CHECK(cg.p + cg.n <= buf + n);
+        apu_split_t sp;
+        parse_gpu_metrics_v2((const uint8_t *)buf, n, &sp);
+        char z[300], o[48];
+        memcpy(z, buf, n);
+        z[n] = 0;
+        uint32_t core;
+        core_label(z, &core);
+        agent_kind(z);
+        clean_cpu_name(z, o, sizeof o);
+        CHECK(strlen(o) < sizeof o);
+        fs_label_for(z, o, sizeof o);
+        unescape_mount(buf, n, o, sizeof o);
+        CHECK(strlen(o) < sizeof o);
+    }
+}
