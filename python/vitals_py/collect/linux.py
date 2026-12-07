@@ -7,7 +7,9 @@ import select
 import subprocess
 import time
 
+from .. import sensors
 from .. import util
+from ..codec import MISSING
 from ..series import Registry, Sample
 from . import parse as P
 from .common import agent_kind, sig
@@ -203,8 +205,9 @@ class Rapl:
                 line = self._rbuf[:nl]
                 self._rbuf = self._rbuf[nl + 1:]
                 return line.strip(b" \r")
-            r, _, _ = select.select([fd], [], [], 0.5)
-            if not r:
+            pl = select.poll()
+            pl.register(fd, select.POLLIN)
+            if not pl.poll(500):
                 return None
             try:
                 k = os.read(fd, 128 - len(self._rbuf))
@@ -383,6 +386,12 @@ class Linux:
         self.ct_ids = [0] * MAX_CORES
         self.ct_scanned = False
         self.shared = Shared()
+        # every hwmon reading: the sensors panel (on demand), t.board and fan.N
+        self.hw = sensors.Hwmon()
+        self.board_id: int | None = None
+        self.fan_ids: list[int] = []
+        self.fan_items: list[int] = []
+        self.batt_id: int | None = None
         self.core_ids: list[int] = []
         self._bufsize = 256 * 1024
         self._register_fixed()
@@ -405,6 +414,7 @@ class Linux:
 
     def close(self) -> None:
         self.rapl.close()
+        self.hw.close()
         fds = [self.fd_stat, self.fd_load, self.fd_mem, self.fd_vm, self.fd_disk, self.fd_net, self.fd_arc,
                self.fd_cpuinfo, *self.fd_psi, *self.zram, *self.freq_fds, *self.ct_fds]
         fds += [t.fd for t in self.temps]
@@ -555,6 +565,59 @@ class Linux:
         self.ct_scanned = True
         self._scan_zram()
         self._scan_amd()
+        self._scan_sensors()
+
+    def _scan_sensors(self) -> None:
+        """Board temperatures and chassis fans become series (t.board, fan.N);
+        a battery gives batt.w. The rest of hwmon is read only for the panel."""
+        hw = self.hw
+        hw.scan()
+        hw.scan_ns = util.mono_ns()
+        self.fan_ids = []
+        self.fan_items = []
+        for i, it in enumerate(hw.items):
+            if it.board and self.board_id is None:
+                self.board_id = self.reg.add("t.board", 1)
+            if it.kind == sensors.FAN and it.group == "fans" and len(self.fan_ids) < 16:
+                self.fan_ids.append(self.reg.add(f"fan.{len(self.fan_ids)}", 1))
+                self.fan_items.append(i)
+        if self.batt_id is None and sensors.linux_battery() is not None:
+            self.batt_id = self.reg.add("batt.w", 10)
+
+    def _sval(self, s: Sample, i: int) -> float | None:
+        """A sample value in real units, or None."""
+        if i >= self.reg.count():
+            return None
+        v = s.get(i)
+        if v == MISSING:
+            return None
+        return v / self.reg.scales[i]
+
+    def sensor_list(self, out: bytearray, s: Sample) -> None:
+        """Sensor list for the sensors panel (docs/PROTOCOL.md, `N`)."""
+        self.hw.refresh_all(util.mono_ns())
+        self.hw.write(out)
+        sv = self._sval
+        wr = sensors.write_row
+        if self.rapl.mode != "none":
+            wr(out, "cpu", "CPU package", "W", sv(s, self.i_pkg), None)
+            wr(out, "cpu", "CPU cores", "W", sv(s, self.i_core), None)
+        if self.nv is not None:
+            for i in range(self.nv.n):
+                ids = self.nv_ids[i]
+                name = self.nv.names[i] if i < len(self.nv.names) else ""
+                wr(out, "gpu", f"{name} temperature", "C", sv(s, ids[6]), None)
+                wr(out, "gpu", f"{name} fan", "%", sv(s, ids[10]), 100)
+                wr(out, "gpu", f"{name} power", "W", sv(s, ids[4]), sv(s, ids[5]))
+        for a in self.amd:
+            if a.apu:
+                wr(out, "power", "APU package", "W", sv(s, a.ids[5]), None)
+                wr(out, "power", "APU CPU", "W", sv(s, a.ids[6]), None)
+                wr(out, "power", "APU SoC", "W", sv(s, a.ids[7]), None)
+                wr(out, "power", "APU GFX", "W", sv(s, a.ids[8]), None)
+        b = sensors.linux_battery()
+        if b is not None:
+            b.write(out)
 
     def _scan_disks(self) -> None:
         names = _listdir("/sys/block")
@@ -911,6 +974,20 @@ class Linux:
                     sset(self.ct_ids[cpu], cl)
         if self.mhz_last is not None:
             setf(self.i_mhz, 1, self.mhz_last)
+        if slow_tick:
+            self.hw.refresh_stored()
+        if self.board_id is not None:
+            bm = self.hw.board_max()
+            if bm is not None:
+                sset(self.board_id, int(util.round_half_away(bm)))
+        for k, fid in enumerate(self.fan_ids):
+            fv = self.hw.value_at(self.fan_items[k])
+            if fv is not None:
+                sset(fid, int(util.round_half_away(fv)))
+        if self.batt_id is not None:
+            batt = sensors.linux_battery()
+            if batt is not None and batt.watts is not None:
+                setf(self.batt_id, 10, batt.watts)
         t = tc(); prof[0] += t - pt; pt = t  # noqa: E702
 
         if self.rapl.mode != "none":
@@ -1052,5 +1129,11 @@ class Linux:
             out += b"rapl=helper-legacy\n" if self.rapl.legacy else b"rapl=helper\n"
         if self.rapl.mode == "direct":
             out += b"rapl=direct\n"
+        for k, idx in enumerate(self.fan_items):
+            it = self.hw.items[idx]
+            out += f"fan.{k}={it.label}\n".encode("utf-8", "surrogateescape")
+            if it.max is not None:
+                out += f"fan.{k}.max={util.zfmt(it.max, 0)}\n".encode()
+        out += b"sensors=1\n"
         if self.nv_paged > 0:
             out += b"nvml_paged_kib=%d\n" % (self.nv_paged // 1024)

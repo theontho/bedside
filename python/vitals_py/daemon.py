@@ -19,7 +19,19 @@ from .series import Registry, Sample
 from .util import I32_MAX, zfmt
 
 MAX_CLIENTS = 64
+# Requests are not answered while more than this much output is unread; one
+# answer (at most proto.MAX_FRAME) may go beyond it.
 MAX_OUT = 8 << 20
+# A client whose unread output passes this is dropped (cannot happen to a
+# client that sends requests: see MAX_OUT; a stalled subscriber is dropped
+# at MAX_OUT).
+MAX_OUT_HARD = MAX_OUT + proto.MAX_FRAME + (1 << 20)
+# Largest request frame (type + payload), as in docs/PROTOCOL.md.
+MAX_REQ = 1 << 20
+# A client that has not subscribed and has neither sent a request nor taken
+# output for this long is closed.
+IDLE_NS = 30_000_000_000
+PROCS_PERIOD_NS = 2_000_000_000
 _stop = False
 
 
@@ -38,42 +50,34 @@ class AlreadyRunning(Exception):
     pass
 
 
-class BadRange(Exception):
-    pass
+BadRange = proto.BadRange
+TooLarge = proto.TooLarge
+check_query = proto.check_query
 
 
-class TooLarge(Exception):
+class Full(Exception):
     pass
 
 
 class Client:
-    __slots__ = ("sock", "fd", "inb", "out", "subscribed", "dir_gen", "tcp", "dead")
+    __slots__ = ("sock", "fd", "inb", "out", "out_pos", "subscribed", "dir_gen", "tcp", "dead", "active_ns")
 
-    def __init__(self, sock: socket.socket, tcp: bool) -> None:
+    def __init__(self, sock: socket.socket, tcp: bool, now: int = 0) -> None:
         self.sock = sock
         self.fd = sock.fileno()
         self.inb = bytearray()
         self.out = bytearray()
+        # bytes of `out` already written to the socket
+        self.out_pos = 0
         self.subscribed = False
         self.dir_gen = 0xFFFFFFFF
         self.tcp = tcp
         self.dead = False
+        # last accept, complete request or successful write (monotonic ns)
+        self.active_ns = now
 
-
-def check_query(start: int, stop: int, step: int, names: list[str]) -> None:
-    """Validate a client's query before any arithmetic on it."""
-    if not util.sane_time(start) or not util.sane_time(stop) or stop <= start:
-        raise BadRange()
-    span = stop - start
-    st = max(step, 1)
-    if span // st > 200_000:
-        raise BadRange()
-    nb = -(-span // st)
-    size = 1 + 8 + 4 + 4 + 2 + 3 + 2
-    for nm in names:
-        size += 2 + len(nm.encode("utf-8", "surrogateescape")) + 4 + nb * 16
-    if size > proto.MAX_FRAME:
-        raise TooLarge()
+    def pending(self) -> int:
+        return len(self.out) - self.out_pos
 
 
 class Server:
@@ -147,27 +151,116 @@ class Server:
                 cs, _ = ls.accept()
             except OSError:
                 return
-            if len(self.clients) >= MAX_CLIENTS:
+            try:
+                self.add_client(cs, tcp, util.mono_ns())
+            except Full:
+                pass
+
+    def add_client(self, cs: socket.socket, tcp: bool, now: int) -> None:
+        """Serve a new connection. When all slots are taken, the client that
+        has been idle longest (not subscribed) makes room; if every client
+        is subscribed, the new one is closed (Full)."""
+        self.reap()
+        if len(self.clients) >= MAX_CLIENTS:
+            victim = self.oldest_idle()
+            if victim is None:
                 cs.close()
+                raise Full()
+            old = self.clients[victim]
+            self.clients[victim] = self.clients[-1]
+            self.clients.pop()
+            old.sock.close()
+        cs.setblocking(False)
+        self.clients.append(Client(cs, tcp, now))
+
+    def oldest_idle(self) -> int | None:
+        best: int | None = None
+        for i, cl in enumerate(self.clients):
+            if cl.subscribed:
                 continue
-            cs.setblocking(False)
-            self.clients.append(Client(cs, tcp))
+            if best is None or cl.active_ns < self.clients[best].active_ns:
+                best = i
+        return best
+
+    def sweep_idle(self, now: int) -> None:
+        """Close clients that have not subscribed and have been idle for
+        IDLE_NS (no request, no output taken): idle or half-open connections
+        must not hold the 64 slots."""
+        for cl in self.clients:
+            if not cl.subscribed and now - cl.active_ns >= IDLE_NS:
+                cl.dead = True
 
     @staticmethod
     def flush_client(cl: Client) -> None:
-        while cl.out:
+        mv = memoryview(cl.out)
+        try:
+            while cl.out_pos < len(cl.out):
+                try:
+                    n = os.write(cl.fd, mv[cl.out_pos:])
+                except (BlockingIOError, InterruptedError):
+                    break
+                except OSError:
+                    cl.dead = True
+                    return
+                if n > 0:
+                    cl.active_ns = util.mono_ns()
+                cl.out_pos += n
+        finally:
+            mv.release()
+        if cl.out_pos == len(cl.out):
+            cl.out.clear()
+            cl.out_pos = 0
+        elif cl.out_pos >= 1 << 20:
+            del cl.out[:cl.out_pos]
+            cl.out_pos = 0
+        if cl.pending() > MAX_OUT_HARD:
+            cl.dead = True
+
+    @staticmethod
+    def read_input(cl: Client) -> None:
+        """Read what the socket has, keeping at most one full request frame
+        buffered beyond what has been answered. While a client's unread
+        output is over MAX_OUT nothing is read (back-pressure)."""
+        while cl.pending() <= MAX_OUT and len(cl.inb) < 4 + MAX_REQ:
+            room = min(16384, 4 + MAX_REQ - len(cl.inb))
             try:
-                n = os.write(cl.fd, cl.out)
-            except BlockingIOError:
-                break
-            except InterruptedError:
+                data = os.read(cl.fd, room)
+            except (BlockingIOError, InterruptedError):
                 break
             except OSError:
                 cl.dead = True
                 return
-            del cl.out[:n]
-        if len(cl.out) > MAX_OUT:
+            if not data:
+                cl.dead = True
+                return
+            cl.inb += data
+            # whole frames are taken out by next_frame between reads
+            if len(cl.inb) >= 4:
+                ln = struct.unpack_from("<I", cl.inb)[0]
+                if ln == 0 or ln > MAX_REQ:
+                    cl.dead = True
+                    return
+                if len(cl.inb) >= 4 + ln:
+                    break
+
+    @staticmethod
+    def next_frame(cl: Client) -> tuple[int, bytes, int] | None:
+        """The next complete request (type, payload, size), if the client may
+        be answered now (its unread output is at most MAX_OUT)."""
+        if cl.dead or cl.pending() > MAX_OUT or len(cl.inb) < 4:
+            return None
+        ln = struct.unpack_from("<I", cl.inb)[0]
+        if ln == 0 or ln > MAX_REQ:
             cl.dead = True
+            return None
+        if len(cl.inb) < 4 + ln:
+            return None
+        return cl.inb[4], bytes(cl.inb[5:4 + ln]), 4 + ln
+
+    @staticmethod
+    def consume(cl: Client, size: int) -> None:
+        del cl.inb[:size]
+        cl.active_ns = util.mono_ns()
 
     def reap(self) -> None:
         if any(c.dead for c in self.clients):
@@ -191,6 +284,10 @@ class Daemon:
         self.ticks = 0
         self.sample_ns_total = 0
         self.pending_listen: list[str] = []
+        # process panel: scanned every tick while a client asked within 10 s
+        from .procs import Scanner
+        self.procs = Scanner()
+        self.procs_until_ns = 0
         util.mkdirp(cfg.data_dir)
         self.lock_fd = os.open(f"{cfg.data_dir}/lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
@@ -220,6 +317,7 @@ class Daemon:
         if self.plug is not None:
             self.plug.close()
         self.server.close()
+        self.procs.close()
         self.col.close()
         self.db.close_fd()
         os.close(self.lock_fd)
@@ -233,6 +331,7 @@ class Daemon:
         b += f"baseline_watts={zfmt(c.baseline_watts)}\npsu_efficiency={zfmt(c.psu_efficiency)}\n".encode()
         if self.jobs is not None:
             b += b"jobs=1\n"
+        b += f"procs={self.procs.keys_text()}\n".encode()
         self.info = bytes(b)
 
     def run(self) -> None:
@@ -278,7 +377,9 @@ class Daemon:
             for s, _ in self.server.listeners:
                 want[s.fileno()] = select.POLLIN
             for cl in self.server.clients:
-                want[cl.fd] = select.POLLIN | (select.POLLOUT if cl.out else 0)
+                # over the output cap: only write until the client catches up
+                pend = cl.pending()
+                want[cl.fd] = (0 if pend > MAX_OUT else select.POLLIN) | (select.POLLOUT if pend else 0)
             for fd in list(registered):
                 if fd not in want:
                     poller.unregister(fd)
@@ -295,14 +396,19 @@ class Daemon:
                 events = poller.poll(ms)
             except InterruptedError:
                 continue
+            self.server.sweep_idle(util.mono_ns())
             if not events:
+                self._unregister_dead(poller, registered)
+                self.server.reap()
                 continue
             lmap = {s.fileno(): (s, tcp) for s, tcp in self.server.listeners}
             cmap = {cl.fd: cl for cl in self.server.clients}
+            accepts: list[tuple[socket.socket, bool]] = []
+            # clients first: accepting may evict one and reorder the list
             for fd, ev in events:
                 if fd in lmap:
                     if ev & select.POLLIN:
-                        self.server.accept(*lmap[fd])
+                        accepts.append(lmap[fd])
                     continue
                 clo = cmap.get(fd)
                 if clo is None:
@@ -311,12 +417,23 @@ class Daemon:
                     self.read_client(clo)
                 if ev & select.POLLOUT and not clo.dead:
                     Server.flush_client(clo)
-            for fd in [c.fd for c in self.server.clients if c.dead]:
-                if fd in registered:
-                    poller.unregister(fd)
-                    del registered[fd]
+                    # requests held back by the output cap
+                    self.answer(clo)
+                # the peer is gone while output is held back: nothing to read
+                if ev & (select.POLLHUP | select.POLLERR) and clo.pending() > MAX_OUT:
+                    clo.dead = True
+            self._unregister_dead(poller, registered)
             self.server.reap()
+            for a in accepts:
+                self.server.accept(*a)
+            self._unregister_dead(poller, registered)
         self.db.sync()
+
+    def _unregister_dead(self, poller: Any, registered: dict[int, int]) -> None:
+        for fd in [c.fd for c in self.server.clients if c.dead]:
+            if fd in registered:
+                poller.unregister(fd)
+                del registered[fd]
 
     def tick(self, t: int) -> None:
         t0 = util.mono_ns()
@@ -329,6 +446,14 @@ class Daemon:
                 self.jobs.tick(t, self.col)
             except Exception as e:  # noqa: BLE001
                 util.eprint(f"vitals: jobs: {e!r}\n")
+        # processes: every tick while asked, but at most every 2 s
+        mono = util.mono_ns()
+        pr = self.procs
+        if mono < self.procs_until_ns and mono - pr.last_ns >= PROCS_PERIOD_NS - 100_000_000:
+            pr.scan(mono, self.cpu_watts())
+        # nobody is asking any more: drop the kept /proc fds and old readings
+        if util.mono_ns() >= self.procs_until_ns and pr.last_ns != 0:
+            pr.reset()
         self.db.append(t, self.sample.vals)
         self.sample_ns_total += util.mono_ns() - t0
         self.ticks += 1
@@ -351,6 +476,10 @@ class Daemon:
         live: bytes | None = None
         for cl in self.server.clients:
             if not cl.subscribed or cl.dead:
+                continue
+            # a subscriber that stopped reading
+            if cl.pending() > MAX_OUT:
+                cl.dead = True
                 continue
             if cl.dir_gen != self.reg.generation:
                 self.write_directory(cl.out)
@@ -380,32 +509,21 @@ class Daemon:
         proto.end(b, at)
 
     def read_client(self, cl: Client) -> None:
+        while not cl.dead:
+            before = len(cl.inb)
+            Server.read_input(cl)
+            self.answer(cl)
+            # stop when the socket had nothing new or output is over the cap
+            if len(cl.inb) == before or cl.pending() > MAX_OUT:
+                break
+
+    def answer(self, cl: Client) -> None:
+        """Answer buffered requests while the client's unread output allows."""
         while True:
-            try:
-                data = os.read(cl.fd, 16384)
-            except (BlockingIOError, InterruptedError):
+            f = Server.next_frame(cl)
+            if f is None:
                 break
-            except OSError:
-                cl.dead = True
-                return
-            if not data:
-                cl.dead = True
-                return
-            cl.inb += data
-            if len(cl.inb) > 1 << 20:
-                cl.dead = True
-                return
-        inb = cl.inb
-        start = 0
-        while len(inb) - start >= 4:
-            ln = struct.unpack_from("<I", inb, start)[0]
-            if ln == 0 or ln > 1 << 20:
-                cl.dead = True
-                return
-            if len(inb) - start < 4 + ln:
-                break
-            ty = inb[start + 4]
-            payload = bytes(inb[start + 5:start + 4 + ln])
+            ty, payload, size = f
             try:
                 self.handle(cl, ty, payload)
             except Corrupt:
@@ -418,9 +536,45 @@ class Daemon:
                 self.send_error(cl, str(e.args[0]) if e.args else "Error")
             except Exception as e:  # noqa: BLE001
                 self.send_error(cl, type(e).__name__)
-            start += 4 + ln
-        del inb[:start]
+            Server.consume(cl, size)
         Server.flush_client(cl)
+
+    def cpu_watts(self) -> float | None:
+        """CPU package power for the Linux per-process energy estimate."""
+        for name in ("p.pkg", "p.apu.cpu"):
+            i = self.reg.find(name)
+            if i is None:
+                continue
+            v = self.sample.get(i)
+            if v == MISSING:
+                continue
+            return v / self.reg.scales[i]
+        return None
+
+    def answer_procs(self, cl: Client, payload: bytes) -> None:
+        """A process request. A cold start (nobody asked in the last 10 s)
+        scans once and answers without rates (window=0); clients ask again a
+        second later. The daemon never sleeps for a client."""
+        from . import procs as pm
+        kraw = payload[0] if len(payload) >= 1 else 0
+        n = struct.unpack_from("<H", payload, 1)[0] if len(payload) >= 3 else 20
+        pr = self.procs
+        key = kraw if kraw < len(pm.KEY_NAMES) and pr.keys()[kraw] else pm.CPU
+        now = util.mono_ns()
+        if key == pm.NET:
+            pr.want_net(now)
+        if now >= self.procs_until_ns or pr.last_ns == 0:
+            pr.reset()
+            pr.scan(now, self.cpu_watts())
+        elif now - pr.last_ns >= PROCS_PERIOD_NS:
+            # a second request before the next tick: fresh rates
+            pr.scan(now, self.cpu_watts())
+        self.procs_until_ns = util.mono_ns() + 10_000_000_000
+        pa = self.cfg.proc_args
+        args = True if pa == "all" else False if pa == "none" else not cl.tcp
+        at = proto.begin(cl.out, proto.R_PROCS)
+        pr.write(cl.out, key, max(n, 1), args)
+        proto.end(cl.out, at)
 
     def send_error(self, cl: Client, msg: str) -> None:
         at = proto.begin(cl.out, proto.R_ERR)
@@ -467,6 +621,13 @@ class Daemon:
                 raise KeyError("NoJobs")
             res = self.jobs.series(key)
             proto.encode_result(cl.out, res)
+        elif ty == 0x70:  # p
+            self.answer_procs(cl, payload)
+        elif ty == 0x6E:  # n
+            at = proto.begin(cl.out, proto.R_SENSORS)
+            cl.out += b"t=%d\n\n" % self.sample.t
+            self.col.sensor_list(cl.out, self.sample)
+            proto.end(cl.out, at)
         else:
             raise KeyError("UnknownRequest")
 
