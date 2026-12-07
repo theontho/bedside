@@ -11,6 +11,8 @@ USAGE :: `vitals: compact system stats daemon and TUI
 usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
        vitals --version | --help
               [--style btop|classic]                   TUI look (b toggles it; config: style)
+              [--privacy 1|2]                          for screenshots: 1 hides host names and
+                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
                      [--listen ADDR,...]               TCP listeners (replaces [api] listen)
@@ -52,7 +54,7 @@ main :: proc() {
 		return
 	}
 	{
-		with_value := [?]string{"--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--listen", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--until", "--zoom", "-n", "--seed", "--from", "--out"}
+		with_value := [?]string{"--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--listen", "--metrics", "--privacy", "--since", "--sleep-ms", "--socket", "--step", "--style", "--until", "--zoom", "-n", "--seed", "--from", "--out"}
 		flags := [?]string{"--jobs", "--json", "--wall", "--csv", "--fleet"}
 		i := 0
 		for i < len(args.list) {
