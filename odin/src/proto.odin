@@ -18,12 +18,16 @@ REQ_SUBSCRIBE :: 's'
 REQ_QUERY :: 'q'
 REQ_JOBS :: 'j'
 REQ_JOB_SERIES :: 'k'
+REQ_PROCS :: 'p'
+REQ_SENSORS :: 'n'
 
 RESP_INFO :: 'I'
 RESP_DIRECTORY :: 'D'
 RESP_LIVE :: 'L'
 RESP_RESULT :: 'R'
 RESP_JOBS :: 'J'
+RESP_PROCS :: 'P'
+RESP_SENSORS :: 'N'
 RESP_ERR :: 'E'
 
 // Start a frame of ty in b; returns the offset to pass to frame_end.

@@ -193,7 +193,6 @@ slice_eq :: proc(a, b: []i64) -> bool {
 	return true
 }
 
-@(private = "file")
 test_dir :: proc(tag: string) -> string {
 	base, ok := getenv("TMPDIR")
 	if !ok do base = "/tmp"
@@ -203,7 +202,6 @@ test_dir :: proc(tag: string) -> string {
 	return p
 }
 
-@(private = "file")
 rm_tree :: proc(path: string) {
 	names, ok := list_dir(path, context.temp_allocator)
 	if !ok do return

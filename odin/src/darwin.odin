@@ -92,6 +92,9 @@ foreign mac_libsystem {
 	sysctlbyname :: proc(name: cstring, oldp: rawptr, oldlenp: ^uint, newp: rawptr, newlen: uint) -> c.int ---
 	proc_listallpids :: proc(buf: rawptr, size: c.int) -> c.int ---
 	proc_name :: proc(pid: c.int, buf: [^]u8, size: u32) -> c.int ---
+	proc_pid_rusage :: proc(pid: c.int, flavor: c.int, buf: ^Rusage_V6) -> c.int ---
+	proc_pidinfo :: proc(pid: c.int, flavor: c.int, arg: u64, buf: rawptr, size: c.int) -> c.int ---
+	mach_timebase_info :: proc(info: ^Timebase_Info) -> kern_return_t ---
 	if_indextoname :: proc(index: c.uint, name: [^]u8) -> cstring ---
 	notify_register_check :: proc(name: cstring, token: ^c.int) -> u32 ---
 	notify_get_state :: proc(token: c.int, state: ^u64) -> u32 ---
@@ -194,6 +197,46 @@ cf_dict_i64 :: proc(d: CFDictionaryRef, key: CFStringRef) -> (i64, bool) {
 	return cf_to_i64(CFDictionaryGetValue(d, key))
 }
 
+Timebase_Info :: struct {
+	numer, denom: u32,
+}
+
+// struct rusage_info_v6 (sys/resource.h): a 16-byte UUID, then u64 fields.
+// f[k] is the k-th u64: 0 user_time, 1 system_time (mach absolute units),
+// 7 phys_footprint, 8 proc_start_abstime, 16/17 diskio bytes read/written,
+// 31 billed_energy, 40 energy_nj. Sized past every SDK's v6 so a newer
+// kernel's longer struct never overruns it.
+Rusage_V6 :: struct {
+	uuid: [16]u8,
+	f:    [80]u64,
+}
+
+// struct proc_bsdshortinfo (PROC_PIDTBSDSHORTINFO = 13), 64 bytes.
+Bsd_Short_Info :: struct {
+	pid, ppid, pgid, status: u32,
+	comm:                    [16]u8,
+	flags, uid, gid:         u32,
+	ruid, rgid:              u32,
+	svuid, svgid:            u32,
+	rfu:                     u32,
+}
+#assert(size_of(Bsd_Short_Info) == 64)
+
+// Every pid, in a buffer grown to what the kernel reports (plus slack for
+// processes started meanwhile; a full buffer is grown and asked again).
+list_all_pids :: proc(buf: ^[dynamic]c.int) -> []c.int {
+	for {
+		need := proc_listallpids(nil, 0)
+		want := int(max(need, 64) + 64)
+		if len(buf) < want do resize(buf, want + want / 4)
+		n := proc_listallpids(raw_data(buf^), c.int(len(buf) * size_of(c.int)))
+		if n <= 0 do return nil
+		k := int(n)
+		if k < len(buf) do return buf[:k]
+		resize(buf, len(buf) * 2)
+	}
+}
+
 // ---------------------------------------------------------------- SMC
 
 SmcKeyData :: struct {
@@ -257,6 +300,64 @@ smc_key_info :: proc(s: ^Smc, key: u32) -> ([2]u32, bool) {
 	out, ok := smc_call(s, &inp)
 	if !ok do return {}, false
 	return {out.info_size, out.info_type}, true
+}
+
+// The key at index (0 .. key count), for enumeration.
+smc_key_at :: proc(s: ^Smc, index: u32) -> (u32, bool) {
+	inp := SmcKeyData{data8 = 8, data32 = index}
+	out, ok := smc_call(s, &inp)
+	if !ok do return 0, false
+	return out.key, true
+}
+
+// Number of keys ('#KEY', big-endian ui32).
+smc_key_count :: proc(s: ^Smc) -> u32 {
+	inf, ok := smc_key_info(s, fourcc("#KEY"))
+	if !ok do return 0
+	inp := SmcKeyData{key = fourcc("#KEY"), info_size = inf[0], info_type = inf[1], data8 = 5}
+	out, ok2 := smc_call(s, &inp)
+	if !ok2 do return 0
+	b := out.bytes
+	return u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | u32(b[3])
+}
+
+smc_numeric_type :: proc(info: [2]u32) -> bool {
+	switch info[1] {
+	case fourcc("flt "), fourcc("ui32"):
+		return info[0] == 4
+	case fourcc("sp78"), fourcc("fpe2"), fourcc("ui16"):
+		return info[0] == 2
+	case fourcc("ui8 "):
+		return info[0] == 1
+	}
+	return false
+}
+
+// Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78' (Intel
+// temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'.
+smc_read_value :: proc(s: ^Smc, key: u32, info: [2]u32) -> (f64, bool) {
+	if !smc_numeric_type(info) do return 0, false
+	if info[1] == fourcc("flt ") {
+		f, ok := smc_read_float(s, key, info)
+		return f64(f), ok
+	}
+	inp := SmcKeyData{key = key, info_size = info[0], info_type = info[1], data8 = 5}
+	out, ok := smc_call(s, &inp)
+	if !ok do return 0, false
+	b := out.bytes
+	switch info[1] {
+	case fourcc("sp78"):
+		return f64(i16(u16(b[0]) << 8 | u16(b[1]))) / 256, true
+	case fourcc("fpe2"):
+		return f64(u16(b[0]) << 8 | u16(b[1])) / 4, true
+	case fourcc("ui8 "):
+		return f64(b[0]), true
+	case fourcc("ui16"):
+		return f64(u16(b[0]) << 8 | u16(b[1])), true
+	case fourcc("ui32"):
+		return f64(u32(b[0]) << 24 | u32(b[1]) << 16 | u32(b[2]) << 8 | u32(b[3])), true
+	}
+	return 0, false
 }
 
 // Read a 'flt ' key (little-endian f32).

@@ -307,7 +307,12 @@ Daemon :: struct {
 	sample_ns_total:    u64,
 	pending_listen:     [dynamic]string,
 	last_listen_try_ns: u64,
+	// process panel: scanned every tick while a client asked within 10 s
+	procs:              Proc_Scanner,
+	procs_until_ns:     u64,
 }
+
+PROCS_PERIOD :: u64(2_000_000_000)
 
 Daemon_Error :: enum {
 	None,
@@ -321,6 +326,7 @@ daemon_init :: proc(d: ^Daemon, cfg: ^Config) -> Daemon_Error {
 	d.lock_fd = -1
 	d.info = buf_make()
 	d.host = hostname(d.host_buf[:])
+	procs_init(&d.procs)
 	if mkdirp(cfg.data_dir) != .None do return .Io
 	fd, err := open_flags(tprintf("%s/lock", cfg.data_dir), {.RDWR, .CREAT}, {.IRUSR, .IWUSR})
 	if err != .None do return .Io
@@ -365,6 +371,7 @@ daemon_destroy :: proc(d: ^Daemon) {
 	sample_destroy(&d.sample)
 	buf_destroy(&d.info)
 	delete(d.pending_listen)
+	procs_destroy(&d.procs)
 	if d.lock_fd >= 0 do posix.close(d.lock_fd)
 }
 
@@ -376,6 +383,7 @@ build_info :: proc(d: ^Daemon) {
 	if p, ok := d.cfg.price_per_kwh.?; ok do buf_string(&d.info, tprintf("price_per_kwh=%s\ncurrency=%s\n", fmt_float(p, -1), d.cfg.currency))
 	buf_string(&d.info, tprintf("baseline_watts=%s\npsu_efficiency=%s\n", fmt_float(d.cfg.baseline_watts, -1), fmt_float(d.cfg.psu_efficiency, -1)))
 	if d.jobs != nil do buf_string(&d.info, "jobs=1\n")
+	buf_string(&d.info, tprintf("procs=%s\n", procs_keys_text(&d.procs)))
 }
 
 daemon_run :: proc(d: ^Daemon) -> Daemon_Error {
@@ -475,6 +483,11 @@ daemon_tick :: proc(d: ^Daemon, t: i64) {
 	when IS_LINUX {
 		if j, ok := d.jobs.?; ok do tracker_tick(j, t, &d.col)
 	}
+	// processes: every tick while asked, but at most every 2 s (a scan reads
+	// a few files per process: ~5 ms for 600 processes)
+	if mono_ns() < d.procs_until_ns && sat_sub_u64(mono_ns(), d.procs.last_ns) >= PROCS_PERIOD - 100_000_000 do procs_scan(&d.procs, mono_ns(), cpu_watts(d))
+	// nobody is asking any more: drop the kept /proc fds and old readings
+	if mono_ns() >= d.procs_until_ns && d.procs.last_ns != 0 do procs_reset(&d.procs)
 	if e := db_append(&d.db, t, d.sample.vals[:]); e != .None do eprintf("vitals: tick failed: %v\n", e)
 	d.sample_ns_total += mono_ns() - t0
 	d.ticks += 1
@@ -501,6 +514,47 @@ daemon_tick :: proc(d: ^Daemon, t: i64) {
 		flush_client(cl)
 	}
 	server_reap(&d.server)
+}
+
+// CPU package power for the Linux per-process energy estimate.
+@(private = "file")
+cpu_watts :: proc(d: ^Daemon) -> Maybe(f64) {
+	for name in ([2]string{"p.pkg", "p.apu.cpu"}) {
+		id, ok := reg_find(&d.reg, name)
+		if !ok do continue
+		v := sample_get(&d.sample, id)
+		if v == MISSING do continue
+		return f64(v) / f64(reg_get(&d.reg, id).scale)
+	}
+	return nil
+}
+
+// Answer a process request. A cold start (nobody asked in the last 10 s)
+// scans once and answers without rates (window=0); clients ask again a
+// second later. The daemon never sleeps for a client.
+@(private = "file")
+answer_procs :: proc(d: ^Daemon, cl: ^Client, payload: []u8) {
+	r := Reader{data = payload}
+	kraw, okk := rd_byte(&r)
+	if !okk do kraw = 0
+	n, okn := rd_u16(&r)
+	if !okn do n = 20
+	key := Proc_Key.Cpu
+	if int(kraw) < len(PROC_KEY_NAMES) && procs_keys(&d.procs)[kraw] do key = Proc_Key(kraw)
+	now := mono_ns()
+	if key == .Net do procs_want_net(&d.procs, now)
+	if now >= d.procs_until_ns || d.procs.last_ns == 0 {
+		procs_reset(&d.procs)
+		procs_scan(&d.procs, now, cpu_watts(d))
+	} else if sat_sub_u64(now, d.procs.last_ns) >= PROCS_PERIOD {
+		// a second request before the next tick: fresh rates
+		procs_scan(&d.procs, now, cpu_watts(d))
+	}
+	d.procs_until_ns = mono_ns() + 10_000_000_000
+	args := d.cfg.proc_args == "all" ? true : d.cfg.proc_args == "none" ? false : !cl.tcp
+	at := frame_begin(&cl.out, RESP_PROCS)
+	procs_write(&d.procs, &cl.out, {key = key, n = max(int(n), 1), args = args})
+	frame_end(&cl.out, at)
 }
 
 @(private = "file")
@@ -607,6 +661,13 @@ daemon_handle :: proc(d: ^Daemon, cl: ^Client, ty: u8, payload: []u8) -> string 
 			defer result_destroy(&res)
 			encode_result(&cl.out, &res)
 		}
+	case REQ_PROCS:
+		answer_procs(d, cl, payload)
+	case REQ_SENSORS:
+		at := frame_begin(&cl.out, RESP_SENSORS)
+		buf_string(&cl.out, tprintf("t=%d\n\n", d.sample.t))
+		collector_sensor_list(&d.col, &cl.out, &d.sample)
+		frame_end(&cl.out, at)
 	case:
 		return "UnknownRequest"
 	}

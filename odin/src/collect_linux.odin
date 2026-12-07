@@ -128,6 +128,14 @@ Collector :: struct {
 	ct_ids:        [LX_MAX_CORES]u32,
 	ct_scanned:    bool,
 	shared:        Lx_Shared,
+	// every hwmon reading: the sensors panel (on demand), t.board and fan.N
+	hw:            Hwmon,
+	board_id:      Maybe(u32),
+	fan_ids:       [16]u32,
+	fan_items:     [16]u16,
+	nfans:         int,
+	batt_id:       Maybe(u32),
+	batt_buf:      [2048]u8,
 	id:            Lx_Ids,
 	core_ids:      [LX_MAX_CORES]u32,
 }
@@ -144,6 +152,7 @@ collector_init :: proc(l: ^Collector, reg: ^Registry) -> bool {
 	l.cores_prev = make([]CpuTicks, LX_MAX_CORES)
 	l.cores_cur = make([]CpuTicks, LX_MAX_CORES)
 	l.fd_cpuinfo = -1
+	hwmon_init(&l.hw)
 	for &z in l.zram do z = -1
 	for &x in l.ct_of_cpu do x = -1
 	l.fd_stat = open_or("/proc/stat")
@@ -181,6 +190,7 @@ collector_init :: proc(l: ^Collector, reg: ^Registry) -> bool {
 
 collector_destroy :: proc(l: ^Collector) {
 	rapl_destroy(&l.rapl)
+	hwmon_destroy(&l.hw)
 	delete(l.buf)
 	delete(l.cores_prev)
 	delete(l.cores_cur)
@@ -364,6 +374,62 @@ rescan :: proc(l: ^Collector) {
 	l.ct_scanned = true // coretemp inputs are fixed; map them once
 	scan_zram(l)
 	scan_amd(l)
+	scan_sensors(l)
+}
+
+// Board temperatures and chassis fans become series (t.board, fan.N); a
+// battery gives batt.w. The rest of hwmon is read only for the panel.
+@(private = "file")
+scan_sensors :: proc(l: ^Collector) {
+	hwmon_scan(&l.hw)
+	l.hw.scan_ns = mono_ns()
+	l.nfans = 0
+	for it, i in l.hw.items {
+		if it.board && l.board_id == nil do l.board_id = reg_add(l.reg, "t.board", 1)
+		if it.kind == .Fan && it.group == "fans" && l.nfans < len(l.fan_ids) {
+			l.fan_ids[l.nfans] = reg_addf(l.reg, 1, "fan.%d", l.nfans)
+			l.fan_items[l.nfans] = u16(i)
+			l.nfans += 1
+		}
+	}
+	if l.batt_id == nil {
+		if _, ok := linux_battery(l.batt_buf[:]); ok do l.batt_id = reg_add(l.reg, "batt.w", 10)
+	}
+}
+
+// A sample value in real units, or nil.
+sval :: proc(reg: ^Registry, s: ^Sample, id: u32) -> Maybe(f64) {
+	if int(id) >= reg_count(reg) do return nil
+	v := sample_get(s, id)
+	if v == MISSING do return nil
+	return f64(v) / f64(reg_get(reg, id).scale)
+}
+
+// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`).
+collector_sensor_list :: proc(l: ^Collector, out: ^Buf, s: ^Sample) {
+	hwmon_refresh_all(&l.hw, mono_ns())
+	hwmon_write(&l.hw, out)
+	if l.rapl.mode != .none {
+		sensor_write_row(out, "cpu", "CPU package", "W", sval(l.reg, s, l.id.pkg), nil)
+		sensor_write_row(out, "cpu", "CPU cores", "W", sval(l.reg, s, l.id.core), nil)
+	}
+	if l.have_nv {
+		for i in 0 ..< l.nv.n {
+			ids := l.nv_ids[i]
+			name := l.nv.names[i]
+			sensor_write_row(out, "gpu", tprintf("%s temperature", name), "C", sval(l.reg, s, ids[6]), nil)
+			sensor_write_row(out, "gpu", tprintf("%s fan", name), "%", sval(l.reg, s, ids[10]), 100)
+			sensor_write_row(out, "gpu", tprintf("%s power", name), "W", sval(l.reg, s, ids[4]), sval(l.reg, s, ids[5]))
+		}
+	}
+	for a in l.amd {
+		if !a.apu do continue
+		sensor_write_row(out, "power", "APU package", "W", sval(l.reg, s, a.ids[5]), nil)
+		sensor_write_row(out, "power", "APU CPU", "W", sval(l.reg, s, a.ids[6]), nil)
+		sensor_write_row(out, "power", "APU SoC", "W", sval(l.reg, s, a.ids[7]), nil)
+		sensor_write_row(out, "power", "APU GFX", "W", sval(l.reg, s, a.ids[8]), nil)
+	}
+	if b, ok := linux_battery(l.batt_buf[:]); ok do battery_write(&b, out)
 }
 
 @(private = "file")
@@ -750,6 +816,19 @@ collector_sample :: proc(l: ^Collector, s: ^Sample) {
 	}
 	if v, ok := l.mhz_last.?; ok do sample_setf(s, id.mhz, 1, v)
 
+	if slow_tick do hwmon_refresh_stored(&l.hw)
+	if bid, ok := l.board_id.?; ok {
+		if v, okv := hwmon_board_max(&l.hw).?; okv do sample_set(s, bid, round_i64(v))
+	}
+	for k in 0 ..< l.nfans {
+		if v, okv := hwmon_value_at(&l.hw, int(l.fan_items[k])).?; okv do sample_set(s, l.fan_ids[k], round_i64(v))
+	}
+	if bid, ok := l.batt_id.?; ok {
+		if b, okb := linux_battery(l.batt_buf[:]); okb {
+			if w, okw := b.watts.?; okw do sample_setf(s, bid, 10, w)
+		}
+	}
+
 	// RAPL
 	if l.rapl.mode != .none {
 		w := rapl_watts(&l.rapl, now_ns)
@@ -864,5 +943,11 @@ collector_info :: proc(l: ^Collector, out: ^Buf) {
 	if len(l.rapl.problem) > 0 && l.rapl.mode == .none do buf_string(out, tprintf("note.rapl=%s\n", l.rapl.problem))
 	if l.rapl.mode == .helper do buf_string(out, l.rapl.legacy ? "rapl=helper-legacy\n" : "rapl=helper\n")
 	if l.rapl.mode == .direct do buf_string(out, "rapl=direct\n")
+	for k in 0 ..< l.nfans {
+		it := &l.hw.items[l.fan_items[k]]
+		buf_string(out, tprintf("fan.%d=%s\n", k, hw_item_label(it)))
+		if x, ok := it.max.?; ok do buf_string(out, tprintf("fan.%d.max=%s\n", k, fmt_float(x, 0)))
+	}
+	buf_string(out, "sensors=1\n")
 	if l.nv_paged > 0 do buf_string(out, tprintf("nvml_paged_kib=%d\n", l.nv_paged / 1024))
 }

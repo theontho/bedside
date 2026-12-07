@@ -43,6 +43,12 @@ Config :: struct {
 	mem_graphs:      string,
 	btop_theme:      string,
 	cache_ttl:       i64,
+	// TUI: mouse reporting (clicks, wheel, swipes). Off keeps the terminal's
+	// own text selection without holding Shift.
+	mouse:           bool,
+	// [api] proc_args: who gets process command lines: "local" (the Unix
+	// socket only; TCP clients get names), "all" or "none"
+	proc_args:       string,
 }
 
 config_defaults :: proc(cfg: ^Config) {
@@ -58,6 +64,8 @@ config_defaults :: proc(cfg: ^Config) {
 	cfg.style = "btop"
 	cfg.mem_graphs = "merged"
 	cfg.cache_ttl = 900
+	cfg.mouse = true
+	cfg.proc_args = "local"
 }
 
 home_path :: proc(rel: string, allocator := context.allocator) -> string {
@@ -263,6 +271,8 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 				cfg.jobs = val != "false"
 			case "style":
 				cfg.style = strings.clone(val, a)
+			case "mouse":
+				cfg.mouse = val != "false"
 			case "mem_graphs":
 				cfg.mem_graphs = strings.clone(val, a)
 			case "btop_theme":
@@ -285,6 +295,7 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 		} else if section == "api" {
 			if key == "socket" do cfg.socket = expand(val, a)
 			else if key == "listen" do cfg.listen = parse_array(val_raw, a)
+			else if key == "proc_args" do cfg.proc_args = strings.clone(val, a)
 		} else if section == "hosts" {
 			append(&hosts, Host{name = strings.clone(key, a), addr = strings.clone(val, a)})
 		} else if section == "plug" || section == "power.plug" {
