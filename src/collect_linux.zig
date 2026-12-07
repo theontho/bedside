@@ -307,6 +307,9 @@ pub const Linux = struct {
         mavail: u32,
         mused: u32,
         mcache: u32,
+        mfree: u32,
+        mwired: u32,
+        mapp: u32,
         swused: u32,
         swtotal: u32,
         swin: u32,
@@ -387,6 +390,9 @@ pub const Linux = struct {
         l.id.mavail = try r.add("mem.avail", 1);
         l.id.mused = try r.add("mem.used", 1);
         l.id.mcache = try r.add("mem.cache", 1);
+        l.id.mfree = try r.add("mem.free", 1);
+        l.id.mwired = try r.add("mem.wired", 1);
+        l.id.mapp = try r.add("mem.app", 1);
         l.id.swused = try r.add("swap.used", 1);
         l.id.swtotal = try r.add("swap.total", 1);
         l.id.swin = try r.add("swap.in", 1);
@@ -708,8 +714,10 @@ pub const Linux = struct {
 
         mark(6, &pt);
         // memory
+        var meminfo: ?parse.MemInfo = null;
         if (l.readFd(l.fd_mem)) |text| {
             const m = parse.parseMeminfo(text);
+            meminfo = m;
             const mib = struct {
                 fn f(kb: u64) i64 {
                     return @intCast((kb + 512) / 1024);
@@ -721,6 +729,8 @@ pub const Linux = struct {
             s.set(id.mcache, mib(m.buffers + m.cached + m.sreclaimable));
             s.set(id.swtotal, mib(m.swap_total));
             s.set(id.swused, mib(m.swap_total -| m.swap_free));
+            s.set(id.mfree, mib(m.free));
+            s.set(id.mwired, mib(m.wired()));
         }
         if (l.readFd(l.fd_vm)) |text| {
             const v = parse.parseVmstat(text);
@@ -731,6 +741,7 @@ pub const Linux = struct {
             };
             l.vm_prev = v;
         }
+        var zram_kb: u64 = 0;
         if (l.nzram > 0) {
             var orig: u64 = 0;
             var used: u64 = 0;
@@ -742,7 +753,10 @@ pub const Linux = struct {
             }
             s.set(id.zorig, @intCast(orig >> 20));
             s.set(id.zmem, @intCast(used >> 20));
+            zram_kb = used >> 10;
         }
+        // app = used - wired - compressed (zram), as macOS splits it
+        if (meminfo) |m| s.set(id.mapp, @intCast((m.total -| m.available -| m.wired() -| zram_kb + 512) / 1024));
         if (l.fd_arc >= 0) if (l.readFd(l.fd_arc)) |text| {
             const a = parse.parseArcstats(text);
             s.set(id.arc, @intCast(a.size >> 20));

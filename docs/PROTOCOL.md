@@ -110,6 +110,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
 | `mem.total`, `mem.avail`, `mem.used`, `mem.cache` | MiB | 1 | macOS `used` = app + wired + compressed |
+| `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | Linux: `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
+| `mem.comp` | MiB | 1 | macOS compressor; on Linux the compressed size is `zram.mem` |
 | `swap.total`, `swap.used` | MiB | 1 | |
 | `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins |
 | `zram.orig`, `zram.mem` | MiB | 1 | |

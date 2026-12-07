@@ -98,6 +98,15 @@ pub const MemInfo = struct {
     sreclaimable: u64 = 0,
     swap_total: u64 = 0,
     swap_free: u64 = 0,
+    sunreclaim: u64 = 0,
+    kernel_stack: u64 = 0,
+    page_tables: u64 = 0,
+    percpu: u64 = 0,
+
+    /// Kernel memory that cannot be reclaimed (kB): the Linux "wired".
+    pub fn wired(m: MemInfo) u64 {
+        return m.sunreclaim + m.kernel_stack + m.page_tables + m.percpu;
+    }
 };
 
 /// Values in kB.
@@ -110,7 +119,7 @@ pub fn parseMeminfo(text: []const u8) MemInfo {
         var f = fields(line[colon + 1 ..]);
         const v = parseU64(f.next() orelse continue) orelse continue;
         const eq = std.mem.eql;
-        if (eq(u8, key, "MemTotal")) m.total = v else if (eq(u8, key, "MemFree")) m.free = v else if (eq(u8, key, "MemAvailable")) m.available = v else if (eq(u8, key, "Buffers")) m.buffers = v else if (eq(u8, key, "Cached")) m.cached = v else if (eq(u8, key, "SReclaimable")) m.sreclaimable = v else if (eq(u8, key, "SwapTotal")) m.swap_total = v else if (eq(u8, key, "SwapFree")) m.swap_free = v;
+        if (eq(u8, key, "MemTotal")) m.total = v else if (eq(u8, key, "MemFree")) m.free = v else if (eq(u8, key, "MemAvailable")) m.available = v else if (eq(u8, key, "Buffers")) m.buffers = v else if (eq(u8, key, "Cached")) m.cached = v else if (eq(u8, key, "SReclaimable")) m.sreclaimable = v else if (eq(u8, key, "SwapTotal")) m.swap_total = v else if (eq(u8, key, "SwapFree")) m.swap_free = v else if (eq(u8, key, "SUnreclaim")) m.sunreclaim = v else if (eq(u8, key, "KernelStack")) m.kernel_stack = v else if (eq(u8, key, "PageTables")) m.page_tables = v else if (eq(u8, key, "Percpu")) m.percpu = v;
     }
     return m;
 }
@@ -345,8 +354,13 @@ test "parseMeminfo" {
         \\SReclaimable:     500000 kB
         \\SwapTotal:       8000000 kB
         \\SwapFree:        7000000 kB
+        \\SUnreclaim:       300000 kB
+        \\KernelStack:       20000 kB
+        \\PageTables:        60000 kB
+        \\Percpu:            10000 kB
         \\
     );
+    try testing.expectEqual(@as(u64, 390000), m.wired());
     try testing.expectEqual(@as(u64, 65000000), m.total);
     try testing.expectEqual(@as(u64, 30000000), m.available);
     try testing.expectEqual(@as(u64, 500000), m.sreclaimable);

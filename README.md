@@ -37,7 +37,9 @@ q quits · live · +/- zoom · ←→ scroll · j jobs · tab host · 1s
 every 30 s):
 - CPU: total, per core, and the user/system/iowait/nice split; load; PSI
   pressure.
-- Memory: memory, swap and zram; ZFS ARC.
+- Memory split like macOS: app, wired (unreclaimable kernel memory:
+  SUnreclaim, kernel stacks, page tables, per-CPU), compressed (zram), cache
+  and free; swap and zram; ZFS ARC.
 - Devices: disk I/O (read/write rate, busy %), space per filesystem
   (`fs.<label>.used/size`, one entry per device, ZFS pool or APFS container), and network. Tailscale is reported separately; virtual
   interfaces are skipped.

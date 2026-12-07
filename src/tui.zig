@@ -1080,21 +1080,33 @@ pub const App = struct {
         p.rep(col + n, 0x2591, bw - n, Style.dim_);
     }
 
-    /// macOS RAM as Activity Monitor splits it: app, wired, compressed,
-    /// cached files and free, as one stacked bar plus a legend line.
+    /// RAM split as Activity Monitor shows it: app, wired, compressed,
+    /// cached files and free, as one stacked bar plus a legend line. macOS
+    /// reports the split directly; on Linux wired is unreclaimable kernel
+    /// memory, compressed is zram and app the rest of used.
     fn ramStacked(p: *P, d: *const Dir, mt: f64, right: []const u8, rw: usize) void {
         const Seg = struct { name: []const u8, v: f64, st: Style };
         const app_ = d.get("mem.app") orelse 0;
         const wired = d.get("mem.wired") orelse 0;
-        const comp = d.get("mem.comp") orelse 0;
+        const comp_v = d.get("mem.comp") orelse d.get("zram.mem");
+        const comp = comp_v orelse 0;
         const free = d.get("mem.free") orelse 0;
-        const cache = @max(0, mt - app_ - wired - comp - free);
-        const segs = [_]Seg{
+        const rest = @max(0, mt - app_ - wired - comp - free);
+        const cache = @min(d.get("mem.cache") orelse rest, rest);
+        const all = [_]Seg{
             .{ .name = "app", .v = app_, .st = Style.fgc(.yellow) },
             .{ .name = "wired", .v = wired, .st = Style.fgc(.red) },
             .{ .name = "comp", .v = comp, .st = Style.fgc(.magenta) },
             .{ .name = "cache", .v = cache, .st = Style.fgc(.cyan) },
         };
+        var segs_b: [4]Seg = undefined;
+        var ns: usize = 0;
+        for (all, 0..) |sg, i| {
+            if (i == 2 and comp_v == null) continue;
+            segs_b[ns] = sg;
+            ns += 1;
+        }
+        const segs = segs_b[0..ns];
         const used = app_ + wired + comp;
         const pct = 100 * used / mt;
         var vb: [16]u8 = undefined;
@@ -1123,9 +1135,9 @@ pub const App = struct {
         if (rw > rl) x += rw - rl;
         _ = p.txt(x, right, Style.plain);
         p.nl();
-        // legend
+        // legend: ■app ■wired ■comp ■cache free (trailing items dropped when narrow)
         var lx: usize = 4;
-        for (segs ++ [_]Seg{.{ .name = "free", .v = free, .st = Style.dim_ }}) |sg| {
+        for (segs) |sg| {
             var hb: [16]u8 = undefined;
             var tb: [32]u8 = undefined;
             const t = std.fmt.bufPrint(&tb, "{s} {s}", .{ sg.name, human(&hb, sg.v * 1048576, "") }) catch continue;
@@ -1134,6 +1146,12 @@ pub const App = struct {
             lx += p.txt(lx, "■", sg.st);
             lx += p.txt(lx, t, Style.dim_);
             lx += 1;
+        } else {
+            var hb: [16]u8 = undefined;
+            var tb: [32]u8 = undefined;
+            const t = std.fmt.bufPrint(&tb, "free {s}", .{human(&hb, free * 1048576, "")}) catch "";
+            if (lx > 5) lx += 1;
+            if (lx + ulen(t) <= p.w) _ = p.txt(lx, t, Style.dim_);
         }
         p.nl();
     }
