@@ -180,8 +180,11 @@ comp/cache/free. The btop view has:
   temperature history, °C, W), per-core rows in columns with history and
   % (and temperature where the host reports it per core), load and GPU
   rows, E/P averages and the busiest core. The top border holds the host,
-  clock, total power, battery and `- 2000ms +` (the sample interval, or the
-  zoom window when zoomed).
+  clock, total power, battery and the sample interval (`2s`, or `zoom 1h`
+  when zoomed). Unlike btop, boxes carry no hotkey numbers and the interval
+  has no -/+ marks: here +/- zoom the history, and no key selects a box.
+  `s` in the net box's `sync` tag is a real key (one scale for both
+  directions).
 - **mem**: one stacked bar and one stacked braille graph of app, wired,
   compressed and cache (`mem_graphs = "split"` for a graph per kind).
 - **disks**: per filesystem the I/O rates and size, an `IO%` sparkline of

@@ -339,7 +339,7 @@ const Reg = struct {
 
 /// Box frame in `col` (rounded corners unless btop.conf says otherwise).
 /// Skinny terminals (under 40 columns): boxes keep only their top rule with
-/// its tags ("──┐¹cpu┌──── ↯15W ──"); no sides or bottom, so the content gets
+/// its tags ("──┐cpu┌──── ↯15W ──"); no sides or bottom, so the content gets
 /// the full width and one more row.
 var bare = false;
 pub const bare_below: usize = 40;
@@ -367,7 +367,7 @@ fn frame(s: *Screen, r: Rect, col: Ink) void {
     }
 }
 
-/// btop's box: frame plus "─┐¹cpu┌─" (index in hi_fg, title bold); returns
+/// btop's box: frame plus "─┐cpu┌─" (title bold; no btop-style hotkey number, as no key selects a box); returns
 /// the inner region.
 fn box(s: *Screen, r: Rect, col: Ink, num: []const u8, title: []const u8) Reg {
     const g = Reg{ .s = s, .r = r };
@@ -561,10 +561,10 @@ fn drawLoading(app: *App, msg: []const u8) void {
         return paintTheme(s);
     }
     const boxes = [_]struct { r: Rect, col: Ink, num: []const u8, t: []const u8 }{
-        .{ .r = p.cpu, .col = T().cpu_box, .num = "¹", .t = "cpu" },
-        .{ .r = p.mem, .col = T().mem_box, .num = "²", .t = "mem" },
+        .{ .r = p.cpu, .col = T().cpu_box, .num = "", .t = "cpu" },
+        .{ .r = p.mem, .col = T().mem_box, .num = "", .t = "mem" },
         .{ .r = p.disks, .col = T().mem_box, .num = "", .t = "disks" },
-        .{ .r = p.net, .col = T().net_box, .num = "³", .t = "net" },
+        .{ .r = p.net, .col = T().net_box, .num = "", .t = "net" },
     };
     for (boxes) |b| {
         if (b.r.h == 0) continue;
@@ -606,7 +606,7 @@ fn meterLine(g: Reg, label: []const u8, pct: ?f64, hist: Src, top: f64, right: [
 /// bars, the cost line (or the zoom window's kWh and cost) and any note.
 fn powerBox(app: *App, r: Rect, pw: *const tui.Power) void {
     const s = &app.scr;
-    const in = box(s, r, pwrBoxInk(), "⁵", "power");
+    const in = box(s, r, pwrBoxInk(), "", "power");
     if (in.r.w < 12 or in.r.h < 1) return;
     const d = &app.dir;
     var wb: [16]u8 = undefined;
@@ -782,7 +782,7 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
     const s = &app.scr;
     const d = &app.dir;
     const col = T().cpu_box;
-    const in = box(s, r, col, "¹", "cpu");
+    const in = box(s, r, col, "", "cpu");
     if (in.r.w == 0 or in.r.h == 0) return;
     // top border: host (and cache age), clock, then from the right the
     // interval/zoom control, battery and total power
@@ -798,11 +798,13 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
         const cw = ulen(clock) + 2;
         const cx = (r.w -| cw) / 2;
         if (cx > x + 1) _ = tag(s, r, cx, 0, col, &.{.{ .t = clock, .st = titleSt() }}, false);
-        // "- 2000ms +" live (the sample interval), "- 1h +" zoomed
+        // the sample interval live ("2s"), the zoom window when zoomed
+        // ("zoom 1h"); +/- zoom here, unlike btop where they set the
+        // interval, so no -/+ marks in the tag
         var zb: [24]u8 = undefined;
-        const zl = if (app.zoomed()) fmt(&zb, " {s} ", .{tui.mode_name[@intFromEnum(app.mode)]}) else fmt(&zb, " {d}ms ", .{app.interval_s * 1000});
+        const zl = if (app.zoomed()) fmt(&zb, "zoom {s}", .{tui.mode_name[@intFromEnum(app.mode)]}) else fmt(&zb, "{d}s", .{app.interval_s});
         var end = r.w - 1;
-        const zw = tagR(s, r, end, 0, col, &.{ .{ .t = "-", .st = hiSt() }, .{ .t = zl, .st = titleSt() }, .{ .t = "+", .st = hiSt() } }, false);
+        const zw = tagR(s, r, end, 0, col, &.{.{ .t = zl, .st = titleSt() }}, false);
         end -|= zw;
         if (btheme.opts.battery) if (d.get("batt")) |b| {
             var bb: [24]u8 = undefined;
@@ -1262,7 +1264,7 @@ fn memNames(app: *App) *const [4][]const u8 {
 fn memBox(app: *App, r: Rect) void {
     const s = &app.scr;
     const d = &app.dir;
-    const in = box(s, r, T().mem_box, "²", "mem");
+    const in = box(s, r, T().mem_box, "", "mem");
     if (in.r.w < 8 or in.r.h == 0) return;
     if (d.get("psi.mem")) |pm| if (pm >= 1) {
         var pb: [64]u8 = undefined;
@@ -1643,7 +1645,7 @@ fn netBox(app: *App, r: Rect) void {
     const s = &app.scr;
     const d = &app.dir;
     const col = T().net_box;
-    const in = box(s, r, col, "³", "net");
+    const in = box(s, r, col, "", "net");
     if (in.r.w < 10 or in.r.h < 2) return;
     // physical interfaces: the busiest names the box, totals are summed
     var best: []const u8 = "";
@@ -1678,13 +1680,12 @@ fn netBox(app: *App, r: Rect) void {
     }
     // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐auto┌┐en0┌"
     {
-        var x: usize = 2 + tagWidth(&.{ .{ .t = "³", .st = plain }, .{ .t = "net", .st = plain } });
+        var x: usize = 2 + tagWidth(&.{.{ .t = "net", .st = plain }});
         var kb: [64]u8 = undefined;
         const ip = if (best.len > 0) app.info.get(fmt(&kb, "addr.{s}", .{best})) orelse "" else "";
         x += tag(s, r, x, 0, col, &.{.{ .t = ip, .st = titleSt() }}, false);
         var end = r.w - 1;
         end -|= tagR(s, r, end, 0, col, &.{.{ .t = best, .st = titleSt() }}, false);
-        end -|= tagR(s, r, end, 0, col, &.{.{ .t = "auto", .st = titleSt() }}, false);
         const sync_st: Style = if (app.net_sync) titleSt() else inactive();
         if (end > x + 8) _ = tagR(s, r, end, 0, col, &.{ .{ .t = "s", .st = hiSt() }, .{ .t = "ync", .st = sync_st } }, false);
     }
