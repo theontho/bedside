@@ -291,8 +291,9 @@ boxes and `o` swaps processes into the net area and sensors into the disks
 area; narrow stacks and strips add them after the other boxes when there is
 room. `o` turns them off where they are on by default. They appear only for
 daemons that offer them (older daemons are never asked), and are requested
-only while on screen: processes every sample interval (at least 2 s),
-sensors every 5 s.
+only while on screen: processes every sample interval (at least 2 s; 4 s
+on hosts with more than about 1,000 processes, where a scan costs twice as
+much), sensors every 5 s.
 
 The layout adapts (CPU across the top, then memory/disks/network, then
 GPU/power; or everything stacked when narrow) and depends only on the
