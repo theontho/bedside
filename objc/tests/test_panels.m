@@ -90,7 +90,7 @@ TEST(procs_top_n_each_key_unknown_last) {
 
 TEST(procs_payload_round_trip) {
     buf_t b = {0};
-    buf_cstr(&b, "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\nfuture=ignored\n\n");
+    buf_cstr(&b, "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n");
     proc_t p;
     memset(&p, 0, sizeof p);
     p.pid = 77;
@@ -116,6 +116,7 @@ TEST(procs_payload_round_trip) {
     CHECK(h.energy_est);
     CHECK_EQ(h.procs, 412);
     CHECK_EQ(h.unreadable, 3);
+    CHECK(h.interval == 4);
     CHECK_EQ(rows[0].pid, 77);
     CHECK(str_is(rows[0].user, "alice"));
     CHECK(fabs(rows[0].cpu - 12.3) < 0.001);

@@ -1677,6 +1677,50 @@ decodes the original text, Python rejects it, xzText returns ReadFailed;
 all 440 single-bit flips of the chunk data are rejected, as by Python (std
 accepted 20 of them with the right text).
 
+## Objective-C copies zig-fixes3 (branch objc-fixes3, 7 December 2026, Objective-C only)
+
+Both rules of "Fixes on branch zig-fixes3", in vitals-objc:
+
+- Scan period: `procs_next_period` (2 s / 4 s, above 1,100 / below 900 from
+  the last scan's listed + unreadable count) and `power_mean_t`
+  (VTProcs.h/.m); the scanner's period survives `pscanner_reset` (which now
+  also clears the window), `pscanner_period_now` (2 s after a scan without
+  rates), `pscanner_due(now, slack)`. The daemon tick scans when `due(now,
+  100 ms)` with the mean package power of the ticks since the last scan; a
+  request scans when `due(now, 0)`. The P header has `interval=` (parsed
+  into `phdr_t.interval`); the TUI asks every `max(sample interval, 2,
+  interval)` s (1 s while `window=0`); the standalone TUI keeps a
+  `power_mean_t` in `VTLocalSource`, scans at the period above the threshold
+  and re-sorts the last scan when the key or scroll changes.
+  `pscanner_new_at(root)` takes a proc root (tests).
+- LZMA: VTXz.m rejects an LZMA chunk whose range coder does not end at
+  `code == 0`, after the packed-size check (`ReadFailed`).
+
+Tests: tests/test_fixes3.m (nextPeriod and power mean, `interval=` parsed
+and 0 when absent, the LZMA fixture with byte 84 and all 440 bit flips
+rejected, and on Linux the 1,150-process fake /proc: switching, hysteresis,
+50% / 2048 B/s / 6 W over 4 s, reset); `interval=4` in the P round trip.
+`make test` (ASan + UBSan): 120 tests on mac, 129 on lin-big-omarchy, no
+failed checks.
+
+Verification (release builds; Linux built with the user-level GNUstep on
+lin-big-omarchy, the binary copied to lin-omarchy; against the installed
+vitals-zig c08c61d):
+
+- P answers on lin-big-omarchy with 1,600 idle children (about 3,800
+  processes, other jobs running): new objc daemon and vitals-zig both
+  `interval=4`, 11 columns.
+- import: fixture + 440 bit flips identical to vitals-zig (440 `ReadFailed`)
+  on mac and lin-big-omarchy; `compare-import.py` 120 corpora on each: all
+  identical.
+- `parity/run.sh --quick vitals-zig vitals-objc`: every row identical/ok on
+  mac and lin-big-omarchy.
+- Daemon CPU on lin-big-omarchy, old (installed) and new side by side, own
+  btop TUIs in 200x60 tmux panes, 1,650 idle children, 120 s: 2,264-2,265
+  processes, old 1.225%, new 0.775% of a core (37% lower).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

@@ -82,12 +82,17 @@ bool pv_has_key(const VTInfo *info, int k) {
 }
 
 // Ask the daemon for what the visible boxes show: processes every sampling
-// interval (at least 2 s), sensors every 5 s.
+// interval, at least 2 s and at least the daemon's scan interval (interval=
+// in the P header: 4 s on hosts with many processes), sensors every 5 s.
 void pv_maybe_request(pview_t *p, VTConnection *cn, const VTInfo *info, uint32_t interval_s) {
     uint64_t now = mono_ns();
     // the first answer after a pause has no rates (window=0): ask again in 1 s
-    uint64_t every = p->have_procs && p->hdr.window == 0 ? 1000000000ULL
-                                                         : (uint64_t)(interval_s > 2 ? interval_s : 2) * 1000000000ULL;
+    // (the daemon rescans at most every `interval` s, so asking faster gains
+    // nothing)
+    uint64_t scan_s = p->hdr.interval >= 1 && p->hdr.interval <= 60 ? (uint64_t)p->hdr.interval : 0;
+    uint64_t every_s = interval_s > 2 ? interval_s : 2;
+    if (scan_s > every_s) every_s = scan_s;
+    uint64_t every = p->have_procs && p->hdr.window == 0 ? 1000000000ULL : every_s * 1000000000ULL;
     if (p->want_procs && pv_supports_procs(info) && (p->p_req_ns == 0 || (now > p->p_req_ns && now - p->p_req_ns >= every))) {
         p->p_req_ns = now;
         uint8_t b[8] = {4, 0, 0, 0, 'p', (uint8_t)p->key, 0, 0};
