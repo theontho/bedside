@@ -233,10 +233,11 @@ int dev_fuzz_chunks(const char *from, const char *out, uint64_t iters, uint64_t 
         if (ok) decoded++;
         else rejected++;
         if (out) {
-            /* a unique start per file: the file name, not the header, picks it */
+            /* unique names near the seed data's time, so range queries that
+             * filter by file name still reach the (header-timed) slots */
             char *dir = tier_dir(out, sd->tier);
             char name[64];
-            snprintf(name, sizeof name, "%llu.vch", (unsigned long long)(1700000000ULL + it * 3600ULL));
+            snprintf(name, sizeof name, "%llu.vch", (unsigned long long)(1796000000ULL + it * 60ULL));
             write_atomic(dir, name, b.p, b.len);
             free(dir);
         }
@@ -251,7 +252,7 @@ int dev_fuzz_chunks(const char *from, const char *out, uint64_t iters, uint64_t 
         str_t names[3] = {str_c("cpu"), str_c("mem.used"), str_c("load1")};
         for (int t = 0; t < 3; t++) {
             result_t res;
-            result_init(&res, names, 3, 1700000000, 1700000000 + (int64_t)iters * 3600, 3600, all[t]->name);
+            result_init(&res, names, 3, 1796000000, 1796000000 + (int64_t)iters * 60 + 30 * 86400, 600, all[t]->name);
             query_files(out, all[t], &res);
             result_free(&res);
         }
