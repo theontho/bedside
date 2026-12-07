@@ -56,7 +56,7 @@ void config_free(config_t *c) {
 
 char *default_socket(const char *data_dir) {
     const char *x = getenv("XDG_RUNTIME_DIR");
-    if (x) return xasprintf("%s/vitals.sock", x);
+    if (x) return xasprintf("%s/vitals-c.sock", x);
     return xasprintf("%s/sock", data_dir);
 }
 
@@ -100,10 +100,12 @@ static bool num(const char *v, double *out) {
     return true;
 }
 
-static uint32_t to_u32(double d) {
-    if (!(d >= 0)) return 0;
-    if (d >= 4294967295.0) return UINT32_MAX;
-    return (uint32_t)d; /* Zig @intFromFloat truncates (and panics out of range) */
+/* config.toU32: a config number as u32 in [lo, hi]; NaN is lo, and huge
+ * values saturate */
+static uint32_t to_u32(double d, uint32_t lo, uint32_t hi) {
+    if (!(d >= (double)lo)) return lo;
+    if (d >= (double)hi) return hi;
+    return (uint32_t)d;
 }
 
 static void parse_array(strv_t *out, char *v) {
@@ -116,16 +118,40 @@ static void parse_array(strv_t *out, char *v) {
     }
 }
 
-static int duration(const char *v, int64_t *out) {
-    char *end;
-    long long n = strtoll(v, &end, 10);
-    if (end != v && !*end) {
-        *out = n * 86400;
-        return 0;
+/* std.fmt.parseInt(i64, v, 10): an optional sign, decimal digits with
+ * single underscores between them; false when malformed or out of range. */
+static bool parse_i64(const char *v, int64_t *out) {
+    bool neg = *v == '-';
+    if (*v == '-' || *v == '+') v++;
+    if (!*v || *v == '_') return false;
+    uint64_t lim = neg ? (uint64_t)INT64_MAX + 1 : (uint64_t)INT64_MAX, n = 0;
+    for (; *v; v++) {
+        if (*v == '_') {
+            if (!v[1] || v[1] == '_') return false;
+            continue;
+        }
+        if (*v < '0' || *v > '9') return false;
+        unsigned dgt = (unsigned)(*v - '0');
+        if (n > (lim - dgt) / 10) return false;
+        n = n * 10 + dgt;
     }
-    int64_t d = parse_duration(v);
-    if (d < 0) return -1;
-    *out = d;
+    *out = neg ? (int64_t)(0 - n) : (int64_t)n;
+    return true;
+}
+
+static int duration(const char *v, int64_t *out) {
+    /* a bare number in the retention section means days */
+    int64_t d, n;
+    if (parse_i64(v, &n)) {
+        if (n > INT64_MAX / 86400 || n < INT64_MIN / 86400) return -1;
+        d = n * 86400;
+    } else {
+        d = parse_duration(v);
+        if (d < 0) return -1;
+    }
+    /* `now - retention` must not overflow */
+    const int64_t sane = INT64_C(1) << 62;
+    *out = d < 0 ? 0 : d > sane ? sane : d;
     return 0;
 }
 
@@ -176,10 +202,10 @@ int config_apply(config_t *c, const char *text) {
                 c->data_dir = expand(val);
             } else if (K("interval")) {
                 NUM();
-                c->interval = to_u32(d < 1 ? 1 : d);
+                c->interval = to_u32(d, 1, 3600);
             } else if (K("fsync_seconds")) {
                 NUM();
-                c->fsync_seconds = to_u32(d < 1 ? 1 : d);
+                c->fsync_seconds = to_u32(d, 1, UINT32_MAX);
             } else if (K("price_per_kwh")) {
                 NUM();
                 c->has_price = true;
@@ -238,10 +264,10 @@ int config_apply(config_t *c, const char *text) {
             else if (K("url")) set(&c->plug.url, val);
             else if (K("channel")) {
                 NUM();
-                c->plug.channel = to_u32(d);
+                c->plug.channel = to_u32(d, 0, UINT32_MAX);
             } else if (K("interval")) {
                 NUM();
-                c->plug.interval = to_u32(d < 1 ? 1 : d);
+                c->plug.interval = to_u32(d, 1, UINT32_MAX);
             }
         }
 #undef K
@@ -271,7 +297,7 @@ void config_finish(config_t *c) {
     if (!c->data_dir || !*c->data_dir) {
         free(c->data_dir);
         const char *x = getenv("XDG_STATE_HOME");
-        c->data_dir = x ? xasprintf("%s/vitals", x) : home_path(".local/state/vitals");
+        c->data_dir = x ? xasprintf("%s/vitals-c", x) : home_path(".local/state/vitals-c");
     }
     if (!c->socket || !*c->socket) {
         free(c->socket);
@@ -294,7 +320,7 @@ int config_load(config_t *c, const char *path) {
     char *p = path ? xstrdup(path) : NULL;
     if (!p) {
         const char *x = getenv("XDG_CONFIG_HOME");
-        p = x ? xasprintf("%s/vitals/config.toml", x) : home_path(".config/vitals/config.toml");
+        p = x ? xasprintf("%s/vitals-c/config.toml", x) : home_path(".config/vitals-c/config.toml");
     }
     buf_t text = {0};
     int rc = read_file(p, 1 << 20, &text);

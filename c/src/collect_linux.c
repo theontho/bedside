@@ -89,7 +89,7 @@ struct collector {
     rapl_t rapl;
     uint64_t last_scan, last_slow;
     fs_t *fs;
-    char cpu_name[48];
+    char cpu_name[49]; /* cleanCpuName into 48 bytes */
     bool has_boot;
     int64_t boot_time;
     /* CPU frequency: scaling_cur_freq per CPU (kHz), else /proc/cpuinfo */

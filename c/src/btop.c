@@ -797,27 +797,26 @@ static void cpu_box(app_t *app, rect_t r, bool narrow) {
     ink_t col = T->cpu_box;
     reg_t in = box(s, r, col, "", "cpu");
     if (in.r.w == 0 || in.r.h == 0) return;
-    size_t cx, cw;
     {
-        size_t x = 9;
+        /* host (and cache age), clock, then from the right the interval/zoom
+         * control, battery and total power */
+        const size_t hx = 9;
         char cb[48];
         const char *cl = app_cached_label(app, cb, sizeof cb);
         const char *host = app_host_name(app);
         seg_t hs[2] = {SEG(host, title_st()), SEG(cl, gtext())};
-        x += tag(s, r, x, 0, col, hs, 2, false);
-        char clock[16];
-        local_hms(app->last_t > 0 ? app->last_t : now_s(), clock, sizeof clock);
-        cw = ulen(clock) + 2;
-        cx = subz(r.w, cw) / 2;
-        seg_t cs = SEG(clock, title_st());
-        if (cx > x + 1) tag(s, r, cx, 0, col, &cs, 1, false);
+        size_t host_w = tag_width(hs, 2);
+        /* the right-hand tags may squeeze the host name down to 6 columns */
+        size_t x = hx + minz(host_w, 6);
+        /* right to left by priority: interval, battery (its meter goes first
+         * when short of room), power; the centred clock only takes what is
+         * left, so narrow windows keep the battery */
         char zb[24];
         const char *zl = app_zoomed(app) ? fmtb(zb, sizeof zb, "zoom %s", mode_name[app->mode])
                                          : fmtb(zb, sizeof zb, "%us", app->interval_s);
         size_t end = r.w - 1;
         seg_t zs = SEG(zl, title_st());
-        size_t zw = tag_r(s, r, end, 0, col, &zs, 1, false);
-        end = subz(end, zw);
+        end = subz(end, tag_r(s, r, end, 0, col, &zs, 1, false));
         double b = dir_get(d, "batt");
         if (btheme_opts.battery && has(b)) {
             char bb[32];
@@ -826,9 +825,11 @@ static void cpu_box(app_t *app, rect_t r, bool narrow) {
             const char *bt = fmtb(bb, sizeof bb, "BAT%s %s%% ", sym, zd(b, 0));
             size_t mw = 10;
             seg_t bs = SEG(bt, title_st());
-            size_t w = tag_width(&bs, 1) + mw;
-            if (end > cx + cw + w + 2) {
-                size_t bx = end - w;
+            seg_t bshort = {bt, strlen(bt) ? strlen(bt) - 1 : 0, title_st()};
+            size_t full = tag_width(&bs, 1) + mw;
+            size_t shortw = tag_width(&bshort, 1);
+            if (end > x + full + 1) {
+                size_t bx = end - full;
                 tag(s, r, bx, 0, col, &bs, 1, false);
                 reg_t g = {s, r};
                 size_t mx = bx + 1 + ulen(bt);
@@ -836,6 +837,14 @@ static void cpu_box(app_t *app, rect_t r, bool narrow) {
                 mopts_t mo = {T->cpu, T->meter_bg, true};
                 graph_meter(s, r.x + mx, r.y, mw, b, &mo);
                 end = bx;
+            } else if (end > x + shortw + 1) {
+                end = subz(end, tag_r(s, r, end, 0, col, &bshort, 1, false));
+            } else {
+                /* skinny: "■100%" */
+                char tb2[16];
+                const char *tiny = fmtb(tb2, sizeof tb2, "%s%s%%", sym, zd(b, 0));
+                seg_t ts = SEG(tiny, title_st());
+                if (end > x + ulen(tiny) + 3) end = subz(end, tag_r(s, r, end, 0, col, &ts, 1, false));
             }
         }
         look_t l = look_dir(&app->dir);
@@ -844,8 +853,26 @@ static void cpu_box(app_t *app, rect_t r, bool narrow) {
             char pb[24], wb[16];
             const char *t = fmtb(pb, sizeof pb, "↯%s", watts_str(wb, sizeof wb, tw));
             seg_t ps = SEG(t, warn_st());
-            if (end > cx + cw + ulen(t) + 4) tag_r(s, r, end, 0, col, &ps, 1, false);
+            /* power does not squeeze the host name (only the battery may) */
+            if (end > hx + host_w + ulen(t) + 3) end = subz(end, tag_r(s, r, end, 0, col, &ps, 1, false));
         }
+        /* host, truncated to the room the right-hand tags left */
+        {
+            size_t room = subz(end, hx + 1);
+            x = hx;
+            if (host_w <= room) {
+                x += tag(s, r, hx, 0, col, hs, 2, false);
+            } else if (room >= 5) {
+                seg_t cut = {host, ucut(host, strlen(host), room - 2), title_st()};
+                x += tag(s, r, hx, 0, col, &cut, 1, false);
+            }
+        }
+        char clock[16];
+        local_hms(app->last_t > 0 ? app->last_t : now_s(), clock, sizeof clock);
+        size_t cw = ulen(clock) + 2;
+        size_t cx = subz(r.w, cw) / 2;
+        seg_t cs = SEG(clock, title_st());
+        if (cx > x + 1 && cx + cw + 1 < end) tag(s, r, cx, 0, col, &cs, 1, false);
     }
     if (app_zoomed(app)) {
         char tb1[32], tb2[32], zb[80], tier[9];
@@ -929,8 +956,7 @@ static void cpu_box(app_t *app, rect_t r, bool narrow) {
     frame(s, pr, T->div_line);
     reg_t pin = g_sub((reg_t){s, pr}, 1, 1, subz(pr.w, 2), subz(pr.h, 2));
     {
-        const char *model = info_get(&app->info, "cpu");
-        if (!model) model = "CPU";
+        const char *model = app_cpu_model(app);
         char fb[24] = "";
         double m = dir_get(d, "cpu.mhz");
         if (btheme_opts.cpu_freq && has(m)) {
@@ -938,7 +964,7 @@ static void cpu_box(app_t *app, rect_t r, bool narrow) {
             else fmtb(fb, sizeof fb, "%s MHz", zd(m, 0));
         }
         size_t fw = fb[0] ? ulen(fb) + 3 : 0;
-        size_t mlen = minz(strlen(model), subz(pr.w, fw + 6));
+        size_t mlen = ucut(model, strlen(model), subz(pr.w, fw + 6));
         seg_t ms = {model, mlen, title_st()};
         tag(s, pr, 2, 0, T->div_line, &ms, 1, false);
         seg_t fs = SEG(fb, title_st());
@@ -1163,7 +1189,7 @@ static void mem_split(app_t *app, reg_t in, double total) {
             if (y >= in.r.h) break;
             size_t lw = in.r.w >= 30 ? 12 : 6;
             char lb[16];
-            fmtb(lb, sizeof lb, "%.*s:", (int)minz(strlen(label), lw - 1), label);
+            fmtb(lb, sizeof lb, "%.*s:", (int)ucut(label, strlen(label), lw - 1), label);
             g_text(in, 0, y, lb, plain);
             g_text_r(in, lw + 4, y, ptxt, pct_style(pct));
             size_t vw = ulen(val), gx = lw + 5;
@@ -1310,8 +1336,9 @@ static void disk_entry(reg_t g, const dent_t *e, size_t mode) {
     double pct = e->size > 0 ? 100 * e->used / e->size : nil();
     char sb[16], ub[16], pb[16];
     size_t ln = minz(e->label_n, lw);
+    size_t cut = ucut(e->label, e->label_n, lw);
     if (mode == 1) {
-        g_textn(g, 0, 0, e->label, ln, title_st());
+        g_textn(g, 0, 0, e->label, cut, title_st());
         if (e->kind == DE_BARE) {
             io_line(g, lw + 1, e, true);
             return;
@@ -1325,7 +1352,7 @@ static void disk_entry(reg_t g, const dent_t *e, size_t mode) {
         g_text_r(g, w, 0, tail, plain);
         return;
     }
-    g_textn(g, 0, 0, e->label, ln, title_st());
+    g_textn(g, 0, 0, e->label, cut, title_st());
     const char *size_s = e->kind == DE_BARE ? "" : mib(sb, sizeof sb, e->size);
     size_t x = ln;
     size_t end = subz(w, ulen(size_s) + 1);
@@ -1489,7 +1516,13 @@ static void disk_box(app_t *app, rect_t r) {
         if (y >= in.r.h) break;
         reg_t g = g_sub(in, 0, y, in.r.w, dent_rows(&ents[i], mode));
         y += dent_rows(&ents[i], mode);
-        disk_entry(g, &ents[i], mode);
+        dent_t ec = ents[i];
+        char mb[16];
+        if (ec.kind != DE_SWAP) {
+            ec.label = masked(mb, sizeof mb, 2, "disk", i + 1, ec.label);
+            if (ec.label == mb) ec.label_n = strlen(mb);
+        }
+        disk_entry(g, &ec, mode);
     }
 }
 
@@ -1561,7 +1594,7 @@ static void net_box(app_t *app, rect_t r) {
         size_t x = 2 + tag_width(&ns, 1);
         char kb[64];
         const char *ip = "";
-        if (best[0]) {
+        if (best[0] && g_privacy == 0) {
             const char *a = info_get(&app->info, fmtb(kb, sizeof kb, "addr.%s", best));
             if (a) ip = a;
         }
@@ -1569,7 +1602,7 @@ static void net_box(app_t *app, rect_t r) {
         x += tag(s, r, x, 0, col, &is, 1, false);
         size_t end = r.w - 1;
         seg_t bs = SEG(best, title_st());
-        end = subz(end, tag_r(s, r, end, 0, col, &bs, 1, false));
+        if (g_privacy < 2) end = subz(end, tag_r(s, r, end, 0, col, &bs, 1, false));
         style_t sync_st = app->net_sync ? title_st() : inactive();
         seg_t ss[2] = {SEG("s", hi_st()), SEG("ync", sync_st)};
         if (end > x + 8) tag_r(s, r, end, 0, col, ss, 2, false);
@@ -1716,7 +1749,7 @@ static void draw_loading(app_t *app, const char *msg) {
         if (boxes[i].r.h == 0) continue;
         reg_t in = box(s, boxes[i].r, boxes[i].col, "", boxes[i].t);
         if (in.r.w == 0 || in.r.h == 0) continue;
-        size_t mn = minz(strlen(msg), in.r.w);
+        size_t mn = ucut(msg, strlen(msg), in.r.w);
         g_textn(in, subz(in.r.w, ulenn(msg, mn)) / 2, in.r.h / 2, msg, mn, plain);
     }
     seg_t hs = SEG(app_host_name(app), title_st());

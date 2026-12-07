@@ -195,12 +195,21 @@ typedef struct app {
     buf_t pend_live;
     struct fleet *fleet;
     bool show_fleet;
+    char priv_host[24];
 } app_t;
 
 derived_t app_derive(app_t *app, const look_t *l);
 size_t app_gpus(app_t *app, gpudesc_t *out);
 const char *app_iface_kind(app_t *app, const char *name);
+/* host name, "host N" (tab order) at privacy 1 and above */
 const char *app_host_name(app_t *app);
+/* CPU model, "CPU" at privacy 2 */
+const char *app_cpu_model(app_t *app);
+/* Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names and
+ * IP addresses; 2 also CPU/GPU models, interface, disk and volume names. */
+extern uint8_t g_privacy;
+/* real, or "prefix N" when the privacy level is at least `level` */
+const char *masked(char *buf, size_t cap, uint8_t level, const char *prefix, size_t n, const char *real);
 const char *app_cached_label(app_t *app, char *buf, size_t cap);
 const char *app_loading_msg(app_t *app, char *buf, size_t cap);
 bool app_zoomed(const app_t *app);

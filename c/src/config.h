@@ -1,4 +1,4 @@
-/* ~/.config/vitals/config.toml: the same small TOML subset as vitals (Zig). */
+/* ~/.config/vitals-c/config.toml: the same small TOML subset as vitals (Zig). */
 #ifndef VITALS_CONFIG_H
 #define VITALS_CONFIG_H
 

@@ -21,6 +21,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_CLIENTS: usize = 64;
 const MAX_OUT: usize = 8 << 20;
 const LISTEN_RETRY_NS: u64 = 30_000_000_000;
+/// Pending-connection queue of each listener, as in the Zig daemon. std
+/// listens with 128; a short queue matters when the daemon stalls (a
+/// SIGSTOP, a starved process): once it is full, connects are refused at
+/// once, so a TUI falls back to sampling locally instead of waiting on a
+/// connection the daemon will not answer, and few dead connections pile
+/// up for the daemon to wade through when it resumes.
+const LISTEN_BACKLOG: libc::c_int = 16;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -120,6 +127,7 @@ fn listen_unix(path: &str) -> io::Result<UnixListener> {
     }
     let l = UnixListener::bind(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    set_backlog(l.as_raw_fd())?;
     l.set_nonblocking(true)?;
     Ok(l)
 }
@@ -130,8 +138,19 @@ fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
     let ip: std::net::IpAddr = host.parse().map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Resolve"))?;
     // std sets SO_REUSEADDR on Unix
     let l = TcpListener::bind(SocketAddr::new(ip, port))?;
+    set_backlog(l.as_raw_fd())?;
     l.set_nonblocking(true)?;
     Ok(l)
+}
+
+/// listen(2) again on a listening socket: Linux and macOS take the new
+/// queue length.
+fn set_backlog(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fd is a valid listening socket owned by the caller.
+    if unsafe { libc::listen(fd, LISTEN_BACKLOG) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub struct Daemon<'a> {
@@ -537,4 +556,46 @@ pub fn main(cfg: &Config) -> io::Result<()> {
         d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+
+    /// A stalled daemon (nobody accepting) must refuse new connections
+    /// after a short queue, as the Zig daemon does, so a TUI's connect fails
+    /// and it samples locally instead of waiting on a dead connection.
+    #[test]
+    fn stalled_listener_refuses_after_a_short_queue() {
+        let dir = std::env::temp_dir().join(format!("vitals-rs-backlog-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sock");
+        let path = path.to_str().unwrap();
+        let l = listen_unix(path).unwrap();
+        let mut held = Vec::new();
+        let mut refused = false;
+        for _ in 0..64 {
+            // non-blocking connect: Linux would block on a full queue
+            let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            assert!(fd >= 0);
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
+            let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (d, s) in sa.sun_path.iter_mut().zip(path.bytes()) {
+                *d = s as libc::c_char;
+            }
+            let r = unsafe { libc::connect(fd, (&sa as *const libc::sockaddr_un).cast(), std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t) };
+            // SAFETY: fd is ours; UnixStream closes it on drop
+            held.push(unsafe { <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+            if r != 0 {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "64 connects queued on a listener nobody accepts");
+        assert!(held.len() <= LISTEN_BACKLOG as usize + 2, "{} connects queued", held.len());
+        drop(l);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

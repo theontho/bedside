@@ -180,7 +180,7 @@ static replay_t replay(db_t *db, const uint8_t *data, size_t len) {
                 free(prev);
                 return (replay_t){false, true, 0};
             }
-            /* hardening: Zig accepts any start; an absurd one overflows later */
+            /* an absurd start would overflow slot times (as Zig since 77bf9e6) */
             if (iv != db->interval || !SANE_TIME(start)) {
                 free(map);
                 free(prev);
@@ -198,7 +198,8 @@ static replay_t replay(db_t *db, const uint8_t *data, size_t len) {
                 map = xrealloc(map, cap * sizeof *map);
                 prev = xrealloc(prev, cap * sizeof *prev);
             }
-            map[nmap] = reg_addn(db->reg, name.p, name.n, (uint32_t)(scale < (1u << 30) ? scale : (1u << 30)));
+            /* scale 1..2^30 (0 is invalid too) */
+            map[nmap] = reg_addn(db->reg, name.p, name.n, (uint32_t)(scale < 1 ? 1 : scale < (1u << 30) ? scale : (1u << 30)));
             prev[nmap++] = 0;
         } else if (ty == 'S') {
             uint64_t slot, n;

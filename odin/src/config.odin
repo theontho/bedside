@@ -1,4 +1,4 @@
-// ~/.config/vitals/config.toml: a small TOML subset. Supports [section],
+// ~/.config/vitals-odin/config.toml: a small TOML subset. Supports [section],
 // key = value with numbers, "strings", true/false and ["string", ...] arrays,
 // and # comments.
 package vitals
@@ -87,9 +87,9 @@ config_load :: proc(cfg: ^Config, path: Maybe(string)) -> Config_Error {
 	if pp, ok := path.?; ok {
 		p = strings.clone(pp, a)
 	} else if x, ok2 := getenv("XDG_CONFIG_HOME"); ok2 {
-		p = fmt.aprintf("%s/vitals/config.toml", x, allocator = a)
+		p = fmt.aprintf("%s/vitals-odin/config.toml", x, allocator = a)
 	} else {
-		p = home_path(".config/vitals/config.toml", a)
+		p = home_path(".config/vitals-odin/config.toml", a)
 	}
 	text: string
 	data, err := read_file(p, 1 << 20, a)
@@ -103,9 +103,9 @@ config_load :: proc(cfg: ^Config, path: Maybe(string)) -> Config_Error {
 	if !config_apply(cfg, text) do return .Bad_Config
 	if len(cfg.data_dir) == 0 {
 		if x, ok := getenv("XDG_STATE_HOME"); ok {
-			cfg.data_dir = fmt.aprintf("%s/vitals", x, allocator = a)
+			cfg.data_dir = fmt.aprintf("%s/vitals-odin", x, allocator = a)
 		} else {
-			cfg.data_dir = home_path(".local/state/vitals", a)
+			cfg.data_dir = home_path(".local/state/vitals-odin", a)
 		}
 	}
 	if len(cfg.socket) == 0 do cfg.socket = default_socket(cfg.data_dir, a)
@@ -127,7 +127,7 @@ config_destroy :: proc(cfg: ^Config) {
 }
 
 default_socket :: proc(data_dir: string, a: mem.Allocator) -> string {
-	if x, ok := getenv("XDG_RUNTIME_DIR"); ok do return fmt.aprintf("%s/vitals.sock", x, allocator = a)
+	if x, ok := getenv("XDG_RUNTIME_DIR"); ok do return fmt.aprintf("%s/vitals-odin.sock", x, allocator = a)
 	return fmt.aprintf("%s/sock", data_dir, allocator = a)
 }
 

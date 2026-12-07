@@ -2,10 +2,19 @@
 
 vitals-odin is a port of the Zig program to Odin. It reads and writes the
 same chunks (FORMAT.md), speaks the same protocol (PROTOCOL.md) and takes the
-same CLI and `~/.config/vitals/config.toml`. Zig, Rust and Odin daemons and
+same CLI and config keys. Zig, Rust and Odin daemons and
 clients can be mixed freely. The port was written by Claude from the Zig
 source, with the Rust port's notes (vitals-rs `docs/COMPARISON.md`) as a list
 of Zig bugs not to copy. Treat the effort figures as indicative only.
+
+By default `vitals-odin` reads `~/.config/vitals-odin/config.toml` (or
+`$XDG_CONFIG_HOME/vitals-odin/config.toml`), keeps its data in
+`~/.local/state/vitals-odin` and uses the socket `$XDG_RUNTIME_DIR/vitals-odin.sock`
+(`sock` in the data directory when `XDG_RUNTIME_DIR` is unset), so its TUI
+and CLI talk to the vitals-odin daemon rather than the Zig one. That config takes
+the same keys as vitals; point `[api] listen` and every `[hosts]` entry at
+port 7780 so the fleet view also reads vitals-odin daemons. `--config`,
+`--socket` or `--host` reach another implementation.
 
 - Zig: theontho/vitals at 4b59f09 for the storage and protocol work. The TUI
   follows f6546f1 (privacy levels). Dumps were compared against a build of
@@ -199,8 +208,6 @@ than the original.
 
 ## Feature gap
 
-- The TUI has no local-sampling fallback when no daemon is running. It shows
-  "no daemon on ...; retrying" instead. Zig samples locally.
 - Not exercised: per-job GPU memory and SM use (no GPU job ran during the
   test), restoring job totals from `live.state` after a restart, and Tasmota
   and Shelly Gen1 plugs. The code paths are ported.

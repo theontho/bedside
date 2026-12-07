@@ -1,0 +1,287 @@
+# vitals-objc compared with vitals (Zig), vitals-rs, vitals-odin and vitals-c
+
+vitals-objc ports vitals (Zig, main 783f5bc) to Objective-C with ARC and
+Foundation. It follows vitals-c's structure, which already fixed the Zig
+safety bugs listed in `c/docs/COMPARISON.md`.
+
+- The object graph is made of ARC classes: the registry, the database, the
+  daemon and its clients, results, collectors, the job tracker and TUI views.
+- Byte-level hot paths are plain C inside the `.m` files: the `VTCursor`
+  reader, Simple-8b, the column codec and the TUI cell grid.
+
+macOS uses the system runtime and Foundation. Linux uses GNUstep Base on
+libobjc2, both built from source in the user's home directory (see below).
+
+## Compatibility checks
+
+| check | result |
+|---|---|
+| `recode` of every Zig chunk on the Mac (7 raw, 2 1m, 1 15m) | byte-identical |
+| `rebuild-rollups` from Zig raw chunks, compared with Zig's own 1m/15m files | byte-identical |
+| `c/tests/compare-cli.sh`: 14 commands (fsck, status, export, summary, jobs) on a copy of Zig data | identical; `summary --json` differs only in `start`/`end`, because the two runs were 1 s apart |
+| fsck and 4 exports of a 3000-file corrupted corpus (`fuzz-chunks`) | identical output, same exit code |
+| WAL handoff (`c/tests/handoff.sh`, 15 s per turn): objc→Zig→objc→Zig and Zig→objc→Zig→objc | no lost samples, identical exports |
+| Zig `status`, `summary`, `jobs`, `export` and TUI `--dump` against the objc daemons (socket, and TCP :7785 on all three hosts) | work |
+| objc `export`, `jobs` and `jobs --json` against the Zig daemons on all three hosts | byte-identical to Zig's own output |
+| Linux series lists, scales, order and `info` lines (gpu-box: 92 series; nas: 86 series with APU and ZFS) | identical to Zig |
+| an agent-coord job's `.jsonl` summary line (gpu-box) | byte-identical to the one vitals-zig recorded |
+| TUI `--dump WxH`, compared with vitals-zig | see "TUI" below |
+
+`summary` cannot be compared against a live remote daemon. In both
+implementations it ignores `--until`, so two runs a second apart see
+different windows.
+
+### Parity harness (`parity/` on the parity-audit branch), Mac, `--quick`
+
+| check | vitals-zig | vitals-objc |
+|---|---|---|
+| cli, flags (29 cases), flags-notty, `daemon --interval 0` | reference | identical (once the fixes below were in) |
+| dump-fake btop, classic, jobs, fleet | reference | identical |
+| daemon start, info keys, series, live stream | ok | identical |
+| dumps against the real Zig and objc daemons | reference | identical |
+| hostile-daemon (85 runs) | crashes 2 (SIGPIPE, Z1) | ok |
+| hostile-client (41 probes) | 100 idle connections lock everyone out (Z2); one crash | the same idle lockout, no crash |
+| stall 20 s then recover, sampling with no daemon | ok | ok |
+| keys F1/F2/shift-arrow | fail | fail (the same behaviour, kept on purpose) |
+
+The harness found four objc differences, now fixed:
+
+- the usage text had an extra `--listen` line and lacked the
+  `import-host-telemetry` line;
+- `--dump` parse errors used one generic message instead of Zig's error
+  names;
+- a missing `--config` file printed strerror instead of `NotFound`;
+- a query for 65,535 names (11 MB answer) was dropped.
+
+The last one is worth a note. Zig and objc both cap a client's pending
+output at 8 MiB. Zig serves the 11 MB answer only by accident: its flush
+loop moves the whole remaining buffer after every partial write, which
+gives the reader time to drain the socket before the cap is checked. objc
+now allows one full 16 MiB frame on top of the 8 MiB backlog.
+
+## Linux: GNUstep built in the user's home directory (option a)
+
+Neither libobjc2 nor GNUstep is packaged on the hosts, and nothing may be
+installed system-wide. Option (a) worked: I built libobjc2 2.2.1, gnustep-make
+2.9.2 and gnustep-base 1.31.1 with clang 23 into `~/.local/opt/gnustep` on
+gpu-box. It took four build attempts, well inside the 45-minute timebox,
+and the last, clean run took about 5 minutes of machine time
+(`nice -n 10`, 2 jobs). The obstacles were:
+
+1. `GNUstep.sh` fails under `set -u` (it reads `$ZSH_VERSION`).
+2. clang 23 makes `-Wincompatible-pointer-types` and `-Wint-conversion`
+   errors by default. That breaks gnustep-base's configure test for
+   `-fconstant-string-class`, and then parts of the build. Passing
+   `-Wno-error=…` in CFLAGS/OBJCFLAGS fixes both.
+3. `NSBackgroundActivityScheduler.h` declares a `__block` instance variable,
+   which current clang rejects. Deleting the qualifier with a one-line `sed`
+   fixes it.
+4. For a small daemon, the build was configured without TLS, libxml2, ICU,
+   libdispatch and zeroconf. As a result there is no GCD on Linux, so the
+   daemon uses a `poll(2)` loop on both platforms (one `@autoreleasepool` per
+   iteration) rather than `NSRunLoop` and dispatch sources.
+
+The binary's rpath is `$ORIGIN/../lib/vitals-objc`. On nas, which has no
+GNUstep, deployment was two stripped files in `~/.local/lib/vitals-objc/`:
+`libgnustep-base.so.1.31.1` (5.3 MB) and `libobjc.so.4.6` (0.2 MB). Their
+remaining dependencies (libffi, gmp, curl, zlib, libstdc++) were already on
+both Arch hosts. The build tree takes 131 MB, the install 19 MB and cmake
+174 MB, all under `~/.local`.
+
+Options (b), libobjc2 alone with our own root classes, and (c), macOS only,
+were not needed.
+
+## Safety
+
+The C port's fixes carry over:
+
+- queries answer `E BadRange` and `E TooLarge`;
+- remote `interval` values are clamped to 1..86400;
+- chunk starts outside ±2^62 are skipped;
+- WAL deltas wrap;
+- every float-to-int conversion goes through a saturating `vt_f2i`;
+- every decoder reads through one bounds-checked `VTCursor`;
+- the macOS IOReport, HID and CF objects are released (0 leaks over 120
+  samples);
+- the Linux fixes listed in the C document, with no fixed-size buffers and
+  full-length name comparisons.
+
+A raw-socket probe of the objc daemon sent `q` with `start = INT64_MIN,
+end = INT64_MAX`, `q` with a 1-second step over 31 years, a truncated `k`, an
+unknown request and a zero-length frame. The daemon answered `E BadRange`,
+`E BadRange`, `E Corrupt` and `E UnknownRequest`, then closed the connection
+on the bad frame. It kept running.
+
+Sanitizer and fuzz results, all under ASan and UBSan with
+`-fno-sanitize-recover`:
+
+- `make test` passes on macOS and on gpu-box. It covers the codec, chunks,
+  rollups, the WAL, frames, config and JSON, plus the Linux parsers fuzzed
+  with 20,000 inputs and the hostile `state.json`/`live.state` tests.
+- `fuzz-chunks -n 3000` (ASan) and `-n 100000` (release): 0 crashes.
+- `fuzz-wal -n 3000`, which replays mutated WALs with valid CRCs: 0 crashes,
+  all recovered.
+- A daemon run under ASan, then probed and stopped with SIGTERM: clean.
+
+### Zig bugs not in the earlier lists
+
+- **Filesystem labels.** With three filesystems mounted at the same path, the
+  third gets the label `data-2-3` instead of `data-3`. The labels are still
+  unique, so the objc port keeps this to preserve series names.
+- **NVML paging.** When it pages out NVML's init memory, Zig reads only the
+  first 64 KiB of `/proc/self/maps` and takes the path as the sixth
+  space-separated field, so paths containing spaces are cut. The impact is
+  low.
+- The daemon's `avg us/sample` figure is about 8 ms on a loaded gpu-box for
+  both Zig and objc, while `bench-sample` measures 0.8 ms. The difference is
+  time spent waiting on a machine at load 20–80, not a defect in either
+  implementation.
+
+## What Objective-C made easier and harder
+
+**Easier**
+- **IOKit and CoreFoundation on macOS.** These are the native language.
+  `CFBridgingRelease` and `__bridge` hand CF objects to ARC, so the IOReport
+  and HID objects that Zig leaks are released automatically.
+- **Plumbing.** `NSJSONSerialization` (agent-coord `state.json`, the smart
+  plug), `NSDictionary` indexes for series names and `NSMutableData` buffers
+  replace hand-written C helpers. `NSJSONSerialization` also turns hostile
+  JSON into an error rather than a crash.
+- **Ownership.** ARC removes nearly every `free` in vitals-c. Ownership bugs of
+  the kind the C port documents (decoder strings pointing into frame buffers)
+  are impossible when names are `NSData` copies.
+
+**Harder**
+- **Strings are not bytes.**
+  - `NSString` cannot hold invalid UTF-8, but series names, mount points and
+    job keys are arbitrary bytes on disk and on the wire. They are kept as
+    `NSData`. Anything shown falls back to Latin-1, which changes the bytes
+    if they are turned back into a path.
+  - `stringWithFormat:@"%s"` decodes with the system C-string encoding, not
+    UTF-8, and `%-20@` does not pad. All column-aligned output therefore goes
+    through C `snprintf` into a stack buffer.
+- **Zig formatting.** Zig's `{d}` float formatting has no Foundation
+  equivalent (`NSNumberFormatter` rounds differently), so the C port's
+  `zfmt` came over unchanged.
+- **Integers.** Overflow is as silent as in C. `NSUInteger` and `NSInteger`
+  mix badly with `int64_t` and `size_t`. UBSan catches what review misses.
+- **Message-send cost.** In the codec and the TUI cell grid each element
+  would cost a dynamic dispatch, so those stay plain C arrays. The Linux
+  collector uses `@public` instance variables on small internal classes to
+  avoid property sends in the 1 Hz loop.
+- **Autorelease pools.** A long-lived `poll` loop without an
+  `@autoreleasepool` per iteration grows without bound. Under ARC the leak is
+  silent until RSS is checked.
+- **One global class namespace.** Two files that both define `VTJobRow`
+  compile, and fail only at link time on Linux. Internal classes need
+  prefixes.
+- **Macros.** The comma in `[obj msg:a, b]` splits C macro arguments, so test
+  macros need extra parentheses.
+- **Warnings.**
+  - Apple SDK headers under `-Wall -Wextra -Werror` need
+    `-Wno-nullability-completeness` and its two siblings.
+  - GNUstep headers trip `-Wstrict-prototypes` and need `-isystem`.
+- **GNUstep and Apple Foundation differ.** For example,
+  `NSJSONReadingFragmentsAllowed` is Apple-only, while
+  `NSJSONReadingAllowFragments` exists on both. There is no `NSRunLoop`
+  integration with dispatch on Linux. A class must not use the `+load`
+  selector for an ordinary factory method, because the runtime calls `+load`
+  at startup.
+
+## Tool support
+
+clang has first-class support on both platforms. The same compiler flags,
+ASan, UBSan and `-Werror` work on macOS and Linux. `leaks --atExit` covers ARC
+and CF objects on the Mac. On Linux, GNUstep ships no debugger integration
+and no `leaks`, but ASan works with libobjc2 (the tests ran with
+`detect_leaks=0`, because the runtime keeps class tables live until exit).
+
+## Size and cost
+
+| | Zig | C | Objective-C |
+|---|---|---|---|
+| source lines (cloc, code only) | 15,638 incl. inline tests (main) | 17,656 + 2,003 tests | 15,449 src + 1,982 tests |
+| stripped binary, macOS arm64 | 1.1 MB | 330 KB | 450 KB |
+| stripped binary, Linux x86_64 | 1.3 MB | 393 KB | 772 KB + 5.5 MB GNUstep libs |
+
+On the Mac (M1 Pro) the build is `make -j10`, measured while six other port
+agents kept the load average at 50–75:
+
+| build | Objective-C |
+|---|---|
+| clean release (`-O2`) | 3.8 s |
+| clean debug (`-O0 -g`) | 2.0 s |
+| one-line edit in a `.m`, release | 0.7 s |
+| one-line edit in a `.m`, debug | 0.3 s |
+| edit in `VTCommon.h`, which every file includes, release | 4.7 s |
+| `build/` after release and debug builds | 3.9 MB |
+
+The Linux release build on gpu-box takes 7 s with `nice -n 10 make -j2`.
+
+Daemon cost over the same 60 s on each host, objc vs Zig:
+
+| host | CPU (objc / Zig) | RSS (objc / Zig) |
+|---|---|---|
+| Mac, M1 Pro (both scratch daemons, no clients) | 0.12% / 0.12% | 10.9 MB / 12.8 MB |
+| Mac, M1 Pro (installed daemons; Zig also serves clients) | 0.27% / 0.22% | 11.8 MB / 27.6 MB |
+| gpu-box, NVIDIA (installed daemons) | 0.15% / 0.15% | 25.6 MB / 22.5 MB |
+| gpu-box, again after the main merge | 0.20% / 0.30% | 27.9 MB / 21.5 MB |
+| nas, AMD APU + ZFS (installed daemons; Zig also serves TUI clients) | 0.08% / 0.45% | 41.7 MB / 33.2 MB |
+
+On Linux, RSS is a few MB higher than Zig's, because the 5 MB gnustep-base
+library and its class tables are mapped.
+
+## TUI
+
+`--dump WxH` was compared with vitals-zig (main) using fake daemons that
+replay frames recorded from all three hosts. The comparison covered
+10 sizes from 20x5 to 300x80 and 18 modes:
+
+- live, zoom 1 to 4, and the jobs view;
+- classic style, also at zoom 1 and 3, and at 80 columns;
+- privacy 1 and 2, including classic at privacy 2;
+- ANSI output, split view, and a btop theme file;
+- fleet, also at privacy 1.
+
+| run | result |
+|---|---|
+| Mac, all three recorded hosts, 540 dumps | 540 byte-identical |
+| nas (Linux, GNUstep build), the same 540 dumps | 540 byte-identical |
+| gpu-box | not repeated: its agent-coord queue was full (training jobs); the same binary as nas |
+| `--dump` against the live objc daemons on gpu-box and nas, 120x40 | identical to vitals-zig |
+
+Bad arguments behave like Zig main:
+
+- `--zoom` above 4 prints "vitals: --zoom takes 0 to 4" and exits 2.
+- A `--dump` size above 900x1000, or one that does not parse, prints
+  `error: BadSize` and exits 1.
+
+The hostile-daemon runs under ASan were clean: 350 dumps against fake
+daemons serving truncated, oversized and NaN-laden frames.
+
+TUI cost at 120x40 over 60 s on the Mac: objc 32 ms CPU and 8.2 MiB RSS,
+Zig 25 ms and 7.9 MiB. The two wrote identical bytes to the terminal.
+
+## Effort
+
+A coordinator and three parallel agents did the port in one session:
+
+- the coordinator: storage, protocol, daemon and CLI;
+- the macOS collector;
+- the Linux collectors with filesystems and job tracking;
+- the TUI.
+
+Because the C port exists, the storage work was largely transliteration.
+Most of the coordinator's time went to the GNUstep build, matching Zig's
+output byte for byte, and integration. The agents' time went to matching
+Zig's TUI layout rules and comparing collector output on real hosts.
+
+Tool calls: about 300 by the coordinator after the session was compacted,
+58 for the macOS collector, 153 for the Linux collectors and 199 for the TUI.
+Wall time was about two hours of active work, not counting a pause ordered by
+the supervisor to free RAM. The GNUstep build took four attempts. The last,
+successful run took about 5 minutes of machine time on gpu-box.
+
+ARC versus manual retain/release was not measured. It would need a second,
+non-ARC build of every class, which is not cheap. The daemon's hot paths are
+plain C, so ARC traffic happens only on the per-tick object graph.

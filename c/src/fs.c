@@ -5,7 +5,10 @@
  * Only local, persistent filesystems of at least 1 GiB are listed, and each
  * device (Linux), ZFS pool or APFS container (macOS) appears once, under its
  * shortest mount point. Labels: "/" -> "root", otherwise the last path
- * component (sanitised); a ZFS pool is labelled with the pool name. The mount
+ * component (sanitised); a ZFS pool is labelled with the pool name. When two
+ * filesystems would share a label (/mnt/a/data and /mnt/b/data), both take
+ * more of their path ("a-data", "b-data"); a label, once given to a
+ * filesystem, is kept while the daemon runs. The mount
  * table and statfs are refreshed every 30 s; cached values are written every
  * sample in between. */
 #include "fs.h"
@@ -23,7 +26,11 @@
 #include <sys/param.h>
 #endif
 
-#define MAX_FS 16
+#define MAX_FS 32
+#define MAX_MOUNTS 512
+#define PATH_MAX_ 1024 /* longest mount path kept (PATH_MAX on macOS) */
+#define LABEL_MAX 80
+#define LABEL_CAP (LABEL_MAX + 1)
 #define REFRESH_NS (30ULL * 1000000000ULL)
 #define MIN_SIZE ((uint64_t)1 << 30)
 
@@ -96,7 +103,7 @@ static void list_os(mnts_t *out) {
     lines_t it = lines_init((const char *)text.p, text.len);
     str_t line;
     while (lines_next(&it, &line)) {
-        if (out->n >= 64) break;
+        if (out->n >= MAX_MOUNTS) break;
         fields_t f = fields_init(line.p, line.n);
         str_t dev, mnt_esc, ty;
         /* /proc/self/mounts separates fields with single spaces */
@@ -108,7 +115,7 @@ static void list_os(mnts_t *out) {
         for (size_t i = 0; i < ARRAY_LEN(linux_types); i++)
             if (str_eqc(ty, linux_types[i])) ok = true;
         if (!ok) continue;
-        char mnt[4096];
+        char mnt[PATH_MAX_ + 1];
         unescape_mount(mnt_esc.p, mnt_esc.n, mnt, sizeof mnt);
         struct statfs st;
         if (statfs(mnt, &st) != 0) continue;
@@ -224,10 +231,10 @@ static char *linux_devs(const char *key, bool is_zfs) {
 static void list_os(mnts_t *out) {
     int cnt = getfsstat(NULL, 0, MNT_NOWAIT);
     if (cnt <= 0) return;
-    int cap = cnt + 8;
+    int cap = cnt + 16;
     struct statfs *buf = xcalloc((size_t)cap, sizeof *buf);
     cnt = getfsstat(buf, (int)((size_t)cap * sizeof *buf), MNT_NOWAIT);
-    for (int i = 0; i < cnt && out->n < 64; i++) {
+    for (int i = 0; i < cnt && out->n < MAX_MOUNTS; i++) {
         struct statfs *st = &buf[i];
         if (!(st->f_flags & MNT_LOCAL)) continue;
         const char *mnt = st->f_mntonname, *from = st->f_mntfromname, *ty = st->f_fstypename;
@@ -280,16 +287,51 @@ static entry_t_ *find(fs_t *f, const char *key) {
     return NULL;
 }
 
-static void refresh(fs_t *f, registry_t *reg) {
-    for (size_t i = 0; i < f->n; i++) f->e[i].seen = false;
-    mnts_t m = {0};
-    list_os(&m);
-    /* group by key; ZFS datasets of one pool share the pool's space */
-    for (size_t i = 0; i < m.n; i++) {
-        const mnt_t *x = &m.v[i];
+/* One filesystem this refresh lists (one per key): its size, its shortest
+ * mount and a label unique among the picks. */
+typedef struct {
+    const char *key, *mount;
+    bool zfs;
+    uint64_t size, avail;
+    char label[LABEL_CAP];
+} pick_t;
+
+/* Picks sharing a label take one more path component each round ("data" ->
+ * "a-data"), up to 16; any left equal get "-2", "-3"... (fs.uniqueLabels) */
+static void unique_labels(pick_t *ps, size_t n) {
+    for (size_t depth = 2; depth <= 16; depth++) {
+        bool hit[MAX_FS] = {0}, clash = false;
+        for (size_t i = 0; i < n; i++)
+            for (size_t j = 0; j < n; j++)
+                if (i != j && !strcmp(ps[i].label, ps[j].label)) {
+                    hit[i] = !ps[i].zfs;
+                    clash = clash || hit[i];
+                }
+        if (!clash) return;
+        for (size_t i = 0; i < n; i++)
+            if (hit[i]) fs_label_for(ps[i].mount, depth, ps[i].label, sizeof ps[i].label);
+    }
+    for (size_t i = 0; i < n; i++) {
+        size_t k = 2;
+        for (size_t j = 0; j < i; j++)
+            if (!strcmp(ps[i].label, ps[j].label)) {
+                char lb[96];
+                int w = snprintf(lb, sizeof lb, "%s-%zu", ps[i].label, k);
+                if (w > 0 && w <= LABEL_MAX) memcpy(ps[i].label, lb, (size_t)w + 1);
+                k++;
+            }
+    }
+}
+
+/* fs.pickAll: group by key (ZFS datasets of one pool share the pool's
+ * space), skip small ones, label them uniquely. */
+static size_t pick_all(const mnts_t *m, pick_t *out) {
+    size_t n = 0;
+    for (size_t i = 0; i < m->n; i++) {
+        const mnt_t *x = &m->v[i];
         bool done = false;
         for (size_t k = 0; k < i; k++)
-            if (!strcmp(m.v[k].key, x->key)) done = true;
+            if (!strcmp(m->v[k].key, x->key)) done = true;
         if (done) continue;
         uint64_t size = x->size, avail = x->avail;
         const char *mount = x->mount;
@@ -297,8 +339,8 @@ static void refresh(fs_t *f, registry_t *reg) {
             /* pool: size = avail + sum of used over its mounted datasets */
             uint64_t used = 0;
             avail = UINT64_MAX;
-            for (size_t k = i; k < m.n; k++) {
-                const mnt_t *o = &m.v[k];
+            for (size_t k = i; k < m->n; k++) {
+                const mnt_t *o = &m->v[k];
                 if (strcmp(o->key, x->key) != 0) continue;
                 used = used + o->used < used ? UINT64_MAX : used + o->used;
                 if (o->avail < avail) avail = o->avail;
@@ -306,31 +348,64 @@ static void refresh(fs_t *f, registry_t *reg) {
             }
             size = used + avail < used ? UINT64_MAX : used + avail;
         } else {
-            for (size_t k = i; k < m.n; k++)
-                if (!strcmp(m.v[k].key, x->key) && strlen(m.v[k].mount) < strlen(mount)) mount = m.v[k].mount;
+            for (size_t k = i; k < m->n; k++)
+                if (!strcmp(m->v[k].key, x->key) && strlen(m->v[k].mount) < strlen(mount)) mount = m->v[k].mount;
         }
-        if (size < MIN_SIZE) continue;
-        char label[65];
-        if (x->zfs) fs_sanitize(x->key, label, sizeof label);
-        else fs_label_for(mount, label, sizeof label);
-        entry_t_ *e = find(f, x->key);
+        if (size < MIN_SIZE || n == MAX_FS) continue;
+        pick_t *pk = &out[n++];
+        pk->key = x->key;
+        pk->mount = mount;
+        pk->zfs = x->zfs;
+        pk->size = size;
+        pk->avail = avail;
+        if (x->zfs) fs_sanitize(x->key, pk->label, sizeof pk->label);
+        else fs_label_for(mount, 1, pk->label, sizeof pk->label);
+    }
+    unique_labels(out, n);
+    return n;
+}
+
+static bool label_used(const fs_t *f, const char *label) {
+    for (size_t i = 0; i < f->n; i++)
+        if (!strcmp(f->e[i].label, label)) return true;
+    return false;
+}
+
+static void refresh(fs_t *f, registry_t *reg) {
+    for (size_t i = 0; i < f->n; i++) f->e[i].seen = false;
+    mnts_t m = {0};
+    list_os(&m);
+    pick_t picks[MAX_FS];
+    size_t np = pick_all(&m, picks);
+    for (size_t pi = 0; pi < np; pi++) {
+        const pick_t *pk = &picks[pi];
+        entry_t_ *e = find(f, pk->key);
         if (!e) {
             if (f->n == MAX_FS) continue;
+            /* a label taken by an earlier filesystem (one that went away or
+             * was relabelled) gets a numeric suffix */
+            char label[LABEL_CAP], lb2[96];
+            snprintf(label, sizeof label, "%s", pk->label);
+            for (size_t k = 2; label_used(f, label); k++) {
+                int w = snprintf(lb2, sizeof lb2, "%s-%zu", pk->label, k);
+                if (w <= 0 || w > LABEL_MAX) break;
+                memcpy(label, lb2, (size_t)w + 1);
+            }
             e = &f->e[f->n];
             memset(e, 0, sizeof *e);
-            e->key = xstrdup(x->key);
+            e->key = xstrdup(pk->key);
             e->label = xstrdup(label);
             e->used_id = reg_addf(reg, 1, "fs.%s.used", label);
             e->size_id = reg_addf(reg, 1, "fs.%s.size", label);
-            e->devs = linux_devs(x->key, x->zfs);
+            e->devs = linux_devs(pk->key, pk->zfs);
             f->n++;
         }
         free(e->mount);
-        e->mount = xstrdup(mount);
+        e->mount = xstrdup(pk->mount);
         e->seen = true;
         e->has = true;
-        e->size_mib = (int64_t)(size >> 20);
-        e->used_mib = (int64_t)((size > avail ? size - avail : 0) >> 20);
+        e->size_mib = (int64_t)(pk->size >> 20);
+        e->used_mib = (int64_t)((pk->size > pk->avail ? pk->size - pk->avail : 0) >> 20);
     }
     mnts_free(&m);
 }
@@ -355,4 +430,17 @@ void fs_info(fs_t *f, buf_t *out) {
         buf_printf(out, "fs.%s=%s\n", e->label, e->mount);
         if (e->devs && e->devs[0]) buf_printf(out, "fs.%s.dev=%s\n", e->label, e->devs);
     }
+}
+
+void fs_pick_labels(const char *const *mounts, size_t n, char (*out)[81]) {
+    mnts_t m = {0};
+    for (size_t i = 0; i < n; i++) {
+        char key[32];
+        snprintf(key, sizeof key, "/dev/t%zu", i);
+        mnt_push(&m, key, mounts[i], false, MIN_SIZE * 2, MIN_SIZE, MIN_SIZE);
+    }
+    pick_t picks[MAX_FS];
+    size_t np = pick_all(&m, picks);
+    for (size_t i = 0; i < np; i++) snprintf(out[i], 81, "%s", picks[i].label);
+    mnts_free(&m);
 }

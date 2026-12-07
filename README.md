@@ -304,6 +304,11 @@ Measured on the machines it was developed on (details in DEV-NOTES):
 One repo holds every version while they are compared; one language will
 be kept. They share the on-disk format and wire protocol (docs/), so any
 TUI reads any daemon and the daemons can take over each other's data.
+Each port defaults to its own config (`~/.config/vitals-<impl>/config.toml`),
+data (`~/.local/state/vitals-<impl>`) and socket
+(`$XDG_RUNTIME_DIR/vitals-<impl>.sock`, else `sock` in the data dir), so its
+TUI and CLI exercise its own daemon; the Zig binary keeps `~/.config/vitals`
+and `~/.local/state/vitals`.
 
 | dir | language | binary | build |
 |---|---|---|---|
@@ -311,6 +316,10 @@ TUI reads any daemon and the daemons can take over each other's data.
 | `rust/` | Rust | `vitals-rs` | `cd rust && cargo build --release` |
 | `odin/` | Odin | `vitals-odin` | `cd odin && ./build.sh` |
 | `c/` | C | `vitals-c` | `cd c && make` |
+| `cpp/` | C++ | `vitals-cpp` | `cd cpp && make -j4` |
+| `nim/` | Nim | `vitals-nim` | `cd nim && ./build.sh` |
+| `objc/` | Objective-C | `vitals-objc` | see objc/README.md (GNUstep on Linux) |
+| `swift/` | Swift | `vitals-swift` | `cd swift && swift build -c release` |
 | `python/` | Python (the original, no daemon) | `vitals` | none |
 
 Each port's README and docs/COMPARISON.md describe its build, install and

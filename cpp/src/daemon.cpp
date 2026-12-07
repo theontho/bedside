@@ -1,0 +1,464 @@
+// vitals daemon: sample every interval, append to the store, serve the
+// read-only API (docs/PROTOCOL.md) on a Unix socket and optional TCP
+// listeners. Port of daemon.zig.
+#include "daemon.hpp"
+
+#include <csignal>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "collect.hpp"
+#include "db.hpp"
+#include "jobs.hpp"
+#include "plug.hpp"
+#include "proto.hpp"
+
+namespace vitals {
+
+// Every field comes from the socket or a TCP port: extreme times must not
+// overflow, and the answer must fit in one frame rather than allocate
+// without bound.
+const char* check_query(int64_t start, int64_t stop, uint32_t step, std::span<const std::string_view> names) {
+    if (!sane_time(start) || !sane_time(stop) || stop <= start) return "BadRange";
+    const auto span = static_cast<uint64_t>(stop - start);
+    const uint64_t st = std::max<uint32_t>(step, 1);
+    if (span / st > 200000) return "BadRange";
+    const uint64_t nb = span / st + (span % st != 0);
+    // 'R' payload: type, start, step, nb, tier, count, then per series its
+    // name, scale and 16 bytes per bucket
+    uint64_t size = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for (auto nm : names) size += 2 + nm.size() + 4 + nb * 16;
+    if (size > kMaxFrame) return "TooLarge";
+    return nullptr;
+}
+
+namespace {
+
+constexpr size_t kMaxClients = 64;
+constexpr size_t kMaxIn = size_t{1} << 20;
+// Zig drops a client with more than 8 MiB unsent; one legitimate response
+// frame may be up to 16 MiB, so allow that much on top.
+constexpr size_t kMaxOut = (size_t{8} << 20) + kMaxFrame;
+
+volatile std::sig_atomic_t g_stop = 0;
+
+void on_signal(int) { g_stop = 1; }
+
+void set_nonblock(int fd) { ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK); }
+
+struct Client {
+    Fd fd;
+    std::string in, out;
+    bool subscribed = false, tcp = false, dead = false;
+    uint32_t dir_gen = UINT32_MAX;
+
+    void flush() {
+        size_t off = 0;
+        while (off < out.size()) {
+            const ssize_t n = ::write(fd.get(), out.data() + off, out.size() - off);
+            if (n < 0) {
+                if (errno == EAGAIN || errno == EINTR) break;
+                dead = true;
+                return;
+            }
+            off += static_cast<size_t>(n);
+        }
+        out.erase(0, off);
+        if (out.size() > kMaxOut) dead = true;
+    }
+};
+
+struct Listener {
+    Fd fd;
+    bool tcp = false;
+};
+
+class Server {
+public:
+    Server() = default;
+    Server(const Server&) = delete;
+    Server& operator=(const Server&) = delete;
+    ~Server() {
+        if (!socket_path_.empty()) ::unlink(socket_path_.c_str());
+    }
+
+    // Error "AlreadyRunning" when another daemon answers there.
+    Result<> listen_unix(const std::string& path) {
+        if (proto_connect(path)) return fail("AlreadyRunning");
+        ::unlink(path.c_str());
+        if (auto slash = path.rfind('/'); slash != std::string::npos && slash > 0) (void)mkdirp(path.substr(0, slash));
+        sockaddr_un sa{};
+        sa.sun_family = AF_UNIX;
+        if (path.size() >= sizeof sa.sun_path) return fail("NameTooLong");
+        std::ranges::copy(path, sa.sun_path);
+        Fd fd(::socket(AF_UNIX, SOCK_STREAM, 0));
+        if (!fd) return fail_errno("socket");
+        if (::bind(fd.get(), reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0) return fail_errno("bind");
+        ::chmod(path.c_str(), 0600);
+        if (::listen(fd.get(), 16) != 0) return fail_errno("listen");
+        add(std::move(fd), false);
+        socket_path_ = path;
+        return {};
+    }
+
+    Result<> listen_tcp(std::string_view addr) {
+        std::string_view host = addr, port = "7777";
+        if (auto colon = addr.rfind(':'); colon != std::string_view::npos) {
+            host = addr.substr(0, colon);
+            port = addr.substr(colon + 1);
+        }
+        host = trim(host, "[]");
+        addrinfo hints{};
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_flags = AI_PASSIVE | AI_NUMERICHOST;
+        addrinfo* res = nullptr;
+        const std::string h(host), p(port);
+        if (::getaddrinfo(h.c_str(), p.c_str(), &hints, &res) != 0 || !res) return fail("Resolve");
+        ScopeExit free_res([&] { ::freeaddrinfo(res); });
+        Fd fd(::socket(res->ai_family, SOCK_STREAM, 0));
+        if (!fd) return fail_errno("socket");
+        int one = 1;
+        ::setsockopt(fd.get(), SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        if (::bind(fd.get(), res->ai_addr, res->ai_addrlen) != 0) return fail_errno("bind");
+        if (::listen(fd.get(), 16) != 0) return fail_errno("listen");
+        add(std::move(fd), true);
+        return {};
+    }
+
+    void accept(size_t li) {
+        for (;;) {
+            Fd fd(::accept(listeners[li].fd.get(), nullptr, nullptr));
+            if (!fd) return;
+            if (clients.size() >= kMaxClients) continue;  // closed by Fd
+            ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
+            set_nonblock(fd.get());
+            auto c = std::make_unique<Client>();
+            c->fd = std::move(fd);
+            c->tcp = listeners[li].tcp;
+            clients.push_back(std::move(c));
+        }
+    }
+
+    void reap() { std::erase_if(clients, [](const auto& c) { return c->dead; }); }
+
+    std::vector<Listener> listeners;
+    std::vector<std::unique_ptr<Client>> clients;
+
+private:
+    void add(Fd fd, bool tcp) {
+        ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
+        set_nonblock(fd.get());
+        listeners.push_back({std::move(fd), tcp});
+    }
+    std::string socket_path_;
+};
+
+class Daemon {
+public:
+    Daemon(Config& cfg, Fd lock) : cfg_(cfg), db_(cfg.data_dir, cfg.tiers, reg_), lock_(std::move(lock)), host_(hostname_short()) {
+        db_.sync_every_ns = uint64_t{cfg.fsync_seconds} * 1000000000ULL;
+    }
+    Registry& reg() { return reg_; }
+    void attach(std::unique_ptr<Collector> col, std::unique_ptr<Plug> plug, std::unique_ptr<Tracker> jobs) {
+        col_ = std::move(col);
+        plug_ = std::move(plug);
+        jobs_ = std::move(jobs);
+    }
+    const std::string& host() const { return host_; }
+    Result<> run();
+    void finish() {
+        db_.sync();
+        eprint("vitals: stopping after {} samples (avg {} us/sample)\n", ticks_, ticks_ ? sample_ns_total_ / ticks_ / 1000 : 0);
+    }
+
+private:
+    void build_info();
+    void write_directory(std::string& b);
+    void write_live(std::string& b);
+    std::optional<std::string> handle(Client& c, char ty, std::string_view payload);
+    void read_client(Client& c);
+    void retry_listeners();
+    void tick(int64_t t);
+
+    Config& cfg_;
+    Registry reg_;
+    Db db_;
+    Fd lock_;
+    std::string host_;
+    std::unique_ptr<Collector> col_;
+    std::unique_ptr<Plug> plug_;
+    std::unique_ptr<Tracker> jobs_;
+    Sample sample_;
+    Server server_;
+    std::string info_;
+    std::vector<std::string> pending_listen_;
+    uint64_t last_info_ns_ = 0, ticks_ = 0, sample_ns_total_ = 0, last_listen_try_ns_ = 0;
+};
+
+void Daemon::build_info() {
+    info_ = std::format("host={}\nversion={}\nproto={}\ninterval={}\nsource=daemon\n", host_, kVersion, kProtoVersion, cfg_.interval);
+    col_->info(info_);
+    if (cfg_.price_per_kwh) info_ += std::format("price_per_kwh={}\ncurrency={}\n", zfmt(*cfg_.price_per_kwh), cfg_.currency);
+    info_ += std::format("baseline_watts={}\npsu_efficiency={}\n", zfmt(cfg_.baseline_watts), zfmt(cfg_.psu_efficiency));
+    if (jobs_) info_ += "jobs=1\n";
+}
+
+void Daemon::write_directory(std::string& b) {
+    FrameBuilder f(b, 'D');
+    put_u32(b, reg_.generation());
+    // u16 count: a registry inflated by a corrupt WAL is cut, not wrapped
+    const size_t n = std::min<size_t>(reg_.size(), 65535);
+    put_u16(b, static_cast<uint16_t>(n));
+    for (size_t i = 0; i < n; i++) {
+        put_str16(b, reg_[i].name);
+        put_u32(b, reg_[i].scale);
+    }
+}
+
+void Daemon::write_live(std::string& b) {
+    FrameBuilder f(b, 'L');
+    put_i64(b, sample_.t);
+    const size_t n = std::min<size_t>(sample_.vals.size(), 65535);
+    put_u16(b, static_cast<uint16_t>(n));
+    for (size_t i = 0; i < n; i++) {
+        const int64_t v = sample_.vals[i];
+        put_i32(b, v == kMissing ? kNone32 : clamp32(v));
+    }
+}
+
+// nullopt on success, else the error name sent back as an 'E' frame.
+std::optional<std::string> Daemon::handle(Client& c, char ty, std::string_view payload) {
+    Reader r(payload);
+    switch (ty) {
+    case 'i': {
+        FrameBuilder f(c.out, 'I');
+        c.out += info_;
+        return std::nullopt;
+    }
+    case 's':
+        c.subscribed = true;
+        write_directory(c.out);
+        c.dir_gen = reg_.generation();
+        if (sample_.t != 0) write_live(c.out);
+        return std::nullopt;
+    case 'q': {
+        auto start = r.i64();
+        auto stop = r.i64();
+        auto step32 = r.u32();
+        auto n = r.u16();
+        if (!start || !stop || !step32 || !n) return "Corrupt";
+        const uint32_t step = std::max<uint32_t>(*step32, 1);
+        std::vector<std::string_view> names;
+        for (uint16_t i = 0; i < *n; i++) {
+            auto nm = r.str16();
+            if (!nm) return "Corrupt";
+            names.push_back(*nm);
+        }
+        if (auto e = check_query(*start, *stop, step, names)) return e;
+        encode_result(c.out, db_.query(names, *start, *stop, step));
+        return std::nullopt;
+    }
+    case 'j': {
+        const int64_t since = r.i64().value_or(0);
+        FrameBuilder f(c.out, 'J');
+        if (jobs_) jobs_->json(c.out, since);
+        else c.out += R"({"live":[],"done":[]})";
+        return std::nullopt;
+    }
+    case 'k': {
+        auto key = r.str16();
+        if (!key) return "Corrupt";
+        if (!jobs_) return "NoJobs";
+        auto res = jobs_->series(*key);
+        if (!res) return "NotFound";
+        encode_result(c.out, *res);
+        return std::nullopt;
+    }
+    default:
+        return "UnknownRequest";
+    }
+}
+
+void Daemon::read_client(Client& c) {
+    char buf[16384];
+    for (;;) {
+        const ssize_t n = ::read(c.fd.get(), buf, sizeof buf);
+        if (n == 0) {
+            c.dead = true;
+            return;
+        }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) break;
+            c.dead = true;
+            return;
+        }
+        c.in.append(buf, static_cast<size_t>(n));
+        if (c.in.size() > kMaxIn) {
+            c.dead = true;
+            return;
+        }
+    }
+    size_t start = 0;
+    while (c.in.size() - start >= 4) {
+        const uint32_t len = le32(c.in.data() + start);
+        if (len == 0 || len > kMaxIn) {
+            c.dead = true;
+            return;
+        }
+        if (c.in.size() - start < 4 + size_t{len}) break;
+        const std::string_view frame(c.in.data() + start + 4, len);
+        if (auto err = handle(c, frame[0], frame.substr(1))) {
+            FrameBuilder f(c.out, 'E');
+            c.out += *err;
+        }
+        start += 4 + size_t{len};
+    }
+    c.in.erase(0, start);
+    c.flush();
+}
+
+void Daemon::retry_listeners() {
+    for (size_t i = 0; i < pending_listen_.size();) {
+        if (server_.listen_tcp(pending_listen_[i])) {
+            eprint("vitals: now listening on {}\n", pending_listen_[i]);
+            pending_listen_.erase(pending_listen_.begin() + static_cast<ptrdiff_t>(i));
+        } else {
+            i++;
+        }
+    }
+}
+
+void Daemon::tick(int64_t t) {
+    const uint64_t t0 = mono_ns();
+    sample_.reset(reg_.size(), t);
+    if (auto rc = col_->sample(sample_); !rc) eprint("vitals: tick failed: {}\n", rc.error().msg);
+    if (plug_) plug_->sample(sample_);
+    if (jobs_) jobs_->tick(t, *col_);
+    if (auto rc = db_.append(t, sample_.vals); !rc) eprint("vitals: tick failed: {}\n", rc.error().msg);
+    sample_ns_total_ += mono_ns() - t0;
+    ticks_++;
+    if (!pending_listen_.empty() && mono_ns() - last_listen_try_ns_ >= 30'000'000'000ULL) {
+        last_listen_try_ns_ = mono_ns();
+        retry_listeners();
+    }
+    if (mono_ns() - last_info_ns_ > 60'000'000'000ULL) {
+        build_info();
+        last_info_ns_ = mono_ns();
+    }
+    for (auto& c : server_.clients) {
+        if (!c->subscribed || c->dead) continue;
+        if (c->dir_gen != reg_.generation()) {
+            write_directory(c->out);
+            c->dir_gen = reg_.generation();
+        }
+        write_live(c->out);
+        c->flush();
+    }
+    server_.reap();
+}
+
+Result<> Daemon::run() {
+    const int64_t now = now_s();
+    if (auto rc = db_.recover(now); !rc) {
+        eprint("vitals: WAL recovery failed: {}\n", rc.error().msg);
+        return rc;
+    }
+    if (auto rc = server_.listen_unix(cfg_.socket); !rc) {
+        eprint("vitals: cannot listen on {}: {}\n", cfg_.socket, rc.error().msg);
+        if (rc.error().msg == "AlreadyRunning") return rc;
+    }
+    for (const auto& addr : cfg_.listen) {
+        if (auto rc = server_.listen_tcp(addr); !rc) {
+            eprint("vitals: cannot listen on {}: {}; retrying every 30 s\n", addr, rc.error().msg);
+            pending_listen_.push_back(addr);
+        }
+    }
+    last_listen_try_ns_ = mono_ns();
+    // prime rate counters
+    sample_.reset(reg_.size(), now);
+    (void)col_->sample(sample_);
+    build_info();
+    last_info_ns_ = mono_ns();
+    const int64_t iv = int64_t{cfg_.interval} * 1000000000LL;
+    int64_t next_ns = div_floor(now_ns(), iv) * iv + iv;
+    std::vector<pollfd> pfds;
+    while (!daemon_stopping()) {
+        const int64_t wait_ns = next_ns - now_ns();
+        if (wait_ns <= 0) {
+            tick(div_floor(next_ns, 1000000000LL));
+            next_ns += iv;
+            const int64_t behind = now_ns() - next_ns;
+            if (behind > 0) next_ns += div_floor(behind, iv) * iv + iv;
+            continue;
+        }
+        pfds.clear();
+        for (const auto& l : server_.listeners) pfds.push_back({l.fd.get(), POLLIN, 0});
+        for (const auto& c : server_.clients)
+            pfds.push_back({c->fd.get(), static_cast<short>(POLLIN | (c->out.empty() ? 0 : POLLOUT)), 0});
+        const int ms = static_cast<int>(std::min<int64_t>(wait_ns / 1000000 + 1, 1000));
+        if (::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), ms) <= 0) continue;
+        const size_t nl = server_.listeners.size();
+        const size_t ncl = pfds.size() - nl;
+        for (size_t i = 0; i < nl; i++)
+            if (pfds[i].revents & POLLIN) server_.accept(i);
+        // clients accepted above are not in pfds; only walk the polled ones
+        for (size_t i = 0; i < ncl; i++) {
+            Client& c = *server_.clients[i];
+            const short rev = pfds[nl + i].revents;
+            if (rev & (POLLIN | POLLHUP | POLLERR)) read_client(c);
+            if (rev & POLLOUT) c.flush();
+        }
+        server_.reap();
+    }
+    db_.sync();
+    return {};
+}
+
+}  // namespace
+
+void install_signals() {
+    struct sigaction act{};
+    act.sa_handler = on_signal;
+    ::sigaction(SIGTERM, &act, nullptr);
+    ::sigaction(SIGINT, &act, nullptr);
+    ::signal(SIGPIPE, SIG_IGN);
+}
+
+bool daemon_stopping() { return g_stop != 0; }
+
+int daemon_main(Config& cfg) {
+    install_signals();
+    if (auto rc = mkdirp(cfg.data_dir); !rc) {
+        eprint("vitals: {}\n", rc.error().msg);
+        return 1;
+    }
+    Fd lock = open_fd(cfg.data_dir + "/lock", O_RDWR | O_CREAT, 0600);
+    if (!lock || ::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
+        eprint("vitals: another daemon already uses {}\n", cfg.data_dir);
+        return 1;
+    }
+    Daemon d(cfg, std::move(lock));
+    auto col = make_collector(d.reg());
+    if (!col) {
+        eprint("vitals: collector: {}\n", col.error().msg);
+        return 1;
+    }
+    Collector& colr = **col;
+    std::unique_ptr<Plug> plug;
+    if (!cfg.plug.url.empty()) plug = Plug::make(cfg.plug, d.reg());
+    std::unique_ptr<Tracker> jobs;
+    if (kLinux && cfg.jobs) jobs = make_tracker(cfg, colr);
+    d.attach(std::move(*col), std::move(plug), std::move(jobs));
+    eprint("vitals: daemon on {}: {} series, data in {}, socket {}\n", d.host(), d.reg().size(), cfg.data_dir, cfg.socket);
+    auto rc = d.run();
+    if (rc) d.finish();
+    return rc ? 0 : 1;
+}
+
+}  // namespace vitals
