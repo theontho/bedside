@@ -153,4 +153,8 @@ func runMain() -> Int32 {
     return 0
 }
 
+// A peer that closes first (a daemon restarting, or at its client cap) must
+// not kill the TUI or a CLI command with SIGPIPE: writes fail with EPIPE and
+// the connection counts as lost (process-wide, as Rust and Nim do).
+signal(SIGPIPE, SIG_IGN)
 exit(runMain())

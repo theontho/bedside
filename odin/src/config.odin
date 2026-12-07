@@ -3,6 +3,7 @@
 // and # comments.
 package vitals
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
@@ -167,8 +168,18 @@ parse_array :: proc(v: string, a: mem.Allocator) -> []string {
 @(private = "file")
 cfg_duration :: proc(v: string) -> (i64, bool) {
 	// a bare number in the retention section means days
-	if n, ok := parse_int(v); ok do return n * 86400, true
-	return parse_duration(v)
+	d: i64
+	if n, ok := parse_int(v); ok {
+		r, o := intrinsics.overflow_mul(n, 86400)
+		if o do return 0, false
+		d = r
+	} else {
+		ok: bool
+		d, ok = parse_duration(v)
+		if !ok do return 0, false
+	}
+	// `now - retention` must not overflow
+	return clamp(d, 0, SANE_TIME), true
 }
 
 // Zig's std.fmt.parseFloat accepts a leading '+', "inf", "nan" and so on.
@@ -211,10 +222,10 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 				cfg.data_dir = expand(val, a)
 			case "interval":
 				n := num(val) or_return
-				cfg.interval = f2u32(max(1, n))
+				cfg.interval = clamp(f2u32(n), 1, 3600)
 			case "fsync_seconds":
 				n := num(val) or_return
-				cfg.fsync_seconds = f2u32(max(1, n))
+				cfg.fsync_seconds = max(f2u32(n), 1)
 			case "price_per_kwh":
 				n := num(val) or_return
 				cfg.price_per_kwh = n
@@ -267,7 +278,7 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 				cfg.plug.channel = f2u32(n)
 			case "interval":
 				n := num(val) or_return
-				cfg.plug.interval = f2u32(max(1, n))
+				cfg.plug.interval = max(f2u32(n), 1)
 			}
 		}
 	}

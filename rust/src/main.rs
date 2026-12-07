@@ -119,7 +119,8 @@ fn main() {
         cfg.socket = s.into();
     }
     if let Some(s) = args.opt("--interval") {
-        cfg.interval = s.parse().unwrap_or(cfg.interval);
+        // 0 would divide by zero (slots per chunk); as in config.toml, 1..3600
+        cfg.interval = s.parse().unwrap_or(cfg.interval).clamp(1, 3600);
         cfg.tiers.raw.interval = cfg.interval;
     }
     let cmd = match argv.get(1) {
@@ -136,9 +137,14 @@ fn main() {
                 elog!("the TUI needs a terminal (use --dump WxH for text output)");
                 exit(2);
             }
+            let zoom: u8 = args.opt("--zoom").and_then(|z| z.parse().ok()).unwrap_or(0);
+            if args.opt("--zoom").is_some() && zoom as usize >= tui::ZOOM_LEVELS {
+                elog!("--zoom takes 0 to {}", tui::ZOOM_LEVELS - 1);
+                exit(2);
+            }
             let dump = spec.map(|spec| tui::Dump {
                 spec: spec.to_string(),
-                zoom: args.opt("--zoom").and_then(|z| z.parse().ok()).unwrap_or(0),
+                zoom,
                 jobs: args.flag("--jobs"),
                 ansi: ansi.is_some(),
             });

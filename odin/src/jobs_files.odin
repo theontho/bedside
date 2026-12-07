@@ -1,11 +1,13 @@
 // Job summary files shared by the tracker (Linux) and the reports.
 package vitals
 
+import "core:slice"
 import "core:strings"
 
 // "YYYY-MM" (UTC) of a Unix time.
 month_name :: proc(ts: i64) -> string {
-	days := max(ts, 0) / 86400
+	// up to the end of year 9999: a client's `since` can be anything
+	days := clamp(ts, 0, 253_402_300_799) / 86400
 	y, m, _ := civil_from_days(days)
 	return tprintf("%04d-%02d", y, m)
 }
@@ -42,6 +44,8 @@ append_summaries :: proc(dir: string, since: i64, out: ^Buf) {
 	if !ok do return
 	since_month := month_name(since)
 	first := true
+	// directory order depends on the filesystem: sort for stable output
+	slice.sort(names)
 	for name in names {
 		if len(name) != 13 || !strings.has_suffix(name, ".jsonl") do continue
 		if name[0:7] < since_month do continue

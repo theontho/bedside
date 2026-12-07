@@ -41,7 +41,8 @@ spec_scale :: proc(spec: string) -> u32 {
 	if i < 0 do return 1
 	v, ok := parse_uint(spec[i + 1:])
 	if !ok || v > u64(max(u32)) do return 1
-	return u32(v)
+	// "x/0" would write chunks with scale 0
+	return max(u32(v), 1)
 }
 
 // Parse decompressed .htz text or live .csv text (allocations in a).
@@ -130,6 +131,13 @@ parse_table :: proc(a: mem.Allocator, text: string, archive: bool) -> (t: Table,
 		}
 		if !good || n != len(seg.specs) || vals[0] == MISSING do continue
 		for &col, i in seg.cols do append(&col, vals[i])
+	}
+	// Timestamps an archive may hold: 1970 to about 2514. Others cannot be
+	// real, and the hour and bucket loops over them would overflow or not end.
+	MAX_IMPORT_TIME :: i64(1) << 34
+	for sg in t.segments {
+		if len(sg.cols) == 0 do continue
+		for ts in sg.cols[0] do if ts < 0 || ts >= MAX_IMPORT_TIME do return t, false
 	}
 	return t, true
 }
@@ -420,6 +428,8 @@ import_buckets :: proc(a: mem.Allocator, cfg: ^Config, scratch: ^Scratch, t: ^Ta
 			if d > 0 && (width == 0 || d < width) do width = d
 		}
 		if width <= 0 do width = (times[0] %% 900) == 0 ? 900 : 60
+		// buckets wider than the 15m tier's chunk cannot be merged anywhere
+		if width > 7 * 86400 do continue
 		start := times[0]
 		span64 := div_floor(times[rows - 1] - start, width) + 1
 		if span64 <= 0 || span64 > 1 << 24 do continue

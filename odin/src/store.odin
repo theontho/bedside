@@ -310,9 +310,9 @@ merge_buckets :: proc(scratch: ^Scratch, root: string, tier: Tier, input: []Buck
 	lo := max(i64)
 	hi := min(i64)
 	for bs in input {
-		if len(bs.n) == 0 do continue
+		if len(bs.n) == 0 || !sane_time(bs.start) do continue
 		lo = min(lo, tier_chunk_start(tier, bs.start))
-		hi = max(hi, tier_chunk_start(tier, bs.start + i64(len(bs.n) - 1) * i64(bs.interval)))
+		hi = max(hi, tier_chunk_start(tier, sat_add(bs.start, sat_mul(i64(len(bs.n) - 1), i64(bs.interval)))))
 	}
 	if lo > hi do return .None
 	slots := int(tier_slots(tier))
@@ -369,6 +369,7 @@ combine :: proc(cols: ^[4][]i64, sums: []f64, hit: []bool, cstart: i64, interval
 	for &x in sums do x = 0
 	for &x in hit do x = false
 	touched := false
+	if !sane_time(bs.start) do return false
 	for n, i in bs.n {
 		if n <= 0 do continue
 		t := bs.start + i64(i) * i64(bs.interval)
@@ -380,7 +381,7 @@ combine :: proc(cols: ^[4][]i64, sums: []f64, hit: []bool, cstart: i64, interval
 			cols[COL_MIN][b] = max(i64)
 			cols[COL_MAX][b] = min(i64)
 		}
-		cols[COL_N][b] += n
+		cols[COL_N][b] = sat_add(cols[COL_N][b], n)
 		cols[COL_MIN][b] = min(cols[COL_MIN][b], rescale(bs.min[i], bs.scale, to_scale))
 		cols[COL_MAX][b] = max(cols[COL_MAX][b], rescale(bs.max[i], bs.scale, to_scale))
 		sums[b] += f64(rescale(bs.avg[i], bs.scale, to_scale)) * f64(n)
@@ -447,7 +448,7 @@ apply_retention :: proc(root: string, tier: Tier, now: i64) -> int {
 	defer delete(starts)
 	removed := 0
 	for s in starts {
-		if s + i64(tier.chunk_secs) <= now - tier.retention {
+		if sat_add(s, i64(tier.chunk_secs)) <= sat_sub(now, tier.retention) {
 			unlink(tprintf("%s/%d.vch", dir, s))
 			removed += 1
 		}
@@ -474,7 +475,7 @@ agg_add_raw :: #force_inline proc(a: ^Agg, v: i64) {
 }
 
 agg_add_rollup :: #force_inline proc(a: ^Agg, n: i64, lo: i64, mean: i64, hi: i64) {
-	a.n += n
+	a.n = sat_add(a.n, n) // n comes from disk
 	a.min = min(a.min, lo)
 	a.max = max(a.max, hi)
 	a.sum += f64(mean) * f64(n)
@@ -519,9 +520,11 @@ result_add_raw_i32 :: proc(r: ^Result, si: int, start: i64, interval: u32, vals:
 	for v32, i in vals {
 		if v32 == min(i32) do continue
 		v := i64(v32)
-		t := start + i64(i) * i64(interval)
+		t := sat_add(start, sat_mul(i64(i), i64(interval)))
 		if t < r.start do continue
-		b := div_floor(t - r.start, i64(r.step))
+		off, ok := checked_sub(t, r.start)
+		if !ok do continue
+		b := div_floor(off, i64(r.step))
 		if b >= i64(r.nb) do continue
 		agg_add_raw(&s.aggs[b], rescale(v, scale, s.scale))
 	}
@@ -529,8 +532,9 @@ result_add_raw_i32 :: proc(r: ^Result, si: int, start: i64, interval: u32, vals:
 
 new_result :: proc(names: []string, start: i64, end: i64, step_in: u32, tier: string) -> Result {
 	step := max(step_in, 1)
-	span := max(end - start, 0)
-	nb := int(div_floor(span + i64(step) - 1, i64(step)))
+	// saturating: start and end may come from a client or the command line
+	span := max(sat_sub(end, start), 0)
+	nb := int(span / i64(step) + (span % i64(step) != 0 ? 1 : 0))
 	series := make([]SeriesResult, len(names))
 	for n, i in names {
 		series[i] = SeriesResult{name = strings.clone(n), scale = 0, aggs = make([]Agg, nb)}
@@ -555,18 +559,21 @@ query_files :: proc(root: string, tier: Tier, res: ^Result) {
 	dir := strings.clone(tier_dir(root, tier.name), context.temp_allocator)
 	starts := list_chunks(dir)
 	defer delete(starts)
-	end := res.start + i64(res.nb) * i64(res.step)
+	end := sat_add(res.start, sat_mul(i64(res.nb), i64(res.step)))
 	cols_buf: [dynamic]i64
 	defer delete(cols_buf)
 	u: [dynamic]u64
 	defer delete(u)
 	for s in starts {
-		if s >= end || s + i64(tier.chunk_secs) <= res.start do continue
+		if s >= end || sat_add(s, i64(tier.chunk_secs)) <= res.start do continue
 		data, err := read_chunk(dir, s)
 		if err != .None do continue
 		defer delete(data)
 		cr, ok := chunk_open(data)
 		if !ok do continue
+		// A CRC-valid header with an absurd start (far from the file name)
+		// would overflow the slot times below; it cannot hold real data.
+		if !sane_time(cr.start) do continue
 		for {
 			e, more, ok2 := chunk_next(&cr)
 			if !ok2 || !more do break
@@ -588,7 +595,10 @@ query_files :: proc(root: string, tier: Tier, res: ^Result) {
 			for i in 0 ..< slots {
 				t := cr.start + i64(i) * i64(cr.interval)
 				if t < res.start || t >= end do continue
-				b := int(div_floor(t - res.start, i64(res.step)))
+				off, okb := checked_sub(t, res.start)
+				if !okb do continue
+				b := int(div_floor(off, i64(res.step)))
+				if b >= res.nb do continue
 				if cr.kind == .Raw {
 					v := outs[0][i]
 					if v == MISSING do continue

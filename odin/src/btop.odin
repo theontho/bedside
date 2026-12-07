@@ -452,7 +452,7 @@ draw_loading :: proc(app: ^App, msg: string) {
 		if b.r.h == 0 do continue
 		in_ := box(s, b.r, b.col, b.t)
 		if in_.r.w == 0 || in_.r.h == 0 do continue
-		m := trunc_bytes(msg, in_.r.w)
+		m := ucut(msg, in_.r.w)
 		reg_text(in_, max(in_.r.w - ulen(m), 0) / 2, in_.r.h / 2, m, PLAIN)
 	}
 	tag(s, p.cpu, 8, 0, T().cpu_box, {{app_host_name(app), title_st()}}, false)
@@ -461,13 +461,6 @@ draw_loading :: proc(app: ^App, msg: string) {
 }
 
 // s[:n] in bytes (as Zig slices), backed off to a UTF-8 boundary.
-trunc_bytes :: proc(s: string, n: int) -> string {
-	if n >= len(s) do return s
-	k := max(n, 0)
-	for k > 0 && (s[k] & 0xC0) == 0x80 do k -= 1
-	return s[:k]
-}
-
 // Under 6 rows: no boxes, one line each for CPU, RAM and GPUs.
 @(private = "file")
 draw_ticker :: proc(app: ^App) {
@@ -698,26 +691,28 @@ cpu_box :: proc(app: ^App, r: Rect, narrow: bool) {
 	// top border: host (and cache age), clock, then from the right the
 	// interval/zoom control, battery and total power
 	{
-		x := 9
+		hx :: 9
 		cl := app_cached_label(app)
-		x += tag(s, r, x, 0, col, {{app_host_name(app), title_st()}, {cl, gtext()}}, false)
-		clock := app_clock(app)
-		cw := ulen(clock) + 2
-		cx := max(r.w - cw, 0) / 2
-		if cx > x + 1 do tag(s, r, cx, 0, col, {{clock, title_st()}}, false)
+		host := app_host_name(app)
+		host_w := tag_width({{host, PLAIN}, {cl, PLAIN}})
+		// the right-hand tags may squeeze the host name down to 6 columns
+		x := hx + min(host_w, 6)
+		// right to left by priority: interval, battery (its meter goes
+		// first when short of room), power; the centred clock only takes
+		// what is left, so narrow windows keep the battery
 		zl := app_zoomed(app) ? tprintf("zoom %s", tui_mode_name[app.mode]) : tprintf("%ds", app.interval_s)
 		end := r.w - 1
-		zw := tag_r(s, r, end, 0, col, {{zl, title_st()}}, false)
-		end = max(end - zw, 0)
+		end = max(end - tag_r(s, r, end, 0, col, {{zl, title_st()}}, false), 0)
 		if bt_opts.battery {
 			if b, ok := dir_get(d, "batt").?; ok {
 				charging := or0(dir_get(d, "ac")) > 0
 				sym := b >= 99.5 && charging ? "■" : charging ? "▲" : "▼"
 				bt := tprintf("BAT%s %s%% ", sym, ff(b, 0))
 				mw := 10
-				w := tag_width({{bt, PLAIN}}) + mw
-				if end > cx + cw + w + 2 {
-					bx := end - w
+				full := tag_width({{bt, PLAIN}}) + mw
+				short := tag_width({{bt[:len(bt) - 1], PLAIN}})
+				if end > x + full + 1 {
+					bx := end - full
 					tag(s, r, bx, 0, col, {{bt, title_st()}}, false)
 					// the meter sits inside the tag, before its closing corner
 					g := Reg{s, r}
@@ -725,13 +720,34 @@ cpu_box :: proc(app: ^App, r: Rect, narrow: bool) {
 					reg_put(g, mx + mw, 0, 0x250C, st(col))
 					graph_meter(s, r.x + mx, r.y, mw, b, Meter_Opts{grad = T().cpu, empty = T().meter_bg, reverse = true})
 					end = bx
+				} else if end > x + short + 1 {
+					end = max(end - tag_r(s, r, end, 0, col, {{bt[:len(bt) - 1], title_st()}}, false), 0)
+				} else {
+					// skinny: "■100%"
+					tiny := tprintf("%s%s%%", sym, ff(b, 0))
+					if end > x + ulen(tiny) + 3 do end = max(end - tag_r(s, r, end, 0, col, {{tiny, title_st()}}, false), 0)
 				}
 			}
 		}
 		if w, ok := app_power(app, app_look(app)).total.?; ok {
 			t := tprintf("↯%s", watts_str(w))
-			if end > cx + cw + ulen(t) + 4 do tag_r(s, r, end, 0, col, {{t, warn_st()}}, false)
+			// power does not squeeze the host name (only the battery may)
+			if end > hx + host_w + ulen(t) + 3 do end = max(end - tag_r(s, r, end, 0, col, {{t, warn_st()}}, false), 0)
 		}
+		// host, truncated to the room the right-hand tags left
+		{
+			room := max(end - (hx + 1), 0)
+			x = hx
+			if host_w <= room {
+				x += tag(s, r, hx, 0, col, {{host, title_st()}, {cl, gtext()}}, false)
+			} else if room >= 5 {
+				x += tag(s, r, hx, 0, col, {{ucut(host, room - 2), title_st()}}, false)
+			}
+		}
+		clock := app_clock(app)
+		cw := ulen(clock) + 2
+		cx := max(r.w - cw, 0) / 2
+		if cx > x + 1 && cx + cw + 1 < end do tag(s, r, cx, 0, col, {{clock, title_st()}}, false)
 	}
 	if app_zoomed(app) {
 		zl := tprintf("%s → %s (%s)", fmt_local(app.z.start)[5:], fmt_local(app.z.end)[5:], string(app.z.tier[:app.z.tlen]))
@@ -816,8 +832,7 @@ cpu_box :: proc(app: ^App, r: Rect, narrow: bool) {
 			if m, ok := dir_get(d, "cpu.mhz").?; ok do freq = m >= 1000 ? tprintf("%s GHz", ff(m / 1000, 1)) : tprintf("%s MHz", ff(m, 0))
 		}
 		fw := len(freq) > 0 ? ulen(freq) + 3 : 0
-		mlen := min(len(model), max(pr.w - (fw + 6), 0))
-		tag(s, pr, 2, 0, T().div_line, {{trunc_bytes(model, mlen), title_st()}}, false)
+		tag(s, pr, 2, 0, T().div_line, {{ucut(model, pr.w - (fw + 6)), title_st()}}, false)
 		if len(freq) > 0 do tag_r(s, pr, pr.w - 1, 0, T().div_line, {{freq, title_st()}}, false)
 		sum := core_summary(app, nc)
 		if len(sum) > 0 && pr.h > 2 do tag(s, pr, 2, pr.h - 1, T().div_line, {{sum, gtext()}}, true)
@@ -920,7 +935,7 @@ cpu_graph :: proc(app: ^App, g: Reg, ng: int) {
 	defer if bt_opts.uptime {
 		if boot, ok := tinfo_num(&app.info, "boot").?; ok {
 			t := app.last_t > 0 ? app.last_t : now()
-			u := tprintf(" %s", uptime_str(t - sat_i64(boot)))
+			u := tprintf(" %s", uptime_str(sat_sub(t, sat_i64(boot))))
 			if h >= 3 && w > ulen(u) + 2 do reg_text(g, 0, h - 1, u, gtext())
 		}
 	}
@@ -1308,7 +1323,7 @@ mem_split :: proc(app: ^App, in_: Reg, total: f64) {
 			y := 1 + i
 			if y >= in_.r.h do break
 			lw := in_.r.w >= 30 ? 12 : 6
-			reg_text(in_, 0, y, tprintf("%s:", it.label[:min(len(it.label), lw - 1)]), PLAIN)
+			reg_text(in_, 0, y, tprintf("%s:", ucut(it.label, lw - 1)), PLAIN)
 			reg_text_r(in_, lw + 4, y, ptxt, bt_pct_style(pct))
 			vw := ulen(val)
 			gx := lw + 5
@@ -1365,7 +1380,7 @@ disk_box :: proc(app: ^App, r: Rect) {
 	only_disk := ""
 	ndisk := 0
 	for name in d.names {
-		if has_prefix(name, "d.") && has_suffix(name, ".u") {
+		if has_prefix(name, "d.") && has_suffix(name, ".u") && len(name) >= 4 {
 			ndisk += 1
 			only_disk = name[2:len(name) - 2]
 		}
@@ -1373,7 +1388,7 @@ disk_box :: proc(app: ^App, r: Rect) {
 	if ndisk != 1 do only_disk = ""
 	for name in d.names {
 		if n + 2 >= len(ents) do break
-		if !has_prefix(name, "fs.") || !has_suffix(name, ".size") do continue
+		if !has_prefix(name, "fs.") || !has_suffix(name, ".size") || len(name) < 8 do continue
 		label := name[3:len(name) - 5]
 		e := Disk_Ent{label = label, kind = .Fs}
 		e.size = or0(dir_get(d, name))
@@ -1403,7 +1418,7 @@ disk_box :: proc(app: ^App, r: Rect) {
 	if len(only_disk) == 0 {
 		for name in d.names {
 			if n == len(ents) do break
-			if !has_prefix(name, "d.") || !has_suffix(name, ".u") do continue
+			if !has_prefix(name, "d.") || !has_suffix(name, ".u") || len(name) < 4 do continue
 			dev := name[2:len(name) - 2]
 			claimed := false
 			for &e in ents[:n] {
@@ -1452,7 +1467,7 @@ disk_entry :: proc(g: Reg, e: ^Disk_Ent, mode: int) {
 	pct: Maybe(f64) = e.size > 0 ? 100 * e.used / e.size : nil
 	if mode == 1 {
 		// name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
-		reg_text(g, 0, 0, trunc_bytes(e.label, lw), title_st())
+		reg_text(g, 0, 0, ucut(e.label, lw), title_st())
 		if e.kind == .Bare {
 			io_line(g, lw + 1, e, true)
 			return
@@ -1466,7 +1481,7 @@ disk_entry :: proc(g: Reg, e: ^Disk_Ent, mode: int) {
 		return
 	}
 	// header: "name ───── ▼1.2M ▲300K ── 1.81T"
-	reg_text(g, 0, 0, trunc_bytes(e.label, lw), title_st())
+	reg_text(g, 0, 0, ucut(e.label, lw), title_st())
 	size_s := e.kind == .Bare ? "" : mib(e.size)
 	x := min(len(e.label), lw)
 	end := max(w - (ulen(size_s) + 1), 0)
@@ -1534,7 +1549,7 @@ net_box :: proc(app: ^App, r: Rect) {
 	best_tot: f64 = -1
 	rx_tot, tx_tot: Maybe(f64)
 	for name in d.names {
-		if !has_prefix(name, "n.") || !has_suffix(name, ".rxtot") do continue
+		if !has_prefix(name, "n.") || !has_suffix(name, ".rxtot") || len(name) < 8 do continue
 		ifn := name[2:len(name) - 6]
 		kind := app_iface_kind(app, ifn)
 		if kind != "ether" && kind != "wifi" do continue
@@ -1550,7 +1565,7 @@ net_box :: proc(app: ^App, r: Rect) {
 	if len(best) == 0 {
 		// no totals yet (older daemon): first physical interface with a rate
 		for name in d.names {
-			if !has_prefix(name, "n.") || !has_suffix(name, ".rx") do continue
+			if !has_prefix(name, "n.") || !has_suffix(name, ".rx") || len(name) < 5 do continue
 			ifn := name[2:len(name) - 3]
 			kind := app_iface_kind(app, ifn)
 			if kind == "ether" || kind == "wifi" {

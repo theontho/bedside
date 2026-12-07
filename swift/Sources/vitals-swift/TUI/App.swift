@@ -112,6 +112,10 @@ final class TApp {
                 if f.handle(pfds[3...]) && showFleet { dirty = true }
                 if f.tick() && showFleet { dirty = true }
             }
+            if let cn = st.conn, cn.broken {
+                st.connLost("closed")
+                dirty = true
+            }
             if net & Int32(POLLIN | POLLHUP) != 0, let cn = st.conn {
                 do {
                     if try cn.fill(0) {
