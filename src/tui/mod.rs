@@ -1282,8 +1282,8 @@ impl State<'_> {
             let right = sf!(40, "{}/{}", human(used * 1048576.0, ""), human(total * 1048576.0, ""));
             p.bar_line(label, Some(100.0 * used / total), &right, rw, None, 4);
         }
-        if g.kind == GpuKind::Nvidia {
-            if let Some(clk) = d.get(&sf!(32, "{pre}.sm")) {
+        if g.kind == GpuKind::Nvidia
+            && let Some(clk) = d.get(&sf!(32, "{pre}.sm")) {
                 let t = d.get(&sf!(32, "{pre}.thr")).map_or(0, |x| x as u32);
                 let why = if t & 0x60 != 0 {
                     "  thermal throttle"
@@ -1295,7 +1295,6 @@ impl State<'_> {
                 p.txt(0, &sf!(96, "{clk:.0} MHz{why}"), if why.is_empty() { Style::DIM } else { Style::fg(Color::Yellow) });
                 p.nl();
             }
-        }
     }
 
     fn power_panel(&self, p: &mut P, gh: usize) {
@@ -1515,11 +1514,10 @@ impl App<'_> {
                 next_local_ns = sys::mono_ns() + self.st.interval_s as u64 * 1_000_000_000;
                 dirty = true;
             }
-            if self.st.show_jobs {
-                if let Some(cn) = self.st.conn.as_mut() {
+            if self.st.show_jobs
+                && let Some(cn) = self.st.conn.as_mut() {
                     self.st.jobs.maybe_request(cn);
                 }
-            }
         }
         Ok(())
     }

@@ -242,13 +242,12 @@ impl Stream {
 
 /// Split "host:port" (IPv6 in brackets); the port defaults to `default_port`.
 pub fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
-    if let Some(rest) = addr.strip_prefix('[') {
-        if let Some(close) = rest.find(']') {
+    if let Some(rest) = addr.strip_prefix('[')
+        && let Some(close) = rest.find(']') {
             let host = &rest[..close];
             let port = rest[close + 1..].strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
             return (host.to_string(), port);
         }
-    }
     match addr.rfind(':') {
         // a bare IPv6 address has several colons and no port
         Some(i) if addr[..i].contains(':') => (addr.to_string(), default_port),
