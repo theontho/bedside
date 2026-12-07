@@ -101,7 +101,7 @@ the sources mark where the Zig behaviour differed.
 | `leaks --atExit` on the macOS collector, 100 samples | 0 leaks (Zig 783f5bc: 88 leaks; Zig main: 0) |
 | `fuzz-wal -n 20000` (ASan + UBSan, gpu-box): CRC-valid mutated WALs replayed | 20,000 recovered, 0 crashes |
 | `fuzz-parsers -n 1000000` (ASan + UBSan): mutated protocol frames (`RFrame::decode`), config text and JSON | 141,451 frames, 146,549 configs and 28,402 JSON documents accepted; 0 crashes |
-| `fuzz-chunks -n 50000` (ASan + UBSan): mutated real Zig chunks from gpu-box, decoded with the CRC check off | 7,419 decoded, 42,581 rejected, 0 crashes |
+| `fuzz-chunks -n 50000` (ASan + UBSan): mutated real Zig chunks from gpu-box with the CRC recomputed, so the decoder sees the damage | 7,419 decoded, 42,581 rejected, 0 crashes |
 
 The sanitizers never fired on finished code. The compiler caught one
 dangling reference before the sanitizers had a chance: the first version of
