@@ -56,6 +56,23 @@ pub fn close(fd: c.fd_t) void {
     _ = c.close(fd);
 }
 
+/// One pread at offset 0, for files the kernel generates whole on each read:
+/// /proc/<pid>/{stat,io,status} and sysfs attributes (one seq_file record or
+/// one sysfs show()). Such a read returns everything that fits in `buf`, so
+/// the extra pread that preadAll makes to see end of file (about 0.3 to
+/// 0.8 us each on /proc) would only return 0. Not for multi-record files
+/// such as /proc/stat or /proc/diskstats, where a read can stop at a page.
+pub fn preadOnce(fd: c.fd_t, buf: []u8) Error![]u8 {
+    while (true) {
+        const r = c.pread(fd, buf.ptr, buf.len, 0);
+        if (r < 0) {
+            if (errnoValue() == .INTR) continue;
+            return errnoErr();
+        }
+        return buf[0..@intCast(r)];
+    }
+}
+
 /// pread at offset 0 into buf; /proc and sysfs regenerate content on each read.
 pub fn preadAll(fd: c.fd_t, buf: []u8) Error![]u8 {
     var n: usize = 0;

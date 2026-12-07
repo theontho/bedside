@@ -209,6 +209,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try benchJobs(gpa, &cfg, &args);
     } else if (eql(u8, cmd, "bench-sample")) {
         try benchSample(gpa, &args);
+    } else if (eql(u8, cmd, "bench-procs")) {
+        try benchProcs(gpa, &args);
     } else if (eql(u8, cmd, "status")) {
         try status.status(gpa, &cfg, &args);
     } else if (eql(u8, cmd, "fsck")) {
@@ -218,6 +220,41 @@ pub fn main(init: std.process.Init.Minimal) !void {
         sys.eprint("vitals: unknown command '{s}'\n\n{s}", .{ cmd, usage });
         std.process.exit(2);
     }
+}
+
+fn threadCpuNs() u64 {
+    var ts: sys.c.timespec = undefined;
+    _ = sys.c.clock_gettime(sys.c.CLOCK.THREAD_CPUTIME_ID, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
+/// Development: CPU per process scan and per `p` answer (the daemon's
+/// process panel), scans --sleep-ms apart (default 2000, as the daemon).
+fn benchProcs(gpa: std.mem.Allocator, args: *Args) !void {
+    const procs = @import("procs.zig");
+    const codec = @import("codec.zig");
+    const n = std.fmt.parseInt(usize, args.opt("-n") orelse "10", 10) catch 10;
+    const pause = std.fmt.parseInt(u32, args.opt("--sleep-ms") orelse "2000", 10) catch 2000;
+    var s = procs.Scanner.init(gpa);
+    defer s.deinit();
+    s.scan(sys.monoNs(), 50);
+    var scan_ns: u64 = 0;
+    var write_ns: u64 = 0;
+    var b = codec.Buf.init(gpa);
+    defer b.deinit();
+    for (0..n) |_| {
+        sys.sleepMs(pause);
+        const t0 = threadCpuNs();
+        s.scan(sys.monoNs(), 50);
+        const t1 = threadCpuNs();
+        b.clear();
+        try s.write(&b, .{ .key = .cpu, .n = 70 });
+        scan_ns += t1 - t0;
+        write_ns += threadCpuNs() - t1;
+    }
+    var out = sys.Out{};
+    defer out.flush();
+    out.print("{d} processes ({d} unreadable): scan {d} us CPU, answer (70 rows) {d} us CPU\n", .{ s.list.items.len, s.unreadable, scan_ns / n / 1000, write_ns / n / 1000 });
 }
 
 /// Development: CPU per job-tracker tick, by phase (uses --data for job files).

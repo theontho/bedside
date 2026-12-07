@@ -1472,6 +1472,54 @@ local + Linux remote): 100 cases. For vitals-zig, -c, -rs, -odin, -cpp, -nim,
 To compare against live daemons, give both binaries the same `--socket` or
 `--host`, run them at the same moment, and use `--socket` in fleet views too.
 
+## Process panel cost (branch zig-procs-cost)
+
+Zig only. Daemon CPU (% of one core) over 120 s per row, old (main
+dafae91) and new daemons side by side with temp data dirs, each with a
+btop TUI in a 200x60 tmux pane showing the process box, sorted by the key.
+`procs` is the host's process count during the row. gpu-box had 1,500 to
+1,700 idle children of a test program added to reach about 2,200, and was
+running other agents' jobs (the rows drift with that load; compare old and
+new within a row).
+
+| host | row | procs | old | new |
+|---|---|---|---|---|
+| gpu-box, round 1 (native builds) | idle | 2188 | 0.200 | 0.192 |
+| | sort cpu | 2229 | 0.942 | 0.925 |
+| | sort mem | 2225 | 1.092 | 1.025 |
+| | sort disk | 2298 | 1.217 | 1.150 |
+| | sort energy | 2989 | 1.425 | 1.375 |
+| gpu-box, round 2 (release builds) | idle | 2279 | 0.250 | 0.250 |
+| | sort cpu | 2108 | 1.392 | 1.292 |
+| | sort mem | 2113 | 1.333 | 1.250 |
+| | sort disk | 2110 | 1.250 | 1.150 |
+| | sort energy | 2161 | 1.158 | 1.108 |
+| nas | idle | 415 | 0.092 | 0.083 |
+| | sort cpu | 421 | 0.283 | 0.275 |
+| | sort mem | 415 | 0.308 | 0.300 |
+| | sort disk | 412 | 0.292 | 0.267 |
+| | sort energy | 413 | 0.267 | 0.250 |
+| mac (scanner unchanged) | idle | 886 | 0.267 | 0.258 |
+| | sort cpu | 891 | 0.900 | 0.883 |
+| | sort mem | 890 | 0.892 | 0.883 |
+| | sort disk | 892 | 0.875 | 0.917 |
+| | sort net | 895 | 0.925 | 0.942 |
+
+The mac net row leaves out nettop's own CPU (15 to 17 ms per run, every
+5 s). The 0.6% target at 2,200 processes on gpu-box was not reached: the
+kernel's generation of `/proc/<pid>/stat` for every process every 2 s is
+about 0.4 to 0.5% on its own (see docs/DEV-NOTES.md, "Process panel
+cost"). Identity: old and new scanners over the same mutating fake
+`/proc` (700 processes, 12 scans, exits, pid reuse, unreadable io, every
+key, 5 seeds) gave byte-identical `P` payloads.
+
+What the other ports should copy (they mirror this scanner): one `pread`
+for `/proc/<pid>/{stat,io,status}` and sysfs attributes instead of reading
+to end of file; keep `/proc/<pid>/io` open for processes seen before that
+used CPU, falling back to a fresh open when a kept fd fails; parse `stat`
+fields by hand; carry per-process tick deltas from the scan into the
+energy split instead of looking both maps up again.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
