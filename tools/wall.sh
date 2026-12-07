@@ -1,44 +1,46 @@
 #!/bin/sh
-# Open every vitals implementation's TUI side by side in one Rex tab, in a
-# 4x3 grid, with a live CPU/RAM monitor (tools/wall-mon.py) in the 12th pane.
+# Open every vitals implementation's TUI side by side, in a 4x3 grid of equal
+# panes, with a live CPU/RAM monitor (tools/wall-mon.py) in the twelfth pane.
 #
-#   tools/wall.sh                 run the TUIs here, each on its own daemon
-#   tools/wall.sh HOST            run them on HOST over ssh (each port's
-#                                 binaries must be installed there)
+#   tools/wall.sh                 a new tab in your Rex session, on this machine
+#   tools/wall.sh HOST            a new Rex session on HOST, a host from
+#                                 `rex hosts` (for example lin-gpu); the TUIs,
+#                                 daemons and monitor all run on HOST
 #   WALL_ARGS="--fleet" tools/wall.sh   extra arguments for every TUI
 #
 # Every pane is the same size, so the TUIs draw the same layout and their
-# costs compare fairly. Close the tab to stop them all.
+# costs compare fairly. Close the tab (or session) to stop them all.
 set -eu
 host=${1:-}
 dir=$(cd "$(dirname "$0")" && pwd)
 args=${WALL_ARGS:-}
 impls="zig rs c cpp odin go swift nim objc py ts"
 
-cmd() { # the command for one pane, as words for rex
-  if [ -n "$host" ]; then
-    printf 'ssh -t %s exec ~/.local/bin/vitals-%s %s' "$host" "$1" "$args"
-  else
-    printf 'exec vitals-%s %s' "$1" "$args"
-  fi
-}
-mon() {
-  if [ -n "$host" ]; then
-    printf 'ssh %s python3 -u - < %s' "$host" "$dir/wall-mon.py"
-  else
-    printf 'exec python3 -u %s' "$dir/wall-mon.py"
-  fi
-}
-new_id() { jq -er '.block_ids[0]'; }
+if [ -n "$host" ]; then
+  rex() { command rex -S "$host" "$@"; }
+  rex cp "$dir/wall-mon.py" :.cache/vitals-wall-mon.py >/dev/null
+  monitor='exec python3 -u "$HOME/.cache/vitals-wall-mon.py"'
+else
+  monitor="exec python3 -u '$dir/wall-mon.py'"
+fi
+
+# The command for one pane. Single quotes keep $HOME for the shell that runs
+# the pane, so it names the home directory on the machine running the TUI.
+cmd() { printf 'exec "$HOME/.local/bin/vitals-%s" %s' "$1" "$args"; }
+new_id() { jq -er '.block_ids[0] // .initial_windows[0].block_ids[0]'; }
 pane() { # pane TARGET DIRECTION RATIO LABEL COMMAND
   rex split -b "$1" --split="$2" --ratio "$3" --label "$4" --focus=false --json -- sh -c "$5" | new_id
 }
 
-title="vitals wall${host:+ ($host)}"
 set -- $impls
-first=$1
-a=$(rex window new "$title" --json -- sh -c "$(cmd "$first")" | new_id)
-rex block rename "$a" "$first" >/dev/null 2>&1 || true
+if [ -n "$host" ]; then
+  title="vitals wall"
+  a=$(rex new "$title" --window "$title" --json -- sh -c "$(cmd "$1")" | new_id)
+else
+  title="vitals wall"
+  a=$(rex window new "$title" --json -- sh -c "$(cmd "$1")" | new_id)
+fi
+rex block rename "$a" "$1" >/dev/null 2>&1 || true
 
 # four columns, each 25% wide
 b=$(pane "$a" right 75 "$2" "$(cmd "$2")")
@@ -52,5 +54,5 @@ d2=$(pane "$d" below 67 "$8" "$(cmd "$8")")
 pane "$a2" below 50 "$9"    "$(cmd "$9")"    >/dev/null
 pane "$b2" below 50 "${10}" "$(cmd "${10}")" >/dev/null
 pane "$c2" below 50 "${11}" "$(cmd "${11}")" >/dev/null
-pane "$d2" below 50 monitor "$(mon)" >/dev/null
-echo "opened: $title"
+pane "$d2" below 50 monitor "$monitor" >/dev/null
+echo "opened: $title${host:+ on $host}"

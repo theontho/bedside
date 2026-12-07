@@ -420,7 +420,7 @@ To watch them side by side, `tools/wall.sh` opens every port's TUI in one
 Rex tab, a 4×3 grid of equal panes, with
 `tools/wall-mon.py` in the twelfth pane showing each TUI's and daemon's CPU
 (over the last 5 s and since it started) and memory. `tools/wall.sh HOST`
-runs them on another machine over ssh; `WALL_ARGS="--fleet" tools/wall.sh`
+opens them in a Rex session on HOST (a host from `rex hosts`, e.g. lin-gpu); `WALL_ARGS="--fleet" tools/wall.sh`
 passes arguments to every TUI. The monitor also runs alone in any terminal:
 `python3 tools/wall-mon.py`.
 
