@@ -138,7 +138,13 @@ static void addName(NSMutableArray<NSData *> *names, NSMutableSet *seen, NSData 
         VTEncodeQuery(b, start, end, step, names);
         if (![_conn send:b]) return nil;
         NSData *p = [_conn await:'R' timeout:60000 serverError:NULL];
-        return p ? [VTRFrame decode:p.bytes length:p.length] : nil;
+        VTRFrame *f = p ? [VTRFrame decode:p.bytes length:p.length] : nil;
+        // callers index series by position: a daemon must answer every name
+        if (f && f.series.count != names.count) {
+            VTErr(@"vitals: Corrupt\n");
+            return nil;
+        }
+        return f;
     }
     VTTier tier = VTPickTier(_config.tiers, start, step, VTNowS());
     VTResult *res = [[VTResult alloc] initWithNames:names start:start end:end step:step tier:@(tier.name)];
@@ -163,9 +169,10 @@ VTLookup VTFrameLookup(VTRFrame *f, size_t i) {
 
 uint32_t VTPickStep(uint32_t interval, int64_t span, size_t cap) {
     if (interval == 0) interval = 1;
-    int64_t per = vt_div_floor(span + (int64_t)cap - 1, (int64_t)cap);
+    int64_t per = vt_div_floor(vt_sat_add(span, (int64_t)cap) - 1, (int64_t)cap);
     int64_t st = per > interval ? per : interval;
-    if (st > UINT32_MAX) st = UINT32_MAX;
+    // at most a year per bucket (a span of thousands of years is not data)
+    if (st > 365 * 86400) st = 365 * 86400;
     uint32_t step = (uint32_t)st;
     if (step > 60) step = (uint32_t)(((uint64_t)step + 59) / 60 * 60);
     else step = (step + interval - 1) / interval * interval;
@@ -441,7 +448,7 @@ int VTCmdSummary(VTConfig *cfg, NSString *host, NSString *sinceArg, BOOL asJson)
 @end
 
 static NSString *dur(double sIn) {
-    uint64_t s = sIn > 0 ? (sIn >= 1.8e19 ? UINT64_MAX : (uint64_t)sIn) : 0;
+    uint64_t s = sIn > 0 ? (sIn >= 0x1p63 ? (uint64_t)INT64_MAX : (uint64_t)sIn) : 0; // Zig main: satI64 (truncates, saturates at INT64_MAX)
     if (s < 3600) return [NSString stringWithFormat:@"%llum%02llus", (unsigned long long)(s / 60), (unsigned long long)(s % 60)];
     if (s < 86400 * 2) return [NSString stringWithFormat:@"%lluh%02llum", (unsigned long long)(s / 3600), (unsigned long long)(s % 3600 / 60)];
     return [NSString stringWithFormat:@"%llud%02lluh", (unsigned long long)(s / 86400), (unsigned long long)(s % 86400 / 3600)];
@@ -568,7 +575,13 @@ int VTCmdJobs(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *by, B
             NSString *eb = [NSString stringWithFormat:@"%sWh", z(r->wh, 1)];
             NSString *kb = hasPrice ? [NSString stringWithFormat:@"%@%s", cur, z(r->wh / 1000 * price, 2)] : @"-";
             NSData *kd30 = VTBytes(k);
-            if (kd30.length > 30) kd30 = [kd30 subdataWithRange:NSMakeRange(0, 30)];
+            if (kd30.length > 30) {
+                // cut on a UTF-8 character boundary (Zig main's utf8Prefix)
+                const uint8_t *kp = kd30.bytes;
+                size_t kn = 30;
+                while (kn > 0 && (kp[kn] & 0xC0) == 0x80) kn--;
+                kd30 = [kd30 subdataWithRange:NSMakeRange(0, kn)];
+            }
             outPadBytes(kd30, 30, NO);
             VTOutC(CF(b, " %4zu ", r->count));
             outPadBytes(VTBytes(dur(r->wall)), 8, YES);
@@ -598,6 +611,8 @@ int VTCmdExport(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *unt
     if (!parseSince(sinceArg, @"1d", &startRaw)) return 1;
     if (untilArg && !VTParseTime(untilArg, VTNowS(), &end)) return 1;
     if (end <= startRaw) return 1;
+    // the store cannot hold times outside ±2^62 s
+    if (!VT_SANE_TIME(startRaw) || !VT_SANE_TIME(end)) return 1;
     int64_t span = end - startRaw;
     uint32_t step;
     if (stepArg) {

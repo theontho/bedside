@@ -29,10 +29,10 @@ static void civil(int64_t days, int64_t *y, unsigned *m, unsigned *d) {
 
 NSString *VTMonthName(int64_t ts) {
     if (ts < 0) ts = 0;
+    if (ts > 253402300799) ts = 253402300799; // 9999-12-31T23:59:59, as Zig main
     int64_t y;
     unsigned m, d;
     civil(ts / 86400, &y, &m, &d);
-    if (y > 9999) y = 9999;
     return [NSString stringWithFormat:@"%04d-%02u", (int)y, m];
 }
 
@@ -48,8 +48,10 @@ int64_t VTMonthStart(int64_t y, int64_t m) {
 }
 
 void VTAppendSummaries(NSString *dir, int64_t since, NSMutableData *out) {
-    // Zig iterates in directory order; sorting only makes ours stable
-    NSArray<NSString *> *names = [(VTListDir(dir) ?: @[]) sortedArrayUsingSelector:@selector(compare:)];
+    // month files in name order, as Zig main (byte order: literal comparison)
+    NSArray<NSString *> *names = [(VTListDir(dir) ?: @[]) sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [a compare:b options:NSLiteralSearch];
+    }];
     NSString *sinceMonth = VTMonthName(since);
     BOOL first = YES;
     for (NSString *name in names) {
@@ -199,7 +201,7 @@ VTResult *VTJobsReadSeries(NSString *dir, NSData *key, int64_t startHint) {
             [blocks appendBytes:payload length:plen];
         }
     }
-    if (startHint > 0) {
+    if (startHint > 0 && VT_SANE_TIME(startHint)) {
         int64_t a = startHint - vt_mod_floor(startHint, INTERVAL), b = VTNowS() + INTERVAL;
         if (a < lo) lo = a;
         if (b > hi) hi = b;

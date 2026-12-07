@@ -47,6 +47,7 @@ static inline int64_t vt_wadd(int64_t a, int64_t b) { return (int64_t)((uint64_t
 static inline int64_t vt_wsub(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }
 // Untrusted times beyond +-2^62 s are rejected before any arithmetic.
 #define VT_SANE_TIME(t) ((t) > -(INT64_C(1) << 62) && (t) < (INT64_C(1) << 62))
+#define VT_SANE_LIMIT (INT64_C(1) << 62)
 static inline uint64_t vt_zigzag(int64_t v) { return ((uint64_t)v << 1) ^ (uint64_t)(v >> 63); }
 static inline int64_t vt_unzigzag(uint64_t u) { return (int64_t)(u >> 1) ^ -(int64_t)(u & 1); }
 // round(x) to i64, saturating (NaN -> 0); never UB unlike a C cast.

@@ -69,10 +69,11 @@ static BOOL num(NSString *v, double *out) {
     return YES;
 }
 
-static uint32_t to_u32(double d) {
-    if (!(d >= 0)) return 0;
-    if (d >= 4294967295.0) return UINT32_MAX;
-    return (uint32_t)d; // Zig @intFromFloat truncates (and panics out of range)
+// a config number as u32 in [lo, hi]: NaN is lo, huge values saturate (Zig main's toU32)
+static uint32_t to_u32(double d, uint32_t lo, uint32_t hi) {
+    if (!(d >= (double)lo)) return lo;
+    if (d >= (double)hi) return hi;
+    return (uint32_t)d;
 }
 
 static NSArray<NSString *> *parseArray(NSString *v) {
@@ -87,14 +88,19 @@ static NSArray<NSString *> *parseArray(NSString *v) {
 static BOOL duration(NSString *v, int64_t *out) {
     const char *s = v.UTF8String;
     char *end;
+    errno = 0;
     long long n = strtoll(s, &end, 10);
-    if (end != s && !*end) {
-        *out = n * 86400;
-        return YES;
+    int64_t d;
+    if (end != s && !*end && errno == 0) {
+        if (__builtin_mul_overflow((int64_t)n, (int64_t)86400, &d)) return NO;
+    } else if (end != s && !*end) {
+        return NO; // out of i64 range
+    } else {
+        d = VTParseDuration(v);
+        if (d < 0) return NO;
     }
-    int64_t d = VTParseDuration(v);
-    if (d < 0) return NO;
-    *out = d;
+    // now - retention must not overflow
+    *out = d < 0 ? 0 : d > VT_SANE_LIMIT ? VT_SANE_LIMIT : d;
     return YES;
 }
 
@@ -162,10 +168,10 @@ static BOOL duration(NSString *v, int64_t *out) {
                 _dataDir = expand(val);
             } else if (K("interval")) {
                 NUM();
-                _interval = to_u32(d < 1 ? 1 : d);
+                _interval = to_u32(d, 1, 3600);
             } else if (K("fsync_seconds")) {
                 NUM();
-                _fsyncSeconds = to_u32(d < 1 ? 1 : d);
+                _fsyncSeconds = to_u32(d, 1, UINT32_MAX);
             } else if (K("price_per_kwh")) {
                 NUM();
                 _hasPrice = YES;
@@ -223,10 +229,10 @@ static BOOL duration(NSString *v, int64_t *out) {
             else if (K("url")) _plug.url = val;
             else if (K("channel")) {
                 NUM();
-                _plug.channel = to_u32(d);
+                _plug.channel = to_u32(d, 0, UINT32_MAX);
             } else if (K("interval")) {
                 NUM();
-                _plug.interval = to_u32(d < 1 ? 1 : d);
+                _plug.interval = to_u32(d, 1, UINT32_MAX);
             }
         }
 #undef K

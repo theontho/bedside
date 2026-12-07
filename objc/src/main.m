@@ -111,9 +111,9 @@ static int run(int argc, char **argv) {
     if ((v = [args opt:@"--interval"])) {
         char *e;
         long iv = strtol(v.UTF8String, &e, 10);
-        // Zig accepts 0 here and then divides by it
-        if (!*e && iv > 0 && iv < 86400) {
-            cfg.interval = (uint32_t)iv;
+        // as Zig main: a number is clamped to 1..3600, anything else keeps the config's
+        if (*v.UTF8String && !*e && iv >= 0 && iv <= (long)UINT32_MAX) {
+            cfg.interval = (uint32_t)(iv < 1 ? 1 : iv > 3600 ? 3600 : iv);
             VTTiers t = cfg.tiers;
             t.raw.interval = cfg.interval;
             cfg.tiers = t;

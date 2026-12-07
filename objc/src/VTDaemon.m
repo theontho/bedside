@@ -286,18 +286,23 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
         uint16_t n;
         if (!vt_i64(&r, &start) || !vt_i64(&r, &stop) || !vt_u32(&r, &step) || !vt_u16(&r, &n)) return "Corrupt";
         if (step < 1) step = 1;
-        // Zig computes stop - start unchecked: an extreme range panics it
-        if (!VT_SANE_TIME(start) || !VT_SANE_TIME(stop) || stop <= start || vt_div_floor(stop - start, step) > 200000) return "BadRange";
-        // bound the response (16 bytes per bucket per series) by the protocol's
-        // 16 MiB frame limit before allocating anything
-        if ((uint64_t)vt_div_floor(stop - start + step - 1, step) * n > 1000000) return "TooLarge";
         NSMutableArray<NSData *> *names = [NSMutableArray arrayWithCapacity:n];
+        uint64_t nameBytes = 0;
         for (uint16_t i = 0; i < n; i++) {
             const uint8_t *p;
             size_t nl;
             if (!vt_str16(&r, &p, &nl)) return "Corrupt";
             [names addObject:[NSData dataWithBytes:p length:nl]];
+            nameBytes += nl;
         }
+        // as Zig main's checkQuery: sane times, at most 200 000 buckets, and an
+        // answer that fits in one frame (16 bytes per bucket per series)
+        if (!VT_SANE_TIME(start) || !VT_SANE_TIME(stop) || stop <= start) return "BadRange";
+        uint64_t span = (uint64_t)(stop - start);
+        if (span / step > 200000) return "BadRange";
+        uint64_t nb = (span + step - 1) / step;
+        uint64_t size = 1 + 8 + 4 + 4 + 2 + 3 + 2 + nameBytes + (uint64_t)n * (2 + 4 + nb * 16);
+        if (size > VT_PROTO_MAX_FRAME) return "TooLarge";
         VTEncodeResult(c->out, [_db query:names start:start end:stop step:step]);
         return NULL;
     }

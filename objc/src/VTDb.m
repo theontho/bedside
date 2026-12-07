@@ -202,7 +202,7 @@ typedef struct {
             size_t nameLen;
             if (!vt_varint(&pr, &id) || !vt_varint(&pr, &scale) || !vt_str(&pr, &name, &nameLen)) break;
             if (id != nmap) break;
-            uint32_t rid = [_registry addBytes:name length:nameLen scale:(uint32_t)(scale < (1u << 30) ? scale : (1u << 30))];
+            uint32_t rid = [_registry addBytes:name length:nameLen scale:(uint32_t)(scale < 1 ? 1 : scale < (1u << 30) ? scale : (1u << 30))];
             [mapData appendBytes:&rid length:sizeof rid];
             int64_t zero = 0;
             [prevData appendBytes:&zero length:sizeof zero];

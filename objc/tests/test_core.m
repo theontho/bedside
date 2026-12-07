@@ -298,6 +298,18 @@ TEST(config_parse) {
     CHECK_STR(c.listen[1], @"5.6.7.8:1");
     CHECK_STR([c addressOfHost:@"nas"], @"100.1.1.1:7777");
     CHECK_EQ(c.plug.channel, UINT32_MAX);
+    // Zig main: out-of-range numbers saturate instead of panicking
+    VTConfig *x = [VTConfig new];
+    CHECK([x applyText:@"interval = 1e30\nfsync_seconds = nan\n[retention]\nraw = 999999999y\n1m = -106751991167300\n[plug]\nchannel = -3\ninterval = inf\n"]);
+    CHECK_EQ(x.interval, 3600);
+    CHECK_EQ(x.fsyncSeconds, 1);
+    CHECK_EQ(x.plug.channel, 0);
+    CHECK_EQ(x.plug.interval, UINT32_MAX);
+    CHECK_EQ(x.tiers.m1.retention, 0);
+    CHECK(![[VTConfig new] applyText:@"[retention]\nraw = 999999999999999999"]);
+    CHECK([x applyText:@"interval = 2.5\nfsync_seconds = 1e10"]);
+    CHECK_EQ(x.interval, 2);
+    CHECK_EQ(x.fsyncSeconds, UINT32_MAX);
     CHECK(![[VTConfig new] applyText:@"no equals sign"]);
     CHECK(![[VTConfig new] applyText:@"interval = abc"]);
     CHECK(![[VTConfig new] applyText:@"[retention]\nraw = forever"]);
@@ -356,6 +368,8 @@ TEST(json_and_energy) {
 TEST(job_files) {
     CHECK_STR(VTMonthName(1796594400), @"2026-12");
     CHECK_STR(VTMonthName(-5), @"1970-01");
+    CHECK_STR(VTMonthName(INT64_MIN), @"1970-01");
+    CHECK_STR(VTMonthName(INT64_MAX), @"9999-12");
     CHECK_EQ(VTMonthStart(2026, 12), 1796083200);
     NSData *s = VTJobsLeasesSlice(VTBytes(@"{\"x\":1,\"leases\" : [{\"id\":\"L1\",\"n\":\"]\"}],\"y\":[]}"));
     CHECK([s isEqualToData:VTBytes(@"[{\"id\":\"L1\",\"n\":\"]\"}]")]);
