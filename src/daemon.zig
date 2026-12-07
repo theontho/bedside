@@ -206,6 +206,10 @@ pub const Daemon = struct {
     last_info_ns: u64 = 0,
     ticks: u64 = 0,
     sample_ns_total: u64 = 0,
+    /// TCP listen addresses that failed to bind (e.g. at boot before the
+    /// tailnet address exists, or port in use); retried every 30 s.
+    pending_listen: std.ArrayList([]const u8) = .empty,
+    last_listen_try_ns: u64 = 0,
 
     pub fn init(d: *Daemon, gpa: Allocator, cfg: *config.Config) !void {
         d.* = .{
@@ -263,8 +267,11 @@ pub const Daemon = struct {
             if (e == error.AlreadyRunning) return e;
         };
         for (d.cfg.listen) |addr| d.server.listenTcp(addr) catch |e| {
-            sys.eprint("vitals: cannot listen on {s}: {s}\n", .{ addr, @errorName(e) });
+            sys.eprint("vitals: cannot listen on {s}: {s}; retrying every 30 s\n", .{ addr, @errorName(e) });
+            try d.pending_listen.append(d.gpa, addr);
         };
+        defer d.pending_listen.deinit(d.gpa);
+        d.last_listen_try_ns = sys.monoNs();
         // prime rate counters
         d.sample.reset(d.reg.count(), now);
         try d.col.sample(&d.sample);
@@ -309,6 +316,17 @@ pub const Daemon = struct {
         d.db.sync();
     }
 
+    fn retryListeners(d: *Daemon) void {
+        var i: usize = 0;
+        while (i < d.pending_listen.items.len) {
+            const addr = d.pending_listen.items[i];
+            if (d.server.listenTcp(addr)) {
+                sys.eprint("vitals: now listening on {s}\n", .{addr});
+                _ = d.pending_listen.swapRemove(i);
+            } else |_| i += 1;
+        }
+    }
+
     fn tick(d: *Daemon, t: i64) !void {
         const t0 = sys.monoNs();
         d.sample.reset(d.reg.count(), t);
@@ -318,6 +336,10 @@ pub const Daemon = struct {
         try d.db.append(t, d.sample.vals.items);
         d.sample_ns_total += sys.monoNs() - t0;
         d.ticks += 1;
+        if (d.pending_listen.items.len > 0 and sys.monoNs() - d.last_listen_try_ns >= 30 * std.time.ns_per_s) {
+            d.last_listen_try_ns = sys.monoNs();
+            d.retryListeners();
+        }
         if (sys.monoNs() - d.last_info_ns > 60 * std.time.ns_per_s) {
             d.buildInfo() catch {};
             d.last_info_ns = sys.monoNs();
