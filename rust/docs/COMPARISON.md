@@ -164,6 +164,8 @@ Found in the third round (catch-up to `main`):
 | # | bug | class | found by | would Rust catch it? |
 |---|---|---|---|---|
 | 15 | `fleet.zig` `onTop` cuts the busiest process's name with `tui.ucut(name, 32)`, which counts **code points**, then copies that many **bytes** into the 32-byte `top_name`. Zig's own daemon caps names at 32 bytes, but any other daemon (a port, or a hostile one over TCP) can send a longer multi-byte name: 20 × `Ä` (40 bytes) kills the installed Zig TUI's fleet view with `panic: index out of bounds: index 40, len 32` (reproduced with a fake daemon); vitals-rs shows the fleet normally. | buffer overflow, from remote input | porting `onTop` (the Rust `String` made the byte/char distinction explicit) | **Yes**: slicing a `String` is bounds-checked and the port uses `ucut` into an owned `String`. |
+| 16 | `setStatus` formats into a 128-byte buffer and drops the whole message when it does not fit (`bufPrint(...) catch ""`), so "cannot connect to …" disappears for a long address (the harness's `host-unknown` difference, Z6). | fixed-size buffer | the harness difference, traced while porting | Partly: idiomatic Rust formats into a `String`. |
+| 17 | Fleet duplicate detection depends on arrival order: `markDup` checks a host only when its own info arrives, against hosts listed before it, so if the later entry answers first the machine shows twice. | logic / race | 54 of 3162 dump comparisons under load | No. vitals-rs happened to re-check all hosts after each frame. |
 
 ### Bugs in the Rust port, and how they were found
 
@@ -331,6 +333,12 @@ same moment against the same daemon:
 After porting a758771 the mac was compared again at 160x40, 80x40, 60x40,
 40x40, 30x40 and 160x12 against both the Zig and the Rust daemon
 (Zig built at a758771): identical.
+
+After the catch-up to `main` (process and sensors boxes, mouse, pages),
+`--dump` was compared against a fake daemon that also answers the process
+and sensor requests: 434 of 434 cases identical on the mac and 3108 of
+3162 on lin-big-omarchy, where the 54 differences are Zig bug 17 (a race
+in fleet duplicate detection). See parity/REPORT.md, "Rust catch-up".
 
 Two things had to change to get there:
 
