@@ -45,6 +45,8 @@ proc parseU64(s: string, dflt: uint64): uint64 =
   try: uint64(parseBiggestUInt(s)) except ValueError: dflt
 
 proc main(): int =
+  # the RAPL helper and sockets: a closed pipe must not kill any command
+  signal(SIGPIPE, SIG_IGN)
   let argv = commandLineParams()
   let args = Args(list: argv)
   if args.flag("-h") or args.flag("--help"):

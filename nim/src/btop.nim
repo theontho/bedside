@@ -220,8 +220,8 @@ proc track(app: App, name: string): Src =
 type Reg = object
   ## Writes clipped to a rectangle; a write that starts outside it counts
   ## in Screen.clipped (layout tests require none).
-  s: Screen
-  r: Rect
+  s*: Screen
+  r*: Rect
 
 proc put(g: Reg, x, y: int, ch: uint32, sty: Style) =
   if x >= g.r.w or y >= g.r.h:
