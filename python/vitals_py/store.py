@@ -1,0 +1,579 @@
+"""Chunk files, rollup tiers, retention and range queries (docs/FORMAT.md)."""
+from __future__ import annotations
+
+import os
+import struct
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+
+from . import util
+from .codec import MISSING, Corrupt, Reader, crc32, dec, decode_column, enc, encode_column, put_str, put_varint
+from .util import I64_MAX, I64_MIN, round_half_away, sane_time, sat64, sat_i64
+
+MAGIC = b"VTLC"
+VERSION = 1
+RAW, ROLLUP = 0, 1
+COL_N, COL_MIN, COL_AVG, COL_MAX = 0, 1, 2, 3
+HEADER_LEN = 28
+
+_HDR = struct.Struct("<4sHBBqIII")
+
+
+@dataclass
+class Tier:
+    name: str
+    interval: int
+    chunk_secs: int
+    retention: int
+
+    def slots(self) -> int:
+        return self.chunk_secs // self.interval
+
+    def chunk_start(self, ts: int) -> int:
+        return ts - ts % self.chunk_secs
+
+
+@dataclass
+class Tiers:
+    raw: Tier = field(default_factory=lambda: Tier("raw", 1, 3600, 30 * 86400))
+    m1: Tier = field(default_factory=lambda: Tier("1m", 60, 86400, 2 * 365 * 86400))
+    m15: Tier = field(default_factory=lambda: Tier("15m", 900, 7 * 86400, 10 * 365 * 86400))
+
+    def rollups(self) -> tuple[Tier, Tier]:
+        return (self.m1, self.m15)
+
+    def all(self) -> tuple[Tier, Tier, Tier]:
+        return (self.raw, self.m1, self.m15)
+
+
+# ---------------------------------------------------------------- writer
+
+class ChunkWriter:
+    def __init__(self, kind: int, start: int, interval: int, slots: int) -> None:
+        self.out = bytearray(_HDR.pack(MAGIC, VERSION, kind, 0, start, interval, slots, 0))
+        self.ncols = 1 if kind == RAW else 4
+        self.nseries = 0
+
+    def add_series(self, name: str, scale: int, cols: Sequence[Sequence[int]]) -> None:
+        assert len(cols) == self.ncols
+        body = bytearray()
+        for c in cols:
+            encode_column(body, c)
+        out = self.out
+        put_str(out, enc(name))
+        put_varint(out, scale)
+        out.append(self.ncols)
+        put_varint(out, len(body))
+        out += body
+        self.nseries += 1
+
+    def finish(self) -> bytearray:
+        struct.pack_into("<I", self.out, 24, self.nseries)
+        self.out += struct.pack("<I", crc32(self.out))
+        return self.out
+
+
+# ---------------------------------------------------------------- reader
+
+@dataclass
+class Entry:
+    name: str
+    scale: int
+    ncols: int
+    body: memoryview
+
+
+class ChunkReader:
+    def __init__(self, data: bytes) -> None:
+        if len(data) < HEADER_LEN + 4 or data[:4] != MAGIC:
+            raise Corrupt()
+        body = memoryview(data)[: len(data) - 4]
+        if crc32(body) != struct.unpack_from("<I", data, len(data) - 4)[0]:
+            raise Corrupt()
+        _, ver, kind, _, start, interval, slots, nseries = _HDR.unpack_from(data, 0)
+        if ver != VERSION or kind > 1:
+            raise Corrupt()
+        if interval == 0 or slots == 0 or slots > 1 << 20:
+            raise Corrupt()
+        self.kind = kind
+        self.start = start
+        self.interval = interval
+        self.slots = slots
+        self.nseries = nseries
+        self.r = Reader(body, HEADER_LEN)
+        self.seen = 0
+
+    def next(self) -> Entry | None:
+        if self.seen >= self.nseries:
+            return None
+        r = self.r
+        name = dec(r.str())
+        scale = r.varint()
+        ncols = r.byte()
+        blen = r.varint()
+        if blen > r.rest():
+            raise Corrupt()
+        p = r.skip(blen)
+        body = r.data[p:p + blen]
+        self.seen += 1
+        if ncols != (1 if self.kind == RAW else 4):
+            raise Corrupt()
+        return Entry(name, min(scale, 0xFFFFFFFF), ncols, body)  # type: ignore[arg-type]
+
+    def entries(self) -> list[Entry]:
+        """Entries until the end or the first corrupt one."""
+        out: list[Entry] = []
+        while True:
+            try:
+                e = self.next()
+            except Corrupt:
+                return out
+            if e is None:
+                return out
+            out.append(e)
+
+    def end(self) -> int:
+        e: int = self.start + self.slots * self.interval
+        return e
+
+
+def decode_entry(e: Entry, slots: int) -> list[list[int]]:
+    r = Reader(e.body)
+    return [decode_column(r, slots) for _ in range(e.ncols)]
+
+
+# ---------------------------------------------------------------- paths
+
+def tier_dir(root: str, tier: str) -> str:
+    return f"{root}/{tier}"
+
+
+def parse_chunk_name(name: str) -> int | None:
+    if not name.endswith(".vch"):
+        return None
+    s = name[:-4]
+    # std.fmt.parseInt(i64): optional sign then digits (and '_' between digits)
+    body = s[1:] if s[:1] in ("+", "-") else s
+    if not body or not body.isascii():
+        return None
+    if body[0] == "_" or body[-1] == "_" or "__" in body:
+        return None
+    digits = body.replace("_", "")
+    if not digits.isdigit():
+        return None
+    v = int(digits)
+    if s[0] == "-":
+        v = -v
+    if v < I64_MIN or v > I64_MAX:
+        return None
+    return v
+
+
+def list_chunks(d: str) -> list[int]:
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return []
+    out = [s for s in (parse_chunk_name(n) for n in names) if s is not None]
+    out.sort()
+    return out
+
+
+def chunk_path(d: str, start: int) -> str:
+    return f"{d}/{start}.vch"
+
+
+def read_chunk(d: str, start: int) -> bytes:
+    return util.read_file(chunk_path(d, start), 256 << 20)
+
+
+def preserve_corrupt(d: str, start: int) -> None:
+    try:
+        os.rename(chunk_path(d, start), f"{d}/{start}.vch.bad")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- rollups
+
+def rescale(v: int, frm: int, to: int) -> int:
+    if frm == to:
+        return v
+    try:
+        f = float(v) * float(to) / float(frm)
+    except ZeroDivisionError:
+        # Zig: x / 0.0 is +-inf (or NaN for 0)
+        f = float("nan") if v == 0 else (float("inf") if v > 0 else float("-inf"))
+    return sat_i64(round_half_away(f))
+
+
+@dataclass
+class RawSeries:
+    name: str
+    scale: int
+    vals: Sequence[int]
+
+
+def _open_old(d: str, cstart: int, tier: Tier) -> ChunkReader | None:
+    try:
+        data = read_chunk(d, cstart)
+    except OSError:
+        return None
+    try:
+        old = ChunkReader(data)
+    except Corrupt:
+        preserve_corrupt(d, cstart)
+        return None
+    if old.slots != tier.slots() or old.interval != tier.interval or old.start != cstart or old.kind != ROLLUP:
+        preserve_corrupt(d, cstart)
+        return None
+    return old
+
+
+def _bucketize(cols: list[list[int]], cstart: int, interval: int, vals: Sequence[int], raw_start: int,
+               raw_interval: int, to_scale: int, from_scale: int) -> None:
+    slots = len(cols[0])
+    i = 0
+    nv = len(vals)
+    cn, cmin, cavg, cmax = cols
+    while i < nv:
+        t = raw_start + i * raw_interval
+        b_i = (t - cstart) // interval
+        b_end_t = cstart + (b_i + 1) * interval
+        n = 0
+        lo = I64_MAX
+        hi = I64_MIN
+        s = 0
+        while i < nv and raw_start + i * raw_interval < b_end_t:
+            v = vals[i]
+            i += 1
+            if v == MISSING:
+                continue
+            n += 1
+            if v < lo:
+                lo = v
+            if v > hi:
+                hi = v
+            s += v
+        if b_i < 0 or b_i >= slots or n == 0:
+            continue
+        avg = (s * 2 + n) // (2 * n)
+        cn[b_i] = n
+        cmin[b_i] = rescale(lo, from_scale, to_scale)
+        cavg[b_i] = rescale(avg, from_scale, to_scale)
+        cmax[b_i] = rescale(hi, from_scale, to_scale)
+
+
+def rollup_into(root: str, tier: Tier, raw_start: int, raw_interval: int, raw: Sequence[RawSeries]) -> None:
+    """Merge buckets from a raw window into the tier chunk; rewrite it atomically."""
+    d = tier_dir(root, tier.name)
+    util.mkdirp(d)
+    cstart = tier.chunk_start(raw_start)
+    slots = tier.slots()
+    old = _open_old(d, cstart, tier)
+    w = ChunkWriter(ROLLUP, cstart, tier.interval, slots)
+    used = [False] * len(raw)
+    if old is not None:
+        while True:
+            try:
+                e = old.next()
+            except Corrupt:
+                break
+            if e is None:
+                break
+            try:
+                cols = decode_entry(e, slots)
+            except Corrupt:
+                continue
+            for i, rs in enumerate(raw):
+                if not used[i] and rs.name == e.name:
+                    used[i] = True
+                    _bucketize(cols, cstart, tier.interval, rs.vals, raw_start, raw_interval, e.scale, rs.scale)
+                    break
+            w.add_series(e.name, e.scale, cols)
+    for i, rs in enumerate(raw):
+        if used[i]:
+            continue
+        if all(v == MISSING for v in rs.vals):
+            continue
+        cols = [[MISSING] * slots for _ in range(4)]
+        _bucketize(cols, cstart, tier.interval, rs.vals, raw_start, raw_interval, rs.scale, rs.scale)
+        w.add_series(rs.name, rs.scale, cols)
+    util.write_atomic(d, f"{cstart}.vch", w.finish())
+
+
+@dataclass
+class BucketSeries:
+    """Pre-aggregated buckets (e.g. imported rollups); n <= 0 means absent."""
+    name: str
+    scale: int
+    start: int
+    interval: int
+    n: Sequence[int]
+    min: Sequence[int]
+    avg: Sequence[int]
+    max: Sequence[int]
+
+
+def _combine(cols: list[list[int]], cstart: int, interval: int, bs: BucketSeries, to_scale: int) -> bool:
+    slots = len(cols[0])
+    cend = cstart + slots * interval
+    if not sane_time(bs.start):
+        return False
+    sums: dict[int, float] = {}
+    touched = False
+    cn, cmin, cavg, cmax = cols
+    for i, n in enumerate(bs.n):
+        if n <= 0:
+            continue
+        t = bs.start + i * bs.interval
+        if t < cstart or t >= cend:
+            continue
+        b = (t - cstart) // interval
+        if b not in sums:
+            sums[b] = 0.0
+            cn[b] = 0
+            cmin[b] = I64_MAX
+            cmax[b] = I64_MIN
+        cn[b] = sat64(cn[b] + n)
+        cmin[b] = min(cmin[b], rescale(bs.min[i], bs.scale, to_scale))
+        cmax[b] = max(cmax[b], rescale(bs.max[i], bs.scale, to_scale))
+        sums[b] += float(rescale(bs.avg[i], bs.scale, to_scale)) * float(n)
+        touched = True
+    for b, sm in sums.items():
+        cavg[b] = sat_i64(round_half_away(sm / float(cn[b])))
+    return touched
+
+
+def merge_buckets(root: str, tier: Tier, inp: Sequence[BucketSeries]) -> None:
+    """Fold pre-aggregated buckets into the tier chunks they fall in."""
+    if not inp:
+        return
+    d = tier_dir(root, tier.name)
+    util.mkdirp(d)
+    lo = I64_MAX
+    hi = I64_MIN
+    for bs in inp:
+        if len(bs.n) == 0 or not sane_time(bs.start):
+            continue
+        lo = min(lo, tier.chunk_start(bs.start))
+        hi = max(hi, tier.chunk_start(sat64(bs.start + sat64((len(bs.n) - 1) * bs.interval))))
+    if lo > hi:
+        return
+    slots = tier.slots()
+    cstart = lo
+    while cstart <= hi:
+        old = _open_old(d, cstart, tier)
+        w = ChunkWriter(ROLLUP, cstart, tier.interval, slots)
+        used = [False] * len(inp)
+        anyw = False
+        if old is not None:
+            while True:
+                try:
+                    e = old.next()
+                except Corrupt:
+                    break
+                if e is None:
+                    break
+                try:
+                    cols = decode_entry(e, slots)
+                except Corrupt:
+                    continue
+                for i, bs in enumerate(inp):
+                    if not used[i] and bs.name == e.name:
+                        used[i] = True
+                        _combine(cols, cstart, tier.interval, bs, e.scale)
+                w.add_series(e.name, e.scale, cols)
+                anyw = True
+        for i, bs in enumerate(inp):
+            if used[i]:
+                continue
+            cols = [[MISSING] * slots for _ in range(4)]
+            if not _combine(cols, cstart, tier.interval, bs, bs.scale):
+                continue
+            w.add_series(bs.name, bs.scale, cols)
+            anyw = True
+        if anyw:
+            util.write_atomic(d, f"{cstart}.vch", w.finish())
+        cstart += tier.chunk_secs
+
+
+# ---------------------------------------------------------------- retention
+
+def apply_retention(root: str, tier: Tier, now: int) -> int:
+    d = tier_dir(root, tier.name)
+    removed = 0
+    for s in list_chunks(d):
+        if sat64(s + tier.chunk_secs) <= now - tier.retention:
+            try:
+                os.unlink(chunk_path(d, s))
+            except OSError:
+                pass
+            removed += 1
+    return removed
+
+
+# ---------------------------------------------------------------- queries
+
+class SeriesResult:
+    """Buckets as parallel lists: n, min, max (stored ints) and sum (float)."""
+
+    __slots__ = ("name", "scale", "n", "mn", "mx", "sm")
+
+    def __init__(self, name: str, nb: int) -> None:
+        self.name = name
+        self.scale = 0
+        self.n = [0] * nb
+        self.mn = [I64_MAX] * nb
+        self.mx = [I64_MIN] * nb
+        self.sm = [0.0] * nb
+
+    def add_raw(self, b: int, v: int) -> None:
+        self.n[b] += 1
+        if v < self.mn[b]:
+            self.mn[b] = v
+        if v > self.mx[b]:
+            self.mx[b] = v
+        self.sm[b] += float(v)
+
+    def add_rollup(self, b: int, n: int, lo: int, mean: int, hi: int) -> None:
+        self.n[b] = sat64(self.n[b] + n)
+        if lo < self.mn[b]:
+            self.mn[b] = lo
+        if hi > self.mx[b]:
+            self.mx[b] = hi
+        self.sm[b] += float(mean) * float(n)
+
+    def avg(self, b: int) -> float | None:
+        n = self.n[b]
+        if n == 0:
+            return None
+        return self.sm[b] / float(n)
+
+
+class Result:
+    def __init__(self, names: Sequence[str], start: int, end: int, step_in: int, tier: str) -> None:
+        step = max(step_in, 1)
+        span = max(sat64(end - start), 0)
+        nb = span // step + (1 if span % step else 0)
+        self.start = start
+        self.step = step
+        self.nb = nb
+        self.tier = tier
+        self.series = [SeriesResult(n, nb) for n in names]
+
+    def find(self, name: str) -> SeriesResult | None:
+        for s in self.series:
+            if s.name == name:
+                return s
+        return None
+
+    def add_raw_slots(self, si: int, start: int, interval: int, vals: Sequence[int], scale: int, none: int = MISSING) -> None:
+        s = self.series[si]
+        if s.scale == 0:
+            s.scale = scale
+        rs = self.start
+        step = self.step
+        nb = self.nb
+        for i, v in enumerate(vals):
+            if v == MISSING or v == -2147483648 or v == none:
+                continue
+            t = sat64(start + sat64(i * interval))
+            if t < rs:
+                continue
+            off = t - rs
+            if off > I64_MAX:
+                continue
+            b = off // step
+            if b >= nb:
+                continue
+            s.add_raw(b, rescale(v, scale, s.scale))
+
+
+def pick_tier(tiers: Tiers, start: int, step: int, now: int) -> Tier:
+    alls = tiers.all()
+    for t in reversed(alls):
+        if t.interval <= step and start >= now - t.retention:
+            return t
+    for t in alls:
+        if start >= now - t.retention:
+            return t
+    return tiers.m15
+
+
+def query_files(root: str, tier: Tier, res: Result) -> None:
+    d = tier_dir(root, tier.name)
+    end = sat64(res.start + sat64(res.nb * res.step))
+    want = {s.name: i for i, s in reversed(list(enumerate(res.series)))}
+    for s in list_chunks(d):
+        if s >= end or sat64(s + tier.chunk_secs) <= res.start:
+            continue
+        try:
+            data = read_chunk(d, s)
+            cr = ChunkReader(data)
+        except (OSError, Corrupt):
+            continue
+        if not sane_time(cr.start):
+            continue
+        while True:
+            try:
+                e = cr.next()
+            except Corrupt:
+                break
+            if e is None:
+                break
+            si = want.get(e.name)
+            if si is None:
+                continue
+            slots = cr.slots
+            try:
+                cols = decode_entry(e, slots)
+            except Corrupt:
+                continue
+            sr = res.series[si]
+            if sr.scale == 0:
+                sr.scale = e.scale
+            # slot range inside [res.start, end)
+            cs = cr.start
+            iv = cr.interval
+            i0 = 0 if cs >= res.start else -(-(res.start - cs) // iv)
+            i1 = slots if cs + slots * iv <= end else max(0, -(-(end - cs) // iv))
+            step = res.step
+            rstart = res.start
+            esc = e.scale
+            ssc = sr.scale
+            same = esc == ssc
+            if cr.kind == RAW:
+                col = cols[0]
+                n_ = sr.n
+                mn = sr.mn
+                mx = sr.mx
+                sm = sr.sm
+                for i in range(i0, min(i1, slots)):
+                    v = col[i]
+                    if v == MISSING:
+                        continue
+                    b = (cs + i * iv - rstart) // step
+                    if b >= res.nb:
+                        continue
+                    if not same:
+                        v = rescale(v, esc, ssc)
+                    n_[b] += 1
+                    if v < mn[b]:
+                        mn[b] = v
+                    if v > mx[b]:
+                        mx[b] = v
+                    sm[b] += v
+            else:
+                cn, cmin, cavg, cmax = cols
+                for i in range(i0, min(i1, slots)):
+                    n = cn[i]
+                    if n == MISSING or n <= 0:
+                        continue
+                    b = (cs + i * iv - rstart) // step
+                    if b >= res.nb:
+                        continue
+                    if same:
+                        sr.add_rollup(b, n, cmin[i], cavg[i], cmax[i])
+                    else:
+                        sr.add_rollup(b, n, rescale(cmin[i], esc, ssc), rescale(cavg[i], esc, ssc), rescale(cmax[i], esc, ssc))
