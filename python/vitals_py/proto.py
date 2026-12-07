@@ -1,0 +1,256 @@
+"""Daemon wire protocol (read-only); docs/PROTOCOL.md.
+
+Frame: u32 LE length N, then N bytes: u8 type, payload. Strings: u16 LE length + bytes.
+"""
+from __future__ import annotations
+
+import errno
+import os
+import select
+import socket
+import struct
+from dataclasses import dataclass
+
+from .codec import Corrupt, Reader, dec, enc
+from .util import I32_MAX, I32_MIN, round_half_away, sat_i64
+
+MAX_FRAME = 16 << 20
+VERSION = 1
+PORT_DEFAULT = 7777
+NONE = I32_MIN
+
+REQ_INFO, REQ_SUBSCRIBE, REQ_QUERY, REQ_JOBS, REQ_JOB_SERIES = b"i", b"s", b"q", b"j", b"k"
+R_INFO, R_DIR, R_LIVE, R_RESULT, R_JOBS, R_ERR = ord("I"), ord("D"), ord("L"), ord("R"), ord("J"), ord("E")
+
+
+class ProtoError(Exception):
+    pass
+
+
+class ServerError(ProtoError):
+    pass
+
+
+class Closed(ProtoError):
+    pass
+
+
+class Timeout(ProtoError):
+    pass
+
+
+def frame(ty: int, payload: bytes | bytearray = b"") -> bytes:
+    return struct.pack("<IB", len(payload) + 1, ty) + bytes(payload)
+
+
+def begin(b: bytearray, ty: int) -> int:
+    at = len(b)
+    b += struct.pack("<IB", 0, ty)
+    return at
+
+
+def end(b: bytearray, at: int) -> None:
+    struct.pack_into("<I", b, at, len(b) - at - 4)
+
+
+def str16(b: bytearray, s: str | bytes) -> None:
+    raw = enc(s) if isinstance(s, str) else s
+    raw = raw[:65535]
+    b += struct.pack("<H", len(raw))
+    b += raw
+
+
+def read_str16(r: Reader) -> str:
+    return dec(r.take(r.u16()))
+
+
+def clamp32(v: int) -> int:
+    return I32_MIN + 1 if v < I32_MIN + 1 else (I32_MAX if v > I32_MAX else v)
+
+
+def encode_result(b: bytearray, res: object) -> None:
+    """Encode a store.Result as an 'R' frame."""
+    from .store import Result
+    assert isinstance(res, Result)
+    at = begin(b, R_RESULT)
+    b += struct.pack("<qII", res.start, res.step, res.nb)
+    str16(b, res.tier)
+    b += struct.pack("<H", len(res.series))
+    none4 = struct.pack("<iiii", 0, NONE, NONE, NONE)
+    pk = struct.Struct("<iiii").pack
+    for s in res.series:
+        str16(b, s.name)
+        b += struct.pack("<I", 1 if s.scale == 0 else s.scale)
+        parts = []
+        sn, mn, mx, sm = s.n, s.mn, s.mx, s.sm
+        for i in range(res.nb):
+            n = sn[i]
+            if n == 0:
+                parts.append(none4)
+            else:
+                parts.append(pk(min(n, I32_MAX), clamp32(mn[i]), clamp32(sat_i64(round_half_away(sm[i] / float(n)))), clamp32(mx[i])))
+        b += b"".join(parts)
+    end(b, at)
+
+
+@dataclass
+class RSeries:
+    name: str
+    scale: int
+    n: list[int]
+    min: list[int]
+    avg: list[int]
+    max: list[int]
+
+
+@dataclass
+class RFrame:
+    start: int
+    step: int
+    nb: int
+    tier: str
+    series: list[RSeries]
+
+    def find(self, name: str) -> RSeries | None:
+        for s in self.series:
+            if s.name == name:
+                return s
+        return None
+
+
+def decode_result(payload: bytes) -> RFrame:
+    r = Reader(payload)
+    start = r.i64()
+    step = r.u32()
+    nb = r.u32()
+    tier = read_str16(r)
+    ns = r.u16()
+    out: list[RSeries] = []
+    for _ in range(ns):
+        name = read_str16(r)
+        scale = r.u32()
+        if nb * 16 > r.rest():
+            raise Corrupt()
+        p = r.skip(nb * 16)
+        vals = struct.unpack_from("<%di" % (nb * 4), r.data, p)
+        out.append(RSeries(name, scale, list(vals[0::4]), list(vals[1::4]), list(vals[2::4]), list(vals[3::4])))
+    return RFrame(start, step, nb, tier, out)
+
+
+def encode_query(start: int, stop: int, step: int, names: list[str]) -> bytes:
+    b = bytearray()
+    at = begin(b, ord("q"))
+    b += struct.pack("<qqIH", start, stop, step, len(names))
+    for n in names:
+        str16(b, n)
+    end(b, at)
+    return bytes(b)
+
+
+# ---------------------------------------------------------------- connections
+
+def connect(addr: str, timeout_ms: int = 3000) -> socket.socket:
+    """Connect to "unix:/path", "/path" or "host:port" (default port 7777)."""
+    path = addr[5:] if addr.startswith("unix:") else addr
+    if path and path[0] in "/.":
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(path)
+        except OSError:
+            s.close()
+            raise ProtoError("Connect")
+        return s
+    host, port = addr, "7777"
+    i = addr.rfind(":")
+    if i >= 0:
+        host, port = addr[:i], addr[i + 1:]
+    host = host.strip("[]")
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        raise ProtoError("Resolve")
+    for fam, ty, pr, _, sa in infos:
+        s = socket.socket(fam, ty, pr)
+        s.setblocking(False)
+        try:
+            rc = s.connect_ex(sa)
+            if rc == 0:
+                s.setblocking(True)
+                return s
+            if rc in (errno.EINPROGRESS, errno.EWOULDBLOCK):
+                _, w, _ = select.select([], [s], [], timeout_ms / 1000)
+                if w and s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+                    s.setblocking(True)
+                    return s
+        except OSError:
+            pass
+        s.close()
+    raise ProtoError("Connect")
+
+
+class Conn:
+    """Blocking frame reader for clients."""
+
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.fd = sock.fileno()
+        self.buf = bytearray()
+        self.start = 0
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def send(self, data: bytes | bytearray) -> None:
+        self.sock.sendall(data)
+
+    def poll(self) -> tuple[int, bytes] | None:
+        """Next complete buffered frame (type, payload), or None."""
+        b = self.buf
+        st = self.start
+        if len(b) - st < 4:
+            return None
+        n = b[st] | (b[st + 1] << 8) | (b[st + 2] << 16) | (b[st + 3] << 24)
+        if n == 0 or n > MAX_FRAME:
+            raise Corrupt()
+        if len(b) - st < 4 + n:
+            return None
+        self.start = st + 4 + n
+        return b[st + 4], bytes(b[st + 5:st + 4 + n])
+
+    def fill(self, timeout_ms: int) -> bool:
+        """Read more bytes; False on EOF. Raises Timeout."""
+        if self.start > 0:
+            del self.buf[: self.start]
+            self.start = 0
+        try:
+            r, _, _ = select.select([self.fd], [], [], timeout_ms / 1000 if timeout_ms >= 0 else None)
+        except InterruptedError:
+            raise ProtoError("Interrupted")
+        if not r:
+            raise Timeout()
+        try:
+            data = os.read(self.fd, 262144)
+        except OSError:
+            return False
+        if not data:
+            return False
+        self.buf += data
+        return True
+
+    def await_frame(self, want: int, timeout_ms: int) -> bytes:
+        while True:
+            while True:
+                f = self.poll()
+                if f is None:
+                    break
+                if f[0] == want:
+                    return f[1]
+                if f[0] == R_ERR:
+                    from .util import eprint
+                    eprint("vitals: server error: " + dec(f[1]) + "\n")
+                    raise ServerError(dec(f[1]))
+            if not self.fill(timeout_ms):
+                raise Closed()
