@@ -171,6 +171,9 @@ pub const Mac = struct {
     power_ids: [5]u32 = undefined,
     // temperatures
     hid: ?d.Hid = null,
+    /// SystemConfiguration, loaded on the first interface scan and kept
+    sc: ?d.SC = null,
+    sc_tried: bool = false,
     hid_client: ?*anyopaque = null,
     hid_services: ?d.CFArrayRef = null,
     temps: [max_temps]Temp = undefined,
@@ -384,6 +387,8 @@ pub const Mac = struct {
         m.gpa.free(m.rtbuf);
         m.pids.deinit(m.gpa);
         m.smc_list.deinit(m.gpa);
+        // mach_host_self() returned a send right
+        _ = d.mach_port_deallocate(d.mach_task_self(), m.host);
     }
 
     // ------------------------------------------------------------ setup
@@ -491,7 +496,11 @@ pub const Mac = struct {
         var nwifi: usize = 0;
         var ether: [8]Name = undefined;
         var nether: usize = 0;
-        if (d.SC.load()) |sc| if (sc.copyAll()) |all| {
+        if (!m.sc_tried) {
+            m.sc_tried = true;
+            m.sc = d.SC.load();
+        }
+        if (m.sc) |sc| if (sc.copyAll()) |all| {
             defer d.CFRelease(all);
             for (0..@intCast(d.CFArrayGetCount(all))) |i| {
                 const ifc = d.CFArrayGetValueAtIndex(all, @intCast(i)) orelse continue;
@@ -679,9 +688,9 @@ pub const Mac = struct {
             m.readFans();
             m.batt_w_last = m.batteryWatts();
         }
-        for (0..m.nfans) |k| if (m.fan_last[k]) |v| s.set(m.fan_ids[k], @intFromFloat(@round(v)));
+        for (0..m.nfans) |k| if (m.fan_last[k]) |v| s.setF(m.fan_ids[k], 1, v);
         if (m.batt_w_id) |bid| if (m.batt_w_last) |w| s.setF(bid, 10, w);
-        for (m.temp_last, 0..) |t, i| if (t) |v| s.set(m.id.t[i], @intFromFloat(@round(v)));
+        for (m.temp_last, 0..) |t, i| if (t) |v| s.setF(m.id.t[i], 1, v);
         mark(7, &pt);
         if (m.thermal_token) |tok| {
             var st: u64 = 0;
@@ -938,7 +947,7 @@ pub const Mac = struct {
     fn initFans(m: *Mac) void {
         const sm = &(m.smc orelse return);
         var n: usize = 0;
-        if (sm.keyInfo(d.fourcc("FNum"))) |inf| n = @intFromFloat(sm.readValue(d.fourcc("FNum"), inf) orelse 0);
+        if (sm.keyInfo(d.fourcc("FNum"))) |inf| n = sys.clampUsize(sm.readValue(d.fourcc("FNum"), inf) orelse 0, max_fans);
         for (0..@min(n, max_fans)) |i| {
             var kb: [4]u8 = undefined;
             _ = std.fmt.bufPrint(&kb, "F{d}Ac", .{i}) catch continue;
@@ -1096,6 +1105,12 @@ pub const Mac = struct {
         if (m.battery(s)) |b| try b.write(out);
     }
 
+    /// A HID temperature worth keeping: NaN fails every comparison, so it
+    /// is tested the positive way (it reached @intFromFloat before).
+    fn plausibleTemp(v: f64) bool {
+        return v > 0 and v <= 150;
+    }
+
     fn readTemps(m: *Mac) void {
         const h = m.hid orelse return;
         var sum: [4]f64 = @splat(0);
@@ -1105,7 +1120,7 @@ pub const Mac = struct {
             const ev = h.serviceCopyEvent(t.svc, 15, 0, 0) orelse continue;
             defer d.CFRelease(ev);
             const v = h.eventGetFloatValue(ev, 15 << 16);
-            if (v <= 0 or v > 150) continue;
+            if (!plausibleTemp(v)) continue;
             const k = @intFromEnum(t.kind);
             sum[k] += v;
             cnt[k] += 1;
@@ -1225,4 +1240,18 @@ test "classifyTemp" {
     try std.testing.expectEqual(TempKind.cpu, classifyTemp("pACC MTR Temp Sensor4").?);
     try std.testing.expectEqual(TempKind.gpu, classifyTemp("GPU MTR Temp Sensor1").?);
     try std.testing.expectEqual(TempKind.batt, classifyTemp("gas gauge battery").?);
+}
+
+test "NaN temperatures are not plausible" {
+    // regression: NaN passed `v <= 0 or v > 150` and reached @intFromFloat
+    try std.testing.expect(!Mac.plausibleTemp(std.math.nan(f64)));
+    try std.testing.expect(!Mac.plausibleTemp(std.math.inf(f64)));
+    try std.testing.expect(!Mac.plausibleTemp(0));
+    try std.testing.expect(Mac.plausibleTemp(45.5));
+    // and a NaN that still got through is not stored
+    var smp = series.Sample.init(std.testing.allocator);
+    defer smp.deinit();
+    smp.reset(1, 0);
+    smp.setF(0, 1, std.math.nan(f64));
+    try std.testing.expectEqual(codec.MISSING, smp.get(0));
 }
