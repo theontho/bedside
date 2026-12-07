@@ -252,6 +252,8 @@ test {
     _ = @import("plug.zig");
     _ = @import("import.zig");
     _ = @import("report.zig");
+    _ = @import("daemon.zig");
+    _ = @import("status.zig");
     if (@import("sys.zig").is_macos) _ = @import("collect_macos.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");
 }
