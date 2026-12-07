@@ -182,16 +182,19 @@ func parseArray(v string) []string {
 }
 
 func duration(v string) (int64, error) {
+	var d int64
 	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 		if n > math.MaxInt64/86400 || n < math.MinInt64/86400 {
 			return 0, ErrBadConfig
 		}
-		return n * 86400, nil
+		d = n * 86400
+	} else if x, ok := sys.ParseDuration(v); ok {
+		d = x
+	} else {
+		return 0, ErrBadConfig
 	}
-	if d, ok := sys.ParseDuration(v); ok {
-		return d, nil
-	}
-	return 0, ErrBadConfig
+	// now - retention must not overflow
+	return min(max(d, 0), sys.SaneTime), nil
 }
 
 func num(v string) (float64, error) {
@@ -202,15 +205,14 @@ func num(v string) (float64, error) {
 	return f, nil
 }
 
-// u32 converts a config number to a u32 >= lo; Zig panics on NaN or huge
-// values here, Go saturates.
-func u32(f float64, lo float64) uint32 {
-	if math.IsNaN(f) {
-		return uint32(lo)
+// u32 converts a config number to a u32 in [lo, hi]: NaN is lo and huge
+// values saturate (Zig's toU32).
+func u32(f float64, lo, hi uint32) uint32 {
+	if !(f >= float64(lo)) {
+		return lo
 	}
-	f = max(lo, f)
-	if f >= math.MaxUint32 {
-		return math.MaxUint32
+	if f >= float64(hi) {
+		return hi
 	}
 	return uint32(f)
 }
@@ -250,9 +252,9 @@ func (c *Config) Apply(text string) error {
 			case "data_dir", "dir":
 				c.DataDir = expand(val)
 			case "interval":
-				c.Interval = u32(f(), 1)
+				c.Interval = u32(f(), 1, 3600)
 			case "fsync_seconds":
-				c.FsyncSeconds = u32(f(), 1)
+				c.FsyncSeconds = u32(f(), 1, math.MaxUint32)
 			case "price_per_kwh":
 				p := f()
 				c.PricePerKwh = &p
@@ -314,9 +316,9 @@ func (c *Config) Apply(text string) error {
 			case "url":
 				c.Plug.URL = val
 			case "channel":
-				c.Plug.Channel = u32(f(), 0)
+				c.Plug.Channel = u32(f(), 0, math.MaxUint32)
 			case "interval":
-				c.Plug.Interval = u32(f(), 1)
+				c.Plug.Interval = u32(f(), 1, math.MaxUint32)
 			}
 		}
 		if err != nil {

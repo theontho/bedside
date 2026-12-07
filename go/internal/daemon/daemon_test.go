@@ -147,3 +147,23 @@ func TestProtocol(t *testing.T) {
 		t.Fatal("zero-length frame accepted")
 	}
 }
+
+func TestCheckQuery(t *testing.T) {
+	names := []string{"cpu", "mem.used"}
+	ok := func(start, stop int64, step uint32, n []string) error { return checkQuery(start, stop, step, n) }
+	if ok(1_800_000_000, 1_800_003_600, 1, names) != nil || ok(0, 200_000, 1, names[:1]) != nil {
+		t.Fatal("valid query rejected")
+	}
+	for _, c := range [][3]int64{{math.MinInt64, math.MaxInt64, 1}, {math.MinInt64, 0, math.MaxUint32}, {0, math.MaxInt64, math.MaxUint32}, {5, 5, 1}, {0, 200_001, 1}} {
+		if ok(c[0], c[1], uint32(c[2]), names) != errBadRange {
+			t.Fatal("not BadRange", c)
+		}
+	}
+	many := make([]string, 80)
+	for i := range many {
+		many[i] = "x"
+	}
+	if ok(0, 200_000, 1, many) != errTooLarge || ok(0, 3600, 1, many) != nil {
+		t.Fatal("TooLarge")
+	}
+}

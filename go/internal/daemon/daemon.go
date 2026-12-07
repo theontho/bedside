@@ -384,10 +384,6 @@ func (d *Daemon) handle(cl *client, ty byte, payload []byte) error {
 		if err != nil {
 			return err
 		}
-		// no overflow: Zig computes stop - start unchecked and panics
-		if stop <= start || (uint64(stop)-uint64(start))/uint64(step) > maxBuckets {
-			return errBadRange
-		}
 		names := make([]string, n)
 		for i := range names {
 			s, err := proto.ReadStr16(r)
@@ -396,9 +392,8 @@ func (d *Daemon) handle(cl *client, ty byte, payload []byte) error {
 			}
 			names[i] = string(s)
 		}
-		nb := int((uint64(stop) - uint64(start) + uint64(step) - 1) / uint64(step))
-		if proto.ResultBytes(names, nb, "raw") > proto.MaxFrame {
-			return errTooLarge
+		if err := checkQuery(start, stop, step, names); err != nil {
+			return err
 		}
 		res := d.query(names, start, stop, step)
 		proto.EncodeResult(&b, res)
@@ -628,5 +623,31 @@ func Main(cfg *config.Config) error {
 		avg = d.sampleNs / d.ticks / 1000
 	}
 	sys.Eprintf("vitals: stopping after %d samples (avg %d us/sample)\n", d.ticks, avg)
+	return nil
+}
+
+// checkQuery validates a client's query before any arithmetic on it (Zig's
+// daemon.checkQuery): extreme times must not overflow, and the answer must
+// fit in one frame.
+func checkQuery(start, stop int64, step uint32, names []string) error {
+	sane := func(t int64) bool { return t > -sys.SaneTime && t < sys.SaneTime }
+	if !sane(start) || !sane(stop) || stop <= start {
+		return errBadRange
+	}
+	span := uint64(stop - start)
+	st := uint64(max(step, 1))
+	if span/st > maxBuckets {
+		return errBadRange
+	}
+	nb := (span + st - 1) / st
+	// 'R' frame: type, start, step, nb, tier, count, then per series its
+	// name, scale and 16 bytes per bucket
+	size := uint64(1 + 8 + 4 + 4 + 2 + 3 + 2)
+	for _, nm := range names {
+		size += 2 + uint64(len(nm)) + 4 + nb*16
+	}
+	if size > proto.MaxFrame {
+		return errTooLarge
+	}
 	return nil
 }

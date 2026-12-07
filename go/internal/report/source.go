@@ -9,6 +9,7 @@ package report
 import (
 	"encoding/binary"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -173,7 +174,15 @@ func (s *Source) Query(names []string, start, end int64, step uint32) (*proto.RF
 		if err != nil {
 			return nil, err
 		}
-		return proto.DecodeResult(payload)
+		f, err := proto.DecodeResult(payload)
+		if err != nil {
+			return nil, err
+		}
+		// callers index series by position: a daemon must answer every name
+		if len(f.Series) != len(names) {
+			return nil, codec.ErrCorrupt
+		}
+		return f, nil
 	}
 	tier := store.PickTier(&s.cfg.Tiers, start, step, sys.Now())
 	res := store.NewResult(names, start, end, step, tier.Name)
@@ -257,10 +266,13 @@ func localNames(root string) []string {
 func real(v int32, scale uint32) float64 { return float64(v) / float64(max(scale, 1)) }
 
 func pickStep(interval uint32, span int64, cap int) uint32 {
-	per := store.FloorDiv(span+int64(cap)-1, int64(cap))
-	st := max(per, int64(interval))
-	st = min(st, 1<<32-1)
-	step := uint32(st)
+	sum := span + int64(cap)
+	if sum < span {
+		sum = math.MaxInt64 // saturate, as Zig's +|
+	}
+	per := store.FloorDiv(sum-1, int64(cap))
+	// at most a year per bucket (a span of thousands of years is not data)
+	step := uint32(min(max(per, int64(interval)), 365*86400))
 	if step > 60 {
 		step = uint32((uint64(step) + 59) / 60 * 60)
 	} else {

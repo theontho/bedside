@@ -46,7 +46,7 @@ func TestParseDuration(t *testing.T) {
 	if _, ok := ParseDuration("x"); ok {
 		t.Error("x parsed")
 	}
-	if v, ok := ParseDuration("99999999999999999y"); !ok || v != math.MaxInt64 {
-		t.Error("no saturation")
+	if _, ok := ParseDuration("999999999999999999y"); ok {
+		t.Error("overflow parsed")
 	}
 }

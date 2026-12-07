@@ -169,7 +169,9 @@ int vg_disk_stats(uint32_t obj, uint64_t *out) {
             if (v[i] < 0) v[i] = 0;
         out[0] = (uint64_t)v[0];
         out[1] = (uint64_t)v[1];
-        out[2] = (uint64_t)v[2] + (uint64_t)v[3];
+        // saturating, as Zig's `+|`
+        uint64_t t = (uint64_t)v[2] + (uint64_t)v[3];
+        out[2] = t < (uint64_t)v[2] ? UINT64_MAX : t;
         r = 0;
     }
     CFRelease(p);
@@ -211,7 +213,7 @@ int vg_disk_scan(uint32_t *objs, char *names, int name_cap, int max) {
         }
         uint64_t st[3];
         // physical disks only: skip disk images and idle readers
-        if (!nm[0] || n == max || is_virtual(obj) || vg_disk_stats(obj, st) != 0 || st[0] + st[1] == 0) {
+        if (!nm[0] || n == max || is_virtual(obj) || vg_disk_stats(obj, st) != 0 || (st[0] == 0 && st[1] == 0)) {
             IOObjectRelease(obj);
             continue;
         }

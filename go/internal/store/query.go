@@ -22,7 +22,7 @@ func (a *Agg) AddRaw(v int64) {
 }
 
 func (a *Agg) AddRollup(n, lo, mean, hi int64) {
-	a.N += n
+	a.N = satAdd(a.N, n) // n comes from disk
 	a.Min = min(a.Min, lo)
 	a.Max = max(a.Max, hi)
 	a.Sum += float64(mean) * float64(n)
@@ -68,11 +68,11 @@ func (r *Result) AddRawSlots(si int, start int64, interval uint32, vals []int32,
 		if v32 == math.MinInt32 {
 			continue
 		}
-		t := start + int64(i)*int64(interval)
+		t := satAdd(start, satMul(int64(i), int64(interval)))
 		if t < r.Start {
 			continue
 		}
-		b := FloorDiv(t-r.Start, int64(r.Step))
+		b := FloorDiv(satSub(t, r.Start), int64(r.Step))
 		if b >= int64(r.Nb) {
 			continue
 		}
@@ -84,8 +84,12 @@ func (r *Result) AddRawSlots(si int, start int64, interval uint32, vals []int32,
 // Callers bound the bucket count before calling.
 func NewResult(names []string, start, end int64, step uint32, tier string) *Result {
 	step = max(step, 1)
-	span := max(end-start, 0)
-	nb := int(FloorDiv(span+int64(step)-1, int64(step)))
+	// saturating: start and end may come from a client or the command line
+	span := max(satSub(end, start), 0)
+	nb := int(span / int64(step))
+	if span%int64(step) != 0 {
+		nb++
+	}
 	r := &Result{Start: start, Step: step, Nb: nb, Tier: tier, Series: make([]SeriesResult, len(names))}
 	for i, n := range names {
 		aggs := make([]Agg, nb)
@@ -118,7 +122,7 @@ func PickTier(tiers *Tiers, start int64, step uint32, now int64) Tier {
 // QueryFiles fills res from chunk files of tier under root.
 func QueryFiles(root string, tier Tier, res *Result) {
 	dir := TierDir(root, tier.Name)
-	end := res.Start + int64(res.Nb)*int64(res.Step)
+	end := satAdd(res.Start, satMul(int64(res.Nb), int64(res.Step)))
 	var colsBuf []int64
 	var u []uint64
 	index := make(map[string]int, len(res.Series))
@@ -126,7 +130,7 @@ func QueryFiles(root string, tier Tier, res *Result) {
 		index[res.Series[i].Name] = i
 	}
 	for _, s := range ListChunks(dir) {
-		if s >= end || s+int64(tier.ChunkSecs) <= res.Start {
+		if s >= end || satAdd(s, int64(tier.ChunkSecs)) <= res.Start {
 			continue
 		}
 		data, err := ReadChunk(dir, s)
@@ -166,7 +170,14 @@ func QueryFiles(root string, tier Tier, res *Result) {
 				if t < res.Start || t >= end {
 					continue
 				}
-				b := FloorDiv(t-res.Start, int64(res.Step))
+				off := t - res.Start
+				if (res.Start < 0 && off < t) || (res.Start > 0 && off > t) {
+					continue // overflow (Zig: std.math.sub catch continue)
+				}
+				b := FloorDiv(off, int64(res.Step))
+				if b >= int64(res.Nb) {
+					continue
+				}
 				if cr.Kind == KindRaw {
 					v := outs[0][i]
 					if v == Missing {

@@ -386,11 +386,11 @@ func MergeBuckets(scratch *codec.Scratch, root string, tier Tier, in []BucketSer
 	}
 	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
 	for _, bs := range in {
-		if len(bs.N) == 0 {
+		if len(bs.N) == 0 || !saneT(bs.Start) {
 			continue
 		}
 		lo = min(lo, tier.ChunkStart(bs.Start))
-		hi = max(hi, tier.ChunkStart(bs.Start+int64(len(bs.N)-1)*int64(bs.Interval)))
+		hi = max(hi, tier.ChunkStart(satAdd(bs.Start, satMul(int64(len(bs.N)-1), int64(bs.Interval)))))
 	}
 	if lo > hi {
 		return nil
@@ -460,6 +460,9 @@ func combine(cols *[4][]int64, sums []float64, hit []bool, cstart int64, interva
 	clear(sums)
 	clear(hit)
 	touched := false
+	if !saneT(bs.Start) {
+		return false
+	}
 	for i, n := range bs.N {
 		if n <= 0 {
 			continue
@@ -475,7 +478,7 @@ func combine(cols *[4][]int64, sums []float64, hit []bool, cstart int64, interva
 			cols[ColMin][b] = math.MaxInt64
 			cols[ColMax][b] = math.MinInt64
 		}
-		cols[ColN][b] += n
+		cols[ColN][b] = satAdd(cols[ColN][b], n)
 		cols[ColMin][b] = min(cols[ColMin][b], Rescale(bs.Min[i], bs.Scale, toScale))
 		cols[ColMax][b] = max(cols[ColMax][b], Rescale(bs.Max[i], bs.Scale, toScale))
 		sums[b] += float64(Rescale(bs.Avg[i], bs.Scale, toScale)) * float64(n)
@@ -495,7 +498,9 @@ func Rescale(v int64, from, to uint32) int64 {
 	if from == to {
 		return v
 	}
-	f := float64(v) * float64(to) / float64(max(from, 1))
+	// scales come from disk: a corrupt one (0, or a huge ratio) saturates,
+	// and 0 * inf (NaN) is 0, as in Zig
+	f := float64(v) * float64(to) / float64(from)
 	return sys.RoundI64(f)
 }
 
@@ -558,4 +563,32 @@ func satSub(a, b int64) int64 {
 		return math.MaxInt64
 	}
 	return r
+}
+
+func saneT(t int64) bool { return t > -SaneTime && t < SaneTime }
+
+// satAdd and satMul are Zig's +| and *| for i64.
+func satAdd(a, b int64) int64 {
+	s := a + b
+	if a > 0 && b > 0 && s < 0 {
+		return math.MaxInt64
+	}
+	if a < 0 && b < 0 && s >= 0 {
+		return math.MinInt64
+	}
+	return s
+}
+
+func satMul(a, b int64) int64 {
+	if a == 0 || b == 0 {
+		return 0
+	}
+	p := a * b
+	if p/b != a || (a == -1 && b == math.MinInt64) || (b == -1 && a == math.MinInt64) {
+		if (a < 0) != (b < 0) {
+			return math.MinInt64
+		}
+		return math.MaxInt64
+	}
+	return p
 }

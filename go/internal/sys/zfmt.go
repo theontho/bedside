@@ -206,10 +206,10 @@ func SatI64(v float64) int64 {
 	if math.IsNaN(v) {
 		return 0
 	}
-	if v >= 9.2e18 {
+	if v >= 0x1p63 {
 		return math.MaxInt64
 	}
-	if v <= -9.2e18 {
+	if v <= -0x1p63 {
 		return math.MinInt64
 	}
 	return int64(v)

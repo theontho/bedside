@@ -160,7 +160,8 @@ func New(reg *series.Registry) (Collector, error) {
 	}
 	m.cpuName = "Mac"
 	if s, ok := sysctlStr("machdep.cpu.brand_string"); ok {
-		m.cpuName = s
+		// Zig keeps names in 32-byte buffers, cut at a character boundary
+		m.cpuName = macUtf8Prefix(s, macNameCap)
 	}
 	a := func(n string, sc uint32) uint32 { return reg.Add(n, sc) }
 	m.id = macIds{
@@ -196,6 +197,19 @@ func New(reg *series.Registry) (Collector, error) {
 	// init just scanned: the first sample need not scan again
 	m.lastScan = sys.MonoNs()
 	return m, nil
+}
+
+// macUtf8Prefix is sys.utf8Prefix in Zig: at most max bytes of s, never
+// cut inside a UTF-8 character.
+func macUtf8Prefix(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	n := max
+	for n > 0 && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
 }
 
 func svc(cls string) C.uint32_t {

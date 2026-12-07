@@ -70,3 +70,9 @@ func TestIflist2Garbage(t *testing.T) {
 	_ = parseIflist2([]byte{1, 0, 0, 0, 0xff, 0xff})
 	_ = parseIflist2(make([]byte, 200))
 }
+
+func TestMacUtf8Prefix(t *testing.T) {
+	if macUtf8Prefix("ab", 5) != "ab" || macUtf8Prefix("aé", 2) != "a" || macUtf8Prefix("aéb", 3) != "aé" {
+		t.Fatal("utf8 prefix")
+	}
+}

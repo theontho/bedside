@@ -523,14 +523,19 @@ func Export(cfg *config.Config, host, since, until, stepArg, metrics string, wit
 	if end <= startRaw {
 		return ErrBadArgs
 	}
+	// the store cannot hold times outside ±2^62 s; refusing them here keeps
+	// the bucket arithmetic below from overflowing
+	if !saneTime(startRaw) || !saneTime(end) {
+		return ErrBadArgs
+	}
 	span := end - startRaw
 	var step uint32
 	if stepArg != "" {
 		d, ok := sys.ParseDuration(stepArg)
-		if !ok {
+		if !ok || d > math.MaxUint32 {
 			return ErrBadArgs
 		}
-		step = uint32(min(d, 1<<32-1))
+		step = uint32(d)
 	} else {
 		step = pickStep(src.Interval, span, 200_000)
 	}
@@ -653,3 +658,5 @@ func appendPad(b []byte, v, w int) []byte {
 	}
 	return append(b, s...)
 }
+
+func saneTime(t int64) bool { return t > -sys.SaneTime && t < sys.SaneTime }

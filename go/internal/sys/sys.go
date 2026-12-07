@@ -215,15 +215,22 @@ func ParseDuration(s string) (int64, bool) {
 	default:
 		return 0, false
 	}
-	// Zig would panic on overflow here; saturate instead
 	if n > (1<<63-1)/mult {
-		return 1<<63 - 1, true
+		return 0, false // overflow, as Zig's std.math.mul
 	}
 	return n * mult, true
 }
 
 // LocalTm is the broken-down local time of t.
-func LocalTm(t int64) time.Time { return time.Unix(t, 0).In(time.Local) }
+// Times come from other hosts or disk, so they are clamped to the years
+// 0..9999 (as Zig does) to keep printed dates sane.
+func LocalTm(t int64) time.Time {
+	t = min(max(t, -62_167_219_200+86400), 253_402_300_799-86400)
+	return time.Unix(t, 0).In(time.Local)
+}
+
+// SaneTime bounds times from disk or the network (±2^62 s).
+const SaneTime = int64(1) << 62
 
 // FmtLocal formats "2026-12-06 14:05" in local time.
 func FmtLocal(t int64) string {

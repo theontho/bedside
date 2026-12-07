@@ -63,7 +63,7 @@ func specScale(spec string) uint32 {
 	if err != nil {
 		return 1
 	}
-	return uint32(v)
+	return max(1, uint32(v)) // "x/0" would write chunks with scale 0
 }
 
 // zigInt parses like Zig's std.fmt.parseInt(i64, s, 10), with its error names.
@@ -193,8 +193,20 @@ func parseTable(text string, archive bool) (*table, error) {
 			cur.cols[i] = append(cur.cols[i], vals[i])
 		}
 	}
+	for _, sg := range t.segments {
+		if len(sg.cols) > 0 {
+			for _, ts := range sg.cols[0] {
+				if ts < 0 || ts >= maxImportTime {
+					return nil, errCorrupt
+				}
+			}
+		}
+	}
 	return t, nil
 }
+
+// maxImportTime: timestamps an archive may hold, 1970 to about 2514.
+const maxImportTime = int64(1) << 34
 
 type target struct {
 	name  string
@@ -556,12 +568,13 @@ func importBuckets(cfg *config.Config, scratch *codec.Scratch, t *table, targets
 				width = 60
 			}
 		}
-		start := times[0]
-		// hostile timestamps could ask for absurd spans (Zig allocates them)
-		if width > math.MaxUint32 || start <= -store.SaneTime || start >= store.SaneTime || times[rows-1] >= store.SaneTime || times[rows-1] <= -store.SaneTime {
-			return errCorrupt
+		// buckets wider than the 15m tier's chunk cannot be merged anywhere
+		if width > 7*86400 {
+			continue
 		}
+		start := times[0]
 		spanQ := store.FloorDiv(times[rows-1]-start, width) + 1
+		// rows out of order, or a span Zig would allocate gigabytes for
 		if spanQ <= 0 || spanQ > 1<<22 {
 			return errCorrupt
 		}

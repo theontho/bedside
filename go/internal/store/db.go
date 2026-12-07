@@ -283,7 +283,7 @@ func (db *Db) replay(data []byte) replayResult {
 			if id != uint64(len(idmap)) {
 				goto done
 			}
-			idmap = append(idmap, db.Reg.Add(string(name), uint32(min(scale, 1<<30))))
+			idmap = append(idmap, db.Reg.Add(string(name), uint32(min(max(scale, 1), 1<<30))))
 			prev = append(prev, 0)
 		case 'S':
 			if !haveHeader {

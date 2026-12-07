@@ -164,10 +164,19 @@ func TestInt128Avg(t *testing.T) {
 	}
 }
 
-func TestRescaleZeroScale(t *testing.T) {
-	// Zig panics here (scale 0 next to scale 10 in another chunk)
-	if Rescale(5, 0, 10) != 50 {
+func TestRescaleSaturates(t *testing.T) {
+	// as Zig main: a corrupt scale saturates, 0 * inf is 0
+	if Rescale(5, 0, 10) != math.MaxInt64 || Rescale(-5, 0, 10) != math.MinInt64 || Rescale(0, 0, 10) != 0 || Rescale(math.MaxInt64, 1, 1000) != math.MaxInt64 {
 		t.Fatal("rescale")
+	}
+}
+
+func TestNewResultSaturates(t *testing.T) {
+	if r := NewResult([]string{"x"}, math.MaxInt64-10, math.MinInt64, 1, "raw"); r.Nb != 0 {
+		t.Fatal(r.Nb)
+	}
+	if r := NewResult([]string{"x"}, math.MaxInt64-10, math.MaxInt64, math.MaxUint32, "raw"); r.Nb != 1 {
+		t.Fatal(r.Nb)
 	}
 }
 

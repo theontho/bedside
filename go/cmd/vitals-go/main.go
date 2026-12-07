@@ -32,7 +32,6 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
        vitals export --since 2h [--until T] [--step S] [--metrics a,b] --csv
        vitals fsck                                       verify stored chunks
        vitals import-host-telemetry DIR                  import host-telemetry archives
-
 `
 
 type args struct{ list []string }
@@ -152,9 +151,11 @@ func main() {
 		}
 	}
 	if s, ok := a.opt("--interval"); ok {
-		if v, err := strconv.ParseUint(s, 10, 32); err == nil && v > 0 {
+		// 0 would divide by zero (slots per chunk); as in config.toml, 1..3600
+		if v, err := strconv.ParseUint(s, 10, 32); err == nil {
 			cfg.Interval = uint32(v)
 		}
+		cfg.Interval = min(max(cfg.Interval, 1), 3600)
 		cfg.Tiers.Raw.Interval = cfg.Interval
 	}
 	cmd := "tui"
@@ -178,6 +179,10 @@ func main() {
 		if z, ok := a.opt("--zoom"); ok {
 			if v, err := strconv.ParseUint(z, 10, 8); err == nil {
 				o.Zoom = int(v)
+			}
+			if o.Zoom > 4 {
+				sys.Eprintf("vitals: --zoom takes 0 to 4\n")
+				os.Exit(2)
 			}
 		}
 		o.Style = a.optS("--style")
