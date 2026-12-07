@@ -70,13 +70,17 @@ impl PanelState {
     }
 
     /// Ask the daemon for what the visible boxes show: processes every
-    /// sampling interval (at least 2 s), sensors every 5 s. Old daemons (no
-    /// info key) are never asked.
+    /// sampling interval, at least 2 s and at least the daemon's scan
+    /// interval (`interval=` in the P header: 4 s on hosts with many
+    /// processes), sensors every 5 s. Old daemons (no info key) are never
+    /// asked.
     pub fn maybe_request(&mut self, cn: &mut Conn, info: &Info, interval_s: u32) {
         let now = sys::mono_ns();
         // the first answer after a pause has no rates (window=0): ask again
-        // in 1 s (the daemon rescans at most every 2 s, so faster gains nothing)
-        let every = if self.have_procs && self.hdr.window == 0.0 { 1_000_000_000 } else { interval_s.max(2) as u64 * 1_000_000_000 };
+        // in 1 s (the daemon rescans at most every `interval` s, so faster
+        // gains nothing)
+        let scan_s: u64 = if self.hdr.interval >= 1.0 && self.hdr.interval <= 60.0 { self.hdr.interval as u64 } else { 0 };
+        let every = if self.have_procs && self.hdr.window == 0.0 { 1_000_000_000 } else { (interval_s as u64).max(2).max(scan_s) * 1_000_000_000 };
         if self.want_procs && supports_procs(info) && (self.p_req_ns == 0 || now.saturating_sub(self.p_req_ns) >= every) {
             self.p_req_ns = now;
             let mut b = [0u8; 8];
@@ -96,15 +100,26 @@ impl PanelState {
     }
 
     /// Standalone TUI: the same answers from an in-process scanner and collector.
-    pub fn local_refresh(&mut self, sc: &mut procs::Scanner, col: &mut crate::collect::Collector, reg: &crate::series::Registry, sample: &crate::series::Sample, cpu_w: Option<f64>) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn local_refresh(&mut self, sc: &mut procs::Scanner, pw: &mut procs::PowerMean, col: &mut crate::collect::Collector, reg: &crate::series::Registry, sample: &crate::series::Sample, cpu_w: Option<f64>) {
         let mut b = String::new();
         if self.want_procs {
             if self.key == Key::Net {
                 sc.want_net(sys::mono_ns());
             }
-            sc.scan(sys::mono_ns(), cpu_w);
-            sc.write(&mut b, procs::Opts { key: self.key, n: self.want_rows(), args: true });
-            self.on_procs(b.as_bytes());
+            // every refresh on small hosts (as before); at the long period
+            // on hosts with many processes, re-sorting the last scan in
+            // between when the key or the scroll position changed
+            let now0 = sys::mono_ns();
+            let scan = sc.period_ns <= procs::PERIOD_SMALL_NS || sc.window_s == 0.0 || sc.due(now0, 100_000_000);
+            if scan {
+                sc.scan(now0, pw.take(cpu_w));
+            }
+            if scan || self.p_req_ns == 0 {
+                self.p_req_ns = now0;
+                sc.write(&mut b, procs::Opts { key: self.key, n: self.want_rows(), args: true });
+                self.on_procs(b.as_bytes());
+            }
         }
         let now = sys::mono_ns();
         if self.want_sensors && (self.s_req_ns == 0 || now.saturating_sub(self.s_req_ns) >= 5_000_000_000) {

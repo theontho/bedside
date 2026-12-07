@@ -1677,6 +1677,56 @@ decodes the original text, Python rejects it, xzText returns ReadFailed;
 all 440 single-bit flips of the chunk data are rejected, as by Python (std
 accepted 20 of them with the right text).
 
+## Rust copies zig-fixes3 (branch rust-fixes3, 7 December 2026, Rust only)
+
+The rules of "Fixes on branch zig-fixes3", in vitals-rs:
+
+| rule | change |
+|---|---|
+| scan period | `procs::next_period` with `PERIOD_SMALL_NS`/`PERIOD_LARGE_NS` 2 s/4 s, `LARGE_ABOVE` 1,100, `SMALL_BELOW` 900, from `list.len() + unreadable` after every scan; `Scanner::period_ns` starts at 2 s and survives `reset()` (which now also clears `window_s`). |
+| due | `Scanner::due(now, slack)` / `period_now()` (2 s while `window_s == 0`); the tick scans with 100 ms slack, a request with none. |
+| energy | `procs::PowerMean`: the daemon adds `p.pkg`/`p.apu.cpu` every tick while asked, takes the mean at each scan (current sample when empty), clears it on reset and on a cold request. |
+| protocol | `interval=<2\|4>` after `window=`; `Header::interval` parsed; the TUI asks every `max(interval_s, 2, interval)` s (1 s while `window=0`). |
+| standalone TUI | scans every refresh at 2 s; at 4 s only when due, re-sorting the last scan when the key or scroll changed (`p_req_ns == 0`). |
+| LZMA end check | lzma-rs had no such check (with a known unpacked size its loop stops at the size and never looks at `code`) and its range coder is not reachable from outside, so `import.rs` now decodes LZMA2 by hand (`lzma2_decode`, about 300 lines, Zig std's decoder step by step plus `code != 0` -> corrupt at the end of each LZMA chunk). lzma-rs and its three crates are gone (1 crate left: libc); the old `lzma2_sizes` header walk is no longer needed. |
+
+Tests: the Zig tests ported (`next_period`/`PowerMean`, the 1,150-process
+fake `/proc` for switching, hysteresis, rates over 4 s, 6 W energy split and
+`interval=4`, which needed `Scanner::new_at(root)`; `interval=4` in the P
+round trip; the LZMA fixture and its 440 bit flips) plus `xz -0/-9e/-6
+--check=sha256 --block-size` round trips of about 340 KB through the new decoder.
+The fixture test fails without the end check. `cargo test`: 152 passed on
+mac, 153 on lin-big-omarchy.
+
+Verification (release builds against the installed vitals-zig c08c61d):
+
+- `P` from a scratch vitals-rs daemon and the installed vitals-zig daemon
+  on lin-big-omarchy (about 2,350 processes), asked every second for 14 s:
+  both `interval=4`, same header keys and 11 columns; vitals-rs answered
+  `window=0`, then 2.10 (the 2 s follow-up), then 4.02.
+- LZMA bit-flip set (every single-bit flip of the Zig fixture's LZMA data,
+  plus the last 12 bytes and 60 others of two 300-row archives at presets 0
+  and 6: 1,592 archives) imported by both: identical, all `ReadFailed`, on
+  mac and lin-big-omarchy; the old vitals-rs differed on 55.
+- `cpp/tests/compare-import.py`: 150 corpora on mac and 100 on
+  lin-big-omarchy, all identical.
+- `parity/run.sh --quick vitals-zig <new vitals-rs>`: every row
+  identical/ok on mac and lin-big-omarchy.
+
+Daemon CPU (% of one core, 120 s), old (main) and new release daemons side
+by side on lin-big-omarchy with temp data dirs and an empty config, each
+with a btop vitals-rs TUI in a 200x60 tmux pane showing the process box
+sorted by cpu:
+
+| procs | old | new |
+|---|---|---|
+| 2319-2899 (other agents' load) | 1.558 | 0.900 |
+| 2366-2364 (+1,700 idle `sleep` children) | 1.150 | 0.742 |
+
+35 to 42% lower; the rest is mostly answering the TUI's live frames.
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

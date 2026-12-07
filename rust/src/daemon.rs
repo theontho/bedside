@@ -300,12 +300,12 @@ pub struct Daemon<'a> {
     /// per-process statistics, scanned only while a client asks (`p`)
     procs: procs::Scanner,
     procs_until_ns: u64,
+    /// CPU package power over the current scan window (energy split)
+    procs_w: procs::PowerMean,
 }
 
 /// Process scans while asked: every tick, but at most every 2 s (a scan
 /// reads a few files per process: ~5 ms for 600 processes).
-const PROCS_PERIOD_NS: u64 = 2_000_000_000;
-
 impl<'a> Daemon<'a> {
     pub fn new(cfg: &'a Config) -> io::Result<Daemon<'a>> {
         let lock = lock_data_dir(cfg)?;
@@ -340,6 +340,7 @@ impl<'a> Daemon<'a> {
             last_listen_try_ns: 0,
             procs: procs::Scanner::new(),
             procs_until_ns: 0,
+            procs_w: procs::PowerMean::default(),
         })
     }
 
@@ -493,12 +494,20 @@ impl<'a> Daemon<'a> {
             j.tick(t, &mut self.col);
         }
         let now = sys::mono_ns();
-        if now < self.procs_until_ns && now.saturating_sub(self.procs.last_ns) >= PROCS_PERIOD_NS - 100_000_000 {
-            self.procs.scan(now, self.cpu_watts());
+        // processes: while asked, every 2 s, or 4 s on hosts with many
+        // processes (procs::next_period)
+        if now < self.procs_until_ns {
+            let w = self.cpu_watts();
+            self.procs_w.add(w);
+            if self.procs.due(now, 100_000_000) {
+                let mean = self.procs_w.take(w);
+                self.procs.scan(now, mean);
+            }
         }
         // nobody is asking any more: drop the kept /proc fds and old readings
         if now >= self.procs_until_ns && self.procs.last_ns != 0 {
             self.procs.reset();
+            self.procs_w = procs::PowerMean::default();
         }
         // a series registered after reset() but never set must still get an id slot
         if self.sample.vals.len() < self.reg.count() {
@@ -621,10 +630,12 @@ impl<'a> Daemon<'a> {
         }
         if now >= self.procs_until_ns || self.procs.last_ns == 0 {
             self.procs.reset();
+            self.procs_w = procs::PowerMean::default();
             self.procs.scan(now, self.cpu_watts());
-        } else if now.saturating_sub(self.procs.last_ns) >= PROCS_PERIOD_NS {
-            // a second request before the next tick: fresh rates
-            self.procs.scan(now, self.cpu_watts());
+        } else if self.procs.due(now, 0) {
+            // a request before the next tick: fresh rates
+            let mean = self.procs_w.take(self.cpu_watts());
+            self.procs.scan(now, mean);
         }
         self.procs_until_ns = sys::mono_ns() + 10_000_000_000;
         let args = match self.cfg.proc_args.as_str() {
@@ -862,6 +873,7 @@ mod tests {
             assert_eq!(hdr.sort, procs::Key::Cpu);
             assert_eq!(rows.len(), 1);
             assert_eq!(hdr.window, 0.0, "a cold start has no rates");
+            assert!(hdr.interval == 2.0 || hdr.interval == 4.0, "interval= is sent");
             assert!(d.procs_until_ns > sys::mono_ns());
             // the own process (by memory, 500 rows) carries args or not
             let mut b = Vec::new();

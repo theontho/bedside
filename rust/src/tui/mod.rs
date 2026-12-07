@@ -631,6 +631,8 @@ struct Local {
     col: Collector,
     sample: Sample,
     procs: crate::procs::Scanner,
+    /// CPU package power since the last process scan (energy split)
+    procs_w: crate::procs::PowerMean,
 }
 
 /// A left-button press: a click on release if it did not move, a drag
@@ -1087,7 +1089,7 @@ impl<'c> State<'c> {
         }
         let mut reg = Registry::new();
         let Ok(col) = Collector::new(&mut reg) else { return };
-        let mut l = Box::new(Local { reg, col, sample: Sample::new(), procs: crate::procs::Scanner::new() });
+        let mut l = Box::new(Local { reg, col, sample: Sample::new(), procs: crate::procs::Scanner::new(), procs_w: Default::default() });
         self.interval_s = self.cfg.interval;
         let mut ib = format!("host={}\nsource=local\n", sys::hostname());
         l.sample.reset(l.reg.count(), sys::now());
@@ -1127,7 +1129,10 @@ impl<'c> State<'c> {
         }
         let cpu_w = self.dir.get("p.pkg").or_else(|| self.dir.get("p.apu.cpu"));
         let l = &mut **l;
-        self.pv.local_refresh(&mut l.procs, &mut l.col, &l.reg, &l.sample, cpu_w);
+        if self.pv.want_procs {
+            l.procs_w.add(cpu_w);
+        }
+        self.pv.local_refresh(&mut l.procs, &mut l.procs_w, &mut l.col, &l.reg, &l.sample, cpu_w);
     }
 
     /// Which boxes the btop layout has for this host.

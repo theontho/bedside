@@ -29,7 +29,7 @@ Hosts:
 |---|---|---|
 | lines of code (`src/`, with tests) | 10 852 | 12 819 |
 | unit tests | 33 | 50 |
-| third-party dependencies | 0 | 2 direct, 5 crates total (`libc`, `lzma-rs` → `byteorder`, `crc`, `crc-catalog`) |
+| third-party dependencies | 0 | 1 (`libc`) |
 | `unsafe` blocks | n/a (no such keyword) | 97, all at the C boundary (64 of them macOS frameworks) |
 | clean release build, mac | 15.4 s (ReleaseSafe) | 13.2 s (fat LTO), 3.9 s (no LTO) |
 | clean debug build, mac | 6.9 s | 1.9 s |
@@ -240,11 +240,11 @@ the hand-written FFI declarations cost about the same.
   for 0.18.
 - **Packages.** crates.io has mature crates for all of this program's
   needs: serde_json, crossterm/ratatui, nvml-wrapper, core-foundation and
-  reqwest. The port used only libc and lzma-rs, to keep the footprint and
+  reqwest. The port uses only libc (lzma-rs until December 2026), to keep the footprint and
   the supply chain small. Zig has fewer packages, and its std ships more
   (`std.json`, `std.compress.xz`, `std.hash.Crc32`). For this program that
   made "zero dependencies" free in Zig and a deliberate choice in Rust.
-- **Supply chain.** vitals-rs builds 5 third-party crates. Their
+- **Supply chain.** vitals-rs builds 1 third-party crate. Its
   `Cargo.lock`, checksums and `cargo audit` give the usual Rust tooling.
   Zig has none to audit.
 - **Tooling.** cargo test/clippy/fmt and rust-analyzer are polished. clippy
