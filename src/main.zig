@@ -14,6 +14,7 @@ const usage =
     \\vitals: compact system stats daemon and TUI
     \\
     \\usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
+    \\              [--style btop|classic]                   TUI look (b toggles it; config: style)
     \\       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
     \\       vitals status                                     daemon and storage status
     \\       vitals summary --since 7d [--json]                metric statistics, power and cost
@@ -74,6 +75,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         tui.dump_spec = args.opt("--dump");
         if (args.opt("--zoom")) |z| tui.dump_zoom = std.fmt.parseInt(u8, z, 10) catch 0;
         tui.dump_jobs = args.flag("--jobs");
+        tui.style_override = args.opt("--style");
         try tui.main(gpa, &cfg, args.opt("--host"));
     } else if (eql(u8, cmd, "daemon")) {
         daemon.main(gpa, &cfg) catch std.process.exit(1);
@@ -201,6 +203,7 @@ test {
     _ = @import("proto.zig");
     _ = @import("term.zig");
     _ = @import("graph.zig");
+    _ = @import("btop.zig");
     _ = @import("jobs.zig");
     _ = @import("energy.zig");
     _ = @import("plug.zig");

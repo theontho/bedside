@@ -11,6 +11,7 @@ const series = @import("series.zig");
 const config = @import("config.zig");
 const collect = @import("collect.zig");
 const jobsview = @import("jobsview.zig");
+const btop = @import("btop.zig");
 const c = sys.c;
 const Allocator = std.mem.Allocator;
 const Screen = term.Screen;
@@ -48,9 +49,68 @@ pub fn wattsStr(buf: []u8, w: f64) []const u8 {
     return std.fmt.bufPrint(buf, "{d:.0}W", .{w}) catch "?";
 }
 
-fn ulen(s: []const u8) usize {
+pub fn ulen(s: []const u8) usize {
     return std.unicode.utf8CountCodepoints(s) catch s.len;
 }
+
+/// Per-series history for the btop view (cores, memory parts, disk busy):
+/// a live ring and zoom buckets for each wanted directory name. The
+/// directory only grows, so tracks are only appended (cleared on host switch).
+pub const Tracks = struct {
+    gpa: Allocator,
+    names: std.ArrayList([]const u8) = .empty,
+    hist: std.ArrayList(Hist) = .empty,
+    z: std.ArrayList([]f32) = .empty,
+    z_arena: std.heap.ArenaAllocator,
+    map: std.StringHashMapUnmanaged(u32) = .empty,
+
+    pub fn init(gpa: Allocator) Tracks {
+        return .{ .gpa = gpa, .z_arena = std.heap.ArenaAllocator.init(gpa) };
+    }
+    pub fn deinit(t: *Tracks) void {
+        t.clear();
+        t.names.deinit(t.gpa);
+        t.hist.deinit(t.gpa);
+        t.z.deinit(t.gpa);
+        t.map.deinit(t.gpa);
+        t.z_arena.deinit();
+    }
+    pub fn clear(t: *Tracks) void {
+        for (t.names.items) |n| t.gpa.free(n);
+        t.names.clearRetainingCapacity();
+        t.hist.clearRetainingCapacity();
+        t.z.clearRetainingCapacity();
+        t.map.clearRetainingCapacity();
+        _ = t.z_arena.reset(.retain_capacity);
+    }
+    pub fn wanted(name: []const u8) bool {
+        const sw = std.mem.startsWith;
+        const ew = std.mem.endsWith;
+        if (sw(u8, name, "c.") and name.len > 2 and std.ascii.isDigit(name[2])) return true;
+        if (sw(u8, name, "d.") and ew(u8, name, ".u")) return true;
+        const fixed = [_][]const u8{ "mem.used", "mem.avail", "mem.cache", "mem.free", "mem.app", "mem.wired", "mem.comp", "swap.used" };
+        for (fixed) |f| if (std.mem.eql(u8, f, name)) return true;
+        return false;
+    }
+    /// Add tracks for wanted names new in the directory.
+    pub fn sync(t: *Tracks, names: []const []const u8) !void {
+        for (names) |name| {
+            if (!wanted(name) or t.map.contains(name)) continue;
+            const own = try t.gpa.dupe(u8, name);
+            errdefer t.gpa.free(own);
+            try t.names.append(t.gpa, own);
+            try t.hist.append(t.gpa, .{});
+            try t.z.append(t.gpa, &.{});
+            try t.map.put(t.gpa, own, @intCast(t.names.items.len - 1));
+        }
+    }
+    pub fn push(t: *Tracks, look: anytype) void {
+        for (t.names.items, t.hist.items) |n, *h| h.push(look.get(n));
+    }
+    pub fn find(t: *const Tracks, name: []const u8) ?u32 {
+        return t.map.get(name);
+    }
+};
 
 pub const Hist = struct {
     v: [HIST]f32 = undefined,
@@ -88,10 +148,10 @@ pub const Hist = struct {
 
 // ---------------------------------------------------------------- data model
 
-const max_gpus = 4;
+pub const max_gpus = 4;
 
 /// Name -> index for the current series directory.
-const Dir = struct {
+pub const Dir = struct {
     gpa: Allocator,
     arena: std.heap.ArenaAllocator,
     names: [][]const u8 = &.{},
@@ -99,13 +159,13 @@ const Dir = struct {
     vals: []i64 = &.{},
     map: std.StringHashMapUnmanaged(u32) = .empty,
 
-    fn init(gpa: Allocator) Dir {
+    pub fn init(gpa: Allocator) Dir {
         return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
     }
-    fn deinit(d: *Dir) void {
+    pub fn deinit(d: *Dir) void {
         d.arena.deinit();
     }
-    fn reset(d: *Dir, n: usize) !void {
+    pub fn reset(d: *Dir, n: usize) !void {
         _ = d.arena.reset(.retain_capacity);
         const a = d.arena.allocator();
         d.names = try a.alloc([]const u8, n);
@@ -115,13 +175,13 @@ const Dir = struct {
         d.map = .empty;
         try d.map.ensureTotalCapacity(a, @intCast(n));
     }
-    fn set(d: *Dir, i: usize, name: []const u8, scale: u32) !void {
+    pub fn set(d: *Dir, i: usize, name: []const u8, scale: u32) !void {
         const a = d.arena.allocator();
         d.names[i] = try a.dupe(u8, name);
         d.scales[i] = if (scale == 0) 1 else scale;
         d.map.putAssumeCapacity(d.names[i], @intCast(i));
     }
-    fn get(d: *const Dir, name: []const u8) ?f64 {
+    pub fn get(d: *const Dir, name: []const u8) ?f64 {
         const i = d.map.get(name) orelse return null;
         const v = d.vals[i];
         if (v == series.MISSING) return null;
@@ -130,15 +190,15 @@ const Dir = struct {
 };
 
 /// Info text from the daemon or local collector (key=value lines).
-const Info = struct {
+pub const Info = struct {
     buf: [8192]u8 = undefined,
     len: usize = 0,
 
-    fn set(i: *Info, text: []const u8) void {
+    pub fn set(i: *Info, text: []const u8) void {
         i.len = @min(text.len, i.buf.len);
         @memcpy(i.buf[0..i.len], text[0..i.len]);
     }
-    fn get(i: *const Info, key: []const u8) ?[]const u8 {
+    pub fn get(i: *const Info, key: []const u8) ?[]const u8 {
         var it = std.mem.splitScalar(u8, i.buf[0..i.len], '\n');
         while (it.next()) |line| {
             const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
@@ -146,10 +206,10 @@ const Info = struct {
         }
         return null;
     }
-    fn num(i: *const Info, key: []const u8) ?f64 {
+    pub fn num(i: *const Info, key: []const u8) ?f64 {
         return std.fmt.parseFloat(f64, i.get(key) orelse return null) catch null;
     }
-    fn iter(i: *const Info) std.mem.SplitIterator(u8, .scalar) {
+    pub fn iter(i: *const Info) std.mem.SplitIterator(u8, .scalar) {
         return std.mem.splitScalar(u8, i.buf[0..i.len], '\n');
     }
 };
@@ -164,8 +224,8 @@ pub const Derived = struct {
     tx: ?f64 = null,
 };
 
-const PowerPart = struct { label: []const u8, w: ?f64, limit: ?f64 = null };
-const Power = struct {
+pub const PowerPart = struct { label: []const u8, w: ?f64, limit: ?f64 = null };
+pub const Power = struct {
     total: ?f64 = null,
     label: []const u8 = "",
     parts: [8]PowerPart = undefined,
@@ -179,8 +239,8 @@ const Power = struct {
     }
 };
 
-const GpuKind = enum { nvidia, amd, apple };
-const GpuDesc = struct { prefix: [8]u8 = undefined, plen: usize = 0, kind: GpuKind, name: []const u8 };
+pub const GpuKind = enum { nvidia, amd, apple };
+pub const GpuDesc = struct { prefix: [8]u8 = undefined, plen: usize = 0, kind: GpuKind, name: []const u8 };
 
 // ---------------------------------------------------------------- sources
 
@@ -190,9 +250,10 @@ const Local = struct {
     sample: series.Sample,
 };
 
-const Mode = enum { live, h1, d1, w1, mo1 };
-const mode_span = [_]i64{ 0, 3600, 86400, 7 * 86400, 30 * 86400 };
-const mode_name = [_][]const u8{ "live", "1h", "1d", "1w", "1mo" };
+pub const Style_ = enum { classic, btop };
+pub const Mode = enum { live, h1, d1, w1, mo1 };
+pub const mode_span = [_]i64{ 0, 3600, 86400, 7 * 86400, 30 * 86400 };
+pub const mode_name = [_][]const u8{ "live", "1h", "1d", "1w", "1mo" };
 
 /// What a cached layout depends on; any change re-plans from scratch.
 pub const LayoutKey = struct { w: usize = 0, h: usize = 0, host: usize = 0, np: usize = 0, ng: usize = 0, style: u8 = 0 };
@@ -345,6 +406,10 @@ pub const App = struct {
     frames: u64 = 0,
     bytes_out: u64 = 0,
     layout: Layout = .{},
+    style: Style_ = .classic,
+    tracks: Tracks,
+    /// btop net graph: one scale for download and upload ("sync").
+    net_sync: bool = false,
     /// Single-column (narrow) layout this frame: compact per-core numbers.
     narrow: bool = false,
 
@@ -363,6 +428,8 @@ pub const App = struct {
         app.h_watts.clear();
         app.h_rx.clear();
         app.h_tx.clear();
+        app.h_ram.clear();
+        app.tracks.clear();
         app.z_dirty = true;
         const h = app.hosts.items[app.host_i];
         const fd = proto.connect(h.addr) catch {
@@ -426,6 +493,7 @@ pub const App = struct {
         if (app.dir.names.len != l.reg.count()) {
             app.dir.reset(l.reg.count()) catch return;
             for (l.reg.list.items, 0..) |s, i| app.dir.set(i, s.name, s.scale) catch return;
+            app.tracks.sync(app.dir.names) catch {};
         }
         for (l.sample.vals.items, 0..) |v, i| if (i < app.dir.vals.len) {
             app.dir.vals[i] = v;
@@ -449,7 +517,7 @@ pub const App = struct {
             defer app.gpa.free(dir);
             app.onDirectory(dir) catch return;
         }
-        var names_buf: [64][]const u8 = undefined;
+        var names_buf: [512][]const u8 = undefined;
         const names = app.graphNames(&names_buf);
         const now = sys.now();
         const iv: i64 = app.interval_s;
@@ -476,6 +544,7 @@ pub const App = struct {
             }{ .f = &f, .i = i };
             const d = app.derive(look);
             app.pushDerived(d);
+            app.tracks.push(look);
         }
     }
 
@@ -524,6 +593,7 @@ pub const App = struct {
             const scale = try r.int(u32);
             try app.dir.set(i, name, scale);
         }
+        try app.tracks.sync(app.dir.names);
     }
 
     fn onLive(app: *App, p: []const u8) !void {
@@ -541,6 +611,7 @@ pub const App = struct {
     fn pushHist(app: *App) void {
         const d = app.derive(&app.dir);
         app.pushDerived(d);
+        app.tracks.push(&app.dir);
     }
 
     fn pushDerived(app: *App, d: Derived) void {
@@ -554,7 +625,7 @@ pub const App = struct {
 
     // ------------------------------------------------------------ derivations
 
-    fn gpus(app: *App, out: []GpuDesc) usize {
+    pub fn gpus(app: *App, out: []GpuDesc) usize {
         var n: usize = 0;
         var it = app.info.iter();
         while (it.next()) |line| {
@@ -571,7 +642,7 @@ pub const App = struct {
         return n;
     }
 
-    fn ifaceKind(app: *App, name: []const u8) []const u8 {
+    pub fn ifaceKind(app: *App, name: []const u8) []const u8 {
         var kb: [64]u8 = undefined;
         const key = std.fmt.bufPrint(&kb, "if.{s}", .{name}) catch return "";
         return app.info.get(key) orelse "";
@@ -595,11 +666,16 @@ pub const App = struct {
                 n += 1;
             }
         }
+        for (app.tracks.names.items) |name| {
+            if (n >= buf.len) break;
+            buf[n] = name;
+            n += 1;
+        }
         return buf[0..n];
     }
 
     /// Compute Derived from a lookup (current values or one history bucket).
-    fn derive(app: *App, look: anytype) Derived {
+    pub fn derive(app: *App, look: anytype) Derived {
         var d = Derived{ .cpu = look.get("cpu") };
         if (look.get("mem.used")) |u| if (look.get("mem.total")) |t| if (t > 0) {
             d.ram = 100 * u / t;
@@ -632,7 +708,7 @@ pub const App = struct {
         return d;
     }
 
-    fn power(app: *App, look: anytype) Power {
+    pub fn power(app: *App, look: anytype) Power {
         var p = Power{};
         if (look.get("p.sys")) |sysw| {
             // macOS: whole-machine from the battery controller
@@ -711,9 +787,11 @@ pub const App = struct {
         const span = mode_span[@intFromEnum(app.mode)];
         const end = sys.now() - app.offset;
         const start = end - span;
-        const nb = @max(@min(width, app.z.cpu.len), 8);
+        // braille graphs show two samples per cell
+        const want = if (app.style == .btop) 2 * app.scr.w else width;
+        const nb = @max(@min(want, app.z.cpu.len), 8);
         const step: u32 = @intCast(@max(@divFloor(span, @as(i64, @intCast(nb))), 1));
-        var names_buf: [64][]const u8 = undefined;
+        var names_buf: [512][]const u8 = undefined;
         const names = app.graphNames(&names_buf);
         var b = codec.Buf.init(app.gpa);
         defer b.deinit();
@@ -755,6 +833,17 @@ pub const App = struct {
             if (d.watts) |w| kwh += w * @as(f64, @floatFromInt(f.step)) / 3.6e6;
         }
         app.z.kwh = kwh;
+        _ = app.tracks.z_arena.reset(.retain_capacity);
+        for (app.tracks.names.items, app.tracks.z.items) |name, *zv| {
+            zv.* = &.{};
+            const sr = f.find(name) orelse continue;
+            const out = app.tracks.z_arena.allocator().alloc(f32, n) catch continue;
+            for (out, 0..) |*o, i| {
+                const bk = sr.b[i];
+                o.* = if (bk.n == 0) std.math.nan(f32) else @floatCast(@as(f64, @floatFromInt(bk.avg)) / @as(f64, @floatFromInt(if (sr.scale == 0) 1 else sr.scale)));
+            }
+            zv.* = out;
+        }
     }
 
     // ------------------------------------------------------------ main loop
@@ -872,6 +961,12 @@ pub const App = struct {
                     app.jobs.last_req_ns = 0;
                 },
                 'r' => app.connectHost(),
+                'b', 'B' => {
+                    app.style = if (app.style == .classic) .btop else .classic;
+                    app.layout.valid = false;
+                    if (app.mode != .live) app.z_dirty = true;
+                },
+                's', 'S' => app.net_sync = !app.net_sync,
                 '1'...'9' => {
                     const idx: usize = k - '1';
                     if (idx < app.hosts.items.len and idx != app.host_i) {
@@ -932,6 +1027,10 @@ pub const App = struct {
             app.jobs.price = app.info.num("price_per_kwh");
             app.jobs.currency = app.info.get("currency") orelse "$";
             app.jobs.draw(s, app.hostName(), app.conn != null);
+            return;
+        }
+        if (app.style == .btop and btop.fits(s.w, s.h)) {
+            btop.draw(app);
             return;
         }
         const cols = s.w;
@@ -995,7 +1094,7 @@ pub const App = struct {
         return @max(hl, hr);
     }
 
-    fn hostName(app: *App) []const u8 {
+    pub fn hostName(app: *App) []const u8 {
         return app.info.get("host") orelse app.hosts.items[app.host_i].name;
     }
 
@@ -1017,7 +1116,7 @@ pub const App = struct {
         _ = s.text(x, 0, clock, Style.dim_, w - @min(x, w));
     }
 
-    fn footer(app: *App, y: usize, w: usize) void {
+    pub fn footer(app: *App, y: usize, w: usize) void {
         const s = &app.scr;
         if (y >= s.h) return;
         var b: [256]u8 = undefined;
@@ -1029,7 +1128,9 @@ pub const App = struct {
         var ob: [32]u8 = undefined;
         const off: []const u8 = if (app.offset > 0) std.fmt.bufPrint(&ob, " -{d}h", .{@divFloor(app.offset, 3600)}) catch "" else "";
         const hosts_hint: []const u8 = if (app.hosts.items.len > 1) " · tab host" else "";
-        const txt = std.fmt.bufPrint(&b, "q quits · {s}{s} · +/- zoom · ←→ scroll · j jobs{s} · {d}s", .{ m, off, hosts_hint, app.interval_s }) catch "";
+        const sty: []const u8 = if (app.style == .btop) "b classic" else "b btop";
+        const sync_hint: []const u8 = if (app.style == .btop) (if (app.net_sync) " · s unsync" else " · s sync") else "";
+        const txt = std.fmt.bufPrint(&b, "q quits · {s}{s} · +/- zoom · ←→ scroll · {s}{s} · j jobs{s} · {d}s", .{ m, off, sty, sync_hint, hosts_hint, app.interval_s }) catch "";
         _ = s.text(0, y, txt, Style.dim_, w);
     }
 
@@ -1225,7 +1326,7 @@ pub const App = struct {
         }
     };
 
-    fn zoomed(app: *App) bool {
+    pub fn zoomed(app: *App) bool {
         return app.mode != .live and app.z.n > 0;
     }
 
@@ -1423,7 +1524,7 @@ pub const App = struct {
         };
     }
 
-    fn lastZ(v: []const f32) ?f64 {
+    pub fn lastZ(v: []const f32) ?f64 {
         var i = v.len;
         while (i > 0) {
             i -= 1;
@@ -1714,11 +1815,15 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
         .scr = .{ .gpa = gpa },
         .dir = Dir.init(gpa),
         .jobs = jobsview.View.init(gpa),
+        .tracks = Tracks.init(gpa),
     };
+    if (std.mem.eql(u8, cfg.style, "btop")) app.style = .btop;
+    if (style_override) |st| app.style = if (std.mem.eql(u8, st, "btop")) .btop else .classic;
     defer {
         app.scr.deinit();
         app.dir.deinit();
         app.jobs.deinit();
+        app.tracks.deinit();
         app.stopLocal();
         if (app.conn) |*cn| cn.deinit();
         app.hosts.deinit(gpa);
@@ -1755,3 +1860,4 @@ pub fn main(gpa: Allocator, cfg: *config.Config, host_arg: ?[]const u8) !void {
 pub var dump_spec: ?[]const u8 = null;
 pub var dump_zoom: u8 = 0;
 pub var dump_jobs: bool = false;
+pub var style_override: ?[]const u8 = null;
