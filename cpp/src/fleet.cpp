@@ -340,19 +340,29 @@ void Fleet::push_hist(FHost& h) {
     h.h_watts.push(power_of(h.info, l).total);
 }
 
-void Fleet::mark_dup(FHost& h) {
-    auto name = h.info.get("host");
-    if (!name) return;
-    for (FHost& o : hosts) {
-        if (&o == &h) break;
-        if (o.dup) continue;
-        auto on = o.info.get("host");
-        if (!on) continue;
-        if (*on == *name) {
+// Hide every host that reports the same name as an earlier, visible one.
+// Run over all hosts after each info frame, so the earlier entry wins
+// whichever host answers first (Zig markDups).
+void Fleet::mark_dups() {
+    for (size_t i = 0; i < hosts.size(); i++) {
+        FHost& h = hosts[i];
+        if (h.dup) continue;
+        auto name = h.info.get("host");
+        if (!name) continue;
+        for (size_t j = 0; j < i; j++) {
+            const FHost& o = hosts[j];
+            if (o.dup) continue;
+            auto on = o.info.get("host");
+            if (!on || *on != *name) continue;
+            // hidden for good: drop its connection, and a reconnect in
+            // progress (its info is kept from the last connection)
             h.dup = true;
             h.conn.reset();
+            h.pend.reset();
+            h.res.reset();  // a lookup in flight is abandoned (its thread frees it)
+            h.reconnect_at_ns = 0;
             h.state = FState::Idle;
-            return;
+            break;
         }
     }
 }
@@ -373,7 +383,9 @@ void Fleet::drain(FHost& h) {
             h.info.set(fr->payload);
             // remote value: clamped (Zig 4b59f09 panicked on huge values)
             if (OptD iv = h.info.num("interval")) h.interval_s = *iv >= 3600 ? 3600 : *iv < 1 ? 1 : static_cast<uint32_t>(*iv);
-            mark_dup(h);
+            mark_dups();
+            // a duplicate's connection is closed
+            if (!h.conn) return;
             break;
         }
         default: break;

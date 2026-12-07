@@ -342,13 +342,26 @@ int dev_fuzz_parsers(uint64_t iters, uint64_t seed) {
 
 int dev_fuzz_xz(const std::optional<std::string>& from, uint64_t iters, uint64_t seed) {
     Rng rng{seed};
-    // seeds: a small CRC32-checked archive (python lzma) plus the .htz
+    // seeds: small archives with each check (python lzma, xz) plus the .htz
     // files of --from DIR (a host-telemetry tier directory)
     std::vector<std::string> seeds;
     seeds.emplace_back(
         "\xfd\x37\x7a\x58\x5a\x00\x00\x01\x69\x22\xde\x36\x02\x00\x21\x01\x16\x00\x00\x00\x74\x2f\xe5\xa3\xe0\x01\x49\x00\x69\x5d\x00\x11\x9a\x0a\x83\x10\x45\x4a\xa1\xc6\x89\x4a\x95\x11\x3d\x85\x39\xaa\xa2\x27\x52\x3e\x3b\x15\x07\x0d\x22\x45\xcd\x16\x8a\x9b\x31\x09\x4e\x18\x1c\x9b\xe3\x0c\xa6\xb6\xf3\x2c\x84\x31\xce\xaf\xf0\x81\xcb\x95\x98\x6c\xc1\x86\x32\x0b\x42\x72\xdd\x91\x3e\x54\x16\xb8\x3b\xb6\x99\xa0"
         "\xa0\x16\xea\x44\x0e\x47\x75\x1c\x83\x17\xd7\x1c\x61\x17\x37\x66\xac\x5d\x71\x1d\x25\xfb\xf8\x37\x31\x02\x99\x7a\x8e\x97\xfb\xe9\x0c\x62\xc0\x00\x00\x00\x00\x00\x18\x89\x1b\xca\x00\x01\x81\x01\xca\x02\x00\x00\x1c\xe0\xad\x31\x3e\x30\x0d\x8b\x02\x00\x00\x00\x00\x01\x59\x5a",
         168);
+    // CRC64, SHA-256 and a three-block archive (the Zig reference's xz test)
+    for (std::string_view h : {
+             "fd377a585a000004e6d6b446020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a0024ee4bd575fd57cf00014c349741fe5d1fb6f37d010000000004595a",
+             "fd377a585a00000ae1fb0ca1020021010c0000008f98419c0100332368743120686f73743d740a23636f6c7320742c6370752f31300a23726f777320320a313739363630303030302c310a312c320a00e3255f241603f5ab22c31c19e6df8378469f924aa5d522ca8636ab701fd3238e000164343defa300189b4b9a01000000000a595a",
+             "fd377a585a0000016922de3602c0181421010c004b1b06240100132368743120686f73743d740a23636f6c7320742c009265731d02c0181421010c004b1b06240100136370752f31300a23726f777320320a3137393636001d99075002c0100c21010c006545c59801000b30303030302c310a312c320a008ea8777d000328142814200c1997cec83e300d8b020000000001595a",
+         }) {
+        std::string x;
+        for (size_t i = 0; i + 1 < h.size(); i += 2) {
+            auto nib = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+            x += static_cast<char>(nib(h[i]) * 16 + nib(h[i + 1]));
+        }
+        seeds.push_back(std::move(x));
+    }
     if (from)
         if (auto names = list_dir(*from))
             for (const std::string& n : *names)

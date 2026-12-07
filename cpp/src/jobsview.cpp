@@ -159,7 +159,7 @@ void JobsView::draw(Screen& s, std::string_view host, bool connected, int tracke
         if (y + 2 >= s.h) break;
         s.text(0, y, row_name(r), Style::strong(), name_w);
         size_t x = name_w + 1;
-        s.text(x, y, fmtc(256, "{} {}", r.as, r.lease), Style::dimmed(), subz(w, x));
+        s.text(x, y, fmt_cut(256, "{} {}", r.as, r.lease), Style::dimmed(), subz(w, x));
         std::string wall = dur(r.wall);
         if (w > wall.size()) s.text(w - wall.size(), y, wall, Style::dimmed(), wall.size());
         y++;

@@ -1,11 +1,15 @@
 // xz / LZMA2 decoder for `import-host-telemetry` (.htz archives). A port of
-// the decoder the Zig reference uses (std.compress.xz in Zig 0.17), so the
-// same archives give the same text and fail the same way:
-//   - errors before the first block: NotXzStream, WrongChecksum, EndOfStream;
-//   - any error while decoding a block or the index: ReadFailed;
-//   - input ending inside a block's check field: success, with the text of
-//     the blocks before it (that block's text is dropped);
-//   - block check fields (CRC32/CRC64/SHA-256) are skipped, not verified;
+// the Zig reference's xzText (src/import.zig: the container walked by hand,
+// LZMA2 data through std.compress.lzma2), so the same archives give the same
+// text and fail the same way:
+//   - errors in the 12-byte stream header: EndOfStream, NotXzStream,
+//     WrongChecksum;
+//   - anything wrong after it is ReadFailed: a block header's CRC32, reserved
+//     flag bits or declared sizes; a block's check (CRC32, CRC64 or SHA-256
+//     of its text); the index (record count, each record's unpadded and
+//     uncompressed size, zero padding, CRC32); the footer (CRC32, backward
+//     size, stream flags equal to the header's, "YZ"); and any cut, including
+//     one inside a check field;
 //   - data after the stream footer is ignored.
 #pragma once
 

@@ -841,6 +841,23 @@ identical for both, and another showed it for Odin only, so it is timing,
 not a change. Every other row is as before. Ports that still drop long
 status messages (Nim, C, C++) will now differ on `host-unknown`.
 
+## C++ copies zig-fixes2
+
+vitals-cpp (branch cpp-fixes2) copies rules 1–8 of "Fixes on branch
+zig-fixes2". Rule 1 was already its own; rule 8 holds already (columns are
+`std::vector`s). `src/xz.cpp` now verifies the xz container as Zig's
+`xzText` does (it had copied std's skipped checks on purpose), with its own
+CRC64 and SHA-256. The Zig regression tests are ported (`tests/test_import.cpp`,
+`tests/test_tui.cpp`).
+
+| check (Mac unless named) | result |
+|---|---|
+| unit tests, ASan + UBSan | 133 pass; all pass on lin-big-omarchy |
+| `parity/run.sh --quick vitals-zig vitals-cpp` | identical / ok in every row; `flags` identical (`host-unknown` now shows the cut status as Zig does) |
+| `--dump` vs vitals-zig: 17 sizes incl. 22–40 columns with the process box × 10 modes; duplicate-host fleets; long socket paths up to 600 columns | 200/200 identical |
+| import vs vitals-zig: `compare-import.py` (150 Mac + 100 lin-big-omarchy cases), every prefix and bit flip of six archives (4,070 files) | identical |
+| `fuzz-xz` 220,000 inputs (ASan + UBSan, lin-big-omarchy), `make check` | 0 crashes |
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

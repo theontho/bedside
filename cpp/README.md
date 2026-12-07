@@ -66,10 +66,13 @@ Development commands, not in the usage text: `chunk-stats FILE`,
 `--dump WxH [--zoom N] [--jobs] [--fleet]` / `--dump-ansi WxH` for the TUI.
 
 `import-host-telemetry` has its own xz/LZMA2 decoder (`src/xz.cpp`, no
-third-party code). It is a port of the decoder Zig 0.17's standard library
-has, so the same archives give the same text and the same errors: block
-checks are skipped, not verified, and input that ends inside a block's check
-field ends the text there, as in Zig.
+third-party code). The LZMA2 data is decoded as Zig 0.17's standard library
+does, and the container is checked as the Zig reference's own `xzText` does,
+so the same archives give the same text and the same errors: each block
+header's CRC32, reserved bits and sizes, each block's CRC32/CRC64/SHA-256,
+the index and the footer are verified, and an archive that fails any of them
+or is cut anywhere prints `PATH: ReadFailed` and is skipped. Bytes after the
+footer are ignored.
 
 ## Error handling
 

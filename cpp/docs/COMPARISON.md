@@ -9,6 +9,29 @@ port showed about the implementations.
 
 ## Compatibility checks
 
+### zig-fixes2 copied (bbb632a, 7 December 2026)
+
+vitals-cpp copies the Zig fixes of branch zig-fixes2: the status line keeps
+up to 512 bytes and cuts a longer message on a UTF-8 boundary with "…"
+(it dropped messages of 128+ bytes), and so do the jobs view's "REQUESTER
+LEASE" line (256 bytes) and the privacy-2 sensor labels (32 bytes); fleet
+duplicates are re-checked over every host after each info frame (the
+earlier entry wins whatever answers first, and a hidden host drops its
+pending connect or lookup); process and sensor requests stop whenever the
+btop boxes are not drawn (classic, jobs, fleet, `o`, too small), so the sort
+keys do nothing in the classic view; the process header below 35 columns
+is laid out as the rows; and `import-host-telemetry` verifies the xz
+container (below). The fleet's top-process cut was already Zig's new rule.
+
+| check | result |
+|---|---|
+| unit tests (ASan + UBSan), with the Zig tests ported (xz checks with every prefix and bit flip, `fmtCut`, status cut, process requests, header widths 22–60, top-process name, duplicates in 4 arrival orders) | 133 on the Mac, all pass; all pass on lin-big-omarchy (GCC 16) |
+| `tests/compare-dump.sh` against the Zig daemon: 17 sizes (1x1, 20x5, 22–40 columns by 40–60 rows with the process box, up to 200x60) × 10 modes (btop, classic, privacy 1/2, jobs, `--scroll`, `--keys m`/`o`/`b`) | 170/170 byte-identical |
+| `--dump` with a fleet config listing the same daemons twice (socket and TCP, and two sockets), privacy 0 and 2; long `--socket` paths (ASCII and 300 × "é") in btop, classic and jobs; 5 sizes up to 600x20 | 30/30 byte-identical |
+| `tests/compare-import.py` (Mac 150 cases, lin-big-omarchy 100) and every prefix and bit flip of six small archives (each check type, multi-block CRC64 and SHA-256), 4,070 files | identical output, exit code and chunk files |
+| `parity/run.sh --quick vitals-zig vitals-cpp` | identical or ok in every row, `flags` included (`host-unknown`) |
+| `make check`; `fuzz-xz -n 200000` and 20,000 on the real archive (ASan + UBSan, lin-big-omarchy) | 0 crashes |
+
 ### Catch-up to main (75c4048, 7 December 2026)
 
 Against the installed `vitals-zig` (current main) on the Mac:
@@ -43,12 +66,13 @@ It is a daemon flag that Zig does not have. The C port added it so a second
 daemon can serve its own TCP port without editing the shared config.
 
 **`import-host-telemetry`.** The xz/LZMA2 decoder (`src/xz.cpp`, about
-500 lines) is a port of Zig 0.17's `std.compress.xz`, not of liblzma, so
-damaged archives fail exactly as in Zig. That meant copying Zig's quirks on
-purpose: block checks (CRC32, CRC64, SHA-256) are skipped rather than
-verified; an archive that ends inside a block's check field succeeds with
-the text of the earlier blocks (Zig's reader sees the end of the stream
-there); every error after the stream header is reported as `ReadFailed`.
+650 lines) decodes LZMA2 as Zig 0.17's `std.compress.lzma2` does (not as
+liblzma), and walks the container as the Zig reference's `xzText` does since
+zig-fixes2, so damaged archives fail exactly as in Zig: block header CRC32,
+reserved bits and declared sizes, each block's CRC32/CRC64/SHA-256, the
+index (record count and sizes, padding, CRC32) and the footer are verified,
+any cut is an error, and every error after the stream header is reported as
+`ReadFailed`. Until zig-fixes2 it copied std's skipped checks on purpose.
 
 ## Safety
 
@@ -102,7 +126,8 @@ Found while porting the catch-up features (7 December 2026):
 10. **xz block checks are not verified** (Zig std `xz/Decompress.zig`). A
     corrupt archive whose LZMA2 data still decodes imports wrong values
     silently, and a truncated archive can import only part of a day without
-    an error. vitals-cpp copies this to keep the output identical.
+    an error. vitals-cpp copied this to keep the output identical; Zig
+    verifies the checks since zig-fixes2, and so does vitals-cpp.
 
 ### Zig bugs from the earlier lists that vitals-cpp avoids
 

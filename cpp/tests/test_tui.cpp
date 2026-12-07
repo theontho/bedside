@@ -1400,3 +1400,156 @@ TEST(fleet_footer_counts_hosts_past_the_cap) {
     f.draw(s, "", nullptr);
     CHECK(screen_row(s, s.h - 1).find("+4 not shown") != std::string::npos);
 }
+
+// ---- zig-fixes2: long text cut with "…", process requests, header, fleet
+
+TEST(tui_cut_text_keeps_what_fits_and_ends_a_cut_with_an_ellipsis) {
+    // Zig sys "fmtCut keeps what fits and ends a cut text with an ellipsis"
+    CHECK_EQ(fmt_cut(10, "{} {}", "abc", 12), std::string("abc 12"));
+    CHECK_EQ(cut_text("0123456789", 10), std::string("0123456789"));  // exactly full
+    CHECK_EQ(cut_text("0123456789a", 10), std::string("0123456…"));
+    // never inside a character: "é" (2 bytes) would straddle byte 7
+    CHECK_EQ(cut_text("abcdefééé", 10), std::string("abcdef…"));
+    CHECK_EQ(cut_text("€€€€", 10), std::string("€€…"));
+    CHECK_EQ(cut_text("abc", 2), std::string("a"));
+}
+
+TEST(tui_long_status_is_cut_with_an_ellipsis_not_dropped) {
+    // regression (Z6/RC2): a status of 128+ bytes was emptied, so "cannot
+    // connect to …" never showed for a long address
+    FakeApp f(false);
+    App& app = f.app;
+    const std::string addr = "/private/var/folders/xy/" + std::string(120, 'd') + "/T/vitals-parity/host-unknown/vitals.sock";
+    app.set_status(std::format("cannot connect to {} ({}); retrying in {}s (r now)", "nope", addr, 1));
+    CHECK(app.status_msg.starts_with("cannot connect to nope (/private"));
+    CHECK(app.status_msg.ends_with("retrying in 1s (r now)"));
+    std::string long_;
+    for (size_t i = 0; i < 300; i++) long_ += "€";
+    app.set_status(std::format("cannot connect to {}", long_));
+    const std::string& m2 = app.status_msg;
+    CHECK(m2.size() <= kStatusMax && m2.size() > kStatusMax - 6);
+    CHECK(m2.ends_with("€…"));
+}
+
+TEST(panels_leaving_btop_stops_process_and_sensor_requests) {
+    // regression: want_procs was reset only when the btop view drew, so after
+    // `b` (classic) or `j` (jobs) the TUI kept asking every interval
+    FakeApp f(false);
+    App& app = f.app;
+    fake_panels(app);
+    app.scr.resize(200, 55);
+    app.draw();
+    CHECK(app.pv.want_procs && app.pv.want_sensors);
+    app.style = StyleKind::Classic;
+    app.draw();
+    CHECK(!app.pv.want_procs && !app.pv.want_sensors);
+    // the sort keys do nothing in the classic view
+    const procs::Key before = app.pv.key;
+    app.on_keys("m");
+    CHECK(app.pv.key == before);
+    app.style = StyleKind::Btop;
+    app.draw();
+    CHECK(app.pv.want_procs);
+    app.show_jobs = true;
+    app.draw();
+    CHECK(!app.pv.want_procs && !app.pv.want_sensors);
+    app.show_jobs = false;
+    // `o` hides the boxes
+    app.panels_flip = true;
+    app.draw();
+    CHECK(!app.pv.want_procs && !app.pv.want_sensors);
+    app.panels_flip = false;
+    app.draw();
+    CHECK(app.pv.want_procs);
+    // too small to draw anything
+    app.scr.resize(10, 1);
+    app.draw();
+    CHECK(!app.pv.want_procs && !app.pv.want_sensors);
+}
+
+TEST(panels_header_below_35_columns_lines_up_with_rows) {
+    // regression: without the pid column the header drew its titles from
+    // x = 0 and then wrote "Program" over them
+    FakeApp f(false);
+    App& app = f.app;
+    fake_panels(app);
+    for (size_t w : {22, 28, 30, 34, 36, 40, 60}) {
+        app.scr.resize(w, 12);
+        app.scr.clear();
+        btop_proc_box(app, Rect{0, 0, w, 12});
+        const std::string head = screen_row(app.scr, 1), row = screen_row(app.scr, 2);
+        // fake_panels' first row: cpu 99.5, name sshd-session
+        const size_t hc = head.find("Cpu%"), rc = row.find("99.5");
+        CHECK(hc != std::string::npos && rc != std::string::npos);
+        CHECK_EQ(ulen(std::string_view(head).substr(0, hc)), ulen(std::string_view(row).substr(0, rc)));
+        const size_t hp = head.find("Program"), rp = row.find("sshd-session");
+        CHECK(hp != std::string::npos && rp != std::string::npos);
+        CHECK_EQ(ulen(std::string_view(head).substr(0, hp)), ulen(std::string_view(row).substr(0, rp)));
+    }
+}
+
+namespace {
+
+// Connect h to a socket pair and hand it frames (Zig feedHost).
+struct Feed {
+    Fd peer;
+    void open(Fleet& f, FHost& h) {
+        int fds[2];
+        CHECK_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
+        peer = Fd(fds[1]);
+        f.established(h, Fd(fds[0]));
+    }
+    void send(Fleet& f, FHost& h, char type, std::string_view p) {
+        std::string b(4, '\0');
+        wr_le32(b.data(), static_cast<uint32_t>(p.size() + 1));
+        b += type;
+        b += p;
+        CHECK_EQ(::write(peer.get(), b.data(), b.size()), static_cast<ssize_t>(b.size()));
+        if (!h.conn) return;
+        CHECK(h.conn->fill(1000) == Fill::Data);
+        f.drain(h);
+    }
+};
+
+}  // namespace
+
+TEST(fleet_top_process_name_cut_to_32_bytes_on_a_character_boundary) {
+    // regression (Zig RC1): 32 characters could be more than 32 bytes
+    std::vector<HostCfg> hosts = {{"local", "/x"}};
+    Fleet f(hosts);
+    FHost& h = f.hosts[0];
+    Feed fd;
+    fd.open(f, h);
+    auto rep = [](std::string_view s, size_t n) {
+        std::string o;
+        for (size_t i = 0; i < n; i++) o += s;
+        return o;
+    };
+    const std::pair<std::string, std::string> cases[] = {
+        {rep("Ä", 20), rep("Ä", 16)},      // 2-byte: 32 bytes exactly
+        {rep("€", 20), rep("€", 10)},      // 3-byte: 30, not 33
+        {rep("\U0001f600", 9), rep("\U0001f600", 8)},  // 4-byte: 32
+        {rep("a", 40), rep("a", 32)},
+        {rep("x", 31) + "Ä", rep("x", 31)},  // a character straddling byte 32
+        {"short Ä", "short Ä"},
+    };
+    for (const auto& [name, want] : cases) {
+        fd.send(f, h, 'P', std::format("sort=cpu\n\n1\troot\t50\t\t\t\t\t\t\t{}\t\n", name));
+        CHECK_EQ(h.top_name, want);
+    }
+}
+
+TEST(fleet_duplicate_hosts_do_not_depend_on_which_info_frame_arrives_first) {
+    // regression (Zig RC3): the later entry's info arriving first left both shown
+    std::vector<HostCfg> hosts = {{"local", "/x"}, {"mac", "/y"}, {"other", "/z"}};
+    const std::array<std::array<size_t, 3>, 4> orders = {{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}}};
+    const char* names[] = {"host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"};
+    for (const auto& order : orders) {
+        Fleet f(hosts);
+        std::array<Feed, 3> feeds;
+        for (size_t i = 0; i < 3; i++) feeds[i].open(f, f.hosts[i]);
+        for (size_t i : order) feeds[i].send(f, f.hosts[i], 'I', names[i]);
+        CHECK(!f.hosts[0].dup && f.hosts[1].dup && !f.hosts[2].dup);
+        CHECK(!f.hosts[1].conn.has_value());
+    }
+}

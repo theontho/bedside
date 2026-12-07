@@ -1,10 +1,13 @@
-// xz / LZMA2 decoder (see xz.hpp). Structure and error behaviour follow Zig
-// 0.17's std.compress.{xz,lzma2,lzma}; names are kept close to make the two
-// easy to compare.
+// xz / LZMA2 decoder (see xz.hpp). The LZMA2/LZMA data follows Zig 0.17's
+// std.compress.{lzma2,lzma}; the container (headers, checks, index, footer)
+// follows the Zig reference's own xzText/xzBody in src/import.zig. Names are
+// kept close to make them easy to compare.
 #include "xz.hpp"
 
 #include <array>
 #include <cstdint>
+#include <optional>
+#include <utility>
 #include <vector>
 
 #include "util.hpp"
@@ -437,90 +440,187 @@ XR<uint64_t> lzma2(In& in, std::string& out) {
     return n_read;
 }
 
+// ------------------------------------------------------------ checks
+
+constexpr std::array<uint64_t, 256> make_crc64_table() {
+    std::array<uint64_t, 256> t{};
+    for (uint64_t i = 0; i < 256; i++) {
+        uint64_t c = i;
+        for (int k = 0; k < 8; k++) c = (c & 1) ? 0xC96C5795D7870F42ull ^ (c >> 1) : c >> 1;
+        t[i] = c;
+    }
+    return t;
+}
+constexpr auto kCrc64Table = make_crc64_table();
+
+// CRC-64/XZ (ECMA-182, reflected), the xz CRC64 check.
+uint64_t crc64(std::string_view data) {
+    uint64_t c = ~uint64_t{0};
+    for (unsigned char ch : data) c = kCrc64Table[(c ^ ch) & 0xff] ^ (c >> 8);
+    return ~c;
+}
+
+// SHA-256 (FIPS 180-4), the xz SHA-256 check.
+std::array<uint8_t, 32> sha256(std::string_view data) {
+    static constexpr std::array<uint32_t, 64> k = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    std::array<uint32_t, 8> h = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                                 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    auto rotr = [](uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); };
+    auto block = [&](const uint8_t* p) {
+        std::array<uint32_t, 64> w{};
+        for (size_t i = 0; i < 16; i++)
+            w[i] = (uint32_t{p[4 * i]} << 24) | (uint32_t{p[4 * i + 1]} << 16) | (uint32_t{p[4 * i + 2]} << 8) | p[4 * i + 3];
+        for (size_t i = 16; i < 64; i++) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (size_t i = 0; i < 64; i++) {
+            const uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
+            const uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+            hh = g;
+            g = f;
+            f = e;
+            e = d + t1;
+            d = c;
+            c = b;
+            b = a;
+            a = t1 + t2;
+        }
+        h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += hh;
+    };
+    const auto* p = reinterpret_cast<const uint8_t*>(data.data());
+    size_t n = data.size();
+    for (; n >= 64; n -= 64, p += 64) block(p);
+    std::array<uint8_t, 128> tail{};
+    for (size_t i = 0; i < n; i++) tail[i] = p[i];
+    tail[n] = 0x80;
+    const size_t tl = n + 9 <= 64 ? 64 : 128;
+    const uint64_t bits = uint64_t{data.size()} * 8;
+    for (size_t i = 0; i < 8; i++) tail[tl - 1 - i] = static_cast<uint8_t>(bits >> (8 * i));
+    block(tail.data());
+    if (tl == 128) block(tail.data() + 64);
+    std::array<uint8_t, 32> out{};
+    for (size_t i = 0; i < 8; i++)
+        for (size_t j = 0; j < 4; j++) out[4 * i + j] = static_cast<uint8_t>(h[i] >> (24 - 8 * j));
+    return out;
+}
+
 // ------------------------------------------------------------ xz
 
-XR<> read_block(In& in, std::string& out, bool& end) {
+// One block (its first byte, the header size, is not 0); appends its text to
+// out and returns its unpadded size (header + data + check).
+XR<uint64_t> read_block(In& in, std::string& out, uint8_t check, size_t check_len) {
     XTRY(first, in.peek_byte());
-    if (first == 0) {
-        end = true;
-        return {};
-    }
-    const size_t declared = size_t{first} * 4;
-    if (in.left() < declared) return std::unexpected(XErr::EndOfStream);
-    const size_t hstart = in.pos;
-    in.pos++;
-    XTRY(flags, in.byte());
-    const unsigned filters = (flags & 3) + 1;
-    if (filters > 1) return std::unexpected(XErr::Unsupported);
+    const size_t hsize = (size_t{first} + 1) * 4;
+    XTRY(hdr, in.take(hsize));
+    if (crc32(hdr.substr(0, hsize - 4)) != le32(hdr.data() + hsize - 4)) return std::unexpected(XErr::Corrupt);
+    In hr{hdr.substr(0, hsize - 4), 1};
+    XTRY(flags, hr.byte());
+    if (flags & 0x3c) return std::unexpected(XErr::Corrupt);       // reserved bits
+    if (flags & 0x03) return std::unexpected(XErr::Unsupported);   // more than one filter
     std::optional<uint64_t> packed_size, unpacked_size;
     if (flags & 0x40) {
-        XTRY(v, in.leb128());
+        XTRY(v, hr.leb128());
         packed_size = v;
     }
     if (flags & 0x80) {
-        XTRY(v, in.leb128());
+        XTRY(v, hr.leb128());
         unpacked_size = v;
     }
-    XTRY(filter, in.leb128());
-    if (filter != 0x21) return std::unexpected(XErr::Unsupported);
-    XTRY(props_size, in.leb128());
+    XTRY(filter, hr.leb128());
+    if (filter != 0x21) return std::unexpected(XErr::Unsupported);  // LZMA2 only
+    XTRY(props_size, hr.leb128());
     if (props_size != 1) return std::unexpected(XErr::Corrupt);
-    XCHECK(in.byte());  // dictionary size: unused (the whole block is the window)
-    const size_t actual = in.pos - hstart;
-    if (actual > declared) return std::unexpected(XErr::Corrupt);
-    for (size_t i = actual; i < declared; i++) {
-        XTRY(z, in.byte());
-        if (z != 0) return std::unexpected(XErr::Corrupt);
-    }
-    const uint32_t computed = crc32(in.b.substr(hstart, declared));
-    XTRY(stored, in.le32());
-    if (computed != stored) return std::unexpected(XErr::Corrupt);  // WrongChecksum
+    XCHECK(hr.byte());  // dictionary size: unused (the whole block is the window)
+    for (size_t i = hr.pos; i < hr.b.size(); i++)
+        if (hr.b[i] != 0) return std::unexpected(XErr::Corrupt);
+
     const size_t before = out.size();
-    XTRY(packed_read, lzma2(in, out));
-    const size_t unpacked = out.size() - before;
-    if (packed_size && *packed_size != packed_read) return std::unexpected(XErr::Corrupt);
-    if (unpacked_size && *unpacked_size != unpacked) return std::unexpected(XErr::Corrupt);
-    const uint64_t counter = declared + packed_read;
-    XTRY(pad, in.take(static_cast<size_t>((4 - counter % 4) % 4)));
+    XTRY(packed_n, lzma2(in, out));
+    const std::string_view data = std::string_view(out).substr(before);
+    if (packed_size && *packed_size != packed_n) return std::unexpected(XErr::Corrupt);
+    if (unpacked_size && *unpacked_size != data.size()) return std::unexpected(XErr::Corrupt);
+    XTRY(pad, in.take(static_cast<size_t>((4 - (hsize + packed_n) % 4) % 4)));
     for (char c : pad)
         if (c != 0) return std::unexpected(XErr::Corrupt);
-    return {};
+    XTRY(want, in.take(check_len));
+    bool ok = true;
+    switch (check) {
+    case 0x01: ok = crc32(data) == le32(want.data()); break;
+    case 0x04: ok = crc64(data) == le64(want.data()); break;
+    case 0x0A: {
+        const auto h = sha256(data);
+        ok = want == std::string_view(reinterpret_cast<const char*>(h.data()), h.size());
+        break;
+    }
+    default: break;
+    }
+    if (!ok) return std::unexpected(XErr::Corrupt);  // WrongChecksum
+    return hsize + packed_n + check_len;
 }
 
-XR<uint64_t> count_leb128(In& in, uint64_t& counter) {
-    if (in.left() < 8) return std::unexpected(XErr::EndOfStream);  // Zig fills 8 bytes first
-    const size_t start = in.pos;
-    XTRY(v, in.leb128());
-    counter += in.pos - start;
-    return v;
-}
-
-XR<> finish(In& in, uint64_t block_count) {
+// The index (one record per block: unpadded and uncompressed size), then the
+// stream footer.
+XR<> finish(In& in, const std::vector<std::array<uint64_t, 2>>& records, std::string_view flags) {
     const size_t istart = in.pos;
     in.pos++;  // the index indicator (0)
-    uint64_t counter = 1;
-    XTRY(records, count_leb128(in, counter));
-    if (records != block_count) return std::unexpected(XErr::Corrupt);
-    for (uint64_t i = 0; i < records; i++) {
-        XCHECK(count_leb128(in, counter));
-        XCHECK(count_leb128(in, counter));
+    XTRY(count, in.leb128());
+    if (count != records.size()) return std::unexpected(XErr::Corrupt);
+    for (const auto& r : records) {
+        XTRY(unpadded, in.leb128());
+        if (unpadded != r[0]) return std::unexpected(XErr::Corrupt);
+        XTRY(uncompressed, in.leb128());
+        if (uncompressed != r[1]) return std::unexpected(XErr::Corrupt);
     }
-    XTRY(pad, in.take(static_cast<size_t>((4 - counter % 4) % 4)));
+    XTRY(pad, in.take((4 - (in.pos - istart) % 4) % 4));
     for (char c : pad)
         if (c != 0) return std::unexpected(XErr::Corrupt);
-    const uint32_t computed = crc32(in.b.substr(istart, in.pos - istart));
+    const size_t index_size = in.pos - istart;
+    const uint32_t computed = crc32(in.b.substr(istart, index_size));
     XTRY(stored, in.le32());
     if (computed != stored) return std::unexpected(XErr::Corrupt);
-    const uint64_t index_size = counter + pad.size() + 4;
-    XTRY(fcrc, in.le32());
-    if (in.left() < 6) return std::unexpected(XErr::EndOfStream);
-    if (fcrc != crc32(in.b.substr(in.pos, 6))) return std::unexpected(XErr::Corrupt);
-    XTRY(backward, in.le32());
-    if ((uint64_t{backward} + 1) * 4 != index_size) return std::unexpected(XErr::Corrupt);
-    in.pos += 2;  // stream flags
-    XTRY(magic, in.take(2));
-    if (magic != "YZ") return std::unexpected(XErr::Corrupt);
+    // footer: CRC32 of (backward size, flags), backward size, flags, "YZ"
+    XTRY(foot, in.take(12));
+    if (crc32(foot.substr(4, 6)) != le32(foot.data())) return std::unexpected(XErr::Corrupt);
+    if ((uint64_t{le32(foot.data() + 4)} + 1) * 4 != index_size + 4) return std::unexpected(XErr::Corrupt);
+    if (foot.substr(8, 2) != flags || foot.substr(10, 2) != "YZ") return std::unexpected(XErr::Corrupt);
     return {};
+}
+
+XR<std::string> body(std::string_view data) {
+    // stream flags: a zero byte, then the check type in the low 4 bits
+    const auto f0 = static_cast<uint8_t>(data[6]), check = static_cast<uint8_t>(data[7]);
+    if (f0 != 0 || (check & 0xf0) != 0) return std::unexpected(XErr::Corrupt);
+    size_t check_len = 0;
+    switch (check) {
+    case 0x00: check_len = 0; break;
+    case 0x01: check_len = 4; break;
+    case 0x04: check_len = 8; break;
+    case 0x0A: check_len = 32; break;
+    default: return std::unexpected(XErr::Unsupported);
+    }
+    In in{data, 12};
+    std::string out;
+    std::vector<std::array<uint64_t, 2>> records;
+    while (true) {
+        XTRY(first, in.peek_byte());
+        if (first == 0) break;  // the index
+        const size_t before = out.size();
+        XTRY(unpadded, read_block(in, out, check, check_len));
+        records.push_back({unpadded, out.size() - before});
+    }
+    XCHECK(finish(in, records, data.substr(6, 2)));
+    return out;
 }
 
 #undef XTRY
@@ -529,44 +629,13 @@ XR<> finish(In& in, uint64_t block_count) {
 }  // namespace
 
 std::expected<std::string, std::string_view> xz_decode(std::string_view data) {
-    In in{data};
-    auto magic = in.take(6);
-    if (!magic) return std::unexpected("EndOfStream");
-    if (*magic != std::string_view("\xFD" "7zXZ\0", 6)) return std::unexpected("NotXzStream");
-    if (in.left() < 2) return std::unexpected("EndOfStream");
-    const uint32_t computed = crc32(data.substr(in.pos, 2));
-    const auto check = static_cast<uint8_t>(data[in.pos + 1] & 0x0F);
-    in.pos += 2;
-    auto stored = in.le32();
-    if (!stored) return std::unexpected("EndOfStream");
-    if (computed != *stored) return std::unexpected("WrongChecksum");
-    std::string out;
-    uint64_t blocks = 0;
-    while (true) {
-        const size_t mark = out.size();
-        bool end = false;
-        if (!read_block(in, out, end)) return std::unexpected("ReadFailed");
-        if (end) {
-            if (!finish(in, blocks)) return std::unexpected("ReadFailed");
-            return out;
-        }
-        size_t check_len = 0;
-        switch (check) {
-        case 0x00: check_len = 0; break;
-        case 0x01: check_len = 4; break;
-        case 0x04: check_len = 8; break;
-        case 0x0A: check_len = 32; break;
-        default: return std::unexpected("ReadFailed");  // Unsupported
-        }
-        // the input ends inside the check: Zig's reader sees the end of the
-        // stream there and drops this block's text
-        if (in.left() < check_len) {
-            out.resize(mark);
-            return out;
-        }
-        in.pos += check_len;
-        blocks++;
-    }
+    if (data.size() < 6) return std::unexpected("EndOfStream");
+    if (data.substr(0, 6) != std::string_view("\xFD" "7zXZ\0", 6)) return std::unexpected("NotXzStream");
+    if (data.size() < 12) return std::unexpected("EndOfStream");
+    if (crc32(data.substr(6, 2)) != le32(data.data() + 8)) return std::unexpected("WrongChecksum");
+    auto r = body(data);
+    if (!r) return std::unexpected("ReadFailed");
+    return std::move(*r);
 }
 
 }  // namespace vitals
