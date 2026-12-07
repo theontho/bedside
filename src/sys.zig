@@ -427,7 +427,7 @@ pub fn parseDuration(s: []const u8) ?i64 {
         365 * 86400
     else
         return null;
-    return n * mult;
+    return std.math.mul(i64, n, mult) catch null;
 }
 
 test "parseDuration" {
@@ -435,6 +435,7 @@ test "parseDuration" {
     try std.testing.expectEqual(@as(?i64, 90), parseDuration("90"));
     try std.testing.expectEqual(@as(?i64, 1800), parseDuration("30m"));
     try std.testing.expectEqual(@as(?i64, null), parseDuration("x"));
+    try std.testing.expectEqual(@as(?i64, null), parseDuration("999999999999999999y")); // overflowed
 }
 
 pub const Tm = extern struct {
@@ -455,9 +456,20 @@ extern "c" fn mktime(tm: *Tm) c.time_t;
 
 pub fn localTm(t: i64) Tm {
     var tm: Tm = std.mem.zeroes(Tm);
-    const tt: c.time_t = @intCast(t);
+    // years 0..9999 only: callers print tm.year + 1900 as unsigned, and times
+    // can come from another host or from disk
+    const tt: c.time_t = @intCast(std.math.clamp(t, -62_167_219_200 + 86400, 253_402_300_799 - 86400));
     _ = localtime_r(&tt, &tm);
     return tm;
+}
+
+test "localTm stays within printable years" {
+    for ([_]i64{ std.math.minInt(i64), -1e15, 0, std.math.maxInt(i64) }) |t| {
+        const tm = localTm(t);
+        try std.testing.expect(tm.year + 1900 >= 0 and tm.year + 1900 <= 9999);
+    }
+    var b: [32]u8 = undefined;
+    _ = fmtLocal(&b, std.math.minInt(i64));
 }
 
 /// "2026-12-06 14:05" in local time.

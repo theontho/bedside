@@ -61,7 +61,7 @@ pub const Source = struct {
                 nm.* = try a.dupe(u8, try proto.readStr16(&r));
                 _ = try r.int(u32);
             }
-            s.interval = @intCast(@max(1, sys.clampUsize(s.num("interval") orelse 1, 86400)));
+            s.interval = remoteInterval(s.num("interval"));
             s.label = s.get("host") orelse addr;
         } else |_| {
             if (host_arg != null) {
@@ -111,7 +111,10 @@ pub const Source = struct {
             try proto.encodeQuery(&b, start, end, step, names);
             try cn.send(b.items());
             const payload = try cn.await(a, .result, 60_000);
-            return proto.decodeResult(a, payload);
+            const f = try proto.decodeResult(a, payload);
+            // callers index series by position: a daemon must answer every name
+            if (f.series.len != names.len) return error.Corrupt;
+            return f;
         }
         const tier = store.pickTier(&s.cfg.tiers, start, step, sys.now());
         var res = try store.newResult(s.gpa, names, start, end, step, tier.name);
@@ -146,7 +149,7 @@ fn toFrame(a: Allocator, res: *const store.Result) !proto.RFrame {
             if (ag.n == 0) {
                 bk.* = .{ .n = 0, .min = proto.NONE, .avg = proto.NONE, .max = proto.NONE };
             } else {
-                bk.* = .{ .n = @intCast(@min(ag.n, std.math.maxInt(i32))), .min = proto.clamp32(ag.min), .avg = proto.clamp32(@intFromFloat(@round(ag.sum / @as(f64, @floatFromInt(ag.n))))), .max = proto.clamp32(ag.max) };
+                bk.* = .{ .n = @intCast(@min(ag.n, std.math.maxInt(i32))), .min = proto.clamp32(ag.min), .avg = proto.clamp32(sys.satI64(@round(ag.sum / @as(f64, @floatFromInt(ag.n))))), .max = proto.clamp32(ag.max) };
             }
         }
     }
@@ -174,13 +177,30 @@ fn localNames(a: Allocator, root: []const u8) ![][]const u8 {
     return list.toOwnedSlice(a);
 }
 
+/// The daemon's sampling interval, clamped to 1 s .. 1 day: 0 divided by
+/// zero in `summary`, and a huge value panicked the float-to-int cast.
+fn remoteInterval(v: ?f64) u32 {
+    return @intCast(@max(1, sys.clampUsize(v orelse 1, 86400)));
+}
+
+test "remoteInterval" {
+    try std.testing.expectEqual(@as(u32, 1), remoteInterval(null));
+    try std.testing.expectEqual(@as(u32, 1), remoteInterval(0));
+    try std.testing.expectEqual(@as(u32, 1), remoteInterval(-5));
+    try std.testing.expectEqual(@as(u32, 1), remoteInterval(std.math.nan(f64)));
+    try std.testing.expectEqual(@as(u32, 86400), remoteInterval(1e30));
+    try std.testing.expectEqual(@as(u32, 86400), remoteInterval(std.math.inf(f64)));
+    try std.testing.expectEqual(@as(u32, 2), remoteInterval(2));
+}
+
 fn real(v: i32, scale: u32) f64 {
     return @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(@max(scale, 1)));
 }
 
 fn pickStep(interval: u32, span: i64, cap: usize) u32 {
-    const per: i64 = @divFloor(span + @as(i64, @intCast(cap)) - 1, @as(i64, @intCast(cap)));
-    var step: u32 = @intCast(@max(per, interval));
+    const per: i64 = @divFloor(span +| @as(i64, @intCast(cap)) - 1, @as(i64, @intCast(cap)));
+    // at most a year per bucket (a span of thousands of years is not data)
+    var step: u32 = @intCast(std.math.clamp(per, interval, 365 * 86400));
     // round to a whole multiple of the interval (and of a minute past an hour)
     if (step > 60) step = (step + 59) / 60 * 60 else step = (step + interval - 1) / interval * interval;
     return step;
@@ -535,7 +555,7 @@ pub fn jobs(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_arg: ?
         var vb: [16]u8 = undefined;
         var eb: [16]u8 = undefined;
         var kb: [16]u8 = undefined;
-        const key = if (r.key.len == 0) "(none)" else if (r.key.len > 30) r.key[0..30] else r.key;
+        const key = if (r.key.len == 0) "(none)" else sys.utf8Prefix(r.key, 30);
         out.print("{s:<30} {d:>4} {s:>8} {s:>13} {d:>5.1} {s:>15} {s:>7} {d:>6.1} {s:>9} {s:>8}{s}\n", .{
             key,
             r.count,
@@ -553,7 +573,8 @@ pub fn jobs(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_arg: ?
 }
 
 fn dur(buf: []u8, s_in: f64) []const u8 {
-    const s: u64 = @intFromFloat(@max(s_in, 0));
+    // wall times come from the daemon's JSON: NaN, inf or 1e300 must not panic
+    const s: u64 = @intCast(sys.satI64(@max(s_in, 0)));
     if (s < 3600) return std.fmt.bufPrint(buf, "{d}m{d:0>2}s", .{ s / 60, s % 60 }) catch "?";
     if (s < 86400 * 2) return std.fmt.bufPrint(buf, "{d}h{d:0>2}m", .{ s / 3600, s % 3600 / 60 }) catch "?";
     return std.fmt.bufPrint(buf, "{d}d{d:0>2}h", .{ s / 86400, s % 86400 / 3600 }) catch "?";
@@ -587,7 +608,10 @@ pub fn exportCsv(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_a
     const end: i64 = if (until_arg) |u| (sys.parseTime(u, sys.now()) orelse return error.BadArgs) else sys.now();
     if (end <= start_raw) return error.BadArgs;
     const span = end - start_raw;
-    var step: u32 = if (step_arg) |s| @intCast(sys.parseDuration(s) orelse return error.BadArgs) else pickStep(src.interval, span, 200_000);
+    // the store cannot hold times outside ±2^62 s; refusing them here keeps
+    // the bucket arithmetic below from overflowing
+    if (!sys.saneTime(start_raw) or !sys.saneTime(end)) return error.BadArgs;
+    var step: u32 = if (step_arg) |s| std.math.cast(u32, sys.parseDuration(s) orelse return error.BadArgs) orelse return error.BadArgs else pickStep(src.interval, span, 200_000);
     step = @max(step, src.interval);
     if (@divFloor(span, step) > 200_000) step = pickStep(src.interval, span, 200_000);
     const start = start_raw - @mod(start_raw, step);
@@ -664,7 +688,17 @@ pub fn exportCsv(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_a
     }
 }
 
+test "dur saturates remote values" {
+    var b: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("1m05s", dur(&b, 65));
+    try std.testing.expectEqualStrings("0m00s", dur(&b, -1e300));
+    try std.testing.expectEqualStrings("0m00s", dur(&b, std.math.nan(f64)));
+    try std.testing.expectEqualStrings("106751991167300d15h", dur(&b, 1e300));
+    try std.testing.expectEqualStrings("106751991167300d15h", dur(&b, std.math.inf(f64)));
+}
+
 test "pickStep" {
+    try std.testing.expectEqual(@as(u32, 365 * 86400), pickStep(1, std.math.maxInt(i64), 50_000));
     try std.testing.expectEqual(@as(u32, 1), pickStep(1, 3600, 50_000));
     try std.testing.expectEqual(@as(u32, 13), pickStep(1, 7 * 86400, 50_000));
     try std.testing.expectEqual(@as(u32, 120), pickStep(1, 60 * 86400, 50_000));
