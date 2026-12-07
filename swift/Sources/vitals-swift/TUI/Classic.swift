@@ -259,6 +259,10 @@ extension TState {
         vmax = 0
         vpage = 0
         procsOnScreen = false
+        // the boxes drawn below ask again: none shown (classic, jobs, fleet,
+        // `o`, too small) means no process or sensor requests
+        pv.wantProcs = false
+        pv.wantSensors = false
         let tiny = style == .btop && !showJobs ? (s.w < 16 || s.h < 2) : (s.w < 20 || s.h < 5)
         if tiny {
             s.text(0, 0, "vitals: too small", .dim_, s.w)

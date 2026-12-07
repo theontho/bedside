@@ -268,15 +268,21 @@ func procBox(_ st: TState, _ s: Screen, _ r: Rect) {
     var fixed = 0
     for (i, x) in want.enumerated() where on[i] { fixed += x.w }
     let nameW = Swift.max(W - fixed, 0)
-    // header row
+    // header row, laid out as the rows are: without the pid column the
+    // name comes first
     do {
         var x = 0
         let hs = titleSt()
+        let prog = gPrivacy == 0 && anyArgs && nameW >= 18 ? "Program  Command" : "Program"
+        if !on[0] {
+            inr.text(s, 0, 0, prog, hs)
+            x = nameW
+        }
         for (i, c) in want.enumerated() where on[i] {
             if c.c == .pid {
                 inr.textR(s, x + c.w - 1, 0, "Pid", hs)
                 x += c.w
-                inr.text(s, x, 0, gPrivacy == 0 && anyArgs && nameW >= 18 ? "Program  Command" : "Program", hs)
+                inr.text(s, x, 0, prog, hs)
                 x += nameW
                 continue
             }
@@ -297,8 +303,6 @@ func procBox(_ st: TState, _ s: Screen, _ r: Rect) {
             }
             x += c.w
         }
-        // no pid column: the name header starts at 0
-        if !on[0] { inr.text(s, 0, 0, "Program", hs) }
     }
     // rows
     var y = 1
@@ -519,7 +523,7 @@ func sensorsBox(_ st: TState, _ s: Screen, _ r: Rect) {
             let gg = inr.sub(cx * cw, 0, cw - 1, inr.r.h)
             let ent = ents[e]
             let val = unitText(ent)
-            let label = gPrivacy >= 2 ? "\(sp.name) \(k + 1)" : ent.label
+            let label = gPrivacy >= 2 ? fmtCut("\(sp.name) \(k + 1)", 32) : ent.label
             let room = Swift.max(gg.r.w - (ulen(val) + 1), 0)
             gg.text(s, 0, cy, cut(label, room), .plain)
             gg.textR(s, gg.r.w, cy, val, valueStyle(ent))

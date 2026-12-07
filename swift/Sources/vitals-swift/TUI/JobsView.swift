@@ -159,7 +159,7 @@ final class JobsView {
             if y + 2 >= s.h { break }
             s.text(0, y, r.name, .bold_, nameW)
             var x = nameW + 1
-            s.text(x, y, "\(r.who) \(r.lease)", .dim_, Swift.max(0, w - x))
+            s.text(x, y, fmtCut("\(r.who) \(r.lease)", 256), .dim_, Swift.max(0, w - x))
             let wall = dur(r.wall)
             if w > wall.utf8.count { s.text(w - wall.utf8.count, y, wall, .dim_, wall.utf8.count) }
             y += 1

@@ -1123,6 +1123,51 @@ Verification (release builds against the installed vitals-zig bbb632a):
 
 Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
 
+## Swift copies zig-fixes2 (branch swift-fixes2, 7 December 2026, Swift only)
+
+The eight rules of "Fixes on branch zig-fixes2", in vitals-swift:
+
+| rule | change |
+|---|---|
+| 1 top process | `utf8Cut(cut(name, 32), 32)`: 32 characters, then at most 32 bytes on a character boundary (was 32 characters). |
+| 2 status line | `status` cuts itself in `didSet` with `fmtCut(…, statusMax = 512)`: the first 509 bytes on a boundary and "…" (Swift kept the whole string). |
+| 3 lease / GROUP N | `fmtCut(…, 256)` and `fmtCut(…, 32)` (were not cut). |
+| 4 duplicates | `markDups` already ran over every host after each read; a hidden host now also drops a pending connect, a lookup and a scheduled reconnect. |
+| 5 procs in classic | `draw` clears `pv.wantProcs`/`wantSensors` before every frame. |
+| 6 header < 35 cols | name title first at 0, then the other titles after the name column. |
+| 7 xz | `xzDecode` (the port's own decoder) follows Zig's xzText: first stream only (it read every stream and skipped stream padding), the index records checked against the blocks (they were skipped), zero index padding, index CRC32, footer CRC32/backward size/flags (only "YZ" was checked), SHA-256 block checks (not checked; hand-written SHA-256 added), one filter only, reserved bits. The LZMA2 decoder now counts input as Zig's (range coder normalized after each bit) and rejects a chunk that does not use exactly its packed size, accepts a first LZMA chunk without properties (defaults lc = lp = pb = 0) and no longer rejects an initial code of 0xFFFFFFFF, as Zig. Errors are Zig's names (`EndOfStream`, `NotXzStream`, `WrongChecksum`, `ReadFailed`). |
+| 8 CSV memory | already linear (`Array.append`); test added. |
+
+Also, for `cpp/tests/compare-import.py`: archive and CSV text is split into
+lines and fields on bytes (Swift's `"\r\n"` is one `Character`, so such a
+line was never split), and integers are read as Zig's `parseInt` (`_`
+between digits; `#rows` and delta errors named `InvalidCharacter` /
+`Overflow` as Zig, not `Corrupt`).
+
+Tests: `Tests/VitalsTests/Fixes2Tests.swift`, the Zig tests ported (fmtCut,
+status cut, top name 32 bytes, duplicates in 4 arrival orders, leaving btop
+stops requests, header below 35 columns, xz every cut/every bit flip/changed
+data byte/trailing bytes/second stream/stream-header names over the same
+five archives, CSV memory) plus SHA-256 vectors and Zig integer errors.
+`swift test`: 58 tests pass on mac (Swift 6.4) and lin-big-omarchy (6.2.1).
+
+Verification (release builds against the installed vitals-zig bbb632a; Linux
+build `--static-swift-stdlib`):
+
+- `parity/run.sh --quick vitals-zig <new vitals-swift>`: every row
+  identical/ok on mac and lin-big-omarchy (flags incl. host-unknown).
+- import (`cpp/tests/compare-import.py`): 300 random corpora on mac and 200
+  on lin-big-omarchy with valid, truncated and mutated archives: all
+  identical (stdout, rc, every chunk file).
+- dumps: the parity fakes at 14 sizes of 20-40 columns × 3 hosts × 3
+  privacy levels (btop and classic), fleets with duplicate hosts, long socket
+  paths and host names: identical; process-box headers at 20-40 columns
+  against a scratch vitals-zig daemon: identical; a 900-column "cannot
+  connect" status for a 600-byte path is cut exactly as Zig's (the old build
+  showed it whole).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
