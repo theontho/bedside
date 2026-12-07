@@ -1,18 +1,121 @@
-# vitals (Python): the original
+# vitals-py
 
-The first version of vitals: one Python 3 script with no dependencies,
-written in a Claude Code session on 2026-12-06 after the question "btop is
-nice, but too wide for a phone in portrait: what would look good on a phone
-terminal?" It showed CPU (total and per core), RAM, GPU and VRAM, power and
-network, reflowing from one column on a phone to two on a desktop. The
-native daemon, store and TUI in this repo grew out of it the same day.
+A Python implementation of [vitals](../README.md): the daemon, the
+columnar store, the CLI reports and the terminal UI, using only the
+Python standard library. It uses the same on-disk format and wire
+protocol as vitals (Zig), so either implementation reads the other's data
+and talks to the other's daemon.
 
-Kept here unchanged, for history and for comparison with the native
-versions (Zig here; Rust, Odin and C ports elsewhere).
+The parity target is Zig main at 8ac1005, including the hardening merge
+8b786d5. `--dump WxH` output is byte-identical to the Zig TUI for the same
+data in every view (btop, classic, fleet, jobs, privacy 1 and 2, zoom 1 to 4,
+with and without ANSI). `summary`, `export`, `jobs` and `fsck` match byte for
+byte too. Chunks written by one pass the other's `fsck`, and a data directory
+with its WAL can be handed from one daemon to the other and back. See
+[docs/COMPARISON.md](docs/COMPARISON.md).
 
-- Linux: /proc and sysfs; NVIDIA through NVML (falls back to nvidia-smi);
-  AMD through sysfs; CPU package power from RAPL when readable.
-- macOS (Apple Silicon): needs `macmon` (`brew install macmon`), no sudo.
-- No history and no daemon: it samples while it runs.
+`python/original/` holds the first single-file Python monitor this project
+started from, which has no daemon. It is kept unchanged.
 
-Run: `python3 python/vitals [interval_seconds]` (default 2; q quits).
+## Requirements
+
+- Python 3.12 or newer. It is tested with 3.15 on macOS and 3.14 on Linux.
+- No packages from PyPI. Native APIs are reached through `ctypes`:
+  - macOS: IOKit, IOReport, IOHID, the SMC and Mach;
+  - Linux: NVML through `dlopen`. AMD GPUs, RAPL and the rest come from
+    `/proc` and `/sys`.
+
+## Build and install
+
+No build step is needed. `install.sh` copies the package, byte-compiles it
+and writes a launcher. It takes about 0.3 s.
+
+```sh
+cd python
+./install.sh                    # ~/.local/share/vitals-py + ~/.local/bin/vitals-py
+./install.sh /opt/vitals        # another prefix
+PYTHON=/usr/bin/python3.14 ./install.sh
+```
+
+The launcher runs `python -P -m vitals_py` with the interpreter the package
+was installed for. Run `./install.sh` again to update. It replaces the
+package directory with a single rename.
+
+To run without installing:
+
+```sh
+PYTHONPATH=python python3 -m vitals_py --help
+```
+
+## Side by side with vitals (Zig)
+
+vitals-py keeps its own config, data and port, so it runs beside vitals-zig
+without conflict:
+
+| | vitals (Zig) | vitals-py |
+|---|---|---|
+| config | `~/.config/vitals/config.toml` | `~/.config/vitals-py/config.toml` |
+| data | `~/.local/state/vitals` | `~/.local/state/vitals-py` |
+| socket | `$XDG_RUNTIME_DIR/vitals.sock` | `$XDG_RUNTIME_DIR/vitals-py.sock`, or `sock` in the data dir |
+| TCP (default port for addresses without one) | 7777 | 7786 |
+
+The config format is the same as for vitals (see the root README,
+"Configuration"). To use the TUI or CLI against the other implementation's
+daemon, pass `--socket PATH` or `--host ADDR`.
+
+## Run
+
+```sh
+vitals-py daemon                 # collector + read-only API
+vitals-py                        # TUI (btop style; b toggles classic, f fleet, j jobs, z zoom)
+vitals-py --fleet                # every host in [hosts]
+vitals-py status | summary --since 1d | jobs | export --since 2h --csv | fsck
+vitals-py import-host-telemetry DIR
+vitals-py --dump 120x40          # render one frame as text (add --style, --jobs, --zoom N, --fleet)
+```
+
+`VITALS_STATS=1 vitals-py` prints the TUI's CPU time, RSS and bytes written
+when it exits.
+
+### As a service
+
+macOS: `packaging/com.theontho.vitals-py.plist`. Replace `HOME` with your
+home directory, then:
+
+```sh
+cp packaging/com.theontho.vitals-py.plist ~/Library/LaunchAgents/
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.vitals-py.plist
+```
+
+The agent uses ProcessType Standard, Nice 5, KeepAlive and ThrottleInterval 10,
+and logs to `~/Library/Logs/vitals-py.log`.
+
+Linux user unit:
+
+```sh
+cp packaging/vitals-py.service ~/.config/systemd/user/
+systemctl --user daemon-reload && systemctl --user enable --now vitals-py
+```
+
+CPU power on Linux uses the same `vitals-rapl` helper as vitals when
+`/sys/class/powercap` is not readable.
+
+## Tests
+
+```sh
+cd python
+python3 -X dev -W error -m unittest discover -s tests -t .
+FUZZ_N=5000 python3 -m unittest tests.test_fuzz      # more fuzz iterations
+mypy --strict vitals_py
+```
+
+The tests cover:
+
+- codec and chunk round trips, and CRC checks;
+- Zig-compatible float formatting;
+- TUI rendering;
+- fuzzing with CRC-valid mutations of:
+  - chunks and WALs;
+  - query results and TUI frames from a hostile daemon;
+  - jobs JSON;
+  - import tables.

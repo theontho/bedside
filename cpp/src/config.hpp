@@ -1,4 +1,4 @@
-// ~/.config/vitals/config.toml: the same small TOML subset as vitals (Zig).
+// ~/.config/vitals-cpp/config.toml: the same small TOML subset as vitals (Zig).
 #pragma once
 
 #include <string>

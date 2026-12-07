@@ -242,6 +242,9 @@ replay :: proc(db: ^Db, data: []u8) -> Replay {
 			iv, ok2 := rd_u32(&pr)
 			if !ok2 do return {false, true, 0}
 			if iv != db.interval do return {false, false, 0}
+			// a CRC-valid header with an absurd start would overflow slot
+			// times (start + slot * interval) and the seal check
+			if !sane_time(st) do return {false, false, 0}
 			have_header = true
 		case 'D':
 			id, ok1 := rd_varint(&pr)
@@ -251,7 +254,7 @@ replay :: proc(db: ^Db, data: []u8) -> Replay {
 			name, ok3 := rd_str(&pr)
 			if !ok3 do break loop
 			if id != u64(len(idmap)) do break loop
-			append(&idmap, reg_add(db.reg, name, u32(min(scale, 1 << 30))))
+			append(&idmap, reg_add(db.reg, name, u32(clamp(scale, 1, 1 << 30))))
 			append(&prev, 0)
 		case 'S':
 			if !have_header do break loop

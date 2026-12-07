@@ -27,6 +27,21 @@ tui_wake_fd: posix.FD = -1
 
 ulen :: proc(s: string) -> int {return strings.rune_count(s)}
 
+// The first n codepoints of s (labels cut to a column width without
+// splitting a UTF-8 sequence; a sequence cut short at the end is dropped).
+ucut :: proc(s: string, n: int) -> string {
+	k := 0
+	i := 0
+	for i < len(s) && k < n {
+		b := s[i]
+		l := b < 0x80 ? 1 : b >= 0xF0 ? 4 : b >= 0xE0 ? 3 : b >= 0xC0 ? 2 : 1
+		if i + l > len(s) do break
+		i += l
+		k += 1
+	}
+	return s[:i]
+}
+
 ff :: proc(v: f64, prec: int) -> string {return fmt_float(v, prec)}
 
 pct_color :: proc(p: Maybe(f64)) -> Style {
@@ -520,7 +535,8 @@ app_derive :: proc(app: ^App, look: Look) -> Derived {
 	for name in app.dir.names {
 		if !has_prefix(name, "n.") do continue
 		is_rx := has_suffix(name, ".rx")
-		if !is_rx && !has_suffix(name, ".tx") do continue
+		// "n.rx" (4 bytes) names no interface
+		if (!is_rx && !has_suffix(name, ".tx")) || len(name) < 5 do continue
 		kind := app_iface_kind(app, name[2:len(name) - 3])
 		if kind != "ether" && kind != "wifi" do continue
 		v, ok := look_get(look, name).?
@@ -986,7 +1002,7 @@ on_result :: proc(app: ^App, payload: []u8) {
 	n := min(int(f.nb), TUI_ZMAX)
 	app.z.n = n
 	app.z.start = f.start
-	app.z.end = f.start + i64(f.nb) * i64(f.step)
+	app.z.end = sat_add(f.start, sat_mul(i64(f.nb), i64(f.step)))
 	app.z.tlen = copy(app.z.tier[:], f.tier)
 	kwh: f64 = 0
 	m32 :: proc(m: Maybe(f64)) -> f32 {
@@ -1130,6 +1146,10 @@ app_run :: proc(app: ^App) {
 		if app.fleet != nil {
 			if fleet_handle(app.fleet, pfds[3:np]) && app.show_fleet do dirty = true
 			if fleet_tick(app.fleet) && app.show_fleet do dirty = true
+		}
+		if app.conn != nil && app.conn.broken {
+			conn_lost(app, "closed")
+			dirty = true
 		}
 		if app.conn != nil && pfds[2].revents & {.IN, .HUP} != {} {
 			#partial switch conn_fill(app.conn, 0) {
@@ -1456,6 +1476,15 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 		eprintf("vitals: the TUI needs a terminal (use --dump WxH for text output)\n")
 		posix.exit(2)
 	}
+	dump_zoom := 0
+	if z, ok := args_opt(args, "--zoom").?; ok {
+		// as Zig: an unparsable level is 0; past the last mode is an error
+		if v, ok2 := parse_uint(z); ok2 && v <= 255 do dump_zoom = int(v)
+		if dump_zoom >= len(Tui_Mode) {
+			eprintf("vitals: --zoom takes 0 to %d\n", len(Tui_Mode) - 1)
+			posix.exit(2)
+		}
+	}
 	if pv, ok := args_opt(args, "--privacy").?; ok {
 		v, ok2 := parse_uint(pv)
 		tui_privacy = ok2 ? int(min(v, 2)) : 1
@@ -1504,9 +1533,7 @@ run_tui :: proc(cfg: ^Config, args: ^Args) {
 	}
 	if args_flag(args, "--fleet") do toggle_fleet(app)
 	if have_dump {
-		if z, ok := args_opt(args, "--zoom").?; ok {
-			if v, ok2 := parse_uint(z); ok2 && v > 0 do app.mode = Tui_Mode(min(v, 4))
-		}
+		if dump_zoom > 0 do app.mode = Tui_Mode(dump_zoom)
 		if args_flag(args, "--jobs") do app.show_jobs = true
 		if !dump(app, dump_spec, ansi) {
 			eprintf("vitals: bad --dump size '%s' (want WxH)\n", dump_spec)

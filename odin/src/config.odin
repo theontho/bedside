@@ -1,8 +1,9 @@
-// ~/.config/vitals/config.toml: a small TOML subset. Supports [section],
+// ~/.config/vitals-odin/config.toml: a small TOML subset. Supports [section],
 // key = value with numbers, "strings", true/false and ["string", ...] arrays,
 // and # comments.
 package vitals
 
+import "base:intrinsics"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
@@ -87,9 +88,9 @@ config_load :: proc(cfg: ^Config, path: Maybe(string)) -> Config_Error {
 	if pp, ok := path.?; ok {
 		p = strings.clone(pp, a)
 	} else if x, ok2 := getenv("XDG_CONFIG_HOME"); ok2 {
-		p = fmt.aprintf("%s/vitals/config.toml", x, allocator = a)
+		p = fmt.aprintf("%s/vitals-odin/config.toml", x, allocator = a)
 	} else {
-		p = home_path(".config/vitals/config.toml", a)
+		p = home_path(".config/vitals-odin/config.toml", a)
 	}
 	text: string
 	data, err := read_file(p, 1 << 20, a)
@@ -103,9 +104,9 @@ config_load :: proc(cfg: ^Config, path: Maybe(string)) -> Config_Error {
 	if !config_apply(cfg, text) do return .Bad_Config
 	if len(cfg.data_dir) == 0 {
 		if x, ok := getenv("XDG_STATE_HOME"); ok {
-			cfg.data_dir = fmt.aprintf("%s/vitals", x, allocator = a)
+			cfg.data_dir = fmt.aprintf("%s/vitals-odin", x, allocator = a)
 		} else {
-			cfg.data_dir = home_path(".local/state/vitals", a)
+			cfg.data_dir = home_path(".local/state/vitals-odin", a)
 		}
 	}
 	if len(cfg.socket) == 0 do cfg.socket = default_socket(cfg.data_dir, a)
@@ -127,7 +128,7 @@ config_destroy :: proc(cfg: ^Config) {
 }
 
 default_socket :: proc(data_dir: string, a: mem.Allocator) -> string {
-	if x, ok := getenv("XDG_RUNTIME_DIR"); ok do return fmt.aprintf("%s/vitals.sock", x, allocator = a)
+	if x, ok := getenv("XDG_RUNTIME_DIR"); ok do return fmt.aprintf("%s/vitals-odin.sock", x, allocator = a)
 	return fmt.aprintf("%s/sock", data_dir, allocator = a)
 }
 
@@ -167,8 +168,18 @@ parse_array :: proc(v: string, a: mem.Allocator) -> []string {
 @(private = "file")
 cfg_duration :: proc(v: string) -> (i64, bool) {
 	// a bare number in the retention section means days
-	if n, ok := parse_int(v); ok do return n * 86400, true
-	return parse_duration(v)
+	d: i64
+	if n, ok := parse_int(v); ok {
+		r, o := intrinsics.overflow_mul(n, 86400)
+		if o do return 0, false
+		d = r
+	} else {
+		ok: bool
+		d, ok = parse_duration(v)
+		if !ok do return 0, false
+	}
+	// `now - retention` must not overflow
+	return clamp(d, 0, SANE_TIME), true
 }
 
 // Zig's std.fmt.parseFloat accepts a leading '+', "inf", "nan" and so on.
@@ -211,10 +222,10 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 				cfg.data_dir = expand(val, a)
 			case "interval":
 				n := num(val) or_return
-				cfg.interval = f2u32(max(1, n))
+				cfg.interval = clamp(f2u32(n), 1, 3600)
 			case "fsync_seconds":
 				n := num(val) or_return
-				cfg.fsync_seconds = f2u32(max(1, n))
+				cfg.fsync_seconds = max(f2u32(n), 1)
 			case "price_per_kwh":
 				n := num(val) or_return
 				cfg.price_per_kwh = n
@@ -267,7 +278,7 @@ config_apply :: proc(cfg: ^Config, text: string) -> bool {
 				cfg.plug.channel = f2u32(n)
 			case "interval":
 				n := num(val) or_return
-				cfg.plug.interval = f2u32(max(1, n))
+				cfg.plug.interval = max(f2u32(n), 1)
 			}
 		}
 	}

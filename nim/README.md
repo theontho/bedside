@@ -4,7 +4,7 @@ A port of [vitals](https://github.com/theontho/vitals) (Zig) to Nim 2. It is a
 small system-stats daemon with a columnar time-series store and a terminal UI.
 It uses the same on-disk format (`docs/FORMAT.md` in the repo root), the same
 wire protocol (`docs/PROTOCOL.md`), the same CLI and the same
-`~/.config/vitals/config.toml`, so the Zig, Rust, Odin, C and Nim daemons and
+config keys, so the Zig, Rust, Odin, C and Nim daemons and
 TUIs read each other's data and talk to each other.
 
 The only dependencies are the Nim standard library, libc and the OS frameworks:
@@ -80,6 +80,15 @@ Each instance is named after its implementation, so it runs beside the Zig daemo
 |---|---|---|---|---|
 | mac | LaunchAgent `com.theontho.vitals-nim` (log `~/Library/Logs/vitals-nim.log`) | `~/.local/state/vitals-nim` | `~/.local/state/vitals-nim/sock` | tailnet IP `:7784` |
 | gpu-box, nas | systemd user unit `vitals-nim.service` | `~/.local/state/vitals-nim` | `$XDG_RUNTIME_DIR/vitals-nim.sock` | tailnet IP `:7784` |
+
+By default `vitals-nim` reads `~/.config/vitals-nim/config.toml` (or
+`$XDG_CONFIG_HOME/vitals-nim/config.toml`), keeps its data in
+`~/.local/state/vitals-nim` and uses the socket `$XDG_RUNTIME_DIR/vitals-nim.sock`
+(`sock` in the data directory when `XDG_RUNTIME_DIR` is unset), so its TUI
+and CLI talk to the vitals-nim daemon rather than the Zig one. That config takes
+the same keys as vitals; point `[api] listen` and every `[hosts]` entry at
+port 7784 so the fleet view also reads vitals-nim daemons. `--config`,
+`--socket` or `--host` reach another implementation.
 
 The binary is `~/.local/bin/vitals-nim`. Example:
 `vitals-nim --host 100.86.204.19:7784`, or `vitals-zig --host 100.86.204.19:7784`.

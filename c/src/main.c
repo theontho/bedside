@@ -1,4 +1,5 @@
 /* vitals-c: entry point and command-line parsing (same CLI as vitals). */
+#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
@@ -72,6 +73,11 @@ static bool flag(const args_t *a, const char *name) {
 }
 
 int main(int argc, char **argv) {
+    /* A peer that closes first (a daemon restarting, or at its client cap)
+     * must not kill the TUI or a CLI command with SIGPIPE: writes fail with
+     * EPIPE and the connection counts as lost (process-wide, as Rust and
+     * Nim do). */
+    signal(SIGPIPE, SIG_IGN);
     args_t args = {argv + 1, argc - 1};
     if (flag(&args, "-h") || flag(&args, "--help")) {
         out_str(usage);

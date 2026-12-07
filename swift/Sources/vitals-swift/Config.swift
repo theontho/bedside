@@ -1,4 +1,4 @@
-// ~/.config/vitals/config.toml: the same small TOML subset as vitals.
+// ~/.config/vitals-swift/config.toml: the same small TOML subset as vitals.
 // `[section]`, `key = value` with numbers, "strings", true/false and
 // ["string", ...] arrays, and # comments.
 
@@ -43,7 +43,7 @@ struct Config {
 
 /// Name used for the default config, state and socket paths (shared with
 /// vitals; the installed vitals-swift passes --data/--socket/--listen).
-let APP = "vitals"
+let APP = "vitals-swift"
 
 private func expand(_ p: String) -> String {
     p.hasPrefix("~/") ? "\(home())/\(p.dropFirst(2))" : p

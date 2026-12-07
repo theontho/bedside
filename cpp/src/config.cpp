@@ -1,4 +1,4 @@
-// ~/.config/vitals/config.toml (port of config.zig).
+// ~/.config/vitals-cpp/config.toml (port of config.zig).
 #include "config.hpp"
 
 #include <cmath>
@@ -69,7 +69,7 @@ std::optional<int64_t> duration(std::string_view v) {
 }  // namespace
 
 std::string default_socket(const std::string& data_dir) {
-    if (const char* x = std::getenv("XDG_RUNTIME_DIR")) return std::format("{}/vitals.sock", x);
+    if (const char* x = std::getenv("XDG_RUNTIME_DIR")) return std::format("{}/vitals-cpp.sock", x);
     return data_dir + "/sock";
 }
 
@@ -174,8 +174,8 @@ Result<> Config::apply(std::string_view text) {
 
 void Config::finish() {
     if (data_dir.empty()) {
-        if (const char* x = std::getenv("XDG_STATE_HOME")) data_dir = std::format("{}/vitals", x);
-        else data_dir = home_path(".local/state/vitals");
+        if (const char* x = std::getenv("XDG_STATE_HOME")) data_dir = std::format("{}/vitals-cpp", x);
+        else data_dir = home_path(".local/state/vitals-cpp");
     }
     if (socket.empty()) socket = default_socket(data_dir);
     if (agent_coord_dir.empty()) agent_coord_dir = home_path(".local/state/agent-coord");
@@ -190,8 +190,8 @@ Result<Config> Config::load(const std::string* path) {
     Config c;
     std::string p;
     if (path) p = *path;
-    else if (const char* x = std::getenv("XDG_CONFIG_HOME")) p = std::format("{}/vitals/config.toml", x);
-    else p = home_path(".config/vitals/config.toml");
+    else if (const char* x = std::getenv("XDG_CONFIG_HOME")) p = std::format("{}/vitals-cpp/config.toml", x);
+    else p = home_path(".config/vitals-cpp/config.toml");
     auto text = read_file(p, size_t{1} << 20);
     if (!text) {
         const int code = text.error().code;

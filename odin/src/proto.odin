@@ -228,9 +228,11 @@ connect_unix :: proc(path: string) -> (posix.FD, bool) {
 
 // Blocking frame reader for clients.
 Conn :: struct {
-	fd:    posix.FD,
-	input: [dynamic]u8,
-	start: int,
+	fd:     posix.FD,
+	input:  [dynamic]u8,
+	start:  int,
+	// a write failed (EPIPE: the daemon closed first): the connection is lost
+	broken: bool,
 }
 
 Conn_Error :: enum {
@@ -248,7 +250,9 @@ conn_destroy :: proc(cn: ^Conn) {
 }
 
 conn_send :: proc(cn: ^Conn, data: []u8) -> bool {
-	return write_all(cn.fd, data) == .None
+	if write_all(cn.fd, data) == .None do return true
+	cn.broken = true
+	return false
 }
 
 Frame :: struct {

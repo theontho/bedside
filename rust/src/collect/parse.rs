@@ -122,7 +122,7 @@ pub struct MemInfo {
 impl MemInfo {
     /// Kernel memory that cannot be reclaimed (kB): the Linux "wired".
     pub fn wired(&self) -> u64 {
-        self.sunreclaim + self.kernel_stack + self.page_tables + self.percpu
+        self.sunreclaim.saturating_add(self.kernel_stack).saturating_add(self.page_tables).saturating_add(self.percpu)
     }
 }
 
@@ -378,16 +378,30 @@ pub fn parse_cpu_stat(text: &str) -> CpuStat {
     c
 }
 
+/// Increase of a counter that wraps at `max` (RAPL energy_uj): a counter
+/// that went down wrapped once, unless the range is unknown or the previous
+/// value lies above the stated maximum (then the delta is unknown: 0).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn wrap_delta(cur: u64, prev: u64, max: u64) -> u64 {
+    if cur >= prev {
+        return cur - prev;
+    }
+    if max == 0 || prev > max {
+        return 0;
+    }
+    cur.saturating_add(max - prev)
+}
+
 /// cgroup io.stat summed over devices: rbytes, wbytes.
 pub fn parse_io_stat(text: &str) -> [u64; 2] {
     let mut out = [0u64; 2];
     for line in text.split('\n') {
         for kv in fields(line).skip(1) {
             if let Some(v) = kv.strip_prefix("rbytes=") {
-                out[0] += parse_u64(v).unwrap_or(0);
+                out[0] = out[0].saturating_add(parse_u64(v).unwrap_or(0));
             }
             if let Some(v) = kv.strip_prefix("wbytes=") {
-                out[1] += parse_u64(v).unwrap_or(0);
+                out[1] = out[1].saturating_add(parse_u64(v).unwrap_or(0));
             }
         }
     }
@@ -541,5 +555,18 @@ size                            4    2147483648
         assert!((s.cpu - 6.0).abs() < 1e-9);
         assert!(s.gfx.is_none());
         assert_eq!(s.socket, Some(15.0));
+    }
+
+    #[test]
+    fn saturating_sums_and_wrap_delta() {
+        let io = parse_io_stat("8:0 rbytes=18446744073709551615 wbytes=1\n8:16 rbytes=5 wbytes=2\n");
+        assert_eq!(io, [u64::MAX, 3]);
+        let m = MemInfo { sunreclaim: u64::MAX, percpu: 10, ..Default::default() };
+        assert_eq!(m.wired(), u64::MAX);
+        assert_eq!(wrap_delta(15, 10, 100), 5);
+        assert_eq!(wrap_delta(5, 90, 100), 15);
+        assert_eq!(wrap_delta(5, 90, 0), 0);
+        assert_eq!(wrap_delta(5, 500, 100), 0);
+        assert_eq!(wrap_delta(5, 10, u64::MAX), u64::MAX - 5);
     }
 }

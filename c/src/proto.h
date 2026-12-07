@@ -50,6 +50,8 @@ typedef struct {
     int fd;
     buf_t in;
     size_t start;
+    /* a write failed (EPIPE: the daemon closed first): the connection is lost */
+    bool broken;
 } conn_t;
 
 void conn_init(conn_t *c, int fd);

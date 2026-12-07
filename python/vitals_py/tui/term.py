@@ -1,0 +1,351 @@
+"""Terminal output: a cell grid with front/back buffers; each frame writes only
+changed cells (cursor moves + SGR + UTF-8) in one write() (term.zig).
+
+Colours ("inks") and styles are plain ints so a cell compares in one step:
+    ink   = kind << 24 | value   (kind 0 default, 1 ANSI, 2 xterm-256, 3 RGB)
+    style = fg | bg << 26 | bold << 52 | dim << 53
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import struct
+import termios
+
+from .. import util
+
+K_DEFAULT, K_ANSI, K_X256, K_RGB = 0, 1, 2, 3
+DEFAULT, RED, GREEN, YELLOW, BLUE, MAGENTA, CYAN, WHITE = range(8)
+INK_MASK = (1 << 26) - 1
+BOLD = 1 << 52
+DIM = 1 << 53
+
+
+def ansi(col: int) -> int:
+    return 0 if col == DEFAULT else (K_ANSI << 24) | col
+
+
+def idx(i: int) -> int:
+    return (K_X256 << 24) | i
+
+
+def rgb(r: int, g: int, b: int) -> int:
+    return (K_RGB << 24) | (r << 16) | (g << 8) | b
+
+
+def r8(k: int) -> int:
+    return (k >> 16) & 0xFF
+
+
+def g8(k: int) -> int:
+    return (k >> 8) & 0xFF
+
+
+def b8(k: int) -> int:
+    return k & 0xFF
+
+
+def kind(k: int) -> int:
+    return (k >> 24) & 3
+
+
+def style(fg: int = 0, bg: int = 0, bold: bool = False, dim: bool = False) -> int:
+    return fg | (bg << 26) | (BOLD if bold else 0) | (DIM if dim else 0)
+
+
+def fg_of(st: int) -> int:
+    return st & INK_MASK
+
+
+def bg_of(st: int) -> int:
+    return (st >> 26) & INK_MASK
+
+
+PLAIN = 0
+DIM_ = DIM
+BOLD_ = BOLD
+
+
+def fgc(col: int) -> int:
+    return ansi(col)
+
+
+def ink(k: int) -> int:
+    return k
+
+
+TRUECOLOR, X256 = 0, 1
+color_mode = X256
+
+
+def detect_color_mode() -> int:
+    ct = os.environ.get("COLORTERM")
+    return TRUECOLOR if ct in ("truecolor", "24bit") else X256
+
+
+def to256(r: int, g: int, b: int) -> int:
+    def q(x: int) -> int:
+        if x < 48:
+            return 0
+        if x < 115:
+            return 1
+        return (x - 35) // 40
+
+    def lvl(i: int) -> int:
+        return 0 if i == 0 else 55 + i * 40
+
+    qr, qg, qb = q(r), q(g), q(b)
+    cube = 16 + 36 * qr + 6 * qg + qb
+    avg = (r + g + b) // 3
+    gi = 23 if avg > 238 else max(0, (avg - 3) // 10)
+    gv = 8 + gi * 10
+
+    def d(ar: int, ag: int, ab: int, br: int, bg: int, bb: int) -> int:
+        return (ar - br) ** 2 + (ag - bg) ** 2 + (ab - bb) ** 2
+
+    dc = d(r, g, b, lvl(qr), lvl(qg), lvl(qb))
+    dg = d(r, g, b, gv, gv, gv)
+    return 232 + gi if dg < dc else cube
+
+
+_FGS = ("", ";31", ";32", ";33", ";34", ";35", ";36", ";37")
+_BGS = ("", ";41", ";42", ";43", ";44", ";45", ";46", ";47")
+
+
+def _ink_sgr(k: int, bg: bool) -> str:
+    kd = (k >> 24) & 3
+    if kd == K_DEFAULT:
+        return ""
+    if kd == K_ANSI:
+        return (_BGS if bg else _FGS)[k & 7]
+    if kd == K_X256:
+        return ";%d;5;%d" % (48 if bg else 38, k & 0xFF)
+    if color_mode == TRUECOLOR:
+        return ";%d;2;%d;%d;%d" % (48 if bg else 38, (k >> 16) & 0xFF, (k >> 8) & 0xFF, k & 0xFF)
+    return ";%d;5;%d" % (48 if bg else 38, to256((k >> 16) & 0xFF, (k >> 8) & 0xFF, k & 0xFF))
+
+
+_SGR_CACHE: dict[tuple[int, int], str] = {}
+
+
+def sgr(st: int) -> str:
+    key = (st, color_mode)
+    s = _SGR_CACHE.get(key)
+    if s is None:
+        s = "\x1b[0" + (";1" if st & BOLD else "") + (";2" if st & DIM else "") + _ink_sgr(st & INK_MASK, False) + \
+            _ink_sgr((st >> 26) & INK_MASK, True) + "m"
+        if len(_SGR_CACHE) > 8192:
+            _SGR_CACHE.clear()
+        _SGR_CACHE[key] = s
+    return s
+
+
+# ---------------------------------------------------------------- text helpers
+
+def _bad(s: str) -> bool:
+    """True when s holds surrogate-escaped bytes (invalid UTF-8 from the wire)."""
+    if s.isascii():
+        return False
+    try:
+        s.encode("utf-8")
+        return False
+    except UnicodeEncodeError:
+        return True
+
+
+def _seqlen(b: int) -> int:
+    if b < 0x80:
+        return 1
+    if b & 0xE0 == 0xC0:
+        return 2
+    if b & 0xF0 == 0xE0:
+        return 3
+    if b & 0xF8 == 0xF0:
+        return 4
+    return 0
+
+
+def ulen(s: str) -> int:
+    """Codepoints of valid UTF-8, else the byte length (Zig ulen)."""
+    if not _bad(s):
+        return len(s)
+    return len(s.encode("utf-8", "surrogateescape"))
+
+
+def ucut(s: str, n: int) -> str:
+    """The first n codepoints (byte-sequence lengths as Zig's ucut counts them)."""
+    if not _bad(s):
+        return s[:n]
+    b = s.encode("utf-8", "surrogateescape")
+    k = 0
+    i = 0
+    while i < len(b) and k < n:
+        ln = _seqlen(b[i]) or 1
+        if i + ln > len(b):
+            break
+        i += ln
+        k += 1
+    return b[:i].decode("utf-8", "surrogateescape")
+
+
+def cells_of(s: str) -> list[int]:
+    """Codepoints a text puts on screen: a bad byte is U+FFFD."""
+    if s.isascii():
+        return [ord(c) for c in s]
+    return [0xFFFD if 0xDC80 <= ord(c) <= 0xDCFF else ord(c) for c in s]
+
+
+# ---------------------------------------------------------------- screen
+
+class Screen:
+    __slots__ = ("w", "h", "ch", "st", "fch", "fst", "full", "clipped")
+
+    def __init__(self) -> None:
+        self.w = 0
+        self.h = 0
+        self.ch: list[int] = []
+        self.st: list[int] = []
+        self.fch: list[int] = []
+        self.fst: list[int] = []
+        self.full = True
+        self.clipped = 0
+
+    def resize(self, w: int, h: int) -> None:
+        if w == self.w and h == self.h:
+            return
+        n = w * h
+        self.ch = [32] * n
+        self.st = [0] * n
+        self.fch = [32] * n
+        self.fst = [0] * n
+        self.w = w
+        self.h = h
+        self.full = True
+
+    def clear(self) -> None:
+        n = self.w * self.h
+        self.ch[:] = [32] * n
+        self.st[:] = [0] * n
+
+    def put(self, x: int, y: int, c: int, st: int) -> None:
+        if x >= self.w or y >= self.h or x < 0 or y < 0:
+            self.clipped += 1
+            return
+        i = y * self.w + x
+        self.ch[i] = c
+        self.st[i] = st
+
+    def text(self, x: int, y: int, s: str, st: int, maxw: int) -> int:
+        """Write text at (x, y), clipped at maxw cells; returns cells used."""
+        if maxw <= 0 or not s:
+            return 0
+        cps = cells_of(s)
+        if len(cps) > maxw:
+            cps = cps[:maxw]
+        n = len(cps)
+        w = self.w
+        if y < self.h and x + n <= w and x >= 0:
+            i = y * w + x
+            self.ch[i:i + n] = cps
+            self.st[i:i + n] = [st] * n
+            return n
+        for k, c in enumerate(cps):
+            self.put(x + k, y, c, st)
+        return n
+
+    def repeat(self, x: int, y: int, c: int, n: int, st: int) -> None:
+        if n <= 0:
+            return
+        if y < self.h and x + n <= self.w and x >= 0:
+            i = y * self.w + x
+            self.ch[i:i + n] = [c] * n
+            self.st[i:i + n] = [st] * n
+            return
+        for k in range(n):
+            self.put(x + k, y, c, st)
+
+    def flush(self, fd: int) -> int:
+        """Emit changed cells and swap. Returns bytes written."""
+        out: list[str] = []
+        if self.full:
+            out.append("\x1b[0m\x1b[2J")
+        cur = -1
+        cx = cy = -1
+        w = self.w
+        ch, st, fch, fst = self.ch, self.st, self.fch, self.fst
+        full = self.full
+        for y in range(self.h):
+            base = y * w
+            if not full and ch[base:base + w] == fch[base:base + w] and st[base:base + w] == fst[base:base + w]:
+                continue
+            for x in range(w):
+                i = base + x
+                c = ch[i]
+                s = st[i]
+                if not full and c == fch[i] and s == fst[i]:
+                    continue
+                if cy != y or cx != x:
+                    out.append("\x1b[%d;%dH" % (y + 1, x + 1))
+                if s != cur:
+                    out.append(sgr(s))
+                    cur = s
+                out.append(chr(c) if not 0xD800 <= c <= 0xDFFF else "?")
+                cx = x + 1
+                cy = y
+        n = 0
+        if out:
+            out.append("\x1b[0m")
+            data = "".join(out).encode("utf-8")
+            n = len(data)
+            try:
+                util.write_all(fd, data)
+            except OSError:
+                pass
+        self.fch[:] = ch
+        self.fst[:] = st
+        self.full = False
+        return n
+
+
+class Term:
+    def __init__(self) -> None:
+        self.fd_in = 0
+        self.fd_out = 1
+        self.saved: list | None = None  # type: ignore[type-arg]
+
+    def enter(self) -> None:
+        if os.isatty(self.fd_in):
+            try:
+                tio = termios.tcgetattr(self.fd_in)
+                self.saved = [x[:] if isinstance(x, list) else x for x in tio]
+                tio[3] &= ~(termios.ICANON | termios.ECHO)
+                tio[6][termios.VMIN] = 1
+                tio[6][termios.VTIME] = 0
+                termios.tcsetattr(self.fd_in, termios.TCSAFLUSH, tio)
+            except termios.error:
+                self.saved = None
+        try:
+            util.write_all(self.fd_out, b"\x1b[?1049h\x1b[?25l")
+        except OSError:
+            pass
+
+    def leave(self) -> None:
+        try:
+            util.write_all(self.fd_out, b"\x1b[0m\x1b[?25h\x1b[?1049l")
+        except OSError:
+            pass
+        if self.saved is not None:
+            try:
+                termios.tcsetattr(self.fd_in, termios.TCSAFLUSH, self.saved)
+            except termios.error:
+                pass
+
+    def size(self) -> tuple[int, int]:
+        try:
+            r = fcntl.ioctl(self.fd_out, termios.TIOCGWINSZ, b"\0" * 8)
+            rows, cols = struct.unpack("HHHH", r)[:2]
+            if cols > 0 and rows > 0:
+                return cols, rows
+        except OSError:
+            pass
+        return 80, 24

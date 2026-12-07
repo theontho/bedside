@@ -700,3 +700,23 @@ TEST(tui_jobs_title_follows_host_by_columns) {
     jobs_free(&v);
     scr_free(&s);
 }
+
+/* ------------------------------------------------------------ SIGPIPE */
+
+#include <signal.h>
+#include <sys/socket.h>
+
+#include "proto.h"
+
+/* regression (Z1): the TUI died of SIGPIPE when the daemon closed first;
+ * with SIGPIPE ignored the write fails and the connection counts as lost */
+TEST(conn_send_to_a_closed_daemon_marks_the_connection_lost) {
+    signal(SIGPIPE, SIG_IGN);
+    int fds[2];
+    CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    close(fds[1]);
+    conn_t c = {.fd = fds[0]};
+    CHECK(conn_send(&c, "\x01\x00\x00\x00i", 5) != 0);
+    CHECK(c.broken);
+    close(fds[0]);
+}

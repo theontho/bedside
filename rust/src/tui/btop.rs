@@ -562,7 +562,7 @@ pub fn uptime_str(secs: i64) -> super::SBuf<32> {
     if d > 0 { sf!(32, "up {d}d {h:02}:{m:02}") } else { sf!(32, "up {h:02}:{m:02}") }
 }
 
-/// The first `n` bytes of `s`, cut back to a char boundary.
+/// The first `n` codepoints of `s`.
 fn cut(s: &str, n: usize) -> &str {
     super::cut(s, n)
 }
@@ -1129,7 +1129,8 @@ fn cpu_graph(st: &State, s: &mut Screen, g: Reg, ng: usize) {
         && let Some(boot) = st.info.num("boot")
     {
         let now = if st.last_t > 0 { st.last_t } else { sys::now() };
-        let u = sf!(40, " {}", uptime_str(now - boot as i64));
+        // boot comes from the daemon: 1e300 or -1e300 must not overflow
+        let u = sf!(40, " {}", uptime_str(now.saturating_sub(boot as i64)));
         if h >= 3 && w > ulen(&u) + 2 {
             g.text(s, 0, h - 1, &u, gtext());
         }
@@ -1660,7 +1661,7 @@ fn disk_box(st: &State, s: &mut Screen, r: Rect) {
     const MAX_ENTS: usize = 24;
     let mut ents: Vec<DiskEnt> = Vec::new();
     // the only disk, when filesystems do not name theirs (macOS)
-    let disks: Vec<&str> = d.names.iter().filter(|n| n.starts_with("d.") && n.ends_with(".u")).map(|n| &n[2..n.len() - 2]).collect();
+    let disks: Vec<&str> = d.names.iter().filter(|n| n.starts_with("d.") && n.ends_with(".u") && n.len() >= 4).map(|n| &n[2..n.len() - 2]).collect();
     let only_disk = if disks.len() == 1 { Some(disks[0]) } else { None };
     for name in &d.names {
         if ents.len() + 2 >= MAX_ENTS {
@@ -1988,7 +1989,7 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::super::{Dir, Mode, ViewStyle, jobsview};
     use super::*;
     use crate::config::{Config, Host};

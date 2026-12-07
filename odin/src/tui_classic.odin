@@ -601,10 +601,10 @@ disk_panel :: proc(app: ^App, p: ^P) -> bool {
 	section(p, "Disk")
 	rw := right_width(p.w)
 	lw := 4
-	for name in d.names do if has_prefix(name, "d.") && has_suffix(name, ".u") do lw = max(lw, min(len(name) - 4, 10))
+	for name in d.names do if has_prefix(name, "d.") && has_suffix(name, ".u") do lw = max(lw, min(max(ulen(name) - 4, 0), 10))
 	disk_i := 0
 	for name in d.names {
-		if !has_prefix(name, "d.") || !has_suffix(name, ".u") do continue
+		if !has_prefix(name, "d.") || !has_suffix(name, ".u") || len(name) < 4 do continue
 		dn := name[2:len(name) - 2]
 		r := or0(dir_get(d, tprintf("d.%s.r", dn)))
 		w := or0(dir_get(d, tprintf("d.%s.w", dn)))
@@ -612,11 +612,11 @@ disk_panel :: proc(app: ^App, p: ^P) -> bool {
 		right := tprintf("▼%s ▲%s", human(r * 1024, ""), human(w * 1024, ""))
 		disk_i += 1
 		shown := masked(2, "disk", disk_i, dn)
-		bar_line(p, shown[:min(len(shown), lw)], u, right, max(rw, ulen(right)), nil, lw)
+		bar_line(p, ucut(shown, lw), u, right, max(rw, ulen(right)), nil, lw)
 	}
 	vol_i := 0
 	for name in d.names {
-		if !has_prefix(name, "fs.") || !has_suffix(name, ".size") do continue
+		if !has_prefix(name, "fs.") || !has_suffix(name, ".size") || len(name) < 8 do continue
 		lbl := name[3:len(name) - 5]
 		size, ok := dir_get(d, name).?
 		if !ok do continue
@@ -625,7 +625,7 @@ disk_panel :: proc(app: ^App, p: ^P) -> bool {
 		right := tprintf("%s/%s", human(used * 1048576, ""), human(size * 1048576, ""))
 		vol_i += 1
 		vl := masked(2, "vol", vol_i, lbl)
-		bar_line(p, vl[:min(len(vl), lw)], size > 0 ? Maybe(f64)(100 * used / size) : nil, right, max(rw, ulen(right)), nil, lw)
+		bar_line(p, ucut(vl, lw), size > 0 ? Maybe(f64)(100 * used / size) : nil, right, max(rw, ulen(right)), nil, lw)
 	}
 	return true
 }

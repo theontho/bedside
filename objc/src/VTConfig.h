@@ -1,4 +1,4 @@
-// ~/.config/vitals/config.toml: the same small TOML subset as vitals (Zig),
+// ~/.config/vitals-objc/config.toml: the same small TOML subset as vitals (Zig),
 // plus the storage tiers it configures.
 #import "VTCommon.h"
 

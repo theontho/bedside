@@ -122,7 +122,7 @@ struct Job {
 
 impl Job {
     fn new(lease: Lease, unit: &str, now: i64) -> Job {
-        let start = if lease.granted > 0.0 { lease.granted as i64 } else { now };
+        let start = grant_time(lease.granted, now);
         let mut j = Job {
             lease,
             unit: short(unit),
@@ -625,7 +625,10 @@ impl Tracker {
                 continue;
             }
             let mut next = || f.next().unwrap_or("0");
-            j.start = next().parse().unwrap_or(j.start);
+            let st = next().parse().unwrap_or(j.start);
+            if sys::sane_time(st) {
+                j.start = st;
+            }
             j.e_cpu_j = next().parse().unwrap_or(0.0);
             j.e_gpu_j = next().parse().unwrap_or(0.0);
             j.cores_max = next().parse().unwrap_or(0.0);
@@ -639,11 +642,11 @@ impl Tracker {
     }
 
     fn retention(&self, now: i64) {
-        let cutoff = now - self.retention_s;
+        let cutoff = now.saturating_sub(self.retention_s);
         for name in sys::list_dir(&self.files.dir) {
             let old = if let Some(stem) = name.strip_suffix(".vjs") {
                 let Ok(d) = stem.parse::<i64>() else { continue };
-                d + 86400 < cutoff
+                d.saturating_add(86400) < cutoff
             } else if name.len() == 13 && name.ends_with(".jsonl") {
                 // YYYY-MM.jsonl: drop when the whole month is past the cutoff
                 let (Ok(y), Ok(m)) = (name[0..4].parse::<i32>(), name[5..7].parse::<i32>()) else { continue };
@@ -1034,7 +1037,7 @@ pub fn read_job_series(dir: &Path, key: &str, start_hint: i64) -> QueryResult {
     let mut days: Vec<i64> = sys::list_dir(dir)
         .iter()
         .filter_map(|n| n.strip_suffix(".vjs")?.parse::<i64>().ok())
-        .filter(|&d| !(start_hint > 0 && d + 86400 < start_hint))
+        .filter(|&d| sys::sane_time(d) && !(start_hint > 0 && d.saturating_add(86400) < start_hint))
         .collect();
     days.sort_unstable();
     let (mut lo, mut hi) = (i64::MAX, i64::MIN);
@@ -1048,12 +1051,16 @@ pub fn read_job_series(dir: &Path, key: &str, start_hint: i64) -> QueryResult {
                 continue;
             }
             let Ok(st) = r.i64le() else { continue };
+            // a CRC-valid block with an absurd start would overflow below
+            if !sys::sane_time(st) {
+                continue;
+            }
             lo = lo.min(st);
             hi = hi.max(st.saturating_add(BLOCK_SLOTS as i64 * IV));
             blocks.push(payload.to_vec());
         }
     }
-    if start_hint > 0 {
+    if start_hint > 0 && sys::sane_time(start_hint) {
         lo = lo.min(start_hint - start_hint.rem_euclid(IV));
         hi = hi.max(sys::now() + IV);
     }
@@ -1084,6 +1091,9 @@ pub fn read_job_series(dir: &Path, key: &str, start_hint: i64) -> QueryResult {
             if codec::decode_column(&mut r, &mut col, &mut u).is_err() {
                 break;
             }
+            if scale == 0 || scale > u32::MAX as u64 {
+                continue;
+            }
             if let Some(si) = SERIES_NAMES.iter().position(|sn| sn.as_bytes() == name) {
                 res.add_raw_slots(si, st, iv, col.iter().copied(), scale as u32);
             }
@@ -1092,10 +1102,23 @@ pub fn read_job_series(dir: &Path, key: &str, start_hint: i64) -> QueryResult {
     res
 }
 
+/// Unix time of a lease's grant (a float from state.json), or `now` when it
+/// is missing or not a plausible time.
+fn grant_time(granted: f64, now: i64) -> i64 {
+    if !(granted > 0.0) {
+        return now;
+    }
+    let t = granted as i64;
+    if sys::sane_time(t) { t } else { now }
+}
+
+/// Latest time month_name handles: the end of year 9999.
+const MAX_MONTH_TS: i64 = 253_402_300_799;
+
 /// "YYYY-MM" (UTC) of a timestamp.
 pub fn month_name(ts: i64) -> String {
     // civil from days (Howard Hinnant)
-    let z = ts.max(0) / 86400 + 719468;
+    let z = ts.clamp(0, MAX_MONTH_TS) / 86400 + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
@@ -1271,5 +1294,31 @@ mod tests {
             let cpu = res.find("cpu").unwrap();
             println!("series {key}: step {} nb {} cpu points {}", res.step, res.nb, cpu.aggs.iter().filter(|a| a.n > 0).count());
         }
+    }
+
+    #[test]
+    fn extreme_times_clamp() {
+        assert_eq!(month_name(i64::MIN), "1970-01");
+        assert_eq!(month_name(i64::MAX), "9999-12");
+        assert_eq!(grant_time(0.0, 5), 5);
+        assert_eq!(grant_time(f64::NAN, 5), 5);
+        assert_eq!(grant_time(1e300, 5), 5);
+        assert_eq!(grant_time(1000.0, 5), 1000);
+        let dir = TmpDir::new("jobsum");
+        sys::write_atomic(&dir.0, "2026-11.jsonl", b"{\"lease\":\"b\",\"end\":1793000000}\n").unwrap();
+        sys::write_atomic(&dir.0, "2027-01.jsonl", b"{\"lease\":\"c\",\"end\":1799000000}\n").unwrap();
+        sys::write_atomic(&dir.0, "2026-10.jsonl", b"{\"lease\":\"a\",\"end\":1790000000}\n").unwrap();
+        let mut out = String::new();
+        append_summaries(&dir.0, 1, &mut out);
+        assert_eq!(out, r#"{"lease":"a","end":1790000000},{"lease":"b","end":1793000000},{"lease":"c","end":1799000000}"#);
+        out.clear();
+        append_summaries(&dir.0, i64::MAX, &mut out);
+        assert!(out.is_empty());
+        append_summaries(&dir.0, i64::MIN, &mut out);
+        assert!(!out.is_empty());
+        // stray day files near i64::MAX must not overflow `d + 86400`
+        sys::write_atomic(&dir.0, &format!("{}.vjs", i64::MAX - 5), b"junk").unwrap();
+        let _ = read_job_series(&dir.0, "x", i64::MAX - 5);
+        let _ = read_job_series(&dir.0, "x", 1_796_594_400);
     }
 }

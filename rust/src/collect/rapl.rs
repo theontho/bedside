@@ -217,13 +217,7 @@ impl Rapl {
             if let (Some(cur), Some(p)) = (e[i], self.prev[i])
                 && dt > 0.05
             {
-                let d = if cur >= p {
-                    cur - p
-                } else if self.max[i] > 0 {
-                    (cur + self.max[i]).saturating_sub(p)
-                } else {
-                    0
-                };
+                let d = super::parse::wrap_delta(cur, p, self.max[i]);
                 out[i] = Some(d as f64 / 1e6 / dt);
             }
             self.prev[i] = e[i];
