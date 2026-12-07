@@ -99,7 +99,7 @@ private final class Job {
     init(_ lease: Lease, _ unit: String, _ now: Int64) {
         self.lease = lease
         self.unit = short(unit)
-        start = lease.granted > 0 ? sat64(lease.granted) : now
+        start = lease.granted > 0 && sat64(lease.granted) > -SANE_TIME && sat64(lease.granted) < SANE_TIME ? sat64(lease.granted) : now
         seenStart = now
         lastSeen = now
         clearBlock(now - modE(now, IV))
@@ -574,12 +574,13 @@ final class JobTracker {
     }
 
     private func retention(_ now: Int64) {
-        let cutoff = now &- retentionS
+        let (cw, co) = now.subtractingReportingOverflow(retentionS)
+        let cutoff = co ? Int64.min : cw
         for name in listDir(files.dir) {
             var old = false
             if name.hasSuffix(".vjs") {
                 guard let d = Int64(name.dropLast(4)) else { continue }
-                old = d &+ 86400 < cutoff
+                old = d.addingReportingOverflow(86400).overflow ? false : d + 86400 < cutoff
             } else if name.utf8.count == 13 && name.hasSuffix(".jsonl") {
                 // YYYY-MM.jsonl: drop when the whole month is past the cutoff
                 let b = Array(name.utf8)
@@ -888,7 +889,8 @@ func readJobSeries(_ dir: String, _ key: String, _ startHint: Int64) -> QueryRes
 /// "YYYY-MM" (UTC) of a timestamp.
 func monthName(_ ts: Int64) -> String {
     // civil from days (Howard Hinnant)
-    let z = max(ts, 0) / 86400 + 719468
+    // clamped to the end of year 9999, as Zig main
+    let z = min(max(ts, 0), 253_402_300_799) / 86400 + 719468
     let era = z / 146097
     let doe = z - era * 146097
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365

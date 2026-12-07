@@ -125,12 +125,17 @@ private func parseArray(_ v: String) -> [String] {
 
 /// A bare number in the retention section means days.
 private func duration(_ v: String) throws -> Int64 {
+    let d: Int64
     if let n = Int64(v) {
         let (r, o) = n.multipliedReportingOverflow(by: 86400)
-        if !o { return r }
+        if o { throw VError("BadConfig") }
+        d = r
+    } else {
+        guard let p = parseDuration(v) else { throw VError("BadConfig") }
+        d = p
     }
-    guard let d = parseDuration(v) else { throw VError("BadConfig") }
-    return d
+    // `now - retention` must not overflow (as Zig main 8b786d5)
+    return min(max(d, 0), SANE_TIME)
 }
 
 private func num(_ v: String) throws -> Double {
@@ -140,9 +145,11 @@ private func num(_ v: String) throws -> Double {
 
 /// Config integers: clamped (a huge or NaN value in the file must not trap;
 /// Zig panics in @intFromFloat here).
-private func posInt(_ v: String) throws -> UInt32 {
+private func toU32(_ v: String, _ lo: UInt32, _ hi: UInt32) throws -> UInt32 {
     let d = try num(v)
-    return d.isNaN ? 1 : min(UInt32(86400 * 365), max(1, satU32(d)))
+    if !(d >= Double(lo)) { return lo }
+    if d >= Double(hi) { return hi }
+    return UInt32(d)
 }
 
 /// Line number of the last config error, for the message.
@@ -169,8 +176,8 @@ func applyConfig(_ cfg: inout Config, _ text: String) throws {
         case "", "power":
             switch key {
             case "data_dir", "dir": cfg.dataDir = expand(val)
-            case "interval": cfg.interval = try posInt(val)
-            case "fsync_seconds": cfg.fsyncSeconds = try posInt(val)
+            case "interval": cfg.interval = try toU32(val, 1, 3600)
+            case "fsync_seconds": cfg.fsyncSeconds = try toU32(val, 1, .max)
             case "price_per_kwh": cfg.pricePerKwh = try num(val)
             case "currency": cfg.currency = val
             case "baseline_watts": cfg.baselineWatts = try num(val)
@@ -209,8 +216,8 @@ func applyConfig(_ cfg: inout Config, _ text: String) throws {
             switch key {
             case "type": cfg.plug.kind = val
             case "url": cfg.plug.url = val
-            case "channel": cfg.plug.channel = satU32(try num(val))
-            case "interval": cfg.plug.interval = try posInt(val)
+            case "channel": cfg.plug.channel = try toU32(val, 0, .max)
+            case "interval": cfg.plug.interval = try toU32(val, 1, .max)
             default: break
             }
         default:

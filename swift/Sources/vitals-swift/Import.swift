@@ -30,7 +30,8 @@ private func specName(_ spec: String) -> String {
 
 private func specScale(_ spec: String) -> UInt32 {
     guard let i = spec.firstIndex(of: "/") else { return 1 }
-    return UInt32(spec[spec.index(after: i)...]) ?? 1
+    // "x/0" would write chunks with scale 0
+    return max(1, UInt32(spec[spec.index(after: i)...]) ?? 1)
 }
 
 /// Zig's std.fmt.parseInt(i64, s, 10): optional sign, digits only.
@@ -111,6 +112,10 @@ func parseTable(_ text: String, _ archive: Bool) throws -> HTTable {
         }
         if !ok || vals.count != t.segments[si].specs.count || vals[0] == MISSING { continue }
         for i in 0..<vals.count { t.segments[si].cols[i].append(vals[i]) }
+    }
+    // 1970 to about 2514; others cannot be real (as Zig main 8b786d5)
+    for sg in t.segments where !sg.cols.isEmpty {
+        for ts in sg.cols[0] where ts < 0 || ts >= 1 << 34 { throw VError.corrupt }
     }
     return t
 }
@@ -328,6 +333,8 @@ private func importBuckets(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ ta
             if d > 0 && (width == 0 || d < width) { width = d }
         }
         if width <= 0 { width = modFloor(times[0], 900) == 0 ? 900 : 60 }
+        // buckets wider than the 15m tier's chunk cannot be merged anywhere
+        if width > 7 * 86400 { continue }
         let start = times[0]
         let spanL = divFloor(times[rows - 1] - start, width) + 1
         if spanL <= 0 || spanL > 1 << 24 { throw VError.corrupt }

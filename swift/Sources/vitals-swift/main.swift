@@ -83,7 +83,7 @@ func runMain() -> Int32 {
     if let d = args.opt("--data") { cfg.dataDir = d }
     if let s = args.opt("--socket") { cfg.socket = s }
     if let s = args.opt("--interval") {
-        cfg.interval = UInt32(s).map { max($0, 1) } ?? cfg.interval
+        cfg.interval = min(max(UInt32(s) ?? cfg.interval, 1), 3600)
         cfg.tiers.raw.interval = cfg.interval
     }
     // --listen ADDR[,ADDR] replaces [api] listen, so a second daemon can serve

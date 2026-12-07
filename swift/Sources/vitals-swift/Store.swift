@@ -304,7 +304,7 @@ func mergeBuckets(_ scratch: Scratch, _ root: String, _ tier: Tier, _ input: [Bu
     let dir = tierDir(root, tier.name)
     try mkdirp(dir)
     var lo = Int64.max, hi = Int64.min
-    for bs in input where !bs.n.isEmpty {
+    for bs in input where !bs.n.isEmpty && bs.start > -SANE_TIME && bs.start < SANE_TIME {
         lo = min(lo, tier.chunkStart(bs.start))
         hi = max(hi, tier.chunkStart(bs.start + Int64(bs.n.count - 1) * Int64(bs.interval)))
     }

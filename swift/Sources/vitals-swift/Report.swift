@@ -73,7 +73,9 @@ final class Source {
             var b: [UInt8] = []
             encodeQuery(&b, start, end, step, names)
             try c.send(b)
-            return try decodeResult(try c.awaitFrame(Resp.result, 60_000))
+            let f = try decodeResult(try c.awaitFrame(Resp.result, 60_000))
+            if f.series.count != names.count { throw VError.corrupt }
+            return f
         }
         let tier = pickTier(cfg.tiers, start, step, now())
         var res = QueryResult(names, start, end, step, tier.name)
@@ -121,7 +123,7 @@ private func real(_ v: Int32, _ scale: UInt32) -> Double { Double(v) / Double(ma
 
 func pickStep(_ interval: UInt32, _ span: Int64, _ cap: Int) -> UInt32 {
     let per = divFloor(span &+ Int64(cap) - 1, Int64(cap))
-    var step = UInt32(clamping: max(per, Int64(interval)))
+    var step = UInt32(clamping: min(max(per, Int64(interval)), 365 * 86400))
     // round to a whole multiple of the interval (and of a minute past an hour)
     if step > 60 {
         step = UInt32(clamping: (UInt64(step) + 59) / 60 * 60)
@@ -409,7 +411,7 @@ func jobsReport(_ cfg: Config, _ host: String?, _ sinceArg: String?, _ by: Strin
         + "\(lpad("vram", 7)) \(lpad("gpu-h", 6)) \(lpad("energy", 9)) \(lpad("cost", 8))\n")
     for r in rows {
         let kb = Array(r.key.utf8)
-        let key = kb.isEmpty ? "(none)" : kb.count > 30 ? String(decoding: kb[0..<30], as: UTF8.self) : r.key
+        let key = kb.isEmpty ? "(none)" : utf8Prefix(kb, 30)
         let core = "\(zf(r.usedCoreS / 3600, 1))/\(zf(r.resCoreS / 3600, 1))"
         let mem = "\(bytesStr(r.memPeak))/\(r.resMem > 0 ? bytesStr(r.resMem) : "-")"
         let cost = price.map { "\(cur)\(zf(r.wh / 1000 * $0, 2))" } ?? "-"
@@ -438,6 +440,7 @@ func exportCsv(_ cfg: Config, _ host: String?, _ sinceArg: String?, _ untilArg: 
         guard let t = parseTime(u, now()) else { throw VError.badArgs }
         end = t
     }
+    if startRaw <= -SANE_TIME || startRaw >= SANE_TIME || end <= -SANE_TIME || end >= SANE_TIME { throw VError.badArgs }
     if end <= startRaw { throw VError.badArgs }
     let (span, o) = end.subtractingReportingOverflow(startRaw)
     if o { throw VError.badArgs }

@@ -364,6 +364,20 @@ final class MiscTests: XCTestCase {
         XCTAssertThrowsError(try applyConfig(&bad, "nonsense line"))
     }
 
+    func testConfigNumbersSaturate() throws {
+        var cfg = Config()
+        try applyConfig(&cfg, "interval = 1e30\nfsync_seconds = nan\n[retention]\nraw = 999999999y\n1m = -106751991167300\n[plug]\nchannel = -3\ninterval = inf")
+        XCTAssertEqual(cfg.interval, 3600)
+        XCTAssertEqual(cfg.fsyncSeconds, 1)
+        XCTAssertEqual(cfg.plug.channel, 0)
+        XCTAssertEqual(cfg.plug.interval, .max)
+        XCTAssertEqual(cfg.tiers.m1.retention, 0)
+        XCTAssertThrowsError(try applyConfig(&cfg, "[retention]\nraw = 999999999999999999"))
+        try applyConfig(&cfg, "interval = 2.5\nfsync_seconds = 1e10")
+        XCTAssertEqual(cfg.interval, 2)
+        XCTAssertEqual(cfg.fsyncSeconds, .max)
+    }
+
     func testJson() throws {
         let j = try JSON.parse(#"{"a": [1, 2.5, "xé\n"], "b": true, "c": null}"#)
         XCTAssertEqual(j["a"]?.array?.count, 3)
@@ -400,6 +414,10 @@ final class MiscTests: XCTestCase {
         XCTAssertEqual(c.segments[0].cols[1][1], MISSING)
         // overflowing deltas are rejected, not trapped on
         XCTAssertThrowsError(try parseTable("#cols t\n#rows 2\n9223372036854775807,1\n", true))
+        XCTAssertThrowsError(try parseTable("#cols t,cpu/10\n#rows 2\n-9000000000000000000,1\n9000000000000000000,1\n", true))
+        XCTAssertThrowsError(try parseTable("#cols t,cpu/10\n#rows 2\n,1\n1,1\n", true))
+        XCTAssertThrowsError(try parseTable("#cols t,cpu/10\n9000000000000000000,5\n", false))
+        XCTAssertEqual(monthName(.max), "9999-12")
         let io = try XCTUnwrap(mapName("st.iof"))
         XCTAssertEqual(io.name, "psi.io.f")
         XCTAssertEqual(htConvert(250, 1, io), 25)

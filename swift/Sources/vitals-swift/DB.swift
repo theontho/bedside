@@ -192,7 +192,7 @@ final class DB {
             case UInt8(ascii: "D"):
                 guard let id = try? pr.varint(), let scale = try? pr.varint(), let name = try? pr.vstring() else { return (haveHeader, false, samples) }
                 if id != UInt64(map.count) { return (haveHeader, false, samples) }
-                map.append(reg.add(name, UInt32(min(scale, 1 << 30))))
+                map.append(reg.add(name, UInt32(min(max(scale, 1), 1 << 30))))
                 prev.append(0)
                 continue
             case UInt8(ascii: "S"):

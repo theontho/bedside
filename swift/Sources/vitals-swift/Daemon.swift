@@ -388,14 +388,17 @@ final class Daemon {
             // checked: a hostile range must not overflow (Zig panics here)
             let (span, o) = stop.subtractingReportingOverflow(start)
             if stop <= start || o || span / Int64(step) > 200_000 { return "BadRange" }
-            if start > SANE_TIME || start < -SANE_TIME { return "BadRange" }
+            if start >= SANE_TIME || start <= -SANE_TIME || stop >= SANE_TIME || stop <= -SANE_TIME { return "BadRange" }
             var names: [String] = []
             for _ in 0..<n {
                 guard let s = try? r.str16() else { return "Corrupt" }
                 names.append(s)
             }
-            let nb = Int(span / Int64(step)) + 1
-            if nb * names.count * 16 > Int(MAX_FRAME) - 4096 { return "TooLarge" }
+            // the 'R' frame must fit: header, then per series name, scale and 16 bytes a bucket
+            let nb = Int((span + Int64(step) - 1) / Int64(step))
+            var size = 1 + 8 + 4 + 4 + 2 + 3 + 2
+            for nm in names { size += 2 + nm.utf8.count + 4 + nb * 16 }
+            if size > Int(MAX_FRAME) { return "TooLarge" }
             let res = db.query(reg, names, start, stop, step)
             encodeResult(&c.out, res)
         case Req.jobs:
