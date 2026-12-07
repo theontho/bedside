@@ -199,8 +199,6 @@ than the original.
 
 ## Feature gap
 
-- The TUI has no local-sampling fallback when no daemon is running. It shows
-  "no daemon on ...; retrying" instead. Zig samples locally.
 - Not exercised: per-job GPU memory and SM use (no GPU job ran during the
   test), restoring job totals from `live.state` after a restart, and Tasmota
   and Shelly Gen1 plugs. The code paths are ported.
