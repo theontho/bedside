@@ -359,7 +359,8 @@ def import_raw(cfg: Any, t: Table, now: int, st: Stats) -> None:
                     if v == MISSING:
                         continue
                     slot = (times[row] - h) // iv
-                    if slot >= slots:
+                    # unsorted rows can fall before the hour (Zig panics on the cast)
+                    if slot < 0 or slot >= slots:
                         continue
                     sv[slot] = convert(v, from_scale, tgt)
                     anyv = True

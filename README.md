@@ -314,15 +314,19 @@ TUI reads any daemon and the daemons can take over each other's data.
 | `cpp/` | C++ | `vitals-cpp` | `cd cpp && make -j4` |
 | `nim/` | Nim | `vitals-nim` | `cd nim && ./build.sh` |
 | `swift/` | Swift | `vitals-swift` | `cd swift && swift build -c release` |
-| `python/` | Python (the original, no daemon) | `vitals` | none |
+| `python/` | Python (port; stdlib only) | `vitals-py` | none (`cd python && ./install.sh`) |
+| `python/original/` | Python (the original, no daemon) | `vitals` | none |
 
 Each port's README and docs/COMPARISON.md describe its build, install and
 how it compares (size, CPU/RAM, safety, bugs found in the others).
 
 ## History
 
-`python/vitals` is the original single-file Python monitor this project
-started from, kept unchanged for comparison (see python/README.md).
+`python/original/vitals` is the original single-file Python monitor this
+project started from, kept unchanged for comparison (see
+python/original/README.md). It moved there from `python/vitals` when
+`python/` became the full Python port (`vitals-py`: daemon, store, CLI and
+TUI, standard library only; see python/README.md).
 
 ## License
 

@@ -15,4 +15,4 @@ versions (Zig here; Rust, Odin and C ports elsewhere).
 - macOS (Apple Silicon): needs `macmon` (`brew install macmon`), no sudo.
 - No history and no daemon: it samples while it runs.
 
-Run: `python3 python/vitals [interval_seconds]` (default 2; q quits).
+Run: `python3 python/original/vitals [interval_seconds]` (default 2; q quits).
