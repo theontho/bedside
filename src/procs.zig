@@ -3,7 +3,8 @@
 //! The daemon scans processes only while a client asks for them (a `p`
 //! request in the last 10 s); otherwise this costs nothing. A scan reads, per
 //! process, CPU time, memory, disk bytes and (macOS) energy; rates are deltas
-//! against the previous scan. Names, users and command lines are looked up
+//! against the previous scan, over the time between the two scans. Hosts
+//! with many processes scan less often (see `nextPeriod`). Names, users and command lines are looked up
 //! only for the rows sent. See docs/PROTOCOL.md (`p` / `P`) for the text format.
 //!
 //! What each OS gives without root:
@@ -247,6 +248,8 @@ pub const Header = struct {
     procs: usize = 0,
     unreadable: usize = 0,
     window: f64 = 0,
+    /// seconds between the daemon's scans (0: not sent, an older daemon)
+    interval: f64 = 0,
 };
 
 pub const Row = struct {
@@ -306,6 +309,8 @@ pub fn parse(text: []const u8, hdr: *Header, rows: []Row) usize {
             hdr.unreadable = std.fmt.parseInt(usize, v, 10) catch 0;
         } else if (eql(u8, k, "window")) {
             hdr.window = optNum(v) orelse 0;
+        } else if (eql(u8, k, "interval")) {
+            hdr.interval = optNum(v) orelse 0;
         }
     }
     var n: usize = 0;
@@ -399,6 +404,51 @@ pub const Users = struct {
 const Passwd = extern struct { name: [*:0]const u8 };
 extern "c" fn getpwuid(uid: u32) ?*const Passwd;
 
+// ---------------------------------------------------------------- scan period
+
+/// How often to scan while a client wants process data. A scan costs about
+/// the same per process (mostly the kernel generating /proc/<pid>/stat), so
+/// a host with many processes scans half as often: every 2 s up to about
+/// 1,000 processes, every 4 s above (gpu-box, ~2,200 processes, spent
+/// 1.1 to 1.3% of a core at 2 s). The choice is made from the last scan's
+/// count (processes seen, unreadable ones included) with hysteresis so it
+/// does not flap: 2 s -> 4 s above `large_above`, 4 s -> 2 s below
+/// `small_below`. Rates are always computed over the actual time between
+/// the two scans, so they stay right at either period.
+pub const period_small_ns: u64 = 2 * std.time.ns_per_s;
+pub const period_large_ns: u64 = 4 * std.time.ns_per_s;
+pub const large_above: usize = 1100;
+pub const small_below: usize = 900;
+
+/// The period after a scan that saw `procs` processes, from the current one.
+pub fn nextPeriod(cur: u64, procs: usize) u64 {
+    if (cur == period_large_ns) return if (procs < small_below) period_small_ns else period_large_ns;
+    return if (procs > large_above) period_large_ns else period_small_ns;
+}
+
+/// The mean CPU package power over a scan window, for the Linux energy
+/// split: the caller adds each sample taken since the last scan and takes
+/// the mean at the next one, so a 4 s window splits 4 s of power, not the
+/// last second's.
+pub const PowerMean = struct {
+    sum: f64 = 0,
+    n: u32 = 0,
+
+    pub fn add(m: *PowerMean, w: ?f64) void {
+        const x = w orelse return;
+        if (!std.math.isFinite(x)) return;
+        m.sum += x;
+        m.n += 1;
+    }
+
+    /// The mean since the last take (`fallback` when nothing was added); clears.
+    pub fn take(m: *PowerMean, fallback: ?f64) ?f64 {
+        const r = if (m.n > 0) m.sum / @as(f64, @floatFromInt(m.n)) else fallback;
+        m.* = .{};
+        return r;
+    }
+};
+
 // ---------------------------------------------------------------- scanner
 
 const Prev = struct {
@@ -428,6 +478,8 @@ pub const Scanner = struct {
     last_ns: u64 = 0,
     window_s: f64 = 0,
     unreadable: usize = 0,
+    /// scan period chosen from the last scan's process count (nextPeriod)
+    period_ns: u64 = period_small_ns,
     users: Users = .{},
     energy_est: bool = sys.is_linux,
     // Linux
@@ -517,11 +569,25 @@ pub const Scanner = struct {
     }
 
     /// Forget previous readings (a scan after a long pause would average
-    /// rates over the whole pause).
+    /// rates over the whole pause). The period is kept: it follows the
+    /// host's process count, not the client.
     pub fn reset(s: *Scanner) void {
         s.closeFds(&s.prev);
         s.prev.clearRetainingCapacity();
         s.last_ns = 0;
+        s.window_s = 0;
+    }
+
+    /// Time from the last scan to the next one. A scan without rates (the
+    /// first after a pause) is followed by one at the short period, so a
+    /// client that just opened the box sees rates as soon as on a small host.
+    pub fn periodNow(s: *const Scanner) u64 {
+        return if (s.window_s == 0) period_small_ns else s.period_ns;
+    }
+
+    /// A scan is due at `now` (`slack`: how early a periodic caller may be).
+    pub fn due(s: *const Scanner, now_ns: u64, slack_ns: u64) bool {
+        return s.last_ns == 0 or now_ns -| s.last_ns + slack_ns >= s.periodNow();
     }
 
     /// Sort keys this host can answer.
@@ -558,6 +624,7 @@ pub const Scanner = struct {
         std.mem.swap(std.AutoHashMapUnmanaged(i32, Prev), &s.prev, &s.next);
         s.window_s = dt;
         s.last_ns = now_ns;
+        s.period_ns = nextPeriod(s.period_ns, s.list.items.len + s.unreadable);
         if (sys.is_macos and now_ns < s.net_until_ns and now_ns -| s.net_last_ns >= 4900 * std.time.ns_per_ms) s.sampleNet(now_ns);
         if (sys.is_macos and s.net_rates.count() > 0 and now_ns < s.net_until_ns) {
             for (s.list.items) |*p| if (s.net_rates.get(p.pid)) |r| {
@@ -782,10 +849,11 @@ pub const Scanner = struct {
     pub fn write(s: *Scanner, out: *codec.Buf, o: Opts) !void {
         var hb: [256]u8 = undefined;
         var kb: [64]u8 = undefined;
-        try out.bytes(try std.fmt.bufPrint(&hb, "sort={s}\nkeys={s}\nenergy={s}\nprocs={d}\nunreadable={d}\nwindow={d:.2}\n\n", .{
-            keyName(o.key),     s.keysText(&kb),
+        try out.bytes(try std.fmt.bufPrint(&hb, "sort={s}\nkeys={s}\nenergy={s}\nprocs={d}\nunreadable={d}\nwindow={d:.2}\ninterval={d}\n\n", .{
+            keyName(o.key),                          s.keysText(&kb),
             if (s.energy_est) "est" else "measured", s.list.items.len + s.unreadable,
-            s.unreadable,       s.window_s,
+            s.unreadable,                            s.window_s,
+            s.period_ns / std.time.ns_per_s,
         }));
         const top = try topN(s.gpa, s.list.items, o.key, @min(o.n, 500));
         defer s.gpa.free(top);
@@ -960,7 +1028,7 @@ test "P payload round trip" {
     const gpa = testing.allocator;
     var b = codec.Buf.init(gpa);
     defer b.deinit();
-    try b.bytes("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\nfuture=ignored\n\n");
+    try b.bytes("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n");
     var p = Proc{ .pid = 77, .cpu = 12.34, .mem = 1 << 30, .rd = 512, .wr = null, .watts = 1.5 };
     p.setName("my\tproc");
     try writeRow(&b, &p, "alice", "my proc --flag\twith tab");
@@ -974,6 +1042,7 @@ test "P payload round trip" {
     try testing.expect(hdr.energy_est);
     try testing.expectEqual(@as(usize, 412), hdr.procs);
     try testing.expectEqual(@as(usize, 3), hdr.unreadable);
+    try testing.expectEqual(@as(f64, 4), hdr.interval);
     try testing.expectEqual(@as(i32, 77), rows[0].pid);
     try testing.expectEqualStrings("alice", rows[0].user);
     try testing.expectApproxEqAbs(@as(f64, 12.3), rows[0].cpu.?, 0.001);
@@ -1116,4 +1185,104 @@ test "Linux scan of a fake proc root: rates, kept io fds, a reused pid" {
     try testing.expectEqual(s.open_fds, held);
     s.reset();
     try testing.expectEqual(@as(usize, 0), s.open_fds);
+}
+
+test "scan period: 2 s up to about 1,000 processes, 4 s above, with hysteresis" {
+    const S = period_small_ns;
+    const L = period_large_ns;
+    try testing.expectEqual(S, nextPeriod(S, 0));
+    try testing.expectEqual(S, nextPeriod(S, 1100));
+    try testing.expectEqual(L, nextPeriod(S, 1101));
+    try testing.expectEqual(L, nextPeriod(L, 1101));
+    try testing.expectEqual(L, nextPeriod(L, 1000)); // between: no flapping
+    try testing.expectEqual(L, nextPeriod(L, 900));
+    try testing.expectEqual(S, nextPeriod(L, 899));
+    try testing.expectEqual(S, nextPeriod(S, 1000));
+    var m: PowerMean = .{};
+    try testing.expectEqual(@as(?f64, 7), m.take(7));
+    try testing.expectEqual(@as(?f64, null), m.take(null));
+    m.add(10);
+    m.add(null);
+    m.add(std.math.nan(f64));
+    m.add(20);
+    try testing.expectEqual(@as(?f64, 15), m.take(99));
+    try testing.expectEqual(@as(?f64, 99), m.take(99)); // cleared
+}
+
+fn fakeStatOnly(root: []const u8, pid: i32) !void {
+    var db: [256]u8 = undefined;
+    var tb: [256]u8 = undefined;
+    try overwrite(try std.fmt.bufPrint(&db, "{s}/{d}", .{ root, pid }), "stat", try std.fmt.bufPrint(&tb, "{d} (idle) S 1 1 1 0 -1 0 0 0 0 0 5 0 0 0 20 0 1 0 {d} 100 25 0\n", .{ pid, pid }));
+}
+
+test "Linux fake proc root: the period follows the process count; rates over the elapsed time" {
+    if (!sys.is_linux) return error.SkipZigTest;
+    const store = @import("store.zig");
+    var rb: [256]u8 = undefined;
+    const root_s = try store.tmpDir(&rb, "fakeproc-period");
+    defer store.rmTree(root_s);
+    var zb: [256]u8 = undefined;
+    const root = try sys.fmtz(&zb, "{s}", .{root_s});
+    try fakeProc(root, 100, 1000, 77, 0);
+    try fakeProc(root, 200, 500, 88, 0);
+    // 1,148 idle processes: 1,150 in all
+    for (0..1148) |i| try fakeStatOnly(root, @intCast(1000 + i));
+    var s = Scanner.initAt(testing.allocator, root);
+    defer s.deinit();
+    const ms = std.time.ns_per_ms;
+    try testing.expectEqual(period_small_ns, s.period_ns);
+    s.scan(1000 * ms, 10);
+    try testing.expectEqual(@as(usize, 1150), s.list.items.len);
+    // above 1,100: 4 s, but the scan after a first reading comes at 2 s
+    try testing.expectEqual(period_large_ns, s.period_ns);
+    try testing.expectEqual(period_small_ns, s.periodNow());
+    try testing.expect(!s.due(2900 * ms, 0) and s.due(3000 * ms, 0));
+    s.scan(3000 * ms, 10);
+    try testing.expectEqual(period_large_ns, s.periodNow());
+    try testing.expect(!s.due(6900 * ms, 0) and s.due(6900 * ms, 100 * ms) and s.due(7000 * ms, 0));
+    {
+        var b = codec.Buf.init(testing.allocator);
+        defer b.deinit();
+        try s.write(&b, .{ .n = 1, .args = false });
+        var hdr: Header = .{};
+        var rows: [1]Row = undefined;
+        _ = parse(b.items(), &hdr, &rows);
+        try testing.expectEqual(@as(f64, 4), hdr.interval);
+        try testing.expectEqual(@as(usize, 1150), hdr.procs);
+    }
+
+    // 100 runs 200 ticks and reads 8192 bytes in 4 s; 200 runs 200 ticks
+    // too; package power over the window is 12 W: rates are per second of
+    // the 4 s, not of 2 s
+    try fakeProc(root, 100, 1200, 77, 8192);
+    try fakeProc(root, 200, 700, 88, 0);
+    s.scan(7000 * ms, 12);
+    const p = findProc(&s, 100).?;
+    try testing.expectApproxEqAbs(@as(f64, 4), s.window_s, 1e-9);
+    try testing.expectApproxEqAbs(@as(f32, 50), p.cpu.?, 0.001);
+    try testing.expectEqual(@as(f64, 2048), p.rd.?);
+    try testing.expectApproxEqAbs(@as(f32, 6), p.watts.?, 0.001); // half the ticks
+    try testing.expectApproxEqAbs(@as(f32, 6), findProc(&s, 200).?.watts.?, 0.001);
+    try testing.expectEqual(@as(f32, 0), findProc(&s, 1000).?.cpu.?);
+
+    // down to 950 (between the thresholds): stays at 4 s
+    var db: [256]u8 = undefined;
+    for (948..1148) |i| store.rmTree(try std.fmt.bufPrint(&db, "{s}/{d}", .{ root_s, 1000 + i }));
+    s.scan(11000 * ms, 10);
+    try testing.expectEqual(@as(usize, 950), s.list.items.len);
+    try testing.expectEqual(period_large_ns, s.period_ns);
+    // below 900: back to 2 s
+    for (848..948) |i| store.rmTree(try std.fmt.bufPrint(&db, "{s}/{d}", .{ root_s, 1000 + i }));
+    s.scan(15000 * ms, 10);
+    try testing.expectEqual(@as(usize, 850), s.list.items.len);
+    try testing.expectEqual(period_small_ns, s.period_ns);
+    // up to 1,050 (between): stays at 2 s
+    for (848..1048) |i| try fakeStatOnly(root, @intCast(1000 + i));
+    s.scan(17000 * ms, 10);
+    try testing.expectEqual(@as(usize, 1050), s.list.items.len);
+    try testing.expectEqual(period_small_ns, s.period_ns);
+    // a pause keeps the period (it follows the host) but needs a new window
+    s.reset();
+    try testing.expect(s.due(17001 * ms, 0));
+    try testing.expectEqual(period_small_ns, s.periodNow());
 }

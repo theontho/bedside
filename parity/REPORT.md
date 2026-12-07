@@ -1597,6 +1597,86 @@ Zig 0.72%. Binary 4.6 MB (Mac) and 5.4 MB (Linux, cgo for NVML) against
 Zig's 1.4 and 1.8 MB; 27,109 lines (cloc, incl. tests) against Zig's 20,487;
 clean release build 4.0 s against 73.8 s for Zig with empty caches.
 
+## Fixes on branch zig-fixes3 (7 December 2026, Zig only)
+
+**Adaptive process scan interval.** While a client wants process data the
+daemon scans every 2 s on hosts with up to about 1,000 processes and every
+4 s above. Rules for the other ports:
+
+- Constants (src/procs.zig): `period_small` 2 s, `period_large` 4 s,
+  `large_above` 1,100, `small_below` 900. After every scan, from the
+  count it saw (processes listed plus unreadable ones, the header's
+  `procs`): at 2 s, switch to 4 s when count > 1,100; at 4 s, switch to
+  2 s when count < 900; otherwise keep the period. It starts at 2 s and
+  is kept across the 10 s idle reset (it follows the host, not the client).
+- A scan is due when `now - last_scan >= period` (the 1 s tick loop allows
+  100 ms early). A scan without rates (`window=0`: the first after a pause)
+  is followed by one at 2 s whatever the period, so opening the box shows
+  rates as soon as before.
+- Rates (CPU %, disk B/s, macOS watts) are deltas over the actual time
+  between the two scans (already the case everywhere). The Linux energy
+  estimate now splits the **mean** CPU package power of the samples taken
+  since the previous scan (`PowerMean`: add each tick's `p.pkg` or
+  `p.apu.cpu` while the window is open, take the mean at the scan, clear
+  it on reset; the current sample when none was added), not the last
+  sample's.
+- Protocol: the `P` header gains `interval=<seconds>` (2 or 4) after
+  `window=`; docs/PROTOCOL.md. Clients ask every `max(sample interval, 2,
+  interval)` seconds (1 s while `window=0`, as before); a missing key
+  (older daemon) means 2.
+- TUI: nothing new is drawn. The standalone TUI (no daemon) still scans
+  at every sample while the period is 2 s, and at the 4 s period (re-sorting
+  the last scan when the key or scroll changes) above the threshold.
+
+Tests: `nextPeriod` and `PowerMean` units; a fake `/proc` of 1,150
+processes: 4 s after the first scan, the second scan still due at 2 s
+(window=0), then 4 s; 50% CPU, 2048 B/s and 6 W for a process that ran
+200 ticks and read 8192 bytes over 4 s with 12 W split half and half; down
+to 950 stays at 4 s, 850 goes to 2 s, back up to 1,050 stays at 2 s;
+`interval=4` in the answer and in the parsed header.
+
+Daemon CPU (% of one core), 120 s per row, old (main 9f2062f) and new
+release builds side by side with temp data dirs, each with a btop TUI in a
+200x60 tmux pane showing the process box sorted by cpu (`idle`: no
+client). gpu-box was running other agents' jobs; idle children of a test
+program raised its count where noted.
+
+| host | row | procs | old | new |
+|---|---|---|---|---|
+| gpu-box, +1,650 children | idle | 2293-2426 | 0.233 | 0.242 |
+| | sort cpu | 2478-2249 | 1.317 | 0.858 |
+| | sort cpu | 2249-2232 | 1.333 | 0.817 |
+| gpu-box, +1,500 children | sort cpu | 2280-2922 | 1.183 | 0.708 |
+| | sort cpu | 2922-4179 | 1.317 | 0.817 |
+| gpu-box, no children | idle | 2686-3029 | 0.233 | 0.242 |
+| | sort cpu | 532-579 | 0.400 | 0.400 |
+| | sort cpu | 579-627 | 0.492 | 0.483 |
+| nas (lin-omarchy) | sort cpu | 418-419 | 0.250 | 0.258 |
+| | sort cpu | 419-423 | 0.267 | 0.258 |
+| mac (2 s samples) | sort cpu | 904-895 | 0.408 | 0.425 |
+| | sort cpu | 895-915 | 0.492 | 0.467 |
+
+At about 2,300 processes the panel's cost above idle fell from about
+1.09% to 0.60% of a core (45%); the remainder includes serving the TUI's
+live frames every second. Small hosts are unchanged within noise.
+
+**LZMA range-coder end check.** std's LZMA decoder accepted an LZMA2 chunk
+whose range coder did not end with `code == 0` (damage in a chunk's last
+bytes that decodes to the same bytes, so the block check matches too);
+liblzma, xz and Python reject it. src/import.zig now decodes LZMA2 itself
+on std's LZMA decoder and, at the end of every LZMA chunk (after the
+chunk's uncompressed size is reached and its packed size checked), rejects
+a non-zero code: the import prints `PATH: ReadFailed` and skips the file.
+Rule for the ports: after each LZMA (not uncompressed) chunk, with the
+range decoder normalized as after every bit, `code != 0` is corrupt
+input, as liblzma's `rc_is_finished`. Go's go/internal/xz/lzma2.go had
+this check and removed it to match Zig; it should put it back. Fixture
+(import.zig test): python `lzma.compress` of a 60-byte table (one LZMA
+chunk, data at bytes 30..85) with byte 84 flipped 0x00 -> 0x01: std
+decodes the original text, Python rejects it, xzText returns ReadFailed;
+all 440 single-bit flips of the chunk data are rejected, as by Python (std
+accepted 20 of them with the right text).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
