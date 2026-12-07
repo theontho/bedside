@@ -40,6 +40,21 @@ class Plan:
     footer_y: int
     gpu: Rect = field(default_factory=Rect)
     power: Rect = field(default_factory=Rect)
+    # process and sensors boxes (h = 0 when absent or toggled off)
+    procs: Rect = field(default_factory=Rect)
+    sensors: Rect = field(default_factory=Rect)
+
+
+@dataclass
+class Opts:
+    """Which boxes exist. `flip` is the `o` key: it turns the process and
+    sensors boxes off where they are on by default (wide, narrow, strip) and
+    on where they are off (medium, where they take the net and disks areas)."""
+    has_gpu: bool = False
+    has_power: bool = False
+    procs: bool = False
+    sensors: bool = False
+    flip: bool = False
 
 
 def fits(w: int, h: int) -> bool:
@@ -47,11 +62,38 @@ def fits(w: int, h: int) -> bool:
 
 
 def plan(w: int, h: int, has_gpu: bool, has_power: bool) -> Plan:
+    return plan_with(w, h, Opts(has_gpu=has_gpu, has_power=has_power))
+
+
+def kind_of(w: int, h: int) -> int:
+    """The kind of layout a size gets (the `o` key's meaning depends on it)."""
+    if h < 6:
+        return TICKER
+    if h < 24 and w >= 48:
+        return STRIP
+    if w >= 150:
+        return WIDE
+    if w >= 100:
+        return MEDIUM
+    if h < 12:
+        return STRIP
+    return NARROW
+
+
+_NO_OPTS = Opts()
+
+
+def plan_with(w: int, h: int, o: Opts) -> Plan:
+    has_gpu = o.has_gpu
+    has_power = o.has_power
+    panels = (o.procs or o.sensors) and not has_gpu
     if h < 6:
         return Plan(TICKER, Rect(), Rect(), Rect(), Rect(), h)
     avail = h - 1 if h >= 12 else h
     if h < 24 and w >= 48:
-        return strip_plan(w, avail, has_power)
+        return strip_plan(w, avail, has_power, o if (panels and not o.flip) else _NO_OPTS)
+    if w >= 150 and panels and not o.flip:
+        return wide_panels(w, avail, o)
     bottom = has_gpu or has_power
     if w >= 100:
         wide = w >= 150
@@ -84,53 +126,98 @@ def plan(w: int, h: int, has_gpu: bool, has_power: bool) -> Plan:
             p.gpu = Rect(0, by, w, bh)
         elif has_power:
             p.power = Rect(0, by, w, bh)
+        # medium with `o`: processes in the net area, sensors in the disks one
+        if not wide and panels and o.flip:
+            if o.procs:
+                p.procs = p.net
+                p.net = Rect()
+                if o.sensors:
+                    p.sensors = p.disks
+                    p.disks = Rect()
+            else:
+                p.sensors = p.net
+                p.net = Rect()
         return p
     if h < 12:
-        return strip_plan(w, avail, has_power)
-    order = (0, 1, 3, 4, 5, 2)
-    mins = (8, 4, 4, 5, 5, 5)
-    weights = (30, 14, 12, 14, 15, 15)
-    present = (True, True, True, True, has_gpu, has_power)
-    on = [False] * 6
+        return strip_plan(w, avail, has_power, o if (panels and not o.flip) else _NO_OPTS)
+    # narrow: stacked; boxes join in priority order while their minimum
+    # heights fit, then the rest is shared by weight
+    order = (0, 1, 3, 4, 5, 2, 6, 7)  # cpu mem net gpu power disks procs sensors
+    mins = (8, 4, 4, 5, 5, 5, 6, 5)
+    weights = (30, 14, 12, 14, 15, 15, 24, 14)
+    on_p = panels and not o.flip
+    present = (True, True, True, True, has_gpu, has_power, on_p and o.procs, on_p and o.sensors)
+    on = [False] * 8
     used = 0
     for i in order:
         if not present[i] or used + mins[i] > avail:
             continue
         on[i] = True
         used += mins[i]
-    wsum = sum(weights[i] for i in range(6) if on[i])
-    hs = [0] * 6
+    wsum = sum(weights[i] for i in range(8) if on[i])
+    hs = [0] * 8
     left = avail - used
-    for i in range(6):
+    for i in range(8):
         if on[i]:
             hs[i] = mins[i] + (avail - used) * weights[i] // wsum
             left -= hs[i] - mins[i]
     hs[0] += left
     rects: list[Rect] = []
     y = 0
-    for i in range(6):
+    for i in range(8):
         rects.append(Rect(0, y, w if on[i] else 0, hs[i]))
         y += hs[i]
-    return Plan(NARROW, rects[0], rects[1], rects[2], rects[3], avail, rects[4], rects[5])
+    return Plan(NARROW, rects[0], rects[1], rects[2], rects[3], avail, rects[4], rects[5], rects[6], rects[7])
 
 
-def strip_plan(w: int, avail: int, has_power: bool) -> Plan:
-    mins = (30, 22, 22, 22, 24)
-    weights = (60, 16, 12, 14, 14)
-    order = (0, 1, 3, 4, 2)
-    present = (True, True, True, True, has_power)
-    on = [False] * 5
+def wide_panels(w: int, avail: int, o: Opts) -> Plan:
+    """Wide with the process and sensors boxes: cpu on top; on the left a row
+    of mem | disks | net and a row of power | sensors; processes take the
+    right 36% at full height."""
+    ch = max(10, avail * 34 // 100)
+    rest = avail - ch
+    pw = w * 36 // 100 if o.procs else 0
+    lw = w - pw
+    row2 = o.has_power or o.sensors
+    mh = rest * 48 // 100 if row2 else rest
+    bh = rest - mh
+    p = Plan(WIDE, Rect(w=w, h=ch), Rect(), Rect(), Rect(), avail)
+    mw = lw * 32 // 100
+    dw = lw * 32 // 100
+    p.mem = Rect(0, ch, mw, mh)
+    p.disks = Rect(mw, ch, dw, mh)
+    p.net = Rect(mw + dw, ch, lw - mw - dw, mh)
+    by = ch + mh
+    if o.has_power and o.sensors:
+        ww = lw * 38 // 100
+        p.power = Rect(0, by, ww, bh)
+        p.sensors = Rect(ww, by, lw - ww, bh)
+    elif o.has_power:
+        p.power = Rect(0, by, lw, bh)
+    elif o.sensors:
+        p.sensors = Rect(0, by, lw, bh)
+    if o.procs:
+        p.procs = Rect(lw, ch, pw, rest)
+    return p
+
+
+def strip_plan(w: int, avail: int, has_power: bool, o: Opts = _NO_OPTS) -> Plan:
+    mins = (30, 22, 22, 22, 24, 44, 28)  # cpu mem disks net power procs sensors
+    weights = (60, 16, 12, 14, 14, 40, 18)
+    order = (0, 1, 3, 4, 2, 5, 6)
+    present = (True, True, True, True, has_power, o.procs, o.sensors)
+    on = [False] * 7
     used = 0
     for i in order:
         if not present[i] or (i != 0 and used + mins[i] > w):
             continue
         on[i] = True
         used += min(mins[i], w)
-    wsum = sum(weights[i] for i in range(5) if on[i])
+    wsum = sum(weights[i] for i in range(7) if on[i])
     spare = max(w - used, 0)
-    ws = [0] * 5
+    ws = [0] * 7
     left = spare
-    for i in range(5):
+    for i in range(7):
         if on[i]:
             extra = spare * weights[i] // wsum
             ws[i] = min(mins[i], w) + extra
@@ -138,10 +225,10 @@ def strip_plan(w: int, avail: int, has_power: bool) -> Plan:
     ws[0] += left
     rects: list[Rect] = []
     x = 0
-    for i in range(5):
+    for i in range(7):
         rects.append(Rect(x, 0, ws[i], avail if on[i] else 0))
         x += ws[i]
-    return Plan(STRIP, rects[0], rects[1], rects[2], rects[3], avail, Rect(), rects[4])
+    return Plan(STRIP, rects[0], rects[1], rects[2], rects[3], avail, Rect(), rects[4], rects[5], rects[6])
 
 
 # ---------------------------------------------------------------- colours
@@ -492,6 +579,9 @@ def pct0(p: float, cap: int = 8) -> str:
 def draw(app: App) -> None:
     global bare
     s = app.scr
+    # a page taller than the window only where draw_paged says so
+    app.vmax = 0
+    app.vpage = 0
     lm = app.loading_msg()
     if lm is not None:
         draw_loading(app, lm)
@@ -501,11 +591,27 @@ def draw(app: App) -> None:
     for name in app.dir.names:
         if name.startswith("p.") or (len(name) > 3 and "0" <= name[1] <= "9" and name.endswith(".pw")):
             has_power = True
-    p = plan(s.w, s.h, False, has_power)
+    o = app.box_opts(has_power)
+    p = plan_with(s.w, s.h, o)
+    app.pv.want_procs = False
+    app.pv.want_sensors = False
     bare = s.w < BARE_BELOW and p.kind == NARROW
     if p.kind == TICKER:
         draw_ticker(app)
         return
+    if p.kind == NARROW:
+        tp = tall_plan(s.w, p.footer_y, o)
+        if tp is not None:
+            draw_paged(app, tp, p.footer_y, pw)
+            return
+    app.vscroll = 0
+    draw_boxes(app, p, pw)
+    app.footer(p.footer_y, s.w)
+    paint_theme(s)
+
+
+def draw_boxes(app: App, p: Plan, pw: Power) -> None:
+    from . import panels
     cpu_box(app, p.cpu, p.kind == NARROW or (p.kind == STRIP and p.cpu.w < 90))
     if p.mem.h > 0:
         mem_box(app, p.mem)
@@ -515,7 +621,62 @@ def draw(app: App) -> None:
         net_box(app, p.net)
     if p.power.h > 0:
         power_box(app, p.power, pw)
-    app.footer(p.footer_y, s.w)
+    if p.procs.h > 0:
+        panels.proc_box(app, p.procs)
+    if p.sensors.h > 0:
+        panels.sensors_box(app, p.sensors)
+
+
+# Heights a stacked box needs to be readable (cpu mem disks net gpu power
+# procs sensors). A narrow window that cannot give every present box this
+# much (a phone in portrait, a short split) gets a page this tall that
+# scrolls, instead of dropping or squeezing boxes.
+TALL_H = (14, 8, 7, 8, 9, 9, 14, 9)
+
+
+def tall_plan(w: int, avail: int, o: Opts) -> Plan | None:
+    """The narrow plan as a page taller than `avail` rows, or None when the
+    boxes fit (the normal narrow plan is used)."""
+    panels = (o.procs or o.sensors) and not o.has_gpu and not o.flip
+    present = (True, True, True, True, o.has_gpu, o.has_power, panels and o.procs, panels and o.sensors)
+    total = sum(th for on, th in zip(present, TALL_H) if on)
+    if total <= avail:
+        return None
+    rects: list[Rect] = []
+    y = 0
+    for i in range(8):
+        hh = TALL_H[i] if present[i] else 0
+        rects.append(Rect(0, y, w if present[i] else 0, hh))
+        y += hh
+    return Plan(NARROW, rects[0], rects[1], rects[2], rects[3], total, rects[4], rects[5], rects[6], rects[7])
+
+
+def draw_paged(app: App, tp: Plan, avail: int, pw: Power) -> None:
+    """Draw the tall page off screen, then show its rows from app.vscroll."""
+    w = app.scr.w
+    total = tp.footer_y
+    app.vscr.resize_grid(w, total)
+    app.vmax = total - avail
+    app.vpage = avail
+    app.vscroll = min(app.vscroll, app.vmax)
+    app.vscr.clear()
+    app.vscr.clipped = 0
+    app.scr, app.vscr = app.vscr, app.scr
+    app.hits.dy = app.vscroll
+    app.hits.clip_h = avail
+    try:
+        draw_boxes(app, tp, pw)
+        paint_theme(app.scr)
+    finally:
+        app.scr, app.vscr = app.vscr, app.scr
+        app.hits.dy = 0
+        app.hits.clip_h = 1 << 62
+    s = app.scr
+    s.clipped += app.vscr.clipped
+    a = app.vscroll * w
+    s.ch[0:avail * w] = app.vscr.ch[a:a + avail * w]
+    s.st[0:avail * w] = app.vscr.st[a:a + avail * w]
+    app.footer(avail, w)
     paint_theme(s)
 
 

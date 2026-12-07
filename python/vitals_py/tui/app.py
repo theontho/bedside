@@ -547,9 +547,11 @@ class Local:
     def __init__(self) -> None:
         from ..collect import Collector
         from ..series import Registry, Sample
+        from ..procs import Scanner
         self.reg = Registry()
         self.col = Collector(self.reg)
         self.sample = Sample()
+        self.procs = Scanner()
 
 
 class HostCache:
@@ -621,19 +623,329 @@ class PanelPainter:
         self.scr.put(self.x + col, self.y + self.lines, ch, st)
 
 
+# ---------------------------------------------------------------- clicks
+
+# Scrolling that keys, the wheel, swipes and the "more" counts share.
+NAV_UP, NAV_DOWN, NAV_PAGE_UP, NAV_PAGE_DOWN, NAV_HOME, NAV_END = range(6)
+
+# What a click does (tui.zig Act), as a tuple so it compares by value:
+#   ("key", byte), ("host", index), ("nav", NAV_*), ("procs",)
+Act = tuple[Any, ...]
+ACT_PROCS: Act = ("procs",)
+
+
+class Hits:
+    """The clickable areas of the last frame, in screen cells. A page taller
+    than the window is drawn with `dy` rows scrolled away and `clip_h` rows
+    shown: areas are moved and cut to what is on screen."""
+    MAX = 320
+    __slots__ = ("items", "dy", "clip_h")
+
+    def __init__(self, dy: int = 0, clip_h: int = 1 << 62) -> None:
+        self.items: list[tuple[int, int, int, int, Act]] = []
+        self.dy = dy
+        self.clip_h = clip_h
+
+    def clear(self) -> None:
+        self.items = []
+        self.dy = 0
+        self.clip_h = 1 << 62
+
+    def add(self, x: int, y: int, w: int, hh: int, act: Act) -> bool:
+        """Returns whether any of it is on screen."""
+        if w == 0 or hh == 0 or len(self.items) == self.MAX:
+            return False
+        top = max(y, self.dy)
+        bot = min(y + hh, self.dy + self.clip_h)
+        if bot <= top:
+            return False
+        self.items.append((x, top - self.dy, w, bot - top, act))
+        return True
+
+    def at(self, x: int, y: int) -> Act | None:
+        """The topmost area at (x, y): later areas (tags in a border) are on
+        top of earlier ones (the box)."""
+        for tx, ty, tw, th, act in reversed(self.items):
+            if tx <= x < tx + tw and ty <= y < ty + th:
+                return act
+        return None
+
+    def has(self, act: Act) -> bool:
+        return any(t[4] == act for t in self.items)
+
+
+class Hint:
+    """A footer hint ("b classic"); with an action it is clickable. `join`:
+    no " · " before it ("+/- zoom" is "+", "/", "-", " zoom")."""
+    __slots__ = ("t", "act", "join", "st")
+
+    def __init__(self, t: str, act: Act | None = None, join: bool = False, st: int = T.DIM) -> None:
+        self.t = t
+        self.act = act
+        self.join = join
+        self.st = st
+
+
+def hint_line(s: Screen, y: int, w: int, segs: list[Hint], pin: int, hits: Hits | None) -> None:
+    """Hints joined by " · " on row y. Hints from `pin` on (scroll counts) are
+    kept in view: when the line is too long they are right-aligned and the
+    others are cut before them."""
+    if y >= s.h or w == 0:
+        return
+    sep = " · "
+    total = 0
+    pinned = 0
+    anyh = False
+    for i, sg in enumerate(segs):
+        if not sg.t:
+            continue
+        total += ulen(sg.t) + (3 if (anyh and not sg.join) else 0)
+        if i >= pin:
+            pinned += ulen(sg.t) + 3
+        anyh = True
+    split = total > w and 0 < pinned < w
+    x = 0
+    first = True
+    # out of room: nothing more before the pinned part (no hint after a gap,
+    # no "→" without its "←")
+    full = False
+    for i, sg in enumerate(segs):
+        if not sg.t:
+            continue
+        if split and i >= pin and x < w - pinned + 3:
+            # the pinned part starts at its right-aligned place
+            x = w - pinned + 3
+            first = True
+            full = False
+        if full:
+            continue
+        lim = w - pinned if (split and i < pin) else w
+        if not first and not sg.join:
+            # no separator without some of the hint after it
+            if x + 3 >= lim:
+                full = True
+                continue
+            x += s.text(x, y, sep, T.DIM, lim - x)
+        first = False
+        if x >= lim:
+            full = True
+            continue
+        n = s.text(x, y, sg.t, sg.st, lim - x)
+        tl = ulen(sg.t)
+        if sg.act is not None and hits is not None and n == tl:
+            hits.add(x, y, n, 1, sg.act)
+        x += n
+        if n < tl:
+            full = True
+
+
+# ---------------------------------------------------------------- keys and mouse
+
+KEY_PEND_MAX = 32
+# bytes per read of the terminal (a burst of wheel reports is ~16 each)
+READ_MAX = 1024
+# lines a wheel step (or a phone swipe's step) scrolls the host view
+WHEEL_LINES = 3
+# a lone ESC and the read after it are one sequence within this time
+ESC_JOIN_NS = 50_000_000
+
+EV_PRESS, EV_RELEASE, EV_DRAG, EV_MOVE, EV_WHEEL_UP, EV_WHEEL_DOWN, EV_OTHER = range(7)
+
+
+class Mouse:
+    """A mouse report. Coordinates are 0-based cells; wheel events (and the
+    swipes of phone terminals, which arrive as wheel events) have no release."""
+    __slots__ = ("ev", "button", "x", "y")
+
+    def __init__(self, ev: int, x: int, y: int, button: int = 0) -> None:
+        self.ev = ev
+        self.button = button
+        self.x = x
+        self.y = y
+
+    def __eq__(self, o: object) -> bool:
+        return isinstance(o, Mouse) and (self.ev, self.button, self.x, self.y) == (o.ev, o.button, o.x, o.y)
+
+    def __hash__(self) -> int:
+        return hash((self.ev, self.button, self.x, self.y))
+
+    def __repr__(self) -> str:
+        return f"Mouse({self.ev}, {self.x}, {self.y}, button={self.button})"
+
+    @staticmethod
+    def decode(cb: int, x1: int, y1: int, released: bool) -> Mouse:
+        """From the button byte (`cb`, already minus 32 in legacy reports),
+        1-based coordinates and, for SGR, whether the final was 'm'."""
+        x = max(x1 - 1, 0)
+        y = max(y1 - 1, 0)
+        btn = cb & 3
+        if cb & 64 and not cb & 128:
+            ev = EV_WHEEL_UP if btn == 0 else (EV_WHEEL_DOWN if btn == 1 else EV_OTHER)  # else: horizontal wheel
+            return Mouse(ev, x, y)
+        if cb & 128:
+            return Mouse(EV_OTHER, x, y)  # buttons 8-11
+        if cb & 32:
+            return Mouse(EV_MOVE if btn == 3 else EV_DRAG, x, y, btn)
+        if released:
+            return Mouse(EV_RELEASE, x, y, btn)
+        # legacy reports say "released" with button 3, not which one
+        if btn == 3:
+            return Mouse(EV_RELEASE, x, y, 0)
+        return Mouse(EV_PRESS, x, y, btn)
+
+
+# kinds of parse_key results
+K_BYTE, K_CSI, K_SS3, K_MOUSE, K_IGNORED, K_INCOMPLETE = range(6)
+
+_U32_MAX = 0xFFFFFFFF
+
+
+def _zig_u32_dec(b: bytes) -> int | None:
+    """std.fmt.parseInt(u32, s, 10): optional '+', digits with single '_'."""
+    t = b[1:] if b[:1] == b"+" else b
+    if not t or t[:1] == b"_" or t[-1:] == b"_" or b"__" in t:
+        return None
+    if not all(0x30 <= c <= 0x39 or c == 0x5F for c in t):
+        return None
+    v = int(t.replace(b"_", b""))
+    return v if v <= _U32_MAX else None
+
+
+def parse_sgr_mouse(params: bytes, final: int) -> Mouse | None:
+    """"<b;x;y" with final M (press, drag, wheel) or m (release)."""
+    if len(params) < 2 or params[0] != 0x3C:
+        return None
+    parts = params[1:].split(b";")
+    if len(parts) != 3:
+        return None
+    v = [_zig_u32_dec(x) for x in parts]
+    if v[0] is None or v[1] is None or v[2] is None:
+        return None
+    return Mouse.decode(v[0], v[1], v[2], final == 0x6D)
+
+
+def parse_key(b: bytes) -> tuple[int, Any, int]:
+    """The next key in `b` (non-empty): (kind, value, length in bytes).
+    Complete CSI and SS3 sequences are one key, so F2 (ESC O Q) is not ESC,
+    O, Q; mouse reports are one key, so their coordinates are never read as
+    keys. Values: K_BYTE the byte, K_CSI (params, final), K_SS3 the final
+    (0 when modified), K_MOUSE a Mouse."""
+    if b[0] != 0x1B:
+        return K_BYTE, b[0], 1
+    n = len(b)
+    if n == 1:
+        return K_IGNORED, None, 1
+    b1 = b[1]
+    if b1 == 0x5B:  # '['
+        # legacy (X10) mouse: ESC [ M and three bytes, each value + 32
+        if n >= 3 and b[2] == 0x4D:
+            if n < 6:
+                return K_INCOMPLETE, None, n
+            if b[3] < 32 or b[4] <= 32 or b[5] <= 32:
+                return K_IGNORED, None, 6
+            return K_MOUSE, Mouse.decode(b[3] - 32, b[4] - 32, b[5] - 32, False), 6
+        i = 2
+        while i < n and 0x30 <= b[i] <= 0x3F:  # parameters
+            i += 1
+        pend = i
+        while i < n and 0x20 <= b[i] <= 0x2F:  # intermediates
+            i += 1
+        if i == n:
+            return K_INCOMPLETE, None, n
+        f = b[i]
+        if 0x40 <= f <= 0x7E:
+            params = bytes(b[2:pend])
+            if params and params[0] == 0x3C and f in (0x4D, 0x6D):
+                # a malformed report is dropped whole, never typed
+                m = parse_sgr_mouse(params, f)
+                if m is not None:
+                    return K_MOUSE, m, i + 1
+                return K_IGNORED, None, i + 1
+            return K_CSI, (params, f), i + 1
+        return K_IGNORED, None, i  # broken: drop what was read
+    if b1 == 0x4F:  # 'O'
+        i = 2
+        while i < n and (0x30 <= b[i] <= 0x39 or b[i] == 0x3B):  # modifiers
+            i += 1
+        if i == n:
+            return K_INCOMPLETE, None, n
+        if 0x40 <= b[i] <= 0x7E:
+            return K_SS3, (b[i] if i == 2 else 0), i + 1
+        return K_IGNORED, None, i
+    if b1 == 0x1B:
+        # ESC ESC [ C (alt+arrow): the second ESC starts the sequence
+        return K_IGNORED, None, 1
+    return K_IGNORED, None, 2  # alt+key
+
+
+# ---------------------------------------------------------------- signals
+
 quit_flag = False
 _wake_w = -1
+# the terminal set up by run (restored by the signal and crash paths)
+active_term: T.Term | None = None
+# set on SIGCONT: repaint every cell
+redraw_all = False
 
 
-def _on_signal(sig: int, _frame: Any) -> None:
-    global quit_flag
-    if sig == signal.SIGTERM:
-        quit_flag = True
+def _wake() -> None:
     if _wake_w >= 0:
         try:
             os.write(_wake_w, b"x")
         except OSError:
             pass
+
+
+def _on_signal(sig: int, _frame: Any) -> None:
+    global quit_flag
+    if sig != signal.SIGWINCH:
+        quit_flag = True  # TERM, INT, HUP, QUIT
+    _wake()
+
+
+def _on_tstp(_sig: int, _frame: Any) -> None:
+    """^Z: give the terminal back (mouse reporting off, main screen, the
+    saved mode), stop as the default action would, and take it again on fg.
+    When the stop is discarded (an orphaned process group) the terminal is
+    taken back at once."""
+    t = active_term
+    if t is not None:
+        t.leave()
+    signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTSTP})
+    os.kill(os.getpid(), signal.SIGTSTP)  # stops here until fg
+    signal.signal(signal.SIGTSTP, _on_tstp)
+    _retake()
+
+
+def _on_cont(_sig: int, _frame: Any) -> None:
+    """fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+    terminal again if it was given back."""
+    _retake()
+
+
+def _retake() -> None:
+    global redraw_all
+    t = active_term
+    if t is not None and not t.active:
+        t.enter_tty(os.isatty(t.fd_out))
+    redraw_all = True
+    _wake()
+
+
+def emergency_restore() -> None:
+    """Leave the TUI's terminal modes (mouse reporting first) from a signal or
+    crash path; nothing when the TUI is not running."""
+    t = active_term
+    if t is not None:
+        t.leave()
+
+
+def _install_signals() -> None:
+    for sg in (signal.SIGWINCH, signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sg, _on_signal)
+    signal.signal(signal.SIGTSTP, _on_tstp)
+    signal.signal(signal.SIGCONT, _on_cont)
 
 
 class App:
@@ -690,6 +1002,34 @@ class App:
         self.pend_live = b""
         self.fleet: Any = None
         self.show_fleet = False
+        # an escape sequence cut at the end of a read, and when a lone ESC
+        # at the end of a read was held back
+        self.key_pend = b""
+        self.key_pend_ns = 0
+        # the status line says "reconnected; waiting for data" until a live
+        # frame arrives
+        self.await_live = False
+        # process and sensors boxes (btop view): answers and key state
+        from .panels import State
+        self.pv = State()
+        # `o`: the process/sensors boxes off where they are on by default
+        # (wide, narrow, strip) and on where they are off (medium)
+        self.panels_flip = False
+        # clickable areas of the last frame
+        self.hits = Hits()
+        # host view page taller than the window (narrow btop layouts that
+        # would drop or squeeze boxes): first row shown, the largest first
+        # row (0: the page fits), rows shown
+        self.vscroll = 0
+        self.vmax = 0
+        self.vpage = 0
+        # the tall page is drawn here, then its visible rows are copied
+        self.vscr = Screen()
+        # the process box has rows on screen this frame
+        self.procs_on_screen = False
+        # a left-button press: [x, y, last_y, moved, acc, target]; a click on
+        # release if it did not move, a drag (touch scrolling) if it did
+        self.press: list[Any] | None = None
 
     # ------------------------------------------------------------ host cache
 
@@ -741,6 +1081,7 @@ class App:
     def switch_state(self) -> int | None:
         self.save_host()
         self.jobs.reset()
+        self.pv.reset()
         since = self.restore_host(self.host_i)
         self.cached_at = since if since is not None else 0
         if since is None:
@@ -767,6 +1108,9 @@ class App:
         if self.conn is not None:
             self.conn.close()
         self.conn = None
+        # a retry after a lost or failed connection (the status line says
+        # so): keep saying it until data arrives, not a plain "loading…"
+        retry = bool(self.status_msg) and self.loaded is not None and self.loaded == self.host_i
         since = self.switch_state()
         self.connecting = True
         self.paint_now()
@@ -804,6 +1148,9 @@ class App:
             except OSError:
                 pass
             self.status_msg = ""
+            self.await_live = retry
+            if retry:
+                self.set_status(f"reconnected; waiting for data from {self.host_name()}…")
             self.pend_live = b""
             self.connecting = False
             self.paint_now()
@@ -839,6 +1186,7 @@ class App:
         lo.sample.reset(lo.reg.count(), util.now())
         lo.col.sample(lo.sample)
         lo.col.info(ib)
+        ib += f"procs={lo.procs.keys_text()}\n".encode()
         if self.cfg.price_per_kwh is not None:
             ib += f"price_per_kwh={zfmt(self.cfg.price_per_kwh)}\ncurrency={self.cfg.currency}\n".encode("utf-8", "surrogateescape")
         ib += f"baseline_watts={zfmt(self.cfg.baseline_watts)}\npsu_efficiency={zfmt(self.cfg.psu_efficiency)}\n".encode()
@@ -848,6 +1196,7 @@ class App:
         if self.local is None:
             return
         self.local.col.close()
+        self.local.procs.close()
         self.local = None
 
     def local_sample(self) -> None:
@@ -870,6 +1219,33 @@ class App:
         self.have_data = True
         self.last_t = lo.sample.t
         self.push_hist()
+        self.local_panels()
+
+    def local_panels(self) -> None:
+        """Standalone mode: the process and sensors boxes from in-process readers."""
+        lo = self.local
+        if lo is None:
+            return
+        if not self.pv.want_procs and not self.pv.want_sensors:
+            return
+        cpu_w = self.dir.get("p.pkg")
+        if cpu_w is None:
+            cpu_w = self.dir.get("p.apu.cpu")
+        self.pv.local_refresh(lo.procs, lo.col, lo.sample, cpu_w)
+
+    def box_opts(self, has_power: bool) -> Any:
+        """Which boxes the btop layout has for this host."""
+        from . import btop, panels
+        return btop.Opts(has_power=has_power, procs=panels.supports_procs(self.info),
+                         sensors=panels.supports_sensors(self.info), flip=self.panels_flip)
+
+    def panels_avail(self) -> bool:
+        """The host offers process or sensor lists and the btop layout at this
+        size can show them."""
+        from . import btop, panels
+        if not panels.supports_procs(self.info) and not panels.supports_sensors(self.info):
+            return False
+        return btop.kind_of(self.scr.w, self.scr.h) != btop.TICKER
 
     def prefill(self, since: int | None) -> None:
         """Fill the live rings from the daemon's recent raw history."""
@@ -977,6 +1353,10 @@ class App:
                     self.jobs.on_jobs(p)
                 elif ty == proto.R_RESULT:
                     self.on_result(p)
+                elif ty == proto.R_PROCS:
+                    self.pv.on_procs(p)
+                elif ty == proto.R_SENSORS:
+                    self.pv.on_sensors(p)
             except (Corrupt, struct.error):
                 pass
 
@@ -1030,6 +1410,9 @@ class App:
         self.last_t = t
         self.have_data = True
         self.cached_at = 0
+        if self.await_live:
+            self.await_live = False
+            self.status_msg = ""
         self.push_hist()
 
     def push_hist(self) -> None:
@@ -1197,22 +1580,24 @@ class App:
         return "loading…"
 
     def run(self) -> None:
-        global _wake_w, quit_flag
+        global _wake_w, quit_flag, active_term
         self.t.enter()
         self.tty = True
+        active_term = self.t
         try:
             rfd, wfd = os.pipe()
             os.set_blocking(wfd, False)
             self.wake = (rfd, wfd)
             _wake_w = wfd
-            signal.signal(signal.SIGWINCH, _on_signal)
-            signal.signal(signal.SIGTERM, _on_signal)
+            _install_signals()
             self._loop()
         finally:
+            # also on an exception (Python's panic): mouse reporting off first
+            active_term = None
             self.t.leave()
 
     def _loop(self) -> None:
-        global quit_flag
+        global quit_flag, redraw_all
         self.connect_host()
         next_local_ns = util.mono_ns() + 300_000_000
         dirty = True
@@ -1233,6 +1618,11 @@ class App:
                 dirty = True
             if (self.cached_at != 0 or self.jobs.cached_at != 0 or self.show_fleet) and util.now() != last_age_s:
                 last_age_s = util.now()
+                dirty = True
+            if redraw_all:
+                # back from ^Z: the terminal was in another state meanwhile
+                redraw_all = False
+                self.scr.full = True
                 dirty = True
             if dirty:
                 self.draw()
@@ -1269,7 +1659,9 @@ class App:
                 break
             if ev0 & select.POLLIN:
                 try:
-                    kb = os.read(0, 64)
+                    kb = os.read(0, READ_MAX)
+                except InterruptedError:
+                    continue  # ^Z and back, a resize
                 except OSError:
                     break
                 if not kb:
@@ -1287,6 +1679,9 @@ class App:
                     dirty = True
                 if self.fleet.tick() and self.show_fleet:
                     dirty = True
+            if self.conn is not None and self.conn.broken:
+                self.conn_lost("closed")
+                dirty = True
             if self.conn is not None and conn_fd >= 0 and evs.get(conn_fd, 0) & (select.POLLIN | select.POLLHUP):
                 try:
                     alive = self.conn.fill(0)
@@ -1313,6 +1708,8 @@ class App:
                 dirty = True
             if self.show_jobs and self.conn is not None:
                 self.jobs.maybe_request(self.conn)
+            if not self.show_jobs and not self.show_fleet and self.conn is not None:
+                self.pv.maybe_request(self.conn, self.info, self.interval_s)
 
     def graph_width(self) -> int:
         cols = self.scr.w
@@ -1320,26 +1717,54 @@ class App:
             return min(cols, 72)
         return (cols - 3) // 2
 
-    def on_keys(self, keys: bytes) -> bool:
+    def on_keys(self, keys_in: bytes) -> bool:
+        """Returns true when the screen needs a redraw."""
         global quit_flag, privacy
+        keys = bytes(keys_in)
+        # a lone ESC held from a read long ago was typed: drop it, so the
+        # next key is not read as alt+key
+        if len(self.key_pend) == 1 and util.mono_ns() - self.key_pend_ns > ESC_JOIN_NS:
+            self.key_pend = b""
+        if self.key_pend:
+            # a sequence cut by the previous read comes first
+            keys = self.key_pend + keys[:KEY_PEND_MAX + READ_MAX - len(self.key_pend)]
+            self.key_pend = b""
         i = 0
+        n = len(keys)
         changed = False
-        while i < len(keys):
-            k = keys[i]
-            if k == 0x1B and i + 2 < len(keys) and keys[i + 1] == 0x5B:
-                a = keys[i + 2]
-                i += 2
-                if a == 0x44:
-                    self.scroll(1)
-                elif a == 0x43:
-                    self.scroll(-1)
-                elif a == 0x5A:
-                    self.prev_host()
-                else:
-                    i += 1
-                    continue
+        while i < n:
+            # a read that ends in ESC may have cut a sequence (a burst of
+            # wheel reports): keep the ESC for the next read, which joins it
+            # if it comes at once (a typed ESC does nothing either way)
+            if keys[i] == 0x1B and i + 1 == n:
+                self.key_pend = b"\x1b"
+                self.key_pend_ns = util.mono_ns()
+                break
+            kind, val, ln = parse_key(keys[i:])
+            if kind == K_MOUSE:
+                i += ln
+                if self.on_mouse(val):
+                    changed = True
+                continue
+            if kind == K_INCOMPLETE:
+                # wait for the rest (terminals write a sequence at once, so
+                # this is a read boundary, not a typed ESC)
+                if ln <= KEY_PEND_MAX:
+                    self.key_pend = keys[i:i + ln]
+                break
+            if kind == K_IGNORED:
+                i += ln
+                continue
+            if kind == K_CSI or kind == K_SS3:
+                i += ln
+                if self.on_sequence(kind, val):
+                    changed = True
+                continue
+            k = val
+            i += ln
+            # process box sort keys (only those the host offers, only while shown)
+            if self.pv.want_procs and not self.show_jobs and not self.show_fleet and self.pv.on_key(k, self.info):
                 changed = True
-                i += 1
                 continue
             c = chr(k)
             if c in "qQ" or k == 3:
@@ -1371,6 +1796,11 @@ class App:
                     self.z_dirty = True
             elif c in "sS":
                 self.net_sync = not self.net_sync
+            elif c in "oO":
+                if self.style != BTOP or not self.panels_avail():
+                    continue
+                self.panels_flip = not self.panels_flip
+                self.pv.scroll = 0
             elif c in "fF":
                 self.toggle_fleet()
             elif c in "pP":
@@ -1378,17 +1808,196 @@ class App:
                 self.layout.valid = False
             elif "1" <= c <= "9":
                 ix = k - 0x31
+                # in the fleet view a number opens that host
                 if self.show_fleet and ix < len(self.hosts):
                     self.toggle_fleet()
                 if ix < len(self.hosts) and ix != self.host_i:
                     self.host_i = ix
                     self.connect_host()
             else:
-                i += 1
                 continue
             changed = True
-            i += 1
         return changed
+
+    def on_sequence(self, kind: int, val: Any) -> bool:
+        """Arrows, shift-tab, page keys and Home/End; every other complete
+        sequence (F1, F2, modified arrows, ...) is ignored rather than read as
+        its bytes."""
+        if kind == K_CSI:
+            params, a = val
+        else:
+            params, a = b"", val  # application cursor keys: ESC O C
+        if not params:
+            if a == 0x44:
+                self.scroll(1)
+            elif a == 0x43:
+                self.scroll(-1)
+            elif a == 0x5A:
+                if kind != K_CSI:
+                    return False
+                self.prev_host()
+            elif a == 0x41:
+                return self.nav(NAV_UP, False)
+            elif a == 0x42:
+                return self.nav(NAV_DOWN, False)
+            elif a == 0x48:
+                return self.nav(NAV_HOME, True)
+            elif a == 0x46:
+                return self.nav(NAV_END, True)
+            else:
+                return False
+            return True
+        if kind != K_CSI:
+            return False
+        # shift+arrows and shift+PgUp/PgDn: the page, never the process list
+        if params == b"1;2" and a in (0x41, 0x42):
+            return self.nav(NAV_UP if a == 0x41 else NAV_DOWN, True)
+        if a != 0x7E:
+            return False
+        if params == b"5":
+            return self.nav(NAV_PAGE_UP, False)
+        if params == b"6":
+            return self.nav(NAV_PAGE_DOWN, False)
+        if params == b"5;2":
+            return self.nav(NAV_PAGE_UP, True)
+        if params == b"6;2":
+            return self.nav(NAV_PAGE_DOWN, True)
+        if params in (b"1", b"7"):
+            return self.nav(NAV_HOME, True)
+        if params in (b"4", b"8"):
+            return self.nav(NAV_END, True)
+        return False
+
+    def nav(self, n: int, page: bool) -> bool:
+        """Scrolling by keys, wheel, swipe or a "more" count. The fleet view
+        scrolls by card rows. The host view: the process list when its box is
+        on screen (unless `page`), else the page when it is taller than the
+        window; at either end of the list, the page goes on (as nested scroll
+        areas do in a browser). True when something moved."""
+        if self.show_jobs:
+            return False
+        back = n in (NAV_UP, NAV_PAGE_UP, NAV_HOME)
+        if self.show_fleet:
+            f = self.fleet
+            if f is None:
+                return False
+            g = f.grid
+            if not g.scrolls():
+                return False
+            if n in (NAV_UP, NAV_DOWN):
+                step = 1
+            elif n in (NAV_PAGE_UP, NAV_PAGE_DOWN):
+                step = max(g.vis, 2) - 1
+            else:
+                step = g.rows
+            old = f.scroll
+            f.scroll = max(f.scroll - step, 0) if back else min(f.scroll + step, g.max_first())
+            return bool(f.scroll != old)
+        if not page and self.pv.want_procs and self.procs_on_screen and n not in (NAV_HOME, NAV_END):
+            before = self.pv.scroll
+            pstep = 1 if n in (NAV_UP, NAV_DOWN) else max(self.pv.visible, 2) - 1
+            self.pv.scroll_by(-pstep if back else pstep)
+            if self.pv.scroll != before or self.vmax == 0:
+                return True
+        if self.vmax == 0:
+            return False
+        if n in (NAV_UP, NAV_DOWN):
+            step = 1
+        elif n in (NAV_PAGE_UP, NAV_PAGE_DOWN):
+            step = max(self.vpage, 2) - 1
+        else:
+            step = self.vmax
+        old = self.vscroll
+        self.vscroll = max(self.vscroll - step, 0) if back else min(self.vscroll + step, self.vmax)
+        return self.vscroll != old
+
+    def on_mouse(self, m: Mouse) -> bool:
+        """Wheel (and phone swipes, which arrive as wheel events): over the
+        process list it scrolls the list, elsewhere the page or the fleet. A
+        left click acts on release where it was pressed; a press that moves is
+        a drag, which scrolls like a swipe (finger up = down)."""
+        ev = m.ev
+        if ev in (EV_WHEEL_UP, EV_WHEEL_DOWN):
+            up = ev == EV_WHEEL_UP
+            if self.show_fleet:
+                return self.nav(NAV_UP if up else NAV_DOWN, False)
+            on_procs = self.hits.at(m.x, m.y) == ACT_PROCS
+            moved = False
+            for _ in range(WHEEL_LINES):
+                if self.nav(NAV_UP if up else NAV_DOWN, not on_procs):
+                    moved = True
+            return moved
+        if ev == EV_PRESS:
+            if m.button != 0:
+                return False
+            self.press = [m.x, m.y, m.y, False, 0, self.hits.at(m.x, m.y)]
+            return False
+        if ev == EV_DRAG:
+            p = self.press
+            if p is None or m.button != 0 or m.y == p[2]:
+                return False
+            d = p[2] - m.y
+            p[2] = m.y
+            p[3] = True
+            return self.drag_by(d, p)
+        if ev == EV_RELEASE:
+            p = self.press
+            if p is None:
+                return False
+            self.press = None
+            if p[3]:
+                return False
+            # a click: pressed and released on the same target
+            t = p[5]
+            if t is None:
+                return False
+            r = self.hits.at(m.x, m.y)
+            if r is None or t != r:
+                return False
+            return self.act(t)
+        return False
+
+    def drag_by(self, d: int, p: list[Any]) -> bool:
+        """Drag scrolling: the fleet by whole card rows, the page or the
+        process list (when the drag started on it) by lines."""
+        if self.show_fleet:
+            f = self.fleet
+            if f is None:
+                return False
+            p[4] += d
+            rh = max(f.grid.row_h(0), 1)
+            moved = False
+            while p[4] >= rh:
+                moved = self.nav(NAV_DOWN, False) or moved
+                p[4] -= rh
+            while p[4] <= -rh:
+                moved = self.nav(NAV_UP, False) or moved
+                p[4] += rh
+            return moved
+        on_procs = p[5] == ACT_PROCS
+        moved = False
+        for _ in range(abs(d)):
+            moved = self.nav(NAV_DOWN if d > 0 else NAV_UP, not on_procs) or moved
+        return moved
+
+    def act(self, a: Act) -> bool:
+        """A click on a target: the key it stands for, the host, or scrolling."""
+        if a[0] == "key":
+            return self.on_keys(bytes([a[1]]))
+        if a[0] == "host":
+            idx = a[1]
+            if idx >= len(self.hosts):
+                return False
+            # as its number key does in the fleet view
+            if self.show_fleet:
+                self.toggle_fleet()
+            if idx != self.host_i:
+                self.host_i = idx
+                self.connect_host()
+            return True
+        if a[0] == "nav":
+            return self.nav(a[1], True)
+        return False
 
     def toggle_fleet(self) -> None:
         from . import fleet
@@ -1429,7 +2038,11 @@ class App:
                 self.z_dirty = True
             return
         span = MODE_SPAN[self.mode]
-        self.offset = max(0, self.offset + (span // 2) * d)
+        # no further back than the longest retention (the 15m tier: 10 years
+        # by default): beyond it there is never data
+        tr = self.cfg.tiers
+        oldest = max(tr.m15.retention, tr.m1.retention, tr.raw.retention)
+        self.offset = min(max(self.offset + (span // 2) * d, 0), max(oldest, 0))
         self.z_dirty = True
 
     # ------------------------------------------------------------ drawing
@@ -1438,13 +2051,18 @@ class App:
         from . import btop
         s = self.scr
         s.clear()
+        self.hits.clear()
+        # only the btop host view has a page taller than the window
+        self.vmax = 0
+        self.vpage = 0
+        self.procs_on_screen = False
         tiny = (s.w < 16 or s.h < 2) if (self.style == BTOP and not self.show_jobs) else (s.w < 20 or s.h < 5)
         if tiny:
             s.text(0, 0, "vitals: too small", T.DIM, s.w)
             return
         if self.show_fleet and self.fleet is not None:
             from . import fleet
-            fleet.draw(self.fleet, s, self.status_msg)
+            fleet.draw(self.fleet, s, self.status_msg, self.hits)
             return
         if self.show_jobs:
             self.jobs.price = self.info.num("price_per_kwh")
@@ -1457,6 +2075,11 @@ class App:
                 return
             tracked = None if self.info.get("host") is None else self.info.get("jobs") is not None
             self.jobs.draw(s, self.host_name(), self.conn is not None, tracked)
+            # its footer, when drawn, starts with "j back"
+            if s.w >= 6:
+                row = (s.h - 1) * s.w
+                if s.ch[row:row + 6] == [ord(c) for c in "j back"]:
+                    self.hits.add(0, s.h - 1, 6, 1, ("key", ord("j")))
             return
         if self.style == BTOP and btop.fits(s.w, s.h):
             btop.draw(self)
@@ -1538,19 +2161,43 @@ class App:
         s = self.scr
         if y >= s.h:
             return
+        # a page taller than the window: rows above and below, kept in view
+        up = f"▲ {self.vscroll} rows" if self.vscroll > 0 else ""
+        down = f"▼ {self.vmax - self.vscroll} rows" if self.vscroll < self.vmax else ""
         if self.status_msg:
-            s.text(0, y, self.status_msg, T.fgc(T.YELLOW), w)
+            hint_line(s, y, w, [Hint(self.status_msg, st=T.fgc(T.YELLOW)), Hint(up, ("nav", NAV_PAGE_UP)),
+                                Hint(down, ("nav", NAV_PAGE_DOWN))], 1, self.hits)
             return
         m = MODE_NAME[self.mode]
-        off = f" -{self.offset // 3600}h" if self.offset > 0 else ""
-        hosts_hint = " · tab host" if len(self.hosts) > 1 else ""
-        sty = "b classic" if self.style == BTOP else "b btop"
-        sync_hint = ((" · s unsync" if self.net_sync else " · s sync") if self.style == BTOP else "")
-        priv = (" · p privacy", " · p privacy:names", " · p privacy:all")[min(privacy, 2)]
-        txt = f"q quits · {m}{off} · +/- zoom · ←→ scroll · {sty}{sync_hint} · j jobs{hosts_hint}{priv} · {self.interval_s}s"
-        if len(txt.encode("utf-8", "surrogateescape")) > 256:
-            txt = ""
-        s.text(0, y, txt, T.DIM, w)
+        mode = f"{m} -{self.offset // 3600}h" if self.offset > 0 else m
+        btop_ = self.style == BTOP
+        if not (btop_ and self.panels_avail()):
+            o_hint = ""
+        elif self.pv.want_procs or self.pv.want_sensors:
+            o_hint = "o hide procs"
+        else:
+            o_hint = "o procs"
+        segs = [
+            Hint("q quits"),
+            Hint(mode),
+            Hint("+", ("key", ord("+"))),
+            Hint("/", join=True),
+            Hint("-", ("key", ord("-")), join=True),
+            Hint(" zoom", join=True),
+            Hint("←", ("key", ord("h"))),
+            Hint("→", ("key", ord("l")), join=True),
+            Hint(" scroll", join=True),
+            Hint("b classic" if btop_ else "b btop", ("key", ord("b"))),
+            Hint("" if not btop_ else ("s unsync" if self.net_sync else "s sync"), ("key", ord("s"))),
+            Hint(o_hint, ("key", ord("o"))),
+            Hint("tab host" if len(self.hosts) > 1 else "", ("key", 9)),
+            Hint("j jobs", ("key", ord("j"))),
+            Hint(("p privacy", "p privacy:names", "p privacy:all")[min(privacy, 2)], ("key", ord("p"))),
+            Hint(f"{self.interval_s}s"),
+            Hint(up, ("nav", NAV_PAGE_UP)),
+            Hint(down, ("nav", NAV_PAGE_DOWN)),
+        ]
+        hint_line(s, y, w, segs, len(segs) - 2, self.hits)
 
     def zoomed(self) -> bool:
         return self.mode != MODE_LIVE and self.z.n > 0
@@ -2085,16 +2732,23 @@ def core_strip(p: PanelPainter, cores: list[float], h: int, groups: tuple[int, i
 
 # ---------------------------------------------------------------- dump and main
 
-def dump(app: App, spec: str, frames: int, ansi_out: bool) -> int:
+def parse_dump_size(spec: str) -> tuple[int, int] | None:
+    """WxH for --dump (tui.zig parseDumpSize): None when malformed or over 900x1000."""
     xi = spec.find("x")
     if xi < 0:
-        raise ValueError("BadSize")
+        return None
     w = _parse_size(spec[:xi])
     h = _parse_size(spec[xi + 1:])
-    if w is None or h is None:
-        raise ValueError("InvalidCharacter")
-    if w > 900 or h > 1000:
+    if w is None or h is None or w > 900 or h > 1000:
+        return None
+    return w, h
+
+
+def dump(app: App, spec: str, frames: int, ansi_out: bool, keys: bytes | None = None, scroll: int = 0) -> int:
+    wh = parse_dump_size(spec)
+    if wh is None:
         raise ValueError("BadSize")
+    w, h = wh
     app.scr.resize(w, h)
     if not app.show_fleet:
         app.connect_host()
@@ -2129,6 +2783,27 @@ def dump(app: App, spec: str, frames: int, ansi_out: bool) -> int:
                             pass
                         app.drain_frames()
             app.draw()
+            # --scroll N: card rows (fleet) or page rows (host view) scrolled
+            if scroll > 0:
+                if app.show_fleet:
+                    if app.fleet is not None:
+                        app.fleet.scroll = scroll
+                else:
+                    app.vscroll = scroll
+                app.draw()
+            # --keys: keys pressed before the screenshot (o, sort keys,
+            # arrows, mouse reports such as "\e[<65;10;5M" for a wheel step)
+            if keys:
+                i = 0
+                while i < len(keys):
+                    n = parse_key(keys[i:])[2]
+                    app.on_keys(keys[i:i + n])
+                    app.draw()
+                    i += n
+            # the process and sensors boxes ask once they are on screen
+            if not app.show_fleet and not app.show_jobs and (app.pv.want_procs or app.pv.want_sensors):
+                _dump_panels(app)
+                app.draw()
             s = app.scr
             lines: list[str] = []
             for y in range(h):
@@ -2154,6 +2829,33 @@ def dump(app: App, spec: str, frames: int, ansi_out: bool) -> int:
     return 0
 
 
+def _dump_panels(app: App) -> None:
+    from . import panels
+    pv = app.pv
+    if app.local is not None:
+        app.local_panels()
+        if pv.want_procs:
+            util.sleep_ms(1000)  # a second scan: rates
+            app.local_panels()
+        return
+    cn = app.conn
+    if cn is None:
+        return
+    pv.maybe_request(cn, app.info, app.interval_s)
+    t_end = util.mono_ns() + 4_000_000_000
+    while util.mono_ns() < t_end and (
+            (pv.want_procs and panels.supports_procs(app.info) and (not pv.have_procs or pv.hdr.window == 0))
+            or (pv.want_sensors and panels.supports_sensors(app.info) and not pv.have_sensors)):
+        try:
+            alive = cn.fill(200)
+        except proto.ProtoError:
+            alive = True  # timeout: keep waiting
+        if not alive:
+            break
+        app.drain_frames()
+        pv.maybe_request(cn, app.info, app.interval_s)  # rates: a second answer
+
+
 def _parse_size(s: str) -> int | None:
     t = s[1:] if s[:1] == "+" else s
     if not t or not t.isascii() or not all(c.isdigit() or c == "_" for c in t) or t[0] == "_" or t[-1] == "_" or "__" in t:
@@ -2167,6 +2869,7 @@ def main(cfg: Any, host_arg: str | None, opts: Options) -> int:
     privacy = opts.privacy
     app = App(cfg)
     app.style = CLASSIC if cfg.style == "classic" else BTOP
+    app.t.mouse = cfg.mouse and not opts.no_mouse
     app.mem_split = cfg.mem_graphs == "split"
     app.cache_ttl = cfg.cache_ttl
     btheme.load(cfg.btop_theme)
@@ -2199,7 +2902,8 @@ def main(cfg: Any, host_arg: str | None, opts: Options) -> int:
             if opts.dump_jobs:
                 app.show_jobs = True
             try:
-                return dump(app, opts.dump_spec, 1, opts.dump_ansi)
+                keys = os.fsencode(opts.dump_keys) if opts.dump_keys is not None else None
+                return dump(app, opts.dump_spec, 1, opts.dump_ansi, keys, opts.dump_scroll or 0)
             except ValueError as e:
                 util.eprint(f"vitals: {e}\n")
                 return 1
