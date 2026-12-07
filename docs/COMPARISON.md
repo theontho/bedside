@@ -139,14 +139,17 @@ same. The difference is at compile time:
 
 Zig fixed 1, 2 and 4 to 8 in [ef10977](https://github.com/theontho/vitals/commit/ef10977).
 
-Found in the second round (December 2026), **not fixed** in Zig at f6546f1:
+Found in the second round (December 2026). Zig fixed 12, 13 and 14 in
+[c4cb885](https://github.com/theontho/vitals/commit/c4cb885) and 10 and 11 in
+[9a7fb82](https://github.com/theontho/vitals/commit/9a7fb82); vitals-rs
+follows both:
 
 | # | bug | class | found by | would Rust catch it? |
 |---|---|---|---|---|
-| 10 | `fs.zig` labels a filesystem by the last path component, so two mounts such as `/mnt/a/data` and `/mnt/b/data` get the same series name and duplicate info lines. | logic | porting the collector | No. vitals-rs mirrors the behaviour, to keep series names identical. |
-| 11 | `fs.zig` copies mount points and keys into 96-byte buffers. `addDisk` silently stops past 96 bytes, and `listMac` keeps at most 48 mounts. | fixed-size buffer | porting the collector | Partly: idiomatic Rust uses `String`/`Vec`, so the limits would not be written. vitals-rs keeps them anyway, so both daemons list the same filesystems. |
+| 10 | `fs.zig` labels a filesystem by the last path component, so two mounts such as `/mnt/a/data` and `/mnt/b/data` get the same series name and duplicate info lines. | logic | porting the collector | No. Both now lengthen clashing labels (`a-data`, `b-data`). |
+| 11 | `fs.zig` copies mount points and keys into 96-byte buffers. `addDisk` silently stops past 96 bytes, and `listMac` keeps at most 48 mounts. | fixed-size buffer | porting the collector | Partly: idiomatic Rust uses `String`/`Vec`, so the limits would not be written. Both now count mounts first and keep paths up to 1024 bytes. |
 | 12 | macOS: if the SMC `PSTR` key exists but reading it fails, `p.sys` disappears. The battery-based fallback is used only when the key is absent. | logic | porting the collector | No. |
-| 13 | At privacy level 1, the "connecting to …" and "still waiting for data from …" loading messages still show the real host name (`loadingMsg` uses `hosts[i].name`, not the masked name). | privacy leak | porting f6546f1 | No. vitals-rs masks them. |
+| 13 | At privacy level 1, the "connecting to …" and "still waiting for data from …" loading messages still show the real host name (`loadingMsg` uses `hosts[i].name`, not the masked name). | privacy leak | porting f6546f1 | No. vitals-rs masked them from the start; Zig does now too. |
 | 14 | README: "Terminals smaller than 40×24 fall back to classic." The code draws the btop view down to 16×2 (`btop.fits`). | docs | porting the layouts | n/a. |
 
 ### Bugs in the Rust port, and how they were found
@@ -264,7 +267,8 @@ the hand-written FFI declarations cost about the same.
 
 ## Feature gap
 
-None known as of Zig f6546f1. The second round ported:
+None known as of Zig a758771. The second round ported (through f6546f1,
+then c4cb885, 9a7fb82 and a758771):
 
 - **Collectors:** filesystem space (`fs.<label>.used/size`, ZFS pools
   summed), the Linux memory split (used/kernel/cache/available), load5 and
@@ -292,6 +296,10 @@ same moment against the same daemon:
 | Rust, on each of the three hosts (the Zig TUI reading a Rust daemon too) | btop | identical at every size |
 | both, every host | fleet | the remote boxes are identical; "local" differs only because each TUI's local daemon is its own |
 
+After porting a758771 the mac was compared again at 160x40, 80x40, 60x40,
+40x40, 30x40 and 160x12 against both the Zig and the Rust daemon
+(Zig built at a758771): identical.
+
 Two things had to change to get there:
 
 - **Number rounding.** Rust's `{:.1}` rounds the exact binary value with
@@ -307,9 +315,6 @@ Two things had to change to get there:
 
 - The fleet view and `--host` use port 7778 for addresses without a port
   (Rust's default), not 7777.
-- At privacy level 1, the "connecting to …" and "still waiting for data
-  from …" messages also mask the host name. Zig shows the real name there
-  (see the bug list).
 - A read error on a connection (I/O or a corrupt frame) counts as a lost
   connection at once. Zig ignores it and relies on silence detection,
   which reconnects up to 10 s later.

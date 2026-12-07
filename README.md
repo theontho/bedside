@@ -12,7 +12,7 @@ other's data directory and talk to the other's daemon:
 - Each TUI works against the other's daemon.
 
 The parity target is vitals at
-[f6546f1](https://github.com/theontho/vitals/commit/f6546f1) (December
+[a758771](https://github.com/theontho/vitals/commit/a758771) (December
 2026): the collectors, the btop-style and fleet views, the host cache,
 auto-reconnect and the privacy levels are all ported, and `--dump WxH`
 renders the same text as the Zig TUI for the same data. See
