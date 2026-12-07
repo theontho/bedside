@@ -6,8 +6,9 @@
  * each block's check (CRC32, CRC64 or SHA-256 of its text); the index (one
  * record per block with its unpadded and uncompressed sizes, zero padding,
  * CRC32); the footer (CRC32, backward size, the header's stream flags,
- * "YZ"). Any failure or cut after the stream header is ReadFailed; bytes
- * after the footer are ignored. */
+ * "YZ"), and, as Zig's own LZMA2 loop, that every LZMA chunk's range coder
+ * ends at code 0 (liblzma's rc_is_finished). Any failure or cut after the
+ * stream header is ReadFailed; bytes after the footer are ignored. */
 #include "xz.h"
 
 #include <stdlib.h>
@@ -356,6 +357,10 @@ static int lzma2_chunk(lzma_t *d, xin_t *r, uint8_t status) {
     }
     if (win_len(d) != expect) return -1;
     if (r->pos - start != packed) return -1;
+    /* the range coder must end at code 0, as liblzma's rc_is_finished (Zig
+     * import.zig): else damage in a chunk's last bytes that decodes to the
+     * same bytes (the block check then matches too) would pass */
+    if (rc.code != 0) return -1;
     return 0;
 }
 

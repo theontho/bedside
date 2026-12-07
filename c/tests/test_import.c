@@ -101,6 +101,39 @@ static size_t unhex(const char *h, uint8_t *out) {
     return n;
 }
 
+/* import.zig "xz: an LZMA chunk whose range coder does not end at code 0
+ * is corrupt" (regression: a chunk whose last bytes were damaged decoded to
+ * the same bytes, so the block check matched too; liblzma, xz and Python
+ * reject it, and so does the import now: PATH: ReadFailed) */
+TEST(xz_lzma_chunk_range_coder_must_end_at_code_0) {
+    static const char text[] = "#ht1 host=t\n#cols t,cpu/10\n#rows 4\n1796600000,1\n1,2\n1,2\n1,2\n";
+    /* python lzma.compress(text, check=CHECK_CRC32, preset=0): one LZMA
+     * chunk, its data at bytes 30..85 */
+    uint8_t good[128], y[128];
+    size_t n = unhex("fd377a585a0000016922de36020021010c0000008f98419ce0003b00365d00119a0a8310454aa1c6894a9ec32ca1cf9deaf00d6fde5965c17fa6277bb7a101c430f4502c8490f15652b9a918490d41e0041d682000000000f115ef7e00014e3c27ab13619042990d010000000001595a", good);
+    CHECK(xz_is(good, n, text, NULL));
+    /* the last data byte 0x00 -> 0x01: same text, but code != 0 at the end */
+    memcpy(y, good, n);
+    y[84] ^= 0x01;
+    CHECK(xz_is(y, n, NULL, "ReadFailed"));
+    /* python rejects every one of the 440 single-bit flips of the LZMA data;
+     * so does xz_decode (Zig's std accepted 20 of them with the right text) */
+    int decoded = 0;
+    for (size_t i = 30; i < 85; i++)
+        for (int bit = 0; bit < 8; bit++) {
+            memcpy(y, good, n);
+            y[i] ^= (uint8_t)(1 << bit);
+            buf_t out = {0};
+            const char *err;
+            if (xz_decode(y, n, &out, &err) == 0) {
+                fprintf(stderr, "  flip %zu.%d decoded\n", i, bit);
+                decoded++;
+            }
+            buf_free(&out);
+        }
+    CHECK_EQ(decoded, 0);
+}
+
 /* import.zig "xz: block checks, index and footer are verified; any cut is an
  * error" (regression: std's decoder did not verify block checks, and an
  * archive cut inside a block's check field decoded as a clean end) */
