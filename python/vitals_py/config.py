@@ -1,4 +1,4 @@
-"""~/.config/vitals/config.toml: a small TOML subset (README "Configuration").
+"""~/.config/vitals-py/config.toml (vitals-py keeps its own config, data and socket): a small TOML subset (README "Configuration").
 
 `[section]`, `key = value` with numbers, "strings", true/false and
 ["string", ...] arrays, and # comments.
@@ -55,6 +55,9 @@ class Config:
     cache_ttl: int = 900
 
 
+APP = "vitals-py"
+
+
 def home_path(rel: str) -> str:
     return f"{os.environ.get('HOME', '/tmp')}/{rel}"
 
@@ -66,7 +69,7 @@ def _expand(p: str) -> str:
 def default_socket(data_dir: str) -> str:
     x = os.environ.get("XDG_RUNTIME_DIR")
     if x is not None:
-        return f"{x}/vitals.sock"
+        return f"{x}/{APP}.sock"
     return f"{data_dir}/sock"
 
 
@@ -76,7 +79,7 @@ def load(path: str | None) -> Config:
         p = path
     else:
         x = os.environ.get("XDG_CONFIG_HOME")
-        p = f"{x}/vitals/config.toml" if x is not None else home_path(".config/vitals/config.toml")
+        p = f"{x}/{APP}/config.toml" if x is not None else home_path(f".config/{APP}/config.toml")
     try:
         text = util.read_file(p, 1 << 20).decode("utf-8", "surrogateescape")
     except FileNotFoundError:
@@ -86,7 +89,7 @@ def load(path: str | None) -> Config:
     apply(cfg, text)
     if not cfg.data_dir:
         x = os.environ.get("XDG_STATE_HOME")
-        cfg.data_dir = f"{x}/vitals" if x is not None else home_path(".local/state/vitals")
+        cfg.data_dir = f"{x}/{APP}" if x is not None else home_path(f".local/state/{APP}")
     if not cfg.socket:
         cfg.socket = default_socket(cfg.data_dir)
     if not cfg.agent_coord_dir:
