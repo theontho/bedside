@@ -44,6 +44,11 @@ pub const View = struct {
     done: [max_rows]Row = undefined,
     n_done: usize = 0,
     have: bool = false,
+    /// Last jobs answer as received (the per-host cache keeps a copy).
+    raw: std.ArrayList(u8) = .empty,
+    /// When the shown list was cached (restored from the host cache), or 0
+    /// when it is fresh from the daemon.
+    cached_at: i64 = 0,
     price: ?f64 = null,
     currency: []const u8 = "$",
 
@@ -53,6 +58,7 @@ pub const View = struct {
 
     pub fn deinit(v: *View) void {
         v.arena.deinit();
+        v.raw.deinit(v.gpa);
     }
 
     pub fn maybeRequest(v: *View, cn: *proto.Conn) void {
@@ -66,7 +72,33 @@ pub const View = struct {
         cn.send(b[0..13]) catch {};
     }
 
+    /// A jobs answer from the daemon: fresh.
     pub fn onJobs(v: *View, payload: []const u8) void {
+        v.raw.clearRetainingCapacity();
+        v.raw.appendSlice(v.gpa, payload) catch {};
+        v.cached_at = 0;
+        v.parse(payload);
+    }
+
+    /// Show a cached answer saved at `saved` (marked with its age).
+    pub fn restore(v: *View, payload: []const u8, saved: i64) void {
+        v.raw.clearRetainingCapacity();
+        v.raw.appendSlice(v.gpa, payload) catch {};
+        v.parse(payload);
+        v.cached_at = if (v.have) saved else 0;
+    }
+
+    /// Forget the shown list (host switch): loading until an answer comes.
+    pub fn reset(v: *View) void {
+        v.have = false;
+        v.n_live = 0;
+        v.n_done = 0;
+        v.cached_at = 0;
+        v.raw.clearRetainingCapacity();
+        v.last_req_ns = 0;
+    }
+
+    fn parse(v: *View, payload: []const u8) void {
         _ = v.arena.reset(.retain_capacity);
         const a = v.arena.allocator();
         const val = std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{ .allocate = .alloc_always }) catch return;
@@ -159,7 +191,12 @@ pub const View = struct {
         var y: usize = 0;
         _ = s.text(0, y, host, Style.bold_, s.w);
         const title = " · jobs";
-        _ = s.text(host.len, y, title, Style.dim_, s.w -| host.len);
+        const tx = host.len + s.text(host.len, y, title, Style.dim_, s.w -| host.len);
+        if (v.cached_at != 0 and v.have) {
+            var ab: [48]u8 = undefined;
+            const age = @max(0, sys.now() - v.cached_at);
+            _ = s.text(tx, y, std.fmt.bufPrint(&ab, " · cached {d}s ago", .{age}) catch "", Style.dim_, s.w -| tx);
+        }
         y += 1;
         if (!connected) {
             _ = s.text(0, y + 1, "jobs need a daemon (vitals daemon)", Style.dim_, s.w);

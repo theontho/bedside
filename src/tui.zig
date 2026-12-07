@@ -428,6 +428,8 @@ pub const App = struct {
     /// Values for the loaded host have arrived (live frame, prefill, cache
     /// or local sample). Until then panels say loading, never n/a or 0.
     have_data: bool = false,
+    /// Shown values come from the host cache, saved at this time (0: fresh).
+    cached_at: i64 = 0,
     /// A connection attempt is in progress (painted as "connecting to …").
     connecting: bool = false,
     connect_ns: u64 = 0,
@@ -452,12 +454,14 @@ pub const App = struct {
         h_ram: Hist,
         h_rx: Hist,
         h_tx: Hist,
+        jobs: std.ArrayList(u8),
     };
 
     fn freeCached(app: *App, i: usize) void {
         const hc = app.cache[i] orelse return;
         hc.dir.deinit();
         hc.tracks.deinit();
+        hc.jobs.deinit(app.gpa);
         app.gpa.destroy(hc);
         app.cache[i] = null;
     }
@@ -483,7 +487,9 @@ pub const App = struct {
             .h_ram = app.h_ram,
             .h_rx = app.h_rx,
             .h_tx = app.h_tx,
+            .jobs = app.jobs.raw,
         };
+        app.jobs.raw = .empty;
         app.dir = Dir.init(app.gpa);
         app.tracks = Tracks.init(app.gpa);
         app.cache[i] = hc;
@@ -512,6 +518,8 @@ pub const App = struct {
         app.h_rx = hc.h_rx;
         app.h_tx = hc.h_tx;
         const saved = hc.saved;
+        if (hc.jobs.items.len > 0) app.jobs.restore(hc.jobs.items, saved);
+        hc.jobs.deinit(app.gpa);
         app.gpa.destroy(hc);
         app.cache[i] = null;
         return saved;
@@ -524,11 +532,15 @@ pub const App = struct {
 
     // ------------------------------------------------------------ connection
 
-    fn connectHost(app: *App) void {
-        if (app.conn) |*cn| cn.deinit();
-        app.conn = null;
+    /// Swap the shown state to host_i: save the old host's, then restore the
+    /// new one's from the cache (marked cached) or start empty (loading).
+    /// Nothing of the previous host stays on screen. Returns the restored
+    /// snapshot's time, if any.
+    pub fn switchState(app: *App) ?i64 {
         app.saveHost();
+        app.jobs.reset();
         const since = app.restoreHost(app.host_i);
+        app.cached_at = since orelse 0;
         if (since == null) {
             app.h_cpu.clear();
             for (&app.h_gpu) |*h| h.clear();
@@ -547,9 +559,14 @@ pub const App = struct {
         app.have_data = since != null;
         app.connect_ns = sys.monoNs();
         app.slow_painted = false;
-        app.jobs.have = false;
-        app.jobs.last_req_ns = 0;
         app.status_len = 0;
+        return since;
+    }
+
+    fn connectHost(app: *App) void {
+        if (app.conn) |*cn| cn.deinit();
+        app.conn = null;
+        const since = app.switchState();
         app.connecting = true;
         app.paintNow();
         defer app.connecting = false;
@@ -761,7 +778,7 @@ pub const App = struct {
         try app.tracks.sync(app.dir.names);
     }
 
-    fn onLive(app: *App, p: []const u8) !void {
+    pub fn onLive(app: *App, p: []const u8) !void {
         var r = codec.Reader.init(p);
         const t = try r.int(i64);
         const n = try r.int(u16);
@@ -771,6 +788,7 @@ pub const App = struct {
         }
         app.last_t = t;
         app.have_data = true;
+        app.cached_at = 0;
         app.pushHist();
     }
 
@@ -1050,6 +1068,7 @@ pub const App = struct {
         app.connectHost();
         var next_local_ns: u64 = sys.monoNs() + 300 * std.time.ns_per_ms;
         var dirty = true;
+        var last_age_s: i64 = 0;
         while (!quit_flag) {
             const sz = app.t.size();
             if (sz[0] != app.scr.w or sz[1] != app.scr.h) {
@@ -1062,6 +1081,10 @@ pub const App = struct {
             }
             if (!app.have_data and app.conn != null and !app.slow_painted and sys.monoNs() -| app.connect_ns > 10 * std.time.ns_per_s) {
                 app.slow_painted = true; // "still waiting for data from …"
+                dirty = true;
+            }
+            if ((app.cached_at != 0 or app.jobs.cached_at != 0) and sys.now() != last_age_s) {
+                last_age_s = sys.now(); // the "cached Ns ago" label ticks
                 dirty = true;
             }
             if (dirty) {
@@ -1302,6 +1325,12 @@ pub const App = struct {
         return @max(hl, hr);
     }
 
+    /// " · cached 12s ago" while the shown values come from the host cache.
+    pub fn cachedLabel(app: *const App, buf: []u8) []const u8 {
+        if (app.cached_at == 0) return "";
+        return std.fmt.bufPrint(buf, " · cached {d}s ago", .{@max(0, sys.now() - app.cached_at)}) catch "";
+    }
+
     pub fn hostName(app: *App) []const u8 {
         return app.info.get("host") orelse app.hosts.items[app.host_i].name;
     }
@@ -1318,6 +1347,9 @@ pub const App = struct {
         const used = ulen(host) + clock.len + ulen(pw);
         const gap = if (w > used) w - used else 1;
         var x = s.text(0, 0, host, Style.bold_, w);
+        var cb: [48]u8 = undefined;
+        const cl = app.cachedLabel(&cb);
+        if (cl.len > 0 and x + ulen(cl) + 2 < gap / 2 + x) x += s.text(x, 0, cl, Style.dim_, w - x);
         x += gap / 2;
         x += s.text(x, 0, pw, Style.fgc(.yellow), w - @min(x, w));
         x += gap - gap / 2;

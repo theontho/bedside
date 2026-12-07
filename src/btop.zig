@@ -198,7 +198,7 @@ const Reg = struct {
             g.s.clipped += 1;
             return;
         }
-        graph.meter(g.s, g.r.x + x, g.r.y + y, w, pct);
+        graph.meter(g.s, g.r.x + x, g.r.y + y, w, pct, .{});
     }
 };
 
@@ -385,6 +385,8 @@ fn drawLoading(app: *App, msg: []const u8) void {
         const m = msg[0..@min(msg.len, in.r.w)];
         _ = in.text((in.r.w -| ulen(m)) / 2, in.r.h / 2, m, label_st);
     }
+    const host = app.hostName();
+    borderText(s, p.cpu, 9, 0, host, bold);
     app.footer(p.footer_y, s.w);
 }
 
@@ -669,6 +671,12 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
             borderText(s, r, x + 1, 0, host, bold);
             borderText(s, r, x + 1 + ulen(host), 0, " ", plain);
             x += ulen(host) + 2;
+            var cb: [48]u8 = undefined;
+            const cl = app.cachedLabel(&cb);
+            if (cl.len > 0 and x + ulen(cl) + 30 < r.w) {
+                borderText(s, r, x - 1, 0, cl, label_st);
+                x += ulen(cl);
+            }
         }
         var cb: [16]u8 = undefined;
         const tm = sys.localTm(if (app.last_t > 0) app.last_t else sys.now());
@@ -1648,4 +1656,65 @@ test "before data arrives every view says loading, never empty results" {
     app.scr.clear();
     app.draw();
     try testing.expect(has(&app.scr, "still waiting for data from local"));
+}
+
+fn screenHas(sc: *const Screen, needle: []const u8) bool {
+    var line: [4096]u8 = undefined;
+    for (0..sc.h) |y| {
+        var n: usize = 0;
+        for (0..sc.w) |x| n += std.unicode.utf8Encode(sc.back[y * sc.w + x].ch, line[n..][0..4]) catch 0;
+        if (std.mem.indexOf(u8, line[0..n], needle) != null) return true;
+    }
+    return false;
+}
+
+test "host switch A -> B -> A: never A's data under B, cached A marked with age" {
+    const gpa = testing.allocator;
+    var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try fakeApp(gpa, &cfg, false);
+    defer freeApp(app);
+    try app.hosts.append(gpa, .{ .name = "nas", .addr = "/nonexistent" });
+    try app.scr.resize(160, 50);
+    app.loaded = 0;
+    // A's distinctive state: a job and the host name in info
+    app.jobs.onJobs("{\"live\":[{\"label\":\"train-on-A\",\"lease\":\"L1\"}],\"done\":[]}");
+    app.conn = .{ .fd = -1, .gpa = gpa }; // connected, frames pending
+    defer app.conn = null;
+    for ([_]tui.Style_{ .btop, .classic }) |sty| for ([_]bool{ false, true }) |jobs| {
+        app.style = sty;
+        app.show_jobs = jobs;
+        // A -> B: B's data is delayed (no frames delivered)
+        app.host_i = 1;
+        try testing.expect(app.switchState() == null);
+        app.scr.clear();
+        app.draw();
+        try testing.expect(!screenHas(&app.scr, "gpu-box")); // A's host name
+        try testing.expect(!screenHas(&app.scr, "train-on-A"));
+        try testing.expect(!screenHas(&app.scr, "Ryzen")); // A's CPU model
+        try testing.expect(screenHas(&app.scr, "loading…"));
+        try testing.expect(screenHas(&app.scr, "nas"));
+        // B -> A within the TTL: A's own snapshot, marked cached with age
+        app.host_i = 0;
+        try testing.expect(app.switchState() != null);
+        app.scr.clear();
+        app.draw();
+        try testing.expect(screenHas(&app.scr, "gpu-box"));
+        try testing.expect(screenHas(&app.scr, "cached 0s ago"));
+        if (jobs) try testing.expect(screenHas(&app.scr, "train-on-A"));
+        // a fresh live frame (and jobs answer) drops the label
+        var b = @import("codec.zig").Buf.init(gpa);
+        defer b.deinit();
+        try b.int(i64, sys.now());
+        try b.int(u16, @intCast(app.dir.vals.len));
+        for (app.dir.vals) |v| try b.int(i32, @intCast(v));
+        try app.onLive(b.items());
+        const again = try gpa.dupe(u8, app.jobs.raw.items);
+        defer gpa.free(again);
+        app.jobs.onJobs(again);
+        app.scr.clear();
+        app.draw();
+        try testing.expect(!screenHas(&app.scr, "cached"));
+        // and A must survive the next round trip (save it again)
+    };
 }

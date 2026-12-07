@@ -12,29 +12,38 @@ const Ink = term.Ink;
 pub const Dir = enum { up, down };
 pub const ColorBy = enum { height, value };
 
-/// Gradient steps: colours are quantized so neighbouring cells usually share
-/// a style and the diffed output does not emit an SGR per cell.
-pub const steps = 24;
+/// A three-stop colour gradient (start → mid → end), as in btop themes.
+pub const Grad = struct {
+    s: Ink,
+    m: Ink,
+    e: Ink,
 
-/// Green (0) → yellow (0.5) → red (1).
-pub fn gradient(frac_in: f64) Ink {
-    const f = std.math.clamp(frac_in, 0, 1);
-    const q = @round(f * steps) / steps;
-    const lo = [3]f64{ 0x50, 0xd0, 0x60 }; // green
-    const mid = [3]f64{ 0xe8, 0xc8, 0x40 }; // yellow
-    const hi = [3]f64{ 0xf0, 0x48, 0x40 }; // red
-    var out: [3]u8 = undefined;
-    for (0..3) |i| {
-        const v = if (q < 0.5) lo[i] + (mid[i] - lo[i]) * q * 2 else mid[i] + (hi[i] - mid[i]) * (q - 0.5) * 2;
-        out[i] = @intFromFloat(@round(v));
+    /// Colour at frac (0..1), quantized to 1/200 steps so neighbouring cells
+    /// usually share a style and the diffed output stays small.
+    pub fn at(g: Grad, frac_in: f64) Ink {
+        const f = @round(std.math.clamp(frac_in, 0, 1) * 200) / 200;
+        const a = if (f < 0.5) g.s else g.m;
+        const b = if (f < 0.5) g.m else g.e;
+        const k = if (f < 0.5) f * 2 else (f - 0.5) * 2;
+        return Ink.rgb(mix(a.r8(), b.r8(), k), mix(a.g8(), b.g8(), k), mix(a.b8(), b.b8(), k));
     }
-    return Ink.rgb(out[0], out[1], out[2]);
+    fn mix(a: u8, b: u8, k: f64) u8 {
+        const v = @as(f64, @floatFromInt(a)) + (@as(f64, @floatFromInt(b)) - @as(f64, @floatFromInt(a))) * k;
+        return @intFromFloat(@round(std.math.clamp(v, 0, 255)));
+    }
+};
+
+/// btop's default cpu gradient: green → yellow → red.
+pub const default_grad = Grad{ .s = Ink.rgb(0x77, 0xca, 0x9b), .m = Ink.rgb(0xcb, 0xc0, 0x6c), .e = Ink.rgb(0xdc, 0x4c, 0x4c) };
+
+pub fn gradient(frac: f64) Ink {
+    return default_grad.at(frac);
 }
 
-/// Background of graph areas: a dim grey.
+/// Background of graph areas (opt-in): a dim grey.
 pub const bg = Ink.rgb(0x24, 0x26, 0x2b);
-/// Unfilled meter cells.
-pub const meter_bg = Ink.rgb(0x3a, 0x3d, 0x44);
+/// Unfilled meter cells (btop's default meter_bg).
+pub const meter_bg = Ink.rgb(0x40, 0x40, 0x40);
 
 const up_left = [4]u8{ 6, 2, 1, 0 }; // dot bits from the bottom up
 const up_right = [4]u8{ 7, 5, 4, 3 };
@@ -60,9 +69,14 @@ pub fn level(v: ?f32, top: f64, h: usize) usize {
 pub const Opts = struct {
     top: f64 = 100,
     dir: Dir = .up,
+    /// height: each row takes the gradient at its height (btop's main
+    /// graphs); value: each column takes it at its value (mini graphs).
     color: ColorBy = .height,
+    grad: Grad = default_grad,
     /// Fill empty cells with the dim background.
-    background: bool = true,
+    background: bool = false,
+    /// Draw empty columns of a one-row graph as a dim baseline (⣀).
+    baseline: ?Ink = null,
 };
 
 /// Draw the last 2w samples of `src` (anything with `at(n, i) ?f32`,
@@ -83,6 +97,11 @@ pub fn draw(s: *Screen, x: usize, y: usize, w: usize, h: usize, src: anytype, o:
             const fr: u8 = @intCast(@min(4, lr -| base));
             var st = Style{ .bg = if (o.background) bg else .{} };
             if (fl == 0 and fr == 0) {
+                const base_row = if (o.dir == .up) r == h - 1 else r == 0;
+                if (o.baseline) |bl| if (base_row) {
+                    s.put(x + cx, y + r, cell(1, 1, o.dir), .{ .fg = bl });
+                    continue;
+                };
                 s.put(x + cx, y + r, ' ', st);
                 continue;
             }
@@ -90,25 +109,33 @@ pub fn draw(s: *Screen, x: usize, y: usize, w: usize, h: usize, src: anytype, o:
                 .height => @as(f64, @floatFromInt(if (o.dir == .up) h - r else r + 1)) / @as(f64, @floatFromInt(h)),
                 .value => if (o.top > 0) vmax / o.top else 0,
             };
-            st.fg = gradient(frac);
+            st.fg = o.grad.at(frac);
             s.put(x + cx, y + r, cell(fl, fr, o.dir), st);
         }
     }
 }
 
-/// A one-row gradient meter of w cells for pct (0..100): filled cells take
-/// the gradient colour of their position, the rest are dim.
-pub fn meter(s: *Screen, x: usize, y: usize, w: usize, pct: ?f64) void {
+pub const MeterOpts = struct {
+    grad: Grad = default_grad,
+    empty: Ink = meter_bg,
+    /// Colour along the length end → start (battery: full is the good end).
+    reverse: bool = false,
+};
+
+/// A one-row gradient meter of w cells for pct (0..100): filled cell i takes
+/// the gradient colour at (i+1)/w along its length, the rest are `empty`.
+pub fn meter(s: *Screen, x: usize, y: usize, w: usize, pct: ?f64, o: MeterOpts) void {
     const v = pct orelse {
-        s.repeat(x, y, 0x25A0, w, Style{ .fg = meter_bg });
+        s.repeat(x, y, 0x25A0, w, Style{ .fg = o.empty });
         return;
     };
     const fw: f64 = @floatFromInt(w);
     const n: usize = @intFromFloat(@round(std.math.clamp(v, 0, 100) / 100 * fw));
     for (0..w) |i| {
+        const pos = (@as(f64, @floatFromInt(i)) + 1) / fw;
         if (i < n) {
-            s.put(x + i, y, 0x25A0, Style{ .fg = gradient((@as(f64, @floatFromInt(i)) + 0.5) / fw) });
-        } else s.put(x + i, y, 0x25A0, Style{ .fg = meter_bg });
+            s.put(x + i, y, 0x25A0, Style{ .fg = o.grad.at(if (o.reverse) 1 - pos + 1 / fw else pos) });
+        } else s.put(x + i, y, 0x25A0, Style{ .fg = o.empty });
     }
 }
 
@@ -168,8 +195,11 @@ test "gradient endpoints and quantization" {
     const g1 = gradient(1);
     try t.expect(g0.g8() > g0.r8()); // green
     try t.expect(g1.r8() > g1.g8()); // red
-    try t.expect(gradient(0.5).r8() > 0xc0 and gradient(0.5).g8() > 0xc0); // yellow
+    try t.expect(gradient(0.5).r8() > 0xc0 and gradient(0.5).g8() >= 0xc0); // yellow
     try t.expectEqual(gradient(0.5001), gradient(0.5)); // quantized
+    // btop's default cpu gradient at its stops
+    try t.expectEqual(Ink.rgb(0x77, 0xca, 0x9b), gradient(0));
+    try t.expectEqual(Ink.rgb(0xcb, 0xc0, 0x6c), gradient(0.5));
     try t.expectEqual(gradient(-3), gradient(0));
     try t.expectEqual(gradient(7), gradient(1));
 }
@@ -194,7 +224,7 @@ test "graph draws inside its box, up and down" {
     // nothing outside the box
     try t.expectEqual(@as(u21, ' '), s.back[0].ch);
     try t.expectEqual(@as(u21, ' '), s.back[1 * 10 + 5].ch);
-    meter(&s, 0, 5, 10, 40);
+    meter(&s, 0, 5, 10, 40, .{});
     try t.expectEqual(@as(usize, 0), s.clipped);
     try t.expect(s.back[5 * 10 + 3].st.fg.kind == .rgb);
 }
