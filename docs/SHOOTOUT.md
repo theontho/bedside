@@ -344,6 +344,53 @@ Reading:
   - TypeScript manages 32,000 to 53,000 rows/s and Python 4,000 to 9,000:
     a day of one-second data takes Python 8 to 18 s.
 
+### Changed after these measurements (branch zig-sync-frame)
+
+Two behaviours measured above were changed afterwards in all eleven
+implementations; the tables above are the state before.
+
+- **Full frame.** Every TUI now asks for the process and sensors boxes
+  right after drawing a frame, before it waits, as TypeScript in effect
+  already did (its asynchronous connection woke the loop as soon as the
+  subscription answer arrived; the others waited up to a second for the
+  next live sample before their first request). The daemon answers from
+  its cached scan, so the full frame now comes about 0.1 s after the first
+  paint everywhere.
+- **Durable syncs on macOS.** Every port now syncs with
+  `fcntl(F_FULLFSYNC)` on macOS (falling back to `fsync()`), as Rust and
+  Go already did, at the same points (the WAL, each atomically written
+  file and its directory, the job-file appends); Linux keeps `fsync()`.
+  On the Mac every import now costs what Rust's and Go's did: Zig went
+  from 0.28 s to 1.56 s for the archive above (median of 5, run alone).
+  On Linux nothing changed.
+
+Re-measured with the same script on 7 December between about 14:55 and 15:10 on both hosts, after
+installing the branch (median of 5, ms; the Mac briefly ran a Go cross-build,
+gpu-box other users' jobs; the archive was rebuilt from the same
+gpu-box day, 77,157 rows; raw runs in
+[shootout/raw/latency/](shootout/raw/latency/) `*-zig-sync-frame-*`):
+
+| port | Mac full frame (before) | Mac full frame | Mac import | gpu-box full frame (before) | gpu-box full frame | gpu-box import |
+|---|---|---|---|---|---|---|
+| Zig | 913 | 141 | 2003 | 918 | 86 | 434 |
+| Rust | 1129 | 140 | 1610 | 917 | 83 | 445 |
+| C | 1134 | 142 | 1478 | 909 | 92 | 326 |
+| C++ | 931 | 141 | 1576 | 926 | 83 | 364 |
+| Odin | 970 | 138 | 1845 | 928 | 84 | 1321 |
+| Go | 1064 | 145 | 1900 | 924 | 78 | 566 |
+| Nim | 1137 | 147 | 1965 | 944 | 88 | 664 |
+| Swift | 839 | 141 | 2321 | 908 | 96 | 1160 |
+| Objective-C | 1147 | 141 | 1741 | 912 | 134 | 397 |
+| Python | 1294 | 254 | 9931 | 876 | 252 | 20038 |
+| TypeScript | 209 | 210 | 2563 | 206 | 189 | 2885 |
+
+The Mac imports are 1.5 to 2.3 s for every compiled port: about 140
+`F_FULLFSYNC` calls (for each of the 23 hours a raw chunk plus rewrites
+of its day's 1m and week's 15m rollup files, each written with a file
+sync and a directory sync) at about 9 ms each now dominate, so the earlier import ranking on the Mac no longer
+says anything about the ports. First paint, `--dump`, export and summary
+did not change beyond load noise.
+
 ## 4. Build, size and dependencies
 
 ### Build time
