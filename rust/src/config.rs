@@ -175,10 +175,12 @@ fn parse_array(v: &str) -> Vec<String> {
 
 /// A bare number in the retention section means days.
 fn duration(v: &str) -> Result<i64, String> {
-    if let Ok(n) = v.parse::<i64>() {
-        return Ok(n * 86400);
-    }
-    sys::parse_duration(v).ok_or_else(|| format!("bad duration '{v}'"))
+    let d = match v.parse::<i64>() {
+        Ok(n) => n.checked_mul(86400).ok_or_else(|| format!("bad duration '{v}'"))?,
+        Err(_) => sys::parse_duration(v).ok_or_else(|| format!("bad duration '{v}'"))?,
+    };
+    // `now - retention` must not overflow
+    Ok(d.clamp(0, sys::SANE_TIME))
 }
 
 fn num(v: &str) -> Result<f64, String> {
@@ -205,7 +207,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
         match section.as_str() {
             "" | "power" => match key {
                 "data_dir" | "dir" => cfg.data_dir = PathBuf::from(expand(val)),
-                "interval" => cfg.interval = num(val)?.max(1.0) as u32,
+                "interval" => cfg.interval = num(val)?.max(1.0).min(3600.0) as u32,
                 "fsync_seconds" => cfg.fsync_seconds = num(val)?.max(1.0) as u32,
                 "price_per_kwh" => cfg.price_per_kwh = Some(num(val)?),
                 "currency" => cfg.currency = val.to_string(),
@@ -294,5 +296,20 @@ url = "http://192.0.2.10"
         assert_eq!(cfg.hosts[1].name, "nas");
         assert_eq!(cfg.plug.kind, "shelly");
         assert!(apply(&mut cfg, "nonsense").is_err());
+    }
+
+    #[test]
+    fn config_numbers_out_of_range_saturate() {
+        let mut cfg = Config::default();
+        apply(&mut cfg, "interval = 1e30\nfsync_seconds = nan\n[retention]\nraw = 999999999y\n1m = -106751991167300\n[plug]\nchannel = -3\ninterval = inf\n").unwrap();
+        assert_eq!(cfg.interval, 3600);
+        assert_eq!(cfg.fsync_seconds, 1);
+        assert_eq!(cfg.plug.channel, 0);
+        assert_eq!(cfg.plug.interval, u32::MAX);
+        assert_eq!(cfg.tiers.m1.retention, 0);
+        assert!(apply(&mut cfg, "[retention]\nraw = 999999999999999999").is_err());
+        apply(&mut cfg, "interval = 2.5\nfsync_seconds = 1e10").unwrap();
+        assert_eq!(cfg.interval, 2);
+        assert_eq!(cfg.fsync_seconds, u32::MAX);
     }
 }
