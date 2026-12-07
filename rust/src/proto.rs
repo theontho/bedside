@@ -268,6 +268,33 @@ pub fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
     }
 }
 
+/// Validate a client's query before any arithmetic on it. Every field comes
+/// from the socket or the TCP port, so extreme times must not overflow, and
+/// the answer must fit in one frame rather than allocate without bound.
+/// The CLI applies the same rule when it reads the data files itself.
+pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]) -> Result<(), &'static str> {
+    if !crate::sys::sane_time(start) || !crate::sys::sane_time(stop) || stop <= start {
+        return Err("BadRange");
+    }
+    let span = (stop - start) as u64;
+    let step = step.max(1) as u64;
+    if span / step > 200_000 {
+        return Err("BadRange");
+    }
+    let nb = span.div_ceil(step);
+    // 'R' frame: type, start, step, nb, tier, count, then per series its
+    // name, scale and 16 bytes per bucket
+    let mut size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for nm in names {
+        size += 2 + nm.as_ref().len() as u64 + 4 + nb * 16;
+    }
+    if size > MAX_FRAME as u64 {
+        return Err("TooLarge");
+    }
+    Ok(())
+}
+
+
 /// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7778).
 pub fn connect(addr: &str) -> io::Result<Stream> {
     let path = addr.strip_prefix("unix:").unwrap_or(addr);

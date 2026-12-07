@@ -352,10 +352,12 @@ fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut
                     }
                 };
                 for (&v, &t) in sg.cols[ci][first..r].iter().zip(&times[first..r]) {
-                    let slot = (t - h).div_euclid(iv) as usize;
-                    if v == MISSING || slot >= slots {
+                    // rows out of time order can fall before the hour: skipped
+                    let slot = (t - h).div_euclid(iv);
+                    if v == MISSING || slot < 0 || slot >= slots as i64 {
                         continue;
                     }
+                    let slot = slot as usize;
                     raws[k].2[slot] = convert(v, mp.from_scale, &mp.tgt);
                     any = true;
                 }
@@ -410,7 +412,13 @@ fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tie
             continue;
         }
         let start = times[0];
-        let span = ((times[rows - 1] - start).div_euclid(width) + 1) as usize;
+        // rows out of time order: those before the first row are skipped,
+        // and a segment whose last row is before its first has no span
+        let span = (times[rows - 1] - start).div_euclid(width) + 1;
+        if span <= 0 {
+            continue;
+        }
+        let span = span as usize;
         let n_col = sg.specs.iter().position(|sp| spec_name(sp) == "n").map(|i| &sg.cols[i]);
         for (ci, mp) in map_segment(sg).into_iter().enumerate() {
             let Some(mp) = mp else { continue };
@@ -433,10 +441,11 @@ fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tie
             let mut any = false;
             for r in 0..rows {
                 let v = sg.cols[ci][r];
-                let bi = (times[r] - start).div_euclid(width) as usize;
-                if v == MISSING || bi >= span {
+                let bi = (times[r] - start).div_euclid(width);
+                if v == MISSING || bi < 0 || bi >= span as i64 {
                     continue;
                 }
+                let bi = bi as usize;
                 let cnt = n_col.map_or(1, |nc| if nc[r] == MISSING { 1 } else { nc[r] });
                 b.n[bi] = cnt.max(1);
                 b.avg[bi] = convert(v, mp.from_scale, &mp.tgt);
@@ -536,5 +545,23 @@ mod tests {
         assert!(parse_table("#cols t,cpu/10\n9000000000000000000,5\n", false).is_err());
         assert!(parse_table("#cols t,cpu/10\n1796594400,5\n", false).is_ok());
         assert_eq!(spec_scale("cpu/0"), 1);
+    }
+
+    /// Regression (Zig 685bd71): raw rows 3700,100,7300 and 1m rows 1000,100
+    /// must be skipped, not panic on a negative slot / span.
+    #[test]
+    fn rows_out_of_time_order_are_skipped_not_a_panic() {
+        let root = store::TmpDir::new("import-order");
+        let cfg = Config { data_dir: root.0.clone(), ..Config::default() };
+        let mut scratch = crate::codec::Scratch::new();
+        let mut st = Stats::default();
+        let base: i64 = 1_796_594_400; // an hour boundary
+        let raw = parse_table(&format!("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 3700, base + 100, base + 7300), false).unwrap();
+        import_raw(&cfg, &mut scratch, &raw, base + 30 * 86400, &mut st).unwrap();
+        assert_eq!(st.hours, 2);
+        let m1 = parse_table(&format!("#cols t,cpu/10\n{},5\n{},6\n", base + 1000, base + 100), false).unwrap();
+        import_buckets(&cfg, &mut scratch, &m1, &[cfg.tiers.m1, cfg.tiers.m15], base + 86400, &mut st).unwrap();
+        let m1b = parse_table(&format!("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 120, base + 60, base + 240), false).unwrap();
+        import_buckets(&cfg, &mut scratch, &m1b, &[cfg.tiers.m1, cfg.tiers.m15], base + 86400, &mut st).unwrap();
     }
 }
