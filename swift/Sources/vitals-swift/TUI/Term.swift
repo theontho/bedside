@@ -295,7 +295,11 @@ func installSignals(_ wakeFd: Int32) {
 /// (user+system CPU microseconds, max RSS KiB) of this process.
 func rusageSelf() -> (Int64, Int64) {
     var ru = rusage()
+    #if canImport(Glibc)
+    getrusage(__rusage_who_t(RUSAGE_SELF.rawValue), &ru)
+    #else
     getrusage(RUSAGE_SELF, &ru)
+    #endif
     let us = Int64(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1_000_000 + Int64(ru.ru_utime.tv_usec) + Int64(ru.ru_stime.tv_usec)
     let rss = isMacOS ? Int64(ru.ru_maxrss) / 1024 : Int64(ru.ru_maxrss)
     return (us, rss)

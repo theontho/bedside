@@ -406,7 +406,7 @@ func powerOf(_ info: Info, _ look: Look) -> Power {
 
 enum ZMode: Int {
     case live = 0, h1, d1, w1, mo1
-    var span: Int64 { [0, 3600, 86400, 7 * 86400, 30 * 86400][rawValue] }
+    var span: Int64 { ([0, 3600, 86400, 7 * 86400, 30 * 86400] as [Int64])[rawValue] }
     var name: String { ["live", "1h", "1d", "1w", "1mo"][rawValue] }
     func step(_ d: Int) -> ZMode { ZMode(rawValue: Swift.min(Swift.max(rawValue + d, 0), 4))! }
 }

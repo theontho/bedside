@@ -1007,7 +1007,7 @@ private func memBox(_ st: TState, _ s: Screen, _ r: Rect) {
     if st.memSplit { return memSplitBox(st, s, inr, total) }
     let inks = memInks()
     let compName: String? = d.has("mem.comp") ? "mem.comp" : d.has("zram.mem") ? "zram.mem" : nil
-    var v = [d.get("mem.app") ?? 0, d.get("mem.wired") ?? 0, compName.flatMap { d.get($0) } ?? 0, 0]
+    var v: [Double] = [d.get("mem.app") ?? 0, d.get("mem.wired") ?? 0, compName.flatMap { d.get($0) } ?? 0, 0]
     let free = d.get("mem.free") ?? 0
     let rest = Swift.max(total - v[0] - v[1] - v[2] - free, 0)
     v[3] = Swift.min(d.get("mem.cache") ?? rest, rest)

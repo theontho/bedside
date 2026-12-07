@@ -563,7 +563,7 @@ private func meterRow(_ s: Screen, _ g: Reg, _ label: String, _ pct: Double?, _ 
 private func ramRow(_ s: Screen, _ g: Reg, _ d: Dir) {
     guard let total = d.get("mem.total") else { return }
     let compName: String? = d.has("mem.comp") ? "mem.comp" : d.has("zram.mem") ? "zram.mem" : nil
-    var v = [d.get("mem.app") ?? 0, d.get("mem.wired") ?? 0, compName.flatMap { d.get($0) } ?? 0, 0]
+    var v: [Double] = [d.get("mem.app") ?? 0, d.get("mem.wired") ?? 0, compName.flatMap { d.get($0) } ?? 0, 0]
     if v[0] == 0 && v[1] == 0 { v[0] = d.get("mem.used") ?? 0 }
     let free = d.get("mem.free") ?? 0
     let rest = Swift.max(total - v[0] - v[1] - v[2] - free, 0)
