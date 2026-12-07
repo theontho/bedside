@@ -2328,13 +2328,25 @@ fn onWinch(sig: c.SIG) callconv(.c) void {
     if (wake_fd >= 0) _ = c.write(wake_fd, "x", 1);
 }
 
+/// `WxH` for --dump: at most 900x1000 (a row, up to 4 bytes and a 64-byte
+/// SGR per cell, must fit the line buffer); 0x0 is an empty frame.
+pub fn parseDumpSize(spec: []const u8) ?[2]usize {
+    const x = std.mem.indexOfScalar(u8, spec, 'x') orelse return null;
+    const w = std.fmt.parseInt(usize, spec[0..x], 10) catch return null;
+    const h = std.fmt.parseInt(usize, spec[x + 1 ..], 10) catch return null;
+    if (w > 900 or h > 1000) return null;
+    return .{ w, h };
+}
+
+test "parseDumpSize" {
+    try std.testing.expectEqual(@as(?[2]usize, .{ 120, 40 }), parseDumpSize("120x40"));
+    try std.testing.expectEqual(@as(?[2]usize, .{ 0, 0 }), parseDumpSize("0x0"));
+    for ([_][]const u8{ "x", "99999x1", "80", "80x", "x24", "-1x5", "80x24x", "1x1001" }) |b| try std.testing.expectEqual(@as(?[2]usize, null), parseDumpSize(b));
+}
+
 /// Render frames as plain text (testing/screenshots): `vitals --dump 120x40`.
 fn dump(app: *App, spec: []const u8, frames: usize) !void {
-    const x = std.mem.indexOfScalar(u8, spec, 'x') orelse return error.BadSize;
-    const w = try std.fmt.parseInt(usize, spec[0..x], 10);
-    const h = try std.fmt.parseInt(usize, spec[x + 1 ..], 10);
-    // a row (up to 4 bytes and a 64-byte SGR per cell) must fit `line`
-    if (w > 900 or h > 1000) return error.BadSize;
+    const w, const h = parseDumpSize(spec) orelse return error.BadSize;
     try app.scr.resize(w, h);
     if (!app.show_fleet) app.connectHost();
     var out = sys.Out{};
