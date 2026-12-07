@@ -626,6 +626,8 @@ VTDerived app_derive(VTTuiApp *app, const VTLook *l) {
     id<VTCollector> col;
     VTSample *sample;
     pscanner_t *_Nullable procs;
+    // CPU package power since the last process scan (energy split)
+    power_mean_t procs_w;
 }
 @end
 @implementation VTLocalSource
@@ -1308,12 +1310,26 @@ static void local_panels(VTTuiApp *app) {
     double cw = dir_get(app->dir, "p.pkg");
     if (!has(cw)) cw = dir_get(app->dir, "p.apu.cpu");
     if (pv->want_procs) {
-        buf_t b = {0};
+        power_mean_add(&l->procs_w, has(cw), has(cw) ? cw : 0);
         if (pv->key == PK_NET) pscanner_want_net(l->procs, VTMonoNs());
-        pscanner_scan(l->procs, VTMonoNs(), has(cw), has(cw) ? cw : 0);
-        pscanner_write(l->procs, &b, pv->key, pv_want_rows(pv), true);
-        pv_on_procs(pv, (const uint8_t *)b.p, b.len);
-        buf_free(&b);
+        // every refresh on small hosts (as before); at the long period on
+        // hosts with many processes, re-sorting the last scan in between when
+        // the key or the scroll position changed
+        uint64_t now0 = VTMonoNs();
+        bool scan = pscanner_period(l->procs) <= PROCS_PERIOD_SMALL_NS || pscanner_window(l->procs) == 0 ||
+                    pscanner_due(l->procs, now0, 100000000ULL);
+        if (scan) {
+            double w = 0;
+            bool hw = power_mean_take(&l->procs_w, has(cw), has(cw) ? cw : 0, &w);
+            pscanner_scan(l->procs, now0, hw, w);
+        }
+        if (scan || pv->p_req_ns == 0) {
+            pv->p_req_ns = now0;
+            buf_t b = {0};
+            pscanner_write(l->procs, &b, pv->key, pv_want_rows(pv), true);
+            pv_on_procs(pv, (const uint8_t *)b.p, b.len);
+            buf_free(&b);
+        }
     }
     uint64_t now = VTMonoNs();
     if (pv->want_sensors && (pv->s_req_ns == 0 || (now > pv->s_req_ns && now - pv->s_req_ns >= 5000000000ULL))) {

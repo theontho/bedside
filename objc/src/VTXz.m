@@ -355,6 +355,10 @@ static int lzma2_chunk(lzma_t *d, xin_t *r, uint8_t status) {
     }
     if (win_len(d) != expect) return -1;
     if (r->pos - start != packed) return -1;
+    // the range coder must end at code 0 (liblzma's rc_is_finished, Zig since
+    // zig-fixes3): damage in the chunk's last bytes that decodes to the same
+    // bytes is still corrupt
+    if (rc.code != 0) return -1;
     return 0;
 }
 

@@ -211,9 +211,9 @@ void VTClientConsume(VTClient *c, size_t size) {
     // process panel: scanned every tick while a client asked within 10 s
     pscanner_t *_procs;
     uint64_t _procsUntilNs;
+    // CPU package power over the current scan window (energy split)
+    power_mean_t _procsW;
 }
-
-#define PROCS_PERIOD_NS 2000000000ULL
 
 - (instancetype)initWithConfig:(VTConfig *)cfg {
     if ((self = [super init])) {
@@ -349,6 +349,14 @@ void VTClientConsume(VTClient *c, size_t size) {
     pscanner_scan(_procs, now, has, w);
 }
 
+// A scan whose energy split uses the mean package power of the window.
+- (void)scanProcsMean:(uint64_t)now {
+    double w0 = 0, w = 0;
+    BOOL has0 = [self cpuWatts:&w0];
+    bool has = power_mean_take(&_procsW, has0, w0, &w);
+    pscanner_scan(_procs, now, has, w);
+}
+
 // Answer a process request. A cold start (nobody asked in the last 10 s)
 // scans once and answers without rates (window=0); clients ask again a
 // second later. The daemon never sleeps for a client.
@@ -365,9 +373,11 @@ void VTClientConsume(VTClient *c, size_t size) {
     if (key == PK_NET) pscanner_want_net(_procs, now);
     if (now >= _procsUntilNs || pscanner_last_ns(_procs) == 0) {
         pscanner_reset(_procs);
+        _procsW = (power_mean_t){0};
         [self scanProcs:now];
-    } else if (now - pscanner_last_ns(_procs) >= PROCS_PERIOD_NS) {
-        [self scanProcs:now];
+    } else if (pscanner_due(_procs, now, 0)) {
+        // a request before the next tick: fresh rates
+        [self scanProcsMean:now];
     }
     _procsUntilNs = VTMonoNs() + 10000000000ULL;
     NSString *pa = _cfg.procArgs;
@@ -513,11 +523,20 @@ void VTClientConsume(VTClient *c, size_t size) {
     [_col sample:_sample];
     if (_plug) [_plug sampleInto:_sample];
     if (_jobs) [_jobs tick:t collector:_col];
-    // processes: every tick while asked, but at most every 2 s (a scan reads
-    // a few files per process); nobody asking: drop the kept /proc fds
-    if (VTMonoNs() < _procsUntilNs && VTMonoNs() - pscanner_last_ns(_procs) >= PROCS_PERIOD_NS - 100000000ULL)
-        [self scanProcs:VTMonoNs()];
-    if (VTMonoNs() >= _procsUntilNs && pscanner_last_ns(_procs) != 0) pscanner_reset(_procs);
+    // processes: while asked, every 2 s, or 4 s on hosts with many processes
+    // (procs_next_period; a scan reads a file or two per process); nobody
+    // asking: drop the kept /proc fds
+    if (VTMonoNs() < _procsUntilNs) {
+        double w = 0;
+        BOOL has = [self cpuWatts:&w];
+        power_mean_add(&_procsW, has, w);
+        uint64_t mn = VTMonoNs();
+        if (pscanner_due(_procs, mn, 100000000ULL)) [self scanProcsMean:mn];
+    }
+    if (VTMonoNs() >= _procsUntilNs && pscanner_last_ns(_procs) != 0) {
+        pscanner_reset(_procs);
+        _procsW = (power_mean_t){0};
+    }
     if ([_db append:t values:_sample.values count:_sample.count]) VTErr(@"vitals: tick failed: append\n");
     _sampleNsTotal += VTMonoNs() - t0;
     _ticks++;
