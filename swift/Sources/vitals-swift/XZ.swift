@@ -288,6 +288,10 @@ private func lzma2(_ data: [UInt8], _ start: Int, _ out: inout [UInt8], _ maxOut
         try lz.decodeChunk(&rc, &out, unpacked, dictStart)
         // Zig: CompressedSizeMismatch
         guard rc.pos == pos + packed else { throw VError.corrupt }
+        // the range coder must end at code 0 (liblzma's rc_is_finished, Zig
+        // since zig-fixes3): damage in the chunk's last bytes that decodes
+        // to the same bytes is still corrupt
+        guard rc.code == 0 else { throw VError.corrupt }
         pos += packed
     }
 }

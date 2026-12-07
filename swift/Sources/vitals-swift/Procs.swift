@@ -231,6 +231,8 @@ struct ProcHeader {
     var procs = 0
     var unreadable = 0
     var window: Double = 0
+    /// seconds between the daemon's scans (0: not sent, an older daemon)
+    var interval: Double = 0
 }
 
 struct ProcRow {
@@ -284,6 +286,7 @@ func parseProcs(_ text: [UInt8], _ max: Int) -> (ProcHeader, [ProcRow]) {
         case "procs": hdr.procs = Int(v) ?? 0
         case "unreadable": hdr.unreadable = Int(v) ?? 0
         case "window": hdr.window = optNum(v) ?? 0
+        case "interval": hdr.interval = optNum(v) ?? 0
         default: break
         }
     }
@@ -405,6 +408,47 @@ func listAllPids(_ fn: (UnsafeMutableRawPointer?, Int32) -> Int32, _ buf: inout 
 }
 #endif
 
+// ---------------------------------------------------------------- scan period
+
+/// How often to scan while a client wants process data. A scan costs about
+/// the same per process (mostly the kernel generating /proc/<pid>/stat), so
+/// a host with many processes scans half as often: every 2 s up to about
+/// 1,000 processes, every 4 s above. The choice is made from the last scan's
+/// count (processes seen, unreadable ones included) with hysteresis so it
+/// does not flap: 2 s -> 4 s above `PROC_LARGE_ABOVE`, 4 s -> 2 s below
+/// `PROC_SMALL_BELOW`. Rates are always over the actual time between scans.
+let PROC_PERIOD_SMALL_NS: UInt64 = 2_000_000_000
+let PROC_PERIOD_LARGE_NS: UInt64 = 4_000_000_000
+let PROC_LARGE_ABOVE = 1100
+let PROC_SMALL_BELOW = 900
+
+/// The period after a scan that saw `procs` processes, from the current one.
+func nextProcPeriod(_ cur: UInt64, _ procs: Int) -> UInt64 {
+    if cur == PROC_PERIOD_LARGE_NS { return procs < PROC_SMALL_BELOW ? PROC_PERIOD_SMALL_NS : PROC_PERIOD_LARGE_NS }
+    return procs > PROC_LARGE_ABOVE ? PROC_PERIOD_LARGE_NS : PROC_PERIOD_SMALL_NS
+}
+
+/// The mean CPU package power over a scan window, for the Linux energy
+/// split: add each sample taken since the last scan, take the mean at the
+/// next one, so a 4 s window splits 4 s of power, not the last second's.
+struct PowerMean {
+    var sum: Double = 0
+    var n: UInt32 = 0
+
+    mutating func add(_ w: Double?) {
+        guard let x = w, x.isFinite else { return }
+        sum += x
+        n += 1
+    }
+
+    /// The mean since the last take (`fallback` when nothing was added); clears.
+    mutating func take(_ fallback: Double?) -> Double? {
+        let r = n > 0 ? sum / Double(n) : fallback
+        self = PowerMean()
+        return r
+    }
+}
+
 final class ProcScanner {
     private(set) var list: [Proc] = []
     private var prev: [Int32: ProcPrev] = [:]
@@ -412,6 +456,8 @@ final class ProcScanner {
     var lastNs: UInt64 = 0
     private(set) var windowS: Double = 0
     private(set) var unreadable = 0
+    /// scan period chosen from the last scan's process count (nextProcPeriod)
+    private(set) var periodNs: UInt64 = PROC_PERIOD_SMALL_NS
     private var users: [UInt32: [UInt8]] = [:]
     let energyEst: Bool
     // Linux
@@ -438,10 +484,14 @@ final class ProcScanner {
     private var ri = [UInt64](repeating: 0, count: RUSAGE_WORDS)
     #endif
 
-    init() {
+    /// Linux: the proc root ("/proc"; a fake one in tests)
+    let root: String
+
+    init(root: String = "/proc") {
+        self.root = root
         #if os(Linux)
         energyEst = true
-        procFd = open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        procFd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         let ps = sysconf(Int32(_SC_PAGESIZE))
         if ps > 0 { page = UInt64(ps) }
         // room for a stat fd per process: raise the soft limit toward the
@@ -486,11 +536,24 @@ final class ProcScanner {
     }
 
     /// Forget previous readings (a scan after a long pause would average
-    /// rates over the whole pause).
+    /// rates over the whole pause). The period is kept: it follows the
+    /// host's process count, not the client.
     func reset() {
         closeFds(&prev)
         prev.removeAll(keepingCapacity: true)
         lastNs = 0
+        windowS = 0
+    }
+
+    /// Time from the last scan to the next one. A scan without rates (the
+    /// first after a pause) is followed by one at the short period, so a
+    /// client that just opened the box sees rates as soon as on a small host.
+    var periodNow: UInt64 { windowS == 0 ? PROC_PERIOD_SMALL_NS : periodNs }
+
+    /// A scan is due at `nowNs` (`slackNs`: how early a periodic caller may be).
+    func due(_ nowNs: UInt64, _ slackNs: UInt64) -> Bool {
+        let el: UInt64 = nowNs > lastNs ? nowNs - lastNs : 0
+        return lastNs == 0 || el + slackNs >= periodNow
     }
 
     /// Sort keys this host can answer.
@@ -526,6 +589,7 @@ final class ProcScanner {
         swap(&prev, &next)
         windowS = dt
         lastNs = nowNs
+        periodNs = nextProcPeriod(periodNs, list.count + unreadable)
         #if os(macOS)
         if nowNs < netUntilNs && nowNs &- netLastNs >= 4_900_000_000 && nowNs >= netLastNs { sampleNet(nowNs) }
         if !netRates.isEmpty && nowNs < netUntilNs {
@@ -544,7 +608,7 @@ final class ProcScanner {
 
     private func scanLinux(_ dt: Double, _ cpuW: Double?) {
         if procFd < 0 { return }
-        guard let d = opendir("/proc") else { return }
+        guard let d = opendir(root) else { return }
         defer { closedir(d) }
         var totalDticks: UInt64 = 0
         var pathBuf = [CChar](repeating: 0, count: 48)
@@ -775,7 +839,7 @@ final class ProcScanner {
 
     /// Answer: header, then the top `n` rows for `key`.
     func write(_ out: inout [UInt8], key: ProcKey, n: Int, args withArgs: Bool) {
-        out.append(contentsOf: "sort=\(procKeyName(key))\nkeys=\(keysText)\nenergy=\(energyEst ? "est" : "measured")\nprocs=\(list.count + unreadable)\nunreadable=\(unreadable)\nwindow=\(zf(windowS, 2))\n\n".utf8)
+        out.append(contentsOf: "sort=\(procKeyName(key))\nkeys=\(keysText)\nenergy=\(energyEst ? "est" : "measured")\nprocs=\(list.count + unreadable)\nunreadable=\(unreadable)\nwindow=\(zf(windowS, 2))\ninterval=\(periodNs / 1_000_000_000)\n\n".utf8)
         let top = procTopN(list, key, min(n, 500))
         for i in top {
             var p = list[i]

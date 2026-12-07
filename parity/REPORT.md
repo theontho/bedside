@@ -1804,6 +1804,47 @@ Verification (release builds against the installed vitals-zig c08c61d):
 
 Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
 
+## Swift copies zig-fixes3 (branch swift-fixes3, 7 December 2026, Swift only)
+
+Both rules of "Fixes on branch zig-fixes3", in vitals-swift:
+
+- Scan period: `nextProcPeriod` (2 s / 4 s, above 1,100 / below 900 from
+  the last scan's listed + unreadable count) and `PowerMean` (Procs.swift);
+  `ProcScanner.periodNs` survives `reset()` (which now also clears the
+  window), `periodNow` (2 s after a scan without rates), `due(now, slack)`.
+  The daemon tick scans when `due(now, 100 ms)` with the mean package power
+  of the ticks since the last scan; a request scans when `due(now, 0)`. The
+  P header has `interval=` (parsed into `ProcHeader.interval`); the TUI asks
+  every `max(sample interval, 2, interval)` s (1 s while `window=0`); the
+  standalone TUI keeps a `PowerMean` in `LocalSampler`, scans at the period
+  above the threshold and re-sorts the last scan when the key or scroll
+  changes. `ProcScanner(root:)` takes a proc root (tests).
+- LZMA: XZ.swift rejects an LZMA chunk whose range coder does not end at
+  `code == 0`, after the packed-size check (`ReadFailed`).
+
+Tests: `Tests/VitalsTests/Fixes3Tests.swift`, Zig's ported: nextPeriod and
+PowerMean, `interval=` parsed (0 when absent), the LZMA fixture (byte 84 and
+all 440 bit flips rejected), and on Linux the 1,150-process fake /proc
+(switching, hysteresis, 50% / 2048 B/s / 6 W over 4 s, reset). `swift
+test`: 61 tests on mac (Swift 6.4), 62 on lin-big-omarchy (6.2.1).
+
+Verification (release builds; Linux `--static-swift-stdlib`; against the
+installed vitals-zig c08c61d):
+
+- P answers on lin-big-omarchy with 1,600 idle children (about 2,180
+  processes): new Swift daemon and vitals-zig both `interval=4`, 11 columns;
+  after the children exit both go back to `interval=2`.
+- import: fixture + 440 bit flips identical to vitals-zig (440 `ReadFailed`)
+  on mac and lin-big-omarchy; `compare-import.py` 120 corpora on each: all
+  identical.
+- `parity/run.sh --quick vitals-zig vitals-swift`: every row identical/ok on
+  mac and lin-big-omarchy.
+- Daemon CPU on lin-big-omarchy, old (installed) and new side by side, own
+  btop TUIs in 200x60 tmux panes, 1,650 idle children, 120 s: 2,498-2,966
+  processes, old 1.542%, new 0.925% of a core (40% lower).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

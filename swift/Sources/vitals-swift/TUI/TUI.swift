@@ -479,6 +479,8 @@ struct LocalSampler {
     let col: Collector
     let sample: Sample
     let procs: ProcScanner
+    /// CPU package power since the last process scan (energy split)
+    var procsW = PowerMean()
 }
 
 /// What a cached layout depends on; any change re-plans from scratch.
@@ -837,10 +839,11 @@ final class TState {
 
     /// Standalone mode: the process and sensors boxes from in-process readers.
     func localPanels() {
-        guard let l = local else { return }
+        guard local != nil else { return }
         if !pv.wantProcs && !pv.wantSensors { return }
         let cpuW = dir.get("p.pkg") ?? dir.get("p.apu.cpu")
-        pv.localRefresh(l, cpuW)
+        if pv.wantProcs { local!.procsW.add(cpuW) }
+        pv.localRefresh(&local!, cpuW)
     }
 
     /// Which boxes the btop layout has for this host.

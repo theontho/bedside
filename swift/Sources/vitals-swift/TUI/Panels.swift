@@ -51,12 +51,17 @@ final class PanelState {
     var wantRows: Int { Swift.min(PANEL_MAX_ROWS, Swift.max(40, scroll + visible + 20)) }
 
     /// Ask the daemon for what the visible boxes show: processes every
-    /// sampling interval (at least 2 s), sensors every 5 s. Old daemons (no
-    /// info key) are never asked.
+    /// sampling interval, at least 2 s and at least the daemon's scan
+    /// interval (`interval=` in the P header: 4 s on hosts with many
+    /// processes), sensors every 5 s. Old daemons (no info key) are never
+    /// asked.
     func maybeRequest(_ cn: Conn, _ info: Info, _ intervalS: UInt32) {
         let now = monoNs()
         // the first answer after a pause has no rates (window=0): ask again in 1 s
-        let every: UInt64 = haveProcs && hdr.window == 0 ? 1_000_000_000 : UInt64(Swift.max(intervalS, 2)) * 1_000_000_000
+        // (the daemon rescans at most every `interval` s, so asking faster
+        // gains nothing)
+        let scanS: UInt64 = hdr.interval >= 1 && hdr.interval <= 60 ? UInt64(hdr.interval) : 0
+        let every: UInt64 = haveProcs && hdr.window == 0 ? 1_000_000_000 : Swift.max(UInt64(intervalS), 2, scanS) * 1_000_000_000
         if wantProcs && supportsProcs(info) && (pReqNs == 0 || now &- pReqNs >= every && now > pReqNs) {
             pReqNs = now
             let n = UInt16(wantRows)
@@ -69,13 +74,21 @@ final class PanelState {
     }
 
     /// Standalone TUI: the same answers from an in-process scanner and collector.
-    func localRefresh(_ l: LocalSampler, _ cpuW: Double?) {
+    func localRefresh(_ l: inout LocalSampler, _ cpuW: Double?) {
         var b: [UInt8] = []
         if wantProcs {
             if key == .net { l.procs.wantNet(monoNs()) }
-            l.procs.scan(monoNs(), cpuW)
-            l.procs.write(&b, key: key, n: wantRows, args: true)
-            onProcs(b)
+            // every refresh on small hosts (as before); at the long period
+            // on hosts with many processes, re-sorting the last scan in
+            // between when the key or the scroll position changed
+            let now0 = monoNs()
+            let scan = l.procs.periodNs <= PROC_PERIOD_SMALL_NS || l.procs.windowS == 0 || l.procs.due(now0, 100_000_000)
+            if scan { l.procs.scan(now0, l.procsW.take(cpuW)) }
+            if scan || pReqNs == 0 {
+                pReqNs = now0
+                l.procs.write(&b, key: key, n: wantRows, args: true)
+                onProcs(b)
+            }
         }
         let now = monoNs()
         if wantSensors && (sReqNs == 0 || now &- sReqNs >= 5_000_000_000 && now > sReqNs) {
