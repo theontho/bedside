@@ -499,13 +499,17 @@ impl<'a> Daemon<'a> {
                 let (start, stop) = (r.i64le().map_err(|_| "Corrupt")?, r.i64le().map_err(|_| "Corrupt")?);
                 let step = r.u32le().map_err(|_| "Corrupt")?.max(1);
                 let n = r.u16le().map_err(|_| "Corrupt")?;
-                let mut names = Vec::with_capacity(n as usize);
+                // names are bytes on the wire, as in Zig: one that is not
+                // UTF-8 (or holds a NUL) matches no series and is echoed back
+                let mut raw = Vec::with_capacity(n as usize);
                 for _ in 0..n {
-                    names.push(proto::read_str16(&mut r).map_err(|_| "Corrupt")?);
+                    let len = r.u16le().map_err(|_| "Corrupt")? as usize;
+                    raw.push(r.take(len).map_err(|_| "Corrupt")?);
                 }
-                check_query(start, stop, step, &names)?;
+                check_query(start, stop, step, &raw)?;
+                let names: Vec<&str> = raw.iter().map(|b| std::str::from_utf8(b).unwrap_or("\0")).collect();
                 let res = self.db.query(&self.reg, &names, start, stop, step);
-                proto::encode_result(out, &res);
+                proto::encode_result_raw(out, &res, Some(&raw));
             }
             req::JOBS => {
                 let since = Reader::new(payload).i64le().unwrap_or(0);
@@ -532,7 +536,7 @@ impl<'a> Daemon<'a> {
 /// Validate a client's query before any arithmetic on it. Every field comes
 /// from the socket or the TCP port, so extreme times must not overflow, and
 /// the answer must fit in one frame rather than allocate without bound.
-pub fn check_query(start: i64, stop: i64, step: u32, names: &[&str]) -> Result<(), &'static str> {
+pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]) -> Result<(), &'static str> {
     if !sys::sane_time(start) || !sys::sane_time(stop) || stop <= start {
         return Err("BadRange");
     }
@@ -546,7 +550,7 @@ pub fn check_query(start: i64, stop: i64, step: u32, names: &[&str]) -> Result<(
     // name, scale and 16 bytes per bucket
     let mut size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
     for nm in names {
-        size += 2 + nm.len() as u64 + 4 + nb * 16;
+        size += 2 + nm.as_ref().len() as u64 + 4 + nb * 16;
     }
     if size > proto::MAX_FRAME as u64 {
         return Err("TooLarge");
@@ -661,6 +665,37 @@ mod tests {
         b.set_nonblocking(true).unwrap();
         d.clients.push(Client { stream: proto::Stream::Unix(b), inbuf: Vec::new(), out: Vec::new(), subscribed: false, dir_gen: u32::MAX, dead: false });
         a
+    }
+
+    /// Regression (hostile-client q-bad-names): a name that is not UTF-8
+    /// got `E:Corrupt` for the whole query; Zig answers with empty series.
+    #[test]
+    fn query_names_that_are_not_utf8_get_empty_series() {
+        let (_root, cfg) = test_cfg("dqn");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        let now = sys::now();
+        let mut b = Vec::new();
+        let at = proto::begin(&mut b, req::QUERY);
+        b.i64le(now - 600);
+        b.i64le(now);
+        b.u32le(60);
+        b.u16le(2);
+        for nm in [&b"\xff\xfe"[..], &b"cpu\0x"[..]] {
+            b.u16le(nm.len() as u16);
+            b.extend_from_slice(nm);
+        }
+        proto::end(&mut b, at);
+        c.write_all(&b).unwrap();
+        d.read_client(0);
+        assert!(!d.clients[0].dead);
+        let mut buf = vec![0u8; 1 << 16];
+        let n = c.read(&mut buf).unwrap();
+        assert_eq!(buf[4], b'R', "{:?}", String::from_utf8_lossy(&buf[4..n.min(40)]));
+        let body = &buf[5..n];
+        let win = |pat: &[u8]| body.windows(pat.len()).any(|w| w == pat);
+        assert!(win(b"\x02\x00\xff\xfe"), "raw name echoed");
+        assert!(win(b"\x05\x00cpu\0x"));
     }
 
     /// Regression: `q` with start = i64::MIN, end = i64::MAX overflowed

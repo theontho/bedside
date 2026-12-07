@@ -70,14 +70,26 @@ pub fn clamp32(v: i64) -> i32 {
 
 /// Encode a query result ('R').
 pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
+    encode_result_raw(b, res, None)
+}
+
+/// As `encode_result`, with each series named by the request's raw bytes.
+pub fn encode_result_raw(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
     let at = begin(b, resp::RESULT);
     b.i64le(res.start);
     b.u32le(res.step);
     b.u32le(res.nb as u32);
     str16(b, &res.tier);
     b.u16le(res.series.len() as u16);
-    for s in &res.series {
-        str16(b, &s.name);
+    for (i, s) in res.series.iter().enumerate() {
+        match raw.and_then(|r| r.get(i)) {
+            Some(nm) => {
+                let n = nm.len().min(65535);
+                b.u16le(n as u16);
+                b.extend_from_slice(&nm[..n]);
+            }
+            None => str16(b, &s.name),
+        }
         b.u32le(if s.scale == 0 { 1 } else { s.scale });
         for a in &s.aggs {
             match a.avg() {
