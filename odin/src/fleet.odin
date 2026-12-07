@@ -7,9 +7,89 @@ package vitals
 import "core:c"
 import "core:math"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 
-FLEET_MAX_HOSTS :: 16
+// Hosts the fleet view connects to and shows (more are counted in the
+// footer); the view scrolls when they do not fit.
+FLEET_MAX_HOSTS :: 256
+@(private = "file")
+MAX_ADDRS :: 8
+
+// A name lookup on its own thread, so slow DNS never freezes the UI. The
+// fleet abandons a lookup it no longer wants; whichever side finishes last
+// frees it (state: running -> done or abandoned). Allocated with calloc: the
+// thread has no Odin context.
+@(private = "file")
+Resolve :: struct {
+	state: u32,
+	host:  [256]u8,
+	port:  [16]u8,
+	n:     int,
+	addrs: [MAX_ADDRS]posix.sockaddr_storage,
+	lens:  [MAX_ADDRS]posix.socklen_t,
+	fams:  [MAX_ADDRS]posix.AF,
+}
+
+@(private = "file")
+RES_RUNNING :: 0
+@(private = "file")
+RES_DONE :: 1
+@(private = "file")
+RES_ABANDONED :: 2
+
+@(private = "file")
+resolve_start :: proc(host, port: string) -> ^Resolve {
+	if len(host) >= 256 || len(port) >= 16 do return nil
+	r := (^Resolve)(posix.calloc(1, size_of(Resolve)))
+	if r == nil do return nil
+	copy(r.host[:], host)
+	copy(r.port[:], port)
+	th: posix.pthread_t
+	if posix.pthread_create(&th, nil, resolve_run, r) != .NONE {
+		// no thread: resolve here (blocking, as before)
+		resolve_lookup(r)
+		sync.atomic_store(&r.state, RES_DONE)
+		return r
+	}
+	posix.pthread_detach(th)
+	return r
+}
+
+@(private = "file")
+resolve_lookup :: proc "contextless" (r: ^Resolve) {
+	hints: posix.addrinfo
+	hints.ai_socktype = .STREAM
+	res: ^posix.addrinfo
+	if posix.getaddrinfo(cstring(&r.host[0]), cstring(&r.port[0]), &hints, &res) != nil do return
+	defer posix.freeaddrinfo(res)
+	for ai := res; ai != nil; ai = ai.ai_next {
+		if r.n == MAX_ADDRS do break
+		if ai.ai_addr == nil || int(ai.ai_addrlen) > size_of(posix.sockaddr_storage) do continue
+		r.addrs[r.n] = {}
+		src := ([^]u8)(ai.ai_addr)[:ai.ai_addrlen]
+		dst := ([^]u8)(&r.addrs[r.n])[:ai.ai_addrlen]
+		for b, k in src do dst[k] = b
+		r.lens[r.n] = ai.ai_addrlen
+		r.fams[r.n] = ai.ai_family
+		r.n += 1
+	}
+}
+
+@(private = "file")
+resolve_run :: proc "c" (arg: rawptr) -> rawptr {
+	r := (^Resolve)(arg)
+	resolve_lookup(r)
+	// the fleet gave up on it meanwhile: free it here
+	if _, ok := sync.atomic_compare_exchange_strong(&r.state, RES_RUNNING, RES_DONE); !ok do posix.free(r)
+	return nil
+}
+
+// The fleet no longer wants the answer.
+@(private = "file")
+resolve_abandon :: proc(r: ^Resolve) {
+	if _, ok := sync.atomic_compare_exchange_strong(&r.state, RES_RUNNING, RES_ABANDONED); !ok do posix.free(r)
+}
 @(private = "file")
 MAX_GPU_ROWS :: 2
 @(private = "file")
@@ -28,12 +108,23 @@ Fleet_Host :: struct {
 	name, addr:      string,
 	idx:             int, // app host index (the key that opens it)
 	conn:            ^Conn,
+	// name lookup in progress (TCP hosts)
+	res:             ^Resolve,
+	// its addresses, tried in order until one connects
+	addrs:           [MAX_ADDRS]posix.sockaddr_storage,
+	lens:            [MAX_ADDRS]posix.socklen_t,
+	fams:            [MAX_ADDRS]posix.AF,
+	n_addrs:         int,
+	addr_i:          int,
 	pend_fd:         posix.FD, // non-blocking connect in progress
 	pend_until_ns:   u64,
 	state:           Fleet_State,
 	dir:             ^Tui_Dir,
 	info:            Tui_Info,
 	have:            bool,
+	// a live frame arrived on the current connection (until then a
+	// reconnected host is not "live", whatever it showed before)
+	live_seen:       bool,
 	last_t:          i64,
 	last_frame_ns:   u64,
 	reconnect_at_ns: u64,
@@ -46,6 +137,11 @@ Fleet_Host :: struct {
 	h_gpu:           [MAX_GPU_ROWS]Hist,
 	h_ram:           Hist,
 	h_watts:         Hist,
+	// busiest process (daemons with `procs=` in their info), every 5 s
+	top_name:        [32]u8,
+	top_len:         int,
+	top_cpu:         Maybe(f64),
+	top_req_ns:      u64,
 }
 
 Fleet :: struct {
@@ -53,6 +149,12 @@ Fleet :: struct {
 	fd_host: [FLEET_MAX_HOSTS]int,
 	fd_n:    int,
 	open_:   bool,
+	// hosts in the table beyond FLEET_MAX_HOSTS (named in the footer)
+	extra:   int,
+	// first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
+	scroll:  int,
+	// the grid of the last frame (scroll limits, drag step)
+	grid:    Grid,
 }
 
 @(private = "file")
@@ -68,6 +170,7 @@ fleet_new :: proc(hosts: []Host) -> ^Fleet {
 		f.hosts[i] = Fleet_Host{name = h.name, addr = h.addr, idx = i, dir = dir_new(), pend_fd = -1, interval_s = 1}
 		dir_reset(f.hosts[i].dir, 0)
 	}
+	f.extra = len(hosts) - n
 	return f
 }
 
@@ -97,6 +200,8 @@ fleet_close :: proc(f: ^Fleet) {
 		drop_conn(&h)
 		if h.pend_fd >= 0 do posix.close(h.pend_fd)
 		h.pend_fd = -1
+		if h.res != nil do resolve_abandon(h.res)
+		h.res = nil
 		h.reconnect_at_ns = 0
 		h.state = .Idle
 	}
@@ -118,33 +223,64 @@ start_connect :: proc(f: ^Fleet, h: ^Fleet_Host) {
 		return
 	}
 	host, port := split_host_port(addr)
-	hints: posix.addrinfo
-	hints.ai_socktype = .STREAM
-	res: ^posix.addrinfo
-	if posix.getaddrinfo(cz(host), cz(port), &hints, &res) != nil {
+	// resolved again on every attempt (addresses change); the answer is
+	// picked up by fleet_tick
+	h.res = resolve_start(host, port)
+	if h.res == nil {
 		failed(h)
 		return
 	}
-	defer posix.freeaddrinfo(res)
-	fd := posix.socket(res.ai_family, .STREAM)
-	if fd < 0 {
-		failed(h)
+	h.pend_until_ns = mono_ns() + 10_000_000_000
+	take_resolve(h)
+}
+
+// A finished lookup: connect to its first address.
+@(private = "file")
+take_resolve :: proc(h: ^Fleet_Host) {
+	r := h.res
+	if r == nil || sync.atomic_load(&r.state) != RES_DONE do return
+	h.res = nil
+	h.n_addrs = r.n
+	copy(h.addrs[:], r.addrs[:r.n])
+	copy(h.lens[:], r.lens[:r.n])
+	copy(h.fams[:], r.fams[:r.n])
+	posix.free(r)
+	h.addr_i = 0
+	connect_next(h)
+}
+
+// Non-blocking connect to the next address of the lookup; every address
+// failed: down (retried with backoff).
+connect_next :: proc(h: ^Fleet_Host) {
+	for ; h.addr_i < h.n_addrs; h.addr_i += 1 {
+		i := h.addr_i
+		fd := posix.socket(h.fams[i], .STREAM)
+		if fd < 0 do continue
+		set_cloexec(fd)
+		set_nonblock(fd, true)
+		if posix.connect(fd, (^posix.sockaddr)(&h.addrs[i]), h.lens[i]) == .OK {
+			set_nonblock(fd, false)
+			established(h, fd)
+			return
+		}
+		if posix.errno() != .EINPROGRESS {
+			posix.close(fd)
+			continue
+		}
+		h.pend_fd = fd
+		h.pend_until_ns = mono_ns() + 3_000_000_000
 		return
 	}
-	set_cloexec(fd)
-	set_nonblock(fd, true)
-	if posix.connect(fd, res.ai_addr, res.ai_addrlen) == .OK {
-		set_nonblock(fd, false)
-		established(h, fd)
-		return
-	}
-	if posix.errno() != .EINPROGRESS {
-		posix.close(fd)
-		failed(h)
-		return
-	}
-	h.pend_fd = fd
-	h.pend_until_ns = mono_ns() + 3_000_000_000
+	failed(h)
+}
+
+// The pending connect failed or timed out: the next address, if any.
+@(private = "file")
+pend_failed :: proc(h: ^Fleet_Host) {
+	if h.pend_fd >= 0 do posix.close(h.pend_fd)
+	h.pend_fd = -1
+	h.addr_i += 1
+	connect_next(h)
 }
 
 @(private = "file")
@@ -161,6 +297,7 @@ established :: proc(h: ^Fleet_Host, fd: posix.FD) {
 		return
 	}
 	h.state = .Live
+	h.live_seen = false
 	h.prefilled = false
 	h.filled = false
 	h.backoff_ms = 0
@@ -179,6 +316,8 @@ schedule :: proc(h: ^Fleet_Host) {
 failed :: proc(h: ^Fleet_Host) {
 	if h.pend_fd >= 0 do posix.close(h.pend_fd)
 	h.pend_fd = -1
+	if h.res != nil do resolve_abandon(h.res)
+	h.res = nil
 	schedule(h)
 }
 
@@ -219,7 +358,7 @@ fleet_handle :: proc(f: ^Fleet, pfds: []posix.pollfd) -> bool {
 			elen := posix.socklen_t(size_of(c.int))
 			posix.getsockopt(h.pend_fd, posix.SOL_SOCKET, .ERROR, &err, &elen)
 			if err != 0 || p.revents & {.ERR, .HUP, .NVAL} != {} {
-				failed(h)
+				pend_failed(h)
 				continue
 			}
 			fd := h.pend_fd
@@ -249,9 +388,23 @@ fleet_tick :: proc(f: ^Fleet) -> bool {
 	changed := false
 	for &h in f.hosts {
 		if h.dup do continue
+		if h.res != nil {
+			take_resolve(&h)
+			if h.res == nil {
+				changed = true
+			} else if t >= h.pend_until_ns {
+				failed(&h) // a lookup that does not finish
+				changed = true
+			}
+		}
 		if h.pend_fd >= 0 && t >= h.pend_until_ns {
-			failed(&h)
+			pend_failed(&h)
 			changed = true
+		}
+		if h.conn != nil && h.have && supports_procs(&h.info) && sat_sub_u64(t, h.top_req_ns) >= 5_000_000_000 {
+			h.top_req_ns = t
+			req := [8]u8{4, 0, 0, 0, 'p', 0, 1, 0} // cpu, n = 1
+			conn_send(h.conn, req[:])
 		}
 		if h.conn != nil {
 			quiet := max(3 * u64(h.interval_s) * 1_000_000_000, 10_000_000_000)
@@ -277,6 +430,8 @@ fleet_timeout_ms :: proc(f: ^Fleet) -> c.int {
 	for &h in f.hosts {
 		if h.reconnect_at_ns != 0 do to = min(to, h.reconnect_at_ns - min(h.reconnect_at_ns, t))
 		if h.pend_fd >= 0 do to = min(to, h.pend_until_ns - min(h.pend_until_ns, t))
+		// a lookup is checked for its answer every 50 ms
+		if h.res != nil do to = min(to, 50_000_000)
 	}
 	return c.int(to / 1_000_000 + 1)
 }
@@ -286,16 +441,23 @@ fleet_gather :: proc(f: ^Fleet, ms: u64) {
 	until := mono_ns() + ms * 1_000_000
 	for mono_ns() < until {
 		done := true
-		for &h in f.hosts do if !h.dup && !(h.have && h.filled) && h.state != .Down do done = false
+		resolving := false
+		for &h in f.hosts {
+			if !h.dup && !(h.live_seen && h.filled) && h.state != .Down do done = false
+			if h.res != nil {
+				take_resolve(&h)
+				resolving = resolving || h.res != nil
+			}
+		}
 		if done do break
 		pfds: [FLEET_MAX_HOSTS]posix.pollfd
 		n := fleet_fds(f, pfds[:])
-		if n == 0 do break
-		posix.poll(&pfds[0], posix.nfds_t(n), 100)
+		if n == 0 && !resolving do break
+		posix.poll(n > 0 ? &pfds[0] : nil, posix.nfds_t(n), resolving ? 20 : 100)
 		fleet_handle(f, pfds[:n])
 		// only pending-connect timeouts here: no reconnects in a dump
 		t := mono_ns()
-		for &h in f.hosts do if h.pend_fd >= 0 && t >= h.pend_until_ns do failed(&h)
+		for &h in f.hosts do if h.pend_fd >= 0 && t >= h.pend_until_ns do pend_failed(&h)
 	}
 }
 
@@ -314,12 +476,31 @@ drain :: proc(f: ^Fleet, h: ^Fleet_Host) {
 			on_live(h, fr.payload)
 		case RESP_RESULT:
 			on_result(h, fr.payload)
+		case RESP_PROCS:
+			on_top(h, fr.payload)
 		case RESP_INFO:
 			tinfo_set(&h.info, string(fr.payload))
 			if iv, ok := tinfo_num(&h.info, "interval").?; ok do h.interval_s = u32(max(1, clamp_usize(iv, 3600)))
 			mark_dup(f, h)
 		}
 	}
+}
+
+@(private = "file")
+on_top :: proc(h: ^Fleet_Host, payload: []u8) {
+	hdr: Procs_Header
+	rows: [1]Proc_Row
+	if procs_parse(string(payload), &hdr, rows[:]) == 0 {
+		h.top_len = 0
+		return
+	}
+	n := len(ucut(rows[0].name, len(h.top_name)))
+	n = min(n, len(h.top_name))
+	// ucut counts characters: keep whole characters within the bytes
+	for n > 0 && n < len(rows[0].name) && rows[0].name[n] & 0xC0 == 0x80 do n -= 1
+	copy(h.top_name[:], rows[0].name[:n])
+	h.top_len = n
+	h.top_cpu = rows[0].cpu
 }
 
 // Ask for the last few minutes so the histories start full.
@@ -421,6 +602,7 @@ on_live :: proc(h: ^Fleet_Host, p: []u8) {
 	}
 	h.last_t = t
 	h.have = true
+	h.live_seen = true
 	push_hist(h)
 }
 
@@ -523,8 +705,58 @@ box_ink :: proc(i: int) -> Ink {
 @(private = "file")
 superscript := [9]string{"¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹"}
 
+// Smallest card that shows CPU, RAM and the info line (border included):
+// below it the view scrolls instead of squeezing the cards.
+CARD_MIN :: 5
+
+// Cards in a grid: cols per row, rows rows in all, vis of them on screen
+// from row first; avail rows for the cards (the rest is the footer).
+// Scrolls when every row does not fit at CARD_MIN.
+Grid :: struct {
+	cols, rows, vis, first, avail: int,
+	footer:                        bool,
+}
+
+grid_scrolls :: proc(g: Grid) -> bool {return g.vis < g.rows}
+grid_max_first :: proc(g: Grid) -> int {return g.rows - g.vis}
+// Height of visible row ri (rows share the space, the first ones get the
+// remainder).
+grid_row_h :: proc(g: Grid, ri: int) -> int {
+	if g.vis == 0 do return 0
+	return g.avail / g.vis + (ri < g.avail % g.vis ? 1 : 0)
+}
+// Hosts above and below the visible rows.
+grid_above :: proc(g: Grid) -> int {return g.first * g.cols}
+grid_below :: proc(g: Grid, n: int) -> int {return max(n - (g.first + g.vis) * g.cols, 0)}
+
+grid_for :: proc(w, h, n, scroll: int) -> Grid {
+	// columns: in a short pane (under 24 rows) the hosts sit side by side, as
+	// many as get 32 columns each, like the host view's strip; otherwise two
+	// on wide screens, or when one column would leave boxes shorter than
+	// their content
+	g := Grid{footer = h >= 12}
+	g.avail = g.footer ? h - 1 : h
+	if n == 0 do g.cols = 1
+	else if h < 24 do g.cols = clamp(w / 32, 1, n)
+	else if n >= 2 && (w >= 160 || (w >= 100 && g.avail / n < 6)) do g.cols = 2
+	else do g.cols = 1
+	g.rows = (n + g.cols - 1) / g.cols
+	g.vis = g.rows
+	if g.rows > 0 && g.avail / g.rows < CARD_MIN {
+		// a short pane that scrolls gets a footer row for the "more" counts
+		if !g.footer && h >= 4 {
+			g.footer = true
+			g.avail = h - 1
+		}
+		g.vis = clamp(g.avail / CARD_MIN, 1, g.rows)
+	}
+	g.first = min(scroll, g.rows - g.vis)
+	return g
+}
+
 // The whole fleet view: boxes in a grid, then the footer (or status).
-fleet_draw :: proc(f: ^Fleet, s: ^Screen, status: string) {
+// Clickable things (cards, the footer's keys and "more" counts) go to hits.
+fleet_draw :: proc(f: ^Fleet, s: ^Screen, status: string, hits: ^Hits) {
 	vis: [FLEET_MAX_HOSTS]^Fleet_Host
 	nv := 0
 	for &h in f.hosts {
@@ -532,45 +764,53 @@ fleet_draw :: proc(f: ^Fleet, s: ^Screen, status: string) {
 		vis[nv] = &h
 		nv += 1
 	}
-	// short panes give the footer row to the boxes
-	footer := s.h >= 12
-	avail_h := footer ? max(s.h - 1, 0) : s.h
-	shown := nv
-	cols := 1
-	if nv == 0 do cols = 1
-	else if s.h < 24 do cols = clamp(s.w / 32, 1, nv)
-	else if nv >= 2 && (s.w >= 160 || (s.w >= 100 && avail_h / nv < 6)) do cols = 2
-	rows := (shown + cols - 1) / max(cols, 1)
-	// drop hosts that do not fit (each box needs 3 rows)
-	for rows > 0 && avail_h / rows < 3 {
-		shown -= min(shown, cols)
-		rows = (shown + cols - 1) / cols
-	}
+	g := grid_for(s.w, s.h, nv, f.scroll)
+	f.grid = g
+	f.scroll = g.first
 	y := 0
-	for ri in 0 ..< rows {
-		bh := avail_h / rows + (ri < avail_h % rows ? 1 : 0)
-		first := ri * cols
-		in_row := min(cols, shown - first)
+	for vi in 0 ..< g.vis {
+		ri := g.first + vi
+		bh := grid_row_h(g, vi)
+		first := ri * g.cols
+		in_row := min(g.cols, nv - first)
 		x := 0
 		for ci in 0 ..< in_row {
 			bw := s.w / in_row + (ci < s.w % in_row ? 1 : 0)
-			host_box(s, Rect{x, y, bw, bh}, vis[first + ci], first + ci)
+			h := vis[first + ci]
+			host_box(s, Rect{x, y, bw, bh}, h, first + ci)
+			if hits != nil do hits_add(hits, x, y, bw, bh, {.Host, h.idx})
 			x += bw
 		}
 		y += bh
 	}
-	if footer {
+	if g.footer {
 		fy := s.h - 1
+		up := grid_above(g)
+		down := grid_below(g, nv)
+		// only while there is something to scroll to; kept in view (the
+		// other hints, or a status message, give way to them)
+		more := [2]Hint{{t = up > 0 ? tprintf("▲ %d more", up) : "", act = {.Nav, int(Nav.Page_Up)}}, {t = down > 0 ? tprintf("▼ %d more", down) : "", act = {.Nav, int(Nav.Page_Down)}}}
 		if len(status) > 0 {
-			scr_text(s, 0, fy, status, st(T().available.e), s.w)
+			segs := [3]Hint{{t = status, st = st(T().available.e)}, more[0], more[1]}
+			hint_line(s, fy, s.w, segs[:], 1, hits)
 		} else {
-			more := shown < nv ? tprintf(" · +%d not shown", nv - shown) : ""
-			t := tprintf("q quits · f host view · 1-%d open a host · %d hosts%s", max(min(len(f.hosts), 9), 1), nv, more)
-			scr_text(s, 0, fy, t, ST_DIM, s.w)
+			segs := [7]Hint {
+				{t = "q quits"},
+				{t = "f host view", act = {.Key, 'f'}},
+				{t = tprintf("1-%d open a host", max(min(len(f.hosts), 9), 1))},
+				{t = tprintf("%d hosts", nv)},
+				// past the fleet's FLEET_MAX_HOSTS: counted, never shown
+				{t = f.extra > 0 ? tprintf("+%d not shown", f.extra) : ""},
+				more[0],
+				more[1],
+			}
+			hint_line(s, fy, s.w, segs[:], len(segs) - 2, hits)
 		}
 	}
 	bt_paint_theme(s)
 }
+
+fleet_state_label :: proc(h: ^Fleet_Host) -> (string, bool) {return state_label(h)}
 
 @(private = "file")
 state_label :: proc(h: ^Fleet_Host) -> (string, bool) {
@@ -578,6 +818,7 @@ state_label :: proc(h: ^Fleet_Host) -> (string, bool) {
 	switch h.state {
 	case .Live:
 		if !h.have do return "loading…", false
+		if !h.live_seen do return "reconnected · waiting…", true
 		age := (t - min(t, h.last_frame_ns)) / 1_000_000_000
 		if age > 2 * u64(h.interval_s) do return tprintf("%ds ago", age), true
 		return "live", false
@@ -773,7 +1014,7 @@ ram_row :: proc(g: Reg, d: ^Tui_Dir) {
 @(private = "file")
 info_row :: proc(g: Reg, h: ^Fleet_Host) {
 	d := h.dir
-	parts: [4]string
+	parts: [5]string
 	np := 0
 	rx, tx: f64
 	any_net := false
@@ -809,6 +1050,11 @@ info_row :: proc(g: Reg, h: ^Fleet_Host) {
 	}
 	if l, ok := dir_get(d, "load1").?; ok {
 		parts[np] = tprintf("load %s", ff(l, 1))
+		np += 1
+	}
+	// the busiest process (its name hidden at privacy 2)
+	if cpu, ok := h.top_cpu.?; ok && h.top_len > 0 {
+		parts[np] = tui_privacy >= 2 ? tprintf("top %s%%", ff(cpu, 0)) : tprintf("top %s %s%%", string(h.top_name[:h.top_len]), ff(cpu, 0))
 		np += 1
 	}
 	x := 0

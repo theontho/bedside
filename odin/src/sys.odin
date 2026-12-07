@@ -355,6 +355,9 @@ sat_add_u64 :: proc(a, b: u64) -> u64 {
 	r, o := intrinsics.overflow_add(a, b)
 	return o ? max(u64) : r
 }
+sat_sub_u64 :: #force_inline proc(a, b: u64) -> u64 {
+	return a > b ? a - b : 0
+}
 
 // The longest prefix of s of at most max bytes that does not end in the
 // middle of a UTF-8 sequence.
