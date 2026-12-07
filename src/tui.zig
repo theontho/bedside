@@ -194,6 +194,109 @@ const Mode = enum { live, h1, d1, w1, mo1 };
 const mode_span = [_]i64{ 0, 3600, 86400, 7 * 86400, 30 * 86400 };
 const mode_name = [_][]const u8{ "live", "1h", "1d", "1w", "1mo" };
 
+/// What a cached layout depends on; any change re-plans from scratch.
+pub const LayoutKey = struct { w: usize = 0, h: usize = 0, host: usize = 0, np: usize = 0, ng: usize = 0, style: u8 = 0 };
+
+/// Sticky panel layout: graph height `gh` and the column of each panel are
+/// chosen once per key (size, host, panel set, style). A panel whose height
+/// changes by a line (a power part crossing its threshold, an n/a value) never
+/// moves to the other column: when the cached layout no longer fits, `gh`
+/// shrinks first, and only if even gh = 0 does not fit are panels reassigned.
+pub const Layout = struct {
+    valid: bool = false,
+    key: LayoutKey = .{},
+    gh: usize = 0,
+    side: [16]u1 = @splat(0),
+
+    /// `ctx.measure(gh, heights) usize` fills panel heights for a graph height
+    /// and returns the panel count. Returns the panel count; heights are left
+    /// for the chosen `gh`.
+    pub fn plan(l: *Layout, key: LayoutKey, rows: usize, ncol: usize, ctx: anytype, heights: []usize) usize {
+        if (l.valid and std.meta.eql(l.key, key)) {
+            var gh = l.gh;
+            while (true) {
+                const np = ctx.measure(gh, heights);
+                if (np != key.np) break;
+                if (l.body(heights[0..np], ncol) + 2 <= rows) {
+                    l.gh = gh;
+                    return np;
+                }
+                if (gh == 0) break;
+                gh -= 1;
+            }
+        }
+        var gh: usize = std.math.clamp(rows / 3, 8, 30);
+        var np: usize = 0;
+        while (true) : (gh -= 1) {
+            np = ctx.measure(gh, heights);
+            const b = if (ncol == 1) App.sum(heights[0..np]) else App.twoColHeight(heights[0..np]);
+            if (b + 2 <= rows or gh == 0) break;
+        }
+        var hl: usize = 0;
+        var hr: usize = 0;
+        for (heights[0..np], 0..) |x, i| {
+            if (ncol == 1 or hl <= hr) {
+                l.side[i] = 0;
+                hl += x;
+            } else {
+                l.side[i] = 1;
+                hr += x;
+            }
+        }
+        l.gh = gh;
+        l.key = key;
+        l.valid = true;
+        return np;
+    }
+
+    fn body(l: *const Layout, h: []const usize, ncol: usize) usize {
+        var t = [2]usize{ 0, 0 };
+        for (h, 0..) |x, i| t[if (ncol == 1) 0 else l.side[i]] += x;
+        return @max(t[0], t[1]);
+    }
+};
+
+test "layout stays put when panel heights fluctuate" {
+    // Greedy assignment flips between these two height sets (L R L R vs
+    // L R R L); the sticky layout must not.
+    const Ctx = struct {
+        frame: *usize,
+        pub fn measure(c_: @This(), gh: usize, out: []usize) usize {
+            const a = [_]usize{ 10, 10, 5, 5 };
+            const b = [_]usize{ 10, 9, 5, 5 };
+            const src = if (c_.frame.* % 2 == 0) a else b;
+            for (src, 0..) |x, i| out[i] = x + gh;
+            return src.len;
+        }
+    };
+    var frame: usize = 0;
+    const ctx = Ctx{ .frame = &frame };
+    var l = Layout{};
+    var h: [16]usize = undefined;
+    const key = LayoutKey{ .w = 160, .h = 50, .np = 4 };
+    _ = l.plan(key, 50, 2, ctx, &h);
+    const side0 = l.side;
+    const gh0 = l.gh;
+    // precondition: a fresh plan of frame 1 would assign differently
+    frame = 1;
+    var fresh = Layout{};
+    _ = fresh.plan(key, 50, 2, ctx, &h);
+    try std.testing.expect(!std.mem.eql(u1, side0[0..4], fresh.side[0..4]));
+    for (0..20) |i| {
+        frame = i;
+        _ = l.plan(key, 50, 2, ctx, &h);
+        try std.testing.expectEqualSlices(u1, side0[0..4], l.side[0..4]);
+        try std.testing.expectEqual(gh0, l.gh);
+    }
+    // too tight for the cached gh: shrink gh, keep the columns
+    _ = l.plan(key, 2 + 15 + 2 * gh0 - 2, 2, ctx, &h);
+    try std.testing.expectEqualSlices(u1, side0[0..4], l.side[0..4]);
+    try std.testing.expect(l.gh < gh0);
+    // a new terminal size re-plans
+    _ = l.plan(.{ .w = 100, .h = 50, .np = 4 }, 50, 2, ctx, &h);
+    try std.testing.expectEqual(@as(usize, 100), l.key.w);
+}
+
 pub const App = struct {
     gpa: Allocator,
     cfg: *config.Config,
@@ -241,6 +344,9 @@ pub const App = struct {
     wake: [2]c.fd_t = .{ -1, -1 },
     frames: u64 = 0,
     bytes_out: u64 = 0,
+    layout: Layout = .{},
+    /// Single-column (narrow) layout this frame: compact per-core numbers.
+    narrow: bool = false,
 
     fn setStatus(app: *App, comptime f: []const u8, args: anytype) void {
         const s = std.fmt.bufPrint(&app.status_msg, f, args) catch "";
@@ -832,15 +938,19 @@ pub const App = struct {
         const rows = s.h;
         const ncol: usize = if (cols < 84) 1 else 2;
         const colw: usize = if (ncol == 1) @min(cols, 72) else (cols - 3) / 2;
-        // graphs grow with the space: the tallest that still fits
-        var gh: usize = std.math.clamp(rows / 3, 8, 30);
+        app.narrow = ncol == 1;
         var heights: [16]usize = undefined;
-        var np: usize = 0;
-        while (true) : (gh -= 1) {
-            np = app.panels(.{ .scr = s, .x = 0, .w = colw, .y = 0, .dry = true }, gh, &heights);
-            const body = if (ncol == 1) sum(heights[0..np]) else twoColHeight(heights[0..np]);
-            if (body + 2 <= rows or gh == 0) break;
-        }
+        const ctx = struct {
+            app: *App,
+            p0: P,
+            pub fn measure(c_: @This(), gh: usize, out: []usize) usize {
+                return c_.app.panels(c_.p0, gh, out);
+            }
+        }{ .app = app, .p0 = .{ .scr = s, .x = 0, .w = colw, .y = 0, .dry = true } };
+        var gd: [max_gpus]GpuDesc = undefined;
+        const key = LayoutKey{ .w = cols, .h = rows, .host = app.host_i, .np = ctx.measure(0, &heights), .ng = app.gpus(&gd), .style = 0 };
+        const np = app.layout.plan(key, rows, ncol, ctx, &heights);
+        const gh = app.layout.gh;
         // header
         const d = app.derive(&app.dir);
         app.header(d, if (ncol == 1) colw else cols);
@@ -855,17 +965,13 @@ pub const App = struct {
         } else {
             var yl: usize = 1;
             var yr: usize = 1;
-            var hl: usize = 0;
-            var hr: usize = 0;
             for (0..np) |pi| {
-                if (hl <= hr) {
+                if (app.layout.side[pi] == 0) {
                     _ = app.panel(pi, .{ .scr = s, .x = 0, .w = colw, .y = yl, .dry = false }, gh);
                     yl += heights[pi];
-                    hl += heights[pi];
                 } else {
                     _ = app.panel(pi, .{ .scr = s, .x = colw + 3, .w = colw, .y = yr, .dry = false }, gh);
                     yr += heights[pi];
-                    hr += heights[pi];
                 }
             }
             const bottom = @max(yl, yr);
@@ -1105,6 +1211,30 @@ pub const App = struct {
         return app.mode != .live and app.z.n > 0;
     }
 
+    /// Narrow layouts: per-core percentages only, as compact numbers that
+    /// wrap ("51 50 │ 72 53 ..."), with the E|P separator before core `brk`.
+    fn coreNumbers(p: *P, cores: []const f64, brk: ?usize) void {
+        var x: usize = 0;
+        for (cores, 0..) |v, i| {
+            var nb: [8]u8 = undefined;
+            const pct: u32 = @intFromFloat(@round(std.math.clamp(v, 0, 100)));
+            const t = std.fmt.bufPrint(&nb, "{d}", .{pct}) catch "";
+            const sep = brk != null and brk.? == i and i > 0;
+            const need = (if (x > 0) @as(usize, 1) else 0) + (if (sep) @as(usize, 2) else 0) + t.len;
+            if (x > 0 and x + need > p.w) {
+                p.nl();
+                x = 0;
+            }
+            if (x > 0) x += 1;
+            if (sep) {
+                p.put(x, 0x2502, Style.dim_);
+                x += 2;
+            }
+            x += p.txt(x, t, pctColor(v));
+        }
+        p.nl();
+    }
+
     fn coreStrip(p: *P, cores: []const f64, h: usize, groups: ?[2]usize) void {
         const n = cores.len;
         if (n == 0) return;
@@ -1225,7 +1355,7 @@ pub const App = struct {
             const ch: usize = if (gh == 0) 1 else if (gh <= 4) 2 else 3;
             var groups: ?[2]usize = null;
             if (app.info.num("cores.e")) |e| groups = .{ @intFromFloat(e), nc - @as(usize, @intFromFloat(e)) };
-            coreStrip(p, cores_buf[0..nc], ch, groups);
+            if (app.narrow) coreNumbers(p, cores_buf[0..nc], if (groups) |g| g[0] else null) else coreStrip(p, cores_buf[0..nc], ch, groups);
             var top: usize = 0;
             var hot: usize = 0;
             for (cores_buf[0..nc], 0..) |v, i| {
