@@ -322,6 +322,8 @@ pub const Daemon = struct {
     /// process panel: scanned every tick while a client asked within 10 s
     procs: procs_mod.Scanner,
     procs_until_ns: u64 = 0,
+    /// CPU package power over the current scan window (energy split)
+    procs_w: procs_mod.PowerMean = .{},
 
     pub fn init(d: *Daemon, gpa: Allocator, cfg: *config.Config) !void {
         d.* = .{
@@ -461,11 +463,18 @@ pub const Daemon = struct {
         try d.col.sample(&d.sample);
         if (d.plug) |*p| p.sample(&d.sample);
         if (d.jobs) |*j| j.tick(t, &d.col) catch |e| sys.eprint("vitals: jobs: {s}\n", .{@errorName(e)});
-        // processes: every tick while asked, but at most every 2 s (a scan
-        // reads a few files per process: ~5 ms for 600 processes)
-        if (sys.monoNs() < d.procs_until_ns and sys.monoNs() -| d.procs.last_ns >= procs_period - 100 * std.time.ns_per_ms) d.procs.scan(sys.monoNs(), d.cpuWatts());
+        // processes: while asked, every 2 s, or 4 s on hosts with many
+        // processes (procs.nextPeriod; a scan reads a file or two per
+        // process: ~5 ms for 600 processes)
+        if (sys.monoNs() < d.procs_until_ns) {
+            d.procs_w.add(d.cpuWatts());
+            if (d.procs.due(sys.monoNs(), 100 * std.time.ns_per_ms)) d.procs.scan(sys.monoNs(), d.procs_w.take(d.cpuWatts()));
+        }
         // nobody is asking any more: drop the kept /proc fds and old readings
-        if (sys.monoNs() >= d.procs_until_ns and d.procs.last_ns != 0) d.procs.reset();
+        if (sys.monoNs() >= d.procs_until_ns and d.procs.last_ns != 0) {
+            d.procs.reset();
+            d.procs_w = .{};
+        }
         try d.db.append(t, d.sample.vals.items);
         d.sample_ns_total += sys.monoNs() - t0;
         d.ticks += 1;
@@ -495,8 +504,6 @@ pub const Daemon = struct {
         d.server.reap();
     }
 
-    const procs_period = 2 * std.time.ns_per_s;
-
     /// CPU package power for the Linux per-process energy estimate.
     fn cpuWatts(d: *Daemon) ?f64 {
         for ([_][]const u8{ "p.pkg", "p.apu.cpu" }) |name| {
@@ -521,10 +528,11 @@ pub const Daemon = struct {
         if (key == .net) d.procs.wantNet(now);
         if (now >= d.procs_until_ns or d.procs.last_ns == 0) {
             d.procs.reset();
+            d.procs_w = .{};
             d.procs.scan(now, d.cpuWatts());
-        } else if (now -| d.procs.last_ns >= procs_period) {
-            // a second request before the next tick: fresh rates
-            d.procs.scan(now, d.cpuWatts());
+        } else if (d.procs.due(now, 0)) {
+            // a request before the next tick: fresh rates
+            d.procs.scan(now, d.procs_w.take(d.cpuWatts()));
         }
         d.procs_until_ns = sys.monoNs() + 10 * std.time.ns_per_s;
         const args = if (std.mem.eql(u8, d.cfg.proc_args, "all")) true else if (std.mem.eql(u8, d.cfg.proc_args, "none")) false else !cl.tcp;
