@@ -85,6 +85,9 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 | `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA, `aN` AMD, `m0` Apple |
 | `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale` or `vpn` (WireGuard) |
 | `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used` / `fs.<label>.size` (MiB) |
+| `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
+| `boot` | `1795946074` | boot time, Unix seconds (uptime = sample time − boot) |
+| `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
 | `rapl` | `helper` | how CPU package power is read: `direct`, `helper`, `helper-legacy` |
 | `note.rapl` | text | why CPU power is unavailable |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
@@ -105,7 +108,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` | % | 1 | split (`iow` Linux only) |
 | `cpu.e`, `cpu.p` | % | 1 | Apple efficiency / performance clusters |
 | `c.N` | % | 1 | per logical CPU |
-| `load1` | | 100 | 1-minute load average |
+| `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
+| `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`; every 5 s) |
 | `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux) |
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
@@ -119,7 +123,9 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
+| `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.agpu`, `t.ssd`, `t.batt` | °C | 1 | |
+| `t.c.N` | °C | 1 | per logical CPU, from Intel coretemp "Core K" (every 5 s); absent on AMD k10temp and macOS |
 | `gN.u`, `gN.mu` | % | 1 | NVIDIA GPU / memory controller utilization |
 | `gN.mem`, `gN.memt` | MiB | 1 | VRAM used / total |
 | `gN.pw` | W | 10 | board power |

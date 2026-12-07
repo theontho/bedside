@@ -85,6 +85,8 @@ pub fn unitOf(name: []const u8) Unit {
     const ew = std.mem.endsWith;
     if (sw(u8, name, "p.")) return .watts;
     if (sw(u8, name, "t.") or ew(u8, name, ".temp")) return .celsius;
+    if (sw(u8, name, "n.") and (ew(u8, name, ".rxtot") or ew(u8, name, ".txtot"))) return .mib;
+    if (eql(u8, name, "cpu.mhz")) return .mhz;
     if (sw(u8, name, "n.") or (sw(u8, name, "d.") and (ew(u8, name, ".r") or ew(u8, name, ".w")))) return .kibps;
     if (sw(u8, name, "d.") and ew(u8, name, ".u")) return .pct;
     if (sw(u8, name, "mem.") or sw(u8, name, "swap.used") or sw(u8, name, "swap.total") or sw(u8, name, "zram.") or eql(u8, name, "arc.size")) return .mib;
@@ -92,7 +94,7 @@ pub fn unitOf(name: []const u8) Unit {
     if (sw(u8, name, "g") and (ew(u8, name, ".pw") or ew(u8, name, ".pl"))) return .watts;
     if (sw(u8, name, "g") and ew(u8, name, ".t")) return .celsius;
     if (sw(u8, name, "g") and (ew(u8, name, ".sm") or ew(u8, name, ".mclk"))) return .mhz;
-    if (eql(u8, name, "load1")) return .load;
+    if (eql(u8, name, "load1") or eql(u8, name, "load5") or eql(u8, name, "load15")) return .load;
     if (sw(u8, name, "cpu") or sw(u8, name, "c.") or sw(u8, name, "psi.") or eql(u8, name, "arc.hit") or ew(u8, name, ".u") or ew(u8, name, ".mu") or eql(u8, name, "batt")) return .pct;
     return .count;
 }
@@ -132,6 +134,9 @@ test "registry and units" {
     try std.testing.expectEqual(Unit.pct, unitOf("c.3"));
     try std.testing.expectEqual(Unit.watts, unitOf("p.pkg"));
     try std.testing.expectEqual(Unit.kibps, unitOf("n.eth0.rx"));
+    try std.testing.expectEqual(Unit.mib, unitOf("n.eth0.rxtot"));
+    try std.testing.expectEqual(Unit.mhz, unitOf("cpu.mhz"));
+    try std.testing.expectEqual(Unit.celsius, unitOf("t.c.3"));
     try std.testing.expectEqual(Unit.mib, unitOf("g0.mem"));
     try std.testing.expectEqual(Unit.watts, unitOf("g0.pw"));
 }

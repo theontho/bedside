@@ -242,8 +242,45 @@ pub fn parseMmStat(text: []const u8) ?[3]u64 {
 }
 
 pub fn parseLoad1(text: []const u8) ?f64 {
+    return (parseLoad(text) orelse return null)[0];
+}
+
+/// 1, 5 and 15-minute load averages from /proc/loadavg.
+pub fn parseLoad(text: []const u8) ?[3]f64 {
     var f = fields(text);
-    return std.fmt.parseFloat(f64, f.next() orelse return null) catch null;
+    var out: [3]f64 = undefined;
+    for (&out) |*o| o.* = std.fmt.parseFloat(f64, f.next() orelse return null) catch return null;
+    return out;
+}
+
+/// "btime N" from /proc/stat: boot time in Unix seconds.
+pub fn parseBtime(text: []const u8) ?i64 {
+    var it = lines(text);
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "btime ")) return parseI64(line[6..]);
+    }
+    return null;
+}
+
+/// Average "cpu MHz" over the processors listed in /proc/cpuinfo.
+pub fn parseCpuinfoMhz(text: []const u8) ?f64 {
+    var it = lines(text);
+    var sum: f64 = 0;
+    var n: usize = 0;
+    while (it.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "cpu MHz")) continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        sum += std.fmt.parseFloat(f64, std.mem.trim(u8, line[colon + 1 ..], " \t")) catch continue;
+        n += 1;
+    }
+    return if (n > 0) sum / @as(f64, @floatFromInt(n)) else null;
+}
+
+/// coretemp label "Core 7" -> 7.
+pub fn coreLabel(label: []const u8) ?u32 {
+    const l = std.mem.trim(u8, label, " \n");
+    if (!std.mem.startsWith(u8, l, "Core ")) return null;
+    return std.fmt.parseInt(u32, l[5..], 10) catch null;
 }
 
 /// APU power split from an amdgpu gpu_metrics v2.x table (watts).
@@ -392,6 +429,12 @@ test "parsePressure, vmstat, arcstats, mm_stat, load" {
     try testing.expectEqual(@as(u64, 10), a.misses);
     try testing.expectEqual(@as(u64, 4096), parseMmStat("4096 1024 2048 0 2048 0 0 0 0\n").?[0]);
     try testing.expectApproxEqAbs(@as(f64, 2.5), parseLoad1("2.50 1.00 0.50 2/300 1234\n").?, 1e-9);
+    const l = parseLoad("2.50 1.00 0.50 2/300 1234\n").?;
+    try testing.expectApproxEqAbs(@as(f64, 0.5), l[2], 1e-9);
+    try testing.expectEqual(@as(?i64, 1700000000), parseBtime("cpu 1 2 3\nbtime 1700000000\nprocesses 5\n"));
+    try testing.expectApproxEqAbs(@as(f64, 3000), parseCpuinfoMhz("processor\t: 0\ncpu MHz\t\t: 2000.000\nprocessor\t: 1\ncpu MHz\t\t: 4000.000\n").?, 1e-9);
+    try testing.expectEqual(@as(?u32, 7), coreLabel("Core 7\n"));
+    try testing.expectEqual(@as(?u32, null), coreLabel("Package id 0\n"));
 }
 
 test "diskstats and net/dev" {

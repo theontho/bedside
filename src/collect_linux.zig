@@ -32,7 +32,11 @@ const Name = struct {
 };
 
 const DiskState = struct { name: Name = .{}, r: u32 = 0, w: u32 = 0, u: u32 = 0, prev: ?[3]u64 = null, seen: bool = false };
-const NetState = struct { name: Name = .{}, kind: Name = .{}, rx: u32 = 0, tx: u32 = 0, prev: ?[2]u64 = null, seen: bool = false };
+const NetState = struct { name: Name = .{}, kind: Name = .{}, rx: u32 = 0, tx: u32 = 0, rxt: u32 = 0, txt: u32 = 0, prev: ?[2]u64 = null, seen: bool = false };
+/// CPU frequency and per-core temperatures change slowly and some of their
+/// reads cost an IPI per CPU, so they are read every 5 s and held.
+const medium_ns = 5 * std.time.ns_per_s;
+const max_coretemps = 128;
 const TempState = struct { name: Name = .{}, fd: c.fd_t = -1, id: u32 = 0, last: ?i64 = null };
 const AmdState = struct {
     dev: Name = .{},
@@ -290,6 +294,20 @@ pub const Linux = struct {
     last_slow: u64 = 0,
     fs: fsmod.Fs = .{},
     cpu_name: Name = .{},
+    boot_time: ?i64 = null,
+    // CPU frequency: scaling_cur_freq per CPU (kHz), else /proc/cpuinfo
+    freq_fds: [max_cores]c.fd_t = @splat(-1),
+    nfreq: usize = 0,
+    fd_cpuinfo: c.fd_t = -1,
+    mhz_last: ?f64 = null,
+    last_medium: u64 = 0,
+    // Intel coretemp "Core K" sensors mapped to logical CPUs (t.c.N)
+    ct_fds: [max_coretemps]c.fd_t = @splat(-1),
+    nct: usize = 0,
+    ct_last: [max_coretemps]?i64 = @splat(null),
+    ct_of_cpu: [max_cores]i16 = @splat(-1),
+    ct_ids: [max_cores]u32 = undefined,
+    ct_scanned: bool = false,
     shared: Shared = .{},
     // fixed ids
     id: struct {
@@ -299,6 +317,9 @@ pub const Linux = struct {
         iow: u32,
         nice: u32,
         load1: u32,
+        load5: u32,
+        load15: u32,
+        mhz: u32,
         run: u32,
         blk: u32,
         forks: u32,
@@ -346,6 +367,7 @@ pub const Linux = struct {
         l.fd_arc = sys.openRead("/proc/spl/kstat/zfs/arcstats") catch -1;
         try l.registerFixed();
         l.readCpuName();
+        try l.openFreq();
         l.nv = nvml_mod.Nvml.load();
         if (l.nv) |*nv| {
             _ = nv.read(0, true);
@@ -381,6 +403,8 @@ pub const Linux = struct {
         l.id.iow = try r.add("cpu.iow", 1);
         l.id.nice = try r.add("cpu.nice", 1);
         l.id.load1 = try r.add("load1", 100);
+        l.id.load5 = try r.add("load5", 100);
+        l.id.load15 = try r.add("load15", 100);
         l.id.run = try r.add("procs.run", 1);
         l.id.blk = try r.add("procs.blk", 1);
         l.id.forks = try r.add("forks", 1);
@@ -408,7 +432,80 @@ pub const Linux = struct {
         }
     }
 
+    fn openFreq(l: *Linux) !void {
+        var i: usize = 0;
+        while (i < max_cores) : (i += 1) {
+            var pb: [96]u8 = undefined;
+            const fd = sys.openRead(sys.fmtz(&pb, "/sys/devices/system/cpu/cpu{d}/cpufreq/scaling_cur_freq", .{i}) catch break) catch break;
+            l.freq_fds[i] = fd;
+            l.nfreq += 1;
+        }
+        if (l.nfreq == 0) {
+            l.fd_cpuinfo = sys.openRead("/proc/cpuinfo") catch -1;
+            if (l.fd_cpuinfo < 0) return;
+        }
+        l.id.mhz = try l.reg.add("cpu.mhz", 1);
+    }
+
+    fn readMhz(l: *Linux) ?f64 {
+        if (l.nfreq > 0) {
+            var sum: f64 = 0;
+            var n: usize = 0;
+            for (l.freq_fds[0..l.nfreq]) |fd| {
+                const v = readNum(fd) orelse continue;
+                sum += @floatFromInt(v);
+                n += 1;
+            }
+            return if (n > 0) sum / @as(f64, @floatFromInt(n)) / 1000 else null;
+        }
+        const text = l.readFd(l.fd_cpuinfo) orelse return null;
+        return parse.parseCpuinfoMhz(text);
+    }
+
+    /// Map coretemp "Core K" inputs of package P to the logical CPUs whose
+    /// topology says (package P, core K). AMD k10temp has no per-core value.
+    fn scanCoreTemps(l: *Linux, hw: []const u8) !void {
+        var pb: [256]u8 = undefined;
+        var lb: [128]u8 = undefined;
+        // package index from the device name "coretemp.P"
+        var pkg: u32 = 0;
+        const n = c.readlink(sys.fmtz(&pb, "/sys/class/hwmon/{s}/device", .{hw}) catch return, &lb, lb.len);
+        if (n > 0) {
+            const target = lb[0..@intCast(n)];
+            const base = target[(std.mem.lastIndexOfScalar(u8, target, '/') orelse 0) + 1 ..];
+            if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot| pkg = std.fmt.parseInt(u32, base[dot + 1 ..], 10) catch 0;
+        }
+        var k: usize = 1;
+        while (k < 256) : (k += 1) {
+            var vb: [32]u8 = undefined;
+            const label = sys.readSmall(sys.fmtz(&pb, "/sys/class/hwmon/{s}/temp{d}_label", .{ hw, k }) catch break, &vb) orelse {
+                if (k > 2) break;
+                continue;
+            };
+            const core = parse.coreLabel(label) orelse continue;
+            if (l.nct == max_coretemps) return;
+            const fd = sys.openRead(sys.fmtz(&pb, "/sys/class/hwmon/{s}/temp{d}_input", .{ hw, k }) catch continue) catch continue;
+            const slot = l.nct;
+            l.ct_fds[slot] = fd;
+            l.nct += 1;
+            var cpu: usize = 0;
+            while (cpu < max_cores) : (cpu += 1) {
+                var tb: [16]u8 = undefined;
+                const cid = sys.readSmall(sys.fmtz(&pb, "/sys/devices/system/cpu/cpu{d}/topology/core_id", .{cpu}) catch break, &tb) orelse break;
+                const pid = sys.readSmall(sys.fmtz(&pb, "/sys/devices/system/cpu/cpu{d}/topology/physical_package_id", .{cpu}) catch break, &tb) orelse "0";
+                if ((parse.parseU64(std.mem.trim(u8, cid, " \n")) orelse 999999) != core) continue;
+                if ((parse.parseU64(std.mem.trim(u8, pid, " \n")) orelse 0) != pkg) continue;
+                l.ct_of_cpu[cpu] = @intCast(slot);
+                l.ct_ids[cpu] = try l.reg.addFmt(1, "t.c.{d}", .{cpu});
+            }
+        }
+    }
+
     fn readCpuName(l: *Linux) void {
+        if (sys.openRead("/proc/stat")) |fd| {
+            defer sys.close(fd);
+            if (sys.preadAll(fd, l.buf[0..65536])) |text| l.boot_time = parse.parseBtime(text) else |_| {}
+        } else |_| {}
         const fd = sys.openRead("/proc/cpuinfo") catch return;
         defer sys.close(fd);
         const text = sys.preadAll(fd, l.buf[0..16384]) catch return;
@@ -429,6 +526,7 @@ pub const Linux = struct {
         try l.scanDisks();
         try l.scanNets();
         try l.scanTemps();
+        l.ct_scanned = true; // coretemp inputs are fixed; map them once
         try l.scanZram();
         try l.scanAmd();
     }
@@ -491,6 +589,8 @@ pub const Linux = struct {
                 n.kind.set(kind);
                 n.rx = try l.reg.addFmt(1, "n.{s}.rx", .{name});
                 n.tx = try l.reg.addFmt(1, "n.{s}.tx", .{name});
+                n.rxt = try l.reg.addFmt(1, "n.{s}.rxtot", .{name});
+                n.txt = try l.reg.addFmt(1, "n.{s}.txtot", .{name});
                 l.nnets += 1;
                 break :blk n;
             };
@@ -527,6 +627,7 @@ pub const Linux = struct {
                 try l.addTemp("cpu", sys.fmtz(&ib, "/sys/class/hwmon/{s}/temp1_input", .{hw}) catch continue);
             } else if (std.mem.eql(u8, name, "coretemp")) {
                 try l.addTemp("cpu", sys.fmtz(&ib, "/sys/class/hwmon/{s}/temp1_input", .{hw}) catch continue);
+                if (!l.ct_scanned) try l.scanCoreTemps(hw);
             } else if (std.mem.eql(u8, name, "nvme")) {
                 var lb: [256]u8 = undefined;
                 var dev_name: []const u8 = "";
@@ -696,7 +797,11 @@ pub const Linux = struct {
             if (l.forks_prev) |fp| if (dt > 0) s.setF(id.forks, 1, parse.sig(@as(f64, @floatFromInt(st.forks -| fp)) / dt, 2));
             l.forks_prev = st.forks;
         }
-        if (l.readFd(l.fd_load)) |text| if (parse.parseLoad1(text)) |v| s.setF(id.load1, 100, v);
+        if (l.readFd(l.fd_load)) |text| if (parse.parseLoad(text)) |v| {
+            s.setF(id.load1, 100, v[0]);
+            s.setF(id.load5, 100, v[1]);
+            s.setF(id.load15, 100, v[2]);
+        };
         mark(5, &pt);
 
         // PSI: % of the interval stalled (exact, from the total= counters)
@@ -795,6 +900,8 @@ pub const Linux = struct {
                     s.setF(ns.tx, 1, parse.sig(@as(f64, @floatFromInt(n.tx - p[1])) / 1024 / dt, 2));
                 };
                 ns.prev = .{ n.rx, n.tx };
+                s.set(ns.rxt, @intCast(n.rx >> 20));
+                s.set(ns.txt, @intCast(n.tx >> 20));
             }
         }
         mark(8, &pt);
@@ -808,6 +915,17 @@ pub const Linux = struct {
             }
             if (t.last) |v| s.set(t.id, v);
         }
+        const medium_tick = now_ns - l.last_medium >= medium_ns;
+        if (medium_tick) {
+            l.last_medium = now_ns;
+            for (l.ct_fds[0..l.nct], 0..) |fd, k| l.ct_last[k] = if (readSigned(fd)) |v| @divFloor(v + 500, 1000) else null;
+            if (l.nfreq > 0 or l.fd_cpuinfo >= 0) l.mhz_last = l.readMhz();
+        }
+        if (l.nct > 0) for (l.ct_of_cpu[0..@min(l.ncores, max_cores)], 0..) |slot, cpu| {
+            if (slot < 0) continue;
+            if (l.ct_last[@intCast(slot)]) |v| s.set(l.ct_ids[cpu], v);
+        };
+        if (l.mhz_last) |v| s.setF(id.mhz, 1, v);
 
         mark(0, &pt);
         // RAPL
@@ -910,13 +1028,18 @@ pub const Linux = struct {
         try out.bytes("os=linux\n");
         try l.fs.info(out);
         try out.bytes(try std.fmt.bufPrint(&tmp, "cpu={s}\ncores={d}\n", .{ l.cpu_name.get(), l.ncores }));
+        if (l.boot_time) |b| try out.bytes(try std.fmt.bufPrint(&tmp, "boot={d}\n", .{b}));
         if (l.nv) |*nv| for (0..nv.n) |i| {
             try out.bytes(try std.fmt.bufPrint(&tmp, "gpu.g{d}={s}\n", .{ i, nv.devName(i) }));
         };
         for (l.amd[0..l.namd], 0..) |a, i| {
             try out.bytes(try std.fmt.bufPrint(&tmp, "gpu.a{d}={s}\n", .{ i, if (a.apu) "Radeon (integrated)" else "Radeon" }));
         }
-        for (l.nets[0..l.nnets]) |n| try out.bytes(try std.fmt.bufPrint(&tmp, "if.{s}={s}\n", .{ n.name.get(), n.kind.get() }));
+        for (l.nets[0..l.nnets]) |n| {
+            try out.bytes(try std.fmt.bufPrint(&tmp, "if.{s}={s}\n", .{ n.name.get(), n.kind.get() }));
+            var ab: [32]u8 = undefined;
+            if (sys.ipv4Of(n.name.get(), &ab)) |a| try out.bytes(try std.fmt.bufPrint(&tmp, "addr.{s}={s}\n", .{ n.name.get(), a }));
+        }
         if (l.rapl.problem.len > 0 and l.rapl.mode == .none) try out.bytes(try std.fmt.bufPrint(&tmp, "note.rapl={s}\n", .{l.rapl.problem}));
         if (l.rapl.mode == .helper) try out.bytes(if (l.rapl.legacy) "rapl=helper-legacy\n" else "rapl=helper\n");
         if (l.rapl.mode == .direct) try out.bytes("rapl=direct\n");

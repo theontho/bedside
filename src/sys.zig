@@ -273,6 +273,35 @@ pub fn hostname(buf: []u8) []const u8 {
     return s;
 }
 
+const IfAddrsC = extern struct {
+    next: ?*IfAddrsC,
+    name: [*:0]const u8,
+    flags: c_uint,
+    addr: ?*const [16]u8,
+    netmask: ?*anyopaque,
+    ifu: ?*anyopaque,
+    data: ?*anyopaque,
+};
+const getifaddrs_c = @extern(*const fn (*?*IfAddrsC) callconv(.c) c_int, .{ .name = "getifaddrs" });
+const freeifaddrs_c = @extern(*const fn (?*IfAddrsC) callconv(.c) void, .{ .name = "freeifaddrs" });
+
+/// First IPv4 address of interface `name` as dotted text, or null.
+pub fn ipv4Of(name: []const u8, buf: []u8) ?[]const u8 {
+    var head: ?*IfAddrsC = null;
+    if (getifaddrs_c(&head) != 0) return null;
+    defer freeifaddrs_c(head);
+    var it = head;
+    while (it) |ifa| : (it = ifa.next) {
+        if (!std.mem.eql(u8, std.mem.sliceTo(ifa.name, 0), name)) continue;
+        const a = ifa.addr orelse continue;
+        // sockaddr_in: BSD has (len u8, family u8), Linux (family u16 LE)
+        const fam = if (is_macos) a[1] else a[0];
+        if (fam != 2) continue;
+        return std.fmt.bufPrint(buf, "{d}.{d}.{d}.{d}", .{ a[4], a[5], a[6], a[7] }) catch null;
+    }
+    return null;
+}
+
 /// Buffered stdout writer for CLI output (no std.Io dependency).
 pub const Out = struct {
     fd: c.fd_t = 1,

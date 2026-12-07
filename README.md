@@ -35,13 +35,15 @@ q quits · live · +/- zoom · ←→ scroll · j jobs · tab host · 1s
 
 **Linux** (every second; sensors and slow NVML fields every 10 s; processes
 every 30 s):
-- CPU: total, per core, and the user/system/iowait/nice split; load; PSI
-  pressure.
+- CPU: total, per core, and the user/system/iowait/nice split; 1/5/15-minute
+  load; mean frequency and per-core temperatures (Intel coretemp) every 5 s;
+  PSI pressure.
 - Memory split like macOS: app, wired (unreclaimable kernel memory:
   SUnreclaim, kernel stacks, page tables, per-CPU), compressed (zram), cache
   and free; swap and zram; ZFS ARC.
 - Devices: disk I/O (read/write rate, busy %), space per filesystem
-  (`fs.<label>.used/size`, one entry per device, ZFS pool or APFS container), and network. Tailscale is reported separately; virtual
+  (`fs.<label>.used/size`, one entry per device, ZFS pool or APFS container,
+  with the disks underneath it), and network rates and totals since boot. Tailscale is reported separately; virtual
   interfaces are skipped.
 - Temperatures.
 - NVIDIA GPUs through NVML, loaded with dlopen: utilization, memory, power,
@@ -52,10 +54,11 @@ every 30 s):
 - Process count and coding-agent process counts.
 
 **macOS** (every 2 s, no sudo):
-- CPU per core with efficiency/performance cluster averages.
+- CPU per core with efficiency/performance cluster averages; 1/5/15-minute
+  load.
 - Memory as Activity Monitor computes it, split into app, wired, compressed,
   cached files and free, and swap.
-- Wi-Fi, Ethernet and Tailscale traffic, separately.
+- Wi-Fi, Ethernet and Tailscale traffic, separately, with totals since boot.
 - Disks.
 - From IOReport: CPU, GPU, ANE and DRAM power, and GPU utilization.
 - GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics).

@@ -14,6 +14,7 @@ const builtin = @import("builtin");
 const sys = @import("sys.zig");
 const series = @import("series.zig");
 const codec = @import("codec.zig");
+const c = sys.c;
 
 const Registry = series.Registry;
 const Sample = series.Sample;
@@ -39,6 +40,7 @@ const Entry = struct {
     label: Str = .{},
     mount: Str = .{},
     key: Str = .{}, // device / pool / container identity
+    devs: Str = .{}, // underlying block devices (Linux), comma-separated
     used_id: u32 = 0,
     size_id: u32 = 0,
     used_mib: ?i64 = null,
@@ -80,6 +82,7 @@ pub const Fs = struct {
         for (f.entries[0..f.n]) |e| {
             if (!e.seen) continue;
             try out.bytes(try std.fmt.bufPrint(&tmp, "fs.{s}={s}\n", .{ e.label.get(), e.mount.get() }));
+            if (e.devs.len > 0) try out.bytes(try std.fmt.bufPrint(&tmp, "fs.{s}.dev={s}\n", .{ e.label.get(), e.devs.get() }));
         }
     }
 
@@ -126,6 +129,7 @@ pub const Fs = struct {
                 e.label.set(label);
                 e.used_id = try reg.addFmt(1, "fs.{s}.used", .{label});
                 e.size_id = try reg.addFmt(1, "fs.{s}.size", .{label});
+                if (comptime sys.is_linux) linuxDevs(m.key, m.zfs_pool != null, &e.devs);
                 f.n += 1;
                 break :blk e;
             };
@@ -246,6 +250,76 @@ fn listLinux(out: []Mnt, store: [][96]u8) []Mnt {
         n += 1;
     }
     return out[0..n];
+}
+
+/// Block devices (as in the `d.<d>` series) under a filesystem: partitions
+/// map to their disk, device-mapper/md devices to their slaves, and a ZFS
+/// pool to the disks whose udev record says zfs_member with the pool label.
+fn linuxDevs(key: []const u8, is_zfs: bool, out: *Str) void {
+    out.len = 0;
+    if (is_zfs) {
+        var it = sys.DirIter.open("/sys/class/block") orelse return;
+        defer it.close();
+        while (it.next()) |name| {
+            var pb: [256]u8 = undefined;
+            var db: [32]u8 = undefined;
+            const dev = sys.readSmall(sys.fmtz(&pb, "/sys/class/block/{s}/dev", .{name}) catch continue, &db) orelse continue;
+            var ub: [4096]u8 = undefined;
+            const fd = sys.openRead(sys.fmtz(&pb, "/run/udev/data/b{s}", .{std.mem.trim(u8, dev, " \n")}) catch continue) catch continue;
+            defer sys.close(fd);
+            const text = sys.preadAll(fd, &ub) catch continue;
+            if (std.mem.indexOf(u8, text, "E:ID_FS_TYPE=zfs_member\n") == null) continue;
+            var lb: [128]u8 = undefined;
+            const want = std.fmt.bufPrint(&lb, "E:ID_FS_LABEL={s}\n", .{key}) catch continue;
+            if (std.mem.indexOf(u8, text, want) == null) continue;
+            addDisk(out, name);
+        }
+        return;
+    }
+    if (!std.mem.startsWith(u8, key, "/dev/")) return;
+    var kb: [256]u8 = undefined;
+    var rb: [4096]u8 = undefined;
+    const real = c.realpath(sys.z(&kb, key) catch return, &rb) orelse return;
+    const rs = std.mem.sliceTo(real, 0);
+    leaves(out, rs[(std.mem.lastIndexOfScalar(u8, rs, '/') orelse 0) + 1 ..], 0);
+}
+
+fn leaves(out: *Str, name: []const u8, depth: usize) void {
+    if (depth > 4) return;
+    var pb: [256]u8 = undefined;
+    var it = sys.DirIter.open(std.fmt.bufPrint(&pb, "/sys/class/block/{s}/slaves", .{name}) catch return);
+    var any = false;
+    if (it) |*d| {
+        defer d.close();
+        while (d.next()) |sl| {
+            any = true;
+            var nb: [64]u8 = undefined;
+            const n = std.fmt.bufPrint(&nb, "{s}", .{sl}) catch continue;
+            leaves(out, n, depth + 1);
+        }
+    }
+    if (!any) addDisk(out, name);
+}
+
+/// Append the whole disk of block device `name` (a partition's parent).
+fn addDisk(out: *Str, name: []const u8) void {
+    var pb: [256]u8 = undefined;
+    var disk = name;
+    var lb: [512]u8 = undefined;
+    if (sys.exists(sys.fmtz(&pb, "/sys/class/block/{s}/partition", .{name}) catch return)) {
+        const n = c.readlink(sys.fmtz(&pb, "/sys/class/block/{s}", .{name}) catch return, &lb, lb.len);
+        if (n > 0) {
+            const t = lb[0..@intCast(n)];
+            const last = std.mem.lastIndexOfScalar(u8, t, '/') orelse return;
+            const prev = std.mem.lastIndexOfScalar(u8, t[0..last], '/') orelse return;
+            disk = t[prev + 1 .. last];
+        }
+    }
+    var it = std.mem.splitScalar(u8, out.get(), ',');
+    while (it.next()) |x| if (std.mem.eql(u8, x, disk)) return;
+    var tmp: [96]u8 = undefined;
+    const s = if (out.len == 0) std.fmt.bufPrint(&tmp, "{s}", .{disk}) catch return else std.fmt.bufPrint(&tmp, "{s},{s}", .{ out.get(), disk }) catch return;
+    out.set(s);
 }
 
 // ------------------------------------------------------------------ macOS

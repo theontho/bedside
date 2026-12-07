@@ -54,6 +54,8 @@ const Net = struct {
     index: u32 = 0,
     rx: u32 = 0,
     tx: u32 = 0,
+    rxt: u32 = 0,
+    txt: u32 = 0,
     prev: ?[2]u64 = null,
     seen: bool = false,
 };
@@ -162,6 +164,8 @@ pub const Mac = struct {
         cpu_e: u32,
         cpu_p: u32,
         load1: u32,
+        load5: u32,
+        load15: u32,
         mtotal: u32,
         mavail: u32,
         mused: u32,
@@ -229,6 +233,8 @@ pub const Mac = struct {
             .cpu_e = try reg.add("cpu.e", 1),
             .cpu_p = try reg.add("cpu.p", 1),
             .load1 = try reg.add("load1", 100),
+            .load5 = try reg.add("load5", 100),
+            .load15 = try reg.add("load15", 100),
             .mtotal = try reg.add("mem.total", 1),
             .mavail = try reg.add("mem.avail", 1),
             .mused = try reg.add("mem.used", 1),
@@ -432,6 +438,8 @@ pub const Mac = struct {
             n.kind.set(kind);
             n.rx = m.reg.addFmt(1, "n.{s}.rx", .{name}) catch continue;
             n.tx = m.reg.addFmt(1, "n.{s}.tx", .{name}) catch continue;
+            n.rxt = m.reg.addFmt(1, "n.{s}.rxtot", .{name}) catch continue;
+            n.txt = m.reg.addFmt(1, "n.{s}.txtot", .{name}) catch continue;
             m.nnets += 1;
         }
     }
@@ -510,7 +518,11 @@ pub const Mac = struct {
         mark(0, &pt);
         m.sampleCpu(s);
         var la: [3]f64 = undefined;
-        if (d.getloadavg(&la, 1) == 1) s.setF(m.id.load1, 100, la[0]);
+        if (d.getloadavg(&la, 3) == 3) {
+            s.setF(m.id.load1, 100, la[0]);
+            s.setF(m.id.load5, 100, la[1]);
+            s.setF(m.id.load15, 100, la[2]);
+        }
         mark(1, &pt);
         m.sampleMem(s, dt);
         mark(2, &pt);
@@ -643,6 +655,8 @@ pub const Mac = struct {
                     s.setF(n.tx, 1, parse.sig(@as(f64, @floatFromInt(e.obytes - p[1])) / 1024 / dt, 2));
                 };
                 n.prev = .{ e.ibytes, e.obytes };
+                s.set(n.rxt, @intCast(e.ibytes >> 20));
+                s.set(n.txt, @intCast(e.obytes >> 20));
             }
         }
     }
@@ -828,8 +842,15 @@ pub const Mac = struct {
         try m.fs.info(out);
         try out.bytes(try std.fmt.bufPrint(&tmp, "cpu={s}\ncores={d}\n", .{ m.cpu_name.get(), m.ncores }));
         if (m.n_e > 0) try out.bytes(try std.fmt.bufPrint(&tmp, "cores.e={d}\n", .{m.n_e}));
+        var bt: [2]i64 = .{ 0, 0 }; // struct timeval
+        var bl: usize = @sizeOf(@TypeOf(bt));
+        if (d.sysctlbyname("kern.boottime", &bt, &bl, null, 0) == 0 and bt[0] > 0) try out.bytes(try std.fmt.bufPrint(&tmp, "boot={d}\n", .{bt[0]}));
         if (m.ior != null) try out.bytes(try std.fmt.bufPrint(&tmp, "gpu.m0={s} GPU\n", .{m.cpu_name.get()}));
-        for (m.nets[0..m.nnets]) |n| try out.bytes(try std.fmt.bufPrint(&tmp, "if.{s}={s}\n", .{ n.name.get(), n.kind.get() }));
+        for (m.nets[0..m.nnets]) |n| {
+            try out.bytes(try std.fmt.bufPrint(&tmp, "if.{s}={s}\n", .{ n.name.get(), n.kind.get() }));
+            var ab: [32]u8 = undefined;
+            if (sys.ipv4Of(n.name.get(), &ab)) |a| try out.bytes(try std.fmt.bufPrint(&tmp, "addr.{s}={s}\n", .{ n.name.get(), a }));
+        }
         if (m.ior == null) try out.bytes("note.power=IOReport unavailable\n");
     }
 };
