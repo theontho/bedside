@@ -161,6 +161,15 @@ minutes on connect. A host listed twice (the local socket and its tailnet
 address) is shown once. `1`–`9` opens that host in the normal view; `f`
 goes back. `--dump WxH --fleet` renders it as text.
 
+### Privacy for screenshots
+
+`p` cycles the privacy level (also `--privacy 1|2`); the footer shows it.
+Level 1 hides host names and IP addresses: hosts become `host 1`, `host 2`
+… by tab order, in every view including fleet and status messages. Level 2
+also hides hardware and OS identity: CPU and GPU models, network interface
+names, and disk/volume names (`disk1`, `vol1`). Job labels in the jobs view
+are not masked.
+
 ### btop-style view
 
 The default view is modelled on [btop](https://github.com/aristocratos/btop)

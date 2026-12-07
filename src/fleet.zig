@@ -31,6 +31,7 @@ pub const Host = struct {
     addr: []const u8,
     /// App host index (the key that opens this host in the main view).
     idx: usize,
+    pbuf: [24]u8 = undefined,
     conn: ?proto.Conn = null,
     /// non-blocking connect in progress
     pend_fd: c.fd_t = -1,
@@ -56,8 +57,8 @@ pub const Host = struct {
     h_ram: Hist = .{},
     h_watts: Hist = .{},
 
-    fn label(h: *const Host) []const u8 {
-        return h.info.get("host") orelse h.name;
+    fn label(h: *Host) []const u8 {
+        return tui.masked(&h.pbuf, 1, "host ", h.idx + 1, h.info.get("host") orelse h.name);
     }
 };
 
@@ -711,7 +712,7 @@ fn hostBox(s: *Screen, r: Rect, h: *Host, i: usize) void {
     };
     if (sl.t.len > 0 and end > x + ulen(sl.t) + 3) _ = tagR(s, r, end, 0, col, &.{.{ .t = sl.t, .st = if (sl.warn) warnSt() else gtext() }});
     // bottom border: CPU model
-    if (h.info.get("cpu")) |model| if (r.h > 2) {
+    if (h.info.get("cpu")) |model| if (r.h > 2 and tui.privacy < 2) {
         const ml = @min(model.len, r.w -| 8);
         if (ml > 4) _ = tag(s, r, 2, r.h - 1, col, &.{.{ .t = model[0..ml], .st = gtext() }});
     };

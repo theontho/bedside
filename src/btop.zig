@@ -918,7 +918,7 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
     frame(s, pr, T().div_line);
     const pin = (Reg{ .s = s, .r = pr }).sub(1, 1, pr.w -| 2, pr.h -| 2);
     {
-        const model = app.info.get("cpu") orelse "CPU";
+        const model = app.cpuModel();
         var fb: [24]u8 = undefined;
         const freq: []const u8 = if (!btheme.opts.cpu_freq) "" else if (d.get("cpu.mhz")) |m| (if (m >= 1000) fmt(&fb, "{d:.1} GHz", .{m / 1000}) else fmt(&fb, "{d:.0} MHz", .{m})) else "";
         const fw = if (freq.len > 0) ulen(freq) + 3 else 0;
@@ -1556,11 +1556,14 @@ fn diskBox(app: *App, r: Rect) void {
         if (need <= in.r.h) break;
     }
     var y: usize = 0;
-    for (ents[0..n]) |*e| {
+    for (ents[0..n], 0..) |*e, ei| {
         if (y >= in.r.h) break;
         const g = in.sub(0, y, in.r.w, e.rows(mode));
         y += e.rows(mode);
-        diskEntry(app, g, e, mode);
+        var ec = e.*;
+        var mb: [16]u8 = undefined;
+        if (e.kind != .swap) ec.label = tui.masked(&mb, 2, "disk", ei + 1, e.label);
+        diskEntry(app, g, &ec, mode);
     }
 }
 
@@ -1682,10 +1685,10 @@ fn netBox(app: *App, r: Rect) void {
     {
         var x: usize = 2 + tagWidth(&.{.{ .t = "net", .st = plain }});
         var kb: [64]u8 = undefined;
-        const ip = if (best.len > 0) app.info.get(fmt(&kb, "addr.{s}", .{best})) orelse "" else "";
+        const ip = if (best.len > 0 and tui.privacy == 0) app.info.get(fmt(&kb, "addr.{s}", .{best})) orelse "" else "";
         x += tag(s, r, x, 0, col, &.{.{ .t = ip, .st = titleSt() }}, false);
         var end = r.w - 1;
-        end -|= tagR(s, r, end, 0, col, &.{.{ .t = best, .st = titleSt() }}, false);
+        if (tui.privacy < 2) end -|= tagR(s, r, end, 0, col, &.{.{ .t = best, .st = titleSt() }}, false);
         const sync_st: Style = if (app.net_sync) titleSt() else inactive();
         if (end > x + 8) _ = tagR(s, r, end, 0, col, &.{ .{ .t = "s", .st = hiSt() }, .{ .t = "ync", .st = sync_st } }, false);
     }
@@ -2074,4 +2077,39 @@ test "host switch A -> B -> A: never A's data under B, cached A marked with age"
         try testing.expect(!screenHas(&app.scr, "cached"));
         // and A must survive the next round trip (save it again)
     };
+}
+
+test "privacy modes hide names, then hardware" {
+    const gpa = testing.allocator;
+    var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try fakeApp(gpa, &cfg, false);
+    defer freeApp(app);
+    defer tui.privacy = 0;
+    for ([_]tui.Style_{ .btop, .classic }) |sty| {
+        app.style = sty;
+        for ([_][2]usize{ .{ 200, 55 }, .{ 120, 40 }, .{ 60, 40 }, .{ 160, 12 } }) |sz| {
+            try app.scr.resize(sz[0], sz[1]);
+            for ([_]u8{ 0, 1, 2 }) |lvl| {
+                tui.privacy = lvl;
+                app.scr.clear();
+                app.draw();
+                // the names are there to hide in the first place
+                if (lvl == 0 and sty == .btop and sz[0] == 200) {
+                    try testing.expect(screenHas(&app.scr, "gpu-box"));
+                    try testing.expect(screenHas(&app.scr, "Ryzen"));
+                }
+                if (lvl >= 1) {
+                    try testing.expect(!screenHas(&app.scr, "gpu-box"));
+                    try testing.expect(!screenHas(&app.scr, "192.168"));
+                }
+                if (lvl >= 2) {
+                    try testing.expect(!screenHas(&app.scr, "Ryzen"));
+                    try testing.expect(!screenHas(&app.scr, "RTX"));
+                    try testing.expect(!screenHas(&app.scr, "models"));
+                    try testing.expect(!screenHas(&app.scr, "nvme"));
+                }
+            }
+        }
+    }
 }

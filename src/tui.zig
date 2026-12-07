@@ -436,6 +436,7 @@ pub const App = struct {
     /// A connection attempt is in progress (painted as "connecting to …").
     connecting: bool = false,
     connect_ns: u64 = 0,
+    priv_host: [24]u8 = undefined,
     // automatic reconnection: when the daemon connection drops, goes silent
     // or cannot be made, retry with backoff (1 s doubling to 10 s); while the
     // local daemon is down, sample locally and keep retrying
@@ -587,9 +588,9 @@ pub const App = struct {
             const wait = app.scheduleReconnect();
             if (app.host_i == 0) {
                 app.startLocal() catch {};
-                app.setStatus("no daemon on {s}: sampling locally, retrying in {d}s", .{ h.addr, wait });
+                app.setStatus("no daemon on {s}: sampling locally, retrying in {d}s", .{ if (privacy >= 1) "this host" else h.addr, wait });
             } else {
-                app.setStatus("cannot connect to {s} ({s}); retrying in {d}s (r now)", .{ h.name, h.addr, wait });
+                if (privacy >= 1) app.setStatus("cannot connect to {s}; retrying in {d}s (r now)", .{ app.hostName(), wait }) else app.setStatus("cannot connect to {s} ({s}); retrying in {d}s (r now)", .{ h.name, h.addr, wait });
                 if (!app.have_data) {
                     app.info.set("");
                     app.dir.reset(0) catch {};
@@ -1261,6 +1262,10 @@ pub const App = struct {
                 },
                 's', 'S' => app.net_sync = !app.net_sync,
                 'f', 'F' => app.toggleFleet(),
+                'p', 'P' => {
+                    privacy = (privacy + 1) % 3;
+                    app.layout.valid = false;
+                },
                 '1'...'9' => {
                     const idx: usize = k - '1';
                     // in the fleet view a number opens that host
@@ -1433,7 +1438,11 @@ pub const App = struct {
     }
 
     pub fn hostName(app: *App) []const u8 {
-        return app.info.get("host") orelse app.hosts.items[app.host_i].name;
+        return masked(&app.priv_host, 1, "host ", app.host_i + 1, app.info.get("host") orelse app.hosts.items[app.host_i].name);
+    }
+    /// The CPU model, or "CPU" at privacy 2.
+    pub fn cpuModel(app: *App) []const u8 {
+        return if (privacy >= 2) "CPU" else app.info.get("cpu") orelse "CPU";
     }
 
     fn header(app: *App, d: Derived, w: usize) void {
@@ -1471,7 +1480,12 @@ pub const App = struct {
         const hosts_hint: []const u8 = if (app.hosts.items.len > 1) " · tab host" else "";
         const sty: []const u8 = if (app.style == .btop) "b classic" else "b btop";
         const sync_hint: []const u8 = if (app.style == .btop) (if (app.net_sync) " · s unsync" else " · s sync") else "";
-        const txt = std.fmt.bufPrint(&b, "q quits · {s}{s} · +/- zoom · ←→ scroll · {s}{s} · j jobs{s} · {d}s", .{ m, off, sty, sync_hint, hosts_hint, app.interval_s }) catch "";
+        const priv: []const u8 = switch (privacy) {
+            0 => " · p privacy",
+            1 => " · p privacy:names",
+            else => " · p privacy:all",
+        };
+        const txt = std.fmt.bufPrint(&b, "q quits · {s}{s} · +/- zoom · ←→ scroll · {s}{s} · j jobs{s}{s} · {d}s", .{ m, off, sty, sync_hint, hosts_hint, priv, app.interval_s }) catch "";
         _ = s.text(0, y, txt, Style.dim_, w);
     }
 
@@ -1791,7 +1805,7 @@ pub const App = struct {
 
     fn cpuPanel(app: *App, p: *P, gh: usize) void {
         const d = &app.dir;
-        section(p, app.info.get("cpu") orelse "CPU");
+        section(p, app.cpuModel());
         const rw = rightWidth(p.w);
         var tb: [16]u8 = undefined;
         const temp: []const u8 = if (d.get("t.cpu")) |t| std.fmt.bufPrint(&tb, "{d:.0}°C", .{t}) catch "" else "";
@@ -1881,7 +1895,7 @@ pub const App = struct {
     fn gpuPanel(app: *App, p: *P, gh: usize, g: GpuDesc, gi: usize) void {
         const d = &app.dir;
         const pre = g.prefix[0..g.plen];
-        section(p, g.name);
+        section(p, if (privacy >= 2) "GPU" else g.name);
         const rw = rightWidth(p.w);
         var kb: [32]u8 = undefined;
         var tb: [16]u8 = undefined;
@@ -2014,6 +2028,7 @@ pub const App = struct {
         for (d.names) |name| if (std.mem.startsWith(u8, name, "d.") and std.mem.endsWith(u8, name, ".u")) {
             lw = @max(lw, @min(name.len - 4, 10));
         };
+        var disk_i: usize = 0;
         for (d.names) |name| {
             if (!std.mem.startsWith(u8, name, "d.") or !std.mem.endsWith(u8, name, ".u")) continue;
             const dn = name[2 .. name.len - 2];
@@ -2025,8 +2040,12 @@ pub const App = struct {
             var b2: [16]u8 = undefined;
             var rb: [48]u8 = undefined;
             const right = std.fmt.bufPrint(&rb, "▼{s} ▲{s}", .{ human(&b1, r * 1024, ""), human(&b2, w * 1024, "") }) catch "";
-            barLine(p, dn[0..@min(dn.len, lw)], u, right, @max(rw, ulen(right)), null, lw);
+            disk_i += 1;
+            var mb: [16]u8 = undefined;
+            const shown = masked(&mb, 2, "disk", disk_i, dn);
+            barLine(p, shown[0..@min(shown.len, lw)], u, right, @max(rw, ulen(right)), null, lw);
         }
+        var vol_i: usize = 0;
         // space
         for (d.names) |name| {
             if (!std.mem.startsWith(u8, name, "fs.") or !std.mem.endsWith(u8, name, ".size")) continue;
@@ -2038,7 +2057,10 @@ pub const App = struct {
             var b2: [16]u8 = undefined;
             var rb: [40]u8 = undefined;
             const right = std.fmt.bufPrint(&rb, "{s}/{s}", .{ human(&b1, used * 1048576, ""), human(&b2, size * 1048576, "") }) catch "";
-            barLine(p, lbl[0..@min(lbl.len, lw)], if (size > 0) 100 * used / size else null, right, @max(rw, ulen(right)), null, lw);
+            vol_i += 1;
+            var vb: [16]u8 = undefined;
+            const vl = masked(&vb, 2, "vol", vol_i, lbl);
+            barLine(p, vl[0..@min(vl.len, lw)], if (size > 0) 100 * used / size else null, right, @max(rw, ulen(right)), null, lw);
         }
         return true;
     }
@@ -2236,5 +2258,15 @@ pub var dump_jobs: bool = false;
 /// --dump-ansi: the dump keeps its colours (truecolor SGR per style change)
 pub var dump_ansi: bool = false;
 pub var style_override: ?[]const u8 = null;
+/// Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names and
+/// IP addresses ("host 2", tab number); 2 also hides hardware and OS
+/// identity: CPU/GPU models, interface, disk and volume names.
+pub var privacy: u8 = 0;
+
+/// `real`, or "prefix N" when privacy is at least `level`.
+pub fn masked(buf: []u8, level: u8, prefix: []const u8, n: usize, real: []const u8) []const u8 {
+    if (privacy < level) return real;
+    return std.fmt.bufPrint(buf, "{s}{d}", .{ prefix, n }) catch prefix;
+}
 /// --fleet: start in the fleet view
 pub var fleet_start: bool = false;

@@ -16,6 +16,8 @@ const usage =
     \\usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
     \\       vitals --version | --help
     \\              [--style btop|classic]                   TUI look (b toggles it; config: style)
+    \\              [--privacy 1|2]                          for screenshots: 1 hides host names and
+    \\                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)
     \\              [--fleet]                                every host at once (f toggles it)
     \\       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
     \\       vitals status                                     daemon and storage status
@@ -66,7 +68,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     // reject unknown options rather than ignoring them (an unknown flag used
     // to fall through to the TUI, which then ran without a terminal)
     {
-        const with_value = [_][]const u8{ "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--until", "--zoom", "-n" };
+        const with_value = [_][]const u8{ "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n" };
         const flags = [_][]const u8{ "--jobs", "--json", "--wall", "--csv", "--fleet" };
         var i: usize = 0;
         while (i < args.list.len) : (i += 1) {
@@ -113,6 +115,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (args.opt("--zoom")) |z| tui.dump_zoom = std.fmt.parseInt(u8, z, 10) catch 0;
         tui.dump_jobs = args.flag("--jobs");
         tui.style_override = args.opt("--style");
+        if (args.opt("--privacy")) |pv| tui.privacy = @min(2, std.fmt.parseInt(u8, pv, 10) catch 1);
         tui.fleet_start = args.flag("--fleet");
         try tui.main(gpa, &cfg, args.opt("--host"));
     } else if (eql(u8, cmd, "daemon")) {
