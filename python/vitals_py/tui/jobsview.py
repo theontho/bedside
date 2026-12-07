@@ -248,7 +248,7 @@ class View:
                 break
             s.text(0, y, r.name(), T.BOLD, name_w)
             x = name_w + 1
-            who = _fit(f"{r.as_} {r.lease}", 256)
+            who = util.fmt_cut(f"{r.as_} {r.lease}", 256)
             s.text(x, y, who, T.DIM, max(w - x, 0))
             wall = dur(r.wall)
             if w > len(wall):

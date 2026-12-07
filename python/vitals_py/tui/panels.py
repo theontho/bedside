@@ -289,16 +289,21 @@ def proc_box(app: App, r: Rect) -> None:
             break
     fixed = sum(wc[1] for k, wc in enumerate(want) if on[k])
     name_w = max(W - fixed, 0)
-    # header row
+    # header row, laid out as the rows are: without the pid column the name
+    # comes first
     x = 0
     hs = btop.title_st()
+    prog = "Program  Command" if (A.privacy == 0 and any_args and name_w >= 18) else "Program"
+    if not on[0]:
+        inr.text(0, 0, prog, hs)
+        x = name_w
     for k, (c, cw, _o) in enumerate(want):
         if not on[k]:
             continue
         if c == PID:
             inr.text_r(x + cw - 1, 0, "Pid", hs)
             x += cw
-            inr.text(x, 0, "Program  Command" if (A.privacy == 0 and any_args and name_w >= 18) else "Program", hs)
+            inr.text(x, 0, prog, hs)
             x += name_w
             continue
         if c == USER:
@@ -318,9 +323,6 @@ def proc_box(app: App, r: Rect) -> None:
         else:
             inr.text_r(x + cw, 0, label, btop.hi_st() if _is_sort_col(c, pv.key) else hs)
         x += cw
-    if not on[0]:
-        # no pid column: the name header starts at 0
-        inr.text(0, 0, "Program", hs)
     # rows
     y = 1
     ri = pv.scroll
@@ -583,7 +585,7 @@ def sensors_box(app: App, r: Rect) -> None:
             gg = inr.sub(cx * cw, 0, cw - 1, H)
             ent = ents[e]
             val = unit_text(ent)
-            label = f"{sp.name} {k + 1}" if A.privacy >= 2 else ent.label
+            label = util.fmt_cut(f"{sp.name} {k + 1}", 32) if A.privacy >= 2 else ent.label
             room = max(gg.r.w - (ulen(val) + 1), 0)
             gg.text(0, cy, ucut(label, room), btop.PLAIN)
             gg.text_r(gg.r.w, cy, val, _value_style(ent))

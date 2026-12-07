@@ -50,6 +50,11 @@ def pct_color(p: float | None) -> int:
     return T.fgc(T.GREEN)
 
 
+# bytes kept of a status line message (a longer one: its first 509 bytes on
+# a character boundary, then "…")
+STATUS_MAX = 512
+
+
 def _fit(s: str, cap: int) -> str:
     """bufPrint into a cap-byte buffer: "?" when it does not fit."""
     return s if len(s) <= cap or len(s.encode("utf-8", "surrogateescape")) <= cap else "?"
@@ -1073,8 +1078,8 @@ class App:
         return hc.saved
 
     def set_status(self, s: str) -> None:
-        self.status_msg = util.utf8_prefix(s.encode("utf-8", "surrogateescape"), 128).decode("utf-8", "surrogateescape") \
-            if len(s.encode("utf-8", "surrogateescape")) <= 128 else ""
+        # cut, not dropped: "cannot connect to …" must show for a long address
+        self.status_msg = util.fmt_cut(s, STATUS_MAX)
 
     # ------------------------------------------------------------ connection
 
@@ -2056,6 +2061,10 @@ class App:
         self.vmax = 0
         self.vpage = 0
         self.procs_on_screen = False
+        # the boxes drawn below ask again: none shown (classic, jobs, fleet,
+        # `o`, too small) means no process or sensor requests
+        self.pv.want_procs = False
+        self.pv.want_sensors = False
         tiny = (s.w < 16 or s.h < 2) if (self.style == BTOP and not self.show_jobs) else (s.w < 20 or s.h < 5)
         if tiny:
             s.text(0, 0, "vitals: too small", T.DIM, s.w)

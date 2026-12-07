@@ -408,7 +408,7 @@ class Fleet:
                 iv = h.info.num("interval")
                 if iv is not None:
                     h.interval_s = max(1, util.clamp_usize(iv, 3600))
-                self.mark_dup(h)
+                self.mark_dups()
                 if h.conn is None:
                     return
 
@@ -455,25 +455,33 @@ class Fleet:
             push_hist(h)
         h.filled = True
 
-    def mark_dup(self, h: Host) -> None:
-        name = h.info.get("host")
-        if name is None:
-            return
-        for o in self.hosts:
-            if o is h:
-                break
-            if o.dup:
+    def mark_dups(self) -> None:
+        """Hide every host that reports the same name as an earlier, visible
+        one. Run over all hosts after each info frame, so the earlier entry
+        wins whichever host answers first."""
+        for i, h in enumerate(self.hosts):
+            if h.dup:
                 continue
-            on = o.info.get("host")
-            if on is None:
+            name = h.info.get("host")
+            if name is None:
                 continue
-            if on == name:
-                h.dup = True
-                if h.conn is not None:
-                    h.conn.close()
-                h.conn = None
-                h.state = IDLE
-                return
+            for o in self.hosts[:i]:
+                if o.dup:
+                    continue
+                if o.info.get("host") == name:
+                    # hidden for good: drop its connection, and a reconnect
+                    # in progress (its info is kept from the last connection)
+                    h.dup = True
+                    if h.conn is not None:
+                        h.conn.close()
+                    h.conn = None
+                    if h.pend is not None:
+                        h.pend.close()
+                    h.pend = None
+                    h.res = None  # an abandoned lookup is dropped with its thread
+                    h.reconnect_at_ns = 0
+                    h.state = IDLE
+                    break
 
 
 def on_directory(h: Host, p: bytes) -> None:

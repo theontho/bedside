@@ -845,3 +845,99 @@ class SlotsFastPathTest(unittest.TestCase):
             walk(b, s0, iv, vals, sc, 5)
             x, y = a.series[0], b.series[0]
             self.assertEqual((x.n, x.mn, x.mx, x.sm, x.scale), (y.n, y.mn, y.mx, y.sm, y.scale))
+
+
+class ZigFixes2Test(Saved):
+    """The behaviour zig-fixes2 asks the ports to copy."""
+
+    def test_fmt_cut(self) -> None:
+        from vitals_py.util import fmt_cut
+        self.assertEqual(fmt_cut("abc 12", 10), "abc 12")
+        self.assertEqual(fmt_cut("0123456789", 10), "0123456789")
+        self.assertEqual(fmt_cut("0123456789a", 10), "0123456…")
+        self.assertEqual(fmt_cut("abcdef" + "é" * 3, 10), "abcdef…")
+        self.assertEqual(fmt_cut("€" * 4, 10), "€€…")
+        self.assertEqual(fmt_cut("abc", 2), "a")
+
+    def test_long_status_cut_not_dropped(self) -> None:
+        app = fake_app()
+        addr = "/private/var/folders/xy/" + "d" * 120 + "/T/vitals-parity/host-unknown/vitals.sock"
+        app.set_status(f"cannot connect to nope ({addr}); retrying in 1s (r now)")
+        self.assertTrue(app.status_msg.endswith("retrying in 1s (r now)"))
+        app.set_status("cannot connect to " + "€" * 300)
+        b = app.status_msg.encode()
+        self.assertTrue(A.STATUS_MAX - 6 < len(b) <= A.STATUS_MAX)
+        self.assertTrue(app.status_msg.endswith("€…"))
+
+    def test_leaving_btop_stops_requests(self) -> None:
+        app = fake_app()
+        fake_panels(app)
+        app.scr.resize(200, 55)
+        app.draw()
+        self.assertTrue(app.pv.want_procs and app.pv.want_sensors)
+        app.style = A.CLASSIC
+        app.draw()
+        self.assertFalse(app.pv.want_procs or app.pv.want_sensors)
+        app.style = A.BTOP
+        app.draw()
+        self.assertTrue(app.pv.want_procs)
+        app.show_jobs = True
+        app.draw()
+        self.assertFalse(app.pv.want_procs or app.pv.want_sensors)
+        app.show_jobs = False
+        app.panels_flip = True
+        app.draw()
+        self.assertFalse(app.pv.want_procs or app.pv.want_sensors)
+        app.panels_flip = False
+        app.draw()
+        self.assertTrue(app.pv.want_procs)
+        app.scr.resize(10, 1)
+        app.draw()
+        self.assertFalse(app.pv.want_procs or app.pv.want_sensors)
+
+    def test_narrow_proc_header_lines_up(self) -> None:
+        app = fake_app()
+        fake_panels(app)
+        for w in (22, 28, 30, 34, 36, 40, 60):
+            app.scr.resize(w, 12)
+            app.scr.clear()
+            panels.proc_box(app, btop.Rect(0, 0, w, 12))
+            head, row = row_text(app.scr, 1), row_text(app.scr, 2)
+            self.assertEqual(head.index("Cpu%"), row.index("99.5"), w)
+            self.assertEqual(head.index("Program"), row.index("sshd-session"), w)
+
+    def test_duplicates_independent_of_order(self) -> None:
+        hosts = [config.Host("local", "/x"), config.Host("mac", "/y"), config.Host("other", "/z")]
+        names = ["host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"]
+        for order in ((0, 1, 2), (1, 0, 2), (2, 1, 0), (1, 2, 0)):
+            f = fleet.Fleet(hosts)
+            for i in order:
+                f.hosts[i].info.set(names[i])
+                f.mark_dups()
+            self.assertEqual([h.dup for h in f.hosts], [False, True, False], order)
+            self.assertIsNone(f.hosts[1].conn)
+
+    def test_xz_checks(self) -> None:
+        import lzma
+        from vitals_py import importer
+        text = b"time,cpu\n" + b"".join(b"%d,%d\n" % (i, i % 9) for i in range(200))
+        for chk in (lzma.CHECK_CRC32, lzma.CHECK_CRC64, lzma.CHECK_SHA256, lzma.CHECK_NONE):
+            blob = lzma.compress(text, format=lzma.FORMAT_XZ, check=chk)
+            self.assertEqual(importer.xz_text(blob), text)
+            self.assertEqual(importer.xz_text(blob + b"junk"), text)
+            for k in range(12, len(blob)):
+                with self.assertRaises(importer.ImportError_):
+                    importer.xz_text(blob[:k])
+            if chk != lzma.CHECK_NONE:
+                for k in range(12, len(blob)):
+                    b = bytearray(blob)
+                    b[k] ^= 0x10
+                    with self.assertRaises(importer.ImportError_):
+                        importer.xz_text(bytes(b))
+        bcj = lzma.compress(text, format=lzma.FORMAT_XZ, filters=[{"id": lzma.FILTER_X86}, {"id": lzma.FILTER_LZMA2}])
+        with self.assertRaisesRegex(importer.ImportError_, "ReadFailed"):
+            importer.xz_text(bcj)
+        with self.assertRaisesRegex(importer.ImportError_, "NotXzStream"):
+            importer.xz_text(b"not xz at all")
+        with self.assertRaises(EOFError):
+            importer.xz_text(blob[:8])

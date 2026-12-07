@@ -12,6 +12,8 @@ from __future__ import annotations
 import fcntl
 import lzma
 import os
+import struct
+import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -221,6 +223,71 @@ def map_segment(sg: Segment) -> list[tuple[Target, int] | None]:
     return m
 
 
+def _uvarint(b: bytes, i: int) -> tuple[int, int]:
+    """An xz multibyte integer at b[i:] (at most 9 bytes): (value, next)."""
+    v = 0
+    for k in range(9):
+        c = b[i + k]
+        v |= (c & 0x7F) << (7 * k)
+        if c & 0x80 == 0:
+            return v, i + k + 1
+    raise ImportError_("ReadFailed")
+
+
+def xz_text(blob: bytes) -> bytes:
+    """Decompress one xz stream as Zig's import does: the stream header is
+    checked first (EndOfStream, NotXzStream, WrongChecksum); after it, any
+    fault is ReadFailed: a failed block check, index or footer, a cut
+    anywhere, a check type other than none/CRC32/CRC64/SHA-256, or a block
+    with a filter chain other than LZMA2 alone. Bytes after the stream
+    footer are ignored."""
+    if len(blob) < 6:
+        raise EOFError()
+    if blob[:6] != b"\xfd7zXZ\x00":
+        raise ImportError_("NotXzStream")
+    if len(blob) < 12:
+        raise EOFError()
+    if zlib.crc32(blob[6:8]) != struct.unpack_from("<I", blob, 8)[0]:
+        raise ImportError_("WrongChecksum")
+    if blob[6] != 0 or blob[7] & 0xF0 or blob[7] & 0x0F not in (0, 1, 4, 10):
+        raise ImportError_("ReadFailed")
+    dec = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+    try:
+        out = dec.decompress(blob)
+    except lzma.LZMAError:
+        raise ImportError_("ReadFailed") from None
+    if not dec.eof:
+        raise ImportError_("ReadFailed")
+    # liblzma has verified the checks, index and footer; Zig also rejects
+    # any filter chain but LZMA2 alone (liblzma accepts BCJ, delta, ...)
+    try:
+        end = len(blob) - len(dec.unused_data)
+        bsize = (struct.unpack_from("<I", blob, end - 8)[0] + 1) * 4
+        i = end - 12 - bsize
+        if blob[i] != 0:
+            raise ImportError_("ReadFailed")
+        nrec, i = _uvarint(blob, i + 1)
+        pos = 12
+        for _ in range(nrec):
+            unpadded, i = _uvarint(blob, i)
+            _, i = _uvarint(blob, i)
+            flags = blob[pos + 1]
+            if flags & 0x03:
+                raise ImportError_("ReadFailed")
+            j = pos + 2
+            if flags & 0x40:
+                _, j = _uvarint(blob, j)
+            if flags & 0x80:
+                _, j = _uvarint(blob, j)
+            fid, j = _uvarint(blob, j)
+            if fid != 0x21:
+                raise ImportError_("ReadFailed")
+            pos += (unpadded + 3) // 4 * 4
+    except (IndexError, struct.error):
+        raise ImportError_("ReadFailed") from None
+    return out
+
+
 def _err_name(e: BaseException) -> str:
     if isinstance(e, ImportError_):
         return str(e)
@@ -284,7 +351,7 @@ def _run(cfg: Any, src_dir: str) -> None:
                     continue
                 archive = name.endswith(".htz")
                 try:
-                    raw = lzma.decompress(blob, format=lzma.FORMAT_XZ) if archive else blob
+                    raw = xz_text(blob) if archive else blob
                     text = raw.decode("utf-8", "surrogateescape")
                     table = parse_table(text, archive)
                 except (ImportError_, lzma.LZMAError, EOFError, MemoryError) as e:
