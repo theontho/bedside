@@ -1,0 +1,91 @@
+# vitals-go
+
+A port of vitals (the Zig program at the repository root) to Go. It is a
+small system-stats daemon with a columnar time-series store and a terminal
+UI. It uses the same on-disk format (`docs/FORMAT.md`), the same wire
+protocol (`docs/PROTOCOL.md`), the same CLI and the same
+`~/.config/vitals/config.toml`, so Zig, Rust, Odin, C and Go daemons and
+TUIs read each other's data and talk to each other.
+
+It uses only the Go standard library and the OS:
+
+- macOS: cgo for IOKit and CoreFoundation (linked) and for IOReport and
+  IOHID (loaded with `dlsym`, as the Zig version does).
+- Linux: pure Go (`syscall`), except NVML, which needs `dlopen` and so cgo.
+  A `CGO_ENABLED=0` build works everywhere else and simply has no NVIDIA
+  GPU series. RAPL is read through the existing setcap `vitals-rapl` helper.
+- `import-host-telemetry` uses a small xz/LZMA2 decoder written for this port
+  (`internal/xz`), since the standard library has none.
+
+## Build
+
+Go 1.27 or newer (developed with go1.27.3).
+
+```sh
+cd go
+go build -o build/vitals-go ./cmd/vitals-go                 # native (macOS needs cgo, the default)
+go build -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go   # stripped release binary
+
+# Linux x86_64 from a Mac. NVML needs cgo; zig is a convenient cross C compiler:
+CGO_ENABLED=1 GOOS=linux GOARCH=amd64 CC="zig cc -target x86_64-linux-gnu.2.28" \
+  go build -trimpath -ldflags=-s -o build/vitals-go-linux ./cmd/vitals-go
+# or without NVML, fully static:
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags=-s -o build/vitals-go-linux-nocgo ./cmd/vitals-go
+
+go test ./...            # unit tests
+go test -race ./...      # the same under the race detector
+go vet ./...
+tests/compare-cli.sh vitals-zig build/vitals-go DATA_DIR   # CLI output vs Zig
+```
+
+## Usage
+
+The commands are the same as vitals:
+
+```
+vitals-go [--host NAME|ADDR] [--style btop|classic] [--privacy 1|2] [--fleet]   TUI
+vitals-go daemon [--data DIR] [--socket PATH] [--listen ADDR[,ADDR] | none]
+vitals-go status | fsck
+vitals-go summary --since 7d [--json]
+vitals-go jobs [--since 7d] [--by label|as|repo] [--json]
+vitals-go export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
+vitals-go import-host-telemetry DIR [--data DIR]
+```
+
+`--listen` (as in vitals-c) replaces `[api] listen` from the config, so a
+second daemon can serve its own port without changing the shared config.
+
+Developer commands, not in the usage text:
+
+- `chunk-stats FILE`
+- `recode IN [OUT]`: decode and re-encode a chunk and report whether the bytes are identical
+- `rebuild-rollups SRC DST`: rebuild the 1m and 15m tiers from raw chunks
+- `fuzz-chunks --from DATA [--out DIR] [-n N] [--seed S]`
+- `fuzz-wal [-n N] [--seed S]`
+- `bench-sample [-n N] [--sleep-ms MS]`, `bench-jobs [-n N]`
+- `--dump WxH [--zoom N] [--jobs]`, `--dump-ansi WxH`
+
+## Memory settings
+
+The daemon sets `GOGC=50` and a soft memory limit of 24 MiB
+(`debug.SetMemoryLimit`) unless `GOGC` or `GOMEMLIMIT` are set in its
+environment. See `docs/COMPARISON.md` for their effect on RSS.
+
+## Installed instances
+
+Each instance is named after its implementation, so it runs beside the others:
+
+| host | service | data | socket | TCP |
+|---|---|---|---|---|
+| mac | LaunchAgent `com.theontho.vitals-go` (log `~/Library/Logs/vitals-go.log`) | `~/.local/state/vitals-go` | `~/.local/state/vitals-go/sock` | tailnet IP `:7782` |
+| gpu-box, nas | systemd user unit `vitals-go.service` | `~/.local/state/vitals-go` | `$XDG_RUNTIME_DIR/vitals-go.sock` | tailnet IP `:7782` |
+
+The binary is `~/.local/bin/vitals-go`. Example:
+`vitals-go --host 100.86.204.19:7782`, or `vitals-zig --host 100.86.204.19:7782`.
+
+See `docs/COMPARISON.md` for how the Go version compares with the Zig, Rust,
+Odin and C versions.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
