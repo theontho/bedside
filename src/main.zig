@@ -83,6 +83,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
         report.jobs(gpa, &cfg, args.opt("--host"), args.opt("--since"), args.opt("--by"), args.flag("--json")) catch |e| fail(e);
     } else if (eql(u8, cmd, "export")) {
         report.exportCsv(gpa, &cfg, args.opt("--host"), args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")) catch |e| fail(e);
+    } else if (eql(u8, cmd, "import-host-telemetry")) {
+        if (argv.len < 3 or argv[2][0] == '-') {
+            sys.eprint("usage: vitals import-host-telemetry DIR [--data DIR]\n", .{});
+            std.process.exit(2);
+        }
+        @import("import.zig").run(gpa, &cfg, argv[2]) catch |e| fail(e);
     } else if (eql(u8, cmd, "chunk-stats")) {
         try status.chunkStats(gpa, if (argv.len > 2) argv[2] else "");
     } else if (eql(u8, cmd, "bench-jobs")) {
@@ -196,6 +202,7 @@ test {
     _ = @import("jobs.zig");
     _ = @import("energy.zig");
     _ = @import("plug.zig");
+    _ = @import("import.zig");
     _ = @import("report.zig");
     if (@import("sys.zig").is_macos) _ = @import("collect_macos.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");

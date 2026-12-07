@@ -273,6 +273,125 @@ pub fn rollupInto(
     try sys.writeAtomic(dir, chunkName(&nbuf, cstart), try w.finish());
 }
 
+/// Pre-aggregated buckets for one series (e.g. imported rollups): `n`, `min`,
+/// `avg`, `max` at `interval` seconds per bucket starting at `start`; buckets
+/// with n <= 0 are absent.
+pub const BucketSeries = struct {
+    name: []const u8,
+    scale: u32,
+    start: i64,
+    interval: u32,
+    n: []const i64,
+    min: []const i64,
+    avg: []const i64,
+    max: []const i64,
+};
+
+/// Merge pre-aggregated buckets into the `tier` chunk(s) they fall in.
+/// Input buckets are combined into tier buckets (n summed, n-weighted avg,
+/// min of mins, max of maxes); tier buckets that receive input are replaced,
+/// others are kept. `in.interval` must divide `tier.interval`.
+pub fn mergeBuckets(gpa: Allocator, scratch: *codec.Scratch, root: []const u8, tier: Tier, in: []const BucketSeries) !void {
+    if (in.len == 0) return;
+    var dbuf: [1024]u8 = undefined;
+    const dir = tierDir(&dbuf, root, tier.name);
+    try sys.mkdirp(dir);
+    // chunk range covered by the input
+    var lo: i64 = std.math.maxInt(i64);
+    var hi: i64 = std.math.minInt(i64);
+    for (in) |bs| {
+        if (bs.n.len == 0) continue;
+        lo = @min(lo, tier.chunkStart(bs.start));
+        hi = @max(hi, tier.chunkStart(bs.start + @as(i64, @intCast(bs.n.len - 1)) * bs.interval));
+    }
+    if (lo > hi) return;
+    const slots = tier.slots();
+    const colbuf = try gpa.alloc(i64, 4 * @as(usize, slots));
+    defer gpa.free(colbuf);
+    var cols: [4][]i64 = .{ colbuf[0..slots], colbuf[slots .. 2 * slots], colbuf[2 * slots .. 3 * slots], colbuf[3 * slots ..] };
+    const sums = try gpa.alloc(f64, slots);
+    defer gpa.free(sums);
+    const hit = try gpa.alloc(bool, slots);
+    defer gpa.free(hit);
+    var u: std.ArrayList(u64) = .empty;
+    defer u.deinit(gpa);
+    const used = try gpa.alloc(bool, in.len);
+    defer gpa.free(used);
+    var cstart = lo;
+    while (cstart <= hi) : (cstart += tier.chunk_secs) {
+        const old_data: ?[]u8 = readChunk(gpa, dir, cstart) catch null;
+        defer if (old_data) |d| gpa.free(d);
+        var old: ?ChunkReader = null;
+        if (old_data) |d| {
+            old = ChunkReader.open(d) catch blk: {
+                preserveCorrupt(dir, cstart);
+                break :blk null;
+            };
+            if (old) |o| if (o.slots != slots or o.interval != tier.interval or o.start != cstart or o.kind != .rollup) {
+                preserveCorrupt(dir, cstart);
+                old = null;
+            };
+        }
+        var w = try ChunkWriter.init(gpa, scratch, .rollup, cstart, tier.interval, slots);
+        defer w.deinit();
+        @memset(used, false);
+        var any = false;
+        if (old) |*o| {
+            while (o.next() catch null) |e| {
+                decodeEntry(e, &cols, &u, gpa) catch continue;
+                for (in, 0..) |bs, i| if (!used[i] and std.mem.eql(u8, bs.name, e.name)) {
+                    used[i] = true;
+                    _ = combine(&cols, sums, hit, cstart, tier.interval, bs, e.scale);
+                };
+                try w.addSeries(e.name, e.scale, &cols);
+                any = true;
+            }
+        }
+        for (in, 0..) |bs, i| {
+            if (used[i]) continue;
+            for (&cols) |col| @memset(col, MISSING);
+            if (!combine(&cols, sums, hit, cstart, tier.interval, bs, bs.scale)) continue;
+            try w.addSeries(bs.name, bs.scale, &cols);
+            any = true;
+        }
+        if (!any) continue;
+        var nbuf: [64]u8 = undefined;
+        try sys.writeAtomic(dir, chunkName(&nbuf, cstart), try w.finish());
+    }
+}
+
+/// Fold `bs` into rollup columns of the chunk at `cstart`, replacing every
+/// bucket it has data for; returns whether any bucket received data.
+/// `sums` and `hit` are scratch of slot length.
+fn combine(cols: *[4][]i64, sums: []f64, hit: []bool, cstart: i64, interval: u32, bs: BucketSeries, to_scale: u32) bool {
+    const slots = cols[0].len;
+    const cend = cstart + @as(i64, @intCast(slots)) * interval;
+    @memset(sums, 0);
+    @memset(hit, false);
+    var touched = false;
+    for (bs.n, 0..) |n, i| {
+        if (n <= 0) continue;
+        const t = bs.start + @as(i64, @intCast(i)) * bs.interval;
+        if (t < cstart or t >= cend) continue;
+        const b: usize = @intCast(@divFloor(t - cstart, interval));
+        if (!hit[b]) {
+            hit[b] = true;
+            cols[col_n][b] = 0;
+            cols[col_min][b] = std.math.maxInt(i64);
+            cols[col_max][b] = std.math.minInt(i64);
+        }
+        cols[col_n][b] += n;
+        cols[col_min][b] = @min(cols[col_min][b], rescale(bs.min[i], bs.scale, to_scale));
+        cols[col_max][b] = @max(cols[col_max][b], rescale(bs.max[i], bs.scale, to_scale));
+        sums[b] += @as(f64, @floatFromInt(rescale(bs.avg[i], bs.scale, to_scale))) * @as(f64, @floatFromInt(n));
+        touched = true;
+    }
+    for (0..slots) |b| {
+        if (hit[b]) cols[col_avg][b] = @intFromFloat(@round(sums[b] / @as(f64, @floatFromInt(cols[col_n][b]))));
+    }
+    return touched;
+}
+
 fn rescale(v: i64, from: u32, to: u32) i64 {
     if (from == to) return v;
     const f = @as(f64, @floatFromInt(v)) * @as(f64, @floatFromInt(to)) / @as(f64, @floatFromInt(from));
@@ -607,4 +726,40 @@ test "pickTier" {
     try testing.expectEqualStrings("1m", pickTier(&t, now - 86400, 120, now).name);
     try testing.expectEqualStrings("1m", pickTier(&t, now - 40 * 86400, 1, now).name);
     try testing.expectEqualStrings("15m", pickTier(&t, now - 30 * 86400, 3600, now).name);
+}
+
+test "mergeBuckets folds 1m buckets into the 15m tier" {
+    const gpa = std.testing.allocator;
+    var pbuf: [512]u8 = undefined;
+    const root = try tmpDir(&pbuf, "merge");
+    defer rmTree(root);
+    var scratch = codec.Scratch.init(gpa);
+    defer scratch.deinit();
+    const tiers = Tiers{};
+    const start: i64 = 1_796_601_600; // multiple of 900 and 60
+    var n: [30]i64 = undefined;
+    var mn: [30]i64 = undefined;
+    var av: [30]i64 = undefined;
+    var mx: [30]i64 = undefined;
+    for (0..30) |i| {
+        n[i] = 60;
+        mn[i] = @intCast(i);
+        av[i] = @intCast(10 + i);
+        mx[i] = @intCast(100 + i);
+    }
+    n[5] = 0; // a gap
+    const bs = [_]BucketSeries{.{ .name = "cpu", .scale = 10, .start = start, .interval = 60, .n = &n, .min = &mn, .avg = &av, .max = &mx }};
+    try mergeBuckets(gpa, &scratch, root, tiers.m15, &bs);
+    var res = try newResult(gpa, &.{"cpu"}, start, start + 1800, 900, "15m");
+    defer res.deinit();
+    try queryFiles(gpa, root, tiers.m15, &res);
+    const s = res.find("cpu").?;
+    try std.testing.expectEqual(@as(i64, 14 * 60), s.aggs[0].n);
+    try std.testing.expectEqual(@as(i64, 0), s.aggs[0].min);
+    try std.testing.expectEqual(@as(i64, 114), s.aggs[0].max);
+    try std.testing.expectEqual(@as(i64, 15 * 60), s.aggs[1].n);
+    try std.testing.expectEqual(@as(i64, 129), s.aggs[1].max);
+    // avg of 10..24 without 15 -> (sum(10..24) - 15) / 14
+    const want: f64 = @as(f64, @floatFromInt(@as(i64, 255 - 15))) / 14.0;
+    try std.testing.expectApproxEqAbs(want, s.aggs[0].sum / @as(f64, @floatFromInt(s.aggs[0].n)), 0.5);
 }

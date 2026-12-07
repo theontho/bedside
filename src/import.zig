@@ -1,0 +1,484 @@
+//! `vitals import-host-telemetry DIR`: import the archives of the older
+//! Python host-telemetry collector (DIR = its state directory with raw/, 1m/
+//! and 15m/ holding YYYY-MM-DD.htz (xz) and .csv files).
+//!
+//! - raw rows become raw chunks (when within raw retention) and are rolled up
+//!   into the 1m and 15m tiers exactly as live data would be;
+//! - for days without raw files, 1m archives are merged into the 1m and 15m
+//!   tiers, and 15m archives into the 15m tier (min is unknown there and is
+//!   stored as the average);
+//! - hours that vitals already has a raw chunk for, and the current hour, are
+//!   skipped, so existing data always wins. The daemon must not be running
+//!   (the data directory lock is taken).
+//!
+//! Metric names are mapped to vitals names (see `mapName`); unknown metrics
+//! are kept under an `ht.` prefix.
+const std = @import("std");
+const sys = @import("sys.zig");
+const codec = @import("codec.zig");
+const store = @import("store.zig");
+const config = @import("config.zig");
+const Allocator = std.mem.Allocator;
+const MISSING = codec.MISSING;
+
+extern "c" fn flock(fd: sys.c.fd_t, op: c_int) c_int;
+
+const Segment = struct {
+    specs: [][]const u8,
+    cols: [][]i64,
+    fn rows(s: *const Segment) usize {
+        return if (s.cols.len > 0) s.cols[0].len else 0;
+    }
+};
+
+const Table = struct {
+    host: []const u8 = "",
+    segments: std.ArrayList(Segment) = .empty,
+};
+
+fn specName(spec: []const u8) []const u8 {
+    return spec[0 .. std.mem.indexOfScalar(u8, spec, '/') orelse spec.len];
+}
+
+fn specScale(spec: []const u8) u32 {
+    const i = std.mem.indexOfScalar(u8, spec, '/') orelse return 1;
+    return std.fmt.parseInt(u32, spec[i + 1 ..], 10) catch 1;
+}
+
+/// Parse decompressed .htz text or live .csv text (allocations in `a`).
+pub fn parseTable(a: Allocator, text: []const u8, archive: bool) !Table {
+    var t = Table{};
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var cur: ?*Segment = null;
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (line[0] == '#') {
+            if (std.mem.startsWith(u8, line, "#ht1")) {
+                var w = std.mem.tokenizeScalar(u8, line, ' ');
+                while (w.next()) |word| if (std.mem.startsWith(u8, word, "host=")) {
+                    t.host = word[5..];
+                };
+            } else if (std.mem.startsWith(u8, line, "#cols ")) {
+                var specs: std.ArrayList([]const u8) = .empty;
+                var it = std.mem.splitScalar(u8, line[6..], ',');
+                while (it.next()) |sp| try specs.append(a, sp);
+                const cols = try a.alloc([]i64, specs.items.len);
+                for (cols) |*c| c.* = &.{};
+                try t.segments.append(a, .{ .specs = specs.items, .cols = cols });
+                cur = &t.segments.items[t.segments.items.len - 1];
+                if (archive) {
+                    const rl = lines.next() orelse return error.Corrupt;
+                    if (!std.mem.startsWith(u8, rl, "#rows ")) return error.Corrupt;
+                    const nrows = try std.fmt.parseInt(usize, std.mem.trim(u8, rl[6..], " \r"), 10);
+                    for (cur.?.cols) |*col| {
+                        const cl = lines.next() orelse return error.Corrupt;
+                        col.* = try a.alloc(i64, nrows);
+                        var prev: i64 = 0;
+                        var k: usize = 0;
+                        if (nrows > 0) {
+                            var f = std.mem.splitScalar(u8, cl, ',');
+                            while (f.next()) |field| : (k += 1) {
+                                if (k >= nrows) return error.Corrupt;
+                                if (field.len == 0) {
+                                    col.*[k] = MISSING;
+                                } else {
+                                    prev += try std.fmt.parseInt(i64, field, 10);
+                                    col.*[k] = prev;
+                                }
+                            }
+                        }
+                        if (k != nrows) return error.Corrupt;
+                    }
+                }
+            }
+            continue;
+        }
+        if (archive) continue;
+        // live CSV row; a torn last line has the wrong field count
+        const seg = cur orelse continue;
+        var vals: [512]i64 = undefined;
+        var n: usize = 0;
+        var ok = true;
+        var f = std.mem.splitScalar(u8, line, ',');
+        while (f.next()) |field| : (n += 1) {
+            if (n >= vals.len) {
+                ok = false;
+                break;
+            }
+            vals[n] = if (field.len == 0) MISSING else std.fmt.parseInt(i64, field, 10) catch {
+                ok = false;
+                break;
+            };
+        }
+        if (!ok or n != seg.specs.len or vals[0] == MISSING) continue;
+        for (seg.cols, 0..) |*col, i| {
+            const old = col.*;
+            const grown = try a.alloc(i64, old.len + 1);
+            @memcpy(grown[0..old.len], old);
+            grown[old.len] = vals[i];
+            col.* = grown;
+        }
+    }
+    return t;
+}
+
+const Target = struct { name: []const u8, scale: u32, mul: f64 = 1 };
+
+/// host-telemetry metric -> vitals series (null = drop).
+pub fn mapName(a: Allocator, name: []const u8) !?Target {
+    const eql = std.mem.eql;
+    const sw = std.mem.startsWith;
+    const fixed = [_]struct { []const u8, []const u8, u32 }{
+        .{ "cpu", "cpu", 10 },         .{ "usr", "cpu.usr", 1 },        .{ "sys", "cpu.sys", 1 },
+        .{ "iow", "cpu.iow", 1 },      .{ "nic", "cpu.nice", 1 },       .{ "load1", "load1", 100 },
+        .{ "run", "procs.run", 1 },    .{ "blk", "procs.blk", 1 },      .{ "forks", "forks", 1 },
+        .{ "mused", "mem.used", 1 },   .{ "mavail", "mem.avail", 1 },   .{ "mcache", "mem.cache", 1 },
+        .{ "swap", "swap.used", 1 },   .{ "zorig", "zram.orig", 1 },    .{ "zmem", "zram.mem", 1 },
+        .{ "arc", "arc.size", 1 },     .{ "therm", "thermal", 1 },      .{ "batt", "batt", 1 },
+        .{ "ac", "ac", 1 },            .{ "procs", "procs", 1 },
+    };
+    for (fixed) |f| if (eql(u8, name, f[0])) return .{ .name = f[1], .scale = f[2] };
+    // exact stall time (ms per s) -> % of time stalled
+    if (sw(u8, name, "st.")) {
+        const rest = name[3..];
+        const full = std.mem.endsWith(u8, rest, "f");
+        const base = if (full) rest[0 .. rest.len - 1] else rest;
+        return .{ .name = try std.fmt.allocPrint(a, "psi.{s}{s}", .{ base, if (full) ".f" else "" }), .scale = 1, .mul = 0.1 };
+    }
+    if (sw(u8, name, "psi.")) return null; // avg10 windows: vitals keeps exact totals
+    if (sw(u8, name, "ag.")) return .{ .name = name, .scale = 1 };
+    if (sw(u8, name, "t.")) return .{ .name = name, .scale = 1 };
+    if ((sw(u8, name, "d.") and !std.mem.endsWith(u8, name, ".io")) or sw(u8, name, "n.")) return .{ .name = name, .scale = 1 };
+    if (eql(u8, name, "p.in") or eql(u8, name, "p.batt")) return .{ .name = try std.fmt.allocPrint(a, "ht.{s}", .{name}), .scale = 10 };
+    if (sw(u8, name, "p.")) return .{ .name = name, .scale = 10 };
+    if (name.len > 3 and name[0] == 'g' and std.ascii.isDigit(name[1])) {
+        return .{ .name = name, .scale = if (std.mem.endsWith(u8, name, ".pw")) 10 else 1 };
+    }
+    return .{ .name = try std.fmt.allocPrint(a, "ht.{s}", .{name}), .scale = 0 }; // 0 = keep source scale
+}
+
+fn convert(v: i64, from_scale: u32, tgt: Target) i64 {
+    const scale = if (tgt.scale == 0) from_scale else tgt.scale;
+    if (scale == from_scale and tgt.mul == 1) return v;
+    const real = @as(f64, @floatFromInt(v)) / @as(f64, @floatFromInt(@max(from_scale, 1))) * tgt.mul;
+    return @intFromFloat(@round(real * @as(f64, @floatFromInt(scale))));
+}
+
+const Stats = struct { hours: usize = 0, skipped: usize = 0, raw_chunks: usize = 0, buckets_files: usize = 0, rows: usize = 0 };
+
+pub fn run(gpa: Allocator, cfg: *config.Config, src_dir: []const u8) !void {
+    try sys.mkdirp(cfg.data_dir);
+    var lb: [1024]u8 = undefined;
+    const lock_fd = try sys.openFlags(try sys.fmtz(&lb, "{s}/lock", .{cfg.data_dir}), .{ .ACCMODE = .RDWR, .CREAT = true }, 0o600);
+    defer sys.close(lock_fd);
+    if (flock(lock_fd, std.posix.LOCK.EX | std.posix.LOCK.NB) != 0) {
+        sys.eprint("vitals: the daemon is using {s}; stop it first (or import into another --data directory)\n", .{cfg.data_dir});
+        return error.BadArgs;
+    }
+    var scratch = codec.Scratch.init(gpa);
+    defer scratch.deinit();
+    var st = Stats{};
+    var out = sys.Out{};
+    defer out.flush();
+    var raw_days: std.ArrayList([10]u8) = .empty;
+    defer raw_days.deinit(gpa);
+    var m1_days: std.ArrayList([10]u8) = .empty;
+    defer m1_days.deinit(gpa);
+    const now = sys.now();
+    var hb: [256]u8 = undefined;
+    const me = sys.hostname(&hb);
+
+    for ([_][]const u8{ "raw", "1m", "15m" }) |tier_name| {
+        var db: [1024]u8 = undefined;
+        const dir = try std.fmt.bufPrint(&db, "{s}/{s}", .{ src_dir, tier_name });
+        var files: std.ArrayList([16]u8) = .empty;
+        defer files.deinit(gpa);
+        if (sys.DirIter.open(dir)) |it_c| {
+            var it = it_c;
+            defer it.close();
+            while (it.next()) |name| {
+                if (name.len != 14 or !(std.mem.endsWith(u8, name, ".htz") or std.mem.endsWith(u8, name, ".csv"))) continue;
+                var nb: [16]u8 = undefined;
+                @memcpy(nb[0..14], name);
+                try files.append(gpa, nb);
+            }
+        }
+        std.mem.sort([16]u8, files.items, {}, struct {
+            fn lt(_: void, x: [16]u8, y: [16]u8) bool {
+                return std.mem.order(u8, x[0..14], y[0..14]) == .lt;
+            }
+        }.lt);
+        for (files.items) |*nb| {
+            const name = nb[0..14];
+            const day = name[0..10];
+            if (!std.mem.eql(u8, tier_name, "raw")) {
+                var covered = false;
+                for (raw_days.items) |*d| covered = covered or std.mem.eql(u8, d, day);
+                if (std.mem.eql(u8, tier_name, "15m")) for (m1_days.items) |*d| {
+                    covered = covered or std.mem.eql(u8, d, day);
+                };
+                if (covered) continue;
+            }
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var pb: [1024]u8 = undefined;
+            const path = try sys.fmtz(&pb, "{s}/{s}", .{ dir, name });
+            const blob = sys.readFileAlloc(a, path, 1 << 30) catch |e| {
+                out.print("{s}: {s}\n", .{ path, @errorName(e) });
+                continue;
+            };
+            const archive = std.mem.endsWith(u8, name, ".htz");
+            const text = if (archive) xzText(a, blob) catch |e| {
+                out.print("{s}: {s}\n", .{ path, @errorName(e) });
+                continue;
+            } else blob;
+            const table = parseTable(a, text, archive) catch |e| {
+                out.print("{s}: {s}\n", .{ path, @errorName(e) });
+                continue;
+            };
+            if (table.host.len > 0 and !std.mem.eql(u8, table.host, me)) {
+                out.print("note: {s} was recorded on host '{s}', importing into this host's data\n", .{ name, table.host });
+            }
+            var nrows: usize = 0;
+            for (table.segments.items) |*sg| nrows += sg.rows();
+            st.rows += nrows;
+            if (std.mem.eql(u8, tier_name, "raw")) {
+                var d: [10]u8 = undefined;
+                @memcpy(&d, day);
+                try raw_days.append(gpa, d);
+                try importRaw(gpa, a, cfg, &scratch, &table, now, &st);
+            } else {
+                var d: [10]u8 = undefined;
+                @memcpy(&d, day);
+                if (std.mem.eql(u8, tier_name, "1m")) try m1_days.append(gpa, d);
+                const targets: []const store.Tier = if (std.mem.eql(u8, tier_name, "1m")) &.{ cfg.tiers.m1, cfg.tiers.m15 } else &.{cfg.tiers.m15};
+                try importBuckets(gpa, a, cfg, &scratch, &table, targets, now, &st);
+            }
+            out.print("{s}/{s}: {d} rows\n", .{ tier_name, name, nrows });
+        }
+    }
+    out.print("imported {d} rows: {d} raw hours ({d} raw chunks written, {d} hours skipped because vitals already has them), {d} rollup-only files\n", .{ st.rows, st.hours, st.raw_chunks, st.skipped, st.buckets_files });
+}
+
+fn xzText(a: Allocator, blob: []const u8) ![]u8 {
+    var in = std.Io.Reader.fixed(blob);
+    var dec = try std.compress.xz.Decompress.init(&in, a, try a.alloc(u8, 1 << 16));
+    defer dec.deinit();
+    return dec.reader.allocRemaining(a, .unlimited);
+}
+
+const Mapped = struct { tgt: Target, from_scale: u32 };
+
+fn mapSegment(a: Allocator, sg: *const Segment) ![]?Mapped {
+    const m = try a.alloc(?Mapped, sg.specs.len);
+    for (sg.specs, 0..) |sp, i| {
+        const name = specName(sp);
+        if (i == 0 or std.mem.eql(u8, name, "n") or std.mem.endsWith(u8, name, "~max")) {
+            m[i] = null;
+            continue;
+        }
+        const tgt = try mapName(a, name) orelse {
+            m[i] = null;
+            continue;
+        };
+        m[i] = .{ .tgt = tgt, .from_scale = specScale(sp) };
+    }
+    return m;
+}
+
+fn importRaw(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.Scratch, t: *const Table, now: i64, st: *Stats) !void {
+    const iv: i64 = cfg.tiers.raw.interval;
+    const slots: usize = cfg.tiers.raw.slots();
+    var lo: i64 = std.math.maxInt(i64);
+    var hi: i64 = std.math.minInt(i64);
+    for (t.segments.items) |*sg| if (sg.rows() > 0) {
+        lo = @min(lo, sg.cols[0][0]);
+        hi = @max(hi, sg.cols[0][sg.rows() - 1]);
+    };
+    if (lo > hi) return;
+    const maps = try a.alloc([]?Mapped, t.segments.items.len);
+    for (t.segments.items, maps) |*sg, *m| m.* = try mapSegment(a, sg);
+    var cursor = try a.alloc(usize, t.segments.items.len);
+    @memset(cursor, 0);
+    var rdb: [1024]u8 = undefined;
+    const raw_dir = store.tierDir(&rdb, cfg.data_dir, "raw");
+    try sys.mkdirp(raw_dir);
+    var h = lo - @mod(lo, 3600);
+    while (h <= hi) : (h += 3600) {
+        if (h + 3600 > now - @mod(now, 3600)) break; // never the current hour
+        var nb: [64]u8 = undefined;
+        var pb: [1024]u8 = undefined;
+        const exists = sys.exists(try sys.fmtz(&pb, "{s}/{s}", .{ raw_dir, store.chunkName(&nb, h) }));
+        // hour's series
+        var hour_arena = std.heap.ArenaAllocator.init(gpa);
+        defer hour_arena.deinit();
+        const ha = hour_arena.allocator();
+        var raws: std.ArrayList(store.RawSeries) = .empty;
+        var any = false;
+        for (t.segments.items, maps, 0..) |*sg, m, si| {
+            const times = sg.cols[0];
+            var r = cursor[si];
+            while (r < times.len and times[r] < h) r += 1;
+            const first = r;
+            while (r < times.len and times[r] < h + 3600) r += 1;
+            cursor[si] = r;
+            if (r == first or exists) continue;
+            for (m, 0..) |mm, ci| {
+                const mp = mm orelse continue;
+                var slot_vals: ?[]i64 = null;
+                const scale = if (mp.tgt.scale == 0) mp.from_scale else mp.tgt.scale;
+                for (raws.items) |*rs| if (std.mem.eql(u8, rs.name, mp.tgt.name)) {
+                    slot_vals = @constCast(rs.vals);
+                };
+                if (slot_vals == null) {
+                    const v = try ha.alloc(i64, slots);
+                    @memset(v, MISSING);
+                    try raws.append(ha, .{ .name = mp.tgt.name, .scale = scale, .vals = v });
+                    slot_vals = v;
+                }
+                for (first..r) |row| {
+                    const v = sg.cols[ci][row];
+                    if (v == MISSING) continue;
+                    const slot: usize = @intCast(@divFloor(times[row] - h, iv));
+                    if (slot >= slots) continue;
+                    slot_vals.?[slot] = convert(v, mp.from_scale, mp.tgt);
+                    any = true;
+                }
+            }
+        }
+        if (exists) {
+            st.skipped += 1;
+            continue;
+        }
+        if (!any) continue;
+        st.hours += 1;
+        if (h + 3600 > now - cfg.tiers.raw.retention) {
+            var w = try store.ChunkWriter.init(gpa, scratch, .raw, h, @intCast(iv), @intCast(slots));
+            defer w.deinit();
+            for (raws.items) |rs| try w.addSeries(rs.name, rs.scale, &.{rs.vals});
+            try sys.writeAtomic(raw_dir, store.chunkName(&nb, h), try w.finish());
+            st.raw_chunks += 1;
+        }
+        for (cfg.tiers.rollups()) |tier| {
+            if (h + 3600 <= now - tier.retention) continue;
+            try store.rollupInto(gpa, scratch, cfg.data_dir, tier, h, @intCast(iv), raws.items);
+        }
+    }
+}
+
+fn importBuckets(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.Scratch, t: *const Table, targets: []const store.Tier, now: i64, st: *Stats) !void {
+    _ = gpa;
+    var list: std.ArrayList(store.BucketSeries) = .empty;
+    for (t.segments.items) |*sg| {
+        const rows = sg.rows();
+        if (rows == 0) continue;
+        const times = sg.cols[0];
+        // bucket width from the timestamps (60 or 900)
+        var width: i64 = 0;
+        for (1..rows) |r| {
+            const d = times[r] - times[r - 1];
+            if (d > 0 and (width == 0 or d < width)) width = d;
+        }
+        if (width <= 0) width = if (rows > 0 and @mod(times[0], 900) == 0) 900 else 60;
+        const start = times[0];
+        const span: usize = @intCast(@divFloor(times[rows - 1] - start, width) + 1);
+        var n_col: ?[]i64 = null;
+        for (sg.specs, 0..) |sp, i| if (std.mem.eql(u8, specName(sp), "n")) {
+            n_col = sg.cols[i];
+        };
+        const m = try mapSegment(a, sg);
+        for (m, 0..) |mm, ci| {
+            const mp = mm orelse continue;
+            // matching ~max column
+            var max_col: ?[]i64 = null;
+            const base = specName(sg.specs[ci]);
+            for (sg.specs, 0..) |sp, k| {
+                const nm = specName(sp);
+                if (nm.len == base.len + 4 and std.mem.startsWith(u8, nm, base) and std.mem.endsWith(u8, nm, "~max")) max_col = sg.cols[k];
+            }
+            const n = try a.alloc(i64, span);
+            const avg = try a.alloc(i64, span);
+            const mx = try a.alloc(i64, span);
+            @memset(n, 0);
+            var any = false;
+            for (0..rows) |r| {
+                const v = sg.cols[ci][r];
+                if (v == MISSING) continue;
+                const b: usize = @intCast(@divFloor(times[r] - start, width));
+                if (b >= span) continue;
+                const cnt = if (n_col) |nc| (if (nc[r] == MISSING) 1 else nc[r]) else 1;
+                n[b] = @max(cnt, 1);
+                avg[b] = convert(v, mp.from_scale, mp.tgt);
+                const mv = if (max_col) |mc| (if (mc[r] == MISSING) v else mc[r]) else v;
+                mx[b] = convert(mv, mp.from_scale, mp.tgt);
+                any = true;
+            }
+            if (!any) continue;
+            const scale = if (mp.tgt.scale == 0) mp.from_scale else mp.tgt.scale;
+            try list.append(a, .{ .name = mp.tgt.name, .scale = scale, .start = start, .interval = @intCast(width), .n = n, .min = avg, .avg = avg, .max = mx });
+        }
+    }
+    for (targets) |tier| {
+        // skip data past this tier's retention
+        if (list.items.len == 0) break;
+        if (list.items[0].start + 86400 <= now - tier.retention) continue;
+        if (@mod(@as(i64, tier.interval), @as(i64, list.items[0].interval)) != 0) continue;
+        try store.mergeBuckets(a, scratch, cfg.data_dir, tier, list.items);
+    }
+    st.buckets_files += 1;
+}
+
+// ---------------------------------------------------------------- tests
+
+const testing = std.testing;
+
+test "parse host-telemetry archive and csv text" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const archive =
+        \\#ht1 host=gpu-box os=Linux interval=1
+        \\#meta {"if":{"eth0":"ether"}}
+        \\#cols t,cpu/10,mused
+        \\#rows 3
+        \\1796600000,1,1
+        \\455,,5
+        \\20000,0,-100
+        \\
+    ;
+    const t = try parseTable(a, archive, true);
+    try testing.expectEqualStrings("gpu-box", t.host);
+    const sg = t.segments.items[0];
+    try testing.expectEqual(@as(usize, 3), sg.rows());
+    try testing.expectEqual(@as(i64, 1796600002), sg.cols[0][2]);
+    try testing.expectEqual(MISSING, sg.cols[1][1]);
+    try testing.expectEqual(@as(i64, 460), sg.cols[1][2]);
+    try testing.expectEqual(@as(i64, 19900), sg.cols[2][2]);
+    const csv =
+        \\#ht1 host=gpu-box os=Linux interval=1
+        \\#cols t,cpu/10,load1/100
+        \\1796600000,455,120
+        \\1796600001,,130
+        \\1796600002,44
+    ;
+    const c = try parseTable(a, csv, false);
+    try testing.expectEqual(@as(usize, 2), c.segments.items[0].rows()); // torn last line dropped
+    try testing.expectEqual(MISSING, c.segments.items[0].cols[1][1]);
+}
+
+test "metric name mapping and conversion" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = (try mapName(a, "st.iof")).?;
+    try testing.expectEqualStrings("psi.io.f", io.name);
+    try testing.expectEqual(@as(i64, 25), convert(250, 1, io)); // 250 ms/s stalled = 25%
+    const t = (try mapName(a, "t.cpu")).?;
+    try testing.expectEqual(@as(i64, 73), convert(731, 10, t));
+    const u = (try mapName(a, "cbusy")).?;
+    try testing.expectEqualStrings("ht.cbusy", u.name);
+    try testing.expectEqual(@as(i64, 7), convert(7, 1, u));
+    try testing.expect((try mapName(a, "psi.cpu")) == null);
+    try testing.expectEqualStrings("cpu.nice", (try mapName(a, "nic")).?.name);
+}
