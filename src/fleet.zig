@@ -685,6 +685,26 @@ fn hostBox(s: *Screen, r: Rect, h: *Host, i: usize) void {
         const t = fmt(&pb, "↯{s}", .{tui.wattsStr(&wb, w)});
         if (end > x + ulen(t) + 4) end -|= tagR(s, r, end, 0, col, &.{.{ .t = t, .st = st(T().available.e) }});
     }
+    // battery, as the host view shows it: BAT▼ 82% with a short meter
+    if (h.have) if (h.dir.get("batt")) |bp| {
+        const charging = (h.dir.get("ac") orelse 0) > 0;
+        const sym: []const u8 = if (bp >= 99.5 and charging) "■" else if (charging) "▲" else "▼";
+        var bb: [24]u8 = undefined;
+        const bt = fmt(&bb, "BAT{s} {d:.0}%", .{ sym, bp });
+        const bst: Style = if (bp < 20 and !charging) warnSt() else titleSt();
+        const mw: usize = 8;
+        if (end > x + ulen(bt) + mw + 3 + 12) {
+            const w = ulen(bt) + 1 + mw + 2;
+            const bx = end - w;
+            _ = tag(s, r, bx, 0, col, &.{.{ .t = bt, .st = bst }});
+            const mx = bx + 1 + ulen(bt);
+            // the meter sits inside the tag, before its closing corner
+            s.put(r.x + mx, r.y, ' ', .{});
+            graph.meter(s, r.x + mx + 1, r.y, mw, bp, .{ .grad = T().cpu, .empty = T().meter_bg, .reverse = true });
+            s.put(r.x + mx + 1 + mw, r.y, 0x250C, st(col));
+            end = bx;
+        } else if (end > x + ulen(bt) + 4 + 12) end -|= tagR(s, r, end, 0, col, &.{.{ .t = bt, .st = bst }});
+    };
     if (sl.t.len > 0 and end > x + ulen(sl.t) + 3) _ = tagR(s, r, end, 0, col, &.{.{ .t = sl.t, .st = if (sl.warn) warnSt() else gtext() }});
     // bottom border: CPU model
     if (h.info.get("cpu")) |model| if (r.h > 2) {
