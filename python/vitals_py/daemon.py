@@ -110,7 +110,7 @@ class Server:
         self.socket_path = path
 
     def listen_tcp(self, addr: str) -> None:
-        host, port = addr, "7777"
+        host, port = addr, str(proto.PORT_DEFAULT)
         i = addr.rfind(":")
         if i >= 0:
             host, port = addr[:i], addr[i + 1:]

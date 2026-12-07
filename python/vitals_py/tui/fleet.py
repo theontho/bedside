@@ -100,7 +100,7 @@ class Fleet:
             self.established(h, sock)
             return
         host = addr
-        port = "7777"
+        port = str(proto.PORT_DEFAULT)
         colon = addr.rfind(":")
         if colon >= 0:
             host = addr[:colon]

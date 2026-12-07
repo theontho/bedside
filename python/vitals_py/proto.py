@@ -16,7 +16,7 @@ from .util import I32_MAX, I32_MIN, round_half_away, sat_i64
 
 MAX_FRAME = 16 << 20
 VERSION = 1
-PORT_DEFAULT = 7777
+PORT_DEFAULT = 7786  # vitals-zig uses 7777; vitals-py runs beside it
 NONE = I32_MIN
 
 REQ_INFO, REQ_SUBSCRIBE, REQ_QUERY, REQ_JOBS, REQ_JOB_SERIES = b"i", b"s", b"q", b"j", b"k"
@@ -150,7 +150,7 @@ def encode_query(start: int, stop: int, step: int, names: list[str]) -> bytes:
 # ---------------------------------------------------------------- connections
 
 def connect(addr: str, timeout_ms: int = 3000) -> socket.socket:
-    """Connect to "unix:/path", "/path" or "host:port" (default port 7777)."""
+    """Connect to "unix:/path", "/path" or "host:port" (default port 7786)."""
     path = addr[5:] if addr.startswith("unix:") else addr
     if path and path[0] in "/.":
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -160,7 +160,7 @@ def connect(addr: str, timeout_ms: int = 3000) -> socket.socket:
             s.close()
             raise ProtoError("Connect")
         return s
-    host, port = addr, "7777"
+    host, port = addr, str(PORT_DEFAULT)
     i = addr.rfind(":")
     if i >= 0:
         host, port = addr[:i], addr[i + 1:]
