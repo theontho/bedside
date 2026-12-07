@@ -51,7 +51,12 @@ func fsParseMounts(text string, statfs func(string) (uint64, uint64, uint64, boo
 		if !fsLinuxTypes[ty] {
 			continue
 		}
+		// a path too long for Zig's 1024-byte buffer is skipped (Zig would
+		// otherwise measure the cut path)
 		mnt := fsUnescape(mntEsc)
+		if len(mnt) > fsPathMax {
+			continue
+		}
 		size, avail, used, ok := statfs(mnt)
 		if !ok {
 			continue
@@ -63,6 +68,9 @@ func fsParseMounts(text string, statfs func(string) (uint64, uint64, uint64, boo
 				pool = dev[:k]
 			}
 			m.key, m.zfs = pool, true
+		}
+		if len(m.key) > fsPathMax {
+			continue
 		}
 		out = append(out, m)
 	}
@@ -97,7 +105,6 @@ func fsUnescape(s string) string {
 func fsDevs(key string, isZfs bool) string {
 	var out []string
 	if isZfs {
-		want := "E:ID_FS_LABEL=" + key + "\n"
 		for _, name := range fsListDir("/sys/class/block") {
 			dev, err := os.ReadFile("/sys/class/block/" + name + "/dev")
 			if err != nil {
@@ -107,13 +114,12 @@ func fsDevs(key string, isZfs bool) string {
 			if err != nil {
 				continue
 			}
-			t := string(text)
-			if !strings.Contains(t, "E:ID_FS_TYPE=zfs_member\n") || !strings.Contains(t, want) {
+			if !fsZfsMemberOf(string(text), key) {
 				continue
 			}
 			out = fsAddDisk(out, name)
 		}
-		return strings.Join(out, ",")
+		return fsJoinDisks(out)
 	}
 	if !strings.HasPrefix(key, "/dev/") {
 		return ""
@@ -123,7 +129,7 @@ func fsDevs(key string, isZfs bool) string {
 		return ""
 	}
 	out = fsLeaves(out, real[strings.LastIndexByte(real, '/')+1:], 0)
-	return strings.Join(out, ",")
+	return fsJoinDisks(out)
 }
 
 func fsListDir(dir string) []string {

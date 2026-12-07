@@ -167,3 +167,110 @@ func TestCheckQuery(t *testing.T) {
 		t.Fatal("TooLarge")
 	}
 }
+
+func TestIdleClientsClosedAndEvicted(t *testing.T) {
+	// Zig regression: 64 idle connections locked every other client out
+	d := &Daemon{clients: map[*client]bool{}}
+	var cls []*client
+	for i := 0; i < maxClients; i++ {
+		a, b := net.Pipe()
+		t.Cleanup(func() { a.Close(); b.Close() })
+		cl := newClient(a, true, uint64(1000+i))
+		if !d.addClient(cl) {
+			t.Fatal("refused below the limit")
+		}
+		cls = append(cls, cl)
+	}
+	// the TUI keeps its subscription however long it is quiet
+	cls[0].subscribed.Store(true)
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	newest := newClient(a, true, 5000)
+	if !d.addClient(newest) || len(d.clients) != maxClients || !cls[1].dead.Load() || cls[0].dead.Load() {
+		t.Fatal("the oldest idle client was not evicted")
+	}
+	// every slot subscribed: the newcomer is refused, nobody is evicted
+	for cl := range d.clients {
+		cl.subscribed.Store(true)
+	}
+	a2, b2 := net.Pipe()
+	t.Cleanup(func() { a2.Close(); b2.Close() })
+	if d.addClient(newClient(a2, true, 6000)) || len(d.clients) != maxClients {
+		t.Fatal("a newcomer displaced a subscriber")
+	}
+	for cl := range d.clients {
+		if cl != cls[0] {
+			cl.subscribed.Store(false)
+		}
+	}
+	d.sweepIdle(5000 + idleNs - 1)
+	if len(d.clients) != 2 || !d.clients[newest] || !d.clients[cls[0]] {
+		t.Fatal("idle sweep", len(d.clients))
+	}
+	d.sweepIdle(5000 + idleNs)
+	if len(d.clients) != 1 || !d.clients[cls[0]] {
+		t.Fatal("idle sweep at 30 s", len(d.clients))
+	}
+	d.sweepIdle(math.MaxUint64)
+	if len(d.clients) != 1 {
+		t.Fatal("a subscriber was swept")
+	}
+}
+
+func TestRequestOfExactly1MiB(t *testing.T) {
+	// Zig regression: the buffered frame, header included, was compared to 1 MiB
+	_, sock := newTestDaemon(t)
+	for _, ln := range []int{maxReq, maxReq + 1} {
+		cn := dial(t, sock)
+		frame := make([]byte, 4+ln)
+		binary.LittleEndian.PutUint32(frame, uint32(ln))
+		frame[4] = proto.ReqInfo
+		go cn.Send(frame)
+		_, err := cn.Await(proto.RespInfo, 5*time.Second)
+		if (err == nil) != (ln == maxReq) {
+			t.Fatal(ln, err)
+		}
+	}
+}
+
+func TestBigAnswerThenPipelinedRequest(t *testing.T) {
+	// an 11 MB answer (65 535 one-letter names over 10 buckets) is delivered
+	// whole although the client reads it late; the next request waits
+	_, sock := newTestDaemon(t)
+	names := make([]string, 65535)
+	for i := range names {
+		names[i] = "x"
+	}
+	if checkQuery(0, 10, 1, names) != nil {
+		t.Fatal("checkQuery")
+	}
+	cn := dial(t, sock)
+	cn.Send(append(query(0, 10, 1, names...), proto.SimpleReq(proto.ReqInfo)...))
+	time.Sleep(300 * time.Millisecond) // the daemon is now over its backlog
+	p, err := cn.Await(proto.RespResult, 10*time.Second)
+	if err != nil || len(p) < 10<<20 {
+		t.Fatal("big answer", err, len(p))
+	}
+	if _, err := cn.Await(proto.RespInfo, 5*time.Second); err != nil {
+		t.Fatal("request after the big answer", err)
+	}
+}
+
+func TestStalledSubscriberDropped(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	cl := newClient(a, false, 0)
+	cl.queue(make([]byte, maxOut+1)) // an answer may pass the backlog
+	if cl.dead.Load() {
+		t.Fatal("answer dropped the client")
+	}
+	cl.queueLive([]byte{1})
+	if !cl.dead.Load() {
+		t.Fatal("stalled subscriber kept")
+	}
+	c2 := newClient(a, false, 0)
+	c2.queue(make([]byte, maxOutHard+1))
+	if !c2.dead.Load() {
+		t.Fatal("past the hard cap")
+	}
+}

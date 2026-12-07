@@ -37,55 +37,116 @@ import (
 const (
 	Version    = "0.1.0"
 	maxClients = 64
-	maxOut     = 8 << 20
-	maxBuckets = 200_000
+	// requests are not answered while more than maxOut of a client's output
+	// is unread; one answer (at most proto.MaxFrame) may go beyond it
+	maxOut = 8 << 20
+	// a client whose unread output passes this is dropped (a stalled
+	// subscriber is dropped at maxOut)
+	maxOutHard = maxOut + proto.MaxFrame + 1<<20
+	// largest request frame (type + payload)
+	maxReq = proto.MaxRequest
+	// a client that has not subscribed and has neither sent a request nor
+	// taken output for this long is closed
+	idleNs = 30e9
+	// the writer hands the socket at most this much at a time, so progress
+	// (and the backlog) is seen while a big answer drains
+	writeChunk = 256 << 10
 )
 
 var (
 	ErrAlreadyRunning = errors.New("AlreadyRunning")
-	errBadRange       = errors.New("BadRange")
-	errTooLarge       = errors.New("TooLarge")
+	errBadRange       = proto.ErrBadRange
+	errTooLarge       = proto.ErrTooLarge
 	errUnknown        = errors.New("UnknownRequest")
 	errNoJobs         = errors.New("NoJobs")
 )
 
 type client struct {
 	c          net.Conn
+	tcp        bool
 	mu         sync.Mutex
-	out        []byte
+	cond       *sync.Cond // pending fell or the client died
+	out        []byte     // queued for the writer
+	pend       int        // unread output: queued plus being written
 	wake       chan struct{}
-	subscribed bool
+	subscribed atomic.Bool
 	dirGen     uint32
 	dead       atomic.Bool
+	// last accept, complete request or successful write (MonoNs)
+	active atomic.Uint64
 }
 
-// queue appends frame bytes for the writer. As in Zig, a single answer (up
-// to the 16 MiB frame limit) is streamed out; a client is dropped when more
-// than 8 MiB is waiting behind output it has not read yet.
+func newClient(c net.Conn, tcp bool, now uint64) *client {
+	cl := &client{c: c, tcp: tcp, wake: make(chan struct{}, 1), dirGen: math.MaxUint32}
+	cl.cond = sync.NewCond(&cl.mu)
+	cl.active.Store(now)
+	return cl
+}
+
+func (cl *client) pending() int {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	return cl.pend
+}
+
+// queue appends an answer for the writer. A single answer (up to the
+// 16 MiB frame limit) always goes out whole; only a client past the hard
+// cap is dropped.
 func (cl *client) queue(b []byte) {
 	cl.mu.Lock()
-	over := len(cl.out) > 0 && len(cl.out)+len(b) > maxOut
+	cl.out = append(cl.out, b...)
+	cl.pend += len(b)
+	over := cl.pend > maxOutHard
+	cl.mu.Unlock()
+	if over {
+		cl.kill()
+		return
+	}
+	cl.signal()
+}
+
+// queueLive appends a live frame; a subscriber that stopped reading (over
+// 8 MiB unread) is dropped instead.
+func (cl *client) queueLive(b []byte) {
+	cl.mu.Lock()
+	over := cl.pend > maxOut
 	if !over {
 		cl.out = append(cl.out, b...)
+		cl.pend += len(b)
 	}
 	cl.mu.Unlock()
 	if over {
 		cl.kill()
 		return
 	}
+	cl.signal()
+}
+
+func (cl *client) signal() {
 	select {
 	case cl.wake <- struct{}{}:
 	default:
 	}
 }
 
+// waitRoom blocks until the client's unread output is at most maxOut
+// (back-pressure: its next request is not read or answered before).
+func (cl *client) waitRoom() bool {
+	cl.mu.Lock()
+	defer cl.mu.Unlock()
+	for cl.pend > maxOut && !cl.dead.Load() {
+		cl.cond.Wait()
+	}
+	return !cl.dead.Load()
+}
+
 func (cl *client) kill() {
 	if !cl.dead.Swap(true) {
 		cl.c.Close()
-		select {
-		case cl.wake <- struct{}{}:
-		default:
-		}
+		cl.signal()
+		cl.mu.Lock()
+		cl.cond.Broadcast()
+		cl.mu.Unlock()
 	}
 }
 
@@ -102,9 +163,21 @@ func (cl *client) writer() {
 			if len(buf) == 0 {
 				break
 			}
-			if _, err := cl.c.Write(buf); err != nil {
-				cl.kill()
-				return
+			for len(buf) > 0 {
+				k := min(len(buf), writeChunk)
+				n, err := cl.c.Write(buf[:k])
+				if n > 0 {
+					cl.active.Store(sys.MonoNs())
+					cl.mu.Lock()
+					cl.pend -= n
+					cl.cond.Broadcast()
+					cl.mu.Unlock()
+				}
+				if err != nil {
+					cl.kill()
+					return
+				}
+				buf = buf[k:]
 			}
 		}
 	}
@@ -243,7 +316,7 @@ func (d *Daemon) listenUnix(path string) error {
 	os.Chmod(path, 0o600)
 	d.listeners = append(d.listeners, l)
 	d.sockPath = path
-	go d.acceptLoop(l)
+	go d.acceptLoop(l, false)
 	return nil
 }
 
@@ -254,11 +327,11 @@ func (d *Daemon) listenTCP(addr string) error {
 		return err
 	}
 	d.listeners = append(d.listeners, l)
-	go d.acceptLoop(l)
+	go d.acceptLoop(l, true)
 	return nil
 }
 
-func (d *Daemon) acceptLoop(l net.Listener) {
+func (d *Daemon) acceptLoop(l net.Listener, tcp bool) {
 	for {
 		c, err := l.Accept()
 		if err != nil {
@@ -268,20 +341,64 @@ func (d *Daemon) acceptLoop(l net.Listener) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		d.clientsMu.Lock()
-		if len(d.clients) >= maxClients {
-			d.clientsMu.Unlock()
+		cl := newClient(c, tcp, sys.MonoNs())
+		if !d.addClient(cl) {
 			c.Close()
 			continue
 		}
-		cl := &client{c: c, wake: make(chan struct{}, 1), dirGen: math.MaxUint32}
-		d.clients[cl] = true
-		d.clientsMu.Unlock()
 		go cl.writer()
 		go d.readClient(cl)
 	}
 }
 
+// addClient registers a new connection. When all slots are taken, the
+// client that has been idle longest (not subscribed) makes room; if every
+// client is subscribed, the new one is refused.
+func (d *Daemon) addClient(cl *client) bool {
+	d.clientsMu.Lock()
+	defer d.clientsMu.Unlock()
+	for c := range d.clients {
+		if c.dead.Load() {
+			delete(d.clients, c)
+		}
+	}
+	if len(d.clients) >= maxClients {
+		var victim *client
+		for c := range d.clients {
+			if c.subscribed.Load() {
+				continue
+			}
+			if victim == nil || c.active.Load() < victim.active.Load() {
+				victim = c
+			}
+		}
+		if victim == nil {
+			return false
+		}
+		victim.kill()
+		delete(d.clients, victim)
+	}
+	d.clients[cl] = true
+	return true
+}
+
+// sweepIdle closes clients that have not subscribed and have been idle for
+// idleNs (no request, no output taken): idle or half-open connections must
+// not hold the 64 slots.
+func (d *Daemon) sweepIdle(now uint64) {
+	d.clientsMu.Lock()
+	defer d.clientsMu.Unlock()
+	for cl := range d.clients {
+		if !cl.subscribed.Load() && now-min(now, cl.active.Load()) >= idleNs {
+			cl.kill()
+			delete(d.clients, cl)
+		}
+	}
+}
+
+// readClient reads and answers one client's requests in order. While more
+// than maxOut of its output is unread it reads nothing (back-pressure);
+// pipelined requests wait in the socket.
 func (d *Daemon) readClient(cl *client) {
 	defer func() {
 		cl.kill()
@@ -292,31 +409,63 @@ func (d *Daemon) readClient(cl *client) {
 	var in []byte
 	buf := make([]byte, 16384)
 	for {
-		n, err := cl.c.Read(buf)
-		in = append(in, buf[:n]...)
-		if len(in) > 1<<20+4 {
-			return
-		}
-		start := 0
-		for len(in)-start >= 4 {
-			ln := binary.LittleEndian.Uint32(in[start:])
-			if ln == 0 || ln > proto.MaxRequest {
+		// whole frames first
+		for len(in) >= 4 {
+			ln := binary.LittleEndian.Uint32(in)
+			if ln == 0 || ln > maxReq {
 				return
 			}
-			if uint64(len(in)-start) < 4+uint64(ln) {
+			if uint64(len(in)) < 4+uint64(ln) {
 				break
 			}
-			ty := in[start+4]
-			payload := in[start+5 : start+4+int(ln)]
-			if err := d.handle(cl, ty, payload); err != nil {
+			if !cl.waitRoom() {
+				return
+			}
+			if err := d.handle(cl, in[4], in[5:4+int(ln)]); err != nil {
 				cl.queue(proto.Frame(proto.RespErr, []byte(errName(err))))
 			}
-			start += 4 + int(ln)
+			cl.active.Store(sys.MonoNs())
+			in = append(in[:0], in[4+int(ln):]...)
 		}
-		in = append(in[:0], in[start:]...)
-		if err != nil || cl.dead.Load() {
+		if cl.dead.Load() || !cl.waitRoom() {
 			return
 		}
+		// at most one full request frame buffered
+		room := min(len(buf), 4+maxReq-len(in))
+		n, err := cl.c.Read(buf[:room])
+		in = append(in, buf[:n]...)
+		if len(in) >= 4 {
+			if ln := binary.LittleEndian.Uint32(in); ln == 0 || ln > maxReq {
+				return
+			}
+		}
+		if err != nil {
+			// answer what arrived whole before the peer closed
+			for len(in) >= 4 {
+				ln := binary.LittleEndian.Uint32(in)
+				if uint64(len(in)) < 4+uint64(ln) {
+					break
+				}
+				if !cl.waitRoom() {
+					return
+				}
+				if herr := d.handle(cl, in[4], in[5:4+int(ln)]); herr != nil {
+					cl.queue(proto.Frame(proto.RespErr, []byte(errName(herr))))
+				}
+				in = in[4+int(ln):]
+			}
+			d.drain(cl)
+			return
+		}
+	}
+}
+
+// drain waits (briefly) for the writer to hand over what is queued, so a
+// client that half-closed after its requests still gets its answers.
+func (d *Daemon) drain(cl *client) {
+	until := sys.MonoNs() + 5e9
+	for !cl.dead.Load() && cl.pending() > 0 && sys.MonoNs() < until {
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -361,7 +510,7 @@ func (d *Daemon) handle(cl *client, ty byte, payload []byte) error {
 		d.mu.Unlock()
 	case proto.ReqSubscribe:
 		d.mu.Lock()
-		cl.subscribed = true
+		cl.subscribed.Store(true)
 		d.writeDirectory(&b)
 		cl.dirGen = d.reg.Generation
 		if d.sample.T != 0 {
@@ -522,7 +671,7 @@ func (d *Daemon) tick(t int64) {
 	d.writeLive(&live)
 	d.clientsMu.Lock()
 	for cl := range d.clients {
-		if !cl.subscribed || cl.dead.Load() {
+		if !cl.subscribed.Load() || cl.dead.Load() {
 			continue
 		}
 		if cl.dirGen != gen {
@@ -530,9 +679,9 @@ func (d *Daemon) tick(t int64) {
 				d.writeDirectory(&dir)
 			}
 			cl.dirGen = gen
-			cl.queue(append(append([]byte(nil), dir.B...), live.B...))
+			cl.queueLive(append(append([]byte(nil), dir.B...), live.B...))
 		} else {
-			cl.queue(live.B)
+			cl.queueLive(live.B)
 		}
 	}
 	d.clientsMu.Unlock()
@@ -639,28 +788,4 @@ func Main(cfg *config.Config) error {
 	return nil
 }
 
-// checkQuery validates a client's query before any arithmetic on it (Zig's
-// daemon.checkQuery): extreme times must not overflow, and the answer must
-// fit in one frame.
-func checkQuery(start, stop int64, step uint32, names []string) error {
-	sane := func(t int64) bool { return t > -sys.SaneTime && t < sys.SaneTime }
-	if !sane(start) || !sane(stop) || stop <= start {
-		return errBadRange
-	}
-	span := uint64(stop - start)
-	st := uint64(max(step, 1))
-	if span/st > maxBuckets {
-		return errBadRange
-	}
-	nb := (span + st - 1) / st
-	// 'R' frame: type, start, step, nb, tier, count, then per series its
-	// name, scale and 16 bytes per bucket
-	size := uint64(1 + 8 + 4 + 4 + 2 + 3 + 2)
-	for _, nm := range names {
-		size += 2 + uint64(len(nm)) + 4 + nb*16
-	}
-	if size > proto.MaxFrame {
-		return errTooLarge
-	}
-	return nil
-}
+var checkQuery = proto.CheckQuery

@@ -59,10 +59,7 @@ func pageOutNvmlInit() uint64 {
 		if len(f) == 0 {
 			continue
 		}
-		path := []byte{}
-		if len(f) >= 6 {
-			path = f[5]
-		}
+		path := mapsPath(l)
 		dash := bytes.IndexByte(f[0], '-')
 		if dash < 0 {
 			continue
@@ -80,4 +77,28 @@ func pageOutNvmlInit() uint64 {
 		prevNv = bytes.Contains(path, []byte("libnvidia-ml")) || bytes.Contains(path, []byte("libcuda"))
 	}
 	return total
+}
+
+// mapsPath is the path of a /proc/self/maps line: everything after the five
+// fields (address, perms, offset, dev, inode), spaces included.
+func mapsPath(line []byte) []byte {
+	i := 0
+	for k := 0; k < 5; k++ {
+		for i < len(line) && line[i] == ' ' {
+			i++
+		}
+		for i < len(line) && line[i] != ' ' {
+			i++
+		}
+	}
+	for i < len(line) && line[i] == ' ' {
+		i++
+	}
+	return line[i:]
+}
+
+// nvidiaDriverLoaded: the NVIDIA kernel driver is present.
+func nvidiaDriverLoaded() bool {
+	_, err := os.Stat("/proc/driver/nvidia/version")
+	return err == nil
 }

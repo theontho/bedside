@@ -99,7 +99,7 @@ func (f *Fs) refresh(reg *series.Registry, mnts []fsMnt) {
 			// was relabelled) gets a numeric suffix
 			label := pk.label
 			for k := 2; f.labelUsed(label); k++ {
-				label = fsCut(pk.label + "-" + strconv.Itoa(k))
+				label = fsSuffixed(pk.label, k)
 			}
 			f.entries = append(f.entries, fsEntry{key: pk.key, label: label})
 			e = &f.entries[len(f.entries)-1]
@@ -221,23 +221,70 @@ func fsUniqueLabels(ps []fsPick) {
 			}
 		}
 	}
+	// still equal (the same path): the first keeps the label, the others
+	// get -2, -3, ... in order ("data", "data-2", "data-3")
 	for i := range ps {
-		k := 2
-		for _, q := range ps[:i] {
-			if ps[i].label == q.label {
-				ps[i].label = fsCut(ps[i].label + "-" + strconv.Itoa(k))
-				k++
-			}
+		base := ps[i].label
+		for k := 2; fsLabelIn(ps[:i], ps[i].label); k++ {
+			ps[i].label = fsSuffixed(base, k)
 		}
 	}
 }
 
-// fsCut keeps a label within Zig's 80-byte buffer (labels are ASCII).
-func fsCut(s string) string {
-	if len(s) > fsLabelMax {
-		return s[:fsLabelMax]
+func fsLabelIn(ps []fsPick, label string) bool {
+	for _, q := range ps {
+		if q.label == label {
+			return true
+		}
 	}
-	return s
+	return false
+}
+
+// fsSuffixed is base with "-k" appended, base cut so the whole fits in a
+// label: the suffix is never dropped, or two filesystems would write the
+// same series.
+func fsSuffixed(base string, k int) string {
+	suf := "-" + strconv.Itoa(k)
+	return base[:min(len(base), fsLabelMax-len(suf))] + suf
+}
+
+// fsPathMax is Zig's path buffer: longer mount paths are skipped, and disk
+// lists stop growing there.
+const fsPathMax = 1024
+
+// fsJoinDisks joins disk names with ',' up to fsPathMax bytes (Zig's
+// field; about 100 names).
+func fsJoinDisks(disks []string) string {
+	var b []byte
+	for _, d := range disks {
+		sep := 0
+		if len(b) > 0 {
+			sep = 1
+		}
+		if d == "" || len(b)+sep+len(d) > fsPathMax {
+			continue
+		}
+		if sep == 1 {
+			b = append(b, ',')
+		}
+		b = append(b, d...)
+	}
+	return string(b)
+}
+
+// fsZfsMemberOf: a udev record (/run/udev/data/bM:N) is a member of ZFS
+// pool `pool`.
+func fsZfsMemberOf(text, pool string) bool {
+	typeOk, labelOk := false, false
+	for _, line := range strings.Split(text, "\n") {
+		if line == "E:ID_FS_TYPE=zfs_member" {
+			typeOk = true
+		}
+		if strings.HasPrefix(line, "E:ID_FS_LABEL=") && line[len("E:ID_FS_LABEL="):] == pool {
+			labelOk = true
+		}
+	}
+	return typeOk && labelOk
 }
 
 // fsLabelFor joins the last parts path components with '-', sanitised;

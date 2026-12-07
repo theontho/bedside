@@ -24,6 +24,8 @@ typedef int (*f_devint)(void *, int *);
 typedef int (*f_procs)(void *, unsigned *, nv_proc *);
 typedef int (*f_putil)(void *, nv_putil *, unsigned *, unsigned long long);
 
+static void *nv_lib;
+static f_void nv_shutdown_fn;
 static struct {
 	f_void init; f_uintp count; f_handle handle; f_name name;
 	f_util util; f_mem mem; f_devuint power, limit, fan; f_devintuint temp, clock;
@@ -36,14 +38,16 @@ static void *sym(void *lib, const char *a, const char *b) {
 	return p;
 }
 
-// 0 on success
+// 0 on success; 1: loaded and initialised; -1: not loaded (unloaded again)
 static int nv_load(void) {
 	void *lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY);
 	if (!lib) return -1;
+	nv_lib = lib;
 	nv.init = (f_void)sym(lib, "nvmlInit_v2", 0);
 	nv.count = (f_uintp)sym(lib, "nvmlDeviceGetCount_v2", 0);
 	nv.handle = (f_handle)sym(lib, "nvmlDeviceGetHandleByIndex_v2", 0);
-	if (!nv.init || !nv.count || !nv.handle) return -1;
+	nv_shutdown_fn = (f_void)sym(lib, "nvmlShutdown", 0);
+	if (!nv.init || !nv.count || !nv.handle) { dlclose(lib); nv_lib = 0; return -1; }
 	nv.name = (f_name)sym(lib, "nvmlDeviceGetName", 0);
 	nv.util = (f_util)sym(lib, "nvmlDeviceGetUtilizationRates", 0);
 	nv.mem = (f_mem)sym(lib, "nvmlDeviceGetMemoryInfo", 0);
@@ -57,8 +61,15 @@ static int nv_load(void) {
 	nv.compute = (f_procs)sym(lib, "nvmlDeviceGetComputeRunningProcesses_v3", "nvmlDeviceGetComputeRunningProcesses_v2");
 	nv.graphics = (f_procs)sym(lib, "nvmlDeviceGetGraphicsRunningProcesses_v3", "nvmlDeviceGetGraphicsRunningProcesses_v2");
 	nv.putil = (f_putil)sym(lib, "nvmlDeviceGetProcessUtilization", 0);
-	if (nv.init() != 0) return -1;
+	if (nv.init() != 0) { dlclose(lib); nv_lib = 0; return -1; }
 	return 0;
+}
+
+// after a successful init that found no usable device
+static void nv_unload(void) {
+	if (nv_shutdown_fn) nv_shutdown_fn();
+	if (nv_lib) dlclose(nv_lib);
+	nv_lib = 0;
 }
 
 static int nv_count(unsigned *n) { return nv.count(n); }
@@ -129,12 +140,20 @@ type Nvml struct {
 
 const maxNvDevs = MaxGpus
 
+// loadNvml loads NVML and lists its devices. Without the NVIDIA kernel
+// driver it is not loaded at all (nvmlInit would fail, and it loads libcuda
+// first, which stays mapped); without a usable device it is shut down and
+// unloaded again (its init leaves ~18 MiB resident).
 func loadNvml() *Nvml {
+	if !nvidiaDriverLoaded() {
+		return nil
+	}
 	if C.nv_load() != 0 {
 		return nil
 	}
 	var count C.unsigned
 	if C.nv_count(&count) != 0 {
+		C.nv_unload()
 		return nil
 	}
 	nv := &Nvml{}
@@ -155,6 +174,7 @@ func loadNvml() *Nvml {
 		nv.names = append(nv.names, name)
 	}
 	if len(nv.devs) == 0 {
+		C.nv_unload()
 		return nil
 	}
 	nv.lastPutil = make([]uint64, len(nv.devs))

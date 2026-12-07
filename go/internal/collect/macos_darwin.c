@@ -30,11 +30,18 @@ int vg_sysctl_str(const char *name, char *buf, int cap) {
     return 0;
 }
 
+// mach_host_self() returns a send right each call: take it once
+static mach_port_t host_port(void) {
+    static mach_port_t p;
+    if (!p) p = mach_host_self();
+    return p;
+}
+
 int vg_cpu_ticks(uint32_t *out, int max_cores) {
     natural_t ncpu = 0;
     processor_info_array_t info = NULL;
     mach_msg_type_number_t cnt = 0;
-    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &cnt) != KERN_SUCCESS) return -1;
+    if (host_processor_info(host_port(), PROCESSOR_CPU_LOAD_INFO, &ncpu, &info, &cnt) != KERN_SUCCESS) return -1;
     int n = (int)ncpu < max_cores ? (int)ncpu : max_cores;
     // user, system, idle, nice
     for (int i = 0; i < n; i++)
@@ -46,7 +53,7 @@ int vg_cpu_ticks(uint32_t *out, int max_cores) {
 int vg_vm_stats(vg_vm *o) {
     vm_statistics64_data_t vm;
     mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) != KERN_SUCCESS) return -1;
+    if (host_statistics64(host_port(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) != KERN_SUCCESS) return -1;
     o->internal = vm.internal_page_count;
     o->purgeable = vm.purgeable_count;
     o->wire = vm.wire_count;
@@ -122,7 +129,9 @@ static CFTypeRef reg_prop(io_object_t o, const char *key) {
 
 int vg_sc_ifaces(char *buf, int cap) {
     buf[0] = 0;
-    void *h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+    // loaded once, not at every 60 s scan
+    static void *h;
+    if (!h) h = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
     if (!h) return -1;
     CFArrayRef (*copyAll)(void) = (CFArrayRef(*)(void))dlsym(h, "SCNetworkInterfaceCopyAll");
     CFStringRef (*bsdName)(const void *) = (CFStringRef(*)(const void *))dlsym(h, "SCNetworkInterfaceGetBSDName");
@@ -606,7 +615,7 @@ int vg_hid_read(void *p, double *out) {
         if (!ev) continue;
         double v = r->floatValue(ev, 15 << 16);
         CFRelease(ev);
-        if (v <= 0 || v > 150) continue;
+        if (!(v > 0 && v <= 150)) continue; // NaN too
         int k = r->kind[i];
         sum[k] += v;
         cnt[k] += 1;

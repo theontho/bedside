@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"vitals/internal/codec"
 	"vitals/internal/config"
 	"vitals/internal/energy"
 	"vitals/internal/proto"
@@ -328,48 +329,16 @@ func cutUTF8(s string, n int) string {
 	return s[:n]
 }
 
-// Jobs prints agent-coord job efficiency.
-func Jobs(cfg *config.Config, host, since, by string, asJSON bool) error {
-	src, err := Open(cfg, host)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	sinceT, err := parseSince(since, "7d")
-	if err != nil {
-		return err
-	}
-	text, err := src.JobsJSON(sinceT)
-	if err != nil {
-		return err
-	}
-	out := sys.NewOut()
-	defer out.Flush()
-	if asJSON && by == "" {
-		out.WriteBytes(text)
-		out.Write("\n")
-		return nil
-	}
+// jobRows groups the daemon's J reply into rows. The reply comes from the
+// socket or the network: anything but a JSON object is Corrupt.
+func jobRows(text []byte, keyField string) ([]*jobRow, error) {
 	dec := json.NewDecoder(strings.NewReader(string(text)))
 	dec.UseNumber()
 	var v map[string]any
-	if err := dec.Decode(&v); err != nil {
-		return errSyntax
-	}
-	keyField := ""
-	if by != "" {
-		switch by {
-		case "label", "as", "repo":
-			keyField = by
-		case "agent", "requester":
-			keyField = "as"
-		default:
-			sys.Eprintf("vitals: --by takes label, as (requester) or repo\n")
-			return ErrBadArgs
-		}
+	if err := dec.Decode(&v); err != nil || v == nil {
+		return nil, codec.ErrCorrupt
 	}
 	var rows []*jobRow
-	now := float64(sys.Now())
 	for _, part := range []string{"live", "done"} {
 		arr, ok := v[part].([]any)
 		if !ok {
@@ -414,8 +383,48 @@ func Jobs(cfg *config.Config, host, since, by string, asJSON bool) error {
 			row.vramPeak = max(row.vramPeak, jnum(m, "vram_peak"))
 			row.gpuS += jnum(m, "gpu_active_s")
 			row.wh += jnum(m, "e_wh")
-			_ = now
 		}
+	}
+	return rows, nil
+}
+
+// Jobs prints agent-coord job efficiency.
+func Jobs(cfg *config.Config, host, since, by string, asJSON bool) error {
+	src, err := Open(cfg, host)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	sinceT, err := parseSince(since, "7d")
+	if err != nil {
+		return err
+	}
+	text, err := src.JobsJSON(sinceT)
+	if err != nil {
+		return err
+	}
+	out := sys.NewOut()
+	defer out.Flush()
+	if asJSON && by == "" {
+		out.WriteBytes(text)
+		out.Write("\n")
+		return nil
+	}
+	keyField := ""
+	if by != "" {
+		switch by {
+		case "label", "as", "repo":
+			keyField = by
+		case "agent", "requester":
+			keyField = "as"
+		default:
+			sys.Eprintf("vitals: --by takes label, as (requester) or repo\n")
+			return ErrBadArgs
+		}
+	}
+	rows, err := jobRows(text, keyField)
+	if err != nil {
+		return err
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].wh > rows[j].wh })
 	price, hasPrice := src.Num("price_per_kwh")
@@ -544,6 +553,10 @@ func Export(cfg *config.Config, host, since, until, stepArg, metrics string, wit
 		step = pickStep(src.Interval, span, 200_000)
 	}
 	start := startRaw - floorMod(startRaw, int64(step))
+	// before the columns are allocated (daemon or not)
+	if err := proto.CheckQuery(start, end, step, nil); err != nil {
+		return err
+	}
 	var names []string
 	if metrics != "" {
 		for _, n := range strings.Split(metrics, ",") {

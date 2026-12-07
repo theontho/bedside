@@ -35,6 +35,8 @@ const (
 	ReqQuery     = 'q'
 	ReqJobs      = 'j'
 	ReqJobSeries = 'k'
+	ReqProcs     = 'p'
+	ReqSensors   = 'n'
 )
 
 // Responses.
@@ -44,6 +46,8 @@ const (
 	RespLive      = 'L'
 	RespResult    = 'R'
 	RespJobs      = 'J'
+	RespProcs     = 'P'
+	RespSensors   = 'N'
 	RespErr       = 'E'
 )
 
@@ -53,7 +57,39 @@ var (
 	ErrClosed      = errors.New("Closed")
 	ErrServerError = errors.New("ServerError")
 	ErrConnect     = errors.New("Connect")
+	ErrBadRange    = errors.New("BadRange")
+	ErrTooLarge    = errors.New("TooLarge")
 )
+
+// MaxBuckets is the most buckets one query may ask for.
+const MaxBuckets = 200_000
+
+// CheckQuery validates a query before any arithmetic on it (Zig's
+// proto.checkQuery): extreme times must not overflow, and the answer must
+// fit in one frame. The daemon applies it to clients' queries, the CLI to
+// --since/--until when it reads the data files itself.
+func CheckQuery(start, stop int64, step uint32, names []string) error {
+	sane := func(t int64) bool { return t > -sys.SaneTime && t < sys.SaneTime }
+	if !sane(start) || !sane(stop) || stop <= start {
+		return ErrBadRange
+	}
+	span := uint64(stop - start)
+	st := uint64(max(step, 1))
+	if span/st > MaxBuckets {
+		return ErrBadRange
+	}
+	nb := (span + st - 1) / st
+	// 'R' frame: type, start, step, nb, tier, count, then per series its
+	// name, scale and 16 bytes per bucket
+	size := uint64(1 + 8 + 4 + 4 + 2 + 3 + 2)
+	for _, nm := range names {
+		size += 2 + uint64(len(nm)) + 4 + nb*16
+	}
+	if size > MaxFrame {
+		return ErrTooLarge
+	}
+	return nil
+}
 
 // Begin starts a frame of type ty in b; returns the offset for End.
 func Begin(b *codec.Buf, ty byte) int {

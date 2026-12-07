@@ -1223,21 +1223,33 @@ func (a *App) cpuModel() string {
 
 // ---------------------------------------------------------------- dump
 
-func (a *App) dump(spec string) error {
+// parseDumpSize reads WxH (Zig's parseDumpSize): both numbers, at most
+// 900x1000 (a row must fit Zig's line buffer).
+func parseDumpSize(spec string) (int, int, bool) {
 	x := strings.IndexByte(spec, 'x')
 	if x < 0 {
-		return errors.New("BadSize")
+		return 0, 0, false
 	}
 	w, err := zParseUsize(spec[:x])
 	if err != nil {
-		return err
+		return 0, 0, false
 	}
 	h, err := zParseUsize(spec[x+1:])
 	if err != nil {
-		return err
+		return 0, 0, false
 	}
-	// a row (up to 4 bytes and a 64-byte SGR per cell) must fit Zig's line
 	if w > 900 || h > 1000 {
+		return 0, 0, false
+	}
+	return w, h, true
+}
+
+// ValidDumpSize says whether a --dump size is usable.
+func ValidDumpSize(spec string) bool { _, _, ok := parseDumpSize(spec); return ok }
+
+func (a *App) dump(spec string) error {
+	w, h, ok := parseDumpSize(spec)
+	if !ok {
 		return errors.New("BadSize")
 	}
 	a.scr.Resize(w, h)
@@ -1341,6 +1353,10 @@ type Options struct {
 	Style    string // --style ("" = from config)
 	Privacy  int    // --privacy (0 = off)
 	Fleet    bool   // --fleet
+	NoMouse  bool   // --no-mouse
+	Keys     string // --keys: keys (and mouse reports) fed to a dump before drawing
+	HasKeys  bool
+	Scroll   int // --scroll N: rows scrolled down in a dump
 }
 
 // Main runs the TUI (or one --dump) against host ("" = local daemon).

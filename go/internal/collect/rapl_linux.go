@@ -195,20 +195,28 @@ func (r *Rapl) read() (e [2]uint64, ok [2]bool) {
 			r.problem = "vitals-rapl helper stopped answering"
 			return
 		}
-		f := fieldIter{s: resp}
-		x, _ := f.next()
-		e[0], ok[0] = ParseU64(orStr(x, "-"))
-		if !r.legacy {
-			x, _ = f.next()
-			e[1], ok[1] = ParseU64(orStr(x, "-"))
-			x, _ = f.next()
-			if r.max[0] == 0 {
-				r.max[0], _ = ParseU64(orStr(x, "-"))
-			}
-			x, _ = f.next()
-			if r.max[1] == 0 {
-				r.max[1], _ = ParseU64(orStr(x, "-"))
-			}
+		e, ok = parseHelperReply(resp, r.legacy, &r.max)
+	}
+	return
+}
+
+// parseHelperReply reads "<pkg_uj> <core_uj> <pkg_max> <core_max>" ("-" if
+// absent; a legacy helper sends only pkg). Each token is read in place, so a
+// missing core max never takes the package's.
+func parseHelperReply(resp string, legacy bool, mx *[2]uint64) (e [2]uint64, ok [2]bool) {
+	f := fieldIter{s: resp}
+	x, _ := f.next()
+	e[0], ok[0] = ParseU64(orStr(x, "-"))
+	if legacy {
+		return
+	}
+	x, _ = f.next()
+	e[1], ok[1] = ParseU64(orStr(x, "-"))
+	for i := range mx {
+		x, _ = f.next()
+		v, _ := ParseU64(orStr(x, "-"))
+		if mx[i] == 0 {
+			mx[i] = v
 		}
 	}
 	return

@@ -4,6 +4,7 @@ package main
 import (
 	"errors"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
@@ -24,6 +25,8 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
+              [--no-mouse]                             no clicks/wheel; the terminal keeps its
+                                                       own selection (config: mouse = false)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
               [--listen ADDR[,ADDR] | none]            TCP listeners (replaces [api] listen)
        vitals status                                     daemon and storage status
@@ -60,6 +63,49 @@ func (a *args) flag(name string) bool {
 	return false
 }
 
+var (
+	withValue = []string{"--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--listen", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--scroll", "--until", "--zoom", "-n", "--from", "--out", "--seed"}
+	flagOpts  = []string{"--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse"}
+)
+
+// splitArgs returns the positional words of list (command, then its
+// arguments), skipping options and their values, and the index of the first
+// unknown option (-1 if none).
+func splitArgs(list []string) ([]string, int) {
+	var pos []string
+	for i := 0; i < len(list); i++ {
+		x := list[i]
+		if len(x) < 2 || x[0] != '-' {
+			if len(pos) < 8 {
+				pos = append(pos, x)
+			}
+			continue
+		}
+		name := x
+		if e := strings.IndexByte(x, '='); e >= 0 {
+			name = x[:e]
+		}
+		known := false
+		for _, o := range withValue {
+			if o == name {
+				known = true
+				if len(name) == len(x) {
+					i++ // skip its value
+				}
+			}
+		}
+		for _, o := range flagOpts {
+			if o == x {
+				known = true
+			}
+		}
+		if !known {
+			return nil, i
+		}
+	}
+	return pos, -1
+}
+
 func fail(err error) {
 	if !errors.Is(err, report.ErrBadArgs) && !errors.Is(err, report.ErrConnect) {
 		sys.Eprintf("vitals: %s\n", errName(err))
@@ -89,6 +135,8 @@ func isatty(fd int) bool {
 }
 
 func main() {
+	// a closed pipe or socket is a failed write, not a killed process
+	signal.Ignore(syscall.SIGPIPE)
 	argv := os.Args
 	a := &args{list: argv[1:]}
 	if a.flag("-h") || a.flag("--help") {
@@ -99,35 +147,13 @@ func main() {
 		os.Stdout.WriteString("vitals " + daemon.Version + " (go)\n")
 		return
 	}
-	withValue := []string{"--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--listen", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n", "--from", "--out", "--seed"}
-	flags := []string{"--jobs", "--json", "--wall", "--csv", "--fleet"}
-	for i := 0; i < len(a.list); i++ {
-		x := a.list[i]
-		if len(x) < 2 || x[0] != '-' {
-			continue
-		}
-		name := x
-		if e := strings.IndexByte(x, '='); e >= 0 {
-			name = x[:e]
-		}
-		known := false
-		for _, o := range withValue {
-			if o == name {
-				known = true
-				if len(name) == len(x) {
-					i++
-				}
-			}
-		}
-		for _, o := range flags {
-			if o == x {
-				known = true
-			}
-		}
-		if !known {
-			sys.Eprintf("vitals: unknown option %s\n\n%s", x, usage)
-			os.Exit(2)
-		}
+	// reject unknown options rather than ignoring them; the command and its
+	// arguments are the words that are not options or option values,
+	// wherever they are (`vitals --data D daemon`)
+	pos, bad := splitArgs(a.list)
+	if bad >= 0 {
+		sys.Eprintf("vitals: unknown option %s\n\n%s", a.list[bad], usage)
+		os.Exit(2)
 	}
 	cfg, err := config.Load(a.optS("--config"))
 	if err != nil {
@@ -159,8 +185,8 @@ func main() {
 		cfg.Tiers.Raw.Interval = cfg.Interval
 	}
 	cmd := "tui"
-	if len(argv) > 1 && argv[1] != "" && argv[1][0] != '-' {
-		cmd = argv[1]
+	if len(pos) > 0 {
+		cmd = pos[0]
 	}
 	switch cmd {
 	case "tui":
@@ -170,11 +196,24 @@ func main() {
 			sys.Eprintf("vitals: the TUI needs a terminal (use --dump WxH for text output)\n")
 			os.Exit(2)
 		}
-		o := tui.Options{DumpAnsi: dumpAnsi, Jobs: a.flag("--jobs"), Fleet: a.flag("--fleet")}
+		o := tui.Options{DumpAnsi: dumpAnsi, Jobs: a.flag("--jobs"), Fleet: a.flag("--fleet"), NoMouse: a.flag("--no-mouse")}
 		if v, ok := a.opt("--dump"); ok {
 			o.DumpSpec = v
 		} else if v, ok := a.opt("--dump-ansi"); ok {
 			o.DumpSpec = v
+		}
+		if (dump || dumpAnsi) && !tui.ValidDumpSize(o.DumpSpec) {
+			sys.Eprintf("vitals: bad --dump size '%s' (want WxH)\n", o.DumpSpec)
+			os.Exit(2)
+		}
+		o.Keys, o.HasKeys = a.opt("--keys")
+		if sc, ok := a.opt("--scroll"); ok {
+			v, err := strconv.ParseUint(sc, 10, 63)
+			if err != nil {
+				sys.Eprintf("vitals: --scroll takes a number of rows\n")
+				os.Exit(2)
+			}
+			o.Scroll = int(v)
 		}
 		if z, ok := a.opt("--zoom"); ok {
 			if v, err := strconv.ParseUint(z, 10, 8); err == nil {
@@ -217,11 +256,11 @@ func main() {
 			fail(err)
 		}
 	case "import-host-telemetry":
-		if len(argv) < 3 || (argv[2] != "" && argv[2][0] == '-') {
+		if len(pos) < 2 {
 			sys.Eprintf("usage: vitals import-host-telemetry DIR [--data DIR]\n")
 			os.Exit(2)
 		}
-		if err := report.Import(cfg, argv[2]); err != nil {
+		if err := report.Import(cfg, pos[1]); err != nil {
 			fail(err)
 		}
 	case "status":
@@ -233,7 +272,7 @@ func main() {
 			os.Exit(1)
 		}
 	case "chunk-stats", "recode", "rebuild-rollups", "fuzz-chunks", "fuzz-wal", "bench-sample", "bench-jobs":
-		if err := devCommand(cmd, argv, a, cfg); err != nil {
+		if err := devCommand(cmd, pos, a, cfg); err != nil {
 			fail(err)
 		}
 	default:

@@ -41,6 +41,8 @@ type Config struct {
 	AgentCoordDir string
 	CgroupRoot    string
 	Jobs          bool
+	Mouse         bool   // TUI mouse reporting
+	ProcArgs      string // [api] proc_args: local, all or none
 	Style         string
 	MemGraphs     string
 	BtopTheme     string
@@ -64,6 +66,8 @@ func Default() *Config {
 		JobsRetention: 180 * 86400,
 		Plug:          Plug{Interval: 10},
 		Jobs:          true,
+		Mouse:         true,
+		ProcArgs:      "local",
 		Style:         "btop",
 		MemGraphs:     "merged",
 		CacheTTL:      900,
@@ -272,6 +276,8 @@ func (c *Config) Apply(text string) error {
 				c.Jobs = val != "false"
 			case "style":
 				c.Style = val
+			case "mouse":
+				c.Mouse = val != "false"
 			case "mem_graphs":
 				c.MemGraphs = val
 			case "btop_theme":
@@ -306,6 +312,8 @@ func (c *Config) Apply(text string) error {
 				c.Socket = expand(val)
 			case "listen":
 				c.Listen = parseArray(valRaw)
+			case "proc_args":
+				c.ProcArgs = val
 			}
 		case section == "hosts":
 			hosts = append(hosts, Host{Name: key, Addr: val})

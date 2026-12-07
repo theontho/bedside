@@ -81,6 +81,15 @@ func Decode(data []byte, maxOut int) ([]byte, error) {
 	}
 }
 
+// DecodeFirst decompresses the first stream of data and ignores whatever
+// follows its footer (as Zig's import does). Every check in the stream is
+// verified: block header CRC32, reserved bits and declared sizes, the block
+// checks, the index and the footer.
+func DecodeFirst(data []byte, maxOut int) ([]byte, error) {
+	out, _, err := decodeStream(data, []byte{}, max(maxOut, 0))
+	return out, err
+}
+
 type record struct{ unpadded, uncompressed uint64 }
 
 // decodeStream decodes one stream at the start of p, appending to out. It

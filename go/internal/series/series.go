@@ -107,6 +107,7 @@ const (
 	Load
 	Ratio
 	Mbytes
+	Rpm
 	None
 )
 
@@ -115,8 +116,10 @@ func UnitOf(name string) Unit {
 	sw := strings.HasPrefix
 	ew := strings.HasSuffix
 	switch {
-	case sw(name, "p."):
+	case sw(name, "p.") || name == "batt.w":
 		return Watts
+	case sw(name, "fan."):
+		return Rpm
 	case sw(name, "t.") || ew(name, ".temp"):
 		return Celsius
 	case sw(name, "n.") && (ew(name, ".rxtot") || ew(name, ".txtot")):
@@ -161,6 +164,8 @@ func UnitSuffix(u Unit) string {
 		return "MHz"
 	case Mbytes:
 		return "MB"
+	case Rpm:
+		return "rpm"
 	}
 	return ""
 }

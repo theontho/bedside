@@ -32,9 +32,10 @@ func numOpt(a *args, name string, def uint64) uint64 {
 }
 
 func devCommand(cmd string, argv []string, a *args, cfg *config.Config) error {
+	// argv: the positional words, the command first
 	arg := func(i int) string {
-		if len(argv) > i {
-			return argv[i]
+		if len(argv) > i-1 {
+			return argv[i-1]
 		}
 		return ""
 	}

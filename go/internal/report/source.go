@@ -184,6 +184,10 @@ func (s *Source) Query(names []string, start, end int64, step uint32) (*proto.RF
 		}
 		return f, nil
 	}
+	// the daemon's limits: a huge --since must not allocate gigabytes
+	if err := proto.CheckQuery(start, end, step, names); err != nil {
+		return nil, err
+	}
 	tier := store.PickTier(&s.cfg.Tiers, start, step, sys.Now())
 	res := store.NewResult(names, start, end, step, tier.Name)
 	store.QueryFiles(s.cfg.DataDir, tier, res)

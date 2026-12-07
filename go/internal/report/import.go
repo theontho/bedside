@@ -7,7 +7,9 @@ package report
 // (and 15m) buckets; hours vitals already has are skipped.
 
 import (
+	"encoding/binary"
 	"errors"
+	"hash/crc32"
 	"math"
 	"os"
 	"sort"
@@ -353,8 +355,8 @@ func Import(cfg *config.Config, srcDir string) error {
 			archive := strings.HasSuffix(name, ".htz")
 			text := blob
 			if archive {
-				if text, err = xz.Decode(blob, 1<<30); err != nil {
-					out.Printf("%s: %s\n", path, errName(err))
+				if text, err = xzText(blob); err != nil {
+					out.Printf("%s: %s\n", path, err)
 					continue
 				}
 			}
@@ -391,6 +393,29 @@ func Import(cfg *config.Config, srcDir string) error {
 	}
 	out.Printf("imported %d rows: %d raw hours (%d raw chunks written, %d hours skipped because vitals already has them), %d rollup-only files\n", st.rows, st.hours, st.rawChunks, st.skipped, st.bucketFiles)
 	return nil
+}
+
+// xzText is the first xz stream of blob, decompressed and verified. Errors
+// are named as Zig's are: EndOfStream, NotXzStream or WrongChecksum for the
+// 12-byte stream header, ReadFailed for anything after it.
+func xzText(blob []byte) ([]byte, error) {
+	if len(blob) < 6 {
+		return nil, errors.New("EndOfStream")
+	}
+	if string(blob[:6]) != "\xFD7zXZ\x00" {
+		return nil, errors.New("NotXzStream")
+	}
+	if len(blob) < 12 {
+		return nil, errors.New("EndOfStream")
+	}
+	if crc32.ChecksumIEEE(blob[6:8]) != binary.LittleEndian.Uint32(blob[8:12]) {
+		return nil, errors.New("WrongChecksum")
+	}
+	text, err := xz.DecodeFirst(blob, 1<<30)
+	if err != nil {
+		return nil, errors.New("ReadFailed")
+	}
+	return text, nil
 }
 
 // errName gives Zig-like error names for per-file import messages.
