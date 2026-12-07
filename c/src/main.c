@@ -51,23 +51,8 @@ static const char *opt(const args_t *a, const char *name) {
     return NULL;
 }
 
-/* std.fmt.parseInt for an unsigned type: optional '+', decimal digits with
- * single underscores between them; -1 when malformed or above max. */
-static long long parse_uint(const char *s, unsigned long long max) {
-    if (*s == '+') s++;
-    if (!*s || *s == '_') return -1;
-    unsigned long long v = 0;
-    for (; *s; s++) {
-        if (*s == '_') {
-            if (!s[1] || s[1] == '_') return -1;
-            continue;
-        }
-        if (*s < '0' || *s > '9') return -1;
-        v = v * 10 + (unsigned)(*s - '0');
-        if (v > max) return -1;
-    }
-    return (long long)v;
-}
+/* std.fmt.parseInt for an unsigned type; -1 when malformed or above max. */
+static long long parse_uint(const char *s, unsigned long long max) { return zparse_uint(s, strlen(s), max); }
 
 static bool flag(const args_t *a, const char *name) {
     for (int i = 0; i < a->n; i++)
