@@ -133,6 +133,32 @@ impl<const N: usize> fmt::Display for SBuf<N> {
     }
 }
 
+/// Bytes kept of a status line message: a longer one keeps its first
+/// STATUS_MAX - 3 bytes (cut on a character boundary) and "…" (set_status).
+pub(crate) const STATUS_MAX: usize = 512;
+
+/// `args` formatted for a buffer of `max` bytes (as Zig's sys.fmtCut): text
+/// that does not fit is cut rather than dropped, to the longest prefix that
+/// ends on a character boundary and leaves room for "…" (3 bytes), then "…".
+/// Under 3 bytes only the cut prefix is kept.
+pub(crate) fn fmt_cut(max: usize, args: fmt::Arguments) -> String {
+    let mut t = String::new();
+    let _ = t.write_fmt(args);
+    if t.len() <= max {
+        return t;
+    }
+    const ELL: &str = "\u{2026}";
+    if max < ELL.len() {
+        let n = sys::str_prefix(&t, max.saturating_sub(1)).len();
+        t.truncate(n);
+        return t;
+    }
+    let n = sys::str_prefix(&t, max - ELL.len()).len();
+    t.truncate(n);
+    t.push_str(ELL);
+    t
+}
+
 /// `sf!(N, "fmt", args..)` -> `SBuf<N>`.
 macro_rules! sf {
     ($n:literal, $($a:tt)*) => {{
@@ -884,8 +910,8 @@ impl<'c> State<'c> {
     }
 
     fn set_status(&mut self, args: fmt::Arguments) {
-        self.status.clear();
-        let _ = self.status.write_fmt(args);
+        // cut with "…" past STATUS_MAX bytes, as the Zig TUI's 512-byte buffer
+        self.status = fmt_cut(STATUS_MAX, args);
     }
 
     // ------------------------------------------------------------ host cache
@@ -2113,6 +2139,10 @@ impl State<'_> {
         self.vmax = 0;
         self.vpage = 0;
         self.procs_on_screen = false;
+        // the boxes drawn below ask again: none shown (classic, jobs, fleet,
+        // `o`, too small) means no process or sensor requests
+        self.pv.want_procs = false;
+        self.pv.want_sensors = false;
         let tiny = if self.style == ViewStyle::Btop && !self.show_jobs { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
         if tiny {
             s.text(0, 0, "vitals: too small", Style::DIM, s.w);
@@ -3281,6 +3311,32 @@ mod tests {
         assert!(st.status.is_empty(), "{}", st.status);
         st.conn = None;
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fmt_cut_keeps_what_fits_and_ends_a_cut_text_with_an_ellipsis() {
+        assert_eq!(fmt_cut(10, format_args!("{} {}", "abc", 12)), "abc 12");
+        assert_eq!(fmt_cut(10, format_args!("0123456789")), "0123456789"); // exactly full
+        assert_eq!(fmt_cut(10, format_args!("0123456789a")), "0123456\u{2026}");
+        // never inside a character: "é" (2 bytes) would straddle byte 7
+        assert_eq!(fmt_cut(10, format_args!("abcdef{}", "ééé")), "abcdef\u{2026}");
+        assert_eq!(fmt_cut(10, format_args!("€€€€")), "€€\u{2026}");
+        assert_eq!(fmt_cut(2, format_args!("abc")), "a");
+    }
+
+    #[test]
+    fn a_status_message_too_long_for_its_buffer_is_cut_with_an_ellipsis() {
+        // as the Zig TUI's 512-byte status buffer (Z6/RC2 there)
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        let addr = format!("/private/var/folders/xy/{}/T/vitals-parity/host-unknown/vitals.sock", "d".repeat(120));
+        st.set_status(format_args!("cannot connect to {} ({}); retrying in {}s (r now)", "nope", addr, 1));
+        assert!(st.status.starts_with("cannot connect to nope (/private"));
+        assert!(st.status.ends_with("retrying in 1s (r now)")); // 191 bytes: fits
+        let long = "€".repeat(300);
+        st.set_status(format_args!("cannot connect to {long}"));
+        assert!(st.status.len() <= STATUS_MAX && st.status.len() > STATUS_MAX - 6);
+        assert!(st.status.ends_with("€\u{2026}"));
     }
 
     #[test]

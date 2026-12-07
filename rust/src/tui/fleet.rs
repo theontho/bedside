@@ -201,7 +201,10 @@ impl FHost {
         let (_, rows) = crate::procs::parse(payload, 1);
         match rows.first() {
             Some(r) => {
-                self.top_name = sys::ucut(&r.name, 32).to_string();
+                // 32 characters, then at most 32 bytes ending on a character
+                // boundary (Zig's 32-byte top_name; a daemon other than ours
+                // may send any name)
+                self.top_name = sys::str_prefix(sys::ucut(&r.name, 32), 32).to_string();
                 self.top_cpu = r.cpu;
             }
             None => self.top_name.clear(),
@@ -507,7 +510,9 @@ impl Fleet {
         }
     }
 
-    /// Hide a host that reports the same name as an earlier, visible one.
+    /// Hide every host that reports the same name as an earlier, visible
+    /// one. Run over all hosts after each read, so the earlier entry wins
+    /// whichever host answers first.
     fn mark_dups(&mut self) {
         for i in 0..self.hosts.len() {
             if self.hosts[i].dup {
@@ -517,8 +522,13 @@ impl Fleet {
             let seen = self.hosts[..i].iter().any(|o| !o.dup && o.info.get("host") == Some(name));
             if seen {
                 let h = &mut self.hosts[i];
+                // hidden for good: drop its connection, and a reconnect in
+                // progress (its info is kept from the last connection)
                 h.dup = true;
                 h.conn = None;
+                h.pend = None;
+                h.res = None;
+                h.reconnect_at_ns = 0;
                 h.state = HostState::Idle;
             }
         }
@@ -1147,6 +1157,53 @@ mod tests {
         f.hosts[1].info.set(b"host=MacBookPro\n");
         f.mark_dups();
         assert!(!f.hosts[0].dup && f.hosts[1].dup);
+    }
+
+    #[test]
+    fn fleet_the_top_process_name_is_cut_to_32_bytes_on_a_character_boundary() {
+        // regression (RC1): Zig's 32-byte top_name overran for 20 × "Ä";
+        // here the name was cut to 32 characters only (up to 128 bytes)
+        let hs = hosts(&[("local", "/x")]);
+        let mut f = Fleet::new(&hs);
+        let h = &mut f.hosts[0];
+        let cases = [
+            ("Ä".repeat(20), "Ä".repeat(16)),  // 2-byte: 32 bytes exactly
+            ("€".repeat(20), "€".repeat(10)),  // 3-byte: 30, not 33
+            ("😀".repeat(9), "😀".repeat(8)), // 4-byte: 32
+            ("a".repeat(40), "a".repeat(32)),
+            ("x".repeat(31) + "Ä", "x".repeat(31)), // a character straddling byte 32
+            ("short Ä".to_string(), "short Ä".to_string()),
+        ];
+        for (name, want) in cases {
+            let p = format!("sort=cpu\n\n1\troot\t50\t\t\t\t\t\t\t{name}\t\n");
+            h.on_top(p.as_bytes());
+            assert_eq!(h.top_name, want);
+        }
+    }
+
+    #[test]
+    fn fleet_duplicate_hosts_do_not_depend_on_which_info_frame_arrives_first() {
+        // regression (RC3, Zig): the later entry's info arriving first left
+        // both shown; a hidden host also drops its reconnect
+        let hs = hosts(&[("local", "/x"), ("mac", "/y"), ("other", "/z")]);
+        let names: [&[u8]; 3] = [b"host=MacBookPro\n", b"host=MacBookPro\n", b"host=gpu-box\n"];
+        for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]] {
+            let mut f = Fleet::new(&hs);
+            let mut peers = Vec::new();
+            for h in &mut f.hosts {
+                let (a, b) = std::os::unix::net::UnixStream::pair().unwrap();
+                h.established(Stream::Unix(a));
+                peers.push(b);
+            }
+            f.hosts[1].reconnect_at_ns = 1;
+            for i in order {
+                f.hosts[i].info.set(names[i]);
+                f.mark_dups();
+            }
+            assert!(!f.hosts[0].dup && f.hosts[1].dup && !f.hosts[2].dup);
+            assert!(f.hosts[1].conn.is_none() && f.hosts[1].reconnect_at_ns == 0);
+            assert!(f.hosts[0].conn.is_some() && f.hosts[2].conn.is_some());
+        }
     }
 
     /// Regression: a 4-byte `n.tx` / `n.rx` from a daemon sliced past its end.
