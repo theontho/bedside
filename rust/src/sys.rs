@@ -308,7 +308,7 @@ pub fn human_bytes(n: f64) -> String {
 }
 
 /// Prefix for messages on stderr.
-pub const PROG: &str = "vitals-rs";
+pub const PROG: &str = "vitals";
 
 /// A float formatted as the Zig twin does with a precision (`{:.1}`): the
 /// shortest round-trip decimal rounded half up, so 1.25 shows as 1.3 and

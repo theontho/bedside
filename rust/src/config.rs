@@ -108,14 +108,30 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
             None => format!("{}/.config/{APP}/config.toml", sys::home()),
         },
     };
-    let text = match std::fs::read_to_string(&p) {
-        Ok(t) => t,
+    // errors carry the name Zig prints ("vitals: config: NotFound")
+    let text = match sys::read_file(&p, 1 << 20) {
+        Ok(t) => String::from_utf8_lossy(&t).into_owned(),
         Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_none() => String::new(),
-        Err(e) => return Err(e),
+        Err(e) => return Err(io::Error::new(e.kind(), zig_error_name(&e))),
     };
-    apply(&mut cfg, &text).map_err(|m| io::Error::new(io::ErrorKind::InvalidData, m))?;
+    if let Err(m) = apply(&mut cfg, &text) {
+        if m.starts_with("config line") {
+            crate::elog!("{m}");
+        }
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "BadConfig"));
+    }
     finish(&mut cfg);
     Ok(cfg)
+}
+
+/// The name of Zig's sys.Error for a failed read (src/sys.zig): NotFound,
+/// Access, or Sys for anything else (a directory, a file over the limit).
+fn zig_error_name(e: &io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::NotFound => "NotFound",
+        io::ErrorKind::PermissionDenied => "Access",
+        _ => "Sys",
+    }
 }
 
 /// Fill in path defaults that depend on the environment.
@@ -311,5 +327,15 @@ url = "http://192.0.2.10"
         apply(&mut cfg, "interval = 2.5\nfsync_seconds = 1e10").unwrap();
         assert_eq!(cfg.interval, 2);
         assert_eq!(cfg.fsync_seconds, u32::MAX);
+    }
+
+    /// Regression (flags config-missing): Rust printed the OS error text;
+    /// Zig prints NotFound, Access or Sys.
+    #[test]
+    fn config_read_errors_use_zig_names() {
+        let e = load(Some("/nonexistent/vitals/config.toml")).err().unwrap();
+        assert_eq!(e.to_string(), "NotFound");
+        let e = load(Some("/")).err().unwrap();
+        assert_eq!(e.to_string(), "Sys");
     }
 }

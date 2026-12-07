@@ -22,22 +22,21 @@ mod tui;
 
 use std::process::exit;
 
-const USAGE: &str = "vitals-rs: compact system stats daemon and TUI
+const USAGE: &str = "vitals: compact system stats daemon and TUI
 
-usage: vitals-rs [--host NAME|ADDR] [--config PATH]         TUI (default)
-              [--style btop|classic]                      TUI look (b toggles it; config: style)
-              [--privacy 1|2]                             for screenshots: 1 hides host names and
-                                                          IPs, 2 also CPU/GPU, disk and NIC names (p)
-              [--fleet]                                   every host at once (f toggles it)
-              [--dump WxH | --dump-ansi WxH]              render one frame as text and exit
-       vitals-rs --version | --help
-       vitals-rs daemon [--data DIR] [--socket PATH]        collector + read-only API
-       vitals-rs status                                     daemon and storage status
-       vitals-rs summary --since 7d [--json]                metric statistics, power and cost
-       vitals-rs jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
-       vitals-rs export --since 2h [--until T] [--step S] [--metrics a,b] --csv
-       vitals-rs fsck                                       verify stored chunks
-       vitals-rs import-host-telemetry DIR                  import host-telemetry archives
+usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
+       vitals --version | --help
+              [--style btop|classic]                   TUI look (b toggles it; config: style)
+              [--privacy 1|2]                          for screenshots: 1 hides host names and
+                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)
+              [--fleet]                                every host at once (f toggles it)
+       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
+       vitals status                                     daemon and storage status
+       vitals summary --since 7d [--json]                metric statistics, power and cost
+       vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
+       vitals export --since 2h [--until T] [--step S] [--metrics a,b] --csv
+       vitals fsck                                       verify stored chunks
+       vitals import-host-telemetry DIR                  import host-telemetry archives
 ";
 
 /// Command-line options: `--name value` or `--name=value` anywhere.
@@ -77,7 +76,7 @@ fn main() {
         return;
     }
     if args.flag("-V") || args.flag("--version") {
-        println!("vitals-rs {}", daemon::VERSION);
+        println!("vitals {} (vitals-rs)", daemon::VERSION);
         return;
     }
     // reject unknown options rather than ignoring them (an unknown flag used
@@ -135,6 +134,14 @@ fn main() {
             // SAFETY: isatty only inspects the descriptors.
             if spec.is_none() && unsafe { libc::isatty(0) == 0 || libc::isatty(1) == 0 } {
                 elog!("the TUI needs a terminal (use --dump WxH for text output)");
+                exit(2);
+            }
+            // reported before anything is drawn, with the usage exit code
+            // (as C, Nim and Odin; Zig prints a raw error name, Z7)
+            if let Some(sp) = spec
+                && tui::dump_size(sp).is_none()
+            {
+                elog!("bad --dump size '{sp}' (want WxH)");
                 exit(2);
             }
             let zoom: u8 = args.opt("--zoom").and_then(|z| z.parse().ok()).unwrap_or(0);

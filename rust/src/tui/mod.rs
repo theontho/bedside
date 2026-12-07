@@ -1717,6 +1717,17 @@ impl P<'_> {
 
 /// The first `n` bytes of `s`, cut back to a char boundary.
 /// The first `n` codepoints of `s` (labels cut to a column width).
+/// `--dump WxH`: None when it is not two numbers or larger than a terminal
+/// (as in Zig, over 900 columns or 1000 rows).
+pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
+    let (w, h) = spec.split_once('x')?;
+    let (w, h): (usize, usize) = (w.parse().ok()?, h.parse().ok()?);
+    if w > 900 || h > 1000 {
+        return None;
+    }
+    Some((w, h))
+}
+
 fn cut(s: &str, n: usize) -> &str {
     sys::ucut(s, n)
 }
@@ -1730,7 +1741,7 @@ impl State<'_> {
         s.clear();
         let tiny = if self.style == ViewStyle::Btop && !self.show_jobs { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
         if tiny {
-            s.text(0, 0, "vitals-rs: too small", Style::DIM, s.w);
+            s.text(0, 0, "vitals: too small", Style::DIM, s.w);
             return;
         }
         if self.show_fleet
@@ -2387,13 +2398,7 @@ impl App<'_> {
 
     /// Render one frame as text (tests and screenshots).
     fn dump(&mut self, spec: &str, ansi: bool) -> io::Result<()> {
-        let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)"));
-        let (w, h) = spec.split_once('x').ok_or_else(bad)?;
-        let (w, h): (usize, usize) = (w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?);
-        // as in Zig: a frame larger than this is not a terminal
-        if w > 900 || h > 1000 {
-            return Err(bad());
-        }
+        let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
         self.scr.resize(w, h);
         let st = &mut self.st;
         if st.show_fleet {
