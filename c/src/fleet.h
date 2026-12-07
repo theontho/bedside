@@ -28,6 +28,7 @@ typedef struct {
     uint32_t interval_s;
     bool dup, prefilled, filled;
     hist_t h_cpu, h_gpu[FLEET_GPU_ROWS], h_ram, h_watts;
+    char pbuf[24];
 } fhost_t;
 
 typedef struct fleet {

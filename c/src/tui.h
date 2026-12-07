@@ -11,6 +11,7 @@ typedef struct {
     bool jobs;          /* dump/start in the jobs view */
     const char *style;  /* "btop" | "classic" override */
     bool fleet;         /* start in the fleet view */
+    int privacy;        /* --privacy: 0 off, 1 names, 2 names and hardware */
 } tui_opts_t;
 
 int tui_main(config_t *cfg, const char *host, const tui_opts_t *opts);

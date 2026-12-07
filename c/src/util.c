@@ -267,6 +267,13 @@ uint32_t crc32(const void *data, size_t n) {
     return c ^ 0xFFFFFFFFu;
 }
 
+size_t utf8_prefix(const char *s, size_t len, size_t max) {
+    if (len <= max) return len;
+    size_t n = max;
+    while (n > 0 && ((uint8_t)s[n] & 0xC0) == 0x80) n--;
+    return n;
+}
+
 int64_t f2i(double x) {
     if (isnan(x)) return 0;
     x = round(x);
@@ -442,9 +449,12 @@ void sleep_ms(uint64_t ms) {
 int64_t parse_duration(const char *s) {
     size_t i = 0;
     while (s[i] >= '0' && s[i] <= '9') i++;
-    if (i == 0 || i > 18) return -1;
+    if (i == 0) return -1;
     int64_t n = 0;
-    for (size_t k = 0; k < i; k++) n = n * 10 + (s[k] - '0');
+    for (size_t k = 0; k < i; k++) {
+        if (n > (INT64_MAX - (s[k] - '0')) / 10) return -1;
+        n = n * 10 + (s[k] - '0');
+    }
     const char *u = s + i;
     int64_t mult;
     if (!*u || !strcmp(u, "s")) mult = 1;
@@ -494,10 +504,17 @@ bool parse_time(const char *s, int64_t now, int64_t *out) {
     return true;
 }
 
+void local_tm(int64_t t, struct tm *tm) {
+    /* years 0..9999 only: times can come from another host or from disk */
+    const int64_t lo = INT64_C(-62167219200) + 86400, hi = INT64_C(253402300799) - 86400;
+    time_t tt = (time_t)(t < lo ? lo : t > hi ? hi : t);
+    memset(tm, 0, sizeof *tm);
+    localtime_r(&tt, tm);
+}
+
 void fmt_local(char *buf, size_t cap, int64_t t) {
-    time_t tt = (time_t)t;
     struct tm tm;
-    localtime_r(&tt, &tm);
+    local_tm(t, &tm);
     snprintf(buf, cap, "%04d-%02d-%02d %02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
 }
 

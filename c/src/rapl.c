@@ -224,7 +224,10 @@ void rapl_watts(rapl_t *r, uint64_t now_ns, double w[2], bool has[2]) {
         if (he[i] && r->has_prev[i] && dt > 0.05) {
             uint64_t cur = e[i], p = r->prev[i], d;
             if (cur >= p) d = cur - p;
-            else d = r->max[i] > p ? r->max[i] - p + cur : 0; /* counter wrapped */
+            /* parse.wrapDelta: wrapped once, unless the range is unknown or
+             * the previous value lies above the stated maximum */
+            else if (r->max[i] == 0 || p > r->max[i]) d = 0;
+            else d = cur > UINT64_MAX - (r->max[i] - p) ? UINT64_MAX : cur + (r->max[i] - p);
             w[i] = (double)d / 1e6 / dt;
             has[i] = true;
         }

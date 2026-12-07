@@ -79,10 +79,8 @@ style_t pct_color(double p) {
 }
 
 void local_hms(int64_t t, char *buf, size_t cap) {
-    time_t tt = (time_t)t;
     struct tm tm;
-    memset(&tm, 0, sizeof tm);
-    localtime_r(&tt, &tm);
+    local_tm(t, &tm);
     snprintf(buf, cap, "%02d:%02d:%02d", tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
@@ -336,10 +334,10 @@ size_t gpus_of(const info_t *info, gpudesc_t *out, size_t cap) {
         if (n == cap) break;
         const char *pre = l + 4;
         size_t pl = (size_t)(eq - pre);
+        if (pl == 0) continue; /* "gpu.=x": no prefix */
         gpudesc_t g;
         memset(&g, 0, sizeof g);
-        /* Zig indexes pre[0] unchecked: "gpu.=x" from a peer panics it */
-        g.kind = pl > 0 && pre[0] == 'g' ? GK_NVIDIA : pl > 0 && pre[0] == 'a' ? GK_AMD : GK_APPLE;
+        g.kind = pre[0] == 'g' ? GK_NVIDIA : pre[0] == 'a' ? GK_AMD : GK_APPLE;
         g.name = eq + 1;
         if (pl > 8) pl = 8;
         memcpy(g.prefix, pre, pl);
@@ -997,10 +995,15 @@ static void connect_host(app_t *app) {
         uint64_t wait = schedule_reconnect(app);
         if (app->host_i == 0) {
             start_local(app);
-            app_set_status(app, "no daemon on %s: sampling locally, retrying in %llus", h->addr, (unsigned long long)wait);
+            app_set_status(app, "no daemon on %s: sampling locally, retrying in %llus",
+                           g_privacy >= 1 ? "this host" : h->addr, (unsigned long long)wait);
         } else {
-            app_set_status(app, "cannot connect to %s (%s); retrying in %llus (r now)", h->name, h->addr,
-                           (unsigned long long)wait);
+            if (g_privacy >= 1)
+                app_set_status(app, "cannot connect to %s; retrying in %llus (r now)", app_host_name(app),
+                               (unsigned long long)wait);
+            else
+                app_set_status(app, "cannot connect to %s (%s); retrying in %llus (r now)", h->name, h->addr,
+                               (unsigned long long)wait);
             if (!app->have_data) {
                 info_set(&app->info, "", 0);
                 dir_reset(&app->dir, 0);
@@ -1087,14 +1090,29 @@ const char *app_cached_label(app_t *app, char *buf, size_t cap) {
     return fmtb(buf, cap, " · cached %llds ago", (long long)(age < 0 ? 0 : age));
 }
 
+uint8_t g_privacy = 0;
+
+const char *masked(char *buf, size_t cap, uint8_t level, const char *prefix, size_t n, const char *real) {
+    if (g_privacy < level) return real;
+    const char *m = fmtb(buf, cap, "%s%zu", prefix, n);
+    return *m ? m : prefix;
+}
+
 const char *app_host_name(app_t *app) {
     const char *h = info_get(&app->info, "host");
-    return h ? h : app->hosts[app->host_i].name;
+    return masked(app->priv_host, sizeof app->priv_host, 1, "host ", app->host_i + 1,
+                  h ? h : app->hosts[app->host_i].name);
+}
+
+const char *app_cpu_model(app_t *app) {
+    const char *m = info_get(&app->info, "cpu");
+    return g_privacy >= 2 || !m ? "CPU" : m;
 }
 
 const char *app_loading_msg(app_t *app, char *buf, size_t cap) {
     if (app->have_data || app->local) return NULL;
-    const char *host = app->hosts[app->host_i].name;
+    const char *host =
+        masked(app->priv_host, sizeof app->priv_host, 1, "host ", app->host_i + 1, app->hosts[app->host_i].name);
     if (app->connecting) {
         const char *m = fmtb(buf, cap, "connecting to %s…", host);
         return *m ? m : "connecting…";
@@ -1119,8 +1137,9 @@ void app_footer(app_t *app, size_t y, size_t w) {
     const char *hosts_hint = app->nhosts > 1 ? " · tab host" : "";
     const char *sty = app->style == STYLE_BTOP ? "b classic" : "b btop";
     const char *sync_hint = app->style == STYLE_BTOP ? (app->net_sync ? " · s unsync" : " · s sync") : "";
-    fmtb(b, sizeof b, "q quits · %s%s · +/- zoom · ←→ scroll · %s%s · j jobs%s · %us", mode_name[app->mode], ob, sty,
-         sync_hint, hosts_hint, app->interval_s);
+    const char *priv = g_privacy == 0 ? " · p privacy" : g_privacy == 1 ? " · p privacy:names" : " · p privacy:all";
+    fmtb(b, sizeof b, "q quits · %s%s · +/- zoom · ←→ scroll · %s%s · j jobs%s%s · %us", mode_name[app->mode], ob, sty,
+         sync_hint, hosts_hint, priv, app->interval_s);
     scr_text(s, 0, y, b, st_dim(), w);
 }
 
@@ -1263,6 +1282,11 @@ static bool on_keys(app_t *app, const uint8_t *keys, size_t n) {
         case 'S': app->net_sync = !app->net_sync; break;
         case 'f':
         case 'F': toggle_fleet(app); break;
+        case 'p':
+        case 'P':
+            g_privacy = (uint8_t)((g_privacy + 1) % 3);
+            app->layout.valid = false;
+            break;
         default:
             if (k >= '1' && k <= '9') {
                 size_t idx = (size_t)(k - '1');
@@ -1424,7 +1448,7 @@ static int dump(app_t *app, const char *spec, bool ansi) {
     char *e1, *e2;
     if (!x) goto bad;
     unsigned long w = strtoul(spec, &e1, 10), h = strtoul(x + 1, &e2, 10);
-    if (e1 != x || *e2 || e1 == spec || e2 == x + 1 || w > 4096 || h > 4096) goto bad;
+    if (e1 != x || *e2 || e1 == spec || e2 == x + 1 || w > 900 || h > 1000) goto bad; /* as Zig (its row buffer) */
     scr_resize(&app->scr, w, h);
     if (!app->show_fleet) connect_host(app);
     if (app->show_fleet && app->fleet) fleet_gather(app->fleet, 3000);
@@ -1538,11 +1562,11 @@ int tui_main(config_t *cfg, const char *host_arg, const tui_opts_t *opts) {
             app->host_i = app->nhosts - 1;
         }
     }
+    g_privacy = (uint8_t)(opts->privacy < 0 ? 0 : opts->privacy > 2 ? 2 : opts->privacy);
     if (opts->fleet) toggle_fleet(app);
     int rc = 0;
     if (opts->dump) {
-        /* Zig: @enumFromInt(--zoom) panics above 4 */
-        if (opts->zoom > 0) app->mode = (mode_t_)(opts->zoom > 4 ? 4 : opts->zoom);
+        if (opts->zoom > 0) app->mode = (mode_t_)(opts->zoom > 4 ? 4 : opts->zoom); /* main rejects > 4 */
         if (opts->jobs) app->show_jobs = true;
         rc = dump(app, opts->dump, opts->dump_ansi);
     } else {

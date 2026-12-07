@@ -85,6 +85,17 @@ size_t ulenn(const char *s, size_t n) {
 
 size_t ulen(const char *s) { return ulenn(s, strlen(s)); }
 
+size_t ucut(const char *s, size_t len, size_t n) {
+    size_t i = 0;
+    for (size_t k = 0; i < len && k < n; k++) {
+        size_t l = seq_len((uint8_t)s[i]);
+        if (l == 0) l = 1;
+        if (i + l > len) break;
+        i += l;
+    }
+    return i;
+}
+
 size_t utf8_put(char *o, uint32_t cp) {
     if (cp < 0x80) {
         o[0] = (char)cp;
