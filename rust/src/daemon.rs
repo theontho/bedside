@@ -6,6 +6,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::jobs::Tracker;
 use crate::plug::Plug;
+use crate::procs;
 use crate::proto::{self, req, resp};
 use crate::series::{Registry, Sample};
 use crate::{elog, sys};
@@ -296,7 +297,14 @@ pub struct Daemon<'a> {
     /// tailnet address exists, or port in use); retried every 30 s.
     pending_listen: Vec<String>,
     last_listen_try_ns: u64,
+    /// per-process statistics, scanned only while a client asks (`p`)
+    procs: procs::Scanner,
+    procs_until_ns: u64,
 }
+
+/// Process scans while asked: every tick, but at most every 2 s (a scan
+/// reads a few files per process: ~5 ms for 600 processes).
+const PROCS_PERIOD_NS: u64 = 2_000_000_000;
 
 impl<'a> Daemon<'a> {
     pub fn new(cfg: &'a Config) -> io::Result<Daemon<'a>> {
@@ -330,6 +338,8 @@ impl<'a> Daemon<'a> {
             sample_ns_total: 0,
             pending_listen: Vec::new(),
             last_listen_try_ns: 0,
+            procs: procs::Scanner::new(),
+            procs_until_ns: 0,
         })
     }
 
@@ -353,6 +363,7 @@ impl<'a> Daemon<'a> {
         if self.jobs.is_some() {
             s += "jobs=1\n";
         }
+        s += &format!("procs={}\n", self.procs.keys_text());
         self.info = s.into_bytes();
     }
 
@@ -481,6 +492,14 @@ impl<'a> Daemon<'a> {
         if let Some(j) = &mut self.jobs {
             j.tick(t, &mut self.col);
         }
+        let now = sys::mono_ns();
+        if now < self.procs_until_ns && now.saturating_sub(self.procs.last_ns) >= PROCS_PERIOD_NS - 100_000_000 {
+            self.procs.scan(now, self.cpu_watts());
+        }
+        // nobody is asking any more: drop the kept /proc fds and old readings
+        if now >= self.procs_until_ns && self.procs.last_ns != 0 {
+            self.procs.reset();
+        }
         // a series registered after reset() but never set must still get an id slot
         if self.sample.vals.len() < self.reg.count() {
             self.sample.vals.resize(self.reg.count(), MISSING);
@@ -580,6 +599,46 @@ impl<'a> Daemon<'a> {
     }
 
     /// Answer one request into `out`; Err(name) becomes an 'E' frame.
+    /// CPU package power for the Linux per-process energy estimate.
+    fn cpu_watts(&self) -> Option<f64> {
+        ["p.pkg", "p.apu.cpu"].iter().find_map(|n| crate::collect::sval(&self.reg, &self.sample, self.reg.find(n)?))
+    }
+
+    /// Answer a process request. A cold start (nobody asked in the last
+    /// 10 s) scans once and answers without rates (window=0); clients ask
+    /// again a second later. The daemon never sleeps for a client.
+    fn answer_procs(&mut self, tcp: bool, payload: &[u8], out: &mut Vec<u8>) {
+        let mut r = Reader::new(payload);
+        let kraw = r.byte().unwrap_or(0);
+        let n = r.u16le().unwrap_or(20);
+        let key = match procs::Key::from_u8(kraw) {
+            Some(k) if self.procs.keys()[k as usize] => k,
+            _ => procs::Key::Cpu,
+        };
+        let now = sys::mono_ns();
+        if key == procs::Key::Net {
+            self.procs.want_net(now);
+        }
+        if now >= self.procs_until_ns || self.procs.last_ns == 0 {
+            self.procs.reset();
+            self.procs.scan(now, self.cpu_watts());
+        } else if now.saturating_sub(self.procs.last_ns) >= PROCS_PERIOD_NS {
+            // a second request before the next tick: fresh rates
+            self.procs.scan(now, self.cpu_watts());
+        }
+        self.procs_until_ns = sys::mono_ns() + 10_000_000_000;
+        let args = match self.cfg.proc_args.as_str() {
+            "all" => true,
+            "none" => false,
+            _ => !tcp,
+        };
+        let at = proto::begin(out, resp::PROCS);
+        let mut s = String::new();
+        self.procs.write(&mut s, procs::Opts { key, n: (n as usize).max(1), args });
+        out.extend_from_slice(s.as_bytes());
+        proto::end(out, at);
+    }
+
     fn handle(&mut self, ci: usize, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
         match ty {
             req::INFO => {
@@ -627,6 +686,17 @@ impl<'a> Daemon<'a> {
                 let key = proto::read_str16(&mut Reader::new(payload)).map_err(|_| "Corrupt")?;
                 let j = self.jobs.as_ref().ok_or("NoJobs")?;
                 proto::encode_result(out, &j.series(key));
+            }
+            req::PROCS => {
+                let tcp = self.clients[ci].tcp;
+                self.answer_procs(tcp, payload, out);
+            }
+            req::SENSORS => {
+                let at = proto::begin(out, resp::SENSORS);
+                let mut s = format!("t={}\n\n", self.sample.t);
+                self.col.sensor_list(&self.reg, &self.sample, &mut s);
+                out.extend_from_slice(s.as_bytes());
+                proto::end(out, at);
             }
             _ => return Err("UnknownRequest"),
         }
@@ -743,6 +813,81 @@ mod tests {
         b.set_nonblocking(true).unwrap();
         d.clients.push(Client::new(proto::Stream::Unix(b), false, sys::mono_ns()));
         a
+    }
+
+    /// One answer frame, flushing the daemon's side while it is larger
+    /// than the socket buffer.
+    fn read_answer(d: &mut Daemon, c: &mut UnixStream) -> (u8, Vec<u8>) {
+        c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..500 {
+            d.clients[0].flush();
+            if let Ok(n) = c.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            if got.len() >= 4 {
+                let len = u32::from_le_bytes(got[..4].try_into().unwrap()) as usize;
+                if got.len() >= 4 + len {
+                    return (got[4], got[5..4 + len].to_vec());
+                }
+            }
+        }
+        panic!("no answer");
+    }
+
+    /// `p` scans on demand (rates on a later request), falls back to cpu for
+    /// an unknown key, sends command lines only where proc_args allows; `n`
+    /// answers the sensor list with a sample-time header.
+    #[test]
+    fn process_and_sensor_requests() {
+        let (_root, mut cfg) = test_cfg("dpn");
+        for (proc_args, tcp, want_args) in [("local", false, true), ("local", true, false), ("all", true, true), ("none", false, false)] {
+            cfg.proc_args = proc_args.into();
+            let mut d = test_daemon(&cfg);
+            d.build_info();
+            assert!(String::from_utf8_lossy(&d.info).contains("\nprocs=cpu,mem,disk,"));
+            let mut c = attach(&mut d);
+            d.clients[0].tcp = tcp;
+            let mut b = Vec::new();
+            let at = proto::begin(&mut b, req::PROCS);
+            b.push(99); // unknown key
+            b.u16le(0); // at least one row
+            proto::end(&mut b, at);
+            c.write_all(&b).unwrap();
+            d.read_client(0);
+            let (ty, body) = read_answer(&mut d, &mut c);
+            assert_eq!(ty, resp::PROCS);
+            let (hdr, rows) = procs::parse(&body, 50);
+            assert_eq!(hdr.sort, procs::Key::Cpu);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(hdr.window, 0.0, "a cold start has no rates");
+            assert!(d.procs_until_ns > sys::mono_ns());
+            // the own process (by memory, 500 rows) carries args or not
+            let mut b = Vec::new();
+            let at = proto::begin(&mut b, req::PROCS);
+            b.push(procs::Key::Mem as u8);
+            b.u16le(500);
+            proto::end(&mut b, at);
+            c.write_all(&b).unwrap();
+            d.read_client(0);
+            let (_, body) = read_answer(&mut d, &mut c);
+            let (hdr, rows) = procs::parse(&body, 500);
+            assert_eq!(hdr.sort, procs::Key::Mem);
+            let me = rows.iter().find(|r| r.pid == std::process::id() as i32).expect("own process");
+            assert_eq!(!me.args.is_empty(), want_args, "{proc_args} tcp={tcp}");
+        }
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        let mut b = Vec::new();
+        let at = proto::begin(&mut b, req::SENSORS);
+        proto::end(&mut b, at);
+        c.write_all(&b).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        assert_eq!(ty, resp::SENSORS);
+        assert!(body.starts_with(b"t=0\n\n"), "{:?}", String::from_utf8_lossy(&body));
+        crate::sensors::parse(&body, 1000); // well-formed or empty
     }
 
     /// Regression (hostile-client q-bad-names): a name that is not UTF-8

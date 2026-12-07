@@ -26,7 +26,7 @@ pub mod rapl;
 pub use linux::Linux as Collector;
 
 #[cfg(target_os = "macos")]
-mod darwin;
+pub mod darwin;
 #[cfg(target_os = "macos")]
 pub mod macos;
 #[cfg(target_os = "macos")]
@@ -45,6 +45,18 @@ pub struct Shared {
     pub busy_us: f64,
     pub pkg_w: Option<f64>,
     pub gpu_w: [Option<f64>; MAX_GPUS],
+}
+
+/// A sample value in real units, or None.
+pub fn sval(reg: &crate::series::Registry, s: &crate::series::Sample, id: u32) -> Option<f64> {
+    if id as usize >= reg.count() {
+        return None;
+    }
+    let v = s.get(id);
+    if v == crate::series::MISSING {
+        return None;
+    }
+    Some(v as f64 / reg.get(id).scale as f64)
 }
 
 /// Agent process classification from comm: 0 claude, 1 codex, 2 node.

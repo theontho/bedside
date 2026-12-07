@@ -7,6 +7,7 @@ use super::rapl::{Mode, Rapl};
 use super::fs::Fs;
 use super::{Shared, agent_kind, clean_cpu_name};
 use crate::series::{Registry, Sample};
+use crate::sensors::{self, Hwmon};
 use crate::sys;
 use std::fs::File;
 use std::io;
@@ -147,6 +148,12 @@ pub struct Linux {
     core_ids: Vec<u32>,
     profile_on: bool,
     prof_ns: [u64; 9],
+    /// every hwmon reading, for the sensors panel; board temperatures and
+    /// chassis fans also become series (t.board, fan.N)
+    hw: Hwmon,
+    board_id: Option<u32>,
+    fan_ids: Vec<(u32, usize)>,
+    batt_id: Option<u32>,
 }
 
 fn open(path: impl AsRef<Path>) -> Option<File> {
@@ -237,6 +244,10 @@ impl Linux {
             core_ids: vec![0; MAX_CORES],
             profile_on: false,
             prof_ns: [0; 9],
+            hw: Hwmon::default(),
+            board_id: None,
+            fan_ids: Vec::new(),
+            batt_id: None,
         };
         l.register_fixed(reg);
         l.read_cpu_name();
@@ -406,6 +417,55 @@ impl Linux {
         self.ct_scanned = true; // coretemp inputs are fixed; map them once
         self.scan_zram(reg);
         self.scan_amd(reg);
+        self.scan_sensors(reg);
+    }
+
+    /// Board temperatures and chassis fans become series (t.board, fan.N);
+    /// a battery gives batt.w. The rest of hwmon is read only for the panel.
+    fn scan_sensors(&mut self, reg: &mut Registry) {
+        self.hw.scan();
+        self.hw.scan_ns = sys::mono_ns();
+        self.fan_ids.clear();
+        for (i, it) in self.hw.items.iter().enumerate() {
+            if it.board && self.board_id.is_none() {
+                self.board_id = Some(reg.add("t.board", 1));
+            }
+            if it.kind == sensors::Kind::Fan && it.group == "fans" && self.fan_ids.len() < 16 {
+                self.fan_ids.push((reg.add(&format!("fan.{}", self.fan_ids.len()), 1), i));
+            }
+        }
+        if self.batt_id.is_none() && sensors::linux_battery().is_some() {
+            self.batt_id = Some(reg.add("batt.w", 10));
+        }
+    }
+
+    /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`).
+    pub fn sensor_list(&mut self, reg: &Registry, s: &Sample, out: &mut String) {
+        let sval = |id: u32| super::sval(reg, s, id);
+        self.hw.refresh_all(sys::mono_ns());
+        self.hw.write(out);
+        if self.rapl.mode != Mode::None {
+            sensors::write_row(out, "cpu", "CPU package", "W", sval(self.id.pkg), None);
+            sensors::write_row(out, "cpu", "CPU cores", "W", sval(self.id.core), None);
+        }
+        if let Some(nv) = &self.nv {
+            for i in 0..nv.n() {
+                let ids = self.nv_ids[i];
+                let name = nv.dev_name(i);
+                sensors::write_row(out, "gpu", &format!("{name} temperature"), "C", sval(ids[6]), None);
+                sensors::write_row(out, "gpu", &format!("{name} fan"), "%", sval(ids[10]), Some(100.0));
+                sensors::write_row(out, "gpu", &format!("{name} power"), "W", sval(ids[4]), sval(ids[5]));
+            }
+        }
+        for a in self.amd.iter().filter(|a| a.apu) {
+            sensors::write_row(out, "power", "APU package", "W", sval(a.ids[5]), None);
+            sensors::write_row(out, "power", "APU CPU", "W", sval(a.ids[6]), None);
+            sensors::write_row(out, "power", "APU SoC", "W", sval(a.ids[7]), None);
+            sensors::write_row(out, "power", "APU GFX", "W", sval(a.ids[8]), None);
+        }
+        if let Some(b) = sensors::linux_battery() {
+            b.write(out);
+        }
     }
 
     fn scan_disks(&mut self, reg: &mut Registry) {
@@ -643,6 +703,24 @@ impl Linux {
         }
         if let Some(v) = self.mhz_last {
             s.set_f(self.id.mhz, 1, v);
+        }
+        if slow_tick {
+            self.hw.refresh_stored();
+        }
+        if let Some(bid) = self.board_id
+            && let Some(v) = self.hw.board_max()
+        {
+            s.set(bid, v.round() as i64);
+        }
+        for &(id, item) in &self.fan_ids {
+            if let Some(v) = self.hw.value_at(item) {
+                s.set(id, v.round() as i64);
+            }
+        }
+        if let Some(bid) = self.batt_id
+            && let Some(w) = sensors::linux_battery().and_then(|b| b.watts)
+        {
+            s.set_f(bid, 10, w);
         }
         self.mark(0, &mut pt);
 
@@ -979,6 +1057,14 @@ impl Linux {
             Mode::Direct => out.push_str("rapl=direct\n"),
             Mode::None => {}
         }
+        for (k, &(_, item)) in self.fan_ids.iter().enumerate() {
+            let it = &self.hw.items[item];
+            let _ = writeln!(out, "fan.{k}={}", it.label);
+            if let Some(x) = it.max {
+                let _ = writeln!(out, "fan.{k}.max={:.0}", sys::zf(x));
+            }
+        }
+        out.push_str("sensors=1\n");
         if self.nv_paged > 0 {
             let _ = writeln!(out, "nvml_paged_kib={}", self.nv_paged / 1024);
         }
