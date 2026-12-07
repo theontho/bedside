@@ -68,7 +68,7 @@ the protocol says clients ignore unknown keys.
 
 ## Install
 
-Requires Rust 1.85 or newer. Development uses 1.96.1.
+Requires Rust 1.88 or newer. Development uses 1.96.1.
 
 ```sh
 cargo build --release

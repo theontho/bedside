@@ -1,0 +1,262 @@
+# Development notes
+
+These are measurements and lessons from porting vitals to Rust 1.96.1. They
+are meant to compare directly with the [vitals DEV-NOTES](https://github.com/theontho/vitals/blob/24df663/docs/DEV-NOTES.md).
+
+The hosts:
+
+| host | hardware | notes |
+|---|---|---|
+| **gpu-box** | Ryzen 5 5600X, 12 threads, RTX 3090, Arch | Heavily loaded by batch jobs during every measurement: load 11 to 14, about 11 of 12 cores busy. |
+| **nas** | Ryzen 5 PRO 5350GE APU, ZFS | Load 11 to 14. |
+| **mac** | M1 Pro laptop | Load 6 to 11. |
+
+The Zig figures in this file come from vitals at 9724d45, built here with
+`zig build -Drelease` (ReleaseSafe). They were measured at the same time and
+on the same hosts as the Rust figures.
+
+## Build
+
+| | mac | gpu-box |
+|---|---|---|
+| clean debug build (`cargo build`, empty target dir, deps included) | 1.9 s | 2.3 s (4-core lease) |
+| incremental debug rebuild after touching `tui/mod.rs` | 0.4 s | — |
+| clean release build, shipping profile (fat LTO, 1 codegen unit) | 13.2 s | 4.7 s (4-core lease); 16 s at `-j2`, niced |
+| incremental release rebuild after touching `tui/mod.rs` | 13.3 s (fat LTO redoes everything) | — |
+| clean release build, cargo's default release profile | 3.9 s | — |
+| compiler peak RSS | 510 MB debug, 370 MB release | 275 MiB debug, 249 MiB release |
+| Zig, same mac: clean ReleaseSafe build / cross-compile to x86_64-linux | 15.4 s / 13.5 s | |
+
+Notes:
+
+- The debug profile uses `opt-level = 1`; plain `-O0` made the codec and
+  fuzz tests slow.
+- Peak RSS on mac comes from `/usr/bin/time -l`, which reports the largest
+  child, rustc. On gpu-box it comes from `getrusage` of the children.
+- CI on GitHub Actions (ubuntu-latest and macos-latest: test, clippy,
+  release build, collector and daemon smoke tests) takes about 1 min 20 s
+  per push. Zig's CI takes about 3 min.
+
+### Binary size
+
+| | mac (arm64) | gpu-box (x86_64 glibc) |
+|---|---|---|
+| shipping profile: `opt-level=3`, fat LTO, `codegen-units=1`, `panic=abort`, `strip`, overflow checks on | **838 KB** | **1.09 MB** |
+| cargo's default release profile (no LTO, 16 CGUs, unwind, not stripped) | 1.29 MB | — |
+| debug | 1.5 MB | — |
+| vitals (Zig) ReleaseSafe, for comparison | 822 KB | 1.05 MB |
+
+The release profile keeps `overflow-checks = true` on purpose, to match Zig
+ReleaseSafe: arithmetic overflow panics instead of wrapping silently.
+
+## Dependencies
+
+There are two direct dependencies and 5 crates in total, plus vitals-rs
+itself. Everything is built from source by cargo.
+
+| crate | why | lines of Rust (vendored) |
+|---|---|---|
+| `libc` 0.2 | System calls and C types: termios, poll, flock, getrusage, clock_gettime, dlopen, madvise, sysctl and the Mach types. std does not expose these. Only the target's modules are compiled. | 133 106 (all platforms) |
+| `lzma-rs` 0.3 (no default features) | The xz decoder for `import-host-telemetry` (`.htz` archives). Writing LZMA2 by hand is not worth it, and Zig's std has one built in. Pure Rust. | 4 007 |
+| ↳ `byteorder`, `crc`, `crc-catalog` | Pulled in by lzma-rs. | 5 522 + 1 636 + 3 241 |
+
+Deliberately **not** used, and written by hand instead:
+
+| not used | written by hand instead |
+|---|---|
+| serde/serde_json | `json.rs`: a 250-line value parser and escaper for agent-coord's `state.json` and the jobs API |
+| crc32fast | a const-built table (`codec.rs`) |
+| crossterm/ratatui | `tui/term.rs`, about 290 lines: a cell grid with diffed output, the same design as `term.zig` |
+| core-foundation and io-kit-sys | `collect/darwin.rs`: hand-declared `extern "C"` and an RAII guard for CF objects |
+| nvml-wrapper | `collect/nvml.rs`: dlopen and the 15 functions actually used |
+| reqwest/ureq | `plug.rs`: an HTTP/1.0 GET over `TcpStream` |
+| clap | `Args::opt` and `flag`, about 15 lines, the same as Zig |
+
+Each of these would have added tens to hundreds of crates, and binary size,
+for a few hundred lines saved. The Zig version has zero dependencies; Rust's
+std lacks only JSON, xz and the C bindings.
+
+## Code size
+
+Rust: 12 819 lines in `src/`, comments and tests included. About 1 160 of
+those are `#[cfg(test)]` modules. Zig: 10 852 lines.
+
+| area | Rust files | Rust lines | Zig lines |
+|---|---|---|---|
+| Linux collector: /proc, /sys, NVML, AMD, RAPL client | `collect/{linux,parse,nvml,rapl}.rs` | 1 889 | 1 716 (incl. the helper) |
+| macOS collector | `collect/{macos,darwin}.rs` | 1 425 | 1 072 |
+| storage: codec, chunks, rollups, WAL, query | `codec`, `store`, `db`, `series` | 2 081 | 1 924 |
+| daemon, wire protocol, smart plug | `daemon`, `proto`, `plug` | 1 221 | 905 |
+| per-job tracking and energy | `jobs`, `energy` | 1 381 | 1 181 |
+| TUI | `tui/{mod,term,jobsview}.rs` | 2 235 | 1 910 |
+| CLI reports, import, config, OS helpers, JSON | `report`, `status`, `import`, `main`, `config`, `sys`, `collect/mod`, `json` | 2 587 | 2 144 |
+
+Rust is about 18% longer. Where the extra lines come from:
+
+- More tests: 50 against 33.
+- `json.rs` (Zig has `std.json`).
+- Explicit `// SAFETY:` comments.
+- The rustfmt-style one-field-per-line struct literals that the forks wrote.
+
+Per line, the Rust is denser where iterators replace index loops (reports,
+import, rollups). It is longer where Zig's `defer` and error unions are
+shorter than an RAII type plus `?`/`map_err`, mostly in the FFI code.
+
+`vitals-rapl`, the privileged RAPL helper, is **not** ported. vitals-rs
+speaks its protocol and uses the installed binary, as the brief required.
+
+## Tests
+
+There are 50 unit tests. 47 run on macOS, 44 plus 2 ignored live tests on
+Linux, and one ignored live test on macOS. Compared with the Zig suite:
+
+- **Added:**
+  - WAL records with valid CRCs and wild deltas;
+  - an end-to-end `import-host-telemetry` run;
+  - the plug's HTTP client against a local server;
+  - protocol `R` frame round trip;
+  - TUI rendering;
+  - jobs summary JSON;
+  - a live two-sample macOS collector test.
+- **Ported:** all the Zig fixtures and cases.
+
+Beyond the unit tests, this was checked against the Zig implementation
+(details in [COMPARISON.md](COMPARISON.md#interoperability-verified)):
+
+- byte-identical chunk re-encoding and import;
+- both `fsck`s on each other's data;
+- identical `summary`, `export` and `jobs` output;
+- each TUI against the other's daemon;
+- WAL handoff in both directions;
+- a fuzz corpus of 3000 chunks fed to both.
+
+Development commands (not in the usage text):
+
+| command | does |
+|---|---|
+| `vitals-rs chunk-stats FILE.vch` | bytes and bits per value for each series (same output as Zig) |
+| `vitals-rs bench-sample [-n N] [--sleep-ms MS]` | collector cost, per phase |
+| `vitals-rs bench-jobs [-n N]` | job-tracker tick cost, per phase |
+| `vitals-rs recode IN OUT` | decode and re-encode a chunk; reports whether the bytes are identical |
+| `vitals-rs fuzz-chunks --from DATA [--out DIR] [-n N] [--seed S]` | mutated chunks with valid CRCs: decoded and queried in-process, optionally written out for any implementation's `fsck` |
+| `vitals-rs --dump WxH [--zoom N] [--jobs]` | render one TUI frame to stdout |
+
+## Footprint (measured)
+
+CPU is the share of one core over the run, from process CPU time (`ps` on
+macOS, `/proc/PID/stat` on Linux). RSS is resident memory. Each run started
+a Rust and a Zig daemon side by side, each with an empty config and its own
+temp directory, plus each implementation's TUI attached to its own daemon
+through a pty.
+
+| | run | Rust CPU | Zig CPU | Rust RSS | Zig RSS |
+|---|---|---|---|---|---|
+| daemon, gpu-box, 1 s, job tracking on (5 live jobs) | 15 min | **0.15%** | 0.16% | 13.4 MB (4.5 MB anon) | 13.2 MB (5.0 MB anon) |
+| daemon, nas, 1 s | 15 min | **0.094%** | 0.093% | 30.3 MB (22.8 MB anon) | 31.2 MB (23.9 MB anon) |
+| daemon, mac, 2 s | 12 min | **0.083%** | 0.085% | 11.3 MB | 11.2 MB |
+| TUI on its daemon, gpu-box | 15 min | 0.032% | 0.024% | 4.0 MB | 3.4 MB |
+| TUI on its daemon, nas | 15 min | 0.029% | 0.023% | 3.8 MB | 3.6 MB |
+| TUI on its daemon, mac | 12 min | 0.011% | 0.008% | 6.5 MB | 6.5 MB |
+
+Linux CPU figures come from `/proc` ticks (10 ms). Over 900 s, one tick is
+about 0.001%, so differences under 0.01% are noise. Both implementations
+land on the brief's targets: about 0.1% and about 12 MB for the gpu-box
+daemon, 0.17% or better on mac, and 0.03% and 3 MB for the TUI. The one
+exception is the gpu-box job tracker, which costs about 0.05% on top in
+both. The TUI in Rust takes a few hundredths of a percent more CPU than
+Zig's; its per-frame path allocates one `Vec` per received frame, which is
+the obvious thing to remove.
+
+On nas both daemons hold about 23 MB of anonymous memory, against about
+4 MB on gpu-box. The cause is the same in both implementations and was not
+investigated further; it is probably the amdgpu/DRM side of `gpu_metrics`
+reading.
+
+Per-sample collection cost (`bench-sample -n 20`, 100 ms apart):
+
+| | Rust wall / CPU | Zig wall / CPU |
+|---|---|---|
+| gpu-box (74 series; NVML is about 230 µs of it) | 656–699 / 551–575 µs | 615–764 / 514–567 µs |
+| nas (72 series; AMD `gpu_metrics` is about 420 µs) | 1108 / 850 µs | 968 / 823 µs |
+| mac (50 series; IOReport amortized) | 456–780 µs CPU | 333–602 µs CPU |
+
+Job-tracker tick, gpu-box (`bench-jobs -n 15`, 5 live jobs): Rust 1.29 ms
+per 2 s tick, Zig 1.47 ms. NVML per-process queries dominate both.
+
+The daemon's own "avg µs/sample" at shutdown is wall time per tick on a
+loaded host. It includes preemption, so it is not a CPU figure: Rust 4.7 ms
+vs Zig 4.3 ms on gpu-box, 1.56 vs 1.60 ms on nas, 7.7 vs 5.0 ms on mac.
+The mac gap was not investigated; process CPU time is the same, as the
+table shows.
+
+## Storage size
+
+<!--STORAGE-->
+
+## Bugs found while writing vitals-rs, and how
+
+In the Rust code:
+
+- **`mono_ns()` started at 1 s instead of at boot.** Periodic work keyed on
+  "last run at 0" was therefore not due on the first sample, so the slow
+  NVML fields (`g0.pl`, `g0.fan`, `g0.ps`) came out empty at first. Found on
+  gpu-box by the Linux port's live test, comparing against
+  `vitals-zig bench-sample`. Fix: `mono_ns` reads `CLOCK_MONOTONIC`, as Zig
+  does.
+- **Coverage printed as `-0.0%`.** `Iterator::sum` over an empty iterator
+  of `f64` returns −0.0 (IEEE: the identity for addition is −0.0). Found by
+  diffing `summary` output against Zig's on the fuzz corpus. Fix: fold from
+  `+0.0`.
+- **The plug's HTTP request was split across TCP segments.** An unbuffered
+  `write!` to a `TcpStream` issues one `write(2)` per format piece; the test
+  server read only the first one. Found by an intermittent test failure.
+  Fix: format into a `String` and call `write_all` once. A strict embedded
+  HTTP server on a real plug could have failed the same way.
+- **Chunks with a non-UTF-8 series name were rejected as corrupt.** Rust's
+  `&str` forced a decision that Zig never made. Found because the fuzz
+  corpus produced two files where the two `fsck`s disagreed. Fix: lossy
+  decoding. FORMAT.md now says readers should be lenient
+  ([theontho/vitals#1](https://github.com/theontho/vitals/pull/1)).
+- **`fsck` output differed** on corrupt chunks with mismatched headers: Zig
+  reports the header mismatch and then CORRUPT. Found the same way. Fixed
+  for identical output.
+- **zsh does not split words in `$A`**, so an early interop comparison
+  silently used default paths and appeared to show a large difference.
+  This was a test-harness problem, not a bug in vitals-rs.
+
+In the Zig code: see [COMPARISON.md](COMPARISON.md#zig-bugs-found-while-porting).
+Two of those bugs are integer-overflow panics on corrupt but CRC-valid
+input, and one is the prefill bug fixed upstream in 9724d45.
+
+There were no panics or crashes on the test hosts.
+
+## Toolchain and API friction
+
+- **Borrow checker vs. "context passing".** The Zig `Db` holds a pointer
+  to the `Registry` that the collector also mutates. In Rust that would be
+  `Rc<RefCell<…>>` or a lifetime knot. Passing `&Registry` / `&mut Registry`
+  into each call was simpler and made the data flow explicit; it took one
+  redesign before any code was written.
+- **Self-borrows in the daemon loop.** Code like
+  `self.handle(i, …, &mut self.clients[i].out)` is rejected.
+  `std::mem::take` the buffer, then put it back. This is idiomatic but
+  noisy.
+- **`OpenOptions` cannot combine `append` and `truncate`.** The WAL is
+  opened with append and then `set_len(0)`.
+- **Edition 2024:** `extern` blocks must be `unsafe extern`; let-chains
+  (`if let … && …`) are stable and shortened several parsers; `std::env`
+  setters are `unsafe`, but they are not used.
+- **rustfmt:** the code uses wider lines than rustfmt's default of 100. The
+  forks noticed that `cargo fmt --check` would rewrap everything, so CI
+  does not run it.
+- **Cross-compiling.** Zig cross-compiles to Linux from the Mac with no
+  setup. Rust needs a target toolchain and a linker (for example
+  `cargo-zigbuild`), so the Linux binaries were built on gpu-box instead.
+- **macOS FFI.** No `-sys` crates were used. Declaring CoreFoundation,
+  IOKit, IOReport (via dlsym) and Mach by hand took about as much code as
+  in Zig. Zig's `@cImport` was not used there either; the Zig version also
+  declares these by hand. Rust adds `unsafe` at each call and RAII guards
+  for CF objects.
+- **Stability:** no toolchain churn was hit. Only 1.96.1 was tested. The
+  declared MSRV is 1.88, the first release with let-chains in edition 2024.
+  Zig hit about 15 std API breaks moving to 0.17 (see the Zig DEV-NOTES).
