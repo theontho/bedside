@@ -312,6 +312,7 @@ TUI reads any daemon and the daemons can take over each other's data.
 | `odin/` | Odin | `vitals-odin` | `cd odin && ./build.sh` |
 | `c/` | C | `vitals-c` | `cd c && make` |
 | `nim/` | Nim | `vitals-nim` | `cd nim && ./build.sh` |
+| `swift/` | Swift | `vitals-swift` | `cd swift && swift build -c release` |
 | `python/` | Python (the original, no daemon) | `vitals` | none |
 
 Each port's README and docs/COMPARISON.md describe its build, install and
