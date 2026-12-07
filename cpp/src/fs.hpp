@@ -5,6 +5,8 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "series.hpp"
 
@@ -25,5 +27,35 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Pure helpers of fs.cpp, exposed for the unit tests.
+namespace fs_detail {
+
+// One mounted filesystem as listed by the OS.
+struct Mnt {
+    std::string key;    // device / ZFS pool / APFS container
+    std::string mount;  // mount point
+    bool zfs = false;   // key is a ZFS pool
+    uint64_t size = 0, avail = 0;
+    uint64_t used = 0;  // size - free (for ZFS summing)
+};
+
+// One filesystem a refresh lists: its size, shortest mount and a label
+// unique among the picks.
+struct Pick {
+    std::string key, mount;
+    bool zfs = false;
+    uint64_t size = 0, avail = 0;
+    std::string label;
+};
+
+std::vector<Pick> pick_all(const std::vector<Mnt>& mnts);
+// The last `parts` path components joined with '-', sanitised; "/" is root.
+std::string label_for(std::string_view mount, size_t parts);
+std::string sanitize(std::string_view s);
+// Undo the octal escapes /proc/self/mounts uses for space, tab, \n and \\.
+std::string unescape_mount(std::string_view s);
+
+}  // namespace fs_detail
 
 }  // namespace vitals
