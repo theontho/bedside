@@ -15,6 +15,8 @@ import * as btheme from "./btheme.ts";
 import * as btop from "./btop.ts";
 import * as fleet from "./fleet.ts";
 import { View as JobsView } from "./jobsview.ts";
+import * as pbox from "./panels.ts";
+import { Scanner } from "./procs.ts";
 
 const HIST = 600;
 const BLOCKS = [0x20, 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x2587, 0x2588];
@@ -35,6 +37,13 @@ export interface TuiOptions {
   styleOverride: string | null;
   privacy: number;
   fleetStart: boolean;
+  /** --keys STR: keys applied before a --dump screenshot */
+  dumpKeys: string | null;
+  /** --scroll N: a --dump screenshot scrolled N card rows (fleet view) or N
+   * rows (a host view page taller than the window) */
+  dumpScroll: number;
+  /** --no-mouse: no mouse reporting */
+  noMouse: boolean;
 }
 
 // ---------------------------------------------------------------- helpers
@@ -865,6 +874,7 @@ interface Local {
   reg: Registry;
   col: collect.Collector;
   sample: Sample;
+  procs: Scanner;
 }
 
 interface HostCache {
@@ -900,7 +910,328 @@ class Zoom {
   tier = "";
 }
 
+// ---------------------------------------------------------------- clicks
+
+/** Scrolling that keys, the wheel, swipes and the "more" counts share. */
+export type Nav = "up" | "down" | "page_up" | "page_down" | "home" | "end";
+
+/** What a click does. Every target is something on screen with a key
+ * equivalent: a key, a host (its number key or tab), or scrolling; `procs`
+ * is the process list (the wheel scrolls it; a click does nothing). */
+export type Act = { key: number } | { host: number } | { nav: Nav } | { procs: true };
+
+export function actEq(a: Act, b: Act): boolean {
+  if ("key" in a) return "key" in b && a.key === b.key;
+  if ("host" in a) return "host" in b && a.host === b.host;
+  if ("nav" in a) return "nav" in b && a.nav === b.nav;
+  return "procs" in b;
+}
+
+export interface Hit {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  act: Act;
+}
+
+/** The clickable areas of the last frame, in screen cells. A page taller
+ * than the window is drawn with `dy` rows scrolled away and `clip_h` rows
+ * shown: areas are moved and cut to what is on screen. */
+export class Hits {
+  static readonly MAX = 320;
+  items: Hit[] = [];
+  dy = 0;
+  clip_h = Number.MAX_SAFE_INTEGER;
+
+  get n(): number {
+    return this.items.length;
+  }
+
+  clear(): void {
+    this.items = [];
+    this.dy = 0;
+    this.clip_h = Number.MAX_SAFE_INTEGER;
+  }
+
+  /** Returns whether any of it is on screen. */
+  add(x: number, y: number, w: number, hh: number, act: Act): boolean {
+    if (w === 0 || hh === 0 || this.items.length === Hits.MAX) return false;
+    const top = Math.max(y, this.dy);
+    const bot = Math.min(y + hh, this.dy + this.clip_h);
+    if (bot <= top) return false;
+    this.items.push({ x, y: top - this.dy, w, h: bot - top, act });
+    return true;
+  }
+
+  /** The topmost area at (x, y): later areas (tags in a border) are on top
+   * of earlier ones (the box). */
+  at(x: number, y: number): Act | null {
+    for (let i = this.items.length - 1; i >= 0; i--) {
+      const t = this.items[i]!;
+      if (x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h) return t.act;
+    }
+    return null;
+  }
+
+  has(act: Act): boolean {
+    for (const t of this.items) if (actEq(t.act, act)) return true;
+    return false;
+  }
+}
+
+/** A footer hint ("b classic"); with an action it is clickable. `join`: no
+ * " · " before it ("+/- zoom" is "+", "/", "-", " zoom"). */
+export interface Hint {
+  t: string;
+  act?: Act | null;
+  join?: boolean;
+  st?: Style;
+}
+
+/** Hints joined by " · " on row y. Hints from `pin` on (scroll counts) are
+ * kept in view: when the line is too long they are right-aligned and the
+ * others are cut before them. */
+export function hintLine(s: Screen, y: number, w: number, segs: Hint[], pin: number, hits: Hits | null): void {
+  if (y >= s.h || w === 0) return;
+  const sep = " · ";
+  let total = 0;
+  let pinned = 0;
+  let any = false;
+  segs.forEach((sg, i) => {
+    if (sg.t.length === 0) return;
+    total += ulen(sg.t) + (any && !sg.join ? 3 : 0);
+    if (i >= pin) pinned += ulen(sg.t) + 3;
+    any = true;
+  });
+  const split = total > w && pinned > 0 && pinned < w;
+  let x = 0;
+  let first = true;
+  // out of room: nothing more before the pinned part (no hint after a gap,
+  // no "→" without its "←")
+  let full = false;
+  for (let i = 0; i < segs.length; i++) {
+    const sg = segs[i]!;
+    if (sg.t.length === 0) continue;
+    if (split && i >= pin && x < w - pinned + 3) {
+      // the pinned part starts at its right-aligned place
+      x = w - pinned + 3;
+      first = true;
+      full = false;
+    }
+    if (full) continue;
+    const lim = split && i < pin ? w - pinned : w;
+    if (!first && !sg.join) {
+      // no separator without some of the hint after it
+      if (x + 3 >= lim) {
+        full = true;
+        continue;
+      }
+      x += s.text(x, y, sep, DIM, lim - x);
+    }
+    first = false;
+    if (x >= lim) {
+      full = true;
+      continue;
+    }
+    const n = s.text(x, y, sg.t, sg.st ?? DIM, lim - x);
+    if (sg.act && hits && n === ulen(sg.t)) hits.add(x, y, n, 1, sg.act);
+    x += n;
+    if (n < ulen(sg.t)) full = true;
+  }
+}
+
+// ---------------------------------------------------------------- keys and mouse
+
+const KEY_PEND_MAX = 32;
+/** bytes per read of the terminal (a burst of wheel reports is ~16 each) */
+export const READ_MAX = 1024;
+/** lines a wheel step (or a phone swipe's step) scrolls the host view */
+const WHEEL_LINES = 3;
+/** a lone ESC and the read after it are one sequence within this time */
+export const ESC_JOIN_NS = 50e6;
+
+export type MouseEv = "press" | "release" | "drag" | "move" | "wheel_up" | "wheel_down" | "other";
+
+/** A mouse report. Coordinates are 0-based cells; wheel events (and the
+ * swipes of phone terminals, which arrive as wheel events) have no release. */
+export interface Mouse {
+  ev: MouseEv;
+  /** 0 left, 1 middle, 2 right (press, release, drag) */
+  button: number;
+  x: number;
+  y: number;
+}
+
+/** From the button byte (`cb`, already minus 32 in legacy reports), 1-based
+ * coordinates and, for SGR, whether the final was 'm'. */
+export function mouseDecode(cb: number, x1: number, y1: number, released: boolean): Mouse {
+  const x = sub(x1, 1);
+  const y = sub(y1, 1);
+  const btn = cb & 3;
+  if ((cb & 64) !== 0 && (cb & 128) === 0) {
+    const ev: MouseEv = btn === 0 ? "wheel_up" : btn === 1 ? "wheel_down" : "other"; // horizontal wheel
+    return { ev, button: 0, x, y };
+  }
+  if ((cb & 128) !== 0) return { ev: "other", button: 0, x, y }; // buttons 8-11
+  if ((cb & 32) !== 0) return { ev: btn === 3 ? "move" : "drag", button: btn, x, y };
+  if (released) return { ev: "release", button: btn, x, y };
+  // legacy reports say "released" with button 3, not which one
+  if (btn === 3) return { ev: "release", button: 0, x, y };
+  return { ev: "press", button: btn, x, y };
+}
+
+const U32_MAX = 4294967295;
+
+/** Zig std.fmt.parseInt(u32, s, 10) (null on any error). */
+function parseU32Z(s: string): number | null {
+  try {
+    const v = parseUsizeZ(s);
+    return v > U32_MAX ? null : v;
+  } catch {
+    return null;
+  }
+}
+
+/** "<b;x;y" with final M (press, drag, wheel) or m (release). */
+function parseSgrMouse(params: string, final: number): Mouse | null {
+  if (params.length < 2 || params[0] !== "<") return null;
+  const f = params.slice(1).split(";");
+  if (f.length !== 3) return null;
+  const v: number[] = [];
+  for (const x of f) {
+    const n = parseU32Z(x);
+    if (n === null) return null;
+    v.push(n);
+  }
+  return mouseDecode(v[0]!, v[1]!, v[2]!, final === 0x6d);
+}
+
+export type Key =
+  | { t: "byte"; b: number }
+  /** ESC [ params final */
+  | { t: "csi"; params: string; final: number }
+  /** ESC O final (F1-F4, application-mode arrows) */
+  | { t: "ss3"; f: number }
+  /** a mouse report (SGR ESC [ < b ; x ; y M/m, or legacy ESC [ M b x y) */
+  | { t: "mouse"; m: Mouse }
+  /** alt+key, a lone ESC, a malformed sequence: skipped */
+  | { t: "ignored" }
+  /** ESC [ or ESC O whose end is not in this read */
+  | { t: "incomplete" };
+
+const isDigit = (c: number) => c >= 0x30 && c <= 0x39;
+
+/** The next key in `b` (non-empty) and its length in bytes. Complete CSI and
+ * SS3 sequences are one key, so F2 (ESC O Q) is not ESC, O, Q; mouse reports
+ * are one key, so their coordinates are never read as keys. */
+export function parseKey(b: Uint8Array): { key: Key; len: number } {
+  if (b[0] !== 0x1b) return { key: { t: "byte", b: b[0]! }, len: 1 };
+  if (b.length === 1) return { key: { t: "ignored" }, len: 1 };
+  switch (b[1]) {
+    case 0x5b: {
+      // legacy (X10) mouse: ESC [ M and three bytes, each value + 32
+      if (b.length >= 3 && b[2] === 0x4d) {
+        if (b.length < 6) return { key: { t: "incomplete" }, len: b.length };
+        if (b[3]! < 32 || b[4]! <= 32 || b[5]! <= 32) return { key: { t: "ignored" }, len: 6 };
+        return { key: { t: "mouse", m: mouseDecode(b[3]! - 32, b[4]! - 32, b[5]! - 32, false) }, len: 6 };
+      }
+      let i = 2;
+      while (i < b.length && b[i]! >= 0x30 && b[i]! <= 0x3f) i++; // parameters
+      const pend = i;
+      while (i < b.length && b[i]! >= 0x20 && b[i]! <= 0x2f) i++; // intermediates
+      if (i === b.length) return { key: { t: "incomplete" }, len: b.length };
+      if (b[i]! >= 0x40 && b[i]! <= 0x7e) {
+        const params = Buffer.from(b.subarray(2, pend)).toString("latin1");
+        if (params.length > 0 && params[0] === "<" && (b[i] === 0x4d || b[i] === 0x6d)) {
+          // a malformed report is dropped whole, never typed
+          const m = parseSgrMouse(params, b[i]!);
+          if (m !== null) return { key: { t: "mouse", m }, len: i + 1 };
+          return { key: { t: "ignored" }, len: i + 1 };
+        }
+        return { key: { t: "csi", params, final: b[i]! }, len: i + 1 };
+      }
+      return { key: { t: "ignored" }, len: i }; // broken: drop what was read
+    }
+    case 0x4f: {
+      let i = 2;
+      while (i < b.length && (isDigit(b[i]!) || b[i] === 0x3b)) i++; // modifiers
+      if (i === b.length) return { key: { t: "incomplete" }, len: b.length };
+      if (b[i]! >= 0x40 && b[i]! <= 0x7e) return { key: { t: "ss3", f: i === 2 ? b[i]! : 0 }, len: i + 1 };
+      return { key: { t: "ignored" }, len: i };
+    }
+    // ESC ESC [ C (alt+arrow): the second ESC starts the sequence
+    case 0x1b:
+      return { key: { t: "ignored" }, len: 1 };
+  }
+  return { key: { t: "ignored" }, len: 2 }; // alt+key
+}
+
+/** `WxH` for --dump: at most 900x1000; 0x0 is an empty frame. */
+export function parseDumpSize(spec: string): [number, number] | null {
+  const x = spec.indexOf("x");
+  if (x < 0) return null;
+  let w: number, h: number;
+  try {
+    w = parseUsizeZ(spec.slice(0, x));
+    h = parseUsizeZ(spec.slice(x + 1));
+  } catch {
+    return null;
+  }
+  if (w > 900 || h > 1000) return null;
+  return [w, h];
+}
+
+/** Zig std.fmt.parseInt(usize, s, 10), or null. */
+export function parseUsizeOrNull(s: string): number | null {
+  try {
+    return parseUsizeZ(s);
+  } catch {
+    return null;
+  }
+}
+
 let quitFlag = false;
+/** set on SIGCONT: repaint every cell */
+let redrawAll = false;
+/** the terminal set up by run (restored on the exit and signal paths) */
+let activeTerm: term.Term | null = null;
+const QUIT_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP", "SIGQUIT"] as const;
+
+/** ^Z: give the terminal back (mouse reporting off, main screen, the saved
+ * mode), stop as the default action would, and take it again on fg. When
+ * the stop is discarded (an orphaned process group) the terminal is taken
+ * back at once. */
+function suspendTui(): void {
+  const t = activeTerm;
+  if (t) t.leave();
+  process.stdin.pause();
+  try {
+    // SIGTSTP with its default action: stops here until fg (signals to
+    // oneself are delivered before kill returns)
+    const own = process.listeners("SIGTSTP");
+    for (const l of own) process.off("SIGTSTP", l as () => void);
+    process.kill(process.pid, "SIGTSTP");
+    for (const l of own) process.on("SIGTSTP", l as () => void);
+  } catch {}
+  retake();
+}
+
+/** fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+ * terminal again if it was given back. */
+function retake(): void {
+  const t = activeTerm;
+  if (t && !t.entered) t.enterTty(!!process.stdout.isTTY);
+  process.stdin.resume();
+  redrawAll = true;
+  waker.kick();
+}
+
+/** Leave the TUI's terminal modes (mouse reporting first) from an exit or
+ * signal path; nothing when the TUI is not running. */
+export function emergencyRestore(): void {
+  activeTerm?.leave();
+}
 
 export class App {
   scr = new term.Screen();
@@ -952,6 +1283,30 @@ export class App {
   pendLive: Uint8Array | null = null;
   fleet: fleet.Fleet | null = null;
   showFleet = false;
+  /** an escape sequence cut at the end of a read, and when a lone ESC was held */
+  keyPend = new Uint8Array(0);
+  keyPendNs = 0;
+  /** The status line says "reconnected; waiting for data" until a live frame. */
+  awaitLive = false;
+  /** process and sensors boxes (btop view): answers and key state */
+  pv = new pbox.State();
+  /** `o`: the process/sensors boxes off where they are on by default (wide,
+   * narrow, strip) and on where they are off (medium) */
+  panels_flip = false;
+  /** clickable areas of the last frame */
+  hits = new Hits();
+  /** host view page taller than the window: first row shown, the largest
+   * first row (0: the page fits), rows shown */
+  vscroll = 0;
+  vmax = 0;
+  vpage = 0;
+  /** the tall page is drawn here, then its visible rows are copied */
+  vscr = new term.Screen();
+  /** the process box has rows on screen this frame */
+  procs_on_screen = false;
+  /** a left-button press: a click on release if it did not move, a drag
+   * (touch scrolling) if it did */
+  press: { x: number; y: number; last_y: number; moved: boolean; acc: number; target: Act | null } | null = null;
 
   constructor(public cfg: Config) {}
 
@@ -1014,6 +1369,7 @@ export class App {
   switchState(): number | null {
     this.saveHost();
     this.jobs.reset();
+    this.pv.reset();
     const since = this.restoreHost(this.hostI);
     this.cachedAt = since ?? 0;
     if (since === null) {
@@ -1040,6 +1396,9 @@ export class App {
   async connectHost(): Promise<void> {
     this.conn?.close();
     this.conn = null;
+    // a retry after a lost or failed connection (the status line says so):
+    // keep saying it until data arrives, not a plain "loading…"
+    const retry = this.status.length > 0 && this.loaded !== null && this.loaded === this.hostI;
     const since = this.switchState();
     this.connecting = true;
     this.paintNow();
@@ -1079,6 +1438,8 @@ export class App {
         cn.send(b.toBytes());
       } catch {}
       this.status = "";
+      this.awaitLive = retry;
+      if (retry) this.setStatus(`reconnected; waiting for data from ${this.hostName()}…`);
       this.pendLive = null;
       this.connecting = false;
       this.paintNow();
@@ -1111,13 +1472,14 @@ export class App {
     if (this.local !== null) return;
     const reg = new Registry();
     const col = await collect.create(reg);
-    const l: Local = { reg, col, sample: new Sample() };
+    const l: Local = { reg, col, sample: new Sample(), procs: new Scanner() };
     this.local = l;
     this.intervalS = this.cfg.interval;
     let ib = cap(256, `host=${sys.hostname()}\nsource=local\n`);
     l.sample.reset(reg.count(), sys.now());
     col.sample(l.sample);
     ib += col.info();
+    ib += `procs=${l.procs.keysText()}\n`;
     const c = this.cfg;
     if (c.price_per_kwh !== null) ib += cap(256, `price_per_kwh=${sys.fmtD(c.price_per_kwh)}\ncurrency=${c.currency}\n`);
     ib += cap(256, `baseline_watts=${sys.fmtD(c.baseline_watts)}\npsu_efficiency=${sys.fmtD(c.psu_efficiency)}\n`);
@@ -1130,6 +1492,7 @@ export class App {
     try {
       l.col.close();
     } catch {}
+    l.procs.close();
     this.local = null;
   }
 
@@ -1153,6 +1516,21 @@ export class App {
     this.haveData = true;
     this.lastT = l.sample.t;
     this.pushHist();
+    this.localPanels();
+  }
+
+  /** Standalone mode: the process and sensors boxes from in-process readers. */
+  localPanels(): void {
+    const l = this.local;
+    if (!l) return;
+    if (!this.pv.want_procs && !this.pv.want_sensors) return;
+    const cpuW = this.dir.get("p.pkg") ?? this.dir.get("p.apu.cpu");
+    this.pv.localRefresh(l.procs, l.col, l.sample, cpuW);
+  }
+
+  /** Which boxes the btop layout has for this host. */
+  boxOpts(hasPower: boolean): btop.Opts {
+    return { has_power: hasPower, procs: pbox.supportsProcs(this.info), sensors: pbox.supportsSensors(this.info), flip: this.panels_flip };
   }
 
   private async prefill(since: number | null): Promise<void> {
@@ -1273,6 +1651,12 @@ export class App {
           case proto.Resp.result:
             this.onResult(fr.payload);
             break;
+          case proto.Resp.procs:
+            this.pv.onProcs(fr.payload);
+            break;
+          case proto.Resp.sensors:
+            this.pv.onSensors(fr.payload);
+            break;
         }
       } catch {}
     }
@@ -1310,6 +1694,10 @@ export class App {
     this.lastT = t;
     this.haveData = true;
     this.cachedAt = 0;
+    if (this.awaitLive) {
+      this.awaitLive = false;
+      this.status = "";
+    }
     this.pushHist();
   }
 
@@ -1475,6 +1863,7 @@ export class App {
   async run(): Promise<void> {
     this.t.enter();
     this.tty = true;
+    activeTerm = this.t;
     const keyq: Buffer[] = [];
     let stdinGone = false;
     const onData = (d: Buffer) => {
@@ -1493,8 +1882,15 @@ export class App {
       quitFlag = true;
       waker.kick();
     };
+    const onTstp = () => suspendTui();
+    const onCont = () => retake();
+    const onExit = () => emergencyRestore();
     process.on("SIGWINCH", onWinch);
-    process.on("SIGTERM", onTerm);
+    // TERM, INT, HUP, QUIT quit (the terminal is restored on the way out)
+    for (const sg of QUIT_SIGNALS) process.on(sg, onTerm);
+    process.on("SIGTSTP", onTstp);
+    process.on("SIGCONT", onCont);
+    process.on("exit", onExit);
     process.stdout.on?.("resize", onWinch);
     try {
       await this.connectHost();
@@ -1517,6 +1913,12 @@ export class App {
           lastAgeS = sys.now();
           dirty = true;
         }
+        if (redrawAll) {
+          // back from ^Z: the terminal was in another state meanwhile
+          redrawAll = false;
+          this.scr.full = true;
+          dirty = true;
+        }
         if (dirty) {
           this.draw();
           this.bytesOut += this.scr.flush(this.t.fdOut);
@@ -1537,11 +1939,15 @@ export class App {
         if (stdinGone && keyq.length === 0) break;
         while (keyq.length > 0) {
           const k = keyq.shift()!;
-          for (let i = 0; i < k.length; i += 64) if (await this.onKeys(k.subarray(i, i + 64))) dirty = true;
+          for (let i = 0; i < k.length; i += READ_MAX) if (await this.onKeys(k.subarray(i, i + READ_MAX))) dirty = true;
         }
         if (this.fleet) {
           if (this.fleet.handle() && this.showFleet) dirty = true;
           if (this.fleet.tick() && this.showFleet) dirty = true;
+        }
+        if (this.conn !== null && this.conn.broken) {
+          this.connLost("closed");
+          dirty = true;
         }
         const cn = this.conn;
         if (cn !== null && (cn.rx !== this.lastRx || cn.closed)) {
@@ -1571,11 +1977,16 @@ export class App {
           dirty = true;
         }
         if (this.showJobs && this.conn !== null) this.jobs.maybeRequest(this.conn);
+        if (!this.showJobs && !this.showFleet && this.conn !== null) this.pv.maybeRequest(this.conn, this.info, this.intervalS);
       }
     } finally {
       process.stdin.off("data", onData);
       process.off("SIGWINCH", onWinch);
-      process.off("SIGTERM", onTerm);
+      for (const sg of QUIT_SIGNALS) process.off(sg, onTerm);
+      process.off("SIGTSTP", onTstp);
+      process.off("SIGCONT", onCont);
+      process.off("exit", onExit);
+      activeTerm = null;
       this.t.leave();
       process.stdin.pause();
     }
@@ -1587,17 +1998,64 @@ export class App {
     return Math.floor((cols - 3) / 2);
   }
 
-  private async onKeys(keys: Uint8Array): Promise<boolean> {
+  /** Returns true when the screen needs a redraw. */
+  async onKeys(keysIn: Uint8Array): Promise<boolean> {
+    let keys = keysIn;
+    // a lone ESC held from a read long ago was typed: drop it, so the next
+    // key is not read as alt+key
+    if (this.keyPend.length === 1 && sys.monoNs() - this.keyPendNs > ESC_JOIN_NS) this.keyPend = new Uint8Array(0);
+    // a sequence cut by the previous read comes first
+    if (this.keyPend.length > 0) {
+      const n = Math.min(keysIn.length, KEY_PEND_MAX + READ_MAX - this.keyPend.length);
+      const j = new Uint8Array(this.keyPend.length + n);
+      j.set(this.keyPend, 0);
+      j.set(keysIn.subarray(0, n), this.keyPend.length);
+      keys = j;
+      this.keyPend = new Uint8Array(0);
+    }
+    let i = 0;
     let changed = false;
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!;
-      if (k === 0x1b && i + 2 < keys.length && keys[i + 1] === 0x5b) {
-        const a = keys[i + 2]!;
-        i += 2;
-        if (a === 0x44) this.scroll(1);
-        else if (a === 0x43) this.scroll(-1);
-        else if (a === 0x5a) await this.prevHost();
-        else continue;
+    while (i < keys.length) {
+      // a read that ends in ESC may have cut a sequence (a burst of wheel
+      // reports): keep the ESC for the next read, which joins it if it
+      // comes at once (a typed ESC does nothing either way)
+      if (keys[i] === 0x1b && i + 1 === keys.length) {
+        this.keyPend = new Uint8Array([0x1b]);
+        this.keyPendNs = sys.monoNs();
+        break;
+      }
+      const pk = parseKey(keys.subarray(i));
+      const key = pk.key;
+      if (key.t === "mouse") {
+        i += pk.len;
+        if (await this.onMouse(key.m)) changed = true;
+        continue;
+      }
+      if (key.t === "incomplete") {
+        // wait for the rest (terminals write a sequence at once, so this is
+        // a read boundary, not a typed ESC)
+        if (pk.len <= KEY_PEND_MAX) this.keyPend = keys.slice(i, i + pk.len);
+        break;
+      }
+      if (key.t === "ignored") {
+        i += pk.len;
+        continue;
+      }
+      if (key.t === "csi" || key.t === "ss3") {
+        i += pk.len;
+        if (await this.onSequence(key)) changed = true;
+        continue;
+      }
+      const k = key.b;
+      i += pk.len;
+      // ^Z (raw mode reads it as a byte): give the terminal back and stop
+      if (k === 0x1a && this.tty) {
+        suspendTui();
+        changed = true;
+        continue;
+      }
+      // process box sort keys (only those the host offers, only while shown)
+      if (this.pv.want_procs && !this.showJobs && !this.showFleet && this.pv.onKey(k, this.info)) {
         changed = true;
         continue;
       }
@@ -1652,6 +2110,12 @@ export class App {
         case "S":
           this.netSync = !this.netSync;
           break;
+        case "o":
+        case "O":
+          if (this.style !== "btop" || !this.panelsAvail()) continue;
+          this.panels_flip = !this.panels_flip;
+          this.pv.scroll = 0;
+          break;
         case "f":
         case "F":
           this.toggleFleet();
@@ -1676,6 +2140,175 @@ export class App {
       changed = true;
     }
     return changed;
+  }
+
+  /** Arrows, shift-tab, page keys and Home/End; every other complete
+   * sequence (F1, F2, modified arrows, ...) is ignored rather than read as
+   * its bytes. */
+  private async onSequence(key: Key): Promise<boolean> {
+    let a: number;
+    let params: string;
+    if (key.t === "csi") {
+      a = key.final;
+      params = key.params;
+    } else if (key.t === "ss3") {
+      a = key.f; // application cursor keys: ESC O C
+      params = "";
+    } else return false;
+    if (params.length === 0) {
+      switch (a) {
+        case 0x44:
+          this.scroll(1);
+          break;
+        case 0x43:
+          this.scroll(-1);
+          break;
+        case 0x5a:
+          if (key.t !== "csi") return false;
+          await this.prevHost();
+          break;
+        case 0x41:
+          return this.nav("up", false);
+        case 0x42:
+          return this.nav("down", false);
+        case 0x48:
+          return this.nav("home", true);
+        case 0x46:
+          return this.nav("end", true);
+        default:
+          return false;
+      }
+      return true;
+    }
+    if (key.t !== "csi") return false;
+    // shift+arrows and shift+PgUp/PgDn: the page, never the process list
+    if (params === "1;2" && (a === 0x41 || a === 0x42)) return this.nav(a === 0x41 ? "up" : "down", true);
+    if (a !== 0x7e) return false;
+    if (params === "5") return this.nav("page_up", false);
+    if (params === "6") return this.nav("page_down", false);
+    if (params === "5;2") return this.nav("page_up", true);
+    if (params === "6;2") return this.nav("page_down", true);
+    if (params === "1" || params === "7") return this.nav("home", true);
+    if (params === "4" || params === "8") return this.nav("end", true);
+    return false;
+  }
+
+  /** Scrolling by keys, wheel, swipe or a "more" count. The fleet view
+   * scrolls by card rows. The host view: the process list when its box is on
+   * screen (unless `page`), else the page when it is taller than the window;
+   * at either end of the list, the page goes on. True when something moved. */
+  nav(n: Nav, page: boolean): boolean {
+    if (this.showJobs) return false;
+    const upish = n === "up" || n === "page_up" || n === "home";
+    if (this.showFleet) {
+      const f = this.fleet;
+      if (!f) return false;
+      const g = f.grid;
+      if (!g.scrolls()) return false;
+      const step = n === "up" || n === "down" ? 1 : n === "page_up" || n === "page_down" ? Math.max(g.vis, 2) - 1 : g.rows;
+      const old = f.scroll;
+      f.scroll = upish ? sub(f.scroll, step) : Math.min(f.scroll + step, g.maxFirst());
+      return f.scroll !== old;
+    }
+    if (!page && this.pv.want_procs && this.procs_on_screen && n !== "home" && n !== "end") {
+      const before = this.pv.scroll;
+      const pstep = n === "up" || n === "down" ? 1 : Math.max(this.pv.visible, 2) - 1;
+      this.pv.scrollBy(n === "up" || n === "page_up" ? -pstep : pstep);
+      if (this.pv.scroll !== before || this.vmax === 0) return true;
+    }
+    if (this.vmax === 0) return false;
+    const step = n === "up" || n === "down" ? 1 : n === "page_up" || n === "page_down" ? Math.max(this.vpage, 2) - 1 : this.vmax;
+    const old = this.vscroll;
+    this.vscroll = upish ? sub(this.vscroll, step) : Math.min(this.vscroll + step, this.vmax);
+    return this.vscroll !== old;
+  }
+
+  /** Wheel (and phone swipes, which arrive as wheel events): over the
+   * process list it scrolls the list, elsewhere the page or the fleet. A
+   * left click acts on release where it was pressed; a press that moves is a
+   * drag, which scrolls like a swipe (finger up = down). */
+  async onMouse(m: Mouse): Promise<boolean> {
+    switch (m.ev) {
+      case "wheel_up":
+      case "wheel_down": {
+        const up = m.ev === "wheel_up";
+        if (this.showFleet) return this.nav(up ? "up" : "down", false);
+        const over = this.hits.at(m.x, m.y);
+        const onProcs = over !== null && "procs" in over;
+        let moved = false;
+        for (let k = 0; k < WHEEL_LINES; k++) if (this.nav(up ? "up" : "down", !onProcs)) moved = true;
+        return moved;
+      }
+      case "press":
+        if (m.button !== 0) return false;
+        this.press = { x: m.x, y: m.y, last_y: m.y, moved: false, acc: 0, target: this.hits.at(m.x, m.y) };
+        return false;
+      case "drag": {
+        const p = this.press;
+        if (!p || m.button !== 0 || m.y === p.last_y) return false;
+        const d = p.last_y - m.y;
+        p.last_y = m.y;
+        p.moved = true;
+        return this.dragBy(d, p);
+      }
+      case "release": {
+        const p = this.press;
+        if (!p) return false;
+        this.press = null;
+        if (p.moved) return false;
+        // a click: pressed and released on the same target
+        const t = p.target;
+        if (t === null) return false;
+        const r = this.hits.at(m.x, m.y);
+        if (r === null || !actEq(t, r)) return false;
+        return this.act(t);
+      }
+    }
+    return false;
+  }
+
+  /** Drag scrolling: the fleet by whole card rows, the page or the process
+   * list (when the drag started on it) by lines. */
+  private dragBy(d: number, p: { acc: number; target: Act | null }): boolean {
+    if (this.showFleet) {
+      const f = this.fleet;
+      if (!f) return false;
+      p.acc += d;
+      const rh = Math.max(f.grid.rowH(0), 1);
+      let moved = false;
+      for (; p.acc >= rh; p.acc -= rh) moved = this.nav("down", false) || moved;
+      for (; p.acc <= -rh; p.acc += rh) moved = this.nav("up", false) || moved;
+      return moved;
+    }
+    const onProcs = p.target !== null && "procs" in p.target;
+    let moved = false;
+    for (let k = 0; k < Math.abs(d); k++) moved = this.nav(d > 0 ? "down" : "up", !onProcs) || moved;
+    return moved;
+  }
+
+  /** A click on a target: the key it stands for, the host, or scrolling. */
+  async act(a: Act): Promise<boolean> {
+    if ("key" in a) return this.onKeys(new Uint8Array([a.key]));
+    if ("host" in a) {
+      const idx = a.host;
+      if (idx >= this.hosts.length) return false;
+      // as its number key does in the fleet view
+      if (this.showFleet) this.toggleFleet();
+      if (idx !== this.hostI) {
+        this.hostI = idx;
+        await this.connectHost();
+      }
+      return true;
+    }
+    if ("nav" in a) return this.nav(a.nav, true);
+    return false;
+  }
+
+  /** The host offers process or sensor lists and the btop layout at this
+   * size can show them. */
+  panelsAvail(): boolean {
+    if (!pbox.supportsProcs(this.info) && !pbox.supportsSensors(this.info)) return false;
+    return btop.kindOf(this.scr.w, this.scr.h) !== "ticker";
   }
 
   toggleFleet(): void {
@@ -1717,7 +2350,11 @@ export class App {
       return;
     }
     const span = MODE_SPAN[this.mode]!;
-    this.offset = Math.max(0, this.offset + Math.floor(span / 2) * dir);
+    // no further back than the longest retention (the 15m tier: 10 years by
+    // default): beyond it there is never data
+    const t = this.cfg.tiers;
+    const oldest = Math.max(t.m15.retention, t.m1.retention, t.raw.retention);
+    this.offset = clampF(this.offset + Math.floor(span / 2) * dir, 0, Math.max(oldest, 0));
     this.zDirty = true;
   }
 
@@ -1726,12 +2363,17 @@ export class App {
   draw(): void {
     const s = this.scr;
     s.clear();
+    this.hits.clear();
+    // only the btop host view has a page taller than the window
+    this.vmax = 0;
+    this.vpage = 0;
+    this.procs_on_screen = false;
     const tiny = this.style === "btop" && !this.showJobs ? s.w < 16 || s.h < 2 : s.w < 20 || s.h < 5;
     if (tiny) {
       s.text(0, 0, "vitals: too small", DIM, s.w);
       return;
     }
-    if (this.showFleet && this.fleet) return fleet.draw(this.fleet, s, this.status);
+    if (this.showFleet && this.fleet) return fleet.draw(this.fleet, s, this.status, this.hits);
     if (this.showJobs) {
       this.jobs.price = this.info.num("price_per_kwh");
       this.jobs.currency = this.info.get("currency") ?? "$";
@@ -1743,6 +2385,13 @@ export class App {
       }
       const tracked = this.info.get("host") === null ? null : this.info.get("jobs") !== null;
       this.jobs.draw(s, this.hostName(), this.conn !== null, tracked);
+      // its footer, when drawn, starts with "j back"
+      if (s.w >= 6) {
+        const at = (s.h - 1) * s.w;
+        let ok = true;
+        for (let k = 0; k < 6; k++) ok = ok && s.ch[at + k] === "j back".charCodeAt(k);
+        if (ok) this.hits.add(0, s.h - 1, 6, 1, { key: 0x6a });
+      }
       return;
     }
     if (this.style === "btop" && btop.fits(s.w, s.h)) {
@@ -1835,18 +2484,42 @@ export class App {
   footer(y: number, w: number): void {
     const s = this.scr;
     if (y >= s.h || y < 0) return;
+    // a page taller than the window: rows above and below, kept in view
+    const up = this.vscroll > 0 ? `▲ ${this.vscroll} rows` : "";
+    const down = this.vscroll < this.vmax ? `▼ ${this.vmax - this.vscroll} rows` : "";
     if (this.status.length > 0) {
-      s.text(0, y, this.status, fgc(C.yellow), w);
+      const segs: Hint[] = [
+        { t: this.status, st: fgc(C.yellow) },
+        { t: up, act: { nav: "page_up" } },
+        { t: down, act: { nav: "page_down" } },
+      ];
+      hintLine(s, y, w, segs, 1, this.hits);
       return;
     }
     const m = MODE_NAME[this.mode]!;
-    const off = this.offset > 0 ? ` -${Math.floor(this.offset / 3600)}h` : "";
-    const hostsHint = this.hosts.length > 1 ? " · tab host" : "";
-    const sty = this.style === "btop" ? "b classic" : "b btop";
-    const syncHint = this.style === "btop" ? (this.netSync ? " · s unsync" : " · s sync") : "";
-    const priv = privacy === 0 ? " · p privacy" : privacy === 1 ? " · p privacy:names" : " · p privacy:all";
-    const txt = cap(256, `q quits · ${m}${off} · +/- zoom · ←→ scroll · ${sty}${syncHint} · j jobs${hostsHint}${priv} · ${this.intervalS}s`);
-    s.text(0, y, txt, DIM, w);
+    const mode = this.offset > 0 ? cap(32, `${m} -${Math.floor(this.offset / 3600)}h`) || m : m;
+    const btop_ = this.style === "btop";
+    const segs: Hint[] = [
+      { t: "q quits" },
+      { t: mode },
+      { t: "+", act: { key: 0x2b } },
+      { t: "/", join: true },
+      { t: "-", act: { key: 0x2d }, join: true },
+      { t: " zoom", join: true },
+      { t: "←", act: { key: 0x68 } },
+      { t: "→", act: { key: 0x6c }, join: true },
+      { t: " scroll", join: true },
+      { t: btop_ ? "b classic" : "b btop", act: { key: 0x62 } },
+      { t: !btop_ ? "" : this.netSync ? "s unsync" : "s sync", act: { key: 0x73 } },
+      { t: !(btop_ && this.panelsAvail()) ? "" : this.pv.want_procs || this.pv.want_sensors ? "o hide procs" : "o procs", act: { key: 0x6f } },
+      { t: this.hosts.length > 1 ? "tab host" : "", act: { key: 0x09 } },
+      { t: "j jobs", act: { key: 0x6a } },
+      { t: privacy === 0 ? "p privacy" : privacy === 1 ? "p privacy:names" : "p privacy:all", act: { key: 0x70 } },
+      { t: cap(16, `${this.intervalS}s`) },
+      { t: up, act: { nav: "page_up" } },
+      { t: down, act: { nav: "page_down" } },
+    ];
+    hintLine(s, y, w, segs, segs.length - 2, this.hits);
   }
 
   private panels(p0: P, gh: number, heights: number[]): number {
@@ -2137,12 +2810,10 @@ export class App {
 
 // ---------------------------------------------------------------- dump and main
 
-async function dump(app: App, spec: string, frames: number): Promise<void> {
-  const xi = spec.indexOf("x");
-  if (xi < 0) throw new Error("BadSize");
-  const w = parseUsizeZ(spec.slice(0, xi));
-  const h = parseUsizeZ(spec.slice(xi + 1));
-  if (w > 900 || h > 1000) throw new Error("BadSize");
+async function dump(app: App, spec: string, frames: number, opts: TuiOptions): Promise<void> {
+  const wh = parseDumpSize(spec);
+  if (wh === null) throw new Error("BadSize");
+  const [w, h] = wh;
   app.scr.resize(w, h);
   if (!app.showFleet) await app.connectHost();
   const out = new sys.Out();
@@ -2179,6 +2850,50 @@ async function dump(app: App, spec: string, frames: number): Promise<void> {
         }
       }
       app.draw();
+      // --scroll N: card rows (fleet) or page rows (host view) scrolled
+      if (opts.dumpScroll > 0) {
+        if (app.showFleet) {
+          if (app.fleet) app.fleet.scroll = opts.dumpScroll;
+        } else app.vscroll = opts.dumpScroll;
+        app.draw();
+      }
+      // --keys: keys pressed before the screenshot (o, sort keys, arrows,
+      // mouse reports such as "\e[<65;10;5M" for a wheel step down)
+      if (opts.dumpKeys !== null) {
+        const ks = Buffer.from(opts.dumpKeys, "utf8");
+        let i = 0;
+        while (i < ks.length) {
+          const n = parseKey(ks.subarray(i)).len;
+          await app.onKeys(ks.subarray(i, i + n));
+          app.draw();
+          i += n;
+        }
+      }
+      // the process and sensors boxes ask once they are on screen
+      if (!app.showFleet && !app.showJobs && (app.pv.want_procs || app.pv.want_sensors)) {
+        if (app.local !== null) {
+          app.localPanels();
+          if (app.pv.want_procs) {
+            await sys.sleepMs(1000); // a second scan: rates
+            app.localPanels();
+          }
+        } else if (app.conn !== null) {
+          const cn = app.conn;
+          const pv = app.pv;
+          pv.maybeRequest(cn, app.info, app.intervalS);
+          const tEnd = sys.monoNs() + 4000e6;
+          while (sys.monoNs() < tEnd && ((pv.want_procs && pbox.supportsProcs(app.info) && (!pv.have_procs || pv.hdr.window === 0)) || (pv.want_sensors && pbox.supportsSensors(app.info) && !pv.have_sensors))) {
+            let alive = true;
+            try {
+              alive = await cn.fill(200);
+            } catch {}
+            if (!alive && cn.closed) break;
+            app.drainFrames();
+            pv.maybeRequest(cn, app.info, app.intervalS); // rates: a second answer
+          }
+        }
+        app.draw();
+      }
       const s = app.scr;
       for (let y = 0; y < h; y++) {
         let line = "";
@@ -2212,6 +2927,7 @@ export async function main(cfg: Config, hostArg: string | null, opts: TuiOptions
   term.setColorMode(dumpAnsi ? "truecolor" : term.detectColorMode());
   const app = new App(cfg);
   app.style = cfg.style === "classic" ? "classic" : "btop";
+  app.t.mouse = cfg.mouse && !opts.noMouse;
   app.memSplit = cfg.mem_graphs === "split";
   app.cacheTtl = cfg.cache_ttl;
   btheme.load(cfg.btop_theme);
@@ -2244,7 +2960,7 @@ export async function main(cfg: Config, hostArg: string | null, opts: TuiOptions
     if (opts.dumpZoom > 0) app.mode = opts.dumpZoom <= 4 ? opts.dumpZoom : 4;
     if (opts.dumpJobs) app.showJobs = true;
     try {
-      await dump(app, opts.dumpSpec, 1);
+      await dump(app, opts.dumpSpec, 1, opts);
     } catch (e) {
       sys.eprint(`error: ${e instanceof Error ? e.message : "Unexpected"}\n`);
       process.exit(1);
