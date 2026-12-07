@@ -236,6 +236,9 @@ export const SANE_TIME = 4611686018427387904; // 2^62
 export function saneTime(t: number): boolean {
   return t > -SANE_TIME && t < SANE_TIME;
 }
+export function saneTimeBig(t: bigint): boolean {
+  return t > -(1n << 62n) && t < 1n << 62n;
+}
 
 /** Zig `@mod` for numbers (result has the sign of the divisor). */
 export function mod(a: number, b: number): number {

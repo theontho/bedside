@@ -1,4 +1,6 @@
-// ~/.config/vitals/config.toml: a small TOML subset. Mirrors src/config.zig.
+// ~/.config/vitals-ts/config.toml: a small TOML subset. Mirrors src/config.zig.
+// vitals-ts keeps its own config, data and socket (like vitals-rs) so it never
+// shares state with vitals-zig.
 import * as sys from "./sys.ts";
 import { defaultTiers, type Tiers } from "./store.ts";
 
@@ -68,6 +70,8 @@ export function defaults(): Config {
   };
 }
 
+export const APP = "vitals-ts";
+
 export function homePath(rel: string): string {
   return `${sys.getenv("HOME") ?? "/tmp"}/${rel}`;
 }
@@ -82,7 +86,7 @@ export function load(path: string | null): Config {
   let p = path;
   if (p === null) {
     const x = sys.getenv("XDG_CONFIG_HOME");
-    p = x !== undefined ? `${x}/vitals/config.toml` : homePath(".config/vitals/config.toml");
+    p = x !== undefined ? `${x}/${APP}/config.toml` : homePath(`.config/${APP}/config.toml`);
   }
   let text = "";
   try {
@@ -93,7 +97,7 @@ export function load(path: string | null): Config {
   apply(cfg, text);
   if (cfg.data_dir.length === 0) {
     const x = sys.getenv("XDG_STATE_HOME");
-    cfg.data_dir = x !== undefined ? `${x}/vitals` : homePath(".local/state/vitals");
+    cfg.data_dir = x !== undefined ? `${x}/${APP}` : homePath(`.local/state/${APP}`);
   }
   if (cfg.socket.length === 0) cfg.socket = defaultSocket(cfg.data_dir);
   if (cfg.agent_coord_dir.length === 0) cfg.agent_coord_dir = homePath(".local/state/agent-coord");
@@ -107,7 +111,7 @@ export function load(path: string | null): Config {
 
 export function defaultSocket(dataDir: string): string {
   const x = sys.getenv("XDG_RUNTIME_DIR");
-  if (x !== undefined) return `${x}/vitals.sock`;
+  if (x !== undefined) return `${x}/${APP}.sock`;
   return `${dataDir}/sock`;
 }
 
