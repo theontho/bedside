@@ -22,7 +22,7 @@ VTTiers VTTiersDefault(void) {
 
 NSString *VTDefaultSocket(NSString *dataDir) {
     const char *x = getenv("XDG_RUNTIME_DIR");
-    if (x) return [NSString stringWithFormat:@"%s/vitals.sock", x];
+    if (x) return [NSString stringWithFormat:@"%s/vitals-objc.sock", x];
     return [dataDir stringByAppendingString:@"/sock"];
 }
 
@@ -245,7 +245,7 @@ static BOOL duration(NSString *v, int64_t *out) {
 - (void)finish {
     if (_dataDir.length == 0) {
         const char *x = getenv("XDG_STATE_HOME");
-        _dataDir = x ? [NSString stringWithFormat:@"%s/vitals", x] : VTHomePath(@".local/state/vitals");
+        _dataDir = x ? [NSString stringWithFormat:@"%s/vitals-objc", x] : VTHomePath(@".local/state/vitals-objc");
     }
     if (_socket.length == 0) _socket = VTDefaultSocket(_dataDir);
     if (_agentCoordDir.length == 0) _agentCoordDir = VTHomePath(@".local/state/agent-coord");
@@ -261,7 +261,7 @@ static BOOL duration(NSString *v, int64_t *out) {
     NSString *p = path;
     if (!p) {
         const char *x = getenv("XDG_CONFIG_HOME");
-        p = x ? [NSString stringWithFormat:@"%s/vitals/config.toml", x] : VTHomePath(@".config/vitals/config.toml");
+        p = x ? [NSString stringWithFormat:@"%s/vitals-objc/config.toml", x] : VTHomePath(@".config/vitals-objc/config.toml");
     }
     int err = 0;
     NSData *text = VTReadFile(p, 1 << 20, &err);

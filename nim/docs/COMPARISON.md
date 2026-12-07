@@ -6,7 +6,7 @@ merge 8b786d5. It uses only the Nim standard library, libc, and the
 OS frameworks and libraries that Zig also uses (IOKit, CoreFoundation,
 IOReport, libnvidia-ml through `dlopen`). It reads and writes the same chunks
 (FORMAT.md), speaks the same protocol (PROTOCOL.md), and takes the same CLI
-and `~/.config/vitals/config.toml`. Daemons and clients of all the ports can
+and config keys. Daemons and clients of all the ports can
 be mixed. The port was written by Claude from the Zig source, with the Rust,
 Odin and C notes as a list of Zig bugs not to copy. Effort figures are
 indicative only.

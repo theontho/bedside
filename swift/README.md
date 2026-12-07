@@ -3,7 +3,7 @@
 A port of vitals (Zig) to Swift. vitals is a small system-stats daemon with a
 columnar time-series store and a terminal UI. vitals-swift uses the same
 on-disk format (`docs/FORMAT.md`), the same wire protocol
-(`docs/PROTOCOL.md`), the same CLI and the same `~/.config/vitals/config.toml`.
+(`docs/PROTOCOL.md`), the same CLI and the same config keys.
 Its daemon and TUI interoperate with the Zig, Rust, C and other ports in both
 directions, and two daemons can hand the same data directory back and forth.
 
@@ -103,6 +103,15 @@ Each instance is named after its implementation, so it runs beside the Zig daemo
 |---|---|---|---|---|
 | mac | LaunchAgent `com.theontho.vitals-swift` (log `~/Library/Logs/vitals-swift.log`) | `~/.local/state/vitals-swift` | `~/.local/state/vitals-swift/sock` | tailnet IP `:7783` |
 | gpu-box, nas | systemd user unit `vitals-swift.service` | `~/.local/state/vitals-swift` | `$XDG_RUNTIME_DIR/vitals-swift.sock` | tailnet IP `:7783` |
+
+By default `vitals-swift` reads `~/.config/vitals-swift/config.toml` (or
+`$XDG_CONFIG_HOME/vitals-swift/config.toml`), keeps its data in
+`~/.local/state/vitals-swift` and uses the socket `$XDG_RUNTIME_DIR/vitals-swift.sock`
+(`sock` in the data directory when `XDG_RUNTIME_DIR` is unset), so its TUI
+and CLI talk to the vitals-swift daemon rather than the Zig one. That config takes
+the same keys as vitals; point `[api] listen` and every `[hosts]` entry at
+port 7783 so the fleet view also reads vitals-swift daemons. `--config`,
+`--socket` or `--host` reach another implementation.
 
 Templates are in `dist/`. The plist uses ProcessType Standard and Nice 5,
 without LowPriorityIO: with Background, the daemon was starved for seconds under

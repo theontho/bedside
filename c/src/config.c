@@ -56,7 +56,7 @@ void config_free(config_t *c) {
 
 char *default_socket(const char *data_dir) {
     const char *x = getenv("XDG_RUNTIME_DIR");
-    if (x) return xasprintf("%s/vitals.sock", x);
+    if (x) return xasprintf("%s/vitals-c.sock", x);
     return xasprintf("%s/sock", data_dir);
 }
 
@@ -297,7 +297,7 @@ void config_finish(config_t *c) {
     if (!c->data_dir || !*c->data_dir) {
         free(c->data_dir);
         const char *x = getenv("XDG_STATE_HOME");
-        c->data_dir = x ? xasprintf("%s/vitals", x) : home_path(".local/state/vitals");
+        c->data_dir = x ? xasprintf("%s/vitals-c", x) : home_path(".local/state/vitals-c");
     }
     if (!c->socket || !*c->socket) {
         free(c->socket);
@@ -320,7 +320,7 @@ int config_load(config_t *c, const char *path) {
     char *p = path ? xstrdup(path) : NULL;
     if (!p) {
         const char *x = getenv("XDG_CONFIG_HOME");
-        p = x ? xasprintf("%s/vitals/config.toml", x) : home_path(".config/vitals/config.toml");
+        p = x ? xasprintf("%s/vitals-c/config.toml", x) : home_path(".config/vitals-c/config.toml");
     }
     buf_t text = {0};
     int rc = read_file(p, 1 << 20, &text);

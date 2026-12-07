@@ -5,7 +5,7 @@ main 8ac1005) to plain C17. It is a
 small system-stats daemon with a columnar time-series store and a terminal UI.
 It uses the same on-disk format (`docs/FORMAT.md` in the Zig repo), the same
 wire protocol (`docs/PROTOCOL.md`), the same CLI and the same
-`~/.config/vitals/config.toml`. Zig, Rust and C daemons and TUIs can therefore
+config keys. Zig, Rust and C daemons and TUIs can therefore
 read each other's data and talk to each other.
 
 The only dependencies are libc, pthreads and the OS frameworks:
@@ -69,6 +69,15 @@ Each instance is named after its implementation, so it runs beside the Zig daemo
 |---|---|---|---|---|
 | mac | LaunchAgent `com.theontho.vitals-c` (log `~/Library/Logs/vitals-c.log`) | `~/.local/state/vitals-c` | `~/.local/state/vitals-c/sock` | tailnet IP `:7779` |
 | gpu-box, nas | systemd user unit `vitals-c.service` | `~/.local/state/vitals-c` | `$XDG_RUNTIME_DIR/vitals-c.sock` | tailnet IP `:7779` |
+
+By default `vitals-c` reads `~/.config/vitals-c/config.toml` (or
+`$XDG_CONFIG_HOME/vitals-c/config.toml`), keeps its data in
+`~/.local/state/vitals-c` and uses the socket `$XDG_RUNTIME_DIR/vitals-c.sock`
+(`sock` in the data directory when `XDG_RUNTIME_DIR` is unset), so its TUI
+and CLI talk to the vitals-c daemon rather than the Zig one. That config takes
+the same keys as vitals; point `[api] listen` and every `[hosts]` entry at
+port 7779 so the fleet view also reads vitals-c daemons. `--config`,
+`--socket` or `--host` reach another implementation.
 
 The LaunchAgent runs as `ProcessType` `Standard` without `LowPriorityIO`, as
 the Zig, Rust and Odin agents now do: `Background` pins a daemon to the

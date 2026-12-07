@@ -1,4 +1,4 @@
-## ~/.config/vitals/config.toml: a small TOML subset. Supports `[section]`,
+## ~/.config/vitals-nim/config.toml: a small TOML subset. Supports `[section]`,
 ## `key = value` with numbers, "strings", true/false and ["string", ...]
 ## arrays, and # comments.
 
@@ -93,7 +93,7 @@ proc duration(v: string): int64 =
 
 proc defaultSocket*(dataDir: string): string =
   let x = getenvOr("XDG_RUNTIME_DIR", "")
-  if x.len > 0: x & "/vitals.sock" else: dataDir & "/sock"
+  if x.len > 0: x & "/vitals-nim.sock" else: dataDir & "/sock"
 
 proc apply*(cfg: var Config, text: string) =
   ## Raises ConfigError.
@@ -164,8 +164,8 @@ proc load*(path: string): Config =
   ## defaults). Raises ConfigError (or IOError for an explicit missing path).
   result = defaultConfig()
   let p = if path.len > 0: path
-          elif getenvOr("XDG_CONFIG_HOME", "").len > 0: getenvOr("XDG_CONFIG_HOME", "") & "/vitals/config.toml"
-          else: homePath(".config/vitals/config.toml")
+          elif getenvOr("XDG_CONFIG_HOME", "").len > 0: getenvOr("XDG_CONFIG_HOME", "") & "/vitals-nim/config.toml"
+          else: homePath(".config/vitals-nim/config.toml")
   var text: string
   if not readFileMax(p, 1 shl 20, text):
     if errno == ENOENT and path.len == 0: text = ""
@@ -174,7 +174,7 @@ proc load*(path: string): Config =
   result.apply(text)
   if result.dataDir.len == 0:
     let x = getenvOr("XDG_STATE_HOME", "")
-    result.dataDir = if x.len > 0: x & "/vitals" else: homePath(".local/state/vitals")
+    result.dataDir = if x.len > 0: x & "/vitals-nim" else: homePath(".local/state/vitals-nim")
   if result.socket.len == 0: result.socket = defaultSocket(result.dataDir)
   if result.agentCoordDir.len == 0: result.agentCoordDir = homePath(".local/state/agent-coord")
   if result.cgroupRoot.len == 0:

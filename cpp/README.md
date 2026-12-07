@@ -4,7 +4,7 @@ A port of [vitals](https://github.com/theontho/vitals) (Zig) to C++23: a small
 system-stats daemon with a columnar time-series store and a terminal UI. It
 uses the same on-disk format (`docs/FORMAT.md` at the repo root), the same
 wire protocol (`docs/PROTOCOL.md`), the same CLI and the same
-`~/.config/vitals/config.toml`, so the Zig, Rust, Odin, C, Nim and C++
+config keys, so the Zig, Rust, Odin, C, Nim and C++
 daemons and TUIs read each other's data and talk to each other.
 
 The only dependencies are libc, the C++ standard library and the OS
@@ -81,6 +81,15 @@ Each instance is named after its implementation, so it runs beside the others:
 |---|---|---|---|---|
 | mac | LaunchAgent `com.theontho.vitals-cpp` (log `~/Library/Logs/vitals-cpp.log`) | `~/.local/state/vitals-cpp` | `~/.local/state/vitals-cpp/sock` | tailnet IP `:7781` |
 | gpu-box, nas | systemd user unit `vitals-cpp.service` | `~/.local/state/vitals-cpp` | `$XDG_RUNTIME_DIR/vitals-cpp.sock` | tailnet IP `:7781` |
+
+By default `vitals-cpp` reads `~/.config/vitals-cpp/config.toml` (or
+`$XDG_CONFIG_HOME/vitals-cpp/config.toml`), keeps its data in
+`~/.local/state/vitals-cpp` and uses the socket `$XDG_RUNTIME_DIR/vitals-cpp.sock`
+(`sock` in the data directory when `XDG_RUNTIME_DIR` is unset), so its TUI
+and CLI talk to the vitals-cpp daemon rather than the Zig one. That config takes
+the same keys as vitals; point `[api] listen` and every `[hosts]` entry at
+port 7781 so the fleet view also reads vitals-cpp daemons. `--config`,
+`--socket` or `--host` reach another implementation.
 
 The binary is `~/.local/bin/vitals-cpp`. The service definitions are in
 `contrib/` (`@HOME@` and `@TAILNET_IP@` are filled in at install time). The

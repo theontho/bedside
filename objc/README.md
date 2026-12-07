@@ -4,7 +4,7 @@ A port of [vitals](https://github.com/theontho/vitals) (Zig) to Objective-C
 with ARC and Foundation. It is a small system-stats daemon with a columnar
 time-series store and a terminal UI. It uses the same on-disk format
 (`docs/FORMAT.md`), the same wire protocol (`docs/PROTOCOL.md`), the same CLI
-and the same `~/.config/vitals/config.toml`, so the Zig, Rust, Odin, C and
+and the same config keys, so the Zig, Rust, Odin, C and
 Objective-C daemons and TUIs read each other's data and talk to each other.
 
 Dependencies are the platform's Objective-C runtime and Foundation, libc and
@@ -86,6 +86,15 @@ the Zig binary for imports.
 |---|---|---|---|---|
 | mac | LaunchAgent `com.theontho.vitals-objc` (log `~/Library/Logs/vitals-objc.log`) | `~/.local/state/vitals-objc` | `~/.local/state/vitals-objc/sock` | tailnet IP `:7785` |
 | gpu-box, nas | systemd user unit `vitals-objc.service` | `~/.local/state/vitals-objc` | `$XDG_RUNTIME_DIR/vitals-objc.sock` | tailnet IP `:7785` |
+
+By default `vitals-objc` reads `~/.config/vitals-objc/config.toml` (or
+`$XDG_CONFIG_HOME/vitals-objc/config.toml`), keeps its data in
+`~/.local/state/vitals-objc` and uses the socket `$XDG_RUNTIME_DIR/vitals-objc.sock`
+(`sock` in the data directory when `XDG_RUNTIME_DIR` is unset), so its TUI
+and CLI talk to the vitals-objc daemon rather than the Zig one. That config takes
+the same keys as vitals; point `[api] listen` and every `[hosts]` entry at
+port 7785 so the fleet view also reads vitals-objc daemons. `--config`,
+`--socket` or `--host` reach another implementation.
 
 The service files are in `contrib/`. The LaunchAgent uses ProcessType
 Standard and normal I/O priority, because Background starved the daemon
