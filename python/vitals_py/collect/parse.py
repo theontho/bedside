@@ -16,11 +16,11 @@ def parse_u64(s: bytes | str) -> int | None:
     """std.fmt.parseInt(u64, s, 10): no surrounding space, no sign but '+'."""
     if not s:
         return None
-    c0 = s[0]
-    if c0 in (32, 9, 10, 13, "-") or c0 in (" ", "\t", "\n", "\r", 45):
+    t = s.decode("latin-1") if isinstance(s, bytes) else s
+    if t[0] in " \t\n\r\v\f-" or t[-1] in " \t\n\r\v\f":
         return None
     try:
-        v = int(s)
+        v = int(t)
     except ValueError:
         return None
     if v < 0 or v > U64_MAX:
@@ -89,7 +89,7 @@ def parse_stat(text: bytes, cores: list[list[int]]) -> Stat:
                     ticks[k] = parse_u64(f[k + 1]) or 0
             if len(f[0]) == 3:
                 st.total = ticks
-            else:
+            elif st.ncores < 256:
                 cores.append(ticks)
                 st.ncores += 1
         elif line.startswith(b"procs_running "):
@@ -124,26 +124,21 @@ def cpu_split(prev: list[int], cur: list[int]) -> CpuSplit | None:
 
 def cpu_busy(prev: list[int], cur: list[int]) -> float | None:
     """cpu_split(...).busy without building the object (per-core hot path)."""
-    total = 0.0
-    idle = 0.0
-    for i in range(8):
-        c = cur[i]
-        p = prev[i]
-        if c >= p:
-            x = float(c - p)
-            total += x
-            if i == 3 or i == 4:
-                idle += x
+    d0 = cur[0] - prev[0]
+    d1 = cur[1] - prev[1]
+    d2 = cur[2] - prev[2]
+    d3 = cur[3] - prev[3]
+    d4 = cur[4] - prev[4]
+    d5 = cur[5] - prev[5]
+    d6 = cur[6] - prev[6]
+    d7 = cur[7] - prev[7]
+    if d0 < 0 or d1 < 0 or d2 < 0 or d3 < 0 or d4 < 0 or d5 < 0 or d6 < 0 or d7 < 0:
+        sp = cpu_split(prev, cur)
+        return None if sp is None else sp.busy
+    total = float(d0) + d1 + d2 + d3 + d4 + d5 + d6 + d7
     if total <= 0:
         return None
-    return (total - idle) * (100 / total) if idle == 0 else (total - _idle_sum(prev, cur)) * (100 / total)
-
-
-def _idle_sum(prev: list[int], cur: list[int]) -> float:
-    # (total - d3) - d4, evaluated in the same order as Zig
-    d3 = float(cur[3] - prev[3]) if cur[3] >= prev[3] else 0.0
-    d4 = float(cur[4] - prev[4]) if cur[4] >= prev[4] else 0.0
-    return d3 + d4
+    return (total - d3 - d4) * (100 / total)
 
 
 # ---------------------------------------------------------------- meminfo
