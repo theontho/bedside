@@ -23,6 +23,10 @@ pub mod req {
     pub const QUERY: u8 = b'q';
     pub const JOBS: u8 = b'j';
     pub const JOB_SERIES: u8 = b'k';
+    /// u8 sort key, u16 rows: top processes (answer `P`, text)
+    pub const PROCS: u8 = b'p';
+    /// no payload: sensor list (answer `N`, text)
+    pub const SENSORS: u8 = b'n';
 }
 
 pub mod resp {
@@ -32,6 +36,8 @@ pub mod resp {
     pub const RESULT: u8 = b'R';
     pub const JOBS: u8 = b'J';
     pub const ERR: u8 = b'E';
+    pub const PROCS: u8 = b'P';
+    pub const SENSORS: u8 = b'N';
 }
 
 /// Start a frame of `ty` in `b`; returns the offset to pass to `end`.
