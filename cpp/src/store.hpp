@@ -90,6 +90,19 @@ void preserve_corrupt(const std::string& dir, int64_t start);
 size_t apply_retention(const std::string& root, const Tier& t, int64_t now);
 int64_t rescale(int64_t v, uint32_t from, uint32_t to);
 
+// ------------------------------------------------------------------ rollups
+
+struct RawSeries {
+    std::string_view name;
+    uint32_t scale = 1;
+    std::span<const int64_t> vals;  // kMissing = absent
+};
+
+// Merge the buckets of a raw window into the rollup chunk of `tier` that
+// contains raw_start (read-modify-write of that chunk file).
+Result<> rollup_into(Scratch& s, const std::string& root, const Tier& tier, int64_t raw_start, uint32_t raw_interval,
+                     std::span<const RawSeries> raw);
+
 // ------------------------------------------------------------------ queries
 
 struct Agg {
@@ -103,7 +116,7 @@ struct Agg {
 
 struct SeriesResult {
     std::string name;
-    uint32_t scale = 1;
+    uint32_t scale = 0;  // 0 until the first chunk (or the open hour) supplies it
     std::vector<Agg> aggs;  // one per bucket
 };
 

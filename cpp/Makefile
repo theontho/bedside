@@ -24,6 +24,9 @@ RELFLAGS ?= -O2 -g0
 DBGFLAGS := -O0 -g
 SANFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 
+# fuzz-chunks seeds (make check skips it when absent)
+FUZZ_DATA ?= $(HOME)/.local/state/vitals
+
 SRC := $(filter-out $(SKIP),$(wildcard src/*.cpp))
 OBJ := $(patsubst src/%.cpp,build/rel/%.o,$(SRC))
 DBG_OBJ := $(patsubst src/%.cpp,build/dbg/%.o,$(SRC))
@@ -66,6 +69,8 @@ test: build/unit-tests
 
 check: test build/vitals-cpp-asan
 	./build/vitals-cpp-asan fuzz-wal -n 3000 --seed 1
+	./build/vitals-cpp-asan fuzz-parsers -n 100000 --seed 1 2>/dev/null
+	@if [ -d "$(FUZZ_DATA)/raw" ]; then ./build/vitals-cpp-asan fuzz-chunks --from "$(FUZZ_DATA)" -n 5000 --seed 1; fi
 
 clean:
 	rm -rf build

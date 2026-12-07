@@ -22,14 +22,17 @@ struct Json {
 
     // Depth-limited parse of the whole text; nullopt when malformed.
     static std::optional<Json> parse(std::string_view text);
-    // Member of an object (first match), nullptr otherwise.
+    // Member of an object (the last duplicate wins, like std.json), nullptr otherwise.
     [[nodiscard]] const Json* get(std::string_view key) const;
     [[nodiscard]] std::string_view as_str() const;  // "" unless a string
     [[nodiscard]] double as_num() const;            // 0 unless a number
 };
 
-// Append s as JSON string contents (no surrounding quotes); invalid UTF-8
-// bytes are replaced so the output is always valid JSON.
+// Append s as JSON string contents (no surrounding quotes), escaped exactly
+// like jobs.zig jsonStr: \" \\ \n \r \t, other control bytes as \u00XX, every
+// other byte (including invalid UTF-8) as is, so output matches Zig's.
 void json_escape(std::string& out, std::string_view s);
+// The same with the surrounding quotes.
+void json_quote(std::string& out, std::string_view s);
 
 }  // namespace vitals
