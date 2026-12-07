@@ -240,10 +240,15 @@ export class Daemon {
 
   private flush(cl: Client): void {
     if (cl.dead || cl.out.len === 0) return;
+    const big = cl.out.len > 4 << 20;
     cl.sock.write(cl.out.toBytes(), (err) => {
       if (!err) cl.activeNs = sys.monoNs();
+      // a big answer left megabytes of garbage: collect it now rather than
+      // whenever the heap next grows (rare; a full collection costs ms)
+      if (big) Bun.gc(true);
     });
-    cl.out.clear();
+    if (big) cl.out = new Buf(4096);
+    else cl.out.clear();
   }
 
   /** The socket took its queued output: answer the requests held back. */
