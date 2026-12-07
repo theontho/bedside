@@ -2147,7 +2147,8 @@ def dump(app: App, spec: str, frames: int, ansi_out: bool) -> int:
                     lines.append("".join(parts))
                 else:
                     lines.append(text_.rstrip(" "))
-            out.write("\n".join(lines) + "\n----\n")
+            # one line per row, as Zig: a 0-row frame is just the separator
+            out.write("".join(ln + "\n" for ln in lines) + "----\n")
     finally:
         out.flush()
     return 0
