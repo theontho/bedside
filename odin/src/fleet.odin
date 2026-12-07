@@ -599,9 +599,8 @@ host_box :: proc(s: ^Screen, r: Rect, h: ^Fleet_Host, i: int) {
 	frame(s, r, col)
 	num := h.idx < len(superscript) ? superscript[h.idx] : ""
 	name := label(h)
-	nl := min(len(name), max(r.w - 6, 0))
 	x := 2
-	x += tag(s, r, x, 0, col, {{num, hi_st()}, {trunc_bytes(name, nl), title_st()}})
+	x += tag(s, r, x, 0, col, {{num, hi_st()}, {ucut(name, r.w - 6), title_st()}})
 	sl, warn := state_label(h)
 	end := r.w - 1
 	if h.have {
@@ -634,14 +633,14 @@ host_box :: proc(s: ^Screen, r: Rect, h: ^Fleet_Host, i: int) {
 	if len(sl) > 0 && end > x + ulen(sl) + 3 do tag_r(s, r, end, 0, col, {{sl, warn ? warn_st() : gtext()}})
 	// bottom border: CPU model
 	if model, ok := tinfo_get(&h.info, "cpu"); ok && r.h > 2 && tui_privacy < 2 {
-		ml := min(len(model), max(r.w - 8, 0))
-		if ml > 4 do tag(s, r, 2, r.h - 1, col, {{trunc_bytes(model, ml), gtext()}})
+		mc := ucut(model, r.w - 8)
+		if ulen(mc) > 4 do tag(s, r, 2, r.h - 1, col, {{mc, gtext()}})
 	}
 	in_ := reg_sub(Reg{s, r}, 1, 1, r.w - 2, r.h - 2)
 	if in_.r.w == 0 || in_.r.h == 0 do return
 	if !h.have {
 		msg := len(sl) > 0 ? sl : "waiting…"
-		m := trunc_bytes(msg, in_.r.w)
+		m := ucut(msg, in_.r.w)
 		reg_text(in_, max(in_.r.w - ulen(m), 0) / 2, in_.r.h / 2, m, warn ? warn_st() : gtext())
 		return
 	}
@@ -782,7 +781,7 @@ info_row :: proc(g: Reg, h: ^Fleet_Host) {
 	for name in d.names {
 		if has_prefix(name, "n.") {
 			is_rx := has_suffix(name, ".rx")
-			if !is_rx && !has_suffix(name, ".tx") do continue
+			if (!is_rx && !has_suffix(name, ".tx")) || len(name) < 5 do continue
 			kind := tinfo_or(&h.info, tprintf("if.%s", name[2:len(name) - 3]), "")
 			if kind != "ether" && kind != "wifi" do continue
 			v, ok := dir_get(d, name).?

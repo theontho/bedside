@@ -27,7 +27,6 @@ stopping :: proc() -> bool {
 	return intrinsics.atomic_load(&stop_flag)
 }
 
-@(private = "file")
 Client :: struct {
 	fd:         posix.FD,
 	input:      [dynamic]u8,
@@ -403,7 +402,6 @@ write_live :: proc(d: ^Daemon, b: ^Buf) {
 	frame_end(b, at)
 }
 
-@(private = "file")
 read_client :: proc(d: ^Daemon, cl: ^Client) {
 	buf: [16384]u8
 	for {
@@ -436,6 +434,16 @@ read_client :: proc(d: ^Daemon, cl: ^Client) {
 		payload := cl.input[start + 5:start + 4 + int(ln)]
 		if msg := daemon_handle(d, cl, ty, payload); len(msg) > 0 do send_error(cl, msg)
 		start += 4 + int(ln)
+		// A client that sends requests without reading the answers must not
+		// grow the daemon's memory: once its unread output is over the cap,
+		// stop answering its further requests and drop it.
+		if buf_len(&cl.out) > MAX_OUT {
+			flush_client(cl)
+			if buf_len(&cl.out) > MAX_OUT || cl.dead {
+				cl.dead = true
+				return
+			}
+		}
 	}
 	rest := len(cl.input) - start
 	copy(cl.input[0:rest], cl.input[start:])
@@ -471,13 +479,13 @@ daemon_handle :: proc(d: ^Daemon, cl: ^Client, ty: u8, payload: []u8) -> string 
 		n, ok4 := rd_u16(&r)
 		if !(ok1 && ok2 && ok3 && ok4) do return "Corrupt"
 		step := max(step_raw, 1)
-		if stop <= start || div_floor(stop - start, i64(step)) > 200_000 do return "BadRange"
 		names := make([dynamic]string, 0, int(n), context.temp_allocator)
 		for _ in 0 ..< int(n) {
 			nm, okn := rd_str16(&r)
 			if !okn do return "Corrupt"
 			append(&names, nm)
 		}
+		if msg := check_query(start, stop, step, names[:]); len(msg) > 0 do return msg
 		res := db_query(&d.db, names[:], start, stop, step)
 		defer result_destroy(&res)
 		encode_result(&cl.out, &res)
@@ -508,6 +516,25 @@ daemon_handle :: proc(d: ^Daemon, cl: ^Client, ty: u8, payload: []u8) -> string 
 	case:
 		return "UnknownRequest"
 	}
+	return ""
+}
+
+// Validate a client's query before any arithmetic on it. Every field comes
+// from the socket or the TCP port, so extreme times must not overflow (Odin
+// wraps, and a wrapped span indexed the buckets out of bounds), and the
+// answer must fit in one frame rather than allocate without bound.
+// Returns an error name or "".
+check_query :: proc(start, stop: i64, step: u32, names: []string) -> string {
+	if !sane_time(start) || !sane_time(stop) || stop <= start do return "BadRange"
+	span := u64(stop - start)
+	st := u64(max(step, 1))
+	if span / st > 200_000 do return "BadRange"
+	nb := (span + st - 1) / st
+	// 'R' frame: type, start, step, nb, tier, count, then per series its
+	// name, scale and 16 bytes per bucket
+	size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2
+	for nm in names do size += 2 + u64(len(nm)) + 4 + nb * 16
+	if size > u64(MAX_FRAME) do return "TooLarge"
 	return ""
 }
 

@@ -330,10 +330,12 @@ scan_core_temps :: proc(l: ^Collector, hw: string) {
 @(private = "file")
 read_cpu_name :: proc(l: ^Collector) {
 	if fd, err := open_read("/proc/stat"); err == .None {
-		if text, e2 := pread_all(fd, l.buf[:65536]); e2 == .None {
-			if b, ok := px_btime(string(text)); ok do l.boot_time = b
-		}
+		// btime comes after the per-CPU and intr lines: read it whole
 		fd_close(fd)
+		if text, e2 := read_file("/proc/stat", 64 << 20); e2 == .None {
+			if b, ok := px_btime(string(text)); ok do l.boot_time = b
+			delete(text)
+		}
 	}
 	l.cpu_name = strings.clone("CPU")
 	fd, err := open_read("/proc/cpuinfo")
@@ -575,6 +577,9 @@ collector_sample :: proc(l: ^Collector, s: ^Sample) {
 	id := &l.id
 
 	// CPU
+	// a failed /proc/stat read must not leave the last busy figure to be
+	// counted again in job energy
+	l.shared.busy_us = 0
 	if text, ok := read_fd(l, l.fd_stat); ok {
 		st := px_stat(text, l.cores_cur)
 		if st.ncores != l.ncores {
@@ -632,14 +637,14 @@ collector_sample :: proc(l: ^Collector, s: ^Sample) {
 
 	// memory
 	meminfo: Maybe(Px_Meminfo)
-	mib :: proc(kb: u64) -> i64 {return u2i((kb + 512) / 1024)}
+	mib :: proc(kb: u64) -> i64 {return u2i(sat_add_u64(kb, 512) / 1024)}
 	if text, ok := read_fd(l, l.fd_mem); ok {
 		m := px_meminfo(text)
 		meminfo = m
 		sample_set(s, id.mtotal, mib(m.total))
 		sample_set(s, id.mavail, mib(m.available))
 		sample_set(s, id.mused, mib(sub_sat(m.total, m.available)))
-		sample_set(s, id.mcache, mib(m.buffers + m.cached + m.sreclaimable))
+		sample_set(s, id.mcache, mib(sat_add_u64(sat_add_u64(m.buffers, m.cached), m.sreclaimable)))
 		sample_set(s, id.swtotal, mib(m.swap_total))
 		sample_set(s, id.swused, mib(sub_sat(m.swap_total, m.swap_free)))
 		sample_set(s, id.mfree, mib(m.free))
@@ -663,15 +668,15 @@ collector_sample :: proc(l: ^Collector, s: ^Sample) {
 			if !ok do continue
 			mm, okm := px_mm_stat(text)
 			if !okm do continue
-			orig += mm[0]
-			used += mm[2]
+			orig = sat_add_u64(orig, mm[0])
+			used = sat_add_u64(used, mm[2])
 		}
 		sample_set(s, id.zorig, u2i(orig >> 20))
 		sample_set(s, id.zmem, u2i(used >> 20))
 		zram_kb = used >> 10
 	}
 	// app = used - wired - compressed (zram), as macOS splits it
-	if m, okm := meminfo.?; okm do sample_set(s, id.mapp, u2i((sub_sat(sub_sat(sub_sat(m.total, m.available), px_wired(m)), zram_kb) + 512) / 1024))
+	if m, okm := meminfo.?; okm do sample_set(s, id.mapp, u2i(sat_add_u64(sub_sat(sub_sat(sub_sat(m.total, m.available), px_wired(m)), zram_kb), 512) / 1024))
 	if l.fd_arc >= 0 {
 		if text, ok := read_fd(l, l.fd_arc); ok {
 			a := px_arcstats(text)
@@ -679,7 +684,7 @@ collector_sample :: proc(l: ^Collector, s: ^Sample) {
 			if p, okp := l.arc_prev.?; okp {
 				h := sub_sat(a.hits, p.hits)
 				m := sub_sat(a.misses, p.misses)
-				if h + m > 0 do sample_setf(s, id.archit, 1, 100 * f64(h) / f64(h + m))
+				if sat_add_u64(h, m) > 0 do sample_setf(s, id.archit, 1, 100 * f64(h) / f64(sat_add_u64(h, m)))
 			}
 			l.arc_prev = a
 		}
@@ -720,7 +725,7 @@ collector_sample :: proc(l: ^Collector, s: ^Sample) {
 	slow_tick := now_ns - l.last_slow_dev >= 10 * 1_000_000_000
 	for &t in l.temps {
 		if slow_tick || t.last == nil || t.name == "cpu" {
-			if v, ok := read_signed(t.fd); ok do t.last = div_floor(v + 500, 1000)
+			if v, ok := read_signed(t.fd); ok do t.last = div_floor(sat_add(v, 500), 1000)
 		}
 		if v, ok := t.last.?; ok do sample_set(s, t.id, v)
 	}
@@ -728,7 +733,7 @@ collector_sample :: proc(l: ^Collector, s: ^Sample) {
 	if medium_tick {
 		l.last_medium = now_ns
 		for fd, k in l.ct_fds {
-			if v, ok := read_signed(fd); ok do l.ct_last[k] = div_floor(v + 500, 1000)
+			if v, ok := read_signed(fd); ok do l.ct_last[k] = div_floor(sat_add(v, 500), 1000)
 			else do l.ct_last[k] = nil
 		}
 		if len(l.freq_fds) > 0 || l.fd_cpuinfo >= 0 {
@@ -793,7 +798,7 @@ collector_sample :: proc(l: ^Collector, s: ^Sample) {
 		sample_set(s, a.ids[2], u2i(a.vram_total >> 20))
 		if v, ok := read_num(a.gtt); ok do sample_set(s, a.ids[3], u2i(v >> 20))
 		sample_set(s, a.ids[4], u2i(a.gtt_total >> 20))
-		if v, ok := read_signed(a.temp); ok do sample_set(s, a.ids[9], div_floor(v + 500, 1000))
+		if v, ok := read_signed(a.temp); ok do sample_set(s, a.ids[9], div_floor(sat_add(v, 500), 1000))
 		pw: Maybe(f64)
 		if v, ok := read_num(a.power); ok do pw = f64(v) / 1e6
 		if a.apu && a.metrics >= 0 {

@@ -3,6 +3,7 @@ package vitals
 
 import "core:os"
 import "core:strings"
+import "core:sys/posix"
 
 VERSION :: "0.1.0"
 
@@ -43,6 +44,10 @@ args_flag :: proc(a: ^Args, name: string) -> bool {
 }
 
 main :: proc() {
+	// A peer that closes first (a daemon restarting, or at its client cap)
+	// must not kill the TUI or CLI with SIGPIPE: writes fail with EPIPE and
+	// the connection counts as lost.
+	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
 	argv := os.args
 	args := Args{list = argv[1:]}
 	if args_flag(&args, "-h") || args_flag(&args, "--help") {
@@ -86,7 +91,9 @@ main :: proc() {
 	if d, ok := args_opt(&args, "--data").?; ok do cfg.data_dir = d
 	if s, ok := args_opt(&args, "--socket").?; ok do cfg.socket = s
 	if s, ok := args_opt(&args, "--interval").?; ok {
-		if v, ok2 := parse_uint(s); ok2 && v > 0 && v < 1 << 31 do cfg.interval = u32(v)
+		// 0 would divide by zero (slots per chunk); as in config.toml, 1..3600
+		if v, ok2 := parse_uint(s); ok2 && v <= u64(max(u32)) do cfg.interval = u32(v)
+		cfg.interval = clamp(cfg.interval, 1, 3600)
 		cfg.tiers.raw.interval = cfg.interval
 	}
 	if l, ok := args_opt(&args, "--listen").?; ok {

@@ -78,7 +78,8 @@ source_open :: proc(s: ^Source, cfg: ^Config, host_arg: Maybe(string)) -> Report
 		}
 		s.names = names[:]
 		iv, okv := source_num(s, "interval")
-		s.interval = okv ? f2u32(iv) : 1
+		// clamped to 1 s .. 1 day: 0 divided by zero, a huge value is no interval
+		s.interval = okv ? clamp(f2u32(iv), 1, 86400) : 1
 		hv, okh := source_get(s, "host")
 		s.label = okh ? hv : strings.clone(addr, a)
 	} else {
@@ -140,7 +141,10 @@ source_query :: proc(s: ^Source, a: mem.Allocator, names: []string, start: i64, 
 		if !conn_send(cn, buf_items(&b)) do return {}, false
 		payload, err := conn_await(cn, a, RESP_RESULT, 60_000)
 		if err != .None do return {}, false
-		return decode_result(a, payload)
+		f, okf := decode_result(a, payload)
+		// callers index series by position: a daemon must answer every name
+		if !okf || len(f.series) != len(names) do return {}, false
+		return f, true
 	}
 	tier := pick_tier(&s.cfg.tiers, start, step, now())
 	res := new_result(names, start, end, step, tier.name)
@@ -219,9 +223,11 @@ real_value :: proc(v: i32, scale: u32) -> f64 {
 	return f64(v) / f64(max(scale, 1))
 }
 
-pick_step :: proc(interval: u32, span: i64, cap_: int) -> u32 {
-	per := div_floor(span + i64(cap_) - 1, i64(cap_))
-	step := u32(max(per, i64(interval)))
+pick_step :: proc(interval_in: u32, span: i64, cap_: int) -> u32 {
+	interval := max(interval_in, 1)
+	per := div_floor(sat_add(span, i64(cap_) - 1), i64(cap_))
+	// at most a year per bucket (a span of thousands of years is not data)
+	step := u32(clamp(per, i64(interval), max(365 * 86400, i64(interval))))
 	if step > 60 {
 		step = (step + 59) / 60 * 60
 	} else {
@@ -716,11 +722,14 @@ cmd_export :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), 
 		end = t
 	}
 	if end <= start_raw do return .Bad_Args
+	// the store cannot hold times outside ±2^62 s; refusing them here keeps
+	// the bucket arithmetic below from overflowing
+	if !sane_time(start_raw) || !sane_time(end) do return .Bad_Args
 	span := end - start_raw
 	step: u32
 	if sarg, oks := step_arg.?; oks {
 		d, okd := parse_duration(sarg)
-		if !okd do return .Bad_Args
+		if !okd || d < 0 || d > i64(max(u32)) do return .Bad_Args
 		step = u32(d)
 	} else {
 		step = pick_step(src.interval, span, 200_000)

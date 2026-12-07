@@ -227,8 +227,7 @@ rapl_watts :: proc(r: ^Rapl, now_ns: u64) -> [2]Maybe(f64) {
 		cur, okc := e[i].?
 		p, okp := r.prev[i].?
 		if okc && okp && dt > 0.05 {
-			d: u64 = cur - p
-			if cur < p do d = r.max[i] > 0 ? cur + r.max[i] - p : 0
+			d := wrap_delta(cur, p, r.max[i])
 			out[i] = f64(d) / 1e6 / dt
 		}
 		r.prev[i] = e[i]

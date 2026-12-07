@@ -118,7 +118,8 @@ Job :: struct {
 job_new :: proc(lease: Job_Lease, now: i64) -> ^Job {
 	j := new(Job)
 	j.lease = lease
-	j.start = lease.granted > 0 ? sat_i64(lease.granted) : now
+	// a grant time that is missing or not a plausible time: now
+	j.start = lease.granted > 0 && sane_time(sat_i64(lease.granted)) ? sat_i64(lease.granted) : now
 	j.seen_start = now
 	j.last_seen = now
 	j.alive = true
@@ -709,7 +710,7 @@ job_restore :: proc(t: ^Tracker, j: ^Job) {
 		f := line
 		unit, ok := next_tok(&f)
 		if !ok || unit != str_get(&j.unit) do continue
-		if v, okv := parse_int(tok_or0(&f)); okv do j.start = v
+		if v, okv := parse_int(tok_or0(&f)); okv && sane_time(v) do j.start = v
 		fl :: proc(f: ^string) -> f64 {v, _ := parse_float(tok_or0(f)); return v}
 		ul :: proc(f: ^string) -> u64 {v, _ := parse_uint(tok_or0(f)); return v}
 		j.e_cpu_j = fl(&f)
@@ -728,13 +729,13 @@ job_restore :: proc(t: ^Tracker, j: ^Job) {
 job_retention :: proc(t: ^Tracker, now: i64) {
 	names, ok := list_dir(t.jobs_dir, context.temp_allocator)
 	if !ok do return
-	cutoff := now - t.cfg.jobs_retention
+	cutoff := sat_sub(now, t.cfg.jobs_retention)
 	for name in names {
 		old := false
 		if strings.has_suffix(name, ".vjs") {
 			s, okp := parse_int(name[:len(name) - 4])
 			if !okp do continue
-			old = s + 86400 < cutoff
+			old = sat_add(s, 86400) < cutoff
 		} else if strings.has_suffix(name, ".jsonl") && len(name) == 13 {
 			// YYYY-MM.jsonl: drop when the whole month is past the cutoff
 			y, oky := parse_int(name[0:4])
@@ -788,7 +789,7 @@ read_job_series :: proc(dir: string, key: string, start_hint: i64) -> Result {
 			if !strings.has_suffix(name, ".vjs") do continue
 			d, okp := parse_int(name[:len(name) - 4])
 			if !okp do continue
-			if start_hint > 0 && d + 86400 < start_hint do continue
+			if !sane_time(d) || (start_hint > 0 && sat_add(d, 86400) < start_hint) do continue
 			append(&files, d)
 		}
 	}
@@ -811,13 +812,14 @@ read_job_series :: proc(dir: string, key: string, start_hint: i64) -> Result {
 			if !ok2 do continue
 			if lease != key && unit != key do continue
 			st, ok3 := rd_i64(&r)
-			if !ok3 do continue
+			// a CRC-valid block with an absurd start would overflow below
+			if !ok3 || !sane_time(st) do continue
 			lo = min(lo, st)
 			hi = max(hi, st + JOB_BLOCK_SLOTS * JOB_INTERVAL)
 			append(&blocks, slice.clone(payload))
 		}
 	}
-	if start_hint > 0 {
+	if start_hint > 0 && sane_time(start_hint) {
 		lo = min(lo, start_hint - start_hint %% JOB_INTERVAL)
 		hi = max(hi, now() + JOB_INTERVAL)
 	}
@@ -852,6 +854,7 @@ read_job_series :: proc(dir: string, key: string, start_hint: i64) -> Result {
 			scale, oks := rd_varint(&r)
 			if !oks do continue outer
 			if !decode_column(&r, col[:], &u) do continue outer
+			if scale == 0 || scale > u64(max(u32)) do continue
 			for sn, si in JOB_SERIES_NAMES {
 				if sn != name do continue
 				for x, i in col do col32[i] = x == MISSING ? min(i32) : i32(clamp(x, i64(min(i32)) + 1, i64(max(i32))))
