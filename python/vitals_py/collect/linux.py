@@ -566,17 +566,17 @@ class Linux:
                 continue
             if not _exists(b"/sys/block/" + name + b"/device"):
                 continue
-            d = next((x for x in self.disks if x.name == name), None)
-            if d is None:
+            dk = next((x for x in self.disks if x.name == name), None)
+            if dk is None:
                 if len(self.disks) == MAX_ITEMS:
                     continue
-                d = DiskState(_name(name))
+                dk = DiskState(_name(name))
                 n = _s(name)
-                d.r = self.reg.add(f"d.{n}.r", 1)
-                d.w = self.reg.add(f"d.{n}.w", 1)
-                d.u = self.reg.add(f"d.{n}.u", 1)
-                self.disks.append(d)
-            d.seen = True
+                dk.r = self.reg.add(f"d.{n}.r", 1)
+                dk.w = self.reg.add(f"d.{n}.w", 1)
+                dk.u = self.reg.add(f"d.{n}.u", 1)
+                self.disks.append(dk)
+            dk.seen = True
 
     def _scan_nets(self) -> None:
         names = _listdir("/sys/class/net")
@@ -817,13 +817,13 @@ class Linux:
             sset(self.i_mwired, mib(m.wired()))
         text = self._read_fd(self.fd_vm)
         if text is not None:
-            v = P.parse_vmstat(text)
+            vm = P.parse_vmstat(text)
             pvm = self.vm_prev
             if pvm is not None and dt > 0:
-                setf(self.i_swin, 1, sig(float(max(v.pswpin - pvm.pswpin, 0)) / dt, 2))
-                setf(self.i_swout, 1, sig(float(max(v.pswpout - pvm.pswpout, 0)) / dt, 2))
-                setf(self.i_majflt, 1, sig(float(max(v.pgmajfault - pvm.pgmajfault, 0)) / dt, 2))
-            self.vm_prev = v
+                setf(self.i_swin, 1, sig(float(max(vm.pswpin - pvm.pswpin, 0)) / dt, 2))
+                setf(self.i_swout, 1, sig(float(max(vm.pswpout - pvm.pswpout, 0)) / dt, 2))
+                setf(self.i_majflt, 1, sig(float(max(vm.pgmajfault - pvm.pgmajfault, 0)) / dt, 2))
+            self.vm_prev = vm
         zram_kb = 0
         if self.zram:
             orig = used = 0
@@ -873,17 +873,17 @@ class Linux:
         text = self._read_fd(self.fd_net)
         if text is not None:
             nmap = {n.name: n for n in self.nets}
-            for name, rx, tx in P.netdev(text):
+            for name, nrx, ntx in P.netdev(text):
                 ns = nmap.get(name)
                 if ns is None or not ns.seen:
                     continue
                 p2 = ns.prev
-                if p2 is not None and dt > 0 and rx >= p2[0] and tx >= p2[1]:
-                    setf(ns.rx, 1, sig(float(rx - p2[0]) / 1024 / dt, 2))
-                    setf(ns.tx, 1, sig(float(tx - p2[1]) / 1024 / dt, 2))
-                ns.prev = (rx, tx)
-                sset(ns.rxt, rx >> 20)
-                sset(ns.txt, tx >> 20)
+                if p2 is not None and dt > 0 and nrx >= p2[0] and ntx >= p2[1]:
+                    setf(ns.rx, 1, sig(float(nrx - p2[0]) / 1024 / dt, 2))
+                    setf(ns.tx, 1, sig(float(ntx - p2[1]) / 1024 / dt, 2))
+                ns.prev = (nrx, ntx)
+                sset(ns.rxt, nrx >> 20)
+                sset(ns.txt, ntx >> 20)
         t = tc(); prof[8] += t - pt; pt = t  # noqa: E702
 
         slow_tick = now_ns - self.last_slow_dev >= 10_000_000_000

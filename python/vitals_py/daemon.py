@@ -304,13 +304,13 @@ class Daemon:
                     if ev & select.POLLIN:
                         self.server.accept(*lmap[fd])
                     continue
-                cl = cmap.get(fd)
-                if cl is None:
+                clo = cmap.get(fd)
+                if clo is None:
                     continue
                 if ev & (select.POLLIN | select.POLLHUP | select.POLLERR):
-                    self.read_client(cl)
-                if ev & select.POLLOUT and not cl.dead:
-                    Server.flush_client(cl)
+                    self.read_client(clo)
+                if ev & select.POLLOUT and not clo.dead:
+                    Server.flush_client(clo)
             for fd in [c.fd for c in self.server.clients if c.dead]:
                 if fd in registered:
                     poller.unregister(fd)

@@ -496,7 +496,7 @@ class Layout:
         if self.valid and self.key == key:
             gh = self.gh
             while True:
-                np_ = measure(gh, heights)
+                np_: int = measure(gh, heights)
                 if np_ != np_key:
                     break
                 if self._body(heights[:np_], ncol) + 2 <= rows:

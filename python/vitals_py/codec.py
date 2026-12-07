@@ -139,7 +139,8 @@ class Reader:
 
     def u32(self) -> int:
         p = self.skip(4)
-        return _U32.unpack_from(self.data, p)[0]
+        v: int = _U32.unpack_from(self.data, p)[0]
+        return v
 
     def i32(self) -> int:
         v = self.u32()
@@ -147,11 +148,13 @@ class Reader:
 
     def u64(self) -> int:
         p = self.skip(8)
-        return _U64.unpack_from(self.data, p)[0]
+        v: int = _U64.unpack_from(self.data, p)[0]
+        return v
 
     def i64(self) -> int:
         p = self.skip(8)
-        return _I64.unpack_from(self.data, p)[0]
+        v: int = _I64.unpack_from(self.data, p)[0]
+        return v
 
     def str(self) -> bytes:
         n = self.varint()

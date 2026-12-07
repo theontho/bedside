@@ -19,6 +19,7 @@ from typing import Any
 from . import util
 from .codec import MISSING, Corrupt, Reader, crc32, decode_column, encode_column, put_str, put_varint
 from .collect import parse as P
+from .collect.common import sig
 from .collect.nvml import MAX_DEVS
 from .jobs_files import append_summaries, json_str, month_name, month_start
 from .store import Result
@@ -376,7 +377,7 @@ def read_job_series(d: str, key: bytes, start_hint: int) -> Result:
         while k < ns:
             k += 1
             try:
-                name = r.str()
+                nameb = r.str()
                 scale = r.varint()
                 col = decode_column(r, BLOCK_SLOTS)
             except Corrupt:
@@ -384,7 +385,7 @@ def read_job_series(d: str, key: bytes, start_hint: int) -> Result:
             if scale == 0 or scale > 0xFFFFFFFF:
                 continue
             for si, sn in enumerate(SERIES_NAMES):
-                if sn.encode() == name:
+                if sn.encode() == nameb:
                     res.add_raw_slots(si, st, iv, col, scale)
     return res
 
@@ -694,8 +695,8 @@ class Tracker:
                 j.io_base = io
             pi = j.prev_io
             if pi is not None and dt > 0:
-                self.record(j, now, S_IO_R, int(P.sig(float(max(io[0] - pi[0], 0)) / 1024 / dt, 2)))
-                self.record(j, now, S_IO_W, int(P.sig(float(max(io[1] - pi[1], 0)) / 1024 / dt, 2)))
+                self.record(j, now, S_IO_R, int(sig(float(max(io[0] - pi[0], 0)) / 1024 / dt, 2)))
+                self.record(j, now, S_IO_W, int(sig(float(max(io[1] - pi[1], 0)) / 1024 / dt, 2)))
             j.prev_io = io
             j.io = io
         for k in range(3):

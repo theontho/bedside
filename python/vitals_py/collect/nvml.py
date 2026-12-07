@@ -139,11 +139,11 @@ class Nvml:
         prev_nv = False
         total = 0
         for line in maps.split(b"\n"):
-            f = line.split()
+            fl = line.split()
             if not f:
                 continue
-            path = f[5] if len(f) > 5 else b""
-            rng = f[0]
+            path = fl[5] if len(fl) > 5 else b""
+            rng = fl[0]
             dash = rng.find(b"-")
             if dash < 0:
                 continue

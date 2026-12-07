@@ -3,6 +3,8 @@ CoreFoundation, IOKit, SMC, IOReport, IOHIDEventSystem and SystemConfiguration.
 All function prototypes are declared once at import."""
 from __future__ import annotations
 
+from typing import Any
+
 import ctypes as C
 from ctypes import POINTER, Structure, byref, c_char_p, c_double, c_int, c_int32, c_int64, c_long, c_uint, c_uint8, c_uint32, c_uint64, c_void_p, c_size_t
 
@@ -70,7 +72,7 @@ freeifaddrs = _fn(libc, "freeifaddrs", None, POINTER(IfAddrs))
 
 
 def sysctl_int(name: str, ty: type = c_uint64) -> int | None:
-    v = ty()  # type: ignore[operator]
+    v = ty()
     ln = c_size_t(C.sizeof(v))
     if sysctlbyname(name.encode(), byref(v), byref(ln), None, 0) != 0:
         return None
@@ -263,12 +265,15 @@ def _sym(h: int, name: str, res: object, *args: object) -> C._CFuncPtr | None:  
 
 
 class IOReport:
+    def __getattr__(self, name: str) -> Any:  # ctypes functions set in __init__
+        raise AttributeError(name)
+
     def __init__(self) -> None:
         h = dlopen(b"/usr/lib/libIOReport.dylib", 1)
         if not h:
             raise OSError("no IOReport")
         V = c_void_p
-        spec = {
+        spec: dict[str, tuple[Any, ...]] = {
             "copyChannelsInGroup": ("IOReportCopyChannelsInGroup", V, V, V, c_uint64, c_uint64, c_uint64),
             "mergeChannels": ("IOReportMergeChannels", None, V, V, V),
             "createSubscription": ("IOReportCreateSubscription", V, V, V, POINTER(c_void_p), c_uint64, V),
@@ -290,10 +295,13 @@ class IOReport:
 
 
 class Hid:
+    def __getattr__(self, name: str) -> Any:  # ctypes functions set in __init__
+        raise AttributeError(name)
+
     def __init__(self) -> None:
         h = dlopen(b"/System/Library/Frameworks/IOKit.framework/IOKit", 1)
         V = c_void_p
-        spec = {
+        spec: dict[str, tuple[Any, ...]] = {
             "clientCreate": ("IOHIDEventSystemClientCreate", V, V),
             "setMatching": ("IOHIDEventSystemClientSetMatching", c_int, V, V),
             "copyServices": ("IOHIDEventSystemClientCopyServices", V, V),

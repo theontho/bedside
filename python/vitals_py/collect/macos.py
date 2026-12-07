@@ -170,7 +170,10 @@ class Mac:
         self._la = (c_double * 3)()
         self._tstate = c_uint64(0)
         self.ior: d.IOReport | None = None
-        self.ior_sub = self.ior_chans = self.ior_subbed = self.ior_prev = None
+        self.ior_sub: int | None = None
+        self.ior_chans: int | None = None
+        self.ior_subbed: int | None = None
+        self.ior_prev: int | None = None
         self.ior_prev_ns = 0
         self._init_ioreport()
         self.hid: d.Hid | None = None

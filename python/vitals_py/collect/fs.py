@@ -93,8 +93,8 @@ class Fs:
             e.seen = False
         mnts = list_mounts()
         for pk in pick_all(mnts):
-            e = next((x for x in self.entries if x.key == pk.key), None)
-            if e is None:
+            ent = next((x for x in self.entries if x.key == pk.key), None)
+            if ent is None:
                 if len(self.entries) == MAX_FS:
                     continue
                 label = pk.label
@@ -102,16 +102,16 @@ class Fs:
                 while any(x.label == label for x in self.entries):
                     label = pk.label + b"-%d" % k
                     k += 1
-                e = Entry(label=label, key=pk.key[:PATH_MAX])
-                e.used_id = reg.add(f"fs.{_b2s(label)}.used", 1)
-                e.size_id = reg.add(f"fs.{_b2s(label)}.size", 1)
+                ent = Entry(label=label, key=pk.key[:PATH_MAX])
+                ent.used_id = reg.add(f"fs.{_b2s(label)}.used", 1)
+                ent.size_id = reg.add(f"fs.{_b2s(label)}.size", 1)
                 if util.IS_LINUX:
-                    e.devs = linux_devs(pk.key, pk.zfs)
-                self.entries.append(e)
-            e.mount = pk.mount[:PATH_MAX]
-            e.seen = True
-            e.size_mib = pk.size >> 20
-            e.used_mib = max(pk.size - pk.avail, 0) >> 20
+                    ent.devs = linux_devs(pk.key, pk.zfs)
+                self.entries.append(ent)
+            ent.mount = pk.mount[:PATH_MAX]
+            ent.seen = True
+            ent.size_mib = pk.size >> 20
+            ent.used_mib = max(pk.size - pk.avail, 0) >> 20
 
 
 def pick_all(mnts: list[Mnt]) -> list[Pick]:

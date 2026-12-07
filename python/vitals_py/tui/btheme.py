@@ -150,7 +150,8 @@ def parse_theme(t: Theme, text: str) -> None:
     for gi, f in enumerate(GRADS):
         s0 = stops[gi][0]
         if seen[gi] and s0 is not None:
-            e = stops[gi][2] if stops[gi][2] is not None else s0
+            e2 = stops[gi][2]
+            e = e2 if e2 is not None else s0
             m = stops[gi][1]
             if m is None:
                 m = T.rgb(_avg(T.r8(s0), T.r8(e)), _avg(T.g8(s0), T.g8(e)), _avg(T.b8(s0), T.b8(e)))

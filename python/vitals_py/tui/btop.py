@@ -858,12 +858,12 @@ def cpu_box(app: App, r: Rect, narrow: bool) -> None:
         if summary_on and y < inr.r.h:
             inr.text(0, y, core_summary(app, nc), gtext())
             y += 1
-        for g in gr:
+        for gro in gr:
             if y >= inr.r.h:
                 break
-            gpu_line(app, inr.sub(0, y, w, 1), g)
+            gpu_line(app, inr.sub(0, y, w, 1), gro)
             y += 1
-            if ndet == 1 and y < inr.r.h and gpu_detail(app, inr.sub(0, y, w, 1), g):
+            if ndet == 1 and y < inr.r.h and gpu_detail(app, inr.sub(0, y, w, 1), gro):
                 y += 1
         if has_load and y < inr.r.h:
             load_line(app, inr.sub(0, y, w, 1), False)
@@ -930,12 +930,12 @@ def cpu_box(app: App, r: Rect, narrow: bool) -> None:
     if has_load and y < pin.r.h:
         load_line(app, pin.sub(0, y, pin.r.w, 1), True)
         y += 1
-    for g in gr:
+    for gro in gr:
         if y >= pin.r.h:
             break
-        gpu_line(app, pin.sub(0, y, pin.r.w, 1), g)
+        gpu_line(app, pin.sub(0, y, pin.r.w, 1), gro)
         y += 1
-        if det == 1 and y < pin.r.h and gpu_detail(app, pin.sub(0, y, pin.r.w, 1), g):
+        if det == 1 and y < pin.r.h and gpu_detail(app, pin.sub(0, y, pin.r.w, 1), gro):
             y += 1
 
 
@@ -978,13 +978,13 @@ def gpu_detail(app: App, g: Reg, row: GpuRow) -> bool:
     if not parts:
         return False
     x = 4
-    for i, t in enumerate(parts):
+    for i, pt in enumerate(parts):
         sep = 3 if i > 0 else 0
-        if x + sep + ulen(t) > g.r.w:
+        if x + sep + ulen(pt) > g.r.w:
             break
         if i > 0:
             x += g.text(x, 0, " · ", gtext())
-        x += g.text(x, 0, t, warn_st() if (warn and i == 0) else gtext())
+        x += g.text(x, 0, pt, warn_st() if (warn and i == 0) else gtext())
     return True
 
 
@@ -1354,6 +1354,7 @@ def mem_grad(series: str) -> Grad:
 def mem_split(app: App, inr: Reg, total: float) -> None:
     d = app.dir
     mac = app.info.get("os") == "macos"
+    items: tuple[tuple[str, str], ...]
     if mac:
         items = (("App", "mem.app"), ("Wired", "mem.wired"), ("Compressed", "mem.comp"), ("Cached", "mem.cache"),
                  ("Free", "mem.free"))
@@ -1651,11 +1652,11 @@ def net_box(app: App, r: Rect) -> None:
         if app.iface_kind(name[2:-3]) != "tailscale":
             continue
         v0 = d.get(name)
-        v = (v0 if v0 is not None else 0.0) * 1024
+        vk = (v0 if v0 is not None else 0.0) * 1024
         if is_rx:
-            ts_rx = (ts_rx if ts_rx is not None else 0.0) + v
+            ts_rx = (ts_rx if ts_rx is not None else 0.0) + vk
         else:
-            ts_tx = (ts_tx if ts_tx is not None else 0.0) + v
+            ts_tx = (ts_tx if ts_tx is not None else 0.0) + vk
     if ts_rx is not None or ts_tx is not None:
         t = _fit(f"tailscale ▼{rate_str(ts_rx if ts_rx is not None else 0.0)} "
                  f"▲{rate_str(ts_tx if ts_tx is not None else 0.0)}", 80)

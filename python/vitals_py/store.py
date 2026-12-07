@@ -133,7 +133,8 @@ class ChunkReader:
             out.append(e)
 
     def end(self) -> int:
-        return self.start + self.slots * self.interval
+        e: int = self.start + self.slots * self.interval
+        return e
 
 
 def decode_entry(e: Entry, slots: int) -> list[list[int]]:

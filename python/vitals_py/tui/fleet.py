@@ -787,13 +787,13 @@ def info_row(g: Reg, h: Host) -> None:
     if ld is not None:
         parts.append(_fit(f"load {zfmt(ld, 1)}", 48))
     x = 0
-    for i, t in enumerate(parts):
+    for i, pt in enumerate(parts):
         sep = 3 if i > 0 else 0
-        if x + sep + ulen(t) > g.r.w:
+        if x + sep + ulen(pt) > g.r.w:
             continue
         if i > 0 and x > 0:
             x += g.text(x, 0, " · ", gtext())
-        x += g.text(x, 0, t, 0)
+        x += g.text(x, 0, pt, 0)
 
 
 def _fm(a: float, b: float) -> float:
