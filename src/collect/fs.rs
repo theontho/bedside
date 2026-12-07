@@ -410,6 +410,8 @@ mod tests {
         );
         let mut info = String::new();
         f.info(&mut info);
+        // fs.X.dev lines depend on the test machine's block devices
+        let info: String = info.lines().filter(|l| !l.contains(".dev=")).map(|l| format!("{l}\n")).collect();
         assert_eq!(info, "fs.root=/\nfs.tank=/tank\n");
         let mut f2 = Fs::default();
         f2.refresh(&mut reg, vec![mnt("tank", "/tank", true, 20, 10, 5), mnt("tank", "/tank/x", true, 20, 10, 25)]);
