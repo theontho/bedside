@@ -187,7 +187,9 @@ pub const View = struct {
         return if (r.label.len > 0) r.label else r.lease;
     }
 
-    pub fn draw(v: *View, s: *term.Screen, host: []const u8, connected: bool) void {
+    /// `tracked`: null while the host's info is unknown, false when its daemon
+    /// does not track agent-coord jobs (e.g. macOS, no cgroups).
+    pub fn draw(v: *View, s: *term.Screen, host: []const u8, connected: bool, tracked: ?bool) void {
         var y: usize = 0;
         _ = s.text(0, y, host, Style.bold_, s.w);
         const title = " · jobs";
@@ -200,6 +202,14 @@ pub const View = struct {
         y += 1;
         if (!connected) {
             _ = s.text(0, y + 1, "jobs need a daemon (vitals daemon)", Style.dim_, s.w);
+            return;
+        }
+        if (tracked == null) {
+            _ = s.text(0, y + 1, "loading…", Style.dim_, s.w);
+            return;
+        }
+        if (!tracked.?) {
+            _ = s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", Style.dim_, s.w);
             return;
         }
         if (!v.have) {
@@ -301,3 +311,34 @@ pub const View = struct {
         return std.fmt.bufPrint(&S.buf, " {s}{d:.2}", .{ v.currency, wh / 1000 * p }) catch "";
     }
 };
+
+test "untracked host says so instead of 'no jobs'; unknown host says loading" {
+    const testing = std.testing;
+    var s = term.Screen{ .gpa = testing.allocator };
+    defer s.deinit();
+    try s.resize(100, 6);
+    var v = View.init(testing.allocator);
+    defer v.deinit();
+    v.have = true; // even an (empty) jobs answer must not read as "no jobs" on an untracked host
+    const has = struct {
+        fn f(sc: *term.Screen, needle: []const u8) bool {
+            var line: [512]u8 = undefined;
+            for (0..sc.h) |y| {
+                var n: usize = 0;
+                for (0..sc.w) |x| n += std.unicode.utf8Encode(sc.back[y * sc.w + x].ch, line[n..][0..4]) catch 0;
+                if (std.mem.indexOf(u8, line[0..n], needle) != null) return true;
+            }
+            return false;
+        }
+    }.f;
+    s.clear();
+    v.draw(&s, "mac", true, false);
+    try testing.expect(has(&s, "does not track agent-coord jobs"));
+    try testing.expect(!has(&s, "no agent-coord jobs running"));
+    s.clear();
+    v.draw(&s, "mac", true, null);
+    try testing.expect(has(&s, "loading"));
+    s.clear();
+    v.draw(&s, "gpu-box", true, true);
+    try testing.expect(has(&s, "no agent-coord jobs running"));
+}

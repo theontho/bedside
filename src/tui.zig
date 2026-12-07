@@ -1247,7 +1247,10 @@ pub const App = struct {
                 _ = s.text(0, 2, lm.?, Style.dim_, s.w);
                 return;
             }
-            app.jobs.draw(s, app.hostName(), app.conn != null);
+            // the daemon advertises job tracking with jobs=1 (Linux cgroups only);
+            // only judge once the host's info has arrived
+            const tracked: ?bool = if (app.info.get("host") == null) null else app.info.get("jobs") != null;
+            app.jobs.draw(s, app.hostName(), app.conn != null, tracked);
             return;
         }
         if (app.style == .btop and btop.fits(s.w, s.h)) {
