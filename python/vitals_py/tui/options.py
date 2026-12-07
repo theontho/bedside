@@ -13,3 +13,6 @@ class Options:
     style_override: str | None = None
     privacy: int = 0
     fleet_start: bool = False
+    dump_keys: str | None = None
+    dump_scroll: int | None = None
+    no_mouse: bool = False

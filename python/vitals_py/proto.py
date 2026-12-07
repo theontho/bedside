@@ -12,7 +12,7 @@ import struct
 from dataclasses import dataclass
 
 from .codec import Corrupt, Reader, dec, enc
-from .util import I32_MAX, I32_MIN, round_half_away, sat_i64
+from .util import I32_MAX, I32_MIN, round_half_away, sane_time, sat_i64
 
 MAX_FRAME = 16 << 20
 VERSION = 1
@@ -21,6 +21,7 @@ NONE = I32_MIN
 
 REQ_INFO, REQ_SUBSCRIBE, REQ_QUERY, REQ_JOBS, REQ_JOB_SERIES = b"i", b"s", b"q", b"j", b"k"
 R_INFO, R_DIR, R_LIVE, R_RESULT, R_JOBS, R_ERR = ord("I"), ord("D"), ord("L"), ord("R"), ord("J"), ord("E")
+R_PROCS, R_SENSORS = ord("P"), ord("N")
 
 
 class ProtoError(Exception):
@@ -29,6 +30,35 @@ class ProtoError(Exception):
 
 class ServerError(ProtoError):
     pass
+
+
+class BadRange(ProtoError):
+    def __init__(self) -> None:
+        super().__init__("BadRange")
+
+
+class TooLarge(ProtoError):
+    def __init__(self) -> None:
+        super().__init__("TooLarge")
+
+
+def check_query(start: int, stop: int, step: int, names: list[str]) -> None:
+    """Validate a query before any arithmetic on it (proto.zig checkQuery).
+    Every field comes from the socket or the TCP port, so extreme times must
+    not overflow, and the answer must fit in one frame. The CLI applies the
+    same rule when it reads the data files itself."""
+    if not sane_time(start) or not sane_time(stop) or stop <= start:
+        raise BadRange()
+    span = stop - start
+    st = max(step, 1)
+    if span // st > 200_000:
+        raise BadRange()
+    nb = -(-span // st)
+    size = 1 + 8 + 4 + 4 + 2 + 3 + 2
+    for nm in names:
+        size += 2 + len(nm.encode("utf-8", "surrogateescape")) + 4 + nb * 16
+    if size > MAX_FRAME:
+        raise TooLarge()
 
 
 class Closed(ProtoError):
@@ -178,7 +208,9 @@ def connect(addr: str, timeout_ms: int = 3000) -> socket.socket:
                 s.setblocking(True)
                 return s
             if rc in (errno.EINPROGRESS, errno.EWOULDBLOCK):
-                _, w, _ = select.select([], [s], [], timeout_ms / 1000)
+                pw = select.poll()
+                pw.register(s.fileno(), select.POLLOUT)
+                w = pw.poll(timeout_ms)
                 if w and s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
                     s.setblocking(True)
                     return s
@@ -196,6 +228,9 @@ class Conn:
         self.fd = sock.fileno()
         self.buf = bytearray()
         self.start = 0
+        # a write failed (EPIPE: the daemon closed first): the connection is
+        # lost even if nothing has been read from it yet
+        self.broken = False
 
     def close(self) -> None:
         try:
@@ -204,7 +239,11 @@ class Conn:
             pass
 
     def send(self, data: bytes | bytearray) -> None:
-        self.sock.sendall(data)
+        try:
+            self.sock.sendall(data)
+        except OSError:
+            self.broken = True
+            raise
 
     def poll(self) -> tuple[int, bytes] | None:
         """Next complete buffered frame (type, payload), or None."""
@@ -225,8 +264,12 @@ class Conn:
         if self.start > 0:
             del self.buf[: self.start]
             self.start = 0
+        # poll, not select: fds past FD_SETSIZE (the process scanner keeps
+        # one per process open) must work
+        p = select.poll()
+        p.register(self.fd, select.POLLIN)
         try:
-            r, _, _ = select.select([self.fd], [], [], timeout_ms / 1000 if timeout_ms >= 0 else None)
+            r = p.poll(timeout_ms if timeout_ms >= 0 else None)
         except InterruptedError:
             raise ProtoError("Interrupted")
         if not r:
