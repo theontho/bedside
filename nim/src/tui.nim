@@ -681,6 +681,13 @@ proc run(app: App) =
       app.bytesOut += uint64(app.scr.flush(app.t.fdOut))
       inc app.frames
       dirty = false
+    # ask for what the frame just drawn shows (the drawing decides which
+    # boxes are on screen) before waiting: right after connecting the
+    # daemon's cached process scan and sensors then arrive at once instead
+    # of after the next live sample, up to a second later
+    if app.showJobs and app.hasConn: app.jobs.maybeRequest(app.conn)
+    if not app.showJobs and not app.showFleet and app.hasConn:
+      app.pv.maybeRequest(app.conn, app.info, app.intervalS)
     var pfds: array[3 + maxHosts, TPollfd]
     var np = 0
     pfds[0] = TPollfd(fd: 0, events: POLLIN)
@@ -737,9 +744,6 @@ proc run(app: App) =
       app.localSample()
       nextLocalNs = monoNs() + uint64(app.intervalS) * 1_000_000_000'u64
       dirty = true
-    if app.showJobs and app.hasConn: app.jobs.maybeRequest(app.conn)
-    if not app.showJobs and not app.showFleet and app.hasConn:
-      app.pv.maybeRequest(app.conn, app.info, app.intervalS)
 
 # ---------------------------------------------------------------- dump
 

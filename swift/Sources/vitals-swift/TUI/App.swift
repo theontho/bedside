@@ -84,6 +84,12 @@ final class TApp {
                 frames += 1
                 dirty = false
             }
+            // ask for what the frame just drawn shows (the drawing decides
+            // which boxes are on screen) before waiting: right after connecting
+            // the daemon's cached process scan and sensors then arrive at
+            // once instead of after the next live sample, up to a second later
+            if st.showJobs, let cn = st.conn { st.jobs.maybeRequest(cn) }
+            if !st.showJobs && !st.showFleet, let cn = st.conn { st.pv.maybeRequest(cn, st.info, st.intervalS) }
             pfds.removeAll(keepingCapacity: true)
             pfds.append(pollfd(fd: 0, events: Int16(POLLIN), revents: 0))
             pfds.append(pollfd(fd: wakeR, events: Int16(POLLIN), revents: 0))
@@ -161,8 +167,6 @@ final class TApp {
                 nextLocalNs = monoNs() + UInt64(st.intervalS) * 1_000_000_000
                 dirty = true
             }
-            if st.showJobs, let cn = st.conn { st.jobs.maybeRequest(cn) }
-            if !st.showJobs && !st.showFleet, let cn = st.conn { st.pv.maybeRequest(cn, st.info, st.intervalS) }
         }
     }
 

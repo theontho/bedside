@@ -2021,6 +2021,13 @@ static void run(app_t *app) {
             app->frames++;
             dirty = false;
         }
+        /* ask for what the frame just drawn shows (the drawing decides
+         * which boxes are on screen) before waiting: right after connecting
+         * the daemon's cached process scan and sensors then arrive at once
+         * instead of after the next live sample, up to a second later */
+        if (app->show_jobs && app->has_conn) jobs_maybe_request(&app->jobs, &app->conn);
+        if (!app->show_jobs && !app->show_fleet && app->has_conn)
+            pv_maybe_request(&app->pv, &app->conn, &app->info, app->interval_s);
         struct pollfd pfds[3 + FLEET_MAX_HOSTS];
         size_t np = 0;
         pfds[np++] = (struct pollfd){0, POLLIN, 0};
@@ -2093,9 +2100,6 @@ static void run(app_t *app) {
             next_local_ns = mono_ns() + (uint64_t)app->interval_s * 1000000000ull;
             dirty = true;
         }
-        if (app->show_jobs && app->has_conn) jobs_maybe_request(&app->jobs, &app->conn);
-        if (!app->show_jobs && !app->show_fleet && app->has_conn)
-            pv_maybe_request(&app->pv, &app->conn, &app->info, app->interval_s);
     }
     active_term = NULL;
     term_leave(&app->t);
