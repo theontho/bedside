@@ -116,6 +116,44 @@ pub fn hostname() -> String {
     }
 }
 
+/// Every IPv4 address of this machine's interfaces as (interface, dotted text),
+/// in getifaddrs order.
+pub fn ipv4_addrs() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs fills `head` with a list we free below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return out;
+    }
+    let mut it = head;
+    while !it.is_null() {
+        // SAFETY: `it` is a node of the list returned by getifaddrs.
+        let ifa = unsafe { &*it };
+        it = ifa.ifa_next;
+        if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
+            continue;
+        }
+        // SAFETY: ifa_addr points to a sockaddr; for AF_INET it is a sockaddr_in.
+        let sa = unsafe { &*ifa.ifa_addr };
+        if sa.sa_family as i32 != libc::AF_INET {
+            continue;
+        }
+        let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+        let a = u32::from_be(sin.sin_addr.s_addr).to_be_bytes();
+        // SAFETY: ifa_name is a NUL-terminated C string.
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
+        out.push((name, format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])));
+    }
+    // SAFETY: head came from getifaddrs and is freed once.
+    unsafe { libc::freeifaddrs(head) };
+    out
+}
+
+/// First IPv4 address of interface `name` as dotted text.
+pub fn ipv4_of(name: &str) -> Option<String> {
+    ipv4_addrs().into_iter().find(|(n, _)| n == name).map(|(_, a)| a)
+}
+
 pub fn getenv(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }

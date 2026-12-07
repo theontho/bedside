@@ -13,6 +13,7 @@
 //!     pub fn profile(&self) -> Vec<(&'static str, u64)>; // ns per phase
 //! }
 //! ```
+pub mod fs;
 pub mod parse;
 
 #[cfg(target_os = "linux")]

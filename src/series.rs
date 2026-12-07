@@ -97,6 +97,12 @@ pub fn unit_of(name: &str) -> Unit {
     if sw("t.") || ew(".temp") {
         return Unit::Celsius;
     }
+    if sw("n.") && (ew(".rxtot") || ew(".txtot")) {
+        return Unit::Mib;
+    }
+    if name == "cpu.mhz" {
+        return Unit::Mhz;
+    }
     if sw("n.") || (sw("d.") && (ew(".r") || ew(".w"))) {
         return Unit::Kibps;
     }
@@ -118,7 +124,7 @@ pub fn unit_of(name: &str) -> Unit {
     if sw("g") && (ew(".sm") || ew(".mclk")) {
         return Unit::Mhz;
     }
-    if name == "load1" {
+    if name == "load1" || name == "load5" || name == "load15" {
         return Unit::Load;
     }
     if sw("cpu") || sw("c.") || sw("psi.") || name == "arc.hit" || ew(".u") || ew(".mu") || name == "batt" {
@@ -168,6 +174,10 @@ mod tests {
         assert_eq!(unit_of("c.3"), Unit::Pct);
         assert_eq!(unit_of("p.pkg"), Unit::Watts);
         assert_eq!(unit_of("n.eth0.rx"), Unit::Kibps);
+        assert_eq!(unit_of("n.eth0.rxtot"), Unit::Mib);
+        assert_eq!(unit_of("cpu.mhz"), Unit::Mhz);
+        assert_eq!(unit_of("t.c.3"), Unit::Celsius);
+        assert_eq!(unit_of("load15"), Unit::Load);
         assert_eq!(unit_of("g0.mem"), Unit::Mib);
         assert_eq!(unit_of("g0.pw"), Unit::Watts);
     }

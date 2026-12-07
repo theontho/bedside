@@ -4,6 +4,7 @@
 use super::nvml::{self, Nvml};
 use super::parse::{self, CpuTicks};
 use super::rapl::{Mode, Rapl};
+use super::fs::Fs;
 use super::{Shared, agent_kind, clean_cpu_name};
 use crate::series::{Registry, Sample};
 use crate::sys;
@@ -18,6 +19,8 @@ const RESCAN_NS: u64 = 60_000_000_000;
 const SLOW_NS: u64 = 30_000_000_000;
 const SLOW_DEV_NS: u64 = 10_000_000_000;
 const USER_HZ: f64 = 100.0;
+const MEDIUM_NS: u64 = 5_000_000_000;
+const MAX_CORETEMPS: usize = 128;
 const PHASES: [&str; 9] = ["temps", "rapl", "nvml", "amd", "procs", "stat", "psi", "mem", "disk+net"];
 
 struct DiskState {
@@ -30,7 +33,7 @@ struct DiskState {
 struct NetState {
     name: String,
     kind: &'static str,
-    ids: [u32; 2], // rx tx
+    ids: [u32; 4], // rx tx rxtot txtot
     prev: Option<[u64; 2]>,
     seen: bool,
 }
@@ -64,6 +67,9 @@ struct Ids {
     iow: u32,
     nice: u32,
     load1: u32,
+    load5: u32,
+    load15: u32,
+    mhz: u32,
     run: u32,
     blk: u32,
     forks: u32,
@@ -72,6 +78,9 @@ struct Ids {
     mavail: u32,
     mused: u32,
     mcache: u32,
+    mfree: u32,
+    mwired: u32,
+    mapp: u32,
     swused: u32,
     swtotal: u32,
     swin: u32,
@@ -121,6 +130,19 @@ pub struct Linux {
     last_scan: u64,
     last_slow: Option<u64>,
     cpu_name: String,
+    fs: Fs,
+    boot_time: Option<i64>,
+    /// CPU frequency: scaling_cur_freq per CPU (kHz), else /proc/cpuinfo
+    freq: Vec<File>,
+    f_cpuinfo: Option<File>,
+    mhz_last: Option<f64>,
+    last_medium: Option<u64>,
+    /// Intel coretemp "Core K" inputs and their last values
+    ct_files: Vec<File>,
+    ct_last: Vec<Option<i64>>,
+    /// per logical CPU: (coretemp slot, t.c.N series id); slot usize::MAX = none
+    ct_of_cpu: Vec<(usize, u32)>,
+    ct_scanned: bool,
     id: Ids,
     core_ids: Vec<u32>,
     profile_on: bool,
@@ -201,6 +223,16 @@ impl Linux {
             last_scan: 0,
             last_slow: None,
             cpu_name: String::new(),
+            fs: Fs::default(),
+            boot_time: None,
+            freq: Vec::new(),
+            f_cpuinfo: None,
+            mhz_last: None,
+            last_medium: None,
+            ct_files: Vec::new(),
+            ct_last: Vec::new(),
+            ct_of_cpu: vec![(usize::MAX, 0); MAX_CORES],
+            ct_scanned: false,
             id: Ids::default(),
             core_ids: vec![0; MAX_CORES],
             profile_on: false,
@@ -208,6 +240,7 @@ impl Linux {
         };
         l.register_fixed(reg);
         l.read_cpu_name();
+        l.open_freq(reg);
         l.nv = Nvml::load();
         if let Some(nv) = &l.nv {
             let _ = nv.read(0, true);
@@ -240,6 +273,8 @@ impl Linux {
         id.iow = r.add("cpu.iow", 1);
         id.nice = r.add("cpu.nice", 1);
         id.load1 = r.add("load1", 100);
+        id.load5 = r.add("load5", 100);
+        id.load15 = r.add("load15", 100);
         id.run = r.add("procs.run", 1);
         id.blk = r.add("procs.blk", 1);
         id.forks = r.add("forks", 1);
@@ -250,6 +285,9 @@ impl Linux {
         id.mavail = r.add("mem.avail", 1);
         id.mused = r.add("mem.used", 1);
         id.mcache = r.add("mem.cache", 1);
+        id.mfree = r.add("mem.free", 1);
+        id.mwired = r.add("mem.wired", 1);
+        id.mapp = r.add("mem.app", 1);
         id.swused = r.add("swap.used", 1);
         id.swtotal = r.add("swap.total", 1);
         id.swin = r.add("swap.in", 1);
@@ -263,7 +301,88 @@ impl Linux {
         }
     }
 
+    fn open_freq(&mut self, reg: &mut Registry) {
+        for i in 0..MAX_CORES {
+            match open(format!("/sys/devices/system/cpu/cpu{i}/cpufreq/scaling_cur_freq")) {
+                Some(f) => self.freq.push(f),
+                None => break,
+            }
+        }
+        if self.freq.is_empty() {
+            self.f_cpuinfo = open("/proc/cpuinfo");
+            if self.f_cpuinfo.is_none() {
+                return;
+            }
+        }
+        self.id.mhz = reg.add("cpu.mhz", 1);
+    }
+
+    fn read_mhz(&self, buf: &mut [u8]) -> Option<f64> {
+        if !self.freq.is_empty() {
+            let (mut sum, mut n) = (0f64, 0usize);
+            for f in &self.freq {
+                let mut b = [0u8; 64];
+                let Some(v) = pread_all(f, &mut b)
+                    .and_then(|b| std::str::from_utf8(b).ok())
+                    .and_then(|t| parse::parse_u64(t.trim_matches([' ', '\n'])))
+                else {
+                    continue;
+                };
+                sum += v as f64;
+                n += 1;
+            }
+            return (n > 0).then(|| sum / n as f64 / 1000.0);
+        }
+        parse::parse_cpuinfo_mhz(read_text(&self.f_cpuinfo, buf)?)
+    }
+
+    /// Map coretemp "Core K" inputs of package P to the logical CPUs whose
+    /// topology says (package P, core K). AMD k10temp has no per-core value.
+    fn scan_core_temps(&mut self, reg: &mut Registry, hw: &str) {
+        // package index from the device name "coretemp.P"
+        let pkg: u64 = std::fs::read_link(format!("/sys/class/hwmon/{hw}/device"))
+            .ok()
+            .and_then(|t| {
+                let base = t.file_name()?.to_str()?.to_string();
+                let dot = base.rfind('.')?;
+                Some(base[dot + 1..].parse().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        for k in 1..256 {
+            let Some(label) = sys::read_small(format!("/sys/class/hwmon/{hw}/temp{k}_label")) else {
+                if k > 2 {
+                    break;
+                }
+                continue;
+            };
+            let Some(core) = parse::core_label(&label) else { continue };
+            if self.ct_files.len() == MAX_CORETEMPS {
+                return;
+            }
+            let Some(f) = open(format!("/sys/class/hwmon/{hw}/temp{k}_input")) else { continue };
+            let slot = self.ct_files.len();
+            self.ct_files.push(f);
+            self.ct_last.push(None);
+            for cpu in 0..MAX_CORES {
+                let topo = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+                let Some(cid) = sys::read_small(format!("{topo}/core_id")) else { break };
+                let pid = sys::read_small(format!("{topo}/physical_package_id")).unwrap_or_else(|| "0".into());
+                if parse::parse_u64(cid.trim()).unwrap_or(999999) != u64::from(core) {
+                    continue;
+                }
+                if parse::parse_u64(pid.trim()).unwrap_or(0) != pkg {
+                    continue;
+                }
+                self.ct_of_cpu[cpu] = (slot, reg.add(&format!("t.c.{cpu}"), 1));
+            }
+        }
+    }
+
     fn read_cpu_name(&mut self) {
+        if let Some(f) = open("/proc/stat") {
+            let mut b = vec![0u8; 65536];
+            self.boot_time = pread_all(&f, &mut b).and_then(|t| parse::parse_btime(&String::from_utf8_lossy(t)));
+        }
         let text = File::open("/proc/cpuinfo").ok().and_then(|f| {
             let mut b = vec![0u8; 16384];
             pread_all(&f, &mut b).map(|t| String::from_utf8_lossy(t).into_owned())
@@ -284,6 +403,7 @@ impl Linux {
         self.scan_disks(reg);
         self.scan_nets(reg);
         self.scan_temps(reg);
+        self.ct_scanned = true; // coretemp inputs are fixed; map them once
         self.scan_zram(reg);
         self.scan_amd(reg);
     }
@@ -334,7 +454,12 @@ impl Linux {
             if self.nets.len() == MAX_ITEMS {
                 continue;
             }
-            let ids = [reg.add(&format!("n.{name}.rx"), 1), reg.add(&format!("n.{name}.tx"), 1)];
+            let ids = [
+                reg.add(&format!("n.{name}.rx"), 1),
+                reg.add(&format!("n.{name}.tx"), 1),
+                reg.add(&format!("n.{name}.rxtot"), 1),
+                reg.add(&format!("n.{name}.txtot"), 1),
+            ];
             self.nets.push(NetState { name, kind, ids, prev: None, seen: true });
         }
     }
@@ -356,7 +481,13 @@ impl Linux {
             let Some(name) = sys::read_small(format!("{base}/name")) else { continue };
             let input = format!("{base}/temp1_input");
             match name.as_str() {
-                "k10temp" | "zenpower" | "coretemp" => self.add_temp(reg, "cpu", &input),
+                "k10temp" | "zenpower" => self.add_temp(reg, "cpu", &input),
+                "coretemp" => {
+                    self.add_temp(reg, "cpu", &input);
+                    if !self.ct_scanned {
+                        self.scan_core_temps(reg, &hw);
+                    }
+                }
                 "nvme" => {
                     let target = std::fs::read_link(format!("{base}/device")).ok();
                     let dev = target.as_ref().and_then(|t| t.file_name()).and_then(|s| s.to_str()).unwrap_or("");
@@ -489,6 +620,30 @@ impl Linux {
                 s.set(t.id, v);
             }
         }
+        // CPU frequency and per-core temperatures change slowly and some of
+        // their reads cost an IPI per CPU, so they are read every 5 s and held.
+        if self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS) {
+            self.last_medium = Some(now_ns);
+            for (k, f) in self.ct_files.iter().enumerate() {
+                let mut b = [0u8; 64];
+                self.ct_last[k] = pread_all(f, &mut b)
+                    .and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?))
+                    .map(|v| (v + 500).div_euclid(1000));
+            }
+            if !self.freq.is_empty() || self.f_cpuinfo.is_some() {
+                self.mhz_last = self.read_mhz(&mut buf);
+            }
+        }
+        if !self.ct_files.is_empty() {
+            for &(slot, id) in &self.ct_of_cpu[..self.ncores.min(MAX_CORES)] {
+                if let Some(Some(v)) = self.ct_last.get(slot) {
+                    s.set(id, *v);
+                }
+            }
+        }
+        if let Some(v) = self.mhz_last {
+            s.set_f(self.id.mhz, 1, v);
+        }
         self.mark(0, &mut pt);
 
         if self.rapl.mode != Mode::None {
@@ -511,6 +666,7 @@ impl Linux {
         if slow_tick {
             self.last_slow_dev = Some(now_ns);
         }
+        self.fs.sample(reg, s, now_ns);
         // sparse: process and agent counts
         if self.last_slow.is_none_or(|t| now_ns - t >= SLOW_NS) {
             self.last_slow = Some(now_ns);
@@ -559,8 +715,10 @@ impl Linux {
             }
             self.forks_prev = Some(st.forks);
         }
-        if let Some(v) = read_text(&self.f_load, buf).and_then(parse::parse_load1) {
-            s.set_f(id.load1, 100, v);
+        if let Some(v) = read_text(&self.f_load, buf).and_then(parse::parse_load) {
+            s.set_f(id.load1, 100, v[0]);
+            s.set_f(id.load5, 100, v[1]);
+            s.set_f(id.load15, 100, v[2]);
         }
     }
 
@@ -582,8 +740,10 @@ impl Linux {
 
     fn sample_mem(&mut self, s: &mut Sample, buf: &mut [u8], dt: f64) {
         let id = &self.id;
+        let mut meminfo = None;
         if let Some(text) = read_text(&self.f_mem, buf) {
             let m = parse::parse_meminfo(text);
+            meminfo = Some(m);
             let mib = |kb: u64| ((kb + 512) / 1024) as i64;
             s.set(id.mtotal, mib(m.total));
             s.set(id.mavail, mib(m.available));
@@ -591,6 +751,8 @@ impl Linux {
             s.set(id.mcache, mib(m.buffers + m.cached + m.sreclaimable));
             s.set(id.swtotal, mib(m.swap_total));
             s.set(id.swused, mib(m.swap_total.saturating_sub(m.swap_free)));
+            s.set(id.mfree, mib(m.free));
+            s.set(id.mwired, mib(m.wired()));
         }
         if let Some(text) = read_text(&self.f_vm, buf) {
             let v = parse::parse_vmstat(text);
@@ -604,6 +766,7 @@ impl Linux {
             }
             self.vm_prev = Some(v);
         }
+        let mut zram_kb = 0u64;
         if !self.zram.is_empty() {
             let (mut orig, mut used) = (0u64, 0u64);
             for f in &self.zram {
@@ -614,6 +777,12 @@ impl Linux {
             }
             s.set(id.zorig, (orig >> 20) as i64);
             s.set(id.zmem, (used >> 20) as i64);
+            zram_kb = used >> 10;
+        }
+        // app = used - wired - compressed (zram), as macOS splits it
+        if let Some(m) = meminfo {
+            let app = m.total.saturating_sub(m.available).saturating_sub(m.wired()).saturating_sub(zram_kb);
+            s.set(id.mapp, ((app + 512) / 1024) as i64);
         }
         if let Some(text) = read_text(&self.f_arc, buf) {
             let a = parse::parse_arcstats(text);
@@ -662,6 +831,8 @@ impl Linux {
                     s.set_f(ns.ids[1], 1, parse::sig((n.tx - p[1]) as f64 / 1024.0 / dt, 2));
                 }
                 ns.prev = Some([n.rx, n.tx]);
+                s.set(ns.ids[2], (n.rx >> 20) as i64);
+                s.set(ns.ids[3], (n.tx >> 20) as i64);
             }
         }
     }
@@ -778,7 +949,11 @@ impl Linux {
     pub fn info(&self, out: &mut String) {
         use std::fmt::Write as _;
         out.push_str("os=linux\n");
+        self.fs.info(out);
         let _ = write!(out, "cpu={}\ncores={}\n", self.cpu_name, self.ncores);
+        if let Some(b) = self.boot_time {
+            let _ = writeln!(out, "boot={b}");
+        }
         if let Some(nv) = &self.nv {
             for i in 0..nv.n() {
                 let _ = writeln!(out, "gpu.g{i}={}", nv.dev_name(i));
@@ -789,6 +964,9 @@ impl Linux {
         }
         for n in &self.nets {
             let _ = writeln!(out, "if.{}={}", n.name, n.kind);
+            if let Some(a) = sys::ipv4_of(&n.name) {
+                let _ = writeln!(out, "addr.{}={a}", n.name);
+            }
         }
         if !self.rapl.problem.is_empty() && self.rapl.mode == Mode::None {
             let _ = writeln!(out, "note.rapl={}", self.rapl.problem);

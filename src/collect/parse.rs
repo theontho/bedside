@@ -113,6 +113,17 @@ pub struct MemInfo {
     pub sreclaimable: u64,
     pub swap_total: u64,
     pub swap_free: u64,
+    pub sunreclaim: u64,
+    pub kernel_stack: u64,
+    pub page_tables: u64,
+    pub percpu: u64,
+}
+
+impl MemInfo {
+    /// Kernel memory that cannot be reclaimed (kB): the Linux "wired".
+    pub fn wired(&self) -> u64 {
+        self.sunreclaim + self.kernel_stack + self.page_tables + self.percpu
+    }
 }
 
 pub fn parse_meminfo(text: &str) -> MemInfo {
@@ -129,6 +140,10 @@ pub fn parse_meminfo(text: &str) -> MemInfo {
             "SReclaimable" => m.sreclaimable = v,
             "SwapTotal" => m.swap_total = v,
             "SwapFree" => m.swap_free = v,
+            "SUnreclaim" => m.sunreclaim = v,
+            "KernelStack" => m.kernel_stack = v,
+            "PageTables" => m.page_tables = v,
+            "Percpu" => m.percpu = v,
             _ => {}
         }
     }
@@ -275,8 +290,40 @@ pub fn parse_mm_stat(text: &str) -> Option<[u64; 3]> {
     Some(out)
 }
 
-pub fn parse_load1(text: &str) -> Option<f64> {
-    fields(text).next()?.parse().ok()
+/// 1, 5 and 15-minute load averages from /proc/loadavg.
+pub fn parse_load(text: &str) -> Option<[f64; 3]> {
+    let mut f = fields(text);
+    let mut out = [0f64; 3];
+    for o in out.iter_mut() {
+        *o = f.next()?.parse().ok()?;
+    }
+    Some(out)
+}
+
+/// "btime N" from /proc/stat: boot time in Unix seconds.
+pub fn parse_btime(text: &str) -> Option<i64> {
+    text.split('\n').find_map(|l| l.strip_prefix("btime ")).and_then(parse_i64)
+}
+
+/// Average "cpu MHz" over the processors listed in /proc/cpuinfo.
+pub fn parse_cpuinfo_mhz(text: &str) -> Option<f64> {
+    let (mut sum, mut n) = (0f64, 0usize);
+    for line in text.split('\n') {
+        if !line.starts_with("cpu MHz") {
+            continue;
+        }
+        let Some(colon) = line.find(':') else { continue };
+        if let Ok(v) = line[colon + 1..].trim_matches(|c| c == ' ' || c == '\t').parse::<f64>() {
+            sum += v;
+            n += 1;
+        }
+    }
+    (n > 0).then(|| sum / n as f64)
+}
+
+/// coretemp label "Core 7" -> 7.
+pub fn core_label(label: &str) -> Option<u32> {
+    label.trim_matches(|c| c == ' ' || c == '\n').strip_prefix("Core ")?.parse().ok()
 }
 
 /// APU power split from an amdgpu gpu_metrics v2.x table (watts).
@@ -399,8 +446,13 @@ SwapCached:            0 kB
 SReclaimable:     500000 kB
 SwapTotal:       8000000 kB
 SwapFree:        7000000 kB
+SUnreclaim:       300000 kB
+KernelStack:       20000 kB
+PageTables:        60000 kB
+Percpu:            10000 kB
 ",
         );
+        assert_eq!(m.wired(), 390000);
         assert_eq!(m.total, 65000000);
         assert_eq!(m.available, 30000000);
         assert_eq!(m.sreclaimable, 500000);
@@ -430,7 +482,14 @@ size                            4    2147483648
         assert_eq!(a.size, 2147483648);
         assert_eq!(a.misses, 10);
         assert_eq!(parse_mm_stat("4096 1024 2048 0 2048 0 0 0 0\n").unwrap()[0], 4096);
-        assert!((parse_load1("2.50 1.00 0.50 2/300 1234\n").unwrap() - 2.5).abs() < 1e-9);
+        let l = parse_load("2.50 1.00 0.50 2/300 1234\n").unwrap();
+        assert!((l[0] - 2.5).abs() < 1e-9);
+        assert!((l[2] - 0.5).abs() < 1e-9);
+        assert_eq!(parse_btime("cpu 1 2 3\nbtime 1700000000\nprocesses 5\n"), Some(1700000000));
+        let mhz = parse_cpuinfo_mhz("processor\t: 0\ncpu MHz\t\t: 2000.000\nprocessor\t: 1\ncpu MHz\t\t: 4000.000\n").unwrap();
+        assert!((mhz - 3000.0).abs() < 1e-9);
+        assert_eq!(core_label("Core 7\n"), Some(7));
+        assert_eq!(core_label("Package id 0\n"), None);
     }
 
     #[test]
