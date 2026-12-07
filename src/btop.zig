@@ -787,34 +787,30 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
     // top border: host (and cache age), clock, then from the right the
     // interval/zoom control, battery and total power
     {
-        var x: usize = 9;
+        const hx: usize = 9;
         var cb: [48]u8 = undefined;
         const cl = app.cachedLabel(&cb);
         const host = app.hostName();
-        x += tag(s, r, x, 0, col, &.{ .{ .t = host, .st = titleSt() }, .{ .t = cl, .st = gtext() } }, false);
-        var tb: [16]u8 = undefined;
-        const tm = sys.localTm(if (app.last_t > 0) app.last_t else sys.now());
-        const clock = fmt(&tb, "{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)), @as(u32, @intCast(tm.sec)) });
-        const cw = ulen(clock) + 2;
-        const cx = (r.w -| cw) / 2;
-        if (cx > x + 1) _ = tag(s, r, cx, 0, col, &.{.{ .t = clock, .st = titleSt() }}, false);
-        // the sample interval live ("2s"), the zoom window when zoomed
-        // ("zoom 1h"); +/- zoom here, unlike btop where they set the
-        // interval, so no -/+ marks in the tag
+        const host_w = tagWidth(&.{ .{ .t = host, .st = plain }, .{ .t = cl, .st = plain } });
+        // the right-hand tags may squeeze the host name down to 6 columns
+        var x: usize = hx + @min(host_w, 6);
+        // right to left by priority: interval, battery (its meter goes
+        // first when short of room), power; the centred clock only takes
+        // what is left, so narrow windows keep the battery
         var zb: [24]u8 = undefined;
         const zl = if (app.zoomed()) fmt(&zb, "zoom {s}", .{tui.mode_name[@intFromEnum(app.mode)]}) else fmt(&zb, "{d}s", .{app.interval_s});
         var end = r.w - 1;
-        const zw = tagR(s, r, end, 0, col, &.{.{ .t = zl, .st = titleSt() }}, false);
-        end -|= zw;
+        end -|= tagR(s, r, end, 0, col, &.{.{ .t = zl, .st = titleSt() }}, false);
         if (btheme.opts.battery) if (d.get("batt")) |b| {
             var bb: [24]u8 = undefined;
             const charging = (d.get("ac") orelse 0) > 0;
             const sym: []const u8 = if (b >= 99.5 and charging) "■" else if (charging) "▲" else "▼";
             const bt = fmt(&bb, "BAT{s} {d:.0}% ", .{ sym, b });
             const mw: usize = 10;
-            const w = tagWidth(&.{.{ .t = bt, .st = plain }}) + mw;
-            if (end > cx + cw + w + 2) {
-                const bx = end - w;
+            const full = tagWidth(&.{.{ .t = bt, .st = plain }}) + mw;
+            const short = tagWidth(&.{.{ .t = bt[0 .. bt.len - 1], .st = plain }});
+            if (end > x + full + 1) {
+                const bx = end - full;
                 _ = tag(s, r, bx, 0, col, &.{.{ .t = bt, .st = titleSt() }}, false);
                 // the meter sits inside the tag, before its closing corner
                 const g = Reg{ .s = s, .r = r };
@@ -822,14 +818,38 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
                 g.put(mx + mw, 0, 0x250C, st(col));
                 graph.meter(s, r.x + mx, r.y, mw, b, .{ .grad = T().cpu, .empty = T().meter_bg, .reverse = true });
                 end = bx;
+            } else if (end > x + short + 1) {
+                end -|= tagR(s, r, end, 0, col, &.{.{ .t = bt[0 .. bt.len - 1], .st = titleSt() }}, false);
+            } else {
+                // skinny: "■100%"
+                var cb2: [16]u8 = undefined;
+                const tiny = fmt(&cb2, "{s}{d:.0}%", .{ sym, b });
+                if (end > x + ulen(tiny) + 3) end -|= tagR(s, r, end, 0, col, &.{.{ .t = tiny, .st = titleSt() }}, false);
             }
         };
         if (app.power(&app.dir).total) |w| {
             var pb: [24]u8 = undefined;
             var wb: [16]u8 = undefined;
             const t = fmt(&pb, "↯{s}", .{tui.wattsStr(&wb, w)});
-            if (end > cx + cw + ulen(t) + 4) _ = tagR(s, r, end, 0, col, &.{.{ .t = t, .st = warnSt() }}, false);
+            // power does not squeeze the host name (only the battery may)
+            if (end > hx + host_w + ulen(t) + 3) end -|= tagR(s, r, end, 0, col, &.{.{ .t = t, .st = warnSt() }}, false);
         }
+        // host, truncated to the room the right-hand tags left
+        {
+            const room = end -| (hx + 1);
+            x = hx;
+            if (host_w <= room) {
+                x += tag(s, r, hx, 0, col, &.{ .{ .t = host, .st = titleSt() }, .{ .t = cl, .st = gtext() } }, false);
+            } else if (room >= 5) {
+                x += tag(s, r, hx, 0, col, &.{.{ .t = host[0..@min(host.len, room - 2)], .st = titleSt() }}, false);
+            }
+        }
+        var tb: [16]u8 = undefined;
+        const tm = sys.localTm(if (app.last_t > 0) app.last_t else sys.now());
+        const clock = fmt(&tb, "{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)), @as(u32, @intCast(tm.sec)) });
+        const cw = ulen(clock) + 2;
+        const cx = (r.w -| cw) / 2;
+        if (cx > x + 1 and cx + cw + 1 < end) _ = tag(s, r, cx, 0, col, &.{.{ .t = clock, .st = titleSt() }}, false);
     }
     if (app.zoomed()) {
         var tb1: [24]u8 = undefined;
