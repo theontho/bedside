@@ -168,8 +168,15 @@ pub fn readFileAlloc(gpa: Allocator, path: [:0]const u8, max: usize) Error![]u8 
     return list.toOwnedSlice(gpa);
 }
 
-pub fn fsync(fd: c.fd_t) void {
-    _ = c.fsync(fd);
+/// Make a file's data and metadata durable; 0 or -1 with errno, like fsync.
+/// On macOS fsync() only hands the data to the drive, which may keep it in
+/// its write cache; F_FULLFSYNC also flushes that cache. It falls back to
+/// fsync() where the file system does not support it.
+pub fn fsync(fd: c.fd_t) c_int {
+    if (builtin.os.tag.isDarwin()) {
+        if (c.fcntl(fd, c.F.FULLFSYNC) == 0) return 0;
+    }
+    return c.fsync(fd);
 }
 
 pub fn mkdirp(path: []const u8) Error!void {
@@ -192,7 +199,7 @@ pub fn fsyncDir(dir: []const u8) void {
     const p = z(&buf, dir) catch return;
     const fd = c.open(p.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true });
     if (fd < 0) return;
-    _ = c.fsync(fd);
+    _ = fsync(fd);
     _ = c.close(fd);
 }
 
@@ -207,7 +214,7 @@ pub fn writeAtomic(dir: []const u8, name: []const u8, data: []const u8) Error!vo
     {
         defer close(fd);
         try writeAll(fd, data);
-        if (c.fsync(fd) != 0) return errnoErr();
+        if (fsync(fd) != 0) return errnoErr();
     }
     if (c.rename(tmp.ptr, final.ptr) != 0) return errnoErr();
     fsyncDir(dir);

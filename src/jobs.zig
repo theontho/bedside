@@ -601,7 +601,7 @@ pub const Tracker = struct {
         const fd = sys.openFlags(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600) catch return;
         defer sys.close(fd);
         sys.writeAll(fd, frame.items()) catch return;
-        _ = c.fsync(fd);
+        _ = sys.fsync(fd);
         j.block_used = false;
     }
 
@@ -619,7 +619,7 @@ pub const Tracker = struct {
         const fd = sys.openFlags(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o600) catch return;
         defer sys.close(fd);
         sys.writeAll(fd, b.items()) catch return;
-        _ = c.fsync(fd);
+        _ = sys.fsync(fd);
     }
 
     /// Persist live accumulators so a daemon restart keeps job energy and peaks.
