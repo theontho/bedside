@@ -40,8 +40,9 @@ const Name = struct {
     buf: [32]u8 = undefined,
     len: usize = 0,
     fn set(n: *Name, s: []const u8) void {
-        n.len = @min(s.len, n.buf.len);
-        @memcpy(n.buf[0..n.len], s[0..n.len]);
+        const v = sys.utf8Prefix(s, n.buf.len); // never cut inside a character
+        n.len = v.len;
+        @memcpy(n.buf[0..n.len], v);
     }
     fn get(n: *const Name) []const u8 {
         return n.buf[0..n.len];
@@ -123,6 +124,7 @@ pub const Mac = struct {
     ior: ?d.IOReport = null,
     ior_sub: ?*anyopaque = null,
     ior_chans: ?d.CFMutableDictionaryRef = null,
+    ior_subbed: ?d.CFMutableDictionaryRef = null,
     ior_prev: ?d.CFDictionaryRef = null,
     ior_prev_ns: u64 = 0,
     power_last: [5]?f64 = @splat(null), // cpu gpu ane dram W, gpu util %
@@ -293,7 +295,14 @@ pub const Mac = struct {
         if (m.agx != 0) _ = d.IOObjectRelease(m.agx);
         if (m.smc) |*sm| sm.close();
         if (m.ior_prev) |p| d.CFRelease(p);
+        if (m.ior_sub) |p| d.CFRelease(p);
+        if (m.ior_chans) |p| d.CFRelease(p);
+        if (m.ior_subbed) |p| d.CFRelease(p);
         if (m.hid_services) |s| d.CFRelease(s);
+        if (m.hid_client) |p| d.CFRelease(p);
+        if (m.thermal_token) |tok| _ = d.notify_cancel(tok);
+        inline for (@typeInfo(Keys).@"struct".field_names) |f| d.CFRelease(@field(m.k, f));
+        for ([_]d.CFStringRef{ m.k_perf, m.k_gin, m.k_galloc }) |k| d.CFRelease(k);
         m.gpa.free(m.rtbuf);
     }
 
@@ -304,7 +313,11 @@ pub const Mac = struct {
         const groups = [_][2]?[*:0]const u8{ .{ "Energy Model", null }, .{ "GPU Stats", "GPU Performance States" } };
         var chans: ?d.CFMutableDictionaryRef = null;
         for (groups) |g| {
-            const ch = r.copyChannelsInGroup(d.cfstr(g[0].?), if (g[1]) |s| d.cfstr(s) else null, 0, 0, 0) orelse continue;
+            const g0 = d.cfstr(g[0].?);
+            defer d.CFRelease(g0);
+            const g1: ?d.CFStringRef = if (g[1]) |s| d.cfstr(s) else null;
+            defer if (g1) |x| d.CFRelease(x);
+            const ch = r.copyChannelsInGroup(g0, g1, 0, 0, 0) orelse continue;
             defer d.CFRelease(ch);
             if (chans == null) chans = d.CFDictionaryCreateMutableCopy(null, d.CFDictionaryGetCount(ch), ch) else r.mergeChannels(chans.?, ch, null);
         }
@@ -313,6 +326,8 @@ pub const Mac = struct {
         // Subscribe only to the channels we read: sampling cost scales with
         // the channel count (~180 on an M1 Pro, mostly per-state "DTL" ones).
         const ch = d.CFDictionaryCreateMutableCopy(null, 0, all) orelse return;
+        var ok = false;
+        defer if (!ok) d.CFRelease(ch);
         if (d.CFDictionaryGetValue(all, m.k.channels)) |arr| {
             const keep = d.CFArrayCreateMutable(null, 0, &d.kCFTypeArrayCallBacks) orelse return;
             defer d.CFRelease(keep);
@@ -326,15 +341,22 @@ pub const Mac = struct {
             d.CFDictionarySetValue(ch, m.k.channels, keep);
         }
         var subbed: ?d.CFMutableDictionaryRef = null;
-        const sub = r.createSubscription(null, ch, &subbed, 0, null) orelse return;
+        const sub = r.createSubscription(null, ch, &subbed, 0, null) orelse {
+            if (subbed) |x| d.CFRelease(x);
+            return;
+        };
+        ok = true;
         m.ior = r;
         m.ior_sub = sub;
         m.ior_chans = ch;
+        m.ior_subbed = subbed;
     }
 
     fn initTemps(m: *Mac) void {
         const h = d.Hid.load() orelse return;
         const cl = h.clientCreate(null) orelse return;
+        var ok = false;
+        defer if (!ok) d.CFRelease(cl);
         const match = d.CFDictionaryCreateMutable(null, 0, &d.kCFTypeDictionaryKeyCallBacks, &d.kCFTypeDictionaryValueCallBacks) orelse return;
         defer d.CFRelease(match);
         var page: i32 = 0xff00;
@@ -343,10 +365,15 @@ pub const Mac = struct {
         defer d.CFRelease(np);
         const nu = d.CFNumberCreate(null, d.kCFNumberSInt32Type, &usage) orelse return;
         defer d.CFRelease(nu);
-        d.CFDictionarySetValue(match, d.cfstr("PrimaryUsagePage"), np);
-        d.CFDictionarySetValue(match, d.cfstr("PrimaryUsage"), nu);
+        const kp = d.cfstr("PrimaryUsagePage");
+        defer d.CFRelease(kp);
+        const ku = d.cfstr("PrimaryUsage");
+        defer d.CFRelease(ku);
+        d.CFDictionarySetValue(match, kp, np);
+        d.CFDictionarySetValue(match, ku, nu);
         _ = h.setMatching(cl, match);
         const svcs = h.copyServices(cl) orelse return;
+        ok = true;
         m.hid = h;
         m.hid_client = cl;
         m.hid_services = svcs;
@@ -510,7 +537,7 @@ pub const Mac = struct {
 
     fn diskHasIo(m: *Mac, obj: d.io_object_t) bool {
         const st = m.diskStats(obj) orelse return false;
-        return st[0] + st[1] > 0;
+        return st[0] +| st[1] > 0;
     }
 
     fn diskStats(m: *Mac, obj: d.io_object_t) ?[3]u64 {
@@ -521,7 +548,7 @@ pub const Mac = struct {
         const w: u64 = @intCast(@max(d.dictI64(p, m.k.bytes_w) orelse 0, 0));
         const tr: u64 = @intCast(@max(d.dictI64(p, m.k.time_r) orelse 0, 0));
         const tw: u64 = @intCast(@max(d.dictI64(p, m.k.time_w) orelse 0, 0));
-        return .{ r, w, tr + tw };
+        return .{ r, w, tr +| tw };
     }
 
     // ------------------------------------------------------------ sampling

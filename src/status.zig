@@ -22,7 +22,7 @@ fn tierUse(gpa: Allocator, root: []const u8, tier: store.Tier, now: i64) !TierUs
         if (i == 0) u.oldest = s;
         u.newest = s;
         // only complete, fully covered chunks count toward the per-day rate
-        if (s + tier.chunk_secs <= now and i > 0) {
+        if (s +| tier.chunk_secs <= now and i > 0) {
             u.full_bytes += size;
             u.full_files += 1;
         }

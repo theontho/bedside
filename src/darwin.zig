@@ -21,6 +21,7 @@ pub extern "c" fn proc_name(pid: c_int, buf: [*]u8, size: u32) c_int;
 pub extern "c" fn if_indextoname(index: c_uint, name: [*]u8) ?[*:0]u8;
 pub extern "c" fn notify_register_check(name: [*:0]const u8, token: *c_int) u32;
 pub extern "c" fn notify_get_state(token: c_int, state: *u64) u32;
+pub extern "c" fn notify_cancel(token: c_int) u32;
 pub extern "c" fn dlopen(path: [*:0]const u8, mode: c_int) ?*anyopaque;
 pub extern "c" fn dlsym(handle: ?*anyopaque, name: [*:0]const u8) ?*anyopaque;
 
