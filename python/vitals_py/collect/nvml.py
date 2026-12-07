@@ -140,7 +140,7 @@ class Nvml:
         total = 0
         for line in maps.split(b"\n"):
             fl = line.split()
-            if not f:
+            if not fl:
                 continue
             path = fl[5] if len(fl) > 5 else b""
             rng = fl[0]
