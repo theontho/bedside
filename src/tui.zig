@@ -329,11 +329,17 @@ pub const App = struct {
     fn prefill(app: *App) void {
         var cn = &(app.conn orelse return);
         // wait for info + directory first
-        const info = cn.await(app.gpa, .info, 3000) catch return;
+        // Wait for info, then the series directory; frames that arrive in the
+        // meantime are handled, not dropped (proto.Conn.await discards them).
+        const info = app.awaitFrame('I', 3000) catch return;
         defer app.gpa.free(info);
         app.info.set(info);
         app.interval_s = @intFromFloat(app.info.num("interval") orelse 1);
-        app.drainFrames();
+        if (app.dir.names.len == 0) {
+            const dir = app.awaitFrame('D', 3000) catch return;
+            defer app.gpa.free(dir);
+            app.onDirectory(dir) catch return;
+        }
         var names_buf: [64][]const u8 = undefined;
         const names = app.graphNames(&names_buf);
         const now = sys.now();
@@ -343,7 +349,7 @@ pub const App = struct {
         defer b.deinit();
         proto.encodeQuery(&b, start, now, @intCast(iv), names) catch return;
         cn.send(b.items()) catch return;
-        const payload = cn.await(app.gpa, .result, 5000) catch return;
+        const payload = app.awaitFrame('R', 5000) catch return;
         defer app.gpa.free(payload);
         var arena = std.heap.ArenaAllocator.init(app.gpa);
         defer arena.deinit();
@@ -361,6 +367,26 @@ pub const App = struct {
             }{ .f = &f, .i = i };
             const d = app.derive(look);
             app.pushDerived(d);
+        }
+    }
+
+    /// Wait for one frame of type `want` and return a copy of its payload.
+    /// Directory, info and jobs frames received meanwhile are applied; live
+    /// samples are skipped so history pushed afterwards stays in time order.
+    fn awaitFrame(app: *App, want: u8, timeout_ms: c_int) ![]u8 {
+        var cn = &(app.conn orelse return error.Closed);
+        while (true) {
+            while (try cn.poll()) |fr| {
+                if (fr.ty == want) return app.gpa.dupe(u8, fr.payload);
+                switch (fr.ty) {
+                    'D' => app.onDirectory(fr.payload) catch {},
+                    'I' => app.info.set(fr.payload),
+                    'J' => app.jobs.onJobs(fr.payload),
+                    'E' => return error.ServerError,
+                    else => {},
+                }
+            }
+            if (!try cn.fill(timeout_ms)) return error.Closed;
         }
     }
 
@@ -444,14 +470,14 @@ pub const App = struct {
     /// Names of the underlying series needed for graphs (for history queries).
     fn graphNames(app: *App, buf: [][]const u8) [][]const u8 {
         var n: usize = 0;
-        const fixed = [_][]const u8{ "cpu", "p.pkg", "p.apu", "p.sys", "p.cpu", "p.gpu", "p.ane" };
+        const fixed = [_][]const u8{ "cpu", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.wall" };
         for (fixed) |f| {
             buf[n] = f;
             n += 1;
         }
         for (app.dir.names) |name| {
             if (n + 1 >= buf.len) break;
-            const is_gpu = (name.len > 2 and (name[0] == 'g' or name[0] == 'a') and std.ascii.isDigit(name[1]) and
+            const is_gpu = (name.len > 2 and (name[0] == 'g' or name[0] == 'a' or name[0] == 'm') and std.ascii.isDigit(name[1]) and
                 (std.mem.endsWith(u8, name, ".u") or std.mem.endsWith(u8, name, ".pw")));
             const is_net = std.mem.startsWith(u8, name, "n.") and (std.mem.endsWith(u8, name, ".rx") or std.mem.endsWith(u8, name, ".tx"));
             if (is_gpu or is_net) {
@@ -717,8 +743,9 @@ pub const App = struct {
             switch (k) {
                 'q', 'Q', 3 => quit_flag = true,
                 '\t' => app.nextHost(),
-                '+', '=', 'z' => app.zoom(1),
-                '-', '_', 'Z' => app.zoom(-1),
+                // + zooms in (shorter span), - zooms out (longer span)
+                '+', '=', 'z' => app.zoom(-1),
+                '-', '_', 'Z' => app.zoom(1),
                 'h' => app.scroll(1),
                 'l' => app.scroll(-1),
                 'L', 'g' => {
@@ -1039,6 +1066,27 @@ pub const App = struct {
                     if (v >= 1 and lv == 0) lv = 1;
                     const cell = if (lv > r * 8) @min(8, lv - r * 8) else 0;
                     if (cell > 0) p.rep(x, blocks[cell], cw, pctColor(v)) else if (r == 0) p.rep(x, 0x2581, cw, Style.dim_);
+                    x += cw;
+                    if (gap == 1 and i < chunk.len - 1) x += 1;
+                }
+                p.nl();
+            }
+            // per-core percentage under each column (needs 2+ cells per core)
+            if (cw >= 2) {
+                var x: usize = 0;
+                for (chunk, 0..) |v, i| {
+                    if (brk) |b| if (start + i == b) {
+                        p.put(x, 0x2502, Style.dim_);
+                        x += 1;
+                    };
+                    const pct: u32 = @intFromFloat(@round(std.math.clamp(v, 0, 100)));
+                    var nb: [8]u8 = undefined;
+                    const txt = if (cw >= 4)
+                        std.fmt.bufPrint(&nb, "{d}%", .{pct}) catch ""
+                    else
+                        std.fmt.bufPrint(&nb, "{d}", .{@min(pct, @as(u32, if (cw >= 3) 100 else 99))}) catch "";
+                    const pad = cw -| txt.len;
+                    _ = p.txt(x + pad, txt, pctColor(v));
                     x += cw;
                     if (gap == 1 and i < chunk.len - 1) x += 1;
                 }

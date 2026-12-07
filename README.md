@@ -133,8 +133,8 @@ vitals fsck                               verify every chunk (CRC and decode)
 daemon, so the current hour is included. They also take `--host`. Without a
 daemon they read the chunk files directly.
 
-TUI keys: `q` quit · `tab`/`shift-tab` or `1`–`9` switch host · `+`/`-`
-(or `z`/`Z`) zoom live → 1h → 1d → 1w → 1mo · `←`/`→` (`h`/`l`) scroll back
+TUI keys: `q` quit · `tab`/`shift-tab` or `1`–`9` switch host · `-`/`+`
+(or `Z`/`z`) zoom out/in: live ↔ 1h ↔ 1d ↔ 1w ↔ 1mo · `←`/`→` (`h`/`l`) scroll back
 and forth · `L`/`g` back to live · `j` jobs view · `r` reconnect.
 
 ## Configuration
