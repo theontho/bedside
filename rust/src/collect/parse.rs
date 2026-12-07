@@ -1,0 +1,545 @@
+//! Allocation-free parsers for /proc and /sys text (Linux; compiled
+//! everywhere so the fixture tests run on any host).
+#![allow(dead_code)]
+
+pub fn parse_u64(s: &str) -> Option<u64> {
+    s.parse().ok()
+}
+
+pub fn parse_i64(s: &str) -> Option<i64> {
+    s.trim_matches(|c| c == ' ' || c == '\n' || c == '\t').parse().ok()
+}
+
+/// Round to `digits` significant figures (rates rarely need more; it compresses).
+pub fn sig(v: f64, digits: u8) -> f64 {
+    if v.is_nan() || v <= 0.0 {
+        return 0.0;
+    }
+    let mag = v.log10().floor() + 1.0;
+    let p = 10f64.powf(mag - digits as f64);
+    if p <= 1.0 {
+        return v.round();
+    }
+    (v / p).round() * p
+}
+
+pub fn fields(line: &str) -> impl Iterator<Item = &str> {
+    line.split([' ', '\t']).filter(|s| !s.is_empty())
+}
+
+// ---------------------------------------------------------------- /proc/stat
+
+/// user nice system idle iowait irq softirq steal
+pub type CpuTicks = [u64; 8];
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stat {
+    pub total: CpuTicks,
+    pub ncores: usize,
+    pub procs_running: u64,
+    pub procs_blocked: u64,
+    pub forks: u64,
+}
+
+/// Parse /proc/stat; per-core ticks go into `cores` (up to its length).
+pub fn parse_stat(text: &str, cores: &mut [CpuTicks]) -> Stat {
+    let mut st = Stat::default();
+    for line in text.split('\n') {
+        if line.starts_with("cpu") {
+            let mut f = fields(line);
+            let Some(name) = f.next() else { continue };
+            let mut ticks = [0u64; 8];
+            for t in ticks.iter_mut() {
+                *t = parse_u64(f.next().unwrap_or("0")).unwrap_or(0);
+            }
+            if name.len() == 3 {
+                st.total = ticks;
+            } else if st.ncores < cores.len() {
+                cores[st.ncores] = ticks;
+                st.ncores += 1;
+            }
+        } else if let Some(v) = line.strip_prefix("procs_running ") {
+            st.procs_running = parse_u64(v).unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("procs_blocked ") {
+            st.procs_blocked = parse_u64(v).unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("processes ") {
+            st.forks = parse_u64(v).unwrap_or(0);
+        }
+    }
+    st
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CpuSplit {
+    pub busy: f64,
+    pub usr: f64,
+    pub sys: f64,
+    pub iow: f64,
+    pub nice: f64,
+    pub steal: f64,
+}
+
+pub fn cpu_split(prev: &CpuTicks, cur: &CpuTicks) -> Option<CpuSplit> {
+    let mut d = [0f64; 8];
+    let mut total = 0.0;
+    for i in 0..8 {
+        d[i] = cur[i].saturating_sub(prev[i]) as f64;
+        total += d[i];
+    }
+    if total <= 0.0 {
+        return None;
+    }
+    let k = 100.0 / total;
+    Some(CpuSplit {
+        busy: (total - d[3] - d[4]) * k,
+        usr: d[0] * k,
+        sys: (d[2] + d[5] + d[6]) * k,
+        iow: d[4] * k,
+        nice: d[1] * k,
+        steal: d[7] * k,
+    })
+}
+
+// ---------------------------------------------------------------- meminfo
+
+/// Values in kB.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MemInfo {
+    pub total: u64,
+    pub free: u64,
+    pub available: u64,
+    pub buffers: u64,
+    pub cached: u64,
+    pub sreclaimable: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+    pub sunreclaim: u64,
+    pub kernel_stack: u64,
+    pub page_tables: u64,
+    pub percpu: u64,
+}
+
+impl MemInfo {
+    /// Kernel memory that cannot be reclaimed (kB): the Linux "wired".
+    pub fn wired(&self) -> u64 {
+        self.sunreclaim + self.kernel_stack + self.page_tables + self.percpu
+    }
+}
+
+pub fn parse_meminfo(text: &str) -> MemInfo {
+    let mut m = MemInfo::default();
+    for line in text.split('\n') {
+        let Some(colon) = line.find(':') else { continue };
+        let Some(v) = fields(&line[colon + 1..]).next().and_then(parse_u64) else { continue };
+        match &line[..colon] {
+            "MemTotal" => m.total = v,
+            "MemFree" => m.free = v,
+            "MemAvailable" => m.available = v,
+            "Buffers" => m.buffers = v,
+            "Cached" => m.cached = v,
+            "SReclaimable" => m.sreclaimable = v,
+            "SwapTotal" => m.swap_total = v,
+            "SwapFree" => m.swap_free = v,
+            "SUnreclaim" => m.sunreclaim = v,
+            "KernelStack" => m.kernel_stack = v,
+            "PageTables" => m.page_tables = v,
+            "Percpu" => m.percpu = v,
+            _ => {}
+        }
+    }
+    m
+}
+
+// ---------------------------------------------------------------- vmstat
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VmStat {
+    pub pswpin: u64,
+    pub pswpout: u64,
+    pub pgmajfault: u64,
+}
+
+pub fn parse_vmstat(text: &str) -> VmStat {
+    let mut v = VmStat::default();
+    for line in text.split('\n') {
+        let mut f = fields(line);
+        let (Some(k), Some(n)) = (f.next(), f.next().and_then(parse_u64)) else { continue };
+        match k {
+            "pswpin" => v.pswpin = n,
+            "pswpout" => v.pswpout = n,
+            "pgmajfault" => v.pgmajfault = n,
+            _ => {}
+        }
+    }
+    v
+}
+
+// ---------------------------------------------------------------- pressure
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Pressure {
+    pub some_us: Option<u64>,
+    pub full_us: Option<u64>,
+    pub some_avg10: Option<f64>,
+}
+
+/// /proc/pressure/* or a cgroup's *.pressure.
+pub fn parse_pressure(text: &str) -> Pressure {
+    let mut p = Pressure::default();
+    for line in text.split('\n') {
+        let mut f = fields(line);
+        let Some(kind) = f.next() else { continue };
+        let mut total = None;
+        let mut avg10 = None;
+        for kv in f {
+            if let Some(v) = kv.strip_prefix("total=") {
+                total = parse_u64(v);
+            }
+            if let Some(v) = kv.strip_prefix("avg10=") {
+                avg10 = v.parse().ok();
+            }
+        }
+        if kind == "some" {
+            p.some_us = total;
+            p.some_avg10 = avg10;
+        } else if kind == "full" {
+            p.full_us = total;
+        }
+    }
+    p
+}
+
+// ---------------------------------------------------------------- diskstats / net
+
+#[derive(Clone, Copy, Debug)]
+pub struct Disk<'a> {
+    pub name: &'a str,
+    pub rd_sectors: u64,
+    pub wr_sectors: u64,
+    pub io_ms: u64,
+}
+
+pub fn diskstats(text: &str) -> impl Iterator<Item = Disk<'_>> {
+    text.split('\n').filter_map(|line| {
+        let mut cols = [""; 14];
+        let mut f = fields(line);
+        for c in cols.iter_mut() {
+            *c = f.next()?;
+        }
+        Some(Disk {
+            name: cols[2],
+            rd_sectors: parse_u64(cols[5]).unwrap_or(0),
+            wr_sectors: parse_u64(cols[9]).unwrap_or(0),
+            io_ms: parse_u64(cols[12]).unwrap_or(0),
+        })
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Net<'a> {
+    pub name: &'a str,
+    pub rx: u64,
+    pub tx: u64,
+}
+
+pub fn netdev(text: &str) -> impl Iterator<Item = Net<'_>> {
+    text.split('\n').filter_map(|line| {
+        let colon = line.find(':')?;
+        let name = line[..colon].trim_matches(' ');
+        let mut cols = [0u64; 9];
+        let mut f = fields(&line[colon + 1..]);
+        for c in cols.iter_mut() {
+            *c = parse_u64(f.next()?).unwrap_or(0);
+        }
+        Some(Net { name, rx: cols[0], tx: cols[8] })
+    })
+}
+
+// ---------------------------------------------------------------- zfs / zram / misc
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Arc {
+    pub size: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+pub fn parse_arcstats(text: &str) -> Arc {
+    let mut a = Arc::default();
+    for line in text.split('\n') {
+        let mut f = fields(line);
+        let (Some(k), Some(_), Some(v)) = (f.next(), f.next(), f.next()) else { continue };
+        let Some(v) = parse_u64(v) else { continue };
+        match k {
+            "size" => a.size = v,
+            "hits" => a.hits = v,
+            "misses" => a.misses = v,
+            _ => {}
+        }
+    }
+    a
+}
+
+/// zram mm_stat: (orig_data_size, compr_data_size, mem_used_total) bytes.
+pub fn parse_mm_stat(text: &str) -> Option<[u64; 3]> {
+    let mut f = fields(text);
+    let mut out = [0u64; 3];
+    for o in out.iter_mut() {
+        *o = parse_u64(f.next()?)?;
+    }
+    Some(out)
+}
+
+/// 1, 5 and 15-minute load averages from /proc/loadavg.
+pub fn parse_load(text: &str) -> Option<[f64; 3]> {
+    let mut f = fields(text);
+    let mut out = [0f64; 3];
+    for o in out.iter_mut() {
+        *o = f.next()?.parse().ok()?;
+    }
+    Some(out)
+}
+
+/// "btime N" from /proc/stat: boot time in Unix seconds.
+pub fn parse_btime(text: &str) -> Option<i64> {
+    text.split('\n').find_map(|l| l.strip_prefix("btime ")).and_then(parse_i64)
+}
+
+/// Average "cpu MHz" over the processors listed in /proc/cpuinfo.
+pub fn parse_cpuinfo_mhz(text: &str) -> Option<f64> {
+    let (mut sum, mut n) = (0f64, 0usize);
+    for line in text.split('\n') {
+        if !line.starts_with("cpu MHz") {
+            continue;
+        }
+        let Some(colon) = line.find(':') else { continue };
+        if let Ok(v) = line[colon + 1..].trim_matches(|c| c == ' ' || c == '\t').parse::<f64>() {
+            sum += v;
+            n += 1;
+        }
+    }
+    (n > 0).then(|| sum / n as f64)
+}
+
+/// coretemp label "Core 7" -> 7.
+pub fn core_label(label: &str) -> Option<u32> {
+    label.trim_matches(|c| c == ' ' || c == '\n').strip_prefix("Core ")?.parse().ok()
+}
+
+/// APU power split from an amdgpu gpu_metrics v2.x table (watts).
+#[derive(Clone, Copy, Debug)]
+pub struct ApuSplit {
+    pub socket: Option<f64>,
+    pub cpu: f64,
+    pub soc: f64,
+    pub gfx: Option<f64>,
+}
+
+pub fn parse_gpu_metrics_v2(b: &[u8]) -> Option<ApuSplit> {
+    if b.len() < 64 || b[2] != 2 {
+        return None;
+    }
+    let rd = |off: usize| u16::from_le_bytes([b[off], b[off + 1]]);
+    let (sock, cpu, soc, gfx) = (rd(40), rd(42), rd(44), rd(46));
+    if cpu == 0xFFFF || soc == 0xFFFF {
+        return None;
+    }
+    let socket = if sock > 0 && sock < 1000 { Some(sock as f64) } else { None };
+    let cpu_w = cpu as f64 / 1000.0;
+    let soc_w = soc as f64 / 1000.0;
+    if let Some(s) = socket
+        && cpu_w > s * 1.5 + 5.0
+    {
+        return None;
+    }
+    Some(ApuSplit { socket, cpu: cpu_w, soc: soc_w, gfx: if gfx == 0xFFFF { None } else { Some(gfx as f64 / 1000.0) } })
+}
+
+/// cgroup cpu.stat: usage/user/system usec.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CpuStat {
+    pub usage_us: u64,
+    pub user_us: u64,
+    pub system_us: u64,
+}
+
+pub fn parse_cpu_stat(text: &str) -> CpuStat {
+    let mut c = CpuStat::default();
+    for line in text.split('\n') {
+        let mut f = fields(line);
+        let (Some(k), Some(v)) = (f.next(), f.next().and_then(parse_u64)) else { continue };
+        match k {
+            "usage_usec" => c.usage_us = v,
+            "user_usec" => c.user_us = v,
+            "system_usec" => c.system_us = v,
+            _ => {}
+        }
+    }
+    c
+}
+
+/// cgroup io.stat summed over devices: rbytes, wbytes.
+pub fn parse_io_stat(text: &str) -> [u64; 2] {
+    let mut out = [0u64; 2];
+    for line in text.split('\n') {
+        for kv in fields(line).skip(1) {
+            if let Some(v) = kv.strip_prefix("rbytes=") {
+                out[0] += parse_u64(v).unwrap_or(0);
+            }
+            if let Some(v) = kv.strip_prefix("wbytes=") {
+                out[1] += parse_u64(v).unwrap_or(0);
+            }
+        }
+    }
+    out
+}
+
+/// The unified (v2) cgroup path from /proc/PID/cgroup ("0::/path").
+pub fn cgroup_v2_path(text: &str) -> Option<&str> {
+    text.split('\n').find_map(|l| l.strip_prefix("0::"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STAT: &str = "cpu  1000 50 300 8000 100 10 20 0 0 0
+cpu0 500 25 150 4000 50 5 10 0 0 0
+cpu1 500 25 150 4000 50 5 10 0 0 0
+intr 12345 1 2 3
+ctxt 999
+btime 1700000000
+processes 4242
+procs_running 3
+procs_blocked 1
+";
+
+    #[test]
+    fn stat_and_cpu_split() {
+        let mut cores = [[0u64; 8]; 4];
+        let st = parse_stat(STAT, &mut cores);
+        assert_eq!(st.ncores, 2);
+        assert_eq!(st.total[0], 1000);
+        assert_eq!(st.forks, 4242);
+        assert_eq!(st.procs_running, 3);
+        let mut later = st.total;
+        later[0] += 60;
+        later[2] += 20;
+        later[3] += 100;
+        later[4] += 20;
+        let s = cpu_split(&st.total, &later).unwrap();
+        assert!((s.busy - 40.0).abs() < 1e-9);
+        assert!((s.usr - 30.0).abs() < 1e-9);
+        assert!((s.iow - 10.0).abs() < 1e-9);
+        assert!(cpu_split(&st.total, &st.total).is_none());
+    }
+
+    #[test]
+    fn meminfo() {
+        let m = parse_meminfo(
+            "MemTotal:       65000000 kB
+MemFree:         1000000 kB
+MemAvailable:   30000000 kB
+Buffers:          100000 kB
+Cached:         20000000 kB
+SwapCached:            0 kB
+SReclaimable:     500000 kB
+SwapTotal:       8000000 kB
+SwapFree:        7000000 kB
+SUnreclaim:       300000 kB
+KernelStack:       20000 kB
+PageTables:        60000 kB
+Percpu:            10000 kB
+",
+        );
+        assert_eq!(m.wired(), 390000);
+        assert_eq!(m.total, 65000000);
+        assert_eq!(m.available, 30000000);
+        assert_eq!(m.sreclaimable, 500000);
+        assert_eq!(m.swap_free, 7000000);
+    }
+
+    #[test]
+    fn pressure_vmstat_arc_mmstat_load() {
+        let p = parse_pressure(
+            "some avg10=1.50 avg60=0.80 avg300=0.10 total=123456
+full avg10=0.00 avg60=0.00 avg300=0.00 total=789
+",
+        );
+        assert_eq!(p.some_us, Some(123456));
+        assert_eq!(p.full_us, Some(789));
+        assert!((p.some_avg10.unwrap() - 1.5).abs() < 1e-9);
+        assert!(parse_pressure("some avg10=0.00 avg60=0.00 avg300=0.00 total=5\n").full_us.is_none());
+        assert_eq!(parse_vmstat("nr_free_pages 1\npswpin 10\npswpout 20\npgmajfault 30\n").pswpout, 20);
+        let a = parse_arcstats(
+            "13 1 0x01 123 33456 1234 5678
+name                            type data
+hits                            4    1000
+misses                          4    10
+size                            4    2147483648
+",
+        );
+        assert_eq!(a.size, 2147483648);
+        assert_eq!(a.misses, 10);
+        assert_eq!(parse_mm_stat("4096 1024 2048 0 2048 0 0 0 0\n").unwrap()[0], 4096);
+        let l = parse_load("2.50 1.00 0.50 2/300 1234\n").unwrap();
+        assert!((l[0] - 2.5).abs() < 1e-9);
+        assert!((l[2] - 0.5).abs() < 1e-9);
+        assert_eq!(parse_btime("cpu 1 2 3\nbtime 1700000000\nprocesses 5\n"), Some(1700000000));
+        let mhz = parse_cpuinfo_mhz("processor\t: 0\ncpu MHz\t\t: 2000.000\nprocessor\t: 1\ncpu MHz\t\t: 4000.000\n").unwrap();
+        assert!((mhz - 3000.0).abs() < 1e-9);
+        assert_eq!(core_label("Core 7\n"), Some(7));
+        assert_eq!(core_label("Package id 0\n"), None);
+    }
+
+    #[test]
+    fn diskstats_and_netdev() {
+        let text = " 259       0 nvme0n1 1000 10 2048 300 500 20 4096 600 0 700 900 0 0 0 0
+   8       0 sda 1 2 3
+   8      16 sdb 10 0 80 5 20 0 160 9 0 15 14 0 0 0 0
+";
+        let mut d = diskstats(text);
+        let a = d.next().unwrap();
+        assert_eq!(a.name, "nvme0n1");
+        assert_eq!(a.rd_sectors, 2048);
+        assert_eq!(a.wr_sectors, 4096);
+        assert_eq!(a.io_ms, 700);
+        assert_eq!(d.next().unwrap().name, "sdb");
+        assert!(d.next().is_none());
+        let text = "Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:  100 1 0 0 0 0 0 0  100 1 0 0 0 0 0 0
+  eth0: 5000 10 0 0 0 0 0 0 7000 12 0 0 0 0 0 0
+";
+        let mut n = netdev(text);
+        assert_eq!(n.next().unwrap().name, "lo");
+        let e = n.next().unwrap();
+        assert_eq!(e.name, "eth0");
+        assert_eq!(e.tx, 7000);
+    }
+
+    #[test]
+    fn cgroup_files() {
+        assert_eq!(parse_cpu_stat("usage_usec 1500\nuser_usec 1000\nsystem_usec 500\nnr_periods 0\n").usage_us, 1500);
+        let io = parse_io_stat("259:0 rbytes=100 wbytes=200 rios=1 wios=2 dbytes=0 dios=0\n8:0 rbytes=1 wbytes=2\n");
+        assert_eq!(io, [101, 202]);
+        assert_eq!(cgroup_v2_path("0::/user.slice/x.scope\n"), Some("/user.slice/x.scope"));
+    }
+
+    #[test]
+    fn sig_and_gpu_metrics() {
+        assert_eq!(sig(1234.0, 2), 1200.0);
+        assert_eq!(sig(7.2, 2), 7.0);
+        assert_eq!(sig(-1.0, 2), 0.0);
+        let mut b = [0u8; 80];
+        b[2] = 2;
+        b[40..42].copy_from_slice(&15u16.to_le_bytes());
+        b[42..44].copy_from_slice(&6000u16.to_le_bytes());
+        b[44..46].copy_from_slice(&4000u16.to_le_bytes());
+        b[46..48].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let s = parse_gpu_metrics_v2(&b).unwrap();
+        assert!((s.cpu - 6.0).abs() < 1e-9);
+        assert!(s.gfx.is_none());
+        assert_eq!(s.socket, Some(15.0));
+    }
+}
