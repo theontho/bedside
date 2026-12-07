@@ -252,7 +252,8 @@ final class Daemon {
     /// process panel: scanned every tick while a client asked within 10 s
     private let procs = ProcScanner()
     private var procsUntilNs: UInt64 = 0
-    private let PROCS_PERIOD: UInt64 = 2_000_000_000
+    /// CPU package power over the current scan window (energy split)
+    private var procsW = PowerMean()
 
     init(_ cfg: Config) throws {
         self.cfg = cfg
@@ -399,12 +400,19 @@ final class Daemon {
         col.sample(reg, sample)
         plug?.sample(sample)
         jobs?.tick(t, col)
-        // processes: every tick while asked, but at most every 2 s (a scan
-        // reads a few files per process: ~5 ms for 600 processes)
-        let mn = monoNs()
-        if mn < procsUntilNs && mn &- procs.lastNs >= PROCS_PERIOD - 100_000_000 && mn >= procs.lastNs { procs.scan(mn, cpuWatts()) }
+        // processes: while asked, every 2 s, or 4 s on hosts with many
+        // processes (nextProcPeriod; a scan reads a file or two per process:
+        // ~5 ms for 600 processes)
+        if monoNs() < procsUntilNs {
+            procsW.add(cpuWatts())
+            let mn = monoNs()
+            if procs.due(mn, 100_000_000) { procs.scan(mn, procsW.take(cpuWatts())) }
+        }
         // nobody is asking any more: drop the kept /proc fds and old readings
-        if monoNs() >= procsUntilNs && procs.lastNs != 0 { procs.reset() }
+        if monoNs() >= procsUntilNs && procs.lastNs != 0 {
+            procs.reset()
+            procsW = PowerMean()
+        }
         // a series registered after reset() but never set must still get an id slot
         if sample.vals.count < reg.count {
             sample.vals.append(contentsOf: repeatElement(MISSING, count: reg.count - sample.vals.count))
@@ -466,10 +474,11 @@ final class Daemon {
         if key == .net { procs.wantNet(nowV) }
         if nowV >= procsUntilNs || procs.lastNs == 0 {
             procs.reset()
+            procsW = PowerMean()
             procs.scan(nowV, cpuWatts())
-        } else if nowV &- procs.lastNs >= PROCS_PERIOD && nowV >= procs.lastNs {
-            // a second request before the next tick: fresh rates
-            procs.scan(nowV, cpuWatts())
+        } else if procs.due(nowV, 0) {
+            // a request before the next tick: fresh rates
+            procs.scan(nowV, procsW.take(cpuWatts()))
         }
         procsUntilNs = monoNs() + 10_000_000_000
         let args = cfg.procArgs == "all" ? true : cfg.procArgs == "none" ? false : !c.tcp
