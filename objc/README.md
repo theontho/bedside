@@ -59,13 +59,38 @@ without GNUstep (nas) only needs `libobjc.so.4.6` and
 The commands are the same as vitals:
 
 ```
-vitals-objc [--host NAME|ADDR] [--style btop|classic] [--fleet] [--privacy 1|2]   TUI
+vitals-objc [--host NAME|ADDR] [--style btop|classic] [--fleet] [--privacy 1|2] [--no-mouse]   TUI
 vitals-objc daemon [--data DIR] [--socket PATH] [--listen ADDR[,ADDR]]
 vitals-objc status | fsck
 vitals-objc summary --since 7d [--json]
 vitals-objc jobs [--since 7d] [--by label|as|repo] [--json]
 vitals-objc export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
+vitals-objc import-host-telemetry DIR
 ```
+
+Options may come before or after the command (`vitals-objc --data D daemon`).
+
+The parity target is Zig main, including its process and sensors boxes, mouse
+and touch input and `import-host-telemetry`:
+
+- The btop view has process and sensors boxes when the daemon offers them
+  (`procs=` and `sensors=1` in its info). The keys `c`/`m`/`d`/`n`/`e` sort the
+  processes, `↑`/`↓` and PgUp/PgDn scroll them, and `o` shows or hides the
+  boxes. A narrow window too short for every box gets a page that scrolls.
+  `[api] proc_args = "local" | "all" | "none"` decides which clients see
+  command lines.
+- On a terminal, the TUI turns on mouse reporting (1000/1002/1006). Clicks act
+  on release, over the same footer hint, sort tag or fleet card. The wheel
+  scrolls 3 rows in the host view and one card row in the fleet, and drags
+  scroll like a swipe. `--no-mouse` or `mouse = false` in the config leave the
+  terminal its own selection. Mouse reporting is turned off before the TUI
+  leaves the alternate screen on every exit path: `q`, signals, a crash, an
+  uncaught exception and `^Z` (SIGCONT takes the terminal back).
+- The fleet view shows up to 256 hosts and scrolls by card rows. Name lookups
+  run on a thread, and every resolved address is tried in turn.
+- `import-host-telemetry DIR` imports host-telemetry archives. It uses its
+  own xz/LZMA2 decoder (`src/VTXz.m`), and its output matches Zig's byte for
+  byte.
 
 `--listen` (as in vitals-c) replaces `[api] listen` from the config, so a
 second daemon can serve its own port without changing the shared config;
@@ -75,10 +100,14 @@ Development commands (not in the usage text): `chunk-stats FILE`,
 `recode IN OUT`, `rebuild-rollups SRC DST`,
 `fuzz-chunks --from DATA [--out DIR] [-n N] [--seed S]`,
 `fuzz-wal [-n N] [--seed S]`, `bench-sample [-n N] [--sleep-ms MS]`,
-`bench-jobs`, `--dump WxH [--zoom N] [--jobs]`.
+`bench-jobs`, `--dump WxH [--zoom N] [--jobs] [--keys K] [--scroll N]`.
+`--keys` takes key presses and mouse reports (for example `$'\e[<65;10;5M'`
+for one wheel step down), which are applied before the screenshot.
+`--scroll N` scrolls the page or the fleet by N rows first.
 
-`import-host-telemetry` is not ported, because it needs an xz decoder. Use
-the Zig binary for imports.
+`tests/compare-dump.py` compares `--dump` output with vitals-zig against the
+same daemon. `tests/compare-import.py` imports random and mutated archives
+with both binaries and compares the output and every chunk file.
 
 ## Installed instances
 

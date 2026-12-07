@@ -472,6 +472,51 @@ panels, `--keys` incl. SGR mouse reports, `--scroll`, privacy; fleet);
 in output and chunk files; `fuzz-xz` 2,000,000 mutated archives under
 ASan + UBSan, 0 crashes. Details in `cpp/docs/COMPARISON.md`.
 
+### vitals-objc catch-up to main (branch objc-catchup, 7 December 2026)
+
+vitals-objc now has the zig-fixes behaviours, the sensors and process
+panels, mouse, touch and scrolling, and `import-host-telemetry` (its own
+xz/LZMA2 decoder, ported from vitals-c's). Re-run on the Mac,
+`parity/run.sh --quick vitals-zig vitals-objc` (the new build), reference =
+installed vitals-zig from main:
+
+```
+check                        | vitals-zig       | vitals-objc
+-----------------------------+------------------+-----------------
+cli                          | identical        | identical
+flags                        | identical        | identical
+flags-notty                  | identical        | identical
+flags-daemon-interval0       | identical        | identical
+dump-fake-btop               | identical        | identical
+dump-fake-classic            | identical        | identical
+dump-fake-jobs               | identical        | identical
+dump-fake-fleet              | identical        | identical
+daemon-start                 | ok               | ok
+daemon-info-keys             | identical        | identical
+daemon-series                | identical        | identical
+daemon-live                  | ok               | ok
+dump-real-daemon-vitals-zig  | identical        | identical
+dump-real-daemon-vitals-objc | identical        | identical
+hostile-daemon               | ok               | ok
+hostile-client               | ok               | ok
+hostile-client-answers       | -                | identical
+stall-recover                | ok               | ok
+nodaemon-dump                | identical        | identical
+nodaemon-pty                 | ok               | ok
+keys: shift-right            | ok               | ok
+keys: F1                     | ok               | ok
+keys: F2                     | ok               | ok
+```
+
+Also: `objc/tests/compare-dump.py` 468/468 byte-identical on the Mac and
+468/468 on lin-big-omarchy (host view with panels, sort keys, `o`, `--keys`
+incl. SGR mouse reports, `--scroll`, privacy, classic, jobs, fleet);
+`objc/tests/compare-import.py` 300/300 random import directories identical
+in output and chunk files; unit tests under ASan + UBSan pass on the Mac
+(109) and Linux (117); a pty check of mouse mode around `q`, signals, `^Z`
+and `--no-mouse` matches vitals-zig on both. Details in
+`objc/docs/COMPARISON.md`.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
