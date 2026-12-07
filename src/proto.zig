@@ -77,7 +77,7 @@ pub fn encodeResult(b: *codec.Buf, res: *const store.Result) !void {
             } else {
                 try b.int(i32, @intCast(@min(a.n, std.math.maxInt(i32))));
                 try b.int(i32, clamp32(a.min));
-                try b.int(i32, clamp32(@intFromFloat(@round(a.avg().?))));
+                try b.int(i32, clamp32(sys.satI64(@round(a.avg().?))));
                 try b.int(i32, clamp32(a.max));
             }
         }
@@ -283,4 +283,22 @@ test "result frame round trip" {
     try std.testing.expectEqual(@as(i32, 2), cpu.b[0].n);
     try std.testing.expectEqual(@as(i32, 60), cpu.b[0].avg);
     try std.testing.expectEqual(NONE, cpu.b[1].avg);
+}
+
+test "result encoding saturates extreme averages from disk" {
+    // regression: a rollup mean near maxInt(i64) panicked @intFromFloat
+    const gpa = std.testing.allocator;
+    var res = try store.newResult(gpa, &.{"x"}, 0, 60, 60, "1m");
+    defer res.deinit();
+    const big = std.math.maxInt(i64);
+    res.series[0].aggs[0].addRollup(big, big, big, big);
+    res.series[0].aggs[0].addRollup(big, big, big, big);
+    var b = codec.Buf.init(gpa);
+    defer b.deinit();
+    try encodeResult(&b, &res);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const f = try decodeResult(arena.allocator(), b.items()[5..]);
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), f.series[0].b[0].avg);
+    try std.testing.expectEqual(@as(i32, std.math.maxInt(i32)), f.series[0].b[0].n);
 }

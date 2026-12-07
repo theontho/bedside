@@ -326,8 +326,8 @@ pub fn isLocalAddr(addr: []const u8) bool {
 /// For values that come from another host or from disk.
 pub fn satI64(v: f64) i64 {
     if (std.math.isNan(v)) return 0;
-    if (v >= 9.2e18) return std.math.maxInt(i64);
-    if (v <= -9.2e18) return std.math.minInt(i64);
+    if (v >= 0x1p63) return std.math.maxInt(i64);
+    if (v <= -0x1p63) return std.math.minInt(i64);
     return @intFromFloat(v);
 }
 
