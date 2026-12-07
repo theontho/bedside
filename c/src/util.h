@@ -142,6 +142,9 @@ static inline int64_t sat_add(int64_t a, int64_t b) {
 }
 /* Untrusted times beyond +-2^62 s are rejected before any arithmetic. */
 #define SANE_TIME(t) ((t) > -(INT64_C(1) << 62) && (t) < (INT64_C(1) << 62))
+/* Bytes in the longest prefix of s[0..len] of at most max bytes that does
+ * not end in the middle of a UTF-8 sequence (sys.utf8Prefix). */
+size_t utf8_prefix(const char *s, size_t len, size_t max);
 static inline int64_t mod_floor(int64_t a, int64_t b) { return a - div_floor(a, b) * b; }
 /* round(x) to i64, saturating (NaN -> 0); never UB unlike a C cast. */
 int64_t f2i(double x);
@@ -177,6 +180,9 @@ void sleep_ms(uint64_t ms);
 int64_t parse_duration(const char *s);
 /* Epoch seconds, a duration back from now, or local YYYY-MM-DD[ HH:MM[:SS]]. */
 bool parse_time(const char *s, int64_t now, int64_t *out);
+/* localtime_r with t clamped to years 0..9999 (sys.localTm) */
+struct tm;
+void local_tm(int64_t t, struct tm *tm);
 void fmt_local(char *buf, size_t cap, int64_t t); /* 2026-12-06 14:05 */
 
 const char *hostname_short(char *buf, size_t cap);

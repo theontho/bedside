@@ -438,6 +438,12 @@ void clean_cpu_name(const char *raw, char *out, size_t cap) {
         if (n < sizeof tmp) tmp[n++] = raw[i];
         i++;
     }
+    if (n == sizeof tmp) {
+        /* cut at tmp's end: drop a trailing partial UTF-8 sequence (as Zig,
+         * this also drops a whole trailing multi-byte character) */
+        while (n > 0 && ((uint8_t)tmp[n - 1] & 0xC0) == 0x80) n--;
+        if (n > 0 && (uint8_t)tmp[n - 1] >= 0xC0) n--;
+    }
     /* keep the first four words */
     size_t o = 0, words = 0, lim = cap - 1, k = 0;
     while (k < n && words < 4) {
@@ -446,8 +452,7 @@ void clean_cpu_name(const char *raw, char *out, size_t cap) {
         size_t s = k;
         while (k < n && tmp[k] != ' ') k++;
         if (o > 0 && o < lim) out[o++] = ' ';
-        size_t w = k - s;
-        if (w > lim - o) w = lim - o;
+        size_t w = utf8_prefix(tmp + s, k - s, lim - o);
         memcpy(out + o, tmp + s, w);
         o += w;
         words++;
@@ -467,13 +472,34 @@ void fs_sanitize(const char *s, char *out, size_t cap) {
     if (n == 0) snprintf(out, cap, "fs");
 }
 
-void fs_label_for(const char *mount, char *out, size_t cap) {
+void fs_label_for(const char *mount, size_t parts, char *out, size_t cap) {
     if (!strcmp(mount, "/")) {
         snprintf(out, cap, "root");
         return;
     }
-    const char *slash = strrchr(mount, '/');
-    fs_sanitize(slash ? slash + 1 : mount, out, cap);
+    size_t len = strlen(mount);
+    while (len > 0 && mount[len - 1] == '/') len--;
+    size_t start = len;
+    for (size_t k = 0; k < parts && start > 0; k++) {
+        size_t i = start;
+        while (i > 0 && mount[i - 1] != '/') i--;
+        start = i > 0 ? i - 1 : 0;
+    }
+    while (start < len && mount[start] == '/') start++;
+    /* the components joined with '-', at most 80 bytes (fs.zig's tb) */
+    char tb[81];
+    size_t n = 0, i = start;
+    while (i < len && n < 80) {
+        size_t e = i;
+        while (e < len && mount[e] != '/') e++;
+        if (n > 0 && n < 80) tb[n++] = '-';
+        size_t l = e - i < 80 - n ? e - i : 80 - n;
+        memcpy(tb + n, mount + i, l);
+        n += l;
+        i = e < len ? e + 1 : len;
+    }
+    tb[n] = 0;
+    fs_sanitize(tb, out, cap);
 }
 
 void unescape_mount(const char *s, size_t n, char *out, size_t cap) {

@@ -18,7 +18,9 @@ static void civil(int64_t days, int64_t *y, unsigned *m, unsigned *d) {
 }
 
 void month_name(int64_t ts, char buf[8]) {
+    /* 0 .. the end of year 9999 (a client's `since` can be anything) */
     if (ts < 0) ts = 0;
+    if (ts > INT64_C(253402300799)) ts = INT64_C(253402300799);
     int64_t y;
     unsigned m, d;
     civil(ts / 86400, &y, &m, &d);

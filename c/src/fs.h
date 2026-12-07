@@ -13,5 +13,7 @@ void fs_free(fs_t *f);
 void fs_sample(fs_t *f, registry_t *reg, sample_t *s, uint64_t now_ns);
 /* fs.<label>=<mount> and fs.<label>.dev=<disks> info lines. */
 void fs_info(fs_t *f, buf_t *out);
+/* Test hook: the labels fs.pickAll gives n distinct devices mounted at mounts. */
+void fs_pick_labels(const char *const *mounts, size_t n, char (*out)[81]);
 
 #endif

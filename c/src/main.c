@@ -19,6 +19,8 @@ static const char usage[] =
     "usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)\n"
     "       vitals --version | --help\n"
     "              [--style btop|classic]                   TUI look (b toggles it; config: style)\n"
+    "              [--privacy 1|2]                          for screenshots: 1 hides host names and\n"
+    "                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)\n"
     "              [--fleet]                                every host at once (f toggles it)\n"
     "       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API\n"
     "              [--listen ADDR[,ADDR]]                   TCP listeners (replaces [api] listen)\n"
@@ -45,6 +47,24 @@ static const char *opt(const args_t *a, const char *name) {
     return NULL;
 }
 
+/* std.fmt.parseInt for an unsigned type: optional '+', decimal digits with
+ * single underscores between them; -1 when malformed or above max. */
+static long long parse_uint(const char *s, unsigned long long max) {
+    if (*s == '+') s++;
+    if (!*s || *s == '_') return -1;
+    unsigned long long v = 0;
+    for (; *s; s++) {
+        if (*s == '_') {
+            if (!s[1] || s[1] == '_') return -1;
+            continue;
+        }
+        if (*s < '0' || *s > '9') return -1;
+        v = v * 10 + (unsigned)(*s - '0');
+        if (v > max) return -1;
+    }
+    return (long long)v;
+}
+
 static bool flag(const args_t *a, const char *name) {
     for (int i = 0; i < a->n; i++)
         if (!strcmp(a->list[i], name)) return true;
@@ -66,7 +86,7 @@ int main(int argc, char **argv) {
     /* reject unknown options rather than ignoring them */
     static const char *with_value[] = {"--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval",
                                        "--listen", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
-                                       "--until", "--zoom", "-n", "--out", "--seed", "--from"};
+                                       "--privacy", "--until", "--zoom", "-n", "--out", "--seed", "--from"};
     static const char *flags[] = {"--jobs", "--json", "--wall", "--csv", "--fleet"};
     for (int i = 0; i < args.n; i++) {
         const char *x = args.list[i];
@@ -107,12 +127,11 @@ int main(int argc, char **argv) {
         free(copy);
     }
     if ((v = opt(&args, "--interval"))) {
-        char *e;
-        long iv = strtol(v, &e, 10);
-        if (!*e && iv > 0 && iv < 86400) {
-            cfg.interval = (uint32_t)iv;
-            cfg.tiers.raw.interval = cfg.interval;
-        }
+        /* 0 would divide by zero (slots per chunk); as in config.toml, 1..3600 */
+        long long iv = parse_uint(v, UINT32_MAX);
+        if (iv < 0) iv = cfg.interval;
+        cfg.interval = iv < 1 ? 1 : iv > 3600 ? 3600 : (uint32_t)iv;
+        cfg.tiers.raw.interval = cfg.interval;
     }
     const char *cmd = argc > 1 && argv[1][0] != '-' ? argv[1] : "tui";
     int rc = 0;
@@ -124,7 +143,19 @@ int main(int argc, char **argv) {
             eprint("vitals: the TUI needs a terminal (use --dump WxH for text output)\n");
             rc = 2;
         } else {
-            if ((v = opt(&args, "--zoom"))) o.zoom = atoi(v);
+            if ((v = opt(&args, "--zoom"))) {
+                long long z = parse_uint(v, 255);
+                o.zoom = z < 0 ? 0 : (int)z;
+                if (o.zoom > 4) {
+                    eprint("vitals: --zoom takes 0 to 4\n");
+                    config_free(&cfg);
+                    return 2;
+                }
+            }
+            if ((v = opt(&args, "--privacy"))) {
+                long long pv = parse_uint(v, 255);
+                o.privacy = pv < 0 ? 1 : pv > 2 ? 2 : (int)pv;
+            }
             o.jobs = flag(&args, "--jobs");
             o.style = opt(&args, "--style");
             o.fleet = flag(&args, "--fleet");
