@@ -24,9 +24,10 @@ const PATH_MAX: usize = 1024;
 const MAX_MOUNTS: usize = 512;
 /// Labels are at most this many bytes.
 const LABEL_MAX: usize = 80;
-/// The block-device list (`fs.X.dev`) is kept to 96 bytes, as Zig's.
+/// The block-device list (`fs.X.dev`) is kept to PATH_MAX bytes (about 100
+/// disk names), as Zig's.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-const DEVS_MAX: usize = 96;
+const DEVS_MAX: usize = PATH_MAX;
 
 #[derive(Default)]
 struct Entry {
@@ -113,11 +114,7 @@ impl Fs {
                     let mut label = pk.label.clone();
                     let mut k = 2;
                     while self.entries.iter().any(|e| e.label == label) {
-                        let next = format!("{}-{k}", pk.label);
-                        if next.len() > LABEL_MAX {
-                            break; // as Zig: no room for the suffix
-                        }
-                        label = next;
+                        label = suffixed(&pk.label, k);
                         k += 1;
                     }
                     let mut e = Entry {
@@ -212,18 +209,27 @@ fn unique_labels(ps: &mut [Pick]) {
             }
         }
     }
+    // still equal (the same path): the first keeps the label, the others
+    // get -2, -3, ... in order ("data", "data-2", "data-3")
     for i in 0..ps.len() {
+        let base = ps[i].label.clone();
         let mut k = 2;
-        for j in 0..i {
-            if ps[i].label == ps[j].label {
-                let next = format!("{}-{k}", ps[i].label);
-                if next.len() <= LABEL_MAX {
-                    ps[i].label = next;
-                }
-                k += 1;
-            }
+        while ps[..i].iter().any(|q| q.label == ps[i].label) {
+            ps[i].label = suffixed(&base, k);
+            k += 1;
         }
     }
+}
+
+/// `base` with "-k" appended, `base` cut so the whole fits in a label: the
+/// suffix is never dropped, or two filesystems would write the same series.
+fn suffixed(base: &str, k: usize) -> String {
+    let suf = format!("-{k}");
+    let mut keep = base.len().min(LABEL_MAX - suf.len());
+    while !base.is_char_boundary(keep) {
+        keep -= 1;
+    }
+    format!("{}{suf}", &base[..keep])
 }
 
 /// The last `parts` path components joined with '-', sanitised; "/" is root.
@@ -254,12 +260,16 @@ fn sanitize(s: &str) -> String {
 }
 
 /// Undo the octal escapes /proc/self/mounts uses for space, tab, \n and \\.
+/// None if the path does not fit in PATH_MAX bytes.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn unescape(s: &str) -> String {
+fn unescape(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
+        if out.len() == PATH_MAX {
+            return None;
+        }
         if b[i] == b'\\'
             && i + 3 < b.len()
             && let Some(v) = std::str::from_utf8(&b[i + 1..i + 4]).ok().and_then(|t| u8::from_str_radix(t, 8).ok())
@@ -271,7 +281,7 @@ fn unescape(s: &str) -> String {
         out.push(b[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[cfg(target_os = "linux")]
@@ -283,9 +293,42 @@ fn list() -> Vec<Mnt> {
     mac::list()
 }
 
+/// Add `disk` to the comma-separated list unless it is there (or the list
+/// is full: DEVS_MAX bytes, about 100 disk names).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn append_disk(out: &mut String, disk: &str) {
+    if out.split(',').any(|x| x == disk) {
+        return;
+    }
+    let sep = usize::from(!out.is_empty());
+    if disk.is_empty() || out.len() + sep + disk.len() > DEVS_MAX {
+        return;
+    }
+    if sep == 1 {
+        out.push(',');
+    }
+    out.push_str(disk);
+}
+
+/// Whether a udev record (/run/udev/data/bM:N) is a member of ZFS pool `pool`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn zfs_member_of(text: &str, pool: &str) -> bool {
+    let mut type_ok = false;
+    let mut label_ok = false;
+    for line in text.split('\n') {
+        if line == "E:ID_FS_TYPE=zfs_member" {
+            type_ok = true;
+        }
+        if line.strip_prefix("E:ID_FS_LABEL=") == Some(pool) {
+            label_ok = true;
+        }
+    }
+    type_ok && label_ok
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
-    use super::{DEVS_MAX, MAX_MOUNTS, Mnt, PATH_MAX, clip, unescape};
+    use super::{MAX_MOUNTS, Mnt, PATH_MAX, append_disk, clip, unescape, zfs_member_of};
     use std::ffi::CString;
 
     const TYPES: [&str; 15] = [
@@ -294,10 +337,32 @@ mod linux {
     ];
 
     pub(super) fn list() -> Vec<Mnt> {
-        let mut out = Vec::new();
         // the mount table can be large (containers, snaps): read it whole
-        let Ok(raw) = std::fs::read("/proc/self/mounts") else { return out };
-        let text = String::from_utf8_lossy(&raw);
+        let Ok(raw) = std::fs::read("/proc/self/mounts") else { return Vec::new() };
+        parse_mounts(&String::from_utf8_lossy(&raw), statfs)
+    }
+
+    pub(super) struct Statfs {
+        pub bsize: u64,
+        pub blocks: u64,
+        pub bfree: u64,
+        pub bavail: u64,
+    }
+
+    fn statfs(path: &CString) -> Option<Statfs> {
+        // SAFETY: statfs is plain old data; the kernel fills it.
+        let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: path is NUL-terminated, st is a valid out pointer.
+        if unsafe { libc::statfs(path.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        let bsize = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+        Some(Statfs { bsize, blocks: st.f_blocks as u64, bfree: st.f_bfree as u64, bavail: st.f_bavail as u64 })
+    }
+
+    /// The filesystems of a /proc/self/mounts text, measured with `statfs`.
+    pub(super) fn parse_mounts(text: &str, statfs: impl Fn(&CString) -> Option<Statfs>) -> Vec<Mnt> {
+        let mut out = Vec::new();
         for line in text.split('\n') {
             if out.len() == MAX_MOUNTS {
                 break;
@@ -310,25 +375,24 @@ mod linux {
             if !TYPES.contains(&ty) {
                 continue;
             }
-            let mnt = unescape(mnt_esc);
+            // a path too long to keep is skipped: cut, statfs would measure
+            // another directory (or fail)
+            let Some(mnt) = unescape(mnt_esc) else { continue };
             let Ok(path) = CString::new(mnt.as_bytes()) else { continue };
-            // SAFETY: statfs is plain old data; the kernel fills it.
-            let mut st: libc::statfs = unsafe { std::mem::zeroed() };
-            // SAFETY: path is NUL-terminated, st is a valid out pointer.
-            if unsafe { libc::statfs(path.as_ptr(), &mut st) } != 0 {
-                continue;
-            }
-            let bs = if st.f_frsize > 0 { st.f_frsize as u64 } else { st.f_bsize as u64 };
+            let Some(st) = statfs(&path) else { continue };
+            let bs = st.bsize;
             let zfs = ty == "zfs";
             let key = if zfs { dev.split('/').next().unwrap_or(dev) } else { dev };
-            let (blocks, bfree, bavail) = (st.f_blocks as u64, st.f_bfree as u64, st.f_bavail as u64);
+            if key.len() > PATH_MAX {
+                continue;
+            }
             out.push(Mnt {
                 key: clip(key, PATH_MAX),
                 mount: clip(&mnt, PATH_MAX),
                 zfs,
-                size: blocks * bs,
-                avail: bavail * bs,
-                used: blocks.saturating_sub(bfree) * bs,
+                size: st.blocks * bs,
+                avail: st.bavail * bs,
+                used: st.blocks.saturating_sub(st.bfree) * bs,
             });
         }
         out
@@ -342,9 +406,9 @@ mod linux {
         if zfs {
             for name in crate::sys::list_dir("/sys/class/block") {
                 let Some(dev) = crate::sys::read_small(format!("/sys/class/block/{name}/dev")) else { continue };
-                let Ok(udev) = crate::sys::read_file(format!("/run/udev/data/b{}", dev.trim()), 4096) else { continue };
-                let text = String::from_utf8_lossy(&udev);
-                if !text.contains("E:ID_FS_TYPE=zfs_member\n") || !text.contains(&format!("E:ID_FS_LABEL={key}\n")) {
+                // a udev record lists every symlink: it can pass 4 KiB
+                let Ok(udev) = crate::sys::read_file(format!("/run/udev/data/b{}", dev.trim()), 1 << 20) else { continue };
+                if !zfs_member_of(&String::from_utf8_lossy(&udev), key) {
                     continue;
                 }
                 add_disk(&mut out, &name);
@@ -385,13 +449,7 @@ mod linux {
             let Some(prev) = t[..last].rfind('/') else { return };
             disk = t[prev + 1..last].to_string();
         }
-        if out.split(',').any(|x| x == disk) {
-            return;
-        }
-        let s = if out.is_empty() { disk } else { format!("{out},{disk}") };
-        if s.len() <= DEVS_MAX {
-            *out = s;
-        }
+        append_disk(out, &disk);
     }
 }
 
@@ -477,7 +535,7 @@ mod tests {
         assert_eq!(label_for("/Volumes/My Disk", 1), "My_Disk");
         assert_eq!(label_for("/mnt/a/data", 2), "a-data");
         assert_eq!(label_for("/mnt/a/data", 5), "mnt-a-data");
-        assert_eq!(unescape("/mnt/a\\040b"), "/mnt/a b");
+        assert_eq!(unescape("/mnt/a\\040b").unwrap(), "/mnt/a b");
     }
 
     fn mnt(key: &str, mount: &str, zfs: bool, size_g: u64, avail_g: u64, used_g: u64) -> Mnt {
@@ -538,5 +596,84 @@ mod tests {
         // pool size = sum of used + min avail = 30 + 10 GiB
         assert_eq!(f2.entries[0].size_mib, Some(40 << 10));
         assert_eq!(f2.entries[0].used_mib, Some(30 << 10));
+    }
+
+    /// Regression (Zig 0d0eb43): the list was joined in 96 bytes; disks after ~12 were dropped.
+    #[test]
+    fn disk_lists_hold_more_than_a_dozen_disks() {
+        let mut s = String::new();
+        for i in 0..40 {
+            append_disk(&mut s, &format!("nvme{i}n1"));
+        }
+        append_disk(&mut s, "nvme3n1");
+        assert_eq!(s.split(',').count(), 40);
+        assert!(s.ends_with(",nvme39n1"));
+    }
+
+    /// Regression: records were read into 4 KiB and the wanted line built in 128 bytes.
+    #[test]
+    fn udev_records_past_4kib_and_long_pool_names_still_match() {
+        let mut rec = String::new();
+        for i in 0..120 {
+            rec += &format!("S:disk/by-id/wwn-0x5000c500{i:0>8}-part1\n");
+        }
+        rec += "E:ID_FS_TYPE=zfs_member\n";
+        let pool = "p".repeat(200);
+        rec += &format!("E:ID_FS_LABEL={pool}\n");
+        assert!(rec.len() > 4096);
+        assert!(zfs_member_of(&rec, &pool));
+        assert!(!zfs_member_of(&rec, "p"));
+        assert!(!zfs_member_of("E:ID_FS_LABEL=tank\n", "tank"));
+        assert!(zfs_member_of("E:ID_FS_TYPE=zfs_member\nE:ID_FS_LABEL=tank", "tank"));
+    }
+
+    /// Regression: the path was cut to 1024 bytes before statfs, measuring
+    /// (and labelling) a different directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn mounts_with_paths_longer_than_1024_bytes_are_skipped_not_measured_cut() {
+        let mut text = String::from("/dev/nvme0n1p2 / ext4 rw 0 0\nproc /proc proc rw 0 0\n/dev/sda1 /mnt/");
+        text += &"x".repeat(1100);
+        text += " xfs rw 0 0\n/dev/sdb1 /mnt/a\\040b";
+        text += &"y".repeat(1020 - "/mnt/a b".len());
+        text += " ext4 rw 0 0\ntank/home /home zfs rw 0 0\n";
+        let seen = std::cell::RefCell::new(Vec::new());
+        let m = linux::parse_mounts(&text, |p| {
+            seen.borrow_mut().push(p.as_bytes().len());
+            Some(linux::Statfs { bsize: 4096, blocks: 1 << 20, bfree: 1 << 19, bavail: 1 << 19 })
+        });
+        assert_eq!(m.len(), 3);
+        assert_eq!(seen.borrow().len(), 3);
+        assert_eq!(m[0].mount, "/");
+        assert_eq!(m[1].mount.len(), 1020);
+        assert!(m[1].mount.starts_with("/mnt/a b"));
+        assert_eq!(m[2].key, "tank");
+        assert!(m[2].zfs);
+        assert!(seen.borrow().iter().all(|&l| l < 1100));
+    }
+
+    /// Regression: "{label}-2" did not fit in 80 bytes and the suffix was
+    /// dropped, so two filesystems wrote the same series.
+    #[test]
+    fn label_suffixes_are_kept_near_the_80_byte_limit() {
+        let long = "L".repeat(LABEL_MAX);
+        let sfx = suffixed(&long, 2);
+        assert_eq!(sfx.len(), LABEL_MAX);
+        assert!(sfx.ends_with("L-2"));
+        assert_eq!(suffixed("data", 12), "data-12");
+        let path = format!("/{}", "m".repeat(79));
+        let mnts = vec![mnt("/dev/sda1", &path, false, 2, 1, 1), mnt("/dev/sdb1", &path, false, 2, 1, 1)];
+        let picks = pick_all(&mnts);
+        assert_eq!(picks.len(), 2);
+        assert_ne!(picks[0].label, picks[1].label);
+        assert!(picks[1].label.ends_with("-2"));
+    }
+
+    /// Regression: the third was labelled data-2-3.
+    #[test]
+    fn three_filesystems_at_the_same_path_data_data2_data3() {
+        let mnts: Vec<Mnt> = ["/dev/sda1", "/dev/sdb1", "/dev/sdc1", "/dev/sdd1"].iter().map(|k| mnt(k, "/data", false, 2, 1, 1)).collect();
+        let labels: Vec<String> = pick_all(&mnts).into_iter().map(|p| p.label).collect();
+        assert_eq!(labels, ["data", "data-2", "data-3", "data-4"]);
     }
 }

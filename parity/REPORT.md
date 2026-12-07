@@ -486,6 +486,15 @@ vitals-nim was brought up to main 75c4048. The new parts are:
 
 Details are in `nim/docs/COMPARISON.md`. The harness ran as `parity/run.sh --quick vitals-zig nim/build/vitals-nim`, with the installed vitals-zig built from main as the reference.
 
+## Rust catch-up to main (branch rust-catchup, 7 December 2026)
+
+vitals-rs now follows Zig `main` after the zig-fixes, zig-panels and
+zig-mouse merges: the fix-up behaviours above, the process and sensors
+collectors with the daemon's `p`/`n` requests, the TUI's process and
+sensors boxes, mouse and touch, narrow pages and the scrolling fleet.
+
+### Re-run (`parity/run.sh --quick vitals-zig vitals-rs`, rs release build from rust-catchup, reference = installed vitals-zig from main)
+
 mac:
 
 ```
@@ -493,6 +502,11 @@ check                       | vitals-zig       | vitals-nim
 ----------------------------+------------------+-----------------
 cli                         | identical        | identical       
 flags                       | identical        | identical       
+
+check                       | vitals-zig       | vitals-rs       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | differs 1/29    
 flags-notty                 | identical        | identical       
 flags-daemon-interval0      | identical        | identical       
 dump-fake-btop              | identical        | identical       
@@ -505,6 +519,8 @@ daemon-series               | identical        | identical
 daemon-live                 | ok               | ok              
 dump-real-daemon-vitals-zig | identical        | identical       
 dump-real-daemon-vitals-nim | identical        | identical       
+
+dump-real-daemon-vitals-rs  | identical        | identical       
 hostile-daemon              | ok               | ok              
 hostile-client              | ok               | ok              
 hostile-client-answers      | -                | identical       
@@ -523,6 +539,14 @@ check                       | vitals-zig       | vitals-nim
 ----------------------------+------------------+-----------------
 cli                         | identical        | differs 1/26    
 flags                       | identical        | identical       
+
+lin-big-omarchy (x86_64, RTX 3090), the same binary installed on lin-omarchy:
+
+```
+check                       | vitals-zig       | vitals-rs       
+----------------------------+------------------+-----------------
+cli                         | identical        | identical       
+flags                       | identical        | differs 1/29    
 flags-notty                 | identical        | identical       
 flags-daemon-interval0      | identical        | identical       
 dump-fake-btop              | identical        | identical       
@@ -535,6 +559,8 @@ daemon-series               | identical        | identical
 daemon-live                 | ok               | ok              
 dump-real-daemon-vitals-zig | identical        | identical       
 dump-real-daemon-vitals-nim | identical        | identical       
+
+dump-real-daemon-vitals-rs  | identical        | identical       
 hostile-daemon              | ok               | ok              
 hostile-client              | ok               | ok              
 hostile-client-answers      | -                | identical       
@@ -555,6 +581,53 @@ It covered 910 cases: views × hosts × privacy × 14 sizes, `--keys` (sort
 keys, `o`, arrows, PgDn, End, wheel, a click, F1/F2), `--scroll`, and a
 15-host fleet. The Zig main build and vitals-nim were identical in 910 of
 910 cases, on the Mac and on gpu-box.
+
+The one `flags` difference is `host-unknown` (Z6). Its cause: Zig's
+`setStatus` formats into a 128-byte `status_msg` and, when the message
+does not fit, sets it to "" (`bufPrint(...) catch ""`). The harness's
+socket path makes "cannot connect to … (…); retrying in 1s (r now)"
+longer than 128 bytes, so the status vanishes and the hint line shows; a
+short address shows the status in both. vitals-rs keeps the message
+(`String`). Low severity: a long address loses its error message.
+
+Process and sensors boxes (not covered by the harness, whose fake daemon
+does not answer `p`/`n`): `--dump` of vitals-zig and vitals-rs against a
+fake daemon that also answers `p` and `n` with fixed process and sensor
+lists (three hosts: the local fixture with macOS-style keys including net,
+gpu-box and nas with Linux keys and "W est"), over sizes from 16x5 to
+200x60, btop/classic/jobs/fleet, privacy 0–2, `--keys` (`o`, `oo`, sort
+keys, ↓, PgDn, End, shift-↓, a wheel step over the process box, a click
+on a sort tag, `s`, `b`) and `--scroll` 0/3/40:
+
+| host | cases | identical | differ |
+|---|---|---|---|
+| mac (local fixture `mac`, a third of the cases) | 434 (btop 357, classic 21, fleet 35, jobs 21) | 434 | 0 |
+| lin-big-omarchy (local fixture `gpu-box`, every case) | 3162 (btop 2601, classic 153, fleet 255, jobs 153) | 3108 | 54, all fleet |
+
+The 54 fleet differences are a Zig race (RC3 below): there the local
+fixture and the `gpu-box` host report the same host name, and vitals-zig
+sometimes shows both cards where vitals-rs hides the second. Run one at a
+time, both hide it every time (6 of 6 each).
+
+Mouse mode in a pty (120x40, both binaries the same): the SGR mouse
+modes 1000/1002/1006 are turned on at start and off before the alternate
+screen is left on `q`, on `SIGTERM` and on `^Z` (and on again after
+`SIGCONT`); `--no-mouse` never turns them on.
+
+Daemon cost with a TUI showing the process and sensors boxes (5 min,
+installed daemons, CPU / RSS): mac 0.61% / 13.4 MB (Zig 0.61% / 21.6 MB),
+lin-big-omarchy 1.53% / 16.1 MB (Zig 1.46% / 18.8 MB), lin-omarchy
+0.31% / 7.0 MB (Zig 0.30% / 7.1 MB). Idle, before → after this branch:
+mac 0.15% → 0.16%, lin-big-omarchy 0.27% → 0.24%, lin-omarchy 0.088% →
+0.092%.
+
+Found while porting (Zig, not fixed here):
+
+| # | finding | severity |
+|---|---|---|
+| RC1 | `fleet.zig` `onTop` cuts the busiest process name with `tui.ucut(name, 32)`, which counts code points, then copies that many bytes into the 32-byte `top_name`. A daemon that sends a longer multi-byte name (Zig's own caps names at 32 bytes; any other or hostile daemon) crashes the fleet view: 20 × `Ä` gives `panic: index out of bounds: index 40, len 32` in the installed vitals-zig. vitals-rs is not affected. | critical (a hostile daemon crashes the client) |
+| RC2 | Z6's cause, above: status messages over 128 bytes are dropped. | low |
+| RC3 | `fleet.zig` `markDup` runs only when a host's own `I` frame arrives and compares it with the hosts listed before it. If the later entry's info arrives first (load, a slower local socket), neither host is marked and the same machine shows twice. vitals-rs re-checks every host after each frame, so the result does not depend on arrival order. | low |
 
 ## Findings by severity
 

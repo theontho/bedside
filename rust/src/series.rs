@@ -85,14 +85,18 @@ pub enum Unit {
     Count,
     Mhz,
     Load,
+    Rpm,
 }
 
 /// Display unit from a series name (see docs/PROTOCOL.md, "Series").
 pub fn unit_of(name: &str) -> Unit {
     let sw = |p: &str| name.starts_with(p);
     let ew = |p: &str| name.ends_with(p);
-    if sw("p.") {
+    if sw("p.") || name == "batt.w" {
         return Unit::Watts;
+    }
+    if sw("fan.") {
+        return Unit::Rpm;
     }
     if sw("t.") || ew(".temp") {
         return Unit::Celsius;
@@ -141,6 +145,7 @@ pub fn unit_suffix(u: Unit) -> &'static str {
         Unit::Watts => "W",
         Unit::Celsius => "C",
         Unit::Mhz => "MHz",
+        Unit::Rpm => "rpm",
         _ => "",
     }
 }
@@ -173,6 +178,9 @@ mod tests {
         assert_eq!(r.generation, 2);
         assert_eq!(unit_of("c.3"), Unit::Pct);
         assert_eq!(unit_of("p.pkg"), Unit::Watts);
+        assert_eq!(unit_of("batt.w"), Unit::Watts);
+        assert_eq!(unit_of("fan.0"), Unit::Rpm);
+        assert_eq!(unit_of("t.board"), Unit::Celsius);
         assert_eq!(unit_of("n.eth0.rx"), Unit::Kibps);
         assert_eq!(unit_of("n.eth0.rxtot"), Unit::Mib);
         assert_eq!(unit_of("cpu.mhz"), Unit::Mhz);

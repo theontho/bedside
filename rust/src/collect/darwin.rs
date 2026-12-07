@@ -65,6 +65,70 @@ pub struct XswUsage {
     pub encrypted: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TimebaseInfo {
+    pub numer: u32,
+    pub denom: u32,
+}
+
+/// struct rusage_info_v6 (sys/resource.h): a 16-byte UUID, then u64 fields.
+/// `f[k]` is the k-th u64: 0 user_time, 1 system_time (mach absolute units),
+/// 7 phys_footprint, 8 proc_start_abstime, 16/17 diskio bytes read/written,
+/// 31 billed_energy, 40 energy_nj. Sized past every SDK's v6 so a newer
+/// kernel's longer struct never overruns it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RusageV6 {
+    pub uuid: [u8; 16],
+    pub f: [u64; 80],
+}
+
+/// struct proc_bsdshortinfo (PROC_PIDTBSDSHORTINFO = 13), 64 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct BsdShortInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub status: u32,
+    pub comm: [u8; 16],
+    pub flags: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub ruid: u32,
+    pub rgid: u32,
+    pub svuid: u32,
+    pub svgid: u32,
+    pub rfu: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<BsdShortInfo>() == 64, "proc_bsdshortinfo must be 64 bytes");
+
+/// Every pid, in a buffer grown to what the kernel reports (plus slack for
+/// processes started meanwhile; a full buffer is grown and asked again).
+pub fn list_all_pids(buf: &mut Vec<c_int>) -> &[c_int] {
+    loop {
+        // SAFETY: a NULL buffer asks for the count only.
+        let need = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+        let want = need.max(64) as usize + 64;
+        if buf.len() < want {
+            buf.resize(want + want / 4, 0);
+        }
+        // SAFETY: buf holds buf.len() c_ints.
+        let n = unsafe { proc_listallpids(buf.as_mut_ptr() as *mut c_void, (buf.len() * std::mem::size_of::<c_int>()) as c_int) };
+        if n <= 0 {
+            return &[];
+        }
+        let k = n as usize;
+        if k < buf.len() {
+            return &buf[..k];
+        }
+        let l = buf.len() * 2;
+        buf.resize(l, 0);
+    }
+}
+
 // Functions without pointer arguments are declared `safe`.
 unsafe extern "C" {
     pub safe fn mach_host_self() -> mach_port_t;
@@ -80,6 +144,10 @@ unsafe extern "C" {
     pub fn vm_deallocate(task: mach_port_t, addr: usize, size: usize) -> kern_return_t;
     pub fn proc_listallpids(buf: *mut c_void, size: c_int) -> c_int;
     pub fn proc_name(pid: c_int, buf: *mut c_void, size: u32) -> c_int;
+    pub fn proc_pid_rusage(pid: c_int, flavor: c_int, buf: *mut RusageV6) -> c_int;
+    pub fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buf: *mut c_void, size: c_int) -> c_int;
+    pub fn mach_timebase_info(info: *mut TimebaseInfo) -> kern_return_t;
+    pub fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) -> kern_return_t;
     pub fn notify_register_check(name: *const c_char, token: *mut c_int) -> u32;
     pub fn notify_get_state(token: c_int, state: *mut u64) -> u32;
 }
@@ -230,6 +298,51 @@ impl Smc {
     pub fn key_info(&self, key: u32) -> Option<[u32; 2]> {
         let out = self.call(&SmcKeyData { key, data8: 9, ..Default::default() })?;
         Some([out.info_size, out.info_type])
+    }
+
+    /// The key at `index` (0 .. key_count), for enumeration.
+    pub fn key_at(&self, index: u32) -> Option<u32> {
+        let out = self.call(&SmcKeyData { data8: 8, data32: index, ..Default::default() })?;
+        Some(out.key)
+    }
+
+    /// Number of keys ('#KEY', big-endian ui32).
+    pub fn key_count(&self) -> u32 {
+        let k = fourcc(b"#KEY");
+        let Some(inf) = self.key_info(k) else { return 0 };
+        let Some(out) = self.call(&SmcKeyData { key: k, info_size: inf[0], info_type: inf[1], data8: 5, ..Default::default() }) else { return 0 };
+        u32::from_be_bytes([out.bytes[0], out.bytes[1], out.bytes[2], out.bytes[3]])
+    }
+
+    /// Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78'
+    /// (Intel temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'.
+    pub fn read_value(&self, key: u32, info: [u32; 2]) -> Option<f64> {
+        if !Smc::numeric_type(info) {
+            return None;
+        }
+        if info[1] == fourcc(b"flt ") {
+            return self.read_float(key, info).map(f64::from);
+        }
+        let out = self.call(&SmcKeyData { key, info_size: info[0], info_type: info[1], data8: 5, ..Default::default() })?;
+        let b = out.bytes;
+        match info[1] {
+            t if t == fourcc(b"sp78") => Some(i16::from_be_bytes([b[0], b[1]]) as f64 / 256.0),
+            t if t == fourcc(b"fpe2") => Some(u16::from_be_bytes([b[0], b[1]]) as f64 / 4.0),
+            t if t == fourcc(b"ui8 ") => Some(b[0] as f64),
+            t if t == fourcc(b"ui16") => Some(u16::from_be_bytes([b[0], b[1]]) as f64),
+            t if t == fourcc(b"ui32") => Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as f64),
+            _ => None,
+        }
+    }
+
+    pub fn numeric_type(info: [u32; 2]) -> bool {
+        match info[1] {
+            t if t == fourcc(b"flt ") => info[0] == 4,
+            t if t == fourcc(b"sp78") || t == fourcc(b"fpe2") || t == fourcc(b"ui16") => info[0] == 2,
+            t if t == fourcc(b"ui8 ") => info[0] == 1,
+            t if t == fourcc(b"ui32") => info[0] == 4,
+            _ => false,
+        }
     }
 
     /// Read a 'flt ' key (little-endian f32). `info` comes from key_info.

@@ -137,6 +137,58 @@ struct Temps {
     list: Vec<(CFTypeRef, TempKind)>,
 }
 
+const MAX_FANS: usize = 4;
+
+/// A plausible SMC reading by key kind (T temperature, P power, V volts,
+/// else amps): absent sensors read 0 or junk, and some power keys hold
+/// round placeholder values.
+fn smc_plausible(kind: u8, v: f64) -> bool {
+    match kind {
+        b'T' => v > 10.0 && v < 150.0,
+        b'P' => v != 0.0 && v.abs() < 400.0 && !(v.abs() >= 100.0 && v == v.round()),
+        b'V' => v != 0.0 && v.abs() <= 60.0,
+        _ => v != 0.0 && v.abs() <= 40.0,
+    }
+}
+
+/// A HID temperature worth keeping: NaN fails every comparison, so it is
+/// tested the positive way.
+fn plausible_temp(v: f64) -> bool {
+    v > 0.0 && v <= 150.0
+}
+
+/// SMC fan key F<n><suffix> (n < MAX_FANS, one digit).
+fn fan_key(n: usize, suffix: &[u8; 2]) -> u32 {
+    d::fourcc(&[b'F', b'0' + n as u8, suffix[0], suffix[1]])
+}
+
+struct SmcKey {
+    key: u32,
+    info: [u32; 2],
+    group: &'static str,
+    what: &'static str,
+    value: Option<f64>,
+    rail: bool,
+}
+
+struct BattKeys {
+    voltage: Cf,
+    amperage: Cf,
+    cycles: Cf,
+    design_cycles: Cf,
+    to_empty: Cf,
+    to_full: Cf,
+    charging: Cf,
+    full: Cf,
+    data: Cf,
+    design_cap: Cf,
+    raw_max: Cf,
+    nominal: Cf,
+    adapter: Cf,
+    watts: Cf,
+    temp: Cf,
+}
+
 pub struct Mac {
     pub shared: Shared,
     host: d::mach_port_t,
@@ -176,6 +228,23 @@ pub struct Mac {
     core_ids: Vec<u32>,
     profiling: bool,
     prof_ns: [u64; 10],
+    pids: Vec<c_int>,
+    sc_tried: bool,
+    sc: Option<d::Sc>,
+    // fans (SMC F<n>Ac) and battery power, every 10 s
+    fan_info: Vec<[u32; 2]>,
+    fan_ids: Vec<u32>,
+    fan_max: Vec<Option<f64>>,
+    fan_last: Vec<Option<f64>>,
+    batt_w_id: Option<u32>,
+    batt_w_last: Option<f64>,
+    // sensors panel: every SMC temperature, power, voltage and current key
+    smc_list: Vec<SmcKey>,
+    smc_enumerated: bool,
+    smc_temps_ns: u64,
+    smc_tcur: usize,
+    smc_rcur: usize,
+    bk: BattKeys,
 }
 
 // SAFETY: the raw pointers are CF/IOReport/IOHID objects owned by this value and
@@ -194,6 +263,8 @@ impl Drop for Mac {
         if self.agx != 0 {
             d::IOObjectRelease(self.agx);
         }
+        // SAFETY: host came from mach_host_self (one send right per call).
+        unsafe { d::mach_port_deallocate(d::mach_task_self(), self.host) };
     }
 }
 
@@ -305,12 +376,47 @@ impl Mac {
             core_ids,
             profiling: false,
             prof_ns: [0; 10],
+            pids: Vec::new(),
+            sc_tried: false,
+            sc: None,
+            fan_info: Vec::new(),
+            fan_ids: Vec::new(),
+            fan_max: Vec::new(),
+            fan_last: Vec::new(),
+            batt_w_id: None,
+            batt_w_last: None,
+            smc_list: Vec::new(),
+            smc_enumerated: false,
+            smc_temps_ns: 0,
+            smc_tcur: 0,
+            smc_rcur: 0,
+            bk: BattKeys {
+                voltage: d::cfstr("Voltage"),
+                amperage: d::cfstr("Amperage"),
+                cycles: d::cfstr("CycleCount"),
+                design_cycles: d::cfstr("DesignCycleCount9C"),
+                to_empty: d::cfstr("AvgTimeToEmpty"),
+                to_full: d::cfstr("AvgTimeToFull"),
+                charging: d::cfstr("IsCharging"),
+                full: d::cfstr("FullyCharged"),
+                data: d::cfstr("BatteryData"),
+                design_cap: d::cfstr("DesignCapacity"),
+                raw_max: d::cfstr("AppleRawMaxCapacity"),
+                nominal: d::cfstr("NominalChargeCapacity"),
+                adapter: d::cfstr("AdapterDetails"),
+                watts: d::cfstr("Watts"),
+                temp: d::cfstr("Temperature"),
+            },
         };
         m.ior = m.init_ioreport();
         m.temps = m.init_temps();
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
         m.batt = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AppleSmartBattery".as_ptr())) };
         m.init_smc();
+        if m.batt != 0 {
+            m.batt_w_id = Some(reg.add("batt.w", 10));
+        }
+        m.init_fans(reg);
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
         m.agx = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AGXAccelerator".as_ptr())) };
         let mut tok: c_int = 0;
@@ -422,7 +528,11 @@ impl Mac {
         // interface kinds from SystemConfiguration: "IEEE80211" or "Ethernet"
         let mut wifi = Vec::new();
         let mut ether = Vec::new();
-        if let Some(sc) = d::Sc::load()
+        if !self.sc_tried {
+            self.sc_tried = true;
+            self.sc = d::Sc::load();
+        }
+        if let Some(sc) = self.sc
             // SAFETY: no arguments; result is +1.
             && let Some(all) = Cf::new(unsafe { (sc.copy_all)() })
         {
@@ -590,6 +700,18 @@ impl Mac {
         if self.last_slow == 0 || now_ns - self.last_slow >= 10 * SEC {
             self.last_slow = now_ns;
             self.read_temps();
+            self.read_fans();
+            self.batt_w_last = self.battery_watts();
+        }
+        for (k, v) in self.fan_last.iter().enumerate() {
+            if let Some(v) = v {
+                s.set_f(self.fan_ids[k], 1, *v);
+            }
+        }
+        if let Some(bid) = self.batt_w_id
+            && let Some(w) = self.batt_w_last
+        {
+            s.set_f(bid, 10, w);
         }
         for (i, t) in self.temp_last.iter().enumerate() {
             if let Some(v) = t {
@@ -812,8 +934,200 @@ impl Mac {
                 break;
             }
         }
-        if self.smc_sys.is_some() || self.smc_disp.is_some() {
-            self.smc = Some(sm);
+        // kept open even without power keys: fans and the sensors panel use it
+        self.smc = Some(sm);
+    }
+
+    /// Fans from the SMC: F<n>Ac (actual rpm), F<n>Mx (limit).
+    fn init_fans(&mut self, reg: &mut Registry) {
+        let Some(sm) = &self.smc else { return };
+        let mut n = 0usize;
+        if let Some(inf) = sm.key_info(d::fourcc(b"FNum")) {
+            n = sm.read_value(d::fourcc(b"FNum"), inf).filter(|v| *v >= 0.0).map_or(0, |v| (v as usize).min(MAX_FANS));
+        }
+        for i in 0..n.min(MAX_FANS) {
+            let key = fan_key(i, b"Ac");
+            let Some(inf) = sm.key_info(key) else { continue };
+            if !d::Smc::numeric_type(inf) {
+                continue;
+            }
+            let k = self.fan_ids.len();
+            self.fan_info.push(inf);
+            self.fan_ids.push(reg.add(&format!("fan.{k}"), 1));
+            let mk = fan_key(i, b"Mx");
+            self.fan_max.push(sm.key_info(mk).and_then(|li| sm.read_value(mk, li)));
+            self.fan_last.push(None);
+        }
+    }
+
+    fn read_fans(&mut self) {
+        let Some(sm) = &self.smc else { return };
+        for k in 0..self.fan_ids.len() {
+            let key = fan_key(k, b"Ac");
+            self.fan_last[k] = sm.read_value(key, self.fan_info[k]).filter(|x| (0.0..30000.0).contains(x));
+        }
+    }
+
+    fn bprop(&self, k: &Cf) -> Option<i64> {
+        d::io_property(self.batt, k).and_then(|p| d::to_i64(p.ptr()))
+    }
+
+    /// Battery power: + charging, - discharging (Voltage mV x Amperage mA).
+    fn battery_watts(&self) -> Option<f64> {
+        if self.batt == 0 {
+            return None;
+        }
+        let v = self.bprop(&self.bk.voltage)?;
+        let a = self.bprop(&self.bk.amperage)?;
+        Some(v as f64 * a as f64 / 1e6)
+    }
+
+    fn battery(&self, s: &Sample) -> Option<crate::sensors::Battery> {
+        if self.batt == 0 {
+            return None;
+        }
+        let mut b = crate::sensors::Battery::default();
+        if let (Some(cur), Some(max)) = (self.bprop(&self.k.cur_cap), self.bprop(&self.k.max_cap))
+            && max > 0
+        {
+            b.pct = Some(100.0 * cur as f64 / max as f64);
+        }
+        let f = |v: Option<i64>| v.map(|y| y as f64);
+        b.cycles = f(self.bprop(&self.bk.cycles));
+        b.design_cycles = f(self.bprop(&self.bk.design_cycles));
+        b.volts = self.bprop(&self.bk.voltage).map(|v| v as f64 / 1000.0);
+        b.amps = self.bprop(&self.bk.amperage).map(|a| a as f64 / 1000.0);
+        if let (Some(v), Some(a)) = (b.volts, b.amps) {
+            b.watts = Some(v * a);
+        }
+        let ext = self.bprop(&self.k.ext).unwrap_or(0) != 0;
+        let charging = self.bprop(&self.bk.charging).unwrap_or(0) != 0;
+        let full = self.bprop(&self.bk.full).unwrap_or(0) != 0;
+        b.state = if charging {
+            "charging"
+        } else if full {
+            "full"
+        } else if ext {
+            "on AC, not charging"
+        } else {
+            "discharging"
+        };
+        let mins = if charging {
+            self.bprop(&self.bk.to_full)
+        } else if !ext {
+            self.bprop(&self.bk.to_empty)
+        } else {
+            None
+        };
+        if let Some(t) = mins
+            && t > 0
+            && t < 65535
+        {
+            b.minutes = Some(t as f64);
+        }
+        if let Some(dd) = d::io_property(self.batt, &self.bk.data) {
+            let design = d::dict_i64(dd.ptr(), &self.bk.design_cap);
+            let raw = d::dict_i64(dd.ptr(), &self.bk.raw_max).or_else(|| d::dict_i64(dd.ptr(), &self.bk.nominal));
+            b.design_mah = f(design);
+            b.full_mah = f(raw);
+            if let (Some(de), Some(r)) = (design, raw)
+                && de > 0
+            {
+                b.health = Some(100.0 * r as f64 / de as f64);
+            }
+        }
+        if ext && let Some(ad) = d::io_property(self.batt, &self.bk.adapter) {
+            b.adapter_w = f(d::dict_i64(ad.ptr(), &self.bk.watts));
+        }
+        // Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
+        if let Some(t) = self.bprop(&self.bk.temp) {
+            b.temp = Some(t as f64 / 100.0);
+        } else if s.get(self.id.t[3]) != crate::series::MISSING {
+            b.temp = Some(s.get(self.id.t[3]) as f64);
+        }
+        Some(b)
+    }
+
+    /// Every SMC temperature, power, voltage and current key, once (about
+    /// 0.4 s on an M1 Pro: 2000+ keys, one call each).
+    fn enumerate_smc(&mut self) {
+        self.smc_enumerated = true;
+        let Some(sm) = &self.smc else { return };
+        let n = sm.key_count();
+        for i in 0..n.min(8192) {
+            let Some(key) = sm.key_at(i) else { continue };
+            let kb = key.to_be_bytes();
+            let Some((group, what)) = crate::sensors::smc_group(&kb) else { continue };
+            let Some(inf) = sm.key_info(key) else { continue };
+            if !d::Smc::numeric_type(inf) {
+                continue;
+            }
+            let Some(v) = sm.read_value(key, inf) else { continue };
+            if !smc_plausible(kb[0], v) {
+                continue;
+            }
+            self.smc_list.push(SmcKey { key, info: inf, group, what, value: Some(v), rail: kb[0] != b'T' });
+        }
+        self.smc_temps_ns = mono_ns();
+    }
+
+    /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`). SMC
+    /// reads cost about 90 us each and there are hundreds of keys, so each
+    /// refresh (at most every 4 s, however many clients ask) re-reads a
+    /// slice of them in turn: 40 temperatures and 8 rails, about 4 ms.
+    pub fn sensor_list(&mut self, _reg: &Registry, s: &Sample, out: &mut String) {
+        use crate::sensors::write_row;
+        if !self.smc_enumerated {
+            self.enumerate_smc();
+        }
+        let now = mono_ns();
+        if now.saturating_sub(self.smc_temps_ns) >= 4 * SEC {
+            self.smc_temps_ns = now;
+            if let Some(sm) = &self.smc {
+                let n = self.smc_list.len();
+                // temperatures from one cursor, rails from the other
+                let (mut temps, mut i) = (0, 0);
+                while i < n && temps < 40 {
+                    i += 1;
+                    self.smc_tcur = (self.smc_tcur + 1) % n;
+                    let k = &mut self.smc_list[self.smc_tcur];
+                    if k.rail {
+                        continue;
+                    }
+                    k.value = sm.read_value(k.key, k.info);
+                    temps += 1;
+                }
+                let (mut rails, mut i) = (0, 0);
+                while i < n && rails < 8 {
+                    i += 1;
+                    self.smc_rcur = (self.smc_rcur + 1) % n;
+                    let k = &mut self.smc_list[self.smc_rcur];
+                    if !k.rail {
+                        continue;
+                    }
+                    k.value = sm.read_value(k.key, k.info);
+                    rails += 1;
+                }
+            }
+        }
+        for k in &self.smc_list {
+            let kb = k.key.to_be_bytes();
+            let ks = String::from_utf8_lossy(&kb);
+            let label = if k.what.is_empty() { ks.into_owned() } else { format!("{} {ks}", k.what) };
+            let unit = match kb[0] {
+                b'T' => "C",
+                b'P' => "W",
+                b'V' => "V",
+                _ => "A",
+            };
+            let v = k.value.filter(|x| smc_plausible(kb[0], *x));
+            write_row(out, k.group, &label, unit, v, None);
+        }
+        for k in 0..self.fan_ids.len() {
+            write_row(out, "fans", &format!("Fan {}", k + 1), "rpm", self.fan_last[k], self.fan_max[k]);
+        }
+        if let Some(b) = self.battery(s) {
+            b.write(out);
         }
     }
 
@@ -885,7 +1199,7 @@ impl Mac {
             let Some(ev) = Cf::new(unsafe { (t.h.service_copy_event)(svc, 15, 0, 0) }) else { continue };
             // SAFETY: ev is a temperature event (type 15); field 15 << 16 is its level.
             let v = unsafe { (t.h.event_get_float_value)(ev.ptr(), 15 << 16) };
-            if v <= 0.0 || v > 150.0 {
+            if !plausible_temp(v) {
                 continue;
             }
             let k = kind as usize;
@@ -903,15 +1217,18 @@ impl Mac {
         }
     }
 
-    fn scan_procs(&self, s: &mut Sample) {
-        let mut pids = vec![0 as c_int; 8192];
-        // SAFETY: pids is writable for the byte size passed.
-        let n = unsafe { d::proc_listallpids(pids.as_mut_ptr() as *mut c_void, (pids.len() * size_of::<c_int>()) as c_int) };
-        if n <= 0 {
+    fn scan_procs(&mut self, s: &mut Sample) {
+        // sized from the kernel's count: a fixed 8192-entry buffer cut the
+        // list (and the counts) on hosts with more processes
+        let mut buf = std::mem::take(&mut self.pids);
+        let pids = d::list_all_pids(&mut buf);
+        let n = pids.len();
+        if n == 0 {
+            self.pids = buf;
             return;
         }
         let mut ag = [0i64; 3];
-        for &pid in &pids[..(n as usize).min(pids.len())] {
+        for &pid in pids {
             let mut nb = [0u8; 64];
             // SAFETY: nb is writable for its length.
             let k = unsafe { d::proc_name(pid, nb.as_mut_ptr() as *mut c_void, nb.len() as u32) };
@@ -922,6 +1239,7 @@ impl Mac {
                 ag[a] += 1;
             }
         }
+        self.pids = buf;
         s.set(self.id.procs, n as i64);
         for (&id, &c) in self.id.ag.iter().zip(&ag) {
             s.set(id, c);
@@ -953,6 +1271,15 @@ impl Mac {
         }
         if self.ior.is_none() {
             out.push_str("note.power=IOReport unavailable\n");
+        }
+        for k in 0..self.fan_ids.len() {
+            let _ = writeln!(out, "fan.{k}=Fan {}", k + 1);
+            if let Some(x) = self.fan_max[k] {
+                let _ = writeln!(out, "fan.{k}.max={:.0}", crate::sys::zf(x));
+            }
+        }
+        if self.smc.is_some() || self.batt != 0 {
+            out.push_str("sensors=1\n");
         }
     }
 
