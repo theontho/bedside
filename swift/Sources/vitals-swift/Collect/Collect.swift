@@ -22,6 +22,10 @@ protocol Collecting: AnyObject {
     func info(_ out: inout String)
     /// Latest readings for the job tracker.
     var shared: Shared { get }
+    /// The daemon answers sensor requests (`n`).
+    var hasSensors: Bool { get }
+    /// Sensor rows for the sensors panel (docs/PROTOCOL.md, `N`).
+    func sensorList(_ reg: Registry, _ s: Sample, _ out: inout [UInt8])
     /// bench-sample: per-phase timing on/off, and the ns per phase.
     func setProfile(_ on: Bool)
     func profile() -> [(String, UInt64)]

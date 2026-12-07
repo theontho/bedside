@@ -89,7 +89,7 @@ func ioProperty(_ obj: io_object_t, _ key: CFString) -> CFTypeRef? {
 
 // ---------------------------------------------------------------- dlsym
 
-private let RTLD_DEFAULT_ = UnsafeMutableRawPointer(bitPattern: -2)
+let RTLD_DEFAULT_ = UnsafeMutableRawPointer(bitPattern: -2)
 
 func symbol<T>(_ h: UnsafeMutableRawPointer?, _ name: String, _ type: T.Type) -> T? {
     guard let p = dlsym(h, name) else { return nil }
@@ -140,6 +140,48 @@ final class Smc {
         }
         if r != KERN_SUCCESS || out[40] != 0 { return nil }
         return out
+    }
+
+    /// The key at `index` (0 ..< keyCount), for enumeration.
+    func keyAt(_ index: UInt32) -> UInt32? {
+        var req = Smc.request(key: 0, cmd: 8)
+        for i in 0..<4 { req[44 + i] = UInt8(truncatingIfNeeded: index >> (8 * UInt32(i))) }
+        guard let out = call(req) else { return nil }
+        return le32(out, 0)
+    }
+
+    /// Number of keys ('#KEY', big-endian ui32).
+    func keyCount() -> UInt32 {
+        let k = fourcc("#KEY")
+        guard let inf = keyInfo(k), let out = call(Smc.request(key: k, size: inf.0, type: inf.1, cmd: 5)) else { return 0 }
+        return UInt32(out[48]) << 24 | UInt32(out[49]) << 16 | UInt32(out[50]) << 8 | UInt32(out[51])
+    }
+
+    static func numericType(_ info: (UInt32, UInt32)) -> Bool {
+        switch info.1 {
+        case fourcc("flt "): return info.0 == 4
+        case fourcc("sp78"), fourcc("fpe2"), fourcc("ui16"): return info.0 == 2
+        case fourcc("ui8 "): return info.0 == 1
+        case fourcc("ui32"): return info.0 == 4
+        default: return false
+        }
+    }
+
+    /// Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78'
+    /// (Intel temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'.
+    func readValue(_ key: UInt32, _ info: (UInt32, UInt32)) -> Double? {
+        if !Smc.numericType(info) { return nil }
+        if info.1 == fourcc("flt ") { return readFloat(key, info).map { Double($0) } }
+        guard let out = call(Smc.request(key: key, size: info.0, type: info.1, cmd: 5)) else { return nil }
+        let b0 = UInt16(out[48]), b1 = UInt16(out[49])
+        switch info.1 {
+        case fourcc("sp78"): return Double(Int16(bitPattern: b0 << 8 | b1)) / 256
+        case fourcc("fpe2"): return Double(b0 << 8 | b1) / 4
+        case fourcc("ui8 "): return Double(out[48])
+        case fourcc("ui16"): return Double(b0 << 8 | b1)
+        case fourcc("ui32"): return Double(UInt32(out[48]) << 24 | UInt32(out[49]) << 16 | UInt32(out[50]) << 8 | UInt32(out[51]))
+        default: return nil
+        }
     }
 
     private static func request(key: UInt32, size: UInt32 = 0, type: UInt32 = 0, cmd: UInt8) -> [UInt8] {

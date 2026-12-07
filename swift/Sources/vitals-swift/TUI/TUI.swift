@@ -15,6 +15,28 @@ struct TUIOptions {
     var style: String? = nil
     var privacy: UInt8 = 0
     var fleet = false
+    var noMouse = false
+    var dumpKeys: String? = nil
+    var dumpScroll = 0
+}
+
+/// "WxH" for --dump: nil when malformed or over 900x1000 (a row must fit
+/// the Zig build's line buffer); "0x0" is an empty frame.
+func parseDumpSize(_ spec: String) -> (Int, Int)? {
+    let b = Array(spec.utf8)
+    guard let x = b.firstIndex(of: UInt8(ascii: "x")) else { return nil }
+    func num(_ s: ArraySlice<UInt8>) -> Int? {
+        if s.isEmpty || s.count > 18 { return nil }
+        var v = 0
+        for c in s {
+            guard c >= 48 && c <= 57 else { return nil }
+            v = v * 10 + Int(c - 48)
+        }
+        return v
+    }
+    guard let w = num(b[..<x]), let h = num(b[(x + 1)...]) else { return nil }
+    if w > 900 || h > 1000 { return nil }
+    return (w, h)
 }
 
 let HIST = 600
