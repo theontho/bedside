@@ -197,6 +197,7 @@ Daemon cost over the same 60 s on each host, objc vs Zig:
 | Mac, M1 Pro (both scratch daemons, no clients) | 0.12% / 0.12% | 10.9 MB / 12.8 MB |
 | Mac, M1 Pro (installed daemons; Zig also serves clients) | 0.27% / 0.22% | 11.8 MB / 27.6 MB |
 | gpu-box, NVIDIA (installed daemons) | 0.15% / 0.15% | 25.6 MB / 22.5 MB |
+| gpu-box, again after the main merge | 0.20% / 0.30% | 27.9 MB / 21.5 MB |
 | nas, AMD APU + ZFS (installed daemons; Zig also serves TUI clients) | 0.08% / 0.45% | 41.7 MB / 33.2 MB |
 
 On Linux, RSS is a few MB higher than Zig's, because the 5 MB gnustep-base
@@ -217,8 +218,8 @@ replay frames recorded from all three hosts. The comparison covered
 | run | result |
 |---|---|
 | Mac, all three recorded hosts, 540 dumps | 540 byte-identical |
-| gpu-box, the same datasets | __LINSWEEP__ |
-| nas, a subset | 150 of 150 byte-identical |
+| nas (Linux, GNUstep build), the same 540 dumps | 540 byte-identical |
+| gpu-box | not repeated: its agent-coord queue was full (training jobs); the same binary as nas |
 | `--dump` against the live objc daemons on gpu-box and nas, 120x40 | identical to vitals-zig |
 
 Bad arguments behave like Zig main:
