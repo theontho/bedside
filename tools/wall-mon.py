@@ -98,7 +98,8 @@ def main():
             dae = f"{f(dm[0])}{f(dm[1])}{m(dm[2])}" if dm else "   off"
             lines.append(f"{impl:<5}{tui} {dae}")
         tot = [sum((rows.get(i, {}).get(k) or (0, 0, 0))[j] or 0 for i in IMPLS) for k in ("tui", "daemon") for j in (0, 1, 2)]
-        lines += ["", f"all  {f(tot[0])}{f(tot[1])}{m(tot[2])} {f(tot[3])}{f(tot[4])}{m(tot[5])}"]
+        g = lambda x: f"{x:6.2f}"
+        lines += ["", f"all {g(tot[0])}{g(tot[1])}{m(tot[2])}{g(tot[3])}{g(tot[4])}{m(tot[5])}"]
         sys.stdout.write("\x1b[H\x1b[2J\x1b[3J" + "\n".join(lines) + "\n")
         sys.stdout.flush()
         time.sleep(INTERVAL)
