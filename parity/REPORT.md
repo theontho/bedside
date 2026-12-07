@@ -1520,6 +1520,83 @@ used CPU, falling back to a fresh open when a kept fd fails; parse `stat`
 fields by hand; carry per-process tick deltas from the scan into the
 energy split instead of looking both maps up again.
 
+## Go port and catch-up to main
+
+vitals-go (branch go-port, Go only) now follows Zig main at 919da61:
+the zig-fixes and zig-fixes2 behaviours, the process and sensors
+collectors with the daemon's `p`/`n` requests and `proc_args`, the TUI's
+process and sensors boxes, mouse and touch, narrow paged host views and the
+scrolling fleet. Installed as `vitals-go` on the Mac (LaunchAgent, port 7782)
+and on lin-big-omarchy and lin-omarchy (systemd user units, `Nice=5`,
+`CPUWeight=20`), with its own config and `~/.local/state/vitals-go`.
+
+`parity/parity.py vitals-zig vitals-go` (full run, Mac, reference =
+installed vitals-zig from main):
+
+```
+check                          | vitals-zig       | vitals-go
+-------------------------------+------------------+-----------------
+cli                            | identical        | identical
+flags                          | identical        | differs 3/29
+flags-notty                    | identical        | identical
+flags-daemon-interval0         | identical        | identical
+dump-fake-btop                 | identical        | identical
+dump-fake-classic              | identical        | identical
+dump-fake-jobs                 | identical        | identical
+dump-fake-fleet                | identical        | identical
+daemon-start                   | ok               | ok
+daemon-info-keys               | identical        | identical
+daemon-series                  | identical        | identical
+daemon-live                    | ok               | ok
+dump-real-daemon-vitals-zig    | identical        | identical
+dump-real-daemon-vitals-go     | identical        | identical
+hostile-daemon                 | ok               | ok
+hostile-client                 | ok               | ok
+hostile-client-answers         | -                | identical
+stall-recover                  | ok               | ok
+nodaemon-dump                  | identical        | identical
+nodaemon-pty                   | ok               | ok
+keys: shift-right              | ok               | ok
+keys: F1                       | ok               | ok
+keys: F2                       | ok               | ok
+```
+
+`flags` 3/29: `--help` and the two usage texts list `--listen` (Go and C
+accept it; deliberate). The run first showed 4/29: a missing `--config`
+file printed `FileNotFound` where Zig prints `NotFound`; fixed.
+
+| check | result |
+|---|---|
+| `--dump` vs vitals-zig, fake and real daemons, styles, privacy, `--scroll`, `--keys` with mouse reports | 522/522 byte-identical; long-socket-path dumps identical |
+| process box header lines, 14 narrow sizes × 3 privacy levels | 42/42 the same |
+| `import-host-telemetry` vs vitals-zig (40 cases, 26 of them corrupt) | 40/40 identical |
+| xz prefixes and bit flips of the test archives (about 4,100) | identical after the change below |
+| daemon `info`, `n` labels, `P` answers vs vitals-zig on both Linux hosts | identical |
+| pty mouse and signal tests | pass on Linux; macOS fails only the SIGSEGV case |
+| `go test ./...` and `go test -race ./...` | pass on the Mac and lin-omarchy |
+
+Zig finding: Zig's LZMA decoder does not require the range coder to end
+with `code == 0` at the end of an LZMA2 chunk. liblzma, `xz` and Python
+reject these streams; Zig accepts them. Go had followed liblzma, which made
+31 of about 4,100 corrupted archives differ; Go now matches Zig.
+
+Go gap: on macOS a SIGSEGV sent with `kill` arrives with `si_code` 2, so
+the Go runtime treats it as a real fault and the TUI cannot restore the
+terminal; on Linux it does, as Zig does.
+
+Daemon cost, 120 s, no client (Go just restarted, Zig up 2 h 17 min):
+
+| host | CPU Go / Zig | RSS Go / Zig |
+|---|---|---|
+| Mac (M1 Pro) | 0.23% / 0.18% | 18.6 / 22.4 MiB |
+| lin-big-omarchy | 0.28% / 0.62% | 23.9 / 18.4 MiB |
+| lin-omarchy | 0.13% / 0.09% | 13.2 / 6.5 MiB |
+
+With a client showing the process and sensors boxes on the Mac: Go 0.78%,
+Zig 0.72%. Binary 4.6 MB (Mac) and 5.4 MB (Linux, cgo for NVML) against
+Zig's 1.4 and 1.8 MB; 27,109 lines (cloc, incl. tests) against Zig's 20,487;
+clean release build 4.0 s against 73.8 s for Zig with empty caches.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

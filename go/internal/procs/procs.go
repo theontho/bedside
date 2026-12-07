@@ -1,0 +1,442 @@
+// Package procs is the process panel's data: the `P` text format (see
+// docs/PROTOCOL.md, `p` / `P`), the Linux /proc and macOS parsers, and the
+// top-N ranking. The scanner that reads the processes is in collect.
+package procs
+
+import (
+	"bytes"
+	"encoding/binary"
+	"math"
+	"sort"
+	"strconv"
+	"strings"
+
+	"vitals/internal/codec"
+	"vitals/internal/sys"
+)
+
+// Sort keys.
+const (
+	KeyCPU = iota
+	KeyMem
+	KeyDisk
+	KeyNet
+	KeyEnergy
+	NKeys
+)
+
+var KeyNames = [NKeys]string{"cpu", "mem", "disk", "net", "energy"}
+
+func KeyName(k int) string {
+	if k >= 0 && k < NKeys {
+		return KeyNames[k]
+	}
+	return "cpu"
+}
+
+func KeyFromName(s string) (int, bool) {
+	for i, n := range KeyNames {
+		if n == s {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// Opt is an optional value (Zig's ?T).
+type Opt struct {
+	V  float64
+	Ok bool
+}
+
+func Some(v float64) Opt { return Opt{v, true} }
+
+// Proc is one process in a scan. Rates are unset when unknown (first scan,
+// or not readable for this process). Zig keeps cpu and watts as f32.
+type Proc struct {
+	Pid    int32
+	CPU    Opt // % of one core (f32 precision)
+	Mem    Opt // bytes
+	Rd, Wr Opt // disk bytes/s
+	Rx, Tx Opt // network bytes/s
+	Watts  Opt // f32 precision
+	Name   string
+}
+
+// SetName keeps at most 32 bytes, cut on a UTF-8 boundary.
+func (p *Proc) SetName(s string) { p.Name = utf8Prefix(s, 32) }
+
+func either(a, b Opt) float64 {
+	if !a.Ok && !b.Ok {
+		return -1
+	}
+	return a.V + b.V
+}
+
+func or1(o Opt) float64 {
+	if o.Ok {
+		return o.V
+	}
+	return -1
+}
+
+// Rank is the value a sort key ranks by (higher first); -1 when unknown.
+func (p *Proc) Rank(k int) float64 {
+	switch k {
+	case KeyMem:
+		return or1(p.Mem)
+	case KeyDisk:
+		return either(p.Rd, p.Wr)
+	case KeyNet:
+		return either(p.Rx, p.Tx)
+	case KeyEnergy:
+		return or1(p.Watts)
+	}
+	return or1(p.CPU)
+}
+
+// TopN returns the indices of the n highest-ranked processes for k (ties:
+// lower pid first).
+func TopN(list []Proc, k, n int) []int {
+	idx := make([]int, len(list))
+	for i := range idx {
+		idx[i] = i
+	}
+	sort.SliceStable(idx, func(a, b int) bool {
+		ra, rb := list[idx[a]].Rank(k), list[idx[b]].Rank(k)
+		if ra != rb {
+			return ra > rb
+		}
+		return list[idx[a]].Pid < list[idx[b]].Pid
+	})
+	return idx[:min(n, len(idx))]
+}
+
+// ---------------------------------------------------------------- Linux parsers
+
+// StatFields are the fields of /proc/<pid>/stat the scanner uses.
+type StatFields struct {
+	Comm     string
+	State    byte
+	Ppid     int32
+	Ticks    uint64 // utime + stime
+	Threads  uint32
+	Start    uint64 // starttime, clock ticks after boot
+	RssPages uint64
+}
+
+func pu(s string) uint64 {
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+// ParseStat parses /proc/<pid>/stat. The command name may hold spaces and
+// parentheses, so the fields start after the last ')'.
+func ParseStat(text []byte) (StatFields, bool) {
+	open := bytes.IndexByte(text, '(')
+	cl := bytes.LastIndexByte(text, ')')
+	if open < 0 || cl < 0 || cl < open || cl+2 > len(text) {
+		return StatFields{}, false
+	}
+	f := strings.FieldsFunc(string(text[cl+1:]), func(r rune) bool { return r == ' ' || r == '\n' })
+	if len(f) < 22 {
+		return StatFields{}, false
+	}
+	st := StatFields{Comm: string(text[open+1 : cl]), State: '?'}
+	if len(f[0]) > 0 {
+		st.State = f[0][0]
+	}
+	if v, err := strconv.ParseInt(f[1], 10, 32); err == nil {
+		st.Ppid = int32(v)
+	}
+	a, b := pu(f[11]), pu(f[12])
+	st.Ticks = a + b
+	if st.Ticks < a {
+		st.Ticks = math.MaxUint64
+	}
+	st.Threads = uint32(min(pu(f[17]), math.MaxUint32))
+	st.Start = pu(f[19])
+	st.RssPages = pu(f[21])
+	return st, true
+}
+
+// ParseIo reads read_bytes and write_bytes from /proc/<pid>/io.
+func ParseIo(text []byte) (uint64, uint64, bool) {
+	var out [2]uint64
+	var ok [2]bool
+	for _, line := range strings.Split(string(text), "\n") {
+		for i, k := range [2]string{"read_bytes:", "write_bytes:"} {
+			if strings.HasPrefix(line, k) {
+				v, err := strconv.ParseUint(strings.Trim(line[len(k):], " \t"), 10, 64)
+				out[i], ok[i] = v, err == nil
+			}
+		}
+	}
+	return out[0], out[1], ok[0] && ok[1]
+}
+
+// ParseStatusUID is the real uid from /proc/<pid>/status.
+func ParseStatusUID(text []byte) (uint32, bool) {
+	for _, line := range strings.Split(string(text), "\n") {
+		if !strings.HasPrefix(line, "Uid:") {
+			continue
+		}
+		f := strings.FieldsFunc(line[4:], func(r rune) bool { return r == ' ' || r == '\t' })
+		if len(f) == 0 {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(f[0], 10, 32)
+		return uint32(v), err == nil
+	}
+	return 0, false
+}
+
+// Cmdline turns /proc/<pid>/cmdline (NUL-separated) into one line of at
+// most max bytes, control characters replaced by spaces.
+func Cmdline(raw []byte, max int) string {
+	s := raw
+	for len(s) > 0 && s[len(s)-1] == 0 {
+		s = s[:len(s)-1]
+	}
+	n := min(len(s), max)
+	b := make([]byte, n)
+	for i, ch := range s[:n] {
+		if ch < 0x20 || ch == 0x7f {
+			ch = ' '
+		}
+		b[i] = ch
+	}
+	return utf8Prefix(string(b), n)
+}
+
+// ProcArgs2 reads a macOS KERN_PROCARGS2 buffer (i32 argc, exec path,
+// NULs, argc strings) into the arguments joined by spaces, at most max bytes.
+func ProcArgs2(raw []byte, max int) string {
+	if len(raw) < 4 {
+		return ""
+	}
+	argc := int32(binary.LittleEndian.Uint32(raw))
+	i := 4
+	for i < len(raw) && raw[i] != 0 {
+		i++
+	}
+	for i < len(raw) && raw[i] == 0 {
+		i++
+	}
+	var b []byte
+	for k := int32(0); k < argc && i < len(raw) && len(b) < max; k++ {
+		if k > 0 {
+			b = append(b, ' ')
+		}
+		for i < len(raw) && raw[i] != 0 && len(b) < max {
+			ch := raw[i]
+			if ch < 0x20 || ch == 0x7f {
+				ch = ' '
+			}
+			b = append(b, ch)
+			i++
+		}
+		i++
+	}
+	return utf8Prefix(string(b), len(b))
+}
+
+// NettopLine parses "name.pid,in,out," from nettop -x -J bytes_in,bytes_out.
+func NettopLine(line string) (pid int32, rx, tx uint64, ok bool) {
+	f := strings.Split(line, ",")
+	if len(f) < 3 {
+		return
+	}
+	dot := strings.LastIndexByte(f[0], '.')
+	if dot < 0 {
+		return
+	}
+	p, err := strconv.ParseInt(f[0][dot+1:], 10, 32)
+	if err != nil {
+		return
+	}
+	r, err1 := strconv.ParseUint(f[1], 10, 64)
+	t, err2 := strconv.ParseUint(f[2], 10, 64)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	return int32(p), r, t, true
+}
+
+// ---------------------------------------------------------------- wire format
+
+// Header holds the header fields of a P answer.
+type Header struct {
+	Sort       int
+	Keys       [NKeys]bool
+	EnergyEst  bool
+	Procs      int
+	Unreadable int
+	Window     float64
+}
+
+// Row is one parsed row.
+type Row struct {
+	Pid                             int32
+	User                            string
+	CPU, Mem, Rd, Wr, Rx, Tx, Watts Opt
+	Name, Args                      string
+}
+
+// Rank is the value a sort key ranks by (higher first); -1 when unknown.
+func (r *Row) Rank(k int) float64 {
+	p := Proc{CPU: r.CPU, Mem: r.Mem, Rd: r.Rd, Wr: r.Wr, Rx: r.Rx, Tx: r.Tx, Watts: r.Watts}
+	return p.Rank(k)
+}
+
+func optNum(s string) Opt {
+	if s == "" || s == "-" {
+		return Opt{}
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsInf(v, 0) || math.IsNaN(v) {
+		return Opt{}
+	}
+	return Some(v)
+}
+
+func atoiU(s string) int {
+	v, err := strconv.ParseUint(s, 10, 63)
+	if err != nil {
+		return 0
+	}
+	return int(v)
+}
+
+// Parse reads a P payload: header lines (key=value) up to an empty line,
+// then one tab-separated row per process (at most max). Unknown header
+// keys and extra columns are ignored.
+func Parse(text string, max int) (Header, []Row) {
+	var h Header
+	lines := strings.Split(text, "\n")
+	i := 0
+	for ; i < len(lines); i++ {
+		line := lines[i]
+		if line == "" {
+			i++
+			break
+		}
+		eq := strings.IndexByte(line, '=')
+		if eq < 0 {
+			continue
+		}
+		k, v := line[:eq], line[eq+1:]
+		switch k {
+		case "sort":
+			h.Sort, _ = KeyFromName(v)
+		case "keys":
+			for _, n := range strings.Split(v, ",") {
+				if kk, ok := KeyFromName(n); ok {
+					h.Keys[kk] = true
+				}
+			}
+		case "energy":
+			h.EnergyEst = v == "est"
+		case "procs":
+			h.Procs = atoiU(v)
+		case "unreadable":
+			h.Unreadable = atoiU(v)
+		case "window":
+			h.Window = optNum(v).V
+		}
+	}
+	var rows []Row
+	for ; i < len(lines) && len(rows) < max; i++ {
+		line := lines[i]
+		if line == "" {
+			continue
+		}
+		f := strings.Split(line, "\t")
+		next := func() string {
+			if len(f) == 0 {
+				return ""
+			}
+			x := f[0]
+			f = f[1:]
+			return x
+		}
+		pid, err := strconv.ParseInt(next(), 10, 32)
+		if err != nil {
+			continue
+		}
+		r := Row{Pid: int32(pid)}
+		r.User = next()
+		r.CPU = optNum(next())
+		r.Mem = optNum(next())
+		r.Rd = optNum(next())
+		r.Wr = optNum(next())
+		r.Rx = optNum(next())
+		r.Tx = optNum(next())
+		r.Watts = optNum(next())
+		r.Name = next()
+		r.Args = next()
+		rows = append(rows, r)
+	}
+	return h, rows
+}
+
+// field writes text with tabs and line breaks replaced (they delimit the format).
+func field(out *codec.Buf, s string) {
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if ch == '\t' || ch == '\n' || ch == '\r' {
+			ch = ' '
+		}
+		out.Byte(ch)
+	}
+}
+
+func num(out *codec.Buf, v Opt, prec int) {
+	if !v.Ok || math.IsInf(v.V, 0) || math.IsNaN(v.V) {
+		out.String("-")
+		return
+	}
+	out.String(sys.ZF(v.V, prec))
+}
+
+// WriteRow writes one row (see Parse for the column order).
+func WriteRow(out *codec.Buf, p *Proc, user, args string) {
+	out.String(strconv.Itoa(int(p.Pid)) + "\t")
+	field(out, user)
+	out.Byte('\t')
+	num(out, p.CPU, 1)
+	out.Byte('\t')
+	num(out, p.Mem, 0)
+	out.Byte('\t')
+	num(out, p.Rd, 0)
+	out.Byte('\t')
+	num(out, p.Wr, 0)
+	out.Byte('\t')
+	num(out, p.Rx, 0)
+	out.Byte('\t')
+	num(out, p.Tx, 0)
+	out.Byte('\t')
+	num(out, p.Watts, 3)
+	out.Byte('\t')
+	field(out, p.Name)
+	out.Byte('\t')
+	field(out, args)
+	out.Byte('\n')
+}
+
+// F32 rounds to float32 precision (Zig stores cpu% and watts as f32).
+func F32(v float64) float64 { return float64(float32(v)) }
+
+func utf8Prefix(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	n := max
+	for n > 0 && s[n]&0xC0 == 0x80 {
+		n--
+	}
+	return s[:n]
+}
