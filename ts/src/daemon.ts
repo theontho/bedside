@@ -254,6 +254,14 @@ export class Daemon {
         proto.end(cl.out, at);
       }
       start += 4 + len;
+      // A client that pipelines requests without reading the answers must
+      // not grow the daemon's memory (hostile-client q-big-answer: 133 ->
+      // 499 MB): once the answers pass the cap, hand them to the socket,
+      // which drops the client at the next one if they stay unread (O3).
+      if (cl.out.len > MAX_OUT) {
+        this.flush(cl);
+        if (cl.dead) return;
+      }
     }
     cl.inb = start === b.length ? Buffer.alloc(0) : Buffer.from(b.subarray(start));
     this.flush(cl);
