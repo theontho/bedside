@@ -134,7 +134,7 @@ Swift uses the same error names.
 |---|---|---|---|
 | source lines (cloc, code only) | 15,638 (main, with inline tests) | 17,656 src + 2,003 tests | 12,684 src + 403 tests |
 | stripped binary, macOS arm64 | 1.05 MB | 330 KB | 889 KB |
-| stripped binary, Linux x86_64 | 1.3 MB (unstripped) | 393 KB | 8.5 MB glibc with static Swift runtime; 9.5 MB static musl; 0.7 MB with the Swift runtime as .so files |
+| stripped binary, Linux x86_64 | 1.3 MB (unstripped) | 393 KB | 8.5 MB glibc with static Swift runtime; 10.0 MB static musl; 0.7 MB with the Swift runtime as .so files |
 
 Linux runtime dependencies of the installed build: libc, libm, libstdc++ and
 libgcc_s. The Swift runtime is linked statically (most of the 8 MB is

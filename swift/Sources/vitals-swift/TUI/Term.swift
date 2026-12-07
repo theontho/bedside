@@ -283,7 +283,9 @@ func installSignals(_ wakeFd: Int32) {
         }
     }
     var act = sigaction()
-    #if os(Linux)
+    #if canImport(Musl)
+    act.__sa_handler.sa_handler = handler
+    #elseif os(Linux)
     act.__sigaction_handler.sa_handler = handler
     #else
     act.__sigaction_u.__sa_handler = handler

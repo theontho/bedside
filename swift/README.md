@@ -64,7 +64,7 @@ though, so NVML (NVIDIA GPU) series are missing; use the glibc build on GPU host
 |---|---|---|
 | glibc, `--static-swift-stdlib` | 8.5 MB | libc, libm, libstdc++, libgcc_s |
 | glibc, dynamic Swift runtime | 0.7 MB | the above plus 8 .so files from the toolchain (libswiftCore, libdispatch and others) |
-| musl, fully static | 9.5 MB | none (no NVML) |
+| musl, fully static | 10.0 MB | none (no NVML) |
 | macOS arm64 | 0.9 MB | system libswiftCore, IOKit, CoreFoundation |
 
 ## Usage
