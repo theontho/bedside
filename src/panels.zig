@@ -83,13 +83,17 @@ pub const State = struct {
     }
 
     /// Ask the daemon for what the visible boxes show: processes every
-    /// sampling interval (at least 2 s), sensors every 5 s. Old daemons (no info key) are
-    /// never asked.
+    /// sampling interval, at least 2 s and at least the daemon's scan
+    /// interval (`interval=` in the P header: 4 s on hosts with many
+    /// processes), sensors every 5 s. Old daemons (no info key) are never
+    /// asked.
     pub fn maybeRequest(p: *State, cn: *proto.Conn, info: *const tui.Info, interval_s: u32) void {
         const now = sys.monoNs();
         // the first answer after a pause has no rates (window=0): ask again in 1 s
-        // (the daemon rescans at most every 2 s, so asking faster gains nothing)
-        const every: u64 = if (p.have_procs and p.hdr.window == 0) std.time.ns_per_s else @as(u64, @max(interval_s, 2)) * std.time.ns_per_s;
+        // (the daemon rescans at most every `interval` s, so asking faster
+        // gains nothing)
+        const scan_s: u64 = if (p.hdr.interval >= 1 and p.hdr.interval <= 60) @intFromFloat(p.hdr.interval) else 0;
+        const every: u64 = if (p.have_procs and p.hdr.window == 0) std.time.ns_per_s else @max(@as(u64, interval_s), 2, scan_s) * std.time.ns_per_s;
         if (p.want_procs and supportsProcs(info) and (p.p_req_ns == 0 or now -| p.p_req_ns >= every)) {
             p.p_req_ns = now;
             var b: [16]u8 = undefined;
@@ -109,14 +113,22 @@ pub const State = struct {
     }
 
     /// Standalone TUI: the same answers from an in-process scanner and collector.
-    pub fn localRefresh(p: *State, gpa: Allocator, sc: *procs.Scanner, col: anytype, sample: anytype, cpu_w: ?f64) void {
+    pub fn localRefresh(p: *State, gpa: Allocator, sc: *procs.Scanner, pw: *procs.PowerMean, col: anytype, sample: anytype, cpu_w: ?f64) void {
         var b = codec.Buf.init(gpa);
         defer b.deinit();
         if (p.want_procs) {
             if (p.key == .net) sc.wantNet(sys.monoNs());
-            sc.scan(sys.monoNs(), cpu_w);
-            sc.write(&b, .{ .key = p.key, .n = p.wantRows() }) catch return;
-            p.onProcs(gpa, b.items());
+            // every refresh on small hosts (as before); at the long period
+            // on hosts with many processes, re-sorting the last scan in
+            // between when the key or the scroll position changed
+            const now0 = sys.monoNs();
+            const scan = sc.period_ns <= procs.period_small_ns or sc.window_s == 0 or sc.due(now0, 100 * std.time.ns_per_ms);
+            if (scan) sc.scan(now0, pw.take(cpu_w));
+            if (scan or p.p_req_ns == 0) {
+                p.p_req_ns = now0;
+                sc.write(&b, .{ .key = p.key, .n = p.wantRows() }) catch return;
+                p.onProcs(gpa, b.items());
+            }
         }
         const now = sys.monoNs();
         if (p.want_sensors and (p.s_req_ns == 0 or now -| p.s_req_ns >= 5 * std.time.ns_per_s)) {

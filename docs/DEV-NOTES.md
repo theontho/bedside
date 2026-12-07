@@ -174,6 +174,24 @@ estimate without hash lookups. Read syscalls per 2 s on gpu-box went from
 parity/REPORT.md). The answers are byte-identical: old and new scanners
 over the same mutating fake `/proc` give the same `P` payloads.
 
+Branch zig-fixes3 halves the scan rate on hosts with many processes,
+since the per-process kernel cost cannot be cut further: the daemon scans
+every 2 s up to about 1,000 processes and every 4 s above (constants in
+src/procs.zig: 4 s when a scan sees more than 1,100, 2 s again below
+900, decided from the last scan so it does not flap). A first scan
+without rates is followed by one 2 s later, so opening the box shows
+rates as soon as before. Rates were already per second of the time
+between scans; the Linux energy split now takes the mean package power
+over that window instead of the last sample. The `P` header says
+`interval=` and the TUI asks no more often than that, which also halves
+the cost of building answers (`/proc/<pid>/status` per row). gpu-box
+(2,200 to 2,500 processes, loaded, 120 s side by side): panels-open daemon
+CPU fell from 1.32-1.33% of a core to 0.82-0.86%; above the idle 0.23 to
+0.24% the panel's cost fell by about 45% (what is left includes serving
+the TUI's live frames every second, which the period does not change).
+nas (420 processes), the Mac (900) and gpu-box itself at 550 processes
+are unchanged (table in parity/REPORT.md).
+
 On macOS the scan is one `proc_pid_rusage` per pid (4.6 us each at 884
 pids, about a third of them other users' and unreadable) and a 70-row
 answer is 1.5 ms; nothing was changed. Sorting by network runs

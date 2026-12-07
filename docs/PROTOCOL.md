@@ -61,12 +61,16 @@ Clients of an older daemon simply show no process or sensors box.
 ### Processes (`p` → `P`)
 
 The daemon reads processes only while someone asks: a `p` request starts a
-10-second window in which the daemon rescans every 2 s (rates are averaged
-over that window); after it the daemon stops reading `/proc` (or
-`proc_pid_rusage`) altogether. Asking more often than every 2 s returns the
-same scan. The first answer
+10-second window in which the daemon rescans every 2 s, or every 4 s on a
+host with many processes (rates are averaged over the time between two
+scans); after it the daemon stops reading `/proc` (or `proc_pid_rusage`)
+altogether. The period follows the last scan's process count with
+hysteresis: it becomes 4 s when a scan sees more than 1,100 processes and
+2 s again when one sees fewer than 900. The answer says which (`interval=`).
+Asking more often than that returns the same scan. The first answer
 after a pause has no rates yet (`window=0`, rate columns `-`); ask again a
-second later. Process data is **live only**: nothing is stored.
+second later (the scan after it comes at most 2 s later, whatever the
+period). Process data is **live only**: nothing is stored.
 
 `P` is text. Header lines `key=value` up to an empty line (unknown keys must
 be ignored), then one row per process, tab-separated, sorted by the key
@@ -81,6 +85,9 @@ energy=est|measured            measured: macOS per-process energy (rusage ri_ene
 procs=412                      processes seen
 unreadable=3                   processes whose counters could not be read (other users' on macOS)
 window=2.00                    seconds the rates are averaged over (0: first scan, no rates)
+interval=2                     seconds between the daemon's scans now (2, or 4 above ~1,000
+                               processes); clients need not ask more often. Absent from
+                               older daemons: assume 2
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
 ```

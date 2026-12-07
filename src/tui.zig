@@ -284,6 +284,8 @@ const Local = struct {
     col: collect.Collector,
     sample: series.Sample,
     procs: procs_mod.Scanner,
+    /// CPU package power since the last process scan (energy split)
+    procs_w: procs_mod.PowerMean = .{},
 };
 
 pub const Style_ = enum { classic, btop };
@@ -875,6 +877,7 @@ pub const App = struct {
         l.col = try collect.Collector.init(app.gpa, &l.reg);
         l.sample = series.Sample.init(app.gpa);
         l.procs = procs_mod.Scanner.init(app.gpa);
+        l.procs_w = .{};
         app.local = l;
         app.interval_s = app.cfg.interval;
         var ib = codec.Buf.init(app.gpa);
@@ -925,7 +928,8 @@ pub const App = struct {
         const l = app.local orelse return;
         if (!app.pv.want_procs and !app.pv.want_sensors) return;
         const cpu_w = app.dir.get("p.pkg") orelse app.dir.get("p.apu.cpu");
-        app.pv.localRefresh(app.gpa, &l.procs, &l.col, &l.sample, cpu_w);
+        if (app.pv.want_procs) l.procs_w.add(cpu_w);
+        app.pv.localRefresh(app.gpa, &l.procs, &l.procs_w, &l.col, &l.sample, cpu_w);
     }
 
     /// Which boxes the btop layout has for this host.
