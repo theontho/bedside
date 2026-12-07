@@ -191,7 +191,35 @@ table shows.
 
 ## Storage size
 
-<!--STORAGE-->
+A Rust daemon and a Zig daemon ran side by side on the same host, each
+sampling the same machine at the same rate. The sizes below are the sealed
+**full** hour 18:00–19:00 on 2026-12-06, every slot present:
+
+| | Rust | Zig | difference |
+|---|---|---|---|
+| gpu-box raw hour, 62 series × 3600 slots | 129 912 B | 129 788 B | +0.10% |
+| mac raw hour, 50 series × 1800 slots | 55 272 B | 55 238 B | +0.06% |
+| **gpu-box raw per day** | **3.12 MB** | 3.11 MB | |
+| **mac raw per day** | **1.33 MB** | 1.33 MB | |
+| gpu-box 1m tier per day (scaled from 86 buckets: 18 889 B / 18 880 B) | ≈316 KB | ≈316 KB | |
+| mac 1m tier per day (scaled from 85 buckets: 12 620 B / 12 635 B) | ≈214 KB | ≈214 KB | |
+
+Why the bytes differ by a fraction of a percent:
+
+- The encoders are identical: `recode` of every Zig chunk gives the same
+  bytes, and both importers write identical files from the same input.
+- The difference is in the *values*. Each daemon samples at its own instant
+  within the same second, and on a loaded box rates such as disk and network
+  traffic and `forks` differ between those two reads. Noisy series take 8 to
+  15 bits per value, so small differences in noise give small differences
+  in size, in both directions: the partial 17:00 hour on gpu-box came out
+  64 621 B for Rust against 64 643 B for Zig.
+
+The gpu-box daemons in this run registered 62 series at start (no `c.N` until
+the first stat parse, and fewer devices than the 74 of `bench-sample`). The
+Zig DEV-NOTES figure of about 3.3 MB/day was for 74 series, so it is
+consistent. The projection for the tiers matches the Zig notes, because the
+format is the same.
 
 ## Bugs found while writing vitals-rs, and how
 

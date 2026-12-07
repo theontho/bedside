@@ -17,7 +17,42 @@ Hosts:
   batch jobs.
 - **nas:** a Ryzen 5 PRO 5350GE APU with ZFS.
 
-<!--HEADLINE-->
+## Headline
+
+| | vitals (Zig 0.17.1) | vitals-rs (Rust 1.96.1) |
+|---|---|---|
+| lines of code (`src/`, with tests) | 10 852 | 12 819 |
+| unit tests | 33 | 50 |
+| third-party dependencies | 0 | 2 direct, 5 crates total (`libc`, `lzma-rs` → `byteorder`, `crc`, `crc-catalog`) |
+| `unsafe` blocks | n/a (no such keyword) | 97, all at the C boundary (64 of them macOS frameworks) |
+| clean release build, mac | 15.4 s (ReleaseSafe) | 13.2 s (fat LTO), 3.9 s (no LTO) |
+| clean debug build, mac | 6.9 s | 1.9 s |
+| compiler peak RSS | 160–330 MB | 250–510 MB |
+| release binary, mac / Linux x86_64 | 822 KB / 1.05 MB | 838 KB / 1.09 MB |
+| daemon CPU, gpu-box (1 s, job tracking) | 0.16% | 0.15% |
+| daemon CPU, nas (1 s) | 0.093% | 0.094% |
+| daemon CPU, mac (2 s) | 0.085% | 0.083% |
+| daemon RSS, gpu-box / mac | 13.2 / 11.2 MB | 13.4 / 11.3 MB |
+| TUI on its daemon, CPU / RSS, gpu-box | 0.024% / 3.4 MB | 0.032% / 4.0 MB |
+| per-sample cost, gpu-box (CPU) | 514–567 µs | 551–575 µs |
+| raw storage per day, gpu-box / mac (same hour, side by side) | 3.11 / 1.33 MB | 3.12 / 1.33 MB |
+| chunk bytes for the same values | — | byte-identical |
+| panics found by fuzzing (chunk decoder) | 0 in 200 000 | 0 in 200 000 |
+| panics found on corrupt WAL / import input | 2 (integer overflow) | 0 |
+| agent effort to write it | about 284 tool calls, 1 h 56 min, 124k subagent tokens | see below |
+
+Both implementations meet the footprint targets, and they are
+indistinguishable in CPU, memory and storage. Zig ran all measurements at
+9724d45, built ReleaseSafe; the Rust release profile keeps overflow checks
+on.
+
+Effort for vitals-rs: about 280 tool calls in total (about 140 in the
+coordinating session, about 140 across three parallel forks for the macOS
+collector, the TUI and the Linux collector with jobs) and about 525k
+subagent tokens. It took about 2 hours of wall time, including an
+hour-long wait for sealed full-hour chunks. A port with a working reference
+and a spec is not a fair comparison with writing the original: the hard
+design decisions had already been made.
 
 ## Interoperability (verified)
 
