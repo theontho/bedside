@@ -169,7 +169,8 @@ layout is still there: `b` toggles it, or start with `--style classic` or
 `style = "classic"` in the config. It adapts to the pane it is in: under 24
 rows the boxes sit side by side in one row (a bottom pane, the footer goes
 under 12 rows), under 6 rows it becomes unboxed CPU/RAM/GPU lines, and
-narrow panes stack the boxes (a sidebar works down to 16 columns). Linux
+narrow panes stack the boxes (a sidebar works down to 16 columns; under
+40 columns each box keeps only its top rule and title, no sides or bottom). Linux
 memory is labelled used/kernel/zram/cache/free/avail, macOS app/wired/
 comp/cache/free. The btop view has:
 

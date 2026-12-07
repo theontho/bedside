@@ -338,9 +338,19 @@ const Reg = struct {
 };
 
 /// Box frame in `col` (rounded corners unless btop.conf says otherwise).
+/// Skinny terminals (under 40 columns): boxes keep only their top rule with
+/// its tags ("──┐¹cpu┌──── ↯15W ──"); no sides or bottom, so the content gets
+/// the full width and one more row.
+var bare = false;
+pub const bare_below: usize = 40;
+
 fn frame(s: *Screen, r: Rect, col: Ink) void {
     const g = Reg{ .s = s, .r = r };
     if (r.w < 2 or r.h < 2) return;
+    if (bare) {
+        for (0..r.w) |x| g.put(x, 0, 0x2500, st(col));
+        return;
+    }
     const b = st(col);
     const rd = btheme.opts.rounded;
     g.put(0, 0, if (rd) 0x256D else 0x250C, b);
@@ -364,6 +374,7 @@ fn box(s: *Screen, r: Rect, col: Ink, num: []const u8, title: []const u8) Reg {
     if (r.w < 4 or r.h < 2) return g.sub(0, 0, 0, 0);
     frame(s, r, col);
     _ = tag(s, r, 2, 0, col, &.{ .{ .t = num, .st = hiSt() }, .{ .t = title, .st = titleSt() } }, false);
+    if (bare) return g.sub(0, 1, r.w, r.h - 1);
     return g.sub(1, 1, r.w - 2, r.h - 2);
 }
 
@@ -527,6 +538,7 @@ pub fn draw(app: *App) void {
     // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
     _ = ng;
     const p = plan(s.w, s.h, false, has_power);
+    bare = s.w < bare_below and p.kind == .narrow;
     if (p.kind == .ticker) return drawTicker(app);
     cpuBox(app, p.cpu, p.kind == .narrow or (p.kind == .strip and p.cpu.w < 90));
     if (p.mem.h > 0) memBox(app, p.mem);
@@ -542,6 +554,7 @@ pub fn draw(app: *App) void {
 fn drawLoading(app: *App, msg: []const u8) void {
     const s = &app.scr;
     const p = plan(s.w, s.h, false, false);
+    bare = s.w < bare_below and p.kind == .narrow;
     if (p.kind == .ticker) {
         _ = s.text(0, 0, app.hostName(), titleSt(), s.w);
         if (s.h > 1) _ = s.text(0, 1, msg, plain, s.w);
@@ -821,7 +834,7 @@ fn cpuBox(app: *App, r: Rect, narrow: bool) void {
         var tb2: [24]u8 = undefined;
         var zb: [80]u8 = undefined;
         const zl = fmt(&zb, "{s} → {s} ({s})", .{ sys.fmtLocal(&tb1, app.z.start)[5..], sys.fmtLocal(&tb2, app.z.end)[5..], app.z.tier[0..app.z.tier_len] });
-        _ = tag(s, r, 2, r.h - 1, col, &.{.{ .t = zl, .st = warnSt() }}, true);
+        if (!bare) _ = tag(s, r, 2, r.h - 1, col, &.{.{ .t = zl, .st = warnSt() }}, true);
     }
     const nc = countCores(app);
     var gr: [tui.max_gpus]GpuRow = undefined;
@@ -1253,7 +1266,7 @@ fn memBox(app: *App, r: Rect) void {
     if (in.r.w < 8 or in.r.h == 0) return;
     if (d.get("psi.mem")) |pm| if (pm >= 1) {
         var pb: [64]u8 = undefined;
-        borderText(s, r, 2, r.h - 1, fmt(&pb, " memory pressure {d:.0}% stalled · io {d:.0}% ", .{ pm, d.get("psi.io") orelse 0 }), warnSt());
+        if (!bare) borderText(s, r, 2, r.h - 1, fmt(&pb, " memory pressure {d:.0}% stalled · io {d:.0}% ", .{ pm, d.get("psi.io") orelse 0 }), warnSt());
     };
     const total = d.get("mem.total") orelse {
         _ = in.text(0, 0, "no memory data", plain);
@@ -1691,7 +1704,7 @@ fn netBox(app: *App, r: Rect) void {
             var a2: [24]u8 = undefined;
             var tl: [80]u8 = undefined;
             const t = fmt(&tl, "tailscale ▼{s} ▲{s}", .{ rateStr(&a1, ts_rx orelse 0), rateStr(&a2, ts_tx orelse 0) });
-            _ = tagR(s, r, r.w - 1, r.h - 1, col, &.{.{ .t = t, .st = gtext() }}, true);
+            if (!bare) _ = tagR(s, r, r.w - 1, r.h - 1, col, &.{.{ .t = t, .st = gtext() }}, true);
         }
     }
     const der = app.derive(&app.dir);
@@ -1903,8 +1916,9 @@ test "btop layout writes stay inside their boxes at every size" {
             try testing.expectEqual(@as(usize, 0), app.scr.clipped);
             // the CPU box has its rounded corner and the last row is used
             // (footer, or a box bottom in short panes); the ticker is unboxed
-            if (sz[1] >= 6) try testing.expectEqual(@as(u21, 0x256D), app.scr.back[0].ch);
-            if (sz[1] >= 6) try testing.expect(app.scr.back[(sz[1] - 1) * sz[0]].ch != ' ');
+            const want: u21 = if (sz[0] < bare_below and sz[1] >= 6 and plan(sz[0], sz[1], false, true).kind == .narrow) 0x2500 else 0x256D;
+            if (sz[1] >= 6) try testing.expectEqual(want, app.scr.back[0].ch);
+            if (sz[1] >= 6 and sz[0] >= bare_below) try testing.expect(app.scr.back[(sz[1] - 1) * sz[0]].ch != ' ');
         }
     }
 }
