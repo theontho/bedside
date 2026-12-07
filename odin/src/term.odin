@@ -124,6 +124,16 @@ scr_resize :: proc(s: ^Screen, w, h: int) {
 	scr_clear(s)
 }
 
+// A grid that is drawn into but never flushed (the host view's page taller
+// than the window): no front buffer, no output buffer.
+scr_resize_grid :: proc(s: ^Screen, w, h: int) {
+	if w == s.w && h == s.h && s.back != nil do return
+	delete(s.back)
+	s.back = make([]Cell, w * h)
+	s.w = w
+	s.h = h
+}
+
 scr_destroy :: proc(s: ^Screen) {
 	delete(s.back)
 	delete(s.front)
@@ -234,11 +244,26 @@ scr_flush :: proc(s: ^Screen, fd: posix.FD) -> int {
 	return p
 }
 
+// Mouse reporting: button presses and releases (1000), motion while a button
+// is held (1002, touch drags), SGR coordinates (1006: no 223-column limit,
+// releases say which button). Wheel and swipe arrive as buttons 64/65.
+MOUSE_ON :: "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+MOUSE_OFF :: "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
+SCREEN_ON :: "\x1b[?1049h\x1b[?25l"
+SCREEN_OFF :: "\x1b[0m\x1b[?25h\x1b[?1049l"
+
 Term :: struct {
-	fd_in:  posix.FD,
-	fd_out: posix.FD,
-	saved:  posix.termios,
-	have:   bool,
+	fd_in:        posix.FD,
+	fd_out:       posix.FD,
+	// the terminal's mode before enter (restored by leave)
+	saved:        posix.termios,
+	have:         bool,
+	// mouse reporting wanted (the TUI: on unless --no-mouse or mouse = false)
+	mouse:        bool,
+	// mouse reporting is on now (leave turns it off)
+	mouse_active: bool,
+	// in the alternate screen with the raw mode set
+	active:       bool,
 }
 
 term_enter :: proc(t: ^Term) {
@@ -247,18 +272,58 @@ term_enter :: proc(t: ^Term) {
 		if posix.tcgetattr(t.fd_in, &tio) == .OK {
 			t.saved = tio
 			t.have = true
-			tio.c_lflag -= {.ICANON, .ECHO}
-			tio.c_cc[.VMIN] = 1
-			tio.c_cc[.VTIME] = 0
-			posix.tcsetattr(t.fd_in, .TCSAFLUSH, &tio)
 		}
 	}
-	write_str(t.fd_out, "\x1b[?1049h\x1b[?25l")
+	term_enter_tty(t, bool(posix.isatty(t.fd_out)))
 }
 
-term_leave :: proc(t: ^Term) {
-	write_str(t.fd_out, "\x1b[0m\x1b[?25h\x1b[?1049l")
+// Raw mode, alternate screen, hidden cursor and (on a terminal, when wanted)
+// mouse reporting. Also used on SIGCONT: the saved mode stays the one from
+// before the first enter.
+term_enter_tty :: proc "contextless" (t: ^Term, out_tty: bool) {
+	if t.have {
+		tio := t.saved
+		tio.c_lflag -= {.ICANON, .ECHO}
+		tio.c_cc[.VMIN] = 1
+		tio.c_cc[.VTIME] = 0
+		posix.tcsetattr(t.fd_in, .TCSAFLUSH, &tio)
+	}
+	b: [64]u8
+	n := copy(b[:], SCREEN_ON)
+	t.mouse_active = t.mouse && out_tty
+	if t.mouse_active do n += copy(b[n:], MOUSE_ON)
+	t.active = true
+	raw_write_all(t.fd_out, b[:n])
+}
+
+// Undo enter: mouse reporting off first (so a terminal never stays in mouse
+// mode), then the main screen, the cursor and the saved mode.
+// Async-signal-safe (write and tcsetattr only): also used from the signal
+// and panic paths.
+term_leave :: proc "contextless" (t: ^Term) {
+	if !t.active do return
+	b: [64]u8
+	n := 0
+	if t.mouse_active do n = copy(b[:], MOUSE_OFF)
+	n += copy(b[n:], SCREEN_OFF)
+	raw_write_all(t.fd_out, b[:n])
+	t.mouse_active = false
+	t.active = false
 	if t.have do posix.tcsetattr(t.fd_in, .TCSAFLUSH, &t.saved)
+}
+
+// write(2) until done or an error; no allocation, signal-safe.
+raw_write_all :: proc "contextless" (fd: posix.FD, data: []u8) {
+	d := data
+	for len(d) > 0 {
+		n := posix.write(fd, raw_data(d), c.size_t(len(d)))
+		if n < 0 {
+			if posix.errno() == .EINTR do continue
+			return
+		}
+		if n == 0 do return
+		d = d[n:]
+	}
 }
 
 @(private = "file")

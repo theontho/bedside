@@ -1038,7 +1038,7 @@ test_tui_hostile_names_and_info :: proc(t: ^testing.T) {
 	h.state = .Live
 	for sz in sizes {
 		scr_resize(&app.scr, sz[0], sz[1])
-		fleet_draw(f, &app.scr, "")
+		fleet_draw(f, &app.scr, "", nil)
 	}
 }
 
