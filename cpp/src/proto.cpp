@@ -187,7 +187,11 @@ void Conn::close() {
     start_ = 0;
 }
 
-Result<> Conn::send(std::string_view bytes) { return write_all(fd_.get(), bytes); }
+Result<> Conn::send(std::string_view bytes) {
+    auto rc = write_all(fd_.get(), bytes);
+    if (!rc) broken_ = true;
+    return rc;
+}
 
 std::optional<Frame> Conn::poll() {
     const size_t avail = in_.size() - start_;

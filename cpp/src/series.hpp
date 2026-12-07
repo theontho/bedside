@@ -49,7 +49,7 @@ struct Sample {
     [[nodiscard]] int64_t get(uint32_t id) const { return id < vals.size() ? vals[id] : kMissing; }
 };
 
-enum class Unit { Pct, MiB, KiBps, Watts, Celsius, Count, MHz, Load, Ratio, MBytes, None };
+enum class Unit { Pct, MiB, KiBps, Watts, Celsius, Count, MHz, Load, Ratio, MBytes, Rpm, None };
 Unit unit_of(std::string_view name);
 std::string_view unit_suffix(Unit u);
 // Default "% time above" threshold for summary.

@@ -10,11 +10,12 @@
 // more of their path ("a-data", "b-data"); a label, once given to a
 // filesystem, is kept while the daemon runs.
 //
-// Differences from Zig (deliberate): mount paths, keys and device lists are
-// not cut at 1024 / 96 bytes, /run/udev records are read whole (Zig: 4 KiB),
-// a "-N" suffix is never dropped for a long label (Zig keeps the clashing
-// label when "<80-byte label>-N" does not fit its buffer), and block-size
-// products saturate.
+// As Zig main (0d0eb43): mount paths that do not fit in 1024 bytes are
+// skipped (cut, statfs would measure another directory), udev records and
+// disk lists have no size limit, a "-N" suffix cuts the label so the whole
+// fits in 80 bytes, and filesystems left with the same label are numbered
+// data, data-2, data-3. Block-size products saturate (Zig: they cannot
+// overflow on real filesystems).
 #include "fs.hpp"
 
 #include <sys/mount.h>
@@ -34,7 +35,8 @@ namespace {
 
 constexpr size_t kMaxFs = 32;
 constexpr size_t kMaxMounts = 512;
-constexpr size_t kLabelMax = 80;  // Zig's label buffer
+constexpr size_t kLabelMax = 80;  // fs.<label>.used must stay a short series name
+constexpr size_t kPathMax = 1024;
 constexpr uint64_t kRefreshNs = 30ULL * 1'000'000'000;
 constexpr uint64_t kMinSize = uint64_t{1} << 30;
 
@@ -108,6 +110,12 @@ std::string fs_detail::unescape_mount(std::string_view s) {
     return out;
 }
 
+std::string fs_detail::suffixed(std::string_view base, size_t k) {
+    const std::string suf = std::format("-{}", k);
+    std::string out(base.substr(0, std::min(base.size(), kLabelMax - suf.size())));
+    return out + suf;
+}
+
 namespace {
 
 // Picks sharing a label take one more path component each round ("data" ->
@@ -127,10 +135,16 @@ void unique_labels(std::vector<Pick>& ps) {
         for (size_t i = 0; i < ps.size(); i++)
             if (hit[i]) ps[i].label = label_for(ps[i].mount, depth);
     }
+    // still equal (the same path): the first keeps the label, the others get
+    // -2, -3, ... in order ("data", "data-2", "data-3")
     for (size_t i = 0; i < ps.size(); i++) {
-        size_t k = 2;
-        for (size_t q = 0; q < i; q++)
-            if (ps[i].label == ps[q].label) ps[i].label = std::format("{}-{}", ps[i].label, k++);
+        const std::string base = ps[i].label;
+        auto taken = [&](std::string_view l) {
+            for (size_t q = 0; q < i; q++)
+                if (ps[q].label == l) return true;
+            return false;
+        };
+        for (size_t k = 2; taken(ps[i].label); k++) ps[i].label = suffixed(base, k);
     }
 }
 
@@ -179,16 +193,15 @@ std::vector<Pick> fs_detail::pick_all(const std::vector<Mnt>& mnts) {
 
 namespace {
 
-#if VITALS_LINUX
 constexpr std::string_view kLinuxTypes[] = {"ext2", "ext3",  "ext4",    "xfs",  "btrfs", "f2fs", "bcachefs", "zfs",
                                             "ntfs3", "ntfs", "exfat",   "fuseblk", "vfat", "jfs", "reiserfs"};
 
-std::vector<Mnt> list_linux() {
+}  // namespace
+
+// The filesystems of a /proc/self/mounts text, measured with `statfs_fn`.
+std::vector<Mnt> fs_detail::parse_mounts(std::string_view text, const StatfsFn& statfs_fn) {
     std::vector<Mnt> out;
-    // the mount table can be large (containers, snaps): read it whole
-    auto text = read_file("/proc/self/mounts");
-    if (!text) return out;
-    Lines lines(*text);
+    Lines lines(text);
     while (auto line = lines.next()) {
         if (out.size() == kMaxMounts) break;
         Split it(*line, ' ');
@@ -207,23 +220,52 @@ std::vector<Mnt> list_linux() {
         for (auto t : kLinuxTypes)
             if (t == ty) ok = true;
         if (!ok) continue;
+        // a path too long to keep is skipped: cut, statfs would measure
+        // another directory (or fail)
         std::string mnt = unescape_mount(mnt_esc);
-        struct statfs st {};
-        if (::statfs(mnt.c_str(), &st) != 0) continue;
-        uint64_t bs = st.f_frsize > 0 ? static_cast<uint64_t>(st.f_frsize) : static_cast<uint64_t>(st.f_bsize);
+        if (mnt.size() > kPathMax) continue;
+        auto st = statfs_fn(mnt);
+        if (!st) continue;
+        const uint64_t bs = st->frsize > 0 ? st->frsize : st->bsize;
         bool zfs = ty == "zfs";
         std::string_view key = dev;
         if (zfs) key = dev.substr(0, dev.find('/'));
+        if (key.size() > kPathMax) continue;
         Mnt m;
         m.key = std::string(key);
         m.mount = std::move(mnt);
         m.zfs = zfs;
-        m.size = mulu(st.f_blocks, bs);
-        m.avail = mulu(st.f_bavail, bs);
-        m.used = mulu(subs(st.f_blocks, st.f_bfree), bs);
+        m.size = mulu(st->blocks, bs);
+        m.avail = mulu(st->bavail, bs);
+        m.used = mulu(subs(st->blocks, st->bfree), bs);
         out.push_back(std::move(m));
     }
     return out;
+}
+
+bool fs_detail::zfs_member_of(std::string_view text, std::string_view pool) {
+    bool type_ok = false, label_ok = false;
+    Split it(text, '\n');
+    while (auto line = it.next()) {
+        if (*line == "E:ID_FS_TYPE=zfs_member") type_ok = true;
+        if (line->starts_with("E:ID_FS_LABEL=") && line->substr(14) == pool) label_ok = true;
+    }
+    return type_ok && label_ok;
+}
+
+namespace {
+
+#if VITALS_LINUX
+std::vector<Mnt> list_linux() {
+    // the mount table can be large (containers, snaps): read it whole
+    auto text = read_file("/proc/self/mounts");
+    if (!text) return {};
+    return parse_mounts(*text, [](const std::string& path) -> std::optional<Space> {
+        struct statfs st {};
+        if (::statfs(path.c_str(), &st) != 0) return std::nullopt;
+        return Space{static_cast<uint64_t>(st.f_bsize), static_cast<uint64_t>(st.f_frsize), static_cast<uint64_t>(st.f_blocks),
+                     static_cast<uint64_t>(st.f_bfree), static_cast<uint64_t>(st.f_bavail)};
+    });
 }
 
 // Append the whole disk of block device `name` (a partition's parent).
@@ -268,14 +310,12 @@ std::string linux_devs(const std::string& key, bool zfs) {
     if (zfs) {
         auto names = list_dir("/sys/class/block");
         if (!names) return out;
-        const std::string want = "E:ID_FS_LABEL=" + key + "\n";
         for (const auto& name : *names) {
             auto dev = read_small("/sys/class/block/" + name + "/dev", 32);
             if (!dev) continue;
             auto text = read_file("/run/udev/data/b" + *dev, size_t{1} << 20);
             if (!text) continue;
-            if (text->find("E:ID_FS_TYPE=zfs_member\n") == std::string::npos) continue;
-            if (text->find(want) == std::string::npos) continue;
+            if (!zfs_member_of(*text, key)) continue;
             add_disk(out, name);
         }
         return out;
@@ -377,7 +417,7 @@ struct Fs::Impl {
                 // a label taken by an earlier filesystem (one that went away
                 // or was relabelled) gets a numeric suffix
                 std::string label = pk.label;
-                for (size_t k = 2; label_used(label); k++) label = std::format("{}-{}", pk.label, k);
+                for (size_t k = 2; label_used(label); k++) label = suffixed(pk.label, k);
                 Entry ne;
                 ne.key = pk.key;
                 ne.label = label;

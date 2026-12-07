@@ -15,6 +15,7 @@
 #include <ctime>
 
 #include "btheme.hpp"
+#include "cli.hpp"
 #include "collect.hpp"
 #include "fleet.hpp"
 #include "tui_app.hpp"
@@ -1137,48 +1138,9 @@ void run(App& app) {
 
 // ------------------------------------------------------------ dump
 
-// std.fmt.parseInt(usize, s, 10): optional sign, '_' between digits; the
-// error names are what Zig prints when tui.main returns them.
-std::expected<uint64_t, std::string_view> zig_parse_usize(std::string_view s) {
-    bool neg = false;
-    if (!s.empty() && (s[0] == '+' || s[0] == '-')) {
-        neg = s[0] == '-';
-        s.remove_prefix(1);
-    }
-    if (s.empty() || s.front() == '_' || s.back() == '_') return std::unexpected("InvalidCharacter");
-    uint64_t x = 0;
-    for (char c : s) {
-        if (c == '_') continue;
-        if (c < '0' || c > '9') return std::unexpected("InvalidCharacter");
-        auto dg = static_cast<uint64_t>(c - '0');
-        if (neg) {
-            if (dg != 0 || x != 0) return std::unexpected("Overflow");
-            continue;
-        }
-        if (x > (UINT64_MAX - dg) / 10) return std::unexpected("Overflow");
-        x = x * 10 + dg;
-    }
-    return x;
-}
-
-// "WxH" as Zig's dump reads it; at most 900x1000 (Zig 627a5cd).
-std::expected<std::pair<size_t, size_t>, std::string_view> parse_size(std::string_view spec) {
-    size_t x = spec.find('x');
-    if (x == std::string_view::npos) return std::unexpected("BadSize");
-    auto w = zig_parse_usize(spec.substr(0, x));
-    if (!w) return std::unexpected(w.error());
-    auto h = zig_parse_usize(spec.substr(x + 1));
-    if (!h) return std::unexpected(h.error());
-    if (*w > 900 || *h > 1000) return std::unexpected("BadSize");
-    return std::pair<size_t, size_t>{*w, *h};
-}
-
 int dump(App& app, std::string_view spec, bool ansi) {
-    auto sz = parse_size(spec);
-    if (!sz) {
-        eprint("error: {}\n", sz.error());  // as Zig's main returning the error
-        return 1;
-    }
+    auto sz = parse_dump_size(spec);
+    if (!sz) return 2;  // checked by main
     auto [w, h] = *sz;
     app.scr.resize(w, h);
     if (!app.show_fleet) connect_host(app);

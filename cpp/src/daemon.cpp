@@ -38,41 +38,125 @@ const char* check_query(int64_t start, int64_t stop, uint32_t step, std::span<co
     return nullptr;
 }
 
+// ------------------------------------------------------------------ clients
+
+namespace daemon_detail {
+
+bool add_client(std::vector<std::unique_ptr<Client>>& clients, Fd fd, bool tcp, uint64_t now) {
+    reap(clients);
+    if (clients.size() >= kMaxClients) {
+        // the longest-idle client without a subscription makes room
+        size_t best = clients.size();
+        for (size_t i = 0; i < clients.size(); i++) {
+            if (clients[i]->subscribed) continue;
+            if (best == clients.size() || clients[i]->active_ns < clients[best]->active_ns) best = i;
+        }
+        if (best == clients.size()) return false;  // fd closed by its destructor
+        clients[best] = std::move(clients.back());
+        clients.pop_back();
+    }
+    ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
+    ::fcntl(fd.get(), F_SETFL, ::fcntl(fd.get(), F_GETFL) | O_NONBLOCK);
+    auto c = std::make_unique<Client>();
+    c->fd = std::move(fd);
+    c->tcp = tcp;
+    c->active_ns = now;
+    clients.push_back(std::move(c));
+    return true;
+}
+
+void sweep_idle(std::vector<std::unique_ptr<Client>>& clients, uint64_t now) {
+    for (auto& c : clients)
+        if (!c->subscribed && now - std::min(now, c->active_ns) >= kIdleNs) c->dead = true;
+}
+
+void reap(std::vector<std::unique_ptr<Client>>& clients) {
+    // swap-remove, as Zig: the order of clients is not meaningful
+    for (size_t i = 0; i < clients.size();) {
+        if (clients[i]->dead) {
+            clients[i] = std::move(clients.back());
+            clients.pop_back();
+        } else {
+            i++;
+        }
+    }
+}
+
+void flush_client(Client& c) {
+    while (c.pending() > 0) {
+        const ssize_t n = ::write(c.fd.get(), c.out.data() + c.out_pos, c.pending());
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) break;
+            c.dead = true;
+            return;
+        }
+        if (n > 0) c.active_ns = mono_ns();
+        c.out_pos += static_cast<size_t>(n);
+    }
+    if (c.out_pos == c.out.size()) {
+        c.out.clear();
+        c.out_pos = 0;
+    } else if (c.out_pos >= size_t{1} << 20) {
+        c.out.erase(0, c.out_pos);
+        c.out_pos = 0;
+    }
+    if (c.pending() > kMaxOutHard) c.dead = true;
+}
+
+void read_input(Client& c) {
+    char buf[16384];
+    while (c.pending() <= kMaxOut && c.in.size() < 4 + kMaxReq) {
+        const size_t room = std::min(sizeof buf, 4 + kMaxReq - c.in.size());
+        const ssize_t n = ::read(c.fd.get(), buf, room);
+        if (n == 0) {
+            c.dead = true;
+            return;
+        }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) break;
+            c.dead = true;
+            return;
+        }
+        c.in.append(buf, static_cast<size_t>(n));
+        // whole frames are taken out by next_frame between reads
+        if (c.in.size() >= 4) {
+            const uint32_t len = le32(c.in.data());
+            if (len == 0 || len > kMaxReq) {
+                c.dead = true;
+                return;
+            }
+            if (c.in.size() >= 4 + size_t{len}) break;
+        }
+    }
+}
+
+std::optional<ReqFrame> next_frame(Client& c) {
+    if (c.dead || c.pending() > kMaxOut || c.in.size() < 4) return std::nullopt;
+    const uint32_t len = le32(c.in.data());
+    if (len == 0 || len > kMaxReq) {
+        c.dead = true;
+        return std::nullopt;
+    }
+    if (c.in.size() < 4 + size_t{len}) return std::nullopt;
+    return ReqFrame{c.in[4], std::string_view(c.in).substr(5, len - 1), 4 + size_t{len}};
+}
+
+void consume(Client& c, const ReqFrame& f) {
+    c.in.erase(0, f.size);
+    c.active_ns = mono_ns();
+}
+
+}  // namespace daemon_detail
+
 namespace {
 
-constexpr size_t kMaxClients = 64;
-constexpr size_t kMaxIn = size_t{1} << 20;
-// Zig drops a client with more than 8 MiB unsent; one legitimate response
-// frame may be up to 16 MiB, so allow that much on top.
-constexpr size_t kMaxOut = (size_t{8} << 20) + kMaxFrame;
+using namespace daemon_detail;
 
 volatile std::sig_atomic_t g_stop = 0;
 
 void on_signal(int) { g_stop = 1; }
 
 void set_nonblock(int fd) { ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK); }
-
-struct Client {
-    Fd fd;
-    std::string in, out;
-    bool subscribed = false, tcp = false, dead = false;
-    uint32_t dir_gen = UINT32_MAX;
-
-    void flush() {
-        size_t off = 0;
-        while (off < out.size()) {
-            const ssize_t n = ::write(fd.get(), out.data() + off, out.size() - off);
-            if (n < 0) {
-                if (errno == EAGAIN || errno == EINTR) break;
-                dead = true;
-                return;
-            }
-            off += static_cast<size_t>(n);
-        }
-        out.erase(0, off);
-        if (out.size() > kMaxOut) dead = true;
-    }
-};
 
 struct Listener {
     Fd fd;
@@ -135,17 +219,11 @@ public:
         for (;;) {
             Fd fd(::accept(listeners[li].fd.get(), nullptr, nullptr));
             if (!fd) return;
-            if (clients.size() >= kMaxClients) continue;  // closed by Fd
-            ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC);
-            set_nonblock(fd.get());
-            auto c = std::make_unique<Client>();
-            c->fd = std::move(fd);
-            c->tcp = listeners[li].tcp;
-            clients.push_back(std::move(c));
+            (void)add_client(clients, std::move(fd), listeners[li].tcp, mono_ns());
         }
     }
 
-    void reap() { std::erase_if(clients, [](const auto& c) { return c->dead; }); }
+    void reap() { daemon_detail::reap(clients); }
 
     std::vector<Listener> listeners;
     std::vector<std::unique_ptr<Client>> clients;
@@ -183,6 +261,7 @@ private:
     void write_live(std::string& b);
     std::optional<std::string> handle(Client& c, char ty, std::string_view payload);
     void read_client(Client& c);
+    void answer(Client& c);
     void retry_listeners();
     void tick(int64_t t);
 
@@ -286,41 +365,25 @@ std::optional<std::string> Daemon::handle(Client& c, char ty, std::string_view p
 }
 
 void Daemon::read_client(Client& c) {
-    char buf[16384];
-    for (;;) {
-        const ssize_t n = ::read(c.fd.get(), buf, sizeof buf);
-        if (n == 0) {
-            c.dead = true;
-            return;
-        }
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EINTR) break;
-            c.dead = true;
-            return;
-        }
-        c.in.append(buf, static_cast<size_t>(n));
-        if (c.in.size() > kMaxIn) {
-            c.dead = true;
-            return;
-        }
+    while (!c.dead) {
+        const size_t before = c.in.size();
+        read_input(c);
+        answer(c);
+        // stop when the socket had nothing new or output is over the cap
+        if (c.in.size() == before || c.pending() > kMaxOut) break;
     }
-    size_t start = 0;
-    while (c.in.size() - start >= 4) {
-        const uint32_t len = le32(c.in.data() + start);
-        if (len == 0 || len > kMaxIn) {
-            c.dead = true;
-            return;
-        }
-        if (c.in.size() - start < 4 + size_t{len}) break;
-        const std::string_view frame(c.in.data() + start + 4, len);
-        if (auto err = handle(c, frame[0], frame.substr(1))) {
-            FrameBuilder f(c.out, 'E');
+}
+
+// Answer buffered requests while the client's unread output allows.
+void Daemon::answer(Client& c) {
+    while (auto f = next_frame(c)) {
+        if (auto err = handle(c, f->type, f->payload)) {
+            FrameBuilder fb(c.out, 'E');
             c.out += *err;
         }
-        start += 4 + size_t{len};
+        consume(c, *f);
     }
-    c.in.erase(0, start);
-    c.flush();
+    flush_client(c);
 }
 
 void Daemon::retry_listeners() {
@@ -353,12 +416,17 @@ void Daemon::tick(int64_t t) {
     }
     for (auto& c : server_.clients) {
         if (!c->subscribed || c->dead) continue;
+        // a subscriber that stopped reading
+        if (c->pending() > kMaxOut) {
+            c->dead = true;
+            continue;
+        }
         if (c->dir_gen != reg_.generation()) {
             write_directory(c->out);
             c->dir_gen = reg_.generation();
         }
         write_live(c->out);
-        c->flush();
+        flush_client(*c);
     }
     server_.reap();
 }
@@ -399,22 +467,37 @@ Result<> Daemon::run() {
         }
         pfds.clear();
         for (const auto& l : server_.listeners) pfds.push_back({l.fd.get(), POLLIN, 0});
-        for (const auto& c : server_.clients)
-            pfds.push_back({c->fd.get(), static_cast<short>(POLLIN | (c->out.empty() ? 0 : POLLOUT)), 0});
+        for (const auto& c : server_.clients) {
+            // over the output cap: only write until the client catches up
+            short ev = c->pending() > kMaxOut ? 0 : POLLIN;
+            if (c->pending() > 0) ev |= POLLOUT;
+            pfds.push_back({c->fd.get(), ev, 0});
+        }
         const int ms = static_cast<int>(std::min<int64_t>(wait_ns / 1000000 + 1, 1000));
-        if (::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), ms) <= 0) continue;
+        const int n = ::poll(pfds.data(), static_cast<nfds_t>(pfds.size()), ms);
+        sweep_idle(server_.clients, mono_ns());
+        if (n <= 0) {
+            server_.reap();
+            continue;
+        }
         const size_t nl = server_.listeners.size();
         const size_t ncl = pfds.size() - nl;
-        for (size_t i = 0; i < nl; i++)
-            if (pfds[i].revents & POLLIN) server_.accept(i);
-        // clients accepted above are not in pfds; only walk the polled ones
+        // clients first: accepting may evict one and reorder the list
         for (size_t i = 0; i < ncl; i++) {
             Client& c = *server_.clients[i];
             const short rev = pfds[nl + i].revents;
             if (rev & (POLLIN | POLLHUP | POLLERR)) read_client(c);
-            if (rev & POLLOUT) c.flush();
+            if (rev & POLLOUT) {
+                flush_client(c);
+                // requests held back by the output cap
+                answer(c);
+            }
+            // the peer is gone while output is held back: nothing to read
+            if ((rev & (POLLHUP | POLLERR)) && c.pending() > kMaxOut) c.dead = true;
         }
         server_.reap();
+        for (size_t i = 0; i < nl; i++)
+            if (pfds[i].revents & POLLIN) server_.accept(i);
     }
     db_.sync();
     return {};

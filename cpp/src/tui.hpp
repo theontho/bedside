@@ -16,6 +16,9 @@ struct TuiOpts {
     std::optional<std::string> style;  // "btop" | "classic" override
     bool fleet = false;                // start in the fleet view
     int privacy = 0;                   // 0, 1 (hide host names/IPs), 2 (also CPU/GPU, disk, NIC names)
+    std::optional<std::string> keys;   // dump: keys (and mouse reports) applied before the screenshot
+    size_t scroll = 0;                 // dump: card rows (fleet) or page rows (host view) scrolled
+    bool no_mouse = false;             // no mouse reporting (config: mouse = false)
 };
 
 int tui_main(Config& cfg, const std::optional<std::string>& host, const TuiOpts& opts);
