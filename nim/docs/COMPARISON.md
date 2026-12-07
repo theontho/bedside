@@ -230,9 +230,45 @@ The stripped binary is now 938 KB on macOS arm64. On Linux it is 1.5 MB
 when built natively with gcc on gpu-box; the 956 KB figure above was
 cross-compiled with `zig cc`.
 
-**Deliberate differences.** Zig's `std.compress.xz` does not check block
-CRC32/CRC64 values. A corrupted archive whose LZMA data still decodes is
-imported by Zig and rejected by Nim. Both reject a bad index or footer.
+**Deliberate differences.** Zig's `std.compress.xz` did not check block
+CRC32/CRC64 values, so a corrupted archive whose LZMA data still decoded was
+imported by Zig and rejected by Nim. Since zig-fixes2 Zig verifies them
+(below), and the two agree.
+
+## zig-fixes2 copied (bbb632a)
+
+The port copies the Zig fixes of branch zig-fixes2:
+
+- the status line keeps up to 512 bytes and cuts a longer message on a
+  UTF-8 boundary with "…" (`cutText`; it dropped messages over 128 bytes),
+  and so do the jobs view's "REQUESTER LEASE" line (256 bytes; it was not
+  cut at all) and the privacy-2 sensor labels (32 bytes);
+- the fleet's top-process name is cut to 32 characters and then to 32
+  bytes on a character boundary (it was 32 characters);
+- `markDups` re-checks every host after each info frame (the earlier entry
+  wins whatever answers first), and a hidden host drops its pending connect
+  and lookup;
+- `draw` clears `wantProcs`/`wantSensors` every frame, so classic, jobs,
+  fleet, `o` and too-small screens send no process or sensor requests, and
+  the sort keys do nothing in the classic view;
+- the process header below 35 columns is laid out as the rows;
+- `src/xz.nim` checks what Zig's `xzText` checks: block header reserved
+  bits, declared sizes and trailing zeros; SHA-256 block checks (new; CRC32
+  and CRC64 were checked); the index records' unpadded and uncompressed
+  sizes; the footer's stream flags; and that each LZMA chunk uses exactly its
+  packed size. Like Zig's decoder it no longer requires properties in the
+  first LZMA chunk. Everything after the stream header is `ReadFailed`;
+- a column line of an archive is parsed before its field count is checked,
+  so a bad field reports `InvalidCharacter` as in Zig (it was `Corrupt` when
+  the line had fewer fields than `#rows`).
+
+| check | result |
+|---|---|
+| unit tests, with Zig's new tests ported (xz: every prefix and bit flip of five archives, SHA-256 known answers; cut text; status cut; process requests; header widths 22–60; top-process name; duplicates in 4 arrival orders) | all pass on the Mac and lin-big-omarchy |
+| `--dump` against the Zig daemon: 17 sizes (incl. 22–40 columns with the process box) × 10 modes; duplicate-host fleets; long socket paths, up to 600 columns | 200 of 200 identical |
+| import vs vitals-zig: `cpp/tests/compare-import.py` (200 Mac, 100 lin-big-omarchy cases); every prefix and bit flip of six archives (4,070 files) | identical |
+| xz fuzz (mutated archives, runtime checks on, lin-big-omarchy) | 303,000 inputs, no Defect |
+| `parity/run.sh --quick vitals-zig vitals-nim` | identical or ok in every row, `flags` included (`host-unknown`) |
 
 **Friction met while porting**
 

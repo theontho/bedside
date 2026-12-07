@@ -113,23 +113,23 @@ proc parseTable*(text: string, archive: bool): Table =
           let nrows = int(zParseInt(rl[6 .. ^1].strip(chars = {' ', '\r'}), true))
           for ci in 0 ..< result.segments[cur].cols.len:
             let cl = nextLine()
-            # more rows than the line has fields: corrupt (checked before
-            # allocating, where Zig would allocate first)
-            if nrows > cl.len + 1: fail("Corrupt")
-            var col = newSeq[int64](nrows)
+            # grown as the fields are read (Zig allocates nrows first; a line
+            # with fewer fields is Corrupt after its fields parse, so a bad
+            # field still reports InvalidCharacter as in Zig)
+            var col = newSeqOfCap[int64](min(nrows, cl.len + 1))
             var prev = 0'i64
             var k = 0
             if nrows > 0:
               for field in cl.split(','):
                 if k >= nrows: fail("Corrupt")
                 if field.len == 0:
-                  col[k] = MISSING
+                  col.add MISSING
                 else:
                   let delta = zParseInt(field)
                   if (delta > 0 and prev > high(int64) - delta) or (delta < 0 and prev < low(int64) - delta):
                     fail("Corrupt")
                   prev += delta
-                  col[k] = prev
+                  col.add prev
                 inc k
             if k != nrows: fail("Corrupt")
             result.segments[cur].cols[ci] = col

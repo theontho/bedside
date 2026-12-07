@@ -1583,16 +1583,21 @@ proc procBox*(app: App, r: Rect) =
   for i, x in want:
     if on[i]: fixed += x[1]
   let nameW = max(0, W - fixed)
-  # header row
+  # header row, laid out as the rows are: without the pid column the name
+  # comes first
   block:
     var x = 0
     let hs = titleSt()
+    let prog = if privacy == 0 and anyArgs and nameW >= 18: "Program  Command" else: "Program"
+    if not on[0]:
+      inr.text(0, 0, prog, hs)
+      x = nameW
     for i, c in want:
       if not on[i]: continue
       if c[0] == colPid:
         inr.textR(x + c[1] - 1, 0, "Pid", hs)
         x += c[1]
-        inr.text(x, 0, (if privacy == 0 and anyArgs and nameW >= 18: "Program  Command" else: "Program"), hs)
+        inr.text(x, 0, prog, hs)
         x += nameW
         continue
       let label = case c[0]
@@ -1606,9 +1611,6 @@ proc procBox*(app: App, r: Rect) =
       if c[0] == colUser: inr.text(x, 0, label, hs)
       else: inr.textR(x + c[1], 0, label, (if isSortCol(c[0], app.pv.key): hiSt() else: hs))
       x += c[1]
-    if not on[0]:
-      # no pid column: the name header starts at 0
-      inr.text(0, 0, "Program", hs)
   # rows
   var y = 1
   var ri = app.pv.scroll
@@ -1797,7 +1799,7 @@ proc sensorsBox*(app: App, r: Rect) =
       let gg = inr.sub(cx * cw, 0, cw - 1, inr.r.h)
       let ent = ents[e]
       let val = unitText(ent)
-      let label = if privacy >= 2: sp.name & " " & $(k + 1) else: ent.label
+      let label = if privacy >= 2: cutText(sp.name & " " & $(k + 1), 32) else: ent.label
       let room = max(0, gg.r.w - (ulen(val) + 1))
       gg.text(0, cy, ucut(label, room), plain)
       gg.textR(gg.r.w, cy, val, valueStyle(ent))

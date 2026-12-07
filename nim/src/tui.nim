@@ -110,6 +110,10 @@ proc draw*(app: App) =
   app.vmax = 0
   app.vpage = 0
   app.procsOnScreen = false
+  # the boxes drawn below ask again: none shown (classic, jobs, fleet, `o`,
+  # too small) means no process or sensor requests
+  app.pv.wantProcs = false
+  app.pv.wantSensors = false
   let tiny = if app.style == asBtop and not app.showJobs: s.w < 16 or s.h < 2 else: s.w < 20 or s.h < 5
   if tiny:
     discard s.text(0, 0, "vitals: too small", stDim, s.w)
