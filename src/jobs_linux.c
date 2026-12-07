@@ -1,32 +1,972 @@
-/* placeholder Linux tracker (replaced by the real one) */
+/* Per-job tracking for agent-coord leases (Linux, cgroup v2; port of
+ * jobs.zig).
+ *
+ * Every 2 s: discover agent-coord job cgroups under the user manager
+ * (agent-coord-<lease>-<pid>.scope and the leases' run_unit/unit services),
+ * map them to lease id, label and requester from agent-coord's state.json
+ * (read-only), and sample cpu.stat, memory.current/peak, io.stat, pressure and
+ * NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in 5-minute blocks; a
+ * summary line goes to jobs/<YYYY-MM>.jsonl when the job ends. See
+ * docs/FORMAT.md ("Job files"). */
 #ifdef __linux__
-#include "jobs.h"
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
-tracker_t *tracker_new(config_t *cfg, collector_t *col) {
-    (void)cfg;
-    (void)col;
+#include "collect_linux.h"
+#include "jobs.h"
+#include "json.h"
+#include "parse.h"
+
+#define INTERVAL JOBS_INTERVAL
+#define SLOTS JOBS_BLOCK_SLOTS
+#define GPU_EVERY 10
+#define MAX_JOBS 64
+#define NS JOBS_NSERIES
+#define NSPARK 60
+
+#define series_names jobs_series_names
+#define series_scales jobs_series_scales
+enum { S_CPU, S_CPU_SYS, S_MEM, S_IO_R, S_IO_W, S_PSI_CPU, S_PSI_MEM, S_PSI_IO, S_VRAM, S_SM, S_W };
+
+typedef struct {
+    char *id, *agent, *label, *repo, *run_unit, *unit, *locks;
+    double cores, mem, granted;
+    bool gpu_lock;
+} lease_t;
+
+typedef struct {
+    lease_t lease;
+    char *unit;
+    int fds[8]; /* cpu.stat memory.current memory.peak io.stat cpu/mem/io.pressure cgroup.procs */
+    int64_t start, seen_start, last_seen;
+    bool has_prev_cpu, has_prev_io, has_prev_psi[3];
+    cg_cpu_stat_t prev_cpu;
+    uint64_t prev_io[2], prev_psi[3];
+    uint64_t prev_ns;
+    /* last absolute readings (kept after the cgroup disappears) */
+    cg_cpu_stat_t cpu;
+    uint64_t io[2], psi_us[3];
+    bool has_cpu_base, has_io_base, has_psi_base[3];
+    cg_cpu_stat_t cpu_base;
+    uint64_t io_base[2], psi_base[3];
+    uint64_t mem_peak;
+    double mem_sum;
+    uint64_t mem_n;
+    double cores_max;
+    uint32_t hist[256]; /* cores in 0.25 steps */
+    uint64_t vram_peak;
+    double sm_sum;
+    uint64_t sm_n;
+    double gpu_active_s, e_cpu_j, e_gpu_j;
+    /* GPU readings of the current tick */
+    uint64_t vram_now;
+    double sm_now;
+    bool sm_seen;
+    double cpu_delta_us;
+    /* current block */
+    int64_t block_start;
+    int32_t block[NS][SLOTS];
+    bool block_used;
+    int64_t last[NS]; /* last values for the live view */
+    float spark[NSPARK]; /* cores, last 2 minutes */
+    size_t spark_head;
+    bool alive;
+} job_t;
+
+struct tracker {
+    config_t *cfg;
+    job_t **jobs;
+    size_t njobs, cap;
+    lease_t *leases;
+    size_t nleases;
+    int64_t state_mtime_ns;
+    bool has_state_mtime;
+    uint64_t state_checked_ns;
+    /* accumulated machine energy since the last job tick */
+    double acc_busy_us, acc_pkg_j;
+    bool acc_pkg_known;
+    double acc_gpu_j[NVML_MAX_DEVS];
+    int64_t last_gpu_query, last_persist, last_retention;
+    char *jobs_dir;
+    scratch_t scratch;
+    nvml_proc_t procs_buf[256];
+    nvml_putil_t putil_buf[256];
+};
+
+/* Per-phase thread CPU time for `vitals bench-jobs`. */
+static uint64_t prof_ns[8];
+static const char *prof_names[8] = {"leases", "discover", "cgroups", "nvml", "files", "other", "nv.procs", "nv.util"};
+
+static uint64_t cpu_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+static void mark(int slot, uint64_t *t) {
+    uint64_t n = cpu_ns();
+    prof_ns[slot] += n - *t;
+    *t = n;
+}
+
+static uint64_t subs(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
+
+static void lease_free(lease_t *l) {
+    free(l->id);
+    free(l->agent);
+    free(l->label);
+    free(l->repo);
+    free(l->run_unit);
+    free(l->unit);
+    free(l->locks);
+    memset(l, 0, sizeof *l);
+}
+
+static void lease_copy(lease_t *dst, const lease_t *src) {
+    *dst = *src;
+    dst->id = xstrdup(src->id ? src->id : "");
+    dst->agent = xstrdup(src->agent ? src->agent : "");
+    dst->label = xstrdup(src->label ? src->label : "");
+    dst->repo = xstrdup(src->repo ? src->repo : "");
+    dst->run_unit = xstrdup(src->run_unit ? src->run_unit : "");
+    dst->unit = xstrdup(src->unit ? src->unit : "");
+    dst->locks = xstrdup(src->locks ? src->locks : "");
+}
+
+static void clear_block(job_t *j, int64_t start) {
+    j->block_start = start;
+    for (int s = 0; s < NS; s++)
+        for (int i = 0; i < SLOTS; i++) j->block[s][i] = INT32_MIN;
+    j->block_used = false;
+}
+
+/* ------------------------------------------------------------ agent-coord state */
+
+static int64_t mtime_ns(const char *path, bool *ok) {
+    struct stat st;
+    *ok = stat(path, &st) == 0;
+    if (!*ok) return 0;
+    return (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+}
+
+/* Re-read the leases from state.json if it changed (rate-limited). */
+static void refresh_leases(tracker_t *t, bool force) {
+    uint64_t now = mono_ns();
+    if (!force && now - t->state_checked_ns < 60ULL * 1000000000ULL) return;
+    t->state_checked_ns = now;
+    char *path = xasprintf("%s/state.json", t->cfg->agent_coord_dir);
+    bool ok;
+    int64_t mt = mtime_ns(path, &ok);
+    if (!ok || (t->has_state_mtime && mt == t->state_mtime_ns)) {
+        free(path);
+        return;
+    }
+    buf_t data = {0};
+    int rc = read_file(path, (size_t)64 << 20, &data);
+    free(path);
+    str_t sl;
+    jval_t v;
+    if (rc || !jobs_leases_slice((const char *)data.p, data.len, &sl) || json_parse(sl.p, sl.n, &v)) {
+        buf_free(&data);
+        return;
+    }
+    buf_free(&data);
+    if (v.type != J_ARR) {
+        json_free(&v);
+        return;
+    }
+    for (size_t i = 0; i < t->nleases; i++) lease_free(&t->leases[i]);
+    free(t->leases);
+    t->leases = xcalloc(v.n ? v.n : 1, sizeof *t->leases);
+    t->nleases = 0;
+    for (size_t i = 0; i < v.n; i++) {
+        const jval_t *o = &v.items[i];
+        if (o->type != J_OBJ) continue;
+        lease_t l = {0};
+        l.id = xstrdup(json_str(json_get(o, "id")));
+        l.agent = xstrdup(json_str(json_get(o, "agent")));
+        l.label = xstrdup(json_str(json_get(o, "label")));
+        l.repo = xstrdup(json_str(json_get(o, "repo")));
+        l.run_unit = xstrdup(json_str(json_get(o, "run_unit")));
+        l.unit = xstrdup(json_str(json_get(o, "unit")));
+        l.cores = json_num(json_get(o, "cores"));
+        l.mem = json_num(json_get(o, "mem"));
+        l.granted = json_num(json_get(o, "granted"));
+        buf_t lb = {0};
+        const jval_t *lk = json_get(o, "locks");
+        if (lk && lk->type == J_ARR) {
+            for (size_t k = 0; k < lk->n; k++) {
+                if (lk->items[k].type != J_STR) continue;
+                if (!strcmp(lk->items[k].str, "gpu")) l.gpu_lock = true;
+                if (lb.len) buf_byte(&lb, ',');
+                buf_cstr(&lb, lk->items[k].str);
+            }
+        }
+        buf_byte(&lb, 0);
+        l.locks = xstrdup((const char *)lb.p);
+        buf_free(&lb);
+        if (l.id[0]) t->leases[t->nleases++] = l;
+        else lease_free(&l);
+    }
+    json_free(&v);
+    t->state_mtime_ns = mt;
+    t->has_state_mtime = true;
+}
+
+static const lease_t *find_lease(tracker_t *t, const char *id) {
+    for (size_t i = 0; i < t->nleases; i++)
+        if (!strcmp(t->leases[i].id, id)) return &t->leases[i];
     return NULL;
 }
-void tracker_free(tracker_t *t) { (void)t; }
-void tracker_tick(tracker_t *t, int64_t now, collector_t *col) {
-    (void)t;
-    (void)now;
-    (void)col;
+
+static const lease_t *find_lease_by_unit(tracker_t *t, const char *unit) {
+    for (size_t i = 0; i < t->nleases; i++) {
+        const lease_t *l = &t->leases[i];
+        if ((l->run_unit[0] && !strcmp(l->run_unit, unit)) || (l->unit[0] && !strcmp(l->unit, unit))) return l;
+    }
+    return NULL;
 }
-void tracker_json(tracker_t *t, buf_t *out, int64_t since) {
-    (void)t;
-    (void)since;
-    buf_cstr(out, "{\"live\":[],\"done\":[]}");
+
+/* ------------------------------------------------------------ discovery */
+
+static job_t *find_job(tracker_t *t, const char *unit) {
+    for (size_t i = 0; i < t->njobs; i++)
+        if (!strcmp(t->jobs[i]->unit, unit)) return t->jobs[i];
+    return NULL;
 }
-int tracker_series(tracker_t *t, str_t key, result_t *res) {
-    (void)t;
-    (void)key;
-    (void)res;
+
+static void open_fds(job_t *j, const char *cdir) {
+    static const char *files[8] = {"cpu.stat",     "memory.current",  "memory.peak", "io.stat",
+                                   "cpu.pressure", "memory.pressure", "io.pressure", "cgroup.procs"};
+    for (int i = 0; i < 8; i++) {
+        char p[2048];
+        snprintf(p, sizeof p, "%s/%s", cdir, files[i]);
+        j->fds[i] = open(p, O_RDONLY | O_CLOEXEC);
+    }
+}
+
+static void close_job(job_t *j) {
+    for (int i = 0; i < 8; i++)
+        if (j->fds[i] >= 0) {
+            close(j->fds[i]);
+            j->fds[i] = -1;
+        }
+}
+
+static void restore(tracker_t *t, job_t *j);
+
+static void add_job(tracker_t *t, const lease_t *lease, const char *unit, const char *cdir, int64_t now) {
+    /* a restarted managed unit keeps its lease: reuse the finished entry */
+    for (size_t i = 0; i < t->njobs; i++) {
+        job_t *j = t->jobs[i];
+        if (lease->id[0] && !strcmp(j->lease.id, lease->id)) {
+            close_job(j);
+            free(j->unit);
+            j->unit = xstrdup(unit);
+            j->alive = true;
+            j->has_prev_cpu = j->has_prev_io = false;
+            j->has_cpu_base = j->has_io_base = false;
+            for (int k = 0; k < 3; k++) j->has_prev_psi[k] = j->has_psi_base[k] = false;
+            open_fds(j, cdir);
+            return;
+        }
+    }
+    job_t *j = xcalloc(1, sizeof *j);
+    lease_copy(&j->lease, lease);
+    /* granted comes from another program's file: only a sane time is used */
+    double g = lease->granted;
+    j->start = (g > 0 && g < 4e18 && SANE_TIME((int64_t)g)) ? (int64_t)g : now;
+    j->seen_start = now;
+    j->last_seen = now;
+    j->unit = xstrdup(unit);
+    for (int i = 0; i < 8; i++) j->fds[i] = -1;
+    for (int s = 0; s < NS; s++) j->last[s] = MISSING;
+    for (int i = 0; i < NSPARK; i++) j->spark[i] = NAN;
+    j->alive = true;
+    clear_block(j, now - mod_floor(now, INTERVAL));
+    open_fds(j, cdir);
+    if (t->njobs == t->cap) {
+        t->cap = t->cap ? t->cap * 2 : 8;
+        t->jobs = xrealloc(t->jobs, t->cap * sizeof *t->jobs);
+    }
+    t->jobs[t->njobs++] = j;
+    restore(t, j);
+}
+
+static void discover(tracker_t *t, int64_t now) {
+    strv_t slices = {0};
+    if (list_dir(t->cfg->cgroup_root, &slices)) return;
+    for (size_t si = 0; si < slices.n; si++) {
+        const char *slice = slices.v[si];
+        if (!ends_with(slice, ".slice")) continue;
+        char *sdir = xasprintf("%s/%s", t->cfg->cgroup_root, slice);
+        strv_t units = {0};
+        if (list_dir(sdir, &units)) {
+            free(sdir);
+            continue;
+        }
+        for (size_t ui = 0; ui < units.n; ui++) {
+            const char *unit = units.v[ui];
+            bool is_scope = starts_with(unit, "agent-coord-L") && ends_with(unit, ".scope");
+            bool is_service = ends_with(unit, ".service") && strcmp(unit, "agent-coord.service") != 0;
+            if (!is_scope && !is_service) continue;
+            job_t *j = find_job(t, unit);
+            if (j) {
+                j->last_seen = now;
+                continue;
+            }
+            lease_t fallback = {0};
+            const lease_t *lease = NULL;
+            char id[512];
+            if (is_scope) {
+                const char *rest = unit + strlen("agent-coord-");
+                const char *dash = strchr(rest, '-');
+                size_t idl = dash ? (size_t)(dash - rest) : strlen(rest);
+                snprintf(id, sizeof id, "%.*s", (int)idl, rest);
+                lease = find_lease(t, id);
+                if (!lease) {
+                    refresh_leases(t, true);
+                    lease = find_lease(t, id);
+                }
+                if (!lease) {
+                    fallback.id = id;
+                    lease = &fallback;
+                }
+            } else {
+                lease = find_lease_by_unit(t, unit);
+                if (!lease) continue;
+            }
+            if (t->njobs >= MAX_JOBS) {
+                strv_free(&units);
+                free(sdir);
+                strv_free(&slices);
+                return;
+            }
+            char *cdir = xasprintf("%s/%s", sdir, unit);
+            add_job(t, lease, unit, cdir, now);
+            free(cdir);
+        }
+        strv_free(&units);
+        free(sdir);
+    }
+    strv_free(&slices);
+}
+
+/* ------------------------------------------------------------ files */
+
+static int append_file(const char *path, const void *data, size_t n) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return -1;
+    int rc = write_all(fd, data, n);
+    fsync(fd);
+    close(fd);
+    return rc;
+}
+
+/* Append the job's current block to jobs/<day>.vjs (framed, CRC-checked). */
+static void flush_block(tracker_t *t, job_t *j) {
+    if (!j->block_used) return;
+    buf_t p = {0}, frame = {0};
+    jobs_encode_block(&p, &t->scratch, j->lease.id, j->unit, j->block_start, j->block);
+    buf_u32(&frame, (uint32_t)p.len);
+    buf_u32(&frame, crc32(p.p, p.len));
+    buf_bytes(&frame, p.p, p.len);
+    char path[1100];
+    snprintf(path, sizeof path, "%s/%lld.vjs", t->jobs_dir, (long long)(j->block_start - mod_floor(j->block_start, 86400)));
+    if (append_file(path, frame.p, frame.len) == 0) j->block_used = false;
+    buf_free(&p);
+    buf_free(&frame);
+}
+
+static void record(tracker_t *t, job_t *j, int64_t now, int s, int64_t v) {
+    if (now >= j->block_start + (int64_t)SLOTS * INTERVAL) {
+        flush_block(t, j);
+        clear_block(j, now - mod_floor(now, INTERVAL));
+    }
+    if (now < j->block_start) return;
+    int64_t slot = (now - j->block_start) / INTERVAL;
+    if (slot >= SLOTS) return;
+    j->block[s][slot] = clamp32(v);
+    j->block_used = true;
+    j->last[s] = v;
+}
+
+/* ------------------------------------------------------------ JSON */
+
+static void jstr(buf_t *b, const char *s) { json_escape(b, s, strlen(s)); }
+
+static void kv_i(buf_t *b, const char *key, int64_t v) { buf_printf(b, ",\"%s\":%lld", key, (long long)v); }
+static void kv_u(buf_t *b, const char *key, uint64_t v) { buf_printf(b, ",\"%s\":%llu", key, (unsigned long long)v); }
+static void kv_f(buf_t *b, const char *key, int prec, double v) {
+    char tmp[128];
+    buf_printf(b, ",\"%s\":%s", key, zfmt(tmp, sizeof tmp, v, prec));
+}
+
+static double cores_p95(const job_t *j) {
+    uint64_t n = 0, acc = 0;
+    for (int i = 0; i < 256; i++) n += j->hist[i];
+    if (n == 0) return 0;
+    uint64_t target = (n * 95 + 99) / 100;
+    for (int i = 0; i < 256; i++) {
+        acc += j->hist[i];
+        if (acc >= target) return (double)i / 4;
+    }
+    return j->cores_max;
+}
+
+static void common_json(buf_t *b, const job_t *j, int64_t now) {
+    buf_cstr(b, "{\"v\":1,\"lease\":");
+    jstr(b, j->lease.id);
+    buf_cstr(b, ",\"unit\":");
+    jstr(b, j->unit);
+    buf_cstr(b, ",\"label\":");
+    jstr(b, j->lease.label);
+    buf_cstr(b, ",\"as\":");
+    jstr(b, j->lease.agent);
+    buf_cstr(b, ",\"repo\":");
+    jstr(b, j->lease.repo);
+    buf_cstr(b, ",\"locks\":");
+    jstr(b, j->lease.locks);
+    kv_i(b, "start", j->start);
+    kv_i(b, "wall", now - j->start);
+    kv_f(b, "res_cores", 2, j->lease.cores);
+    kv_f(b, "res_mem", 0, j->lease.mem);
+    const cg_cpu_stat_t *base = j->has_cpu_base ? &j->cpu_base : &j->cpu;
+    double user_s = (double)subs(j->cpu.user_us, base->user_us) / 1e6;
+    double sys_s = (double)subs(j->cpu.system_us, base->system_us) / 1e6;
+    /* CPU time since the cgroup was created when we saw it from the start */
+    double total_user = (double)j->cpu.user_us / 1e6, total_sys = (double)j->cpu.system_us / 1e6;
+    kv_f(b, "cpu_user_s", 1, total_user);
+    kv_f(b, "cpu_sys_s", 1, total_sys);
+    kv_f(b, "cpu_seen_s", 1, user_s + sys_s);
+    double wall = (double)(now - j->start > 1 ? now - j->start : 1);
+    /* without a grant time the cgroup may predate what we saw: use observed CPU only */
+    double seen = (double)(now - j->seen_start > 1 ? now - j->seen_start : 1);
+    double avg = j->lease.granted > 0 ? (total_user + total_sys) / wall : (user_s + sys_s) / seen;
+    kv_f(b, "cores_avg", 2, avg);
+    kv_f(b, "cores_p95", 2, cores_p95(j));
+    kv_f(b, "cores_max", 2, j->cores_max);
+    kv_u(b, "mem_peak", j->mem_peak);
+    kv_f(b, "mem_avg", 0, j->mem_n > 0 ? j->mem_sum / (double)j->mem_n : 0);
+    kv_u(b, "io_r", j->io[0]);
+    kv_u(b, "io_w", j->io[1]);
+    kv_f(b, "psi_cpu_s", 1, (double)j->psi_us[0] / 1e6);
+    kv_f(b, "psi_mem_s", 1, (double)j->psi_us[1] / 1e6);
+    kv_f(b, "psi_io_s", 1, (double)j->psi_us[2] / 1e6);
+    kv_u(b, "vram_peak", j->vram_peak);
+    kv_f(b, "sm_avg", 1, j->sm_n > 0 ? j->sm_sum / (double)j->sm_n : 0);
+    kv_f(b, "gpu_active_s", 0, j->gpu_active_s);
+    kv_f(b, "e_cpu_wh", 3, j->e_cpu_j / 3600);
+    kv_f(b, "e_gpu_wh", 3, j->e_gpu_j / 3600);
+    kv_f(b, "e_wh", 3, (j->e_cpu_j + j->e_gpu_j) / 3600);
+}
+
+/* Zig formats the f32 spark values from their shortest f32 digits. */
+static void f32_fmt(char *out, size_t cap, float x, int prec) {
+    char s[48];
+    for (int p = 1; p <= 9; p++) {
+        snprintf(s, sizeof s, "%.*g", p, (double)x);
+        if (strtof(s, NULL) == x) break;
+    }
+    zfmt(out, cap, strtod(s, NULL), prec);
+}
+
+static void live_json(buf_t *b, const job_t *j, int64_t now) {
+    common_json(b, j, now);
+    buf_cstr(b, ",\"now\":{");
+    bool first = true;
+    for (int s = 0; s < NS; s++) {
+        if (j->last[s] == MISSING) continue;
+        if (!first) buf_byte(b, ',');
+        first = false;
+        char tmp[64];
+        jstr(b, series_names[s]);
+        buf_printf(b, ":%s", zfmt(tmp, sizeof tmp, (double)j->last[s] / (double)series_scales[s], -1));
+    }
+    buf_cstr(b, "},\"spark\":[");
+    for (int i = 0; i < NSPARK; i++) {
+        if (i > 0) buf_byte(b, ',');
+        float x = j->spark[(j->spark_head + (size_t)i) % NSPARK];
+        char tmp[64];
+        if (isnan(x)) {
+            buf_cstr(b, "null");
+        } else {
+            f32_fmt(tmp, sizeof tmp, x, 2);
+            buf_cstr(b, tmp);
+        }
+    }
+    buf_cstr(b, "]}");
+}
+
+static void finish(tracker_t *t, job_t *j, int64_t now) {
+    flush_block(t, j);
+    close_job(j);
+    buf_t b = {0};
+    common_json(&b, j, now);
+    kv_i(&b, "end", now);
+    buf_cstr(&b, "}\n");
+    char month[8], path[1100];
+    month_name(now, month);
+    snprintf(path, sizeof path, "%s/%s.jsonl", t->jobs_dir, month);
+    append_file(path, b.p, b.len);
+    buf_free(&b);
+}
+
+/* Persist live accumulators so a daemon restart keeps job energy and peaks. */
+static void persist(tracker_t *t) {
+    buf_t b = {0};
+    for (size_t i = 0; i < t->njobs; i++) {
+        const job_t *j = t->jobs[i];
+        if (!j->alive) continue;
+        char a[64], c2[64], d[64], e[64], g[64];
+        buf_printf(&b, "%s %lld %s %s %s %llu %llu %s %llu %s\n", j->unit, (long long)j->start,
+                   zfmt(a, sizeof a, j->e_cpu_j, 3), zfmt(c2, sizeof c2, j->e_gpu_j, 3),
+                   zfmt(d, sizeof d, j->cores_max, 3), (unsigned long long)j->mem_peak,
+                   (unsigned long long)j->vram_peak, zfmt(e, sizeof e, j->sm_sum, 1), (unsigned long long)j->sm_n,
+                   zfmt(g, sizeof g, j->gpu_active_s, 1));
+    }
+    write_atomic(t->jobs_dir, "live.state", b.p ? (const void *)b.p : "", b.len);
+    buf_free(&b);
+}
+
+static double tok_f(fields_t *f, double dflt) {
+    str_t s;
+    double v;
+    if (!fields_next(f, &s)) return dflt;
+    return parse_f64(s.p, s.n, &v) ? v : dflt;
+}
+
+static uint64_t tok_u(fields_t *f) {
+    str_t s;
+    uint64_t v;
+    return fields_next(f, &s) && parse_u64(s.p, s.n, &v) ? v : 0;
+}
+
+static void restore(tracker_t *t, job_t *j) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/live.state", t->jobs_dir);
+    buf_t data = {0};
+    if (read_file(path, (size_t)1 << 20, &data)) {
+        buf_free(&data);
+        return;
+    }
+    lines_t it = lines_init((const char *)data.p, data.len);
+    str_t line;
+    while (lines_next(&it, &line)) {
+        /* Zig tokenizes on ' ' only */
+        fields_t f = fields_init(line.p, line.n);
+        str_t unit, st;
+        if (!fields_next(&f, &unit) || !str_eqc(unit, j->unit)) continue;
+        int64_t start;
+        if (fields_next(&f, &st) && parse_i64(st.p, st.n, &start) && SANE_TIME(start)) j->start = start;
+        j->e_cpu_j = tok_f(&f, 0);
+        j->e_gpu_j = tok_f(&f, 0);
+        j->cores_max = tok_f(&f, 0);
+        j->mem_peak = tok_u(&f);
+        j->vram_peak = tok_u(&f);
+        j->sm_sum = tok_f(&f, 0);
+        j->sm_n = tok_u(&f);
+        j->gpu_active_s = tok_f(&f, 0);
+        break;
+    }
+    buf_free(&data);
+}
+
+static void retention(tracker_t *t, int64_t now) {
+    strv_t names = {0};
+    if (list_dir(t->jobs_dir, &names)) return;
+    int64_t cutoff = now - t->cfg->jobs_retention;
+    for (size_t i = 0; i < names.n; i++) {
+        const char *name = names.v[i];
+        size_t n = strlen(name);
+        bool old = false;
+        int64_t s;
+        if (ends_with(name, ".vjs")) {
+            if (!parse_i64(name, n - 4, &s) || !SANE_TIME(s)) continue;
+            old = s + 86400 < cutoff;
+        } else if (ends_with(name, ".jsonl") && n == 13) {
+            /* YYYY-MM.jsonl: drop when the whole month is past the cutoff */
+            int64_t y, m;
+            if (!parse_i64(name, 4, &y) || !parse_i64(name + 5, 2, &m)) continue;
+            old = jobs_month_start(m == 12 ? y + 1 : y, m == 12 ? 1 : m + 1) < cutoff;
+        }
+        if (old && n < 64) {
+            char p[1100];
+            snprintf(p, sizeof p, "%s/%s", t->jobs_dir, name);
+            unlink(p);
+        }
+    }
+    strv_free(&names);
+}
+
+/* ------------------------------------------------------------ sampling */
+
+static const char *read_fd(int fd, char *buf, size_t cap, size_t *n) {
+    long r = pread_small(fd, buf, cap);
+    if (r < 0) return NULL;
+    *n = (size_t)r;
+    return buf;
+}
+
+static int64_t round_i(double v) { return f2i(v); }
+
+static void sample_job(tracker_t *t, job_t *j, uint64_t now_ns) {
+    char buf[4096];
+    size_t n;
+    double dt = j->prev_ns > 0 ? (double)(now_ns - j->prev_ns) / 1e9 : 0;
+    j->cpu_delta_us = 0;
+    int64_t now = now_s();
+    const char *text = read_fd(j->fds[0], buf, sizeof buf, &n);
+    if (!text) {
+        j->alive = false;
+        return;
+    }
+    j->last_seen = now;
+    cg_cpu_stat_t cs;
+    parse_cpu_stat(text, n, &cs);
+    if (!j->has_cpu_base) {
+        j->cpu_base = cs;
+        j->has_cpu_base = true;
+    }
+    if (j->has_prev_cpu && dt > 0) {
+        double d = (double)subs(cs.usage_us, j->prev_cpu.usage_us);
+        j->cpu_delta_us = d;
+        double cores = d / 1e6 / dt;
+        record(t, j, now, S_CPU, round_i(cores * 100));
+        record(t, j, now, S_CPU_SYS, round_i((double)subs(cs.system_us, j->prev_cpu.system_us) / 1e6 / dt * 100));
+        if (cores > j->cores_max) j->cores_max = cores;
+        double bk = round(cores * 4);
+        j->hist[bk < 255 ? (size_t)bk : 255]++;
+        j->spark[j->spark_head] = (float)cores;
+        j->spark_head = (j->spark_head + 1) % NSPARK;
+    }
+    j->prev_cpu = cs;
+    j->has_prev_cpu = true;
+    j->cpu = cs;
+    uint64_t v;
+    if ((text = read_fd(j->fds[1], buf, sizeof buf, &n))) {
+        str_t s = {text, n};
+        while (s.n && (s.p[s.n - 1] == '\n' || s.p[s.n - 1] == ' ')) s.n--;
+        if (parse_u64(s.p, s.n, &v)) {
+            record(t, j, now, S_MEM, (int64_t)(v >> 20));
+            j->mem_sum += (double)v;
+            j->mem_n++;
+            if (v > j->mem_peak) j->mem_peak = v;
+        }
+    }
+    if ((text = read_fd(j->fds[2], buf, sizeof buf, &n))) {
+        str_t s = {text, n};
+        while (s.n && (s.p[s.n - 1] == '\n' || s.p[s.n - 1] == ' ')) s.n--;
+        if (parse_u64(s.p, s.n, &v) && v > j->mem_peak) j->mem_peak = v;
+    }
+    if ((text = read_fd(j->fds[3], buf, sizeof buf, &n))) {
+        uint64_t io[2];
+        parse_io_stat(text, n, io);
+        if (!j->has_io_base) {
+            memcpy(j->io_base, io, sizeof io);
+            j->has_io_base = true;
+        }
+        if (j->has_prev_io && dt > 0) {
+            record(t, j, now, S_IO_R, round_i(sig((double)subs(io[0], j->prev_io[0]) / 1024 / dt, 2)));
+            record(t, j, now, S_IO_W, round_i(sig((double)subs(io[1], j->prev_io[1]) / 1024 / dt, 2)));
+        }
+        memcpy(j->prev_io, io, sizeof io);
+        j->has_prev_io = true;
+        memcpy(j->io, io, sizeof io);
+    }
+    for (int k = 0; k < 3; k++) {
+        if (!(text = read_fd(j->fds[4 + k], buf, sizeof buf, &n))) continue;
+        pressure_t ps;
+        parse_pressure(text, n, &ps);
+        if (!ps.has_some) continue;
+        uint64_t pv = ps.some_us;
+        if (!j->has_psi_base[k]) {
+            j->psi_base[k] = pv;
+            j->has_psi_base[k] = true;
+        }
+        if (j->has_prev_psi[k] && dt > 0) {
+            double x = (double)subs(pv, j->prev_psi[k]) / (dt * 1e4);
+            record(t, j, now, S_PSI_CPU + k, round_i(x < 100 ? x : 100));
+        }
+        j->prev_psi[k] = pv;
+        j->has_prev_psi[k] = true;
+        j->psi_us[k] = pv;
+    }
+    j->prev_ns = now_ns;
+}
+
+static long job_of_pid(tracker_t *t, unsigned pid) {
+    char p[64], b[1024];
+    snprintf(p, sizeof p, "/proc/%u/cgroup", pid);
+    const char *text = read_small(p, b, sizeof b);
+    str_t cg;
+    if (!text || !cgroup_v2_path(text, strlen(text), &cg)) return -1;
+    for (size_t i = 0; i < t->njobs; i++) {
+        const job_t *j = t->jobs[i];
+        if (j->alive && memmem(cg.p, cg.n, j->unit, strlen(j->unit))) return (long)i;
+    }
     return -1;
 }
-void tracker_bench(config_t *cfg, int n) {
-    (void)cfg;
-    (void)n;
-    eprint("vitals: job tracking needs Linux\n");
+
+/* Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup. NVML
+ * per-process queries cost ~1.5 ms each, so they run every 10 s and the
+ * values are held in between (also skipped when no job is running). */
+static void sample_gpu(tracker_t *t, collector_t *col, int64_t now) {
+    nvml_t *nv = collector_nvml(col);
+    if (!nv) return;
+    bool any = false;
+    for (size_t i = 0; i < t->njobs; i++) any = any || t->jobs[i]->alive;
+    if (any && now - t->last_gpu_query >= GPU_EVERY) {
+        t->last_gpu_query = now;
+        for (size_t i = 0; i < t->njobs; i++) {
+            t->jobs[i]->vram_now = 0;
+            t->jobs[i]->sm_now = 0;
+            t->jobs[i]->sm_seen = false;
+        }
+        for (size_t d = 0; d < nvml_count(nv); d++) {
+            uint64_t pt = cpu_ns();
+            size_t np = nvml_processes(nv, d, t->procs_buf, ARRAY_LEN(t->procs_buf));
+            mark(6, &pt);
+            for (size_t k = 0; k < np; k++) {
+                long ji = job_of_pid(t, t->procs_buf[k].pid);
+                if (ji < 0) continue;
+                if (t->procs_buf[k].used_gpu_memory < (1ULL << 50)) t->jobs[ji]->vram_now += t->procs_buf[k].used_gpu_memory;
+            }
+            mark(6, &pt);
+            size_t nu = nvml_process_util(nv, d, t->putil_buf, ARRAY_LEN(t->putil_buf));
+            mark(7, &pt);
+            /* several samples per pid are possible: average them per pid */
+            const nvml_putil_t *ps = t->putil_buf;
+            for (size_t k = 0; k < nu; k++) {
+                bool dup = false;
+                for (size_t e = 0; e < k; e++) dup = dup || ps[e].pid == ps[k].pid;
+                if (dup) continue;
+                double sum = 0, cnt = 0;
+                for (size_t e = k; e < nu; e++)
+                    if (ps[e].pid == ps[k].pid) {
+                        sum += ps[e].sm_util;
+                        cnt += 1;
+                    }
+                long ji = job_of_pid(t, ps[k].pid);
+                if (ji < 0) continue;
+                t->jobs[ji]->sm_now += sum / cnt;
+                t->jobs[ji]->sm_seen = true;
+            }
+        }
+        for (size_t i = 0; i < t->njobs; i++)
+            if (t->jobs[i]->sm_now > 100) t->jobs[i]->sm_now = 100;
+    }
+    for (size_t i = 0; i < t->njobs; i++) {
+        job_t *j = t->jobs[i];
+        if (!j->alive) continue;
+        if (j->vram_now > j->vram_peak) j->vram_peak = j->vram_now;
+        if (j->sm_seen) {
+            j->sm_sum += j->sm_now;
+            j->sm_n++;
+            if (j->sm_now > 0) j->gpu_active_s += INTERVAL;
+        }
+    }
 }
+
+/* ------------------------------------------------------------ public */
+
+tracker_t *tracker_new(config_t *cfg, collector_t *col) {
+    (void)col;
+    char *dir = xasprintf("%s/jobs", cfg->data_dir);
+    if (mkdirp(dir)) {
+        free(dir);
+        return NULL;
+    }
+    tracker_t *t = xcalloc(1, sizeof *t);
+    t->cfg = cfg;
+    t->jobs_dir = dir;
+    return t;
+}
+
+static void job_destroy(job_t *j) {
+    close_job(j);
+    lease_free(&j->lease);
+    free(j->unit);
+    free(j);
+}
+
+void tracker_free(tracker_t *t) {
+    if (!t) return;
+    persist(t);
+    for (size_t i = 0; i < t->njobs; i++) {
+        flush_block(t, t->jobs[i]);
+        job_destroy(t->jobs[i]);
+    }
+    free(t->jobs);
+    for (size_t i = 0; i < t->nleases; i++) lease_free(&t->leases[i]);
+    free(t->leases);
+    scratch_free(&t->scratch);
+    free(t->jobs_dir);
+    free(t);
+}
+
+/* Called every daemon tick (1 s); samples jobs every 2 s. */
+void tracker_tick(tracker_t *t, int64_t now, collector_t *col) {
+    const col_shared_t *sh = collector_shared(col);
+    t->acc_busy_us += sh->busy_us;
+    if (sh->has_pkg) {
+        t->acc_pkg_j += sh->pkg_w * sh->dt_s;
+        t->acc_pkg_known = true;
+    }
+    for (int i = 0; i < NVML_MAX_DEVS; i++)
+        if (sh->has_gpu[i]) t->acc_gpu_j[i] += sh->gpu_w[i] * sh->dt_s;
+    if (mod_floor(now, INTERVAL) != 0) return;
+    uint64_t pt = cpu_ns();
+    refresh_leases(t, false);
+    mark(0, &pt);
+    discover(t, now);
+    mark(1, &pt);
+    uint64_t now_ns = mono_ns();
+    /* per-job cgroup counters */
+    double total_job_cpu = 0;
+    for (size_t i = 0; i < t->njobs; i++) {
+        if (!t->jobs[i]->alive) continue;
+        sample_job(t, t->jobs[i], now_ns);
+        total_job_cpu += t->jobs[i]->cpu_delta_us;
+    }
+    mark(2, &pt);
+    sample_gpu(t, col, now);
+    mark(3, &pt);
+    /* energy apportioning */
+    double busy = t->acc_busy_us > total_job_cpu ? t->acc_busy_us : total_job_cpu;
+    double sm_total = 0;
+    size_t lock_holders = 0;
+    for (size_t i = 0; i < t->njobs; i++) {
+        const job_t *j = t->jobs[i];
+        if (!j->alive) continue;
+        if (j->sm_seen) sm_total += j->sm_now;
+        if (j->lease.gpu_lock) lock_holders++;
+    }
+    double gpu_j = 0;
+    for (int i = 0; i < NVML_MAX_DEVS; i++) gpu_j += t->acc_gpu_j[i];
+    for (size_t i = 0; i < t->njobs; i++) {
+        job_t *j = t->jobs[i];
+        if (!j->alive) continue;
+        double ej = 0, eg = 0;
+        if (t->acc_pkg_known && busy > 0) ej = t->acc_pkg_j * (j->cpu_delta_us / busy);
+        if (sm_total > 0) eg = gpu_j * (j->sm_now / sm_total);
+        else if (lock_holders > 0 && j->lease.gpu_lock) eg = gpu_j / (double)lock_holders;
+        j->e_cpu_j += ej;
+        j->e_gpu_j += eg;
+        double w = (ej + eg) / INTERVAL;
+        record(t, j, now, S_W, round_i(w * 10));
+        if (j->vram_now > 0 || j->sm_seen) {
+            record(t, j, now, S_VRAM, (int64_t)(j->vram_now >> 20));
+            record(t, j, now, S_SM, round_i(j->sm_now));
+        }
+    }
+    t->acc_busy_us = 0;
+    t->acc_pkg_j = 0;
+    t->acc_pkg_known = false;
+    memset(t->acc_gpu_j, 0, sizeof t->acc_gpu_j);
+    /* finished jobs: cgroup gone (swap-remove, as Zig, so the order matches) */
+    size_t i = 0;
+    while (i < t->njobs) {
+        job_t *j = t->jobs[i];
+        if (!j->alive && now - j->last_seen > 10) {
+            finish(t, j, now);
+            t->jobs[i] = t->jobs[t->njobs - 1];
+            t->njobs--;
+            job_destroy(j);
+        } else {
+            i++;
+        }
+    }
+    mark(5, &pt);
+    if (now - t->last_persist >= 60) {
+        persist(t);
+        t->last_persist = now;
+    }
+    if (now - t->last_retention >= 86400) {
+        retention(t, now);
+        t->last_retention = now;
+    }
+    mark(4, &pt);
+}
+
+void tracker_json(tracker_t *t, buf_t *out, int64_t since) {
+    int64_t now = now_s();
+    buf_cstr(out, "{\"live\":[");
+    bool first = true;
+    for (size_t i = 0; i < t->njobs; i++) {
+        if (!t->jobs[i]->alive) continue;
+        if (!first) buf_byte(out, ',');
+        first = false;
+        live_json(out, t->jobs[i], now);
+    }
+    buf_cstr(out, "],\"done\":[");
+    if (since > 0) append_summaries(t->jobs_dir, since, out);
+    buf_cstr(out, "]}");
+}
+
+/* ------------------------------------------------------------ job series */
+
+int tracker_series(tracker_t *t, str_t key, result_t *res) {
+    job_t *live = NULL;
+    for (size_t i = 0; i < t->njobs; i++)
+        if (str_eqc(key, t->jobs[i]->lease.id) || str_eqc(key, t->jobs[i]->unit)) live = t->jobs[i];
+    jobs_read_series(t->jobs_dir, key, live ? live->start : 0, res);
+    if (live && live->block_used) {
+        for (int s = 0; s < NS; s++) {
+            int64_t v64[SLOTS];
+            for (int i = 0; i < SLOTS; i++) v64[i] = live->block[s][i] == INT32_MIN ? MISSING : live->block[s][i];
+            jobs_add_raw64(res, (size_t)s, live->block_start, INTERVAL, v64, SLOTS, series_scales[s]);
+        }
+    }
+    return 0;
+}
+
+/* Development: CPU per job-tracker tick, by phase (uses --data for job files). */
+void tracker_bench(config_t *cfg, int n) {
+    if (n < 1) n = 1;
+    registry_t reg = {0};
+    collector_t *col = collector_new(&reg);
+    sample_t s = {0};
+    tracker_t *t = tracker_new(cfg, col);
+    if (!t) {
+        eprint("vitals: cannot create %s/jobs\n", cfg->data_dir);
+        collector_free(col);
+        reg_free(&reg);
+        return;
+    }
+    int64_t now = now_s();
+    now -= mod_floor(now, 2);
+    for (int i = 0; i < 2; i++) {
+        sample_reset(&s, reg.n, now_s());
+        collector_sample(col, &s);
+        tracker_tick(t, now, col);
+        now += 2;
+        sleep_ms(1000);
+    }
+    memset(prof_ns, 0, sizeof prof_ns);
+    for (int i = 0; i < n; i++) {
+        sleep_ms(2000);
+        sample_reset(&s, reg.n, now_s());
+        collector_sample(col, &s);
+        tracker_tick(t, now, col);
+        now += 2;
+    }
+    uint64_t total = 0;
+    for (int i = 0; i < 8; i++) {
+        out_printf("%s: %llu us/tick\n", prof_names[i], (unsigned long long)(prof_ns[i] / (uint64_t)n / 1000));
+        total += prof_ns[i];
+    }
+    out_printf("total: %llu us/tick (%zu jobs)\n", (unsigned long long)(total / (uint64_t)n / 1000), t->njobs);
+    out_flush();
+    tracker_free(t);
+    sample_free(&s);
+    collector_free(col);
+    reg_free(&reg);
+}
+
 #endif

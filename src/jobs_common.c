@@ -23,7 +23,10 @@ void month_name(int64_t ts, char buf[8]) {
     unsigned m, d;
     civil(ts / 86400, &y, &m, &d);
     if (y > 9999) y = 9999;
-    snprintf(buf, 8, "%04d-%02u", (int)y, m);
+    char tmp[32]; /* gcc's -Wformat-truncation cannot see the ranges */
+    snprintf(tmp, sizeof tmp, "%04d-%02u", (int)y, m);
+    memcpy(buf, tmp, 7);
+    buf[7] = 0;
 }
 
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
