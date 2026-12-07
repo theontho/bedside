@@ -1,0 +1,231 @@
+# vitals storage format (version 1)
+
+This document specifies everything vitals writes to disk, precisely enough to
+re-implement a compatible reader or writer in another language. All integers
+are **little-endian**. "varint" is unsigned LEB128 (7 bits per byte, low
+groups first, high bit = continuation, at most 10 bytes, value < 2^64).
+"svarint" is a varint of the zigzag-encoded signed value. CRC32 is the IEEE
+802.3 polynomial (reflected 0xEDB88320, init 0xFFFFFFFF, final xor
+0xFFFFFFFF; the zlib/PNG CRC).
+
+```
+zigzag(v)   = (v << 1) ^ (v >> 63)            (arithmetic shift, 64-bit)
+unzigzag(u) = (u >> 1) ^ -(u & 1)
+```
+
+## Data model
+
+A **series** is a named sequence of samples, e.g. `cpu`, `g0.pw`,
+`n.eth0.rx`. Each series has a fixed integer **scale**; a stored value `s`
+means the real value `s / scale` (for example `cpu` has scale 10, so `457`
+is 45.7%). Values are signed 64-bit integers in files and are limited to the
+i32 range on the wire and in the WAL. A slot may be **missing** (not
+measured). Series names and units are listed in
+[PROTOCOL.md](PROTOCOL.md#series).
+
+Time is Unix seconds (UTC). Data are kept in three **tiers**, each split into
+fixed, epoch-aligned **chunks** (`chunk_start = t - t mod chunk_secs`):
+
+| tier  | slot interval        | chunk length | default retention | columns per series   |
+|-------|----------------------|--------------|-------------------|----------------------|
+| `raw` | sampling interval (1 s Linux, 2 s macOS) | 3600 s (1 h) | 30 days  | 1: value      |
+| `1m`  | 60 s                 | 86400 s (1 day) | 2 years       | 4: n, min, avg, max  |
+| `15m` | 900 s                | 604800 s (7 days) | 10 years    | 4: n, min, avg, max  |
+
+Retention is configurable (`[retention]` in the config). A chunk is deleted
+when its whole span is older than `now - retention`.
+
+## Directory layout
+
+```
+<data>/                      default $XDG_STATE_HOME/vitals or ~/.local/state/vitals
+  lock                       flock(2) held by the running daemon
+  wal                        write-ahead log of the open raw chunk
+  raw/<start>.vch            sealed raw chunks (start = Unix seconds, decimal)
+  1m/<start>.vch             1-minute rollup chunks
+  15m/<start>.vch            15-minute rollup chunks
+  *.vch.bad                  chunks that failed to decode, moved aside (never read)
+  jobs/<day_start>.vjs       per-job series blocks (Linux, agent-coord)
+  jobs/YYYY-MM.jsonl         per-job summaries, one JSON object per line
+  jobs/live.state            accumulators of running jobs (text)
+```
+
+Every complete file is written atomically: write `name.tmp`, fsync, rename
+over `name`, fsync the directory. Readers ignore `*.tmp`.
+
+## Chunk file (`.vch`)
+
+```
+offset size  field
+0      4     magic "VTLC"
+4      2     u16 version = 1
+6      1     u8 kind: 0 = raw, 1 = rollup
+7      1     u8 reserved = 0
+8      8     i64 start          chunk start, Unix seconds
+16     4     u32 interval       seconds per slot
+20     4     u32 slots          slots per column (chunk_secs / interval)
+24     4     u32 nseries
+28     ...   nseries entries
+end-4  4     u32 CRC32 of every preceding byte of the file
+```
+
+Entry:
+
+```
+varint name_len, name bytes (UTF-8)
+varint scale                  (>= 1)
+u8     ncols                  1 for raw, 4 for rollup
+varint body_len
+body   ncols encoded columns, back to back (column encoding below)
+```
+
+Readers must check magic, version, CRC, `ncols` against `kind`, and that
+every column decodes to exactly `slots` slots. Entry order is not significant;
+names are unique within a file. Writers may omit series that have no present
+value in the chunk; readers treat an absent series as all-missing.
+
+### Rollup columns
+
+For bucket `b` (time `start + b*interval`), the four columns hold:
+
+- `n`: number of raw samples aggregated (0 or missing means no data).
+- `min`, `max`: minimum and maximum raw stored value.
+- `avg`: arithmetic mean of the raw stored values, rounded half up:
+  `floor((2*sum + n) / (2*n))`.
+
+All four are in the series' scale. If a raw window was recorded with a
+different scale than the rollup chunk, values are converted with
+`round(v * to_scale / from_scale)`. Rollups are always computed from raw data
+(both `1m` and `15m` are built from the sealed raw hour, not from each other).
+A bucket is written by exactly one raw hour, because hour boundaries are also
+1-minute and 15-minute boundaries.
+
+## Column encoding
+
+A column encodes `slots` slots, each a signed 64-bit value or missing.
+
+```
+presence:  varint nruns, then nruns varints: run lengths that alternate
+           present, missing, present, ... starting with PRESENT
+           (the first run may be 0). Runs sum to `slots`.
+mode:      u8
+payload:   depends on mode; covers only the present values, in order
+```
+
+Let `v[0..k)` be the present values.
+
+| mode | name              | payload |
+|------|-------------------|---------|
+| 0    | empty             | nothing (k must be 0) |
+| 1    | constant          | svarint `v[0]` (all values equal) |
+| 2    | frame-of-reference| svarint `lo = min(v)`; words of `u[i] = v[i] - lo` (as unsigned) for i in 0..k |
+| 3    | delta             | svarint `v[0]`; words of `zigzag(v[i] - v[i-1])` for i in 1..k |
+| 4    | delta-of-delta    | svarint `v[0]`; if k >= 2: svarint `d1 = v[1] - v[0]`, then words of `zigzag(d[i] - d[i-1])` for i in 2..k with `d[i] = v[i] - v[i-1]` |
+
+"words of x" is: `varint nwords`, then `nwords` u64 **Simple-8b** words that
+decode to exactly the listed number of values (which may be 0, giving
+`nwords = 0`). In mode 4 with k = 1 the word count is still present (0).
+Arithmetic is wrapping 64-bit. The encoder tries modes 2, 3 and 4 and keeps
+the shortest (ties: the earlier mode); any mode is valid to a reader.
+
+### Simple-8b
+
+Each u64 word: selector in bits 60..63, payload in bits 0..59. Values are
+packed starting at bit 0 (value j occupies bits `[j*bits, (j+1)*bits)`).
+
+| selector | 0   | 1   | 2  | 3  | 4  | 5  | 6  | 7  | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 |
+|----------|-----|-----|----|----|----|----|----|----|---|---|----|----|----|----|----|----|
+| count    | 240 | 120 | 60 | 30 | 20 | 15 | 12 | 10 | 8 | 7 | 6  | 5  | 4  | 3  | 2  | 1  |
+| bits     | 0   | 0   | 1  | 2  | 3  | 4  | 5  | 6  | 7 | 8 | 10 | 12 | 15 | 20 | 30 | 60 |
+
+Selectors 0 and 1 are runs of 240 / 120 zeros and are only used for full
+runs. The last word of a sequence may be partially used (selector >= 2): the
+decoder takes `min(count, remaining)` values from it. Values must be
+< 2^60; a column whose values cannot be expressed that way is not encodable
+(vitals never produces one: stored values are within i32 range).
+
+The encoder picks, for each word, the first selector whose count (limited to
+the remaining values) all fit in its bit width.
+
+## Write-ahead log (`wal`)
+
+The open (current) raw hour lives in memory and in `wal`. The WAL is a
+sequence of records:
+
+```
+u32 len, u32 crc32(payload), payload[len]
+```
+
+Payload, first byte = type:
+
+| type | contents | meaning |
+|------|----------|---------|
+| `H`  | i64 chunk start, u32 interval | starts a new open chunk; resets ids and previous values |
+| `D`  | varint id, varint scale, varint name_len + name | defines WAL series id `id` (ids are dense: 0, 1, 2, ... in order of definition) |
+| `S`  | varint slot, varint n, then n varints | one sample at `start + slot*interval`, for series ids 0..n-1 |
+
+In an `S` record each value is `0` (missing) or `zigzag(value - prev[id]) + 1`,
+where `prev[id]` is the last present value of that id since the `H` record
+(initially 0). Values are clamped to the i32 range.
+
+Records are appended every tick and the file is fsynced every 5 s (so a crash
+loses at most ~5 s). On start, the daemon replays the WAL: it stops at the
+first record that is short or fails its CRC (a torn tail; it is dropped and
+the WAL rewritten). If the WAL's chunk is no longer the current hour, it is
+sealed (written as a raw chunk, rolled up) unless that chunk file already
+exists, in which case the WAL is discarded. When an hour ends the open chunk
+is sealed and the WAL restarts with a new `H` record.
+
+## Job files (Linux, `jobs/`)
+
+### `<day_start>.vjs`: series blocks
+
+`day_start` = start of the UTC day (Unix seconds) of the block's start. The
+file is a sequence of frames `u32 len, u32 crc32(payload), payload`; a reader
+stops at the first short or bad frame. Each payload is one 5-minute block of
+one job:
+
+```
+varint+bytes lease id     (e.g. "L37498"; may be empty)
+varint+bytes unit         (cgroup leaf name, e.g. "agent-coord-L37498-1234.scope")
+i64          block start  (Unix seconds, multiple of the interval)
+u32          interval     (2)
+u32          slots        (150)
+varint       nseries
+nseries times: varint+bytes name, varint scale, one encoded column of `slots` slots
+```
+
+Job series (scale in parentheses): `cpu` cores used (100), `cpu.sys` (100),
+`mem` memory.current MiB (1), `io.r`/`io.w` KiB/s (1, 2 significant
+digits), `psi.cpu`/`psi.mem`/`psi.io` % of time stalled (1), `vram` MiB (1),
+`sm` % SM utilization (1), `w` apportioned watts (10).
+
+### `YYYY-MM.jsonl`: summaries
+
+One JSON object per finished job, appended when its cgroup disappears (UTC
+month of the end time). Fields: `v` (1), `lease`, `unit`, `label`, `as`
+(requester), `repo`, `locks` (comma-separated), `start`, `end`, `wall` (s),
+`res_cores`, `res_mem` (bytes) — the reservation from agent-coord —
+`cpu_user_s`, `cpu_sys_s` (cgroup lifetime), `cpu_seen_s` (observed by
+vitals), `cores_avg`, `cores_p95`, `cores_max`, `mem_peak`, `mem_avg`
+(bytes), `io_r`, `io_w` (bytes), `psi_cpu_s`, `psi_mem_s`, `psi_io_s`
+(stalled seconds), `vram_peak` (bytes), `sm_avg` (%), `gpu_active_s`,
+`e_cpu_wh`, `e_gpu_wh`, `e_wh` (apportioned energy).
+
+Energy apportioning: CPU package energy over each 2 s tick is split by each
+job's share of busy CPU time; GPU energy is split by per-process SM
+utilization (NVML, mapped pid → cgroup), or evenly among jobs holding the
+`gpu` lock when no utilization is reported.
+
+### `live.state`
+
+Text, one line per running job:
+`unit start e_cpu_j e_gpu_j cores_max mem_peak vram_peak sm_sum sm_n gpu_active_s`,
+so a daemon restart keeps accumulated energy and peaks.
+
+Job files are deleted after `jobs_retention` (default 180 days).
+
+## Size
+
+Measured numbers and the reasoning behind the encoding are in
+[DEV-NOTES.md](DEV-NOTES.md#storage-size).

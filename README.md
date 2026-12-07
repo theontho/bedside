@@ -1,3 +1,206 @@
 # vitals
 
-A compact native system-stats daemon and TUI, in Zig. Work in progress.
+A small native system monitor for Linux and macOS, written in Zig with no
+third-party dependencies. It has three parts:
+
+- **`vitals daemon`** samples the machine every second (every 2 s on macOS)
+  and stores samples in a compact columnar time-series store. It keeps raw
+  data for 30 days, 1-minute rollups for 2 years and 15-minute rollups for 10
+  years, and serves a read-only API.
+- **`vitals`** is a terminal UI. It reads from the local daemon or a remote
+  one, and falls back to sampling by itself. It has history zoom
+  (live/1h/1d/1w/1mo) with scrollback, a per-job view, and a power and cost
+  line.
+- **`vitals summary | jobs | export | status | fsck`** report on the stored
+  data.
+
+On Linux it also tracks [agent-coord](https://github.com/theontho/skill-dump)
+jobs per cgroup: CPU, memory, IO, pressure, GPU memory and utilization, and
+apportioned energy. It compares what each job reserved with what it used.
+
+```
+gpu-box                                                ↯411W                                               16:26:17
+─ Ryzen 5 5600X 6-Core ─────────────────────────────── │ ─ RTX 3090 ────────────────────────────────────────────
+CPU  █████████████████████████░░░░░░░  80%        75°C │ GPU  ████████████████████████████████ 100%        70°C
+     ...                                               │ VRAM ███████████░░░░░░░░░░░░░░░░░░░░  31%  7.5G/24.0G
+RAM  ██████████████░░░░░░░░░░░░░░░░░░  40% 25.1G/62.7G │ ─ Power ───────────────────────────────────────────
+SWAP ███░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   8%   9.9G/125G │ ↯ 411W total · CPU+GPU
+─ Network ──────────────────────────────────────────── │ CPU  ██████░░░░░░░░░░░░░░░░░░░░░░░░  76W  18% of total
+▼ 14.0K/s                  ▲ 11.0K/s                   │ GPU  █████████████████████████████░ 335W       of 350W
+peak 2.1M/s  ·  tailscale ▼0B/s ▲0B/s                  │ $0.269/h · $6.46/day at ≈489W wall est.
+q quits · live · +/- zoom · ←→ scroll · j jobs · tab host · 1s
+```
+
+## What it measures
+
+**Linux** (every second; sensors and slow NVML fields every 10 s; processes
+every 30 s):
+- CPU: total, per core, and the user/system/iowait/nice split; load; PSI
+  pressure.
+- Memory: memory, swap and zram; ZFS ARC.
+- Devices: disks and network. Tailscale is reported separately; virtual
+  interfaces are skipped.
+- Temperatures.
+- NVIDIA GPUs through NVML, loaded with dlopen: utilization, memory, power,
+  clocks, throttle reasons, per-process VRAM and SM use.
+- AMD GPUs and APUs from `gpu_metrics`, including the APU CPU/SoC/GFX power
+  split.
+- CPU package power from RAPL, via the `vitals-rapl` helper.
+- Process count and coding-agent process counts.
+
+**macOS** (every 2 s, no sudo):
+- CPU per core with efficiency/performance cluster averages.
+- Memory as Activity Monitor computes it, and swap.
+- Wi-Fi, Ethernet and Tailscale traffic, separately.
+- Disks.
+- From IOReport: CPU, GPU, ANE and DRAM power, and GPU utilization.
+- Whole-machine power from the battery controller.
+- Temperatures (IOHID sensors), thermal pressure, battery and AC state.
+
+Nothing spawns a process per sample. Optionally, a Shelly or Tasmota smart
+plug gives power measured at the wall.
+
+## Install
+
+Requires Zig **0.17.1** (pinned in `mise.toml` and `build.zig.zon`).
+
+```sh
+mise install                      # or install zig 0.17.1 another way
+zig build -Drelease               # ReleaseSafe; binaries in zig-out/bin
+install -m 0755 zig-out/bin/vitals ~/.local/bin/
+zig build test                    # unit tests
+```
+
+`zig build release` cross-compiles the Linux x86_64 binaries into
+`zig-out/release/x86_64-linux`. Build the macOS binary natively on a Mac,
+because it links the system IOKit and CoreFoundation frameworks.
+
+### CPU power on Linux (optional)
+
+Since 2020 the RAPL energy counters are readable by root only. `vitals-rapl`
+is a tiny helper: it opens the counters, drops every capability, sets
+`no_new_privs` and then only answers "read the counter" requests over a pipe
+(protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md#vitals-rapl-helper-protocol)).
+Install it once:
+
+```sh
+sudo install -m 0755 zig-out/bin/vitals-rapl /usr/local/bin/vitals-rapl
+sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl
+```
+
+The daemon looks for the helper next to its own binary, then in
+`/usr/local/bin`. Without the helper, power figures cover the GPUs only.
+
+### Running the daemon
+
+Run `vitals daemon` under your service manager. Two examples (not installed
+by vitals):
+
+```ini
+# ~/.config/systemd/user/vitals.service
+[Unit]
+Description=vitals system stats daemon
+[Service]
+ExecStart=%h/.local/bin/vitals daemon
+Restart=on-failure
+Nice=5
+[Install]
+WantedBy=default.target
+```
+
+On macOS, use a LaunchAgent whose `ProgramArguments` is
+`[".../vitals", "daemon"]` and has `KeepAlive` set.
+
+Only one daemon can use a data directory at a time (it is guarded by
+`<data>/lock`). For tests, use `--data DIR --socket PATH`.
+
+## Usage
+
+```
+vitals [--host NAME|ADDR]                 TUI (local daemon by default)
+vitals daemon [--data DIR] [--socket P]   collector + read-only API
+vitals status                             daemon, storage use per tier, projection
+vitals summary --since 7d [--json]        avg/p5/p50/p95/max, time above thresholds,
+                                          kWh, cost, idle floor and its yearly cost
+vitals jobs [--since 7d] [--by label|as|repo] [--json]
+                                          reserved vs used cores, memory, GPU, energy
+vitals export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
+vitals fsck                               verify every chunk (CRC and decode)
+```
+
+`--since` accepts `30m`, `12h`, `7d`, `2w`, `3mo`, `1y` or a local time
+(`2026-12-01` or `2026-12-01 08:00`). `summary`, `jobs` and `export` use the
+daemon, so the current hour is included. They also take `--host`. Without a
+daemon they read the chunk files directly.
+
+TUI keys: `q` quit · `tab`/`shift-tab` or `1`–`9` switch host · `+`/`-`
+(or `z`/`Z`) zoom live → 1h → 1d → 1w → 1mo · `←`/`→` (`h`/`l`) scroll back
+and forth · `L`/`g` back to live · `j` jobs view · `r` reconnect.
+
+## Configuration
+
+`~/.config/vitals/config.toml` (every key is optional):
+
+```toml
+price_per_kwh = 0.55          # enables cost figures
+currency = "$"
+baseline_watts = 30           # added to measured parts for the wall estimate
+psu_efficiency = 0.9
+interval = 1                  # seconds (macOS default 2)
+data_dir = "~/.local/state/vitals"
+
+[retention]                   # bare numbers are days; 30d, 2y, ... also work
+raw = 30
+"1m" = "2y"
+"15m" = "10y"
+jobs = 180
+
+[api]
+listen = ["100.x.y.z:7777"]   # read-only TCP listeners, e.g. on the tailnet address
+
+[hosts]                       # TUI tab / number keys, and --host NAME
+gpu-box = "100.x.y.z:7777"
+nas = "nas.example.ts.net:7777"
+
+[plug]                        # optional smart plug -> p.wall
+type = "shelly"               # shelly (Gen2+/Plus, falls back to Gen1) or tasmota
+url = "http://192.0.2.10"
+interval = 2
+```
+
+The TCP API is read-only and unauthenticated. Bind it to a private
+interface, such as a Tailscale address, not to `0.0.0.0` on an untrusted
+network.
+
+## Storage
+
+- Raw samples are kept in hourly chunks and the rollups in daily (1m) and
+  weekly (15m) chunks. Every chunk is one self-describing, CRC-checked file
+  with columnar encoding.
+- Each column picks the smallest of constant, frame-of-reference, delta or
+  delta-of-delta coding, packed with Simple-8b. Missing values cost only a
+  run-length entry.
+- The open hour is kept in an fsynced write-ahead log (synced every 5 s), so
+  a crash loses at most a few seconds and a torn tail is recovered on start.
+- Sealing a chunk is atomic (write to a temp file, fsync, rename).
+- The format is fully specified in [docs/FORMAT.md](docs/FORMAT.md) and the
+  daemon API in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+Measured sizes, CPU and memory use, and the reasoning behind the encoding
+(including why there is no general-purpose compressor) are in
+[docs/DEV-NOTES.md](docs/DEV-NOTES.md).
+
+## Footprint
+
+Measured on the machines it was developed on (details in DEV-NOTES):
+
+| | CPU (share of one core) | RSS |
+|---|---|---|
+| daemon, Linux (Ryzen 5600X + RTX 3090, heavily loaded) | ≈0.09% (0.13% with job tracking) | 12.8 MB, of which 4.5 MB anonymous |
+| daemon, macOS (M1 Pro, 2 s interval) | ≈0.17% | 11.3 MB |
+| TUI against the daemon, Linux | ≈0.03% | 3.1 MB |
+| TUI sampling by itself, Linux | ≈0.27% | 29 MB (NVML loaded in-process) |
+
+## License
+
+MIT, see [LICENSE](LICENSE).

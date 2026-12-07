@@ -138,3 +138,36 @@ pub fn fsck(gpa: Allocator, cfg: *config.Config) !usize {
     out.print("{d} of {d} chunk files OK\n", .{ total - bad, total });
     return bad;
 }
+
+/// Development: per-series encoded size of one chunk file (`vitals chunk-stats FILE`).
+pub fn chunkStats(gpa: Allocator, path: []const u8) !void {
+    var pb: [1024]u8 = undefined;
+    const data = try sys.readFileAlloc(gpa, try sys.fmtz(&pb, "{s}", .{path}), 256 << 20);
+    defer gpa.free(data);
+    var cr = try store.ChunkReader.open(data);
+    var out = sys.Out{};
+    defer out.flush();
+    var u: std.ArrayList(u64) = .empty;
+    defer u.deinit(gpa);
+    const col = try gpa.alloc(i64, @as(usize, cr.slots) * 4);
+    defer gpa.free(col);
+    var total: usize = 0;
+    while (try cr.next()) |e| {
+        var outs: [4][]i64 = undefined;
+        for (0..e.ncols) |k| outs[k] = col[k * cr.slots .. (k + 1) * cr.slots];
+        try store.decodeEntry(e, outs[0..e.ncols], &u, gpa);
+        var present: usize = 0;
+        var distinct_runs: usize = 0;
+        var prev: i64 = codec.MISSING;
+        for (outs[0]) |v| {
+            if (v != codec.MISSING) present += 1;
+            if (v != prev) distinct_runs += 1;
+            prev = v;
+        }
+        // mode byte of the first column (see FORMAT.md)
+        const mode = if (e.body.len > 0) e.body[0] else 0;
+        out.print("{s:<20} {d:>6} B  {d:>5} present  {d:>5} changes  {d:.2} bits/value  mode {d}\n", .{ e.name, e.body.len, present, distinct_runs, @as(f64, @floatFromInt(e.body.len * 8)) / @as(f64, @floatFromInt(@max(present, 1))), mode });
+        total += e.body.len;
+    }
+    out.print("total {d} B of {d} (header+names {d})\n", .{ total, data.len, data.len - total });
+}

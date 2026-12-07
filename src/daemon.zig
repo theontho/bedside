@@ -438,7 +438,7 @@ pub const Daemon = struct {
                 var r = codec.Reader.init(payload);
                 const since = r.int(i64) catch 0;
                 const at = try proto.begin(&cl.out, @intFromEnum(proto.Resp.jobs));
-                if (d.jobs) |*j| try j.writeJson(&cl.out, since) else try cl.out.bytes("[]");
+                if (d.jobs) |*j| try j.writeJson(&cl.out, since) else try cl.out.bytes("{\"live\":[],\"done\":[]}");
                 proto.end(&cl.out, at);
             },
             .job_series => {

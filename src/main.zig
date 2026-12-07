@@ -83,6 +83,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
         report.jobs(gpa, &cfg, args.opt("--host"), args.opt("--since"), args.opt("--by"), args.flag("--json")) catch |e| fail(e);
     } else if (eql(u8, cmd, "export")) {
         report.exportCsv(gpa, &cfg, args.opt("--host"), args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")) catch |e| fail(e);
+    } else if (eql(u8, cmd, "chunk-stats")) {
+        try status.chunkStats(gpa, if (argv.len > 2) argv[2] else "");
     } else if (eql(u8, cmd, "bench-jobs")) {
         try benchJobs(gpa, &cfg, &args);
     } else if (eql(u8, cmd, "bench-sample")) {
