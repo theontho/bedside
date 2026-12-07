@@ -79,4 +79,70 @@ casts of remote values (all go through a saturating `f2i`), and the fixed
 | unit tests under ASan and UBSan | all pass |
 | `fuzz-chunks` 200000 (release) + 50000 (ASan) mutations of real chunks | 0 crashes |
 | `fuzz-wal` 20000 CRC-valid mutated WALs (ASan) | 0 crashes |
-| ASan daemon on macOS | no reports |
+| ASan daemon on macOS (58 samples) and gpu-box (5 min, NVML + RAPL + a finished job) | no reports |
+| ASan TUI: every `--dump` size/mode, 31 s interactive pty with resizes to 1x1 | no reports |
+| hostile fake daemon frames against the ASan TUI (see TUI bugs below) | no reports |
+| `leaks --atExit` on the macOS collector over 100 samples | 0 leaks |
+
+## More Zig bugs found by the ports of the collectors and the TUI
+
+These come from code reading, plus fake daemons serving hostile frames. They
+were not fixed in the Zig repo.
+
+**Linux collectors**
+- `scanCoreTemps` reads `core_id` and `physical_package_id` into the same
+  buffer, so per-core temperatures (`t.c.N`) are wrong or missing on Intel CPUs.
+- Several files are read into fixed buffers and silently truncated:
+  `/proc/stat` (64 KiB, which loses `boot=` on machines with many cores),
+  `/proc/self/mounts` (64 KiB), only 48 mounts on macOS, and `/proc/self/maps`.
+- Disk, network and job names are cut to 48 or 96 bytes and then compared
+  with the full name. Long names never match, so entries pile up on every
+  rescan, and labels can be cut in the middle of a UTF-8 character, which
+  produces invalid JSON.
+- `.vjs` block start times near the i64 maximum (`st + 300`), oversized
+  scales, unchecked lease grant times, RAPL wrap when the previous value is
+  above the stated maximum, and `io.stat` `+=` can all panic a safe build.
+- A failed `/proc/stat` read leaves a stale busy-CPU figure, which keeps being
+  counted in job energy. On APUs, `a0.pw` is always empty. NVML process counts
+  are trusted even when they exceed the buffer.
+
+**TUI, all crash reproduced against 4b59f09**
+- Info values: `interval=1e300`, `boot=-1e300` or `boot=inf`, a negative
+  `g0.thr`, `cores.e` larger than `cores`, and the key `gpu.=`.
+- Series and frames: a series named `n.rx` (slice out of bounds), `d.u`
+  (overflow in the classic disk panel), a result frame whose start is near
+  i64 max with `--zoom`, a negative jobs spark value, and a truncated directory
+  frame (a segfault, because names are left undefined).
+- CLI: `--zoom 7` gives "invalid enum value". With no daemon reachable, the
+  dump loop busy-spins.
+
+## Size and cost
+
+| | Zig (4b59f09) | C |
+|---|---|---|
+| source lines | 16,704 (including inline tests) | 17,656 src + 2,003 tests and scripts |
+| stripped binary, macOS arm64 | 1.0 MB | 330 KB |
+| stripped binary, Linux x86_64 | n/a | 393 KB |
+
+Daemon cost over 60 s, measured with both installed daemons running side by side:
+
+| host | CPU (C / Zig) | RSS (C / Zig) |
+|---|---|---|
+| Mac, M1 Pro | 0.25% / 0.28% | 9.9 MB / 20.6 MB |
+| gpu-box, NVIDIA | 0.25% / 0.22% | 12.3 MB / 15.1 MB |
+| nas, AMD APU + ZFS | 0.10% / 0.10% | 29.0 MB / 32.5 MB |
+
+The TUI at 120x40 over 60 s used 31 ms of CPU and 7.1 MiB in C, and 24 ms and
+8.2 MiB in Zig. The two wrote byte-identical terminal output.
+
+## Effort
+
+The port was done in one session by a coordinator and three parallel agents:
+storage and CLI, the macOS collector, the Linux collectors with fs and jobs,
+and the TUI. Most of the time went to matching output byte for byte: Zig float
+formatting, chunk encoder tie-breaking, and TUI layout rules. Very little went
+to memory safety, because the single bounds-checked reader together with UBSan
+in every test run caught problems early. The sanitizers never fired on the
+finished code. Their value was in the tests written against them, which made
+the C port hold up against hostile input better than the Zig original's safe
+build.
