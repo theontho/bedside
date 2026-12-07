@@ -3,11 +3,15 @@
 ## is shown) with the same reconnect backoff as the main view, and a short
 ## in-memory history per host from live frames.
 
-import std/[posix, strutils, tables, math]
-import sys, term, proto, graph, btheme, tuidata, config
+import std/[posix, strutils, tables, math, atomics]
+import sys, term, proto, graph, btheme, tuidata, config, hits
+from procs import nil
 
 const
-  maxHosts* = 16
+  maxHosts* = 256
+    ## Hosts the fleet view connects to and shows (more are counted in the
+    ## footer); the view scrolls when they do not fit.
+  maxAddrs = 8
   maxGpuRows = 2
   prefillSamples = 300
   prefillNames = ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display",
@@ -16,17 +20,36 @@ const
 type
   State* = enum sIdle, sConnecting, sLive, sDown
 
+  Resolve = object
+    ## A name lookup on its own thread, so slow DNS never freezes the UI.
+    ## The fleet abandons a lookup it no longer wants; whichever side
+    ## finishes last frees it (state: running -> done or abandoned). Lives
+    ## in C memory: the thread runs no Nim code that allocates.
+    state: Atomic[int32]
+    host: array[256, char]
+    port: array[16, char]
+    n: int
+    addrs: array[maxAddrs, Sockaddr_storage]
+    lens: array[maxAddrs, SockLen]
+    fams: array[maxAddrs, cint]
+
   FHost* = ref object
     name*, address*: string
     idx*: int              ## app host index (the key that opens it in the main view)
     conn*: Conn
     hasConn*: bool
+    res*: ptr Resolve      ## name lookup in progress (TCP hosts)
+    addrs*: array[maxAddrs, Sockaddr_storage]   ## its addresses, tried in order
+    lens*: array[maxAddrs, SockLen]
+    fams*: array[maxAddrs, cint]
+    nAddrs*, addrI*: int
     pendFd*: cint          ## non-blocking connect in progress
     pendUntilNs*: uint64
     state*: State
     dir*: SDir
     info*: Info
     have*: bool
+    liveSeen*: bool        ## a live frame arrived on the current connection
     lastT*: int64
     lastFrameNs*: uint64
     reconnectAtNs*: uint64
@@ -37,18 +60,122 @@ type
     hCpu*: Hist
     hGpu*: array[maxGpuRows, Hist]
     hRam*, hWatts*: Hist
+    topName*: string       ## busiest process (daemons with `procs=`), every 5 s
+    topCpu*: float64
+    topReqNs: uint64
+
+  Grid* = object
+    ## Cards in a grid: `cols` per row, `rows` rows in all, `vis` of them on
+    ## screen from row `first`; `avail` rows for the cards (the rest is the
+    ## footer). Scrolls when every row does not fit at cardMin.
+    cols*, rows*, vis*, first*, avail*: int
+    footer*: bool
 
   Fleet* = ref object
     hosts*: seq[FHost]
     fdHost: array[maxHosts, int]
     fdN: int
     isOpen*: bool
+    extra*: int    ## hosts in the table beyond maxHosts (named in the footer)
+    scroll*: int   ## first card row shown
+    grid*: Grid    ## the grid of the last frame (scroll limits, drag step)
+
+const cardMin* = 5
+  ## Smallest card that shows CPU, RAM and the info line (border included):
+  ## below it the view scrolls instead of squeezing the cards.
+
+proc scrolls*(g: Grid): bool = g.vis < g.rows
+proc maxFirst*(g: Grid): int = g.rows - g.vis
+proc rowH*(g: Grid, ri: int): int =
+  ## Height of visible row `ri` (rows share the space, the first ones get
+  ## the remainder).
+  if g.vis == 0: return 0
+  g.avail div g.vis + (if ri < g.avail mod g.vis: 1 else: 0)
+proc above*(g: Grid): int = g.first * g.cols
+proc below*(g: Grid, n: int): int = max(0, n - (g.first + g.vis) * g.cols)
+
+proc gridFor*(w, h, n, scroll: int): Grid =
+  # columns: in a short pane (under 24 rows) the hosts sit side by side, as
+  # many as get 32 columns each, like the host view's strip; otherwise two on
+  # wide screens, or when one column would leave boxes shorter than their
+  # content
+  var g = Grid(cols: 1, footer: h >= 12)
+  g.avail = if g.footer: h - 1 else: h
+  g.cols = if n == 0: 1
+           elif h < 24: clamp(w div 32, 1, n)
+           elif n >= 2 and (w >= 160 or (w >= 100 and g.avail div n < 6)): 2
+           else: 1
+  g.rows = (n + g.cols - 1) div g.cols
+  g.vis = g.rows
+  if g.rows > 0 and g.avail div g.rows < cardMin:
+    # a short pane that scrolls gets a footer row for the "more" counts
+    if not g.footer and h >= 4:
+      g.footer = true
+      g.avail = h - 1
+    g.vis = clamp(g.avail div cardMin, 1, g.rows)
+  g.first = min(scroll, g.rows - g.vis)
+  g
+
+# ---------------------------------------------------------------- name lookups
+
+proc cCalloc(n, size: csize_t): pointer {.importc: "calloc", header: "<stdlib.h>".}
+proc cFree(p: pointer) {.importc: "free", header: "<stdlib.h>".}
+
+const
+  resRunning = 0'i32
+  resDone = 1'i32
+  resAbandoned = 2'i32
+
+proc lookup(r: ptr Resolve) {.raises: [].} =
+  var hints: AddrInfo
+  hints.ai_socktype = SOCK_STREAM
+  var res: ptr AddrInfo
+  if getaddrinfo(cast[cstring](addr r.host[0]), cast[cstring](addr r.port[0]), addr hints, res) != 0 or res == nil: return
+  var it = res
+  while it != nil:
+    if r.n == maxAddrs: break
+    if it.ai_addr != nil and int(it.ai_addrlen) <= sizeof(Sockaddr_storage):
+      zeroMem(addr r.addrs[r.n], sizeof(Sockaddr_storage))
+      copyMem(addr r.addrs[r.n], it.ai_addr, int(it.ai_addrlen))
+      r.lens[r.n] = it.ai_addrlen
+      r.fams[r.n] = it.ai_family
+      inc r.n
+    it = it.ai_next
+  freeaddrinfo(res)
+
+proc resolveThread(arg: pointer): pointer {.noconv.} =
+  let r = cast[ptr Resolve](arg)
+  r.lookup()
+  # the fleet gave up on it meanwhile: free it here
+  var expect = resRunning
+  if not r.state.compareExchange(expect, resDone, moAcquireRelease, moAcquire): cFree(r)
+  nil
+
+proc startResolve(host, port: string): ptr Resolve =
+  let r = cast[ptr Resolve](cCalloc(1, csize_t(sizeof(Resolve))))
+  if r == nil: return nil
+  r.state.store(resRunning)
+  copyMem(addr r.host[0], unsafeAddr host[0], host.len)
+  copyMem(addr r.port[0], unsafeAddr port[0], port.len)
+  var th: Pthread
+  if pthread_create(addr th, nil, resolveThread, r) != 0:
+    # no thread: resolve here (blocking, as before)
+    r.lookup()
+    r.state.store(resDone, moRelease)
+    return r
+  discard pthread_detach(th)
+  r
+
+proc abandon(r: ptr Resolve) =
+  ## The fleet no longer wants the answer.
+  var expect = resRunning
+  if not r.state.compareExchange(expect, resAbandoned, moAcquireRelease, moAcquire): cFree(r)
 
 proc label(h: FHost): string =
   masked(1, "host ", h.idx + 1, h.info.getOr("host", h.name))
 
 proc newFleet*(hosts: openArray[Host]): Fleet =
-  result = Fleet()
+  result = Fleet(extra: max(0, hosts.len - maxHosts), grid: Grid(cols: 1))
   for i in 0 ..< min(hosts.len, maxHosts):
     result.hosts.add FHost(name: hosts[i].name, address: hosts[i].address, idx: i, pendFd: -1,
                            dir: newDir(), intervalS: 1)
@@ -64,6 +191,8 @@ proc close*(f: Fleet) =
     h.closeConn()
     if h.pendFd >= 0: discard posix.close(h.pendFd)
     h.pendFd = -1
+    if h.res != nil: h.res.abandon()
+    h.res = nil
     h.reconnectAtNs = 0
     h.state = sIdle
 
@@ -77,6 +206,8 @@ proc schedule(h: FHost) =
 proc failed(h: FHost) =
   if h.pendFd >= 0: discard posix.close(h.pendFd)
   h.pendFd = -1
+  if h.res != nil: h.res.abandon()
+  h.res = nil
   schedule(h)
 
 proc lost(h: FHost) =
@@ -95,11 +226,58 @@ proc established(h: FHost, fd: cint) =
     lost(h)
     return
   h.state = sLive
+  h.liveSeen = false
   h.prefilled = false
   h.filled = false
   h.backoffMs = 0
   h.reconnectAtNs = 0
   h.lastFrameNs = monoNs()
+
+proc connectNext(h: FHost) =
+  ## Non-blocking connect to the next address of the lookup; every address
+  ## failed: down (retried with backoff).
+  while h.addrI < h.nAddrs:
+    let i = h.addrI
+    let fd = cint(socket(h.fams[i], SOCK_STREAM, 0))
+    if fd < 0:
+      inc h.addrI
+      continue
+    discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+    let fl = fcntl(fd, F_GETFL)
+    discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
+    if connect(SocketHandle(fd), cast[ptr SockAddr](addr h.addrs[i]), h.lens[i]) == 0:
+      discard fcntl(fd, F_SETFL, fl)
+      established(h, fd)
+      return
+    if errno != EINPROGRESS:
+      discard posix.close(fd)
+      inc h.addrI
+      continue
+    h.pendFd = fd
+    h.pendUntilNs = monoNs() + 3_000_000_000'u64
+    return
+  failed(h)
+
+proc pendFailed(h: FHost) =
+  ## The pending connect failed or timed out: the next address, if any.
+  if h.pendFd >= 0: discard posix.close(h.pendFd)
+  h.pendFd = -1
+  inc h.addrI
+  connectNext(h)
+
+proc takeResolve(h: FHost) =
+  ## A finished lookup: connect to its first address.
+  let r = h.res
+  if r == nil or r.state.load(moAcquire) != resDone: return
+  h.res = nil
+  h.nAddrs = r.n
+  for i in 0 ..< r.n:
+    h.addrs[i] = r.addrs[i]
+    h.lens[i] = r.lens[i]
+    h.fams[i] = r.fams[i]
+  cFree(r)
+  h.addrI = 0
+  connectNext(h)
 
 proc startConnect(h: FHost) =
   h.state = sConnecting
@@ -120,30 +298,14 @@ proc startConnect(h: FHost) =
   if host.len >= 256 or port.len >= 16 or host.find('\0') >= 0 or port.find('\0') >= 0:
     failed(h)
     return
-  var hints: AddrInfo
-  hints.ai_socktype = SOCK_STREAM
-  var res: ptr AddrInfo
-  if getaddrinfo(host.cstring, port.cstring, addr hints, res) != 0 or res == nil:
+  # resolved again on every attempt (addresses change); the answer is
+  # picked up by tick()
+  h.res = startResolve(host, port)
+  if h.res == nil:
     failed(h)
     return
-  defer: freeaddrinfo(res)
-  let fd = cint(socket(res.ai_family, SOCK_STREAM, 0))
-  if fd < 0:
-    failed(h)
-    return
-  discard fcntl(fd, F_SETFD, FD_CLOEXEC)
-  let fl = fcntl(fd, F_GETFL)
-  discard fcntl(fd, F_SETFL, fl or O_NONBLOCK)
-  if connect(SocketHandle(fd), res.ai_addr, res.ai_addrlen) == 0:
-    discard fcntl(fd, F_SETFL, fl)
-    established(h, fd)
-    return
-  if errno != EINPROGRESS:
-    discard posix.close(fd)
-    failed(h)
-    return
-  h.pendFd = fd
-  h.pendUntilNs = monoNs() + 3_000_000_000'u64
+  h.pendUntilNs = monoNs() + 10_000_000_000'u64
+  takeResolve(h)
 
 proc open*(f: Fleet) =
   ## Start connecting to every host (non-blocking).
@@ -151,7 +313,7 @@ proc open*(f: Fleet) =
   for h in f.hosts:
     h.backoffMs = 0
     h.reconnectAtNs = 0
-    if not h.hasConn and h.pendFd < 0 and not h.dup: startConnect(h)
+    if not h.hasConn and h.pendFd < 0 and h.res == nil and not h.dup: startConnect(h)
 
 proc fds*(f: Fleet, outp: var openArray[TPollfd]): int =
   ## The pollfds to wait on (connections and pending connects).
@@ -264,8 +426,21 @@ proc onLive(h: FHost, p: openArray[char]) =
       if i < h.dir.vals.len: h.dir.vals[i] = (if v == NONE: MISSING else: int64(v))
     h.lastT = t
     h.have = true
+    h.liveSeen = true
     pushHist(h)
   except CorruptError: discard
+
+proc onTop(h: FHost, payload: openArray[char]) =
+  var hdr: procs.Header
+  var rows: seq[procs.Row]
+  var t = newString(payload.len)
+  for i, c in payload: t[i] = c
+  procs.parse(t, hdr, rows, 1)
+  if rows.len == 0:
+    h.topName = ""
+    return
+  h.topName = ucut(rows[0].name, 32)
+  h.topCpu = rows[0].cpu
 
 proc drain(f: Fleet, h: FHost) =
   while h.hasConn:
@@ -285,6 +460,7 @@ proc drain(f: Fleet, h: FHost) =
       if not h.prefilled: prefill(h)
     of respLive: onLive(h, pl)
     of respResult: onResult(h, pl)
+    of respProcs: onTop(h, pl)
     of respInfo:
       h.info.set(pl)
       let iv = h.info.num("interval")
@@ -306,7 +482,7 @@ proc handle*(f: Fleet, pfds: openArray[TPollfd]): bool =
       var elen = SockLen(sizeof(cint))
       discard getsockopt(SocketHandle(h.pendFd), SOL_SOCKET, SO_ERROR, addr err, addr elen)
       if err != 0 or (p.revents and (POLLERR or POLLHUP or POLLNVAL)) != 0:
-        failed(h)
+        pendFailed(h)
         continue
       let fd = h.pendFd
       h.pendFd = -1
@@ -330,15 +506,25 @@ proc tick*(f: Fleet): bool =
   let now = monoNs()
   for h in f.hosts:
     if h.dup: continue
+    if h.res != nil:
+      takeResolve(h)
+      if h.res == nil: result = true
+      elif now >= h.pendUntilNs:
+        failed(h)   # a lookup that does not finish
+        result = true
     if h.pendFd >= 0 and now >= h.pendUntilNs:
-      failed(h)
+      pendFailed(h)
       result = true
+    if h.hasConn and h.have and h.info.getOr("procs", "").len > 0 and
+       (if now > h.topReqNs: now - h.topReqNs else: 0'u64) >= 5_000_000_000'u64:
+      h.topReqNs = now
+      discard h.conn.send("\x04\x00\x00\x00p\x00\x01\x00")   # cpu, n = 1
     if h.hasConn:
       let quiet = max(3'u64 * uint64(h.intervalS) * 1_000_000_000'u64, 10_000_000_000'u64)
       if now > h.lastFrameNs and now - h.lastFrameNs > quiet:
         lost(h)
         result = true
-    if not h.hasConn and h.pendFd < 0 and h.reconnectAtNs != 0 and now >= h.reconnectAtNs:
+    if not h.hasConn and h.pendFd < 0 and h.res == nil and h.reconnectAtNs != 0 and now >= h.reconnectAtNs:
       h.reconnectAtNs = 0
       startConnect(h)
       result = true
@@ -351,6 +537,8 @@ proc timeoutMs*(f: Fleet): cint =
   for h in f.hosts:
     if h.reconnectAtNs != 0: t = min(t, (if h.reconnectAtNs > now: h.reconnectAtNs - now else: 0'u64))
     if h.pendFd >= 0: t = min(t, (if h.pendUntilNs > now: h.pendUntilNs - now else: 0'u64))
+    # a lookup is checked for its answer every 50 ms
+    if h.res != nil: t = min(t, 50_000_000'u64)
   cint(t div 1_000_000'u64 + 1)
 
 proc gather*(f: Fleet, ms: uint64) =
@@ -358,18 +546,22 @@ proc gather*(f: Fleet, ms: uint64) =
   let until = monoNs() + ms * 1_000_000'u64
   while monoNs() < until:
     var done = true
+    var resolving = false
     for h in f.hosts:
-      if not h.dup and not (h.have and h.filled) and h.state != sDown: done = false
+      if not h.dup and not (h.liveSeen and h.filled) and h.state != sDown: done = false
+      if h.res != nil:
+        takeResolve(h)
+        resolving = resolving or h.res != nil
     if done: break
     var pfds: array[maxHosts, TPollfd]
     let n = f.fds(pfds)
-    if n == 0: break
-    discard poll(addr pfds[0], Tnfds(n), 100)
+    if n == 0 and not resolving: break
+    discard poll((if n > 0: addr pfds[0] else: nil), Tnfds(n), (if resolving: 20 else: 100))
     discard f.handle(pfds.toOpenArray(0, n - 1))
     # only pending-connect timeouts here: no reconnects in a dump
     let now = monoNs()
     for h in f.hosts:
-      if h.pendFd >= 0 and now >= h.pendUntilNs: failed(h)
+      if h.pendFd >= 0 and now >= h.pendUntilNs: pendFailed(h)
 
 # ---------------------------------------------------------------- drawing
 
@@ -488,12 +680,15 @@ proc stateLabel(h: FHost, warn: var bool): string =
   warn = false
   case h.state
   of sLive:
-    if h.have:
+    if h.have and h.liveSeen:
       let age = (if now > h.lastFrameNs: now - h.lastFrameNs else: 0'u64) div 1_000_000_000'u64
       if age > 2'u64 * uint64(h.intervalS):
         warn = true
         return $age & "s ago"
       return "live"
+    if h.have:
+      warn = true
+      return "reconnected · waiting…"
     "loading…"
   of sConnecting: "connecting…"
   of sIdle: (if h.have: "paused" else: "")
@@ -594,6 +789,9 @@ proc infoRow(g: Reg, h: FHost) =
   if tmax.has: parts.add "max " & fmt0(tmax) & "°C"
   let l = d.get("load1")
   if l.has: parts.add "load " & zfmt(l, 1)
+  # the busiest process (its name hidden at privacy 2)
+  if h.topName.len > 0 and not h.topCpu.isNaN:
+    parts.add(if privacy >= 2: "top " & zfmt(h.topCpu, 0) & "%" else: "top " & h.topName & " " & zfmt(h.topCpu, 0) & "%")
   var x = 0
   for i, t in parts:
     let sep = if i > 0: 3 else: 0
@@ -700,42 +898,44 @@ proc hostBox(s: Screen, r: Rect, h: FHost, i: int) =
     return
   body(inr, h)
 
-proc draw*(f: Fleet, s: Screen, status: string) =
+proc draw*(f: Fleet, s: Screen, status: string, hits: ptr Hits = nil) =
   ## The whole fleet view: boxes in a grid, then the footer (or `status`).
+  ## Clickable things (cards, the footer's keys and "more" counts) go to `hits`.
   var vis: seq[FHost]
   for h in f.hosts:
     if not h.dup: vis.add h
   let nv = vis.len
-  let footer = s.h >= 12
-  let availH = if footer: max(0, s.h - 1) else: s.h
-  var shown = nv
-  let cols =
-    if nv == 0: 1
-    elif s.h < 24: clamp(s.w div 32, 1, nv)
-    elif nv >= 2 and (s.w >= 160 or (s.w >= 100 and availH div nv < 6)): 2
-    else: 1
-  var rows = (shown + cols - 1) div max(cols, 1)
-  # drop hosts that do not fit (each box needs 3 rows)
-  while rows > 0 and availH div rows < 3:
-    shown -= min(shown, cols)
-    rows = (shown + cols - 1) div cols
+  let g = gridFor(s.w, s.h, nv, f.scroll)
+  f.grid = g
+  f.scroll = g.first
   var y = 0
-  for ri in 0 ..< rows:
-    let bh = availH div rows + (if ri < availH mod rows: 1 else: 0)
-    let first = ri * cols
-    let inRow = min(cols, shown - first)
+  for vi in 0 ..< g.vis:
+    let ri = g.first + vi
+    let bh = g.rowH(vi)
+    let first = ri * g.cols
+    let inRow = min(g.cols, nv - first)
     var x = 0
     for ci in 0 ..< inRow:
       let bw = s.w div inRow + (if ci < s.w mod inRow: 1 else: 0)
-      hostBox(s, Rect(x: x, y: y, w: bw, h: bh), vis[first + ci], first + ci)
+      let h = vis[first + ci]
+      hostBox(s, Rect(x: x, y: y, w: bw, h: bh), h, first + ci)
+      if hits != nil: hits[].add(x, y, bw, bh, hostAct(h.idx))
       x += bw
     y += bh
-  if footer:
+  if g.footer:
     let fy = s.h - 1
+    let up = g.above()
+    let down = g.below(nv)
+    # only while there is something to scroll to; kept in view (the other
+    # hints, or a status message, give way to them)
+    let more = [hint((if up > 0: "▲ " & $up & " more" else: ""), navAct(navPageUp)),
+                hint((if down > 0: "▼ " & $down & " more" else: ""), navAct(navPageDown))]
     if status.len > 0:
-      discard s.text(0, fy, status, st(T().available.e), s.w)
+      hintLine(s, fy, s.w, [hint(status, st(T().available.e)), more[0], more[1]], 1, hits)
     else:
-      let more = if shown < nv: " · +" & $(nv - shown) & " not shown" else: ""
-      let t = "q quits · f host view · 1-" & $max(min(f.hosts.len, 9), 1) & " open a host · " & $nv & " hosts" & more
-      discard s.text(0, fy, t, stDim, s.w)
+      let segs = [hint("q quits"), hint("f host view", keyAct('f')),
+                  hint("1-" & $max(min(f.hosts.len, 9), 1) & " open a host"), hint($nv & " hosts"),
+                  # past the fleet's maxHosts: counted, never shown
+                  hint(if f.extra > 0: "+" & $f.extra & " not shown" else: ""), more[0], more[1]]
+      hintLine(s, fy, s.w, segs, segs.len - 2, hits)
   paintTheme(s)
