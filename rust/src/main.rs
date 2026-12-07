@@ -99,7 +99,7 @@ fn main() {
                 continue;
             }
             if !FLAGS.contains(&x.as_str()) {
-                elog!("unknown option {x}\n\n{USAGE}");
+                eprint!("vitals: unknown option {x}\n\n{USAGE}");
                 exit(2);
             }
         }
@@ -194,7 +194,7 @@ fn main() {
             Err(e) => Err(e),
         },
         _ => {
-            elog!("unknown command '{cmd}'\n\n{USAGE}");
+            eprint!("vitals: unknown command '{cmd}'\n\n{USAGE}");
             exit(2);
         }
     };
