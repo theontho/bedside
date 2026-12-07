@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.theontho.vitals-odin</string>
+  <key>ProgramArguments</key><array>
+    <string>/Users/mac/.local/bin/vitals-odin</string><string>daemon</string>
+    <string>--data</string><string>/Users/mac/.local/state/vitals-odin</string>
+    <string>--socket</string><string>/Users/mac/.local/state/vitals-odin/sock</string>
+    <string>--listen</string><string>LISTEN_ADDR</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Background</string>
+  <key>LowPriorityIO</key><true/>
+  <key>Nice</key><integer>5</integer>
+  <key>StandardErrorPath</key><string>/Users/mac/Library/Logs/vitals-odin.log</string>
+</dict></plist>
