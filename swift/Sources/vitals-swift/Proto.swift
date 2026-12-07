@@ -339,6 +339,8 @@ final class Conn {
     let fd: Int32
     private var inbuf: [UInt8] = []
     private var start = 0
+    /// A write failed (EPIPE: the daemon closed first): the connection is lost.
+    private(set) var broken = false
 
     init(fd: Int32) {
         self.fd = fd
@@ -350,7 +352,10 @@ final class Conn {
     static func open(_ addr: String) throws -> Conn { Conn(fd: try connectAddr(addr)) }
 
     func send(_ data: [UInt8]) throws {
-        if !writeAll(fd, data) { throw ConnError.io(VError.last) }
+        if !writeAll(fd, data) {
+            broken = true
+            throw ConnError.io(VError.last)
+        }
     }
 
     /// The next complete buffered frame (type, payload), if any.

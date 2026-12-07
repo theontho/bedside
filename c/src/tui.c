@@ -1403,6 +1403,10 @@ static void run(app_t *app) {
             if (fleet_handle(app->fleet, pfds + 3, np - 3) && app->show_fleet) dirty = true;
             if (fleet_tick(app->fleet) && app->show_fleet) dirty = true;
         }
+        if (app->has_conn && app->conn.broken) {
+            conn_lost(app, "closed");
+            dirty = true;
+        }
         if (app->has_conn && (pfds[2].revents & (POLLIN | POLLHUP))) {
             int r = conn_fill(&app->conn, 0);
             if (r == 0) conn_lost(app, "closed");
