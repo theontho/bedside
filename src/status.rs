@@ -93,17 +93,25 @@ pub fn status(cfg: &Config) -> io::Result<()> {
     print(&o)
 }
 
-/// Fully decode one chunk file. Ok(true) if every entry decodes.
-pub fn check_chunk(data: &[u8], cols: &mut Vec<i64>, u: &mut Vec<u64>, nseries: &mut usize) -> Result<ChunkHeader, ()> {
-    let mut cr = ChunkReader::open(data).map_err(|_| ())?;
+/// Fully decode one chunk file. The header is returned whenever it parsed,
+/// with `ok` false if any entry is corrupt.
+pub fn check_chunk(data: &[u8], cols: &mut Vec<i64>, u: &mut Vec<u64>, nseries: &mut usize) -> Option<(ChunkHeader, bool)> {
+    let mut cr = ChunkReader::open(data).ok()?;
     let hdr = ChunkHeader { start: cr.start, interval: cr.interval, slots: cr.slots };
-    while let Some(e) = cr.next_entry().map_err(|_| ())? {
-        let slots = cr.slots as usize;
-        cols.resize(slots * e.ncols, 0);
-        store::decode_entry(&e, cols, slots, u).map_err(|_| ())?;
-        *nseries += 1;
+    let slots = cr.slots as usize;
+    loop {
+        match cr.next_entry() {
+            Ok(Some(e)) => {
+                cols.resize(slots * e.ncols, 0);
+                if store::decode_entry(&e, cols, slots, u).is_err() {
+                    return Some((hdr, false));
+                }
+                *nseries += 1;
+            }
+            Ok(None) => return Some((hdr, cr.seen == cr.nseries)),
+            Err(_) => return Some((hdr, false)),
+        }
     }
-    if cr.seen == cr.nseries { Ok(hdr) } else { Err(()) }
 }
 
 pub struct ChunkHeader {
@@ -128,16 +136,15 @@ pub fn fsck(cfg: &Config) -> io::Result<usize> {
                 bad += 1;
                 continue;
             };
-            match check_chunk(&data, &mut cols, &mut u, &mut nseries) {
-                Ok(h) => {
-                    if h.start != s || h.interval != t.interval || h.slots != t.slots() {
-                        let _ = writeln!(o, "{}/{s}.vch: header does not match tier (interval {}, slots {})", dir.display(), h.interval, h.slots);
-                    }
-                }
-                Err(()) => {
-                    let _ = writeln!(o, "{}/{s}.vch: CORRUPT", dir.display());
-                    bad += 1;
-                }
+            let res = check_chunk(&data, &mut cols, &mut u, &mut nseries);
+            if let Some((h, _)) = &res
+                && (h.start != s || h.interval != t.interval || h.slots != t.slots())
+            {
+                let _ = writeln!(o, "{}/{s}.vch: header does not match tier (interval {}, slots {})", dir.display(), h.interval, h.slots);
+            }
+            if !matches!(res, Some((_, true))) {
+                let _ = writeln!(o, "{}/{s}.vch: CORRUPT", dir.display());
+                bad += 1;
             }
         }
         let _ = writeln!(o, "{:<4} {} chunks, {nseries} series columns checked", t.name, starts.len());
@@ -323,23 +330,27 @@ pub fn fuzz_chunks(args: &Args) -> io::Result<()> {
         let mut d = src.clone();
         mutate(&mut rng, &mut d);
         match check_chunk(&d, &mut cols, &mut u, &mut ns) {
-            Ok(_) => ok += 1,
-            Err(()) => corrupt += 1,
+            Some((_, true)) => ok += 1,
+            _ => corrupt += 1,
         }
         if let Some(out) = out {
             let dir = store::tier_dir(out, tier.name);
             sys::mkdirp(&dir)?;
-            // one file per mutation, at its own chunk slot
-            let start = base + i as i64 * tier.chunk_secs as i64;
+            // one file per mutation, at its own chunk slot after the source
+            // chunk, so time-range queries from the source's start reach them all
+            let src_start = ChunkReader::open(src).map_or(base, |c| c.start);
+            let start = src_start + (i as i64 + 1) * tier.chunk_secs as i64;
             std::fs::write(dir.join(store::chunk_name(start)), &d)?;
         }
     }
     if let Some(out) = out {
         // the query path (what summary/export/TUI history use) over the whole corpus
         for t in tiers.all() {
-            let end = base + n as i64 * t.chunk_secs as i64;
-            let mut res = QueryResult::new(&["cpu", "mem.used", "p.pkg"], base, end, ((end - base) / 1000).max(1) as u32, t.name);
-            store::query_files(out, &t, &mut res);
+            for s in store::list_chunks(&store::tier_dir(out, t.name)) {
+                let end = s + t.chunk_secs as i64;
+                let mut res = QueryResult::new(&["cpu", "mem.used", "p.sys", "c.0"], s, end, t.interval, t.name);
+                store::query_files(out, &t, &mut res);
+            }
         }
     }
     print(&format!("{n} mutated chunks: {ok} decoded, {corrupt} rejected as corrupt, 0 panics\n"))
@@ -357,7 +368,7 @@ pub fn recode(input: &str, output: &str) -> io::Result<()> {
     while let Some(e) = cr.next_entry()? {
         store::decode_entry(&e, &mut cols, slots, &mut u)?;
         let refs: Vec<&[i64]> = cols[..e.ncols * slots].chunks(slots).collect();
-        w.add_series(&mut scratch, e.name, e.scale, &refs)?;
+        w.add_series(&mut scratch, &e.name, e.scale, &refs)?;
     }
     let out = w.finish();
     std::fs::write(output, &out)?;

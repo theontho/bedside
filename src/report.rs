@@ -138,7 +138,7 @@ fn local_names(root: &std::path::Path) -> Vec<String> {
         let Ok(data) = store::read_chunk(&dir, start) else { continue };
         let Ok(mut cr) = ChunkReader::open(&data) else { continue };
         while let Ok(Some(e)) = cr.next_entry() {
-            if !list.iter().any(|n| n == e.name) {
+            if !list.iter().any(|n| *n == e.name) {
                 list.push(e.name.to_string());
             }
         }
@@ -301,7 +301,8 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         let f = src.query(&[&name], start, now, step)?;
         tier = f.tier.clone();
         if name == "cpu" {
-            let n: f64 = f.series[0].b.iter().filter(|b| b.n > 0).map(|b| b.n as f64).sum();
+            // fold from +0.0: an empty f64 `sum()` is -0.0 and would print "-0.0%"
+            let n = f.series[0].b.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
             let per_bucket = step as f64 / src.interval.max(1) as f64;
             coverage = 100.0 * n / (per_bucket * f.nb as f64);
         }

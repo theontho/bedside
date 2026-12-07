@@ -116,7 +116,8 @@ impl ChunkWriter {
 // ---------------------------------------------------------------- reader
 
 pub struct Entry<'a> {
-    pub name: &'a str,
+    /// UTF-8 per FORMAT.md; invalid bytes are replaced (Zig keeps them raw)
+    pub name: std::borrow::Cow<'a, str>,
     pub scale: u32,
     pub ncols: usize,
     pub body: &'a [u8],
@@ -166,7 +167,7 @@ impl<'a> ChunkReader<'a> {
         if self.seen >= self.nseries {
             return Ok(None);
         }
-        let name = std::str::from_utf8(self.r.vstr()?).map_err(|_| Corrupt)?;
+        let name = String::from_utf8_lossy(self.r.vstr()?);
         let scale = self.r.varint()?;
         let ncols = self.r.byte()? as usize;
         let blen = self.r.varint()?;
@@ -302,11 +303,11 @@ pub fn rollup_into(
             if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
                 continue;
             }
-            if let Some(i) = (0..raw.len()).find(|&i| !used[i] && raw[i].name == e.name) {
+            if let Some(i) = (0..raw.len()).find(|&i| !used[i] && raw[i].name == e.name.as_ref()) {
                 used[i] = true;
                 bucketize(&mut cols, cstart, tier.interval, raw[i].vals, raw_start, raw_interval, e.scale, raw[i].scale);
             }
-            w.add_series(scratch, e.name, e.scale, &cols.refs())?;
+            w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
         }
     }
     for (i, rs) in raw.iter().enumerate() {
@@ -404,12 +405,12 @@ pub fn merge_buckets(scratch: &mut Scratch, root: &Path, tier: &Tier, input: &[B
                     continue;
                 }
                 for (i, bs) in input.iter().enumerate() {
-                    if !used[i] && bs.name == e.name {
+                    if !used[i] && bs.name == e.name.as_ref() {
                         used[i] = true;
                         combine(&mut cols, &mut sums, &mut hit, cstart, tier.interval, bs, e.scale);
                     }
                 }
-                w.add_series(scratch, e.name, e.scale, &cols.refs())?;
+                w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
                 any = true;
             }
         }
@@ -604,7 +605,7 @@ pub fn query_files(root: &Path, tier: &Tier, res: &mut QueryResult) {
         let Ok(mut cr) = ChunkReader::open(&data) else { continue };
         let slots = cr.slots as usize;
         while let Ok(Some(e)) = cr.next_entry() {
-            let Some(si) = res.series.iter().position(|r| r.name == e.name) else { continue };
+            let Some(si) = res.series.iter().position(|r| r.name == e.name.as_ref()) else { continue };
             cols.resize(slots * e.ncols, 0);
             if decode_entry(&e, &mut cols, slots, &mut u).is_err() {
                 continue;
