@@ -174,6 +174,39 @@ jobs view · `f` fleet view · `r` reconnect. With the process box on screen:
 keys the host supports are shown in the box's border and respond), `↑`/`↓`
 and `PgUp`/`PgDn` scroll; `o` shows or hides the process and sensors boxes.
 
+A narrow window too short for every box (a phone in portrait, a short
+split) gets a page taller than the window instead of dropping or squeezing
+boxes: the footer then shows `▲ N rows` / `▼ N rows`, and `Home`/`End`,
+`shift-↑`/`shift-↓`, `shift-PgUp`/`shift-PgDn`, the wheel or a swipe scroll
+it. `↑`/`↓` and `PgUp`/`PgDn` scroll the process list while its box is on
+screen (and the page at either end of the list), the page otherwise. When
+everything fits nothing changes.
+
+### Mouse and touch
+
+The TUI turns on mouse reporting (SGR, xterm modes 1000/1002/1006) and
+turns it off again on every exit, on `^Z` (back on with `fg`), on
+`SIGTERM`/`SIGINT`/`SIGHUP` and on a crash. Every click target is something
+on screen with a key:
+
+- the wheel, a phone terminal's swipe (sent as wheel steps) or a drag with
+  the left button scrolls: the fleet by card rows, the host view's page by
+  3 rows, the process list when the pointer is over it;
+- a click on a fleet card opens that host (as its number key; also hosts
+  past 9);
+- a click on a sort key in the process box's border sorts by it;
+- a click on a footer hint that names a key acts as that key: `b`, `s`,
+  `o`, `+`, `-`, `←`, `→`, `tab host`, `j jobs` (`j back` in the jobs view),
+  `p privacy`, `f host view`, and the `▲`/`▼` counts (a page up or down).
+  `q quits` is not a click target.
+
+A click acts on release, where it was pressed; a press that moves is a
+drag. Mouse reporting stops the terminal's own text selection: hold `Shift`
+to select in most terminals (`Option` in iTerm2), or start with
+`--no-mouse` (config `mouse = false`). Without mouse reporting, terminals
+that turn the wheel into arrow keys in full-screen programs (xterm mode
+1007, on by default in Rex) scroll through the same `↑`/`↓` keys.
+
 ### Fleet view
 
 `f` (or `vitals --fleet`) shows every host in `[hosts]` at once, one box
@@ -183,8 +216,17 @@ busiest disk, hottest sensor and load on one line. It opens its own
 connection to each daemon while shown, retries unreachable hosts with the
 same backoff as the main view, and fills the graphs with the last few
 minutes on connect. A host listed twice (the local socket and its tailnet
-address) is shown once. `1`–`9` opens that host in the normal view; `f`
-goes back. `--dump WxH --fleet` renders it as text.
+address) is shown once. `1`–`9` (or a click on its card) opens that host in
+the normal view; `f` goes back. With more hosts than fit (each card keeps at
+least 5 rows: CPU, RAM and the info line) the view scrolls by card rows
+with `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End`, the wheel or a swipe, and the
+footer counts the hosts above and below (`▲ 3 more · ▼ 12 more`). It
+shows up to 256 hosts; more are counted in the footer. `--dump WxH
+--fleet` renders it as text.
+
+`--dump` takes `--scroll N` (card rows in the fleet view, rows of a host
+view page) and `--keys`, which also takes mouse reports, e.g.
+`--keys $'\e[<65;10;5M'` for one wheel step down at column 10, row 5.
 
 ### Privacy for screenshots
 
@@ -283,6 +325,7 @@ baseline_watts = 30           # added to measured parts for the wall estimate
 psu_efficiency = 0.9
 interval = 1                  # seconds (macOS default 2)
 style = "btop"                # TUI look: "btop" (default) or "classic"
+mouse = true                  # TUI clicks, wheel and swipes (false: --no-mouse)
 mem_graphs = "merged"         # btop memory box: "merged" (stacked) or "split"
 btop_theme = ""               # btop view theme name or path ("" = btop.conf's)
 data_dir = "~/.local/state/vitals"
