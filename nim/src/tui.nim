@@ -17,6 +17,10 @@ type TuiOpts* = object
   styleOverride*: string ## --style
   privacy*: int          ## --privacy (0..2)
   fleetStart*: bool      ## --fleet
+  noMouse*: bool         ## --no-mouse
+  dumpKeys*: string      ## --keys: keys applied before a --dump screenshot
+  hasKeys*: bool
+  dumpScroll*: int       ## --scroll N: card rows (fleet) or page rows (host view)
 
 var SIGWINCH {.importc, header: "<signal.h>".}: cint
 
@@ -457,11 +461,15 @@ proc parseDim(s: string, v: var int): bool =
   v = parseInt(s)
   true
 
+proc parseDumpSize*(spec: string, w, h: var int): bool =
+  ## `WxH` for --dump: at most 900x1000; 0x0 is an empty frame.
+  let x = spec.find('x')
+  x >= 0 and parseDim(spec[0 ..< x], w) and parseDim(spec[x + 1 .. ^1], h) and w <= 900 and h <= 1000
+
 proc dump(app: App, spec: string, ansi: bool): bool =
   ## Render one frame as plain text (`vitals --dump 120x40`).
-  let x = spec.find('x')
   var w, h: int
-  if x < 0 or not parseDim(spec[0 ..< x], w) or not parseDim(spec[x + 1 .. ^1], h) or w > 900 or h > 1000:
+  if not parseDumpSize(spec, w, h):
     # Zig main caps the size too (a row must fit its line buffer); it ends
     # with an unhandled `error: BadSize` (rc 1) where this says why
     eprint("vitals: bad --dump size '" & spec & "' (want WxH)\n")

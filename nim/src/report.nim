@@ -145,6 +145,9 @@ proc query(s: var Source, names: openArray[string], start, stop: int64, step: ui
     # callers index series by position: a daemon must answer every name
     if result.series.len != names.len: fail("Corrupt")
     return
+  # the daemon's limits: a huge --since must not allocate gigabytes
+  let e = checkQuery(start, stop, step, names)
+  if e.len > 0: fail(e)
   let tier = pickTier(s.cfg.tiers, start, step, nowS())
   var res = newResult(names, start, stop, step, tier.name)
   queryFiles(s.cfg.dataDir, tier, res)
@@ -279,9 +282,6 @@ proc summary*(cfg: Config, host: string, hasHost: bool, since: string, hasSince:
   let startRaw = parseSince(since, hasSince, "7d")
   let span = satSub(now, startRaw)
   let step = pickStep(src.interval, span, maxBuckets)
-  # Zig main caps a bucket at a year, so a span of 200 000+ years would
-  # allocate billions of buckets in file mode (a daemon answers BadRange)
-  if floorDiv64(span, int64(step)) > 200_000: fail("BadRange")
   let start = startRaw - floorMod64(startRaw, int64(step))
   var stats: seq[Stats]
   var tier = ""
@@ -406,9 +406,6 @@ proc jobsCmd*(cfg: Config, host: string, hasHost: bool, since: string, hasSince:
     outWrite("\n")
     outFlush()
     return
-  var v: JsonNode
-  try: v = parseJson(text)
-  except CatchableError: fail("SyntaxError")
   var keyField = ""
   if hasBy:
     if by in ["label", "as", "repo"]: keyField = by
@@ -416,9 +413,14 @@ proc jobsCmd*(cfg: Config, host: string, hasHost: bool, since: string, hasSince:
     else:
       eprint("vitals: --by takes label, as (requester) or repo\n")
       fail("")
+  # the reply comes from the socket or the network: anything but an
+  # object is Corrupt (Zig jobRows)
+  var v: JsonNode
+  try: v = parseJson(text)
+  except CatchableError: fail("Corrupt")
+  if v.kind != JObject: fail("Corrupt")
   var rows: seq[JobRow]
-  # a non-object reply would make Zig panic (union access); treat it as empty
-  if v.kind == JObject:
+  if true:
     for part in ["live", "done"]:
       let arr = v.getOrDefault(part)
       if arr == nil or arr.kind != JArray: continue
@@ -502,9 +504,11 @@ proc exportCsv*(cfg: Config, host: string, hasHost: bool, since: string, hasSinc
     step = pickStep(src.interval, span, 200_000)
   step = max(step, src.interval)
   if floorDiv64(span, int64(step)) > 200_000: step = pickStep(src.interval, span, 200_000)
-  # see summary: Zig main would allocate span/1y buckets per column here
-  if floorDiv64(span, int64(step)) > 200_000: fail("BadRange")
   let start = startRaw - floorMod64(startRaw, int64(step))
+  # before the columns are allocated (daemon or not)
+  block:
+    let e = checkQuery(start, stop, step, [])
+    if e.len > 0: fail(e)
   var names: seq[string]
   if hasSeries:
     for n in seriesArg.split(','):

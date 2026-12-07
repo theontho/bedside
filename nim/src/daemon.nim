@@ -2,7 +2,7 @@
 ## read-only API on a Unix socket and optional TCP listeners.
 
 import std/[posix, strutils]
-import sys, series, store, db, proto, config, collect, plug
+import sys, series, store, db, proto, config, collect, plug, procs
 import jobs
 
 var stopFlag {.volatile.}: bool
@@ -23,25 +23,39 @@ proc installSignals*() =
 proc stopping*(): bool = stopFlag
 
 const
-  maxClients = 64
-  maxOut = 8 shl 20
-  maxIn = 1 shl 20
+  maxClients* = 64
+  maxOut* = 8 shl 20
+    ## requests are not answered while more than this much output is unread;
+    ## one answer (at most maxFrame) may go beyond it
+  maxOutHard* = maxOut + int(maxFrame) + (1 shl 20)
+    ## a client whose unread output passes this is dropped
+  maxReq* = 1 shl 20     ## largest request frame (type + payload)
+  idleNs* = 30_000_000_000'u64
+    ## a client that has not subscribed and has neither sent a request nor
+    ## taken output for this long is closed
 
 type
-  Client = ref object
-    fd: cint
-    inp: string
-    outp: string
-    subscribed: bool
+  Client* = ref object
+    fd*: cint
+    inp*: string
+    outp*: string
+    outPos*: int          ## bytes of outp already written to the socket
+    subscribed*: bool
     dirGen: uint32
     tcp: bool
-    dead: bool
+    dead*: bool
+    activeNs*: uint64     ## last accept, complete request or successful write
 
-  Server = object
+  Server* = object
     listeners: seq[cint]
     tcpListeners: seq[bool]
-    clients: seq[Client]
+    clients*: seq[Client]
     socketPath: string
+
+  Frame* = object
+    ty*: char
+    first*, last*: int    ## payload index range in inp (last < first: empty)
+    size*: int
 
   DaemonError = object of CatchableError
 
@@ -111,36 +125,112 @@ proc close(s: var Server) =
   s.clients.setLen(0)
   if s.socketPath.len > 0: discard posixUnlink(s.socketPath)
 
-proc accept(s: var Server, lfd: cint, tcp: bool) =
-  while true:
-    let fd = cint(accept(SocketHandle(lfd), nil, nil))
-    if fd < 0: return
-    if s.clients.len >= maxClients:
-      discard close(fd)
-      continue
-    discard fcntl(fd, F_SETFD, FD_CLOEXEC)
-    setNonblock(fd)
-    s.clients.add Client(fd: fd, tcp: tcp, dirGen: high(uint32))
+proc pending*(cl: Client): int {.inline.} = cl.outp.len - cl.outPos
 
-proc flushClient(cl: Client) =
-  var off = 0
-  while off < cl.outp.len:
-    let n = write(cl.fd, addr cl.outp[off], cl.outp.len - off)
-    if n < 0:
-      if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR: break
-      cl.dead = true
-      return
-    off += n
-  if off > 0: cl.outp.delete(0 .. off - 1)
-  if cl.outp.len > maxOut: cl.dead = true
-
-proc reap(s: var Server) =
+proc reap*(s: var Server) =
   var i = 0
   while i < s.clients.len:
     if s.clients[i].dead:
       discard close(s.clients[i].fd)
       s.clients.del(i)
     else: inc i
+
+proc oldestIdle(s: Server): int =
+  result = -1
+  for i, cl in s.clients:
+    if cl.subscribed: continue
+    if result < 0 or cl.activeNs < s.clients[result].activeNs: result = i
+
+proc addClient*(s: var Server, fd: cint, tcp: bool, now: uint64): bool =
+  ## Serve a new connection. When all slots are taken, the client that has
+  ## been idle longest (not subscribed) makes room; if every client is
+  ## subscribed, the new one is closed (false).
+  s.reap()
+  if s.clients.len >= maxClients:
+    let victim = s.oldestIdle()
+    if victim < 0:
+      discard close(fd)
+      return false
+    discard close(s.clients[victim].fd)
+    s.clients.del(victim)
+  discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+  setNonblock(fd)
+  s.clients.add Client(fd: fd, tcp: tcp, dirGen: high(uint32), activeNs: now)
+  true
+
+proc sweepIdle*(s: var Server, now: uint64) =
+  ## Close clients that have not subscribed and have been idle for idleNs
+  ## (no request, no output taken): idle or half-open connections must not
+  ## hold the 64 slots.
+  for cl in s.clients:
+    if not cl.subscribed and (if now > cl.activeNs: now - cl.activeNs else: 0'u64) >= idleNs: cl.dead = true
+
+proc accept(s: var Server, lfd: cint, tcp: bool) =
+  while true:
+    let fd = cint(accept(SocketHandle(lfd), nil, nil))
+    if fd < 0: return
+    discard s.addClient(fd, tcp, monoNs())
+
+proc flushClient*(cl: Client) =
+  while cl.pending > 0:
+    let n = write(cl.fd, addr cl.outp[cl.outPos], cl.pending)
+    if n < 0:
+      if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR: break
+      cl.dead = true
+      return
+    if n > 0: cl.activeNs = monoNs()
+    cl.outPos += n
+  if cl.outPos == cl.outp.len:
+    cl.outp.setLen(0)
+    cl.outPos = 0
+  elif cl.outPos >= 1 shl 20:
+    let rest = cl.pending
+    moveMem(addr cl.outp[0], addr cl.outp[cl.outPos], rest)
+    cl.outp.setLen(rest)
+    cl.outPos = 0
+  if cl.pending > maxOutHard: cl.dead = true
+
+proc readInput*(cl: Client) =
+  ## Read what the socket has, keeping at most one full request frame
+  ## buffered beyond what has been answered. While the client's unread
+  ## output is over maxOut nothing is read (back-pressure).
+  var buf {.noinit.}: array[16384, char]
+  while cl.pending <= maxOut and cl.inp.len < 4 + maxReq:
+    let room = min(buf.len, 4 + maxReq - cl.inp.len)
+    let n = read(cl.fd, addr buf[0], room)
+    if n == 0:
+      cl.dead = true
+      return
+    if n < 0:
+      if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR: break
+      cl.dead = true
+      return
+    cl.inp.addBytes buf.toOpenArray(0, n - 1)
+    # whole frames are taken out by nextFrame between reads
+    if cl.inp.len >= 4:
+      let len = rdLe32(cl.inp, 0)
+      if len == 0 or len > uint32(maxReq):
+        cl.dead = true
+        return
+      if uint64(cl.inp.len) >= 4'u64 + len: break
+
+proc nextFrame*(cl: Client, f: var Frame): bool =
+  ## The next complete request, if the client may be answered now (its
+  ## unread output is at most maxOut). Call consume after handling.
+  if cl.dead or cl.pending > maxOut or cl.inp.len < 4: return false
+  let len = rdLe32(cl.inp, 0)
+  if len == 0 or len > uint32(maxReq):
+    cl.dead = true
+    return false
+  if uint64(cl.inp.len) < 4'u64 + len: return false
+  f = Frame(ty: cl.inp[4], first: 5, last: 3 + int(len), size: 4 + int(len))
+  true
+
+proc consume*(cl: Client, f: Frame) =
+  let rest = cl.inp.len - f.size
+  if rest > 0: moveMem(addr cl.inp[0], addr cl.inp[f.size], rest)
+  cl.inp.setLen(rest)
+  cl.activeNs = monoNs()
 
 type
   Daemon = ref object
@@ -160,13 +250,15 @@ type
     sampleNsTotal: uint64
     pendingListen: seq[string]   ## TCP addresses that failed to bind; retried every 30 s
     lastListenTryNs: uint64
+    procs: Scanner               ## process panel: scanned while a client asked within 10 s
+    procsUntilNs: uint64
 
 proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
 var LOCK_EX {.importc, header: "<sys/file.h>".}: cint
 var LOCK_NB {.importc, header: "<sys/file.h>".}: cint
 
 proc newDaemon(cfg: Config): Daemon =
-  let d = Daemon(cfg: cfg, reg: newRegistry(), host: hostnameShort(), lockFd: -1)
+  let d = Daemon(cfg: cfg, reg: newRegistry(), host: hostnameShort(), lockFd: -1, procs: newScanner())
   if not mkdirp(cfg.dataDir): raise newException(DaemonError, "cannot create " & cfg.dataDir)
   d.lockFd = posix.open(cstring(cfg.dataDir & "/lock"), O_RDWR or O_CREAT or O_CLOEXEC, 0o600)
   if d.lockFd < 0: raise newException(DaemonError, errnoStr())
@@ -185,6 +277,7 @@ proc buildInfo(d: Daemon) =
   if d.cfg.hasPrice: d.info.add "price_per_kwh=" & zfmt(d.cfg.pricePerKwh) & "\ncurrency=" & d.cfg.currency & "\n"
   d.info.add "baseline_watts=" & zfmt(d.cfg.baselineWatts) & "\npsu_efficiency=" & zfmt(d.cfg.psuEfficiency) & "\n"
   if d.tracker != nil: d.info.add "jobs=1\n"
+  d.info.add "procs=" & d.procs.keysText() & "\n"
 
 proc writeDirectory(d: Daemon, b: var string) =
   let at = frameBegin(b, respDirectory)
@@ -205,6 +298,51 @@ proc writeLive(d: Daemon, b: var string) =
     let v = d.sample.vals[i]
     b.addI32(if v == MISSING: NONE else: clamp32(v))
   frameEnd(b, at)
+
+const procsPeriod = 2_000_000_000'u64
+
+proc cpuWatts(d: Daemon, w: var float64): bool =
+  ## CPU package power for the Linux per-process energy estimate.
+  for name in ["p.pkg", "p.apu.cpu"]:
+    let id = d.reg.find(name)
+    if id < 0: continue
+    let v = d.sample.get(id)
+    if v == MISSING: continue
+    w = float64(v) / float64(d.reg.get(id).scale)
+    return true
+  false
+
+proc procScan(d: Daemon, now: uint64) =
+  var w = 0.0
+  let has = d.cpuWatts(w)
+  d.procs.scan(now, w, has)
+
+proc answerProcs(d: Daemon, cl: Client, payload: openArray[char]) =
+  ## A cold start (nobody asked in the last 10 s) scans once and answers
+  ## without rates (window=0); clients ask again a second later. The daemon
+  ## never sleeps for a client.
+  var r = initReader(payload)
+  var kraw = 0
+  var n = 20
+  try: kraw = int(r.readByte())
+  except CorruptError: kraw = 0
+  try: n = int(r.u16())
+  except CorruptError: n = 20
+  var key = kraw
+  if kraw >= keyNames.len or not d.procs.keys()[kraw]: key = 0
+  let now = monoNs()
+  if key == keyNet: d.procs.wantNet(now)
+  if now >= d.procsUntilNs or d.procs.lastNs == 0:
+    d.procs.reset()
+    d.procScan(now)
+  elif now - min(now, d.procs.lastNs) >= procsPeriod:
+    # a second request before the next tick: fresh rates
+    d.procScan(now)
+  d.procsUntilNs = monoNs() + 10_000_000_000'u64
+  let args = if d.cfg.procArgs == "all": true elif d.cfg.procArgs == "none": false else: not cl.tcp
+  let at = frameBegin(cl.outp, respProcs)
+  d.procs.write(cl.outp, key, max(n, 1), args)
+  frameEnd(cl.outp, at)
 
 proc handle(d: Daemon, cl: Client, ty: char, payload: openArray[char]): string =
   ## "" on success, else the error name for an E frame.
@@ -227,15 +365,8 @@ proc handle(d: Daemon, cl: Client, ty: char, payload: openArray[char]): string =
       let n = int(r.u16())
       var names = newSeq[string](n)
       for i in 0 ..< n: names[i] = r.str16()
-      # Zig main checkQuery: no arithmetic on extreme times, and the answer
-      # must fit in one frame
-      if not saneTime(start) or not saneTime(stop) or stop <= start: return "BadRange"
-      let span = stop - start
-      if span div int64(step) > 200_000: return "BadRange"
-      let nb = (span + int64(step) - 1) div int64(step)
-      var size = 1'i64 + 8 + 4 + 4 + 2 + 3 + 2
-      for nm in names: size += 2 + int64(nm.len) + 4 + nb * 16
-      if size > int64(maxFrame): return "TooLarge"
+      let e = checkQuery(start, stop, step, names)
+      if e.len > 0: return e
       let res = d.db.query(names, start, stop, step)
       encodeResult(cl.outp, res)
     of reqJobs:
@@ -252,6 +383,13 @@ proc handle(d: Daemon, cl: Client, ty: char, payload: openArray[char]): string =
       var res: QResult
       if not d.tracker.series(key, res): return "NotFound"
       encodeResult(cl.outp, res)
+    of reqProcs:
+      d.answerProcs(cl, payload)
+    of reqSensors:
+      let at = frameBegin(cl.outp, respSensors)
+      cl.outp.add "t=" & $d.sample.t & "\n\n"
+      d.col.sensorList(cl.outp, d.sample)
+      frameEnd(cl.outp, at)
     else:
       return "UnknownRequest"
   except CorruptError:
@@ -263,34 +401,22 @@ proc sendError(cl: Client, msg: string) =
   cl.outp.add msg
   frameEnd(cl.outp, at)
 
-proc readClient(d: Daemon, cl: Client) =
-  var buf = newString(16384)
-  while true:
-    let n = read(cl.fd, addr buf[0], buf.len)
-    if n == 0:
-      cl.dead = true
-      return
-    if n < 0:
-      if errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR: break
-      cl.dead = true
-      return
-    cl.inp.addBytes buf.toOpenArray(0, n - 1)
-    if cl.inp.len > maxIn:
-      cl.dead = true
-      return
-  var start = 0
-  while cl.inp.len - start >= 4:
-    let len = rdLe32(cl.inp, start)
-    if len == 0 or len > uint32(maxIn):
-      cl.dead = true
-      return
-    if uint64(cl.inp.len - start) < 4'u64 + len: break
-    let ty = cl.inp[start + 4]
-    let err = d.handle(cl, ty, cl.inp.toOpenArray(start + 5, start + 3 + int(len)))
+proc answer(d: Daemon, cl: Client) =
+  ## Answer buffered requests while the client's unread output allows.
+  var f: Frame
+  while nextFrame(cl, f):
+    let err = d.handle(cl, f.ty, cl.inp.toOpenArray(f.first, f.last))
     if err.len > 0: sendError(cl, err)
-    start += 4 + int(len)
-  if start > 0: cl.inp.delete(0 .. start - 1)
+    consume(cl, f)
   flushClient(cl)
+
+proc readClient(d: Daemon, cl: Client) =
+  while not cl.dead:
+    let before = cl.inp.len
+    readInput(cl)
+    d.answer(cl)
+    # stop when the socket had nothing new or output is over the cap
+    if cl.inp.len == before or cl.pending > maxOut: break
 
 proc retryListeners(d: Daemon) =
   var i = 0
@@ -311,6 +437,12 @@ proc tick(d: Daemon, t: int64) =
   if d.tracker != nil:
     try: d.tracker.tick(t, d.col)
     except CatchableError as e: eprint("vitals: jobs: " & e.msg & "\n")
+  # processes: every tick while asked, but at most every 2 s (a scan reads
+  # a few files per process)
+  let mn = monoNs()
+  if mn < d.procsUntilNs and mn - min(mn, d.procs.lastNs) >= procsPeriod - 100_000_000'u64: d.procScan(mn)
+  # nobody is asking any more: drop the kept /proc fds and old readings
+  if monoNs() >= d.procsUntilNs and d.procs.lastNs != 0: d.procs.reset()
   d.db.append(t, d.sample.vals)
   d.sampleNsTotal += monoNs() - t0
   inc d.ticks
@@ -323,6 +455,10 @@ proc tick(d: Daemon, t: int64) =
   # live stream
   for cl in d.server.clients:
     if not cl.subscribed or cl.dead: continue
+    # a subscriber that stopped reading
+    if cl.pending > maxOut:
+      cl.dead = true
+      continue
     if cl.dirGen != d.reg.generation:
       d.writeDirectory(cl.outp)
       cl.dirGen = d.reg.generation
@@ -365,22 +501,32 @@ proc run(d: Daemon) =
     pfds.setLen(0)
     for fd in d.server.listeners: pfds.add TPollfd(fd: fd, events: POLLIN, revents: 0)
     for cl in d.server.clients:
-      var ev = POLLIN
-      if cl.outp.len > 0: ev = ev or POLLOUT
+      # over the output cap: only write until the client catches up
+      var ev: cshort = if cl.pending > maxOut: 0 else: POLLIN
+      if cl.pending > 0: ev = ev or POLLOUT
       pfds.add TPollfd(fd: cl.fd, events: ev, revents: 0)
     let ms = cint(min(waitNs div 1_000_000 + 1, 1000))
     let n = poll(addr pfds[0], Tnfds(pfds.len), ms)
-    if n <= 0: continue
+    d.server.sweepIdle(monoNs())
+    if n <= 0:
+      d.server.reap()
+      continue
     let nl = d.server.listeners.len
-    for i in 0 ..< nl:
-      if (pfds[i].revents and POLLIN) != 0: d.server.accept(pfds[i].fd, d.server.tcpListeners[i])
+    # clients first: accepting may evict one and reorder the list
     let ncl = pfds.len - nl
     for i in 0 ..< ncl:
       let p = pfds[nl + i]
       let cl = d.server.clients[i]
       if (p.revents and (POLLIN or POLLHUP or POLLERR)) != 0: d.readClient(cl)
-      if (p.revents and POLLOUT) != 0: flushClient(cl)
+      if (p.revents and POLLOUT) != 0:
+        flushClient(cl)
+        # requests held back by the output cap
+        d.answer(cl)
+      # the peer is gone while output is held back: nothing to read
+      if (p.revents and (POLLHUP or POLLERR)) != 0 and cl.pending > maxOut: cl.dead = true
     d.server.reap()
+    for i in 0 ..< nl:
+      if (pfds[i].revents and POLLIN) != 0: d.server.accept(pfds[i].fd, d.server.tcpListeners[i])
   d.db.sync()
 
 proc close(d: Daemon) =
@@ -389,6 +535,7 @@ proc close(d: Daemon) =
   if d.plug != nil: d.plug.close()
   d.server.close()
   if d.col != nil: d.col.close()
+  if d.procs != nil: d.procs.close()
   if d.lockFd >= 0: discard posix.close(d.lockFd)
 
 proc daemonMain*(cfg: Config): bool =

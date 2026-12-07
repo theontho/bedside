@@ -19,7 +19,7 @@ type
     vals*: seq[int64]     ## one value per registry id (MISSING when not measured)
 
   Unit* = enum
-    uPct, uMib, uKibps, uWatts, uCelsius, uCount, uMhz, uLoad, uRatio, uMbytes, uNone
+    uPct, uMib, uKibps, uWatts, uCelsius, uCount, uMhz, uLoad, uRatio, uMbytes, uRpm, uNone
 
 proc newRegistry*(): Registry = Registry()
 
@@ -62,7 +62,8 @@ proc unitOf*(name: string): Unit =
   ## Infer a display unit from a series name.
   let sw = proc (p: string): bool = name.startsWith(p)
   let ew = proc (p: string): bool = name.endsWith(p)
-  if sw("p."): return uWatts
+  if sw("p.") or name == "batt.w": return uWatts
+  if sw("fan."): return uRpm
   if sw("t.") or ew(".temp"): return uCelsius
   if sw("n.") and (ew(".rxtot") or ew(".txtot")): return uMib
   if name == "cpu.mhz": return uMhz
@@ -86,6 +87,7 @@ proc unitSuffix*(u: Unit): string =
   of uCelsius: "C"
   of uMhz: "MHz"
   of uMbytes: "MB"
+  of uRpm: "rpm"
   else: ""
 
 proc defaultThreshold*(name: string, outp: var float64): bool =
