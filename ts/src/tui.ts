@@ -2264,7 +2264,8 @@ export async function main(cfg: Config, hostArg: string | null, opts: TuiOptions
     const cu = process.cpuUsage(cpu0);
     const cpuUs = cu.user + cu.system;
     const wallS = (sys.monoNs() - t0) / 1e9;
-    const rssKib = process.resourceUsage().maxRSS;
+    // Bun passes ru_maxrss through: bytes on macOS, KiB on Linux
+    const rssKib = Math.floor(process.resourceUsage().maxRSS / (sys.isMacos ? 1024 : 1));
     sys.eprint(`tui: ${sys.fmtD(wallS, 1)}s wall, ${Math.floor(cpuUs / 1000)} ms CPU (${sys.fmtD(cpuUs / 1e4 / wallS, 3)}% of a core), max RSS ${rssKib} KiB, ${app.frames} frames, ${app.bytesOut} bytes out\n`);
   }
 }

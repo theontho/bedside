@@ -57,17 +57,19 @@ export function encodeResult(b: Buf, res: Result): void {
   for (const s of res.series) {
     str16(b, s.name);
     b.u32(s.scale === 0 ? 1 : s.scale);
-    for (const a of s.aggs) {
-      if (a.n === 0) {
+    const a = s.aggs;
+    for (let i = 0; i < a.length; i++) {
+      const n = a.n[i]!;
+      if (n === 0) {
         b.i32(0);
         b.i32(NONE);
         b.i32(NONE);
         b.i32(NONE);
       } else {
-        b.i32(Math.min(a.n, 2147483647));
-        b.i32(clamp32(a.min));
-        b.i32(clamp32(sys.satI64(zround(a.avg()!))));
-        b.i32(clamp32(a.max));
+        b.i32(Math.min(n, 2147483647));
+        b.i32(clamp32(a.min[i]!));
+        b.i32(clamp32(sys.satI64(zround(a.sum[i]! / n))));
+        b.i32(clamp32(a.max[i]!));
       }
     }
   }

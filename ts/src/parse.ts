@@ -3,7 +3,10 @@
 // which no tick or byte counter reaches in practice).
 import * as sys from "./sys.ts";
 
+const DIGITS15 = /^[0-9]{1,15}$/;
 export function parseU64(s: string): number | null {
+  // fast path: plain digits below 2^53 (the BigInt parse is the slow, exact one)
+  if (DIGITS15.test(s)) return Number(s);
   const v = sys.parseIntZ(s, 0n, 18446744073709551615n);
   return v === null ? null : Number(v);
 }
@@ -24,6 +27,21 @@ export function sig(v: number, digits: number): number {
 
 export function fields(line: string): string[] {
   return line.split(/[ \t]+/).filter((x) => x.length > 0);
+}
+
+/** Fields of every line whose first field is `key`, in order. Same result as
+ * splitting every line, without allocating for the lines that cannot match. */
+function* keyedLines(text: string, key: string): Generator<string[]> {
+  for (let at = text.indexOf(key); at >= 0; at = text.indexOf(key, at + 1)) {
+    let b = at;
+    while (b > 0 && (text[b - 1] === " " || text[b - 1] === "\t")) b--;
+    if (b > 0 && text[b - 1] !== "\n") continue;
+    const after = text[at + key.length];
+    if (after !== undefined && after !== " " && after !== "\t" && after !== "\n") continue;
+    let e = text.indexOf("\n", at);
+    if (e < 0) e = text.length;
+    yield fields(text.slice(b, e));
+  }
 }
 
 /** user nice system idle iowait irq softirq steal */
@@ -144,16 +162,12 @@ export interface VmStat {
 
 export function parseVmstat(text: string): VmStat {
   const v: VmStat = { pswpin: 0, pswpout: 0, pgmajfault: 0 };
-  for (const line of text.split("\n")) {
-    const f = fields(line);
-    if (f.length < 2) continue;
-    const n = parseU64(f[1]!);
-    if (n === null) continue;
-    const k = f[0]!;
-    if (k === "pswpin") v.pswpin = n;
-    else if (k === "pswpout") v.pswpout = n;
-    else if (k === "pgmajfault") v.pgmajfault = n;
-  }
+  for (const k of ["pswpin", "pswpout", "pgmajfault"] as const)
+    for (const f of keyedLines(text, k)) {
+      if (f.length < 2) continue;
+      const n = parseU64(f[1]!);
+      if (n !== null) v[k] = n;
+    }
   return v;
 }
 
@@ -228,15 +242,12 @@ export interface Arc {
 
 export function parseArcstats(text: string): Arc {
   const a: Arc = { size: 0, hits: 0, misses: 0 };
-  for (const line of text.split("\n")) {
-    const f = fields(line);
-    if (f.length < 3) continue;
-    const v = parseU64(f[2]!);
-    if (v === null) continue;
-    if (f[0] === "size") a.size = v;
-    else if (f[0] === "hits") a.hits = v;
-    else if (f[0] === "misses") a.misses = v;
-  }
+  for (const k of ["size", "hits", "misses"] as const)
+    for (const f of keyedLines(text, k)) {
+      if (f.length < 3) continue;
+      const v = parseU64(f[2]!);
+      if (v !== null) a[k] = v;
+    }
   return a;
 }
 

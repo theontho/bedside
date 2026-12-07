@@ -122,17 +122,18 @@ export function toFrame(res: store.Result): proto.RFrame {
     series: res.series.map((sr) => {
       const b = new Int32Array(res.nb * 4);
       for (let i = 0; i < res.nb; i++) {
-        const ag = sr.aggs[i]!;
-        if (ag.n === 0) {
+        const ag = sr.aggs;
+        const n = ag.n[i]!;
+        if (n === 0) {
           b[i * 4] = 0;
           b[i * 4 + 1] = proto.NONE;
           b[i * 4 + 2] = proto.NONE;
           b[i * 4 + 3] = proto.NONE;
         } else {
-          b[i * 4] = Math.min(ag.n, 2147483647);
-          b[i * 4 + 1] = proto.clamp32(ag.min);
-          b[i * 4 + 2] = proto.clamp32(sys.satI64(zround(ag.sum / ag.n)));
-          b[i * 4 + 3] = proto.clamp32(ag.max);
+          b[i * 4] = Math.min(n, 2147483647);
+          b[i * 4 + 1] = proto.clamp32(ag.min[i]!);
+          b[i * 4 + 2] = proto.clamp32(sys.satI64(zround(ag.sum[i]! / n)));
+          b[i * 4 + 3] = proto.clamp32(ag.max[i]!);
         }
       }
       return { name: sr.name, scale: sr.scale === 0 ? 1 : sr.scale, b };

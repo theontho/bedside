@@ -48,19 +48,19 @@ test("rollups merge hours and queries read them", () => {
   const res = store.newResult(["x", "y", "z"], day, day + 7200, 60, "1m");
   store.queryFiles(root, tiers.m1, res);
   const x = res.find("x")!;
-  expect(x.aggs[0]!.n).toBe(60);
-  expect(x.aggs[0]!.min).toBe(0);
-  expect(x.aggs[0]!.max).toBe(59);
-  expect(Math.abs(x.aggs[0]!.avg()! - 29.5)).toBeLessThan(0.51);
-  expect(x.aggs[60]!.n).toBe(0);
-  expect(x.aggs[70]!.min).toBe(50);
+  expect(x.aggs.n[0]).toBe(60);
+  expect(x.aggs.min[0]).toBe(0);
+  expect(x.aggs.max[0]).toBe(59);
+  expect(Math.abs(x.aggs.avg(0)! - 29.5)).toBeLessThan(0.51);
+  expect(x.aggs.n[60]).toBe(0);
+  expect(x.aggs.min[70]).toBe(50);
   const y = res.find("y")!;
   expect(y.scale).toBe(10);
-  expect(y.aggs[100]!.n).toBe(60);
+  expect(y.aggs.n[100]).toBe(60);
   const r2 = store.newResult(["x"], day, day + 3600, 3600, "15m");
   store.queryFiles(root, tiers.m15, r2);
-  expect(r2.series[0]!.aggs[0]!.n).toBe(3600);
-  expect(r2.series[0]!.aggs[0]!.max).toBe(3599);
+  expect(r2.series[0]!.aggs.n[0]).toBe(3600);
+  expect(r2.series[0]!.aggs.max[0]).toBe(3599);
   const t2 = { ...tiers.m1, retention: 86400 };
   expect(store.applyRetention(root, t2, day + 86400 + 100)).toBe(0);
   expect(store.applyRetention(root, t2, day + 2 * 86400 + 100)).toBe(1);
@@ -89,9 +89,9 @@ test("mergeBuckets", () => {
   const res = store.newResult(["cpu"], start, start + 1800, 900, "15m");
   store.queryFiles(root, tiers.m15, res);
   const s = res.find("cpu")!;
-  expect(s.aggs[0]!.n).toBe(14 * 60);
-  expect(s.aggs[0]!.max).toBe(114);
-  expect(s.aggs[1]!.max).toBe(129);
+  expect(s.aggs.n[0]).toBe(14 * 60);
+  expect(s.aggs.max[0]).toBe(114);
+  expect(s.aggs.max[1]).toBe(129);
   fs.rmSync(root, { recursive: true });
 });
 
@@ -118,8 +118,8 @@ test("bad chunks: scale 0 and absurd start", () => {
     store.queryFiles(root, tiers.raw, res);
     const x = res.find("x")!;
     expect(x.scale).toBe(10);
-    expect(x.aggs[0]!.min).toBe(50);
-    expect(x.aggs[Math.floor((3600 + 5) / step)]!.n).toBeGreaterThan(0);
+    expect(x.aggs.min[0]).toBe(50);
+    expect(x.aggs.n[Math.floor((3600 + 5) / step)]).toBeGreaterThan(0);
   }
   expect(store.applyRetention(root, tiers.raw, hour)).toBe(0);
   expect(store.rescale(5, 0, 10)).toBe(sys.TWO63);
@@ -164,11 +164,11 @@ test("db append, torn tail recovery, seal", () => {
     db.append(hour + 3600 + 5, vals);
     const q = db.query(["cpu", "mem.used"], hour, hour + 7200, 60);
     expect(q.tier).toBe("1m");
-    expect(q.find("cpu")!.aggs[1]!.n).toBe(50);
-    expect(q.find("cpu")!.aggs[60]!.n).toBe(1);
+    expect(q.find("cpu")!.aggs.n[1]).toBe(50);
+    expect(q.find("cpu")!.aggs.n[60]).toBe(1);
     const r = db.query(["cpu"], hour, hour + 7200, 1);
     expect(r.tier).toBe("raw");
-    expect(r.series[0]!.aggs[200]!.min).toBe(3);
+    expect(r.series[0]!.aggs.min[200]).toBe(3);
     db.close();
   }
   {

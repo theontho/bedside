@@ -119,7 +119,7 @@ export class Daemon {
 
   buildInfo(): void {
     const c = this.cfg;
-    let s = `host=${this.host}\nversion=${VERSION_STRING}\nproto=${proto.VERSION}\ninterval=${c.interval}\nsource=daemon\n`;
+    let s = `host=${this.host}\nversion=${VERSION_STRING}\nproto=${proto.VERSION}\ninterval=${c.interval}\nsource=daemon\nimpl=vitals-ts\n`;
     s += this.col.info();
     if (c.price_per_kwh !== null) s += `price_per_kwh=${sys.fmtD(c.price_per_kwh)}\ncurrency=${c.currency}\n`;
     s += `baseline_watts=${sys.fmtD(c.baseline_watts)}\npsu_efficiency=${sys.fmtD(c.psu_efficiency)}\n`;
@@ -208,11 +208,19 @@ export class Daemon {
 
   private flush(cl: Client): void {
     if (cl.dead) return;
+    // Zig drops a client whose unsent output exceeds MAX_OUT after a
+    // non-blocking write. Bun queues a write without trying the socket first,
+    // so judge only what is still queued from earlier writes: a client that
+    // reads one big answer (up to a 16 MiB frame) is served, one that stops
+    // reading is dropped at the next write.
+    if (cl.sock.writableLength > MAX_OUT) {
+      this.kill(cl);
+      return;
+    }
     if (cl.out.len > 0) {
       cl.sock.write(cl.out.toBytes());
       cl.out.clear();
     }
-    if (cl.sock.writableLength > MAX_OUT) this.kill(cl);
   }
 
   // ------------------------------------------------------------ requests

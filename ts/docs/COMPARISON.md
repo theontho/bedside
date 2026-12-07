@@ -1,0 +1,200 @@
+# vitals-ts compared with vitals (Zig), vitals-rs (Rust), vitals-odin and vitals-c
+
+vitals-ts is a port of vitals (Zig) to TypeScript, run by Bun. The parity
+target is Zig main 8ac1005, including the 8b786d5 hardening (BadRange and
+TooLarge query errors, `--zoom` above 4 rejected, the `--interval` and
+config clamps, UTF-8-safe label cuts, sorted `done-*.jsonl`, the `--dump`
+retry sleep and size cap). It has no runtime dependencies: the OS interfaces
+(IOKit, IOReport, SMC, Mach, NVML, `flock`, `ioctl`, `statfs`) go through
+`bun:ffi`, and the xz decoder is written here. `typescript` and `@types/bun`
+are development dependencies only.
+
+## Runtime choice
+
+| | Bun 1.3.13 | Node 26 | Deno 2.9 |
+|---|---|---|---|
+| idle RSS, `setInterval` loop, macOS arm64 | 22 MB | 39 MB | 38 MB |
+| idle RSS, Linux x86_64 | (as above, measured on the Mac) | 46 MB | not installed |
+| C calls without third-party packages | `bun:ffi` (dlopen, pointers, callbacks) | none (needs a native addon or `ffi-napi`) | `Deno.dlopen` |
+| single executable | `bun build --compile` | SEA, experimental, needs postject | `deno compile` |
+| test runner | `bun test` | `node:test` | `deno test` |
+| TypeScript | runs `.ts` directly | type stripping only | runs `.ts` directly |
+
+Bun was chosen because it runs TypeScript directly, has the lowest idle
+memory of the three, and has FFI built in. Node would have needed a native
+addon (a third-party dependency and a C++ build) for IOKit, IOReport, NVML
+and `flock`. Deno would have worked too, at 16 MB more RSS and with
+permission flags on every FFI call site.
+
+Bun's single executable works on Linux: `./build.sh linux` gives one
+102 MB file with the runtime inside, which is what gpu-box and nas run. On
+this macOS release, `bun build --compile` output is killed at exec by the
+code-signature checks (SIGKILL). The Mac install is therefore the 258 KB minified bundle run by a pinned
+copy of `bun` (63 MB) in `~/.local/opt/vitals-ts`.
+
+## Compatibility checks
+
+| check | result |
+|---|---|
+| parity harness (`parity/` from branch parity-audit), full run, Mac: cli, flags (tty and no tty, `--interval 0`), dumps against fake daemons (btop, classic, jobs, fleet), daemon start, info keys, series and live frames, dumps against both real daemons, hostile daemon (125 runs), hostile client (41 probes), stall and recover, no-daemon dump and pty, keys | identical to Zig in every group, except as noted in the next rows |
+| hostile client, `q-n65535` (an 11 MB answer) | Zig answered, vitals-ts dropped the client: Bun queues a write without trying the socket, so the 8 MiB unsent-output limit saw the whole answer. Fixed: only output still queued from earlier writes counts |
+| hostile client, RSS after the probes | 92 MB to 400 MB (Zig: 15 to 64 MB). An object per bucket cost about 70 bytes; a 200 000-bucket, 15-series answer made 3 million. Fixed with typed arrays per series (`store.Aggs`) |
+| hostile client, 100 idle connections | "fail" for Zig and vitals-ts alike: the protocol has no idle timeout, so idle clients lock new ones out |
+| keys F1, F2, shift-right | "fail" for Zig and vitals-ts alike (the same key decoding, kept on purpose) |
+| `--dump` sweep: btop, classic, jobs and fleet views × local, gpu-box and nas fixtures × privacy 0/1/2 × 6 sizes (16x5 to 200x55) | 180 of 180 byte-identical (clock masked) |
+| `vitals-ts --fleet --dump 120x40` against the installed daemons | shows the three vitals-ts daemons (Mac, gpu-box, nas) on port 7787 |
+| `import-host-telemetry` of the Mac's host-telemetry archives (raw .htz and .csv, 1m and 15m .htz) | the same output and the same 14 chunk files, byte for byte; a rollup-only import also matches |
+| Zig `status`, `export` and TUI against the vitals-ts daemon, and the reverse | work; the same output |
+| series names, scales and info keys | identical on the Mac, gpu-box (NVML, RAPL, jobs) and nas (AMD APU, ZFS) |
+
+The daemon adds `impl=vitals-ts` to its info reply, like vitals-rs; the
+harness allows extra keys.
+
+## Safety
+
+JavaScript has no integer overflow and no out-of-bounds writes, but its
+numbers are doubles, and that is where the port's bugs came from:
+
+- **i64.** Times, WAL deltas and chunk starts are i64 on disk. Plain numbers
+  lose precision above 2^53, so the decoders read i64 fields as `bigint`
+  (`Reader.i64Big`), saturate with explicit helpers (`satI64`,
+  `clamp32`, `saneTimeBig`) and turn them into numbers only once in range.
+  Hostile queries with i64 extremes give the same `BadRange` and `TooLarge`
+  answers as Zig. Simple-8b and varint decoding have a `BigInt` path for
+  values beyond 2^53 and are tested against the Zig encoder's output.
+- **Zig's integer parsing.** `std.fmt.parseInt` accepts `+` and `_` and has
+  its own error names (`InvalidCharacter`, `Overflow`), which appear in
+  messages; `sys.parseIntZ` reimplements it over `bigint`. Number parsing in
+  the collectors takes a fast path for plain digits below 2^53.
+- **Formatting.** Zig's `{d}` (shortest round-trip digits),
+  `{d:N}` (right padding by default) and `bufPrint` overflow (an empty
+  string, or `?` in `human()`) are mimicked by hand; the dump sweep caught
+  every difference.
+- **Strings.** Remote names are bytes. `sys.zdec` decodes them the way
+  Zig's screen code does (one U+FFFD per invalid byte, overlongs and
+  surrogates rejected), and labels are cut by code points.
+- **Async.** The TUI's connection is event-driven; a global waker replaces
+  Zig's `poll` loop, and every frame read checks lengths before use.
+
+Fuzzing (`test/fuzz.test.ts`, `FUZZ_ITER` mutations per target, records'
+CRCs recomputed after mutation so the decoders see them):
+
+| target | result |
+|---|---|
+| WAL replay (flip, set, insert and delete bytes in CRC-valid records) | no exceptions escape `recover`; values stay integers |
+| chunk files (CRC fixed up) | only `Corrupt` and the store's own errors; no non-finite values |
+| job block files (`.vjs`, CRC-valid frames) | `readJobSeries` never throws; averages finite |
+| query result frames | decode or `Corrupt` |
+| xz archives (Python `lzma` output, mutated) | decode or `XzError` |
+| vmstat/arcstats fast parsers vs a line-by-line reference | identical |
+
+Results of the 20 000-iteration campaign are in the final report.
+
+### Zig bugs reproduced
+
+The port found no Zig bugs beyond the existing lists in the other ports'
+COMPARISON files. The parity harness reproduced these on main 8ac1005:
+
+1. The Zig TUI dies with SIGPIPE (rc -13) when a daemon closes the
+   connection right after accepting it (`close-now` scenarios, 2 of 125
+   hostile-daemon runs), and when `--dump --jobs` runs while 64 clients are
+   held. vitals-ts survives both (Bun reports EPIPE as a socket error).
+2. 100 idle connections lock new clients out (no idle timeout); both
+   implementations share it.
+3. F1, F2 and shift-arrow escape sequences are read as separate keys.
+
+## What TypeScript made easier
+
+- **Iteration speed.** Bun runs `.ts` directly and bundles in 10 ms; there
+  is no compile step between an edit and a run. `tsc` checks the whole
+  program in 0.25 s.
+- **Strict types caught real bugs.** `noUncheckedIndexedAccess` forced a
+  decision at every array read, the place Zig's safety checks would trap.
+- **FFI without a C compiler.** `bun:ffi` opened IOKit, IOReport,
+  CoreFoundation, the SMC user client and NVML with only TypeScript
+  declarations.
+- **JSON.** agent-coord's state and the jobs frames use `JSON.parse`.
+
+## What TypeScript made harder
+
+- **Numbers.** Every i64 and u64 needs a decision: `number` if bounded
+  below 2^53, `bigint` otherwise, and the two do not mix. `bigint`
+  arithmetic is slow, so hot paths avoid it.
+- **Bun's networking.** `net.Server.listen` ignores `backlog` (the
+  protocol asks for 16). The workaround finds the listening fd after Bun
+  binds and calls `listen(fd, 16)` again through FFI. Bun also cannot
+  listen on an fd made elsewhere.
+- **Writes are queued, not attempted.** Bun's socket `write` does not tell
+  how much reached the kernel, which made Zig's "drop a client with 8 MiB
+  unsent" rule mismatch (see above).
+- **Monotonic time.** `process.hrtime` starts near 0 at process start;
+  `monoNs` adds a fixed base so values behave like Zig's `CLOCK_MONOTONIC`
+  readings.
+- **CF references** are pointers that FFI returns as numbers or bigints
+  depending on width; they are kept as `bigint` (`T.u64`) so they never
+  round.
+- **Garbage collection.** JSC wakes one GC marker thread per core for every
+  small collection. With 12 threads this tripled the idle CPU. JSC reads
+  `BUN_JSC_numberOfGCMarkers` only from the environment at startup, so the
+  launcher and the service files set it to 1.
+- **`ru_maxrss` units.** Bun passes the raw value through: bytes on macOS,
+  KiB on Linux.
+- **Compiled executables on macOS** are SIGKILLed (see above).
+
+## Tool support
+
+- `bun test` (Jest-like, no setup), `tsc` 7 for type checking, `bun build`
+  for bundling and single executables, cross-compiled from the Mac for
+  Linux x86_64 in 0.1 s.
+- No debugger was needed; `VITALS_DEBUG=1` prints stack traces.
+
+## Size and cost
+
+| | Zig | vitals-ts |
+|---|---|---|
+| source lines (cloc, code only) | 15,638 (with inline tests) | 13,987 src + 520 tests |
+| macOS install | 1.05 MB | 258 KB bundle + 63 MB `bun` |
+| Linux x86_64 binary | 1.3 MB | 102 MB (runtime included) |
+
+Build times on the Mac (M1 Pro, under load from other agents). The debug
+build is the plain bundle, release the minified bundle or the Linux
+executable:
+
+| | debug | release |
+|---|---|---|
+| clean build | 0.01 s | 0.01 s bundle; 0.12 s Linux executable |
+| after a one-line edit | 0.01 s | 0.01 s |
+| type check (`tsc --noEmit`) | 0.26 s | |
+| build directory | `dist/` 113 MB (bundles and a Linux executable); `node_modules` 42 MB (tsc and types) | |
+
+Daemon cost over the same 60 s, both installed daemons side by side (with
+`BUN_JSC_numberOfGCMarkers=1`; see the final report for the run):
+
+| host | CPU (vitals-ts / Zig) | RSS (vitals-ts / Zig) |
+|---|---|---|
+| Mac, M1 Pro | see report | see report |
+| gpu-box, NVIDIA + RAPL + jobs | see report | see report |
+| nas, AMD APU + ZFS | see report | see report |
+
+Throwaway daemons (empty config) for 60 s after a 20 s warm-up, nas:
+1.27% CPU with JSC defaults, 0.35% with one GC marker, Zig 0.08%. gpu-box:
+1.33%, 0.47% and 0.13%. Per thread, the default runs spent 0.5% on the
+main thread and 0.8% on seven `HeapHelper` threads. `bench-sample` costs
+about 2.2 ms per sample on nas against about 1 ms for Zig, `bench-jobs`
+0.8 ms per tick against 0.2 ms.
+
+TUI at 120x40 for 60 s: Mac 302 ms CPU (0.50%) and 70 MB against Zig's 25 ms
+and 8 MB; gpu-box 1152 ms (1.9%) with JSC defaults and 445 ms (0.74%) with
+one GC marker, against Zig's 29 ms and 7 MB. Start-up: 35 ms to `--version`
+(Zig 6 ms), 44 ms to the first full frame in a pty (Zig 7 ms).
+
+## Effort
+
+One session (with a context reset midway), the coordinating agent alone, no
+sub-agents. Most of the time went to output parity in the TUI: Zig's number
+formatting, `bufPrint` overflow behaviour, padding defaults and the btop
+layout arithmetic, found by sweeping 180 dumps against the Zig binary on
+fake daemons. The daemon and CLI were quick, the FFI collectors medium
+(IOReport and the SMC structs need exact layouts), and the tail was spent on
+Bun specifics: the listen backlog, queued writes, GC threads and macOS
+executables.

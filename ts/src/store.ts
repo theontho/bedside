@@ -458,34 +458,42 @@ export function applyRetention(root: string, tier: Tier, now: number): number {
 
 // ---------------------------------------------------------------- queries
 
-/** Aggregate of one bucket. min/max as doubles (i64 values from disk round). */
-export class Agg {
-  n = 0;
-  min = I64MAXD;
-  max = I64MIND;
-  sum = 0;
-  addRaw(v: number): void {
-    this.n += 1;
-    if (v < this.min) this.min = v;
-    if (v > this.max) this.max = v;
-    this.sum += v;
+/** Aggregates of a series' buckets, as parallel typed arrays (an object per
+ * bucket cost ~70 bytes each: a 200 000-bucket, 15-series answer grew the
+ * daemon by 300 MB). min/max are doubles (i64 values from disk round). */
+export class Aggs {
+  n: Float64Array;
+  min: Float64Array;
+  max: Float64Array;
+  sum: Float64Array;
+  constructor(public length: number) {
+    this.n = new Float64Array(length);
+    this.min = new Float64Array(length).fill(I64MAXD);
+    this.max = new Float64Array(length).fill(I64MIND);
+    this.sum = new Float64Array(length);
   }
-  addRollup(n: number, lo: number, mean: number, hi: number): void {
-    this.n = Math.min(this.n + n, I64MAXD);
-    if (lo < this.min) this.min = lo;
-    if (hi > this.max) this.max = hi;
-    this.sum += mean * n;
+  addRaw(i: number, v: number): void {
+    this.n[i]! += 1;
+    if (v < this.min[i]!) this.min[i] = v;
+    if (v > this.max[i]!) this.max[i] = v;
+    this.sum[i]! += v;
   }
-  avg(): number | null {
-    if (this.n === 0) return null;
-    return this.sum / this.n;
+  addRollup(i: number, n: number, lo: number, mean: number, hi: number): void {
+    this.n[i] = Math.min(this.n[i]! + n, I64MAXD);
+    if (lo < this.min[i]!) this.min[i] = lo;
+    if (hi > this.max[i]!) this.max[i] = hi;
+    this.sum[i]! += mean * n;
+  }
+  avg(i: number): number | null {
+    const n = this.n[i]!;
+    return n === 0 ? null : this.sum[i]! / n;
   }
 }
 
 export interface SeriesResult {
   name: string;
   scale: number;
-  aggs: Agg[];
+  aggs: Aggs;
 }
 
 export class Result {
@@ -512,7 +520,7 @@ export class Result {
       if (t < this.start) continue;
       const b = Math.floor((t - this.start) / this.step);
       if (b >= this.nb) continue;
-      s.aggs[b]!.addRaw(rescale(v, scale, s.scale));
+      s.aggs.addRaw(b, rescale(v, scale, s.scale));
     }
   }
 }
@@ -528,9 +536,7 @@ export function newResult(names: string[], start: number | bigint, end: number |
   const st = BigInt(step);
   const nb = Number(span / st + (span % st !== 0n ? 1n : 0n));
   const series: SeriesResult[] = names.map((n) => {
-    const aggs = new Array<Agg>(nb);
-    for (let i = 0; i < nb; i++) aggs[i] = new Agg();
-    return { name: n, scale: 0, aggs };
+    return { name: n, scale: 0, aggs: new Aggs(nb) };
   });
   return new Result(Number(sb), step, nb, series, tier);
 }
@@ -603,11 +609,11 @@ export function queryFiles(root: string, tier: Tier, res: Result): void {
         if (cr.kind === Kind.raw) {
           const v = outs[0]![i]!;
           if (v === MISSING) continue;
-          sr.aggs[b]!.addRaw(rescale(v, e.scale, sr.scale));
+          sr.aggs.addRaw(b, rescale(v, e.scale, sr.scale));
         } else {
           const n = outs[COL_N]![i]!;
           if (n === MISSING || n <= 0) continue;
-          sr.aggs[b]!.addRollup(n, rescale(outs[COL_MIN]![i]!, e.scale, sr.scale), rescale(outs[COL_AVG]![i]!, e.scale, sr.scale), rescale(outs[COL_MAX]![i]!, e.scale, sr.scale));
+          sr.aggs.addRollup(b, n, rescale(outs[COL_MIN]![i]!, e.scale, sr.scale), rescale(outs[COL_AVG]![i]!, e.scale, sr.scale), rescale(outs[COL_MAX]![i]!, e.scale, sr.scale));
         }
       }
     }
