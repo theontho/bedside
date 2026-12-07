@@ -248,7 +248,7 @@ struct collector {
     char cpu_name[128];
     fs_t *fs;
     io_connect_t smc;
-    bool have_smc_sys, have_smc_disp;
+    bool have_smc_sys, have_smc_disp, sys_from_smc;
     uint32_t smc_sys[2], smc_disp[2], smc_disp_key;
     io_object_t agx, batt;
     CFStringRef k[NKEYS];
@@ -943,9 +943,13 @@ static void sample_power(collector_t *m, uint64_t now_ns) {
 }
 
 static void sample_smc(collector_t *m, sample_t *s) {
+    m->sys_from_smc = false;
     if (!m->smc) return;
     float w;
-    if (m->have_smc_sys && smc_read_float(m->smc, fourcc("PSTR"), m->smc_sys, &w) && w > 0) sample_setf(s, m->id.p_sys, 10, w);
+    if (m->have_smc_sys && smc_read_float(m->smc, fourcc("PSTR"), m->smc_sys, &w) && w > 0) {
+        sample_setf(s, m->id.p_sys, 10, w);
+        m->sys_from_smc = true;
+    }
     if (m->have_smc_disp && smc_read_float(m->smc, m->smc_disp_key, m->smc_disp, &w) && w >= 0) sample_setf(s, m->id.p_disp, 10, w);
 }
 
@@ -976,7 +980,7 @@ static void sample_battery(collector_t *m, sample_t *s) {
     CFTypeRef t = IORegistryEntryCreateCFProperty(m->batt, m->k[K_TELEMETRY], NULL, 0);
     if (t) {
         int64_t mw;
-        if (CFGetTypeID(t) == CFDictionaryGetTypeID() && !m->have_smc_sys && dict_i64(t, m->k[K_SYS_LOAD], &mw) && mw > 0)
+        if (CFGetTypeID(t) == CFDictionaryGetTypeID() && !m->sys_from_smc && dict_i64(t, m->k[K_SYS_LOAD], &mw) && mw > 0)
             sample_setf(s, m->id.p_sys, 10, (double)mw / 1000);
         CFRelease(t);
     }
@@ -1056,8 +1060,10 @@ int collector_sample(collector_t *m, sample_t *s) {
     for (int i = 0; i < 5; i++)
         if (m->power_have[i]) sample_setf(s, m->power_ids[i], i == 4 ? 1 : 10, m->power_last[i]);
     mark(m, 5, &pt);
-    sample_battery(m, s);
+    /* SMC first: the battery's SystemLoad is the fallback when PSTR is
+     * missing or fails to read this sample */
     sample_smc(m, s);
+    sample_battery(m, s);
     sample_gpu_mem(m, s);
     mark(m, 6, &pt);
     if (m->last_slow == 0 || now - m->last_slow >= 10000000000ULL) {

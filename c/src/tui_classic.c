@@ -291,8 +291,7 @@ static src_t pick_src(app_t *app, const hist_t *h, const float *z) {
 
 static void cpu_panel(app_t *app, P *p, size_t gh) {
     dir_t *d = &app->dir;
-    const char *model = info_get(&app->info, "cpu");
-    section(p, model ? model : "CPU");
+    section(p, app_cpu_model(app));
     size_t rw = right_width(p->w);
     char tb[24] = "";
     double t = dir_get(d, "t.cpu");
@@ -379,7 +378,7 @@ static void cpu_panel(app_t *app, P *p, size_t gh) {
 static void gpu_panel(app_t *app, P *p, size_t gh, const gpudesc_t *g, size_t gi) {
     dir_t *d = &app->dir;
     const char *pre = g->prefix;
-    section(p, g->name);
+    section(p, g_privacy >= 2 ? "GPU" : g->name);
     size_t rw = right_width(p->w);
     char kb[32], tb[24] = "", ub[32];
     const char *tkey = g->kind == GK_AMD ? "t.agpu" : fmtb(kb, sizeof kb, "%s.t", pre);
@@ -519,9 +518,9 @@ static bool disk_panel(app_t *app, P *p) {
     size_t lw = 4;
     for (size_t k = 0; k < d->n; k++) {
         const char *name = d->names[k].p;
-        /* Zig: name.len - 4 underflows (panics) on "d.u" */
-        if (starts_with(name, "d.") && ends_with(name, ".u") && strlen(name) >= 4) lw = maxz(lw, minz(strlen(name) - 4, 10));
+        if (starts_with(name, "d.") && ends_with(name, ".u")) lw = maxz(lw, minz(subz(ulen(name), 4), 10));
     }
+    size_t disk_i = 0, vol_i = 0;
     for (size_t k = 0; k < d->n; k++) {
         const char *name = d->names[k].p;
         if (!starts_with(name, "d.") || !ends_with(name, ".u") || strlen(name) < 4) continue;
@@ -539,7 +538,9 @@ static bool disk_panel(app_t *app, P *p) {
         char b1[16], b2[16], rb[48];
         const char *right =
             fmtb(rb, sizeof rb, "▼%s ▲%s", human(b1, sizeof b1, r * 1024, ""), human(b2, sizeof b2, w * 1024, ""));
-        bar_line_n(p, dn, minz(dl, lw), u, right, maxz(rw, ulen(right)), NULL, lw);
+        char mb[16];
+        const char *shown = masked(mb, sizeof mb, 2, "disk", ++disk_i, dn);
+        bar_line_n(p, shown, ucut(shown, strlen(shown), lw), u, right, maxz(rw, ulen(right)), NULL, lw);
     }
     for (size_t k = 0; k < d->n; k++) {
         const char *name = d->names[k].p;
@@ -558,7 +559,9 @@ static bool disk_panel(app_t *app, P *p) {
         char b1[16], b2[16], rb[40];
         const char *right =
             fmtb(rb, sizeof rb, "%s/%s", human(b1, sizeof b1, used * 1048576, ""), human(b2, sizeof b2, size * 1048576, ""));
-        bar_line_n(p, lbl, minz(ll, lw), size > 0 ? 100 * used / size : nil(), right, maxz(rw, ulen(right)), NULL, lw);
+        char vb[16];
+        const char *vl = masked(vb, sizeof vb, 2, "vol", ++vol_i, lbl);
+        bar_line_n(p, vl, ucut(vl, strlen(vl), lw), size > 0 ? 100 * used / size : nil(), right, maxz(rw, ulen(right)), NULL, lw);
     }
     return true;
 }

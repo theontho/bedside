@@ -565,7 +565,7 @@ static const char *const superscript[] = {"¹", "²", "³", "⁴", "⁵", "⁶",
 
 static const char *host_label(fhost_t *h) {
     const char *n = info_get(&h->info, "host");
-    return n ? n : h->name;
+    return masked(h->pbuf, sizeof h->pbuf, 1, "host ", h->idx + 1, n ? n : h->name);
 }
 
 static const char *state_label(const fhost_t *h, char *buf, size_t cap, bool *warn) {
@@ -791,7 +791,7 @@ static void host_box(screen_t *s, frect_t r, fhost_t *h, size_t i) {
     frame(s, r, col);
     const char *num = h->idx < 9 ? superscript[h->idx] : "";
     const char *name = host_label(h);
-    size_t nl = minz(strlen(name), subz(r.w, 6));
+    size_t nl = ucut(name, strlen(name), subz(r.w, 6));
     size_t x = 2;
     fseg_t ts[2] = {SEG(num, hi_st()), {name, nl, title_st()}};
     x += tag(s, r, x, 0, col, ts, 2);
@@ -834,16 +834,16 @@ static void host_box(screen_t *s, frect_t r, fhost_t *h, size_t i) {
     fseg_t ss = SEG(sl, warn ? warn_st() : gtext());
     if (sl[0] && end > x + ulen(sl) + 3) tag_r(s, r, end, 0, col, &ss, 1);
     const char *model = info_get(&h->info, "cpu");
-    if (model && r.h > 2) {
-        size_t ml = minz(strlen(model), subz(r.w, 8));
+    if (model && r.h > 2 && g_privacy < 2) {
+        size_t ml = ucut(model, strlen(model), subz(r.w, 8));
         fseg_t ms = {model, ml, gtext()};
-        if (ml > 4) tag(s, r, 2, r.h - 1, col, &ms, 1);
+        if (ulenn(model, ml) > 4) tag(s, r, 2, r.h - 1, col, &ms, 1);
     }
     freg_t in = g_sub((freg_t){s, r}, 1, 1, r.w - 2, r.h - 2);
     if (in.r.w == 0 || in.r.h == 0) return;
     if (!h->have) {
         const char *msg = sl[0] ? sl : "waiting…";
-        size_t mn = minz(strlen(msg), in.r.w);
+        size_t mn = ucut(msg, strlen(msg), in.r.w);
         g_textn(in, subz(in.r.w, ulenn(msg, mn)) / 2, in.r.h / 2, msg, mn, warn ? warn_st() : gtext());
         return;
     }

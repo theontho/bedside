@@ -268,6 +268,22 @@ static void send_error(client_t *c, const char *msg) {
     frame_end(&c->out, at);
 }
 
+/* daemon.checkQuery: every field comes from the socket or the TCP port, so
+ * extreme times must not overflow, and the answer must fit in one frame
+ * rather than allocate without bound. NULL when the query is fine. */
+const char *check_query(int64_t start, int64_t stop, uint32_t step, const str_t *names, size_t n) {
+    if (!SANE_TIME(start) || !SANE_TIME(stop) || stop <= start) return "BadRange";
+    uint64_t span = (uint64_t)(stop - start), st = step ? step : 1;
+    if (span / st > 200000) return "BadRange";
+    uint64_t nb = (span + st - 1) / st;
+    /* 'R' frame: type, start, step, nb, tier, count, then per series its
+     * name, scale and 16 bytes per bucket */
+    uint64_t size = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for (size_t i = 0; i < n; i++) size += 2 + names[i].n + 4 + nb * 16;
+    if (size > PROTO_MAX_FRAME) return "TooLarge";
+    return NULL;
+}
+
 /* Returns NULL on success or an error name (sent as an E frame). */
 static const char *handle(daemon_t *d, client_t *c, uint8_t ty, const uint8_t *payload, size_t len) {
     rd_t r = rd_init(payload, len);
@@ -290,18 +306,19 @@ static const char *handle(daemon_t *d, client_t *c, uint8_t ty, const uint8_t *p
         uint16_t n;
         if (rd_i64(&r, &start) || rd_i64(&r, &stop) || rd_u32(&r, &step) || rd_u16(&r, &n)) return "Corrupt";
         if (step < 1) step = 1;
-        /* Zig computes stop - start unchecked: an extreme range panics it */
-        if (!SANE_TIME(start) || !SANE_TIME(stop) || stop <= start || div_floor(stop - start, step) > 200000)
-            return "BadRange";
-        /* bound the response (16 bytes per bucket per series) by the
-         * protocol's 16 MiB frame limit before allocating anything */
-        if ((uint64_t)div_floor(stop - start + step - 1, step) * n > 1000000) return "TooLarge";
+        /* names first, then the range (daemon.checkQuery): a truncated
+         * request is Corrupt whatever its times */
         str_t *names = xmalloc(((size_t)n + 1) * sizeof *names);
         for (uint16_t i = 0; i < n; i++)
             if (rd_str16(&r, &names[i])) {
                 free(names);
                 return "Corrupt";
             }
+        const char *bad = check_query(start, stop, step, names, n);
+        if (bad) {
+            free(names);
+            return bad;
+        }
         result_t res;
         db_query(&d->db, names, n, start, stop, step, &res);
         encode_result(&c->out, &res);
