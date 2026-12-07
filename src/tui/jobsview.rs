@@ -76,6 +76,11 @@ pub struct View {
     live: Vec<Row>,
     done: Vec<Row>,
     have: bool,
+    /// Last jobs answer as received (the per-host cache keeps a copy).
+    pub raw: Vec<u8>,
+    /// When the shown list was cached (restored from the host cache), or 0
+    /// when it is fresh from the daemon.
+    pub cached_at: i64,
 }
 
 fn rows(v: Option<&Value>) -> Vec<Row> {
@@ -114,7 +119,33 @@ impl View {
         let _ = cn.send(&b);
     }
 
+    /// A jobs answer from the daemon: fresh.
     pub fn on_jobs(&mut self, payload: &[u8]) {
+        self.raw.clear();
+        self.raw.extend_from_slice(payload);
+        self.cached_at = 0;
+        self.parse(payload);
+    }
+
+    /// Show a cached answer saved at `saved` (marked with its age).
+    pub fn restore(&mut self, payload: &[u8], saved: i64) {
+        self.raw.clear();
+        self.raw.extend_from_slice(payload);
+        self.parse(payload);
+        self.cached_at = if self.have { saved } else { 0 };
+    }
+
+    /// Forget the shown list (host switch): loading until an answer comes.
+    pub fn reset(&mut self) {
+        self.have = false;
+        self.live.clear();
+        self.done.clear();
+        self.cached_at = 0;
+        self.raw.clear();
+        self.last_req_ns = 0;
+    }
+
+    fn parse(&mut self, payload: &[u8]) {
         let Ok(text) = std::str::from_utf8(payload) else { return };
         let Ok(val) = json::parse(text) else { return };
         if !matches!(val, Value::Obj(_)) {
@@ -128,7 +159,9 @@ impl View {
         self.have = true;
     }
 
-    pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, price: Option<f64>, cur: &str) {
+    /// `tracked`: None while the host's info is unknown, Some(false) when its
+    /// daemon does not track agent-coord jobs (e.g. macOS, no cgroups).
+    pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str) {
         let cost = |wh: f64| match price {
             Some(p) => sf!(32, " {}{:.2}", cur, wh / 1000.0 * p),
             None => SBuf::new(),
@@ -136,11 +169,26 @@ impl View {
         let mut y = 0;
         let w = s.w;
         let hl = s.text(0, y, host, Style::BOLD, w);
-        s.text(hl, y, " · jobs", Style::DIM, w.saturating_sub(hl));
+        let tx = hl + s.text(hl, y, " · jobs", Style::DIM, w.saturating_sub(hl));
+        if self.cached_at != 0 && self.have {
+            let age = (sys::now() - self.cached_at).max(0);
+            s.text(tx, y, &sf!(48, " · cached {age}s ago"), Style::DIM, w.saturating_sub(tx));
+        }
         y += 1;
         if !connected {
             s.text(0, y + 1, "jobs need a daemon (vitals-rs daemon)", Style::DIM, w);
             return;
+        }
+        match tracked {
+            None => {
+                s.text(0, y + 1, "loading…", Style::DIM, w);
+                return;
+            }
+            Some(false) => {
+                s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", Style::DIM, w);
+                return;
+            }
+            Some(true) => {}
         }
         if !self.have {
             s.text(0, y + 1, "loading…", Style::DIM, w);
@@ -249,12 +297,30 @@ mod tests {
         assert_eq!(&*dur(90000.0), "1d01h");
         let mut s = Screen::default();
         s.resize(100, 12);
-        v.draw(&mut s, "box", true, Some(0.5), "$");
+        v.draw(&mut s, "box", true, Some(true), Some(0.5), "$");
         let row = |y: usize| s.back[y * 100..(y + 1) * 100].iter().map(|c| c.ch).collect::<String>();
         assert!(row(0).starts_with("box · jobs"));
         assert!(row(1).contains(" running 2 "));
         assert!(row(5).contains("CPU  3.50/4.0"), "{}", row(5));
         assert!(row(6).contains(" ended in 24h: 2 "));
         assert!(row(11).starts_with("j back"));
+    }
+
+    #[test]
+    fn untracked_host_says_so_unknown_host_says_loading() {
+        let mut s = Screen::default();
+        s.resize(100, 6);
+        let v = View { have: true, ..View::default() };
+        let has = |s: &Screen, needle: &str| (0..s.h).any(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().contains(needle));
+        s.clear();
+        v.draw(&mut s, "mac", true, Some(false), None, "$");
+        assert!(has(&s, "does not track agent-coord jobs"));
+        assert!(!has(&s, "no agent-coord jobs running"));
+        s.clear();
+        v.draw(&mut s, "mac", true, None, None, "$");
+        assert!(has(&s, "loading"));
+        s.clear();
+        v.draw(&mut s, "gpu-box", true, Some(true), None, "$");
+        assert!(has(&s, "no agent-coord jobs running"));
     }
 }

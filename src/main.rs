@@ -25,6 +25,10 @@ use std::process::exit;
 const USAGE: &str = "vitals-rs: compact system stats daemon and TUI
 
 usage: vitals-rs [--host NAME|ADDR] [--config PATH]         TUI (default)
+              [--style btop|classic]                      TUI look (b toggles it; config: style)
+              [--fleet]                                   every host at once (f toggles it)
+              [--dump WxH | --dump-ansi WxH]              render one frame as text and exit
+       vitals-rs --version | --help
        vitals-rs daemon [--data DIR] [--socket PATH]        collector + read-only API
        vitals-rs status                                     daemon and storage status
        vitals-rs summary --since 7d [--json]                metric statistics, power and cost
@@ -70,6 +74,35 @@ fn main() {
         print!("{USAGE}");
         return;
     }
+    if args.flag("-V") || args.flag("--version") {
+        println!("vitals-rs {}", daemon::VERSION);
+        return;
+    }
+    // reject unknown options rather than ignoring them (an unknown flag used
+    // to fall through to the TUI, which then ran without a terminal)
+    {
+        const WITH_VALUE: [&str; 16] = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--until", "--zoom", "-n"];
+        const FLAGS: [&str; 5] = ["--jobs", "--json", "--wall", "--csv", "--fleet"];
+        let mut i = 0;
+        while i < args.list.len() {
+            let x = &args.list[i];
+            i += 1;
+            if x.len() < 2 || !x.starts_with('-') {
+                continue;
+            }
+            let name = x.split_once('=').map_or(x.as_str(), |(n, _)| n);
+            if WITH_VALUE.contains(&name) {
+                if name.len() == x.len() {
+                    i += 1; // skip its value
+                }
+                continue;
+            }
+            if !FLAGS.contains(&x.as_str()) {
+                elog!("unknown option {x}\n\n{USAGE}");
+                exit(2);
+            }
+        }
+    }
     let mut cfg = match config::load(args.opt("--config")) {
         Ok(c) => c,
         Err(e) => {
@@ -94,12 +127,21 @@ fn main() {
     let host = args.opt("--host");
     let res = match cmd {
         "tui" => {
-            let dump = args.opt("--dump").map(|spec| tui::Dump {
+            let ansi = args.opt("--dump-ansi");
+            let spec = args.opt("--dump").or(ansi);
+            // SAFETY: isatty only inspects the descriptors.
+            if spec.is_none() && unsafe { libc::isatty(0) == 0 || libc::isatty(1) == 0 } {
+                elog!("the TUI needs a terminal (use --dump WxH for text output)");
+                exit(2);
+            }
+            let dump = spec.map(|spec| tui::Dump {
                 spec: spec.to_string(),
                 zoom: args.opt("--zoom").and_then(|z| z.parse().ok()).unwrap_or(0),
                 jobs: args.flag("--jobs"),
+                ansi: ansi.is_some(),
             });
-            tui::main(&cfg, host, dump)
+            let opts = tui::Opts { style: args.opt("--style").map(str::to_string), fleet: args.flag("--fleet") };
+            tui::main(&cfg, host, dump, opts)
         }
         "daemon" => {
             if daemon::main(&cfg).is_err() {

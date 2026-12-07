@@ -44,6 +44,14 @@ pub struct Config {
     pub agent_coord_dir: PathBuf,
     pub cgroup_root: PathBuf,
     pub jobs: bool,
+    /// TUI look: "classic" or "btop".
+    pub style: String,
+    /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
+    pub mem_graphs: String,
+    /// btop view theme: a btop theme name or path ("" = what btop.conf says).
+    pub btop_theme: String,
+    /// TUI: how long a host switched away from keeps its state ([cache] ttl).
+    pub cache_ttl: i64,
 }
 
 impl Default for Config {
@@ -65,6 +73,10 @@ impl Default for Config {
             agent_coord_dir: PathBuf::new(),
             cgroup_root: PathBuf::new(),
             jobs: true,
+            style: "btop".into(),
+            mem_graphs: "merged".into(),
+            btop_theme: String::new(),
+            cache_ttl: 900,
         }
     }
 }
@@ -202,6 +214,9 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 "agent_coord_dir" => cfg.agent_coord_dir = PathBuf::from(expand(val)),
                 "cgroup_root" => cfg.cgroup_root = PathBuf::from(val),
                 "jobs" => cfg.jobs = val != "false",
+                "style" => cfg.style = val.to_string(),
+                "mem_graphs" => cfg.mem_graphs = val.to_string(),
+                "btop_theme" => cfg.btop_theme = expand(val),
                 _ => {}
             },
             "retention" => {
@@ -212,6 +227,11 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                     "15m" => cfg.tiers.m15.retention = d,
                     "jobs" => cfg.jobs_retention = d,
                     _ => {}
+                }
+            }
+            "cache" => {
+                if key == "ttl" {
+                    cfg.cache_ttl = sys::parse_duration(val).ok_or_else(|| format!("bad duration '{val}'"))?;
                 }
             }
             "api" => match key {
@@ -244,9 +264,13 @@ mod tests {
             r#"# vitals config
 price_per_kwh = 0.55   # USD
 baseline_watts = 25
+style = "btop"
+mem_graphs = "split"
 [retention]
 raw = "14d"
 1m = 365
+[cache]
+ttl = "10m"
 [api]
 listen = ["100.64.0.1:7778", "127.0.0.1:7779"]
 [hosts]
@@ -260,6 +284,9 @@ url = "http://192.0.2.10"
         .unwrap();
         assert_eq!(cfg.price_per_kwh, Some(0.55));
         assert_eq!(cfg.baseline_watts, 25.0);
+        assert_eq!(cfg.style, "btop");
+        assert_eq!(cfg.mem_graphs, "split");
+        assert_eq!(cfg.cache_ttl, 600);
         assert_eq!(cfg.tiers.raw.retention, 14 * 86400);
         assert_eq!(cfg.tiers.m1.retention, 365 * 86400);
         assert_eq!(cfg.listen, vec!["100.64.0.1:7778", "127.0.0.1:7779"]);

@@ -1,7 +1,10 @@
-//! `vitals-rs` TUI: one column on a narrow terminal, two on a wide one, graphs
-//! that grow with the space, history zoom and scrollback from the daemon's
-//! rollups, a jobs view, host switching and a power/cost line. Falls back to
-//! sampling locally when no daemon runs on the local socket.
+//! `vitals-rs` TUI. Two looks: the btop-style view (the default; see
+//! `btop.rs`) and the classic view (one column on a narrow terminal, two on a
+//! wide one, graphs that grow with the space). Both have history zoom and
+//! scrollback from the daemon's rollups, a jobs view, host switching with a
+//! per-host cache, a fleet view of every host and a power/cost line. Falls
+//! back to sampling locally when no daemon runs on the local socket, and
+//! reconnects by itself when the daemon connection drops.
 //!
 //! Rendering does not allocate in the steady state: text is formatted into
 //! fixed stack buffers (`SBuf`), history lives in fixed rings, and the
@@ -20,6 +23,10 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
+pub mod btheme;
+pub mod btop;
+pub mod fleet;
+pub mod graph;
 pub mod jobsview;
 pub mod term;
 
@@ -29,11 +36,23 @@ pub struct Dump {
     pub spec: String,
     pub zoom: u8,
     pub jobs: bool,
+    /// --dump-ansi: keep the colours (truecolor SGR per style change).
+    pub ansi: bool,
+}
+
+/// TUI options from the command line.
+#[derive(Clone, Debug, Default)]
+pub struct Opts {
+    /// --style btop|classic (over the config's `style`).
+    pub style: Option<String>,
+    /// --fleet: start in the fleet view.
+    pub fleet: bool,
 }
 
 const HIST: usize = 600;
 const ZMAX: usize = 2048;
 const MAX_GPUS: usize = 4;
+const MAX_CACHED: usize = 10;
 pub(crate) const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 // ---------------------------------------------------------------- formatting
@@ -117,20 +136,23 @@ pub(crate) fn watts_str(w: f64) -> SBuf<16> {
     if w < 10.0 { sf!(16, "{w:.1}W") } else { sf!(16, "{w:.0}W") }
 }
 
-fn ulen(s: &str) -> usize {
+pub(crate) fn ulen(s: &str) -> usize {
     s.chars().count()
 }
 
 // ---------------------------------------------------------------- history
 
 /// Source of graph values: the i-th of the last n (0 = oldest), None = gap.
-trait Src {
+pub(crate) trait Src {
     fn at(&self, n: usize, i: usize) -> Option<f32>;
-    fn max(&self, n: usize) -> f32;
+    fn max(&self, n: usize) -> f32 {
+        (0..n).filter_map(|i| self.at(n, i)).fold(0.0, f32::max)
+    }
 }
 
 /// Ring of the last HIST live values (NaN = missing).
-struct Hist {
+#[derive(Clone)]
+pub(crate) struct Hist {
     v: [f32; HIST],
     head: usize,
     len: usize,
@@ -170,7 +192,7 @@ impl Src for Hist {
 }
 
 /// A slice of zoom buckets, right-aligned in the graph.
-struct ZSrc<'a>(&'a [f32]);
+pub(crate) struct ZSrc<'a>(pub &'a [f32]);
 
 impl Src for ZSrc<'_> {
     fn at(&self, n: usize, i: usize) -> Option<f32> {
@@ -191,11 +213,73 @@ fn last_z(v: &[f32]) -> Option<f64> {
     v.iter().rev().find(|x| !x.is_nan()).map(|&x| x as f64)
 }
 
+/// Per-series history for the btop view (cores, memory parts, disk busy,
+/// temperatures, GPU memory): a live ring and zoom buckets for each wanted
+/// directory name. The directory only grows, so tracks are only appended
+/// (cleared on host switch).
+#[derive(Default)]
+pub(crate) struct Tracks {
+    names: Vec<String>,
+    hist: Vec<Hist>,
+    z: Vec<Vec<f32>>,
+    map: HashMap<String, usize>,
+}
+
+impl Tracks {
+    fn clear(&mut self) {
+        self.names.clear();
+        self.hist.clear();
+        self.z.clear();
+        self.map.clear();
+    }
+    fn wanted(name: &str) -> bool {
+        let b = name.as_bytes();
+        if name.starts_with("c.") && b.len() > 2 && b[2].is_ascii_digit() {
+            return true;
+        }
+        if name.starts_with("d.") && name.ends_with(".u") {
+            return true;
+        }
+        // temperatures (btop sparklines): CPU, per core, GPU
+        if name.starts_with("t.c.") || name == "t.cpu" {
+            return true;
+        }
+        if b.len() > 2 && matches!(b[0], b'g' | b'm') && b[1].is_ascii_digit() && name.ends_with(".t") {
+            return true;
+        }
+        // GPU memory in use (VRAM/GMEM/SHRD history)
+        if b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm') && b[1].is_ascii_digit() && (name.ends_with(".mem") || name.ends_with(".vram") || name.ends_with(".gtt")) {
+            return true;
+        }
+        matches!(name, "mem.used" | "mem.avail" | "mem.cache" | "mem.free" | "mem.app" | "mem.wired" | "mem.comp" | "zram.mem" | "swap.used")
+    }
+    /// Add tracks for wanted names new in the directory.
+    fn sync(&mut self, names: &[String]) {
+        for name in names {
+            if !Self::wanted(name) || self.map.contains_key(name) {
+                continue;
+            }
+            self.map.insert(name.clone(), self.names.len());
+            self.names.push(name.clone());
+            self.hist.push(Hist::default());
+            self.z.push(Vec::new());
+        }
+    }
+    fn push(&mut self, look: Look) {
+        for (n, h) in self.names.iter().zip(self.hist.iter_mut()) {
+            h.push(look(n));
+        }
+    }
+    fn find(&self, name: &str) -> Option<usize> {
+        self.map.get(name).copied()
+    }
+}
+
 // ---------------------------------------------------------------- data model
 
 /// The current series directory with the latest value of each.
 #[derive(Default)]
-struct Dir {
+pub(crate) struct Dir {
     names: Vec<String>,
     scales: Vec<u32>,
     vals: Vec<i64>,
@@ -221,6 +305,7 @@ impl Dir {
     }
 
     /// Apply a 'D' frame: u32 generation, u16 count, (str16 name, u32 scale)*.
+    /// The same directory again (resubscribe, restored host) keeps the values.
     fn on_directory(&mut self, p: &[u8]) -> Result<(), crate::codec::Corrupt> {
         let mut r = crate::codec::Reader::new(p);
         r.u32le()?;
@@ -230,7 +315,10 @@ impl Dir {
             let name = proto::read_str16(&mut r)?;
             list.push((name, r.u32le()?));
         }
-        self.set_all(list.into_iter());
+        let same = n > 0 && list.len() == self.names.len() && list.iter().zip(self.names.iter().zip(&self.scales)).all(|((a, sa), (b, sb))| a == b && (*sa).max(1) == *sb);
+        if !same {
+            self.set_all(list.into_iter());
+        }
         Ok(())
     }
 
@@ -253,11 +341,15 @@ impl Dir {
         let v = self.vals[i];
         (v != MISSING).then(|| v as f64 / self.scales[i] as f64)
     }
+
+    fn has(&self, name: &str) -> bool {
+        self.map.contains_key(name)
+    }
 }
 
 /// Info text (key=value lines) from the daemon or the local collector.
-#[derive(Default)]
-struct Info(String);
+#[derive(Default, Clone)]
+pub(crate) struct Info(String);
 
 impl Info {
     fn set(&mut self, text: &[u8]) {
@@ -277,27 +369,31 @@ impl Info {
     fn num(&self, key: &str) -> Option<f64> {
         self.get(key)?.trim().parse().ok()
     }
+    fn is_linux(&self) -> bool {
+        self.get("os") == Some("linux")
+    }
 }
 
 /// Values used by panels and graphs, from any name lookup.
 #[derive(Default, Clone, Copy)]
-struct Derived {
+pub(crate) struct Derived {
     cpu: Option<f64>,
     gpu: [Option<f64>; MAX_GPUS],
     watts: Option<f64>,
-    rx: Option<f64>, // bytes/s, physical interfaces
+    ram: Option<f64>, // % of memory used
+    rx: Option<f64>,  // bytes/s, physical interfaces
     tx: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
-struct PowerPart {
+pub(crate) struct PowerPart {
     label: &'static str,
     w: Option<f64>,
     limit: Option<f64>,
 }
 
 #[derive(Default)]
-struct Power<'a> {
+pub(crate) struct Power<'a> {
     total: Option<f64>,
     label: &'static str,
     parts: Vec<PowerPart>,
@@ -311,23 +407,113 @@ impl Power<'_> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum GpuKind {
+pub(crate) enum GpuKind {
     Nvidia,
     Amd,
     Apple,
 }
 
 #[derive(Clone, Copy)]
-struct Gpu<'a> {
+pub(crate) struct Gpu<'a> {
     prefix: &'a str,
     kind: GpuKind,
     name: &'a str,
 }
 
-type Look<'a> = &'a dyn Fn(&str) -> Option<f64>;
+pub(crate) type Look<'a> = &'a dyn Fn(&str) -> Option<f64>;
+
+/// GPUs from the info `gpu.PREFIX=name` lines (at most MAX_GPUS).
+pub(crate) fn gpus_of(info: &Info) -> impl Iterator<Item = Gpu<'_>> {
+    info.0
+        .lines()
+        .filter_map(|line| {
+            let (k, name) = line.strip_prefix("gpu.")?.split_once('=')?;
+            let kind = match k.as_bytes().first()? {
+                b'g' => GpuKind::Nvidia,
+                b'a' => GpuKind::Amd,
+                _ => GpuKind::Apple,
+            };
+            Some(Gpu { prefix: k, kind, name })
+        })
+        .take(MAX_GPUS)
+}
+
+/// Power breakdown from a host's info and a value lookup (the fleet view
+/// keeps one Info and Dir per host).
+pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
+    let mut p = Power::default();
+    if let Some(sysw) = look("p.sys") {
+        // macOS: whole machine from the battery controller
+        p.add("CPU", look("p.cpu"), None);
+        p.add("GPU", look("p.gpu"), None);
+        if let Some(a) = look("p.ane").filter(|&a| a > 0.05) {
+            p.add("ANE", Some(a), None);
+        }
+        if let Some(a) = look("p.dram") {
+            p.add("DRAM", Some(a), None);
+        }
+        if let Some(a) = look("p.display").filter(|&a| a > 0.05) {
+            p.add("Display", Some(a), None);
+        }
+        let known: f64 = p.parts.iter().filter_map(|x| x.w).sum();
+        if sysw - known > 0.05 {
+            p.add("Other", Some(sysw - known), None);
+        }
+        p.total = Some(sysw);
+        p.label = "whole Mac";
+        return p;
+    }
+    if let Some(apu) = look("p.apu") {
+        p.add("CPU", look("p.apu.cpu"), None);
+        if let Some(g) = look("p.apu.gfx") {
+            p.add("GPU", Some(g), None);
+            p.add("SoC", look("p.apu.soc"), None);
+        } else {
+            p.add("GPU+SoC", look("p.apu.soc"), None);
+        }
+        p.total = Some(apu);
+        p.label = "chip";
+        return p;
+    }
+    if let Some(cpuw) = look("p.cpu") {
+        p.add("CPU", Some(cpuw), None);
+        p.add("GPU", look("p.gpu"), None);
+        p.total = Some(cpuw + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0));
+        p.label = "chip";
+        return p;
+    }
+    let pkg = look("p.pkg");
+    p.add("CPU", pkg, None);
+    let (mut gsum, mut ng) = (0.0, 0);
+    for g in gpus_of(info) {
+        let w = look(&sf!(32, "{}.pw", g.prefix));
+        p.add("GPU", w, look(&sf!(32, "{}.pl", g.prefix)));
+        if let Some(x) = w {
+            gsum += x;
+            ng += 1;
+        }
+    }
+    match (pkg, ng > 0) {
+        (Some(x), true) => {
+            p.total = Some(x + gsum);
+            p.label = "CPU+GPU";
+        }
+        (None, true) => {
+            p.total = Some(gsum);
+            p.label = "GPU only";
+            p.note = info.get("note.rapl").unwrap_or("CPU power: RAPL is root-only (install vitals-rapl)");
+        }
+        (Some(x), false) => {
+            p.total = Some(x);
+            p.label = "CPU";
+        }
+        (None, false) => {}
+    }
+    p
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Mode {
+pub(crate) enum Mode {
     Live,
     H1,
     D1,
@@ -348,12 +534,20 @@ impl Mode {
     }
 }
 
+/// TUI look.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ViewStyle {
+    Classic,
+    Btop,
+}
+
 /// Bucketed history for a zoomed view (NaN = no data).
-struct Zoom {
+pub(crate) struct Zoom {
     n: usize,
     cpu: Vec<f32>,
     gpu: [Vec<f32>; MAX_GPUS],
     watts: Vec<f32>,
+    ram: Vec<f32>,
     rx: Vec<f32>,
     tx: Vec<f32>,
     kwh: f64,
@@ -365,7 +559,7 @@ struct Zoom {
 impl Default for Zoom {
     fn default() -> Self {
         let v = || vec![f32::NAN; ZMAX];
-        Zoom { n: 0, cpu: v(), gpu: [v(), v(), v(), v()], watts: v(), rx: v(), tx: v(), kwh: 0.0, start: 0, end: 0, tier: String::new() }
+        Zoom { n: 0, cpu: v(), gpu: [v(), v(), v(), v()], watts: v(), ram: v(), rx: v(), tx: v(), kwh: 0.0, start: 0, end: 0, tier: String::new() }
     }
 }
 
@@ -375,8 +569,105 @@ struct Local {
     sample: Sample,
 }
 
+/// What a cached layout depends on; any change re-plans from scratch.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+struct LayoutKey {
+    w: usize,
+    h: usize,
+    host: usize,
+    np: usize,
+    ng: usize,
+    style: u8,
+}
+
+/// Sticky panel layout (classic view): graph height `gh` and the column of
+/// each panel are chosen once per key (size, host, panel set, style). A panel
+/// whose height changes by a line never moves to the other column: when the
+/// cached layout no longer fits, `gh` shrinks first, and only if even gh = 0
+/// does not fit are panels reassigned.
+#[derive(Default)]
+struct Layout {
+    valid: bool,
+    key: LayoutKey,
+    gh: usize,
+    side: [u8; 16],
+}
+
+impl Layout {
+    /// `measure(gh, heights)` fills panel heights for a graph height and
+    /// returns the panel count. Returns the panel count; heights are left for
+    /// the chosen `gh`.
+    fn plan(&mut self, key: LayoutKey, rows: usize, ncol: usize, measure: &mut dyn FnMut(usize, &mut [usize]) -> usize, heights: &mut [usize]) -> usize {
+        if self.valid && self.key == key {
+            let mut gh = self.gh;
+            loop {
+                let np = measure(gh, heights);
+                if np != key.np {
+                    break;
+                }
+                if self.body(&heights[..np], ncol) + 2 <= rows {
+                    self.gh = gh;
+                    return np;
+                }
+                if gh == 0 {
+                    break;
+                }
+                gh -= 1;
+            }
+        }
+        let mut gh = (rows / 3).clamp(8, 30);
+        let np = loop {
+            let np = measure(gh, heights);
+            let b = if ncol == 1 { heights[..np].iter().sum() } else { two_col_height(&heights[..np]) };
+            if b + 2 <= rows || gh == 0 {
+                break np;
+            }
+            gh -= 1;
+        };
+        let (mut hl, mut hr) = (0, 0);
+        for (i, &x) in heights[..np].iter().enumerate() {
+            if ncol == 1 || hl <= hr {
+                self.side[i] = 0;
+                hl += x;
+            } else {
+                self.side[i] = 1;
+                hr += x;
+            }
+        }
+        self.gh = gh;
+        self.key = key;
+        self.valid = true;
+        np
+    }
+
+    fn body(&self, h: &[usize], ncol: usize) -> usize {
+        let mut t = [0, 0];
+        for (i, &x) in h.iter().enumerate() {
+            t[if ncol == 1 { 0 } else { self.side[i] as usize }] += x;
+        }
+        t[0].max(t[1])
+    }
+}
+
+/// State of a host switched away from, restored on return within the TTL.
+struct HostCache {
+    saved: i64,
+    last_t: i64,
+    interval_s: u32,
+    dir: Dir,
+    info: Info,
+    tracks: Tracks,
+    h_cpu: Hist,
+    h_gpu: [Hist; MAX_GPUS],
+    h_watts: Hist,
+    h_ram: Hist,
+    h_rx: Hist,
+    h_tx: Hist,
+    jobs: Vec<u8>,
+}
+
 /// Everything but the screen, so drawing can borrow state and screen apart.
-struct State<'c> {
+pub(crate) struct State<'c> {
     cfg: &'c Config,
     dir: Dir,
     info: Info,
@@ -387,8 +678,10 @@ struct State<'c> {
     h_cpu: Hist,
     h_gpu: [Hist; MAX_GPUS],
     h_watts: Hist,
+    h_ram: Hist,
     h_rx: Hist,
     h_tx: Hist,
+    tracks: Tracks,
     mode: Mode,
     offset: i64, // seconds back from now (scrollback)
     z: Box<Zoom>,
@@ -400,6 +693,43 @@ struct State<'c> {
     jobs: jobsview::View,
     interval_s: u32,
     quit: bool,
+    style: ViewStyle,
+    /// btop memory box: one graph per kind instead of the stacked one.
+    mem_split: bool,
+    /// btop net graph: one scale for download and upload ("sync").
+    net_sync: bool,
+    /// Single-column (narrow) classic layout this frame: compact per-core numbers.
+    narrow: bool,
+    layout: Layout,
+    cache: Vec<Option<Box<HostCache>>>,
+    /// Host whose state is loaded (None before the first connect).
+    loaded: Option<usize>,
+    cache_ttl: i64,
+    /// Values for the loaded host have arrived (live frame, prefill, cache
+    /// or local sample). Until then panels say loading, never n/a or 0.
+    have_data: bool,
+    /// Shown values come from the host cache, saved at this time (0: fresh).
+    cached_at: i64,
+    /// A connection attempt is in progress (painted as "connecting to …").
+    connecting: bool,
+    connect_ns: u64,
+    // automatic reconnection: when the daemon connection drops, goes silent
+    // or cannot be made, retry with backoff (1 s doubling to 10 s); while the
+    // local daemon is down, sample locally and keep retrying
+    reconnect_at_ns: u64,
+    backoff_ms: u64,
+    last_frame_ns: u64,
+    /// The terminal is set up (connect progress can be painted).
+    tty: bool,
+    slow_painted: bool,
+    /// Live frame received while waiting for the prefill result; applied
+    /// after the history so it stays in time order.
+    pend_live: Vec<u8>,
+    /// Fleet view (f): every host at once over its own connections.
+    fleet: Option<Box<fleet::Fleet>>,
+    show_fleet: bool,
+    /// A key asked to (re)connect the current host.
+    want_connect: bool,
 }
 
 pub struct App<'c> {
@@ -422,8 +752,10 @@ impl<'c> State<'c> {
             h_cpu: Hist::default(),
             h_gpu: Default::default(),
             h_watts: Hist::default(),
+            h_ram: Hist::default(),
             h_rx: Hist::default(),
             h_tx: Hist::default(),
+            tracks: Tracks::default(),
             mode: Mode::Live,
             offset: 0,
             z: Box::default(),
@@ -435,6 +767,27 @@ impl<'c> State<'c> {
             jobs: jobsview::View::default(),
             interval_s: 1,
             quit: false,
+            style: if cfg.style == "classic" { ViewStyle::Classic } else { ViewStyle::Btop },
+            mem_split: cfg.mem_graphs == "split",
+            net_sync: false,
+            narrow: false,
+            layout: Layout::default(),
+            cache: (0..MAX_CACHED).map(|_| None).collect(),
+            loaded: None,
+            cache_ttl: cfg.cache_ttl,
+            have_data: false,
+            cached_at: 0,
+            connecting: false,
+            connect_ns: 0,
+            reconnect_at_ns: 0,
+            backoff_ms: 0,
+            last_frame_ns: 0,
+            tty: false,
+            slow_painted: false,
+            pend_live: Vec::new(),
+            fleet: None,
+            show_fleet: false,
+            want_connect: false,
         }
     }
 
@@ -443,31 +796,124 @@ impl<'c> State<'c> {
         let _ = self.status.write_fmt(args);
     }
 
+    // ------------------------------------------------------------ host cache
+
+    /// Move the loaded host's state (directory, values, info, histories)
+    /// into the cache, leaving the state empty.
+    fn save_host(&mut self) {
+        let Some(i) = self.loaded.take() else { return };
+        if i >= MAX_CACHED || self.dir.names.is_empty() {
+            return;
+        }
+        self.cache[i] = Some(Box::new(HostCache {
+            saved: sys::now(),
+            last_t: self.last_t,
+            interval_s: self.interval_s,
+            dir: std::mem::take(&mut self.dir),
+            info: self.info.clone(),
+            tracks: std::mem::take(&mut self.tracks),
+            h_cpu: self.h_cpu.clone(),
+            h_gpu: self.h_gpu.clone(),
+            h_watts: self.h_watts.clone(),
+            h_ram: self.h_ram.clone(),
+            h_rx: self.h_rx.clone(),
+            h_tx: self.h_tx.clone(),
+            jobs: std::mem::take(&mut self.jobs.raw),
+        }));
+    }
+
+    /// Restore host `i` from the cache if it is younger than the TTL;
+    /// returns when it was saved (the start of the gap to prefill).
+    fn restore_host(&mut self, i: usize) -> Option<i64> {
+        let hc = self.cache.get_mut(i)?.take()?;
+        if sys::now() - hc.saved > self.cache_ttl {
+            return None;
+        }
+        let hc = *hc;
+        self.dir = hc.dir;
+        self.tracks = hc.tracks;
+        self.info = hc.info;
+        self.last_t = hc.last_t;
+        self.interval_s = hc.interval_s;
+        self.h_cpu = hc.h_cpu;
+        self.h_gpu = hc.h_gpu;
+        self.h_watts = hc.h_watts;
+        self.h_ram = hc.h_ram;
+        self.h_rx = hc.h_rx;
+        self.h_tx = hc.h_tx;
+        if !hc.jobs.is_empty() {
+            self.jobs.restore(&hc.jobs, hc.saved);
+        }
+        Some(hc.saved)
+    }
+
+    /// Swap the shown state to host_i: save the old host's, then restore the
+    /// new one's from the cache (marked cached) or start empty (loading).
+    /// Nothing of the previous host stays on screen. Returns the restored
+    /// snapshot's time, if any.
+    fn switch_state(&mut self) -> Option<i64> {
+        self.save_host();
+        self.jobs.reset();
+        let since = self.restore_host(self.host_i);
+        self.cached_at = since.unwrap_or(0);
+        if since.is_none() {
+            self.h_cpu.clear();
+            self.h_gpu.iter_mut().for_each(Hist::clear);
+            self.h_watts.clear();
+            self.h_rx.clear();
+            self.h_tx.clear();
+            self.h_ram.clear();
+            self.tracks.clear();
+            // a fresh directory comes with the subscription
+            self.dir.clear();
+            self.info.set(b"");
+            self.last_t = 0;
+        }
+        self.loaded = Some(self.host_i);
+        self.z_dirty = true;
+        self.have_data = since.is_some();
+        self.connect_ns = sys::mono_ns();
+        self.slow_painted = false;
+        self.status.clear();
+        since
+    }
+
     // ------------------------------------------------------------ connection
 
-    fn connect_host(&mut self) {
+    /// Arm the next reconnection attempt; returns the wait in seconds.
+    fn schedule_reconnect(&mut self) -> u64 {
+        self.backoff_ms = if self.backoff_ms == 0 { 1000 } else { (self.backoff_ms * 2).min(10_000) };
+        self.reconnect_at_ns = sys::mono_ns() + self.backoff_ms * 1_000_000;
+        self.backoff_ms / 1000
+    }
+
+    fn conn_lost(&mut self, why: &str) {
         self.conn = None;
-        self.h_cpu.clear();
-        self.h_gpu.iter_mut().for_each(Hist::clear);
-        self.h_watts.clear();
-        self.h_rx.clear();
-        self.h_tx.clear();
-        self.z_dirty = true;
+        let wait = self.schedule_reconnect();
+        self.set_status(format_args!("daemon connection {why}; reconnecting in {wait}s (r now)"));
+    }
+
+    /// A connection attempt failed.
+    fn connect_failed(&mut self) {
+        let wait = self.schedule_reconnect();
         let h = self.hosts[self.host_i].clone();
-        let mut cn = match Conn::open(&h.addr) {
-            Ok(c) => c,
-            Err(_) => {
-                if self.host_i == 0 {
-                    self.start_local();
-                    self.set_status(format_args!("no daemon on {}: sampling locally", h.addr));
-                } else {
-                    self.set_status(format_args!("cannot connect to {} ({})", h.name, h.addr));
-                    self.info.set(b"");
-                    self.dir.clear();
-                }
-                return;
+        if self.host_i == 0 {
+            self.start_local();
+            self.set_status(format_args!("no daemon on {}: sampling locally, retrying in {wait}s", h.addr));
+        } else {
+            self.set_status(format_args!("cannot connect to {} ({}); retrying in {wait}s (r now)", h.name, h.addr));
+            if !self.have_data {
+                self.info.set(b"");
+                self.dir.clear();
             }
-        };
+        }
+    }
+
+    /// Subscribe on a fresh connection.
+    fn connected(&mut self, mut cn: Conn) {
+        self.reconnect_at_ns = 0;
+        self.backoff_ms = 0;
+        self.last_frame_ns = sys::mono_ns();
         self.local = None;
         let mut b = Vec::with_capacity(16);
         proto::simple(&mut b, proto::req::INFO);
@@ -475,7 +921,29 @@ impl<'c> State<'c> {
         let _ = cn.send(&b);
         self.conn = Some(cn);
         self.status.clear();
-        self.prefill();
+        self.pend_live.clear();
+    }
+
+    /// Without a terminal (dump, tests): the whole connect sequence.
+    fn connect_host(&mut self) {
+        self.conn = None;
+        let since = self.switch_state();
+        let addr = self.hosts[self.host_i].addr.clone();
+        match Conn::open(&addr) {
+            Ok(cn) => {
+                self.connected(cn);
+                self.prefill(since);
+                self.apply_pend_live();
+            }
+            Err(_) => self.connect_failed(),
+        }
+    }
+
+    fn apply_pend_live(&mut self) {
+        if !self.pend_live.is_empty() {
+            let p = std::mem::take(&mut self.pend_live);
+            self.on_live(&p);
+        }
     }
 
     fn start_local(&mut self) {
@@ -504,59 +972,83 @@ impl<'c> State<'c> {
         l.col.sample(&mut l.reg, &mut l.sample);
         if self.dir.names.len() != l.reg.count() {
             self.dir.set_all(l.reg.list.iter().map(|s| (s.name.as_str(), s.scale)));
+            self.tracks.sync(&self.dir.names);
         }
         for (slot, &v) in self.dir.vals.iter_mut().zip(&l.sample.vals) {
             *slot = v;
         }
+        self.have_data = true;
         self.last_t = l.sample.t;
         self.push_hist();
     }
 
-    /// Fill the live rings from the daemon's recent raw history. Waits for
-    /// info and the directory first (the query names depend on both).
-    fn prefill(&mut self) {
+    /// Load history for every graphed series (the whole ring, or only the gap
+    /// since `since` for a host restored from the cache), then seed values
+    /// still missing from the newest bucket so bars show numbers at once.
+    /// Waits for info and the directory first (the query names depend on both).
+    fn prefill(&mut self, since: Option<i64>) {
         let Ok(info) = self.await_frame(resp::INFO, 3000) else { return };
         self.info.set(&info);
         self.interval_s = self.info.num("interval").unwrap_or(1.0).max(1.0) as u32;
         if self.dir.names.is_empty() {
             let Ok(d) = self.await_frame(resp::DIRECTORY, 3000) else { return };
-            let _ = self.dir.on_directory(&d);
+            self.on_directory(&d);
         }
         let now = sys::now();
         let iv = self.interval_s as i64;
+        let mut start = now - HIST as i64 * iv;
+        if let Some(s0) = since {
+            if now - s0 < iv {
+                return;
+            }
+            start = start.max(s0);
+        }
         let mut b = Vec::new();
-        proto::encode_query(&mut b, now - HIST as i64 * iv, now, iv as u32, &self.graph_names());
+        proto::encode_query(&mut b, start, now, iv as u32, &self.graph_names());
         if self.conn.as_mut().is_none_or(|c| c.send(&b).is_err()) {
             return;
         }
         let Ok(payload) = self.await_frame(resp::RESULT, 5000) else { return };
         let Ok(f) = proto::decode_result(&payload) else { return };
         for i in 0..f.nb as usize {
-            let d = self.derive(&f.at(i));
+            let look = f.at(i);
+            let d = self.derive(&look);
             self.push_derived(d);
+            self.tracks.push(&look);
+        }
+        for di in 0..self.dir.names.len() {
+            if self.dir.vals[di] != MISSING {
+                continue;
+            }
+            let Some(sr) = f.find(&self.dir.names[di]) else { continue };
+            if let Some(v) = (0..f.nb as usize).rev().find_map(|k| sr.avg(k)) {
+                self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
+                self.have_data = true;
+            }
         }
     }
 
     /// Wait for one frame of type `want`. Directory, info and jobs frames
-    /// that arrive meanwhile are applied; live samples are skipped so history
-    /// pushed afterwards stays in time order.
+    /// that arrive meanwhile are applied; a live sample is kept for after
+    /// the history so it stays in time order.
     fn await_frame(&mut self, want: u8, timeout_ms: i32) -> Result<Vec<u8>, ConnError> {
-        let cn = self.conn.as_mut().ok_or(ConnError::Closed)?;
         loop {
-            while let Some((ty, p)) = cn.poll_frame()? {
-                match ty {
+            let cn = self.conn.as_mut().ok_or(ConnError::Closed)?;
+            match cn.poll_frame()? {
+                Some((ty, p)) => match ty {
                     t if t == want => return Ok(p),
-                    resp::DIRECTORY => {
-                        let _ = self.dir.on_directory(&p);
-                    }
+                    resp::DIRECTORY => self.on_directory(&p),
                     resp::INFO => self.info.set(&p),
                     resp::JOBS => self.jobs.on_jobs(&p),
+                    resp::LIVE => self.pend_live = p,
                     resp::ERR => return Err(ConnError::Server(String::from_utf8_lossy(&p).into())),
                     _ => {}
+                },
+                None => {
+                    if !cn.fill(timeout_ms)? {
+                        return Err(ConnError::Closed);
+                    }
                 }
-            }
-            if !cn.fill(timeout_ms)? {
-                return Err(ConnError::Closed);
             }
         }
     }
@@ -567,15 +1059,8 @@ impl<'c> State<'c> {
             let Some(cn) = self.conn.as_mut() else { return };
             let Ok(Some((ty, p))) = cn.poll_frame() else { return };
             match ty {
-                resp::DIRECTORY => {
-                    let _ = self.dir.on_directory(&p);
-                }
-                resp::LIVE => {
-                    if let Ok(t) = self.dir.on_live(&p) {
-                        self.last_t = t;
-                        self.push_hist();
-                    }
-                }
+                resp::DIRECTORY => self.on_directory(&p),
+                resp::LIVE => self.on_live(&p),
                 resp::INFO => self.info.set(&p),
                 resp::JOBS => self.jobs.on_jobs(&p),
                 resp::RESULT => self.on_result(&p),
@@ -584,9 +1069,26 @@ impl<'c> State<'c> {
         }
     }
 
+    fn on_directory(&mut self, p: &[u8]) {
+        let _ = self.dir.on_directory(p);
+        self.tracks.sync(&self.dir.names);
+    }
+
+    fn on_live(&mut self, p: &[u8]) {
+        if let Ok(t) = self.dir.on_live(p) {
+            self.last_t = t;
+            self.have_data = true;
+            self.cached_at = 0;
+            self.push_hist();
+        }
+    }
+
     fn push_hist(&mut self) {
-        let d = self.derive(&|n| self.dir.get(n));
+        let look = |n: &str| self.dir.get(n);
+        let d = self.derive(&look);
         self.push_derived(d);
+        let dir = &self.dir;
+        self.tracks.push(&|n: &str| dir.get(n));
     }
 
     fn push_derived(&mut self, d: Derived) {
@@ -595,27 +1097,15 @@ impl<'c> State<'c> {
             h.push(g);
         }
         self.h_watts.push(d.watts);
+        self.h_ram.push(d.ram);
         self.h_rx.push(d.rx);
         self.h_tx.push(d.tx);
     }
 
     // ------------------------------------------------------------ derivations
 
-    /// GPUs from the info `gpu.PREFIX=name` lines (at most MAX_GPUS).
     fn gpus(&self) -> impl Iterator<Item = Gpu<'_>> {
-        self.info
-            .0
-            .lines()
-            .filter_map(|line| {
-                let (k, name) = line.strip_prefix("gpu.")?.split_once('=')?;
-                let kind = match k.as_bytes().first()? {
-                    b'g' => GpuKind::Nvidia,
-                    b'a' => GpuKind::Amd,
-                    _ => GpuKind::Apple,
-                };
-                Some(Gpu { prefix: k, kind, name })
-            })
-            .take(MAX_GPUS)
+        gpus_of(&self.info)
     }
 
     fn iface_kind(&self, ifname: &str) -> &str {
@@ -624,10 +1114,11 @@ impl<'c> State<'c> {
 
     /// Series needed for graphs (history queries).
     fn graph_names(&self) -> Vec<&str> {
-        const FIXED: [&str; 13] = ["cpu", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.wall"];
+        const FIXED: [&str; 16] = ["cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.wall"];
+        const MAX: usize = 512;
         let mut v: Vec<&str> = FIXED.to_vec();
         for name in &self.dir.names {
-            if v.len() + 1 >= 64 {
+            if v.len() >= MAX {
                 break;
             }
             let b = name.as_bytes();
@@ -637,12 +1128,23 @@ impl<'c> State<'c> {
                 v.push(name);
             }
         }
+        for name in &self.tracks.names {
+            if v.len() >= MAX {
+                break;
+            }
+            v.push(name);
+        }
         v
     }
 
     /// Derived values from a lookup (current values or one history bucket).
     fn derive(&self, look: Look) -> Derived {
         let mut d = Derived { cpu: look("cpu"), ..Derived::default() };
+        if let (Some(u), Some(t)) = (look("mem.used"), look("mem.total"))
+            && t > 0.0
+        {
+            d.ram = Some(100.0 * u / t);
+        }
         for (i, g) in self.gpus().enumerate() {
             d.gpu[i] = look(&sf!(32, "{}.u", g.prefix));
         }
@@ -674,77 +1176,12 @@ impl<'c> State<'c> {
     }
 
     fn power(&self, look: Look) -> Power<'_> {
-        let mut p = Power::default();
-        if let Some(sysw) = look("p.sys") {
-            // macOS: whole machine from the battery controller
-            p.add("CPU", look("p.cpu"), None);
-            p.add("GPU", look("p.gpu"), None);
-            if let Some(a) = look("p.ane").filter(|&a| a > 0.05) {
-                p.add("ANE", Some(a), None);
-            }
-            if let Some(a) = look("p.dram") {
-                p.add("DRAM", Some(a), None);
-            }
-            let known: f64 = p.parts.iter().filter_map(|x| x.w).sum();
-            if sysw - known > 0.05 {
-                p.add("Other", Some(sysw - known), None);
-            }
-            p.total = Some(sysw);
-            p.label = "whole Mac";
-            return p;
-        }
-        if let Some(apu) = look("p.apu") {
-            p.add("CPU", look("p.apu.cpu"), None);
-            if let Some(g) = look("p.apu.gfx") {
-                p.add("GPU", Some(g), None);
-                p.add("SoC", look("p.apu.soc"), None);
-            } else {
-                p.add("GPU+SoC", look("p.apu.soc"), None);
-            }
-            p.total = Some(apu);
-            p.label = "chip";
-            return p;
-        }
-        if let Some(cpuw) = look("p.cpu") {
-            p.add("CPU", Some(cpuw), None);
-            p.add("GPU", look("p.gpu"), None);
-            p.total = Some(cpuw + look("p.gpu").unwrap_or(0.0) + look("p.ane").unwrap_or(0.0));
-            p.label = "chip";
-            return p;
-        }
-        let pkg = look("p.pkg");
-        p.add("CPU", pkg, None);
-        let (mut gsum, mut ng) = (0.0, 0);
-        for g in self.gpus() {
-            let w = look(&sf!(32, "{}.pw", g.prefix));
-            p.add("GPU", w, look(&sf!(32, "{}.pl", g.prefix)));
-            if let Some(x) = w {
-                gsum += x;
-                ng += 1;
-            }
-        }
-        match (pkg, ng > 0) {
-            (Some(x), true) => {
-                p.total = Some(x + gsum);
-                p.label = "CPU+GPU";
-            }
-            (None, true) => {
-                p.total = Some(gsum);
-                p.label = "GPU only";
-                p.note = self.info.get("note.rapl").unwrap_or("CPU power: RAPL is root-only (install vitals-rapl)");
-            }
-            (Some(x), false) => {
-                p.total = Some(x);
-                p.label = "CPU";
-            }
-            (None, false) => {}
-        }
-        p
+        power_of(&self.info, look)
     }
 
     // ------------------------------------------------------------ zoom queries
 
-    fn refresh_zoom(&mut self, width: usize) {
+    fn refresh_zoom(&mut self, width: usize, scr_w: usize) {
         self.z_dirty = false;
         self.z_last_ns = sys::mono_ns();
         if self.conn.is_none() {
@@ -754,7 +1191,9 @@ impl<'c> State<'c> {
         }
         let span = self.mode.span();
         let end = sys::now() - self.offset;
-        let nb = width.clamp(8, ZMAX) as i64;
+        // braille graphs show two samples per cell
+        let want = if self.style == ViewStyle::Btop { 2 * scr_w } else { width };
+        let nb = want.clamp(8, ZMAX) as i64;
         let step = (span / nb).max(1) as u32;
         let mut b = Vec::new();
         proto::encode_query(&mut b, end - span, end, step, &self.graph_names());
@@ -782,6 +1221,7 @@ impl<'c> State<'c> {
                 z.gpu[g][i] = to(d.gpu[g]);
             }
             z.watts[i] = to(d.watts);
+            z.ram[i] = to(d.ram);
             z.rx[i] = to(d.rx);
             z.tx[i] = to(d.tx);
             if let Some(w) = d.watts {
@@ -790,6 +1230,11 @@ impl<'c> State<'c> {
         }
         z.kwh = kwh;
         self.z = z;
+        for (name, zv) in self.tracks.names.iter().zip(self.tracks.z.iter_mut()) {
+            zv.clear();
+            let Some(sr) = f.find(name) else { continue };
+            zv.extend((0..n).map(|i| to(sr.avg(i))));
+        }
     }
 
     fn zoomed(&self) -> bool {
@@ -833,12 +1278,29 @@ impl<'c> State<'c> {
                     self.show_jobs = !self.show_jobs;
                     self.jobs.last_req_ns = 0;
                 }
-                b'r' => self.connect_host(),
+                b'r' => {
+                    self.backoff_ms = 0;
+                    self.reconnect_at_ns = 0;
+                    self.want_connect = true;
+                }
+                b'b' | b'B' => {
+                    self.style = if self.style == ViewStyle::Classic { ViewStyle::Btop } else { ViewStyle::Classic };
+                    self.layout.valid = false;
+                    if self.mode != Mode::Live {
+                        self.z_dirty = true;
+                    }
+                }
+                b's' | b'S' => self.net_sync = !self.net_sync,
+                b'f' | b'F' => self.toggle_fleet(),
                 b'1'..=b'9' => {
                     let idx = (k - b'1') as usize;
+                    // in the fleet view a number opens that host
+                    if self.show_fleet && idx < self.hosts.len() {
+                        self.toggle_fleet();
+                    }
                     if idx < self.hosts.len() && idx != self.host_i {
                         self.host_i = idx;
-                        self.connect_host();
+                        self.want_connect = true;
                     }
                 }
                 _ => continue,
@@ -848,17 +1310,33 @@ impl<'c> State<'c> {
         changed
     }
 
+    /// Show or leave the fleet view; its connections are open only while
+    /// it is shown.
+    fn toggle_fleet(&mut self) {
+        if self.show_fleet {
+            self.show_fleet = false;
+            if let Some(f) = self.fleet.as_mut() {
+                f.close();
+            }
+            self.layout.valid = false;
+            return;
+        }
+        let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
+        f.open();
+        self.show_fleet = true;
+    }
+
     fn next_host(&mut self) {
         if self.hosts.len() >= 2 {
             self.host_i = (self.host_i + 1) % self.hosts.len();
-            self.connect_host();
+            self.want_connect = true;
         }
     }
 
     fn prev_host(&mut self) {
         if self.hosts.len() >= 2 {
             self.host_i = (self.host_i + self.hosts.len() - 1) % self.hosts.len();
-            self.connect_host();
+            self.want_connect = true;
         }
     }
 
@@ -885,6 +1363,30 @@ impl<'c> State<'c> {
 
     fn host_name(&self) -> &str {
         self.info.get("host").unwrap_or(&self.hosts[self.host_i].name)
+    }
+
+    /// What panels show while the loaded host has no data yet, or None.
+    fn loading_msg(&self) -> Option<SBuf<96>> {
+        if self.have_data || self.local.is_some() {
+            return None;
+        }
+        let host = &self.hosts[self.host_i].name;
+        if self.connecting {
+            return Some(sf!(96, "connecting to {host}…"));
+        }
+        self.conn.as_ref()?; // failed: the status line explains
+        if sys::mono_ns().saturating_sub(self.connect_ns) > 10_000_000_000 {
+            return Some(sf!(96, "still waiting for data from {host}…"));
+        }
+        Some(sf!(96, "loading…"))
+    }
+
+    /// " · cached 12s ago" while the shown values come from the host cache.
+    fn cached_label(&self) -> SBuf<48> {
+        if self.cached_at == 0 {
+            return SBuf::new();
+        }
+        sf!(48, " · cached {}s ago", (sys::now() - self.cached_at).max(0))
     }
 }
 
@@ -1005,6 +1507,104 @@ impl P<'_> {
         }
     }
 
+    /// RAM split as Activity Monitor shows it: app, wired, compressed,
+    /// cached files and free, as one stacked bar plus a legend line. macOS
+    /// reports the split directly; on Linux wired is unreclaimable kernel
+    /// memory, compressed is zram and app the rest of used.
+    fn ram_stacked(&mut self, d: &Dir, mt: f64, right: &str, rw: usize, linux: bool) {
+        let app = d.get("mem.app").unwrap_or(0.0);
+        let wired = d.get("mem.wired").unwrap_or(0.0);
+        let comp_v = d.get("mem.comp").or_else(|| d.get("zram.mem"));
+        let comp = comp_v.unwrap_or(0.0);
+        let free = d.get("mem.free").unwrap_or(0.0);
+        let rest = (mt - app - wired - comp - free).max(0.0);
+        let cache = d.get("mem.cache").unwrap_or(rest).min(rest);
+        let all = [
+            (if linux { "used" } else { "app" }, app, Style::fg(Color::Yellow)),
+            (if linux { "kernel" } else { "wired" }, wired, Style::fg(Color::Red)),
+            (if linux { "zram" } else { "comp" }, comp, Style::fg(Color::Magenta)),
+            ("cache", cache, Style::fg(Color::Cyan)),
+        ];
+        let segs: Vec<_> = all.iter().enumerate().filter(|(i, _)| *i != 2 || comp_v.is_some()).map(|(_, s)| *s).collect();
+        let used = app + wired + comp;
+        let pct = 100.0 * used / mt;
+        let value = sf!(16, "{pct:3.0}%");
+        let vw = ulen(&value).max(4);
+        let need = 4 + 1 + 1 + vw + 1 + rw;
+        let bw = if self.w > need + 4 { self.w - need } else { 4 };
+        self.txt(0, "RAM", Style::BOLD);
+        let mut x = 5;
+        let (mut acc, mut drawn) = (0.0, 0);
+        for &(_, v, st) in &segs {
+            acc += v;
+            let upto = ((acc / mt).clamp(0.0, 1.0) * bw as f64).round() as usize;
+            if upto > drawn {
+                self.rep(x + drawn, '█', upto - drawn, st);
+                drawn = upto;
+            }
+        }
+        if bw > drawn {
+            self.rep(x + drawn, '░', bw - drawn, Style::DIM);
+        }
+        x += bw + 1;
+        x += vw - ulen(&value);
+        x += self.txt(x, &value, pct_color(Some(pct)));
+        x += 1;
+        x += rw.saturating_sub(ulen(right));
+        self.txt(x, right, Style::PLAIN);
+        self.nl();
+        // legend: ■app ■wired ■comp ■cache free (trailing items dropped when narrow)
+        let mut lx = 4;
+        let mut all_fit = true;
+        for &(name, v, st) in &segs {
+            let t = sf!(32, "{name} {}", human(v * 1048576.0, ""));
+            if lx > 5 {
+                lx += 1;
+            }
+            if lx + 1 + ulen(&t) > self.w {
+                all_fit = false;
+                break;
+            }
+            lx += self.txt(lx, "■", st);
+            lx += self.txt(lx, &t, Style::DIM);
+            lx += 1;
+        }
+        if all_fit {
+            let t = sf!(32, "free {}", human(free * 1048576.0, ""));
+            if lx > 5 {
+                lx += 1;
+            }
+            if lx + ulen(&t) <= self.w {
+                self.txt(lx, &t, Style::DIM);
+            }
+        }
+        self.nl();
+    }
+
+    /// Narrow layouts: per-core percentages only, as compact numbers that
+    /// wrap ("51 50 │ 72 53 ..."), with the E|P separator before core `brk`.
+    fn core_numbers(&mut self, cores: &[f64], brk: Option<usize>) {
+        let mut x = 0;
+        for (i, &v) in cores.iter().enumerate() {
+            let t = sf!(8, "{}", v.clamp(0.0, 100.0).round() as u32);
+            let sep = brk == Some(i) && i > 0;
+            let need = usize::from(x > 0) + if sep { 2 } else { 0 } + t.len();
+            if x > 0 && x + need > self.w {
+                self.nl();
+                x = 0;
+            }
+            if x > 0 {
+                x += 1;
+            }
+            if sep {
+                self.put(x, '│', Style::DIM);
+                x += 2;
+            }
+            x += self.txt(x, &t, pct_color(Some(v)));
+        }
+        self.nl();
+    }
+
     /// Per-core bars `h` rows tall with a percentage row under them; `brk`
     /// puts a divider before that core (E/P clusters).
     fn core_strip(&mut self, cores: &[f64], h: usize, e_cores: Option<usize>) {
@@ -1075,40 +1675,82 @@ impl P<'_> {
     }
 }
 
+/// The first `n` bytes of `s`, cut back to a char boundary.
+fn cut(s: &str, n: usize) -> &str {
+    let mut k = n.min(s.len());
+    while !s.is_char_boundary(k) {
+        k -= 1;
+    }
+    &s[..k]
+}
+
 fn right_width(w: usize) -> usize {
     (w / 3).clamp(6, 13)
 }
 
 impl State<'_> {
-    fn draw(&self, s: &mut Screen) {
+    fn draw(&mut self, s: &mut Screen) {
         s.clear();
-        if s.w < 20 || s.h < 5 {
+        let tiny = if self.style == ViewStyle::Btop && !self.show_jobs { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
+        if tiny {
             s.text(0, 0, "vitals-rs: too small", Style::DIM, s.w);
+            return;
+        }
+        if self.show_fleet
+            && let Some(f) = self.fleet.as_ref()
+        {
+            fleet::draw(f, s, &self.status);
             return;
         }
         if self.show_jobs {
             let cur = self.info.get("currency").unwrap_or("$");
-            self.jobs.draw(s, self.host_name(), self.conn.is_some(), self.info.num("price_per_kwh"), cur);
+            if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
+                s.text(0, 0, self.host_name(), Style::BOLD, s.w);
+                s.text(0, 2, &lm, Style::DIM, s.w);
+                return;
+            }
+            // the daemon advertises job tracking with jobs=1 (Linux cgroups
+            // only); only judge once the host's info has arrived
+            let tracked = self.info.get("host").map(|_| self.info.get("jobs").is_some());
+            self.jobs.draw(s, self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur);
+            return;
+        }
+        if self.style == ViewStyle::Btop && btop::fits(s.w, s.h) {
+            btop::draw(self, s);
+            return;
+        }
+        if let Some(lm) = self.loading_msg() {
+            // classic has no frames to keep: host line, message, footer
+            s.text(0, 0, self.host_name(), Style::BOLD, s.w);
+            s.text(s.w.saturating_sub(ulen(&lm)) / 2, s.h / 2, &lm, Style::DIM, s.w);
+            self.footer(s, s.h - 1, s.w);
             return;
         }
         let (cols, rows) = (s.w, s.h);
         let two = cols >= 84;
         let colw = graph_width(cols);
-        // graphs grow with the space: the tallest that still fits
-        let mut gh = (rows / 3).clamp(8, 30);
-        let mut heights = [0usize; 2 + MAX_GPUS + 2];
-        let np = loop {
-            let mut np = 0;
-            while let Some(h) = self.panel(np, &mut P { scr: s, x: 0, w: colw, y: 0, dry: true, lines: 0 }, gh) {
-                heights[np] = h;
-                np += 1;
-            }
-            let body = if two { two_col_height(&heights[..np]) } else { heights[..np].iter().sum() };
-            if body + 2 <= rows || gh == 0 {
-                break np;
-            }
-            gh -= 1;
+        self.narrow = !two;
+        let mut heights = [0usize; 16];
+        let mut layout = std::mem::take(&mut self.layout);
+        let np = {
+            let me: &Self = self;
+            let mut measure = |gh: usize, out: &mut [usize]| {
+                let mut np = 0;
+                while np < out.len() {
+                    match me.panel(np, &mut P { scr: s, x: 0, w: colw, y: 0, dry: true, lines: 0 }, gh) {
+                        Some(h) => out[np] = h,
+                        None => break,
+                    }
+                    np += 1;
+                }
+                np
+            };
+            let key = LayoutKey { w: cols, h: rows, host: me.host_i, np: measure(0, &mut heights), ng: me.gpus().count(), style: 0 };
+            layout.plan(key, rows, if two { 2 } else { 1 }, &mut measure, &mut heights)
         };
+        let gh = layout.gh;
+        let side = layout.side;
+        self.layout = layout;
         let d = self.derive(&|n| self.dir.get(n));
         self.header(s, d, if two { cols } else { colw });
         if !two {
@@ -1121,7 +1763,7 @@ impl State<'_> {
         } else {
             let (mut yl, mut yr) = (1, 1);
             for (pi, &h) in heights[..np].iter().enumerate() {
-                if yl <= yr {
+                if side[pi] == 0 {
                     self.panel(pi, &mut P { scr: s, x: 0, w: colw, y: yl, dry: false, lines: 0 }, gh);
                     yl += h;
                 } else {
@@ -1148,6 +1790,10 @@ impl State<'_> {
         let used = ulen(host) + clock.len() + ulen(&pw);
         let gap = if w > used { w - used } else { 1 };
         let mut x = s.text(0, 0, host, Style::BOLD, w);
+        let cl = self.cached_label();
+        if !cl.is_empty() && x + ulen(&cl) + 2 < gap / 2 + x {
+            x += s.text(x, 0, &cl, Style::DIM, w - x);
+        }
         x += gap / 2;
         x += s.text(x, 0, &pw, Style::fg(Color::Yellow), w.saturating_sub(x));
         x += gap - gap / 2;
@@ -1164,11 +1810,18 @@ impl State<'_> {
         }
         let off = if self.offset > 0 { sf!(32, " -{}h", self.offset.div_euclid(3600)) } else { SBuf::new() };
         let hint = if self.hosts.len() > 1 { " · tab host" } else { "" };
-        let txt = sf!(256, "q quits · {}{off} · +/- zoom · ←→ scroll · j jobs{hint} · {}s", self.mode.name(), self.interval_s);
+        let btop = self.style == ViewStyle::Btop;
+        let sty = if btop { "b classic" } else { "b btop" };
+        let sync = match (btop, self.net_sync) {
+            (false, _) => "",
+            (true, true) => " · s unsync",
+            (true, false) => " · s sync",
+        };
+        let txt = sf!(256, "q quits · {}{off} · +/- zoom · ←→ scroll · {sty}{sync} · j jobs{hint} · {}s", self.mode.name(), self.interval_s);
         s.text(0, y, &txt, Style::DIM, w);
     }
 
-    /// Lay out the k-th panel (cpu, each gpu, power, network); None past the end.
+    /// Lay out the k-th panel (cpu, each gpu, power, network, disk); None past the end.
     fn panel(&self, k: usize, p: &mut P, gh: usize) -> Option<usize> {
         let ng = self.gpus().count();
         match k {
@@ -1176,6 +1829,11 @@ impl State<'_> {
             k if k <= ng => self.gpu_panel(p, gh, self.gpus().nth(k - 1)?, k - 1),
             k if k == ng + 1 => self.power_panel(p, gh),
             k if k == ng + 2 => self.net_panel(p, gh),
+            k if k == ng + 3 => {
+                if !self.disk_panel(p) {
+                    return None;
+                }
+            }
             _ => return None,
         }
         Some(p.lines)
@@ -1215,7 +1873,11 @@ impl State<'_> {
                 _ => 3,
             };
             let e_cores = self.info.num("cores.e").map(|e| e.max(0.0) as usize);
-            p.core_strip(cores, ch, e_cores);
+            if self.narrow {
+                p.core_numbers(cores, e_cores);
+            } else {
+                p.core_strip(cores, ch, e_cores);
+            }
             let mut top = 0;
             for (i, &v) in cores.iter().enumerate() {
                 if v > cores[top] {
@@ -1239,7 +1901,19 @@ impl State<'_> {
         if let Some(mt) = d.get("mem.total") {
             let mu = d.get("mem.used").unwrap_or(0.0);
             let right = sf!(40, "{}/{}", human(mu * 1048576.0, ""), human(mt * 1048576.0, ""));
-            p.bar_line("RAM", (mt > 0.0).then(|| 100.0 * mu / mt), &right, rw, None, 4);
+            if d.get("mem.app").is_some() && mt > 0.0 {
+                p.ram_stacked(d, mt, &right, rw, self.info.is_linux());
+            } else {
+                p.bar_line("RAM", (mt > 0.0).then(|| 100.0 * mu / mt), &right, rw, None, 4);
+            }
+            if gh > 0 {
+                let rh = (gh / 2).max(1);
+                if self.zoomed() {
+                    p.graph(&ZSrc(&z.ram[..z.n]), rh, 100.0, None);
+                } else {
+                    p.graph(&self.h_ram, rh, 100.0, None);
+                }
+            }
         }
         if let Some(st) = d.get("swap.total").filter(|&st| st > 0.0) {
             let su = d.get("swap.used").unwrap_or(0.0);
@@ -1378,6 +2052,34 @@ impl State<'_> {
         }
     }
 
+    /// Disks: read/write rates and busy % per physical disk, then space per
+    /// filesystem. Returns false when the host reports neither.
+    fn disk_panel(&self, p: &mut P) -> bool {
+        let d = &self.dir;
+        if !d.names.iter().any(|n| n.starts_with("d.") || n.starts_with("fs.")) {
+            return false;
+        }
+        p.section("Disk");
+        let rw = right_width(p.w);
+        let busy = |n: &&String| n.starts_with("d.") && n.ends_with(".u");
+        let lw = d.names.iter().filter(busy).map(|n| (n.len() - 4).min(10)).fold(4, usize::max);
+        for name in d.names.iter().filter(busy) {
+            let dn = &name[2..name.len() - 2];
+            let r = d.get(&sf!(64, "d.{dn}.r")).unwrap_or(0.0);
+            let w = d.get(&sf!(64, "d.{dn}.w")).unwrap_or(0.0);
+            let right = sf!(48, "▼{} ▲{}", human(r * 1024.0, ""), human(w * 1024.0, ""));
+            p.bar_line(cut(dn, lw), d.get(name), &right, rw.max(ulen(&right)), None, lw);
+        }
+        for name in &d.names {
+            let Some(lbl) = name.strip_prefix("fs.").and_then(|x| x.strip_suffix(".size")) else { continue };
+            let Some(size) = d.get(name) else { continue };
+            let Some(used) = d.get(&sf!(64, "fs.{lbl}.used")) else { continue };
+            let right = sf!(40, "{}/{}", human(used * 1048576.0, ""), human(size * 1048576.0, ""));
+            p.bar_line(cut(lbl, lw), (size > 0.0).then(|| 100.0 * used / size), &right, rw.max(ulen(&right)), None, lw);
+        }
+        true
+    }
+
     fn net_panel(&self, p: &mut P, gh: usize) {
         p.section("Network");
         let d = self.derive(&|n| self.dir.get(n));
@@ -1442,10 +2144,58 @@ fn two_col_height(h: &[usize]) -> usize {
 
 // ---------------------------------------------------------------- main loop
 
+/// poll(2) over `fds`; negative fds are skipped by the kernel.
+fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: i32) {
+    // SAFETY: fds is a valid, initialized pollfd slice.
+    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+}
+
+fn pfd(fd: i32) -> libc::pollfd {
+    libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
+}
+
 impl App<'_> {
+    /// Draw and flush now (connect progress, before the event loop runs).
+    fn paint_now(&mut self) {
+        if !self.st.tty {
+            return;
+        }
+        let (w, h) = term::Term::default().size();
+        if w != self.scr.w || h != self.scr.h {
+            self.scr.resize(w, h);
+        }
+        self.st.draw(&mut self.scr);
+        self.bytes_out += self.scr.flush(&mut io::stdout()) as u64;
+    }
+
+    /// (Re)connect the current host, painting "connecting to …" while the
+    /// connection is made.
+    fn connect_host(&mut self) {
+        if !self.st.tty {
+            return self.st.connect_host();
+        }
+        self.st.conn = None;
+        let since = self.st.switch_state();
+        self.st.connecting = true;
+        self.paint_now();
+        let addr = self.st.hosts[self.st.host_i].addr.clone();
+        let res = Conn::open(&addr);
+        self.st.connecting = false;
+        match res {
+            Ok(cn) => {
+                self.st.connected(cn);
+                self.paint_now();
+                self.st.prefill(since);
+                self.st.apply_pend_live();
+            }
+            Err(_) => self.st.connect_failed(),
+        }
+    }
+
     fn run(&mut self) -> io::Result<()> {
         let mut t = term::Term::default();
         t.enter();
+        self.st.tty = true;
         let r = self.run_loop(&t);
         t.leave();
         r
@@ -1456,11 +2206,13 @@ impl App<'_> {
         wake_r.set_nonblocking(true)?;
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
-        self.st.connect_host();
+        self.connect_host();
         let mut next_local_ns = sys::mono_ns() + 300_000_000;
         let mut dirty = true;
+        let mut last_age_s = 0;
         let mut stdout = io::stdout();
         let mut kb = [0u8; 64];
+        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
             let (w, h) = t.size();
             if w != self.scr.w || h != self.scr.h {
@@ -1471,7 +2223,15 @@ impl App<'_> {
                 }
             }
             if self.st.mode != Mode::Live && (self.st.z_dirty || sys::mono_ns() - self.st.z_last_ns > 30_000_000_000) {
-                self.st.refresh_zoom(graph_width(self.scr.w));
+                self.st.refresh_zoom(graph_width(self.scr.w), self.scr.w);
+            }
+            if !self.st.have_data && self.st.conn.is_some() && !self.st.slow_painted && sys::mono_ns().saturating_sub(self.st.connect_ns) > 10_000_000_000 {
+                self.st.slow_painted = true; // "still waiting for data from …"
+                dirty = true;
+            }
+            if (self.st.cached_at != 0 || self.st.jobs.cached_at != 0 || self.st.show_fleet) && sys::now() != last_age_s {
+                last_age_s = sys::now(); // the "cached Ns ago" label ticks
+                dirty = true;
             }
             if dirty {
                 self.st.draw(&mut self.scr);
@@ -1479,34 +2239,84 @@ impl App<'_> {
                 self.frames += 1;
                 dirty = false;
             }
-            let timeout = if self.st.local.is_some() {
+            // stdin, wake pipe, the main connection (fd -1 when there is
+            // none: poll skips it), then the fleet view's connections
+            pfds.clear();
+            pfds.push(pfd(0));
+            pfds.push(pfd(wake_r.as_raw_fd()));
+            pfds.push(pfd(self.st.conn.as_ref().map_or(-1, Conn::fd)));
+            let mut timeout: i32 = 1000;
+            if let Some(f) = self.st.fleet.as_mut() {
+                f.fds(&mut pfds);
+                timeout = timeout.min(f.timeout_ms());
+            }
+            if self.st.local.is_some() {
                 let now = sys::mono_ns();
-                if next_local_ns > now { ((next_local_ns - now) / 1_000_000 + 1) as i32 } else { 0 }
-            } else {
-                1000
-            };
-            let conn_fd = self.st.conn.as_ref().map_or(-1, Conn::fd);
-            let [key, wake, net] = term::poll_in([0, wake_r.as_raw_fd(), conn_fd], timeout);
-            if key {
+                timeout = if next_local_ns > now { ((next_local_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
+            }
+            if self.st.reconnect_at_ns != 0 {
+                let now = sys::mono_ns();
+                let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
+                timeout = timeout.min(until);
+            }
+            poll_fds(&mut pfds, timeout);
+            let rev = |i: usize| pfds[i].revents;
+            // the terminal went away (hangup, closed or invalid fd): leave
+            // instead of spinning on a poll that returns at once
+            if rev(0) & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && rev(0) & libc::POLLIN == 0 {
+                break;
+            }
+            if rev(0) & libc::POLLIN != 0 {
                 let n = term::read_fd(0, &mut kb);
                 if n <= 0 {
                     break;
                 }
                 dirty |= self.st.on_keys(&kb[..n as usize]);
+                if std::mem::take(&mut self.st.want_connect) {
+                    self.connect_host();
+                }
             }
-            if wake {
+            if rev(1) & libc::POLLIN != 0 {
                 let _ = io::Read::read(&mut &wake_r, &mut kb);
                 dirty = true;
             }
-            if net {
-                if let Some(cn) = self.st.conn.as_mut() {
-                    if matches!(cn.fill(0), Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt)) {
-                        self.st.set_status(format_args!("daemon connection closed; press r to reconnect"));
-                        self.st.conn = None;
-                    } else {
+            let net = rev(2);
+            let show_fleet = self.st.show_fleet;
+            if let Some(f) = self.st.fleet.as_mut() {
+                if f.handle(&pfds[3..]) && show_fleet {
+                    dirty = true;
+                }
+                if f.tick() && show_fleet {
+                    dirty = true;
+                }
+            }
+            if net & (libc::POLLIN | libc::POLLHUP) != 0
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                // timeout/interrupt: nothing new yet, the liveness check decides
+                match cn.fill(0) {
+                    Ok(true) => {
+                        self.st.last_frame_ns = sys::mono_ns();
                         self.st.drain_frames();
                     }
+                    Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => self.st.conn_lost("closed"),
+                    Err(_) => {}
                 }
+                dirty = true;
+            }
+            // a connection that silently died (network change, sleep) sends
+            // nothing: live frames arrive every interval, so give up after 3
+            // intervals or 10 s, whichever is longer
+            if self.st.conn.is_some() {
+                let quiet = (3 * self.st.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
+                if sys::mono_ns().saturating_sub(self.st.last_frame_ns) > quiet {
+                    self.st.conn_lost("went silent");
+                    dirty = true;
+                }
+            }
+            if self.st.reconnect_at_ns != 0 && sys::mono_ns() >= self.st.reconnect_at_ns {
+                self.st.reconnect_at_ns = 0;
+                self.connect_host();
                 dirty = true;
             }
             if self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
@@ -1515,39 +2325,47 @@ impl App<'_> {
                 dirty = true;
             }
             if self.st.show_jobs
-                && let Some(cn) = self.st.conn.as_mut() {
-                    self.st.jobs.maybe_request(cn);
-                }
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                self.st.jobs.maybe_request(cn);
+            }
         }
         Ok(())
     }
 
-    /// Render one frame as plain text (tests and screenshots).
-    fn dump(&mut self, spec: &str) -> io::Result<()> {
+    /// Render one frame as text (tests and screenshots).
+    fn dump(&mut self, spec: &str, ansi: bool) -> io::Result<()> {
         let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)"));
         let (w, h) = spec.split_once('x').ok_or_else(bad)?;
         let (w, h): (usize, usize) = (w.parse().map_err(|_| bad())?, h.parse().map_err(|_| bad())?);
         self.scr.resize(w, h);
         let st = &mut self.st;
-        st.connect_host();
-        // gather ~2 samples
-        let until = sys::mono_ns() + 2_500_000_000;
-        while sys::mono_ns() < until {
-            if st.local.is_some() {
-                st.local_sample();
-                std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
-            } else if let Some(cn) = st.conn.as_mut() {
-                if st.show_jobs {
-                    st.jobs.maybe_request(cn);
+        if st.show_fleet {
+            // one live frame from every host, at most 3 s
+            if let Some(f) = st.fleet.as_mut() {
+                f.gather(3000);
+            }
+        } else {
+            st.connect_host();
+            // gather ~2 samples
+            let until = sys::mono_ns() + 2_500_000_000;
+            while sys::mono_ns() < until {
+                if st.local.is_some() {
+                    st.local_sample();
+                    std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
+                } else if let Some(cn) = st.conn.as_mut() {
+                    if st.show_jobs {
+                        st.jobs.maybe_request(cn);
+                    }
+                    let _ = cn.fill(200);
+                    st.drain_frames();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
                 }
-                let _ = cn.fill(200);
-                st.drain_frames();
-            } else {
-                std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
         if st.mode != Mode::Live {
-            st.refresh_zoom(graph_width(w));
+            st.refresh_zoom(graph_width(w), w);
             let t_end = sys::mono_ns() + 3_000_000_000;
             while st.z.n == 0 && sys::mono_ns() < t_end {
                 let Some(cn) = st.conn.as_mut() else { break };
@@ -1557,22 +2375,55 @@ impl App<'_> {
         }
         st.draw(&mut self.scr);
         let mut out = io::BufWriter::new(io::stdout().lock());
-        let mut line = String::with_capacity(w * 4);
+        let mut line: Vec<u8> = Vec::with_capacity(w * 64);
         for y in 0..h {
             line.clear();
-            line.extend(self.scr.back[y * w..(y + 1) * w].iter().map(|c| c.ch));
-            writeln!(out, "{}", line.trim_end_matches(' '))?;
+            let mut cur: Option<Style> = None;
+            for c in &self.scr.back[y * w..(y + 1) * w] {
+                if ansi && cur != Some(c.st) {
+                    Screen::sgr(&mut line, c.st);
+                    cur = Some(c.st);
+                }
+                let mut tmp = [0u8; 4];
+                line.extend_from_slice(c.ch.encode_utf8(&mut tmp).as_bytes());
+            }
+            if ansi {
+                line.extend_from_slice(b"\x1b[0m");
+            } else {
+                while line.last() == Some(&b' ') {
+                    line.pop();
+                }
+            }
+            out.write_all(&line)?;
+            out.write_all(b"\n")?;
         }
         writeln!(out, "----")?;
         out.flush()
     }
 }
 
-pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>) -> io::Result<()> {
+pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
+    term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
+    btheme::load(&cfg.btop_theme);
     let mut st = State::new(cfg);
+    st.net_sync = btheme::opts().net_sync;
+    if let Some(s) = &opts.style {
+        st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
+    }
     st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone() });
-    st.hosts.extend(cfg.hosts.iter().cloned());
-    if let Some(h) = host {
+    // a hosts entry for this machine (its tailnet address) would be a second
+    // tab of the same host: the local socket already is it
+    let mut self_name = None;
+    for h in &cfg.hosts {
+        if sys::is_local_addr(&h.addr) {
+            self_name = Some(h.name.as_str());
+            continue;
+        }
+        st.hosts.push(h.clone());
+    }
+    if let Some(h) = host
+        && self_name != Some(h)
+    {
         match st.hosts.iter().position(|x| x.name == h) {
             Some(i) => st.host_i = i,
             None => {
@@ -1581,13 +2432,16 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>) -> io::Result<
             }
         }
     }
+    if opts.fleet {
+        st.toggle_fleet();
+    }
     let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0 };
     if let Some(d) = dump {
         if d.zoom > 0 {
             app.st.mode = Mode::ALL[(d.zoom as usize).min(4)];
         }
         app.st.show_jobs = d.jobs;
-        return app.dump(&d.spec);
+        return app.dump(&d.spec, d.ansi);
     }
     let t0 = sys::mono_ns();
     app.run()?;
@@ -1649,6 +2503,46 @@ mod tests {
         assert_eq!(st.offset, 43200);
         st.on_keys(b"g");
         assert_eq!((st.mode, st.offset), (Mode::Live, 0));
+        st.on_keys(b"b");
+        assert_eq!(st.style, ViewStyle::Classic);
+        st.on_keys(b"r");
+        assert!(st.want_connect);
+    }
+
+    #[test]
+    fn layout_stays_put_when_panel_heights_fluctuate() {
+        // Greedy assignment flips between these two height sets (L R L R vs
+        // L R R L); the sticky layout must not.
+        let frame = std::cell::Cell::new(0usize);
+        let mut measure = |gh: usize, out: &mut [usize]| {
+            let src = if frame.get().is_multiple_of(2) { [10, 10, 5, 5] } else { [10, 9, 5, 5] };
+            for (o, x) in out.iter_mut().zip(src) {
+                *o = x + gh;
+            }
+            4
+        };
+        let mut h = [0usize; 16];
+        let key = LayoutKey { w: 160, h: 50, np: 4, ..LayoutKey::default() };
+        let mut l = Layout::default();
+        l.plan(key, 50, 2, &mut measure, &mut h);
+        let (side0, gh0) = (l.side, l.gh);
+        frame.set(1);
+        let mut fresh = Layout::default();
+        fresh.plan(key, 50, 2, &mut measure, &mut h);
+        assert_ne!(side0[..4], fresh.side[..4]);
+        for i in 0..20 {
+            frame.set(i);
+            l.plan(key, 50, 2, &mut measure, &mut h);
+            assert_eq!(side0[..4], l.side[..4]);
+            assert_eq!(gh0, l.gh);
+        }
+        // too tight for the cached gh: shrink gh, keep the columns
+        l.plan(key, 2 + 15 + 2 * gh0 - 2, 2, &mut measure, &mut h);
+        assert_eq!(side0[..4], l.side[..4]);
+        assert!(l.gh < gh0);
+        // a new terminal size re-plans
+        l.plan(LayoutKey { w: 100, h: 50, np: 4, ..LayoutKey::default() }, 50, 2, &mut measure, &mut h);
+        assert_eq!(l.key.w, 100);
     }
 
     /// Draw from a synthetic directory (no daemon) and check the layout.
@@ -1656,6 +2550,8 @@ mod tests {
     fn render_two_columns() {
         let cfg = Config::default();
         let mut st = State::new(&cfg);
+        st.style = ViewStyle::Classic;
+        st.have_data = true;
         st.hosts.push(Host { name: "local".into(), addr: String::new() });
         st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.g0=Test GPU\nif.eth0=ether\nprice_per_kwh=0.5\ninterval=1\n");
         let names = ["cpu", "c.0", "c.1", "c.2", "c.3", "mem.used", "mem.total", "p.pkg", "g0.u", "g0.pw", "g0.pl", "g0.mem", "g0.memt", "n.eth0.rx", "n.eth0.tx"];

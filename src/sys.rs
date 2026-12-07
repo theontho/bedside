@@ -154,6 +154,16 @@ pub fn ipv4_of(name: &str) -> Option<String> {
     ipv4_addrs().into_iter().find(|(n, _)| n == name).map(|(_, a)| a)
 }
 
+/// True when `addr` ("host:port" or "host") names this machine: localhost,
+/// 127.x, or an IPv4 address of one of its interfaces (e.g. its tailnet IP).
+pub fn is_local_addr(addr: &str) -> bool {
+    let host = addr.rfind(':').map_or(addr, |i| &addr[..i]);
+    if host == "localhost" || host.starts_with("127.") {
+        return true;
+    }
+    ipv4_addrs().iter().any(|(_, a)| a == host)
+}
+
 pub fn getenv(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|s| !s.is_empty())
 }

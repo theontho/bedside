@@ -20,20 +20,94 @@ pub enum Color {
     White,
 }
 
+/// A colour: the terminal default, one of the 8 ANSI colours, a 256-colour
+/// palette index or 24-bit RGB.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Ink {
+    #[default]
+    Default,
+    Ansi(Color),
+    #[allow(dead_code)] // the palette index form, kept for themes that want it
+    X256(u8),
+    Rgb(u8, u8, u8),
+}
+
+impl Ink {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Ink {
+        Ink::Rgb(r, g, b)
+    }
+    pub const fn ansi(c: Color) -> Ink {
+        match c {
+            Color::Default => Ink::Default,
+            c => Ink::Ansi(c),
+        }
+    }
+    /// (r, g, b) of an RGB ink; other kinds give black.
+    pub fn rgb8(self) -> (u8, u8, u8) {
+        match self {
+            Ink::Rgb(r, g, b) => (r, g, b),
+            _ => (0, 0, 0),
+        }
+    }
+    pub fn is_default(self) -> bool {
+        self == Ink::Default
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Style {
-    pub fg: Color,
+    pub fg: Ink,
+    pub bg: Ink,
     pub bold: bool,
     pub dim: bool,
 }
 
 impl Style {
-    pub const PLAIN: Style = Style { fg: Color::Default, bold: false, dim: false };
-    pub const DIM: Style = Style { fg: Color::Default, bold: false, dim: true };
-    pub const BOLD: Style = Style { fg: Color::Default, bold: true, dim: false };
+    pub const PLAIN: Style = Style { fg: Ink::Default, bg: Ink::Default, bold: false, dim: false };
+    pub const DIM: Style = Style { fg: Ink::Default, bg: Ink::Default, bold: false, dim: true };
+    pub const BOLD: Style = Style { fg: Ink::Default, bg: Ink::Default, bold: true, dim: false };
     pub const fn fg(c: Color) -> Style {
-        Style { fg: c, bold: false, dim: false }
+        Style { fg: Ink::ansi(c), bg: Ink::Default, bold: false, dim: false }
     }
+    pub const fn ink(k: Ink) -> Style {
+        Style { fg: k, bg: Ink::Default, bold: false, dim: false }
+    }
+}
+
+/// How RGB inks are written: 24-bit SGR when the terminal says it can
+/// (COLORTERM=truecolor or 24bit), else mapped to the 256-colour cube.
+static TRUECOLOR: AtomicBool = AtomicBool::new(false);
+
+pub fn set_truecolor(on: bool) {
+    TRUECOLOR.store(on, Ordering::Relaxed);
+}
+
+pub fn detect_truecolor() -> bool {
+    matches!(std::env::var("COLORTERM").as_deref(), Ok("truecolor") | Ok("24bit"))
+}
+
+/// Nearest xterm-256 index for an RGB colour (6x6x6 cube or the grey ramp).
+pub fn to256(r: u8, g: u8, b: u8) -> u8 {
+    let q = |x: u8| -> u8 {
+        if x < 48 {
+            0
+        } else if x < 115 {
+            1
+        } else {
+            ((x as u16 - 35) / 40) as u8
+        }
+    };
+    let lvl = |i: u8| -> i32 { if i == 0 { 0 } else { 55 + i as i32 * 40 } };
+    let (qr, qg, qb) = (q(r), q(g), q(b));
+    let cube = 16 + 36 * qr + 6 * qg + qb;
+    let avg = (r as i32 + g as i32 + b as i32).div_euclid(3);
+    let gi = if avg > 238 { 23 } else { ((avg - 3).div_euclid(10)).max(0) };
+    let gv = 8 + gi * 10;
+    let d = |ar: i32, ag: i32, ab: i32, br: i32, bg: i32, bb: i32| (ar - br).pow(2) + (ag - bg).pow(2) + (ab - bb).pow(2);
+    let (r, g, b) = (r as i32, g as i32, b as i32);
+    let dc = d(r, g, b, lvl(qr), lvl(qg), lvl(qb));
+    let dg = d(r, g, b, gv, gv, gv);
+    if dg < dc { (232 + gi) as u8 } else { cube }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -56,6 +130,8 @@ pub struct Screen {
     front: Vec<Cell>,
     out: Vec<u8>,
     full: bool,
+    /// Writes that fell outside the screen (clipped); layout tests expect 0.
+    pub clipped: usize,
 }
 
 impl Screen {
@@ -65,8 +141,8 @@ impl Screen {
         }
         self.back = vec![Cell::default(); w * h];
         self.front = vec![Cell::default(); w * h];
-        // worst case per cell: cursor move (12) + SGR (16) + 4 bytes UTF-8
-        self.out = Vec::with_capacity(w * h * 32 + 64);
+        // worst case per cell: cursor move (12) + SGR (MAX_SGR) + 4 bytes UTF-8
+        self.out = Vec::with_capacity(w * h * (12 + Self::MAX_SGR + 4) + 64);
         self.w = w;
         self.h = h;
         self.full = true;
@@ -78,6 +154,7 @@ impl Screen {
 
     pub fn put(&mut self, x: usize, y: usize, ch: char, st: Style) {
         if x >= self.w || y >= self.h {
+            self.clipped += 1;
             return;
         }
         self.back[y * self.w + x] = Cell { ch, st };
@@ -102,7 +179,33 @@ impl Screen {
         }
     }
 
-    fn sgr(out: &mut Vec<u8>, st: Style) {
+    /// Longest SGR sequence: "\x1b[0;1;2;38;2;255;255;255;48;2;255;255;255m".
+    pub const MAX_SGR: usize = 48;
+
+    fn ink_sgr(out: &mut Vec<u8>, ink: Ink, bg: bool) {
+        let base = if bg { 48 } else { 38 };
+        match ink {
+            Ink::Default => {}
+            Ink::Ansi(c) => {
+                let n = c as u8;
+                if n != 0 {
+                    let _ = write!(out, ";{}", if bg { 40 } else { 30 } + n);
+                }
+            }
+            Ink::X256(i) => {
+                let _ = write!(out, ";{base};5;{i}");
+            }
+            Ink::Rgb(r, g, b) => {
+                if TRUECOLOR.load(Ordering::Relaxed) {
+                    let _ = write!(out, ";{base};2;{r};{g};{b}");
+                } else {
+                    let _ = write!(out, ";{base};5;{}", to256(r, g, b));
+                }
+            }
+        }
+    }
+
+    pub fn sgr(out: &mut Vec<u8>, st: Style) {
         out.extend_from_slice(b"\x1b[0");
         if st.bold {
             out.extend_from_slice(b";1");
@@ -110,17 +213,8 @@ impl Screen {
         if st.dim {
             out.extend_from_slice(b";2");
         }
-        let code: &[u8] = match st.fg {
-            Color::Default => b"",
-            Color::Red => b";31",
-            Color::Green => b";32",
-            Color::Yellow => b";33",
-            Color::Blue => b";34",
-            Color::Magenta => b";35",
-            Color::Cyan => b";36",
-            Color::White => b";37",
-        };
-        out.extend_from_slice(code);
+        Self::ink_sgr(out, st.fg, false);
+        Self::ink_sgr(out, st.bg, true);
         out.push(b'm');
     }
 
@@ -242,15 +336,6 @@ pub fn install_signals(wake_fd: RawFd) {
     }
 }
 
-/// poll(2) for input on `fds` (negative fds are ignored); returns which are
-/// readable or hung up.
-pub fn poll_in<const N: usize>(fds: [RawFd; N], timeout_ms: i32) -> [bool; N] {
-    let mut p: [libc::pollfd; N] = fds.map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
-    // SAFETY: p is a valid array of N pollfd.
-    unsafe { libc::poll(p.as_mut_ptr(), N as libc::nfds_t, timeout_ms) };
-    p.map(|x| x.fd >= 0 && x.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
-}
-
 /// read(2) straight from a raw fd (stdin is used unbuffered); <= 0 on EOF/error.
 pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> isize {
     // SAFETY: buf is valid for buf.len() bytes.
@@ -285,5 +370,28 @@ mod tests {
         s.put(9, 1, '\u{2588}', Style::fg(Color::Red));
         let third = s.flush(&mut sink);
         assert!(third > 0 && third < 30);
+    }
+
+    #[test]
+    fn colour_256_mapping_and_sgr() {
+        assert_eq!(to256(0, 0, 0), 16);
+        assert_eq!(to256(255, 255, 255), 231);
+        assert_eq!(to256(255, 0, 0), 196);
+        assert_eq!(to256(0, 255, 0), 46);
+        assert_eq!(to256(128, 128, 128), 244);
+        let saved = TRUECOLOR.load(Ordering::Relaxed);
+        let sgr = |st: Style| {
+            let mut v = Vec::new();
+            Screen::sgr(&mut v, st);
+            String::from_utf8(v).unwrap()
+        };
+        set_truecolor(true);
+        assert_eq!(sgr(Style { fg: Ink::rgb(1, 2, 3), bg: Ink::X256(236), bold: true, dim: false }), "\x1b[0;1;38;2;1;2;3;48;5;236m");
+        let longest = sgr(Style { fg: Ink::rgb(255, 255, 255), bg: Ink::rgb(255, 255, 255), bold: true, dim: true });
+        assert!(longest.len() <= Screen::MAX_SGR);
+        set_truecolor(false);
+        assert_eq!(sgr(Style::ink(Ink::rgb(255, 0, 0))), "\x1b[0;38;5;196m");
+        assert_eq!(sgr(Style::fg(Color::Red)), "\x1b[0;31m");
+        set_truecolor(saved);
     }
 }
