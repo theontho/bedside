@@ -490,6 +490,29 @@ class Result:
         rs = self.start
         step = self.step
         nb = self.nb
+        end = rs + nb * step
+        lim = 1 << 62
+        if interval > 0 and -lim < start < lim and -lim < rs < lim and -lim < end < lim and len(vals) * interval < lim:
+            # no saturation can happen: visit only the slots inside the
+            # buckets (a live ring is mostly outside a short query)
+            i0 = max(0, -((start - rs) // interval))
+            i1 = min(len(vals), -((start - end) // interval))
+            sn, smn, smx, ssm = s.n, s.mn, s.mx, s.sm
+            frm, to = scale, s.scale
+            for i in range(i0, i1):
+                v = vals[i]
+                if v == MISSING or v == -2147483648 or v == none:
+                    continue
+                b = (start + i * interval - rs) // step
+                if frm != to:
+                    v = rescale(v, frm, to)
+                sn[b] += 1
+                if v < smn[b]:
+                    smn[b] = v
+                if v > smx[b]:
+                    smx[b] = v
+                ssm[b] += float(v)
+            return
         for i, v in enumerate(vals):
             if v == MISSING or v == -2147483648 or v == none:
                 continue

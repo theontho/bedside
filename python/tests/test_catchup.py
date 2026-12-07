@@ -807,3 +807,41 @@ class NoMouseTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SlotsFastPathTest(unittest.TestCase):
+    """add_raw_slots visits only the slots inside the buckets; the result
+    must equal the slot-by-slot walk."""
+
+    def test_same_as_full_walk(self) -> None:
+        import random
+        from vitals_py import store
+        from vitals_py.util import sat64, I64_MAX
+
+        def walk(res: store.Result, start: int, iv: int, vals: list[int], scale: int, none: int) -> None:
+            s = res.series[0]
+            if s.scale == 0:
+                s.scale = scale
+            for i, v in enumerate(vals):
+                if v in (store.MISSING, -2147483648, none):
+                    continue
+                t = sat64(start + sat64(i * iv))
+                if t < res.start or t - res.start > I64_MAX or (t - res.start) // res.step >= res.nb:
+                    continue
+                s.add_raw((t - res.start) // res.step, store.rescale(v, scale, s.scale))
+
+        rnd = random.Random(1)
+        for _ in range(3000):
+            st = rnd.randint(-5000, 5000)
+            stop = st + rnd.randint(0, 3000)
+            step = rnd.randint(1, 300)
+            a = store.Result(["x"], st, stop, step, "1m")
+            b = store.Result(["x"], st, stop, step, "1m")
+            pre = rnd.choice([0, 1000, 7])
+            a.series[0].scale = b.series[0].scale = pre
+            vals = [rnd.choice([store.MISSING, -2147483648, 5, rnd.randint(-10**6, 10**6)]) for _ in range(rnd.randint(0, 120))]
+            s0, iv, sc = rnd.randint(-6000, 6000), rnd.randint(1, 120), rnd.choice([1000, 7, 1])
+            a.add_raw_slots(0, s0, iv, vals, sc, 5)
+            walk(b, s0, iv, vals, sc, 5)
+            x, y = a.series[0], b.series[0]
+            self.assertEqual((x.n, x.mn, x.mx, x.sm, x.scale), (y.n, y.mn, y.mx, y.sm, y.scale))
