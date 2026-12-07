@@ -1,0 +1,59 @@
+# vitals-c: plain C17, libc and the OS frameworks only.
+#   make            release binary build/vitals-c
+#   make test       unit tests under ASan + UBSan
+#   make asan       sanitizer build of the binary (build/vitals-c-asan)
+#   make check      test + a short fuzz pass under the sanitizers
+
+UNAME := $(shell uname -s)
+ifeq ($(UNAME),Darwin)
+  CC ?= clang
+  LDLIBS := -framework IOKit -framework CoreFoundation -lpthread
+else
+  CC ?= cc
+  LDLIBS := -ldl -lm -lpthread
+endif
+
+WARN := -Wall -Wextra -Werror -Wshadow -Wpointer-arith -Wstrict-prototypes -Wmissing-prototypes \
+        -Wno-unused-parameter
+BASE := -std=c17 -D_GNU_SOURCE -D_DARWIN_C_SOURCE $(WARN) -Isrc
+CFLAGS ?= -O2 -g0
+SANFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+
+SRC := $(wildcard src/*.c)
+OBJ := $(patsubst src/%.c,build/obj/%.o,$(SRC))
+ASAN_OBJ := $(patsubst src/%.c,build/asan/%.o,$(SRC))
+LIB_ASAN_OBJ := $(filter-out build/asan/main.o,$(ASAN_OBJ))
+TEST_SRC := $(wildcard tests/*.c)
+
+all: build/vitals-c
+
+build/vitals-c: $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
+	strip $@ 2>/dev/null || true
+
+build/obj/%.o: src/%.c $(wildcard src/*.h) | build/obj
+	$(CC) $(BASE) $(CFLAGS) -c -o $@ $<
+
+build/asan/%.o: src/%.c $(wildcard src/*.h) | build/asan
+	$(CC) $(BASE) $(SANFLAGS) -c -o $@ $<
+
+build/obj build/asan:
+	mkdir -p $@
+
+asan: build/vitals-c-asan
+build/vitals-c-asan: $(ASAN_OBJ)
+	$(CC) $(SANFLAGS) -o $@ $(ASAN_OBJ) $(LDLIBS)
+
+build/unit-tests: $(TEST_SRC) $(LIB_ASAN_OBJ) $(wildcard src/*.h)
+	$(CC) $(BASE) $(SANFLAGS) -o $@ $(TEST_SRC) $(LIB_ASAN_OBJ) $(LDLIBS)
+
+test: build/unit-tests
+	./build/unit-tests
+
+check: test build/vitals-c-asan
+	./build/vitals-c-asan fuzz-wal -n 3000 --seed 1
+
+clean:
+	rm -rf build
+
+.PHONY: all asan test check clean

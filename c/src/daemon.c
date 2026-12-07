@@ -1,0 +1,514 @@
+/* vitals daemon: sample every interval, append to the store, serve the
+ * read-only API on a Unix socket and optional TCP listeners. */
+#include "daemon.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include "collect.h"
+#include "db.h"
+#include "jobs.h"
+#include "plug.h"
+#include "proto.h"
+
+#define MAX_CLIENTS 64
+#define MAX_OUT (8u << 20)
+
+static volatile sig_atomic_t stop_flag;
+
+static void on_signal(int sig) {
+    (void)sig;
+    stop_flag = 1;
+}
+
+void install_signals(void) {
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = on_signal;
+    sigaction(SIGTERM, &act, NULL);
+    sigaction(SIGINT, &act, NULL);
+    signal(SIGPIPE, SIG_IGN);
+}
+
+bool daemon_stopping(void) { return stop_flag != 0; }
+
+typedef struct {
+    int fd;
+    buf_t in, out;
+    bool subscribed, tcp, dead;
+    uint32_t dir_gen;
+} client_t;
+
+typedef struct {
+    int fds[16];
+    bool tcp[16];
+    size_t n;
+    client_t *clients[MAX_CLIENTS];
+    size_t nclients;
+    char *socket_path;
+} server_t;
+
+static void set_nonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); }
+
+static int add_listener(server_t *s, int fd, bool tcp) {
+    if (s->n >= ARRAY_LEN(s->fds)) {
+        close(fd);
+        return -1;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    set_nonblock(fd);
+    s->fds[s->n] = fd;
+    s->tcp[s->n++] = tcp;
+    return 0;
+}
+
+/* 0, -1 error, -2 another daemon answers there */
+static int listen_unix(server_t *s, const char *path) {
+    int probe = proto_connect(path);
+    if (probe >= 0) {
+        close(probe);
+        return -2;
+    }
+    unlink(path);
+    char dir[1024];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (slash && slash != dir) {
+        *slash = 0;
+        mkdirp(dir);
+    }
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (strlen(path) >= sizeof sa.sun_path) return -1;
+    strcpy(sa.sun_path, path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        close(fd);
+        return -1;
+    }
+    chmod(path, 0600);
+    if (listen(fd, 16) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (add_listener(s, fd, false)) return -1;
+    s->socket_path = xstrdup(path);
+    return 0;
+}
+
+static int listen_tcp(server_t *s, const char *addr) {
+    char host[256], port[16] = "7777";
+    const char *colon = strrchr(addr, ':');
+    size_t hl = colon ? (size_t)(colon - addr) : strlen(addr);
+    if (hl >= sizeof host) return -1;
+    memcpy(host, addr, hl);
+    host[hl] = 0;
+    if (colon) snprintf(port, sizeof port, "%s", colon + 1);
+    char *h = host;
+    while (*h == '[') h++;
+    size_t n = strlen(h);
+    while (n > 0 && h[n - 1] == ']') h[--n] = 0;
+    struct addrinfo hints, *res = NULL;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE | AI_NUMERICHOST;
+    if (getaddrinfo(h, port, &hints, &res) != 0 || !res) return -1;
+    int fd = socket(res->ai_family, SOCK_STREAM, 0);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(fd, res->ai_addr, res->ai_addrlen) != 0 || listen(fd, 16) != 0) {
+        int e = errno;
+        close(fd);
+        freeaddrinfo(res);
+        errno = e;
+        return -1;
+    }
+    freeaddrinfo(res);
+    return add_listener(s, fd, true);
+}
+
+static void free_client(client_t *c) {
+    close(c->fd);
+    buf_free(&c->in);
+    buf_free(&c->out);
+    free(c);
+}
+
+static void server_free(server_t *s) {
+    for (size_t i = 0; i < s->n; i++) close(s->fds[i]);
+    for (size_t i = 0; i < s->nclients; i++) free_client(s->clients[i]);
+    if (s->socket_path) unlink(s->socket_path);
+    free(s->socket_path);
+    memset(s, 0, sizeof *s);
+}
+
+static void server_accept(server_t *s, int lfd, bool tcp) {
+    for (;;) {
+        int fd = accept(lfd, NULL, NULL);
+        if (fd < 0) return;
+        if (s->nclients >= MAX_CLIENTS) {
+            close(fd);
+            continue;
+        }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        set_nonblock(fd);
+        client_t *c = xcalloc(1, sizeof *c);
+        c->fd = fd;
+        c->tcp = tcp;
+        c->dir_gen = UINT32_MAX;
+        s->clients[s->nclients++] = c;
+    }
+}
+
+static void flush_client(client_t *c) {
+    size_t off = 0;
+    while (off < c->out.len) {
+        ssize_t n = write(c->fd, c->out.p + off, c->out.len - off);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) break;
+            c->dead = true;
+            return;
+        }
+        off += (size_t)n;
+    }
+    if (off > 0) {
+        memmove(c->out.p, c->out.p + off, c->out.len - off);
+        c->out.len -= off;
+    }
+    if (c->out.len > MAX_OUT) c->dead = true;
+}
+
+static void reap(server_t *s) {
+    for (size_t i = 0; i < s->nclients;) {
+        if (s->clients[i]->dead) {
+            free_client(s->clients[i]);
+            s->clients[i] = s->clients[--s->nclients];
+        } else {
+            i++;
+        }
+    }
+}
+
+/* ------------------------------------------------------------ daemon */
+
+typedef struct {
+    config_t *cfg;
+    registry_t reg;
+    db_t db;
+    collector_t *col;
+    sample_t sample;
+    server_t server;
+    buf_t info;
+    tracker_t *jobs;
+    plug_t *plug;
+    char host[256];
+    int lock_fd;
+    uint64_t last_info_ns, ticks, sample_ns_total, last_listen_try_ns;
+    strv_t pending_listen;
+} daemon_t;
+
+static void build_info(daemon_t *d) {
+    buf_t *b = &d->info;
+    char t1[64], t2[64];
+    buf_clear(b);
+    buf_printf(b, "host=%s\nversion=%s\nproto=%d\ninterval=%u\nsource=daemon\n", d->host, VITALS_VERSION, PROTO_VERSION,
+               d->cfg->interval);
+    collector_info(d->col, b);
+    if (d->cfg->has_price)
+        buf_printf(b, "price_per_kwh=%s\ncurrency=%s\n", zfmt(t1, sizeof t1, d->cfg->price_per_kwh, -1), d->cfg->currency);
+    buf_printf(b, "baseline_watts=%s\npsu_efficiency=%s\n", zfmt(t1, sizeof t1, d->cfg->baseline_watts, -1),
+               zfmt(t2, sizeof t2, d->cfg->psu_efficiency, -1));
+    if (d->jobs) buf_cstr(b, "jobs=1\n");
+}
+
+static void write_directory(daemon_t *d, buf_t *b) {
+    size_t at = frame_begin(b, 'D');
+    buf_u32(b, d->reg.generation);
+    /* u16 count: a registry inflated by a corrupt WAL is cut, not wrapped */
+    size_t n = d->reg.n < 65535 ? d->reg.n : 65535;
+    buf_u16(b, (uint16_t)n);
+    for (size_t i = 0; i < n; i++) {
+        buf_str16(b, d->reg.list[i].name, d->reg.list[i].len);
+        buf_u32(b, d->reg.list[i].scale);
+    }
+    frame_end(b, at);
+}
+
+static void write_live(daemon_t *d, buf_t *b) {
+    size_t at = frame_begin(b, 'L');
+    buf_i64(b, d->sample.t);
+    size_t n = d->sample.n < 65535 ? d->sample.n : 65535;
+    buf_u16(b, (uint16_t)n);
+    for (size_t i = 0; i < n; i++) {
+        int64_t v = d->sample.vals[i];
+        buf_i32(b, v == MISSING ? PROTO_NONE : clamp32(v));
+    }
+    frame_end(b, at);
+}
+
+static void send_error(client_t *c, const char *msg) {
+    size_t at = frame_begin(&c->out, 'E');
+    buf_cstr(&c->out, msg);
+    frame_end(&c->out, at);
+}
+
+/* Returns NULL on success or an error name (sent as an E frame). */
+static const char *handle(daemon_t *d, client_t *c, uint8_t ty, const uint8_t *payload, size_t len) {
+    rd_t r = rd_init(payload, len);
+    switch (ty) {
+    case 'i': {
+        size_t at = frame_begin(&c->out, 'I');
+        buf_bytes(&c->out, d->info.p, d->info.len);
+        frame_end(&c->out, at);
+        return NULL;
+    }
+    case 's':
+        c->subscribed = true;
+        write_directory(d, &c->out);
+        c->dir_gen = d->reg.generation;
+        if (d->sample.t != 0) write_live(d, &c->out);
+        return NULL;
+    case 'q': {
+        int64_t start, stop;
+        uint32_t step;
+        uint16_t n;
+        if (rd_i64(&r, &start) || rd_i64(&r, &stop) || rd_u32(&r, &step) || rd_u16(&r, &n)) return "Corrupt";
+        if (step < 1) step = 1;
+        /* Zig computes stop - start unchecked: an extreme range panics it */
+        if (!SANE_TIME(start) || !SANE_TIME(stop) || stop <= start || div_floor(stop - start, step) > 200000)
+            return "BadRange";
+        /* bound the response (16 bytes per bucket per series) by the
+         * protocol's 16 MiB frame limit before allocating anything */
+        if ((uint64_t)div_floor(stop - start + step - 1, step) * n > 1000000) return "TooLarge";
+        str_t *names = xmalloc(((size_t)n + 1) * sizeof *names);
+        for (uint16_t i = 0; i < n; i++)
+            if (rd_str16(&r, &names[i])) {
+                free(names);
+                return "Corrupt";
+            }
+        result_t res;
+        db_query(&d->db, names, n, start, stop, step, &res);
+        encode_result(&c->out, &res);
+        result_free(&res);
+        free(names);
+        return NULL;
+    }
+    case 'j': {
+        int64_t since = 0;
+        if (rd_i64(&r, &since)) since = 0;
+        size_t at = frame_begin(&c->out, 'J');
+        if (d->jobs) tracker_json(d->jobs, &c->out, since);
+        else buf_cstr(&c->out, "{\"live\":[],\"done\":[]}");
+        frame_end(&c->out, at);
+        return NULL;
+    }
+    case 'k': {
+        str_t key;
+        if (rd_str16(&r, &key)) return "Corrupt";
+        if (!d->jobs) return "NoJobs";
+        result_t res;
+        if (tracker_series(d->jobs, key, &res)) return "NotFound";
+        encode_result(&c->out, &res);
+        result_free(&res);
+        return NULL;
+    }
+    default:
+        return "UnknownRequest";
+    }
+}
+
+static void read_client(daemon_t *d, client_t *c) {
+    uint8_t buf[16384];
+    for (;;) {
+        ssize_t n = read(c->fd, buf, sizeof buf);
+        if (n == 0) {
+            c->dead = true;
+            return;
+        }
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EINTR) break;
+            c->dead = true;
+            return;
+        }
+        buf_bytes(&c->in, buf, (size_t)n);
+        if (c->in.len > (1u << 20)) {
+            c->dead = true;
+            return;
+        }
+    }
+    size_t start = 0;
+    while (c->in.len - start >= 4) {
+        uint32_t len = rd_le32(c->in.p + start);
+        if (len == 0 || len > (1u << 20)) {
+            c->dead = true;
+            return;
+        }
+        if (c->in.len - start < 4 + (size_t)len) break;
+        const char *err = handle(d, c, c->in.p[start + 4], c->in.p + start + 5, len - 1);
+        if (err) send_error(c, err);
+        start += 4 + (size_t)len;
+    }
+    memmove(c->in.p, c->in.p + start, c->in.len - start);
+    c->in.len -= start;
+    flush_client(c);
+}
+
+static void retry_listeners(daemon_t *d) {
+    for (size_t i = 0; i < d->pending_listen.n;) {
+        if (listen_tcp(&d->server, d->pending_listen.v[i]) == 0) {
+            eprint("vitals: now listening on %s\n", d->pending_listen.v[i]);
+            free(d->pending_listen.v[i]);
+            d->pending_listen.v[i] = d->pending_listen.v[--d->pending_listen.n];
+        } else {
+            i++;
+        }
+    }
+}
+
+static void tick(daemon_t *d, int64_t t) {
+    uint64_t t0 = mono_ns();
+    sample_reset(&d->sample, d->reg.n, t);
+    collector_sample(d->col, &d->sample);
+    if (d->plug) plug_sample(d->plug, &d->sample);
+    if (d->jobs) tracker_tick(d->jobs, t, d->col);
+    if (db_append(&d->db, t, d->sample.vals, d->sample.n)) eprint("vitals: tick failed: append\n");
+    d->sample_ns_total += mono_ns() - t0;
+    d->ticks++;
+    if (d->pending_listen.n > 0 && mono_ns() - d->last_listen_try_ns >= 30000000000ULL) {
+        d->last_listen_try_ns = mono_ns();
+        retry_listeners(d);
+    }
+    if (mono_ns() - d->last_info_ns > 60000000000ULL) {
+        build_info(d);
+        d->last_info_ns = mono_ns();
+    }
+    for (size_t i = 0; i < d->server.nclients; i++) {
+        client_t *c = d->server.clients[i];
+        if (!c->subscribed || c->dead) continue;
+        if (c->dir_gen != d->reg.generation) {
+            write_directory(d, &c->out);
+            c->dir_gen = d->reg.generation;
+        }
+        write_live(d, &c->out);
+        flush_client(c);
+    }
+    reap(&d->server);
+}
+
+static int run(daemon_t *d) {
+    int64_t now = now_s();
+    int rc = db_recover(&d->db, now);
+    if (rc) {
+        eprint("vitals: WAL recovery failed: %s\n", strerror(-rc));
+        return -1;
+    }
+    rc = listen_unix(&d->server, d->cfg->socket);
+    if (rc) {
+        eprint("vitals: cannot listen on %s: %s\n", d->cfg->socket, rc == -2 ? "AlreadyRunning" : strerror(errno));
+        if (rc == -2) return -1;
+    }
+    for (size_t i = 0; i < d->cfg->listen.n; i++) {
+        if (listen_tcp(&d->server, d->cfg->listen.v[i]) != 0) {
+            eprint("vitals: cannot listen on %s: %s; retrying every 30 s\n", d->cfg->listen.v[i], strerror(errno));
+            strv_push(&d->pending_listen, d->cfg->listen.v[i]);
+        }
+    }
+    d->last_listen_try_ns = mono_ns();
+    /* prime rate counters */
+    sample_reset(&d->sample, d->reg.n, now);
+    collector_sample(d->col, &d->sample);
+    build_info(d);
+    d->last_info_ns = mono_ns();
+    const int64_t iv = (int64_t)d->cfg->interval * 1000000000LL;
+    int64_t next_ns = div_floor(now_ns(), iv) * iv + iv;
+    struct pollfd pfds[16 + MAX_CLIENTS];
+    while (!daemon_stopping()) {
+        int64_t wait_ns = next_ns - now_ns();
+        if (wait_ns <= 0) {
+            tick(d, div_floor(next_ns, 1000000000LL));
+            next_ns += iv;
+            int64_t behind = now_ns() - next_ns;
+            if (behind > 0) next_ns += div_floor(behind, iv) * iv + iv;
+            continue;
+        }
+        size_t np = 0;
+        for (size_t i = 0; i < d->server.n; i++) pfds[np++] = (struct pollfd){d->server.fds[i], POLLIN, 0};
+        for (size_t i = 0; i < d->server.nclients; i++) {
+            client_t *c = d->server.clients[i];
+            pfds[np++] = (struct pollfd){c->fd, (short)(POLLIN | (c->out.len ? POLLOUT : 0)), 0};
+        }
+        int64_t ms = wait_ns / 1000000 + 1;
+        if (ms > 1000) ms = 1000;
+        int n = poll(pfds, (nfds_t)np, (int)ms);
+        if (n <= 0) continue;
+        size_t nl = d->server.n;
+        for (size_t i = 0; i < nl; i++)
+            if (pfds[i].revents & POLLIN) server_accept(&d->server, pfds[i].fd, d->server.tcp[i]);
+        /* clients accepted above are not in pfds; only walk the polled ones */
+        for (size_t i = nl; i < np; i++) {
+            client_t *c = d->server.clients[i - nl];
+            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) read_client(d, c);
+            if (pfds[i].revents & POLLOUT) flush_client(c);
+        }
+        reap(&d->server);
+    }
+    db_sync(&d->db);
+    return 0;
+}
+
+int daemon_main(config_t *cfg) {
+    install_signals();
+    daemon_t *d = xcalloc(1, sizeof *d);
+    d->cfg = cfg;
+    d->lock_fd = -1;
+    hostname_short(d->host, sizeof d->host);
+    mkdirp(cfg->data_dir);
+    char p[1100];
+    snprintf(p, sizeof p, "%s/lock", cfg->data_dir);
+    d->lock_fd = open(p, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (d->lock_fd < 0 || flock(d->lock_fd, LOCK_EX | LOCK_NB) != 0) {
+        eprint("vitals: another daemon already uses %s\n", cfg->data_dir);
+        if (d->lock_fd >= 0) close(d->lock_fd);
+        free(d);
+        return 1;
+    }
+    db_init(&d->db, cfg->data_dir, cfg->tiers, &d->reg);
+    d->db.sync_every_ns = (uint64_t)cfg->fsync_seconds * 1000000000ULL;
+    d->col = collector_new(&d->reg);
+    if (cfg->plug.url[0]) d->plug = plug_new(&cfg->plug, &d->reg);
+    if (IS_LINUX && cfg->jobs) d->jobs = tracker_new(cfg, d->col);
+    eprint("vitals: daemon on %s: %zu series, data in %s, socket %s\n", d->host, d->reg.n, cfg->data_dir, cfg->socket);
+    int rc = run(d);
+    if (rc == 0)
+        eprint("vitals: stopping after %llu samples (avg %llu us/sample)\n", (unsigned long long)d->ticks,
+               (unsigned long long)(d->ticks ? d->sample_ns_total / d->ticks / 1000 : 0));
+    db_sync(&d->db);
+    if (d->jobs) tracker_free(d->jobs);
+    if (d->plug) plug_free(d->plug);
+    server_free(&d->server);
+    collector_free(d->col);
+    db_free(&d->db);
+    reg_free(&d->reg);
+    sample_free(&d->sample);
+    buf_free(&d->info);
+    strv_free(&d->pending_listen);
+    close(d->lock_fd);
+    free(d);
+    return rc ? 1 : 0;
+}
