@@ -447,11 +447,11 @@ pub const Daemon = struct {
                 const stop = try r.int(i64);
                 const step = @max(try r.int(u32), 1);
                 const n = try r.int(u16);
-                if (stop <= start or @divFloor(stop - start, step) > 200_000) return error.BadRange;
                 var names: std.ArrayList([]const u8) = .empty;
                 defer names.deinit(d.gpa);
                 var i: usize = 0;
                 while (i < n) : (i += 1) try names.append(d.gpa, try proto.readStr16(&r));
+                try checkQuery(start, stop, step, names.items);
                 var res = try d.db.query(names.items, start, stop, step);
                 defer res.deinit();
                 try proto.encodeResult(&cl.out, &res);
@@ -475,6 +475,39 @@ pub const Daemon = struct {
         }
     }
 };
+
+/// Validate a client's query before any arithmetic on it. Every field comes
+/// from the socket or the TCP port, so extreme times must not overflow, and
+/// the answer must fit in one frame rather than allocate without bound.
+pub fn checkQuery(start: i64, stop: i64, step: u32, names: []const []const u8) !void {
+    if (!sys.saneTime(start) or !sys.saneTime(stop) or stop <= start) return error.BadRange;
+    const span: u64 = @intCast(stop - start);
+    if (span / @max(step, 1) > 200_000) return error.BadRange;
+    const nb = std.math.divCeil(u64, span, @max(step, 1)) catch unreachable;
+    // 'R' frame: type, start, step, nb, tier, count, then per series its
+    // name, scale and 16 bytes per bucket
+    var size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
+    for (names) |nm| size += 2 + nm.len + 4 + nb * 16;
+    if (size > proto.max_frame) return error.TooLarge;
+}
+
+test "checkQuery rejects extreme or oversized ranges" {
+    const t = std.testing;
+    const names = [_][]const u8{ "cpu", "mem.used" };
+    try checkQuery(1_800_000_000, 1_800_003_600, 1, &names);
+    // regression: stop - start overflowed i64 and stopped the daemon
+    try t.expectError(error.BadRange, checkQuery(std.math.minInt(i64), std.math.maxInt(i64), 1, &names));
+    try t.expectError(error.BadRange, checkQuery(std.math.minInt(i64), 0, std.math.maxInt(u32), &names));
+    try t.expectError(error.BadRange, checkQuery(0, std.math.maxInt(i64), std.math.maxInt(u32), &names));
+    try t.expectError(error.BadRange, checkQuery(5, 5, 1, &names));
+    try t.expectError(error.BadRange, checkQuery(0, 200_001, 1, &names));
+    try checkQuery(0, 200_000, 1, names[0..1]);
+    // 80 series of 200 000 buckets would be a 256 MB answer
+    var many: [80][]const u8 = undefined;
+    @memset(&many, "x");
+    try t.expectError(error.TooLarge, checkQuery(0, 200_000, 1, &many));
+    try checkQuery(0, 3600, 1, &many);
+}
 
 pub fn main(gpa: Allocator, cfg: *config.Config) !void {
     installSignals();
