@@ -389,6 +389,51 @@ export function utf8(s: string): Uint8Array {
 export function fromUtf8(b: Uint8Array): string {
   return dec.decode(b);
 }
+/** Decode bytes as the Zig TUI shows them: each byte of an invalid or
+ * truncated sequence becomes one U+FFFD (term.Screen.text). */
+export function zdec(b: Uint8Array): string {
+  let ascii = true;
+  for (let i = 0; i < b.length; i++)
+    if (b[i]! >= 0x80) {
+      ascii = false;
+      break;
+    }
+  if (ascii) return Buffer.from(b.buffer, b.byteOffset, b.length).toString("latin1");
+  let out = "";
+  let i = 0;
+  while (i < b.length) {
+    const c0 = b[i]!;
+    let cp = 0xfffd;
+    let l = 1;
+    const sl = c0 < 0x80 ? 1 : (c0 & 0xe0) === 0xc0 ? 2 : (c0 & 0xf0) === 0xe0 ? 3 : (c0 & 0xf8) === 0xf0 ? 4 : 0;
+    if (sl === 1) cp = c0;
+    else if (sl > 1 && i + sl <= b.length) {
+      let v = sl === 2 ? c0 & 0x1f : sl === 3 ? c0 & 0x0f : c0 & 0x07;
+      let ok = true;
+      for (let k = 1; k < sl; k++) {
+        const cb = b[i + k]!;
+        if ((cb & 0xc0) !== 0x80) {
+          ok = false;
+          break;
+        }
+        v = (v << 6) | (cb & 0x3f);
+      }
+      if (ok) {
+        if (sl === 2 && v < 0x80) ok = false;
+        else if (sl === 3 && (v < 0x800 || (v >= 0xd800 && v <= 0xdfff))) ok = false;
+        else if (sl === 4 && (v < 0x10000 || v > 0x10ffff)) ok = false;
+      }
+      if (ok) {
+        cp = v;
+        l = sl;
+      }
+    }
+    out += String.fromCodePoint(cp);
+    i += l;
+  }
+  return out;
+}
+
 export function byteLen(s: string): number {
   return Buffer.byteLength(s, "utf8");
 }

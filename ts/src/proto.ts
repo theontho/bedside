@@ -165,6 +165,9 @@ export class Conn {
   private start = 0;
   closed = false;
   error: Error | null = null;
+  /** Bytes received so far, and a callback on any data or close (TUI loop). */
+  rx = 0;
+  notify: (() => void) | null = null;
   private wake: ((data: boolean) => void) | null = null;
 
   private constructor(public sock: net.Socket) {
@@ -228,6 +231,7 @@ export class Conn {
     }
     this.buf.set(d, this.len);
     this.len += d.length;
+    this.rx += d.length;
     this.kick(true);
   }
 
@@ -240,6 +244,7 @@ export class Conn {
     const w = this.wake;
     this.wake = null;
     w?.(data);
+    this.notify?.();
   }
 
   send(data: Uint8Array): void {
