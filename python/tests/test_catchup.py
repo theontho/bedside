@@ -731,6 +731,27 @@ class FleetTest(Saved):
         f.close()
         self.assertIsNone(f.hosts[1].res)
 
+    def test_top_process(self) -> None:
+        f = fleet.Fleet([config.Host("gpu-box", "/nonexistent")])
+        fake_fleet_host(f, 0)
+        h = f.hosts[0]
+        fleet.on_top(h, b"sort=cpu\nkeys=cpu,mem\nprocs=9\nwindow=2.00\n\n42\troot\t87.6\t4096\t-\t-\t-\t-\t-\tollama\t\n")
+        self.assertEqual((h.top_name, h.top_cpu), ("ollama", 87.6))
+        s = Screen()
+        s.resize(100, 12)
+        fleet.draw(f, s, "")
+        self.assertTrue(screen_has(s, "top ollama 88%"))
+        A.privacy = 2
+        s.clear()
+        fleet.draw(f, s, "")
+        self.assertFalse(screen_has(s, "ollama"))
+        self.assertTrue(screen_has(s, "top 88%"))
+        # a hostile name over 32 bytes keeps whole codepoints within 32 bytes
+        fleet.on_top(h, ("\n\n1\tu\t1\t1\t-\t-\t-\t-\t-\t" + "é" * 40 + "\t\n").encode())
+        self.assertEqual(h.top_name, "é" * 16)
+        fleet.on_top(h, b"\n\n")
+        self.assertEqual(h.top_name, "")
+
     def test_fleet_click_wheel_keys(self) -> None:
         app = fake_app()
         for i in range(1, 30):

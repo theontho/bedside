@@ -118,7 +118,8 @@ def proc_args2_raw(pid: int) -> bytes | None:
     mib = (c_int * 3)(1, 49, pid)
     if sysctl(mib, 3, _args_buf, byref(ln), None, 0) != 0:
         return None
-    return bytes(_args_buf.raw[:ln.value])
+    # string_at copies only what was written (.raw would copy all 256 KiB)
+    return C.string_at(_args_buf, min(ln.value, 256 * 1024))
 
 
 PROCESSOR_CPU_LOAD_INFO = 2

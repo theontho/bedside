@@ -523,6 +523,8 @@ class Scanner:
         budget = self.fd_budget
         open_fds = self.open_fds
         rate = 1.0 / dt if dt > 0 else 0.0
+        # (process, CPU ticks since the last scan) for the energy split
+        shares: list[tuple[Proc, int]] = []
         for name in names:
             if not ("0" <= name[:1] <= "9"):
                 continue
@@ -587,6 +589,7 @@ class Scanner:
                     dtk = 0
                 total_dticks += dtk
                 p.cpu = f32(dtk / 100.0 * rate * 100)
+                shares.append((p, dtk))
             # storage I/O: readable for our own processes only; a denied
             # process is not retried. /proc/<pid>/io costs as much as stat,
             # so a process that used no CPU since the last scan (it cannot
@@ -622,12 +625,8 @@ class Scanner:
         self.open_fds = max(open_fds, 0)
         # energy estimate: package power split by each process's CPU time
         if cpu_w is not None and total_dticks > 0 and dt > 0:
-            for p in lst:
-                o = prev.get(p.pid)
-                cur = nxt.get(p.pid)
-                if o is not None and cur is not None and o[_START] == cur[_START]:
-                    share = max(cur[_CPU] - o[_CPU], 0) / total_dticks
-                    p.watts = f32(share * cpu_w)
+            for p, dtk in shares:
+                p.watts = f32(dtk / total_dticks * cpu_w)
 
     def _scan_mac(self, dt: float) -> None:
         d = self._d
