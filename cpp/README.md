@@ -25,7 +25,7 @@ make -j4        # build/vitals-cpp (-O2, stripped; -Wall -Wextra -Werror -Wshado
 make debug      # build/vitals-cpp-debug (-O0 -g)
 make asan       # build/vitals-cpp-asan, the whole program with ASan + UBSan
 make test       # unit tests (tests/*.cpp) built with ASan + UBSan
-make check      # tests plus short WAL, parser and chunk fuzz passes under the sanitizers
+make check      # tests plus short WAL, parser, xz and chunk fuzz passes under the sanitizers
 ```
 
 Platform files are picked by name: `*_macos.cpp` builds on macOS only,
@@ -42,7 +42,17 @@ vitals-cpp status | fsck
 vitals-cpp summary --since 7d [--json]
 vitals-cpp jobs [--since 7d] [--by label|as|repo] [--json]
 vitals-cpp export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
+vitals-cpp import-host-telemetry DIR [--data DIR]
 ```
+
+The TUI has the sensors and process panels (keys `c`/`m`/`d`/`n`/`e` sort
+the process list, ↑↓ PgUp/PgDn scroll it, `o` toggles them), mouse and
+touch input (SGR mouse modes 1000/1002/1006, only on a terminal; clicks act
+on release; the wheel scrolls 3 rows in the host view and one card row in
+the fleet) and a narrow, scrollable host page. `--no-mouse` or `mouse =
+false` in the config leaves the terminal's own selection alone. For dumps,
+`--scroll N` scrolls the page and `--keys` takes SGR mouse reports as well as
+keys.
 
 `--listen` (as in vitals-c) replaces `[api] listen` from the config, so a
 second daemon can serve its own port without changing the shared config.
@@ -51,12 +61,15 @@ second daemon can serve its own port without changing the shared config.
 Development commands, not in the usage text: `chunk-stats FILE`,
 `recode IN OUT`, `rebuild-rollups SRC DST`, `fuzz-chunks --from DATA [-n N] [--seed S]`,
 `fuzz-wal [-n N] [--seed S]`, `fuzz-parsers [-n N] [--seed S]`,
+`fuzz-xz [--from DIR] [-n N] [--seed S]` (mutated xz archives),
 `bench-sample [-n N] [--sleep-ms MS]`, `bench-jobs`, and
 `--dump WxH [--zoom N] [--jobs] [--fleet]` / `--dump-ansi WxH` for the TUI.
 
-`import-host-telemetry` is not ported: it needs an xz decoder, and the port
-takes no third-party code. It prints a message and exits 2; use the Zig
-binary for imports.
+`import-host-telemetry` has its own xz/LZMA2 decoder (`src/xz.cpp`, no
+third-party code). It is a port of the decoder Zig 0.17's standard library
+has, so the same archives give the same text and the same errors: block
+checks are skipped, not verified, and input that ends inside a block's check
+field ends the text there, as in Zig.
 
 ## Error handling
 

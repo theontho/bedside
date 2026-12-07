@@ -179,6 +179,16 @@ size_t Nvml::process_util(size_t i, std::span<NvmlProcessUtil> out) {
     return n;
 }
 
+std::string_view Nvml::maps_path(std::string_view line) {
+    size_t i = 0;
+    for (int k = 0; k < 5; k++) {
+        while (i < line.size() && line[i] == ' ') i++;
+        while (i < line.size() && line[i] != ' ') i++;
+    }
+    while (i < line.size() && line[i] == ' ') i++;
+    return line.substr(i);
+}
+
 size_t Nvml::page_out_init_memory() {
 #if VITALS_LINUX
     auto maps = read_file("/proc/self/maps");
@@ -188,18 +198,8 @@ size_t Nvml::page_out_init_memory() {
     Lines it(*maps);
     while (auto line = it.next()) {
         // fields: range perms offset dev inode [path]
-        Split f(*line, ' ');
-        std::string_view range, path;
-        size_t k = 0;
-        while (auto tok = f.next()) {
-            if (tok->empty()) continue;
-            if (k == 0) range = *tok;
-            if (k == 5) {
-                path = *tok;
-                break;
-            }
-            k++;
-        }
+        const std::string_view range = line->substr(0, line->find(' '));
+        const std::string_view path = maps_path(*line);
         if (range.empty()) continue;
         auto dash = range.find('-');
         if (dash == std::string_view::npos) continue;

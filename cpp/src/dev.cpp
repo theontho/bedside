@@ -7,6 +7,8 @@
 #include <unistd.h>
 
 #include "collect.hpp"
+#include "import.hpp"
+#include "xz.hpp"
 #include "db.hpp"
 #include "json.hpp"
 #include "proto.hpp"
@@ -334,6 +336,38 @@ int dev_fuzz_parsers(uint64_t iters, uint64_t seed) {
         }
     }
     out("{} parser inputs: {} frames, {} configs, {} JSON documents accepted, 0 crashes\n", iters, ok[0], ok[1], ok[2]);
+    out_flush();
+    return 0;
+}
+
+int dev_fuzz_xz(const std::optional<std::string>& from, uint64_t iters, uint64_t seed) {
+    Rng rng{seed};
+    // seeds: a small CRC32-checked archive (python lzma) plus the .htz
+    // files of --from DIR (a host-telemetry tier directory)
+    std::vector<std::string> seeds;
+    seeds.emplace_back(
+        "\xfd\x37\x7a\x58\x5a\x00\x00\x01\x69\x22\xde\x36\x02\x00\x21\x01\x16\x00\x00\x00\x74\x2f\xe5\xa3\xe0\x01\x49\x00\x69\x5d\x00\x11\x9a\x0a\x83\x10\x45\x4a\xa1\xc6\x89\x4a\x95\x11\x3d\x85\x39\xaa\xa2\x27\x52\x3e\x3b\x15\x07\x0d\x22\x45\xcd\x16\x8a\x9b\x31\x09\x4e\x18\x1c\x9b\xe3\x0c\xa6\xb6\xf3\x2c\x84\x31\xce\xaf\xf0\x81\xcb\x95\x98\x6c\xc1\x86\x32\x0b\x42\x72\xdd\x91\x3e\x54\x16\xb8\x3b\xb6\x99\xa0"
+        "\xa0\x16\xea\x44\x0e\x47\x75\x1c\x83\x17\xd7\x1c\x61\x17\x37\x66\xac\x5d\x71\x1d\x25\xfb\xf8\x37\x31\x02\x99\x7a\x8e\x97\xfb\xe9\x0c\x62\xc0\x00\x00\x00\x00\x00\x18\x89\x1b\xca\x00\x01\x81\x01\xca\x02\x00\x00\x1c\xe0\xad\x31\x3e\x30\x0d\x8b\x02\x00\x00\x00\x00\x01\x59\x5a",
+        168);
+    if (from)
+        if (auto names = list_dir(*from))
+            for (const std::string& n : *names)
+                if (n.ends_with(".htz"))
+                    if (auto d = read_file(*from + "/" + n, size_t{4} << 20)) seeds.push_back(std::move(*d));
+    size_t ok = 0, tables = 0;
+    std::string b;
+    for (uint64_t it = 0; it < iters; it++) {
+        b = seeds[it % seeds.size()];
+        // half the inputs keep the stream and block headers (24 bytes) so
+        // the LZMA2 data and the index are what gets exercised
+        mutate(rng, b, rng.below(2) == 0 ? 24 : 0);
+        if (rng.below(8) == 0) b.resize(rng.below(b.size() + 1));
+        auto x = xz_decode(b);
+        if (!x) continue;
+        ok++;
+        if (import_ht::parse_table(*x, true)) tables++;
+    }
+    out("{} xz inputs from {} seeds: {} decoded, {} parsed as archives, 0 crashes\n", iters, seeds.size(), ok, tables);
     out_flush();
     return 0;
 }

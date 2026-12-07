@@ -60,6 +60,9 @@ public:
     // nvmlInit touches ~18 MiB of libnvidia-ml's .bss and never reads it
     // again: MADV_PAGEOUT those anonymous mappings (Linux 5.4+). Bytes advised.
     static size_t page_out_init_memory();
+    // The path of a /proc/self/maps line: everything after the five fields
+    // (address, perms, offset, dev, inode), spaces included.
+    static std::string_view maps_path(std::string_view line);
 
     struct Fns;
 

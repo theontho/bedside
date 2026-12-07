@@ -1,5 +1,6 @@
 // AMD GPUs through amdgpu sysfs (port of the AMD part of collect_linux.zig).
 #include "collect_linux.hpp"
+#include "sensors.hpp"
 
 #if VITALS_LINUX
 #include <fcntl.h>
@@ -89,6 +90,16 @@ void Amd::sample(Sample& s) {
 void Amd::info(std::string& out) const {
     for (size_t i = 0; i < gpus_.size(); i++)
         out += std::format("gpu.a{}={}\n", i, gpus_[i].apu ? "Radeon (integrated)" : "Radeon");
+}
+
+void Amd::sensor_list(std::string& out, const Registry& reg, const Sample& s) const {
+    for (const auto& a : gpus_) {
+        if (!a.apu) continue;
+        sensors::write_row(out, "power", "APU package", "W", sval(reg, s, a.ids[5]), std::nullopt);
+        sensors::write_row(out, "power", "APU CPU", "W", sval(reg, s, a.ids[6]), std::nullopt);
+        sensors::write_row(out, "power", "APU SoC", "W", sval(reg, s, a.ids[7]), std::nullopt);
+        sensors::write_row(out, "power", "APU GFX", "W", sval(reg, s, a.ids[8]), std::nullopt);
+    }
 }
 
 }  // namespace vitals

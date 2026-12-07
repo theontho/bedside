@@ -256,6 +256,100 @@ Result<> rollup_into(Scratch& s, const std::string& root, const Tier& tier, int6
     return write_atomic(dir, std::format("{}.vch", cstart), bytes);
 }
 
+namespace {
+
+// Fold bs into the rollup columns of the chunk at cstart, replacing every
+// bucket it has data for; whether any bucket received data.
+bool combine(std::span<int64_t> const cols[4], std::vector<double>& sums, std::vector<bool>& hit, size_t slots,
+             int64_t cstart, uint32_t interval, const BucketSeries& bs, uint32_t to_scale) {
+    const int64_t cend = cstart + static_cast<int64_t>(slots) * interval;
+    std::fill(sums.begin(), sums.end(), 0.0);
+    std::fill(hit.begin(), hit.end(), false);
+    bool touched = false;
+    if (!sane_time(bs.start)) return false;
+    for (size_t i = 0; i < bs.n.size(); i++) {
+        const int64_t n = bs.n[i];
+        if (n <= 0) continue;
+        const int64_t t = bs.start + static_cast<int64_t>(i) * bs.interval;
+        if (t < cstart || t >= cend) continue;
+        const auto b = static_cast<size_t>(div_floor(t - cstart, interval));
+        if (!hit[b]) {
+            hit[b] = true;
+            cols[kColN][b] = 0;
+            cols[kColMin][b] = INT64_MAX;
+            cols[kColMax][b] = INT64_MIN;
+        }
+        cols[kColN][b] = sat_add(cols[kColN][b], n);
+        cols[kColMin][b] = std::min(cols[kColMin][b], rescale(bs.min[i], bs.scale, to_scale));
+        cols[kColMax][b] = std::max(cols[kColMax][b], rescale(bs.max[i], bs.scale, to_scale));
+        sums[b] += static_cast<double>(rescale(bs.avg[i], bs.scale, to_scale)) * static_cast<double>(n);
+        touched = true;
+    }
+    for (size_t b = 0; b < slots; b++)
+        if (hit[b]) cols[kColAvg][b] = f2i(sums[b] / static_cast<double>(cols[kColN][b]));
+    return touched;
+}
+
+}  // namespace
+
+Result<> merge_buckets(Scratch& s, const std::string& root, const Tier& tier, std::span<const BucketSeries> in) {
+    if (in.empty()) return {};
+    const std::string dir = tier_dir(root, tier.name);
+    if (auto r = mkdirp(dir); !r) return r;
+    int64_t lo = INT64_MAX, hi = INT64_MIN;
+    for (const BucketSeries& bs : in) {
+        if (bs.n.empty() || !sane_time(bs.start)) continue;
+        lo = std::min(lo, tier.chunk_start(bs.start));
+        hi = std::max(hi, tier.chunk_start(sat_add(bs.start, sat_mul(static_cast<int64_t>(bs.n.size() - 1), bs.interval))));
+    }
+    if (lo > hi) return {};
+    const uint32_t slots = tier.slots();
+    std::vector<int64_t> colbuf(4 * size_t{slots}, kMissing);
+    std::span<int64_t> cols[4];
+    for (size_t k = 0; k < 4; k++) cols[k] = std::span<int64_t>(colbuf).subspan(k * slots, slots);
+    std::array<std::span<const int64_t>, 4> ccols;
+    for (size_t k = 0; k < 4; k++) ccols[k] = cols[k];
+    std::vector<double> sums(slots);
+    std::vector<bool> hit(slots), used(in.size());
+    for (int64_t cstart = lo; cstart <= hi; cstart += tier.chunk_secs) {
+        std::string old_data;
+        std::optional<ChunkReader> old;
+        if (auto d = read_chunk(dir, cstart)) {
+            old_data = std::move(*d);
+            auto cr = ChunkReader::open(old_data);
+            if (!cr || cr->slots != slots || cr->interval != tier.interval || cr->start != cstart || cr->kind != ChunkKind::Rollup)
+                preserve_corrupt(dir, cstart);
+            else
+                old = *cr;
+        }
+        ChunkWriter w(s, ChunkKind::Rollup, cstart, tier.interval, slots);
+        std::fill(used.begin(), used.end(), false);
+        bool any = false;
+        if (old) {
+            while (auto e = old->next()) {
+                if (!decode_entry(*e, cols, s)) continue;
+                for (size_t i = 0; i < in.size(); i++)
+                    if (!used[i] && in[i].name == e->name) {
+                        used[i] = true;
+                        combine(cols, sums, hit, slots, cstart, tier.interval, in[i], e->scale);
+                    }
+                if (auto r = w.add(e->name, e->scale, ccols); !r) return r;
+                any = true;
+            }
+        }
+        for (size_t i = 0; i < in.size(); i++) {
+            if (used[i]) continue;
+            std::ranges::fill(colbuf, kMissing);
+            if (!combine(cols, sums, hit, slots, cstart, tier.interval, in[i], in[i].scale)) continue;
+            if (auto r = w.add(in[i].name, in[i].scale, ccols); !r) return r;
+            any = true;
+        }
+        if (!any) continue;
+        if (auto r = write_atomic(dir, std::format("{}.vch", cstart), w.finish()); !r) return r;
+    }
+    return {};
+}
+
 // ------------------------------------------------------------------ queries
 
 void Agg::add_raw(int64_t v) {

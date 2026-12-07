@@ -2,6 +2,7 @@
 // fuzz-chunks, fuzz-wal, fuzz-parsers, bench-sample.
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include "config.hpp"
@@ -14,6 +15,8 @@ int dev_fuzz_chunks(const std::optional<std::string>& from, const std::optional<
 int dev_fuzz_wal(uint64_t iters, uint64_t seed);
 // Mutated 'R' payloads, config texts and JSON documents.
 int dev_fuzz_parsers(uint64_t iters, uint64_t seed);
+// Mutated xz archives through the decoder and the archive parser.
+int dev_fuzz_xz(const std::optional<std::string>& from, uint64_t iters, uint64_t seed);
 int dev_bench_sample(size_t n, unsigned pause_ms);
 
 }  // namespace vitals

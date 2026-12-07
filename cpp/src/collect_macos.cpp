@@ -39,6 +39,7 @@
 #include "darwin_mac.hpp"
 #include "fs.hpp"
 #include "parse.hpp"  // agent_kind, shared with the Linux collector
+#include "sensors.hpp"
 
 namespace vitals {
 
@@ -234,6 +235,69 @@ public:
         return v;
     }
 
+    // The key at `index` (0 .. key_count), for enumeration.
+    std::optional<uint32_t> key_at(uint32_t index) const {
+        SmcKeyData in;
+        in.data8 = 8;
+        in.data32 = index;
+        auto out = call(in);
+        if (!out) return std::nullopt;
+        return out->key;
+    }
+
+    // Number of keys ('#KEY', big-endian ui32).
+    uint32_t key_count() const {
+        auto inf = key_info(fourcc("#KEY"));
+        if (!inf) return 0;
+        SmcKeyData in;
+        in.key = fourcc("#KEY");
+        in.info_size = (*inf)[0];
+        in.info_type = (*inf)[1];
+        in.data8 = 5;
+        auto out = call(in);
+        if (!out) return 0;
+        return uint32_t(out->bytes[0]) << 24 | uint32_t(out->bytes[1]) << 16 | uint32_t(out->bytes[2]) << 8 | out->bytes[3];
+    }
+
+    static bool numeric_type(SmcInfo info) {
+        switch (info[1]) {
+        case fourcc("flt "): return info[0] == 4;
+        case fourcc("sp78"):
+        case fourcc("fpe2"):
+        case fourcc("ui16"): return info[0] == 2;
+        case fourcc("ui8 "): return info[0] == 1;
+        case fourcc("ui32"): return info[0] == 4;
+        default: return false;
+        }
+    }
+
+    // Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78'
+    // (Intel temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'.
+    std::optional<double> read_value(uint32_t key, SmcInfo info) const {
+        if (!numeric_type(info)) return std::nullopt;
+        if (info[1] == fourcc("flt ")) {
+            auto f = read_float(key, info);
+            if (!f) return std::nullopt;
+            return double(*f);
+        }
+        SmcKeyData in;
+        in.key = key;
+        in.info_size = info[0];
+        in.info_type = info[1];
+        in.data8 = 5;
+        auto out = call(in);
+        if (!out) return std::nullopt;
+        const uint8_t* b = out->bytes;
+        switch (info[1]) {
+        case fourcc("sp78"): return double(int16_t(uint16_t(b[0] << 8 | b[1]))) / 256;
+        case fourcc("fpe2"): return double(uint16_t(b[0] << 8 | b[1])) / 4;
+        case fourcc("ui8 "): return double(b[0]);
+        case fourcc("ui16"): return double(uint16_t(b[0] << 8 | b[1]));
+        case fourcc("ui32"): return double(uint32_t(b[0]) << 24 | uint32_t(b[1]) << 16 | uint32_t(b[2]) << 8 | b[3]);
+        default: return std::nullopt;
+        }
+    }
+
 private:
     explicit Smc(IOConn c) : conn_(std::move(c)) {}
     std::optional<SmcKeyData> call(const SmcKeyData& in) const {
@@ -322,6 +386,7 @@ public:
     explicit MacCollector(Registry& reg);
     Result<> sample(Sample& s) override;
     void info(std::string& out) override;
+    void sensor_list(std::string& out, const Sample& s) override;
     void profile(bool enable, size_t n) override;
 
 private:
@@ -335,6 +400,13 @@ private:
                         proto_chars = cfstr("Protocol Characteristics"), phys_ic = cfstr("Physical Interconnect"),
                         perf = cfstr("PerformanceStatistics"), gin = cfstr("In use system memory"),
                         galloc = cfstr("Alloc system memory");
+        // battery details for the sensors panel
+        CF<CFStringRef> voltage = cfstr("Voltage"), amperage = cfstr("Amperage"), cycles = cfstr("CycleCount"),
+                        design_cycles = cfstr("DesignCycleCount9C"), to_empty = cfstr("AvgTimeToEmpty"),
+                        to_full = cfstr("AvgTimeToFull"), charging = cfstr("IsCharging"), full = cfstr("FullyCharged"),
+                        data = cfstr("BatteryData"), design_cap = cfstr("DesignCapacity"),
+                        raw_max = cfstr("AppleRawMaxCapacity"), nominal = cfstr("NominalChargeCapacity"),
+                        adapter = cfstr("AdapterDetails"), watts = cfstr("Watts"), temp = cfstr("Temperature");
     };
 
     struct Ids {
@@ -367,6 +439,11 @@ private:
     std::optional<int64_t> batt_prop(CFStringRef key) const;
     void read_temps();
     void scan_procs(Sample& s);
+    void init_fans();
+    void read_fans();
+    std::optional<double> battery_watts() const;
+    std::optional<sensors::Battery> battery(const Sample& s) const;
+    void enumerate_smc();
 
     void mark(size_t slot, uint64_t& t) {
         uint64_t n = cpu_ns();
@@ -421,6 +498,29 @@ private:
     CF<CFArrayRef> hid_services_;
     std::vector<Temp> temps_;
     std::array<std::optional<double>, 4> temp_last_{};
+
+    // fans (SMC F<n>Ac) and battery power, every 10 s
+    static constexpr size_t kMaxFans = 4;
+    struct Fan {
+        SmcInfo info;
+        uint32_t id;
+        std::optional<double> max, min, last;
+    };
+    std::vector<Fan> fans_;
+    std::optional<uint32_t> batt_w_id_;
+    std::optional<double> batt_w_last_;
+    // sensors panel: every SMC temperature, power, voltage and current key
+    struct SmcKey {
+        uint32_t key;
+        SmcInfo info;
+        std::string_view group, what;
+        std::optional<double> value;
+        bool rail;  // P/V/I (8 per refresh) or a temperature (40 per refresh)
+    };
+    std::vector<SmcKey> smc_list_;
+    bool smc_enumerated_ = false;
+    uint64_t smc_temps_ns_ = 0;
+    size_t smc_tcur_ = 0, smc_rcur_ = 0;
 
     NotifyToken thermal_{"com.apple.system.thermalpressurelevel"};
     std::array<uint64_t, kProfNames.size()> prof_ns_{};
@@ -484,6 +584,8 @@ MacCollector::MacCollector(Registry& reg) : reg_(reg) {
     init_temps();
     batt_.reset(IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery")));
     init_smc();
+    if (batt_) batt_w_id_ = reg.add("batt.w", 10);
+    init_fans();
     agx_.reset(IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator")));
     have_sc_ = sc_.load();
     scan();
@@ -589,7 +691,159 @@ void MacCollector::init_smc() {
             break;
         }
     }
-    if (smc_sys_ || smc_disp_) smc_ = std::move(sm);
+    // kept open even without power keys: fans and the sensors panel use it
+    smc_ = std::move(sm);
+}
+
+// Fans from the SMC: F<n>Ac (actual rpm), F<n>Mn / F<n>Mx (limits).
+void MacCollector::init_fans() {
+    if (!smc_) return;
+    size_t n = 0;
+    if (auto inf = smc_->key_info(fourcc("FNum"))) {
+        auto v = smc_->read_value(fourcc("FNum"), *inf).value_or(0);
+        n = v <= 0 ? 0 : v >= double(kMaxFans) ? kMaxFans : size_t(v);
+    }
+    auto key4 = [](std::string_view k) {
+        return uint32_t(uint8_t(k[0])) << 24 | uint32_t(uint8_t(k[1])) << 16 | uint32_t(uint8_t(k[2])) << 8 | uint8_t(k[3]);
+    };
+    for (size_t i = 0; i < std::min(n, kMaxFans); i++) {
+        const uint32_t key = key4(std::format("F{}Ac", i));
+        auto inf = smc_->key_info(key);
+        if (!inf || !Smc::numeric_type(*inf)) continue;
+        Fan f{*inf, reg_.addf(1, "fan.{}", fans_.size()), {}, {}, {}};
+        for (char ch : {'x', 'n'}) {
+            const uint32_t lk = key4(std::format("F{}M{}", i, ch));
+            auto li = smc_->key_info(lk);
+            if (!li) continue;
+            auto v = smc_->read_value(lk, *li);
+            (ch == 'x' ? f.max : f.min) = v;
+        }
+        fans_.push_back(f);
+    }
+}
+
+void MacCollector::read_fans() {
+    if (!smc_) return;
+    for (size_t k = 0; k < fans_.size(); k++) {
+        // as Zig: the k-th kept fan reads F<k>Ac
+        const std::string kb = std::format("F{}Ac", k);
+        const uint32_t key = uint32_t(uint8_t(kb[0])) << 24 | uint32_t(uint8_t(kb[1])) << 16 | uint32_t(uint8_t(kb[2])) << 8 | uint8_t(kb[3]);
+        auto v = smc_->read_value(key, fans_[k].info);
+        fans_[k].last = v && *v >= 0 && *v < 30000 ? v : std::nullopt;
+    }
+}
+
+// Battery power: + charging, - discharging (Voltage mV x Amperage mA).
+std::optional<double> MacCollector::battery_watts() const {
+    if (!batt_) return std::nullopt;
+    auto v = batt_prop(k_.voltage.get());
+    if (!v) return std::nullopt;
+    auto a = batt_prop(k_.amperage.get());
+    if (!a) return std::nullopt;
+    return double(*v) * double(*a) / 1e6;
+}
+
+std::optional<sensors::Battery> MacCollector::battery(const Sample& s) const {
+    if (!batt_) return std::nullopt;
+    sensors::Battery b;
+    auto cur = batt_prop(k_.cur_cap.get());
+    auto max = batt_prop(k_.max_cap.get());
+    if (cur && max && *max > 0) b.pct = 100 * double(*cur) / double(*max);
+    auto f = [](std::optional<int64_t> v) -> std::optional<double> {
+        if (!v) return std::nullopt;
+        return double(*v);
+    };
+    b.cycles = f(batt_prop(k_.cycles.get()));
+    b.design_cycles = f(batt_prop(k_.design_cycles.get()));
+    if (auto v = batt_prop(k_.voltage.get())) b.volts = double(*v) / 1000;
+    if (auto a = batt_prop(k_.amperage.get())) b.amps = double(*a) / 1000;
+    if (b.volts && b.amps) b.watts = *b.volts * *b.amps;
+    const bool ext = batt_prop(k_.ext.get()).value_or(0) != 0;
+    const bool charging = batt_prop(k_.charging.get()).value_or(0) != 0;
+    const bool full = batt_prop(k_.full.get()).value_or(0) != 0;
+    b.state = charging ? "charging" : full ? "full" : ext ? "on AC, not charging" : "discharging";
+    std::optional<int64_t> mins;
+    if (charging) mins = batt_prop(k_.to_full.get());
+    else if (!ext) mins = batt_prop(k_.to_empty.get());
+    if (mins && *mins > 0 && *mins < 65535) b.minutes = double(*mins);
+    if (auto dd = adopt(IORegistryEntryCreateCFProperty(batt_.get(), k_.data.get(), nullptr, 0)); is_dict(dd.get())) {
+        auto d = static_cast<CFDictionaryRef>(dd.get());
+        auto design = dict_i64(d, k_.design_cap.get());
+        auto raw = dict_i64(d, k_.raw_max.get());
+        if (!raw) raw = dict_i64(d, k_.nominal.get());
+        b.design_mah = f(design);
+        b.full_mah = f(raw);
+        if (design && raw && *design > 0) b.health = 100 * double(*raw) / double(*design);
+    }
+    if (auto ad = adopt(IORegistryEntryCreateCFProperty(batt_.get(), k_.adapter.get(), nullptr, 0)); ext && is_dict(ad.get()))
+        b.adapter_w = f(dict_i64(static_cast<CFDictionaryRef>(ad.get()), k_.watts.get()));
+    // Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
+    if (auto t = batt_prop(k_.temp.get())) b.temp = double(*t) / 100;
+    else if (s.get(id_.t[3]) != kMissing) b.temp = double(s.get(id_.t[3]));
+    return b;
+}
+
+// Every SMC temperature, power, voltage and current key, once (about 0.4 s
+// on an M1 Pro: 2000+ keys, one call each).
+void MacCollector::enumerate_smc() {
+    smc_enumerated_ = true;
+    if (!smc_) return;
+    const uint32_t n = smc_->key_count();
+    for (uint32_t i = 0; i < n && i < 8192; i++) {
+        auto key = smc_->key_at(i);
+        if (!key) continue;
+        const char kb[4] = {char(*key >> 24), char(*key >> 16), char(*key >> 8), char(*key)};
+        auto grp = sensors::smc_group(std::string_view(kb, 4));
+        if (!grp) continue;
+        auto inf = smc_->key_info(*key);
+        if (!inf || !Smc::numeric_type(*inf)) continue;
+        auto v = smc_->read_value(*key, *inf);
+        if (!v) continue;
+        if (!sensors::smc_plausible(kb[0], *v)) continue;
+        smc_list_.push_back({*key, *inf, grp->group, grp->what, v, kb[0] != 'T'});
+    }
+    smc_temps_ns_ = mono_ns();
+}
+
+// Sensor list for the sensors panel. SMC reads cost about 90 us each and
+// there are hundreds of keys, so each refresh (at most every 4 s) re-reads
+// a slice of them in turn: 40 temperatures and 8 rails.
+void MacCollector::sensor_list(std::string& out, const Sample& s) {
+    if (!smc_enumerated_) enumerate_smc();
+    const uint64_t now = mono_ns();
+    if (now - std::min(now, smc_temps_ns_) >= 4 * kSec) {
+        smc_temps_ns_ = now;
+        if (smc_) {
+            const size_t n = smc_list_.size();
+            size_t temps = 0, rails = 0;
+            for (size_t i = 0; i < n && temps < 40; i++) {
+                smc_tcur_ = (smc_tcur_ + 1) % n;
+                auto& k = smc_list_[smc_tcur_];
+                if (k.rail) continue;
+                k.value = smc_->read_value(k.key, k.info);
+                temps++;
+            }
+            for (size_t i = 0; i < n && rails < 8; i++) {
+                smc_rcur_ = (smc_rcur_ + 1) % n;
+                auto& k = smc_list_[smc_rcur_];
+                if (!k.rail) continue;
+                k.value = smc_->read_value(k.key, k.info);
+                rails++;
+            }
+        }
+    }
+    for (const auto& k : smc_list_) {
+        const char kb[4] = {char(k.key >> 24), char(k.key >> 16), char(k.key >> 8), char(k.key)};
+        const std::string_view ks(kb, 4);
+        const std::string label = k.what.empty() ? std::string(ks) : std::format("{} {}", k.what, ks);
+        const std::string_view unit = kb[0] == 'T' ? "C" : kb[0] == 'P' ? "W" : kb[0] == 'V' ? "V" : "A";
+        std::optional<double> v;
+        if (k.value && sensors::smc_plausible(kb[0], *k.value)) v = k.value;
+        sensors::write_row(out, k.group, label, unit, v, std::nullopt);
+    }
+    for (size_t k = 0; k < fans_.size(); k++)
+        sensors::write_row(out, "fans", std::format("Fan {}", k + 1), "rpm", fans_[k].last, fans_[k].max);
+    if (auto b = battery(s)) b->write(out);
 }
 
 // Discover interfaces and disks (startup and every 60 s).
@@ -758,9 +1012,14 @@ Result<> MacCollector::sample(Sample& s) {
     if (last_slow_ == 0 || now - last_slow_ >= 10 * kSec) {
         last_slow_ = now;
         read_temps();
+        read_fans();
+        batt_w_last_ = battery_watts();
     }
+    for (size_t k = 0; k < fans_.size(); k++)
+        if (fans_[k].last) s.setf(fans_[k].id, 1, *fans_[k].last);
+    if (batt_w_id_ && batt_w_last_) s.setf(*batt_w_id_, 10, *batt_w_last_);
     for (size_t i = 0; i < temp_last_.size(); i++)
-        if (temp_last_[i]) s.set(id_.t[i], int64_t(std::round(*temp_last_[i])));
+        if (temp_last_[i]) s.setf(id_.t[i], 1, *temp_last_[i]);
     mark(7, pt);
     if (auto st = thermal_.state()) s.set(id_.thermal, int64_t(std::min<uint64_t>(*st, 100)));
     mark(8, pt);
@@ -1038,6 +1297,11 @@ void MacCollector::info(std::string& out) {
         if (auto a = ipv4_of(n.name)) out += std::format("addr.{}={}\n", n.name, *a);
     }
     if (!have_ior_) out += "note.power=IOReport unavailable\n";
+    for (size_t k = 0; k < fans_.size(); k++) {
+        out += std::format("fan.{}=Fan {}\n", k, k + 1);
+        if (fans_[k].max) out += std::format("fan.{}.max={}\n", k, zfmt(*fans_[k].max, 0));
+    }
+    if (smc_ || batt_) out += "sensors=1\n";
 }
 
 void MacCollector::profile(bool enable, size_t n) {

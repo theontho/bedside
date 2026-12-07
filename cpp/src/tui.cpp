@@ -15,6 +15,7 @@
 #include <ctime>
 
 #include "btheme.hpp"
+#include "cli.hpp"
 #include "collect.hpp"
 #include "fleet.hpp"
 #include "tui_app.hpp"
@@ -328,6 +329,7 @@ struct LocalSrc {
     Registry reg;
     std::unique_ptr<Collector> col;
     Sample sample;
+    procs::Scanner procs;
 };
 
 struct HostCache {
@@ -344,6 +346,11 @@ struct HostCache {
 namespace {
 volatile sig_atomic_t g_quit = 0;
 int g_wake_fd = -1;
+bool g_no_mouse = false;
+// the terminal set up by run (restored by the signal and crash paths)
+RawTerm* volatile g_active_term = nullptr;
+// set on SIGCONT: repaint every cell
+volatile sig_atomic_t g_redraw_all = 0;
 }  // namespace
 
 App::App(Config& c) : cfg(&c) {}
@@ -402,6 +409,7 @@ std::optional<int64_t> restore_host(App& app, size_t i) {
 std::optional<int64_t> switch_state(App& app) {
     save_host(app);
     app.jobs.reset();
+    app.pv.reset();
     auto got = restore_host(app, app.host_i);
     app.cached_at = got.value_or(0);
     if (!got) {
@@ -490,6 +498,10 @@ void on_live(App& app, std::string_view p) {
     app.last_t = *t;
     app.have_data = true;
     app.cached_at = 0;
+    if (app.await_live) {
+        app.await_live = false;
+        app.status_msg.clear();
+    }
     push_hist(app);
 }
 
@@ -557,6 +569,8 @@ void drain_frames(App& app) {
         case 'I': on_info(app, fr->payload); break;
         case 'J': app.jobs.on_jobs(fr->payload); break;
         case 'R': on_result(app, fr->payload); break;
+        case 'P': app.pv.on_procs(fr->payload); break;
+        case 'N': app.pv.on_sensors(fr->payload); break;
         default: break;
         }
     }
@@ -655,6 +669,7 @@ void start_local(App& app) {
     l->sample.reset(l->reg.size(), now_s());
     (void)l->col->sample(l->sample);
     l->col->info(ib);
+    ib += std::format("procs={}\n", l->procs.keys_text());
     if (app.cfg->price_per_kwh)
         ib += fmtc(256, "price_per_kwh={}\ncurrency={}\n", zd(*app.cfg->price_per_kwh), app.cfg->currency);
     ib += fmtc(256, "baseline_watts={}\npsu_efficiency={}\n", zd(app.cfg->baseline_watts), zd(app.cfg->psu_efficiency));
@@ -679,6 +694,7 @@ void local_sample(App& app) {
     app.have_data = true;
     app.last_t = l->sample.t;
     push_hist(app);
+    app.local_panels();
 }
 
 // ------------------------------------------------------------ connection
@@ -706,6 +722,9 @@ void conn_lost(App& app, std::string_view why) {
 
 void connect_host(App& app) {
     app.conn.reset();
+    // a retry after a lost or failed connection (the status line says so):
+    // keep saying it until data arrives, not a plain "loading…"
+    const bool retry = !app.status_msg.empty() && app.loaded == static_cast<long>(app.host_i);
     auto since = switch_state(app);
     app.connecting = true;
     paint_now(app);
@@ -740,6 +759,8 @@ void connect_host(App& app) {
     { FrameBuilder f(b, 's'); }
     (void)app.conn->send(b);
     app.status_msg.clear();
+    app.await_live = retry;
+    if (retry) app.set_status(std::format("reconnected; waiting for data from {}…", app.host_name()));
     app.pend_live.clear();
     app.connecting = false;
     paint_now(app);
@@ -826,18 +847,45 @@ std::optional<std::string> App::loading_msg() const {
 void App::footer(size_t y, size_t w) {
     Screen& s = scr;
     if (y >= s.h) return;
+    // a page taller than the window: rows above and below, kept in view
+    const std::string up = vscroll > 0 ? std::format("▲ {} rows", vscroll) : std::string();
+    const std::string down = vscroll < vmax ? std::format("▼ {} rows", vmax - vscroll) : std::string();
     if (!status_msg.empty()) {
-        s.text(0, y, status_msg, Style::fgc(kYellow), w);
+        const std::array<Hint, 3> segs = {{
+            {status_msg, std::nullopt, false, Style::fgc(kYellow)},
+            {up, Act::n(Nav::PageUp)},
+            {down, Act::n(Nav::PageDown)},
+        }};
+        hint_line(s, y, w, segs, 1, &hits);
         return;
     }
-    std::string ob = offset > 0 ? fmtc(32, " -{}h", div_floor(offset, 3600)) : std::string();
-    std::string_view hosts_hint = hosts.size() > 1 ? " · tab host" : "";
-    std::string_view sty = style == StyleKind::Btop ? "b classic" : "b btop";
-    std::string_view sync_hint = style == StyleKind::Btop ? (net_sync ? " · s unsync" : " · s sync") : "";
-    std::string_view priv = g_privacy == 0 ? " · p privacy" : g_privacy == 1 ? " · p privacy:names" : " · p privacy:all";
-    std::string b = fmtc(256, "q quits · {}{} · +/- zoom · ←→ scroll · {}{} · j jobs{}{} · {}s", kModeName[mode], ob, sty,
-                         sync_hint, hosts_hint, priv, interval_s);
-    s.text(0, y, b, Style::dimmed(), w);
+    std::string_view m = kModeName[mode];
+    const std::string mode_t = offset > 0 ? fmtc(32, "{} -{}h", m, div_floor(offset, 3600)) : std::string(m);
+    const std::string iv = fmtc(16, "{}s", interval_s);
+    const bool btop_ = style == StyleKind::Btop;
+    std::string_view o_hint;
+    if (btop_ && panels_avail()) o_hint = pv.want_procs || pv.want_sensors ? "o hide procs" : "o procs";
+    const std::array<Hint, 18> segs = {{
+        {"q quits"},
+        {mode_t.empty() ? m : std::string_view(mode_t)},
+        {"+", Act::k('+')},
+        {"/", std::nullopt, true},
+        {"-", Act::k('-'), true},
+        {" zoom", std::nullopt, true},
+        {"←", Act::k('h')},
+        {"→", Act::k('l'), true},
+        {" scroll", std::nullopt, true},
+        {btop_ ? "b classic" : "b btop", Act::k('b')},
+        {!btop_ ? "" : net_sync ? "s unsync" : "s sync", Act::k('s')},
+        {o_hint, Act::k('o')},
+        {hosts.size() > 1 ? "tab host" : "", Act::k('\t')},
+        {"j jobs", Act::k('j')},
+        {g_privacy == 0 ? "p privacy" : g_privacy == 1 ? "p privacy:names" : "p privacy:all", Act::k('p')},
+        {iv},
+        {up, Act::n(Nav::PageUp)},
+        {down, Act::n(Nav::PageDown)},
+    }};
+    hint_line(s, y, w, segs, segs.size() - 2, &hits);
 }
 
 // ------------------------------------------------------------ drawing
@@ -845,13 +893,18 @@ void App::footer(size_t y, size_t w) {
 void App::draw() {
     Screen& s = scr;
     s.clear();
+    hits.clear();
+    // only the btop host view has a page taller than the window
+    vmax = 0;
+    vpage = 0;
+    procs_on_screen = false;
     bool tiny = style == StyleKind::Btop && !show_jobs ? (s.w < 16 || s.h < 2) : (s.w < 20 || s.h < 5);
     if (tiny) {
         s.text(0, 0, "vitals: too small", Style::dimmed(), s.w);
         return;
     }
     if (show_fleet && fleet) {
-        fleet->draw(s, status_msg);
+        fleet->draw(s, status_msg, &hits);
         return;
     }
     if (show_jobs) {
@@ -865,6 +918,13 @@ void App::draw() {
         }
         int tracked = !info.get("host") ? -1 : info.get("jobs") ? 1 : 0;
         jobs.draw(s, host_name(), conn.has_value(), tracked);
+        // its footer, when drawn, starts with "j back"
+        if (s.w >= 6) {
+            static constexpr std::string_view jb = "j back";
+            bool ok = true;
+            for (size_t i = 0; i < jb.size(); i++) ok = ok && s.back[(s.h - 1) * s.w + i].ch == static_cast<uint32_t>(jb[i]);
+            if (ok) hits.add(0, s.h - 1, 6, 1, Act::k('j'));
+        }
         return;
     }
     if (style == StyleKind::Btop && btop_fits(s.w, s.h)) {
@@ -872,6 +932,200 @@ void App::draw() {
         return;
     }
     classic_draw(*this);
+}
+
+BoxOpts App::box_opts(bool has_power) const {
+    BoxOpts o;
+    o.has_power = has_power;
+    o.procs = supports_procs(info);
+    o.sensors = supports_sensors(info);
+    o.flip = panels_flip;
+    return o;
+}
+
+bool App::panels_avail() const {
+    if (!supports_procs(info) && !supports_sensors(info)) return false;
+    return btop_kind_of(scr.w, scr.h) != BKind::Ticker;
+}
+
+void App::local_panels() {
+    LocalSrc* l = local.get();
+    if (l == nullptr) return;
+    if (!pv.want_procs && !pv.want_sensors) return;
+    OptD cpu_w = dir.get("p.pkg");
+    if (!cpu_w) cpu_w = dir.get("p.apu.cpu");
+    pv.local_refresh(l->procs, *l->col, l->sample, cpu_w);
+}
+
+// ------------------------------------------------------------ clicks and keys
+
+bool Hits::add(size_t x, size_t y, size_t w, size_t hh, Act act) {
+    if (w == 0 || hh == 0 || items.size() == kMax) return false;
+    const size_t top = std::max(y, dy);
+    const size_t clip_end = clip_h > SIZE_MAX - dy ? SIZE_MAX : dy + clip_h;
+    const size_t bot = std::min(y + hh, clip_end);
+    if (bot <= top) return false;
+    items.push_back(Hit{x, top - dy, w, bot - top, act});
+    return true;
+}
+
+std::optional<Act> Hits::at(size_t x, size_t y) const {
+    for (size_t i = items.size(); i > 0; i--) {
+        const Hit& t = items[i - 1];
+        if (x >= t.x && x < t.x + t.w && y >= t.y && y < t.y + t.h) return t.act;
+    }
+    return std::nullopt;
+}
+
+bool Hits::has(const Act& a) const {
+    for (const Hit& t : items)
+        if (t.act == a) return true;
+    return false;
+}
+
+void hint_line(Screen& s, size_t y, size_t w, std::span<const Hint> segs, size_t pin, Hits* hits) {
+    if (y >= s.h || w == 0) return;
+    constexpr std::string_view sep = " · ";
+    size_t total = 0, pinned = 0;
+    bool any = false;
+    for (size_t i = 0; i < segs.size(); i++) {
+        const Hint& sg = segs[i];
+        if (sg.t.empty()) continue;
+        total += ulen(sg.t) + (any && !sg.join ? 3 : 0);
+        if (i >= pin) pinned += ulen(sg.t) + 3;
+        any = true;
+    }
+    const bool split = total > w && pinned > 0 && pinned < w;
+    size_t x = 0;
+    bool first = true;
+    // out of room: nothing more before the pinned part (no hint after a gap,
+    // no "→" without its "←")
+    bool full = false;
+    for (size_t i = 0; i < segs.size(); i++) {
+        const Hint& sg = segs[i];
+        if (sg.t.empty()) continue;
+        if (split && i >= pin && x < w - pinned + 3) {
+            // the pinned part starts at its right-aligned place
+            x = w - pinned + 3;
+            first = true;
+            full = false;
+        }
+        if (full) continue;
+        const size_t lim = split && i < pin ? w - pinned : w;
+        if (!first && !sg.join) {
+            // no separator without some of the hint after it
+            if (x + 3 >= lim) {
+                full = true;
+                continue;
+            }
+            x += s.text(x, y, sep, Style::dimmed(), lim - x);
+        }
+        first = false;
+        if (x >= lim) {
+            full = true;
+            continue;
+        }
+        const size_t n = s.text(x, y, sg.t, sg.st, lim - x);
+        if (sg.act && hits != nullptr && n == ulen(sg.t)) hits->add(x, y, n, 1, *sg.act);
+        x += n;
+        if (n < ulen(sg.t)) full = true;
+    }
+}
+
+Mouse Mouse::decode(uint32_t cb, size_t x1, size_t y1, bool released) {
+    const size_t x = x1 > 0 ? x1 - 1 : 0;
+    const size_t y = y1 > 0 ? y1 - 1 : 0;
+    const auto btn = static_cast<uint8_t>(cb & 3);
+    if ((cb & 64) != 0 && (cb & 128) == 0) {
+        const Ev ev = btn == 0 ? Ev::WheelUp : btn == 1 ? Ev::WheelDown : Ev::Other;  // horizontal wheel
+        return Mouse{ev, 0, x, y};
+    }
+    if ((cb & 128) != 0) return Mouse{Ev::Other, 0, x, y};  // buttons 8-11
+    if ((cb & 32) != 0) return Mouse{btn == 3 ? Ev::Move : Ev::Drag, btn, x, y};
+    if (released) return Mouse{Ev::Release, btn, x, y};
+    // legacy reports say "released" with button 3, not which one
+    if (btn == 3) return Mouse{Ev::Release, 0, x, y};
+    return Mouse{Ev::Press, btn, x, y};
+}
+
+namespace {
+
+// "<b;x;y" with final M (press, drag, wheel) or m (release).
+std::optional<Mouse> parse_sgr_mouse(std::string_view params, char fin) {
+    if (params.size() < 2 || params[0] != '<') return std::nullopt;
+    Split it(params.substr(1), ';');
+    uint32_t v[3];
+    for (uint32_t& x : v) {
+        auto p = it.next();
+        if (!p || p->empty() || p->size() > 10) return std::nullopt;
+        uint64_t acc = 0;
+        for (char ch : *p) {
+            if (ch < '0' || ch > '9') return std::nullopt;
+            acc = acc * 10 + static_cast<uint64_t>(ch - '0');
+        }
+        if (acc > UINT32_MAX) return std::nullopt;
+        x = static_cast<uint32_t>(acc);
+    }
+    if (it.next()) return std::nullopt;
+    return Mouse::decode(v[0], v[1], v[2], fin == 'm');
+}
+
+bool is_digit(char c) { return c >= '0' && c <= '9'; }
+
+}  // namespace
+
+ParsedKey parse_key(std::string_view b) {
+    const auto mk = [](Key::Kind kind, uint8_t byte = 0, std::string_view params = {}) {
+        Key k;
+        k.kind = kind;
+        k.byte = byte;
+        k.params = params;
+        return k;
+    };
+    const auto u = [&](size_t i) { return static_cast<uint8_t>(b[i]); };
+    if (u(0) != 0x1b) return {mk(Key::Kind::Byte, u(0)), 1};
+    if (b.size() == 1) return {mk(Key::Kind::Ignored), 1};
+    switch (b[1]) {
+    case '[': {
+        // legacy (X10) mouse: ESC [ M and three bytes, each value + 32
+        if (b.size() >= 3 && b[2] == 'M') {
+            if (b.size() < 6) return {mk(Key::Kind::Incomplete), b.size()};
+            if (u(3) < 32 || u(4) <= 32 || u(5) <= 32) return {mk(Key::Kind::Ignored), 6};
+            Key k = mk(Key::Kind::MouseRep);
+            k.mouse = Mouse::decode(u(3) - 32u, u(4) - 32u, u(5) - 32u, false);
+            return {k, 6};
+        }
+        size_t i = 2;
+        while (i < b.size() && u(i) >= 0x30 && u(i) <= 0x3f) i++;  // parameters
+        const size_t pend = i;
+        while (i < b.size() && u(i) >= 0x20 && u(i) <= 0x2f) i++;  // intermediates
+        if (i == b.size()) return {mk(Key::Kind::Incomplete), b.size()};
+        if (u(i) >= 0x40 && u(i) <= 0x7e) {
+            const std::string_view params = b.substr(2, pend - 2);
+            if (!params.empty() && params[0] == '<' && (b[i] == 'M' || b[i] == 'm')) {
+                // a malformed report is dropped whole, never typed
+                if (auto m = parse_sgr_mouse(params, b[i])) {
+                    Key k = mk(Key::Kind::MouseRep);
+                    k.mouse = *m;
+                    return {k, i + 1};
+                }
+                return {mk(Key::Kind::Ignored), i + 1};
+            }
+            return {mk(Key::Kind::Csi, u(i), params), i + 1};
+        }
+        return {mk(Key::Kind::Ignored), i};  // broken: drop what was read
+    }
+    case 'O': {
+        size_t i = 2;
+        while (i < b.size() && (is_digit(b[i]) || b[i] == ';')) i++;  // modifiers
+        if (i == b.size()) return {mk(Key::Kind::Incomplete), b.size()};
+        if (u(i) >= 0x40 && u(i) <= 0x7e) return {mk(Key::Kind::Ss3, i == 2 ? u(i) : uint8_t{0}), i + 1};
+        return {mk(Key::Kind::Ignored), i};
+    }
+    // ESC ESC [ C (alt+arrow): the second ESC starts the sequence
+    case 0x1b: return {mk(Key::Kind::Ignored), 1};
+    default: return {mk(Key::Kind::Ignored), 2};  // alt+key
+    }
 }
 
 // ------------------------------------------------------------ keys
@@ -919,24 +1173,68 @@ void scroll(App& app, int dir) {
         return;
     }
     int64_t span = kModeSpan[app.mode];
-    int64_t o = app.offset + div_floor(span, 2) * dir;
-    app.offset = o < 0 ? 0 : o;
+    // no further back than the longest retention (the 15m tier: 10 years by
+    // default): beyond it there is never data
+    const Tiers& t = app.cfg->tiers;
+    const int64_t oldest = std::max({t.m15.retention, t.m1.retention, t.raw.retention, int64_t{0}});
+    const int64_t step = div_floor(span, 2) * dir;
+    int64_t o = 0;
+    if (__builtin_add_overflow(app.offset, step, &o)) o = step > 0 ? INT64_MAX : INT64_MIN;
+    app.offset = std::clamp<int64_t>(o, 0, oldest);
     app.z_dirty = true;
 }
 
+}  // namespace
+
 // Returns true when the screen needs a redraw.
-bool on_keys(App& app, std::string_view keys) {
+bool App::on_keys(std::string_view keys_in) {
+    // a sequence cut by the previous read comes first
+    std::string joined;
+    std::string_view keys = keys_in;
+    // a lone ESC held from a read long ago was typed: drop it, so the next
+    // key is not read as alt+key
+    if (key_pend.size() == 1 && subz(mono_ns(), key_pend_ns) > kEscJoinNs) key_pend.clear();
+    if (!key_pend.empty()) {
+        joined = key_pend;
+        joined.append(keys_in.substr(0, std::min(keys_in.size(), kKeyPendMax + kReadMax - key_pend.size())));
+        keys = joined;
+        key_pend.clear();
+    }
+    size_t i = 0;
     bool changed = false;
-    size_t n = keys.size();
-    for (size_t i = 0; i < n; i++) {
-        auto k = static_cast<uint8_t>(keys[i]);
-        if (k == 0x1b && i + 2 < n && keys[i + 1] == '[') {
-            char a = keys[i + 2];
-            i += 2;
-            if (a == 'D') scroll(app, 1);
-            else if (a == 'C') scroll(app, -1);
-            else if (a == 'Z') prev_host(app);
-            else continue;
+    while (i < keys.size()) {
+        // a read that ends in ESC may have cut a sequence (a burst of wheel
+        // reports): keep the ESC for the next read, which joins it if it
+        // comes at once (a typed ESC does nothing either way)
+        if (keys[i] == 0x1b && i + 1 == keys.size()) {
+            key_pend = "\x1b";
+            key_pend_ns = mono_ns();
+            break;
+        }
+        const ParsedKey pk = parse_key(keys.substr(i));
+        uint8_t k = 0;
+        switch (pk.key.kind) {
+        case Key::Kind::Byte: k = pk.key.byte; break;
+        case Key::Kind::MouseRep:
+            i += pk.len;
+            if (on_mouse(pk.key.mouse)) changed = true;
+            continue;
+        case Key::Kind::Incomplete:
+            // wait for the rest (terminals write a sequence at once, so this
+            // is a read boundary, not a typed ESC)
+            if (pk.len <= kKeyPendMax) key_pend = std::string(keys.substr(i, pk.len));
+            i = keys.size();
+            continue;
+        case Key::Kind::Ignored: i += pk.len; continue;
+        case Key::Kind::Csi:
+        case Key::Kind::Ss3:
+            i += pk.len;
+            if (on_sequence(pk.key)) changed = true;
+            continue;
+        }
+        i += pk.len;
+        // process box sort keys (only those the host offers, only while shown)
+        if (pv.want_procs && !show_jobs && !show_fleet && pv.on_key(k, info)) {
             changed = true;
             continue;
         }
@@ -944,53 +1242,59 @@ bool on_keys(App& app, std::string_view keys) {
         case 'q':
         case 'Q':
         case 3: g_quit = 1; break;
-        case '\t': next_host(app); break;
+        case '\t': next_host(*this); break;
         case '+':
         case '=':
-        case 'z': zoom(app, -1); break;
+        case 'z': zoom(*this, -1); break;
         case '-':
         case '_':
-        case 'Z': zoom(app, 1); break;
-        case 'h': scroll(app, 1); break;
-        case 'l': scroll(app, -1); break;
+        case 'Z': zoom(*this, 1); break;
+        case 'h': scroll(*this, 1); break;
+        case 'l': scroll(*this, -1); break;
         case 'L':
         case 'g':
-            app.mode = kLive;
-            app.offset = 0;
+            mode = kLive;
+            offset = 0;
             break;
         case 'j':
         case 'J':
-            app.show_jobs = !app.show_jobs;
-            app.jobs.last_req_ns = 0;
+            show_jobs = !show_jobs;
+            jobs.last_req_ns = 0;
             break;
         case 'r':
-            app.backoff_ms = 0;
-            app.reconnect_at_ns = 0;
-            connect_host(app);
+            backoff_ms = 0;
+            reconnect_at_ns = 0;
+            connect_host(*this);
             break;
         case 'b':
         case 'B':
-            app.style = app.style == StyleKind::Classic ? StyleKind::Btop : StyleKind::Classic;
-            app.layout.valid = false;
-            if (app.mode != kLive) app.z_dirty = true;
+            style = style == StyleKind::Classic ? StyleKind::Btop : StyleKind::Classic;
+            layout.valid = false;
+            if (mode != kLive) z_dirty = true;
             break;
         case 's':
-        case 'S': app.net_sync = !app.net_sync; break;
+        case 'S': net_sync = !net_sync; break;
+        case 'o':
+        case 'O':
+            if (style != StyleKind::Btop || !panels_avail()) continue;
+            panels_flip = !panels_flip;
+            pv.scroll = 0;
+            break;
         case 'f':
-        case 'F': toggle_fleet(app); break;
+        case 'F': toggle_fleet(*this); break;
         case 'p':
         case 'P':
             g_privacy = (g_privacy + 1) % 3;
-            app.layout.valid = false;
+            layout.valid = false;
             break;
         default:
             if (k >= '1' && k <= '9') {
                 size_t idx = k - '1';
                 // in the fleet view a number opens that host
-                if (app.show_fleet && idx < app.hosts.size()) toggle_fleet(app);
-                if (idx < app.hosts.size() && idx != app.host_i) {
-                    app.host_i = idx;
-                    connect_host(app);
+                if (show_fleet && idx < hosts.size()) toggle_fleet(*this);
+                if (idx < hosts.size() && idx != host_i) {
+                    host_i = idx;
+                    connect_host(*this);
                 }
                 break;
             }
@@ -1001,16 +1305,227 @@ bool on_keys(App& app, std::string_view keys) {
     return changed;
 }
 
+bool App::on_sequence(const Key& key) {
+    const uint8_t a = key.byte;
+    const std::string_view params = key.kind == Key::Kind::Csi ? key.params : std::string_view();
+    const bool csi = key.kind == Key::Kind::Csi;
+    if (key.kind != Key::Kind::Csi && key.kind != Key::Kind::Ss3) return false;
+    if (params.empty()) {
+        switch (a) {
+        case 'D': scroll(*this, 1); break;
+        case 'C': scroll(*this, -1); break;
+        case 'Z':
+            if (!csi) return false;
+            prev_host(*this);
+            break;
+        case 'A': return nav(Nav::Up, false);
+        case 'B': return nav(Nav::Down, false);
+        case 'H': return nav(Nav::Home, true);
+        case 'F': return nav(Nav::End, true);
+        default: return false;
+        }
+        return true;
+    }
+    if (!csi) return false;
+    // shift+arrows and shift+PgUp/PgDn: the page, never the process list
+    if (params == "1;2" && (a == 'A' || a == 'B')) return nav(a == 'A' ? Nav::Up : Nav::Down, true);
+    if (a != '~') return false;
+    if (params == "5") return nav(Nav::PageUp, false);
+    if (params == "6") return nav(Nav::PageDown, false);
+    if (params == "5;2") return nav(Nav::PageUp, true);
+    if (params == "6;2") return nav(Nav::PageDown, true);
+    if (params == "1" || params == "7") return nav(Nav::Home, true);
+    if (params == "4" || params == "8") return nav(Nav::End, true);
+    return false;
+}
+
+bool App::nav(Nav n, bool page) {
+    if (show_jobs) return false;
+    const bool back = n == Nav::Up || n == Nav::PageUp || n == Nav::Home;
+    if (show_fleet) {
+        if (!fleet) return false;
+        const Grid g = fleet->grid;
+        if (!g.scrolls()) return false;
+        const size_t step = n == Nav::Up || n == Nav::Down           ? 1
+                            : n == Nav::PageUp || n == Nav::PageDown ? std::max<size_t>(g.vis, 2) - 1
+                                                                     : g.rows;
+        const size_t old = fleet->scroll;
+        fleet->scroll = back ? subz(fleet->scroll, step) : std::min(fleet->scroll + step, g.max_first());
+        return fleet->scroll != old;
+    }
+    if (!page && pv.want_procs && procs_on_screen && n != Nav::Home && n != Nav::End) {
+        const size_t before = pv.scroll;
+        const long pstep = n == Nav::Up || n == Nav::Down ? 1 : static_cast<long>(std::max<size_t>(pv.visible, 2) - 1);
+        pv.scroll_by(back ? -pstep : pstep);
+        if (pv.scroll != before || vmax == 0) return true;
+    }
+    if (vmax == 0) return false;
+    const size_t step = n == Nav::Up || n == Nav::Down           ? 1
+                        : n == Nav::PageUp || n == Nav::PageDown ? std::max<size_t>(vpage, 2) - 1
+                                                                 : vmax;
+    const size_t old = vscroll;
+    vscroll = back ? subz(vscroll, step) : std::min(vscroll + step, vmax);
+    return vscroll != old;
+}
+
+bool App::on_mouse(const Mouse& m) {
+    switch (m.ev) {
+    case Mouse::Ev::WheelUp:
+    case Mouse::Ev::WheelDown: {
+        const bool up = m.ev == Mouse::Ev::WheelUp;
+        if (show_fleet) return nav(up ? Nav::Up : Nav::Down, false);
+        const auto over = hits.at(m.x, m.y);
+        const bool on_procs = over && *over == Act::procs();
+        bool moved = false;
+        for (size_t i = 0; i < kWheelLines; i++)
+            if (nav(up ? Nav::Up : Nav::Down, !on_procs)) moved = true;
+        return moved;
+    }
+    case Mouse::Ev::Press:
+        if (m.button != 0) return false;
+        press = Press{m.x, m.y, m.y, false, 0, hits.at(m.x, m.y)};
+        return false;
+    case Mouse::Ev::Drag: {
+        if (!press) return false;
+        Press& p = *press;
+        if (m.button != 0 || m.y == p.last_y) return false;
+        const long d = static_cast<long>(p.last_y) - static_cast<long>(m.y);
+        p.last_y = m.y;
+        p.moved = true;
+        return drag_by(d, p);
+    }
+    case Mouse::Ev::Release: {
+        if (!press) return false;
+        const Press p = *press;
+        press.reset();
+        if (p.moved) return false;
+        // a click: pressed and released on the same target
+        if (!p.target) return false;
+        const auto r = hits.at(m.x, m.y);
+        if (!r || !(*r == *p.target)) return false;
+        return act(*p.target);
+    }
+    default: return false;
+    }
+}
+
+bool App::drag_by(long d, Press& p) {
+    if (show_fleet) {
+        if (!fleet) return false;
+        p.acc += d;
+        const auto rh = static_cast<long>(std::max<size_t>(fleet->grid.row_h(0), 1));
+        bool moved = false;
+        for (; p.acc >= rh; p.acc -= rh) moved = nav(Nav::Down, false) || moved;
+        for (; p.acc <= -rh; p.acc += rh) moved = nav(Nav::Up, false) || moved;
+        return moved;
+    }
+    const bool on_procs = p.target && *p.target == Act::procs();
+    bool moved = false;
+    for (long i = 0; i < std::labs(d); i++) moved = nav(d > 0 ? Nav::Down : Nav::Up, !on_procs) || moved;
+    return moved;
+}
+
+bool App::act(const Act& a) {
+    switch (a.kind) {
+    case Act::KKey: {
+        const char c = static_cast<char>(a.key);
+        return on_keys(std::string_view(&c, 1));
+    }
+    case Act::KHost:
+        if (a.host >= hosts.size()) return false;
+        // as its number key does in the fleet view
+        if (show_fleet) toggle_fleet(*this);
+        if (a.host != host_i) {
+            host_i = a.host;
+            connect_host(*this);
+        }
+        return true;
+    case Act::KNav: return nav(a.nav, true);
+    case Act::KProcs: return false;
+    }
+    return false;
+}
+
+namespace tui_test {
+bool quit_requested() { return g_quit != 0; }
+void reset_quit() { g_quit = 0; }
+void conn_lost(App& app, std::string_view why) { vitals::conn_lost(app, why); }
+void connect_host(App& app) { vitals::connect_host(app); }
+void on_live(App& app, std::string_view payload) { vitals::on_live(app, payload); }
+void scroll(App& app, int dir) { vitals::scroll(app, dir); }
+}  // namespace tui_test
+
 // ------------------------------------------------------------ main loop
 
+namespace {
+
 extern "C" void on_signal(int sig) {
-    if (sig == SIGTERM || sig == SIGINT) g_quit = 1;
+    if (sig != SIGWINCH) g_quit = 1;  // TERM, INT, HUP, QUIT
     if (g_wake_fd >= 0) {
         int e = errno;
         ssize_t r = ::write(g_wake_fd, "x", 1);
         (void)r;
         errno = e;
     }
+}
+
+void retake() {
+    if (RawTerm* t = g_active_term; t != nullptr && !t->active()) t->enter_tty(isatty(t->fd_out()) != 0);
+    g_redraw_all = 1;
+    if (g_wake_fd >= 0) {
+        ssize_t r = ::write(g_wake_fd, "x", 1);
+        (void)r;
+    }
+}
+
+// ^Z: give the terminal back (mouse reporting off, main screen, the saved
+// mode), stop as the default action would, and take it again on fg. When
+// the stop is discarded (an orphaned process group) the terminal is taken
+// back at once.
+extern "C" void on_tstp(int) {
+    const int e = errno;
+    if (RawTerm* t = g_active_term) t->leave();
+    struct sigaction act{};
+    act.sa_handler = SIG_DFL;
+    sigaction(SIGTSTP, &act, nullptr);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTSTP);
+    sigprocmask(SIG_UNBLOCK, &set, nullptr);
+    raise(SIGTSTP);  // stops here until fg
+    act.sa_handler = on_tstp;
+    sigaction(SIGTSTP, &act, nullptr);
+    retake();
+    errno = e;
+}
+
+// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+// terminal again if it was given back.
+extern "C" void on_cont(int) {
+    const int e = errno;
+    retake();
+    errno = e;
+}
+
+// A crash: restore the terminal, then die of the same signal.
+extern "C" void on_crash(int sig) {
+    if (RawTerm* t = g_active_term) t->leave();
+    struct sigaction dfl{};
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, nullptr);
+    raise(sig);
+}
+
+void install_tui_signals() {
+    struct sigaction act{};
+    act.sa_handler = on_signal;
+    for (int sg : {SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGQUIT}) sigaction(sg, &act, nullptr);
+    act.sa_handler = on_tstp;
+    sigaction(SIGTSTP, &act, nullptr);
+    act.sa_handler = on_cont;
+    sigaction(SIGCONT, &act, nullptr);
+    act.sa_handler = on_crash;
+    for (int sg : {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT}) sigaction(sg, &act, nullptr);
 }
 
 int poll_ms(uint64_t until, uint64_t now) {
@@ -1020,24 +1535,24 @@ int poll_ms(uint64_t until, uint64_t now) {
 }
 
 void run(App& app) {
-    RawTerm term(0, 1);
+    RawTerm term(0, 1, app.cfg->mouse && !g_no_mouse);
+    term.enter();
     app.tty = true;
+    g_active_term = &term;
+    ScopeExit unterm([&] {
+        g_active_term = nullptr;
+        term.leave();
+    });
     int wp[2] = {-1, -1};
     if (::pipe(wp) == 0) {
         app.wake_r.reset(wp[0]);
         app.wake_w.reset(wp[1]);
         g_wake_fd = wp[1];
-        struct sigaction act{};
-        act.sa_handler = on_signal;
-        sigaction(SIGWINCH, &act, nullptr);
-        sigaction(SIGTERM, &act, nullptr);
-        // Ctrl-C with ISIG on: quit cleanly (the Zig TUI dies on SIGINT and
-        // leaves the terminal in the alternate screen)
-        sigaction(SIGINT, &act, nullptr);
         fcntl(wp[1], F_SETFL, fcntl(wp[1], F_GETFL) | O_NONBLOCK);
         fcntl(wp[0], F_SETFD, FD_CLOEXEC);
         fcntl(wp[1], F_SETFD, FD_CLOEXEC);
     }
+    install_tui_signals();
     ScopeExit unhook([] { g_wake_fd = -1; });
     connect_host(app);
     uint64_t next_local_ns = mono_ns() + 300000000ull;
@@ -1063,6 +1578,12 @@ void run(App& app) {
             last_age_s = now_s();
             dirty = true;
         }
+        if (g_redraw_all != 0) {
+            // back from ^Z: the terminal was in another state meanwhile
+            g_redraw_all = 0;
+            app.scr.full = true;
+            dirty = true;
+        }
         if (dirty) {
             app.draw();
             app.bytes_out += app.scr.flush(1);
@@ -1083,10 +1604,11 @@ void run(App& app) {
         // the terminal went away: leave instead of spinning
         if ((pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pfds[0].revents & POLLIN)) break;
         if (pfds[0].revents & POLLIN) {
-            char kb[64];
+            char kb[kReadMax];
             ssize_t n = ::read(0, kb, sizeof kb);
+            if (n < 0 && errno == EINTR) continue;  // ^Z and back, a resize
             if (n <= 0) break;
-            if (on_keys(app, std::string_view(kb, static_cast<size_t>(n)))) dirty = true;
+            if (app.on_keys(std::string_view(kb, static_cast<size_t>(n)))) dirty = true;
         }
         if (pfds[1].revents & POLLIN) {
             char wb[64];
@@ -1097,6 +1619,10 @@ void run(App& app) {
         if (app.fleet) {
             if (app.fleet->handle(std::span(pfds).subspan(3, np - 3)) && app.show_fleet) dirty = true;
             if (app.fleet->tick() && app.show_fleet) dirty = true;
+        }
+        if (app.conn && app.conn->broken()) {
+            conn_lost(app, "closed");
+            dirty = true;
         }
         if (app.conn && (pfds[2].revents & (POLLIN | POLLHUP | POLLERR))) {
             Fill r = app.conn->fill(0);
@@ -1132,53 +1658,15 @@ void run(App& app) {
             dirty = true;
         }
         if (app.show_jobs && app.conn) app.jobs.maybe_request(*app.conn);
+        if (!app.show_jobs && !app.show_fleet && app.conn) app.pv.maybe_request(*app.conn, app.info, app.interval_s);
     }
 }
 
 // ------------------------------------------------------------ dump
 
-// std.fmt.parseInt(usize, s, 10): optional sign, '_' between digits; the
-// error names are what Zig prints when tui.main returns them.
-std::expected<uint64_t, std::string_view> zig_parse_usize(std::string_view s) {
-    bool neg = false;
-    if (!s.empty() && (s[0] == '+' || s[0] == '-')) {
-        neg = s[0] == '-';
-        s.remove_prefix(1);
-    }
-    if (s.empty() || s.front() == '_' || s.back() == '_') return std::unexpected("InvalidCharacter");
-    uint64_t x = 0;
-    for (char c : s) {
-        if (c == '_') continue;
-        if (c < '0' || c > '9') return std::unexpected("InvalidCharacter");
-        auto dg = static_cast<uint64_t>(c - '0');
-        if (neg) {
-            if (dg != 0 || x != 0) return std::unexpected("Overflow");
-            continue;
-        }
-        if (x > (UINT64_MAX - dg) / 10) return std::unexpected("Overflow");
-        x = x * 10 + dg;
-    }
-    return x;
-}
-
-// "WxH" as Zig's dump reads it; at most 900x1000 (Zig 627a5cd).
-std::expected<std::pair<size_t, size_t>, std::string_view> parse_size(std::string_view spec) {
-    size_t x = spec.find('x');
-    if (x == std::string_view::npos) return std::unexpected("BadSize");
-    auto w = zig_parse_usize(spec.substr(0, x));
-    if (!w) return std::unexpected(w.error());
-    auto h = zig_parse_usize(spec.substr(x + 1));
-    if (!h) return std::unexpected(h.error());
-    if (*w > 900 || *h > 1000) return std::unexpected("BadSize");
-    return std::pair<size_t, size_t>{*w, *h};
-}
-
-int dump(App& app, std::string_view spec, bool ansi) {
-    auto sz = parse_size(spec);
-    if (!sz) {
-        eprint("error: {}\n", sz.error());  // as Zig's main returning the error
-        return 1;
-    }
+int dump(App& app, std::string_view spec, bool ansi, const TuiOpts& opts) {
+    auto sz = parse_dump_size(spec);
+    if (!sz) return 2;  // checked by main
     auto [w, h] = *sz;
     app.scr.resize(w, h);
     if (!app.show_fleet) connect_host(app);
@@ -1211,6 +1699,51 @@ int dump(App& app, std::string_view spec, bool ansi) {
         }
     }
     app.draw();
+    // --scroll N: card rows (fleet) or page rows (host view) scrolled
+    if (opts.scroll > 0) {
+        if (app.show_fleet) {
+            if (app.fleet) app.fleet->scroll = opts.scroll;
+        } else {
+            app.vscroll = opts.scroll;
+        }
+        app.draw();
+    }
+    // --keys: keys pressed before the screenshot (o, sort keys, arrows, mouse
+    // reports such as "\e[<65;10;5M" for a wheel step down)
+    if (opts.keys) {
+        const std::string_view ks = *opts.keys;
+        size_t i = 0;
+        while (i < ks.size()) {
+            const size_t n = parse_key(ks.substr(i)).len;
+            app.on_keys(ks.substr(i, n));
+            app.draw();
+            i += n;
+        }
+    }
+    // the process and sensors boxes ask once they are on screen
+    if (!app.show_fleet && !app.show_jobs && (app.pv.want_procs || app.pv.want_sensors)) {
+        if (app.local) {
+            app.local_panels();
+            if (app.pv.want_procs) {
+                sleep_ms(1000);  // a second scan: rates
+                app.local_panels();
+            }
+        } else if (app.conn) {
+            app.pv.maybe_request(*app.conn, app.info, app.interval_s);
+            const uint64_t t_end = mono_ns() + 4000000000ull;
+            const auto waiting = [&] {
+                return (app.pv.want_procs && supports_procs(app.info) && (!app.pv.have_procs || app.pv.hdr.window == 0)) ||
+                       (app.pv.want_sensors && supports_sensors(app.info) && !app.pv.have_sensors);
+            };
+            while (app.conn && mono_ns() < t_end && waiting()) {
+                const Fill r = app.conn->fill(200);
+                if (r == Fill::Eof || r == Fill::Error) break;
+                drain_frames(app);
+                if (app.conn) app.pv.maybe_request(*app.conn, app.info, app.interval_s);  // rates: a second answer
+            }
+        }
+        app.draw();
+    }
     std::string line;
     for (size_t y = 0; y < h; y++) {
         line.clear();
@@ -1299,13 +1832,14 @@ int tui_main(Config& cfg, const std::optional<std::string>& host_arg, const TuiO
             app->host_i = app->hosts.size() - 1;
         }
     }
+    g_no_mouse = opts.no_mouse;
     if (opts.fleet) toggle_fleet(*app);
     int rc = 0;
     if (opts.dump) {
         // Zig: @enumFromInt(--zoom) panics above 4
         if (opts.zoom > 0) app->mode = static_cast<Mode>(opts.zoom);
         if (opts.jobs) app->show_jobs = true;
-        rc = dump(*app, *opts.dump, opts.dump_ansi);
+        rc = dump(*app, *opts.dump, opts.dump_ansi, opts);
     } else {
         if (opts.jobs) app->show_jobs = true;
         uint64_t t0 = mono_ns();

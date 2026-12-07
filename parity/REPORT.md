@@ -225,7 +225,7 @@ are **not** ported. A later change will port them with the panels.
 | R8 | rs | Jobs tables round ties away from zero (`zf`). | rs `jobs_table_rounds_ties_as_zig` |
 | flags | rs | Zig's usage text, `vitals:` prefix, `version` line, and `bad --dump size` (exit 2). No extra blank line after the usage on errors. | harness `flags` `help`, `dump-x`, `dump-huge`, `unknown-option` |
 | S1 | swift, rs, c, cpp, odin | Config read errors say `NotFound`, `Access` or `Sys`, as Zig does. | rs `config_read_errors_use_zig_names`, cpp `config_read_errors_use_zig_names`, odin `test_config_errors_use_zig_names`, swift `ConfigErrorTests` |
-| C1 (usage) | c, cpp, odin | The usage texts drop `--listen` and list `import-host-telemetry`. The importer itself is still missing in C, C++, Nim and Objective-C. | harness `flags` `help` |
+| C1 (usage) | c, cpp, odin | The usage texts drop `--listen` and list `import-host-telemetry`. The importer itself is still missing in C, Nim and Objective-C (C++ has it since cpp-catchup). | harness `flags` `help` |
 | O5 | odin | `--dump 0x0` is an empty frame. Sizes over 900x1000 are rejected. | harness `flags` `dump-0x0` |
 | launcher | ts | The launcher finds its runtime next to itself (`$0/../opt/vitals-ts`), not through `$HOME`. Every harness case failed because the harness sets `HOME`. | harness (all groups run) |
 | json-bomb | objc | JSON nested deeper than 512 levels is refused before parsing. GNUstep's recursive NSJSONSerialization overflowed the stack on a 100 000-deep `J` reply (SIGSEGV on Linux). | objc `tui_jobs_deep_json_is_rejected_not_a_crash`; harness `hostile-daemon` |
@@ -429,6 +429,48 @@ mode on/off around `q`, `^Z`, `SIGTERM`/`INT`/`HUP`/`QUIT`/`SEGV` and
 `swift/docs/COMPARISON.md` for Zig issues found (fleet `onTop` buffer
 overflow on multi-byte names, procs header misaligned below 35 columns,
 process requests continuing in classic view).
+
+### vitals-cpp catch-up to main (branch cpp-catchup, 7 December 2026)
+
+vitals-cpp now has the zig-fixes behaviours, the sensors and process
+panels, mouse, touch and scrolling, and `import-host-telemetry` (its own
+xz/LZMA2 decoder, a port of Zig std's; C1 is fixed for C++). Re-run on the
+Mac, `parity/run.sh --quick vitals-zig cpp/build/vitals-cpp`, reference =
+installed vitals-zig from main:
+
+```
+check                       | vitals-zig       | vitals-cpp
+----------------------------+------------------+-----------------
+cli                         | identical        | identical
+flags                       | identical        | identical
+flags-notty                 | identical        | identical
+flags-daemon-interval0      | identical        | identical
+dump-fake-btop              | identical        | identical
+dump-fake-classic           | identical        | identical
+dump-fake-jobs              | identical        | identical
+dump-fake-fleet             | identical        | identical
+daemon-start                | ok               | ok
+daemon-info-keys            | identical        | identical
+daemon-series               | identical        | identical
+daemon-live                 | ok               | ok
+dump-real-daemon-vitals-zig | identical        | identical
+dump-real-daemon-vitals-cpp | identical        | identical
+hostile-daemon              | ok               | ok
+hostile-client              | ok               | ok
+hostile-client-answers      | -                | identical
+stall-recover               | ok               | ok
+nodaemon-dump               | identical        | identical
+nodaemon-pty                | ok               | ok
+keys: shift-right           | ok               | ok
+keys: F1                    | ok               | ok
+keys: F2                    | ok               | ok
+```
+
+Also: `cpp/tests/compare-dump.sh` 408/408 byte-identical (host view with
+panels, `--keys` incl. SGR mouse reports, `--scroll`, privacy; fleet);
+`cpp/tests/compare-import.py` 300/300 random import directories identical
+in output and chunk files; `fuzz-xz` 2,000,000 mutated archives under
+ASan + UBSan, 0 crashes. Details in `cpp/docs/COMPARISON.md`.
 
 ## Findings by severity
 

@@ -129,6 +129,8 @@ Result<> Config::apply(std::string_view text) {
                 jobs = val != "false";
             } else if (key == "style") {
                 style = val;
+            } else if (key == "mouse") {
+                mouse = val != "false";
             } else if (key == "mem_graphs") {
                 mem_graphs = val;
             } else if (key == "btop_theme") {
@@ -150,6 +152,7 @@ Result<> Config::apply(std::string_view text) {
         } else if (section == "api") {
             if (key == "socket") socket = expand(val);
             else if (key == "listen") listen = parse_array(val_raw);
+            else if (key == "proc_args") proc_args = val;
         } else if (section == "hosts") {
             new_hosts.push_back({std::string(key), std::string(val)});
         } else if (section == "plug" || section == "power.plug") {

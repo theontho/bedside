@@ -10,6 +10,8 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+
+#include <cmath>
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <unistd.h>
@@ -17,6 +19,7 @@
 #include "fs.hpp"
 #include "parse.hpp"
 #include "rapl.hpp"
+#include "sensors.hpp"
 
 namespace vitals {
 
@@ -194,6 +197,11 @@ struct LinuxCollector::Impl {
     std::vector<uint32_t> ct_ids;
     bool ct_scanned = false;
     CollectorShared shared;
+    // every hwmon reading: the sensors panel (on demand), t.board and fan.N
+    sensors::Hwmon hwmon;
+    std::optional<uint32_t> board_id, batt_id;
+    std::vector<uint32_t> fan_ids;
+    std::vector<size_t> fan_items;
     Ids id{};
     std::vector<uint32_t> core_ids;
     bool profiling = false;
@@ -213,6 +221,8 @@ struct LinuxCollector::Impl {
     void add_temp(const std::string& name, const std::string& path);
     void scan_temps();
     void scan_zram();
+    void scan_sensors();
+    void sensor_list(std::string& out, const Sample& s);
     Disk* find_disk(std::string_view name);
     Net* find_net(std::string_view name);
     void sample(Sample& s);
@@ -394,6 +404,51 @@ void LinuxCollector::Impl::rescan() {
     ct_scanned = true;  // coretemp inputs are fixed; map them once
     scan_zram();
     amd.scan(reg);
+    scan_sensors();
+}
+
+// Board temperatures and chassis fans become series (t.board, fan.N); a
+// battery gives batt.w. The rest of hwmon is read only for the panel.
+void LinuxCollector::Impl::scan_sensors() {
+    hwmon.scan();
+    hwmon.scan_ns = mono_ns();
+    fan_ids.clear();
+    fan_items.clear();
+    for (size_t i = 0; i < hwmon.items.size(); i++) {
+        const auto& it = hwmon.items[i];
+        if (it.board && !board_id) board_id = reg.add("t.board", 1);
+        if (it.kind == sensors::Kind::Fan && it.group == "fans" && fan_ids.size() < 16) {
+            fan_ids.push_back(reg.addf(1, "fan.{}", fan_ids.size()));
+            fan_items.push_back(i);
+        }
+    }
+    if (!batt_id && sensors::linux_battery()) batt_id = reg.add("batt.w", 10);
+}
+
+// Sensor list for the sensors panel (docs/PROTOCOL.md, `N`).
+void LinuxCollector::Impl::sensor_list(std::string& out, const Sample& s) {
+    hwmon.refresh_all(mono_ns());
+    hwmon.write(out);
+    if (rapl.mode() != Rapl::Mode::None) {
+        sensors::write_row(out, "cpu", "CPU package", "W", sval(reg, s, id.pkg), std::nullopt);
+        sensors::write_row(out, "cpu", "CPU cores", "W", sval(reg, s, id.core), std::nullopt);
+    }
+    if (nv) {
+        for (size_t i = 0; i < nv->count(); i++) {
+            const auto& ids = nv_ids[i];
+            const std::string& name = nv->name(i);
+            // Zig formats into a 96-byte buffer and falls back to a generic label
+            auto lab = [&](std::string_view what, std::string_view dflt) {
+                std::string l = std::format("{} {}", name, what);
+                return l.size() > 96 ? std::string(dflt) : l;
+            };
+            sensors::write_row(out, "gpu", lab("temperature", "GPU temperature"), "C", sval(reg, s, ids[6]), std::nullopt);
+            sensors::write_row(out, "gpu", lab("fan", "GPU fan"), "%", sval(reg, s, ids[10]), 100);
+            sensors::write_row(out, "gpu", lab("power", "GPU power"), "W", sval(reg, s, ids[4]), sval(reg, s, ids[5]));
+        }
+    }
+    amd.sensor_list(out, reg, s);
+    if (auto b = sensors::linux_battery()) b->write(out);
 }
 
 LinuxCollector::Impl::Disk* LinuxCollector::Impl::find_disk(std::string_view name) {
@@ -759,6 +814,13 @@ void LinuxCollector::Impl::sample(Sample& s) {
         }
     }
     if (mhz_last) s.setf(id.mhz, 1, *mhz_last);
+    if (slow_tick) hwmon.refresh_stored();
+    if (board_id)
+        if (auto v = hwmon.board_max()) s.set(*board_id, static_cast<int64_t>(std::round(*v)));
+    for (size_t k = 0; k < fan_ids.size(); k++)
+        if (auto v = hwmon.value_at(fan_items[k])) s.set(fan_ids[k], static_cast<int64_t>(std::round(*v)));
+    if (batt_id)
+        if (auto b = sensors::linux_battery(); b && b->watts) s.setf(*batt_id, 10, *b->watts);
     mark(kPTemps, pt);
 
     if (rapl.mode() != Rapl::Mode::None) {
@@ -800,6 +862,12 @@ void LinuxCollector::Impl::info(std::string& out) {
     if (!rapl.problem().empty() && rapl.mode() == Rapl::Mode::None) out += std::format("note.rapl={}\n", rapl.problem());
     if (rapl.mode() == Rapl::Mode::Helper) out += rapl.legacy() ? "rapl=helper-legacy\n" : "rapl=helper\n";
     if (rapl.mode() == Rapl::Mode::Direct) out += "rapl=direct\n";
+    for (size_t k = 0; k < fan_ids.size(); k++) {
+        const auto& it = hwmon.items[fan_items[k]];
+        out += std::format("fan.{}={}\n", k, it.label);
+        if (it.max) out += std::format("fan.{}.max={}\n", k, zfmt(*it.max, 0));
+    }
+    out += "sensors=1\n";
     if (nv_paged > 0) out += std::format("nvml_paged_kib={}\n", nv_paged / 1024);
 }
 
@@ -812,6 +880,7 @@ Result<> LinuxCollector::sample(Sample& s) {
 }
 
 void LinuxCollector::info(std::string& out) { impl_->info(out); }
+void LinuxCollector::sensor_list(std::string& out, const Sample& s) { impl_->sensor_list(out, s); }
 
 void LinuxCollector::profile(bool enable, size_t n) {
     if (enable) {

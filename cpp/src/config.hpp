@@ -32,6 +32,12 @@ struct Config {
     PlugCfg plug;
     std::string agent_coord_dir, cgroup_root;
     bool jobs = true;
+    // TUI: mouse reporting (clicks, wheel, swipes); off keeps the terminal's
+    // own text selection without holding Shift
+    bool mouse = true;
+    // [api] proc_args: who gets process command lines: "local" (the Unix
+    // socket only; TCP clients get names), "all" or "none"
+    std::string proc_args = "local";
     std::string style = "btop", mem_graphs = "merged", btop_theme;
     int64_t cache_ttl = 900;
 

@@ -13,10 +13,14 @@
 #include <unordered_map>
 #include <vector>
 
+#include "btop.hpp"
+#include "collect.hpp"
 #include "config.hpp"
 #include "graph.hpp"
 #include "jobsview.hpp"
+#include "procs.hpp"
 #include "proto.hpp"
+#include "sensors.hpp"
 #include "term.hpp"
 #include "tui.hpp"
 #include "util.hpp"
@@ -107,6 +111,144 @@ public:
 private:
     std::string buf_;
 };
+
+// ------------------------------------------------------------ clicks
+
+// Scrolling that keys, the wheel, swipes and the "more" counts share.
+enum class Nav : uint8_t { Up, Down, PageUp, PageDown, Home, End };
+
+// What a click does: a key, a host (its number key or tab), scrolling, or
+// the process list (the wheel scrolls it; a click does nothing).
+struct Act {
+    enum Kind : uint8_t { KKey, KHost, KNav, KProcs } kind = KKey;
+    uint8_t key = 0;
+    size_t host = 0;
+    Nav nav = Nav::Up;
+    static Act k(uint8_t c) { return {KKey, c, 0, Nav::Up}; }
+    static Act h(size_t i) { return {KHost, 0, i, Nav::Up}; }
+    static Act n(Nav v) { return {KNav, 0, 0, v}; }
+    static Act procs() { return {KProcs, 0, 0, Nav::Up}; }
+    bool operator==(const Act& o) const {
+        if (kind != o.kind) return false;
+        switch (kind) {
+        case KKey: return key == o.key;
+        case KHost: return host == o.host;
+        case KNav: return nav == o.nav;
+        default: return true;
+        }
+    }
+};
+
+struct Hit {
+    size_t x, y, w, h;
+    Act act;
+};
+
+// The clickable areas of the last frame, in screen cells. A page taller than
+// the window is drawn with `dy` rows scrolled away and `clip_h` rows shown:
+// areas are moved and cut to what is on screen.
+struct Hits {
+    static constexpr size_t kMax = 320;
+    std::vector<Hit> items;
+    size_t dy = 0;
+    size_t clip_h = SIZE_MAX;
+
+    void clear() {
+        items.clear();
+        dy = 0;
+        clip_h = SIZE_MAX;
+    }
+    // Whether any of it is on screen.
+    bool add(size_t x, size_t y, size_t w, size_t hh, Act act);
+    // The topmost area at (x, y): later areas are on top of earlier ones.
+    [[nodiscard]] std::optional<Act> at(size_t x, size_t y) const;
+    [[nodiscard]] bool has(const Act& a) const;
+};
+
+// A footer hint ("b classic"); with an action it is clickable. `join`: no
+// " · " before it ("+/- zoom" is "+", "/", "-", " zoom").
+struct Hint {
+    std::string_view t;
+    std::optional<Act> act;
+    bool join = false;
+    Style st = Style::dimmed();
+    Hint(std::string_view t_, std::optional<Act> act_ = std::nullopt, bool join_ = false, Style st_ = Style::dimmed())
+        : t(t_), act(act_), join(join_), st(st_) {}
+};
+
+// Hints joined by " · " on row y. Hints from `pin` on (scroll counts) are
+// kept in view: when the line is too long they are right-aligned and the
+// others are cut before them.
+void hint_line(Screen& s, size_t y, size_t w, std::span<const Hint> segs, size_t pin, Hits* hits);
+
+// ------------------------------------------------------------ keys
+
+// A mouse report; coordinates are 0-based cells.
+struct Mouse {
+    enum class Ev : uint8_t { Press, Release, Drag, Move, WheelUp, WheelDown, Other };
+    Ev ev = Ev::Other;
+    uint8_t button = 0;  // 0 left, 1 middle, 2 right
+    size_t x = 0, y = 0;
+    static Mouse decode(uint32_t cb, size_t x1, size_t y1, bool released);
+    bool operator==(const Mouse&) const = default;
+};
+
+struct Key {
+    enum class Kind : uint8_t { Byte, Csi, Ss3, MouseRep, Ignored, Incomplete };
+    Kind kind = Kind::Ignored;
+    uint8_t byte = 0;         // Byte; the final of Csi / Ss3
+    std::string_view params;  // Csi
+    Mouse mouse;              // MouseRep
+};
+struct ParsedKey {
+    Key key;
+    size_t len = 0;
+};
+// The next key in b (non-empty) and its length: complete CSI and SS3
+// sequences are one key, mouse reports are one key.
+ParsedKey parse_key(std::string_view b);
+
+inline constexpr size_t kKeyPendMax = 32;
+inline constexpr size_t kReadMax = 1024;
+inline constexpr size_t kWheelLines = 3;
+inline constexpr uint64_t kEscJoinNs = 50'000'000;
+
+// ------------------------------------------------------------ panels
+
+// The btop view's process and sensors boxes: answers to `p` / `n`
+// requests (or the local scanner), key and scroll state (panels.zig State).
+struct PanelState {
+    static constexpr size_t kMaxRows = 500;
+    static constexpr size_t kMaxSensors = 1024;
+    procs::Key key = procs::Key::Cpu;
+    size_t scroll = 0;
+    std::string praw;
+    procs::Header hdr;
+    std::vector<procs::Row> rows;
+    bool have_procs = false;
+    std::string sraw;
+    std::vector<sensors::Entry> ents;
+    bool have_sensors = false;
+    uint64_t p_req_ns = 0, s_req_ns = 0;
+    // set while drawing: the boxes are on screen (requests only then)
+    bool want_procs = false, want_sensors = false;
+    size_t visible = 20;
+
+    void reset();
+    void on_procs(std::string_view payload);
+    void on_sensors(std::string_view payload);
+    [[nodiscard]] size_t want_rows() const;
+    void maybe_request(Conn& cn, const Info& info, uint32_t interval_s);
+    void local_refresh(procs::Scanner& sc, Collector& col, const Sample& sample, OptD cpu_w);
+    bool on_key(uint8_t k, const Info& info);
+    void scroll_by(long n);
+    [[nodiscard]] size_t max_scroll() const;
+};
+bool supports_procs(const Info& info);
+bool supports_sensors(const Info& info);
+bool has_key(const Info& info, procs::Key k);
+// The command line without what the name already says.
+std::string_view args_tail(std::string_view name, std::string_view args);
 
 // Name index of a result frame.
 class FrameIndex {
@@ -263,6 +405,29 @@ struct App {
     std::string pend_live;
     std::unique_ptr<Fleet> fleet;
     bool show_fleet = false;
+    // an escape sequence cut at the end of a read, and when a lone ESC was held
+    std::string key_pend;
+    uint64_t key_pend_ns = 0;
+    // the status line says "reconnected; waiting for data" until a live frame
+    bool await_live = false;
+    // process and sensors boxes (btop view)
+    PanelState pv;
+    // `o`: the boxes off where on by default (wide, narrow, strip), on where off (medium)
+    bool panels_flip = false;
+    Hits hits;
+    // host view page taller than the window: first row shown, largest first
+    // row (0: the page fits), rows shown; the page is drawn into vscr
+    size_t vscroll = 0, vmax = 0, vpage = 0;
+    Screen vscr;
+    bool procs_on_screen = false;
+    // a left-button press: a click on release if it did not move, a drag if it did
+    struct Press {
+        size_t x, y, last_y;
+        bool moved;
+        long acc;
+        std::optional<Act> target;
+    };
+    std::optional<Press> press;
 
     [[nodiscard]] bool has_conn() const { return conn.has_value(); }
     Derived derive(const Look& l) const;
@@ -275,6 +440,18 @@ struct App {
     [[nodiscard]] bool zoomed() const { return mode != kLive && z.n > 0; }
     [[nodiscard]] std::span<const float> zs(const std::array<float, kZCap>& a) const { return z.of(a); }
     void footer(size_t y, size_t w);
+    // Which boxes the btop layout has for this host.
+    [[nodiscard]] BoxOpts box_opts(bool has_power) const;
+    // The host offers process or sensor lists and the layout can show them.
+    [[nodiscard]] bool panels_avail() const;
+    // Standalone mode: the process and sensors boxes from in-process readers.
+    void local_panels();
+    bool on_keys(std::string_view keys);
+    bool on_sequence(const Key& k);
+    bool nav(Nav n, bool page);
+    bool on_mouse(const Mouse& m);
+    bool drag_by(long d, Press& p);
+    bool act(const Act& a);
     void set_status(std::string s) { status_msg = s.size() >= 128 ? std::string() : std::move(s); }
     void draw();
 };
@@ -287,6 +464,16 @@ void classic_draw(App& app);
 using LayoutMeasure = std::function<size_t(size_t gh, size_t* out)>;
 size_t layout_plan(Layout& l, const LayoutKey& key, size_t rows, size_t ncol, const LayoutMeasure& measure,
                    size_t* heights);
+
+// Hooks for the unit tests (tui.cpp internals).
+namespace tui_test {
+bool quit_requested();
+void reset_quit();
+void conn_lost(App& app, std::string_view why);
+void connect_host(App& app);
+void on_live(App& app, std::string_view payload);
+void scroll(App& app, int dir);
+}  // namespace tui_test
 
 // btop.cpp
 bool btop_fits(size_t w, size_t h);
