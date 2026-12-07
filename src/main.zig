@@ -5,6 +5,14 @@ const daemon = @import("daemon.zig");
 const status = @import("status.zig");
 const report = @import("report.zig");
 
+/// A panic in the TUI must not leave the terminal in raw or mouse mode.
+pub const panic = std.debug.FullPanic(panicRestore);
+
+fn panicRestore(msg: []const u8, first_trace_addr: ?usize) noreturn {
+    @import("tui.zig").emergencyRestore();
+    std.debug.defaultPanic(msg, first_trace_addr);
+}
+
 fn fail(e: anyerror) noreturn {
     if (e != error.BadArgs and e != error.Connect) sys.eprint("vitals: {s}\n", .{@errorName(e)});
     std.process.exit(1);
@@ -19,6 +27,8 @@ const usage =
     \\              [--privacy 1|2]                          for screenshots: 1 hides host names and
     \\                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)
     \\              [--fleet]                                every host at once (f toggles it)
+    \\              [--no-mouse]                             no clicks/wheel; the terminal keeps its
+    \\                                                       own selection (config: mouse = false)
     \\       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
     \\       vitals status                                     daemon and storage status
     \\       vitals summary --since 7d [--json]                metric statistics, power and cost
@@ -29,8 +39,8 @@ const usage =
     \\
 ;
 
-const with_value = [_][]const u8{ "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n" };
-const flags = [_][]const u8{ "--jobs", "--json", "--wall", "--csv", "--fleet" };
+const with_value = [_][]const u8{ "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--scroll", "--until", "--zoom", "-n" };
+const flags = [_][]const u8{ "--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse" };
 var bad_arg: usize = 0;
 
 /// The positional words of `list` (command, then its arguments), skipping
@@ -173,6 +183,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         tui.style_override = args.opt("--style");
         if (args.opt("--privacy")) |pv| tui.privacy = @min(2, std.fmt.parseInt(u8, pv, 10) catch 1);
         tui.fleet_start = args.flag("--fleet");
+        tui.no_mouse = args.flag("--no-mouse");
+        if (args.opt("--scroll")) |sc| tui.dump_scroll = std.fmt.parseInt(usize, sc, 10) catch {
+            sys.eprint("vitals: --scroll takes a number of rows\n", .{});
+            std.process.exit(2);
+        };
         try tui.main(gpa, &cfg, args.opt("--host"));
     } else if (eql(u8, cmd, "daemon")) {
         daemon.main(gpa, &cfg) catch std.process.exit(1);

@@ -22,7 +22,9 @@ const Ink = term.Ink;
 const Hist = tui.Hist;
 const ulen = tui.ulen;
 
-pub const max_hosts = 16;
+/// Hosts the fleet view connects to and shows (more are counted in the
+/// footer); the view scrolls when they do not fit.
+pub const max_hosts = 256;
 const max_gpu_rows = 2;
 
 pub const State = enum { idle, connecting, live, down };
@@ -152,6 +154,10 @@ pub const Fleet = struct {
     open_: bool = false,
     /// hosts in the table beyond max_hosts (named in the footer)
     extra: usize = 0,
+    /// first card row shown (wheel, swipe, arrows, PgUp/PgDn, Home/End)
+    scroll: usize = 0,
+    /// the grid of the last frame (scroll limits, drag step)
+    grid: Grid = .{},
 
     pub fn init(gpa: Allocator, hosts: []const config.Host) !*Fleet {
         const f = try gpa.create(Fleet);
@@ -757,8 +763,67 @@ fn boxInk(i: usize) Ink {
 
 const superscript = [_][]const u8{ "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹" };
 
+/// Smallest card that shows CPU, RAM and the info line (border included):
+/// below it the view scrolls instead of squeezing the cards.
+pub const card_min = 5;
+
+/// Cards in a grid: `cols` per row, `rows` rows in all, `vis` of them on
+/// screen from row `first`; `avail` rows for the cards (the rest is the
+/// footer). Scrolls when every row does not fit at card_min.
+pub const Grid = struct {
+    cols: usize = 1,
+    rows: usize = 0,
+    vis: usize = 0,
+    first: usize = 0,
+    avail: usize = 0,
+    footer: bool = false,
+
+    pub fn scrolls(g: Grid) bool {
+        return g.vis < g.rows;
+    }
+    pub fn maxFirst(g: Grid) usize {
+        return g.rows - g.vis;
+    }
+    /// Height of visible row `ri` (rows share the space, the first ones
+    /// get the remainder).
+    pub fn rowH(g: Grid, ri: usize) usize {
+        if (g.vis == 0) return 0;
+        return g.avail / g.vis + @as(usize, if (ri < g.avail % g.vis) 1 else 0);
+    }
+    /// Hosts above and below the visible rows.
+    pub fn above(g: Grid) usize {
+        return g.first * g.cols;
+    }
+    pub fn below(g: Grid, n: usize) usize {
+        return n -| (g.first + g.vis) * g.cols;
+    }
+};
+
+pub fn gridFor(w: usize, h: usize, n: usize, scroll: usize) Grid {
+    // columns: in a short pane (under 24 rows) the hosts sit side by side,
+    // as many as get 32 columns each, like the host view's strip; otherwise
+    // two on wide screens, or when one column would leave boxes shorter
+    // than their content
+    var g = Grid{ .footer = h >= 12 };
+    g.avail = if (g.footer) h - 1 else h;
+    g.cols = if (n == 0) 1 else if (h < 24) std.math.clamp(w / 32, 1, n) else if (n >= 2 and (w >= 160 or (w >= 100 and g.avail / n < 6))) 2 else 1;
+    g.rows = (n + g.cols - 1) / g.cols;
+    g.vis = g.rows;
+    if (g.rows > 0 and g.avail / g.rows < card_min) {
+        // a short pane that scrolls gets a footer row for the "more" counts
+        if (!g.footer and h >= 4) {
+            g.footer = true;
+            g.avail = h - 1;
+        }
+        g.vis = std.math.clamp(g.avail / card_min, 1, g.rows);
+    }
+    g.first = @min(scroll, g.rows - g.vis);
+    return g;
+}
+
 /// The whole fleet view: boxes in a grid, then the footer (or `status`).
-pub fn draw(f: *Fleet, s: *Screen, status: []const u8) void {
+/// Clickable things (cards, the footer's keys and "more" counts) go to `hits`.
+pub fn draw(f: *Fleet, s: *Screen, status: []const u8, hits: ?*tui.Hits) void {
     var vis: [max_hosts]*Host = undefined;
     var nv: usize = 0;
     for (f.hosts) |*h| {
@@ -766,47 +831,53 @@ pub fn draw(f: *Fleet, s: *Screen, status: []const u8) void {
         vis[nv] = h;
         nv += 1;
     }
-    // short panes (as the host view's strip) give the footer row to the boxes
-    const footer = s.h >= 12;
-    const avail_h = if (footer) s.h -| 1 else s.h;
-    var shown = nv;
-    // columns: in a short pane (under 24 rows) the hosts sit side by side,
-    // as many as get 32 columns each, like the host view's strip; otherwise
-    // two on wide screens, or when one column would leave boxes shorter
-    // than their content
-    const cols: usize = if (nv == 0) 1 else if (s.h < 24) std.math.clamp(s.w / 32, 1, nv) else if (nv >= 2 and (s.w >= 160 or (s.w >= 100 and avail_h / nv < 6))) 2 else 1;
-    var rows = (shown + cols - 1) / @max(cols, 1);
-    // drop hosts that do not fit (each box needs 3 rows)
-    while (rows > 0 and avail_h / rows < 3) {
-        shown -= @min(shown, cols);
-        rows = (shown + cols - 1) / cols;
-    }
+    const g = gridFor(s.w, s.h, nv, f.scroll);
+    f.grid = g;
+    f.scroll = g.first;
     var y: usize = 0;
-    for (0..rows) |ri| {
-        const bh = avail_h / rows + @as(usize, if (ri < avail_h % rows) 1 else 0);
-        const first = ri * cols;
-        const in_row = @min(cols, shown - first);
+    for (0..g.vis) |vi| {
+        const ri = g.first + vi;
+        const bh = g.rowH(vi);
+        const first = ri * g.cols;
+        const in_row = @min(g.cols, nv - first);
         var x: usize = 0;
         for (0..in_row) |ci| {
             const bw = s.w / in_row + @as(usize, if (ci < s.w % in_row) 1 else 0);
-            hostBox(s, .{ .x = x, .y = y, .w = bw, .h = bh }, vis[first + ci], first + ci);
+            const h = vis[first + ci];
+            hostBox(s, .{ .x = x, .y = y, .w = bw, .h = bh }, h, first + ci);
+            if (hits) |ht| _ = ht.add(x, y, bw, bh, .{ .host = h.idx });
             x += bw;
         }
         y += bh;
     }
     // footer
-    if (footer) {
+    if (g.footer) {
         const fy = s.h - 1;
+        var ab: [24]u8 = undefined;
+        var bb: [24]u8 = undefined;
+        const up = g.above();
+        const down = g.below(nv);
+        // only while there is something to scroll to; kept in view (the
+        // other hints, or a status message, give way to them)
+        const more = [_]tui.Hint{
+            .{ .t = if (up > 0) fmt(&ab, "▲ {d} more", .{up}) else "", .act = .{ .nav = .page_up } },
+            .{ .t = if (down > 0) fmt(&bb, "▼ {d} more", .{down}) else "", .act = .{ .nav = .page_down } },
+        };
         if (status.len > 0) {
-            _ = s.text(0, fy, status, st(T().available.e), s.w);
+            tui.hintLine(s, fy, s.w, &(.{tui.Hint{ .t = status, .st = st(T().available.e) }} ++ more), 1, hits);
         } else {
-            var b: [160]u8 = undefined;
-            var mb: [24]u8 = undefined;
-            // hosts that do not fit, and hosts past the fleet's 16
-            const hidden = nv - shown + f.extra;
-            const more: []const u8 = if (hidden > 0) fmt(&mb, " · +{d} not shown", .{hidden}) else "";
-            const t = fmt(&b, "q quits · f host view · 1-{d} open a host · {d} hosts{s}", .{ @max(@min(f.hosts.len, 9), 1), nv, more });
-            _ = s.text(0, fy, t, Style.dim_, s.w);
+            var nb: [24]u8 = undefined;
+            var hb: [24]u8 = undefined;
+            var mb: [32]u8 = undefined;
+            const segs = [_]tui.Hint{
+                .{ .t = "q quits" },
+                .{ .t = "f host view", .act = .{ .key = 'f' } },
+                .{ .t = fmt(&nb, "1-{d} open a host", .{@max(@min(f.hosts.len, 9), 1)}) },
+                .{ .t = fmt(&hb, "{d} hosts", .{nv}) },
+                // past the fleet's max_hosts: counted, never shown
+                .{ .t = if (f.extra > 0) fmt(&mb, "+{d} not shown", .{f.extra}) else "" },
+            } ++ more;
+            tui.hintLine(s, fy, s.w, &segs, segs.len - 2, hits);
         }
     }
     paintTheme(s);
@@ -1131,7 +1202,7 @@ test "fleet layout writes stay inside the screen at every size" {
         try s.resize(sz[0], sz[1]);
         s.clear();
         s.clipped = 0;
-        draw(f, &s, "");
+        draw(f, &s, "", null);
         if (s.clipped != 0) std.debug.print("fleet clipped at {d}x{d}: {d}\n", .{ sz[0], sz[1], s.clipped });
         try testing.expectEqual(@as(usize, 0), s.clipped);
     }
@@ -1206,14 +1277,14 @@ test "fleet survives hostile and truncated frames" {
     for ([_][2]usize{ .{ 120, 40 }, .{ 50, 20 }, .{ 23, 9 } }) |sz| {
         try s.resize(sz[0], sz[1]);
         s.clear();
-        draw(f, &s, "");
+        draw(f, &s, "", null);
     }
     // a cut directory keeps only whole entries
     for (1..d.len()) |cut| {
         try feedHost(f, h, &.{ .{ .ty = 'D', .p = d.items()[0..cut] }, .{ .ty = 'L', .p = l.items() } });
         for (h.dir.names) |n| _ = n.len;
         s.clear();
-        draw(f, &s, "");
+        draw(f, &s, "", null);
     }
 }
 
@@ -1326,22 +1397,114 @@ test "fleet: lookups run off the UI thread and resolve numeric hosts" {
     try testing.expect(f.hosts[1].res == null);
 }
 
-test "fleet footer counts hosts past the 16 it shows" {
-    // regression: hosts after the 16th were dropped without a word
-    const gpa = testing.allocator;
-    var hosts: [20]config.Host = undefined;
-    var names: [20][8]u8 = undefined;
+fn screenLine(s: *const Screen, y: usize, buf: []u8) []const u8 {
+    var n: usize = 0;
+    for (s.back[y * s.w ..][0..s.w]) |cl| n += std.unicode.utf8Encode(cl.ch, buf[n..]) catch 0;
+    return buf[0..n];
+}
+
+test "fleet scroll math: every host reachable, cards never squeezed" {
+    const t = testing;
+    const sizes = [_][2]usize{ .{ 40, 80 }, .{ 80, 24 }, .{ 120, 40 }, .{ 200, 60 }, .{ 50, 100 }, .{ 60, 40 }, .{ 100, 10 }, .{ 30, 5 } };
+    for ([_]usize{ 1, 16, 40, 100 }) |n| for (sizes) |sz| {
+        const g0 = gridFor(sz[0], sz[1], n, 0);
+        try t.expect(g0.vis >= 1 and g0.vis <= g0.rows);
+        try t.expect(g0.rows * g0.cols >= n and (g0.rows - 1) * g0.cols < n);
+        // the rows shown share the space exactly
+        var sum: usize = 0;
+        for (0..g0.vis) |r| sum += g0.rowH(r);
+        try t.expectEqual(g0.avail, sum);
+        if (g0.scrolls()) {
+            // scrolling instead of squeezing: every card gets card_min
+            if (g0.avail >= card_min) try t.expect(g0.rowH(g0.vis - 1) >= card_min);
+            try t.expect(g0.footer); // the "more" counts have a row
+            try t.expectEqual(@as(usize, 0), g0.above());
+            try t.expect(g0.below(n) > 0);
+            // scrolled to the end: the last host is shown, nothing below
+            const ge = gridFor(sz[0], sz[1], n, 1 << 20);
+            try t.expectEqual(ge.rows - ge.vis, ge.first);
+            try t.expectEqual(@as(usize, 0), ge.below(n));
+            try t.expect(ge.above() > 0);
+            // above + shown + below = every host, at every offset
+            for (0..ge.first + 1) |sc| {
+                const g = gridFor(sz[0], sz[1], n, sc);
+                const shown = @min(n, (g.first + g.vis) * g.cols) - g.first * g.cols;
+                try t.expectEqual(n, g.above() + shown + g.below(n));
+            }
+        } else {
+            try t.expectEqual(@as(usize, 0), g0.below(n));
+            if (g0.avail >= card_min * g0.rows) try t.expect(g0.rowH(g0.vis - 1) >= card_min);
+        }
+    };
+    // one host never scrolls; a hundred do where one column holds few
+    try t.expect(!gridFor(80, 24, 1, 0).scrolls());
+    try t.expect(!gridFor(200, 60, 16, 0).scrolls());
+    const g = gridFor(80, 24, 100, 0);
+    try t.expectEqual(@as(usize, 1), g.cols);
+    try t.expectEqual(@as(usize, 4), g.vis); // 23 rows / 5
+    try t.expectEqual(@as(usize, 96), gridFor(80, 24, 100, 99).first);
+    try t.expectEqual(@as(usize, 2), gridFor(200, 60, 100, 0).cols);
+}
+
+test "fleet scrolls past 16 hosts: counts only when there is more, cards clickable" {
+    const t = testing;
+    const gpa = t.allocator;
+    var hosts: [100]config.Host = undefined;
+    var names: [100][8]u8 = undefined;
     for (&hosts, 0..) |*h, i| h.* = .{ .name = fmt(&names[i], "h{d}", .{i}), .addr = "/nonexistent" };
-    const f = try Fleet.init(gpa, &hosts);
+    for ([_]usize{ 1, 16, 40, 100 }) |n| {
+        const f = try Fleet.init(gpa, hosts[0..n]);
+        defer f.deinit();
+        try t.expectEqual(@as(usize, 0), f.extra);
+        for (0..n) |i| try fakeHost(gpa, f, i, if (i % 3 == 0) 'g' else if (i % 3 == 1) 'n' else 'x');
+        var s = Screen{ .gpa = gpa };
+        defer s.deinit();
+        for ([_][2]usize{ .{ 40, 80 }, .{ 80, 24 }, .{ 120, 40 }, .{ 200, 60 } }) |sz| {
+            try s.resize(sz[0], sz[1]);
+            f.scroll = 0;
+            var sc: usize = 0;
+            while (true) : (sc += 1) {
+                f.scroll = sc;
+                s.clear();
+                s.clipped = 0;
+                var hits = tui.Hits{};
+                draw(f, &s, "", &hits);
+                try t.expectEqual(@as(usize, 0), s.clipped);
+                const g = f.grid;
+                var lb: [1600]u8 = undefined;
+                const foot = screenLine(&s, s.h - 1, &lb);
+                // no misleading UI: a count only when it scrolls somewhere
+                try t.expectEqual(g.above() > 0, std.mem.indexOf(u8, foot, "▲") != null);
+                try t.expectEqual(g.below(n) > 0, std.mem.indexOf(u8, foot, "▼") != null);
+                try t.expect(std.mem.indexOf(u8, foot, "not shown") == null);
+                // the top-left card is the first host of the first row shown
+                try t.expectEqual(@as(?tui.Act, .{ .host = g.first * g.cols }), hits.at(1, 1));
+                if (g.below(n) > 0) try t.expect(hits.has(.{ .nav = .page_down }));
+                if (g.above() > 0) try t.expect(hits.has(.{ .nav = .page_up }));
+                // a hint is clickable exactly when it is shown whole
+                try t.expectEqual(std.mem.indexOf(u8, foot, "f host view") != null, hits.has(.{ .key = 'f' }));
+                if (sc >= g.first and sc > 0 or !g.scrolls()) break;
+            }
+            if (n == 100) try t.expect(f.grid.scrolls());
+        }
+    }
+}
+
+test "fleet footer counts hosts past the ones it can show" {
+    // regression: hosts past the cap were dropped without a word
+    const gpa = testing.allocator;
+    const n = max_hosts + 4;
+    const hosts = try gpa.alloc(config.Host, n);
+    defer gpa.free(hosts);
+    for (hosts) |*h| h.* = .{ .name = "h", .addr = "/nonexistent" };
+    const f = try Fleet.init(gpa, hosts);
     defer f.deinit();
     try testing.expectEqual(@as(usize, 4), f.extra);
     var s = Screen{ .gpa = gpa };
     defer s.deinit();
     try s.resize(200, 60);
     s.clear();
-    draw(f, &s, "");
-    var line: [800]u8 = undefined;
-    var n: usize = 0;
-    for (s.back[(s.h - 1) * s.w ..][0..s.w]) |cl| n += std.unicode.utf8Encode(cl.ch, line[n..]) catch 0;
-    try testing.expect(std.mem.indexOf(u8, line[0..n], "+4 not shown") != null);
+    draw(f, &s, "", null);
+    var line: [1600]u8 = undefined;
+    try testing.expect(std.mem.indexOf(u8, screenLine(&s, s.h - 1, &line), "+4 not shown") != null);
 }
