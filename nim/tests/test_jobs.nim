@@ -71,7 +71,8 @@ suite "jobs":
     check monthName(0) == "1970-01"
     check monthName(-5) == "1970-01"
     check monthName(951_782_400) == "2000-02"   # 2000-02-29
-    check monthName(high(int64)).endsWith("-12") or monthName(high(int64)).len > 7
+    check monthName(high(int64)) == "9999-12"
+    check monthName(low(int64)) == "1970-01"
 
   test "summaries":
     let dir = createTempDir("vitals-nim-jobs", "")

@@ -13,9 +13,9 @@
 ## elsewhere). Fixes over Zig (as in the C port): names are kept whole (Zig
 ## cuts them at 96 bytes), untrusted times from files (lease grant, block
 ## starts, live.state, .vjs names) must be sane before any arithmetic,
-## oversized scales are skipped, and monthName works for any time (Zig's
-## epoch helpers overflow a u16 year past 65535, which panics the daemon on a
-## 'J' request with a far-future `since`).
+## oversized scales are skipped, and monthName clamps to year 9999 (Zig
+## 783f5bc overflowed a u16 year on a far-future 'j' `since`; fixed in Zig
+## e778660, whose sorted summary order this file also follows).
 
 import std/[json, options, math, strutils, posix, algorithm]
 import sys, codec, store, parse, config, collect, series
@@ -254,10 +254,11 @@ proc civil(days: int64, y: var int64, m, d: var int) =
   y = yoe + era * 400 + (if m <= 2: 1 else: 0)
 
 proc monthName*(ts: int64): string =
-  ## "YYYY-MM" (UTC) of a time; negative times count as 0.
+  ## "YYYY-MM" (UTC) of a time, clamped to 1970-01 .. 9999-12.
   var y: int64
   var m, d: int
-  civil(floorDiv64(max(ts, 0), 86400), y, m, d)
+  # clamped to year 9999, as Zig since e778660 (its epoch helpers overflow)
+  civil(floorDiv64(clamp(ts, 0'i64, 253_402_300_799'i64), 86400), y, m, d)
   result = $y
   while result.len < 4: result = "0" & result
   result.add '-'
@@ -387,11 +388,14 @@ proc readJobSeries*(dir, key: string, startHint: int64, res: var QResult): bool 
 
 proc appendSummaries*(dir: string, since: int64, outp: var string) =
   ## Append summary objects (comma-separated) ended at or after `since`, from
-  ## dir/YYYY-MM.jsonl in directory order (as Zig).
+  ## dir/YYYY-MM.jsonl in name order (Zig 783f5bc used directory order; it
+  ## sorts since e778660).
   let sinceMonth = monthName(since)
   var first = true
   var data: string
-  for name in listDir(dir):
+  var names = listDir(dir)
+  names.sort()
+  for name in names:
     if name.len != 13 or not name.endsWith(".jsonl"): continue
     if name[0 ..< 7] < sinceMonth: continue
     if not readFileMax(dir & "/" & name, 256 shl 20, data): continue
