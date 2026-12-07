@@ -382,6 +382,54 @@ here.
 - The zig-fixes behaviour changes listed under "For the other ports to
   follow".
 
+## Swift catch-up to main (branch swift-catchup, 7 December 2026, Swift only)
+
+vitals-swift ported zig-fixes, zig-panels (process and sensors boxes, daemon
+`p`/`n` requests, privacy, fleet top process) and zig-mouse (SGR mouse,
+`^Z`, scrolling fleet and host pages, `--scroll`, `--keys`). Re-run
+(`parity/run.sh --quick vitals-zig vitals-swift-new`, mac, reference =
+installed vitals-zig from main 75c4048):
+
+```
+check                             | vitals-zig       | vitals-swift-new
+----------------------------------+------------------+-----------------
+cli                               | identical        | identical
+flags                             | identical        | differs 2/29
+flags-notty                       | identical        | identical
+flags-daemon-interval0            | identical        | identical
+dump-fake-btop                    | identical        | identical
+dump-fake-classic                 | identical        | identical
+dump-fake-jobs                    | identical        | identical
+dump-fake-fleet                   | identical        | identical
+daemon-start                      | ok               | ok
+daemon-info-keys                  | identical        | identical
+daemon-series                     | identical        | identical
+daemon-live                       | ok               | ok
+dump-real-daemon-vitals-zig       | identical        | identical
+dump-real-daemon-vitals-swift-new | identical        | identical
+hostile-daemon                    | ok               | ok
+hostile-client                    | ok               | ok
+hostile-client-answers            | -                | identical
+stall-recover                     | ok               | ok
+nodaemon-dump                     | identical        | identical
+nodaemon-pty                      | ok               | ok
+keys: shift-right                 | ok               | ok
+keys: F1                          | ok               | ok
+keys: F2                          | ok               | ok
+```
+
+The two `flags` differences are the expected ones: `version` (the binary
+names itself) and `host-unknown` (Z6: Swift shows the connection error).
+Beyond the harness, 1018 `--dump` cases against fake daemons with fixed
+process and sensor answers (sizes × privacy × hosts with and without
+panels, sort keys, `o`, wheel and `--scroll`, classic, jobs, fleets of 40 and
+300 hosts) were all identical to vitals-zig, and a pty script checking mouse
+mode on/off around `q`, `^Z`, `SIGTERM`/`INT`/`HUP`/`QUIT`/`SEGV` and
+`--no-mouse` passed for both on mac and lin-big-omarchy. See
+`swift/docs/COMPARISON.md` for Zig issues found (fleet `onTop` buffer
+overflow on multi-byte names, procs header misaligned below 35 columns,
+process requests continuing in classic view).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
