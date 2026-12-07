@@ -18,6 +18,42 @@ pub extern "c" fn sysctl(name: [*]const c_int, namelen: c_uint, oldp: ?*anyopaqu
 pub extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: *usize, newp: ?*anyopaque, newlen: usize) c_int;
 pub extern "c" fn proc_listallpids(buf: ?*anyopaque, size: c_int) c_int;
 pub extern "c" fn proc_name(pid: c_int, buf: [*]u8, size: u32) c_int;
+pub extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buf: *RusageV6) c_int;
+pub extern "c" fn proc_pidinfo(pid: c_int, flavor: c_int, arg: u64, buf: *anyopaque, size: c_int) c_int;
+pub extern "c" fn mach_timebase_info(info: *TimebaseInfo) kern_return_t;
+
+pub const TimebaseInfo = extern struct { numer: u32 = 0, denom: u32 = 0 };
+
+/// struct rusage_info_v6 (sys/resource.h): a 16-byte UUID, then u64 fields.
+/// `f[k]` is the k-th u64: 0 user_time, 1 system_time (mach absolute units),
+/// 7 phys_footprint, 8 proc_start_abstime, 16/17 diskio bytes read/written,
+/// 31 billed_energy, 40 energy_nj. Sized past every SDK's v6 so a newer
+/// kernel's longer struct never overruns it.
+pub const RusageV6 = extern struct {
+    uuid: [16]u8,
+    f: [80]u64,
+};
+
+/// struct proc_bsdshortinfo (PROC_PIDTBSDSHORTINFO = 13), 64 bytes.
+pub const BsdShortInfo = extern struct {
+    pid: u32,
+    ppid: u32,
+    pgid: u32,
+    status: u32,
+    comm: [16]u8,
+    flags: u32,
+    uid: u32,
+    gid: u32,
+    ruid: u32,
+    rgid: u32,
+    svuid: u32,
+    svgid: u32,
+    rfu: u32,
+};
+
+comptime {
+    if (@sizeOf(BsdShortInfo) != 64) @compileError("proc_bsdshortinfo must be 64 bytes");
+}
 
 /// Every pid, in a buffer grown to what the kernel reports (plus slack for
 /// processes started meanwhile; a full buffer is grown and asked again).

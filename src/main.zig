@@ -264,6 +264,7 @@ test {
     _ = @import("report.zig");
     _ = @import("daemon.zig");
     _ = @import("status.zig");
+    _ = @import("procs.zig");
     if (@import("sys.zig").is_macos) _ = @import("collect_macos.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");
 }
