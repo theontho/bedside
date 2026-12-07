@@ -16,7 +16,7 @@ import * as btop from "./btop.ts";
 import * as fleet from "./fleet.ts";
 import { View as JobsView } from "./jobsview.ts";
 import * as pbox from "./panels.ts";
-import { Scanner } from "./procs.ts";
+import { PowerMean, Scanner } from "./procs.ts";
 
 const HIST = 600;
 const BLOCKS = [0x20, 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x2587, 0x2588];
@@ -879,6 +879,8 @@ interface Local {
   col: collect.Collector;
   sample: Sample;
   procs: Scanner;
+  /** CPU package power since the last process scan (energy split) */
+  procsW: PowerMean;
 }
 
 interface HostCache {
@@ -1477,7 +1479,7 @@ export class App {
     if (this.local !== null) return;
     const reg = new Registry();
     const col = await collect.create(reg);
-    const l: Local = { reg, col, sample: new Sample(), procs: new Scanner() };
+    const l: Local = { reg, col, sample: new Sample(), procs: new Scanner(), procsW: new PowerMean() };
     this.local = l;
     this.intervalS = this.cfg.interval;
     let ib = cap(256, `host=${sys.hostname()}\nsource=local\n`);
@@ -1530,7 +1532,8 @@ export class App {
     if (!l) return;
     if (!this.pv.want_procs && !this.pv.want_sensors) return;
     const cpuW = this.dir.get("p.pkg") ?? this.dir.get("p.apu.cpu");
-    this.pv.localRefresh(l.procs, l.col, l.sample, cpuW);
+    if (this.pv.want_procs) l.procsW.add(cpuW);
+    this.pv.localRefresh(l.procs, l.procsW, l.col, l.sample, cpuW);
   }
 
   /** Which boxes the btop layout has for this host. */

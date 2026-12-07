@@ -163,10 +163,12 @@ export interface Header {
   procs: number;
   unreadable: number;
   window: number;
+  /** seconds between the daemon's scans (0: not sent, an older daemon) */
+  interval: number;
 }
 
 export function emptyHeader(): Header {
-  return { sort: 0, keys: [false, false, false, false, false], energy_est: false, procs: 0, unreadable: 0, window: 0 };
+  return { sort: 0, keys: [false, false, false, false, false], energy_est: false, procs: 0, unreadable: 0, window: 0, interval: 0 };
 }
 
 export interface Row {
@@ -228,6 +230,7 @@ export function parse(text: string, max: number): { hdr: Header; rows: Row[] } {
     else if (k === "procs") hdr.procs = sys.parseUsize(v) ?? 0;
     else if (k === "unreadable") hdr.unreadable = sys.parseUsize(v) ?? 0;
     else if (k === "window") hdr.window = optNum(v) ?? 0;
+    else if (k === "interval") hdr.interval = optNum(v) ?? 0;
   }
   for (i++; i < lines.length; i++) {
     if (rows.length === max) break;
@@ -329,6 +332,53 @@ function pairRank(a: number, b: number): number {
   return (Number.isNaN(a) ? 0 : a) + (Number.isNaN(b) ? 0 : b);
 }
 
+// ---------------------------------------------------------------- scan period
+
+/** How often to scan while a client wants process data. A scan costs about
+ * the same per process (mostly the kernel generating /proc/<pid>/stat), so
+ * a host with many processes scans half as often: every 2 s up to about
+ * 1,000 processes, every 4 s above. The choice is made from the last scan's
+ * count (processes seen, unreadable ones included) with hysteresis so it
+ * does not flap: 2 s -> 4 s above `LARGE_ABOVE`, 4 s -> 2 s below
+ * `SMALL_BELOW`. Rates are always over the actual time between the two
+ * scans. */
+export const PERIOD_SMALL_NS = 2e9;
+export const PERIOD_LARGE_NS = 4e9;
+export const LARGE_ABOVE = 1100;
+export const SMALL_BELOW = 900;
+
+/** The period after a scan that saw `procs` processes, from the current one. */
+export function nextPeriod(cur: number, procs: number): number {
+  if (cur === PERIOD_LARGE_NS) return procs < SMALL_BELOW ? PERIOD_SMALL_NS : PERIOD_LARGE_NS;
+  return procs > LARGE_ABOVE ? PERIOD_LARGE_NS : PERIOD_SMALL_NS;
+}
+
+/** The mean CPU package power over a scan window, for the Linux energy
+ * split: add each sample taken since the last scan and take the mean at the
+ * next one, so a 4 s window splits 4 s of power, not the last second's. */
+export class PowerMean {
+  sum = 0;
+  n = 0;
+
+  add(w: number | null): void {
+    if (w === null || !Number.isFinite(w)) return;
+    this.sum += w;
+    this.n++;
+  }
+
+  /** The mean since the last take (`fallback` when nothing was added); clears. */
+  take(fallback: number | null): number | null {
+    const r = this.n > 0 ? this.sum / this.n : fallback;
+    this.clear();
+    return r;
+  }
+
+  clear(): void {
+    this.sum = 0;
+    this.n = 0;
+  }
+}
+
 export class Scanner {
   /** processes in the last scan: pid and readings (NaN = unknown) */
   n = 0;
@@ -347,6 +397,8 @@ export class Scanner {
   lastNs = 0;
   windowS = 0;
   unreadable = 0;
+  /** scan period chosen from the last scan's process count (nextPeriod) */
+  periodNs = PERIOD_SMALL_NS;
   energyEst = sys.isLinux;
   // Linux
   private page = 4096;
@@ -370,7 +422,8 @@ export class Scanner {
   private argsBuf: Buffer | null = null;
   private idx = new Uint32Array(1024);
 
-  constructor() {
+  /** `root`: the proc file system (a fake one in tests) */
+  constructor(private readonly root = "/proc") {
     if (sys.isLinux) {
       try {
         const L = (require("./libc_linux.ts") as typeof import("./libc_linux.ts")).libc;
@@ -417,10 +470,24 @@ export class Scanner {
   }
 
   /** Forget previous readings (a scan after a long pause would average
-   * rates over the whole pause). */
+   * rates over the whole pause). The period is kept: it follows the host's
+   * process count, not the client. */
   reset(): void {
     this.close();
     this.lastNs = 0;
+    this.windowS = 0;
+  }
+
+  /** Time from the last scan to the next one. A scan without rates (the
+   * first after a pause) is followed by one at the short period, so a client
+   * that just opened the box sees rates as soon as on a small host. */
+  periodNow(): number {
+    return this.windowS === 0 ? PERIOD_SMALL_NS : this.periodNs;
+  }
+
+  /** A scan is due at `nowNs` (`slackNs`: how early a periodic caller may be). */
+  due(nowNs: number, slackNs: number): boolean {
+    return this.lastNs === 0 || Math.max(nowNs - this.lastNs, 0) + slackNs >= this.periodNow();
   }
 
   /** Sort keys this host can answer. */
@@ -477,6 +544,7 @@ export class Scanner {
     }
     this.windowS = dt;
     this.lastNs = nowNs;
+    this.periodNs = nextPeriod(this.periodNs, this.n + this.unreadable);
     if (sys.isMacos && nowNs < this.netUntilNs && nowNs - this.netLastNs >= 4900e6) this.sampleNet(nowNs);
     if (sys.isMacos && this.netRates.size > 0 && nowNs < this.netUntilNs) {
       for (let i = 0; i < this.n; i++) {
@@ -492,7 +560,7 @@ export class Scanner {
   private scanLinux(dt: number, cpuW: number | null): void {
     let names: string[];
     try {
-      names = fs.readdirSync("/proc");
+      names = fs.readdirSync(this.root);
     } catch {
       return;
     }
@@ -520,7 +588,7 @@ export class Scanner {
         }
       }
       if (len === null) {
-        fd = sys.openRead(`/proc/${name}/stat`);
+        fd = sys.openRead(`${this.root}/${name}/stat`);
         if (fd < 0) continue;
         len = sys.preadAll(fd, buf);
         if (len === null || this.openFds >= this.fdBudget) {
@@ -617,7 +685,7 @@ export class Scanner {
 
   /** /proc/<pid>/io into `p` (rates when `same` and the old counters are known). */
   private readIo(name: string, p: Prev, same: boolean, dt: number, i: number): void {
-    const fd = sys.openRead(`/proc/${name}/io`);
+    const fd = sys.openRead(`${this.root}/${name}/io`);
     const len = fd >= 0 ? sys.preadAll(fd, this.ioBuf) : null;
     sys.closeFd(fd);
     if (len === null) {
@@ -777,7 +845,7 @@ export class Scanner {
   /** Answer: header, then the top `n` rows for `key`; command lines only
    * when `args`. */
   write(out: Buf, key: number, n: number, args: boolean): void {
-    let s = `sort=${keyName(key)}\nkeys=${this.keysText()}\nenergy=${this.energyEst ? "est" : "measured"}\nprocs=${this.n + this.unreadable}\nunreadable=${this.unreadable}\nwindow=${sys.fmtD(this.windowS, 2)}\n\n`;
+    let s = `sort=${keyName(key)}\nkeys=${this.keysText()}\nenergy=${this.energyEst ? "est" : "measured"}\nprocs=${this.n + this.unreadable}\nunreadable=${this.unreadable}\nwindow=${sys.fmtD(this.windowS, 2)}\ninterval=${Math.floor(this.periodNs / 1e9)}\n\n`;
     const top = this.topN(key, Math.min(n, 500));
     const nn = (c: Col, i: number) => {
       const x = c.a[i]!;
@@ -789,19 +857,19 @@ export class Scanner {
       let argv = "";
       let name = "";
       if (sys.isLinux) {
-        const st = this.readSmall(`/proc/${pid}/stat`, 1024);
+        const st = this.readSmall(`${this.root}/${pid}/stat`, 1024);
         if (st !== null) {
           const o = st.indexOf("(");
           const c = st.lastIndexOf(")");
           if (o >= 0 && c > o) name = sys.utf8Prefix(st.slice(o + 1, c), 32);
         }
-        const t = this.readSmall(`/proc/${pid}/status`, 2048);
+        const t = this.readSmall(`${this.root}/${pid}/status`, 2048);
         if (t !== null) {
           const uid = parseStatusUid(t);
           if (uid !== null) user = userName(uid);
         }
         if (args) {
-          const raw = this.readRaw(`/proc/${pid}/cmdline`, 512);
+          const raw = this.readRaw(`${this.root}/${pid}/cmdline`, 512);
           if (raw !== null) argv = cmdline(raw);
         }
       } else if (sys.isMacos) {
