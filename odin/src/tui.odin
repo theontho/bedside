@@ -1400,7 +1400,8 @@ dump :: proc(app: ^App, spec: string, ansi: bool) -> bool {
 	if x < 0 do return false
 	w, ok1 := parse_uint(spec[:x])
 	h, ok2 := parse_uint(spec[x + 1:])
-	if !ok1 || !ok2 || w == 0 || h == 0 || w > 4096 || h > 4096 do return false
+	// as Zig: 0x0 prints an empty frame; over 900x1000 is not a terminal
+	if !ok1 || !ok2 || w > 900 || h > 1000 do return false
 	scr_resize(&app.scr, int(w), int(h))
 	if !app.show_fleet do app_connect_host(app)
 	out := out_make(1)

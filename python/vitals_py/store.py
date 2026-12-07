@@ -436,6 +436,21 @@ class SeriesResult:
             self.mx[b] = v
         self.sm[b] += float(v)
 
+    def merge(self, o: SeriesResult) -> None:
+        """Add the raw values bucketed in `o` (same buckets and scale); sums
+        of stored integers are exact, so the result equals adding them here."""
+        if self.scale == 0:
+            self.scale = o.scale
+        for b, n in enumerate(o.n):
+            if n == 0:
+                continue
+            self.n[b] += n
+            if o.mn[b] < self.mn[b]:
+                self.mn[b] = o.mn[b]
+            if o.mx[b] > self.mx[b]:
+                self.mx[b] = o.mx[b]
+            self.sm[b] += o.sm[b]
+
     def add_rollup(self, b: int, n: int, lo: int, mean: int, hi: int) -> None:
         self.n[b] = sat64(self.n[b] + n)
         if lo < self.mn[b]:

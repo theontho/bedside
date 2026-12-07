@@ -122,10 +122,21 @@ final class Nvml {
         putilBuf.deallocate()
     }
 
-    /// The library handle is never closed, so the function pointers stay valid.
+    /// A library that found a GPU is never closed, so the function pointers
+    /// stay valid. As in Zig, one that finds none is shut down and unloaded:
+    /// on a host with NVIDIA's userspace but no NVIDIA GPU, nvmlInit's
+    /// ~18 MiB would otherwise stay resident in the daemon.
     static func load() -> Nvml? {
+        // no NVIDIA kernel driver: nvmlInit would fail, and it loads libcuda
+        // first, which stays mapped after dlclose (as Zig)
+        if access("/proc/driver/nvidia/version", F_OK) != 0 { return nil }
         guard let lib = dlopen("libnvidia-ml.so.1", RTLD_LAZY) else { return nil }
-        return Nvml(lib)
+        if let nv = Nvml(lib) { return nv }
+        typealias FnShutdown = @convention(c) () -> Int32
+        // NOT_INITIALIZED when nvmlInit failed
+        if let shutdown = sym(lib, "nvmlShutdown", FnShutdown.self) { _ = shutdown() }
+        dlclose(lib)
+        return nil
     }
 
     var n: Int { devs.count }

@@ -322,6 +322,10 @@ class Db:
         tier = store.pick_tier(self.tiers, start, step, util.now())
         res = store.Result(names, start, end, step, tier.name)
         store.query_files(self.root, tier, res)
+        # the open hour's slots are bucketed once per name and merged into
+        # every series of that name: a query may repeat a name 65 535 times
+        # (hostile-client q-n65535 took 6-8 s, the daemon unresponsive)
+        opened: dict[int, store.Result] = {}
         for si, s in enumerate(res.series):
             i = self.reg.find(s.name)
             if i is None or i >= len(self.cols):
@@ -329,5 +333,14 @@ class Db:
             c = self.cols[i]
             if c is None:
                 continue
-            res.add_raw_slots(si, self.open_start, self.interval, c, self.reg.get(i)[1], NONE32)
+            scale = self.reg.get(i)[1]
+            if s.scale not in (0, scale):
+                res.add_raw_slots(si, self.open_start, self.interval, c, scale, NONE32)
+                continue
+            tmp = opened.get(i)
+            if tmp is None:
+                tmp = store.Result([s.name], res.start, res.start + res.nb * res.step, res.step, res.tier)
+                tmp.add_raw_slots(0, self.open_start, self.interval, c, scale, NONE32)
+                opened[i] = tmp
+            s.merge(tmp.series[0])
         return res

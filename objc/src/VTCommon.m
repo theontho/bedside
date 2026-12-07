@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -601,6 +602,13 @@ NSString *VTHumanBytes(double n) {
     }
     if (i == 0) return [NSString stringWithFormat:@"%@ B", VTZig(v, 0)];
     return [NSString stringWithFormat:@"%@ %s", VTZig(v, 1), units[i]];
+}
+
+void VTIgnoreSigpipe(void) {
+    struct sigaction ign;
+    memset(&ign, 0, sizeof ign);
+    ign.sa_handler = SIG_IGN;
+    sigaction(SIGPIPE, &ign, NULL);
 }
 
 // ------------------------------------------------------------ stdout

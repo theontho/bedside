@@ -123,6 +123,10 @@ NSMutableData *_Nullable VTReadFile(NSString *path, size_t max, int *_Nullable e
 // Small text file, trimmed of surrounding whitespace; nil when unreadable.
 NSString *_Nullable VTReadSmall(NSString *path);
 int vt_write_all(int fd, const void *p, size_t n); // 0 or -errno
+// Process-wide, as Zig main: a peer that closes first (a daemon restarting or
+// at its client cap, a closed stdout pipe) makes writes fail with EPIPE
+// instead of killing the TUI or a CLI command with SIGPIPE.
+void VTIgnoreSigpipe(void);
 // Write dir/name via dir/.tmp-name, fsync, rename, fsync dir. 0 or -errno.
 int VTWriteAtomic(NSString *dir, NSString *name, NSData *data);
 int VTMkdirP(NSString *path);

@@ -199,12 +199,10 @@ Result<Config> Config::load(const std::string* path) {
             c.finish();
             return c;
         }
-        // Zig reports the error name only
+        // Zig reports the name of its sys.Error (src/sys.zig readFileAlloc)
         if (code == ENOENT) return fail("NotFound", code);
-        if (code == EACCES) return fail("AccessDenied", code);
-        if (code == EFBIG) return fail("FileTooBig", code);
-        if (code == EISDIR) return fail("IsDir", code);
-        return fail(text.error().msg, code);
+        if (code == EACCES || code == EPERM) return fail("Access", code);
+        return fail("Sys", code);
     }
     if (auto rc = c.apply(*text); !rc) return std::unexpected(rc.error());
     c.finish();

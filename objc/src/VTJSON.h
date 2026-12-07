@@ -7,6 +7,8 @@ NS_ASSUME_NONNULL_BEGIN
 // Parse; nil on malformed input. Objects are NSDictionary, arrays NSArray,
 // numbers NSNumber, null NSNull.
 id _Nullable VTJSONParse(NSData *data);
+// NO when arrays/objects nest deeper than the parser can take (512 levels).
+BOOL VTJSONDepthOK(NSData *data);
 NSString *VTJSONStr(id _Nullable v);  // @"" unless a string
 double VTJSONNum(id _Nullable v);      // 0 unless a number
 // Append bytes p[0..n) as a quoted JSON string, escaped as Zig does.

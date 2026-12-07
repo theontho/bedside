@@ -1,6 +1,7 @@
 // TUI jobs view (jobsview.zig).
 #import "VTJobsView.h"
 
+#import "VTJSON.h"
 #import "VTTuiApp.h"
 
 #include <time.h>
@@ -119,7 +120,7 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
 }
 
 - (void)parse:(NSData *)payload {
-    id val = payload.length ? [NSJSONSerialization JSONObjectWithData:payload options:0 error:NULL] : nil;
+    id val = payload.length && VTJSONDepthOK(payload) ? [NSJSONSerialization JSONObjectWithData:payload options:0 error:NULL] : nil;
     if (![val isKindOfClass:[NSDictionary class]]) return;
     NSMutableArray *live = fill(val[@"live"]), *done = fill(val[@"done"]);
     sort_desc(done, end_key);

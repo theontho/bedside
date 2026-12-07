@@ -446,3 +446,16 @@ final class SigpipeTests: XCTestCase {
         XCTAssertTrue(cn.broken)
     }
 }
+
+final class ConfigErrorTests: XCTestCase {
+    /// Regression (S1): a missing --config said FileNotFound; Zig says NotFound
+    /// (and Access, or Sys for anything else, as its sys.readFileAlloc).
+    func testConfigReadErrorsUseZigNames() {
+        XCTAssertThrowsError(try loadConfig("/nonexistent/vitals/config.toml")) { e in
+            XCTAssertEqual((e as? VError)?.name, "NotFound")
+        }
+        XCTAssertThrowsError(try loadConfig("/")) { e in
+            XCTAssertEqual((e as? VError)?.name, "Sys")
+        }
+    }
+}

@@ -15,6 +15,7 @@ export const libc = dlopen("libc.so.6", {
 export const dl = dlopen("libc.so.6", {
   dlopen: { args: [T.ptr, T.i32], returns: T.u64 },
   dlsym: { args: [T.u64, T.ptr], returns: T.u64 },
+  dlclose: { args: [T.u64], returns: T.i32 },
   madvise: { args: [T.u64, T.u64, T.i32], returns: T.i32 },
 }).symbols;
 

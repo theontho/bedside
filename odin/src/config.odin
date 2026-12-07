@@ -75,8 +75,26 @@ expand :: proc(p: string, a: mem.Allocator) -> string {
 Config_Error :: enum {
 	None,
 	Not_Found,
+	Access,
 	Read,
 	Bad_Config,
+}
+
+// The name Zig prints for the same error ("vitals: config: NotFound").
+config_error_name :: proc(e: Config_Error) -> string {
+	switch e {
+	case .None:
+		return ""
+	case .Not_Found:
+		return "NotFound"
+	case .Access:
+		return "Access"
+	case .Read:
+		return "Sys"
+	case .Bad_Config:
+		return "BadConfig"
+	}
+	return "Sys"
 }
 
 // Load config from path (or the default location); missing file = defaults.
@@ -96,6 +114,8 @@ config_load :: proc(cfg: ^Config, path: Maybe(string)) -> Config_Error {
 	data, err := read_file(p, 1 << 20, a)
 	if err == .Not_Found {
 		if path != nil do return .Not_Found
+	} else if err == .Access {
+		return .Access
 	} else if err != .None {
 		return .Read
 	} else {
