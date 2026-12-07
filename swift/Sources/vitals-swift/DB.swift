@@ -116,11 +116,7 @@ final class DB {
             elog("WAL write failed: \(VError.last)")
             return
         }
-        #if os(Linux)
-        fdatasync(walFd)
-        #else
-        fsync(walFd)
-        #endif
+        fsyncFull(walFd)
         walBytes += UInt64(walBuf.count)
         walBuf.removeAll(keepingCapacity: true)
     }

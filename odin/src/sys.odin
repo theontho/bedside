@@ -36,6 +36,7 @@ foreign libc {
 	@(link_name = "getifaddrs") c_getifaddrs :: proc(out: ^^Ifaddrs) -> c.int ---
 	@(link_name = "freeifaddrs") c_freeifaddrs :: proc(p: ^Ifaddrs) ---
 	@(link_name = "round") c_round :: proc(x: f64) -> f64 ---
+	@(link_name = "fcntl") c_fcntl :: proc(fd: c.int, cmd: c.int, #c_vararg args: ..any) -> c.int ---
 }
 
 Error :: enum {
@@ -168,10 +169,23 @@ mkdirp :: proc(path: string) -> Error {
 	return .None
 }
 
+F_FULLFSYNC :: 51 // macOS <sys/fcntl.h>
+
+// Make a file's data and metadata durable, like fsync. On macOS fsync() only
+// hands the data to the drive, which may keep it in its write cache;
+// F_FULLFSYNC also flushes that cache. It falls back to fsync() where the
+// file system does not support it.
+fsync_full :: proc(fd: posix.FD) -> posix.result {
+	when IS_MACOS {
+		if c_fcntl(c.int(fd), F_FULLFSYNC) == 0 do return .OK
+	}
+	return posix.fsync(fd)
+}
+
 fsync_dir :: proc(dir: string) {
 	fd := posix.open(cz(dir), {.CLOEXEC, .DIRECTORY})
 	if fd < 0 do return
-	posix.fsync(fd)
+	fsync_full(fd)
 	posix.close(fd)
 }
 
@@ -182,7 +196,7 @@ write_atomic :: proc(dir: string, name: string, data: []u8) -> Error {
 	fd, err := open_flags(tmp, {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
 	if err != .None do return err
 	werr := write_all(fd, data)
-	if werr == .None && posix.fsync(fd) != .OK do werr = errno_err()
+	if werr == .None && fsync_full(fd) != .OK do werr = errno_err()
 	posix.close(fd)
 	if werr != .None {
 		posix.unlink(cz(tmp))

@@ -159,7 +159,7 @@ db_sync :: proc(db: ^Db) {
 		return
 	}
 	db.wal_bytes += u64(buf_len(&db.wal_buf))
-	posix.fsync(db.wal_fd)
+	fsync_full(db.wal_fd)
 	buf_clear(&db.wal_buf)
 }
 

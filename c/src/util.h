@@ -158,6 +158,10 @@ int write_atomic(const char *dir, const char *name, const void *p, size_t n);
 int mkdirp(const char *path);
 bool path_exists(const char *path);
 int64_t file_size(const char *path); /* -1 when missing */
+/* Make a file's data and metadata durable: fcntl(F_FULLFSYNC) on macOS
+ * (plain fsync() leaves the data in the drive's write cache there), falling
+ * back to fsync() where the file system refuses it; fsync() elsewhere. */
+int fsync_full(int fd);
 void fsync_dir(const char *dir);
 
 /* Directory entry names (without . and ..), caller frees with strv_free. */

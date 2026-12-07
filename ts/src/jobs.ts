@@ -554,7 +554,7 @@ export class Tracker {
       const fd = nfs.openSync(path, nfs.constants.O_WRONLY | nfs.constants.O_CREAT | nfs.constants.O_APPEND, 0o600);
       try {
         sys.writeAllFd(fd, frame.items());
-        nfs.fsyncSync(fd);
+        sys.fsync(fd);
       } finally {
         nfs.closeSync(fd);
       }
@@ -573,7 +573,7 @@ export class Tracker {
       const fd = nfs.openSync(path, nfs.constants.O_WRONLY | nfs.constants.O_CREAT | nfs.constants.O_APPEND, 0o600);
       try {
         sys.writeAllFd(fd, Buffer.from(line, "utf8"));
-        nfs.fsyncSync(fd);
+        sys.fsync(fd);
       } finally {
         nfs.closeSync(fd);
       }

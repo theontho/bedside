@@ -229,6 +229,10 @@ Result<> write_atomic(const std::string& dir, const std::string& name, std::stri
 Result<> mkdirp(const std::string& path);
 bool path_exists(const std::string& path);
 int64_t file_size(const std::string& path);  // -1 when missing
+// Make a file's data and metadata durable: fcntl(F_FULLFSYNC) on macOS
+// (plain fsync() leaves the data in the drive's write cache there), falling
+// back to fsync() where the file system refuses it; fsync() elsewhere.
+int fsync_full(int fd);
 void fsync_dir(const std::string& dir);
 // Entry names without . and ..; nullopt when the directory cannot be opened.
 std::optional<std::vector<std::string>> list_dir(const std::string& path);

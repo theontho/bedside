@@ -124,7 +124,7 @@ void db_sync(db_t *db) {
         return;
     }
     db->wal_bytes += db->wal_buf.len;
-    fsync(db->wal_fd);
+    fsync_full(db->wal_fd);
     buf_clear(&db->wal_buf);
 }
 

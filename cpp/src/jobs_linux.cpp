@@ -128,7 +128,7 @@ Result<> append_file(const std::string& path, std::string_view data) {
     Fd fd = open_fd(path, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (!fd) return fail_errno(path);
     auto r = write_all(fd.get(), data);
-    ::fsync(fd.get());
+    fsync_full(fd.get());
     return r;
 }
 

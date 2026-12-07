@@ -270,10 +270,17 @@ int vt_write_all(int fd, const void *p, size_t n) {
     return 0;
 }
 
+int VTFsyncFull(int fd) {
+#ifdef __APPLE__
+    if (fcntl(fd, F_FULLFSYNC) == 0) return 0;
+#endif
+    return fsync(fd);
+}
+
 void VTFsyncDir(NSString *dir) {
     int fd = open(dir.fileSystemRepresentation, O_RDONLY | O_CLOEXEC | O_DIRECTORY);
     if (fd < 0) return;
-    fsync(fd);
+    VTFsyncFull(fd);
     close(fd);
 }
 
@@ -283,7 +290,7 @@ int VTWriteAtomic(NSString *dir, NSString *name, NSData *data) {
     int fd = open(tmp.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return -errno;
     int rc = vt_write_all(fd, data.bytes, data.length);
-    if (rc == 0 && fsync(fd) != 0) rc = -errno;
+    if (rc == 0 && VTFsyncFull(fd) != 0) rc = -errno;
     close(fd);
     if (rc == 0 && rename(tmp.fileSystemRepresentation, fin.fileSystemRepresentation) != 0) rc = -errno;
     if (rc != 0) {

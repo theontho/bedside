@@ -347,10 +347,22 @@ proc mkdirp*(path: string): bool =
     inc i
   true
 
+when defined(macosx):
+  var F_FULLFSYNC {.importc, header: "<fcntl.h>".}: cint
+
+proc fsyncFull*(fd: cint): cint =
+  ## Make a file's data and metadata durable, like fsync. On macOS fsync()
+  ## only hands the data to the drive, which may keep it in its write cache;
+  ## F_FULLFSYNC also flushes that cache. It falls back to fsync() where the
+  ## file system does not support it.
+  when defined(macosx):
+    if fcntl(fd, F_FULLFSYNC) == 0: return 0
+  fsync(fd)
+
 proc fsyncDir*(dir: string) =
   let fd = posix.open(dir.cstring, O_RDONLY or O_CLOEXEC)
   if fd < 0: return
-  discard fsync(fd)
+  discard fsyncFull(fd)
   discard posix.close(fd)
 
 proc writeAtomic*(dir, name: string, data: openArray[char]): bool =
@@ -359,7 +371,7 @@ proc writeAtomic*(dir, name: string, data: openArray[char]): bool =
   let final = dir & "/" & name
   let fd = posix.open(tmp.cstring, O_WRONLY or O_CREAT or O_TRUNC or O_CLOEXEC, 0o600)
   if fd < 0: return false
-  var ok = writeAllFd(fd, data) and fsync(fd) == 0
+  var ok = writeAllFd(fd, data) and fsyncFull(fd) == 0
   discard posix.close(fd)
   if ok: ok = cRename(tmp.cstring, final.cstring) == 0
   if not ok:

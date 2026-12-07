@@ -161,7 +161,7 @@ private final class JobFiles {
         guard let fd = try? openAppend(joinPath(dir, "\(dayStart(j.blockStart)).vjs")) else { return }
         defer { closeFd(fd) }
         if !writeAll(fd, frame) { return }
-        _ = fsync(fd)
+        fsyncFull(fd)
         j.blockUsed = false
     }
 }
@@ -541,7 +541,7 @@ final class JobTracker {
         b += "\n"
         guard let fd = try? openAppend(joinPath(files.dir, "\(monthName(now)).jsonl")) else { return }
         defer { closeFd(fd) }
-        if writeAll(fd, b) { _ = fsync(fd) }
+        if writeAll(fd, b) { fsyncFull(fd) }
     }
 
     /// Persist live accumulators so a daemon restart keeps job energy and peaks.

@@ -208,9 +208,16 @@ Result<> write_all(int fd, std::string_view data) {
     return {};
 }
 
+int fsync_full(int fd) {
+#ifdef __APPLE__
+    if (::fcntl(fd, F_FULLFSYNC) == 0) return 0;
+#endif
+    return ::fsync(fd);
+}
+
 void fsync_dir(const std::string& dir) {
     Fd fd = open_fd(dir, O_RDONLY | O_DIRECTORY);
-    if (fd) ::fsync(fd.get());
+    if (fd) fsync_full(fd.get());
 }
 
 Result<> write_atomic(const std::string& dir, const std::string& name, std::string_view data) {
@@ -221,7 +228,7 @@ Result<> write_atomic(const std::string& dir, const std::string& name, std::stri
         Fd fd = open_fd(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
         if (!fd) return fail_errno(tmp);
         rc = write_all(fd.get(), data);
-        if (rc && ::fsync(fd.get()) != 0) rc = fail_errno("fsync " + tmp);
+        if (rc && fsync_full(fd.get()) != 0) rc = fail_errno("fsync " + tmp);
     }
     if (rc && ::rename(tmp.c_str(), fin.c_str()) != 0) rc = fail_errno("rename " + fin);
     if (!rc) {
