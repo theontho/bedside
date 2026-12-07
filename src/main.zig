@@ -3,6 +3,12 @@ const sys = @import("sys.zig");
 const config = @import("config.zig");
 const daemon = @import("daemon.zig");
 const status = @import("status.zig");
+const report = @import("report.zig");
+
+fn fail(e: anyerror) noreturn {
+    if (e != error.BadArgs and e != error.Connect) sys.eprint("vitals: {s}\n", .{@errorName(e)});
+    std.process.exit(1);
+}
 
 const usage =
     \\vitals: compact system stats daemon and TUI
@@ -71,6 +77,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
         try tui.main(gpa, &cfg, args.opt("--host"));
     } else if (eql(u8, cmd, "daemon")) {
         daemon.main(gpa, &cfg) catch std.process.exit(1);
+    } else if (eql(u8, cmd, "summary")) {
+        report.summary(gpa, &cfg, args.opt("--host"), args.opt("--since"), args.flag("--json")) catch |e| fail(e);
+    } else if (eql(u8, cmd, "jobs")) {
+        report.jobs(gpa, &cfg, args.opt("--host"), args.opt("--since"), args.opt("--by"), args.flag("--json")) catch |e| fail(e);
+    } else if (eql(u8, cmd, "export")) {
+        report.exportCsv(gpa, &cfg, args.opt("--host"), args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")) catch |e| fail(e);
     } else if (eql(u8, cmd, "bench-jobs")) {
         try benchJobs(gpa, &cfg, &args);
     } else if (eql(u8, cmd, "bench-sample")) {
@@ -180,6 +192,9 @@ test {
     _ = @import("proto.zig");
     _ = @import("term.zig");
     _ = @import("jobs.zig");
+    _ = @import("energy.zig");
+    _ = @import("plug.zig");
+    _ = @import("report.zig");
     if (@import("sys.zig").is_macos) _ = @import("collect_macos.zig");
     if (sys.is_linux) _ = @import("collect_linux.zig");
 }
