@@ -425,6 +425,15 @@ pub const App = struct {
     /// Host whose state is loaded (null before the first connect).
     loaded: ?usize = null,
     cache_ttl: i64 = 900,
+    /// Values for the loaded host have arrived (live frame, prefill, cache
+    /// or local sample). Until then panels say loading, never n/a or 0.
+    have_data: bool = false,
+    /// A connection attempt is in progress (painted as "connecting to …").
+    connecting: bool = false,
+    connect_ns: u64 = 0,
+    /// The terminal is set up (connect progress can be painted).
+    tty: bool = false,
+    slow_painted: bool = false,
     /// Live frame received while waiting for the prefill result; applied
     /// after the history so it stays in time order.
     pend_live: std.ArrayList(u8) = .empty,
@@ -535,6 +544,15 @@ pub const App = struct {
         }
         app.loaded = app.host_i;
         app.z_dirty = true;
+        app.have_data = since != null;
+        app.connect_ns = sys.monoNs();
+        app.slow_painted = false;
+        app.jobs.have = false;
+        app.jobs.last_req_ns = 0;
+        app.status_len = 0;
+        app.connecting = true;
+        app.paintNow();
+        defer app.connecting = false;
         const h = app.hosts.items[app.host_i];
         const fd = proto.connect(h.addr) catch {
             if (app.host_i == 0) {
@@ -558,6 +576,8 @@ pub const App = struct {
         app.conn.?.send(b.items()) catch {};
         app.status_len = 0;
         app.pend_live.clearRetainingCapacity();
+        app.connecting = false;
+        app.paintNow();
         app.prefill(since);
         if (app.pend_live.items.len > 0) {
             app.onLive(app.pend_live.items) catch {};
@@ -607,6 +627,7 @@ pub const App = struct {
         for (l.sample.vals.items, 0..) |v, i| if (i < app.dir.vals.len) {
             app.dir.vals[i] = v;
         };
+        app.have_data = true;
         app.last_t = l.sample.t;
         app.pushHist();
     }
@@ -672,6 +693,7 @@ pub const App = struct {
                 if (bk.n == 0) continue;
                 const v = @as(f64, @floatFromInt(bk.avg)) / @as(f64, @floatFromInt(sr.scale));
                 app.dir.vals[di] = @intFromFloat(@round(v * @as(f64, @floatFromInt(app.dir.scales[di]))));
+                app.have_data = true;
                 break;
             }
         }
@@ -748,6 +770,7 @@ pub const App = struct {
             if (i < app.dir.vals.len) app.dir.vals[i] = if (v == proto.NONE) series.MISSING else v;
         }
         app.last_t = t;
+        app.have_data = true;
         app.pushHist();
     }
 
@@ -991,8 +1014,29 @@ pub const App = struct {
 
     // ------------------------------------------------------------ main loop
 
+    /// Draw and flush now (connect progress, before the event loop runs).
+    fn paintNow(app: *App) void {
+        if (!app.tty) return;
+        const sz = app.t.size();
+        if (sz[0] != app.scr.w or sz[1] != app.scr.h) app.scr.resize(sz[0], sz[1]) catch return;
+        app.draw();
+        app.bytes_out += app.scr.flush(app.t.fd_out);
+    }
+
+    /// What panels show while the loaded host has no data yet, or null.
+    pub fn loadingMsg(app: *const App, buf: []u8) ?[]const u8 {
+        if (app.have_data or app.local != null) return null;
+        const host = app.hosts.items[app.host_i].name;
+        if (app.connecting) return std.fmt.bufPrint(buf, "connecting to {s}…", .{host}) catch "connecting…";
+        if (app.conn == null) return null; // failed: the status line explains
+        if (sys.monoNs() -| app.connect_ns > 10 * std.time.ns_per_s)
+            return std.fmt.bufPrint(buf, "still waiting for data from {s}…", .{host}) catch "still waiting…";
+        return "loading…";
+    }
+
     pub fn run(app: *App) !void {
         app.t.enter();
+        app.tty = true;
         defer app.t.leave();
         if (c.pipe(&app.wake) == 0) {
             wake_fd = app.wake[1];
@@ -1015,6 +1059,10 @@ pub const App = struct {
             }
             if (app.mode != .live and (app.z_dirty or sys.monoNs() - app.z_last_ns > 30 * std.time.ns_per_s)) {
                 app.refreshZoom(app.graphWidth());
+            }
+            if (!app.have_data and app.conn != null and !app.slow_painted and sys.monoNs() -| app.connect_ns > 10 * std.time.ns_per_s) {
+                app.slow_painted = true; // "still waiting for data from …"
+                dirty = true;
             }
             if (dirty) {
                 app.draw();
@@ -1159,7 +1207,7 @@ pub const App = struct {
 
     // ------------------------------------------------------------ drawing
 
-    fn draw(app: *App) void {
+    pub fn draw(app: *App) void {
         const s = &app.scr;
         s.clear();
         if (s.w < 20 or s.h < 5) {
@@ -1169,12 +1217,29 @@ pub const App = struct {
         if (app.show_jobs) {
             app.jobs.price = app.info.num("price_per_kwh");
             app.jobs.currency = app.info.get("currency") orelse "$";
+            var lb: [96]u8 = undefined;
+            const lm = app.loadingMsg(&lb);
+            if (lm != null and app.connecting) {
+                _ = s.text(0, 0, app.hostName(), Style.bold_, s.w);
+                _ = s.text(0, 2, lm.?, Style.dim_, s.w);
+                return;
+            }
             app.jobs.draw(s, app.hostName(), app.conn != null);
             return;
         }
         if (app.style == .btop and btop.fits(s.w, s.h)) {
             btop.draw(app);
             return;
+        }
+        {
+            var lb: [96]u8 = undefined;
+            if (app.loadingMsg(&lb)) |lm| {
+                // classic has no frames to keep: host line, message, footer
+                _ = s.text(0, 0, app.hostName(), Style.bold_, s.w);
+                _ = s.text((s.w -| ulen(lm)) / 2, s.h / 2, lm, Style.dim_, s.w);
+                app.footer(s.h - 1, s.w);
+                return;
+            }
         }
         const cols = s.w;
         const rows = s.h;

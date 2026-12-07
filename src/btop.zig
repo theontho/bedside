@@ -347,6 +347,8 @@ fn nameIdx(buf: []u8, comptime f: []const u8, i: usize) []const u8 {
 
 pub fn draw(app: *App) void {
     const s = &app.scr;
+    var lb: [96]u8 = undefined;
+    if (app.loadingMsg(&lb)) |lm| return drawLoading(app, lm);
     var gd: [tui.max_gpus]tui.GpuDesc = undefined;
     const ng = app.gpus(&gd);
     const pw = app.power(&app.dir);
@@ -362,6 +364,27 @@ pub fn draw(app: *App) void {
     if (p.net.h > 0) netBox(app, p.net);
     if (p.gpu.h > 0) gpuBox(app, p.gpu, gd[0..ng]);
     if (p.power.h > 0) powerBox(app, p.power, &pw);
+    app.footer(p.footer_y, s.w);
+}
+
+/// Box frames with the message in each body until the host's data arrives
+/// (GPU and power boxes appear once the directory says they exist).
+fn drawLoading(app: *App, msg: []const u8) void {
+    const s = &app.scr;
+    const p = plan(s.w, s.h, false, false);
+    const boxes = [_]struct { r: Rect, col: Ink, num: []const u8, t: []const u8 }{
+        .{ .r = p.cpu, .col = c_cpu, .num = "¹", .t = "cpu" },
+        .{ .r = p.mem, .col = c_mem, .num = "²", .t = "mem" },
+        .{ .r = p.disks, .col = c_mem, .num = "", .t = "disks" },
+        .{ .r = p.net, .col = c_net, .num = "³", .t = "net" },
+    };
+    for (boxes) |b| {
+        if (b.r.h == 0) continue;
+        const in = box(s, b.r, b.col, b.num, b.t);
+        if (in.r.w == 0 or in.r.h == 0) continue;
+        const m = msg[0..@min(msg.len, in.r.w)];
+        _ = in.text((in.r.w -| ulen(m)) / 2, in.r.h / 2, m, label_st);
+    }
     app.footer(p.footer_y, s.w);
 }
 
@@ -1500,6 +1523,7 @@ fn fakeApp(gpa: std.mem.Allocator, cfg: *@import("config.zig").Config, mac: bool
         app.tracks.push(&app.dir);
     }
     app.style = .btop;
+    app.have_data = true;
     return app;
 }
 
@@ -1575,4 +1599,53 @@ test "stacked braille graph colours cells by the segment with most dots" {
     try testing.expectEqual(inks[1], s.back[4].st.fg);
     try testing.expectEqual(inks[2], s.back[0].st.fg);
     try testing.expectEqual(graph.cell(4, 4, .up), s.back[0].ch);
+}
+
+test "before data arrives every view says loading, never empty results" {
+    const gpa = testing.allocator;
+    var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try fakeApp(gpa, &cfg, false);
+    defer freeApp(app);
+    try app.scr.resize(120, 40);
+    app.have_data = false;
+    const has = struct {
+        fn f(sc: *const Screen, needle: []const u8) bool {
+            var line: [2048]u8 = undefined;
+            for (0..sc.h) |y| {
+                var n: usize = 0;
+                for (0..sc.w) |x| n += std.unicode.utf8Encode(sc.back[y * sc.w + x].ch, line[n..][0..4]) catch 0;
+                if (std.mem.indexOf(u8, line[0..n], needle) != null) return true;
+            }
+            return false;
+        }
+    }.f;
+    for ([_]tui.Style_{ .btop, .classic }) |sty| for ([_]bool{ false, true }) |jobs| for ([_]bool{ true, false }) |conning| {
+        app.style = sty;
+        app.show_jobs = jobs;
+        app.connecting = conning;
+        // waiting for the first frame on an open connection (fd unused)
+        app.conn = if (conning) null else .{ .fd = -1, .gpa = gpa };
+        defer app.conn = null;
+        app.jobs.have = false;
+        app.connect_ns = sys.monoNs();
+        app.scr.clear();
+        app.scr.clipped = 0;
+        app.draw();
+        try testing.expectEqual(@as(usize, 0), app.scr.clipped);
+        // not connecting and no connection: the failure status explains;
+        // connecting must say so; nothing may claim "no jobs" or n/a
+        try testing.expect(has(&app.scr, if (conning) "connecting to local" else "loading…"));
+        try testing.expect(!has(&app.scr, "no agent-coord jobs running"));
+        try testing.expect(!has(&app.scr, "n/a"));
+    };
+    // after 10 s without data it says so
+    app.conn = .{ .fd = -1, .gpa = gpa };
+    defer app.conn = null;
+    app.connecting = false;
+    app.show_jobs = false;
+    app.connect_ns = sys.monoNs() -| 11 * std.time.ns_per_s;
+    app.scr.clear();
+    app.draw();
+    try testing.expect(has(&app.scr, "still waiting for data from local"));
 }
