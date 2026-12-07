@@ -13,7 +13,7 @@ double VTJSONNum(id v) {
     // NSNumber also boxes JSON booleans; Zig's std.json keeps them apart
     if (![v isKindOfClass:[NSNumber class]]) return 0;
     NSNumber *n = v;
-    if (strcmp(n.objCType, @encode(BOOL)) == 0 || strcmp(n.objCType, @encode(bool)) == 0) return 0;
+    if ([n class] == [@YES class] || [n class] == [@NO class]) return 0;
     return n.doubleValue;
 }
 
