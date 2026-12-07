@@ -15,6 +15,9 @@
 //!   are counted as unreadable): CPU time, phys_footprint, disk bytes and
 //!   ri_energy_nj (measured energy). Network per process comes from
 //!   /usr/bin/nettop, run once per refresh while a client sorts by network.
+// Linux readers (procfs, hwmon) are unused on other systems (their tests
+// still run everywhere).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use crate::sys::{self, zf};
 use std::collections::HashMap;
 use std::fmt::Write as _;

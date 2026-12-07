@@ -4,6 +4,9 @@
 //! are also stored as series by the collectors (temperatures, fans and
 //! battery power; see docs/PROTOCOL.md). The text format is in
 //! docs/PROTOCOL.md (`n` / `N`).
+// Linux readers (procfs, hwmon) are unused on other systems (their tests
+// still run everywhere).
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 use crate::sys::zf;
 use std::fmt::Write as _;
 
