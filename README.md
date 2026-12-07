@@ -156,8 +156,8 @@ switches to a view modelled on [btop](https://github.com/aristocratos/btop)
 (without its process list), keeping vitals' own panels:
 
 - **cpu**: braille graph of total CPU, with the GPU total mirrored below
-  (`total ▲▼ gpu-totals`) on hosts with a discrete or Apple GPU, or the
-  CPU mirrored on others; a centred info box with the CPU row (meter,
+  (`total ▲▼ gpu-totals`) on hosts with any GPU (discrete, Apple, or an
+  APU's integrated Radeon), or the CPU mirrored on hosts without one; a centred info box with the CPU row (meter,
   temperature history, °C, W), per-core rows in columns with history and
   % (and temperature where the host reports it per core), load and GPU
   rows, E/P averages and the busiest core. The top border holds the host,

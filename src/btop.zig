@@ -924,12 +924,13 @@ fn cpuGraph(app: *App, g: Reg, ng: usize) void {
         g.graphAt(0, 0, w, h, cpu_src, .{ .grad = grad });
         return;
     }
-    // GPU totals below for discrete/Apple GPUs; an APU's iGPU is left out
-    // (as btop's Auto does), so the CPU is mirrored instead
+    // GPU totals below whenever the host has any GPU (discrete, Apple or an
+    // APU's integrated Radeon), so every GPU host reads the same way; the CPU
+    // is mirrored only on hosts without a GPU
     var gd: [tui.max_gpus]tui.GpuDesc = undefined;
     var ms = MaxSrc{};
-    for (gd[0..@min(ng, app.gpus(&gd))], 0..) |gdesc, gi| {
-        if (gdesc.kind == .amd or ms.n == ms.srcs.len) continue;
+    for (gd[0..@min(ng, app.gpus(&gd))], 0..) |_, gi| {
+        if (ms.n == ms.srcs.len) continue;
         ms.srcs[ms.n] = pick(app, &app.h_gpu[gi], app.z.gpu[gi][0..app.z.n]);
         ms.n += 1;
     }
