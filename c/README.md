@@ -1,7 +1,7 @@
 # vitals-c
 
 A port of [vitals](https://github.com/theontho/vitals) (Zig, at parity with
-main 8ac1005) to plain C17. It is a
+main 75c4048) to plain C17. It is a
 small system-stats daemon with a columnar time-series store and a terminal UI.
 It uses the same on-disk format (`docs/FORMAT.md` in the Zig repo), the same
 wire protocol (`docs/PROTOCOL.md`), the same CLI and the same
@@ -28,12 +28,13 @@ make check      # tests plus a WAL fuzz pass under the sanitizers
 The commands are the same as vitals:
 
 ```
-vitals-c [--host NAME|ADDR] [--style btop|classic] [--privacy 1|2] [--fleet]   TUI
+vitals-c [--host NAME|ADDR] [--style btop|classic] [--privacy 1|2] [--fleet] [--no-mouse]   TUI
 vitals-c daemon [--data DIR] [--socket PATH] [--listen ADDR[,ADDR]]
 vitals-c status | fsck
 vitals-c summary --since 7d [--json]
 vitals-c jobs [--since 7d] [--by label|as|repo] [--json]
 vitals-c export --since 2h [--until T] [--step S] [--metrics a,b] [--wall] --csv
+vitals-c import-host-telemetry DIR [--data DIR]
 ```
 
 `--privacy` (or `p` in the TUI, which cycles 0, 1, 2) is for screenshots,
@@ -56,10 +57,18 @@ The development commands are not in the usage text:
 - `fuzz-wal [-n N] [--seed S]`
 - `bench-sample [-n N] [--sleep-ms MS]`
 - `bench-jobs`
-- `--dump WxH [--zoom N] [--jobs]` (up to 900x1000; `--zoom` takes 0 to 4)
+- `--dump WxH [--zoom N] [--jobs] [--keys K] [--scroll N]` (up to 900x1000; `--zoom` takes 0 to 4; `--keys` replays key bytes and `--scroll` scrolls the page before the dump)
 
-`import-host-telemetry` is not ported, because it needs an xz decoder. Use
-the Zig binary for imports.
+The TUI has the btop view's process and sensors boxes (sort keys `c m d n e`,
+`o` opens the process page), mouse clicks, wheel and touch scrolling, and
+scrolling pages, as in vitals. `--no-mouse` (or `mouse = false` in the
+config) leaves the terminal's own selection alone.
+
+`import-host-telemetry` uses its own xz/LZMA2 decoder (`src/xz.c`, about 500
+lines). It accepts and rejects exactly what Zig 0.17's `std.compress.xz` does,
+including its gaps: block checks are not verified, and a stream cut inside a
+check field ends quietly without that block. So both binaries print the same
+lines and write the same chunks for the same archives.
 
 ## Installed instances
 

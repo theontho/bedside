@@ -486,6 +486,7 @@ struct local_src {
     registry_t reg;
     collector_t *col;
     sample_t sample;
+    pscanner_t *procs;
 };
 
 struct host_cache {
@@ -500,6 +501,12 @@ struct host_cache {
 
 static volatile sig_atomic_t quit_flag;
 static int wake_fd = -1;
+/* the terminal set up by run (restored by the signal and crash paths) */
+static term_t *volatile active_term;
+/* set on SIGCONT: repaint every cell */
+static volatile sig_atomic_t redraw_all;
+bool tui_quit_requested(void) { return quit_flag != 0; }
+void tui_quit_reset(void) { quit_flag = 0; }
 
 void app_init(app_t *app, config_t *cfg) {
     memset(app, 0, sizeof *app);
@@ -514,6 +521,8 @@ void app_init(app_t *app, config_t *cfg) {
     app->style = STYLE_BTOP;
     app->loaded = -1;
     app->cache_ttl = 900;
+    pv_init(&app->pv);
+    hits_clear(&app->hits);
 }
 
 static void free_cached(app_t *app, size_t i) {
@@ -530,6 +539,8 @@ static void stop_local(app_t *app);
 
 void app_free(app_t *app) {
     scr_free(&app->scr);
+    scr_free(&app->vscr);
+    pv_free(&app->pv);
     dir_free(&app->dir);
     jobs_free(&app->jobs);
     tracks_free(&app->tracks);
@@ -624,6 +635,7 @@ void app_set_status(app_t *app, const char *fmt, ...) {
  * one's from the cache or start empty). Returns 1 with *since when a
  * cached snapshot was restored. */
 size_t app_switch_state(app_t *app, int64_t *since) {
+    pv_reset(&app->pv);
     save_host(app);
     jobs_reset(&app->jobs);
     int64_t s = 0;
@@ -717,6 +729,10 @@ void app_on_live(app_t *app, const uint8_t *p, size_t len) {
     app->last_t = t;
     app->have_data = true;
     app->cached_at = 0;
+    if (app->await_live) {
+        app->await_live = false;
+        app->status_len = 0;
+    }
     push_hist(app);
 }
 
@@ -782,6 +798,8 @@ static int await_frame(app_t *app, uint8_t want, int timeout_ms, buf_t *out) {
             case 'D': on_directory(app, p, n); break;
             case 'I': info_set(&app->info, (const char *)p, n); break;
             case 'J': jobs_on_jobs(&app->jobs, p, n); break;
+        case 'P': pv_on_procs(&app->pv, p, n); break;
+        case 'N': pv_on_sensors(&app->pv, p, n); break;
             case 'L':
                 buf_clear(&app->pend_live);
                 buf_bytes(&app->pend_live, p, n);
@@ -806,6 +824,8 @@ static void drain_frames(app_t *app) {
         case 'L': app_on_live(app, p, n); break;
         case 'I': info_set(&app->info, (const char *)p, n); break;
         case 'J': jobs_on_jobs(&app->jobs, p, n); break;
+        case 'P': pv_on_procs(&app->pv, p, n); break;
+        case 'N': pv_on_sensors(&app->pv, p, n); break;
         case 'R': on_result(app, p, n); break;
         default: break;
         }
@@ -922,6 +942,10 @@ static void start_local(app_t *app) {
     sample_reset(&l->sample, l->reg.n, now_s());
     collector_sample(l->col, &l->sample);
     collector_info(l->col, &ib);
+    l->procs = pscanner_new();
+    char kb[64];
+    pscanner_keys_text(l->procs, kb, sizeof kb);
+    buf_printf(&ib, "procs=%s\n", kb);
     if (app->cfg->has_price)
         buf_printf(&ib, "price_per_kwh=%s\ncurrency=%s\n", zd(app->cfg->price_per_kwh, -1), app->cfg->currency);
     buf_printf(&ib, "baseline_watts=%s\npsu_efficiency=%s\n", zd(app->cfg->baseline_watts, -1),
@@ -936,9 +960,12 @@ static void stop_local(app_t *app) {
     collector_free(l->col);
     reg_free(&l->reg);
     sample_free(&l->sample);
+    if (l->procs) pscanner_free(l->procs);
     free(l);
     app->local = NULL;
 }
+
+static void local_panels(app_t *app);
 
 static void local_sample(app_t *app) {
     local_src_t *l = app->local;
@@ -956,6 +983,32 @@ static void local_sample(app_t *app) {
     app->have_data = true;
     app->last_t = l->sample.t;
     push_hist(app);
+    local_panels(app);
+}
+
+/* Standalone mode: the process and sensors boxes from in-process readers. */
+static void local_panels(app_t *app) {
+    local_src_t *l = app->local;
+    pview_t *pv = &app->pv;
+    if (!l || (!pv->want_procs && !pv->want_sensors)) return;
+    double cw = dir_get(&app->dir, "p.pkg");
+    if (is_nil(cw)) cw = dir_get(&app->dir, "p.apu.cpu");
+    buf_t b = {0};
+    if (pv->want_procs) {
+        if (pv->key == PK_NET) pscanner_want_net(l->procs, mono_ns());
+        pscanner_scan(l->procs, mono_ns(), has(cw), has(cw) ? cw : 0);
+        pscanner_write(l->procs, &b, pv->key, pv_want_rows(pv), true);
+        pv_on_procs(pv, b.p, b.len);
+    }
+    uint64_t now = mono_ns();
+    if (pv->want_sensors && (pv->s_req_ns == 0 || (now > pv->s_req_ns && now - pv->s_req_ns >= 5000000000ULL))) {
+        pv->s_req_ns = now;
+        buf_clear(&b);
+        buf_cstr(&b, "t=0\n\n");
+        collector_sensor_list(l->col, &b, &l->sample);
+        pv_on_sensors(pv, b.p, b.len);
+    }
+    buf_free(&b);
 }
 
 /* ------------------------------------------------------------ connection */
@@ -985,6 +1038,9 @@ static void conn_lost(app_t *app, const char *why) {
 static void connect_host(app_t *app) {
     if (app->has_conn) conn_close(&app->conn);
     app->has_conn = false;
+    /* a retry after a lost or failed connection (the status line says so):
+     * keep saying it until data arrives, not a plain "loading…" */
+    bool retry = app->status_len > 0 && app->loaded >= 0 && (size_t)app->loaded == app->host_i;
     int64_t since = 0;
     bool has_since = app_switch_state(app, &since) != 0;
     app->connecting = true;
@@ -1026,6 +1082,8 @@ static void connect_host(app_t *app) {
     conn_send(&app->conn, b.p, b.len);
     buf_free(&b);
     app->status_len = 0;
+    app->await_live = retry;
+    if (retry) app_set_status(app, "reconnected; waiting for data from %s…", app_host_name(app));
     buf_clear(&app->pend_live);
     app->connecting = false;
     paint_now(app);
@@ -1038,6 +1096,9 @@ static void connect_host(app_t *app) {
     }
     app->connecting = false;
 }
+
+void app_connect_host(app_t *app) { connect_host(app); }
+void app_conn_lost(app_t *app, const char *why) { conn_lost(app, why); }
 
 /* ------------------------------------------------------------ zoom */
 
@@ -1125,22 +1186,137 @@ const char *app_loading_msg(app_t *app, char *buf, size_t cap) {
     return "loading…";
 }
 
+/* ------------------------------------------------------------ clicks */
+
+void hits_clear(hits_t *h) {
+    h->n = 0;
+    h->dy = 0;
+    h->clip_h = SIZE_MAX;
+}
+
+bool hits_add(hits_t *h, size_t x, size_t y, size_t w, size_t hh, act_t act) {
+    if (w == 0 || hh == 0 || h->n == HITS_MAX) return false;
+    size_t top = y > h->dy ? y : h->dy;
+    size_t lim = h->clip_h > SIZE_MAX - h->dy ? SIZE_MAX : h->dy + h->clip_h;
+    size_t bot = y + hh < lim ? y + hh : lim;
+    if (bot <= top) return false;
+    h->items[h->n++] = (hit_t){x, top - h->dy, w, bot - top, act};
+    return true;
+}
+
+/* The topmost area at (x, y): later areas (tags in a border) are on top of
+ * earlier ones (the box). */
+act_t hits_at(const hits_t *h, size_t x, size_t y) {
+    for (size_t i = h->n; i > 0; i--) {
+        const hit_t *t = &h->items[i - 1];
+        if (x >= t->x && x < t->x + t->w && y >= t->y && y < t->y + t->h) return t->act;
+    }
+    return (act_t){ACT_NONE, 0};
+}
+
+bool hits_has(const hits_t *h, act_t a) {
+    for (size_t i = 0; i < h->n; i++)
+        if (act_eq(h->items[i].act, a)) return true;
+    return false;
+}
+
+/* Hints joined by " · " on row y. Hints from `pin` on (scroll counts) are
+ * kept in view: when the line is too long they are right-aligned and the
+ * others are cut before them. */
+void hint_line(screen_t *s, size_t y, size_t w, const hint_t *segs, size_t n, size_t pin, hits_t *hits) {
+    if (y >= s->h || w == 0) return;
+    const char *sep = " · ";
+    size_t total = 0, pinned = 0;
+    bool any = false;
+    for (size_t i = 0; i < n; i++) {
+        if (!segs[i].t[0]) continue;
+        total += ulen(segs[i].t) + (any && !segs[i].join ? 3 : 0);
+        if (i >= pin) pinned += ulen(segs[i].t) + 3;
+        any = true;
+    }
+    bool split = total > w && pinned > 0 && pinned < w;
+    size_t x = 0;
+    bool first = true;
+    /* out of room: nothing more before the pinned part (no hint after a
+     * gap, no "→" without its "←") */
+    bool full = false;
+    for (size_t i = 0; i < n; i++) {
+        const hint_t *sg = &segs[i];
+        if (!sg->t[0]) continue;
+        if (split && i >= pin && x < w - pinned + 3) {
+            x = w - pinned + 3;
+            first = true;
+            full = false;
+        }
+        if (full) continue;
+        size_t lim = split && i < pin ? w - pinned : w;
+        if (!first && !sg->join) {
+            if (x + 3 >= lim) {
+                full = true;
+                continue;
+            }
+            x += scr_text(s, x, y, sep, st_dim(), lim - x);
+        }
+        first = false;
+        if (x >= lim) {
+            full = true;
+            continue;
+        }
+        size_t ul = ulen(sg->t);
+        size_t m = scr_text(s, x, y, sg->t, sg->has_st ? sg->st : st_dim(), lim - x);
+        if (sg->act.kind != ACT_NONE && hits && m == ul) hits_add(hits, x, y, m, 1, sg->act);
+        x += m;
+        if (m < ul) full = true;
+    }
+}
+
 void app_footer(app_t *app, size_t y, size_t w) {
     screen_t *s = &app->scr;
     if (y >= s->h) return;
+    char ab[24] = "", bb[24] = "";
+    /* a page taller than the window: rows above and below, kept in view */
+    if (app->vscroll > 0) fmtb(ab, sizeof ab, "▲ %zu rows", app->vscroll);
+    if (app->vscroll < app->vmax) fmtb(bb, sizeof bb, "▼ %zu rows", app->vmax - app->vscroll);
     if (app->status_len > 0) {
-        scr_textn(s, 0, y, app->status_msg, app->status_len, st_fgc(C_YELLOW), w);
+        char sm[sizeof app->status_msg + 1];
+        memcpy(sm, app->status_msg, app->status_len);
+        sm[app->status_len] = 0;
+        hint_t segs[3] = {
+            {.t = sm, .has_st = true, .st = st_fgc(C_YELLOW)},
+            {.t = ab, .act = act_nav(NAV_PAGE_UP)},
+            {.t = bb, .act = act_nav(NAV_PAGE_DOWN)},
+        };
+        hint_line(s, y, w, segs, 3, 1, &app->hits);
         return;
     }
-    char ob[32] = "", b[256];
-    if (app->offset > 0) fmtb(ob, sizeof ob, " -%lldh", (long long)div_floor(app->offset, 3600));
-    const char *hosts_hint = app->nhosts > 1 ? " · tab host" : "";
-    const char *sty = app->style == STYLE_BTOP ? "b classic" : "b btop";
-    const char *sync_hint = app->style == STYLE_BTOP ? (app->net_sync ? " · s unsync" : " · s sync") : "";
-    const char *priv = g_privacy == 0 ? " · p privacy" : g_privacy == 1 ? " · p privacy:names" : " · p privacy:all";
-    fmtb(b, sizeof b, "q quits · %s%s · +/- zoom · ←→ scroll · %s%s · j jobs%s%s · %us", mode_name[app->mode], ob, sty,
-         sync_hint, hosts_hint, priv, app->interval_s);
-    scr_text(s, 0, y, b, st_dim(), w);
+    char ob[48], ib[16];
+    const char *m = mode_name[app->mode];
+    const char *mode = app->offset > 0 ? fmtb(ob, sizeof ob, "%s -%lldh", m, (long long)div_floor(app->offset, 3600)) : m;
+    bool bt = app->style == STYLE_BTOP;
+    hint_t segs[18] = {
+        {.t = "q quits"},
+        {.t = mode},
+        {.t = "+", .act = act_key('+')},
+        {.t = "/", .join = true},
+        {.t = "-", .act = act_key('-'), .join = true},
+        {.t = " zoom", .join = true},
+        {.t = "←", .act = act_key('h')},
+        {.t = "→", .act = act_key('l'), .join = true},
+        {.t = " scroll", .join = true},
+        {.t = bt ? "b classic" : "b btop", .act = act_key('b')},
+        {.t = !bt ? "" : app->net_sync ? "s unsync" : "s sync", .act = act_key('s')},
+        {.t = !(bt && app_panels_avail(app))                      ? ""
+              : app->pv.want_procs || app->pv.want_sensors ? "o hide procs"
+                                                           : "o procs",
+         .act = act_key('o')},
+        {.t = app->nhosts > 1 ? "tab host" : "", .act = act_key('\t')},
+        {.t = "j jobs", .act = act_key('j')},
+        {.t = g_privacy == 0 ? "p privacy" : g_privacy == 1 ? "p privacy:names" : "p privacy:all", .act = act_key('p')},
+        {.t = fmtb(ib, sizeof ib, "%us", app->interval_s)},
+        {.t = ab, .act = act_nav(NAV_PAGE_UP)},
+        {.t = bb, .act = act_nav(NAV_PAGE_DOWN)},
+    };
+    hint_line(s, y, w, segs, 18, 16, &app->hits);
 }
 
 /* ------------------------------------------------------------ drawing */
@@ -1148,13 +1324,18 @@ void app_footer(app_t *app, size_t y, size_t w) {
 void app_draw(app_t *app) {
     screen_t *s = &app->scr;
     scr_clear(s);
+    hits_clear(&app->hits);
+    /* only the btop host view has a page taller than the window */
+    app->vmax = 0;
+    app->vpage = 0;
+    app->procs_on_screen = false;
     bool tiny = app->style == STYLE_BTOP && !app->show_jobs ? (s->w < 16 || s->h < 2) : (s->w < 20 || s->h < 5);
     if (tiny) {
         scr_text(s, 0, 0, "vitals: too small", st_dim(), s->w);
         return;
     }
     if (app->show_fleet && app->fleet) {
-        fleet_draw(app->fleet, s, app->status_msg, app->status_len);
+        fleet_draw(app->fleet, s, app->status_msg, app->status_len, &app->hits);
         return;
     }
     if (app->show_jobs) {
@@ -1170,6 +1351,13 @@ void app_draw(app_t *app) {
         }
         int tracked = !info_get(&app->info, "host") ? -1 : info_get(&app->info, "jobs") != NULL;
         jobs_draw(&app->jobs, s, app_host_name(app), app->has_conn, tracked);
+        /* its footer, when drawn, starts with "j back" */
+        if (s->w >= 6) {
+            const cell_t *row = s->back + (s->h - 1) * s->w;
+            bool ok = true;
+            for (size_t i = 0; i < 6; i++) ok = ok && row[i].ch == (uint32_t)"j back"[i];
+            if (ok) hits_add(&app->hits, 0, s->h - 1, 6, 1, act_key('j'));
+        }
         return;
     }
     if (app->style == STYLE_BTOP && btop_fits(s->w, s->h)) {
@@ -1177,6 +1365,127 @@ void app_draw(app_t *app) {
         return;
     }
     classic_draw(app);
+}
+
+/* ------------------------------------------------------------ key parsing */
+
+mouse_t mouse_decode(uint32_t cb, size_t x1, size_t y1, bool released) {
+    size_t x = x1 > 0 ? x1 - 1 : 0, y = y1 > 0 ? y1 - 1 : 0;
+    uint8_t btn = (uint8_t)(cb & 3);
+    if ((cb & 64) && !(cb & 128)) {
+        mev_t ev = btn == 0 ? MEV_WHEEL_UP : btn == 1 ? MEV_WHEEL_DOWN : MEV_OTHER; /* else: horizontal wheel */
+        return (mouse_t){ev, 0, x, y};
+    }
+    if (cb & 128) return (mouse_t){MEV_OTHER, 0, x, y}; /* buttons 8-11 */
+    if (cb & 32) return (mouse_t){btn == 3 ? MEV_MOVE : MEV_DRAG, btn, x, y};
+    if (released) return (mouse_t){MEV_RELEASE, btn, x, y};
+    /* legacy reports say "released" with button 3, not which one */
+    if (btn == 3) return (mouse_t){MEV_RELEASE, 0, x, y};
+    return (mouse_t){MEV_PRESS, btn, x, y};
+}
+
+/* "<b;x;y" with final M (press, drag, wheel) or m (release). */
+static bool parse_sgr_mouse(const uint8_t *p, size_t n, uint8_t final, mouse_t *out) {
+    if (n < 2 || p[0] != '<') return false;
+    uint32_t v[3];
+    size_t i = 1;
+    for (int k = 0; k < 3; k++) {
+        size_t start = i;
+        uint64_t x = 0;
+        while (i < n && p[i] != ';') {
+            if (p[i] < '0' || p[i] > '9') return false;
+            x = x * 10 + (uint64_t)(p[i] - '0');
+            if (x > UINT32_MAX) return false;
+            i++;
+        }
+        if (i == start) return false;
+        v[k] = (uint32_t)x;
+        if (k < 2) {
+            if (i == n) return false;
+            i++; /* ';' */
+        }
+    }
+    if (i != n) return false; /* a fourth field */
+    *out = mouse_decode(v[0], v[1], v[2], final == 'm');
+    return true;
+}
+
+/* The next key in b (n > 0) and its length in bytes. Complete CSI and SS3
+ * sequences are one key, so F2 (ESC O Q) is not ESC, O, Q; mouse reports
+ * are one key, so their coordinates are never read as keys. */
+keyev_t parse_key(const uint8_t *b, size_t n) {
+    keyev_t k;
+    memset(&k, 0, sizeof k);
+    k.len = 1;
+    if (b[0] != 0x1b) {
+        k.kind = KEY_BYTE;
+        k.byte = b[0];
+        return k;
+    }
+    k.kind = KEY_IGNORED;
+    if (n == 1) return k;
+    if (b[1] == '[') {
+        /* legacy (X10) mouse: ESC [ M and three bytes, each value + 32 */
+        if (n >= 3 && b[2] == 'M') {
+            if (n < 6) {
+                k.kind = KEY_INCOMPLETE;
+                k.len = n;
+                return k;
+            }
+            k.len = 6;
+            if (b[3] < 32 || b[4] <= 32 || b[5] <= 32) return k;
+            k.kind = KEY_MOUSE;
+            k.m = mouse_decode((uint32_t)(b[3] - 32), (size_t)(b[4] - 32), (size_t)(b[5] - 32), false);
+            return k;
+        }
+        size_t i = 2;
+        while (i < n && b[i] >= 0x30 && b[i] <= 0x3f) i++; /* parameters */
+        size_t pend = i;
+        while (i < n && b[i] >= 0x20 && b[i] <= 0x2f) i++; /* intermediates */
+        if (i == n) {
+            k.kind = KEY_INCOMPLETE;
+            k.len = n;
+            return k;
+        }
+        if (b[i] >= 0x40 && b[i] <= 0x7e) {
+            k.len = i + 1;
+            const uint8_t *params = b + 2;
+            size_t np = pend - 2;
+            if (np > 0 && params[0] == '<' && (b[i] == 'M' || b[i] == 'm')) {
+                /* a malformed report is dropped whole, never typed */
+                if (parse_sgr_mouse(params, np, b[i], &k.m)) k.kind = KEY_MOUSE;
+                return k;
+            }
+            k.kind = KEY_CSI;
+            k.params = params;
+            k.nparams = np;
+            k.final = b[i];
+            return k;
+        }
+        k.len = i; /* broken: drop what was read */
+        return k;
+    }
+    if (b[1] == 'O') {
+        size_t i = 2;
+        while (i < n && ((b[i] >= '0' && b[i] <= '9') || b[i] == ';')) i++; /* modifiers */
+        if (i == n) {
+            k.kind = KEY_INCOMPLETE;
+            k.len = n;
+            return k;
+        }
+        if (b[i] >= 0x40 && b[i] <= 0x7e) {
+            k.kind = KEY_SS3;
+            k.final = i == 2 ? b[i] : 0;
+            k.len = i + 1;
+            return k;
+        }
+        k.len = i;
+        return k;
+    }
+    /* ESC ESC [ C (alt+arrow): the second ESC starts the sequence */
+    if (b[1] == 0x1b) return k;
+    k.len = 2; /* alt+key */
+    return k;
 }
 
 /* ------------------------------------------------------------ keys */
@@ -1224,23 +1533,225 @@ static void scroll(app_t *app, int dir) {
         return;
     }
     int64_t span = mode_span[app->mode];
-    int64_t o = app->offset + div_floor(span, 2) * dir;
-    app->offset = o < 0 ? 0 : o;
+    /* no further back than the longest retention (the 15m tier: 10 years
+     * by default): beyond it there is never data */
+    const tiers_t *t = &app->cfg->tiers;
+    int64_t oldest = t->m15.retention;
+    if (t->m1.retention > oldest) oldest = t->m1.retention;
+    if (t->raw.retention > oldest) oldest = t->raw.retention;
+    if (oldest < 0) oldest = 0;
+    int64_t step = div_floor(span, 2) * dir, o;
+    if (__builtin_add_overflow(app->offset, step, &o)) o = step > 0 ? INT64_MAX : INT64_MIN;
+    app->offset = o < 0 ? 0 : o > oldest ? oldest : o;
     app->z_dirty = true;
 }
 
+/* Scrolling by keys, wheel, swipe or a "more" count. The fleet view
+ * scrolls by card rows. The host view: the process list when its box is on
+ * screen (unless `page`), else the page when it is taller than the window;
+ * at either end of the list, the page goes on. True when something moved. */
+bool app_nav(app_t *app, nav_t n, bool page) {
+    if (app->show_jobs) return false;
+    if (app->show_fleet) return app->fleet ? fleet_nav(app->fleet, n) : false;
+    if (!page && app->pv.want_procs && app->procs_on_screen && n != NAV_HOME && n != NAV_END) {
+        size_t before = app->pv.scroll;
+        long pstep = n == NAV_UP || n == NAV_DOWN ? 1 : (long)(app->pv.visible > 2 ? app->pv.visible : 2) - 1;
+        pv_scroll_by(&app->pv, n == NAV_UP || n == NAV_PAGE_UP ? -pstep : pstep);
+        if (app->pv.scroll != before || app->vmax == 0) return true;
+    }
+    if (app->vmax == 0) return false;
+    size_t step = n == NAV_UP || n == NAV_DOWN           ? 1
+                  : n == NAV_PAGE_UP || n == NAV_PAGE_DOWN ? (app->vpage > 2 ? app->vpage : 2) - 1
+                                                           : app->vmax;
+    size_t old = app->vscroll;
+    if (n == NAV_UP || n == NAV_PAGE_UP || n == NAV_HOME) app->vscroll = app->vscroll > step ? app->vscroll - step : 0;
+    else app->vscroll = app->vscroll + step < app->vmax ? app->vscroll + step : app->vmax;
+    return app->vscroll != old;
+}
+
+/* Drag scrolling: the fleet by whole card rows, the page or the process
+ * list (when the drag started on it) by lines. */
+static bool drag_by(app_t *app, long d) {
+    if (app->show_fleet) {
+        if (!app->fleet) return false;
+        app->press.acc += d;
+        long rh = (long)fleet_row_h(app->fleet);
+        if (rh < 1) rh = 1;
+        bool moved = false;
+        for (; app->press.acc >= rh; app->press.acc -= rh) moved = app_nav(app, NAV_DOWN, false) || moved;
+        for (; app->press.acc <= -rh; app->press.acc += rh) moved = app_nav(app, NAV_UP, false) || moved;
+        return moved;
+    }
+    bool on_procs = app->press.target.kind == ACT_PROCS;
+    bool moved = false;
+    for (long i = 0; i < (d < 0 ? -d : d); i++) moved = app_nav(app, d > 0 ? NAV_DOWN : NAV_UP, !on_procs) || moved;
+    return moved;
+}
+
+/* Wheel (and phone swipes, which arrive as wheel events): over the process
+ * list it scrolls the list, elsewhere the page or the fleet. A left click
+ * acts on release where it was pressed; a press that moves is a drag,
+ * which scrolls like a swipe (finger up = down). */
+bool app_on_mouse(app_t *app, mouse_t m) {
+    switch (m.ev) {
+    case MEV_WHEEL_UP:
+    case MEV_WHEEL_DOWN: {
+        bool up = m.ev == MEV_WHEEL_UP;
+        if (app->show_fleet) return app_nav(app, up ? NAV_UP : NAV_DOWN, false);
+        bool on_procs = hits_at(&app->hits, m.x, m.y).kind == ACT_PROCS;
+        bool moved = false;
+        for (int i = 0; i < WHEEL_LINES; i++)
+            if (app_nav(app, up ? NAV_UP : NAV_DOWN, !on_procs)) moved = true;
+        return moved;
+    }
+    case MEV_PRESS:
+        if (m.button != 0) return false;
+        app->press.on = true;
+        app->press.x = m.x;
+        app->press.y = m.y;
+        app->press.last_y = m.y;
+        app->press.moved = false;
+        app->press.acc = 0;
+        app->press.target = hits_at(&app->hits, m.x, m.y);
+        return false;
+    case MEV_DRAG: {
+        if (!app->press.on) return false;
+        if (m.button != 0 || m.y == app->press.last_y) return false;
+        long d = (long)app->press.last_y - (long)m.y;
+        app->press.last_y = m.y;
+        app->press.moved = true;
+        return drag_by(app, d);
+    }
+    case MEV_RELEASE: {
+        if (!app->press.on) return false;
+        app->press.on = false;
+        if (app->press.moved) return false;
+        /* a click: pressed and released on the same target */
+        act_t t = app->press.target;
+        if (t.kind == ACT_NONE) return false;
+        act_t r = hits_at(&app->hits, m.x, m.y);
+        if (r.kind == ACT_NONE || !act_eq(t, r)) return false;
+        return app_act(app, t);
+    }
+    default: return false;
+    }
+}
+
+/* A click on a target: the key it stands for, the host, or scrolling. */
+bool app_act(app_t *app, act_t a) {
+    switch (a.kind) {
+    case ACT_KEY: {
+        uint8_t k = (uint8_t)a.v;
+        return app_on_keys(app, &k, 1);
+    }
+    case ACT_HOST:
+        if (a.v >= app->nhosts) return false;
+        /* as its number key does in the fleet view */
+        if (app->show_fleet) toggle_fleet(app);
+        if (a.v != app->host_i) {
+            app->host_i = a.v;
+            connect_host(app);
+        }
+        return true;
+    case ACT_NAV: return app_nav(app, (nav_t)a.v, true);
+    default: return false;
+    }
+}
+
+static bool params_is(const keyev_t *k, const char *s) {
+    size_t n = strlen(s);
+    return k->nparams == n && !memcmp(k->params, s, n);
+}
+
+/* Arrows, shift-tab, page keys and Home/End; every other complete sequence
+ * (F1, F2, modified arrows, ...) is ignored rather than read as its bytes. */
+static bool on_sequence(app_t *app, const keyev_t *k) {
+    uint8_t a = k->final;
+    if (k->kind == KEY_SS3 || k->nparams == 0) {
+        switch (a) {
+        case 'D': scroll(app, 1); return true;
+        case 'C': scroll(app, -1); return true;
+        case 'Z':
+            if (k->kind != KEY_CSI) return false;
+            prev_host(app);
+            return true;
+        case 'A': return app_nav(app, NAV_UP, false);
+        case 'B': return app_nav(app, NAV_DOWN, false);
+        case 'H': return app_nav(app, NAV_HOME, true);
+        case 'F': return app_nav(app, NAV_END, true);
+        default: return false;
+        }
+    }
+    /* shift+arrows and shift+PgUp/PgDn: the page, never the process list */
+    if (params_is(k, "1;2") && (a == 'A' || a == 'B')) return app_nav(app, a == 'A' ? NAV_UP : NAV_DOWN, true);
+    if (a != '~') return false;
+    if (params_is(k, "5")) return app_nav(app, NAV_PAGE_UP, false);
+    if (params_is(k, "6")) return app_nav(app, NAV_PAGE_DOWN, false);
+    if (params_is(k, "5;2")) return app_nav(app, NAV_PAGE_UP, true);
+    if (params_is(k, "6;2")) return app_nav(app, NAV_PAGE_DOWN, true);
+    if (params_is(k, "1") || params_is(k, "7")) return app_nav(app, NAV_HOME, true);
+    if (params_is(k, "4") || params_is(k, "8")) return app_nav(app, NAV_END, true);
+    return false;
+}
+
 /* Returns true when the screen needs a redraw. */
-static bool on_keys(app_t *app, const uint8_t *keys, size_t n) {
+bool app_on_keys(app_t *app, const uint8_t *keys_in, size_t n_in) {
+    /* a sequence cut by the previous read comes first */
+    uint8_t jb[KEY_PEND_MAX + READ_MAX];
+    const uint8_t *keys = keys_in;
+    size_t n = n_in;
+    /* a lone ESC held from a read long ago was typed: drop it, so the next
+     * key is not read as alt+key */
+    uint64_t now = mono_ns();
+    if (app->key_pend_len == 1 && now > app->key_pend_ns && now - app->key_pend_ns > ESC_JOIN_NS) app->key_pend_len = 0;
+    if (app->key_pend_len > 0) {
+        size_t m = n_in < sizeof jb - app->key_pend_len ? n_in : sizeof jb - app->key_pend_len;
+        memcpy(jb, app->key_pend, app->key_pend_len);
+        memcpy(jb + app->key_pend_len, keys_in, m);
+        keys = jb;
+        n = app->key_pend_len + m;
+        app->key_pend_len = 0;
+    }
     bool changed = false;
-    for (size_t i = 0; i < n; i++) {
-        uint8_t k = keys[i];
-        if (k == 0x1b && i + 2 < n && keys[i + 1] == '[') {
-            uint8_t a = keys[i + 2];
-            i += 2;
-            if (a == 'D') scroll(app, 1);
-            else if (a == 'C') scroll(app, -1);
-            else if (a == 'Z') prev_host(app);
-            else continue;
+    size_t i = 0;
+    while (i < n) {
+        /* a read that ends in ESC may have cut a sequence (a burst of wheel
+         * reports): keep the ESC for the next read, which joins it if it
+         * comes at once (a typed ESC does nothing either way) */
+        if (keys[i] == 0x1b && i + 1 == n) {
+            app->key_pend[0] = 0x1b;
+            app->key_pend_len = 1;
+            app->key_pend_ns = mono_ns();
+            break;
+        }
+        keyev_t pk = parse_key(keys + i, n - i);
+        if (pk.kind == KEY_MOUSE) {
+            i += pk.len;
+            if (app_on_mouse(app, pk.m)) changed = true;
+            continue;
+        }
+        if (pk.kind == KEY_INCOMPLETE) {
+            /* wait for the rest (terminals write a sequence at once, so this
+             * is a read boundary, not a typed ESC) */
+            if (pk.len <= KEY_PEND_MAX) {
+                memcpy(app->key_pend, keys + i, pk.len);
+                app->key_pend_len = pk.len;
+            }
+            break;
+        }
+        if (pk.kind == KEY_IGNORED) {
+            i += pk.len;
+            continue;
+        }
+        if (pk.kind == KEY_CSI || pk.kind == KEY_SS3) {
+            i += pk.len;
+            if (on_sequence(app, &pk)) changed = true;
+            continue;
+        }
+        uint8_t k = pk.byte;
+        i += pk.len;
+        /* process box sort keys (only those the host offers, only while shown) */
+        if (app->pv.want_procs && !app->show_jobs && !app->show_fleet && pv_on_key(&app->pv, k, &app->info)) {
             changed = true;
             continue;
         }
@@ -1280,6 +1791,12 @@ static bool on_keys(app_t *app, const uint8_t *keys, size_t n) {
             break;
         case 's':
         case 'S': app->net_sync = !app->net_sync; break;
+        case 'o':
+        case 'O':
+            if (app->style != STYLE_BTOP || !app_panels_avail(app)) continue;
+            app->panels_flip = !app->panels_flip;
+            app->pv.scroll = 0;
+            break;
         case 'f':
         case 'F': toggle_fleet(app); break;
         case 'p':
@@ -1290,6 +1807,7 @@ static bool on_keys(app_t *app, const uint8_t *keys, size_t n) {
         default:
             if (k >= '1' && k <= '9') {
                 size_t idx = (size_t)(k - '1');
+                /* in the fleet view a number opens that host */
                 if (app->show_fleet && idx < app->nhosts) toggle_fleet(app);
                 if (idx < app->nhosts && idx != app->host_i) {
                     app->host_i = idx;
@@ -1304,17 +1822,95 @@ static bool on_keys(app_t *app, const uint8_t *keys, size_t n) {
     return changed;
 }
 
-/* ------------------------------------------------------------ main loop */
+/* ------------------------------------------------------------ signals */
 
-static void on_signal(int sig) {
-    if (sig == SIGTERM || sig == SIGINT) quit_flag = 1;
+static void wake(void) {
     if (wake_fd >= 0) {
-        int e = errno;
         ssize_t r = write(wake_fd, "x", 1);
         (void)r;
-        errno = e;
     }
 }
+
+static void on_signal(int sig) {
+    int e = errno;
+    if (sig != SIGWINCH) quit_flag = 1; /* TERM, INT, HUP, QUIT */
+    wake();
+    errno = e;
+}
+
+static void retake(void) {
+    term_t *t = active_term;
+    if (t && !t->active) term_enter_tty(t, isatty(t->fd_out));
+    redraw_all = 1;
+    wake();
+}
+
+/* ^Z: give the terminal back (mouse reporting off, main screen, the saved
+ * mode), stop as the default action would, and take it again on fg. When
+ * the stop is discarded (an orphaned process group) the terminal is taken
+ * back at once. */
+static void on_tstp(int sig) {
+    (void)sig;
+    int e = errno;
+    term_t *t = active_term;
+    if (t) term_leave(t);
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = SIG_DFL;
+    sigaction(SIGTSTP, &act, NULL);
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGTSTP);
+    sigprocmask(SIG_UNBLOCK, &set, NULL);
+    raise(SIGTSTP); /* stops here until fg */
+    act.sa_handler = on_tstp;
+    sigaction(SIGTSTP, &act, NULL);
+    retake();
+    errno = e;
+}
+
+/* fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
+ * terminal again if it was given back. */
+static void on_cont(int sig) {
+    (void)sig;
+    int e = errno;
+    retake();
+    errno = e;
+}
+
+/* Leave the TUI's terminal modes (mouse reporting first) from a signal or
+ * crash path; nothing when the TUI is not running. */
+void tui_emergency_restore(void) {
+    term_t *t = active_term;
+    if (t) term_leave(t);
+}
+
+/* A crash: restore the terminal, then die of the same signal. */
+static void on_crash(int sig) {
+    tui_emergency_restore();
+    struct sigaction dfl;
+    memset(&dfl, 0, sizeof dfl);
+    dfl.sa_handler = SIG_DFL;
+    sigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+
+static void install_signals(void) {
+    struct sigaction act;
+    memset(&act, 0, sizeof act);
+    act.sa_handler = on_signal;
+    const int quits[] = {SIGWINCH, SIGTERM, SIGINT, SIGHUP, SIGQUIT};
+    for (size_t i = 0; i < sizeof quits / sizeof *quits; i++) sigaction(quits[i], &act, NULL);
+    act.sa_handler = on_tstp;
+    sigaction(SIGTSTP, &act, NULL);
+    act.sa_handler = on_cont;
+    sigaction(SIGCONT, &act, NULL);
+    act.sa_handler = on_crash;
+    const int crashes[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT};
+    for (size_t i = 0; i < sizeof crashes / sizeof *crashes; i++) sigaction(crashes[i], &act, NULL);
+}
+
+/* ------------------------------------------------------------ main loop */
 
 static int poll_ms(uint64_t until, uint64_t now) {
     if (until <= now) return 0;
@@ -1325,20 +1921,14 @@ static int poll_ms(uint64_t until, uint64_t now) {
 static void run(app_t *app) {
     term_enter(&app->t);
     app->tty = true;
+    active_term = &app->t;
     if (pipe(app->wake) == 0) {
         wake_fd = app->wake[1];
-        struct sigaction act;
-        memset(&act, 0, sizeof act);
-        act.sa_handler = on_signal;
-        sigaction(SIGWINCH, &act, NULL);
-        sigaction(SIGTERM, &act, NULL);
-        /* Ctrl-C with ISIG on: quit cleanly (the Zig TUI dies on SIGINT and
-         * leaves the terminal in the alternate screen) */
-        sigaction(SIGINT, &act, NULL);
         fcntl(app->wake[1], F_SETFL, fcntl(app->wake[1], F_GETFL) | O_NONBLOCK);
         fcntl(app->wake[0], F_SETFD, FD_CLOEXEC);
         fcntl(app->wake[1], F_SETFD, FD_CLOEXEC);
     }
+    install_signals();
     connect_host(app);
     uint64_t next_local_ns = mono_ns() + 300000000ull;
     bool dirty = true;
@@ -1360,6 +1950,12 @@ static void run(app_t *app) {
         }
         if ((app->cached_at != 0 || app->jobs.cached_at != 0 || app->show_fleet) && now_s() != last_age_s) {
             last_age_s = now_s();
+            dirty = true;
+        }
+        if (redraw_all) {
+            /* back from ^Z: the terminal was in another state meanwhile */
+            redraw_all = 0;
+            app->scr.full = true;
             dirty = true;
         }
         if (dirty) {
@@ -1388,10 +1984,11 @@ static void run(app_t *app) {
         /* the terminal went away: leave instead of spinning */
         if ((pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) && !(pfds[0].revents & POLLIN)) break;
         if (pfds[0].revents & POLLIN) {
-            uint8_t kb[64];
+            uint8_t kb[READ_MAX];
             ssize_t n = read(0, kb, sizeof kb);
+            if (n < 0 && errno == EINTR) continue; /* ^Z and back, a resize */
             if (n <= 0) break;
-            if (on_keys(app, kb, (size_t)n)) dirty = true;
+            if (app_on_keys(app, kb, (size_t)n)) dirty = true;
         }
         if (pfds[1].revents & POLLIN) {
             char wb[64];
@@ -1440,19 +2037,30 @@ static void run(app_t *app) {
             dirty = true;
         }
         if (app->show_jobs && app->has_conn) jobs_maybe_request(&app->jobs, &app->conn);
+        if (!app->show_jobs && !app->show_fleet && app->has_conn)
+            pv_maybe_request(&app->pv, &app->conn, &app->info, app->interval_s);
     }
+    active_term = NULL;
     term_leave(&app->t);
     wake_fd = -1;
 }
 
 /* ------------------------------------------------------------ dump */
 
-static int dump(app_t *app, const char *spec, bool ansi) {
+/* `WxH` for --dump: at most 900x1000 (Zig's row buffer); 0x0 is an empty frame. */
+bool tui_parse_dump_size(const char *spec, size_t *w, size_t *h) {
     const char *x = strchr(spec, 'x');
-    char *e1, *e2;
-    if (!x) goto bad;
-    unsigned long w = strtoul(spec, &e1, 10), h = strtoul(x + 1, &e2, 10);
-    if (e1 != x || *e2 || e1 == spec || e2 == x + 1 || w > 900 || h > 1000) goto bad; /* as Zig (its row buffer) */
+    if (!x) return false;
+    long long a = zparse_uint(spec, (size_t)(x - spec), 900), b = zparse_uint(x + 1, strlen(x + 1), 1000);
+    if (a < 0 || b < 0) return false;
+    *w = (size_t)a;
+    *h = (size_t)b;
+    return true;
+}
+
+static int dump(app_t *app, const char *spec, bool ansi, const char *keys, size_t scroll_n) {
+    size_t w, h;
+    if (!tui_parse_dump_size(spec, &w, &h)) goto bad;
     scr_resize(&app->scr, w, h);
     if (!app->show_fleet) connect_host(app);
     if (app->show_fleet && app->fleet) fleet_gather(app->fleet, 3000);
@@ -1480,6 +2088,48 @@ static int dump(app_t *app, const char *spec, bool ansi) {
         }
     }
     app_draw(app);
+    /* --scroll N: card rows (fleet) or page rows (host view) scrolled */
+    if (scroll_n > 0) {
+        if (app->show_fleet) {
+            if (app->fleet) fleet_set_scroll(app->fleet, scroll_n);
+        } else app->vscroll = scroll_n;
+        app_draw(app);
+    }
+    /* --keys: keys pressed before the screenshot (o, sort keys, arrows,
+     * mouse reports such as "\e[<65;10;5M" for a wheel step down) */
+    if (keys) {
+        const uint8_t *ks = (const uint8_t *)keys;
+        size_t kn = strlen(keys);
+        for (size_t i = 0; i < kn;) {
+            size_t n = parse_key(ks + i, kn - i).len;
+            app_on_keys(app, ks + i, n);
+            app_draw(app);
+            i += n;
+        }
+    }
+    /* the process and sensors boxes ask once they are on screen */
+    if (!app->show_fleet && !app->show_jobs && (app->pv.want_procs || app->pv.want_sensors)) {
+        pview_t *pv = &app->pv;
+        if (app->local) {
+            local_panels(app);
+            if (pv->want_procs) {
+                sleep_ms(1000); /* a second scan: rates */
+                local_panels(app);
+            }
+        } else if (app->has_conn) {
+            pv_maybe_request(pv, &app->conn, &app->info, app->interval_s);
+            uint64_t t_end = mono_ns() + 4000000000ULL;
+            while (mono_ns() < t_end &&
+                   ((pv->want_procs && pv_supports_procs(&app->info) && (!pv->have_procs || pv->hdr.window == 0)) ||
+                    (pv->want_sensors && pv_supports_sensors(&app->info) && !pv->have_sensors))) {
+                int r = conn_fill(&app->conn, 200);
+                if (r == 0) break; /* closed; a timeout keeps waiting */
+                drain_frames(app);
+                pv_maybe_request(pv, &app->conn, &app->info, app->interval_s); /* rates: a second answer */
+            }
+        }
+        app_draw(app);
+    }
     buf_t line = {0};
     for (size_t y = 0; y < h; y++) {
         buf_clear(&line);
@@ -1540,6 +2190,7 @@ int tui_main(config_t *cfg, const char *host_arg, const tui_opts_t *opts) {
     app_t *app = xmalloc(sizeof *app);
     app_init(app, cfg);
     app->style = cfg->style && !strcmp(cfg->style, "classic") ? STYLE_CLASSIC : STYLE_BTOP;
+    app->t.mouse = cfg->mouse && !opts->no_mouse;
     app->mem_split = cfg->mem_graphs && !strcmp(cfg->mem_graphs, "split");
     app->cache_ttl = cfg->cache_ttl;
     btheme_load(cfg->btop_theme ? cfg->btop_theme : "");
@@ -1572,7 +2223,7 @@ int tui_main(config_t *cfg, const char *host_arg, const tui_opts_t *opts) {
     if (opts->dump) {
         if (opts->zoom > 0) app->mode = (mode_t_)(opts->zoom > 4 ? 4 : opts->zoom); /* main rejects > 4 */
         if (opts->jobs) app->show_jobs = true;
-        rc = dump(app, opts->dump, opts->dump_ansi);
+        rc = dump(app, opts->dump, opts->dump_ansi, opts->keys, opts->scroll);
     } else {
         if (opts->jobs) app->show_jobs = true;
         uint64_t t0 = mono_ns();

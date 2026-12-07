@@ -1,5 +1,6 @@
 #include "store.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -251,7 +252,7 @@ int rollup_into(scratch_t *s, const char *root, const tier_t *tier, int64_t raw_
                     break;
                 }
             }
-            if (cw_add(&w, e.name.p, e.name.n, e.scale, (const int64_t *const *)cols, slots)) rc = -1;
+            if (cw_add(&w, e.name.p, e.name.n, e.scale, (const int64_t *const *)cols, slots)) rc = -EOVERFLOW;
         }
     }
     for (size_t i = 0; i < nraw; i++) {
@@ -266,7 +267,7 @@ int rollup_into(scratch_t *s, const char *root, const tier_t *tier, int64_t raw_
         for (size_t k = 0; k < 4 * (size_t)slots; k++) colbuf[k] = MISSING;
         bucketize(cols, slots, cstart, tier->interval, raw[i].vals, raw_len, raw_start, raw_interval, raw[i].scale,
                   raw[i].scale);
-        if (cw_add(&w, raw[i].name, raw[i].name_len, raw[i].scale, (const int64_t *const *)cols, slots)) rc = -1;
+        if (cw_add(&w, raw[i].name, raw[i].name_len, raw[i].scale, (const int64_t *const *)cols, slots)) rc = -EOVERFLOW;
     }
     cw_finish(&w);
     char name[64];
@@ -277,6 +278,125 @@ int rollup_into(scratch_t *s, const char *root, const tier_t *tier, int64_t raw_
     free(u);
     free(colbuf);
     buf_free(&old_data);
+    free(dir);
+    return rc;
+}
+
+/* Fold bs into the rollup columns of the chunk at cstart, replacing every
+ * bucket it has data for; whether any bucket received data. */
+static bool combine(int64_t **cols, size_t slots, double *sums, bool *hit, int64_t cstart, uint32_t interval,
+                    const bucket_series_t *bs, uint32_t to_scale) {
+    int64_t cend = cstart + (int64_t)slots * interval;
+    for (size_t b = 0; b < slots; b++) sums[b] = 0, hit[b] = false;
+    bool touched = false;
+    if (!SANE_TIME(bs->start)) return false;
+    for (size_t i = 0; i < bs->len; i++) {
+        int64_t n = bs->n[i];
+        if (n <= 0) continue;
+        int64_t t = bs->start + (int64_t)i * bs->interval;
+        if (t < cstart || t >= cend) continue;
+        size_t b = (size_t)div_floor(t - cstart, interval);
+        if (!hit[b]) {
+            hit[b] = true;
+            cols[COL_N][b] = 0;
+            cols[COL_MIN][b] = INT64_MAX;
+            cols[COL_MAX][b] = INT64_MIN;
+        }
+        cols[COL_N][b] = sat_add(cols[COL_N][b], n);
+        int64_t lo = rescale(bs->min[i], bs->scale, to_scale), hi = rescale(bs->max[i], bs->scale, to_scale);
+        if (lo < cols[COL_MIN][b]) cols[COL_MIN][b] = lo;
+        if (hi > cols[COL_MAX][b]) cols[COL_MAX][b] = hi;
+        sums[b] += (double)rescale(bs->avg[i], bs->scale, to_scale) * (double)n;
+        touched = true;
+    }
+    for (size_t b = 0; b < slots; b++)
+        if (hit[b]) cols[COL_AVG][b] = f2i(sums[b] / (double)cols[COL_N][b]);
+    return touched;
+}
+
+static int64_t sat_mul(int64_t a, int64_t b) {
+    int64_t r;
+    if (__builtin_mul_overflow(a, b, &r)) return (a < 0) != (b < 0) ? INT64_MIN : INT64_MAX;
+    return r;
+}
+
+int merge_buckets(scratch_t *s, const char *root, const tier_t *tier, const bucket_series_t *in, size_t nin) {
+    if (nin == 0) return 0;
+    char *dir = tier_dir(root, tier->name);
+    int rc = mkdirp(dir);
+    if (rc) {
+        free(dir);
+        return rc;
+    }
+    int64_t lo = INT64_MAX, hi = INT64_MIN;
+    for (size_t i = 0; i < nin; i++) {
+        const bucket_series_t *bs = &in[i];
+        if (bs->len == 0 || !SANE_TIME(bs->start)) continue;
+        int64_t a = tier_chunk_start(tier, bs->start);
+        int64_t z = tier_chunk_start(tier, sat_add(bs->start, sat_mul((int64_t)bs->len - 1, bs->interval)));
+        if (a < lo) lo = a;
+        if (z > hi) hi = z;
+    }
+    if (lo > hi) {
+        free(dir);
+        return 0;
+    }
+    size_t slots = tier_slots(tier);
+    int64_t *colbuf = xmalloc(4 * slots * sizeof *colbuf);
+    int64_t *cols[4] = {colbuf, colbuf + slots, colbuf + 2 * slots, colbuf + 3 * slots};
+    double *sums = xmalloc(slots * sizeof *sums);
+    bool *hit = xmalloc(slots * sizeof *hit);
+    uint64_t *u = xmalloc(slots * sizeof *u);
+    bool *used = xmalloc(nin * sizeof *used);
+    for (int64_t cstart = lo; cstart <= hi && rc == 0; cstart += tier->chunk_secs) {
+        buf_t old_data = {0};
+        chunk_reader_t old;
+        bool have_old = false;
+        if (read_chunk(dir, cstart, &old_data) == 0) {
+            if (cr_open(&old, old_data.p, old_data.len) != 0 || old.slots != slots || old.interval != tier->interval ||
+                old.start != cstart || old.kind != KIND_ROLLUP)
+                preserve_corrupt(dir, cstart);
+            else
+                have_old = true;
+        }
+        chunk_writer_t w;
+        cw_init(&w, s, KIND_ROLLUP, cstart, tier->interval, (uint32_t)slots);
+        memset(used, 0, nin * sizeof *used);
+        bool any = false;
+        if (have_old) {
+            entry_t e;
+            while (cr_next(&old, &e) == 1) {
+                if (decode_entry(&e, cols, slots, u)) continue;
+                for (size_t i = 0; i < nin; i++)
+                    if (!used[i] && in[i].name_len == e.name.n && memcmp(in[i].name, e.name.p, e.name.n) == 0) {
+                        used[i] = true;
+                        combine(cols, slots, sums, hit, cstart, tier->interval, &in[i], e.scale);
+                    }
+                if (cw_add(&w, e.name.p, e.name.n, e.scale, (const int64_t *const *)cols, slots)) rc = -EOVERFLOW;
+                any = true;
+            }
+        }
+        for (size_t i = 0; i < nin; i++) {
+            if (used[i]) continue;
+            for (size_t k = 0; k < 4 * slots; k++) colbuf[k] = MISSING;
+            if (!combine(cols, slots, sums, hit, cstart, tier->interval, &in[i], in[i].scale)) continue;
+            if (cw_add(&w, in[i].name, in[i].name_len, in[i].scale, (const int64_t *const *)cols, slots)) rc = -EOVERFLOW;
+            any = true;
+        }
+        if (any && rc == 0) {
+            cw_finish(&w);
+            char name[64];
+            snprintf(name, sizeof name, "%lld.vch", (long long)cstart);
+            rc = write_atomic(dir, name, w.out.p, w.out.len);
+        }
+        cw_free(&w);
+        buf_free(&old_data);
+    }
+    free(used);
+    free(u);
+    free(hit);
+    free(sums);
+    free(colbuf);
     free(dir);
     return rc;
 }

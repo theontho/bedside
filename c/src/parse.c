@@ -502,9 +502,13 @@ void fs_label_for(const char *mount, size_t parts, char *out, size_t cap) {
     fs_sanitize(tb, out, cap);
 }
 
-void unescape_mount(const char *s, size_t n, char *out, size_t cap) {
+bool unescape_mount(const char *s, size_t n, char *out, size_t cap) {
     size_t o = 0, i = 0;
-    while (i < n && o + 1 < cap) {
+    while (i < n) {
+        if (o + 1 >= cap) {
+            out[o] = 0;
+            return false;
+        }
         if (s[i] == '\\' && i + 3 < n) {
             unsigned v = 0;
             bool ok = true;
@@ -522,4 +526,5 @@ void unescape_mount(const char *s, size_t n, char *out, size_t cap) {
         out[o++] = s[i++];
     }
     out[o] = 0;
+    return true;
 }

@@ -728,3 +728,23 @@ void eprint(const char *fmt, ...) {
     write_all(2, b.p, b.len);
     buf_free(&b);
 }
+
+long long zparse_uint(const char *s, size_t n, unsigned long long max) {
+    bool neg = false;
+    if (n > 0 && (s[0] == '+' || s[0] == '-')) {
+        neg = s[0] == '-';
+        s++;
+        n--;
+    }
+    if (n == 0 || s[0] == '_' || s[n - 1] == '_') return -1;
+    unsigned long long v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '_') continue;
+        if (s[i] < '0' || s[i] > '9') return -1;
+        unsigned d = (unsigned)(s[i] - '0');
+        if (v > (max - d) / 10 || d > max) return -1;
+        v = v * 10 + d;
+    }
+    if (neg && v != 0) return -1;
+    return (long long)v;
+}

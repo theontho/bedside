@@ -19,12 +19,26 @@ typedef enum { K_WIDE, K_MEDIUM, K_NARROW, K_STRIP, K_TICKER } bkind_t;
 typedef struct {
     bkind_t kind;
     rect_t cpu, mem, disks, net, gpu, power;
+    /* process and sensors boxes (h = 0 when absent or toggled off) */
+    rect_t procs, sensors;
     size_t footer_y;
 } bplan_t;
+
+/* Which boxes exist. flip is the `o` key: it turns the process and sensors
+ * boxes off where they are on by default (wide, narrow, strip) and on where
+ * they are off (medium, where they take the net and disks areas). */
+typedef struct {
+    bool has_gpu, has_power, procs, sensors, flip;
+} bplan_opts_t;
 
 #define BARE_BELOW 40
 
 bplan_t btop_plan(size_t w, size_t h, bool has_gpu, bool has_power);
+bplan_t btop_plan_with(size_t w, size_t h, bplan_opts_t o);
+/* The kind of layout a size gets (the `o` key's meaning depends on it). */
+bkind_t btop_kind_of(size_t w, size_t h);
+/* The narrow plan as a page taller than avail rows; false when the boxes fit. */
+bool btop_tall_plan(size_t w, size_t avail, bplan_opts_t o, bplan_t *out);
 const char *rate_str(char *buf, size_t cap, double bps);
 double nice_rate(double max);
 const char *uptime_str(char *buf, size_t cap, long long secs);

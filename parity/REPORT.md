@@ -900,6 +900,58 @@ longer cuts the group name at 23 bytes. The Zig regression tests are ported
 | import vs vitals-zig: `cpp/tests/compare-import.py` (200 cases), every prefix and bit flip of six archives (4,070 files) | identical |
 | xz fuzz, ASan + UBSan (lin-big-omarchy, scratch harness over `xz_decode`) | 303,000 inputs, no reports |
 
+## vitals-c caught up with main 75c4048 (7 December 2026, branch c-catchup)
+
+vitals-c now has every Zig change after 8ac1005: process and sensors boxes,
+mouse/touch/scrolling, the fleet rework, the daemon limits, the CLI and
+collector fixes, and `import-host-telemetry` with its own xz decoder (see
+`c/docs/COMPARISON.md`). `parity/run.sh --quick vitals-zig c/build/vitals-c`
+on the Mac:
+
+```
+check                       | vitals-zig       | vitals-c
+----------------------------+------------------+-----------------
+cli                         | identical        | identical
+flags                       | identical        | identical
+flags-notty                 | identical        | identical
+flags-daemon-interval0      | identical        | identical
+dump-fake-btop              | identical        | identical
+dump-fake-classic           | identical        | identical
+dump-fake-jobs              | identical        | identical
+dump-fake-fleet             | identical        | identical
+daemon-start                | ok               | ok
+daemon-info-keys            | identical        | identical
+daemon-series               | identical        | identical
+daemon-live                 | ok               | ok
+dump-real-daemon-vitals-zig | identical        | identical
+dump-real-daemon-vitals-c   | identical        | identical
+hostile-daemon              | ok               | ok
+hostile-client              | ok               | ok
+hostile-client-answers      | -                | identical
+stall-recover               | ok               | ok
+nodaemon-dump               | identical        | identical
+nodaemon-pty                | ok               | ok
+keys: shift-right           | ok               | ok
+keys: F1                    | ok               | ok
+keys: F2                    | ok               | ok
+```
+
+Every C row of the result matrix above that said `differs`, `crash` or
+`FAIL` (flags 5, hostile-daemon SIGPIPE, hostile-client, keys) is now
+`identical`/`ok`. Beyond the harness, on the Mac and on lin-big-omarchy
+against a ReleaseSafe build of main: `--dump` with recorded process and
+sensor panels, `--keys` and `--scroll` (176 cases per fixture; all identical
+but a clock cut too short to mask), fleet and `--host` dumps (88 of 88), and
+`import-host-telemetry` on real and synthetic archives (identical output and
+chunk files).
+
+New Zig findings from this round, not fixed in Zig:
+`import-host-telemetry` needs memory quadratic in the rows of a live CSV
+(11 GB for 9,000 rows on the Mac; it passed 38 GB on lin-big-omarchy's
+47,000-row CSV). `std.compress.xz` never verifies block checks, and an
+archive cut inside a check field imports without that block and without an
+error.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
