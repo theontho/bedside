@@ -23,11 +23,18 @@ for i in $impls; do
     "COLORTERM=truecolor exec \"\$HOME/.local/bin/vitals-$i\" $args"
 done
 tmux -L "$sock" ls
+# track only these TUIs and the installed daemons (other copies of the same
+# binaries, e.g. a parity run, are left out)
+roots="$out/$tag-roots.txt"
+"$here/daemon-pids.sh" > "$roots"
+for i in $impls; do
+  echo "$i tui $(tmux -L "$sock" list-panes -t "$i" -F '#{pane_pid}')" >> "$roots"
+done
 now=$(date +%s)
 warm=$((now + 60))
 [ "$start" -gt "$warm" ] 2>/dev/null && warm=$start
 timeout $((secs + 3600)) python3 "$here/sample.py" --duration "$secs" --interval 10 \
-  --out "$out" --tag "$tag" --start-at "$warm"
+  --out "$out" --tag "$tag" --start-at "$warm" --roots "$roots"
 # a screen capture per TUI, to show what was drawn (not published)
 for i in $impls; do
   tmux -L "$sock" capture-pane -p -t "$i" > "$out/$tag-screen-$i.txt" 2>/dev/null

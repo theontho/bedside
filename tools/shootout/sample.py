@@ -80,10 +80,18 @@ def snapshot():
     return procs
 
 
-def classify(procs, me):
-    """{pid: (impl, role)} for vitals processes and their descendants."""
+def classify(procs, me, roots=None):
+    """{pid: (impl, role)} for vitals processes and their descendants.
+
+    With roots ({pid: (impl, role)}), only those processes and their
+    descendants count, so other copies of the same binaries running on the
+    machine (test harnesses, other users' TUIs) are left out."""
     out = {}
     for pid, (ppid, rss, cpu, args) in procs.items():
+        if roots is not None:
+            if pid in roots:
+                out[pid] = roots[pid]
+            continue
         impl = impl_of(args)
         if impl:
             role = "daemon" if re.search(r"(^|\s)daemon(\s|$)", args) else "tui"
@@ -106,6 +114,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--tag", default=os.uname().nodename.split(".")[0])
     ap.add_argument("--start-at", type=float, default=0)
+    ap.add_argument("--roots", help="file of 'impl role pid' lines: track only these and their children")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     if a.start_at:
@@ -113,6 +122,13 @@ def main():
         if delay > 0:
             time.sleep(min(delay, 3600))
     me = os.getpid()
+    roots = None
+    if a.roots:
+        roots = {}
+        for line in open(a.roots):
+            f = line.split()
+            if len(f) == 3:
+                roots[int(f[2])] = (f[0], f[1])
     pf = open(os.path.join(a.out, f"{a.tag}-procs.csv"), "w", newline="")
     ef = open(os.path.join(a.out, f"{a.tag}-env.csv"), "w", newline="")
     pw, ew = csv.writer(pf), csv.writer(ef)
@@ -124,7 +140,7 @@ def main():
     while True:
         now = time.time()
         procs = snapshot()
-        cls = classify(procs, me)
+        cls = classify(procs, me, roots)
         for pid, (impl, role) in sorted(cls.items(), key=lambda kv: kv[1]):
             ppid, rss, cpu, args = procs[pid]
             pw.writerow([f"{now:.3f}", impl, role, pid, f"{cpu:.2f}", rss])

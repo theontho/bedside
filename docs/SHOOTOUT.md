@@ -38,11 +38,194 @@ own data directory and socket, so each TUI and CLI talks to its own daemon.
 
 ## 1. Idle daemon cost
 
-To be added.
+**Measured under load.** All eleven installed daemons, no clients (the
+user's TUI walls were closed for the window), sampled every 10 s by pid
+(`tools/shootout/sample.py`) for the same 15 minutes on all three hosts,
+12:08:52 to 12:23:52 on 7 December 2026. CPU is process CPU time over the
+window as a percentage of one core, with the lowest and highest of three
+5-minute sub-windows in brackets when they differ; RSS is the mean and
+maximum of the samples. The Mac samples every 2 s, Linux every 1 s. On
+gpu-box each daemon also runs a `vitals-rapl` helper, which used 0.002 to
+0.004% more and is not included. Data: [shootout/idle.csv](shootout/idle.csv),
+raw samples in [shootout/raw/idle/](shootout/raw/idle/).
+
+| host | load average (1 min): mean (min-max) | processes | what else was running |
+|---|---|---|---|
+| Mac (M1 Pro) | 8.9 (6.8-13.1) | 944-977 | another project's test suite (about 1.2 cores), a backup agent, the parity harness (4-core lease) |
+| gpu-box | 5.4 (1.6-14.7) | 563-863 | other users' batch jobs (about 1.4 cores), a file indexer, the parity harness (4-core lease) |
+| nas | 10.7 (5.5-15.2) | 416-449 | other users' jobs (Node and Python, about 1.4 cores) |
+
+| port | Mac (M1 Pro): CPU % | Mac (M1 Pro): RSS MB mean / max | gpu-box: CPU % | gpu-box: RSS MB mean / max | nas: CPU % | nas: RSS MB mean / max |
+|---|---|---|---|---|---|---|
+| Zig | 0.180 | 12.8 / 14.8 | 0.182 (0.177-0.187) | 17.2 / 17.2 | 0.091 (0.087-0.097) | 7.8 / 7.8 |
+| Rust | 0.171 (0.167-0.177) | 11.2 / 11.5 | 0.182 (0.177-0.187) | 15.3 / 15.3 | 0.092 (0.090-0.097) | 6.0 / 6.0 |
+| C | 0.177 | 9.9 / 12.2 | 0.191 (0.187-0.200) | 14.0 / 14.0 | 0.094 (0.093-0.097) | 5.2 / 5.2 |
+| C++ | 0.176 (0.173-0.177) | 10.4 / 11.2 | 0.184 (0.180-0.190) | 15.6 / 15.6 | 0.090 (0.087-0.093) | 8.1 / 8.1 |
+| Odin | 0.169 (0.167-0.173) | 10.3 / 11.8 | 0.177 (0.170-0.183) | 17.2 / 17.2 | 0.088 (0.087-0.090) | 9.4 / 9.4 |
+| Go | 0.211 (0.207-0.217) | 19.5 / 19.8 | 0.223 (0.220-0.227) | 29.6 / 30.4 | 0.140 (0.137-0.143) | 17.1 / 18.3 |
+| Nim | 0.181 (0.180-0.183) | 11.0 / 13.8 | 0.182 (0.177-0.187) | 18.0 / 18.0 | 0.094 (0.093-0.097) | 10.7 / 10.7 |
+| Swift | 0.189 (0.187-0.190) | 11.3 / 11.7 | 0.199 (0.197-0.200) | 20.2 / 20.2 | 0.097 (0.093-0.100) | 9.0 / 9.3 |
+| Objective-C | 0.179 (0.177-0.180) | 10.4 / 11.6 | 0.203 (0.200-0.207) | 28.2 / 28.3 | 0.103 | 19.7 / 19.7 |
+| Python | 0.248 (0.247-0.250) | 26.6 / 28.4 | 0.272 (0.267-0.283) | 37.2 / 37.2 | 0.168 (0.160-0.173) | 25.2 / 25.3 |
+| TypeScript | 0.246 (0.233-0.267) | 113.7 / 119.9 | 0.454 (0.393-0.520) | 125.8 / 151.7 | 0.317 (0.240-0.410) | 77.3 / 100.8 |
+
+Reading:
+
+- **The eight compiled ports without a garbage collector cost the same**:
+  0.17 to 0.20% of a core on the Mac and gpu-box and 0.09 to 0.10% on nas,
+  within 0.03 points of each other. At this level the cost is the kernel
+  and OS calls of sampling (IOReport and the SMC on the Mac, `/proc`, NVML
+  and RAPL on Linux), which every port makes the same way.
+- **Go** costs 20 to 55% more CPU and about twice the memory of the
+  smallest ports (runtime, GC and goroutine stacks: 17 to 30 MB).
+- **Python** costs 0.17 to 0.27%, 40 to 85% above the compiled ports, and
+  25 to 37 MB.
+- **TypeScript (Bun)** is the outlier: 0.25 to 0.45% of a core with the
+  widest spread (JavaScriptCore's garbage collector runs in bursts) and 77
+  to 126 MB resident, about 10 times the compiled ports.
+- **Memory**: C, Rust and C++ are the smallest on Linux (5 to 16 MB); on the
+  Mac all compiled ports are 10 to 13 MB. Objective-C on Linux carries
+  GNUstep Base (20 to 28 MB). Every daemon is far below the project's
+  targets (under 0.3% of a core and 15 MB on the Mac) except Python's and
+  TypeScript's memory and TypeScript's CPU on Linux.
+
+### Idle with many processes (gpu-box)
+
+**Measured under load.** The same idle measurement on gpu-box alone, for 15
+minutes from 12:42:48, with 1,700 idle `sleep` processes added (started by
+`idle-window.sh` and killed by pid at the end). The parity harness and
+other users' jobs were also running, at about 2.5 cores, and they raised
+the count further. The window had a mean of 2,817 processes (2,290 to
+4,778) and a load average of 9.2 (5.0 to 16.4). For about one minute, a
+20-run crash reproduction of the Objective-C finding in section 5 also ran
+on the machine. Data: [shootout/procs.csv](shootout/procs.csv).
+
+| port | gpu-box: CPU % | gpu-box: RSS MB mean / max |
+|---|---|---|
+| Zig | 0.237 (0.233-0.243) | 17.5 / 17.5 |
+| Rust | 0.239 (0.227-0.247) | 15.7 / 15.7 |
+| C | 0.247 (0.237-0.253) | 14.5 / 14.5 |
+| C++ | 0.241 (0.223-0.253) | 15.4 / 15.4 |
+| Odin | 0.237 (0.220-0.250) | 18.5 / 18.5 |
+| Go | 0.317 (0.303-0.327) | 29.7 / 31.0 |
+| Nim | 0.242 (0.223-0.253) | 19.0 / 19.0 |
+| Swift | 0.257 (0.233-0.277) | 20.5 / 20.5 |
+| Objective-C | 0.266 (0.243-0.293) | 29.7 / 29.7 |
+| Python | 0.348 (0.317-0.363) | 37.2 / 37.2 |
+| TypeScript | 0.677 (0.587-0.723) | 121.8 / 146.4 |
+
+Reading:
+
+- With about 2,800 processes instead of about 600, every daemon costs
+  0.05 to 0.06 points more (Go 0.09, TypeScript 0.22). Zig's code shows
+  why: even with no client, the daemon walks `/proc` every few seconds to
+  count processes and agent jobs (`scanProcs` in
+  `src/collect_linux.zig`). The ports do the same, and the extra cost is
+  that walk.
+- The order between ports does not change. Memory does not grow with the
+  process count.
 
 ## 2. Daemon + TUI cost
 
-To be added.
+**Measured under load.** Each port's own TUI ran against its own daemon in a
+detached tmux session of 160x48 (`tools/shootout/tui-window.sh`), all
+eleven at once on each host, for the same 10 minutes on all three hosts
+(12:25:28 to 12:35:28, after a 60 s warm-up). At 160x48 the btop view shows
+the process box (sorted by CPU) and the sensors box; the final screen of
+every TUI on every host was captured and had both. Sampling as in section 1,
+with five 2-minute sub-windows for the spread. Data:
+[shootout/tui.csv](shootout/tui.csv), raw samples in
+[shootout/raw/tui/](shootout/raw/tui/).
+
+| host | load average (1 min): mean (min-max) | processes | what else was running |
+|---|---|---|---|
+| Mac (M1 Pro) | 11.3 (4.0-24.8) | 975-1,003 | another project's test suite, Spotlight and media analysis, a backup agent, the parity harness |
+| gpu-box | 4.4 (2.0-8.0) | 599-3,103 | other users' batch jobs (about 1.7 cores; the process count rose from about 600 to 3,100 for part of the window), the parity harness |
+| nas | 8.9 (3.6-24.6) | 431-469 | other users' jobs (Python and Node, about 1 core) |
+
+**The TUIs:**
+
+| port | Mac (M1 Pro): CPU % | Mac (M1 Pro): RSS MB mean / max | gpu-box: CPU % | gpu-box: RSS MB mean / max | nas: CPU % | nas: RSS MB mean / max |
+|---|---|---|---|---|---|---|
+| Zig | 0.080 (0.075-0.083) | 7.9 / 9.0 | 0.052 (0.042-0.058) | 6.2 / 6.2 | 0.063 (0.058-0.067) | 6.1 / 6.1 |
+| Rust | 0.090 (0.083-0.100) | 8.1 / 9.0 | 0.068 (0.058-0.075) | 5.1 / 5.1 | 0.082 (0.067-0.092) | 4.9 / 4.9 |
+| C | 0.163 (0.158-0.175) | 7.0 / 7.6 | 0.107 (0.100-0.117) | 4.2 / 4.2 | 0.128 (0.125-0.133) | 4.2 / 4.2 |
+| C++ | 0.075 (0.067-0.083) | 8.1 / 9.1 | 0.070 (0.067-0.075) | 7.4 / 7.4 | 0.087 (0.083-0.092) | 6.8 / 6.8 |
+| Odin | 0.083 (0.075-0.092) | 8.8 / 9.2 | 0.067 (0.058-0.075) | 7.5 / 7.5 | 0.078 (0.067-0.083) | 6.7 / 6.7 |
+| Go | 0.120 (0.117-0.133) | 17.1 / 17.2 | 0.088 (0.083-0.092) | 15.9 / 16.9 | 0.115 (0.108-0.125) | 12.4 / 12.8 |
+| Nim | 0.117 (0.108-0.125) | 7.8 / 8.3 | 0.085 (0.083-0.092) | 5.9 / 5.9 | 0.098 (0.092-0.108) | 5.8 / 5.8 |
+| Swift | 0.155 (0.150-0.167) | 9.4 / 10.3 | 0.098 (0.083-0.108) | 10.5 / 10.5 | 0.118 (0.108-0.125) | 10.2 / 10.2 |
+| Objective-C | 0.168 (0.167-0.175) | 7.3 / 8.8 | 0.132 (0.125-0.142) | 18.3 / 18.3 | 0.155 (0.150-0.167) | 18.0 / 18.0 |
+| Python | 1.062 (0.975-1.183) | 24.2 / 26.3 | 0.920 (0.858-1.042) | 21.9 / 22.1 | 1.217 (1.108-1.383) | 21.7 / 21.7 |
+| TypeScript | 0.550 (0.458-0.650) | 129.8 / 158.0 | 0.572 (0.408-0.667) | 84.5 / 122.5 | 0.622 (0.367-0.750) | 89.0 / 122.6 |
+
+**The daemons while each serves its own TUI** (process scans every 2 s, or
+4 s above about 1,100 processes, plus the sensors list and live frames):
+
+| port | Mac (M1 Pro): CPU % | Mac (M1 Pro): RSS MB mean / max | gpu-box: CPU % | gpu-box: RSS MB mean / max | nas: CPU % | nas: RSS MB mean / max |
+|---|---|---|---|---|---|---|
+| Zig | 0.545 (0.492-0.608) | 13.5 / 13.7 | 0.547 (0.417-0.692) | 17.5 / 17.5 | 0.290 (0.275-0.317) | 8.4 / 8.4 |
+| Rust | 0.572 (0.533-0.642) | 12.4 / 12.4 | 0.610 (0.467-0.750) | 16.1 / 16.1 | 0.337 (0.308-0.375) | 6.5 / 6.5 |
+| C | 0.642 (0.583-0.725) | 9.9 / 10.5 | 0.600 (0.467-0.742) | 14.5 / 14.5 | 0.332 (0.308-0.358) | 6.1 / 6.1 |
+| C++ | 0.565 (0.525-0.625) | 11.4 / 11.4 | 0.585 (0.450-0.717) | 15.5 / 15.7 | 0.318 (0.292-0.350) | 8.4 / 8.4 |
+| Odin | 0.553 (0.517-0.617) | 11.3 / 11.3 | 0.580 (0.450-0.717) | 18.1 / 18.9 | 0.313 (0.300-0.333) | 9.9 / 9.9 |
+| Go | 0.590 (0.517-0.675) | 20.3 / 20.4 | 0.855 (0.625-1.083) | 29.7 / 31.1 | 0.583 (0.508-0.683) | 15.1 / 16.6 |
+| Nim | 0.565 (0.517-0.625) | 11.8 / 11.8 | 0.620 (0.458-0.767) | 18.7 / 19.0 | 0.343 (0.325-0.375) | 10.6 / 10.6 |
+| Swift | 0.618 (0.550-0.733) | 12.2 / 13.4 | 0.648 (0.500-0.792) | 20.7 / 20.7 | 0.370 (0.342-0.417) | 10.7 / 10.7 |
+| Objective-C | 0.640 (0.600-0.717) | 10.5 / 11.2 | 0.612 (0.475-0.742) | 30.0 / 30.1 | 0.355 (0.325-0.400) | 20.6 / 20.6 |
+| Python | 1.072 (0.983-1.192) | 26.9 / 28.3 | 0.935 (0.683-1.192) | 37.2 / 37.2 | 0.580 (0.542-0.642) | 25.2 / 25.2 |
+| TypeScript | 0.795 (0.667-1.008) | 114.8 / 120.1 | 1.003 (0.908-1.133) | 111.1 / 156.6 | 0.840 (0.625-1.183) | 82.0 / 109.8 |
+
+Reading:
+
+- **TUIs.** Zig, C++, Odin and Rust draw the same frames for 0.05 to 0.09%
+  of a core; Nim, Go, Swift, C and Objective-C for 0.09 to 0.17%. All are
+  5 to 18 MB. Python's TUI costs about 1% of a core (10 to 20 times the
+  compiled ports: building each frame in the interpreter), and
+  TypeScript's about 0.6% with 85 to 130 MB resident.
+- **Daemons with a client.** Serving the process and sensors boxes costs
+  0.2 to 0.45 points more than idle for every compiled port (0.55 to 0.65%
+  on the Mac and gpu-box, 0.29 to 0.37% on nas): the per-process kernel
+  work of the scan, which every port does the same way. Go is level with
+  them on the Mac but 40 to 80% higher on Linux; Python and TypeScript
+  cost 1.5 to 2 times as much. gpu-box's spread is wide for everyone
+  because its process count swung between 600 and 3,100 during the window.
+- Every combination stays under the project's 1% TUI target except
+  Python's TUI (about 1%), and Python's and TypeScript's daemons under a
+  client reach 1% of a core.
+
+### Fleet view (Mac only)
+
+**Measured under load** (lighter: load average 4.5, 2.4 to 7.1, about
+1,007 processes; a backup agent and the parity harness were running). Each
+port's TUI with `--fleet`, 160x48, for 5 minutes (12:36:28 to 12:41:28),
+all eleven side by side. Every TUI showed all three hosts (the Mac,
+gpu-box and nas), so each TUI held three daemon connections: its own
+daemon on the Mac and that port's daemons on the two Linux hosts. Only the
+Mac processes were measured; the remote daemons' extra cost is not
+included. Data: [shootout/fleet.csv](shootout/fleet.csv).
+
+| port | TUI CPU % | TUI RSS MB mean / max | daemon CPU % | daemon RSS MB mean / max |
+|---|---|---|---|---|
+| Zig | 0.083 | 9.0 / 9.0 | 0.430 (0.417-0.433) | 14.1 / 14.1 |
+| Rust | 0.103 (0.100-0.117) | 8.8 / 8.8 | 0.433 (0.417-0.450) | 12.8 / 12.8 |
+| C | 0.120 (0.100-0.133) | 8.0 / 8.0 | 0.430 (0.400-0.450) | 10.7 / 10.7 |
+| C++ | 0.097 (0.083-0.100) | 9.1 / 9.1 | 0.437 (0.400-0.467) | 11.7 / 11.7 |
+| Odin | 0.103 (0.100-0.117) | 9.7 / 9.7 | 0.433 (0.417-0.450) | 11.7 / 11.7 |
+| Go | 0.193 (0.183-0.200) | 17.1 / 17.2 | 0.470 (0.467-0.483) | 20.5 / 20.5 |
+| Nim | 0.137 (0.133-0.150) | 8.3 / 8.3 | 0.440 (0.417-0.450) | 12.0 / 12.0 |
+| Swift | 0.187 (0.183-0.200) | 9.7 / 9.7 | 0.463 (0.450-0.483) | 13.5 / 13.5 |
+| Objective-C | 0.130 (0.117-0.133) | 9.4 / 9.4 | 0.437 (0.433-0.450) | 11.5 / 11.5 |
+| Python | 1.883 (1.783-1.950) | 27.4 / 27.4 | 0.813 (0.783-0.833) | 28.4 / 28.4 |
+| TypeScript | 0.553 (0.433-0.783) | 123.2 / 132.3 | 0.547 (0.533-0.583) | 121.8 / 121.9 |
+
+Reading: the fleet view costs the compiled TUIs about the same as the
+single-host view (0.08 to 0.19% of a core, 8 to 17 MB): three hosts' frames
+are decoded but fewer rows are drawn per host. Python's TUI rises to 1.9%
+of a core, the only TUI whose cost grows clearly with the number of hosts.
+The local daemons cost less than in the single-host window (0.43 to 0.47%
+for the compiled ports) because the fleet view does not show the process
+box.
 
 ## 3. Latency
 
@@ -165,7 +348,77 @@ language.
 
 ## 5. Correctness and safety
 
-PARITY_PLACEHOLDER
+### Parity with the Zig reference
+
+`parity/run.sh` in full (all ten groups, including `dump-hist`, with no
+`--quick`) ran for all eleven installed binaries on the Mac and on gpu-box,
+each run under a 4-core lease (about 1 h 35 min per host). The run compares
+every port with the installed Zig binary over these groups:
+
+- the CLI;
+- flags;
+- `--dump` frames against fixed fake daemons, in every view and size;
+- history dumps;
+- each port's real daemon (info keys and series, live frames, and every
+  port's TUI against every daemon);
+- 125 hostile-daemon cases (85 in the quick run) and 41 hostile-client
+  cases;
+- stall and recovery;
+- no-daemon behaviour;
+- key parsing.
+
+Per-check results, without paths or example output, are in
+[shootout/parity-mac.csv](shootout/parity-mac.csv) and
+[shootout/parity-gpu.csv](shootout/parity-gpu.csv) (`tools/shootout/parity-csv.py`).
+
+The score below leaves out the eleven `dump-real-daemon-<port>` rows. In
+those rows each TUI renders the frame of a live daemon one after another,
+so the values move between frames. The differences grow from left to
+right in run order, whichever daemon is used, which shows they come from
+timing rather than from any port.
+
+| port | Mac: checks passed | gpu-box: checks passed | what differs |
+|---|---|---|---|
+| Zig | 21/21 | 21/21 | reference |
+| Rust | 22/22 | 22/22 | none |
+| C | 21/22 | 21/22 | `cli` summary-1d JSON (timing, see below) |
+| C++ | 21/22 | 21/22 | the same |
+| Odin | 21/22 | 21/22 | the same |
+| Go | 20/22 | 19/22 | the same, plus `flags` (3 of 29: its help lists an extra `--listen` option) and, on gpu-box, `hostile-client-answers` (1 of 41: an empty job key gets a "no job" error, where Zig answers with data) |
+| Nim | 21/22 | 21/22 | `cli` (timing; 2 of 26 on gpu-box) |
+| Swift | 21/22 | 21/22 | the same |
+| Objective-C | 21/22 | 20/22 | the same, plus on gpu-box `hostile-daemon`: **1 crash in 125** (SIGSEGV on a bit-flipped jobs frame, seed 3, jobs view) |
+| Python | 21/22 | 20/22 | the same, plus on gpu-box `hostile-client-answers` (1 of 41: a pipelined 1.5 MiB request timed out on connect, under load) |
+| TypeScript | 21/22 | 21/22 | `cli` (timing) |
+
+Reading:
+
+- **Every port passes every `--dump` frame comparison.** That covers 4
+  views, 3 sizes and the history dumps, against fixed fake daemons, and
+  the output must match Zig byte for byte. Every port also passes the
+  stall, no-daemon and key-parsing checks, and the hostile-client checks
+  for robustness: no crash and no hang with 41 malformed or abusive
+  clients.
+- **The `cli` difference is not a port difference.** `summary --since 1d
+  --json` prints a window ending "now", and a port that runs one to three
+  seconds after Zig gets a window that ends one to three seconds later.
+  Rust happened to run in the same second as Zig.
+- **The real findings are three:**
+  - Objective-C crashed once on gpu-box (GNUstep), on one hostile
+    bit-flip case. It passed the same case on the Mac, and 20 further
+    runs of that case on gpu-box did not reproduce it, so it is
+    intermittent: likely a read of a field that a corrupted frame left
+    unset, depending on timing. It should be treated as a real
+    memory-safety bug until it is found.
+  - Go's daemon rejects an empty job key that Zig accepts. This is a
+    small protocol difference.
+  - Go has an extra `--listen` option in its help.
+- Python's single gpu-box timeout came while that machine had about 2,400
+  processes and other jobs running. It has not been reproduced and may
+  come from the load.
+- The previous recorded runs (parity/REPORT.md) also listed `keys` and
+  `hostile-client` failures for the ports (Zig bugs Z2 to Z5). These are
+  now ok for every port, because the ports took the Zig fixes.
 
 ### Safety model, sanitizers and fuzzing
 
