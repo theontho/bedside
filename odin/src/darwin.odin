@@ -83,6 +83,7 @@ MacIfAddrs :: struct {
 foreign mac_libsystem {
 	mach_host_self :: proc() -> mach_port_t ---
 	mach_task_self :: proc() -> mach_port_t ---
+	mach_port_deallocate :: proc(task: mach_port_t, name: mach_port_t) -> c.int ---
 	host_processor_info :: proc(host: mach_port_t, flavor: c.int, out_count: ^natural_t, info: ^[^]c.int, info_count: ^c.uint) -> kern_return_t ---
 	host_statistics64 :: proc(host: mach_port_t, flavor: c.int, info: rawptr, count: ^c.uint) -> kern_return_t ---
 	vm_deallocate :: proc(task: mach_port_t, addr: uint, size: uint) -> kern_return_t ---

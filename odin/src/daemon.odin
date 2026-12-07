@@ -35,10 +35,28 @@ Client :: struct {
 	dir_gen:    u32,
 	tcp:        bool,
 	dead:       bool,
+	// bytes of out already written to the socket
+	out_pos:    int,
+	// last accept, complete request or successful write (monotonic ns)
+	active_ns:  u64,
+}
+
+client_pending :: #force_inline proc(cl: ^Client) -> int {
+	return buf_len(&cl.out) - cl.out_pos
 }
 
 MAX_CLIENTS :: 64
+// Requests are not answered while more than this much output is unread; one
+// answer (at most MAX_FRAME) may go beyond it.
 MAX_OUT :: 8 << 20
+// A client whose unread output passes this is dropped (cannot happen to a
+// client that sends requests; a stalled subscriber is dropped at MAX_OUT).
+MAX_OUT_HARD :: MAX_OUT + int(MAX_FRAME) + (1 << 20)
+// Largest request frame (type + payload), as in docs/PROTOCOL.md.
+MAX_REQ :: 1 << 20
+// A client that has not subscribed and has neither sent a request nor taken
+// output for this long is closed.
+IDLE_NS :: u64(30_000_000_000)
 
 Server :: struct {
 	listeners:     [dynamic]posix.FD,
@@ -138,38 +156,126 @@ server_accept :: proc(s: ^Server, lfd: posix.FD, tcp: bool) {
 	for {
 		fd := posix.accept(lfd, nil, nil)
 		if fd < 0 do return
-		if len(s.clients) >= MAX_CLIENTS {
-			posix.close(fd)
-			continue
-		}
-		set_cloexec(fd)
-		set_nonblock(fd)
-		cl := new(Client)
-		cl^ = Client{fd = fd, out = buf_make(), tcp = tcp, dir_gen = max(u32)}
-		append(&s.clients, cl)
+		server_add_client(s, fd, tcp, mono_ns())
 	}
 }
 
-@(private = "file")
+// Serve a new connection. When all slots are taken, the client that has been
+// idle longest (not subscribed) makes room; if every client is subscribed,
+// the new one is closed (returns false).
+server_add_client :: proc(s: ^Server, fd: posix.FD, tcp: bool, now: u64) -> bool {
+	server_reap(s)
+	if len(s.clients) >= MAX_CLIENTS {
+		victim := server_oldest_idle(s)
+		if victim < 0 {
+			posix.close(fd)
+			return false
+		}
+		cl := s.clients[victim]
+		unordered_remove(&s.clients, victim)
+		free_client(cl)
+	}
+	set_cloexec(fd)
+	set_nonblock(fd)
+	cl := new(Client)
+	cl^ = Client{fd = fd, out = buf_make(), tcp = tcp, dir_gen = max(u32), active_ns = now}
+	append(&s.clients, cl)
+	return true
+}
+
+server_oldest_idle :: proc(s: ^Server) -> int {
+	best := -1
+	for cl, i in s.clients {
+		if cl.subscribed do continue
+		if best < 0 || cl.active_ns < s.clients[best].active_ns do best = i
+	}
+	return best
+}
+
+// Close clients that have not subscribed and have been idle for IDLE_NS (no
+// request, no output taken): idle or half-open connections must not hold the
+// 64 slots.
+server_sweep_idle :: proc(s: ^Server, now: u64) {
+	for cl in s.clients {
+		if !cl.subscribed && sat_sub_u64(now, cl.active_ns) >= IDLE_NS do cl.dead = true
+	}
+}
+
 flush_client :: proc(cl: ^Client) {
-	for buf_len(&cl.out) > 0 {
-		pending := buf_len(&cl.out)
-		n := posix.write(cl.fd, raw_data(cl.out.list), c.size_t(pending))
+	for client_pending(cl) > 0 {
+		n := posix.write(cl.fd, &cl.out.list[cl.out_pos], c.size_t(client_pending(cl)))
 		if n < 0 {
 			e := posix.errno()
 			if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR do break
 			cl.dead = true
 			return
 		}
-		k := int(n)
-		rest := buf_len(&cl.out) - k
-		copy(cl.out.list[0:rest], cl.out.list[k:])
-		resize(&cl.out.list, rest)
+		if n > 0 do cl.active_ns = mono_ns()
+		cl.out_pos += int(n)
 	}
-	if buf_len(&cl.out) > MAX_OUT do cl.dead = true
+	if cl.out_pos == buf_len(&cl.out) {
+		buf_clear(&cl.out)
+		cl.out_pos = 0
+	} else if cl.out_pos >= 1 << 20 {
+		rest := client_pending(cl)
+		copy(cl.out.list[0:rest], cl.out.list[cl.out_pos:])
+		resize(&cl.out.list, rest)
+		cl.out_pos = 0
+	}
+	if client_pending(cl) > MAX_OUT_HARD do cl.dead = true
 }
 
-@(private = "file")
+// Read what the socket has, keeping at most one full request frame buffered
+// beyond what has been answered. While a client's unread output is over
+// MAX_OUT nothing is read (back-pressure).
+read_input :: proc(cl: ^Client) {
+	buf: [16384]u8
+	for client_pending(cl) <= MAX_OUT && len(cl.input) < 4 + MAX_REQ {
+		room := min(len(buf), 4 + MAX_REQ - len(cl.input))
+		n := posix.read(cl.fd, &buf[0], c.size_t(room))
+		if n == 0 {
+			cl.dead = true
+			return
+		}
+		if n < 0 {
+			e := posix.errno()
+			if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR do break
+			cl.dead = true
+			return
+		}
+		append(&cl.input, ..buf[:n])
+		// whole frames are taken out by next_frame between reads
+		if len(cl.input) >= 4 {
+			ln := get_u32(cl.input[0:4])
+			if ln == 0 || ln > MAX_REQ {
+				cl.dead = true
+				return
+			}
+			if len(cl.input) >= 4 + int(ln) do break
+		}
+	}
+}
+
+// The next complete request (type, payload, frame size), if the client may
+// be answered now (its unread output is at most MAX_OUT).
+next_frame :: proc(cl: ^Client) -> (ty: u8, payload: []u8, size: int, ok: bool) {
+	if cl.dead || client_pending(cl) > MAX_OUT || len(cl.input) < 4 do return
+	ln := get_u32(cl.input[0:4])
+	if ln == 0 || ln > MAX_REQ {
+		cl.dead = true
+		return
+	}
+	if len(cl.input) < 4 + int(ln) do return
+	return cl.input[4], cl.input[5:4 + int(ln)], 4 + int(ln), true
+}
+
+consume :: proc(cl: ^Client, size: int) {
+	rest := len(cl.input) - size
+	copy(cl.input[0:rest], cl.input[size:])
+	resize(&cl.input, rest)
+	cl.active_ns = mono_ns()
+}
+
 server_reap :: proc(s: ^Server) {
 	i := 0
 	for i < len(s.clients) {
@@ -312,24 +418,35 @@ daemon_run :: proc(d: ^Daemon) -> Daemon_Error {
 		clear(&pfds)
 		for fd in d.server.listeners do append(&pfds, posix.pollfd{fd = fd, events = {.IN}})
 		for cl in d.server.clients {
-			ev: posix.Poll_Event = {.IN}
-			if buf_len(&cl.out) > 0 do ev += {.OUT}
+			// over the output cap: only write until the client catches up
+			ev: posix.Poll_Event = client_pending(cl) > MAX_OUT ? {} : {.IN}
+			if client_pending(cl) > 0 do ev += {.OUT}
 			append(&pfds, posix.pollfd{fd = cl.fd, events = ev})
 		}
 		ms := c.int(min(wait_ns / 1_000_000 + 1, 1000))
 		n := posix.poll(raw_data(pfds), posix.nfds_t(len(pfds)), ms)
-		if n <= 0 do continue
-		nl := len(d.server.listeners)
-		for p, i in pfds[:nl] {
-			if .IN in p.revents do server_accept(&d.server, p.fd, d.server.tcp_listeners[i])
+		server_sweep_idle(&d.server, mono_ns())
+		if n <= 0 {
+			server_reap(&d.server)
+			continue
 		}
-		// clients accepted above are not in pfds; index only the polled ones
+		nl := len(d.server.listeners)
+		// clients first: accepting may evict one and reorder the list
 		for p, i in pfds[nl:] {
 			cl := d.server.clients[i]
 			if p.revents & {.IN, .HUP, .ERR} != {} do read_client(d, cl)
-			if .OUT in p.revents do flush_client(cl)
+			if .OUT in p.revents {
+				flush_client(cl)
+				// requests held back by the output cap
+				answer(d, cl)
+			}
+			// the peer is gone while output is held back: nothing to read
+			if p.revents & {.HUP, .ERR} != {} && client_pending(cl) > MAX_OUT do cl.dead = true
 		}
 		server_reap(&d.server)
+		for p, i in pfds[:nl] {
+			if .IN in p.revents do server_accept(&d.server, p.fd, d.server.tcp_listeners[i])
+		}
 	}
 	db_sync(&d.db)
 	return .None
@@ -371,6 +488,11 @@ daemon_tick :: proc(d: ^Daemon, t: i64) {
 	}
 	for cl in d.server.clients {
 		if !cl.subscribed || cl.dead do continue
+		// a subscriber that stopped reading
+		if client_pending(cl) > MAX_OUT {
+			cl.dead = true
+			continue
+		}
 		if cl.dir_gen != d.reg.generation {
 			write_directory(d, &cl.out)
 			cl.dir_gen = d.reg.generation
@@ -403,51 +525,23 @@ write_live :: proc(d: ^Daemon, b: ^Buf) {
 }
 
 read_client :: proc(d: ^Daemon, cl: ^Client) {
-	buf: [16384]u8
+	for !cl.dead {
+		before := len(cl.input)
+		read_input(cl)
+		answer(d, cl)
+		// stop when the socket had nothing new or output is over the cap
+		if len(cl.input) == before || client_pending(cl) > MAX_OUT do break
+	}
+}
+
+// Answer buffered requests while the client's unread output allows.
+answer :: proc(d: ^Daemon, cl: ^Client) {
 	for {
-		n := posix.read(cl.fd, &buf[0], len(buf))
-		if n == 0 {
-			cl.dead = true
-			return
-		}
-		if n < 0 {
-			e := posix.errno()
-			if e == .EAGAIN || e == .EWOULDBLOCK || e == .EINTR do break
-			cl.dead = true
-			return
-		}
-		append(&cl.input, ..buf[:n])
-		if len(cl.input) > 1 << 20 {
-			cl.dead = true
-			return
-		}
-	}
-	start := 0
-	for len(cl.input) - start >= 4 {
-		ln := get_u32(cl.input[start:start + 4])
-		if ln == 0 || ln > 1 << 20 {
-			cl.dead = true
-			return
-		}
-		if len(cl.input) - start < 4 + int(ln) do break
-		ty := cl.input[start + 4]
-		payload := cl.input[start + 5:start + 4 + int(ln)]
+		ty, payload, size, ok := next_frame(cl)
+		if !ok do break
 		if msg := daemon_handle(d, cl, ty, payload); len(msg) > 0 do send_error(cl, msg)
-		start += 4 + int(ln)
-		// A client that sends requests without reading the answers must not
-		// grow the daemon's memory: once its unread output is over the cap,
-		// stop answering its further requests and drop it.
-		if buf_len(&cl.out) > MAX_OUT {
-			flush_client(cl)
-			if buf_len(&cl.out) > MAX_OUT || cl.dead {
-				cl.dead = true
-				return
-			}
-		}
+		consume(cl, size)
 	}
-	rest := len(cl.input) - start
-	copy(cl.input[0:rest], cl.input[start:])
-	resize(&cl.input, rest)
 	flush_client(cl)
 }
 

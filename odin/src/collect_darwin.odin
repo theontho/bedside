@@ -148,6 +148,10 @@ Collector :: struct {
 	have_hid:      bool,
 	hid_client:    rawptr,
 	hid_services:  CFArrayRef,
+	// SystemConfiguration, loaded on the first interface scan and kept
+	sc:            SC,
+	sc_ok:         bool,
+	sc_tried:      bool,
 	temps:         [MAX_TEMPS]MacTemp,
 	ntemps:        int,
 	temp_last:     [4]f64,
@@ -264,6 +268,8 @@ collector_destroy :: proc(m: ^Collector) {
 	}
 	if m.batt != 0 do IOObjectRelease(m.batt)
 	if m.agx != 0 do IOObjectRelease(m.agx)
+	// mach_host_self() returned a send right
+	mach_port_deallocate(mach_task_self(), m.host)
 	if m.have_smc do smc_close(&m.smc)
 	cf_release(m.ior_prev)
 	cf_release(m.ior_chans)
@@ -484,7 +490,11 @@ scan_nets :: proc(m: ^Collector) {
 	// interface kinds from SystemConfiguration: "IEEE80211" or "Ethernet"
 	wifi := make([dynamic]string, context.temp_allocator)
 	ether := make([dynamic]string, context.temp_allocator)
-	if sc, ok := sc_load(); ok {
+	if !m.sc_tried {
+		m.sc_tried = true
+		m.sc, m.sc_ok = sc_load()
+	}
+	if sc, ok := m.sc, m.sc_ok; ok {
 		if all := sc.copyAll(); all != nil {
 			defer CFRelease(all)
 			for i in 0 ..< CFArrayGetCount(all) {
