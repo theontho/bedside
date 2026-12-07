@@ -1425,6 +1425,53 @@ ebd280f is unchanged.
 | the ts-catchup panel sweep (1218 cases) vs vitals-zig | 1218/1218 identical (the ts-catchup build differed in 46, all the header below 35 columns) |
 | import vs vitals-zig: every prefix and bit flip of six archives (4,070 files), `cpp/tests/compare-import.py` (200 Mac + 100 lin-big-omarchy cases) | identical |
 
+## Real-history graph difference (branch graph-diff)
+
+The history-cell and per-core differences between vitals-c and vitals-zig
+against the long-running daemons (above) came from **different daemons'
+data, not from rendering**. Neither implementation is wrong, and nothing
+changes in `src/` or `c/`.
+
+- Host views: vitals-zig read the Zig daemon and vitals-c read the C
+  daemon. Without `--socket`/`--host`, each binary reads its own state
+  directory (`~/.local/state/vitals/sock` vs `~/.local/state/vitals-c/sock`).
+  The two daemons sample the same machine independently. Their raw
+  histories match bucket for bucket in time (no lag in any series), but the
+  values differ by sampling noise: mean |Δ| of `cpu` 0.8–1.1 (scale 10) for
+  the C, Rust, Odin and C++ daemons against Zig. The C daemon also had a
+  2-sample gap from its restart at install time. Any of these shows up as a
+  different braille cell or per-core percentage.
+- Fleet views: the local card comes from each binary's own default socket
+  even when the configured remote hosts are the same, so the Mac card
+  differed for the same reason. With `--socket` set to one daemon, fleet
+  output is identical, including duplicate hosts.
+
+Verification. Each test ran both binaries at the same moment (installed
+binaries):
+
+| test | result |
+|---|---|
+| one recorded session (proxy) replayed to both, 160x50 | byte-identical |
+| Mac, `--socket` Zig daemon: 7 sizes × btop/classic × zoom 0–4 | 70/70 identical |
+| lin-big-omarchy, `--host …:7777`: same 70 views | 68/70; the 2 started on either side of a 1 s sample boundary |
+| zig TUI on the C daemon vs c TUI on the C daemon (Mac 120x40, lin 160x50) | identical; zig TUI on the Zig daemon vs on the C daemon differs (6–22 lines), as it does against the Rust daemon (4–34) |
+| fleet, 3 hosts with a duplicate, `--socket` pinned, 120x40 | 3/3 identical (without `--socket`: the Mac card differs) |
+
+New fake-daemon coverage: `record.py --history STEP:NB,...` records real
+query results (gaps, multi-sample and partial buckets, min ≠ max, raw/1m/15m
+tiers), stored zlib+base64 in the fixture. `fakedaemon.py` serves them,
+aligned to the end of any query with a recorded step, and falls back to the
+synthetic shape for other steps. New fixtures `mac-hist` (Mac, 10 cores, 2 s)
+and `lin-hist` (lin-big-omarchy, 12 cores + RTX 3090, 1 s) carry 21 recorded
+steps: the prefill ring and the zoom 1–4 steps for btop 120/80 and classic
+200/120/80 columns. The new group `dump-hist` (`dump-real-history`) renders
+both hosts in btop and classic at every size, zoom 1–4, and the fleet (Mac
+local + Linux remote): 100 cases. For vitals-zig, -c, -rs, -odin, -cpp, -nim,
+-swift, -go and -objc, all 100 are identical.
+
+To compare against live daemons, give both binaries the same `--socket` or
+`--host`, run them at the same moment, and use `--socket` in fleet views too.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

@@ -14,6 +14,7 @@ hostile  replays the stable frames truncated or mutated (see SCENARIOS), the
          way src/tui_hostile_test.zig does in-process.
 """
 import argparse
+import base64
 import json
 import math
 import os
@@ -24,6 +25,7 @@ import struct
 import sys
 import threading
 import time
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import vproto as vp
@@ -77,6 +79,12 @@ def load_fixture(path):
         fx = json.load(f)
     fx["names"] = [n for n, _ in fx["dir"]]
     fx["scales"] = {n: s for n, s in fx["dir"]}
+    hist = {}
+    for step, h in fx.get("hist", {}).items():
+        d = json.loads(zlib.decompress(base64.b64decode(h["z"])))
+        hist[int(step)] = (h["tier"], {n: (sc, [tuple(b) if b else (0, NONE, NONE, NONE) for b in bks])
+                                       for n, (sc, bks) in d.items()})
+    fx["hist"] = hist
     return fx
 
 
@@ -127,6 +135,9 @@ class Fake:
         nb = -(-(end - start) // step)
         if nb > 200000:
             return None
+        self.log("query", "step=%d" % step, "nb=%d" % nb, "recorded" if step in self.fx["hist"] else "synthetic")
+        if step in self.fx["hist"]:
+            return self.recorded(start, step, nb, names)
         tier = "raw" if step < 60 else ("1m" if step < 900 else "15m")
         shape = [100, 92, 108, 96, 104, 85, 115, 100, 70, 130]
         series = []
@@ -142,6 +153,17 @@ class Fake:
                 v = base * shape[j % len(shape)] // 100
                 bks.append((1, v, v, v))
             series.append((name, scale or 1, bks))
+        return vp.result(start, step, nb, tier, series)
+
+    def recorded(self, start, step, nb, names):
+        """Recorded real buckets, the newest answering the query's last."""
+        tier, rec = self.fx["hist"][step]
+        series = []
+        for name in names:
+            scale, bks = rec.get(name, (self.fx["scales"].get(name, 0) or 1, []))
+            off = len(bks) - nb
+            series.append((name, scale or 1,
+                           [bks[off + i] if 0 <= off + i < len(bks) else (0, NONE, NONE, NONE) for i in range(nb)]))
         return vp.result(start, step, nb, tier, series)
 
     def jobs(self, now):
