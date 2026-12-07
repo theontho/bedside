@@ -29,10 +29,12 @@ std::optional<uint64_t> pread_num(int fd) {
 }  // namespace
 
 uint64_t rapl_delta(uint64_t prev, uint64_t cur, uint64_t max) {
+    // as Zig's parse.wrapDelta: a counter that went down wrapped once, unless
+    // the range is unknown or prev lies above the stated maximum (unknown: 0)
     if (cur >= prev) return cur - prev;
-    // counter wrapped; Zig computes cur + max - prev, which underflows (a
-    // panic in a safe build) when prev is above the stated maximum
-    return max > prev ? max - prev + cur : 0;
+    if (max == 0 || prev > max) return 0;
+    const uint64_t d = max - prev;
+    return cur > UINT64_MAX - d ? UINT64_MAX : cur + d;
 }
 
 Rapl::~Rapl() {

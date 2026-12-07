@@ -2,16 +2,10 @@
 // descriptors kept open and re-read with pread, NVML through dlopen, RAPL
 // directly or through the vitals-rapl helper. No process is spawned per sample.
 //
-// Differences from Zig 783f5bc (all deliberate bug fixes):
-// - files are read whole into a growing buffer (Zig: fixed 256 KiB / 64 KiB,
-//   which loses lines such as btime on many-core machines);
-// - disk, network and sensor names are kept whole (Zig cuts them to 48 bytes
-//   and then compares with the full name, so long names pile up entries);
-// - per-core temperatures map "Core K" of package P using core_id and
-//   physical_package_id read separately (Zig reads both into one buffer);
-// - the busy-CPU figure for job energy is reset every sample (Zig keeps a
-//   stale value when /proc/stat cannot be read);
-// - u64 -> i64 conversions saturate instead of trapping.
+// Matches Zig main (3ceb4d8): files are read whole, disk/network/sensor names
+// over 255 bytes are skipped, per-core temperatures read core_id and
+// physical_package_id separately, the busy-CPU figure for job energy is reset
+// every sample, sums saturate and u64 -> i64 conversions clamp.
 #include "collect_linux.hpp"
 
 #include <arpa/inet.h>
@@ -45,6 +39,9 @@ constexpr std::string_view kProfNames[kPCount] = {"temps", "rapl", "nvml", "amd"
 uint64_t subs(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 uint64_t addu(uint64_t a, uint64_t b) { return a + b < a ? std::numeric_limits<uint64_t>::max() : a + b; }
 // kB -> MiB rounded, as Zig's (kb + 512) / 1024 without its overflow.
+// Zig keeps names in NAME_MAX (255-byte) buffers and skips longer ones
+bool name_fits(std::string_view s) { return s.size() <= 255; }
+
 int64_t kib_to_mib(uint64_t kb) { return u2i(kb / 1024 + (kb % 1024 >= 512 ? 1 : 0)); }
 
 std::optional<std::string> ipv4_of(const std::string& name) {
@@ -420,7 +417,7 @@ void LinuxCollector::Impl::scan_disks() {
         bool bad = false;
         for (auto p : skip)
             if (name.starts_with(p)) bad = true;
-        if (bad) continue;
+        if (bad || !name_fits(name)) continue;
         if (!path_exists("/sys/block/" + name + "/device")) continue;
         Disk* d = find_disk(name);
         if (!d) {
@@ -442,6 +439,7 @@ void LinuxCollector::Impl::scan_nets() {
     if (!names) return;
     for (auto& n : nets) n.seen = false;
     for (const auto& name : *names) {
+        if (!name_fits(name)) continue;
         std::string_view kind;
         const std::string base = "/sys/class/net/" + name;
         if (name.starts_with("tailscale")) {
@@ -472,6 +470,7 @@ void LinuxCollector::Impl::scan_nets() {
 }
 
 void LinuxCollector::Impl::add_temp(const std::string& name, const std::string& path) {
+    if (!name_fits(name)) return;
     for (const auto& t : temps)
         if (t.name == name) return;
     if (temps.size() == kMaxItems) return;
@@ -645,7 +644,7 @@ void LinuxCollector::Impl::sample_mem(Sample& s, double dt) {
             s.set(id.arc, u2i(a.size >> 20));
             if (arc_prev) {
                 uint64_t h = subs(a.hits, arc_prev->hits), mi = subs(a.misses, arc_prev->misses);
-                if (h + mi > 0) s.setf(id.archit, 1, 100 * static_cast<double>(h) / (static_cast<double>(h) + static_cast<double>(mi)));
+                if (h != 0 || mi != 0) s.setf(id.archit, 1, 100 * static_cast<double>(h) / (static_cast<double>(h) + static_cast<double>(mi)));
             }
             arc_prev = a;
         }
@@ -723,7 +722,7 @@ void LinuxCollector::Impl::sample(Sample& s) {
     }
     double dt = prev_ns != 0 ? static_cast<double>(now_ns - prev_ns) / 1e9 : 0;
     shared.dt_s = dt;
-    shared.busy_us = 0;  // Zig keeps the previous value when /proc/stat fails
+    shared.busy_us = 0;  // a failed /proc/stat read must not count the last figure again
 
     sample_cpu(s, dt);
     mark(kPStat, pt);

@@ -207,9 +207,15 @@ TEST(parse_agent_kind_and_cpu_name) {
 TEST(rapl_wrap) {
     CHECK_EQ(rapl_delta(100, 150, 1000), uint64_t{50});
     CHECK_EQ(rapl_delta(900, 100, 1000), uint64_t{200});
-    // previous value above the stated maximum: Zig underflows, we report 0
-    CHECK_EQ(rapl_delta(2000, 100, 1000), uint64_t{0});
+    // Zig main's wrapDelta tests
+    CHECK_EQ(rapl_delta(10, 15, 100), uint64_t{5});
+    CHECK_EQ(rapl_delta(90, 5, 100), uint64_t{15});
+    CHECK_EQ(rapl_delta(90, 5, 0), uint64_t{0});
+    CHECK_EQ(rapl_delta(500, 5, 100), uint64_t{0});
+    // previous value equal to the maximum: wrapped once
+    CHECK_EQ(rapl_delta(100, 5, 100), uint64_t{5});
     CHECK_EQ(rapl_delta(2000, 100, 0), uint64_t{0});
+    CHECK_EQ(rapl_delta(1, UINT64_MAX - 1, UINT64_MAX), UINT64_MAX - 2);
 }
 
 TEST(fs_labels) {

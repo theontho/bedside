@@ -9,10 +9,10 @@
 // summary line goes to jobs/<YYYY-MM>.jsonl when the job ends. See
 // docs/FORMAT.md ("Job files").
 //
-// Differences from Zig (deliberate): lease fields, units and lock lists are
-// kept whole (Zig cuts them to 96 bytes, possibly inside a UTF-8 sequence);
-// a lease grant time is used only when it is a sane time; NVML process counts
-// never exceed the buffer; float -> int conversions saturate.
+// As Zig main: unit names over 255 bytes are skipped and lease text is cut to
+// 255 bytes on a UTF-8 boundary. Difference: Zig joins the lock list in a
+// 96-byte buffer and drops the locks that do not fit; here the joined list is
+// kept up to 255 bytes. Float -> int conversions saturate.
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -35,6 +35,8 @@ constexpr size_t kSlots = kJobsBlockSlots;
 constexpr size_t kNS = kJobsNSeries;
 constexpr int64_t kGpuEvery = 10;
 constexpr size_t kMaxJobs = 64;
+// Zig's Str holds NAME_MAX bytes: longer lease text is cut on a UTF-8 boundary
+constexpr size_t kStrMax = 255;
 constexpr size_t kSpark = 60;
 enum S : size_t { kCpu, kCpuSys, kMem, kIoR, kIoW, kPsiCpu, kPsiMem, kPsiIo, kVram, kSm, kW };
 
@@ -305,7 +307,7 @@ void LinuxTracker::refresh_leases(bool force) {
         Lease l;
         auto str = [&](std::string_view k) {
             const Json* v = o.get(k);
-            return std::string(v ? v->as_str() : std::string_view{});
+            return std::string(utf8_prefix(v ? v->as_str() : std::string_view{}, kStrMax));
         };
         auto num = [&](std::string_view k) {
             const Json* v = o.get(k);
@@ -327,6 +329,7 @@ void LinuxTracker::refresh_leases(bool force) {
                 if (!l.locks.empty()) l.locks.push_back(',');
                 l.locks += item.str;
             }
+            l.locks.resize(utf8_prefix(l.locks, kStrMax).size());
         }
         if (!l.id.empty()) leases_.push_back(std::move(l));
     }
@@ -365,6 +368,8 @@ void LinuxTracker::discover(int64_t now) {
             bool is_scope = unit.starts_with("agent-coord-L") && unit.ends_with(".scope");
             bool is_service = unit.ends_with(".service") && unit != "agent-coord.service";
             if (!is_scope && !is_service) continue;
+            // as Zig: unit names live in NAME_MAX buffers; longer ones are skipped
+            if (unit.size() > kStrMax) continue;
             if (Job* j = find_job(unit)) {
                 j->last_seen = now;
                 continue;
@@ -738,8 +743,8 @@ void LinuxTracker::retention(int64_t now) {
         std::string_view nv = name;
         if (nv.ends_with(".vjs")) {
             auto s = parse_i64(nv.substr(0, nv.size() - 4));
-            if (!s || !sane_time(*s)) continue;
-            old = *s + 86400 < cutoff;
+            if (!s) continue;
+            old = sat_add(*s, int64_t{86400}) < cutoff;
         } else if (nv.ends_with(".jsonl") && nv.size() == 13) {
             // YYYY-MM.jsonl: drop when the whole month is past the cutoff
             auto y = parse_i64(nv.substr(0, 4));
