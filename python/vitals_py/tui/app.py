@@ -552,11 +552,13 @@ class Local:
     def __init__(self) -> None:
         from ..collect import Collector
         from ..series import Registry, Sample
-        from ..procs import Scanner
+        from ..procs import PowerMean, Scanner
         self.reg = Registry()
         self.col = Collector(self.reg)
         self.sample = Sample()
         self.procs = Scanner()
+        # CPU package power since the last process scan (energy split)
+        self.procs_w = PowerMean()
 
 
 class HostCache:
@@ -1236,7 +1238,9 @@ class App:
         cpu_w = self.dir.get("p.pkg")
         if cpu_w is None:
             cpu_w = self.dir.get("p.apu.cpu")
-        self.pv.local_refresh(lo.procs, lo.col, lo.sample, cpu_w)
+        if self.pv.want_procs:
+            lo.procs_w.add(cpu_w)
+        self.pv.local_refresh(lo.procs, lo.procs_w, lo.col, lo.sample, cpu_w)
 
     def box_opts(self, has_power: bool) -> Any:
         """Which boxes the btop layout has for this host."""

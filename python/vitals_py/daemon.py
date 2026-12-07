@@ -31,7 +31,6 @@ MAX_REQ = 1 << 20
 # A client that has not subscribed and has neither sent a request nor taken
 # output for this long is closed.
 IDLE_NS = 30_000_000_000
-PROCS_PERIOD_NS = 2_000_000_000
 _stop = False
 
 
@@ -285,9 +284,11 @@ class Daemon:
         self.sample_ns_total = 0
         self.pending_listen: list[str] = []
         # process panel: scanned every tick while a client asked within 10 s
-        from .procs import Scanner
+        from .procs import PowerMean, Scanner
         self.procs = Scanner()
         self.procs_until_ns = 0
+        # CPU package power over the current scan window (energy split)
+        self.procs_w = PowerMean()
         util.mkdirp(cfg.data_dir)
         self.lock_fd = os.open(f"{cfg.data_dir}/lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
@@ -446,14 +447,19 @@ class Daemon:
                 self.jobs.tick(t, self.col)
             except Exception as e:  # noqa: BLE001
                 util.eprint(f"vitals: jobs: {e!r}\n")
-        # processes: every tick while asked, but at most every 2 s
+        # processes: while asked, every 2 s, or 4 s on hosts with many
+        # processes (procs.next_period)
         mono = util.mono_ns()
         pr = self.procs
-        if mono < self.procs_until_ns and mono - pr.last_ns >= PROCS_PERIOD_NS - 100_000_000:
-            pr.scan(mono, self.cpu_watts())
+        if mono < self.procs_until_ns:
+            cw = self.cpu_watts()
+            self.procs_w.add(cw)
+            if pr.due(mono, 100_000_000):
+                pr.scan(mono, self.procs_w.take(cw))
         # nobody is asking any more: drop the kept /proc fds and old readings
         if util.mono_ns() >= self.procs_until_ns and pr.last_ns != 0:
             pr.reset()
+            self.procs_w.clear()
         self.db.append(t, self.sample.vals)
         self.sample_ns_total += util.mono_ns() - t0
         self.ticks += 1
@@ -565,10 +571,11 @@ class Daemon:
             pr.want_net(now)
         if now >= self.procs_until_ns or pr.last_ns == 0:
             pr.reset()
+            self.procs_w.clear()
             pr.scan(now, self.cpu_watts())
-        elif now - pr.last_ns >= PROCS_PERIOD_NS:
-            # a second request before the next tick: fresh rates
-            pr.scan(now, self.cpu_watts())
+        elif pr.due(now, 0):
+            # a request before the next tick: fresh rates
+            pr.scan(now, self.procs_w.take(self.cpu_watts()))
         self.procs_until_ns = util.mono_ns() + 10_000_000_000
         pa = self.cfg.proc_args
         args = True if pa == "all" else False if pa == "none" else not cl.tcp

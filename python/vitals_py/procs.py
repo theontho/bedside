@@ -217,7 +217,7 @@ def parse_nettop_line(line: bytes) -> tuple[int, int, int] | None:
 # ---------------------------------------------------------------- wire format
 
 class Header:
-    __slots__ = ("sort", "keys", "energy_est", "procs", "unreadable", "window")
+    __slots__ = ("sort", "keys", "energy_est", "procs", "unreadable", "window", "interval")
 
     def __init__(self) -> None:
         self.sort = CPU
@@ -226,6 +226,8 @@ class Header:
         self.procs = 0
         self.unreadable = 0
         self.window = 0.0
+        # seconds between the daemon's scans (0: not sent, an older daemon)
+        self.interval = 0.0
 
 
 class Row:
@@ -305,6 +307,9 @@ def parse(text: str, limit: int) -> tuple[Header, list[Row]]:
         elif k == "window":
             w = _opt_num(v)
             hdr.window = 0.0 if w is None else w
+        elif k == "interval":
+            w = _opt_num(v)
+            hdr.interval = 0.0 if w is None else w
     rows: list[Row] = []
     for line in lines[i:]:
         if len(rows) == limit:
@@ -388,14 +393,66 @@ _START, _CPU, _RD, _WR, _EN, _DENIED, _FD = range(7)
 _RUSAGE = struct.Struct("<16x2Q40x2Q56x2Q104xQ64xQ")
 
 
-class Scanner:
+# ---------------------------------------------------------------- scan period
+
+# How often to scan while a client wants process data. A scan costs about
+# the same per process (mostly the kernel generating /proc/<pid>/stat), so a
+# host with many processes scans half as often: every 2 s up to about 1,000
+# processes, every 4 s above. The choice is made from the last scan's count
+# (processes seen, unreadable ones included) with hysteresis so it does not
+# flap: 2 s -> 4 s above LARGE_ABOVE, 4 s -> 2 s below SMALL_BELOW. Rates are
+# always over the actual time between the two scans.
+PERIOD_SMALL_NS = 2_000_000_000
+PERIOD_LARGE_NS = 4_000_000_000
+LARGE_ABOVE = 1100
+SMALL_BELOW = 900
+
+
+def next_period(cur: int, procs: int) -> int:
+    """The period after a scan that saw `procs` processes, from the current one."""
+    if cur == PERIOD_LARGE_NS:
+        return PERIOD_SMALL_NS if procs < SMALL_BELOW else PERIOD_LARGE_NS
+    return PERIOD_LARGE_NS if procs > LARGE_ABOVE else PERIOD_SMALL_NS
+
+
+class PowerMean:
+    """The mean CPU package power over a scan window, for the Linux energy
+    split: add each sample taken since the last scan and take the mean at the
+    next one, so a 4 s window splits 4 s of power, not the last second's."""
+    __slots__ = ("sum", "n")
+
     def __init__(self) -> None:
+        self.sum = 0.0
+        self.n = 0
+
+    def add(self, w: float | None) -> None:
+        if w is None or not math.isfinite(w):
+            return
+        self.sum += w
+        self.n += 1
+
+    def take(self, fallback: float | None) -> float | None:
+        """The mean since the last take (`fallback` when nothing was added); clears."""
+        r = self.sum / self.n if self.n > 0 else fallback
+        self.sum = 0.0
+        self.n = 0
+        return r
+
+    def clear(self) -> None:
+        self.sum = 0.0
+        self.n = 0
+
+
+class Scanner:
+    def __init__(self, root: str = "/proc") -> None:
         self.list: list[Proc] = []
         self.prev: dict[int, list[Any]] = {}
         self.next: dict[int, list[Any]] = {}
         self.last_ns = 0
         self.window_s = 0.0
         self.unreadable = 0
+        # scan period chosen from the last scan's process count (next_period)
+        self.period_ns = PERIOD_SMALL_NS
         self.users = Users()
         self.energy_est = util.IS_LINUX
         # Linux
@@ -415,7 +472,7 @@ class Scanner:
         self._d: Any = None
         if util.IS_LINUX:
             try:
-                self.proc_fd = os.open("/proc", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+                self.proc_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
             except OSError:
                 self.proc_fd = -1
             try:
@@ -470,10 +527,22 @@ class Scanner:
 
     def reset(self) -> None:
         """Forget previous readings (a scan after a long pause would average
-        rates over the whole pause)."""
+        rates over the whole pause). The period is kept: it follows the
+        host's process count, not the client."""
         self._close_fds(self.prev)
         self.prev.clear()
         self.last_ns = 0
+        self.window_s = 0.0
+
+    def period_now(self) -> int:
+        """Time from the last scan to the next one. A scan without rates (the
+        first after a pause) is followed by one at the short period, so a
+        client that just opened the box sees rates as soon as on a small host."""
+        return PERIOD_SMALL_NS if self.window_s == 0 else self.period_ns
+
+    def due(self, now_ns: int, slack_ns: int) -> bool:
+        """A scan is due at `now_ns` (`slack_ns`: how early a periodic caller may be)."""
+        return self.last_ns == 0 or max(now_ns - self.last_ns, 0) + slack_ns >= self.period_now()
 
     def keys(self) -> list[bool]:
         k = [True] * len(KEY_NAMES)
@@ -498,6 +567,7 @@ class Scanner:
         self.prev, self.next = self.next, {}
         self.window_s = dt
         self.last_ns = now_ns
+        self.period_ns = next_period(self.period_ns, len(self.list) + self.unreadable)
         if util.IS_MACOS and now_ns < self.net_until_ns and now_ns - self.net_last_ns >= 4_900_000_000:
             self._sample_net(now_ns)
         if util.IS_MACOS and self.net_rates and now_ns < self.net_until_ns:
@@ -708,9 +778,10 @@ class Scanner:
 
     def write(self, out: bytearray, key: int = CPU, n: int = 20, args: bool = True) -> None:
         """Answer: header, then the top `n` rows for `key`."""
-        out += ("sort=%s\nkeys=%s\nenergy=%s\nprocs=%d\nunreadable=%d\nwindow=%s\n\n" % (
+        out += ("sort=%s\nkeys=%s\nenergy=%s\nprocs=%d\nunreadable=%d\nwindow=%s\ninterval=%d\n\n" % (
             key_name(key), self.keys_text(), "est" if self.energy_est else "measured",
-            len(self.list) + self.unreadable, self.unreadable, zfmt(self.window_s, 2))).encode()
+            len(self.list) + self.unreadable, self.unreadable, zfmt(self.window_s, 2),
+            self.period_ns // 1_000_000_000)).encode()
         for p in top_n(self.list, key, min(n, 500)):
             user = b""
             a = b""

@@ -67,11 +67,17 @@ class State:
 
     def maybe_request(self, cn: Any, info: Info, interval_s: int) -> None:
         """Ask the daemon for what the visible boxes show: processes every
-        sampling interval (at least 2 s), sensors every 5 s. Old daemons (no
-        info key) are never asked."""
+        sampling interval, at least 2 s and at least the daemon's scan
+        interval (`interval=` in the P header: 4 s on hosts with many
+        processes), sensors every 5 s. Old daemons (no info key) are never
+        asked."""
         now = util.mono_ns()
-        # the first answer after a pause has no rates (window=0): ask again in 1 s
-        every = 1_000_000_000 if (self.have_procs and self.hdr.window == 0) else max(interval_s, 2) * 1_000_000_000
+        # the first answer after a pause has no rates (window=0): ask again in
+        # 1 s (the daemon rescans at most every `interval` s, so asking faster
+        # gains nothing)
+        iv = self.hdr.interval
+        scan_s = int(iv) if 1 <= iv <= 60 else 0
+        every = 1_000_000_000 if (self.have_procs and self.hdr.window == 0) else max(interval_s, 2, scan_s) * 1_000_000_000
         if self.want_procs and supports_procs(info) and (self.p_req_ns == 0 or now - self.p_req_ns >= every):
             self.p_req_ns = now
             try:
@@ -85,15 +91,24 @@ class State:
             except OSError:
                 pass
 
-    def local_refresh(self, sc: procs.Scanner, col: Any, sample: Any, cpu_w: float | None) -> None:
+    def local_refresh(self, sc: procs.Scanner, pw: procs.PowerMean, col: Any, sample: Any,
+                      cpu_w: float | None) -> None:
         """Standalone TUI: the same answers from an in-process scanner and collector."""
         if self.want_procs:
             if self.key == procs.NET:
                 sc.want_net(util.mono_ns())
-            sc.scan(util.mono_ns(), cpu_w)
-            b = bytearray()
-            sc.write(b, self.key, self.want_rows())
-            self.on_procs(bytes(b))
+            # every refresh on small hosts (as before); at the long period on
+            # hosts with many processes, re-sorting the last scan in between
+            # when the key or the scroll position changed
+            now0 = util.mono_ns()
+            scan = sc.period_ns <= procs.PERIOD_SMALL_NS or sc.window_s == 0 or sc.due(now0, 100_000_000)
+            if scan:
+                sc.scan(now0, pw.take(cpu_w))
+            if scan or self.p_req_ns == 0:
+                self.p_req_ns = now0
+                b = bytearray()
+                sc.write(b, self.key, self.want_rows())
+                self.on_procs(bytes(b))
         now = util.mono_ns()
         if self.want_sensors and (self.s_req_ns == 0 or now - self.s_req_ns >= 5_000_000_000):
             self.s_req_ns = now

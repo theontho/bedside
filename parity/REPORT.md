@@ -1677,6 +1677,46 @@ decodes the original text, Python rejects it, xzText returns ReadFailed;
 all 440 single-bit flips of the chunk data are rejected, as by Python (std
 accepted 20 of them with the right text).
 
+## Python copies zig-fixes3
+
+vitals-py (branch python-fixes3) copies "Fixes on branch zig-fixes3".
+`procs.py`: `next_period` (2 s / 4 s, up above 1,100, down below 900,
+from the last scan's `procs`), `PowerMean`, `Scanner.period_ns` (kept
+across `reset`, which now also clears `window_s`), `period_now`/`due`,
+`interval=` in the header and `Header.interval`; `Scanner(root)` takes a
+fake proc root for the tests. `daemon.py`: the tick scans when `due`
+(100 ms early allowed) and splits the mean package power of the ticks
+since the last scan; a request scans when `due` with no slack. The TUI
+asks every `max(sample interval, 2, interval)` s (1 s while `window=0`);
+the standalone TUI scans every refresh at 2 s and at the period above the
+threshold, re-sorting the last scan when the key or scroll changes. The
+LZMA end check needs no change: `xz_text` uses Python's `lzma` (liblzma),
+which already rejects the fixture and all 440 bit flips. Tests:
+`python/tests/test_procs.py` (the Zig units, the 1,150-process fake
+`/proc`, the request rate, the bit-flip set).
+
+| check (Mac unless named) | result |
+|---|---|
+| `python3 -X dev -W error -m unittest discover`, `mypy --strict` | 58 pass on the Mac (fake `/proc` skipped), lin-big-omarchy and lin-omarchy; mypy clean |
+| `parity/run.sh --quick vitals-zig vitals-py` | identical / ok in every row |
+| `P` vs vitals-zig on lin-big-omarchy (2,226 processes: 1,650 idle children added) | both `interval=4`, `window=4.00` after the first follow-up, the same 11 columns |
+| import vs vitals-zig: the fixture and its 440 bit flips (442 files), `cpp/tests/compare-import.py` (40 cases) | identical (441 `ReadFailed`); 40/40 identical |
+
+Daemon CPU (% of one core) on lin-big-omarchy, 120 s, main and this
+branch side by side with temp data dirs, each with its own TUI in a
+200x60 tmux pane showing the process box sorted by cpu, 1,650 idle
+children added (other agents' jobs raised the count further):
+
+| procs | main | python-fixes3 |
+|---|---|---|
+| 2377-2698 | 2.008 | 1.217 (-39%) |
+| 2621-3693 | 2.733 | 1.633 (-40%) |
+
+Installed with `python/install.sh` on the Mac, lin-big-omarchy and
+lin-omarchy and the service restarted; the installed daemons answer
+`interval=2` (Mac, 935 processes; lin-omarchy, 419) and `interval=4`
+(lin-big-omarchy).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
