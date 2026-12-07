@@ -18,6 +18,7 @@
 package vitals
 
 import "core:c"
+import "core:math"
 import "core:slice"
 import "core:strings"
 import "core:sys/posix"
@@ -260,6 +261,8 @@ Procs_Header :: struct {
 	procs:      int,
 	unreadable: int,
 	window:     f64,
+	// seconds between the daemon's scans (0: not sent, an older daemon)
+	interval:   f64,
 }
 
 Proc_Row :: struct {
@@ -339,6 +342,9 @@ procs_parse :: proc(text: string, hdr: ^Procs_Header, rows: []Proc_Row) -> int {
 		case "window":
 			w, _ := opt_num(v).?
 			hdr.window = w
+		case "interval":
+			w, _ := opt_num(v).?
+			hdr.interval = w
 		}
 	}
 	n := 0
@@ -462,6 +468,49 @@ Proc_Prev :: struct {
 	stat_fd:   posix.FD,
 }
 
+// ---------------------------------------------------------------- scan period
+
+// How often to scan while a client wants process data. A scan costs about
+// the same per process (mostly the kernel generating /proc/<pid>/stat), so
+// a host with many processes scans half as often: every 2 s up to about
+// 1,000 processes, every 4 s above. The choice is made from the last scan's
+// count (processes seen, unreadable ones included) with hysteresis so it
+// does not flap: 2 s -> 4 s above PROCS_LARGE_ABOVE, 4 s -> 2 s below
+// PROCS_SMALL_BELOW. Rates are always over the actual time between the two
+// scans, so they stay right at either period.
+PROCS_PERIOD_SMALL :: u64(2_000_000_000)
+PROCS_PERIOD_LARGE :: u64(4_000_000_000)
+PROCS_LARGE_ABOVE :: 1100
+PROCS_SMALL_BELOW :: 900
+
+// The period after a scan that saw `procs` processes, from the current one.
+procs_next_period :: proc(cur: u64, procs: int) -> u64 {
+	if cur == PROCS_PERIOD_LARGE do return procs < PROCS_SMALL_BELOW ? PROCS_PERIOD_SMALL : PROCS_PERIOD_LARGE
+	return procs > PROCS_LARGE_ABOVE ? PROCS_PERIOD_LARGE : PROCS_PERIOD_SMALL
+}
+
+// The mean CPU package power over a scan window, for the Linux energy
+// split: add each sample taken since the last scan, take the mean at the
+// next one, so a 4 s window splits 4 s of power, not the last second's.
+Power_Mean :: struct {
+	sum: f64,
+	n:   u32,
+}
+
+power_mean_add :: proc(m: ^Power_Mean, w: Maybe(f64)) {
+	x, ok := w.?
+	if !ok || math.is_nan(x) || math.is_inf(x) do return
+	m.sum += x
+	m.n += 1
+}
+
+// The mean since the last take (`fallback` when nothing was added); clears.
+power_mean_take :: proc(m: ^Power_Mean, fallback: Maybe(f64)) -> Maybe(f64) {
+	r := m.n > 0 ? Maybe(f64)(m.sum / f64(m.n)) : fallback
+	m^ = {}
+	return r
+}
+
 Proc_Scanner :: struct {
 	list:       [dynamic]Proc_Info,
 	prev:       map[i32]Proc_Prev,
@@ -469,6 +518,10 @@ Proc_Scanner :: struct {
 	last_ns:    u64,
 	window_s:   f64,
 	unreadable: int,
+	// scan period chosen from the last scan's count (procs_next_period)
+	period_ns:  u64,
+	// "/proc", or a fake one in tests (not owned)
+	root:       cstring,
 	users:      map[u32][24]u8,
 	energy_est: bool,
 	// Linux
@@ -493,14 +546,21 @@ Proc_Scanner :: struct {
 }
 
 procs_init :: proc(s: ^Proc_Scanner) {
+	procs_init_at(s, "/proc")
+}
+
+// A scanner reading processes under `root` (Linux; tests use a fake one).
+procs_init_at :: proc(s: ^Proc_Scanner, root: cstring) {
 	s^ = {}
+	s.root = root
+	s.period_ns = PROCS_PERIOD_SMALL
 	s.energy_est = IS_LINUX
 	s.proc_fd = -1
 	s.page = 4096
 	s.tb_num = 1
 	s.tb_den = 1
 	when IS_LINUX {
-		s.proc_fd = posix.open("/proc", {.DIRECTORY, .CLOEXEC})
+		s.proc_fd = posix.open(root, {.DIRECTORY, .CLOEXEC})
 		ps := posix.sysconf(._PAGESIZE)
 		if ps > 0 do s.page = u64(ps)
 		// room for a stat fd per process: raise the soft limit toward the
@@ -553,10 +613,24 @@ procs_destroy :: proc(s: ^Proc_Scanner) {
 
 // Forget previous readings (a scan after a long pause would average rates
 // over the whole pause).
+// The period is kept: it follows the host's process count, not the client.
 procs_reset :: proc(s: ^Proc_Scanner) {
 	close_fds(s, &s.prev)
 	clear(&s.prev)
 	s.last_ns = 0
+	s.window_s = 0
+}
+
+// Time from the last scan to the next one. A scan without rates (the first
+// after a pause) is followed by one at the short period, so a client that
+// just opened the box sees rates as soon as on a small host.
+procs_period_now :: proc(s: ^Proc_Scanner) -> u64 {
+	return s.window_s == 0 ? PROCS_PERIOD_SMALL : s.period_ns
+}
+
+// A scan is due at `now` (`slack`: how early a periodic caller may be).
+procs_due :: proc(s: ^Proc_Scanner, now_ns: u64, slack_ns: u64) -> bool {
+	return s.last_ns == 0 || sat_sub_u64(now_ns, s.last_ns) + slack_ns >= procs_period_now(s)
 }
 
 // Sort keys this host can answer.
@@ -589,6 +663,7 @@ procs_scan :: proc(s: ^Proc_Scanner, now_ns: u64, cpu_w: Maybe(f64)) {
 	s.prev, s.next = s.next, s.prev
 	s.window_s = dt
 	s.last_ns = now_ns
+	s.period_ns = procs_next_period(s.period_ns, len(s.list) + s.unreadable)
 	when IS_MACOS {
 		if now_ns < s.net_until && sat_sub_u64(now_ns, s.net_last) >= 4900 * 1_000_000 do sample_net(s, now_ns)
 		if len(s.net_rates) > 0 && now_ns < s.net_until {
@@ -616,7 +691,7 @@ when IS_LINUX {
 	@(private = "file")
 	scan_linux :: proc(s: ^Proc_Scanner, dt: f64, cpu_w: Maybe(f64)) {
 		if s.proc_fd < 0 do return
-		d := posix.opendir("/proc")
+		d := posix.opendir(s.root)
 		if d == nil do return
 		defer posix.closedir(d)
 		total_dticks: u64 = 0
@@ -839,7 +914,7 @@ procs_want_net :: proc(s: ^Proc_Scanner, now_ns: u64) {
 
 // Answer: header, then the top o.n rows for o.key.
 procs_write :: proc(s: ^Proc_Scanner, out: ^Buf, o: Procs_Opts) {
-	buf_string(out, tprintf("sort=%s\nkeys=%s\nenergy=%s\nprocs=%d\nunreadable=%d\nwindow=%s\n\n", proc_key_name(o.key), procs_keys_text(s), s.energy_est ? "est" : "measured", len(s.list) + s.unreadable, s.unreadable, fmt_float(s.window_s, 2)))
+	buf_string(out, tprintf("sort=%s\nkeys=%s\nenergy=%s\nprocs=%d\nunreadable=%d\nwindow=%s\ninterval=%d\n\n", proc_key_name(o.key), procs_keys_text(s), s.energy_est ? "est" : "measured", len(s.list) + s.unreadable, s.unreadable, fmt_float(s.window_s, 2), s.period_ns / 1_000_000_000))
 	top := procs_top_n(s.list[:], o.key, min(o.n, 500))
 	ab: [512]u8
 	for i in top {

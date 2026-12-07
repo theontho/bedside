@@ -75,13 +75,16 @@ want_rows :: proc(p: ^Panel_State) -> int {
 }
 
 // Ask the daemon for what the visible boxes show: processes every sampling
-// interval (at least 2 s), sensors every 5 s. Old daemons (no info key) are
-// never asked.
+// interval, at least 2 s and at least the daemon's scan interval
+// (`interval=` in the P header: 4 s on hosts with many processes), sensors
+// every 5 s. Old daemons (no info key) are never asked.
 pv_maybe_request :: proc(p: ^Panel_State, cn: ^Conn, info: ^Tui_Info, interval_s: u32) {
 	now := mono_ns()
 	// the first answer after a pause has no rates (window=0): ask again in 1 s
-	// (the daemon rescans at most every 2 s, so asking faster gains nothing)
-	every: u64 = p.have_procs && p.hdr.window == 0 ? 1_000_000_000 : u64(max(interval_s, 2)) * 1_000_000_000
+	// (the daemon rescans at most every `interval` s, so asking faster gains
+	// nothing)
+	scan_s: u64 = p.hdr.interval >= 1 && p.hdr.interval <= 60 ? u64(p.hdr.interval) : 0
+	every: u64 = p.have_procs && p.hdr.window == 0 ? 1_000_000_000 : max(u64(interval_s), 2, scan_s) * 1_000_000_000
 	if p.want_procs && supports_procs(info) && (p.p_req_ns == 0 || sat_sub_u64(now, p.p_req_ns) >= every) {
 		p.p_req_ns = now
 		b: [8]u8
@@ -103,13 +106,21 @@ pv_maybe_request :: proc(p: ^Panel_State, cn: ^Conn, info: ^Tui_Info, interval_s
 }
 
 // Standalone TUI: the same answers from an in-process scanner and collector.
-pv_local_refresh :: proc(p: ^Panel_State, sc: ^Proc_Scanner, col: ^Collector, sample: ^Sample, cpu_w: Maybe(f64)) {
+pv_local_refresh :: proc(p: ^Panel_State, sc: ^Proc_Scanner, pw: ^Power_Mean, col: ^Collector, sample: ^Sample, cpu_w: Maybe(f64)) {
 	b := buf_make(context.temp_allocator)
 	if p.want_procs {
 		if p.key == .Net do procs_want_net(sc, mono_ns())
-		procs_scan(sc, mono_ns(), cpu_w)
-		procs_write(sc, &b, {key = p.key, n = want_rows(p), args = true})
-		pv_on_procs(p, buf_items(&b))
+		// every refresh on small hosts (as before); at the long period on
+		// hosts with many processes, re-sorting the last scan in between
+		// when the key or the scroll position changed
+		now0 := mono_ns()
+		scan := sc.period_ns <= PROCS_PERIOD_SMALL || sc.window_s == 0 || procs_due(sc, now0, 100_000_000)
+		if scan do procs_scan(sc, now0, power_mean_take(pw, cpu_w))
+		if scan || p.p_req_ns == 0 {
+			p.p_req_ns = now0
+			procs_write(sc, &b, {key = p.key, n = want_rows(p), args = true})
+			pv_on_procs(p, buf_items(&b))
+		}
 	}
 	now := mono_ns()
 	if p.want_sensors && (p.s_req_ns == 0 || sat_sub_u64(now, p.s_req_ns) >= 5_000_000_000) {

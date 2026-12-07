@@ -592,7 +592,9 @@ lzma2_sizes :: proc(b: []u8) -> (packed: int, unpacked: int, ok: bool) {
 // block's check (CRC32, CRC64 or SHA-256 of its data); the index (one record
 // per block with the unpadded and uncompressed sizes read, zero padding,
 // CRC32); the footer (CRC32, backward size, the header's stream flags,
-// "YZ"). Bytes after the footer are ignored (core:compress/xz reads further
+// "YZ"). core:compress/lzma already requires every LZMA chunk's range coder
+// to end at code 0 (liblzma's rc_is_finished; Zig added the same check to its
+// own LZMA2 loop). Bytes after the footer are ignored (core:compress/xz reads further
 // streams and accepts filters other than LZMA2). Errors are named as Zig's:
 // EndOfStream, NotXzStream or WrongChecksum for the 12-byte stream header,
 // ReadFailed for anything after it.

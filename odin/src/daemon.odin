@@ -310,9 +310,9 @@ Daemon :: struct {
 	// process panel: scanned every tick while a client asked within 10 s
 	procs:              Proc_Scanner,
 	procs_until_ns:     u64,
+	// CPU package power over the current scan window (energy split)
+	procs_w:            Power_Mean,
 }
-
-PROCS_PERIOD :: u64(2_000_000_000)
 
 Daemon_Error :: enum {
 	None,
@@ -483,11 +483,18 @@ daemon_tick :: proc(d: ^Daemon, t: i64) {
 	when IS_LINUX {
 		if j, ok := d.jobs.?; ok do tracker_tick(j, t, &d.col)
 	}
-	// processes: every tick while asked, but at most every 2 s (a scan reads
-	// a few files per process: ~5 ms for 600 processes)
-	if mono_ns() < d.procs_until_ns && sat_sub_u64(mono_ns(), d.procs.last_ns) >= PROCS_PERIOD - 100_000_000 do procs_scan(&d.procs, mono_ns(), cpu_watts(d))
+	// processes: while asked, every 2 s, or 4 s on hosts with many
+	// processes (procs_next_period; a scan reads a file or two per process:
+	// ~5 ms for 600 processes)
+	if mono_ns() < d.procs_until_ns {
+		power_mean_add(&d.procs_w, cpu_watts(d))
+		if procs_due(&d.procs, mono_ns(), 100_000_000) do procs_scan(&d.procs, mono_ns(), power_mean_take(&d.procs_w, cpu_watts(d)))
+	}
 	// nobody is asking any more: drop the kept /proc fds and old readings
-	if mono_ns() >= d.procs_until_ns && d.procs.last_ns != 0 do procs_reset(&d.procs)
+	if mono_ns() >= d.procs_until_ns && d.procs.last_ns != 0 {
+		procs_reset(&d.procs)
+		d.procs_w = {}
+	}
 	if e := db_append(&d.db, t, d.sample.vals[:]); e != .None do eprintf("vitals: tick failed: %v\n", e)
 	d.sample_ns_total += mono_ns() - t0
 	d.ticks += 1
@@ -545,10 +552,11 @@ answer_procs :: proc(d: ^Daemon, cl: ^Client, payload: []u8) {
 	if key == .Net do procs_want_net(&d.procs, now)
 	if now >= d.procs_until_ns || d.procs.last_ns == 0 {
 		procs_reset(&d.procs)
+		d.procs_w = {}
 		procs_scan(&d.procs, now, cpu_watts(d))
-	} else if sat_sub_u64(now, d.procs.last_ns) >= PROCS_PERIOD {
-		// a second request before the next tick: fresh rates
-		procs_scan(&d.procs, now, cpu_watts(d))
+	} else if procs_due(&d.procs, now, 0) {
+		// a request before the next tick: fresh rates
+		procs_scan(&d.procs, now, power_mean_take(&d.procs_w, cpu_watts(d)))
 	}
 	d.procs_until_ns = mono_ns() + 10_000_000_000
 	args := d.cfg.proc_args == "all" ? true : d.cfg.proc_args == "none" ? false : !cl.tcp
