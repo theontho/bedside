@@ -84,7 +84,7 @@ export class Fs {
       if (!e) {
         if (this.entries.length === MAX_FS) continue;
         let label = pk.label;
-        for (let k = 2; this.entries.some((x) => x.label === label); k++) label = `${pk.label}-${k}`;
+        for (let k = 2; this.entries.some((x) => x.label === label); k++) label = suffixed(pk.label, k);
         e = {
           label,
           mount: "",
@@ -156,14 +156,23 @@ function uniqueLabels(ps: Pick[]): void {
     if (!clash) return;
     for (let i = 0; i < ps.length; i++) if (hit[i]) ps[i]!.label = labelFor(ps[i]!.mount, depth);
   }
+  // still equal (the same path): the first keeps the label, the others get
+  // -2, -3, ... in order ("data", "data-2", "data-3")
   for (let i = 0; i < ps.length; i++) {
-    let k = 2;
-    for (let j = 0; j < i; j++)
-      if (ps[i]!.label === ps[j]!.label) {
-        ps[i]!.label = cutBytes(`${ps[i]!.label}-${k}`, LABEL_MAX);
-        k++;
-      }
+    const base = ps[i]!.label;
+    const taken = (l: string) => {
+      for (let j = 0; j < i; j++) if (ps[j]!.label === l) return true;
+      return false;
+    };
+    for (let k = 2; taken(ps[i]!.label); k++) ps[i]!.label = suffixed(base, k);
   }
+}
+
+/** `base` with "-k" appended, `base` cut so the whole fits in a label: the
+ * suffix is never dropped, or two filesystems would write the same series. */
+export function suffixed(base: string, k: number): string {
+  const suf = `-${k}`;
+  return cutBytes(base, LABEL_MAX - suf.length) + suf;
 }
 
 /** The last `parts` path components joined with '-', sanitised; "/" is root. */
@@ -209,12 +218,14 @@ export function sanitize(s: string): string {
   return sanitizeBytes(Buffer.from(s, "utf8"));
 }
 
-/** Undo the octal escapes /proc/self/mounts uses. */
-export function unescape(s: string): string {
+/** Undo the octal escapes /proc/self/mounts uses. Null if the path is
+ * longer than PATH_MAX bytes. */
+export function unescape(s: string): string | null {
   const b = Buffer.from(s, "latin1");
   const out: number[] = [];
   let i = 0;
-  while (i < b.length && out.length < PATH_MAX) {
+  while (i < b.length) {
+    if (out.length === PATH_MAX) return null;
     if (b[i] === 0x5c && i + 3 < b.length) {
       const t = b.toString("latin1", i + 1, i + 4);
       if (/^[0-7]{3}$/.test(t) && parseInt(t, 8) < 256) {
@@ -248,7 +259,10 @@ function listLinux(): Mnt[] {
       ty = f[2]!;
     if (mntEsc === "/boot" || mntEsc === "/efi" || mntEsc.startsWith("/boot/")) continue;
     if (!LINUX_TYPES.includes(ty)) continue;
+    // a path too long to keep is skipped: cut, statfs would measure another
+    // directory (or fail)
     const mnt = unescape(mntEsc);
+    if (mnt === null) continue;
     if (L.libc.statfs(Buffer.from(mnt + "\0", "utf8"), st) !== 0) continue;
     const dv = new DataView(st.buffer);
     const bsize = dv.getBigInt64(8, true);
@@ -260,6 +274,7 @@ function listLinux(): Mnt[] {
     const isZfs = ty === "zfs";
     const slash = dev.indexOf("/");
     const pool = isZfs ? (slash >= 0 ? dev.slice(0, slash) : dev) : dev;
+    if (Buffer.byteLength(pool) > PATH_MAX) continue;
     const key = cutBytes(isZfs ? pool : dev, PATH_MAX);
     out.push({
       key,
@@ -279,11 +294,9 @@ function linuxDevs(key: string, isZfs: boolean): string {
     for (const name of sys.listDir("/sys/class/block") ?? []) {
       const dev = sys.readSmall(`/sys/class/block/${name}/dev`);
       if (dev === null) continue;
+      // a udev record lists every symlink: it can pass 4 KiB
       const text = sys.readText(`/run/udev/data/b${dev.trim()}`);
-      if (text === null) continue;
-      const t = text.slice(0, 4096);
-      if (!t.includes("E:ID_FS_TYPE=zfs_member\n")) continue;
-      if (!t.includes(`E:ID_FS_LABEL=${key}\n`)) continue;
+      if (text === null || !zfsMemberOf(text, key)) continue;
       addDisk(out, name);
     }
     return out.join(",");
@@ -322,11 +335,28 @@ function addDisk(out: string[], name: string): void {
       disk = t.slice(prev + 1, last);
     } catch {}
   }
-  if (out.includes(disk)) return;
-  // the Zig list is a 96-byte buffer: entries that would not fit are dropped
-  const s = out.length === 0 ? disk : `${out.join(",")},${disk}`;
-  if (Buffer.byteLength(s) > 96) return;
+  appendDisk(out, disk);
+}
+
+/** Add `disk` to the list unless it is there (or the joined list would pass
+ * PATH_MAX bytes, about 100 disk names). */
+export function appendDisk(out: string[], disk: string): void {
+  if (disk.length === 0 || out.includes(disk)) return;
+  let len = 0;
+  for (const x of out) len += Buffer.byteLength(x) + 1;
+  if (len + Buffer.byteLength(disk) > PATH_MAX) return;
   out.push(disk);
+}
+
+/** Whether a udev record (/run/udev/data/bM:N) is a member of ZFS pool `pool`. */
+export function zfsMemberOf(text: string, pool: string): boolean {
+  let typeOk = false,
+    labelOk = false;
+  for (const line of text.split("\n")) {
+    if (line === "E:ID_FS_TYPE=zfs_member") typeOk = true;
+    if (line.startsWith("E:ID_FS_LABEL=") && line.slice(14) === pool) labelOk = true;
+  }
+  return typeOk && labelOk;
 }
 
 // ------------------------------------------------------------------ macOS
