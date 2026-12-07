@@ -216,6 +216,8 @@ pub fn procBox(app: *App, r: Rect) void {
     const s = &app.scr;
     const pv = &app.pv;
     pv.want_procs = true;
+    // the wheel over the box scrolls the list
+    app.procs_on_screen = app.hits.add(r.x, r.y, r.w, r.h, .procs);
     const col = btop.T().proc_box;
     const in = btop.box(s, r, col, "", "proc");
     // sort keys, right-aligned in the top border: "c cpu" with the hotkey
@@ -247,6 +249,8 @@ pub fn procBox(app: *App, r: Rect) void {
             if (end < title_w + btop.tagWidth(&segs)) break;
             const w = btop.tagR(s, r, end, 0, col, &segs, false);
             if (w == 0) break;
+            // a click on the tag sorts as its key does
+            _ = app.hits.add(r.x + end - w, r.y, w, 1, .{ .key = sort_keys[i] });
             end -= w;
         }
     }

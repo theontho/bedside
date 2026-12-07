@@ -604,6 +604,9 @@ fn nameIdx(buf: []u8, comptime f: []const u8, i: usize) []const u8 {
 
 pub fn draw(app: *App) void {
     const s = &app.scr;
+    // a page taller than the window only where drawPaged says so
+    app.vmax = 0;
+    app.vpage = 0;
     var lb: [96]u8 = undefined;
     if (app.loadingMsg(&lb)) |lm| return drawLoading(app, lm);
     var gd: [tui.max_gpus]tui.GpuDesc = undefined;
@@ -616,20 +619,79 @@ pub fn draw(app: *App) void {
     }
     // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
     _ = ng;
-    const p = planWith(s.w, s.h, app.boxOpts(has_power));
+    const o = app.boxOpts(has_power);
+    const p = planWith(s.w, s.h, o);
     app.pv.want_procs = false;
     app.pv.want_sensors = false;
     bare = s.w < bare_below and p.kind == .narrow;
     if (p.kind == .ticker) return drawTicker(app);
+    if (p.kind == .narrow) if (tallPlan(s.w, p.footer_y, o)) |tp| if (drawPaged(app, tp, p.footer_y, &pw)) return;
+    app.vscroll = 0;
+    drawBoxes(app, p, &pw);
+    app.footer(p.footer_y, s.w);
+    paintTheme(s);
+}
+
+fn drawBoxes(app: *App, p: Plan, pw: *const tui.Power) void {
     cpuBox(app, p.cpu, p.kind == .narrow or (p.kind == .strip and p.cpu.w < 90));
     if (p.mem.h > 0) memBox(app, p.mem);
     if (p.disks.h > 0) diskBox(app, p.disks);
     if (p.net.h > 0) netBox(app, p.net);
-    if (p.power.h > 0) powerBox(app, p.power, &pw);
+    if (p.power.h > 0) powerBox(app, p.power, pw);
     if (p.procs.h > 0) pbox.procBox(app, p.procs);
     if (p.sensors.h > 0) pbox.sensorsBox(app, p.sensors);
-    app.footer(p.footer_y, s.w);
+}
+
+/// Heights a stacked box needs to be readable (cpu mem disks net gpu power
+/// procs sensors). A narrow window that cannot give every present box this
+/// much (a phone in portrait, a short split) gets a page this tall that
+/// scrolls, instead of dropping or squeezing boxes.
+const tall_h = [_]usize{ 14, 8, 7, 8, 9, 9, 14, 9 };
+
+/// The narrow plan as a page taller than `avail` rows, or null when the
+/// boxes fit (the normal narrow plan is used). Depends on the size and the
+/// boxes present only, like every plan.
+pub fn tallPlan(w: usize, avail: usize, o: Opts) ?Plan {
+    const panels = (o.procs or o.sensors) and !o.has_gpu and !o.flip;
+    const present = [_]bool{ true, true, true, true, o.has_gpu, o.has_power, panels and o.procs, panels and o.sensors };
+    var total: usize = 0;
+    for (present, tall_h) |on, th| total += if (on) th else 0;
+    if (total <= avail) return null;
+    var rects: [8]Rect = undefined;
+    var y: usize = 0;
+    for (0..8) |i| {
+        const hh = if (present[i]) tall_h[i] else 0;
+        rects[i] = .{ .y = y, .w = if (present[i]) w else 0, .h = hh };
+        y += hh;
+    }
+    return .{ .kind = .narrow, .cpu = rects[0], .mem = rects[1], .disks = rects[2], .net = rects[3], .gpu = rects[4], .power = rects[5], .procs = rects[6], .sensors = rects[7], .footer_y = total };
+}
+
+/// Draw the tall page off screen, then show its rows from app.vscroll.
+/// False when the page cannot be allocated (the normal plan is drawn).
+fn drawPaged(app: *App, tp: Plan, avail: usize, pw: *const tui.Power) bool {
+    const w = app.scr.w;
+    const total = tp.footer_y;
+    app.vscr.resizeGrid(w, total) catch return false;
+    app.vmax = total - avail;
+    app.vpage = avail;
+    app.vscroll = @min(app.vscroll, app.vmax);
+    app.vscr.clear();
+    app.vscr.clipped = 0;
+    std.mem.swap(Screen, &app.scr, &app.vscr);
+    app.hits.dy = app.vscroll;
+    app.hits.clip_h = avail;
+    drawBoxes(app, tp, pw);
+    paintTheme(&app.scr);
+    std.mem.swap(Screen, &app.scr, &app.vscr);
+    app.hits.dy = 0;
+    app.hits.clip_h = std.math.maxInt(usize);
+    const s = &app.scr;
+    s.clipped += app.vscr.clipped;
+    @memcpy(s.back[0 .. avail * w], app.vscr.back[app.vscroll * w ..][0 .. avail * w]);
+    app.footer(avail, w);
     paintTheme(s);
+    return true;
 }
 
 /// Box frames with the message in each body until the host's data arrives
@@ -1986,6 +2048,7 @@ pub fn fakeApp(gpa: std.mem.Allocator, cfg: *@import("config.zig").Config, mac: 
         .gpa = gpa,
         .cfg = cfg,
         .scr = .{ .gpa = gpa },
+        .vscr = .{ .gpa = gpa },
         .dir = tui.Dir.init(gpa),
         .jobs = @import("jobsview.zig").View.init(gpa),
         .tracks = tui.Tracks.init(gpa),
@@ -2046,6 +2109,7 @@ pub fn fakePanels(app: *App) void {
 pub fn freeApp(app: *App) void {
     const gpa = app.gpa;
     app.scr.deinit();
+    app.vscr.deinit();
     app.dir.deinit();
     app.jobs.deinit();
     app.pv.deinit(gpa);
@@ -2069,19 +2133,29 @@ test "btop layout writes stay inside their boxes at every size" {
         app.panels_flip = pmode == 2;
         for (sizes) |sz| {
             try app.scr.resize(sz[0], sz[1]);
-            app.scr.clear();
-            app.scr.clipped = 0;
-            draw(app);
-            if (app.scr.clipped != 0) std.debug.print("clipped writes at {d}x{d} mac={} panels={d}: {d}\n", .{ sz[0], sz[1], mac, pmode, app.scr.clipped });
-            try testing.expectEqual(@as(usize, 0), app.scr.clipped);
-            // the CPU box has its rounded corner and the last row is used
-            // (footer, or a box bottom in short panes); the ticker is unboxed
-            const want: u21 = if (sz[0] < bare_below and sz[1] >= 6 and plan(sz[0], sz[1], false, true).kind == .narrow) 0x2500 else 0x256D;
-            if (sz[1] >= 6) try testing.expectEqual(want, app.scr.back[0].ch);
-            if (sz[1] >= 6 and sz[0] >= bare_below) try testing.expect(app.scr.back[(sz[1] - 1) * sz[0]].ch != ' ');
+            // a page taller than the window is checked at every position
+            app.vscroll = 0;
+            var seen_procs = false;
+            var seen_sensors = false;
+            while (true) {
+                app.scr.clear();
+                app.scr.clipped = 0;
+                draw(app);
+                if (app.scr.clipped != 0) std.debug.print("clipped writes at {d}x{d} mac={} panels={d} scroll={d}: {d}\n", .{ sz[0], sz[1], mac, pmode, app.vscroll, app.scr.clipped });
+                try testing.expectEqual(@as(usize, 0), app.scr.clipped);
+                // the CPU box has its rounded corner and the last row is used
+                // (footer, or a box bottom in short panes); the ticker is unboxed
+                const want: u21 = if (sz[0] < bare_below and sz[1] >= 6 and plan(sz[0], sz[1], false, true).kind == .narrow) 0x2500 else 0x256D;
+                if (sz[1] >= 6 and app.vscroll == 0) try testing.expectEqual(want, app.scr.back[0].ch);
+                if (sz[1] >= 6 and sz[0] >= bare_below) try testing.expect(app.scr.back[(sz[1] - 1) * sz[0]].ch != ' ');
+                seen_procs = seen_procs or screenHas(&app.scr, "sshd-session");
+                seen_sensors = seen_sensors or screenHas(&app.scr, "cpu");
+                if (app.vscroll >= app.vmax) break;
+                app.vscroll = @min(app.vscroll + 3, app.vmax);
+            }
             // the boxes show their rows wherever the layout gave them room
             const p = planWith(sz[0], sz[1], app.boxOpts(true));
-            if (p.procs.h >= 4 and p.procs.w >= 30 and !screenHas(&app.scr, "sshd-session")) {
+            if (p.procs.h >= 4 and p.procs.w >= 30 and !seen_procs) {
                 std.debug.print("no process rows at {d}x{d} mac={} panels={d}\n", .{ sz[0], sz[1], mac, pmode });
                 var line: [4096]u8 = undefined;
                 for (0..app.scr.h) |y| {
@@ -2091,7 +2165,7 @@ test "btop layout writes stay inside their boxes at every size" {
                 }
                 return error.TestUnexpectedResult;
             }
-            if (p.sensors.h >= 3 and p.sensors.w >= 24) try testing.expect(screenHas(&app.scr, "cpu"));
+            if (p.sensors.h >= 3 and p.sensors.w >= 24) try testing.expect(seen_sensors);
         }
     };
 }
