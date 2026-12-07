@@ -26,7 +26,10 @@ typedef enum { FS_IDLE, FS_CONNECTING, FS_LIVE, FS_DOWN } VTFleetState;
     VTConnection *_Nullable conn;
     int pend_fd; // non-blocking connect in progress
     uint64_t pend_until_ns;
-    struct vt_resolve *_Nullable res; // name lookup in progress (TCP hosts)
+    // name lookup in progress (TCP hosts): a struct vt_resolve *. void * because
+    // GNUstep names ivar offset symbols by type encoding, which differs
+    // between files that see the struct complete and incomplete.
+    void *_Nullable res;
     // its addresses, tried in order until one connects
     struct sockaddr_storage addrs[FLEET_MAX_ADDRS];
     socklen_t lens[FLEET_MAX_ADDRS];
