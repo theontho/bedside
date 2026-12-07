@@ -25,7 +25,11 @@
 
 #define MAX_CLIENTS 64
 #define MAX_LISTENERS 16
-#define MAX_OUT (8u << 20)
+// Pending output allowed per client: one full 16 MiB answer plus 8 MiB of
+// backlog. Zig uses 8 MiB, but its flush loop moves the whole buffer after
+// every partial write, which in practice gives a reading client time to drain
+// an 11 MB answer; a plain 8 MiB cap here would drop such clients instead.
+#define MAX_OUT ((8u << 20) + VT_PROTO_MAX_FRAME)
 #define MAX_REQUEST (1u << 20)
 
 static volatile sig_atomic_t stopFlag;

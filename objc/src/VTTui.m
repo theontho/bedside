@@ -1499,31 +1499,47 @@ static void run(VTTuiApp *app) {
 
 // ------------------------------------------------------------ dump
 
-static BOOL parse_size(NSString *spec, size_t *w, size_t *h) {
+// Zig's std.fmt.parseInt(usize, s, 10): an optional '+', digits with single
+// underscores between them; returns NULL or Zig's error name.
+static const char *zig_parse_usize(const char *p, const char *e, uint64_t *out) {
+    if (p < e && *p == '+') p++;
+    if (p == e || *p == '_' || e[-1] == '_') return "InvalidCharacter";
+    uint64_t v = 0;
+    for (; p < e; p++) {
+        if (*p == '_') {
+            if (p[-1] == '_') return "InvalidCharacter";
+            continue;
+        }
+        if (*p < '0' || *p > '9') return "InvalidCharacter";
+        if (__builtin_mul_overflow(v, 10, &v) || __builtin_add_overflow(v, (uint64_t)(*p - '0'), &v)) return "Overflow";
+    }
+    *out = v;
+    return NULL;
+}
+
+// --dump WxH as Zig main parses it: the error names match the ones Zig's
+// runtime prints when main returns them
+static const char *parse_size(NSString *spec, size_t *w, size_t *h) {
     const char *s = spec.UTF8String;
     const char *x = strchr(s, 'x');
-    if (!x || x == s || !x[1]) return NO;
-    unsigned long v[2] = {0, 0};
-    const char *parts[2][2] = {{s, x}, {x + 1, s + strlen(s)}};
-    for (int k = 0; k < 2; k++) {
-        for (const char *p = parts[k][0]; p < parts[k][1]; p++) {
-            if (*p < '0' || *p > '9') return NO;
-            v[k] = v[k] * 10 + (unsigned long)(*p - '0');
-            if (v[k] > 100000) return NO;
-        }
-    }
+    if (!x) return "BadSize";
+    uint64_t v[2];
+    const char *err = zig_parse_usize(s, x, &v[0]);
+    if (!err) err = zig_parse_usize(x + 1, s + strlen(s), &v[1]);
+    if (err) return err;
     // a row (up to 4 bytes and an SGR per cell) must fit the line buffer
-    if (v[0] > 900 || v[1] > 1000) return NO;
-    *w = v[0];
-    *h = v[1];
-    return YES;
+    if (v[0] > 900 || v[1] > 1000) return "BadSize";
+    *w = (size_t)v[0];
+    *h = (size_t)v[1];
+    return NULL;
 }
 
 static int dump(VTTuiApp *app, NSString *spec, BOOL ansi) {
     size_t w, h;
-    if (!parse_size(spec, &w, &h)) {
-        // Zig main returns error.BadSize from main: its runtime prints this, exit 1
-        VTErr(@"error: BadSize\n");
+    const char *err = parse_size(spec, &w, &h);
+    if (err) {
+        // Zig main returns the error from main: its runtime prints this, exit 1
+        VTErr(@"error: %s\n", err);
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);

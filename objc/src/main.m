@@ -22,13 +22,12 @@ static const char usage[] =
     "                                                       IPs, 2 also CPU/GPU, disk and NIC names (p)\n"
     "              [--fleet]                                every host at once (f toggles it)\n"
     "       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API\n"
-    "              [--listen ADDR[,ADDR]]                   TCP listeners (replaces [api] listen)\n"
     "       vitals status                                     daemon and storage status\n"
     "       vitals summary --since 7d [--json]                metric statistics, power and cost\n"
     "       vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency\n"
     "       vitals export --since 2h [--until T] [--step S] [--metrics a,b] --csv\n"
     "       vitals fsck                                       verify stored chunks\n"
-    "\n";
+    "       vitals import-host-telemetry DIR                  import host-telemetry archives\n";
 
 @interface VTArgs : NSObject
 @property(nonatomic, copy) NSArray<NSString *> *list;

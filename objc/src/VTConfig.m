@@ -267,7 +267,9 @@ static BOOL duration(NSString *v, int64_t *out) {
     NSData *text = VTReadFile(p, 1 << 20, &err);
     if (!text) {
         if (!(err == ENOENT && !path)) {
-            VTErr(@"vitals: config: %@: %s\n", p, strerror(err));
+            // Zig's error names (sys.errnoErr; an oversized file is Sys)
+            const char *name = err == ENOENT ? "NotFound" : err == EEXIST ? "Exists" : (err == EACCES || err == EPERM) ? "Access" : "Sys";
+            VTErr(@"vitals: config: %s\n", name);
             return nil;
         }
     } else if (![c applyText:VTStringFromData(text)]) {
