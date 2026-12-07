@@ -829,7 +829,7 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
         let b = name.as_bytes();
         if name.starts_with("n.") {
             let is_rx = name.ends_with(".rx");
-            if !is_rx && !name.ends_with(".tx") {
+            if (!is_rx && !name.ends_with(".tx")) || name.len() < 5 {
                 continue;
             }
             let kind = h.info.get2("if.", &name[2..name.len() - 3]).unwrap_or("");
@@ -937,5 +937,23 @@ mod tests {
         f.hosts[1].info.set(b"host=MacBookPro\n");
         f.mark_dups();
         assert!(!f.hosts[0].dup && f.hosts[1].dup);
+    }
+
+    /// Regression: a 4-byte `n.tx` / `n.rx` from a daemon sliced past its end.
+    #[test]
+    fn fleet_survives_short_series_names() {
+        let hs = hosts(&[("local", "/nonexistent")]);
+        let mut f = Fleet::new(&hs);
+        fake_host(&mut f, 0, b'g');
+        let h = &mut f.hosts[0];
+        let names = ["cpu", "n.rx", "n.tx", "d.u", "g0.u", "fs.size", "n.rxtot"];
+        h.dir.set_all(names.iter().map(|&n| (n, 1)));
+        h.info.set(b"host=x\nif.=ether\ngpu.=x\nboot=-1e300\n");
+        let mut s = Screen::default();
+        for (w, ht) in [(120, 40), (50, 20), (23, 9)] {
+            s.resize(w, ht);
+            s.clear();
+            draw(&f, &mut s, "");
+        }
     }
 }

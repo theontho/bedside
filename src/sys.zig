@@ -95,6 +95,16 @@ pub fn read(fd: c.fd_t, buf: []u8) Error!usize {
     }
 }
 
+/// A peer that closes first (a daemon restarting, or at its client cap)
+/// must not kill the TUI or a CLI command with SIGPIPE: writes fail with
+/// EPIPE instead and the connection counts as lost. Process-wide, as Rust
+/// and Nim do.
+pub fn ignoreSigpipe() void {
+    var ign = std.mem.zeroes(c.Sigaction);
+    ign.handler = .{ .handler = c.SIG.IGN };
+    _ = c.sigaction(c.SIG.PIPE, &ign, null);
+}
+
 pub fn writeAll(fd: c.fd_t, data: []const u8) Error!void {
     var off: usize = 0;
     while (off < data.len) {

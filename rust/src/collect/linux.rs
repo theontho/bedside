@@ -613,7 +613,7 @@ impl Linux {
             if slow_tick || t.last.is_none() || t.name == "cpu" {
                 let mut b = [0u8; 64];
                 if let Some(v) = pread_all(&t.file, &mut b).and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?)) {
-                    t.last = Some((v + 500).div_euclid(1000));
+                    t.last = Some(v.saturating_add(500).div_euclid(1000));
                 }
             }
             if let Some(v) = t.last {
@@ -628,7 +628,7 @@ impl Linux {
                 let mut b = [0u8; 64];
                 self.ct_last[k] = pread_all(f, &mut b)
                     .and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?))
-                    .map(|v| (v + 500).div_euclid(1000));
+                    .map(|v| v.saturating_add(500).div_euclid(1000));
             }
             if !self.freq.is_empty() || self.f_cpuinfo.is_some() {
                 self.mhz_last = self.read_mhz(&mut buf);
@@ -679,6 +679,9 @@ impl Linux {
 
     fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64) {
         let id = &self.id;
+        // a failed /proc/stat read must not leave the last busy figure to be
+        // counted again in job energy
+        self.shared.busy_us = 0.0;
         if let Some(text) = read_text(&self.f_stat, buf) {
             let st = parse::parse_stat(text, &mut self.cores_cur);
             for i in self.ncores..st.ncores {
@@ -706,8 +709,8 @@ impl Linux {
             self.total_prev = Some(st.total);
             self.ncores = st.ncores;
             std::mem::swap(&mut self.cores_prev, &mut self.cores_cur);
-            s.set(id.run, st.procs_running as i64);
-            s.set(id.blk, st.procs_blocked as i64);
+            s.set(id.run, st.procs_running.min(i64::MAX as u64) as i64);
+            s.set(id.blk, st.procs_blocked.min(i64::MAX as u64) as i64);
             if let Some(fp) = self.forks_prev
                 && dt > 0.0
             {
@@ -744,11 +747,11 @@ impl Linux {
         if let Some(text) = read_text(&self.f_mem, buf) {
             let m = parse::parse_meminfo(text);
             meminfo = Some(m);
-            let mib = |kb: u64| ((kb + 512) / 1024) as i64;
+            let mib = |kb: u64| (kb.saturating_add(512) / 1024) as i64;
             s.set(id.mtotal, mib(m.total));
             s.set(id.mavail, mib(m.available));
             s.set(id.mused, mib(m.total.saturating_sub(m.available)));
-            s.set(id.mcache, mib(m.buffers + m.cached + m.sreclaimable));
+            s.set(id.mcache, mib(m.buffers.saturating_add(m.cached).saturating_add(m.sreclaimable)));
             s.set(id.swtotal, mib(m.swap_total));
             s.set(id.swused, mib(m.swap_total.saturating_sub(m.swap_free)));
             s.set(id.mfree, mib(m.free));
@@ -772,8 +775,8 @@ impl Linux {
             for f in &self.zram {
                 let Some(text) = pread_all(f, buf).and_then(|b| std::str::from_utf8(b).ok()) else { continue };
                 let Some(mm) = parse::parse_mm_stat(text) else { continue };
-                orig += mm[0];
-                used += mm[2];
+                orig = orig.saturating_add(mm[0]);
+                used = used.saturating_add(mm[2]);
             }
             s.set(id.zorig, (orig >> 20) as i64);
             s.set(id.zmem, (used >> 20) as i64);
@@ -782,7 +785,7 @@ impl Linux {
         // app = used - wired - compressed (zram), as macOS splits it
         if let Some(m) = meminfo {
             let app = m.total.saturating_sub(m.available).saturating_sub(m.wired()).saturating_sub(zram_kb);
-            s.set(id.mapp, ((app + 512) / 1024) as i64);
+            s.set(id.mapp, (app.saturating_add(512) / 1024) as i64);
         }
         if let Some(text) = read_text(&self.f_arc, buf) {
             let a = parse::parse_arcstats(text);
@@ -790,8 +793,8 @@ impl Linux {
             if let Some(p) = self.arc_prev {
                 let h = a.hits.saturating_sub(p.hits);
                 let m = a.misses.saturating_sub(p.misses);
-                if h + m > 0 {
-                    s.set_f(id.archit, 1, 100.0 * h as f64 / (h + m) as f64);
+                if h.saturating_add(m) > 0 {
+                    s.set_f(id.archit, 1, 100.0 * h as f64 / h.saturating_add(m) as f64);
                 }
             }
             self.arc_prev = Some(a);
@@ -884,7 +887,7 @@ impl Linux {
     fn sample_amd(&mut self, s: &mut Sample) {
         for a in &self.amd {
             if let Some(v) = read_num(&a.busy) {
-                s.set(a.ids[0], v as i64);
+                s.set(a.ids[0], v.min(i64::MAX as u64) as i64);
             }
             if let Some(v) = read_num(&a.vram) {
                 s.set(a.ids[1], (v >> 20) as i64);
@@ -895,7 +898,7 @@ impl Linux {
             }
             s.set(a.ids[4], (a.gtt_total >> 20) as i64);
             if let Some(v) = read_signed(&a.temp) {
-                s.set(a.ids[9], (v + 500).div_euclid(1000));
+                s.set(a.ids[9], v.saturating_add(500).div_euclid(1000));
             }
             let mut pw = read_num(&a.power).map(|v| v as f64 / 1e6);
             if a.apu
