@@ -108,7 +108,7 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		if sys.IsNotExist(err) {
 			if path != "" {
-				return nil, errors.New("FileNotFound")
+				return nil, errors.New("NotFound") // Zig sys maps ENOENT to NotFound
 			}
 			text = nil
 		} else {
