@@ -1,6 +1,540 @@
-//! `vitals-rs daemon` (stub).
+//! `vitals-rs daemon`: sample every interval, append to the store, serve the
+//! read-only API on a Unix socket and optional TCP listeners.
+use crate::codec::{MISSING, Put, Reader};
+use crate::collect::Collector;
 use crate::config::Config;
-use std::io;
-pub fn main(_cfg: &Config) -> io::Result<()> {
+use crate::db::Db;
+use crate::jobs::Tracker;
+use crate::plug::Plug;
+use crate::proto::{self, req, resp};
+use crate::series::{Registry, Sample};
+use crate::{elog, sys};
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener};
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::net::UnixListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_CLIENTS: usize = 64;
+const MAX_OUT: usize = 8 << 20;
+const LISTEN_RETRY_NS: u64 = 30_000_000_000;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Release);
+}
+
+pub fn install_signals() {
+    // SAFETY: the handler only stores to an atomic (async-signal-safe).
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+pub fn stopping() -> bool {
+    STOP.load(Ordering::Acquire)
+}
+
+/// Exclusive lock on <data>/lock (held for the life of the returned file).
+pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
+    sys::mkdirp(&cfg.data_dir)?;
+    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(cfg.data_dir.join("lock"))?;
+    // SAFETY: valid fd owned by f.
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
+    }
+    Ok(f)
+}
+
+enum Listener {
+    Unix(UnixListener),
+    Tcp(TcpListener),
+}
+
+impl Listener {
+    fn fd(&self) -> RawFd {
+        match self {
+            Listener::Unix(l) => l.as_raw_fd(),
+            Listener::Tcp(l) => l.as_raw_fd(),
+        }
+    }
+    fn accept(&self) -> io::Result<proto::Stream> {
+        match self {
+            Listener::Unix(l) => l.accept().map(|(s, _)| proto::Stream::Unix(s)),
+            Listener::Tcp(l) => l.accept().map(|(s, _)| {
+                let _ = s.set_nodelay(true);
+                proto::Stream::Tcp(s)
+            }),
+        }
+    }
+}
+
+struct Client {
+    stream: proto::Stream,
+    inbuf: Vec<u8>,
+    out: Vec<u8>,
+    subscribed: bool,
+    dir_gen: u32,
+    dead: bool,
+}
+
+impl Client {
+    /// Write as much buffered output as the socket takes.
+    fn flush(&mut self) {
+        while !self.out.is_empty() {
+            match self.stream.write(&self.out) {
+                Ok(0) => {
+                    self.dead = true;
+                    return;
+                }
+                Ok(n) => {
+                    self.out.drain(..n);
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => break,
+                Err(_) => {
+                    self.dead = true;
+                    return;
+                }
+            }
+        }
+        if self.out.len() > MAX_OUT {
+            self.dead = true;
+        }
+    }
+}
+
+fn listen_unix(path: &str) -> io::Result<UnixListener> {
+    // a stale socket from a crashed daemon: remove it if nobody answers
+    if proto::connect(path).is_ok() {
+        return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
+    }
+    let _ = std::fs::remove_file(path);
+    if let Some(parent) = std::path::Path::new(path).parent() {
+        sys::mkdirp(parent)?;
+    }
+    let l = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    l.set_nonblocking(true)?;
+    Ok(l)
+}
+
+/// Bind a numeric "ip:port" (or "[v6]:port", port defaults to 7778).
+fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
+    let (host, port) = proto::split_host_port(addr, proto::PORT_DEFAULT);
+    let ip: std::net::IpAddr = host.parse().map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Resolve"))?;
+    // std sets SO_REUSEADDR on Unix
+    let l = TcpListener::bind(SocketAddr::new(ip, port))?;
+    l.set_nonblocking(true)?;
+    Ok(l)
+}
+
+pub struct Daemon<'a> {
+    cfg: &'a Config,
+    reg: Registry,
+    db: Db,
+    col: Collector,
+    sample: Sample,
+    jobs: Option<Tracker>,
+    plug: Option<Plug>,
+    listeners: Vec<Listener>,
+    clients: Vec<Client>,
+    socket_path: String,
+    info: Vec<u8>,
+    host: String,
+    _lock: File,
+    last_info_ns: u64,
+    pub ticks: u64,
+    pub sample_ns_total: u64,
+    /// TCP listen addresses that failed to bind (e.g. at boot before the
+    /// tailnet address exists, or port in use); retried every 30 s.
+    pending_listen: Vec<String>,
+    last_listen_try_ns: u64,
+}
+
+impl<'a> Daemon<'a> {
+    pub fn new(cfg: &'a Config) -> io::Result<Daemon<'a>> {
+        let lock = lock_data_dir(cfg)?;
+        let mut db = Db::new(&cfg.data_dir, cfg.tiers)?;
+        db.sync_every_ns = cfg.fsync_seconds as u64 * 1_000_000_000;
+        let mut reg = Registry::new();
+        let col = Collector::new(&mut reg)?;
+        let plug = if cfg.plug.url.is_empty() {
+            None
+        } else {
+            Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok()
+        };
+        let jobs = if sys::IS_LINUX && cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
+        Ok(Daemon {
+            cfg,
+            reg,
+            db,
+            col,
+            sample: Sample::new(),
+            jobs,
+            plug,
+            listeners: Vec::new(),
+            clients: Vec::new(),
+            socket_path: String::new(),
+            info: Vec::new(),
+            host: sys::hostname(),
+            _lock: lock,
+            last_info_ns: 0,
+            ticks: 0,
+            sample_ns_total: 0,
+            pending_listen: Vec::new(),
+            last_listen_try_ns: 0,
+        })
+    }
+
+    pub fn series_count(&self) -> usize {
+        self.reg.count()
+    }
+
+    fn build_info(&mut self) {
+        let c = self.cfg;
+        let mut s = format!(
+            "host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=vitals-rs\n",
+            self.host,
+            proto::VERSION,
+            c.interval
+        );
+        self.col.info(&mut s);
+        if let Some(p) = c.price_per_kwh {
+            s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
+        }
+        s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
+        if self.jobs.is_some() {
+            s += "jobs=1\n";
+        }
+        self.info = s.into_bytes();
+    }
+
+    pub fn run(&mut self) -> io::Result<()> {
+        let now = sys::now();
+        self.db.recover(&mut self.reg, now)?;
+        match listen_unix(&self.cfg.socket) {
+            Ok(l) => {
+                self.listeners.push(Listener::Unix(l));
+                self.socket_path = self.cfg.socket.clone();
+            }
+            Err(e) => {
+                elog!("cannot listen on {}: {e}", self.cfg.socket);
+                if e.kind() == ErrorKind::AddrInUse {
+                    return Err(e);
+                }
+            }
+        }
+        for addr in &self.cfg.listen {
+            match listen_tcp(addr) {
+                Ok(l) => self.listeners.push(Listener::Tcp(l)),
+                Err(e) => {
+                    elog!("cannot listen on {addr}: {e}; retrying every 30 s");
+                    self.pending_listen.push(addr.clone());
+                }
+            }
+        }
+        self.last_listen_try_ns = sys::mono_ns();
+        // prime rate counters
+        self.sample.reset(self.reg.count(), now);
+        self.col.sample(&mut self.reg, &mut self.sample);
+        self.build_info();
+        self.last_info_ns = sys::mono_ns();
+        let iv = self.cfg.interval as i128 * 1_000_000_000;
+        let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
+        let mut pfds: Vec<libc::pollfd> = Vec::new();
+        while !stopping() {
+            let wait_ns = next_ns - sys::now_ns();
+            if wait_ns <= 0 {
+                let t = next_ns.div_euclid(1_000_000_000) as i64;
+                if let Err(e) = self.tick(t) {
+                    elog!("tick failed: {e}");
+                }
+                next_ns += iv;
+                let behind = sys::now_ns() - next_ns;
+                if behind > 0 {
+                    next_ns += behind.div_euclid(iv) * iv + iv;
+                }
+                continue;
+            }
+            pfds.clear();
+            pfds.extend(self.listeners.iter().map(|l| libc::pollfd { fd: l.fd(), events: libc::POLLIN, revents: 0 }));
+            pfds.extend(self.clients.iter().map(|c| libc::pollfd {
+                fd: c.stream.as_raw_fd(),
+                events: libc::POLLIN | if c.out.is_empty() { 0 } else { libc::POLLOUT },
+                revents: 0,
+            }));
+            let ms = (wait_ns / 1_000_000 + 1).min(1000) as libc::c_int;
+            // SAFETY: pfds is a valid array of pfds.len() pollfds.
+            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms) };
+            if n <= 0 {
+                continue;
+            }
+            let nl = self.listeners.len();
+            for i in 0..nl {
+                if pfds[i].revents & libc::POLLIN != 0 {
+                    self.accept(i);
+                }
+            }
+            let ncl = pfds.len() - nl;
+            for i in 0..ncl {
+                let re = pfds[nl + i].revents;
+                if re & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                    self.read_client(i);
+                }
+                if re & libc::POLLOUT != 0 {
+                    self.clients[i].flush();
+                }
+            }
+            self.clients.retain(|c| !c.dead);
+        }
+        self.db.sync();
+        Ok(())
+    }
+
+    fn accept(&mut self, li: usize) {
+        loop {
+            let Ok(s) = self.listeners[li].accept() else { return };
+            if self.clients.len() >= MAX_CLIENTS {
+                continue; // dropped: closes the connection
+            }
+            if s.set_nonblocking(true).is_err() {
+                continue;
+            }
+            self.clients.push(Client { stream: s, inbuf: Vec::new(), out: Vec::new(), subscribed: false, dir_gen: u32::MAX, dead: false });
+        }
+    }
+
+    fn retry_listeners(&mut self) {
+        let mut still = Vec::new();
+        for addr in std::mem::take(&mut self.pending_listen) {
+            match listen_tcp(&addr) {
+                Ok(l) => {
+                    elog!("now listening on {addr}");
+                    self.listeners.push(Listener::Tcp(l));
+                }
+                Err(_) => still.push(addr),
+            }
+        }
+        self.pending_listen = still;
+    }
+
+    fn tick(&mut self, t: i64) -> io::Result<()> {
+        let t0 = sys::mono_ns();
+        self.sample.reset(self.reg.count(), t);
+        self.col.sample(&mut self.reg, &mut self.sample);
+        if let Some(p) = &mut self.plug {
+            p.sample(&mut self.sample);
+        }
+        if let Some(j) = &mut self.jobs {
+            j.tick(t, &mut self.col);
+        }
+        // a series registered after reset() but never set must still get an id slot
+        if self.sample.vals.len() < self.reg.count() {
+            self.sample.vals.resize(self.reg.count(), MISSING);
+        }
+        self.db.append(&mut self.reg, t, &self.sample.vals)?;
+        self.sample_ns_total += sys::mono_ns() - t0;
+        self.ticks += 1;
+        if !self.pending_listen.is_empty() && sys::mono_ns() - self.last_listen_try_ns >= LISTEN_RETRY_NS {
+            self.last_listen_try_ns = sys::mono_ns();
+            self.retry_listeners();
+        }
+        if sys::mono_ns() - self.last_info_ns > 60_000_000_000 {
+            self.build_info();
+            self.last_info_ns = sys::mono_ns();
+        }
+        // live stream
+        let generation = self.reg.generation;
+        let mut dir = Vec::new();
+        let mut live = Vec::new();
+        for i in 0..self.clients.len() {
+            if !self.clients[i].subscribed || self.clients[i].dead {
+                continue;
+            }
+            if self.clients[i].dir_gen != generation {
+                if dir.is_empty() {
+                    self.write_directory(&mut dir);
+                }
+                self.clients[i].out.extend_from_slice(&dir);
+                self.clients[i].dir_gen = generation;
+            }
+            if live.is_empty() {
+                self.write_live(&mut live);
+            }
+            let c = &mut self.clients[i];
+            c.out.extend_from_slice(&live);
+            c.flush();
+        }
+        self.clients.retain(|c| !c.dead);
+        Ok(())
+    }
+
+    fn write_directory(&self, b: &mut Vec<u8>) {
+        let at = proto::begin(b, resp::DIRECTORY);
+        b.u32le(self.reg.generation);
+        b.u16le(self.reg.count() as u16);
+        for s in &self.reg.list {
+            proto::str16(b, &s.name);
+            b.u32le(s.scale);
+        }
+        proto::end(b, at);
+    }
+
+    fn write_live(&self, b: &mut Vec<u8>) {
+        let at = proto::begin(b, resp::LIVE);
+        b.i64le(self.sample.t);
+        b.u16le(self.sample.vals.len() as u16);
+        for &v in &self.sample.vals {
+            b.i32le(if v == MISSING { proto::NONE } else { proto::clamp32(v) });
+        }
+        proto::end(b, at);
+    }
+
+    fn read_client(&mut self, i: usize) {
+        let mut buf = [0u8; 16384];
+        {
+            let c = &mut self.clients[i];
+            loop {
+                match c.stream.read(&mut buf) {
+                    Ok(0) => {
+                        c.dead = true;
+                        return;
+                    }
+                    Ok(n) => {
+                        c.inbuf.extend_from_slice(&buf[..n]);
+                        if c.inbuf.len() > proto::MAX_REQUEST as usize {
+                            c.dead = true;
+                            return;
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => break,
+                    Err(_) => {
+                        c.dead = true;
+                        return;
+                    }
+                }
+            }
+        }
+        let inbuf = std::mem::take(&mut self.clients[i].inbuf);
+        let mut start = 0;
+        while inbuf.len() - start >= 4 {
+            let len = u32::from_le_bytes(inbuf[start..start + 4].try_into().unwrap()) as usize;
+            if len == 0 || len > proto::MAX_REQUEST as usize {
+                self.clients[i].dead = true;
+                return;
+            }
+            if inbuf.len() - start < 4 + len {
+                break;
+            }
+            let ty = inbuf[start + 4];
+            let payload = &inbuf[start + 5..start + 4 + len];
+            let mut out = std::mem::take(&mut self.clients[i].out);
+            if let Err(e) = self.handle(i, ty, payload, &mut out) {
+                let at = proto::begin(&mut out, resp::ERR);
+                out.extend_from_slice(e.as_bytes());
+                proto::end(&mut out, at);
+            }
+            self.clients[i].out = out;
+            start += 4 + len;
+        }
+        let c = &mut self.clients[i];
+        c.inbuf = inbuf;
+        c.inbuf.drain(..start);
+        c.flush();
+    }
+
+    /// Answer one request into `out`; Err(name) becomes an 'E' frame.
+    fn handle(&mut self, ci: usize, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+        match ty {
+            req::INFO => {
+                let at = proto::begin(out, resp::INFO);
+                out.extend_from_slice(&self.info);
+                proto::end(out, at);
+            }
+            req::SUBSCRIBE => {
+                self.clients[ci].subscribed = true;
+                self.write_directory(out);
+                self.clients[ci].dir_gen = self.reg.generation;
+                if self.sample.t != 0 {
+                    self.write_live(out);
+                }
+            }
+            req::QUERY => {
+                let mut r = Reader::new(payload);
+                let (start, stop) = (r.i64le().map_err(|_| "Corrupt")?, r.i64le().map_err(|_| "Corrupt")?);
+                let step = r.u32le().map_err(|_| "Corrupt")?.max(1);
+                let n = r.u16le().map_err(|_| "Corrupt")?;
+                if stop <= start || (stop - start) / step as i64 > 200_000 {
+                    return Err("BadRange");
+                }
+                let mut names = Vec::with_capacity(n as usize);
+                for _ in 0..n {
+                    names.push(proto::read_str16(&mut r).map_err(|_| "Corrupt")?);
+                }
+                let res = self.db.query(&self.reg, &names, start, stop, step);
+                proto::encode_result(out, &res);
+            }
+            req::JOBS => {
+                let since = Reader::new(payload).i64le().unwrap_or(0);
+                let at = proto::begin(out, resp::JOBS);
+                let mut s = String::new();
+                match &self.jobs {
+                    Some(j) => j.write_json(&mut s, since),
+                    None => s.push_str("{\"live\":[],\"done\":[]}"),
+                }
+                out.extend_from_slice(s.as_bytes());
+                proto::end(out, at);
+            }
+            req::JOB_SERIES => {
+                let key = proto::read_str16(&mut Reader::new(payload)).map_err(|_| "Corrupt")?;
+                let j = self.jobs.as_ref().ok_or("NoJobs")?;
+                proto::encode_result(out, &j.series(key));
+            }
+            _ => return Err("UnknownRequest"),
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Daemon<'_> {
+    fn drop(&mut self) {
+        self.db.close();
+        if let Some(j) = &mut self.jobs {
+            j.shutdown();
+        }
+        if !self.socket_path.is_empty() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+pub fn main(cfg: &Config) -> io::Result<()> {
+    install_signals();
+    let mut d = Daemon::new(cfg).inspect_err(|e| {
+        if e.kind() == ErrorKind::AddrInUse {
+            elog!("another daemon already uses {}", cfg.data_dir.display());
+        } else {
+            elog!("{e}");
+        }
+    })?;
+    elog!(
+        "daemon on {}: {} series, data in {}, socket {}",
+        d.host,
+        d.series_count(),
+        cfg.data_dir.display(),
+        cfg.socket
+    );
+    d.run()?;
+    elog!(
+        "stopping after {} samples (avg {} us/sample)",
+        d.ticks,
+        if d.ticks > 0 { d.sample_ns_total / d.ticks / 1000 } else { 0 }
+    );
     Ok(())
 }

@@ -127,6 +127,7 @@ fn main() {
         "bench-sample" => status::bench_sample(&args),
         "bench-jobs" => status::bench_jobs(&cfg, &args),
         "fuzz-chunks" => status::fuzz_chunks(&args),
+        "recode" => status::recode(argv.get(2).map(String::as_str).unwrap_or(""), argv.get(3).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
         "fsck" => match status::fsck(&cfg) {
             Ok(0) => Ok(()),
