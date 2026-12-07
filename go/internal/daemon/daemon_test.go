@@ -39,6 +39,8 @@ func newTestDaemon(t *testing.T) (*Daemon, string) {
 	cfg.DataDir = dir
 	cfg.Socket = dir + "/sock"
 	cfg.Jobs = false
+	cfg.Interval = 1
+	cfg.Tiers.Raw.Interval = 1
 	reg := series.NewRegistry()
 	db, err := store.NewDb(dir, cfg.Tiers, reg)
 	if err != nil {
@@ -136,7 +138,7 @@ func TestProtocol(t *testing.T) {
 	}
 	f, err := proto.DecodeResult(p)
 	if err != nil || f.Find("cpu").Scale != 10 || f.Find("cpu").B[10].N != 1 || f.Find("nope").B[0].N != 0 {
-		t.Fatal("query result", err, f.Find("cpu").Scale, f.Find("cpu").B[8:12])
+		t.Fatal("query result", err)
 	}
 	// a malformed frame disconnects the client
 	bad := dial(t, sock)
