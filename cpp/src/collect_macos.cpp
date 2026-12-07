@@ -14,8 +14,8 @@
 // - Thermal pressure via notify(3); battery percent and AC state.
 //
 // Ownership: every CoreFoundation/IOKit/dlopen/notify/Mach resource lives in
-// an RAII handle from darwin_cf.hpp (the Zig version leaks the IOReport
-// subscription, channel dictionaries, HID client and matching CFStrings).
+// an RAII handle from darwin_cf.hpp (Zig releases the same objects by hand in
+// deinit and with defer/errdefer-style flags since fa40716).
 // Members are declared so that the dlopen'd libraries outlive the CF objects
 // their functions created (members are destroyed in reverse order).
 #include <arpa/inet.h>
@@ -271,6 +271,7 @@ std::optional<std::string> sysctl_str(const char* name) {
 }
 
 constexpr uint64_t sat_subu(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
+constexpr uint64_t sat_addu(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
 
 using IfAddrs = std::unique_ptr<ifaddrs, decltype(&freeifaddrs)>;
 IfAddrs get_ifaddrs() {
@@ -432,8 +433,9 @@ MacCollector::MacCollector(Registry& reg) : reg_(reg) {
     // on Apple Silicon the efficiency cores come first
     if (sysctl_int<uint32_t>("hw.nperflevels").value_or(1) > 1)
         n_e_ = std::min<size_t>(sysctl_int<uint32_t>("hw.perflevel1.logicalcpu").value_or(0), ncores_);
-    // (Zig keeps only the first 32 bytes of the brand string; see the report)
-    cpu_name_ = sysctl_str("machdep.cpu.brand_string").value_or("Mac");
+    // as Zig: at most 32 bytes, never cut inside a UTF-8 character (long
+    // Intel brand strings lose their tail in cpu= and gpu.m0=)
+    cpu_name_ = utf8_prefix(sysctl_str("machdep.cpu.brand_string").value_or("Mac"), 32);
     Registry& r = reg;
     id_ = Ids{
         .cpu = r.add("cpu", 10),
@@ -675,7 +677,7 @@ void MacCollector::scan_disks() {
         // physical disks only: skip disk images ("Virtual Interface") and idle readers
         if (nm.empty() || disks_.size() == kMaxDisks || is_virtual(obj.get())) continue;
         auto st = disk_stats(obj.get());
-        if (!st || (*st)[0] + (*st)[1] == 0) continue;
+        if (!st || sat_addu((*st)[0], (*st)[1]) == 0) continue;
         Disk& dk = disks_.emplace_back();
         dk.obj = std::move(obj);
         dk.name = nm;
@@ -710,8 +712,7 @@ std::optional<std::array<uint64_t, 3>> MacCollector::disk_stats(io_object_t obj)
     if (!is_dict(p.get())) return std::nullopt;
     auto d = static_cast<CFDictionaryRef>(p.get());
     auto get = [&](const CF<CFStringRef>& key) { return uint64_t(std::max<int64_t>(dict_i64(d, key.get()).value_or(0), 0)); };
-    // (Zig adds the two times unchecked; counters this large never occur)
-    return std::array<uint64_t, 3>{get(k_.bytes_r), get(k_.bytes_w), get(k_.time_r) + get(k_.time_w)};
+    return std::array<uint64_t, 3>{get(k_.bytes_r), get(k_.bytes_w), sat_addu(get(k_.time_r), get(k_.time_w))};
 }
 
 // ------------------------------------------------------------ sampling
