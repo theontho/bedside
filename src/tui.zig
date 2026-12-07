@@ -1220,6 +1220,10 @@ pub const App = struct {
                 if (f.handle(pfds[3..np]) and app.show_fleet) dirty = true;
                 if (f.tick() and app.show_fleet) dirty = true;
             }
+            if (app.conn != null and app.conn.?.broken) {
+                app.connLost("closed");
+                dirty = true;
+            }
             if (app.conn != null and pfds[2].revents & (c.POLL.IN | c.POLL.HUP) != 0) {
                 var cn = &app.conn.?;
                 // timeout/interrupt: nothing new yet, the liveness check decides
