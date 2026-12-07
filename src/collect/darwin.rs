@@ -129,6 +129,124 @@ unsafe extern "C" {
         opts: u32,
     ) -> CFTypeRef;
     pub fn IORegistryEntryGetChildEntry(e: io_object_t, plane: *const c_char, child: *mut io_object_t) -> kern_return_t;
+    pub fn IORegistryEntryGetName(e: io_object_t, name: *mut c_char) -> kern_return_t;
+    pub fn IOServiceOpen(svc: io_object_t, task: mach_port_t, ty: u32, conn: *mut io_object_t) -> kern_return_t;
+    pub safe fn IOServiceClose(conn: io_object_t) -> kern_return_t;
+    pub fn IOConnectCallStructMethod(
+        conn: io_object_t,
+        sel: u32,
+        input: *const c_void,
+        in_size: usize,
+        output: *mut c_void,
+        out_size: *mut usize,
+    ) -> kern_return_t;
+}
+
+// ---------------------------------------------------------------- SMC
+// AppleSMC user client (no root needed), as used by macmon: open the
+// "AppleSMCKeysEndpoint" service and call selector 2 with SMCKeyData_t.
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SmcKeyData {
+    pub key: u32,
+    /// major, minor, build, reserved, u16 release, 2 pad
+    pub vers: [u8; 8],
+    pub plimit: [u8; 16],
+    pub info_size: u32,
+    pub info_type: u32,
+    pub info_attr: u8,
+    pub _pad0: [u8; 3],
+    pub result: u8,
+    pub status: u8,
+    pub data8: u8,
+    pub _pad1: u8,
+    pub data32: u32,
+    pub bytes: [u8; 32],
+}
+
+const _: () = assert!(std::mem::size_of::<SmcKeyData>() == 80, "SMCKeyData_t must be 80 bytes");
+
+pub const fn fourcc(k: &[u8; 4]) -> u32 {
+    (k[0] as u32) << 24 | (k[1] as u32) << 16 | (k[2] as u32) << 8 | k[3] as u32
+}
+
+/// An open AppleSMC user client, closed on Drop.
+pub struct Smc {
+    conn: io_object_t,
+}
+
+impl Smc {
+    pub fn open() -> Option<Smc> {
+        let mut it: io_object_t = 0;
+        // SAFETY: literal class name; the matching dictionary is consumed by the call.
+        if unsafe { IOServiceGetMatchingServices(0, IOServiceMatching(c"AppleSMC".as_ptr()), &mut it) } != 0 {
+            return None;
+        }
+        let mut found = None;
+        loop {
+            let o = IOIteratorNext(it);
+            if o == 0 {
+                break;
+            }
+            let mut nb = [0 as c_char; 128];
+            // SAFETY: nb is the io_name_t (128 bytes) the call fills.
+            let named = unsafe { IORegistryEntryGetName(o, nb.as_mut_ptr()) } == 0
+                // SAFETY: IORegistryEntryGetName NUL-terminates nb.
+                && unsafe { CStr::from_ptr(nb.as_ptr()) }.to_bytes() == b"AppleSMCKeysEndpoint";
+            if named {
+                let mut conn: io_object_t = 0;
+                // SAFETY: o is a live service; conn is a valid out-pointer.
+                if unsafe { IOServiceOpen(o, mach_task_self(), 0, &mut conn) } == 0 {
+                    found = Some(Smc { conn });
+                }
+                IOObjectRelease(o);
+                break;
+            }
+            IOObjectRelease(o);
+        }
+        IOObjectRelease(it);
+        found
+    }
+
+    fn call(&self, input: &SmcKeyData) -> Option<SmcKeyData> {
+        let mut out = SmcKeyData::default();
+        let mut sz = std::mem::size_of::<SmcKeyData>();
+        // SAFETY: both buffers are SMCKeyData_t-sized; selector 2 is the struct call.
+        let r = unsafe {
+            IOConnectCallStructMethod(
+                self.conn,
+                2,
+                input as *const SmcKeyData as *const c_void,
+                std::mem::size_of::<SmcKeyData>(),
+                &mut out as *mut SmcKeyData as *mut c_void,
+                &mut sz,
+            )
+        };
+        (r == 0 && out.result == 0).then_some(out)
+    }
+
+    /// Key info (size, type) for `key`, or None if the key does not exist.
+    pub fn key_info(&self, key: u32) -> Option<[u32; 2]> {
+        let out = self.call(&SmcKeyData { key, data8: 9, ..Default::default() })?;
+        Some([out.info_size, out.info_type])
+    }
+
+    /// Read a 'flt ' key (little-endian f32). `info` comes from key_info.
+    pub fn read_float(&self, key: u32, info: [u32; 2]) -> Option<f32> {
+        if info[0] != 4 || info[1] != fourcc(b"flt ") {
+            return None;
+        }
+        let out = self.call(&SmcKeyData { key, info_size: info[0], info_type: info[1], data8: 5, ..Default::default() })?;
+        let v = f32::from_le_bytes([out.bytes[0], out.bytes[1], out.bytes[2], out.bytes[3]]);
+        v.is_finite().then_some(v)
+    }
+}
+
+impl Drop for Smc {
+    fn drop(&mut self) {
+        IOServiceClose(self.conn);
+    }
 }
 
 // ---------------------------------------------------------------- CF helpers

@@ -12,6 +12,7 @@
 //! - Temperatures: IOHIDEventSystem sensors (no SMC, no sudo), every 10 s.
 //! - Thermal pressure via notify(3); battery percent and AC state.
 use super::darwin::{self as d, Cf, CFTypeRef, io_object_t};
+use super::fs::Fs;
 use super::{Shared, agent_kind};
 use crate::series::{Registry, Sample};
 use crate::sys::{mono_ns, thread_cpu_ns};
@@ -42,6 +43,8 @@ struct Net {
     index: u32,
     rx: u32,
     tx: u32,
+    rxt: u32,
+    txt: u32,
     prev: Option<(u64, u64)>,
     seen: bool,
 }
@@ -88,10 +91,16 @@ struct Ids {
     cpu_e: u32,
     cpu_p: u32,
     load1: u32,
+    load5: u32,
+    load15: u32,
     mtotal: u32,
     mavail: u32,
     mused: u32,
     mcache: u32,
+    mapp: u32,
+    mwired: u32,
+    mcomp: u32,
+    mfree: u32,
     swtotal: u32,
     swused: u32,
     swin: u32,
@@ -102,6 +111,9 @@ struct Ids {
     /// p.cpu p.gpu p.ane p.dram m0.u, in power_last order
     power: [u32; 5],
     p_sys: u32,
+    p_disp: u32,
+    gmem: u32,
+    gmemt: u32,
     t: [u32; 4],
     batt: u32,
     ac: u32,
@@ -147,6 +159,17 @@ pub struct Mac {
     temps: Option<Temps>,
     temp_last: [Option<f64>; 4],
     batt: io_object_t,
+    fs: Fs,
+    smc: Option<d::Smc>,
+    /// PSTR key info
+    smc_sys: Option<[u32; 2]>,
+    smc_disp_key: u32,
+    /// PDBR / PBwo key info
+    smc_disp: Option<[u32; 2]>,
+    agx: io_object_t,
+    k_perf: Cf,
+    k_gin: Cf,
+    k_galloc: Cf,
     thermal_token: Option<c_int>,
     k: Keys,
     id: Ids,
@@ -167,6 +190,9 @@ impl Drop for Mac {
         }
         if self.batt != 0 {
             d::IOObjectRelease(self.batt);
+        }
+        if self.agx != 0 {
+            d::IOObjectRelease(self.agx);
         }
     }
 }
@@ -191,10 +217,16 @@ impl Mac {
             cpu_e: reg.add("cpu.e", 1),
             cpu_p: reg.add("cpu.p", 1),
             load1: reg.add("load1", 100),
+            load5: reg.add("load5", 100),
+            load15: reg.add("load15", 100),
             mtotal: reg.add("mem.total", 1),
             mavail: reg.add("mem.avail", 1),
             mused: reg.add("mem.used", 1),
             mcache: reg.add("mem.cache", 1),
+            mapp: reg.add("mem.app", 1),
+            mwired: reg.add("mem.wired", 1),
+            mcomp: reg.add("mem.comp", 1),
+            mfree: reg.add("mem.free", 1),
             swtotal: reg.add("swap.total", 1),
             swused: reg.add("swap.used", 1),
             swin: reg.add("swap.in", 1),
@@ -204,6 +236,9 @@ impl Mac {
             ag: [reg.add("ag.claude", 1), reg.add("ag.codex", 1), reg.add("ag.node", 1)],
             power: [reg.add("p.cpu", 10), reg.add("p.gpu", 10), reg.add("p.ane", 10), reg.add("p.dram", 10), 0],
             p_sys: reg.add("p.sys", 10),
+            p_disp: reg.add("p.display", 10),
+            gmem: reg.add("m0.mem", 1),
+            gmemt: reg.add("m0.memt", 1),
             t: [0; 4],
             batt: 0,
             ac: 0,
@@ -255,6 +290,15 @@ impl Mac {
             temps: None,
             temp_last: [None; 4],
             batt: 0,
+            fs: Fs::default(),
+            smc: None,
+            smc_sys: None,
+            smc_disp_key: 0,
+            smc_disp: None,
+            agx: 0,
+            k_perf: d::cfstr("PerformanceStatistics"),
+            k_gin: d::cfstr("In use system memory"),
+            k_galloc: d::cfstr("Alloc system memory"),
             thermal_token: None,
             k,
             id,
@@ -266,6 +310,9 @@ impl Mac {
         m.temps = m.init_temps();
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
         m.batt = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AppleSmartBattery".as_ptr())) };
+        m.init_smc();
+        // SAFETY: literal class name; the matching dictionary is consumed by the call.
+        m.agx = unsafe { d::IOServiceGetMatchingService(0, d::IOServiceMatching(c"AGXAccelerator".as_ptr())) };
         let mut tok: c_int = 0;
         // SAFETY: literal notification name; tok is a valid out-pointer.
         if unsafe { d::notify_register_check(c"com.apple.system.thermalpressurelevel".as_ptr(), &mut tok) } == 0 {
@@ -421,7 +468,9 @@ impl Mac {
             }
             let rx = reg.add(&format!("n.{name}.rx"), 1);
             let tx = reg.add(&format!("n.{name}.tx"), 1);
-            self.nets.push(Net { name, kind, index: e.index, rx, tx, prev: None, seen: true });
+            let rxt = reg.add(&format!("n.{name}.rxtot"), 1);
+            let txt = reg.add(&format!("n.{name}.txtot"), 1);
+            self.nets.push(Net { name, kind, index: e.index, rx, tx, rxt, txt, prev: None, seen: true });
         }
     }
 
@@ -502,9 +551,11 @@ impl Mac {
         self.mark(0, &mut pt);
         self.sample_cpu(s);
         let mut la = [0f64; 3];
-        // SAFETY: la holds 3 doubles; we ask for 1.
-        if unsafe { libc::getloadavg(la.as_mut_ptr(), 1) } == 1 {
+        // SAFETY: la holds 3 doubles.
+        if unsafe { libc::getloadavg(la.as_mut_ptr(), 3) } == 3 {
             s.set_f(self.id.load1, 100, la[0]);
+            s.set_f(self.id.load5, 100, la[1]);
+            s.set_f(self.id.load15, 100, la[2]);
         }
         self.mark(1, &mut pt);
         self.sample_mem(s, dt);
@@ -512,6 +563,7 @@ impl Mac {
         self.sample_net(s, dt);
         self.mark(3, &mut pt);
         self.sample_disk(s, dt);
+        self.fs.sample(reg, s, now_ns);
         self.mark(4, &mut pt);
         // IOReport sampling costs ~4.5 ms of CPU (mostly inside the Energy
         // Model driver), so it runs every 4 s; counters are cumulative, so
@@ -530,6 +582,8 @@ impl Mac {
         self.shared.gpu_w[0] = self.power_last[1];
         self.mark(5, &mut pt);
         self.sample_battery(s);
+        self.sample_smc(s);
+        self.sample_gpu_mem(s);
         self.mark(6, &mut pt);
         if self.last_slow == 0 || now_ns - self.last_slow >= 10 * SEC {
             self.last_slow = now_ns;
@@ -624,6 +678,10 @@ impl Mac {
             s.set(self.id.mused, (used >> 20) as i64);
             s.set(self.id.mavail, (self.mem_total.saturating_sub(used) >> 20) as i64);
             s.set(self.id.mcache, (cache >> 20) as i64);
+            s.set(self.id.mapp, (app >> 20) as i64);
+            s.set(self.id.mwired, (wired >> 20) as i64);
+            s.set(self.id.mcomp, (compressed >> 20) as i64);
+            s.set(self.id.mfree, (((vm.free_count as u64 + vm.speculative_count as u64) * pg) >> 20) as i64);
             if let Some(p) = self.prev_vm
                 && dt > 0.0
             {
@@ -655,6 +713,8 @@ impl Mac {
                     s.set_f(n.tx, 1, sig((e.obytes - po) as f64 / 1024.0 / dt, 2));
                 }
                 n.prev = Some((e.ibytes, e.obytes));
+                s.set(n.rxt, (e.ibytes >> 20) as i64);
+                s.set(n.txt, (e.obytes >> 20) as i64);
             }
         }
     }
@@ -737,11 +797,62 @@ impl Mac {
         self.power_last = [Some(cpu_j / dt), Some(gpu_j / dt), Some(ane_j / dt), Some(dram_j / dt), util];
     }
 
+    /// SMC power keys (as macmon reads them): PSTR = whole-system power,
+    /// PDBR (M1-M4) or PBwo (M5) = built-in display backlight. Both are
+    /// instantaneous watts, read every sample.
+    fn init_smc(&mut self) {
+        let Some(sm) = d::Smc::open() else { return };
+        self.smc_sys = sm.key_info(d::fourcc(b"PSTR"));
+        for k in [b"PDBR", b"PBwo"] {
+            if let Some(inf) = sm.key_info(d::fourcc(k)) {
+                self.smc_disp_key = d::fourcc(k);
+                self.smc_disp = Some(inf);
+                break;
+            }
+        }
+        if self.smc_sys.is_some() || self.smc_disp.is_some() {
+            self.smc = Some(sm);
+        }
+    }
+
+    fn sample_smc(&self, s: &mut Sample) {
+        let Some(sm) = &self.smc else { return };
+        if let Some(inf) = self.smc_sys
+            && let Some(w) = sm.read_float(d::fourcc(b"PSTR"), inf)
+            && w > 0.0
+        {
+            s.set_f(self.id.p_sys, 10, w as f64);
+        }
+        if let Some(inf) = self.smc_disp
+            && let Some(w) = sm.read_float(self.smc_disp_key, inf)
+            && w >= 0.0
+        {
+            s.set_f(self.id.p_disp, 10, w as f64);
+        }
+    }
+
+    /// Unified memory the GPU has in use / has allocated (bytes -> MiB).
+    fn sample_gpu_mem(&self, s: &mut Sample) {
+        if self.agx == 0 {
+            return;
+        }
+        let Some(ps) = d::io_property(self.agx, &self.k_perf) else { return };
+        let (Some(used), Some(alloc)) = (d::dict_i64(ps.ptr(), &self.k_gin), d::dict_i64(ps.ptr(), &self.k_galloc)) else {
+            return;
+        };
+        if used < 0 || alloc <= 0 {
+            return;
+        }
+        s.set(self.id.gmem, used >> 20);
+        s.set(self.id.gmemt, alloc >> 20);
+    }
+
     fn sample_battery(&self, s: &mut Sample) {
         if self.batt == 0 {
             return;
         }
-        if let Some(t) = d::io_property(self.batt, &self.k.telemetry)
+        if self.smc_sys.is_none()
+            && let Some(t) = d::io_property(self.batt, &self.k.telemetry)
             && let Some(mw) = d::dict_i64(t.ptr(), &self.k.sys_load)
             && mw > 0
         {
@@ -815,15 +926,24 @@ impl Mac {
     pub fn info(&self, out: &mut String) {
         use std::fmt::Write as _;
         out.push_str("os=macos\n");
+        self.fs.info(out);
         let _ = write!(out, "cpu={}\ncores={}\n", self.cpu_name, self.ncores);
         if self.n_e > 0 {
             let _ = writeln!(out, "cores.e={}", self.n_e);
+        }
+        if let Some(bt) = d::sysctl_int::<libc::timeval>("kern.boottime")
+            && bt.tv_sec > 0
+        {
+            let _ = writeln!(out, "boot={}", bt.tv_sec);
         }
         if self.ior.is_some() {
             let _ = writeln!(out, "gpu.m0={} GPU", self.cpu_name);
         }
         for n in &self.nets {
             let _ = writeln!(out, "if.{}={}", n.name, n.kind);
+            if let Some(a) = crate::sys::ipv4_of(&n.name) {
+                let _ = writeln!(out, "addr.{}={a}", n.name);
+            }
         }
         if self.ior.is_none() {
             out.push_str("note.power=IOReport unavailable\n");
@@ -1004,11 +1124,14 @@ mod tests {
         assert!(m.shared.dt_s > 2.0);
         let mut info = String::new();
         m.info(&mut info);
-        assert!(info.starts_with("os=macos\ncpu="));
+        assert!(info.starts_with("os=macos\nfs.root=/\n"), "{info}");
+        assert!(info.contains("\ncpu=") && info.contains("\nboot="), "{info}");
+        assert!(get("fs.root.size").is_some() && get("mem.app").is_some());
         // registration order matches vitals
         let names: Vec<&str> = (0..reg.count() as u32).map(|i| reg.get(i).name.as_str()).collect();
-        assert_eq!(&names[..8], ["cpu", "cpu.usr", "cpu.sys", "cpu.nice", "cpu.e", "cpu.p", "load1", "mem.total"]);
-        assert_eq!(names[33], "c.0");
+        assert_eq!(&names[..10], ["cpu", "cpu.usr", "cpu.sys", "cpu.nice", "cpu.e", "cpu.p", "load1", "load5", "load15", "mem.total"]);
+        assert_eq!(&names[13..17], ["mem.app", "mem.wired", "mem.comp", "mem.free"]);
+        assert_eq!(names[42], "c.0");
     }
 
     /// Throwaway comparison against `vitals-zig bench-sample`:
