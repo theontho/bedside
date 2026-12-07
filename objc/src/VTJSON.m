@@ -3,7 +3,7 @@
 id VTJSONParse(NSData *data) {
     if (!data.length) return nil;
     NSError *err = nil;
-    id v = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingFragmentsAllowed error:&err];
+    id v = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingAllowFragments error:&err];
     return err ? nil : v;
 }
 

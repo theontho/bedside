@@ -479,6 +479,7 @@ static void setNonblock(int fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONB
               (unsigned long long)(_ticks ? _sampleNsTotal / _ticks / 1000 : 0));
     [_db sync];
     [_db close];
+    _jobs = nil; // the tracker saves live.state and flushes open blocks when released
     [_plug stop];
     for (size_t i = 0; i < _nlisten; i++) close(_listenFds[i]);
     [_clients removeAllObjects];

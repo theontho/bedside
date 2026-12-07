@@ -429,7 +429,7 @@ int VTCmdSummary(VTConfig *cfg, NSString *host, NSString *sinceArg, BOOL asJson)
 
 // ------------------------------------------------------------ jobs
 
-@interface VTJobRow : NSObject {
+@interface VTReportJobRow : NSObject {
 @public
     NSString *key;
     size_t count, live;
@@ -437,7 +437,7 @@ int VTCmdSummary(VTConfig *cfg, NSString *host, NSString *sinceArg, BOOL asJson)
 }
 @end
 
-@implementation VTJobRow
+@implementation VTReportJobRow
 @end
 
 static NSString *dur(double sIn) {
@@ -498,8 +498,8 @@ int VTCmdJobs(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *by, B
         VTErr(@"vitals: SyntaxError\n");
         return 1;
     }
-    NSMutableArray<VTJobRow *> *rows = [NSMutableArray array];
-    NSMutableDictionary<NSString *, VTJobRow *> *byKey = [NSMutableDictionary dictionary];
+    NSMutableArray<VTReportJobRow *> *rows = [NSMutableArray array];
+    NSMutableDictionary<NSString *, VTReportJobRow *> *byKey = [NSMutableDictionary dictionary];
     NSArray *parts = @[ @"live", @"done" ];
     for (NSUInteger part = 0; part < 2; part++) {
         NSArray *arr = v[parts[part]];
@@ -507,9 +507,9 @@ int VTCmdJobs(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *by, B
         for (NSDictionary *o in arr) {
             if (![o isKindOfClass:[NSDictionary class]]) continue;
             NSString *key = VTJSONStr(o[keyField ?: @"lease"]);
-            VTJobRow *r = keyField ? byKey[key] : nil;
+            VTReportJobRow *r = keyField ? byKey[key] : nil;
             if (!r) {
-                r = [VTJobRow new];
+                r = [VTReportJobRow new];
                 NSString *label = VTJSONStr(o[@"label"]);
                 r->key = (!keyField && label.length) ? label : key;
                 [rows addObject:r];
@@ -532,7 +532,7 @@ int VTCmdJobs(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *by, B
     }
     // stable sort by energy, descending (NSArray's sort is stable with NSSortStable)
     [rows sortWithOptions:NSSortStable
-          usingComparator:^NSComparisonResult(VTJobRow *a, VTJobRow *b) {
+          usingComparator:^NSComparisonResult(VTReportJobRow *a, VTReportJobRow *b) {
               return a->wh > b->wh ? NSOrderedAscending : a->wh < b->wh ? NSOrderedDescending : NSOrderedSame;
           }];
     double price = 0;
@@ -542,7 +542,7 @@ int VTCmdJobs(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *by, B
     if (asJson) {
         VTOutC("[");
         for (NSUInteger i = 0; i < rows.count; i++) {
-            VTJobRow *r = rows[i];
+            VTReportJobRow *r = rows[i];
             if (i > 0) VTOutC(",");
             VTOutC("{\"key\":");
             jsonStr(r->key);
@@ -560,7 +560,7 @@ int VTCmdJobs(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *by, B
                                          src.conn ? "" : " (finished jobs only)"]);
         VTOutC(CF(b, "%-30s %4s %8s %13s %5s %15s %7s %6s %9s %8s\n", keyField ? keyField.UTF8String : "job", "n", "wall",
                   "core-h used/res", "p95", "mem peak/res", "vram", "gpu-h", "energy", "cost"));
-        for (VTJobRow *r in rows) {
+        for (VTReportJobRow *r in rows) {
             NSString *k = r->key.length ? r->key : @"(none)";
             NSString *cb = [NSString stringWithFormat:@"%s/%s", z(r->usedCoreS / 3600, 1), z(r->resCoreS / 3600, 1)];
             NSString *mb = [NSString stringWithFormat:@"%@/%@", bytesH(r->memPeak), r->resMem > 0 ? bytesH(r->resMem) : @"-"];
