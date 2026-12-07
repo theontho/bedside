@@ -10,7 +10,9 @@ import (
 )
 
 // ProcScanner reads every process for the process panel, on demand (see
-// procs.zig): rates are deltas against the previous scan. Names, users and
+// procs.zig): rates are deltas against the previous scan, over the time
+// between the two scans. Hosts with many processes scan less often (see
+// procs.NextPeriod). Names, users and
 // command lines are looked up only for the rows sent.
 type ProcScanner struct {
 	list       []procs.Proc
@@ -18,8 +20,12 @@ type ProcScanner struct {
 	LastNs     uint64
 	windowS    float64
 	unreadable int
+	// PeriodNs is the scan period chosen from the last scan's process count
+	// (procs.NextPeriod)
+	PeriodNs uint64
 	users      map[uint32]string
 	energyEst  bool
+	root       string // Linux: the proc root ("/proc"; a fake one in tests)
 	os         procOS // per-OS state
 }
 
@@ -41,18 +47,47 @@ type ProcOpts struct {
 	Args bool // send command lines
 }
 
-func NewProcScanner() *ProcScanner {
-	s := &ProcScanner{prev: map[int32]procPrev{}, next: map[int32]procPrev{}, users: map[uint32]string{}, energyEst: sys.IsLinux}
+func NewProcScanner() *ProcScanner { return newProcScannerAt("/proc") }
+
+func newProcScannerAt(root string) *ProcScanner {
+	s := &ProcScanner{root: root, prev: map[int32]procPrev{}, next: map[int32]procPrev{}, users: map[uint32]string{}, energyEst: sys.IsLinux, PeriodNs: procs.PeriodSmallNs}
 	s.initOS()
 	return s
 }
 
 // Reset forgets previous readings (a scan after a long pause would average
-// rates over the whole pause).
+// rates over the whole pause). The period is kept: it follows the host's
+// process count, not the client.
 func (s *ProcScanner) Reset() {
 	s.closeFds(s.prev)
 	clear(s.prev)
 	s.LastNs = 0
+	s.windowS = 0
+}
+
+// WindowS is the time the last scan's rates are over (0: no rates).
+func (s *ProcScanner) WindowS() float64 { return s.windowS }
+
+// PeriodNow is the time from the last scan to the next one. A scan without
+// rates (the first after a pause) is followed by one at the short period, so
+// a client that just opened the box sees rates as soon as on a small host.
+func (s *ProcScanner) PeriodNow() uint64 {
+	if s.windowS == 0 {
+		return procs.PeriodSmallNs
+	}
+	return s.PeriodNs
+}
+
+// Due says a scan is due at nowNs (slackNs: how early a periodic caller may be).
+func (s *ProcScanner) Due(nowNs, slackNs uint64) bool {
+	if s.LastNs == 0 {
+		return true
+	}
+	el := uint64(0)
+	if nowNs > s.LastNs {
+		el = nowNs - s.LastNs
+	}
+	return el+slackNs >= s.PeriodNow()
 }
 
 // Keys are the sort keys this host can answer.
@@ -95,6 +130,7 @@ func (s *ProcScanner) Scan(nowNs uint64, cpuW float64, haveW bool) {
 	s.prev, s.next = s.next, s.prev
 	s.windowS = dt
 	s.LastNs = nowNs
+	s.PeriodNs = procs.NextPeriod(s.PeriodNs, len(s.list)+s.unreadable)
 	s.afterScan(nowNs)
 }
 
@@ -121,7 +157,7 @@ func (s *ProcScanner) Write(out *codec.Buf, o ProcOpts) {
 	}
 	out.String("sort=" + procs.KeyName(o.Key) + "\nkeys=" + s.KeysText() + "\nenergy=" + energy +
 		"\nprocs=" + strconv.Itoa(len(s.list)+s.unreadable) + "\nunreadable=" + strconv.Itoa(s.unreadable) +
-		"\nwindow=" + sys.ZF(s.windowS, 2) + "\n\n")
+		"\nwindow=" + sys.ZF(s.windowS, 2) + "\ninterval=" + strconv.FormatUint(s.PeriodNs/1e9, 10) + "\n\n")
 	for _, i := range procs.TopN(s.list, o.Key, min(o.N, 500)) {
 		p := &s.list[i]
 		user, args := s.details(p, o.Args)

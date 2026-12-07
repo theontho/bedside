@@ -255,3 +255,31 @@ func BenchmarkDecode5MB(b *testing.B) {
 		}
 	}
 }
+
+// Zig's zig-fixes3 fixture: python lzma.compress(text, check=CHECK_CRC32,
+// preset=0), one LZMA chunk with its data at bytes 30..85.
+func TestLZMAEndCode(t *testing.T) {
+	text := "#ht1 host=t\n#cols t,cpu/10\n#rows 4\n1796600000,1\n1,2\n1,2\n1,2\n"
+	good, _ := hex.DecodeString("fd377a585a0000016922de36020021010c0000008f98419ce0003b00365d00119a0a8310454aa1c6894a9ec32ca1cf9deaf00d6fde5965c17fa6277bb7a101c430f4502c8490f15652b9a918490d41e0041d682000000000f115ef7e00014e3c27ab13619042990d010000000001595a")
+	got, err := DecodeFirst(good, 1<<20)
+	if err != nil || string(got) != text {
+		t.Fatalf("good: %q %v", got, err)
+	}
+	// the last data byte 0x00 -> 0x01: decodes the same text, but the range
+	// coder ends at code != 0 (liblzma, xz and Python reject it)
+	bad := bytes.Clone(good)
+	bad[84] ^= 0x01
+	if _, err := DecodeFirst(bad, 1<<20); err == nil {
+		t.Fatal("byte 84 flipped: decoded")
+	}
+	// every one of the 440 single-bit flips of the LZMA data is rejected
+	for i := 30; i < 85; i++ {
+		for bit := 0; bit < 8; bit++ {
+			y := bytes.Clone(good)
+			y[i] ^= 1 << bit
+			if _, err := DecodeFirst(y, 1<<20); err == nil {
+				t.Errorf("flip %d.%d decoded", i, bit)
+			}
+		}
+	}
+}

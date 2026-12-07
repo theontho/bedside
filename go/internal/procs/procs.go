@@ -276,6 +276,9 @@ type Header struct {
 	Procs      int
 	Unreadable int
 	Window     float64
+	// Interval is the seconds between the daemon's scans (0: not sent, an
+	// older daemon)
+	Interval float64
 }
 
 // Row is one parsed row.
@@ -346,6 +349,8 @@ func Parse(text string, max int) (Header, []Row) {
 			h.Unreadable = atoiU(v)
 		case "window":
 			h.Window = optNum(v).V
+		case "interval":
+			h.Interval = optNum(v).V
 		}
 	}
 	var rows []Row
@@ -439,4 +444,64 @@ func utf8Prefix(s string, max int) string {
 		n--
 	}
 	return s[:n]
+}
+
+// ---------------------------------------------------------------- scan period
+
+// How often to scan while a client wants process data. A scan costs about
+// the same per process (mostly the kernel generating /proc/<pid>/stat), so a
+// host with many processes scans half as often: every 2 s up to about 1,000
+// processes, every 4 s above. The choice is made from the last scan's count
+// (processes seen, unreadable ones included) with hysteresis so it does not
+// flap: 2 s -> 4 s above LargeAbove, 4 s -> 2 s below SmallBelow. Rates are
+// always over the actual time between the two scans.
+const (
+	PeriodSmallNs uint64 = 2e9
+	PeriodLargeNs uint64 = 4e9
+	LargeAbove           = 1100
+	SmallBelow           = 900
+)
+
+// NextPeriod is the period after a scan that saw n processes, from the
+// current one.
+func NextPeriod(cur uint64, n int) uint64 {
+	if cur == PeriodLargeNs {
+		if n < SmallBelow {
+			return PeriodSmallNs
+		}
+		return PeriodLargeNs
+	}
+	if n > LargeAbove {
+		return PeriodLargeNs
+	}
+	return PeriodSmallNs
+}
+
+// PowerMean is the mean CPU package power over a scan window, for the Linux
+// energy split: the caller adds each sample taken since the last scan and
+// takes the mean at the next one, so a 4 s window splits 4 s of power, not
+// the last second's.
+type PowerMean struct {
+	sum float64
+	n   uint32
+}
+
+// Add adds one sample (ok false or not finite: ignored).
+func (m *PowerMean) Add(w float64, ok bool) {
+	if !ok || math.IsNaN(w) || math.IsInf(w, 0) {
+		return
+	}
+	m.sum += w
+	m.n++
+}
+
+// Take is the mean since the last Take (the fallback when nothing was
+// added); it clears.
+func (m *PowerMean) Take(fw float64, fok bool) (float64, bool) {
+	r, ok := fw, fok
+	if m.n > 0 {
+		r, ok = m.sum/float64(m.n), true
+	}
+	*m = PowerMean{}
+	return r, ok
 }

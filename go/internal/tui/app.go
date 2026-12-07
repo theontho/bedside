@@ -14,6 +14,7 @@ import (
 	"vitals/internal/codec"
 	"vitals/internal/collect"
 	"vitals/internal/config"
+	"vitals/internal/procs"
 	"vitals/internal/proto"
 	"vitals/internal/series"
 	"vitals/internal/sys"
@@ -47,6 +48,8 @@ type local struct {
 	col    collect.Collector
 	sample series.Sample
 	procs  *collect.ProcScanner
+	// CPU package power since the last process scan (energy split)
+	procsW procs.PowerMean
 }
 
 type zoomData struct {
@@ -401,7 +404,10 @@ func (a *App) localPanels() {
 	if !cpuW.ok {
 		cpuW = a.dir.get("p.apu.cpu")
 	}
-	a.pv.localRefresh(l.procs, l.col, &l.sample, cpuW)
+	if a.pv.wantProcs {
+		l.procsW.Add(cpuW.v, cpuW.ok)
+	}
+	a.pv.localRefresh(l.procs, &l.procsW, l.col, &l.sample, cpuW)
 }
 
 // rlook reads one bucket of a result frame.

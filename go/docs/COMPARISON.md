@@ -71,8 +71,9 @@ bytes, lease line at 256, duplicate fleet hosts, reconnect states).
 Zig behaviour found by the xz sweep: Zig's LZMA decoder does not require the
 range coder to end with `code == 0`. liblzma, `xz` and Python's `lzma` reject
 such streams as corrupt; Zig accepts them. 31 of about 4,100 bit-flipped
-variants differed because Go had followed liblzma. Go now matches Zig, with a
-comment, so imports agree.
+variants differed because Go had followed liblzma. Go then matched Zig. Zig
+added the check in zig-fixes3 (an LZMA chunk whose range coder does not end
+at `code == 0` is `PATH: ReadFailed`), and Go has it again.
 
 ### Go friction in this round
 

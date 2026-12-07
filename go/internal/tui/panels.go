@@ -69,11 +69,19 @@ func (p *pvState) onSensors(payload []byte) {
 func (p *pvState) wantRows() int { return min(maxProcRows, max(40, p.scroll+p.visible+20)) }
 
 // maybeRequest asks the daemon for what the visible boxes show: processes
-// every sampling interval (at least 2 s), sensors every 5 s.
+// every sampling interval, at least 2 s and at least the daemon's scan
+// interval (interval= in the P header: 4 s on hosts with many processes),
+// sensors every 5 s.
 func (p *pvState) maybeRequest(cn *fconn, info *Info, intervalS uint32) {
 	now := sys.MonoNs()
 	// the first answer after a pause has no rates (window=0): ask again in 1 s
-	every := uint64(max(intervalS, 2)) * 1_000_000_000
+	// (the daemon rescans at most every interval s, so asking faster gains
+	// nothing)
+	scanS := uint64(0)
+	if p.hdr.Interval >= 1 && p.hdr.Interval <= 60 {
+		scanS = uint64(p.hdr.Interval)
+	}
+	every := max(uint64(intervalS), 2, scanS) * 1_000_000_000
 	if p.haveProcs && p.hdr.Window == 0 {
 		every = 1_000_000_000
 	}
@@ -94,15 +102,26 @@ func (p *pvState) maybeRequest(cn *fconn, info *Info, intervalS uint32) {
 
 // localRefresh: the standalone TUI's answers from an in-process scanner and
 // collector.
-func (p *pvState) localRefresh(sc *collect.ProcScanner, col collect.Collector, sample *series.Sample, cpuW opt) {
+func (p *pvState) localRefresh(sc *collect.ProcScanner, pw *procs.PowerMean, col collect.Collector, sample *series.Sample, cpuW opt) {
 	var b codec.Buf
 	if p.wantProcs {
 		if p.key == procs.KeyNet {
 			sc.WantNet(sys.MonoNs())
 		}
-		sc.Scan(sys.MonoNs(), cpuW.v, cpuW.ok)
-		sc.Write(&b, collect.ProcOpts{Key: p.key, N: p.wantRows()})
-		p.onProcs(b.B)
+		// every refresh on small hosts (as before); at the long period on
+		// hosts with many processes, re-sorting the last scan in between
+		// when the key or the scroll position changed
+		now0 := sys.MonoNs()
+		scan := sc.PeriodNs <= procs.PeriodSmallNs || sc.WindowS() == 0 || sc.Due(now0, 100_000_000)
+		if scan {
+			w, ok := pw.Take(cpuW.v, cpuW.ok)
+			sc.Scan(now0, w, ok)
+		}
+		if scan || p.pReqNs == 0 {
+			p.pReqNs = now0
+			sc.Write(&b, collect.ProcOpts{Key: p.key, N: p.wantRows()})
+			p.onProcs(b.B)
+		}
 	}
 	now := sys.MonoNs()
 	if p.wantSensors && (p.sReqNs == 0 || now-min(now, p.sReqNs) >= 5_000_000_000) {

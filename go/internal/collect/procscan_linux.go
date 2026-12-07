@@ -88,7 +88,7 @@ func readProcFile(path string, buf []byte) ([]byte, bool) {
 func (s *ProcScanner) scanOS(dt, cpuW float64, haveW bool) {
 	var totalDticks uint64
 	var buf [1024]byte
-	for _, name := range sys.ListDir("/proc") {
+	for _, name := range sys.ListDir(s.root) {
 		if name == "" || name[0] < '0' || name[0] > '9' {
 			continue
 		}
@@ -115,7 +115,7 @@ func (s *ProcScanner) scanOS(dt, cpuW float64, haveW bool) {
 			}
 		}
 		if !haveText {
-			f, err := syscall.Open("/proc/"+name+"/stat", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+			f, err := syscall.Open(s.root+"/"+name+"/stat", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 			if err != nil {
 				continue
 			}
@@ -163,7 +163,7 @@ func (s *ProcScanner) scanOS(dt, cpuW float64, haveW bool) {
 			}
 		} else if !(same && old.ioDenied) {
 			var ib [512]byte
-			if t, ok := readProcFile("/proc/"+name+"/io", ib[:]); ok {
+			if t, ok := readProcFile(s.root+"/"+name+"/io", ib[:]); ok {
 				if r, w, ok := procs.ParseIo(t); ok {
 					np.rd, np.wr, np.hasIo = r, w, true
 					if same && dt > 0 && old.hasIo {
@@ -198,14 +198,14 @@ func (s *ProcScanner) scanOS(dt, cpuW float64, haveW bool) {
 func (s *ProcScanner) details(p *procs.Proc, wantArgs bool) (string, string) {
 	user, args := "", ""
 	var sb [2048]byte
-	if t, ok := readProcFile("/proc/"+strconv.Itoa(int(p.Pid))+"/status", sb[:]); ok {
+	if t, ok := readProcFile(s.root+"/"+strconv.Itoa(int(p.Pid))+"/status", sb[:]); ok {
 		if uid, ok := procs.ParseStatusUID(t); ok {
 			user = s.userName(uid)
 		}
 	}
 	if wantArgs {
 		var cb [512]byte
-		if t, ok := readProcFile("/proc/"+strconv.Itoa(int(p.Pid))+"/cmdline", cb[:]); ok {
+		if t, ok := readProcFile(s.root+"/"+strconv.Itoa(int(p.Pid))+"/cmdline", cb[:]); ok {
 			args = procs.Cmdline(t, 512)
 		}
 	}
