@@ -346,7 +346,7 @@ static void scan_chip(hwmon_t *h, const char *hw) {
             if (sensors_hwmon_file(files[fi - 1], &pk, &pn) && pk == SK_POWER && pn == num) continue;
         }
         char fp[600];
-        snprintf(fp, sizeof fp, "%s/%s", dir, f);
+        if ((size_t)snprintf(fp, sizeof fp, "%s/%s", dir, f) >= sizeof fp) continue;
         int fd = open(fp, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
         sitem_t it;
