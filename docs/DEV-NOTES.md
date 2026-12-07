@@ -105,6 +105,43 @@ Where the memory goes on gpu-box:
 - What remains resident is mostly libc, libnvidia-ml text and one hour of
   open raw columns: 74 series × 3600 × 4 bytes is about 1 MB.
 
+### btop view and the December collectors
+
+Measured after the btop view, the new collectors (load5/15, CPU MHz,
+per-core temperatures, boot time, net totals, swap as a disk, Linux memory
+split) and the per-host TUI cache landed. TUI rows are a 160×50 pty for
+120 s on the local daemon, release builds; daemon rows are process CPU
+time over 600 s.
+
+| | classic TUI | btop TUI | daemon CPU | daemon RSS |
+|---|---|---|---|---|
+| gpu-box (1 s) | 0.045%, 5.7 MB | 0.054%, 5.7 MB | 0.15% | 14.0 MB (5.4 MB anonymous) |
+| nas (1 s) | 0.042%, 5.5 MB | 0.049%, 5.6 MB | 0.10% | 32.1 MB (24.7 MB anonymous, see below) |
+| mac (2 s) | 0.021%, 8.3 MB | 0.023%, 8.4 MB | 0.21% | 12.5 MB |
+
+The btop view costs about 10 to 20% more TUI CPU than classic (more cells
+change per frame: braille graphs, per-cell gradient colours) and writes
+1.4 to 2× the bytes; both stay far under the 1% target. Gradient colours
+are quantized to 1/200 steps and the frame is diffed per cell, so a frame
+is one SGR per colour change. `vitals bench-sample` puts the mac collector
+at about 0.63 ms CPU per sample (IOReport 0.2 ms, battery 0.2 ms); on
+gpu-box the new collectors were within noise of the previous build (0.9
+to 1.2 ms vs 1.4 ms per sample under load). CPU MHz is read every 5 s
+from `scaling_cur_freq`, per-core temperatures only where coretemp labels
+them, totals and boot time are one parse of files already read.
+
+The nas daemon's 24.7 MB anonymous memory is one 18.9 MB mapping made by
+`libcuda` during `nvmlInit`: the NVIDIA libraries are installed but there
+is no NVIDIA GPU, init fails, and the page-out done after a successful
+init (see above) never runs. Not changed here.
+
+The TUI keeps up to 10 hosts' state for `[cache] ttl` (default 15 min):
+a directory, values and about 2.4 KB per graphed series per host (60 to
+90 series), so a few hundred KB for three hosts. No daemon-side cache was
+added: the daemon appends every sampled series to the store each
+interval, so nothing it samples is "ephemeral"; info keys are re-sent on
+connect and jobs persist on their own.
+
 ## Storage size
 
 Measured from sealed chunks with `vitals chunk-stats` (gpu-box under load):
