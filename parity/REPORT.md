@@ -841,6 +841,53 @@ identical for both, and another showed it for Odin only, so it is timing,
 not a change. Every other row is as before. Ports that still drop long
 status messages (Nim, C, C++) will now differ on `host-unknown`.
 
+## Rust copies zig-fixes2 (branch rust-fixes2, 7 December 2026, Rust only)
+
+The eight rules of "Fixes on branch zig-fixes2", in vitals-rs:
+
+| rule | change |
+|---|---|
+| 1 top process | `str_prefix(ucut(name, 32), 32)`: 32 characters, then at most 32 bytes on a character boundary (was 32 characters, up to 128 bytes). |
+| 2 status line | `set_status` goes through `fmt_cut(STATUS_MAX = 512)`: a longer message keeps its first 509 bytes on a boundary and "…" (Rust kept the whole string). |
+| 3 lease / GROUP N | `fmt_cut(256, …)` and `fmt_cut(32, …)` instead of `sf!` (cut at the buffer size with no "…"). |
+| 4 duplicates | `mark_dups` already ran over every host after each read; a hidden host now also drops a pending connect, a lookup and a scheduled reconnect. |
+| 5 procs in classic | `State::draw` clears `want_procs`/`want_sensors` before every frame (a loading screen in btop kept the previous frame's flags; the sort keys then acted). |
+| 6 header < 35 cols | name title first at 0, then the other titles after the name column. |
+| 7 xz | `xz_text` walks the container as Zig's xzText (lzma-rs's raw LZMA2 decoder for the data, `raw_decoder` feature): block header CRC32/reserved bits/sizes, CRC32/CRC64/SHA-256 block checks (hand-written CRC64 and SHA-256), index, footer; bytes after the footer ignored. lzma-rs had rejected every SHA-256 archive and any trailing bytes, and accepted a chunk whose range coder's first byte is not 0 or whose packed size is wrong (now checked from the chunk headers). Errors are Zig's names (`EndOfStream`, `NotXzStream`, `WrongChecksum`, `ReadFailed`). |
+| 8 CSV memory | already linear (`Vec::push`); test added. |
+
+Also found by `cpp/tests/compare-import.py` and fixed: decompressed text with
+invalid UTF-8 (stored garbage before the header) made the whole file
+`Corrupt` where Zig imports it (now replaced, as Zig only fails the lines it is
+on); archive integers are read as Zig's `parseInt` (sign, `_` between digits)
+with its error names `InvalidCharacter`/`Overflow` instead of `Corrupt`; CSV
+rows over 512 fields are skipped as in Zig.
+
+Tests: the Zig tests ported (`fmt_cut…`, status cut, top name 32 bytes,
+duplicates in 4 arrival orders, leaving btop stops requests, header below 35
+columns, xz every cut/every bit flip/changed data byte/stream-header names
+over the same five archives, CSV memory) plus CRC64/SHA-256 vectors and Zig
+integer errors; the top-name and header tests fail without the fix. `cargo
+test`: 149 passed on mac and lin-big-omarchy.
+
+Verification (release builds against the installed vitals-zig bbb632a):
+
+- `parity/run.sh --quick vitals-zig <new vitals-rs>`: every row identical/ok
+  on mac and lin-big-omarchy (flags incl. host-unknown).
+- import (`cpp/tests/compare-import.py`): 300 random corpora on mac and 200
+  on lin-big-omarchy with valid, truncated and mutated archives: all
+  identical (stdout, rc, every chunk file); before the fixes 35 of 150
+  differed.
+- dumps: the parity fakes at 14 sizes of 20-40 columns × 3 hosts × 3
+  privacy levels (btop and classic), fleets with duplicate hosts at 4 sizes
+  × 3 privacy levels, long socket paths and host names at 80-600 columns:
+  identical; process-box headers at 20-40 columns against a scratch vitals-zig
+  daemon (the fakes have no processes): identical; a 900-column "cannot
+  connect" status for a 600-byte path is now cut exactly as Zig's (the old
+  build showed it whole).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
