@@ -1,13 +1,13 @@
-/* .xz / LZMA2 decoder (see xz.h). It follows Zig 0.17's std.compress.xz and
- * std.compress.lzma2 step by step, including what they do not check:
- * - the block check (CRC32/CRC64/SHA-256) is skipped, not verified;
- * - the dictionary size property is ignored (the whole block is the window);
- * - index records and the footer's stream flags are not compared;
- * - a stream cut off inside a block's check field ends the text before that
- *   block instead of failing (Reader.allocRemaining sees EndOfStream);
- * - bytes after the stream footer are ignored.
- * Every error after the stream header is ReadFailed, as allocRemaining
- * reports it. */
+/* .xz / LZMA2 decoder (see xz.h). The LZMA2/LZMA data follows Zig 0.17's
+ * std.compress.lzma2 step by step (the dictionary size property is ignored:
+ * the whole block is the window). The container follows Zig's own
+ * import.zig xzText/xzBody, which verifies everything std.compress.xz did
+ * not: each block header's CRC32, reserved flag bits and declared sizes;
+ * each block's check (CRC32, CRC64 or SHA-256 of its text); the index (one
+ * record per block with its unpadded and uncompressed sizes, zero padding,
+ * CRC32); the footer (CRC32, backward size, the header's stream flags,
+ * "YZ"). Any failure or cut after the stream header is ReadFailed; bytes
+ * after the footer are ignored. */
 #include "xz.h"
 
 #include <stdlib.h>
@@ -382,129 +382,210 @@ static long long lzma2_block(lzma_t *d, xin_t *r) {
     return (long long)(r->pos - start);
 }
 
-/* ------------------------------------------------------------ container */
+/* ------------------------------------------------------------ checks */
 
-enum { BLK_OK, BLK_END, BLK_ERR };
-
-static int read_block(lzma_t *d, xin_t *r) {
-    if (r->pos >= r->n) return BLK_ERR;
-    size_t first = r->p[r->pos];
-    if (first == 0) return BLK_END;
-    size_t hs = first * 4;
-    if (r->n - r->pos < hs) return BLK_ERR;
-    size_t hstart = r->pos++;
-    uint8_t flags;
-    if (take(r, &flags)) return BLK_ERR;
-    if (flags & 3) return BLK_ERR; /* more than one filter */
-    uint64_t packed = 0, unpacked = 0, v;
-    bool has_packed = flags & 0x40, has_unpacked = flags & 0x80;
-    if (has_packed && take_leb(r, &packed)) return BLK_ERR;
-    if (has_unpacked && take_leb(r, &unpacked)) return BLK_ERR;
-    if (take_leb(r, &v) || v != 0x21) return BLK_ERR;
-    if (take_leb(r, &v) || v != 1) return BLK_ERR;
-    uint8_t prop;
-    if (take(r, &prop)) return BLK_ERR;
-    size_t actual = r->pos - hstart;
-    if (actual > hs) return BLK_ERR;
-    for (size_t i = actual; i < hs; i++) {
-        uint8_t z;
-        if (take(r, &z) || z != 0) return BLK_ERR;
+/* CRC-64/XZ (ECMA-182, reflected), the xz CRC64 check */
+static uint64_t crc64(const uint8_t *p, size_t n) {
+    static uint64_t table[256];
+    static bool ready;
+    if (!ready) {
+        for (uint64_t i = 0; i < 256; i++) {
+            uint64_t c = i;
+            for (int k = 0; k < 8; k++) c = (c & 1) ? 0xC96C5795D7870F42ull ^ (c >> 1) : c >> 1;
+            table[i] = c;
+        }
+        ready = true;
     }
-    if (r->n - r->pos < 4) return BLK_ERR;
-    if (crc32(r->p + hstart, hs) != le32(r->p + r->pos)) return BLK_ERR;
-    r->pos += 4;
-    size_t before = d->out->len;
-    long long got = lzma2_block(d, r);
-    if (got < 0) return BLK_ERR;
-    if (has_packed && packed != (uint64_t)got) return BLK_ERR;
-    if (has_unpacked && unpacked != d->out->len - before) return BLK_ERR;
-    size_t pad = (4 - ((hs + (size_t)got) % 4)) % 4;
-    if (r->n - r->pos < pad) return BLK_ERR;
-    for (size_t i = 0; i < pad; i++)
-        if (r->p[r->pos + i]) return BLK_ERR;
-    r->pos += pad;
-    return BLK_OK;
+    uint64_t c = ~(uint64_t)0;
+    for (size_t i = 0; i < n; i++) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return ~c;
 }
 
-/* countLeb128: fill(8) first, so fewer than 8 bytes left is an error */
-static int count_leb(xin_t *r, uint64_t *v, uint64_t *counter, buf_t *hashed) {
-    if (r->n - r->pos < 8) return -1;
-    size_t s = r->pos;
-    if (take_leb(r, v)) return -1;
-    buf_bytes(hashed, r->p + s, r->pos - s);
-    *counter += r->pos - s;
+static uint32_t rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+
+static void sha256_block(uint32_t h[8], const uint8_t *p) {
+    static const uint32_t k[64] = {
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
+    uint32_t w[64];
+    for (size_t i = 0; i < 16; i++)
+        w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
+    for (size_t i = 16; i < 64; i++) {
+        uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+    for (size_t i = 0; i < 64; i++) {
+        uint32_t t1 = hh + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + k[i] + w[i];
+        uint32_t t2 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c));
+        hh = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = c;
+        c = b;
+        b = a;
+        a = t1 + t2;
+    }
+    h[0] += a, h[1] += b, h[2] += c, h[3] += d, h[4] += e, h[5] += f, h[6] += g, h[7] += hh;
+}
+
+/* SHA-256 (FIPS 180-4), the xz SHA-256 check */
+static void sha256(const uint8_t *p, size_t n, uint8_t out[32]) {
+    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    uint64_t bits = (uint64_t)n * 8;
+    for (; n >= 64; n -= 64, p += 64) sha256_block(h, p);
+    uint8_t tail[128] = {0};
+    if (n) memcpy(tail, p, n);
+    tail[n] = 0x80;
+    size_t tl = n + 9 <= 64 ? 64 : 128;
+    for (size_t i = 0; i < 8; i++) tail[tl - 1 - i] = (uint8_t)(bits >> (8 * i));
+    sha256_block(h, tail);
+    if (tl == 128) sha256_block(h, tail + 64);
+    for (size_t i = 0; i < 8; i++)
+        for (size_t j = 0; j < 4; j++) out[4 * i + j] = (uint8_t)(h[i] >> (24 - 8 * j));
+}
+
+static uint64_t le64(const uint8_t *p) { return (uint64_t)le32(p) | (uint64_t)le32(p + 4) << 32; }
+
+/* ------------------------------------------------------------ container */
+
+/* One block (its first byte, the header size, is not 0): its text appended
+ * to d->out, then its padding and check verified. 0 with the block's
+ * unpadded size (header + data + check) in *unpadded, or -1. */
+static int read_block(lzma_t *d, xin_t *r, uint8_t check, size_t check_len, uint64_t *unpadded) {
+    size_t hsize = ((size_t)r->p[r->pos] + 1) * 4;
+    if (r->n - r->pos < hsize) return -1;
+    const uint8_t *hdr = r->p + r->pos;
+    r->pos += hsize;
+    if (crc32(hdr, hsize - 4) != le32(hdr + hsize - 4)) return -1;
+    /* the header's fields, read from the header alone (CRC32 excluded) */
+    xin_t hr = {hdr, hsize - 4, 1};
+    uint8_t flags, prop;
+    if (take(&hr, &flags)) return -1;
+    if (flags & 0x3C) return -1; /* reserved bits */
+    if (flags & 0x03) return -1; /* more than one filter */
+    uint64_t packed = 0, unpacked = 0, v;
+    bool has_packed = flags & 0x40, has_unpacked = flags & 0x80;
+    if (has_packed && take_leb(&hr, &packed)) return -1;
+    if (has_unpacked && take_leb(&hr, &unpacked)) return -1;
+    if (take_leb(&hr, &v) || v != 0x21) return -1; /* LZMA2 only */
+    if (take_leb(&hr, &v) || v != 1) return -1;
+    if (take(&hr, &prop)) return -1; /* dictionary size: the whole block is the window */
+    for (size_t i = hr.pos; i < hr.n; i++)
+        if (hdr[i]) return -1;
+
+    size_t before = d->out->len;
+    long long got = lzma2_block(d, r);
+    if (got < 0) return -1;
+    const uint8_t *data = d->out->p + before;
+    size_t dlen = d->out->len - before;
+    if (has_packed && packed != (uint64_t)got) return -1;
+    if (has_unpacked && unpacked != dlen) return -1;
+    size_t pad = (4 - (hsize + (size_t)got) % 4) % 4;
+    if (r->n - r->pos < pad) return -1;
+    for (size_t i = 0; i < pad; i++)
+        if (r->p[r->pos + i]) return -1;
+    r->pos += pad;
+    if (r->n - r->pos < check_len) return -1;
+    const uint8_t *want = r->p + r->pos;
+    r->pos += check_len;
+    bool ok = true;
+    if (check == 0x01) {
+        ok = crc32(data, dlen) == le32(want);
+    } else if (check == 0x04) {
+        ok = crc64(data, dlen) == le64(want);
+    } else if (check == 0x0A) {
+        uint8_t h[32];
+        sha256(data, dlen, h);
+        ok = !memcmp(h, want, 32);
+    }
+    if (!ok) return -1;
+    *unpadded = (uint64_t)hsize + (uint64_t)got + check_len;
     return 0;
 }
 
-static int finish(xin_t *r, size_t blocks) {
-    buf_t h = {0};
-    int rc = -1;
-    uint64_t counter = 1, count, x;
-    buf_byte(&h, 0);
-    r->pos++;
-    if (count_leb(r, &count, &counter, &h) || count != blocks) goto out;
-    for (uint64_t i = 0; i < count; i++)
-        if (count_leb(r, &x, &counter, &h) || count_leb(r, &x, &counter, &h)) goto out;
-    size_t pad = (size_t)((4 - counter % 4) % 4);
-    if (r->n - r->pos < pad) goto out;
+/* The index (one record per block: unpadded and uncompressed size, zero
+ * padding, CRC32), then the stream footer (CRC32, backward size, the
+ * header's stream flags, "YZ"). */
+static int finish(xin_t *r, const uint64_t *recs, size_t blocks) {
+    size_t istart = r->pos;
+    r->pos++; /* the index indicator (0) */
+    uint64_t count, x;
+    if (take_leb(r, &count) || count != blocks) return -1;
+    for (size_t i = 0; i < blocks; i++) {
+        if (take_leb(r, &x) || x != recs[2 * i]) return -1;
+        if (take_leb(r, &x) || x != recs[2 * i + 1]) return -1;
+    }
+    size_t pad = (4 - (r->pos - istart) % 4) % 4;
+    if (r->n - r->pos < pad) return -1;
     for (size_t i = 0; i < pad; i++)
-        if (r->p[r->pos + i]) goto out;
-    buf_bytes(&h, r->p + r->pos, pad);
+        if (r->p[r->pos + i]) return -1;
     r->pos += pad;
-    if (r->n - r->pos < 4 || crc32(h.p, h.len) != le32(r->p + r->pos)) goto out;
+    size_t index_size = r->pos - istart;
+    if (r->n - r->pos < 4 || crc32(r->p + istart, index_size) != le32(r->p + r->pos)) return -1;
     r->pos += 4;
-    uint64_t index_size = counter + pad + 4;
-    if (r->n - r->pos < 4) goto out;
-    uint32_t declared = le32(r->p + r->pos);
-    r->pos += 4;
-    if (r->n - r->pos < 6 || crc32(r->p + r->pos, 6) != declared) goto out;
-    uint64_t backward = ((uint64_t)le32(r->p + r->pos) + 1) * 4;
-    r->pos += 4;
-    if (backward != index_size) goto out;
-    r->pos += 2;
-    if (r->n - r->pos < 2 || r->p[r->pos] != 'Y' || r->p[r->pos + 1] != 'Z') goto out;
-    r->pos += 2;
-    rc = 0;
+    if (r->n - r->pos < 12) return -1;
+    const uint8_t *foot = r->p + r->pos;
+    r->pos += 12;
+    if (crc32(foot + 4, 6) != le32(foot)) return -1;
+    if (((uint64_t)le32(foot + 4) + 1) * 4 != (uint64_t)index_size + 4) return -1;
+    if (memcmp(foot + 8, r->p + 6, 2) || foot[10] != 'Y' || foot[11] != 'Z') return -1;
+    return 0;
+}
+
+/* Everything after the stream header (import.zig xzBody). */
+static int body(const uint8_t *in, size_t n, buf_t *out) {
+    /* stream flags: a zero byte, then the check type in the low 4 bits */
+    if (in[6] != 0 || (in[7] & 0xF0)) return -1;
+    uint8_t check = in[7];
+    size_t check_len = check == 0x00 ? 0 : check == 0x01 ? 4 : check == 0x04 ? 8 : check == 0x0A ? 32 : SIZE_MAX;
+    if (check_len == SIZE_MAX) return -1;
+    xin_t r = {in, n, 12};
+    lzma_t *d = xcalloc(1, sizeof *d);
+    d->out = out;
+    /* per block: unpadded size, uncompressed size */
+    uint64_t *recs = NULL;
+    size_t blocks = 0, cap = 0;
+    int rc = -1;
+    for (;;) {
+        if (r.pos >= r.n) goto out;
+        if (r.p[r.pos] == 0) break; /* the index */
+        size_t before = out->len;
+        uint64_t unpadded;
+        if (read_block(d, &r, check, check_len, &unpadded)) goto out;
+        if (blocks == cap) {
+            cap = cap ? cap * 2 : 8;
+            recs = xrealloc(recs, cap * 2 * sizeof *recs);
+        }
+        recs[2 * blocks] = unpadded;
+        recs[2 * blocks + 1] = out->len - before;
+        blocks++;
+    }
+    rc = finish(&r, recs, blocks);
 out:
-    buf_free(&h);
+    free(recs);
+    free(d);
     return rc;
 }
 
 int xz_decode(const uint8_t *in, size_t n, buf_t *out, const char **err) {
     static const uint8_t magic[6] = {0xFD, '7', 'z', 'X', 'Z', 0};
-    xin_t r = {in, n, 0};
     if (n < 6) return *err = "EndOfStream", -1;
     if (memcmp(in, magic, 6)) return *err = "NotXzStream", -1;
     if (n < 12) return *err = "EndOfStream", -1;
     if (crc32(in + 6, 2) != le32(in + 8)) return *err = "WrongChecksum", -1;
-    unsigned check = in[7] & 0x0F;
-    r.pos = 12;
-    size_t base = out->len, blocks = 0;
-    lzma_t *d = xcalloc(1, sizeof *d);
-    d->out = out;
-    int rc = -1;
-    *err = "ReadFailed";
-    for (;;) {
-        size_t block_start = out->len;
-        int b = read_block(d, &r);
-        if (b == BLK_ERR) break;
-        if (b == BLK_END) {
-            if (finish(&r, blocks) == 0) rc = 0;
-            break;
-        }
-        size_t csize = check == 0 ? 0 : check == 1 ? 4 : check == 4 ? 8 : check == 0x0A ? 32 : SIZE_MAX;
-        if (csize == SIZE_MAX) break;
-        if (r.n - r.pos < csize) {
-            /* allocRemaining ends quietly; this block's text never left the
-             * reader's buffer */
-            out->len = block_start;
-            rc = 0;
-            break;
-        }
-        r.pos += csize;
-        blocks++;
+    size_t base = out->len;
+    if (body(in, n, out)) {
+        out->len = base;
+        return *err = "ReadFailed", -1;
     }
-    free(d);
-    if (rc) out->len = base;
-    return rc;
+    return 0;
 }

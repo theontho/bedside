@@ -194,10 +194,11 @@ void jobs_draw(jobsview_t *v, screen_t *s, const char *host, bool connected, int
     for (size_t k = 0; k < v->n_live; k++) {
         jrow_t *r = &v->live[k];
         if (y + 2 >= s->h) break;
-        char lb[256];
+        char lb[257];
         scr_text(s, 0, y, row_name(r), st_bold(), name_w);
         size_t x = name_w + 1;
-        scr_text(s, x, y, fmtb(lb, sizeof lb, "%s %s", r->as, r->lease), st_dim(), w > x ? w - x : 0);
+        fmt_cut(lb, sizeof lb - 1, "%s %s", r->as, r->lease);
+        scr_text(s, x, y, lb, st_dim(), w > x ? w - x : 0);
         char db[32];
         const char *wall = dur(db, sizeof db, r->wall);
         if (w > strlen(wall)) scr_text(s, w - strlen(wall), y, wall, st_dim(), strlen(wall));

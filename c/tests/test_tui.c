@@ -588,7 +588,7 @@ TEST(tui_fleet_hides_duplicate_host_names) {
     const char inf[] = "host=MacBookPro\n";
     info_set(&f->hosts[0].info, inf, sizeof inf - 1);
     info_set(&f->hosts[1].info, inf, sizeof inf - 1);
-    fleet_mark_dup(f, &f->hosts[1]);
+    fleet_mark_dups(f);
     CHECK(!f->hosts[0].dup && f->hosts[1].dup);
     fleet_free(f);
 }
@@ -1626,4 +1626,206 @@ TEST(fleet_footer_counts_hosts_past_the_ones_it_can_show) {
     scr_free(&s);
     fleet_free(f);
     free(hosts);
+}
+
+/* ------------------------------------------------------------ zig-fixes2 */
+
+static char *repeat(const char *s, size_t n) {
+    size_t l = strlen(s);
+    char *o = xmalloc(l * n + 1);
+    for (size_t i = 0; i < n; i++) memcpy(o + i * l, s, l);
+    o[l * n] = 0;
+    return o;
+}
+
+/* sys.zig "fmtCut keeps what fits and ends a cut text with an ellipsis" */
+TEST(tui_fmt_cut_keeps_what_fits_and_ends_a_cut_text_with_an_ellipsis) {
+    char b[11];
+    CHECK_EQ(fmt_cut(b, 10, "%s %d", "abc", 12), 6);
+    CHECK_STR(b, "abc 12");
+    fmt_cut(b, 10, "%s", "0123456789"); /* exactly full */
+    CHECK_STR(b, "0123456789");
+    fmt_cut(b, 10, "%s", "0123456789a");
+    CHECK_STR(b, "0123456…");
+    /* never inside a character: "é" (2 bytes) would straddle byte 7 */
+    fmt_cut(b, 10, "abcdef%s", "ééé");
+    CHECK_STR(b, "abcdef…");
+    fmt_cut(b, 10, "%s", "€€€€");
+    CHECK_STR(b, "€€…");
+    char t[3];
+    CHECK_EQ(fmt_cut(t, 2, "abc"), 1);
+    CHECK_STR(t, "a");
+    /* bytes, NULs included */
+    CHECK_EQ(cut_text(b, 10, "0123456789ab", 12), 10);
+    CHECK_STR(b, "0123456…");
+}
+
+/* tui.zig "a status message too long for its buffer is cut with an
+ * ellipsis, not dropped" (regression Z6/RC2: messages of 128+ bytes were
+ * dropped, so "cannot connect to …" never showed for a long address) */
+TEST(tui_a_long_status_message_is_cut_with_an_ellipsis_not_dropped) {
+    app_t *app = fake_app(false);
+    char *d = repeat("d", 120);
+    char addr[400];
+    snprintf(addr, sizeof addr, "/private/var/folders/xy/%s/T/vitals-parity/host-unknown/vitals.sock", d);
+    app_set_status(app, "cannot connect to %s (%s); retrying in %ds (r now)", "nope", addr, 1);
+    CHECK(app->status_len > 128);
+    CHECK(starts_with(app->status_msg, "cannot connect to nope (/private"));
+    CHECK(ends_with(app->status_msg, "retrying in 1s (r now)"));
+    char *lng = repeat("€", 300);
+    app_set_status(app, "cannot connect to %s", lng);
+    CHECK(app->status_len <= STATUS_MAX && app->status_len > STATUS_MAX - 6);
+    CHECK_EQ(strlen(app->status_msg), app->status_len);
+    CHECK(ends_with(app->status_msg, "€…"));
+    for (size_t i = strlen("cannot connect to "); i < app->status_len;) { /* whole euro signs, then "…" */
+        CHECK((uint8_t)app->status_msg[i] == 0xE2);
+        i += 3;
+        CHECK(i <= app->status_len);
+    }
+    /* the fleet footer shows it whole */
+    fleet_t *f = fleet_new((host_t[]){{"local", "/x"}}, 1);
+    screen_t s = {0};
+    scr_resize(&s, 600, 40);
+    scr_clear(&s);
+    app_set_status(app, "cannot connect to nope (%s%s); retrying", addr, addr); /* over 255 bytes */
+    fleet_draw(f, &s, app->status_msg, app->status_len, NULL);
+    bool shown = screen_has(&s, "host-unknown/vitals.sock); retrying");
+    if (!shown)
+        for (size_t y = 0; y < s.h; y++) {
+            char rb[4096];
+            fprintf(stderr, "  |%.200s|\n", screen_row(&s, y, rb));
+        }
+    CHECK(shown);
+    scr_free(&s);
+    fleet_free(f);
+    free(lng);
+    free(d);
+    free_app(app);
+}
+
+/* fleet.zig "the top process name is cut to 32 bytes on a character
+ * boundary" (regression RC1: 32 characters were copied into top_name) */
+TEST(fleet_the_top_process_name_is_cut_to_32_bytes_on_a_character_boundary) {
+    fleet_t *f = fleet_new((host_t[]){{"local", "/x"}}, 1);
+    fhost_t *h = &f->hosts[0];
+    struct {
+        const char *ch;
+        size_t n;
+        const char *tail;
+        size_t want_n;
+        const char *want_tail;
+    } cases[] = {
+        {"Ä", 20, "", 16, ""},          /* 2-byte: 32 bytes exactly */
+        {"€", 20, "", 10, ""},          /* 3-byte: 30, not 33 */
+        {"\U0001F600", 9, "", 8, ""},        /* 4-byte: 32 */
+        {"a", 40, "", 32, ""},               /* ASCII */
+        {"x", 31, "Ä", 31, ""},         /* a character straddling byte 32 */
+        {"short ", 1, "Ä", 1, "Ä"}, /* short: whole */
+    };
+    for (size_t c = 0; c < ARRAY_LEN(cases); c++) {
+        char *name = repeat(cases[c].ch, cases[c].n), *want = repeat(cases[c].ch, cases[c].want_n);
+        char p[512], w[256];
+        int pl = snprintf(p, sizeof p, "sort=cpu\n\n1\troot\t50\t\t\t\t\t\t\t%s%s\t\n", name, cases[c].tail);
+        snprintf(w, sizeof w, "%s%s", want, cases[c].want_tail);
+        fleet_on_frame(f, h, 'P', (const uint8_t *)p, (size_t)pl);
+        CHECK_STR(h->top_name, w);
+        CHECK_EQ(h->top_len, strlen(w));
+        free(name);
+        free(want);
+    }
+    fleet_free(f);
+}
+
+/* fleet.zig "duplicate hosts do not depend on which info frame arrives
+ * first" (regression RC3: the later entry answering first left both) */
+TEST(fleet_duplicate_hosts_do_not_depend_on_which_info_frame_arrives_first) {
+    signal(SIGPIPE, SIG_IGN);
+    static const size_t orders[4][3] = {{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}};
+    static const char *names[3] = {"host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"};
+    for (size_t o = 0; o < 4; o++) {
+        fleet_t *f = fleet_new((host_t[]){{"local", "/x"}, {"mac", "/y"}, {"other", "/z"}}, 3);
+        int peers[3];
+        for (size_t i = 0; i < 3; i++) {
+            int fds[2];
+            CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+            fleet_established(&f->hosts[i], fds[0]);
+            peers[i] = fds[1];
+        }
+        /* a reconnect in progress on the duplicate is dropped too */
+        int pend[2];
+        CHECK(pipe(pend) == 0);
+        close(pend[1]);
+        for (size_t k = 0; k < 3; k++) {
+            size_t i = orders[o][k];
+            if (k == 0 && i == 1) f->hosts[1].pend_fd = pend[0];
+            fleet_on_frame(f, &f->hosts[i], 'I', (const uint8_t *)names[i], strlen(names[i]));
+        }
+        CHECK(!f->hosts[0].dup && f->hosts[1].dup && !f->hosts[2].dup);
+        CHECK(!f->hosts[1].has_conn && f->hosts[1].pend_fd < 0);
+        CHECK(f->hosts[0].has_conn && f->hosts[2].has_conn);
+        if (f->hosts[1].pend_fd < 0 && orders[o][0] != 1) close(pend[0]);
+        fleet_free(f);
+        for (size_t i = 0; i < 3; i++) close(peers[i]);
+    }
+}
+
+/* btop.zig "leaving the btop view stops the process and sensor requests" */
+TEST(tui_leaving_the_btop_view_stops_the_process_and_sensor_requests) {
+    app_t *app = fake_app(false);
+    fake_panels(app);
+    scr_resize(&app->scr, 200, 55);
+    app_draw(app);
+    CHECK(app->pv.want_procs && app->pv.want_sensors);
+    app->style = STYLE_CLASSIC;
+    app_draw(app);
+    CHECK(!app->pv.want_procs && !app->pv.want_sensors);
+    /* the sort keys do nothing in the classic view */
+    int before = app->pv.key;
+    keys(app, "m");
+    CHECK_EQ(app->pv.key, before);
+    app->style = STYLE_BTOP;
+    app_draw(app);
+    CHECK(app->pv.want_procs);
+    app->show_jobs = true;
+    app_draw(app);
+    CHECK(!app->pv.want_procs && !app->pv.want_sensors);
+    app->show_jobs = false;
+    /* `o` hides the boxes */
+    app->panels_flip = true;
+    app_draw(app);
+    CHECK(!app->pv.want_procs && !app->pv.want_sensors);
+    app->panels_flip = false;
+    app_draw(app);
+    CHECK(app->pv.want_procs);
+    /* too small to draw anything */
+    scr_resize(&app->scr, 10, 1);
+    app_draw(app);
+    CHECK(!app->pv.want_procs && !app->pv.want_sensors);
+    free_app(app);
+}
+
+/* btop.zig "process box below 35 columns: the header lines up with the
+ * rows" (regression: the titles were drawn from x = 0, then "Program" over
+ * them) */
+TEST(tui_process_box_below_35_columns_the_header_lines_up_with_the_rows) {
+    app_t *app = fake_app(false);
+    fake_panels(app);
+    static const size_t widths[] = {22, 28, 30, 34, 36, 40, 60};
+    char hb[1024], rb[1024];
+    for (size_t k = 0; k < ARRAY_LEN(widths); k++) {
+        size_t w = widths[k];
+        scr_resize(&app->scr, w, 12);
+        scr_clear(&app->scr);
+        btop_proc_box(app, (rect_t){0, 0, w, 12});
+        const char *head = screen_row(&app->scr, 1, hb);
+        const char *row = screen_row(&app->scr, 2, rb);
+        /* fake_panels' first row: cpu 99.5, name sshd-session */
+        const char *hc = strstr(head, "Cpu%"), *rc = strstr(row, "99.5");
+        const char *hp = strstr(head, "Program"), *rp = strstr(row, "sshd-session");
+        CHECK(hc && rc && hp && rp);
+        if (!(hc && rc && hp && rp)) continue;
+        CHECK_EQ(ulenn(head, (size_t)(hc - head)), ulenn(row, (size_t)(rc - row)));
+        CHECK_EQ(ulenn(head, (size_t)(hp - head)), ulenn(row, (size_t)(rp - row)));
+    }
+    free_app(app);
 }

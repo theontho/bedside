@@ -1371,6 +1371,35 @@ then copied into a 32-byte buffer. A daemon sending 40 × "é" crashed the
 fleet with "index out of bounds: index 64, len 32", reproduced against the
 fdc513f build. zig-fixes2 fixed the same bug independently (RC1).
 
+## C copies zig-fixes2
+
+vitals-c (branch c-fixes2) copies rules 1–8 of "Fixes on branch
+zig-fixes2" (rule 8 held already: CSV columns double). `src/xz.c` now
+verifies the xz container as Zig's `xzText` does (it had copied std's
+skipped checks and the quiet end inside a check field on purpose), with its
+own CRC64 and SHA-256. Rule 1 fixed a real overrun: 32 characters of a
+multibyte top-process name were copied into the 33-byte `top_name`. The
+status line kept nothing at 128+ bytes; the fleet footer copied at most 255
+bytes of it; the privacy-2 sensor label cut the group name at 23 bytes. The
+Zig regression tests are ported (`tests/test_import.c`, `tests/test_tui.c`);
+the xz one fails against the old decoder.
+
+| check (Mac unless named) | result |
+|---|---|
+| unit tests, ASan + UBSan | Mac 128, lin-big-omarchy 127: all pass; `make check` clean (gcc -Werror on Linux) |
+| `parity/run.sh --quick vitals-zig vitals-c` | identical / ok in every row; `flags` identical (`host-unknown`) |
+| `--dump` with long socket paths (10–600 characters), btop/classic/jobs, 80x24 to 900x20 | 60/60 byte-identical |
+| process header lines vs vitals-zig, widths 22–60 × 5 modes | 95/95 identical |
+| import vs vitals-zig: `cpp/tests/compare-import.py` (200 Mac + 100 lin-big-omarchy cases), every prefix and byte flip of the five Zig test archives (1,129 cases) | identical |
+| libFuzzer xz decode (ASan + UBSan, lin-big-omarchy, 4 × 600 s); xz differential against Zig main's `xzText` (seeds, corpus, every prefix and 3 bit flips per byte) | 10.2 M runs, no reports; 34,910/34,910 identical |
+
+Not identical: `--dump` against the long-running Zig daemons differs in a
+few history graph cells (and per-core values next to them) on both hosts.
+The installed (pre-round) vitals-c gives the same output as the new one, so
+this is older than this round; the harness's fresh daemons match. Masked,
+117 of 170 host views and 12 of 18 duplicate-host fleet views are identical,
+the rest differ only there.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

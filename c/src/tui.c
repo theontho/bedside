@@ -52,6 +52,44 @@ const char *fmtb(char *buf, size_t cap, const char *fmt, ...) {
     return buf;
 }
 
+/* buf holds the first max bytes of a longer text: cut it as fmt_cut does */
+static size_t cut_full(char *buf, size_t max) {
+    size_t keep;
+    if (max < 3) {
+        keep = utf8_prefix(buf, max, max > 0 ? max - 1 : 0);
+    } else {
+        keep = utf8_prefix(buf, max, max - 3);
+        memcpy(buf + keep, "\xe2\x80\xa6", 3);
+        keep += 3;
+    }
+    buf[keep] = 0;
+    return keep;
+}
+
+size_t cut_text(char *buf, size_t max, const char *s, size_t len) {
+    size_t n = len < max ? len : max;
+    memcpy(buf, s, n);
+    buf[n] = 0;
+    return len <= max ? len : cut_full(buf, max);
+}
+
+size_t vfmt_cut(char *buf, size_t max, const char *fmt, va_list ap) {
+    int n = vsnprintf(buf, max + 1, fmt, ap);
+    if (n < 0) {
+        buf[0] = 0;
+        return 0;
+    }
+    return (size_t)n <= max ? (size_t)n : cut_full(buf, max);
+}
+
+size_t fmt_cut(char *buf, size_t max, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    size_t n = vfmt_cut(buf, max, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
 /* Compact binary size: 7.1G, 512M, 660B. */
 const char *human(char *buf, size_t cap, double n, const char *suffix) {
     static const char *units[] = {"B", "K", "M", "G", "T"};
@@ -626,9 +664,9 @@ static bool restore_host(app_t *app, size_t i, int64_t *saved) {
 void app_set_status(app_t *app, const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int n = vsnprintf(app->status_msg, sizeof app->status_msg, fmt, ap);
+    /* cut, not dropped: "cannot connect to …" must show for a long address */
+    app->status_len = vfmt_cut(app->status_msg, STATUS_MAX, fmt, ap);
     va_end(ap);
-    app->status_len = n < 0 || (size_t)n >= sizeof app->status_msg ? 0 : (size_t)n;
 }
 
 /* Swap the shown state to host_i (save the old host's, restore the new
@@ -1329,6 +1367,10 @@ void app_draw(app_t *app) {
     app->vmax = 0;
     app->vpage = 0;
     app->procs_on_screen = false;
+    /* the boxes drawn below ask again: none shown (classic, jobs, fleet,
+     * `o`, too small) means no process or sensor requests */
+    app->pv.want_procs = false;
+    app->pv.want_sensors = false;
     bool tiny = app->style == STYLE_BTOP && !app->show_jobs ? (s->w < 16 || s->h < 2) : (s->w < 20 || s->h < 5);
     if (tiny) {
         scr_text(s, 0, 0, "vitals: too small", st_dim(), s->w);

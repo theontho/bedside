@@ -1,7 +1,7 @@
 /* .xz (LZMA2) decoder for import-host-telemetry, written to accept and reject
- * exactly what Zig 0.17's std.compress.xz.Decompress does through
- * Reader.allocRemaining (import.zig xzText), so both binaries print the same
- * lines for the same archives. */
+ * exactly what Zig's import.zig xzText does (its own verified container
+ * around std.compress.lzma2), so both binaries print the same lines for the
+ * same archives. */
 #ifndef VITALS_XZ_H
 #define VITALS_XZ_H
 

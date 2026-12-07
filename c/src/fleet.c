@@ -358,21 +358,32 @@ static void on_result(fhost_t *h, const uint8_t *payload, size_t len) {
     rframe_free(&r);
 }
 
-void fleet_mark_dup(fleet_t *f, fhost_t *h) {
-    const char *name = info_get(&h->info, "host");
-    if (!name) return;
+/* Hide every host that reports the same name as an earlier, visible one.
+ * Run over all hosts after each info frame, so the earlier entry wins
+ * whichever host answers first. */
+void fleet_mark_dups(fleet_t *f) {
     for (size_t i = 0; i < f->n; i++) {
-        fhost_t *o = &f->hosts[i];
-        if (o == h) break;
-        if (o->dup) continue;
-        const char *on = info_get(&o->info, "host");
-        if (!on) continue;
-        if (!strcmp(on, name)) {
+        fhost_t *h = &f->hosts[i];
+        if (h->dup) continue;
+        const char *name = info_get(&h->info, "host");
+        if (!name) continue;
+        for (size_t j = 0; j < i; j++) {
+            fhost_t *o = &f->hosts[j];
+            if (o->dup) continue;
+            const char *on = info_get(&o->info, "host");
+            if (!on || strcmp(on, name) != 0) continue;
+            /* hidden for good: drop its connection, and a reconnect in
+             * progress (its info is kept from the last connection) */
             h->dup = true;
             if (h->has_conn) conn_close(&h->conn);
             h->has_conn = false;
+            if (h->pend_fd >= 0) close(h->pend_fd);
+            h->pend_fd = -1;
+            if (h->res) res_abandon(h->res);
+            h->res = NULL;
+            h->reconnect_at_ns = 0;
             h->state = FS_IDLE;
-            return;
+            break;
         }
     }
 }
@@ -420,7 +431,9 @@ static void on_top(fhost_t *h, const uint8_t *p, size_t len) {
         h->top_len = 0;
         return;
     }
-    size_t n = ucut(row.name.p, row.name.n, 32);
+    /* 32 characters, then at most 32 bytes ending on a character boundary
+     * (a daemon other than ours may send any name) */
+    size_t n = utf8_prefix(row.name.p, ucut(row.name.p, row.name.n, 32), 32);
     memcpy(h->top_name, row.name.p, n);
     h->top_name[n] = 0;
     h->top_len = n;
@@ -428,30 +441,33 @@ static void on_top(fhost_t *h, const uint8_t *p, size_t len) {
     h->top_cpu = row.cpu;
 }
 
+void fleet_on_frame(fleet_t *f, fhost_t *h, uint8_t ty, const uint8_t *p, size_t n) {
+    switch (ty) {
+    case 'D':
+        on_directory(h, p, n);
+        if (!h->prefilled) prefill(h);
+        break;
+    case 'L': on_live(h, p, n); break;
+    case 'R': on_result(h, p, n); break;
+    case 'P': on_top(h, p, n); break;
+    case 'I': {
+        info_set(&h->info, (const char *)p, n);
+        double iv = info_num(&h->info, "interval");
+        /* Zig 4b59f09: @intFromFloat(@max(1, iv)) panics on huge values */
+        if (has(iv)) h->interval_s = iv >= 3600 ? 3600 : iv < 1 ? 1 : (uint32_t)iv;
+        /* a duplicate's connection is closed: drain's loop ends */
+        fleet_mark_dups(f);
+        break;
+    }
+    default: break;
+    }
+}
+
 static void drain(fleet_t *f, fhost_t *h) {
     uint8_t ty;
     const uint8_t *p;
     size_t n;
-    while (h->has_conn && conn_poll(&h->conn, &ty, &p, &n) == 1) {
-        switch (ty) {
-        case 'D':
-            on_directory(h, p, n);
-            if (!h->prefilled) prefill(h);
-            break;
-        case 'L': on_live(h, p, n); break;
-        case 'R': on_result(h, p, n); break;
-        case 'P': on_top(h, p, n); break;
-        case 'I': {
-            info_set(&h->info, (const char *)p, n);
-            double iv = info_num(&h->info, "interval");
-            /* Zig 4b59f09: @intFromFloat(@max(1, iv)) panics on huge values */
-            if (has(iv)) h->interval_s = iv >= 3600 ? 3600 : iv < 1 ? 1 : (uint32_t)iv;
-            fleet_mark_dup(f, h);
-            break;
-        }
-        default: break;
-        }
-    }
+    while (h->has_conn && conn_poll(&h->conn, &ty, &p, &n) == 1) fleet_on_frame(f, h, ty, p, n);
 }
 
 bool fleet_handle(fleet_t *f, const struct pollfd *pfds, size_t n) {
@@ -1085,7 +1101,7 @@ void fleet_draw(fleet_t *f, screen_t *s, const char *status, size_t status_len, 
         if (up > 0) fmtb(ab, sizeof ab, "▲ %zu more", up);
         if (down > 0) fmtb(bb, sizeof bb, "▼ %zu more", down);
         if (status_len > 0) {
-            char sm[256];
+            char sm[STATUS_MAX + 1];
             size_t sl = status_len < sizeof sm - 1 ? status_len : sizeof sm - 1;
             memcpy(sm, status, sl);
             sm[sl] = 0;

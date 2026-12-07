@@ -1850,7 +1850,7 @@ static void proc_name(reg_t in, size_t x, size_t y, size_t w, const prow_t *row,
 /* The process box: a header row and one row per process, sorted by the
  * chosen key; the sort keys the host offers are tags in the top border, the
  * scroll position in the bottom one. */
-static void proc_box(app_t *app, rect_t r) {
+void btop_proc_box(app_t *app, rect_t r) {
     screen_t *s = &app->scr;
     pview_t *pv = &app->pv;
     pv->want_procs = true;
@@ -1941,17 +1941,23 @@ static void proc_box(app_t *app, rect_t r) {
     for (size_t i = 0; i < 7; i++)
         if (want[i].on) fixed += want[i].w;
     size_t name_w = subz(W, fixed);
-    /* header row */
+    /* header row, laid out as the rows are: without the pid column the
+     * name comes first */
     {
         size_t x = 0;
         style_t hs = title_st();
+        const char *prog = g_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program";
+        if (!want[0].on) {
+            g_text(in, 0, 0, prog, hs);
+            x = name_w;
+        }
         for (size_t i = 0; i < 7; i++) {
             if (!want[i].on) continue;
             int c = want[i].c;
             if (c == COL_PID) {
                 g_text_r(in, x + want[i].w - 1, 0, "Pid", hs);
                 x += want[i].w;
-                g_text(in, x, 0, g_privacy == 0 && any_args && name_w >= 18 ? "Program  Command" : "Program", hs);
+                g_text(in, x, 0, prog, hs);
                 x += name_w;
                 continue;
             }
@@ -1966,8 +1972,6 @@ static void proc_box(app_t *app, rect_t r) {
             else g_text_r(in, x + want[i].w, 0, label, is_sort_col(c, pv->key) ? hi_st() : hs);
             x += want[i].w;
         }
-        /* no pid column: the name header starts at 0 */
-        if (!want[0].on) g_text(in, 0, 0, "Program", hs);
     }
     /* rows */
     for (size_t y = 1, ri = pv->scroll; y < H && ri < pv->nrows; y++, ri++) {
@@ -2234,15 +2238,19 @@ static void sensors_box(app_t *app, rect_t r) {
             }
             reg_t gg = g_sub(in, cx * cw, 0, cw - 1, in.r.h);
             const sentry_t *ent = &pv->ents[pick[k]];
-            char vb[24], nb[32];
+            char vb[24], nb[33];
             const char *val = unit_text(vb, sizeof vb, ent);
             str_t label = ent->label;
             if (g_privacy >= 2) {
-                char gn[24];
-                size_t gl = sp->name.n < sizeof gn - 1 ? sp->name.n : sizeof gn - 1;
-                memcpy(gn, sp->name.p, gl);
-                gn[gl] = 0;
-                label = str_c(fmtb(nb, sizeof nb, "%s %zu", gn, k + 1));
+                /* "NAME N" (the name may hold any byte): its first 33
+                 * bytes are enough to cut it to 32 */
+                char tb[64], num[24];
+                size_t numl = (size_t)snprintf(num, sizeof num, " %zu", k + 1);
+                size_t hl = minz(sp->name.n, 33);
+                memcpy(tb, sp->name.p, hl);
+                memcpy(tb + hl, num, minz(numl, sizeof tb - hl));
+                size_t nl = cut_text(nb, sizeof nb - 1, tb, sp->name.n + numl);
+                label = (str_t){nb, nl};
             }
             size_t room = subz(gg.r.w, ulen(val) + 1);
             g_cut(gg, 0, cy, label, room, plain);
@@ -2340,7 +2348,7 @@ static void draw_boxes(app_t *app, bplan_t p, const power_t *pw) {
     if (p.disks.h > 0) disk_box(app, p.disks);
     if (p.net.h > 0) net_box(app, p.net);
     if (p.power.h > 0) power_box(app, p.power, pw);
-    if (p.procs.h > 0) proc_box(app, p.procs);
+    if (p.procs.h > 0) btop_proc_box(app, p.procs);
     if (p.sensors.h > 0) sensors_box(app, p.sensors);
 }
 
