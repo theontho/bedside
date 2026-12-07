@@ -339,9 +339,7 @@ fn xzBody(a: Allocator, blob: []const u8) ![]u8 {
         for (hr.buffered()) |b| if (b != 0) return error.CorruptInput;
 
         const before = out.writer.end;
-        var dec = try std.compress.lzma2.Decode.init(a);
-        defer dec.deinit(a);
-        const packed_n = try dec.decompress(&in, &out);
+        const packed_n = try lzma2Decompress(a, &in, &out);
         const data = out.written()[before..];
         if (packed_size) |n| if (n != packed_n) return error.CorruptInput;
         if (unpacked_size) |n| if (n != data.len) return error.CorruptInput;
@@ -378,6 +376,69 @@ fn xzBody(a: Allocator, blob: []const u8) ![]u8 {
     if ((@as(u64, std.mem.readInt(u32, foot[4..8], .little)) + 1) * 4 != isize_ + 4) return error.CorruptInput;
     if (!std.mem.eql(u8, foot[8..10], blob[6..8]) or !std.mem.eql(u8, foot[10..12], "YZ")) return error.CorruptInput;
     return out.toOwnedSlice();
+}
+
+/// The LZMA2 data of one block, appended to `out`; returns the compressed
+/// bytes read. std.compress.lzma2.Decode with one check added: at the end
+/// of each LZMA chunk the range coder must end with code 0, as liblzma, xz
+/// and Python require (std accepts a chunk whose last bytes are damaged
+/// when the decoded bytes come out the same). Uncompressed chunks, the
+/// control byte, the reset rules and the size checks are std's.
+fn lzma2Decompress(a: Allocator, in: *std.Io.Reader, out: *std.Io.Writer.Allocating) !u64 {
+    const lzma = std.compress.lzma;
+    var ld = try lzma.Decode.init(a, .{ .lc = 0, .lp = 0, .pb = 0 });
+    defer ld.deinit(a);
+    var accum = std.compress.lzma2.AccumBuffer.init(std.math.maxInt(usize));
+    defer accum.deinit(a);
+    var n_read: u64 = 0;
+    while (true) {
+        const status = try in.takeByte();
+        n_read += 1;
+        if (status == 0) break;
+        if (status == 1 or status == 2) {
+            // uncompressed chunk (1: with a dictionary reset)
+            const size = @as(usize, try in.takeInt(u16, .big)) + 1;
+            if (status == 1) try accum.reset(&out.writer);
+            for (try in.take(size)) |b| try accum.appendByte(a, b);
+            n_read += 2 + size;
+            continue;
+        }
+        if (status & 0x80 == 0) return error.CorruptInput;
+        const reset = (status >> 5) & 0x3; // 0 none, 1 state, 2 state+props, 3 all
+        const unpacked = ((@as(u64, status & 0x1f) << 16) | try in.takeInt(u16, .big)) + 1;
+        const packed_size = @as(u64, try in.takeInt(u16, .big)) + 1;
+        n_read += 4;
+        if (reset == 3) try accum.reset(&out.writer);
+        if (reset >= 1) {
+            var props = ld.properties;
+            if (reset >= 2) {
+                var b = try in.takeByte();
+                n_read += 1;
+                if (b >= 225) return error.CorruptInput;
+                const lc: u4 = @intCast(b % 9);
+                b /= 9;
+                const lp: u3 = @intCast(b % 5);
+                b /= 5;
+                if (lc + lp > 4) return error.CorruptInput;
+                props = .{ .lc = lc, .lp = lp, .pb = @intCast(b) };
+            }
+            try ld.resetState(a, props);
+        }
+        const want = accum.len + unpacked;
+        const start = n_read;
+        var rc = try lzma.RangeDecoder.initCounting(in, &n_read);
+        while (accum.len < want) {
+            switch (try ld.process(in, out, &accum, &rc, &n_read)) {
+                .more => continue,
+                .finished => break,
+            }
+        }
+        if (accum.len != want) return error.DecompressedSizeMismatch;
+        if (n_read - start != packed_size) return error.CompressedSizeMismatch;
+        if (!rc.isFinished()) return error.CorruptInput; // liblzma: rc_is_finished
+    }
+    try accum.finish(&out.writer);
+    return n_read;
 }
 
 const Mapped = struct { tgt: Target, from_scale: u32 };
@@ -738,6 +799,42 @@ test "xz: block checks, index and footer are verified; any cut is an error" {
     var hb = crc32;
     hb[7] = 4;
     try testing.expectError(error.WrongChecksum, xzText(a, &hb));
+}
+
+test "xz: an LZMA chunk whose range coder does not end at code 0 is corrupt" {
+    // regression: std's LZMA decoder accepted a chunk whose last bytes were
+    // damaged when the decoded bytes came out the same (the block check
+    // then matches too); liblzma, xz and Python reject it ("Corrupt input
+    // data"), and so does the import now (PATH: ReadFailed)
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "#ht1 host=t\n#cols t,cpu/10\n#rows 4\n1796600000,1\n1,2\n1,2\n1,2\n";
+    // python lzma.compress(text, check=CHECK_CRC32, preset=0): one LZMA
+    // chunk, its data at bytes 30..85
+    const good = unhex("fd377a585a0000016922de36020021010c0000008f98419ce0003b00365d00119a0a8310454aa1c6894a9ec32ca1cf9deaf00d6fde5965c17fa6277bb7a101c430f4502c8490f15652b9a918490d41e0041d682000000000f115ef7e00014e3c27ab13619042990d010000000001595a");
+    try testing.expectEqualStrings(text, try xzText(a, &good));
+    // the last data byte 0x00 -> 0x01: same text, but code != 0 at the end
+    var bad = good;
+    bad[84] ^= 0x01;
+    var in = std.Io.Reader.fixed(&bad);
+    in.seek = 24;
+    var out = std.Io.Writer.Allocating.init(a);
+    var dec = try std.compress.lzma2.Decode.init(a);
+    try testing.expectEqual(@as(u64, 62), try dec.decompress(&in, &out));
+    try testing.expectEqualStrings(text, out.written());
+    try testing.expectEqualStrings(text, try stdXz(a, &bad));
+    try testing.expectError(error.ReadFailed, xzText(a, &bad));
+    // python rejects every one of the 440 single-bit flips of the LZMA
+    // data; so does xzText (std accepted 20 of them with the right text)
+    for (30..85) |i| for (0..8) |bit| {
+        var y = good;
+        y[i] ^= @as(u8, 1) << @intCast(bit);
+        if (xzText(a, &y)) |_| {
+            std.debug.print("flip {d}.{d} decoded\n", .{ i, bit });
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    };
 }
 
 test "csv rows: memory grows linearly with the row count" {
