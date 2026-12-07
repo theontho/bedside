@@ -290,6 +290,46 @@ pub const Smc = struct {
         return .{ out.info_size, out.info_type };
     }
 
+    /// The key at `index` (0 .. keyCount), for enumeration.
+    pub fn keyAt(s: *Smc, index: u32) ?u32 {
+        const out = s.call(&.{ .data8 = 8, .data32 = index }) orelse return null;
+        return out.key;
+    }
+
+    /// Number of keys ('#KEY', big-endian ui32).
+    pub fn keyCount(s: *Smc) u32 {
+        const inf = s.keyInfo(fourcc("#KEY")) orelse return 0;
+        const out = s.call(&.{ .key = fourcc("#KEY"), .info_size = inf[0], .info_type = inf[1], .data8 = 5 }) orelse return 0;
+        return std.mem.readInt(u32, out.bytes[0..4], .big);
+    }
+
+    /// Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78'
+    /// (Intel temperatures), 'fpe2' (Intel fans), 'ui8 '/'ui16'/'ui32'.
+    pub fn readValue(s: *Smc, key: u32, info: [2]u32) ?f64 {
+        if (!numericType(info)) return null;
+        if (info[1] == fourcc("flt ")) return if (s.readFloat(key, info)) |f| @floatCast(f) else null;
+        const out = s.call(&.{ .key = key, .info_size = info[0], .info_type = info[1], .data8 = 5 }) orelse return null;
+        const b = out.bytes;
+        return switch (info[1]) {
+            fourcc("sp78") => @as(f64, @floatFromInt(std.mem.readInt(i16, b[0..2], .big))) / 256,
+            fourcc("fpe2") => @as(f64, @floatFromInt(std.mem.readInt(u16, b[0..2], .big))) / 4,
+            fourcc("ui8 ") => @floatFromInt(b[0]),
+            fourcc("ui16") => @floatFromInt(std.mem.readInt(u16, b[0..2], .big)),
+            fourcc("ui32") => @floatFromInt(std.mem.readInt(u32, b[0..4], .big)),
+            else => null,
+        };
+    }
+
+    pub fn numericType(info: [2]u32) bool {
+        return switch (info[1]) {
+            fourcc("flt ") => info[0] == 4,
+            fourcc("sp78"), fourcc("fpe2"), fourcc("ui16") => info[0] == 2,
+            fourcc("ui8 ") => info[0] == 1,
+            fourcc("ui32") => info[0] == 4,
+            else => false,
+        };
+    }
+
     /// Read a 'flt ' key (little-endian f32). `info` comes from keyInfo.
     pub fn readFloat(s: *Smc, key: u32, info: [2]u32) ?f32 {
         if (info[0] != 4 or info[1] != fourcc("flt ")) return null;
