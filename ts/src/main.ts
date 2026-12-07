@@ -156,12 +156,6 @@ export async function main(argv: string[]): Promise<void> {
       case "chunk-stats":
         (await import("./status.ts")).chunkStats(argv.length > 1 ? argv[1]! : "");
         break;
-      case "recode":
-        (await import("./devtools.ts")).recode(argv[1] ?? "", argv[2] ?? "");
-        break;
-      case "fuzz-chunks":
-        (await import("./devtools.ts")).fuzzChunks(args);
-        break;
       case "bench-sample":
         await (await import("./devtools.ts")).benchSample(args);
         break;

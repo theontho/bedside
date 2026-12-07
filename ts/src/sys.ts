@@ -148,12 +148,57 @@ export function mtimeNs(path: string): bigint | null {
 }
 
 /** Directory entry names (without . and ..), or null if it can't be opened. */
+/** Directory entries in readdir(3) order (like the Zig DirIter; not sorted). */
 export function listDir(path: string): string[] | null {
+  let d: fs.Dir;
   try {
-    return fs.readdirSync(path);
+    d = fs.opendirSync(path);
   } catch {
     return null;
   }
+  const out: string[] = [];
+  try {
+    for (;;) {
+      const e = d.readSync();
+      if (e === null) break;
+      out.push(e.name);
+    }
+  } catch {
+  } finally {
+    d.closeSync();
+  }
+  return out;
+}
+
+export function openRead(path: string): number {
+  try {
+    return fs.openSync(path, "r");
+  } catch {
+    return -1;
+  }
+}
+
+export function closeFd(fd: number): void {
+  if (fd < 0) return;
+  try {
+    fs.closeSync(fd);
+  } catch {}
+}
+
+/** pread from offset 0 until EOF or `buf` is full; null on error. */
+export function preadAll(fd: number, buf: Uint8Array): number | null {
+  if (fd < 0) return null;
+  let n = 0;
+  try {
+    while (n < buf.length) {
+      const r = fs.readSync(fd, buf, n, buf.length - n, n);
+      if (r === 0) break;
+      n += r;
+    }
+  } catch {
+    return null;
+  }
+  return n;
 }
 
 // ---------------------------------------------------------------- time
@@ -167,8 +212,12 @@ export function nowNs(): bigint {
 }
 
 /** Monotonic nanoseconds since boot (CLOCK_MONOTONIC / mach_absolute_time). */
+/** Monotonic nanoseconds. Bun's hrtime starts near 0 at process start, so a
+ * constant offset (~13 days) keeps "last run at 0 = never" checks true at
+ * startup, as with CLOCK_MONOTONIC (time since boot) in the Zig version. */
+const MONO_BASE = 2 ** 50;
 export function monoNs(): number {
-  return Number(process.hrtime.bigint());
+  return MONO_BASE + Number(process.hrtime.bigint());
 }
 
 export function sleepMs(ms: number): Promise<void> {
@@ -499,8 +548,18 @@ export function humanBytes(n: number): string {
 
 /** Shortest round-trip decimal digits of |v| (v finite, > 0): digits string
  * without trailing zeros and the exponent e such that value = digits * 10^e. */
-function shortest(v: number): { m: string; e: number } {
-  const s = v.toExponential(); // shortest round-trip digits
+function shortest(v: number, f32 = false): { m: string; e: number } {
+  let s = v.toExponential(); // shortest round-trip digits
+  if (f32) {
+    // shortest digits that round-trip through f32 (Zig formats an f32 that way)
+    for (let p = 1; p <= 9; p++) {
+      const t = v.toExponential(p - 1);
+      if (Math.fround(Number(t)) === v) {
+        s = t;
+        break;
+      }
+    }
+  }
   const ei = s.indexOf("e");
   let digits = s.slice(0, ei).replace(".", "");
   const exp = Number(s.slice(ei + 1));
@@ -513,11 +572,11 @@ function shortest(v: number): { m: string; e: number } {
 
 /** Format like Zig's `{d}` (prec < 0) or `{d:.N}`: shortest round-trip digits
  * in decimal notation, then (for a precision) half-up rounding on those digits. */
-export function fmtD(v: number, prec = -1): string {
+export function fmtD(v: number, prec = -1, f32 = false): string {
   if (Number.isNaN(v)) return "nan";
   if (!Number.isFinite(v)) return v < 0 ? "-inf" : "inf";
   const neg = v < 0 || Object.is(v, -0);
-  let { m, e } = v === 0 ? { m: "0", e: 0 } : shortest(Math.abs(v));
+  let { m, e } = v === 0 ? { m: "0", e: 0 } : shortest(Math.abs(v), f32);
   let olen = m.length;
   if (prec >= 0) {
     let roundDigit = 0;
@@ -567,6 +626,11 @@ export function fmtD(v: number, prec = -1): string {
     out += s;
   }
   return out;
+}
+
+/** Zig `{d:.N}` of an f32 value. */
+export function fmtF32(v: number, prec = -1): string {
+  return fmtD(Math.fround(v), prec, true);
 }
 
 /** Pad to `w` columns: `<` left-aligns (pad right), `>` right-aligns. Zig pads
