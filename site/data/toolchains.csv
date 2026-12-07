@@ -1,0 +1,12 @@
+port,mac_toolchain,gpu_box_toolchain,release_build_command
+zig,Zig 0.17.1,Zig 0.17.1,zig build -Drelease (ReleaseSafe)
+rs,rustc/cargo 1.96.1,rustc/cargo 1.96.1,cargo build --release (fat LTO; overflow checks on)
+c,Apple clang 21.0.0,GCC 16.2.1,make (-O2)
+cpp,Apple clang 21.0.0 (C++23),GCC 16.2.1 (C++23),make (-O2)
+odin,Odin dev-2026-12 (709b1cf),Odin dev-2026-12 (709b1cf),odin build src -o:speed
+go,Go 1.27.3,n/a (cross-compiled from the Mac with zig cc for cgo),go build -trimpath -ldflags=-s
+nim,Nim 2.4.2 (clang backend),Nim 2.4.2 (gcc backend),nim c -d:release --mm:orc
+swift,Apple Swift 6.4,Swift 6.2.1 (Ubuntu 24.04 tarball on Arch),swift build -c release (--static-swift-stdlib on Linux)
+objc,Apple clang 21.0.0 + system Foundation,clang 23 + GNUstep Base 1.31.1 / libobjc2 2.2.1 (built from source),make (-O2 -fobjc-arc)
+py,CPython 3.15.2 (Homebrew),CPython 3.14.8 (system),none (python -m compileall)
+ts,Bun 1.3.13 (tsc 7 for type checks),n/a (bun build --compile cross-compiled from the Mac),bun build --minify (Mac bundle) / bun build --compile (Linux executable)
