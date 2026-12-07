@@ -8,7 +8,6 @@ func recode(_ a: String, _ b: String) -> Int32 { 1 }
 func rebuildRollups(_ a: String, _ b: String, _ cfg: Config) -> Int32 { 1 }
 func fuzzChunks(_ args: Args) -> Int32 { 1 }
 func fuzzWal(_ args: Args) -> Int32 { 1 }
-func benchSample(_ args: Args) -> Int32 { 1 }
 func benchJobs(_ cfg: Config, _ args: Args) -> Int32 { 1 }
 func status(_ cfg: Config) throws {}
 func fsck(_ cfg: Config) throws -> Int { 0 }
