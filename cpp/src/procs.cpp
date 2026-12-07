@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <utility>
 #include <numeric>
 
 #include "parse.hpp"
@@ -208,6 +209,7 @@ std::vector<Row> parse(std::string_view text, Header& hdr, size_t max_rows) {
         else if (k == "procs") hdr.procs = parse_int<size_t>(v).value_or(0);
         else if (k == "unreadable") hdr.unreadable = parse_int<size_t>(v).value_or(0);
         else if (k == "window") hdr.window = opt_num(v).value_or(0);
+        else if (k == "interval") hdr.interval = opt_num(v).value_or(0);
     }
     std::vector<Row> rows;
     while (auto line = it.next()) {
@@ -357,9 +359,23 @@ bool run_capture(const std::vector<const char*>& argv, std::string& out, uint64_
 
 }  // namespace
 
-Scanner::Scanner() {
+void PowerMean::add(std::optional<double> w) {
+    if (!w || !std::isfinite(*w)) return;
+    sum += *w;
+    n++;
+}
+
+std::optional<double> PowerMean::take(std::optional<double> fallback) {
+    const std::optional<double> r = n > 0 ? std::optional<double>(sum / n) : fallback;
+    *this = {};
+    return r;
+}
+
+Scanner::Scanner() : Scanner(std::string("/proc")) {}
+
+Scanner::Scanner(std::string root) : root_(std::move(root)) {
 #if VITALS_LINUX
-    proc_fd_ = Fd(::open("/proc", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    proc_fd_ = Fd(::open(root_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
     if (const long ps = ::sysconf(_SC_PAGESIZE); ps > 0) page_ = static_cast<uint64_t>(ps);
     // room for a stat fd per process: raise the soft limit toward the hard
     // one, and leave 512 for clients and collectors
@@ -403,6 +419,7 @@ void Scanner::reset() {
     close_fds(prev_);
     prev_.clear();
     last_ns_ = 0;
+    window_s_ = 0;
 }
 
 std::array<bool, 5> Scanner::keys() const {
@@ -434,6 +451,7 @@ void Scanner::scan(uint64_t now_ns, std::optional<double> cpu_w) {
     std::swap(prev_, next_);
     window_s_ = dt;
     last_ns_ = now_ns;
+    period_ns_ = next_period(period_ns_, list_.size() + unreadable_);
     if (VITALS_MACOS && now_ns < net_until_ns_ && now_ns - std::min(now_ns, net_last_ns_) >= 4'900'000'000ULL) sample_net(now_ns);
     if (VITALS_MACOS && !net_rates_.empty() && now_ns < net_until_ns_) {
         for (auto& p : list_) {
@@ -448,7 +466,7 @@ void Scanner::scan(uint64_t now_ns, std::optional<double> cpu_w) {
 void Scanner::scan_linux(double dt, std::optional<double> cpu_w) {
 #if VITALS_LINUX
     if (!proc_fd_) return;
-    auto names = list_dir("/proc");
+    auto names = list_dir(root_);
     if (!names) return;
     uint64_t total_dticks = 0;
     char buf[1024];
@@ -670,7 +688,7 @@ void Scanner::write(std::string& out, const Opts& o) {
     out += std::format("sort={}\nkeys={}\nenergy={}\nprocs={}\nunreadable={}\nwindow=", key_name(o.key), keys_text(),
                        energy_est_ ? "est" : "measured", list_.size() + unreadable_, unreadable_);
     zfmt_to(out, window_s_, 2);
-    out += "\n\n";
+    out += std::format("\ninterval={}\n\n", period_ns_ / 1'000'000'000ULL);
     const auto top = top_n(list_, o.key, std::min<size_t>(o.n, 500));
     for (uint32_t i : top) {
         Proc& p = list_[i];

@@ -1,7 +1,8 @@
 // xz / LZMA2 decoder (see xz.hpp). The LZMA2/LZMA data follows Zig 0.17's
 // std.compress.{lzma2,lzma}; the container (headers, checks, index, footer)
-// follows the Zig reference's own xzText/xzBody in src/import.zig. Names are
-// kept close to make them easy to compare.
+// follows the Zig reference's own xzText/xzBody in src/import.zig, which also
+// adds one check std lacks: every LZMA chunk's range coder ends at code 0.
+// Names are kept close to make them easy to compare.
 #include "xz.hpp"
 
 #include <array>
@@ -412,6 +413,11 @@ XR<uint64_t> lzma_chunk(In& in, Lzma& ld, Accum& acc, std::string& out, uint8_t 
     }
     if (acc.len != expected) return std::unexpected(XErr::Corrupt);  // DecompressedSizeMismatch
     if (n - start != packed) return std::unexpected(XErr::Corrupt);  // CompressedSizeMismatch
+    // the range coder must end at code 0, as liblzma's rc_is_finished (the
+    // Zig reference's lzma2Decompress): else damage in a chunk's last bytes
+    // that decodes to the same bytes (the block check then matches too)
+    // would pass
+    if (!rc.finished()) return std::unexpected(XErr::Corrupt);
     return n;
 }
 

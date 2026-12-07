@@ -282,6 +282,7 @@ private:
     // process panel: scanned every tick while a client asked within 10 s
     procs::Scanner procs_;
     uint64_t procs_until_ns_ = 0;
+    procs::PowerMean procs_w_;  // CPU package power over the current scan window (energy split)
     std::vector<std::string> pending_listen_;
     uint64_t last_info_ns_ = 0, ticks_ = 0, sample_ns_total_ = 0, last_listen_try_ns_ = 0;
 };
@@ -294,8 +295,6 @@ void Daemon::build_info() {
     if (jobs_) info_ += "jobs=1\n";
     info_ += std::format("procs={}\n", procs_.keys_text());
 }
-
-constexpr uint64_t kProcsPeriod = 2'000'000'000ULL;
 
 // CPU package power for the Linux per-process energy estimate.
 std::optional<double> Daemon::cpu_watts() const {
@@ -319,9 +318,10 @@ void Daemon::answer_procs(Client& c, std::string_view payload) {
     if (key == procs::Key::Net) procs_.want_net(now);
     if (now >= procs_until_ns_ || procs_.last_ns() == 0) {
         procs_.reset();
+        procs_w_ = {};
         procs_.scan(now, cpu_watts());
-    } else if (now - std::min(now, procs_.last_ns()) >= kProcsPeriod) {
-        procs_.scan(now, cpu_watts());  // a second request before the next tick
+    } else if (procs_.due(now, 0)) {
+        procs_.scan(now, procs_w_.take(cpu_watts()));  // a request before the next tick: fresh rates
     }
     procs_until_ns_ = mono_ns() + 10'000'000'000ULL;
     const bool args = cfg_.proc_args == "all" ? true : cfg_.proc_args == "none" ? false : !c.tcp;
@@ -453,11 +453,17 @@ void Daemon::tick(int64_t t) {
     if (auto rc = col_->sample(sample_); !rc) eprint("vitals: tick failed: {}\n", rc.error().msg);
     if (plug_) plug_->sample(sample_);
     if (jobs_) jobs_->tick(t, *col_);
-    // processes: every tick while asked, but at most every 2 s
-    if (mono_ns() < procs_until_ns_ && mono_ns() - std::min(mono_ns(), procs_.last_ns()) >= kProcsPeriod - 100'000'000ULL)
-        procs_.scan(mono_ns(), cpu_watts());
+    // processes: while asked, every 2 s, or 4 s on hosts with many
+    // processes (procs::next_period; a scan reads a file or two per process)
+    if (mono_ns() < procs_until_ns_) {
+        procs_w_.add(cpu_watts());
+        if (procs_.due(mono_ns(), 100'000'000ULL)) procs_.scan(mono_ns(), procs_w_.take(cpu_watts()));
+    }
     // nobody is asking any more: drop the kept /proc fds and old readings
-    if (mono_ns() >= procs_until_ns_ && procs_.last_ns() != 0) procs_.reset();
+    if (mono_ns() >= procs_until_ns_ && procs_.last_ns() != 0) {
+        procs_.reset();
+        procs_w_ = {};
+    }
     if (auto rc = db_.append(t, sample_.vals); !rc) eprint("vitals: tick failed: {}\n", rc.error().msg);
     sample_ns_total_ += mono_ns() - t0;
     ticks_++;

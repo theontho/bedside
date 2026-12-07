@@ -2,6 +2,8 @@
 #include <unistd.h>
 
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 
 #include "procs.hpp"
 #include "sensors.hpp"
@@ -68,7 +70,7 @@ TEST(procs_top_n_by_each_key) {
 }
 
 TEST(procs_p_payload_round_trip) {
-    std::string b = "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\nfuture=ignored\n\n";
+    std::string b = "sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n";
     Proc p;
     p.pid = 77, p.cpu = 12.34f, p.mem = uint64_t{1} << 30, p.rd = 512, p.watts = 1.5f;
     p.set_name("my\tproc");
@@ -83,6 +85,7 @@ TEST(procs_p_payload_round_trip) {
     CHECK(hdr.energy_est);
     CHECK_EQ(hdr.procs, size_t{412});
     CHECK_EQ(hdr.unreadable, size_t{3});
+    CHECK(hdr.interval == 4);
     if (rows.size() == 2) {
         CHECK_EQ(rows[0].pid, 77);
         CHECK_EQ(rows[0].user, std::string_view("alice"));
@@ -249,3 +252,120 @@ TEST(sensors_smc_key_groups) {
     CHECK(!sensors::smc_group("F0Ac") && !sensors::smc_group("Tp0"));
     CHECK(!sensors::smc_plausible('P', 100) && sensors::smc_plausible('P', 12.5) && !sensors::smc_plausible('T', 5));
 }
+
+// procs.zig "scan period: 2 s up to about 1,000 processes, 4 s above, with
+// hysteresis"
+TEST(procs_scan_period_and_power_mean) {
+    constexpr uint64_t S = kPeriodSmallNs, L = kPeriodLargeNs;
+    CHECK(next_period(S, 0) == S);
+    CHECK(next_period(S, 1100) == S);
+    CHECK(next_period(S, 1101) == L);
+    CHECK(next_period(L, 1101) == L);
+    CHECK(next_period(L, 1000) == L);  // between: no flapping
+    CHECK(next_period(L, 900) == L);
+    CHECK(next_period(L, 899) == S);
+    CHECK(next_period(S, 1000) == S);
+    PowerMean m;
+    CHECK(m.take(7.0) == 7.0);
+    CHECK(!m.take(std::nullopt));
+    m.add(10.0);
+    m.add(std::nullopt);
+    m.add(std::nan(""));
+    m.add(20.0);
+    CHECK(m.take(99.0) == 15.0);
+    CHECK(m.take(99.0) == 99.0);  // cleared
+}
+
+#if VITALS_LINUX
+namespace {
+// written in place (same inode): the scanner keeps stat files open
+void fake_write(const std::string& dir, const char* name, const std::string& text) {
+    std::filesystem::create_directories(dir);
+    std::ofstream(dir + "/" + name, std::ios::trunc) << text;
+}
+void fake_proc(const std::string& root, int pid, uint64_t ticks, uint64_t start, uint64_t rd) {
+    const std::string dir = std::format("{}/{}", root, pid);
+    fake_write(dir, "stat", std::format("{} (x y) S 1 1 1 0 -1 0 0 0 0 0 {} 0 0 0 20 0 1 0 {} 100 25 0\n", pid, ticks, start));
+    fake_write(dir, "io", std::format("rchar: 1\nread_bytes: {}\nwrite_bytes: 0\n", rd));
+}
+void fake_stat_only(const std::string& root, int pid) {
+    fake_write(std::format("{}/{}", root, pid), "stat", std::format("{} (idle) S 1 1 1 0 -1 0 0 0 0 0 5 0 0 0 20 0 1 0 {} 100 25 0\n", pid, pid));
+}
+const Proc* find_proc(const Scanner& s, int pid) {
+    for (const Proc& p : s.list())
+        if (p.pid == pid) return &p;
+    return nullptr;
+}
+}  // namespace
+
+// procs.zig "Linux fake proc root: the period follows the process count;
+// rates over the elapsed time"
+TEST(procs_linux_fake_proc_period_follows_count_rates_over_elapsed_time) {
+    const std::string root = std::format("{}/vitals-cpp-fakeproc-period-{}", getenv_or("TMPDIR", "/tmp"), ::getpid());
+    std::filesystem::remove_all(root);
+    fake_proc(root, 100, 1000, 77, 0);
+    fake_proc(root, 200, 500, 88, 0);
+    // 1,148 idle processes: 1,150 in all
+    for (int i = 0; i < 1148; i++) fake_stat_only(root, 1000 + i);
+    {
+        Scanner s(root);
+        constexpr uint64_t ms = 1'000'000ULL;
+        CHECK(s.period_ns() == kPeriodSmallNs);
+        s.scan(1000 * ms, 10.0);
+        CHECK_EQ(s.list().size(), size_t{1150});
+        // above 1,100: 4 s, but the scan after a first reading comes at 2 s
+        CHECK(s.period_ns() == kPeriodLargeNs);
+        CHECK(s.period_now() == kPeriodSmallNs);
+        CHECK(!s.due(2900 * ms, 0) && s.due(3000 * ms, 0));
+        s.scan(3000 * ms, 10.0);
+        CHECK(s.period_now() == kPeriodLargeNs);
+        CHECK(!s.due(6900 * ms, 0) && s.due(6900 * ms, 100 * ms) && s.due(7000 * ms, 0));
+        {
+            std::string b;
+            Opts o;
+            o.n = 1;
+            o.args = false;
+            s.write(b, o);
+            Header hdr;
+            (void)parse(b, hdr, 1);
+            CHECK(hdr.interval == 4);
+            CHECK_EQ(hdr.procs, size_t{1150});
+        }
+        // 100 runs 200 ticks and reads 8192 bytes in 4 s; 200 runs 200 ticks
+        // too; package power over the window is 12 W: rates are per second
+        // of the 4 s, not of 2 s
+        fake_proc(root, 100, 1200, 77, 8192);
+        fake_proc(root, 200, 700, 88, 0);
+        s.scan(7000 * ms, 12.0);
+        const Proc* p = find_proc(s, 100);
+        CHECK(std::fabs(s.window_s() - 4) < 1e-9);
+        CHECK(p && p->cpu && std::fabs(*p->cpu - 50) < 0.001);
+        CHECK(p && p->rd && *p->rd == 2048);
+        CHECK(p && p->watts && std::fabs(*p->watts - 6) < 0.001);  // half the ticks
+        p = find_proc(s, 200);
+        CHECK(p && p->watts && std::fabs(*p->watts - 6) < 0.001);
+        p = find_proc(s, 1000);
+        CHECK(p && p->cpu && *p->cpu == 0);
+        // down to 950 (between the thresholds): stays at 4 s
+        for (int i = 948; i < 1148; i++) std::filesystem::remove_all(std::format("{}/{}", root, 1000 + i));
+        s.scan(11000 * ms, 10.0);
+        CHECK_EQ(s.list().size(), size_t{950});
+        CHECK(s.period_ns() == kPeriodLargeNs);
+        // below 900: back to 2 s
+        for (int i = 848; i < 948; i++) std::filesystem::remove_all(std::format("{}/{}", root, 1000 + i));
+        s.scan(15000 * ms, 10.0);
+        CHECK_EQ(s.list().size(), size_t{850});
+        CHECK(s.period_ns() == kPeriodSmallNs);
+        // up to 1,050 (between): stays at 2 s
+        for (int i = 848; i < 1048; i++) fake_stat_only(root, 1000 + i);
+        s.scan(17000 * ms, 10.0);
+        CHECK_EQ(s.list().size(), size_t{1050});
+        CHECK(s.period_ns() == kPeriodSmallNs);
+        // a pause keeps the period (it follows the host) but needs a new window
+        s.reset();
+        CHECK(s.due(17001 * ms, 0));
+        CHECK(s.period_now() == kPeriodSmallNs);
+    }
+    std::filesystem::remove_all(root);
+}
+#endif

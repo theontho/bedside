@@ -1677,6 +1677,51 @@ decodes the original text, Python rejects it, xzText returns ReadFailed;
 all 440 single-bit flips of the chunk data are rejected, as by Python (std
 accepted 20 of them with the right text).
 
+## C++ copies zig-fixes3 (branch cpp-fixes3, 7 December 2026, C++ only)
+
+The rules of "Fixes on branch zig-fixes3", in vitals-cpp:
+
+| rule | change |
+|---|---|
+| scan period | `procs::next_period` with `kPeriodSmallNs`/`kPeriodLargeNs` 2 s/4 s, `kLargeAbove` 1,100, `kSmallBelow` 900, from `list_.size() + unreadable_` after every scan; `Scanner::period_ns_` starts at 2 s and survives `reset()` (which now also clears the window). |
+| due | `Scanner::due(now, slack)` / `period_now()` (2 s while the window is 0); the tick scans with 100 ms slack, a request with none. |
+| energy | `procs::PowerMean`: the daemon adds `p.pkg`/`p.apu.cpu` every tick while asked, takes the mean at each scan (current sample when empty), clears it on reset and on a cold request. |
+| protocol | `interval=<2\|4>` after `window=`; `Header::interval` parsed; the TUI asks every `max(interval_s, 2, interval)` s (1 s while `window=0`). |
+| standalone TUI | scans every refresh at 2 s; at 4 s only when due, re-sorting the last scan when the key or scroll changed. |
+| LZMA end check | `src/xz.cpp` LZMA chunk: after the size checks, `!rc.finished()` (code != 0) is corrupt (ReadFailed). `Range::finished()` existed but was used only for the end marker. |
+
+Tests: the Zig tests ported (`next_period`/`PowerMean`, the 1,150-process
+fake `/proc` with `Scanner(root)`, files rewritten in place because stat fds
+are kept, `interval=4` in the P round trip, the LZMA fixture and its 440 bit
+flips). `make test` (ASan + UBSan): 135 passed on mac, 130 on
+lin-big-omarchy, clean; `make check` (WAL, parser and xz fuzz passes under the
+sanitizers) clean on mac.
+
+Verification (release builds against the installed vitals-zig c08c61d):
+
+- `P` from a scratch vitals-cpp daemon and the installed vitals-zig daemon
+  on lin-big-omarchy with 1,700 idle `sleep` children (about 2,290
+  processes; without them the host had 585 and both said `interval=2`):
+  both `interval=4`, same header keys and 11 columns; vitals-cpp answered
+  `window=0`, then 2.08, then 4.02.
+- LZMA bit-flip set (the 440 flips of the Zig fixture plus 1,152 flips of two
+  300-row archives at presets 0 and 6): identical to vitals-zig, all
+  `ReadFailed`, on mac and lin-big-omarchy; the old vitals-cpp differed on
+  55.
+- `cpp/tests/compare-import.py`: 150 corpora on mac and 100 on
+  lin-big-omarchy, all identical.
+- `parity/run.sh --quick vitals-zig <new vitals-cpp>`: every row
+  identical/ok on mac and lin-big-omarchy.
+
+Daemon CPU (% of one core, 120 s), old (installed, main) and new release
+daemons side by side on lin-big-omarchy (+1,700 idle children, procs
+2316-2279) with temp data dirs and an empty config, each with a btop
+vitals-cpp TUI in a 200x60 tmux pane showing the process box sorted by cpu:
+old 1.075, new 0.692 (36% lower; the rest is mostly answering the TUI's live
+frames).
+
+Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
