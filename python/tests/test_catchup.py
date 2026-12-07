@@ -941,3 +941,17 @@ class ZigFixes2Test(Saved):
             importer.xz_text(b"not xz at all")
         with self.assertRaises(EOFError):
             importer.xz_text(blob[:8])
+
+    def test_fleet_cards_keep_sides_after_narrow_view(self) -> None:
+        # a narrow host view sets btop.bare; the fleet's cards keep all sides
+        btop.bare = True
+        try:
+            f = fleet.Fleet([config.Host("gpu-box", "/nonexistent")])
+            fake_fleet_host(f, 0)
+            s = Screen()
+            s.resize(34, 12)
+            fleet.draw(f, s, "")
+            self.assertTrue(row_text(s, 0).startswith("╭"))
+            self.assertTrue(row_text(s, 1).startswith("│"))
+        finally:
+            btop.bare = False

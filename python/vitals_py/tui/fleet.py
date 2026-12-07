@@ -16,7 +16,7 @@ from ..codec import MISSING, Corrupt, Reader
 from ..util import round_half_away, zfmt
 from . import btheme, graph
 from . import term as T
-from .btop import Rect, Reg, _fit, frame, tag_width
+from .btop import Rect, Reg, _fit, tag_width
 from .graph import fclamp, fdiv
 from .term import Screen, ucut, ulen
 
@@ -755,6 +755,25 @@ def state_label(h: Host) -> tuple[str, bool]:
         return ("paused" if h.have else ""), False
     secs = max(1, (max(h.reconnect_at_ns - now, 0) + 1_000_000_000 - 1) // 1_000_000_000)
     return (f"lost · retrying in {secs}s" if h.have else f"unreachable, retrying in {secs}s"), True
+
+
+def frame(s: Screen, r: Rect, col: int) -> None:
+    """A card's frame: always all four sides (btop.frame drops them on a
+    narrow host view, and that setting outlives the view)."""
+    g = Reg(s, r)
+    if r.w < 2 or r.h < 2:
+        return
+    rd = btheme.opts.rounded
+    g.put(0, 0, 0x256D if rd else 0x250C, col)
+    g.put(r.w - 1, 0, 0x256E if rd else 0x2510, col)
+    g.put(0, r.h - 1, 0x2570 if rd else 0x2514, col)
+    g.put(r.w - 1, r.h - 1, 0x256F if rd else 0x2518, col)
+    for x in range(1, r.w - 1):
+        g.put(x, 0, 0x2500, col)
+        g.put(x, r.h - 1, 0x2500, col)
+    for y in range(1, r.h - 1):
+        g.put(0, y, 0x2502, col)
+        g.put(r.w - 1, y, 0x2502, col)
 
 
 def host_box(s: Screen, r: Rect, h: Host, i: int) -> None:
