@@ -979,7 +979,7 @@ fn gpuDetail(app: *App, g: Reg, row: GpuRow) bool {
     var warn = false;
     var cb: [48]u8 = undefined;
     if (row.kind == .nvidia) if (d.get(fmt(&k[0], "{s}.sm", .{pre}))) |clk| {
-        const thr: u32 = if (d.get(fmt(&k[1], "{s}.thr", .{pre}))) |v| @intFromFloat(@max(0, v)) else 0;
+        const thr: u32 = if (d.get(fmt(&k[1], "{s}.thr", .{pre}))) |v| @intCast(sys.clampUsize(v, std.math.maxInt(u32))) else 0;
         const why: []const u8 = if (thr & 0x20 != 0 or thr & 0x40 != 0) " · thermal throttle" else if (thr & 0x4 != 0) " · power cap" else "";
         if (why.len > 0) warn = true;
         parts[np] = fmt(&cb, "{d:.0} MHz{s}", .{ clk, why });
@@ -1023,7 +1023,7 @@ fn cpuGraph(app: *App, g: Reg, ng: usize) void {
         var ub: [32]u8 = undefined;
         const now = if (app.last_t > 0) app.last_t else sys.now();
         var ub2: [40]u8 = undefined;
-        const u = fmt(&ub2, " {s}", .{uptimeStr(&ub, now - @as(i64, @intFromFloat(boot)))});
+        const u = fmt(&ub2, " {s}", .{uptimeStr(&ub, now - sys.satI64(boot))});
         if (h >= 3 and w > ulen(u) + 2) _ = g.text(0, h - 1, u, gtext());
     };
     if (btheme.opts.single_graph or h < 4) {
@@ -1121,7 +1121,7 @@ fn coreEntry(app: *App, g: Reg, i: usize, lw: usize, gw: usize, temp_on: bool) v
 fn coreNumberRows(app: *App, nc: usize, w: usize) usize {
     var rows: usize = 1;
     var x: usize = 0;
-    const brk: ?usize = if (app.info.num("cores.e")) |e| @intFromFloat(e) else null;
+    const brk: ?usize = if (app.info.num("cores.e")) |e| sys.clampUsize(e, nc) else null;
     for (0..nc) |i| {
         var nb: [16]u8 = undefined;
         const v = app.dir.get(nameIdx(&nb, "c.{d}", i)) orelse 0;
@@ -1140,7 +1140,7 @@ fn coreNumbers(app: *App, g: Reg, nc: usize) usize {
     if (nc == 0) return 0;
     var x: usize = 0;
     var y: usize = 0;
-    const brk: ?usize = if (app.info.num("cores.e")) |e| @intFromFloat(e) else null;
+    const brk: ?usize = if (app.info.num("cores.e")) |e| sys.clampUsize(e, nc) else null;
     for (0..nc) |i| {
         var nb: [16]u8 = undefined;
         const v = app.dir.get(nameIdx(&nb, "c.{d}", i));

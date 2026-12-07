@@ -317,7 +317,7 @@ pub const Fleet = struct {
                 'R' => f.onResult(h, fr.payload),
                 'I' => {
                     h.info.set(fr.payload);
-                    if (h.info.num("interval")) |iv| h.interval_s = @intFromFloat(@max(1, iv));
+                    if (h.info.num("interval")) |iv| h.interval_s = @intCast(@max(1, sys.clampUsize(iv, 3600)));
                     f.markDup(h);
                 },
                 else => {},

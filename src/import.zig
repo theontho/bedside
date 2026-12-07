@@ -82,7 +82,8 @@ pub fn parseTable(a: Allocator, text: []const u8, archive: bool) !Table {
                                 if (field.len == 0) {
                                     col.*[k] = MISSING;
                                 } else {
-                                    prev += try std.fmt.parseInt(i64, field, 10);
+                                    const delta = try std.fmt.parseInt(i64, field, 10);
+                                    prev = std.math.add(i64, prev, delta) catch return error.Corrupt;
                                     col.*[k] = prev;
                                 }
                             }

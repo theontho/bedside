@@ -214,7 +214,9 @@ pub const Info = struct {
         return null;
     }
     pub fn num(i: *const Info, key: []const u8) ?f64 {
-        return std.fmt.parseFloat(f64, i.get(key) orelse return null) catch null;
+        // remote text: non-finite values are treated as absent
+        const v = std.fmt.parseFloat(f64, i.get(key) orelse return null) catch return null;
+        return if (std.math.isFinite(v)) v else null;
     }
     pub fn iter(i: *const Info) std.mem.SplitIterator(u8, .scalar) {
         return std.mem.splitScalar(u8, i.buf[0..i.len], '\n');
@@ -691,7 +693,8 @@ pub const App = struct {
         const info = app.awaitFrame('I', 3000) catch return;
         defer app.gpa.free(info);
         app.info.set(info);
-        app.interval_s = @intFromFloat(app.info.num("interval") orelse 1);
+        app.interval_s = @intCast(sys.clampUsize(app.info.num("interval") orelse 1, 3600));
+        if (app.interval_s == 0) app.interval_s = 1;
         if (app.dir.names.len == 0) {
             const dir = app.awaitFrame('D', 3000) catch return;
             defer app.gpa.free(dir);
@@ -739,7 +742,7 @@ pub const App = struct {
                 const bk = sr.b[k];
                 if (bk.n == 0) continue;
                 const v = @as(f64, @floatFromInt(bk.avg)) / @as(f64, @floatFromInt(sr.scale));
-                app.dir.vals[di] = @intFromFloat(@round(v * @as(f64, @floatFromInt(app.dir.scales[di]))));
+                app.dir.vals[di] = sys.satI64(@round(v * @as(f64, @floatFromInt(app.dir.scales[di]))));
                 app.have_data = true;
                 break;
             }
@@ -1811,7 +1814,11 @@ pub const App = struct {
         if (nc > 0) {
             const ch: usize = if (gh == 0) 1 else if (gh <= 4) 2 else 3;
             var groups: ?[2]usize = null;
-            if (app.info.num("cores.e")) |e| groups = .{ @intFromFloat(e), nc - @as(usize, @intFromFloat(e)) };
+            // cores.e comes from the daemon: never more than the cores shown
+            if (app.info.num("cores.e")) |e| {
+                const ne = sys.clampUsize(e, nc);
+                groups = .{ ne, nc - ne };
+            }
             if (app.narrow) coreNumbers(p, cores_buf[0..nc], if (groups) |g| g[0] else null) else coreStrip(p, cores_buf[0..nc], ch, groups);
             var top: usize = 0;
             var hot: usize = 0;
@@ -1911,7 +1918,7 @@ pub const App = struct {
             const sm = d.get(std.fmt.bufPrint(&k1, "{s}.sm", .{pre}) catch "");
             const thr = d.get(std.fmt.bufPrint(&k2, "{s}.thr", .{pre}) catch "");
             if (sm) |clk| {
-                const t: u32 = if (thr) |x| @intFromFloat(x) else 0;
+                const t: u32 = if (thr) |x| @intCast(sys.clampUsize(x, std.math.maxInt(u32))) else 0;
                 const why: []const u8 = if (t & 0x20 != 0 or t & 0x40 != 0) "  thermal throttle" else if (t & 0x4 != 0) "  power cap" else "";
                 _ = p.txt(0, std.fmt.bufPrint(&lb, "{d:.0} MHz{s}", .{ clk, why }) catch "", if (why.len > 0) Style.fgc(.yellow) else Style.dim_);
                 p.nl();

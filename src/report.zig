@@ -61,7 +61,7 @@ pub const Source = struct {
                 nm.* = try a.dupe(u8, try proto.readStr16(&r));
                 _ = try r.int(u32);
             }
-            s.interval = @intFromFloat(s.num("interval") orelse 1);
+            s.interval = @intCast(@max(1, sys.clampUsize(s.num("interval") orelse 1, 86400)));
             s.label = s.get("host") orelse addr;
         } else |_| {
             if (host_arg != null) {

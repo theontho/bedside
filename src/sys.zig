@@ -322,6 +322,23 @@ pub fn isLocalAddr(addr: []const u8) bool {
     return false;
 }
 
+/// Float to i64 that cannot panic: NaN is 0, out-of-range values saturate.
+/// For values that come from another host or from disk.
+pub fn satI64(v: f64) i64 {
+    if (std.math.isNan(v)) return 0;
+    if (v >= 9.2e18) return std.math.maxInt(i64);
+    if (v <= -9.2e18) return std.math.minInt(i64);
+    return @intFromFloat(v);
+}
+
+/// Float to usize clamped to [0, max] (NaN is 0).
+pub fn clampUsize(v: f64, max: usize) usize {
+    if (std.math.isNan(v) or v <= 0) return 0;
+    const m: f64 = @floatFromInt(max);
+    if (v >= m) return max;
+    return @intFromFloat(v);
+}
+
 /// Buffered stdout writer for CLI output (no std.Io dependency).
 pub const Out = struct {
     fd: c.fd_t = 1,

@@ -154,6 +154,8 @@ pub const Mac = struct {
         ext: d.CFStringRef,
         channels: d.CFStringRef,
         product: d.CFStringRef,
+        proto_chars: d.CFStringRef,
+        phys_ic: d.CFStringRef,
     };
 
     const Ids = struct {
@@ -216,6 +218,8 @@ pub const Mac = struct {
                 .ext = d.cfstr("ExternalConnected"),
                 .channels = d.cfstr("IOReportChannels"),
                 .product = d.cfstr("Product"),
+                .proto_chars = d.cfstr("Protocol Characteristics"),
+                .phys_ic = d.cfstr("Physical Interconnect"),
             },
         };
         m.page = d.sysctlInt(u64, "hw.pagesize") orelse 16384;
@@ -277,6 +281,8 @@ pub const Mac = struct {
         var tok: c_int = 0;
         if (d.notify_register_check("com.apple.system.thermalpressurelevel", &tok) == 0) m.thermal_token = tok;
         try m.scan();
+        // init just scanned: the first sample need not scan again
+        m.last_scan = sys.monoNs();
         return m;
     }
 
@@ -410,7 +416,7 @@ pub const Mac = struct {
             }
         }
         for (m.nets[0..m.nnets]) |*n| n.seen = false;
-        var it = RtIter.init(m.rtbuf) orelse return;
+        var it = m.rtIter() orelse return;
         while (it.next()) |e| {
             var nb: [32]u8 = undefined;
             const name = std.mem.sliceTo(d.if_indextoname(e.index, &nb) orelse continue, 0);
@@ -476,14 +482,28 @@ pub const Mac = struct {
         }
     }
 
+    /// The interface list, with the buffer grown to what sysctl says it
+    /// needs (a fixed 64 KiB lost every network series on hosts with many
+    /// interfaces).
+    fn rtIter(m: *Mac) ?RtIter {
+        const mib = [_]c_int{ 4, 17, 0, 0, 6, 0 };
+        var need: usize = 0;
+        if (d.sysctl(&mib, mib.len, null, &need, null, 0) == 0 and need > m.rtbuf.len) {
+            const nb = m.gpa.alloc(u8, need + need / 4) catch return RtIter.init(m.rtbuf);
+            m.gpa.free(m.rtbuf);
+            m.rtbuf = nb;
+        }
+        return RtIter.init(m.rtbuf);
+    }
+
     fn isVirtual(m: *Mac, obj: d.io_object_t) bool {
-        _ = m;
-        const key = d.cfstr("Protocol Characteristics");
-        const pc = d.IORegistryEntrySearchCFProperty(obj, "IOService", key, null, 3) orelse return false;
+        // keys made once in init (cfstr creates a string each call: it leaked
+        // two per disk on every rescan)
+        const pc = d.IORegistryEntrySearchCFProperty(obj, "IOService", m.k.proto_chars, null, 3) orelse return false;
         defer d.CFRelease(pc);
         if (d.CFGetTypeID(pc) != d.CFDictionaryGetTypeID()) return false;
         var b: [64]u8 = undefined;
-        const v = d.cfToStr(d.CFDictionaryGetValue(pc, d.cfstr("Physical Interconnect")), &b);
+        const v = d.cfToStr(d.CFDictionaryGetValue(pc, m.k.phys_ic), &b);
         return std.mem.eql(u8, v, "Virtual Interface");
     }
 
@@ -646,7 +666,7 @@ pub const Mac = struct {
 
     fn sampleNet(m: *Mac, s: *Sample, dt: f64) void {
         if (m.nnets == 0) return;
-        var it = RtIter.init(m.rtbuf) orelse return;
+        var it = m.rtIter() orelse return;
         while (it.next()) |e| {
             for (m.nets[0..m.nnets]) |*n| {
                 if (n.index != e.index or !n.seen) continue;

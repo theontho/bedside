@@ -263,7 +263,9 @@ pub const Db = struct {
                     while (i < n) : (i += 1) {
                         const x = pr.varint() catch break;
                         if (x == 0) continue;
-                        prev.items[i] += codec.unzigzag(x - 1);
+                        // wrapping: a CRC-valid record with wild deltas must
+                        // not stop the daemon from starting (the WAL is input)
+                        prev.items[i] +%= codec.unzigzag(x - 1);
                         try db.put(map.items[i], @intCast(slot), prev.items[i]);
                     }
                     samples += 1;
@@ -497,4 +499,50 @@ test "WAL garbage is tolerated" {
         _ = wp;
         try db.recover(1_796_594_400 + 5);
     }
+}
+
+test "WAL replay survives CRC-valid records with overflowing deltas" {
+    // regression: `prev += unzigzag(x - 1)` overflowed i64 and the daemon
+    // could not start until the WAL was deleted
+    const gpa = testing.allocator;
+    var pbuf: [512]u8 = undefined;
+    const root = try store.tmpDir(&pbuf, "waloverflow");
+    defer store.rmTree(root);
+    var reg = series.Registry.init(gpa);
+    defer reg.deinit();
+    var db = try Db.init(gpa, root, .{}, &reg);
+    defer db.deinit();
+    db.log = quietLog;
+    const now: i64 = 1_796_594_400 + 5;
+    var wal = Buf.init(gpa);
+    defer wal.deinit();
+    var p = Buf.init(gpa);
+    defer p.deinit();
+    const rec = struct {
+        fn add(w: *Buf, payload: []const u8) !void {
+            try w.int(u32, @intCast(payload.len));
+            try w.int(u32, std.hash.Crc32.hash(payload));
+            try w.bytes(payload);
+        }
+    }.add;
+    try p.byte('H');
+    try p.int(i64, db.tiers.raw.chunkStart(now));
+    try p.int(u32, db.interval);
+    try rec(&wal, p.items());
+    p.clear();
+    try p.byte('D');
+    try p.varint(0);
+    try p.varint(1);
+    try p.str("x");
+    try rec(&wal, p.items());
+    for (0..3) |slot| {
+        p.clear();
+        try p.byte('S');
+        try p.varint(slot);
+        try p.varint(1);
+        try p.varint(std.math.maxInt(u64) - 1); // zigzag of maxInt(i64), plus 1
+        try rec(&wal, p.items());
+    }
+    try sys.writeAtomic(root, "wal", wal.items());
+    try db.recover(now);
 }
