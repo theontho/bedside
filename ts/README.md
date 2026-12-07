@@ -12,14 +12,17 @@ the same wire protocol as the Zig original:
 - each TUI works against the other's daemon;
 - `vitals-ts --dump WxH` renders the same text as `vitals --dump WxH`.
 
-The parity target is vitals at main (d304a77): the fix-ups, the process
-and sensors boxes (daemon requests `p` and `n`), and mouse, touch and
-scrolling. See [docs/COMPARISON.md](docs/COMPARISON.md) for what was
+The parity target is vitals at main (bbb632a, with zig-fixes2): the
+fix-ups, the process and sensors boxes (daemon requests `p` and `n`), mouse,
+touch and scrolling, and the zig-fixes2 rules (cut status text, fleet
+duplicates in table order, verified xz archives). See [docs/COMPARISON.md](docs/COMPARISON.md) for what was
 checked and what the port found.
 
 There are no runtime dependencies beyond Bun itself; the platform code
 (IOKit, IOReport, SMC, Mach, NVML, `flock`, `ioctl`) goes through `bun:ffi`.
-The xz decoder for `import-host-telemetry` is written here as well.
+The xz decoder for `import-host-telemetry` is written here as well; it
+verifies block checks (CRC32, CRC64, SHA-256), the index and the footer as
+the Zig reference does.
 
 ## Requirements
 

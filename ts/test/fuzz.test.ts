@@ -167,8 +167,9 @@ const XZ_SAMPLE = Buffer.from(
 test("xz: decodes Python lzma output and rejects mutations cleanly", () => {
   const text = Buffer.from(xzDecode(XZ_SAMPLE)).toString("latin1");
   expect(text).toBe("#ht1 host=x\n".repeat(40));
+  // only the first stream is read; what follows its footer is ignored (Zig)
   const twice = Buffer.concat([XZ_SAMPLE, Buffer.alloc(4), XZ_SAMPLE]);
-  expect(xzDecode(twice).length).toBe(text.length * 2);
+  expect(xzDecode(twice).length).toBe(text.length);
   for (let it = 0; it < ITER * 4; it++) {
     try {
       xzDecode(mutate(XZ_SAMPLE), 1 << 20);
