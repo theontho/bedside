@@ -29,6 +29,64 @@ const usage =
     \\
 ;
 
+const with_value = [_][]const u8{ "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n" };
+const flags = [_][]const u8{ "--jobs", "--json", "--wall", "--csv", "--fleet" };
+var bad_arg: usize = 0;
+
+/// The positional words of `list` (command, then its arguments), skipping
+/// options and their values. UnknownOption (index in `bad_arg`) for an
+/// option that is not known; extra positionals past `out` are dropped.
+fn splitArgs(list: []const [:0]const u8, out: [][]const u8) error{UnknownOption}![]const []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < list.len) : (i += 1) {
+        const x = list[i];
+        if (x.len < 2 or x[0] != '-') {
+            if (n < out.len) {
+                out[n] = x;
+                n += 1;
+            }
+            continue;
+        }
+        const name = if (std.mem.indexOfScalar(u8, x, '=')) |e| x[0..e] else x;
+        var known = false;
+        for (with_value) |o| if (std.mem.eql(u8, o, name)) {
+            known = true;
+            if (name.len == x.len) i += 1; // skip its value
+        };
+        for (flags) |o| if (std.mem.eql(u8, o, x)) {
+            known = true;
+        };
+        if (!known) {
+            bad_arg = i;
+            return error.UnknownOption;
+        }
+    }
+    return out[0..n];
+}
+
+test "the command is found after options" {
+    // regression: `vitals --data D daemon` started the TUI (the command was
+    // argv[1] only)
+    var buf: [8][]const u8 = undefined;
+    const t = std.testing;
+    var p = try splitArgs(&.{ "--data", "D", "daemon" }, &buf);
+    try t.expectEqual(@as(usize, 1), p.len);
+    try t.expectEqualStrings("daemon", p[0]);
+    p = try splitArgs(&.{ "--config=X", "status" }, &buf);
+    try t.expectEqualStrings("status", p[0]);
+    p = try splitArgs(&.{ "import-host-telemetry", "--data", "D", "DIR" }, &buf);
+    try t.expectEqual(@as(usize, 2), p.len);
+    try t.expectEqualStrings("DIR", p[1]);
+    p = try splitArgs(&.{ "--data", "D", "import-host-telemetry", "DIR" }, &buf);
+    try t.expectEqualStrings("import-host-telemetry", p[0]);
+    try t.expectEqualStrings("DIR", p[1]);
+    p = try splitArgs(&.{ "--dump", "80x24", "--host", "h" }, &buf);
+    try t.expectEqual(@as(usize, 0), p.len);
+    try t.expectError(error.UnknownOption, splitArgs(&.{ "status", "--nope" }, &buf));
+    try t.expectEqual(@as(usize, 1), bad_arg);
+}
+
 pub const Args = struct {
     list: []const [:0]const u8,
     i: usize = 0,
@@ -67,29 +125,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return;
     }
     // reject unknown options rather than ignoring them (an unknown flag used
-    // to fall through to the TUI, which then ran without a terminal)
-    {
-        const with_value = [_][]const u8{ "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--until", "--zoom", "-n" };
-        const flags = [_][]const u8{ "--jobs", "--json", "--wall", "--csv", "--fleet" };
-        var i: usize = 0;
-        while (i < args.list.len) : (i += 1) {
-            const x = args.list[i];
-            if (x.len < 2 or x[0] != '-') continue;
-            const name = if (std.mem.indexOfScalar(u8, x, '=')) |e| x[0..e] else x;
-            var known = false;
-            for (with_value) |o| if (std.mem.eql(u8, o, name)) {
-                known = true;
-                if (name.len == x.len) i += 1; // skip its value
-            };
-            for (flags) |o| if (std.mem.eql(u8, o, x)) {
-                known = true;
-            };
-            if (!known) {
-                sys.eprint("vitals: unknown option {s}\n\n{s}", .{ x, usage });
-                std.process.exit(2);
-            }
-        }
-    }
+    // to fall through to the TUI, which then ran without a terminal); the
+    // command and its arguments are the words that are not options or
+    // option values, wherever they are (`vitals --data D daemon`)
+    var pos_buf: [8][]const u8 = undefined;
+    const pos = splitArgs(args.list, &pos_buf) catch |e| {
+        if (e == error.UnknownOption) sys.eprint("vitals: unknown option {s}\n\n{s}", .{ args.list[bad_arg], usage });
+        std.process.exit(2);
+    };
     var cfg = config.load(gpa, args.opt("--config")) catch |e| {
         sys.eprint("vitals: config: {s}\n", .{@errorName(e)});
         std.process.exit(2);
@@ -102,7 +145,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         cfg.interval = std.math.clamp(std.fmt.parseInt(u32, s, 10) catch cfg.interval, 1, 3600);
         cfg.tiers.raw.interval = cfg.interval;
     }
-    const cmd: []const u8 = if (argv.len > 1 and argv[1][0] != '-') argv[1] else "tui";
+    const cmd: []const u8 = if (pos.len > 0) pos[0] else "tui";
     const eql = std.mem.eql;
     if (eql(u8, cmd, "tui")) {
         const tui = @import("tui.zig");
@@ -114,6 +157,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         }
         tui.dump_ansi = args.opt("--dump-ansi") != null;
         tui.dump_spec = args.opt("--dump") orelse args.opt("--dump-ansi");
+        if (tui.dump_spec) |spec| if (tui.parseDumpSize(spec) == null) {
+            sys.eprint("vitals: bad --dump size '{s}' (want WxH)\n", .{spec});
+            std.process.exit(2);
+        };
         if (args.opt("--zoom")) |z| {
             tui.dump_zoom = std.fmt.parseInt(u8, z, 10) catch 0;
             if (tui.zoomMode(tui.dump_zoom) == null) {
@@ -136,13 +183,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
     } else if (eql(u8, cmd, "export")) {
         report.exportCsv(gpa, &cfg, args.opt("--host"), args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")) catch |e| fail(e);
     } else if (eql(u8, cmd, "import-host-telemetry")) {
-        if (argv.len < 3 or argv[2][0] == '-') {
+        if (pos.len < 2) {
             sys.eprint("usage: vitals import-host-telemetry DIR [--data DIR]\n", .{});
             std.process.exit(2);
         }
-        @import("import.zig").run(gpa, &cfg, argv[2]) catch |e| fail(e);
+        @import("import.zig").run(gpa, &cfg, pos[1]) catch |e| fail(e);
     } else if (eql(u8, cmd, "chunk-stats")) {
-        try status.chunkStats(gpa, if (argv.len > 2) argv[2] else "");
+        try status.chunkStats(gpa, if (pos.len > 1) pos[1] else "");
     } else if (eql(u8, cmd, "bench-jobs")) {
         try benchJobs(gpa, &cfg, &args);
     } else if (eql(u8, cmd, "bench-sample")) {
