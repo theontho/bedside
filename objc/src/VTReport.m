@@ -141,10 +141,16 @@ static void addName(NSMutableArray<NSData *> *names, NSMutableSet *seen, NSData 
         VTRFrame *f = p ? [VTRFrame decode:p.bytes length:p.length] : nil;
         // callers index series by position: a daemon must answer every name
         if (f && f.series.count != names.count) {
-            VTErr(@"vitals: Corrupt\n");
+            _queryError = @"Corrupt";
             return nil;
         }
         return f;
+    }
+    // the daemon's limits: a huge --since must not allocate gigabytes
+    const char *bad = VTCheckQuery(start, end, step, names);
+    if (bad) {
+        _queryError = @(bad);
+        return nil;
     }
     VTTier tier = VTPickTier(_config.tiers, start, step, VTNowS());
     VTResult *res = [[VTResult alloc] initWithNames:names start:start end:end step:step tier:@(tier.name)];
@@ -324,7 +330,7 @@ int VTCmdSummary(VTConfig *cfg, NSString *host, NSString *sinceArg, BOOL asJson)
         if (!summaryWanted(name)) continue;
         VTRFrame *f = [src query:@[ src.names[i] ] start:start end:now step:step];
         if (!f) {
-            VTErr(@"vitals: query failed\n");
+            VTErr(@"vitals: %@\n", src.queryError ?: @"query failed");
             return 1;
         }
         tier = f.tier;
@@ -501,8 +507,10 @@ int VTCmdJobs(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *by, B
         }
     }
     id v = VTJSONParse(text);
+    // the reply comes from the socket or the network: anything but an
+    // object is Corrupt
     if (![v isKindOfClass:[NSDictionary class]]) {
-        VTErr(@"vitals: SyntaxError\n");
+        VTErr(@"vitals: Corrupt\n");
         return 1;
     }
     NSMutableArray<VTReportJobRow *> *rows = [NSMutableArray array];
@@ -625,6 +633,12 @@ int VTCmdExport(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *unt
     if (step < src.interval) step = src.interval;
     if (vt_div_floor(span, step) > 200000) step = VTPickStep(src.interval, span, 200000);
     int64_t start = startRaw - vt_mod_floor(startRaw, step);
+    // before the columns are allocated (daemon or not)
+    const char *bad = VTCheckQuery(start, end, step, @[]);
+    if (bad) {
+        VTErr(@"vitals: %s\n", bad);
+        return 1;
+    }
     NSMutableArray<NSData *> *names = [NSMutableArray array];
     if (metrics) {
         for (NSString *m in [metrics componentsSeparatedByString:@","])
@@ -642,7 +656,7 @@ int VTCmdExport(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *unt
         for (size_t i = 0; i < nb; i++) COL(c, i) = NAN;
         VTRFrame *f = [src query:@[ names[c] ] start:start end:end step:step];
         if (!f) {
-            VTErr(@"vitals: query failed\n");
+            VTErr(@"vitals: %@\n", src.queryError ?: @"query failed");
             return 1;
         }
         if (f.series.count > 0) {
