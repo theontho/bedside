@@ -418,7 +418,8 @@ pub const Hwmon = struct {
 
     fn readItem(it: *Item) void {
         var b: [32]u8 = undefined;
-        const s = sys.preadAll(it.fd, &b) catch {
+        // a sysfs attribute is one show(): a single read gets all of it
+        const s = sys.preadOnce(it.fd, &b) catch {
             it.value = null;
             return;
         };
