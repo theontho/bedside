@@ -11,9 +11,9 @@ other's data directory and talk to the other's daemon:
 - Re-encoding a Zig chunk in Rust gives the same bytes.
 - Each TUI works against the other's daemon.
 
-The parity target is vitals at
-[a758771](https://github.com/theontho/vitals/commit/a758771) (December
-2026): the collectors, the btop-style and fleet views, the host cache,
+The parity target is vitals `main` (December 2026, after the zig-fixes,
+zig-panels and zig-mouse merges): the collectors, the process and sensors
+boxes, the btop-style and fleet views, mouse and touch, the host cache,
 auto-reconnect and the privacy levels are all ported, and `--dump WxH`
 renders the same text as the Zig TUI for the same data. See
 [docs/COMPARISON.md](docs/COMPARISON.md#feature-gap).
@@ -31,6 +31,7 @@ It has three parts:
     btop setup;
   - it uses the local daemon, a remote one, or samples by itself, and
     reconnects on its own;
+  - process and sensors boxes, clicks, the wheel and touch swipes;
   - a fleet view with every host at once;
   - history zoom (live/1h/1d/1w/1mo) with scrollback;
   - a per-job view;
@@ -153,9 +154,9 @@ this. For tests, use `--data DIR --socket PATH`.
 
 ```
 vitals-rs [--host NAME|ADDR]                 TUI (local daemon by default)
-          [--style btop|classic] [--fleet] [--privacy 1|2]
+          [--style btop|classic] [--fleet] [--privacy 1|2] [--no-mouse]
           [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs]
-                                             one frame as text (with colours), then exit
+          [--keys STR] [--scroll N]          one frame as text (with colours), then exit
 vitals-rs --version
 vitals-rs daemon [--data DIR] [--socket P]   collector + read-only API
 vitals-rs status                             daemon, storage use per tier, projection
@@ -191,11 +192,37 @@ TUI keys:
 | `f` | fleet view |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
+| `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy (only the keys the host offers) |
+| `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
+| `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
+| `o` | show or hide the process and sensors boxes |
+
+A narrow window too short for every box (a phone in portrait, a short
+split) gets a page taller than the window instead of dropping or squeezing
+boxes; the footer shows `▲ N rows` / `▼ N rows`. At either end of the
+process list, `↑`/`↓` go on to scroll the page.
+
+### Mouse and touch
+
+Mouse reporting (SGR, xterm modes 1000/1002/1006) is on only when the
+output is a terminal, and turned off again on every exit, on `^Z` (back on
+with `fg`), on `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT`, on a crash signal and
+on a panic. The wheel, a phone's swipe or a left-button drag scrolls (the
+fleet by card rows, the host page by 3 rows, the process list when the
+pointer is over it). A click acts on release over the target it was pressed
+on: fleet cards open their host, the sort keys in the process box's border
+sort, and footer hints that name a key act as that key (`q quits` does
+not). Hold `Shift` to select text, or start with `--no-mouse` (config
+`mouse = false`).
+
+`--dump` takes `--scroll N` (card rows in the fleet view, rows of a host
+page) and `--keys`, which also takes mouse reports, e.g.
+`--keys $'\e[<65;10;5M'` for one wheel step down at column 10, row 5.
 
 ### btop-style view
 
-The default view is modelled on [btop](https://github.com/aristocratos/btop),
-without its process list. It keeps vitals' own panels. `b` switches to the
+The default view is modelled on [btop](https://github.com/aristocratos/btop).
+It keeps vitals' own panels and adds a process box and a sensors box. `b` switches to the
 classic layout; so do `--style classic` and `style = "classic"` in the
 config.
 
@@ -218,6 +245,20 @@ config.
 - **net:** download above the centre line and upload below it, with a rates
   box.
 - **power:** as in the classic view.
+- **proc:** the top processes with pid, program and command line, user,
+  CPU %, memory, disk and network rates and watts (measured on macOS, an
+  estimate from CPU share of package power on Linux). Narrow boxes drop
+  user, network, disk, energy and pid, never the sort column. The bottom
+  border shows the position and how many processes could not be read.
+- **sensors:** every temperature, fan, voltage, current and power reading,
+  grouped and flowing down columns; when not all fit, each group shows its
+  hottest readings and a "+N" count.
+
+Wide terminals (150+ columns) put the processes on the right at full height
+and the sensors beside power; medium ones (100–149) show them only after
+`o`, in the net and disks areas; stacks and strips add them after the other
+boxes. They appear only for daemons that advertise them (`procs=` and
+`sensors=1` in the info reply), and are requested only while on screen.
 
 The layout depends only on the terminal size, so values never move a box:
 
@@ -253,10 +294,13 @@ are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
 `f` (or `--fleet`) shows every host in `[hosts]` at once, one box each:
 CPU, GPU and RAM meters with short histories, a CPU graph with the GPU
 mirrored below when there is room, power and battery in the border, and a
-line with network, busiest disk, hottest sensor and load. The view keeps
-its own connections with the same backoff and fills the graphs with the
-last few minutes on connect. A host listed twice is shown once. In short
-panes the hosts sit side by side.
+line with network, busiest disk, hottest sensor, load and the busiest
+process. The view keeps its own connections with the same backoff (name
+lookups run on a thread, every address is tried) and fills the graphs with
+the last few minutes on connect. A host listed twice is shown once. In short
+panes the hosts sit side by side. Cards keep at least 5 rows; with more
+hosts than fit the view scrolls by card rows and the footer counts the
+hosts above and below. Up to 256 hosts are shown; more are counted.
 
 ### Privacy for screenshots
 
@@ -265,8 +309,10 @@ footer shows it.
 
 - **Level 1** hides host names and IP addresses: hosts become `host 1`,
   `host 2` … by tab order, in every view and in status messages.
-- **Level 2** also hides CPU and GPU models, network interface names, and
-  disk and volume names (`disk1`, `vol1`).
+  The process box drops its user column and command lines.
+- **Level 2** also hides CPU and GPU models, network interface names,
+  disk and volume names (`disk1`, `vol1`), program names (`process 3`) and
+  sensor labels (`cpu 2`).
 
 Job labels are not masked.
 
@@ -281,6 +327,7 @@ currency = "$"
 baseline_watts = 30           # unmeasured parts, for the wall estimate
 psu_efficiency = 0.9
 style = "btop"                # TUI look: "btop" (default) or "classic"
+mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
 mem_graphs = "merged"         # btop memory box: "merged" or "split"
 btop_theme = ""               # btop view theme name or path ("" = btop.conf's)
 
@@ -294,6 +341,7 @@ ttl = "15m"                   # TUI: how long a host you tab away from keeps its
 
 [api]
 listen = ["100.64.0.1:7778"]  # read-only TCP API; retried every 30 s until it binds
+proc_args = "local"           # process command lines: "local" (Unix socket only), "all", "none"
 
 [hosts]                       # for the TUI (tab / 1-9) and --host
 gpu-box = "100.64.0.2:7778"
