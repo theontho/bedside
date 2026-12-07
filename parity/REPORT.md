@@ -72,7 +72,8 @@ impossible timestamps and scale 0, sorted job summaries (Odin), month names
 clamp to 1970..9999, saturating /proc sums and RAPL `wrap_delta`, and (Rust)
 CPU and NVML names cut on a char boundary (`String::truncate` panicked).
 Not changed: wire and disk formats, series names; Medium Z2-Z4 and the
-Low findings other than R5, O4 and O5's interval part.
+Low findings other than R5, O4 and O5's interval part (for Zig, see
+zig-fixes below).
 
 ### Re-run (`parity/run.sh --quick`, reference = installed vitals-zig of 6 December)
 
@@ -107,6 +108,106 @@ Rust 31.5 → 33.0 MB, C 30.9 → 32.1 MB, Odin 18.4 → 37.7 MB, Swift 21.2 →
 `daemon-*`, `stall-recover` and `nodaemon-*` are identical/ok for all; Rust's
 classic/jobs dumps differ only by the binary name and R6.
 
+## Fixes on branch zig-fixes (7 December 2026, Zig only)
+
+The remaining Medium and Low Zig findings, plus Zig bugs listed in the
+ports' COMPARISON.md files. Each fix has a unit test that fails before it
+unless noted ("by reading").
+
+| finding | change | regression test |
+|---|---|---|
+| Z2 | A client that has not subscribed and has sent no request and read no output for 30 s is closed. When all 64 slots are taken, a new connection displaces the longest-idle unsubscribed client; only if all 64 are subscribed is it refused. | `daemon` "idle clients are closed after 30 s and evicted…"; harness `100-idle-conns` ok |
+| Z3 | A request frame of exactly 1 MiB (len = 1 MiB, header not counted) is served; larger ones drop the client. | `daemon` "a request of exactly 1 MiB is served…"; harness `len-exactly-1MiB` now `R` |
+| Z4 | Back-pressure instead of a drop: while more than 8 MiB of output is unread, the daemon stops reading that client's requests and answers them once it has read enough. So one answer of up to 16 MiB (the `checkQuery` limit) is always delivered whole. A subscriber whose unread output passes 8 MiB is still dropped. Documented in docs/PROTOCOL.md (Limits). | `daemon` "an answer over the 8 MiB backlog is delivered…"; harness `q-n65535` now `R` (≈11 MB) |
+| export/summary runaway (nim COMPARISON) | Without a daemon, `export`/`summary` apply the daemon's `checkQuery` (moved to proto.zig): `--since 999999999999d` gives `vitals: BadRange` (exit 1) instead of allocating ~22 GB. | `report` "file-mode queries refuse a huge --since…" |
+| `jobs` reply shape (nim COMPARISON) | A `J` reply that is not a JSON object (or not JSON) is `Corrupt`, not a panic. | `report` "jobs reply that is not a JSON object…" |
+| import order (python COMPARISON) | `import-host-telemetry` skips raw rows before their hour and 1m/15m rows before a segment's first row (as vitals-py) instead of panicking. | `import` "rows out of time order are skipped…" |
+| NVML (nim COMPARISON) | NVML is not loaded when `/proc/driver/nvidia/version` is missing, and is shut down and dlclosed when init or device listing fails. nvmlInit loads libcuda first and touches ~18.8 MiB: on lin-omarchy (libnvidia-ml installed, AMD GPU) the daemon started at 31 MB RSS, now 6 MB. A build from before the panels merge (0388b51) also starts at 31 MB, so the panels merge did not double RSS; lower readings earlier were those untouched pages swapped to zram, which a restart faults back in. | measured with a scratch daemon on lin-omarchy (by hand; no unit test) |
+| NVML maps | `pageOutInitMemory` keeps spaces in /proc/self/maps paths (the 64 KiB read limit was already gone). | `nvml` "maps path keeps spaces" |
+| RAPL helper | Every token of the helper's reply is read in place; once the package max was known, its token was left unread and became the core max. | `collect_linux` "RAPL helper reply: core max never taken…" |
+| fs | Disk lists use the 1024-byte field (were joined in 96 bytes: disks after ~12 dropped); udev records are read whole (were cut at 4 KiB) and the pool label compared per line (was built in 128 bytes); a `-N` suffix cuts the label instead of being dropped near the 80-byte limit (two filesystems wrote the same series); mount paths that do not fit in 1024 bytes are skipped instead of measured at the cut path. | `fs` "disk lists hold more than a dozen disks", "udev records past 4 KiB…", "mounts with paths longer than 1024 bytes are skipped…" (mounts fixture through `parseMounts`), "label suffixes are kept near the 80-byte limit" |
+| fs label numbering | **Series-name change**: the third filesystem with the same label (same mount path) is `data-3`, not `data-2-3` (fourth `data-4`). No host has such a mount (mac: `root`; lin-big-omarchy: `root`, `models`, `windows`; lin-omarchy: `root`, `nas`), so no existing series changes. | `fs` "three filesystems at the same path: data, data-2, data-3" |
+| macOS | A NaN HID temperature is skipped (it passed `v <= 0 or v > 150` and reached `@intFromFloat`); fans and temperatures go through `setF`. SystemConfiguration is loaded once, not every 60 s scan. The `mach_host_self()` port is released. The IOReport subscribed dictionary was already released (fa40716) and the process scan already lists every pid (a6264f4). | `collect_macos` "NaN temperatures are not plausible"; the rest by reading |
+| Z5 | Complete CSI and SS3 sequences are parsed as one key and ignored unless bound (F1, F2, F4, F5, shift/ctrl arrows); arrows also work as `ESC O C/D`; alt+key is skipped; a sequence split across reads waits for the rest. | `tui` "escape sequences are parsed whole", "F1, F2 and modified arrows are not read as their bytes"; harness `keys` ok |
+| reconnect status | After a reconnect the status line says "reconnected; waiting for data from …" until the first live frame, instead of a blank status over "loading…". | `tui` "after a reconnect the status says so until data arrives" |
+| fleet live | A reconnected fleet host shows "reconnected · waiting…" until a live frame, not "live" with its old values; dumps wait for a live frame. | `fleet` "a reconnected host is not live before its first live frame" |
+| Z9 | Fleet resolves names on a short-lived thread (slow DNS no longer freezes the TUI; a lookup over 10 s counts as failed) and tries every address in turn. | `fleet` "tries every address…", "lookups run off the UI thread…" |
+| Z10 | Still at most 16 hosts, but the footer counts the others ("+N not shown"). | `fleet` "fleet footer counts hosts past the 16 it shows" |
+| Z11 | Scrolling back stops at the longest tier retention (10 years by default). | `tui` "scrolling back stops at the longest retention" |
+| Z7 | A bad `--dump` size prints `vitals: bad --dump size 'X' (want WxH)` and exits 2, as C and Nim; `0x0` stays an empty frame. | `tui` "parseDumpSize"; harness `dump-x`, `dump-huge` |
+| Z8 | The command is the first word that is not an option or option value: `vitals --data D daemon` runs the daemon; `import-host-telemetry DIR` takes DIR the same way. | `main` "the command is found after options"; harness `unknown-command` |
+| Z6 | Not changed: not reproduced on current main (the dump's status line shows "cannot connect to …"). | harness `host-unknown` identical |
+
+Not changed: wire and disk formats, and series names except the
+`data-3` numbering above.
+
+**For the other ports to follow** (behaviour changes in Zig, the reference):
+
+1. Daemon: idle timeout (30 s, unsubscribed, no request, no output read)
+   and eviction of the longest-idle unsubscribed client when 64 are
+   connected (Z2).
+2. Daemon: request frames up to and including len = 1 MiB (Z3).
+3. Daemon: back-pressure: stop reading a client's requests while its
+   unread output is over 8 MiB, answer them later; never drop a client for
+   one answer of up to 16 MiB; drop a stalled subscriber at 8 MiB (Z4).
+   docs/PROTOCOL.md "Limits".
+4. CLI without a daemon: `checkQuery` limits (`BadRange`/`TooLarge`) for
+   `export` and `summary`.
+5. `jobs`: a non-object `J` reply is `Corrupt`.
+6. `import-host-telemetry`: skip out-of-order rows (as vitals-py).
+7. NVML: skip without `/proc/driver/nvidia/version`; dlclose (after
+   nvmlShutdown when init succeeded) when no device is usable.
+8. fs: `-N` suffixes cut the label to fit 80 bytes; repeated labels number
+   `data`, `data-2`, `data-3`; skip mount paths over 1024 bytes; unbounded
+   udev records and disk lists.
+9. TUI: CSI/SS3 parsing (Z5); "reconnected; waiting for data" status
+   until a live frame; scroll-back bound; fleet "reconnected · waiting…"
+   until a live frame, every address tried, lookups off the UI thread,
+   "+N not shown" for hosts past 16.
+10. CLI: `bad --dump size` (exit 2); the command may follow options.
+
+### Re-run (`parity/run.sh --quick`, reference = installed vitals-zig)
+
+mac, `vitals-zig` (installed, 6 December) against the zig-fixes build:
+
+```
+check                           | vitals-zig       | vitals-zig-new  
+--------------------------------+------------------+-----------------
+cli                             | identical        | identical       
+flags                           | identical        | differs 3/29    
+flags-notty                     | identical        | identical       
+flags-daemon-interval0          | identical        | identical       
+dump-fake-btop                  | identical        | identical       
+dump-fake-classic               | identical        | identical       
+dump-fake-jobs                  | identical        | identical       
+dump-fake-fleet                 | identical        | identical       
+daemon-start                    | ok               | ok              
+daemon-info-keys                | identical        | identical       
+daemon-series                   | identical        | identical       
+daemon-live                     | ok               | ok              
+dump-real-daemon-vitals-zig     | identical        | identical       
+dump-real-daemon-vitals-zig-new | identical        | identical       
+hostile-daemon                  | ok               | ok              
+hostile-client                  | fail 1/41        | ok              
+hostile-client-answers          | -                | differs 2/40    
+stall-recover                   | ok               | ok              
+nodaemon-dump                   | identical        | identical       
+nodaemon-pty                    | ok               | ok              
+keys: shift-right               | fail             | ok              
+keys: F1                        | fail             | ok              
+keys: F2                        | fail             | ok
+```
+
+Every difference is intended: `flags` are Z7 (`dump-x`, `dump-huge`) and Z8
+(`unknown-command`: the command after the options is now found and
+reported as unknown instead of starting the TUI); `hostile-client-answers`
+are Z3 and Z4 (the old build closed the connection; the new one answers
+`R`).
+
+lin-big-omarchy (x86_64, RTX 3090), the same two builds: the same table,
+with the same intended differences (Z7, Z8; Z3 and Z4 answered; Z2 and
+the three `keys` checks ok for the new build, fail for the old).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
@@ -134,22 +235,22 @@ classic/jobs dumps differ only by the binary name and R6.
 
 | # | impl | finding | repro |
 |---|------|---------|-------|
-| Z2 | all six | **No idle timeout or keepalive on daemon clients**: 64 idle connections lock every other client out (new connections are accepted and closed). On the unauthenticated TCP API this is a trivial denial of service, and half-open TCP connections from laptops that slept accumulate the same way. With Z1, locked-out TUIs also die. | `100-idle-conns`: "new client served=False; after closing them served=True" for all six on mac and nas |
+| Z2 | all six | **Fixed in Zig** (zig-fixes). **No idle timeout or keepalive on daemon clients**: 64 idle connections lock every other client out (new connections are accepted and closed). On the unauthenticated TCP API this is a trivial denial of service, and half-open TCP connections from laptops that slept accumulate the same way. With Z1, locked-out TUIs also die. | `100-idle-conns`: "new client served=False; after closing them served=True" for all six on mac and nas |
 | R4 | rs | **Fixed** (parity-fix). **Classic view at privacy 2 shows 0 B disk read/write rates.** rust/src/tui/mod.rs:2114 looks up `d.<masked name>.r` (`d.disk1.r`) instead of the real device; Zig masks only the label. The same line slices `name[2..len-2]` for any `d.*.u` name and will panic on a 3-byte `d.u` (by reading; Zig skips `name.len < 4`). | `dump-fake-classic` `classic-local-p2-160x50`: Zig `▼4.1M ▲6.5M`, Rust `▼0B ▲0B` |
-| Z3 | zig, rs, c, odin, nim | A request of exactly 1 MiB, the documented maximum (PROTOCOL.md: 1 .. 1 MiB), gets the client dropped: src/daemon.zig:398 rejects when the buffered bytes, header included, exceed 1 MiB, which a full-size frame always does. Swift serves it. | hostile-client `len-exactly-1MiB` |
-| Z4 | all six | An answer between 8 and 16 MiB is never delivered. The unread-output cap (8 MiB, src/daemon.zig:170) is checked right after the first write attempt, so an answer the socket cannot take at once drops the client, although frames up to 16 MiB are allowed. A query for 65 535 names over 10 buckets (≈11 MB) gets the connection closed instead of an `R` or an `E`. Connection close reproduced; cause by reading. | hostile-client `q-n65535` |
+| Z3 | zig, rs, c, odin, nim | **Fixed in Zig** (zig-fixes). A request of exactly 1 MiB, the documented maximum (PROTOCOL.md: 1 .. 1 MiB), gets the client dropped: src/daemon.zig:398 rejects when the buffered bytes, header included, exceed 1 MiB, which a full-size frame always does. Swift serves it. | hostile-client `len-exactly-1MiB` |
+| Z4 | all six | **Fixed in Zig** (zig-fixes). An answer between 8 and 16 MiB is never delivered. The unread-output cap (8 MiB, src/daemon.zig:170) is checked right after the first write attempt, so an answer the socket cannot take at once drops the client, although frames up to 16 MiB are allowed. A query for 65 535 names over 10 buckets (≈11 MB) gets the connection closed instead of an `R` or an `E`. Connection close reproduced; cause by reading. | hostile-client `q-n65535` |
 
 ### Low
 
 | # | impl | finding | repro |
 |---|------|---------|-------|
-| Z5 | all six | **Escape sequences the TUI does not parse are read as keys.** Only `ESC [ C/D/Z` are recognised (src/tui.zig `onKeys`); any other sequence falls through byte by byte: F1 (`ESC O P`) cycles privacy, **F2 (`ESC O Q`) quits**, shift+right (`ESC [ 1 ; 2 C`) switches to host 2 (reproduced); by the same path F4 (`ESC O S`) toggles net sync, ctrl+arrows switch to host 5, F5 (`ESC [ 1 5 ~`) to host 5 (by reading). | `keys` group (pty): all three checks fail for every implementation |
-| Z6 | zig (c and nim copy it) | `--dump` against an unreachable `--host` shows an empty frame and the key footer, without the "cannot connect" status. Rust, Odin and Swift show the error. | `flags` `host-unknown` |
-| Z7 | zig | Bad `--dump` sizes print raw error names: `--dump x` → `error: InvalidCharacter`, `--dump 99999x1` → `error: BadSize` (exit 1); `--dump 0x0` prints an empty frame and exits 0. C and Nim print "bad --dump size … (want WxH)" and exit 2; Odin rejects 0x0. | `flags` `dump-x`, `dump-huge`, `dump-0x0` |
-| Z8 | zig | Options placed before the subcommand hide it: `vitals --data D daemon` starts the TUI (`cmd` is `argv[1]` only when it does not start with `-`, src/main.zig). By reading. | `vitals-zig --config X status` runs the TUI |
-| Z9 | zig | Fleet connects to the first `getaddrinfo` result only (src/fleet.zig:137, `const ai = res.?`); the main view tries each. A `[hosts]` name that resolves to IPv6 first while the daemon listens on IPv4 works in the main view but fails in fleet. Both resolve synchronously on the UI thread, so slow DNS freezes the TUI. By reading. | none |
-| Z10 | zig | Fleet shows at most 16 hosts (src/fleet.zig:24, 75) and silently drops the rest; number keys reach only hosts 1-9. By reading. | none |
-| Z11 | zig | Scrolling back has no bound: `h` / `←` move the offset past the oldest data indefinitely (src/tui.zig:1370). By reading. | none |
+| Z5 | all six | **Fixed in Zig** (zig-fixes). **Escape sequences the TUI does not parse are read as keys.** Only `ESC [ C/D/Z` are recognised (src/tui.zig `onKeys`); any other sequence falls through byte by byte: F1 (`ESC O P`) cycles privacy, **F2 (`ESC O Q`) quits**, shift+right (`ESC [ 1 ; 2 C`) switches to host 2 (reproduced); by the same path F4 (`ESC O S`) toggles net sync, ctrl+arrows switch to host 5, F5 (`ESC [ 1 5 ~`) to host 5 (by reading). | `keys` group (pty): all three checks fail for every implementation |
+| Z6 | zig (c and nim copy it) | **Not reproduced on current main** (zig-fixes): Zig at 02a6c68 and the installed build both print "cannot connect to … ; retrying in 1s" on the status line of the dump. `--dump` against an unreachable `--host` shows an empty frame and the key footer, without the "cannot connect" status. Rust, Odin and Swift show the error. | `flags` `host-unknown` |
+| Z7 | zig | **Fixed** (zig-fixes; 0x0 still an empty frame, as C). Bad `--dump` sizes print raw error names: `--dump x` → `error: InvalidCharacter`, `--dump 99999x1` → `error: BadSize` (exit 1); `--dump 0x0` prints an empty frame and exits 0. C and Nim print "bad --dump size … (want WxH)" and exit 2; Odin rejects 0x0. | `flags` `dump-x`, `dump-huge`, `dump-0x0` |
+| Z8 | zig | **Fixed** (zig-fixes). Options placed before the subcommand hide it: `vitals --data D daemon` starts the TUI (`cmd` is `argv[1]` only when it does not start with `-`, src/main.zig). By reading. | `vitals-zig --config X status` runs the TUI |
+| Z9 | zig | **Fixed** (zig-fixes): every address is tried; lookups run on a thread. Fleet connects to the first `getaddrinfo` result only (src/fleet.zig:137, `const ai = res.?`); the main view tries each. A `[hosts]` name that resolves to IPv6 first while the daemon listens on IPv4 works in the main view but fails in fleet. Both resolve synchronously on the UI thread, so slow DNS freezes the TUI. By reading. | none |
+| Z10 | zig | **Fixed in part** (zig-fixes): still 16, but the footer counts the rest ("+N not shown"). Fleet shows at most 16 hosts (src/fleet.zig:24, 75) and silently drops the rest; number keys reach only hosts 1-9. By reading. | none |
+| Z11 | zig | **Fixed** (zig-fixes): bounded at the longest tier retention. Scrolling back has no bound: `h` / `←` move the offset past the oldest data indefinitely (src/tui.zig:1370). By reading. | none |
 | R5 | rs, odin | **Fixed** (parity-fix). `--zoom 5` … `--zoom 10` are accepted (shown as 1mo); Zig, C, Nim and Swift reject them ("--zoom takes 0 to 4"). Rust at `--zoom 10` also drops the clock from the top border. | `flags` `zoom-5` … `zoom-10` |
 | R6 | rs | "vitals: too small" is cut to `vitals: too s` at 16 columns in the classic and jobs views (Zig: `vitals: too smal`). | `dump-fake-classic`/`-jobs` `*-16x5` |
 | R7 | rs | `q` names that are invalid UTF-8 or contain NUL get `E:Corrupt` (Zig answers with empty series); a range ending 10 s before i64 max gets an `R` (Zig `E:BadRange`). | `hostile-client-answers` |
