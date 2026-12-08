@@ -1,18 +1,33 @@
-// Per-job tracking for agent-coord leases (Linux, cgroup v2; port of jobs.zig
-// via the C port's jobs_linux.c).
+// Per-job tracking for agent-coord leases (port of jobs.zig via the C port's
+// jobs_linux.c).
 //
-// Every 2 s: discover agent-coord job cgroups under the user manager
-// (agent-coord-<lease>-<pid>.scope and the leases' run_unit/unit services),
-// map them to lease id, label and requester from agent-coord's state.json
-// (read-only), and sample cpu.stat, memory.current/peak, io.stat, pressure and
-// NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in 5-minute blocks; a
-// summary line goes to jobs/<YYYY-MM>.jsonl when the job ends; live
-// accumulators go to jobs/live.state every minute. See docs/FORMAT.md.
+// Linux (cgroup v2), every 2 s: discover agent-coord job cgroups under the
+// user manager (agent-coord-<lease>-<pid>.scope and the leases' run_unit/unit
+// services), map them to lease id, label and requester from agent-coord's
+// state.json (read-only), and sample cpu.stat, memory.current/peak, io.stat,
+// pressure and NVML per-process VRAM/SM.
+//
+// macOS (no cgroups), every 2 s: read state.json when it changed, take one
+// process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's process
+// tree from its pid (VTJobsTree.m), summing proc_pid_rusage: CPU time (own
+// plus reaped children), phys_footprint, disk bytes and ri_energy_nj.
+// Pressure and GPU fields are unavailable there (null in the JSON).
+//
+// Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
+// jobs/<YYYY-MM>.jsonl when the job ends; live accumulators go to
+// jobs/live.state every minute. See docs/FORMAT.md.
 #import "VTJobs.h"
-#import "VTCollectLinux.h"
 #import "VTJSON.h"
-#import "VTLinuxParse.h"
+#import "linux/VTLinuxParse.h" // portable parsers; macOS builds it too (Makefile)
+#ifdef __linux__
+#import "VTCollectLinux.h"
 #import "VTLinuxSys.h"
+#else
+#include <libproc.h>
+#include <mach/mach_time.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -37,6 +52,7 @@ enum { S_CPU, S_CPU_SYS, S_MEM, S_IO_R, S_IO_W, S_PSI_CPU, S_PSI_MEM, S_PSI_IO, 
 @interface VTLinuxLease : NSObject
 @property(nonatomic, copy) NSString *leaseId, *agent, *label, *repo, *runUnit, *unit, *locks;
 @property(nonatomic) double cores, mem, granted;
+@property(nonatomic) int64_t pid; // macOS: root of the job's process tree (0: none)
 @property(nonatomic) BOOL gpuLock;
 @end
 @implementation VTLinuxLease
@@ -84,6 +100,13 @@ enum { S_CPU, S_CPU_SYS, S_MEM, S_IO_R, S_IO_W, S_PSI_CPU, S_PSI_MEM, S_PSI_IO, 
     float spark[NSPARK]; // cores, last 2 minutes
     size_t sparkHead;
     BOOL alive;
+    // macOS: the lease's process tree
+    VTProcTree *tree;
+    int32_t treeRoot;
+    uint64_t treeStart;   // the root's start time (us), 0 until seen
+    uint64_t lifeBase[2]; // tree CPU (ns) from before the grant
+    BOOL hasPrevE;
+    uint64_t prevE; // energy counter (nJ) at the previous tick
 }
 @property(nonatomic, strong) VTLinuxLease *lease;
 @property(nonatomic, copy) NSString *unit;
@@ -108,6 +131,10 @@ enum { S_CPU, S_CPU_SYS, S_MEM, S_IO_R, S_IO_W, S_PSI_CPU, S_PSI_MEM, S_PSI_IO, 
 }
 - (void)dealloc {
     [self closeFds];
+    if (tree) {
+        vt_proc_tree_free(tree);
+        free(tree);
+    }
 }
 - (void)clearBlock:(int64_t)st {
     blockStart = st;
@@ -115,11 +142,13 @@ enum { S_CPU, S_CPU_SYS, S_MEM, S_IO_R, S_IO_W, S_PSI_CPU, S_PSI_MEM, S_PSI_IO, 
         for (int i = 0; i < SLOTS; i++) block[s][i] = INT32_MIN;
     blockUsed = NO;
 }
+#ifdef __linux__
 - (void)openFds:(NSString *)cdir {
     static const char *files[8] = {"cpu.stat",     "memory.current",  "memory.peak", "io.stat",
                                    "cpu.pressure", "memory.pressure", "io.pressure", "cgroup.procs"};
     for (int i = 0; i < 8; i++) fds[i] = vt_open_ro([NSString stringWithFormat:@"%@/%s", cdir, files[i]]);
 }
+#endif
 - (void)setUnit:(NSString *)unit {
     _unit = [unit copy];
     _unitBytes = VTBytes(_unit);
@@ -237,12 +266,18 @@ static void common_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
     kv_f(b, "mem_avg", 0, j->memN > 0 ? j->memSum / (double)j->memN : 0);
     kv_u(b, "io_r", j->io[0]);
     kv_u(b, "io_w", j->io[1]);
-    kv_f(b, "psi_cpu_s", 1, (double)j->psiUs[0] / 1e6);
-    kv_f(b, "psi_mem_s", 1, (double)j->psiUs[1] / 1e6);
-    kv_f(b, "psi_io_s", 1, (double)j->psiUs[2] / 1e6);
-    kv_u(b, "vram_peak", j->vramPeak);
-    kv_f(b, "sm_avg", 1, j->smN > 0 ? j->smSum / (double)j->smN : 0);
-    kv_f(b, "gpu_active_s", 0, j->gpuActiveS);
+    if (j->tree) {
+        // macOS process trees: no pressure, no per-process GPU
+        [b vt_cstr:",\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null,\"sm_avg\":null,"
+                   "\"gpu_active_s\":null"];
+    } else {
+        kv_f(b, "psi_cpu_s", 1, (double)j->psiUs[0] / 1e6);
+        kv_f(b, "psi_mem_s", 1, (double)j->psiUs[1] / 1e6);
+        kv_f(b, "psi_io_s", 1, (double)j->psiUs[2] / 1e6);
+        kv_u(b, "vram_peak", j->vramPeak);
+        kv_f(b, "sm_avg", 1, j->smN > 0 ? j->smSum / (double)j->smN : 0);
+        kv_f(b, "gpu_active_s", 0, j->gpuActiveS);
+    }
     kv_f(b, "e_cpu_wh", 3, j->eCpuJ / 3600);
     kv_f(b, "e_gpu_wh", 3, j->eGpuJ / 3600);
     kv_f(b, "e_wh", 3, (j->eCpuJ + j->eGpuJ) / 3600);
@@ -290,15 +325,26 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
     int64_t _stateMtimeNs;
     BOOL _hasStateMtime;
     uint64_t _stateCheckedNs;
+    int64_t _lastPersist, _lastRetention;
+    NSString *_jobsDir;
+    VTScratch *_scratch;
+#ifdef __linux__
     // accumulated machine energy since the last job tick
     double _accBusyUs, _accPkgJ;
     BOOL _accPkgKnown;
     double _accGpuJ[VT_NVML_MAX_DEVS];
-    int64_t _lastGpuQuery, _lastPersist, _lastRetention;
-    NSString *_jobsDir;
-    VTScratch *_scratch;
+    int64_t _lastGpuQuery;
     VTNvmlProc _procs[256];
     VTNvmlProcUtil _putil[256];
+#else
+    // the process table snapshot (sorted by ppid) and the rusage reader
+    uint8_t *_raw;
+    size_t _rawCap;
+    VTProcEntry *_procTable;
+    size_t _nprocs, _procsCap;
+    uint64_t _tbNum, _tbDen;
+    BOOL _v6Ok;
+#endif
 }
 
 + (instancetype)trackerWithConfig:(VTConfig *)cfg collector:(id<VTCollector>)col {
@@ -310,6 +356,14 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
     t->_jobs = [NSMutableArray array];
     t->_leases = @[];
     t->_scratch = [VTScratch new];
+#ifndef __linux__
+    t->_tbNum = t->_tbDen = 1;
+    mach_timebase_info_data_t tb;
+    if (mach_timebase_info(&tb) == 0 && tb.denom > 0) {
+        t->_tbNum = tb.numer;
+        t->_tbDen = tb.denom;
+    }
+#endif
     return t;
 }
 
@@ -317,6 +371,10 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
     // keep live accumulators and the open blocks for a restart
     [self persist];
     for (VTLinuxJob *j in _jobs) [self flushBlock:j];
+#ifndef __linux__
+    free(_raw);
+    free(_procTable);
+#endif
 }
 
 // ------------------------------------------------------------ agent-coord state
@@ -329,7 +387,11 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
     NSString *path = [_cfg.agentCoordDir stringByAppendingPathComponent:@"state.json"];
     struct stat st;
     if (stat(path.fileSystemRepresentation, &st) != 0) return;
+#ifdef __APPLE__
+    int64_t mt = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
     int64_t mt = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
     if (_hasStateMtime && mt == _stateMtimeNs) return;
     NSData *data = VTReadFile(path, (size_t)64 << 20, NULL);
     NSData *slice = data ? VTJobsLeasesSlice(data) : nil;
@@ -349,6 +411,8 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
         l.cores = VTJSONNum(d[@"cores"]);
         l.mem = VTJSONNum(d[@"mem"]);
         l.granted = VTJSONNum(d[@"granted"]);
+        double pid = VTJSONNum(d[@"pid"]);
+        l.pid = pid >= 1 && pid <= INT32_MAX ? (int64_t)pid : 0;
         // Zig joins the locks into 96 bytes and stops at the first that does
         // not fit (after the "gpu" check of that lock)
         NSMutableData *locks = [NSMutableData data];
@@ -371,6 +435,7 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
     _hasStateMtime = YES;
 }
 
+#ifdef __linux__
 - (VTLinuxLease *)findLease:(NSString *)leaseId {
     for (VTLinuxLease *l in _leases)
         if ([l.leaseId isEqualToString:leaseId]) return l;
@@ -460,6 +525,8 @@ static void live_json(NSMutableData *b, VTLinuxJob *j, int64_t now) {
 }
 
 // ------------------------------------------------------------ files
+
+#endif
 
 static int append_file(NSString *path, NSData *data) {
     int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
@@ -595,6 +662,53 @@ static uint64_t tok_u(const char **p, const char *end) {
 
 // ------------------------------------------------------------ sampling
 
+// Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline.
+- (void)recordCpu:(VTLinuxJob *)j now:(int64_t)now dt:(double)dt stat:(VTCgCpuStat)cs {
+    if (!j->hasCpuBase) {
+        j->cpuBase = cs;
+        j->hasCpuBase = YES;
+    }
+    if (j->hasPrevCpu && dt > 0) {
+        double d = (double)subs(cs.usageUs, j->prevCpu.usageUs);
+        j->cpuDeltaUs = d;
+        double cores = d / 1e6 / dt;
+        [self record:j now:now series:S_CPU value:vt_f2i(cores * 100)];
+        [self record:j now:now series:S_CPU_SYS value:vt_f2i((double)subs(cs.systemUs, j->prevCpu.systemUs) / 1e6 / dt * 100)];
+        if (cores > j->coresMax) j->coresMax = cores;
+        double bk = round(cores * 4);
+        j->hist[bk < 255 ? (size_t)bk : 255]++;
+        j->spark[j->sparkHead] = (float)cores;
+        j->sparkHead = (j->sparkHead + 1) % NSPARK;
+    }
+    j->prevCpu = cs;
+    j->hasPrevCpu = YES;
+    j->cpu = cs;
+}
+
+// Memory in use now (bytes): the mem series, average and peak.
+- (void)recordMem:(VTLinuxJob *)j now:(int64_t)now bytes:(uint64_t)v {
+    [self record:j now:now series:S_MEM value:(int64_t)(v >> 20)];
+    j->memSum += (double)v;
+    j->memN++;
+    if (v > j->memPeak) j->memPeak = v;
+}
+
+// Cumulative disk bytes read and written: the io.r and io.w series.
+- (void)recordIo:(VTLinuxJob *)j now:(int64_t)now dt:(double)dt io:(const uint64_t *)io {
+    if (!j->hasIoBase) {
+        memcpy(j->ioBase, io, sizeof j->ioBase);
+        j->hasIoBase = YES;
+    }
+    if (j->hasPrevIo && dt > 0) {
+        [self record:j now:now series:S_IO_R value:vt_f2i(vt_sig((double)subs(io[0], j->prevIo[0]) / 1024 / dt, 2))];
+        [self record:j now:now series:S_IO_W value:vt_f2i(vt_sig((double)subs(io[1], j->prevIo[1]) / 1024 / dt, 2))];
+    }
+    memcpy(j->prevIo, io, sizeof j->prevIo);
+    j->hasPrevIo = YES;
+    memcpy(j->io, io, sizeof j->io);
+}
+
+#ifdef __linux__
 static const char *read_fd(int fd, char *buf, size_t cap, size_t *n) {
     long r = vt_pread_small(fd, buf, cap);
     if (r < 0) return NULL;
@@ -621,47 +735,14 @@ static BOOL trimmed_u64(const char *text, size_t n, uint64_t *v) {
     j->lastSeen = now;
     VTCgCpuStat cs;
     vt_parse_cpu_stat(text, n, &cs);
-    if (!j->hasCpuBase) {
-        j->cpuBase = cs;
-        j->hasCpuBase = YES;
-    }
-    if (j->hasPrevCpu && dt > 0) {
-        double d = (double)subs(cs.usageUs, j->prevCpu.usageUs);
-        j->cpuDeltaUs = d;
-        double cores = d / 1e6 / dt;
-        [self record:j now:now series:S_CPU value:vt_f2i(cores * 100)];
-        [self record:j now:now series:S_CPU_SYS value:vt_f2i((double)subs(cs.systemUs, j->prevCpu.systemUs) / 1e6 / dt * 100)];
-        if (cores > j->coresMax) j->coresMax = cores;
-        double bk = round(cores * 4);
-        j->hist[bk < 255 ? (size_t)bk : 255]++;
-        j->spark[j->sparkHead] = (float)cores;
-        j->sparkHead = (j->sparkHead + 1) % NSPARK;
-    }
-    j->prevCpu = cs;
-    j->hasPrevCpu = YES;
-    j->cpu = cs;
+    [self recordCpu:j now:now dt:dt stat:cs];
     uint64_t v;
-    if ((text = read_fd(j->fds[1], buf, sizeof buf, &n)) && trimmed_u64(text, n, &v)) {
-        [self record:j now:now series:S_MEM value:(int64_t)(v >> 20)];
-        j->memSum += (double)v;
-        j->memN++;
-        if (v > j->memPeak) j->memPeak = v;
-    }
+    if ((text = read_fd(j->fds[1], buf, sizeof buf, &n)) && trimmed_u64(text, n, &v)) [self recordMem:j now:now bytes:v];
     if ((text = read_fd(j->fds[2], buf, sizeof buf, &n)) && trimmed_u64(text, n, &v) && v > j->memPeak) j->memPeak = v;
     if ((text = read_fd(j->fds[3], buf, sizeof buf, &n))) {
         uint64_t io[2];
         vt_parse_io_stat(text, n, io);
-        if (!j->hasIoBase) {
-            memcpy(j->ioBase, io, sizeof io);
-            j->hasIoBase = YES;
-        }
-        if (j->hasPrevIo && dt > 0) {
-            [self record:j now:now series:S_IO_R value:vt_f2i(vt_sig((double)subs(io[0], j->prevIo[0]) / 1024 / dt, 2))];
-            [self record:j now:now series:S_IO_W value:vt_f2i(vt_sig((double)subs(io[1], j->prevIo[1]) / 1024 / dt, 2))];
-        }
-        memcpy(j->prevIo, io, sizeof io);
-        j->hasPrevIo = YES;
-        memcpy(j->io, io, sizeof io);
+        [self recordIo:j now:now dt:dt io:io];
     }
     for (int k = 0; k < 3; k++) {
         if (!(text = read_fd(j->fds[4 + k], buf, sizeof buf, &n))) continue;
@@ -821,7 +902,15 @@ static BOOL trimmed_u64(const char *text, size_t n, uint64_t *v) {
     _accPkgJ = 0;
     _accPkgKnown = NO;
     memset(_accGpuJ, 0, sizeof _accGpuJ);
-    // finished jobs: cgroup gone (swap-remove, as Zig, so the order matches)
+    [self endTick:now pt:&pt];
+}
+#endif
+
+// Drop finished jobs (summary line), persist and apply retention.
+- (void)endTick:(int64_t)now pt:(uint64_t *)ptp {
+    uint64_t pt = *ptp;
+    // finished jobs: cgroup (or process tree) gone (swap-remove, as Zig, so
+    // the order matches)
     NSUInteger i = 0;
     while (i < _jobs.count) {
         VTLinuxJob *j = _jobs[i];
@@ -843,7 +932,223 @@ static BOOL trimmed_u64(const char *text, size_t n, uint64_t *v) {
         _lastRetention = now;
     }
     mark(4, &pt);
+    *ptp = pt;
 }
+
+#ifndef __linux__
+// ------------------------------------------------------------ macOS trees
+
+// The process table: one KERN_PROC_ALL snapshot, sorted by ppid. struct
+// kinfo_proc (LP64, arm64 and x86_64) is 648 bytes; kp_proc.p_starttime
+// (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
+- (BOOL)loadTable {
+    enum { KP = 648 };
+    _nprocs = 0;
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    for (int tries = 0; tries < 4; tries++) {
+        size_t need = 0;
+        if (_rawCap < 64 * KP) {
+            if (sysctl(mib, 3, NULL, &need, NULL, 0) != 0) return NO;
+            size_t cap = need + need / 4 + 16 * KP;
+            uint8_t *nb = realloc(_raw, cap);
+            if (!nb) return NO;
+            _raw = nb;
+            _rawCap = cap;
+        }
+        size_t len = _rawCap;
+        if (sysctl(mib, 3, _raw, &len, NULL, 0) != 0) {
+            // ENOMEM: the table grew past the buffer
+            need = 0;
+            if (sysctl(mib, 3, NULL, &need, NULL, 0) != 0) return NO;
+            size_t cap = need + need / 4 > _rawCap * 2 ? need + need / 4 : _rawCap * 2;
+            uint8_t *nb = realloc(_raw, cap);
+            if (!nb) return NO;
+            _raw = nb;
+            _rawCap = cap;
+            continue;
+        }
+        size_t n = len / KP;
+        if (n > _procsCap) {
+            VTProcEntry *np = realloc(_procTable, n * sizeof *np);
+            if (!np) return NO;
+            _procTable = np;
+            _procsCap = n;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const uint8_t *r = _raw + i * KP;
+            int64_t sec;
+            int32_t usec, pid, ppid;
+            memcpy(&sec, r, 8);
+            memcpy(&usec, r + 8, 4);
+            memcpy(&pid, r + 40, 4);
+            memcpy(&ppid, r + 560, 4);
+            _procTable[i] = (VTProcEntry){.pid = pid,
+                                          .ppid = ppid,
+                                          .start_us = (uint64_t)(sec > 0 ? sec : 0) * 1000000u + (uint64_t)(usec > 0 ? usec : 0)};
+        }
+        _nprocs = n;
+        vt_proc_entries_sort(_procTable, n);
+        return YES;
+    }
+    return NO;
+}
+
+typedef struct {
+    uint64_t tbNum, tbDen;
+    BOOL *v6Ok;
+} VTRusageCtx;
+
+// proc_pid_rusage: v6 for energy, v4 before macOS 14. The buffer is sized
+// past every SDK's v6.
+static bool read_usage(void *ctx, int32_t pid, VTProcUsage *out) {
+    VTRusageCtx *c = ctx;
+    uint64_t ri[2 + 80];
+    memset(ri, 0, sizeof ri);
+    bool v6 = true;
+    if (proc_pid_rusage(pid, 6, (rusage_info_t *)ri) != 0) {
+        v6 = false;
+        if (*c->v6Ok || proc_pid_rusage(pid, 4, (rusage_info_t *)ri) != 0) return false;
+    }
+    if (v6) *c->v6Ok = YES;
+    const uint64_t *f = ri + 2; // after the 16-byte UUID
+#define NS_OF(x) (((x) > UINT64_MAX / c->tbNum ? UINT64_MAX : (x) * c->tbNum) / c->tbDen)
+    *out = (VTProcUsage){.u = NS_OF(f[0]),
+                         .s = NS_OF(f[1]),
+                         .cu = NS_OF(f[10]),
+                         .cs = NS_OF(f[11]),
+                         .rd = f[16],
+                         .wr = f[17],
+                         .e = v6 ? f[40] : 0,
+                         .mem = f[7],
+                         .has_e = v6};
+#undef NS_OF
+    return true;
+}
+
+- (VTLinuxJob *)jobOfLease:(NSString *)leaseId {
+    for (VTLinuxJob *j in _jobs)
+        if ([j.lease.leaseId isEqualToString:leaseId]) return j;
+    return nil;
+}
+
+static NSString *tree_unit(VTLinuxLease *l) {
+    if (l.runUnit.length) return l.runUnit;
+    if (l.unit.length) return l.unit;
+    return [NSString stringWithFormat:@"pid-%lld", (long long)l.pid];
+}
+
+- (void)sampleTree:(VTLinuxJob *)j now:(int64_t)now nowNs:(uint64_t)nowNs {
+    VTProcTree *tr = j->tree;
+    if (j->treeStart == 0) {
+        for (size_t i = 0; i < _nprocs; i++)
+            if (_procTable[i].pid == j->treeRoot) j->treeStart = _procTable[i].start_us;
+        if (j->treeStart == 0) {
+            j->alive = NO;
+            return;
+        }
+    }
+    VTRusageCtx ctx = {_tbNum, _tbDen, &_v6Ok};
+    if (!vt_proc_tree_sample(tr, _procTable, _nprocs, j->treeRoot, j->treeStart, read_usage, &ctx)) {
+        j->alive = NO;
+        return;
+    }
+    j->lastSeen = now;
+    double dt = j->prevNs > 0 ? (double)(nowNs - j->prevNs) / 1e9 : 0;
+    j->cpuDeltaUs = 0;
+    // a root older than the grant (hold --pid of a shell): its earlier CPU
+    // time is not the job's
+    if (!j->hasCpuBase) {
+        double rootS = (double)j->treeStart / 1e6;
+        if (j.lease.granted > 0 && rootS < j.lease.granted - 2) {
+            j->lifeBase[0] = tr->u;
+            j->lifeBase[1] = tr->s;
+        }
+    }
+    VTCgCpuStat cs;
+    cs.userUs = subs(tr->u, j->lifeBase[0]) / 1000;
+    cs.systemUs = subs(tr->s, j->lifeBase[1]) / 1000;
+    cs.usageUs = cs.userUs + cs.systemUs;
+    [self recordCpu:j now:now dt:dt stat:cs];
+    [self recordMem:j now:now bytes:tr->mem];
+    uint64_t io[2] = {tr->rd, tr->wr};
+    [self recordIo:j now:now dt:dt io:io];
+    if (tr->has_e) {
+        if (j->hasPrevE && dt > 0) {
+            double ej = (double)subs(tr->e, j->prevE) / 1e9;
+            j->eCpuJ += ej;
+            [self record:j now:now series:S_W value:vt_f2i(ej / dt * 10)];
+        }
+        j->prevE = tr->e;
+        j->hasPrevE = YES;
+    }
+    j->prevNs = nowNs;
+}
+
+// Leases with a pid become jobs; each job's process tree is walked in one
+// process table snapshot.
+- (void)tickTrees:(int64_t)now pt:(uint64_t *)pt {
+    [self refreshLeases:YES];
+    mark(0, pt);
+    for (VTLinuxJob *j in _jobs) j->alive = NO;
+    BOOL wantNew = NO;
+    for (VTLinuxLease *l in _leases) {
+        if (l.pid <= 0) continue;
+        VTLinuxJob *j = [self jobOfLease:l.leaseId];
+        if (!j) {
+            wantNew = YES;
+            continue;
+        }
+        if ((int64_t)j->treeRoot != l.pid) {
+            // the lease's pid changed (a restarted unit or pidfile): follow
+            // the new tree; the job's totals keep counting
+            j->treeRoot = (int32_t)l.pid;
+            j->treeStart = 0;
+            j->tree->nmembers = 0;
+            j.unit = cut255(tree_unit(l));
+        }
+        j->alive = YES;
+    }
+    BOOL any = wantNew;
+    for (VTLinuxJob *j in _jobs) any = any || j->alive;
+    if (!any || ![self loadTable]) return;
+    mark(1, pt);
+    // a lease becomes a job once its process is seen (a lease whose process
+    // has ended is not tracked again)
+    if (wantNew)
+        for (VTLinuxLease *l in _leases) {
+            if (l.pid <= 0 || [self jobOfLease:l.leaseId]) continue;
+            if (_jobs.count >= MAX_JOBS) break;
+            BOOL seen = NO;
+            for (size_t i = 0; i < _nprocs && !seen; i++) seen = _procTable[i].pid == l.pid;
+            if (!seen) continue;
+            VTLinuxJob *j = [VTLinuxJob new];
+            j.lease = l;
+            j.unit = cut255(tree_unit(l));
+            j->start = grant_time(l.granted, now);
+            j->seenStart = now;
+            j->lastSeen = now;
+            j->alive = YES;
+            j->tree = calloc(1, sizeof *j->tree);
+            j->treeRoot = (int32_t)l.pid;
+            [j clearBlock:now - vt_mod_floor(now, INTERVAL)];
+            [_jobs addObject:j];
+            [self restore:j];
+        }
+    uint64_t nowNs = VTMonoNs();
+    for (VTLinuxJob *j in _jobs)
+        if (j->alive) [self sampleTree:j now:now nowNs:nowNs];
+    mark(2, pt);
+}
+
+- (void)tick:(int64_t)now collector:(id<VTCollector>)col {
+    if (vt_mod_floor(now, INTERVAL) != 0) return;
+    @autoreleasepool {
+        uint64_t pt = cpu_ns();
+        [self tickTrees:now pt:&pt];
+        [self endTick:now pt:&pt];
+    }
+}
+#endif
 
 - (void)appendJSON:(NSMutableData *)out since:(int64_t)since {
     int64_t now = VTNowS();

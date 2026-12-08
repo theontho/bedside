@@ -22,6 +22,7 @@ NS_ASSUME_NONNULL_BEGIN
     uint64_t last_req_ns;
     int64_t cached_at; // when a restored answer was saved; 0 when fresh
     double price;      // vnil() when unknown
+    BOOL macos;        // jobs are process trees: measured energy, no pressure or per-process GPU
 }
 @property(nonatomic, readonly) NSArray<VTJobsViewRow *> *live, *done;
 @property(nonatomic, readonly) BOOL have;

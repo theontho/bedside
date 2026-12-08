@@ -655,7 +655,7 @@ void VTClientConsume(VTClient *c, size_t size) {
     _db.syncEveryNs = (uint64_t)_cfg.fsyncSeconds * 1000000000ULL;
     _col = VTCollectorCreate(_reg);
     if (_cfg.plug.url.length) _plug = [VTPlug plugWithConfig:_cfg.plug registry:_reg];
-    if (VT_LINUX && _cfg.jobs) _jobs = [VTJobTracker trackerWithConfig:_cfg collector:_col];
+    if (_cfg.jobs) _jobs = [VTJobTracker trackerWithConfig:_cfg collector:_col];
     VTErr(@"vitals: daemon on %@: %lu series, data in %@, socket %@\n", _host, (unsigned long)_reg.count, _cfg.dataDir, _cfg.socket);
     int rc = [self run];
     if (rc == 0)

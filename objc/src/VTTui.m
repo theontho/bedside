@@ -1088,6 +1088,8 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
         jobs->price = info_num(info, "price_per_kwh");
         const char *cur = info_get(info, "currency");
         jobs.currency = cur ? (VTString(cur, strlen(cur))) : @"$";
+        const char *os = info_get(info, "os");
+        jobs->macos = os && strcmp(os, "macos") == 0;
         char lb[96];
         const char *lm = app_loading_msg(self, lb, sizeof lb);
         if (lm && connecting) {

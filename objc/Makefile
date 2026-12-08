@@ -6,7 +6,8 @@
 #   make check      test + a short fuzz pass under the sanitizers
 #   make mrr        manual retain/release build of the storage core (for comparison)
 #
-# Sources: src/*.m everywhere, src/mac/*.m on macOS, src/linux/*.m on Linux.
+# Sources: src/*.m everywhere, src/mac/*.m on macOS, src/linux/*.m on Linux
+# (and src/linux/VTLinuxParse.m on macOS too).
 # On Linux Foundation is GNUstep Base on libobjc2, built user-level under
 # $(GNUSTEP) (see README.md); the binary finds them through an $ORIGIN rpath.
 
@@ -36,6 +37,10 @@ DBG := -O0 -g
 SANFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 
 SRC := $(wildcard src/*.m) $(wildcard src/$(PLAT)/*.m)
+ifeq ($(PLAT),mac)
+  # the portable /proc-style parsers: the job tracker (VTJobsTracker.m) uses them on macOS too
+  SRC += src/linux/VTLinuxParse.m
+endif
 HDR := $(wildcard src/*.h) $(wildcard src/$(PLAT)/*.h)
 OBJ := $(patsubst src/%.m,build/obj/%.o,$(SRC))
 DOBJ := $(patsubst src/%.m,build/dbg/%.o,$(SRC))

@@ -183,7 +183,7 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
         return;
     }
     if (tracked == 0) {
-        scr_text(s, 0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", st_dim(), s->w);
+        scr_text(s, 0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", st_dim(), s->w);
         return;
     }
     if (!_have) {
@@ -242,7 +242,7 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
             x += scr_text(s, x, y, g, pct_color(r->sm), w > x ? w - x : 0) + 2;
         }
         char wb[16], cb[48];
-        const char *pw = fmtb(lb, sizeof lb, "%s %sWh%s", watts_str(wb, sizeof wb, or_else(r->watts, 0)), zd(r->e_wh, 1),
+        const char *pw = fmtb(lb, sizeof lb, "%s %sWh%s", is_nil(r->watts) ? "n/a" : watts_str(wb, sizeof wb, r->watts), zd(r->e_wh, 1),
                               [self cost:r->e_wh buf:cb cap:sizeof cb]);
         size_t pl = strlen(pw);
         if (w > x + pl) scr_text(s, w - pl, y, pw, st_fgc(C_YELLOW), pl);
@@ -272,7 +272,10 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
         scr_text(s, name_w + 1, y, line, over ? st_fgc(C_YELLOW) : st_dim(), w > name_w + 1 ? w - (name_w + 1) : 0);
         y++;
     }
-    scr_text(s, 0, s->h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", st_dim(), w);
+    scr_text(s, 0, s->h - 1,
+             macos ? "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+                   : "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM",
+             st_dim(), w);
 }
 
 @end
