@@ -308,7 +308,7 @@ TUI keys:
 | Key | Action |
 |---|---|
 | `q` | quit |
-| `tab` / `shift-tab`, or `1`–`9` | switch host (in the fleet view, `1`–`9` opens that host) |
+| `tab` / `shift-tab` | switch host (or press `f` for fleet view, where `1`–`9` or click opens a host) |
 | `+` / `z` | zoom in |
 | `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo) |
 | `←` / `→`, or `h` / `l` | scroll back and forth |
@@ -323,7 +323,7 @@ TUI keys:
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy (only the keys the host offers) |
 | `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
 | `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
-| `o` | show or hide the process and sensors boxes |
+| `1`–`7` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`) |
 
 A narrow window too short for every box (a phone in portrait, a short
 split) gets a page taller than the window instead of dropping or squeezing
@@ -396,10 +396,12 @@ config.
   hottest readings and a "+N" count.
 
 Wide terminals (150+ columns) put the processes on the right at full height
-and the sensors beside power; medium ones (100–149) show them only after
-`o`, in the net and disks areas; stacks and strips add them after the other
-boxes. They appear only for daemons that advertise them (`procs=` and
-`sensors=1` in the info reply), and are requested only while on screen.
+and the sensors beside power; medium ones (100–149) start with them hidden
+until toggled on with `6` / `7`; stacks and strips add them after the other
+boxes. Every box is numbered (`¹`–`⁷`) and can be shown or hidden
+independently with keys `1`–`7`. Processes and sensors appear only for
+daemons that advertise them (`procs=` and `sensors=1` in the info reply),
+and are requested only while on screen.
 
 The layout depends only on the terminal size, so values never move a box:
 
@@ -519,7 +521,7 @@ cpu = 90                      # (an exact name before any glob); unset series ke
 "g*.t" = 80                   # mem.press 1, gN.t 80, gN.u 90, psi.mem 10, psi.io 20,
 "d.*.u" = "off"               # d.<d>.u 90; "off" (or false) turns one off
 
-[hosts]                       # for the TUI (tab / 1-9) and --host; port 7777 if none
+[hosts]                       # for the TUI (tab / fleet) and --host; port 7777 if none
 gpu-box = "100.64.0.2:7777"   # no token
 nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/vitals/keys/nas" }
 

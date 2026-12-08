@@ -62,6 +62,10 @@ impl PanelState {
 
     pub fn on_sensors(&mut self, payload: &[u8]) {
         self.ents = sensors::parse(payload, MAX_SENSORS);
+        self.ents.sort_by(|a, b| {
+            let (ga, gb) = (sensors::group_rank(&a.group), sensors::group_rank(&b.group));
+            ga.cmp(&gb).then_with(|| if ga == sensors::GROUPS.len() { a.group.cmp(&b.group) } else { std::cmp::Ordering::Equal })
+        });
         self.have_sensors = true;
     }
 
@@ -241,12 +245,12 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     // the wheel over the box scrolls the list
     st.procs_on_screen = st.hits.add(r.x, r.y, r.w, r.h, Act::Procs);
     let col = btop::t().proc_box;
-    let in_ = btop::box_(s, r, col, "proc");
+    let in_ = btop::box_(s, r, col, btop::BOX_PROCS, "proc");
     let pv = &mut st.pv;
     let info = &st.info;
     // sort keys, right-aligned in the top border: "c cpu" with the hotkey
     // lit; narrower: "c▼ m d"; narrower still: only the active key. The
-    // title ("proc", 8 columns with its corner) is never overwritten.
+    // title ("⁶proc", 9 columns with its corner) is never overwritten.
     {
         let mut full_w = 0;
         let mut short_w = 0;
@@ -258,7 +262,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             full_w += 2 + 2 + KEY_NAMES[i].len() + act;
             short_w += 2 + 1 + act;
         }
-        const TITLE_W: usize = 9;
+        const TITLE_W: usize = 10;
         let mode = if full_w + TITLE_W <= r.w {
             2
         } else if short_w + TITLE_W <= r.w {
@@ -560,7 +564,7 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
     st.pv.want_sensors = true;
     let pv = &st.pv;
     let col = btop::t().cpu_box;
-    let in_ = btop::box_(s, r, col, "sensors");
+    let in_ = btop::box_(s, r, col, btop::BOX_SENSORS, "sensors");
     if in_.r.w < 12 || in_.r.h < 1 {
         return;
     }
@@ -574,14 +578,9 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
         return;
     }
     let ents = &pv.ents;
-    let mut idx: Vec<usize> = (0..ents.len()).collect();
-    idx.sort_by(|&a, &b| {
-        let (ga, gb) = (sensors::group_rank(&ents[a].group), sensors::group_rank(&ents[b].group));
-        ga.cmp(&gb).then_with(|| if ga == sensors::GROUPS.len() { ents[a].group.cmp(&ents[b].group) } else { std::cmp::Ordering::Equal }).then(a.cmp(&b))
-    });
-    let mut spans: Vec<GroupSpan> = Vec::new();
-    for (i, &e) in idx.iter().enumerate() {
-        let g = ents[e].group.as_str();
+    let mut spans: Vec<GroupSpan> = Vec::with_capacity(12);
+    for (i, ent) in ents.iter().enumerate() {
+        let g = ent.group.as_str();
         if spans.last().is_none_or(|sp| sp.name != g) {
             if spans.len() == 32 {
                 break;
@@ -590,8 +589,8 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
         }
         let sp = spans.last_mut().unwrap();
         sp.n += 1;
-        if let Some(v) = ents[e].value
-            && ents[e].unit == "C"
+        if let Some(v) = ent.value
+            && ent.unit == "C"
         {
             sp.temps = true;
             sp.max = Some(sp.max.map_or(v, |m| m.max(v)));
@@ -614,7 +613,7 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
             let g = in_.sub(cx * cw, 0, cw - 1, in_.r.h);
             let y = gi % in_.r.h;
             let mut best: Option<usize> = None;
-            for &e in &idx[sp.first..sp.first + sp.n] {
+            for e in sp.first..sp.first + sp.n {
                 let Some(v) = ents[e].value else { continue };
                 if sp.temps && ents[e].unit != "C" {
                     continue;
@@ -678,18 +677,20 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
         }
         cy += 1;
         // the shown entries: all in order, or the largest values first
-        let mut pick: Vec<usize> = idx[sp.first..sp.first + sp.n].to_vec();
+        let mut sorted: Vec<usize> = Vec::new();
         if sp.shown < sp.n {
+            sorted.extend(sp.first..sp.first + sp.n);
             // a stable sort, as std.mem.sort (insertion sort for small n) is
-            pick.sort_by(|&a, &b| {
+            sorted.sort_by(|&a, &b| {
                 let (va, vb) = (ents[a].value.unwrap_or(-1e9), ents[b].value.unwrap_or(-1e9));
                 vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal)
             });
         }
-        for (shown, (k, &e)) in pick.iter().enumerate().enumerate() {
+        for (shown, k) in (0..sp.n).enumerate() {
             if shown == sp.shown {
                 break;
             }
+            let e = if sorted.is_empty() { sp.first + k } else { sorted[k] };
             if cy >= in_.r.h {
                 cx += 1;
                 cy = 0;

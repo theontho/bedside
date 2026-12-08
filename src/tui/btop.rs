@@ -48,16 +48,56 @@ pub struct Plan {
     pub footer_y: usize,
 }
 
-/// Which boxes exist. `flip` is the `o` key: it turns the process and
-/// sensors boxes off where they are on by default (wide, narrow, strip) and
-/// on where they are off (medium, where they take the net and disks areas).
+/// The seven btop boxes, numbered 1–7 like btop.
+pub const BOX_COUNT: usize = 7;
+pub const BOX_CPU: usize = 0;
+pub const BOX_MEM: usize = 1;
+pub const BOX_DISKS: usize = 2;
+pub const BOX_NET: usize = 3;
+pub const BOX_POWER: usize = 4;
+pub const BOX_PROCS: usize = 5;
+pub const BOX_SENSORS: usize = 6;
+
+const BOX_SUP: [&str; BOX_COUNT] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷"];
+
+/// Which boxes exist on the host and any user visibility overrides (`1`–`7`).
+/// `show[i] == None` uses the layout's default (all available boxes on; on
+/// medium terminals `6 proc` and `7 sensors` start off until toggled on).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Opts {
     pub has_gpu: bool,
     pub has_power: bool,
     pub procs: bool,
     pub sensors: bool,
-    pub flip: bool,
+    pub show: [Option<bool>; BOX_COUNT],
+}
+
+impl Opts {
+    /// Which of the 7 numbered boxes the host can show.
+    pub fn avail(&self) -> [bool; BOX_COUNT] {
+        [true, true, true, true, self.has_power, self.procs, self.sensors]
+    }
+
+    /// Resolved visibility for each of the 7 numbered boxes at `kind`.
+    /// Never turns every box off (keeps `cpu` if nothing else is visible).
+    pub fn visible(&self, kind: Kind) -> [bool; BOX_COUNT] {
+        let av = self.avail();
+        let mut vis = [false; BOX_COUNT];
+        for i in 0..BOX_COUNT {
+            if !av[i] {
+                continue;
+            }
+            let def = match i {
+                BOX_PROCS | BOX_SENSORS => kind != Kind::Medium,
+                _ => true,
+            };
+            vis[i] = self.show[i].unwrap_or(def);
+        }
+        if !vis.iter().any(|&v| v) && !self.has_gpu {
+            vis[BOX_CPU] = true;
+        }
+        vis
+    }
 }
 
 /// Smallest terminal the btop view draws on; smaller ones use classic.
@@ -72,7 +112,7 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) -> Plan {
     plan_with(w, h, Opts { has_gpu, has_power, ..Opts::default() })
 }
 
-/// The kind of layout a size gets (the `o` key's meaning depends on it).
+/// The kind of layout a size gets.
 pub fn kind_of(w: usize, h: usize) -> Kind {
     if h < 6 {
         Kind::Ticker
@@ -95,99 +135,53 @@ fn empty_plan(kind: Kind, footer_y: usize) -> Plan {
 }
 
 pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
-    let has_gpu = o.has_gpu;
-    let has_power = o.has_power;
-    let panels = (o.procs || o.sensors) && !has_gpu;
-    let r0 = Rect::default();
-    if h < 6 {
+    let kind = kind_of(w, h);
+    if kind == Kind::Ticker {
         return empty_plan(Kind::Ticker, h);
     }
     // short panes give the footer row to the boxes
     let avail = if h >= 12 { h - 1 } else { h };
-    let strip_o = if panels && !o.flip { o } else { Opts::default() };
-    if h < 24 && w >= 48 {
-        return strip_plan(w, avail, has_power, strip_o);
+    let vis = o.visible(kind);
+    if kind == Kind::Strip {
+        return strip_plan(w, avail, vis);
     }
-    if w >= 150 && panels && !o.flip {
-        return wide_panels(w, avail, o);
-    }
-    let bottom = has_gpu || has_power;
-    if w >= 100 {
-        let wide = w >= 150;
-        let ch = if bottom { (avail * if wide { 34 } else { 32 } / 100).max(10) } else { (avail * 45 / 100).clamp(10, avail - 10) };
-        let rest = avail - ch;
-        let mh = if bottom { rest * 52 / 100 } else { rest };
-        let bh = rest - mh;
-        let mut p = Plan { cpu: Rect { w, h: ch, ..r0 }, ..empty_plan(if wide { Kind::Wide } else { Kind::Medium }, avail) };
-        if wide {
-            let mw = w * 27 / 100;
-            let dw = w * 30 / 100;
-            p.mem = Rect { x: 0, y: ch, w: mw, h: mh };
-            p.disks = Rect { x: mw, y: ch, w: dw, h: mh };
-            p.net = Rect { x: mw + dw, y: ch, w: w - mw - dw, h: mh };
-        } else {
-            let lw = w * 45 / 100;
-            let dh = mh / 2;
-            p.mem = Rect { x: 0, y: ch, w: lw, h: mh - dh };
-            p.disks = Rect { x: 0, y: ch + mh - dh, w: lw, h: dh };
-            p.net = Rect { x: lw, y: ch, w: w - lw, h: mh };
-        }
-        let by = ch + mh;
-        if has_gpu && has_power {
-            let gw = w * 55 / 100;
-            p.gpu = Rect { x: 0, y: by, w: gw, h: bh };
-            p.power = Rect { x: gw, y: by, w: w - gw, h: bh };
-        } else if has_gpu {
-            p.gpu = Rect { x: 0, y: by, w, h: bh };
-        } else if has_power {
-            p.power = Rect { x: 0, y: by, w, h: bh };
-        }
-        // medium with `o`: processes in the net area, sensors in the disks one
-        if !wide && panels && o.flip {
-            if o.procs {
-                p.procs = p.net;
-                p.net = r0;
-                if o.sensors {
-                    p.sensors = p.disks;
-                    p.disks = r0;
-                }
-            } else {
-                p.sensors = p.net;
-                p.net = r0;
-            }
-        }
-        return p;
-    }
-    if h < 12 {
-        return strip_plan(w, avail, has_power, strip_o);
+    if matches!(kind, Kind::Wide | Kind::Medium) {
+        return grid_plan(w, avail, kind, vis, o.has_gpu);
     }
     // narrow: stacked; boxes join in priority order while their minimum
     // heights fit, then the rest is shared by weight
     const ORDER: [usize; 8] = [0, 1, 3, 4, 5, 2, 6, 7]; // cpu mem net gpu power disks procs sensors
     const MINS: [usize; 8] = [8, 4, 4, 5, 5, 5, 6, 5]; // cpu mem disks net gpu power procs sensors
     const WEIGHTS: [usize; 8] = [30, 14, 12, 14, 15, 15, 24, 14];
-    let on_p = panels && !o.flip;
-    let present = [true, true, true, true, has_gpu, has_power, on_p && o.procs, on_p && o.sensors];
+    let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], o.has_gpu, vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
     let mut on = [false; 8];
     let mut used = 0;
     for i in ORDER {
-        if !present[i] || used + MINS[i] > avail {
+        if !present[i] || (used > 0 && used + MINS[i] > avail) {
             continue;
         }
         on[i] = true;
-        used += MINS[i];
+        used += MINS[i].min(avail);
     }
     let wsum: usize = (0..8).filter(|&i| on[i]).map(|i| WEIGHTS[i]).sum();
+    let spare = avail.saturating_sub(used);
     let mut hs = [0usize; 8];
-    let mut left = avail - used;
+    let mut left = spare;
+    let mut first_on = None;
     for i in 0..8 {
         if on[i] {
-            hs[i] = MINS[i] + (avail - used) * WEIGHTS[i] / wsum;
-            left -= hs[i] - MINS[i];
+            if first_on.is_none() {
+                first_on = Some(i);
+            }
+            let extra = (spare * WEIGHTS[i]).checked_div(wsum).unwrap_or(0);
+            hs[i] = MINS[i].min(avail) + extra;
+            left -= extra;
         }
     }
-    hs[0] += left; // rounding goes to the CPU box
-    let mut rects = [r0; 8];
+    if let Some(fi) = first_on {
+        hs[fi] += left;
+    }
+    let mut rects = [Rect::default(); 8];
     let mut y = 0;
     for i in 0..8 {
         rects[i] = Rect { x: 0, y, w: if on[i] { w } else { 0 }, h: hs[i] };
@@ -196,51 +190,163 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
     Plan { kind: Kind::Narrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], power: rects[5], procs: rects[6], sensors: rects[7], footer_y: avail }
 }
 
-/// Wide with the process and sensors boxes: cpu on top; on the left a row
-/// of mem | disks | net and a row of power | sensors; processes take the
-/// right 36% at full height.
-fn wide_panels(w: usize, avail: usize, o: Opts) -> Plan {
-    let ch = (avail * 34 / 100).max(10);
-    let rest = avail - ch;
-    let pw = if o.procs { w * 36 / 100 } else { 0 };
-    let lw = w - pw;
-    let row2 = o.has_power || o.sensors;
-    let mh = if row2 { rest * 48 / 100 } else { rest };
-    let bh = rest - mh;
-    let mut p = Plan { cpu: Rect { x: 0, y: 0, w, h: ch }, ..empty_plan(Kind::Wide, avail) };
-    let mw = lw * 32 / 100;
-    let dw = lw * 32 / 100;
-    p.mem = Rect { x: 0, y: ch, w: mw, h: mh };
-    p.disks = Rect { x: mw, y: ch, w: dw, h: mh };
-    p.net = Rect { x: mw + dw, y: ch, w: lw - mw - dw, h: mh };
-    let by = ch + mh;
-    if o.has_power && o.sensors {
-        let ww = lw * 38 / 100;
-        p.power = Rect { x: 0, y: by, w: ww, h: bh };
-        p.sensors = Rect { x: ww, y: by, w: lw - ww, h: bh };
-    } else if o.has_power {
-        p.power = Rect { x: 0, y: by, w: lw, h: bh };
-    } else if o.sensors {
-        p.sensors = Rect { x: 0, y: by, w: lw, h: bh };
+/// Split width `total` across `weights`, returning a width for every entry
+/// (0 where weight == 0) that sums to `total`.
+fn split_weights<const N: usize>(total: usize, weights: [usize; N]) -> [usize; N] {
+    let mut out = [0usize; N];
+    let sum: usize = weights.iter().sum();
+    if sum == 0 || total == 0 {
+        return out;
     }
-    if o.procs {
+    let mut used = 0;
+    let mut last = 0;
+    for i in 0..N {
+        if weights[i] > 0 {
+            out[i] = total * weights[i] / sum;
+            used += out[i];
+            last = i;
+        }
+    }
+    out[last] += total - used;
+    out
+}
+
+/// Wide (`w >= 150`) and Medium (`100 <= w < 150`) grid layout supporting
+/// arbitrary subsets of visible panels (`1`–`7`): CPU across the top,
+/// processes on the right at full body height, mem/disks/net in the middle
+/// left band and gpu/power/sensors in the bottom left band. Hidden panels
+/// give their space to the remaining visible boxes.
+fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT], has_gpu: bool) -> Plan {
+    let wide = kind == Kind::Wide;
+    let has_top = vis[BOX_CPU];
+    let has_mid = vis[BOX_MEM] || vis[BOX_DISKS] || vis[BOX_NET];
+    let has_bot = has_gpu || vis[BOX_POWER] || vis[BOX_SENSORS];
+    let has_left = has_mid || has_bot;
+    let has_right = vis[BOX_PROCS];
+    let has_body = has_left || has_right;
+    let stacked_mid = !wide && vis[BOX_MEM] && vis[BOX_DISKS] && vis[BOX_NET];
+
+    let min_body = match (has_mid, has_bot) {
+        (true, true) => if stacked_mid { 9 } else { 6 },
+        (true, false) if stacked_mid => 6,
+        _ => 3,
+    };
+    let ch = if !has_top {
+        0
+    } else if !has_body {
+        avail
+    } else {
+        let max_ch = avail.saturating_sub(min_body).max(3);
+        let want = if has_bot {
+            (avail * if wide { 34 } else { 32 } / 100).max(10)
+        } else {
+            (avail * 45 / 100).max(10)
+        };
+        want.min(max_ch)
+    };
+    let rest = avail - ch;
+    let mut p = empty_plan(kind, avail);
+    if has_top {
+        p.cpu = Rect { x: 0, y: 0, w, h: ch };
+    }
+    if !has_body {
+        return p;
+    }
+
+    let pw = if !has_right {
+        0
+    } else if !has_left {
+        w
+    } else {
+        (w * 36 / 100).clamp(24, w.saturating_sub(24))
+    };
+    let lw = w - pw;
+    if has_right {
         p.procs = Rect { x: lw, y: ch, w: pw, h: rest };
+    }
+    if !has_left {
+        return p;
+    }
+
+    let (mh, bh) = match (has_mid, has_bot) {
+        (true, false) => (rest, 0),
+        (false, true) => (0, rest),
+        (true, true) => {
+            let min_m = if stacked_mid { 6 } else { 3 };
+            let pct = if stacked_mid {
+                52
+            } else if has_right || vis[BOX_SENSORS] {
+                48
+            } else {
+                52
+            };
+            let m = (rest * pct / 100).clamp(min_m, rest.saturating_sub(3));
+            (m, rest - m)
+        }
+        (false, false) => (0, 0),
+    };
+
+    if has_mid {
+        if stacked_mid {
+            let lcol = lw * 45 / 100;
+            let dh = mh / 2;
+            p.mem = Rect { x: 0, y: ch, w: lcol, h: mh - dh };
+            p.disks = Rect { x: 0, y: ch + mh - dh, w: lcol, h: dh };
+            p.net = Rect { x: lcol, y: ch, w: lw - lcol, h: mh };
+        } else {
+            let mw_w = if has_right { [32, 32, 36] } else { [27, 30, 43] };
+            let ws = split_weights(
+                lw,
+                [if vis[BOX_MEM] { mw_w[0] } else { 0 }, if vis[BOX_DISKS] { mw_w[1] } else { 0 }, if vis[BOX_NET] { mw_w[2] } else { 0 }],
+            );
+            let mut x = 0;
+            if ws[0] > 0 {
+                p.mem = Rect { x, y: ch, w: ws[0], h: mh };
+                x += ws[0];
+            }
+            if ws[1] > 0 {
+                p.disks = Rect { x, y: ch, w: ws[1], h: mh };
+                x += ws[1];
+            }
+            if ws[2] > 0 {
+                p.net = Rect { x, y: ch, w: ws[2], h: mh };
+            }
+        }
+    }
+
+    if has_bot {
+        let by = ch + mh;
+        let ws = split_weights(
+            lw,
+            [if has_gpu { 55 } else { 0 }, if vis[BOX_POWER] { if has_gpu { 45 } else { 38 } } else { 0 }, if vis[BOX_SENSORS] { 62 } else { 0 }],
+        );
+        let mut x = 0;
+        if ws[0] > 0 {
+            p.gpu = Rect { x, y: by, w: ws[0], h: bh };
+            x += ws[0];
+        }
+        if ws[1] > 0 {
+            p.power = Rect { x, y: by, w: ws[1], h: bh };
+            x += ws[1];
+        }
+        if ws[2] > 0 {
+            p.sensors = Rect { x, y: by, w: ws[2], h: bh };
+        }
     }
     p
 }
 
-/// One row of boxes, full height: cpu, mem, disks, net, power from the left.
-/// Boxes join in priority order (cpu mem net power disks) while their
-/// minimum widths fit; the spare width is shared by weight.
-fn strip_plan(w: usize, avail: usize, has_power: bool, o: Opts) -> Plan {
+/// One row of boxes, full height: cpu, mem, disks, net, power, procs, sensors.
+/// Boxes join in priority order while their minimum widths fit; the spare
+/// width is shared by weight.
+fn strip_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
     const MINS: [usize; 7] = [30, 22, 22, 22, 24, 44, 28]; // cpu mem disks net power procs sensors
     const WEIGHTS: [usize; 7] = [60, 16, 12, 14, 14, 40, 18];
     const ORDER: [usize; 7] = [0, 1, 3, 4, 2, 5, 6];
-    let present = [true, true, true, true, has_power, o.procs, o.sensors];
     let mut on = [false; 7];
     let mut used = 0;
     for i in ORDER {
-        if !present[i] || (i != 0 && used + MINS[i] > w) {
+        if !vis[i] || (used > 0 && used + MINS[i] > w) {
             continue;
         }
         on[i] = true;
@@ -250,14 +356,20 @@ fn strip_plan(w: usize, avail: usize, has_power: bool, o: Opts) -> Plan {
     let spare = w.saturating_sub(used);
     let mut ws = [0usize; 7];
     let mut left = spare;
+    let mut first_on = None;
     for i in 0..7 {
         if on[i] {
-            let extra = spare * WEIGHTS[i] / wsum;
+            if first_on.is_none() {
+                first_on = Some(i);
+            }
+            let extra = (spare * WEIGHTS[i]).checked_div(wsum).unwrap_or(0);
             ws[i] = MINS[i].min(w) + extra;
             left -= extra;
         }
     }
-    ws[0] += left;
+    if let Some(fi) = first_on {
+        ws[fi] += left;
+    }
     let mut rects = [Rect::default(); 7];
     let mut x = 0;
     for i in 0..7 {
@@ -369,10 +481,18 @@ fn pwr_box_ink() -> Ink {
 /// Fill default colours with the theme's: main_fg for text, main_bg for the
 /// background when theme_background is on.
 pub(crate) fn paint_theme(s: &mut Screen) {
+    paint_theme_cells(&mut s.back);
+}
+
+fn paint_theme_cells(cells: &mut [super::term::Cell]) {
     let th = t();
-    let paint_bg = btheme::opts().background;
-    for c in s.back.iter_mut() {
-        if c.st.fg.is_default() {
+    let paint_bg = btheme::opts().background && !th.main_bg.is_default();
+    let paint_fg = !th.main_fg.is_default();
+    if !paint_fg && !paint_bg {
+        return;
+    }
+    for c in cells {
+        if paint_fg && c.st.fg.is_default() {
             c.st.fg = th.main_fg;
         }
         if paint_bg && c.st.bg.is_default() {
@@ -493,14 +613,19 @@ pub(crate) fn frame(s: &mut Screen, r: Rect, col: Ink) {
     }
 }
 
-/// btop's box: frame plus "─┐cpu┌─" (title bold); returns the inner region.
-pub(crate) fn box_(s: &mut Screen, r: Rect, col: Ink, title: &str) -> Reg {
+/// btop's box: frame plus "─┐¹cpu┌─" (superscript highlighted, title bold);
+/// returns the inner region.
+pub(crate) fn box_(s: &mut Screen, r: Rect, col: Ink, num: usize, title: &str) -> Reg {
     let g = Reg { r };
     if r.w < 4 || r.h < 2 {
         return g.sub(0, 0, 0, 0);
     }
     frame(s, r, col);
-    tag(s, r, 2, 0, col, &[(title, title_st())], false);
+    if let Some(&sup) = BOX_SUP.get(num) {
+        tag(s, r, 2, 0, col, &[(sup, hi_st()), (title, title_st())], false);
+    } else {
+        tag(s, r, 2, 0, col, &[(title, title_st())], false);
+    }
     if bare() {
         return g.sub(0, 1, r.w, r.h - 1);
     }
@@ -580,15 +705,34 @@ impl Src for BSrc<'_> {
     }
 }
 
-/// Max over several sources (a filesystem on several disks).
-#[derive(Default)]
+/// Max over several sources (a filesystem on several disks or multiple GPUs),
+/// stored inline to avoid per-frame heap allocations.
 struct MaxSrc<'a> {
-    srcs: Vec<BSrc<'a>>,
+    srcs: [BSrc<'a>; 8],
+    len: usize,
+}
+
+impl Default for MaxSrc<'_> {
+    fn default() -> Self {
+        MaxSrc { srcs: [BSrc::None; 8], len: 0 }
+    }
+}
+
+impl<'a> MaxSrc<'a> {
+    fn push(&mut self, s: BSrc<'a>) {
+        if self.len < self.srcs.len() {
+            self.srcs[self.len] = s;
+            self.len += 1;
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 impl Src for MaxSrc<'_> {
     fn at(&self, n: usize, i: usize) -> Option<f32> {
-        self.srcs.iter().filter_map(|s| s.at(n, i)).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |y| x.max(y))))
+        self.srcs[..self.len].iter().filter_map(|s| s.at(n, i)).fold(None, |m: Option<f32>, x| Some(m.map_or(x, |y| x.max(y))))
     }
 }
 
@@ -673,10 +817,7 @@ pub(crate) fn draw(st: &mut State, s: &mut Screen) {
         return draw_loading(st, s, &lm);
     }
     // presence from the series directory, not from this sample's values
-    let has_power = st.dir.names.iter().any(|n| {
-        let b = n.as_bytes();
-        n.starts_with("p.") || (b.len() > 3 && b[1].is_ascii_digit() && n.ends_with(".pw"))
-    });
+    let has_power = st.has_power();
     // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
     let o = st.box_opts(has_power);
     let p = plan_with(s.w, s.h, o);
@@ -701,7 +842,9 @@ fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
     {
         let st: &State = st;
         let pw = st.power(&|n| st.dir.get(n));
-        cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90));
+        if p.cpu.h > 0 {
+            cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90));
+        }
         if p.mem.h > 0 {
             mem_box(st, s, p.mem);
         }
@@ -733,8 +876,8 @@ const TALL_H: [usize; 8] = [14, 8, 7, 8, 9, 9, 14, 9];
 /// boxes fit (the normal narrow plan is used). Depends on the size and the
 /// boxes present only, like every plan.
 pub fn tall_plan(w: usize, avail: usize, o: Opts) -> Option<Plan> {
-    let panels = (o.procs || o.sensors) && !o.has_gpu && !o.flip;
-    let present = [true, true, true, true, o.has_gpu, o.has_power, panels && o.procs, panels && o.sensors];
+    let vis = o.visible(Kind::Narrow);
+    let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], o.has_gpu, vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
     let total: usize = present.iter().zip(TALL_H).map(|(&on, th)| if on { th } else { 0 }).sum();
     if total <= avail {
         return None;
@@ -771,7 +914,9 @@ fn draw_paged(st: &mut State, s: &mut Screen, tp: Plan, avail: usize) {
     s.back[..avail * w].copy_from_slice(&v.back[from..from + avail * w]);
     st.vscr = v;
     st.footer(s, avail, w);
-    paint_theme(s);
+    if avail < s.h {
+        paint_theme_cells(&mut s.back[avail * w..]);
+    }
 }
 
 /// Box frames with the message in each body until the host's data arrives.
@@ -786,18 +931,18 @@ fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
         return paint_theme(s);
     }
     let th = t();
-    for (r, col, title) in [(p.cpu, th.cpu_box, "cpu"), (p.mem, th.mem_box, "mem"), (p.disks, th.mem_box, "disks"), (p.net, th.net_box, "net")] {
+    for (r, col, num, title) in [(p.cpu, th.cpu_box, BOX_CPU, "cpu"), (p.mem, th.mem_box, BOX_MEM, "mem"), (p.disks, th.mem_box, BOX_DISKS, "disks"), (p.net, th.net_box, BOX_NET, "net")] {
         if r.h == 0 {
             continue;
         }
-        let in_ = box_(s, r, col, title);
+        let in_ = box_(s, r, col, num, title);
         if in_.r.w == 0 || in_.r.h == 0 {
             continue;
         }
         let m = cut(msg, in_.r.w);
         in_.text(s, in_.r.w.saturating_sub(ulen(m)) / 2, in_.r.h / 2, m, PLAIN);
     }
-    tag(s, p.cpu, 8, 0, th.cpu_box, &[(&st.host_name(), title_st())], false);
+    tag(s, p.cpu, 9, 0, th.cpu_box, &[(&st.host_name(), title_st())], false);
     st.footer(s, p.footer_y, s.w);
     paint_theme(s);
 }
@@ -830,7 +975,7 @@ fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &BSrc
 /// Total watts and its source, battery, a braille history, the per-part
 /// bars, the cost line (or the zoom window's kWh and cost) and any note.
 fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
-    let in_ = box_(s, r, pwr_box_ink(), "power");
+    let in_ = box_(s, r, pwr_box_ink(), BOX_POWER, "power");
     if in_.r.w < 12 || in_.r.h < 1 {
         return;
     }
@@ -960,9 +1105,9 @@ fn cpu_watts(st: &State) -> Option<f64> {
     d.get("p.pkg").or_else(|| d.get("p.apu.cpu")).or_else(|| if d.get("p.sys").is_some() || d.get("p.gpu").is_some() { d.get("p.cpu") } else { None })
 }
 
-struct GpuRow {
+struct GpuRow<'a> {
     label: super::SBuf<8>,
-    prefix: String,
+    prefix: &'a str,
     util: Option<f64>,
     used: Option<f64>,
     total: Option<f64>,
@@ -972,7 +1117,7 @@ struct GpuRow {
     kind: GpuKind,
 }
 
-fn gpu_rows(st: &State) -> Vec<GpuRow> {
+fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
     let d = &st.dir;
     let ng = st.gpus().count();
     st.gpus()
@@ -987,7 +1132,7 @@ fn gpu_rows(st: &State) -> Vec<GpuRow> {
             };
             GpuRow {
                 label: if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") },
-                prefix: pre.to_string(),
+                prefix: pre,
                 util: k("u"),
                 used,
                 total,
@@ -1004,7 +1149,7 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
     let d = &st.dir;
     let th = t();
     let col = th.cpu_box;
-    let in_ = box_(s, r, col, "cpu");
+    let in_ = box_(s, r, col, BOX_CPU, "cpu");
     if in_.r.w == 0 || in_.r.h == 0 {
         return;
     }
@@ -1326,8 +1471,11 @@ fn cpu_graph_body(st: &State, s: &mut Screen, g: Reg, ng: usize) {
     // GPU totals below whenever the host has any GPU (discrete, Apple or an
     // APU's integrated Radeon), so every GPU host reads the same way; the CPU
     // is mirrored only on hosts without a GPU
-    let ms = MaxSrc { srcs: (0..ng.min(super::MAX_GPUS)).map(|gi| pick(st, &st.h_gpu[gi], &z.gpu[gi][..z.n])).collect() };
-    if !ms.srcs.is_empty() {
+    let mut ms = MaxSrc::default();
+    for gi in 0..ng.min(super::MAX_GPUS) {
+        ms.push(pick(st, &st.h_gpu[gi], &z.gpu[gi][..z.n]));
+    }
+    if !ms.is_empty() {
         let up = (h - 1) / 2;
         let dn = h - 1 - up;
         g.graph_at(s, 0, 0, w, up, &cpu_src, o);
@@ -1568,7 +1716,7 @@ const MEM_NAMES_LINUX: [&str; 4] = ["used", "kernel", "zram", "cache"];
 
 fn mem_box(st: &State, s: &mut Screen, r: Rect) {
     let d = &st.dir;
-    let in_ = box_(s, r, t().mem_box, "mem");
+    let in_ = box_(s, r, t().mem_box, BOX_MEM, "mem");
     if in_.r.w < 8 || in_.r.h == 0 {
         return;
     }
@@ -1833,7 +1981,7 @@ fn dev_list<'a>(st: &'a State, label: &str) -> Option<&'a str> {
 
 fn disk_box(st: &State, s: &mut Screen, r: Rect) {
     let d = &st.dir;
-    let in_ = box_(s, r, t().mem_box, "disks");
+    let in_ = box_(s, r, t().mem_box, BOX_DISKS, "disks");
     if in_.r.w < 12 || in_.r.h == 0 {
         return;
     }
@@ -1858,9 +2006,7 @@ fn disk_box(st: &State, s: &mut Screen, r: Rect) {
             if matches!(src, BSrc::None) {
                 continue;
             }
-            if e.ms.srcs.len() < 8 {
-                e.ms.srcs.push(src);
-            }
+            e.ms.push(src);
             e.has_io = true;
             e.rd += d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0);
             e.wr += d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0);
@@ -1886,7 +2032,7 @@ fn disk_box(st: &State, s: &mut Screen, r: Rect) {
             }
             let mut e = DiskEnt::new(dev, DiskKind::Bare);
             e.has_io = true;
-            e.ms.srcs.push(track(st, &sf!(96, "d.{dev}.u")));
+            e.ms.push(track(st, &sf!(96, "d.{dev}.u")));
             e.rd = d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0);
             e.wr = d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0);
             e.util = d.get(&sf!(96, "d.{dev}.u"));
@@ -2012,7 +2158,7 @@ fn net_box(st: &State, s: &mut Screen, r: Rect) {
     let d = &st.dir;
     let th = t();
     let col = th.net_box;
-    let in_ = box_(s, r, col, "net");
+    let in_ = box_(s, r, col, BOX_NET, "net");
     if in_.r.w < 10 || in_.r.h < 2 {
         return;
     }
@@ -2042,7 +2188,7 @@ fn net_box(st: &State, s: &mut Screen, r: Rect) {
     }
     // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐en0┌"
     {
-        let mut x = 2 + tag_width(&[("net", PLAIN)]);
+        let mut x = 2 + tag_width(&[("⁴", PLAIN), ("net", PLAIN)]);
         let ip = if best.is_empty() || super::privacy() > 0 { "" } else { st.info.get2("addr.", best).unwrap_or("") };
         x += tag(s, r, x, 0, col, &[(ip, title_st())], false);
         let mut end = r.w - 1;
@@ -2202,42 +2348,48 @@ pub(crate) mod tests {
                     assert!(p.disks.h > 0 && (p.gpu.h > 0) == hg && (p.power.h > 0) == hp);
                 }
             }
-            // with the process and sensors boxes, both ways of the `o` key
+            // with the process and sensors boxes, including independent panel toggles
             let opts = [
                 Opts { has_power: true, procs: true, sensors: true, ..Opts::default() },
                 Opts { procs: true, ..Opts::default() },
                 Opts { has_power: true, sensors: true, ..Opts::default() },
+                // hide procs only (sensors stays on)
+                Opts { has_power: true, procs: true, sensors: true, show: [None, None, None, None, None, Some(false), Some(true)], ..Opts::default() },
+                // hide cpu + disks + net (only mem, power, procs, sensors)
+                Opts { has_power: true, procs: true, sensors: true, show: [Some(false), Some(true), Some(false), Some(false), Some(true), Some(true), Some(true)], ..Opts::default() },
+                // single fullscreen procs
+                Opts { has_power: true, procs: true, sensors: true, show: [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false)], ..Opts::default() },
+                // single fullscreen cpu
+                Opts { has_power: true, procs: true, sensors: true, show: [Some(true), Some(false), Some(false), Some(false), Some(false), Some(false), Some(false)], ..Opts::default() },
             ];
-            for o0 in opts {
-                for flip in [false, true] {
-                    let o = Opts { flip, ..o0 };
-                    let p = plan_with(w, h, o);
-                    let mut cover = vec![0u8; 200 * 60];
-                    for r in [p.cpu, p.mem, p.disks, p.net, p.gpu, p.power, p.procs, p.sensors] {
-                        if r.h == 0 || r.w == 0 {
-                            continue;
-                        }
-                        assert!(r.w >= 4 && r.h >= 3, "{w}x{h} {o:?}");
-                        assert!(r.x + r.w <= w && r.y + r.h <= p.footer_y);
-                        for y in r.y..r.y + r.h {
-                            for x in r.x..r.x + r.w {
-                                cover[y * 200 + x] += 1;
-                            }
-                        }
+            for o in opts {
+                let p = plan_with(w, h, o);
+                let mut cover = vec![0u8; 200 * 60];
+                for r in [p.cpu, p.mem, p.disks, p.net, p.gpu, p.power, p.procs, p.sensors] {
+                    if r.h == 0 || r.w == 0 {
+                        continue;
                     }
-                    for y in 0..p.footer_y {
-                        for x in 0..w {
-                            assert_eq!(cover[y * 200 + x], 1, "{w}x{h} {o:?} at {x},{y}");
+                    assert!(r.w >= 4 && r.h >= 3, "{w}x{h} {o:?}");
+                    assert!(r.x + r.w <= w && r.y + r.h <= p.footer_y);
+                    for y in r.y..r.y + r.h {
+                        for x in r.x..r.x + r.w {
+                            cover[y * 200 + x] += 1;
                         }
-                    }
-                    let on = p.procs.h > 0 || p.sensors.h > 0;
-                    match p.kind {
-                        // wide: on unless toggled off; medium: off unless toggled on
-                        Kind::Wide => assert_eq!(!flip, on),
-                        Kind::Medium => assert_eq!(flip, on),
-                        _ => assert!(!flip || !on),
                     }
                 }
+                for y in 0..p.footer_y {
+                    for x in 0..w {
+                        assert_eq!(cover[y * 200 + x], 1, "{w}x{h} {o:?} at {x},{y}");
+                    }
+                }
+            }
+            // default visibility: wide shows procs/sensors, medium hides them until toggled
+            let def_o = Opts { has_power: true, procs: true, sensors: true, ..Opts::default() };
+            let dp = plan_with(w, h, def_o);
+            match dp.kind {
+                Kind::Wide => assert!(dp.procs.h > 0 && dp.sensors.h > 0),
+                Kind::Medium => assert!(dp.procs.h == 0 && dp.sensors.h == 0),
+                _ => {}
             }
         }
         // narrow 60x40 has room for the process box after the others
@@ -2332,13 +2484,16 @@ pub(crate) mod tests {
             (200, 10), (160, 12), (120, 16), (100, 8), (60, 20), (48, 6), (24, 50), (34, 40), (16, 30), (30, 12), (120, 4), (80, 3), (20, 2),
         ];
         for mac in [false, true] {
-            // 0: an old daemon (no panels); 1: panels as default; 2: `o` pressed
+            // 0: an old daemon (no panels); 1: panels as default; 2: procs hidden, sensors shown
             for pmode in 0..3 {
                 let mut st = fake_state(&cfg, mac);
                 if pmode > 0 {
                     fake_panels(&mut st);
                 }
-                st.panels_flip = pmode == 2;
+                if pmode == 2 {
+                    st.panel_show[BOX_PROCS] = Some(false);
+                    st.panel_show[BOX_SENSORS] = Some(true);
+                }
                 let mut s = Screen::default();
                 for (w, h) in sizes {
                     s.resize(w, h);
@@ -2453,17 +2608,71 @@ pub(crate) mod tests {
         st.draw(&mut s);
         assert!(!st.pv.want_procs && !st.pv.want_sensors);
         st.show_jobs = false;
-        // `o` hides the boxes
-        st.panels_flip = true;
+        // `6` hides procs independently while `7` sensors stays on
+        assert!(st.on_keys(b"6"));
+        st.draw(&mut s);
+        assert!(!st.pv.want_procs && st.pv.want_sensors);
+        assert!(st.on_keys(b"7"));
         st.draw(&mut s);
         assert!(!st.pv.want_procs && !st.pv.want_sensors);
-        st.panels_flip = false;
+        assert!(st.on_keys(b"6"));
         st.draw(&mut s);
-        assert!(st.pv.want_procs);
+        assert!(st.pv.want_procs && !st.pv.want_sensors);
+        assert!(st.on_keys(b"7"));
+        st.draw(&mut s);
+        assert!(st.pv.want_procs && st.pv.want_sensors);
         // too small to draw anything
         s.resize(10, 1);
         st.draw(&mut s);
         assert!(!st.pv.want_procs && !st.pv.want_sensors);
+    }
+
+    #[test]
+    fn number_keys_toggle_btop_panels_and_do_not_switch_hosts() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        st.hosts.push(Host { name: "second".into(), addr: "/nonexistent2".into(), token: String::new() });
+        fake_panels(&mut st);
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        st.draw(&mut s);
+        assert!(screen_has(&s, "¹cpu"));
+        assert!(screen_has(&s, "²mem"));
+        assert!(screen_has(&s, "³disks"));
+        assert!(screen_has(&s, "⁴net"));
+        assert!(screen_has(&s, "⁵power"));
+        assert!(screen_has(&s, "⁶proc"));
+        assert!(screen_has(&s, "⁷sensors"));
+        // pressing 2 in host view toggles mem, does NOT switch to host 2
+        assert_eq!(st.host_i, 0);
+        assert!(st.on_keys(b"2"));
+        assert_eq!(st.host_i, 0);
+        assert_eq!(st.panel_show[BOX_MEM], Some(false));
+        s.clear();
+        st.draw(&mut s);
+        assert!(!screen_has(&s, "²mem") && screen_has(&s, "¹cpu"));
+        // pressing 6 hides procs without hiding sensors
+        assert!(st.on_keys(b"6"));
+        s.clear();
+        st.draw(&mut s);
+        assert!(!screen_has(&s, "⁶proc") && screen_has(&s, "⁷sensors"));
+        // hiding every remaining box except one keeps the last box visible
+        for k in [b'1', b'3', b'4', b'5'] {
+            assert!(st.on_keys(&[k]));
+        }
+        assert!(!st.on_keys(b"7")); // cannot hide the last remaining panel (sensors)
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, "⁷sensors"));
+        // tab switches hosts; fleet view `f` + `2` opens host 2
+        st.on_keys(b"\t");
+        assert_eq!(st.host_i, 1);
+        st.show_fleet = true;
+        assert!(st.on_keys(b"1"));
+        assert!(!st.show_fleet);
+        assert_eq!(st.host_i, 0);
     }
 
     #[test]
