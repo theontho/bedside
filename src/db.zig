@@ -167,7 +167,7 @@ pub const Db = struct {
             return;
         };
         db.wal_bytes += db.wal_buf.len();
-        _ = sys.c.fsync(db.wal_fd);
+        _ = sys.fsync(db.wal_fd);
         db.wal_buf.clear();
     }
 

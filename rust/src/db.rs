@@ -161,7 +161,7 @@ impl Db {
             elog!("WAL write failed: {e}");
             return;
         }
-        let _ = f.sync_data();
+        let _ = sys::fsync(f);
         self.wal_bytes += self.wal_buf.len() as u64;
         self.wal_buf.clear();
     }

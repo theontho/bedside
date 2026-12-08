@@ -1407,6 +1407,12 @@ pub const App = struct {
                 app.frames += 1;
                 dirty = false;
             }
+            // ask for what the frame just drawn shows (the drawing decides
+            // which boxes are on screen) before waiting: right after connecting
+            // the daemon's cached process scan and sensors then arrive at
+            // once instead of after the next live sample, up to a second later
+            if (app.show_jobs and app.conn != null) app.jobs.maybeRequest(&app.conn.?);
+            if (!app.show_jobs and !app.show_fleet and app.conn != null) app.pv.maybeRequest(&app.conn.?, &app.info, app.interval_s);
             // stdin, wake pipe, the main connection (fd -1 when there is
             // none: poll skips it), then the fleet view's connections
             var pfds: [3 + fleet.max_hosts]c.pollfd = undefined;
@@ -1486,8 +1492,6 @@ pub const App = struct {
                 next_local_ns = sys.monoNs() + @as(u64, app.interval_s) * std.time.ns_per_s;
                 dirty = true;
             }
-            if (app.show_jobs and app.conn != null) app.jobs.maybeRequest(&app.conn.?);
-            if (!app.show_jobs and !app.show_fleet and app.conn != null) app.pv.maybeRequest(&app.conn.?, &app.info, app.interval_s);
         }
     }
 

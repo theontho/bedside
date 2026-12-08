@@ -1,0 +1,385 @@
+{"cmd": "vitals-zig", "first_output": 2.7, "first_paint": 47.5, "full_frame": 86.4, "bytes": 60508, "impl": "zig", "test": "first-frame", "run": 1}
+{"cmd": "vitals-zig", "first_output": 3.0, "first_paint": 24.1, "full_frame": 84.8, "bytes": 60508, "impl": "zig", "test": "first-frame", "run": 2}
+{"cmd": "vitals-zig", "first_output": 3.6, "first_paint": 27.4, "full_frame": 98.7, "bytes": 60508, "impl": "zig", "test": "first-frame", "run": 3}
+{"cmd": "vitals-zig", "first_output": 3.0, "first_paint": 23.8, "full_frame": 86.5, "bytes": 60508, "impl": "zig", "test": "first-frame", "run": 4}
+{"cmd": "vitals-zig", "first_output": 3.3, "first_paint": 25.8, "full_frame": 63.2, "bytes": 60508, "impl": "zig", "test": "first-frame", "run": 5}
+{"label": "zig dump", "run": 0, "wall_s": 2.6807, "cpu_s": 0.007, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 12464, "impl": "zig", "test": "dump"}
+{"label": "zig dump", "run": 1, "wall_s": 2.5873, "cpu_s": 0.01, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 12464, "impl": "zig", "test": "dump"}
+{"label": "zig dump", "run": 2, "wall_s": 2.6499, "cpu_s": 0.0088, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 12456, "impl": "zig", "test": "dump"}
+{"label": "zig dump", "run": 3, "wall_s": 2.5905, "cpu_s": 0.0061, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 12456, "impl": "zig", "test": "dump"}
+{"label": "zig dump", "run": 4, "wall_s": 2.5594, "cpu_s": 0.0064, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 12442, "impl": "zig", "test": "dump"}
+{"label": "zig export-1d", "run": 0, "wall_s": 1.992, "cpu_s": 1.1044, "maxrss_mb": 271.1, "rc": 0, "out_bytes": 27546002, "impl": "zig", "test": "export-1d"}
+{"label": "zig export-1d", "run": 1, "wall_s": 1.8987, "cpu_s": 1.0361, "maxrss_mb": 272.1, "rc": 0, "out_bytes": 27546234, "impl": "zig", "test": "export-1d"}
+{"label": "zig export-1d", "run": 2, "wall_s": 1.9127, "cpu_s": 1.0478, "maxrss_mb": 273.1, "rc": 0, "out_bytes": 27546349, "impl": "zig", "test": "export-1d"}
+{"label": "zig export-1d", "run": 3, "wall_s": 1.9042, "cpu_s": 1.0394, "maxrss_mb": 272.6, "rc": 0, "out_bytes": 27546582, "impl": "zig", "test": "export-1d"}
+{"label": "zig export-1d", "run": 4, "wall_s": 1.9052, "cpu_s": 1.0532, "maxrss_mb": 272.4, "rc": 0, "out_bytes": 27546812, "impl": "zig", "test": "export-1d"}
+{"label": "zig export-7d", "run": 0, "wall_s": 1.4991, "cpu_s": 0.5527, "maxrss_mb": 472.8, "rc": 0, "out_bytes": 6981739, "impl": "zig", "test": "export-7d"}
+{"label": "zig export-7d", "run": 1, "wall_s": 1.5369, "cpu_s": 0.5333, "maxrss_mb": 472.7, "rc": 0, "out_bytes": 6981739, "impl": "zig", "test": "export-7d"}
+{"label": "zig export-7d", "run": 2, "wall_s": 1.611, "cpu_s": 0.5737, "maxrss_mb": 472.5, "rc": 0, "out_bytes": 6982078, "impl": "zig", "test": "export-7d"}
+{"label": "zig export-7d", "run": 3, "wall_s": 1.537, "cpu_s": 0.5508, "maxrss_mb": 473.0, "rc": 0, "out_bytes": 6982077, "impl": "zig", "test": "export-7d"}
+{"label": "zig export-7d", "run": 4, "wall_s": 1.5322, "cpu_s": 0.55, "maxrss_mb": 473.0, "rc": 0, "out_bytes": 6982077, "impl": "zig", "test": "export-7d"}
+{"label": "zig summary-1d", "run": 0, "wall_s": 0.9356, "cpu_s": 0.1452, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6817, "impl": "zig", "test": "summary-1d"}
+{"label": "zig summary-1d", "run": 1, "wall_s": 0.9695, "cpu_s": 0.1583, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6817, "impl": "zig", "test": "summary-1d"}
+{"label": "zig summary-1d", "run": 2, "wall_s": 0.9312, "cpu_s": 0.1445, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6817, "impl": "zig", "test": "summary-1d"}
+{"label": "zig summary-1d", "run": 3, "wall_s": 0.9296, "cpu_s": 0.1552, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6817, "impl": "zig", "test": "summary-1d"}
+{"label": "zig summary-1d", "run": 4, "wall_s": 0.9498, "cpu_s": 0.1506, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6817, "impl": "zig", "test": "summary-1d"}
+{"label": "zig summary-7d", "run": 0, "wall_s": 0.8368, "cpu_s": 0.0524, "maxrss_mb": 15.3, "rc": 0, "out_bytes": 6818, "impl": "zig", "test": "summary-7d"}
+{"label": "zig summary-7d", "run": 1, "wall_s": 0.7999, "cpu_s": 0.0473, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 6818, "impl": "zig", "test": "summary-7d"}
+{"label": "zig summary-7d", "run": 2, "wall_s": 0.8096, "cpu_s": 0.053, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "zig", "test": "summary-7d"}
+{"label": "zig summary-7d", "run": 3, "wall_s": 0.8453, "cpu_s": 0.0564, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "zig", "test": "summary-7d"}
+{"label": "zig summary-7d", "run": 4, "wall_s": 0.845, "cpu_s": 0.059, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "zig", "test": "summary-7d"}
+{"label": "zig import", "run": 0, "wall_s": 0.4336, "cpu_s": 0.4073, "maxrss_mb": 141.9, "rc": 0, "out_bytes": 189, "impl": "zig", "test": "import"}
+{"label": "zig import", "run": 1, "wall_s": 0.4364, "cpu_s": 0.4095, "maxrss_mb": 141.9, "rc": 0, "out_bytes": 189, "impl": "zig", "test": "import"}
+{"label": "zig import", "run": 2, "wall_s": 0.4285, "cpu_s": 0.4146, "maxrss_mb": 142.0, "rc": 0, "out_bytes": 189, "impl": "zig", "test": "import"}
+{"label": "zig import", "run": 3, "wall_s": 0.417, "cpu_s": 0.4012, "maxrss_mb": 141.9, "rc": 0, "out_bytes": 189, "impl": "zig", "test": "import"}
+{"label": "zig import", "run": 4, "wall_s": 0.438, "cpu_s": 0.4148, "maxrss_mb": 141.8, "rc": 0, "out_bytes": 189, "impl": "zig", "test": "import"}
+{"cmd": "vitals-rs", "first_output": 4.6, "first_paint": 29.0, "full_frame": 72.3, "bytes": 60444, "impl": "rs", "test": "first-frame", "run": 1}
+{"cmd": "vitals-rs", "first_output": 2.5, "first_paint": 44.3, "full_frame": 84.9, "bytes": 60444, "impl": "rs", "test": "first-frame", "run": 2}
+{"cmd": "vitals-rs", "first_output": 2.7, "first_paint": 24.5, "full_frame": 86.3, "bytes": 60579, "impl": "rs", "test": "first-frame", "run": 3}
+{"cmd": "vitals-rs", "first_output": 2.7, "first_paint": 25.4, "full_frame": 82.6, "bytes": 60579, "impl": "rs", "test": "first-frame", "run": 4}
+{"cmd": "vitals-rs", "first_output": 4.7, "first_paint": 26.9, "full_frame": 65.0, "bytes": 60579, "impl": "rs", "test": "first-frame", "run": 5}
+{"label": "rs dump", "run": 0, "wall_s": 2.6818, "cpu_s": 0.0071, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 12432, "impl": "rs", "test": "dump"}
+{"label": "rs dump", "run": 1, "wall_s": 2.5981, "cpu_s": 0.0082, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 12442, "impl": "rs", "test": "dump"}
+{"label": "rs dump", "run": 2, "wall_s": 2.6568, "cpu_s": 0.0072, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 12418, "impl": "rs", "test": "dump"}
+{"label": "rs dump", "run": 3, "wall_s": 2.5423, "cpu_s": 0.0135, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 12442, "impl": "rs", "test": "dump"}
+{"label": "rs dump", "run": 4, "wall_s": 2.6037, "cpu_s": 0.0076, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 12440, "impl": "rs", "test": "dump"}
+{"label": "rs export-1d", "run": 0, "wall_s": 1.122, "cpu_s": 0.3968, "maxrss_mb": 59.3, "rc": 0, "out_bytes": 22574438, "impl": "rs", "test": "export-1d"}
+{"label": "rs export-1d", "run": 1, "wall_s": 1.0657, "cpu_s": 0.4003, "maxrss_mb": 59.5, "rc": 0, "out_bytes": 22574772, "impl": "rs", "test": "export-1d"}
+{"label": "rs export-1d", "run": 2, "wall_s": 1.0847, "cpu_s": 0.3788, "maxrss_mb": 59.4, "rc": 0, "out_bytes": 22575114, "impl": "rs", "test": "export-1d"}
+{"label": "rs export-1d", "run": 3, "wall_s": 1.0635, "cpu_s": 0.398, "maxrss_mb": 59.4, "rc": 0, "out_bytes": 22575448, "impl": "rs", "test": "export-1d"}
+{"label": "rs export-1d", "run": 4, "wall_s": 1.1423, "cpu_s": 0.3943, "maxrss_mb": 59.5, "rc": 0, "out_bytes": 22576120, "impl": "rs", "test": "export-1d"}
+{"label": "rs export-7d", "run": 0, "wall_s": 1.0199, "cpu_s": 0.2595, "maxrss_mb": 102.1, "rc": 0, "out_bytes": 5681749, "impl": "rs", "test": "export-7d"}
+{"label": "rs export-7d", "run": 1, "wall_s": 1.0375, "cpu_s": 0.2592, "maxrss_mb": 101.8, "rc": 0, "out_bytes": 5681745, "impl": "rs", "test": "export-7d"}
+{"label": "rs export-7d", "run": 2, "wall_s": 1.0414, "cpu_s": 0.2728, "maxrss_mb": 101.7, "rc": 0, "out_bytes": 5681747, "impl": "rs", "test": "export-7d"}
+{"label": "rs export-7d", "run": 3, "wall_s": 0.9571, "cpu_s": 0.256, "maxrss_mb": 101.9, "rc": 0, "out_bytes": 5681747, "impl": "rs", "test": "export-7d"}
+{"label": "rs export-7d", "run": 4, "wall_s": 1.0386, "cpu_s": 0.2769, "maxrss_mb": 101.9, "rc": 0, "out_bytes": 5682083, "impl": "rs", "test": "export-7d"}
+{"label": "rs summary-1d", "run": 0, "wall_s": 0.7924, "cpu_s": 0.1362, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6817, "impl": "rs", "test": "summary-1d"}
+{"label": "rs summary-1d", "run": 1, "wall_s": 0.7611, "cpu_s": 0.1284, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6817, "impl": "rs", "test": "summary-1d"}
+{"label": "rs summary-1d", "run": 2, "wall_s": 0.7886, "cpu_s": 0.1343, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 6817, "impl": "rs", "test": "summary-1d"}
+{"label": "rs summary-1d", "run": 3, "wall_s": 0.759, "cpu_s": 0.129, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 6817, "impl": "rs", "test": "summary-1d"}
+{"label": "rs summary-1d", "run": 4, "wall_s": 0.7847, "cpu_s": 0.1353, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 6817, "impl": "rs", "test": "summary-1d"}
+{"label": "rs summary-7d", "run": 0, "wall_s": 0.7988, "cpu_s": 0.1076, "maxrss_mb": 15.2, "rc": 0, "out_bytes": 6818, "impl": "rs", "test": "summary-7d"}
+{"label": "rs summary-7d", "run": 1, "wall_s": 0.7317, "cpu_s": 0.1047, "maxrss_mb": 15.3, "rc": 0, "out_bytes": 6818, "impl": "rs", "test": "summary-7d"}
+{"label": "rs summary-7d", "run": 2, "wall_s": 0.7333, "cpu_s": 0.1049, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 6818, "impl": "rs", "test": "summary-7d"}
+{"label": "rs summary-7d", "run": 3, "wall_s": 0.7364, "cpu_s": 0.1029, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 6818, "impl": "rs", "test": "summary-7d"}
+{"label": "rs summary-7d", "run": 4, "wall_s": 0.7449, "cpu_s": 0.0986, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 6818, "impl": "rs", "test": "summary-7d"}
+{"label": "rs import", "run": 0, "wall_s": 0.4189, "cpu_s": 0.4014, "maxrss_mb": 69.8, "rc": 0, "out_bytes": 189, "impl": "rs", "test": "import"}
+{"label": "rs import", "run": 1, "wall_s": 0.4447, "cpu_s": 0.41, "maxrss_mb": 70.1, "rc": 0, "out_bytes": 189, "impl": "rs", "test": "import"}
+{"label": "rs import", "run": 2, "wall_s": 0.4543, "cpu_s": 0.4343, "maxrss_mb": 70.2, "rc": 0, "out_bytes": 189, "impl": "rs", "test": "import"}
+{"label": "rs import", "run": 3, "wall_s": 0.4123, "cpu_s": 0.3844, "maxrss_mb": 69.7, "rc": 0, "out_bytes": 189, "impl": "rs", "test": "import"}
+{"label": "rs import", "run": 4, "wall_s": 0.4511, "cpu_s": 0.4252, "maxrss_mb": 69.7, "rc": 0, "out_bytes": 189, "impl": "rs", "test": "import"}
+{"cmd": "vitals-c", "first_output": 3.2, "first_paint": 31.7, "full_frame": 91.9, "bytes": 60855, "impl": "c", "test": "first-frame", "run": 1}
+{"cmd": "vitals-c", "first_output": 3.4, "first_paint": 31.0, "full_frame": 92.4, "bytes": 60855, "impl": "c", "test": "first-frame", "run": 2}
+{"cmd": "vitals-c", "first_output": 2.6, "first_paint": 37.8, "full_frame": 102.4, "bytes": 60855, "impl": "c", "test": "first-frame", "run": 3}
+{"cmd": "vitals-c", "first_output": 3.1, "first_paint": 25.0, "full_frame": 89.7, "bytes": 61222, "impl": "c", "test": "first-frame", "run": 4}
+{"cmd": "vitals-c", "first_output": 3.2, "first_paint": 27.3, "full_frame": 89.6, "bytes": 61222, "impl": "c", "test": "first-frame", "run": 5}
+{"label": "c dump", "run": 0, "wall_s": 2.6585, "cpu_s": 0.0059, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12486, "impl": "c", "test": "dump"}
+{"label": "c dump", "run": 1, "wall_s": 2.5963, "cpu_s": 0.0053, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 12500, "impl": "c", "test": "dump"}
+{"label": "c dump", "run": 2, "wall_s": 2.5945, "cpu_s": 0.0052, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 12506, "impl": "c", "test": "dump"}
+{"label": "c dump", "run": 3, "wall_s": 2.6091, "cpu_s": 0.0057, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 12512, "impl": "c", "test": "dump"}
+{"label": "c dump", "run": 4, "wall_s": 2.6013, "cpu_s": 0.0055, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 12510, "impl": "c", "test": "dump"}
+{"label": "c export-1d", "run": 0, "wall_s": 4.7284, "cpu_s": 3.8355, "maxrss_mb": 60.1, "rc": 0, "out_bytes": 22323818, "impl": "c", "test": "export-1d"}
+{"label": "c export-1d", "run": 1, "wall_s": 4.6861, "cpu_s": 3.8264, "maxrss_mb": 60.1, "rc": 0, "out_bytes": 22325494, "impl": "c", "test": "export-1d"}
+{"label": "c export-1d", "run": 2, "wall_s": 4.5335, "cpu_s": 3.6972, "maxrss_mb": 60.0, "rc": 0, "out_bytes": 22326829, "impl": "c", "test": "export-1d"}
+{"label": "c export-1d", "run": 3, "wall_s": 4.7195, "cpu_s": 3.8451, "maxrss_mb": 60.1, "rc": 0, "out_bytes": 22328516, "impl": "c", "test": "export-1d"}
+{"label": "c export-1d", "run": 4, "wall_s": 4.9761, "cpu_s": 4.0738, "maxrss_mb": 60.3, "rc": 0, "out_bytes": 22330197, "impl": "c", "test": "export-1d"}
+{"label": "c export-7d", "run": 0, "wall_s": 1.8959, "cpu_s": 1.106, "maxrss_mb": 104.0, "rc": 0, "out_bytes": 5619511, "impl": "c", "test": "export-7d"}
+{"label": "c export-7d", "run": 1, "wall_s": 1.8087, "cpu_s": 1.0364, "maxrss_mb": 104.4, "rc": 0, "out_bytes": 5619511, "impl": "c", "test": "export-7d"}
+{"label": "c export-7d", "run": 2, "wall_s": 1.868, "cpu_s": 1.0445, "maxrss_mb": 104.2, "rc": 0, "out_bytes": 5619853, "impl": "c", "test": "export-7d"}
+{"label": "c export-7d", "run": 3, "wall_s": 1.7746, "cpu_s": 1.0228, "maxrss_mb": 104.1, "rc": 0, "out_bytes": 5619849, "impl": "c", "test": "export-7d"}
+{"label": "c export-7d", "run": 4, "wall_s": 1.8048, "cpu_s": 1.0546, "maxrss_mb": 104.0, "rc": 0, "out_bytes": 5620186, "impl": "c", "test": "export-7d"}
+{"label": "c summary-1d", "run": 0, "wall_s": 0.8739, "cpu_s": 0.2347, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 6817, "impl": "c", "test": "summary-1d"}
+{"label": "c summary-1d", "run": 1, "wall_s": 0.8928, "cpu_s": 0.248, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 6817, "impl": "c", "test": "summary-1d"}
+{"label": "c summary-1d", "run": 2, "wall_s": 0.8655, "cpu_s": 0.2411, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6817, "impl": "c", "test": "summary-1d"}
+{"label": "c summary-1d", "run": 3, "wall_s": 0.8223, "cpu_s": 0.2184, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6817, "impl": "c", "test": "summary-1d"}
+{"label": "c summary-1d", "run": 4, "wall_s": 0.8094, "cpu_s": 0.2132, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6817, "impl": "c", "test": "summary-1d"}
+{"label": "c summary-7d", "run": 0, "wall_s": 0.6249, "cpu_s": 0.0463, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 6818, "impl": "c", "test": "summary-7d"}
+{"label": "c summary-7d", "run": 1, "wall_s": 0.6149, "cpu_s": 0.0451, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "c", "test": "summary-7d"}
+{"label": "c summary-7d", "run": 2, "wall_s": 0.6208, "cpu_s": 0.0464, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "c", "test": "summary-7d"}
+{"label": "c summary-7d", "run": 3, "wall_s": 0.6317, "cpu_s": 0.0518, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "c", "test": "summary-7d"}
+{"label": "c summary-7d", "run": 4, "wall_s": 0.6317, "cpu_s": 0.0468, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "c", "test": "summary-7d"}
+{"label": "c import", "run": 0, "wall_s": 0.3382, "cpu_s": 0.3175, "maxrss_mb": 69.3, "rc": 0, "out_bytes": 189, "impl": "c", "test": "import"}
+{"label": "c import", "run": 1, "wall_s": 0.317, "cpu_s": 0.3069, "maxrss_mb": 69.3, "rc": 0, "out_bytes": 189, "impl": "c", "test": "import"}
+{"label": "c import", "run": 2, "wall_s": 0.3208, "cpu_s": 0.3105, "maxrss_mb": 69.3, "rc": 0, "out_bytes": 189, "impl": "c", "test": "import"}
+{"label": "c import", "run": 3, "wall_s": 0.3265, "cpu_s": 0.315, "maxrss_mb": 69.5, "rc": 0, "out_bytes": 189, "impl": "c", "test": "import"}
+{"label": "c import", "run": 4, "wall_s": 0.3292, "cpu_s": 0.3129, "maxrss_mb": 69.5, "rc": 0, "out_bytes": 189, "impl": "c", "test": "import"}
+{"cmd": "vitals-cpp", "first_output": 3.2, "first_paint": 45.0, "full_frame": 83.1, "bytes": 61463, "impl": "cpp", "test": "first-frame", "run": 1}
+{"cmd": "vitals-cpp", "first_output": 3.1, "first_paint": 26.4, "full_frame": 88.4, "bytes": 61463, "impl": "cpp", "test": "first-frame", "run": 2}
+{"cmd": "vitals-cpp", "first_output": 3.3, "first_paint": 26.2, "full_frame": 81.4, "bytes": 61463, "impl": "cpp", "test": "first-frame", "run": 3}
+{"cmd": "vitals-cpp", "first_output": 4.6, "first_paint": 28.7, "full_frame": 67.0, "bytes": 61463, "impl": "cpp", "test": "first-frame", "run": 4}
+{"cmd": "vitals-cpp", "first_output": 3.0, "first_paint": 30.0, "full_frame": 83.5, "bytes": 61463, "impl": "cpp", "test": "first-frame", "run": 5}
+{"label": "cpp dump", "run": 0, "wall_s": 2.6457, "cpu_s": 0.0065, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12566, "impl": "cpp", "test": "dump"}
+{"label": "cpp dump", "run": 1, "wall_s": 2.5679, "cpu_s": 0.0055, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 12570, "impl": "cpp", "test": "dump"}
+{"label": "cpp dump", "run": 2, "wall_s": 2.5924, "cpu_s": 0.0056, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 12560, "impl": "cpp", "test": "dump"}
+{"label": "cpp dump", "run": 3, "wall_s": 2.604, "cpu_s": 0.0056, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 12608, "impl": "cpp", "test": "dump"}
+{"label": "cpp dump", "run": 4, "wall_s": 2.6469, "cpu_s": 0.0065, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 12618, "impl": "cpp", "test": "dump"}
+{"label": "cpp export-1d", "run": 0, "wall_s": 1.1024, "cpu_s": 0.4143, "maxrss_mb": 61.9, "rc": 0, "out_bytes": 19089902, "impl": "cpp", "test": "export-1d"}
+{"label": "cpp export-1d", "run": 1, "wall_s": 0.9951, "cpu_s": 0.407, "maxrss_mb": 61.8, "rc": 0, "out_bytes": 19090240, "impl": "cpp", "test": "export-1d"}
+{"label": "cpp export-1d", "run": 2, "wall_s": 1.0092, "cpu_s": 0.4091, "maxrss_mb": 61.7, "rc": 0, "out_bytes": 19090575, "impl": "cpp", "test": "export-1d"}
+{"label": "cpp export-1d", "run": 3, "wall_s": 1.0077, "cpu_s": 0.4113, "maxrss_mb": 61.8, "rc": 0, "out_bytes": 19090913, "impl": "cpp", "test": "export-1d"}
+{"label": "cpp export-1d", "run": 4, "wall_s": 0.9921, "cpu_s": 0.4037, "maxrss_mb": 61.7, "rc": 0, "out_bytes": 19091248, "impl": "cpp", "test": "export-1d"}
+{"label": "cpp export-7d", "run": 0, "wall_s": 1.0235, "cpu_s": 0.3529, "maxrss_mb": 104.9, "rc": 0, "out_bytes": 4804038, "impl": "cpp", "test": "export-7d"}
+{"label": "cpp export-7d", "run": 1, "wall_s": 1.0422, "cpu_s": 0.3493, "maxrss_mb": 104.6, "rc": 0, "out_bytes": 4804038, "impl": "cpp", "test": "export-7d"}
+{"label": "cpp export-7d", "run": 2, "wall_s": 0.9863, "cpu_s": 0.3414, "maxrss_mb": 104.5, "rc": 0, "out_bytes": 4804372, "impl": "cpp", "test": "export-7d"}
+{"label": "cpp export-7d", "run": 3, "wall_s": 1.011, "cpu_s": 0.3509, "maxrss_mb": 104.6, "rc": 0, "out_bytes": 4804370, "impl": "cpp", "test": "export-7d"}
+{"label": "cpp export-7d", "run": 4, "wall_s": 1.0, "cpu_s": 0.3435, "maxrss_mb": 104.6, "rc": 0, "out_bytes": 4804371, "impl": "cpp", "test": "export-7d"}
+{"label": "cpp summary-1d", "run": 0, "wall_s": 0.8526, "cpu_s": 0.1173, "maxrss_mb": 15.3, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-1d"}
+{"label": "cpp summary-1d", "run": 1, "wall_s": 0.6946, "cpu_s": 0.1168, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-1d"}
+{"label": "cpp summary-1d", "run": 2, "wall_s": 0.6414, "cpu_s": 0.123, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-1d"}
+{"label": "cpp summary-1d", "run": 3, "wall_s": 0.6445, "cpu_s": 0.1208, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-1d"}
+{"label": "cpp summary-1d", "run": 4, "wall_s": 0.6569, "cpu_s": 0.1266, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-1d"}
+{"label": "cpp summary-7d", "run": 0, "wall_s": 0.6053, "cpu_s": 0.0816, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-7d"}
+{"label": "cpp summary-7d", "run": 1, "wall_s": 0.5942, "cpu_s": 0.0785, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-7d"}
+{"label": "cpp summary-7d", "run": 2, "wall_s": 0.6014, "cpu_s": 0.0798, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-7d"}
+{"label": "cpp summary-7d", "run": 3, "wall_s": 0.5896, "cpu_s": 0.0802, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-7d"}
+{"label": "cpp summary-7d", "run": 4, "wall_s": 0.599, "cpu_s": 0.0836, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6817, "impl": "cpp", "test": "summary-7d"}
+{"label": "cpp import", "run": 0, "wall_s": 0.3653, "cpu_s": 0.3434, "maxrss_mb": 71.0, "rc": 0, "out_bytes": 189, "impl": "cpp", "test": "import"}
+{"label": "cpp import", "run": 1, "wall_s": 0.3652, "cpu_s": 0.349, "maxrss_mb": 70.9, "rc": 0, "out_bytes": 189, "impl": "cpp", "test": "import"}
+{"label": "cpp import", "run": 2, "wall_s": 0.342, "cpu_s": 0.3324, "maxrss_mb": 71.0, "rc": 0, "out_bytes": 189, "impl": "cpp", "test": "import"}
+{"label": "cpp import", "run": 3, "wall_s": 0.3638, "cpu_s": 0.3484, "maxrss_mb": 71.0, "rc": 0, "out_bytes": 189, "impl": "cpp", "test": "import"}
+{"label": "cpp import", "run": 4, "wall_s": 0.3379, "cpu_s": 0.3258, "maxrss_mb": 71.0, "rc": 0, "out_bytes": 189, "impl": "cpp", "test": "import"}
+{"cmd": "vitals-odin", "first_output": 2.8, "first_paint": 26.6, "full_frame": 83.8, "bytes": 61463, "impl": "odin", "test": "first-frame", "run": 1}
+{"cmd": "vitals-odin", "first_output": 4.2, "first_paint": 41.9, "full_frame": 79.8, "bytes": 61463, "impl": "odin", "test": "first-frame", "run": 2}
+{"cmd": "vitals-odin", "first_output": 6.6, "first_paint": 37.4, "full_frame": 74.9, "bytes": 61463, "impl": "odin", "test": "first-frame", "run": 3}
+{"cmd": "vitals-odin", "first_output": 2.5, "first_paint": 27.7, "full_frame": 83.5, "bytes": 61463, "impl": "odin", "test": "first-frame", "run": 4}
+{"cmd": "vitals-odin", "first_output": 2.5, "first_paint": 23.4, "full_frame": 90.6, "bytes": 65558, "impl": "odin", "test": "first-frame", "run": 5}
+{"label": "odin dump", "run": 0, "wall_s": 2.5395, "cpu_s": 0.0085, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 12620, "impl": "odin", "test": "dump"}
+{"label": "odin dump", "run": 1, "wall_s": 2.5941, "cpu_s": 0.0054, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12594, "impl": "odin", "test": "dump"}
+{"label": "odin dump", "run": 2, "wall_s": 2.6331, "cpu_s": 0.0052, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12586, "impl": "odin", "test": "dump"}
+{"label": "odin dump", "run": 3, "wall_s": 2.6102, "cpu_s": 0.0052, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12590, "impl": "odin", "test": "dump"}
+{"label": "odin dump", "run": 4, "wall_s": 2.5571, "cpu_s": 0.0064, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12564, "impl": "odin", "test": "dump"}
+{"label": "odin export-1d", "run": 0, "wall_s": 1.5, "cpu_s": 1.0846, "maxrss_mb": 280.2, "rc": 0, "out_bytes": 22536643, "impl": "odin", "test": "export-1d"}
+{"label": "odin export-1d", "run": 1, "wall_s": 1.4277, "cpu_s": 1.0401, "maxrss_mb": 279.9, "rc": 0, "out_bytes": 22536979, "impl": "odin", "test": "export-1d"}
+{"label": "odin export-1d", "run": 2, "wall_s": 1.4393, "cpu_s": 1.0641, "maxrss_mb": 280.0, "rc": 0, "out_bytes": 22537314, "impl": "odin", "test": "export-1d"}
+{"label": "odin export-1d", "run": 3, "wall_s": 1.4211, "cpu_s": 1.0371, "maxrss_mb": 279.6, "rc": 0, "out_bytes": 22537984, "impl": "odin", "test": "export-1d"}
+{"label": "odin export-1d", "run": 4, "wall_s": 1.4923, "cpu_s": 1.0779, "maxrss_mb": 279.7, "rc": 0, "out_bytes": 22538317, "impl": "odin", "test": "export-1d"}
+{"label": "odin export-7d", "run": 0, "wall_s": 1.2563, "cpu_s": 0.698, "maxrss_mb": 481.3, "rc": 0, "out_bytes": 5672236, "impl": "odin", "test": "export-7d"}
+{"label": "odin export-7d", "run": 1, "wall_s": 1.3567, "cpu_s": 0.7296, "maxrss_mb": 481.1, "rc": 0, "out_bytes": 5672236, "impl": "odin", "test": "export-7d"}
+{"label": "odin export-7d", "run": 2, "wall_s": 1.2801, "cpu_s": 0.6428, "maxrss_mb": 481.2, "rc": 0, "out_bytes": 5672571, "impl": "odin", "test": "export-7d"}
+{"label": "odin export-7d", "run": 3, "wall_s": 1.137, "cpu_s": 0.6249, "maxrss_mb": 481.2, "rc": 0, "out_bytes": 5672570, "impl": "odin", "test": "export-7d"}
+{"label": "odin export-7d", "run": 4, "wall_s": 1.2291, "cpu_s": 0.6039, "maxrss_mb": 481.0, "rc": 0, "out_bytes": 5672571, "impl": "odin", "test": "export-7d"}
+{"label": "odin summary-1d", "run": 0, "wall_s": 0.291, "cpu_s": 0.0915, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6817, "impl": "odin", "test": "summary-1d"}
+{"label": "odin summary-1d", "run": 1, "wall_s": 0.2653, "cpu_s": 0.0912, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6817, "impl": "odin", "test": "summary-1d"}
+{"label": "odin summary-1d", "run": 2, "wall_s": 0.2858, "cpu_s": 0.0948, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 6817, "impl": "odin", "test": "summary-1d"}
+{"label": "odin summary-1d", "run": 3, "wall_s": 0.2952, "cpu_s": 0.096, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 6817, "impl": "odin", "test": "summary-1d"}
+{"label": "odin summary-1d", "run": 4, "wall_s": 0.3674, "cpu_s": 0.1048, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 6817, "impl": "odin", "test": "summary-1d"}
+{"label": "odin summary-7d", "run": 0, "wall_s": 0.3018, "cpu_s": 0.0858, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 6818, "impl": "odin", "test": "summary-7d"}
+{"label": "odin summary-7d", "run": 1, "wall_s": 0.2968, "cpu_s": 0.0777, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "odin", "test": "summary-7d"}
+{"label": "odin summary-7d", "run": 2, "wall_s": 0.302, "cpu_s": 0.0774, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6818, "impl": "odin", "test": "summary-7d"}
+{"label": "odin summary-7d", "run": 3, "wall_s": 0.2982, "cpu_s": 0.082, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6818, "impl": "odin", "test": "summary-7d"}
+{"label": "odin summary-7d", "run": 4, "wall_s": 0.2967, "cpu_s": 0.0817, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6818, "impl": "odin", "test": "summary-7d"}
+{"label": "odin import", "run": 0, "wall_s": 1.3078, "cpu_s": 1.2551, "maxrss_mb": 1621.4, "rc": 0, "out_bytes": 189, "impl": "odin", "test": "import"}
+{"label": "odin import", "run": 1, "wall_s": 1.3209, "cpu_s": 1.2684, "maxrss_mb": 1622.9, "rc": 0, "out_bytes": 189, "impl": "odin", "test": "import"}
+{"label": "odin import", "run": 2, "wall_s": 1.3269, "cpu_s": 1.2738, "maxrss_mb": 1623.7, "rc": 0, "out_bytes": 189, "impl": "odin", "test": "import"}
+{"label": "odin import", "run": 3, "wall_s": 1.3506, "cpu_s": 1.2921, "maxrss_mb": 1623.4, "rc": 0, "out_bytes": 189, "impl": "odin", "test": "import"}
+{"label": "odin import", "run": 4, "wall_s": 1.3193, "cpu_s": 1.2709, "maxrss_mb": 1623.3, "rc": 0, "out_bytes": 189, "impl": "odin", "test": "import"}
+{"cmd": "vitals-go", "first_output": 7.1, "first_paint": 28.5, "full_frame": 94.1, "bytes": 60283, "impl": "go", "test": "first-frame", "run": 1}
+{"cmd": "vitals-go", "first_output": 3.7, "first_paint": 24.5, "full_frame": 78.4, "bytes": 57368, "impl": "go", "test": "first-frame", "run": 2}
+{"cmd": "vitals-go", "first_output": 12.5, "first_paint": 39.2, "full_frame": 73.2, "bytes": 57368, "impl": "go", "test": "first-frame", "run": 3}
+{"cmd": "vitals-go", "first_output": 3.8, "first_paint": 25.2, "full_frame": 80.2, "bytes": 57368, "impl": "go", "test": "first-frame", "run": 4}
+{"cmd": "vitals-go", "first_output": 4.0, "first_paint": 25.3, "full_frame": 59.0, "bytes": 57368, "impl": "go", "test": "first-frame", "run": 5}
+{"label": "go dump", "run": 0, "wall_s": 2.7213, "cpu_s": 0.0092, "maxrss_mb": 15.3, "rc": 0, "out_bytes": 12470, "impl": "go", "test": "dump"}
+{"label": "go dump", "run": 1, "wall_s": 2.5983, "cpu_s": 0.0116, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 12468, "impl": "go", "test": "dump"}
+{"label": "go dump", "run": 2, "wall_s": 2.5548, "cpu_s": 0.0126, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12460, "impl": "go", "test": "dump"}
+{"label": "go dump", "run": 3, "wall_s": 2.6016, "cpu_s": 0.0138, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12458, "impl": "go", "test": "dump"}
+{"label": "go dump", "run": 4, "wall_s": 2.6036, "cpu_s": 0.0103, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12458, "impl": "go", "test": "dump"}
+{"label": "go export-1d", "run": 0, "wall_s": 1.5201, "cpu_s": 0.678, "maxrss_mb": 122.2, "rc": 0, "out_bytes": 20985022, "impl": "go", "test": "export-1d"}
+{"label": "go export-1d", "run": 1, "wall_s": 1.5395, "cpu_s": 0.7015, "maxrss_mb": 122.4, "rc": 0, "out_bytes": 20985355, "impl": "go", "test": "export-1d"}
+{"label": "go export-1d", "run": 2, "wall_s": 1.5543, "cpu_s": 0.6792, "maxrss_mb": 124.7, "rc": 0, "out_bytes": 20986025, "impl": "go", "test": "export-1d"}
+{"label": "go export-1d", "run": 3, "wall_s": 1.5095, "cpu_s": 0.6855, "maxrss_mb": 124.1, "rc": 0, "out_bytes": 20986689, "impl": "go", "test": "export-1d"}
+{"label": "go export-1d", "run": 4, "wall_s": 1.5621, "cpu_s": 0.6923, "maxrss_mb": 122.5, "rc": 0, "out_bytes": 20987023, "impl": "go", "test": "export-1d"}
+{"label": "go export-7d", "run": 0, "wall_s": 1.8326, "cpu_s": 0.3929, "maxrss_mb": 172.5, "rc": 0, "out_bytes": 5280692, "impl": "go", "test": "export-7d"}
+{"label": "go export-7d", "run": 1, "wall_s": 1.7368, "cpu_s": 0.3744, "maxrss_mb": 173.1, "rc": 0, "out_bytes": 5281024, "impl": "go", "test": "export-7d"}
+{"label": "go export-7d", "run": 2, "wall_s": 1.779, "cpu_s": 0.3624, "maxrss_mb": 168.4, "rc": 0, "out_bytes": 5281026, "impl": "go", "test": "export-7d"}
+{"label": "go export-7d", "run": 3, "wall_s": 1.8557, "cpu_s": 0.387, "maxrss_mb": 174.8, "rc": 0, "out_bytes": 5281360, "impl": "go", "test": "export-7d"}
+{"label": "go export-7d", "run": 4, "wall_s": 1.8473, "cpu_s": 0.3728, "maxrss_mb": 177.1, "rc": 0, "out_bytes": 5281359, "impl": "go", "test": "export-7d"}
+{"label": "go summary-1d", "run": 0, "wall_s": 0.6658, "cpu_s": 0.1462, "maxrss_mb": 16.3, "rc": 0, "out_bytes": 6817, "impl": "go", "test": "summary-1d"}
+{"label": "go summary-1d", "run": 1, "wall_s": 0.83, "cpu_s": 0.1702, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 6817, "impl": "go", "test": "summary-1d"}
+{"label": "go summary-1d", "run": 2, "wall_s": 0.8371, "cpu_s": 0.1898, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6817, "impl": "go", "test": "summary-1d"}
+{"label": "go summary-1d", "run": 3, "wall_s": 0.7827, "cpu_s": 0.1455, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6817, "impl": "go", "test": "summary-1d"}
+{"label": "go summary-1d", "run": 4, "wall_s": 0.8048, "cpu_s": 0.1498, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6817, "impl": "go", "test": "summary-1d"}
+{"label": "go summary-7d", "run": 0, "wall_s": 0.9062, "cpu_s": 0.1188, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 6818, "impl": "go", "test": "summary-7d"}
+{"label": "go summary-7d", "run": 1, "wall_s": 0.7306, "cpu_s": 0.0845, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "go", "test": "summary-7d"}
+{"label": "go summary-7d", "run": 2, "wall_s": 0.8205, "cpu_s": 0.1023, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6818, "impl": "go", "test": "summary-7d"}
+{"label": "go summary-7d", "run": 3, "wall_s": 0.8753, "cpu_s": 0.1077, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6818, "impl": "go", "test": "summary-7d"}
+{"label": "go summary-7d", "run": 4, "wall_s": 0.9026, "cpu_s": 0.1003, "maxrss_mb": 16.4, "rc": 0, "out_bytes": 6818, "impl": "go", "test": "summary-7d"}
+{"label": "go import", "run": 0, "wall_s": 0.5405, "cpu_s": 0.558, "maxrss_mb": 121.3, "rc": 0, "out_bytes": 189, "impl": "go", "test": "import"}
+{"label": "go import", "run": 1, "wall_s": 0.5665, "cpu_s": 0.5778, "maxrss_mb": 118.8, "rc": 0, "out_bytes": 189, "impl": "go", "test": "import"}
+{"label": "go import", "run": 2, "wall_s": 0.5354, "cpu_s": 0.5593, "maxrss_mb": 114.9, "rc": 0, "out_bytes": 189, "impl": "go", "test": "import"}
+{"label": "go import", "run": 3, "wall_s": 0.5847, "cpu_s": 0.5823, "maxrss_mb": 119.7, "rc": 0, "out_bytes": 189, "impl": "go", "test": "import"}
+{"label": "go import", "run": 4, "wall_s": 0.6037, "cpu_s": 0.5988, "maxrss_mb": 114.9, "rc": 0, "out_bytes": 189, "impl": "go", "test": "import"}
+{"cmd": "vitals-nim", "first_output": 2.9, "first_paint": 28.1, "full_frame": 87.8, "bytes": 61096, "impl": "nim", "test": "first-frame", "run": 1}
+{"cmd": "vitals-nim", "first_output": 4.2, "first_paint": 28.1, "full_frame": 89.6, "bytes": 61448, "impl": "nim", "test": "first-frame", "run": 2}
+{"cmd": "vitals-nim", "first_output": 3.8, "first_paint": 27.1, "full_frame": 96.2, "bytes": 61463, "impl": "nim", "test": "first-frame", "run": 3}
+{"cmd": "vitals-nim", "first_output": 2.7, "first_paint": 27.1, "full_frame": 88.3, "bytes": 61067, "impl": "nim", "test": "first-frame", "run": 4}
+{"cmd": "vitals-nim", "first_output": 3.8, "first_paint": 29.1, "full_frame": 68.7, "bytes": 61067, "impl": "nim", "test": "first-frame", "run": 5}
+{"label": "nim dump", "run": 0, "wall_s": 2.5767, "cpu_s": 0.0075, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 12500, "impl": "nim", "test": "dump"}
+{"label": "nim dump", "run": 1, "wall_s": 2.6027, "cpu_s": 0.0074, "maxrss_mb": 15.5, "rc": 0, "out_bytes": 12494, "impl": "nim", "test": "dump"}
+{"label": "nim dump", "run": 2, "wall_s": 2.5983, "cpu_s": 0.0072, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 12502, "impl": "nim", "test": "dump"}
+{"label": "nim dump", "run": 3, "wall_s": 2.5957, "cpu_s": 0.0073, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 12502, "impl": "nim", "test": "dump"}
+{"label": "nim dump", "run": 4, "wall_s": 2.6036, "cpu_s": 0.007, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 12500, "impl": "nim", "test": "dump"}
+{"label": "nim export-1d", "run": 0, "wall_s": 1.9189, "cpu_s": 0.8957, "maxrss_mb": 61.8, "rc": 0, "out_bytes": 21000195, "impl": "nim", "test": "export-1d"}
+{"label": "nim export-1d", "run": 1, "wall_s": 1.9274, "cpu_s": 0.9171, "maxrss_mb": 62.5, "rc": 0, "out_bytes": 21000866, "impl": "nim", "test": "export-1d"}
+{"label": "nim export-1d", "run": 2, "wall_s": 1.9397, "cpu_s": 0.9093, "maxrss_mb": 64.9, "rc": 0, "out_bytes": 21001543, "impl": "nim", "test": "export-1d"}
+{"label": "nim export-1d", "run": 3, "wall_s": 2.0488, "cpu_s": 0.9727, "maxrss_mb": 63.1, "rc": 0, "out_bytes": 21002209, "impl": "nim", "test": "export-1d"}
+{"label": "nim export-1d", "run": 4, "wall_s": 2.0334, "cpu_s": 0.9458, "maxrss_mb": 62.6, "rc": 0, "out_bytes": 21002883, "impl": "nim", "test": "export-1d"}
+{"label": "nim export-7d", "run": 0, "wall_s": 1.9618, "cpu_s": 0.6678, "maxrss_mb": 107.0, "rc": 0, "out_bytes": 5285178, "impl": "nim", "test": "export-7d"}
+{"label": "nim export-7d", "run": 1, "wall_s": 2.2511, "cpu_s": 0.7459, "maxrss_mb": 108.7, "rc": 0, "out_bytes": 5285513, "impl": "nim", "test": "export-7d"}
+{"label": "nim export-7d", "run": 2, "wall_s": 2.2258, "cpu_s": 0.73, "maxrss_mb": 109.4, "rc": 0, "out_bytes": 5285516, "impl": "nim", "test": "export-7d"}
+{"label": "nim export-7d", "run": 3, "wall_s": 2.0256, "cpu_s": 0.682, "maxrss_mb": 107.0, "rc": 0, "out_bytes": 5285855, "impl": "nim", "test": "export-7d"}
+{"label": "nim export-7d", "run": 4, "wall_s": 2.2485, "cpu_s": 0.7947, "maxrss_mb": 105.4, "rc": 0, "out_bytes": 5285855, "impl": "nim", "test": "export-7d"}
+{"label": "nim summary-1d", "run": 0, "wall_s": 1.1736, "cpu_s": 0.2717, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 6817, "impl": "nim", "test": "summary-1d"}
+{"label": "nim summary-1d", "run": 1, "wall_s": 1.1139, "cpu_s": 0.2558, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6817, "impl": "nim", "test": "summary-1d"}
+{"label": "nim summary-1d", "run": 2, "wall_s": 1.2695, "cpu_s": 0.2855, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6817, "impl": "nim", "test": "summary-1d"}
+{"label": "nim summary-1d", "run": 3, "wall_s": 1.1455, "cpu_s": 0.2723, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6817, "impl": "nim", "test": "summary-1d"}
+{"label": "nim summary-1d", "run": 4, "wall_s": 1.2799, "cpu_s": 0.2902, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6817, "impl": "nim", "test": "summary-1d"}
+{"label": "nim summary-7d", "run": 0, "wall_s": 1.124, "cpu_s": 0.1948, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 6818, "impl": "nim", "test": "summary-7d"}
+{"label": "nim summary-7d", "run": 1, "wall_s": 1.1753, "cpu_s": 0.1986, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "nim", "test": "summary-7d"}
+{"label": "nim summary-7d", "run": 2, "wall_s": 1.1044, "cpu_s": 0.1846, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6818, "impl": "nim", "test": "summary-7d"}
+{"label": "nim summary-7d", "run": 3, "wall_s": 1.0658, "cpu_s": 0.194, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6818, "impl": "nim", "test": "summary-7d"}
+{"label": "nim summary-7d", "run": 4, "wall_s": 1.1266, "cpu_s": 0.198, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6818, "impl": "nim", "test": "summary-7d"}
+{"label": "nim import", "run": 0, "wall_s": 0.7363, "cpu_s": 0.6917, "maxrss_mb": 119.6, "rc": 0, "out_bytes": 189, "impl": "nim", "test": "import"}
+{"label": "nim import", "run": 1, "wall_s": 0.7332, "cpu_s": 0.6867, "maxrss_mb": 119.6, "rc": 0, "out_bytes": 189, "impl": "nim", "test": "import"}
+{"label": "nim import", "run": 2, "wall_s": 0.6322, "cpu_s": 0.5978, "maxrss_mb": 119.9, "rc": 0, "out_bytes": 189, "impl": "nim", "test": "import"}
+{"label": "nim import", "run": 3, "wall_s": 0.6322, "cpu_s": 0.5989, "maxrss_mb": 119.3, "rc": 0, "out_bytes": 189, "impl": "nim", "test": "import"}
+{"label": "nim import", "run": 4, "wall_s": 0.6637, "cpu_s": 0.6213, "maxrss_mb": 119.5, "rc": 0, "out_bytes": 189, "impl": "nim", "test": "import"}
+{"cmd": "vitals-swift", "first_output": 7.4, "first_paint": 31.3, "full_frame": 105.9, "bytes": 59451, "impl": "swift", "test": "first-frame", "run": 1}
+{"cmd": "vitals-swift", "first_output": 5.1, "first_paint": 32.5, "full_frame": 92.8, "bytes": 61324, "impl": "swift", "test": "first-frame", "run": 2}
+{"cmd": "vitals-swift", "first_output": 4.5, "first_paint": 32.2, "full_frame": 93.3, "bytes": 61324, "impl": "swift", "test": "first-frame", "run": 3}
+{"cmd": "vitals-swift", "first_output": 5.7, "first_paint": 34.5, "full_frame": 98.9, "bytes": 61259, "impl": "swift", "test": "first-frame", "run": 4}
+{"cmd": "vitals-swift", "first_output": 5.2, "first_paint": 30.2, "full_frame": 96.4, "bytes": 61259, "impl": "swift", "test": "first-frame", "run": 5}
+{"label": "swift dump", "run": 0, "wall_s": 2.6847, "cpu_s": 0.0164, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 12556, "impl": "swift", "test": "dump"}
+{"label": "swift dump", "run": 1, "wall_s": 2.583, "cpu_s": 0.0149, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 12541, "impl": "swift", "test": "dump"}
+{"label": "swift dump", "run": 2, "wall_s": 2.5756, "cpu_s": 0.0162, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 12539, "impl": "swift", "test": "dump"}
+{"label": "swift dump", "run": 3, "wall_s": 2.6079, "cpu_s": 0.0153, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 12576, "impl": "swift", "test": "dump"}
+{"label": "swift dump", "run": 4, "wall_s": 2.6076, "cpu_s": 0.0111, "maxrss_mb": 15.9, "rc": 0, "out_bytes": 12551, "impl": "swift", "test": "dump"}
+{"label": "swift export-1d", "run": 0, "wall_s": 4.1128, "cpu_s": 2.8238, "maxrss_mb": 65.6, "rc": 0, "out_bytes": 20972997, "impl": "swift", "test": "export-1d"}
+{"label": "swift export-1d", "run": 1, "wall_s": 4.2552, "cpu_s": 2.8638, "maxrss_mb": 65.7, "rc": 0, "out_bytes": 20974357, "impl": "swift", "test": "export-1d"}
+{"label": "swift export-1d", "run": 2, "wall_s": 4.0341, "cpu_s": 2.723, "maxrss_mb": 65.4, "rc": 0, "out_bytes": 20975718, "impl": "swift", "test": "export-1d"}
+{"label": "swift export-1d", "run": 3, "wall_s": 3.8976, "cpu_s": 2.6921, "maxrss_mb": 65.4, "rc": 0, "out_bytes": 20977059, "impl": "swift", "test": "export-1d"}
+{"label": "swift export-1d", "run": 4, "wall_s": 3.7066, "cpu_s": 2.4961, "maxrss_mb": 65.5, "rc": 0, "out_bytes": 20978416, "impl": "swift", "test": "export-1d"}
+{"label": "swift export-7d", "run": 0, "wall_s": 2.0596, "cpu_s": 0.9393, "maxrss_mb": 109.8, "rc": 0, "out_bytes": 5279334, "impl": "swift", "test": "export-7d"}
+{"label": "swift export-7d", "run": 1, "wall_s": 1.8706, "cpu_s": 0.9373, "maxrss_mb": 110.2, "rc": 0, "out_bytes": 5279673, "impl": "swift", "test": "export-7d"}
+{"label": "swift export-7d", "run": 2, "wall_s": 1.9124, "cpu_s": 0.9193, "maxrss_mb": 108.4, "rc": 0, "out_bytes": 5279673, "impl": "swift", "test": "export-7d"}
+{"label": "swift export-7d", "run": 3, "wall_s": 1.8219, "cpu_s": 0.9124, "maxrss_mb": 110.0, "rc": 0, "out_bytes": 5280017, "impl": "swift", "test": "export-7d"}
+{"label": "swift export-7d", "run": 4, "wall_s": 1.8088, "cpu_s": 0.9108, "maxrss_mb": 108.3, "rc": 0, "out_bytes": 5280017, "impl": "swift", "test": "export-7d"}
+{"label": "swift summary-1d", "run": 0, "wall_s": 0.9335, "cpu_s": 0.2601, "maxrss_mb": 15.1, "rc": 0, "out_bytes": 6817, "impl": "swift", "test": "summary-1d"}
+{"label": "swift summary-1d", "run": 1, "wall_s": 0.9532, "cpu_s": 0.2691, "maxrss_mb": 15.2, "rc": 0, "out_bytes": 6817, "impl": "swift", "test": "summary-1d"}
+{"label": "swift summary-1d", "run": 2, "wall_s": 0.9013, "cpu_s": 0.2543, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 6817, "impl": "swift", "test": "summary-1d"}
+{"label": "swift summary-1d", "run": 3, "wall_s": 0.9419, "cpu_s": 0.275, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 6817, "impl": "swift", "test": "summary-1d"}
+{"label": "swift summary-1d", "run": 4, "wall_s": 0.9666, "cpu_s": 0.2614, "maxrss_mb": 15.4, "rc": 0, "out_bytes": 6817, "impl": "swift", "test": "summary-1d"}
+{"label": "swift summary-7d", "run": 0, "wall_s": 0.764, "cpu_s": 0.1413, "maxrss_mb": 15.6, "rc": 0, "out_bytes": 6818, "impl": "swift", "test": "summary-7d"}
+{"label": "swift summary-7d", "run": 1, "wall_s": 0.9088, "cpu_s": 0.165, "maxrss_mb": 15.7, "rc": 0, "out_bytes": 6818, "impl": "swift", "test": "summary-7d"}
+{"label": "swift summary-7d", "run": 2, "wall_s": 0.8213, "cpu_s": 0.1497, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6818, "impl": "swift", "test": "summary-7d"}
+{"label": "swift summary-7d", "run": 3, "wall_s": 0.9488, "cpu_s": 0.1595, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6818, "impl": "swift", "test": "summary-7d"}
+{"label": "swift summary-7d", "run": 4, "wall_s": 0.9116, "cpu_s": 0.1705, "maxrss_mb": 15.8, "rc": 0, "out_bytes": 6818, "impl": "swift", "test": "summary-7d"}
+{"label": "swift import", "run": 0, "wall_s": 1.1963, "cpu_s": 1.097, "maxrss_mb": 77.5, "rc": 0, "out_bytes": 189, "impl": "swift", "test": "import"}
+{"label": "swift import", "run": 1, "wall_s": 1.1602, "cpu_s": 1.0611, "maxrss_mb": 77.5, "rc": 0, "out_bytes": 189, "impl": "swift", "test": "import"}
+{"label": "swift import", "run": 2, "wall_s": 1.3416, "cpu_s": 1.2452, "maxrss_mb": 77.3, "rc": 0, "out_bytes": 189, "impl": "swift", "test": "import"}
+{"label": "swift import", "run": 3, "wall_s": 1.0823, "cpu_s": 1.0578, "maxrss_mb": 77.5, "rc": 0, "out_bytes": 189, "impl": "swift", "test": "import"}
+{"label": "swift import", "run": 4, "wall_s": 1.1486, "cpu_s": 1.0721, "maxrss_mb": 77.1, "rc": 0, "out_bytes": 189, "impl": "swift", "test": "import"}
+{"cmd": "vitals-objc", "first_output": 22.7, "first_paint": 60.3, "full_frame": 133.6, "bytes": 61463, "impl": "objc", "test": "first-frame", "run": 1}
+{"cmd": "vitals-objc", "first_output": 15.7, "first_paint": 57.6, "full_frame": 137.3, "bytes": 63040, "impl": "objc", "test": "first-frame", "run": 2}
+{"cmd": "vitals-objc", "first_output": 20.5, "first_paint": 74.2, "full_frame": 180.8, "bytes": 73115, "impl": "objc", "test": "first-frame", "run": 3}
+{"cmd": "vitals-objc", "first_output": 17.6, "first_paint": 41.6, "full_frame": 116.6, "bytes": 63041, "impl": "objc", "test": "first-frame", "run": 4}
+{"cmd": "vitals-objc", "first_output": 18.2, "first_paint": 54.6, "full_frame": 119.9, "bytes": 61463, "impl": "objc", "test": "first-frame", "run": 5}
+{"label": "objc dump", "run": 0, "wall_s": 2.5702, "cpu_s": 0.0207, "maxrss_mb": 18.2, "rc": 0, "out_bytes": 12675, "impl": "objc", "test": "dump"}
+{"label": "objc dump", "run": 1, "wall_s": 2.607, "cpu_s": 0.0197, "maxrss_mb": 18.1, "rc": 0, "out_bytes": 12679, "impl": "objc", "test": "dump"}
+{"label": "objc dump", "run": 2, "wall_s": 2.5936, "cpu_s": 0.0279, "maxrss_mb": 19.1, "rc": 0, "out_bytes": 12701, "impl": "objc", "test": "dump"}
+{"label": "objc dump", "run": 3, "wall_s": 2.5951, "cpu_s": 0.0233, "maxrss_mb": 18.8, "rc": 0, "out_bytes": 12736, "impl": "objc", "test": "dump"}
+{"label": "objc dump", "run": 4, "wall_s": 2.6077, "cpu_s": 0.027, "maxrss_mb": 18.1, "rc": 0, "out_bytes": 12711, "impl": "objc", "test": "dump"}
+{"label": "objc export-1d", "run": 0, "wall_s": 6.116, "cpu_s": 4.9041, "maxrss_mb": 73.8, "rc": 0, "out_bytes": 21029730, "impl": "objc", "test": "export-1d"}
+{"label": "objc export-1d", "run": 1, "wall_s": 6.5543, "cpu_s": 5.4643, "maxrss_mb": 73.6, "rc": 0, "out_bytes": 21031777, "impl": "objc", "test": "export-1d"}
+{"label": "objc export-1d", "run": 2, "wall_s": 5.325, "cpu_s": 4.2392, "maxrss_mb": 74.2, "rc": 0, "out_bytes": 21034160, "impl": "objc", "test": "export-1d"}
+{"label": "objc export-1d", "run": 3, "wall_s": 5.5036, "cpu_s": 4.4674, "maxrss_mb": 73.9, "rc": 0, "out_bytes": 21035848, "impl": "objc", "test": "export-1d"}
+{"label": "objc export-1d", "run": 4, "wall_s": 5.3514, "cpu_s": 4.4643, "maxrss_mb": 74.3, "rc": 0, "out_bytes": 21037879, "impl": "objc", "test": "export-1d"}
+{"label": "objc export-7d", "run": 0, "wall_s": 2.7184, "cpu_s": 1.6928, "maxrss_mb": 117.2, "rc": 0, "out_bytes": 5294422, "impl": "objc", "test": "export-7d"}
+{"label": "objc export-7d", "run": 1, "wall_s": 2.675, "cpu_s": 1.7226, "maxrss_mb": 117.9, "rc": 0, "out_bytes": 5294762, "impl": "objc", "test": "export-7d"}
+{"label": "objc export-7d", "run": 2, "wall_s": 2.7325, "cpu_s": 1.74, "maxrss_mb": 117.8, "rc": 0, "out_bytes": 5295102, "impl": "objc", "test": "export-7d"}
+{"label": "objc export-7d", "run": 3, "wall_s": 2.7627, "cpu_s": 1.7647, "maxrss_mb": 117.1, "rc": 0, "out_bytes": 5295102, "impl": "objc", "test": "export-7d"}
+{"label": "objc export-7d", "run": 4, "wall_s": 2.727, "cpu_s": 1.7357, "maxrss_mb": 117.2, "rc": 0, "out_bytes": 5295443, "impl": "objc", "test": "export-7d"}
+{"label": "objc summary-1d", "run": 0, "wall_s": 1.2095, "cpu_s": 0.3689, "maxrss_mb": 20.4, "rc": 0, "out_bytes": 6817, "impl": "objc", "test": "summary-1d"}
+{"label": "objc summary-1d", "run": 1, "wall_s": 1.3177, "cpu_s": 0.369, "maxrss_mb": 19.6, "rc": 0, "out_bytes": 6817, "impl": "objc", "test": "summary-1d"}
+{"label": "objc summary-1d", "run": 2, "wall_s": 1.1815, "cpu_s": 0.3861, "maxrss_mb": 19.5, "rc": 0, "out_bytes": 6817, "impl": "objc", "test": "summary-1d"}
+{"label": "objc summary-1d", "run": 3, "wall_s": 1.2065, "cpu_s": 0.3706, "maxrss_mb": 19.2, "rc": 0, "out_bytes": 6817, "impl": "objc", "test": "summary-1d"}
+{"label": "objc summary-1d", "run": 4, "wall_s": 1.1808, "cpu_s": 0.3633, "maxrss_mb": 19.5, "rc": 0, "out_bytes": 6817, "impl": "objc", "test": "summary-1d"}
+{"label": "objc summary-7d", "run": 0, "wall_s": 0.8574, "cpu_s": 0.1401, "maxrss_mb": 19.8, "rc": 0, "out_bytes": 6818, "impl": "objc", "test": "summary-7d"}
+{"label": "objc summary-7d", "run": 1, "wall_s": 0.9795, "cpu_s": 0.1672, "maxrss_mb": 19.9, "rc": 0, "out_bytes": 6818, "impl": "objc", "test": "summary-7d"}
+{"label": "objc summary-7d", "run": 2, "wall_s": 0.9292, "cpu_s": 0.1584, "maxrss_mb": 19.5, "rc": 0, "out_bytes": 6818, "impl": "objc", "test": "summary-7d"}
+{"label": "objc summary-7d", "run": 3, "wall_s": 0.9164, "cpu_s": 0.1534, "maxrss_mb": 19.7, "rc": 0, "out_bytes": 6818, "impl": "objc", "test": "summary-7d"}
+{"label": "objc summary-7d", "run": 4, "wall_s": 0.9438, "cpu_s": 0.1531, "maxrss_mb": 19.8, "rc": 0, "out_bytes": 6818, "impl": "objc", "test": "summary-7d"}
+{"label": "objc import", "run": 0, "wall_s": 0.4161, "cpu_s": 0.404, "maxrss_mb": 84.1, "rc": 0, "out_bytes": 189, "impl": "objc", "test": "import"}
+{"label": "objc import", "run": 1, "wall_s": 0.3878, "cpu_s": 0.3777, "maxrss_mb": 82.6, "rc": 0, "out_bytes": 189, "impl": "objc", "test": "import"}
+{"label": "objc import", "run": 2, "wall_s": 0.4226, "cpu_s": 0.3957, "maxrss_mb": 84.1, "rc": 0, "out_bytes": 189, "impl": "objc", "test": "import"}
+{"label": "objc import", "run": 3, "wall_s": 0.3968, "cpu_s": 0.3779, "maxrss_mb": 83.2, "rc": 0, "out_bytes": 189, "impl": "objc", "test": "import"}
+{"label": "objc import", "run": 4, "wall_s": 0.3763, "cpu_s": 0.3693, "maxrss_mb": 83.4, "rc": 0, "out_bytes": 189, "impl": "objc", "test": "import"}
+{"cmd": "vitals-py", "first_output": 85.6, "first_paint": 124.2, "full_frame": 251.1, "bytes": 62487, "impl": "py", "test": "first-frame", "run": 1}
+{"cmd": "vitals-py", "first_output": 63.8, "first_paint": 110.9, "full_frame": 241.8, "bytes": 61499, "impl": "py", "test": "first-frame", "run": 2}
+{"cmd": "vitals-py", "first_output": 89.3, "first_paint": 139.4, "full_frame": 256.7, "bytes": 62435, "impl": "py", "test": "first-frame", "run": 3}
+{"cmd": "vitals-py", "first_output": 81.5, "first_paint": 134.9, "full_frame": 270.8, "bytes": 62435, "impl": "py", "test": "first-frame", "run": 4}
+{"cmd": "vitals-py", "first_output": 71.3, "first_paint": 99.5, "full_frame": 252.1, "bytes": 62435, "impl": "py", "test": "first-frame", "run": 5}
+{"label": "py dump", "run": 0, "wall_s": 2.8091, "cpu_s": 0.123, "maxrss_mb": 23.4, "rc": 0, "out_bytes": 12907, "impl": "py", "test": "dump"}
+{"label": "py dump", "run": 1, "wall_s": 2.7659, "cpu_s": 0.1211, "maxrss_mb": 23.4, "rc": 0, "out_bytes": 12911, "impl": "py", "test": "dump"}
+{"label": "py dump", "run": 2, "wall_s": 2.8067, "cpu_s": 0.139, "maxrss_mb": 23.2, "rc": 0, "out_bytes": 12927, "impl": "py", "test": "dump"}
+{"label": "py dump", "run": 3, "wall_s": 2.8297, "cpu_s": 0.1356, "maxrss_mb": 23.2, "rc": 0, "out_bytes": 12942, "impl": "py", "test": "dump"}
+{"label": "py dump", "run": 4, "wall_s": 2.815, "cpu_s": 0.1371, "maxrss_mb": 23.1, "rc": 0, "out_bytes": 12956, "impl": "py", "test": "dump"}
+{"label": "py export-1d", "run": 0, "wall_s": 13.8448, "cpu_s": 5.3173, "maxrss_mb": 221.6, "rc": 0, "out_bytes": 17835853, "impl": "py", "test": "export-1d"}
+{"label": "py export-1d", "run": 1, "wall_s": 12.1876, "cpu_s": 4.521, "maxrss_mb": 220.4, "rc": 0, "out_bytes": 17840599, "impl": "py", "test": "export-1d"}
+{"label": "py export-1d", "run": 2, "wall_s": 11.7175, "cpu_s": 4.6052, "maxrss_mb": 221.1, "rc": 0, "out_bytes": 17844651, "impl": "py", "test": "export-1d"}
+{"label": "py export-1d", "run": 3, "wall_s": 11.2736, "cpu_s": 4.4345, "maxrss_mb": 221.7, "rc": 0, "out_bytes": 17848359, "impl": "py", "test": "export-1d"}
+{"label": "py export-1d", "run": 4, "wall_s": 11.2861, "cpu_s": 4.2681, "maxrss_mb": 221.7, "rc": 0, "out_bytes": 17852373, "impl": "py", "test": "export-1d"}
+{"label": "py export-7d", "run": 0, "wall_s": 9.2858, "cpu_s": 4.623, "maxrss_mb": 195.3, "rc": 0, "out_bytes": 4494312, "impl": "py", "test": "export-7d"}
+{"label": "py export-7d", "run": 1, "wall_s": 9.6571, "cpu_s": 4.6326, "maxrss_mb": 194.3, "rc": 0, "out_bytes": 4494983, "impl": "py", "test": "export-7d"}
+{"label": "py export-7d", "run": 2, "wall_s": 11.2157, "cpu_s": 5.1557, "maxrss_mb": 195.7, "rc": 0, "out_bytes": 4496006, "impl": "py", "test": "export-7d"}
+{"label": "py export-7d", "run": 3, "wall_s": 8.8086, "cpu_s": 4.1243, "maxrss_mb": 195.4, "rc": 0, "out_bytes": 4497019, "impl": "py", "test": "export-7d"}
+{"label": "py export-7d", "run": 4, "wall_s": 9.709, "cpu_s": 4.7083, "maxrss_mb": 191.5, "rc": 0, "out_bytes": 4497704, "impl": "py", "test": "export-7d"}
+{"label": "py summary-1d", "run": 0, "wall_s": 8.2407, "cpu_s": 2.2787, "maxrss_mb": 35.9, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-1d"}
+{"label": "py summary-1d", "run": 1, "wall_s": 8.6722, "cpu_s": 2.3584, "maxrss_mb": 34.6, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-1d"}
+{"label": "py summary-1d", "run": 2, "wall_s": 9.1057, "cpu_s": 2.5208, "maxrss_mb": 35.3, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-1d"}
+{"label": "py summary-1d", "run": 3, "wall_s": 8.7219, "cpu_s": 2.2666, "maxrss_mb": 35.8, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-1d"}
+{"label": "py summary-1d", "run": 4, "wall_s": 8.5974, "cpu_s": 2.3956, "maxrss_mb": 36.2, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-1d"}
+{"label": "py summary-7d", "run": 0, "wall_s": 5.508, "cpu_s": 1.224, "maxrss_mb": 36.7, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-7d"}
+{"label": "py summary-7d", "run": 1, "wall_s": 5.3874, "cpu_s": 1.3238, "maxrss_mb": 36.3, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-7d"}
+{"label": "py summary-7d", "run": 2, "wall_s": 5.3653, "cpu_s": 1.2603, "maxrss_mb": 36.6, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-7d"}
+{"label": "py summary-7d", "run": 3, "wall_s": 5.9275, "cpu_s": 1.4369, "maxrss_mb": 36.7, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-7d"}
+{"label": "py summary-7d", "run": 4, "wall_s": 5.9572, "cpu_s": 1.4241, "maxrss_mb": 36.8, "rc": 0, "out_bytes": 6817, "impl": "py", "test": "summary-7d"}
+{"label": "py import", "run": 0, "wall_s": 20.0211, "cpu_s": 18.5041, "maxrss_mb": 152.6, "rc": 0, "out_bytes": 189, "impl": "py", "test": "import"}
+{"label": "py import", "run": 1, "wall_s": 20.0382, "cpu_s": 18.5697, "maxrss_mb": 152.9, "rc": 0, "out_bytes": 189, "impl": "py", "test": "import"}
+{"label": "py import", "run": 2, "wall_s": 20.6069, "cpu_s": 18.9788, "maxrss_mb": 152.7, "rc": 0, "out_bytes": 189, "impl": "py", "test": "import"}
+{"label": "py import", "run": 3, "wall_s": 20.907, "cpu_s": 19.4117, "maxrss_mb": 152.6, "rc": 0, "out_bytes": 189, "impl": "py", "test": "import"}
+{"label": "py import", "run": 4, "wall_s": 19.655, "cpu_s": 18.2257, "maxrss_mb": 152.9, "rc": 0, "out_bytes": 189, "impl": "py", "test": "import"}
+{"cmd": "vitals-ts", "first_output": 58.7, "first_paint": 85.9, "full_frame": 188.8, "bytes": 62921, "impl": "ts", "test": "first-frame", "run": 1}
+{"cmd": "vitals-ts", "first_output": 61.6, "first_paint": 82.2, "full_frame": 194.4, "bytes": 62921, "impl": "ts", "test": "first-frame", "run": 2}
+{"cmd": "vitals-ts", "first_output": 52.1, "first_paint": 93.9, "full_frame": 212.2, "bytes": 73009, "impl": "ts", "test": "first-frame", "run": 3}
+{"cmd": "vitals-ts", "first_output": 49.7, "first_paint": 78.6, "full_frame": 163.7, "bytes": 61007, "impl": "ts", "test": "first-frame", "run": 4}
+{"cmd": "vitals-ts", "first_output": 49.4, "first_paint": 82.9, "full_frame": 183.7, "bytes": 61499, "impl": "ts", "test": "first-frame", "run": 5}
+{"label": "ts dump", "run": 0, "wall_s": 2.7161, "cpu_s": 0.1406, "maxrss_mb": 63.7, "rc": 0, "out_bytes": 12860, "impl": "ts", "test": "dump"}
+{"label": "ts dump", "run": 1, "wall_s": 2.7967, "cpu_s": 0.1548, "maxrss_mb": 63.8, "rc": 0, "out_bytes": 12860, "impl": "ts", "test": "dump"}
+{"label": "ts dump", "run": 2, "wall_s": 2.6357, "cpu_s": 0.1536, "maxrss_mb": 64.1, "rc": 0, "out_bytes": 12864, "impl": "ts", "test": "dump"}
+{"label": "ts dump", "run": 3, "wall_s": 2.7613, "cpu_s": 0.1431, "maxrss_mb": 63.9, "rc": 0, "out_bytes": 12872, "impl": "ts", "test": "dump"}
+{"label": "ts dump", "run": 4, "wall_s": 2.7994, "cpu_s": 0.1631, "maxrss_mb": 64.4, "rc": 0, "out_bytes": 12864, "impl": "ts", "test": "dump"}
+{"label": "ts export-1d", "run": 0, "wall_s": 6.2798, "cpu_s": 3.0403, "maxrss_mb": 351.1, "rc": 0, "out_bytes": 18139186, "impl": "ts", "test": "export-1d"}
+{"label": "ts export-1d", "run": 1, "wall_s": 6.5339, "cpu_s": 3.1245, "maxrss_mb": 361.9, "rc": 0, "out_bytes": 18141212, "impl": "ts", "test": "export-1d"}
+{"label": "ts export-1d", "run": 2, "wall_s": 6.019, "cpu_s": 2.8468, "maxrss_mb": 363.1, "rc": 0, "out_bytes": 18143581, "impl": "ts", "test": "export-1d"}
+{"label": "ts export-1d", "run": 3, "wall_s": 5.6438, "cpu_s": 2.6985, "maxrss_mb": 351.0, "rc": 0, "out_bytes": 18145602, "impl": "ts", "test": "export-1d"}
+{"label": "ts export-1d", "run": 4, "wall_s": 5.6953, "cpu_s": 2.6643, "maxrss_mb": 356.8, "rc": 0, "out_bytes": 18147630, "impl": "ts", "test": "export-1d"}
+{"label": "ts export-7d", "run": 0, "wall_s": 5.5743, "cpu_s": 2.0819, "maxrss_mb": 522.6, "rc": 0, "out_bytes": 4566865, "impl": "ts", "test": "export-7d"}
+{"label": "ts export-7d", "run": 1, "wall_s": 5.8687, "cpu_s": 2.1345, "maxrss_mb": 514.6, "rc": 0, "out_bytes": 4567205, "impl": "ts", "test": "export-7d"}
+{"label": "ts export-7d", "run": 2, "wall_s": 5.9978, "cpu_s": 2.1871, "maxrss_mb": 556.8, "rc": 0, "out_bytes": 4567886, "impl": "ts", "test": "export-7d"}
+{"label": "ts export-7d", "run": 3, "wall_s": 5.3925, "cpu_s": 1.7561, "maxrss_mb": 556.7, "rc": 0, "out_bytes": 4568226, "impl": "ts", "test": "export-7d"}
+{"label": "ts export-7d", "run": 4, "wall_s": 6.0395, "cpu_s": 2.2991, "maxrss_mb": 497.5, "rc": 0, "out_bytes": 4568901, "impl": "ts", "test": "export-7d"}
+{"label": "ts summary-1d", "run": 0, "wall_s": 3.3117, "cpu_s": 0.6818, "maxrss_mb": 129.4, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-1d"}
+{"label": "ts summary-1d", "run": 1, "wall_s": 3.2786, "cpu_s": 0.677, "maxrss_mb": 128.2, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-1d"}
+{"label": "ts summary-1d", "run": 2, "wall_s": 3.4484, "cpu_s": 0.6662, "maxrss_mb": 114.8, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-1d"}
+{"label": "ts summary-1d", "run": 3, "wall_s": 3.4637, "cpu_s": 0.662, "maxrss_mb": 137.8, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-1d"}
+{"label": "ts summary-1d", "run": 4, "wall_s": 3.3445, "cpu_s": 0.6445, "maxrss_mb": 129.4, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-1d"}
+{"label": "ts summary-7d", "run": 0, "wall_s": 2.9172, "cpu_s": 0.4346, "maxrss_mb": 122.4, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-7d"}
+{"label": "ts summary-7d", "run": 1, "wall_s": 3.0085, "cpu_s": 0.4039, "maxrss_mb": 122.4, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-7d"}
+{"label": "ts summary-7d", "run": 2, "wall_s": 2.8941, "cpu_s": 0.4129, "maxrss_mb": 122.8, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-7d"}
+{"label": "ts summary-7d", "run": 3, "wall_s": 3.0757, "cpu_s": 0.4139, "maxrss_mb": 131.3, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-7d"}
+{"label": "ts summary-7d", "run": 4, "wall_s": 3.1322, "cpu_s": 0.5438, "maxrss_mb": 129.1, "rc": 0, "out_bytes": 6817, "impl": "ts", "test": "summary-7d"}
+{"label": "ts import", "run": 0, "wall_s": 2.8647, "cpu_s": 3.0606, "maxrss_mb": 279.5, "rc": 0, "out_bytes": 189, "impl": "ts", "test": "import"}
+{"label": "ts import", "run": 1, "wall_s": 2.872, "cpu_s": 3.066, "maxrss_mb": 265.4, "rc": 0, "out_bytes": 189, "impl": "ts", "test": "import"}
+{"label": "ts import", "run": 2, "wall_s": 2.9504, "cpu_s": 3.1341, "maxrss_mb": 266.9, "rc": 0, "out_bytes": 189, "impl": "ts", "test": "import"}
+{"label": "ts import", "run": 3, "wall_s": 2.8851, "cpu_s": 3.1153, "maxrss_mb": 285.7, "rc": 0, "out_bytes": 189, "impl": "ts", "test": "import"}
+{"label": "ts import", "run": 4, "wall_s": 2.9885, "cpu_s": 3.2113, "maxrss_mb": 267.4, "rc": 0, "out_bytes": 189, "impl": "ts", "test": "import"}

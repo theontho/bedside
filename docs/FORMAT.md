@@ -64,6 +64,13 @@ when its whole span is older than `now - retention`.
 Every complete file is written atomically: write `name.tmp`, fsync, rename
 over `name`, fsync the directory. Readers ignore `*.tmp`.
 
+"fsync" here and below means `fcntl(F_FULLFSYNC)` on macOS (falling back to
+`fsync()` where the file system refuses it), since a plain `fsync()` there
+leaves the data in the drive's write cache, and `fsync()` elsewhere. Every
+implementation syncs at the same points: the WAL every `fsync_seconds`, each
+atomically written file and then its directory, and each append to a job
+file (`.vjs`, `.jsonl`).
+
 ## Chunk file (`.vch`)
 
 ```
