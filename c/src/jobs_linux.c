@@ -1234,7 +1234,12 @@ void tracker_json(tracker_t *t, buf_t *out, int64_t since) {
     }
     buf_cstr(out, "],\"done\":[");
     if (since > 0) append_summaries(t->jobs_dir, since, out);
-    buf_cstr(out, "]}");
+    /* agent-coord is optional: say whether its state file exists */
+    char *path = xasprintf("%s/state.json", t->cfg->agent_coord_dir);
+    struct stat st;
+    bool found = stat(path, &st) == 0;
+    free(path);
+    buf_cstr(out, found ? "],\"agent_coord\":true}" : "],\"agent_coord\":false}");
 }
 
 /* ------------------------------------------------------------ job series */

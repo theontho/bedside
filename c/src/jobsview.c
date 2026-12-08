@@ -1,5 +1,6 @@
 /* TUI jobs view (jobsview.zig). */
 #include "jobsview.h"
+#include "jobs.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -102,6 +103,8 @@ static void parse(jobsview_t *v, const uint8_t *payload, size_t n) {
     if (v->have_root) json_free(&v->root);
     v->root = val;
     v->have_root = true;
+    const jval_t *ac = json_get(&v->root, "agent_coord");
+    v->no_agent_coord = ac && ac->type == J_BOOL && !ac->b;
     v->n_live = fill(v->live, json_get(&v->root, "live"));
     v->n_done = fill(v->done, json_get(&v->root, "done"));
     sort_desc(v->done, v->n_done, end_key);
@@ -172,8 +175,7 @@ void jobs_draw(jobsview_t *v, screen_t *s, const char *host, bool connected, int
         return;
     }
     if (tracked == 0) {
-        scr_text(s, 0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", st_dim(),
-                 s->w);
+        scr_text(s, 0, y + 1, v->off ? JOBS_MSG_OFF : JOBS_MSG_OLD, st_dim(), s->w);
         return;
     }
     if (!v->have) {
@@ -186,7 +188,7 @@ void jobs_draw(jobsview_t *v, screen_t *s, const char *host, bool connected, int
     scr_text(s, 2, y, fmtb(hb, sizeof hb, " running %zu ", v->n_live), st_bold(), w);
     y++;
     if (v->n_live == 0) {
-        scr_text(s, 0, y, "no agent-coord jobs running", st_dim(), w);
+        scr_text(s, 0, y, v->no_agent_coord ? JOBS_MSG_NO_AGENT_COORD : "no agent-coord jobs running", st_dim(), w);
         y++;
     }
     size_t name_w = w / 4 < 28 ? w / 4 : 28;

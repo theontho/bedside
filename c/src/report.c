@@ -532,6 +532,15 @@ static void dur(char *buf, size_t cap, double s_in) {
 
 static void bytes_h(char *buf, size_t cap, double n) { human_bytes(buf, cap, n > 0 ? n : 0); }
 
+/* Why `vitals jobs` lists nothing: tracking off (info jobs=0), agent-coord not
+ * installed (the answer's agent_coord is false), or no jobs. */
+static const char *no_jobs_note(const jval_t *v, const char *jobs_info) {
+    if (jobs_info && !strcmp(jobs_info, "0")) return JOBS_MSG_OFF;
+    const jval_t *ac = json_get(v, "agent_coord");
+    if (ac && ac->type == J_BOOL && !ac->b) return JOBS_MSG_NO_AGENT_COORD;
+    return "no agent-coord jobs in this period";
+}
+
 int cmd_jobs(config_t *cfg, const char *host, const char *since_arg, const char *by, bool as_json) {
     source_t src;
     if (source_open(&src, cfg, host)) return 1;
@@ -689,6 +698,7 @@ int cmd_jobs(config_t *cfg, const char *host, const char *since_arg, const char 
             out_printf("%-30s %4zu %8s %13s %5s %15s %7s %6s %9s %8s%s\n", key, r->count, wb, cb, zfmt(n10, 64, r->p95_max, 1),
                        mb, vb, zfmt(n11, 64, r->gpu_s / 3600, 1), eb, kb, r->live > 0 ? "  (running)" : "");
         }
+        if (nrows == 0) out_printf("%s\n", no_jobs_note(&v, source_get(&src, "jobs")));
     }
     out_flush();
     free(rows);
