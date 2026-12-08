@@ -268,7 +268,7 @@ final class Daemon {
                 elog("plug: \(error)")
             }
         }
-        if isLinux && cfg.jobs { jobs = try JobTracker(cfg) }
+        if cfg.jobs { jobs = try JobTracker(cfg) }
     }
 
     deinit {
@@ -286,7 +286,7 @@ final class Daemon {
         col.info(&s)
         if let p = cfg.pricePerKwh { s += "price_per_kwh=\(zf(p))\ncurrency=\(cfg.currency)\n" }
         s += "baseline_watts=\(zf(cfg.baselineWatts))\npsu_efficiency=\(zf(cfg.psuEfficiency))\n"
-        if jobs != nil { s += "jobs=1\n" }
+        s += jobs != nil ? "jobs=1\n" : "jobs=0\n"
         s += "procs=\(procs.keysText)\n"
         info = Array(s.utf8)
     }

@@ -58,3 +58,11 @@ export function appendSummaries(dir: string, since: number | bigint): string {
   }
   return parts.join(",");
 }
+
+// Why there are no jobs, as the TUI jobs view and `vitals jobs` say it.
+/** Job tracking is off in the daemon's config. */
+export const MSG_OFF = "job tracking is off on this host (jobs = false in its vitals config)";
+/** The daemon predates job tracking on this OS (no `jobs` info key). */
+export const MSG_OLD = "this host's vitals daemon does not track agent-coord jobs (an older version)";
+/** No agent-coord state on the host: agent-coord is optional. */
+export const MSG_NO_AGENT_COORD = "agent-coord not found on this host (no state.json): no jobs to track";

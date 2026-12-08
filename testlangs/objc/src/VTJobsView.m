@@ -2,6 +2,7 @@
 #import "VTJobsView.h"
 
 #import "VTJSON.h"
+#import "VTJobs.h"
 #import "VTTuiApp.h"
 
 #include <time.h>
@@ -122,6 +123,8 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
 - (void)parse:(NSData *)payload {
     id val = payload.length && VTJSONDepthOK(payload) ? [NSJSONSerialization JSONObjectWithData:payload options:0 error:NULL] : nil;
     if (![val isKindOfClass:[NSDictionary class]]) return;
+    id ac = val[@"agent_coord"];
+    noAgentCoord = [ac isKindOfClass:[NSNumber class]] && ![ac boolValue];
     NSMutableArray *live = fill(val[@"live"]), *done = fill(val[@"done"]);
     sort_desc(done, end_key);
     sort_desc(live, watts_key);
@@ -183,7 +186,7 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
         return;
     }
     if (tracked == 0) {
-        scr_text(s, 0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", st_dim(), s->w);
+        scr_text(s, 0, y + 1, off ? VT_JOBS_MSG_OFF : VT_JOBS_MSG_OLD, st_dim(), s->w);
         return;
     }
     if (!_have) {
@@ -196,7 +199,7 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
     scr_text(s, 2, y, fmtb(hb, sizeof hb, " running %zu ", (size_t)_live.count), st_bold(), w);
     y++;
     if (_live.count == 0) {
-        scr_text(s, 0, y, "no agent-coord jobs running", st_dim(), w);
+        scr_text(s, 0, y, noAgentCoord ? VT_JOBS_MSG_NO_AGENT_COORD : "no agent-coord jobs running", st_dim(), w);
         y++;
     }
     size_t name_w = w / 4 < 28 ? w / 4 : 28;
@@ -242,7 +245,7 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
             x += scr_text(s, x, y, g, pct_color(r->sm), w > x ? w - x : 0) + 2;
         }
         char wb[16], cb[48];
-        const char *pw = fmtb(lb, sizeof lb, "%s %sWh%s", watts_str(wb, sizeof wb, or_else(r->watts, 0)), zd(r->e_wh, 1),
+        const char *pw = fmtb(lb, sizeof lb, "%s %sWh%s", is_nil(r->watts) ? "n/a" : watts_str(wb, sizeof wb, r->watts), zd(r->e_wh, 1),
                               [self cost:r->e_wh buf:cb cap:sizeof cb]);
         size_t pl = strlen(pw);
         if (w > x + pl) scr_text(s, w - pl, y, pw, st_fgc(C_YELLOW), pl);
@@ -272,7 +275,10 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
         scr_text(s, name_w + 1, y, line, over ? st_fgc(C_YELLOW) : st_dim(), w > name_w + 1 ? w - (name_w + 1) : 0);
         y++;
     }
-    scr_text(s, 0, s->h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", st_dim(), w);
+    scr_text(s, 0, s->h - 1,
+             macos ? "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+                   : "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM",
+             st_dim(), w);
 }
 
 @end

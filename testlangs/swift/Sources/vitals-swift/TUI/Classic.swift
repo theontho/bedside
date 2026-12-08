@@ -279,7 +279,11 @@ extension TState {
                 s.text(0, 2, lm, .dim_, s.w)
                 return
             }
-            let tracked: Bool? = info.get("host").map { _ in info.get("jobs") != nil }
+            // jobs=1: tracked; jobs=0: off in its config
+            let jv = info.get("jobs")
+            jobs.off = jv == "0"
+            let tracked: Bool? = info.get("host").map { _ in jv == "1" }
+            jobs.macos = info.get("os") == "macos"
             jobs.draw(s, hostName(), conn != nil, tracked, info.num("price_per_kwh"), cur)
             // its footer, when drawn, starts with "j back"
             if s.w >= 6 {
@@ -652,7 +656,7 @@ extension TState {
             if name.hasSuffix(".tx") { tsTx = (tsTx ?? 0) + v }
         }
         if tsRx != nil || tsTx != nil {
-            line += "  ·  tailscale ▼\(human(tsRx ?? 0, "/s")) ▲\(human(tsTx ?? 0, "/s"))"
+            line += "  ·  \(vpnLabel()) ▼\(human(tsRx ?? 0, "/s")) ▲\(human(tsTx ?? 0, "/s"))"
         }
         if zoomed {
             line += "  ·  \(fmtLocal(z.start).dropFirst(5)) → \(fmtLocal(z.end).dropFirst(5)) (\(z.tier))"

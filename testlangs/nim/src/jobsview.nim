@@ -31,6 +31,10 @@ type
     cachedAt*: int64    ## when the shown list was cached, 0 when fresh
     price*: float64
     currency*: string
+    macos*: bool        ## jobs are process trees: measured energy, no pressure or per-process GPU
+    off*: bool          ## the daemon's config turns job tracking off (info jobs=0)
+    noAgentCoord*: bool ## the answer says agent-coord's state.json is missing
+                        ## (agent_coord false; an older daemon does not say: found)
 
 proc newView*(): View = View(price: noVal, currency: "$")
 
@@ -112,6 +116,8 @@ proc parse(v: View, payload: openArray[char]) =
   except CatchableError:
     return
   if val == nil or val.kind != JObject: return
+  let ac = val.getOrDefault("agent_coord")
+  v.noAgentCoord = ac != nil and ac.kind == JBool and not ac.getBool
   fill(v.live, val.getOrDefault("live"))
   fill(v.done, val.getOrDefault("done"))
   # most recent first; live jobs by power (both stable, as Zig's sort)
@@ -161,7 +167,7 @@ const blocks = [32'u32, 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x2587, 
 
 proc draw*(v: View, s: Screen, host: string, connected: bool, tracked: int) =
   ## `tracked`: -1 while the host's info is unknown, 0 when its daemon does
-  ## not track agent-coord jobs (e.g. macOS, no cgroups), 1 when it does.
+  ## not track agent-coord jobs (jobs = false, or an older daemon), 1 when it does.
   var y = 0
   discard s.text(0, y, host, stBold, s.w)
   let hw = ulen(host)  # columns, not bytes
@@ -177,7 +183,7 @@ proc draw*(v: View, s: Screen, host: string, connected: bool, tracked: int) =
     discard s.text(0, y + 1, "loading…", stDim, s.w)
     return
   if tracked == 0:
-    discard s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", stDim, s.w)
+    discard s.text(0, y + 1, (if v.off: jobsMsgOff else: jobsMsgOld), stDim, s.w)
     return
   if not v.have:
     discard s.text(0, y + 1, "loading…", stDim, s.w)
@@ -187,7 +193,7 @@ proc draw*(v: View, s: Screen, host: string, connected: bool, tracked: int) =
   discard s.text(2, y, " running " & $v.live.len & " ", stBold, w)
   inc y
   if v.live.len == 0:
-    discard s.text(0, y, "no agent-coord jobs running", stDim, w)
+    discard s.text(0, y, (if v.noAgentCoord: jobsMsgNoAgentCoord else: "no agent-coord jobs running"), stDim, w)
     inc y
   let nameW = min(28, w div 4)
   for r in v.live:
@@ -222,7 +228,7 @@ proc draw*(v: View, s: Screen, host: string, connected: bool, tracked: int) =
     if r.vram.has or r.vramPeak > 0:
       let g = "GPU " & zfmt(r.sm.orElse(0), 0) & "% " & human(r.vram.orElse(0) * 1024 * 1024, "")
       x += s.text(x, y, g, pctColor(r.sm), max(0, w - x)) + 2
-    let pw = wattsStr(r.watts.orElse(0)) & " " & zfmt(r.eWh, 1) & "Wh" & v.costStr(r.eWh)
+    let pw = (if r.watts.isNaN: "n/a" else: wattsStr(r.watts)) & " " & zfmt(r.eWh, 1) & "Wh" & v.costStr(r.eWh)
     if w > x + pw.len: discard s.text(w - pw.len, y, pw, fgc(cYellow), pw.len)
     else: discard s.text(x, y, pw, fgc(cYellow), max(0, w - x))
     inc y
@@ -242,4 +248,5 @@ proc draw*(v: View, s: Screen, host: string, connected: bool, tracked: int) =
     let over = r.resCores > 0 and r.coresP95 > r.resCores * 1.1
     discard s.text(nameW + 1, y, line, (if over: fgc(cYellow) else: stDim), max(0, w - (nameW + 1)))
     inc y
-  discard s.text(0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", stDim, w)
+  discard s.text(0, s.h - 1, (if v.macos: "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+                              else: "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM"), stDim, w)

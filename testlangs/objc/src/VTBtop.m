@@ -1736,7 +1736,7 @@ static void net_box(VTTuiApp *app, VTRect r) {
         }
         if (has(ts_rx) || has(ts_tx)) {
             char a1[24], a2[24], tl[80];
-            const char *t = fmtb(tl, sizeof tl, "tailscale ▼%s ▲%s", rate_str(a1, sizeof a1, or_else(ts_rx, 0)),
+            const char *t = fmtb(tl, sizeof tl, "%s ▼%s ▲%s", vpn_label(), rate_str(a1, sizeof a1, or_else(ts_rx, 0)),
                                  rate_str(a2, sizeof a2, or_else(ts_tx, 0)));
             seg_t tsg = SEG(t, gtext());
             if (!bare) tag_r(s, r, r.w - 1, r.h - 1, col, &tsg, 1, true);

@@ -37,7 +37,8 @@ struct FakeApp {
     Config cfg;
     App app{cfg};
 
-    explicit FakeApp(bool mac) {
+    // vpn: a tailnet interface beside eno1
+    explicit FakeApp(bool mac, bool vpn = false) {
         app.hosts.push_back({"local", "/nonexistent"});
         std::vector<std::string> names = {
             "cpu",          "load1",        "load5",          "load15",         "cpu.mhz",     "t.cpu",
@@ -46,6 +47,10 @@ struct FakeApp {
             "g0.memt",      "g0.t",         "g0.pw",          "p.pkg",          "d.nvme0n1.u", "d.nvme0n1.r",
             "d.nvme0n1.w",  "d.sda.u",      "d.sda.r",        "d.sda.w",        "fs.root.used", "fs.root.size",
             "fs.models.used", "fs.models.size", "n.eno1.rx",  "n.eno1.tx",      "n.eno1.rxtot", "n.eno1.txtot"};
+        if (vpn) {
+            names.push_back("n.tailscale0.rx");
+            names.push_back("n.tailscale0.tx");
+        }
         size_t ncores = mac ? 10 : 12;
         for (size_t i = 0; i < ncores; i++) names.push_back(std::format("c.{}", i));
         app.dir.reset(names.size());
@@ -60,6 +65,7 @@ struct FakeApp {
                          : "host=gpu-box\nos=linux\njobs=1\ncpu=Ryzen 5 5600X 6-Core\ncores=12\nboot=1700000000\n"
                            "gpu.g0=RTX 3090\nif.eno1=ether\naddr.eno1=192.168.1.5\nfs.root.dev=nvme0n1\n"
                            "fs.models.dev=sda\n");
+        if (vpn) app.info.set(std::string(app.info.text()) + "if.tailscale0=tailscale\n");
         for (size_t i = 0; i < 700; i++) {
             app.h_cpu.push(static_cast<double>(i % 100));
             app.h_rx.push(static_cast<double>((i * 7919) % 5000000));
@@ -392,6 +398,22 @@ TEST(tui_tracks_wanted) {
     CHECK(!Tracks::wanted("n.eth0.rxtot"));
 }
 
+TEST(tui_privacy_2_shows_the_tailnet_traffic_as_vpn) {
+    FakeApp f(false, true);
+    f.app.scr.resize(200, 55);
+    for (StyleKind sty : {StyleKind::Btop, StyleKind::Classic}) {
+        f.app.style = sty;
+        for (int lvl : {0, 1, 2}) {
+            g_privacy = lvl;
+            f.app.scr.clear();
+            f.app.draw();
+            CHECK_EQ(has_text(f.app.scr, "tailscale"), lvl < 2);
+            CHECK_EQ(has_text(f.app.scr, "vpn ▼"), lvl >= 2);
+        }
+    }
+    g_privacy = 0;
+}
+
 TEST(tui_jobs_untracked_and_loading) {
     Screen s;
     s.resize(100, 6);
@@ -399,11 +421,26 @@ TEST(tui_jobs_untracked_and_loading) {
     v.have = true;
     s.clear();
     v.draw(s, "mac", true, 0);
-    CHECK(has_text(s, "does not track agent-coord jobs"));
+    CHECK(has_text(s, "does not track agent-coord jobs (an older version)"));
     CHECK(!has_text(s, "no agent-coord jobs running"));
+    v.off = true;
+    s.clear();
+    v.draw(s, "mac", true, 0);
+    CHECK(has_text(s, "job tracking is off on this host"));
+    v.off = false;
     s.clear();
     v.draw(s, "mac", true, -1);
     CHECK(has_text(s, "loading"));
+    s.clear();
+    v.draw(s, "gpu-box", true, 1);
+    CHECK(has_text(s, "no agent-coord jobs running"));
+    // no state.json: agent-coord is not installed (an answer without the key: found)
+    v.on_jobs(R"({"live":[],"done":[],"agent_coord":false})");
+    s.clear();
+    v.draw(s, "gpu-box", true, 1);
+    CHECK(has_text(s, "agent-coord not found on this host"));
+    CHECK(!has_text(s, "no agent-coord jobs running"));
+    v.on_jobs(R"({"live":[],"done":[]})");
     s.clear();
     v.draw(s, "gpu-box", true, 1);
     CHECK(has_text(s, "no agent-coord jobs running"));

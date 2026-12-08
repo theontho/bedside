@@ -5,6 +5,7 @@
 #include <cmath>
 #include <ctime>
 
+#include "jobs.hpp"
 #include "json.hpp"
 #include "tui_app.hpp"
 
@@ -84,6 +85,8 @@ constexpr uint32_t kBlocks[] = {' ', 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2
 void JobsView::parse(std::string_view payload) {
     auto val = Json::parse(payload);
     if (!val || val->type != Json::Type::Obj) return;
+    const Json* ac = val->get("agent_coord");
+    no_agent_coord = ac && ac->type == Json::Type::Bool && !ac->b;
     live = fill(val->get("live"));
     done = fill(val->get("done"));
     // most recent first; the busiest live job first
@@ -138,8 +141,7 @@ void JobsView::draw(Screen& s, std::string_view host, bool connected, int tracke
         return;
     }
     if (tracked == 0) {
-        s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", Style::dimmed(),
-               s.w);
+        s.text(0, y + 1, off ? kJobsMsgOff : kJobsMsgOld, Style::dimmed(), s.w);
         return;
     }
     if (!have) {
@@ -151,7 +153,7 @@ void JobsView::draw(Screen& s, std::string_view host, bool connected, int tracke
     s.text(2, y, std::format(" running {} ", live.size()), Style::strong(), w);
     y++;
     if (live.empty()) {
-        s.text(0, y, "no agent-coord jobs running", Style::dimmed(), w);
+        s.text(0, y, no_agent_coord ? kJobsMsgNoAgentCoord : "no agent-coord jobs running", Style::dimmed(), w);
         y++;
     }
     size_t name_w = std::min<size_t>(28, w / 4);
@@ -189,7 +191,7 @@ void JobsView::draw(Screen& s, std::string_view host, bool connected, int tracke
             std::string g = fmtc(256, "GPU {}% {}", zd(r.sm.value_or(0), 0), human(r.vram.value_or(0) * 1024 * 1024));
             x += s.text(x, y, g, pct_color(r.sm), subz(w, x)) + 2;
         }
-        std::string pw = fmtc(256, "{} {}Wh{}", watts_str(r.watts.value_or(0)), zd(r.e_wh, 1), cost_str(r.e_wh));
+        std::string pw = fmtc(256, "{} {}Wh{}", r.watts ? watts_str(*r.watts) : std::string("n/a"), zd(r.e_wh, 1), cost_str(r.e_wh));
         size_t pl = pw.size();
         if (w > x + pl) s.text(w - pl, y, pw, Style::fgc(kYellow), pl);
         else s.text(x, y, pw, Style::fgc(kYellow), subz(w, x));
@@ -216,7 +218,9 @@ void JobsView::draw(Screen& s, std::string_view host, bool connected, int tracke
         s.text(name_w + 1, y, line, over ? Style::fgc(kYellow) : Style::dimmed(), subz(w, name_w + 1));
         y++;
     }
-    s.text(0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM",
+    s.text(0, s.h - 1,
+           macos ? "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+                 : "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM",
            Style::dimmed(), w);
 }
 

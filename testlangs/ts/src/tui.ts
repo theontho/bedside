@@ -113,6 +113,12 @@ export function ucut(s: string, n: number): string {
   return s.slice(0, i);
 }
 
+/** The tailnet interface's traffic label: "vpn" at privacy 2, which hides
+ * interface names (and so the VPN product). */
+export function vpnLabel(): string {
+  return privacy >= 2 ? "vpn" : "tailscale";
+}
+
 /** `real`, or "prefix N" when privacy is at least `level`. */
 export function masked(level: number, prefix: string, n: number, real: string): string {
   if (privacy < level) return real;
@@ -2393,13 +2399,17 @@ export class App {
     if (this.showJobs) {
       this.jobs.price = this.info.num("price_per_kwh");
       this.jobs.currency = this.info.get("currency") ?? "$";
+      this.jobs.macos = this.info.get("os") === "macos";
       const lm = this.loadingMsg();
       if (lm !== null && this.connecting) {
         s.text(0, 0, this.hostName(), BOLD, s.w);
         s.text(0, 2, lm, DIM, s.w);
         return;
       }
-      const tracked = this.info.get("host") === null ? null : this.info.get("jobs") !== null;
+      // jobs=1: tracked; jobs=0: off in its config
+      const jv = this.info.get("jobs");
+      this.jobs.off = jv === "0";
+      const tracked = this.info.get("host") === null ? null : jv === "1";
       this.jobs.draw(s, this.hostName(), this.conn !== null, tracked);
       // its footer, when drawn, starts with "j back"
       if (s.w >= 6) {
@@ -2815,7 +2825,7 @@ export class App {
       if (name.endsWith(".rx")) tsRx = (tsRx ?? 0) + (this.dir.get(name) ?? 0) * 1024;
       if (name.endsWith(".tx")) tsTx = (tsTx ?? 0) + (this.dir.get(name) ?? 0) * 1024;
     }
-    if (tsRx !== null || tsTx !== null) line = cap(128, `${line}  ·  tailscale ▼${human(tsRx ?? 0, "/s", 24)} ▲${human(tsTx ?? 0, "/s", 24)}`) || line;
+    if (tsRx !== null || tsTx !== null) line = cap(128, `${line}  ·  ${vpnLabel()} ▼${human(tsRx ?? 0, "/s", 24)} ▲${human(tsTx ?? 0, "/s", 24)}`) || line;
     if (this.zoomed()) {
       line = cap(160, `${line}  ·  ${sys.fmtLocal(this.z.start).slice(5)} → ${sys.fmtLocal(this.z.end).slice(5)} (${this.z.tier})`) || line;
     }

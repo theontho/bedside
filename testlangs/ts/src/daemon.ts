@@ -30,7 +30,7 @@ export const MAX_REQ = 1 << 20;
 export const IDLE_NS = 30e9;
 const BACKLOG = 16;
 
-/** The Linux job tracker as the daemon uses it (jobs.ts). */
+/** The job tracker (Linux cgroups, macOS process trees) as the daemon uses it (jobs.ts). */
 export interface JobTracker {
   tick(t: number, col: collect.Collector): void;
   writeJson(b: Buf, since: bigint): void;
@@ -106,7 +106,7 @@ export class Daemon {
         this.plug = new Plug(this.cfg.plug, this.reg);
       } catch {}
     }
-    if (sys.isLinux && this.cfg.jobs) {
+    if ((sys.isLinux || sys.isMacos) && this.cfg.jobs) {
       const jobs = await import("./jobs.ts");
       this.jobs = new jobs.Tracker(this.cfg, this.col);
     }
@@ -131,7 +131,7 @@ export class Daemon {
     s += this.col.info();
     if (c.price_per_kwh !== null) s += `price_per_kwh=${sys.fmtD(c.price_per_kwh)}\ncurrency=${c.currency}\n`;
     s += `baseline_watts=${sys.fmtD(c.baseline_watts)}\npsu_efficiency=${sys.fmtD(c.psu_efficiency)}\n`;
-    if (this.jobs) s += "jobs=1\n";
+    s += this.jobs ? "jobs=1\n" : "jobs=0\n";
     s += `procs=${this.procs.keysText()}\n`;
     this.info.clear();
     this.info.bytes(sys.utf8(s));

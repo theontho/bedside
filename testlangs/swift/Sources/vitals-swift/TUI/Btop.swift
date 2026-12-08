@@ -1524,7 +1524,7 @@ private func netBox(_ st: TState, _ s: Screen, _ r: Rect) {
             if isRx { tsRx = (tsRx ?? 0) + v } else { tsTx = (tsTx ?? 0) + v }
         }
         if (tsRx != nil || tsTx != nil) && !gBare {
-            let tl = "tailscale ▼\(rateStr(tsRx ?? 0)) ▲\(rateStr(tsTx ?? 0))"
+            let tl = "\(vpnLabel()) ▼\(rateStr(tsRx ?? 0)) ▲\(rateStr(tsTx ?? 0))"
             tagR(s, r, r.w - 1, r.h - 1, col, [(tl, gtext())], true)
         }
     }

@@ -365,6 +365,9 @@ const char *app_cpu_model(app_t *app);
 /* Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names and
  * IP addresses; 2 also CPU/GPU models, interface, disk and volume names. */
 extern uint8_t g_privacy;
+/* the tailnet interface's traffic label: "vpn" at privacy 2, which hides
+ * interface names (and so the VPN product) */
+const char *vpn_label(void);
 /* real, or "prefix N" when the privacy level is at least `level` */
 const char *masked(char *buf, size_t cap, uint8_t level, const char *prefix, size_t n, const char *real);
 const char *app_cached_label(app_t *app, char *buf, size_t cap);

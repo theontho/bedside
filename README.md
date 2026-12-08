@@ -17,9 +17,18 @@ only dependency is `libc`. It has three parts:
 - **`vitals summary | jobs | export | status | fsck | import-host-telemetry`**
   report on the stored data.
 
-On Linux it also tracks [agent-coord](https://github.com/theontho/skill-dump)
-jobs per cgroup: CPU, memory, IO, pressure, GPU memory and utilization, and
-apportioned energy. It compares what each job reserved with what it used.
+It also tracks [agent-coord](https://github.com/theontho/skill-dump) jobs
+and compares what each job reserved with what it used. On Linux it reads
+each job's cgroup: CPU, memory, IO, pressure, GPU memory and utilization,
+and apportioned energy. On macOS, which has no cgroups, it walks each
+lease's process tree: CPU, memory (phys_footprint), disk IO and measured
+energy; pressure and per-process GPU are not available there ("n/a"), and
+the disk IO and energy of children that exit between 2 s samples are
+undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
+agent-coord is optional: without it (no `state.json` in `agent_coord_dir`)
+everything else works, the jobs view says "agent-coord not found on this
+host" and `vitals jobs` lists nothing. `jobs = false` in the config turns job
+tracking off; the jobs view and `vitals jobs` then say so.
 
 Rust is the chosen implementation and the only one still developed. It was
 picked after an eleven-language shootout ([docs/SHOOTOUT.md](docs/SHOOTOUT.md));
@@ -330,7 +339,8 @@ footer shows it.
   The process box drops its user column and command lines.
 - **Level 2** also hides CPU and GPU models, network interface names,
   disk and volume names (`disk1`, `vol1`), program names (`process 3`) and
-  sensor labels (`cpu 2`).
+  sensor labels (`cpu 2`); the Tailscale traffic label in the net box
+  reads `vpn`.
 
 Job labels are not masked.
 

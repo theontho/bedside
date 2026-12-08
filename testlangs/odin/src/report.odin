@@ -660,6 +660,20 @@ job_rows :: proc(a: mem.Allocator, text: string, key_field: Maybe(string)) -> ([
 	return rows, .None
 }
 
+// Why `vitals jobs` lists nothing: tracking off (info jobs=0), agent-coord not
+// installed (the answer's agent_coord is false), or no jobs.
+@(private = "file")
+no_jobs_note :: proc(a: mem.Allocator, text: string, jobs_info: string, has_info: bool) -> string {
+	if has_info && jobs_info == "0" do return JOBS_MSG_OFF
+	v, perr := json.parse_string(text, json.DEFAULT_SPECIFICATION, true, a)
+	if perr == .None {
+		if obj, ok := v.(json.Object); ok {
+			if ac, isb := obj["agent_coord"].(json.Boolean); isb && !ac do return JOBS_MSG_NO_AGENT_COORD
+		}
+	}
+	return "no agent-coord jobs in this period"
+}
+
 cmd_jobs :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), by: Maybe(string), as_json: bool) -> Report_Error {
 	src: Source
 	if e := source_open(&src, cfg, host); e != .None do return e
@@ -744,6 +758,10 @@ cmd_jobs :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), by
 			has_price ? tprintf("%s%s", cur, fmt_float(r.wh / 1000 * price, 2)) : "-",
 			r.live > 0 ? "  (running)" : "",
 		)
+	}
+	if len(rows) == 0 {
+		ji, jok := source_get(&src, "jobs")
+		out_printf(&out, "%s\n", no_jobs_note(a, text, ji, jok))
 	}
 	return .None
 }

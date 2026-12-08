@@ -31,6 +31,11 @@ public:
     int64_t cached_at = 0;  // when a restored answer was saved; 0 when fresh
     OptD price;
     std::string currency = "$";
+    bool macos = false;  // jobs are process trees: measured energy, no pressure or per-process GPU
+    bool off = false;    // the daemon's config turns job tracking off (info jobs=0)
+    // the answer says agent-coord's state.json is missing (agent_coord false;
+    // an older daemon does not say, and counts as found)
+    bool no_agent_coord = false;
 
     void maybe_request(Conn& cn);
     void on_jobs(std::string_view payload);

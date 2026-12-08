@@ -29,6 +29,11 @@ typedef struct {
     int64_t cached_at; /* when a restored answer was saved; 0 when fresh */
     double price;      /* nil when unknown */
     const char *currency;
+    bool macos; /* jobs are process trees: measured energy, no pressure or per-process GPU */
+    bool off;   /* the daemon's config turns job tracking off (info jobs=0) */
+    /* the answer says agent-coord's state.json is missing (agent_coord false;
+     * an older daemon does not say, and counts as found) */
+    bool no_agent_coord;
 } jobsview_t;
 
 void jobs_init(jobsview_t *v);

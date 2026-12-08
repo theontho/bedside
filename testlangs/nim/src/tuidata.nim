@@ -18,6 +18,11 @@ var privacy*: int = 0
   ## Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names
   ## and IP addresses ("host 2"); 2 also hides hardware and OS identity.
 
+proc vpnLabel*(): string =
+  ## The tailnet interface's traffic label: "vpn" at privacy 2, which hides
+  ## interface names (and so the VPN product).
+  if privacy >= 2: "vpn" else: "tailscale"
+
 proc masked*(level: int, prefix: string, n: int, real: string): string =
   ## `real`, or "prefix N" when privacy is at least `level`.
   if privacy < level: real else: prefix & $n

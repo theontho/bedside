@@ -1,13 +1,23 @@
-// Per-job tracking for agent-coord leases (Linux, cgroup v2). Mirrors
-// testlangs/zig/src/jobs.zig: every 2 s discover agent-coord job cgroups, map them to
+// Per-job tracking for agent-coord leases. Mirrors testlangs/zig/src/jobs.zig.
+//
+// Linux (cgroup v2), every 2 s: discover agent-coord job cgroups, map them to
 // leases from agent-coord's state.json (read-only), sample cgroup counters
-// and NVML per-process VRAM/SM, write 5-minute blocks to jobs/<day>.vjs and a
-// summary line to jobs/<YYYY-MM>.jsonl when a job ends.
+// and NVML per-process VRAM/SM.
+//
+// macOS (no cgroups), every 2 s: read state.json when it changed, take one
+// process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's process
+// tree from its pid (jobs_tree.ts), summing proc_pid_rusage: CPU time (own
+// plus reaped children), phys_footprint, disk bytes and ri_energy_nj.
+// Pressure and GPU fields are unavailable there (null in the JSON).
+//
+// 5-minute blocks go to jobs/<day>.vjs and a summary line to
+// jobs/<YYYY-MM>.jsonl when a job ends.
 import * as nfs from "node:fs";
 import { Buf, Reader, Scratch, MISSING, crc32, encodeColumn, decodeColumn, DecodeScratch } from "./codec.ts";
 import type { Collector } from "./collect.ts";
 import type { Config } from "./config.ts";
 import { appendSummaries, jsonStr, monthName, monthStart } from "./jobsfmt.ts";
+import { ProcTree, sortProcEntries, type ProcEntry, type ProcUsage } from "./jobs_tree.ts";
 import type { Nvml } from "./nvml.ts";
 import * as parse from "./parse.ts";
 import * as store from "./store.ts";
@@ -64,10 +74,12 @@ export interface Lease {
   gpu_lock: boolean;
   locks: string;
   granted: number;
+  /** macOS: root of the job's process tree (0: none) */
+  pid: number;
 }
 
 function emptyLease(id = ""): Lease {
-  return { id, agent: "", label: "", repo: "", run_unit: "", unit: "", cores: 0, mem: 0, gpu_lock: false, locks: "", granted: 0 };
+  return { id, agent: "", label: "", repo: "", run_unit: "", unit: "", cores: 0, mem: 0, gpu_lock: false, locks: "", granted: 0, pid: 0 };
 }
 
 interface CpuStat {
@@ -112,6 +124,15 @@ class Job {
   spark = new Float32Array(60).fill(NaN);
   spark_head = 0;
   alive = true;
+  // macOS: the lease's process tree
+  tree: ProcTree | null = null;
+  tree_root = 0;
+  /** the root's start time (us), 0 until seen */
+  tree_start = 0;
+  /** tree CPU (ns) from before the grant */
+  life_base: [number, number] = [0, 0];
+  /** energy counter (nJ) at the previous tick */
+  prev_e: number | null = null;
 
   constructor(
     public lease: Lease,
@@ -144,6 +165,9 @@ export class Tracker {
   jobsDir: string;
   scratch = new Scratch();
   restored = false;
+  /** macOS: the process table snapshot and the rusage reader */
+  private mac: MacProcs | null = null;
+  private procs: ProcEntry[] = [];
 
   constructor(
     public cfg: Config,
@@ -151,6 +175,7 @@ export class Tracker {
   ) {
     this.jobsDir = `${cfg.data_dir}/jobs`;
     sys.mkdirp(this.jobsDir);
+    if (sys.isMacos) this.mac = new MacProcs();
   }
 
   close(): void {
@@ -203,6 +228,8 @@ export class Tracker {
       l.cores = jnum(o.cores);
       l.mem = jnum(o.mem);
       l.granted = jnum(o.granted);
+      const pid = jnum(o.pid);
+      l.pid = pid >= 1 && pid <= 2147483647 ? Math.trunc(pid) : 0;
       if (Array.isArray(o.locks)) {
         let lb = "";
         for (const item of o.locks) {
@@ -305,6 +332,14 @@ export class Tracker {
   // ------------------------------------------------------------ sampling
 
   tick(now: number, col: Collector): void {
+    if (this.mac) {
+      if (sys.mod(now, INTERVAL) !== 0) return;
+      if (!this.restored) this.restored = true;
+      const pt = { v: cpuNs() };
+      this.tickTrees(now, this.mac, pt);
+      this.endTick(now, pt);
+      return;
+    }
     const sh = col.shared;
     this.accBusyUs += sh.busy_us;
     if (sh.pkg_w !== null) {
@@ -362,6 +397,12 @@ export class Tracker {
     this.accPkgJ = 0;
     this.accPkgKnown = false;
     this.accGpuJ.fill(0);
+    this.endTick(now, pt);
+  }
+
+  /** Drop finished jobs (summary line), persist and apply retention. */
+  private endTick(now: number, pt: { v: number }): void {
+    // finished jobs: cgroup (or process tree) gone
     let i = 0;
     while (i < this.jobs.length) {
       const j = this.jobs[i]!;
@@ -401,7 +442,35 @@ export class Tracker {
       return;
     }
     j.last_seen = now;
-    const cs = parse.parseCpuStat(cpuText);
+    this.recordCpu(j, now, dt, parse.parseCpuStat(cpuText));
+    const m = this.readFd(j.fds[1]!);
+    if (m !== null) {
+      const cur = parse.parseU64(m.replace(/^[ \n]+|[ \n]+$/g, ""));
+      if (cur !== null) this.recordMem(j, now, cur);
+    }
+    const pk = this.readFd(j.fds[2]!);
+    if (pk !== null) {
+      const v = parse.parseU64(pk.replace(/^[ \n]+|[ \n]+$/g, ""));
+      if (v !== null) j.mem_peak = Math.max(j.mem_peak, v);
+    }
+    const iot = this.readFd(j.fds[3]!);
+    if (iot !== null) this.recordIo(j, now, dt, parse.parseIoStat(iot));
+    for (let k = 0; k < 3; k++) {
+      const text = this.readFd(j.fds[4 + k]!);
+      if (text === null) continue;
+      const v = parse.parsePressure(text).some_us;
+      if (v === null) continue;
+      if (j.psi_base[k] === null) j.psi_base[k] = v;
+      const pv = j.prev_psi[k];
+      if (pv !== null && pv !== undefined && dt > 0) this.record(j, now, S.psi_cpu + k, intF(zround(Math.min(100, sat(v, pv) / (dt * 1e4)))));
+      j.prev_psi[k] = v;
+      j.psi_us[k] = v;
+    }
+    j.prev_ns = nowNs;
+  }
+
+  /** Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline. */
+  private recordCpu(j: Job, now: number, dt: number, cs: CpuStat): void {
     if (j.cpu_base === null) j.cpu_base = cs;
     const p = j.prev_cpu;
     if (p && dt > 0) {
@@ -418,45 +487,122 @@ export class Tracker {
     }
     j.prev_cpu = cs;
     j.cpu = cs;
-    const m = this.readFd(j.fds[1]!);
-    if (m !== null) {
-      const cur = parse.parseU64(m.replace(/^[ \n]+|[ \n]+$/g, ""));
-      if (cur !== null) {
-        this.record(j, now, S.mem, Math.floor(cur / 1048576));
-        j.mem_sum += cur;
-        j.mem_n++;
-        j.mem_peak = Math.max(j.mem_peak, cur);
+  }
+
+  /** Memory in use now (bytes): the mem series, average and peak. */
+  private recordMem(j: Job, now: number, cur: number): void {
+    this.record(j, now, S.mem, Math.floor(cur / 1048576));
+    j.mem_sum += cur;
+    j.mem_n++;
+    j.mem_peak = Math.max(j.mem_peak, cur);
+  }
+
+  /** Cumulative disk bytes read and written: the io.r and io.w series. */
+  private recordIo(j: Job, now: number, dt: number, io: [number, number]): void {
+    if (j.io_base === null) j.io_base = io;
+    const pi = j.prev_io;
+    if (pi && dt > 0) {
+      this.record(j, now, S.io_r, intF(parse.sig(sat(io[0], pi[0]) / 1024 / dt, 2)));
+      this.record(j, now, S.io_w, intF(parse.sig(sat(io[1], pi[1]) / 1024 / dt, 2)));
+    }
+    j.prev_io = io;
+    j.io = io;
+  }
+
+  // ------------------------------------------------------------ macOS trees
+
+  private jobOfLease(id: string): Job | null {
+    for (const j of this.jobs) if (j.lease.id === id) return j;
+    return null;
+  }
+
+  private sampleTree(j: Job, mac: MacProcs, now: number, nowNs: number): void {
+    const tr = j.tree!;
+    if (j.tree_start === 0) {
+      for (const p of this.procs) if (p.pid === j.tree_root) j.tree_start = p.start_us;
+      if (j.tree_start === 0) {
+        j.alive = false;
+        return;
       }
     }
-    const pk = this.readFd(j.fds[2]!);
-    if (pk !== null) {
-      const v = parse.parseU64(pk.replace(/^[ \n]+|[ \n]+$/g, ""));
-      if (v !== null) j.mem_peak = Math.max(j.mem_peak, v);
+    if (!tr.sample(this.procs, j.tree_root, j.tree_start, (pid) => mac.read(pid))) {
+      j.alive = false;
+      return;
     }
-    const iot = this.readFd(j.fds[3]!);
-    if (iot !== null) {
-      const io = parse.parseIoStat(iot);
-      if (j.io_base === null) j.io_base = io;
-      const pi = j.prev_io;
-      if (pi && dt > 0) {
-        this.record(j, now, S.io_r, intF(parse.sig(sat(io[0], pi[0]) / 1024 / dt, 2)));
-        this.record(j, now, S.io_w, intF(parse.sig(sat(io[1], pi[1]) / 1024 / dt, 2)));
+    j.last_seen = now;
+    const dt = j.prev_ns > 0 ? (nowNs - j.prev_ns) / 1e9 : 0;
+    j.cpu_delta_us = 0;
+    // a root older than the grant (hold --pid of a shell): its earlier CPU
+    // time is not the job's
+    if (j.cpu_base === null) {
+      const rootS = j.tree_start / 1e6;
+      if (j.lease.granted > 0 && rootS < j.lease.granted - 2) j.life_base = [tr.u, tr.s];
+    }
+    const user_us = Math.floor(sat(tr.u, j.life_base[0]) / 1000);
+    const system_us = Math.floor(sat(tr.s, j.life_base[1]) / 1000);
+    this.recordCpu(j, now, dt, { usage_us: user_us + system_us, user_us, system_us });
+    this.recordMem(j, now, tr.mem);
+    this.recordIo(j, now, dt, [tr.rd, tr.wr]);
+    if (tr.has_e) {
+      if (j.prev_e !== null && dt > 0) {
+        const ej = sat(tr.e, j.prev_e) / 1e9;
+        j.e_cpu_j += ej;
+        this.record(j, now, S.w, intF(zround((ej / dt) * 10)));
       }
-      j.prev_io = io;
-      j.io = io;
-    }
-    for (let k = 0; k < 3; k++) {
-      const text = this.readFd(j.fds[4 + k]!);
-      if (text === null) continue;
-      const v = parse.parsePressure(text).some_us;
-      if (v === null) continue;
-      if (j.psi_base[k] === null) j.psi_base[k] = v;
-      const pv = j.prev_psi[k];
-      if (pv !== null && pv !== undefined && dt > 0) this.record(j, now, S.psi_cpu + k, intF(zround(Math.min(100, sat(v, pv) / (dt * 1e4)))));
-      j.prev_psi[k] = v;
-      j.psi_us[k] = v;
+      j.prev_e = tr.e;
     }
     j.prev_ns = nowNs;
+  }
+
+  /** Leases with a pid become jobs; each job's process tree is walked in one
+   * process table snapshot. */
+  private tickTrees(now: number, mac: MacProcs, pt: { v: number }): void {
+    this.refreshLeases(true);
+    mark(0, pt);
+    for (const j of this.jobs) j.alive = false;
+    let wantNew = false;
+    for (const l of this.leases) {
+      if (l.pid <= 0) continue;
+      const j = this.jobOfLease(l.id);
+      if (!j) {
+        wantNew = true;
+        continue;
+      }
+      if (j.tree_root !== l.pid) {
+        // the lease's pid changed (a restarted unit or pidfile): follow the
+        // new tree; the job's totals keep counting
+        j.tree_root = l.pid;
+        j.tree_start = 0;
+        j.tree!.clear();
+        j.unit = cut(treeUnit(l));
+      }
+      j.alive = true;
+    }
+    if (!wantNew && !this.jobs.some((j) => j.alive)) return;
+    const procs = mac.load();
+    if (!procs) return;
+    this.procs = procs;
+    mark(1, pt);
+    // a lease becomes a job once its process is seen (a lease whose process
+    // has ended is not tracked again)
+    if (wantNew) {
+      const pids = new Set(procs.map((p) => p.pid));
+      for (const l of this.leases) {
+        if (l.pid <= 0 || this.jobOfLease(l.id)) continue;
+        if (this.jobs.length >= MAX_JOBS) break;
+        if (!pids.has(l.pid)) continue;
+        const j = new Job(l, grantTime(l.granted, now), now);
+        j.unit = cut(treeUnit(l));
+        j.tree = new ProcTree();
+        j.tree_root = l.pid;
+        j.clearBlock(now - sys.mod(now, INTERVAL));
+        this.jobs.push(j);
+        this.restore(j);
+      }
+    }
+    const nowNs = sys.monoNs();
+    for (const j of this.jobs) if (j.alive) this.sampleTree(j, mac, now, nowNs);
+    mark(2, pt);
   }
 
   private sampleGpu(col: Collector, now: number, pt: { v: number }): void {
@@ -660,7 +806,8 @@ export class Tracker {
     }
     s += '],"done":[';
     if (since > 0n) s += appendSummaries(this.jobsDir, since);
-    s += "]}";
+    // agent-coord is optional: say whether its state file exists
+    s += nfs.existsSync(`${this.cfg.agent_coord_dir}/state.json`) ? '],"agent_coord":true}' : '],"agent_coord":false}';
     out.bytes(Buffer.from(s, "utf8"));
   }
 
@@ -876,12 +1023,17 @@ function commonJson(j: Job, now: number): string {
   b += kv("mem_avg", sys.fmtD(j.mem_n > 0 ? j.mem_sum / j.mem_n : 0, 0));
   b += kv("io_r", String(j.io[0]));
   b += kv("io_w", String(j.io[1]));
-  b += kv("psi_cpu_s", sys.fmtD(j.psi_us[0]! / 1e6, 1));
-  b += kv("psi_mem_s", sys.fmtD(j.psi_us[1]! / 1e6, 1));
-  b += kv("psi_io_s", sys.fmtD(j.psi_us[2]! / 1e6, 1));
-  b += kv("vram_peak", String(j.vram_peak));
-  b += kv("sm_avg", sys.fmtD(j.sm_n > 0 ? j.sm_sum / j.sm_n : 0, 1));
-  b += kv("gpu_active_s", sys.fmtD(j.gpu_active_s, 0));
+  if (j.tree) {
+    // macOS process trees: no pressure, no per-process GPU
+    b += ',"psi_cpu_s":null,"psi_mem_s":null,"psi_io_s":null,"vram_peak":null,"sm_avg":null,"gpu_active_s":null';
+  } else {
+    b += kv("psi_cpu_s", sys.fmtD(j.psi_us[0]! / 1e6, 1));
+    b += kv("psi_mem_s", sys.fmtD(j.psi_us[1]! / 1e6, 1));
+    b += kv("psi_io_s", sys.fmtD(j.psi_us[2]! / 1e6, 1));
+    b += kv("vram_peak", String(j.vram_peak));
+    b += kv("sm_avg", sys.fmtD(j.sm_n > 0 ? j.sm_sum / j.sm_n : 0, 1));
+    b += kv("gpu_active_s", sys.fmtD(j.gpu_active_s, 0));
+  }
   b += kv("e_cpu_wh", sys.fmtD(j.e_cpu_j / 3600, 3));
   b += kv("e_gpu_wh", sys.fmtD(j.e_gpu_j / 3600, 3));
   b += kv("e_wh", sys.fmtD((j.e_cpu_j + j.e_gpu_j) / 3600, 3));
@@ -914,4 +1066,81 @@ function grantTime(granted: number, now: number): number {
   if (!(granted > 0)) return now;
   const t = sys.satI64(granted);
   return sys.saneTime(t) ? t : now;
+}
+
+function treeUnit(l: Lease): string {
+  if (l.run_unit) return l.run_unit;
+  if (l.unit) return l.unit;
+  return `pid-${l.pid}`;
+}
+
+/** The macOS process table (sysctl KERN_PROC_ALL) and proc_pid_rusage. */
+class MacProcs {
+  private d = require("./darwin.ts") as typeof import("./darwin.ts");
+  private mib = new Int32Array([1, 14, 0]); // CTL_KERN, KERN_PROC, KERN_PROC_ALL
+  private raw = new Uint8Array(0);
+  private ri = new Uint32Array(4 + 80 * 2); // rusage_info_v6: 16-byte uuid, then u64 fields
+  private tbNum = 1;
+  private tbDen = 1;
+  private v6ok = false;
+
+  constructor() {
+    const tb = new Uint32Array(2);
+    if (this.d.libc.mach_timebase_info(tb) === 0 && tb[1]! > 0) {
+      this.tbNum = tb[0]!;
+      this.tbDen = tb[1]!;
+    }
+  }
+
+  /** struct kinfo_proc (LP64, arm64 and x86_64) is 648 bytes:
+   * kp_proc.p_starttime (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
+   * The result is sorted by ppid, then pid. */
+  load(): ProcEntry[] | null {
+    const KP = 648;
+    const sysctl = this.d.libc.sysctl;
+    for (let tries = 0; tries < 4; tries++) {
+      const need = new BigUint64Array(1);
+      if (this.raw.length < 64 * KP) {
+        if (sysctl(this.mib, 3, null, need, null, 0) !== 0) return null;
+        const n = Number(need[0]!);
+        this.raw = new Uint8Array(n + Math.floor(n / 4) + 16 * KP);
+      }
+      const len = new BigUint64Array([BigInt(this.raw.length)]);
+      if (sysctl(this.mib, 3, this.raw, len, null, 0) !== 0) {
+        // ENOMEM: the table grew past the buffer
+        if (sysctl(this.mib, 3, null, need, null, 0) !== 0) return null;
+        const n = Number(need[0]!);
+        this.raw = new Uint8Array(Math.max(n + Math.floor(n / 4), this.raw.length * 2));
+        continue;
+      }
+      const dv = new DataView(this.raw.buffer, this.raw.byteOffset, this.raw.byteLength);
+      const count = Math.floor(Number(len[0]!) / KP);
+      const out: ProcEntry[] = new Array(count);
+      for (let i = 0; i < count; i++) {
+        const o = i * KP;
+        const sec = Number(dv.getBigInt64(o, true));
+        const usec = dv.getInt32(o + 8, true);
+        out[i] = { pid: dv.getInt32(o + 40, true), ppid: dv.getInt32(o + 560, true), start_us: Math.max(sec, 0) * 1e6 + Math.max(usec, 0) };
+      }
+      sortProcEntries(out);
+      return out;
+    }
+    return null;
+  }
+
+  /** proc_pid_rusage: v6 for energy, v4 before macOS 14. */
+  read(pid: number): ProcUsage | null {
+    const ri = this.ri;
+    const rusage = this.d.libc.proc_pid_rusage;
+    let v6 = true;
+    if (rusage(pid, 6, ri) !== 0) {
+      v6 = false;
+      if (this.v6ok || rusage(pid, 4, ri) !== 0) return null;
+    }
+    if (v6) this.v6ok = true;
+    // u64 field k after the 16-byte uuid, exact below 2^53
+    const f = (k: number) => ri[4 + 2 * k]! + ri[5 + 2 * k]! * 4294967296;
+    const ns = (x: number) => Math.floor((x * this.tbNum) / this.tbDen);
+    return { u: ns(f(0)), s: ns(f(1)), cu: ns(f(10)), cs: ns(f(11)), rd: f(16), wr: f(17), e: v6 ? f(40) : 0, mem: f(7), has_e: v6 };
+  }
 }

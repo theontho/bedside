@@ -80,6 +80,9 @@ inline size_t subz(size_t a, size_t b) { return a > b ? a - b : 0; }
 // IP addresses; 2 also CPU/GPU models, interface, disk and volume names.
 extern int g_privacy;
 // `real`, or "prefix N" when privacy is at least `level`.
+// The tailnet interface's traffic label: "vpn" at privacy 2, which hides
+// interface names (and so the VPN product).
+const char* vpn_label();
 std::string masked(int level, std::string_view prefix, size_t n, std::string_view real);
 
 // ------------------------------------------------------------ name index

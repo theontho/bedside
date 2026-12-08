@@ -697,3 +697,11 @@ proc addBytes*(s: var string, a: openArray[char]) =
   let old = s.len
   s.setLen(old + a.len)
   copyMem(addr s[old], unsafeAddr a[0], a.len)
+
+const
+  jobsMsgOff* = "job tracking is off on this host (jobs = false in its vitals config)"
+    ## job tracking is off in the daemon's config
+  jobsMsgOld* = "this host's vitals daemon does not track agent-coord jobs (an older version)"
+    ## the daemon predates job tracking on this OS (no `jobs` info key)
+  jobsMsgNoAgentCoord* = "agent-coord not found on this host (no state.json): no jobs to track"
+    ## no agent-coord state on the host: agent-coord is optional

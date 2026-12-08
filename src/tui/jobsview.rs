@@ -81,6 +81,11 @@ pub struct View {
     /// When the shown list was cached (restored from the host cache), or 0
     /// when it is fresh from the daemon.
     pub cached_at: i64,
+    /// The daemon's config turns job tracking off (info `jobs=0`).
+    pub off: bool,
+    /// The answer says agent-coord's state.json is missing (`agent_coord`
+    /// false; an older daemon does not say, and counts as found).
+    no_agent_coord: bool,
 }
 
 fn rows(v: Option<&Value>) -> Vec<Row> {
@@ -151,6 +156,7 @@ impl View {
         if !matches!(val, Value::Obj(_)) {
             return;
         }
+        self.no_agent_coord = matches!(val.get("agent_coord"), Some(Value::Bool(false)));
         self.live = rows(val.get("live"));
         self.done = rows(val.get("done"));
         // most recent first; busiest first
@@ -160,8 +166,11 @@ impl View {
     }
 
     /// `tracked`: None while the host's info is unknown, Some(false) when its
-    /// daemon does not track agent-coord jobs (e.g. macOS, no cgroups).
-    pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str) {
+    /// daemon does not track agent-coord jobs (`jobs = false`, or an older
+    /// daemon). `macos`: jobs are process trees (measured energy, no pressure
+    /// or per-process GPU).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str, macos: bool) {
         let cost = |wh: f64| match price {
             Some(p) => sf!(32, " {}{:.2}", cur, zf(wh / 1000.0 * p)),
             None => SBuf::new(),
@@ -185,7 +194,7 @@ impl View {
                 return;
             }
             Some(false) => {
-                s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", Style::DIM, w);
+                s.text(0, y + 1, if self.off { crate::jobs::MSG_OFF } else { crate::jobs::MSG_OLD }, Style::DIM, w);
                 return;
             }
             Some(true) => {}
@@ -199,7 +208,7 @@ impl View {
         s.text(2, y, &sf!(32, " running {} ", self.live.len()), Style::BOLD, w);
         y += 1;
         if self.live.is_empty() {
-            s.text(0, y, "no agent-coord jobs running", Style::DIM, w);
+            s.text(0, y, if self.no_agent_coord { crate::jobs::MSG_NO_AGENT_COORD } else { "no agent-coord jobs running" }, Style::DIM, w);
             y += 1;
         }
         let name_w = (w / 4).min(28);
@@ -235,7 +244,10 @@ impl View {
                 let g = sf!(48, "GPU {:.0}% {}", zf(r.sm.unwrap_or(0.0)), human(r.vram.unwrap_or(0.0) * 1048576.0, ""));
                 x += s.text(x, y, &g, pct_color(r.sm), w.saturating_sub(x)) + 2;
             }
-            let pw = sf!(64, "{} {:.1}Wh{}", watts_str(r.watts.unwrap_or(0.0)), zf(r.e_wh), cost(r.e_wh));
+            let pw = match r.watts {
+                Some(x) => sf!(64, "{} {:.1}Wh{}", watts_str(x), zf(r.e_wh), cost(r.e_wh)),
+                None => sf!(64, "n/a {:.1}Wh{}", zf(r.e_wh), cost(r.e_wh)),
+            };
             let pl = pw.chars().count();
             if w > x + pl {
                 s.text(w - pl, y, &pw, Style::fg(Color::Yellow), pl);
@@ -273,7 +285,12 @@ impl View {
             s.text(name_w + 1, y, &line, if over { Style::fg(Color::Yellow) } else { Style::DIM }, w.saturating_sub(name_w + 1));
             y += 1;
         }
-        s.text(0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", Style::DIM, w);
+        let foot = if macos {
+            "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+        } else {
+            "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM"
+        };
+        s.text(0, s.h - 1, foot, Style::DIM, w);
     }
 }
 
@@ -297,7 +314,7 @@ mod tests {
         assert_eq!(&*dur(90000.0), "1d01h");
         let mut s = Screen::default();
         s.resize(100, 12);
-        v.draw(&mut s, "box", true, Some(true), Some(0.5), "$");
+        v.draw(&mut s, "box", true, Some(true), Some(0.5), "$", false);
         let row = |y: usize| s.back[y * 100..(y + 1) * 100].iter().map(|c| c.ch).collect::<String>();
         assert!(row(0).starts_with("box · jobs"));
         assert!(row(1).contains(" running 2 "));
@@ -313,14 +330,29 @@ mod tests {
         let v = View { have: true, ..View::default() };
         let has = |s: &Screen, needle: &str| (0..s.h).any(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().contains(needle));
         s.clear();
-        v.draw(&mut s, "mac", true, Some(false), None, "$");
-        assert!(has(&s, "does not track agent-coord jobs"));
+        v.draw(&mut s, "mac", true, Some(false), None, "$", false);
+        assert!(has(&s, "does not track agent-coord jobs (an older version)"));
         assert!(!has(&s, "no agent-coord jobs running"));
+        let mut off = View { have: true, off: true, ..View::default() };
         s.clear();
-        v.draw(&mut s, "mac", true, None, None, "$");
+        off.draw(&mut s, "mac", true, Some(false), None, "$", false);
+        assert!(has(&s, "job tracking is off on this host"));
+        // no state.json: agent-coord is not installed (an answer without the key: found)
+        off.off = false;
+        off.on_jobs(br#"{"live":[],"done":[],"agent_coord":false}"#);
+        s.clear();
+        off.draw(&mut s, "gpu-box", true, Some(true), None, "$", false);
+        assert!(has(&s, "agent-coord not found on this host"));
+        assert!(!has(&s, "no agent-coord jobs running"));
+        off.on_jobs(br#"{"live":[],"done":[]}"#);
+        s.clear();
+        off.draw(&mut s, "gpu-box", true, Some(true), None, "$", false);
+        assert!(has(&s, "no agent-coord jobs running"));
+        s.clear();
+        v.draw(&mut s, "mac", true, None, None, "$", false);
         assert!(has(&s, "loading"));
         s.clear();
-        v.draw(&mut s, "gpu-box", true, Some(true), None, "$");
+        v.draw(&mut s, "gpu-box", true, Some(true), None, "$", false);
         assert!(has(&s, "no agent-coord jobs running"));
     }
 }

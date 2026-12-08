@@ -5,7 +5,7 @@ requests with fixed lists, so the panels, sort keys, `o`, wheel and click
 reports in `--keys`, `--scroll` and privacy can be compared exactly (only
 the clock is masked).
 
-  odin/tests/compare-dump.py REF_BIN NEW_BIN [-j 4] [--quick] [--out DIR]
+  testlangs/odin/tests/compare-dump.py REF_BIN NEW_BIN [-j 4] [--quick] [--out DIR]
 
 Uses parity/fakedaemon.py and its fixtures (gpu-box, mac, nas). Prints one
 line per differing case and the totals; the differing pairs are kept in

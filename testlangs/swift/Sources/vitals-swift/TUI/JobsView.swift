@@ -74,6 +74,13 @@ final class JobsView {
     var raw: [UInt8] = []
     /// When the shown list was cached, or 0 when fresh from the daemon.
     var cachedAt: Int64 = 0
+    /// Jobs are process trees: measured energy, no pressure or per-process GPU.
+    var macos = false
+    /// The daemon's config turns job tracking off (info jobs=0).
+    var off = false
+    /// The answer says agent-coord's state.json is missing (agent_coord
+    /// false; an older daemon does not say, and counts as found).
+    private(set) var noAgentCoord = false
 
     /// Ask for the jobs list at most every 2 s.
     func maybeRequest(_ cn: Conn) {
@@ -108,6 +115,7 @@ final class JobsView {
 
     private func parse(_ payload: [UInt8]) {
         guard let v = try? JSON.parse(payload), case .obj = v else { return }
+        noAgentCoord = v["agent_coord"] == .bool(false)
         live = rows(v["live"])
         done = rows(v["done"])
         sortDesc(&done) { $0.end }
@@ -140,7 +148,7 @@ final class JobsView {
             return
         }
         if !tr {
-            s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", .dim_, w)
+            s.text(0, y + 1, off ? jobsMsgOff : jobsMsgOld, .dim_, w)
             return
         }
         if !have {
@@ -151,7 +159,7 @@ final class JobsView {
         s.text(2, y, " running \(live.count) ", .bold_, w)
         y += 1
         if live.isEmpty {
-            s.text(0, y, "no agent-coord jobs running", .dim_, w)
+            s.text(0, y, noAgentCoord ? jobsMsgNoAgentCoord : "no agent-coord jobs running", .dim_, w)
             y += 1
         }
         let nameW = Swift.min(w / 4, 28)
@@ -184,7 +192,7 @@ final class JobsView {
                 let g = "GPU \(zf(r.sm ?? 0, 0))% \(human((r.vram ?? 0) * 1048576, ""))"
                 x += s.text(x, y, g, pctColor(r.sm), Swift.max(0, w - x)) + 2
             }
-            let pw = "\(wattsStr(r.watts ?? 0)) \(zf(r.eWh, 1))Wh\(cost(r.eWh))"
+            let pw = "\(r.watts.map(wattsStr) ?? "n/a") \(zf(r.eWh, 1))Wh\(cost(r.eWh))"
             let pl = ulen(pw)
             if w > x + pl {
                 s.text(w - pl, y, pw, .fg(.yellow), pl)
@@ -207,6 +215,7 @@ final class JobsView {
             s.text(nameW + 1, y, line, over ? .fg(.yellow) : .dim_, Swift.max(0, w - nameW - 1))
             y += 1
         }
-        s.text(0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", .dim_, w)
+        s.text(0, s.h - 1, macos ? "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+            : "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", .dim_, w)
     }
 }

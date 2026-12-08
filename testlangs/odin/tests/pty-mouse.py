@@ -3,7 +3,7 @@
 turned on only when wanted, and turned off (before leaving the alternate
 screen) on q, ^Z, SIGTERM, SIGINT, SIGHUP, SIGQUIT and a crash signal.
 
-  odin/tests/pty-mouse.py BIN [extra TUI args...]
+  testlangs/odin/tests/pty-mouse.py BIN [extra TUI args...]
 
 Prints one line per check and exits 1 if any failed.
 """

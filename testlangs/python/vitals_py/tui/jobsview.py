@@ -9,6 +9,7 @@ import struct
 from typing import Any
 
 from .. import proto, util
+from ..jobs_files import MSG_NO_AGENT_COORD, MSG_OFF, MSG_OLD
 from ..util import round_half_away, zfmt, zpad
 from . import term as T
 from .term import Screen, ulen
@@ -168,6 +169,11 @@ class View:
         self.cached_at = 0
         self.price: float | None = None
         self.currency = "$"
+        self.macos = False  # jobs are process trees: measured energy, no pressure or per-process GPU
+        self.off = False  # the daemon's config turns job tracking off (info jobs=0)
+        # the answer says agent-coord's state.json is missing (agent_coord
+        # false; an older daemon does not say, and counts as found)
+        self.no_agent_coord = False
 
     def maybe_request(self, cn: proto.Conn) -> None:
         now = util.mono_ns()
@@ -201,6 +207,7 @@ class View:
         val = parse_json(payload)
         if not isinstance(val, dict):
             return
+        self.no_agent_coord = val.get("agent_coord") is False
         self.live = _fill(val.get("live"))
         self.done = _fill(val.get("done"))
         self.done.sort(key=_end_key)
@@ -230,7 +237,7 @@ class View:
             s.text(0, y + 1, "loading…", T.DIM, s.w)
             return
         if not tracked:
-            s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", T.DIM, s.w)
+            s.text(0, y + 1, MSG_OFF if self.off else MSG_OLD, T.DIM, s.w)
             return
         if not self.have:
             s.text(0, y + 1, "loading…", T.DIM, s.w)
@@ -240,7 +247,7 @@ class View:
         s.text(2, y, f" running {len(self.live)} ", T.BOLD, w)
         y += 1
         if not self.live:
-            s.text(0, y, "no agent-coord jobs running", T.DIM, w)
+            s.text(0, y, MSG_NO_AGENT_COORD if self.no_agent_coord else "no agent-coord jobs running", T.DIM, w)
             y += 1
         name_w = min(28, w // 4)
         for r in self.live:
@@ -280,7 +287,7 @@ class View:
                 g = _fit(f"GPU {zfmt(r.sm if r.sm is not None else 0.0, 0)}% "
                          f"{human((r.vram if r.vram is not None else 0.0) * 1024 * 1024, '')}", 256)
                 x += s.text(x, y, g, pct_color(r.sm), max(w - x, 0)) + 2
-            pw = _fit(f"{watts_str(r.watts if r.watts is not None else 0.0)} {zfmt(r.e_wh, 1)}Wh{self.cost_str(r.e_wh)}", 256)
+            pw = _fit(f"{watts_str(r.watts) if r.watts is not None else 'n/a'} {zfmt(r.e_wh, 1)}Wh{self.cost_str(r.e_wh)}", 256)
             pl = _blen(pw)
             if w > x + pl:
                 s.text(w - pl, y, pw, T.fgc(T.YELLOW), pl)
@@ -302,7 +309,9 @@ class View:
             over = r.res_cores > 0 and r.cores_p95 > r.res_cores * 1.1
             s.text(name_w + 1, y, line, T.fgc(T.YELLOW) if over else T.DIM, max(w - (name_w + 1), 0))
             y += 1
-        s.text(0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", T.DIM, w)
+        foot = ("j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a" if self.macos
+                else "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM")
+        s.text(0, s.h - 1, foot, T.DIM, w)
 
 
 def _fmax(a: float, b: float) -> float:

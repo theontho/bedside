@@ -423,6 +423,13 @@ func jobsReport(_ cfg: Config, _ host: String?, _ sinceArg: String?, _ by: Strin
             + "\(lpad(r.vramPeak > 0 ? bytesStr(r.vramPeak) : "-", 7)) \(lpad(zf(r.gpuS / 3600, 1), 6)) \(lpad(zf(r.wh, 1) + "Wh", 9)) \(lpad(cost, 8))"
             + "\(r.live > 0 ? "  (running)" : "")\n")
     }
+    if rows.isEmpty {
+        // why nothing is listed: tracking off (info jobs=0), agent-coord not
+        // installed (the answer's agent_coord is false), or no jobs
+        let note = src.get("jobs") == "0" ? jobsMsgOff
+            : v["agent_coord"] == .bool(false) ? jobsMsgNoAgentCoord : "no agent-coord jobs in this period"
+        out.put(note + "\n")
+    }
 }
 
 private func dur(_ sIn: Double) -> String {

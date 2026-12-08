@@ -344,12 +344,10 @@ daemon_init :: proc(d: ^Daemon, cfg: ^Config) -> Daemon_Error {
 		if plug_init(p, cfg.plug, &d.reg) do d.plug = p
 		else do free(p)
 	}
-	when IS_LINUX {
-		if cfg.jobs {
-			t := new(Tracker)
-			if tracker_init(t, cfg, &d.col) do d.jobs = t
-			else do free(t)
-		}
+	if cfg.jobs {
+		t := new(Tracker)
+		if tracker_init(t, cfg, &d.col) do d.jobs = t
+		else do free(t)
 	}
 	return .None
 }
@@ -382,7 +380,7 @@ build_info :: proc(d: ^Daemon) {
 	collector_info(&d.col, &d.info)
 	if p, ok := d.cfg.price_per_kwh.?; ok do buf_string(&d.info, tprintf("price_per_kwh=%s\ncurrency=%s\n", fmt_float(p, -1), d.cfg.currency))
 	buf_string(&d.info, tprintf("baseline_watts=%s\npsu_efficiency=%s\n", fmt_float(d.cfg.baseline_watts, -1), fmt_float(d.cfg.psu_efficiency, -1)))
-	if d.jobs != nil do buf_string(&d.info, "jobs=1\n")
+	buf_string(&d.info, d.jobs != nil ? "jobs=1\n" : "jobs=0\n")
 	buf_string(&d.info, tprintf("procs=%s\n", procs_keys_text(&d.procs)))
 }
 
@@ -480,9 +478,7 @@ daemon_tick :: proc(d: ^Daemon, t: i64) {
 	sample_reset(&d.sample, reg_count(&d.reg), t)
 	collector_sample(&d.col, &d.sample)
 	if p, ok := d.plug.?; ok do plug_sample(p, &d.sample)
-	when IS_LINUX {
-		if j, ok := d.jobs.?; ok do tracker_tick(j, t, &d.col)
-	}
+	if j, ok := d.jobs.?; ok do tracker_tick(j, t, &d.col)
 	// processes: while asked, every 2 s, or 4 s on hosts with many
 	// processes (procs_next_period; a scan reads a file or two per process:
 	// ~5 ms for 600 processes)
@@ -650,9 +646,7 @@ daemon_handle :: proc(d: ^Daemon, cl: ^Client, ty: u8, payload: []u8) -> string 
 		since, _ := rd_i64(&r)
 		at := frame_begin(&cl.out, RESP_JOBS)
 		if j, ok := d.jobs.?; ok {
-			when IS_LINUX {
-				tracker_write_json(j, &cl.out, since)
-			}
+			tracker_write_json(j, &cl.out, since)
 		} else {
 			buf_string(&cl.out, "{\"live\":[],\"done\":[]}")
 		}
@@ -663,12 +657,10 @@ daemon_handle :: proc(d: ^Daemon, cl: ^Client, ty: u8, payload: []u8) -> string 
 		if !ok do return "Corrupt"
 		j, okj := d.jobs.?
 		if !okj do return "NoJobs"
-		when IS_LINUX {
-			res, okr := tracker_series(j, key)
-			if !okr do return "NotFound"
-			defer result_destroy(&res)
-			encode_result(&cl.out, &res)
-		}
+		res, okr := tracker_series(j, key)
+		if !okr do return "NotFound"
+		defer result_destroy(&res)
+		encode_result(&cl.out, &res)
 	case REQ_PROCS:
 		answer_procs(d, cl, payload)
 	case REQ_SENSORS:

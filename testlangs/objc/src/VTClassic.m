@@ -607,7 +607,7 @@ static void net_panel(VTTuiApp *app, P *p, size_t gh) {
     }
     if (has(ts_rx) || has(ts_tx)) {
         char t1[24], t2[24], lb2[128];
-        if (*fmtb(lb2, sizeof lb2, "%s  ·  tailscale ▼%s ▲%s", line, human(t1, sizeof t1, or_else(ts_rx, 0), "/s"),
+        if (*fmtb(lb2, sizeof lb2, "%s  ·  %s ▼%s ▲%s", line, vpn_label(), human(t1, sizeof t1, or_else(ts_rx, 0), "/s"),
                   human(t2, sizeof t2, or_else(ts_tx, 0), "/s")))
             snprintf(line, sizeof line, "%s", lb2);
     }

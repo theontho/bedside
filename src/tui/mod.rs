@@ -67,6 +67,12 @@ pub(crate) fn set_privacy(level: u8) {
     PRIVACY.with(|c| c.set(level.min(2)));
 }
 
+/// The label of the tailnet interface's traffic: "vpn" at privacy 2, which
+/// hides interface names (and so the VPN product).
+pub(crate) fn vpn_label() -> &'static str {
+    if privacy() >= 2 { "vpn" } else { "tailscale" }
+}
+
 /// `real`, or "prefix N" when privacy is at least `level`.
 pub(crate) fn masked<'a>(level: u8, prefix: &str, n: usize, real: &'a str) -> Cow<'a, str> {
     if privacy() < level { Cow::Borrowed(real) } else { Cow::Owned(format!("{prefix}{n}")) }
@@ -2166,10 +2172,14 @@ impl State<'_> {
                 s.text(0, 2, &lm, Style::DIM, s.w);
                 return;
             }
-            // the daemon advertises job tracking with jobs=1 (Linux cgroups
-            // only); only judge once the host's info has arrived
-            let tracked = self.info.get("host").map(|_| self.info.get("jobs").is_some());
-            self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur);
+            // the daemon advertises job tracking with jobs=1 (Linux and
+            // macOS); only judge once the host's info has arrived
+            // (jobs=0: off in its config)
+            let jv = self.info.get("jobs");
+            self.jobs.off = jv == Some("0");
+            let tracked = self.info.get("host").map(|_| jv == Some("1"));
+            let macos = self.info.get("os") == Some("macos");
+            self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
             // its footer, when drawn, starts with "j back"
             if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("j back".chars()) {
                 self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'j'));
@@ -2625,7 +2635,7 @@ impl State<'_> {
             }
         }
         if ts_rx.is_some() || ts_tx.is_some() {
-            let _ = write!(line, "  ·  tailscale ▼{} ▲{}", human(ts_rx.unwrap_or(0.0), "/s"), human(ts_tx.unwrap_or(0.0), "/s"));
+            let _ = write!(line, "  ·  {} ▼{} ▲{}", vpn_label(), human(ts_rx.unwrap_or(0.0), "/s"), human(ts_tx.unwrap_or(0.0), "/s"));
         }
         if self.zoomed() {
             let (a, b) = (sys::fmt_local(self.z.start), sys::fmt_local(self.z.end));

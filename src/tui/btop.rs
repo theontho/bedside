@@ -2068,7 +2068,7 @@ fn net_box(st: &State, s: &mut Screen, r: Rect) {
             }
         }
         if (ts_rx.is_some() || ts_tx.is_some()) && !bare() {
-            let tl = sf!(80, "tailscale ▼{} ▲{}", rate_str(ts_rx.unwrap_or(0.0)), rate_str(ts_tx.unwrap_or(0.0)));
+            let tl = sf!(80, "{} ▼{} ▲{}", super::vpn_label(), rate_str(ts_rx.unwrap_or(0.0)), rate_str(ts_tx.unwrap_or(0.0)));
             tag_r(s, r, r.w - 1, r.h - 1, col, &[(&tl, gtext())], true);
         }
     }
@@ -2621,6 +2621,35 @@ pub(crate) mod tests {
                 assert!(!screen_has(&s, "cached"));
             }
         }
+    }
+
+    #[test]
+    fn privacy_2_shows_the_tailnet_traffic_as_vpn() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        // add a tailnet interface beside eno1
+        let mut names: Vec<String> = st.dir.names.clone();
+        names.push("n.tailscale0.rx".into());
+        names.push("n.tailscale0.tx".into());
+        st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
+        for (i, v) in st.dir.vals.iter_mut().enumerate() {
+            *v = (10 + (i * 37) % 90) as i64;
+        }
+        let cur = st.info.0.clone();
+        st.info.set(format!("{cur}if.tailscale0=tailscale\n").as_bytes());
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        for sty in [ViewStyle::Btop, ViewStyle::Classic] {
+            st.style = sty;
+            for lvl in 0..3 {
+                super::super::set_privacy(lvl);
+                s.clear();
+                st.draw(&mut s);
+                assert_eq!(screen_has(&s, "tailscale"), lvl < 2, "{sty:?} {lvl}");
+                assert_eq!(screen_has(&s, "vpn ▼"), lvl >= 2, "{sty:?} {lvl}");
+            }
+        }
+        super::super::set_privacy(0);
     }
 
     #[test]

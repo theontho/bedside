@@ -36,15 +36,19 @@ func (a *App) draw() {
 	if a.showJobs {
 		a.jobs.price = a.info.num("price_per_kwh")
 		a.jobs.currency = a.info.getOr("currency", "$")
+		a.jobs.macos = a.info.getOr("os", "") == "macos"
 		if lm, ok := a.loadingMsg(); ok && a.connecting {
 			s.Text(0, 0, a.hostName(), bold, s.W)
 			s.Text(0, 2, lm, dimSt, s.W)
 			return
 		}
+		// jobs=1: tracked; jobs=0: off in its config
 		tracked := -1
+		jv, jok := a.info.get("jobs")
+		a.jobs.off = jok && jv == "0"
 		if _, ok := a.info.get("host"); ok {
 			tracked = 0
-			if _, ok := a.info.get("jobs"); ok {
+			if jok && jv == "1" {
 				tracked = 1
 			}
 		}
@@ -1016,7 +1020,7 @@ func (a *App) netPanel(p *P, gh int) {
 		}
 	}
 	if tsRx.ok || tsTx.ok {
-		l2 := line + "  ·  tailscale ▼" + human(tsRx.or(0), "/s") + " ▲" + human(tsTx.or(0), "/s")
+		l2 := line + "  ·  " + vpnLabel() + " ▼" + human(tsRx.or(0), "/s") + " ▲" + human(tsTx.or(0), "/s")
 		if len(l2) <= 128 {
 			line = l2
 		}

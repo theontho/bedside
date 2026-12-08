@@ -268,7 +268,7 @@ proc newDaemon(cfg: Config): Daemon =
   d.db.syncEveryNs = uint64(cfg.fsyncSeconds) * 1_000_000_000'u64
   d.col = newCollector(d.reg)
   if cfg.plug.url.len > 0: d.plug = newPlug(cfg.plug, d.reg)
-  if isLinux and cfg.jobs: d.tracker = newTracker(cfg, d.col)
+  if cfg.jobs: d.tracker = newTracker(cfg, d.col)
   d
 
 proc buildInfo(d: Daemon) =
@@ -277,7 +277,7 @@ proc buildInfo(d: Daemon) =
   d.col.info(d.info)
   if d.cfg.hasPrice: d.info.add "price_per_kwh=" & zfmt(d.cfg.pricePerKwh) & "\ncurrency=" & d.cfg.currency & "\n"
   d.info.add "baseline_watts=" & zfmt(d.cfg.baselineWatts) & "\npsu_efficiency=" & zfmt(d.cfg.psuEfficiency) & "\n"
-  if d.tracker != nil: d.info.add "jobs=1\n"
+  d.info.add(if d.tracker != nil: "jobs=1\n" else: "jobs=0\n")
   d.info.add "procs=" & d.procs.keysText() & "\n"
 
 proc writeDirectory(d: Daemon, b: var string) =

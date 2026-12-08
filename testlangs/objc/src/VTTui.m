@@ -155,6 +155,8 @@ void fmt_local(char *buf, size_t cap, int64_t t) {
     snprintf(buf, cap, "%04d-%02d-%02d %02d:%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min);
 }
 
+const char *vpn_label(void) { return vt_privacy >= 2 ? "vpn" : "tailscale"; }
+
 const char *masked(char *buf, size_t cap, int level, const char *prefix, size_t n, const char *real) {
     if (vt_privacy < level) return real;
     int k = snprintf(buf, cap, "%s%zu", prefix, n);
@@ -1088,6 +1090,8 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
         jobs->price = info_num(info, "price_per_kwh");
         const char *cur = info_get(info, "currency");
         jobs.currency = cur ? (VTString(cur, strlen(cur))) : @"$";
+        const char *os = info_get(info, "os");
+        jobs->macos = os && strcmp(os, "macos") == 0;
         char lb[96];
         const char *lm = app_loading_msg(self, lb, sizeof lb);
         if (lm && connecting) {
@@ -1095,7 +1099,10 @@ const char *app_host_cname(VTTuiApp *app, size_t i) { return app->hosts[i].name.
             scr_text(s, 0, 2, lm, st_dim(), s->w);
             return;
         }
-        int tracked = !info_get(info, "host") ? -1 : info_get(info, "jobs") != NULL;
+        // jobs=1: tracked; jobs=0: off in its config
+        const char *jv = info_get(info, "jobs");
+        jobs->off = jv && !strcmp(jv, "0");
+        int tracked = !info_get(info, "host") ? -1 : jv && !strcmp(jv, "1");
         [jobs draw:s host:app_host_name(self) connected:conn != nil tracked:tracked];
         // its footer, when drawn, starts with "j back"
         if (s->w >= 6) {

@@ -1,13 +1,19 @@
-// Per-job tracking for agent-coord leases (Linux, cgroup v2; port of the
-// tracker in jobs.zig).
+// Per-job tracking for agent-coord leases (port of the tracker in jobs.zig).
 //
-// Every 2 s: discover agent-coord job cgroups under the user manager
-// (agent-coord-<lease>-<pid>.scope and the leases' run_unit/unit services),
-// map them to lease id, label and requester from agent-coord's state.json
-// (read-only), and sample cpu.stat, memory.current/peak, io.stat, pressure and
-// NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in 5-minute blocks; a
-// summary line goes to jobs/<YYYY-MM>.jsonl when the job ends. See
-// docs/FORMAT.md ("Job files").
+// Linux (cgroup v2), every 2 s: discover agent-coord job cgroups under the
+// user manager (agent-coord-<lease>-<pid>.scope and the leases' run_unit/unit
+// services), map them to lease id, label and requester from agent-coord's
+// state.json (read-only), and sample cpu.stat, memory.current/peak, io.stat,
+// pressure and NVML per-process VRAM/SM.
+//
+// macOS (no cgroups), every 2 s: read state.json when it changed, take one
+// process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's process
+// tree from its pid (jobs_tree.cpp), summing proc_pid_rusage: CPU time (own
+// plus reaped children), phys_footprint, disk bytes and ri_energy_nj.
+// Pressure and GPU fields are unavailable there (null in the JSON).
+//
+// Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
+// jobs/<YYYY-MM>.jsonl when the job ends. See docs/FORMAT.md ("Job files").
 //
 // As Zig main: unit names over 255 bytes are skipped and lease text is cut to
 // 255 bytes on a UTF-8 boundary. Difference: Zig joins the lock list in a
@@ -18,10 +24,21 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <charconv>
+#include <cstring>
 #include <cmath>
 
+#ifdef __linux__
 #include "collect_linux.hpp"
+#else
+#include <libproc.h>
+#include <mach/mach_time.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+
+#include "nvml.hpp"
+#endif
 #include "jobs.hpp"
 #include "json.hpp"
 #include "parse.hpp"
@@ -33,7 +50,7 @@ namespace {
 constexpr int64_t kInterval = kJobsInterval;
 constexpr size_t kSlots = kJobsBlockSlots;
 constexpr size_t kNS = kJobsNSeries;
-constexpr int64_t kGpuEvery = 10;
+[[maybe_unused]] constexpr int64_t kGpuEvery = 10;
 constexpr size_t kMaxJobs = 64;
 // Zig's Str holds NAME_MAX bytes: longer lease text is cut on a UTF-8 boundary
 constexpr size_t kStrMax = 255;
@@ -56,10 +73,15 @@ void mark(size_t slot, uint64_t& t) {
 }
 
 uint64_t subs(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
+#ifndef __linux__
+// (collect_linux.hpp has it on Linux)
+constexpr int64_t u2i(uint64_t v) { return v > static_cast<uint64_t>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(v); }
+#endif
 
 struct Lease {
     std::string id, agent, label, repo, run_unit, unit, locks;
     double cores = 0, mem = 0, granted = 0;
+    int64_t pid = 0;  // macOS: root of the job's process tree (0: none)
     bool gpu_lock = false;
 };
 
@@ -103,6 +125,12 @@ struct Job {
     std::array<float, kSpark> spark;  // cores, last 2 minutes
     size_t spark_head = 0;
     bool alive = true;
+    // macOS: the lease's process tree
+    std::unique_ptr<ProcTree> tree;
+    int32_t tree_root = 0;
+    uint64_t tree_start = 0;                   // the root's start time (µs), 0 until seen
+    std::array<uint64_t, 2> life_base{0, 0};  // tree CPU (ns) from before the grant
+    std::optional<uint64_t> prev_e;            // energy counter (nJ) at the previous tick (measured)
 
     Job() {
         last.fill(kMissing);
@@ -121,7 +149,11 @@ struct Job {
 std::optional<int64_t> mtime_ns(const std::string& path) {
     struct stat st {};
     if (::stat(path.c_str(), &st) != 0) return std::nullopt;
+#ifdef __APPLE__
+    return static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1'000'000'000LL + st.st_mtimespec.tv_nsec;
+#else
     return static_cast<int64_t>(st.st_mtim.tv_sec) * 1'000'000'000LL + st.st_mtim.tv_nsec;
+#endif
 }
 
 Result<> append_file(const std::string& path, std::string_view data) {
@@ -192,12 +224,17 @@ void common_json(std::string& b, const Job& j, int64_t now) {
     kv_f(b, "mem_avg", 0, j.mem_n > 0 ? j.mem_sum / static_cast<double>(j.mem_n) : 0);
     kv_u(b, "io_r", j.io[0]);
     kv_u(b, "io_w", j.io[1]);
-    kv_f(b, "psi_cpu_s", 1, static_cast<double>(j.psi_us[0]) / 1e6);
-    kv_f(b, "psi_mem_s", 1, static_cast<double>(j.psi_us[1]) / 1e6);
-    kv_f(b, "psi_io_s", 1, static_cast<double>(j.psi_us[2]) / 1e6);
-    kv_u(b, "vram_peak", j.vram_peak);
-    kv_f(b, "sm_avg", 1, j.sm_n > 0 ? j.sm_sum / static_cast<double>(j.sm_n) : 0);
-    kv_f(b, "gpu_active_s", 0, j.gpu_active_s);
+    if (j.tree) {
+        // macOS process trees: no pressure, no per-process GPU
+        b += ",\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null,\"sm_avg\":null,\"gpu_active_s\":null";
+    } else {
+        kv_f(b, "psi_cpu_s", 1, static_cast<double>(j.psi_us[0]) / 1e6);
+        kv_f(b, "psi_mem_s", 1, static_cast<double>(j.psi_us[1]) / 1e6);
+        kv_f(b, "psi_io_s", 1, static_cast<double>(j.psi_us[2]) / 1e6);
+        kv_u(b, "vram_peak", j.vram_peak);
+        kv_f(b, "sm_avg", 1, j.sm_n > 0 ? j.sm_sum / static_cast<double>(j.sm_n) : 0);
+        kv_f(b, "gpu_active_s", 0, j.gpu_active_s);
+    }
     kv_f(b, "e_cpu_wh", 3, j.e_cpu_j / 3600);
     kv_f(b, "e_gpu_wh", 3, j.e_gpu_j / 3600);
     kv_f(b, "e_wh", 3, (j.e_cpu_j + j.e_gpu_j) / 3600);
@@ -236,15 +273,15 @@ void live_json(std::string& b, const Job& j, int64_t now) {
     b += "]}";
 }
 
-class LinuxTracker final : public Tracker {
+class JobTracker final : public Tracker {
 public:
-    LinuxTracker(Config& cfg, std::string dir) : cfg_(cfg), jobs_dir_(std::move(dir)) {}
-    ~LinuxTracker() override {
+    JobTracker(Config& cfg, std::string dir) : cfg_(cfg), jobs_dir_(std::move(dir)) {}
+    ~JobTracker() override {
         persist();
         for (auto& j : jobs_) flush_block(*j);
     }
-    LinuxTracker(const LinuxTracker&) = delete;
-    LinuxTracker& operator=(const LinuxTracker&) = delete;
+    JobTracker(const JobTracker&) = delete;
+    JobTracker& operator=(const JobTracker&) = delete;
 
     void tick(int64_t now, Collector& col) override;
     void json(std::string& out, int64_t since) override;
@@ -253,6 +290,7 @@ public:
 
 private:
     void refresh_leases(bool force);
+#ifdef __linux__
     const Lease* find_lease(std::string_view id) const;
     const Lease* find_lease_by_unit(std::string_view unit) const;
     Job* find_job(std::string_view unit);
@@ -262,6 +300,17 @@ private:
     void sample_job(Job& j, uint64_t now_ns);
     void sample_gpu(Nvml* nv, int64_t now);
     std::optional<size_t> job_of_pid(unsigned pid);
+#else
+    void tick_trees(int64_t now, uint64_t& pt);
+    bool load_table();
+    std::optional<ProcUsage> read_usage(int32_t pid);
+    void sample_tree(Job& j, int64_t now, uint64_t now_ns);
+    Job* job_of_lease(std::string_view id);
+#endif
+    void end_tick(int64_t now, uint64_t& pt);
+    void record_cpu(Job& j, int64_t now, double dt, const CpuStat& cs);
+    void record_mem(Job& j, int64_t now, uint64_t cur);
+    void record_io(Job& j, int64_t now, double dt, const std::array<uint64_t, 2>& io);
     void record(Job& j, int64_t now, size_t s, int64_t v);
     void flush_block(Job& j);
     void finish(Job& j, int64_t now);
@@ -275,20 +324,40 @@ private:
     std::vector<Lease> leases_;
     std::optional<int64_t> state_mtime_;
     uint64_t state_checked_ns_ = 0;
+#ifdef __linux__
     // accumulated machine energy since the last job tick
     double acc_busy_us_ = 0, acc_pkg_j_ = 0;
     bool acc_pkg_known_ = false;
     std::array<double, kNvmlMaxDevs> acc_gpu_j_{};
-    int64_t last_gpu_query_ = 0, last_persist_ = 0, last_retention_ = 0;
+    int64_t last_gpu_query_ = 0;
+#endif
+    int64_t last_persist_ = 0, last_retention_ = 0;
     Scratch scratch_;
+#ifdef __linux__
     std::vector<NvmlProcessInfo> procs_buf_ = std::vector<NvmlProcessInfo>(256);
     std::vector<NvmlProcessUtil> putil_buf_ = std::vector<NvmlProcessUtil>(256);
+#else
+    // the process table snapshot (sorted by ppid) and the rusage reader
+    std::vector<unsigned char> raw_;
+    std::vector<ProcEntry> procs_;
+    uint64_t tb_num_ = 1, tb_den_ = 1;
+    bool v6_ok_ = false;
+
+public:
+    JobTracker(Config& cfg, std::string dir, bool) : JobTracker(cfg, std::move(dir)) {
+        mach_timebase_info_data_t tb{};
+        if (::mach_timebase_info(&tb) == 0 && tb.denom > 0) {
+            tb_num_ = tb.numer;
+            tb_den_ = tb.denom;
+        }
+    }
+#endif
 };
 
 // ------------------------------------------------------------ agent-coord state
 
 // Re-read the leases from state.json if it changed (rate-limited).
-void LinuxTracker::refresh_leases(bool force) {
+void JobTracker::refresh_leases(bool force) {
     uint64_t now = mono_ns();
     if (!force && now - state_checked_ns_ < 60ULL * 1'000'000'000ULL) return;
     state_checked_ns_ = now;
@@ -322,6 +391,8 @@ void LinuxTracker::refresh_leases(bool force) {
         l.cores = num("cores");
         l.mem = num("mem");
         l.granted = num("granted");
+        double pid = num("pid");
+        l.pid = pid >= 1 && pid <= INT32_MAX ? static_cast<int64_t>(pid) : 0;
         if (const Json* lk = o.get("locks"); lk && lk->type == Json::Type::Arr) {
             for (const auto& item : lk->items) {
                 if (item.type != Json::Type::Str) continue;
@@ -336,13 +407,14 @@ void LinuxTracker::refresh_leases(bool force) {
     state_mtime_ = mt;
 }
 
-const Lease* LinuxTracker::find_lease(std::string_view id) const {
+#ifdef __linux__
+const Lease* JobTracker::find_lease(std::string_view id) const {
     for (const auto& l : leases_)
         if (l.id == id) return &l;
     return nullptr;
 }
 
-const Lease* LinuxTracker::find_lease_by_unit(std::string_view unit) const {
+const Lease* JobTracker::find_lease_by_unit(std::string_view unit) const {
     for (const auto& l : leases_)
         if ((!l.run_unit.empty() && l.run_unit == unit) || (!l.unit.empty() && l.unit == unit)) return &l;
     return nullptr;
@@ -350,13 +422,13 @@ const Lease* LinuxTracker::find_lease_by_unit(std::string_view unit) const {
 
 // ------------------------------------------------------------ discovery
 
-Job* LinuxTracker::find_job(std::string_view unit) {
+Job* JobTracker::find_job(std::string_view unit) {
     for (auto& j : jobs_)
         if (j->unit == unit) return j.get();
     return nullptr;
 }
 
-void LinuxTracker::discover(int64_t now) {
+void JobTracker::discover(int64_t now) {
     auto slices = list_dir(cfg_.cgroup_root);
     if (!slices) return;
     for (const auto& slice : *slices) {
@@ -396,13 +468,13 @@ void LinuxTracker::discover(int64_t now) {
     }
 }
 
-void LinuxTracker::open_fds(Job& j, const std::string& cdir) {
+void JobTracker::open_fds(Job& j, const std::string& cdir) {
     static constexpr std::string_view files[8] = {"cpu.stat",     "memory.current",  "memory.peak", "io.stat",
                                                   "cpu.pressure", "memory.pressure", "io.pressure", "cgroup.procs"};
     for (size_t i = 0; i < 8; i++) j.fds[i] = open_fd(cdir + "/" + std::string(files[i]), O_RDONLY);
 }
 
-void LinuxTracker::add_job(const Lease& lease, const std::string& unit, const std::string& cdir, int64_t now) {
+void JobTracker::add_job(const Lease& lease, const std::string& unit, const std::string& cdir, int64_t now) {
     // a restarted managed unit keeps its lease: reuse the finished entry
     for (auto& j : jobs_) {
         if (!lease.id.empty() && j->lease.id == lease.id) {
@@ -435,7 +507,10 @@ void LinuxTracker::add_job(const Lease& lease, const std::string& unit, const st
 
 // ------------------------------------------------------------ sampling
 
-void LinuxTracker::tick(int64_t now, Collector& col) {
+#endif
+
+#ifdef __linux__
+void JobTracker::tick(int64_t now, Collector& col) {
     auto* lc = dynamic_cast<LinuxCollector*>(&col);
     if (lc) {
         const CollectorShared& sh = lc->shared();
@@ -495,7 +570,14 @@ void LinuxTracker::tick(int64_t now, Collector& col) {
     acc_pkg_j_ = 0;
     acc_pkg_known_ = false;
     acc_gpu_j_.fill(0);
-    // finished jobs: cgroup gone (swap-remove, as Zig, so the order matches)
+    end_tick(now, pt);
+}
+#endif
+
+// Drop finished jobs (summary line), persist and apply retention.
+void JobTracker::end_tick(int64_t now, uint64_t& pt) {
+    // finished jobs: cgroup (or process tree) gone (swap-remove, as Zig, so the
+    // order matches)
     size_t i = 0;
     while (i < jobs_.size()) {
         Job& j = *jobs_[i];
@@ -519,7 +601,8 @@ void LinuxTracker::tick(int64_t now, Collector& col) {
     mark(4, pt);
 }
 
-void LinuxTracker::sample_job(Job& j, uint64_t now_ns) {
+#ifdef __linux__
+void JobTracker::sample_job(Job& j, uint64_t now_ns) {
     char buf[4096];
     auto read_fd = [&](const Fd& fd) -> std::optional<std::string_view> {
         if (!fd) return std::nullopt;
@@ -544,7 +627,29 @@ void LinuxTracker::sample_job(Job& j, uint64_t now_ns) {
         return;
     }
     j.last_seen = now;
-    CpuStat cs = parse_cpu_stat(*cpu_text);
+    record_cpu(j, now, dt, parse_cpu_stat(*cpu_text));
+    if (auto m = read_fd(j.fds[1]))
+        if (auto cur = parse_u64(trim(*m, " \n"))) record_mem(j, now, *cur);
+    if (auto m = read_fd(j.fds[2]))
+        if (auto pk = parse_u64(trim(*m, " \n"))) j.mem_peak = std::max(j.mem_peak, *pk);
+    if (auto m = read_fd(j.fds[3])) record_io(j, now, dt, parse_io_stat(*m));
+    for (size_t k = 0; k < 3; k++) {
+        auto text = read_fd(j.fds[4 + k]);
+        if (!text) continue;
+        auto v = parse_pressure(*text).some_us;
+        if (!v) continue;
+        if (!j.psi_base[k]) j.psi_base[k] = *v;
+        if (j.prev_psi[k] && dt > 0)
+            record(j, now, kPsiCpu + k, f2i(std::min(100.0, static_cast<double>(subs(*v, *j.prev_psi[k])) / (dt * 1e4))));
+        j.prev_psi[k] = *v;
+        j.psi_us[k] = *v;
+    }
+    j.prev_ns = now_ns;
+}
+#endif
+
+// Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline.
+void JobTracker::record_cpu(Job& j, int64_t now, double dt, const CpuStat& cs) {
     if (!j.cpu_base) j.cpu_base = cs;
     if (j.prev_cpu && dt > 0) {
         double d = static_cast<double>(subs(cs.usage_us, j.prev_cpu->usage_us));
@@ -560,44 +665,32 @@ void LinuxTracker::sample_job(Job& j, uint64_t now_ns) {
     }
     j.prev_cpu = cs;
     j.cpu = cs;
-    if (auto m = read_fd(j.fds[1])) {
-        if (auto cur = parse_u64(trim(*m, " \n"))) {
-            record(j, now, kMem, u2i(*cur >> 20));
-            j.mem_sum += static_cast<double>(*cur);
-            j.mem_n++;
-            j.mem_peak = std::max(j.mem_peak, *cur);
-        }
-    }
-    if (auto m = read_fd(j.fds[2]))
-        if (auto pk = parse_u64(trim(*m, " \n"))) j.mem_peak = std::max(j.mem_peak, *pk);
-    if (auto m = read_fd(j.fds[3])) {
-        auto io = parse_io_stat(*m);
-        if (!j.io_base) j.io_base = io;
-        if (j.prev_io && dt > 0) {
-            record(j, now, kIoR, f2i(sig(static_cast<double>(subs(io[0], (*j.prev_io)[0])) / 1024 / dt, 2)));
-            record(j, now, kIoW, f2i(sig(static_cast<double>(subs(io[1], (*j.prev_io)[1])) / 1024 / dt, 2)));
-        }
-        j.prev_io = io;
-        j.io = io;
-    }
-    for (size_t k = 0; k < 3; k++) {
-        auto text = read_fd(j.fds[4 + k]);
-        if (!text) continue;
-        auto v = parse_pressure(*text).some_us;
-        if (!v) continue;
-        if (!j.psi_base[k]) j.psi_base[k] = *v;
-        if (j.prev_psi[k] && dt > 0)
-            record(j, now, kPsiCpu + k, f2i(std::min(100.0, static_cast<double>(subs(*v, *j.prev_psi[k])) / (dt * 1e4))));
-        j.prev_psi[k] = *v;
-        j.psi_us[k] = *v;
-    }
-    j.prev_ns = now_ns;
 }
 
+// Memory in use now (bytes): the mem series, average and peak.
+void JobTracker::record_mem(Job& j, int64_t now, uint64_t cur) {
+    record(j, now, kMem, u2i(cur >> 20));
+    j.mem_sum += static_cast<double>(cur);
+    j.mem_n++;
+    j.mem_peak = std::max(j.mem_peak, cur);
+}
+
+// Cumulative disk bytes read and written: the io.r and io.w series.
+void JobTracker::record_io(Job& j, int64_t now, double dt, const std::array<uint64_t, 2>& io) {
+    if (!j.io_base) j.io_base = io;
+    if (j.prev_io && dt > 0) {
+        record(j, now, kIoR, f2i(sig(static_cast<double>(subs(io[0], (*j.prev_io)[0])) / 1024 / dt, 2)));
+        record(j, now, kIoW, f2i(sig(static_cast<double>(subs(io[1], (*j.prev_io)[1])) / 1024 / dt, 2)));
+    }
+    j.prev_io = io;
+    j.io = io;
+}
+
+#ifdef __linux__
 // Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup. NVML
 // per-process queries cost ~1.5 ms each, so they run every 10 s and the
 // values are held in between (also skipped when no job is running).
-void LinuxTracker::sample_gpu(Nvml* nv, int64_t now) {
+void JobTracker::sample_gpu(Nvml* nv, int64_t now) {
     if (!nv) return;
     bool any = false;
     for (const auto& j : jobs_) any = any || j->alive;
@@ -651,7 +744,7 @@ void LinuxTracker::sample_gpu(Nvml* nv, int64_t now) {
     }
 }
 
-std::optional<size_t> LinuxTracker::job_of_pid(unsigned pid) {
+std::optional<size_t> JobTracker::job_of_pid(unsigned pid) {
     auto text = read_small(std::format("/proc/{}/cgroup", pid), 4096);
     if (!text) return std::nullopt;
     auto cg = cgroup_v2_path(*text);
@@ -661,7 +754,185 @@ std::optional<size_t> LinuxTracker::job_of_pid(unsigned pid) {
     return std::nullopt;
 }
 
-void LinuxTracker::record(Job& j, int64_t now, size_t s, int64_t v) {
+#endif
+
+#ifndef __linux__
+// ------------------------------------------------------------ macOS trees
+
+// The process table: one KERN_PROC_ALL snapshot, sorted by ppid. struct
+// kinfo_proc (LP64, arm64 and x86_64) is 648 bytes; kp_proc.p_starttime
+// (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
+bool JobTracker::load_table() {
+    constexpr size_t kKp = 648;
+    procs_.clear();
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    for (int tries = 0; tries < 4; tries++) {
+        size_t need = 0;
+        if (raw_.size() < 64 * kKp) {
+            if (::sysctl(mib, 3, nullptr, &need, nullptr, 0) != 0) return false;
+            raw_.resize(need + need / 4 + 16 * kKp);
+        }
+        size_t len = raw_.size();
+        if (::sysctl(mib, 3, raw_.data(), &len, nullptr, 0) != 0) {
+            // ENOMEM: the table grew past the buffer
+            need = 0;
+            if (::sysctl(mib, 3, nullptr, &need, nullptr, 0) != 0) return false;
+            raw_.resize(std::max(need + need / 4, raw_.size() * 2));
+            continue;
+        }
+        size_t n = len / kKp;
+        procs_.reserve(n);
+        for (size_t i = 0; i < n; i++) {
+            const unsigned char* r = raw_.data() + i * kKp;
+            int64_t sec = 0;
+            int32_t usec = 0, pid = 0, ppid = 0;
+            std::memcpy(&sec, r, 8);
+            std::memcpy(&usec, r + 8, 4);
+            std::memcpy(&pid, r + 40, 4);
+            std::memcpy(&ppid, r + 560, 4);
+            procs_.push_back({.pid = pid,
+                              .ppid = ppid,
+                              .start_us = static_cast<uint64_t>(std::max<int64_t>(sec, 0)) * 1'000'000u +
+                                          static_cast<uint64_t>(std::max<int32_t>(usec, 0))});
+        }
+        sort_proc_entries(procs_);
+        return true;
+    }
+    return false;
+}
+
+// proc_pid_rusage: v6 for energy, v4 before macOS 14. The buffer is sized
+// past every SDK's v6.
+std::optional<ProcUsage> JobTracker::read_usage(int32_t pid) {
+    std::array<uint64_t, 2 + 80> ri{};
+    bool v6 = true;
+    if (::proc_pid_rusage(pid, 6, reinterpret_cast<rusage_info_t*>(ri.data())) != 0) {
+        v6 = false;
+        if (v6_ok_ || ::proc_pid_rusage(pid, 4, reinterpret_cast<rusage_info_t*>(ri.data())) != 0) return std::nullopt;
+    }
+    if (v6) v6_ok_ = true;
+    const uint64_t* f = ri.data() + 2;  // after the 16-byte UUID
+    auto ns = [&](uint64_t x) { return (x > UINT64_MAX / tb_num_ ? UINT64_MAX : x * tb_num_) / tb_den_; };
+    return ProcUsage{.u = ns(f[0]), .s = ns(f[1]), .cu = ns(f[10]), .cs = ns(f[11]), .rd = f[16], .wr = f[17],
+                     .e = v6 ? f[40] : 0, .mem = f[7], .has_e = v6};
+}
+
+Job* JobTracker::job_of_lease(std::string_view id) {
+    for (auto& j : jobs_)
+        if (j->lease.id == id) return j.get();
+    return nullptr;
+}
+
+std::string tree_unit(const Lease& l) {
+    if (!l.run_unit.empty()) return l.run_unit;
+    if (!l.unit.empty()) return l.unit;
+    return std::format("pid-{}", l.pid);
+}
+
+void JobTracker::sample_tree(Job& j, int64_t now, uint64_t now_ns) {
+    ProcTree& tr = *j.tree;
+    if (j.tree_start == 0) {
+        for (const auto& p : procs_)
+            if (p.pid == j.tree_root) j.tree_start = p.start_us;
+        if (j.tree_start == 0) {
+            j.alive = false;
+            return;
+        }
+    }
+    if (!tr.sample(procs_, j.tree_root, j.tree_start, [&](int32_t pid) { return read_usage(pid); })) {
+        j.alive = false;
+        return;
+    }
+    j.last_seen = now;
+    double dt = j.prev_ns > 0 ? static_cast<double>(now_ns - j.prev_ns) / 1e9 : 0;
+    j.cpu_delta_us = 0;
+    // a root older than the grant (hold --pid of a shell): its earlier CPU time
+    // is not the job's
+    if (!j.cpu_base) {
+        double root_s = static_cast<double>(j.tree_start) / 1e6;
+        if (j.lease.granted > 0 && root_s < j.lease.granted - 2) j.life_base = {tr.u, tr.s};
+    }
+    CpuStat cs;
+    cs.user_us = subs(tr.u, j.life_base[0]) / 1000;
+    cs.system_us = subs(tr.s, j.life_base[1]) / 1000;
+    cs.usage_us = cs.user_us + cs.system_us;
+    record_cpu(j, now, dt, cs);
+    record_mem(j, now, tr.mem);
+    record_io(j, now, dt, {tr.rd, tr.wr});
+    if (tr.has_e) {
+        if (j.prev_e && dt > 0) {
+            double ej = static_cast<double>(subs(tr.e, *j.prev_e)) / 1e9;
+            j.e_cpu_j += ej;
+            record(j, now, kW, f2i(ej / dt * 10));
+        }
+        j.prev_e = tr.e;
+    }
+    j.prev_ns = now_ns;
+}
+
+// Leases with a pid become jobs; each job's process tree is walked in one
+// process table snapshot.
+void JobTracker::tick_trees(int64_t now, uint64_t& pt) {
+    refresh_leases(true);
+    mark(0, pt);
+    for (auto& j : jobs_) j->alive = false;
+    bool want_new = false;
+    for (const auto& l : leases_) {
+        if (l.pid <= 0) continue;
+        Job* j = job_of_lease(l.id);
+        if (!j) {
+            want_new = true;
+            continue;
+        }
+        if (j->tree_root != l.pid) {
+            // the lease's pid changed (a restarted unit or pidfile): follow the
+            // new tree; the job's totals keep counting
+            j->tree_root = static_cast<int32_t>(l.pid);
+            j->tree_start = 0;
+            j->tree->clear();
+            j->unit = std::string(utf8_prefix(tree_unit(l), kStrMax));
+        }
+        j->alive = true;
+    }
+    bool any = want_new;
+    for (const auto& j : jobs_) any = any || j->alive;
+    if (!any || !load_table()) return;
+    mark(1, pt);
+    // a lease becomes a job once its process is seen (a lease whose process
+    // has ended is not tracked again)
+    if (want_new)
+        for (const auto& l : leases_) {
+            if (l.pid <= 0 || job_of_lease(l.id)) continue;
+            if (jobs_.size() >= kMaxJobs) break;
+            if (std::none_of(procs_.begin(), procs_.end(), [&](const ProcEntry& p) { return p.pid == l.pid; })) continue;
+            auto j = std::make_unique<Job>();
+            j->lease = l;
+            double g = l.granted;
+            j->start = g > 0 && g < 4e18 && sane_time(static_cast<int64_t>(g)) ? static_cast<int64_t>(g) : now;
+            j->seen_start = now;
+            j->last_seen = now;
+            j->unit = tree_unit(l);
+            j->tree = std::make_unique<ProcTree>();
+            j->tree_root = static_cast<int32_t>(l.pid);
+            j->clear_block(now - mod_floor(now, kInterval));
+            jobs_.push_back(std::move(j));
+            restore(*jobs_.back());
+        }
+    uint64_t now_ns = mono_ns();
+    for (auto& j : jobs_)
+        if (j->alive) sample_tree(*j, now, now_ns);
+    mark(2, pt);
+}
+
+void JobTracker::tick(int64_t now, Collector&) {
+    if (mod_floor(now, kInterval) != 0) return;
+    uint64_t pt = cpu_ns();
+    tick_trees(now, pt);
+    end_tick(now, pt);
+}
+#endif
+
+void JobTracker::record(Job& j, int64_t now, size_t s, int64_t v) {
     if (now >= j.block_start + static_cast<int64_t>(kSlots) * kInterval) {
         flush_block(j);
         j.clear_block(now - mod_floor(now, kInterval));
@@ -677,7 +948,7 @@ void LinuxTracker::record(Job& j, int64_t now, size_t s, int64_t v) {
 // ------------------------------------------------------------ files
 
 // Append the job's current block to jobs/<day>.vjs (framed, CRC-checked).
-void LinuxTracker::flush_block(Job& j) {
+void JobTracker::flush_block(Job& j) {
     if (!j.block_used) return;
     std::string p;
     jobs_encode_block(p, scratch_, j.lease.id, j.unit, j.block_start, j.block);
@@ -689,7 +960,7 @@ void LinuxTracker::flush_block(Job& j) {
     if (append_file(path, frame)) j.block_used = false;
 }
 
-void LinuxTracker::finish(Job& j, int64_t now) {
+void JobTracker::finish(Job& j, int64_t now) {
     flush_block(j);
     j.close_fds();
     std::string b;
@@ -700,7 +971,7 @@ void LinuxTracker::finish(Job& j, int64_t now) {
 }
 
 // Persist live accumulators so a daemon restart keeps job energy and peaks.
-void LinuxTracker::persist() {
+void JobTracker::persist() {
     std::string b;
     for (const auto& j : jobs_) {
         if (!j->alive) continue;
@@ -711,7 +982,7 @@ void LinuxTracker::persist() {
     (void)write_atomic(jobs_dir_, "live.state", b);
 }
 
-void LinuxTracker::restore(Job& j) {
+void JobTracker::restore(Job& j) {
     auto data = read_file(jobs_dir_ + "/live.state", size_t{1} << 20);
     if (!data) return;
     Lines it(*data);
@@ -734,7 +1005,7 @@ void LinuxTracker::restore(Job& j) {
     }
 }
 
-void LinuxTracker::retention(int64_t now) {
+void JobTracker::retention(int64_t now) {
     auto names = list_dir(jobs_dir_);
     if (!names) return;
     int64_t cutoff = sat_sub(now, cfg_.jobs_retention);
@@ -759,7 +1030,7 @@ void LinuxTracker::retention(int64_t now) {
 // ------------------------------------------------------------ API
 
 // JSON for the 'j' request: live jobs plus summaries ended since `since`.
-void LinuxTracker::json(std::string& out, int64_t since) {
+void JobTracker::json(std::string& out, int64_t since) {
     int64_t now = now_s();
     out += "{\"live\":[";
     bool first = true;
@@ -771,11 +1042,14 @@ void LinuxTracker::json(std::string& out, int64_t since) {
     }
     out += "],\"done\":[";
     if (since > 0) append_summaries(jobs_dir_, since, out);
-    out += "]}";
+    // agent-coord is optional: say whether its state file exists
+    struct stat st{};
+    bool found = ::stat((cfg_.agent_coord_dir + "/state.json").c_str(), &st) == 0;
+    out += found ? "],\"agent_coord\":true}" : "],\"agent_coord\":false}";
 }
 
 // Series of one job (by lease id or unit); an empty result when unknown, as Zig.
-std::optional<QueryResult> LinuxTracker::series(std::string_view key) {
+std::optional<QueryResult> JobTracker::series(std::string_view key) {
     const Job* live = nullptr;
     for (const auto& j : jobs_)
         if (j->lease.id == key || j->unit == key) live = j.get();
@@ -793,7 +1067,11 @@ std::unique_ptr<Tracker> make_tracker(Config& cfg, Collector& col) {
     (void)col;
     std::string dir = cfg.data_dir + "/jobs";
     if (!mkdirp(dir)) return nullptr;
-    return std::make_unique<LinuxTracker>(cfg, std::move(dir));
+#ifdef __linux__
+    return std::make_unique<JobTracker>(cfg, std::move(dir));
+#else
+    return std::make_unique<JobTracker>(cfg, std::move(dir), true);
+#endif
 }
 
 // Development: CPU per job-tracker tick, by phase (uses --data for job files).
@@ -834,7 +1112,7 @@ void tracker_bench(Config& cfg, int n) {
         out("{}: {} us/tick\n", kProfNames[i], g_prof_ns[i] / un / 1000);
         total += g_prof_ns[i];
     }
-    out("total: {} us/tick ({} jobs)\n", total / un / 1000, static_cast<LinuxTracker*>(t.get())->njobs());
+    out("total: {} us/tick ({} jobs)\n", total / un / 1000, static_cast<JobTracker*>(t.get())->njobs());
     out_flush();
 }
 

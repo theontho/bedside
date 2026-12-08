@@ -605,6 +605,16 @@ int VTCmdJobs(VTConfig *cfg, NSString *host, NSString *sinceArg, NSString *by, B
             outPadBytes(VTBytes(kb), 8, YES);
             VTOutC(r->live > 0 ? "  (running)\n" : "\n");
         }
+        if (rows.count == 0) {
+            // why nothing is listed: tracking off (info jobs=0), agent-coord not
+            // installed (the answer's agent_coord is false), or no jobs
+            id ac = v[@"agent_coord"];
+            const char *note = [[src get:@"jobs"] isEqualToString:@"0"]                    ? VT_JOBS_MSG_OFF
+                               : [ac isKindOfClass:[NSNumber class]] && ![ac boolValue] ? VT_JOBS_MSG_NO_AGENT_COORD
+                                                                                         : "no agent-coord jobs in this period";
+            VTOutC(note);
+            VTOutC("\n");
+        }
     }
     VTOutFlush();
     return 0;

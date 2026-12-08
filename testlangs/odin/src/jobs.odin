@@ -1,14 +1,23 @@
-#+build linux
-// Per-job tracking for agent-coord leases (Linux, cgroup v2). Port of jobs.zig.
+#+build linux, darwin
+// Per-job tracking for agent-coord leases. Port of jobs.zig.
 //
-// Every 2 s: discover agent-coord job cgroups under the user manager
-// (agent-coord-<lease>-<pid>.scope and the leases' run_unit/unit services),
-// map them to lease id, label and requester from agent-coord's state.json
-// (read-only), and sample cpu.stat, memory.current/peak, io.stat, pressure and
-// NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in 5-minute blocks; a
-// summary line goes to jobs/<YYYY-MM>.jsonl when the job ends.
+// Linux (cgroup v2), every 2 s: discover agent-coord job cgroups under the
+// user manager (agent-coord-<lease>-<pid>.scope and the leases'
+// run_unit/unit services), map them to lease id, label and requester from
+// agent-coord's state.json (read-only), and sample cpu.stat,
+// memory.current/peak, io.stat, pressure and NVML per-process VRAM/SM.
+//
+// macOS (no cgroups), every 2 s: read state.json when it changed, take one
+// process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's process
+// tree from its pid (jobs_tree.odin), summing proc_pid_rusage: CPU time (own
+// plus reaped children), phys_footprint, disk bytes and ri_energy_nj.
+// Pressure and GPU fields are unavailable there (null in the JSON).
+//
+// Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
+// jobs/<YYYY-MM>.jsonl when the job ends.
 package vitals
 
+import "core:c"
 import "core:encoding/json"
 import "core:slice"
 import "core:strconv"
@@ -70,6 +79,7 @@ Job_Lease :: struct {
 	gpu_lock:                               bool,
 	locks:                                  Job_Str,
 	granted:                                f64,
+	pid:                                    i64, // macOS: root of the job's process tree (0: none)
 }
 
 @(private = "file")
@@ -112,6 +122,12 @@ Job :: struct {
 	spark:        [60]f32, // cores, last 2 minutes
 	spark_head:   int,
 	alive:        bool,
+	// macOS: the lease's process tree
+	tree:         ^Proc_Tree,
+	tree_root:    i32,
+	tree_start:   u64, // the root's start time (µs), 0 until seen
+	life_base:    [2]u64, // tree CPU (ns) from before the grant
+	prev_e:       Maybe(u64), // energy counter (nJ) at the previous tick
 }
 
 @(private = "file")
@@ -144,19 +160,13 @@ Tracker :: struct {
 	leases:           [dynamic]Job_Lease,
 	state_mtime:      i64,
 	state_checked_ns: u64,
-	acc_busy_us:      f64,
-	acc_pkg_j:        f64,
-	acc_pkg_known:    bool,
-	acc_gpu_j:        [NV_MAX_DEVS]f64,
 	last_tick:        i64,
-	last_gpu_query:   i64,
 	last_persist:     i64,
 	last_retention:   i64,
 	jobs_dir:         string,
 	scratch:          Scratch,
-	procs_buf:        []Nv_Process_Info,
-	putil_buf:        []Nv_Process_Util,
 	restored:         bool,
+	using os:         Tracker_Os, // jobs_os_linux.odin, jobs_os_darwin.odin
 }
 
 tracker_init :: proc(t: ^Tracker, cfg: ^Config, col: ^Collector) -> bool {
@@ -166,11 +176,20 @@ tracker_init :: proc(t: ^Tracker, cfg: ^Config, col: ^Collector) -> bool {
 		return false
 	}
 	t^ = Tracker {
-		cfg       = cfg,
-		jobs_dir  = dir,
-		scratch   = scratch_make(),
-		procs_buf = make([]Nv_Process_Info, 256),
-		putil_buf = make([]Nv_Process_Util, 256),
+		cfg      = cfg,
+		jobs_dir = dir,
+		scratch  = scratch_make(),
+	}
+	when IS_LINUX {
+		t.procs_buf = make([]Nv_Process_Info, 256)
+		t.putil_buf = make([]Nv_Process_Util, 256)
+	} else {
+		t.tb_num, t.tb_den = 1, 1
+		tb: Timebase_Info
+		if mach_timebase_info(&tb) == 0 && tb.denom > 0 {
+			t.tb_num = u64(tb.numer)
+			t.tb_den = u64(tb.denom)
+		}
 	}
 	return true
 }
@@ -179,14 +198,18 @@ tracker_destroy :: proc(t: ^Tracker) {
 	job_persist(t, now())
 	for j in t.jobs {
 		job_flush_block(t, j)
-		job_close(j)
-		free(j)
+		job_free(j)
 	}
 	delete(t.jobs)
 	delete(t.leases)
 	scratch_destroy(&t.scratch)
-	delete(t.procs_buf)
-	delete(t.putil_buf)
+	when IS_LINUX {
+		delete(t.procs_buf)
+		delete(t.putil_buf)
+	} else {
+		delete(t.raw)
+		delete(t.procs)
+	}
 	delete(t.jobs_dir)
 }
 
@@ -227,6 +250,8 @@ refresh_leases :: proc(t: ^Tracker, force: bool) {
 		l.cores = jnum(o, "cores")
 		l.mem = jnum(o, "mem")
 		l.granted = jnum(o, "granted")
+		pid := jnum(o, "pid")
+		l.pid = pid >= 1 && pid <= f64(max(i32)) ? i64(pid) : 0
 		if lk, okl := o["locks"]; okl {
 			if la, okla := lk.(json.Array); okla {
 				lb: [96]u8
@@ -353,6 +378,16 @@ open_fds :: proc(j: ^Job, cdir: string) {
 }
 
 @(private = "file")
+job_free :: proc(j: ^Job) {
+	job_close(j)
+	if j.tree != nil {
+		proc_tree_destroy(j.tree)
+		free(j.tree)
+	}
+	free(j)
+}
+
+@(private = "file")
 job_close :: proc(j: ^Job) {
 	for &fd in j.fds {
 		if fd >= 0 {
@@ -366,6 +401,19 @@ job_close :: proc(j: ^Job) {
 
 // Called every daemon tick (1 s); samples jobs every 2 s.
 tracker_tick :: proc(t: ^Tracker, now: i64, col: ^Collector) {
+	when IS_LINUX {
+		tick_cgroups(t, now, col)
+	} else {
+		if now %% JOB_INTERVAL != 0 do return
+		t.restored = true
+		tick_trees(t, now)
+	}
+	end_tick(t, now)
+}
+
+when IS_LINUX {
+@(private = "file")
+tick_cgroups :: proc(t: ^Tracker, now: i64, col: ^Collector) {
 	sh := &col.shared
 	t.acc_busy_us += sh.busy_us
 	if w, ok := sh.pkg_w.?; ok {
@@ -421,14 +469,21 @@ tracker_tick :: proc(t: ^Tracker, now: i64, col: ^Collector) {
 	t.acc_pkg_j = 0
 	t.acc_pkg_known = false
 	t.acc_gpu_j = {}
-	// finished jobs: cgroup gone
+}
+}
+
+// Drop finished jobs (summary line), persist and apply retention.
+@(private = "file")
+end_tick :: proc(t: ^Tracker, now: i64) {
+	if now %% JOB_INTERVAL != 0 do return
+	// finished jobs: cgroup (or process tree) gone
 	i := 0
 	for i < len(t.jobs) {
 		j := t.jobs[i]
 		if !j.alive && now - j.last_seen > 10 {
 			job_finish(t, j, now)
 			unordered_remove(&t.jobs, i)
-			free(j)
+			job_free(j)
 		} else {
 			i += 1
 		}
@@ -468,42 +523,14 @@ sample_job :: proc(t: ^Tracker, j: ^Job, now_ns: u64) {
 		return
 	}
 	j.last_seen = now
-	cs := px_cpu_stat(cpu_text)
-	if j.cpu_base == nil do j.cpu_base = cs
-	if p, okp := j.prev_cpu.?; okp && dt > 0 {
-		d := f64(sat_sub(cs.usage_us, p.usage_us))
-		j.cpu_delta_us = d
-		cores := d / 1e6 / dt
-		job_record(t, j, now, S_CPU, round_i64(cores * 100))
-		job_record(t, j, now, S_CPU_SYS, round_i64(f64(sat_sub(cs.system_us, p.system_us)) / 1e6 / dt * 100))
-		j.cores_max = max(j.cores_max, cores)
-		j.hist[clamp_usize(roundf(cores * 4), 255)] += 1
-		j.spark[j.spark_head] = f32(cores)
-		j.spark_head = (j.spark_head + 1) % len(j.spark)
-	}
-	j.prev_cpu = cs
-	j.cpu = cs
+	record_cpu(t, j, now, dt, px_cpu_stat(cpu_text))
 	if m, ok := job_read_fd(j.fds[1], buf[:]); ok {
-		if cur, okv := px_u64(strings.trim(m, " \n")); okv {
-			job_record(t, j, now, S_MEM, i64(cur >> 20))
-			j.mem_sum += f64(cur)
-			j.mem_n += 1
-			j.mem_peak = max(j.mem_peak, cur)
-		}
+		if cur, okv := px_u64(strings.trim(m, " \n")); okv do record_mem(t, j, now, cur)
 	}
 	if m, ok := job_read_fd(j.fds[2], buf[:]); ok {
 		if pk, okv := px_u64(strings.trim(m, " \n")); okv do j.mem_peak = max(j.mem_peak, pk)
 	}
-	if m, ok := job_read_fd(j.fds[3], buf[:]); ok {
-		io := px_io_stat(m)
-		if j.io_base == nil do j.io_base = io
-		if p, okp := j.prev_io.?; okp && dt > 0 {
-			job_record(t, j, now, S_IO_R, sat_i64(sig(f64(sat_sub(io[0], p[0])) / 1024 / dt, 2)))
-			job_record(t, j, now, S_IO_W, sat_i64(sig(f64(sat_sub(io[1], p[1])) / 1024 / dt, 2)))
-		}
-		j.prev_io = io
-		j.io = io
-	}
+	if m, ok := job_read_fd(j.fds[3], buf[:]); ok do record_io(t, j, now, dt, px_io_stat(m))
 	for k in 0 ..< 3 {
 		text, ok := job_read_fd(j.fds[4 + k], buf[:])
 		if !ok do continue
@@ -520,6 +547,47 @@ sample_job :: proc(t: ^Tracker, j: ^Job, now_ns: u64) {
 	j.prev_ns = now_ns
 }
 
+// Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline.
+@(private = "file")
+record_cpu :: proc(t: ^Tracker, j: ^Job, now: i64, dt: f64, cs: Px_Cpu_Stat) {
+	if j.cpu_base == nil do j.cpu_base = cs
+	if p, okp := j.prev_cpu.?; okp && dt > 0 {
+		d := f64(sat_sub(cs.usage_us, p.usage_us))
+		j.cpu_delta_us = d
+		cores := d / 1e6 / dt
+		job_record(t, j, now, S_CPU, round_i64(cores * 100))
+		job_record(t, j, now, S_CPU_SYS, round_i64(f64(sat_sub(cs.system_us, p.system_us)) / 1e6 / dt * 100))
+		j.cores_max = max(j.cores_max, cores)
+		j.hist[clamp_usize(roundf(cores * 4), 255)] += 1
+		j.spark[j.spark_head] = f32(cores)
+		j.spark_head = (j.spark_head + 1) % len(j.spark)
+	}
+	j.prev_cpu = cs
+	j.cpu = cs
+}
+
+// Memory in use now (bytes): the mem series, average and peak.
+@(private = "file")
+record_mem :: proc(t: ^Tracker, j: ^Job, now: i64, cur: u64) {
+	job_record(t, j, now, S_MEM, i64(cur >> 20))
+	j.mem_sum += f64(cur)
+	j.mem_n += 1
+	j.mem_peak = max(j.mem_peak, cur)
+}
+
+// Cumulative disk bytes read and written: the io.r and io.w series.
+@(private = "file")
+record_io :: proc(t: ^Tracker, j: ^Job, now: i64, dt: f64, io: [2]u64) {
+	if j.io_base == nil do j.io_base = io
+	if p, okp := j.prev_io.?; okp && dt > 0 {
+		job_record(t, j, now, S_IO_R, sat_i64(sig(f64(sat_sub(io[0], p[0])) / 1024 / dt, 2)))
+		job_record(t, j, now, S_IO_W, sat_i64(sig(f64(sat_sub(io[1], p[1])) / 1024 / dt, 2)))
+	}
+	j.prev_io = io
+	j.io = io
+}
+
+when IS_LINUX {
 // Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup. NVML
 // per-process queries cost ~1.5 ms each, so they run every 10 s and the values
 // are held in between (also skipped when no job is running).
@@ -578,6 +646,8 @@ sample_gpu :: proc(t: ^Tracker, col: ^Collector, now: i64) {
 	}
 }
 
+}
+
 @(private = "file")
 job_of_pid :: proc(t: ^Tracker, pid: u32) -> (int, bool) {
 	b: [1024]u8
@@ -589,6 +659,173 @@ job_of_pid :: proc(t: ^Tracker, pid: u32) -> (int, bool) {
 		if j.alive && strings.contains(cg, str_get(&j.unit)) do return i, true
 	}
 	return 0, false
+}
+
+when IS_MACOS {
+// ------------------------------------------------------------ macOS trees
+
+// The process table: one KERN_PROC_ALL snapshot, sorted by ppid. struct
+// kinfo_proc (LP64, arm64 and x86_64) is 648 bytes; kp_proc.p_starttime
+// (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
+@(private = "file")
+table_load :: proc(t: ^Tracker) -> bool {
+	KP :: 648
+	clear(&t.procs)
+	mib := [3]c.int{1, 14, 0} // CTL_KERN, KERN_PROC, KERN_PROC_ALL
+	for _ in 0 ..< 4 {
+		need: uint = 0
+		if len(t.raw) < 64 * KP {
+			if sysctl(raw_data(mib[:]), 3, nil, &need, nil, 0) != 0 do return false
+			resize(&t.raw, int(need + need / 4 + 16 * KP))
+		}
+		n := uint(len(t.raw))
+		if sysctl(raw_data(mib[:]), 3, raw_data(t.raw), &n, nil, 0) != 0 {
+			// ENOMEM: the table grew past the buffer
+			need = 0
+			if sysctl(raw_data(mib[:]), 3, nil, &need, nil, 0) != 0 do return false
+			resize(&t.raw, max(int(need + need / 4), len(t.raw) * 2))
+			continue
+		}
+		for i in 0 ..< int(n) / KP {
+			r := raw_data(t.raw[i * KP:])
+			sec := (^i64)(r)^
+			usec := (^i32)(r[8:])^
+			append(&t.procs, Proc_Entry{pid = (^i32)(r[40:])^, ppid = (^i32)(r[560:])^, start_us = u64(max(sec, 0)) * 1_000_000 + u64(max(usec, 0))})
+		}
+		proc_entries_sort(t.procs[:])
+		return true
+	}
+	return false
+}
+
+// proc_pid_rusage: v6 for energy, v4 before macOS 14.
+@(private = "file")
+tree_read_usage :: proc(ctx: rawptr, pid: i32) -> (Proc_Usage, bool) {
+	t := (^Tracker)(ctx)
+	ri: Rusage_V6
+	v6 := true
+	if proc_pid_rusage(c.int(pid), 6, &ri) != 0 {
+		v6 = false
+		if t.v6_ok || proc_pid_rusage(c.int(pid), 4, &ri) != 0 do return {}, false
+	}
+	if v6 do t.v6_ok = true
+	f := &ri.f
+	ns := proc(x, num, den: u64) -> u64 {return (x > max(u64) / num ? max(u64) : x * num) / den}
+	return Proc_Usage {
+			u = ns(f[0], t.tb_num, t.tb_den),
+			s = ns(f[1], t.tb_num, t.tb_den),
+			cu = ns(f[10], t.tb_num, t.tb_den),
+			cs = ns(f[11], t.tb_num, t.tb_den),
+			rd = f[16],
+			wr = f[17],
+			e = v6 ? f[40] : 0,
+			mem = f[7],
+			has_e = v6,
+		},
+		true
+}
+
+@(private = "file")
+job_of_lease :: proc(t: ^Tracker, id: string) -> ^Job {
+	for j in t.jobs do if str_get(&j.lease.id) == id do return j
+	return nil
+}
+
+@(private = "file")
+tree_unit :: proc(l: ^Job_Lease) -> string {
+	if l.run_unit.n > 0 do return str_get(&l.run_unit)
+	if l.unit.n > 0 do return str_get(&l.unit)
+	return tprintf("pid-%d", l.pid)
+}
+
+@(private = "file")
+sample_tree :: proc(t: ^Tracker, j: ^Job, now: i64, now_ns: u64) {
+	tr := j.tree
+	if j.tree_start == 0 {
+		for p in t.procs do if p.pid == j.tree_root do j.tree_start = p.start_us
+		if j.tree_start == 0 {
+			j.alive = false
+			return
+		}
+	}
+	if !proc_tree_sample(tr, t.procs[:], j.tree_root, j.tree_start, tree_read_usage, t) {
+		j.alive = false
+		return
+	}
+	j.last_seen = now
+	dt: f64 = j.prev_ns > 0 ? f64(now_ns - j.prev_ns) / 1e9 : 0
+	j.cpu_delta_us = 0
+	// a root older than the grant (hold --pid of a shell): its earlier CPU time
+	// is not the job's
+	if j.cpu_base == nil {
+		root_s := f64(j.tree_start) / 1e6
+		if j.lease.granted > 0 && root_s < j.lease.granted - 2 do j.life_base = {tr.u, tr.s}
+	}
+	cs: Px_Cpu_Stat
+	cs.user_us = sat_sub(tr.u, j.life_base[0]) / 1000
+	cs.system_us = sat_sub(tr.s, j.life_base[1]) / 1000
+	cs.usage_us = cs.user_us + cs.system_us
+	record_cpu(t, j, now, dt, cs)
+	record_mem(t, j, now, tr.mem)
+	record_io(t, j, now, dt, {tr.rd, tr.wr})
+	if tr.has_e {
+		if pe, ok := j.prev_e.?; ok && dt > 0 {
+			ej := f64(sat_sub(tr.e, pe)) / 1e9
+			j.e_cpu_j += ej
+			job_record(t, j, now, S_W, round_i64(ej / dt * 10))
+		}
+		j.prev_e = tr.e
+	}
+	j.prev_ns = now_ns
+}
+
+// Leases with a pid become jobs; each job's process tree is walked in one
+// process table snapshot.
+@(private = "file")
+tick_trees :: proc(t: ^Tracker, now: i64) {
+	refresh_leases(t, true)
+	for j in t.jobs do j.alive = false
+	want_new := false
+	for &l in t.leases {
+		if l.pid <= 0 do continue
+		j := job_of_lease(t, str_get(&l.id))
+		if j == nil {
+			want_new = true
+			continue
+		}
+		if i64(j.tree_root) != l.pid {
+			// the lease's pid changed (a restarted unit or pidfile): follow the
+			// new tree; the job's totals keep counting
+			j.tree_root = i32(l.pid)
+			j.tree_start = 0
+			clear(&j.tree.members)
+			str_set(&j.unit, tree_unit(&l))
+		}
+		j.alive = true
+	}
+	any := want_new
+	for j in t.jobs do any = any || j.alive
+	if !any || !table_load(t) do return
+	// a lease becomes a job once its process is seen (a lease whose process
+	// has ended is not tracked again)
+	if want_new {
+		for &l in t.leases {
+			if l.pid <= 0 || job_of_lease(t, str_get(&l.id)) != nil do continue
+			if len(t.jobs) >= MAX_JOBS do break
+			seen := false
+			for p in t.procs do seen = seen || i64(p.pid) == l.pid
+			if !seen do continue
+			j := job_new(l, now)
+			str_set(&j.unit, tree_unit(&l))
+			j.tree = new(Proc_Tree)
+			j.tree_root = i32(l.pid)
+			append(&t.jobs, j)
+			job_restore(t, j)
+		}
+	}
+	now_ns := mono_ns()
+	for j in t.jobs do if j.alive do sample_tree(t, j, now, now_ns)
+}
 }
 
 @(private = "file")
@@ -764,7 +1001,9 @@ tracker_write_json :: proc(t: ^Tracker, out: ^Buf, since: i64) {
 	}
 	buf_string(out, "],\"done\":[")
 	if since > 0 do append_summaries(t.jobs_dir, since, out)
-	buf_string(out, "]}")
+	// agent-coord is optional: say whether its state file exists
+	_, found := mtime_ns(tprintf("%s/state.json", t.cfg.agent_coord_dir))
+	buf_string(out, found ? "],\"agent_coord\":true}" : "],\"agent_coord\":false}")
 }
 
 // Series of one job (by lease id or unit) as a query result.
@@ -975,12 +1214,17 @@ common_json :: proc(b: ^Buf, j: ^Job, now: i64) {
 	kv(b, "mem_avg", fmt_float(j.mem_n > 0 ? j.mem_sum / f64(j.mem_n) : 0, 0))
 	kv(b, "io_r", tprintf("%d", j.io[0]))
 	kv(b, "io_w", tprintf("%d", j.io[1]))
-	kv(b, "psi_cpu_s", fmt_float(f64(j.psi_us[0]) / 1e6, 1))
-	kv(b, "psi_mem_s", fmt_float(f64(j.psi_us[1]) / 1e6, 1))
-	kv(b, "psi_io_s", fmt_float(f64(j.psi_us[2]) / 1e6, 1))
-	kv(b, "vram_peak", tprintf("%d", j.vram_peak))
-	kv(b, "sm_avg", fmt_float(j.sm_n > 0 ? j.sm_sum / f64(j.sm_n) : 0, 1))
-	kv(b, "gpu_active_s", fmt_float(j.gpu_active_s, 0))
+	if j.tree != nil {
+		// macOS process trees: no pressure, no per-process GPU
+		buf_string(b, ",\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null,\"sm_avg\":null,\"gpu_active_s\":null")
+	} else {
+		kv(b, "psi_cpu_s", fmt_float(f64(j.psi_us[0]) / 1e6, 1))
+		kv(b, "psi_mem_s", fmt_float(f64(j.psi_us[1]) / 1e6, 1))
+		kv(b, "psi_io_s", fmt_float(f64(j.psi_us[2]) / 1e6, 1))
+		kv(b, "vram_peak", tprintf("%d", j.vram_peak))
+		kv(b, "sm_avg", fmt_float(j.sm_n > 0 ? j.sm_sum / f64(j.sm_n) : 0, 1))
+		kv(b, "gpu_active_s", fmt_float(j.gpu_active_s, 0))
+	}
 	kv(b, "e_cpu_wh", fmt_float(j.e_cpu_j / 3600, 3))
 	kv(b, "e_gpu_wh", fmt_float(j.e_gpu_j / 3600, 3))
 	kv(b, "e_wh", fmt_float((j.e_cpu_j + j.e_gpu_j) / 3600, 3))

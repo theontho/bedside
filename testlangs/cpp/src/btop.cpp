@@ -1969,7 +1969,7 @@ void net_box(App& app, Rect r) {
             else ts_tx = ts_tx.value_or(0) + v;
         }
         if (ts_rx || ts_tx) {
-            std::string t = fmtc(80, "tailscale ▼{} ▲{}", rate_str(ts_rx.value_or(0)), rate_str(ts_tx.value_or(0)));
+            std::string t = fmtc(80, "{} ▼{} ▲{}", vpn_label(), rate_str(ts_rx.value_or(0)), rate_str(ts_tx.value_or(0)));
             if (!bare) tag_r(s, r, r.w - 1, r.h - 1, col, {{t, gtext()}}, true);
         }
     }

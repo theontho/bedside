@@ -256,7 +256,7 @@ func New(cfg *config.Config) (*Daemon, error) {
 			d.plug = p
 		}
 	}
-	if sys.IsLinux && cfg.Jobs {
+	if cfg.Jobs {
 		t, err := jobs.NewTracker(cfg, d.col)
 		if err != nil {
 			return nil, err
@@ -301,6 +301,8 @@ func (d *Daemon) buildInfo() {
 	b.String("baseline_watts=" + sys.ZF(d.cfg.BaselineWatts, -1) + "\npsu_efficiency=" + sys.ZF(d.cfg.PsuEfficiency, -1) + "\n")
 	if d.jobs != nil {
 		b.String("jobs=1\n")
+	} else {
+		b.String("jobs=0\n")
 	}
 	if d.procs != nil {
 		b.String("procs=" + d.procs.KeysText() + "\n")

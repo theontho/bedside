@@ -1206,6 +1206,8 @@ const char *app_cached_label(app_t *app, char *buf, size_t cap) {
 
 uint8_t g_privacy = 0;
 
+const char *vpn_label(void) { return g_privacy >= 2 ? "vpn" : "tailscale"; }
+
 const char *masked(char *buf, size_t cap, uint8_t level, const char *prefix, size_t n, const char *real) {
     if (g_privacy < level) return real;
     const char *m = fmtb(buf, cap, "%s%zu", prefix, n);
@@ -1399,6 +1401,8 @@ void app_draw(app_t *app) {
         app->jobs.price = info_num(&app->info, "price_per_kwh");
         const char *cur = info_get(&app->info, "currency");
         app->jobs.currency = cur ? cur : "$";
+        const char *os = info_get(&app->info, "os");
+        app->jobs.macos = os && !strcmp(os, "macos");
         char lb[96];
         const char *lm = app_loading_msg(app, lb, sizeof lb);
         if (lm && app->connecting) {
@@ -1406,7 +1410,10 @@ void app_draw(app_t *app) {
             scr_text(s, 0, 2, lm, st_dim(), s->w);
             return;
         }
-        int tracked = !info_get(&app->info, "host") ? -1 : info_get(&app->info, "jobs") != NULL;
+        /* jobs=1: tracked; jobs=0: off in its config */
+        const char *jv = info_get(&app->info, "jobs");
+        app->jobs.off = jv && !strcmp(jv, "0");
+        int tracked = !info_get(&app->info, "host") ? -1 : jv && !strcmp(jv, "1");
         jobs_draw(&app->jobs, s, app_host_name(app), app->has_conn, tracked);
         /* its footer, when drawn, starts with "j back" */
         if (s->w >= 6) {

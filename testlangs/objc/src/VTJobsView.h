@@ -22,6 +22,11 @@ NS_ASSUME_NONNULL_BEGIN
     uint64_t last_req_ns;
     int64_t cached_at; // when a restored answer was saved; 0 when fresh
     double price;      // vnil() when unknown
+    BOOL macos;        // jobs are process trees: measured energy, no pressure or per-process GPU
+    BOOL off;          // the daemon's config turns job tracking off (info jobs=0)
+    // the answer says agent-coord's state.json is missing (agent_coord false;
+    // an older daemon does not say, and counts as found)
+    BOOL noAgentCoord;
 }
 @property(nonatomic, readonly) NSArray<VTJobsViewRow *> *live, *done;
 @property(nonatomic, readonly) BOOL have;

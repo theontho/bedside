@@ -124,14 +124,18 @@ proc draw*(app: App) =
   if app.showJobs:
     app.jobs.price = app.info.num("price_per_kwh")
     app.jobs.currency = app.info.getOr("currency", "$")
+    app.jobs.macos = app.info.getOr("os", "") == "macos"
     let lm = app.loadingMsg()
     if lm.len > 0 and app.connecting:
       discard s.text(0, 0, app.hostName(), stBold, s.w)
       discard s.text(0, 2, lm, stDim, s.w)
       return
-    # the daemon advertises job tracking with jobs=1 (Linux cgroups only);
-    # only judge once the host's info has arrived
-    let tracked = if not app.info.has("host"): -1 elif app.info.has("jobs"): 1 else: 0
+    # the daemon advertises job tracking with jobs=1 (Linux and macOS;
+    # jobs=0: off in its config); only judge once the host's info has arrived
+    var jok: bool
+    let jv = app.info.get("jobs", jok)
+    app.jobs.off = jok and jv == "0"
+    let tracked = if not app.info.has("host"): -1 elif jok and jv == "1": 1 else: 0
     app.jobs.draw(s, app.hostName(), app.hasConn, tracked)
     # its footer, when drawn, starts with "j back"
     if s.w >= 6:

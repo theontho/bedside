@@ -314,7 +314,7 @@ static void build_info(daemon_t *d) {
         buf_printf(b, "price_per_kwh=%s\ncurrency=%s\n", zfmt(t1, sizeof t1, d->cfg->price_per_kwh, -1), d->cfg->currency);
     buf_printf(b, "baseline_watts=%s\npsu_efficiency=%s\n", zfmt(t1, sizeof t1, d->cfg->baseline_watts, -1),
                zfmt(t2, sizeof t2, d->cfg->psu_efficiency, -1));
-    if (d->jobs) buf_cstr(b, "jobs=1\n");
+    buf_cstr(b, d->jobs ? "jobs=1\n" : "jobs=0\n");
     char kb[64];
     pscanner_keys_text(d->procs, kb, sizeof kb);
     buf_printf(b, "procs=%s\n", kb);
@@ -674,7 +674,7 @@ int daemon_main(config_t *cfg) {
     d->col = collector_new(&d->reg);
     d->procs = pscanner_new();
     if (cfg->plug.url[0]) d->plug = plug_new(&cfg->plug, &d->reg);
-    if (IS_LINUX && cfg->jobs) d->jobs = tracker_new(cfg, d->col);
+    if (cfg->jobs) d->jobs = tracker_new(cfg, d->col);
     eprint("vitals: daemon on %s: %zu series, data in %s, socket %s\n", d->host, d->reg.n, cfg->data_dir, cfg->socket);
     int rc = run(d);
     if (rc == 0)

@@ -42,7 +42,19 @@ Jobs_View :: struct {
 	cached_at:   i64,
 	price:       Maybe(f64),
 	currency:    string,
+	macos:       bool, // jobs are process trees: measured energy, no pressure or per-process GPU
+	off:         bool, // the daemon's config turns job tracking off (info jobs=0)
+	// the answer says agent-coord's state.json is missing (agent_coord false;
+	// an older daemon does not say, and counts as found)
+	no_agent_coord: bool,
 }
+
+// job tracking is off in the daemon's config
+JOBS_MSG_OFF :: "job tracking is off on this host (jobs = false in its vitals config)"
+// the daemon predates job tracking on this OS (no `jobs` info key)
+JOBS_MSG_OLD :: "this host's vitals daemon does not track agent-coord jobs (an older version)"
+// no agent-coord state on the host: agent-coord is optional
+JOBS_MSG_NO_AGENT_COORD :: "agent-coord not found on this host (no state.json): no jobs to track"
 
 jobs_init :: proc(v: ^Jobs_View) {
 	mem.dynamic_arena_init(&v.arena)
@@ -94,6 +106,8 @@ jobs_parse :: proc(v: ^Jobs_View, payload: []u8) {
 	if err != .None do return
 	obj, ok := val.(json.Object)
 	if !ok do return
+	ac, isb := obj["agent_coord"].(json.Boolean)
+	v.no_agent_coord = isb && !ac
 	v.n_live = fill(&v.live, obj["live"])
 	v.n_done = fill(&v.done, obj["done"])
 	// most recent first; live jobs by power
@@ -181,8 +195,14 @@ cost_str :: proc(v: ^Jobs_View, wh: f64) -> string {
 	return tprintf(" %s%s", v.currency, ff(wh / 1000 * p, 2))
 }
 
+@(private = "file")
+w_str :: proc(w: Maybe(f64)) -> string {
+	x, ok := w.?
+	return ok ? watts_str(x) : "n/a"
+}
+
 // tracked: nil while the host's info is unknown, false when its daemon does
-// not track agent-coord jobs (e.g. macOS, no cgroups).
+// not track agent-coord jobs (jobs = false, or an older daemon).
 jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, tracked: Maybe(bool)) {
 	y := 0
 	scr_text(s, 0, y, host, ST_BOLD, s.w)
@@ -203,7 +223,7 @@ jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, trac
 		return
 	}
 	if !tr {
-		scr_text(s, 0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", ST_DIM, s.w)
+		scr_text(s, 0, y + 1, v.off ? JOBS_MSG_OFF : JOBS_MSG_OLD, ST_DIM, s.w)
 		return
 	}
 	if !v.have {
@@ -216,7 +236,7 @@ jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, trac
 	scr_text(s, 2, y, tprintf(" running %d ", v.n_live), ST_BOLD, w)
 	y += 1
 	if v.n_live == 0 {
-		scr_text(s, 0, y, "no agent-coord jobs running", ST_DIM, w)
+		scr_text(s, 0, y, v.no_agent_coord ? JOBS_MSG_NO_AGENT_COORD : "no agent-coord jobs running", ST_DIM, w)
 		y += 1
 	}
 	name_w := min(28, w / 4)
@@ -253,7 +273,7 @@ jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, trac
 			g := tprintf("GPU %s%% %s", ff(or0(r.sm), 0), human(or0(r.vram) * 1024 * 1024, ""))
 			x += scr_text(s, x, y, g, pct_color(r.sm), max(w - x, 0)) + 2
 		}
-		pw := tprintf("%s %sWh%s", watts_str(or0(r.watts)), ff(r.e_wh, 1), cost_str(v, r.e_wh))
+		pw := tprintf("%s %sWh%s", w_str(r.watts), ff(r.e_wh, 1), cost_str(v, r.e_wh))
 		if w > x + len(pw) do scr_text(s, w - len(pw), y, pw, st_fgc(.Yellow), len(pw))
 		else do scr_text(s, x, y, pw, st_fgc(.Yellow), max(w - x, 0))
 		y += 1
@@ -273,5 +293,5 @@ jobs_draw :: proc(v: ^Jobs_View, s: ^Screen, host: string, connected: bool, trac
 		scr_text(s, name_w + 1, y, line, over ? st_fgc(.Yellow) : ST_DIM, max(w - (name_w + 1), 0))
 		y += 1
 	}
-	scr_text(s, 0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", ST_DIM, w)
+	scr_text(s, 0, s.h - 1, v.macos ? "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a" : "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", ST_DIM, w)
 }

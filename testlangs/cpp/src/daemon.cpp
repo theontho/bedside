@@ -292,7 +292,7 @@ void Daemon::build_info() {
     col_->info(info_);
     if (cfg_.price_per_kwh) info_ += std::format("price_per_kwh={}\ncurrency={}\n", zfmt(*cfg_.price_per_kwh), cfg_.currency);
     info_ += std::format("baseline_watts={}\npsu_efficiency={}\n", zfmt(cfg_.baseline_watts), zfmt(cfg_.psu_efficiency));
-    if (jobs_) info_ += "jobs=1\n";
+    info_ += jobs_ ? "jobs=1\n" : "jobs=0\n";
     info_ += std::format("procs={}\n", procs_.keys_text());
 }
 
@@ -597,7 +597,7 @@ int daemon_main(Config& cfg) {
     std::unique_ptr<Plug> plug;
     if (!cfg.plug.url.empty()) plug = Plug::make(cfg.plug, d.reg());
     std::unique_ptr<Tracker> jobs;
-    if (kLinux && cfg.jobs) jobs = make_tracker(cfg, colr);
+    if (cfg.jobs) jobs = make_tracker(cfg, colr);
     d.attach(std::move(*col), std::move(plug), std::move(jobs));
     eprint("vitals: daemon on {}: {} series, data in {}, socket {}\n", d.host(), d.reg().size(), cfg.data_dir, cfg.socket);
     auto rc = d.run();

@@ -95,3 +95,12 @@ def append_summaries(d: str, since: int, out: bytearray) -> None:
                 out.append(0x2C)
             first = False
             out += line
+
+
+# Why there are no jobs, as the TUI jobs view and `vitals jobs` say it.
+MSG_OFF = "job tracking is off on this host (jobs = false in its vitals config)"
+"""Job tracking is off in the daemon's config."""
+MSG_OLD = "this host's vitals daemon does not track agent-coord jobs (an older version)"
+"""The daemon predates job tracking on this OS (no `jobs` info key)."""
+MSG_NO_AGENT_COORD = "agent-coord not found on this host (no state.json): no jobs to track"
+"""No agent-coord state on the host: agent-coord is optional."""

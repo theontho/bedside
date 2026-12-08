@@ -603,11 +603,28 @@ TEST(tui_jobs_untracked_host_says_so) {
     v.have = true;
     scr_clear(&s);
     jobs_draw(&v, &s, "mac", true, 0);
-    CHECK(screen_has(&s, "does not track agent-coord jobs"));
+    CHECK(screen_has(&s, "does not track agent-coord jobs (an older version)"));
     CHECK(!screen_has(&s, "no agent-coord jobs running"));
+    v.off = true;
+    scr_clear(&s);
+    jobs_draw(&v, &s, "mac", true, 0);
+    CHECK(screen_has(&s, "job tracking is off on this host"));
+    v.off = false;
     scr_clear(&s);
     jobs_draw(&v, &s, "mac", true, -1);
     CHECK(screen_has(&s, "loading"));
+    scr_clear(&s);
+    jobs_draw(&v, &s, "gpu-box", true, 1);
+    CHECK(screen_has(&s, "no agent-coord jobs running"));
+    /* no state.json: agent-coord is not installed (an answer without the key: found) */
+    const char na[] = "{\"live\":[],\"done\":[],\"agent_coord\":false}";
+    jobs_on_jobs(&v, (const uint8_t *)na, sizeof na - 1);
+    scr_clear(&s);
+    jobs_draw(&v, &s, "gpu-box", true, 1);
+    CHECK(screen_has(&s, "agent-coord not found on this host"));
+    CHECK(!screen_has(&s, "no agent-coord jobs running"));
+    const char old[] = "{\"live\":[],\"done\":[]}";
+    jobs_on_jobs(&v, (const uint8_t *)old, sizeof old - 1);
     scr_clear(&s);
     jobs_draw(&v, &s, "gpu-box", true, 1);
     CHECK(screen_has(&s, "no agent-coord jobs running"));
@@ -643,6 +660,42 @@ TEST(tui_ucut_cuts_labels_on_codepoint_boundaries) {
     CHECK_EQ(ucut("\xe2\x82\xac\xe2\x82\xac\xe2\x82\xac", 9, 2), 6);
     CHECK_EQ(ucut("\xe2\x82\xac", 3, 9), 3);
     CHECK_EQ(ucut("a\xe2\x82", 3, 3), 1);
+}
+
+TEST(tui_privacy_2_shows_the_tailnet_traffic_as_vpn) {
+    app_t *app = fake_app(false);
+    /* add a tailnet interface beside eno1 */
+    size_t n = app->dir.n;
+    char **names = xcalloc(n + 2, sizeof *names);
+    for (size_t i = 0; i < n; i++) names[i] = xstrdup(app->dir.names[i].p);
+    names[n] = xstrdup("n.tailscale0.rx");
+    names[n + 1] = xstrdup("n.tailscale0.tx");
+    dir_reset(&app->dir, n + 2);
+    for (size_t i = 0; i < n + 2; i++) {
+        dir_set(&app->dir, i, names[i], strlen(names[i]), 1);
+        app->dir.vals[i] = (int64_t)(10 + (i * 37) % 90);
+        free(names[i]);
+    }
+    free(names);
+    dir_index(&app->dir);
+    tracks_sync(&app->tracks, &app->dir);
+    const char *info = "host=gpu-box\nos=linux\njobs=1\ncpu=Ryzen 5 5600X 6-Core\ncores=12\nboot=1700000000\ngpu.g0=RTX 3090\n"
+                       "if.eno1=ether\naddr.eno1=192.168.1.5\nfs.root.dev=nvme0n1\nfs.models.dev=sda\nif.tailscale0=tailscale\n";
+    info_set(&app->info, info, strlen(info));
+    scr_resize(&app->scr, 200, 55);
+    for (int sty = 0; sty < 2; sty++) {
+        app->style = sty ? STYLE_CLASSIC : STYLE_BTOP;
+        app->layout.valid = false;
+        for (uint8_t lvl = 0; lvl < 3; lvl++) {
+            g_privacy = lvl;
+            scr_clear(&app->scr);
+            app_draw(app);
+            CHECK(screen_has(&app->scr, "tailscale") == (lvl < 2));
+            CHECK(screen_has(&app->scr, "vpn ▼") == (lvl >= 2));
+        }
+    }
+    g_privacy = 0;
+    free_app(app);
 }
 
 TEST(tui_privacy_modes_hide_names_then_hardware) {

@@ -1747,7 +1747,7 @@ net_box :: proc(app: ^App, r: Rect) {
 			else do ts_tx = or0(ts_tx) + v
 		}
 		if ts_rx != nil || ts_tx != nil {
-			t := tprintf("tailscale ▼%s ▲%s", rate_str(or0(ts_rx)), rate_str(or0(ts_tx)))
+			t := tprintf("%s ▼%s ▲%s", vpn_label(), rate_str(or0(ts_rx)), rate_str(or0(ts_tx)))
 			if !bare do tag_r(s, r, r.w - 1, r.h - 1, col, {{t, gtext()}}, true)
 		}
 	}

@@ -347,7 +347,7 @@ pub const Daemon = struct {
         d.db.sync_every_ns = @as(u64, cfg.fsync_seconds) * std.time.ns_per_s;
         d.col = try collect.Collector.init(gpa, &d.reg);
         if (cfg.plug.url.len > 0) d.plug = plug_mod.Plug.init(gpa, cfg.plug, &d.reg) catch null;
-        if (sys.is_linux and cfg.jobs) d.jobs = try jobs_mod.Tracker.init(gpa, cfg, &d.col);
+        if (cfg.jobs) d.jobs = try jobs_mod.Tracker.init(gpa, cfg, &d.col);
     }
 
     pub fn deinit(d: *Daemon) void {
@@ -372,7 +372,7 @@ pub const Daemon = struct {
         try d.col.info(&d.info);
         if (d.cfg.price_per_kwh) |p| try d.info.bytes(try std.fmt.bufPrint(&tmp, "price_per_kwh={d}\ncurrency={s}\n", .{ p, d.cfg.currency }));
         try d.info.bytes(try std.fmt.bufPrint(&tmp, "baseline_watts={d}\npsu_efficiency={d}\n", .{ d.cfg.baseline_watts, d.cfg.psu_efficiency }));
-        if (d.jobs != null) try d.info.bytes("jobs=1\n");
+        try d.info.bytes(if (d.jobs != null) "jobs=1\n" else "jobs=0\n");
         var kb: [64]u8 = undefined;
         try d.info.bytes(try std.fmt.bufPrint(&tmp, "procs={s}\n", .{d.procs.keysText(&kb)}));
     }

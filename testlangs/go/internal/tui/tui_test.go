@@ -493,9 +493,16 @@ func TestJobsUntracked(t *testing.T) {
 	v.have = true
 	s.Clear()
 	v.draw(&s, "mac", true, 0)
-	if !screenHas(&s, "does not track agent-coord jobs") || screenHas(&s, "no agent-coord jobs running") {
+	if !screenHas(&s, "does not track agent-coord jobs (an older version)") || screenHas(&s, "no agent-coord jobs running") {
 		t.Error("untracked")
 	}
+	v.off = true
+	s.Clear()
+	v.draw(&s, "mac", true, 0)
+	if !screenHas(&s, "job tracking is off on this host") {
+		t.Error("off")
+	}
+	v.off = false
 	s.Clear()
 	v.draw(&s, "mac", true, -1)
 	if !screenHas(&s, "loading") {
@@ -505,6 +512,46 @@ func TestJobsUntracked(t *testing.T) {
 	v.draw(&s, "gpu-box", true, 1)
 	if !screenHas(&s, "no agent-coord jobs running") {
 		t.Error("tracked")
+	}
+	// no state.json: agent-coord is not installed (an answer without the key: found)
+	v.onJobs([]byte(`{"live":[],"done":[],"agent_coord":false}`))
+	s.Clear()
+	v.draw(&s, "gpu-box", true, 1)
+	if !screenHas(&s, "agent-coord not found on this host") || screenHas(&s, "no agent-coord jobs running") {
+		t.Error("no agent-coord")
+	}
+	v.onJobs([]byte(`{"live":[],"done":[]}`))
+	s.Clear()
+	v.draw(&s, "gpu-box", true, 1)
+	if !screenHas(&s, "no agent-coord jobs running") {
+		t.Error("older daemon answer")
+	}
+}
+
+func TestPrivacy2ShowsTailnetTrafficAsVpn(t *testing.T) {
+	a := fakeApp(false)
+	defer func() { privacy = 0 }()
+	// add a tailnet interface beside eno1
+	names := append([]string{}, a.dir.names...)
+	names = append(names, "n.tailscale0.rx", "n.tailscale0.tx")
+	a.dir.reset(len(names))
+	for i, n := range names {
+		a.dir.set(i, n, 1)
+		a.dir.vals[i] = int64(10 + (i*37)%90)
+	}
+	a.tracks.sync(a.dir.names)
+	a.info.set([]byte("host=gpu-box\nos=linux\njobs=1\ncpu=Ryzen 5 5600X 6-Core\ncores=12\nboot=1700000000\ngpu.g0=RTX 3090\nif.eno1=ether\naddr.eno1=192.168.1.5\nfs.root.dev=nvme0n1\nfs.models.dev=sda\nif.tailscale0=tailscale\n"))
+	a.scr.Resize(200, 55)
+	for _, sty := range []styleKind{styleBtop, styleClassic} {
+		a.style = sty
+		for lvl := 0; lvl < 3; lvl++ {
+			privacy = lvl
+			a.scr.Clear()
+			a.draw()
+			if screenHas(&a.scr, "tailscale") != (lvl < 2) || screenHas(&a.scr, "vpn ▼") != (lvl >= 2) {
+				t.Errorf("style %v privacy %d", sty, lvl)
+			}
+		}
 	}
 }
 
