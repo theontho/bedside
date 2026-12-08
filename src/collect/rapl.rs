@@ -60,6 +60,7 @@ impl Helper {
 
     /// One line (trimmed), waiting at most 500 ms for each read.
     fn read_line(&mut self) -> Option<String> {
+        let deadline = crate::sys::mono_ns() + 500_000_000;
         loop {
             if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = self.pending.drain(..=nl).collect();
@@ -69,14 +70,28 @@ impl Helper {
             if self.pending.len() >= 128 {
                 return None;
             }
+            let rem_ns = deadline.saturating_sub(crate::sys::mono_ns());
+            if rem_ns == 0 {
+                return None;
+            }
+            let timeout_ms = rem_ns.div_ceil(1_000_000).min(500) as libc::c_int;
             let mut pfd = libc::pollfd { fd: self.from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: pfd is one valid pollfd.
-            if unsafe { libc::poll(&mut pfd, 1, 500) } <= 0 {
+            let pr = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if pr < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return None;
+            }
+            if pr == 0 {
                 return None;
             }
             let mut b = [0u8; 128];
             match self.from.read(&mut b) {
-                Ok(0) | Err(_) => return None,
+                Ok(0) => return None,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return None,
                 Ok(k) => self.pending.extend_from_slice(&b[..k]),
             }
         }
@@ -232,5 +247,44 @@ impl Drop for Rapl {
         if let Some(h) = self.helper.take() {
             h.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[test]
+    fn helper_protocol_and_clean_shutdown() {
+        let dir = std::env::temp_dir().join(format!("vitals-rapl-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = write_script(
+            &dir,
+            "fake-rapl",
+            "#!/bin/sh\necho 1000000\nwhile read -r line; do\n  echo \"2000000 500000 10000000 10000000\"\ndone\n",
+        );
+
+        let mut r = Rapl::new_inactive();
+        assert!(r.try_helper(&script));
+        assert_eq!(r.mode, Mode::Helper);
+        assert!(!r.legacy);
+        let pid = r.helper.as_ref().unwrap().child.id() as libc::pid_t;
+        let _ = r.watts(1_000_000_000);
+        let w = r.watts(2_000_000_000);
+        assert_eq!(w[0], Some(0.0));
+        drop(r);
+        // Helper must be reaped and gone after Drop.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
