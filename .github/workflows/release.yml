@@ -1,0 +1,130 @@
+name: release
+
+# Builds vitals for macOS and Linux and publishes a GitHub release when a
+# v* tag is pushed. Run it by hand (workflow_dispatch) to build and package
+# without publishing.
+#
+# No musl/static Linux build: the GPU collector dlopen()s libnvidia-ml.so.1
+# (src/collect/nvml.rs), which a statically linked musl binary cannot do. The
+# Linux builds run on Ubuntu 22.04 so they need glibc 2.35 or newer, not the
+# newest runner's glibc.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin # cross-compiled on the arm64 runner
+            os: macos-15
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.96.1
+          targets: ${{ matrix.target }}
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag=${GITHUB_REF_NAME#v}
+            if [[ "$tag" != "$crate" ]]; then
+              echo "::error::tag v$tag does not match Cargo.toml version $crate"
+              exit 1
+            fi
+          fi
+          echo "version=$crate" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: cargo build --locked --release --target ${{ matrix.target }}
+      - name: Smoke test
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin=target/$TARGET/release/vitals
+          file "$bin"
+          run=()
+          if [[ "$TARGET" == x86_64-apple-darwin ]]; then
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              run=(arch -x86_64)
+            else
+              echo "no Rosetta on this runner; skipping the x86_64 run"
+              exit 0
+            fi
+          fi
+          ${run[@]+"${run[@]}"} "$bin" --version
+          ${run[@]+"${run[@]}"} "$bin" --help > /dev/null
+          ${run[@]+"${run[@]}"} "$bin" bench-sample -n 3
+      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          name=vitals-$VERSION-$TARGET
+          mkdir -p "dist/$name"
+          install -m 0755 "target/$TARGET/release/vitals" "dist/$name/vitals"
+          cp README.md LICENSE INSTALL.md "dist/$name/"
+          cp -R contrib "dist/$name/contrib"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          tar -tzvf "dist/$name.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vitals-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum -- *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          notes=.github/release-notes/$TAG.md
+          if [ -f "$notes" ]; then
+            set -- --notes-file "$notes"
+          else
+            set -- --generate-notes
+          fi
+          gh release create "$TAG" --verify-tag --title "vitals $TAG" "$@" \
+            dist/*.tar.gz dist/SHA256SUMS
