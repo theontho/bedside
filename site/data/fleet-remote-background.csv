@@ -1,0 +1,6 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+nas,no-client,300,7.65,4.53,11.30,434,422,469,python3.13 92%; chrome-headless-shell 41%; node 29%; pi 27%; modkit 10%; pwsh 4%; VerifyBamID 3%; rex 0%
+nas,fleet-from-gpu-box,300,8.20,4.67,11.70,441,426,477,python3.13 63%; python3 48%; node 46%; chrome-headless-shell 43%; pi 14%; freebayes 6%; [make_examples.p] 3%; [kcompactd0] 1%
+nas,fleet-from-mac,300,5.77,4.30,9.37,429,409,442,python3.13 50%; python3 45%; chrome-headless-shell 29%; pi 15%; node 12%; python 10%; [kcompactd0] 1%; u32:29-kcryptd-253:0-1] 0%
+mac,no-client,300,5.26,3.04,10.35,1010,991,1020,du 29%; ArqAgent 18%; WindowServer 18%; corespotlightd 12%; 1Password 12%; Brave 8%; Rex 4%; claude 3%
+mac,fleet-from-gpu-box,300,11.15,5.69,17.17,1015,1013,1022,corespotlightd 87%; mediaanalysisd 66%; ArqAgent 17%; photolibraryd 14%; du 10%; 1Password 10%; CodexBar 10%; WindowServer 6%

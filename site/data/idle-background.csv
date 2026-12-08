@@ -1,0 +1,4 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max
+gpu-box,idle,900,5.41,1.64,14.71,612,563,863
+mac,idle,900,8.87,6.82,13.08,961,944,977
+nas,idle,900,10.69,5.45,15.22,434,416,449

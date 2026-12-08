@@ -864,6 +864,9 @@ pub fn run(cfg: &Config, src_dir: &str) -> io::Result<()> {
         }
     })?;
     let mut scratch = Scratch::new();
+    // Files are written without syncs and made durable together (see
+    // store::Batch); on an error the unflushed ones are dropped.
+    let mut batch = store::Batch::new(&cfg.data_dir);
     let mut st = Stats::default();
     let mut raw_days: Vec<String> = Vec::new();
     let mut m1_days: Vec<String> = Vec::new();
@@ -901,7 +904,7 @@ pub fn run(cfg: &Config, src_dir: &str) -> io::Result<()> {
             st.rows += nrows;
             if tier_name == "raw" {
                 raw_days.push(day.to_string());
-                import_raw(cfg, &mut scratch, &table, now, &mut st)?;
+                import_raw(cfg, &mut scratch, &table, now, &mut st, &mut batch)?;
             } else {
                 let targets: Vec<Tier> = if tier_name == "1m" {
                     m1_days.push(day.to_string());
@@ -909,11 +912,15 @@ pub fn run(cfg: &Config, src_dir: &str) -> io::Result<()> {
                 } else {
                     vec![cfg.tiers.m15]
                 };
-                import_buckets(cfg, &mut scratch, &table, &targets, now, &mut st)?;
+                import_buckets(cfg, &mut scratch, &table, &targets, now, &mut st, &mut batch)?;
+            }
+            if batch.pending.len() >= store::Batch::LIMIT {
+                batch.flush()?;
             }
             writeln!(so, "{tier_name}/{name}: {nrows} rows")?;
         }
     }
+    batch.flush()?;
     let mut msg = String::new();
     let _ = writeln!(
         msg,
@@ -923,7 +930,7 @@ pub fn run(cfg: &Config, src_dir: &str) -> io::Result<()> {
     so.write_all(msg.as_bytes())
 }
 
-fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut Stats) -> io::Result<()> {
+fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut Stats, batch: &mut store::Batch) -> io::Result<()> {
     let iv = cfg.tiers.raw.interval as i64;
     let slots = cfg.tiers.raw.slots() as usize;
     let segs: Vec<&Segment> = t.segments.iter().filter(|s| s.rows() > 0).collect();
@@ -937,7 +944,7 @@ fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut
     let mut h = lo - lo.rem_euclid(3600);
     // never the current hour
     while h <= hi && h + 3600 <= now - now.rem_euclid(3600) {
-        let exists = raw_dir.join(store::chunk_name(h)).exists();
+        let exists = batch.path(&raw_dir, &store::chunk_name(h)).exists();
         // this hour's series: (name, scale, slot values) in first-seen order
         let mut raws: Vec<(&str, u32, Vec<i64>)> = Vec::new();
         let mut any = false;
@@ -986,13 +993,16 @@ fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut
                 for s in &series {
                     w.add_series(scratch, s.name, s.scale, &[s.vals])?;
                 }
-                sys::write_atomic(&raw_dir, &store::chunk_name(h), &w.finish())?;
+                batch.write(&raw_dir, &store::chunk_name(h), &w.finish())?;
                 st.raw_chunks += 1;
             }
             for tier in cfg.tiers.rollups() {
                 if h + 3600 > now - tier.retention {
-                    store::rollup_into(scratch, &cfg.data_dir, &tier, h, iv as u32, &series)?;
+                    store::rollup_into(scratch, &cfg.data_dir, &tier, h, iv as u32, &series, Some(batch))?;
                 }
+            }
+            if batch.pending.len() >= store::Batch::LIMIT {
+                batch.flush()?;
             }
         }
         h += 3600;
@@ -1010,7 +1020,7 @@ struct Buckets {
     max: Vec<i64>,
 }
 
-fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tier], now: i64, st: &mut Stats) -> io::Result<()> {
+fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tier], now: i64, st: &mut Stats, batch: &mut store::Batch) -> io::Result<()> {
     let mut list: Vec<Buckets> = Vec::new();
     for sg in t.segments.iter().filter(|s| s.rows() > 0) {
         let rows = sg.rows();
@@ -1081,7 +1091,7 @@ fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tie
         if first.start + 86400 <= now - tier.retention || tier.interval % first.interval != 0 {
             continue;
         }
-        store::merge_buckets(scratch, &cfg.data_dir, tier, &input)?;
+        store::merge_buckets(scratch, &cfg.data_dir, tier, &input, Some(&mut *batch))?;
     }
     st.buckets_files += 1;
     Ok(())
@@ -1333,13 +1343,15 @@ mod tests {
         let cfg = Config { data_dir: root.0.clone(), ..Config::default() };
         let mut scratch = crate::codec::Scratch::new();
         let mut st = Stats::default();
+        let mut batch = store::Batch::new(&cfg.data_dir);
         let base: i64 = 1_796_594_400; // an hour boundary
         let raw = parse_table(&format!("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 3700, base + 100, base + 7300), false).unwrap();
-        import_raw(&cfg, &mut scratch, &raw, base + 30 * 86400, &mut st).unwrap();
+        import_raw(&cfg, &mut scratch, &raw, base + 30 * 86400, &mut st, &mut batch).unwrap();
         assert_eq!(st.hours, 2);
         let m1 = parse_table(&format!("#cols t,cpu/10\n{},5\n{},6\n", base + 1000, base + 100), false).unwrap();
-        import_buckets(&cfg, &mut scratch, &m1, &[cfg.tiers.m1, cfg.tiers.m15], base + 86400, &mut st).unwrap();
+        import_buckets(&cfg, &mut scratch, &m1, &[cfg.tiers.m1, cfg.tiers.m15], base + 86400, &mut st, &mut batch).unwrap();
         let m1b = parse_table(&format!("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 120, base + 60, base + 240), false).unwrap();
-        import_buckets(&cfg, &mut scratch, &m1b, &[cfg.tiers.m1, cfg.tiers.m15], base + 86400, &mut st).unwrap();
+        import_buckets(&cfg, &mut scratch, &m1b, &[cfg.tiers.m1, cfg.tiers.m15], base + 86400, &mut st, &mut batch).unwrap();
+        batch.flush().unwrap();
     }
 }
