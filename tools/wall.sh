@@ -7,6 +7,8 @@
 #                                 `rex hosts` (for example lin-gpu); the TUIs,
 #                                 daemons and monitor all run on HOST
 #   WALL_ARGS="--fleet" tools/wall.sh   extra arguments for every TUI
+#   VITALS_RS_BIN=vitals-rs tools/wall.sh   the Rust pane runs vitals-rs (a
+#                                 host not yet migrated to the vitals name)
 #
 # Every pane is the same size, so the TUIs draw the same layout and their
 # costs compare fairly. Close the tab (or session) to stop them all.
@@ -26,7 +28,9 @@ fi
 
 # The command for one pane. Single quotes keep $HOME for the shell that runs
 # the pane, so it names the home directory on the machine running the TUI.
-cmd() { printf 'exec "$HOME/.local/bin/vitals-%s" %s' "$1" "$args"; }
+# rs is vitals itself; VITALS_RS_BIN=vitals-rs picks the pre-rename binary.
+bin() { case $1 in rs) echo "${VITALS_RS_BIN:-vitals}" ;; *) echo "vitals-$1" ;; esac; }
+cmd() { printf 'exec "$HOME/.local/bin/%s" %s' "$(bin "$1")" "$args"; }
 new_id() { jq -er '.block_ids[0] // .initial_windows[0].block_ids[0]'; }
 pane() { # pane TARGET DIRECTION RATIO LABEL COMMAND
   rex split -b "$1" --split="$2" --ratio "$3" --label "$4" --focus=false --json -- sh -c "$5" | new_id

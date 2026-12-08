@@ -15,9 +15,9 @@ TICK = os.sysconf("SC_CLK_TCK") if LINUX else 100
 
 def impl_of(args):
     first = os.path.basename(args.split()[0]) if args.split() else ""
-    m = re.match(r"vitals-(zig|rs|c|cpp|odin|go|swift|nim|objc|ts)$", first)
+    m = re.match(r"vitals(?:-(zig|rs|c|cpp|odin|go|swift|nim|objc|ts))?$", first)
     if m:
-        return m.group(1)
+        return m.group(1) or "rs"  # plain vitals is the Rust build
     if first == "bun" and "vitals-ts" in args:
         return "ts"
     if first.lower().startswith("python") and "vitals_py" in args:
