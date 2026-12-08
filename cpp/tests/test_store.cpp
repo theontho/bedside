@@ -112,6 +112,46 @@ TEST(store_rollup_and_query) {
     rm_tree(root);
 }
 
+TEST(store_batch_changes_nothing_until_flush) {
+    const std::string root = tmp_root("batch");
+    const std::string ref = tmp_root("batchref");
+    Scratch s;
+    std::vector<int64_t> v(3600);
+    for (size_t i = 0; i < 3600; i++) v[i] = static_cast<int64_t>(i);
+    const RawSeries raws[1] = {{"x", 1, v}};
+    const Tiers t = tiers_default();
+    for (int64_t k = 0; k < 2; k++) {
+        CHECK(rollup_into(s, ref, t.m1, kHour + k * 3600, 1, raws).has_value());
+        CHECK(rollup_into(s, ref, t.m15, kHour + k * 3600, 1, raws).has_value());
+    }
+    const std::string name = std::format("{}.vch", t.m1.chunk_start(kHour));
+    const std::string m1 = tier_dir(root, "1m");
+    {
+        // dropped without a flush: no chunk, no temp file left
+        Batch b(root);
+        CHECK(rollup_into(s, root, t.m1, kHour, 1, raws, &b).has_value());
+        CHECK(!path_exists(m1 + "/" + name));
+        CHECK(path_exists(m1 + "/.tmp-" + name));
+    }
+    CHECK(!path_exists(m1 + "/.tmp-" + name));
+    Batch b(root);
+    for (int64_t k = 0; k < 2; k++) {
+        CHECK(rollup_into(s, root, t.m1, kHour + k * 3600, 1, raws, &b).has_value());
+        CHECK(rollup_into(s, root, t.m15, kHour + k * 3600, 1, raws, &b).has_value());
+    }
+    CHECK_EQ(b.pending(), size_t{2});  // one file per tier, rewritten
+    CHECK(!path_exists(m1 + "/" + name));
+    CHECK(b.flush().has_value());
+    CHECK_EQ(b.pending(), size_t{0});
+    for (const Tier* tier : {&t.m1, &t.m15}) {
+        auto got = read_chunk(tier_dir(root, tier->name), tier->chunk_start(kHour));
+        auto want = read_chunk(tier_dir(ref, tier->name), tier->chunk_start(kHour));
+        CHECK(got.has_value() && want.has_value() && *got == *want);
+    }
+    rm_tree(root);
+    rm_tree(ref);
+}
+
 TEST(store_query_result_bounds) {
     // hostile ranges never overflow
     QueryResult r(std::array<std::string_view, 1>{"x"}, 0, -5, 0, "raw");

@@ -248,18 +248,20 @@ TEST(import_rows_out_of_time_order_are_skipped) {
     cfg.data_dir = root;
     Scratch s;
     Stats st;
+    Batch batch(root);
     const int64_t base = 1796594400;
     const std::string raw_text = std::format("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 3700, base + 100, base + 7300);
     auto raw = parse_table(raw_text, false);
-    CHECK(import_raw(cfg, s, *raw, base + 30 * 86400, st).has_value());
+    CHECK(import_raw(cfg, s, *raw, base + 30 * 86400, st, batch).has_value());
     CHECK_EQ(st.hours, size_t{2});
     const std::array<Tier, 2> both = {cfg.tiers.m1, cfg.tiers.m15};
     const std::string m1_text = std::format("#cols t,cpu/10\n{},5\n{},6\n", base + 1000, base + 100);
     auto m1 = parse_table(m1_text, false);
-    CHECK(import_buckets(cfg, s, *m1, both, base + 86400, st).has_value());
+    CHECK(import_buckets(cfg, s, *m1, both, base + 86400, st, batch).has_value());
     const std::string m1b_text = std::format("#cols t,cpu/10\n{},5\n{},6\n{},7\n", base + 120, base + 60, base + 240);
     auto m1b = parse_table(m1b_text, false);
-    CHECK(import_buckets(cfg, s, *m1b, both, base + 86400, st).has_value());
+    CHECK(import_buckets(cfg, s, *m1b, both, base + 86400, st, batch).has_value());
+    CHECK(batch.flush().has_value());
     // the 1m bucket at base+120 holds the imported value (scale 10 -> 10)
     auto d = read_chunk(tier_dir(root, "1m"), cfg.tiers.m1.chunk_start(base));
     CHECK(d.has_value());

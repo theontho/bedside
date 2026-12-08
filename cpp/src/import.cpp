@@ -227,7 +227,7 @@ int64_t convert(int64_t v, uint32_t from_scale, const Target& t) {
     return f2i(real * static_cast<double>(scale));
 }
 
-Result<> import_raw(const Config& cfg, Scratch& s, const Table& t, int64_t now, Stats& st) {
+Result<> import_raw(const Config& cfg, Scratch& s, const Table& t, int64_t now, Stats& st, Batch& batch) {
     const int64_t iv = cfg.tiers.raw.interval;
     const size_t slots = cfg.tiers.raw.slots();
     int64_t lo = INT64_MAX, hi = INT64_MIN;
@@ -249,7 +249,7 @@ Result<> import_raw(const Config& cfg, Scratch& s, const Table& t, int64_t now, 
     };
     for (int64_t h = lo - mod_floor(lo, 3600); h <= hi; h += 3600) {
         if (h + 3600 > now - mod_floor(now, 3600)) break;  // never the current hour
-        const bool exists = path_exists(std::format("{}/{}.vch", raw_dir, h));
+        const bool exists = path_exists(batch.path(raw_dir, std::format("{}.vch", h)));
         std::vector<Hour> raws;
         bool any = false;
         for (size_t si = 0; si < t.segments.size(); si++) {
@@ -297,18 +297,21 @@ Result<> import_raw(const Config& cfg, Scratch& s, const Table& t, int64_t now, 
                 const std::array<std::span<const int64_t>, 1> cols = {x.vals};
                 if (auto e = w.add(x.name, x.scale, cols); !e) return e;
             }
-            if (auto e = write_atomic(raw_dir, std::format("{}.vch", h), w.finish()); !e) return e;
+            if (auto e = batch.write(raw_dir, std::format("{}.vch", h), w.finish()); !e) return e;
             st.raw_chunks++;
         }
         for (const Tier* tier : {&cfg.tiers.m1, &cfg.tiers.m15}) {
             if (h + 3600 <= now - tier->retention) continue;
-            if (auto e = rollup_into(s, cfg.data_dir, *tier, h, static_cast<uint32_t>(iv), rs); !e) return e;
+            if (auto e = rollup_into(s, cfg.data_dir, *tier, h, static_cast<uint32_t>(iv), rs, &batch); !e) return e;
         }
+        if (batch.pending() >= Batch::kLimit)
+            if (auto e = batch.flush(); !e) return e;
     }
     return {};
 }
 
-Result<> import_buckets(const Config& cfg, Scratch& s, const Table& t, std::span<const Tier> targets, int64_t now, Stats& st) {
+Result<> import_buckets(const Config& cfg, Scratch& s, const Table& t, std::span<const Tier> targets, int64_t now, Stats& st,
+                        Batch& batch) {
     std::vector<BucketSeries> list;
     for (const Segment& sg : t.segments) {
         const size_t rows = sg.rows();
@@ -375,7 +378,7 @@ Result<> import_buckets(const Config& cfg, Scratch& s, const Table& t, std::span
         if (list.empty()) break;
         if (list[0].start + 86400 <= now - tier.retention) continue;
         if (mod_floor(static_cast<int64_t>(tier.interval), static_cast<int64_t>(list[0].interval)) != 0) continue;
-        if (auto e = merge_buckets(s, cfg.data_dir, tier, list); !e) return e;
+        if (auto e = merge_buckets(s, cfg.data_dir, tier, list, &batch); !e) return e;
     }
     st.buckets_files++;
     return {};
@@ -394,6 +397,9 @@ int run(const Config& cfg, const std::string& src_dir) {
         return 1;
     }
     Scratch scratch;
+    // Files are written without syncs and made durable together (see
+    // Batch); on an error the unflushed ones are dropped.
+    Batch batch(cfg.data_dir);
     Stats st;
     std::vector<std::string> raw_days, m1_days;
     const int64_t now = now_s();
@@ -443,20 +449,25 @@ int run(const Config& cfg, const std::string& src_dir) {
             Result<> r;
             if (tier_name == "raw") {
                 raw_days.push_back(day);
-                r = import_raw(cfg, scratch, *table, now, st);
+                r = import_raw(cfg, scratch, *table, now, st, batch);
             } else {
                 if (tier_name == "1m") m1_days.push_back(day);
                 const std::array<Tier, 2> both = {cfg.tiers.m1, cfg.tiers.m15};
                 const std::span<const Tier> targets =
                     tier_name == "1m" ? std::span<const Tier>(both) : std::span<const Tier>(both).subspan(1);
-                r = import_buckets(cfg, scratch, *table, targets, now, st);
+                r = import_buckets(cfg, scratch, *table, targets, now, st, batch);
             }
+            if (r && batch.pending() >= Batch::kLimit) r = batch.flush();
             if (!r) {
                 out_flush();
                 return fail_with(r.error());
             }
             out_write(std::format("{}/{}: {} rows\n", tier_name, name, nrows));
         }
+    }
+    if (auto r = batch.flush(); !r) {
+        out_flush();
+        return fail_with(r.error());
     }
     out_write(std::format("imported {} rows: {} raw hours ({} raw chunks written, {} hours skipped because vitals already has "
                           "them), {} rollup-only files\n",
