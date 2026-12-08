@@ -17,7 +17,8 @@ with its WAL can be handed from one daemon to the other and back. See
 [docs/COMPARISON.md](docs/COMPARISON.md).
 
 `testlangs/python/original/` holds the first single-file Python monitor this project
-started from, which has no daemon. It is kept unchanged.
+started from, which has no daemon. It is kept unchanged apart from its name,
+now `vitals-legacy` (see testlangs/python/original/README.md).
 
 ## Requirements
 

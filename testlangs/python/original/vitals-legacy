@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vitals: a responsive system monitor for any terminal size.
+"""vitals-legacy: a responsive system monitor for any terminal size.
 
 CPU (total + per core), RAM, GPU, VRAM, power and network. One column on a
 phone in portrait, two columns on a desktop terminal; graphs grow with the
@@ -10,7 +10,7 @@ nvidia-smi; AMD through sysfs (APUs: CPU/SoC power split from gpu_metrics).
 CPU package power comes from RAPL when /sys/class/powercap is readable.
 macOS (Apple Silicon): needs `macmon` (brew install macmon), no sudo.
 
-Usage: vitals [interval_seconds]   (default 2; q or Ctrl-C quits)
+Usage: vitals-legacy [interval_seconds]   (default 2; q or Ctrl-C quits)
 """
 import ctypes
 import glob
@@ -392,7 +392,7 @@ class MacSource:
     def __init__(self):
         exe = shutil.which("macmon") or "/opt/homebrew/bin/macmon"
         if not os.path.exists(exe):
-            sys.exit("vitals: macOS needs macmon — brew install macmon")
+            sys.exit("vitals-legacy: macOS needs macmon — brew install macmon")
         self.proc = subprocess.Popen(
             [exe, "pipe", "-i", str(int(INTERVAL * 1000))],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
@@ -406,7 +406,7 @@ class MacSource:
         """Called when self.fd is readable; returns a snapshot or None."""
         chunk = os.read(self.fd, 65536)
         if not chunk:
-            sys.exit("vitals: macmon exited")
+            sys.exit("vitals-legacy: macmon exited")
         self.buf += chunk
         if b"\n" not in self.buf:
             return None
