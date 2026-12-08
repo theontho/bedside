@@ -1169,6 +1169,7 @@ impl Tree {
 /// The process table (macOS): one KERN_PROC_ALL snapshot, sorted by ppid.
 #[derive(Default)]
 struct ProcTable {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS load() fills it
     raw: Vec<u8>,
     procs: Vec<ProcEntry>,
 }
