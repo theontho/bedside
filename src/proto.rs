@@ -13,8 +13,8 @@ use std::time::Duration;
 pub const MAX_FRAME: u32 = 16 << 20;
 pub const MAX_REQUEST: u32 = 1 << 20;
 pub const VERSION: u32 = 1;
-/// Default TCP port of vitals-rs (vitals-zig uses 7777; both can run side by side).
-pub const PORT_DEFAULT: u16 = 7778;
+/// Default TCP port of vitals (the frozen vitals-zig uses 7788; both can run side by side).
+pub const PORT_DEFAULT: u16 = 7777;
 pub const NONE: i32 = i32::MIN;
 
 pub mod req {
@@ -301,7 +301,7 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
 }
 
 
-/// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7778).
+/// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7777).
 pub fn connect(addr: &str) -> io::Result<Stream> {
     let path = addr.strip_prefix("unix:").unwrap_or(addr);
     if path.starts_with('/') || path.starts_with('.') {
@@ -499,9 +499,9 @@ mod tests {
 
     #[test]
     fn host_port() {
-        assert_eq!(split_host_port("100.1.2.3:7777", 7778), ("100.1.2.3".into(), 7777));
-        assert_eq!(split_host_port("nas.example", 7778), ("nas.example".into(), 7778));
-        assert_eq!(split_host_port("[::1]:9", 7778), ("::1".into(), 9));
-        assert_eq!(split_host_port("::1", 7778), ("::1".into(), 7778));
+        assert_eq!(split_host_port("100.1.2.3:7788", 7777), ("100.1.2.3".into(), 7788));
+        assert_eq!(split_host_port("nas.example", 7777), ("nas.example".into(), 7777));
+        assert_eq!(split_host_port("[::1]:9", 7777), ("::1".into(), 9));
+        assert_eq!(split_host_port("::1", 7777), ("::1".into(), 7777));
     }
 }

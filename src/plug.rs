@@ -146,7 +146,7 @@ fn http_get(host: &str, port: u16, path: &str) -> Option<String> {
     s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
     s.set_write_timeout(Some(Duration::from_secs(3))).ok()?;
     // one write: an unbuffered write! would send each format piece as its own segment
-    let req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: vitals-rs\r\nConnection: close\r\n\r\n");
+    let req = format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nUser-Agent: vitals\r\nConnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).ok()?;
     let mut resp = Vec::new();
     let _ = s.take(16 * 1024).read_to_end(&mut resp);

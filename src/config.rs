@@ -1,4 +1,4 @@
-//! ~/.config/vitals-rs/config.toml: the same small TOML subset as vitals.
+//! ~/.config/vitals/config.toml: a small TOML subset (see README "Configuration").
 //! `[section]`, `key = value` with numbers, "strings", true/false and
 //! ["string", ...] arrays, and # comments.
 use crate::store::Tiers;
@@ -90,7 +90,7 @@ impl Default for Config {
 }
 
 /// Name used for the default config, state and socket paths.
-pub const APP: &str = "vitals-rs";
+pub const APP: &str = "vitals";
 
 fn expand(p: &str) -> String {
     match p.strip_prefix("~/") {
@@ -300,10 +300,10 @@ raw = "14d"
 [cache]
 ttl = "10m"
 [api]
-listen = ["100.64.0.1:7778", "127.0.0.1:7779"]
+listen = ["100.64.0.1:7777", "127.0.0.1:7778"]
 [hosts]
-gpu-box = "100.64.0.1:7778"
-nas = "nas.example:7778"
+gpu-box = "100.64.0.1:7777"
+nas = "nas.example:7777"
 [plug]
 type = "shelly"
 url = "http://192.0.2.10"
@@ -317,7 +317,7 @@ url = "http://192.0.2.10"
         assert_eq!(cfg.cache_ttl, 600);
         assert_eq!(cfg.tiers.raw.retention, 14 * 86400);
         assert_eq!(cfg.tiers.m1.retention, 365 * 86400);
-        assert_eq!(cfg.listen, vec!["100.64.0.1:7778", "127.0.0.1:7779"]);
+        assert_eq!(cfg.listen, vec!["100.64.0.1:7777", "127.0.0.1:7778"]);
         assert_eq!(cfg.hosts.len(), 2);
         assert_eq!(cfg.hosts[1].name, "nas");
         assert_eq!(cfg.plug.kind, "shelly");

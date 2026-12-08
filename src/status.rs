@@ -1,4 +1,4 @@
-//! `vitals-rs status`, `vitals-rs fsck` and development commands
+//! `vitals status`, `vitals fsck` and development commands
 //! (chunk-stats, bench-sample, bench-jobs, fuzz-chunks).
 use crate::Args;
 use crate::codec::{self, MISSING};

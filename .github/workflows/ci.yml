@@ -27,14 +27,14 @@ jobs:
       - name: Release build
         run: cargo build --locked --release
       - name: Collector smoke test
-        run: ./target/release/vitals-rs bench-sample -n 3
+        run: ./target/release/vitals bench-sample -n 3
       - name: Daemon smoke test
         shell: bash
         run: |
           set -euo pipefail
           d=$(mktemp -d)
           : > "$d/empty.toml"
-          v() { ./target/release/vitals-rs "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
+          v() { ./target/release/vitals "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
           v daemon > "$d/log" 2>&1 &
           pid=$!
           sleep 8

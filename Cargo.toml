@@ -1,15 +1,15 @@
 [package]
-name = "vitals-rs"
+name = "vitals"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "Rust implementation of vitals: a small native system monitor (daemon, columnar store, TUI)"
-repository = "https://github.com/theontho/vitals-rs"
+description = "vitals: a small native system monitor (daemon, columnar store, TUI)"
+repository = "https://github.com/theontho/vitals"
 publish = false
 
 [[bin]]
-name = "vitals-rs"
+name = "vitals"
 path = "src/main.rs"
 
 [dependencies]

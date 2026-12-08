@@ -1,4 +1,4 @@
-//! `vitals-rs` TUI. Two looks: the btop-style view (the default; see
+//! `vitals` TUI. Two looks: the btop-style view (the default; see
 //! `btop.rs`) and the classic view (one column on a narrow terminal, two on a
 //! wide one, graphs that grow with the space). Both have history zoom and
 //! scrollback from the daemon's rollups, a jobs view, host switching with a
@@ -1350,7 +1350,7 @@ impl<'c> State<'c> {
         self.z_last_ns = sys::mono_ns();
         if self.conn.is_none() {
             self.z.n = 0;
-            self.set_status(format_args!("history needs the daemon (vitals-rs daemon)"));
+            self.set_status(format_args!("history needs the daemon (vitals daemon)"));
             return;
         }
         let span = self.mode.span();
@@ -3298,7 +3298,7 @@ mod tests {
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
         // a daemon that accepts and never answers
-        let path = format!("/tmp/vitals-rs-test-stall-{}.sock", std::process::id());
+        let path = format!("/tmp/vitals-test-stall-{}.sock", std::process::id());
         let _ = std::fs::remove_file(&path);
         let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
         st.hosts[0].addr = path.clone();

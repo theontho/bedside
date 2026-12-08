@@ -1,4 +1,4 @@
-//! `vitals-rs daemon`: sample every interval, append to the store, serve the
+//! `vitals daemon`: sample every interval, append to the store, serve the
 //! read-only API on a Unix socket and optional TCP listeners.
 use crate::codec::{MISSING, Put, Reader};
 use crate::collect::Collector;
@@ -255,7 +255,7 @@ fn listen_unix(path: &str) -> io::Result<UnixListener> {
     Ok(l)
 }
 
-/// Bind a numeric "ip:port" (or "[v6]:port", port defaults to 7778).
+/// Bind a numeric "ip:port" (or "[v6]:port", port defaults to 7777).
 fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
     let (host, port) = proto::split_host_port(addr, proto::PORT_DEFAULT);
     let ip: std::net::IpAddr = host.parse().map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Resolve"))?;
@@ -351,7 +351,7 @@ impl<'a> Daemon<'a> {
     fn build_info(&mut self) {
         let c = self.cfg;
         let mut s = format!(
-            "host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=vitals-rs\n",
+            "host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=vitals\n",
             self.host,
             proto::VERSION,
             c.interval
@@ -764,7 +764,7 @@ mod tests {
     /// and it samples locally instead of waiting on a dead connection.
     #[test]
     fn stalled_listener_refuses_after_a_short_queue() {
-        let dir = std::env::temp_dir().join(format!("vitals-rs-backlog-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("vitals-backlog-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("sock");
         let path = path.to_str().unwrap();

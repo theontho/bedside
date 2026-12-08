@@ -1,4 +1,4 @@
-//! vitals-rs: compact system stats daemon, columnar store and TUI.
+//! vitals: compact system stats daemon, columnar store and TUI.
 //! A Rust implementation of vitals (same on-disk format and wire protocol).
 mod codec;
 mod collect;
@@ -113,7 +113,7 @@ fn main() {
         return;
     }
     if args.flag("-V") || args.flag("--version") {
-        println!("vitals {} (vitals-rs)", daemon::VERSION);
+        println!("vitals {}", daemon::VERSION);
         return;
     }
     // reject unknown options rather than ignoring them (an unknown flag used
@@ -212,7 +212,7 @@ fn main() {
         "import-host-telemetry" => match pos.get(1) {
             Some(d) => import::run(&cfg, d),
             None => {
-                elog!("usage: vitals-rs import-host-telemetry DIR [--data DIR]");
+                elog!("usage: vitals import-host-telemetry DIR [--data DIR]");
                 exit(2);
             }
         },
