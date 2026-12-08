@@ -322,7 +322,9 @@ strings):
   counted, so a restart reads only what was appended (a file with another
   inode, or shorter than the offset, is read from 0). `ctx` is a JSON object
   of what later lines need (session id, working directory, model, title,
-  the last request ids, Codex's cumulative totals).
+  the last request ids, Codex's cumulative totals; for Claude, the
+  estimated cost per model, the last `cost-state` figure per model and what
+  it has added to the day rows).
 - `D day kind model repo in out cache_r cache_w reason cost reqs sessions active_min`:
   per local day, agent, model and git root (`cost` is `-` when unknown).
 - `L kind name used_pct resets_at ts`: the latest plan-limit reading.
@@ -333,6 +335,11 @@ strings):
   sessions are `F` lines of kind `opencode` with the path `<db>#<session>`,
   dev, inode and offset 0, and the time of the session's last message as
   mtime; they are dropped once older than `[retention] agents`.
+- `K day hashes`: Claude responses already counted, so a copy of one in
+  another log (a forked or resumed subagent, a session moved to the
+  background) is not counted again. `day` is the Unix time of the UTC day
+  of the response; `hashes` is a comma-separated list of hex FNV-1a 64-bit
+  hashes of `<message id>/<request id>`. Kept for 7 days.
 
 Unknown or malformed lines are skipped. `D` rows older than
 `[retention] agents` (default 30 days) are dropped. The file holds paths of

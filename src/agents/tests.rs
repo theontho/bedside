@@ -146,6 +146,69 @@ fn old_logs_are_not_backfilled() {
     assert_eq!(tr.days.values().map(|r| r.u.out).sum::<u64>(), 5);
 }
 
+/// Responses copied into a fork's or a background session's log count once,
+/// also after a restart. The cost a session logged at exit (`cost-state`,
+/// subagents included) replaces a lower estimate, never a higher one; a
+/// session moved to the background logs its parent's cost too, so its
+/// figure is not used.
+#[test]
+fn claude_copies_count_once_and_logged_cost_is_preferred() {
+    let st = setup();
+    let now = sys::now();
+    let dir = st.home.join(".claude/projects/-nonexistent-u-proj");
+    let main = dir.join("sess-a.jsonl");
+    let sub = dir.join("sess-a/subagents/agent-f.jsonl");
+    append(&main, &(claude_line(now - 3, "1", 30) + &claude_line(now - 2, "2", 60)));
+    // a fork starts with a copy of the parent's last response
+    let side = |l: String| l.replace("\"isSidechain\":false", "\"isSidechain\":true");
+    append(&sub, &(side(claude_line(now - 2, "2", 60)) + &side(claude_line(now - 1, "3", 10))));
+    let cost_state = |sess: &str, usd: f64| {
+        format!(r#"{{"type":"cost-state","sessionId":"{sess}","totalCostUSD":{usd},"modelUsage":{{"claude-haiku-5-5":{{"inputTokens":1,"outputTokens":1,"costUSD":{usd}}}}},"hasUnknownModelCost":false}}"#) + "\n"
+    };
+    let claude = |tr: &Tracker| {
+        let rows = tr.days.iter().filter(|((_, k, ..), _)| *k == Kind::Claude).map(|(_, r)| r);
+        rows.fold((0, 0, 0.0), |(n, o, c), r| (n + r.reqs, o + r.u.out, c + r.u.cost.unwrap_or(0.0)))
+    };
+    // haiku 5.5: 100 in at $0.10, 1000 cache reads at $0.01, output at $0.50
+    let resp = |out: f64| (100.0 * 0.10 + 1000.0 * 0.01 + out * 0.50) / 1e6;
+    let est = resp(30.0) + resp(60.0) + resp(10.0);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let (reqs, out, cost) = claude(&tr);
+    assert_eq!((reqs, out), (3, 100), "the fork's copy is not counted");
+    assert!(near(cost, est), "{cost} {est}");
+
+    // logged at exit: more than the estimate (calls with no response line)
+    append(&main, &(cost_state("sess-a", 0.5) + &cost_state("sess-a", 0.5)));
+    tr.pass(now + 5);
+    assert_eq!(claude(&tr).0, 3, "a logged cost is no request");
+    assert!(near(claude(&tr).2, 0.5), "{}", claude(&tr).2);
+    // a lower logged figure does not lower the estimate
+    append(&main, &cost_state("sess-a", 1e-9));
+    tr.pass(now + 10);
+    assert!(near(claude(&tr).2, est));
+    append(&main, &cost_state("sess-a", 0.5));
+    tr.pass(now + 15);
+    assert!(near(claude(&tr).2, 0.5));
+
+    // after a restart, a session moved to the background copies the parent's
+    // responses and logs the parent's cost with its own
+    tr.save(now + 15);
+    drop(tr);
+    let mut tr = Tracker::new(opts(&st));
+    let bg = |l: String| l.replace("sess-a", "sess-b");
+    let derived = r#"{"type":"derived-from","v":1,"sessionId":"sess-b","sessions":[{"type":"claude_code_session","id":"sess-a","via":"background"}]}"#;
+    let b = dir.join("sess-b.jsonl");
+    append(&b, &(derived.to_string() + "\n" + &bg(claude_line(now - 3, "1", 30)) + &bg(claude_line(now - 2, "2", 60))));
+    append(&b, &(bg(claude_line(now + 16, "4", 4)) + &cost_state("sess-b", 0.7)));
+    tr.pass(now + 20);
+    let (reqs, out, cost) = claude(&tr);
+    assert_eq!((reqs, out), (4, 104));
+    assert!(near(cost, 0.5 + resp(4.0)), "{cost}");
+}
+
 /// The live list: sessions with a recent log; details (ids, paths, titles)
 /// only when asked for.
 #[test]

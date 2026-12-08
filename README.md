@@ -465,8 +465,13 @@ client asks the daemon not to send them at all.
 Cost is what the log records where it records one in dollars (Pi), else an
 estimate from list API prices per million tokens in
 [src/agents/prices.rs](src/agents/prices.rs) (input, output, cache read,
-cache write). It is not a bill: subscriptions, discounts and batch pricing
-are not known to vitals. Models without a known price (and Copilot, whose
+cache write by duration, web searches, fast mode, US-only inference, Claude
+Haiku 5.5's long-prompt tier). Claude Code also logs its own running cost
+when a session exits; where that figure is higher than the estimate (it
+includes calls that leave no response in the log, such as titles and
+compaction), it replaces the estimate for that session and model, on the
+day of its last response. It is not a bill: subscriptions, discounts and
+batch pricing are not known to vitals. Models without a known price (and Copilot, whose
 log counts premium requests, not dollars) show no cost. Add or override
 prices in the config (`[agent_prices]`).
 
