@@ -450,10 +450,10 @@ passes arguments to every TUI. The monitor also runs alone in any terminal:
 
 `tools/showcase.sh` shows how one TUI adapts to its pane: a Rex tab
 "vitals showcase" with ten panes of deliberately different sizes and
-views, each labelled with its view and size: a large btop style view, a
+views, each labelled with what it shows: a large btop style view, a
 classic style view, the fleet view, a small btop style and a small classic
 style pane, a tiny pane (unboxed CPU/RAM/GPU lines), a four-row fleet, a
-phone-shaped portrait pane, a 17-column sidebar and a six-row strip across
+phone-shaped portrait pane, a narrow sidebar and a short strip across
 the bottom. Every pane runs with `--privacy 2`, so the tab can be
 screenshotted as is. `VITALS=vitals-rs tools/showcase.sh` shows another
 port; `tools/showcase.sh HOST` opens it in a Rex session on HOST.

@@ -16,9 +16,8 @@
 #   VITALS=vitals-rs tools/showcase.sh   another port (default vitals-zig)
 #
 # Every pane runs with --privacy 2 (no host, hardware or program names), so
-# the tab is safe to screenshot. After the layout settles each pane is
-# labelled with its view and size, e.g. "btop style 110x40". Close the tab (or
-# session) to stop them all.
+# the tab is safe to screenshot. Each pane is labelled with what it shows,
+# e.g. "btop style phone". Close the tab (or session) to stop them all.
 set -eu
 phone=
 if [ "${1:-}" = --phone ]; then phone=1; shift; fi
@@ -88,20 +87,4 @@ tiny=$(pane "$small" below 18 "btop style tiny")
 csmall=$(pane "$small" right 55 "classic style small" --style classic)
 fmini=$(pane "$tiny" right 60 "fleet small" --fleet)
 
-# Label every pane with its view and the size it ended up with, once a
-# client shows the tab and sets the sizes (a tab nobody looks at keeps its
-# panes at 80x24: then the labels stay without sizes).
-i=0
-while [ $i -lt 10 ] && [ "$(rex block call -b "$a" size | jq -r .owner)" = null ]; do
-  sleep 0.5; i=$((i + 1))
-done
-sleep 0.5
-for p in "btop style:$a" "btop style strip:$strip" "btop style sidebar:$side" \
-         "btop style phone:$phonep" "fleet:$fleet" "classic style:$classic" \
-         "btop style small:$small" "btop style tiny:$tiny" \
-         "classic style small:$csmall" "fleet small:$fmini"; do
-  id=${p#*:}
-  size=$(rex block call -b "$id" size | jq -r 'select(.owner != null) | "\(.columns)x\(.rows)"') || continue
-  [ -n "$size" ] && rex block rename "$id" "${p%%:*} $size" >/dev/null 2>&1 || true
-done
 echo "opened: $title${host:+ on $host}"
