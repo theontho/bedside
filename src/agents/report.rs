@@ -118,7 +118,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
     let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]).to_vec();
     let mut o = String::new();
     if live {
-        let _ = writeln!(o, "{}  ·  live agent sessions\n", src.label);
+        let _ = writeln!(o, "{}  ·  live agent sessions\n", if privacy >= 1 { "host" } else { src.label.as_str() });
         let rows = arr("live");
         if rows.is_empty() {
             o.push_str("no agent sessions in the last 15 minutes\n");
@@ -153,7 +153,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     }
     let offline = matches!(v.get("offline"), Some(Value::Bool(true)));
-    let _ = writeln!(o, "{}  ·  agents since {}{}\n", src.label, sys::fmt_local(since_t), if offline { " (state file, no daemon)" } else { "" });
+    let _ = writeln!(o, "{}  ·  agents since {}{}\n", if privacy >= 1 { "host" } else { src.label.as_str() }, sys::fmt_local(since_t), if offline { " (state file, no daemon)" } else { "" });
     let mut groups: BTreeMap<String, Row> = BTreeMap::new();
     let mut total = Row::default();
     for d in arr("days") {
