@@ -226,11 +226,11 @@ impl View {
         let hide = privacy() >= 1;
         // columns: (title, width, right aligned); dropped from the end of
         // this priority list as the window narrows; repo takes the rest
-        let cols: [(&str, usize); 9] = [("state", 8), ("tok/min", 8), ("tokens", 8), ("cpu%", 5), ("cost", 8), ("age", 6), ("rss", 6), ("model", 14), ("procs", 0)];
+        let cols: [(&str, usize); 8] = [("state", 8), ("tok/min", 8), ("tokens", 8), ("cpu%", 5), ("cost", 8), ("age", 6), ("rss", 6), ("model", 14)];
         let kind_w = 8;
         let min_repo = 10;
         let mut used = kind_w + min_repo;
-        let mut on = [false; 9];
+        let mut on = [false; 8];
         for (i, (_, cw)) in cols.iter().enumerate() {
             if *cw > 0 && used + cw < w {
                 on[i] = true;
@@ -251,7 +251,8 @@ impl View {
             x += repo_w;
             for (i, (name, cw)) in cols.iter().enumerate() {
                 if on[i] {
-                    s.text(x + 1 + cw - name.len().min(*cw), y, name, Style::DIM, *cw);
+                    let left = *name == "state" || *name == "model";
+                    s.text(if left { x + 1 } else { x + 1 + cw - name.len().min(*cw) }, y, name, Style::DIM, *cw);
                     x += cw + 1;
                 }
             }
