@@ -221,6 +221,10 @@ func importHostTelemetry(_ cfg: Config, _ srcDir: String) throws {
         throw VError.badArgs
     }
     let scratch = Scratch()
+    // Files are written without syncs and made durable together (see
+    // Batch); on an error the unflushed ones are dropped.
+    let batch = Batch(cfg.dataDir)
+    defer { batch.discard() }
     var st = ImportStats()
     var out = Out()
     defer { out.flush() }
@@ -269,19 +273,21 @@ func importHostTelemetry(_ cfg: Config, _ srcDir: String) throws {
             st.rows += nrows
             if tierName == "raw" {
                 rawDays.append(day)
-                try importRaw(cfg, scratch, table, now, &st)
+                try importRaw(cfg, scratch, table, now, &st, batch)
             } else {
                 if tierName == "1m" { m1Days.append(day) }
                 let targets = tierName == "1m" ? [cfg.tiers.m1, cfg.tiers.m15] : [cfg.tiers.m15]
-                try importBuckets(cfg, scratch, table, targets, now, &st)
+                try importBuckets(cfg, scratch, table, targets, now, &st, batch)
             }
+            if batch.pending.count >= Batch.limit { try batch.flush() }
             out.put("\(tierName)/\(name): \(nrows) rows\n")
         }
     }
+    try batch.flush()
     out.put("imported \(st.rows) rows: \(st.hours) raw hours (\(st.rawChunks) raw chunks written, \(st.skipped) hours skipped because vitals already has them), \(st.bucketsFiles) rollup-only files\n")
 }
 
-private func importRaw(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ now: Int64, _ st: inout ImportStats) throws {
+private func importRaw(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ now: Int64, _ st: inout ImportStats, _ batch: Batch) throws {
     let iv = Int64(cfg.tiers.raw.interval)
     let slots = Int(cfg.tiers.raw.slots)
     var lo = Int64.max, hi = Int64.min
@@ -300,7 +306,7 @@ private func importRaw(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ now: I
     while h <= hi {
         defer { h += 3600 }
         if h + 3600 > now - modFloor(now, 3600) { break } // never the current hour
-        let exists = fileExists(joinPath(rawDir, chunkName(h)))
+        let exists = fileExists(batch.path(rawDir, chunkName(h)))
         var raws: [RawSeries] = []
         var any = false
         for (si, sg) in t.segments.enumerated() {
@@ -338,17 +344,18 @@ private func importRaw(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ now: I
         if h + 3600 > now - cfg.tiers.raw.retention {
             var w = ChunkWriter(.raw, start: h, interval: UInt32(iv), slots: UInt32(slots))
             for rs in raws { try w.addSeries(scratch, rs.name, rs.scale, rs.vals, slots: slots) }
-            try writeAtomic(rawDir, chunkName(h), w.finish())
+            try batch.write(rawDir, chunkName(h), w.finish())
             st.rawChunks += 1
         }
         for tier in cfg.tiers.rollups {
             if h + 3600 <= now - tier.retention { continue }
-            try rollupInto(scratch, cfg.dataDir, tier, h, UInt32(iv), raws)
+            try rollupInto(scratch, cfg.dataDir, tier, h, UInt32(iv), raws, batch)
         }
+        if batch.pending.count >= Batch.limit { try batch.flush() }
     }
 }
 
-private func importBuckets(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ targets: [Tier], _ now: Int64, _ st: inout ImportStats) throws {
+private func importBuckets(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ targets: [Tier], _ now: Int64, _ st: inout ImportStats, _ batch: Batch) throws {
     var list: [BucketSeries] = []
     for sg in t.segments {
         let rows = sg.rows
@@ -408,7 +415,7 @@ private func importBuckets(_ cfg: Config, _ scratch: Scratch, _ t: HTTable, _ ta
         if list.isEmpty { break }
         if list[0].start + 86400 <= now - tier.retention { continue }
         if Int64(tier.interval) % Int64(list[0].interval) != 0 { continue }
-        try mergeBuckets(scratch, cfg.dataDir, tier, list)
+        try mergeBuckets(scratch, cfg.dataDir, tier, list, batch)
     }
     st.bucketsFiles += 1
 }
