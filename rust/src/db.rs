@@ -358,7 +358,7 @@ impl Db {
             })
             .collect();
         for tier in self.tiers.rollups() {
-            if let Err(e) = store::rollup_into(&mut self.scratch, &self.root, &tier, self.open_start, self.interval, &raws) {
+            if let Err(e) = store::rollup_into(&mut self.scratch, &self.root, &tier, self.open_start, self.interval, &raws, None) {
                 elog!("rollup {} failed: {e}", tier.name);
             }
         }
