@@ -1195,7 +1195,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_fake_proc_root_the_period_follows_the_process_count_rates_over_the_elapsed_time() {
-        let root = std::env::temp_dir().join(format!("vitals-rs-fakeproc-period-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("vitals-fakeproc-period-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         fake_proc(&root, 100, 1000, 77, 0);
         fake_proc(&root, 200, 500, 88, 0);

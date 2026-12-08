@@ -759,7 +759,7 @@ impl TmpDir {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let base = std::env::temp_dir();
         let p = base.join(format!(
-            "vitals-rs-test-{tag}-{}-{}-{}",
+            "vitals-test-{tag}-{}-{}-{}",
             std::process::id(),
             sys::mono_ns(),
             N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)

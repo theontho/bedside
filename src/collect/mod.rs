@@ -33,7 +33,7 @@ pub mod macos;
 pub use macos::Mac as Collector;
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-compile_error!("vitals-rs supports Linux and macOS");
+compile_error!("vitals supports Linux and macOS");
 
 pub const MAX_GPUS: usize = 8;
 

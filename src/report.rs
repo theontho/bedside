@@ -1,4 +1,4 @@
-//! `vitals-rs summary`, `vitals-rs jobs` and `vitals-rs export`.
+//! `vitals summary`, `vitals jobs` and `vitals export`.
 //!
 //! Data comes from the daemon (local socket, or `--host` name/address), which
 //! includes the open hour; without a daemon the local chunk files are read

@@ -1,4 +1,4 @@
-//! `vitals-rs import-host-telemetry DIR`: import the archives of the older
+//! `vitals import-host-telemetry DIR`: import the archives of the older
 //! Python host-telemetry collector (DIR = its state directory with raw/, 1m/
 //! and 15m/ holding YYYY-MM-DD.htz (xz) and .csv files).
 //!
