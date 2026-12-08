@@ -75,6 +75,19 @@ pub struct Config {
     /// `summary`'s "% time above" limits ([thresholds]; names or globs),
     /// in file order, consulted before the built-in defaults.
     pub thresholds: Vec<crate::series::Threshold>,
+    /// coding-agent tracking (src/agents): on unless `agents = false`
+    pub agents: bool,
+    /// [retention] agents: the per-day table, and how far back logs are
+    /// read on first start
+    pub agents_retention: i64,
+    /// [agents] scan_seconds, read_kib: pass period and bytes read per pass
+    pub agents_scan: i64,
+    pub agents_read_kib: usize,
+    /// [api] agent_details: who gets session ids, paths and titles:
+    /// "local" (the Unix socket), "all" or "none"
+    pub agent_details: String,
+    /// [agent_prices] model = "in, out, cache_read[, write_5m, write_1h]" (USD/Mtok)
+    pub agent_prices: Vec<(String, [f64; 5])>,
 }
 
 impl Default for Config {
@@ -105,6 +118,12 @@ impl Default for Config {
             btop_theme: String::new(),
             cache_ttl: 900,
             thresholds: Vec::new(),
+            agents: true,
+            agents_retention: 30 * 86400,
+            agents_scan: 5,
+            agents_read_kib: 4096,
+            agent_details: "local".into(),
+            agent_prices: Vec::new(),
         }
     }
 }
@@ -317,6 +336,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 "agent_coord_dir" => cfg.agent_coord_dir = PathBuf::from(expand(val)),
                 "cgroup_root" => cfg.cgroup_root = PathBuf::from(val),
                 "jobs" => cfg.jobs = val != "false",
+                "agents" => cfg.agents = val != "false",
                 "style" => cfg.style = val.to_string(),
                 "mouse" => cfg.mouse = val != "false",
                 "mem_graphs" => cfg.mem_graphs = val.to_string(),
@@ -330,6 +350,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                     "1m" => cfg.tiers.m1.retention = d,
                     "15m" => cfg.tiers.m15.retention = d,
                     "jobs" => cfg.jobs_retention = d,
+                    "agents" => cfg.agents_retention = d,
                     _ => {}
                 }
             }
@@ -349,8 +370,25 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                     cfg.auth = val.to_string()
                 }
                 "tokens" => cfg.tokens = PathBuf::from(expand(val)),
+                "agent_details" => {
+                    if !matches!(val, "local" | "all" | "none") {
+                        return Err(format!("config line {}: agent_details must be \"local\", \"all\" or \"none\"", lineno + 1));
+                    }
+                    cfg.agent_details = val.to_string()
+                }
                 _ => {}
             },
+            "agents" => match key {
+                "enabled" => cfg.agents = val != "false",
+                "scan_seconds" => cfg.agents_scan = num(val)?.clamp(1.0, 3600.0) as i64,
+                "read_kib" => cfg.agents_read_kib = num(val)?.clamp(64.0, 1048576.0) as usize,
+                _ => {}
+            },
+            "agent_prices" => {
+                let p = crate::agents::prices::parse_entry(val).ok_or_else(|| format!("config line {}: want \"input, output, cache_read[, write_5m, write_1h]\" in USD per million tokens", lineno + 1))?;
+                cfg.agent_prices.retain(|(m, _)| m != key);
+                cfg.agent_prices.push((key.to_string(), p));
+            }
             "thresholds" => {
                 // a number, or false / "off" to turn a built-in default off
                 let limit = match val {
@@ -428,6 +466,12 @@ url = "http://192.0.2.10"
         assert!(apply(&mut cfg, "[hosts]\nx = { token = \"file:/k\" }").is_err(), "no addr");
         assert!(apply(&mut cfg, "[api]\nauth = \"maybe\"").is_err());
         apply(&mut cfg, "[api]\nauth = \"optional\"\ntokens = \"/etc/t\"").unwrap();
+        assert!(apply(&mut cfg, "[api]\nagent_details = \"some\"").is_err());
+        apply(&mut cfg, "agents = false\n[api]\nagent_details = \"none\"\n[retention]\nagents = 7\n[agents]\nscan_seconds = 10\n[agent_prices]\n\"gpt-x\" = \"1, 8, 0.1\"\n").unwrap();
+        assert!(!cfg.agents);
+        assert_eq!((cfg.agent_details.as_str(), cfg.agents_retention, cfg.agents_scan), ("none", 7 * 86400, 10));
+        assert_eq!(cfg.agent_prices, [("gpt-x".to_string(), [1.0, 8.0, 0.1, 1.25, 2.0])]);
+        assert!(apply(&mut cfg, "[agent_prices]\nm = \"cheap\"").is_err());
         assert_eq!((cfg.auth.as_str(), cfg.tokens.to_str().unwrap()), ("optional", "/etc/t"));
     }
 

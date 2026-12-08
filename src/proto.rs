@@ -28,7 +28,12 @@ pub mod req {
     pub const PROCS: u8 = b'p';
     /// no payload: sensor list (answer `N`, text)
     pub const SENSORS: u8 = b'n';
+    /// i64 since, u8 flags: coding agents (answer `G`, JSON)
+    pub const AGENTS: u8 = b'g';
 }
+
+/// `g` flags: leave out session ids, paths, branches and titles.
+pub const AGENTS_NO_DETAILS: u8 = 1;
 
 pub mod resp {
     pub const INFO: u8 = b'I';
@@ -39,6 +44,7 @@ pub mod resp {
     pub const ERR: u8 = b'E';
     pub const PROCS: u8 = b'P';
     pub const SENSORS: u8 = b'N';
+    pub const AGENTS: u8 = b'G';
 }
 
 /// Start a frame of `ty` in `b`; returns the offset to pass to `end`.
@@ -203,6 +209,13 @@ pub fn encode_query(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[
     for n in names {
         str16(b, n);
     }
+    end(b, at);
+}
+
+pub fn encode_agents(b: &mut Vec<u8>, since: i64, flags: u8) {
+    let at = begin(b, req::AGENTS);
+    b.i64le(since);
+    b.push(flags);
     end(b, at);
 }
 

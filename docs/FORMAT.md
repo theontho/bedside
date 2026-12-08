@@ -63,6 +63,7 @@ when its whole span is older than `now - retention`.
   jobs/<day_start>.vjs       per-job series blocks (agent-coord leases)
   jobs/YYYY-MM.jsonl         per-job summaries, one JSON object per line
   jobs/live.state            accumulators of running jobs (text)
+  agents/state               coding-agent log offsets and per-day totals (text)
 ```
 
 Every complete file is written atomically: write `.tmp-<name>`, fsync,
@@ -309,6 +310,27 @@ Text, one line per running job (macOS: the same with its unit name):
 so a daemon restart keeps accumulated energy and peaks.
 
 Job files are deleted after `jobs_retention` (default 180 days).
+
+## Coding-agent state (`agents/state`)
+
+Text, written atomically every 5 minutes when changed and at shutdown. The
+first line is `vitals-agents 1`; then tab-separated lines (strings are JSON
+strings):
+
+- `F kind dev ino offset mtime last_day last_minute path ctx`: one per
+  session log: the identity and the offset of the first byte not yet
+  counted, so a restart reads only what was appended (a file with another
+  inode, or shorter than the offset, is read from 0). `ctx` is a JSON object
+  of what later lines need (session id, working directory, model, title,
+  the last request ids, Codex's cumulative totals).
+- `D day kind model repo in out cache_r cache_w reason cost reqs sessions active_min`:
+  per local day, agent, model and git root (`cost` is `-` when unknown).
+- `L kind name used_pct resets_at ts`: the latest plan-limit reading.
+
+Unknown or malformed lines are skipped. `D` rows older than
+`[retention] agents` (default 30 days) are dropped. The file holds paths of
+session logs and repositories; it lives in the data directory like
+everything else and is not served except through `g` (README, privacy).
 
 ## Size
 

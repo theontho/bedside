@@ -147,11 +147,13 @@ would only run into the rate limit.
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `R` (tier `job`) |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
+| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details) | `G` |
 
 `p` and `n` are newer than protocol version 1 itself. A daemon that serves
 them says so in its info (`procs=…`, `sensors=1`); clients must not send
 them otherwise, since an older daemon answers an unknown request with `E`.
 Clients of an older daemon simply show no process or sensors box.
+Likewise `g` only when the info has `agents=`.
 
 ### Processes (`p` → `P`)
 
@@ -282,6 +284,36 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 A numeric field the host cannot measure is `null` (macOS: the pressure and
 GPU fields); clients treat it as unavailable ("n/a"), not as an error.
 
+### `G` object (coding agents)
+
+JSON: `t` (the daemon's time), `details` (whether repository paths,
+worktrees, branches, working directories, session ids and titles are
+included), `kinds` (agents with logs on the host), and:
+
+- `live` (at most 64): agent processes, each matched to the newest session
+  log of its kind with the same working directory, and logs written in the
+  last 15 minutes that no process claimed: `kind`, `pid` (0: no process found), `state` (`working`:
+  log written in the last 30 s or the process tree above 5 % CPU; `idle`:
+  a process otherwise; `recent`: no process), sorted working first, `model`, `start`, `last` (Unix seconds),
+  `subagents`, `procs`, `cpu` (% of a core over the process tree, `null`
+  until two readings), `rss` (bytes), `tok_min`, the session's tokens `in`,
+  `out`, `cache_r`, `cache_w`, `reason`, `tok` (sum of the first four),
+  `cost` (USD or `null`), and with details `session`, `cwd`, `repo` (git
+  root), `worktree`, `branch`, `title`.
+- `today`: today's totals per kind (`in` … `tok`, `cost`, `reqs`,
+  `sessions`, `active_min`).
+- `days`: per-day rows since `since`: `day` (local `YYYY-MM-DD`), `kind`,
+  `model`, `repo` (empty without details) and the fields of `today`.
+- `limits`: plan-limit use where the log records it (Codex): `kind`,
+  `name` (`5h`, `week`), `used_pct`, `resets_at`, `ts`.
+- `spark`: the host's tokens per minute over the last 60 minutes, oldest
+  first.
+
+Details are sent to Unix-socket clients and withheld from TCP clients
+unless `[api] agent_details = "all"`; `"none"` withholds them from both.
+Flag 1 withholds them for this request (the TUI's privacy levels).
+A daemon with tracking off answers `E` `NoAgents`.
+
 ## Info keys
 
 | key | example | meaning |
@@ -310,6 +342,7 @@ GPU fields); clients treat it as unavailable ("n/a"), not as an error.
 | `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`). Daemons before this key are older |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
+| `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 
 Unknown keys must be ignored.
@@ -375,6 +408,15 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `procs`, `ag.claude`, `ag.codex`, `ag.node` | | 1 | every 30 s |
+| `tok.<a>.in`, `.out`, `.cache_r`, `.cache_w`, `.reason` | tokens/min | 1 | coding agent `<a>` (`claude`, `codex`, `pi`, `copilot`, `agy`): tokens of requests logged since the last pass (every 5 s), as a rate; `in` excludes cached input |
+| `tok.<a>.cost` | USD/h | 1000 | logged or estimated cost (see README) |
+| `tok.in` … `tok.reason`, `tok.cost` | | | the same summed over agents |
+| `ses.<a>`, `ses` | | 1 | sessions whose log was written in the last 5 minutes |
+| `lim.<a>.<w>` | % | 10 | plan-limit use the agent logs (Codex: `5h`, `week`) |
+
+The agent series are added when an agent first shows activity, and only
+usage logged while the daemon runs goes into them; older logs (within
+`[retention] agents`) fill only the per-day table of `vitals agents`.
 
 On macOS every physical disk is a `d.<d>` series (up to 16): disks are
 looked for again every 60 s, so an external drive attached later is added

@@ -1,5 +1,6 @@
 //! vitals: compact system stats daemon, columnar store and TUI.
 //! A Rust implementation of vitals (same on-disk format and wire protocol).
+mod agents;
 mod auth;
 mod codec;
 mod collect;
@@ -44,6 +45,9 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
        vitals tail [-n 10]                               the same, then follow new samples
        vitals summary --since 7d [--json]                metric statistics, power and cost
        vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
+       vitals agents [--since 7d] [--by kind|repo|model|day] [--json]
+                                                       coding-agent tokens, cost and sessions
+       vitals agents --live [--privacy 1]              running agent sessions
        vitals export --since 2h [--until T] [--step S] [--metrics a,b] --csv
        vitals fsck                                       verify stored chunks
        vitals token add NAME | list | revoke NAME        API client tokens ([api] tokens)
@@ -78,7 +82,7 @@ const WITH_VALUE: [&str; 20] = [
     "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy",
     "--scroll", "--until", "--zoom", "-n", "--token",
 ];
-const FLAGS: [&str; 7] = ["--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run"];
+const FLAGS: [&str; 9] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live"];
 
 /// The positional words of `list` (command, then its arguments), skipping
 /// options and their values; Err(index) for an option that is not known.
@@ -200,6 +204,7 @@ fn main() {
                 spec: spec.to_string(),
                 zoom,
                 jobs: args.flag("--jobs"),
+                agents: args.flag("--agents"),
                 ansi: ansi.is_some(),
                 keys: args.opt("--keys").map(|k| k.as_bytes().to_vec()),
                 scroll,
@@ -223,6 +228,16 @@ fn main() {
         "service" => service::run(&cfg, pos.get(1).map(String::as_str), args.flag("--dry-run")),
         "summary" => report::summary(&cfg, host, args.opt("--since"), args.flag("--json")),
         "jobs" => report::jobs(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--json")),
+        "agents" => agents::report::run(
+            &cfg,
+            host,
+            args.opt("--since"),
+            args.opt("--by"),
+            args.flag("--live"),
+            args.flag("--json"),
+            args.opt("--privacy").map_or(0, |v| v.parse::<u8>().unwrap_or(1).min(2)),
+        ),
+        "bench-agents" => agents::bench(&cfg, &args),
         "export" => report::export_csv(
             &cfg,
             host,
