@@ -539,6 +539,32 @@ on the Mac and 3.8 s for 4.4 s on gpu-box, where Rust used 0.12 and 0.32 s.
   which C and Objective-C could share) in place of the trial loop. Writing
   `zfmt`'s digits straight into the output buffer instead of a `malloc`'d
   `buf_t` and `out_printf("%s")` would remove most of the remaining 21%.
+- **Applied afterwards (branch smallfix5, 7 December).** `c/src/zigfmt.c`
+  is a C port of the f64 Ryu in Zig's own `std/fmt/float.zig` (MIT), with
+  Zig's decimal layout and rounding and an integer fast path; vitals-objc
+  compiles the same file (`objc/src/VTZigFmt.m`), and C's export writes
+  each cell straight into the output buffer. Export output is byte-identical
+  to before on real data on both hosts. A differential test
+  (`make -C c zigfmt-diff`, 3 to 5 million doubles at six precisions on
+  the Mac and gpu-box) and a direct comparison with Zig's `{d}` and
+  `{d:.0}` to `{d:.4}` on 3 million doubles found one class of
+  difference: at some powers of two the trial loop printed 17 digits where
+  Ryu, like Zig, finds 16 (the round-trip interval is wider above such a
+  value than below), so the new code is the one that matches Zig there.
+  `export --since 1d --csv` against the installed daemons, median of 10
+  runs, old and new binaries interleaved:
+
+  | host | port | before: wall, CPU | after: wall, CPU | MB/s before → after |
+  |---|---|---|---|---|
+  | Mac (load 5 to 8) | C | 1.44 s, 1.09 s | 0.43 s, 0.11 s | 6.6 → 21.9 |
+  | Mac | Objective-C | 1.21 s, 0.83 s | 0.53 s, 0.17 s | 7.4 → 16.8 |
+  | gpu-box (load 17 to 22) | C | 5.71 s, 4.80 s | 1.09 s, 0.30 s | 4.6 → 23.8 |
+  | gpu-box | Objective-C | 5.98 s, 5.06 s | 1.48 s, 0.61 s | 4.1 → 16.6 |
+
+  For comparison, Rust in the same session: 0.48 to 0.52 s wall (0.15 s
+  CPU) on the Mac and 1.3 to 1.5 s (0.5 s CPU) on gpu-box. C and
+  Objective-C exports are now as fast as Rust's, mostly waiting for the
+  daemon.
 
 ## 4. Build, size and dependencies
 

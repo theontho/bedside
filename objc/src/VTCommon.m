@@ -14,6 +14,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../../c/src/zigfmt.h"
+
 // ------------------------------------------------------------ integers
 
 int64_t vt_f2i(double x) {
@@ -452,144 +454,10 @@ NSString *VTHomePath(NSString *rel) { return [NSString stringWithFormat:@"%@/%@"
 
 // ------------------------------------------------------------ formatting
 
-// Shortest decimal digits that round-trip (what Ryu gives Zig).
-static void shortest(double v, uint64_t *mant, int *exp10) {
-    char tmp[40];
-    for (int p = 0; p < 17; p++) {
-        snprintf(tmp, sizeof tmp, "%.*e", p, v);
-        if (strtod(tmp, NULL) == v || p == 16) break;
-    }
-    uint64_t m = 0;
-    int nd = 0;
-    char *s = tmp;
-    for (; *s && *s != 'e'; s++) {
-        if (*s >= '0' && *s <= '9') {
-            m = m * 10 + (uint64_t)(*s - '0');
-            nd++;
-        }
-    }
-    int e = atoi(s + 1);
-    while (m != 0 && m % 10 == 0) {
-        m /= 10;
-        nd--;
-    }
-    if (m == 0) {
-        *mant = 0;
-        *exp10 = 0;
-        return;
-    }
-    *mant = m;
-    *exp10 = e - (nd - 1);
-}
-
-static unsigned dec_len(uint64_t v) {
-    unsigned n = 1;
-    while (v >= 10) {
-        v /= 10;
-        n++;
-    }
-    return n;
-}
-
-static BOOL pow10ish(uint64_t n) {
-    while (n != 0) {
-        if (n % 10 != 0) return NO;
-        n /= 10;
-    }
-    return YES;
-}
-
-// A tiny fixed-capacity appender for vt_zfmt (output is at most ~330 chars).
-typedef struct {
-    char *p;
-    size_t len, cap;
-} zbuf_t;
-
-static void zput(zbuf_t *b, const char *s, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        if (b->len + 1 < b->cap) b->p[b->len] = s[i];
-        b->len++;
-    }
-}
-
-static void zch(zbuf_t *b, char c) { zput(b, &c, 1); }
-
+// Zig's "{d}" formatting (Ryu shortest digits) is shared with vitals-c:
+// c/src/zigfmt.c, compiled into this binary through VTZigFmt.m.
 char *vt_zfmt(char *buf, size_t cap, double v, int prec) {
-    if (isnan(v)) {
-        snprintf(buf, cap, "%snan", signbit(v) ? "-" : "");
-        return buf;
-    }
-    if (isinf(v)) {
-        snprintf(buf, cap, "%sinf", v < 0 ? "-" : "");
-        return buf;
-    }
-    BOOL neg = signbit(v) != 0;
-    uint64_t m;
-    int e;
-    shortest(fabs(v), &m, &e);
-    unsigned olen = dec_len(m);
-    if (prec >= 0) {
-        size_t round_digit = 0;
-        if (e > 0) {
-            round_digit = (olen - 1) + (size_t)prec + (size_t)e;
-        } else {
-            size_t min_exp = (size_t)(-e);
-            if ((size_t)prec + olen > min_exp) round_digit = (size_t)prec + olen - min_exp;
-        }
-        if (round_digit < olen) {
-            for (size_t i = round_digit + 1; i < olen; i++) {
-                m /= 10;
-                e++;
-            }
-            if (m % 10 >= 5) {
-                m = m / 10 + 1;
-                e++;
-                if (pow10ish(m)) {
-                    m /= 10;
-                    e++;
-                }
-            }
-        }
-        olen = dec_len(m);
-    }
-    char digits[32];
-    snprintf(digits, sizeof digits, "%llu", (unsigned long long)m);
-    char tmp[400];
-    zbuf_t b = {tmp, 0, sizeof tmp};
-    if (neg) zch(&b, '-');
-    int dp = e + (int)olen;
-    if (dp <= 0) {
-        zput(&b, "0.", 2);
-        size_t dpi = b.len;
-        for (int i = 0; i < -dp; i++) zch(&b, '0');
-        zput(&b, digits, olen);
-        if (prec >= 0) {
-            size_t written = b.len - dpi;
-            for (size_t i = written; i < (size_t)prec; i++) zch(&b, '0');
-            b.len = dpi + (size_t)prec - (prec == 0);
-        }
-    } else if ((unsigned)dp >= olen) {
-        zput(&b, digits, olen);
-        for (unsigned i = olen; i < (unsigned)dp; i++) zch(&b, '0');
-        if (prec > 0) {
-            zch(&b, '.');
-            for (int i = 0; i < prec; i++) zch(&b, '0');
-        }
-    } else {
-        zput(&b, digits, (size_t)dp);
-        zch(&b, '.');
-        size_t dpi = b.len;
-        zput(&b, digits + dp, olen - (unsigned)dp);
-        if (prec >= 0) {
-            size_t written = olen - (unsigned)dp;
-            for (size_t i = written; i < (size_t)prec; i++) zch(&b, '0');
-            b.len = dpi + (size_t)prec - (prec == 0);
-        }
-    }
-    if (b.len >= sizeof tmp) b.len = sizeof tmp - 1;
-    size_t n = b.len < cap - 1 ? b.len : cap - 1;
-    memcpy(buf, tmp, n);
-    buf[n] = 0;
+    zig_fmt(buf, cap, v, prec);
     return buf;
 }
 

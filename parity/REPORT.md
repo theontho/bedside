@@ -2314,6 +2314,74 @@ No new difference: the only non-timing ones are Go's `--listen`, as
 before. Go's gpu-box `hostile-client-answers` difference from the
 shootout run (empty job key) did not appear this time.
 
+## Fixes on branch smallfix5 (7 December 2026: C and Objective-C export speed, a Go test flake)
+
+- **C, Objective-C: shortest float digits by Ryu instead of trial.** `zfmt`
+  / `vt_zfmt` found Zig's `{d}` digits by `snprintf("%.*e", p)` + `strtod`
+  for p = 0, 1, ... (most of export's time, see docs/SHOOTOUT.md §3). New
+  `c/src/zigfmt.c`, a C port of the f64 Ryu in Zig's `std/fmt/float.zig`
+  (MIT; tables copied and checked against their definition) plus Zig's
+  decimal layout and an integer fast path, shared by both ports
+  (`objc/src/VTZigFmt.m` includes it). C's export writes cells straight into
+  the output buffer. Exports are 3 to 5 times faster (Mac C 1.44 → 0.43 s,
+  gpu-box C 5.7 → 1.1 s, Objective-C 1.21 → 0.53 s and 6.0 → 1.5 s).
+- **Behaviour.** `export --since … --until … --csv` against the installed
+  daemons is byte-identical old vs new (both ports, both hosts), and on the
+  Mac new vs vitals-zig against the same daemon. `make -C c zigfmt-diff`
+  compares the new formatter with the old trial loop (kept as
+  `c/tests/zigfmt_ref.h`) on millions of doubles (random bit patterns,
+  subnormals, powers of 2 and 10 and neighbours, 2^53 ± k, ties at each
+  precision, -0, NaN, inf) at `{d}` and `{d:.0}` to `{d:.4}`: 0 failures on
+  5 M (Mac, libSystem) and 3 M (gpu-box, glibc). The only differences are
+  at some powers of two where the old loop printed 17 digits and Ryu finds
+  16 (the round-trip interval is wider above the value); a Zig program
+  printing the same 3 M doubles at all six precisions matched the new code
+  byte for byte, so these were small Zig-parity bugs of the old code. A
+  20,000-value version runs in `make test`.
+- **Go: `TestMouseNeverKeys` "esc then p" flake.** Cause: the test aged the
+  held ESC with `keyPendNs -= 2 * escJoinNs` (100 ms) on the
+  process-relative `sys.MonoNs()` clock; the test runs about 100 ms after
+  the test binary starts, so the subtraction wrapped the unsigned clock,
+  the ESC looked fresh, and `p` was read as alt+p. It always shows with
+  `-count` (otherwise the cached pass is reported). The other reads in that
+  test also depended on less than 50 ms passing between calls. Fix:
+  `App.keyClock` (nil = `sys.MonoNs`) times the held ESC and the test uses a
+  fake clock that it advances; the code path is otherwise unchanged. On
+  main: 5 of 6 `-count=5` runs failed on the Mac; with the fix
+  `-count=50` passes on the Mac (6 runs focused, 1 whole package), gpu-box
+  and lin-nas (3 focused, 1 whole package each).
+
+### Verification
+
+- c: `make test` 131 tests, 0 failed (Mac, gpu-box, lin-nas). objc: `make
+  test` Mac 121 tests, gpu-box 130, 0 failed checks. go: `go vet` and `go
+  test ./...` pass on Mac and gpu-box (and lin-nas).
+- `parity/run.sh --only cli,dump,keys vitals-zig <new vitals-c, vitals-objc, vitals-go>`:
+
+```
+Mac
+check             | vitals-zig       | vitals-c         | vitals-objc      | vitals-go
+------------------+------------------+------------------+------------------+-----------------
+cli               | identical        | identical        | identical        | differs 1/26
+dump-fake-btop    | identical        | identical        | identical        | identical
+dump-fake-classic | identical        | identical        | identical        | identical
+dump-fake-jobs    | identical        | identical        | identical        | identical
+dump-fake-fleet   | identical        | identical        | identical        | identical
+keys: shift-right | ok               | ok               | ok               | ok
+keys: F1          | ok               | ok               | ok               | ok
+keys: F2          | ok               | ok               | ok               | ok
+
+gpu-box: the same, except cli differs 1/26 for vitals-c, vitals-objc and vitals-go
+```
+
+  Every `cli` difference is `summary --since 1d --json` with the window
+  ending a second later (timing, as in earlier runs); the export cases are
+  identical. No new differences.
+
+Installed on mac, lin-big-omarchy and lin-omarchy (vitals-c, vitals-objc,
+vitals-go; services restarted; lin-omarchy's vitals-objc is the gpu-box
+build, as it has no GNUstep).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

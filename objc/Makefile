@@ -36,7 +36,7 @@ DBG := -O0 -g
 SANFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 
 SRC := $(wildcard src/*.m) $(wildcard src/$(PLAT)/*.m)
-HDR := $(wildcard src/*.h) $(wildcard src/$(PLAT)/*.h)
+HDR := $(wildcard src/*.h) $(wildcard src/$(PLAT)/*.h) ../c/src/zigfmt.h ../c/src/zigfmt.c
 OBJ := $(patsubst src/%.m,build/obj/%.o,$(SRC))
 DOBJ := $(patsubst src/%.m,build/dbg/%.o,$(SRC))
 AOBJ := $(patsubst src/%.m,build/asan/%.o,$(SRC))

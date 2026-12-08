@@ -9,6 +9,7 @@
 #include "jobs.h"
 #include "json.h"
 #include "series.h"
+#include "zigfmt.h"
 
 /* Max buckets per series fetched for statistics. */
 #define MAX_BUCKETS 50000
@@ -801,7 +802,7 @@ int cmd_export(config_t *cfg, const char *host, const char *since_arg, const cha
     }
     if (wall_col) out_str(",wall_w");
     out_str("\n");
-    char t[64];
+    char t[65];
     for (size_t i = 0; i < nb; i++) {
         bool any = false;
         for (size_t c = 0; c < nn; c++) any = any || !isnan(cols[c][i]);
@@ -811,13 +812,15 @@ int cmd_export(config_t *cfg, const char *host, const char *since_arg, const cha
         local_tm(ts, &tm);
         out_printf("%04d-%02d-%02dT%02d:%02d:%02d,%lld", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
                    tm.tm_sec, (long long)ts);
+        /* the cells go straight into the output buffer: t[0] is the comma */
+        t[0] = ',';
         for (size_t c = 0; c < nn; c++) {
-            if (isnan(cols[c][i])) out_str(",");
-            else out_printf(",%s", zfmt(t, sizeof t, cols[c][i], -1));
+            if (isnan(cols[c][i])) out_write(",", 1);
+            else out_write(t, 1 + zig_fmt(t + 1, sizeof t - 1, cols[c][i], -1));
         }
         if (wall_col) {
-            if (isnan(wall_col[i])) out_str(",");
-            else out_printf(",%s", zfmt(t, sizeof t, wall_col[i], 1));
+            if (isnan(wall_col[i])) out_write(",", 1);
+            else out_write(t, 1 + zig_fmt(t + 1, sizeof t - 1, wall_col[i], 1));
         }
         out_str("\n");
     }
