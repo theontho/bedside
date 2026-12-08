@@ -1399,6 +1399,8 @@ void app_draw(app_t *app) {
         app->jobs.price = info_num(&app->info, "price_per_kwh");
         const char *cur = info_get(&app->info, "currency");
         app->jobs.currency = cur ? cur : "$";
+        const char *os = info_get(&app->info, "os");
+        app->jobs.macos = os && !strcmp(os, "macos");
         char lb[96];
         const char *lm = app_loading_msg(app, lb, sizeof lb);
         if (lm && app->connecting) {

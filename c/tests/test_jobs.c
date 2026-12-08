@@ -1,6 +1,7 @@
 /* Job files (every platform) and, on Linux, the tracker against a fake
  * cgroup tree and agent-coord state.json. */
 #include <signal.h>
+#include <sys/wait.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -181,5 +182,112 @@ TEST(jobs_tracker_fake_cgroups) {
     free(scope);
     free(ac);
     free(data);
+}
+#endif
+
+typedef struct {
+    int32_t pid;
+    proc_usage_t u;
+} fake_use_t;
+
+static bool fake_read(void *ctx, int32_t pid, proc_usage_t *out) {
+    for (fake_use_t *f = ctx; f->pid; f++)
+        if (f->pid == pid) {
+            *out = f->u;
+            return true;
+        }
+    return false;
+}
+
+TEST(jobs_process_tree_reaped_children_counted_once) {
+    proc_tree_t tr = {0};
+    /* root 10 -> child 11 -> grandchild 12; 99 is unrelated */
+    proc_entry_t p1[] = {{99, 1, 1}, {10, 1, 5}, {11, 10, 6}, {12, 11, 7}};
+    proc_entries_sort(p1, 4);
+    fake_use_t u[] = {{99, {.u = 1000}}, {10, {.u = 100, .mem = 1}}, {11, {.u = 200, .s = 20, .rd = 5, .mem = 2}},
+                      {12, {.u = 300, .e = 7, .has_e = true, .mem = 4}}, {0, {0}}};
+    CHECK(proc_tree_sample(&tr, p1, 4, 10, 5, fake_read, u));
+    CHECK_EQ(tr.u, 600);
+    CHECK_EQ(tr.mem, 7);
+    CHECK(tr.has_e);
+    /* 12 runs on to 350 and is reaped by 11 (child time 350); 11 adds 10 */
+    proc_entry_t p2[] = {{99, 1, 1}, {10, 1, 5}, {11, 10, 6}};
+    proc_entries_sort(p2, 3);
+    u[2].u = (proc_usage_t){.u = 210, .s = 20, .cu = 350, .rd = 9, .mem = 2};
+    CHECK(proc_tree_sample(&tr, p2, 3, 10, 5, fake_read, u));
+    CHECK_EQ(tr.u, 660);
+    CHECK_EQ(tr.rd, 9);
+    CHECK_EQ(tr.e, 7);
+    /* 11 exits (reaped by 10 with child time 210+350), unseen child 13 of 10
+     * lived and was reaped in between (child time +40) */
+    proc_entry_t p3[] = {{10, 1, 5}, {14, 1, 9}};
+    proc_entries_sort(p3, 2);
+    u[1].u = (proc_usage_t){.u = 100, .cu = 210 + 350 + 40, .mem = 1};
+    CHECK(proc_tree_sample(&tr, p3, 2, 10, 5, fake_read, u));
+    CHECK_EQ(tr.u, 700);
+    CHECK_EQ(tr.s, 20);
+    /* a pid reused by another process: the root is gone */
+    proc_entry_t p4[] = {{10, 1, 50}};
+    CHECK(!proc_tree_sample(&tr, p4, 1, 10, 5, fake_read, u));
+    CHECK(!proc_tree_sample(&tr, p4, 0, 10, 5, fake_read, u));
+    proc_tree_free(&tr);
+}
+
+#ifdef __APPLE__
+#include "collect.h"
+
+/* The tracker against a real process tree: this test's own child. */
+TEST(jobs_tracker_macos_process_tree) {
+    char *root = test_tmpdir("mactracker");
+    char *ac = xasprintf("%s/ac", root), *data = xasprintf("%s/data", root);
+    mkdirp(ac);
+    pid_t child = fork();
+    if (child == 0) {
+        volatile uint64_t x = 0;
+        for (;;) x++;
+    }
+    char *state = xasprintf("{\"leases\": [{\"id\": \"L7\", \"agent\": \"bob\", \"label\": \"t\", \"pid\": %d, "
+                            "\"cores\": 1, \"mem\": 1073741824, \"granted\": %lld}]}",
+                            (int)child, (long long)now_s());
+    char *sp = xasprintf("%s/state.json", ac);
+    FILE *f = fopen(sp, "w");
+    fputs(state, f);
+    fclose(f);
+    config_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.data_dir = data;
+    cfg.agent_coord_dir = ac;
+    cfg.jobs_retention = 86400 * 30;
+    registry_t reg = {0};
+    collector_t *col = collector_new(&reg);
+    tracker_t *t = tracker_new(&cfg, col);
+    CHECK(t != NULL);
+    int64_t now = now_s();
+    now -= now % 2;
+    tracker_tick(t, now, col);
+    sleep_ms(1100);
+    tracker_tick(t, now + 2, col);
+    buf_t j = {0};
+    tracker_json(t, &j, 0);
+    buf_byte(&j, 0);
+    const char *js = (const char *)j.p;
+    char unit[64];
+    snprintf(unit, sizeof unit, "\"unit\":\"pid-%d\"", (int)child);
+    CHECK(strstr(js, "\"lease\":\"L7\"") != NULL);
+    CHECK(strstr(js, unit) != NULL);
+    CHECK(strstr(js, "\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null") != NULL);
+    CHECK(strstr(js, "\"now\":{\"cpu\":") != NULL);
+    kill(child, SIGKILL);
+    waitpid(child, NULL, 0);
+    buf_free(&j);
+    tracker_free(t);
+    collector_free(col);
+    reg_free(&reg);
+    test_rmtree(root);
+    free(root);
+    free(ac);
+    free(data);
+    free(state);
+    free(sp);
 }
 #endif

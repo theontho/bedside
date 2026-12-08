@@ -1,5 +1,6 @@
-/* Job tracking is Linux-only (cgroups); these are the macOS stand-ins. */
-#ifndef __linux__
+/* Job tracking needs Linux cgroups or macOS process trees; these are the
+ * stand-ins elsewhere. */
+#if !defined(__linux__) && !defined(__APPLE__)
 #include "jobs.h"
 
 tracker_t *tracker_new(config_t *cfg, collector_t *col) {
@@ -27,6 +28,6 @@ int tracker_series(tracker_t *t, str_t key, result_t *res) {
 void tracker_bench(config_t *cfg, int n) {
     (void)cfg;
     (void)n;
-    eprint("vitals: job tracking needs Linux\n");
+    eprint("vitals: job tracking needs Linux or macOS\n");
 }
 #endif

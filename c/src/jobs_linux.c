@@ -1,14 +1,20 @@
-/* Per-job tracking for agent-coord leases (Linux, cgroup v2; port of
- * jobs.zig).
+/* Per-job tracking for agent-coord leases (port of jobs.zig).
  *
- * Every 2 s: discover agent-coord job cgroups under the user manager
- * (agent-coord-<lease>-<pid>.scope and the leases' run_unit/unit services),
- * map them to lease id, label and requester from agent-coord's state.json
- * (read-only), and sample cpu.stat, memory.current/peak, io.stat, pressure and
- * NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in 5-minute blocks; a
- * summary line goes to jobs/<YYYY-MM>.jsonl when the job ends. See
- * docs/FORMAT.md ("Job files"). */
-#ifdef __linux__
+ * Linux (cgroup v2), every 2 s: discover agent-coord job cgroups under the
+ * user manager (agent-coord-<lease>-<pid>.scope and the leases'
+ * run_unit/unit services), map them to lease id, label and requester from
+ * agent-coord's state.json (read-only), and sample cpu.stat,
+ * memory.current/peak, io.stat, pressure and NVML per-process VRAM/SM.
+ *
+ * macOS (no cgroups), every 2 s: read state.json when it changed, take one
+ * process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's process
+ * tree from its pid (jobs_tree.c), summing proc_pid_rusage: CPU time (own
+ * plus reaped children), phys_footprint, disk bytes and ri_energy_nj.
+ * Pressure and GPU fields are unavailable there (null in the JSON).
+ *
+ * Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
+ * jobs/<YYYY-MM>.jsonl when the job ends. See docs/FORMAT.md ("Job files"). */
+#if defined(__linux__) || defined(__APPLE__)
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -18,7 +24,18 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __linux__
 #include "collect_linux.h"
+#else
+/* mach's host_t would clash with config.h's */
+#define host_t vt_mach_host_t
+#include <libproc.h>
+#include <mach/mach_time.h>
+#include <sys/resource.h>
+#include <sys/sysctl.h>
+#undef host_t
+#include "nvml.h"
+#endif
 #include "jobs.h"
 #include "json.h"
 #include "parse.h"
@@ -37,6 +54,7 @@ enum { S_CPU, S_CPU_SYS, S_MEM, S_IO_R, S_IO_W, S_PSI_CPU, S_PSI_MEM, S_PSI_IO, 
 typedef struct {
     char *id, *agent, *label, *repo, *run_unit, *unit, *locks;
     double cores, mem, granted;
+    int64_t pid; /* macOS: root of the job's process tree (0: none) */
     bool gpu_lock;
 } lease_t;
 
@@ -77,6 +95,13 @@ typedef struct {
     float spark[NSPARK]; /* cores, last 2 minutes */
     size_t spark_head;
     bool alive;
+    /* macOS: the lease's process tree */
+    proc_tree_t *tree;
+    int32_t tree_root;
+    uint64_t tree_start;   /* the root's start time (µs), 0 until seen */
+    uint64_t life_base[2]; /* tree CPU (ns) from before the grant */
+    bool has_prev_e;
+    uint64_t prev_e; /* energy counter (nJ) at the previous tick (measured) */
 } job_t;
 
 struct tracker {
@@ -95,8 +120,18 @@ struct tracker {
     int64_t last_gpu_query, last_persist, last_retention;
     char *jobs_dir;
     scratch_t scratch;
+#ifdef __linux__
     nvml_proc_t procs_buf[256];
     nvml_putil_t putil_buf[256];
+#else
+    /* macOS process table snapshot (sorted by ppid) and rusage reader */
+    unsigned char *raw;
+    size_t raw_cap;
+    proc_entry_t *procs;
+    size_t nprocs, procs_cap;
+    uint64_t tb_num, tb_den;
+    bool v6_ok;
+#endif
 };
 
 /* Per-phase thread CPU time for `vitals bench-jobs`. */
@@ -161,7 +196,11 @@ static int64_t mtime_ns(const char *path, bool *ok) {
     struct stat st;
     *ok = stat(path, &st) == 0;
     if (!*ok) return 0;
+#ifdef __APPLE__
+    return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
     return (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
 }
 
 /* Re-read the leases from state.json if it changed (rate-limited). */
@@ -207,6 +246,8 @@ static void refresh_leases(tracker_t *t, bool force) {
         l.cores = json_num(json_get(o, "cores"));
         l.mem = json_num(json_get(o, "mem"));
         l.granted = json_num(json_get(o, "granted"));
+        double pid = json_num(json_get(o, "pid"));
+        l.pid = pid >= 1 && pid <= INT32_MAX ? (int64_t)pid : 0;
         buf_t lb = {0};
         const jval_t *lk = json_get(o, "locks");
         if (lk && lk->type == J_ARR) {
@@ -228,6 +269,17 @@ static void refresh_leases(tracker_t *t, bool force) {
     t->has_state_mtime = true;
 }
 
+static void restore(tracker_t *t, job_t *j);
+
+static void close_job(job_t *j) {
+    for (int i = 0; i < 8; i++)
+        if (j->fds[i] >= 0) {
+            close(j->fds[i]);
+            j->fds[i] = -1;
+        }
+}
+
+#ifdef __linux__
 static const lease_t *find_lease(tracker_t *t, const char *id) {
     for (size_t i = 0; i < t->nleases; i++)
         if (!strcmp(t->leases[i].id, id)) return &t->leases[i];
@@ -259,16 +311,6 @@ static void open_fds(job_t *j, const char *cdir) {
         j->fds[i] = open(p, O_RDONLY | O_CLOEXEC);
     }
 }
-
-static void close_job(job_t *j) {
-    for (int i = 0; i < 8; i++)
-        if (j->fds[i] >= 0) {
-            close(j->fds[i]);
-            j->fds[i] = -1;
-        }
-}
-
-static void restore(tracker_t *t, job_t *j);
 
 static void add_job(tracker_t *t, const lease_t *lease, const char *unit, const char *cdir, int64_t now) {
     /* a restarted managed unit keeps its lease: reuse the finished entry */
@@ -368,6 +410,7 @@ static void discover(tracker_t *t, int64_t now) {
 }
 
 /* ------------------------------------------------------------ files */
+#endif
 
 static int append_file(const char *path, const void *data, size_t n) {
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
@@ -465,12 +508,18 @@ static void common_json(buf_t *b, const job_t *j, int64_t now) {
     kv_f(b, "mem_avg", 0, j->mem_n > 0 ? j->mem_sum / (double)j->mem_n : 0);
     kv_u(b, "io_r", j->io[0]);
     kv_u(b, "io_w", j->io[1]);
-    kv_f(b, "psi_cpu_s", 1, (double)j->psi_us[0] / 1e6);
-    kv_f(b, "psi_mem_s", 1, (double)j->psi_us[1] / 1e6);
-    kv_f(b, "psi_io_s", 1, (double)j->psi_us[2] / 1e6);
-    kv_u(b, "vram_peak", j->vram_peak);
-    kv_f(b, "sm_avg", 1, j->sm_n > 0 ? j->sm_sum / (double)j->sm_n : 0);
-    kv_f(b, "gpu_active_s", 0, j->gpu_active_s);
+    if (j->tree) {
+        /* macOS process trees: no pressure, no per-process GPU */
+        buf_cstr(b, ",\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null,\"sm_avg\":null,"
+                    "\"gpu_active_s\":null");
+    } else {
+        kv_f(b, "psi_cpu_s", 1, (double)j->psi_us[0] / 1e6);
+        kv_f(b, "psi_mem_s", 1, (double)j->psi_us[1] / 1e6);
+        kv_f(b, "psi_io_s", 1, (double)j->psi_us[2] / 1e6);
+        kv_u(b, "vram_peak", j->vram_peak);
+        kv_f(b, "sm_avg", 1, j->sm_n > 0 ? j->sm_sum / (double)j->sm_n : 0);
+        kv_f(b, "gpu_active_s", 0, j->gpu_active_s);
+    }
     kv_f(b, "e_cpu_wh", 3, j->e_cpu_j / 3600);
     kv_f(b, "e_gpu_wh", 3, j->e_gpu_j / 3600);
     kv_f(b, "e_wh", 3, (j->e_cpu_j + j->e_gpu_j) / 3600);
@@ -616,29 +665,10 @@ static void retention(tracker_t *t, int64_t now) {
 
 /* ------------------------------------------------------------ sampling */
 
-static const char *read_fd(int fd, char *buf, size_t cap, size_t *n) {
-    long r = pread_small(fd, buf, cap);
-    if (r < 0) return NULL;
-    *n = (size_t)r;
-    return buf;
-}
-
 static int64_t round_i(double v) { return f2i(v); }
 
-static void sample_job(tracker_t *t, job_t *j, uint64_t now_ns) {
-    char buf[4096];
-    size_t n;
-    double dt = j->prev_ns > 0 ? (double)(now_ns - j->prev_ns) / 1e9 : 0;
-    j->cpu_delta_us = 0;
-    int64_t now = now_s();
-    const char *text = read_fd(j->fds[0], buf, sizeof buf, &n);
-    if (!text) {
-        j->alive = false;
-        return;
-    }
-    j->last_seen = now;
-    cg_cpu_stat_t cs;
-    parse_cpu_stat(text, n, &cs);
+/* Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline. */
+static void record_cpu(tracker_t *t, job_t *j, int64_t now, double dt, cg_cpu_stat_t cs) {
     if (!j->has_cpu_base) {
         j->cpu_base = cs;
         j->has_cpu_base = true;
@@ -658,16 +688,59 @@ static void sample_job(tracker_t *t, job_t *j, uint64_t now_ns) {
     j->prev_cpu = cs;
     j->has_prev_cpu = true;
     j->cpu = cs;
+}
+
+/* Memory in use now (bytes): the mem series, average and peak. */
+static void record_mem(tracker_t *t, job_t *j, int64_t now, uint64_t v) {
+    record(t, j, now, S_MEM, (int64_t)(v >> 20));
+    j->mem_sum += (double)v;
+    j->mem_n++;
+    if (v > j->mem_peak) j->mem_peak = v;
+}
+
+/* Cumulative disk bytes read and written: the io.r and io.w series. */
+static void record_io(tracker_t *t, job_t *j, int64_t now, double dt, const uint64_t io[2]) {
+    if (!j->has_io_base) {
+        memcpy(j->io_base, io, sizeof j->io_base);
+        j->has_io_base = true;
+    }
+    if (j->has_prev_io && dt > 0) {
+        record(t, j, now, S_IO_R, round_i(sig((double)subs(io[0], j->prev_io[0]) / 1024 / dt, 2)));
+        record(t, j, now, S_IO_W, round_i(sig((double)subs(io[1], j->prev_io[1]) / 1024 / dt, 2)));
+    }
+    memcpy(j->prev_io, io, sizeof j->prev_io);
+    j->has_prev_io = true;
+    memcpy(j->io, io, sizeof j->io);
+}
+
+#ifdef __linux__
+static const char *read_fd(int fd, char *buf, size_t cap, size_t *n) {
+    long r = pread_small(fd, buf, cap);
+    if (r < 0) return NULL;
+    *n = (size_t)r;
+    return buf;
+}
+
+static void sample_job(tracker_t *t, job_t *j, uint64_t now_ns) {
+    char buf[4096];
+    size_t n;
+    double dt = j->prev_ns > 0 ? (double)(now_ns - j->prev_ns) / 1e9 : 0;
+    j->cpu_delta_us = 0;
+    int64_t now = now_s();
+    const char *text = read_fd(j->fds[0], buf, sizeof buf, &n);
+    if (!text) {
+        j->alive = false;
+        return;
+    }
+    j->last_seen = now;
+    cg_cpu_stat_t cs;
+    parse_cpu_stat(text, n, &cs);
+    record_cpu(t, j, now, dt, cs);
     uint64_t v;
     if ((text = read_fd(j->fds[1], buf, sizeof buf, &n))) {
         str_t s = {text, n};
         while (s.n && (s.p[s.n - 1] == '\n' || s.p[s.n - 1] == ' ')) s.n--;
-        if (parse_u64(s.p, s.n, &v)) {
-            record(t, j, now, S_MEM, (int64_t)(v >> 20));
-            j->mem_sum += (double)v;
-            j->mem_n++;
-            if (v > j->mem_peak) j->mem_peak = v;
-        }
+        if (parse_u64(s.p, s.n, &v)) record_mem(t, j, now, v);
     }
     if ((text = read_fd(j->fds[2], buf, sizeof buf, &n))) {
         str_t s = {text, n};
@@ -677,17 +750,7 @@ static void sample_job(tracker_t *t, job_t *j, uint64_t now_ns) {
     if ((text = read_fd(j->fds[3], buf, sizeof buf, &n))) {
         uint64_t io[2];
         parse_io_stat(text, n, io);
-        if (!j->has_io_base) {
-            memcpy(j->io_base, io, sizeof io);
-            j->has_io_base = true;
-        }
-        if (j->has_prev_io && dt > 0) {
-            record(t, j, now, S_IO_R, round_i(sig((double)subs(io[0], j->prev_io[0]) / 1024 / dt, 2)));
-            record(t, j, now, S_IO_W, round_i(sig((double)subs(io[1], j->prev_io[1]) / 1024 / dt, 2)));
-        }
-        memcpy(j->prev_io, io, sizeof io);
-        j->has_prev_io = true;
-        memcpy(j->io, io, sizeof io);
+        record_io(t, j, now, dt, io);
     }
     for (int k = 0; k < 3; k++) {
         if (!(text = read_fd(j->fds[4 + k], buf, sizeof buf, &n))) continue;
@@ -783,6 +846,8 @@ static void sample_gpu(tracker_t *t, collector_t *col, int64_t now) {
     }
 }
 
+#endif
+
 /* ------------------------------------------------------------ public */
 
 tracker_t *tracker_new(config_t *cfg, collector_t *col) {
@@ -795,11 +860,23 @@ tracker_t *tracker_new(config_t *cfg, collector_t *col) {
     tracker_t *t = xcalloc(1, sizeof *t);
     t->cfg = cfg;
     t->jobs_dir = dir;
+#ifdef __APPLE__
+    t->tb_num = t->tb_den = 1;
+    mach_timebase_info_data_t tb;
+    if (mach_timebase_info(&tb) == 0 && tb.denom > 0) {
+        t->tb_num = tb.numer;
+        t->tb_den = tb.denom;
+    }
+#endif
     return t;
 }
 
 static void job_destroy(job_t *j) {
     close_job(j);
+    if (j->tree) {
+        proc_tree_free(j->tree);
+        free(j->tree);
+    }
     lease_free(&j->lease);
     free(j->unit);
     free(j);
@@ -817,11 +894,27 @@ void tracker_free(tracker_t *t) {
     free(t->leases);
     scratch_free(&t->scratch);
     free(t->jobs_dir);
+#ifdef __APPLE__
+    free(t->raw);
+    free(t->procs);
+#endif
     free(t);
 }
 
 /* Called every daemon tick (1 s); samples jobs every 2 s. */
+static void end_tick(tracker_t *t, int64_t now, uint64_t *pt);
+#ifdef __APPLE__
+static void tick_trees(tracker_t *t, int64_t now, uint64_t *pt);
+#endif
+
 void tracker_tick(tracker_t *t, int64_t now, collector_t *col) {
+#ifdef __APPLE__
+    (void)col;
+    if (mod_floor(now, INTERVAL) != 0) return;
+    uint64_t pt = cpu_ns();
+    tick_trees(t, now, &pt);
+    end_tick(t, now, &pt);
+#else
     const col_shared_t *sh = collector_shared(col);
     t->acc_busy_us += sh->busy_us;
     if (sh->has_pkg) {
@@ -879,7 +972,14 @@ void tracker_tick(tracker_t *t, int64_t now, collector_t *col) {
     t->acc_pkg_j = 0;
     t->acc_pkg_known = false;
     memset(t->acc_gpu_j, 0, sizeof t->acc_gpu_j);
-    /* finished jobs: cgroup gone (swap-remove, as Zig, so the order matches) */
+    end_tick(t, now, &pt);
+#endif
+}
+
+/* Drop finished jobs (summary line), persist and apply retention. */
+static void end_tick(tracker_t *t, int64_t now, uint64_t *pt) {
+    /* finished jobs: cgroup (or process tree) gone (swap-remove, as Zig, so
+     * the order matches) */
     size_t i = 0;
     while (i < t->njobs) {
         job_t *j = t->jobs[i];
@@ -892,7 +992,7 @@ void tracker_tick(tracker_t *t, int64_t now, collector_t *col) {
             i++;
         }
     }
-    mark(5, &pt);
+    mark(5, pt);
     if (now - t->last_persist >= 60) {
         persist(t);
         t->last_persist = now;
@@ -901,8 +1001,226 @@ void tracker_tick(tracker_t *t, int64_t now, collector_t *col) {
         retention(t, now);
         t->last_retention = now;
     }
-    mark(4, &pt);
+    mark(4, pt);
 }
+
+#ifdef __APPLE__
+/* ------------------------------------------------------------ macOS trees */
+
+/* The process table: one KERN_PROC_ALL snapshot, sorted by ppid. struct
+ * kinfo_proc (LP64, arm64 and x86_64) is 648 bytes; kp_proc.p_starttime
+ * (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560. */
+#define KP_SIZE 648
+static bool table_load(tracker_t *t) {
+    t->nprocs = 0;
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    for (int tries = 0; tries < 4; tries++) {
+        size_t need = 0;
+        if (t->raw_cap < 64 * KP_SIZE) {
+            if (sysctl(mib, 3, NULL, &need, NULL, 0) != 0) return false;
+            t->raw_cap = need + need / 4 + 16 * KP_SIZE;
+            free(t->raw);
+            t->raw = xmalloc(t->raw_cap);
+        }
+        size_t len = t->raw_cap;
+        if (sysctl(mib, 3, t->raw, &len, NULL, 0) != 0) {
+            /* ENOMEM: the table grew past the buffer */
+            need = 0;
+            if (sysctl(mib, 3, NULL, &need, NULL, 0) != 0) return false;
+            size_t cap = need + need / 4 > t->raw_cap * 2 ? need + need / 4 : t->raw_cap * 2;
+            free(t->raw);
+            t->raw = xmalloc(cap);
+            t->raw_cap = cap;
+            continue;
+        }
+        size_t n = len / KP_SIZE;
+        if (n > t->procs_cap) {
+            t->procs_cap = n + n / 4;
+            t->procs = xrealloc(t->procs, t->procs_cap * sizeof *t->procs);
+        }
+        for (size_t i = 0; i < n; i++) {
+            const unsigned char *r = t->raw + i * KP_SIZE;
+            int64_t sec;
+            int32_t usec, pid, ppid;
+            memcpy(&sec, r, 8);
+            memcpy(&usec, r + 8, 4);
+            memcpy(&pid, r + 40, 4);
+            memcpy(&ppid, r + 560, 4);
+            proc_entry_t *e = &t->procs[t->nprocs++];
+            e->pid = pid;
+            e->ppid = ppid;
+            e->start_us = (uint64_t)(sec > 0 ? sec : 0) * 1000000u + (uint64_t)(usec > 0 ? usec : 0);
+        }
+        proc_entries_sort(t->procs, t->nprocs);
+        return true;
+    }
+    return false;
+}
+
+static bool table_has(const tracker_t *t, int32_t pid) {
+    for (size_t i = 0; i < t->nprocs; i++)
+        if (t->procs[i].pid == pid) return true;
+    return false;
+}
+
+/* proc_pid_rusage reader: v6 for energy, v4 before macOS 14. The buffer is
+ * sized past every SDK's v6. */
+static bool rusage_read(void *ctx, int32_t pid, proc_usage_t *out) {
+    tracker_t *t = ctx;
+    uint64_t ri[2 + 80];
+    bool v6 = true;
+    if (proc_pid_rusage(pid, 6, (rusage_info_t *)ri) != 0) {
+        v6 = false;
+        if (t->v6_ok || proc_pid_rusage(pid, 4, (rusage_info_t *)ri) != 0) return false;
+    }
+    if (v6) t->v6_ok = true;
+    const uint64_t *f = ri + 2; /* after the 16-byte UUID */
+#define NS_OF(x) ((x) > UINT64_MAX / t->tb_num ? UINT64_MAX : (x) * t->tb_num) / t->tb_den
+    out->u = NS_OF(f[0]);
+    out->s = NS_OF(f[1]);
+    out->cu = NS_OF(f[10]);
+    out->cs = NS_OF(f[11]);
+#undef NS_OF
+    out->rd = f[16];
+    out->wr = f[17];
+    out->e = v6 ? f[40] : 0;
+    out->mem = f[7];
+    out->has_e = v6;
+    return true;
+}
+
+static job_t *job_of_lease(tracker_t *t, const char *id) {
+    for (size_t i = 0; i < t->njobs; i++)
+        if (!strcmp(t->jobs[i]->lease.id, id)) return t->jobs[i];
+    return NULL;
+}
+
+static char *tree_unit(const lease_t *l) {
+    if (l->run_unit[0]) return xstrdup(l->run_unit);
+    if (l->unit[0]) return xstrdup(l->unit);
+    return xasprintf("pid-%lld", (long long)l->pid);
+}
+
+static void add_tree_job(tracker_t *t, const lease_t *lease, int64_t now) {
+    job_t *j = xcalloc(1, sizeof *j);
+    lease_copy(&j->lease, lease);
+    double g = lease->granted;
+    j->start = (g > 0 && g < 4e18 && SANE_TIME((int64_t)g)) ? (int64_t)g : now;
+    j->seen_start = now;
+    j->last_seen = now;
+    j->unit = tree_unit(lease);
+    for (int i = 0; i < 8; i++) j->fds[i] = -1;
+    for (int s = 0; s < NS; s++) j->last[s] = MISSING;
+    for (int i = 0; i < NSPARK; i++) j->spark[i] = NAN;
+    j->alive = true;
+    j->tree = xcalloc(1, sizeof *j->tree);
+    j->tree_root = (int32_t)lease->pid;
+    clear_block(j, now - mod_floor(now, INTERVAL));
+    if (t->njobs == t->cap) {
+        t->cap = t->cap ? t->cap * 2 : 8;
+        t->jobs = xrealloc(t->jobs, t->cap * sizeof *t->jobs);
+    }
+    t->jobs[t->njobs++] = j;
+    restore(t, j);
+}
+
+/* The lease's pid changed (a restarted unit or pidfile): follow the new
+ * tree; the job's totals keep counting. */
+static void restart_tree(job_t *j, const lease_t *l) {
+    j->tree_root = (int32_t)l->pid;
+    j->tree_start = 0;
+    j->tree->nmembers = 0;
+    char *u = tree_unit(l);
+    free(j->unit);
+    j->unit = str_cut(u);
+    free(u);
+}
+
+static void sample_tree(tracker_t *t, job_t *j, int64_t now, uint64_t now_ns) {
+    proc_tree_t *tr = j->tree;
+    if (j->tree_start == 0) {
+        for (size_t i = 0; i < t->nprocs; i++)
+            if (t->procs[i].pid == j->tree_root) j->tree_start = t->procs[i].start_us;
+        if (j->tree_start == 0) {
+            j->alive = false;
+            return;
+        }
+    }
+    if (!proc_tree_sample(tr, t->procs, t->nprocs, j->tree_root, j->tree_start, rusage_read, t)) {
+        j->alive = false;
+        return;
+    }
+    j->last_seen = now;
+    double dt = j->prev_ns > 0 ? (double)(now_ns - j->prev_ns) / 1e9 : 0;
+    j->cpu_delta_us = 0;
+    /* a root older than the grant (hold --pid of a shell): its earlier CPU
+     * time is not the job's */
+    if (!j->has_cpu_base) {
+        double root_s = (double)j->tree_start / 1e6;
+        if (j->lease.granted > 0 && root_s < j->lease.granted - 2) {
+            j->life_base[0] = tr->u;
+            j->life_base[1] = tr->s;
+        }
+    }
+    cg_cpu_stat_t cs;
+    cs.user_us = subs(tr->u, j->life_base[0]) / 1000;
+    cs.system_us = subs(tr->s, j->life_base[1]) / 1000;
+    cs.usage_us = cs.user_us + cs.system_us;
+    record_cpu(t, j, now, dt, cs);
+    record_mem(t, j, now, tr->mem);
+    uint64_t io[2] = {tr->rd, tr->wr};
+    record_io(t, j, now, dt, io);
+    if (tr->has_e) {
+        if (j->has_prev_e && dt > 0) {
+            double ej = (double)subs(tr->e, j->prev_e) / 1e9;
+            j->e_cpu_j += ej;
+            record(t, j, now, S_W, round_i(ej / dt * 10));
+        }
+        j->prev_e = tr->e;
+        j->has_prev_e = true;
+    }
+    j->prev_ns = now_ns;
+}
+
+/* Leases with a pid become jobs; each job's process tree is walked in one
+ * process table snapshot. */
+static void tick_trees(tracker_t *t, int64_t now, uint64_t *pt) {
+    refresh_leases(t, true);
+    mark(0, pt);
+    for (size_t i = 0; i < t->njobs; i++) t->jobs[i]->alive = false;
+    bool want_new = false;
+    for (size_t i = 0; i < t->nleases; i++) {
+        const lease_t *l = &t->leases[i];
+        if (l->pid <= 0) continue;
+        job_t *j = job_of_lease(t, l->id);
+        if (!j) {
+            want_new = true;
+            continue;
+        }
+        if (j->tree_root != l->pid) restart_tree(j, l);
+        j->alive = true;
+    }
+    bool any = want_new;
+    for (size_t i = 0; i < t->njobs; i++) any = any || t->jobs[i]->alive;
+    if (!any) return;
+    if (!table_load(t)) return;
+    mark(1, pt);
+    /* a lease becomes a job once its process is seen (a lease whose process
+     * has ended is not tracked again) */
+    if (want_new)
+        for (size_t i = 0; i < t->nleases; i++) {
+            const lease_t *l = &t->leases[i];
+            if (l->pid <= 0 || job_of_lease(t, l->id)) continue;
+            if (t->njobs >= MAX_JOBS) break;
+            if (!table_has(t, (int32_t)l->pid)) continue;
+            add_tree_job(t, l, now);
+        }
+    uint64_t now_ns = mono_ns();
+    for (size_t i = 0; i < t->njobs; i++)
+        if (t->jobs[i]->alive) sample_tree(t, t->jobs[i], now, now_ns);
+    mark(2, pt);
+}
+#endif
 
 void tracker_json(tracker_t *t, buf_t *out, int64_t since) {
     int64_t now = now_s();

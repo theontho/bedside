@@ -29,6 +29,7 @@ typedef struct {
     int64_t cached_at; /* when a restored answer was saved; 0 when fresh */
     double price;      /* nil when unknown */
     const char *currency;
+    bool macos; /* jobs are process trees: measured energy, no pressure or per-process GPU */
 } jobsview_t;
 
 void jobs_init(jobsview_t *v);

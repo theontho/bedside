@@ -674,7 +674,7 @@ int daemon_main(config_t *cfg) {
     d->col = collector_new(&d->reg);
     d->procs = pscanner_new();
     if (cfg->plug.url[0]) d->plug = plug_new(&cfg->plug, &d->reg);
-    if (IS_LINUX && cfg->jobs) d->jobs = tracker_new(cfg, d->col);
+    if (cfg->jobs) d->jobs = tracker_new(cfg, d->col);
     eprint("vitals: daemon on %s: %zu series, data in %s, socket %s\n", d->host, d->reg.n, cfg->data_dir, cfg->socket);
     int rc = run(d);
     if (rc == 0)
