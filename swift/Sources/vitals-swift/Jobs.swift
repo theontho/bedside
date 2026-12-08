@@ -1,12 +1,19 @@
-// Per-job tracking for agent-coord leases (Linux, cgroup v2).
+// Per-job tracking for agent-coord leases.
 //
-// Every 2 s: discover agent-coord job cgroups under the user manager
-// (`agent-coord-<lease>-<pid>.scope` and the leases' `run_unit`/`unit`
-// services), map them to lease id, label and requester from agent-coord's
-// state.json (read-only), and sample cpu.stat, memory.current/peak, io.stat,
-// pressure and NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in
-// 5-minute blocks; a summary line goes to jobs/<YYYY-MM>.jsonl when the job
-// ends. See docs/FORMAT.md ("Job files").
+// Linux (cgroup v2), every 2 s: discover agent-coord job cgroups under the
+// user manager (`agent-coord-<lease>-<pid>.scope` and the leases'
+// `run_unit`/`unit` services), map them to lease id, label and requester from
+// agent-coord's state.json (read-only), and sample cpu.stat,
+// memory.current/peak, io.stat, pressure and NVML per-process VRAM/SM.
+//
+// macOS (no cgroups), every 2 s: read state.json when it changed, take one
+// process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's process
+// tree from its pid (JobsTree.swift), summing proc_pid_rusage: CPU time (own
+// plus reaped children), phys_footprint, disk bytes and ri_energy_nj.
+// Pressure and GPU fields are unavailable there (null in the JSON).
+//
+// Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
+// jobs/<YYYY-MM>.jsonl when the job ends. See docs/FORMAT.md ("Job files").
 
 let JOB_INTERVAL: UInt32 = 2
 /// 5 minutes per block
@@ -44,6 +51,8 @@ struct Lease {
     var gpuLock = false
     var locks = ""
     var granted = 0.0
+    /// macOS: root of the job's process tree (0: none)
+    var pid: Int64 = 0
 }
 
 private let JOB_FILES = ["cpu.stat", "memory.current", "memory.peak", "io.stat", "cpu.pressure", "memory.pressure", "io.pressure", "cgroup.procs"]
@@ -95,6 +104,15 @@ private final class Job {
     var spark = [Float](repeating: Float.nan, count: 60)
     var sparkHead = 0
     var alive = true
+    // macOS: the lease's process tree
+    var tree: ProcTree? = nil
+    var treeRoot: Int32 = 0
+    /// the root's start time (µs), 0 until seen
+    var treeStart: UInt64 = 0
+    /// tree CPU (ns) from before the grant
+    var lifeBase: (UInt64, UInt64) = (0, 0)
+    /// energy counter (nJ) at the previous tick
+    var prevE: UInt64? = nil
 
     init(_ lease: Lease, _ unit: String, _ now: Int64) {
         self.lease = lease
@@ -238,6 +256,16 @@ final class JobTracker {
     private var buf = [UInt8](repeating: 0, count: 4096)
     private var profNs = [UInt64](repeating: 0, count: 8)
     private var shut = false
+    #if os(macOS)
+    // the process table snapshot (sorted by ppid) and the rusage reader
+    private var raw: [UInt8] = []
+    private var procs: [ProcEntry] = []
+    private var tbNum: UInt64 = 1, tbDen: UInt64 = 1
+    private var v6Ok = false
+    private typealias RusageFn = @convention(c) (Int32, Int32, UnsafeMutableRawPointer?) -> Int32
+    private let rusageFn = symbol(RTLD_DEFAULT_, "proc_pid_rusage", RusageFn.self)
+    private var ri = [UInt64](repeating: 0, count: 2 + 80)
+    #endif
 
     init(_ cfg: Config) throws {
         let dir = joinPath(cfg.dataDir, "jobs")
@@ -246,6 +274,13 @@ final class JobTracker {
         cgroupRoot = cfg.cgroupRoot
         retentionS = cfg.jobsRetention
         files = JobFiles(dir)
+        #if os(macOS)
+        var tb = mach_timebase_info_data_t()
+        if mach_timebase_info(&tb) == 0 && tb.denom > 0 {
+            tbNum = UInt64(tb.numer)
+            tbDen = UInt64(tb.denom)
+        }
+        #endif
     }
 
     deinit { shutdown() }
@@ -336,6 +371,17 @@ final class JobTracker {
 
     /// Called every daemon tick; samples jobs every 2 s.
     func tick(_ now: Int64, _ col: Collector) {
+        #if os(macOS)
+        if modE(now, IV) != 0 { return }
+        var pt = threadCpuNs()
+        tickTrees(now, &pt)
+        endTick(now, &pt)
+        #else
+        tickCgroups(now, col)
+        #endif
+    }
+
+    private func tickCgroups(_ now: Int64, _ col: Collector) {
         let sh = col.shared
         accBusyUs += sh.busyUs
         if let w = sh.pkgW {
@@ -393,8 +439,12 @@ final class JobTracker {
         accPkgJ = 0
         accPkgKnown = false
         for i in accGpuJ.indices { accGpuJ[i] = 0 }
+        endTick(now, &pt)
+    }
 
-        // finished jobs: cgroup gone
+    /// Drop finished jobs (summary line), persist and apply retention.
+    private func endTick(_ now: Int64, _ pt: inout UInt64) {
+        // finished jobs: cgroup (or process tree) gone
         var i = 0
         while i < jobs.count {
             if !jobs[i].alive && now &- jobs[i].lastSeen > 10 {
@@ -427,7 +477,25 @@ final class JobTracker {
             return
         }
         j.lastSeen = now
-        let cs = parseCpuStat(cpuText)
+        recordCpu(j, now, dt, parseCpuStat(cpuText))
+        if let t = readCg(j.files[1], &buf), let cur = parseU64(trimB(t)) { recordMem(j, now, cur) }
+        if let t = readCg(j.files[2], &buf), let pk = parseU64(trimB(t)) { j.memPeak = max(j.memPeak, pk) }
+        if let m = readCg(j.files[3], &buf) { recordIo(j, now, dt, parseIoStat(m)) }
+        for k in 0..<3 {
+            guard let text = readCg(j.files[4 + k], &buf), let v = parsePressure(text).someUs else { continue }
+            if j.psiBase[k] == nil { j.psiBase[k] = v }
+            if let p = j.prevPsi[k], dt > 0 {
+                let pct = min(Double(subSatU(v, p)) / (dt * 1e4), 100)
+                files.record(j, now, S_PSI_CPU + k, sat64(pct.rounded()))
+            }
+            j.prevPsi[k] = v
+            j.psiUs[k] = v
+        }
+        j.prevNs = nowNs
+    }
+
+    /// Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline.
+    private func recordCpu(_ j: Job, _ now: Int64, _ dt: Double, _ cs: CpuStat) {
         if j.cpuBase == nil { j.cpuBase = cs }
         if let p = j.prevCpu, dt > 0 {
             let d = Double(subSatU(cs.usageUs, p.usageUs))
@@ -444,35 +512,173 @@ final class JobTracker {
         }
         j.prevCpu = cs
         j.cpu = cs
-        if let t = readCg(j.files[1], &buf), let cur = parseU64(trimB(t)) {
-            files.record(j, now, S_MEM, Int64(cur >> 20))
-            j.memSum += Double(cur)
-            j.memN += 1
-            j.memPeak = max(j.memPeak, cur)
+    }
+
+    /// Memory in use now (bytes): the mem series, average and peak.
+    private func recordMem(_ j: Job, _ now: Int64, _ cur: UInt64) {
+        files.record(j, now, S_MEM, Int64(cur >> 20))
+        j.memSum += Double(cur)
+        j.memN += 1
+        j.memPeak = max(j.memPeak, cur)
+    }
+
+    /// Cumulative disk bytes read and written: the io.r and io.w series.
+    private func recordIo(_ j: Job, _ now: Int64, _ dt: Double, _ io: [UInt64]) {
+        if j.ioBase == nil { j.ioBase = io }
+        if let p = j.prevIo, dt > 0 {
+            files.record(j, now, S_IO_R, sat64(sig(Double(subSatU(io[0], p[0])) / 1024 / dt, 2)))
+            files.record(j, now, S_IO_W, sat64(sig(Double(subSatU(io[1], p[1])) / 1024 / dt, 2)))
         }
-        if let t = readCg(j.files[2], &buf), let pk = parseU64(trimB(t)) { j.memPeak = max(j.memPeak, pk) }
-        if let m = readCg(j.files[3], &buf) {
-            let io = parseIoStat(m)
-            if j.ioBase == nil { j.ioBase = io }
-            if let p = j.prevIo, dt > 0 {
-                files.record(j, now, S_IO_R, sat64(sig(Double(subSatU(io[0], p[0])) / 1024 / dt, 2)))
-                files.record(j, now, S_IO_W, sat64(sig(Double(subSatU(io[1], p[1])) / 1024 / dt, 2)))
+        j.prevIo = io
+        j.io = io
+    }
+
+    #if os(macOS)
+    // ------------------------------------------------------------ macOS trees
+
+    /// The process table: one KERN_PROC_ALL snapshot, sorted by ppid. struct
+    /// kinfo_proc (LP64, arm64 and x86_64) is 648 bytes; kp_proc.p_starttime
+    /// (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
+    private func tableLoad() -> Bool {
+        let kp = 648
+        procs.removeAll(keepingCapacity: true)
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        for _ in 0..<4 {
+            var need = 0
+            if raw.count < 64 * kp {
+                if sysctl(&mib, 3, nil, &need, nil, 0) != 0 { return false }
+                raw = [UInt8](repeating: 0, count: need + need / 4 + 16 * kp)
             }
-            j.prevIo = io
-            j.io = io
+            var n = raw.count
+            let rc = raw.withUnsafeMutableBytes { sysctl(&mib, 3, $0.baseAddress, &n, nil, 0) }
+            if rc != 0 {
+                // ENOMEM: the table grew past the buffer
+                need = 0
+                if sysctl(&mib, 3, nil, &need, nil, 0) != 0 { return false }
+                raw = [UInt8](repeating: 0, count: max(need + need / 4, raw.count * 2))
+                continue
+            }
+            raw.withUnsafeBytes { b in
+                for i in 0..<(n / kp) {
+                    let o = i * kp
+                    let sec = b.loadUnaligned(fromByteOffset: o, as: Int64.self)
+                    let usec = b.loadUnaligned(fromByteOffset: o + 8, as: Int32.self)
+                    procs.append(ProcEntry(pid: b.loadUnaligned(fromByteOffset: o + 40, as: Int32.self),
+                                           ppid: b.loadUnaligned(fromByteOffset: o + 560, as: Int32.self),
+                                           startUs: UInt64(max(sec, 0)) &* 1_000_000 &+ UInt64(max(usec, 0))))
+                }
+            }
+            sortProcEntries(&procs)
+            return true
         }
-        for k in 0..<3 {
-            guard let text = readCg(j.files[4 + k], &buf), let v = parsePressure(text).someUs else { continue }
-            if j.psiBase[k] == nil { j.psiBase[k] = v }
-            if let p = j.prevPsi[k], dt > 0 {
-                let pct = min(Double(subSatU(v, p)) / (dt * 1e4), 100)
-                files.record(j, now, S_PSI_CPU + k, sat64(pct.rounded()))
+        return false
+    }
+
+    /// proc_pid_rusage: v6 for energy, v4 before macOS 14.
+    private func readUsage(_ pid: Int32) -> ProcUsage? {
+        guard let fn = rusageFn else { return nil }
+        var v6 = true
+        if ri.withUnsafeMutableBytes({ fn(pid, 6, $0.baseAddress) }) != 0 {
+            v6 = false
+            if v6Ok || ri.withUnsafeMutableBytes({ fn(pid, 4, $0.baseAddress) }) != 0 { return nil }
+        }
+        if v6 { v6Ok = true }
+        let num = tbNum, den = tbDen
+        func ns(_ x: UInt64) -> UInt64 { (x > UInt64.max / num ? UInt64.max : x * num) / den }
+        let f = 2  // after the 16-byte UUID
+        return ProcUsage(u: ns(ri[f + 0]), s: ns(ri[f + 1]), cu: ns(ri[f + 10]), cs: ns(ri[f + 11]),
+                         rd: ri[f + 16], wr: ri[f + 17], e: v6 ? ri[f + 40] : 0, mem: ri[f + 7], hasE: v6)
+    }
+
+    private static func treeUnit(_ l: Lease) -> String {
+        if !l.runUnit.isEmpty { return l.runUnit }
+        if !l.unit.isEmpty { return l.unit }
+        return "pid-\(l.pid)"
+    }
+
+    private func sampleTree(_ j: Job, _ now: Int64, _ nowNs: UInt64) {
+        guard let tr = j.tree else { return }
+        if j.treeStart == 0 {
+            for p in procs where p.pid == j.treeRoot { j.treeStart = p.startUs }
+            if j.treeStart == 0 {
+                j.alive = false
+                return
             }
-            j.prevPsi[k] = v
-            j.psiUs[k] = v
+        }
+        if !tr.sample(procs, j.treeRoot, j.treeStart, { readUsage($0) }) {
+            j.alive = false
+            return
+        }
+        j.lastSeen = now
+        let dt = j.prevNs > 0 ? Double(subSatU(nowNs, j.prevNs)) / 1e9 : 0
+        j.cpuDeltaUs = 0
+        // a root older than the grant (hold --pid of a shell): its earlier CPU
+        // time is not the job's
+        if j.cpuBase == nil {
+            let rootS = Double(j.treeStart) / 1e6
+            if j.lease.granted > 0 && rootS < j.lease.granted - 2 { j.lifeBase = (tr.u, tr.s) }
+        }
+        var cs = CpuStat()
+        cs.userUs = subSatU(tr.u, j.lifeBase.0) / 1000
+        cs.systemUs = subSatU(tr.s, j.lifeBase.1) / 1000
+        cs.usageUs = cs.userUs &+ cs.systemUs
+        recordCpu(j, now, dt, cs)
+        recordMem(j, now, tr.mem)
+        recordIo(j, now, dt, [tr.rd, tr.wr])
+        if tr.hasE {
+            if let pe = j.prevE, dt > 0 {
+                let ej = Double(subSatU(tr.e, pe)) / 1e9
+                j.eCpuJ += ej
+                files.record(j, now, S_W, sat64((ej / dt * 10).rounded()))
+            }
+            j.prevE = tr.e
         }
         j.prevNs = nowNs
     }
+
+    /// Leases with a pid become jobs; each job's process tree is walked in one
+    /// process table snapshot.
+    private func tickTrees(_ now: Int64, _ pt: inout UInt64) {
+        refreshLeases(true)
+        mark(0, &pt)
+        for j in jobs { j.alive = false }
+        var wantNew = false
+        for l in leases where l.pid > 0 {
+            guard let j = jobs.first(where: { $0.lease.id == l.id }) else {
+                wantNew = true
+                continue
+            }
+            if Int64(j.treeRoot) != l.pid {
+                // the lease's pid changed (a restarted unit or pidfile): follow
+                // the new tree; the job's totals keep counting
+                j.treeRoot = Int32(l.pid)
+                j.treeStart = 0
+                j.tree?.clear()
+                j.unit = short(Self.treeUnit(l))
+            }
+            j.alive = true
+        }
+        if !wantNew && !jobs.contains(where: { $0.alive }) { return }
+        if !tableLoad() { return }
+        mark(1, &pt)
+        // a lease becomes a job once its process is seen (a lease whose
+        // process has ended is not tracked again)
+        if wantNew {
+            for l in leases where l.pid > 0 && !jobs.contains(where: { $0.lease.id == l.id }) {
+                if jobs.count >= MAX_JOBS { break }
+                if !procs.contains(where: { Int64($0.pid) == l.pid }) { continue }
+                let j = Job(l, Self.treeUnit(l), now)
+                j.tree = ProcTree()
+                j.treeRoot = Int32(l.pid)
+                restore(j)
+                jobs.append(j)
+            }
+        }
+        let nowNs = monoNs()
+        for j in jobs where j.alive { sampleTree(j, now, nowNs) }
+        mark(2, &pt)
+    }
+    #endif
 
     /// Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup.
     /// NVML per-process queries cost ~1.5 ms each, so they run every 10 s and
@@ -659,6 +865,7 @@ private func parseLease(_ x: JSON) -> Lease? {
     l.cores = x.num("cores") ?? 0
     l.mem = x.num("mem") ?? 0
     l.granted = x.num("granted") ?? 0
+    if let pid = x.num("pid"), pid >= 1, pid <= Double(Int32.max) { l.pid = Int64(pid) }
     if let items = x["locks"]?.array {
         for it in items {
             guard let s = it.string else { continue }
@@ -771,12 +978,17 @@ private func commonJson(_ b: inout String, _ j: Job, _ now: Int64) {
     kv(&b, "mem_avg", zf(j.memN > 0 ? j.memSum / Double(j.memN) : 0, 0))
     kv(&b, "io_r", "\(j.io[0])")
     kv(&b, "io_w", "\(j.io[1])")
-    kv(&b, "psi_cpu_s", zf(Double(j.psiUs[0]) / 1e6, 1))
-    kv(&b, "psi_mem_s", zf(Double(j.psiUs[1]) / 1e6, 1))
-    kv(&b, "psi_io_s", zf(Double(j.psiUs[2]) / 1e6, 1))
-    kv(&b, "vram_peak", "\(j.vramPeak)")
-    kv(&b, "sm_avg", zf(j.smN > 0 ? j.smSum / Double(j.smN) : 0, 1))
-    kv(&b, "gpu_active_s", zf(j.gpuActiveS, 0))
+    if j.tree != nil {
+        // macOS process trees: no pressure, no per-process GPU
+        b += ",\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null,\"sm_avg\":null,\"gpu_active_s\":null"
+    } else {
+        kv(&b, "psi_cpu_s", zf(Double(j.psiUs[0]) / 1e6, 1))
+        kv(&b, "psi_mem_s", zf(Double(j.psiUs[1]) / 1e6, 1))
+        kv(&b, "psi_io_s", zf(Double(j.psiUs[2]) / 1e6, 1))
+        kv(&b, "vram_peak", "\(j.vramPeak)")
+        kv(&b, "sm_avg", zf(j.smN > 0 ? j.smSum / Double(j.smN) : 0, 1))
+        kv(&b, "gpu_active_s", zf(j.gpuActiveS, 0))
+    }
     kv(&b, "e_cpu_wh", zf(j.eCpuJ / 3600, 3))
     kv(&b, "e_gpu_wh", zf(j.eGpuJ / 3600, 3))
     kv(&b, "e_wh", zf((j.eCpuJ + j.eGpuJ) / 3600, 3))

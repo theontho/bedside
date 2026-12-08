@@ -280,6 +280,7 @@ extension TState {
                 return
             }
             let tracked: Bool? = info.get("host").map { _ in info.get("jobs") != nil }
+            jobs.macos = info.get("os") == "macos"
             jobs.draw(s, hostName(), conn != nil, tracked, info.num("price_per_kwh"), cur)
             // its footer, when drawn, starts with "j back"
             if s.w >= 6 {

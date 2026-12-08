@@ -268,7 +268,7 @@ final class Daemon {
                 elog("plug: \(error)")
             }
         }
-        if isLinux && cfg.jobs { jobs = try JobTracker(cfg) }
+        if cfg.jobs { jobs = try JobTracker(cfg) }
     }
 
     deinit {
