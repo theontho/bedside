@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>vitals: native system monitor &amp; 11-language shootout</title>
+<meta name="description" content="A lightweight native system monitor for Linux and macOS with a 1-second daemon, local time-series store, and fleet TUI, built in eleven languages and benchmarked side by side.">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231a1c20'/%3E%3Cpath d='M2 10h3l2-6 2 9 2-5h3' fill='none' stroke='%23e08117' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<nav class="topnav" aria-label="Site sections">
+  <div class="inner">
+    <a class="brand" href="index.html">vitals</a>
+    <ul class="page-tabs">
+      <li><a class="is-active" aria-current="page" href="index.html">Overview</a></li>
+      <li><a href="performance.html">Performance</a></li>
+      <li><a href="dev.html">Dev experience</a></li>
+    </ul>
+    <a class="nav-ext" href="https://github.com/theontho/vitals">GitHub</a>
+  </div>
+</nav>
+
+<main id="main">
+<header id="top" class="landing-hero">
+  <p class="eyebrow">Linux &amp; macOS · Single binary · Zero dependencies</p>
+  <h1>Lightweight system monitoring for Linux and macOS.</h1>
+  <p class="lede">vitals pairs a 1-second background daemon and local time-series store with an adaptive terminal UI and CLI queries. Watch live CPU, memory, GPUs, sensors, and power across a fleet, scroll back through history, or summarize power cost from one executable.</p>
+  <div class="actions">
+    <a class="btn btn-primary" href="#install">Install &amp; usage</a>
+    <a class="btn btn-secondary" href="performance.html">Performance</a>
+    <a class="btn btn-secondary" href="dev.html">Dev experience</a>
+  </div>
+
+  <figure class="shot shot-hero">
+    <img src="img/vitals-tui.webp" width="1116" height="826" alt="vitals terminal UI showing CPU, per-core load, RTX 3090 GPU, memory, disks, network, and power panels for a Linux host" fetchpriority="high" decoding="async">
+    <figcaption>btop-style host view on a Linux workstation (Ryzen 5 5600X + RTX 3090), reading from the local daemon.</figcaption>
+  </figure>
+
+  <div class="stats" role="list">
+    <div class="stat" role="listitem"><div class="n">0.09-0.18%</div><div class="l">idle daemon CPU (share of one core)</div></div>
+    <div class="stat" role="listitem"><div class="n">6-15 MB</div><div class="l">daemon resident memory</div></div>
+    <div class="stat" role="listitem"><div class="n">25-55 ms</div><div class="l">TUI startup to first paint</div></div>
+    <div class="stat" role="listitem"><div class="n">11 ports</div><div class="l">one disk format, wire protocol, CLI &amp; TUI</div></div>
+  </div>
+</header>
+
+<section id="parts" aria-labelledby="parts-h">
+  <h2 id="parts-h">Three tools in one binary</h2>
+  <div class="cols-3">
+    <article class="card">
+      <h3><code>vitals daemon</code></h3>
+      <p>Samples every 1 s on Linux (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, and serves a read-only Unix/TCP API.</p>
+    </article>
+    <article class="card">
+      <h3><code>vitals</code></h3>
+      <p>Draws a btop-style (or classic) terminal UI from local daemons, remote daemons over Tailscale, or standalone sampling. Adapts from a 16-column sidebar to a multi-host fleet grid with mouse/touch scroll, live-to-1-month zoom, and screenshot privacy masks.</p>
+    </article>
+    <article class="card">
+      <h3><code>summary · jobs · export</code></h3>
+      <p>Queries live daemons or chunk files directly for p5/p50/p95/max percentiles, kWh and dollar cost, per-cgroup <code>agent-coord</code> job accounting on Linux, CSV exports, and chunk verification via <code>fsck</code>.</p>
+    </article>
+  </div>
+
+  <div class="cols-2" style="margin-top:1.1rem">
+    <div class="card">
+      <h3>Linux metrics</h3>
+      <p>Per-core CPU, frequencies, core temps, load, and PSI pressure; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA GPUs via <code>dlopen</code> NVML and AMD GPUs/APUs via <code>gpu_metrics</code>; RAPL package watts through a tiny capability-dropped helper.</p>
+    </div>
+    <div class="card">
+      <h3>macOS metrics (no sudo)</h3>
+      <p>Per-core E/P cluster CPU, Activity Monitor memory split, Wi-Fi/Ethernet/Tailscale traffic, disks, IOReport CPU/GPU/ANE/DRAM power, Apple GPU unified memory, SMC whole-system and display watts, IOHID temperatures, fans, and battery health.</p>
+    </div>
+  </div>
+  <p class="note-line">Per-process CPU, memory, disk, network (macOS), and energy are read only while a TUI requests them and never stored. Optional Shelly or Tasmota smart plugs add wall wattage and live $/day cost.</p>
+</section>
+
+<section id="install" aria-labelledby="install-h">
+  <h2 id="install-h">Install and use</h2>
+  <div class="cols-2">
+    <div>
+      <h3>Build from source</h3>
+      <pre class="code-block"><code>zig build -Drelease
+install -m 0755 zig-out/bin/vitals ~/.local/bin/
+
+# Optional: Linux RAPL CPU watts without running the daemon as root
+sudo install -m 0755 zig-out/bin/vitals-rapl /usr/local/bin/
+sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl</code></pre>
+    </div>
+    <div>
+      <h3>Everyday commands</h3>
+      <pre class="code-block"><code>vitals daemon                 # run under systemd or launchd
+vitals                        # live TUI (local daemon or standalone)
+vitals --fleet                # all hosts in ~/.config/vitals/config.toml
+vitals summary --since 7d     # percentiles, threshold time, kWh, cost
+vitals export --since 1d --csv
+vitals fsck                   # verify every chunk CRC and decode</code></pre>
+    </div>
+  </div>
+  <p class="small muted">Shortcuts: <code>+/-</code> zoom (live to 1 month), <code>h/l</code> scroll history, <code>f</code> fleet, <code>j</code> jobs, <code>o</code> processes &amp; sensors, <code>b</code> btop/classic, <code>p</code> privacy, <code>1-9</code> switch host. Specs: <a href="https://github.com/theontho/vitals/blob/main/docs/FORMAT.md">storage format</a> and <a href="https://github.com/theontho/vitals/blob/main/docs/PROTOCOL.md">wire protocol</a>.</p>
+</section>
+
+<section id="shootout" aria-labelledby="shootout-h">
+  <h2 id="shootout-h">The 11-language shootout</h2>
+  <p>vitals started in Zig and was ported byte-for-byte to Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript (Bun), sharing one disk format and wire protocol. All eleven were benchmarked side by side on 7 December 2026 across a Mac (M1 Pro), a Linux GPU workstation, and a Linux NAS to pick one permanent codebase.</p>
+
+  <div class="verdict">
+    <h3>Verdict</h3>
+    <p>The eight non-GC compiled ports tie at runtime: 0.17 to 0.20% idle CPU on the Mac and gpu-box, TUI draw costs within hundredths of a percent, and startup under 60 ms. With speed equal, safety, parity, and toolchain stability decide the winner.</p>
+    <dl class="verdict-list">
+      <div>
+        <dt>Keep Rust</dt>
+        <dd>Best combined record: tied for lowest runtime cost, 22/22 parity on both hosts, compile-time ownership plus release overflow checks, fastest CSV exporter, and a stable toolchain.</dd>
+      </div>
+      <div>
+        <dt>Runner-up: Zig</dt>
+        <dd>Reference implementation, equally cheap at runtime, and effortless cross-compilation. Trade-off: pre-1.0 churn (~15 breaking changes moving to 0.17).</dd>
+      </div>
+      <div>
+        <dt>Keep C only for size</dt>
+        <dd>430 KB binary and 2 to 4 s builds, at the cost of zero runtime checks and 3 to 5x slower exports.</dd>
+      </div>
+      <div>
+        <dt>Keep a second port in CI</dt>
+        <dd>Porting uncovered ~80 Zig bugs (plus 11 via the parity harness), making an independent port plus the parity suite valuable as a permanent oracle.</dd>
+      </div>
+    </dl>
+  </div>
+
+  <h3>Full ranking (1 to 11)</h3>
+  <p class="small muted">Overall order after adding build disk use and discounting Zig-bug counts for port order and audit effort.</p>
+  <ol class="full-order">
+    <li><span class="lang-name">Rust</span><span>Tied lowest runtime cost, 22/22 parity, compile-time and release checks, stable toolchain; heaviest dev build (192/282 MB) and 547-614 MB toolchain.</span></li>
+    <li><span class="lang-name">Zig</span><span>Equally cheap, lowest TUI CPU, zero-setup cross-compiling; pre-1.0 churn and 80-136 s cold builds. Close to a tie with Rust.</span></li>
+    <li><span class="lang-name">Nim</span><span>Least code (15.1k LOC), 6 s builds, 34 MB Mac toolchain, small dev build (65/80 MB), release checks on; smaller community and tooling.</span></li>
+    <li><span class="lang-name">C++</span><span>Tied runtime cost, fast import/export, mature tooling; no memory safety, slow GCC builds, 156/309 MB debug build.</span></li>
+    <li><span class="lang-name">C</span><span>Smallest binary (430 KB), 2-4 s builds, 11/24 MB dev build; zero runtime checks, slow CSV export (trial float loop).</span></li>
+    <li><span class="lang-name">Odin</span><span>Lowest idle CPU, fastest <code>summary</code>, 4 MB dev build; no incremental builds (18-38 s), 1.6 GB Mac LLVM dependency, slow Linux import.</span></li>
+    <li><span class="lang-name">Swift</span><span>Cheap at runtime; slowest clean builds (40-62 s), 3.2 GB Linux toolchain, 8.7 MB Linux runtime.</span></li>
+    <li><span class="lang-name">Go</span><span>Simple tooling and 5-7 s builds; 20-55% more CPU, 2x RAM, largest codebase (23.4k LOC).</span></li>
+    <li><span class="lang-name">Objective-C</span><span>Clean on macOS; custom GNUstep build on Linux whose runtime caused the one exit crash (worked around on <code>fixes4</code>).</span></li>
+    <li><span class="lang-name">TypeScript</span><span>Instant typecheck; 1.4-3.5x CPU and 77-126 MB RSS on Bun.</span></li>
+    <li><span class="lang-name">Python</span><span>Zero build step and 1.5 MB disk; heaviest TUI (1-1.9% CPU) and 5-30x slower queries and imports.</span></li>
+  </ol>
+
+  <div class="tablewrap">
+    <table class="rank">
+      <caption>Summary ranking by axis (ties share one cell; click any axis for full charts)</caption>
+      <thead><tr><th scope="col">axis</th><th scope="col">best</th><th scope="col">middle</th><th scope="col">worst</th></tr></thead>
+      <tbody>
+        <tr><th scope="row"><a href="performance.html#idle">idle daemon CPU</a></th><td>C, C++, Odin, Rust, Zig, Nim, Objective-C, Swift (0.17-0.20%)</td><td>Go (+20-55%)</td><td>Python (+40-85%), TypeScript (1.4-3.5x)</td></tr>
+        <tr><th scope="row"><a href="performance.html#idle">idle daemon memory</a></th><td>C, Rust, C++ (5-16 MB)</td><td>Zig, Odin, Nim, Swift (8-20 MB)</td><td>Go, ObjC Linux (17-30 MB), Python (25-37 MB), TS (77-126 MB)</td></tr>
+        <tr><th scope="row"><a href="performance.html#tui">TUI &amp; client cost</a></th><td>Zig, C++, Odin, Rust (0.05-0.09% TUI)</td><td>Nim, Go, Swift, C, Objective-C (0.09-0.17%)</td><td>TypeScript (~0.6-0.9%, 71-130 MB), Python (~1%, 2.1-2.5% fleet)</td></tr>
+        <tr><th scope="row"><a href="performance.html#latency">startup &amp; CLI speed</a></th><td>Rust export, Odin summary, C-family/Zig import; all compiled &lt;60 ms paint</td><td>Zig, Nim, Swift</td><td>TypeScript (3-6x), Python (7-18x)</td></tr>
+        <tr><th scope="row"><a href="performance.html#size">binary &amp; deployment</a></th><td>C (0.4-0.5 MB)</td><td>ObjC (Mac), Nim, C++, Rust, Zig, Odin (1-2 MB)</td><td>Go (5 MB), Swift Linux (8.7 MB), ObjC GNUstep, Py/TS (60-100 MB)</td></tr>
+        <tr><th scope="row"><a href="dev.html#build">build times</a></th><td>Py/TS (none), C, ObjC, Go, Nim (&lt;6 s clean)</td><td>C++, Odin, Rust, Zig cached (13-28 s)</td><td>Swift (40-62 s), Zig cold (80-136 s); Odin no incremental (18-38 s)</td></tr>
+        <tr><th scope="row"><a href="dev.html#disk">build &amp; toolchain disk</a></th><td>Python (1.5 MB), Odin (4 MB dev), C (11/24 MB), ObjC (12/24 MB)</td><td>Go (35/30 MB + ~70 MB std), Nim (65/80 MB), TS (84/85 MB), Zig (60/155 MB + 60 MB std)</td><td>Swift (163/81 MB + 1/3.2 GB), Rust (192/282 MB + 0.6 GB), C++ (156/309 MB), Odin (1.6 GB Mac LLVM)</td></tr>
+        <tr><th scope="row"><a href="dev.html#correctness">parity with Zig</a></th><td>Rust (22/22 on both hosts)</td><td>C, C++, Odin, Nim, Swift, TS (clock-only CLI diff)</td><td>Python (1 load timeout), Go (2 diffs), Objective-C (1 Linux crash)</td></tr>
+        <tr><th scope="row"><a href="dev.html#safety">runtime safety</a></th><td>Rust, Swift, Nim, Zig (bounds + overflow); Py, TS</td><td>Go, Odin (bounds only)</td><td>C, C++, Objective-C (unchecked; ASan/UBSan + fuzzing)</td></tr>
+        <tr><th scope="row"><a href="dev.html#effort">code size &amp; effort</a></th><td>15-16.5k LOC: Nim, Swift, Python; 1.6-2.2 h first port: Py, Odin, TS, Rust</td><td>17-19.5k LOC: TS, Zig, Odin, C++, Rust</td><td>21-23.4k LOC: ObjC, C, Go; 3.2-3.9 h first port</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="cols-2" style="margin-top:1.5rem">
+    <a class="section-card" href="performance.html">
+      <span class="eyebrow">Section 2</span>
+      <h3>Performance</h3>
+      <p>Idle daemon CPU and RAM, 2,800-process scaling, TUI and 3-host fleet overhead, CLI/export/import latency, binary sizes, and deployment dependencies across three hosts.</p>
+      <span class="card-link">Explore performance charts</span>
+    </a>
+    <a class="section-card" href="dev.html">
+      <span class="eyebrow">Section 3</span>
+      <h3>Dev experience</h3>
+      <p>Clean and no-op build times, source lines, 22-group parity matrices, ~80 Zig bugs uncovered during porting, safety and fuzzing records, agent hours, and per-language friction.</p>
+      <span class="card-link">Explore dev benchmarks</span>
+    </a>
+  </div>
+</section>
+</main>
+
+<footer>
+  <div class="inner">
+    <p><a href="index.html">Overview</a> · <a href="performance.html">Performance</a> · <a href="dev.html">Dev experience</a> · <a href="https://github.com/theontho/vitals">GitHub</a> · <a href="https://github.com/theontho/vitals/blob/main/docs/SHOOTOUT.md">full report</a> · <a href="https://github.com/theontho/vitals/tree/main/docs/shootout">raw CSVs</a></p>
+    <p>Measured 7 December 2026. Static site with no trackers, cookies, or external requests.</p>
+  </div>
+</footer>
+</body>
+</html>

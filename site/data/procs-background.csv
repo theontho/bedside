@@ -1,0 +1,2 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max
+gpu-box,procs,900,9.17,5.02,16.36,2817,2290,4778
