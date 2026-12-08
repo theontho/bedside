@@ -29,6 +29,25 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub const INTERVAL: u32 = 2;
+
+/// Job tracking is off in the daemon's config.
+pub const MSG_OFF: &str = "job tracking is off on this host (jobs = false in its vitals config)";
+/// The daemon predates job tracking on this OS (no `jobs` info key).
+pub const MSG_OLD: &str = "this host's vitals daemon does not track agent-coord jobs (an older version)";
+/// No agent-coord state on the host: agent-coord is optional.
+pub const MSG_NO_AGENT_COORD: &str = "agent-coord not found on this host (no state.json): no jobs to track";
+
+/// Why `vitals jobs` lists nothing: tracking off (info `jobs=0`), agent-coord
+/// not installed (the answer's `agent_coord` is false), or no jobs.
+pub fn no_jobs_note(v: &crate::json::Value, jobs_info: Option<&str>) -> &'static str {
+    if jobs_info == Some("0") {
+        return MSG_OFF;
+    }
+    if matches!(v.get("agent_coord"), Some(crate::json::Value::Bool(false))) {
+        return MSG_NO_AGENT_COORD;
+    }
+    "no agent-coord jobs in this period"
+}
 /// 5 minutes per block
 pub const BLOCK_SLOTS: usize = 150;
 const GPU_EVERY: i64 = 10;
@@ -779,7 +798,9 @@ impl Tracker {
         if since > 0 {
             append_summaries(&self.files.dir, since, out);
         }
-        out.push_str("]}");
+        // agent-coord is optional: say whether its state file exists
+        let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
+        out.push_str(if found { "],\"agent_coord\":true}" } else { "],\"agent_coord\":false}" });
     }
 
     /// Series of one job (lease id or unit) as a query result (tier "job").

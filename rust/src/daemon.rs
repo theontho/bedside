@@ -361,9 +361,7 @@ impl<'a> Daemon<'a> {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
         }
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
-        if self.jobs.is_some() {
-            s += "jobs=1\n";
-        }
+        s += if self.jobs.is_some() { "jobs=1\n" } else { "jobs=0\n" };
         s += &format!("procs={}\n", self.procs.keys_text());
         self.info = s.into_bytes();
     }
