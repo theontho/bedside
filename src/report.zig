@@ -580,6 +580,16 @@ pub fn jobs(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_arg: ?
             if (r.live > 0) "  (running)" else "",
         });
     }
+    if (rows.items.len == 0) out.print("{s}\n", .{noJobsNote(a, text, src.get("jobs"))});
+}
+
+/// Why `vitals jobs` lists nothing: tracking off (info `jobs=0`), agent-coord
+/// not installed (the answer's `agent_coord` is false), or no jobs.
+fn noJobsNote(a: Allocator, text: []const u8, jobs_info: ?[]const u8) []const u8 {
+    if (jobs_info) |j| if (std.mem.eql(u8, j, "0")) return jobs_mod.msg_off;
+    const val = std.json.parseFromSliceLeaky(std.json.Value, a, text, .{}) catch return "no agent-coord jobs in this period";
+    if (val == .object) if (val.object.get("agent_coord")) |x| if (x == .bool and !x.bool) return jobs_mod.msg_no_agent_coord;
+    return "no agent-coord jobs in this period";
 }
 
 fn dur(buf: []u8, s_in: f64) []const u8 {

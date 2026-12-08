@@ -24,6 +24,10 @@ lease's process tree: CPU, memory (phys_footprint), disk IO and measured
 energy; pressure and per-process GPU are not available there ("n/a"), and
 the disk IO and energy of children that exit between 2 s samples are
 undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
+agent-coord is optional: without it (no `state.json` in `agent_coord_dir`)
+everything else works, the jobs view says "agent-coord not found on this
+host" and `vitals jobs` lists nothing. `jobs = false` in the config turns job
+tracking off; the jobs view and `vitals jobs` then say so.
 
 ```
 gpu-box                                                ↯411W                                               16:26:17
@@ -241,7 +245,7 @@ Level 1 hides host names and IP addresses: hosts become `host 1`, `host 2`
 process box drops its user column and command lines. Level 2 also hides
 hardware and OS identity: CPU and GPU models, network interface names,
 disk/volume names (`disk1`, `vol1`), program names (`process 3`) and sensor
-labels (`cpu 2`). Job labels in the jobs view are not masked.
+labels (`cpu 2`); the Tailscale traffic label in the net box reads `vpn`. Job labels in the jobs view are not masked.
 
 ### btop-style view
 

@@ -407,6 +407,13 @@ fn mark(slot: usize, t: *u64) void {
     t.* = n;
 }
 
+/// Job tracking is off in the daemon's config.
+pub const msg_off = "job tracking is off on this host (jobs = false in its vitals config)";
+/// The daemon predates job tracking on this OS (no `jobs` info key).
+pub const msg_old = "this host's vitals daemon does not track agent-coord jobs (an older version)";
+/// No agent-coord state on the host: agent-coord is optional.
+pub const msg_no_agent_coord = "agent-coord not found on this host (no state.json): no jobs to track";
+
 pub const Tracker = struct {
     gpa: Allocator,
     cfg: *config.Config,
@@ -1142,7 +1149,10 @@ pub const Tracker = struct {
         }
         try out.bytes("],\"done\":[");
         if (since > 0) try appendSummaries(t.gpa, t.jobs_dir, since, out);
-        try out.bytes("]}");
+        // agent-coord is optional: say whether its state file exists
+        var pb: [1024]u8 = undefined;
+        const found = if (sys.fmtz(&pb, "{s}/state.json", .{t.cfg.agent_coord_dir})) |p| sys.mtimeNs(p) != null else |_| false;
+        try out.bytes(if (found) "],\"agent_coord\":true}" else "],\"agent_coord\":false}");
     }
 
     /// Series of one job (by lease id or unit) as a query result.
