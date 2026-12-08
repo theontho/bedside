@@ -553,6 +553,10 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
     for r in &rows {
         job_row(&mut o, r, price, &cur);
     }
+    if rows.is_empty() {
+        o.push_str(jobs::no_jobs_note(&v, src.get("jobs")));
+        o.push('\n');
+    }
     write_out(&o)
 }
 
