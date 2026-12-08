@@ -302,6 +302,12 @@ mod tests {
     #[test]
     fn this_process_has_a_cwd_and_usage() {
         let me = std::process::id() as i32;
+        // a fresh test process may not have used one clock tick (10 ms) yet
+        let t0 = crate::sys::thread_cpu_ns();
+        let mut x = 0u64;
+        while crate::sys::thread_cpu_ns() - t0 < 30_000_000 {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+        }
         let t = table();
         let p = t.iter().find(|p| p.pid == me).expect("own pid in the table");
         assert!(!cwd(me).is_empty());
