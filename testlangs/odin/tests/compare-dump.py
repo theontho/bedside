@@ -23,7 +23,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PARITY = os.path.normpath(os.path.join(HERE, "..", "..", "parity"))
+PARITY = os.path.normpath(os.path.join(HERE, "..", "..", "..", "parity"))
 sys.path.insert(0, PARITY)
 import fakedaemon  # noqa: E402
 
