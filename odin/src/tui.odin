@@ -1420,6 +1420,12 @@ app_run :: proc(app: ^App) {
 			app.frames += 1
 			dirty = false
 		}
+		// ask for what the frame just drawn shows (the drawing decides
+		// which boxes are on screen) before waiting: right after connecting
+		// the daemon's cached process scan and sensors then arrive at once
+		// instead of after the next live sample, up to a second later
+		if app.show_jobs && app.conn != nil do jobs_maybe_request(&app.jobs, app.conn)
+		if !app.show_jobs && !app.show_fleet && app.conn != nil do pv_maybe_request(&app.pv, app.conn, &app.info, app.interval_s)
 		pfds: [3 + FLEET_MAX_HOSTS]posix.pollfd
 		np := 0
 		pfds[np] = {fd = 0, events = {.IN}}
@@ -1492,8 +1498,6 @@ app_run :: proc(app: ^App) {
 			next_local_ns = mono_ns() + u64(app.interval_s) * 1_000_000_000
 			dirty = true
 		}
-		if app.show_jobs && app.conn != nil do jobs_maybe_request(&app.jobs, app.conn)
-		if !app.show_jobs && !app.show_fleet && app.conn != nil do pv_maybe_request(&app.pv, app.conn, &app.info, app.interval_s)
 	}
 }
 

@@ -1933,6 +1933,12 @@ export class App {
           this.frames++;
           dirty = false;
         }
+        // ask for what the frame just drawn shows (the drawing decides
+        // which boxes are on screen) before waiting: right after connecting
+        // the daemon's cached process scan and sensors then arrive at once
+        // instead of after the next live sample, up to a second later
+        if (this.showJobs && this.conn !== null) this.jobs.maybeRequest(this.conn);
+        if (!this.showJobs && !this.showFleet && this.conn !== null) this.pv.maybeRequest(this.conn, this.info, this.intervalS);
         let timeout = 1000;
         if (this.fleet) timeout = Math.min(timeout, this.fleet.timeoutMs());
         if (this.local !== null) {
@@ -1984,8 +1990,6 @@ export class App {
           nextLocalNs = sys.monoNs() + this.intervalS * 1e9;
           dirty = true;
         }
-        if (this.showJobs && this.conn !== null) this.jobs.maybeRequest(this.conn);
-        if (!this.showJobs && !this.showFleet && this.conn !== null) this.pv.maybeRequest(this.conn, this.info, this.intervalS);
       }
     } finally {
       process.stdin.off("data", onData);

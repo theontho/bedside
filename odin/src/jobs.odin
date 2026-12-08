@@ -646,7 +646,7 @@ job_flush_block :: proc(t: ^Tracker, j: ^Job) {
 	if err != .None do return
 	defer fd_close(fd)
 	if write_all(fd, buf_items(&frame)) != .None do return
-	posix.fsync(fd)
+	fsync_full(fd)
 	j.block_used = false
 }
 
@@ -663,7 +663,7 @@ job_finish :: proc(t: ^Tracker, j: ^Job, now: i64) {
 	if err != .None do return
 	defer fd_close(fd)
 	if write_all(fd, buf_items(&b)) != .None do return
-	posix.fsync(fd)
+	fsync_full(fd)
 }
 
 // Persist live accumulators so a daemon restart keeps job energy and peaks.

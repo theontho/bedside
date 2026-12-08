@@ -130,7 +130,7 @@ class Db:
             return
         self.wal_bytes += len(self.wal_buf)
         try:
-            os.fsync(self.wal_fd)
+            util.fsync(self.wal_fd)
         except OSError:
             pass
         self.wal_buf.clear()

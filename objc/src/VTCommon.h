@@ -132,6 +132,10 @@ int VTWriteAtomic(NSString *dir, NSString *name, NSData *data);
 int VTMkdirP(NSString *path);
 BOOL VTPathExists(NSString *path);
 int64_t VTFileSize(NSString *path); // -1 when missing
+// Make a file's data and metadata durable: fcntl(F_FULLFSYNC) on macOS
+// (plain fsync() leaves the data in the drive's write cache there), falling
+// back to fsync() where the file system refuses it; fsync() elsewhere.
+int VTFsyncFull(int fd);
 void VTFsyncDir(NSString *dir);
 // Entry names without . and ..; nil when the directory cannot be opened.
 NSArray<NSString *> *_Nullable VTListDir(NSString *path);

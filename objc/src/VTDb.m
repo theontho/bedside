@@ -142,7 +142,7 @@ static inline void put(VTDb *db, uint32_t id, uint32_t slot, int64_t v) { [db co
         return;
     }
     _walBytes += _walBuf.length;
-    fsync(_walFd);
+    VTFsyncFull(_walFd);
     _walBuf.length = 0;
 }
 

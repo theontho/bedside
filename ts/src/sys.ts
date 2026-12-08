@@ -67,11 +67,31 @@ export function mkdirp(path: string): void {
   fs.mkdirSync(path, { recursive: true, mode: 0o700 });
 }
 
+const F_FULLFSYNC = 51;
+let fcntlFn: ((fd: number, cmd: number) => number) | null = null;
+
+/**
+ * Make a file's data and metadata durable, like fs.fsyncSync (which is a
+ * plain fsync() in Bun). On macOS fsync() only hands the data to the drive,
+ * which may keep it in its write cache; F_FULLFSYNC also flushes that cache.
+ * It falls back to fsync() where the file system does not support it.
+ */
+export function fsync(fd: number): void {
+  if (isMacos) {
+    if (fcntlFn === null) {
+      const ffi = require("bun:ffi") as typeof import("bun:ffi");
+      fcntlFn = ffi.dlopen("/usr/lib/libSystem.B.dylib", { fcntl: { args: [ffi.FFIType.i32, ffi.FFIType.i32], returns: ffi.FFIType.i32 } }).symbols.fcntl as (fd: number, cmd: number) => number;
+    }
+    if (fcntlFn(fd, F_FULLFSYNC) === 0) return;
+  }
+  fs.fsyncSync(fd);
+}
+
 export function fsyncDir(dir: string): void {
   let fd = -1;
   try {
     fd = fs.openSync(dir, "r");
-    fs.fsyncSync(fd);
+    fsync(fd);
   } catch {
     // some filesystems refuse fsync on directories
   } finally {
@@ -87,7 +107,7 @@ export function writeAtomic(dir: string, name: string, data: Uint8Array | string
   try {
     try {
       writeAllFd(fd, typeof data === "string" ? Buffer.from(data) : data);
-      fs.fsyncSync(fd);
+      fsync(fd);
     } finally {
       fs.closeSync(fd);
     }

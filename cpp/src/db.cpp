@@ -92,7 +92,7 @@ void Db::sync() {
         return;
     }
     wal_bytes_ += wal_buf_.size();
-    ::fsync(wal_fd_.get());
+    fsync_full(wal_fd_.get());
     wal_buf_.clear();
 }
 

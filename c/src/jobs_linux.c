@@ -373,7 +373,7 @@ static int append_file(const char *path, const void *data, size_t n) {
     int fd = open(path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     int rc = write_all(fd, data, n);
-    fsync(fd);
+    fsync_full(fd);
     close(fd);
     return rc;
 }

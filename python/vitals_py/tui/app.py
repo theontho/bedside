@@ -1638,6 +1638,14 @@ class App:
                 self.bytes_out += self.scr.flush(self.t.fd_out)
                 self.frames += 1
                 dirty = False
+            # ask for what the frame just drawn shows (the drawing decides
+            # which boxes are on screen) before waiting: right after connecting
+            # the daemon's cached process scan and sensors then arrive at
+            # once instead of after the next live sample, up to a second later
+            if self.show_jobs and self.conn is not None:
+                self.jobs.maybe_request(self.conn)
+            if not self.show_jobs and not self.show_fleet and self.conn is not None:
+                self.pv.maybe_request(self.conn, self.info, self.interval_s)
             p = pollo()
             p.register(0, select.POLLIN)
             p.register(self.wake[0], select.POLLIN)
@@ -1715,10 +1723,6 @@ class App:
                 self.local_sample()
                 next_local_ns = util.mono_ns() + self.interval_s * 1_000_000_000
                 dirty = True
-            if self.show_jobs and self.conn is not None:
-                self.jobs.maybe_request(self.conn)
-            if not self.show_jobs and not self.show_fleet and self.conn is not None:
-                self.pv.maybe_request(self.conn, self.info, self.interval_s)
 
     def graph_width(self) -> int:
         cols = self.scr.w

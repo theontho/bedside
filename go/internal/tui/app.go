@@ -1019,6 +1019,18 @@ func (a *App) run() error {
 			a.frames++
 			dirty = false
 		}
+		// ask for what the frame just drawn shows (the drawing decides
+		// which boxes are on screen) before waiting: right after connecting
+		// the daemon's cached process scan and sensors then arrive at once
+		// instead of after the next live sample, up to a second later
+		if a.showJobs && a.conn != nil {
+			if b := a.jobs.request(); b != nil {
+				_ = a.conn.send(b)
+			}
+		}
+		if !a.showJobs && !a.showFleet && a.conn != nil {
+			a.pv.maybeRequest(a.conn, &a.info, a.intervalS)
+		}
 		timeout := time.Second
 		if a.fleet != nil {
 			timeout = min(timeout, a.fleet.timeout())
@@ -1158,15 +1170,6 @@ func (a *App) run() error {
 			nextLocalNs = sys.MonoNs() + uint64(a.intervalS)*1_000_000_000
 			dirty = true
 		}
-		if a.showJobs && a.conn != nil {
-			if b := a.jobs.request(); b != nil {
-				_ = a.conn.send(b)
-			}
-		}
-		if !a.showJobs && !a.showFleet && a.conn != nil {
-			a.pv.maybeRequest(a.conn, &a.info, a.intervalS)
-		}
-
 	}
 	return nil
 }

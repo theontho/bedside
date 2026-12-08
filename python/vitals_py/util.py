@@ -289,13 +289,29 @@ def mkdirp(path: str) -> None:
     os.makedirs(path, mode=0o700, exist_ok=True)
 
 
+def fsync(fd: int) -> None:
+    """Make a file's data and metadata durable, like os.fsync. On macOS
+    fsync() only hands the data to the drive, which may keep it in its write
+    cache; F_FULLFSYNC also flushes that cache. It falls back to fsync()
+    where the file system does not support it."""
+    if sys.platform == "darwin":
+        import fcntl
+
+        try:
+            fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+            return
+        except OSError:
+            pass
+    os.fsync(fd)
+
+
 def fsync_dir(d: str) -> None:
     try:
         fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         return
     try:
-        os.fsync(fd)
+        fsync(fd)
     except OSError:
         pass
     finally:
@@ -313,7 +329,7 @@ def write_atomic(d: str, name: str, data: bytes | bytearray | memoryview) -> Non
             off = 0
             while off < len(mv):
                 off += os.write(fd, mv[off:])
-            os.fsync(fd)
+            fsync(fd)
         finally:
             os.close(fd)
         os.rename(tmp, final)

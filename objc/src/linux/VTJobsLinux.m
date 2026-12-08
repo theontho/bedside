@@ -465,7 +465,7 @@ static int append_file(NSString *path, NSData *data) {
     int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
     if (fd < 0) return -errno;
     int rc = vt_write_all(fd, data.bytes, data.length);
-    fsync(fd);
+    VTFsyncFull(fd);
     close(fd);
     return rc;
 }

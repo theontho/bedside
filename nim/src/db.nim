@@ -106,7 +106,7 @@ proc sync*(db: Db) =
     eprint("vitals: WAL write failed: " & errnoStr() & "\n")
     return
   db.walBytes += uint64(db.walBuf.len)
-  discard fsync(db.walFd)
+  discard fsyncFull(db.walFd)
   db.walBuf.setLen(0)
 
 proc walReset(db: Db) =

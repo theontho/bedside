@@ -2754,6 +2754,21 @@ impl App<'_> {
                 self.frames += 1;
                 dirty = false;
             }
+            // ask for what the frame just drawn shows (the drawing decides
+            // which boxes are on screen) before waiting: right after connecting
+            // the daemon's cached process scan and sensors then arrive at
+            // once instead of after the next live sample, up to a second later
+            if self.st.show_jobs
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                self.st.jobs.maybe_request(cn);
+            }
+            if !self.st.show_jobs
+                && !self.st.show_fleet
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                self.st.pv.maybe_request(cn, &self.st.info, self.st.interval_s);
+            }
             // stdin, wake pipe, the main connection (fd -1 when there is
             // none: poll skips it), then the fleet view's connections
             pfds.clear();
@@ -2841,17 +2856,6 @@ impl App<'_> {
                 self.st.local_sample();
                 next_local_ns = sys::mono_ns() + self.st.interval_s as u64 * 1_000_000_000;
                 dirty = true;
-            }
-            if self.st.show_jobs
-                && let Some(cn) = self.st.conn.as_mut()
-            {
-                self.st.jobs.maybe_request(cn);
-            }
-            if !self.st.show_jobs
-                && !self.st.show_fleet
-                && let Some(cn) = self.st.conn.as_mut()
-            {
-                self.st.pv.maybe_request(cn, &self.st.info, self.st.interval_s);
             }
         }
         Ok(())

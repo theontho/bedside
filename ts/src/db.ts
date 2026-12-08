@@ -135,7 +135,7 @@ export class Db {
     }
     this.walBytes += this.walBuf.len;
     try {
-      fs.fsyncSync(this.walFd);
+      sys.fsync(this.walFd);
     } catch {}
     this.walBuf.clear();
   }

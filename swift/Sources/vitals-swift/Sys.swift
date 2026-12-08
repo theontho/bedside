@@ -293,10 +293,22 @@ func joinPath(_ a: String, _ b: String) -> String {
     return a + "/" + b
 }
 
+/// Make a file's data and metadata durable, like fsync. On macOS fsync()
+/// only hands the data to the drive, which may keep it in its write cache;
+/// F_FULLFSYNC also flushes that cache. It falls back to fsync() where the
+/// file system does not support it.
+@discardableResult
+func fsyncFull(_ fd: Int32) -> Int32 {
+    #if os(macOS)
+    if fcntl(fd, F_FULLFSYNC) == 0 { return 0 }
+    #endif
+    return fsync(fd)
+}
+
 func fsyncDir(_ dir: String) {
     let fd = open(dir, O_RDONLY | O_CLOEXEC)
     if fd >= 0 {
-        fsync(fd)
+        fsyncFull(fd)
         close(fd)
     }
 }
@@ -308,7 +320,7 @@ func writeAtomic(_ dir: String, _ name: String, _ data: [UInt8]) throws {
     if fd < 0 { throw VError.last }
     let ok = writeAll(fd, data)
     let e = errno
-    if !ok || fsync(fd) != 0 {
+    if !ok || fsyncFull(fd) != 0 {
         close(fd)
         unlink(tmp)
         throw VError.errno(ok ? errno : e)

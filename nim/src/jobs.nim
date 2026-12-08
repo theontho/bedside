@@ -533,7 +533,7 @@ proc appendFile(path: string, data: string): bool =
   let fd = posix.open(path.cstring, O_WRONLY or O_CREAT or O_APPEND or O_CLOEXEC, 0o600)
   if fd < 0: return false
   result = writeAllFd(fd, data)
-  discard fsync(fd)
+  discard fsyncFull(fd)
   discard posix.close(fd)
 
 proc clearBlock(j: Job, start: int64) =

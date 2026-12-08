@@ -805,7 +805,7 @@ class Tracker:
             return
         try:
             util.write_all(fd, frame)
-            os.fsync(fd)
+            util.fsync(fd)
         except OSError:
             return
         finally:
@@ -824,7 +824,7 @@ class Tracker:
             return
         try:
             util.write_all(fd, b)
-            os.fsync(fd)
+            util.fsync(fd)
         except OSError:
             pass
         finally:
