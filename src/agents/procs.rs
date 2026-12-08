@@ -43,6 +43,7 @@ pub fn classify(comm: &str, args: &[&str]) -> Option<Kind> {
             "pi" | "omp" => Some(Kind::Pi),
             "copilot" => Some(Kind::Copilot),
             "agy" => Some(Kind::Agy),
+            "opencode" => Some(Kind::OpenCode),
             _ => None,
         }
     };
@@ -65,6 +66,7 @@ pub fn classify(comm: &str, args: &[&str]) -> Option<Kind> {
             ("@openai/codex", Kind::Codex),
             ("pi-coding-agent", Kind::Pi),
             ("@github/copilot", Kind::Copilot),
+            ("opencode-ai", Kind::OpenCode),
         ] {
             if a.contains(pkg) {
                 return Some(k);

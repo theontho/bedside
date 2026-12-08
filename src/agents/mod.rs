@@ -8,7 +8,10 @@
 //! listed again every 30 s, and only when their mtime changed. Running
 //! agent processes are only looked at when a client asks for the live
 //! session list (`g`). Nothing here needs a provider login: only files on
-//! disk are read, and never the credential files next to them.
+//! disk are read, and never the credential files next to them. OpenCode's
+//! sessions are in a SQLite database, read with the `sqlite3` shell when it
+//! changes (`opencode`).
+pub mod opencode;
 pub mod parse;
 pub mod prices;
 pub mod procs;
@@ -49,6 +52,9 @@ pub struct Opts {
     /// overrides for ~/.claude and ~/.codex ($CLAUDE_CONFIG_DIR, $CODEX_HOME)
     pub claude_dir: Option<PathBuf>,
     pub codex_dir: Option<PathBuf>,
+    /// OpenCode's data directory ($XDG_DATA_HOME/opencode) and $OPENCODE_DB
+    pub opencode_dir: Option<PathBuf>,
+    pub opencode_db: Option<PathBuf>,
     /// where the state file lives (<data>/agents)
     pub dir: PathBuf,
     pub retention: i64,
@@ -63,6 +69,8 @@ impl Opts {
             home: PathBuf::from(sys::home()),
             claude_dir: env("CLAUDE_CONFIG_DIR"),
             codex_dir: env("CODEX_HOME"),
+            opencode_dir: env("XDG_DATA_HOME").filter(|p| p.is_absolute()).map(|p| p.join("opencode")),
+            opencode_db: env("OPENCODE_DB").filter(|p| p.is_absolute()),
             dir: cfg.data_dir.join("agents"),
             retention: cfg.agents_retention,
             scan_secs: cfg.agents_scan.max(1),
@@ -146,6 +154,9 @@ pub struct Tracker {
     procs: Vec<procs::Agent>,
     cpu_prev: HashMap<(i32, u64), (u64, u64)>,
     cpu_pct: HashMap<(i32, u64), f64>,
+    /// OpenCode databases (their sessions are entries of `files` with the
+    /// path `<db>#<session id>`, which are never stat'ed or read)
+    oc: Vec<opencode::Db>,
     /// cost accounting of the last passes (bench and tests)
     pub pass_ns: u64,
     pub bytes_read: u64,
@@ -236,6 +247,7 @@ impl Tracker {
             procs: Vec::new(),
             cpu_prev: HashMap::new(),
             cpu_pct: HashMap::new(),
+            oc: Vec::new(),
             pass_ns: 0,
             bytes_read: 0,
             passes: 0,
@@ -325,9 +337,11 @@ impl Tracker {
             self.walk(&base, pat, &mut v);
             found.extend(v.into_iter().map(|p| (kind, p)));
         }
+        self.discover_opencode();
         self.dirs.retain(|_, d| d.seen);
         for f in &mut self.files {
-            f.gone = true;
+            // an OpenCode session stays until it is older than the retention
+            f.gone = f.kind != Some(Kind::OpenCode) || f.mtime < now - self.o.retention;
         }
         for (kind, p) in found {
             if let Some(&i) = self.index.get(&p) {
@@ -360,6 +374,91 @@ impl Tracker {
         }
     }
 
+    /// OpenCode databases: `opencode*.db` in its data directory (a channel
+    /// other than the release one has its own file) and $OPENCODE_DB.
+    fn discover_opencode(&mut self) {
+        let dir = self.o.opencode_dir.clone().unwrap_or_else(|| self.o.home.join(".local/share/opencode"));
+        let mut paths: Vec<PathBuf> = match self.list(&dir) {
+            Some(e) => e.files.iter().filter(|f| crate::series::glob_match(b"opencode*.db", f.as_bytes())).map(|f| dir.join(f)).collect(),
+            None => Vec::new(),
+        };
+        if let Some(p) = &self.o.opencode_db
+            && !paths.contains(p)
+            && p.is_file()
+        {
+            paths.push(p.clone());
+        }
+        // a database that went away takes its running query with it
+        self.oc.retain(|d| paths.contains(&d.path));
+        for p in paths {
+            if !self.oc.iter().any(|d| d.path == p) {
+                self.oc.push(opencode::Db::new(p, self.o.dir.clone()));
+            }
+        }
+    }
+
+    /// The OpenCode session entry of `files` (created when new).
+    fn oc_session(&mut self, db: &Path, session: &str, parent: &str, cwd: &str, title: &str) -> usize {
+        let p = PathBuf::from(format!("{}#{session}", db.display()));
+        let i = match self.index.get(&p) {
+            Some(&i) => i,
+            None => {
+                self.index.insert(p.clone(), self.files.len());
+                self.files.push(Tail::new(p, Kind::OpenCode));
+                self.files.len() - 1
+            }
+        };
+        let c = &mut self.files[i].ctx;
+        // a subagent's session joins its parent's, as a Claude sidechain does
+        c.sub = !parent.is_empty();
+        c.session = if parent.is_empty() { session.to_string() } else { parent.to_string() };
+        if !cwd.is_empty() {
+            c.cwd = cwd.to_string();
+        }
+        if !title.is_empty() {
+            c.title = title.to_string();
+        }
+        i
+    }
+
+    /// Collect the OpenCode queries that finished and start new ones.
+    fn pass_opencode(&mut self, t: i64) {
+        let mut dbs = std::mem::take(&mut self.oc);
+        for db in &mut dbs {
+            let Some(found) = db.step(t, self.o.retention) else { continue };
+            for a in found.active {
+                let i = self.oc_session(&db.path, &a.session, &a.parent, &a.cwd, &a.title);
+                let f = &mut self.files[i];
+                f.mtime = f.mtime.max(a.updated_ms / 1000);
+            }
+            for m in found.msgs {
+                let i = self.oc_session(&db.path, &m.session, &m.parent, &m.cwd, &m.title);
+                let ts = m.completed_ms / 1000;
+                let mut ev = Found::default();
+                let f = &mut self.files[i];
+                f.mtime = f.mtime.max(ts);
+                parse::push(&mut f.ctx, &mut ev, ts, &m.model, m.usage);
+                self.account(i, Kind::OpenCode, ev, t);
+            }
+            self.dirty = true;
+        }
+        self.oc = dbs;
+    }
+
+    /// Wait for the running OpenCode queries and run passes at `t` until
+    /// none is pending (tests and `bench-agents`; the daemon never blocks).
+    pub fn settle(&mut self, t: i64) {
+        for _ in 0..1000 {
+            if !self.oc.iter().any(|d| d.pending(t)) {
+                break;
+            }
+            for db in &mut self.oc {
+                db.wait();
+            }
+            self.pass(t);
+        }
+    }
+
     // ------------------------------------------------------------ passes
 
     /// Called every sample: a pass when due, then the series values.
@@ -378,7 +477,10 @@ impl Tracker {
         }
         let mut todo: Vec<usize> = Vec::new();
         for (i, f) in self.files.iter_mut().enumerate() {
-            let hot = f.mtime >= t - HOT_SECS || f.off < f.size || f.skipping;
+            if f.kind == Some(Kind::OpenCode) {
+                continue;
+            }
+            let hot =f.mtime >= t - HOT_SECS || f.off < f.size || f.skipping;
             if !hot && f.next_stat > t {
                 continue;
             }
@@ -415,6 +517,7 @@ impl Tracker {
             buf = Vec::new();
         }
         self.buf = buf;
+        self.pass_opencode(t);
         // rates over the time since the last pass (each tick until the next
         // pass carries them, so the stored minutes add up to the tokens)
         let dt = if self.last_pass_t == 0 { self.o.scan_secs } else { (t - self.last_pass_t).max(1) } as f64;
@@ -809,6 +912,10 @@ impl Tracker {
         for (k, l) in &self.limits {
             let _ = writeln!(s, "L\t{}\t{}\t{}\t{}\t{}", k.name(), q(&l.name), l.used_pct, l.resets_at, l.ts);
         }
+        for db in &self.oc {
+            let ids: Vec<String> = db.ids.iter().map(|(t, id)| format!("[{t},{}]", q(id))).collect();
+            let _ = writeln!(s, "O\t{}\t{}\t[{}]", q(&db.path.to_string_lossy()), db.cursor, ids.join(","));
+        }
         if sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, STATE_FILE, s.as_bytes()).is_ok() {
             self.dirty = false;
         }
@@ -825,6 +932,12 @@ impl Tracker {
         let st = parse_state(&text);
         self.days = st.days;
         self.limits = st.limits;
+        for (path, cursor, ids) in st.opencode {
+            let mut db = opencode::Db::new(path, self.o.dir.clone());
+            db.cursor = cursor;
+            db.ids = ids;
+            self.oc.push(db);
+        }
         for f in st.files {
             self.index.insert(f.path.clone(), self.files.len());
             self.files.push(f);
@@ -833,6 +946,8 @@ impl Tracker {
 
     pub fn shutdown(&mut self) {
         self.save(sys::now());
+        // a running query is killed (and reaped) with its Db
+        self.oc.clear();
     }
 
     #[cfg(test)]
@@ -934,6 +1049,8 @@ pub struct State {
     pub files: Vec<Tail>,
     pub days: BTreeMap<DayKey, DayRow>,
     pub limits: Vec<(Kind, Limit)>,
+    /// OpenCode databases: path, cursor (ms) and the ids counted near it
+    pub opencode: Vec<(PathBuf, i64, opencode::Counted)>,
 }
 
 fn unq(s: &str) -> Option<String> {
@@ -987,6 +1104,19 @@ pub fn parse_state(text: &str) -> State {
                 let used_pct = f[3].parse::<f64>().unwrap_or(0.0);
                 st.limits.push((k, Limit { name, used_pct, resets_at: num(4).unwrap_or(0), ts: num(5).unwrap_or(0) }));
             }
+            Some("O") if f.len() == 4 => {
+                let (Some(path), Some(cursor)) = (unq(f[1]), num(2)) else { continue };
+                let mut ids = Vec::new();
+                if let Ok(v) = json::parse(f[3]) {
+                    for e in v.as_arr().unwrap_or(&[]) {
+                        let pair = e.as_arr().unwrap_or(&[]);
+                        if let (Some(t), Some(id)) = (pair.first().and_then(json::Value::as_f64), pair.get(1).and_then(json::Value::as_str)) {
+                            ids.push((t as i64, id.to_string()));
+                        }
+                    }
+                }
+                st.opencode.push((PathBuf::from(path), cursor, ids));
+            }
             _ => {}
         }
     }
@@ -1024,6 +1154,7 @@ pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result
     let mut t = sys::now();
     let (w0, c0) = (sys::mono_ns(), sys::thread_cpu_ns());
     tr.pass(t);
+    tr.settle(t);
     let (w1, c1) = (sys::mono_ns(), sys::thread_cpu_ns());
     let mut per: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
     for f in &tr.files {
@@ -1034,6 +1165,12 @@ pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result
     println!("backfill (retention {} d): {} MB read in {:.2} s wall, {:.2} s CPU; {} day rows", tr.o.retention / 86400, tr.bytes_read / 1_000_000, (w1 - w0) as f64 / 1e9, (c1 - c0) as f64 / 1e9, tr.days.len());
     for (k, (files, bytes)) in &per {
         println!("  {k}: {files} logs, {} MB of them read or skipped", bytes / 1_000_000);
+    }
+    for db in &tr.oc {
+        // the sqlite3 shell's CPU is its own (a child process), not in the
+        // thread CPU figures above
+        let err = if db.last_err.is_empty() { String::new() } else { format!(" (last: {})", db.last_err) };
+        println!("  opencode: {} queries, {} errors{err}", db.queries, db.errors);
     }
     tr.o.read_per_pass = cfg.agents_read_kib.max(64) * 1024;
     let c2 = sys::thread_cpu_ns();
