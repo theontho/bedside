@@ -210,12 +210,15 @@ fn latest(src: &mut Source, cols: &Cols, n: usize, now: i64) -> io::Result<Vec<R
     if rows.len() < n {
         let from = end - LOOK_BACK;
         let f = src.query(&["cpu"], from - from.rem_euclid(60), end, 60)?;
-        if let Some(i) = (0..f.nb as usize).rev().find(|&i| f.series[0].b[i].n > 0) {
+        let has = |i: usize| f.series[0].b[i].n > 0;
+        if let Some(i) = (0..f.nb as usize).rev().find(|&i| has(i)) {
             let last = f.start + (i as i64 + 1) * 60;
+            // no point looking back past the first minute with data
+            let first = f.start + (0..f.nb as usize).find(|&i| has(i)).unwrap_or(0) as i64 * 60;
             let mut w = want.max(120);
             loop {
                 rows = fetch(src, cols, last - w, last.min(end))?;
-                if rows.len() >= n || w >= MAX_WINDOW {
+                if rows.len() >= n || w >= MAX_WINDOW || last - w <= first {
                     break;
                 }
                 w = (w * 4).min(MAX_WINDOW);
