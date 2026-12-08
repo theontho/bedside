@@ -1,5 +1,10 @@
 # vitals (Zig) vs vitals-rs (Rust)
 
+Rust is now the chosen implementation: it lives at the repository root
+and is installed as `vitals`. Here, written before the rename, "vitals-rs" is
+today's `vitals`, and "vitals" for the Zig build is today's `vitals-zig`
+(frozen in [testlangs/zig](../testlangs/zig/), with the other ports).
+
 This compares two implementations of the same program, written from the same
 spec: the same features, on-disk format and wire protocol. The Zig version
 was written first. The Rust port was written by reading it. Both were written

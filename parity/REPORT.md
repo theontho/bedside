@@ -1,5 +1,10 @@
 # vitals parity audit (December 2026)
 
+Rust has since been chosen: it is now `vitals` and the harness's default
+reference (`parity/run.sh`). This report predates that. In it, Zig is the
+reference, "vitals-rs" is today's `vitals`, Zig's binary is today's
+`vitals-zig`, and the ports' paths are now under `testlangs/`.
+
 Six implementations compared against Zig main (`testlangs/zig/src/`, then the reference):
 Rust (`vitals-rs`), C (`vitals-c`), Odin (`vitals-odin`), Nim
 (`vitals-nim`) and Swift (`vitals-swift`). The binaries were the ones
