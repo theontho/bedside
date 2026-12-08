@@ -1,10 +1,11 @@
-# vitals daemon protocol (version 1)
+# vitals daemon protocol (version 2)
 
 The daemon serves a **read-only** binary protocol on a Unix socket (default
 `$XDG_RUNTIME_DIR/vitals.sock`, else `<data>/sock`, mode 0600) and on optional
-TCP listeners (`[api] listen = ["100.x.y.z:7777"]`; no authentication, so bind
-only to trusted interfaces such as a tailnet address). All integers are
-little-endian.
+TCP listeners (`[api] listen = ["100.x.y.z:7777"]`). TCP clients can be
+required to authenticate with a per-client token (see
+[Authentication](#authentication-protocol-version-2)); version 2 differs
+from version 1 only in that handshake. All integers are little-endian.
 
 ## Framing
 
@@ -41,10 +42,104 @@ Limits:
   longest-idle client that has not subscribed; only if all 64 are
   subscribed is the new connection closed at once.
 
+## Authentication (protocol version 2)
+
+TCP clients can be required to prove they hold a per-client secret before
+anything else is served. The Unix socket never asks: its file mode already
+limits it to the user. No secret crosses the wire, so this works over plain
+TCP without TLS; it does not encrypt the data, which stays readable to
+anyone who can watch the network path (use a tailnet or another encrypted
+link for that).
+
+**Daemon side.** `[api] auth` picks the mode:
+
+| mode | TCP clients |
+|------|-------------|
+| `required` | must authenticate first; anything else gets `E AuthRequired` and the connection is closed |
+| `optional` | a client that offers a token is checked (a wrong one is refused); one that does not is served and logged (at most once a minute per address) |
+| `off` | no authentication: protocol version 1 behaviour |
+
+When `auth` is not set it is `required` if the tokens file exists and `off`
+(with a warning at start when TCP listeners are configured) if it does not.
+`required` without a tokens file is an error.
+
+The tokens file (`[api] tokens`, default `~/.config/vitals/tokens`) has one
+line per client, `NAME SECRET [extra]`: the name (letters, digits, `.`,
+`_`, `-`, at most 64) and a 256-bit secret as 64 hex digits; `#` starts a
+comment. It must belong to the daemon's user and be readable by nobody else
+(mode 0600 or stricter): the daemon refuses to start otherwise. The daemon
+re-reads it when it changes (checked at each handshake, and every minute
+while authenticated clients are connected), so `vitals token revoke` takes
+effect without a restart and closes the revoked client's open connections.
+A file that becomes unreadable, public or malformed accepts nobody until it
+is fixed.
+
+**Handshake.**
+
+```
+client                                  daemon
+a   (no payload)                  ->
+                                  <-    A   u8 mode, 32-byte nonce
+h   str16 name, 32-byte MAC       ->
+                                  <-    K   name           (or E, then close)
+i, s, q, ... as in version 1
+```
+
+- `a` asks for a challenge. `A` carries the daemon's mode (`0` off, `1`
+  optional, `2` required) and, unless the mode is 0, a nonce from the OS
+  random source, new for every connection. On the Unix socket and with auth
+  off the answer is `A` with mode 0 and no nonce: nothing more is needed.
+- `h` answers with the client's name and
+  `MAC = HMAC-SHA256(secret, nonce || "vitals-auth-v1")` (32 bytes). The
+  daemon compares it in constant time (an unknown name costs the same HMAC)
+  and answers `K` with the name; from then on the connection is served as
+  in version 1.
+- Each nonce takes one response, and each connection gets one challenge.
+  A response seen on the network is useless on another connection, whose
+  nonce differs.
+
+Errors close the connection after the `E` frame (the daemon reads and drops
+the rest of the client's input for up to 2 s, so the frame is not lost to a
+reset):
+
+| `E` text | when |
+|----------|------|
+| `AuthRequired` | auth = required and the first request is not `a` (e.g. a version 1 client) |
+| `AuthFailed` | unknown name, wrong or revoked secret |
+| `AuthCorrupt` | a malformed `h` |
+| `AuthState` | `h` without a challenge, a second `a`, or `a` after authenticating |
+| `RateLimited` | too many failed attempts from this address |
+
+**Limits before authentication.** A TCP client that has not authenticated
+(auth = required) may send frames of at most 1 KiB and must finish the
+handshake within 10 s; when all 64 client slots are taken, such clients
+are displaced before authenticated ones. The malformed-frame and idle rules
+above apply too. Failed attempts are limited per source address (IPv6 by
+/64): after a failure the address may try again only after 1 s, and five
+failures within 10 minutes block it for 5 minutes (`E RateLimited` at `a`).
+A success clears its record. Failures are logged with the address and the
+claimed name, never the MAC; the daemon keeps at most 256 addresses.
+
+**Old and new clients and daemons.**
+
+| client | daemon | result |
+|--------|--------|--------|
+| version 1 | version 2, auth off or optional | served as before (optional logs it) |
+| version 1 | version 2, auth required | its first request gets `E AuthRequired`, then the connection closes; no hang |
+| version 2 | version 1 | `a` gets `E UnknownRequest` (any `E` that is not one of the names above): the client goes on without auth |
+| version 2, no token | version 2, required | the client stops after `A` and reports that the host needs a token |
+| version 2, token | version 2, optional | the token is checked; a wrong one fails rather than falling back |
+
+Clients show an authentication failure as its own state ("auth failed"),
+not as an unreachable host, and do not retry it on their own: retries
+would only run into the rate limit.
+
 ## Requests
 
 | type | name        | payload | response |
 |------|-------------|---------|----------|
+| `a`  | auth hello  | none | `A` (see Authentication) |
+| `h`  | auth response | str16 name, 32-byte HMAC | `K`, or `E` and close |
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
 | `q`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `R` |
@@ -97,8 +192,8 @@ on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
 `mem` is resident memory (Linux `statm` resident pages; macOS
 `ri_phys_footprint`). `args` is the command line (spaces between arguments)
 and is sent only to Unix-socket clients unless `[api] proc_args = "all"`
-(`"none"` never sends it): command lines can carry secrets and the TCP API
-has no authentication. More columns may be appended; clients must ignore
+(`"none"` never sends it): command lines can carry secrets, and a TCP client
+may be unauthenticated (auth off or optional). More columns may be appended; clients must ignore
 them.
 
 ### Sensors (`n` → `N`)
@@ -160,6 +255,8 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
+| `A`  | auth challenge | u8 mode (0 off, 1 optional, 2 required), 32-byte nonce unless mode 0 |
+| `K`  | authenticated | text, the client's token name |
 | `E`  | error | text (error name) |
 
 In `R`, a bucket with `n = 0` has `min = avg = max = NONE`. Values are
@@ -191,7 +288,8 @@ GPU fields); clients treat it as unavailable ("n/a"), not as an error.
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
 | `version` | `0.1.0` | vitals version |
-| `proto` | `1` | protocol version |
+| `proto` | `2` | protocol version (2: TCP authentication) |
+| `auth` | `required` | the TCP auth mode: `required`, `optional` or `off` |
 | `interval` | `1` | raw sampling interval, seconds |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
 | `os` | `linux` | `linux` or `macos` |

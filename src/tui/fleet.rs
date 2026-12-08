@@ -29,11 +29,18 @@ pub enum HostState {
     Connecting,
     Live,
     Down,
+    /// the daemon refused our token, or wants one and we have none: not
+    /// retried while the view is open (retries would hit its rate limit)
+    AuthFailed,
 }
 
 pub struct FHost {
     name: String,
     addr: String,
+    /// `[hosts]` token spec ("" = none)
+    token: String,
+    /// handshake in progress on `conn` (TCP): info and subscription wait for it
+    hs: Option<crate::auth::ClientHs>,
     /// App host index (the key that opens this host in the main view).
     idx: usize,
     conn: Option<Conn>,
@@ -97,16 +104,33 @@ impl FHost {
         self.schedule();
     }
 
+    fn auth_failed(&mut self) {
+        self.conn = None;
+        self.hs = None;
+        self.reconnect_at_ns = 0;
+        self.state = HostState::AuthFailed;
+    }
+
     fn established(&mut self, stream: Stream) {
         let mut cn = Conn::new(stream);
         let mut b = Vec::with_capacity(16);
-        proto::simple(&mut b, proto::req::INFO);
-        proto::simple(&mut b, proto::req::SUBSCRIBE);
+        self.hs = None;
+        if matches!(cn.stream, Stream::Tcp(_)) {
+            // protocol 2: authenticate (or learn that we need not) first
+            match crate::auth::ClientHs::new(&self.token) {
+                Ok(hs) => self.hs = Some(hs),
+                Err(_) => return self.auth_failed(),
+            }
+            crate::auth::ClientHs::hello(&mut b);
+        } else {
+            proto::simple(&mut b, proto::req::INFO);
+            proto::simple(&mut b, proto::req::SUBSCRIBE);
+        }
         if cn.send(&b).is_err() {
             return self.lost();
         }
         self.conn = Some(cn);
-        self.state = HostState::Live;
+        self.state = if self.hs.is_some() { HostState::Connecting } else { HostState::Live };
         self.live_seen = false;
         self.prefilled = false;
         self.filled = false;
@@ -285,6 +309,8 @@ impl Fleet {
             .map(|(i, h)| FHost {
                 name: h.name.clone(),
                 addr: h.addr.clone(),
+                token: h.token.clone(),
+                hs: None,
                 idx: i,
                 conn: None,
                 res: None,
@@ -324,6 +350,7 @@ impl Fleet {
             h.backoff_ms = 0;
             h.reconnect_at_ns = 0;
             if h.conn.is_none() && h.pend.is_none() && h.res.is_none() && !h.dup {
+                h.hs = None;
                 h.start_connect();
             }
         }
@@ -334,6 +361,7 @@ impl Fleet {
         self.open = false;
         for h in &mut self.hosts {
             h.conn = None;
+            h.hs = None;
             h.pend = None;
             h.res = None;
             h.reconnect_at_ns = 0;
@@ -482,7 +510,7 @@ impl Fleet {
             let mut done = true;
             let mut resolving = false;
             for h in &mut self.hosts {
-                if !h.dup && !(h.live_seen && h.filled) && h.state != HostState::Down {
+                if !h.dup && !(h.live_seen && h.filled) && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
                     done = false;
                 }
                 if h.res.is_some() {
@@ -541,6 +569,27 @@ fn drain(h: &mut FHost) {
     loop {
         let Some(cn) = h.conn.as_mut() else { return };
         let Ok(Some((ty, p))) = cn.poll_frame() else { return };
+        if let Some(hs) = h.hs.as_mut() {
+            let mut out = Vec::new();
+            match hs.on_frame(ty, &p, &mut out) {
+                Ok(None) => {
+                    if !out.is_empty() && cn.send(&out).is_err() {
+                        return h.lost();
+                    }
+                }
+                Ok(Some(_)) => {
+                    h.hs = None;
+                    proto::simple(&mut out, proto::req::INFO);
+                    proto::simple(&mut out, proto::req::SUBSCRIBE);
+                    if cn.send(&out).is_err() {
+                        return h.lost();
+                    }
+                    h.state = HostState::Live;
+                }
+                Err(_) => return h.auth_failed(),
+            }
+            continue;
+        }
         match ty {
             resp::DIRECTORY => {
                 let _ = h.dir.on_directory(&p);
@@ -800,6 +849,7 @@ fn state_label(h: &FHost) -> (super::SBuf<64>, bool) {
         HostState::Live if h.have => (sf!(64, "reconnected · waiting…"), true),
         HostState::Live => (sf!(64, "loading…"), false),
         HostState::Connecting => (sf!(64, "connecting…"), false),
+        HostState::AuthFailed => (sf!(64, "auth failed"), true),
         HostState::Idle => (if h.have { sf!(64, "paused") } else { sf!(64, "") }, false),
         HostState::Down => {
             let secs = h.reconnect_at_ns.saturating_sub(now).div_ceil(1_000_000_000);
@@ -1127,7 +1177,7 @@ mod tests {
     }
 
     fn hosts(list: &[(&str, &str)]) -> Vec<CfgHost> {
-        list.iter().map(|&(n, a)| CfgHost { name: n.into(), addr: a.into() }).collect()
+        list.iter().map(|&(n, a)| CfgHost { name: n.into(), addr: a.into(), token: String::new() }).collect()
     }
 
     #[test]
@@ -1276,7 +1326,9 @@ mod tests {
         }
         let h = &f.hosts[0];
         assert!(h.conn.is_some());
-        assert_eq!(h.state, HostState::Live);
+        // connected; the protocol 2 handshake (`a`) waits for the daemon
+        assert_eq!(h.state, HostState::Connecting);
+        assert!(h.hs.is_some());
         assert_eq!(h.addr_i, 1);
     }
 
@@ -1358,7 +1410,7 @@ mod tests {
 
     #[test]
     fn fleet_scrolls_past_16_hosts_counts_only_when_there_is_more_cards_clickable() {
-        let list: Vec<CfgHost> = (0..100).map(|i| CfgHost { name: format!("h{i}"), addr: "/nonexistent".into() }).collect();
+        let list: Vec<CfgHost> = (0..100).map(|i| CfgHost { name: format!("h{i}"), addr: "/nonexistent".into(), token: String::new() }).collect();
         for n in [1usize, 16, 40, 100] {
             let mut f = Fleet::new(&list[..n]);
             assert_eq!(f.extra, 0);
@@ -1407,7 +1459,7 @@ mod tests {
     #[test]
     fn fleet_footer_counts_hosts_past_the_ones_it_can_show() {
         // regression: hosts past the cap were dropped without a word
-        let list: Vec<CfgHost> = (0..MAX_HOSTS + 4).map(|_| CfgHost { name: "h".into(), addr: "/nonexistent".into() }).collect();
+        let list: Vec<CfgHost> = (0..MAX_HOSTS + 4).map(|_| CfgHost { name: "h".into(), addr: "/nonexistent".into(), token: String::new() }).collect();
         let mut f = Fleet::new(&list);
         assert_eq!(f.extra, 4);
         let mut s = Screen::default();
