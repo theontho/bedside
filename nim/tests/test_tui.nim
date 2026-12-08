@@ -449,6 +449,29 @@ suite "btop":
         check not screenHas(app.scr, "cached")
     app.hasConn = false
 
+  test "privacy 2 shows the tailnet traffic as vpn, not the product name":
+    let app = fakeApp(false)
+    defer: privacy = 0
+    # add a tailnet interface beside eno1
+    var names = app.dir.names
+    names.add "n.tailscale0.rx"
+    names.add "n.tailscale0.tx"
+    app.dir.reset(names.len)
+    for i, nm in names:
+      app.dir.set(i, nm, 1)
+      app.dir.vals[i] = int64(10 + (i * 37) mod 90)
+    app.tracks.sync(app.dir.names)
+    app.info.set("host=gpu-box\nos=linux\njobs=1\ncpu=Ryzen 5 5600X 6-Core\ncores=12\nboot=1700000000\ngpu.g0=RTX 3090\nif.eno1=ether\naddr.eno1=192.168.1.5\nfs.root.dev=nvme0n1\nfs.models.dev=sda\nif.tailscale0=tailscale\n")
+    app.scr.resize(200, 55)
+    for sty in [asBtop, asClassic]:
+      app.style = sty
+      for lvl in 0..2:
+        privacy = lvl
+        app.scr.clear()
+        tui.draw(app)
+        check screenHas(app.scr, "tailscale") == (lvl < 2)
+        check screenHas(app.scr, "vpn ▼") == (lvl >= 2)
+
   test "privacy modes hide names, then hardware":
     let app = fakeApp(false)
     defer: privacy = 0
@@ -569,11 +592,26 @@ suite "jobsview":
     v.have = true
     s.clear()
     v.draw(s, "mac", true, 0)
-    check screenHas(s, "does not track agent-coord jobs")
+    check screenHas(s, "does not track agent-coord jobs (an older version)")
     check not screenHas(s, "no agent-coord jobs running")
+    v.off = true
+    s.clear()
+    v.draw(s, "mac", true, 0)
+    check screenHas(s, "job tracking is off on this host")
+    v.off = false
     s.clear()
     v.draw(s, "mac", true, -1)
     check screenHas(s, "loading")
+    s.clear()
+    v.draw(s, "gpu-box", true, 1)
+    check screenHas(s, "no agent-coord jobs running")
+    # no state.json: agent-coord is not installed (an answer without the key: found)
+    v.onJobs("{\"live\":[],\"done\":[],\"agent_coord\":false}")
+    s.clear()
+    v.draw(s, "gpu-box", true, 1)
+    check screenHas(s, "agent-coord not found on this host")
+    check not screenHas(s, "no agent-coord jobs running")
+    v.onJobs("{\"live\":[],\"done\":[]}")
     s.clear()
     v.draw(s, "gpu-box", true, 1)
     check screenHas(s, "no agent-coord jobs running")

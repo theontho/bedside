@@ -522,7 +522,7 @@ proc netPanel(app: App, p: var P, gh: int) =
     if name.endsWith(".rx"): tsRx = tsRx.orElse(0) + app.dir.get(name).orElse(0) * 1024
     if name.endsWith(".tx"): tsTx = tsTx.orElse(0) + app.dir.get(name).orElse(0) * 1024
   if tsRx.has or tsTx.has:
-    let l2 = line & "  ·  tailscale ▼" & human(tsRx.orElse(0), "/s") & " ▲" & human(tsTx.orElse(0), "/s")
+    let l2 = line & "  ·  " & vpnLabel() & " ▼" & human(tsRx.orElse(0), "/s") & " ▲" & human(tsTx.orElse(0), "/s")
     if l2.len <= 128: line = l2
   if app.zoomed:
     let l3 = line & "  ·  " & fmtLocal(app.z.start)[5 .. ^1] & " → " & fmtLocal(app.z.stop)[5 .. ^1] & " (" & app.z.tier & ")"

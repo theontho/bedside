@@ -277,7 +277,7 @@ proc buildInfo(d: Daemon) =
   d.col.info(d.info)
   if d.cfg.hasPrice: d.info.add "price_per_kwh=" & zfmt(d.cfg.pricePerKwh) & "\ncurrency=" & d.cfg.currency & "\n"
   d.info.add "baseline_watts=" & zfmt(d.cfg.baselineWatts) & "\npsu_efficiency=" & zfmt(d.cfg.psuEfficiency) & "\n"
-  if d.tracker != nil: d.info.add "jobs=1\n"
+  d.info.add(if d.tracker != nil: "jobs=1\n" else: "jobs=0\n")
   d.info.add "procs=" & d.procs.keysText() & "\n"
 
 proc writeDirectory(d: Daemon, b: var string) =

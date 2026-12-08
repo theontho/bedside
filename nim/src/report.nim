@@ -480,6 +480,16 @@ proc jobsCmd*(cfg: Config, host: string, hasHost: bool, since: string, hasSince:
       padR((if r.vramPeak > 0: bytesTxt(r.vramPeak) else: "-"), 7) & " " & fmtPadF(r.gpuS / 3600, 6, 1) & " " &
       padR(zfmt(r.wh, 1) & "Wh", 9) & " " & padR((if hasPrice: cur & zfmt(r.wh / 1000 * price, 2) else: "-"), 8) &
       (if r.live > 0: "  (running)" else: "") & "\n")
+  if rows.len == 0:
+    # why nothing is listed: tracking off (info jobs=0), agent-coord not
+    # installed (the answer's agent_coord is false), or no jobs
+    var jok: bool
+    let ji = src.get("jobs", jok)
+    let ac = v.getOrDefault("agent_coord")
+    let note = if jok and ji == "0": jobsMsgOff
+               elif ac != nil and ac.kind == JBool and not ac.getBool: jobsMsgNoAgentCoord
+               else: "no agent-coord jobs in this period"
+    outWrite(note & "\n")
   outFlush()
 
 # ---------------------------------------------------------------- export

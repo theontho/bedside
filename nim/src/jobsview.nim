@@ -32,6 +32,9 @@ type
     price*: float64
     currency*: string
     macos*: bool        ## jobs are process trees: measured energy, no pressure or per-process GPU
+    off*: bool          ## the daemon's config turns job tracking off (info jobs=0)
+    noAgentCoord*: bool ## the answer says agent-coord's state.json is missing
+                        ## (agent_coord false; an older daemon does not say: found)
 
 proc newView*(): View = View(price: noVal, currency: "$")
 
@@ -113,6 +116,8 @@ proc parse(v: View, payload: openArray[char]) =
   except CatchableError:
     return
   if val == nil or val.kind != JObject: return
+  let ac = val.getOrDefault("agent_coord")
+  v.noAgentCoord = ac != nil and ac.kind == JBool and not ac.getBool
   fill(v.live, val.getOrDefault("live"))
   fill(v.done, val.getOrDefault("done"))
   # most recent first; live jobs by power (both stable, as Zig's sort)
@@ -178,7 +183,7 @@ proc draw*(v: View, s: Screen, host: string, connected: bool, tracked: int) =
     discard s.text(0, y + 1, "loading…", stDim, s.w)
     return
   if tracked == 0:
-    discard s.text(0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", stDim, s.w)
+    discard s.text(0, y + 1, (if v.off: jobsMsgOff else: jobsMsgOld), stDim, s.w)
     return
   if not v.have:
     discard s.text(0, y + 1, "loading…", stDim, s.w)
@@ -188,7 +193,7 @@ proc draw*(v: View, s: Screen, host: string, connected: bool, tracked: int) =
   discard s.text(2, y, " running " & $v.live.len & " ", stBold, w)
   inc y
   if v.live.len == 0:
-    discard s.text(0, y, "no agent-coord jobs running", stDim, w)
+    discard s.text(0, y, (if v.noAgentCoord: jobsMsgNoAgentCoord else: "no agent-coord jobs running"), stDim, w)
     inc y
   let nameW = min(28, w div 4)
   for r in v.live:

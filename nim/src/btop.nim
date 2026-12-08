@@ -1396,7 +1396,7 @@ proc netBox(app: App, r: Rect) =
       let v = d.get(name).orElse(0) * 1024
       if isRx: tsRx = tsRx.orElse(0) + v else: tsTx = tsTx.orElse(0) + v
     if tsRx.has or tsTx.has:
-      let t = "tailscale ▼" & rateStr(tsRx.orElse(0)) & " ▲" & rateStr(tsTx.orElse(0))
+      let t = vpnLabel() & " ▼" & rateStr(tsRx.orElse(0)) & " ▲" & rateStr(tsTx.orElse(0))
       if not bare: tagR(s, r, r.w - 1, r.h - 1, col, [seg(t, gtext())], true)
   let der = app.derive(app.dir)
   let zoomed = app.zoomed

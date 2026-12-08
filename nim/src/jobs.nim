@@ -1182,7 +1182,13 @@ proc writeJson*(t: Tracker, outp: var string, since: int64) =
       liveJson(outp, j, now)
   outp.add "],\"done\":["
   if since > 0 and t != nil: appendSummaries(t.jobsDir, since, outp)
-  outp.add "]}"
+  if t == nil:
+    outp.add "]}"
+    return
+  # agent-coord is optional: say whether its state file exists
+  var st: posix.Stat
+  let found = posix.stat(cstring(t.cfg.agentCoordDir & "/state.json"), st) == 0
+  outp.add(if found: "],\"agent_coord\":true}" else: "],\"agent_coord\":false}")
 
 proc series*(t: Tracker, key: string, res: var QResult): bool =
   ## Series of one job (by lease id or unit) as a query result.
