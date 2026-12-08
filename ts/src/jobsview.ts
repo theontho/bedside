@@ -123,6 +123,8 @@ export class View {
   cachedAt = 0;
   price: number | null = null;
   currency = "$";
+  /** jobs are process trees: measured energy, no pressure or per-process GPU */
+  macos = false;
 
   maybeRequest(cn: Conn): void {
     const now = sys.monoNs();
@@ -198,7 +200,7 @@ export class View {
       return;
     }
     if (!tracked) {
-      s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", DIM, s.w);
+      s.text(0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", DIM, s.w);
       return;
     }
     if (!this.have) {
@@ -247,7 +249,7 @@ export class View {
         const g = cap(256, `GPU ${sys.fmtD(r.sm ?? 0, 0)}% ${human((r.vram ?? 0) * 1024 * 1024, "")}`);
         x += s.text(x, y, g, pctColor(r.sm), sub(w, x)) + 2;
       }
-      const pw = cap(256, `${wattsStr(r.watts ?? 0)} ${sys.fmtD(r.e_wh, 1)}Wh${this.costStr(r.e_wh)}`);
+      const pw = cap(256, `${r.watts !== null ? wattsStr(r.watts) : "n/a"} ${sys.fmtD(r.e_wh, 1)}Wh${this.costStr(r.e_wh)}`);
       const pl = sys.byteLen(pw);
       if (w > x + pl) s.text(w - pl, y, pw, fgc(C.yellow), pl);
       else s.text(x, y, pw, fgc(C.yellow), sub(w, x));
@@ -270,7 +272,10 @@ export class View {
       s.text(nameW + 1, y, line, over ? fgc(C.yellow) : DIM, sub(w, nameW + 1));
       y += 1;
     }
-    s.text(0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", DIM, w);
+    const foot = this.macos
+      ? "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+      : "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM";
+    s.text(0, s.h - 1, foot, DIM, w);
   }
 }
 

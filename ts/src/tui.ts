@@ -2393,6 +2393,7 @@ export class App {
     if (this.showJobs) {
       this.jobs.price = this.info.num("price_per_kwh");
       this.jobs.currency = this.info.get("currency") ?? "$";
+      this.jobs.macos = this.info.get("os") === "macos";
       const lm = this.loadingMsg();
       if (lm !== null && this.connecting) {
         s.text(0, 0, this.hostName(), BOLD, s.w);
