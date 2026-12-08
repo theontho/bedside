@@ -1090,63 +1090,63 @@ proc tick*(t: Tracker, now: int64, col: Collector) =
     var ptm = cpuNs()
     t.tickTrees(now, ptm)
     t.endTick(now, ptm)
-    return
-  let sh = col.shared
-  t.accBusyUs += sh.busyUs
-  if not sh.pkgW.isNaN:
-    t.accPkgJ += sh.pkgW * sh.dtS
-    t.accPkgKnown = true
-  for i in 0 ..< min(8, sh.gpuW.len):
-    if not sh.gpuW[i].isNaN: t.accGpuJ[i] += sh.gpuW[i] * sh.dtS
-  if floorMod64(now, int64(interval)) != 0: return
-  t.restored = true
-  var pt = cpuNs()
-  when isLinux:
-    t.refreshLeases(false)
-    mark(0, pt)
-    t.discover(now)
-    mark(1, pt)
-    let nowNs = monoNs()
-    # per-job cgroup counters
-    var totalJobCpu = 0.0
+  else:
+    let sh = col.shared
+    t.accBusyUs += sh.busyUs
+    if not sh.pkgW.isNaN:
+      t.accPkgJ += sh.pkgW * sh.dtS
+      t.accPkgKnown = true
+    for i in 0 ..< min(8, sh.gpuW.len):
+      if not sh.gpuW[i].isNaN: t.accGpuJ[i] += sh.gpuW[i] * sh.dtS
+    if floorMod64(now, int64(interval)) != 0: return
+    t.restored = true
+    var pt = cpuNs()
+    when isLinux:
+      t.refreshLeases(false)
+      mark(0, pt)
+      t.discover(now)
+      mark(1, pt)
+      let nowNs = monoNs()
+      # per-job cgroup counters
+      var totalJobCpu = 0.0
+      for j in t.jobs:
+        if not j.alive: continue
+        t.sampleJob(j, nowNs)
+        totalJobCpu += j.cpuDeltaUs
+      mark(2, pt)
+      t.sampleGpu(col, now)
+      mark(3, pt)
+    else:
+      let totalJobCpu = 0.0
+    # energy apportioning
+    let busy = max(t.accBusyUs, totalJobCpu)
+    var smTotal = 0.0
+    var lockHolders = 0
     for j in t.jobs:
       if not j.alive: continue
-      t.sampleJob(j, nowNs)
-      totalJobCpu += j.cpuDeltaUs
-    mark(2, pt)
-    t.sampleGpu(col, now)
-    mark(3, pt)
-  else:
-    let totalJobCpu = 0.0
-  # energy apportioning
-  let busy = max(t.accBusyUs, totalJobCpu)
-  var smTotal = 0.0
-  var lockHolders = 0
-  for j in t.jobs:
-    if not j.alive: continue
-    if j.smSeen: smTotal += j.smNow
-    if j.lease.gpuLock: inc lockHolders
-  var gpuJ = 0.0
-  for x in t.accGpuJ: gpuJ += x
-  for j in t.jobs:
-    if not j.alive: continue
-    var ej = 0.0
-    if t.accPkgKnown and busy > 0: ej = t.accPkgJ * (j.cpuDeltaUs / busy)
-    var eg = 0.0
-    if smTotal > 0: eg = gpuJ * (j.smNow / smTotal)
-    elif lockHolders > 0 and j.lease.gpuLock: eg = gpuJ / float64(lockHolders)
-    j.eCpuJ += ej
-    j.eGpuJ += eg
-    let w = (ej + eg) / float64(interval)
-    t.record(j, now, sW, f2i(w * 10))
-    if j.vramNow > 0 or j.smSeen:
-      t.record(j, now, sVram, int64(j.vramNow shr 20))
-      t.record(j, now, sSm, f2i(j.smNow))
-  t.accBusyUs = 0
-  t.accPkgJ = 0
-  t.accPkgKnown = false
-  for x in t.accGpuJ.mitems: x = 0
-  t.endTick(now, pt)
+      if j.smSeen: smTotal += j.smNow
+      if j.lease.gpuLock: inc lockHolders
+    var gpuJ = 0.0
+    for x in t.accGpuJ: gpuJ += x
+    for j in t.jobs:
+      if not j.alive: continue
+      var ej = 0.0
+      if t.accPkgKnown and busy > 0: ej = t.accPkgJ * (j.cpuDeltaUs / busy)
+      var eg = 0.0
+      if smTotal > 0: eg = gpuJ * (j.smNow / smTotal)
+      elif lockHolders > 0 and j.lease.gpuLock: eg = gpuJ / float64(lockHolders)
+      j.eCpuJ += ej
+      j.eGpuJ += eg
+      let w = (ej + eg) / float64(interval)
+      t.record(j, now, sW, f2i(w * 10))
+      if j.vramNow > 0 or j.smSeen:
+        t.record(j, now, sVram, int64(j.vramNow shr 20))
+        t.record(j, now, sSm, f2i(j.smNow))
+    t.accBusyUs = 0
+    t.accPkgJ = 0
+    t.accPkgKnown = false
+    for x in t.accGpuJ.mitems: x = 0
+    t.endTick(now, pt)
 
 proc endTick(t: Tracker, now: int64, pt: var uint64) =
   ## Drop finished jobs (summary line), persist and apply retention.
