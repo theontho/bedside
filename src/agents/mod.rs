@@ -136,6 +136,7 @@ pub struct Tracker {
     last_save_t: i64,
     dirty: bool,
     loaded: bool,
+    discover_synced: bool,
     /// usage counted into the series this pass, and the rates it gives
     acc: [Usage; NKINDS],
     rates: [[f64; 6]; NKINDS],
@@ -234,6 +235,7 @@ impl Tracker {
             last_save_t: now,
             dirty: false,
             loaded: false,
+            discover_synced: false,
             acc: Default::default(),
             rates: [[0.0; 6]; NKINDS],
             ses: [0; NKINDS],
@@ -282,10 +284,11 @@ impl Tracker {
     // ------------------------------------------------------------ discovery
 
     /// List a directory (cached while its mtime stays the same).
-    fn list(&mut self, p: &Path) -> Option<&DirEnt> {
-        let m = std::fs::metadata(p).ok()?;
+    /// Returns `(entry, changed)`.
+    fn list(&mut self, p: &Path) -> (Option<&DirEnt>, bool) {
+        let Ok(m) = std::fs::metadata(p) else { return (None, false) };
         if !m.is_dir() {
-            return None;
+            return (None, false);
         }
         use std::os::unix::fs::MetadataExt;
         let mt = m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128;
@@ -304,14 +307,41 @@ impl Tracker {
             }
             self.dirs.insert(p.to_path_buf(), e);
         }
-        let d = self.dirs.get_mut(p)?;
-        d.seen = true;
-        Some(d)
+        let d = self.dirs.get_mut(p);
+        if let Some(ent) = d {
+            ent.seen = true;
+            return (Some(ent), stale);
+        }
+        (None, stale)
     }
 
-    fn walk(&mut self, dir: &Path, pat: &[&str], out: &mut Vec<PathBuf>) {
+    /// Refresh directory metadata only (no filename globbing or PathBuf joins);
+    /// returns true when any visited directory was created or changed.
+    fn check_walk(&mut self, dir: &mut PathBuf, pat: &[&str]) -> bool {
+        let Some((seg, rest)) = pat.split_first() else { return false };
+        let (ent, mut changed) = self.list(dir);
+        let Some(ent) = ent else { return changed };
+        if rest.is_empty() {
+            return changed;
+        }
+        let subs: Vec<String> = if *seg == "*" {
+            ent.dirs.iter().filter(|d| !d.starts_with('.')).cloned().collect()
+        } else {
+            ent.dirs.iter().filter(|d| d == seg).cloned().collect()
+        };
+        for s in subs {
+            dir.push(&s);
+            changed |= self.check_walk(dir, rest);
+            dir.pop();
+        }
+        changed
+    }
+
+    /// Collect matching files from the already-refreshed `self.dirs` cache
+    /// (zero extra `stat` syscalls).
+    fn collect_cached(&self, dir: &mut PathBuf, pat: &[&str], out: &mut Vec<PathBuf>) {
         let Some((seg, rest)) = pat.split_first() else { return };
-        let Some(ent) = self.list(dir) else { return };
+        let Some(ent) = self.dirs.get(dir.as_path()) else { return };
         if rest.is_empty() {
             for f in &ent.files {
                 if crate::series::glob_match(seg.as_bytes(), f.as_bytes()) {
@@ -320,13 +350,13 @@ impl Tracker {
             }
             return;
         }
-        let subs: Vec<String> = if *seg == "*" {
-            ent.dirs.iter().filter(|d| !d.starts_with('.')).cloned().collect()
-        } else {
-            ent.dirs.iter().filter(|d| d == seg).cloned().collect()
-        };
-        for s in subs {
-            self.walk(&dir.join(s), rest, out);
+        for d in &ent.dirs {
+            let ok = if *seg == "*" { !d.starts_with('.') } else { d == seg };
+            if ok {
+                dir.push(d);
+                self.collect_cached(dir, rest, out);
+                dir.pop();
+            }
         }
     }
 
@@ -334,14 +364,38 @@ impl Tracker {
         for d in self.dirs.values_mut() {
             d.seen = false;
         }
-        let mut found: Vec<(Kind, PathBuf)> = Vec::new();
-        for (kind, base, pat) in roots(&self.o) {
-            let mut v = Vec::new();
-            self.walk(&base, pat, &mut v);
-            found.extend(v.into_iter().map(|p| (kind, p)));
+        let rs = roots(&self.o);
+        let mut any_changed = false;
+        let mut pbuf = PathBuf::new();
+        for (_, base, pat) in &rs {
+            pbuf.clear();
+            pbuf.push(base);
+            any_changed |= self.check_walk(&mut pbuf, pat);
         }
         self.discover_opencode();
-        self.dirs.retain(|_, d| d.seen);
+        let vanished = self.dirs.values().any(|d| !d.seen);
+        if vanished {
+            self.dirs.retain(|_, d| d.seen);
+        }
+        if self.discover_synced && !any_changed && !vanished {
+            // steady state: no directory mtime changed and no dir vanished;
+            // only prune expired OpenCode sessions if any.
+            let cutoff = now - self.o.retention;
+            if self.files.iter().any(|f| f.kind == Some(Kind::OpenCode) && f.mtime < cutoff) {
+                self.files.retain(|f| f.kind != Some(Kind::OpenCode) || f.mtime >= cutoff);
+                self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+                self.dirty = true;
+            }
+            return;
+        }
+        let mut found: Vec<(Kind, PathBuf)> = Vec::new();
+        for (kind, base, pat) in rs {
+            let mut v = Vec::new();
+            pbuf.clear();
+            pbuf.push(&base);
+            self.collect_cached(&mut pbuf, pat, &mut v);
+            found.extend(v.into_iter().map(|p| (kind, p)));
+        }
         for f in &mut self.files {
             // an OpenCode session stays until it is older than the retention
             f.gone = f.kind != Some(Kind::OpenCode) || f.mtime < now - self.o.retention;
@@ -375,13 +429,14 @@ impl Tracker {
             self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
             self.dirty = true;
         }
+        self.discover_synced = true;
     }
 
     /// OpenCode databases: `opencode*.db` in its data directory (a channel
     /// other than the release one has its own file) and $OPENCODE_DB.
     fn discover_opencode(&mut self) {
         let dir = self.o.opencode_dir.clone().unwrap_or_else(|| self.o.home.join(".local/share/opencode"));
-        let mut paths: Vec<PathBuf> = match self.list(&dir) {
+        let mut paths: Vec<PathBuf> = match self.list(&dir).0 {
             Some(e) => e.files.iter().filter(|f| crate::series::glob_match(b"opencode*.db", f.as_bytes())).map(|f| dir.join(f)).collect(),
             None => Vec::new(),
         };
@@ -925,49 +980,52 @@ impl Tracker {
     pub fn save(&mut self, now: i64) {
         let cutoff = local_day(now - self.o.retention);
         self.days.retain(|(d, ..), _| *d >= cutoff);
-        let mut s = String::from("vitals-agents 1\n");
+        let mut s = String::with_capacity(self.files.len() * 320 + self.days.len() * 96 + 64);
+        s.push_str("vitals-agents 1\n");
         for f in &self.files {
             let Some(k) = f.kind else { continue };
             let p = f.path.to_string_lossy();
-            let _ = writeln!(
-                s,
-                "F\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                k.name(),
-                f.dev,
-                f.ino,
-                f.off,
-                f.mtime,
-                q(&f.last_day),
-                f.last_min,
-                q(&p),
-                parse::ctx_json(&f.ctx)
-            );
+            let _ = write!(s, "F\t{}\t{}\t{}\t{}\t{}\t", k.name(), f.dev, f.ino, f.off, f.mtime);
+            json::write_str(&mut s, &f.last_day);
+            let _ = write!(s, "\t{}\t", f.last_min);
+            json::write_str(&mut s, &p);
+            s.push('\t');
+            parse::write_ctx_json(&f.ctx, &mut s);
+            s.push('\n');
         }
         for ((d, k, m, r), row) in &self.days {
             let u = &row.u;
-            let _ = writeln!(
-                s,
-                "D\t{d}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                k.name(),
-                q(m),
-                q(r),
-                u.inp,
-                u.out,
-                u.cache_r,
-                u.cache_w,
-                u.reason,
-                u.cost.map_or("-".to_string(), |c| format!("{c}")),
-                row.reqs,
-                row.sessions,
-                row.active_min
-            );
+            let _ = write!(s, "D\t{d}\t{}\t", k.name());
+            json::write_str(&mut s, m);
+            s.push('\t');
+            json::write_str(&mut s, r);
+            let _ = write!(s, "\t{}\t{}\t{}\t{}\t{}\t", u.inp, u.out, u.cache_r, u.cache_w, u.reason);
+            match u.cost {
+                Some(c) => {
+                    let _ = write!(s, "{c}");
+                }
+                None => s.push('-'),
+            }
+            let _ = writeln!(s, "\t{}\t{}\t{}", row.reqs, row.sessions, row.active_min);
         }
         for (k, l) in &self.limits {
-            let _ = writeln!(s, "L\t{}\t{}\t{}\t{}\t{}", k.name(), q(&l.name), l.used_pct, l.resets_at, l.ts);
+            let _ = write!(s, "L\t{}\t", k.name());
+            json::write_str(&mut s, &l.name);
+            let _ = writeln!(s, "\t{}\t{}\t{}", l.used_pct, l.resets_at, l.ts);
         }
         for db in &self.oc {
-            let ids: Vec<String> = db.ids.iter().map(|(t, id)| format!("[{t},{}]", q(id))).collect();
-            let _ = writeln!(s, "O\t{}\t{}\t[{}]", q(&db.path.to_string_lossy()), db.cursor, ids.join(","));
+            s.push_str("O\t");
+            json::write_str(&mut s, &db.path.to_string_lossy());
+            let _ = write!(s, "\t{}\t[", db.cursor);
+            for (i, (t, id)) in db.ids.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let _ = write!(s, "[{t},");
+                json::write_str(&mut s, id);
+                s.push(']');
+            }
+            s.push_str("]\n");
         }
         // counted Claude responses, by day (not pruned while a backlog is
         // read: its old responses may still be copied by a later log)
@@ -980,8 +1038,14 @@ impl Tracker {
         }
         for (d, mut hs) in by_day {
             hs.sort_unstable();
-            let hex: Vec<String> = hs.iter().map(|h| format!("{h:x}")).collect();
-            let _ = writeln!(s, "K\t{d}\t{}", hex.join(","));
+            let _ = write!(s, "K\t{d}\t");
+            for (i, h) in hs.iter().enumerate() {
+                if i > 0 {
+                    s.push(',');
+                }
+                let _ = write!(s, "{h:x}");
+            }
+            s.push('\n');
         }
         if sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, STATE_FILE, s.as_bytes()).is_ok() {
             self.dirty = false;

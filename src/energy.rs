@@ -49,6 +49,7 @@ impl Default for Params {
 
 /// `look(name)` gives the real value of a series; `names` lists the series
 /// present (to find GPU power series).
+#[cfg(test)]
 pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> Option<Wall> {
     if let Some(w) = look("p.wall") {
         return Some(Wall { w, method: Method::Plug });
@@ -71,6 +72,68 @@ pub fn wall(look: &dyn Fn(&str) -> Option<f64>, names: &[String], p: Params) -> 
     }
     let m = parts?;
     Some(Wall { w: (m + p.baseline_watts) / p.psu_efficiency.max(0.1), method: Method::Estimate })
+}
+
+/// Pre-resolved indices into a series slice for zero-allocation, zero-string-lookup
+/// wall power calculation across many buckets (identical rules to `wall`).
+pub struct WallPlan {
+    p_wall: Option<usize>,
+    p_sys: Option<usize>,
+    p_apu: Option<usize>,
+    p_cpu: Option<usize>,
+    p_gpu: Option<usize>,
+    p_ane: Option<usize>,
+    p_dram: Option<usize>,
+    p_pkg: Option<usize>,
+    gpus: Vec<usize>,
+    params: Params,
+}
+
+impl WallPlan {
+    pub fn new(all_names: &[String], find_idx: impl Fn(&str) -> Option<usize>, params: Params) -> Self {
+        let gpus = all_names.iter().filter(|n| is_gpu_power(n)).filter_map(|n| find_idx(n)).collect();
+        WallPlan {
+            p_wall: find_idx("p.wall"),
+            p_sys: find_idx("p.sys"),
+            p_apu: find_idx("p.apu"),
+            p_cpu: find_idx("p.cpu"),
+            p_gpu: find_idx("p.gpu"),
+            p_ane: find_idx("p.ane"),
+            p_dram: find_idx("p.dram"),
+            p_pkg: find_idx("p.pkg"),
+            gpus,
+            params,
+        }
+    }
+
+    #[inline]
+    pub fn eval(&self, get: impl Fn(usize) -> Option<f64>) -> Option<Wall> {
+        if let Some(w) = self.p_wall.and_then(&get) {
+            return Some(Wall { w, method: Method::Plug });
+        }
+        if let Some(w) = self.p_sys.and_then(&get) {
+            return Some(Wall { w, method: Method::System });
+        }
+        let mut parts: Option<f64> = None;
+        if let Some(w) = self.p_apu.and_then(&get) {
+            parts = Some(w);
+        } else if let Some(w) = self.p_cpu.and_then(&get) {
+            parts = Some(
+                w + self.p_gpu.and_then(&get).unwrap_or(0.0)
+                    + self.p_ane.and_then(&get).unwrap_or(0.0)
+                    + self.p_dram.and_then(&get).unwrap_or(0.0),
+            );
+        } else {
+            parts = self.p_pkg.and_then(&get).or(parts);
+            for &g in &self.gpus {
+                if let Some(w) = get(g) {
+                    parts = Some(parts.unwrap_or(0.0) + w);
+                }
+            }
+        }
+        let m = parts?;
+        Some(Wall { w: (m + self.params.baseline_watts) / self.params.psu_efficiency.max(0.1), method: Method::Estimate })
+    }
 }
 
 /// gN.pw (NVIDIA) and aN.pw (discrete AMD).
@@ -101,5 +164,10 @@ mod tests {
         assert_eq!(b.method, Method::System);
         assert!(wall(&look(&[]), &names, Params::default()).is_none());
         assert!(!is_gpu_power("g0.pl") && is_gpu_power("a1.pw"));
+        // WallPlan matches wall() identically
+        let plan = WallPlan::new(&names, |nm| names.iter().position(|x| x == nm), Params { baseline_watts: 30.0, psu_efficiency: 0.75 });
+        let vals = [Some(70.0), Some(200.0), None, Some(10.0)];
+        let p = plan.eval(|i| vals[i]).unwrap();
+        assert!((p.w - a.w).abs() < 1e-12 && p.method == a.method);
     }
 }

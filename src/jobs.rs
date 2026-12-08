@@ -298,19 +298,33 @@ fn encode_block(p: &mut Vec<u8>, scratch: &mut Scratch, lease: &str, unit: &str,
     Ok(())
 }
 
-/// pread from offset 0 until EOF or `buf` is full; None on error or non-UTF-8.
+/// Single-shot pread from offset 0 into `buf`; None on error or non-UTF-8.
+/// Cgroupfs seq_files (and small test files) complete in one pread when
+/// smaller than `buf.len()`, halving syscalls per tick.
 fn read_text<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
     let f = f.as_ref()?;
-    let mut n = 0;
-    while n < buf.len() {
-        match f.read_at(&mut buf[n..], n as u64) {
-            Ok(0) => break,
-            Ok(k) => n += k,
+    let n = loop {
+        match f.read_at(buf, 0) {
+            Ok(k) => break k,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return None,
         }
-    }
+    };
     std::str::from_utf8(&buf[..n]).ok()
+}
+
+type DirStamp = (i64, i64, i64, i64, u64);
+
+fn dir_stamp(p: &Path) -> Option<DirStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.nlink()))
+}
+
+struct SliceCache {
+    path: PathBuf,
+    stamp: Option<DirStamp>,
+    units: Vec<(String, bool)>, // (unit_name, is_scope)
 }
 
 const PROF_NAMES: [&str; 8] = ["leases", "discover", "cgroups", "nvml", "files", "other", "nv.procs", "nv.util"];
@@ -323,6 +337,8 @@ pub struct Tracker {
     leases: Vec<Lease>,
     state_mtime: Option<SystemTime>,
     state_checked_ns: Option<u64>,
+    root_stamp: Option<DirStamp>,
+    slice_cache: Vec<SliceCache>,
     // accumulated machine energy since the last job tick
     acc_busy_us: f64,
     acc_pkg_j: f64,
@@ -336,6 +352,8 @@ pub struct Tracker {
     procs_buf: Vec<crate::collect::nvml::ProcessInfo>,
     #[cfg(target_os = "linux")]
     putil_buf: Vec<crate::collect::nvml::ProcessUtil>,
+    #[cfg(target_os = "linux")]
+    gpu_pid_map: Vec<(u32, Option<usize>)>,
     prof_ns: [u64; 8],
     shut: bool,
     // macOS process trees
@@ -361,6 +379,8 @@ impl Tracker {
             leases: Vec::new(),
             state_mtime: None,
             state_checked_ns: None,
+            root_stamp: None,
+            slice_cache: Vec::new(),
             acc_busy_us: 0.0,
             acc_pkg_j: 0.0,
             acc_pkg_known: false,
@@ -373,6 +393,8 @@ impl Tracker {
             procs_buf: vec![Default::default(); 256],
             #[cfg(target_os = "linux")]
             putil_buf: vec![Default::default(); 256],
+            #[cfg(target_os = "linux")]
+            gpu_pid_map: Vec::new(),
             prof_ns: [0; 8],
             shut: false,
             table: ProcTable::default(),
@@ -416,22 +438,52 @@ impl Tracker {
     // ------------------------------------------------------------ discovery
 
     fn discover(&mut self, now: i64) {
-        let root = self.cgroup_root.clone();
-        for slice_name in sys::list_dir(&root) {
-            if !slice_name.ends_with(".slice") {
-                continue;
-            }
-            let sdir = root.join(&slice_name);
-            for unit in sys::list_dir(&sdir) {
-                let is_scope = unit.starts_with("agent-coord-L") && unit.ends_with(".scope");
-                let is_service = unit.ends_with(".service") && unit != "agent-coord.service";
-                if !is_scope && !is_service {
-                    continue;
+        let rstamp = dir_stamp(&self.cgroup_root);
+        if rstamp != self.root_stamp {
+            self.root_stamp = rstamp;
+            let mut old = std::mem::take(&mut self.slice_cache);
+            if let Ok(rd) = std::fs::read_dir(&self.cgroup_root) {
+                for e in rd.flatten() {
+                    let Ok(name) = e.file_name().into_string() else { continue };
+                    if !name.ends_with(".slice") {
+                        continue;
+                    }
+                    let path = self.cgroup_root.join(&name);
+                    if let Some(pos) = old.iter().position(|s| s.path == path) {
+                        self.slice_cache.push(old.swap_remove(pos));
+                    } else {
+                        self.slice_cache.push(SliceCache { path, stamp: None, units: Vec::new() });
+                    }
                 }
-                if let Some(j) = self.jobs.iter_mut().find(|j| j.unit == unit) {
+            }
+        }
+        for sc in &mut self.slice_cache {
+            let st = dir_stamp(&sc.path);
+            if st != sc.stamp {
+                sc.stamp = st;
+                sc.units.clear();
+                if let Ok(rd) = std::fs::read_dir(&sc.path) {
+                    for e in rd.flatten() {
+                        let Ok(unit) = e.file_name().into_string() else { continue };
+                        let is_scope = unit.starts_with("agent-coord-L") && unit.ends_with(".scope");
+                        let is_service = unit.ends_with(".service") && unit != "agent-coord.service";
+                        if is_scope || is_service {
+                            sc.units.push((unit, is_scope));
+                        }
+                    }
+                }
+            }
+        }
+        // scan the cached matching unit names (in RAM; zero syscalls when steady)
+        for si in 0..self.slice_cache.len() {
+            let n_units = self.slice_cache[si].units.len();
+            for ui in 0..n_units {
+                let is_scope = self.slice_cache[si].units[ui].1;
+                if let Some(j) = self.jobs.iter_mut().find(|j| j.unit == self.slice_cache[si].units[ui].0) {
                     j.last_seen = now;
                     continue;
                 }
+                let unit = self.slice_cache[si].units[ui].0.clone();
                 let lease = if is_scope {
                     let rest = &unit["agent-coord-".len()..];
                     let id = &rest[..rest.find('-').unwrap_or(rest.len())];
@@ -449,7 +501,8 @@ impl Tracker {
                 if self.jobs.len() >= MAX_JOBS {
                     return;
                 }
-                self.add_job(lease, &unit, &sdir.join(&unit), now);
+                let cdir = self.slice_cache[si].path.join(&unit);
+                self.add_job(lease, &unit, &cdir, now);
             }
         }
     }
@@ -658,12 +711,13 @@ impl Tracker {
                 j.sm_now = 0.0;
                 j.sm_seen = false;
             }
+            self.gpu_pid_map.clear();
             for d in 0..nv.n() {
                 let mut pt = sys::thread_cpu_ns();
                 let np = nv.processes(d, &mut self.procs_buf);
                 mark(&mut self.prof_ns, 6, &mut pt);
                 for p in &self.procs_buf[..np] {
-                    let Some(ji) = job_of_pid(&self.jobs, p.pid) else { continue };
+                    let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, p.pid) else { continue };
                     if p.used_gpu_memory < (1 << 50) {
                         self.jobs[ji].vram_now += p.used_gpu_memory;
                     }
@@ -682,7 +736,7 @@ impl Tracker {
                         sum += e.sm_util as f64;
                         cnt += 1.0;
                     }
-                    let Some(ji) = job_of_pid(&self.jobs, u.pid) else { continue };
+                    let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, u.pid) else { continue };
                     let j = &mut self.jobs[ji];
                     j.sm_now += sum / cnt;
                     j.sm_seen = true;
@@ -1292,9 +1346,51 @@ impl RusageReader {
 }
 
 #[cfg(target_os = "linux")]
+fn cached_job_of_pid(jobs: &[Job], cache: &mut Vec<(u32, Option<usize>)>, pid: u32) -> Option<usize> {
+    if let Some(&(_, ji)) = cache.iter().find(|&&(p, _)| p == pid) {
+        return ji;
+    }
+    let ji = job_of_pid(jobs, pid);
+    cache.push((pid, ji));
+    ji
+}
+
+#[cfg(target_os = "linux")]
 fn job_of_pid(jobs: &[Job], pid: u32) -> Option<usize> {
-    let text = sys::read_small(format!("/proc/{pid}/cgroup"))?;
-    let cg = parse::cgroup_v2_path(&text)?;
+    let mut path = [0u8; 40];
+    let mut n = 0;
+    path[..6].copy_from_slice(b"/proc/");
+    n += 6;
+    let mut tmp = [0u8; 10];
+    let mut v = pid;
+    let mut d = 0;
+    loop {
+        tmp[d] = b'0' + (v % 10) as u8;
+        v /= 10;
+        d += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in (0..d).rev() {
+        path[n] = tmp[i];
+        n += 1;
+    }
+    path[n..n + 8].copy_from_slice(b"/cgroup\0");
+    // SAFETY: path is NUL-terminated.
+    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    // SAFETY: buf is writable for its length; fd is open and closed below.
+    let k = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    unsafe { libc::close(fd) };
+    if k <= 0 {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf[..k as usize]).ok()?;
+    let cg = parse::cgroup_v2_path(text)?;
     jobs.iter().position(|j| j.alive && cg.contains(j.unit.as_str()))
 }
 

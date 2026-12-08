@@ -28,6 +28,7 @@ fn silent_bad_args() -> io::Error {
 pub struct Source<'a> {
     cfg: &'a Config,
     conn: Option<Conn>,
+    wal: Option<(crate::db::Db, crate::series::Registry)>,
     info: String,
     pub names: Vec<String>,
     pub interval: u32,
@@ -60,7 +61,7 @@ impl<'a> Source<'a> {
                     names.push(proto::read_str16(&mut r).map_err(corrupt)?.to_string());
                     r.u32le().map_err(corrupt)?;
                 }
-                let mut s = Source { cfg, conn: Some(cn), info, names, interval: 1, label: String::new() };
+                let mut s = Source { cfg, conn: Some(cn), wal: None, info, names, interval: 1, label: String::new() };
                 s.interval = remote_interval(s.num("interval"));
                 s.label = s.get("host").unwrap_or(addr).to_string();
                 Ok(s)
@@ -81,11 +82,14 @@ impl<'a> Source<'a> {
                 if let Some(p) = cfg.price_per_kwh {
                     let _ = writeln!(info, "price_per_kwh={p}");
                 }
+                let wal = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers);
+                let names = local_names(&cfg.data_dir, wal.as_ref().map(|(_, r)| r));
                 Ok(Source {
                     cfg,
                     conn: None,
+                    wal,
                     info,
-                    names: local_names(&cfg.data_dir, cfg.tiers),
+                    names,
                     interval: cfg.interval,
                     label: format!("{} (files, no daemon)", sys::hostname()),
                 })
@@ -120,13 +124,19 @@ impl<'a> Source<'a> {
             }
             return Ok(f);
         }
+        let tier = store::pick_tier(&self.cfg.tiers, start, step, sys::now());
+        self.query_local_tier(names, start, end, step, &tier)
+    }
+
+    fn query_local_tier(&self, names: &[&str], start: i64, end: i64, step: u32, tier: &store::Tier) -> io::Result<RFrame> {
         // the daemon's limits: a huge --since must not allocate gigabytes
         proto::check_query(start, end, step, names).map_err(io::Error::other)?;
-        let tier = store::pick_tier(&self.cfg.tiers, start, step, sys::now());
         let mut res = QueryResult::new(names, start, end, step, tier.name);
-        store::query_files(&self.cfg.data_dir, &tier, &mut res);
-        // the open hour, from the WAL the daemon left
-        crate::db::Db::add_wal_readonly(&self.cfg.data_dir, self.cfg.tiers, &mut res);
+        store::query_files(&self.cfg.data_dir, tier, &mut res);
+        // the open hour, from the WAL cached when Source was opened
+        if let Some((db, reg)) = &self.wal {
+            db.add_open_to_result(reg, &mut res);
+        }
         Ok(RFrame::from_result(&res))
     }
 
@@ -164,11 +174,11 @@ impl<'a> Source<'a> {
 }
 
 /// Series names from the WAL and the newest raw chunks (no daemon running).
-fn local_names(root: &std::path::Path, tiers: store::Tiers) -> Vec<String> {
+fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>) -> Vec<String> {
     let dir = store::tier_dir(root, "raw");
     let mut list: Vec<String> = Vec::new();
-    if let Some((_, reg)) = crate::db::Db::read_wal(root, tiers) {
-        list.extend(reg.list.into_iter().map(|s| s.name));
+    if let Some(reg) = wal_reg {
+        list.extend(reg.list.iter().map(|s| s.name.clone()));
     }
     for &start in store::list_chunks(&dir).iter().rev().take(3) {
         let Ok(data) = store::read_chunk(&dir, start) else { continue };
@@ -227,11 +237,12 @@ fn percentile_idx(len: usize, p: f64) -> usize {
     (p * (len - 1) as f64).round() as usize
 }
 
-/// Select (p5, p50, p95) in O(n) via partial selection instead of a full sort.
-fn percentiles_5_50_95(vals: &mut [f64]) -> (f64, f64, f64) {
+/// Select (p5, p50, p95) on scaled `i32` values in O(n) via partial integer
+/// selection (half the memory and no `f64::total_cmp` bit-mangling).
+fn percentiles_5_50_95_i32(vals: &mut [i32]) -> (i32, i32, i32) {
     let len = vals.len();
     if len <= 16 {
-        vals.sort_by(f64::total_cmp);
+        vals.sort_unstable();
         return (
             vals[percentile_idx(len, 0.05)],
             vals[percentile_idx(len, 0.50)],
@@ -241,15 +252,15 @@ fn percentiles_5_50_95(vals: &mut [f64]) -> (f64, f64, f64) {
     let i5 = percentile_idx(len, 0.05);
     let i50 = percentile_idx(len, 0.50);
     let i95 = percentile_idx(len, 0.95);
-    let (lo, mid, hi) = vals.select_nth_unstable_by(i50, f64::total_cmp);
+    let (lo, mid, hi) = vals.select_nth_unstable(i50);
     let p50 = *mid;
     let p5 = if i5 < i50 {
-        *lo.select_nth_unstable_by(i5, f64::total_cmp).1
+        *lo.select_nth_unstable(i5).1
     } else {
         p50
     };
     let p95 = if i95 > i50 {
-        *hi.select_nth_unstable_by(i95 - i50 - 1, f64::total_cmp).1
+        *hi.select_nth_unstable(i95 - i50 - 1).1
     } else {
         p50
     };
@@ -291,6 +302,138 @@ fn query_batched(
     Ok(())
 }
 
+/// Convert an `Agg` with `n > 0` to its wire-compatible rounded `i32` average,
+/// skipping float division and rounding on the common single-sample bucket.
+#[inline]
+fn agg_avg_i32(a: &store::Agg) -> i32 {
+    if a.n == 1 && a.min == a.max {
+        proto::clamp32(a.min)
+    } else {
+        proto::clamp32((a.sum / a.n as f64).round() as i64)
+    }
+}
+
+/// Time-sliced local file query reusing a single L3-resident `QueryResult` and
+/// `FileQuerySession` (zero `RFrame`/`Bucket` conversion, zero repeated chunk reads).
+fn query_local_sliced(
+    src: &Source,
+    names: &[&str],
+    start: i64,
+    end: i64,
+    step: u32,
+    max_slice_nb: usize,
+    mut on_slice: impl FnMut(&QueryResult) -> io::Result<()>,
+) -> io::Result<String> {
+    let tier = store::pick_tier(&src.cfg.tiers, start, step, sys::now());
+    let tier_name = tier.name.to_string();
+    if names.is_empty() || end <= start {
+        return Ok(tier_name);
+    }
+    let step64 = step.max(1) as i64;
+    let nb = (end - start + step64 - 1).div_euclid(step64) as usize;
+    let chunk_secs = tier.chunk_secs as i64;
+    let mut slice_nb = max_slice_nb.max(1).min(nb);
+    if slice_nb < nb && chunk_secs >= step64 && chunk_secs % step64 == 0 {
+        let chunk_b = (chunk_secs / step64) as usize;
+        if slice_nb >= chunk_b {
+            slice_nb = (slice_nb / chunk_b) * chunk_b;
+        }
+    }
+    let mut session = store::FileQuerySession::new(&src.cfg.data_dir, tier, names);
+    let mut res = QueryResult::new(names, start, start, step, tier.name);
+    let mut i0 = 0usize;
+    while i0 < nb {
+        let s0 = start + i0 as i64 * step64;
+        let mut cnt = slice_nb.min(nb - i0);
+        if i0 == 0 && cnt < nb && chunk_secs >= step64 && chunk_secs % step64 == 0 {
+            let rem_s = s0.rem_euclid(chunk_secs);
+            if rem_s != 0 {
+                let to_boundary = ((chunk_secs - rem_s) / step64) as usize;
+                let chunk_b = (chunk_secs / step64) as usize;
+                if to_boundary > 0 && to_boundary < cnt {
+                    cnt = to_boundary + ((cnt - to_boundary) / chunk_b) * chunk_b;
+                }
+            }
+        }
+        let s1 = (s0 + cnt as i64 * step64).min(end);
+        res.reset(s0, s1);
+        session.fill(&mut res);
+        if let Some((db, reg)) = &src.wal {
+            db.add_open_to_result(reg, &mut res);
+        }
+        on_slice(&res)?;
+        i0 += cnt;
+    }
+    Ok(tier_name)
+}
+
+/// Query all `names` together in time slices that fit within `proto::MAX_FRAME`,
+/// aligned to chunk boundaries when possible so every chunk file on disk is read
+/// once instead of once per series batch.
+///
+/// Returns `Ok(true)` if all slices were delivered to `on_slice`, or `Ok(false)`
+/// (before calling `on_slice`) if the caller should fall back to `query_batched`.
+fn query_time_sliced(
+    src: &mut Source,
+    names: &[&str],
+    start: i64,
+    end: i64,
+    step: u32,
+    mut on_slice: impl FnMut(RFrame) -> io::Result<()>,
+) -> io::Result<bool> {
+    if names.is_empty() || end <= start {
+        return Ok(true);
+    }
+    let step64 = step.max(1) as i64;
+    let nb = (end - start + step64 - 1).div_euclid(step64) as usize;
+    let hdr: u64 = 24 + names.iter().map(|n| 6 + n.len() as u64).sum::<u64>();
+    let per_bucket = names.len() as u64 * 16;
+    let budget = (proto::MAX_FRAME as u64).saturating_sub(4096);
+    if hdr + per_bucket > budget {
+        return Ok(false);
+    }
+    let mut slice_nb = ((budget - hdr) / per_bucket) as usize;
+    let chunk_secs: i64 = if step < 60 {
+        3600
+    } else if step < 900 {
+        86400
+    } else {
+        7 * 86400
+    };
+    if slice_nb < nb && chunk_secs >= step64 && chunk_secs % step64 == 0 {
+        let chunk_b = (chunk_secs / step64) as usize;
+        if slice_nb >= chunk_b {
+            slice_nb = (slice_nb / chunk_b) * chunk_b;
+        }
+    }
+    let mut i0 = 0usize;
+    while i0 < nb {
+        let s0 = start + i0 as i64 * step64;
+        let mut cnt = slice_nb.min(nb - i0);
+        if i0 == 0 && cnt < nb && chunk_secs >= step64 && chunk_secs % step64 == 0 {
+            let rem_s = s0.rem_euclid(chunk_secs);
+            if rem_s != 0 {
+                let to_boundary = ((chunk_secs - rem_s) / step64) as usize;
+                let chunk_b = (chunk_secs / step64) as usize;
+                if to_boundary > 0 && to_boundary < cnt {
+                    cnt = to_boundary + ((cnt - to_boundary) / chunk_b) * chunk_b;
+                }
+            }
+        }
+        let s1 = (s0 + cnt as i64 * step64).min(end);
+        let f = src.query(names, s0, s1, step)?;
+        if i0 == 0 && i0 + cnt < nb {
+            let safe = f.tier == "raw" || (f.tier == "1m" && step >= 60) || (f.tier == "15m" && step >= 900);
+            if !safe {
+                return Ok(false);
+            }
+        }
+        on_slice(f)?;
+        i0 += cnt;
+    }
+    Ok(true)
+}
+
 // ---------------------------------------------------------------- summary
 
 struct Stats {
@@ -306,40 +449,118 @@ struct Stats {
     above: Option<f64>,
 }
 
+struct SeriesAccum {
+    name: String,
+    scale: u32,
+    thr: Option<f64>,
+    sum: f64,
+    n: f64,
+    mx_raw: i32,
+    above: f64,
+    vals: Vec<i32>,
+}
+
+impl SeriesAccum {
+    fn new(name: String, thresholds: &[Threshold]) -> Self {
+        let thr = threshold_for(&name, thresholds);
+        SeriesAccum { name, scale: 0, thr, sum: 0.0, n: 0.0, mx_raw: i32::MIN, above: 0.0, vals: Vec::new() }
+    }
+
+    fn feed(&mut self, s: &RSeries) {
+        let s_scale = s.scale.max(1);
+        for bk in &s.b {
+            if bk.n <= 0 {
+                continue;
+            }
+            if self.scale == 0 {
+                self.scale = s_scale;
+            }
+            let (avg_raw, max_raw) = if s_scale == self.scale {
+                (bk.avg, bk.max)
+            } else {
+                (
+                    store::rescale(bk.avg as i64, s_scale, self.scale) as i32,
+                    store::rescale(bk.max as i64, s_scale, self.scale) as i32,
+                )
+            };
+            let scale = self.scale as f64;
+            let v = avg_raw as f64 / scale;
+            let w = bk.n as f64;
+            self.vals.push(avg_raw);
+            self.sum += v * w;
+            self.n += w;
+            if max_raw > self.mx_raw {
+                self.mx_raw = max_raw;
+            }
+            if let Some(t) = self.thr
+                && v > t
+            {
+                self.above += w;
+            }
+        }
+    }
+
+    fn feed_aggs(&mut self, sr: &store::SeriesResult) {
+        let s_scale = sr.scale.max(1);
+        for a in &sr.aggs {
+            if a.n <= 0 {
+                continue;
+            }
+            if self.scale == 0 {
+                self.scale = s_scale;
+            }
+            let raw_avg = agg_avg_i32(a);
+            let raw_max = proto::clamp32(a.max);
+            let (avg_raw, max_raw) = if s_scale == self.scale {
+                (raw_avg, raw_max)
+            } else {
+                (
+                    store::rescale(raw_avg as i64, s_scale, self.scale) as i32,
+                    store::rescale(raw_max as i64, s_scale, self.scale) as i32,
+                )
+            };
+            let scale = self.scale as f64;
+            let v = avg_raw as f64 / scale;
+            let w = a.n.min(i32::MAX as i64) as f64;
+            self.vals.push(avg_raw);
+            self.sum += v * w;
+            self.n += w;
+            if max_raw > self.mx_raw {
+                self.mx_raw = max_raw;
+            }
+            if let Some(t) = self.thr
+                && v > t
+            {
+                self.above += w;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Option<Stats> {
+        if self.vals.is_empty() {
+            return None;
+        }
+        let scale = self.scale.max(1) as f64;
+        let (p5, p50, p95) = percentiles_5_50_95_i32(&mut self.vals);
+        Some(Stats {
+            unit: unit_suffix(unit_of(&self.name)),
+            name: self.name,
+            avg: self.sum / self.n,
+            p5: p5 as f64 / scale,
+            p50: p50 as f64 / scale,
+            p95: p95 as f64 / scale,
+            max: self.mx_raw as f64 / scale,
+            thr: self.thr,
+            above: self.thr.map(|_| 100.0 * self.above / self.n),
+        })
+    }
+}
+
 fn compute_stats(s: &RSeries, thresholds: &[Threshold]) -> Option<Stats> {
-    let thr = threshold_for(&s.name, thresholds);
-    let (mut sum, mut n, mut mx, mut above) = (0.0, 0.0, f64::NEG_INFINITY, 0.0);
-    let scale = s.scale.max(1) as f64;
-    let mut vals = Vec::with_capacity(s.b.len());
-    for bk in &s.b {
-        if bk.n <= 0 {
-            continue;
-        }
-        let v = bk.avg as f64 / scale;
-        let w = bk.n as f64;
-        vals.push(v);
-        sum += v * w;
-        n += w;
-        mx = mx.max(bk.max as f64 / scale);
-        if thr.is_some_and(|t| v > t) {
-            above += w;
-        }
-    }
-    if vals.is_empty() {
-        return None;
-    }
-    let (p5, p50, p95) = percentiles_5_50_95(&mut vals);
-    Some(Stats {
-        name: s.name.clone(),
-        unit: unit_suffix(unit_of(&s.name)),
-        avg: sum / n,
-        p5,
-        p50,
-        p95,
-        max: mx,
-        thr,
-        above: thr.map(|_| 100.0 * above / n),
-    })
+    let mut acc = SeriesAccum::new(s.name.clone(), thresholds);
+    acc.vals.reserve(s.b.len());
+    acc.feed(s);
+    acc.finish()
 }
 
 /// Series used for coding-agent totals (tokens per minute, cost per hour):
@@ -354,20 +575,23 @@ fn agent_series_total(s: &RSeries, k: usize, interval: u32) -> f64 {
     s.b.iter().filter(|b| b.n > 0).map(|b| (b.avg as f64 / scale) * b.n as f64 * iv / per).sum()
 }
 
+fn agent_aggs_total(sr: &store::SeriesResult, k: usize, interval: u32) -> f64 {
+    let iv = interval.max(1) as f64;
+    let per = if k == 5 { 3600.0 } else { 60.0 };
+    let scale = sr.scale.max(1) as f64;
+    sr.aggs
+        .iter()
+        .filter(|a| a.n > 0)
+        .map(|a| (agg_avg_i32(a) as f64 / scale) * a.n.min(i32::MAX as i64) as f64 * iv / per)
+        .sum()
+}
+
 /// Series of the hour-of-day breakdown (host-telemetry's, minus GPU and PSI).
 const HOURLY: [&str; 3] = ["cpu", "load1", "mem.used"];
 
-/// Mean of each local hour of the day (0..23), weighted by samples: bucket
-/// `i` covers `[start + i*step, +step)` and counts for the hour its middle
-/// falls in. `hour_of` maps a Unix time to its local hour, so DST changes
-/// are followed (the repeated hour of a fall-back night gets both, a
-/// skipped spring-forward hour nothing). None for buckets over an hour.
-fn by_hour(s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) -> Option<[Option<f64>; 24]> {
-    if step == 0 || step > 3600 {
-        return None;
-    }
+/// Feed a series slice into an hour-of-day `(weighted_sum, weight)` accumulator.
+fn feed_by_hour(sum: &mut [(f64, f64); 24], s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) {
     let scale = s.scale.max(1) as f64;
-    let mut sum = [(0.0f64, 0.0f64); 24];
     for (i, bk) in s.b.iter().enumerate() {
         if bk.n <= 0 {
             continue;
@@ -378,6 +602,33 @@ fn by_hour(s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) -> 
         sum[h].0 += (bk.avg as f64 / scale) * w;
         sum[h].1 += w;
     }
+}
+
+fn feed_by_hour_aggs(sum: &mut [(f64, f64); 24], sr: &store::SeriesResult, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) {
+    let scale = sr.scale.max(1) as f64;
+    for (i, a) in sr.aggs.iter().enumerate() {
+        if a.n <= 0 {
+            continue;
+        }
+        let mid = start + i as i64 * step as i64 + step as i64 / 2;
+        let h = (hour_of(mid) % 24) as usize;
+        let w = a.n.min(i32::MAX as i64) as f64;
+        sum[h].0 += (agg_avg_i32(a) as f64 / scale) * w;
+        sum[h].1 += w;
+    }
+}
+
+/// Mean of each local hour of the day (0..23), weighted by samples: bucket
+/// `i` covers `[start + i*step, +step)` and counts for the hour its middle
+/// falls in. `hour_of` maps a Unix time to its local hour, so DST changes
+/// are followed (the repeated hour of a fall-back night gets both, a
+/// skipped spring-forward hour nothing). None for buckets over an hour.
+fn by_hour(s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) -> Option<[Option<f64>; 24]> {
+    if step == 0 || step > 3600 {
+        return None;
+    }
+    let mut sum = [(0.0f64, 0.0f64); 24];
+    feed_by_hour(&mut sum, s, start, step, hour_of);
     Some(sum.map(|(v, n)| (n > 0.0).then(|| v / n)))
 }
 
@@ -419,22 +670,16 @@ struct EnergyStats {
     method: Option<energy::Method>,
 }
 
-/// Wall power per bucket of a frame of energy inputs.
-fn wall_series<'a>(f: &'a RFrame, names: &'a [String], p: Params) -> impl Iterator<Item = (usize, energy::Wall)> + 'a {
-    (0..f.nb as usize).filter_map(move |i| {
-        let look = |n: &str| f.find(n).and_then(|s| bucket_avg(s, i));
-        energy::wall(&look, names, p).map(|w| (i, w))
-    })
-}
-
 fn compute_energy_from(f: &RFrame, all_names: &[String], params: Params, interval: u32, step: u32) -> EnergyStats {
     let mut es = EnergyStats::default();
     if f.series.is_empty() {
         return es;
     }
+    let plan = energy::WallPlan::new(all_names, |nm| f.series.iter().position(|s| s.name == nm), params);
     let mut ws = Vec::with_capacity(f.nb as usize);
     let mut joules = 0.0;
-    for (i, wl) in wall_series(f, all_names, params) {
+    for i in 0..f.nb as usize {
+        let Some(wl) = plan.eval(|idx| bucket_avg(&f.series[idx], i)) else { continue };
         // samples in this bucket: the most-covered input
         let n = f.series.iter().map(|s| s.b[i].n).max().unwrap_or(0);
         if n <= 0 {
@@ -480,61 +725,212 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
             }
         }
     }
-    let mut stats = Vec::with_capacity(wanted_names.len());
-    let mut tier = String::new();
-    let mut coverage = 0.0;
-    let mut hours: Vec<(&str, [Option<f64>; 24])> = Vec::new();
-    let mut nb_total = 0u32;
-    let mut energy_series: Vec<Option<RSeries>> = (0..energy_inputs.len()).map(|_| None).collect();
-    let mut ag_totals = [0.0f64; 6];
     let interval = src.interval;
     let wanted_count = wanted_names.len();
     let hour_cache = LocalHourCache::new();
     let hour_of = |t: i64| hour_cache.hour(t);
-    let mut seen = 0usize;
-    query_batched(&mut src, &query_names, start, now, step, |f| {
-        tier = f.tier;
-        nb_total = f.nb;
-        let f_start = f.start;
-        let f_step = f.step;
-        for s in f.series {
-            let is_wanted = seen < wanted_count;
-            seen += 1;
-            if is_wanted {
-                if s.name == "cpu" {
-                    // fold from +0.0: an empty f64 `sum()` is -0.0 and would print "-0.0%"
-                    let n = s.b.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
-                    let per_bucket = step as f64 / interval.max(1) as f64;
-                    coverage = 100.0 * n / (per_bucket * nb_total as f64);
-                }
-                if let Some(st) = compute_stats(&s, &cfg.thresholds) {
-                    stats.push(st);
-                }
-                if let Some(k) = HOURLY.iter().position(|h| *h == s.name)
-                    && let Some(hs) = by_hour(&s, f_start, f_step, &hour_of)
-                {
-                    hours.push((HOURLY[k], hs));
+    let params = src.params();
+    let all_names = src.names.clone();
+
+    let est_nb = (now.saturating_sub(start).max(0) as u64).div_ceil(step.max(1) as u64).min(MAX_BUCKETS as u64) as usize;
+    let mut accs: Vec<SeriesAccum> = wanted_names
+        .iter()
+        .map(|n| {
+            let mut a = SeriesAccum::new(n.clone(), &cfg.thresholds);
+            a.vals.reserve(est_nb);
+            a
+        })
+        .collect();
+    let cpu_idx = wanted_names.iter().position(|n| n == "cpu");
+    let hourly_idxs: [Option<usize>; 3] = std::array::from_fn(|k| wanted_names.iter().position(|n| n == HOURLY[k]));
+    let agent_idxs: [Option<usize>; 6] = std::array::from_fn(|k| query_names.iter().position(|&n| n == AGENT_SERIES[k]));
+    let energy_idxs: Vec<usize> = energy_inputs.iter().filter_map(|e| query_names.iter().position(|&n| n == e)).collect();
+    let wall_plan = (!energy_idxs.is_empty()).then(|| energy::WallPlan::new(&all_names, |nm| query_names.iter().position(|&q| q == nm), params));
+
+    let mut tier = String::new();
+    let mut nb_total = 0u64;
+    let mut cpu_n = 0.0f64;
+    let mut hour_sums = [[(0.0f64, 0.0f64); 24]; 3];
+    let mut ag_totals = [0.0f64; 6];
+    let mut es = EnergyStats::default();
+    let mut joules = 0.0f64;
+    let mut ws: Vec<f64> = Vec::with_capacity(if wall_plan.is_some() { est_nb } else { 0 });
+
+    let sliced = if !src.is_remote() {
+        // Keep the reusable QueryResult L3-resident (~4-10 MB) and skip RFrame/Bucket conversion.
+        let max_slice = (327_680 / query_names.len().max(1)).clamp(256, 4096);
+        tier = query_local_sliced(&src, &query_names, start, now, step, max_slice, |res| {
+            nb_total += res.nb as u64;
+            let f_start = res.start;
+            let f_step = res.step;
+            for (si, acc) in accs.iter_mut().enumerate() {
+                acc.feed_aggs(&res.series[si]);
+            }
+            if let Some(ci) = cpu_idx {
+                cpu_n += res.series[ci]
+                    .aggs
+                    .iter()
+                    .filter(|a| a.n > 0)
+                    .fold(0.0, |acc, a| acc + a.n.min(i32::MAX as i64) as f64);
+            }
+            if f_step > 0 && f_step <= 3600 {
+                for (k, idx) in hourly_idxs.iter().enumerate() {
+                    if let Some(si) = idx {
+                        feed_by_hour_aggs(&mut hour_sums[k], &res.series[*si], f_start, f_step, &hour_of);
+                    }
                 }
             }
-            if has_agents
-                && let Some(k) = AGENT_SERIES.iter().position(|a| *a == s.name)
-            {
-                ag_totals[k] = agent_series_total(&s, k, interval);
+            if has_agents {
+                for (k, idx) in agent_idxs.iter().enumerate() {
+                    if let Some(si) = idx {
+                        ag_totals[k] += agent_aggs_total(&res.series[*si], k, interval);
+                    }
+                }
             }
-            if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
-                energy_series[pos] = Some(s);
+            if let Some(plan) = &wall_plan {
+                for i in 0..res.nb {
+                    let Some(wl) = plan.eval(|idx| {
+                        let sr = &res.series[idx];
+                        let a = &sr.aggs[i];
+                        (a.n > 0).then(|| agg_avg_i32(a) as f64 / sr.scale.max(1) as f64)
+                    }) else {
+                        continue;
+                    };
+                    let n = energy_idxs.iter().map(|&idx| res.series[idx].aggs[i].n.min(i32::MAX as i64) as i32).max().unwrap_or(0);
+                    if n <= 0 {
+                        continue;
+                    }
+                    es.method = Some(wl.method);
+                    let covered = (n as f64 * interval as f64).min(step as f64);
+                    joules += wl.w * covered;
+                    es.covered_s += covered;
+                    ws.push(wl.w);
+                }
+            }
+            Ok(())
+        })?;
+        true
+    } else {
+        query_time_sliced(&mut src, &query_names, start, now, step, |f| {
+            tier = f.tier;
+            nb_total += f.nb as u64;
+            let f_start = f.start;
+            let f_step = f.step;
+            for (si, acc) in accs.iter_mut().enumerate() {
+                acc.feed(&f.series[si]);
+            }
+            if let Some(ci) = cpu_idx {
+                cpu_n += f.series[ci].b.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
+            }
+            if f_step > 0 && f_step <= 3600 {
+                for (k, idx) in hourly_idxs.iter().enumerate() {
+                    if let Some(si) = idx {
+                        feed_by_hour(&mut hour_sums[k], &f.series[*si], f_start, f_step, &hour_of);
+                    }
+                }
+            }
+            if has_agents {
+                for (k, idx) in agent_idxs.iter().enumerate() {
+                    if let Some(si) = idx {
+                        ag_totals[k] += agent_series_total(&f.series[*si], k, interval);
+                    }
+                }
+            }
+            if let Some(plan) = &wall_plan {
+                for i in 0..f.nb as usize {
+                    let Some(wl) = plan.eval(|idx| bucket_avg(&f.series[idx], i)) else { continue };
+                    let n = energy_idxs.iter().map(|&idx| f.series[idx].b[i].n).max().unwrap_or(0);
+                    if n <= 0 {
+                        continue;
+                    }
+                    es.method = Some(wl.method);
+                    let covered = (n as f64 * interval as f64).min(step as f64);
+                    joules += wl.w * covered;
+                    es.covered_s += covered;
+                    ws.push(wl.w);
+                }
+            }
+            Ok(())
+        })?
+    };
+
+    let (stats, coverage, hours, es) = if sliced {
+        let stats: Vec<Stats> = accs.into_iter().filter_map(SeriesAccum::finish).collect();
+        let coverage = if cpu_idx.is_some() {
+            let per_bucket = step as f64 / interval.max(1) as f64;
+            100.0 * cpu_n / (per_bucket * nb_total as f64)
+        } else {
+            0.0
+        };
+        let mut hours = Vec::new();
+        if step > 0 && step <= 3600 {
+            for (k, idx) in hourly_idxs.iter().enumerate() {
+                if idx.is_some() {
+                    hours.push((HOURLY[k], hour_sums[k].map(|(v, n)| (n > 0.0).then(|| v / n))));
+                }
             }
         }
-    })?;
-    hours.sort_by_key(|(n, _)| HOURLY.iter().position(|h| h == n));
-    let ef = RFrame {
-        start,
-        step,
-        nb: nb_total,
-        tier: tier.clone(),
-        series: energy_series.into_iter().flatten().collect(),
+        es.kwh = joules / 3.6e6;
+        if es.covered_s > 0.0 {
+            es.avg_w = joules / es.covered_s;
+        }
+        if !ws.is_empty() {
+            let idx5 = percentile_idx(ws.len(), 0.05);
+            es.idle_w = Some(*ws.select_nth_unstable_by(idx5, f64::total_cmp).1);
+        }
+        (stats, coverage, hours, es)
+    } else {
+        // Rare fallback: remote daemon query spanning across a retention boundary.
+        let mut stats = Vec::with_capacity(wanted_count);
+        let mut coverage = 0.0;
+        let mut hours: Vec<(&str, [Option<f64>; 24])> = Vec::new();
+        let mut nb_fb = 0u32;
+        let mut energy_series: Vec<Option<RSeries>> = (0..energy_inputs.len()).map(|_| None).collect();
+        let mut seen = 0usize;
+        query_batched(&mut src, &query_names, start, now, step, |f| {
+            tier = f.tier;
+            nb_fb = f.nb;
+            let f_start = f.start;
+            let f_step = f.step;
+            for s in f.series {
+                let is_wanted = seen < wanted_count;
+                seen += 1;
+                if is_wanted {
+                    if s.name == "cpu" {
+                        let n = s.b.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
+                        let per_bucket = step as f64 / interval.max(1) as f64;
+                        coverage = 100.0 * n / (per_bucket * nb_fb as f64);
+                    }
+                    if let Some(st) = compute_stats(&s, &cfg.thresholds) {
+                        stats.push(st);
+                    }
+                    if let Some(k) = HOURLY.iter().position(|h| *h == s.name)
+                        && let Some(hs) = by_hour(&s, f_start, f_step, &hour_of)
+                    {
+                        hours.push((HOURLY[k], hs));
+                    }
+                }
+                if has_agents
+                    && let Some(k) = AGENT_SERIES.iter().position(|a| *a == s.name)
+                {
+                    ag_totals[k] = agent_series_total(&s, k, interval);
+                }
+                if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
+                    energy_series[pos] = Some(s);
+                }
+            }
+        })?;
+        hours.sort_by_key(|(n, _)| HOURLY.iter().position(|h| h == n));
+        let ef = RFrame {
+            start,
+            step,
+            nb: nb_fb,
+            tier: tier.clone(),
+            series: energy_series.into_iter().flatten().collect(),
+        };
+        let es = compute_energy_from(&ef, &all_names, params, interval, step);
+        (stats, coverage, hours, es)
     };
-    let es = compute_energy_from(&ef, &src.names, src.params(), src.interval, step);
     let ag = has_agents.then_some(ag_totals);
     let price = src.num("price_per_kwh");
     let cur = src.get("currency").unwrap_or("$").to_string();
@@ -918,17 +1314,52 @@ fn truncate(s: &str, n: usize) -> &str {
 
 // ---------------------------------------------------------------- export
 
+const DIGITS2: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 #[inline]
 fn push_u64(out: &mut Vec<u8>, mut v: u64) {
+    if v < 100 {
+        if v < 10 {
+            out.push(b'0' + v as u8);
+        } else {
+            let d = (v as usize) * 2;
+            out.extend_from_slice(&DIGITS2[d..d + 2]);
+        }
+        return;
+    }
+    if v < 10_000 {
+        let hi = (v / 100) as usize;
+        let lo = (v % 100) as usize;
+        if hi < 10 {
+            out.push(b'0' + hi as u8);
+        } else {
+            out.extend_from_slice(&DIGITS2[hi * 2..hi * 2 + 2]);
+        }
+        out.extend_from_slice(&DIGITS2[lo * 2..lo * 2 + 2]);
+        return;
+    }
     let mut buf = [0u8; 20];
     let mut i = 20;
-    loop {
+    while v >= 100 {
+        let d = ((v % 100) as usize) * 2;
+        v /= 100;
+        i -= 2;
+        buf[i] = DIGITS2[d];
+        buf[i + 1] = DIGITS2[d + 1];
+    }
+    if v < 10 {
         i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
+        buf[i] = b'0' + v as u8;
+    } else {
+        let d = (v as usize) * 2;
+        i -= 2;
+        buf[i] = DIGITS2[d];
+        buf[i + 1] = DIGITS2[d + 1];
     }
     out.extend_from_slice(&buf[i..]);
 }
@@ -949,7 +1380,24 @@ fn push_i64(out: &mut Vec<u8>, v: i64) {
 fn push_scaled(out: &mut Vec<u8>, v: i32, scale: u32) {
     match scale {
         1 => push_i64(out, v as i64),
-        10 | 100 | 1000 => {
+        10 => {
+            if v == 0 {
+                out.push(b'0');
+                return;
+            }
+            if v < 0 {
+                out.push(b'-');
+            }
+            let a = v.unsigned_abs() as u64;
+            let int = a / 10;
+            let frac = a % 10;
+            push_u64(out, int);
+            if frac != 0 {
+                out.push(b'.');
+                out.push(b'0' + frac as u8);
+            }
+        }
+        100 | 1000 => {
             if v == 0 {
                 out.push(b'0');
                 return;
@@ -966,11 +1414,7 @@ fn push_scaled(out: &mut Vec<u8>, v: i32, scale: u32) {
                 return;
             }
             out.push(b'.');
-            let mut width = match scale {
-                10 => 1usize,
-                100 => 2,
-                _ => 3,
-            };
+            let mut width = if scale == 100 { 2usize } else { 3usize };
             while frac.is_multiple_of(10) {
                 frac /= 10;
                 width -= 1;
@@ -1054,126 +1498,231 @@ pub fn export_csv(
     };
     let nb = (end - start + step as i64 - 1).div_euclid(step as i64) as usize;
     let energy_inputs = if with_wall { energy::inputs(&src.names) } else { Vec::new() };
+    let has_wall = with_wall && !energy_inputs.is_empty();
     let mut query_names: Vec<&str> = names.iter().map(String::as_str).collect();
     for inp in &energy_inputs {
         if !query_names.contains(&inp.as_str()) {
             query_names.push(inp.as_str());
         }
     }
-    // Store scaled i32 values (proto::NONE = missing) to halve memory and
-    // avoid float formatting on the hot CSV loop.
-    let mut cols: Vec<(u32, Vec<i32>)> = Vec::with_capacity(names.len());
-    let mut wall_series_cols: Vec<Option<(u32, Vec<i32>)>> = (0..energy_inputs.len()).map(|_| None).collect();
     let n_export = names.len();
-    let mut seen = 0usize;
-    query_batched(&mut src, &query_names, start, end, step, |f| {
-        for s in f.series {
-            let scale = s.scale.max(1);
-            let mut col = vec![proto::NONE; nb];
-            for (dst, bk) in col.iter_mut().zip(&s.b) {
-                if bk.n > 0 {
-                    *dst = bk.avg;
-                }
-            }
-            if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
-                if seen < n_export {
-                    wall_series_cols[pos] = Some((scale, col.clone()));
-                } else {
-                    wall_series_cols[pos] = Some((scale, col));
-                    seen += 1;
-                    continue;
-                }
-            }
-            if seen < n_export {
-                cols.push((scale, col));
-            }
-            seen += 1;
-        }
-    })?;
-    let mut wall_col: Option<Vec<f64>> = None;
-    if with_wall && !energy_inputs.is_empty() {
-        let params = src.params();
-        let mut wc = vec![f64::NAN; nb];
-        let present: Vec<(&str, f64, &[i32])> = energy_inputs
-            .iter()
-            .zip(&wall_series_cols)
-            .filter_map(|(nm, opt)| opt.as_ref().map(|(sc, v)| (nm.as_str(), *sc as f64, v.as_slice())))
-            .collect();
-        for (i, dst) in wc.iter_mut().enumerate() {
-            let look = |n: &str| {
-                present.iter().find(|(nm, _, _)| *nm == n).and_then(|(_, sc, v)| {
-                    let x = v[i];
-                    if x == proto::NONE { None } else { Some(x as f64 / *sc) }
-                })
-            };
-            if let Some(w) = energy::wall(&look, &src.names, params) {
-                *dst = w.w;
-            }
-        }
-        wall_col = Some(wc);
-    }
+    let params = src.params();
+    let all_names = src.names.clone();
+    let wall_plan = has_wall.then(|| energy::WallPlan::new(&all_names, |nm| query_names.iter().position(|&q| q == nm), params));
+
     let mut so = io::stdout().lock();
     let mut out: Vec<u8> = Vec::with_capacity(128 * 1024);
+    let mut cached_min: i64 = i64::MIN;
+    let mut min_prefix = Vec::with_capacity(20);
+    let mut min_ok = false;
+
+    let mut write_ts = |out: &mut Vec<u8>, t: i64| {
+        let min_key = t.div_euclid(60);
+        let sec = (t - min_key * 60) as u32;
+        if min_key != cached_min || !min_ok {
+            let tm = sys::local_tm(t);
+            min_prefix.clear();
+            push_4d(&mut min_prefix, tm.year);
+            min_prefix.push(b'-');
+            push_2d(&mut min_prefix, tm.mon);
+            min_prefix.push(b'-');
+            push_2d(&mut min_prefix, tm.mday);
+            min_prefix.push(b'T');
+            push_2d(&mut min_prefix, tm.hour);
+            min_prefix.push(b':');
+            push_2d(&mut min_prefix, tm.min);
+            min_prefix.push(b':');
+            cached_min = min_key;
+            min_ok = tm.sec == sec;
+            out.extend_from_slice(&min_prefix);
+            push_2d(out, tm.sec);
+        } else {
+            out.extend_from_slice(&min_prefix);
+            push_2d(out, sec);
+        }
+        out.push(b',');
+        push_i64(out, t);
+    };
+
     let mut body = || -> io::Result<()> {
         out.extend_from_slice(b"time,unix");
         for n in &names {
             out.push(b',');
             out.extend_from_slice(n.as_bytes());
         }
-        if wall_col.is_some() {
+        if has_wall {
             out.extend_from_slice(b",wall_w");
         }
         out.push(b'\n');
-        let mut cached_min: i64 = i64::MIN;
-        let mut min_prefix = Vec::with_capacity(20);
-        let mut min_ok = false;
-        for i in 0..nb {
-            if cols.iter().all(|(_, c)| c[i] == proto::NONE) {
-                continue;
-            }
-            let t = start + i as i64 * step as i64;
-            let min_key = t.div_euclid(60);
-            let sec = (t - min_key * 60) as u32;
-            if min_key != cached_min || !min_ok {
-                let tm = sys::local_tm(t);
-                min_prefix.clear();
-                push_4d(&mut min_prefix, tm.year);
-                min_prefix.push(b'-');
-                push_2d(&mut min_prefix, tm.mon);
-                min_prefix.push(b'-');
-                push_2d(&mut min_prefix, tm.mday);
-                min_prefix.push(b'T');
-                push_2d(&mut min_prefix, tm.hour);
-                min_prefix.push(b':');
-                push_2d(&mut min_prefix, tm.min);
-                min_prefix.push(b':');
-                cached_min = min_key;
-                min_ok = tm.sec == sec;
-                out.extend_from_slice(&min_prefix);
-                push_2d(&mut out, tm.sec);
-            } else {
-                out.extend_from_slice(&min_prefix);
-                push_2d(&mut out, sec);
-            }
-            out.push(b',');
-            push_i64(&mut out, t);
-            for (scale, c) in &cols {
-                out.push(b',');
-                let v = c[i];
-                if v != proto::NONE {
-                    push_scaled(&mut out, v, *scale);
+
+        // Compact L3-resident 4-byte i32 slab (n_query x slice_nb) + per-row presence
+        // bitmap so the CSV row loop avoids 16-byte Bucket/32-byte Agg cache strides.
+        let mut slab: Vec<i32> = Vec::new();
+        let mut scales: Vec<u32> = vec![1; query_names.len()];
+        let mut has_row: Vec<u8> = Vec::new();
+
+        let emit_slab = |so: &mut io::StdoutLock<'_>,
+                         out: &mut Vec<u8>,
+                         write_ts: &mut dyn FnMut(&mut Vec<u8>, i64),
+                         slab: &[i32],
+                         scales: &[u32],
+                         has_row: &[u8],
+                         slice_start: i64,
+                         slice_step: i64,
+                         snb: usize|
+         -> io::Result<()> {
+            for (i, &present) in has_row.iter().enumerate().take(snb) {
+                if present == 0 {
+                    continue;
+                }
+                out.reserve(n_export * 12 + 64);
+                write_ts(out, slice_start + i as i64 * slice_step);
+                for si in 0..n_export {
+                    out.push(b',');
+                    let v = slab[si * snb + i];
+                    if v != proto::NONE {
+                        push_scaled(out, v, scales[si]);
+                    }
+                }
+                if let Some(plan) = &wall_plan {
+                    out.push(b',');
+                    if let Some(w) = plan.eval(|idx| {
+                        let v = slab[idx * snb + i];
+                        (v != proto::NONE).then(|| v as f64 / scales[idx] as f64)
+                    }) {
+                        let _ = write!(out, "{:.1}", crate::sys::zf(w.w));
+                    }
+                }
+                out.push(b'\n');
+                if out.len() >= 65536 {
+                    so.write_all(out)?;
+                    out.clear();
                 }
             }
-            if let Some(wc) = &wall_col {
-                out.push(b',');
-                if !wc[i].is_nan() {
-                    let _ = write!(out, "{:.1}", crate::sys::zf(wc[i]));
+            Ok(())
+        };
+
+        let sliced = if !src.is_remote() {
+            // 1 chunk (3600 buckets = ~10 MB QueryResult + 1.3 MB i32 slab) stays L3-resident.
+            let max_slice = (327_680 / query_names.len().max(1)).clamp(256, 3600);
+            query_local_sliced(&src, &query_names, start, end, step, max_slice, |res| {
+                let snb = res.nb;
+                if snb == 0 || n_export == 0 {
+                    return Ok(());
                 }
-            }
-            out.push(b'\n');
-            if out.len() >= 65536 {
-                so.write_all(&out)?;
-                out.clear();
+                slab.resize(res.series.len() * snb, proto::NONE);
+                has_row.clear();
+                has_row.resize(snb, 0);
+                for (si, sr) in res.series.iter().enumerate() {
+                    scales[si] = sr.scale.max(1);
+                    let dst = &mut slab[si * snb..(si + 1) * snb];
+                    if si < n_export {
+                        for (i, (d, a)) in dst.iter_mut().zip(&sr.aggs).enumerate() {
+                            if a.n > 0 {
+                                *d = agg_avg_i32(a);
+                                has_row[i] = 1;
+                            } else {
+                                *d = proto::NONE;
+                            }
+                        }
+                    } else {
+                        for (d, a) in dst.iter_mut().zip(&sr.aggs) {
+                            *d = if a.n > 0 { agg_avg_i32(a) } else { proto::NONE };
+                        }
+                    }
+                }
+                emit_slab(&mut so, &mut out, &mut write_ts, &slab, &scales, &has_row, res.start, res.step as i64, snb)
+            })?;
+            true
+        } else {
+            query_time_sliced(&mut src, &query_names, start, end, step, |f| {
+                let snb = f.nb as usize;
+                if snb == 0 || n_export == 0 {
+                    return Ok(());
+                }
+                slab.resize(f.series.len() * snb, proto::NONE);
+                has_row.clear();
+                has_row.resize(snb, 0);
+                for (si, s) in f.series.iter().enumerate() {
+                    scales[si] = s.scale.max(1);
+                    let dst = &mut slab[si * snb..(si + 1) * snb];
+                    if si < n_export {
+                        for (i, (d, bk)) in dst.iter_mut().zip(&s.b).enumerate() {
+                            if bk.n > 0 {
+                                *d = bk.avg;
+                                has_row[i] = 1;
+                            } else {
+                                *d = proto::NONE;
+                            }
+                        }
+                    } else {
+                        for (d, bk) in dst.iter_mut().zip(&s.b) {
+                            *d = if bk.n > 0 { bk.avg } else { proto::NONE };
+                        }
+                    }
+                }
+                emit_slab(&mut so, &mut out, &mut write_ts, &slab, &scales, &has_row, f.start, f.step as i64, snb)
+            })?
+        };
+
+        if !sliced {
+            // Rare fallback: remote daemon query spanning across a retention boundary.
+            let mut cols: Vec<(u32, Vec<i32>)> = Vec::with_capacity(n_export);
+            let mut wall_series_cols: Vec<Option<(u32, Vec<i32>)>> = (0..energy_inputs.len()).map(|_| None).collect();
+            let mut seen = 0usize;
+            query_batched(&mut src, &query_names, start, end, step, |f| {
+                for s in f.series {
+                    let scale = s.scale.max(1);
+                    let mut col = vec![proto::NONE; nb];
+                    for (dst, bk) in col.iter_mut().zip(&s.b) {
+                        if bk.n > 0 {
+                            *dst = bk.avg;
+                        }
+                    }
+                    if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
+                        if seen < n_export {
+                            wall_series_cols[pos] = Some((scale, col.clone()));
+                        } else {
+                            wall_series_cols[pos] = Some((scale, col));
+                            seen += 1;
+                            continue;
+                        }
+                    }
+                    if seen < n_export {
+                        cols.push((scale, col));
+                    }
+                    seen += 1;
+                }
+            })?;
+            let fb_wall = has_wall.then(|| energy::WallPlan::new(&all_names, |nm| energy_inputs.iter().position(|e| e == nm), params));
+            for i in 0..nb {
+                if cols.iter().all(|(_, c)| c[i] == proto::NONE) {
+                    continue;
+                }
+                let t = start + i as i64 * step as i64;
+                write_ts(&mut out, t);
+                for (scale, c) in &cols {
+                    out.push(b',');
+                    let v = c[i];
+                    if v != proto::NONE {
+                        push_scaled(&mut out, v, *scale);
+                    }
+                }
+                if let Some(plan) = &fb_wall {
+                    out.push(b',');
+                    if let Some(w) = plan.eval(|idx| {
+                        let (sc, v) = wall_series_cols[idx].as_ref()?;
+                        let x = v[i];
+                        (x != proto::NONE).then(|| x as f64 / *sc as f64)
+                    }) {
+                        let _ = write!(out, "{:.1}", crate::sys::zf(w.w));
+                    }
+                }
+                out.push(b'\n');
+                if out.len() >= 65536 {
+                    so.write_all(&out)?;
+                    out.clear();
+                }
             }
         }
         if !out.is_empty() {

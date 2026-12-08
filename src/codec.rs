@@ -112,12 +112,75 @@ unsafe fn crc32_aarch64(data: &[u8]) -> u32 {
     c ^ 0xFFFF_FFFF
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq,sse4.1")]
+unsafe fn crc32_x86_pclmul(data: &[u8]) -> u32 {
+    use std::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_clmulepi64_si128, _mm_cvtsi32_si128, _mm_extract_epi32, _mm_loadu_si128,
+        _mm_set_epi64x, _mm_srli_si128, _mm_xor_si128,
+    };
+    if data.len() < 64 {
+        return crc32_sw(data);
+    }
+    // SAFETY: pclmulqdq + sse4.1 verified by caller; all pointer offsets are bounds-checked by len.
+    unsafe {
+        let fold4 = |x: __m128i, k: __m128i, y: __m128i| -> __m128i {
+            let lo = _mm_clmulepi64_si128::<0x00>(x, k);
+            let hi = _mm_clmulepi64_si128::<0x11>(x, k);
+            _mm_xor_si128(_mm_xor_si128(lo, hi), y)
+        };
+        let k12 = _mm_set_epi64x(0x0001_c6e4_1596_i64, 0x0001_5444_2bd4_i64);
+        let k34 = _mm_set_epi64x(0x0000_ccaa_009e_i64, 0x0001_7519_97d0_i64);
+        let k5 = _mm_set_epi64x(0, 0x0001_63cd_6124_i64);
+        let barrett = _mm_set_epi64x(0x0001_db71_0641_i64, 0x0001_f701_1641_i64);
+        let mask32 = _mm_set_epi64x(0, 0xFFFF_FFFFi64);
+
+        let ptr = data.as_ptr();
+        let len = data.len();
+        let mut x0 = _mm_xor_si128(_mm_loadu_si128(ptr.cast()), _mm_cvtsi32_si128(-1i32));
+        let mut x1 = _mm_loadu_si128(ptr.add(16).cast());
+        let mut x2 = _mm_loadu_si128(ptr.add(32).cast());
+        let mut x3 = _mm_loadu_si128(ptr.add(48).cast());
+
+        let mut off = 64usize;
+        while off + 64 <= len {
+            x0 = fold4(x0, k12, _mm_loadu_si128(ptr.add(off).cast()));
+            x1 = fold4(x1, k12, _mm_loadu_si128(ptr.add(off + 16).cast()));
+            x2 = fold4(x2, k12, _mm_loadu_si128(ptr.add(off + 32).cast()));
+            x3 = fold4(x3, k12, _mm_loadu_si128(ptr.add(off + 48).cast()));
+            off += 64;
+        }
+        x1 = fold4(x0, k34, x1);
+        x2 = fold4(x1, k34, x2);
+        let mut x = fold4(x2, k34, x3);
+        while off + 16 <= len {
+            x = fold4(x, k34, _mm_loadu_si128(ptr.add(off).cast()));
+            off += 16;
+        }
+        // Reduce 128 bits -> 64 bits -> 32 bits via Barrett reduction.
+        let a = _mm_xor_si128(_mm_clmulepi64_si128::<0x10>(x, k34), _mm_srli_si128::<8>(x));
+        let b = _mm_xor_si128(_mm_clmulepi64_si128::<0x00>(_mm_and_si128(a, mask32), k5), _mm_srli_si128::<4>(a));
+        let t1 = _mm_and_si128(_mm_clmulepi64_si128::<0x00>(_mm_and_si128(b, mask32), barrett), mask32);
+        let t2 = _mm_clmulepi64_si128::<0x10>(t1, barrett);
+        let mut c = _mm_extract_epi32::<1>(_mm_xor_si128(b, t2)) as u32;
+        for &byte in &data[off..] {
+            c = CRC_TABLES[0][((c ^ byte as u32) & 0xff) as usize] ^ (c >> 8);
+        }
+        c ^ 0xFFFF_FFFF
+    }
+}
+
 /// IEEE CRC32 (zlib/PNG).
 pub fn crc32(data: &[u8]) -> u32 {
     #[cfg(target_arch = "aarch64")]
     if std::arch::is_aarch64_feature_detected!("crc") {
         // SAFETY: ARMv8 CRC32 feature detected at runtime.
         return unsafe { crc32_aarch64(data) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    if data.len() >= 64 && std::arch::is_x86_feature_detected!("pclmulqdq") && std::arch::is_x86_feature_detected!("sse4.1") {
+        // SAFETY: PCLMULQDQ and SSE4.1 features detected at runtime.
+        return unsafe { crc32_x86_pclmul(data) };
     }
     crc32_sw(data)
 }
@@ -730,6 +793,15 @@ mod tests {
         assert_eq!(zigzag(-1), 1);
         assert_eq!(zigzag(1), 2);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let mut buf = Vec::with_capacity(4096);
+        let mut s = 0x1234_5678_9abc_def0u64;
+        for len in (0..=260).chain([511, 512, 513, 1000, 4096]) {
+            while buf.len() < len {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                buf.push((s >> 56) as u8);
+            }
+            assert_eq!(crc32(&buf[..len]), crc32_sw(&buf[..len]), "len={len}");
+        }
         assert_eq!(crc32_sw(b"123456789"), 0xCBF4_3926);
         let sample: Vec<u8> = (0..1031).map(|i| (i * 37 + 13) as u8).collect();
         for len in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1031] {
