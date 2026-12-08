@@ -307,7 +307,7 @@ class Daemon:
             except ValueError:
                 self.plug = None
         self.jobs = None
-        if util.IS_LINUX and cfg.jobs:
+        if cfg.jobs and (util.IS_LINUX or util.IS_MACOS):
             from .jobs import Tracker
             self.jobs = Tracker(cfg, self.col)
 

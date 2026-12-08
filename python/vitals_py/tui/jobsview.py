@@ -168,6 +168,7 @@ class View:
         self.cached_at = 0
         self.price: float | None = None
         self.currency = "$"
+        self.macos = False  # jobs are process trees: measured energy, no pressure or per-process GPU
 
     def maybe_request(self, cn: proto.Conn) -> None:
         now = util.mono_ns()
@@ -230,7 +231,7 @@ class View:
             s.text(0, y + 1, "loading…", T.DIM, s.w)
             return
         if not tracked:
-            s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", T.DIM, s.w)
+            s.text(0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", T.DIM, s.w)
             return
         if not self.have:
             s.text(0, y + 1, "loading…", T.DIM, s.w)
@@ -280,7 +281,7 @@ class View:
                 g = _fit(f"GPU {zfmt(r.sm if r.sm is not None else 0.0, 0)}% "
                          f"{human((r.vram if r.vram is not None else 0.0) * 1024 * 1024, '')}", 256)
                 x += s.text(x, y, g, pct_color(r.sm), max(w - x, 0)) + 2
-            pw = _fit(f"{watts_str(r.watts if r.watts is not None else 0.0)} {zfmt(r.e_wh, 1)}Wh{self.cost_str(r.e_wh)}", 256)
+            pw = _fit(f"{watts_str(r.watts) if r.watts is not None else 'n/a'} {zfmt(r.e_wh, 1)}Wh{self.cost_str(r.e_wh)}", 256)
             pl = _blen(pw)
             if w > x + pl:
                 s.text(w - pl, y, pw, T.fgc(T.YELLOW), pl)
@@ -302,7 +303,9 @@ class View:
             over = r.res_cores > 0 and r.cores_p95 > r.res_cores * 1.1
             s.text(name_w + 1, y, line, T.fgc(T.YELLOW) if over else T.DIM, max(w - (name_w + 1), 0))
             y += 1
-        s.text(0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", T.DIM, w)
+        foot = ("j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a" if self.macos
+                else "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM")
+        s.text(0, s.h - 1, foot, T.DIM, w)
 
 
 def _fmax(a: float, b: float) -> float:

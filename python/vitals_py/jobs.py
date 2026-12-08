@@ -1,11 +1,19 @@
-"""Per-job tracking for agent-coord leases (Linux, cgroup v2) (jobs.zig).
+"""Per-job tracking for agent-coord leases (jobs.zig).
 
-Every 2 s: discover agent-coord job cgroups under the user manager
-(`agent-coord-<lease>-<pid>.scope` and the leases' `run_unit`/`unit`
+Linux (cgroup v2), every 2 s: discover agent-coord job cgroups under the user
+manager (`agent-coord-<lease>-<pid>.scope` and the leases' `run_unit`/`unit`
 services), map them to lease id, label and requester from agent-coord's
 state.json (read-only), and sample cpu.stat, memory.current/peak, io.stat,
-pressure and NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in 5-minute
-blocks; a summary line goes to jobs/<YYYY-MM>.jsonl when the job ends.
+pressure and NVML per-process VRAM/SM.
+
+macOS (no cgroups), every 2 s: read state.json when it changed, take one
+process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's process
+tree from its pid (jobs_tree.py), summing proc_pid_rusage: CPU time (own plus
+reaped children), phys_footprint, disk bytes and ri_energy_nj. Pressure and GPU
+fields are unavailable there (null in the JSON).
+
+Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
+jobs/<YYYY-MM>.jsonl when the job ends.
 """
 from __future__ import annotations
 
@@ -22,6 +30,7 @@ from .collect import parse as P
 from .collect.common import sig
 from .collect.nvml import MAX_DEVS
 from .jobs_files import append_summaries, json_str, month_name, month_start
+from .jobs_tree import ProcTree, ProcUsage
 from .store import Result
 
 INTERVAL = 2
@@ -48,12 +57,14 @@ def _cut(v: bytes) -> bytes:
 
 
 class Lease:
-    __slots__ = ("id", "agent", "label", "repo", "run_unit", "unit", "cores", "mem", "gpu_lock", "locks", "granted")
+    __slots__ = ("id", "agent", "label", "repo", "run_unit", "unit", "cores", "mem", "gpu_lock", "locks", "granted",
+                 "pid")
 
     def __init__(self) -> None:
         self.id = self.agent = self.label = self.repo = self.run_unit = self.unit = self.locks = b""
         self.cores = self.mem = self.granted = 0.0
         self.gpu_lock = False
+        self.pid = 0  # macOS: root of the job's process tree (0: none)
 
 
 class Job:
@@ -96,6 +107,12 @@ class Job:
         self.spark = [math.nan] * 60
         self.spark_head = 0
         self.alive = True
+        # macOS: the lease's process tree
+        self.tree: ProcTree | None = None
+        self.tree_root = 0
+        self.tree_start = 0  # the root's start time (us), 0 until seen
+        self.life_base = (0, 0)  # tree CPU (ns) from before the grant
+        self.prev_e: int | None = None  # energy counter (nJ) at the previous tick
 
     def clear_block(self, start: int) -> None:
         self.block_start = start
@@ -232,12 +249,16 @@ def common_json(b: bytearray, j: Job, now: int) -> None:
     _kv(b, "mem_avg", z(j.mem_sum / j.mem_n if j.mem_n > 0 else 0.0, 0))
     _kv(b, "io_r", str(j.io[0]))
     _kv(b, "io_w", str(j.io[1]))
-    _kv(b, "psi_cpu_s", z(j.psi_us[0] / 1e6, 1))
-    _kv(b, "psi_mem_s", z(j.psi_us[1] / 1e6, 1))
-    _kv(b, "psi_io_s", z(j.psi_us[2] / 1e6, 1))
-    _kv(b, "vram_peak", str(j.vram_peak))
-    _kv(b, "sm_avg", z(j.sm_sum / j.sm_n if j.sm_n > 0 else 0.0, 1))
-    _kv(b, "gpu_active_s", z(j.gpu_active_s, 0))
+    if j.tree is not None:
+        # macOS process trees: no pressure, no per-process GPU
+        b += b',"psi_cpu_s":null,"psi_mem_s":null,"psi_io_s":null,"vram_peak":null,"sm_avg":null,"gpu_active_s":null'
+    else:
+        _kv(b, "psi_cpu_s", z(j.psi_us[0] / 1e6, 1))
+        _kv(b, "psi_mem_s", z(j.psi_us[1] / 1e6, 1))
+        _kv(b, "psi_io_s", z(j.psi_us[2] / 1e6, 1))
+        _kv(b, "vram_peak", str(j.vram_peak))
+        _kv(b, "sm_avg", z(j.sm_sum / j.sm_n if j.sm_n > 0 else 0.0, 1))
+        _kv(b, "gpu_active_s", z(j.gpu_active_s, 0))
     _kv(b, "e_cpu_wh", z(j.e_cpu_j / 3600, 3))
     _kv(b, "e_gpu_wh", z(j.e_gpu_j / 3600, 3))
     _kv(b, "e_wh", z((j.e_cpu_j + j.e_gpu_j) / 3600, 3))
@@ -390,6 +411,80 @@ def read_job_series(d: str, key: bytes, start_hint: int) -> Result:
     return res
 
 
+def _tree_unit(le: Lease) -> bytes:
+    if le.run_unit:
+        return le.run_unit
+    if le.unit:
+        return le.unit
+    return b"pid-%d" % le.pid
+
+
+# struct kinfo_proc (LP64, arm64 and x86_64) is 648 bytes: kp_proc.p_starttime
+# (timeval: i64 sec, i32 usec) at 0, p_pid at 40, kp_eproc.e_ppid at 560
+_KINFO = struct.Struct("<qi28xi516xi84x")
+# rusage_info_v6 after the 16-byte UUID: f0/f1 CPU, f7 footprint, f10/f11
+# reaped children's CPU, f16/f17 disk bytes, f40 energy nJ
+_RI = struct.Struct("<16x2Q40xQ16x2Q32x2Q176xQ")
+
+
+class _MacProcs:
+    """The process table (sysctl KERN_PROC_ALL) and proc_pid_rusage."""
+
+    def __init__(self) -> None:
+        import ctypes as C
+
+        from .collect import darwin as d
+        self.C = C
+        self.d = d
+        self.tb_num = self.tb_den = 1
+        tb = d.TimebaseInfo()
+        if d.mach_timebase_info(C.byref(tb)) == 0 and tb.denom > 0:
+            self.tb_num, self.tb_den = tb.numer, tb.denom
+        self.mib = (C.c_int * 3)(1, 14, 0)  # CTL_KERN, KERN_PROC, KERN_PROC_ALL
+        self.raw: Any = None
+        self.ri = d.make_rusage_buf()
+        self.ri_mv = memoryview(self.ri).cast("B")
+        self.v6_ok = False
+
+    def load(self) -> list[tuple[int, int, int]] | None:
+        C, d = self.C, self.d
+        kp = _KINFO.size
+        for _ in range(4):
+            need = C.c_size_t(0)
+            if self.raw is None or len(self.raw) < 64 * kp:
+                if d.sysctl(self.mib, 3, None, C.byref(need), None, 0) != 0:
+                    return None
+                self.raw = (C.c_uint8 * (need.value + need.value // 4 + 16 * kp))()
+            n = C.c_size_t(len(self.raw))
+            if d.sysctl(self.mib, 3, self.raw, C.byref(n), None, 0) != 0:
+                # ENOMEM: the table grew past the buffer
+                if d.sysctl(self.mib, 3, None, C.byref(need), None, 0) != 0:
+                    return None
+                self.raw = (C.c_uint8 * max(need.value + need.value // 4, len(self.raw) * 2))()
+                continue
+            mv = memoryview(self.raw).cast("B")[: n.value - n.value % kp]
+            procs = [(ppid, pid, max(sec, 0) * 1_000_000 + max(usec, 0))
+                     for sec, usec, pid, ppid in _KINFO.iter_unpack(mv)]
+            procs.sort()
+            return procs
+        return None
+
+    def read(self, pid: int) -> ProcUsage | None:
+        """proc_pid_rusage: v6 for energy, v4 before macOS 14."""
+        rusage = self.d.proc_pid_rusage
+        v6 = True
+        if rusage(pid, 6, self.ri) != 0:
+            v6 = False
+            if self.v6_ok or rusage(pid, 4, self.ri) != 0:
+                return None
+        if v6:
+            self.v6_ok = True
+        u, s, mem, cu, cs, rd, wr, e = _RI.unpack_from(self.ri_mv)
+        num, den = self.tb_num, self.tb_den
+        return ProcUsage(u * num // den, s * num // den, cu * num // den, cs * num // den, rd, wr, e if v6 else 0,
+                         mem, v6)
+
+
 class Tracker:
     def __init__(self, cfg: Any, col: Any) -> None:
         self.cfg = cfg
@@ -407,6 +502,11 @@ class Tracker:
         self.jobs_dir = f"{cfg.data_dir}/jobs"
         util.mkdirp(self.jobs_dir)
         self.restored = False
+        # macOS: the process table snapshot and the rusage reader
+        self.procs: list[tuple[int, int, int]] = []
+        self.mac: Any = None
+        if util.IS_MACOS:
+            self.mac = _MacProcs()
 
     def close(self) -> None:
         self.persist(util.now())
@@ -456,6 +556,8 @@ class Tracker:
             le.cores = _jnum(x.get("cores"))
             le.mem = _jnum(x.get("mem"))
             le.granted = _jnum(x.get("granted"))
+            pid = _jnum(x.get("pid"))
+            le.pid = int(pid) if 1 <= pid <= I32_MAX else 0
             lk = x.get("locks")
             if isinstance(lk, list):
                 lb = b""
@@ -569,6 +671,14 @@ class Tracker:
     # ------------------------------------------------------------ sampling
 
     def tick(self, now: int, col: Any) -> None:
+        if self.mac is not None:
+            if now % INTERVAL != 0:
+                return
+            self.restored = True
+            pt = time.thread_time_ns()
+            pt = self.tick_trees(now, pt)
+            self.end_tick(now, pt)
+            return
         sh = col.shared
         self.acc_busy_us += sh.busy_us
         if sh.pkg_w is not None:
@@ -632,6 +742,12 @@ class Tracker:
         self.acc_pkg_j = 0.0
         self.acc_pkg_known = False
         self.acc_gpu_j = [0.0] * MAX_DEVS
+        self.end_tick(now, pt)
+
+    def end_tick(self, now: int, pt: int) -> None:
+        """Drop finished jobs (summary line), persist and apply retention."""
+        tc = time.thread_time_ns
+        # finished jobs: cgroup (or process tree) gone (swap-remove, as Zig)
         i = 0
         while i < len(self.jobs):
             j = self.jobs[i]
@@ -659,30 +775,12 @@ class Tracker:
             j.alive = False
             return
         j.last_seen = now
-        cs = P.parse_cpu_stat(text)
-        if j.cpu_base is None:
-            j.cpu_base = cs
-        p = j.prev_cpu
-        if p is not None and dt > 0:
-            d = float(max(cs.usage_us - p.usage_us, 0))
-            j.cpu_delta_us = d
-            cores = d / 1e6 / dt
-            self.record(j, now, S_CPU, util.sat_i64(util.round_half_away(cores * 100)))
-            self.record(j, now, S_CPU_SYS, util.sat_i64(util.round_half_away(float(max(cs.system_us - p.system_us, 0)) / 1e6 / dt * 100)))
-            j.cores_max = max(j.cores_max, cores)
-            j.hist[int(min(255.0, util.round_half_away(cores * 4)))] += 1
-            j.spark[j.spark_head] = _f32(cores)
-            j.spark_head = (j.spark_head + 1) % len(j.spark)
-        j.prev_cpu = cs
-        j.cpu = cs
+        self.record_cpu(j, now, dt, P.parse_cpu_stat(text))
         m = _pread(j.fds[1])
         if m is not None:
             cur = P.parse_u64(m.strip(b" \n"))
             if cur is not None:
-                self.record(j, now, S_MEM, cur >> 20)
-                j.mem_sum += float(cur)
-                j.mem_n += 1
-                j.mem_peak = max(j.mem_peak, cur)
+                self.record_mem(j, now, cur)
         m = _pread(j.fds[2])
         if m is not None:
             pk = P.parse_u64(m.strip(b" \n"))
@@ -690,15 +788,7 @@ class Tracker:
                 j.mem_peak = max(j.mem_peak, pk)
         m = _pread(j.fds[3])
         if m is not None:
-            io = P.parse_io_stat(m)
-            if j.io_base is None:
-                j.io_base = io
-            pi = j.prev_io
-            if pi is not None and dt > 0:
-                self.record(j, now, S_IO_R, int(sig(float(max(io[0] - pi[0], 0)) / 1024 / dt, 2)))
-                self.record(j, now, S_IO_W, int(sig(float(max(io[1] - pi[1], 0)) / 1024 / dt, 2)))
-            j.prev_io = io
-            j.io = io
+            self.record_io(j, now, dt, P.parse_io_stat(m))
         for k in range(3):
             text = _pread(j.fds[4 + k])
             if text is None:
@@ -714,6 +804,144 @@ class Tracker:
             j.prev_psi[k] = v
             j.psi_us[k] = v
         j.prev_ns = now_ns
+
+    def record_cpu(self, j: Job, now: int, dt: float, cs: P.CpuStat) -> None:
+        """Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline."""
+        if j.cpu_base is None:
+            j.cpu_base = cs
+        p = j.prev_cpu
+        if p is not None and dt > 0:
+            d = float(max(cs.usage_us - p.usage_us, 0))
+            j.cpu_delta_us = d
+            cores = d / 1e6 / dt
+            self.record(j, now, S_CPU, util.sat_i64(util.round_half_away(cores * 100)))
+            self.record(j, now, S_CPU_SYS, util.sat_i64(util.round_half_away(float(max(cs.system_us - p.system_us, 0)) / 1e6 / dt * 100)))
+            j.cores_max = max(j.cores_max, cores)
+            j.hist[int(min(255.0, util.round_half_away(cores * 4)))] += 1
+            j.spark[j.spark_head] = _f32(cores)
+            j.spark_head = (j.spark_head + 1) % len(j.spark)
+        j.prev_cpu = cs
+        j.cpu = cs
+
+    def record_mem(self, j: Job, now: int, cur: int) -> None:
+        """Memory in use now (bytes): the mem series, average and peak."""
+        self.record(j, now, S_MEM, cur >> 20)
+        j.mem_sum += float(cur)
+        j.mem_n += 1
+        j.mem_peak = max(j.mem_peak, cur)
+
+    def record_io(self, j: Job, now: int, dt: float, io: tuple[int, int]) -> None:
+        """Cumulative disk bytes read and written: the io.r and io.w series."""
+        if j.io_base is None:
+            j.io_base = io
+        pi = j.prev_io
+        if pi is not None and dt > 0:
+            self.record(j, now, S_IO_R, int(sig(float(max(io[0] - pi[0], 0)) / 1024 / dt, 2)))
+            self.record(j, now, S_IO_W, int(sig(float(max(io[1] - pi[1], 0)) / 1024 / dt, 2)))
+        j.prev_io = io
+        j.io = io
+
+    # ------------------------------------------------------------ macOS trees
+
+    def job_of_lease(self, lid: bytes) -> Job | None:
+        for j in self.jobs:
+            if j.lease.id == lid:
+                return j
+        return None
+
+    def sample_tree(self, j: Job, now: int, now_ns: int) -> None:
+        tr = j.tree
+        assert tr is not None
+        if j.tree_start == 0:
+            for _ppid, pid, st in self.procs:
+                if pid == j.tree_root:
+                    j.tree_start = st
+            if j.tree_start == 0:
+                j.alive = False
+                return
+        if not tr.sample(self.procs, j.tree_root, j.tree_start, self.mac.read):
+            j.alive = False
+            return
+        j.last_seen = now
+        dt = (now_ns - j.prev_ns) / 1e9 if j.prev_ns > 0 else 0.0
+        j.cpu_delta_us = 0.0
+        # a root older than the grant (hold --pid of a shell): its earlier CPU
+        # time is not the job's
+        if j.cpu_base is None:
+            root_s = j.tree_start / 1e6
+            if j.lease.granted > 0 and root_s < j.lease.granted - 2:
+                j.life_base = (tr.u, tr.s)
+        cs = P.CpuStat()
+        cs.user_us = max(tr.u - j.life_base[0], 0) // 1000
+        cs.system_us = max(tr.s - j.life_base[1], 0) // 1000
+        cs.usage_us = cs.user_us + cs.system_us
+        self.record_cpu(j, now, dt, cs)
+        self.record_mem(j, now, tr.mem)
+        self.record_io(j, now, dt, (tr.rd, tr.wr))
+        if tr.has_e:
+            if j.prev_e is not None and dt > 0:
+                ej = max(tr.e - j.prev_e, 0) / 1e9
+                j.e_cpu_j += ej
+                self.record(j, now, S_W, util.sat_i64(util.round_half_away(ej / dt * 10)))
+            j.prev_e = tr.e
+        j.prev_ns = now_ns
+
+    def tick_trees(self, now: int, pt: int) -> int:
+        """Leases with a pid become jobs; each job's process tree is walked in
+        one process table snapshot."""
+        tc = time.thread_time_ns
+        self.refresh_leases(True)
+        t = tc(); prof_ns[0] += t - pt; pt = t  # noqa: E702
+        for j in self.jobs:
+            j.alive = False
+        want_new = False
+        for le in self.leases:
+            if le.pid <= 0:
+                continue
+            j = self.job_of_lease(le.id)
+            if j is None:
+                want_new = True
+                continue
+            if j.tree_root != le.pid:
+                # the lease's pid changed (a restarted unit or pidfile): follow
+                # the new tree; the job's totals keep counting
+                j.tree_root = le.pid
+                j.tree_start = 0
+                assert j.tree is not None
+                j.tree.clear()
+                j.unit = _cut(_tree_unit(le))
+            j.alive = True
+        if not want_new and not any(j.alive for j in self.jobs):
+            return pt
+        procs = self.mac.load()
+        if procs is None:
+            return pt
+        self.procs = procs
+        t = tc(); prof_ns[1] += t - pt; pt = t  # noqa: E702
+        # a lease becomes a job once its process is seen (a lease whose process
+        # has ended is not tracked again)
+        if want_new:
+            pids = {p[1] for p in procs}
+            for le in self.leases:
+                if le.pid <= 0 or self.job_of_lease(le.id) is not None:
+                    continue
+                if len(self.jobs) >= MAX_JOBS:
+                    break
+                if le.pid not in pids:
+                    continue
+                j = Job(le, grant_time(le.granted, now), now)
+                j.unit = _cut(_tree_unit(le))
+                j.tree = ProcTree()
+                j.tree_root = le.pid
+                j.clear_block(now - now % INTERVAL)
+                self.jobs.append(j)
+                self.restore(j)
+        now_ns = util.mono_ns()
+        for j in self.jobs:
+            if j.alive:
+                self.sample_tree(j, now, now_ns)
+        t = tc(); prof_ns[2] += t - pt; pt = t  # noqa: E702
+        return pt
 
     def sample_gpu(self, col: Any, now: int) -> None:
         nv = getattr(col, "nv", None)

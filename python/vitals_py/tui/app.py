@@ -2085,6 +2085,7 @@ class App:
             self.jobs.price = self.info.num("price_per_kwh")
             cur = self.info.get("currency")
             self.jobs.currency = cur if cur is not None else "$"
+            self.jobs.macos = self.info.get("os") == "macos"
             lm = self.loading_msg()
             if lm is not None and self.connecting:
                 s.text(0, 0, self.host_name(), T.BOLD, s.w)
