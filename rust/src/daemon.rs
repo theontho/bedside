@@ -318,7 +318,7 @@ impl<'a> Daemon<'a> {
         } else {
             Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok()
         };
-        let jobs = if sys::IS_LINUX && cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
+        let jobs = if cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
         Ok(Daemon {
             cfg,
             reg,
