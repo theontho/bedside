@@ -50,10 +50,17 @@ build/unit-tests: $(TEST_SRC) $(LIB_ASAN_OBJ) $(wildcard src/*.h)
 test: build/unit-tests
 	./build/unit-tests
 
+# differential check of src/zigfmt.c against the old trial-loop formatter
+build/zigfmt-diff: tests/zigfmt-diff.c tests/zigfmt_ref.h $(filter-out build/obj/main.o,$(OBJ)) $(wildcard src/*.h)
+	$(CC) $(BASE) $(CFLAGS) -DZIGFMT_DIFF_MAIN -o $@ tests/zigfmt-diff.c $(filter-out build/obj/main.o,$(OBJ)) $(LDLIBS)
+
+zigfmt-diff: build/zigfmt-diff
+	./build/zigfmt-diff -n $(or $(N),2000000)
+
 check: test build/vitals-c-asan
 	./build/vitals-c-asan fuzz-wal -n 3000 --seed 1
 
 clean:
 	rm -rf build
 
-.PHONY: all asan test check clean
+.PHONY: all asan test check clean zigfmt-diff
