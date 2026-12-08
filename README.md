@@ -207,6 +207,21 @@ to select in most terminals (`Option` in iTerm2), or start with
 that turn the wheel into arrow keys in full-screen programs (xterm mode
 1007, on by default in Rex) scroll through the same `↑`/`↓` keys.
 
+### On a phone
+
+![vitals on a phone, in portrait: the host page stacked into one column](docs/phone.png)
+
+From a phone, run the TUI in a terminal app over ssh (or open a Rex
+session from the Rex phone app, e.g. one made by
+`tools/showcase.sh --phone`). In portrait the host page stacks its boxes
+into one column and becomes a page taller than the screen: swipe to scroll
+it, tap a footer hint to act on it, and tap a fleet card to open that host.
+The images here are renders, not photos of a phone: the real
+`vitals-zig --privacy 2` in a 48×56 terminal (about what a 6.1" phone
+shows in portrait at a 13 pt monospace font), captured from tmux and drawn
+with xterm.js in a plain phone-shaped frame by `tools/shoot-phone.sh`. A
+screenshot from a real phone can replace docs/phone.png as is.
+
 ### Fleet view
 
 `f` (or `vitals --fleet`) shows every host in `[hosts]` at once, one box
@@ -427,6 +442,19 @@ Rex tab, a 4×3 grid of equal panes, with
 opens them in a Rex session on HOST (a host from `rex hosts`, e.g. lin-gpu); `WALL_ARGS="--fleet" tools/wall.sh`
 passes arguments to every TUI. The monitor also runs alone in any terminal:
 `python3 tools/wall-mon.py`.
+
+`tools/showcase.sh` shows how one TUI adapts to its pane: a Rex tab
+"vitals showcase" with ten panes of deliberately different sizes and
+views, each labelled with its view and size: a large btop style view, a
+classic style view, the fleet view, a small btop style and a small classic
+style pane, a tiny pane (unboxed CPU/RAM/GPU lines), a four-row fleet, a
+phone-shaped portrait pane, a 17-column sidebar and a six-row strip across
+the bottom. Every pane runs with `--privacy 2`, so the tab can be
+screenshotted as is. `VITALS=vitals-rs tools/showcase.sh` shows another
+port; `tools/showcase.sh HOST` opens it in a Rex session on HOST.
+`tools/showcase.sh --phone [HOST]` opens a Rex session "vitals phone" for
+the Rex phone app (or any client) instead: tabs `vitals`, `fleet` and
+`classic`, one full-screen pane each, sized by whichever client shows them.
 
 ## History
 
