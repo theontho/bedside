@@ -325,10 +325,10 @@ Reading:
   sample interval), and Python and TypeScript add 0.15 to 0.2 s.
 - **Export and summary.** Rust is the fastest exporter on every host (19
   to 23 MB/s), followed by C++, Go and Odin. C and Objective-C are the
-  slowest compiled exporters (4 to 6.5 MB/s), 3 to 5 times behind Rust:
-  their shared C formatting path is the likely cause, but this was not
-  profiled. TypeScript is 4 to 6 times slower than Rust and Python 8 to 18
-  times slower. For `summary`, Odin is fastest, the other compiled
+  slowest compiled exporters (4 to 6.5 MB/s), 3 to 5 times behind Rust,
+  and the time is their own CPU, not the daemon's (see "Why C and
+  Objective-C export slowly" below). TypeScript is 4 to 6 times slower
+  than Rust and Python 8 to 18 times slower. For `summary`, Odin is fastest, the other compiled
   ports are within about 2 times of each other, TypeScript takes 3 to 4
   times as long as the fast ones and Python 7 to 12 times.
 - **Import.**
@@ -391,6 +391,45 @@ sync and a directory sync) at about 9 ms each now dominate, so the earlier impor
 says anything about the ports. First paint, `--dump`, export and summary
 did not change beyond load noise.
 
+### Why C and Objective-C export slowly (profiled 7 December)
+
+Profiled after the main runs, under load (Mac load average about 11, about
+1,000 processes; gpu-box 8 to 16, about 900), against the installed
+daemons. `export --since 1d --csv` spends its time in the client, not in
+the daemon: in the latency runs C used 0.81 s of CPU for a 1.08 s export
+on the Mac and 3.8 s for 4.4 s on gpu-box, where Rust used 0.12 and 0.32 s.
+
+- **The cause is the shortest round-trip float formatting.** Every cell
+  goes through `zfmt` (Zig's `{d}` format), whose `shortest()` (C
+  `c/src/util.c`, Objective-C the same code in `objc/src/VTCommon.m`)
+  finds the shortest digits that read back as the same double by trial:
+  `snprintf("%.*e", p)` and then `strtod` for p = 0, 1, 2, ... until the
+  value round-trips. Each cell therefore costs 2 to 17 libc formatting and
+  parsing calls, 2.6 to 2.8 on average for this data.
+- **Evidence.** `sample` at 1 ms of a symbolised C build on the Mac (1,021
+  samples on the main thread): 68% in `zfmt`, 53% in the trial loop alone
+  (`snprintf`/`__vfprintf`/`__dtoa` and `strtod`), 21% writing the cells
+  through `out_printf` (`vsnprintf` per cell), 11% waiting for the daemon's
+  answer, under 1% in `localtime_r`. Objective-C, sampled the same way:
+  63% in `vt_zfmt` out of 965 samples, the rest mostly waiting on the
+  socket. On gpu-box `perf` is not permitted for users, so the trial loop
+  was timed alone on the cells of a real export: 5.5 million cells, 4.3 s
+  (774 ns a cell) with glibc 2.44, against 4.97 s of user CPU for the whole
+  export, 86%; on the Mac 1.9 million cells take 0.58 s (304 ns a cell) of
+  1.0 s. glibc's `%e` and `strtod` are about 2.5 times slower per call than
+  macOS's, which is why C and Objective-C fall further behind on Linux.
+- Rust, C++, Go and Zig use a direct shortest-digits algorithm (Ryu or
+  Grisu-style in the standard library, `std::to_chars` in C++), one pass a
+  value with no libc formatting or parsing.
+- **Fix (not applied; for the queue).** 91% of the exported cells are
+  whole numbers (counters, bytes, MHz), so an integer fast path in
+  `shortest()` (an exact integer below 2^53 gives its digits directly) would
+  remove most of the cost in both ports. The full fix is a direct
+  shortest-digits routine (a Ryu or Schubfach port of about 300 lines,
+  which C and Objective-C could share) in place of the trial loop. Writing
+  `zfmt`'s digits straight into the output buffer instead of a `malloc`'d
+  `buf_t` and `out_printf("%s")` would remove most of the remaining 21%.
+
 ## 4. Build, size and dependencies
 
 ### Build time
@@ -402,7 +441,13 @@ fresh copy of the source with **every compiler cache empty**: a new
 Makefiles. Downloaded crates were reused (fetching is not building). 4 jobs
 each, under a 4-core lease; two to three runs per cell, mean with the range
 in brackets. Seconds. Script: `tools/shootout/build-times.sh`; data:
-[shootout/builds.csv](shootout/builds.csv).
+[shootout/builds.csv](shootout/builds.csv). Go and TypeScript on gpu-box
+were measured on 7 December after the main runs, under the same kind of
+lease and load (load average 17 to 22, about 700 processes, another
+agent's parity run and other users' jobs), once Go 1.27.3 and Bun 1.3.13 had been
+installed there for the purpose (see below). Those are native builds; the
+Go and TypeScript binaries installed on the Linux hosts are still
+cross-compiled on the Mac.
 
 | port | clean, Mac | no-op, Mac | clean, gpu-box | no-op, gpu-box |
 |---|---|---|---|---|
@@ -412,11 +457,11 @@ in brackets. Seconds. Script: `tools/shootout/build-times.sh`; data:
 | C | 1.7 (1.6-1.7) | 0.1 | 4.1 (3.5-4.7) | 0.0 |
 | C++ | 13.2 (13.0-13.5) | 0.1 | 50.8 (44.1-57.6) | 0.1 |
 | Odin | 18.8 | 18.3 (17.8-18.8) | 37.0 (36.9-37.2) | 38.5 (38.2-38.9) |
-| Go | 5.3 (5.1-5.5) | 0.1 | n/a | n/a |
+| Go | 5.3 (5.1-5.5) | 0.1 | 7.2 | 0.1 |
 | Nim | 5.8 (5.5-6.0) | 2.0 | 17.8 (17.4-18.1) | 2.5 (2.4-2.5) |
 | Swift | 40.5 (38.5-42.6) | 1.5 (1.4-1.6) | 62.1 (59.9-64.4) | 0.6 (0.5-0.7) |
 | Objective-C | 3.6 (3.5-3.7) | 0.1 | 5.0 (4.6-5.3) | 0.0 |
-| TypeScript | 0.2 | 0.1 | n/a | n/a |
+| TypeScript | 0.2 | 0.1 | 0.3 | 0.4 |
 | Python (`compileall` only) | 0.3 | 0.2 | 0.4 | 0.2 |
 
 Reading:
@@ -437,66 +482,88 @@ Reading:
 - **No-op rebuilds are instant everywhere except Odin**, which has no
   incremental build: every build compiles the whole program again (18 s on
   the Mac, 38 s on gpu-box), all in one LLVM thread.
-- Go and TypeScript have no toolchain on gpu-box: their Linux binaries are
-  cross-compiled on the Mac (Go with `zig cc` for the cgo part). gpu-box's
-  Odin, C, C++ and Swift times are 1.5 to 4 times the Mac's (a 2020 desktop
-  CPU with other jobs running against an M1 Pro).
+- Go builds natively on gpu-box in 7 s (its cgo part with gpu-box's GCC)
+  and TypeScript's `bun build --compile` in 0.3 s. gpu-box's Odin, C, C++
+  and Swift times are 1.5 to 4 times the Mac's, Go's 1.4 times (a 2020
+  desktop CPU with other jobs running against an M1 Pro). The Go and
+  TypeScript binaries installed on Linux are still cross-compiled on the
+  Mac (Go with `zig cc` for the cgo part); the native builds were only
+  timed.
 
 Toolchains: [shootout/toolchains.csv](shootout/toolchains.csv). Zig 0.17.1,
 Rust 1.96.1, Apple clang 21 / GCC 16.2.1 (C, C++), Odin dev-2026-12, Go
 1.27.3, Nim 2.4.2, Swift 6.4 (Mac) / 6.2.1 (gpu-box), Objective-C with Apple
 Foundation / GNUstep Base 1.31.1 on libobjc2 2.2.1 (built from source on
-Linux), CPython 3.15.2 (Mac) / 3.14.8 (Linux), Bun 1.3.13.
+Linux), CPython 3.15.2 (Mac) / 3.14.8 (Linux), Bun 1.3.13. On gpu-box, Go
+1.27.3 (the official tarball, with GCC 16.2.1 for cgo) and Bun 1.3.13 (the
+official installer) were added for these measurements, user-level only, in
+`~/.local/opt/go` and `~/.bun`, with no shell configuration changed; they
+are left installed.
 
 ### Disk used by builds and toolchains (added after the shootout)
 
-Measured on the Mac on 7 December, after the main runs: each port built
-from a fresh copy with every compiler cache pointed at an empty directory,
-counting everything the build wrote in the tree and in the caches.
-"Release" is the build timed above. "Development" is the normal edit loop:
-a debug build plus the test build (Zig `zig build` + `zig build test`;
-Rust `cargo build` + `cargo test --no-run`; C its build, unit tests and the
-ASan build, which is its debug build; C++ and Objective-C `make debug` +
-unit tests; Odin and Nim debug build + tests; Go build + every test binary;
-Swift debug build + `--build-tests`; TypeScript `bun install`, the bundle
-and `tsc --noEmit`; Python bytecode for code and tests). Toolchain sizes
-are as installed on the Mac; every native port except Python and
-TypeScript also needs Apple's Command Line Tools (1.35 GB) for the SDK and
-linker. Data: `docs/shootout/build-disk.csv`; scripts:
-`tools/shootout/build-disk.sh`, `tools/shootout/dev-disk.sh`.
+Measured on 7 December, after the main runs, on the Mac and (later the same
+day, under a 4-core lease, load average 11 to 22, 700 to 4,000 processes
+while other users' jobs and another agent's parity run were going) on
+gpu-box: each port built from a fresh copy with every compiler cache
+pointed at an empty directory, counting everything the build wrote in the
+tree and in the caches. "Release" is the build timed above. "Development"
+is the normal edit loop: a debug build plus the test build (Zig `zig
+build` + `zig build test`; Rust `cargo build` + `cargo test --no-run`; C
+its build, unit tests and the ASan build, which is its debug build; C++
+and Objective-C `make debug` + unit tests; Odin and Nim debug build +
+tests; Go build + every test binary; Swift debug build + `--build-tests`;
+TypeScript `bun install`, the bundle and `tsc --noEmit`; Python bytecode
+for code and tests). Toolchain sizes are as installed on each host. On the
+Mac every native port except Python and TypeScript also needs Apple's
+Command Line Tools (1.35 GB) for the SDK and linker; on gpu-box C, C++,
+Nim and Go's cgo part use the system GCC 16.2.1 (221 MB, plus 44 MB of
+binutils). Data: [shootout/build-disk.csv](shootout/build-disk.csv);
+scripts: `tools/shootout/build-disk.sh`, `tools/shootout/dev-disk.sh`,
+`tools/shootout/split-cache.sh`.
 
-| port | release build | development build | shared std cache (once per machine) | toolchain |
-|---|---|---|---|---|
-| Python | 1.3 MB | 1.5 MB | none | 112 MB (CPython) |
-| Odin | 1.5 MB | 3.9 MB | none | 1.6 GB (Odin 90 MB + LLVM and lld 1.5 GB) |
-| C | 1.1 MB | 11 MB | none | Command Line Tools only |
-| Objective-C | 1.7 MB | 12 MB | none | Command Line Tools only (Linux: GNUstep built from source) |
-| Go | 15 MB | 35 MB | about 66 to 79 MB | 270 MB |
-| Zig | 21 MB | 60 MB | 58 MB | 250 MB |
-| Nim | 9.3 MB | 65 MB | none (std is compiled into each project's cache) | 34 MB |
-| TypeScript | 0.3 MB | 84 MB | none | 60 MB (Bun) |
-| C++ | 5.6 MB | 156 MB | none | Command Line Tools only |
-| Swift | 52 MB | 163 MB | none (std ships prebuilt) | about 1 GB (inside Xcode or the Command Line Tools) |
-| Rust | 8.8 MB | 192 MB | none (std ships prebuilt) | 0.55 GB for the Mac target (1.2 GB with the extra targets installed here) |
+| port | release build: Mac / gpu-box | development build: Mac / gpu-box | shared std cache (once per machine): Mac / gpu-box | toolchain: Mac | toolchain: gpu-box |
+|---|---|---|---|---|---|
+| Python | 1.3 / 1.3 MB | 1.5 / 1.5 MB | none | 112 MB (CPython) | 74 MB (system CPython 3.14) |
+| Odin | 1.5 / 2.0 MB | 3.9 / 4.3 MB | none | 1.6 GB (Odin 90 MB + LLVM and lld 1.5 GB) | 0.54 GB (Odin 259 MB with LLVM linked in, + the system clang it links with, 280 MB with its LLVM libraries) |
+| C | 1.1 / 1.5 MB | 11 / 24 MB | none | Command Line Tools only | GCC only |
+| Objective-C | 1.7 / 3.5 MB | 12 / 24 MB | none | Command Line Tools only | system clang 23 (280 MB with its LLVM libraries) + GNUstep Base and libobjc2 built from source: 18 MB installed, plus a 130 MB build tree and a 174 MB cmake to build them |
+| Go | 15 / 13 MB | 35 / 30 MB | about 66 to 79 / 64 to 67 MB | 270 MB | 275 MB (+ GCC for cgo) |
+| Zig | 21 / 36 MB | 60 / 155 MB | 58 / 61 MB | 250 MB | 406 MB |
+| Nim | 9.3 / 11 MB | 65 / 80 MB | none (std is compiled into each project's cache) | 34 MB | 190 MB (with docs and tests) + GCC |
+| TypeScript | 0.3 / 97 MB | 84 / 85 MB | none | 60 MB (Bun) | 97 MB (Bun) |
+| C++ | 5.6 / 8.6 MB | 156 / 309 MB | none | Command Line Tools only | GCC only |
+| Swift | 52 / 27 MB | 163 / 81 MB | none (std ships prebuilt) | about 1 GB (inside Xcode or the Command Line Tools) | 3.2 GB (the Ubuntu 24.04 tarball, unpacked) |
+| Rust | 8.8 / 10 MB | 192 / 282 MB | none (std ships prebuilt) | 0.55 GB for the Mac target (1.2 GB with the extra targets installed here) | 0.61 GB for the Linux target (0.74 GB with the Windows target installed there) |
 
 The build columns are this project's own output. Zig and Go also compile
 their standard library on first use into a cache shared by every project
 on the machine; that is listed separately (Zig: its global cache, measured
 directly; Go: a cache warmed with the standard packages vitals imports,
 so the figure is approximate). With empty caches a first build writes
-both: Zig 78 MB release and 118 MB development, Go 80 MB and 114 MB.
+both: Zig 78 MB release and 118 MB development on the Mac, 97 and 219 MB
+on gpu-box; Go 80 and 114 MB on the Mac, 68 and 97 MB on gpu-box.
 Rust's development build is almost all debug info and
 incremental-compilation state; it is small here because the Rust port has
 one dependency. Rust build output grows with the number of crates times
 every profile, feature set and target built, which is why Rust projects
 with large dependency trees reach hundreds of GB of build products while
-this one stays under 200 MB.
+this one stays under 300 MB.
+
+On Linux the debug builds of the C-family ports, Zig and Rust are 1.5 to
+2.6 times the Mac's (not investigated; GCC's and Linux's debug
+information is the likely difference), while Swift's are half the Mac's. TypeScript's Linux release build is the 97 MB
+self-contained executable (`bun build --compile`, the Bun runtime inside)
+where the Mac build is a 0.3 MB bundle. Toolchain sizes differ more than
+build sizes: Swift's Linux toolchain is 3.2 GB, and Objective-C on Linux
+needs GNUstep built from source with clang and cmake.
 
 ### Size and what it needs at run time
 
 The installed artifacts as they are on the hosts, in bytes. "Stripped"
-strips the Linux binaries that were installed unstripped (Odin, Go, Swift);
-the Mac binaries are already stripped. Data:
+strips the Linux binaries that were installed unstripped (Odin, Go; Swift
+has been installed stripped since fixes4); the Mac binaries are already
+stripped. Data:
 [shootout/binaries.csv](shootout/binaries.csv).
 
 | port | Mac | gpu-box (installed / stripped) | needs at run time besides libc and the OS frameworks | third-party dependencies |
@@ -508,7 +575,7 @@ the Mac binaries are already stripped. Data:
 | Odin | 1.54 MB | 2.09 / 1.98 MB | nothing | 0 |
 | Go | 4.57 MB | 5.41 / 4.97 MB | nothing (cgo for NVML on Linux) | 0 |
 | Nim | 0.95 MB | 1.55 MB | nothing | 0 |
-| Swift | 1.58 MB | 17.8 / 8.7 MB | the Swift runtime: part of macOS; linked statically on Linux (plus libstdc++) | 0 |
+| Swift | 1.58 MB | 8.7 MB (after fixes4; 17.8 MB unstripped in the main runs) | the Swift runtime: part of macOS; linked statically on Linux (plus libstdc++) | 0 |
 | Objective-C | 0.59 MB | 0.90 MB | Foundation (macOS); on Linux GNUstep Base + libobjc2 (5.5 MB, built from source and shipped next to the binary), which pull in about 30 more shared libraries (curl and its TLS and HTTP stack, gmp, libffi, ...) | 0 (the GNUstep runtime) |
 | Python | 2.1 MB of source and bytecode | 2.1 MB | a Python 3.14+ interpreter (86 MB on the Mac, the system one on Linux) | 0 (standard library only) |
 | TypeScript | 0.32 MB bundle + 63 MB `bun` | 102 MB (Bun runtime inside) | Bun 1.3 | 0 at run time; 2 for development (`typescript`, `@types/bun`) |
@@ -981,8 +1048,10 @@ order the ports were written in (see Caveats) and adding build disk use:
 - The runtime windows and latency runs took no lease on any host. They
   only sample, or run one short command at a time. nas could not have been
   reserved anyway, because a permanent service lease holds part of it.
-- Go and TypeScript cannot be built on gpu-box (no toolchain there); their
-  Linux binaries are cross-compiled on the Mac.
+- The Go and TypeScript binaries installed on Linux are cross-compiled on
+  the Mac. Their gpu-box build times come from toolchains installed there
+  afterwards for the measurement (user-level, `~/.local/opt/go` and
+  `~/.bun`), on 7 December after the main runs.
 - The ports were written by Claude agents in a few hours each. The effort
   figures come from the session logs with a heuristic attribution of each
   tool call to a port (section 6); the bug and friction figures come from
