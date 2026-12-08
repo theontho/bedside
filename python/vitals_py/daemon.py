@@ -330,8 +330,7 @@ class Daemon:
         if c.price_per_kwh is not None:
             b += f"price_per_kwh={zfmt(c.price_per_kwh)}\ncurrency={c.currency}\n".encode()
         b += f"baseline_watts={zfmt(c.baseline_watts)}\npsu_efficiency={zfmt(c.psu_efficiency)}\n".encode()
-        if self.jobs is not None:
-            b += b"jobs=1\n"
+        b += b"jobs=1\n" if self.jobs is not None else b"jobs=0\n"
         b += f"procs={self.procs.keys_text()}\n".encode()
         self.info = bytes(b)
 

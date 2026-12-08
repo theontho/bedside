@@ -31,7 +31,24 @@ class TuiTest(unittest.TestCase):
         v.have = True
         v.draw(s, "mac", True, False)
         text = "".join(map(chr, s.ch))
-        self.assertIn("does not track agent-coord jobs", text)
+        self.assertIn("does not track agent-coord jobs (an older version)", text)
+        self.assertNotIn("no agent-coord jobs running", text)
+        v.off = True
+        s.clear()
+        v.draw(s, "mac", True, False)
+        self.assertIn("job tracking is off on this host", "".join(map(chr, s.ch)))
+        v.off = False
+        v.on_jobs(b'{"live":[],"done":[]}')
+        s.clear()
+        v.draw(s, "gpu-box", True, True)
+        self.assertIn("no agent-coord jobs running", "".join(map(chr, s.ch)))
+        # no state.json: agent-coord is not installed (an answer without the key: found)
+        v.on_jobs(b'{"live":[],"done":[],"agent_coord":false}')
+        s.clear()
+        v.draw(s, "gpu-box", True, True)
+        text = "".join(map(chr, s.ch))
+        self.assertIn("agent-coord not found on this host", text)
+        self.assertNotIn("no agent-coord jobs running", text)
 
     def test_ulen_invalid_utf8(self) -> None:
         bad = b"ab\xffc".decode("utf-8", "surrogateescape")

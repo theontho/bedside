@@ -805,6 +805,31 @@ class NoMouseTest(unittest.TestCase):
         tm.active = False
 
 
+class VpnLabel(unittest.TestCase):
+    def test_privacy_2_shows_the_tailnet_traffic_as_vpn(self) -> None:
+        app = fake_app()
+        # add a tailnet interface beside eno1
+        names = list(app.dir.names) + ["n.tailscale0.rx", "n.tailscale0.tx"]
+        app.dir.reset(len(names))
+        for i, nm in enumerate(names):
+            app.dir.set(i, nm, 1)
+            app.dir.vals[i] = 10 + (i * 37) % 90
+        app.tracks.sync(app.dir.names)
+        app.info.set(app.info.text + "if.tailscale0=tailscale\n")
+        app.scr.resize(200, 55)
+        try:
+            for sty in (A.BTOP, A.CLASSIC):
+                app.style = sty
+                for lvl in range(3):
+                    A.privacy = lvl
+                    app.scr.clear()
+                    app.draw()
+                    self.assertEqual(screen_has(app.scr, "tailscale"), lvl < 2, (sty, lvl))
+                    self.assertEqual(screen_has(app.scr, "vpn ▼"), lvl >= 2, (sty, lvl))
+        finally:
+            A.privacy = 0
+
+
 if __name__ == "__main__":
     unittest.main()
 

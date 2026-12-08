@@ -1154,7 +1154,9 @@ class Tracker:
         out += b'],"done":['
         if since > 0:
             append_summaries(self.jobs_dir, since, out)
-        out += b"]}"
+        # agent-coord is optional: say whether its state file exists
+        found = os.path.exists(f"{self.cfg.agent_coord_dir}/state.json")
+        out += b'],"agent_coord":true}' if found else b'],"agent_coord":false}'
 
     def series(self, key_in: bytes | str) -> Result:
         key = key_in.encode("utf-8", "surrogateescape") if isinstance(key_in, str) else key_in

@@ -9,6 +9,7 @@ import struct
 from typing import Any
 
 from .. import proto, util
+from ..jobs_files import MSG_NO_AGENT_COORD, MSG_OFF, MSG_OLD
 from ..util import round_half_away, zfmt, zpad
 from . import term as T
 from .term import Screen, ulen
@@ -169,6 +170,10 @@ class View:
         self.price: float | None = None
         self.currency = "$"
         self.macos = False  # jobs are process trees: measured energy, no pressure or per-process GPU
+        self.off = False  # the daemon's config turns job tracking off (info jobs=0)
+        # the answer says agent-coord's state.json is missing (agent_coord
+        # false; an older daemon does not say, and counts as found)
+        self.no_agent_coord = False
 
     def maybe_request(self, cn: proto.Conn) -> None:
         now = util.mono_ns()
@@ -202,6 +207,7 @@ class View:
         val = parse_json(payload)
         if not isinstance(val, dict):
             return
+        self.no_agent_coord = val.get("agent_coord") is False
         self.live = _fill(val.get("live"))
         self.done = _fill(val.get("done"))
         self.done.sort(key=_end_key)
@@ -231,7 +237,7 @@ class View:
             s.text(0, y + 1, "loading…", T.DIM, s.w)
             return
         if not tracked:
-            s.text(0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", T.DIM, s.w)
+            s.text(0, y + 1, MSG_OFF if self.off else MSG_OLD, T.DIM, s.w)
             return
         if not self.have:
             s.text(0, y + 1, "loading…", T.DIM, s.w)
@@ -241,7 +247,7 @@ class View:
         s.text(2, y, f" running {len(self.live)} ", T.BOLD, w)
         y += 1
         if not self.live:
-            s.text(0, y, "no agent-coord jobs running", T.DIM, w)
+            s.text(0, y, MSG_NO_AGENT_COORD if self.no_agent_coord else "no agent-coord jobs running", T.DIM, w)
             y += 1
         name_w = min(28, w // 4)
         for r in self.live:

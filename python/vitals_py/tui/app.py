@@ -31,6 +31,12 @@ NAN = float("nan")
 privacy = 0
 
 
+def vpn_label() -> str:
+    """The tailnet interface's traffic label: "vpn" at privacy 2, which hides
+    interface names (and so the VPN product)."""
+    return "vpn" if privacy >= 2 else "tailscale"
+
+
 def masked(level: int, prefix: str, n: int, real: str) -> str:
     """`real`, or "prefix N" when privacy is at least `level`."""
     if privacy < level:
@@ -2091,7 +2097,10 @@ class App:
                 s.text(0, 0, self.host_name(), T.BOLD, s.w)
                 s.text(0, 2, lm, T.DIM, s.w)
                 return
-            tracked = None if self.info.get("host") is None else self.info.get("jobs") is not None
+            # jobs=1: tracked; jobs=0: off in its config
+            jv = self.info.get("jobs")
+            self.jobs.off = jv == "0"
+            tracked = None if self.info.get("host") is None else jv == "1"
             self.jobs.draw(s, self.host_name(), self.conn is not None, tracked)
             # its footer, when drawn, starts with "j back"
             if s.w >= 6:
@@ -2492,7 +2501,7 @@ class App:
             if name.endswith(".tx"):
                 ts_tx = (ts_tx if ts_tx is not None else 0.0) + v * 1024
         if ts_rx is not None or ts_tx is not None:
-            l2 = f"{line}  ·  tailscale ▼{human(ts_rx if ts_rx is not None else 0.0, '/s')} ▲{human(ts_tx if ts_tx is not None else 0.0, '/s')}"
+            l2 = f"{line}  ·  {vpn_label()} ▼{human(ts_rx if ts_rx is not None else 0.0, '/s')} ▲{human(ts_tx if ts_tx is not None else 0.0, '/s')}"
             if len(l2.encode()) <= 128:
                 line = l2
         if self.zoomed():

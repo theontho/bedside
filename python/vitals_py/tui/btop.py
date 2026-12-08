@@ -1819,7 +1819,7 @@ def net_box(app: App, r: Rect) -> None:
         else:
             ts_tx = (ts_tx if ts_tx is not None else 0.0) + vk
     if ts_rx is not None or ts_tx is not None:
-        t = _fit(f"tailscale ▼{rate_str(ts_rx if ts_rx is not None else 0.0)} "
+        t = _fit(f"{A.vpn_label()} ▼{rate_str(ts_rx if ts_rx is not None else 0.0)} "
                  f"▲{rate_str(ts_tx if ts_tx is not None else 0.0)}", 80)
         if not bare:
             tag_r(s, r, r.w - 1, r.h - 1, col, [(t, gtext())], True)

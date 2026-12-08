@@ -13,7 +13,7 @@ from typing import Any
 from . import energy, proto, series, store, util
 from .codec import Reader
 from .config import Config
-from .jobs_files import append_summaries, json_str
+from .jobs_files import MSG_NO_AGENT_COORD, MSG_OFF, append_summaries, json_str
 from .util import Out, clamp_usize, round_half_away, sat_i64, zfmt
 
 
@@ -475,6 +475,16 @@ def jobs(cfg: Config, host: str | None, since_arg: str | None, by: str | None, a
             out.write(f"{util.zpad(key, 30)} {r['count']:>4} {dur(r['wall']):>8} {util.zpad(cb, 13, '>')} {zfmt(r['p95'], 1):>5} "
                       f"{util.zpad(mb, 15, '>')} {util.zpad(vb, 7, '>')} {zfmt(r['gpu'] / 3600, 1):>6} {util.zpad(eb, 9, '>')} {util.zpad(kb, 8, '>')}"
                       f"{'  (running)' if r['live'] > 0 else ''}\n")
+        if not rows:
+            # why nothing is listed: tracking off (info jobs=0), agent-coord not
+            # installed (the answer's agent_coord is false), or no jobs
+            if src.get("jobs") == "0":
+                note = MSG_OFF
+            elif isinstance(v, dict) and v.get("agent_coord") is False:
+                note = MSG_NO_AGENT_COORD
+            else:
+                note = "no agent-coord jobs in this period"
+            out.write(note + "\n")
         out.flush()
     finally:
         src.close()
