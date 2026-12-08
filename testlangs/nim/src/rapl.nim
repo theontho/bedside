@@ -71,6 +71,8 @@ proc tryHelper(r: var Rapl, path: string): bool =
     discard posix.close(pIn[0])
     discard posix.close(pIn[1])
     return false
+  for fd in [pIn[0], pIn[1], pOut[0], pOut[1]]:
+    discard fcntl(fd, F_SETFD, FD_CLOEXEC)
   let argv = allocCStringArray([path])
   let envp = allocCStringArray([])
   defer:
@@ -84,13 +86,15 @@ proc tryHelper(r: var Rapl, path: string): bool =
     discard dup2(pIn[0], 0)
     discard dup2(pOut[1], 1)
     let devnull = posix.open("/dev/null", O_WRONLY)
-    if devnull >= 0: discard dup2(devnull, 2)
+    if devnull >= 0:
+      discard dup2(devnull, 2)
+      if devnull > 2: discard posix.close(devnull)
+    for fd in [pIn[0], pIn[1], pOut[0], pOut[1]]:
+      if fd > 2: discard posix.close(fd)
     discard execve(argv[0], argv, envp)
     exitnow(127)
   discard posix.close(pIn[0])
   discard posix.close(pOut[1])
-  discard fcntl(pIn[1], F_SETFD, FD_CLOEXEC)
-  discard fcntl(pOut[0], F_SETFD, FD_CLOEXEC)
   r.pid = pid
   r.to = pIn[1]
   r.frm = pOut[0]

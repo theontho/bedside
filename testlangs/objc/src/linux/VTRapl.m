@@ -157,13 +157,15 @@ static BOOL pread_num(int fd, uint64_t *v) {
         close(pIn[1]);
         return NO;
     }
+    fcntl(pIn[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pIn[1], F_SETFD, FD_CLOEXEC);
+    fcntl(pOut[0], F_SETFD, FD_CLOEXEC);
+    fcntl(pOut[1], F_SETFD, FD_CLOEXEC);
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, pIn[0], 0);
     posix_spawn_file_actions_adddup2(&fa, pOut[1], 1);
     posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addclose(&fa, pIn[1]);
-    posix_spawn_file_actions_addclose(&fa, pOut[0]);
     char *argv[] = {(char *)cpath, NULL};
     char *envp[] = {NULL};
     pid_t pid;
@@ -176,8 +178,6 @@ static BOOL pread_num(int fd, uint64_t *v) {
         close(pOut[0]);
         return NO;
     }
-    fcntl(pIn[1], F_SETFD, FD_CLOEXEC);
-    fcntl(pOut[0], F_SETFD, FD_CLOEXEC);
     _pid = pid;
     _to = pIn[1];
     _from = pOut[0];

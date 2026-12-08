@@ -35,13 +35,27 @@ fn readNum(fd: c.fd_t, out: []u8) []const u8 {
     return out[0..s.len];
 }
 
-fn dropPrivileges() void {
+fn closeInheritedFds() void {
     if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    const rc = linux.syscall3(.close_range, 3, std.math.maxInt(u32), 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        var fd: c.fd_t = 3;
+        while (fd < 1024) : (fd += 1) _ = c.close(fd);
+    }
+}
+
+fn dropPrivileges() bool {
+    if (builtin.os.tag != .linux) return true;
     const linux = std.os.linux;
     var hdr = linux.cap_user_header_t{ .version = 0x20080522, .pid = 0 };
     const data = [2]linux.cap_user_data_t{ .{ .effective = 0, .permitted = 0, .inheritable = 0 }, .{ .effective = 0, .permitted = 0, .inheritable = 0 } };
     _ = linux.capset(&hdr, &data[0]);
     _ = linux.prctl(@intFromEnum(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0);
+    // The kernel clears pdeath_signal on execve of a setcap binary, so set it
+    // here after execve; exit immediately if the parent already died.
+    _ = linux.prctl(@intFromEnum(linux.PR.SET_PDEATHSIG), @intFromEnum(linux.SIG.TERM), 0, 0, 0);
+    return linux.getppid() != 1;
 }
 
 fn emit(line: []const u8) bool {
@@ -55,9 +69,10 @@ fn emit(line: []const u8) bool {
 }
 
 pub fn main() void {
+    closeInheritedFds();
     var fds: [zones.len]c.fd_t = undefined;
     for (zones, &fds) |p, *fd| fd.* = c.open(p, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
-    dropPrivileges();
+    if (!dropPrivileges()) return;
 
     var line: [128]u8 = undefined;
     var a: [24]u8 = undefined;

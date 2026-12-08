@@ -133,13 +133,25 @@ pub const Rapl = struct {
             sys.close(p_in[1]);
             return false;
         }
+        for ([4]c.fd_t{ p_in[0], p_in[1], p_out[0], p_out[1] }) |fd| {
+            _ = c.fcntl(fd, c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
+        }
         const pid = c.fork();
-        if (pid < 0) return false;
+        if (pid < 0) {
+            for ([4]c.fd_t{ p_in[0], p_in[1], p_out[0], p_out[1] }) |fd| sys.close(fd);
+            return false;
+        }
         if (pid == 0) {
             _ = c.dup2(p_in[0], 0);
             _ = c.dup2(p_out[1], 1);
-            const devnull = c.open("/dev/null", .{ .ACCMODE = .WRONLY });
-            if (devnull >= 0) _ = c.dup2(devnull, 2);
+            const devnull = c.open("/dev/null", .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
+            if (devnull >= 0) {
+                _ = c.dup2(devnull, 2);
+                if (devnull > 2) _ = c.close(devnull);
+            }
+            for ([4]c.fd_t{ p_in[0], p_in[1], p_out[0], p_out[1] }) |fd| {
+                if (fd > 2) _ = c.close(fd);
+            }
             const argv = [_:null]?[*:0]const u8{ path.ptr, null };
             const envp = [_:null]?[*:0]const u8{null};
             _ = c.execve(path.ptr, &argv, &envp);
@@ -147,8 +159,6 @@ pub const Rapl = struct {
         }
         sys.close(p_in[0]);
         sys.close(p_out[1]);
-        _ = c.fcntl(p_in[1], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
-        _ = c.fcntl(p_out[0], c.F.SETFD, @as(c_int, c.FD_CLOEXEC));
         r.pid = pid;
         r.to = p_in[1];
         r.from = p_out[0];

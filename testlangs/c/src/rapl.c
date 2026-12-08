@@ -85,13 +85,15 @@ bool rapl_try_helper(rapl_t *r, const char *path) {
         close(p_in[1]);
         return false;
     }
+    fcntl(p_in[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p_in[1], F_SETFD, FD_CLOEXEC);
+    fcntl(p_out[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p_out[1], F_SETFD, FD_CLOEXEC);
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, p_in[0], 0);
     posix_spawn_file_actions_adddup2(&fa, p_out[1], 1);
     posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
-    posix_spawn_file_actions_addclose(&fa, p_in[1]);
-    posix_spawn_file_actions_addclose(&fa, p_out[0]);
     char *argv[] = {(char *)path, NULL};
     char *envp[] = {NULL};
     pid_t pid;
@@ -104,8 +106,6 @@ bool rapl_try_helper(rapl_t *r, const char *path) {
         close(p_out[0]);
         return false;
     }
-    fcntl(p_in[1], F_SETFD, FD_CLOEXEC);
-    fcntl(p_out[0], F_SETFD, FD_CLOEXEC);
     r->pid = pid;
     r->to = p_in[1];
     r->from = p_out[0];

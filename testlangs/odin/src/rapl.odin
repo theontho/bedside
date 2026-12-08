@@ -91,6 +91,7 @@ rapl_try_helper :: proc(r: ^Rapl, path: string) -> bool {
 		posix.close(p_in[1])
 		return false
 	}
+	for fd in ([4]posix.FD{p_in[0], p_in[1], p_out[0], p_out[1]}) do set_cloexec(fd)
 	cpath := cz(path)
 	argv := [2]cstring{cpath, nil}
 	envp := [1]cstring{nil}
@@ -103,14 +104,18 @@ rapl_try_helper :: proc(r: ^Rapl, path: string) -> bool {
 		posix.dup2(p_in[0], 0)
 		posix.dup2(p_out[1], 1)
 		devnull := posix.open("/dev/null", {.WRONLY})
-		if devnull >= 0 do posix.dup2(devnull, 2)
+		if devnull >= 0 {
+			posix.dup2(devnull, 2)
+			if devnull > 2 do posix.close(devnull)
+		}
+		for fd in ([4]posix.FD{p_in[0], p_in[1], p_out[0], p_out[1]}) {
+			if fd > 2 do posix.close(fd)
+		}
 		posix.execve(cpath, &argv[0], &envp[0])
 		posix._exit(127)
 	}
 	posix.close(p_in[0])
 	posix.close(p_out[1])
-	set_cloexec(p_in[1])
-	set_cloexec(p_out[0])
 	r.pid = pid
 	r.to = p_in[1]
 	r.from = p_out[0]
