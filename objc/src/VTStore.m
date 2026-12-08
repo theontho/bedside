@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 static void *xrealloc(void *p, size_t n) {
@@ -481,14 +482,99 @@ static void bucketize(int64_t **cols, size_t slots, int64_t cstart, uint32_t int
     }
 }
 
+// ------------------------------------------------------------ batch
+
+@implementation VTBatch {
+    NSString *_root;
+    NSMutableArray<NSArray<NSString *> *> *_pending; // [dir, name]
+}
+
+- (instancetype)initWithRoot:(NSString *)root {
+    if ((self = [super init])) {
+        _root = [root copy];
+        _pending = [NSMutableArray array];
+    }
+    return self;
+}
+
+- (NSUInteger)pendingCount {
+    return _pending.count;
+}
+
+static NSString *batchTmp(NSString *dir, NSString *name) { return [dir stringByAppendingFormat:@"/.tmp-%@", name]; }
+
+- (BOOL)findDir:(NSString *)dir name:(NSString *)name {
+    for (NSArray<NSString *> *p in _pending)
+        if ([p[0] isEqualToString:dir] && [p[1] isEqualToString:name]) return YES;
+    return NO;
+}
+
+- (NSString *)pathForDir:(NSString *)dir name:(NSString *)name {
+    return [self findDir:dir name:name] ? batchTmp(dir, name) : [dir stringByAppendingFormat:@"/%@", name];
+}
+
+- (int)writeDir:(NSString *)dir name:(NSString *)name data:(NSData *)data {
+    if (![self findDir:dir name:name]) [_pending addObject:@[ [dir copy], [name copy] ]];
+    int fd = open(batchTmp(dir, name).fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    int rc = vt_write_all(fd, data.bytes, data.length);
+    close(fd);
+    return rc;
+}
+
+- (int)flush {
+    if (_pending.count == 0) return 0;
+    NSString *rawDir = VTTierDir(_root, "raw");
+    for (NSArray<NSString *> *p in _pending) {
+        int fd = open(batchTmp(p[0], p[1]).fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return -errno;
+        int rc = VTFsyncFull(fd) == 0 ? 0 : -errno;
+        close(fd);
+        if (rc) return rc;
+    }
+    VTFsyncDir(_root); // tier directories this import created
+    for (int raw = 0; raw < 2; raw++) {
+        for (NSArray<NSString *> *p in _pending) {
+            if ([p[0] isEqualToString:rawDir] != (BOOL)raw) continue;
+            NSString *fin = [p[0] stringByAppendingFormat:@"/%@", p[1]];
+            if (rename(batchTmp(p[0], p[1]).fileSystemRepresentation, fin.fileSystemRepresentation) != 0) return -errno;
+        }
+        for (NSUInteger i = 0; i < _pending.count; i++) {
+            NSString *d = _pending[i][0];
+            if ([d isEqualToString:rawDir] != (BOOL)raw) continue;
+            BOOL seen = NO;
+            for (NSUInteger k = 0; k < i && !seen; k++) seen = [_pending[k][0] isEqualToString:d];
+            if (!seen) VTFsyncDir(d);
+        }
+    }
+    [_pending removeAllObjects];
+    return 0;
+}
+
+- (void)discard {
+    for (NSArray<NSString *> *p in _pending) unlink(batchTmp(p[0], p[1]).fileSystemRepresentation);
+    [_pending removeAllObjects];
+}
+
+@end
+
+static int writeChunk(VTBatch *batch, NSString *dir, NSString *name, NSData *data) {
+    return batch ? [batch writeDir:dir name:name data:data] : VTWriteAtomic(dir, name, data);
+}
+
+static NSData *readChunkIn(VTBatch *batch, NSString *dir, int64_t start) {
+    if (!batch) return VTReadChunk(dir, start);
+    return VTReadFile([batch pathForDir:dir name:[NSString stringWithFormat:@"%lld.vch", (long long)start]], (size_t)256 << 20, NULL);
+}
+
 int VTRollupInto(VTScratch *s, NSString *root, VTTier tier, int64_t rawStart, uint32_t rawInterval, const VTRawSeries *raw,
-                 size_t nraw, size_t rawLen) {
+                 size_t nraw, size_t rawLen, VTBatch *batch) {
     NSString *dir = VTTierDir(root, tier.name);
     VTMkdirP(dir);
     int64_t cstart = VTTierChunkStart(tier, rawStart);
     uint32_t slots = VTTierSlots(tier);
     VTChunkReader *old = nil;
-    NSData *oldData = VTReadChunk(dir, cstart);
+    NSData *oldData = readChunkIn(batch, dir, cstart);
     if (oldData) {
         old = [VTChunkReader readerWithData:oldData];
         if (!old || old.slots != slots || old.interval != tier.interval || old.start != cstart || old.kind != VTKindRollup) {
@@ -532,7 +618,7 @@ int VTRollupInto(VTScratch *s, NSString *root, VTTier tier, int64_t rawStart, ui
         if (![w addName:raw[i].name length:raw[i].nameLen scale:raw[i].scale columns:(const int64_t *const *)cols slots:slots]) rc = -EOVERFLOW;
     }
     NSData *file = [w finish];
-    if (rc == 0) rc = VTWriteAtomic(dir, [NSString stringWithFormat:@"%lld.vch", (long long)cstart], file);
+    if (rc == 0) rc = writeChunk(batch, dir, [NSString stringWithFormat:@"%lld.vch", (long long)cstart], file);
     return rc;
 }
 
@@ -574,7 +660,7 @@ static int64_t sat_mul(int64_t a, int64_t b) {
     return r;
 }
 
-int VTMergeBuckets(VTScratch *s, NSString *root, VTTier tier, const VTBucketSeries *in, size_t nin) {
+int VTMergeBuckets(VTScratch *s, NSString *root, VTTier tier, const VTBucketSeries *in, size_t nin, VTBatch *batch) {
     if (nin == 0) return 0;
     NSString *dir = VTTierDir(root, tier.name);
     int rc = VTMkdirP(dir);
@@ -602,7 +688,7 @@ int VTMergeBuckets(VTScratch *s, NSString *root, VTTier tier, const VTBucketSeri
     for (int64_t cstart = lo; cstart <= hi && rc == 0; cstart += tier.chunkSecs) {
         @autoreleasepool {
             VTChunkReader *old = nil;
-            NSData *oldData = VTReadChunk(dir, cstart);
+            NSData *oldData = readChunkIn(batch, dir, cstart);
             if (oldData) {
                 old = [VTChunkReader readerWithData:oldData];
                 if (!old || old.slots != slots || old.interval != tier.interval || old.start != cstart || old.kind != VTKindRollup) {
@@ -636,7 +722,7 @@ int VTMergeBuckets(VTScratch *s, NSString *root, VTTier tier, const VTBucketSeri
                     rc = -EOVERFLOW;
                 any = true;
             }
-            if (any && rc == 0) rc = VTWriteAtomic(dir, [NSString stringWithFormat:@"%lld.vch", (long long)cstart], [w finish]);
+            if (any && rc == 0) rc = writeChunk(batch, dir, [NSString stringWithFormat:@"%lld.vch", (long long)cstart], [w finish]);
         }
     }
     return rc;

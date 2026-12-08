@@ -42,9 +42,9 @@ typedef struct {
 } import_stats_t;
 
 // NULL, or the name of the error that stops the import.
-const char *_Nullable import_raw(VTConfig *cfg, VTScratch *s, const table_t *t, int64_t now, import_stats_t *st);
+const char *_Nullable import_raw(VTConfig *cfg, VTScratch *s, const table_t *t, int64_t now, import_stats_t *st, VTBatch *batch);
 const char *_Nullable import_buckets(VTConfig *cfg, VTScratch *s, const table_t *t, const VTTier *targets, size_t ntargets,
-                                     int64_t now, import_stats_t *st);
+                                     int64_t now, import_stats_t *st, VTBatch *batch);
 
 int VTImportHostTelemetry(VTConfig *cfg, NSString *dir);
 
