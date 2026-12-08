@@ -260,9 +260,10 @@ mod oc {
     }
 
     /// A process holding `db` with a script run and not finished (its
-    /// stdin stays open until `release`).
+    /// stdin stays open until `release`). It waits for the lock: the
+    /// test's own probes hold a shared lock for a moment.
     pub fn hold(db: &Path, script: &str) -> Child {
-        let mut c = Command::new(sqlite3().unwrap()).args(["-init", "/dev/null", "-batch"]).arg(db).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut c = Command::new(sqlite3().unwrap()).args(["-init", "/dev/null", "-batch", "-cmd", ".timeout 10000"]).arg(db).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         c.stdin.as_mut().unwrap().write_all(script.as_bytes()).unwrap();
         c.stdin.as_mut().unwrap().flush().unwrap();
         c
