@@ -1,0 +1,32 @@
+t,load1,load5,load15,nprocs,vitals_procs,top_other
+1796691759.001,8.57,8.28,8.85,440,11,
+1796691769.001,7.95,8.16,8.80,440,11,pi 15%; python3.13 6%
+1796691779.001,7.74,8.10,8.77,439,11,chrome-headless-shell 118%; python3.13 99%; node 46%; python3.13 35%; node 25%; chrome-headless-shell 19%; chrome-headless-shell 16%; pi 13%; chrome-headless-shell 2%; [kswapd0] 1%
+1796691789.001,8.12,8.18,8.79,440,11,chrome-headless-shell 132%; python3.13 52%; node 41%; chrome-headless-shell 32%; chrome-headless-shell 29%; node 20%; pi 13%; [kswapd0] 3%; python3.13 2%; [kcompactd0] 2%
+1796691799.001,8.08,8.17,8.78,428,11,python3.13 87%; python3.13 86%; python3.13 42%; pi 13%; python3.13 9%
+1796691809.001,7.38,8.02,8.73,429,11,pi 18%; python3.13 10%; python3.13 2%
+1796691819.001,7.16,7.95,8.70,441,11,python3.13 97%; python3.13 80%; pi 18%; [kcompactd0] 2%; [btrfs-transaction] 1%; rex 1%
+1796691829.001,7.79,8.07,8.73,443,11,python3.13 95%; python3.13 95%; chrome-headless-shell 93%; chrome-headless-shell 48%; chrome-headless-shell 46%; node 33%; node 30%; pi 20%; python3.13 10%; [kswapd0] 1%
+1796691839.001,8.53,8.21,8.77,447,11,chrome-headless-shell 101%; python3.13 84%; chrome-headless-shell 54%; chrome-headless-shell 51%; node 35%; node 33%; pi 14%; python3.13 8%
+1796691849.001,11.70,8.90,8.98,445,11,python3.13 71%; python3.13 70%; chrome-headless-shell 50%; chrome-headless-shell 46%; node 32%; node 28%; python3.13 20%; pi 14%; chrome-headless-shell 1%
+1796691859.001,11.66,8.98,9.01,447,11,chrome-headless-shell 98%; python3.13 93%; chrome-headless-shell 54%; chrome-headless-shell 52%; node 35%; node 29%; pi 13%; python3.13 9%
+1796691869.001,11.16,8.97,9.01,445,11,python3.13 89%; chrome-headless-shell 47%; chrome-headless-shell 44%; node 30%; node 24%; pi 13%; python3.13 5%; [kswapd0] 2%; chrome-headless-shell 1%
+1796691879.001,11.21,9.05,9.03,439,11,chrome-headless-shell 100%; python3.13 93%; python3.13 92%; chrome-headless-shell 53%; chrome-headless-shell 51%; node 32%; node 27%; pi 14%; python3.13 8%; chrome-headless-shell 2%
+1796691889.001,10.26,8.92,8.99,439,11,python3.13 85%; python3.13 83%; node 28%; python3.13 24%; pi 19%; python3.13 17%; [kswapd0] 3%
+1796691899.001,10.50,9.02,9.02,438,11,python3.13 24%; python3.13 24%; python3.13 17%; pi 13%
+1796691909.001,9.34,8.82,8.96,440,11,python3.13 35%; python3.13 34%; node 27%; pi 12%; python3.13 11%; tailscaled 1%
+1796691919.001,8.14,8.58,8.88,434,11,python3.13 99%; pi 17%; [kcompactd0] 3%; tailscaled 1%
+1796691929.001,7.27,8.38,8.81,432,11,pi 10%; u32:5-kcryptd-253:0-1] 1%
+1796691939.001,6.54,8.18,8.74,434,11,node 142%; pi 9%
+1796691949.001,5.91,8.00,8.67,431,11,node 139%; pi 15%; [kcompactd0] 3%
+1796691959.001,5.39,7.81,8.61,432,11,node 131%; pi 10%
+1796691969.001,4.87,7.62,8.53,432,11,node 132%; pi 10%
+1796691979.001,4.67,7.49,8.48,428,11,python3.13 39%; pi 11%
+1796691989.001,5.20,7.50,8.47,467,11,node 157%; pi 13%; [kcompactd0] 7%; dockerd 2%; containerd 1%
+1796691999.001,6.90,7.80,8.56,459,11,pi 19%; python3.13 6%; python3.13 6%; dockerd 5%; python3.13 3%; containerd 2%; u32:40-btrfs-endio-write] 1%; u32:28-kcryptd-253:0-1] 1%; pi 1%; u32:9-btrfs-endio-meta] 1%
+1796692009.001,9.00,8.22,8.69,477,11,freebayes 96%; python3 43%; python3 42%; python3 42%; python3 33%; pi 28%; python3 24%; perl 3%; perl 2%; u32:12-btrfs-endio-meta] 1%
+1796692019.001,9.31,8.31,8.71,458,11,freebayes 97%; python3 75%; python3 70%; python3 69%; python3 68%; python3 67%; python3 66%; python3 64%; python3 58%; pi 13%
+1796692029.001,9.41,8.37,8.73,452,11,python3 75%; python3 74%; python3 73%; python3 72%; python3 72%; python3 70%; python3 70%; python3 70%; pi 14%; python3.13 2%
+1796692039.001,9.11,8.34,8.72,442,11,python3 94%; [make_examples.p] 93%; python3 93%; pi 14%; python3.13 1%
+1796692049.001,8.10,8.14,8.65,433,11,pi 11%; dockerd 2%
+1796692059.001,7.15,7.94,8.58,426,11,node 164%; pi 10%; dockerd 1%

@@ -1,0 +1,32 @@
+t,load1,load5,load15,nprocs,vitals_procs,top_other
+1796691759.001,14.66,11.09,11.57,2822,33,
+1796691769.001,16.00,11.49,11.69,2830,33,python 86%; python 85%; chromium 83%; python 50%; chromium 33%; python 32%; python 24%; chromium 14%; chromium 12%; python 12%
+1796691779.001,16.93,11.85,11.81,2833,33,python 93%; python 87%; python 81%; python 59%; python 48%; python 46%; chromium 37%; chromium 16%; python 14%; python 10%
+1796691789.001,17.87,12.22,11.93,2848,33,python 95%; python 94%; python 93%; python 78%; python 56%; chromium 56%; python 43%; chromium 38%; python 17%; chromium 17%
+1796691799.001,16.79,12.17,11.92,2846,33,python 96%; python 96%; python 96%; python 95%; python 49%; python 22%; python 17%; python 14%; python 11%; agent-coord 8%
+1796691809.001,15.92,12.14,11.91,2878,33,python 78%; python 54%; python 52%; python 29%; python 18%; python 8%; python 7%; agent-coord 7%; python 5%; claude 4%
+1796691819.001,16.26,12.33,11.98,2906,33,python 117%; python 87%; python 67%; python 63%; python 25%; node 15%; python 14%; python 14%; python 12%; python 11%
+1796691829.001,17.86,12.81,12.14,2818,33,python 265%; python 63%; python 54%; python 54%; python 38%; python 37%; python 35%; python 31%; agent-coord 7%; claude 3%
+1796691839.001,17.53,12.90,12.17,3070,33,python 88%; python 78%; python 70%; python 68%; python 35%; python 30%; agent-coord 10%; python 9%; python 4%; claude 3%
+1796691849.001,18.74,13.30,12.31,3117,33,python 94%; python 77%; python 71%; python 69%; python 67%; python 50%; python 23%; python 20%; python 17%; python 16%
+1796691859.001,21.80,14.13,12.59,3196,33,python 84%; python 81%; python 80%; python 76%; python 61%; python 61%; python 60%; python 57%; python 50%; python 28%
+1796691869.001,25.32,15.14,12.93,3281,33,python 87%; python 85%; python 81%; python 73%; python 68%; python 65%; python 54%; python 54%; python 51%; python 46%
+1796691879.001,29.58,16.38,13.36,3339,33,python 170%; python 84%; python 56%; python 45%; python 40%; python 39%; python 39%; python 38%; python 29%; python 9%
+1796691889.001,33.08,17.57,13.78,3399,33,python 212%; python 84%; python 80%; python 75%; python 71%; python 51%; python 40%; python 34%; python 33%; python 30%
+1796691899.001,34.90,18.47,14.12,3467,33,python 170%; python 96%; python 84%; python 83%; python 82%; python 45%; python 43%; python 39%; python 38%; python 37%
+1796691909.001,34.33,18.90,14.30,3521,33,python 114%; python 86%; python 86%; python 85%; python 61%; python 50%; python 45%; python 41%; python 32%; python 30%
+1796691919.001,35.97,19.75,14.63,3569,33,python 142%; python 84%; python 83%; python 82%; python 72%; python 71%; python 71%; python 64%; python 60%; python 51%
+1796691929.001,33.71,19.80,14.70,1103,33,python 88%; python 88%; python 87%; python 87%; python 81%; python 34%; python 34%; python3 8%; agent-coord 7%; python3 7%
+1796691939.001,33.72,20.28,14.92,1183,33,python 90%; python 82%; python 79%; python 71%; python 17%; python3 10%; python3 9%; python3 9%; python 8%; python3 7%
+1796691949.001,31.05,20.16,14.93,1342,33,python 101%; python 95%; python 95%; python 95%; python 90%; python 89%; python 29%; python3 9%; python3 9%; python3 9%
+1796691959.001,28.74,20.02,14.94,1498,33,python 95%; python 94%; python 87%; python 82%; python 46%; python 37%; python 31%; python3 9%; python3 9%; python3 8%
+1796691969.001,26.88,19.92,14.97,1650,33,python 97%; python 93%; python 92%; python 90%; python 54%; python 45%; python 33%; claude 12%; python3 9%; python3 9%
+1796691979.001,25.46,19.84,14.99,1740,33,python 97%; python 97%; python 93%; python 90%; python 68%; python 48%; python 24%; claude 5%; agent-coord 3%; quickshell 2%
+1796691989.001,24.23,19.76,15.02,1803,33,python 99%; python 97%; python 96%; python 95%; python 87%; python 19%; claude 4%; agent-coord 4%; quickshell 2%; python3 2%
+1796691999.001,23.32,19.72,15.06,1956,33,python 99%; python 99%; python 96%; python 91%; python 90%; python 80%; python 25%; agent-coord 4%; claude 3%; quickshell 2%
+1796692009.001,22.17,19.60,15.07,2116,33,python 98%; python 97%; python 96%; python 96%; python 63%; python 15%; claude 4%; agent-coord 3%; quickshell 2%; python3 2%
+1796692019.001,21.54,19.54,15.10,2266,33,python 96%; python 89%; python 86%; python 30%; python3 9%; python3 9%; python3 9%; python3 9%; python3 8%; python3 8%
+1796692029.001,19.14,19.10,15.00,2283,33,python 98%; python 95%; python 78%; python 22%; python3 10%; python3 9%; python3 9%; python3 9%; python3 8%; python3 8%
+1796692039.001,17.96,18.85,14.96,2349,33,python 98%; python 77%; python 59%; python3 9%; python3 9%; python3 9%; python3 9%; python3 8%; python3 8%; python3 7%
+1796692049.001,16.20,18.44,14.87,2348,33,python 98%; python 97%; python 96%; python 72%; python3 10%; python3 10%; python3 9%; python3 9%; python3 8%; python3 8%
+1796692059.001,15.56,18.23,14.84,2367,33,python 97%; python 97%; python 97%; python 88%; python3 10%; python3 10%; python3 10%; python3 9%; python3 8%; python3 7%

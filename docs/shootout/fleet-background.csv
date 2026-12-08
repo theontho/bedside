@@ -1,2 +1,4 @@
-host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max
-mac,fleet,300,4.53,2.39,7.12,1007,1005,1010
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+mac,fleet,300,4.53,2.39,7.12,1007,1005,1010,
+gpu-box,fleet-postfix,300,23.33,14.66,35.97,2540,1103,3569,python 469%; python3 13%; chromium 10%; agent-coord 2%; claude 1%; node 0%; quickshell 0%
+mac,fleet-postfix,300,11.46,6.14,22.75,1036,1025,1050,mediaanalysisd 38%; photolibraryd 18%; ArqAgent 18%; WindowServer 12%; fseventsd 11%; corespotlightd 11%; 1Password 9%; python3.13 8%
