@@ -6,7 +6,8 @@
 //! - the real SQLite engine reads the WAL and takes the reader locks, so a
 //!   database that OpenCode is writing reads as its last committed state;
 //! - it is opened with `-readonly` (and, when no process has it open, as
-//!   `immutable`, so no `-wal`/`-shm` file is created next to it), with a
+//!   `immutable`, so no `-wal`/`-shm` file is created next to it; the result
+//!   is kept only if the database did not change meanwhile), with a
 //!   busy timeout, `-bail`, `-init /dev/null` (no `~/.sqliterc`) and an
 //!   empty environment;
 //! - the shell runs in the background: a pass starts it and a later pass
@@ -112,6 +113,9 @@ struct Job {
     err: File,
     step: Step,
     sig: Sig,
+    /// opened as immutable: valid only if nobody opened or wrote the
+    /// database while it ran
+    immutable: bool,
     started_ns: u64,
 }
 
@@ -131,8 +135,9 @@ pub struct Db {
     /// LOOKBACK_MS before it (persisted in the state file)
     pub cursor: i64,
     pub ids: Counted,
-    /// lower bound of the next query when a full batch brought nothing new
-    floor: i64,
+    /// (completion time, id) of the last row of a full batch: the next
+    /// query continues after it
+    after: Option<(i64, String)>,
     done_sig: Option<Sig>,
     schema: Option<Schema>,
     job: Option<Job>,
@@ -206,9 +211,11 @@ pub fn schema_of(rows: &[Vec<String>]) -> Option<Schema> {
 }
 
 /// The query: completed assistant messages from `lo` (ms) in completion
-/// order, then the sessions active since `active_lo`.
-pub fn query_sql(s: &Schema, lo: i64, active_lo: i64) -> String {
-    let created_lo = lo - CREATED_LOOKBACK_MS;
+/// order (after `after`, the (completion time, id) of the last row of a full
+/// batch, when paging), then the sessions with a message updated since
+/// `active_lo`.
+pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: i64) -> String {
+    let created_lo = lo.min(after.map_or(lo, |a| a.0)) - CREATED_LOOKBACK_MS;
     let x = |p: &str| format!("json_extract(m.d,'$.{p}')");
     let scol = |on: bool, c: &str| if on && s.ses.is_some() { clean(&format!("s.{c}")) } else { "NULL".to_string() };
     let join = match s.ses {
@@ -218,12 +225,17 @@ pub fn query_sql(s: &Schema, lo: i64, active_lo: i64) -> String {
     let (typ, role) = if s.typed { ("AND type = 'assistant'", String::new()) } else { ("", format!("AND {} = 'assistant'", x("role"))) };
     let dir = if s.dir && s.ses.is_some() { "s.directory" } else { "NULL" };
     // invalid JSON reads as {} (json_extract would fail the whole query)
-    let cte = |cols: &str, lo: i64| format!("WITH m AS (SELECT id, session_id, {cols} CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" WHERE time_created >= {lo} {typ})", s.msg);
+    let cte = |cols: &str, cond: &str| format!("WITH m AS (SELECT id, session_id, {cols} CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" WHERE time_created >= {created_lo} {cond} {typ})", s.msg);
+    let c = x("time.completed");
+    let from = match after {
+        Some((t, id)) => format!("({c} > {t} OR ({c} = {t} AND m.id > '{}'))", id.replace('\'', "''")),
+        None => format!("{c} >= {lo}"),
+    };
     format!(
         "{} SELECT 'M', m.id, m.session_id, {}, {}, {}, CAST({} AS INTEGER), {}, {}, {}, {}, {}, {}, {} FROM m {join} \
-         WHERE {} >= {lo} {role} ORDER BY 7, 2 LIMIT {BATCH};\n\
+         WHERE {from} {role} ORDER BY 7, 2 LIMIT {BATCH};\n\
          {} SELECT 'A', m.session_id, {}, {}, {}, max(m.u) FROM m {join} WHERE 1 {role} GROUP BY m.session_id;",
-        cte("", created_lo),
+        cte("", ""),
         scol(s.parent, "parent_id"),
         clean(&format!("coalesce({}, {dir})", x("path.cwd"))),
         scol(s.title, "title"),
@@ -235,8 +247,9 @@ pub fn query_sql(s: &Schema, lo: i64, active_lo: i64) -> String {
         x("tokens.cache.read"),
         x("tokens.cache.write"),
         x("cost"),
-        x("time.completed"),
-        cte("time_updated AS u,", active_lo),
+        // a message streaming for hours stays active (time_created keeps
+        // the index range)
+        cte("time_updated AS u,", &format!("AND time_updated >= {active_lo}")),
         scol(s.parent, "parent_id"),
         clean(&format!("coalesce({}, {dir})", x("path.cwd"))),
         scol(s.title, "title"),
@@ -304,7 +317,7 @@ impl Db {
             path,
             cursor: 0,
             ids: Vec::new(),
-            floor: 0,
+            after: None,
             done_sig: None,
             schema: None,
             job: None,
@@ -354,6 +367,13 @@ impl Db {
                 Ok(Some(st)) if st.success() => {
                     let j = self.job.take()?;
                     self.fails = 0;
+                    // an immutable read takes no locks: if OpenCode opened
+                    // or wrote the database meanwhile, the snapshot may be
+                    // torn; drop it and read again with a plain open
+                    if j.immutable && (self.sig() != Some(j.sig) || !self.unopened()) {
+                        self.done_sig = None;
+                        return None;
+                    }
                     let out = read_all(&j.out);
                     let rows = split_rows(&out);
                     match j.step {
@@ -401,7 +421,7 @@ impl Db {
     /// Keep the messages not counted yet, and move the cursor.
     fn take(&mut self, mut f: Found) -> Found {
         let full = f.msgs.len() >= BATCH;
-        let last = f.msgs.last().map(|m| m.completed_ms);
+        let last = f.msgs.last().map(|m| (m.completed_ms, m.id.clone()));
         f.msgs.retain(|m| m.completed_ms > 0 && !self.ids.iter().any(|(_, id)| *id == m.id));
         for m in &f.msgs {
             self.ids.push((m.completed_ms, m.id.clone()));
@@ -410,12 +430,9 @@ impl Db {
         let lo = self.cursor - LOOKBACK_MS;
         self.ids.retain(|(t, _)| *t >= lo);
         self.more = full;
-        // a full batch of messages counted before (thousands completed in
-        // the same five minutes): go past them
-        self.floor = match (full && f.msgs.is_empty(), last) {
-            (true, Some(l)) => l + 1,
-            _ => 0,
-        };
+        // a full batch: the next query pages on from its last row (by time
+        // and id, so rows sharing a completion time are not skipped)
+        self.after = if full { last } else { None };
         f
     }
 
@@ -442,9 +459,10 @@ impl Db {
         };
         let (step, sql) = match &self.schema {
             None => (Step::Probe, PROBE_SQL.to_string()),
-            Some(s) => (Step::Query, query_sql(s, (self.cursor - LOOKBACK_MS).max(self.floor), now * 1000 - ACTIVE_MS)),
+            Some(s) => (Step::Query, query_sql(s, self.cursor - LOOKBACK_MS, self.after.as_ref(), now * 1000 - ACTIVE_MS)),
         };
-        let target = if self.unopened() { immutable_uri(&self.path) } else { self.path.to_string_lossy().into_owned() };
+        let immutable = self.unopened();
+        let target = if immutable { immutable_uri(&self.path) } else { self.path.to_string_lossy().into_owned() };
         let (Some(out), Some(err)) = (scratch(&self.tmp), scratch(&self.tmp)) else { return };
         let (Ok(o2), Ok(e2)) = (out.try_clone(), err.try_clone()) else { return };
         let child = Command::new(bin)
@@ -460,7 +478,7 @@ impl Db {
         match child {
             Ok(child) => {
                 self.queries += 1;
-                self.job = Some(Job { child, out, err, step, sig, started_ns: crate::sys::mono_ns() });
+                self.job = Some(Job { child, out, err, step, sig, immutable, started_ns: crate::sys::mono_ns() });
             }
             Err(e) => {
                 self.last_err = e.to_string();
@@ -518,7 +536,7 @@ mod tests {
         let probe = [row(&["session_message", "id"]), row(&["session_message", "session_id"]), row(&["session_message", "time_created"]), row(&["session_message", "data"]), row(&["session_v2", "id"]), row(&["session_v2", "zzz"])];
         let s = schema_of(&probe).unwrap();
         assert_eq!((s.msg, s.typed, s.ses, s.dir, s.parent), ("session_message", false, Some("session_v2"), false, false));
-        assert!(query_sql(&s, 0, 0).contains("'$.role') = 'assistant'"));
+        assert!(query_sql(&s, 0, None, 0).contains("'$.role') = 'assistant'"));
         assert_eq!(schema_of(&probe[..3]), None);
         assert_eq!(immutable_uri(Path::new("/a b/c?#%.db")), "file:/a%20b/c%3F%23%25.db?immutable=1");
     }

@@ -560,6 +560,35 @@ fn opencode_locked_and_busy_databases() {
     assert_eq!(oc::total(&tr).reqs, 2, "{}", tr.oc[0].last_err);
 }
 
+/// More messages than a batch, all completed in the same millisecond, are
+/// paged by (time, id) and each counted once; a message that has been
+/// streaming for longer than the active window keeps its session active.
+#[test]
+fn opencode_paging_and_long_replies() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let st = setup();
+    let db = oc::db_path(&st);
+    let now = sys::now();
+    let ms = now * 1000;
+    let n = opencode::BATCH + 3;
+    let data = format!(r#"{{"time":{{"created":{ms},"completed":{ms}}},"tokens":{{"input":1,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"cost":0}}"#);
+    let script = oc::V2.to_string()
+        + &oc::session("s1", None, "/nonexistent/p", ms)
+        + &oc::session("s2", None, "/nonexistent/q", ms - 3_600_000)
+        + &format!("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {n}) INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) SELECT printf('m%05d', i), 's1', 'assistant', i, {ms}, {ms}, '{data}' FROM n;\n")
+        // created an hour ago, still streaming
+        + &format!("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('long', 's2', 'assistant', 0, {}, {ms}, '{{}}');\n", ms - 3_600_000);
+    oc::run(&db, &script);
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.settle(now);
+    assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
+    assert_eq!(oc::total(&tr).reqs, n as u64);
+    assert!(tr.files.iter().any(|f| f.kind == Some(Kind::OpenCode) && f.ctx.session == "s2" && f.mtime >= now - 1), "the long reply's session is active");
+}
+
 /// The state file keeps each database's cursor and the ids counted near it.
 #[test]
 fn opencode_state_lines() {
