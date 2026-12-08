@@ -392,9 +392,13 @@ ttl = "15m"                   # TUI: how long a host you tab away from keeps its
 [api]
 listen = ["100.64.0.1:7777"]  # read-only TCP API; retried every 30 s until it binds
 proc_args = "local"           # process command lines: "local" (Unix socket only), "all", "none"
+auth = "required"             # TCP clients: "required", "optional" or "off"; unset: required
+                              # when the tokens file exists, else off (with a warning)
+tokens = "~/.config/vitals/tokens"   # client tokens (vitals token add NAME), mode 0600
 
 [hosts]                       # for the TUI (tab / 1-9) and --host; port 7777 if none
-gpu-box = "100.64.0.2:7777"
+gpu-box = "100.64.0.2:7777"   # no token
+nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/vitals/keys/nas" }
 
 [plug]                        # optional smart plug -> p.wall
 type = "shelly"               # shelly | shelly1 | tasmota
@@ -405,9 +409,68 @@ Data lives in `~/.local/state/vitals` (`data_dir` in the config, or
 `--data`), the socket is `$XDG_RUNTIME_DIR/vitals.sock` (else `sock` in the
 data dir), and TCP listeners and host addresses default to port 7777.
 
-The TCP API is read-only and unauthenticated. Bind it to a private
-interface, such as a Tailscale address, not to `0.0.0.0` on an untrusted
-network.
+The TCP API is read-only. It can require a per-client token (below);
+without one, anything that can reach the port can read every series, the
+process list, jobs, disks, network and power, so bind it to a private
+interface such as a Tailscale address.
+
+### API tokens
+
+Each client that reads a host over TCP gets its own token on that host.
+The daemon sends a fresh random challenge on every connection and the
+client answers with an HMAC-SHA256 of it, so no secret crosses the network
+and a captured answer cannot be replayed (the traffic itself is not
+encrypted). The Unix socket never needs a token. The wire format is in
+[docs/PROTOCOL.md](docs/PROTOCOL.md#authentication-protocol-version-2).
+
+On the host running the daemon (here `nas`), for a client called `laptop`:
+
+```sh
+vitals token add laptop       # appends to ~/.config/vitals/tokens (mode 0600)
+                              # and prints "laptop <64 hex digits>" once
+vitals token list             # names and fingerprints, never the secrets
+vitals token revoke laptop    # takes effect at once, also for open connections
+```
+
+On the client, save the printed line in a file only you can read and name
+it in `[hosts]`:
+
+```sh
+mkdir -p ~/.config/vitals/keys
+(umask 077; cat > ~/.config/vitals/keys/nas)   # paste "laptop <secret>", then Ctrl-D
+```
+
+```toml
+[hosts]
+nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/vitals/keys/nas" }
+```
+
+`token` may also be `"env:VAR"` (the variable holds `NAME SECRET`). The
+plain `nas = "addr"` form keeps working for hosts without auth. `--token
+file:PATH` gives a token to `--host ADDR` on the command line. The TUI,
+the fleet view, `--host`, `export` and `summary` all authenticate; a host
+that refuses the token shows "auth failed" (in the fleet card and the host
+view) rather than "unreachable", and is not retried until you press `r`
+(or reopen the fleet view).
+
+The daemon refuses to start if the tokens file is readable by anyone else,
+and the client refuses a key file that is. After a failed attempt an
+address may retry after 1 s; five failures in 10 minutes block it for 5
+minutes. Failures are logged with the address and claimed name, never the
+secret.
+
+**Rolling it out across hosts.** `auth` defaults to `required` once a
+tokens file exists, so set it explicitly while upgrading:
+
+1. Upgrade every host to this version with `[api] auth = "optional"`:
+   old and new clients both work; clients without a token are logged
+   (`auth: serving a client without a token from …`, once a minute per
+   address).
+2. On each daemon host, `vitals token add` one token per client host, and
+   put the key files and `token = "file:…"` entries on the clients.
+3. Watch the daemon logs until no unauthenticated clients appear, then set
+   `auth = "required"` (or remove the line) and restart the daemons. An old
+   client then gets a clear `AuthRequired` error, not a hang.
 
 ## Storage
 

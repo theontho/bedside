@@ -1,0 +1,279 @@
+//! End to end: a daemon on a scratch socket and a TCP port on 127.0.0.1
+//! with auth required, then the TUI dump, export and summary over TCP with
+//! and without a token, the fleet view, the Unix socket without one, and a
+//! tokens file that others can read.
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_vitals");
+
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Daemon(Child);
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        // SAFETY: signalling our own child.
+        unsafe { libc_kill(self.0.id() as i32, 15) };
+        let _ = self.0.wait();
+    }
+}
+
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+fn scratch(tag: &str) -> Scratch {
+    let d = std::env::temp_dir().join(format!("vitals-it-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    Scratch(d)
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+/// `vitals ARGS --config CFG --data D --socket S`, with a clean environment.
+fn vitals(dir: &Path, args: &[&str]) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+fn text(o: &Output) -> String {
+    format!("rc={:?}\nstdout:\n{}\nstderr:\n{}", o.status.code(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))
+}
+
+fn start_daemon(dir: &Path, sock: &Path) -> Daemon {
+    let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
+    let child = Command::new(BIN)
+        .args(["daemon", "--interval", "1"])
+        .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
+        .args(["--socket", sock.to_str().unwrap()])
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap();
+    Daemon(child)
+}
+
+fn wait_for(what: &str, mut f: impl FnMut() -> bool, secs: u64) {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < until {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {
+    let mut b = ((payload.len() + 1) as u32).to_le_bytes().to_vec();
+    b.push(ty);
+    b.extend_from_slice(payload);
+    b
+}
+
+/// One frame from a raw connection.
+fn read_frame(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+    let mut h = [0u8; 4];
+    s.read_exact(&mut h).ok()?;
+    let n = u32::from_le_bytes(h) as usize;
+    let mut b = vec![0u8; n];
+    s.read_exact(&mut b).ok()?;
+    Some((b[0], b[1..].to_vec()))
+}
+
+#[test]
+fn auth_required_daemon_over_tcp() {
+    let s = scratch("auth");
+    let dir = &s.0;
+    let port = free_port();
+    let sock = dir.join("sock");
+    let tokens = dir.join("tokens");
+    let addr = format!("127.0.0.1:{port}");
+    // the TUI treats [hosts] entries on 127.x as this machine's local
+    // socket, so its checks use the IPv6 loopback
+    let addr6 = format!("[::1]:{port}");
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "[api]\nlisten = [\"{addr}\", \"{addr6}\"]\nauth = \"required\"\ntokens = \"{}\"\n[hosts]\nbox = {{ addr = \"{addr}\", token = \"file:{}\" }}\nbare = \"{addr}\"\nbox6 = {{ addr = \"{addr6}\", token = \"file:{}\" }}\nbare6 = \"{addr6}\"\n",
+            tokens.display(),
+            dir.join("key").display(),
+            dir.join("key").display()
+        ),
+    )
+    .unwrap();
+
+    // token add prints the client's key line once; it goes into a 0600 key file
+    let o = vitals(dir, &["token", "add", "laptop"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let key_line = String::from_utf8(o.stdout.clone()).unwrap();
+    assert!(key_line.starts_with("laptop ") && key_line.trim().len() == 7 + 64, "{key_line}");
+    assert_eq!(std::fs::metadata(&tokens).unwrap().permissions().mode() & 0o777, 0o600);
+    std::fs::write(dir.join("key"), &key_line).unwrap();
+    std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let o = vitals(dir, &["token", "add", "phone"]);
+    assert!(o.status.success());
+    let wrong = String::from_utf8(o.stdout).unwrap();
+    std::fs::write(dir.join("wrong"), wrong.replacen("phone", "laptop", 1)).unwrap();
+    std::fs::set_permissions(dir.join("wrong"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let o = vitals(dir, &["token", "list"]);
+    let l = String::from_utf8_lossy(&o.stdout);
+    assert!(l.contains("laptop") && l.contains("phone") && !l.contains(key_line.split(' ').nth(1).unwrap().trim()), "list shows no secrets: {l}");
+
+    let _d = start_daemon(dir, &sock);
+    wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok() && sock.exists(), 20);
+    // a few samples for export and summary
+    std::thread::sleep(Duration::from_secs(4));
+
+    // an old (protocol 1) client: an E frame straight away, then EOF
+    let mut c = TcpStream::connect(&addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c.write_all(&[frame(b'i', b""), frame(b's', b"")].concat()).unwrap();
+    let t0 = Instant::now();
+    assert_eq!(read_frame(&mut c), Some((b'E', b"AuthRequired".to_vec())));
+    assert_eq!(read_frame(&mut c), None, "closed after the error");
+    assert!(t0.elapsed() < Duration::from_secs(3), "no hang");
+
+    let since = ["--since", "5m"];
+    // export, summary and the TUI with the token
+    let o = vitals(dir, &["export", "--host", "box", "--metrics", "cpu,mem.used", "--csv", since[0], since[1]]);
+    assert!(o.status.success(), "{}", text(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).lines().count() >= 3, "{}", text(&o));
+    let o = vitals(dir, &["summary", "--host", "box", since[0], since[1]]);
+    assert!(o.status.success(), "{}", text(&o));
+    let v6 = TcpStream::connect(&addr6).is_ok();
+    if v6 {
+        let o = vitals(dir, &["--host", "box6", "--dump", "100x30"]);
+        assert!(o.status.success(), "{}", text(&o));
+        let scr = String::from_utf8_lossy(&o.stdout);
+        assert!(!scr.contains("auth failed") && !scr.contains("cannot connect") && !scr.contains("loading"), "{scr}");
+    } else {
+        eprintln!("no IPv6 loopback: TUI checks skipped");
+    }
+    // --token for a bare address
+    let keyspec = format!("file:{}", dir.join("key").display());
+    let o = vitals(dir, &["export", "--host", &addr, "--token", &keyspec, "--metrics", "cpu", "--csv", since[0], since[1]]);
+    assert!(o.status.success(), "{}", text(&o));
+
+    // without a token, or with the wrong one: a clear auth failure
+    for host in [vec!["--host", "bare"], vec!["--host", "box", "--token", &format!("file:{}", dir.join("wrong").display())]] {
+        let mut a = vec!["export"];
+        a.extend(&host);
+        a.extend(["--metrics", "cpu", "--csv", since[0], since[1]]);
+        let o = vitals(dir, &a);
+        assert!(!o.status.success(), "{}", text(&o));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
+        let mut a = vec!["summary"];
+        a.extend(&host);
+        a.extend(since);
+        let o = vitals(dir, &a);
+        assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
+        // the wrong secret counted as a failure; wait out the retry delay
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    std::thread::sleep(Duration::from_millis(1100));
+    if v6 {
+        let o = vitals(dir, &["--host", "bare6", "--dump", "100x30"]);
+        let scr = String::from_utf8_lossy(&o.stdout);
+        assert!(scr.contains("auth failed"), "{}", text(&o));
+        // the fleet view: the host with a token is live, the bare one says auth failed
+        let o = vitals(dir, &["--fleet", "--dump", "160x50"]);
+        let scr = String::from_utf8_lossy(&o.stdout);
+        assert!(scr.contains("auth failed"), "{}", text(&o));
+        assert!(scr.contains("live"), "{}", text(&o));
+    }
+
+    // the Unix socket needs no token
+    let o = vitals(dir, &["export", "--socket", sock.to_str().unwrap(), "--metrics", "cpu", "--csv", since[0], since[1]]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = vitals(dir, &["--socket", sock.to_str().unwrap(), "--dump", "100x30"]);
+    assert!(o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("auth failed"), "{}", text(&o));
+
+    // revocation: the token stops working for new connections
+    let o = vitals(dir, &["token", "revoke", "laptop"]);
+    assert!(o.status.success(), "{}", text(&o));
+    let o = vitals(dir, &["export", "--host", "box", "--metrics", "cpu", "--csv", since[0], since[1]]);
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
+
+    let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
+    assert!(log.contains("TCP API auth: required"), "{log}");
+    assert!(log.contains("refused a client without a token"), "{log}");
+    assert!(log.contains("failed attempt"), "{log}");
+    assert!(!log.contains(key_line.split(' ').nth(1).unwrap().trim()), "no secret in the log");
+}
+
+#[test]
+fn optional_mode_serves_old_and_new_clients() {
+    let s = scratch("authopt");
+    let dir = &s.0;
+    let port = free_port();
+    let sock = dir.join("sock");
+    let addr = format!("127.0.0.1:{port}");
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("[api]\nlisten = [\"{addr}\"]\nauth = \"optional\"\ntokens = \"{}\"\n[hosts]\nbox = {{ addr = \"{addr}\", token = \"file:{}\" }}\nbare = \"{addr}\"\n", dir.join("tokens").display(), dir.join("key").display()),
+    )
+    .unwrap();
+    let o = vitals(dir, &["token", "add", "laptop"]);
+    std::fs::write(dir.join("key"), &o.stdout).unwrap();
+    std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let _d = start_daemon(dir, &sock);
+    wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok(), 20);
+    std::thread::sleep(Duration::from_secs(3));
+    // an old client is served
+    let mut c = TcpStream::connect(&addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c.write_all(&frame(b'i', b"")).unwrap();
+    let (ty, p) = read_frame(&mut c).unwrap();
+    assert_eq!(ty, b'I');
+    assert!(String::from_utf8_lossy(&p).contains("proto=2\n"));
+    for h in ["box", "bare"] {
+        let o = vitals(dir, &["export", "--host", h, "--metrics", "cpu", "--csv", "--since", "5m"]);
+        assert!(o.status.success(), "{h}: {}", text(&o));
+    }
+    let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
+    assert!(log.contains("serving a client without a token"), "{log}");
+}
+
+#[test]
+fn a_tokens_file_others_can_read_stops_the_daemon() {
+    let s = scratch("authperm");
+    let dir = &s.0;
+    let tokens = dir.join("tokens");
+    std::fs::write(dir.join("config.toml"), format!("[api]\nlisten = [\"127.0.0.1:{}\"]\ntokens = \"{}\"\n", free_port(), tokens.display())).unwrap();
+    assert!(vitals(dir, &["token", "add", "laptop"]).status.success());
+    std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let o = Command::new(BIN)
+        .args(["daemon", "--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
+        .args(["--socket", dir.join("sock").to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("readable by others"), "{}", text(&o));
+    // and `token` refuses to touch it
+    assert!(!vitals(dir, &["token", "list"]).status.success());
+}

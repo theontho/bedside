@@ -1,5 +1,6 @@
 //! vitals: compact system stats daemon, columnar store and TUI.
 //! A Rust implementation of vitals (same on-disk format and wire protocol).
+mod auth;
 mod codec;
 mod collect;
 mod config;
@@ -27,6 +28,7 @@ use std::process::exit;
 const USAGE: &str = "vitals: compact system stats daemon and TUI
 
 usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
+              [--token file:PATH|env:VAR]              token for --host (else its [hosts] entry's)
        vitals --version | --help
               [--style btop|classic]                   TUI look (b toggles it; config: style)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
@@ -40,6 +42,7 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
        vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
        vitals export --since 2h [--until T] [--step S] [--metrics a,b] --csv
        vitals fsck                                       verify stored chunks
+       vitals token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        vitals import-host-telemetry DIR                  import host-telemetry archives
 ";
 
@@ -65,9 +68,9 @@ impl Args {
     }
 }
 
-const WITH_VALUE: [&str; 19] = [
+const WITH_VALUE: [&str; 20] = [
     "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy",
-    "--scroll", "--until", "--zoom", "-n",
+    "--scroll", "--until", "--zoom", "-n", "--token",
 ];
 const FLAGS: [&str; 6] = ["--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse"];
 
@@ -147,6 +150,17 @@ fn main() {
     }
     let cmd = pos.first().map_or("tui", |c| c.as_str());
     let host = args.opt("--host");
+    // --token: for the --host given (a [hosts] name or an address)
+    if let Some(t) = args.opt("--token") {
+        let Some(h) = host else {
+            elog!("--token needs --host");
+            exit(2);
+        };
+        match cfg.hosts.iter_mut().find(|x| x.name == h) {
+            Some(x) => x.token = t.to_string(),
+            None => cfg.hosts.push(config::Host { name: h.into(), addr: h.into(), token: t.into() }),
+        }
+    }
     let res = match cmd {
         "tui" => {
             let ansi = args.opt("--dump-ansi");
@@ -222,6 +236,7 @@ fn main() {
         "fuzz-chunks" => status::fuzz_chunks(&args),
         "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
+        "token" => auth::token_cmd(&cfg.tokens, &pos[1..]),
         "fsck" => match status::fsck(&cfg) {
             Ok(0) => Ok(()),
             Ok(_) => exit(1),

@@ -32,7 +32,7 @@ sys.path.insert(0, HERE)
 import vproto as vp  # noqa: E402
 import fakedaemon  # noqa: E402
 
-GROUPS = ["cli", "flags", "dump", "dump-hist", "daemon", "hostile-daemon", "hostile-client", "stall", "nodaemon", "keys"]
+GROUPS = ["cli", "flags", "dump", "dump-hist", "daemon", "hostile-daemon", "hostile-client", "hostile-auth", "stall", "nodaemon", "keys"]
 SIZES = ["200x60", "160x50", "120x40", "100x30", "80x24", "60x20", "40x12", "30x10", "24x8", "16x5", "100x4", "120x2"]
 QUICK_SIZES = ["160x50", "80x24", "40x12", "16x5", "120x2"]
 CRASH_RE = re.compile(r"panic|panicked|Segmentation fault|SIGSEGV|AddressSanitizer|stack overflow|"
@@ -870,6 +870,233 @@ def group_hostile_client(ctx, res):
         f.write("\n".join(lines) + "\n")
 
 
+# ------------------------------------------------------------ hostile auth
+AUTH_CONTEXT = b"vitals-auth-v1"
+
+
+def auth_frames(seq_timeout, s):
+    """Every frame type until the connection closes or goes quiet:
+    'A,E:AuthFailed,closed'."""
+    out = []
+    buf = b""
+    s.settimeout(seq_timeout)
+    t_end = time.time() + seq_timeout
+    try:
+        while time.time() < t_end and len(out) < 8:
+            while len(buf) >= 5:
+                n = struct.unpack("<I", buf[:4])[0]
+                if len(buf) < 4 + n:
+                    break
+                ty, p = chr(buf[4]), buf[5:4 + n]
+                buf = buf[4 + n:]
+                out.append("E:" + p.decode(errors="replace")[:24] if ty == "E" else ty)
+            d = s.recv(1 << 16)
+            if not d:
+                out.append("closed")
+                return ",".join(out)
+            buf += d
+    except socket.timeout:
+        out.append("open")
+    except OSError as e:
+        out.append("closed(%s)" % e.__class__.__name__)
+    return ",".join(out)
+
+
+def auth_login(addr, name, secret, timeout=5):
+    """A client authenticated with the token (name, secret), or an exception."""
+    import hmac
+    import hashlib
+    c = vp.Client(addr, timeout=timeout)
+    c.send(vp.frame("a"))
+    p = c.await_type("A")
+    if p[0] == 0:
+        return c
+    mac = hmac.new(secret, p[1:33] + AUTH_CONTEXT, hashlib.sha256).digest()
+    c.send(vp.frame("h", vp.str16(name) + mac))
+    c.await_type("K")
+    return c
+
+
+def group_hostile_auth(ctx, res):
+    """A scratch daemon of the reference with auth = required (the frozen
+    ports have no auth): handshake frames that are wrong in every way over
+    TCP from 127.0.0.1, which the rate limit soon blocks; then, over the
+    IPv6 loopback with a good token, the hostile-client probes. The daemon
+    must stay up and keep serving the good token and the Unix socket."""
+    import hmac
+    import hashlib
+    import random
+    ref = ctx.impls[0]
+    d = os.path.join(ctx.work, "auth")
+    os.makedirs(d, exist_ok=True)
+    secret = os.urandom(32)
+    tokens = os.path.join(d, "tokens")
+    fd = os.open(tokens, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.write(fd, ("parity %s\n" % secret.hex()).encode())
+    os.close(fd)
+    with socket.socket() as t:
+        t.bind(("127.0.0.1", 0))
+        port = t.getsockname()[1]
+    cfg = os.path.join(d, "auth.toml")
+    with open(cfg, "w") as f:
+        f.write('[api]\nlisten = ["127.0.0.1:%d", "[::1]:%d"]\nauth = "required"\ntokens = "%s"\n' % (port, port, tokens))
+    sock = os.path.join(ctx.work, "s", "auth.sock")
+    errf = open(os.path.join(ctx.out, "daemon-auth.stderr"), "ab")
+    p = subprocess.Popen([ref, "daemon", "--data", os.path.join(d, "data"), "--socket", sock, "--config", cfg],
+                         stdin=subprocess.DEVNULL, stdout=errf, stderr=errf, env=ctx.env)
+    ctx.daemons = getattr(ctx, "daemons", None) or {}
+    ctx.daemons["auth"] = (p, sock)
+    t_end = time.time() + 15
+    while time.time() < t_end and p.poll() is None and not (os.path.exists(sock) and healthy(sock)):
+        time.sleep(0.2)
+    time.sleep(2)
+    v4 = "127.0.0.1:%d" % port
+    v6 = "[::1]:%d" % port
+    try:
+        auth_login(v6, "parity", secret).close()
+        good = v6
+    except Exception:  # noqa: BLE001
+        good = None
+        log(ctx, "hostile-auth: no IPv6 loopback; good-token checks use 127.0.0.1 before the probes only")
+
+    def good_ok():
+        if good is None:
+            return True
+        try:
+            c = auth_login(good, "parity", secret)
+            c.send(vp.frame("i"))
+            c.await_type("I")
+            c.close()
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    h = lambda payload: vp.frame("h", payload)  # noqa: E731
+    zero_mac = b"\0" * 32
+    refused = ("E:AuthFailed", "E:RateLimited")
+    probes = [
+        # (name, bytes, expected answers, any of; "A?" = A or E:RateLimited)
+        ("v1-client-info", vp.frame("i"), ["E:AuthRequired,closed"]),
+        ("v1-client-pipelined", vp.frame("i") + vp.frame("s") + vp.query(0, 60, 1, ["cpu"]), ["E:AuthRequired,closed"]),
+        ("v1-subscribe-first", vp.frame("s"), ["E:AuthRequired,closed"]),
+        ("h-without-a", h(vp.str16("parity") + zero_mac), ["E:AuthState,closed"]),
+        ("a-twice", vp.frame("a") + vp.frame("a"), ["A,E:AuthState,closed", "E:RateLimited,closed"]),
+        ("a-with-payload", vp.frame("a", b"x" * 900), ["A,open", "E:RateLimited,closed"]),
+        ("a-then-silence", vp.frame("a"), ["A,open", "E:RateLimited,closed"]),
+        ("h-zero-mac", vp.frame("a") + h(vp.str16("parity") + zero_mac), ["A,%s,closed" % r for r in refused] + ["E:RateLimited,closed"]),
+        ("h-unknown-name", vp.frame("a") + h(vp.str16("nobody") + zero_mac), ["A,%s,closed" % r for r in refused] + ["E:RateLimited,closed"]),
+        ("h-empty", vp.frame("a") + h(b""), ["A,E:AuthCorrupt,closed", "A,E:RateLimited,closed", "E:RateLimited,closed"]),
+        ("h-short-mac", vp.frame("a") + h(vp.str16("parity") + b"\1" * 31), ["A,E:AuthCorrupt,closed", "A,E:RateLimited,closed", "E:RateLimited,closed"]),
+        ("h-trailing", vp.frame("a") + h(vp.str16("parity") + zero_mac + b"x"), ["A,E:AuthCorrupt,closed", "A,E:RateLimited,closed", "E:RateLimited,closed"]),
+        ("h-name-lies", vp.frame("a") + h(struct.pack("<H", 60000) + b"parity" + zero_mac), ["A,E:AuthCorrupt,closed", "A,E:RateLimited,closed", "E:RateLimited,closed"]),
+        ("h-bad-utf8-name", vp.frame("a") + h(struct.pack("<H", 2) + b"\xff\xfe" + zero_mac), ["A,E:AuthCorrupt,closed", "A,E:RateLimited,closed", "E:RateLimited,closed"]),
+        ("h-name-64k", vp.frame("a") + h(vp.str16("n" * 65535) + zero_mac), ["A,closed", "E:RateLimited,closed"]),
+        ("preauth-1KiB+1", struct.pack("<IB", 1025, ord("i")) + b"\0" * 1024, ["closed"]),
+        ("preauth-len-4GiB", struct.pack("<IB", 0xFFFFFFFF, ord("a")), ["closed"]),
+        ("preauth-len-zero", struct.pack("<I", 0), ["closed"]),
+        ("half-a", b"\x01\x00", ["open"]),
+        ("unknown-type", vp.frame("Z", b"abc"), ["E:AuthRequired,closed"]),
+    ]
+    out = {}
+    for name, data, want in probes:
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s.sendall(data)
+            ans = auth_frames(1.5, s)
+            s.close()
+        except Exception as e:  # noqa: BLE001
+            ans = "connect failed: %r" % e
+        alive = p.poll() is None
+        ok = alive and healthy(sock) and good_ok()
+        ans = re.sub(r"closed\([A-Za-z]+\)", "closed", ans)
+        st = "crash" if not alive else ("hang" if not ok else ("ok" if ans in want or (ans == "closed" and "A,closed" in want) else "differs"))
+        out[name] = (st, "%s (want %s)" % (ans, " | ".join(want)) if st == "differs" else ans)
+        if not alive:
+            break
+    # replay: a response captured on one connection, sent on another
+    if good is not None and p.poll() is None:
+        c = vp.Client(good, timeout=5)
+        c.send(vp.frame("a"))
+        nonce = c.await_type("A")[1:33]
+        resp = vp.frame("h", vp.str16("parity") + hmac.new(secret, nonce + AUTH_CONTEXT, hashlib.sha256).digest())
+        c.send(resp)
+        c.await_type("K")
+        c.close()
+        s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        s.sendall(vp.frame("a") + resp)
+        ans = auth_frames(1.5, s)
+        s.close()
+        out["replayed-response"] = ("ok" if ans in ["A,%s,closed" % r for r in refused] + ["E:RateLimited,closed"] else "differs", ans)
+    # random handshake frames: crash or hang only
+    rnd = random.Random(7)
+    bad = 0
+    for k in range(300 if not ctx.quick else 60):
+        base = vp.frame("a") + h(vp.str16("parity") + zero_mac)
+        b = bytearray(base)
+        for _ in range(rnd.randint(1, 4)):
+            op = rnd.randrange(3)
+            if op == 0 and b:
+                b[rnd.randrange(len(b))] = rnd.randrange(256)
+            elif op == 1 and b:
+                del b[rnd.randrange(len(b)):]
+            else:
+                b += bytes(rnd.randrange(256) for _ in range(rnd.randint(1, 40)))
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=2)
+            s.sendall(bytes(b))
+            auth_frames(0.2, s)
+            s.close()
+        except OSError:
+            pass
+        if p.poll() is not None:
+            bad += 1
+            break
+    out["fuzzed-handshakes"] = ("crash" if bad else ("ok" if healthy(sock) and good_ok() else "hang"),
+                                "%d mutated a+h frame pairs" % (k + 1))
+    # five more failures a second apart (some may already be refused):
+    # then 127.0.0.1 is blocked, while the good token elsewhere is not
+    for _ in range(5):
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=2)
+            s.sendall(vp.frame("a") + h(vp.str16("parity") + zero_mac))
+            auth_frames(1.0, s)
+            s.close()
+        except OSError:
+            pass
+        time.sleep(1.05)
+    try:
+        auth_login(v4, "parity", secret).close()
+        ans = "served"
+    except Exception as e:  # noqa: BLE001
+        ans = str(e)
+    out["rate-limit-blocks-source"] = ("ok" if "RateLimited" in ans else "differs", ans)
+    # the hostile-client probes, authenticated
+    if good is not None:
+        for name, data in client_probes(int(time.time())):
+            if p.poll() is not None:
+                break
+            try:
+                c = auth_login(good, "parity", secret)
+                c.s.sendall(data)
+                if name.startswith("half") or name == "q-big-answer":
+                    time.sleep(0.5)
+                    ans = "(sent)"
+                else:
+                    ans = answer_of(c.s, 8)
+                c.close()
+            except Exception as e:  # noqa: BLE001
+                ans = "failed: %r" % e
+            alive = p.poll() is None
+            ok = alive and healthy(sock) and good_ok()
+            out["authed-" + name] = ("crash" if not alive else ("ok" if ok else "hang"), ans)
+    lines = []
+    for name, (st, ans) in out.items():
+        res.add("hostile-auth", ref, st, "%s -> %s" % (name, ans), name)
+        lines.append("%-30s %-8s %s" % (name, st, ans))
+    with open(os.path.join(ctx.out, "hostile-auth.txt"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 # ------------------------------------------------------------- pty helpers
 class PtyTui:
     def __init__(self, ctx, argv, cols=100, rows=30):
@@ -1194,6 +1421,7 @@ def main():
                 {"cli": group_cli, "flags": group_flags, "dump": group_dump, "dump-hist": group_dump_hist,
                  "daemon": group_daemon,
                  "hostile-daemon": group_hostile_daemon, "hostile-client": group_hostile_client,
+                 "hostile-auth": group_hostile_auth,
                  "stall": group_stall, "nodaemon": group_nodaemon, "keys": group_keys}[g](ctx, res)
             except Exception as e:  # noqa: BLE001
                 import traceback

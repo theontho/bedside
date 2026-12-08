@@ -39,6 +39,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.vitals.plis
 
 The log goes to `~/Library/Logs/vitals.log`.
 
-The TCP API, when enabled in the config, is unauthenticated: bind it only to a
-private interface. See README.md for configuration, CPU power on Linux (the
+The TCP API, when enabled in the config, can require per-client tokens
+(`vitals token add NAME`, `[api] auth`; see "API tokens" in README.md); without
+them it is unauthenticated, so bind it only to a private interface. See README.md for configuration, CPU power on Linux (the
 optional `vitals-rapl` helper) and the rest.
