@@ -121,7 +121,7 @@ Development commands, not in the usage text: `chunk-stats FILE`,
 - `tests/compare-dump.py REF NEW`: `--dump` of two binaries against fake
   daemons (`parity/fakedaemon.py` plus fixed process and sensor answers),
   compared exactly with only the clock masked.
-- `parity/run.sh --quick vitals-zig odin/build/vitals-odin`: the repo's
+- `parity/run.sh --quick vitals-zig testlangs/odin/build/vitals-odin`: the repo's
   parity harness.
 
 See [docs/COMPARISON.md](docs/COMPARISON.md) for how the port compares with

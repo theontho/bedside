@@ -1,7 +1,7 @@
 // `vitals` TUI: btop-style (default) or classic panels, history zoom and
 // scrollback from the daemon's rollups, a jobs view, host switching with a
 // per-host cache, a fleet view and a power/cost line. Falls back to sampling
-// locally when no daemon runs. Mirrors src/tui.zig.
+// locally when no daemon runs. Mirrors testlangs/zig/src/tui.zig.
 import { Buf, MISSING, Reader } from "./codec.ts";
 import * as collect from "./collect.ts";
 import type { Config, Host } from "./config.ts";

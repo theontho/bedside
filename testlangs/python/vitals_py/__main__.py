@@ -1,4 +1,4 @@
-"""vitals-py command line (mirrors src/main.zig)."""
+"""vitals-py command line (mirrors testlangs/zig/src/main.zig)."""
 from __future__ import annotations
 
 import os

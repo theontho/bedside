@@ -3,7 +3,7 @@
 // and .csv files). Raw rows become raw chunks (within raw retention) and are
 // rolled up like live data; days without raw files merge their 1m/15m
 // archives into the rollup tiers. Hours vitals already has, and the current
-// hour, are skipped. Mirrors src/import.zig.
+// hour, are skipped. Mirrors testlangs/zig/src/import.zig.
 import * as fs from "node:fs";
 import { MISSING, Scratch } from "./codec.ts";
 import type { Config } from "./config.ts";

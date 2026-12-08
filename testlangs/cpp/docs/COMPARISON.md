@@ -131,8 +131,8 @@ Found while porting the catch-up features (7 December 2026):
 
 ### Zig bugs from the earlier lists that vitals-cpp avoids
 
-vitals-cpp avoids every bug in `c/docs/COMPARISON.md`,
-`rust/docs/DEV-NOTES.md` and `odin/docs/COMPARISON.md`. Most of them are also
+vitals-cpp avoids every bug in `testlangs/c/docs/COMPARISON.md`,
+`docs/DEV-NOTES.md` and `testlangs/odin/docs/COMPARISON.md`. Most of them are also
 fixed in Zig main. The ones still worth naming:
 
 - **Hostile input:** hostile queries, remote float→int casts, `interval` 0

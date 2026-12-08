@@ -1,0 +1,188 @@
+name: testlangs
+
+# The frozen comparison ports under testlangs/ (Zig, the former reference,
+# and nine others). They get no new features, but they must keep building and
+# passing their own unit tests. This runs only when they or the shared spec
+# change.
+
+on:
+  push:
+    paths:
+      - "testlangs/**"
+      - "docs/FORMAT.md"
+      - "docs/PROTOCOL.md"
+      - ".github/workflows/testlangs.yml"
+  pull_request:
+    paths:
+      - "testlangs/**"
+      - "docs/FORMAT.md"
+      - "docs/PROTOCOL.md"
+      - ".github/workflows/testlangs.yml"
+  workflow_dispatch:
+
+jobs:
+  zig:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: testlangs/zig
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Unit tests
+        run: zig build test --summary all
+      - name: Release build (ReleaseSafe)
+        run: zig build -Drelease
+      - name: Cross-compile Linux release
+        if: runner.os == 'Linux'
+        run: zig build release
+      - name: Collector smoke test
+        run: ./zig-out/bin/vitals bench-sample -n 3
+      - name: Daemon smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d)
+          ./zig-out/bin/vitals daemon --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
+          pid=$!
+          sleep 8
+          ./zig-out/bin/vitals status --data "$d/data" --socket "$d/sock"
+          ./zig-out/bin/vitals summary --socket "$d/sock" --since 5m
+          ./zig-out/bin/vitals export --socket "$d/sock" --since 5m --metrics cpu,mem.used --csv | head -3
+          ./zig-out/bin/vitals --socket "$d/sock" --dump 100x30 > /dev/null
+          kill -TERM "$pid"
+          wait "$pid" || true
+          cat "$d/log"
+          ./zig-out/bin/vitals fsck --data "$d/data"
+
+  c-cpp:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        port: [c, cpp]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: testlangs/${{ matrix.port }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -j4
+      - name: Unit tests (ASan + UBSan)
+        run: make test
+
+  objc:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: testlangs/objc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -j4
+      - name: Unit tests (ASan + UBSan)
+        run: make test
+
+  go:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: testlangs/go
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: testlangs/go/go.mod
+      - run: go build -o build/vitals-go ./cmd/vitals-go
+      - run: go vet ./...
+      - run: go test ./...
+
+  python:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: testlangs/python
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - run: python3 -X dev -W error -m unittest discover -s tests -t .
+
+  ts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: testlangs/ts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.13
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
+      - run: ./build.sh
+
+  odin:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: testlangs/odin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: laytan/setup-odin@v2
+        with:
+          release: dev-2026-12
+      - run: ./build.sh
+      - run: ./build.sh test
+
+  nim:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: testlangs/nim
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jiro4989/setup-nim-action@v2
+        with:
+          nim-version: 2.4.2
+      - run: ./build.sh
+      - run: ./build.sh test
+
+  swift:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: testlangs/swift
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift build -c release
+      - run: swift test

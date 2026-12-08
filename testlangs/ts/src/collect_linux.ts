@@ -1,6 +1,6 @@
 // Linux sampler: /proc and /sys through file descriptors kept open and
 // re-read with pread, NVML through dlopen, RAPL through the vitals-rapl
-// helper. No process is spawned per sample. Mirrors src/collect_linux.zig.
+// helper. No process is spawned per sample. Mirrors testlangs/zig/src/collect_linux.zig.
 import { spawn, type ChildProcess } from "node:child_process";
 import * as nfs from "node:fs";
 import { Fs } from "./fs.ts";

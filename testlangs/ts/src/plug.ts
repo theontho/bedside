@@ -1,5 +1,5 @@
 // Optional smart plug: whole-machine power at the wall, recorded as `p.wall`.
-// Mirrors src/plug.zig; the poll loop is an async task instead of a thread.
+// Mirrors testlangs/zig/src/plug.zig; the poll loop is an async task instead of a thread.
 import * as net from "node:net";
 import type { Plug as PlugCfg } from "./config.ts";
 import type { Registry, Sample } from "./series.ts";

@@ -322,5 +322,5 @@ The Zig regression tests are ported in `test/fixes2.test.ts`.
 | `--dump` vs vitals-zig (bbb632a): 252 narrow process-box cases (20–40 columns, btop and classic, three hosts, privacy 0–2), 12 fleets with duplicate hosts, 12 long-status cases (socket paths and host names up to 600 columns) | Mac 276 of 276 identical; lin-big-omarchy 275, the other a clock cut at 20 columns (`##:##:4` against `:5`) |
 | the catch-up's 1218-case panel sweep vs vitals-zig (bbb632a), Mac | 1218 identical |
 | import vs vitals-zig: every prefix and bit flip of six archives (none, CRC32, CRC64, SHA-256, two multi-block), 4,070 files | identical on the Mac and lin-big-omarchy (3,889 `ReadFailed`) |
-| import vs vitals-zig: `cpp/tests/compare-import.py` | Mac 200 of 200, lin-big-omarchy 100 of 100 identical |
+| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` | Mac 200 of 200, lin-big-omarchy 100 of 100 identical |
 | `parity/run.sh --quick vitals-zig vitals-ts` | Mac: identical / ok in every row, `flags` identical (`host-unknown` shows the cut status as Zig does); lin-big-omarchy: the same except `cli` 1/26, `summary-abs-json` ending a second later (timing) |

@@ -1,5 +1,5 @@
 // macOS sampler (Apple Silicon and Intel), no sudo, no subprocesses.
-// Mirrors src/collect_macos.zig; FFI declarations are in darwin.ts.
+// Mirrors testlangs/zig/src/collect_macos.zig; FFI declarations are in darwin.ts.
 import * as os from "node:os";
 import * as d from "./darwin.ts";
 import { toArrayBuffer } from "bun:ffi";

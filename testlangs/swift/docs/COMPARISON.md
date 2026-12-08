@@ -14,10 +14,10 @@ records what the port showed.
 | check | result |
 |---|---|
 | `recode` of every Zig chunk on the Mac (7 raw, 2 1m, 1 15m) and gpu-box | byte-identical |
-| `c/tests/compare-cli.sh`: 14 commands (fsck, status, export, summary, jobs) on a copy of Zig data, Mac and gpu-box | identical output and exit codes (only live-data races differ) |
+| `testlangs/c/tests/compare-cli.sh`: 14 commands (fsck, status, export, summary, jobs) on a copy of Zig data, Mac and gpu-box | identical output and exit codes (only live-data races differ) |
 | fsck, 3 exports, summary (text and JSON) and status over a 3000-file `fuzz-chunks` corpus | identical output and exit codes |
 | `import-host-telemetry` of synthetic archives (raw .htz/.csv, 1m and 15m .htz, CRC32 and CRC64 checks, one corrupt) | the same 22 chunk files, byte for byte; the same per-file messages |
-| WAL handoff (`c/tests/handoff.sh`), Zig→Swift→Zig→Swift on one data dir, Mac and gpu-box | identical exports, no lost samples |
+| WAL handoff (`testlangs/c/tests/handoff.sh`), Zig→Swift→Zig→Swift on one data dir, Mac and gpu-box | identical exports, no lost samples |
 | Zig `status`, `export`, `summary`, `jobs` and TUI against the Swift daemon (socket and TCP) | work, same output as the Swift client |
 | Swift `status`, `export`, `summary`, `jobs` and TUI against the Zig daemon | work, same output as the Zig client |
 | hostile `q` frames (i64 extremes, empty, over 200 000 buckets, over 16 MiB) to both daemons | the same `E BadRange` / `E TooLarge` answers |
@@ -51,7 +51,7 @@ Fuzzing found no traps in the finished code:
 
 ### Zig bugs found by this port
 
-Beyond the lists in `c/docs/COMPARISON.md` and the fixes in 8b786d5:
+Beyond the lists in `testlangs/c/docs/COMPARISON.md` and the fixes in 8b786d5:
 
 1. **macOS process scan stops at 8192 pids.** `proc_listallpids` is given a
    fixed 8192-entry buffer, so processes beyond it (and agents among them)
@@ -65,7 +65,7 @@ Found while porting the panels and fleet changes (Swift copies the
 visible behaviour, so dumps stay identical):
 
 3. **Fleet top-process name can overflow its buffer.** `onTop`
-   (src/fleet.zig) copies `ucut(name, 32)` into a 32-byte array, but
+   (testlangs/zig/src/fleet.zig) copies `ucut(name, 32)` into a 32-byte array, but
    `ucut` counts code points: a name of 32 multi-byte characters from the
    wire is up to 128 bytes. That panics in safe builds and writes past the
    buffer in ReleaseFast.

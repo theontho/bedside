@@ -1,4 +1,4 @@
-// `vitals summary`, `vitals jobs` and `vitals export`. Mirrors src/report.zig.
+// `vitals summary`, `vitals jobs` and `vitals export`. Mirrors testlangs/zig/src/report.zig.
 import { Buf, Reader } from "./codec.ts";
 import * as proto from "./proto.ts";
 import * as store from "./store.ts";

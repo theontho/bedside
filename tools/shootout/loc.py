@@ -37,7 +37,7 @@ def inline_tests(path,lines):
 def is_test(rel):
     b=os.path.basename(rel); parts=rel.split('/')
     return any(p in ('tests','test','Tests','testdata','fuzz') for p in parts) or b.startswith(('test_','fuzz')) or re.search(r'(_test\.(go|odin|zig)|\.test\.ts|^tests?\.odin)$',b)
-ports=[('Zig','src',['.']),('Rust','rust',None),('C','c',None),('C++','cpp',None),('Odin','odin',None),('Go','go',None),('Nim','nim',None),('Swift','swift',None),('Objective-C','objc',None),('Python','python',None),('TypeScript','ts',None)]
+ports=[('Zig','testlangs/zig/src',None),('Rust','src',None),('C','testlangs/c',None),('C++','testlangs/cpp',None),('Odin','testlangs/odin',None),('Go','testlangs/go',None),('Nim','testlangs/nim',None),('Swift','testlangs/swift',None),('Objective-C','testlangs/objc',None),('Python','testlangs/python',None),('TypeScript','testlangs/ts',None)]
 for name,d,_ in ports:
     base=os.path.join(R,d); src=tst=0
     roots=[base] if d!='src' else [os.path.join(R,'src')]

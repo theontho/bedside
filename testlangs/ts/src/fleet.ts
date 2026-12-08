@@ -1,6 +1,6 @@
 // Fleet view: every host in the hosts table at once, one btop-style box each,
 // over its own connections (opened while the view is shown) with the same
-// reconnect backoff as the main view. Mirrors src/fleet.zig.
+// reconnect backoff as the main view. Mirrors testlangs/zig/src/fleet.zig.
 import * as dns from "node:dns";
 import * as btheme from "./btheme.ts";
 import { Buf } from "./codec.ts";

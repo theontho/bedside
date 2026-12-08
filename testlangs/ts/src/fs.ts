@@ -1,5 +1,5 @@
 // Filesystem space: `fs.<label>.used` and `fs.<label>.size` in MiB.
-// Mirrors src/fs.zig (labels, picks, ZFS pools, APFS containers).
+// Mirrors testlangs/zig/src/fs.zig (labels, picks, ZFS pools, APFS containers).
 import * as nfs from "node:fs";
 import type { Registry, Sample } from "./series.ts";
 import * as sys from "./sys.ts";

@@ -22,7 +22,7 @@ It uses only the Go standard library and the OS:
 Go 1.27 or newer (developed with go1.27.3).
 
 ```sh
-cd go
+cd testlangs/go
 go build -o build/vitals-go ./cmd/vitals-go                 # native (macOS needs cgo, the default)
 go build -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go   # stripped release binary
 

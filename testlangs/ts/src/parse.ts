@@ -1,4 +1,4 @@
-// Parsers for /proc and /sys text. Mirrors src/parse.zig.
+// Parsers for /proc and /sys text. Mirrors testlangs/zig/src/parse.zig.
 // Counters are u64 in the kernel; they are kept as numbers (exact up to 2^53,
 // which no tick or byte counter reaches in practice).
 import * as sys from "./sys.ts";

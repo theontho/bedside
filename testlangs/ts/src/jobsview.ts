@@ -1,6 +1,6 @@
 // TUI jobs view: live agent-coord jobs (reserved vs used cores, memory, GPU,
 // power, energy) plus jobs that ended in the last 24 h, from the daemon's
-// 'j' request every 2 s. Mirrors src/jobsview.zig.
+// 'j' request every 2 s. Mirrors testlangs/zig/src/jobsview.zig.
 import type { Conn } from "./proto.ts";
 import * as sys from "./sys.ts";
 import { type Screen, BOLD, DIM, PLAIN, fgc, C } from "./term.ts";

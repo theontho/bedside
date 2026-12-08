@@ -1090,7 +1090,7 @@ def group_keys(ctx, res):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("impls", nargs="*", help="binaries (names on PATH or paths); the first is the reference "
-                    "(default: vitals-zig vitals-rs vitals-c vitals-odin vitals-nim vitals-swift)")
+                    "(default: vitals-rs vitals-zig vitals-c vitals-odin vitals-nim vitals-swift)")
     ap.add_argument("--only", help="comma-separated groups: " + ",".join(GROUPS))
     ap.add_argument("--skip", help="comma-separated groups to skip")
     ap.add_argument("--data", default=os.path.expanduser("~/.local/state/vitals"),
@@ -1101,7 +1101,7 @@ def main():
     ap.add_argument("--stall-secs", type=int, default=20)
     ap.add_argument("--keep", action="store_true", help="keep the scratch dir")
     a = ap.parse_args()
-    impls = a.impls or ["vitals-zig", "vitals-rs", "vitals-c", "vitals-odin", "vitals-nim", "vitals-swift"]
+    impls = a.impls or ["vitals-rs", "vitals-zig", "vitals-c", "vitals-odin", "vitals-nim", "vitals-swift"]
     ctx = Ctx()
     ctx.impls = []
     for i in impls:

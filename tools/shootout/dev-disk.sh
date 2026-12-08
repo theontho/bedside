@@ -8,17 +8,17 @@ J=4
 [ -f "$out" ] || echo "port,total_kb,in_tree_kb,cache_kb,status,what" > "$out"
 dev_cmd() {
   case $1 in
-  zig)   echo "export ZIG_LOCAL_CACHE_DIR=\$C/zl ZIG_GLOBAL_CACHE_DIR=\$C/zg; zig build -j$J && zig build test -j$J" ;;
-  rs)    echo "cd rust && export CARGO_TARGET_DIR=\$C/target CARGO_BUILD_BUILD_DIR=\$C/build; cargo build --offline -j $J && cargo test --no-run --offline -j $J" ;;
-  c)     echo "cd c && make -j$J all build/unit-tests build/vitals-c-asan" ;;
-  cpp)   echo "cd cpp && make -j$J debug build/unit-tests" ;;
-  odin)  echo "cd odin && ./build.sh debug && ./build.sh test" ;;
-  go)    echo "cd go && export GOCACHE=\$C/go; go build -p $J -o build/vitals-go ./cmd/vitals-go && go test -p $J -count=1 -run '^\$' ./..." ;;
-  nim)   echo "cd nim && export NIMCACHE=\$C/nim JOBS=$J; ./build.sh debug && ./build.sh test" ;;
-  swift) echo "cd swift && swift build -j $J --scratch-path \$C/swift && swift build -j $J --build-tests --scratch-path \$C/swift" ;;
-  objc)  echo "cd objc && make -j$J debug build/unit-tests" ;;
-  ts)    echo "cd ts && export BUN_INSTALL_CACHE_DIR=\$C/bun; bun install && ./build.sh local && bunx tsc --noEmit -p ." ;;
-  py)    echo "cd python && python3 -m compileall -q -j $J vitals_py tests" ;;
+  zig)   echo "cd testlangs/zig && export ZIG_LOCAL_CACHE_DIR=\$C/zl ZIG_GLOBAL_CACHE_DIR=\$C/zg; zig build -j$J && zig build test -j$J" ;;
+  rs)    echo "export CARGO_TARGET_DIR=\$C/target CARGO_BUILD_BUILD_DIR=\$C/build; cargo build --offline -j $J && cargo test --no-run --offline -j $J" ;;
+  c)     echo "cd testlangs/c && make -j$J all build/unit-tests build/vitals-c-asan" ;;
+  cpp)   echo "cd testlangs/cpp && make -j$J debug build/unit-tests" ;;
+  odin)  echo "cd testlangs/odin && ./build.sh debug && ./build.sh test" ;;
+  go)    echo "cd testlangs/go && export GOCACHE=\$C/go; go build -p $J -o build/vitals-go ./cmd/vitals-go && go test -p $J -count=1 -run '^\$' ./..." ;;
+  nim)   echo "cd testlangs/nim && export NIMCACHE=\$C/nim JOBS=$J; ./build.sh debug && ./build.sh test" ;;
+  swift) echo "cd testlangs/swift && swift build -j $J --scratch-path \$C/swift && swift build -j $J --build-tests --scratch-path \$C/swift" ;;
+  objc)  echo "cd testlangs/objc && make -j$J debug build/unit-tests" ;;
+  ts)    echo "cd testlangs/ts && export BUN_INSTALL_CACHE_DIR=\$C/bun; bun install && ./build.sh local && bunx tsc --noEmit -p ." ;;
+  py)    echo "cd testlangs/python && python3 -m compileall -q -j $J vitals_py tests" ;;
   esac
 }
 for p in $ports; do

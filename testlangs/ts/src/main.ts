@@ -1,4 +1,4 @@
-// vitals-ts entry point. Mirrors src/main.zig.
+// vitals-ts entry point. Mirrors testlangs/zig/src/main.zig.
 import * as config from "./config.ts";
 import * as sys from "./sys.ts";
 import { SysError, errName } from "./sys.ts";

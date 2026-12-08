@@ -279,5 +279,7 @@ Job files are deleted after `jobs_retention` (default 180 days).
 
 ## Size
 
-Measured numbers and the reasoning behind the encoding are in
-[DEV-NOTES.md](DEV-NOTES.md#storage-size).
+Measured sizes are in [DEV-NOTES.md](DEV-NOTES.md#storage-size). The
+reasoning behind the encoding was written with the original Zig
+implementation, in
+[testlangs/zig/docs/DEV-NOTES.md](../testlangs/zig/docs/DEV-NOTES.md#storage-size).

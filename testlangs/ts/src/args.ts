@@ -1,5 +1,5 @@
 // Command-line splitting: options anywhere, then the command and its
-// positional arguments. Mirrors splitArgs in src/main.zig.
+// positional arguments. Mirrors splitArgs in testlangs/zig/src/main.zig.
 
 const WITH_VALUE = ["--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy", "--scroll", "--until", "--zoom", "-n"];
 const FLAGS = ["--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse"];

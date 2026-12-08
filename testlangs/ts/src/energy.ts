@@ -1,4 +1,4 @@
-// Whole-machine ("wall") power from the recorded series. Mirrors src/energy.zig.
+// Whole-machine ("wall") power from the recorded series. Mirrors testlangs/zig/src/energy.zig.
 export type Method = "plug" | "system" | "estimate";
 export interface Wall {
   w: number;

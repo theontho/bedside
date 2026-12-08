@@ -1,6 +1,6 @@
 // macOS FFI through bun:ffi: Mach host statistics, sysctl, libproc, notify,
 // CoreFoundation, IOKit, the AppleSMC user client, and the private IOReport /
-// IOHIDEventSystem / SystemConfiguration symbols. Mirrors src/darwin.zig.
+// IOHIDEventSystem / SystemConfiguration symbols. Mirrors testlangs/zig/src/darwin.zig.
 import { dlopen, FFIType, ptr, read, toArrayBuffer, type Pointer } from "bun:ffi";
 
 const T = FFIType;

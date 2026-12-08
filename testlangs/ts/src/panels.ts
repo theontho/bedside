@@ -2,7 +2,7 @@
 // daemon's `p` / `n` requests, or the local collector), key handling and
 // drawing. Requests are sent only while a box is on screen and only to
 // daemons that advertise them (`procs=` / `sensors=1` info keys), so older
-// daemons never see an unknown request. Mirrors src/panels.zig.
+// daemons never see an unknown request. Mirrors testlangs/zig/src/panels.zig.
 import * as btop from "./btop.ts";
 import { Buf } from "./codec.ts";
 import type { Collector } from "./collect.ts";

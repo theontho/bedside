@@ -1,7 +1,7 @@
 // btop-style view of the TUI: rounded boxes with titles in the border, a large
 // braille CPU graph beside per-core rows, memory parts with their own graphs,
 // disks with I/O sparklines and used bars, and a mirrored network graph.
-// Layout depends on the terminal size only. Mirrors src/btop.zig.
+// Layout depends on the terminal size only. Mirrors testlangs/zig/src/btop.zig.
 import * as btheme from "./btheme.ts";
 import * as graph from "./graph.ts";
 import * as sys from "./sys.ts";

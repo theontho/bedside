@@ -11,7 +11,7 @@ stable   deterministic answers: info, directory, a burst of live samples on
 live     as stable, plus one live sample every interval (stall/recovery tests);
          logs connects, requests and frames sent to --log.
 hostile  replays the stable frames truncated or mutated (see SCENARIOS), the
-         way src/tui_hostile_test.zig does in-process.
+         way testlangs/zig/src/tui_hostile_test.zig does in-process.
 """
 import argparse
 import base64

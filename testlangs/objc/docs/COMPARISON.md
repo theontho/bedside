@@ -4,7 +4,7 @@ vitals-objc ports vitals (Zig) to Objective-C with ARC and Foundation. The
 parity target is Zig main, including the fix-ups, the sensors and process
 boxes, mouse and touch input and `import-host-telemetry` (see "Catching up
 with main" below). It follows vitals-c's structure, which already fixed the Zig
-safety bugs listed in `c/docs/COMPARISON.md`.
+safety bugs listed in `testlangs/c/docs/COMPARISON.md`.
 
 - The object graph is made of ARC classes: the registry, the database, the
   daemon and its clients, results, collectors, the job tracker and TUI views.
@@ -20,9 +20,9 @@ libobjc2, both built from source in the user's home directory (see below).
 |---|---|
 | `recode` of every Zig chunk on the Mac (7 raw, 2 1m, 1 15m) | byte-identical |
 | `rebuild-rollups` from Zig raw chunks, compared with Zig's own 1m/15m files | byte-identical |
-| `c/tests/compare-cli.sh`: 14 commands (fsck, status, export, summary, jobs) on a copy of Zig data | identical; `summary --json` differs only in `start`/`end`, because the two runs were 1 s apart |
+| `testlangs/c/tests/compare-cli.sh`: 14 commands (fsck, status, export, summary, jobs) on a copy of Zig data | identical; `summary --json` differs only in `start`/`end`, because the two runs were 1 s apart |
 | fsck and 4 exports of a 3000-file corrupted corpus (`fuzz-chunks`) | identical output, same exit code |
-| WAL handoff (`c/tests/handoff.sh`, 15 s per turn): objc→Zig→objc→Zig and Zig→objc→Zig→objc | no lost samples, identical exports |
+| WAL handoff (`testlangs/c/tests/handoff.sh`, 15 s per turn): objc→Zig→objc→Zig and Zig→objc→Zig→objc | no lost samples, identical exports |
 | Zig `status`, `summary`, `jobs`, `export` and TUI `--dump` against the objc daemons (socket, and TCP :7785 on all three hosts) | work |
 | objc `export`, `jobs` and `jobs --json` against the Zig daemons on all three hosts | byte-identical to Zig's own output |
 | Linux series lists, scales, order and `info` lines (gpu-box: 92 series; nas: 86 series with APU and ZFS) | identical to Zig |
@@ -222,7 +222,7 @@ The port copies the Zig fixes of branch zig-fixes2:
 |---|---|
 | unit tests (ASan + UBSan), with the Zig tests ported | Mac 117, lin-big-omarchy 125: all pass |
 | `--dump` against the Zig daemon: 17 sizes (incl. 22–40 columns with the process box) × 10 modes; duplicate-host fleets; long socket paths, up to 600 columns | 200 of 200 byte-identical |
-| import vs vitals-zig: `cpp/tests/compare-import.py` 200 cases; every prefix and bit flip of six archives (4,070 files) | identical |
+| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` 200 cases; every prefix and bit flip of six archives (4,070 files) | identical |
 | xz fuzz under ASan + UBSan (lin-big-omarchy, a scratch harness over `xz_decode`: four seeds with each check type and three blocks, and the real host-telemetry archive) | 303,000 inputs, no reports |
 | `parity/run.sh --quick vitals-zig vitals-objc` | identical or ok in every row, `flags` included (`host-unknown`) |
 

@@ -1,7 +1,7 @@
 # vitals: the eleven-implementation shootout
 
 vitals exists in eleven implementations that share one on-disk format, one
-wire protocol, one CLI and one TUI: the Zig original (`src/`) and ports to
+wire protocol, one CLI and one TUI: the Zig original (`testlangs/zig/src/`) and ports to
 Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python and TypeScript (Bun).
 By December 2026 every port had caught up with Zig `main` (the history is in
 [parity/REPORT.md](../parity/REPORT.md)), so they can be compared on the
@@ -126,7 +126,7 @@ Reading:
   0.05 to 0.06 points more (Go 0.09, TypeScript 0.22). Zig's code shows
   why: even with no client, the daemon walks `/proc` every few seconds to
   count processes and agent jobs (`scanProcs` in
-  `src/collect_linux.zig`). The ports do the same, and the extra cost is
+  `testlangs/zig/src/collect_linux.zig`). The ports do the same, and the extra cost is
   that walk.
 - The order between ports does not change. Memory does not grow with the
   process count.
@@ -546,7 +546,7 @@ on the Mac and 3.8 s for 4.4 s on gpu-box, where Rust used 0.12 and 0.32 s.
 
 - **The cause is the shortest round-trip float formatting.** Every cell
   goes through `zfmt` (Zig's `{d}` format), whose `shortest()` (C
-  `c/src/util.c`, Objective-C the same code in `objc/src/VTCommon.m`)
+  `testlangs/c/src/util.c`, Objective-C the same code in `testlangs/objc/src/VTCommon.m`)
   finds the shortest digits that read back as the same double by trial:
   `snprintf("%.*e", p)` and then `strtod` for p = 0, 1, 2, ... until the
   value round-trips. Each cell therefore costs 2 to 17 libc formatting and
@@ -574,10 +574,10 @@ on the Mac and 3.8 s for 4.4 s on gpu-box, where Rust used 0.12 and 0.32 s.
   which C and Objective-C could share) in place of the trial loop. Writing
   `zfmt`'s digits straight into the output buffer instead of a `malloc`'d
   `buf_t` and `out_printf("%s")` would remove most of the remaining 21%.
-- **Applied afterwards (branch smallfix5, 7 December).** `c/src/zigfmt.c`
+- **Applied afterwards (branch smallfix5, 7 December).** `testlangs/c/src/zigfmt.c`
   is a C port of the f64 Ryu in Zig's own `std/fmt/float.zig` (MIT), with
   Zig's decimal layout and rounding and an integer fast path; vitals-objc
-  compiles the same file (`objc/src/VTZigFmt.m`), and C's export writes
+  compiles the same file (`testlangs/objc/src/VTZigFmt.m`), and C's export writes
   each cell straight into the output buffer. Export output is byte-identical
   to before on real data on both hosts. A differential test
   (`make -C c zigfmt-diff`, 3 to 5 million doubles at six precisions on
@@ -648,7 +648,7 @@ Reading:
   project on the machine) the project itself takes 20 to 26 s, about the
   same as Rust's fat-LTO release build.
 - **Swift and C++ are the slow compiled ports.** SwiftPM release builds are
-  whole-module (a one-line edit costs nearly a full rebuild, swift/docs);
+  whole-module (a one-line edit costs nearly a full rebuild, testlangs/swift/docs);
   C++23 headers under GCC 16 make gpu-box's C++ build 4 times the Mac's.
 - **No-op rebuilds are instant everywhere except Odin**, which has no
   incremental build: every build compiles the whole program again (18 s on
@@ -988,7 +988,7 @@ Per port, the friction and the notable bugs each document reports:
 
 - **Zig** (reference). About 15 std and build-system breaks going to 0.17
   (`std.posix` shrank, `std.Thread.sleep` and `**` removed, readers and
-  writers redone; docs/DEV-NOTES.md). Its std xz decoder skipped block
+  writers redone; testlangs/zig/docs/DEV-NOTES.md). Its std xz decoder skipped block
   checks and accepted truncated archives, so vitals reads the xz container
   itself. Cross-compiling with no setup is the standout tool feature.
 - **Rust.** Borrow splitting in draw code that writes state (about ten

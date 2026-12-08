@@ -1,5 +1,5 @@
 // xz / LZMA2 decoder for `import-host-telemetry` (.htz archives). A port of
-// the Zig reference's xzText (src/import.zig: the container walked by hand,
+// the Zig reference's xzText (testlangs/zig/src/import.zig: the container walked by hand,
 // LZMA2 data through std.compress.lzma2), so the same archives give the same
 // text and fail the same way:
 //   - errors in the 12-byte stream header: EndOfStream, NotXzStream,

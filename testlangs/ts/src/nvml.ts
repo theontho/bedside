@@ -1,6 +1,6 @@
 // NVIDIA Management Library through dlopen("libnvidia-ml.so.1"). No process
 // is ever spawned. Every symbol is optional except init/count/handle.
-// Mirrors src/nvml.zig.
+// Mirrors testlangs/zig/src/nvml.zig.
 import * as fs from "node:fs";
 import { CFunction, FFIType as T, type Pointer } from "bun:ffi";
 import { dl } from "./libc_linux.ts";

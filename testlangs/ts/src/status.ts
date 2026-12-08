@@ -1,4 +1,4 @@
-// `vitals status`, `vitals fsck` and `chunk-stats`. Mirrors src/status.zig.
+// `vitals status`, `vitals fsck` and `chunk-stats`. Mirrors testlangs/zig/src/status.zig.
 import { MISSING } from "./codec.ts";
 import * as proto from "./proto.ts";
 import * as store from "./store.ts";

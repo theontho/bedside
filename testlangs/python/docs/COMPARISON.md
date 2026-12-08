@@ -181,7 +181,7 @@ different daemon samples. The remaining diffs all went away on retry.
 ### New Zig bug found
 
 **`import-host-telemetry` panics on rows that are not in time order.**
-In `src/import.zig`:
+In `testlangs/zig/src/import.zig`:
 
 - `importRaw` computes `@intCast(@divFloor(times[row] - h, iv))` into a
   `usize`. A row whose time falls before the hour being filled is negative

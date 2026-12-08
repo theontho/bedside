@@ -1,7 +1,7 @@
 ## A small .xz decoder (LZMA2 filter only, which is what Python's lzma module
 ## and the xz tool write by default) for `import-host-telemetry`. This port is
 ## stdlib only, so it follows the xz file format and LZMA specifications; the
-## container is checked as the Zig reference's own xzText (src/import.zig)
+## container is checked as the Zig reference's own xzText (testlangs/zig/src/import.zig)
 ## does: block header CRC32, reserved bits and declared sizes; each block's
 ## CRC32, CRC64 or SHA-256; the index (record count, unpadded and
 ## uncompressed sizes, padding, CRC32); the footer (CRC32, backward size,

@@ -1,4 +1,4 @@
-// Development commands: bench-sample and bench-jobs. Mirrors src/main.zig.
+// Development commands: bench-sample and bench-jobs. Mirrors testlangs/zig/src/main.zig.
 import * as collect from "./collect.ts";
 import type { Config } from "./config.ts";
 import type { Args } from "./main.ts";

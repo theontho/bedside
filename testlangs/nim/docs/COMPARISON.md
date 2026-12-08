@@ -39,7 +39,7 @@ and the registry hold `ref` objects that could form cycles in future code.
 |---|---|
 | `recode` of every Zig chunk on the Mac (raw, 1m, 15m: 10 files) | byte-identical |
 | `rebuild-rollups` from Zig raw chunks, compared with Zig's own 1m and 15m files | byte-identical |
-| `c/tests/compare-cli.sh` style run: 14 commands (fsck, status, export, summary, jobs) on a copy of the Mac Zig data | identical output |
+| `testlangs/c/tests/compare-cli.sh` style run: 14 commands (fsck, status, export, summary, jobs) on a copy of the Mac Zig data | identical output |
 | fsck, 3 exports, summary and status over a 3000-file corrupted corpus (`fuzz-chunks`) | identical output and exit code (fsck: 5575 lines, exit 1) |
 | WAL handoff on one data dir: Zig daemon, then Nim, then Zig, and the reverse | no lost samples, identical exports |
 | Zig and Nim clients (`summary`, `export`, `export --wall`, `jobs`, `status`) against the Nim daemon (TCP 7784) and the Zig daemon (socket), on mac, gpu-box and nas | 28 of 28 comparisons on Linux and 8 of 8 on the Mac byte-identical |
@@ -47,7 +47,7 @@ and the registry hold `ref` objects that could form cycles in future code.
 | `jobs` JSON, table, `--by` and the `k` response on gpu-box | byte-identical |
 | Zig TUI against the Nim daemon, and the Nim TUI against the Zig daemon | work |
 | Nim TUI `--dump` against Zig `--dump` | see the TUI section |
-| `c/tests/compare-cli.sh` style run against a Zig main (8ac1005) build: 14 commands, including the new edge cases (`--interval 0`, `--interval 99999`, `--zoom 7`, `--step` above u32, `--since 1970-01-01`) | identical output and exit codes |
+| `testlangs/c/tests/compare-cli.sh` style run against a Zig main (8ac1005) build: 14 commands, including the new edge cases (`--interval 0`, `--interval 99999`, `--zoom 7`, `--step` above u32, `--since 1970-01-01`) | identical output and exit codes |
 | parity harness (`parity/` on the parity-audit branch, a work-in-progress snapshot, `--quick`) against a Zig main build | the groups that ran were identical or ok in both: fake-daemon dumps (btop, classic, jobs, fleet), daemon info keys and series, real-daemon dumps both ways, hostile-client answers, stall recovery, no-daemon dump and pty. The `cli`, `flags` and `hostile-daemon` groups failed inside the harness itself (a Python TypeError) for both binaries |
 
 ## Safety: Zig bugs avoided
@@ -266,7 +266,7 @@ The port copies the Zig fixes of branch zig-fixes2:
 |---|---|
 | unit tests, with Zig's new tests ported (xz: every prefix and bit flip of five archives, SHA-256 known answers; cut text; status cut; process requests; header widths 22–60; top-process name; duplicates in 4 arrival orders) | all pass on the Mac and lin-big-omarchy |
 | `--dump` against the Zig daemon: 17 sizes (incl. 22–40 columns with the process box) × 10 modes; duplicate-host fleets; long socket paths, up to 600 columns | 200 of 200 identical |
-| import vs vitals-zig: `cpp/tests/compare-import.py` (200 Mac, 100 lin-big-omarchy cases); every prefix and bit flip of six archives (4,070 files) | identical |
+| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 Mac, 100 lin-big-omarchy cases); every prefix and bit flip of six archives (4,070 files) | identical |
 | xz fuzz (mutated archives, runtime checks on, lin-big-omarchy) | 303,000 inputs, no Defect |
 | `parity/run.sh --quick vitals-zig vitals-nim` | identical or ok in every row, `flags` included (`host-unknown`) |
 

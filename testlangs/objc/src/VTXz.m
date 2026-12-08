@@ -1,7 +1,7 @@
 // .xz / LZMA2 decoder (see VTXz.h). The LZMA2 data follows Zig 0.17's
 // std.compress.lzma2 step by step (the dictionary size property is ignored:
 // the whole block is the window). The container follows the Zig reference's
-// own xzText (src/import.zig), which verifies everything: each block
+// own xzText (testlangs/zig/src/import.zig), which verifies everything: each block
 // header's CRC32, reserved bits and declared sizes; each block's check
 // (CRC32, CRC64 or SHA-256); the index (record count, unpadded and
 // uncompressed sizes, padding, CRC32); the footer (CRC32, backward size,
@@ -458,7 +458,7 @@ void vt_sha256(const uint8_t *p, size_t n, uint8_t out[32]) {
 
 // ------------------------------------------------------------ container
 //
-// Walked as the Zig reference's xzText/xzBody (src/import.zig) do.
+// Walked as the Zig reference's xzText/xzBody (testlangs/zig/src/import.zig) do.
 
 typedef struct {
     uint64_t unpadded, size;  // header + data + check; uncompressed

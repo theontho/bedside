@@ -137,7 +137,7 @@ old decoder: 208 bit flips decoded the wrong text, and 56 cuts decoded.
 | `--dump` with long `--host` socket paths (10 to 600 characters) at 80x24 to 900x20, btop, classic and jobs | 60/60 byte-identical |
 | process box header lines vs vitals-zig (live daemon): widths 22–36, 38, 40, 50, 60 at 60 rows × privacy 0/1/2 and `--keys m`/`d` | 95/95 identical |
 | `--dump` vs vitals-zig, digits and graph cells masked (live daemons): 17 sizes incl. 22–40 columns × 10 modes; fleets with each daemon listed twice (socket and TCP), privacy 0/1/2, 6 sizes | host views 117 of 170, fleets 12 of 18 identical; the rest differ only in history graph cells (below) |
-| `import-host-telemetry` vs vitals-zig: `cpp/tests/compare-import.py` (200 cases on the Mac, 100 on lin-big-omarchy); every prefix and byte flip of the five Zig test archives (1,129 cases) | identical output, exit codes and chunk files |
+| `import-host-telemetry` vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 cases on the Mac, 100 on lin-big-omarchy); every prefix and byte flip of the five Zig test archives (1,129 cases) | identical output, exit codes and chunk files |
 | libFuzzer, xz decode + table parse, ASan + UBSan, lin-big-omarchy, 4 workers × 600 s | 10.2 M runs, no reports |
 | xz differential against Zig main's `xzText` (ReleaseSafe), lin-big-omarchy: seeds, the fuzz corpus, and every prefix and 3 bit flips per byte of each seed up to 400 bytes | 34,910 of 34,910 identical (text or error name) |
 

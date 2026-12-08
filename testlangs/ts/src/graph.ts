@@ -1,4 +1,4 @@
-// Braille graphs and gradient meters for the TUI. Mirrors src/graph.zig.
+// Braille graphs and gradient meters for the TUI. Mirrors testlangs/zig/src/graph.zig.
 import { type Ink, type Screen, type Style, rgb, r8, g8, b8 } from "./term.ts";
 
 export type Dir = "up" | "down";

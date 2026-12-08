@@ -20,29 +20,29 @@ now() { python3 -c 'import time; print(f"{time.monotonic():.3f}")'; }
 
 build_cmd() { # the release build of port $1, run inside the copy
   case $1 in
-  zig)   echo "ZIG_LOCAL_CACHE_DIR=\$C/zig-local ZIG_GLOBAL_CACHE_DIR=\$C/zig-global zig build -Drelease -j$J" ;;
+  zig)   echo "cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=\$C/zig-local ZIG_GLOBAL_CACHE_DIR=\$C/zig-global zig build -Drelease -j$J" ;;
   # Zig with a warm global cache (std, compiler_rt and the build runner
   # already compiled, as other toolchains ship their std prebuilt) and an
   # empty project cache: run "zig" first in the same invocation to warm it.
-  zig-warm) echo "ZIG_LOCAL_CACHE_DIR=\$C/zig-local ZIG_GLOBAL_CACHE_DIR=\$WARM/zig-global zig build -Drelease -j$J" ;;
-  rs)    echo "cd rust && CARGO_TARGET_DIR=\$C/target CARGO_BUILD_BUILD_DIR=\$C/build cargo build --release --offline -j $J" ;;
-  c)     echo "cd c && make -j$J" ;;
-  cpp)   echo "cd cpp && make -j$J" ;;
-  odin)  echo "cd odin && ./build.sh release" ;;
-  go)    echo "cd go && GOCACHE=\$C/go go build -p $J -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go" ;;
-  nim)   echo "cd nim && NIMCACHE=\$C/nim JOBS=$J ./build.sh release" ;;
+  zig-warm) echo "cd testlangs/zig && ZIG_LOCAL_CACHE_DIR=\$C/zig-local ZIG_GLOBAL_CACHE_DIR=\$WARM/zig-global zig build -Drelease -j$J" ;;
+  rs)    echo "CARGO_TARGET_DIR=\$C/target CARGO_BUILD_BUILD_DIR=\$C/build cargo build --release --offline -j $J" ;;
+  c)     echo "cd testlangs/c && make -j$J" ;;
+  cpp)   echo "cd testlangs/cpp && make -j$J" ;;
+  odin)  echo "cd testlangs/odin && ./build.sh release" ;;
+  go)    echo "cd testlangs/go && GOCACHE=\$C/go go build -p $J -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go" ;;
+  nim)   echo "cd testlangs/nim && NIMCACHE=\$C/nim JOBS=$J ./build.sh release" ;;
   swift) if [ "$os" = Linux ]; then
-           echo "cd swift && swift build -c release -j $J --static-swift-stdlib --scratch-path \$C/swift"
+           echo "cd testlangs/swift && swift build -c release -j $J --static-swift-stdlib --scratch-path \$C/swift"
          else
-           echo "cd swift && swift build -c release -j $J --scratch-path \$C/swift"
+           echo "cd testlangs/swift && swift build -c release -j $J --scratch-path \$C/swift"
          fi ;;
-  objc)  echo "cd objc && make -j$J" ;;
+  objc)  echo "cd testlangs/objc && make -j$J" ;;
   ts)    if [ "$os" = Linux ]; then
-           echo "cd ts && BUN_INSTALL_CACHE_DIR=\$C/bun ./build.sh linux"
+           echo "cd testlangs/ts && BUN_INSTALL_CACHE_DIR=\$C/bun ./build.sh linux"
          else
-           echo "cd ts && BUN_INSTALL_CACHE_DIR=\$C/bun ./build.sh local"
+           echo "cd testlangs/ts && BUN_INSTALL_CACHE_DIR=\$C/bun ./build.sh local"
          fi ;;
-  py)    echo "cd python && python3 -m compileall -q -j $J vitals_py" ;;
+  py)    echo "cd testlangs/python && python3 -m compileall -q -j $J vitals_py" ;;
   esac
 }
 

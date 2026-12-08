@@ -1,5 +1,5 @@
 // Terminal output: a cell grid with front/back buffers; each frame writes only
-// changed cells (cursor moves + SGR + UTF-8) in one write. Mirrors src/term.zig.
+// changed cells (cursor moves + SGR + UTF-8) in one write. Mirrors testlangs/zig/src/term.zig.
 import * as tty from "node:tty";
 import * as sys from "./sys.ts";
 

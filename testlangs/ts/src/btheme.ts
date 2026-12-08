@@ -1,6 +1,6 @@
 // Colours and options for the btop-style view, read from the user's btop
 // setup (btop.conf names a theme; theme files hold theme[key]="#rrggbb").
-// Mirrors src/btheme.zig.
+// Mirrors testlangs/zig/src/btheme.zig.
 import * as fs from "node:fs";
 import { Grad } from "./graph.ts";
 import { type Ink, rgb, r8, g8, b8 } from "./term.ts";

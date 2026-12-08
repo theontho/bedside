@@ -1,6 +1,6 @@
 // RAPL client: powercap files or the vitals-rapl helper (port of the Rapl
 // part of collect_linux.zig via the C port). The helper itself is a separate
-// program (Zig src/rapl_helper.zig) and is not part of vitals-objc.
+// program (Zig testlangs/zig/src/rapl_helper.zig) and is not part of vitals-objc.
 #import "VTRapl.h"
 #import "VTLinuxParse.h"
 

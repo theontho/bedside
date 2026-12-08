@@ -2,7 +2,7 @@
 // current and power reading the host exposes, grouped, plus battery details.
 // Read on demand (an `n` request) and throttled; a few readings are also
 // stored as series by the collectors (see docs/PROTOCOL.md). Mirrors
-// src/sensors.zig.
+// testlangs/zig/src/sensors.zig.
 import * as sys from "./sys.ts";
 
 /** Group order for display. Unknown groups sort last. */

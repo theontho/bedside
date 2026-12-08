@@ -1,5 +1,5 @@
 // Per-process statistics for the process panel (live only, never stored).
-// Mirrors src/procs.zig.
+// Mirrors testlangs/zig/src/procs.zig.
 //
 // The daemon scans processes only while a client asks for them (a `p`
 // request in the last 10 s). A scan reads, per process, CPU time, memory,

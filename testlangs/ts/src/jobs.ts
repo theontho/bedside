@@ -1,5 +1,5 @@
 // Per-job tracking for agent-coord leases (Linux, cgroup v2). Mirrors
-// src/jobs.zig: every 2 s discover agent-coord job cgroups, map them to
+// testlangs/zig/src/jobs.zig: every 2 s discover agent-coord job cgroups, map them to
 // leases from agent-coord's state.json (read-only), sample cgroup counters
 // and NVML per-process VRAM/SM, write 5-minute blocks to jobs/<day>.vjs and a
 // summary line to jobs/<YYYY-MM>.jsonl when a job ends.

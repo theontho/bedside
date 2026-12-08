@@ -1,4 +1,4 @@
-// OS helpers: files, time, formatting. Mirrors src/sys.zig.
+// OS helpers: files, time, formatting. Mirrors testlangs/zig/src/sys.zig.
 //
 // Integers: timestamps and stored values are JS numbers (exact up to 2^53).
 // Where the Zig code takes i64 input from disk or the network and must

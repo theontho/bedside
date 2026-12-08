@@ -1,5 +1,5 @@
 // Job summary files and JSON helpers shared by the daemon, reports and the
-// job tracker. Mirrors parts of src/jobs.zig.
+// job tracker. Mirrors parts of testlangs/zig/src/jobs.zig.
 import * as sys from "./sys.ts";
 
 /** JSON string literal, escaping like jobs.zig jsonStr. */

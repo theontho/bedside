@@ -5,7 +5,7 @@
 // since the last dictionary reset, the range decoder normalizes after each
 // bit, each chunk's packed size must match exactly, and its range coder
 // must end with code 0, as liblzma's rc_is_finished); the container
-// follows the Zig reference's xzText/xzBody in src/import.zig and verifies
+// follows the Zig reference's xzText/xzBody in testlangs/zig/src/import.zig and verifies
 // everything:
 // - each block header's CRC32, its reserved flag bits, and the sizes it
 //   declares;

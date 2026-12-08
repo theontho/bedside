@@ -31,7 +31,7 @@ struct VError: Error, CustomStringConvertible, Equatable {
     /// The Zig error name for an errno value.
     static func errno(_ e: Int32) -> VError {
         switch e {
-        // file errors as Zig's sys.Error (src/sys.zig)
+        // file errors as Zig's sys.Error (testlangs/zig/src/sys.zig)
         case ENOENT: return VError("NotFound")
         case EACCES, EPERM: return VError("Access")
         case EEXIST: return VError("Exists")

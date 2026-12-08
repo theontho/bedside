@@ -1,4 +1,4 @@
-// ~/.config/vitals-ts/config.toml: a small TOML subset. Mirrors src/config.zig.
+// ~/.config/vitals-ts/config.toml: a small TOML subset. Mirrors testlangs/zig/src/config.zig.
 // vitals-ts keeps its own config, data and socket (like vitals-rs) so it never
 // shares state with vitals-zig.
 import * as sys from "./sys.ts";

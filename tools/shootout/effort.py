@@ -17,6 +17,7 @@ ALIAS = {"rs": "rust", "py": "python", "rust": "rust", "python": "python"}
 PAT = [
     (re.compile(r"worktrees/(zig|rust|rs|c|cpp|odin|go|nim|swift|objc|python|py|ts)[-_/]"), None),
     (re.compile(r"/work/vitals/(rust|c|cpp|odin|go|nim|swift|objc|python|ts)/"), None),
+    (re.compile(r"testlangs/(zig|c|cpp|odin|go|nim|swift|objc|python|ts)/"), None),
     (re.compile(r"(?<![\w-])(rust|c|cpp|odin|go|nim|swift|objc|python|ts)/(src|tests?|Sources|Tests|internal|cmd|vitals_py|docs|README|Makefile|build|Cargo|Package|mk\.sh|build\.sh)"), None),
     (re.compile(r"/work/vitals-(rs|c|cpp|odin|go|nim|swift|objc|py|ts)\b"), None),
     (re.compile(r"\bvitals-(zig|rs|c|cpp|odin|go|nim|swift|objc|py|ts)\b"), None),

@@ -1,5 +1,5 @@
 // .xz (LZMA2) decoder for import-host-telemetry, written to accept and reject
-// exactly what the Zig reference's xzText (src/import.zig) does, so both
+// exactly what the Zig reference's xzText (testlangs/zig/src/import.zig) does, so both
 // binaries print the same lines for the same archives: block checks, index
 // and footer are verified, and any failure or cut is ReadFailed.
 #pragma once

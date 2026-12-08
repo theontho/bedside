@@ -202,7 +202,7 @@ Result<Config> Config::load(const std::string* path) {
             c.finish();
             return c;
         }
-        // Zig reports the name of its sys.Error (src/sys.zig readFileAlloc)
+        // Zig reports the name of its sys.Error (testlangs/zig/src/sys.zig readFileAlloc)
         if (code == ENOENT) return fail("NotFound", code);
         if (code == EACCES || code == EPERM) return fail("Access", code);
         return fail("Sys", code);

@@ -1,6 +1,6 @@
 // xz / LZMA2 decoder (see xz.hpp). The LZMA2/LZMA data follows Zig 0.17's
 // std.compress.{lzma2,lzma}; the container (headers, checks, index, footer)
-// follows the Zig reference's own xzText/xzBody in src/import.zig, which also
+// follows the Zig reference's own xzText/xzBody in testlangs/zig/src/import.zig, which also
 // adds one check std lacks: every LZMA chunk's range coder ends at code 0.
 // Names are kept close to make them easy to compare.
 #include "xz.hpp"

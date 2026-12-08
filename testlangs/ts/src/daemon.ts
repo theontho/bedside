@@ -1,6 +1,6 @@
 // `vitals daemon`: sample every interval, append to the store, serve the
 // read-only API on a Unix socket and optional TCP listeners. Mirrors
-// src/daemon.zig. Sampling runs on the event loop: while a tick runs, the
+// testlangs/zig/src/daemon.zig. Sampling runs on the event loop: while a tick runs, the
 // listeners do not accept, so with the backlog of 16 a stalled daemon
 // refuses connections the same way the Zig one does.
 import * as fs from "node:fs";

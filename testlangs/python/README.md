@@ -1,6 +1,6 @@
 # vitals-py
 
-A Python implementation of [vitals](../README.md): the daemon, the
+A Python implementation of [vitals](../../README.md): the daemon, the
 columnar store, the CLI reports and the terminal UI, using only the
 Python standard library. It uses the same on-disk format and wire
 protocol as vitals (Zig), so either implementation reads the other's data
@@ -16,7 +16,7 @@ byte for byte too. Chunks written by one pass the other's `fsck`, and a data dir
 with its WAL can be handed from one daemon to the other and back. See
 [docs/COMPARISON.md](docs/COMPARISON.md).
 
-`python/original/` holds the first single-file Python monitor this project
+`testlangs/python/original/` holds the first single-file Python monitor this project
 started from, which has no daemon. It is kept unchanged.
 
 ## Requirements
@@ -33,7 +33,7 @@ No build step is needed. `install.sh` copies the package, byte-compiles it
 and writes a launcher. It takes about 0.3 s.
 
 ```sh
-cd python
+cd testlangs/python
 ./install.sh                    # ~/.local/share/vitals-py + ~/.local/bin/vitals-py
 ./install.sh /opt/vitals        # another prefix
 PYTHON=/usr/bin/python3.14 ./install.sh
@@ -46,7 +46,7 @@ package directory with a single rename.
 To run without installing:
 
 ```sh
-PYTHONPATH=python python3 -m vitals_py --help
+PYTHONPATH=testlangs/python python3 -m vitals_py --help
 ```
 
 ## Side by side with vitals (Zig)
@@ -120,7 +120,7 @@ CPU power on Linux uses the same `vitals-rapl` helper as vitals when
 ## Tests
 
 ```sh
-cd python
+cd testlangs/python
 python3 -X dev -W error -m unittest discover -s tests -t .
 FUZZ_N=5000 python3 -m unittest tests.test_fuzz      # more fuzz iterations
 mypy --strict vitals_py
