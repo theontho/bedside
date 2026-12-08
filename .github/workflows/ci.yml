@@ -40,10 +40,13 @@ jobs:
           sleep 8
           v status
           v summary --since 5m
+          v summary --since 5m --json > /dev/null
+          v show -n 3
           v export --since 5m --metrics cpu,mem.used --csv | head -3
           v jobs --since 1d
           v --dump 100x30 > /dev/null
           kill -TERM "$pid"
           wait "$pid" || true
           cat "$d/log"
+          v show -n 3   # no daemon: the files and the WAL
           v fsck
