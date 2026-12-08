@@ -353,7 +353,7 @@ pub const Db = struct {
         var nbuf: [64]u8 = undefined;
         try sys.writeAtomic(dir, store.chunkName(&nbuf, db.open_start), try w.finish());
         for (db.tiers.rollups()) |tier| {
-            store.rollupInto(gpa, &db.scratch, db.root, tier, db.open_start, db.interval, raws.items) catch |e| {
+            store.rollupInto(gpa, &db.scratch, db.root, tier, db.open_start, db.interval, raws.items, null) catch |e| {
                 sys.eprint("vitals: rollup {s} failed: {s}\n", .{ tier.name, @errorName(e) });
             };
         }

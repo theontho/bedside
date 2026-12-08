@@ -179,6 +179,75 @@ func readChunk(_ dir: String, _ start: Int64) throws -> [UInt8] {
     try readFile(joinPath(dir, chunkName(start)), max: 256 << 20)
 }
 
+// ---------------------------------------------------------------- batch
+
+/// Deferred durable writes, for import-host-telemetry (docs/FORMAT.md,
+/// "Durability of import-host-telemetry"; store.zig Batch). A chunk written
+/// through a batch goes to its temp file .tmp-<name> with no sync and is not
+/// renamed; reads of it through the batch (`path`) see the temp file.
+/// `flush` full-syncs every pending temp file once, then renames the
+/// rollup-tier files and full-syncs their directories, then renames the raw
+/// chunks and full-syncs the raw directory. `discard` (without a flush)
+/// deletes the pending temp files.
+final class Batch {
+    /// Import flushes, at a whole raw hour or a whole source file, once this
+    /// many files are pending: about ten days of raw hours with their rollups.
+    static let limit = 256
+    let root: String
+    private(set) var pending: [(dir: String, name: String)] = []
+
+    init(_ root: String) { self.root = root }
+
+    private func tmp(_ dir: String, _ name: String) -> String { joinPath(dir, ".tmp-" + name) }
+
+    private func find(_ dir: String, _ name: String) -> Bool { pending.contains { $0.dir == dir && $0.name == name } }
+
+    /// The file to read for dir/name: its pending temp file, or itself.
+    func path(_ dir: String, _ name: String) -> String { find(dir, name) ? tmp(dir, name) : joinPath(dir, name) }
+
+    func write(_ dir: String, _ name: String, _ data: [UInt8]) throws {
+        if !find(dir, name) { pending.append((dir, name)) }
+        let fd = open(tmp(dir, name), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        if fd < 0 { throw VError.last }
+        let ok = writeAll(fd, data)
+        let e = errno
+        close(fd)
+        if !ok { throw VError.errno(e) }
+    }
+
+    func flush() throws {
+        if pending.isEmpty { return }
+        let rawDir = tierDir(root, "raw")
+        for p in pending {
+            let fd = open(tmp(p.dir, p.name), O_RDONLY | O_CLOEXEC)
+            if fd < 0 { throw VError.last }
+            let rc = fsyncFull(fd)
+            let e = errno
+            close(fd)
+            if rc != 0 { throw VError.errno(e) }
+        }
+        fsyncDir(root) // tier directories this import created
+        for raw in [false, true] {
+            for p in pending where (p.dir == rawDir) == raw {
+                if rename(tmp(p.dir, p.name), joinPath(p.dir, p.name)) != 0 { throw VError.last }
+            }
+            for (i, p) in pending.enumerated() where (p.dir == rawDir) == raw {
+                if !pending[..<i].contains(where: { $0.dir == p.dir }) { fsyncDir(p.dir) }
+            }
+        }
+        pending.removeAll()
+    }
+
+    func discard() {
+        for p in pending { unlink(tmp(p.dir, p.name)) }
+        pending.removeAll()
+    }
+}
+
+private func writeChunk(_ batch: Batch?, _ dir: String, _ name: String, _ data: [UInt8]) throws {
+    if let b = batch { try b.write(dir, name, data) } else { try writeAtomic(dir, name, data) }
+}
+
 /// Move an unreadable chunk aside (name.bad) instead of overwriting it.
 func preserveCorrupt(_ dir: String, _ start: Int64) {
     rename(joinPath(dir, chunkName(start)), joinPath(dir, "\(start).vch.bad"))
@@ -202,8 +271,12 @@ func rescale(_ v: Int64, _ from: UInt32, _ to: UInt32) -> Int64 {
 
 /// Read the existing rollup chunk at `cstart`, if valid; a corrupt or
 /// mismatched one is moved aside.
-private func oldRollup(_ dir: String, _ tier: Tier, _ cstart: Int64) -> ChunkReader? {
-    guard let data = try? readChunk(dir, cstart) else { return nil }
+private func oldRollup(_ dir: String, _ tier: Tier, _ cstart: Int64, _ batch: Batch?) -> ChunkReader? {
+    let read = { () throws -> [UInt8] in
+        if let b = batch { return try readFile(b.path(dir, chunkName(cstart)), max: 256 << 20) }
+        return try readChunk(dir, cstart)
+    }
+    guard let data = try? read() else { return nil }
     if let o = try? ChunkReader(data), o.slots == tier.slots, o.interval == tier.interval, o.start == cstart, o.kind == .rollup {
         return o
     }
@@ -214,7 +287,7 @@ private func oldRollup(_ dir: String, _ tier: Tier, _ cstart: Int64) -> ChunkRea
 /// Merge buckets computed from a raw window into the rollup chunk for `tier`
 /// and rewrite that chunk atomically. Existing series keep their file order
 /// and scale; new series are appended in `raw` order.
-func rollupInto(_ scratch: Scratch, _ root: String, _ tier: Tier, _ rawStart: Int64, _ rawInterval: UInt32, _ raw: [RawSeries]) throws {
+func rollupInto(_ scratch: Scratch, _ root: String, _ tier: Tier, _ rawStart: Int64, _ rawInterval: UInt32, _ raw: [RawSeries], _ batch: Batch? = nil) throws {
     let dir = tierDir(root, tier.name)
     try mkdirp(dir)
     let cstart = tier.chunkStart(rawStart)
@@ -223,7 +296,7 @@ func rollupInto(_ scratch: Scratch, _ root: String, _ tier: Tier, _ rawStart: In
     var cols = [Int64](repeating: MISSING, count: 4 * slots)
     var u: [UInt64] = []
     var used = [Bool](repeating: false, count: raw.count)
-    if var o = oldRollup(dir, tier, cstart) {
+    if var o = oldRollup(dir, tier, cstart, batch) {
         while let e = try? o.next() {
             if (try? o.decode(e, &cols, &u)) == nil { continue }
             if let i = raw.indices.first(where: { !used[$0] && raw[$0].name == e.name }) {
@@ -239,7 +312,7 @@ func rollupInto(_ scratch: Scratch, _ root: String, _ tier: Tier, _ rawStart: In
         bucketize(&cols, slots, cstart, tier.interval, rs.vals, rawStart, rawInterval, rs.scale, rs.scale)
         try w.addSeries(scratch, rs.name, rs.scale, cols, slots: slots)
     }
-    try writeAtomic(dir, chunkName(cstart), w.finish())
+    try writeChunk(batch, dir, chunkName(cstart), w.finish())
 }
 
 /// Overwrite the buckets covered by the raw window with n/min/avg/max of the
@@ -300,7 +373,7 @@ struct BucketSeries {
 /// Merge pre-aggregated buckets into the `tier` chunk(s) they fall in:
 /// n summed, n-weighted avg, min of mins, max of maxes. Tier buckets that
 /// receive input are replaced, others kept.
-func mergeBuckets(_ scratch: Scratch, _ root: String, _ tier: Tier, _ input: [BucketSeries]) throws {
+func mergeBuckets(_ scratch: Scratch, _ root: String, _ tier: Tier, _ input: [BucketSeries], _ batch: Batch? = nil) throws {
     let dir = tierDir(root, tier.name)
     try mkdirp(dir)
     var lo = Int64.max, hi = Int64.min
@@ -319,7 +392,7 @@ func mergeBuckets(_ scratch: Scratch, _ root: String, _ tier: Tier, _ input: [Bu
         var w = ChunkWriter(.rollup, start: cstart, interval: tier.interval, slots: UInt32(slots))
         var used = [Bool](repeating: false, count: input.count)
         var any = false
-        if var o = oldRollup(dir, tier, cstart) {
+        if var o = oldRollup(dir, tier, cstart, batch) {
             while let e = try? o.next() {
                 if (try? o.decode(e, &cols, &u)) == nil { continue }
                 for (i, bs) in input.enumerated() where !used[i] && bs.name == e.name {
@@ -336,7 +409,7 @@ func mergeBuckets(_ scratch: Scratch, _ root: String, _ tier: Tier, _ input: [Bu
             try w.addSeries(scratch, bs.name, bs.scale, cols, slots: slots)
             any = true
         }
-        if any { try writeAtomic(dir, chunkName(cstart), w.finish()) }
+        if any { try writeChunk(batch, dir, chunkName(cstart), w.finish()) }
         cstart += Int64(tier.chunkSecs)
     }
 }

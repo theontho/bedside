@@ -315,6 +315,10 @@ func Import(cfg *config.Config, srcDir string) error {
 		return ErrBadArgs
 	}
 	var scratch codec.Scratch
+	// Files are written without syncs and made durable together (see
+	// store.Batch); on an error the unflushed ones are dropped.
+	batch := store.NewBatch(cfg.DataDir)
+	defer batch.Discard()
 	var st importStats
 	out := sys.NewOut()
 	defer out.Flush()
@@ -375,7 +379,7 @@ func Import(cfg *config.Config, srcDir string) error {
 			st.rows += nrows
 			if tierName == "raw" {
 				rawDays = append(rawDays, day)
-				if err := importRaw(cfg, &scratch, tb, now, &st); err != nil {
+				if err := importRaw(cfg, &scratch, tb, now, &st, batch); err != nil {
 					return err
 				}
 			} else {
@@ -384,12 +388,20 @@ func Import(cfg *config.Config, srcDir string) error {
 					m1Days = append(m1Days, day)
 					targets = []store.Tier{cfg.Tiers.M1, cfg.Tiers.M15}
 				}
-				if err := importBuckets(cfg, &scratch, tb, targets, now, &st); err != nil {
+				if err := importBuckets(cfg, &scratch, tb, targets, now, &st, batch); err != nil {
+					return err
+				}
+			}
+			if len(batch.Pending) >= store.BatchLimit {
+				if err := batch.Flush(); err != nil {
 					return err
 				}
 			}
 			out.Printf("%s/%s: %d rows\n", tierName, name, nrows)
 		}
+	}
+	if err := batch.Flush(); err != nil {
+		return err
 	}
 	out.Printf("imported %d rows: %d raw hours (%d raw chunks written, %d hours skipped because vitals already has them), %d rollup-only files\n", st.rows, st.hours, st.rawChunks, st.skipped, st.bucketFiles)
 	return nil
@@ -429,7 +441,7 @@ func errName(err error) string {
 	return err.Error()
 }
 
-func importRaw(cfg *config.Config, scratch *codec.Scratch, t *table, now int64, st *importStats) error {
+func importRaw(cfg *config.Config, scratch *codec.Scratch, t *table, now int64, st *importStats, batch *store.Batch) error {
 	iv := int64(cfg.Tiers.Raw.Interval)
 	slots := int(cfg.Tiers.Raw.Slots())
 	lo, hi := int64(math.MaxInt64), int64(math.MinInt64)
@@ -452,7 +464,7 @@ func importRaw(cfg *config.Config, scratch *codec.Scratch, t *table, now int64, 
 		return err
 	}
 	nowHour := now - store.FloorMod(now, 3600)
-	existing := store.ListChunks(rawDir)
+	existing := append(store.ListChunks(rawDir), batch.PendingChunks(rawDir)...)
 	h := lo - store.FloorMod(lo, 3600)
 	for h <= hi {
 		if h+3600 > nowHour {
@@ -487,7 +499,7 @@ func importRaw(cfg *config.Config, scratch *codec.Scratch, t *table, now int64, 
 			h = nh
 			continue
 		}
-		exists := sys.Exists(store.ChunkPath(rawDir, h))
+		exists := sys.Exists(batch.Path(rawDir, store.ChunkName(h)))
 		var raws []store.RawSeries
 		any := false
 		for si, sg := range t.segments {
@@ -553,7 +565,7 @@ func importRaw(cfg *config.Config, scratch *codec.Scratch, t *table, now int64, 
 					return err
 				}
 			}
-			if err := sys.WriteAtomic(rawDir, store.ChunkName(h), w.Finish()); err != nil {
+			if err := batch.Write(rawDir, store.ChunkName(h), w.Finish()); err != nil {
 				return err
 			}
 			st.rawChunks++
@@ -562,7 +574,12 @@ func importRaw(cfg *config.Config, scratch *codec.Scratch, t *table, now int64, 
 			if h+3600 <= now-tier.Retention {
 				continue
 			}
-			if err := store.RollupInto(scratch, cfg.DataDir, tier, h, uint32(iv), raws); err != nil {
+			if err := store.RollupInto(scratch, cfg.DataDir, tier, h, uint32(iv), raws, batch); err != nil {
+				return err
+			}
+		}
+		if len(batch.Pending) >= store.BatchLimit {
+			if err := batch.Flush(); err != nil {
 				return err
 			}
 		}
@@ -571,7 +588,7 @@ func importRaw(cfg *config.Config, scratch *codec.Scratch, t *table, now int64, 
 	return nil
 }
 
-func importBuckets(cfg *config.Config, scratch *codec.Scratch, t *table, targets []store.Tier, now int64, st *importStats) error {
+func importBuckets(cfg *config.Config, scratch *codec.Scratch, t *table, targets []store.Tier, now int64, st *importStats, batch *store.Batch) error {
 	var list []store.BucketSeries
 	for _, sg := range t.segments {
 		rows := sg.rows()
@@ -668,7 +685,7 @@ func importBuckets(cfg *config.Config, scratch *codec.Scratch, t *table, targets
 		if store.FloorMod(int64(tier.Interval), int64(list[0].Interval)) != 0 {
 			continue
 		}
-		if err := store.MergeBuckets(scratch, cfg.DataDir, tier, list); err != nil {
+		if err := store.MergeBuckets(scratch, cfg.DataDir, tier, list, batch); err != nil {
 			return err
 		}
 	}

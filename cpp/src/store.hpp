@@ -90,6 +90,37 @@ void preserve_corrupt(const std::string& dir, int64_t start);
 size_t apply_retention(const std::string& root, const Tier& t, int64_t now);
 int64_t rescale(int64_t v, uint32_t from, uint32_t to);
 
+// ------------------------------------------------------------------ batch
+
+// Deferred durable writes, for import-host-telemetry (docs/FORMAT.md,
+// "Durability of import-host-telemetry"; store.zig Batch). A chunk written
+// through a batch goes to its temp file .tmp-<name> with no sync and is not
+// renamed; reads of it through the batch (path) see the temp file. flush()
+// full-syncs every pending temp file once, then renames the rollup-tier
+// files and full-syncs their directories, then renames the raw chunks and
+// full-syncs the raw directory. Destroying a batch without a flush deletes
+// the pending temp files.
+class Batch {
+public:
+    // Import flushes, at a whole raw hour or a whole source file, once this
+    // many files are pending: about ten days of raw hours with their rollups.
+    static constexpr size_t kLimit = 256;
+    explicit Batch(std::string root) : root_(std::move(root)) {}
+    ~Batch();
+    Batch(const Batch&) = delete;
+    Batch& operator=(const Batch&) = delete;
+    size_t pending() const { return pending_.size(); }
+    // The file to read for dir/name: its pending temp file, or itself.
+    std::string path(const std::string& dir, const std::string& name) const;
+    Result<> write(const std::string& dir, const std::string& name, std::string_view data);
+    Result<> flush();
+
+private:
+    bool find(const std::string& dir, const std::string& name) const;
+    std::string root_;
+    std::vector<std::pair<std::string, std::string>> pending_;
+};
+
 // ------------------------------------------------------------------ rollups
 
 struct RawSeries {
@@ -100,8 +131,9 @@ struct RawSeries {
 
 // Merge the buckets of a raw window into the rollup chunk of `tier` that
 // contains raw_start (read-modify-write of that chunk file).
+// Writes through `batch` when not null.
 Result<> rollup_into(Scratch& s, const std::string& root, const Tier& tier, int64_t raw_start, uint32_t raw_interval,
-                     std::span<const RawSeries> raw);
+                     std::span<const RawSeries> raw, Batch* batch = nullptr);
 
 // Pre-aggregated buckets for one series (imported rollups): n, min, avg,
 // max at `interval` seconds per bucket from `start`; buckets with n <= 0 are
@@ -118,7 +150,8 @@ struct BucketSeries {
 // mergeBuckets): input buckets are combined into tier buckets (n summed,
 // n-weighted avg, min of mins, max of maxes); tier buckets that receive
 // input are replaced, others kept. `interval` must divide tier.interval.
-Result<> merge_buckets(Scratch& s, const std::string& root, const Tier& tier, std::span<const BucketSeries> in);
+Result<> merge_buckets(Scratch& s, const std::string& root, const Tier& tier, std::span<const BucketSeries> in,
+                       Batch* batch = nullptr);
 
 // ------------------------------------------------------------------ queries
 

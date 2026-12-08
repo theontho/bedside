@@ -1,6 +1,7 @@
 #include "store.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -147,6 +148,113 @@ int read_chunk(const char *dir, int64_t start, buf_t *out) {
     return read_file(p, (size_t)256 << 20, out);
 }
 
+/* ------------------------------------------------------------ batch */
+
+void batch_init(batch_t *b, const char *root) {
+    memset(b, 0, sizeof *b);
+    b->root = root;
+}
+
+static void batch_clear(batch_t *b) {
+    for (size_t i = 0; i < b->n; i++) {
+        free(b->v[i].dir);
+        free(b->v[i].name);
+    }
+    b->n = 0;
+}
+
+void batch_free(batch_t *b) {
+    for (size_t i = 0; i < b->n; i++) {
+        char t[1024];
+        if ((size_t)snprintf(t, sizeof t, "%s/.tmp-%s", b->v[i].dir, b->v[i].name) < sizeof t) unlink(t);
+    }
+    batch_clear(b);
+    free(b->v);
+    b->v = NULL;
+    b->cap = 0;
+}
+
+static bool batch_find(const batch_t *b, const char *dir, const char *name) {
+    for (size_t i = 0; i < b->n; i++)
+        if (!strcmp(b->v[i].dir, dir) && !strcmp(b->v[i].name, name)) return true;
+    return false;
+}
+
+int batch_path(const batch_t *b, const char *dir, const char *name, char *out, size_t cap) {
+    int n = batch_find(b, dir, name) ? snprintf(out, cap, "%s/.tmp-%s", dir, name) : snprintf(out, cap, "%s/%s", dir, name);
+    return (size_t)n >= cap ? -ENAMETOOLONG : 0;
+}
+
+int batch_write(batch_t *b, const char *dir, const char *name, const void *p, size_t n) {
+    char tmp[1024];
+    if ((size_t)snprintf(tmp, sizeof tmp, "%s/.tmp-%s", dir, name) >= sizeof tmp) return -ENAMETOOLONG;
+    if (!batch_find(b, dir, name)) {
+        if (b->n == b->cap) {
+            b->cap = b->cap ? b->cap * 2 : 64;
+            b->v = xrealloc(b->v, b->cap * sizeof *b->v);
+        }
+        b->v[b->n++] = (batch_file_t){xstrdup(dir), xstrdup(name)};
+    }
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return -errno;
+    int rc = write_all(fd, p, n);
+    close(fd);
+    return rc;
+}
+
+int batch_flush(batch_t *b) {
+    if (b->n == 0) return 0;
+    char *raw_dir = tier_dir(b->root, "raw");
+    int rc = 0;
+    for (size_t i = 0; i < b->n && rc == 0; i++) {
+        char t[1024];
+        if ((size_t)snprintf(t, sizeof t, "%s/.tmp-%s", b->v[i].dir, b->v[i].name) >= sizeof t) {
+            rc = -ENAMETOOLONG;
+            break;
+        }
+        int fd = open(t, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) {
+            rc = -errno;
+            break;
+        }
+        if (fsync_full(fd) != 0) rc = -errno;
+        close(fd);
+    }
+    if (rc == 0) fsync_dir(b->root); /* tier directories this import created */
+    for (int raw = 0; raw < 2 && rc == 0; raw++) {
+        for (size_t i = 0; i < b->n && rc == 0; i++) {
+            if ((strcmp(b->v[i].dir, raw_dir) == 0) != raw) continue;
+            char t[1024], f[1024];
+            if ((size_t)snprintf(t, sizeof t, "%s/.tmp-%s", b->v[i].dir, b->v[i].name) >= sizeof t ||
+                (size_t)snprintf(f, sizeof f, "%s/%s", b->v[i].dir, b->v[i].name) >= sizeof f)
+                rc = -ENAMETOOLONG;
+            else if (rename(t, f) != 0)
+                rc = -errno;
+        }
+        for (size_t i = 0; i < b->n && rc == 0; i++) {
+            if ((strcmp(b->v[i].dir, raw_dir) == 0) != raw) continue;
+            bool seen = false;
+            for (size_t k = 0; k < i && !seen; k++) seen = !strcmp(b->v[k].dir, b->v[i].dir);
+            if (!seen) fsync_dir(b->v[i].dir);
+        }
+    }
+    free(raw_dir);
+    if (rc == 0) batch_clear(b);
+    return rc;
+}
+
+static int write_chunk(batch_t *batch, const char *dir, const char *name, const void *p, size_t n) {
+    return batch ? batch_write(batch, dir, name, p, n) : write_atomic(dir, name, p, n);
+}
+
+static int read_chunk_in(batch_t *batch, const char *dir, int64_t start, buf_t *out) {
+    if (!batch) return read_chunk(dir, start, out);
+    char name[64], p[1024];
+    snprintf(name, sizeof name, "%lld.vch", (long long)start);
+    int rc = batch_path(batch, dir, name, p, sizeof p);
+    return rc ? rc : read_file(p, (size_t)256 << 20, out);
+}
+
 void preserve_corrupt(const char *dir, int64_t start) {
     char a[1024], b[1024];
     snprintf(a, sizeof a, "%s/%lld.vch", dir, (long long)start);
@@ -216,7 +324,7 @@ static void bucketize(int64_t **cols, size_t slots, int64_t cstart, uint32_t int
 }
 
 int rollup_into(scratch_t *s, const char *root, const tier_t *tier, int64_t raw_start, uint32_t raw_interval,
-                const raw_series_t *raw, size_t nraw, size_t raw_len) {
+                const raw_series_t *raw, size_t nraw, size_t raw_len, batch_t *batch) {
     char *dir = tier_dir(root, tier->name);
     mkdirp(dir);
     int64_t cstart = tier_chunk_start(tier, raw_start);
@@ -224,7 +332,7 @@ int rollup_into(scratch_t *s, const char *root, const tier_t *tier, int64_t raw_
     buf_t old_data = {0};
     chunk_reader_t old;
     bool have_old = false;
-    if (read_chunk(dir, cstart, &old_data) == 0) {
+    if (read_chunk_in(batch, dir, cstart, &old_data) == 0) {
         if (cr_open(&old, old_data.p, old_data.len) != 0) {
             preserve_corrupt(dir, cstart);
         } else if (old.slots != slots || old.interval != tier->interval || old.start != cstart || old.kind != KIND_ROLLUP) {
@@ -272,7 +380,7 @@ int rollup_into(scratch_t *s, const char *root, const tier_t *tier, int64_t raw_
     cw_finish(&w);
     char name[64];
     snprintf(name, sizeof name, "%lld.vch", (long long)cstart);
-    if (rc == 0) rc = write_atomic(dir, name, w.out.p, w.out.len);
+    if (rc == 0) rc = write_chunk(batch, dir, name, w.out.p, w.out.len);
     cw_free(&w);
     free(used);
     free(u);
@@ -320,7 +428,8 @@ static int64_t sat_mul(int64_t a, int64_t b) {
     return r;
 }
 
-int merge_buckets(scratch_t *s, const char *root, const tier_t *tier, const bucket_series_t *in, size_t nin) {
+int merge_buckets(scratch_t *s, const char *root, const tier_t *tier, const bucket_series_t *in, size_t nin,
+                  batch_t *batch) {
     if (nin == 0) return 0;
     char *dir = tier_dir(root, tier->name);
     int rc = mkdirp(dir);
@@ -352,7 +461,7 @@ int merge_buckets(scratch_t *s, const char *root, const tier_t *tier, const buck
         buf_t old_data = {0};
         chunk_reader_t old;
         bool have_old = false;
-        if (read_chunk(dir, cstart, &old_data) == 0) {
+        if (read_chunk_in(batch, dir, cstart, &old_data) == 0) {
             if (cr_open(&old, old_data.p, old_data.len) != 0 || old.slots != slots || old.interval != tier->interval ||
                 old.start != cstart || old.kind != KIND_ROLLUP)
                 preserve_corrupt(dir, cstart);
@@ -387,7 +496,7 @@ int merge_buckets(scratch_t *s, const char *root, const tier_t *tier, const buck
             cw_finish(&w);
             char name[64];
             snprintf(name, sizeof name, "%lld.vch", (long long)cstart);
-            rc = write_atomic(dir, name, w.out.p, w.out.len);
+            rc = write_chunk(batch, dir, name, w.out.p, w.out.len);
         }
         cw_free(&w);
         buf_free(&old_data);

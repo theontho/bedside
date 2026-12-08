@@ -193,6 +193,84 @@ export function readChunk(dir: string, start: number | bigint): Buffer {
   return sys.readFile(`${dir}/${start}.vch`, 256 << 20);
 }
 
+// ---------------------------------------------------------------- batch
+
+/**
+ * Deferred durable writes, for import-host-telemetry (docs/FORMAT.md,
+ * "Durability of import-host-telemetry"; store.zig Batch). A chunk written
+ * through a batch goes to its temp file .tmp-<name> with no sync and is not
+ * renamed; reads of it through the batch (path) see the temp file. flush()
+ * full-syncs every pending temp file once, then renames the rollup-tier
+ * files and full-syncs their directories, then renames the raw chunks and
+ * full-syncs the raw directory. discard() (without a flush) deletes the
+ * pending temp files.
+ */
+export class Batch {
+  /** Import flushes, at a whole raw hour or a whole source file, once this
+   * many files are pending: about ten days of raw hours with their rollups. */
+  static readonly limit = 256;
+  readonly pending: [string, string][] = [];
+  constructor(readonly root: string) {}
+
+  private static tmp(dir: string, name: string): string {
+    return `${dir}/.tmp-${name}`;
+  }
+
+  private find(dir: string, name: string): boolean {
+    return this.pending.some(([d, n]) => d === dir && n === name);
+  }
+
+  /** The file to read for dir/name: its pending temp file, or itself. */
+  path(dir: string, name: string): string {
+    return this.find(dir, name) ? Batch.tmp(dir, name) : `${dir}/${name}`;
+  }
+
+  write(dir: string, name: string, data: Uint8Array): void {
+    if (!this.find(dir, name)) this.pending.push([dir, name]);
+    const fd = fs.openSync(Batch.tmp(dir, name), "w", 0o600);
+    try {
+      sys.writeAllFd(fd, data);
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  flush(): void {
+    if (this.pending.length === 0) return;
+    const rawDir = tierDir(this.root, "raw");
+    for (const [d, n] of this.pending) {
+      const fd = fs.openSync(Batch.tmp(d, n), "r");
+      try {
+        sys.fsync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    sys.fsyncDir(this.root); // tier directories this import created
+    for (const raw of [false, true]) {
+      for (const [d, n] of this.pending) if ((d === rawDir) === raw) fs.renameSync(Batch.tmp(d, n), `${d}/${n}`);
+      this.pending.forEach(([d], i) => {
+        if ((d === rawDir) === raw && !this.pending.slice(0, i).some(([q]) => q === d)) sys.fsyncDir(d);
+      });
+    }
+    this.pending.length = 0;
+  }
+
+  discard(): void {
+    for (const [d, n] of this.pending) {
+      try {
+        fs.unlinkSync(Batch.tmp(d, n));
+      } catch {}
+    }
+    this.pending.length = 0;
+  }
+}
+
+function writeChunk(batch: Batch | null, dir: string, name: string, data: Uint8Array): void {
+  if (batch) batch.write(dir, name, data);
+  else sys.writeAtomic(dir, name, data);
+}
+
 // ---------------------------------------------------------------- rollups
 
 export interface RawSeries {
@@ -205,10 +283,10 @@ function allocCols(slots: number): Float64Array[] {
   return [new Float64Array(slots), new Float64Array(slots), new Float64Array(slots), new Float64Array(slots)];
 }
 
-function openOld(dir: string, cstart: number, slots: number, tier: Tier): ChunkReader | null {
+function openOld(dir: string, cstart: number, slots: number, tier: Tier, batch: Batch | null): ChunkReader | null {
   let data: Buffer;
   try {
-    data = readChunk(dir, cstart);
+    data = batch ? sys.readFile(batch.path(dir, `${cstart}.vch`), 256 << 20) : readChunk(dir, cstart);
   } catch {
     return null;
   }
@@ -227,12 +305,12 @@ function openOld(dir: string, cstart: number, slots: number, tier: Tier): ChunkR
 }
 
 /** Merge buckets computed from a raw window into the rollup chunk for `tier`. */
-export function rollupInto(scratch: Scratch, root: string, tier: Tier, rawStart: number, rawInterval: number, raw: RawSeries[]): void {
+export function rollupInto(scratch: Scratch, root: string, tier: Tier, rawStart: number, rawInterval: number, raw: RawSeries[], batch: Batch | null = null): void {
   const dir = tierDir(root, tier.name);
   sys.mkdirp(dir);
   const cstart = chunkStart(tier, rawStart);
   const slots = tierSlots(tier);
-  const old = openOld(dir, cstart, slots, tier);
+  const old = openOld(dir, cstart, slots, tier, batch);
   const w = new ChunkWriter(scratch, Kind.rollup, cstart, tier.interval, slots);
   const cols = allocCols(slots);
   const used = new Array<boolean>(raw.length).fill(false);
@@ -272,7 +350,7 @@ export function rollupInto(scratch: Scratch, root: string, tier: Tier, rawStart:
     bucketize(cols, cstart, tier.interval, rs.vals, rawStart, rawInterval, rs.scale, rs.scale);
     w.addSeries(rs.name, rs.scale, cols);
   }
-  sys.writeAtomic(dir, `${cstart}.vch`, w.finish());
+  writeChunk(batch, dir, `${cstart}.vch`, w.finish());
 }
 
 /** Pre-aggregated buckets for one series (e.g. imported rollups). */
@@ -288,7 +366,7 @@ export interface BucketSeries {
 }
 
 /** Merge pre-aggregated buckets into the `tier` chunk(s) they fall in. */
-export function mergeBuckets(scratch: Scratch, root: string, tier: Tier, input: BucketSeries[]): void {
+export function mergeBuckets(scratch: Scratch, root: string, tier: Tier, input: BucketSeries[], batch: Batch | null = null): void {
   if (input.length === 0) return;
   const dir = tierDir(root, tier.name);
   sys.mkdirp(dir);
@@ -306,7 +384,7 @@ export function mergeBuckets(scratch: Scratch, root: string, tier: Tier, input: 
   const hit = new Uint8Array(slots);
   const used = new Array<boolean>(input.length);
   for (let cstart = lo; cstart <= hi; cstart += tier.chunk_secs) {
-    const old = openOld(dir, cstart, slots, tier);
+    const old = openOld(dir, cstart, slots, tier, batch);
     const w = new ChunkWriter(scratch, Kind.rollup, cstart, tier.interval, slots);
     used.fill(false);
     let any = false;
@@ -339,7 +417,7 @@ export function mergeBuckets(scratch: Scratch, root: string, tier: Tier, input: 
       any = true;
     }
     if (!any) continue;
-    sys.writeAtomic(dir, `${cstart}.vch`, w.finish());
+    writeChunk(batch, dir, `${cstart}.vch`, w.finish());
   }
 }
 

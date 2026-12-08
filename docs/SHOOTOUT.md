@@ -501,6 +501,41 @@ sync and a directory sync) at about 9 ms each now dominate, so the earlier impor
 says anything about the ports. First paint, `--dump`, export and summary
 did not change beyond load noise.
 
+### Changed after that (branch import-sync): batched import syncs
+
+Added after the fact; the measurements above are kept as they were.
+`import-host-telemetry` no longer syncs each chunk it writes: chunks go to
+their temp files without syncs, and before the import reports success each
+file it wrote is full-synced once, then renamed, then each directory is
+synced once (docs/FORMAT.md, "Durability of import-host-telemetry"). The
+same archive (one day, 23 raw hours, 77,157 rows), into a new data
+directory per run, median of 5 runs, ms, before and after measured
+interleaved on 7 December about 18:00 (Mac load average 7 to 10); "before"
+is the main build (the installed Swift and Objective-C binaries on the
+Mac were older than main and did not pay for the syncs, so main was built
+for them), "after" the import-sync build:
+
+| port | Mac before | Mac after | gpu-box before | gpu-box after |
+|---|---|---|---|---|
+| Zig | 1712 | 314 | 406 | 370 |
+| Rust | 1294 | 319 | 374 | 374 |
+| C | 1603 | 265 | 314 | 314 |
+| C++ | 1551 | 313 | 341 | 348 |
+| Odin | 1777 | 506 | 1421 | 1490 |
+| Go | 1688 | 385 | 577 | 590 |
+| Nim | 1868 | 496 | 648 | 602 |
+| Swift | 1746 | 774 | 936 | 957 |
+| Objective-C | 1585 | 306 | 420 | 397 |
+| Python | 9514 | 8554 | 15404 | 15266 |
+| TypeScript | 2688 | 1566 | 3224 | 2961 |
+
+On the Mac the compiled imports are back to 0.27 to 0.8 s, close to their
+cost before `F_FULLFSYNC` (0.24 to 0.7 s in the first table): about 30
+full syncs (26 files and 4 directories) instead of about 140, and they
+cost much less than 9 ms each when they come together (the whole import
+added about 30 ms to the 0.28 s Zig took with plain `fsync`). On Linux, where
+`fsync` was already cheap, nothing changed beyond noise.
+
 ### Why C and Objective-C export slowly (profiled 7 December)
 
 Profiled after the main runs, under load (Mac load average about 11, about
@@ -539,6 +574,32 @@ on the Mac and 3.8 s for 4.4 s on gpu-box, where Rust used 0.12 and 0.32 s.
   which C and Objective-C could share) in place of the trial loop. Writing
   `zfmt`'s digits straight into the output buffer instead of a `malloc`'d
   `buf_t` and `out_printf("%s")` would remove most of the remaining 21%.
+- **Applied afterwards (branch smallfix5, 7 December).** `c/src/zigfmt.c`
+  is a C port of the f64 Ryu in Zig's own `std/fmt/float.zig` (MIT), with
+  Zig's decimal layout and rounding and an integer fast path; vitals-objc
+  compiles the same file (`objc/src/VTZigFmt.m`), and C's export writes
+  each cell straight into the output buffer. Export output is byte-identical
+  to before on real data on both hosts. A differential test
+  (`make -C c zigfmt-diff`, 3 to 5 million doubles at six precisions on
+  the Mac and gpu-box) and a direct comparison with Zig's `{d}` and
+  `{d:.0}` to `{d:.4}` on 3 million doubles found one class of
+  difference: at some powers of two the trial loop printed 17 digits where
+  Ryu, like Zig, finds 16 (the round-trip interval is wider above such a
+  value than below), so the new code is the one that matches Zig there.
+  `export --since 1d --csv` against the installed daemons, median of 10
+  runs, old and new binaries interleaved:
+
+  | host | port | before: wall, CPU | after: wall, CPU | MB/s before → after |
+  |---|---|---|---|---|
+  | Mac (load 5 to 8) | C | 1.44 s, 1.09 s | 0.43 s, 0.11 s | 6.6 → 21.9 |
+  | Mac | Objective-C | 1.21 s, 0.83 s | 0.53 s, 0.17 s | 7.4 → 16.8 |
+  | gpu-box (load 17 to 22) | C | 5.71 s, 4.80 s | 1.09 s, 0.30 s | 4.6 → 23.8 |
+  | gpu-box | Objective-C | 5.98 s, 5.06 s | 1.48 s, 0.61 s | 4.1 → 16.6 |
+
+  For comparison, Rust in the same session: 0.48 to 0.52 s wall (0.15 s
+  CPU) on the Mac and 1.3 to 1.5 s (0.5 s CPU) on gpu-box. C and
+  Objective-C exports are now as fast as Rust's, mostly waiting for the
+  daemon.
 
 ## 4. Build, size and dependencies
 

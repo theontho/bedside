@@ -330,7 +330,7 @@ typedef struct {
     if (rc == 0) {
         VTTier ro[2] = {_tiers.m1, _tiers.m15};
         for (int i = 0; i < 2; i++)
-            if (VTRollupInto(_scratch, _root, ro[i], _openStart, _interval, raws, nraw, _slots))
+            if (VTRollupInto(_scratch, _root, ro[i], _openStart, _interval, raws, nraw, _slots, nil))
                 VTErr(@"vitals: rollup %s failed\n", ro[i].name);
     } else {
         VTErr(@"vitals: sealing raw chunk failed: %s\n", strerror(-rc));

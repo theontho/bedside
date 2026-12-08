@@ -41,7 +41,7 @@ ifeq ($(PLAT),mac)
   # the portable /proc-style parsers: the job tracker (VTJobsTracker.m) uses them on macOS too
   SRC += src/linux/VTLinuxParse.m
 endif
-HDR := $(wildcard src/*.h) $(wildcard src/$(PLAT)/*.h)
+HDR := $(wildcard src/*.h) $(wildcard src/$(PLAT)/*.h) ../c/src/zigfmt.h ../c/src/zigfmt.c
 OBJ := $(patsubst src/%.m,build/obj/%.o,$(SRC))
 DOBJ := $(patsubst src/%.m,build/dbg/%.o,$(SRC))
 AOBJ := $(patsubst src/%.m,build/asan/%.o,$(SRC))

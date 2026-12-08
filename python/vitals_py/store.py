@@ -187,6 +187,82 @@ def read_chunk(d: str, start: int) -> bytes:
     return util.read_file(chunk_path(d, start), 256 << 20)
 
 
+# ---------------------------------------------------------------- batch
+
+class Batch:
+    """Deferred durable writes, for import-host-telemetry (docs/FORMAT.md,
+    "Durability of import-host-telemetry"; store.zig Batch). A chunk written
+    through a batch goes to its temp file .tmp-<name> with no sync and is not
+    renamed; reads of it through the batch (path) see the temp file. flush()
+    full-syncs every pending temp file once, then renames the rollup-tier
+    files and full-syncs their directories, then renames the raw chunks and
+    full-syncs the raw directory. discard() (without a flush) deletes the
+    pending temp files."""
+
+    # Import flushes, at a whole raw hour or a whole source file, once this
+    # many files are pending: about ten days of raw hours with their rollups.
+    LIMIT = 256
+
+    def __init__(self, root: str) -> None:
+        self.root = root
+        self.pending: list[tuple[str, str]] = []
+
+    @staticmethod
+    def _tmp(d: str, name: str) -> str:
+        return f"{d}/.tmp-{name}"
+
+    def path(self, d: str, name: str) -> str:
+        """The file to read for d/name: its pending temp file, or itself."""
+        return self._tmp(d, name) if (d, name) in self.pending else f"{d}/{name}"
+
+    def write(self, d: str, name: str, data: bytes | bytearray | memoryview) -> None:
+        if (d, name) not in self.pending:
+            self.pending.append((d, name))
+        fd = os.open(self._tmp(d, name), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o600)
+        try:
+            mv = memoryview(data)
+            off = 0
+            while off < len(mv):
+                off += os.write(fd, mv[off:])
+        finally:
+            os.close(fd)
+
+    def flush(self) -> None:
+        if not self.pending:
+            return
+        raw_dir = tier_dir(self.root, "raw")
+        for d, n in self.pending:
+            fd = os.open(self._tmp(d, n), os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                util.fsync(fd)
+            finally:
+                os.close(fd)
+        util.fsync_dir(self.root)  # tier directories this import created
+        for raw in (False, True):
+            for d, n in self.pending:
+                if (d == raw_dir) == raw:
+                    os.rename(self._tmp(d, n), f"{d}/{n}")
+            for i, (d, _) in enumerate(self.pending):
+                if (d == raw_dir) == raw and all(q != d for q, _ in self.pending[:i]):
+                    util.fsync_dir(d)
+        self.pending.clear()
+
+    def discard(self) -> None:
+        for d, n in self.pending:
+            try:
+                os.unlink(self._tmp(d, n))
+            except OSError:
+                pass
+        self.pending.clear()
+
+
+def _write_chunk(batch: Batch | None, d: str, name: str, data: bytes | bytearray | memoryview) -> None:
+    if batch is not None:
+        batch.write(d, name, data)
+    else:
+        util.write_atomic(d, name, data)
+
+
 def preserve_corrupt(d: str, start: int) -> None:
     try:
         os.rename(chunk_path(d, start), f"{d}/{start}.vch.bad")
@@ -214,9 +290,12 @@ class RawSeries:
     vals: Sequence[int]
 
 
-def _open_old(d: str, cstart: int, tier: Tier) -> ChunkReader | None:
+def _open_old(d: str, cstart: int, tier: Tier, batch: Batch | None) -> ChunkReader | None:
     try:
-        data = read_chunk(d, cstart)
+        if batch is not None:
+            data = util.read_file(batch.path(d, f"{cstart}.vch"), 256 << 20)
+        else:
+            data = read_chunk(d, cstart)
     except OSError:
         return None
     try:
@@ -264,13 +343,14 @@ def _bucketize(cols: list[list[int]], cstart: int, interval: int, vals: Sequence
         cmax[b_i] = rescale(hi, from_scale, to_scale)
 
 
-def rollup_into(root: str, tier: Tier, raw_start: int, raw_interval: int, raw: Sequence[RawSeries]) -> None:
+def rollup_into(root: str, tier: Tier, raw_start: int, raw_interval: int, raw: Sequence[RawSeries],
+                batch: Batch | None = None) -> None:
     """Merge buckets from a raw window into the tier chunk; rewrite it atomically."""
     d = tier_dir(root, tier.name)
     util.mkdirp(d)
     cstart = tier.chunk_start(raw_start)
     slots = tier.slots()
-    old = _open_old(d, cstart, tier)
+    old = _open_old(d, cstart, tier, batch)
     w = ChunkWriter(ROLLUP, cstart, tier.interval, slots)
     used = [False] * len(raw)
     if old is not None:
@@ -299,7 +379,7 @@ def rollup_into(root: str, tier: Tier, raw_start: int, raw_interval: int, raw: S
         cols = [[MISSING] * slots for _ in range(4)]
         _bucketize(cols, cstart, tier.interval, rs.vals, raw_start, raw_interval, rs.scale, rs.scale)
         w.add_series(rs.name, rs.scale, cols)
-    util.write_atomic(d, f"{cstart}.vch", w.finish())
+    _write_chunk(batch, d, f"{cstart}.vch", w.finish())
 
 
 @dataclass
@@ -345,7 +425,7 @@ def _combine(cols: list[list[int]], cstart: int, interval: int, bs: BucketSeries
     return touched
 
 
-def merge_buckets(root: str, tier: Tier, inp: Sequence[BucketSeries]) -> None:
+def merge_buckets(root: str, tier: Tier, inp: Sequence[BucketSeries], batch: Batch | None = None) -> None:
     """Fold pre-aggregated buckets into the tier chunks they fall in."""
     if not inp:
         return
@@ -363,7 +443,7 @@ def merge_buckets(root: str, tier: Tier, inp: Sequence[BucketSeries]) -> None:
     slots = tier.slots()
     cstart = lo
     while cstart <= hi:
-        old = _open_old(d, cstart, tier)
+        old = _open_old(d, cstart, tier, batch)
         w = ChunkWriter(ROLLUP, cstart, tier.interval, slots)
         used = [False] * len(inp)
         anyw = False
@@ -394,7 +474,7 @@ def merge_buckets(root: str, tier: Tier, inp: Sequence[BucketSeries]) -> None:
             w.add_series(bs.name, bs.scale, cols)
             anyw = True
         if anyw:
-            util.write_atomic(d, f"{cstart}.vch", w.finish())
+            _write_chunk(batch, d, f"{cstart}.vch", w.finish())
         cstart += tier.chunk_secs
 
 

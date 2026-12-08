@@ -2314,6 +2314,162 @@ No new difference: the only non-timing ones are Go's `--listen`, as
 before. Go's gpu-box `hostile-client-answers` difference from the
 shootout run (empty job key) did not appear this time.
 
+## Fixes on branch smallfix5 (7 December 2026: C and Objective-C export speed, a Go test flake)
+
+- **C, Objective-C: shortest float digits by Ryu instead of trial.** `zfmt`
+  / `vt_zfmt` found Zig's `{d}` digits by `snprintf("%.*e", p)` + `strtod`
+  for p = 0, 1, ... (most of export's time, see docs/SHOOTOUT.md §3). New
+  `c/src/zigfmt.c`, a C port of the f64 Ryu in Zig's `std/fmt/float.zig`
+  (MIT; tables copied and checked against their definition) plus Zig's
+  decimal layout and an integer fast path, shared by both ports
+  (`objc/src/VTZigFmt.m` includes it). C's export writes cells straight into
+  the output buffer. Exports are 3 to 5 times faster (Mac C 1.44 → 0.43 s,
+  gpu-box C 5.7 → 1.1 s, Objective-C 1.21 → 0.53 s and 6.0 → 1.5 s).
+- **Behaviour.** `export --since … --until … --csv` against the installed
+  daemons is byte-identical old vs new (both ports, both hosts), and on the
+  Mac new vs vitals-zig against the same daemon. `make -C c zigfmt-diff`
+  compares the new formatter with the old trial loop (kept as
+  `c/tests/zigfmt_ref.h`) on millions of doubles (random bit patterns,
+  subnormals, powers of 2 and 10 and neighbours, 2^53 ± k, ties at each
+  precision, -0, NaN, inf) at `{d}` and `{d:.0}` to `{d:.4}`: 0 failures on
+  5 M (Mac, libSystem) and 3 M (gpu-box, glibc). The only differences are
+  at some powers of two where the old loop printed 17 digits and Ryu finds
+  16 (the round-trip interval is wider above the value); a Zig program
+  printing the same 3 M doubles at all six precisions matched the new code
+  byte for byte, so these were small Zig-parity bugs of the old code. A
+  20,000-value version runs in `make test`.
+- **Go: `TestMouseNeverKeys` "esc then p" flake.** Cause: the test aged the
+  held ESC with `keyPendNs -= 2 * escJoinNs` (100 ms) on the
+  process-relative `sys.MonoNs()` clock; the test runs about 100 ms after
+  the test binary starts, so the subtraction wrapped the unsigned clock,
+  the ESC looked fresh, and `p` was read as alt+p. It always shows with
+  `-count` (otherwise the cached pass is reported). The other reads in that
+  test also depended on less than 50 ms passing between calls. Fix:
+  `App.keyClock` (nil = `sys.MonoNs`) times the held ESC and the test uses a
+  fake clock that it advances; the code path is otherwise unchanged. On
+  main: 5 of 6 `-count=5` runs failed on the Mac; with the fix
+  `-count=50` passes on the Mac (6 runs focused, 1 whole package), gpu-box
+  and lin-nas (3 focused, 1 whole package each).
+
+### Verification
+
+- c: `make test` 131 tests, 0 failed (Mac, gpu-box, lin-nas). objc: `make
+  test` Mac 121 tests, gpu-box 130, 0 failed checks. go: `go vet` and `go
+  test ./...` pass on Mac and gpu-box (and lin-nas).
+- `parity/run.sh --only cli,dump,keys vitals-zig <new vitals-c, vitals-objc, vitals-go>`:
+
+```
+Mac
+check             | vitals-zig       | vitals-c         | vitals-objc      | vitals-go
+------------------+------------------+------------------+------------------+-----------------
+cli               | identical        | identical        | identical        | differs 1/26
+dump-fake-btop    | identical        | identical        | identical        | identical
+dump-fake-classic | identical        | identical        | identical        | identical
+dump-fake-jobs    | identical        | identical        | identical        | identical
+dump-fake-fleet   | identical        | identical        | identical        | identical
+keys: shift-right | ok               | ok               | ok               | ok
+keys: F1          | ok               | ok               | ok               | ok
+keys: F2          | ok               | ok               | ok               | ok
+
+gpu-box: the same, except cli differs 1/26 for vitals-c, vitals-objc and vitals-go
+```
+
+  Every `cli` difference is `summary --since 1d --json` with the window
+  ending a second later (timing, as in earlier runs); the export cases are
+  identical. No new differences.
+
+Installed on mac, lin-big-omarchy and lin-omarchy (vitals-c, vitals-objc,
+vitals-go; services restarted; lin-omarchy's vitals-objc is the gpu-box
+build, as it has no GNUstep).
+
+## Fixes on branch import-sync (7 December 2026, Zig then all ports)
+
+After zig-sync-frame, `import-host-telemetry` wrote every chunk with a
+file `F_FULLFSYNC` and a directory `F_FULLFSYNC` (for each imported hour a
+raw chunk plus rewrites of its day's 1m and week's 15m rollup), about 140
+full syncs per imported day on the Mac: Zig 0.28 s became 1.56 s.
+
+**Rule (Zig `store.Batch`, copied to all eleven).** The import writes
+through a batch. A chunk is written to `.tmp-<name>` with no sync and is
+not renamed; a later read of a pending chunk (a rollup rewritten the next
+hour, or the raw "already have this hour" check) goes to its temp file. A
+flush full-syncs every pending temp file once, full-syncs the data
+directory (tier directories the import created), renames the `1m` and
+`15m` files and full-syncs those directories, then renames the raw chunks
+and full-syncs `raw/`. The import flushes before it prints its summary
+and exits 0, and also, at a whole raw hour or a whole source file, once 256
+files are pending (about ten days of raw hours with their rollups: it
+bounds the temp files, the batch's memory and what a crash can lose; a
+per-day flush would full-sync the same 1m and 15m files again every day).
+On an error the pending temp files are deleted. The daemon's WAL and
+chunk syncs are unchanged (`rollupInto`/`mergeBuckets` take an optional
+batch; the daemon passes none).
+
+**Crash safety.** No rename happens before its file's data is synced, so a
+crash before a flush leaves the store exactly as after the previous flush
+(plus `.tmp-*` files, which readers ignore and a re-import overwrites).
+Rollups are renamed and synced before raw chunks, so a crash inside a
+flush can leave rollups that already include raw hours whose raw chunks
+are missing, never a raw chunk without its rollups. Running the import
+again then writes those raw hours and the same rollup buckets again
+(`rollupInto` and `mergeBuckets` replace the buckets they get, so it is
+idempotent), and skips the hours it finds in `raw/`. Before this change a
+crash between an hour's raw chunk and its rollups left that hour out of
+the rollups for good, because a re-import skips hours it already has.
+Documented in docs/FORMAT.md ("Durability of import-host-telemetry"),
+which also now names the temp file correctly (`.tmp-<name>`, not
+`name.tmp`).
+
+**Tests.** A unit test in every port: a batch changes nothing on disk
+until a flush (the temp file exists, the chunk does not), a batch dropped
+without a flush leaves no temp file, two hours rolled up through a batch
+leave one pending file per tier, and after the flush the 1m and 15m files
+are byte-identical to the same hours written without a batch.
+`tools/import-crash.py BIN ARCHIVE WORK [N]` imports the shootout day
+once, then N times killing the import with SIGKILL at moments spread over
+its run time; after each kill `fsck` must exit 0 and a re-import must give
+exactly the clean import's chunk files. Every port passed on the Mac
+(8 to 16 kills each, some inside a flush: rollups renamed, raw still
+temp) and on gpu-box (10 kills each; Python on the Mac only).
+
+**Output.** For every port, the shootout day imported by the port and by
+the new Zig gives identical stdout and identical chunk files (Mac).
+`cpp/tests/compare-import.py` (random valid and mutated archives and CSV
+files, several files per corpus) against the new Zig: 40 corpora each (15
+for Python), all identical, on the Mac and on gpu-box.
+
+**Unit tests**, Mac and gpu-box, all ports: pass. Exception: Go's
+`TestMouseNeverKeys` failed once on the Mac (the known flaky test, see
+zig-sync-frame; it passed on gpu-box). mypy --strict clean (uvx), `bun run
+typecheck` clean, `cargo clippy` no new warnings. On gpu-box TypeScript
+ran its tests through the compiled executable with `BUN_BE_BUN=1`.
+
+**Import time** (shootout archive, median of 5, ms, before = main build,
+after = this branch, interleaved runs; details in docs/SHOOTOUT.md §3):
+Mac Zig 1712 to 314, Rust 1294 to 319, C 1603 to 265, C++ 1551 to 313,
+Odin 1777 to 506, Go 1688 to 385, Nim 1868 to 496, Swift 1746 to 774,
+Objective-C 1585 to 306, Python 9514 to 8554, TypeScript 2688 to 1566;
+gpu-box unchanged within noise (Zig 406 to 370, Rust 374 to 374). Note:
+the Swift and Objective-C binaries installed on the Mac before this branch
+were older than main (734 and 276 ms: no full syncs), so main was built to
+measure them.
+
+Installed on the Mac, gpu-box and nas (all eleven; gpu-box built
+natively, the same binaries copied to nas; daemons restarted, all
+running).
+
+### Re-run (`parity/run.sh --only cli,nodaemon`, all eleven installed from import-sync, reference = installed vitals-zig from import-sync)
+
+The harness has no import group; `cli` covers `fsck` and the store read
+paths, and the import itself was checked with `compare-import.py` above.
+
+| check | Mac | gpu-box |
+|---|---|---|
+| `cli` | Rust, C, C++ identical; the others 1/26 to 3/26: `summary --since 1d` (`--json`) windows that end a second later | Rust identical; the others 1/26 to 3/26, the same `summary` timing cases |
+| `nodaemon-dump`, `nodaemon-pty` | identical / ok | identical / ok |
+
+No new difference.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

@@ -69,6 +69,29 @@ NSData *_Nullable VTReadChunk(NSString *dir, int64_t start);
 void VTPreserveCorrupt(NSString *dir, int64_t start);
 NSUInteger VTApplyRetention(NSString *root, VTTier t, int64_t now);
 
+// ------------------------------------------------------------ batch
+
+// Deferred durable writes, for import-host-telemetry (docs/FORMAT.md,
+// "Durability of import-host-telemetry"; store.zig Batch). A chunk written
+// through a batch goes to its temp file .tmp-<name> with no sync and is not
+// renamed; reads of it through the batch (pathForDir:name:) see the temp
+// file. -flush full-syncs every pending temp file once, then renames the
+// rollup-tier files and full-syncs their directories, then renames the raw
+// chunks and full-syncs the raw directory. -discard (without a flush)
+// deletes the pending temp files.
+// Import flushes, at a whole raw hour or a whole source file, once this many
+// files are pending: about ten days of raw hours with their rollups.
+#define VT_BATCH_LIMIT 256
+@interface VTBatch : NSObject
+- (instancetype)initWithRoot:(NSString *)root;
+@property(nonatomic, readonly) NSUInteger pendingCount;
+// The file to read for dir/name: its pending temp file, or itself.
+- (NSString *)pathForDir:(NSString *)dir name:(NSString *)name;
+- (int)writeDir:(NSString *)dir name:(NSString *)name data:(NSData *)data; // 0 or -errno
+- (int)flush;                                                              // 0 or -errno
+- (void)discard;
+@end
+
 // ------------------------------------------------------------ rollups
 
 typedef struct {
@@ -78,9 +101,10 @@ typedef struct {
     const int64_t *vals;
 } VTRawSeries;
 
-// Merge the buckets of a raw window into the rollup chunk of `tier`. 0 or -errno/-1.
+// Merge the buckets of a raw window into the rollup chunk of `tier`, through
+// `batch` when not nil. 0 or -errno/-1.
 int VTRollupInto(VTScratch *s, NSString *root, VTTier tier, int64_t rawStart, uint32_t rawInterval,
-                 const VTRawSeries *raw, size_t nraw, size_t rawLen);
+                 const VTRawSeries *raw, size_t nraw, size_t rawLen, VTBatch *_Nullable batch);
 int64_t VTRescale(int64_t v, uint32_t from, uint32_t to);
 
 // Pre-aggregated buckets for one series (e.g. imported rollups): n, min, avg
@@ -99,7 +123,7 @@ typedef struct {
 // input buckets are combined into tier buckets (n summed, n-weighted avg,
 // min of mins, max of maxes); tier buckets that receive input are replaced,
 // others kept. 0, or -errno when a chunk cannot be written.
-int VTMergeBuckets(VTScratch *s, NSString *root, VTTier tier, const VTBucketSeries *in, size_t nin);
+int VTMergeBuckets(VTScratch *s, NSString *root, VTTier tier, const VTBucketSeries *in, size_t nin, VTBatch *_Nullable batch);
 
 // ------------------------------------------------------------ queries
 

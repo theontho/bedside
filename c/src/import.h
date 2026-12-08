@@ -5,6 +5,7 @@
 #define VITALS_IMPORT_H
 
 #include "config.h"
+#include "store.h"
 
 typedef struct {
     str_t *specs;
@@ -41,9 +42,9 @@ typedef struct {
 } import_stats_t;
 
 /* NULL, or the name of the error that stops the import. */
-const char *import_raw(config_t *cfg, scratch_t *s, const table_t *t, int64_t now, import_stats_t *st);
+const char *import_raw(config_t *cfg, scratch_t *s, const table_t *t, int64_t now, import_stats_t *st, batch_t *batch);
 const char *import_buckets(config_t *cfg, scratch_t *s, const table_t *t, const tier_t *const *targets, size_t ntargets,
-                           int64_t now, import_stats_t *st);
+                           int64_t now, import_stats_t *st, batch_t *batch);
 
 int cmd_import_host_telemetry(config_t *cfg, const char *dir);
 

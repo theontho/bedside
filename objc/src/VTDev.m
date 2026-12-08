@@ -75,8 +75,8 @@ int VTDevRebuildRollups(VTConfig *cfg, NSString *src, NSString *dst) {
             }
             size_t nraw = rawData.length / sizeof(VTRawSeries);
             VTTiers tiers = cfg.tiers;
-            VTRollupInto(s, dst, tiers.m1, cr.start, cr.interval, rawData.bytes, nraw, cr.slots);
-            VTRollupInto(s, dst, tiers.m15, cr.start, cr.interval, rawData.bytes, nraw, cr.slots);
+            VTRollupInto(s, dst, tiers.m1, cr.start, cr.interval, rawData.bytes, nraw, cr.slots, nil);
+            VTRollupInto(s, dst, tiers.m15, cr.start, cr.interval, rawData.bytes, nraw, cr.slots, nil);
             done++;
         }
     }

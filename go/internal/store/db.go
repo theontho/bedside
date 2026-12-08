@@ -414,7 +414,7 @@ func (db *Db) SealOpen() error {
 		return err
 	}
 	for _, tier := range db.Tiers.Rollups() {
-		if err := RollupInto(&db.scratch, db.Root, tier, db.OpenStart, db.Interval, raws); err != nil {
+		if err := RollupInto(&db.scratch, db.Root, tier, db.OpenStart, db.Interval, raws, nil); err != nil {
 			sys.Eprintf("vitals: rollup %s failed: %v\n", tier.Name, err)
 		}
 	}

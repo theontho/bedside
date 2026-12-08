@@ -1,0 +1,12 @@
+port,mac_installed_bytes,mac_runtime_needed,linux_installed_bytes,linux_stripped_bytes,linux_shared_libs,linux_runtime_needed,third_party_deps
+zig,1415032,"libSystem, CoreFoundation, IOKit, libobjc (system)",1779184,1779168,"libc, libpthread, libdl",none,0
+rs,1187744,"libSystem, CoreFoundation, IOKit, libiconv (system)",1597112,1597104,"libc, libm, libgcc_s",none,1 (libc crate)
+c,432584,"libSystem, CoreFoundation, IOKit (system)",516320,516320,"libc, libm",none,0
+cpp,952072,"libSystem, libc++, CoreFoundation, IOKit (system)",1494792,1494792,"libc, libm, libstdc++, libgcc_s",none,0
+odin,1535528,"libSystem, CoreFoundation, IOKit, Foundation (system)",2094128,1981304,"libc, libm",none,0
+go,4567314,"libSystem, libresolv, CoreFoundation, IOKit (system)",5414328,4966328,"libc, libresolv, libpthread, libdl (cgo for NVML)",none,0
+nim,954632,"libSystem, CoreFoundation, IOKit (system)",1553624,1553624,"libc, libm",none,0
+swift,1577312,"libSystem, Foundation, libobjc, 7 Swift runtime dylibs in /usr/lib/swift (system)",8736760,8736760,"libc, libm, libstdc++, libgcc_s (Swift runtime linked statically)","none (installed stripped after fixes4; 17,793,008 bytes unstripped in the main runs)",0
+objc,593496,"libSystem, Foundation, libobjc, CoreFoundation, IOKit (system)",903528,903528,"libgnustep-base 1.31 + libobjc2 4.6 (shipped, 5.5 MB) plus libffi, gmp, curl, zlib, libstdc++ and curl's TLS/HTTP stack (33 shared libraries in all)",GNUstep Base + libobjc2 (built from source),0 (GNUstep runtime)
+py,2113536,"Python 3.15 interpreter (Homebrew, ~86 MB)",2105344,,"python3 (system 3.14)",Python >= 3.14 interpreter,0
+ts,316101,"bundle 316 KB run by a pinned bun 1.3.13 (63 MB)",102140224,102140224,"libc, libm, libpthread, libdl",none (Bun runtime inside the 102 MB executable),0 runtime (2 dev: typescript and @types/bun)

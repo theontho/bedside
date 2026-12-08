@@ -9,6 +9,7 @@ import (
 
 	"vitals/internal/codec"
 	"vitals/internal/series"
+	"vitals/internal/sys"
 )
 
 func TestChunkRoundTripAndCRC(t *testing.T) {
@@ -63,8 +64,8 @@ func TestRollupsAndQueries(t *testing.T) {
 	for i := range vals {
 		vals[i] = int64(i)
 	}
-	RollupInto(&s, root, tiers.M1, day, 1, []RawSeries{{"x", 1, vals}})
-	RollupInto(&s, root, tiers.M15, day, 1, []RawSeries{{"x", 1, vals}})
+	RollupInto(&s, root, tiers.M1, day, 1, []RawSeries{{"x", 1, vals}}, nil)
+	RollupInto(&s, root, tiers.M15, day, 1, []RawSeries{{"x", 1, vals}}, nil)
 	for i := range vals {
 		if i < 600 {
 			vals[i] = Missing
@@ -72,7 +73,7 @@ func TestRollupsAndQueries(t *testing.T) {
 			vals[i] = 50
 		}
 	}
-	RollupInto(&s, root, tiers.M1, day+3600, 1, []RawSeries{{"x", 1, vals}, {"y", 10, vals}})
+	RollupInto(&s, root, tiers.M1, day+3600, 1, []RawSeries{{"x", 1, vals}, {"y", 10, vals}}, nil)
 	res := NewResult([]string{"x", "y", "z"}, day, day+7200, 60, "1m")
 	QueryFiles(root, tiers.M1, res)
 	x := res.Find("x")
@@ -119,6 +120,59 @@ func TestPickTier(t *testing.T) {
 	}
 }
 
+func TestBatchChangesNothingUntilFlush(t *testing.T) {
+	root, ref := t.TempDir(), t.TempDir()
+	var s codec.Scratch
+	tiers := DefaultTiers()
+	day := int64(1_796_515_200)
+	vals := make([]int64, 3600)
+	for i := range vals {
+		vals[i] = int64(i)
+	}
+	raw := []RawSeries{{"x", 1, vals}}
+	for k := int64(0); k < 2; k++ {
+		RollupInto(&s, ref, tiers.M1, day+k*3600, 1, raw, nil)
+		RollupInto(&s, ref, tiers.M15, day+k*3600, 1, raw, nil)
+	}
+	m1 := TierDir(root, "1m")
+	final, tmp := ChunkPath(m1, day), m1+"/.tmp-"+ChunkName(day)
+	// dropped without a flush: no chunk, no temp file left
+	b := NewBatch(root)
+	if err := RollupInto(&s, root, tiers.M1, day, 1, raw, b); err != nil {
+		t.Fatal(err)
+	}
+	if sys.Exists(final) || !sys.Exists(tmp) {
+		t.Fatal("written before a flush")
+	}
+	b.Discard()
+	if sys.Exists(tmp) {
+		t.Fatal("temp file left")
+	}
+	b = NewBatch(root)
+	for k := int64(0); k < 2; k++ {
+		if err := RollupInto(&s, root, tiers.M1, day+k*3600, 1, raw, b); err != nil {
+			t.Fatal(err)
+		}
+		if err := RollupInto(&s, root, tiers.M15, day+k*3600, 1, raw, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(b.Pending) != 2 || sys.Exists(final) { // one file per tier, rewritten
+		t.Fatal("pending", b.Pending)
+	}
+	if err := b.Flush(); err != nil || len(b.Pending) != 0 {
+		t.Fatal("flush", err)
+	}
+	for _, tier := range []Tier{tiers.M1, tiers.M15} {
+		cs := tier.ChunkStart(day)
+		got, e1 := ReadChunk(TierDir(root, tier.Name), cs)
+		want, e2 := ReadChunk(TierDir(ref, tier.Name), cs)
+		if e1 != nil || e2 != nil || string(got) != string(want) {
+			t.Fatal("flushed chunk differs", tier.Name)
+		}
+	}
+}
+
 func TestMergeBuckets(t *testing.T) {
 	root := t.TempDir()
 	var s codec.Scratch
@@ -129,7 +183,7 @@ func TestMergeBuckets(t *testing.T) {
 		n[i], mn[i], av[i], mx[i] = 60, int64(i), int64(10+i), int64(100+i)
 	}
 	n[5] = 0
-	MergeBuckets(&s, root, tiers.M15, []BucketSeries{{"cpu", 10, start, 60, n, mn, av, mx}})
+	MergeBuckets(&s, root, tiers.M15, []BucketSeries{{"cpu", 10, start, 60, n, mn, av, mx}}, nil)
 	res := NewResult([]string{"cpu"}, start, start+1800, 900, "15m")
 	QueryFiles(root, tiers.M15, res)
 	a := res.Find("cpu").Aggs

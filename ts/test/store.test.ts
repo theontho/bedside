@@ -35,6 +35,43 @@ test("chunk round trip and crc", () => {
   expect(() => store.ChunkReader.open(data)).toThrow();
 });
 
+test("a batch changes nothing until flush, then renames everything", () => {
+  const root = tmp("batch");
+  const ref = tmp("batchref");
+  const s = new Scratch();
+  const tiers = store.defaultTiers();
+  const day = 1_796_515_200;
+  const raw = [{ name: "x", scale: 1, vals: Array.from({ length: 3600 }, (_, i) => i) }];
+  for (let k = 0; k < 2; k++) {
+    store.rollupInto(s, ref, tiers.m1, day + k * 3600, 1, raw);
+    store.rollupInto(s, ref, tiers.m15, day + k * 3600, 1, raw);
+  }
+  const final = `${root}/1m/${day}.vch`;
+  const tmpf = `${root}/1m/.tmp-${day}.vch`;
+  // dropped without a flush: no chunk, no temp file left
+  let b = new store.Batch(root);
+  store.rollupInto(s, root, tiers.m1, day, 1, raw, b);
+  expect(fs.existsSync(final)).toBe(false);
+  expect(fs.existsSync(tmpf)).toBe(true);
+  b.discard();
+  expect(fs.existsSync(tmpf)).toBe(false);
+  b = new store.Batch(root);
+  for (let k = 0; k < 2; k++) {
+    store.rollupInto(s, root, tiers.m1, day + k * 3600, 1, raw, b);
+    store.rollupInto(s, root, tiers.m15, day + k * 3600, 1, raw, b);
+  }
+  expect(b.pending.length).toBe(2); // one file per tier, rewritten
+  expect(fs.existsSync(final)).toBe(false);
+  b.flush();
+  expect(b.pending.length).toBe(0);
+  for (const tier of [tiers.m1, tiers.m15]) {
+    const cs = store.chunkStart(tier, day);
+    expect(Buffer.compare(store.readChunk(store.tierDir(root, tier.name), cs), store.readChunk(store.tierDir(ref, tier.name), cs))).toBe(0);
+  }
+  fs.rmSync(root, { recursive: true });
+  fs.rmSync(ref, { recursive: true });
+});
+
 test("rollups merge hours and queries read them", () => {
   const root = tmp("rollup");
   const s = new Scratch();

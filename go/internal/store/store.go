@@ -292,8 +292,8 @@ func cols4(slots uint32) [4][]int64 {
 	return [4][]int64{buf[:s], buf[s : 2*s], buf[2*s : 3*s], buf[3*s:]}
 }
 
-func openOld(dir string, cstart int64, tier Tier) *ChunkReader {
-	data, err := ReadChunk(dir, cstart)
+func openOld(dir string, cstart int64, tier Tier, batch *Batch) *ChunkReader {
+	data, err := readChunkIn(batch, dir, cstart)
 	if err != nil {
 		return nil
 	}
@@ -310,15 +310,15 @@ func openOld(dir string, cstart int64, tier Tier) *ChunkReader {
 }
 
 // RollupInto merges buckets computed from a raw window into the rollup
-// chunk for tier, rewriting it atomically.
-func RollupInto(scratch *codec.Scratch, root string, tier Tier, rawStart int64, rawInterval uint32, raw []RawSeries) error {
+// chunk for tier, rewriting it atomically (through batch when not nil).
+func RollupInto(scratch *codec.Scratch, root string, tier Tier, rawStart int64, rawInterval uint32, raw []RawSeries, batch *Batch) error {
 	dir := TierDir(root, tier.Name)
 	if err := sys.Mkdirp(dir); err != nil {
 		return err
 	}
 	cstart := tier.ChunkStart(rawStart)
 	slots := tier.Slots()
-	old := openOld(dir, cstart, tier)
+	old := openOld(dir, cstart, tier, batch)
 	w := NewChunkWriter(scratch, KindRollup, cstart, tier.Interval, slots)
 	cols := cols4(slots)
 	var u []uint64
@@ -361,7 +361,7 @@ func RollupInto(scratch *codec.Scratch, root string, tier Tier, rawStart int64, 
 			return err
 		}
 	}
-	return sys.WriteAtomic(dir, ChunkName(cstart), w.Finish())
+	return writeChunk(batch, dir, ChunkName(cstart), w.Finish())
 }
 
 // BucketSeries is pre-aggregated buckets for one series (e.g. imported
@@ -376,7 +376,7 @@ type BucketSeries struct {
 
 // MergeBuckets folds pre-aggregated buckets into the tier chunk(s) they fall
 // in, replacing tier buckets that receive input.
-func MergeBuckets(scratch *codec.Scratch, root string, tier Tier, in []BucketSeries) error {
+func MergeBuckets(scratch *codec.Scratch, root string, tier Tier, in []BucketSeries, batch *Batch) error {
 	if len(in) == 0 {
 		return nil
 	}
@@ -402,7 +402,7 @@ func MergeBuckets(scratch *codec.Scratch, root string, tier Tier, in []BucketSer
 	var u []uint64
 	used := make([]bool, len(in))
 	for cstart := lo; cstart <= hi; cstart += int64(tier.ChunkSecs) {
-		old := openOld(dir, cstart, tier)
+		old := openOld(dir, cstart, tier, batch)
 		w := NewChunkWriter(scratch, KindRollup, cstart, tier.Interval, slots)
 		clear(used)
 		any := false
@@ -447,7 +447,7 @@ func MergeBuckets(scratch *codec.Scratch, root string, tier Tier, in []BucketSer
 		if !any {
 			continue
 		}
-		if err := sys.WriteAtomic(dir, ChunkName(cstart), w.Finish()); err != nil {
+		if err := writeChunk(batch, dir, ChunkName(cstart), w.Finish()); err != nil {
 			return err
 		}
 	}

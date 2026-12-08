@@ -2,6 +2,7 @@
 #include "store.hpp"
 
 #include <algorithm>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace vitals {
@@ -206,8 +207,71 @@ void bucketize(std::span<int64_t> const cols[4], size_t slots, int64_t cstart, u
 
 }  // namespace
 
+// ------------------------------------------------------------------ batch
+
+Batch::~Batch() {
+    for (const auto& [d, n] : pending_) ::unlink((d + "/.tmp-" + n).c_str());
+}
+
+bool Batch::find(const std::string& dir, const std::string& name) const {
+    return std::ranges::find(pending_, std::pair{dir, name}) != pending_.end();
+}
+
+std::string Batch::path(const std::string& dir, const std::string& name) const {
+    return find(dir, name) ? dir + "/.tmp-" + name : dir + "/" + name;
+}
+
+Result<> Batch::write(const std::string& dir, const std::string& name, std::string_view data) {
+    if (!find(dir, name)) pending_.emplace_back(dir, name);
+    const std::string tmp = dir + "/.tmp-" + name;
+    Fd fd = open_fd(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (!fd) return fail_errno(tmp);
+    return write_all(fd.get(), data);
+}
+
+Result<> Batch::flush() {
+    if (pending_.empty()) return {};
+    const std::string raw_dir = tier_dir(root_, "raw");
+    for (const auto& [d, n] : pending_) {
+        const std::string tmp = d + "/.tmp-" + n;
+        Fd fd = open_fd(tmp, O_RDONLY);
+        if (!fd) return fail_errno(tmp);
+        if (fsync_full(fd.get()) != 0) return fail_errno("fsync " + tmp);
+    }
+    fsync_dir(root_);  // tier directories this import created
+    for (bool raw : {false, true}) {
+        for (const auto& [d, n] : pending_) {
+            if ((d == raw_dir) != raw) continue;
+            const std::string fin = d + "/" + n;
+            if (::rename((d + "/.tmp-" + n).c_str(), fin.c_str()) != 0) return fail_errno("rename " + fin);
+        }
+        for (size_t i = 0; i < pending_.size(); i++) {
+            const std::string& d = pending_[i].first;
+            if ((d == raw_dir) != raw) continue;
+            bool seen = false;
+            for (size_t k = 0; k < i && !seen; k++) seen = pending_[k].first == d;
+            if (!seen) fsync_dir(d);
+        }
+    }
+    pending_.clear();
+    return {};
+}
+
+namespace {
+
+Result<> write_chunk(Batch* batch, const std::string& dir, const std::string& name, std::string_view data) {
+    return batch ? batch->write(dir, name, data) : write_atomic(dir, name, data);
+}
+
+Result<std::string> read_chunk_in(Batch* batch, const std::string& dir, int64_t start) {
+    if (!batch) return read_chunk(dir, start);
+    return read_file(batch->path(dir, std::format("{}.vch", start)), size_t{256} << 20);
+}
+
+}  // namespace
+
 Result<> rollup_into(Scratch& s, const std::string& root, const Tier& tier, int64_t raw_start, uint32_t raw_interval,
-                     std::span<const RawSeries> raw) {
+                     std::span<const RawSeries> raw, Batch* batch) {
     if (!sane_time(raw_start) || raw_interval == 0) return fail("BadRange");
     const std::string dir = tier_dir(root, tier.name);
     (void)mkdirp(dir);
@@ -215,7 +279,7 @@ Result<> rollup_into(Scratch& s, const std::string& root, const Tier& tier, int6
     const uint32_t slots = tier.slots();
     std::string old_data;
     std::optional<ChunkReader> old;
-    if (auto d = read_chunk(dir, cstart)) {
+    if (auto d = read_chunk_in(batch, dir, cstart)) {
         old_data = std::move(*d);
         auto cr = ChunkReader::open(old_data);
         if (!cr || cr->slots != slots || cr->interval != tier.interval || cr->start != cstart || cr->kind != ChunkKind::Rollup)
@@ -253,7 +317,7 @@ Result<> rollup_into(Scratch& s, const std::string& root, const Tier& tier, int6
     }
     std::string bytes = w.finish();
     if (!rc) return rc;
-    return write_atomic(dir, std::format("{}.vch", cstart), bytes);
+    return write_chunk(batch, dir, std::format("{}.vch", cstart), bytes);
 }
 
 namespace {
@@ -292,7 +356,8 @@ bool combine(std::span<int64_t> const cols[4], std::vector<double>& sums, std::v
 
 }  // namespace
 
-Result<> merge_buckets(Scratch& s, const std::string& root, const Tier& tier, std::span<const BucketSeries> in) {
+Result<> merge_buckets(Scratch& s, const std::string& root, const Tier& tier, std::span<const BucketSeries> in,
+                       Batch* batch) {
     if (in.empty()) return {};
     const std::string dir = tier_dir(root, tier.name);
     if (auto r = mkdirp(dir); !r) return r;
@@ -314,7 +379,7 @@ Result<> merge_buckets(Scratch& s, const std::string& root, const Tier& tier, st
     for (int64_t cstart = lo; cstart <= hi; cstart += tier.chunk_secs) {
         std::string old_data;
         std::optional<ChunkReader> old;
-        if (auto d = read_chunk(dir, cstart)) {
+        if (auto d = read_chunk_in(batch, dir, cstart)) {
             old_data = std::move(*d);
             auto cr = ChunkReader::open(old_data);
             if (!cr || cr->slots != slots || cr->interval != tier.interval || cr->start != cstart || cr->kind != ChunkKind::Rollup)
@@ -345,7 +410,7 @@ Result<> merge_buckets(Scratch& s, const std::string& root, const Tier& tier, st
             any = true;
         }
         if (!any) continue;
-        if (auto r = write_atomic(dir, std::format("{}.vch", cstart), w.finish()); !r) return r;
+        if (auto r = write_chunk(batch, dir, std::format("{}.vch", cstart), w.finish()); !r) return r;
     }
     return {};
 }
