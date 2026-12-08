@@ -347,7 +347,7 @@ pub const Daemon = struct {
         d.db.sync_every_ns = @as(u64, cfg.fsync_seconds) * std.time.ns_per_s;
         d.col = try collect.Collector.init(gpa, &d.reg);
         if (cfg.plug.url.len > 0) d.plug = plug_mod.Plug.init(gpa, cfg.plug, &d.reg) catch null;
-        if (sys.is_linux and cfg.jobs) d.jobs = try jobs_mod.Tracker.init(gpa, cfg, &d.col);
+        if (cfg.jobs) d.jobs = try jobs_mod.Tracker.init(gpa, cfg, &d.col);
     }
 
     pub fn deinit(d: *Daemon) void {

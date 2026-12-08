@@ -56,7 +56,7 @@ when its whole span is older than `now - retention`.
   1m/<start>.vch             1-minute rollup chunks
   15m/<start>.vch            15-minute rollup chunks
   *.vch.bad                  chunks that failed to decode, moved aside (never read)
-  jobs/<day_start>.vjs       per-job series blocks (Linux, agent-coord)
+  jobs/<day_start>.vjs       per-job series blocks (agent-coord leases)
   jobs/YYYY-MM.jsonl         per-job summaries, one JSON object per line
   jobs/live.state            accumulators of running jobs (text)
 ```
@@ -194,7 +194,7 @@ sealed (written as a raw chunk, rolled up) unless that chunk file already
 exists, in which case the WAL is discarded. When an hour ends the open chunk
 is sealed and the WAL restarts with a new `H` record.
 
-## Job files (Linux, `jobs/`)
+## Job files (`jobs/`)
 
 ### `<day_start>.vjs`: series blocks
 
@@ -205,7 +205,8 @@ one job:
 
 ```
 varint+bytes lease id     (e.g. "L37498"; may be empty)
-varint+bytes unit         (cgroup leaf name, e.g. "agent-coord-L37498-1234.scope")
+varint+bytes unit         (Linux: cgroup leaf name, e.g. "agent-coord-L37498-1234.scope";
+                          macOS: the lease's launchd unit, else "pid-<root pid>")
 i64          block start  (Unix seconds, multiple of the interval)
 u32          interval     (2)
 u32          slots        (150)
@@ -216,28 +217,56 @@ nseries times: varint+bytes name, varint scale, one encoded column of `slots` sl
 Job series (scale in parentheses): `cpu` cores used (100), `cpu.sys` (100),
 `mem` memory.current MiB (1), `io.r`/`io.w` KiB/s (1, 2 significant
 digits), `psi.cpu`/`psi.mem`/`psi.io` % of time stalled (1), `vram` MiB (1),
-`sm` % SM utilization (1), `w` apportioned watts (10).
+`sm` % SM utilization (1), `w` apportioned watts (10). On macOS `mem` is the
+process tree's phys_footprint, `io.*` its disk bytes, `w` its measured
+energy (`ri_energy_nj`), and the `psi.*`, `vram` and `sm` series have no
+data.
 
 ### `YYYY-MM.jsonl`: summaries
 
-One JSON object per finished job, appended when its cgroup disappears (UTC
-month of the end time). Fields: `v` (1), `lease`, `unit`, `label`, `as`
+One JSON object per finished job, appended when its cgroup (macOS: its
+process tree, or its lease) disappears (UTC month of the end time). Fields: `v` (1), `lease`, `unit`, `label`, `as`
 (requester), `repo`, `locks` (comma-separated), `start`, `end`, `wall` (s),
 `res_cores`, `res_mem` (bytes) — the reservation from agent-coord —
 `cpu_user_s`, `cpu_sys_s` (cgroup lifetime), `cpu_seen_s` (observed by
 vitals), `cores_avg`, `cores_p95`, `cores_max`, `mem_peak`, `mem_avg`
 (bytes), `io_r`, `io_w` (bytes), `psi_cpu_s`, `psi_mem_s`, `psi_io_s`
 (stalled seconds), `vram_peak` (bytes), `sm_avg` (%), `gpu_active_s`,
-`e_cpu_wh`, `e_gpu_wh`, `e_wh` (apportioned energy).
+`e_cpu_wh`, `e_gpu_wh`, `e_wh` (apportioned energy). A field that the host
+cannot measure is `null`: on macOS `psi_cpu_s`, `psi_mem_s`, `psi_io_s`,
+`vram_peak`, `sm_avg` and `gpu_active_s`.
 
-Energy apportioning: CPU package energy over each 2 s tick is split by each
-job's share of busy CPU time; GPU energy is split by per-process SM
+Energy apportioning (Linux): CPU package energy over each 2 s tick is split
+by each job's share of busy CPU time; GPU energy is split by per-process SM
 utilization (NVML, mapped pid → cgroup), or evenly among jobs holding the
 `gpu` lock when no utilization is reported.
 
+macOS (no cgroups): a job is a lease of agent-coord's `state.json` with a
+`pid` (`run`, `hold --pid`, and `--pidfile`/`--unit` leases, whose pid
+agent-coord keeps current; a lease without a pid is not tracked). Every 2 s
+the daemon takes one process table snapshot (`sysctl KERN_PROC_ALL`), walks
+each lease's descendants by parent pid and sums `proc_pid_rusage`
+(`RUSAGE_INFO_V6`, V4 before macOS 14, then without energy): user and
+system CPU time, `phys_footprint` (the same memory figure agent-coord
+reports as `mem_used`), disk bytes read and written, and `ri_energy_nj`
+(`e_cpu_wh`; `e_gpu_wh` is 0). The totals are monotonic: a process that
+leaves the tree stops adding. CPU of children that exit between samples is
+counted exactly when a tree member reaps them (the reaper's
+`ri_child_user/system_time` grows by their total; the part already counted
+is subtracted). Disk bytes and energy have no child totals, so a child's
+use after its last sample, and all of a child that lived less than one
+tick, is not counted (an undercount for jobs of many short processes).
+`cpu_user_s`/`cpu_sys_s` cover the tree since its root started, unless the
+root is older than the grant (`hold --pid` of a shell): then they count
+from when vitals first saw it. When the lease's pid changes (a restarted
+unit), the job follows the new tree and keeps its totals. GPU per process
+is not tracked: IOAccelerator's per-client `AppUsage` GPU time is readable
+(about 1.4 ms for 80 clients) but undocumented and lost when a Metal device
+closes.
+
 ### `live.state`
 
-Text, one line per running job:
+Text, one line per running job (macOS: the same with its unit name):
 `unit start e_cpu_j e_gpu_j cores_max mem_peak vram_peak sm_sum sm_n gpu_active_s`,
 so a daemon restart keeps accumulated energy and peaks.
 

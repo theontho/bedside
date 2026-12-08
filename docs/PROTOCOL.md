@@ -49,7 +49,7 @@ Limits:
 | `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
 | `q`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `R` |
 | `j`  | jobs        | i64 since (0 = live jobs only) | `J` |
-| `k`  | job series  | str16 key (lease id such as `L123`, or cgroup unit name) | `R` (tier `job`) |
+| `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `R` (tier `job`) |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
 
@@ -175,8 +175,10 @@ values than the directory has entries; missing trailing values are `NONE`.
 in [FORMAT.md](FORMAT.md#yyyy-mmjsonl-summaries)). `live` holds running jobs
 with the same fields except `end`, plus `"now"`: an object of the latest
 value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
-`sm` %, `w` watts, `psi.*` %), and `"spark"`: the last 60 `cpu` readings
-(cores, oldest first, `null` = none).
+`sm` %, `w` watts, `psi.*` %; a series without a value is left out), and
+`"spark"`: the last 60 `cpu` readings (cores, oldest first, `null` = none).
+A numeric field the host cannot measure is `null` (macOS: the pressure and
+GPU fields); clients treat it as unavailable ("n/a"), not as an error.
 
 ## Info keys
 
@@ -202,7 +204,7 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
-| `jobs` | `1` | per-job tracking is active |
+| `jobs` | `1` | per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees) |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |

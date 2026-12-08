@@ -1,12 +1,19 @@
-//! Per-job tracking for agent-coord leases (Linux, cgroup v2).
+//! Per-job tracking for agent-coord leases.
 //!
-//! Every 2 s: discover agent-coord job cgroups under the user manager
-//! (`agent-coord-<lease>-<pid>.scope` and the leases' `run_unit`/`unit`
-//! services), map them to lease id, label and requester from agent-coord's
-//! state.json (read-only), and sample cpu.stat, memory.current/peak, io.stat,
-//! pressure and NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in 5-minute
-//! blocks; a summary line goes to jobs/<YYYY-MM>.jsonl when the job ends.
-//! See docs/FORMAT.md ("Job files").
+//! Linux (cgroup v2), every 2 s: discover agent-coord job cgroups under the
+//! user manager (`agent-coord-<lease>-<pid>.scope` and the leases'
+//! `run_unit`/`unit` services), map them to lease id, label and requester from
+//! agent-coord's state.json (read-only), and sample cpu.stat,
+//! memory.current/peak, io.stat, pressure and NVML per-process VRAM/SM.
+//!
+//! macOS (no cgroups), every 2 s: read state.json when it changed, take one
+//! process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's
+//! process tree from its `pid`, summing proc_pid_rusage: CPU time (own plus
+//! reaped children), phys_footprint, disk bytes and ri_energy_nj. Pressure and
+//! GPU fields are unavailable there (null in the JSON, series absent).
+//!
+//! Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
+//! jobs/<YYYY-MM>.jsonl when the job ends. See docs/FORMAT.md ("Job files").
 const std = @import("std");
 const sys = @import("sys.zig");
 const codec = @import("codec.zig");
@@ -16,6 +23,7 @@ const config = @import("config.zig");
 const collect = @import("collect.zig");
 const nvml_mod = @import("nvml.zig");
 const c = sys.c;
+const darwin = if (sys.is_macos) @import("darwin.zig") else struct {};
 const Allocator = std.mem.Allocator;
 const MISSING = codec.MISSING;
 
@@ -63,6 +71,7 @@ const Str = struct {
 
 pub const Lease = struct {
     id: Str = .{},
+    pid: i64 = 0, // macOS: root of the job's process tree (0: none)
     agent: Str = .{},
     label: Str = .{},
     repo: Str = .{},
@@ -120,11 +129,267 @@ const Job = struct {
     spark: [60]f32 = @splat(std.math.nan(f32)), // cores, last 2 minutes
     spark_head: usize = 0,
     alive: bool = true,
+    // macOS: the lease's process tree
+    tree: ?*Tree = null,
+    tree_root: i32 = 0,
+    tree_start: u64 = 0, // the root's start time (µs), 0 until seen
+    life_base: [2]u64 = .{ 0, 0 }, // tree CPU (ns) from before the grant
+    // energy counter (nJ) at the previous tick (macOS, measured)
+    prev_e: ?u64 = null,
 
     fn clearBlock(j: *Job, start: i64) void {
         j.block_start = start;
         for (&j.block) |*col| @memset(col, std.math.minInt(i32));
         j.block_used = false;
+    }
+};
+
+// ---------------------------------------------------------------- macOS process trees
+
+/// One process of the system process table (macOS KERN_PROC_ALL).
+pub const ProcEntry = struct { pid: i32, ppid: i32, start_us: u64 };
+
+/// Cumulative counters of one process (proc_pid_rusage): CPU in ns (own and
+/// of its reaped children), disk bytes, energy nJ, and its footprint now.
+pub const Usage = struct {
+    u: u64 = 0,
+    s: u64 = 0,
+    cu: u64 = 0,
+    cs: u64 = 0,
+    rd: u64 = 0,
+    wr: u64 = 0,
+    e: u64 = 0,
+    mem: u64 = 0,
+    has_e: bool = false,
+};
+
+const Member = struct {
+    pid: i32,
+    ppid: i32,
+    start_us: u64,
+    use: Usage = .{},
+    // CPU already counted for vanished children that the parent's reaped
+    // child time has not absorbed yet
+    cred_u: u64 = 0,
+    cred_s: u64 = 0,
+    read_ok: bool = false,
+};
+
+pub const max_members = 4096;
+
+/// A lease's process tree: its members at the last tick and monotonic totals.
+///
+/// CPU is exact for processes reaped inside the tree: a vanished member's
+/// last counted time becomes a credit of its parent that offsets the jump of
+/// the parent's child time when it reaps it. Disk bytes and energy are own
+/// counters only: a child's activity after its last sample (and all of a
+/// child that lived less than one 2 s tick) is not counted. Processes that
+/// leave the tree (reparented to launchd) stop counting.
+pub const Tree = struct {
+    members: std.ArrayList(Member) = .empty,
+    next: std.ArrayList(Member) = .empty,
+    u: u64 = 0,
+    s: u64 = 0,
+    rd: u64 = 0,
+    wr: u64 = 0,
+    e: u64 = 0,
+    mem: u64 = 0,
+    has_e: bool = false,
+
+    pub fn deinit(tr: *Tree, gpa: Allocator) void {
+        tr.members.deinit(gpa);
+        tr.next.deinit(gpa);
+    }
+
+    /// The member with `pid` in `list` (sorted by pid).
+    fn byPid(list: []Member, pid: i32) ?*Member {
+        var lo: usize = 0;
+        var hi: usize = list.len;
+        while (lo < hi) {
+            const mid = (lo + hi) / 2;
+            if (list[mid].pid < pid) lo = mid + 1 else hi = mid;
+        }
+        return if (lo < list.len and list[lo].pid == pid) &list[lo] else null;
+    }
+
+    fn findIn(list: []Member, pid: i32, start_us: u64) ?*Member {
+        const m = byPid(list, pid) orelse return null;
+        return if (m.start_us == start_us) m else null;
+    }
+
+    /// Walk the tree of `root` in `procs` (sorted by ppid, then pid) and add
+    /// what its members used since the last call. `reader.read(pid)` gives a
+    /// process's counters or null when it cannot be read. False: the root
+    /// is gone (or its pid now names another process).
+    pub fn sample(tr: *Tree, gpa: Allocator, procs: []const ProcEntry, root: i32, root_start_us: u64, reader: anytype) !bool {
+        var root_e: ?ProcEntry = null;
+        for (procs) |p| if (p.pid == root) {
+            root_e = p;
+            break;
+        };
+        const re = root_e orelse return false;
+        if (re.start_us != root_start_us) return false;
+        tr.next.clearRetainingCapacity();
+        try tr.next.append(gpa, .{ .pid = re.pid, .ppid = re.ppid, .start_us = re.start_us });
+        // breadth of the walk: members are appended in visit order
+        var k: usize = 0;
+        while (k < tr.next.items.len) : (k += 1) {
+            const pid = tr.next.items[k].pid;
+            // children: the run of entries whose ppid is pid
+            var lo: usize = 0;
+            var hi: usize = procs.len;
+            while (lo < hi) {
+                const mid = (lo + hi) / 2;
+                if (procs[mid].ppid < pid) lo = mid + 1 else hi = mid;
+            }
+            var i = lo;
+            while (i < procs.len and procs[i].ppid == pid) : (i += 1) {
+                const ch = procs[i];
+                if (ch.pid == pid or ch.pid <= 0) continue;
+                if (tr.next.items.len >= max_members) break;
+                try tr.next.append(gpa, .{ .pid = ch.pid, .ppid = ch.ppid, .start_us = ch.start_us });
+            }
+        }
+        std.sort.pdq(Member, tr.next.items, {}, struct {
+            fn lt(_: void, a: Member, b: Member) bool {
+                return a.pid < b.pid;
+            }
+        }.lt);
+        for (tr.next.items) |*m| {
+            if (reader.read(m.pid)) |u| {
+                m.use = u;
+                m.read_ok = true;
+            } else if (findIn(tr.members.items, m.pid, m.start_us)) |o| {
+                // unreadable now: keep the last counters
+                m.use = o.use;
+                m.use.mem = 0;
+            }
+        }
+        // members that vanished: their counted CPU goes to the parent's credit
+        for (tr.members.items) |*o| {
+            if (findIn(tr.next.items, o.pid, o.start_us) != null) continue;
+            if (byPid(tr.next.items, o.ppid)) |p| {
+                p.cred_u +|= o.use.u +| o.use.cu +| o.cred_u;
+                p.cred_s +|= o.use.s +| o.use.cs +| o.cred_s;
+            }
+        }
+        var mem: u64 = 0;
+        var has_e = false;
+        for (tr.next.items) |*m| {
+            const o: Member = if (findIn(tr.members.items, m.pid, m.start_us)) |x| x.* else .{ .pid = m.pid, .ppid = m.ppid, .start_us = m.start_us };
+            var dcu = m.use.cu -| o.use.cu;
+            var cred = o.cred_u +| m.cred_u;
+            var take = @min(dcu, cred);
+            dcu -= take;
+            m.cred_u = cred - take;
+            tr.u +|= (m.use.u -| o.use.u) +| dcu;
+            var dcs = m.use.cs -| o.use.cs;
+            cred = o.cred_s +| m.cred_s;
+            take = @min(dcs, cred);
+            dcs -= take;
+            m.cred_s = cred - take;
+            tr.s +|= (m.use.s -| o.use.s) +| dcs;
+            tr.rd +|= m.use.rd -| o.use.rd;
+            tr.wr +|= m.use.wr -| o.use.wr;
+            tr.e +|= m.use.e -| o.use.e;
+            if (m.read_ok) mem +|= m.use.mem;
+            has_e = has_e or m.use.has_e;
+        }
+        tr.mem = mem;
+        tr.has_e = has_e;
+        std.mem.swap(std.ArrayList(Member), &tr.members, &tr.next);
+        return true;
+    }
+};
+
+/// The process table (macOS): one KERN_PROC_ALL snapshot, sorted by ppid.
+const ProcTable = struct {
+    raw: std.ArrayList(u8) = .empty,
+    procs: std.ArrayList(ProcEntry) = .empty,
+
+    fn has(pt: *const ProcTable, pid: i32) bool {
+        for (pt.procs.items) |p| if (p.pid == pid) return true;
+        return false;
+    }
+
+    fn deinit(pt: *ProcTable, gpa: Allocator) void {
+        pt.raw.deinit(gpa);
+        pt.procs.deinit(gpa);
+    }
+
+    // struct kinfo_proc (LP64, arm64 and x86_64): 648 bytes; kp_proc.p_starttime
+    // (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560
+    const kp_size = 648;
+
+    fn load(pt: *ProcTable, gpa: Allocator) bool {
+        if (comptime !sys.is_macos) return false;
+        pt.procs.clearRetainingCapacity();
+        var mib = [_]c_int{ 1, 14, 0 }; // CTL_KERN, KERN_PROC, KERN_PROC_ALL
+        var tries: usize = 0;
+        while (tries < 4) : (tries += 1) {
+            var need: usize = 0;
+            if (pt.raw.items.len < 64 * kp_size) {
+                if (darwin.sysctl(&mib, 3, null, &need, null, 0) != 0) return false;
+                pt.raw.resize(gpa, need + need / 4 + 16 * kp_size) catch return false;
+            }
+            var len: usize = pt.raw.items.len;
+            if (darwin.sysctl(&mib, 3, pt.raw.items.ptr, &len, null, 0) != 0) {
+                // ENOMEM: the table grew past the buffer
+                need = 0;
+                if (darwin.sysctl(&mib, 3, null, &need, null, 0) != 0) return false;
+                pt.raw.resize(gpa, @max(need + need / 4, pt.raw.items.len * 2)) catch return false;
+                continue;
+            }
+            const n = len / kp_size;
+            pt.procs.ensureTotalCapacity(gpa, n) catch return false;
+            for (0..n) |i| {
+                const r = pt.raw.items[i * kp_size ..][0..kp_size];
+                const sec = std.mem.readInt(i64, r[0..8], .little);
+                const usec = std.mem.readInt(i32, r[8..12], .little);
+                const start: u64 = @as(u64, @intCast(@max(sec, 0))) * 1_000_000 + @as(u64, @intCast(@max(usec, 0)));
+                pt.procs.appendAssumeCapacity(.{
+                    .pid = std.mem.readInt(i32, r[40..44], .little),
+                    .ppid = std.mem.readInt(i32, r[560..564], .little),
+                    .start_us = start,
+                });
+            }
+            std.sort.pdq(ProcEntry, pt.procs.items, {}, struct {
+                fn lt(_: void, a: ProcEntry, b: ProcEntry) bool {
+                    return if (a.ppid != b.ppid) a.ppid < b.ppid else a.pid < b.pid;
+                }
+            }.lt);
+            return true;
+        }
+        return false;
+    }
+};
+
+/// proc_pid_rusage reader (macOS): v6 for energy, v4 before macOS 14.
+const RusageReader = struct {
+    tb_num: u64 = 1,
+    tb_den: u64 = 1,
+    v6_ok: bool = false,
+    pub fn read(r: *RusageReader, pid: i32) ?Usage {
+        if (comptime !sys.is_macos) return null;
+        var ri: darwin.RusageV6 = undefined;
+        var v6 = true;
+        if (darwin.proc_pid_rusage(pid, 6, &ri) != 0) {
+            v6 = false;
+            if (r.v6_ok or darwin.proc_pid_rusage(pid, 4, &ri) != 0) return null;
+        }
+        if (v6) r.v6_ok = true;
+        const f = &ri.f;
+        return .{
+            .u = f[0] *| r.tb_num / r.tb_den,
+            .s = f[1] *| r.tb_num / r.tb_den,
+            .cu = f[10] *| r.tb_num / r.tb_den,
+            .cs = f[11] *| r.tb_num / r.tb_den,
+            .rd = f[16],
+            .wr = f[17],
+            .e = if (v6) f[40] else 0,
+            .mem = f[7],
+            .has_e = v6,
+        };
     }
 };
 
@@ -163,11 +428,22 @@ pub const Tracker = struct {
     procs_buf: []nvml_mod.ProcessInfo,
     putil_buf: []nvml_mod.ProcessUtil,
     restored: bool = false,
+    // macOS process trees
+    table: ProcTable = .{},
+    reader: RusageReader = .{},
 
     pub fn init(gpa: Allocator, cfg: *config.Config, col: *collect.Collector) !Tracker {
         _ = col;
         const dir = try std.fmt.allocPrint(cfg.arena.allocator(), "{s}/jobs", .{cfg.data_dir});
         try sys.mkdirp(dir);
+        var reader = RusageReader{};
+        if (sys.is_macos) {
+            var tb: darwin.TimebaseInfo = .{};
+            if (darwin.mach_timebase_info(&tb) == 0 and tb.denom > 0) {
+                reader.tb_num = tb.numer;
+                reader.tb_den = tb.denom;
+            }
+        }
         return .{
             .gpa = gpa,
             .cfg = cfg,
@@ -175,7 +451,16 @@ pub const Tracker = struct {
             .scratch = codec.Scratch.init(gpa),
             .procs_buf = try gpa.alloc(nvml_mod.ProcessInfo, 256),
             .putil_buf = try gpa.alloc(nvml_mod.ProcessUtil, 256),
+            .reader = reader,
         };
+    }
+
+    fn destroyJob(t: *Tracker, j: *Job) void {
+        if (j.tree) |tr| {
+            tr.deinit(t.gpa);
+            t.gpa.destroy(tr);
+        }
+        t.gpa.destroy(j);
     }
 
     pub fn deinit(t: *Tracker) void {
@@ -183,10 +468,11 @@ pub const Tracker = struct {
         for (t.jobs.items) |j| {
             t.flushBlock(j);
             t.closeJob(j);
-            t.gpa.destroy(j);
+            t.destroyJob(j);
         }
         t.jobs.deinit(t.gpa);
         t.leases.deinit(t.gpa);
+        t.table.deinit(t.gpa);
         t.scratch.deinit();
         t.gpa.free(t.procs_buf);
         t.gpa.free(t.putil_buf);
@@ -218,6 +504,8 @@ pub const Tracker = struct {
             l.id.set(jstr(o.get("id")));
             l.agent.set(jstr(o.get("agent")));
             l.label.set(jstr(o.get("label")));
+            const pid = jnum(o.get("pid"));
+            l.pid = if (pid >= 1 and pid <= std.math.maxInt(i32)) @intFromFloat(pid) else 0;
             l.repo.set(jstr(o.get("repo")));
             l.run_unit.set(jstr(o.get("run_unit")));
             l.unit.set(jstr(o.get("unit")));
@@ -362,6 +650,15 @@ pub const Tracker = struct {
         if (@mod(now, interval) != 0) return;
         if (!t.restored) t.restored = true;
         var pt = cpuNs();
+        if (sys.is_macos) {
+            t.acc_busy_us = 0;
+            t.acc_pkg_j = 0;
+            t.acc_pkg_known = false;
+            t.acc_gpu_j = @splat(0);
+            t.tickTrees(now, &pt);
+            t.endTick(now, &pt);
+            return;
+        }
         t.refreshLeases(false);
         mark(0, &pt);
         t.discover(now);
@@ -411,17 +708,22 @@ pub const Tracker = struct {
         t.acc_pkg_j = 0;
         t.acc_pkg_known = false;
         t.acc_gpu_j = @splat(0);
-        // finished jobs: cgroup gone
+        t.endTick(now, &pt);
+    }
+
+    /// Drop finished jobs (summary line), persist and apply retention.
+    fn endTick(t: *Tracker, now: i64, pt: *u64) void {
+        // finished jobs: cgroup (or process tree) gone
         var i: usize = 0;
         while (i < t.jobs.items.len) {
             const j = t.jobs.items[i];
             if (!j.alive and now - j.last_seen > 10) {
                 t.finish(j, now);
                 _ = t.jobs.swapRemove(i);
-                t.gpa.destroy(j);
+                t.destroyJob(j);
             } else i += 1;
         }
-        mark(5, &pt);
+        mark(5, pt);
         if (now - t.last_persist >= 60) {
             t.persist(now);
             t.last_persist = now;
@@ -430,7 +732,128 @@ pub const Tracker = struct {
             t.retention(now);
             t.last_retention = now;
         }
-        mark(4, &pt);
+        mark(4, pt);
+    }
+
+    // ------------------------------------------------------------ macOS trees
+
+    /// Leases with a pid become jobs; each job's process tree is walked in
+    /// one process table snapshot.
+    fn tickTrees(t: *Tracker, now: i64, pt: *u64) void {
+        t.refreshLeases(true);
+        mark(0, pt);
+        for (t.jobs.items) |j| j.alive = false;
+        var want_new = false;
+        for (t.leases.items) |l| {
+            if (l.pid <= 0) continue;
+            const j = t.jobOfLease(l.id.get()) orelse {
+                want_new = true;
+                continue;
+            };
+            if (j.tree_root != l.pid) t.restartTree(j, l);
+            j.alive = true;
+        }
+        var any = want_new;
+        for (t.jobs.items) |j| any = any or j.alive;
+        if (!any) return;
+        if (!t.table.load(t.gpa)) return;
+        mark(1, pt);
+        // a lease becomes a job once its process is seen (a lease whose
+        // process has ended is not tracked again)
+        if (want_new) for (t.leases.items) |l| {
+            if (l.pid <= 0 or t.jobOfLease(l.id.get()) != null) continue;
+            if (t.jobs.items.len >= max_jobs) break;
+            if (!t.table.has(@intCast(l.pid))) continue;
+            t.addTreeJob(l, now) catch {};
+        };
+        const now_ns = sys.monoNs();
+        for (t.jobs.items) |j| {
+            if (!j.alive) continue;
+            t.sampleTree(j, now, now_ns);
+        }
+        mark(2, pt);
+    }
+
+    fn jobOfLease(t: *Tracker, id: []const u8) ?*Job {
+        for (t.jobs.items) |j| if (std.mem.eql(u8, j.lease.id.get(), id)) return j;
+        return null;
+    }
+
+    fn treeUnit(buf: *Str, l: Lease) void {
+        if (l.run_unit.len > 0) return buf.set(l.run_unit.get());
+        if (l.unit.len > 0) return buf.set(l.unit.get());
+        var b: [32]u8 = undefined;
+        buf.set(std.fmt.bufPrint(&b, "pid-{d}", .{l.pid}) catch "pid");
+    }
+
+    fn addTreeJob(t: *Tracker, l: Lease, now: i64) !void {
+        const tr = try t.gpa.create(Tree);
+        tr.* = .{};
+        const j = t.gpa.create(Job) catch |e| {
+            t.gpa.destroy(tr);
+            return e;
+        };
+        j.* = .{ .lease = l, .start = grantTime(l.granted, now), .seen_start = now, .last_seen = now, .tree = tr, .tree_root = @intCast(l.pid) };
+        treeUnit(&j.unit, l);
+        j.clearBlock(now - @mod(now, interval));
+        t.jobs.append(t.gpa, j) catch |e| {
+            t.destroyJob(j);
+            return e;
+        };
+        t.restore(j);
+    }
+
+    /// The lease's pid changed (a restarted unit or pidfile): follow the new
+    /// tree; the job's totals keep counting.
+    fn restartTree(t: *Tracker, j: *Job, l: Lease) void {
+        _ = t;
+        j.tree_root = @intCast(l.pid);
+        j.tree_start = 0;
+        j.tree.?.members.clearRetainingCapacity();
+        treeUnit(&j.unit, l);
+    }
+
+    fn sampleTree(t: *Tracker, j: *Job, now: i64, now_ns: u64) void {
+        const tr = j.tree.?;
+        if (j.tree_start == 0) {
+            for (t.table.procs.items) |p| if (p.pid == j.tree_root) {
+                j.tree_start = p.start_us;
+            };
+            if (j.tree_start == 0) {
+                j.alive = false;
+                return;
+            }
+        }
+        const ok = tr.sample(t.gpa, t.table.procs.items, j.tree_root, j.tree_start, &t.reader) catch false;
+        if (!ok) {
+            j.alive = false;
+            return;
+        }
+        j.last_seen = now;
+        const dt = if (j.prev_ns > 0) @as(f64, @floatFromInt(now_ns - j.prev_ns)) / 1e9 else 0;
+        j.cpu_delta_us = 0;
+        // a root older than the grant (hold --pid of a shell): its earlier
+        // CPU time is not the job's
+        if (j.cpu_base == null) {
+            const root_s: f64 = @as(f64, @floatFromInt(j.tree_start)) / 1e6;
+            if (j.lease.granted > 0 and root_s < j.lease.granted - 2) {
+                j.life_base = .{ tr.u, tr.s };
+            }
+        }
+        const user_us = (tr.u -| j.life_base[0]) / 1000;
+        const sys_us = (tr.s -| j.life_base[1]) / 1000;
+        t.recordCpu(j, now, dt, .{ .usage_us = user_us + sys_us, .user_us = user_us, .system_us = sys_us });
+        t.recordMem(j, now, tr.mem);
+        t.recordIo(j, now, dt, .{ tr.rd, tr.wr });
+        if (tr.has_e) {
+            if (j.prev_e) |e0| if (dt > 0) {
+                const ej = @as(f64, @floatFromInt(tr.e -| e0)) / 1e9;
+                j.e_cpu_j += ej;
+                t.record(j, now, S.w, @intFromFloat(@round(ej / dt * 10)));
+            };
+            j.prev_e = tr.e;
+        }
+        j.prev_ns = now_ns;
     }
 
     fn readFd(fd: c.fd_t, buf: []u8) ?[]const u8 {
@@ -449,40 +872,14 @@ pub const Tracker = struct {
         };
         j.last_seen = now;
         const cs = parse.parseCpuStat(cpu_text);
-        if (j.cpu_base == null) j.cpu_base = cs;
-        if (j.prev_cpu) |p| if (dt > 0) {
-            const d = @as(f64, @floatFromInt(cs.usage_us -| p.usage_us));
-            j.cpu_delta_us = d;
-            const cores = d / 1e6 / dt;
-            t.record(j, now, S.cpu, @intFromFloat(@round(cores * 100)));
-            t.record(j, now, S.cpu_sys, @intFromFloat(@round(@as(f64, @floatFromInt(cs.system_us -| p.system_us)) / 1e6 / dt * 100)));
-            j.cores_max = @max(j.cores_max, cores);
-            const b: usize = @intFromFloat(@min(255, @round(cores * 4)));
-            j.hist[b] += 1;
-            j.spark[j.spark_head] = @floatCast(cores);
-            j.spark_head = (j.spark_head + 1) % j.spark.len;
-        };
-        j.prev_cpu = cs;
-        j.cpu = cs;
+        t.recordCpu(j, now, dt, cs);
         if (readFd(j.fds[1], &buf)) |m| if (parse.parseU64(std.mem.trim(u8, m, " \n"))) |cur| {
-            t.record(j, now, S.mem, @intCast(cur >> 20));
-            j.mem_sum += @floatFromInt(cur);
-            j.mem_n += 1;
-            j.mem_peak = @max(j.mem_peak, cur);
+            t.recordMem(j, now, cur);
         };
         if (readFd(j.fds[2], &buf)) |m| if (parse.parseU64(std.mem.trim(u8, m, " \n"))) |pk| {
             j.mem_peak = @max(j.mem_peak, pk);
         };
-        if (readFd(j.fds[3], &buf)) |m| {
-            const io = parse.parseIoStat(m);
-            if (j.io_base == null) j.io_base = io;
-            if (j.prev_io) |p| if (dt > 0) {
-                t.record(j, now, S.io_r, @intFromFloat(parse.sig(@as(f64, @floatFromInt(io[0] -| p[0])) / 1024 / dt, 2)));
-                t.record(j, now, S.io_w, @intFromFloat(parse.sig(@as(f64, @floatFromInt(io[1] -| p[1])) / 1024 / dt, 2)));
-            };
-            j.prev_io = io;
-            j.io = io;
-        }
+        if (readFd(j.fds[3], &buf)) |m| t.recordIo(j, now, dt, parse.parseIoStat(m));
         for (0..3) |k| {
             const text = readFd(j.fds[4 + k], &buf) orelse continue;
             const ps = parse.parsePressure(text);
@@ -495,6 +892,44 @@ pub const Tracker = struct {
             j.psi_us[k] = v;
         }
         j.prev_ns = now_ns;
+    }
+
+    /// Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline.
+    fn recordCpu(t: *Tracker, j: *Job, now: i64, dt: f64, cs: parse.CpuStat) void {
+        if (j.cpu_base == null) j.cpu_base = cs;
+        if (j.prev_cpu) |p| if (dt > 0) {
+            const du = @as(f64, @floatFromInt(cs.usage_us -| p.usage_us));
+            j.cpu_delta_us = du;
+            const cores = du / 1e6 / dt;
+            t.record(j, now, S.cpu, @intFromFloat(@round(cores * 100)));
+            t.record(j, now, S.cpu_sys, @intFromFloat(@round(@as(f64, @floatFromInt(cs.system_us -| p.system_us)) / 1e6 / dt * 100)));
+            j.cores_max = @max(j.cores_max, cores);
+            const b: usize = @intFromFloat(@min(255, @round(cores * 4)));
+            j.hist[b] += 1;
+            j.spark[j.spark_head] = @floatCast(cores);
+            j.spark_head = (j.spark_head + 1) % j.spark.len;
+        };
+        j.prev_cpu = cs;
+        j.cpu = cs;
+    }
+
+    /// Memory in use now (bytes): the mem series, average and peak.
+    fn recordMem(t: *Tracker, j: *Job, now: i64, cur: u64) void {
+        t.record(j, now, S.mem, @intCast(cur >> 20));
+        j.mem_sum += @floatFromInt(cur);
+        j.mem_n += 1;
+        j.mem_peak = @max(j.mem_peak, cur);
+    }
+
+    /// Cumulative disk bytes read and written: the io.r and io.w series.
+    fn recordIo(t: *Tracker, j: *Job, now: i64, dt: f64, io: [2]u64) void {
+        if (j.io_base == null) j.io_base = io;
+        if (j.prev_io) |p| if (dt > 0) {
+            t.record(j, now, S.io_r, @intFromFloat(parse.sig(@as(f64, @floatFromInt(io[0] -| p[0])) / 1024 / dt, 2)));
+            t.record(j, now, S.io_w, @intFromFloat(parse.sig(@as(f64, @floatFromInt(io[1] -| p[1])) / 1024 / dt, 2)));
+        };
+        j.prev_io = io;
+        j.io = io;
     }
 
     /// Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup.
@@ -964,12 +1399,17 @@ fn commonJson(b: *codec.Buf, j: *const Job, now: i64) !void {
     try kv(b, "mem_avg", "{d:.0}", if (j.mem_n > 0) j.mem_sum / @as(f64, @floatFromInt(j.mem_n)) else 0);
     try kv(b, "io_r", "{d}", j.io[0]);
     try kv(b, "io_w", "{d}", j.io[1]);
-    try kv(b, "psi_cpu_s", "{d:.1}", @as(f64, @floatFromInt(j.psi_us[0])) / 1e6);
-    try kv(b, "psi_mem_s", "{d:.1}", @as(f64, @floatFromInt(j.psi_us[1])) / 1e6);
-    try kv(b, "psi_io_s", "{d:.1}", @as(f64, @floatFromInt(j.psi_us[2])) / 1e6);
-    try kv(b, "vram_peak", "{d}", j.vram_peak);
-    try kv(b, "sm_avg", "{d:.1}", if (j.sm_n > 0) j.sm_sum / @as(f64, @floatFromInt(j.sm_n)) else 0);
-    try kv(b, "gpu_active_s", "{d:.0}", j.gpu_active_s);
+    if (j.tree != null) {
+        // macOS process trees: no pressure, no per-process GPU
+        for ([_][]const u8{ "psi_cpu_s", "psi_mem_s", "psi_io_s", "vram_peak", "sm_avg", "gpu_active_s" }) |k| try kv(b, k, "{s}", "null");
+    } else {
+        try kv(b, "psi_cpu_s", "{d:.1}", @as(f64, @floatFromInt(j.psi_us[0])) / 1e6);
+        try kv(b, "psi_mem_s", "{d:.1}", @as(f64, @floatFromInt(j.psi_us[1])) / 1e6);
+        try kv(b, "psi_io_s", "{d:.1}", @as(f64, @floatFromInt(j.psi_us[2])) / 1e6);
+        try kv(b, "vram_peak", "{d}", j.vram_peak);
+        try kv(b, "sm_avg", "{d:.1}", if (j.sm_n > 0) j.sm_sum / @as(f64, @floatFromInt(j.sm_n)) else 0);
+        try kv(b, "gpu_active_s", "{d:.0}", j.gpu_active_s);
+    }
     try kv(b, "e_cpu_wh", "{d:.3}", j.e_cpu_j / 3600);
     try kv(b, "e_gpu_wh", "{d:.3}", j.e_gpu_j / 3600);
     try kv(b, "e_wh", "{d:.3}", (j.e_cpu_j + j.e_gpu_j) / 3600);
@@ -1222,4 +1662,73 @@ test "readJobSeries skips blocks with absurd start times or scales" {
     var res = try readJobSeries(gpa, dir, "L9", 1_796_000_000);
     defer res.deinit();
     try testing.expect(res.find("cpu").?.aggs.len > 0);
+}
+
+test "process tree: reaped children are counted once, escaped ones stop" {
+    const gpa = testing.allocator;
+    const Fake = struct {
+        u: std.AutoHashMap(i32, Usage),
+        pub fn read(f: *@This(), pid: i32) ?Usage {
+            return f.u.get(pid);
+        }
+    };
+    var f = Fake{ .u = std.AutoHashMap(i32, Usage).init(gpa) };
+    defer f.u.deinit();
+    var tr = Tree{};
+    defer tr.deinit(gpa);
+    const sortP = struct {
+        fn s(p: []ProcEntry) void {
+            std.mem.sort(ProcEntry, p, {}, struct {
+                fn lt(_: void, a: ProcEntry, b: ProcEntry) bool {
+                    return if (a.ppid != b.ppid) a.ppid < b.ppid else a.pid < b.pid;
+                }
+            }.lt);
+        }
+    }.s;
+    // root 10 -> child 11 -> grandchild 12; 99 is unrelated
+    var p1 = [_]ProcEntry{ .{ .pid = 99, .ppid = 1, .start_us = 1 }, .{ .pid = 10, .ppid = 1, .start_us = 5 }, .{ .pid = 11, .ppid = 10, .start_us = 6 }, .{ .pid = 12, .ppid = 11, .start_us = 7 } };
+    sortP(&p1);
+    try f.u.put(99, .{ .u = 1000 });
+    try f.u.put(10, .{ .u = 100, .mem = 1 });
+    try f.u.put(11, .{ .u = 200, .s = 20, .rd = 5, .mem = 2 });
+    try f.u.put(12, .{ .u = 300, .e = 7, .has_e = true, .mem = 4 });
+    try testing.expect(try tr.sample(gpa, &p1, 10, 5, &f));
+    try testing.expectEqual(@as(u64, 600), tr.u);
+    try testing.expectEqual(@as(u64, 7), tr.mem);
+    try testing.expect(tr.has_e);
+    // 12 runs on to 350 and is reaped by 11 (child time 350); 11 adds 10
+    var p2 = [_]ProcEntry{ .{ .pid = 99, .ppid = 1, .start_us = 1 }, .{ .pid = 10, .ppid = 1, .start_us = 5 }, .{ .pid = 11, .ppid = 10, .start_us = 6 } };
+    sortP(&p2);
+    try f.u.put(11, .{ .u = 210, .s = 20, .cu = 350, .rd = 9, .mem = 2 });
+    try testing.expect(try tr.sample(gpa, &p2, 10, 5, &f));
+    // 600 + 10 (11) + the 50 that 12 used after its last sample
+    try testing.expectEqual(@as(u64, 660), tr.u);
+    try testing.expectEqual(@as(u64, 9), tr.rd);
+    try testing.expectEqual(@as(u64, 7), tr.e);
+    // 11 exits (reaped by 10 with child time 210+350), unseen child 13 of 10
+    // lived and was reaped in between (child time +40)
+    var p3 = [_]ProcEntry{ .{ .pid = 10, .ppid = 1, .start_us = 5 }, .{ .pid = 14, .ppid = 1, .start_us = 9 } };
+    sortP(&p3);
+    try f.u.put(10, .{ .u = 100, .cu = 210 + 350 + 40, .mem = 1 });
+    try testing.expect(try tr.sample(gpa, &p3, 10, 5, &f));
+    try testing.expectEqual(@as(u64, 700), tr.u);
+    try testing.expectEqual(@as(u64, 20), tr.s);
+    // a pid reused by another process: the root is gone
+    var p4 = [_]ProcEntry{.{ .pid = 10, .ppid = 1, .start_us = 50 }};
+    try testing.expect(!try tr.sample(gpa, &p4, 10, 5, &f));
+    try testing.expect(!try tr.sample(gpa, p4[0..0], 10, 5, &f));
+}
+
+test "JSON of a macOS tree job has null pressure and GPU fields" {
+    const gpa = testing.allocator;
+    var tr = Tree{};
+    var j = Job{ .lease = .{}, .start = 100, .last_seen = 100, .tree = &tr };
+    var b = codec.Buf.init(gpa);
+    defer b.deinit();
+    try summaryJson(&b, &j, 160);
+    try testing.expect(std.mem.indexOf(u8, b.items(), "\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null,\"sm_avg\":null,\"gpu_active_s\":null,\"e_cpu_wh\"") != null);
+    j.tree = null;
+    b.clear();
+    try summaryJson(&b, &j, 160);
+    try testing.expect(std.mem.indexOf(u8, b.items(), "\"psi_cpu_s\":0.0") != null);
 }
