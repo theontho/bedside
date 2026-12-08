@@ -51,6 +51,9 @@ pub const View = struct {
     cached_at: i64 = 0,
     price: ?f64 = null,
     currency: []const u8 = "$",
+    /// The host is macOS: jobs are process trees (measured energy, no
+    /// pressure or per-process GPU).
+    macos: bool = false,
 
     pub fn init(gpa: std.mem.Allocator) View {
         return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
@@ -188,7 +191,7 @@ pub const View = struct {
     }
 
     /// `tracked`: null while the host's info is unknown, false when its daemon
-    /// does not track agent-coord jobs (e.g. macOS, no cgroups).
+    /// does not track agent-coord jobs (`jobs = false`, or an older daemon).
     pub fn draw(v: *View, s: *term.Screen, host: []const u8, connected: bool, tracked: ?bool) void {
         var y: usize = 0;
         _ = s.text(0, y, host, Style.bold_, s.w);
@@ -210,7 +213,7 @@ pub const View = struct {
             return;
         }
         if (!tracked.?) {
-            _ = s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", Style.dim_, s.w);
+            _ = s.text(0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", Style.dim_, s.w);
             return;
         }
         if (!v.have) {
@@ -273,7 +276,7 @@ pub const View = struct {
                 x += s.text(x, y, g, tui.pctColor(r.sm), w -| x) + 2;
             }
             var wb: [16]u8 = undefined;
-            const pw = std.fmt.bufPrint(&lb, "{s} {d:.1}Wh{s}", .{ tui.wattsStr(&wb, r.watts orelse 0), r.e_wh, v.costStr(r.e_wh) }) catch "";
+            const pw = std.fmt.bufPrint(&lb, "{s} {d:.1}Wh{s}", .{ if (r.watts) |wv| tui.wattsStr(&wb, wv) else "n/a", r.e_wh, v.costStr(r.e_wh) }) catch "";
             if (w > x + pw.len) _ = s.text(w - pw.len, y, pw, Style.fgc(.yellow), pw.len) else _ = s.text(x, y, pw, Style.fgc(.yellow), w -| x);
             y += 1;
         }
@@ -301,7 +304,8 @@ pub const View = struct {
             _ = s.text(name_w + 1, y, line, if (over) Style.fgc(.yellow) else Style.dim_, w -| (name_w + 1));
             y += 1;
         }
-        _ = s.text(0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", Style.dim_, w);
+        const foot = if (v.macos) "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a" else "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM";
+        _ = s.text(0, s.h - 1, foot, Style.dim_, w);
     }
 
     fn costStr(v: *View, wh: f64) []const u8 {

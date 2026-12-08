@@ -16,9 +16,14 @@ third-party dependencies. It has three parts:
 - **`vitals summary | jobs | export | status | fsck`** report on the stored
   data.
 
-On Linux it also tracks [agent-coord](https://github.com/theontho/skill-dump)
-jobs per cgroup: CPU, memory, IO, pressure, GPU memory and utilization, and
-apportioned energy. It compares what each job reserved with what it used.
+It also tracks [agent-coord](https://github.com/theontho/skill-dump) jobs
+and compares what each job reserved with what it used. On Linux it reads
+each job's cgroup: CPU, memory, IO, pressure, GPU memory and utilization,
+and apportioned energy. On macOS, which has no cgroups, it walks each
+lease's process tree: CPU, memory (phys_footprint), disk IO and measured
+energy; pressure and per-process GPU are not available there ("n/a"), and
+the disk IO and energy of children that exit between 2 s samples are
+undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
 
 ```
 gpu-box                                                ↯411W                                               16:26:17
@@ -384,7 +389,7 @@ Measured on the machines it was developed on (details in DEV-NOTES):
 | | CPU (share of one core) | RSS |
 |---|---|---|
 | daemon, Linux (Ryzen 5600X + RTX 3090, heavily loaded) | ≈0.09% (0.13% with job tracking) | 12.8 MB, of which 4.5 MB anonymous |
-| daemon, macOS (M1 Pro, 2 s interval) | ≈0.17% | 11.3 MB |
+| daemon, macOS (M1 Pro, 2 s interval) | ≈0.17% (+0.03 with 3 to 10 agent-coord jobs) | 11.3 MB |
 | TUI against the daemon, Linux | ≈0.03% | 3.1 MB |
 | TUI sampling by itself, Linux | ≈0.27% | 29 MB (NVML loaded in-process) |
 

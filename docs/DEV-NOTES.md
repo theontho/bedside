@@ -84,6 +84,7 @@ minutes. RSS is from `ps`.
 | daemon, gpu-box, with agent-coord job tracking | 1 s, jobs 2 s | 0.13% | 12.7 to 13.4 MB | about 1 ms per job tick |
 | daemon, nas | 1 s | — | — | 674 µs |
 | daemon, mac | 2 s | 0.17% | 11.3 MB | 2.5 ms, of which IOReport is 1.7 ms amortized |
+| daemon, mac, with agent-coord job tracking | 2 s, jobs 2 s | +0.034 points (3 or 10 leases; 0 with none) | | 0.55 to 0.65 ms per job tick, of which the KERN_PROC_ALL snapshot is about 0.5 ms |
 | TUI on the daemon, gpu-box | 1 s | 0.03% | 3.1 MB | |
 | TUI standalone, gpu-box | 1 s | 0.27% | 29.8 MB | |
 
@@ -200,6 +201,25 @@ answer is 1.5 ms; nothing was changed. Sorting by network runs
 saves nothing measurable; a long-running `nettop -L 0` costs far more
 (about 1 s of CPU per sample), and no other source gives per-process
 bytes without nettop's private entitlement.
+
+### macOS job tracking cost
+
+agent-coord leases on macOS are process trees (docs/FORMAT.md, "Job
+files"). Per 2 s tick with jobs (thread CPU, `vitals bench-jobs`, M1 Pro,
+about 1,040 processes): the `sysctl KERN_PROC_ALL` snapshot is 0.5 to 0.55
+ms with cold caches (0.06 ms back to back), shared by all leases; walking
+and reading the trees (`proc_pid_rusage`, about 1 us per process) is 0.03
+ms for 3 small trees and 0.07 ms for 10; state.json is only `stat`ed
+unless it changed. Alternatives measured cold: `proc_listchildpids` costs
+0.12 ms for the first call and about 0.01 ms for each further tree node,
+cheaper for one small tree but not for 10 leases or a build with 100
+processes; `KERN_PROC_UID` saves little (746 of 1,037 processes were the
+user's). The whole daemon over 300 s, side by side: jobs off 0.153% of a
+core, on with no leases 0.150%, with 3 or 10 leases 0.187% (+0.034 points;
+the snapshot is skipped when no lease has a pid). Linux's cgroup tracking
+costs about +0.04. Per-process GPU time from IOAccelerator `AppUsage`
+costs about 1.4 ms per read of 80 clients; it is not used (undocumented,
+and lost when a client closes its Metal device).
 
 ## Storage size
 

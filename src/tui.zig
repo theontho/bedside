@@ -1857,6 +1857,7 @@ pub const App = struct {
         if (app.show_jobs) {
             app.jobs.price = app.info.num("price_per_kwh");
             app.jobs.currency = app.info.get("currency") orelse "$";
+            app.jobs.macos = std.mem.eql(u8, app.info.get("os") orelse "", "macos");
             var lb: [96]u8 = undefined;
             const lm = app.loadingMsg(&lb);
             if (lm != null and app.connecting) {
@@ -1864,7 +1865,7 @@ pub const App = struct {
                 _ = s.text(0, 2, lm.?, Style.dim_, s.w);
                 return;
             }
-            // the daemon advertises job tracking with jobs=1 (Linux cgroups only);
+            // the daemon advertises job tracking with jobs=1 (Linux and macOS);
             // only judge once the host's info has arrived
             const tracked: ?bool = if (app.info.get("host") == null) null else app.info.get("jobs") != null;
             app.jobs.draw(s, app.hostName(), app.conn != null, tracked);
