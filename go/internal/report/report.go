@@ -9,6 +9,7 @@ import (
 	"vitals/internal/codec"
 	"vitals/internal/config"
 	"vitals/internal/energy"
+	"vitals/internal/jobs"
 	"vitals/internal/proto"
 	"vitals/internal/series"
 	"vitals/internal/sys"
@@ -485,7 +486,26 @@ func Jobs(cfg *config.Config, host, since, by string, asJSON bool) error {
 			sys.PadR(bytesStr(r.memPeak)+"/"+res, 15) + " " + sys.PadR(vram, 7) + " " + sys.PadR(sys.ZF(r.gpuS/3600, 1), 6) + " " +
 			sys.PadR(sys.ZF(r.wh, 1)+"Wh", 9) + " " + sys.PadR(cost, 8) + running + "\n")
 	}
+	if len(rows) == 0 {
+		ji, jok := src.Get("jobs")
+		out.Write(noJobsNote(text, ji, jok) + "\n")
+	}
 	return nil
+}
+
+// noJobsNote says why `vitals jobs` lists nothing: tracking off (info jobs=0),
+// agent-coord not installed (the answer's agent_coord is false), or no jobs.
+func noJobsNote(text []byte, jobsInfo string, hasInfo bool) string {
+	if hasInfo && jobsInfo == "0" {
+		return jobs.MsgOff
+	}
+	var v map[string]any
+	if json.Unmarshal(text, &v) == nil {
+		if ac, ok := v["agent_coord"].(bool); ok && !ac {
+			return jobs.MsgNoAgentCoord
+		}
+	}
+	return "no agent-coord jobs in this period"
 }
 
 func dur(sIn float64) string {

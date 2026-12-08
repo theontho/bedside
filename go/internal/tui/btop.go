@@ -2335,7 +2335,7 @@ func netBox(a *App, r Rect) {
 			}
 		}
 		if tsRx.ok || tsTx.ok {
-			t := "tailscale ▼" + rateStr(tsRx.or(0)) + " ▲" + rateStr(tsTx.or(0))
+			t := vpnLabel() + " ▼" + rateStr(tsRx.or(0)) + " ▲" + rateStr(tsTx.or(0))
 			if !bare {
 				tagR(s, r, r.w-1, r.h-1, col, []seg{{t, gtext()}}, true)
 			}

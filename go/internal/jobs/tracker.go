@@ -979,7 +979,12 @@ func (t *Tracker) WriteJSON(out *codec.Buf, since int64) {
 	if since > 0 {
 		AppendSummaries(t.dir, since, out)
 	}
-	out.String("]}")
+	// agent-coord is optional: say whether its state file exists
+	if _, err := os.Stat(t.cfg.AgentCoordDir + "/state.json"); err == nil {
+		out.String(`],"agent_coord":true}`)
+	} else {
+		out.String(`],"agent_coord":false}`)
+	}
 }
 
 // Series returns one job's series (by lease id or unit).

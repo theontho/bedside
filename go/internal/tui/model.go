@@ -88,6 +88,15 @@ func ucut(s string, n int) string {
 	return s[:i]
 }
 
+// vpnLabel is the tailnet interface's traffic label: "vpn" at privacy 2,
+// which hides interface names (and so the VPN product).
+func vpnLabel() string {
+	if privacy >= 2 {
+		return "vpn"
+	}
+	return "tailscale"
+}
+
 // masked is real, or "prefix N" when privacy is at least level.
 func masked(level int, prefix string, n int, real string) string {
 	if privacy < level {

@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 
+	"vitals/internal/jobs"
 	"vitals/internal/sys"
 )
 
@@ -59,6 +60,10 @@ type JobsView struct {
 	price     opt
 	currency  string
 	macos     bool // jobs are process trees: measured energy, no pressure or per-process GPU
+	off       bool // the daemon's config turns job tracking off (info jobs=0)
+	// the answer says agent-coord's state.json is missing (agent_coord false;
+	// an older daemon does not say, and counts as found)
+	noAgentCoord bool
 }
 
 func newJobsView() *JobsView { return &JobsView{currency: "$"} }
@@ -119,6 +124,8 @@ func (v *JobsView) parse(payload []byte) {
 	if !ok {
 		return
 	}
+	ac, isb := m["agent_coord"].(bool)
+	v.noAgentCoord = isb && !ac
 	v.live = fillJobs(v.live[:0], m["live"])
 	v.done = fillJobs(v.done[:0], m["done"])
 	sort.SliceStable(v.done, func(i, j int) bool { return v.done[i].end > v.done[j].end })
@@ -240,7 +247,11 @@ func (v *JobsView) draw(s *Screen, host string, connected bool, tracked int) {
 		return
 	}
 	if tracked == 0 {
-		s.Text(0, y+1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", dimSt, s.W)
+		msg := jobs.MsgOld
+		if v.off {
+			msg = jobs.MsgOff
+		}
+		s.Text(0, y+1, msg, dimSt, s.W)
 		return
 	}
 	if !v.have {
@@ -252,7 +263,11 @@ func (v *JobsView) draw(s *Screen, host string, connected bool, tracked int) {
 	s.Text(2, y, fmt.Sprintf(" running %d ", len(v.live)), bold, w)
 	y++
 	if len(v.live) == 0 {
-		s.Text(0, y, "no agent-coord jobs running", dimSt, w)
+		msg := "no agent-coord jobs running"
+		if v.noAgentCoord {
+			msg = jobs.MsgNoAgentCoord
+		}
+		s.Text(0, y, msg, dimSt, w)
 		y++
 	}
 	nameW := min(28, w/4)
