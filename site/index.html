@@ -3,405 +3,189 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>vitals: one system monitor, eleven languages</title>
-<meta name="description" content="The same system-stats daemon and TUI written in Zig, Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python and TypeScript, measured side by side.">
+<title>vitals: native system monitor &amp; 11-language shootout</title>
+<meta name="description" content="A lightweight native system monitor for Linux and macOS with a 1-second daemon, local time-series store, and fleet TUI, built in eleven languages and benchmarked side by side.">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231a1c20'/%3E%3Cpath d='M2 10h3l2-6 2 9 2-5h3' fill='none' stroke='%23e08117' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
-<nav class="topnav" aria-label="Sections">
+<nav class="topnav" aria-label="Site sections">
   <div class="inner">
-    <a class="brand" href="#top">vitals shootout</a>
-    <ul>
-      <li><a href="#verdict">Verdict</a></li>
-      <li><a href="#ranking">Ranking</a></li>
-      <li><a href="#runtime">Runtime cost</a></li>
-      <li><a href="#latency">Latency</a></li>
-      <li><a href="#build">Build &amp; size</a></li>
-      <li><a href="#loc">Code size</a></li>
-      <li><a href="#correctness">Correctness</a></li>
-      <li><a href="#safety">Safety</a></li>
-      <li><a href="#effort">Effort</a></li>
-      <li><a href="#method">Method</a></li>
+    <a class="brand" href="index.html">vitals</a>
+    <ul class="page-tabs">
+      <li><a class="is-active" aria-current="page" href="index.html">Overview</a></li>
+      <li><a href="performance.html">Performance</a></li>
+      <li><a href="dev.html">Dev experience</a></li>
     </ul>
+    <a class="nav-ext" href="https://github.com/theontho/vitals">GitHub</a>
   </div>
 </nav>
 
 <main id="main">
-<header id="top">
-  <h1>One system monitor, eleven languages</h1>
-  <p class="lede">vitals is a small native system monitor: a daemon that samples the machine and keeps a compact time-series history, and a terminal UI that draws it. It exists in eleven implementations that share one on-disk format, one wire protocol, one CLI and one TUI. This site reports how they compare, measured on 7 December 2026.</p>
-  <noscript><p class="noscript">The charts and data tables need JavaScript. The full report is in <a href="https://github.com/theontho/vitals/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p></noscript>
-
-  <div class="hero-grid">
-    <div>
-      <section id="verdict" class="verdict" aria-labelledby="verdict-h" style="padding-top:1.1rem">
-        <h2 id="verdict-h">The verdict</h2>
-        <p>At run time the measurements do not separate the eight compiled ports without a garbage collector (Zig, Rust, C, C++, Odin, Nim, Swift and Objective-C): their daemons cost the same 0.17 to 0.20% of a core at idle, their TUIs differ by hundredths of a percent, and they all start in under 60 ms. The decision rests on safety, parity, tooling and deployment, not speed.</p>
-        <ul>
-          <li>If one implementation is kept, <strong>Rust</strong> has the best combined record. It ties for the lowest runtime cost and passes every parity check. Its run-time checks are equal to Zig's and backed by stronger compile-time ones, and its toolchain will not move under it.</li>
-          <li><strong>Zig</strong> is the close alternative. It is the reference, just as cheap at run time, and better at cross-compiling. Keeping it means accepting a pre-1.0 language and standard library.</li>
-          <li>Keep <strong>C</strong> only if the smallest footprint matters more than run-time checks.</li>
-          <li>Whichever is kept, the parity harness and at least one independent port are worth keeping in CI as an oracle: writing the ports found more Zig bugs than any other activity in the project.</li>
-        </ul>
-      </section>
-    </div>
-    <figure class="shot">
-      <img src="img/vitals-tui.webp" width="1116" height="826" alt="The vitals terminal UI showing CPU, per-core load, GPU, memory, disks, network and power panels for a Linux host" loading="eager" decoding="async">
-      <figcaption>The Rust port's TUI on the Linux GPU host (btop-style view).</figcaption>
-    </figure>
+<header id="top" class="landing-hero">
+  <p class="eyebrow">Linux &amp; macOS · Single binary · Zero dependencies</p>
+  <h1>Lightweight system monitoring for Linux and macOS.</h1>
+  <p class="lede">vitals pairs a 1-second background daemon and local time-series store with an adaptive terminal UI and CLI queries. Watch live CPU, memory, GPUs, sensors, and power across a fleet, scroll back through history, or summarize power cost from one executable.</p>
+  <div class="actions">
+    <a class="btn btn-primary" href="#install">Install &amp; usage</a>
+    <a class="btn btn-secondary" href="performance.html">Performance</a>
+    <a class="btn btn-secondary" href="dev.html">Dev experience</a>
   </div>
 
+  <figure class="shot shot-hero">
+    <img src="img/vitals-tui.webp" width="1116" height="826" alt="vitals terminal UI showing CPU, per-core load, RTX 3090 GPU, memory, disks, network, and power panels for a Linux host" fetchpriority="high" decoding="async">
+    <figcaption>btop-style host view on a Linux workstation (Ryzen 5 5600X + RTX 3090), reading from the local daemon.</figcaption>
+  </figure>
+
   <div class="stats" role="list">
-    <div class="stat" role="listitem"><div class="n">11</div><div class="l">implementations of the same daemon, CLI and TUI</div></div>
-    <div class="stat" role="listitem"><div class="n">3</div><div class="l">hosts: Mac (M1 Pro), gpu-box and nas</div></div>
-    <div class="stat" role="listitem"><div class="n">90</div><div class="l">Claude agents, 13,865 tool calls</div></div>
-    <div class="stat" role="listitem"><div class="n">15,100 to 23,400</div><div class="l">lines of source per port</div></div>
+    <div class="stat" role="listitem"><div class="n">0.09-0.18%</div><div class="l">idle daemon CPU (share of one core)</div></div>
+    <div class="stat" role="listitem"><div class="n">6-15 MB</div><div class="l">daemon resident memory</div></div>
+    <div class="stat" role="listitem"><div class="n">25-55 ms</div><div class="l">TUI startup to first paint</div></div>
+    <div class="stat" role="listitem"><div class="n">11 ports</div><div class="l">one disk format, wire protocol, CLI &amp; TUI</div></div>
   </div>
 </header>
 
-<section id="about" aria-labelledby="about-h">
-  <h2 id="about-h">What vitals is, and why eleven of it</h2>
+<section id="parts" aria-labelledby="parts-h">
+  <h2 id="parts-h">Three tools in one binary</h2>
+  <div class="cols-3">
+    <article class="card">
+      <h3><code>vitals daemon</code></h3>
+      <p>Samples every 1 s on Linux (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, and serves a read-only Unix/TCP API.</p>
+    </article>
+    <article class="card">
+      <h3><code>vitals</code></h3>
+      <p>Draws a btop-style (or classic) terminal UI from local daemons, remote daemons over Tailscale, or standalone sampling. Adapts from a 16-column sidebar to a multi-host fleet grid with mouse/touch scroll, live-to-1-month zoom, and screenshot privacy masks.</p>
+    </article>
+    <article class="card">
+      <h3><code>summary · jobs · export</code></h3>
+      <p>Queries live daemons or chunk files directly for p5/p50/p95/max percentiles, kWh and dollar cost, per-cgroup <code>agent-coord</code> job accounting on Linux, CSV exports, and chunk verification via <code>fsck</code>.</p>
+    </article>
+  </div>
+
+  <div class="cols-2" style="margin-top:1.1rem">
+    <div class="card">
+      <h3>Linux metrics</h3>
+      <p>Per-core CPU, frequencies, core temps, load, and PSI pressure; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA GPUs via <code>dlopen</code> NVML and AMD GPUs/APUs via <code>gpu_metrics</code>; RAPL package watts through a tiny capability-dropped helper.</p>
+    </div>
+    <div class="card">
+      <h3>macOS metrics (no sudo)</h3>
+      <p>Per-core E/P cluster CPU, Activity Monitor memory split, Wi-Fi/Ethernet/Tailscale traffic, disks, IOReport CPU/GPU/ANE/DRAM power, Apple GPU unified memory, SMC whole-system and display watts, IOHID temperatures, fans, and battery health.</p>
+    </div>
+  </div>
+  <p class="note-line">Per-process CPU, memory, disk, network (macOS), and energy are read only while a TUI requests them and never stored. Optional Shelly or Tasmota smart plugs add wall wattage and live $/day cost.</p>
+</section>
+
+<section id="install" aria-labelledby="install-h">
+  <h2 id="install-h">Install and use</h2>
   <div class="cols-2">
     <div>
-      <p><strong>vitals</strong> has three parts. <code>vitals daemon</code> samples the machine every second (every 2 s on macOS) and stores the samples in a compact columnar time-series store, with raw data for 30 days, 1-minute rollups for 2 years and 15-minute rollups for 10 years, and serves a read-only API. <code>vitals</code> is a terminal UI that reads from the local daemon or a remote one (with a fleet view of several hosts), and falls back to sampling by itself. <code>vitals summary | jobs | export | status | fsck</code> report on the stored data.</p>
-      <p>It measures CPU, memory, disks, network, temperatures, fans, GPUs (NVIDIA through NVML, AMD APUs), CPU and whole-machine power, and processes, on Linux and macOS, with no third-party dependencies.</p>
+      <h3>Build from source</h3>
+      <pre class="code-block"><code>zig build -Drelease
+install -m 0755 zig-out/bin/vitals ~/.local/bin/
+
+# Optional: Linux RAPL CPU watts without running the daemon as root
+sudo install -m 0755 zig-out/bin/vitals-rapl /usr/local/bin/
+sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl</code></pre>
     </div>
     <div>
-      <p><strong>Why eleven.</strong> The original is written in Zig. It was ported to Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python and TypeScript (Bun), and by December 2026 every port had caught up with Zig <code>main</code>, so they can be compared on the same work. One language will be kept; the shootout collects the numbers that decision needs.</p>
-      <p><strong>How they were built.</strong> Every implementation was written by Claude agents (model claude-opus-5-5) in one long Claude Code session: the Zig original from the spec, then each port from the Zig source, the format and protocol specs and the earlier ports' notes. No port had a human expert's idioms. In total 90 agents made 13,865 tool calls; the coordinating main session made 764 more (19.75 active hours over a 22.3-hour span). Writing the first version took 1.6 to 3.9 active hours and 370 to 660 tool calls in every language. <a href="#effort">Effort per port</a>.</p>
+      <h3>Everyday commands</h3>
+      <pre class="code-block"><code>vitals daemon                 # run under systemd or launchd
+vitals                        # live TUI (local daemon or standalone)
+vitals --fleet                # all hosts in ~/.config/vitals/config.toml
+vitals summary --since 7d     # percentiles, threshold time, kWh, cost
+vitals export --since 1d --csv
+vitals fsck                   # verify every chunk CRC and decode</code></pre>
     </div>
   </div>
-  <p class="small muted">Each language keeps the same colour in every chart, and every bar is also labelled with its language:</p>
-  <ul id="langkey" class="langkey" aria-label="Language colours"></ul>
+  <p class="small muted">Shortcuts: <code>+/-</code> zoom (live to 1 month), <code>h/l</code> scroll history, <code>f</code> fleet, <code>j</code> jobs, <code>o</code> processes &amp; sensors, <code>b</code> btop/classic, <code>p</code> privacy, <code>1-9</code> switch host. Specs: <a href="https://github.com/theontho/vitals/blob/main/docs/FORMAT.md">storage format</a> and <a href="https://github.com/theontho/vitals/blob/main/docs/PROTOCOL.md">wire protocol</a>.</p>
 </section>
 
-<section id="ranking" aria-labelledby="ranking-h">
-  <h2 id="ranking-h">Ranking by axis</h2>
-  <p>Each row ranks the ports on one axis, best first, with ties in one cell. The runtime rows were measured under load, so ports in the same cell are not distinguishable.</p>
+<section id="shootout" aria-labelledby="shootout-h">
+  <h2 id="shootout-h">The 11-language shootout</h2>
+  <p>vitals started in Zig and was ported byte-for-byte to Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript (Bun), sharing one disk format and wire protocol. All eleven were benchmarked side by side on 7 December 2026 across a Mac (M1 Pro), a Linux GPU workstation, and a Linux NAS to pick one permanent codebase.</p>
+
+  <div class="verdict">
+    <h3>Verdict</h3>
+    <p>The eight non-GC compiled ports tie at runtime: 0.17 to 0.20% idle CPU on the Mac and gpu-box, TUI draw costs within hundredths of a percent, and startup under 60 ms. With speed equal, safety, parity, and toolchain stability decide the winner.</p>
+    <dl class="verdict-list">
+      <div>
+        <dt>Keep Rust</dt>
+        <dd>Best combined record: tied for lowest runtime cost, 22/22 parity on both hosts, compile-time ownership plus release overflow checks, fastest CSV exporter, and a stable toolchain.</dd>
+      </div>
+      <div>
+        <dt>Runner-up: Zig</dt>
+        <dd>Reference implementation, equally cheap at runtime, and effortless cross-compilation. Trade-off: pre-1.0 churn (~15 breaking changes moving to 0.17).</dd>
+      </div>
+      <div>
+        <dt>Keep C only for size</dt>
+        <dd>430 KB binary and 2 to 4 s builds, at the cost of zero runtime checks and 3 to 5x slower exports.</dd>
+      </div>
+      <div>
+        <dt>Keep a second port in CI</dt>
+        <dd>Porting uncovered ~80 Zig bugs (plus 11 via the parity harness), making an independent port plus the parity suite valuable as a permanent oracle.</dd>
+      </div>
+    </dl>
+  </div>
+
+  <h3>Full ranking (1 to 11)</h3>
+  <p class="small muted">Overall order after adding build disk use and discounting Zig-bug counts for port order and audit effort.</p>
+  <ol class="full-order">
+    <li><span class="lang-name">Rust</span><span>Tied lowest runtime cost, 22/22 parity, compile-time and release checks, stable toolchain; heaviest dev build (192/282 MB) and 547-614 MB toolchain.</span></li>
+    <li><span class="lang-name">Zig</span><span>Equally cheap, lowest TUI CPU, zero-setup cross-compiling; pre-1.0 churn and 80-136 s cold builds. Close to a tie with Rust.</span></li>
+    <li><span class="lang-name">Nim</span><span>Least code (15.1k LOC), 6 s builds, 34 MB Mac toolchain, small dev build (65/80 MB), release checks on; smaller community and tooling.</span></li>
+    <li><span class="lang-name">C++</span><span>Tied runtime cost, fast import/export, mature tooling; no memory safety, slow GCC builds, 156/309 MB debug build.</span></li>
+    <li><span class="lang-name">C</span><span>Smallest binary (430 KB), 2-4 s builds, 11/24 MB dev build; zero runtime checks, slow CSV export (trial float loop).</span></li>
+    <li><span class="lang-name">Odin</span><span>Lowest idle CPU, fastest <code>summary</code>, 4 MB dev build; no incremental builds (18-38 s), 1.6 GB Mac LLVM dependency, slow Linux import.</span></li>
+    <li><span class="lang-name">Swift</span><span>Cheap at runtime; slowest clean builds (40-62 s), 3.2 GB Linux toolchain, 8.7 MB Linux runtime.</span></li>
+    <li><span class="lang-name">Go</span><span>Simple tooling and 5-7 s builds; 20-55% more CPU, 2x RAM, largest codebase (23.4k LOC).</span></li>
+    <li><span class="lang-name">Objective-C</span><span>Clean on macOS; custom GNUstep build on Linux whose runtime caused the one exit crash (worked around on <code>fixes4</code>).</span></li>
+    <li><span class="lang-name">TypeScript</span><span>Instant typecheck; 1.4-3.5x CPU and 77-126 MB RSS on Bun.</span></li>
+    <li><span class="lang-name">Python</span><span>Zero build step and 1.5 MB disk; heaviest TUI (1-1.9% CPU) and 5-30x slower queries and imports.</span></li>
+  </ol>
+
   <div class="tablewrap">
-  <table class="rank">
-    <thead><tr><th scope="col">axis</th><th scope="col">best</th><th scope="col">middle</th><th scope="col">worst</th></tr></thead>
-    <tbody>
-      <tr><th scope="row"><a href="#runtime">idle daemon CPU</a></th><td>C, C++, Odin, Rust, Zig, Nim, Objective-C, Swift (0.17-0.20% Mac/gpu-box, 0.09-0.10% nas)</td><td>Go (+20-55%)</td><td>Python (+40-85%), TypeScript (1.4-3.5x)</td></tr>
-      <tr><th scope="row"><a href="#runtime">idle daemon memory</a></th><td>C, Rust, C++ (5-16 MB)</td><td>Zig, Odin, Nim, Swift (8-20 MB)</td><td>Go, Objective-C on Linux (17-30 MB), Python (25-37 MB), TypeScript (77-126 MB)</td></tr>
-      <tr><th scope="row"><a href="#tui">TUI cost</a></th><td>Zig, C++, Odin, Rust (0.05-0.09%)</td><td>Nim, Go, Swift, C, Objective-C (0.09-0.17%)</td><td>TypeScript (about 0.6%, 85-130 MB), Python (about 1%, 1.9% in the fleet view)</td></tr>
-      <tr><th scope="row"><a href="#tui">daemon cost with a client</a></th><td>all compiled ports except Go (0.29-0.65%)</td><td>Go (+40-80% on Linux)</td><td>Python, TypeScript (1.5-2x)</td></tr>
-      <tr><th scope="row"><a href="#latency">start-up</a></th><td>all compiled ports (25-55 ms)</td><td></td><td>Python, TypeScript (85-125 ms)</td></tr>
-      <tr><th scope="row"><a href="#latency">export / summary</a></th><td>Rust, then C++, Odin, Go</td><td>Zig, Nim, Swift; C and Objective-C exports</td><td>TypeScript (3-6x), Python (7-18x)</td></tr>
-      <tr><th scope="row"><a href="#latency">import</a></th><td>C, C++, Objective-C, Zig; Rust on Linux</td><td>Nim, Go (Linux), Swift, Odin (Mac)</td><td>Rust and Go on the Mac (durable syncs), Odin on Linux, TypeScript, Python</td></tr>
-      <tr><th scope="row"><a href="#build">clean build</a></th><td>Python, TypeScript (none), C, Objective-C, Go, Nim (under 6 s)</td><td>C++, Odin, Rust, Zig with std cached (13-28 s)</td><td>Swift (40-62 s), Zig from empty caches (80-136 s)</td></tr>
-      <tr><th scope="row"><a href="#build">incremental build</a></th><td>all except Odin (under 2.5 s)</td><td></td><td>Odin (full rebuild every time, 18-38 s)</td></tr>
-      <tr><th scope="row"><a href="#size">size and deployment</a></th><td>C (0.4-0.5 MB, no runtime)</td><td>Objective-C (Mac), Nim, C++, Rust, Zig, Odin (1-2 MB, self-contained)</td><td>Go (5 MB), Swift on Linux (8.7 MB), Objective-C on Linux (GNUstep built from source), Python and TypeScript (60-100 MB runtime)</td></tr>
-      <tr><th scope="row"><a href="#correctness">parity with Zig</a></th><td>Rust (every check)</td><td>C, C++, Odin, Nim, Swift, TypeScript (only the timing-dependent CLI summary)</td><td>Python (one load-related timeout), Go (two behaviour differences), Objective-C (one intermittent crash on Linux)</td></tr>
-      <tr><th scope="row"><a href="#safety">run-time safety checks</a></th><td>Rust, Swift, Nim, Zig (bounds and overflow checked); Python, TypeScript (memory-safe)</td><td>Go, Odin (bounds checked, overflow wraps)</td><td>C, C++, Objective-C (nothing checked; they rely on ASan/UBSan runs and fuzzing)</td></tr>
-      <tr><th scope="row"><a href="#bugs">Zig bugs found</a></th><td>Rust (17), C (8 + about 20), C++ (10)</td><td>Odin, Go (7), Swift (5)</td><td>Nim (3), Objective-C (2), Python (1), TypeScript (0); later ports started from the earlier lists</td></tr>
-      <tr><th scope="row"><a href="#effort">first-version effort</a></th><td>Python, Odin, TypeScript, Rust (1.6-2.2 active h)</td><td>Swift, Nim (2.4-2.6 h)</td><td>C, Go, Objective-C, Zig, C++ (3.2-3.9 h)</td></tr>
-      <tr><th scope="row"><a href="#loc">source size</a></th><td>Nim, Swift, Python (15-16.5k lines)</td><td>TypeScript, Zig, Odin, C++, Rust (17-19.5k)</td><td>Objective-C, C (21k), Go (23k)</td></tr>
-    </tbody>
-  </table>
-  </div>
-
-  <h3>Who drops out, and the five that remain</h3>
-  <div class="cols-2">
-    <div>
-      <p>A few ports drop out on runtime cost or deployment alone:</p>
-      <ul>
-        <li><strong>Python and TypeScript</strong> cost 1.5 to 3.5 times as much CPU, 2 to 10 times as much memory, and a 60 to 100 MB runtime for a tool meant to run always. Python's TUI alone uses 1 to 2% of a core. Both were the cheapest to write and are useful as executable specifications, but neither fits the "near-zero overhead" goal.</li>
-        <li><strong>Go</strong> works well and builds fast, but costs 20 to 55% more CPU and twice the memory of the leaders. It also has the largest source and binary, and two small behaviour differences from Zig.</li>
-        <li><strong>Objective-C</strong> is fine on macOS but needs a hand-built GNUstep on Linux, and it had the only crash in the shootout's hostile tests.</li>
-        <li><strong>Swift</strong> runs well, but on Linux it ships an 8.7 MB runtime, its builds are the slowest, and Arch is not an official platform.</li>
-      </ul>
-    </div>
-    <div>
-      <p>That leaves five ports, each with a clear trade-off:</p>
-      <ul>
-        <li><strong>Zig</strong> (the reference). Small, self-contained binaries; bounds and overflow checks stay on in the installed build; cross-compiling needs no setup. Against it: a pre-1.0 toolchain (about 15 breaking changes in the move to 0.17), the slowest clean builds when the caches are empty, and the ports found about 80 real bugs in it, with 11 more from the parity harness.</li>
-        <li><strong>Rust.</strong> The only port with every parity check passing, the strongest compile-time guarantees, overflow checks left on in release, the fastest exporter, a mature toolchain and one dependency (<code>libc</code>). Against it: 118 <code>unsafe</code> blocks at the OS boundary, a 19 to 28 s release build, and slower imports on macOS because of its stricter syncs.</li>
-        <li><strong>C.</strong> The smallest binary (430 KB), a 2 to 4 s build, no runtime, one of the fastest imports, the deepest fuzzing and sanitizer coverage, and it found the most serious Zig bug. Against it: nothing is checked at run time, and its export is 3 to 5 times slower than Rust's.</li>
-        <li><strong>C++.</strong> Nearly C's footprint with RAII and <code>std::expected</code>. Against it: overflow is unchecked as in C, and builds are slow on GCC.</li>
-        <li><strong>Nim</strong> and <strong>Odin</strong>. Both compact and quick to write. Nim keeps bounds, overflow and range checks in release; Odin checks bounds only. Against them: smaller ecosystems, Nim's identifier-style clashes and Odin's lack of incremental builds and of overflow checks.</li>
-      </ul>
-    </div>
-  </div>
-</section>
-
-<section id="runtime" aria-labelledby="runtime-h">
-  <h2 id="runtime-h">Runtime cost</h2>
-  <div class="callout"><strong>Measured under load.</strong> All three hosts are working machines shared with other people's and agents' jobs, not benchmark rigs, and the owner decided not to wait for idle machines or reserve them. Every window ran next to the parity harness and other jobs; the load average and process count of each window are printed above its chart. All eleven implementations ran side by side in each window, so they saw the same conditions: compare ports within a window. CPU is process CPU time, which load barely affects; the absolute numbers would be lower on quiet machines.</div>
-
-  <h3 id="idle">Idle daemon</h3>
-  <p>All eleven installed daemons, no clients, sampled every 10 s by pid for the same 15 minutes on all three hosts (12:08:52 to 12:23:52). CPU is process CPU time over the window as a percentage of one core, with the lowest and highest of three 5-minute sub-windows. The Mac daemons sample every 2 s, the Linux ones every 1 s. Also running: on the Mac another project's test suite (about 1.2 cores), a backup agent and the parity harness (4-core lease); on gpu-box other users' batch jobs (about 1.4 cores), a file indexer and the parity harness; on nas other users' jobs (Node and Python, about 1.4 cores).</p>
-  <div class="chart">
-    <p class="chart-title">Idle daemon CPU, % of one core (lower is better)</p>
-    <div id="c-idle-cpu"></div>
-  </div>
-  <div class="chart">
-    <p class="chart-title">Idle daemon memory, RSS in MB (lower is better)</p>
-    <div id="c-idle-rss"></div>
-  </div>
-  <div id="t-idle"></div>
-  <ul>
-    <li><strong>The eight compiled ports without a garbage collector cost the same</strong>: 0.17 to 0.20% of a core on the Mac and gpu-box and 0.09 to 0.10% on nas, within 0.03 points of each other. At this level the cost is the kernel and OS calls of sampling (IOReport and the SMC on the Mac, <code>/proc</code>, NVML and RAPL on Linux), which every port makes the same way.</li>
-    <li><strong>Go</strong> costs 20 to 55% more CPU and about twice the memory of the smallest ports (runtime, GC and goroutine stacks: 17 to 30 MB).</li>
-    <li><strong>Python</strong> costs 0.17 to 0.27%, 40 to 85% above the compiled ports, and 25 to 37 MB.</li>
-    <li><strong>TypeScript (Bun)</strong> is the outlier: 0.25 to 0.45% of a core with the widest spread (JavaScriptCore's garbage collector runs in bursts) and 77 to 126 MB resident, about 10 times the compiled ports.</li>
-    <li><strong>Memory</strong>: C, Rust and C++ are the smallest on Linux (5 to 16 MB); on the Mac all compiled ports are 10 to 13 MB. Objective-C on Linux carries GNUstep Base (20 to 28 MB). Every daemon is far below the project's targets (under 0.3% of a core and 15 MB on the Mac) except Python's and TypeScript's memory and TypeScript's CPU on Linux.</li>
-  </ul>
-
-  <h3 id="procs">Idle with many processes (gpu-box)</h3>
-  <p>The same idle measurement on gpu-box alone, for 15 minutes from 12:42:48, with 1,700 idle <code>sleep</code> processes added. The parity harness and other users' jobs (about 2.5 cores) raised the count further. For about one minute a 20-run crash reproduction of the Objective-C finding also ran.</p>
-  <div class="chart">
-    <p class="chart-title">Idle daemon CPU on gpu-box, % of one core: the idle window against the many-process window</p>
-    <div id="c-procs"></div>
-  </div>
-  <div id="t-procs"></div>
-  <p>With about 2,800 processes instead of about 600, every daemon costs 0.05 to 0.06 points more (Go 0.09, TypeScript 0.22): even with no client, the daemon walks <code>/proc</code> every few seconds to count processes and agent jobs, and the extra cost is that walk. The order between ports does not change, and memory does not grow with the process count.</p>
-
-  <h3 id="tui">Daemon + TUI</h3>
-  <p>Each port's own TUI ran against its own daemon in a detached 160x48 tmux session, all eleven at once on each host, for the same 10 minutes on all three hosts (12:25:28 to 12:35:28, after a 60 s warm-up), showing the process box (sorted by CPU) and the sensors box. Five 2-minute sub-windows give the spread. Also running: on the Mac another project's test suite, Spotlight and media analysis, a backup agent and the parity harness; on gpu-box other users' batch jobs (about 1.7 cores; the process count rose from about 600 to 3,100 for part of the window) and the parity harness; on nas other users' jobs (Python and Node, about 1 core).</p>
-  <div class="chart">
-    <p class="chart-title">TUI CPU, % of one core (lower is better)</p>
-    <div id="c-tui-cpu"></div>
-  </div>
-  <div class="chart">
-    <p class="chart-title">TUI memory, RSS in MB (lower is better)</p>
-    <div id="c-tui-rss"></div>
-  </div>
-  <div id="t-tui"></div>
-  <div class="chart">
-    <p class="chart-title">The daemons while each serves its own TUI, CPU % of one core (lower is better)</p>
-    <p class="chart-sub">Process scans every 2 s (4 s above about 1,100 processes), plus the sensors list and live frames.</p>
-    <div id="c-tuid-cpu"></div>
-  </div>
-  <div id="t-tuid"></div>
-  <ul>
-    <li><strong>TUIs.</strong> Zig, C++, Odin and Rust draw the same frames for 0.05 to 0.09% of a core; Nim, Go, Swift, C and Objective-C for 0.09 to 0.17%. All are 5 to 18 MB. Python's TUI costs about 1% of a core (10 to 20 times the compiled ports: building each frame in the interpreter), and TypeScript's about 0.6% with 85 to 130 MB resident.</li>
-    <li><strong>Daemons with a client.</strong> Serving the process and sensors boxes costs 0.2 to 0.45 points more than idle for every compiled port (0.55 to 0.65% on the Mac and gpu-box, 0.29 to 0.37% on nas): the per-process kernel work of the scan. Go is level with them on the Mac but 40 to 80% higher on Linux; Python and TypeScript cost 1.5 to 2 times as much. gpu-box's spread is wide for everyone because its process count swung between 600 and 3,100 during the window.</li>
-    <li>Every combination stays under the project's 1% TUI target except Python's TUI (about 1%), and Python's and TypeScript's daemons under a client reach 1% of a core.</li>
-  </ul>
-
-  <h3 id="fleet">Fleet view (Mac only)</h3>
-  <p>Each port's TUI with <code>--fleet</code>, 160x48, for 5 minutes (12:36:28 to 12:41:28), all eleven side by side, with a lighter load (a backup agent and the parity harness). Every TUI showed all three hosts, so each held three daemon connections; only the Mac processes were measured.</p>
-  <div class="chart">
-    <p class="chart-title">Fleet view CPU on the Mac, % of one core (lower is better)</p>
-    <div id="c-fleet"></div>
-  </div>
-  <div id="t-fleet"></div>
-  <p>The fleet view costs the compiled TUIs about the same as the single-host view (0.08 to 0.19% of a core, 8 to 17 MB). Python's TUI rises to 1.9% of a core, the only TUI whose cost grows clearly with the number of hosts. The local daemons cost less than in the single-host window (0.43 to 0.47% for the compiled ports) because the fleet view does not show the process box.</p>
-</section>
-
-<section id="latency" aria-labelledby="latency-h">
-  <h2 id="latency-h">Latency</h2>
-  <p>One port at a time against its own installed daemon, 5 runs of each command, median in milliseconds. <strong>Measured under load</strong>, and wall-clock times are affected by load, so differences under about 25% between ports are not meaningful.</p>
-  <div class="tablewrap">
-    <table>
-      <caption>Load during the latency runs</caption>
-      <thead><tr><th scope="col">host</th><th scope="col">when</th><th scope="col">load average (1 min): mean (min-max)</th><th scope="col">processes</th><th scope="col">what else was running</th></tr></thead>
+    <table class="rank">
+      <caption>Summary ranking by axis (ties share one cell; click any axis for full charts)</caption>
+      <thead><tr><th scope="col">axis</th><th scope="col">best</th><th scope="col">middle</th><th scope="col">worst</th></tr></thead>
       <tbody>
-        <tr><th scope="row">Mac (M1 Pro)</th><td>12:41 to 12:49</td><td>6.3 (4.1-7.9)</td><td>980-1,016</td><td>the parity harness, a backup agent</td></tr>
-        <tr><th scope="row">gpu-box</th><td>12:58 to 13:12</td><td>14.2 (6.7-25.5)</td><td>616-2,756</td><td>other users' batch jobs, the parity harness's last groups</td></tr>
-        <tr><th scope="row">nas</th><td>12:36 to 12:49</td><td>7.6 (5.6-9.5)</td><td>426-449</td><td>other users' jobs</td></tr>
+        <tr><th scope="row"><a href="performance.html#idle">idle daemon CPU</a></th><td>C, C++, Odin, Rust, Zig, Nim, Objective-C, Swift (0.17-0.20%)</td><td>Go (+20-55%)</td><td>Python (+40-85%), TypeScript (1.4-3.5x)</td></tr>
+        <tr><th scope="row"><a href="performance.html#idle">idle daemon memory</a></th><td>C, Rust, C++ (5-16 MB)</td><td>Zig, Odin, Nim, Swift (8-20 MB)</td><td>Go, ObjC Linux (17-30 MB), Python (25-37 MB), TS (77-126 MB)</td></tr>
+        <tr><th scope="row"><a href="performance.html#tui">TUI &amp; client cost</a></th><td>Zig, C++, Odin, Rust (0.05-0.09% TUI)</td><td>Nim, Go, Swift, C, Objective-C (0.09-0.17%)</td><td>TypeScript (~0.6-0.9%, 71-130 MB), Python (~1%, 2.1-2.5% fleet)</td></tr>
+        <tr><th scope="row"><a href="performance.html#latency">startup &amp; CLI speed</a></th><td>Rust export, Odin summary, C-family/Zig import; all compiled &lt;60 ms paint</td><td>Zig, Nim, Swift</td><td>TypeScript (3-6x), Python (7-18x)</td></tr>
+        <tr><th scope="row"><a href="performance.html#size">binary &amp; deployment</a></th><td>C (0.4-0.5 MB)</td><td>ObjC (Mac), Nim, C++, Rust, Zig, Odin (1-2 MB)</td><td>Go (5 MB), Swift Linux (8.7 MB), ObjC GNUstep, Py/TS (60-100 MB)</td></tr>
+        <tr><th scope="row"><a href="dev.html#build">build times</a></th><td>Py/TS (none), C, ObjC, Go, Nim (&lt;6 s clean)</td><td>C++, Odin, Rust, Zig cached (13-28 s)</td><td>Swift (40-62 s), Zig cold (80-136 s); Odin no incremental (18-38 s)</td></tr>
+        <tr><th scope="row"><a href="dev.html#disk">build &amp; toolchain disk</a></th><td>Python (1.5 MB), Odin (4 MB dev), C (11/24 MB), ObjC (12/24 MB)</td><td>Go (35/30 MB + ~70 MB std), Nim (65/80 MB), TS (84/85 MB), Zig (60/155 MB + 60 MB std)</td><td>Swift (163/81 MB + 1/3.2 GB), Rust (192/282 MB + 0.6 GB), C++ (156/309 MB), Odin (1.6 GB Mac LLVM)</td></tr>
+        <tr><th scope="row"><a href="dev.html#correctness">parity with Zig</a></th><td>Rust (22/22 on both hosts)</td><td>C, C++, Odin, Nim, Swift, TS (clock-only CLI diff)</td><td>Python (1 load timeout), Go (2 diffs), Objective-C (1 Linux crash)</td></tr>
+        <tr><th scope="row"><a href="dev.html#safety">runtime safety</a></th><td>Rust, Swift, Nim, Zig (bounds + overflow); Py, TS</td><td>Go, Odin (bounds only)</td><td>C, C++, Objective-C (unchecked; ASan/UBSan + fuzzing)</td></tr>
+        <tr><th scope="row"><a href="dev.html#effort">code size &amp; effort</a></th><td>15-16.5k LOC: Nim, Swift, Python; 1.6-2.2 h first port: Py, Odin, TS, Rust</td><td>17-19.5k LOC: TS, Zig, Odin, C++, Rust</td><td>21-23.4k LOC: ObjC, C, Go; 3.2-3.9 h first port</td></tr>
       </tbody>
     </table>
   </div>
-  <p class="small muted"><strong>first paint</strong>: from exec to the first drawn TUI screen in a 160x48 pty read by a terminal emulator. <strong>export MB/s</strong>: <code>export --since 1d --csv</code> output size divided by its time (each port exports its own daemon's history, and the sizes differ by up to 1.6 times). <strong>summary</strong>: <code>summary --since 1d</code>. <strong>import rows/s</strong>: <code>import-host-telemetry</code> of the same real archive (77,159 rows) into a new scratch data directory for every run.</p>
 
-  <div class="chart"><p class="chart-title">Time to first paint, ms</p><div id="c-lat-first"></div></div>
-  <p>Every compiled port draws its first screen in 25 to 55 ms; Python and TypeScript take 85 to 125 ms (interpreter and JIT start-up). The full frame comes at about 0.9 to 1.1 s for every port except TypeScript, because it waits for the daemon's next process scan. TypeScript's TUI shows the process rows the daemon already holds as soon as it connects (about 0.2 s), a behaviour difference worth copying rather than a speed difference. <code>--dump</code> takes 2.6 s in every port by design.</p>
-
-  <div class="chart"><p class="chart-title">Export throughput, MB/s</p><div id="c-lat-export"></div></div>
-  <div class="chart"><p class="chart-title"><code>summary --since 1d</code>, ms</p><div id="c-lat-summary"></div></div>
-  <p>Rust is the fastest exporter on every host (19 to 23 MB/s), followed by C++, Go and Odin. C and Objective-C are the slowest compiled exporters (4 to 6.5 MB/s), 3 to 5 times behind Rust: their shared C formatting path is the likely cause, but this was not profiled. TypeScript is 4 to 6 times slower than Rust and Python 8 to 18 times slower. For <code>summary</code>, Odin is fastest, the other compiled ports are within about 2 times of each other, TypeScript takes 3 to 4 times as long as the fast ones and Python 7 to 12 times.</p>
-
-  <div class="chart"><p class="chart-title">Import throughput, rows/s</p><div id="c-lat-import"></div></div>
-  <ul>
-    <li>C, C++, Objective-C and Zig import 160,000 to 320,000 rows/s, and Rust matches them on Linux.</li>
-    <li>On the Mac, Rust and Go are 4 to 5 times slower (about 60,000 rows/s). Their standard libraries' <code>sync_data</code>/<code>File.Sync</code> issue <code>F_FULLFSYNC</code> on macOS, which also flushes the drive's write cache on every sync; the C-family <code>fsync()</code> does not, so the slower ports are the ones doing the more durable write. On Linux they are level with the others.</li>
-    <li>Odin is slow on Linux (54,000 to 59,000 rows/s). TypeScript manages 32,000 to 53,000 rows/s and Python 4,000 to 9,000: a day of one-second data takes Python 8 to 18 s.</li>
-  </ul>
-  <div id="t-lat"></div>
-</section>
-
-<section id="build" aria-labelledby="build-h">
-  <h2 id="build-h">Build times and binary sizes</h2>
-  <p>Clean release build and an immediate no-op rebuild, each port built from a fresh copy of the source with <strong>every compiler cache empty</strong>. Downloaded crates were reused (fetching is not building). 4 jobs each, under a 4-core lease; two to three runs per cell. The machines were shared, so differences under about 20% are not meaningful.</p>
-  <div class="chart"><p class="chart-title">Clean release build, seconds</p><div id="c-build-clean"></div></div>
-  <div class="chart"><p class="chart-title">No-op rebuild, seconds</p><div id="c-build-noop"></div></div>
-  <div id="t-build"></div>
-  <ul>
-    <li><strong>C and Objective-C build in a few seconds; TypeScript and Python have no real build.</strong> Go is next (5 s on the Mac, its standard library included). Nim is fast because it generates C and compiles that with the system C compiler.</li>
-    <li><strong>Zig's clean build is the slowest when its caches are empty</strong> (80 s on the Mac, 136 s on gpu-box), because Zig compiles its standard library, <code>compiler_rt</code> and the build runner from source. With those already in the global cache the project itself takes 20 to 26 s, about the same as Rust's fat-LTO release build.</li>
-    <li><strong>Swift and C++ are the slow compiled ports.</strong> SwiftPM release builds are whole-module; C++23 headers under GCC 16 make gpu-box's C++ build 4 times the Mac's.</li>
-    <li><strong>No-op rebuilds are instant everywhere except Odin</strong>, which has no incremental build: every build compiles the whole program again (18 s on the Mac, 38 s on gpu-box), all in one LLVM thread.</li>
-    <li>Go and TypeScript have no toolchain on gpu-box: their Linux binaries are cross-compiled on the Mac (Go with <code>zig cc</code> for the cgo part).</li>
-  </ul>
-  <div id="t-toolchains"></div>
-
-  <h3 id="size">Size and what it needs at run time</h3>
-  <div class="chart"><p class="chart-title">Binary size of the compiled ports, MB</p><p class="chart-sub">Python and TypeScript are left out of the chart: they need an interpreter or runtime of 60 to 100 MB (see the table).</p><div id="c-size"></div></div>
-  <div class="tablewrap">
-    <table>
-      <caption>The installed artifacts as they are on the hosts. "Stripped" strips the Linux binaries that were installed unstripped (Odin, Go, Swift); the Mac binaries are already stripped.</caption>
-      <thead><tr><th scope="col">port</th><th scope="col" class="num">Mac</th><th scope="col" class="num">gpu-box (installed / stripped)</th><th scope="col">needs at run time besides libc and the OS frameworks</th><th scope="col">third-party dependencies</th></tr></thead>
-      <tbody>
-        <tr><th scope="row" data-lang="zig">Zig</th><td class="num">1.42 MB</td><td class="num">1.78 MB</td><td>nothing</td><td>0</td></tr>
-        <tr><th scope="row" data-lang="rs">Rust</th><td class="num">1.19 MB</td><td class="num">1.60 MB</td><td>libgcc_s (Linux)</td><td>1 (<code>libc</code> crate)</td></tr>
-        <tr><th scope="row" data-lang="c">C</th><td class="num">0.43 MB</td><td class="num">0.52 MB</td><td>nothing</td><td>0</td></tr>
-        <tr><th scope="row" data-lang="cpp">C++</th><td class="num">0.95 MB</td><td class="num">1.49 MB</td><td>libc++ / libstdc++</td><td>0</td></tr>
-        <tr><th scope="row" data-lang="odin">Odin</th><td class="num">1.54 MB</td><td class="num">2.09 / 1.98 MB</td><td>nothing</td><td>0</td></tr>
-        <tr><th scope="row" data-lang="go">Go</th><td class="num">4.57 MB</td><td class="num">5.41 / 4.97 MB</td><td>nothing (cgo for NVML on Linux)</td><td>0</td></tr>
-        <tr><th scope="row" data-lang="nim">Nim</th><td class="num">0.95 MB</td><td class="num">1.55 MB</td><td>nothing</td><td>0</td></tr>
-        <tr><th scope="row" data-lang="swift">Swift</th><td class="num">1.58 MB</td><td class="num">17.8 / 8.7 MB</td><td>the Swift runtime: part of macOS; linked statically on Linux (plus libstdc++)</td><td>0</td></tr>
-        <tr><th scope="row" data-lang="objc">Objective-C</th><td class="num">0.59 MB</td><td class="num">0.90 MB</td><td>Foundation (macOS); on Linux GNUstep Base + libobjc2 (5.5 MB, built from source and shipped next to the binary), which pull in about 30 more shared libraries (curl and its TLS and HTTP stack, gmp, libffi, ...)</td><td>0 (the GNUstep runtime)</td></tr>
-        <tr><th scope="row" data-lang="py">Python</th><td class="num">2.1 MB of source and bytecode</td><td class="num">2.1 MB</td><td>a Python 3.14+ interpreter (86 MB on the Mac, the system one on Linux)</td><td>0 (standard library only)</td></tr>
-        <tr><th scope="row" data-lang="ts">TypeScript</th><td class="num">0.32 MB bundle + 63 MB <code>bun</code></td><td class="num">102 MB (Bun runtime inside)</td><td>Bun 1.3</td><td>0 at run time; 2 for development (<code>typescript</code>, <code>@types/bun</code>)</td></tr>
-      </tbody>
-    </table>
+  <div class="cols-2" style="margin-top:1.5rem">
+    <a class="section-card" href="performance.html">
+      <span class="eyebrow">Section 2</span>
+      <h3>Performance</h3>
+      <p>Idle daemon CPU and RAM, 2,800-process scaling, TUI and 3-host fleet overhead, CLI/export/import latency, binary sizes, and deployment dependencies across three hosts.</p>
+      <span class="card-link">Explore performance charts</span>
+    </a>
+    <a class="section-card" href="dev.html">
+      <span class="eyebrow">Section 3</span>
+      <h3>Dev experience</h3>
+      <p>Clean and no-op build times, source lines, 22-group parity matrices, ~80 Zig bugs uncovered during porting, safety and fuzzing records, agent hours, and per-language friction.</p>
+      <span class="card-link">Explore dev benchmarks</span>
+    </a>
   </div>
-  <p><strong>C is the smallest by a wide margin</strong> (430 to 520 KB), then Objective-C, Nim and C++ under 1 MB on the Mac. Zig, Rust, Odin and Swift (on the Mac) are 1.2 to 1.6 MB; Go is about 3 times that. Swift on Linux carries its runtime (8.7 MB stripped), Objective-C on Linux needs a GNUstep build nobody packages, and Python and TypeScript need an interpreter or runtime of 60 to 100 MB. Every port kept to its language's standard library: the only third-party package in any runtime is Rust's <code>libc</code> crate.</p>
-</section>
-
-<section id="loc" aria-labelledby="loc-h">
-  <h2 id="loc-h">Lines of code</h2>
-  <p>Non-blank, non-comment lines (Rust and Zig inline <code>test</code> blocks count as tests).</p>
-  <div class="chart"><p class="chart-title">Source and test lines per port</p><div id="c-loc"></div></div>
-  <div id="t-loc"></div>
-  <p>The spread is narrow for this much feature parity, 15,100 to 23,400 lines of source. Nim, Swift, Python and TypeScript are the most compact; Go, C and Objective-C the longest (Go's explicit error handling, C's hand-written containers and cleanup, Objective-C's C core plus class wrappers). Test volume varies more than source volume (1,400 to 4,200 lines) and says more about how each port was tested than about the language. Every port deliberately reproduces Zig's output byte for byte, including Zig's quirks; idiomatic code in each language would be shorter in places.</p>
-</section>
-
-<section id="correctness" aria-labelledby="correctness-h">
-  <h2 id="correctness-h">Correctness</h2>
-  <h3>Parity with the Zig reference</h3>
-  <p>The full parity harness ran for all eleven installed binaries on the Mac and on gpu-box, each run under a 4-core lease (about 1 h 35 min per host). It compares every port with the installed Zig binary: the CLI; flags; <code>--dump</code> frames against fixed fake daemons in every view and size; history dumps; each port's real daemon (info keys and series, live frames, and every port's TUI against every daemon); 125 hostile-daemon cases and 41 hostile-client cases; stall and recovery; no-daemon behaviour; and key parsing.</p>
-  <div class="tablewrap">
-    <table>
-      <caption>Check groups that match Zig, out of 22 (21 for Zig itself), and what differs</caption>
-      <thead><tr><th scope="col">port</th><th scope="col" class="num">Mac</th><th scope="col" class="num">gpu-box</th><th scope="col">what differs</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Zig</th><td class="num">21/21</td><td class="num">21/21</td><td>reference</td></tr>
-        <tr><th scope="row">Rust</th><td class="num">22/22</td><td class="num">22/22</td><td>none</td></tr>
-        <tr><th scope="row">C</th><td class="num">21/22</td><td class="num">21/22</td><td><code>cli</code> summary-1d JSON (timing, see below)</td></tr>
-        <tr><th scope="row">C++</th><td class="num">21/22</td><td class="num">21/22</td><td>the same</td></tr>
-        <tr><th scope="row">Odin</th><td class="num">21/22</td><td class="num">21/22</td><td>the same</td></tr>
-        <tr><th scope="row">Go</th><td class="num">20/22</td><td class="num">19/22</td><td>the same, plus <code>flags</code> (3 of 29: its help lists an extra <code>--listen</code> option) and, on gpu-box, <code>hostile-client-answers</code> (1 of 41: an empty job key gets a "no job" error, where Zig answers with data)</td></tr>
-        <tr><th scope="row">Nim</th><td class="num">21/22</td><td class="num">21/22</td><td><code>cli</code> (timing; 2 of 26 on gpu-box)</td></tr>
-        <tr><th scope="row">Swift</th><td class="num">21/22</td><td class="num">21/22</td><td>the same</td></tr>
-        <tr><th scope="row">Objective-C</th><td class="num">21/22</td><td class="num">20/22</td><td>the same, plus on gpu-box <code>hostile-daemon</code>: <strong>1 crash in 125</strong> (SIGSEGV on a bit-flipped jobs frame, seed 3, jobs view)</td></tr>
-        <tr><th scope="row">Python</th><td class="num">21/22</td><td class="num">20/22</td><td>the same, plus on gpu-box <code>hostile-client-answers</code> (1 of 41: a pipelined 1.5 MiB request timed out on connect, under load)</td></tr>
-        <tr><th scope="row">TypeScript</th><td class="num">21/22</td><td class="num">21/22</td><td><code>cli</code> (timing)</td></tr>
-      </tbody>
-    </table>
-  </div>
-  <div id="t-parity-mac"></div>
-  <div id="t-parity-gpu"></div>
-  <ul>
-    <li><strong>Every port passes every <code>--dump</code> frame comparison</strong>: 4 views, 3 sizes and the history dumps, against fixed fake daemons, byte for byte. Every port also passes the stall, no-daemon and key-parsing checks, and the hostile-client checks for robustness: no crash and no hang with 41 malformed or abusive clients.</li>
-    <li><strong>The <code>cli</code> difference is not a port difference.</strong> <code>summary --since 1d --json</code> prints a window ending "now", and a port that runs one to three seconds after Zig gets a window that ends one to three seconds later. Rust happened to run in the same second as Zig.</li>
-    <li><strong>The real findings are three:</strong> Objective-C crashed once on gpu-box (GNUstep) on one hostile bit-flip case; it passed the same case on the Mac and 20 further runs on gpu-box did not reproduce it, so it is intermittent, and it should be treated as a real memory-safety bug until it is found. Go's daemon rejects an empty job key that Zig accepts (a small protocol difference). Go has an extra <code>--listen</code> option in its help.</li>
-    <li>Python's single gpu-box timeout came while that machine had about 2,400 processes and other jobs running. It has not been reproduced and may come from the load.</li>
-    <li>The score leaves out the eleven <code>dump-real-daemon-&lt;port&gt;</code> rows: there each TUI renders a live daemon's frame one after another, so the values move between frames, and the differences grow in run order whichever daemon is used.</li>
-  </ul>
-
-  <h3 id="bugs">Zig bugs the ports found</h3>
-  <p>Porting turned out to be an adversarial review of the reference: every port reread the Zig code with different rules, and most found real bugs. Counts are what each port's notes list as new (bugs already listed by an earlier port are not counted again); all were fixed in Zig or are recorded in <a href="https://github.com/theontho/vitals/blob/main/parity/REPORT.md">parity/REPORT.md</a>.</p>
-  <div class="chart"><p class="chart-title">New Zig bugs found, by port</p><div id="c-bugs"></div></div>
-  <div class="tablewrap">
-    <table>
-      <thead><tr><th scope="col">found by</th><th scope="col">Zig bugs</th><th scope="col">the most serious</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Rust (first port)</th><td>17</td><td>WAL replay panic on a CRC-valid record (daemon crash loop); fleet view crashed by a long multi-byte process name from any daemon</td></tr>
-        <tr><th scope="row">C</th><td>8 numbered, about 20 more listed</td><td><strong>one <code>q</code> frame with i64-extreme times stopped the daemon</strong> (remote, unauthenticated); import memory quadratic in rows (11 GB for a 9,065-row CSV); xz checks not verified; a dozen TUI crashes from hostile daemon frames</td></tr>
-        <tr><th scope="row">C++</th><td>10</td><td>answers of 8 to 16 MiB dropped instead of sent; NaN temperature into a float-to-int cast; fs device lists cut silently</td></tr>
-        <tr><th scope="row">Odin</th><td>7</td><td>a corrupt chunk on disk (scale 0) crashes the daemon on a query; <code>--zoom 5</code> panic; config floats panic</td></tr>
-        <tr><th scope="row">Go</th><td>7</td><td><code>.vjs</code> block start near 2^61 overflows a cast; jobs matched unit names as substrings; LZMA range-coder end check missing (fixed in zig-fixes3)</td></tr>
-        <tr><th scope="row">Nim</th><td>3</td><td>NVML left loaded after a failed init (18 MiB on nas); file-mode export allocating about 22 GB</td></tr>
-        <tr><th scope="row">Swift</th><td>5</td><td>macOS process scan capped at 8,192 pids; process scans continuing in the classic view</td></tr>
-        <tr><th scope="row">Objective-C</th><td>2</td><td>three mounts on one path labelled <code>data-2-3</code></td></tr>
-        <tr><th scope="row">Python</th><td>1 (+1 found again)</td><td>import panics on rows out of time order</td></tr>
-        <tr><th scope="row">TypeScript</th><td>0 new</td><td>reproduced the SIGPIPE, idle-client and F-key findings</td></tr>
-        <tr><th scope="row">the parity harness</th><td>11 (Z1-Z11)</td><td>the TUI killed by SIGPIPE when a daemon closes first; 64 idle clients locking everyone out</td></tr>
-      </tbody>
-    </table>
-  </div>
-  <p>The ports that read the code most suspiciously found the most. C, where nothing is checked at run time, had to decide wrap, saturate or reject at every arithmetic step on untrusted input and found the remote daemon crash; Rust's explicit byte-versus-text types exposed the fleet overflow; Odin's lack of overflow checks forced a reread of every conversion. The later ports started from those lists and found fewer new ones. Zig's ReleaseSafe checks turned most of these into clean panics rather than memory corruption, which is how many were reproduced; they did not prevent them.</p>
-</section>
-
-<section id="safety" aria-labelledby="safety-h">
-  <h2 id="safety-h">Safety</h2>
-  <p>What each language checks in the build that is installed, and what each port ran on top (from the ports' own notes; counts are the largest recorded run, not a sum). Every port also passed the 440-archive LZMA bit-flip set and the import comparison corpora identically to Zig.</p>
-  <div class="tablewrap">
-    <table>
-      <thead><tr><th scope="col">port</th><th scope="col">checks left on in the installed build</th><th scope="col">sanitizer / checker runs</th><th scope="col">fuzzing recorded</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Zig</th><td>ReleaseSafe: bounds, integer overflow, float-to-int range, null and union tags (panic); no use-after-free detection</td><td>none beyond safe mode</td><td>chunk decoder 200,000 mutations; random column and WAL decodes in unit tests</td></tr>
-        <tr><th scope="row">Rust</th><td>bounds, overflow (<code>overflow-checks = true</code> in release), ownership and <code>Send</code>/<code>Sync</code> at compile time; 118 <code>unsafe</code> blocks, all at the C boundary</td><td>clippy</td><td>chunk decoder 200,000 mutations; 3,000-file corpus through <code>fsck</code> and <code>export</code>; random column (20,000) and WAL (200) decodes</td></tr>
-        <tr><th scope="row">C</th><td>none (overflow is silent; one bounds-checked reader for all decoding)</td><td>ASan + UBSan (<code>-fno-sanitize-recover</code>) on every unit test and on daemon/TUI runs; <code>leaks --atExit</code> 0</td><td><code>fuzz-chunks</code> 250,000, <code>fuzz-wal</code> 20,000; libFuzzer (xz 1.8 M runs, table and name mapping 26 M, process/sensor parsers 18 M, key parser 23 M)</td></tr>
-        <tr><th scope="row">C++</th><td>none at run time (RAII, <code>std::expected</code>/<code>optional</code>; overflow silent)</td><td>ASan + UBSan on every unit test and daemon/TUI runs; <code>leaks</code> 0</td><td><code>fuzz-wal</code> 20,000, <code>fuzz-parsers</code> 1,000,000, <code>fuzz-chunks</code> 50,000, <code>fuzz-xz</code> 2,000,000</td></tr>
-        <tr><th scope="row">Odin</th><td>bounds checks only; integers wrap, float-to-int unspecified, errors not forced</td><td>none</td><td><code>fuzz-chunks</code> 200,000, <code>fuzz-wal</code> 20,000</td></tr>
-        <tr><th scope="row">Go</th><td>bounds, nil, GC; integer overflow wraps</td><td>race detector on every test run, <code>go vet</code></td><td>native fuzzing (codec 2.7 M runs in 60 s), xz 20,000 mutations, <code>fuzz-chunks</code>/<code>fuzz-wal</code> 3,000 each</td></tr>
-        <tr><th scope="row">Nim</th><td><code>-d:release</code> keeps bounds, overflow, range and nil checks (Defect)</td><td>none needed for the checks; <code>leaks</code> 0</td><td><code>fuzz-chunks</code> 200,000, <code>fuzz-wal</code> 20,000, xz 303,000, parsers and jobs files</td></tr>
-        <tr><th scope="row">Swift</th><td>bounds, overflow and NaN-to-int traps in release; ARC</td><td><code>leaks</code> 0</td><td><code>fuzz-chunks</code> 200,000, <code>fuzz-wal</code> 20,000, hostile daemon frames, 40 s of keys and resizes</td></tr>
-        <tr><th scope="row">Objective-C</th><td>none in the C parts; ARC for objects</td><td>ASan + UBSan on every unit test; <code>leaks</code> 0</td><td><code>fuzz-chunks</code> 100,000 (release) + 3,000 (ASan), <code>fuzz-wal</code> 3,000</td></tr>
-        <tr><th scope="row">Python</th><td>memory-safe outside ctypes; exceptions, no integer overflow</td><td><code>mypy --strict</code>, <code>python -X dev -W error</code></td><td>5,000 per target: chunks, WALs, query results, TUI frames, jobs JSON, import tables</td></tr>
-        <tr><th scope="row">TypeScript</th><td>memory-safe; numbers are doubles (i64 via <code>bigint</code> where needed)</td><td><code>tsc</code> strict with <code>noUncheckedIndexedAccess</code></td><td>20,000-iteration campaign (95 M checks): WAL, chunks, job blocks, frames, xz</td></tr>
-      </tbody>
-    </table>
-  </div>
-</section>
-
-<section id="effort" aria-labelledby="effort-h">
-  <h2 id="effort-h">Developer effort</h2>
-  <p>Every implementation was written by Claude agents (claude-opus-5-5) in one long Claude Code session. The figures come from that session's agent logs: each tool call, and the tokens of the message that made it, is attributed to the port its input mentions most, or else to the agent's main port. <strong>Active hours</strong> sum the gaps between an agent's log events, at most 5 minutes per gap, so waits for builds, leases and pauses do not count; parallel agents add up. The attribution is a heuristic: treat the numbers as indicative.</p>
-  <p class="small muted">Phases: <strong>first version</strong>; <strong>features + catch-up</strong> (Zig's process and sensors boxes, mouse and touch, the process-scan work, and each port following them); <strong>fixes</strong> (the fix-up rounds after the parity audit); <strong>audit/QA</strong> (the parity harness and its runs).</p>
-  <div class="chart"><p class="chart-title">Writing the first version, active hours</p><div id="c-effort-first"></div></div>
-  <div class="chart"><p class="chart-title">All active hours, by phase</p><div id="c-effort-total"></div></div>
-  <div id="t-effort"></div>
-  <ul>
-    <li><strong>Writing the first version took 1.6 to 3.9 active hours and 370 to 660 tool calls in every language</strong>, including Zig's original. Python, Odin, TypeScript and Rust were the quickest first versions (1.6 to 2.2 h); C++, Zig, Objective-C, Go and C the slowest (3.2 to 3.9 h). Following the later Zig features cost 0.9 to 3 active hours per port.</li>
-    <li><strong>Zig's row is inflated</strong> by audit and harness commands that name <code>vitals-zig</code> as the reference, and its "features" phase is the design and first implementation of the features every port then copied.</li>
-    <li><strong>Rust and C were written first</strong>, while Zig was still changing, so their catch-up columns are larger, and their audit/QA columns hold much of the harness development.</li>
-    <li><strong>TypeScript's fixes</strong> include the daemon memory work (typed arrays per series after the hostile-client RSS finding) and Bun-specific fixes.</li>
-    <li>Tokens are one model's output tokens and processed (input, including cached) tokens, in millions.</li>
-  </ul>
-  <p>Where the time went was the same in every port's notes: <strong>matching Zig's output byte for byte</strong> (Zig's <code>{d}</code> float formatting, which no other standard library reproduces; the chunk encoder's tie-breaking; the TUI's layout rules), not memory safety. The per-port friction is in <a href="https://github.com/theontho/vitals/blob/main/docs/SHOOTOUT.md#6-developer-experience">section 6 of the report</a>.</p>
-</section>
-
-<section id="method" aria-labelledby="method-h">
-  <h2 id="method-h">Methodology and caveats</h2>
-  <div class="tablewrap">
-    <table>
-      <caption>Machines</caption>
-      <thead><tr><th scope="col">name</th><th scope="col">hardware</th><th scope="col">OS</th><th scope="col">daemon interval</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Mac (M1 Pro)</th><td>Apple M1 Pro, 10 cores (8 performance + 2 efficiency), 32 GB</td><td>macOS 27.2</td><td>2 s</td></tr>
-        <tr><th scope="row">gpu-box</th><td>AMD Ryzen 5 5600X (6 cores, 12 threads), 64 GB, NVIDIA RTX 3090; RAPL helper installed</td><td>Arch-based Linux, kernel 7.2</td><td>1 s</td></tr>
-        <tr><th scope="row">nas</th><td>AMD Ryzen 3 PRO 5350GE APU (4 cores, 8 threads), 32 GB, ZFS</td><td>Arch-based Linux, kernel 7.2</td><td>1 s</td></tr>
-      </tbody>
-    </table>
-  </div>
-  <ul>
-    <li>All numbers are from 7 December 2026, measured with the binaries installed on each host at the time. Each port is installed with its own daemon (a LaunchAgent on the Mac, a systemd user unit with <code>Nice=5</code> on Linux), its own data directory and socket, so each TUI and CLI talks to its own daemon.</li>
-    <li><strong>The runtime windows and latency runs were measured under load</strong> (load averages of 4 to 11 on the hosts, with peaks above 20), with no machine reserved; each chart states its window's load. CPU percentages are process CPU time, which load barely affects. Latencies are wall-clock times, which load does affect, so differences under about 25% between ports there are not meaningful. The comparisons are between ports measured together, not against numbers from other days.</li>
-    <li>Heavy jobs (builds and parity runs) went through the machines' job coordinator with 4 cores and 4 GB reserved; build times still carry the load of other jobs, so differences under about 20% between ports are not meaningful.</li>
-    <li>The idle windows are 15 minutes and the TUI windows 10 minutes. The spread between sub-windows is shown and is small for every port except TypeScript (its garbage collector runs in bursts).</li>
-    <li>Each port's CLI reads its own daemon's history, which goes back a different length of time for each port; the export MB/s figure corrects for that.</li>
-    <li>Go and TypeScript cannot be built on gpu-box (no toolchain there); their Linux binaries are cross-compiled on the Mac.</li>
-    <li>The effort figures come from the session logs with a heuristic attribution of each tool call to a port; the bug and friction figures come from each port's own notes. Treat both as indicative.</li>
-    <li>Every port deliberately reproduces Zig's output byte for byte, including Zig's quirks; idiomatic code in each language would be shorter in places and differ in output.</li>
-  </ul>
-  <p>The charts on this page are drawn from the CSV files in <a href="https://github.com/theontho/vitals/tree/main/docs/shootout">docs/shootout/</a>, produced by the scripts in <a href="https://github.com/theontho/vitals/tree/main/tools/shootout">tools/shootout/</a>. The report, with every table and the commands to reproduce them, is <a href="https://github.com/theontho/vitals/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p>
 </section>
 </main>
 
 <footer>
   <div class="inner">
-    <p><a href="https://github.com/theontho/vitals">vitals on GitHub</a> · <a href="https://github.com/theontho/vitals/blob/main/docs/SHOOTOUT.md">the full shootout report</a> · <a href="https://github.com/theontho/vitals/blob/main/parity/REPORT.md">parity report</a> · <a href="https://github.com/theontho/vitals/tree/main/docs/shootout">raw data</a></p>
-    <p>Measured 7 December 2026. This page has no trackers, cookies or external requests.</p>
+    <p><a href="index.html">Overview</a> · <a href="performance.html">Performance</a> · <a href="dev.html">Dev experience</a> · <a href="https://github.com/theontho/vitals">GitHub</a> · <a href="https://github.com/theontho/vitals/blob/main/docs/SHOOTOUT.md">full report</a> · <a href="https://github.com/theontho/vitals/tree/main/docs/shootout">raw CSVs</a></p>
+    <p>Measured 7 December 2026. Static site with no trackers, cookies, or external requests.</p>
   </div>
 </footer>
-<script src="app.js" defer></script>
 </body>
 </html>

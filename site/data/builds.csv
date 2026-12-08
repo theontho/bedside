@@ -91,3 +91,11 @@ gpu-box,zig-warm,clean,25.87,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_D
 gpu-box,zig-warm,noop,0.04,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
 gpu-box,zig-warm,clean,25.31,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
 gpu-box,zig-warm,noop,0.04,ZIG_LOCAL_CACHE_DIR=$C/zig-local ZIG_GLOBAL_CACHE_DIR=$WARM/zig-global zig build -Drelease -j4
+gpu-box,go,clean,7.18,cd go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,go,noop,0.08,cd go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,ts,clean,0.35,cd ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
+gpu-box,ts,noop,0.40,cd ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
+gpu-box,go,clean,7.23,cd go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,go,noop,0.08,cd go && GOCACHE=$C/go go build -p 4 -trimpath -ldflags=-s -o build/vitals-go ./cmd/vitals-go
+gpu-box,ts,clean,0.33,cd ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
+gpu-box,ts,noop,0.37,cd ts && BUN_INSTALL_CACHE_DIR=$C/bun ./build.sh linux
