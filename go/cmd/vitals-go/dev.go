@@ -138,7 +138,7 @@ func rebuildRollups(src, dst string) error {
 			raws = append(raws, store.RawSeries{Name: string(e.Name), Scale: e.Scale, Vals: v})
 		}
 		for _, t := range tiers.Rollups() {
-			if err := store.RollupInto(&scratch, dst, t, cr.Start, cr.Interval, raws); err != nil {
+			if err := store.RollupInto(&scratch, dst, t, cr.Start, cr.Interval, raws, nil); err != nil {
 				return err
 			}
 		}
