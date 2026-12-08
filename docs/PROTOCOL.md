@@ -49,7 +49,7 @@ Limits:
 | `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
 | `q`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `R` |
 | `j`  | jobs        | i64 since (0 = live jobs only) | `J` |
-| `k`  | job series  | str16 key (lease id such as `L123`, or cgroup unit name) | `R` (tier `job`) |
+| `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `R` (tier `job`) |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
 
@@ -157,7 +157,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `D`  | directory | u32 generation, u16 n, n × (str16 name, u32 scale) |
 | `L`  | live sample | i64 t, u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
 | `R`  | result | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, nb × (i32 n, i32 min, i32 avg, i32 max) |
-| `J`  | jobs | JSON: `{"live":[...],"done":[...]}` |
+| `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
 | `E`  | error | text (error name) |
@@ -171,12 +171,19 @@ values than the directory has entries; missing trailing values are `NONE`.
 
 ### `J` objects
 
+`agent_coord` is whether agent-coord's `state.json` exists in
+`agent_coord_dir` when the reply is made (false: agent-coord is not
+installed, so there is nothing to track); a daemon with tracking off answers
+`{"live":[],"done":[]}`. Clients treat a missing `agent_coord` as true.
+
 `done` holds the summaries of jobs that ended at or after `since` (fields as
 in [FORMAT.md](FORMAT.md#yyyy-mmjsonl-summaries)). `live` holds running jobs
 with the same fields except `end`, plus `"now"`: an object of the latest
 value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
-`sm` %, `w` watts, `psi.*` %), and `"spark"`: the last 60 `cpu` readings
-(cores, oldest first, `null` = none).
+`sm` %, `w` watts, `psi.*` %; a series without a value is left out), and
+`"spark"`: the last 60 `cpu` readings (cores, oldest first, `null` = none).
+A numeric field the host cannot measure is `null` (macOS: the pressure and
+GPU fields); clients treat it as unavailable ("n/a"), not as an error.
 
 ## Info keys
 
@@ -202,7 +209,7 @@ value of each job series (real units: `cpu` cores, `mem` MiB, `vram` MiB,
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
-| `jobs` | `1` | per-job tracking is active |
+| `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`). Daemons before this key are older |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |

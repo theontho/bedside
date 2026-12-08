@@ -1,12 +1,19 @@
-//! Per-job tracking for agent-coord leases (Linux, cgroup v2).
+//! Per-job tracking for agent-coord leases.
 //!
-//! Every 2 s: discover agent-coord job cgroups under the user manager
-//! (`agent-coord-<lease>-<pid>.scope` and the leases' `run_unit`/`unit`
-//! services), map them to lease id, label and requester from agent-coord's
-//! state.json (read-only), and sample cpu.stat, memory.current/peak, io.stat,
-//! pressure and NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in
-//! 5-minute blocks; a summary line goes to jobs/<YYYY-MM>.jsonl when the job
-//! ends. See docs/FORMAT.md ("Job files").
+//! Linux (cgroup v2), every 2 s: discover agent-coord job cgroups under the
+//! user manager (`agent-coord-<lease>-<pid>.scope` and the leases'
+//! `run_unit`/`unit` services), map them to lease id, label and requester
+//! from agent-coord's state.json (read-only), and sample cpu.stat,
+//! memory.current/peak, io.stat, pressure and NVML per-process VRAM/SM.
+//!
+//! macOS (no cgroups), every 2 s: read state.json when it changed, take one
+//! process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's
+//! process tree from its `pid`, summing proc_pid_rusage: CPU time (own plus
+//! reaped children), phys_footprint, disk bytes and ri_energy_nj. Pressure and
+//! GPU fields are unavailable there (null in the JSON, series absent).
+//!
+//! Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
+//! jobs/<YYYY-MM>.jsonl when the job ends. See docs/FORMAT.md ("Job files").
 use crate::codec::{self, MISSING, Put, Reader, Scratch};
 use crate::collect::Collector;
 use crate::collect::parse::{self, CpuStat};
@@ -22,6 +29,25 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub const INTERVAL: u32 = 2;
+
+/// Job tracking is off in the daemon's config.
+pub const MSG_OFF: &str = "job tracking is off on this host (jobs = false in its vitals config)";
+/// The daemon predates job tracking on this OS (no `jobs` info key).
+pub const MSG_OLD: &str = "this host's vitals daemon does not track agent-coord jobs (an older version)";
+/// No agent-coord state on the host: agent-coord is optional.
+pub const MSG_NO_AGENT_COORD: &str = "agent-coord not found on this host (no state.json): no jobs to track";
+
+/// Why `vitals jobs` lists nothing: tracking off (info `jobs=0`), agent-coord
+/// not installed (the answer's `agent_coord` is false), or no jobs.
+pub fn no_jobs_note(v: &crate::json::Value, jobs_info: Option<&str>) -> &'static str {
+    if jobs_info == Some("0") {
+        return MSG_OFF;
+    }
+    if matches!(v.get("agent_coord"), Some(crate::json::Value::Bool(false))) {
+        return MSG_NO_AGENT_COORD;
+    }
+    "no agent-coord jobs in this period"
+}
 /// 5 minutes per block
 pub const BLOCK_SLOTS: usize = 150;
 const GPU_EVERY: i64 = 10;
@@ -57,6 +83,8 @@ fn short(s: &str) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct Lease {
     pub id: String,
+    /// macOS: root of the job's process tree (0: none)
+    pub pid: i64,
     pub agent: String,
     pub label: String,
     pub repo: String,
@@ -118,6 +146,15 @@ struct Job {
     spark: [f32; 60],
     spark_head: usize,
     alive: bool,
+    /// macOS: the lease's process tree
+    tree: Option<Box<Tree>>,
+    tree_root: i32,
+    /// the root's start time (µs), 0 until seen
+    tree_start: u64,
+    /// tree CPU (ns) from before the grant
+    life_base: [u64; 2],
+    /// energy counter (nJ) at the previous tick (macOS, measured)
+    prev_e: Option<u64>,
 }
 
 impl Job {
@@ -162,6 +199,11 @@ impl Job {
             spark: [f32::NAN; 60],
             spark_head: 0,
             alive: true,
+            tree: None,
+            tree_root: 0,
+            tree_start: 0,
+            life_base: [0; 2],
+            prev_e: None,
         };
         j.clear_block(now - now.rem_euclid(IV));
         j
@@ -296,6 +338,9 @@ pub struct Tracker {
     putil_buf: Vec<crate::collect::nvml::ProcessUtil>,
     prof_ns: [u64; 8],
     shut: bool,
+    // macOS process trees
+    table: ProcTable,
+    reader: RusageReader,
 }
 
 fn mark(prof: &mut [u64; 8], slot: usize, t: &mut u64) {
@@ -330,6 +375,8 @@ impl Tracker {
             putil_buf: vec![Default::default(); 256],
             prof_ns: [0; 8],
             shut: false,
+            table: ProcTable::default(),
+            reader: RusageReader::new(),
         })
     }
 
@@ -449,6 +496,15 @@ impl Tracker {
             return;
         }
         let mut pt = sys::thread_cpu_ns();
+        if sys::IS_MACOS {
+            self.acc_busy_us = 0.0;
+            self.acc_pkg_j = 0.0;
+            self.acc_pkg_known = false;
+            self.acc_gpu_j = [0.0; crate::collect::MAX_GPUS];
+            self.tick_trees(now, &mut pt);
+            self.end_tick(now, &mut pt);
+            return;
+        }
         self.refresh_leases(false);
         mark(&mut self.prof_ns, 0, &mut pt);
         self.discover(now);
@@ -501,8 +557,12 @@ impl Tracker {
         self.acc_pkg_j = 0.0;
         self.acc_pkg_known = false;
         self.acc_gpu_j = [0.0; crate::collect::MAX_GPUS];
+        self.end_tick(now, &mut pt);
+    }
 
-        // finished jobs: cgroup gone
+    /// Drop finished jobs (summary line), persist and apply retention.
+    fn end_tick(&mut self, now: i64, pt: &mut u64) {
+        // finished jobs: cgroup (or process tree) gone
         let mut i = 0;
         while i < self.jobs.len() {
             if !self.jobs[i].alive && now - self.jobs[i].last_seen > 10 {
@@ -512,7 +572,7 @@ impl Tracker {
                 i += 1;
             }
         }
-        mark(&mut self.prof_ns, 5, &mut pt);
+        mark(&mut self.prof_ns, 5, pt);
         if now - self.last_persist >= 60 {
             self.persist();
             self.last_persist = now;
@@ -521,7 +581,67 @@ impl Tracker {
             self.retention(now);
             self.last_retention = now;
         }
-        mark(&mut self.prof_ns, 4, &mut pt);
+        mark(&mut self.prof_ns, 4, pt);
+    }
+
+    // ------------------------------------------------------------ macOS trees
+
+    /// Leases with a pid become jobs; each job's process tree is walked in
+    /// one process table snapshot.
+    fn tick_trees(&mut self, now: i64, pt: &mut u64) {
+        self.refresh_leases(true);
+        mark(&mut self.prof_ns, 0, pt);
+        for j in &mut self.jobs {
+            j.alive = false;
+        }
+        let mut want_new = false;
+        for l in &self.leases {
+            if l.pid <= 0 {
+                continue;
+            }
+            let Some(j) = self.jobs.iter_mut().find(|j| j.lease.id == l.id) else {
+                want_new = true;
+                continue;
+            };
+            if j.tree_root as i64 != l.pid {
+                restart_tree(j, l);
+            }
+            j.alive = true;
+        }
+        if !want_new && !self.jobs.iter().any(|j| j.alive) {
+            return;
+        }
+        if !self.table.load() {
+            return;
+        }
+        mark(&mut self.prof_ns, 1, pt);
+        // a lease becomes a job once its process is seen (a lease whose
+        // process has ended is not tracked again)
+        if want_new {
+            for i in 0..self.leases.len() {
+                let l = &self.leases[i];
+                if l.pid <= 0 || self.jobs.iter().any(|j| j.lease.id == l.id) {
+                    continue;
+                }
+                if self.jobs.len() >= MAX_JOBS {
+                    break;
+                }
+                if !self.table.has(l.pid as i32) {
+                    continue;
+                }
+                let l = l.clone();
+                let mut j = Job::new(l.clone(), &tree_unit(&l), now);
+                j.tree = Some(Box::default());
+                j.tree_root = l.pid as i32;
+                self.restore(&mut j);
+                self.jobs.push(j);
+            }
+        }
+        let now_ns = sys::mono_ns();
+        for j in self.jobs.iter_mut().filter(|j| j.alive) {
+            sample_tree(&mut self.files, &self.table, &mut self.reader, j, now, now_ns);
+        }
+        mark(&mut self.prof_ns, 2, pt);
     }
 
     /// Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup.
@@ -678,7 +798,9 @@ impl Tracker {
         if since > 0 {
             append_summaries(&self.files.dir, since, out);
         }
-        out.push_str("]}");
+        // agent-coord is optional: say whether its state file exists
+        let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
+        out.push_str(if found { "],\"agent_coord\":true}" } else { "],\"agent_coord\":false}" });
     }
 
     /// Series of one job (lease id or unit) as a query result (tier "job").
@@ -741,6 +863,37 @@ fn sample_job(files: &mut Files, j: &mut Job, now_ns: u64) {
     };
     j.last_seen = now;
     let cs = parse::parse_cpu_stat(cpu_text);
+    record_cpu(files, j, now, dt, cs);
+    let num = |t: &str| parse::parse_u64(t.trim_matches([' ', '\n']));
+    if let Some(cur) = read_text(&j.files[1], &mut buf).and_then(num) {
+        record_mem(files, j, now, cur);
+    }
+    if let Some(pk) = read_text(&j.files[2], &mut buf).and_then(num) {
+        j.mem_peak = j.mem_peak.max(pk);
+    }
+    if let Some(m) = read_text(&j.files[3], &mut buf) {
+        record_io(files, j, now, dt, parse::parse_io_stat(m));
+    }
+    for k in 0..3 {
+        let Some(text) = read_text(&j.files[4 + k], &mut buf) else { continue };
+        let Some(v) = parse::parse_pressure(text).some_us else { continue };
+        if j.psi_base[k].is_none() {
+            j.psi_base[k] = Some(v);
+        }
+        if let Some(p) = j.prev_psi[k]
+            && dt > 0.0
+        {
+            let pct = (v.saturating_sub(p) as f64 / (dt * 1e4)).min(100.0);
+            files.record(j, now, s::PSI_CPU + k, pct.round() as i64);
+        }
+        j.prev_psi[k] = Some(v);
+        j.psi_us[k] = v;
+    }
+    j.prev_ns = now_ns;
+}
+
+/// Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline.
+fn record_cpu(files: &mut Files, j: &mut Job, now: i64, dt: f64, cs: CpuStat) {
     if j.cpu_base.is_none() {
         j.cpu_base = Some(cs);
     }
@@ -761,46 +914,380 @@ fn sample_job(files: &mut Files, j: &mut Job, now_ns: u64) {
     }
     j.prev_cpu = Some(cs);
     j.cpu = cs;
-    let num = |t: &str| parse::parse_u64(t.trim_matches([' ', '\n']));
-    if let Some(cur) = read_text(&j.files[1], &mut buf).and_then(num) {
-        files.record(j, now, s::MEM, (cur >> 20) as i64);
-        j.mem_sum += cur as f64;
-        j.mem_n += 1;
-        j.mem_peak = j.mem_peak.max(cur);
+}
+
+/// Memory in use now (bytes): the mem series, average and peak.
+fn record_mem(files: &mut Files, j: &mut Job, now: i64, cur: u64) {
+    files.record(j, now, s::MEM, (cur >> 20) as i64);
+    j.mem_sum += cur as f64;
+    j.mem_n += 1;
+    j.mem_peak = j.mem_peak.max(cur);
+}
+
+/// Cumulative disk bytes read and written: the io.r and io.w series.
+fn record_io(files: &mut Files, j: &mut Job, now: i64, dt: f64, io: [u64; 2]) {
+    if j.io_base.is_none() {
+        j.io_base = Some(io);
     }
-    if let Some(pk) = read_text(&j.files[2], &mut buf).and_then(num) {
-        j.mem_peak = j.mem_peak.max(pk);
+    if let Some(p) = j.prev_io
+        && dt > 0.0
+    {
+        files.record(j, now, s::IO_R, parse::sig(io[0].saturating_sub(p[0]) as f64 / 1024.0 / dt, 2) as i64);
+        files.record(j, now, s::IO_W, parse::sig(io[1].saturating_sub(p[1]) as f64 / 1024.0 / dt, 2) as i64);
     }
-    if let Some(m) = read_text(&j.files[3], &mut buf) {
-        let io = parse::parse_io_stat(m);
-        if j.io_base.is_none() {
-            j.io_base = Some(io);
+    j.prev_io = Some(io);
+    j.io = io;
+}
+
+// ---------------------------------------------------------------- macOS process trees
+
+fn tree_unit(l: &Lease) -> String {
+    if !l.run_unit.is_empty() {
+        l.run_unit.clone()
+    } else if !l.unit.is_empty() {
+        l.unit.clone()
+    } else {
+        format!("pid-{}", l.pid)
+    }
+}
+
+/// The lease's pid changed (a restarted unit or pidfile): follow the new
+/// tree; the job's totals keep counting.
+fn restart_tree(j: &mut Job, l: &Lease) {
+    j.tree_root = l.pid as i32;
+    j.tree_start = 0;
+    if let Some(t) = j.tree.as_mut() {
+        t.members.clear();
+    }
+    j.unit = short(&tree_unit(l));
+}
+
+fn sample_tree(files: &mut Files, table: &ProcTable, reader: &mut RusageReader, j: &mut Job, now: i64, now_ns: u64) {
+    if j.tree_start == 0 {
+        if let Some(p) = table.procs.iter().find(|p| p.pid == j.tree_root) {
+            j.tree_start = p.start_us;
         }
-        if let Some(p) = j.prev_io
+        if j.tree_start == 0 {
+            j.alive = false;
+            return;
+        }
+    }
+    let Some(mut tr) = j.tree.take() else { return };
+    let ok = tr.sample(&table.procs, j.tree_root, j.tree_start, |pid| reader.read(pid));
+    let (u, sy, rd, wr, e, mem, has_e) = (tr.u, tr.s, tr.rd, tr.wr, tr.e, tr.mem, tr.has_e);
+    j.tree = Some(tr);
+    if !ok {
+        j.alive = false;
+        return;
+    }
+    j.last_seen = now;
+    let dt = if j.prev_ns > 0 { now_ns.saturating_sub(j.prev_ns) as f64 / 1e9 } else { 0.0 };
+    j.cpu_delta_us = 0.0;
+    // a root older than the grant (hold --pid of a shell): its earlier CPU
+    // time is not the job's
+    if j.cpu_base.is_none() {
+        let root_s = j.tree_start as f64 / 1e6;
+        if j.lease.granted > 0.0 && root_s < j.lease.granted - 2.0 {
+            j.life_base = [u, sy];
+        }
+    }
+    let user_us = u.saturating_sub(j.life_base[0]) / 1000;
+    let sys_us = sy.saturating_sub(j.life_base[1]) / 1000;
+    record_cpu(files, j, now, dt, CpuStat { usage_us: user_us + sys_us, user_us, system_us: sys_us });
+    record_mem(files, j, now, mem);
+    record_io(files, j, now, dt, [rd, wr]);
+    if has_e {
+        if let Some(e0) = j.prev_e
             && dt > 0.0
         {
-            files.record(j, now, s::IO_R, parse::sig(io[0].saturating_sub(p[0]) as f64 / 1024.0 / dt, 2) as i64);
-            files.record(j, now, s::IO_W, parse::sig(io[1].saturating_sub(p[1]) as f64 / 1024.0 / dt, 2) as i64);
+            let ej = e.saturating_sub(e0) as f64 / 1e9;
+            j.e_cpu_j += ej;
+            files.record(j, now, s::W, (ej / dt * 10.0).round() as i64);
         }
-        j.prev_io = Some(io);
-        j.io = io;
-    }
-    for k in 0..3 {
-        let Some(text) = read_text(&j.files[4 + k], &mut buf) else { continue };
-        let Some(v) = parse::parse_pressure(text).some_us else { continue };
-        if j.psi_base[k].is_none() {
-            j.psi_base[k] = Some(v);
-        }
-        if let Some(p) = j.prev_psi[k]
-            && dt > 0.0
-        {
-            let pct = (v.saturating_sub(p) as f64 / (dt * 1e4)).min(100.0);
-            files.record(j, now, s::PSI_CPU + k, pct.round() as i64);
-        }
-        j.prev_psi[k] = Some(v);
-        j.psi_us[k] = v;
+        j.prev_e = Some(e);
     }
     j.prev_ns = now_ns;
+}
+
+/// One process of the system process table (macOS KERN_PROC_ALL).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProcEntry {
+    pub pid: i32,
+    pub ppid: i32,
+    pub start_us: u64,
+}
+
+/// Cumulative counters of one process (proc_pid_rusage): CPU in ns (own and
+/// of its reaped children), disk bytes, energy nJ, and its footprint now.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    pub u: u64,
+    pub s: u64,
+    pub cu: u64,
+    pub cs: u64,
+    pub rd: u64,
+    pub wr: u64,
+    pub e: u64,
+    pub mem: u64,
+    pub has_e: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Member {
+    pid: i32,
+    ppid: i32,
+    start_us: u64,
+    usage: Usage,
+    // CPU already counted for vanished children that the parent's reaped
+    // child time has not absorbed yet
+    cred_u: u64,
+    cred_s: u64,
+    read_ok: bool,
+}
+
+pub const MAX_MEMBERS: usize = 4096;
+
+/// A lease's process tree: its members at the last tick and monotonic totals.
+///
+/// CPU is exact for processes reaped inside the tree: a vanished member's
+/// last counted time becomes a credit of its parent that offsets the jump of
+/// the parent's child time when it reaps it. Disk bytes and energy are own
+/// counters only: a child's activity after its last sample (and all of a
+/// child that lived less than one 2 s tick) is not counted. Processes that
+/// leave the tree (reparented to launchd) stop counting.
+#[derive(Default)]
+pub struct Tree {
+    members: Vec<Member>,
+    next: Vec<Member>,
+    pub u: u64,
+    pub s: u64,
+    pub rd: u64,
+    pub wr: u64,
+    pub e: u64,
+    pub mem: u64,
+    pub has_e: bool,
+}
+
+/// Index of the member with `pid` in `list` (sorted by pid).
+fn by_pid(list: &[Member], pid: i32) -> Option<usize> {
+    let i = list.partition_point(|m| m.pid < pid);
+    (i < list.len() && list[i].pid == pid).then_some(i)
+}
+
+fn find_in(list: &[Member], pid: i32, start_us: u64) -> Option<usize> {
+    by_pid(list, pid).filter(|&i| list[i].start_us == start_us)
+}
+
+impl Tree {
+    /// Walk the tree of `root` in `procs` (sorted by ppid, then pid) and add
+    /// what its members used since the last call. `read(pid)` gives a
+    /// process's counters or None when it cannot be read. False: the root is
+    /// gone (or its pid now names another process).
+    pub fn sample(&mut self, procs: &[ProcEntry], root: i32, root_start_us: u64, mut read: impl FnMut(i32) -> Option<Usage>) -> bool {
+        let Some(re) = procs.iter().find(|p| p.pid == root) else { return false };
+        if re.start_us != root_start_us {
+            return false;
+        }
+        let mut next = std::mem::take(&mut self.next);
+        next.clear();
+        next.push(Member { pid: re.pid, ppid: re.ppid, start_us: re.start_us, ..Default::default() });
+        // breadth of the walk: members are appended in visit order
+        let mut k = 0;
+        while k < next.len() {
+            let pid = next[k].pid;
+            // children: the run of entries whose ppid is pid
+            let mut i = procs.partition_point(|p| p.ppid < pid);
+            while i < procs.len() && procs[i].ppid == pid {
+                let ch = procs[i];
+                i += 1;
+                if ch.pid == pid || ch.pid <= 0 {
+                    continue;
+                }
+                if next.len() >= MAX_MEMBERS {
+                    break;
+                }
+                next.push(Member { pid: ch.pid, ppid: ch.ppid, start_us: ch.start_us, ..Default::default() });
+            }
+            k += 1;
+        }
+        next.sort_unstable_by_key(|m| m.pid);
+        for m in next.iter_mut() {
+            if let Some(u) = read(m.pid) {
+                m.usage = u;
+                m.read_ok = true;
+            } else if let Some(o) = find_in(&self.members, m.pid, m.start_us) {
+                // unreadable now: keep the last counters
+                m.usage = self.members[o].usage;
+                m.usage.mem = 0;
+            }
+        }
+        // members that vanished: their counted CPU goes to the parent's credit
+        for o in &self.members {
+            if find_in(&next, o.pid, o.start_us).is_some() {
+                continue;
+            }
+            if let Some(p) = by_pid(&next, o.ppid) {
+                let p = &mut next[p];
+                p.cred_u = p.cred_u.saturating_add(o.usage.u.saturating_add(o.usage.cu).saturating_add(o.cred_u));
+                p.cred_s = p.cred_s.saturating_add(o.usage.s.saturating_add(o.usage.cs).saturating_add(o.cred_s));
+            }
+        }
+        let mut mem = 0u64;
+        let mut has_e = false;
+        for m in next.iter_mut() {
+            let o = match find_in(&self.members, m.pid, m.start_us) {
+                Some(i) => self.members[i],
+                None => Member::default(),
+            };
+            let mut dcu = m.usage.cu.saturating_sub(o.usage.cu);
+            let cred = o.cred_u.saturating_add(m.cred_u);
+            let take = dcu.min(cred);
+            dcu -= take;
+            m.cred_u = cred - take;
+            self.u = self.u.saturating_add(m.usage.u.saturating_sub(o.usage.u).saturating_add(dcu));
+            let mut dcs = m.usage.cs.saturating_sub(o.usage.cs);
+            let cred = o.cred_s.saturating_add(m.cred_s);
+            let take = dcs.min(cred);
+            dcs -= take;
+            m.cred_s = cred - take;
+            self.s = self.s.saturating_add(m.usage.s.saturating_sub(o.usage.s).saturating_add(dcs));
+            self.rd = self.rd.saturating_add(m.usage.rd.saturating_sub(o.usage.rd));
+            self.wr = self.wr.saturating_add(m.usage.wr.saturating_sub(o.usage.wr));
+            self.e = self.e.saturating_add(m.usage.e.saturating_sub(o.usage.e));
+            if m.read_ok {
+                mem = mem.saturating_add(m.usage.mem);
+            }
+            has_e |= m.usage.has_e;
+        }
+        self.mem = mem;
+        self.has_e = has_e;
+        self.next = std::mem::replace(&mut self.members, next);
+        true
+    }
+}
+
+/// The process table (macOS): one KERN_PROC_ALL snapshot, sorted by ppid.
+#[derive(Default)]
+struct ProcTable {
+    raw: Vec<u8>,
+    procs: Vec<ProcEntry>,
+}
+
+impl ProcTable {
+    fn has(&self, pid: i32) -> bool {
+        self.procs.iter().any(|p| p.pid == pid)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn load(&mut self) -> bool {
+        false
+    }
+
+    /// struct kinfo_proc (LP64, arm64 and x86_64): 648 bytes;
+    /// kp_proc.p_starttime (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
+    #[cfg(target_os = "macos")]
+    fn load(&mut self) -> bool {
+        const KP: usize = 648;
+        self.procs.clear();
+        let mut mib = [1 as libc::c_int, 14, 0]; // CTL_KERN, KERN_PROC, KERN_PROC_ALL
+        let sysctl = |mib: &mut [libc::c_int; 3], buf: *mut libc::c_void, len: &mut usize| unsafe {
+            libc::sysctl(mib.as_mut_ptr(), 3, buf, len, std::ptr::null_mut(), 0)
+        };
+        for _ in 0..4 {
+            let mut need = 0usize;
+            if self.raw.len() < 64 * KP {
+                if sysctl(&mut mib, std::ptr::null_mut(), &mut need) != 0 {
+                    return false;
+                }
+                self.raw.resize(need + need / 4 + 16 * KP, 0);
+            }
+            let mut len = self.raw.len();
+            if sysctl(&mut mib, self.raw.as_mut_ptr() as *mut libc::c_void, &mut len) != 0 {
+                // ENOMEM: the table grew past the buffer
+                need = 0;
+                if sysctl(&mut mib, std::ptr::null_mut(), &mut need) != 0 {
+                    return false;
+                }
+                let n = (need + need / 4).max(self.raw.len() * 2);
+                self.raw.resize(n, 0);
+                continue;
+            }
+            let rd32 = |r: &[u8], o: usize| i32::from_le_bytes(r[o..o + 4].try_into().unwrap());
+            for r in self.raw[..len].chunks_exact(KP) {
+                let sec = i64::from_le_bytes(r[0..8].try_into().unwrap());
+                let usec = rd32(r, 8);
+                self.procs.push(ProcEntry {
+                    pid: rd32(r, 40),
+                    ppid: rd32(r, 560),
+                    start_us: (sec.max(0) as u64) * 1_000_000 + usec.max(0) as u64,
+                });
+            }
+            self.procs.sort_unstable_by_key(|p| (p.ppid, p.pid));
+            return true;
+        }
+        false
+    }
+}
+
+/// proc_pid_rusage reader (macOS): v6 for energy, v4 before macOS 14.
+struct RusageReader {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    tb_num: u64,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    tb_den: u64,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    v6_ok: bool,
+}
+
+impl RusageReader {
+    fn new() -> Self {
+        #[allow(unused_mut)]
+        let mut r = RusageReader { tb_num: 1, tb_den: 1, v6_ok: false };
+        #[cfg(target_os = "macos")]
+        {
+            use crate::collect::darwin as d;
+            let mut tb = d::TimebaseInfo::default();
+            if unsafe { d::mach_timebase_info(&mut tb) } == 0 && tb.denom > 0 {
+                r.tb_num = tb.numer as u64;
+                r.tb_den = tb.denom as u64;
+            }
+        }
+        r
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn read(&mut self, _pid: i32) -> Option<Usage> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read(&mut self, pid: i32) -> Option<Usage> {
+        use crate::collect::darwin as d;
+        let mut ri = d::RusageV6 { uuid: [0; 16], f: [0; 80] };
+        let mut v6 = true;
+        if unsafe { d::proc_pid_rusage(pid, 6, &mut ri) } != 0 {
+            v6 = false;
+            if self.v6_ok || unsafe { d::proc_pid_rusage(pid, 4, &mut ri) } != 0 {
+                return None;
+            }
+        }
+        if v6 {
+            self.v6_ok = true;
+        }
+        let f = &ri.f;
+        let ns = |x: u64| x.saturating_mul(self.tb_num) / self.tb_den;
+        Some(Usage {
+            u: ns(f[0]),
+            s: ns(f[1]),
+            cu: ns(f[10]),
+            cs: ns(f[11]),
+            rd: f[16],
+            wr: f[17],
+            e: if v6 { f[40] } else { 0 },
+            mem: f[7],
+            has_e: v6,
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -821,6 +1308,10 @@ fn parse_lease(x: &Value) -> Option<Lease> {
         repo: short(x.str_of("repo")),
         run_unit: short(x.str_of("run_unit")),
         unit: short(x.str_of("unit")),
+        pid: match x.num_of("pid") {
+            Some(p) if (1.0..=i32::MAX as f64).contains(&p) => p as i64,
+            _ => 0,
+        },
         cores: x.num_of("cores").unwrap_or(0.0),
         mem: x.num_of("mem").unwrap_or(0.0),
         granted: x.num_of("granted").unwrap_or(0.0),
@@ -949,12 +1440,19 @@ fn common_json(b: &mut String, j: &Job, now: i64) {
     kv(b, "mem_avg", format_args!("{:.0}", crate::sys::zf(if j.mem_n > 0 { j.mem_sum / j.mem_n as f64 } else { 0.0 })));
     kv(b, "io_r", format_args!("{}", j.io[0]));
     kv(b, "io_w", format_args!("{}", j.io[1]));
-    kv(b, "psi_cpu_s", format_args!("{:.1}", crate::sys::zf(j.psi_us[0] as f64 / 1e6)));
-    kv(b, "psi_mem_s", format_args!("{:.1}", crate::sys::zf(j.psi_us[1] as f64 / 1e6)));
-    kv(b, "psi_io_s", format_args!("{:.1}", crate::sys::zf(j.psi_us[2] as f64 / 1e6)));
-    kv(b, "vram_peak", format_args!("{}", j.vram_peak));
-    kv(b, "sm_avg", format_args!("{:.1}", crate::sys::zf(if j.sm_n > 0 { j.sm_sum / j.sm_n as f64 } else { 0.0 })));
-    kv(b, "gpu_active_s", format_args!("{:.0}", crate::sys::zf(j.gpu_active_s)));
+    if j.tree.is_some() {
+        // macOS process trees: no pressure, no per-process GPU
+        for k in ["psi_cpu_s", "psi_mem_s", "psi_io_s", "vram_peak", "sm_avg", "gpu_active_s"] {
+            kv(b, k, format_args!("null"));
+        }
+    } else {
+        kv(b, "psi_cpu_s", format_args!("{:.1}", crate::sys::zf(j.psi_us[0] as f64 / 1e6)));
+        kv(b, "psi_mem_s", format_args!("{:.1}", crate::sys::zf(j.psi_us[1] as f64 / 1e6)));
+        kv(b, "psi_io_s", format_args!("{:.1}", crate::sys::zf(j.psi_us[2] as f64 / 1e6)));
+        kv(b, "vram_peak", format_args!("{}", j.vram_peak));
+        kv(b, "sm_avg", format_args!("{:.1}", crate::sys::zf(if j.sm_n > 0 { j.sm_sum / j.sm_n as f64 } else { 0.0 })));
+        kv(b, "gpu_active_s", format_args!("{:.0}", crate::sys::zf(j.gpu_active_s)));
+    }
     kv(b, "e_cpu_wh", format_args!("{:.3}", crate::sys::zf(j.e_cpu_j / 3600.0)));
     kv(b, "e_gpu_wh", format_args!("{:.3}", crate::sys::zf(j.e_gpu_j / 3600.0)));
     kv(b, "e_wh", format_args!("{:.3}", crate::sys::zf((j.e_cpu_j + j.e_gpu_j) / 3600.0)));
@@ -1320,5 +1818,48 @@ mod tests {
         sys::write_atomic(&dir.0, &format!("{}.vjs", i64::MAX - 5), b"junk").unwrap();
         let _ = read_job_series(&dir.0, "x", i64::MAX - 5);
         let _ = read_job_series(&dir.0, "x", 1_796_594_400);
+    }
+
+    #[test]
+    fn process_tree_reaped_children_counted_once() {
+        use std::collections::HashMap;
+        let mut u: HashMap<i32, Usage> = HashMap::new();
+        let mut tr = Tree::default();
+        let sorted = |mut p: Vec<ProcEntry>| {
+            p.sort_by_key(|e| (e.ppid, e.pid));
+            p
+        };
+        let e = |pid, ppid, start_us| ProcEntry { pid, ppid, start_us };
+        // root 10 -> child 11 -> grandchild 12; 99 is unrelated
+        let p1 = sorted(vec![e(99, 1, 1), e(10, 1, 5), e(11, 10, 6), e(12, 11, 7)]);
+        u.insert(99, Usage { u: 1000, ..Default::default() });
+        u.insert(10, Usage { u: 100, mem: 1, ..Default::default() });
+        u.insert(11, Usage { u: 200, s: 20, rd: 5, mem: 2, ..Default::default() });
+        u.insert(12, Usage { u: 300, e: 7, has_e: true, mem: 4, ..Default::default() });
+        assert!(tr.sample(&p1, 10, 5, |p| u.get(&p).copied()));
+        assert_eq!((tr.u, tr.mem, tr.has_e), (600, 7, true));
+        // 12 runs on to 350 and is reaped by 11 (child time 350); 11 adds 10
+        let p2 = sorted(vec![e(99, 1, 1), e(10, 1, 5), e(11, 10, 6)]);
+        u.insert(11, Usage { u: 210, s: 20, cu: 350, rd: 9, mem: 2, ..Default::default() });
+        assert!(tr.sample(&p2, 10, 5, |p| u.get(&p).copied()));
+        assert_eq!((tr.u, tr.rd, tr.e), (660, 9, 7));
+        // 11 exits (reaped by 10 with child time 210+350), unseen child 13 of
+        // 10 lived and was reaped in between (child time +40)
+        let p3 = sorted(vec![e(10, 1, 5), e(14, 1, 9)]);
+        u.insert(10, Usage { u: 100, cu: 210 + 350 + 40, mem: 1, ..Default::default() });
+        assert!(tr.sample(&p3, 10, 5, |p| u.get(&p).copied()));
+        assert_eq!((tr.u, tr.s), (700, 20));
+        // a pid reused by another process: the root is gone
+        assert!(!tr.sample(&[e(10, 1, 50)], 10, 5, |p| u.get(&p).copied()));
+        assert!(!tr.sample(&[], 10, 5, |p| u.get(&p).copied()));
+    }
+
+    #[test]
+    fn tree_job_json_has_null_pressure_and_gpu() {
+        let mut j = Job::new(Lease::default(), "pid-1", 100);
+        j.tree = Some(Box::default());
+        let mut b = String::new();
+        summary_json(&mut b, &j, 160);
+        assert!(b.contains(r#""psi_cpu_s":null,"psi_mem_s":null,"psi_io_s":null,"vram_peak":null,"sm_avg":null,"gpu_active_s":null,"e_cpu_wh""#), "{b}");
     }
 }

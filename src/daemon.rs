@@ -318,7 +318,7 @@ impl<'a> Daemon<'a> {
         } else {
             Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok()
         };
-        let jobs = if sys::IS_LINUX && cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
+        let jobs = if cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
         Ok(Daemon {
             cfg,
             reg,
@@ -361,9 +361,7 @@ impl<'a> Daemon<'a> {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
         }
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
-        if self.jobs.is_some() {
-            s += "jobs=1\n";
-        }
+        s += if self.jobs.is_some() { "jobs=1\n" } else { "jobs=0\n" };
         s += &format!("procs={}\n", self.procs.keys_text());
         self.info = s.into_bytes();
     }
