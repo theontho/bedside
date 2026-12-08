@@ -1,0 +1,32 @@
+t,load1,load5,load15,nprocs,vitals_procs,top_other
+1796691759.003,5.84,6.65,8.86,1014,11,
+1796691769.008,6.73,6.83,8.89,1014,11,corespotlightd 94%; du 55%; ArqAgent 17%; 1Password 15%; WindowServer 12%; Python 3%; claude 2%; Rex 2%; WhatsApp 2%; eslogger 2%
+1796691779.009,6.39,6.75,8.84,1014,11,corespotlightd 106%; du 54%; ArqAgent 18%; WindowServer 15%; 1Password 4%; Rex 3%; ControlCenter 2%; WhatsApp 2%; eslogger 2%; claude 2%
+1796691789.009,6.41,6.74,8.81,1015,11,corespotlightd 88%; du 57%; CodexBar 23%; ArqAgent 15%; WindowServer 13%; 1Password 4%; Python 3%; Rex 2%; WhatsApp 2%; syspolicyd 2%
+1796691799.009,6.42,6.73,8.79,1014,11,corespotlightd 111%; CodexBar 93%; du 45%; ArqAgent 16%; 1Password 14%; WindowServer 11%; opendirectoryd 4%; syspolicyd 3%; Rex 3%; claude 3%
+1796691809.009,6.50,6.74,8.77,1014,11,CodexBar 94%; corespotlightd 88%; du 60%; ArqAgent 18%; 1Password 14%; WindowServer 11%; opendirectoryd 4%; Rex 3%; Python 3%; com.apple.DriverKit-AppleBCMWLAN 2%
+1796691819.009,6.27,6.68,8.72,1014,11,CodexBar 86%; corespotlightd 85%; du 53%; ArqAgent 17%; WindowServer 13%; 1Password 7%; claude 3%; Rex 2%; launchd 2%; WhatsApp 2%
+1796691829.009,5.69,6.54,8.65,1014,11,ArqAgent 21%; 1Password 17%; WindowServer 16%; claude 5%; Rex 4%; WhatsApp 3%; claude 3%; com.apple.DriverKit-AppleBCMWLAN 3%; Python 3%; Messages 2%
+1796691839.014,8.90,7.23,8.87,1016,11,corespotlightd 134%; spotlightknowledged.updater 31%; duetexpertd 23%; ArqAgent 14%; claude 6%; claude 5%; opendirectoryd 4%; runningboardd 4%; 1Password 4%; WindowServer 4%
+1796691849.014,11.97,7.93,9.10,1016,11,corespotlightd 156%; spotlightknowledged.updater 20%; ArqAgent 15%; WindowServer 14%; duetexpertd 14%; 1Password 6%; claude 6%; loginwindow 6%; claude 4%; WhatsApp 4%
+1796691859.013,10.67,7.78,9.03,1016,11,corespotlightd 165%; duetexpertd 53%; spotlightknowledged.updater 20%; ArqAgent 18%; 1Password 16%; claude 6%; claude 5%; WindowServer 3%; WhatsApp 3%; com.apple.DriverKit-AppleBCMWLAN 3%
+1796691869.012,11.65,8.10,9.13,1015,11,corespotlightd 166%; duetexpertd 33%; 1Password 15%; mediaanalysisd 15%; ArqAgent 11%; spotlightknowledged.updater 6%; Brave 5%; claude 4%; claude 3%; WindowServer 2%
+1796691879.013,12.08,8.31,9.19,1018,11,corespotlightd 193%; mediaanalysisd 54%; duetexpertd 23%; ArqAgent 15%; launchd 5%; claude 4%; claude 4%; 1Password 4%; WhatsApp 3%; WindowServer 3%
+1796691889.013,12.56,8.54,9.26,1022,11,corespotlightd 112%; mediaanalysisd 61%; ArqAgent 11%; 1Password 10%; spotlightknowledged.updater 9%; fseventsd 8%; duetexpertd 6%; mds 3%; WindowServer 2%; eslogger 2%
+1796691899.013,12.38,8.64,9.29,1015,11,mediaanalysisd 139%; corespotlightd 121%; ArqAgent 16%; spotlightknowledged.updater 11%; duetexpertd 9%; fseventsd 8%; 1Password 8%; modelcatalogd 6%; claude 6%; claude 4%
+1796691909.007,13.44,9.00,9.41,1014,11,mediaanalysisd 122%; corespotlightd 99%; mobileassetd 20%; modelcatalogd 15%; ArqAgent 15%; WindowServer 7%; loginwindow 5%; claude 4%; io.tailscale.ipn.macsys.network-extension 4%; WhatsApp 3%
+1796691919.013,16.71,9.82,9.69,1016,11,corespotlightd 136%; mediaanalysisd 102%; mobileassetd 28%; 1Password 20%; ArqAgent 14%; modelcatalogd 8%; claude 5%; claude 4%; WhatsApp 3%; WindowServer 3%
+1796691929.014,16.50,10.01,9.76,1015,11,mediaanalysisd 185%; corespotlightd 129%; ArqAgent 17%; 1Password 12%; mobileassetd 7%; claude 5%; claude 5%; WhatsApp 4%; WindowServer 3%; spotlightknowledged.updater 3%
+1796691939.014,17.17,10.36,9.89,1014,11,corespotlightd 255%; mediaanalysisd 183%; ArqAgent 13%; spotlightknowledged.updater 12%; 1Password 8%; usernoted 8%; coreaudiod 7%; Grok 7%; claude 5%; launchd 5%
+1796691949.015,16.58,10.46,9.93,1014,11,mediaanalysisd 186%; corespotlightd 119%; ArqAgent 19%; 1Password 11%; coreaudiod 10%; spotlightknowledged.updater 7%; WindowServer 6%; claude 5%; ControlCenter 4%; WhatsApp 4%
+1796691959.014,16.37,10.62,9.99,1014,11,corespotlightd 177%; mediaanalysisd 145%; ArqAgent 20%; coreaudiod 10%; 1Password 9%; claude 5%; spotlightknowledged.updater 4%; WhatsApp 4%; WindowServer 3%; Messages 3%
+1796691969.014,16.83,10.91,10.10,1014,11,corespotlightd 147%; mediaanalysisd 107%; ArqAgent 19%; spotlightknowledged.updater 19%; WindowServer 8%; loginwindow 6%; claude 5%; coreaudiod 5%; WhatsApp 4%; launchd 3%
+1796691979.014,14.85,10.68,10.03,1013,11,mediaanalysisd 97%; 1Password 21%; corespotlightd 18%; ArqAgent 18%; claude 5%; WindowServer 3%; Brave 3%; WhatsApp 3%; Messages 2%; ArqMonitor 2%
+1796691989.014,14.06,10.66,10.03,1014,11,mediaanalysisd 97%; ArqAgent 20%; photolibraryd 13%; 1Password 12%; claude 5%; Python 3%; WindowServer 3%; WhatsApp 3%; io.tailscale.ipn.macsys.network-extension 3%; lsd 2%
+1796691999.014,12.42,10.42,9.95,1013,11,mediaanalysisd 71%; photolibraryd 48%; ArqAgent 23%; 1Password 9%; claude 7%; launchd 4%; WhatsApp 4%; WindowServer 3%; Messages 3%; ArqMonitor 3%
+1796692009.014,11.63,10.32,9.92,1015,11,photolibraryd 44%; mediaanalysisd 35%; ArqAgent 21%; 1Password 18%; managedcorespotlightd 7%; claude 7%; WhatsApp 4%; Signal 4%; Python 3%; WindowServer 3%
+1796692019.014,10.59,10.15,9.87,1016,11,mediaanalysisd 65%; photolibraryd 63%; ArqAgent 19%; 1Password 9%; claude 5%; WindowServer 3%; WhatsApp 3%; Messages 2%; ArqMonitor 2%; Brave 2%
+1796692029.014,10.54,10.16,9.87,1015,11,mediaanalysisd 96%; photolibraryd 62%; ArqAgent 18%; WindowServer 8%; claude 6%; loginwindow 6%; launchd 4%; WhatsApp 4%; Python 3%; ArqMonitor 3%
+1796692039.023,9.62,9.97,9.81,1015,11,mediaanalysisd 98%; photolibraryd 67%; 1Password 20%; ArqAgent 20%; claude 5%; WindowServer 4%; WhatsApp 3%; logd 3%; ArqMonitor 2%; Messages 2%
+1796692049.014,9.27,9.89,9.78,1015,11,mediaanalysisd 100%; photolibraryd 67%; ArqAgent 21%; claude 5%; WindowServer 3%; Python 3%; Grok 3%; WhatsApp 3%; logd 3%; Messages 2%
+1796692059.014,8.60,9.73,9.73,1018,11,mediaanalysisd 99%; photolibraryd 63%; ArqAgent 17%; 1Password 16%; claude 5%; launchd 4%; WindowServer 4%; Grok 3%; WhatsApp 3%; logd 3%

@@ -200,16 +200,16 @@ Reading:
   Python's TUI (about 1%), and Python's and TypeScript's daemons under a
   client reach 1% of a core.
 
-### Fleet view (Mac only)
+### Fleet view
 
 **Measured under load** (lighter: load average 4.5, 2.4 to 7.1, about
 1,007 processes; a backup agent and the parity harness were running). Each
 port's TUI with `--fleet`, 160x48, for 5 minutes (12:36:28 to 12:41:28),
 all eleven side by side. Every TUI showed all three hosts (the Mac,
 gpu-box and nas), so each TUI held three daemon connections: its own
-daemon on the Mac and that port's daemons on the two Linux hosts. Only the
-Mac processes were measured; the remote daemons' extra cost is not
-included. Data: [shootout/fleet.csv](shootout/fleet.csv).
+daemon on the Mac and that port's daemons on the two Linux hosts. This
+window measured only the Mac processes; gpu-box and the remote daemons
+follow below. Data: [shootout/fleet.csv](shootout/fleet.csv).
 
 | port | TUI CPU % | TUI RSS MB mean / max | daemon CPU % | daemon RSS MB mean / max |
 |---|---|---|---|---|
@@ -232,6 +232,116 @@ of a core, the only TUI whose cost grows clearly with the number of hosts.
 The local daemons cost less than in the single-host window (0.43 to 0.47%
 for the compiled ports) because the fleet view does not show the process
 box.
+
+#### Fleet view on gpu-box, and the Mac re-run (added after the shootout)
+
+**Measured under load** on 7 December after the main runs, **with the
+post-shootout binaries** (fixes4 and zig-sync-frame: `F_FULLFSYNC` on
+macOS, and TUIs that ask for the process and sensors boxes right after
+each draw). They are therefore not directly comparable with the Mac
+window above, so the Mac fleet window was run again with the same
+binaries. Each window had each port's TUI with `--fleet`, 160x48, all
+eleven side by side, for 5 minutes (`tools/shootout/tui-window.sh`). Every
+TUI showed all three hosts. Data: [shootout/fleet.csv](shootout/fleet.csv)
+(window `fleet-postfix`), raw samples in
+[shootout/raw/fleet-postfix/](shootout/raw/fleet-postfix/).
+
+| host | when | load average (1 min): mean (min-max) | processes | what else was running |
+|---|---|---|---|---|
+| gpu-box | 17:02:39 to 17:07:39 | 23.3 (14.7-36.0) | 1,103-3,569 | other users' batch jobs (Python, about 4.7 cores), a browser; the owner's TUI wall (one TUI per port, single-host view, against the gpu-box daemons) stayed open |
+| Mac (M1 Pro) | 17:08:39 to 17:13:39 | 11.5 (6.1-22.8) | 1,025-1,050 | media analysis and the photo library, a backup agent, Spotlight |
+
+| port | gpu-box: TUI CPU % | gpu-box: TUI RSS MB mean / max | gpu-box: daemon CPU % | gpu-box: daemon RSS MB mean / max | Mac (re-run): TUI CPU % | Mac (re-run): TUI RSS MB mean / max | Mac (re-run): daemon CPU % | Mac (re-run): daemon RSS MB mean / max |
+|---|---|---|---|---|---|---|---|---|
+| Zig | 0.117 (0.110-0.130) | 7.0 / 7.0 | 0.763 (0.660-0.820) | 19.0 / 19.0 | 0.113 (0.110-0.120) | 9.1 / 9.1 | 0.337 (0.310-0.360) | 14.5 / 14.6 |
+| Rust | 0.140 (0.130-0.150) | 5.2 / 5.2 | 0.867 (0.720-0.970) | 18.5 / 18.5 | 0.127 (0.120-0.130) | 8.5 / 8.5 | 0.333 (0.300-0.370) | 12.3 / 12.3 |
+| C | 0.157 (0.140-0.170) | 4.4 / 4.4 | 0.823 (0.680-0.940) | 21.3 / 21.3 | 0.157 (0.140-0.170) | 7.9 / 7.9 | 0.327 (0.310-0.360) | 13.3 / 13.3 |
+| C++ | 0.147 (0.140-0.150) | 7.4 / 7.4 | 0.820 (0.650-0.960) | 19.1 / 19.1 | 0.123 (0.110-0.140) | 8.9 / 8.9 | 0.337 (0.320-0.360) | 12.8 / 12.8 |
+| Odin | 0.133 (0.130-0.140) | 7.6 / 7.6 | 0.800 (0.660-0.910) | 22.4 / 22.4 | 0.133 (0.120-0.150) | 9.7 / 9.8 | 0.337 (0.300-0.380) | 13.1 / 13.1 |
+| Go | 0.217 (0.210-0.230) | 14.3 / 14.4 | 1.330 (1.020-1.540) | 29.3 / 30.9 | 0.257 (0.240-0.290) | 16.6 / 16.9 | 0.357 (0.320-0.390) | 20.1 / 20.2 |
+| Nim | 0.190 (0.180-0.200) | 6.0 / 6.0 | 0.857 (0.700-0.980) | 31.1 / 31.1 | 0.187 (0.180-0.190) | 8.3 / 8.3 | 0.343 (0.320-0.380) | 12.2 / 12.2 |
+| Swift | 0.177 (0.170-0.190) | 10.8 / 10.8 | 0.890 (0.750-1.000) | 20.9 / 20.9 | 0.230 (0.220-0.250) | 10.1 / 10.2 | 0.350 (0.320-0.380) | 13.8 / 13.8 |
+| Objective-C | 0.193 (0.190-0.200) | 18.0 / 18.0 | 0.837 (0.690-0.940) | 30.7 / 30.7 | 0.163 (0.160-0.170) | 9.5 / 9.5 | 0.330 (0.310-0.360) | 12.7 / 13.5 |
+| Python | 2.537 (2.390-2.610) | 22.6 / 22.6 | 1.393 (1.080-1.610) | 60.3 / 60.3 | 2.123 (1.980-2.330) | 27.4 / 27.5 | 0.573 (0.550-0.610) | 27.7 / 27.7 |
+| TypeScript | 0.837 (0.710-0.990) | 71.4 / 108.9 | 1.203 (1.140-1.280) | 146.9 / 164.1 | 0.940 (0.680-1.090) | 122.4 / 126.5 | 0.800 (0.720-0.920) | 112.1 / 122.9 |
+
+Reading:
+
+- **The fleet TUIs cost the same on gpu-box as on the Mac**: 0.12 to 0.22%
+  of a core and 4 to 18 MB for the compiled ports, Zig the cheapest and Go
+  the dearest. Python's fleet TUI costs 2.1 to 2.5% of a core on both
+  hosts, and TypeScript's 0.8 to 0.9% with 70 to 120 MB.
+- Against the first Mac window the compiled TUIs cost 0.01 to 0.05 points
+  more and their daemons about 0.1 less (0.33 to 0.36%). The new binaries
+  request the boxes right after each draw; the load was also different.
+  The order between ports did not change.
+- **The gpu-box daemon column is not a fleet-only cost.** Those daemons
+  were also serving the owner's TUI wall (one single-host TUI per port,
+  with the process box), and the process count swung between 1,100 and
+  3,600. Read only the order there:
+  the compiled ports 0.76 to 0.89%, Go, Python and TypeScript 1.2 to 1.4%.
+
+#### What a fleet TUI costs the daemons it watches (added after the shootout)
+
+The daemons on the other hosts do extra work for every fleet TUI that
+watches them: they answer its subscription and send live frames over TCP.
+To measure that cost, the installed daemons on nas and the Mac were sampled
+in three consecutive 5-minute windows, all eleven side by side, with the
+same post-shootout binaries as above:
+
+1. **no client**, 16:56:39 to 17:01:39;
+2. **fleet from gpu-box**, the gpu-box fleet window above, during which
+   each nas and Mac daemon had one fleet TUI watching it over the network;
+3. **fleet from the Mac**, the Mac re-run above (nas only, since the Mac
+   daemons then also had their local TUI).
+
+The owner's TUI walls on the Mac and nas, which are clients of these
+daemons, were closed for the three windows and reopened afterwards. Data:
+[shootout/fleet-remote.csv](shootout/fleet-remote.csv) and
+[shootout/fleet-remote-background.csv](shootout/fleet-remote-background.csv).
+
+| host | window | load average (1 min): mean (min-max) | processes | what else was running |
+|---|---|---|---|---|
+| nas | no client | 7.7 (4.5-11.3) | 422-469 | other users' jobs (Python, a headless browser, Node: about 1.9 cores) |
+| nas | fleet from gpu-box | 8.2 (4.7-11.7) | 426-477 | the same jobs (about 2.2 cores) |
+| nas | fleet from the Mac | 5.8 (4.3-9.4) | 409-442 | the same jobs (about 1.5 cores) |
+| Mac (M1 Pro) | no client | 5.3 (3.0-10.4) | 991-1,020 | a disk scan, a backup agent, Spotlight |
+| Mac (M1 Pro) | fleet from gpu-box | 11.2 (5.7-17.2) | 1,013-1,022 | Spotlight and media analysis (about 1.5 cores), a backup agent |
+
+Daemon CPU % of one core over the window, with the extra cost over no
+client in brackets, and RSS MB mean:
+
+| port | nas: no client | nas: 1 fleet TUI (gpu-box) | nas: 1 fleet TUI (Mac) | nas: RSS no client / with | Mac: no client | Mac: 1 fleet TUI (gpu-box) | Mac: RSS no client / with |
+|---|---|---|---|---|---|---|---|
+| Zig | 0.097 | 0.250 (+0.153) | 0.240 (+0.143) | 7.2 / 7.4 | 0.197 | 0.390 (+0.193) | 12.2 / 13.2 |
+| Rust | 0.100 | 0.283 (+0.183) | 0.273 (+0.173) | 6.7 / 6.7 | 0.180 | 0.393 (+0.213) | 9.9 / 10.9 |
+| C | 0.100 | 0.267 (+0.167) | 0.257 (+0.157) | 6.1 / 6.0 | 0.190 | 0.380 (+0.190) | 11.4 / 11.9 |
+| C++ | 0.097 | 0.273 (+0.176) | 0.260 (+0.163) | 8.1 / 8.3 | 0.187 | 0.423 (+0.236) | 10.4 / 11.5 |
+| Odin | 0.093 | 0.263 (+0.170) | 0.253 (+0.160) | 8.4 / 8.7 | 0.183 | 0.410 (+0.227) | 11.0 / 11.8 |
+| Go | 0.173 | 0.533 (+0.360) | 0.500 (+0.327) | 14.0 / 14.8 | 0.230 | 0.450 (+0.220) | 17.9 / 18.3 |
+| Nim | 0.103 | 0.293 (+0.190) | 0.283 (+0.180) | 10.9 / 11.0 | 0.193 | 0.437 (+0.244) | 9.9 / 11.0 |
+| Swift | 0.107 | 0.297 (+0.190) | 0.290 (+0.183) | 8.6 / 9.5 | 0.200 | 0.403 (+0.203) | 10.5 / 11.6 |
+| Objective-C | 0.113 | 0.280 (+0.167) | 0.270 (+0.157) | 18.9 / 19.2 | 0.190 | 0.413 (+0.223) | 11.2 / 11.7 |
+| Python | 0.370 | 0.487 (+0.117) | 0.467 (+0.097) | 21.2 / 21.8 | 0.337 | 0.663 (+0.326) | 24.5 / 25.8 |
+| TypeScript | 0.303 | 0.557 (+0.254) | 0.650 (+0.347) | 88.9 / 74.6 | 0.273 | 0.967 (+0.694) | 105.2 / 121.2 |
+
+Reading:
+
+- **One fleet TUI adds 0.14 to 0.19 points to each compiled daemon on nas
+  and 0.19 to 0.24 on the Mac**, the same for every compiled port: the
+  daemon's CPU rises to about 2.7 times its no-client cost on nas and
+  twice on the Mac. Whether the TUI runs on gpu-box or the Mac makes no
+  difference for the compiled ports (within 0.015 points). A fleet client costs a daemon less than the local single-host
+  TUI in section 2 (0.2 to 0.45 points) because the fleet view does not
+  ask for the process box.
+- **Go** adds 0.33 to 0.36 points on nas, twice the others, but only 0.22
+  on the Mac. **TypeScript** adds 0.25 to 0.35 on nas and 0.69 on the Mac.
+  **Python** adds 0.10 to 0.12 on nas, over an idle cost that was already
+  high in this window (0.37%), and 0.33 on the Mac.
+- Memory barely moves: under 1.1 MB more for every compiled port.
+  TypeScript's RSS moves with its garbage collector in both directions.
+- Each extra fleet TUI watching a host should add about the same again.
+  Only one client per daemon was measured.
 
 ## 3. Latency
 
@@ -897,7 +1007,7 @@ measured under load, so ports in the same cell are not distinguishable.
 |---|---|---|---|
 | idle daemon CPU (§1) | C, C++, Odin, Rust, Zig, Nim, Objective-C, Swift (0.17-0.20% Mac/gpu-box, 0.09-0.10% nas) | Go (+20-55%) | Python (+40-85%), TypeScript (1.4-3.5x) |
 | idle daemon memory (§1) | C, Rust, C++ (5-16 MB) | Zig, Odin, Nim, Swift (8-20 MB) | Go, Objective-C on Linux (17-30 MB), Python (25-37 MB), TypeScript (77-126 MB) |
-| TUI cost (§2) | Zig, C++, Odin, Rust (0.05-0.09%) | Nim, Go, Swift, C, Objective-C (0.09-0.17%) | TypeScript (about 0.6%, 85-130 MB), Python (about 1%, 1.9% in the fleet view) |
+| TUI cost (§2) | Zig, C++, Odin, Rust (0.05-0.09%) | Nim, Go, Swift, C, Objective-C (0.09-0.17%) | TypeScript (about 0.6%, 85-130 MB), Python (about 1%, 1.9 to 2.5% in the fleet view) |
 | daemon cost with a client (§2) | all compiled ports except Go (0.29-0.65%) | Go (+40-80% on Linux) | Python, TypeScript (1.5-2x) |
 | start-up (§3) | all compiled ports (25-55 ms) | | Python, TypeScript (85-125 ms) |
 | export / summary (§3) | Rust, then C++, Odin, Go | Zig, Nim, Swift; C and Objective-C exports | TypeScript (3-6x), Python (7-18x) |
@@ -1038,6 +1148,15 @@ order the ports were written in (see Caveats) and adding build disk use:
   are wall-clock times, which load does affect, so differences under about
   25% between ports there are not meaningful. The tables compare ports
   measured together, not against numbers from other days.
+- The additions of 7 December after the main runs (Go and TypeScript
+  builds on gpu-box, Linux build disk, the export profile, the gpu-box
+  fleet window, the Mac fleet re-run and the remote-daemon windows) were
+  measured under load as well, with the load given in each section. The
+  fleet and remote-daemon windows used the binaries installed after the
+  fixes4 and zig-sync-frame branches, so compare them with each other, not
+  with the first Mac fleet window. On gpu-box the owner's TUI wall stayed
+  open during the fleet window. It is a client of the gpu-box daemons, so
+  that window's daemon column includes it, but its TUI columns do not.
 - The idle windows are 15 minutes, not 30, and the TUI windows are 10
   minutes. The spread between sub-windows is shown and is small for every
   port except TypeScript (its garbage collector runs in bursts).
@@ -1067,6 +1186,9 @@ python3 tools/shootout/loc.py                              # lines of code
 agent-coord run --cores 4 --mem 4G --label vitals-shootout-build -- \
   tools/shootout/build-times.sh "$PWD" builds.csv           # build times
 python3 tools/shootout/build-table.py docs/shootout/builds.csv builds.csv
+agent-coord run --cores 4 --mem 4G --label vitals-shootout-build -- sh -c \
+  'tools/shootout/build-disk.sh "$PWD" disk.csv && tools/shootout/dev-disk.sh "$PWD" dev.csv &&
+   tools/shootout/split-cache.sh "$PWD" > split.csv'      # build disk
 agent-coord run --cores 4 --mem 4G --label vitals-shootout-parity -- \
   parity/run.sh vitals-zig vitals-rs vitals-c vitals-cpp vitals-odin \
   vitals-go vitals-nim vitals-swift vitals-objc vitals-py vitals-ts
@@ -1077,6 +1199,9 @@ tools/shootout/idle-window.sh OUT idle 900 START          # idle daemons
 CHILDREN=1700 tools/shootout/idle-window.sh OUT procs 900  # + idle processes
 tools/shootout/tui-window.sh OUT tui 600 START             # 11 TUIs, 160x48
 tools/shootout/tui-window.sh OUT fleet 300 -- --fleet      # fleet view
+tools/shootout/idle-window.sh OUT base 300 START          # remote hosts: no client,
+tools/shootout/idle-window.sh OUT remote-g 300 START2     # then while another host's
+                                                          # fleet window runs
 python3 tools/shootout/summarize.py --header --windows 3 --host mac \
   --window-label idle OUT/idle > idle.csv
 python3 tools/shootout/table.py idle.csv daemon            # Markdown table
