@@ -918,7 +918,7 @@ pub(crate) struct State<'c> {
     pv: panels::PanelState,
     /// `o`: the process/sensors boxes off where they are on by default
     /// (wide, narrow, strip) and on where they are off (medium)
-    panels_flip: bool,
+    panel_show: [Option<bool>; btop::BOX_COUNT],
     /// clickable areas of the last frame
     hits: Hits,
     /// host view page taller than the window (narrow btop layouts that
@@ -1004,7 +1004,7 @@ impl<'c> State<'c> {
             key_pend_ns: 0,
             await_live: false,
             pv: panels::PanelState::new(),
-            panels_flip: false,
+            panel_show: [None; btop::BOX_COUNT],
             hits: Hits::default(),
             vscroll: 0,
             vmax: 0,
@@ -1265,9 +1265,52 @@ impl<'c> State<'c> {
         self.pv.local_refresh(&mut l.procs, &mut l.procs_w, &mut l.col, &l.reg, &l.sample, cpu_w);
     }
 
+    /// Whether the current host's directory advertises any power series.
+    fn has_power(&self) -> bool {
+        self.dir.names.iter().any(|n| {
+            let b = n.as_bytes();
+            n.starts_with("p.") || (b.len() > 3 && b[1].is_ascii_digit() && n.ends_with(".pw"))
+        })
+    }
+
     /// Which boxes the btop layout has for this host.
     fn box_opts(&self, has_power: bool) -> btop::Opts {
-        btop::Opts { has_gpu: false, has_power, procs: panels::supports_procs(&self.info), sensors: panels::supports_sensors(&self.info), flip: self.panels_flip }
+        btop::Opts {
+            has_gpu: false,
+            has_power,
+            procs: panels::supports_procs(&self.info),
+            sensors: panels::supports_sensors(&self.info),
+            show: self.panel_show,
+        }
+    }
+
+    /// Toggle one of the 7 numbered btop boxes (`1`–`7`), keeping at least
+    /// one box visible. Returns true when visibility changed.
+    fn toggle_panel(&mut self, idx: usize) -> bool {
+        if idx >= btop::BOX_COUNT || self.style != ViewStyle::Btop || self.show_jobs || self.show_agents || self.show_fleet {
+            return false;
+        }
+        let kind = btop::kind_of(self.scr_w, self.scr_h);
+        if kind == btop::Kind::Ticker {
+            return false;
+        }
+        let o = self.box_opts(self.has_power());
+        if !o.avail()[idx] {
+            return false;
+        }
+        let vis = o.visible(kind);
+        if vis[idx] {
+            if vis.iter().filter(|&&v| v).count() <= 1 {
+                return false;
+            }
+            self.panel_show[idx] = Some(false);
+        } else {
+            self.panel_show[idx] = Some(true);
+        }
+        if idx == btop::BOX_PROCS {
+            self.pv.scroll = 0;
+        }
+        true
     }
 
     /// Load history for every graphed series (the whole ring, or only the gap
@@ -1642,13 +1685,6 @@ impl<'c> State<'c> {
                     }
                 }
                 b's' | b'S' => self.net_sync = !self.net_sync,
-                b'o' | b'O' => {
-                    if self.style != ViewStyle::Btop || !self.panels_avail() {
-                        continue;
-                    }
-                    self.panels_flip = !self.panels_flip;
-                    self.pv.scroll = 0;
-                }
                 b'f' | b'F' => self.toggle_fleet(),
                 b'p' | b'P' => {
                     set_privacy((privacy() + 1) % 3);
@@ -1656,13 +1692,18 @@ impl<'c> State<'c> {
                 }
                 b'1'..=b'9' => {
                     let idx = (k - b'1') as usize;
-                    // in the fleet view a number opens that host
-                    if self.show_fleet && idx < self.hosts.len() {
-                        self.toggle_fleet();
-                    }
-                    if idx < self.hosts.len() && idx != self.host_i {
-                        self.host_i = idx;
-                        self.want_connect = true;
+                    if self.show_fleet {
+                        if idx < self.hosts.len() {
+                            self.toggle_fleet();
+                            if idx != self.host_i {
+                                self.host_i = idx;
+                                self.want_connect = true;
+                            }
+                        } else {
+                            continue;
+                        }
+                    } else if !self.toggle_panel(idx) {
+                        continue;
                     }
                 }
                 _ => continue,
@@ -1870,15 +1911,6 @@ impl<'c> State<'c> {
             Act::Nav(n) => self.nav(n, true),
             Act::Procs => false,
         }
-    }
-
-    /// The host offers process or sensor lists and the btop layout at this
-    /// size can show them.
-    fn panels_avail(&self) -> bool {
-        if !panels::supports_procs(&self.info) && !panels::supports_sensors(&self.info) {
-            return false;
-        }
-        btop::kind_of(self.scr_w, self.scr_h) != btop::Kind::Ticker
     }
 
     /// Show or leave the fleet view; its connections are open only while
@@ -2446,12 +2478,10 @@ impl State<'_> {
             (true, true) => "s unsync",
             (true, false) => "s sync",
         };
-        let o = if !(btop_ && self.panels_avail()) {
-            ""
-        } else if self.pv.want_procs || self.pv.want_sensors {
-            "o hide procs"
+        let panels_hint = if btop_ && btop::kind_of(self.scr_w, self.scr_h) != btop::Kind::Ticker {
+            "1-7 panels"
         } else {
-            "o procs"
+            ""
         };
         let pv = match privacy() {
             0 => "p privacy",
@@ -2470,8 +2500,9 @@ impl State<'_> {
             Hint::new(" scroll").joined(),
             Hint::act(if btop_ { "b classic" } else { "b btop" }, Act::Key(b'b')),
             Hint::act(sync, Act::Key(b's')),
-            Hint::act(o, Act::Key(b'o')),
+            Hint::new(panels_hint),
             Hint::act(if self.hosts.len() > 1 { "tab host" } else { "" }, Act::Key(b'\t')),
+            Hint::act(if self.hosts.len() > 1 { "f fleet" } else { "" }, Act::Key(b'f')),
             Hint::act("j jobs", Act::Key(b'j')),
             Hint::act("a agents", Act::Key(b'a')),
             Hint::act(pv, Act::Key(b'p')),
