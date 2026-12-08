@@ -2470,6 +2470,124 @@ paths, and the import itself was checked with `compare-import.py` above.
 
 No new difference.
 
+## Fixes on branch mac-jobs (7 December 2026, Zig then all ports)
+
+agent-coord job tracking on macOS. Linux tracks leases by their cgroups;
+macOS has none, so a lease that has a pid (`run`, `hold --pid`,
+`--pidfile`/`--unit` leases; agent-coord's state.json `pid` field) is
+tracked as its process tree. Rule, the same in all eleven:
+
+- every 2 s, `stat` state.json (re-read when it changed); if a lease with a
+  pid has no job yet, or any job is alive, take one `sysctl KERN_PROC_ALL`
+  snapshot (pid, ppid, start time), sorted by (ppid, pid), shared by all
+  leases;
+- a lease becomes a job once its pid is in the snapshot (unit = the
+  lease's `run_unit`, else `unit`, else `pid-<pid>`; start = grant time).
+  If the lease's pid changes the job follows the new tree and keeps its
+  totals. A root whose start time no longer matches is gone;
+- walk the root's descendants by ppid (at most 4096, then sorted by pid) and
+  read each with `proc_pid_rusage` (v6; v4 without energy before macOS 14):
+  CPU user/system (own plus reaped children, Mach units times the timebase),
+  `phys_footprint`, disk bytes read/written, `ri_energy_nj`;
+- a member that vanished passes its counted CPU (own, reaped children,
+  credit) to its parent as a credit, which absorbs the jump in the parent's
+  reaped-children time, so reaped work counts once. Unreadable members keep
+  their last counters with no memory. Totals only grow;
+- a root older than the grant (`hold --pid` of a shell) counts only CPU
+  after the first sample;
+- series: `cpu`, `cpu.sys`, `mem` (sum of footprints), `io.r`, `io.w` and
+  `w` (measured energy per tick, not apportioned; `e_cpu_wh` is the
+  measured total). `psi.*`, `vram` and `sm` are absent, and in the J and
+  summary JSON `psi_cpu_s`, `psi_mem_s`, `psi_io_s`, `vram_peak`, `sm_avg`
+  and `gpu_active_s` are `null`;
+- the job ends 10 s after its tree is gone (summary line, as on Linux);
+- the daemon tracks jobs whenever `jobs` is on (it was Linux-only); the TUI
+  jobs view shows `n/a` for watts it lacks, a macOS footer ("energy
+  measured per process · pressure, GPU n/a"), and says why a host shows no jobs (below).
+
+Not counted (docs/FORMAT.md): disk bytes and energy of a child after its
+last 2 s sample (they are own counters only), processes that leave the
+tree (reparented to launchd), per-process GPU (IOAccelerator `AppUsage`
+is undocumented, 1.4 ms a read). Linux is unchanged.
+
+Daemon cost (docs/DEV-NOTES.md, "macOS job tracking cost"; M1 Pro, about
+1,040 processes, 300 s side by side): jobs off 0.153% of a core, on with
+no leases 0.150%, with 3 or 10 leases 0.187% (+0.034 points; Linux's
+cgroup tracking costs about +0.04). The snapshot is 0.5 ms cold and is
+skipped when no lease has a pid.
+
+Per port: Zig `src/jobs.zig` (Tree, `bench-jobs`); Rust, C, C++, Odin, Go,
+Nim, Swift, Objective-C, Python and TypeScript each have a portable tree
+module with the Zig unit test (`jobs_tree.*`, `JobsTree.swift`,
+`VTJobsTree.m`, Go `internal/jobs/tree.go`) and a macOS path in the
+tracker. C++ `jobs_linux.cpp` became `jobs_tracker.cpp` (`jobs_none.cpp`
+removed), Objective-C `VTJobsLinux.m` became `VTJobsTracker.m`
+(`VTJobsNone.m` removed; `VTLinuxParse.m` now also builds on the Mac), Odin
+`jobs.odin` builds for linux and darwin with an OS layer, Go reads the
+process table through cgo (`vg_kinfo_all`).
+
+Check: eleven daemons on the same fake agent-coord state (3 sleeper
+leases and a CPU, memory, disk and short-lived-children burner,
+`--dump`-style comparison of the J reply and the k names and scales):
+identical, except the last digit of `cores_max` (1.29 against 1.30 for
+Odin, Objective-C and TypeScript) and `mem_peak` within 2 MiB (the
+footprint moved between their samples). The burner's summary line in
+every port: wall 32 s, CPU 10.9 s user and 4.2 s system, 624 MiB written,
+0.01 Wh. A real `agent-coord run` lease shows the same in all eleven
+installed daemons (cores_avg 0.88-0.89, mem_peak 15 MiB, 4.1 W).
+
+**Why no jobs (user-approved addition, Zig then all ports).** The info
+reply's `jobs` key is now `1` (tracked) or `0` (`jobs = false`); a missing
+key means an older daemon. The J reply gains `"agent_coord":true|false`
+(whether `<agent_coord_dir>/state.json` exists when it answers); a daemon
+without a tracker still answers `{"live":[],"done":[]}` and clients read a
+missing key as found. The TUI jobs view and `vitals jobs` now say which
+case it is: "job tracking is off on this host (jobs = false in its vitals
+config)", "this host's vitals daemon does not track agent-coord jobs (an
+older version)", "agent-coord not found on this host (no state.json): no
+jobs to track", or, with agent-coord present, "no agent-coord jobs
+running" (TUI) and "no agent-coord jobs in this period" (CLI note under the
+column header). README says agent-coord is optional; docs/PROTOCOL.md
+documents the key and the field.
+
+**Privacy (user-approved addition).** At privacy 2 and up the net box's
+"tailscale ▼… ▲…" tag (btop layout) and the classic net line's
+"· tailscale" label read "vpn". The other views have no such label (fleet
+shows host names already masked). A unit test per port.
+
+Check: eleven daemons with no state.json and with `jobs = false`; each
+port's `jobs`, `jobs --json` and `--dump 100x6 --jobs` output is
+byte-identical to Zig's in both cases (Mac).
+
+**Unit tests**, all eleven, Mac and gpu-box: pass (tree with main 829a051
+merged). Each port has the Zig tree unit test, a no-jobs messages test and
+a privacy `vpn` label test. Linux job tracking is unchanged: the gpu-box
+and nas daemons show the same live jobs as before. One Linux difference
+that predates this branch: Go lists the cgroup units sorted by name and
+the others in readdir order, so after a restart the order of live jobs in
+the J reply can differ (seen on nas). The jobs are the same.
+
+Installed on the Mac, gpu-box and nas (all eleven; gpu-box built
+natively, the same binaries copied to nas; daemons restarted, all
+running).
+
+### Re-run (full `parity/run.sh -j 4`, all eleven installed from mac-jobs, reference = installed vitals-zig)
+
+| check | Mac | gpu-box |
+|---|---|---|
+| `cli` | Rust, C, C++ identical; the others 1/26: `summary --since 1d --json` window that ends a second later | Rust identical; C, C++ 1/26, the others 3/26 (TypeScript 4/26): `summary --since 1d` / `summary <abs>` (`--json`) windows that end a second later |
+| `flags`, `flags-notty`, `flags-daemon-interval0` | identical | identical |
+| `dump-fake-*` (btop, classic, jobs, fleet), `dump-real-history` | identical | identical |
+| `daemon-*` (start, info-keys, series, live) | identical / ok | identical / ok |
+| `dump-real-daemon-*` | 1/12 to 7/12 for every port, growing with capture order: elapsed seconds and live process rows that change between captures, as in earlier runs. At p2 the net box reads `vpn` in all eleven | 1/12 to 11/12, the same live-data differences; Rust against the Swift and Objective-C daemons identical |
+| `hostile-daemon`, `hostile-client`, `hostile-client-answers`, `stall-recover` | ok / identical | ok / identical, except Python `hostile-client-answers` 1/41 (`pipelined-1.5MiB` timed out under load; known, see python-catchup) |
+| `nodaemon-dump`, `nodaemon-pty`, `keys` | identical / ok | identical / ok |
+
+No new difference. Status at the end of the branch: the user chose Rust;
+the ten other daemons were uninstalled on the Mac and nas after this run
+(gpu-box follows), so the install note above describes the state at
+verification time.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
