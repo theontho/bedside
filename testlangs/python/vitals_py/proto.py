@@ -16,7 +16,7 @@ from .util import I32_MAX, I32_MIN, round_half_away, sane_time, sat_i64
 
 MAX_FRAME = 16 << 20
 VERSION = 1
-PORT_DEFAULT = 7786  # vitals-zig uses 7777; vitals-py runs beside it
+PORT_DEFAULT = 7786  # vitals uses 7777; vitals-py runs beside it
 NONE = I32_MIN
 
 REQ_INFO, REQ_SUBSCRIBE, REQ_QUERY, REQ_JOBS, REQ_JOB_SERIES = b"i", b"s", b"q", b"j", b"k"

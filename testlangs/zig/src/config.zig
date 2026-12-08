@@ -1,4 +1,4 @@
-//! ~/.config/vitals/config.toml: a small TOML subset (see README "Configuration").
+//! ~/.config/vitals-zig/config.toml: a small TOML subset (see README "Configuration").
 //! Supports `[section]`, `key = value` with numbers, "strings", true/false and
 //! ["string", ...] arrays, and # comments. Keys flatten to "section.key".
 const std = @import("std");
@@ -69,8 +69,8 @@ pub fn load(gpa: Allocator, path: ?[]const u8) !Config {
     errdefer cfg.arena.deinit();
     const a = cfg.arena.allocator();
     const p = if (path) |pp| try a.dupe(u8, pp) else blk: {
-        if (sys.getenv("XDG_CONFIG_HOME")) |x| break :blk try std.fmt.allocPrint(a, "{s}/vitals/config.toml", .{x});
-        break :blk try homePath(a, ".config/vitals/config.toml");
+        if (sys.getenv("XDG_CONFIG_HOME")) |x| break :blk try std.fmt.allocPrint(a, "{s}/vitals-zig/config.toml", .{x});
+        break :blk try homePath(a, ".config/vitals-zig/config.toml");
     };
     var pb: [1024]u8 = undefined;
     const text: []const u8 = sys.readFileAlloc(a, try sys.z(&pb, p), 1 << 20) catch |e| switch (e) {
@@ -80,9 +80,9 @@ pub fn load(gpa: Allocator, path: ?[]const u8) !Config {
     try apply(&cfg, text);
     if (cfg.data_dir.len == 0) {
         cfg.data_dir = if (sys.getenv("XDG_STATE_HOME")) |x|
-            try std.fmt.allocPrint(a, "{s}/vitals", .{x})
+            try std.fmt.allocPrint(a, "{s}/vitals-zig", .{x})
         else
-            try homePath(a, ".local/state/vitals");
+            try homePath(a, ".local/state/vitals-zig");
     }
     if (cfg.socket.len == 0) cfg.socket = try defaultSocket(a, cfg.data_dir);
     if (cfg.agent_coord_dir.len == 0) cfg.agent_coord_dir = try homePath(a, ".local/state/agent-coord");
@@ -94,7 +94,7 @@ pub fn load(gpa: Allocator, path: ?[]const u8) !Config {
 }
 
 pub fn defaultSocket(a: Allocator, data_dir: []const u8) ![]const u8 {
-    if (sys.getenv("XDG_RUNTIME_DIR")) |x| return std.fmt.allocPrint(a, "{s}/vitals.sock", .{x});
+    if (sys.getenv("XDG_RUNTIME_DIR")) |x| return std.fmt.allocPrint(a, "{s}/vitals-zig.sock", .{x});
     return std.fmt.allocPrint(a, "{s}/sock", .{data_dir});
 }
 

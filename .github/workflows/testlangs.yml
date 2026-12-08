@@ -43,23 +43,23 @@ jobs:
         if: runner.os == 'Linux'
         run: zig build release
       - name: Collector smoke test
-        run: ./zig-out/bin/vitals bench-sample -n 3
+        run: ./zig-out/bin/vitals-zig bench-sample -n 3
       - name: Daemon smoke test
         shell: bash
         run: |
           set -euo pipefail
           d=$(mktemp -d)
-          ./zig-out/bin/vitals daemon --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
+          ./zig-out/bin/vitals-zig daemon --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
           pid=$!
           sleep 8
-          ./zig-out/bin/vitals status --data "$d/data" --socket "$d/sock"
-          ./zig-out/bin/vitals summary --socket "$d/sock" --since 5m
-          ./zig-out/bin/vitals export --socket "$d/sock" --since 5m --metrics cpu,mem.used --csv | head -3
-          ./zig-out/bin/vitals --socket "$d/sock" --dump 100x30 > /dev/null
+          ./zig-out/bin/vitals-zig status --data "$d/data" --socket "$d/sock"
+          ./zig-out/bin/vitals-zig summary --socket "$d/sock" --since 5m
+          ./zig-out/bin/vitals-zig export --socket "$d/sock" --since 5m --metrics cpu,mem.used --csv | head -3
+          ./zig-out/bin/vitals-zig --socket "$d/sock" --dump 100x30 > /dev/null
           kill -TERM "$pid"
           wait "$pid" || true
           cat "$d/log"
-          ./zig-out/bin/vitals fsck --data "$d/data"
+          ./zig-out/bin/vitals-zig fsck --data "$d/data"
 
   c-cpp:
     strategy:

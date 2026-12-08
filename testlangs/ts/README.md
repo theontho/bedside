@@ -95,11 +95,12 @@ vitals-ts import-host-telemetry ~/.local/state/host-telemetry
 
 `vitals-ts --help` lists every option; they are the same as the Zig binary's.
 
-## Side by side with vitals (Zig)
+## Side by side with vitals
 
-vitals-ts uses its own paths, so both daemons can run on one machine:
+vitals-ts uses its own paths, so it and vitals (the Rust implementation at
+the repository root) can run on one machine:
 
-| | vitals (Zig) | vitals-ts |
+| | vitals | vitals-ts |
 |---|---|---|
 | config | `~/.config/vitals/config.toml` | `~/.config/vitals-ts/config.toml` |
 | data | `~/.local/state/vitals` | `~/.local/state/vitals-ts` |

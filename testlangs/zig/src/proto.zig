@@ -11,7 +11,7 @@ const Allocator = std.mem.Allocator;
 
 pub const max_frame: u32 = 16 << 20;
 pub const version: u32 = 1;
-pub const port_default: u16 = 7777;
+pub const port_default: u16 = 7788;
 pub const NONE: i32 = std.math.minInt(i32);
 
 pub const Req = enum(u8) {
@@ -154,13 +154,13 @@ pub fn checkQuery(start: i64, stop: i64, step: u32, names: []const []const u8) !
 
 // ---------------------------------------------------------------- connections
 
-/// Connect to "unix:/path", "/path" or "host:port" (default port 7777).
+/// Connect to "unix:/path", "/path" or "host:port" (default port 7788).
 pub fn connect(addr: []const u8) !c.fd_t {
     var path = addr;
     if (std.mem.startsWith(u8, addr, "unix:")) path = addr[5..];
     if (path.len > 0 and (path[0] == '/' or path[0] == '.')) return connectUnix(path);
     var host = addr;
-    var port: []const u8 = "7777";
+    var port: []const u8 = "7788";
     if (std.mem.lastIndexOfScalar(u8, addr, ':')) |colon| {
         host = addr[0..colon];
         port = addr[colon + 1 ..];

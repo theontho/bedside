@@ -4,7 +4,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{ .preferred_optimize_mode = .safe });
 
-    const exe = b.addExecutable(.{ .name = "vitals", .root_module = mainModule(b, target, optimize) });
+    const exe = b.addExecutable(.{ .name = "vitals-zig", .root_module = mainModule(b, target, optimize) });
     b.installArtifact(exe);
 
     const rapl = b.addExecutable(.{
@@ -31,7 +31,7 @@ pub fn build(b: *std.Build) void {
     // the macOS SDK frameworks, so build it natively on a Mac).
     const rel = b.step("release", "Build x86_64-linux-gnu release binaries into zig-out/release");
     const linux = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
-    const lexe = b.addExecutable(.{ .name = "vitals", .root_module = mainModule(b, linux, .safe) });
+    const lexe = b.addExecutable(.{ .name = "vitals-zig", .root_module = mainModule(b, linux, .safe) });
     rel.dependOn(&b.addInstallArtifact(lexe, .{ .dest_dir = .{ .override = .{ .custom = "release/x86_64-linux" } } }).step);
     const lrapl = b.addExecutable(.{
         .name = "vitals-rapl",

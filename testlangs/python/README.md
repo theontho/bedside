@@ -49,12 +49,12 @@ To run without installing:
 PYTHONPATH=testlangs/python python3 -m vitals_py --help
 ```
 
-## Side by side with vitals (Zig)
+## Side by side with vitals
 
-vitals-py keeps its own config, data and port, so it runs beside vitals-zig
-without conflict:
+vitals-py keeps its own config, data and port, so it runs beside vitals
+(the Rust implementation at the repository root) without conflict:
 
-| | vitals (Zig) | vitals-py |
+| | vitals | vitals-py |
 |---|---|---|
 | config | `~/.config/vitals/config.toml` | `~/.config/vitals-py/config.toml` |
 | data | `~/.local/state/vitals` | `~/.local/state/vitals-py` |
