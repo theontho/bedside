@@ -1,7 +1,8 @@
 #!/bin/sh
 # vitals parity harness. Usage: parity/run.sh [options] [BIN ...]
 #   BIN ...      binaries to compare; the first is the reference
-#                (default: vitals vitals-zig vitals-c vitals-odin vitals-nim vitals-swift;
+#                (default: vitals vitals-zig vitals-c vitals-odin vitals-nim vitals-swift,
+#                each port from PATH or else its build dir under testlangs/;
 #                PARITY_REF=NAME replaces the reference, e.g. vitals-rs on a host
 #                not yet migrated, which parity.py also picks by itself when
 #                vitals on PATH is the legacy Python script)

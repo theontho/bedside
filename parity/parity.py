@@ -1089,6 +1089,34 @@ def group_keys(ctx, res):
 # --------------------------------------------------------------------- main
 # vitals (the Rust implementation) is the reference; the frozen ports follow.
 DEFAULT_IMPLS = ["vitals", "vitals-zig", "vitals-c", "vitals-odin", "vitals-nim", "vitals-swift"]
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# Where each frozen port's own build puts its binary, for hosts where only
+# vitals is installed: the default set falls back to these.
+BUILT = {
+    "vitals-zig": "testlangs/zig/zig-out/bin/vitals-zig",
+    "vitals-c": "testlangs/c/build/vitals-c",
+    "vitals-cpp": "testlangs/cpp/build/vitals-cpp",
+    "vitals-odin": "testlangs/odin/build/vitals-odin",
+    "vitals-go": "testlangs/go/build/vitals-go",
+    "vitals-nim": "testlangs/nim/build/vitals-nim",
+    "vitals-swift": "testlangs/swift/.build/release/vitals-swift",
+    "vitals-objc": "testlangs/objc/build/vitals-objc",
+}
+
+
+def default_ports():
+    """The frozen ports of the default set: on PATH if installed, else built in
+    testlangs/; ports found in neither place are left out, with a note."""
+    out = []
+    for name in DEFAULT_IMPLS[1:]:
+        built = os.path.join(REPO, BUILT[name])
+        if shutil.which(name):
+            out.append(name)
+        elif os.access(built, os.X_OK):
+            out.append(built)
+        else:
+            print("parity: %s is neither on PATH nor built at %s; left out" % (name, BUILT[name]), file=sys.stderr)
+    return out
 
 
 def default_ref():
@@ -1117,7 +1145,8 @@ def default_ref():
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("impls", nargs="*", help="binaries (names on PATH or paths); the first is the reference "
-                    "(default: %s; PARITY_REF=NAME replaces the reference)" % " ".join(DEFAULT_IMPLS))
+                    "(default: %s, each port from PATH or else its testlangs/ build dir; "
+                    "PARITY_REF=NAME replaces the reference)" % " ".join(DEFAULT_IMPLS))
     ap.add_argument("--only", help="comma-separated groups: " + ",".join(GROUPS))
     ap.add_argument("--skip", help="comma-separated groups to skip")
     ap.add_argument("--data", default=os.path.expanduser("~/.local/state/vitals"),
@@ -1128,7 +1157,7 @@ def main():
     ap.add_argument("--stall-secs", type=int, default=20)
     ap.add_argument("--keep", action="store_true", help="keep the scratch dir")
     a = ap.parse_args()
-    impls = a.impls or [default_ref()] + DEFAULT_IMPLS[1:]
+    impls = a.impls or [default_ref()] + default_ports()
     ctx = Ctx()
     ctx.impls = []
     for i in impls:
