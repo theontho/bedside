@@ -209,7 +209,11 @@ that turn the wheel into arrow keys in full-screen programs (xterm mode
 
 ### On a phone
 
-![vitals on a phone, in portrait: the host page stacked into one column](docs/phone.png)
+<p>
+<img src="docs/phone.png" width="260" alt="vitals on a phone in portrait: the host page, its boxes stacked into one column">
+<img src="docs/phone-fleet.png" width="260" alt="the fleet view on a phone: one card per host">
+<img src="docs/phone-scrolled.png" width="260" alt="the host page swiped down to memory, disks, network, power, processes and sensors">
+</p>
 
 From a phone, run the TUI in a terminal app over ssh (or open a Rex
 session from the Rex phone app, e.g. one made by
@@ -219,8 +223,9 @@ it, tap a footer hint to act on it, and tap a fleet card to open that host.
 The images here are renders, not photos of a phone: the real
 `vitals-zig --privacy 2` in a 48×56 terminal (about what a 6.1" phone
 shows in portrait at a 13 pt monospace font), captured from tmux and drawn
-with xterm.js in a plain phone-shaped frame by `tools/shoot-phone.sh`. A
-screenshot from a real phone can replace docs/phone.png as is.
+with xterm.js in a plain phone-shaped frame by `tools/shoot-phone.sh`: the
+host page, the fleet view (`--fleet`) and the host page after a few swipes
+down. A screenshot from a real phone can replace docs/phone.png as is.
 
 ### Fleet view
 
