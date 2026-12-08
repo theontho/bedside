@@ -55,6 +55,12 @@ case $(uname -s) in
     sed -e "s#@HOME@/.local/bin/vitals#$bin#" -e "s#@HOME@#$HOME#g" \
       "$here/contrib/com.theontho.vitals.plist" > "$plist"
     launchctl bootout "gui/$(id -u)/com.theontho.vitals" 2>/dev/null || true
+    # bootout returns before the old job is gone; bootstrapping too early
+    # fails with "Bootstrap failed: 5: Input/output error"
+    i=0
+    while launchctl print "gui/$(id -u)/com.theontho.vitals" >/dev/null 2>&1 && [ $i -lt 50 ]; do
+      sleep 0.2; i=$((i + 1))
+    done
     launchctl bootstrap "gui/$(id -u)" "$plist"
     echo "started com.theontho.vitals"
     ;;
