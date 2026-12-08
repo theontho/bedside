@@ -372,7 +372,7 @@ pub const Daemon = struct {
         try d.col.info(&d.info);
         if (d.cfg.price_per_kwh) |p| try d.info.bytes(try std.fmt.bufPrint(&tmp, "price_per_kwh={d}\ncurrency={s}\n", .{ p, d.cfg.currency }));
         try d.info.bytes(try std.fmt.bufPrint(&tmp, "baseline_watts={d}\npsu_efficiency={d}\n", .{ d.cfg.baseline_watts, d.cfg.psu_efficiency }));
-        if (d.jobs != null) try d.info.bytes("jobs=1\n");
+        try d.info.bytes(if (d.jobs != null) "jobs=1\n" else "jobs=0\n");
         var kb: [64]u8 = undefined;
         try d.info.bytes(try std.fmt.bufPrint(&tmp, "procs={s}\n", .{d.procs.keysText(&kb)}));
     }

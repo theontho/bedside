@@ -1871,7 +1871,7 @@ fn netBox(app: *App, r: Rect) void {
             var a1: [24]u8 = undefined;
             var a2: [24]u8 = undefined;
             var tl: [80]u8 = undefined;
-            const t = fmt(&tl, "tailscale ▼{s} ▲{s}", .{ rateStr(&a1, ts_rx orelse 0), rateStr(&a2, ts_tx orelse 0) });
+            const t = fmt(&tl, "{s} ▼{s} ▲{s}", .{ tui.vpnLabel(), rateStr(&a1, ts_rx orelse 0), rateStr(&a2, ts_tx orelse 0) });
             if (!bare) _ = tagR(s, r, r.w - 1, r.h - 1, col, &.{.{ .t = t, .st = gtext() }}, true);
         }
     }
@@ -2440,6 +2440,43 @@ test "host switch A -> B -> A: never A's data under B, cached A marked with age"
         try testing.expect(!screenHas(&app.scr, "cached"));
         // and A must survive the next round trip (save it again)
     };
+}
+
+test "privacy 2 shows the tailnet traffic as vpn, not the product name" {
+    const gpa = testing.allocator;
+    var cfg = @import("config.zig").Config{ .arena = std.heap.ArenaAllocator.init(gpa) };
+    defer cfg.deinit();
+    const app = try fakeApp(gpa, &cfg, false);
+    defer freeApp(app);
+    defer tui.privacy = 0;
+    // add a tailnet interface beside eno1
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |x| gpa.free(x);
+        names.deinit(gpa);
+    }
+    for (app.dir.names) |n| try names.append(gpa, try gpa.dupe(u8, n));
+    try names.append(gpa, try gpa.dupe(u8, "n.tailscale0.rx"));
+    try names.append(gpa, try gpa.dupe(u8, "n.tailscale0.tx"));
+    try app.dir.reset(names.items.len);
+    for (names.items, 0..) |nm, i| {
+        try app.dir.set(i, nm, 1);
+        app.dir.vals[i] = @intCast(10 + (i * 37) % 90);
+    }
+    var ib: [4096]u8 = undefined;
+    const cur = app.info.buf[0..app.info.len];
+    app.info.set(try std.fmt.bufPrint(&ib, "{s}if.tailscale0=tailscale\n", .{cur}));
+    for ([_]tui.Style_{ .btop, .classic }) |sty| {
+        app.style = sty;
+        try app.scr.resize(200, 55);
+        for ([_]u8{ 0, 1, 2 }) |lvl| {
+            tui.privacy = lvl;
+            app.scr.clear();
+            app.draw();
+            try testing.expectEqual(lvl < 2, screenHas(&app.scr, "tailscale"));
+            try testing.expectEqual(lvl >= 2, screenHas(&app.scr, "vpn ▼"));
+        }
+    }
 }
 
 test "privacy modes hide names, then hardware" {

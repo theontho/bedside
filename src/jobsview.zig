@@ -8,6 +8,7 @@ const proto = @import("proto.zig");
 const codec = @import("codec.zig");
 const sys = @import("sys.zig");
 const tui = @import("tui.zig");
+const jobs_mod = @import("jobs.zig");
 const Style = term.Style;
 
 const max_rows = 48;
@@ -54,6 +55,11 @@ pub const View = struct {
     /// The host is macOS: jobs are process trees (measured energy, no
     /// pressure or per-process GPU).
     macos: bool = false,
+    /// The daemon's config turns job tracking off (info `jobs=0`).
+    off: bool = false,
+    /// agent-coord's state.json exists on the host (the jobs answer's
+    /// `agent_coord`; an older daemon does not say, and counts as found).
+    agent_coord: bool = true,
 
     pub fn init(gpa: std.mem.Allocator) View {
         return .{ .gpa = gpa, .arena = std.heap.ArenaAllocator.init(gpa) };
@@ -106,6 +112,7 @@ pub const View = struct {
         const a = v.arena.allocator();
         const val = std.json.parseFromSliceLeaky(std.json.Value, a, payload, .{ .allocate = .alloc_always }) catch return;
         if (val != .object) return;
+        v.agent_coord = if (val.object.get("agent_coord")) |x| !(x == .bool and !x.bool) else true;
         v.n_live = fill(&v.live, val.object.get("live"));
         v.n_done = fill(&v.done, val.object.get("done"));
         // most recent first
@@ -191,7 +198,7 @@ pub const View = struct {
     }
 
     /// `tracked`: null while the host's info is unknown, false when its daemon
-    /// does not track agent-coord jobs (`jobs = false`, or an older daemon).
+    /// does not track agent-coord jobs (`jobs = false`: `off`, or an older daemon).
     pub fn draw(v: *View, s: *term.Screen, host: []const u8, connected: bool, tracked: ?bool) void {
         var y: usize = 0;
         _ = s.text(0, y, host, Style.bold_, s.w);
@@ -213,7 +220,7 @@ pub const View = struct {
             return;
         }
         if (!tracked.?) {
-            _ = s.text(0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", Style.dim_, s.w);
+            _ = s.text(0, y + 1, if (v.off) jobs_mod.msg_off else jobs_mod.msg_old, Style.dim_, s.w);
             return;
         }
         if (!v.have) {
@@ -227,7 +234,7 @@ pub const View = struct {
         _ = s.text(2, y, std.fmt.bufPrint(&hb, " running {d} ", .{v.n_live}) catch "", Style.bold_, w);
         y += 1;
         if (v.n_live == 0) {
-            _ = s.text(0, y, "no agent-coord jobs running", Style.dim_, w);
+            _ = s.text(0, y, if (v.agent_coord) "no agent-coord jobs running" else jobs_mod.msg_no_agent_coord, Style.dim_, w);
             y += 1;
         }
         const name_w: usize = @min(28, w / 4);
@@ -338,11 +345,26 @@ test "untracked host says so instead of 'no jobs'; unknown host says loading" {
     }.f;
     s.clear();
     v.draw(&s, "mac", true, false);
-    try testing.expect(has(&s, "does not track agent-coord jobs"));
+    try testing.expect(has(&s, "does not track agent-coord jobs (an older version)"));
     try testing.expect(!has(&s, "no agent-coord jobs running"));
+    v.off = true;
+    s.clear();
+    v.draw(&s, "mac", true, false);
+    try testing.expect(has(&s, "job tracking is off on this host"));
+    v.off = false;
     s.clear();
     v.draw(&s, "mac", true, null);
     try testing.expect(has(&s, "loading"));
+    s.clear();
+    v.draw(&s, "gpu-box", true, true);
+    try testing.expect(has(&s, "no agent-coord jobs running"));
+    // no state.json: agent-coord is not installed (an answer without the key: found)
+    v.onJobs("{\"live\":[],\"done\":[],\"agent_coord\":false}");
+    s.clear();
+    v.draw(&s, "gpu-box", true, true);
+    try testing.expect(has(&s, "agent-coord not found on this host"));
+    try testing.expect(!has(&s, "no agent-coord jobs running"));
+    v.onJobs("{\"live\":[],\"done\":[]}");
     s.clear();
     v.draw(&s, "gpu-box", true, true);
     try testing.expect(has(&s, "no agent-coord jobs running"));

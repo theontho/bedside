@@ -1867,7 +1867,10 @@ pub const App = struct {
             }
             // the daemon advertises job tracking with jobs=1 (Linux and macOS);
             // only judge once the host's info has arrived
-            const tracked: ?bool = if (app.info.get("host") == null) null else app.info.get("jobs") != null;
+            // (jobs=0: off in its config)
+            const jv = app.info.get("jobs");
+            app.jobs.off = jv != null and std.mem.eql(u8, jv.?, "0");
+            const tracked: ?bool = if (app.info.get("host") == null) null else jv != null and std.mem.eql(u8, jv.?, "1");
             app.jobs.draw(s, app.hostName(), app.conn != null, tracked);
             // its footer, when drawn, starts with "j back"
             if (s.w >= 6) {
@@ -2654,7 +2657,7 @@ pub const App = struct {
         if (ts_rx != null or ts_tx != null) {
             var t1: [24]u8 = undefined;
             var t2: [24]u8 = undefined;
-            line = std.fmt.bufPrint(&lb2, "{s}  ·  tailscale ▼{s} ▲{s}", .{ line, human(&t1, ts_rx orelse 0, "/s"), human(&t2, ts_tx orelse 0, "/s") }) catch line;
+            line = std.fmt.bufPrint(&lb2, "{s}  ·  {s} ▼{s} ▲{s}", .{ line, vpnLabel(), human(&t1, ts_rx orelse 0, "/s"), human(&t2, ts_tx orelse 0, "/s") }) catch line;
         }
         if (app.zoomed()) {
             var lb3: [160]u8 = undefined;
@@ -3045,6 +3048,12 @@ pub var style_override: ?[]const u8 = null;
 /// IP addresses ("host 2", tab number); 2 also hides hardware and OS
 /// identity: CPU/GPU models, interface, disk and volume names.
 pub var privacy: u8 = 0;
+
+/// The label of the tailnet interface's traffic: "vpn" at privacy 2, which
+/// hides interface names (and so the VPN product).
+pub fn vpnLabel() []const u8 {
+    return if (privacy >= 2) "vpn" else "tailscale";
+}
 
 /// `real`, or "prefix N" when privacy is at least `level`.
 pub fn masked(buf: []u8, level: u8, prefix: []const u8, n: usize, real: []const u8) []const u8 {
