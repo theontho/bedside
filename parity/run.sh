@@ -1,7 +1,10 @@
 #!/bin/sh
 # vitals parity harness. Usage: parity/run.sh [options] [BIN ...]
 #   BIN ...      binaries to compare; the first is the reference
-#                (default: vitals-rs vitals-zig vitals-c vitals-odin vitals-nim vitals-swift)
+#                (default: vitals vitals-zig vitals-c vitals-odin vitals-nim vitals-swift;
+#                PARITY_REF=NAME replaces the reference, e.g. vitals-rs on a host
+#                not yet migrated, which parity.py also picks by itself when
+#                vitals on PATH is the legacy Python script)
 #   --only G,..  groups: cli,flags,dump,dump-hist,daemon,hostile-daemon,hostile-client,stall,nodaemon,keys
 #   --quick      fewer sizes/seeds;  -j N  parallel processes (default 4);  --out DIR  results
 #   --data DIR   data dir copied read-only for the CLI checks (~/.local/state/vitals)

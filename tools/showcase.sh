@@ -13,7 +13,7 @@
 #                                 (host page), "fleet" and "classic", each one
 #                                 full-screen pane that takes the size of
 #                                 whichever client shows it
-#   VITALS=vitals-zig tools/showcase.sh  another port (default vitals-rs)
+#   VITALS=vitals-zig tools/showcase.sh  another port (default vitals)
 #
 # Every pane runs with --privacy 2 (no host, hardware or program names), so
 # the tab is safe to screenshot. Each pane is labelled with what it shows,
@@ -22,7 +22,7 @@ set -eu
 phone=
 if [ "${1:-}" = --phone ]; then phone=1; shift; fi
 host=${1:-}
-bin=${VITALS:-vitals-rs}
+bin=${VITALS:-vitals}
 case $bin in
   *[!A-Za-z0-9._-]*|'') echo "showcase: bad VITALS name: $bin" >&2; exit 2 ;;
 esac

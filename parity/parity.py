@@ -1087,10 +1087,37 @@ def group_keys(ctx, res):
 
 
 # --------------------------------------------------------------------- main
+# vitals (the Rust implementation) is the reference; the frozen ports follow.
+DEFAULT_IMPLS = ["vitals", "vitals-zig", "vitals-c", "vitals-odin", "vitals-nim", "vitals-swift"]
+
+
+def default_ref():
+    """The reference binary: PARITY_REF if set, else vitals. On a host not yet
+    migrated to the new names, `vitals` on PATH is still the legacy Python
+    script (Rust was installed as vitals-rs, port 7778); then vitals-rs is
+    used, with a note."""
+    ref = os.environ.get("PARITY_REF")
+    if ref:
+        return ref
+    p = shutil.which("vitals")
+    legacy = False
+    if p:
+        try:
+            with open(p, "rb") as f:
+                legacy = f.read(2) == b"#!"
+        except OSError:
+            pass
+    if (not p or legacy) and shutil.which("vitals-rs"):
+        print("parity: %s; using vitals-rs as the reference (set PARITY_REF to choose)" % (
+            "vitals on PATH is a script, not the Rust build" if p else "vitals is not on PATH"), file=sys.stderr)
+        return "vitals-rs"
+    return "vitals"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("impls", nargs="*", help="binaries (names on PATH or paths); the first is the reference "
-                    "(default: vitals-rs vitals-zig vitals-c vitals-odin vitals-nim vitals-swift)")
+                    "(default: %s; PARITY_REF=NAME replaces the reference)" % " ".join(DEFAULT_IMPLS))
     ap.add_argument("--only", help="comma-separated groups: " + ",".join(GROUPS))
     ap.add_argument("--skip", help="comma-separated groups to skip")
     ap.add_argument("--data", default=os.path.expanduser("~/.local/state/vitals"),
@@ -1101,7 +1128,7 @@ def main():
     ap.add_argument("--stall-secs", type=int, default=20)
     ap.add_argument("--keep", action="store_true", help="keep the scratch dir")
     a = ap.parse_args()
-    impls = a.impls or ["vitals-rs", "vitals-zig", "vitals-c", "vitals-odin", "vitals-nim", "vitals-swift"]
+    impls = a.impls or [default_ref()] + DEFAULT_IMPLS[1:]
     ctx = Ctx()
     ctx.impls = []
     for i in impls:

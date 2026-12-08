@@ -21,7 +21,10 @@ mkdir -p "$out"
 res="$out/$tag-latency.jsonl"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/shootout-import.XXXXXX")
 for i in $impls; do
-  b="$HOME/.local/bin/vitals-$i"
+  case $i in  # rs is vitals itself; VITALS_RS_BIN=vitals-rs before the rename
+    rs) b="$HOME/.local/bin/${VITALS_RS_BIN:-vitals}" ;;
+    *) b="$HOME/.local/bin/vitals-$i" ;;
+  esac
   for r in $(seq 1 "$n"); do
     timeout 30 "$PY" "$here/first-frame.py" --size 160x48 --timeout 10 -- "$b" |
       python3 -c "import json,sys; d=json.loads(sys.stdin.read()); d.update(impl='$i', test='first-frame', run=$r); print(json.dumps(d))" >> "$res"

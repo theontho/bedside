@@ -3,7 +3,8 @@
 #
 #   tools/shootout/tui-window.sh OUTDIR TAG SECONDS [START_EPOCH] [-- TUI ARGS]
 #
-# Starts each installed TUI ($HOME/.local/bin/vitals-<impl>) in its own
+# Starts each installed TUI ($HOME/.local/bin/vitals-<impl>; for rs, vitals
+# itself, or $VITALS_RS_BIN, e.g. vitals-rs before the rename) in its own
 # detached tmux session of 160x48 on a private tmux server, so every TUI draws
 # the same layout (btop view with the process and sensors boxes). After a
 # 60 s warm-up (or at START_EPOCH, whichever is later) it runs sample.py for
@@ -19,8 +20,9 @@ sock="vshoot-$$"
 impls="zig rs c cpp odin go nim swift objc py ts"
 mkdir -p "$out"
 for i in $impls; do
+  case $i in rs) b=${VITALS_RS_BIN:-vitals} ;; *) b=vitals-$i ;; esac
   tmux -L "$sock" new-session -d -s "$i" -x 160 -y 48 \
-    "COLORTERM=truecolor exec \"\$HOME/.local/bin/vitals-$i\" $args"
+    "COLORTERM=truecolor exec \"\$HOME/.local/bin/$b\" $args"
 done
 tmux -L "$sock" ls
 # track only these TUIs and the installed daemons (other copies of the same
