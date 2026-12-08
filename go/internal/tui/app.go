@@ -133,6 +133,8 @@ type App struct {
 	// keyPend: an escape sequence cut at the end of a read
 	keyPend   []byte
 	keyPendNs uint64
+	// keyClock times the held ESC (sys.MonoNs when nil; tests set a fake)
+	keyClock func() uint64
 	// awaitLive: the status line says "reconnected; waiting for data"
 	// until a live frame arrives
 	awaitLive bool

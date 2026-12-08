@@ -381,7 +381,12 @@ func (a *App) onKeys(in []byte) bool {
 	keys := in
 	// a lone ESC held from a read long ago was typed: drop it, so the next
 	// key is not read as alt+key
-	if len(a.keyPend) == 1 && sys.MonoNs()-min(sys.MonoNs(), a.keyPendNs) > escJoinNs {
+	clock := a.keyClock
+	if clock == nil {
+		clock = sys.MonoNs
+	}
+	now := clock()
+	if len(a.keyPend) == 1 && now-min(now, a.keyPendNs) > escJoinNs {
 		a.keyPend = a.keyPend[:0]
 	}
 	if len(a.keyPend) > 0 {
@@ -395,7 +400,7 @@ func (a *App) onKeys(in []byte) bool {
 		// reports): keep the ESC for the next read
 		if keys[i] == 0x1b && i+1 == len(keys) {
 			a.keyPend = append(a.keyPend[:0], 0x1b)
-			a.keyPendNs = sys.MonoNs()
+			a.keyPendNs = now
 			break
 		}
 		pk, n := parseKey(keys[i:])

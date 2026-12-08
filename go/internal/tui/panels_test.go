@@ -160,6 +160,11 @@ func TestMouseNeverKeys(t *testing.T) {
 	defer func() { privacy = p0 }()
 	a.scr.Resize(120, 40)
 	a.draw()
+	// a fake clock: the reads below arrive together unless the test moves
+	// it (with the real one a slow run, or a test binary younger than the
+	// 100 ms the test used to subtract, decided whether the ESC was held)
+	now := uint64(1_000_000_000)
+	a.keyClock = func() uint64 { return now }
 	rep := "\x1b[<65;21;13M"
 	for cut := 1; cut < len(rep); cut++ {
 		a.onKeys([]byte(rep[:cut]))
@@ -191,7 +196,7 @@ func TestMouseNeverKeys(t *testing.T) {
 		t.Fatal("burst typed")
 	}
 	a.onKeys([]byte("\x1b"))
-	a.keyPendNs -= 2 * escJoinNs
+	now += 2 * escJoinNs
 	a.onKeys([]byte("p"))
 	if privacy != (p0+1)%3 {
 		t.Fatal("esc then p")
