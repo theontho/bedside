@@ -46,6 +46,60 @@ TEST(chunk_round_trip_and_crc) {
     scratch_free(&s);
 }
 
+TEST(batch_changes_nothing_until_flush) {
+    char *root = test_tmpdir("batch");
+    char *ref = test_tmpdir("batchref");
+    scratch_t s = {0};
+    tiers_t tiers = tiers_default();
+    int64_t day = 1796515200;
+    static int64_t vals[3600];
+    for (int i = 0; i < 3600; i++) vals[i] = i;
+    raw_series_t x = {"x", 1, 1, vals};
+    for (int k = 0; k < 2; k++) {
+        rollup_into(&s, ref, &tiers.m1, day + k * 3600, 1, &x, 1, 3600, NULL);
+        rollup_into(&s, ref, &tiers.m15, day + k * 3600, 1, &x, 1, 3600, NULL);
+    }
+    char fin[1024], tmp[1024];
+    snprintf(fin, sizeof fin, "%s/1m/%lld.vch", root, (long long)day);
+    snprintf(tmp, sizeof tmp, "%s/1m/.tmp-%lld.vch", root, (long long)day);
+    batch_t b;
+    /* dropped without a flush: no chunk, no temp file left */
+    batch_init(&b, root);
+    CHECK_EQ(rollup_into(&s, root, &tiers.m1, day, 1, &x, 1, 3600, &b), 0);
+    CHECK(!path_exists(fin));
+    CHECK(path_exists(tmp));
+    batch_free(&b);
+    CHECK(!path_exists(tmp));
+    batch_init(&b, root);
+    for (int k = 0; k < 2; k++) {
+        CHECK_EQ(rollup_into(&s, root, &tiers.m1, day + k * 3600, 1, &x, 1, 3600, &b), 0);
+        CHECK_EQ(rollup_into(&s, root, &tiers.m15, day + k * 3600, 1, &x, 1, 3600, &b), 0);
+    }
+    CHECK_EQ(b.n, 2); /* one file per tier, rewritten */
+    CHECK(!path_exists(fin));
+    CHECK_EQ(batch_flush(&b), 0);
+    CHECK_EQ(b.n, 0);
+    batch_free(&b);
+    const char *tn[2] = {"1m", "15m"};
+    int64_t cs[2] = {day, tier_chunk_start(&tiers.m15, day)};
+    for (int k = 0; k < 2; k++) {
+        char *d1 = tier_dir(root, tn[k]), *d2 = tier_dir(ref, tn[k]);
+        buf_t got = {0}, want = {0};
+        CHECK_EQ(read_chunk(d1, cs[k], &got), 0);
+        CHECK_EQ(read_chunk(d2, cs[k], &want), 0);
+        CHECK(got.len == want.len && memcmp(got.p, want.p, got.len) == 0);
+        buf_free(&got);
+        buf_free(&want);
+        free(d1);
+        free(d2);
+    }
+    scratch_free(&s);
+    test_rmtree(root);
+    test_rmtree(ref);
+    free(root);
+    free(ref);
+}
+
 TEST(rollups_merge_hours_and_queries_read_them) {
     char *root = test_tmpdir("rollup");
     scratch_t s = {0};
@@ -54,11 +108,11 @@ TEST(rollups_merge_hours_and_queries_read_them) {
     static int64_t vals[3600];
     for (int i = 0; i < 3600; i++) vals[i] = i;
     raw_series_t x = {"x", 1, 1, vals};
-    rollup_into(&s, root, &tiers.m1, day, 1, &x, 1, 3600);
-    rollup_into(&s, root, &tiers.m15, day, 1, &x, 1, 3600);
+    rollup_into(&s, root, &tiers.m1, day, 1, &x, 1, 3600, NULL);
+    rollup_into(&s, root, &tiers.m15, day, 1, &x, 1, 3600, NULL);
     for (int i = 0; i < 3600; i++) vals[i] = i < 600 ? MISSING : 50;
     raw_series_t xy[2] = {{"x", 1, 1, vals}, {"y", 1, 10, vals}};
-    rollup_into(&s, root, &tiers.m1, day + 3600, 1, xy, 2, 3600);
+    rollup_into(&s, root, &tiers.m1, day + 3600, 1, xy, 2, 3600, NULL);
 
     str_t names[3] = {str_c("x"), str_c("y"), str_c("z")};
     result_t res;

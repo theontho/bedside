@@ -95,8 +95,8 @@ int dev_rebuild_rollups(config_t *cfg, const char *src, const char *dst) {
         }
         free(u);
         tier_t t1 = cfg->tiers.m1, t15 = cfg->tiers.m15;
-        rollup_into(&s, dst, &t1, cr.start, cr.interval, raws, nraw, cr.slots);
-        rollup_into(&s, dst, &t15, cr.start, cr.interval, raws, nraw, cr.slots);
+        rollup_into(&s, dst, &t1, cr.start, cr.interval, raws, nraw, cr.slots, NULL);
+        rollup_into(&s, dst, &t15, cr.start, cr.interval, raws, nraw, cr.slots, NULL);
         for (size_t k = 0; k < nraw; k++) free((void *)raws[k].vals);
         free(raws);
         done++;
