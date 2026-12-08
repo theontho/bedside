@@ -1627,7 +1627,7 @@ function netBox(app: App, r: Rect): void {
       else tsTx = (tsTx ?? 0) + v;
     }
     if (tsRx !== null || tsTx !== null) {
-      const t = cap(80, `tailscale ▼${rateStr(tsRx ?? 0)} ▲${rateStr(tsTx ?? 0)}`);
+      const t = cap(80, `${tui.vpnLabel()} ▼${rateStr(tsRx ?? 0)} ▲${rateStr(tsTx ?? 0)}`);
       if (!bare) tagR(s, r, r.w - 1, r.h - 1, col, [{ t, st: gtext() }], true);
     }
   }

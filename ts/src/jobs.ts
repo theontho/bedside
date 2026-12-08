@@ -806,7 +806,8 @@ export class Tracker {
     }
     s += '],"done":[';
     if (since > 0n) s += appendSummaries(this.jobsDir, since);
-    s += "]}";
+    // agent-coord is optional: say whether its state file exists
+    s += nfs.existsSync(`${this.cfg.agent_coord_dir}/state.json`) ? '],"agent_coord":true}' : '],"agent_coord":false}';
     out.bytes(Buffer.from(s, "utf8"));
   }
 

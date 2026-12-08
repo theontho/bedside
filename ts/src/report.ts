@@ -4,7 +4,7 @@ import * as proto from "./proto.ts";
 import * as store from "./store.ts";
 import * as series from "./series.ts";
 import * as energy from "./energy.ts";
-import { jsonStr, appendSummaries } from "./jobsfmt.ts";
+import { jsonStr, appendSummaries, MSG_NO_AGENT_COORD, MSG_OFF } from "./jobsfmt.ts";
 import type { Config } from "./config.ts";
 import * as sys from "./sys.ts";
 import { SysError, fmtD, padL, padR } from "./sys.ts";
@@ -397,6 +397,19 @@ function jnum(v: unknown): number {
 
 /** Group the daemon's `J` reply into rows. The reply comes from the socket
  * or the network: anything but a JSON object is Corrupt. */
+/** Why `vitals jobs` lists nothing: tracking off (info jobs=0), agent-coord
+ * not installed (the answer's agent_coord is false), or no jobs. */
+export function noJobsNote(text: string, jobsInfo: string | null): string {
+  if (jobsInfo === "0") return MSG_OFF;
+  try {
+    const v = JSON.parse(text) as unknown;
+    if (v && typeof v === "object" && (v as Record<string, unknown>).agent_coord === false) return MSG_NO_AGENT_COORD;
+  } catch {
+    // jobRows already rejected a malformed reply
+  }
+  return "no agent-coord jobs in this period";
+}
+
 export function jobRows(text: string, keyField: string | null): JobRow[] {
   let v: unknown;
   try {
@@ -490,6 +503,7 @@ export async function jobs(cfg: Config, host: string | null, sinceArg: string | 
         `${padL(key, 30)} ${padR(String(r.count), 4)} ${padR(dur(r.wall), 8)} ${padR(`${fmtD(r.used_core_s / 3600, 1)}/${fmtD(r.res_core_s / 3600, 1)}`, 13)} ${padR(fmtD(r.p95_max, 1), 5)} ${padR(`${bytes(r.mem_peak)}/${r.res_mem > 0 ? bytes(r.res_mem) : "-"}`, 15)} ${padR(r.vram_peak > 0 ? bytes(r.vram_peak) : "-", 7)} ${padR(fmtD(r.gpu_s / 3600, 1), 6)} ${padR(`${fmtD(r.wh, 1)}Wh`, 9)} ${padR(price !== null ? `${cur}${fmtD((r.wh / 1000) * price, 2)}` : "-", 8)}${r.live > 0 ? "  (running)" : ""}\n`,
       );
     }
+    if (rows.length === 0) out.write(noJobsNote(text, src.get("jobs")) + "\n");
     out.flush();
   } finally {
     src.close();

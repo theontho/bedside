@@ -10,6 +10,7 @@ import * as config from "../src/config.ts";
 import { Daemon, MAX_CLIENTS, MAX_OUT, MAX_REQ } from "../src/daemon.ts";
 import * as fleet from "../src/fleet.ts";
 import * as fsm from "../src/fs.ts";
+import * as jobsview from "../src/jobsview.ts";
 import * as pbox from "../src/panels.ts";
 import * as procs from "../src/procs.ts";
 import * as proto from "../src/proto.ts";
@@ -698,4 +699,51 @@ test("the daemon evicts the longest-idle client at 64 and closes idle ones", () 
   }
   expect(MAX_OUT).toBe(8 << 20);
   expect(MAX_REQ).toBe(1 << 20);
+});
+
+test("privacy 2 shows the tailnet traffic as vpn, not the product name", async () => {
+  const app = fakeApp();
+  app.info.setStr("host=gpu-box\nos=linux\ncpu=Ryzen 5 5600X\ncores=12\ninterval=1\nif.eno1=ether\nif.tailscale0=tailscale\n");
+  const names = ["cpu", "mem.used", "mem.total", "n.eno1.rx", "n.eno1.tx", "n.tailscale0.rx", "n.tailscale0.tx", "c.0", "c.1"];
+  app.dir.reset(names.length);
+  names.forEach((n, i) => {
+    app.dir.set(i, n, 1);
+    app.dir.vals[i] = 10 + ((i * 37) % 90);
+  });
+  app.scr.resize(200, 55);
+  const priv0 = tui.privacy;
+  for (const sty of ["btop", "classic"] as const) {
+    app.style = sty;
+    for (let lvl = 0; lvl < 3; lvl++) {
+      while (tui.privacy !== lvl) await keys(app, "p");
+      app.scr.clear();
+      app.draw();
+      expect([sty, lvl, screenHas(app.scr, "tailscale")]).toEqual([sty, lvl, lvl < 2]);
+      expect([sty, lvl, screenHas(app.scr, "vpn ▼")]).toEqual([sty, lvl, lvl >= 2]);
+    }
+  }
+  while (tui.privacy !== priv0) await keys(app, "p");
+});
+
+test("jobs view says why there are no jobs", () => {
+  const s = new term.Screen();
+  s.resize(100, 6);
+  const v = new jobsview.View();
+  v.draw(s, "mac", true, false);
+  expect(screenHas(s, "does not track agent-coord jobs (an older version)")).toBe(true);
+  v.off = true;
+  s.clear();
+  v.draw(s, "mac", true, false);
+  expect(screenHas(s, "job tracking is off on this host")).toBe(true);
+  v.off = false;
+  v.onJobs(enc('{"live":[],"done":[]}'));
+  s.clear();
+  v.draw(s, "gpu-box", true, true);
+  expect(screenHas(s, "no agent-coord jobs running")).toBe(true);
+  // no state.json: agent-coord is not installed (an answer without the key: found)
+  v.onJobs(enc('{"live":[],"done":[],"agent_coord":false}'));
+  s.clear();
+  v.draw(s, "gpu-box", true, true);
+  expect(screenHas(s, "agent-coord not found on this host")).toBe(true);
+  expect(screenHas(s, "no agent-coord jobs running")).toBe(false);
 });

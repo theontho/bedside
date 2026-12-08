@@ -5,6 +5,7 @@ import type { Conn } from "./proto.ts";
 import * as sys from "./sys.ts";
 import { type Screen, BOLD, DIM, PLAIN, fgc, C } from "./term.ts";
 import { human, pctColor, ulen, wattsStr, cap } from "./tui.ts";
+import { MSG_NO_AGENT_COORD, MSG_OFF, MSG_OLD } from "./jobsfmt.ts";
 
 const MAX_ROWS = 48;
 const BLOCKS = [0x20, 0x2581, 0x2582, 0x2583, 0x2584, 0x2585, 0x2586, 0x2587, 0x2588];
@@ -125,6 +126,11 @@ export class View {
   currency = "$";
   /** jobs are process trees: measured energy, no pressure or per-process GPU */
   macos = false;
+  /** the daemon's config turns job tracking off (info jobs=0) */
+  off = false;
+  /** the answer says agent-coord's state.json is missing (agent_coord false;
+   * an older daemon does not say, and counts as found) */
+  noAgentCoord = false;
 
   maybeRequest(cn: Conn): void {
     const now = sys.monoNs();
@@ -164,6 +170,7 @@ export class View {
     const val = parseJson(sys.zdec(payload));
     if (val === null || typeof val !== "object" || Array.isArray(val)) return;
     const o = val as Record<string, unknown>;
+    this.noAgentCoord = o.agent_coord === false;
     this.live = fill(o.live);
     this.done = fill(o.done);
     this.done.sort((x, y) => (x.end > y.end ? -1 : y.end > x.end ? 1 : 0));
@@ -200,7 +207,7 @@ export class View {
       return;
     }
     if (!tracked) {
-      s.text(0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", DIM, s.w);
+      s.text(0, y + 1, this.off ? MSG_OFF : MSG_OLD, DIM, s.w);
       return;
     }
     if (!this.have) {
@@ -212,7 +219,7 @@ export class View {
     s.text(2, y, ` running ${this.live.length} `, BOLD, w);
     y += 1;
     if (this.live.length === 0) {
-      s.text(0, y, "no agent-coord jobs running", DIM, w);
+      s.text(0, y, this.noAgentCoord ? MSG_NO_AGENT_COORD : "no agent-coord jobs running", DIM, w);
       y += 1;
     }
     const nameW = Math.min(28, Math.floor(w / 4));

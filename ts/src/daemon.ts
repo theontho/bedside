@@ -131,7 +131,7 @@ export class Daemon {
     s += this.col.info();
     if (c.price_per_kwh !== null) s += `price_per_kwh=${sys.fmtD(c.price_per_kwh)}\ncurrency=${c.currency}\n`;
     s += `baseline_watts=${sys.fmtD(c.baseline_watts)}\npsu_efficiency=${sys.fmtD(c.psu_efficiency)}\n`;
-    if (this.jobs) s += "jobs=1\n";
+    s += this.jobs ? "jobs=1\n" : "jobs=0\n";
     s += `procs=${this.procs.keysText()}\n`;
     this.info.clear();
     this.info.bytes(sys.utf8(s));
