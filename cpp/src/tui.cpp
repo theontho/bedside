@@ -925,6 +925,7 @@ void App::draw() {
     if (show_jobs) {
         jobs.price = info.num("price_per_kwh");
         jobs.currency = std::string(info.get("currency").value_or("$"));
+        jobs.macos = info.get("os") == std::optional<std::string_view>("macos");
         auto lm = loading_msg();
         if (lm && connecting) {
             s.text(0, 0, host_name(), Style::strong(), s.w);

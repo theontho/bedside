@@ -138,7 +138,7 @@ void JobsView::draw(Screen& s, std::string_view host, bool connected, int tracke
         return;
     }
     if (tracked == 0) {
-        s.text(0, y + 1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", Style::dimmed(),
+        s.text(0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", Style::dimmed(),
                s.w);
         return;
     }
@@ -189,7 +189,7 @@ void JobsView::draw(Screen& s, std::string_view host, bool connected, int tracke
             std::string g = fmtc(256, "GPU {}% {}", zd(r.sm.value_or(0), 0), human(r.vram.value_or(0) * 1024 * 1024));
             x += s.text(x, y, g, pct_color(r.sm), subz(w, x)) + 2;
         }
-        std::string pw = fmtc(256, "{} {}Wh{}", watts_str(r.watts.value_or(0)), zd(r.e_wh, 1), cost_str(r.e_wh));
+        std::string pw = fmtc(256, "{} {}Wh{}", r.watts ? watts_str(*r.watts) : std::string("n/a"), zd(r.e_wh, 1), cost_str(r.e_wh));
         size_t pl = pw.size();
         if (w > x + pl) s.text(w - pl, y, pw, Style::fgc(kYellow), pl);
         else s.text(x, y, pw, Style::fgc(kYellow), subz(w, x));
@@ -216,7 +216,9 @@ void JobsView::draw(Screen& s, std::string_view host, bool connected, int tracke
         s.text(name_w + 1, y, line, over ? Style::fgc(kYellow) : Style::dimmed(), subz(w, name_w + 1));
         y++;
     }
-    s.text(0, s.h - 1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM",
+    s.text(0, s.h - 1,
+           macos ? "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+                 : "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM",
            Style::dimmed(), w);
 }
 

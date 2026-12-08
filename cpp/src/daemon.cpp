@@ -597,7 +597,7 @@ int daemon_main(Config& cfg) {
     std::unique_ptr<Plug> plug;
     if (!cfg.plug.url.empty()) plug = Plug::make(cfg.plug, d.reg());
     std::unique_ptr<Tracker> jobs;
-    if (kLinux && cfg.jobs) jobs = make_tracker(cfg, colr);
+    if (cfg.jobs) jobs = make_tracker(cfg, colr);
     d.attach(std::move(*col), std::move(plug), std::move(jobs));
     eprint("vitals: daemon on {}: {} series, data in {}, socket {}\n", d.host(), d.reg().size(), cfg.data_dir, cfg.socket);
     auto rc = d.run();

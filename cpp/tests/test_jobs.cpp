@@ -108,3 +108,103 @@ TEST(jobs_tracker_fake_cgroups) {
     std::filesystem::remove_all(root);
 }
 #endif
+
+#include <csignal>
+#include <filesystem>
+#include <map>
+
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "jobs.hpp"
+#include "test.hpp"
+
+TEST(jobs_process_tree_reaped_children_counted_once) {
+    using vitals::ProcEntry;
+    using vitals::ProcUsage;
+    std::map<int32_t, ProcUsage> u;
+    auto read = [&](int32_t pid) -> std::optional<ProcUsage> {
+        auto it = u.find(pid);
+        return it == u.end() ? std::nullopt : std::optional<ProcUsage>(it->second);
+    };
+    auto sorted = [](std::vector<ProcEntry> p) {
+        vitals::sort_proc_entries(p);
+        return p;
+    };
+    vitals::ProcTree tr;
+    // root 10 -> child 11 -> grandchild 12; 99 is unrelated
+    auto p1 = sorted({{99, 1, 1}, {10, 1, 5}, {11, 10, 6}, {12, 11, 7}});
+    u[99] = {.u = 1000};
+    u[10] = {.u = 100, .mem = 1};
+    u[11] = {.u = 200, .s = 20, .rd = 5, .mem = 2};
+    u[12] = {.u = 300, .e = 7, .mem = 4, .has_e = true};
+    CHECK(tr.sample(p1, 10, 5, read));
+    CHECK_EQ(tr.u, uint64_t{600});
+    CHECK_EQ(tr.mem, uint64_t{7});
+    CHECK(tr.has_e);
+    // 12 runs on to 350 and is reaped by 11 (child time 350); 11 adds 10
+    auto p2 = sorted({{99, 1, 1}, {10, 1, 5}, {11, 10, 6}});
+    u[11] = {.u = 210, .s = 20, .cu = 350, .rd = 9, .mem = 2};
+    CHECK(tr.sample(p2, 10, 5, read));
+    CHECK_EQ(tr.u, uint64_t{660});
+    CHECK_EQ(tr.rd, uint64_t{9});
+    CHECK_EQ(tr.e, uint64_t{7});
+    // 11 exits (reaped by 10 with child time 210+350), unseen child 13 of 10
+    // lived and was reaped in between (child time +40)
+    auto p3 = sorted({{10, 1, 5}, {14, 1, 9}});
+    u[10] = {.u = 100, .cu = 210 + 350 + 40, .mem = 1};
+    CHECK(tr.sample(p3, 10, 5, read));
+    CHECK_EQ(tr.u, uint64_t{700});
+    CHECK_EQ(tr.s, uint64_t{20});
+    // a pid reused by another process: the root is gone
+    CHECK(!tr.sample(std::vector<ProcEntry>{{10, 1, 50}}, 10, 5, read));
+    CHECK(!tr.sample(std::vector<ProcEntry>{}, 10, 5, read));
+}
+
+#if !VITALS_LINUX
+namespace {
+class NullCollector2 : public vitals::Collector {
+public:
+    vitals::Result<> sample(vitals::Sample&) override { return {}; }
+    void info(std::string&) override {}
+    void sensor_list(std::string&, const vitals::Sample&) override {}
+};
+}  // namespace
+
+// The tracker against a real process tree: this test's own child.
+TEST(jobs_tracker_macos_process_tree) {
+    using namespace vitals;
+    std::string root = std::format("{}/vitals-cpp-test-macjobs-{}", getenv_or("TMPDIR", "/tmp"), ::getpid());
+    std::filesystem::remove_all(root);
+    Config cfg;
+    cfg.data_dir = root + "/data";
+    cfg.agent_coord_dir = root + "/ac";
+    (void)mkdirp(cfg.agent_coord_dir);
+    pid_t child = ::fork();
+    if (child == 0) {
+        volatile uint64_t x = 0;
+        for (;;) x = x + 1;
+    }
+    (void)write_atomic(cfg.agent_coord_dir, "state.json",
+                       std::format(R"({{"leases": [{{"id": "L7", "agent": "bob", "label": "t", "pid": {}, "cores": 1, "granted": {}}}]}})",
+                                   child, now_s()));
+    NullCollector2 col;
+    auto t = make_tracker(cfg, col);
+    CHECK(t != nullptr);
+    int64_t now = now_s();
+    now -= mod_floor(now, 2);
+    t->tick(now, col);
+    sleep_ms(1100);
+    t->tick(now + 2, col);
+    std::string js;
+    t->json(js, 0);
+    CHECK(js.find("\"lease\":\"L7\"") != std::string::npos);
+    CHECK(js.find(std::format("\"unit\":\"pid-{}\"", child)) != std::string::npos);
+    CHECK(js.find("\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null") != std::string::npos);
+    CHECK(js.find("\"now\":{\"cpu\":") != std::string::npos);
+    ::kill(child, SIGKILL);
+    ::waitpid(child, nullptr, 0);
+    t.reset();
+    std::filesystem::remove_all(root);
+}
+#endif

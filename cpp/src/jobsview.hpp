@@ -31,6 +31,7 @@ public:
     int64_t cached_at = 0;  // when a restored answer was saved; 0 when fresh
     OptD price;
     std::string currency = "$";
+    bool macos = false;  // jobs are process trees: measured energy, no pressure or per-process GPU
 
     void maybe_request(Conn& cn);
     void on_jobs(std::string_view payload);
