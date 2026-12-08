@@ -203,6 +203,13 @@ pub fn fsyncDir(dir: []const u8) void {
     _ = c.close(fd);
 }
 
+/// Full-sync a file by name (see `fsync`).
+pub fn fsyncPath(path: [:0]const u8) Error!void {
+    const fd = try openRead(path);
+    defer close(fd);
+    if (fsync(fd) != 0) return errnoErr();
+}
+
 /// Write `data` to dir/name atomically: temp file, fsync, rename, fsync dir.
 pub fn writeAtomic(dir: []const u8, name: []const u8, data: []const u8) Error!void {
     var tbuf: [1024]u8 = undefined;

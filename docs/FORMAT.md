@@ -61,8 +61,9 @@ when its whole span is older than `now - retention`.
   jobs/live.state            accumulators of running jobs (text)
 ```
 
-Every complete file is written atomically: write `name.tmp`, fsync, rename
-over `name`, fsync the directory. Readers ignore `*.tmp`.
+Every complete file is written atomically: write `.tmp-<name>`, fsync,
+rename over `<name>`, fsync the directory. Readers ignore `.tmp-*`; one left
+by a crash is an unfinished write and may be deleted.
 
 "fsync" here and below means `fcntl(F_FULLFSYNC)` on macOS (falling back to
 `fsync()` where the file system refuses it), since a plain `fsync()` there
@@ -70,6 +71,39 @@ leaves the data in the drive's write cache, and `fsync()` elsewhere. Every
 implementation syncs at the same points: the WAL every `fsync_seconds`, each
 atomically written file and then its directory, and each append to a job
 file (`.vjs`, `.jsonl`).
+
+### Durability of `import-host-telemetry`
+
+An import writes many chunks (for each imported hour a raw chunk and a
+rewrite of its day's `1m` and week's `15m` chunk), so it does not sync each
+one; it batches them:
+
+1. Each chunk is written to its `.tmp-<name>` without a sync and is not yet
+   renamed. A chunk rewritten later in the same batch (a rollup, every hour)
+   is read back from and rewritten into that temp file.
+2. A flush fsyncs every pending temp file once, fsyncs the data directory
+   (for tier directories the import created), renames the `1m` and `15m`
+   files and fsyncs those directories, then renames the raw chunks and
+   fsyncs `raw/`.
+3. The import flushes before it prints its summary and exits 0, and also
+   after a whole raw hour or a whole source file once 256 files are pending
+   (about ten days of raw hours with their rollups), which bounds the temp
+   files, the batch's memory and the work a crash can lose. If the import
+   fails, it deletes the pending temp files.
+
+So when an import reports success everything it wrote is durable. A crash
+(or `kill -9`, or power loss) before a flush leaves the store as it was
+after the previous flush, plus `.tmp-*` files: no existing chunk is
+changed, because no rename happens before the new data is on disk. A crash
+inside a flush can leave rollups that already include raw hours whose raw
+chunks were not renamed, never the reverse (raw chunks are renamed only
+once the rollup directories are synced). Running the same import again then
+gives the same files as an uninterrupted import: it writes the missing raw
+hours and their rollup buckets again, which replaces those buckets with the
+same values (hours it finds in `raw/` are skipped, and their rollups are
+already in place). `fsck` reports nothing after such a crash, since every
+`.vch` is a complete file. The daemon's WAL and chunk syncs are not
+affected.
 
 ## Chunk file (`.vch`)
 

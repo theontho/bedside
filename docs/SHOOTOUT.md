@@ -501,6 +501,41 @@ sync and a directory sync) at about 9 ms each now dominate, so the earlier impor
 says anything about the ports. First paint, `--dump`, export and summary
 did not change beyond load noise.
 
+### Changed after that (branch import-sync): batched import syncs
+
+Added after the fact; the measurements above are kept as they were.
+`import-host-telemetry` no longer syncs each chunk it writes: chunks go to
+their temp files without syncs, and before the import reports success each
+file it wrote is full-synced once, then renamed, then each directory is
+synced once (docs/FORMAT.md, "Durability of import-host-telemetry"). The
+same archive (one day, 23 raw hours, 77,157 rows), into a new data
+directory per run, median of 5 runs, ms, before and after measured
+interleaved on 7 December about 18:00 (Mac load average 7 to 10); "before"
+is the main build (the installed Swift and Objective-C binaries on the
+Mac were older than main and did not pay for the syncs, so main was built
+for them), "after" the import-sync build:
+
+| port | Mac before | Mac after | gpu-box before | gpu-box after |
+|---|---|---|---|---|
+| Zig | 1712 | 314 | 406 | 370 |
+| Rust | 1294 | 319 | 374 | 374 |
+| C | 1603 | 265 | 314 | 314 |
+| C++ | 1551 | 313 | 341 | 348 |
+| Odin | 1777 | 506 | 1421 | 1490 |
+| Go | 1688 | 385 | 577 | 590 |
+| Nim | 1868 | 496 | 648 | 602 |
+| Swift | 1746 | 774 | 936 | 957 |
+| Objective-C | 1585 | 306 | 420 | 397 |
+| Python | 9514 | 8554 | 15404 | 15266 |
+| TypeScript | 2688 | 1566 | 3224 | 2961 |
+
+On the Mac the compiled imports are back to 0.27 to 0.8 s, close to their
+cost before `F_FULLFSYNC` (0.24 to 0.7 s in the first table): about 30
+full syncs (26 files and 4 directories) instead of about 140, and they
+cost much less than 9 ms each when they come together (the whole import
+added about 30 ms to the 0.28 s Zig took with plain `fsync`). On Linux, where
+`fsync` was already cheap, nothing changed beyond noise.
+
 ### Why C and Objective-C export slowly (profiled 7 December)
 
 Profiled after the main runs, under load (Mac load average about 11, about
