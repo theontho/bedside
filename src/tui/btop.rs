@@ -944,6 +944,9 @@ fn core_summary(st: &State, nc: usize) -> super::SBuf<128> {
         (Some(e), Some(p)) => sf!(40, "E {e:.0}% P {p:.0}% · ", e = zf(e), p = zf(p)),
         _ => sf!(40, ""),
     };
+    if let Some(mx) = d.get("cpu.max") {
+        topv = mx;
+    }
     let hots = if hot > 0 { sf!(32, " · {hot} of {nc} ≥90%") } else { sf!(32, "") };
     sf!(128, "{ep}max c{top} {topv:.0}%{hots}", topv = zf(topv))
 }
@@ -1573,6 +1576,10 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
         && !bare()
     {
         border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), warn_st());
+    } else if let Some(lv) = super::mem_press_word(d.get("mem.press"))
+        && !bare()
+    {
+        border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {lv} "), warn_st());
     }
     let Some(total) = d.get("mem.total") else {
         in_.text(s, 0, 0, "no memory data", PLAIN);

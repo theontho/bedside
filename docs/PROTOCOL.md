@@ -325,20 +325,27 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` | % | 1 | split (`iow` Linux only) |
 | `cpu.e`, `cpu.p` | % | 1 | Apple efficiency / performance clusters |
 | `c.N` | % | 1 | per logical CPU |
+| `cpu.max` | % | 10 | busiest logical CPU (single-thread saturation the average hides) |
+| `cpu.nbusy` | | 1 | logical CPUs at or above 80 % busy |
 | `load1`, `load5`, `load15` | | 100 | 1, 5 and 15-minute load averages |
 | `cpu.mhz` | MHz | 1 | mean current frequency over all CPUs (Linux `scaling_cur_freq`, else `/proc/cpuinfo`; every 5 s) |
 | `procs.run`, `procs.blk` | | 1 | runnable / blocked (Linux) |
 | `forks` | /s | 1 | 2 significant digits |
 | `psi.cpu`, `psi.mem`, `psi.io` (+ `.f` for "full") | % | 1 | share of the interval stalled, from PSI totals |
+| `stall.cpu`, `stall.mem`, `stall.io` (+ `.f`) | ms/s | 1 | the same stall time as milliseconds per second (10× the resolution of `psi.*`; Linux) |
 | `mem.total`, `mem.avail`, `mem.used`, `mem.cache` | MiB | 1 | macOS `used` = app + wired + compressed |
 | `mem.app`, `mem.wired`, `mem.free` | MiB | 1 | Linux: `wired` = SUnreclaim + KernelStack + PageTables + Percpu, `free` = MemFree, `app` = total − available − wired − `zram.mem` (≥ 0) |
 | `mem.comp` | MiB | 1 | macOS compressor; on Linux the compressed size is `zram.mem` |
+| `mem.comp.orig` | MiB | 1 | macOS: what the compressor holds, uncompressed (`total_uncompressed_pages_in_compressor`); the Linux analogue is `zram.orig` |
+| `mem.press` | | 1 | macOS memory-pressure level: 1 normal, 2 warn, 4 critical (`kern.memorystatus_vm_pressure_level`) |
+| `mem.dcmp` | /s | 1 | macOS decompressions per second; 2 significant digits |
 | `swap.total`, `swap.used` | MiB | 1 | |
 | `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins |
 | `zram.orig`, `zram.mem` | MiB | 1 | |
 | `arc.size` | MiB | 1 | ZFS ARC; `arc.hit` % |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
+| `d.<d>.io` | KiB/s | 1 | reads and writes together; only in data imported from host-telemetry on macOS |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.agpu`, `t.ssd`, `t.batt` | °C | 1 | |
@@ -360,6 +367,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `p.apu`, `p.apu.cpu`, `p.apu.soc`, `p.apu.gfx` | W | 10 | AMD APU (gpu_metrics) |
 | `p.cpu`, `p.gpu`, `p.ane`, `p.dram` | W | 10 | Apple IOReport energy model (4 s averages) |
 | `p.sys` | W | 10 | whole Mac, battery controller |
+| `p.in` | W | 10 | Mac laptops: power drawn from the adapter, 0 on battery (PowerTelemetryData `SystemPowerIn`, every 10 s) |
 | `p.wall` | W | 10 | smart plug |
 | `batt` | % | 1 | battery charge; `ac` 1 on external power |
 | `batt.w` | W | 10 | battery power, + charging / − discharging (macOS Voltage × Amperage, Linux `power_now` or current × voltage; every 10 s on macOS) |
@@ -367,6 +375,32 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `procs`, `ag.claude`, `ag.codex`, `ag.node` | | 1 | every 30 s |
+
+On macOS every physical disk is a `d.<d>` series (up to 16): disks are
+looked for again every 60 s, so an external drive attached later is added
+once it has done I/O. Disk images are skipped.
+
+### host-telemetry names
+
+`vitals import-host-telemetry` maps the older collector's columns to these
+series (each keeps its scale unless shown):
+
+| host-telemetry | vitals |
+|----------------|--------|
+| `cpu`, `usr`, `sys`, `iow`, `nic` | `cpu`, `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` |
+| `cmax`, `cbusy` | `cpu.max`, `cpu.nbusy` |
+| `load1`, `run`, `blk`, `forks`, `procs` | `load1`, `procs.run`, `procs.blk`, `forks`, `procs` |
+| `st.cpu`, `st.cpuf`, `st.mem`, `st.memf`, `st.io`, `st.iof` | `stall.cpu`, `stall.cpu.f`, `stall.mem`, `stall.mem.f`, `stall.io`, `stall.io.f`, and also `psi.*` (÷ 10, %) |
+| `psi.*` (avg10) | dropped: vitals keeps the exact totals above |
+| `mused`, `mavail`, `mcache`, `mwired`, `mcomp`, `mcsrc` | `mem.used`, `mem.avail`, `mem.cache`, `mem.wired`, `mem.comp`, `mem.comp.orig` |
+| `mpress`, `dcmp` | `mem.press`, `mem.dcmp` |
+| `swap`, `swin`, `swout`, `majflt`, `pgin` (macOS) | `swap.used`, `swap.in`, `swap.out`, `majflt`, `majflt` |
+| `zorig`, `zmem`, `arc` | `zram.orig`, `zram.mem`, `arc.size` |
+| `d.<d>.r/.w/.u`, `n.<if>.rx/.tx`, `t.*`, `gN.*`, `ag.*`, `p.*` | the same names |
+| `d.<d>.io` (macOS) | `d.<d>.io` |
+| `p.in`, `p.batt` | `p.in`, `batt.w` |
+| `therm`, `batt`, `ac` | `thermal`, `batt`, `ac` |
+| anything else | `ht.<name>` |
 
 Whole-machine power for cost figures is `p.wall` if present, else `p.sys`,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are

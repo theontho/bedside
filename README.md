@@ -14,8 +14,9 @@ only dependency is `libc`. It has three parts:
   classic view, a fleet view, process and sensors boxes, history zoom
   (live/1h/1d/1w/1mo) with scrollback, a per-job view, and a power and cost
   line.
-- **`vitals summary | jobs | export | status | fsck | import-host-telemetry`**
-  report on the stored data.
+- **`vitals show | tail | summary | jobs | export | status | fsck | import-host-telemetry`**
+  report on the stored data; `vitals service enable` runs the daemon as a
+  user service.
 
 It also tracks [agent-coord](https://github.com/theontho/skill-dump) jobs
 and compares what each job reserved with what it used. On Linux it reads
@@ -52,9 +53,12 @@ q quits · live · +/- zoom · ←→ scroll · j jobs · tab host · 1s
 
 **Linux** (every second; sensors and slow NVML fields every 10 s; processes
 every 30 s):
-- CPU: total, per core, and the user/system/iowait/nice split; 1/5/15-minute
-  load; mean frequency and per-core temperatures (Intel coretemp) every 5 s;
-  PSI pressure.
+- CPU: total, per core, the busiest core and how many cores are at or
+  above 80 % (`cpu.max`, `cpu.nbusy`: single-thread saturation the average
+  hides), and the user/system/iowait/nice split; 1/5/15-minute load; mean
+  frequency and per-core temperatures (Intel coretemp) every 5 s; PSI
+  pressure from the exact `total` counters, as % of time (`psi.*`) and as
+  stalled ms per second (`stall.*`).
 - Memory split like macOS: app, wired (unreclaimable kernel memory:
   SUnreclaim, kernel stacks, page tables, per-CPU), compressed (zram), cache
   and free; swap and zram; ZFS ARC.
@@ -74,19 +78,23 @@ every 30 s):
   (`t.board`) and battery power (`batt.w`) are also stored.
 
 **macOS** (every 2 s, no sudo):
-- CPU per core with efficiency/performance cluster averages; 1/5/15-minute
-  load.
+- CPU per core with efficiency/performance cluster averages, the busiest
+  core and the cores at or above 80 %; 1/5/15-minute load.
 - Memory as Activity Monitor computes it, split into app, wired, compressed,
-  cached files and free, and swap.
+  cached files and free, and swap; the memory-pressure level (`mem.press`:
+  1 normal, 2 warn, 4 critical), decompressions per second and what the
+  compressor holds uncompressed.
 - Wi-Fi, Ethernet and Tailscale traffic, separately, with totals since boot.
-- Disks.
+- Every physical disk, including external drives attached later (looked
+  for every 60 s); disk images are skipped.
 - From IOReport: CPU, GPU, ANE and DRAM power, and GPU utilization.
 - GPU unified memory in use and allocated (`AGXAccelerator` PerformanceStatistics).
 - From the SMC (no sudo): whole-system power (`PSTR`, every sample) and
   built-in display power (`PDBR`/`PBwo`).
 - Whole-machine power from the battery controller when the SMC is unavailable.
 - Temperatures (IOHID sensors), thermal pressure, battery and AC state.
-- Fans (`fan.N`) and battery power (`batt.w`, + charging / − discharging);
+- Fans (`fan.N`), battery power (`batt.w`, + charging / − discharging) and
+  on laptops the power drawn from the adapter (`p.in`);
   for the sensors box every SMC temperature, power, voltage and current key
   and the battery's health, cycles, charge rate, time remaining and adapter
   watts.
@@ -172,8 +180,20 @@ The daemon looks for the helper next to its own binary, then in
 
 ### Running the daemon as a user service
 
-`./install.sh --service` installs and starts one of these (or copy them by
-hand):
+Running the daemon is opt-in per machine:
+
+```sh
+vitals service enable     # install the unit or LaunchAgent, start it now and at login
+vitals service status     # loaded / running, and where the socket and data are
+vitals service disable    # stop it; it stays off across logins
+vitals service enable --dry-run   # print the steps only
+```
+
+`enable` points the service at the binary that ran it, so run it as
+`~/.local/bin/vitals service enable` after installing. `./install.sh
+--service` installs and then runs `vitals service enable`; running
+`./install.sh` again later updates the binary and, with `--service`,
+restarts the daemon on it. The files it installs (or copy them by hand):
 
 - Linux: [contrib/vitals.service](contrib/vitals.service) as
   `~/.config/systemd/user/vitals.service`, then
@@ -197,12 +217,16 @@ vitals [--host NAME|ADDR]                    TUI (local daemon by default)
 vitals --version
 vitals daemon [--data DIR] [--socket P]      collector + read-only API
 vitals status                                daemon, storage use per tier, projection
+vitals show [-n 30]                          the latest samples, one line each
+vitals tail [-n 10]                          the same, then follow new samples
 vitals summary --since 7d [--json]           avg/p5/p50/p95/max, time above thresholds,
-                                             kWh, cost, idle floor and its yearly cost
+                                             kWh, cost, idle floor and its yearly cost,
+                                             cpu/load1/mem.used by local hour of day
 vitals jobs [--since 7d] [--by label|as|repo] [--json]
 vitals export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 vitals fsck                                  verify every chunk (CRC and decode)
 vitals import-host-telemetry DIR             import the older Python collector's archives
+vitals service enable | disable | status     the daemon as a user service (opt-in)
 ```
 
 Every command also accepts `--config PATH`, `--data DIR` and `--socket PATH`.
@@ -212,6 +236,49 @@ as `2026-12-01` or `2026-12-01 08:00`.
 
 Unknown options are rejected. The TUI needs a terminal; without one, use
 `--dump WxH`.
+
+`show`, `tail`, `summary` and `export` read through the daemon (the local
+socket, or `--host`), which includes the current hour. Without a running
+daemon they read the data directory directly, the current hour from the
+write-ahead log, so right after a crash and reboot `vitals show` prints the
+last seconds before it. `show` prints:
+
+```
+time      cpu% core% busy     u/s/io%  load availG swapG stall m/io disk r/w MB/s net rx/tx MB/s  tCPU      W   gpu W/°C/%
+-- 2026-12-08
+14:00:05    46   100    3     30/12/3   7.3   20.0   0.5     12/240       1.5/2.0        3.0/0.1    71     88    312/66/98
+```
+
+`core%` is the busiest core and `busy` the cores at or above 80 %;
+`stall m/io` is memory and I/O stall in ms per second (Linux; on macOS the
+column is the memory-pressure level); disk and network are summed over
+physical disks and interfaces (not Tailscale or VPNs); `W` is the plug,
+the whole Mac, or the CPU package; the GPU is the first one.
+
+### For agents
+
+When diagnosing slowness, crashes, thermal or memory pressure or power use
+on a host that runs the daemon, read what it recorded instead of sampling
+in a loop:
+
+- `vitals status`: is the daemon running, since when, how much is stored.
+- `vitals show -n 30`: the last 30 samples, for a quick look at what is
+  happening now (or, after a crash, what happened just before it).
+- `vitals tail`: the same, then each new sample as it comes; for watching a
+  job run. Stop it with Ctrl-C.
+- `vitals summary --since 24h --json`: per-series avg/p50/p95/max, % of
+  time above thresholds, energy and cost, and cpu/load/memory by local hour,
+  for "how has this machine been doing". Use `--since 7d` for longer
+  patterns.
+- `vitals export --since 2h --metrics 'cpu,cpu.max,stall.*' --csv`: the
+  raw series of a window, for a closer look at one incident (`--since` and
+  `--until` take local times such as `2026-12-08 13:40`).
+- `vitals jobs --since 7d`: what each agent-coord job reserved and what it
+  used (cores, memory, energy), to size `--cores`/`--mem`.
+
+Add `--host NAME` to ask another machine's daemon. Running the daemon is
+opt-in (`vitals service enable`); do not enable or disable it, change its
+retention or delete its data unless asked.
 
 TUI keys:
 
@@ -395,6 +462,12 @@ proc_args = "local"           # process command lines: "local" (Unix socket only
 auth = "required"             # TCP clients: "required", "optional" or "off"; unset: required
                               # when the tokens file exists, else off (with a warning)
 tokens = "~/.config/vitals/tokens"   # client tokens (vitals token add NAME), mode 0600
+
+[thresholds]                  # summary's "% time above"; names or globs, first match wins
+cpu = 90                      # (an exact name before any glob); unset series keep the
+"t.cpu" = 85                  # built-in defaults: cpu 90, cpu.max 95, t.cpu 85,
+"g*.t" = 80                   # mem.press 1, gN.t 80, gN.u 90, psi.mem 10, psi.io 20,
+"d.*.u" = "off"               # d.<d>.u 90; "off" (or false) turns one off
 
 [hosts]                       # for the TUI (tab / 1-9) and --host; port 7777 if none
 gpu-box = "100.64.0.2:7777"   # no token

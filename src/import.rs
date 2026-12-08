@@ -181,9 +181,10 @@ fn target(name: impl Into<Cow<'static, str>>, scale: u32) -> Option<Target> {
     Some(Target { name: name.into(), scale, mul: 1.0 })
 }
 
-/// host-telemetry metric -> vitals series (None = drop).
+/// host-telemetry metric -> vitals series (None = drop). Columns vitals
+/// has no series for keep their name under `ht.`.
 fn map_name(name: &str) -> Option<Target> {
-    const FIXED: [(&str, &str, u32); 20] = [
+    const FIXED: [(&str, &str, u32); 31] = [
         ("cpu", "cpu", 10),
         ("usr", "cpu.usr", 1),
         ("sys", "cpu.sys", 1),
@@ -204,17 +205,25 @@ fn map_name(name: &str) -> Option<Target> {
         ("batt", "batt", 1),
         ("ac", "ac", 1),
         ("procs", "procs", 1),
+        ("cmax", "cpu.max", 10),
+        ("cbusy", "cpu.nbusy", 1),
+        ("swin", "swap.in", 1),
+        ("swout", "swap.out", 1),
+        ("majflt", "majflt", 1),
+        // macOS: page-ins are vitals' majflt there
+        ("pgin", "majflt", 1),
+        ("mwired", "mem.wired", 1),
+        ("mcomp", "mem.comp", 1),
+        ("mcsrc", "mem.comp.orig", 1),
+        ("mpress", "mem.press", 1),
+        ("dcmp", "mem.dcmp", 1),
     ];
     if let Some(&(_, to, scale)) = FIXED.iter().find(|f| f.0 == name) {
         return target(to, scale);
     }
-    // exact stall time (ms per s) -> % of time stalled
-    if let Some(rest) = name.strip_prefix("st.") {
-        let (base, full) = match rest.strip_suffix('f') {
-            Some(b) => (b, ".f"),
-            None => (rest, ""),
-        };
-        return Some(Target { name: format!("psi.{base}{full}").into(), scale: 1, mul: 0.1 });
+    // exact stall time (ms per s); map_targets adds psi.* (% of time) too
+    if let Some((base, full)) = stall_parts(name) {
+        return target(format!("stall.{base}{full}"), 1);
     }
     if name.starts_with("psi.") {
         return None; // avg10 windows: vitals keeps exact totals
@@ -223,8 +232,13 @@ fn map_name(name: &str) -> Option<Target> {
     if name.starts_with("ag.") || name.starts_with("t.") || name.starts_with("n.") || (name.starts_with("d.") && !name.ends_with(".io")) {
         return target(owned(), 1);
     }
-    if name == "p.in" || name == "p.batt" {
-        return target(format!("ht.{name}"), 10);
+    // battery power, + into / - out of the battery, as vitals' batt.w
+    if name == "p.batt" {
+        return target("batt.w", 10);
+    }
+    // macOS disks: reads and writes together (iostat does not split them)
+    if name.starts_with("d.") && name.ends_with(".io") {
+        return target(owned(), 1);
     }
     if name.starts_with("p.") {
         return target(owned(), 10);
@@ -234,6 +248,25 @@ fn map_name(name: &str) -> Option<Target> {
         return target(owned(), if name.ends_with(".pw") { 10 } else { 1 });
     }
     target(format!("ht.{name}"), 0)
+}
+
+/// `st.io` -> ("io", ""), `st.memf` -> ("mem", ".f").
+fn stall_parts(name: &str) -> Option<(&str, &'static str)> {
+    let rest = name.strip_prefix("st.")?;
+    Some(match rest.strip_suffix('f') {
+        Some(b) => (b, ".f"),
+        None => (rest, ""),
+    })
+}
+
+/// Every vitals series a host-telemetry column feeds: the stall columns
+/// fill both `stall.*` (ms/s) and `psi.*` (% of time), as the daemon records.
+fn map_targets(name: &str) -> Vec<Target> {
+    let mut out: Vec<Target> = map_name(name).into_iter().collect();
+    if let Some((base, full)) = stall_parts(name) {
+        out.push(Target { name: format!("psi.{base}{full}").into(), scale: 1, mul: 0.1 });
+    }
+    out
 }
 
 fn convert(v: i64, from_scale: u32, tgt: &Target) -> i64 {
@@ -266,18 +299,19 @@ impl Mapped {
     }
 }
 
-fn map_segment(sg: &Segment) -> Vec<Option<Mapped>> {
-    sg.specs
-        .iter()
-        .enumerate()
-        .map(|(i, sp)| {
-            let name = spec_name(sp);
-            if i == 0 || name == "n" || name.ends_with("~max") {
-                return None;
-            }
-            map_name(name).map(|tgt| Mapped { tgt, from_scale: spec_scale(sp) })
-        })
-        .collect()
+/// (column index, target) for every mapped column of a segment.
+fn map_segment(sg: &Segment) -> Vec<(usize, Mapped)> {
+    let mut out = Vec::new();
+    for (i, sp) in sg.specs.iter().enumerate() {
+        let name = spec_name(sp);
+        if i == 0 || name == "n" || name.ends_with("~max") {
+            continue;
+        }
+        for tgt in map_targets(name) {
+            out.push((i, Mapped { tgt, from_scale: spec_scale(sp) }));
+        }
+    }
+    out
 }
 
 /// The first xz stream of `blob`, decompressed, as the Zig twin's xzText:
@@ -937,7 +971,7 @@ fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut
     let (Some(lo), Some(hi)) = (segs.iter().map(|s| s.cols[0][0]).min(), segs.iter().map(|s| s.cols[0][s.rows() - 1]).max()) else {
         return Ok(());
     };
-    let maps: Vec<Vec<Option<Mapped>>> = segs.iter().map(|s| map_segment(s)).collect();
+    let maps: Vec<Vec<(usize, Mapped)>> = segs.iter().map(|s| map_segment(s)).collect();
     let mut cursor = vec![0usize; segs.len()];
     let raw_dir = store::tier_dir(&cfg.data_dir, "raw");
     sys::mkdirp(&raw_dir)?;
@@ -962,8 +996,7 @@ fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut
             if r == first || exists {
                 continue;
             }
-            for (ci, mp) in maps[si].iter().enumerate() {
-                let Some(mp) = mp else { continue };
+            for &(ci, ref mp) in &maps[si] {
                 let k = match raws.iter().position(|x| x.0 == mp.tgt.name) {
                     Some(k) => k,
                     None => {
@@ -1043,8 +1076,7 @@ fn import_buckets(cfg: &Config, scratch: &mut Scratch, t: &Table, targets: &[Tie
         }
         let span = span as usize;
         let n_col = sg.specs.iter().position(|sp| spec_name(sp) == "n").map(|i| &sg.cols[i]);
-        for (ci, mp) in map_segment(sg).into_iter().enumerate() {
-            let Some(mp) = mp else { continue };
+        for (ci, mp) in map_segment(sg) {
             // matching ~max column
             let base = spec_name(&sg.specs[ci]);
             let max_col = sg
@@ -1287,15 +1319,42 @@ mod tests {
 
     #[test]
     fn name_mapping_and_conversion() {
-        let io = map_name("st.iof").unwrap();
-        assert_eq!(io.name, "psi.io.f");
-        assert_eq!(convert(250, 1, &io), 25); // 250 ms/s stalled = 25%
+        let io: Vec<Target> = map_targets("st.iof");
+        let names: Vec<&str> = io.iter().map(|t| &*t.name).collect();
+        assert_eq!(names, ["stall.io.f", "psi.io.f"]);
+        assert_eq!(convert(250, 1, &io[0]), 250); // ms/s as recorded
+        assert_eq!(convert(250, 1, &io[1]), 25); // 250 ms/s stalled = 25%
+        assert_eq!(map_targets("st.cpu")[0].name, "stall.cpu");
+        assert_eq!(map_targets("st.mem")[1].name, "psi.mem");
         assert_eq!(convert(731, 10, &map_name("t.cpu").unwrap()), 73);
-        let u = map_name("cbusy").unwrap();
-        assert_eq!(u.name, "ht.cbusy");
-        assert_eq!(convert(7, 1, &u), 7);
         assert!(map_name("psi.cpu").is_none());
+        assert!(map_targets("psi.memf").is_empty(), "avg10 windows: vitals keeps exact totals");
         assert_eq!(map_name("nic").unwrap().name, "cpu.nice");
+        // the columns vitals now records under its own names
+        // (column, its scale, a stored value) -> (series, its scale, stored value)
+        for (from, from_scale, v, to, to_scale, want) in [
+            ("cmax", 10, 993, "cpu.max", 10, 993),
+            ("cbusy", 1, 7, "cpu.nbusy", 1, 7),
+            ("mpress", 1, 2, "mem.press", 1, 2),
+            ("dcmp", 1, 4100, "mem.dcmp", 1, 4100),
+            ("mcsrc", 1, 5120, "mem.comp.orig", 1, 5120),
+            ("mcomp", 1, 1800, "mem.comp", 1, 1800),
+            ("mwired", 1, 2600, "mem.wired", 1, 2600),
+            ("p.in", 10, 612, "p.in", 10, 612),
+            ("p.batt", 10, -154, "batt.w", 10, -154),
+            ("swout", 1, 12, "swap.out", 1, 12),
+            ("pgin", 1, 30, "majflt", 1, 30),
+            ("d.disk8.io", 1, 2048, "d.disk8.io", 1, 2048),
+            ("d.sda.r", 1, 640, "d.sda.r", 1, 640),
+        ] {
+            let t = map_targets(from);
+            assert_eq!(t.len(), 1, "{from}");
+            assert_eq!(t[0].name, to, "{from}");
+            assert_eq!(Mapped { tgt: t[0].clone(), from_scale }.scale(), to_scale, "{from}");
+            assert_eq!(convert(v, from_scale, &t[0]), want, "{from}");
+        }
+        let u = map_name("forks2").unwrap();
+        assert_eq!(u.name, "ht.forks2");
     }
 
     #[test]
@@ -1305,9 +1364,9 @@ mod tests {
         let now = sys::now();
         let h = now - now.rem_euclid(3600) - 2 * 3600;
         // raw: two hours of a live CSV; 1m: an archive of a day without raw files
-        let mut csv = String::from("#ht1 host=x os=Linux interval=1\n#cols t,cpu/10,mused,st.cpu\n");
+        let mut csv = String::from("#ht1 host=x os=Linux interval=1\n#cols t,cpu/10,mused,st.cpu,cmax/10,cbusy\n");
         for i in 0..7200 {
-            let _ = writeln!(csv, "{},{},{},{}", h + i, i % 1000, 1_000_000 + i, 100);
+            let _ = writeln!(csv, "{},{},{},{},{},{}", h + i, i % 1000, 1_000_000 + i, 100, 995, 3);
         }
         std::fs::create_dir_all(src.join("raw")).unwrap();
         std::fs::write(src.join("raw").join("2026-01-01.csv"), csv).unwrap();
@@ -1316,11 +1375,17 @@ mod tests {
         run(&cfg, src.to_str().unwrap()).unwrap();
         let raw = store::list_chunks(&root.0.join("data/raw"));
         assert_eq!(raw, vec![h, h + 3600]);
-        let mut res = store::QueryResult::new(&["cpu", "psi.cpu", "mem.used"], h, h + 7200, 3600, "1m");
+        let mut res = store::QueryResult::new(&["cpu", "psi.cpu", "mem.used", "stall.cpu", "cpu.max", "cpu.nbusy"], h, h + 7200, 3600, "1m");
         store::query_files(&cfg.data_dir, &cfg.tiers.m1, &mut res);
         let cpu = res.find("cpu").unwrap();
         assert_eq!(cpu.aggs[0].n, 3600);
         assert_eq!(res.find("psi.cpu").unwrap().aggs[1].max, 10);
+        // one st.cpu column feeds both stall.cpu (ms/s) and psi.cpu (%)
+        let stall = res.find("stall.cpu").unwrap();
+        assert_eq!((stall.scale, stall.aggs[1].n, stall.aggs[1].max), (1, 3600, 100));
+        let cmax = res.find("cpu.max").unwrap();
+        assert_eq!((cmax.scale, cmax.aggs[0].max), (10, 995));
+        assert_eq!(res.find("cpu.nbusy").unwrap().aggs[0].max, 3);
         // a second run skips the hours vitals already has
         run(&cfg, src.to_str().unwrap()).unwrap();
         assert_eq!(store::list_chunks(&root.0.join("data/raw")).len(), 2);
