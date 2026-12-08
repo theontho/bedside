@@ -1161,7 +1161,9 @@ def main():
     ctx = Ctx()
     ctx.impls = []
     for i in impls:
-        p = shutil.which(i) or (os.path.abspath(i) if os.path.exists(i) else None)
+        # absolute: commands run with the scratch dir as their working directory
+        p = shutil.which(i) or (i if os.path.exists(i) else None)
+        p = os.path.abspath(p) if p else None
         if not p:
             print("parity: %s not found" % i, file=sys.stderr)
             sys.exit(2)
