@@ -32,7 +32,7 @@ host" and `vitals jobs` lists nothing. `jobs = false` in the config turns job
 tracking off; the jobs view and `vitals jobs` then say so.
 
 It also follows the coding agents on the host: Claude Code, Codex, Pi
-(and oh-my-pi), GitHub Copilot CLI and Antigravity (`agy`). From the session
+(and oh-my-pi), GitHub Copilot CLI, Antigravity (`agy`) and OpenCode. From the session
 logs each agent already writes (nothing needs a provider login or a web
 request) it records tokens per minute (input, output, cache read and write,
 reasoning) and an estimated cost as series (`tok.*`), active sessions
@@ -41,7 +41,12 @@ agent, model and repository. The `a` view and `vitals agents --live` list the
 running sessions with their repository, model, state, CPU, memory and tokens.
 Logs are read incrementally (only appended bytes, newest first, at most
 `read_kib` per 5 s pass), so idle cost stays near zero. Credential files next
-to the logs are never opened. OpenCode (SQLite) is not covered yet.
+to the logs are never opened. OpenCode keeps its sessions in SQLite
+(`~/.local/share/opencode/opencode.db`): vitals reads it read-only with the
+`sqlite3` shell (part of macOS, and packaged on every Linux distribution; no
+library is linked in), in the background and only when the database changed,
+selecting token counts, cost, model, session directory and title, never
+message text. Without `sqlite3` OpenCode is simply not tracked.
 `agents = false` turns this off.
 
 Rust is the chosen implementation and the only one still developed. It was

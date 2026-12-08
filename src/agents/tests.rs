@@ -53,7 +53,7 @@ fn setup() -> Setup {
 }
 
 fn opts(s: &Setup) -> Opts {
-    Opts { home: s.home.clone(), claude_dir: None, codex_dir: None, dir: s.data.join("agents"), retention: 30 * 86400, scan_secs: 5, read_per_pass: 1 << 20 }
+    Opts { home: s.home.clone(), claude_dir: None, codex_dir: None, opencode_dir: None, opencode_db: None, dir: s.data.join("agents"), retention: 30 * 86400, scan_secs: 5, read_per_pass: 1 << 20 }
 }
 
 fn value(reg: &Registry, s: &Sample, name: &str) -> Option<f64> {
@@ -223,4 +223,346 @@ fn processes_are_matched_to_their_logs() {
     assert_eq!(pid_of("s-y"), Some(10));
     assert!(live.iter().any(|l| l.pid == 13 && l.session.is_empty()), "a process without a log is listed");
     assert_eq!(live.len(), 4);
+}
+
+// ---------------------------------------------------------------- OpenCode
+
+/// OpenCode fixtures: small SQLite files built with the `sqlite3` shell
+/// (the same one the tracker reads them with), with the tables and columns
+/// of OpenCode 2.x (`session_v2`, `session_message`) or 1.x (`session`,
+/// `message`), made-up ids, paths and text. Without `sqlite3` these tests
+/// say so and pass.
+mod oc {
+    use super::*;
+    use std::process::{Child, Command, Stdio};
+
+    pub const V2: &str = "PRAGMA journal_mode=WAL;
+        CREATE TABLE project (id text PRIMARY KEY, worktree text NOT NULL);
+        CREATE TABLE session_v2 (id text PRIMARY KEY, project_id text NOT NULL, parent_id text, slug text NOT NULL, directory text NOT NULL, title text,
+            version text NOT NULL, cost real DEFAULT 0 NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, future_col text);
+        CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, type text NOT NULL, seq integer NOT NULL,
+            time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL, future_col blob);
+        CREATE INDEX session_message_time_created_idx ON session_message (time_created);\n";
+
+    pub fn sqlite3() -> Option<PathBuf> {
+        let b = opencode::sqlite3();
+        if b.is_none() {
+            eprintln!("sqlite3 not found: OpenCode fixture test skipped");
+        }
+        b
+    }
+
+    /// Run a script on `db` (created when missing).
+    pub fn run(db: &Path, script: &str) {
+        let mut c = Command::new(sqlite3().unwrap()).args(["-init", "/dev/null", "-batch", "-bail"]).arg(db).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+        assert!(c.wait().unwrap().success(), "fixture script failed");
+    }
+
+    /// A process holding `db` with a script run and not finished (its
+    /// stdin stays open until `release`).
+    pub fn hold(db: &Path, script: &str) -> Child {
+        let mut c = Command::new(sqlite3().unwrap()).args(["-init", "/dev/null", "-batch"]).arg(db).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        c.stdin.as_mut().unwrap().write_all(script.as_bytes()).unwrap();
+        c.stdin.as_mut().unwrap().flush().unwrap();
+        c
+    }
+
+    pub fn release(mut c: Child, script: &str) {
+        let mut i = c.stdin.take().unwrap();
+        i.write_all(script.as_bytes()).unwrap();
+        drop(i);
+        assert!(c.wait().unwrap().success());
+    }
+
+    /// Whether a reader that does not wait gets "database is locked".
+    pub fn locked(db: &Path) -> bool {
+        let o = Command::new(sqlite3().unwrap()).args(["-init", "/dev/null", "-readonly", "-batch", "-bail", "-cmd", ".timeout 0"]).arg(db).arg("SELECT count(*) FROM sqlite_master;").output().unwrap();
+        !o.status.success()
+    }
+
+    pub fn session(id: &str, parent: Option<&str>, dir: &str, t_ms: i64) -> String {
+        let p = parent.map_or("NULL".to_string(), |p| format!("'{p}'"));
+        format!("INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES ('{id}', 'prj', {p}, 'slug', '{dir}', 'Made-up title', '2.0.0', {t_ms}, {t_ms});\n")
+    }
+
+    /// An assistant message; `done` None: still streaming (no tokens yet).
+    pub fn message(id: &str, ses: &str, t_ms: i64, done: Option<i64>, tok: [u64; 5], cost: f64) -> String {
+        let data = match done {
+            Some(c) => format!(
+                r#"{{"agent":"build","model":{{"id":"made-up-model","providerID":"made-up","variant":"x"}},"content":[{{"type":"text","text":"made-up reply"}}],"time":{{"created":{t_ms},"completed":{c}}},"tokens":{{"input":{},"output":{},"reasoning":{},"cache":{{"read":{},"write":{}}}}},"cost":{cost},"finish":"stop","future":{{"x":1}}}}"#,
+                tok[0], tok[1], tok[2], tok[3], tok[4]
+            ),
+            None => format!(r#"{{"agent":"build","model":{{"id":"made-up-model"}},"content":[],"time":{{"created":{t_ms}}}}}"#),
+        };
+        format!("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('{id}', '{ses}', 'assistant', 0, {t_ms}, {}, '{data}');\n", done.unwrap_or(t_ms))
+    }
+
+    pub fn db_path(st: &Setup) -> PathBuf {
+        let d = st.home.join(".local/share/opencode");
+        sys::mkdirp(&d).unwrap();
+        d.join("opencode.db")
+    }
+
+    pub fn day_rows(tr: &Tracker) -> Vec<DayRow> {
+        tr.days.iter().filter(|((_, k, _, _), _)| *k == Kind::OpenCode).map(|(_, r)| r.clone()).collect()
+    }
+
+    pub fn total(tr: &Tracker) -> DayRow {
+        let mut t = DayRow::default();
+        for r in day_rows(tr) {
+            t.u.add(&r.u);
+            t.reqs += r.reqs;
+        }
+        t
+    }
+}
+
+/// Completed assistant messages are counted once (tokens, the cost OpenCode
+/// recorded); streaming, invalid, user and old ones are not; a subagent's
+/// session joins its parent's; a WAL database nobody has open is read as
+/// immutable (no -wal or -shm is created); new messages are read after a
+/// change, and a restart counts nothing twice.
+#[test]
+fn opencode_messages_sessions_and_restart() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let st = setup();
+    let db = oc::db_path(&st);
+    let now = sys::now();
+    let ms = now * 1000;
+    let mut script = String::from(oc::V2);
+    script += &oc::session("ses-a", None, "/nonexistent/oc/proj", ms - 60_000);
+    script += &oc::session("ses-b", Some("ses-a"), "/nonexistent/oc/proj", ms - 50_000);
+    script += &oc::message("msg-1", "ses-a", ms - 40_000, Some(ms - 30_000), [100, 20, 5, 1000, 50], 0.01);
+    script += &oc::message("msg-2", "ses-b", ms - 25_000, Some(ms - 20_000), [10, 2, 0, 0, 0], 0.002);
+    script += &oc::message("msg-3", "ses-a", ms - 10_000, None, [0; 5], 0.0);
+    script += &oc::message("msg-old", "ses-a", ms - 40 * 86_400_000, Some(ms - 40 * 86_400_000 + 1000), [7, 7, 0, 0, 0], 0.5);
+    script += &format!("INSERT INTO session_message VALUES ('msg-bad', 'ses-a', 'assistant', 1, {ms}, {ms}, 'not json', NULL);\n");
+    script += &format!("INSERT INTO session_message VALUES ('msg-user', 'ses-a', 'user', 2, {ms}, {ms}, '{{\"time\":{{\"completed\":{ms}}},\"tokens\":{{\"input\":9}}}}', NULL);\n");
+    oc::run(&db, &script);
+    // closed: SQLite removes the -wal and -shm files (macOS's keeps an
+    // empty -wal and the -shm, which mean the same once nobody has it open)
+    let side = || ["opencode.db-wal", "opencode.db-shm"].map(|n| db.with_file_name(n).exists());
+    if side()[0] {
+        assert_eq!(sys::file_size(db.with_file_name("opencode.db-wal")), Some(0));
+        for n in ["opencode.db-wal", "opencode.db-shm"] {
+            let _ = std::fs::remove_file(db.with_file_name(n));
+        }
+    }
+    let before = side();
+    assert_eq!(before, [false, false]);
+
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.settle(now);
+    assert_eq!(side(), before, "a database nobody has open is read without creating files next to it");
+    let t = oc::total(&tr);
+    assert_eq!((t.reqs, t.u.inp, t.u.out, t.u.reason, t.u.cache_r, t.u.cache_w), (2, 110, 27, 5, 1000, 50));
+    assert!((t.u.cost.unwrap() - 0.012).abs() < 1e-9, "{:?}", t.u.cost);
+    assert_eq!(oc::day_rows(&tr).len(), 1);
+    assert_eq!(tr.kinds_present(), [Kind::OpenCode]);
+
+    let mut reg = Registry::new();
+    let mut s = Sample::new();
+    s.reset(0, now);
+    tr.tick(now, &mut reg, &mut s);
+    assert_eq!(value(&reg, &s, "tok.opencode.out"), Some(0.0), "completed before the tracker started: the day table only");
+    assert_eq!(value(&reg, &s, "ses.opencode"), Some(1.0), "the subagent session is not counted on its own");
+
+    let mut o = String::new();
+    tr.write_json(&mut o, now, now - 86400, true);
+    let v = json::parse(&o).unwrap();
+    let live = v.get("live").and_then(json::Value::as_arr).unwrap();
+    let a: Vec<&json::Value> = live.iter().filter(|l| l.str_of("kind") == "opencode").collect();
+    assert_eq!(a.len(), 1, "{o}");
+    assert_eq!((a[0].str_of("session"), a[0].str_of("cwd"), a[0].str_of("title")), ("ses-a", "/nonexistent/oc/proj", "Made-up title"));
+    assert_eq!((a[0].num_of("subagents"), a[0].num_of("out")), (Some(1.0), Some(27.0)));
+    assert!(!o.contains("made-up reply"), "message text never leaves SQLite");
+
+    // the streaming message completes, and a new one: only those count
+    let q0 = tr.oc[0].queries;
+    let tokens = r#"{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}"#;
+    oc::run(
+        &db,
+        &(format!("UPDATE session_message SET time_updated = {}, data = json_set(data, '$.time.completed', {}, '$.tokens', json('{tokens}'), '$.cost', 0) WHERE id = 'msg-3';\n", ms + 1000, ms + 1000)
+            + &oc::message("msg-4", "ses-a", ms + 2000, Some(ms + 3000), [3, 3, 0, 0, 0], 0.001)),
+    );
+    tr.pass(now + 5);
+    tr.settle(now + 5);
+    let t = oc::total(&tr);
+    assert_eq!((t.reqs, t.u.inp, t.u.out), (4, 114, 31));
+    s.reset(reg.count(), now + 5);
+    tr.tick(now + 5, &mut reg, &mut s);
+    assert!(value(&reg, &s, "tok.opencode.out").unwrap() > 0.0);
+    assert!(value(&reg, &s, "tok.opencode.cost").unwrap() > 0.0);
+    // unchanged: no query
+    let q1 = tr.oc[0].queries;
+    assert!(q1 > q0);
+    tr.pass(now + 10);
+    tr.settle(now + 10);
+    assert_eq!(tr.oc[0].queries, q1);
+
+    let before = tr.days.clone();
+    tr.save(now + 10);
+    drop(tr);
+    let mut tr = Tracker::new(opts(&st));
+    // a change that adds no message
+    oc::run(&db, "INSERT INTO project VALUES ('prj', '/nonexistent/oc');\n");
+    tr.pass(now + 15);
+    tr.settle(now + 15);
+    assert!(tr.oc[0].queries > 0);
+    assert_eq!(tr.days, before, "a restart counts nothing twice");
+    assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
+}
+
+/// No database, a database that appears empty (zero bytes, as OpenCode
+/// creates it) or with its tables but no rows, and one that goes away.
+#[test]
+fn opencode_missing_and_empty_databases() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let st = setup();
+    let now = sys::now();
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.settle(now);
+    assert!(tr.oc.is_empty() && tr.kinds_present().is_empty());
+
+    let db = oc::db_path(&st);
+    std::fs::write(&db, b"").unwrap();
+    tr.pass(now + 31);
+    tr.settle(now + 31);
+    assert_eq!(tr.oc.len(), 1);
+    assert_eq!((tr.oc[0].queries, tr.oc[0].errors), (1, 0), "a probe finds no tables: {}", tr.oc[0].last_err);
+    tr.pass(now + 36);
+    tr.settle(now + 36);
+    assert_eq!(tr.oc[0].queries, 1, "an unchanged database is not queried again");
+
+    oc::run(&db, oc::V2);
+    tr.pass(now + 41);
+    tr.settle(now + 41);
+    assert_eq!((tr.oc[0].queries, tr.oc[0].errors), (3, 0), "probe and query: {}", tr.oc[0].last_err);
+    assert!(oc::day_rows(&tr).is_empty());
+
+    std::fs::remove_file(&db).unwrap();
+    tr.pass(now + 72);
+    tr.settle(now + 72);
+    assert!(tr.oc.is_empty());
+    assert!(tr.days.is_empty());
+}
+
+/// Schema drift: unknown columns and JSON keys are ignored, optional
+/// session columns that are missing read as empty, OpenCode 1.x's tables
+/// are read, and a database with neither is left alone without errors.
+#[test]
+fn opencode_schema_drift() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let now = sys::now();
+    let ms = now * 1000;
+    let case = |script: &str| -> (Setup, Tracker) {
+        let st = setup();
+        oc::run(&oc::db_path(&st), script);
+        let mut tr = Tracker::new(opts(&st));
+        tr.pass(now);
+        tr.settle(now);
+        assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
+        (st, tr)
+    };
+    // 2.x without parent_id and title, with columns it does not know
+    let v2_lean = "PRAGMA journal_mode=WAL;
+        CREATE TABLE session_v2 (id text PRIMARY KEY, directory text NOT NULL, shiny_new text, time_created integer);
+        CREATE TABLE session_message (id text PRIMARY KEY, extra_first integer, session_id text NOT NULL, type text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL, extra_last text);\n"
+        .to_string()
+        + &format!("INSERT INTO session_v2 VALUES ('s1', '/nonexistent/lean', 'x', {ms});\n")
+        + &format!(
+            "INSERT INTO session_message VALUES ('m1', 7, 's1', 'assistant', {ms}, {ms}, '{{\"time\":{{\"completed\":{ms}}},\"tokens\":{{\"input\":4,\"output\":6,\"reasoning\":1,\"cache\":{{\"read\":2,\"write\":0}},\"newKind\":5}},\"model\":{{\"id\":\"m\"}},\"cost\":0.25}}', 'y');\n"
+        );
+    let (_st, tr) = case(&v2_lean);
+    let t = oc::total(&tr);
+    assert_eq!((t.reqs, t.u.inp, t.u.out, t.u.cache_r, t.u.cost), (1, 4, 7, 2, Some(0.25)));
+    assert!(tr.files.iter().any(|f| f.kind == Some(Kind::OpenCode) && f.ctx.cwd == "/nonexistent/lean" && f.ctx.title.is_empty()));
+
+    // 1.x: `message` (role, modelID, path.cwd in the JSON) and `session`
+    let v1 = "CREATE TABLE session (id text PRIMARY KEY, project_id text, parent_id text, directory text NOT NULL, title text NOT NULL, time_created integer, time_updated integer);
+        CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);\n"
+        .to_string()
+        + &format!("INSERT INTO session VALUES ('s1', 'p', NULL, '/nonexistent/v1', 'Made-up', {ms}, {ms});\n")
+        + &format!("INSERT INTO message VALUES ('m1', 's1', {ms}, {ms}, '{{\"role\":\"assistant\",\"modelID\":\"m1\",\"providerID\":\"p\",\"path\":{{\"cwd\":\"/nonexistent/v1/sub\",\"root\":\"/nonexistent/v1\"}},\"time\":{{\"created\":{ms},\"completed\":{ms}}},\"tokens\":{{\"input\":8,\"output\":1,\"reasoning\":0,\"cache\":{{\"read\":0,\"write\":3}}}},\"cost\":0}}');\n")
+        + &format!("INSERT INTO message VALUES ('m2', 's1', {ms}, {ms}, '{{\"role\":\"user\",\"time\":{{\"created\":{ms},\"completed\":{ms}}},\"tokens\":{{\"input\":100}}}}');\n");
+    let (_st, tr) = case(&v1);
+    let t = oc::total(&tr);
+    assert_eq!((t.reqs, t.u.inp, t.u.out, t.u.cache_w, t.u.cost), (1, 8, 1, 3, Some(0.0)));
+    assert!(tr.files.iter().any(|f| f.kind == Some(Kind::OpenCode) && f.ctx.cwd == "/nonexistent/v1/sub"));
+
+    // tables it does not know
+    let (_st, tr) = case("CREATE TABLE conversation (id text, body text);\nINSERT INTO conversation VALUES ('x', 'made-up');\n");
+    assert_eq!(oc::total(&tr).reqs, 0);
+    assert_eq!(tr.oc[0].queries, 1);
+}
+
+/// A locked database (a writer holding an exclusive lock in rollback-journal
+/// mode) fails the query without blocking or counting anything, and is read
+/// on a later try. In WAL mode a writer's open transaction is not seen until
+/// it commits, and does not block the read.
+#[test]
+fn opencode_locked_and_busy_databases() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let st = setup();
+    let db = oc::db_path(&st);
+    let now = sys::now();
+    let ms = now * 1000;
+    let base = oc::V2.replace("PRAGMA journal_mode=WAL;", "PRAGMA journal_mode=DELETE;") + &oc::session("s1", None, "/nonexistent/l", ms) + &oc::message("m1", "s1", ms - 5000, Some(ms - 4000), [1, 1, 0, 0, 0], 0.0);
+    oc::run(&db, &base);
+    let holder = oc::hold(&db, &format!("BEGIN EXCLUSIVE;\n{}", oc::message("m2", "s1", ms - 3000, Some(ms - 2000), [2, 2, 0, 0, 0], 0.0)));
+    let t0 = sys::mono_ns();
+    while !oc::locked(&db) {
+        assert!(sys::mono_ns() - t0 < 10_000_000_000, "the holder did not take the lock");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut tr = Tracker::new(opts(&st));
+    let w0 = sys::mono_ns();
+    tr.pass(now);
+    tr.settle(now);
+    assert!(sys::mono_ns() - w0 < 5_000_000_000, "a locked database fails within the busy timeout");
+    assert_eq!(tr.oc[0].errors, 1);
+    assert!(tr.oc[0].last_err.contains("locked"), "{}", tr.oc[0].last_err);
+    assert_eq!(oc::total(&tr).reqs, 0);
+    oc::release(holder, "COMMIT;\n");
+    // tried again after the back-off
+    tr.pass(now + 5);
+    tr.settle(now + 5);
+    assert_eq!(oc::total(&tr).reqs, 0);
+    tr.pass(now + 16);
+    tr.settle(now + 16);
+    assert_eq!(oc::total(&tr).reqs, 2, "{}", tr.oc[0].last_err);
+
+    // WAL: a transaction in progress is not seen, and does not block
+    let st = setup();
+    let db = oc::db_path(&st);
+    oc::run(&db, &(oc::V2.to_string() + &oc::session("s1", None, "/nonexistent/w", ms) + &oc::message("m1", "s1", ms - 5000, Some(ms - 4000), [1, 1, 0, 0, 0], 0.0)));
+    let holder = oc::hold(&db, &format!("BEGIN IMMEDIATE;\n{}", oc::message("m2", "s1", ms - 3000, Some(ms - 2000), [2, 2, 0, 0, 0], 0.0)));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.settle(now);
+    assert_eq!((oc::total(&tr).reqs, tr.oc[0].errors), (1, 0), "{}", tr.oc[0].last_err);
+    oc::release(holder, "COMMIT;\n");
+    tr.pass(now + 5);
+    tr.settle(now + 5);
+    assert_eq!(oc::total(&tr).reqs, 2, "{}", tr.oc[0].last_err);
+}
+
+/// The state file keeps each database's cursor and the ids counted near it.
+#[test]
+fn opencode_state_lines() {
+    let st = parse_state("vitals-agents 1\nO\t\"/nonexistent/opencode.db\"\t1796724000000\t[[1796724000000,\"msg-1\"],[\"bad\"]]\nO\tbroken\n");
+    assert_eq!(st.opencode.len(), 1);
+    assert_eq!(st.opencode[0], (PathBuf::from("/nonexistent/opencode.db"), 1796724000000, vec![(1796724000000, "msg-1".to_string())]));
 }

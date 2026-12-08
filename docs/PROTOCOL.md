@@ -408,10 +408,10 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `t.board` | °C | 1 | hottest motherboard sensor (Super I/O, WMI or EC hwmon chips; Linux) |
 | `thermal` | | 1 | macOS thermal pressure (0 nominal .. 4) |
 | `procs`, `ag.claude`, `ag.codex`, `ag.node` | | 1 | every 30 s |
-| `tok.<a>.in`, `.out`, `.cache_r`, `.cache_w`, `.reason` | tokens/min | 1 | coding agent `<a>` (`claude`, `codex`, `pi`, `copilot`, `agy`): tokens of requests logged since the last pass (every 5 s), as a rate; `in` excludes cached input |
+| `tok.<a>.in`, `.out`, `.cache_r`, `.cache_w`, `.reason` | tokens/min | 1 | coding agent `<a>` (`claude`, `codex`, `pi`, `copilot`, `agy`, `opencode`): tokens of requests logged since the last pass (every 5 s; OpenCode: completed messages, read a pass after the database changed), as a rate; `in` excludes cached input |
 | `tok.<a>.cost` | USD/h | 1000 | logged or estimated cost (see README) |
 | `tok.in` … `tok.reason`, `tok.cost` | | | the same summed over agents |
-| `ses.<a>`, `ses` | | 1 | sessions whose log was written in the last 5 minutes |
+| `ses.<a>`, `ses` | | 1 | sessions whose log was written in the last 5 minutes (OpenCode: with a message updated in that time) |
 | `lim.<a>.<w>` | % | 10 | plan-limit use the agent logs (Codex: `5h`, `week`) |
 
 The agent series are added when an agent first shows activity, and only

@@ -326,6 +326,13 @@ strings):
 - `D day kind model repo in out cache_r cache_w reason cost reqs sessions active_min`:
   per local day, agent, model and git root (`cost` is `-` when unknown).
 - `L kind name used_pct resets_at ts`: the latest plan-limit reading.
+- `O path cursor ids`: one per OpenCode database. `cursor` is the latest
+  completion time (Unix ms) of a message counted; `ids` is a JSON array of
+  `[completed_ms, message_id]` for the messages counted in the 5 minutes
+  before it, which the next query (it looks 5 minutes back) skips. OpenCode
+  sessions are `F` lines of kind `opencode` with the path `<db>#<session>`,
+  dev, inode and offset 0, and the time of the session's last message as
+  mtime; they are dropped once older than `[retention] agents`.
 
 Unknown or malformed lines are skipped. `D` rows older than
 `[retention] agents` (default 30 days) are dropped. The file holds paths of
