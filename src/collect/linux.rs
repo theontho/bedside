@@ -75,6 +75,10 @@ struct Ids {
     blk: u32,
     forks: u32,
     psi: [u32; 6],
+    /// stall.* ms/s, same order as psi
+    stall: [u32; 6],
+    cmax: u32,
+    cbusy: u32,
     mtotal: u32,
     mavail: u32,
     mused: u32,
@@ -309,6 +313,14 @@ impl Linux {
         if self.f_arc.is_some() {
             id.arc = r.add("arc.size", 1);
             id.archit = r.add("arc.hit", 1);
+        }
+        id.cmax = r.add("cpu.max", 10);
+        id.cbusy = r.add("cpu.nbusy", 1);
+        // kernels without PSI (or with psi=0) get no stall.* series
+        if self.f_psi.iter().any(Option::is_some) {
+            for (i, n) in ["stall.cpu", "stall.cpu.f", "stall.mem", "stall.mem.f", "stall.io", "stall.io.f"].iter().enumerate() {
+                id.stall[i] = r.add(n, 1);
+            }
         }
     }
 
@@ -778,10 +790,18 @@ impl Linux {
                 self.shared.busy_us = busy_ticks * (1e6 / USER_HZ);
             }
             if st.ncores == self.ncores {
+                let mut busy = [0f64; MAX_CORES];
+                let mut nb = 0;
                 for i in 0..st.ncores {
                     if let Some(sp) = parse::cpu_split(&self.cores_prev[i], &self.cores_cur[i]) {
                         s.set_f(self.core_ids[i], 1, sp.busy);
+                        busy[nb] = sp.busy;
+                        nb += 1;
                     }
+                }
+                if let Some((mx, n)) = parse::core_summary(busy[..nb].iter().copied()) {
+                    s.set_f(id.cmax, 10, mx);
+                    s.set(id.cbusy, n);
                 }
             }
             self.total_prev = Some(st.total);
@@ -803,7 +823,8 @@ impl Linux {
         }
     }
 
-    /// PSI: % of the interval stalled (exact, from the total= counters).
+    /// PSI from the total= counters (exact, unlike avg10): psi.* as % of
+    /// the interval stalled, stall.* as stalled ms per second.
     fn sample_psi(&mut self, s: &mut Sample, buf: &mut [u8], dt: f64) {
         for k in 0..3 {
             let Some(text) = read_text(&self.f_psi[k], buf) else { continue };
@@ -813,6 +834,9 @@ impl Linux {
                     && dt > 0.0
                 {
                     s.set_f(self.id.psi[k * 2 + j], 1, (v.saturating_sub(pv) as f64 / (dt * 1e4)).min(100.0));
+                }
+                if let Some(ms) = parse::stall_ms_per_s(self.psi_prev[k][j], cur, dt) {
+                    s.set_f(self.id.stall[k * 2 + j], 1, ms);
                 }
                 self.psi_prev[k][j] = cur;
             }

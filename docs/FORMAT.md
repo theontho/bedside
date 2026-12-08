@@ -21,7 +21,11 @@ means the real value `s / scale` (for example `cpu` has scale 10, so `457`
 is 45.7%). Values are signed 64-bit integers in files and are limited to the
 i32 range on the wire and in the WAL. A slot may be **missing** (not
 measured). Series names and units are listed in
-[PROTOCOL.md](PROTOCOL.md#series).
+[PROTOCOL.md](PROTOCOL.md#series). A new series is only a new name in the
+files (an entry in chunks, a `D` record in the WAL): files written before
+it existed simply have no entry for it and read as missing there, and older
+readers skip names they do not know, so adding series never changes the
+format version.
 
 What is stored and what is not: temperatures, fans (`fan.N`), battery
 power (`batt.w`) and the hottest motherboard sensor (`t.board`) are series.

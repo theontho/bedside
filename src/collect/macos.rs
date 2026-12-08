@@ -21,7 +21,7 @@ use std::io;
 
 const MAX_CORES: usize = 64;
 const MAX_NETS: usize = 8;
-const MAX_DISKS: usize = 4;
+const MAX_DISKS: usize = 16;
 const MAX_TEMPS: usize = 16;
 const SEC: u64 = 1_000_000_000;
 const IOR_EVERY_NS: u64 = 3_900_000_000;
@@ -50,6 +50,7 @@ struct Net {
 }
 
 struct Disk {
+    name: String,
     obj: io_object_t,
     r: u32,
     w: u32,
@@ -74,6 +75,7 @@ struct Keys {
     bsd: Cf,
     telemetry: Cf,
     sys_load: Cf,
+    power_in: Cf,
     cur_cap: Cf,
     max_cap: Cf,
     ext: Cf,
@@ -118,6 +120,11 @@ struct Ids {
     batt: u32,
     ac: u32,
     thermal: u32,
+    cmax: u32,
+    cbusy: u32,
+    mpress: u32,
+    dcmp: u32,
+    mcorig: u32,
 }
 
 struct Ior {
@@ -238,6 +245,9 @@ pub struct Mac {
     fan_last: Vec<Option<f64>>,
     batt_w_id: Option<u32>,
     batt_w_last: Option<f64>,
+    /// adapter input (PowerTelemetryData SystemPowerIn), every 10 s
+    p_in_id: Option<u32>,
+    p_in_last: Option<f64>,
     // sensors panel: every SMC temperature, power, voltage and current key
     smc_list: Vec<SmcKey>,
     smc_enumerated: bool,
@@ -314,6 +324,11 @@ impl Mac {
             batt: 0,
             ac: 0,
             thermal: 0,
+            cmax: 0,
+            cbusy: 0,
+            mpress: 0,
+            dcmp: 0,
+            mcorig: 0,
         };
         let mut id = id;
         id.power[4] = reg.add("m0.u", 1);
@@ -322,6 +337,11 @@ impl Mac {
         id.ac = reg.add("ac", 1);
         id.thermal = reg.add("thermal", 1);
         let core_ids = (0..ncores).map(|i| reg.add(&format!("c.{i}"), 1)).collect();
+        id.cmax = reg.add("cpu.max", 10);
+        id.cbusy = reg.add("cpu.nbusy", 1);
+        id.mpress = reg.add("mem.press", 1);
+        id.dcmp = reg.add("mem.dcmp", 1);
+        id.mcorig = reg.add("mem.comp.orig", 1);
         let k = Keys {
             stats: d::cfstr("Statistics"),
             bytes_r: d::cfstr("Bytes (Read)"),
@@ -331,6 +351,7 @@ impl Mac {
             bsd: d::cfstr("BSD Name"),
             telemetry: d::cfstr("PowerTelemetryData"),
             sys_load: d::cfstr("SystemLoad"),
+            power_in: d::cfstr("SystemPowerIn"),
             cur_cap: d::cfstr("CurrentCapacity"),
             max_cap: d::cfstr("MaxCapacity"),
             ext: d::cfstr("ExternalConnected"),
@@ -385,6 +406,8 @@ impl Mac {
             fan_last: Vec::new(),
             batt_w_id: None,
             batt_w_last: None,
+            p_in_id: None,
+            p_in_last: None,
             smc_list: Vec::new(),
             smc_enumerated: false,
             smc_temps_ns: 0,
@@ -415,6 +438,7 @@ impl Mac {
         m.init_smc();
         if m.batt != 0 {
             m.batt_w_id = Some(reg.add("batt.w", 10));
+            m.p_in_id = Some(reg.add("p.in", 10));
         }
         m.init_fans(reg);
         // SAFETY: literal class name; the matching dictionary is consumed by the call.
@@ -519,9 +543,7 @@ impl Mac {
     /// Discover interfaces and disks (startup and every 60 s).
     fn scan(&mut self, reg: &mut Registry) {
         self.scan_nets(reg);
-        if self.disks.is_empty() {
-            self.scan_disks(reg);
-        }
+        self.scan_disks(reg);
     }
 
     fn scan_nets(&mut self, reg: &mut Registry) {
@@ -604,15 +626,32 @@ impl Mac {
                 }
                 d::IOObjectRelease(child);
             }
+            if nm.is_empty() {
+                d::IOObjectRelease(obj);
+                continue;
+            }
+            // rescans (every 60 s) add disks attached since: external drives
+            if let Some(i) = self.disks.iter().position(|dk| dk.name == nm) {
+                if d::IOObjectIsEqualTo(self.disks[i].obj, obj) != 0 || self.is_virtual(obj) {
+                    d::IOObjectRelease(obj);
+                } else {
+                    // that disk went away and another took its name: keep the series
+                    let dk = &mut self.disks[i];
+                    d::IOObjectRelease(dk.obj);
+                    dk.obj = obj;
+                    dk.prev = None;
+                }
+                continue;
+            }
             // physical disks only: skip disk images ("Virtual Interface") and idle readers
-            if nm.is_empty() || self.disks.len() == MAX_DISKS || self.is_virtual(obj) || !self.disk_has_io(obj) {
+            if self.disks.len() == MAX_DISKS || self.is_virtual(obj) || !self.disk_has_io(obj) {
                 d::IOObjectRelease(obj);
                 continue;
             }
             let r = reg.add(&format!("d.{nm}.r"), 1);
             let w = reg.add(&format!("d.{nm}.w"), 1);
             let u = reg.add(&format!("d.{nm}.u"), 1);
-            self.disks.push(Disk { obj, r, w, u, prev: None });
+            self.disks.push(Disk { name: nm, obj, r, w, u, prev: None });
         }
         d::IOObjectRelease(iter);
     }
@@ -702,6 +741,9 @@ impl Mac {
             self.read_temps();
             self.read_fans();
             self.batt_w_last = self.battery_watts();
+            if self.p_in_id.is_some() {
+                self.p_in_last = self.adapter_input_watts();
+            }
         }
         for (k, v) in self.fan_last.iter().enumerate() {
             if let Some(v) = v {
@@ -712,6 +754,11 @@ impl Mac {
             && let Some(w) = self.batt_w_last
         {
             s.set_f(bid, 10, w);
+        }
+        if let Some(id) = self.p_in_id
+            && let Some(w) = self.p_in_last
+        {
+            s.set_f(id, 10, w);
         }
         for (i, t) in self.temp_last.iter().enumerate() {
             if let Some(v) = t {
@@ -751,6 +798,8 @@ impl Mac {
         if self.prev.len() == cur.len() {
             let mut tot = [0u64; 4]; // user, system, idle, nice
             let mut grp = [[0f64; 2]; 2]; // [e/p][busy, total]
+            let mut busy_pct = [0f64; MAX_CORES];
+            let mut nb = 0;
             for (i, (c, p)) in cur.iter().zip(&self.prev).enumerate() {
                 // u32 counters wrap
                 let dl: [u64; 4] = std::array::from_fn(|k| c[k].wrapping_sub(p[k]) as u64);
@@ -762,7 +811,9 @@ impl Mac {
                     continue;
                 }
                 let busy = all - dl[2];
-                s.set_f(self.core_ids[i], 1, 100.0 * busy as f64 / all as f64);
+                busy_pct[nb] = 100.0 * busy as f64 / all as f64;
+                s.set_f(self.core_ids[i], 1, busy_pct[nb]);
+                nb += 1;
                 let g = if i < self.n_e { 0 } else { 1 };
                 grp[g][0] += busy as f64;
                 grp[g][1] += all as f64;
@@ -776,6 +827,10 @@ impl Mac {
                 s.set_f(self.id.nice, 1, tot[3] as f64 * f);
                 // ticks are 1/100 s
                 self.shared.busy_us = (all - tot[2]) as f64 * 10000.0;
+            }
+            if let Some((mx, n)) = crate::collect::parse::core_summary(busy_pct[..nb].iter().copied()) {
+                s.set_f(self.id.cmax, 10, mx);
+                s.set(self.id.cbusy, n);
             }
             if self.n_e > 0 && grp[0][1] > 0.0 {
                 s.set_f(self.id.cpu_e, 1, 100.0 * grp[0][0] / grp[0][1]);
@@ -806,6 +861,8 @@ impl Mac {
             s.set(self.id.mwired, (wired >> 20) as i64);
             s.set(self.id.mcomp, (compressed >> 20) as i64);
             s.set(self.id.mfree, (((vm.free_count as u64 + vm.speculative_count as u64) * pg) >> 20) as i64);
+            // what the compressor holds, uncompressed (host-telemetry's mcsrc)
+            s.set(self.id.mcorig, ((vm.total_uncompressed_pages_in_compressor * pg) >> 20) as i64);
             if let Some(p) = self.prev_vm
                 && dt > 0.0
             {
@@ -813,8 +870,12 @@ impl Mac {
                 s.set_f(self.id.swin, 1, rate(vm.swapins, p.swapins));
                 s.set_f(self.id.swout, 1, rate(vm.swapouts, p.swapouts));
                 s.set_f(self.id.majflt, 1, rate(vm.pageins, p.pageins));
+                s.set_f(self.id.dcmp, 1, rate(vm.decompressions, p.decompressions));
             }
             self.prev_vm = Some(vm);
+        }
+        if let Some(l) = d::sysctl_int::<c_int>("kern.memorystatus_vm_pressure_level").and_then(pressure_level) {
+            s.set(self.id.mpress, l);
         }
         if let Some(xs) = d::sysctl_int::<d::XswUsage>("vm.swapusage") {
             s.set(self.id.swtotal, (xs.total >> 20) as i64);
@@ -970,6 +1031,13 @@ impl Mac {
 
     fn bprop(&self, k: &Cf) -> Option<i64> {
         d::io_property(self.batt, k).and_then(|p| d::to_i64(p.ptr()))
+    }
+
+    /// Power drawn from the adapter (0 on battery), from the battery
+    /// controller's PowerTelemetryData, as host-telemetry's `p.in`.
+    fn adapter_input_watts(&self) -> Option<f64> {
+        let t = d::io_property(self.batt, &self.k.telemetry)?;
+        telemetry_watts(d::dict_i64(t.ptr(), &self.k.power_in))
     }
 
     /// Battery power: + charging, - discharging (Voltage mV x Amperage mA).
@@ -1293,6 +1361,17 @@ impl Mac {
     }
 }
 
+/// `kern.memorystatus_vm_pressure_level`: 1 normal, 2 warn, 4 critical;
+/// anything else is not a level (0 before the kernel has set one).
+fn pressure_level(v: c_int) -> Option<i64> {
+    matches!(v, 1 | 2 | 4).then_some(v as i64)
+}
+
+/// A PowerTelemetryData milliwatt field as watts (negative = not a reading).
+fn telemetry_watts(mw: Option<i64>) -> Option<f64> {
+    mw.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0)
+}
+
 fn want_channel(name: &str) -> bool {
     !name.contains("DTL")
         && (name == "CPU Energy" || name == "GPU Energy" || name == "GPUPH" || name.starts_with("ANE") || name.starts_with("DRAM") || name == "GPU0")
@@ -1465,6 +1544,23 @@ mod tests {
         assert_eq!(&names[..10], ["cpu", "cpu.usr", "cpu.sys", "cpu.nice", "cpu.e", "cpu.p", "load1", "load5", "load15", "mem.total"]);
         assert_eq!(&names[13..17], ["mem.app", "mem.wired", "mem.comp", "mem.free"]);
         assert_eq!(names[42], "c.0");
+        assert!(get("cpu.max").is_some_and(|v| (0..=1000).contains(&v)));
+        assert!(get("cpu.nbusy").is_some());
+        assert!(matches!(get("mem.press"), Some(1 | 2 | 4)));
+        assert!(get("mem.dcmp").is_some() && get("mem.comp.orig").is_some());
+    }
+
+    #[test]
+    fn pressure_level_and_telemetry_watts() {
+        assert_eq!(pressure_level(1), Some(1));
+        assert_eq!(pressure_level(2), Some(2));
+        assert_eq!(pressure_level(4), Some(4));
+        assert_eq!(pressure_level(0), None);
+        assert_eq!(pressure_level(3), None);
+        assert_eq!(telemetry_watts(Some(61_234)), Some(61.234));
+        assert_eq!(telemetry_watts(Some(0)), Some(0.0), "on battery");
+        assert_eq!(telemetry_watts(Some(-1)), None);
+        assert_eq!(telemetry_watts(None), None);
     }
 
     /// Throwaway comparison against `vitals-zig bench-sample`:
