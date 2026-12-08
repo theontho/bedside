@@ -322,6 +322,9 @@ def run(cfg: Any, src_dir: str) -> None:
 
 
 def _run(cfg: Any, src_dir: str) -> None:
+    # Files are written without syncs and made durable together (see
+    # store.Batch); on an error the unflushed ones are dropped.
+    batch = store.Batch(cfg.data_dir)
     st = Stats()
     out = util.Out()
     raw_days: list[str] = []
@@ -363,20 +366,24 @@ def _run(cfg: Any, src_dir: str) -> None:
                 st.rows += nrows
                 if tier_name == "raw":
                     raw_days.append(day)
-                    import_raw(cfg, table, now, st)
+                    import_raw(cfg, table, now, st, batch)
                 else:
                     if tier_name == "1m":
                         m1_days.append(day)
                     targets = (cfg.tiers.m1, cfg.tiers.m15) if tier_name == "1m" else (cfg.tiers.m15,)
-                    import_buckets(cfg, table, targets, now, st)
+                    import_buckets(cfg, table, targets, now, st, batch)
+                if len(batch.pending) >= store.Batch.LIMIT:
+                    batch.flush()
                 out.write(f"{tier_name}/{name}: {nrows} rows\n")
+        batch.flush()
         out.write(f"imported {st.rows} rows: {st.hours} raw hours ({st.raw_chunks} raw chunks written, {st.skipped} hours "
                   f"skipped because vitals already has them), {st.buckets_files} rollup-only files\n")
     finally:
+        batch.discard()
         out.flush()
 
 
-def import_raw(cfg: Any, t: Table, now: int, st: Stats) -> None:
+def import_raw(cfg: Any, t: Table, now: int, st: Stats, batch: store.Batch) -> None:
     iv = cfg.tiers.raw.interval
     slots = cfg.tiers.raw.slots()
     lo = I64_MAX
@@ -395,7 +402,7 @@ def import_raw(cfg: Any, t: Table, now: int, st: Stats) -> None:
     while h <= hi:
         if h + 3600 > now - now % 3600:
             break
-        exists = os.path.exists(store.chunk_path(raw_dir, h))
+        exists = os.path.exists(batch.path(raw_dir, f"{h}.vch"))
         raws: list[RawSeries] = []
         by_name: dict[str, list[int]] = {}
         anyv = False
@@ -443,16 +450,18 @@ def import_raw(cfg: Any, t: Table, now: int, st: Stats) -> None:
             w = ChunkWriter(store.RAW, h, iv, slots)
             for rs in raws:
                 w.add_series(rs.name, rs.scale, [rs.vals])
-            util.write_atomic(raw_dir, f"{h}.vch", w.finish())
+            batch.write(raw_dir, f"{h}.vch", w.finish())
             st.raw_chunks += 1
         for tier in cfg.tiers.rollups():
             if h + 3600 <= now - tier.retention:
                 continue
-            store.rollup_into(cfg.data_dir, tier, h, iv, raws)
+            store.rollup_into(cfg.data_dir, tier, h, iv, raws, batch)
+        if len(batch.pending) >= store.Batch.LIMIT:
+            batch.flush()
         h += 3600
 
 
-def import_buckets(cfg: Any, t: Table, targets: tuple[Any, ...], now: int, st: Stats) -> None:
+def import_buckets(cfg: Any, t: Table, targets: tuple[Any, ...], now: int, st: Stats, batch: store.Batch) -> None:
     lst: list[BucketSeries] = []
     for sg in t.segments:
         rows = sg.rows()
@@ -516,6 +525,6 @@ def import_buckets(cfg: Any, t: Table, targets: tuple[Any, ...], now: int, st: S
             continue
         if tier.interval % lst[0].interval != 0:
             continue
-        store.merge_buckets(cfg.data_dir, tier, lst)
+        store.merge_buckets(cfg.data_dir, tier, lst, batch)
     st.buckets_files += 1
 

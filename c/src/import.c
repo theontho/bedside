@@ -379,7 +379,7 @@ static const char *errno_name(int rc) {
 
 /* ------------------------------------------------------------ raw */
 
-const char *import_raw(config_t *cfg, scratch_t *s, const table_t *t, int64_t now, import_stats_t *st) {
+const char *import_raw(config_t *cfg, scratch_t *s, const table_t *t, int64_t now, import_stats_t *st, batch_t *batch) {
     const tier_t *rt = &cfg->tiers.raw;
     int64_t iv = rt->interval;
     size_t slots = tier_slots(rt);
@@ -404,9 +404,13 @@ const char *import_raw(config_t *cfg, scratch_t *s, const table_t *t, int64_t no
         if (h + 3600 > now - mod_floor(now, 3600)) break; /* never the current hour */
         char name[64];
         snprintf(name, sizeof name, "%lld.vch", (long long)h);
-        char *path = xasprintf("%s/%s", raw_dir, name);
+        char path[1024];
+        rc = batch_path(batch, raw_dir, name, path, sizeof path);
+        if (rc) {
+            err = errno_name(rc);
+            break;
+        }
         bool exists = path_exists(path);
-        free(path);
         for (size_t i = 0; i < nraws; i++) free((void *)raws[i].vals);
         nraws = 0;
         bool any = false;
@@ -462,7 +466,7 @@ const char *import_raw(config_t *cfg, scratch_t *s, const table_t *t, int64_t no
             }
             if (rc == 0) {
                 cw_finish(&w);
-                rc = write_atomic(raw_dir, name, w.out.p, w.out.len);
+                rc = batch_write(batch, raw_dir, name, w.out.p, w.out.len);
             }
             cw_free(&w);
             if (rc) {
@@ -474,11 +478,15 @@ const char *import_raw(config_t *cfg, scratch_t *s, const table_t *t, int64_t no
         const tier_t *rollups[2] = {&cfg->tiers.m1, &cfg->tiers.m15};
         for (int k = 0; k < 2; k++) {
             if (h + 3600 <= now - rollups[k]->retention) continue;
-            rc = rollup_into(s, cfg->data_dir, rollups[k], h, (uint32_t)iv, raws, nraws, slots);
+            rc = rollup_into(s, cfg->data_dir, rollups[k], h, (uint32_t)iv, raws, nraws, slots, batch);
             if (rc) {
                 err = errno_name(rc);
                 break;
             }
+        }
+        if (!err && batch->n >= BATCH_LIMIT) {
+            rc = batch_flush(batch);
+            if (rc) err = errno_name(rc);
         }
     }
     for (size_t i = 0; i < nraws; i++) free((void *)raws[i].vals);
@@ -498,7 +506,7 @@ typedef struct {
 } blist_t;
 
 const char *import_buckets(config_t *cfg, scratch_t *s, const table_t *t, const tier_t *const *targets, size_t ntargets,
-                           int64_t now, import_stats_t *st) {
+                           int64_t now, import_stats_t *st, batch_t *batch) {
     blist_t list = {0};
     mapped_t **maps = xcalloc(t->nsegs + 1, sizeof *maps);
     const char *err = NULL;
@@ -577,7 +585,7 @@ const char *import_buckets(config_t *cfg, scratch_t *s, const table_t *t, const 
         if (list.n == 0) break;
         if (list.v[0].start + 86400 <= now - targets[k]->retention) continue;
         if ((int64_t)targets[k]->interval % (int64_t)list.v[0].interval != 0) continue;
-        int rc = merge_buckets(s, cfg->data_dir, targets[k], list.v, list.n);
+        int rc = merge_buckets(s, cfg->data_dir, targets[k], list.v, list.n, batch);
         if (rc) err = errno_name(rc);
     }
     if (!err) st->buckets_files++;
@@ -625,6 +633,10 @@ static int run(config_t *cfg, const char *src) {
         return 1;
     }
     scratch_t scratch = {0};
+    /* Files are written without syncs and made durable together (see
+     * batch_t); on an error the unflushed ones are dropped. */
+    batch_t batch;
+    batch_init(&batch, cfg->data_dir);
     import_stats_t st = {0};
     char(*raw_days)[11] = NULL, (*m1_days)[11] = NULL;
     size_t nraw = 0, nm1 = 0;
@@ -688,16 +700,20 @@ static int run(config_t *cfg, const char *src) {
                 if (ti == 0) {
                     raw_days = xrealloc(raw_days, (nraw + 1) * sizeof *raw_days);
                     memcpy(raw_days[nraw++], name, 10);
-                    fatal = import_raw(cfg, &scratch, &table, now, &st);
+                    fatal = import_raw(cfg, &scratch, &table, now, &st, &batch);
                 } else {
                     const tier_t *targets[2] = {&cfg->tiers.m1, &cfg->tiers.m15};
                     if (ti == 1) {
                         m1_days = xrealloc(m1_days, (nm1 + 1) * sizeof *m1_days);
                         memcpy(m1_days[nm1++], name, 10);
-                        fatal = import_buckets(cfg, &scratch, &table, targets, 2, now, &st);
+                        fatal = import_buckets(cfg, &scratch, &table, targets, 2, now, &st, &batch);
                     } else {
-                        fatal = import_buckets(cfg, &scratch, &table, targets + 1, 1, now, &st);
+                        fatal = import_buckets(cfg, &scratch, &table, targets + 1, 1, now, &st, &batch);
                     }
+                }
+                if (!fatal && batch.n >= BATCH_LIMIT) {
+                    int frc = batch_flush(&batch);
+                    if (frc) fatal = errno_name(frc);
                 }
                 if (!fatal) out_printf("%s/%s: %zu rows\n", tier_name, name, nrows);
             }
@@ -707,6 +723,11 @@ static int run(config_t *cfg, const char *src) {
         }
         strv_free(&files);
     }
+    if (!fatal) {
+        int frc = batch_flush(&batch);
+        if (frc) fatal = errno_name(frc);
+    }
+    batch_free(&batch);
     if (!fatal)
         out_printf("imported %zu rows: %zu raw hours (%zu raw chunks written, %zu hours skipped because vitals already "
                    "has them), %zu rollup-only files\n",

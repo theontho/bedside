@@ -200,8 +200,8 @@ TEST(rollup_and_query) {
     for (int i = 0; i < 1800; i++) v[i] = i < 30 ? VT_MISSING : 100 + i % 10;
     VTRawSeries rs = {(const uint8_t *)"cpu", 3, 10, v};
     VTScratch *s = [VTScratch new];
-    CHECK_EQ(VTRollupInto(s, root, t.m1, start, 2, &rs, 1, 1800), 0);
-    CHECK_EQ(VTRollupInto(s, root, t.m15, start, 2, &rs, 1, 1800), 0);
+    CHECK_EQ(VTRollupInto(s, root, t.m1, start, 2, &rs, 1, 1800, nil), 0);
+    CHECK_EQ(VTRollupInto(s, root, t.m15, start, 2, &rs, 1, 1800, nil), 0);
     VTResult *res = [[VTResult alloc] initWithNames:@[ VTBytes(@"cpu"), VTBytes(@"nope") ] start:start end:start + 3600 step:900 tier:@"15m"];
     VTQueryFiles(root, t.m15, res);
     CHECK_EQ(res.nb, 4);
@@ -215,8 +215,50 @@ TEST(rollup_and_query) {
     CHECK_EQ(res.series[1].aggs[0].n, 0);
     // a rescale of a later window into the same chunk
     VTRawSeries rs2 = {(const uint8_t *)"cpu", 3, 1, v};
-    CHECK_EQ(VTRollupInto(s, root, t.m15, start + 3600, 2, &rs2, 1, 1800), 0);
+    CHECK_EQ(VTRollupInto(s, root, t.m15, start + 3600, 2, &rs2, 1, 1800, nil), 0);
     VTTestRmtree(root);
+}
+
+TEST(batch_changes_nothing_until_flush) {
+    NSString *root = VTTestTmpdir("batch"), *ref = VTTestTmpdir("batchref");
+    VTTiers t = VTTiersDefault();
+    int64_t day = 1796515200;
+    NSMutableData *vd = [NSMutableData dataWithLength:3600 * 8];
+    int64_t *v = vd.mutableBytes;
+    for (int i = 0; i < 3600; i++) v[i] = i;
+    VTRawSeries rs = {(const uint8_t *)"x", 1, 1, v};
+    VTScratch *s = [VTScratch new];
+    for (int64_t k = 0; k < 2; k++) {
+        CHECK_EQ(VTRollupInto(s, ref, t.m1, day + k * 3600, 1, &rs, 1, 3600, nil), 0);
+        CHECK_EQ(VTRollupInto(s, ref, t.m15, day + k * 3600, 1, &rs, 1, 3600, nil), 0);
+    }
+    NSString *fin = [root stringByAppendingFormat:@"/1m/%lld.vch", (long long)day];
+    NSString *tmp = [root stringByAppendingFormat:@"/1m/.tmp-%lld.vch", (long long)day];
+    // dropped without a flush: no chunk, no temp file left
+    VTBatch *b = [[VTBatch alloc] initWithRoot:root];
+    CHECK_EQ(VTRollupInto(s, root, t.m1, day, 1, &rs, 1, 3600, b), 0);
+    CHECK(!VTPathExists(fin));
+    CHECK(VTPathExists(tmp));
+    [b discard];
+    CHECK(!VTPathExists(tmp));
+    b = [[VTBatch alloc] initWithRoot:root];
+    for (int64_t k = 0; k < 2; k++) {
+        CHECK_EQ(VTRollupInto(s, root, t.m1, day + k * 3600, 1, &rs, 1, 3600, b), 0);
+        CHECK_EQ(VTRollupInto(s, root, t.m15, day + k * 3600, 1, &rs, 1, 3600, b), 0);
+    }
+    CHECK_EQ(b.pendingCount, 2); // one file per tier, rewritten
+    CHECK(!VTPathExists(fin));
+    CHECK_EQ([b flush], 0);
+    CHECK_EQ(b.pendingCount, 0);
+    VTTier tiers[2] = {t.m1, t.m15};
+    for (int k = 0; k < 2; k++) {
+        int64_t cs = VTTierChunkStart(tiers[k], day);
+        NSData *got = VTReadChunk(VTTierDir(root, tiers[k].name), cs);
+        NSData *want = VTReadChunk(VTTierDir(ref, tiers[k].name), cs);
+        CHECK(got && want && [got isEqualToData:want]);
+    }
+    VTTestRmtree(root);
+    VTTestRmtree(ref);
 }
 
 TEST(db_wal_recover) {

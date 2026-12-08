@@ -271,25 +271,27 @@ TEST(import_rows_out_of_time_order) {
     cfg.tiers = VTTiersDefault();
     VTScratch *s = [VTScratch new];
     import_stats_t st = {0};
+    VTBatch *batch = [[VTBatch alloc] initWithRoot:root];
     int64_t base = 1796594400; // an hour boundary
     char text[256];
     table_t t;
     snprintf(text, sizeof text, "#cols t,cpu/10\n%lld,5\n%lld,6\n%lld,7\n", (long long)(base + 3700),
              (long long)(base + 100), (long long)(base + 7300));
     CHECK(parse_table(text, strlen(text), false, &t) == NULL);
-    CHECK(import_raw(cfg, s, &t, base + 30 * 86400, &st) == NULL);
+    CHECK(import_raw(cfg, s, &t, base + 30 * 86400, &st, batch) == NULL);
     CHECK_EQ(st.hours, 2);
     table_free(&t);
     VTTier targets[2] = {cfg.tiers.m1, cfg.tiers.m15};
     snprintf(text, sizeof text, "#cols t,cpu/10\n%lld,5\n%lld,6\n", (long long)(base + 1000), (long long)(base + 100));
     CHECK(parse_table(text, strlen(text), false, &t) == NULL);
-    CHECK(import_buckets(cfg, s, &t, targets, 2, base + 86400, &st) == NULL);
+    CHECK(import_buckets(cfg, s, &t, targets, 2, base + 86400, &st, batch) == NULL);
     table_free(&t);
     snprintf(text, sizeof text, "#cols t,cpu/10\n%lld,5\n%lld,6\n%lld,7\n", (long long)(base + 120),
              (long long)(base + 60), (long long)(base + 240));
     CHECK(parse_table(text, strlen(text), false, &t) == NULL);
-    CHECK(import_buckets(cfg, s, &t, targets, 2, base + 86400, &st) == NULL);
+    CHECK(import_buckets(cfg, s, &t, targets, 2, base + 86400, &st, batch) == NULL);
     CHECK_EQ(st.buckets_files, 2);
+    CHECK_EQ([batch flush], 0);
     table_free(&t);
     VTTestRmtree(root);
 }

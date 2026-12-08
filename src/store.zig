@@ -187,6 +187,122 @@ pub fn readChunk(gpa: Allocator, dir: []const u8, start: i64) ![]u8 {
     return sys.readFileAlloc(gpa, p, 256 << 20);
 }
 
+// ---------------------------------------------------------------- batch
+
+/// Deferred durable writes, for `import-host-telemetry` (see "Durability" in
+/// docs/FORMAT.md). A chunk written through a batch goes to its temp file
+/// `.tmp-<name>` with no sync and is not renamed; reads of it through the
+/// batch (`path`) see the temp file. `flush` full-syncs every pending temp
+/// file once, then renames the rollup-tier files and full-syncs their
+/// directories, then renames the raw chunks and full-syncs the raw
+/// directory. So until a flush the store is unchanged, a crash in a flush
+/// can leave rollups updated for raw hours that are still missing (an
+/// import run again writes those hours and the same buckets again) but
+/// never a raw chunk whose rollups were not written, and no rename can
+/// become durable ahead of its file's data. `deinit` without a flush
+/// deletes the pending temp files.
+pub const Batch = struct {
+    gpa: Allocator,
+    root: []const u8,
+    pending: std.ArrayList(Pending) = .empty,
+
+    const Pending = struct { dir: []u8, name: []u8 };
+
+    /// Import flushes, at a whole raw hour or a whole source file, once this
+    /// many files are pending: about ten days of raw hours with their
+    /// rollups. Bounds the temp files, the batch's memory and the imported
+    /// data a crash can lose.
+    pub const limit = 256;
+
+    pub fn init(gpa: Allocator, root: []const u8) Batch {
+        return .{ .gpa = gpa, .root = root };
+    }
+
+    pub fn deinit(b: *Batch) void {
+        for (b.pending.items) |p| {
+            var buf: [1024]u8 = undefined;
+            if (sys.fmtz(&buf, "{s}/.tmp-{s}", .{ p.dir, p.name })) |t| sys.unlink(t) else |_| {}
+        }
+        b.clear();
+        b.pending.deinit(b.gpa);
+    }
+
+    fn clear(b: *Batch) void {
+        for (b.pending.items) |p| {
+            b.gpa.free(p.dir);
+            b.gpa.free(p.name);
+        }
+        b.pending.clearRetainingCapacity();
+    }
+
+    fn find(b: *const Batch, dir: []const u8, name: []const u8) bool {
+        for (b.pending.items) |p| if (std.mem.eql(u8, p.dir, dir) and std.mem.eql(u8, p.name, name)) return true;
+        return false;
+    }
+
+    /// The file to read for dir/name: its pending temp file, or itself.
+    pub fn path(b: *const Batch, buf: []u8, dir: []const u8, name: []const u8) sys.Error![:0]const u8 {
+        if (b.find(dir, name)) return sys.fmtz(buf, "{s}/.tmp-{s}", .{ dir, name });
+        return sys.fmtz(buf, "{s}/{s}", .{ dir, name });
+    }
+
+    pub fn write(b: *Batch, dir: []const u8, name: []const u8, data: []const u8) !void {
+        var tbuf: [1024]u8 = undefined;
+        const tmp = try sys.fmtz(&tbuf, "{s}/.tmp-{s}", .{ dir, name });
+        const known = b.find(dir, name);
+        if (!known) {
+            try b.pending.ensureUnusedCapacity(b.gpa, 1);
+            const d = try b.gpa.dupe(u8, dir);
+            errdefer b.gpa.free(d);
+            const n = try b.gpa.dupe(u8, name);
+            b.pending.appendAssumeCapacity(.{ .dir = d, .name = n });
+        }
+        const fd = try sys.openFlags(tmp, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+        defer sys.close(fd);
+        try sys.writeAll(fd, data);
+    }
+
+    pub fn flush(b: *Batch) !void {
+        if (b.pending.items.len == 0) return;
+        var rbuf: [1024]u8 = undefined;
+        const raw_dir = tierDir(&rbuf, b.root, "raw");
+        for (b.pending.items) |p| {
+            var buf: [1024]u8 = undefined;
+            try sys.fsyncPath(try sys.fmtz(&buf, "{s}/.tmp-{s}", .{ p.dir, p.name }));
+        }
+        sys.fsyncDir(b.root); // tier directories this import created
+        for ([_]bool{ false, true }) |raw| {
+            for (b.pending.items) |p| {
+                if (std.mem.eql(u8, p.dir, raw_dir) != raw) continue;
+                var tbuf: [1024]u8 = undefined;
+                var fbuf: [1024]u8 = undefined;
+                const tmp = try sys.fmtz(&tbuf, "{s}/.tmp-{s}", .{ p.dir, p.name });
+                const final = try sys.fmtz(&fbuf, "{s}/{s}", .{ p.dir, p.name });
+                if (sys.c.rename(tmp.ptr, final.ptr) != 0) return sys.errnoErr();
+            }
+            for (b.pending.items, 0..) |p, i| {
+                if (std.mem.eql(u8, p.dir, raw_dir) != raw) continue;
+                var seen = false;
+                for (b.pending.items[0..i]) |q| seen = seen or std.mem.eql(u8, q.dir, p.dir);
+                if (!seen) sys.fsyncDir(p.dir);
+            }
+        }
+        b.clear();
+    }
+};
+
+fn writeChunk(batch: ?*Batch, dir: []const u8, name: []const u8, data: []const u8) !void {
+    if (batch) |b| return b.write(dir, name, data);
+    return sys.writeAtomic(dir, name, data);
+}
+
+fn readChunkIn(gpa: Allocator, batch: ?*Batch, dir: []const u8, start: i64) ![]u8 {
+    const b = batch orelse return readChunk(gpa, dir, start);
+    var nbuf: [64]u8 = undefined;
+    var pbuf: [1024]u8 = undefined;
+    return sys.readFileAlloc(gpa, try b.path(&pbuf, dir, chunkName(&nbuf, start)), 256 << 20);
+}
+
 // ---------------------------------------------------------------- rollups
 
 /// One raw series as input to rollups (slots at raw interval).
@@ -207,6 +323,7 @@ pub fn rollupInto(
     raw_start: i64,
     raw_interval: u32,
     raw: []const RawSeries,
+    batch: ?*Batch,
 ) !void {
     var dbuf: [1024]u8 = undefined;
     const dir = tierDir(&dbuf, root, tier.name);
@@ -216,7 +333,7 @@ pub fn rollupInto(
     const raw_len: usize = if (raw.len > 0) raw[0].vals.len else 0;
     const raw_end = raw_start + @as(i64, @intCast(raw_len)) * raw_interval;
 
-    const old_data: ?[]u8 = readChunk(gpa, dir, cstart) catch null;
+    const old_data: ?[]u8 = readChunkIn(gpa, batch, dir, cstart) catch null;
     defer if (old_data) |d| gpa.free(d);
     var old: ?ChunkReader = null;
     if (old_data) |d| {
@@ -270,7 +387,7 @@ pub fn rollupInto(
     }
     _ = raw_end;
     var nbuf: [64]u8 = undefined;
-    try sys.writeAtomic(dir, chunkName(&nbuf, cstart), try w.finish());
+    try writeChunk(batch, dir, chunkName(&nbuf, cstart), try w.finish());
 }
 
 /// Pre-aggregated buckets for one series (e.g. imported rollups): `n`, `min`,
@@ -291,7 +408,7 @@ pub const BucketSeries = struct {
 /// Input buckets are combined into tier buckets (n summed, n-weighted avg,
 /// min of mins, max of maxes); tier buckets that receive input are replaced,
 /// others are kept. `in.interval` must divide `tier.interval`.
-pub fn mergeBuckets(gpa: Allocator, scratch: *codec.Scratch, root: []const u8, tier: Tier, in: []const BucketSeries) !void {
+pub fn mergeBuckets(gpa: Allocator, scratch: *codec.Scratch, root: []const u8, tier: Tier, in: []const BucketSeries, batch: ?*Batch) !void {
     if (in.len == 0) return;
     var dbuf: [1024]u8 = undefined;
     const dir = tierDir(&dbuf, root, tier.name);
@@ -319,7 +436,7 @@ pub fn mergeBuckets(gpa: Allocator, scratch: *codec.Scratch, root: []const u8, t
     defer gpa.free(used);
     var cstart = lo;
     while (cstart <= hi) : (cstart += tier.chunk_secs) {
-        const old_data: ?[]u8 = readChunk(gpa, dir, cstart) catch null;
+        const old_data: ?[]u8 = readChunkIn(gpa, batch, dir, cstart) catch null;
         defer if (old_data) |d| gpa.free(d);
         var old: ?ChunkReader = null;
         if (old_data) |d| {
@@ -356,7 +473,7 @@ pub fn mergeBuckets(gpa: Allocator, scratch: *codec.Scratch, root: []const u8, t
         }
         if (!any) continue;
         var nbuf: [64]u8 = undefined;
-        try sys.writeAtomic(dir, chunkName(&nbuf, cstart), try w.finish());
+        try writeChunk(batch, dir, chunkName(&nbuf, cstart), try w.finish());
     }
 }
 
@@ -692,10 +809,10 @@ test "rollups merge hours and queries read them" {
     var vals: [3600]i64 = undefined;
     // hour 0: ramp 0..3599 ; hour 1: constant 50 with a gap
     for (&vals, 0..) |*v, i| v.* = @intCast(i);
-    try rollupInto(gpa, &s, root, tiers.m1, day, 1, &.{.{ .name = "x", .scale = 1, .vals = &vals }});
-    try rollupInto(gpa, &s, root, tiers.m15, day, 1, &.{.{ .name = "x", .scale = 1, .vals = &vals }});
+    try rollupInto(gpa, &s, root, tiers.m1, day, 1, &.{.{ .name = "x", .scale = 1, .vals = &vals }}, null);
+    try rollupInto(gpa, &s, root, tiers.m15, day, 1, &.{.{ .name = "x", .scale = 1, .vals = &vals }}, null);
     for (&vals, 0..) |*v, i| v.* = if (i < 600) MISSING else 50;
-    try rollupInto(gpa, &s, root, tiers.m1, day + 3600, 1, &.{ .{ .name = "x", .scale = 1, .vals = &vals }, .{ .name = "y", .scale = 10, .vals = &vals } });
+    try rollupInto(gpa, &s, root, tiers.m1, day + 3600, 1, &.{ .{ .name = "x", .scale = 1, .vals = &vals }, .{ .name = "y", .scale = 10, .vals = &vals } }, null);
 
     var res = try newResult(gpa, &.{ "x", "y", "z" }, day, day + 7200, 60, "1m");
     defer res.deinit();
@@ -728,6 +845,67 @@ test "rollups merge hours and queries read them" {
     try testing.expectEqual(@as(usize, 1), try applyRetention(gpa, root, t2, day + 2 * 86400 + 100));
 }
 
+test "a batch changes nothing until flush, then renames everything" {
+    const gpa = testing.allocator;
+    var pbuf: [512]u8 = undefined;
+    const root = try tmpDir(&pbuf, "batch");
+    defer rmTree(root);
+    var s = codec.Scratch.init(gpa);
+    defer s.deinit();
+    const tiers = Tiers{};
+    const day: i64 = 1_796_515_200;
+    var vals: [3600]i64 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @intCast(i);
+    const raw = [_]RawSeries{.{ .name = "x", .scale = 1, .vals = &vals }};
+    // the same hours unbatched, as the reference
+    var rb: [512]u8 = undefined;
+    const ref = try tmpDir(&rb, "batchref");
+    defer rmTree(ref);
+    for (0..2) |k| {
+        const h = day + @as(i64, @intCast(k)) * 3600;
+        try rollupInto(gpa, &s, ref, tiers.m1, h, 1, &raw, null);
+        try rollupInto(gpa, &s, ref, tiers.m15, h, 1, &raw, null);
+    }
+    var db: [1024]u8 = undefined;
+    const m1 = tierDir(&db, root, "1m");
+    var nb: [64]u8 = undefined;
+    const name = chunkName(&nb, day);
+    var fb: [1024]u8 = undefined;
+    const final = try sys.fmtz(&fb, "{s}/{s}", .{ m1, name });
+    {
+        // dropped without a flush: no chunk, no temp file left
+        var b = Batch.init(gpa, root);
+        try rollupInto(gpa, &s, root, tiers.m1, day, 1, &raw, &b);
+        try testing.expect(!sys.exists(final));
+        b.deinit();
+        const left = try listChunks(gpa, m1);
+        defer gpa.free(left);
+        try testing.expectEqual(@as(usize, 0), left.len);
+        var tb: [1024]u8 = undefined;
+        try testing.expect(!sys.exists(try sys.fmtz(&tb, "{s}/.tmp-{s}", .{ m1, name })));
+    }
+    var b = Batch.init(gpa, root);
+    defer b.deinit();
+    for (0..2) |k| {
+        const h = day + @as(i64, @intCast(k)) * 3600;
+        try rollupInto(gpa, &s, root, tiers.m1, h, 1, &raw, &b);
+        try rollupInto(gpa, &s, root, tiers.m15, h, 1, &raw, &b);
+    }
+    try testing.expectEqual(@as(usize, 2), b.pending.items.len); // one file per tier, rewritten
+    try testing.expect(!sys.exists(final));
+    try b.flush();
+    try testing.expectEqual(@as(usize, 0), b.pending.items.len);
+    for ([_][]const u8{ "1m", "15m" }, [_]i64{ day, tiers.m15.chunkStart(day) }) |tn, cs| {
+        var d1: [1024]u8 = undefined;
+        var d2: [1024]u8 = undefined;
+        const got = try readChunk(gpa, tierDir(&d1, root, tn), cs);
+        defer gpa.free(got);
+        const want = try readChunk(gpa, tierDir(&d2, ref, tn), cs);
+        defer gpa.free(want);
+        try testing.expectEqualSlices(u8, want, got);
+    }
+}
+
 test "pickTier" {
     const t = Tiers{};
     const now: i64 = 1_800_000_000;
@@ -758,7 +936,7 @@ test "mergeBuckets folds 1m buckets into the 15m tier" {
     }
     n[5] = 0; // a gap
     const bs = [_]BucketSeries{.{ .name = "cpu", .scale = 10, .start = start, .interval = 60, .n = &n, .min = &mn, .avg = &av, .max = &mx }};
-    try mergeBuckets(gpa, &scratch, root, tiers.m15, &bs);
+    try mergeBuckets(gpa, &scratch, root, tiers.m15, &bs, null);
     var res = try newResult(gpa, &.{"cpu"}, start, start + 1800, 900, "15m");
     defer res.deinit();
     try queryFiles(gpa, root, tiers.m15, &res);

@@ -45,8 +45,9 @@ struct Stats {
     size_t hours = 0, skipped = 0, raw_chunks = 0, buckets_files = 0, rows = 0;
 };
 // (exposed for the unit tests)
-Result<> import_raw(const Config& cfg, Scratch& s, const Table& t, int64_t now, Stats& st);
-Result<> import_buckets(const Config& cfg, Scratch& s, const Table& t, std::span<const Tier> targets, int64_t now, Stats& st);
+Result<> import_raw(const Config& cfg, Scratch& s, const Table& t, int64_t now, Stats& st, Batch& batch);
+Result<> import_buckets(const Config& cfg, Scratch& s, const Table& t, std::span<const Tier> targets, int64_t now, Stats& st,
+                        Batch& batch);
 
 // The command: 0, or 1 after printing the error (Zig's exit codes).
 int run(const Config& cfg, const std::string& src_dir);

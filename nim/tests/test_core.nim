@@ -117,6 +117,45 @@ suite "store":
     copy[40] = char(ord(copy[40]) xor 0x10)
     expect CorruptError: discard openChunk(copy)
 
+  test "a batch changes nothing until flush, then renames everything":
+    let root = getTempDir() & "vitals-nim-batch-" & $getCurrentProcessId()
+    let refd = getTempDir() & "vitals-nim-batchref-" & $getCurrentProcessId()
+    discard mkdirp(root)
+    discard mkdirp(refd)
+    defer: rmTree(root)
+    defer: rmTree(refd)
+    var s: Scratch
+    let tiers = defaultTiers()
+    let day = 1_796_515_200'i64
+    var vals = newSeq[int64](3600)
+    for i in 0 ..< 3600: vals[i] = int64(i)
+    let raw = [RawSeries(name: "x", scale: 1, vals: addr vals)]
+    for k in 0'i64 .. 1:
+      check rollupInto(s, refd, tiers.m1, day + k * 3600, 1, raw)
+      check rollupInto(s, refd, tiers.m15, day + k * 3600, 1, raw)
+    let final = root & "/1m/" & $day & ".vch"
+    let tmp = root & "/1m/.tmp-" & $day & ".vch"
+    # dropped without a flush: no chunk, no temp file left
+    var b = newBatch(root)
+    check rollupInto(s, root, tiers.m1, day, 1, raw, b)
+    check not pathExists(final)
+    check pathExists(tmp)
+    b.discardAll()
+    check not pathExists(tmp)
+    b = newBatch(root)
+    for k in 0'i64 .. 1:
+      check rollupInto(s, root, tiers.m1, day + k * 3600, 1, raw, b)
+      check rollupInto(s, root, tiers.m15, day + k * 3600, 1, raw, b)
+    check b.pending.len == 2   # one file per tier, rewritten
+    check not pathExists(final)
+    check b.flush()
+    check b.pending.len == 0
+    for tier in [tiers.m1, tiers.m15]:
+      var got, want: string
+      check readChunk(tierDir(root, tier.name), tier.chunkStart(day), got)
+      check readChunk(tierDir(refd, tier.name), tier.chunkStart(day), want)
+      check got == want
+
   test "rollups merge hours and queries read them":
     let root = getTempDir() & "vitals-nim-test-" & $getCurrentProcessId()
     discard mkdirp(root)

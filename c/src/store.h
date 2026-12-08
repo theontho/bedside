@@ -77,6 +77,34 @@ int read_chunk(const char *dir, int64_t start, buf_t *out);
 void preserve_corrupt(const char *dir, int64_t start);
 size_t apply_retention(const char *root, const tier_t *t, int64_t now);
 
+/* ------------------------------------------------------------ batch */
+
+/* Deferred durable writes, for import-host-telemetry (docs/FORMAT.md,
+ * "Durability of import-host-telemetry"; store.zig Batch). A chunk written
+ * through a batch goes to its temp file .tmp-<name> with no sync and is not
+ * renamed; reads of it through the batch (batch_path) see the temp file.
+ * batch_flush full-syncs every pending temp file once, then renames the
+ * rollup-tier files and full-syncs their directories, then renames the raw
+ * chunks and full-syncs the raw directory. batch_free without a flush
+ * deletes the pending temp files. */
+typedef struct {
+    char *dir, *name;
+} batch_file_t;
+typedef struct {
+    const char *root;
+    batch_file_t *v;
+    size_t n, cap;
+} batch_t;
+/* Import flushes, at a whole raw hour or a whole source file, once this many
+ * files are pending: about ten days of raw hours with their rollups. */
+#define BATCH_LIMIT 256
+void batch_init(batch_t *b, const char *root);
+void batch_free(batch_t *b);
+/* The file to read for dir/name: its pending temp file, or itself. 0 or -ENAMETOOLONG. */
+int batch_path(const batch_t *b, const char *dir, const char *name, char *out, size_t cap);
+int batch_write(batch_t *b, const char *dir, const char *name, const void *p, size_t n); /* 0 or -errno */
+int batch_flush(batch_t *b);                                                            /* 0 or -errno */
+
 /* ------------------------------------------------------------ rollups */
 
 typedef struct {
@@ -86,9 +114,10 @@ typedef struct {
     const int64_t *vals;
 } raw_series_t;
 
-/* Merge buckets of a raw window into the rollup chunk of `tier`. */
+/* Merge buckets of a raw window into the rollup chunk of `tier`; through
+ * `batch` when not NULL. */
 int rollup_into(scratch_t *s, const char *root, const tier_t *tier, int64_t raw_start, uint32_t raw_interval,
-                const raw_series_t *raw, size_t nraw, size_t raw_len);
+                const raw_series_t *raw, size_t nraw, size_t raw_len, batch_t *batch);
 
 int64_t rescale(int64_t v, uint32_t from, uint32_t to);
 
@@ -108,7 +137,8 @@ typedef struct {
  * input buckets are combined into tier buckets (n summed, n-weighted avg,
  * min of mins, max of maxes); tier buckets that receive input are replaced,
  * others kept. 0, or -errno when a chunk cannot be written. */
-int merge_buckets(scratch_t *s, const char *root, const tier_t *tier, const bucket_series_t *in, size_t nin);
+int merge_buckets(scratch_t *s, const char *root, const tier_t *tier, const bucket_series_t *in, size_t nin,
+                  batch_t *batch);
 
 /* ------------------------------------------------------------ queries */
 

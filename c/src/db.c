@@ -337,7 +337,7 @@ int db_seal(db_t *db) {
     if (rc == 0) {
         const tier_t *ro[2] = {&db->tiers.m1, &db->tiers.m15};
         for (int i = 0; i < 2; i++)
-            if (rollup_into(&db->scratch, db->root, ro[i], db->open_start, db->interval, raws, nraw, db->slots))
+            if (rollup_into(&db->scratch, db->root, ro[i], db->open_start, db->interval, raws, nraw, db->slots, NULL))
                 eprint("vitals: rollup %s failed\n", ro[i]->name);
     } else {
         eprint("vitals: sealing raw chunk failed: %s\n", strerror(-rc));

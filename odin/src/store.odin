@@ -2,6 +2,7 @@
 package vitals
 
 import "core:slice"
+import "core:sys/posix"
 import "core:strings"
 
 CHUNK_MAGIC :: "VTLC"
@@ -210,6 +211,103 @@ read_chunk :: proc(dir: string, start: i64, allocator := context.allocator) -> (
 	return read_file(tprintf("%s/%d.vch", dir, start), 256 << 20, allocator)
 }
 
+// ---------------------------------------------------------------- batch
+
+// Deferred durable writes, for import-host-telemetry (docs/FORMAT.md,
+// "Durability of import-host-telemetry"; store.zig Batch). A chunk written
+// through a batch goes to its temp file .tmp-<name> with no sync and is not
+// renamed; reads of it through the batch (batch_path) see the temp file.
+// batch_flush full-syncs every pending temp file once, then renames the
+// rollup-tier files and full-syncs their directories, then renames the raw
+// chunks and full-syncs the raw directory. batch_destroy without a flush
+// deletes the pending temp files.
+Batch :: struct {
+	root:    string,
+	pending: [dynamic]Batch_File,
+}
+
+Batch_File :: struct {
+	dir, name: string,
+}
+
+// Import flushes, at a whole raw hour or a whole source file, once this many
+// files are pending: about ten days of raw hours with their rollups.
+BATCH_LIMIT :: 256
+
+batch_init :: proc(root: string) -> Batch {
+	return Batch{root = strings.clone(root)}
+}
+
+@(private = "file")
+batch_clear :: proc(b: ^Batch) {
+	for f in b.pending {
+		delete(f.dir)
+		delete(f.name)
+	}
+	clear(&b.pending)
+}
+
+batch_destroy :: proc(b: ^Batch) {
+	for f in b.pending do posix.unlink(cz(tprintf("%s/.tmp-%s", f.dir, f.name)))
+	batch_clear(b)
+	delete(b.pending)
+	delete(b.root)
+}
+
+@(private = "file")
+batch_find :: proc(b: ^Batch, dir, name: string) -> bool {
+	for f in b.pending do if f.dir == dir && f.name == name do return true
+	return false
+}
+
+// The file to read for dir/name: its pending temp file, or itself (temp allocator).
+batch_path :: proc(b: ^Batch, dir, name: string) -> string {
+	if batch_find(b, dir, name) do return tprintf("%s/.tmp-%s", dir, name)
+	return tprintf("%s/%s", dir, name)
+}
+
+batch_write :: proc(b: ^Batch, dir, name: string, data: []u8) -> Error {
+	if !batch_find(b, dir, name) do append(&b.pending, Batch_File{dir = strings.clone(dir), name = strings.clone(name)})
+	fd, err := open_flags(tprintf("%s/.tmp-%s", dir, name), {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
+	if err != .None do return err
+	werr := write_all(fd, data)
+	posix.close(fd)
+	return werr
+}
+
+batch_flush :: proc(b: ^Batch) -> Error {
+	if len(b.pending) == 0 do return .None
+	raw_dir := tier_dir(b.root, "raw")
+	for f in b.pending {
+		fd, err := open_flags(tprintf("%s/.tmp-%s", f.dir, f.name), {})
+		if err != .None do return err
+		serr: Error = fsync_full(fd) == .OK ? .None : errno_err()
+		posix.close(fd)
+		if serr != .None do return serr
+	}
+	fsync_dir(b.root) // tier directories this import created
+	for raw in ([2]bool{false, true}) {
+		for f in b.pending {
+			if (f.dir == raw_dir) != raw do continue
+			if posix.rename(cz(tprintf("%s/.tmp-%s", f.dir, f.name)), cz(tprintf("%s/%s", f.dir, f.name))) != 0 do return errno_err()
+		}
+		for f, i in b.pending {
+			if (f.dir == raw_dir) != raw do continue
+			seen := false
+			for q in b.pending[:i] do seen = seen || q.dir == f.dir
+			if !seen do fsync_dir(f.dir)
+		}
+	}
+	batch_clear(b)
+	return .None
+}
+
+@(private = "file")
+write_chunk :: proc(batch: ^Batch, dir, name: string, data: []u8) -> Error {
+	if batch != nil do return batch_write(batch, dir, name, data)
+	return write_atomic(dir, name, data)
+}
+
 // ---------------------------------------------------------------- rollups
 
 // One raw series as input to rollups (slots at raw interval).
@@ -220,8 +318,14 @@ RawSeries :: struct {
 }
 
 @(private = "file")
-open_rollup_chunk :: proc(dir: string, cstart: i64, tier: Tier) -> (data: []u8, cr: ChunkReader, ok: bool) {
-	d, err := read_chunk(dir, cstart)
+open_rollup_chunk :: proc(dir: string, cstart: i64, tier: Tier, batch: ^Batch) -> (data: []u8, cr: ChunkReader, ok: bool) {
+	d: []u8
+	err: Error
+	if batch != nil {
+		d, err = read_file(batch_path(batch, dir, chunk_name(cstart)), 256 << 20)
+	} else {
+		d, err = read_chunk(dir, cstart)
+	}
 	if err != .None do return nil, {}, false
 	data = d
 	c, okc := chunk_open(d)
@@ -238,12 +342,13 @@ open_rollup_chunk :: proc(dir: string, cstart: i64, tier: Tier) -> (data: []u8, 
 
 // Merge buckets computed from a raw window into the rollup chunk for tier.
 // Rewrites the tier chunk atomically. Streams one series at a time.
-rollup_into :: proc(scratch: ^Scratch, root: string, tier: Tier, raw_start: i64, raw_interval: u32, raw: []RawSeries) -> Error {
+// Writes through batch when not nil.
+rollup_into :: proc(scratch: ^Scratch, root: string, tier: Tier, raw_start: i64, raw_interval: u32, raw: []RawSeries, batch: ^Batch = nil) -> Error {
 	dir := strings.clone(tier_dir(root, tier.name), context.temp_allocator)
 	if e := mkdirp(dir); e != .None do return e
 	cstart := tier_chunk_start(tier, raw_start)
 	slots := int(tier_slots(tier))
-	old_data, old, have_old := open_rollup_chunk(dir, cstart, tier)
+	old_data, old, have_old := open_rollup_chunk(dir, cstart, tier, batch)
 	defer delete(old_data)
 
 	w := chunk_writer_init(scratch, .Rollup, cstart, tier.interval, u32(slots))
@@ -287,7 +392,7 @@ rollup_into :: proc(scratch: ^Scratch, root: string, tier: Tier, raw_start: i64,
 		bucketize(&cols, cstart, tier.interval, rs.vals, raw_start, raw_interval, rs.scale, rs.scale)
 		chunk_writer_add(&w, rs.name, rs.scale, cols[:])
 	}
-	return write_atomic(dir, chunk_name(cstart), chunk_writer_finish(&w))
+	return write_chunk(batch, dir, chunk_name(cstart), chunk_writer_finish(&w))
 }
 
 // Pre-aggregated buckets for one series (e.g. imported rollups).
@@ -303,7 +408,7 @@ BucketSeries :: struct {
 }
 
 // Merge pre-aggregated buckets into the tier chunk(s) they fall in.
-merge_buckets :: proc(scratch: ^Scratch, root: string, tier: Tier, input: []BucketSeries) -> Error {
+merge_buckets :: proc(scratch: ^Scratch, root: string, tier: Tier, input: []BucketSeries, batch: ^Batch = nil) -> Error {
 	if len(input) == 0 do return .None
 	dir := strings.clone(tier_dir(root, tier.name), context.temp_allocator)
 	if e := mkdirp(dir); e != .None do return e
@@ -328,7 +433,7 @@ merge_buckets :: proc(scratch: ^Scratch, root: string, tier: Tier, input: []Buck
 	used := make([]bool, len(input))
 	defer delete(used)
 	for cstart := lo; cstart <= hi; cstart += i64(tier.chunk_secs) {
-		old_data, old, have_old := open_rollup_chunk(dir, cstart, tier)
+		old_data, old, have_old := open_rollup_chunk(dir, cstart, tier, batch)
 		defer delete(old_data)
 		w := chunk_writer_init(scratch, .Rollup, cstart, tier.interval, u32(slots))
 		defer chunk_writer_destroy(&w)
@@ -357,7 +462,7 @@ merge_buckets :: proc(scratch: ^Scratch, root: string, tier: Tier, input: []Buck
 			any = true
 		}
 		if !any do continue
-		if e := write_atomic(dir, chunk_name(cstart), chunk_writer_finish(&w)); e != .None do return e
+		if e := write_chunk(batch, dir, chunk_name(cstart), chunk_writer_finish(&w)); e != .None do return e
 	}
 	return .None
 }

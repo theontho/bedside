@@ -207,6 +207,9 @@ export async function run(cfg: Config, srcDir: string): Promise<void> {
       throw new SysError("BadArgs");
     }
     const scratch = new Scratch();
+    // Files are written without syncs and made durable together (see
+    // store.Batch); on an error the unflushed ones are dropped.
+    const batch = new store.Batch(cfg.data_dir);
     const st: Stats = { hours: 0, skipped: 0, raw_chunks: 0, buckets_files: 0, rows: 0 };
     const out = new sys.Out();
     try {
@@ -255,17 +258,20 @@ export async function run(cfg: Config, srcDir: string): Promise<void> {
           st.rows += nrows;
           if (tierName === "raw") {
             rawDays.push(day);
-            importRaw(cfg, scratch, table, now, st);
+            importRaw(cfg, scratch, table, now, st, batch);
           } else {
             if (tierName === "1m") m1Days.push(day);
             const targets = tierName === "1m" ? [cfg.tiers.m1, cfg.tiers.m15] : [cfg.tiers.m15];
-            importBuckets(cfg, scratch, table, targets, now, st);
+            importBuckets(cfg, scratch, table, targets, now, st, batch);
           }
+          if (batch.pending.length >= store.Batch.limit) batch.flush();
           out.print(`${tierName}/${name}: ${nrows} rows\n`);
         }
       }
+      batch.flush();
       out.print(`imported ${st.rows} rows: ${st.hours} raw hours (${st.raw_chunks} raw chunks written, ${st.skipped} hours skipped because vitals already has them), ${st.buckets_files} rollup-only files\n`);
     } finally {
+      batch.discard();
       out.flush();
     }
   } finally {
@@ -277,7 +283,7 @@ function latin1ToUtf8(s: string): string {
   return Buffer.from(s, "latin1").toString("utf8");
 }
 
-function importRaw(cfg: Config, scratch: Scratch, t: Table, now: number, st: Stats): void {
+function importRaw(cfg: Config, scratch: Scratch, t: Table, now: number, st: Stats, batch: store.Batch): void {
   const iv = cfg.tiers.raw.interval;
   const slots = store.tierSlots(cfg.tiers.raw);
   let lo = Infinity,
@@ -294,7 +300,7 @@ function importRaw(cfg: Config, scratch: Scratch, t: Table, now: number, st: Sta
   sys.mkdirp(rawDir);
   for (let h = lo - sys.mod(lo, 3600); h <= hi; h += 3600) {
     if (h + 3600 > now - sys.mod(now, 3600)) break;
-    const exists = sys.exists(`${rawDir}/${h}.vch`);
+    const exists = sys.exists(batch.path(rawDir, `${h}.vch`));
     const raws: store.RawSeries[] = [];
     const byName = new Map<string, number[]>();
     let any = false;
@@ -336,17 +342,18 @@ function importRaw(cfg: Config, scratch: Scratch, t: Table, now: number, st: Sta
     if (h + 3600 > now - cfg.tiers.raw.retention) {
       const w = new store.ChunkWriter(scratch, store.Kind.raw, h, iv, slots);
       for (const rs of raws) w.addSeries(rs.name, rs.scale, [rs.vals]);
-      sys.writeAtomic(rawDir, `${h}.vch`, w.finish());
+      batch.write(rawDir, `${h}.vch`, w.finish());
       st.raw_chunks++;
     }
     for (const tier of store.rollupTiers(cfg.tiers)) {
       if (h + 3600 <= now - tier.retention) continue;
-      store.rollupInto(scratch, cfg.data_dir, tier, h, iv, raws);
+      store.rollupInto(scratch, cfg.data_dir, tier, h, iv, raws, batch);
     }
+    if (batch.pending.length >= store.Batch.limit) batch.flush();
   }
 }
 
-function importBuckets(cfg: Config, scratch: Scratch, t: Table, targets: store.Tier[], now: number, st: Stats): void {
+function importBuckets(cfg: Config, scratch: Scratch, t: Table, targets: store.Tier[], now: number, st: Stats, batch: store.Batch): void {
   const list: store.BucketSeries[] = [];
   for (const sg of t.segments) {
     const rows = rowsOf(sg);
@@ -404,7 +411,7 @@ function importBuckets(cfg: Config, scratch: Scratch, t: Table, targets: store.T
     if (list.length === 0) break;
     if (list[0]!.start + 86400 <= now - tier.retention) continue;
     if (sys.mod(tier.interval, list[0]!.interval) !== 0) continue;
-    store.mergeBuckets(scratch, cfg.data_dir, tier, list);
+    store.mergeBuckets(scratch, cfg.data_dir, tier, list, batch);
   }
   st.buckets_files++;
 }

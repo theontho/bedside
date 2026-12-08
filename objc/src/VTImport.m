@@ -382,7 +382,7 @@ static const char *errno_name(int rc) {
 
 // ------------------------------------------------------------ raw
 
-const char *import_raw(VTConfig *cfg, VTScratch *s, const table_t *t, int64_t now, import_stats_t *st) {
+const char *import_raw(VTConfig *cfg, VTScratch *s, const table_t *t, int64_t now, import_stats_t *st, VTBatch *batch) {
     VTTiers tiers = cfg.tiers;
     VTTier rt = tiers.raw;
     int64_t iv = rt.interval;
@@ -408,7 +408,7 @@ const char *import_raw(VTConfig *cfg, VTScratch *s, const table_t *t, int64_t no
         @autoreleasepool {
             if (h + 3600 > now - vt_mod_floor(now, 3600)) break; // never the current hour
             NSString *name = [NSString stringWithFormat:@"%lld.vch", (long long)h];
-            bool exists = VTPathExists([raw_dir stringByAppendingPathComponent:name]);
+            bool exists = VTPathExists([batch pathForDir:raw_dir name:name]);
             for (size_t i = 0; i < nraws; i++) free((void *)raws[i].vals);
             nraws = 0;
             bool any = false;
@@ -461,7 +461,7 @@ const char *import_raw(VTConfig *cfg, VTScratch *s, const table_t *t, int64_t no
                     const int64_t *cols[1] = {raws[k].vals};
                     if (![w addName:raws[k].name length:raws[k].nameLen scale:raws[k].scale columns:cols slots:slots]) rc = -EOVERFLOW;
                 }
-                if (rc == 0) rc = VTWriteAtomic(raw_dir, name, [w finish]);
+                if (rc == 0) rc = [batch writeDir:raw_dir name:name data:[w finish]];
                 if (rc) {
                     err = errno_name(rc);
                     break;
@@ -471,11 +471,15 @@ const char *import_raw(VTConfig *cfg, VTScratch *s, const table_t *t, int64_t no
             VTTier rollups[2] = {tiers.m1, tiers.m15};
             for (int k = 0; k < 2; k++) {
                 if (h + 3600 <= now - rollups[k].retention) continue;
-                rc = VTRollupInto(s, cfg.dataDir, rollups[k], h, (uint32_t)iv, raws, nraws, slots);
+                rc = VTRollupInto(s, cfg.dataDir, rollups[k], h, (uint32_t)iv, raws, nraws, slots, batch);
                 if (rc) {
                     err = errno_name(rc);
                     break;
                 }
+            }
+            if (!err && batch.pendingCount >= VT_BATCH_LIMIT) {
+                rc = [batch flush];
+                if (rc) err = errno_name(rc);
             }
         }
     }
@@ -495,7 +499,7 @@ typedef struct {
 } blist_t;
 
 const char *import_buckets(VTConfig *cfg, VTScratch *s, const table_t *t, const VTTier *targets, size_t ntargets, int64_t now,
-                           import_stats_t *st) {
+                           import_stats_t *st, VTBatch *batch) {
     blist_t list = {0};
     mapped_t **maps = xcalloc(t->nsegs + 1, sizeof *maps);
     const char *err = NULL;
@@ -574,7 +578,7 @@ const char *import_buckets(VTConfig *cfg, VTScratch *s, const table_t *t, const 
         if (list.n == 0) break;
         if (list.v[0].start + 86400 <= now - targets[k].retention) continue;
         if ((int64_t)targets[k].interval % (int64_t)list.v[0].interval != 0) continue;
-        int rc = VTMergeBuckets(s, cfg.dataDir, targets[k], list.v, list.n);
+        int rc = VTMergeBuckets(s, cfg.dataDir, targets[k], list.v, list.n, batch);
         if (rc) err = errno_name(rc);
     }
     if (!err) st->buckets_files++;
@@ -645,6 +649,9 @@ int VTImportHostTelemetry(VTConfig *cfg, NSString *srcS) {
         return 1;
     }
     VTScratch *scratch = [VTScratch new];
+    // Files are written without syncs and made durable together (see
+    // VTBatch); on an error the unflushed ones are dropped.
+    VTBatch *batch = [[VTBatch alloc] initWithRoot:cfg.dataDir];
     import_stats_t st = {0};
     char(*raw_days)[11] = NULL, (*m1_days)[11] = NULL;
     size_t nraw = 0, nm1 = 0;
@@ -712,16 +719,20 @@ int VTImportHostTelemetry(VTConfig *cfg, NSString *srcS) {
                     if (ti == 0) {
                         raw_days = xrealloc(raw_days, (nraw + 1) * sizeof *raw_days);
                         memcpy(raw_days[nraw++], name, 10);
-                        fatal = import_raw(cfg, scratch, &table, now, &st);
+                        fatal = import_raw(cfg, scratch, &table, now, &st, batch);
                     } else {
                         VTTier targets[2] = {tiers.m1, tiers.m15};
                         if (ti == 1) {
                             m1_days = xrealloc(m1_days, (nm1 + 1) * sizeof *m1_days);
                             memcpy(m1_days[nm1++], name, 10);
-                            fatal = import_buckets(cfg, scratch, &table, targets, 2, now, &st);
+                            fatal = import_buckets(cfg, scratch, &table, targets, 2, now, &st, batch);
                         } else {
-                            fatal = import_buckets(cfg, scratch, &table, targets + 1, 1, now, &st);
+                            fatal = import_buckets(cfg, scratch, &table, targets + 1, 1, now, &st, batch);
                         }
+                    }
+                    if (!fatal && batch.pendingCount >= VT_BATCH_LIMIT) {
+                        int frc = [batch flush];
+                        if (frc) fatal = errno_name(frc);
                     }
                     if (!fatal) outf("%s/%s: %zu rows\n", tier_name, name, nrows);
                 }
@@ -731,6 +742,11 @@ int VTImportHostTelemetry(VTConfig *cfg, NSString *srcS) {
         }
         strv_free(&files);
     }
+    if (!fatal) {
+        int frc = [batch flush];
+        if (frc) fatal = errno_name(frc);
+    }
+    [batch discard];
     if (!fatal)
         outf("imported %zu rows: %zu raw hours (%zu raw chunks written, %zu hours skipped because vitals already "
              "has them), %zu rollup-only files\n",

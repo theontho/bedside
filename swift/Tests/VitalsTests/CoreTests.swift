@@ -125,6 +125,41 @@ final class StoreTests: XCTestCase {
         XCTAssertThrowsError(try ChunkReader(copy))
     }
 
+    func testBatchChangesNothingUntilFlush() throws {
+        let root = tmpRoot("batch")
+        let ref = tmpRoot("batchref")
+        defer { removeTree(root); removeTree(ref) }
+        let s = Scratch()
+        let tiers = Tiers()
+        let day: Int64 = 1_796_515_200
+        let raw = [RawSeries(name: "x", scale: 1, vals: (0..<3600).map { Int64($0) })]
+        for k: Int64 in 0..<2 {
+            try rollupInto(s, ref, tiers.m1, day + k * 3600, 1, raw)
+            try rollupInto(s, ref, tiers.m15, day + k * 3600, 1, raw)
+        }
+        let final = joinPath(root, "1m/\(day).vch"), tmp = joinPath(root, "1m/.tmp-\(day).vch")
+        // dropped without a flush: no chunk, no temp file left
+        var b = Batch(root)
+        try rollupInto(s, root, tiers.m1, day, 1, raw, b)
+        XCTAssertFalse(fileExists(final))
+        XCTAssertTrue(fileExists(tmp))
+        b.discard()
+        XCTAssertFalse(fileExists(tmp))
+        b = Batch(root)
+        for k: Int64 in 0..<2 {
+            try rollupInto(s, root, tiers.m1, day + k * 3600, 1, raw, b)
+            try rollupInto(s, root, tiers.m15, day + k * 3600, 1, raw, b)
+        }
+        XCTAssertEqual(b.pending.count, 2) // one file per tier, rewritten
+        XCTAssertFalse(fileExists(final))
+        try b.flush()
+        XCTAssertEqual(b.pending.count, 0)
+        for tier in [tiers.m1, tiers.m15] {
+            let cs = tier.chunkStart(day)
+            XCTAssertEqual(try readChunk(tierDir(root, tier.name), cs), try readChunk(tierDir(ref, tier.name), cs))
+        }
+    }
+
     func testRollupsAndQuery() throws {
         let root = tmpRoot("rollup")
         defer { removeTree(root) }

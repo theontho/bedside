@@ -199,7 +199,7 @@ proc mapSegment(sg: Segment): seq[Mapped] =
     if t.isNone: continue
     result[i] = Mapped(tgt: t.get, fromScale: specScale(sp), ok: true)
 
-proc importRaw*(cfg: Config, scratch: var Scratch, t: Table, now: int64, st: var Stats) =
+proc importRaw*(cfg: Config, scratch: var Scratch, t: Table, now: int64, st: var Stats, batch: Batch) =
   let iv = int64(cfg.tiers.raw.interval)
   let slots = int(cfg.tiers.raw.slots)
   var lo = high(int64)
@@ -217,7 +217,7 @@ proc importRaw*(cfg: Config, scratch: var Scratch, t: Table, now: int64, st: var
   var h = lo - floorMod64(lo, 3600)
   while h <= hi:
     if h + 3600 > now - floorMod64(now, 3600): break   # never the current hour
-    let exists = pathExists(rawDir & "/" & $h & ".vch")
+    let exists = pathExists(batch.path(rawDir, $h & ".vch"))
     var names: seq[string]
     var scales: seq[uint32]
     var vals: seq[seq[int64]]
@@ -262,17 +262,18 @@ proc importRaw*(cfg: Config, scratch: var Scratch, t: Table, now: int64, st: var
       for i in 0 ..< names.len:
         if not w.addSeries(scratch, names[i], scales[i], [vals[i]]): fail("Overflow")
       w.finish()
-      if not writeAtomic(rawDir, $h & ".vch", w.data): fail("WriteFailed")
+      if not batch.write(rawDir, $h & ".vch", w.data): fail("WriteFailed")
       inc st.rawChunks
     var raws: seq[RawSeries]
     for i in 0 ..< names.len: raws.add RawSeries(name: names[i], scale: scales[i], vals: addr vals[i])
     for tier in [cfg.tiers.m1, cfg.tiers.m15]:
       if h + 3600 <= now - tier.retention: continue
-      if not rollupInto(scratch, cfg.dataDir, tier, h, uint32(iv), raws): fail("WriteFailed")
+      if not rollupInto(scratch, cfg.dataDir, tier, h, uint32(iv), raws, batch): fail("WriteFailed")
+    if batch.pending.len >= BatchLimit and not batch.flush(): fail("WriteFailed")
     h += 3600
 
 proc importBuckets*(cfg: Config, scratch: var Scratch, t: Table, targets: openArray[Tier], now: int64,
-                    st: var Stats) =
+                    st: var Stats, batch: Batch) =
   var list: seq[BucketSeries]
   for sg in t.segments:
     let rows = sg.rows
@@ -326,7 +327,7 @@ proc importBuckets*(cfg: Config, scratch: var Scratch, t: Table, targets: openAr
     if list.len == 0: break
     if list[0].start + 86400 <= now - tier.retention: continue
     if int64(tier.interval) mod int64(list[0].interval) != 0: continue
-    if not mergeBuckets(scratch, cfg.dataDir, tier, list): fail("WriteFailed")
+    if not mergeBuckets(scratch, cfg.dataDir, tier, list, batch): fail("WriteFailed")
   inc st.bucketsFiles
 
 proc flock(fd: cint, op: cint): cint {.importc, header: "<sys/file.h>".}
@@ -345,6 +346,10 @@ proc run(cfg: Config, srcDir: string): int =
     eprint("vitals: the daemon is using " & cfg.dataDir & "; stop it first (or import into another --data directory)\n")
     return 1
   var scratch: Scratch
+  # Files are written without syncs and made durable together (see
+  # store.Batch); on an error the unflushed ones are dropped.
+  let batch = newBatch(cfg.dataDir)
+  defer: batch.discardAll()
   var st: Stats
   var rawDays, m1Days: seq[string]
   let now = nowS()
@@ -388,14 +393,16 @@ proc run(cfg: Config, srcDir: string): int =
       st.rows += nrows
       if tierName == "raw":
         rawDays.add day
-        importRaw(cfg, scratch, table, now, st)
+        importRaw(cfg, scratch, table, now, st, batch)
       else:
         if tierName == "1m":
           m1Days.add day
-          importBuckets(cfg, scratch, table, [cfg.tiers.m1, cfg.tiers.m15], now, st)
+          importBuckets(cfg, scratch, table, [cfg.tiers.m1, cfg.tiers.m15], now, st, batch)
         else:
-          importBuckets(cfg, scratch, table, [cfg.tiers.m15], now, st)
+          importBuckets(cfg, scratch, table, [cfg.tiers.m15], now, st, batch)
+      if batch.pending.len >= BatchLimit and not batch.flush(): fail("WriteFailed")
       outWrite(tierName & "/" & name & ": " & $nrows & " rows\n")
+  if not batch.flush(): fail("WriteFailed")
   outWrite("imported " & $st.rows & " rows: " & $st.hours & " raw hours (" & $st.rawChunks &
            " raw chunks written, " & $st.skipped & " hours skipped because vitals already has them), " &
            $st.bucketsFiles & " rollup-only files\n")

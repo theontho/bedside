@@ -279,6 +279,10 @@ import_run :: proc(cfg: ^Config, src_dir: string) -> bool {
 	}
 	scratch: Scratch
 	defer scratch_destroy(&scratch)
+	// Files are written without syncs and made durable together (see
+	// Batch); on an error the unflushed ones are dropped.
+	batch := batch_init(cfg.data_dir)
+	defer batch_destroy(&batch)
 	st: ImportStats
 	out := out_make()
 	defer out_destroy(&out)
@@ -345,25 +349,35 @@ import_run :: proc(cfg: ^Config, src_dir: string) -> bool {
 			st.rows += nrows
 			if tier_name == "raw" {
 				append(&raw_days, day)
-				if !import_raw(a, cfg, &scratch, &table, now, &st) {
+				if !import_raw(a, cfg, &scratch, &table, now, &st, &batch) {
 					out_printf(&out, "%s: write failed\n", path)
 					return false
 				}
 			} else {
 				if tier_name == "1m" do append(&m1_days, day)
 				targets := tier_name == "1m" ? []Tier{cfg.tiers.m1, cfg.tiers.m15} : []Tier{cfg.tiers.m15}
-				import_buckets(a, cfg, &scratch, &table, targets, now, &st)
+				import_buckets(a, cfg, &scratch, &table, targets, now, &st, &batch)
+			}
+			if len(batch.pending) >= BATCH_LIMIT {
+				if e := batch_flush(&batch); e != .None {
+					eprintf("vitals: %v\n", e)
+					return false
+				}
 			}
 			out_printf(&out, "%s/%s: %d rows\n", tier_name, name, nrows)
 			free_all(context.temp_allocator)
 		}
+	}
+	if e := batch_flush(&batch); e != .None {
+		eprintf("vitals: %v\n", e)
+		return false
 	}
 	out_printf(&out, "imported %d rows: %d raw hours (%d raw chunks written, %d hours skipped because vitals already has them), %d rollup-only files\n", st.rows, st.hours, st.raw_chunks, st.skipped, st.buckets_files)
 	return true
 }
 
 @(private = "file")
-import_raw :: proc(a: mem.Allocator, cfg: ^Config, scratch: ^Scratch, t: ^Table, now: i64, st: ^ImportStats) -> bool {
+import_raw :: proc(a: mem.Allocator, cfg: ^Config, scratch: ^Scratch, t: ^Table, now: i64, st: ^ImportStats, batch: ^Batch) -> bool {
 	iv := i64(cfg.tiers.raw.interval)
 	slots := int(tier_slots(cfg.tiers.raw))
 	lo := max(i64)
@@ -382,7 +396,7 @@ import_raw :: proc(a: mem.Allocator, cfg: ^Config, scratch: ^Scratch, t: ^Table,
 	mkdirp(raw_dir)
 	for h := lo - (lo %% 3600); h <= hi; h += 3600 {
 		if h + 3600 > now - (now %% 3600) do break // never the current hour
-		exists_ := exists(tprintf("%s/%s", raw_dir, chunk_name(h)))
+		exists_ := exists(batch_path(batch, raw_dir, chunk_name(h)))
 		hour_arena: vmem.Arena
 		_ = vmem.arena_init_growing(&hour_arena)
 		defer vmem.arena_destroy(&hour_arena)
@@ -431,19 +445,20 @@ import_raw :: proc(a: mem.Allocator, cfg: ^Config, scratch: ^Scratch, t: ^Table,
 				cols := [1][]i64{rs.vals}
 				chunk_writer_add(&w, rs.name, rs.scale, cols[:])
 			}
-			if write_atomic(raw_dir, chunk_name(h), chunk_writer_finish(&w)) != .None do return false
+			if batch_write(batch, raw_dir, chunk_name(h), chunk_writer_finish(&w)) != .None do return false
 			st.raw_chunks += 1
 		}
 		for tier in ([2]Tier{cfg.tiers.m1, cfg.tiers.m15}) {
 			if h + 3600 <= now - tier.retention do continue
-			if rollup_into(scratch, cfg.data_dir, tier, h, u32(iv), raws[:]) != .None do return false
+			if rollup_into(scratch, cfg.data_dir, tier, h, u32(iv), raws[:], batch) != .None do return false
 		}
+		if len(batch.pending) >= BATCH_LIMIT && batch_flush(batch) != .None do return false
 	}
 	return true
 }
 
 @(private = "file")
-import_buckets :: proc(a: mem.Allocator, cfg: ^Config, scratch: ^Scratch, t: ^Table, targets: []Tier, now: i64, st: ^ImportStats) {
+import_buckets :: proc(a: mem.Allocator, cfg: ^Config, scratch: ^Scratch, t: ^Table, targets: []Tier, now: i64, st: ^ImportStats, batch: ^Batch) {
 	list := make([dynamic]BucketSeries, a)
 	for &sg in t.segments {
 		rows := seg_rows(&sg)
@@ -499,7 +514,7 @@ import_buckets :: proc(a: mem.Allocator, cfg: ^Config, scratch: ^Scratch, t: ^Ta
 		if len(list) == 0 do break
 		if list[0].start + 86400 <= now - tier.retention do continue
 		if i64(tier.interval) %% i64(list[0].interval) != 0 do continue
-		merge_buckets(scratch, cfg.data_dir, tier, list[:])
+		merge_buckets(scratch, cfg.data_dir, tier, list[:], batch)
 	}
 	st.buckets_files += 1
 }

@@ -274,6 +274,59 @@ test_pick_tier :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_batch_changes_nothing_until_flush :: proc(t: ^testing.T) {
+	root := clone_str(test_dir("batch"))
+	defer delete(root)
+	defer rm_tree(root)
+	ref := clone_str(test_dir("batchref"))
+	defer delete(ref)
+	defer rm_tree(ref)
+	s: Scratch
+	defer scratch_destroy(&s)
+	tiers := tiers_default()
+	day: i64 = 1_796_515_200
+	vals := make([]i64, 3600)
+	defer delete(vals)
+	for &v, i in vals do v = i64(i)
+	raw := []RawSeries{{name = "x", scale = 1, vals = vals}}
+	for k in i64(0) ..< 2 {
+		rollup_into(&s, ref, tiers.m1, day + k * 3600, 1, raw)
+		rollup_into(&s, ref, tiers.m15, day + k * 3600, 1, raw)
+	}
+	final := clone_str(tprintf("%s/1m/%d.vch", root, day))
+	defer delete(final)
+	tmp := clone_str(tprintf("%s/1m/.tmp-%d.vch", root, day))
+	defer delete(tmp)
+	{
+		// dropped without a flush: no chunk, no temp file left
+		b := batch_init(root)
+		testing.expect_value(t, rollup_into(&s, root, tiers.m1, day, 1, raw, &b), Error.None)
+		testing.expect(t, !exists(final))
+		testing.expect(t, exists(tmp))
+		batch_destroy(&b)
+	}
+	testing.expect(t, !exists(tmp))
+	b := batch_init(root)
+	defer batch_destroy(&b)
+	for k in i64(0) ..< 2 {
+		testing.expect_value(t, rollup_into(&s, root, tiers.m1, day + k * 3600, 1, raw, &b), Error.None)
+		testing.expect_value(t, rollup_into(&s, root, tiers.m15, day + k * 3600, 1, raw, &b), Error.None)
+	}
+	testing.expect_value(t, len(b.pending), 2) // one file per tier, rewritten
+	testing.expect(t, !exists(final))
+	testing.expect_value(t, batch_flush(&b), Error.None)
+	testing.expect_value(t, len(b.pending), 0)
+	for tier in ([2]Tier{tiers.m1, tiers.m15}) {
+		cs := tier_chunk_start(tier, day)
+		got, e1 := read_chunk(tier_dir(root, tier.name), cs)
+		defer delete(got)
+		want, e2 := read_chunk(tier_dir(ref, tier.name), cs)
+		defer delete(want)
+		testing.expect(t, e1 == .None && e2 == .None && string(got) == string(want))
+	}
+}
+
+@(test)
 test_merge_buckets :: proc(t: ^testing.T) {
 	root := clone_str(test_dir("merge"))
 	defer delete(root)
