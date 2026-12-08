@@ -157,6 +157,8 @@ pub struct Tracker {
     /// OpenCode databases (their sessions are entries of `files` with the
     /// path `<db>#<session id>`, which are never stat'ed or read)
     oc: Vec<opencode::Db>,
+    /// Claude responses counted from any log (see `parse::Seen`)
+    seen: parse::Seen,
     /// cost accounting of the last passes (bench and tests)
     pub pass_ns: u64,
     pub bytes_read: u64,
@@ -248,6 +250,7 @@ impl Tracker {
             cpu_prev: HashMap::new(),
             cpu_pct: HashMap::new(),
             oc: Vec::new(),
+            seen: parse::Seen::default(),
             pass_ns: 0,
             bytes_read: 0,
             passes: 0,
@@ -503,7 +506,8 @@ impl Tracker {
             }
             let kind = self.files[i].kind.unwrap_or(Kind::Claude);
             let mut found = Found::default();
-            let res = self.files[i].read_new(&mut budget, &mut buf, |line, ctx| parse::parse_line(kind, line, ctx, &mut found));
+            let seen = &mut self.seen;
+            let res = self.files[i].read_new(&mut budget, &mut buf, |line, ctx| parse::parse_line(kind, line, ctx, seen, &mut found));
             if let Ok(nb) = res {
                 self.bytes_read += nb;
                 if nb > 0 {
@@ -517,6 +521,7 @@ impl Tracker {
             buf = Vec::new();
         }
         self.buf = buf;
+        self.reconcile(t);
         self.pass_opencode(t);
         // rates over the time since the last pass (each tick until the next
         // pass carries them, so the stored minutes add up to the tokens)
@@ -603,6 +608,54 @@ impl Tracker {
                 Some(_) => {}
                 None => self.limits.push((kind, l)),
             }
+        }
+    }
+
+    /// Prefer the cost a Claude session logged (`cost-state`, see
+    /// `parse::claude`) to the estimate. Once every log of the session (its
+    /// file and `<session>/subagents/`) is read, each model's day row gets
+    /// what the logged cost has beyond the session's estimate, on the day of
+    /// the session's last response. Never below the estimate; a later
+    /// `cost-state` replaces the earlier figure.
+    fn reconcile(&mut self, t: i64) {
+        for i in 0..self.files.len() {
+            let f = &self.files[i];
+            if f.kind != Some(Kind::Claude) || !f.ctx.pending {
+                continue;
+            }
+            if f.ctx.sub || f.ctx.foreign {
+                self.files[i].ctx.pending = false;
+                continue;
+            }
+            let dir = f.path.with_extension("");
+            let ours: Vec<usize> = (0..self.files.len()).filter(|&j| j == i || self.files[j].path.starts_with(&dir)).collect();
+            if ours.iter().any(|&j| self.files[j].off < self.files[j].size || self.files[j].skipping) {
+                continue;
+            }
+            let mut est: Vec<(String, f64)> = Vec::new();
+            for &j in &ours {
+                for (m, c) in &self.files[j].ctx.costs {
+                    parse::add_to(&mut est, m, *c);
+                }
+            }
+            let ts = if f.ctx.last_ts > 0 { f.ctx.last_ts } else { f.mtime };
+            let (cwd, logged) = (f.ctx.cwd.clone(), f.ctx.logged.clone());
+            let repo = self.repo_of(&cwd).0;
+            for (model, lg) in logged {
+                let f = &mut self.files[i];
+                let delta = (lg - parse::get_of(&est, &model)).max(0.0) - parse::get_of(&f.ctx.adj, &model);
+                if delta.abs() < 1e-9 {
+                    continue;
+                }
+                parse::add_to(&mut f.ctx.adj, &model, delta);
+                f.ctx.sum.cost = Some(f.ctx.sum.cost.unwrap_or(0.0) + delta);
+                if ts >= t - self.o.retention {
+                    let row = self.days.entry((local_day(ts), Kind::Claude, model, repo.clone())).or_default();
+                    row.u.cost = Some(row.u.cost.unwrap_or(0.0) + delta);
+                }
+            }
+            self.files[i].ctx.pending = false;
+            self.dirty = true;
         }
     }
 
@@ -916,6 +969,20 @@ impl Tracker {
             let ids: Vec<String> = db.ids.iter().map(|(t, id)| format!("[{t},{}]", q(id))).collect();
             let _ = writeln!(s, "O\t{}\t{}\t[{}]", q(&db.path.to_string_lossy()), db.cursor, ids.join(","));
         }
+        // counted Claude responses, by day (not pruned while a backlog is
+        // read: its old responses may still be copied by a later log)
+        if !self.files.iter().any(|f| f.off < f.size) {
+            self.seen.prune(now - parse::SEEN_SECS);
+        }
+        let mut by_day: BTreeMap<i64, Vec<u64>> = BTreeMap::new();
+        for (h, ts) in &self.seen.keys {
+            by_day.entry(ts.div_euclid(86400) * 86400).or_default().push(*h);
+        }
+        for (d, mut hs) in by_day {
+            hs.sort_unstable();
+            let hex: Vec<String> = hs.iter().map(|h| format!("{h:x}")).collect();
+            let _ = writeln!(s, "K\t{d}\t{}", hex.join(","));
+        }
         if sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, STATE_FILE, s.as_bytes()).is_ok() {
             self.dirty = false;
         }
@@ -932,6 +999,7 @@ impl Tracker {
         let st = parse_state(&text);
         self.days = st.days;
         self.limits = st.limits;
+        self.seen = st.seen;
         for (path, cursor, ids) in st.opencode {
             let mut db = opencode::Db::new(path, self.o.dir.clone());
             db.cursor = cursor;
@@ -1051,6 +1119,7 @@ pub struct State {
     pub limits: Vec<(Kind, Limit)>,
     /// OpenCode databases: path, cursor (ms) and the ids counted near it
     pub opencode: Vec<(PathBuf, i64, opencode::Counted)>,
+    pub seen: parse::Seen,
 }
 
 fn unq(s: &str) -> Option<String> {
@@ -1117,6 +1186,12 @@ pub fn parse_state(text: &str) -> State {
                 }
                 st.opencode.push((PathBuf::from(path), cursor, ids));
             }
+            Some("K") if f.len() == 3 => {
+                let Some(day) = num(1) else { continue };
+                for h in f[2].split(',').filter_map(|x| u64::from_str_radix(x, 16).ok()) {
+                    st.seen.keys.insert(h, day);
+                }
+            }
             _ => {}
         }
     }
@@ -1165,6 +1240,15 @@ pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result
     println!("backfill (retention {} d): {} MB read in {:.2} s wall, {:.2} s CPU; {} day rows", tr.o.retention / 86400, tr.bytes_read / 1_000_000, (w1 - w0) as f64 / 1e9, (c1 - c0) as f64 / 1e9, tr.days.len());
     for (k, (files, bytes)) in &per {
         println!("  {k}: {files} logs, {} MB of them read or skipped", bytes / 1_000_000);
+    }
+    let mut cost: BTreeMap<(&str, &str), f64> = BTreeMap::new();
+    for ((_, k, m, _), r) in &tr.days {
+        if let Some(c) = r.u.cost {
+            *cost.entry((k.name(), m.as_str())).or_default() += c;
+        }
+    }
+    for ((k, m), c) in &cost {
+        println!("  cost {k} {m}: ${c:.2}");
     }
     for db in &tr.oc {
         // the sqlite3 shell's CPU is its own (a child process), not in the

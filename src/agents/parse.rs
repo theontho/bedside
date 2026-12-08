@@ -108,6 +108,63 @@ pub struct Ctx {
     pub sum: Usage,
     pub first_ts: i64,
     pub last_ts: i64,
+    /// Claude: estimated cost per model counted from this file
+    pub costs: Vec<(String, f64)>,
+    /// Claude: the last `cost-state` line's cost per model (checked by
+    /// `prices::check_logged`), for the whole session with its subagents
+    pub logged: Vec<(String, f64)>,
+    /// Claude: what the logged cost has added to the estimate, per model
+    pub adj: Vec<(String, f64)>,
+    /// `logged` changed and is not yet reconciled
+    pub pending: bool,
+    /// Claude: a session that continues another one (moved to the
+    /// background): its logged cost includes the other session's
+    pub foreign: bool,
+}
+
+/// Add `x` to the entry for `model`.
+pub fn add_to(list: &mut Vec<(String, f64)>, model: &str, x: f64) {
+    match list.iter_mut().find(|(m, _)| m == model) {
+        Some((_, v)) => *v += x,
+        None => list.push((model.to_string(), x)),
+    }
+}
+
+pub fn get_of(list: &[(String, f64)], model: &str) -> f64 {
+    list.iter().find(|(m, _)| m == model).map_or(0.0, |(_, v)| *v)
+}
+
+/// Claude responses counted so far, across all logs (a key's hash -> the
+/// response's time). A forked subagent, a resumed subagent and a session
+/// moved to the background start with a copy of earlier responses (same
+/// message and request ids); those copies are not counted again. Kept for
+/// `SEEN_SECS`.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Seen {
+    pub keys: std::collections::HashMap<u64, i64>,
+}
+
+/// How long a response key is remembered.
+pub const SEEN_SECS: i64 = 7 * 86400;
+
+impl Seen {
+    /// FNV-1a: stable across builds (the keys are saved).
+    pub fn hash(key: &str) -> u64 {
+        key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3))
+    }
+    /// True when `key` was not counted yet (and is now).
+    pub fn first(&mut self, key: &str, ts: i64) -> bool {
+        match self.keys.entry(Self::hash(key)) {
+            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(ts);
+                true
+            }
+        }
+    }
+    pub fn prune(&mut self, before: i64) {
+        self.keys.retain(|_, ts| *ts >= before);
+    }
 }
 
 /// What `parse_line` found besides usage events.
@@ -198,9 +255,10 @@ fn set_if(dst: &mut String, src: &str) {
 }
 
 /// Parse one complete line (without its newline) of a `kind` log.
-pub fn parse_line(kind: Kind, line: &[u8], ctx: &mut Ctx, out: &mut Found) {
+/// `seen` holds the Claude responses counted from every log.
+pub fn parse_line(kind: Kind, line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
     match kind {
-        Kind::Claude => claude(line, ctx, out),
+        Kind::Claude => claude(line, ctx, seen, out),
         Kind::Codex => codex(line, ctx, out),
         Kind::Pi => pi(line, ctx, out),
         Kind::Copilot => copilot(line, ctx, out),
@@ -231,12 +289,29 @@ pub(super) fn push(ctx: &mut Ctx, out: &mut Found, ts: i64, model: &str, u: Usag
 
 /// Claude Code: `~/.claude/projects/<cwd-slug>/<session>.jsonl` and
 /// `.../<session>/subagents/agent-<id>.jsonl`.
-fn claude(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
+///
+/// Cost: each response is estimated from its tokens (`prices`). At exit
+/// Claude Code writes a `cost-state` line with the session's running cost per
+/// model, subagents and calls that leave no response in the log (titles,
+/// summaries, compaction) included. That logged figure is preferred: once the
+/// session's logs are read, the tracker adds to each model's estimate what the
+/// logged cost has beyond it (`Tracker::reconcile`). It never lowers the
+/// estimate: some Claude Code versions logged less than the session's own
+/// responses cost. A session that continues another one (`derived-from`, other
+/// than after /clear or as a subprocess) logs the other session's cost too;
+/// its figure is not used.
+fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
     if has(line, b"\"ai-title\"") || has(line, b"\"custom-title\"") {
         if let Some(v) = parse(line) {
             let custom = text(&v, &["customTitle"]);
             let t = if custom.is_empty() { text(&v, &["aiTitle"]) } else { custom };
             set_if(&mut ctx.title, crate::sys::str_prefix(t, 200));
+        }
+        return;
+    }
+    if has(line, b"\"cost-state\"") || has(line, b"\"derived-from\"") {
+        if let Some(v) = parse(line) {
+            claude_meta(&v, ctx);
         }
         return;
     }
@@ -255,21 +330,26 @@ fn claude(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
     }
     let Some(m) = v.get("message") else { return };
     let Some(u) = m.get("usage") else { return };
+    let ts = time_of(v.get("timestamp")).unwrap_or(0);
     // one response is written as several lines (one per content block)
-    // that all carry the same usage: count it once
+    // that all carry the same usage: count it once, and only in the first
+    // log it is seen in (forks and background sessions copy earlier ones)
     let key = format!("{}/{}", text(m, &["id"]), text(&v, &["requestId"]));
     if key.len() > 1 {
         if ctx.last_ids.contains(&key) {
             return;
         }
+        let first = seen.first(&key, ts);
         ctx.last_ids.push(key);
         if ctx.last_ids.len() > 8 {
             ctx.last_ids.remove(0);
         }
+        if !first {
+            return;
+        }
     }
     let model = text(m, &["model"]);
     let cw = num(u, &["cache_creation_input_tokens"]);
-    let cw_1h = num(u, &["cache_creation", "ephemeral_1h_input_tokens"]).min(cw);
     let mut us = Usage {
         inp: num(u, &["input_tokens"]),
         out: num(u, &["output_tokens"]),
@@ -278,10 +358,53 @@ fn claude(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         reason: num(u, &["output_tokens_details", "thinking_tokens"]),
         cost: None,
     };
-    let fast = text(u, &["speed"]) == "fast";
-    us.cost = prices::estimate(model, &us, cw_1h, fast);
-    let ts = time_of(v.get("timestamp")).unwrap_or(0);
+    let x = prices::Extra {
+        cw_1h: num(u, &["cache_creation", "ephemeral_1h_input_tokens"]).min(cw),
+        fast: text(u, &["speed"]) == "fast",
+        web_searches: num(u, &["server_tool_use", "web_search_requests"]),
+        us_only: text(u, &["inference_geo"]) == "us",
+    };
+    us.cost = prices::estimate_with(model, &us, &x);
+    if let Some(c) = us.cost {
+        add_to(&mut ctx.costs, model, c);
+    }
     push(ctx, out, ts, model, us);
+}
+
+/// `derived-from` and `cost-state` lines of a Claude session log.
+fn claude_meta(v: &Value, ctx: &mut Ctx) {
+    let sid = text(v, &["sessionId"]);
+    match text(v, &["type"]) {
+        "derived-from" => {
+            let other = |s: &Value| text(s, &["id"]) != sid && !matches!(text(s, &["via"]), "clear" | "subprocess");
+            if v.get("sessions").and_then(Value::as_arr).unwrap_or(&[]).iter().any(other) {
+                ctx.foreign = true;
+            }
+        }
+        "cost-state" => {
+            let unknown = matches!(v.get("hasUnknownModelCost"), Some(Value::Bool(true)));
+            if ctx.sub || unknown || sid.is_empty() || (!ctx.session.is_empty() && sid != ctx.session) {
+                return;
+            }
+            let Some(Value::Obj(models)) = v.get("modelUsage") else { return };
+            let mut logged = Vec::new();
+            for (model, mu) in models {
+                let Some(cost) = mu.num_of("costUSD").filter(|c| c.is_finite() && *c >= 0.0) else { continue };
+                let n = |k: &str| num(mu, &[k]);
+                // older lines have no 5m/1h split: their cost stands as logged
+                let t = mu.get("cacheCreationEphemeral1hInputTokens").map(|_| {
+                    [n("inputTokens"), n("outputTokens"), n("cacheReadInputTokens"), n("cacheCreationEphemeral5mInputTokens"), n("cacheCreationEphemeral1hInputTokens")]
+                });
+                logged.push((model.clone(), prices::check_logged(model, t, n("webSearchRequests"), cost)));
+            }
+            set_if(&mut ctx.session, sid);
+            if logged != ctx.logged {
+                ctx.logged = logged;
+                ctx.pending = true;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Codex: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`. Usage comes from
@@ -501,8 +624,29 @@ pub fn ctx_json(c: &Ctx) -> String {
         Some(x) => s += &format!(",\"cost\":{x}"),
         None => s += ",\"cost\":null",
     }
+    for (k, list) in [("costs", &c.costs), ("logged", &c.logged), ("adj", &c.adj)] {
+        if list.is_empty() {
+            continue;
+        }
+        let items: Vec<String> = list.iter().map(|(m, x)| format!("[{},{x}]", q(m))).collect();
+        s += &format!(",\"{k}\":[{}]", items.join(","));
+    }
+    if c.pending {
+        s += ",\"pending\":true";
+    }
+    if c.foreign {
+        s += ",\"foreign\":true";
+    }
     s.push('}');
     s
+}
+
+fn model_list(v: Option<&Value>) -> Vec<(String, f64)> {
+    let pair = |e: &Value| {
+        let p = e.as_arr()?;
+        Some((p.first()?.as_str()?.to_string(), p.get(1)?.as_f64().filter(|x| x.is_finite())?))
+    };
+    v.and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(pair).collect()
 }
 
 pub fn ctx_from_json(text: &str) -> Option<Ctx> {
@@ -532,6 +676,11 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
         sum: Usage { inp: s[0], out: s[1], cache_r: s[2], cache_w: s[3], reason: s[4], cost: v.num_of("cost") },
         first_ts: n("first"),
         last_ts: n("last"),
+        costs: model_list(v.get("costs")),
+        logged: model_list(v.get("logged")),
+        adj: model_list(v.get("adj")),
+        pending: matches!(v.get("pending"), Some(Value::Bool(true))),
+        foreign: matches!(v.get("foreign"), Some(Value::Bool(true))),
     })
 }
 
@@ -540,10 +689,14 @@ mod tests {
     use super::*;
 
     fn run(kind: Kind, lines: &[&str]) -> (Ctx, Found) {
+        run_seen(kind, lines, &mut Seen::default())
+    }
+
+    fn run_seen(kind: Kind, lines: &[&str], seen: &mut Seen) -> (Ctx, Found) {
         let mut ctx = Ctx::default();
         let mut f = Found::default();
         for l in lines {
-            parse_line(kind, l.as_bytes(), &mut ctx, &mut f);
+            parse_line(kind, l.as_bytes(), &mut ctx, seen, &mut f);
         }
         (ctx, f)
     }
@@ -678,8 +831,52 @@ mod tests {
             sum: Usage { inp: 1, out: 2, cache_r: 3, cache_w: 4, reason: 5, cost: Some(0.5) },
             first_ts: 10,
             last_ts: 20,
+            costs: vec![("m".into(), 0.25), ("n \"q\"".into(), 1e-7)],
+            logged: vec![("m".into(), 0.75)],
+            adj: vec![("m".into(), 0.5)],
+            pending: true,
+            foreign: true,
             ..Ctx::default()
         };
         assert_eq!(ctx_from_json(&ctx_json(&c)), Some(c));
+        assert_eq!(ctx_from_json(r#"{"session":"s"}"#).map(|c| (c.costs.len(), c.pending, c.foreign)), Some((0, false, false)));
+    }
+
+    /// A response copied into another log counts once; `cost-state` gives
+    /// the logged cost per model (held to its tokens when they are split by
+    /// cache duration); `derived-from` marks a session that continues
+    /// another one, except after /clear or as a subprocess.
+    #[test]
+    fn claude_seen_cost_state_and_derived_from() {
+        let resp = |sess: &str, id: &str| {
+            format!(r#"{{"type":"assistant","sessionId":"{sess}","isSidechain":false,"timestamp":"2026-12-08T10:00:00Z","requestId":"r{id}","message":{{"id":"m{id}","model":"claude-sonnet-5-5","usage":{{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"server_tool_use":{{"web_search_requests":2}},"inference_geo":"us"}}}}}}"#)
+        };
+        let mut seen = Seen::default();
+        let (ctx, f) = run_seen(Kind::Claude, &[&resp("a", "1")], &mut seen);
+        // $2 input, 2 searches at $0.01, US-only 1.1x
+        assert!((f.events[0].usage.cost.unwrap() - 2.02 * 1.1).abs() < 1e-9);
+        assert_eq!(ctx.costs.len(), 1);
+        let (_, f) = run_seen(Kind::Claude, &[&resp("b", "1"), &resp("b", "2")], &mut seen);
+        assert_eq!(f.events.len(), 1, "the copy of r1/m1 is skipped");
+        assert_eq!(seen.keys.len(), 2);
+
+        let cs = |sess: &str, split: &str, unknown: bool| {
+            format!(r#"{{"type":"cost-state","sessionId":"{sess}","totalCostUSD":9,"modelUsage":{{"claude-opus-5-5":{{"inputTokens":0,"outputTokens":0,"cacheReadInputTokens":0,"cacheCreationInputTokens":1000000{split},"webSearchRequests":0,"costUSD":8}},"x-model":{{"costUSD":1}}}},"hasUnknownModelCost":{unknown}}}"#)
+        };
+        let split = r#","cacheCreationEphemeral5mInputTokens":1000000,"cacheCreationEphemeral1hInputTokens":0"#;
+        let (ctx, _) = run(Kind::Claude, &[&resp("a", "1"), &cs("a", "", false)]);
+        assert!(ctx.pending);
+        assert_eq!(ctx.logged, vec![("claude-opus-5-5".to_string(), 8.0), ("x-model".to_string(), 1.0)]);
+        // 1M 5-minute writes cost $5 on opus 5.5: a log that says $8 is held to $5.10
+        let (ctx, _) = run(Kind::Claude, &[&resp("a", "1"), &cs("a", split, false)]);
+        assert!((ctx.logged[0].1 - 5.1).abs() < 1e-9);
+        for (lines, why) in [(vec![resp("a", "1"), cs("other", "", false)], "another session"), (vec![resp("a", "1"), cs("a", "", true)], "unknown model cost")] {
+            let l: Vec<&str> = lines.iter().map(String::as_str).collect();
+            assert!(!run(Kind::Claude, &l).0.pending, "{why}");
+        }
+        let derived = |via: &str| format!(r#"{{"type":"derived-from","v":1,"sessionId":"a","sessions":[{{"type":"claude_code_session","id":"p","via":"{via}"}},{{"type":"claude_code_session","id":"a","via":"compact"}}]}}"#);
+        for (via, foreign) in [("background", true), ("clear", false), ("subprocess", false)] {
+            assert_eq!(run(Kind::Claude, &[&derived(via)]).0.foreign, foreign, "{via}");
+        }
     }
 }
