@@ -664,7 +664,7 @@ net_panel :: proc(app: ^App, p: ^P, gh: int) {
 		if has_suffix(name, ".tx") do ts_tx = or0(ts_tx) + or0(dir_get(app.dir, name)) * 1024
 	}
 	if ts_rx != nil || ts_tx != nil {
-		line = tprintf("%s  ·  tailscale ▼%s ▲%s", line, human(or0(ts_rx), "/s"), human(or0(ts_tx), "/s"))
+		line = tprintf("%s  ·  %s ▼%s ▲%s", line, vpn_label(), human(or0(ts_rx), "/s"), human(or0(ts_tx), "/s"))
 	}
 	if app_zoomed(app) {
 		line = tprintf("%s  ·  %s → %s (%s)", line, fmt_local(app.z.start)[5:], fmt_local(app.z.end)[5:], string(app.z.tier[:app.z.tlen]))

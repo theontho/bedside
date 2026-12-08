@@ -380,7 +380,7 @@ build_info :: proc(d: ^Daemon) {
 	collector_info(&d.col, &d.info)
 	if p, ok := d.cfg.price_per_kwh.?; ok do buf_string(&d.info, tprintf("price_per_kwh=%s\ncurrency=%s\n", fmt_float(p, -1), d.cfg.currency))
 	buf_string(&d.info, tprintf("baseline_watts=%s\npsu_efficiency=%s\n", fmt_float(d.cfg.baseline_watts, -1), fmt_float(d.cfg.psu_efficiency, -1)))
-	if d.jobs != nil do buf_string(&d.info, "jobs=1\n")
+	buf_string(&d.info, d.jobs != nil ? "jobs=1\n" : "jobs=0\n")
 	buf_string(&d.info, tprintf("procs=%s\n", procs_keys_text(&d.procs)))
 }
 

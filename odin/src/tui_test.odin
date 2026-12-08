@@ -809,3 +809,71 @@ fake_app_for_tests :: proc(mac: bool) -> ^App {return fake_app(mac)}
 fake_panels_for_tests :: proc(app: ^App) {fake_panels(app)}
 sync_tui_lock :: proc() {sync.mutex_lock(&tui_globals)}
 sync_tui_unlock :: proc() {sync.mutex_unlock(&tui_globals)}
+
+@(test)
+test_privacy_2_shows_the_tailnet_traffic_as_vpn :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	sync.mutex_lock(&tui_globals)
+	defer sync.mutex_unlock(&tui_globals)
+	app := fake_app(false)
+	defer tui_privacy = 0
+	// add a tailnet interface beside eno1
+	names := make([dynamic]string, context.temp_allocator)
+	for n in app.dir.names do append(&names, strings.clone(n, context.temp_allocator))
+	append(&names, "n.tailscale0.rx", "n.tailscale0.tx")
+	dir_reset(app.dir, len(names))
+	for nm, i in names {
+		dir_set(app.dir, i, nm, 1)
+		app.dir.vals[i] = i64(10 + (i * 37) % 90)
+	}
+	tracks_sync(app.tracks, app.dir.names)
+	tinfo_set(&app.info, tprintf("%sif.tailscale0=tailscale\n", tinfo_text(&app.info)))
+	scr_resize(&app.scr, 200, 55)
+	for sty in ([2]Tui_Style{.Btop, .Classic}) {
+		app.style = sty
+		for lvl in 0 ..< 3 {
+			tui_privacy = lvl
+			scr_clear(&app.scr)
+			app_draw(app)
+			testing.expect_value(t, screen_has(&app.scr, "tailscale"), lvl < 2)
+			testing.expect_value(t, screen_has(&app.scr, "vpn ▼"), lvl >= 2)
+		}
+	}
+}
+
+@(test)
+test_jobs_view_says_why_there_are_no_jobs :: proc(t: ^testing.T) {
+	context.allocator = runtime.heap_allocator()
+	s: Screen
+	scr_resize(&s, 100, 6)
+	v: Jobs_View
+	jobs_init(&v)
+	v.have = true
+	scr_clear(&s)
+	jobs_draw(&v, &s, "mac", true, false)
+	testing.expect(t, screen_has(&s, "does not track agent-coord jobs (an older version)"))
+	testing.expect(t, !screen_has(&s, "no agent-coord jobs running"))
+	v.off = true
+	scr_clear(&s)
+	jobs_draw(&v, &s, "mac", true, false)
+	testing.expect(t, screen_has(&s, "job tracking is off on this host"))
+	v.off = false
+	scr_clear(&s)
+	jobs_draw(&v, &s, "mac", true, nil)
+	testing.expect(t, screen_has(&s, "loading"))
+	scr_clear(&s)
+	jobs_draw(&v, &s, "gpu-box", true, true)
+	testing.expect(t, screen_has(&s, "no agent-coord jobs running"))
+	// no state.json: agent-coord is not installed (an answer without the key: found)
+	na := `{"live":[],"done":[],"agent_coord":false}`
+	jobs_on_jobs(&v, transmute([]u8)na)
+	scr_clear(&s)
+	jobs_draw(&v, &s, "gpu-box", true, true)
+	testing.expect(t, screen_has(&s, "agent-coord not found on this host"))
+	testing.expect(t, !screen_has(&s, "no agent-coord jobs running"))
+	old := `{"live":[],"done":[]}`
+	jobs_on_jobs(&v, transmute([]u8)old)
+	scr_clear(&s)
+	jobs_draw(&v, &s, "gpu-box", true, true)
+	testing.expect(t, screen_has(&s, "no agent-coord jobs running"))
+}

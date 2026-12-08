@@ -72,6 +72,12 @@ watts_str :: proc(w: f64) -> string {
 	return tprintf("%sW", ff(w, 0))
 }
 
+// The tailnet interface's traffic label: "vpn" at privacy 2, which hides
+// interface names (and so the VPN product).
+vpn_label :: proc() -> string {
+	return tui_privacy >= 2 ? "vpn" : "tailscale"
+}
+
 // real, or "prefix N" when privacy is at least level.
 masked :: proc(level: int, prefix: string, n: int, real: string) -> string {
 	if tui_privacy < level do return real
@@ -1899,10 +1905,12 @@ app_draw :: proc(app: ^App) {
 		}
 		// the daemon advertises job tracking with jobs=1; only judge once
 		// the host's info has arrived
+		// (jobs=0: off in its config)
 		tracked: Maybe(bool)
+		jv, jok := tinfo_get(&app.info, "jobs")
+		app.jobs.off = jok && jv == "0"
 		if _, ok := tinfo_get(&app.info, "host"); ok {
-			_, j := tinfo_get(&app.info, "jobs")
-			tracked = j
+			tracked = jok && jv == "1"
 		}
 		jobs_draw(&app.jobs, s, app_host_name(app), app.conn != nil, tracked)
 		// its footer, when drawn, starts with "j back"

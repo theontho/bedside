@@ -1001,7 +1001,9 @@ tracker_write_json :: proc(t: ^Tracker, out: ^Buf, since: i64) {
 	}
 	buf_string(out, "],\"done\":[")
 	if since > 0 do append_summaries(t.jobs_dir, since, out)
-	buf_string(out, "]}")
+	// agent-coord is optional: say whether its state file exists
+	_, found := mtime_ns(tprintf("%s/state.json", t.cfg.agent_coord_dir))
+	buf_string(out, found ? "],\"agent_coord\":true}" : "],\"agent_coord\":false}")
 }
 
 // Series of one job (by lease id or unit) as a query result.
