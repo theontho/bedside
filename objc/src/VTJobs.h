@@ -7,6 +7,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+// job tracking is off in the daemon's config
+#define VT_JOBS_MSG_OFF "job tracking is off on this host (jobs = false in its vitals config)"
+// the daemon predates job tracking on this OS (no `jobs` info key)
+#define VT_JOBS_MSG_OLD "this host's vitals daemon does not track agent-coord jobs (an older version)"
+// no agent-coord state on the host: agent-coord is optional
+#define VT_JOBS_MSG_NO_AGENT_COORD "agent-coord not found on this host (no state.json): no jobs to track"
+
 #define VT_JOBS_INTERVAL 2
 #define VT_JOBS_BLOCK_SLOTS 150
 #define VT_JOBS_NSERIES 11

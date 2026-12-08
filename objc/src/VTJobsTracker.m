@@ -1162,7 +1162,10 @@ static NSString *tree_unit(VTLinuxLease *l) {
     }
     [out vt_cstr:"],\"done\":["];
     if (since > 0) VTAppendSummaries(_jobsDir, since, out);
-    [out vt_cstr:"]}"];
+    // agent-coord is optional: say whether its state file exists
+    struct stat st;
+    BOOL found = stat([_cfg.agentCoordDir stringByAppendingPathComponent:@"state.json"].fileSystemRepresentation, &st) == 0;
+    [out vt_cstr:found ? "],\"agent_coord\":true}" : "],\"agent_coord\":false}"];
 }
 
 // Like Zig, an unknown key still gives a (empty) result rather than nil.

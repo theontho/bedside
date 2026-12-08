@@ -72,6 +72,9 @@ void fmt_local(char *buf, size_t cap, int64_t t);  // YYYY-MM-DD HH:MM
 // CPU/GPU models, interface, disk and volume names.
 extern int vt_privacy;
 // `real`, or "prefix N" when the privacy level is at least `level`.
+// the tailnet interface's traffic label: "vpn" at privacy 2, which hides
+// interface names (and so the VPN product)
+const char *vpn_label(void);
 const char *masked(char *buf, size_t cap, int level, const char *prefix, size_t n, const char *real);
 
 // ------------------------------------------------------------ name index

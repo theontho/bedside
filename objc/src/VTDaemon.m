@@ -323,7 +323,7 @@ void VTClientConsume(VTClient *c, size_t size) {
     [_col appendInfo:b];
     if (_cfg.hasPrice) [b appendFormat:@"price_per_kwh=%@\ncurrency=%@\n", VTZig(_cfg.pricePerKwh, -1), _cfg.currency];
     [b appendFormat:@"baseline_watts=%@\npsu_efficiency=%@\n", VTZig(_cfg.baselineWatts, -1), VTZig(_cfg.psuEfficiency, -1)];
-    if (_jobs) [b appendString:@"jobs=1\n"];
+    [b appendString:_jobs ? @"jobs=1\n" : @"jobs=0\n"];
     char kb[64];
     pscanner_keys_text(_procs, kb, sizeof kb);
     [b appendFormat:@"procs=%s\n", kb];

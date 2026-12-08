@@ -468,6 +468,42 @@ TEST(tui_host_switch_never_shows_old_hosts_data) {
     app->conn = nil;
 }
 
+TEST(tui_privacy_2_shows_the_tailnet_traffic_as_vpn) {
+    VTTuiApp *app = fake_app(false);
+    // add a tailnet interface beside eno1
+    VTDir *d = app->dir;
+    size_t n = d->n;
+    char **names = calloc(n + 2, sizeof *names);
+    for (size_t i = 0; i < n; i++) names[i] = strdup(d->names[i]);
+    names[n] = strdup("n.tailscale0.rx");
+    names[n + 1] = strdup("n.tailscale0.tx");
+    [d reset:n + 2];
+    for (size_t i = 0; i < n + 2; i++) {
+        [d set:i name:names[i] length:strlen(names[i]) scale:1];
+        d->vals[i] = (int64_t)(10 + (i * 37) % 90);
+        free(names[i]);
+    }
+    free(names);
+    [d index];
+    [app->tracks sync:d];
+    const char *info = "host=gpu-box\nos=linux\njobs=1\ncpu=Ryzen 5 5600X 6-Core\ncores=12\nboot=1700000000\ngpu.g0=RTX 3090\n"
+                       "if.eno1=ether\naddr.eno1=192.168.1.5\nfs.root.dev=nvme0n1\nfs.models.dev=sda\nif.tailscale0=tailscale\n";
+    [app->info setBytes:info length:strlen(info)];
+    [app->scr resizeWidth:200 height:55];
+    for (int sty = 0; sty < 2; sty++) {
+        app->style = sty ? STYLE_CLASSIC : STYLE_BTOP;
+        for (int lvl = 0; lvl < 3; lvl++) {
+            vt_privacy = lvl;
+            app->layout.valid = false;
+            [app->scr clear];
+            [app draw];
+            CHECK([app->scr contains:@"tailscale"] == (lvl < 2));
+            CHECK([app->scr contains:@"vpn ▼"] == (lvl >= 2));
+        }
+    }
+    vt_privacy = 0;
+}
+
 TEST(tui_privacy_modes_hide_names_then_hardware) {
     VTTuiApp *app = fake_app(false);
     for (int sty = 0; sty < 2; sty++) {
@@ -662,14 +698,26 @@ TEST(tui_jobs_untracked_host_says_so) {
     const char js[] = "{\"live\":[],\"done\":[]}";
     [v onJobs:(const uint8_t *)js length:sizeof js - 1];
     [v draw:s host:"mac" connected:YES tracked:0];
-    CHECK([s contains:@"does not track agent-coord jobs"]);
+    CHECK([s contains:@"does not track agent-coord jobs (an older version)"]);
     CHECK(![s contains:@"no agent-coord jobs running"]);
+    v->off = YES;
+    [s clear];
+    [v draw:s host:"mac" connected:YES tracked:0];
+    CHECK([s contains:@"job tracking is off on this host"]);
+    v->off = NO;
     [s clear];
     [v draw:s host:"mac" connected:YES tracked:-1];
     CHECK([s contains:@"loading"]);
     [s clear];
     [v draw:s host:"gpu-box" connected:YES tracked:1];
     CHECK([s contains:@"no agent-coord jobs running"]);
+    // no state.json: agent-coord is not installed (an answer without the key: found)
+    const char na[] = "{\"live\":[],\"done\":[],\"agent_coord\":false}";
+    [v onJobs:(const uint8_t *)na length:sizeof na - 1];
+    [s clear];
+    [v draw:s host:"gpu-box" connected:YES tracked:1];
+    CHECK([s contains:@"agent-coord not found on this host"]);
+    CHECK(![s contains:@"no agent-coord jobs running"]);
 }
 
 // Regression (hostile-daemon json-bomb on Linux): a 100 000-deep "J" reply

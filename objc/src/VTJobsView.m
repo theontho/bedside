@@ -2,6 +2,7 @@
 #import "VTJobsView.h"
 
 #import "VTJSON.h"
+#import "VTJobs.h"
 #import "VTTuiApp.h"
 
 #include <time.h>
@@ -122,6 +123,8 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
 - (void)parse:(NSData *)payload {
     id val = payload.length && VTJSONDepthOK(payload) ? [NSJSONSerialization JSONObjectWithData:payload options:0 error:NULL] : nil;
     if (![val isKindOfClass:[NSDictionary class]]) return;
+    id ac = val[@"agent_coord"];
+    noAgentCoord = [ac isKindOfClass:[NSNumber class]] && ![ac boolValue];
     NSMutableArray *live = fill(val[@"live"]), *done = fill(val[@"done"]);
     sort_desc(done, end_key);
     sort_desc(live, watts_key);
@@ -183,7 +186,7 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
         return;
     }
     if (tracked == 0) {
-        scr_text(s, 0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", st_dim(), s->w);
+        scr_text(s, 0, y + 1, off ? VT_JOBS_MSG_OFF : VT_JOBS_MSG_OLD, st_dim(), s->w);
         return;
     }
     if (!_have) {
@@ -196,7 +199,7 @@ static const char *row_name(VTJobsViewRow *r) { return r.label.length ? r.label.
     scr_text(s, 2, y, fmtb(hb, sizeof hb, " running %zu ", (size_t)_live.count), st_bold(), w);
     y++;
     if (_live.count == 0) {
-        scr_text(s, 0, y, "no agent-coord jobs running", st_dim(), w);
+        scr_text(s, 0, y, noAgentCoord ? VT_JOBS_MSG_NO_AGENT_COORD : "no agent-coord jobs running", st_dim(), w);
         y++;
     }
     size_t name_w = w / 4 < 28 ? w / 4 : 28;
