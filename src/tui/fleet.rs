@@ -1153,8 +1153,8 @@ mod tests {
     fn fleet_hides_a_host_that_reports_the_same_name_as_an_earlier_one() {
         let hs = hosts(&[("local", "/x"), ("mac", "/y")]);
         let mut f = Fleet::new(&hs);
-        f.hosts[0].info.set(b"host=MacBookPro\n");
-        f.hosts[1].info.set(b"host=MacBookPro\n");
+        f.hosts[0].info.set(b"host=mac\n");
+        f.hosts[1].info.set(b"host=mac\n");
         f.mark_dups();
         assert!(!f.hosts[0].dup && f.hosts[1].dup);
     }
@@ -1186,7 +1186,7 @@ mod tests {
         // regression (RC3, Zig): the later entry's info arriving first left
         // both shown; a hidden host also drops its reconnect
         let hs = hosts(&[("local", "/x"), ("mac", "/y"), ("other", "/z")]);
-        let names: [&[u8]; 3] = [b"host=MacBookPro\n", b"host=MacBookPro\n", b"host=gpu-box\n"];
+        let names: [&[u8]; 3] = [b"host=mac\n", b"host=mac\n", b"host=gpu-box\n"];
         for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]] {
             let mut f = Fleet::new(&hs);
             let mut peers = Vec::new();
