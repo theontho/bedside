@@ -31,7 +31,7 @@ bool ProcTree::walk(const std::vector<ProcEntry>& procs, int32_t root, uint64_t 
     auto re = std::find_if(procs.begin(), procs.end(), [&](const ProcEntry& p) { return p.pid == root; });
     if (re == procs.end() || re->start_us != root_start_us) return false;
     next_.clear();
-    next_.push_back({.pid = re->pid, .ppid = re->ppid, .start_us = re->start_us});
+    next_.push_back({.pid = re->pid, .ppid = re->ppid, .start_us = re->start_us, .use = {}});
     // breadth of the walk: members are appended in visit order
     for (size_t k = 0; k < next_.size(); k++) {
         int32_t pid = next_[k].pid;
@@ -40,7 +40,7 @@ bool ProcTree::walk(const std::vector<ProcEntry>& procs, int32_t root, uint64_t 
         for (; it != procs.end() && it->ppid == pid; ++it) {
             if (it->pid == pid || it->pid <= 0) continue;
             if (next_.size() >= kTreeMaxMembers) break;
-            next_.push_back({.pid = it->pid, .ppid = it->ppid, .start_us = it->start_us});
+            next_.push_back({.pid = it->pid, .ppid = it->ppid, .start_us = it->start_us, .use = {}});
         }
     }
     std::sort(next_.begin(), next_.end(), [](const Member& a, const Member& b) { return a.pid < b.pid; });

@@ -20,8 +20,8 @@
 #import "VTJSON.h"
 #import "linux/VTLinuxParse.h" // portable parsers; macOS builds it too (Makefile)
 #ifdef __linux__
-#import "VTCollectLinux.h"
-#import "VTLinuxSys.h"
+#import "linux/VTCollectLinux.h"
+#import "linux/VTLinuxSys.h"
 #else
 #include <libproc.h>
 #include <mach/mach_time.h>
