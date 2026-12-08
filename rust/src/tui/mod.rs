@@ -2166,10 +2166,11 @@ impl State<'_> {
                 s.text(0, 2, &lm, Style::DIM, s.w);
                 return;
             }
-            // the daemon advertises job tracking with jobs=1 (Linux cgroups
-            // only); only judge once the host's info has arrived
+            // the daemon advertises job tracking with jobs=1 (Linux and
+            // macOS); only judge once the host's info has arrived
             let tracked = self.info.get("host").map(|_| self.info.get("jobs").is_some());
-            self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur);
+            let macos = self.info.get("os") == Some("macos");
+            self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
             // its footer, when drawn, starts with "j back"
             if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("j back".chars()) {
                 self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'j'));
