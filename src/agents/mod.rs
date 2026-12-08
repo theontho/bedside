@@ -1,0 +1,1065 @@
+//! Coding agents: live sessions, token usage and cost, from the logs the
+//! agents already write (one adapter per format, see `parse`).
+//!
+//! The daemon calls `Tracker::tick` every sample. Every `scan_secs` (5 s) a
+//! pass stats the logs that changed recently (every log at least once a
+//! minute), reads only what was appended (bounded per pass) and turns usage
+//! into per-minute token series and a per-day table. Log directories are
+//! listed again every 30 s, and only when their mtime changed. Running
+//! agent processes are only looked at when a client asks for the live
+//! session list (`g`). Nothing here needs a provider login: only files on
+//! disk are read, and never the credential files next to them.
+pub mod parse;
+pub mod prices;
+pub mod procs;
+pub mod report;
+pub mod tail;
+
+use crate::json;
+use crate::series::{Registry, Sample};
+use crate::sys;
+use parse::{Found, Kind, KINDS, Limit, NKINDS, Usage};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use tail::Tail;
+
+/// A log written to in this window keeps being stat'ed every pass.
+const HOT_SECS: i64 = 900;
+/// Other logs are stat'ed about once a minute (a resumed session).
+const COLD_STAT_SECS: i64 = 60;
+const DISCOVER_SECS: i64 = 30;
+/// A session whose log was written in the last 5 minutes is active (`ses.*`).
+pub const ACTIVE_SECS: i64 = 300;
+/// ... and working when written in the last 30 s (or its processes are busy).
+const WORKING_SECS: i64 = 30;
+/// Usage dated more than this before the pass is history only: it goes to
+/// the per-day table, not to the per-minute series.
+const LIVE_LAG_SECS: i64 = 600;
+const SAVE_SECS: i64 = 300;
+pub const STATE_FILE: &str = "state";
+
+/// The token series of one kind (and of the host totals): tokens per minute
+/// (scale 1) and the cost in USD per hour (scale 1000).
+pub const TOK_FIELDS: [&str; 6] = ["in", "out", "cache_r", "cache_w", "reason", "cost"];
+pub const COST_SCALE: u32 = 1000;
+
+pub struct Opts {
+    pub home: PathBuf,
+    /// overrides for ~/.claude and ~/.codex ($CLAUDE_CONFIG_DIR, $CODEX_HOME)
+    pub claude_dir: Option<PathBuf>,
+    pub codex_dir: Option<PathBuf>,
+    /// where the state file lives (<data>/agents)
+    pub dir: PathBuf,
+    pub retention: i64,
+    pub scan_secs: i64,
+    pub read_per_pass: usize,
+}
+
+impl Opts {
+    pub fn from_config(cfg: &crate::config::Config) -> Opts {
+        let env = |k: &str| sys::getenv(k).map(PathBuf::from);
+        Opts {
+            home: PathBuf::from(sys::home()),
+            claude_dir: env("CLAUDE_CONFIG_DIR"),
+            codex_dir: env("CODEX_HOME"),
+            dir: cfg.data_dir.join("agents"),
+            retention: cfg.agents_retention,
+            scan_secs: cfg.agents_scan.max(1),
+            read_per_pass: cfg.agents_read_kib.max(64) * 1024,
+        }
+    }
+}
+
+/// Where each kind's logs are: a base directory and path patterns below it
+/// (directory names or `*`, then a file glob).
+pub fn roots(o: &Opts) -> Vec<(Kind, PathBuf, &'static [&'static str])> {
+    let h = &o.home;
+    let claude = o.claude_dir.clone().unwrap_or_else(|| h.join(".claude"));
+    let codex = o.codex_dir.clone().unwrap_or_else(|| h.join(".codex"));
+    vec![
+        (Kind::Claude, claude.join("projects"), &["*", "*.jsonl"]),
+        (Kind::Claude, claude.join("projects"), &["*", "*", "subagents", "*.jsonl"]),
+        (Kind::Claude, h.join(".config/claude/projects"), &["*", "*.jsonl"]),
+        (Kind::Claude, h.join(".config/claude/projects"), &["*", "*", "subagents", "*.jsonl"]),
+        (Kind::Codex, codex.join("sessions"), &["*", "*", "*", "rollout-*.jsonl"]),
+        (Kind::Pi, h.join(".pi/agent/sessions"), &["*", "*.jsonl"]),
+        (Kind::Pi, h.join(".omp/agent/sessions"), &["*", "*.jsonl"]),
+        (Kind::Pi, h.join(".omp/agent/sessions"), &["*", "*", "*.jsonl"]),
+        (Kind::Copilot, h.join(".copilot/session-state"), &["*", "events.jsonl"]),
+        (Kind::Agy, h.join(".gemini/antigravity-cli/brain"), &["*", ".system_generated", "logs", "transcript_full.jsonl"]),
+    ]
+}
+
+/// One row of the per-day table: a local day, kind, model and repository.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct DayRow {
+    pub u: Usage,
+    pub reqs: u64,
+    pub sessions: u64,
+    pub active_min: u64,
+}
+
+type DayKey = (String, Kind, String, String);
+
+#[derive(Default)]
+struct DirEnt {
+    mtime_ns: i128,
+    dirs: Vec<String>,
+    files: Vec<String>,
+    seen: bool,
+}
+
+/// Per-kind series ids, registered when the kind first shows activity.
+#[derive(Clone, Copy)]
+struct Ids {
+    tok: [u32; 6],
+    ses: u32,
+}
+
+pub struct Tracker {
+    o: Opts,
+    files: Vec<Tail>,
+    index: HashMap<PathBuf, usize>,
+    dirs: HashMap<PathBuf, DirEnt>,
+    start_t: i64,
+    last_pass_t: i64,
+    next_discover: i64,
+    last_save_t: i64,
+    dirty: bool,
+    loaded: bool,
+    /// usage counted into the series this pass, and the rates it gives
+    acc: [Usage; NKINDS],
+    rates: [[f64; 6]; NKINDS],
+    ses: [u32; NKINDS],
+    ids: [Option<Ids>; NKINDS],
+    tot_ids: Option<(Ids, u32)>,
+    lim_ids: HashMap<String, u32>,
+    pub days: BTreeMap<DayKey, DayRow>,
+    pub limits: Vec<(Kind, Limit)>,
+    /// tokens per minute of the last hour, all kinds (minute, tokens)
+    spark: Vec<(i64, u64)>,
+    repos: HashMap<String, (String, String)>,
+    buf: Vec<u8>,
+    /// live list: the last process scan, and CPU times for rates
+    procs_at_ns: u64,
+    procs: Vec<procs::Agent>,
+    cpu_prev: HashMap<(i32, u64), (u64, u64)>,
+    cpu_pct: HashMap<(i32, u64), f64>,
+    /// cost accounting of the last passes (bench and tests)
+    pub pass_ns: u64,
+    pub bytes_read: u64,
+    pub passes: u64,
+}
+
+fn local_day(ts: i64) -> String {
+    let tm = sys::local_tm(ts);
+    format!("{:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday)
+}
+
+/// The repository of a working directory: its git root, or for a linked
+/// worktree the main repository and the worktree's name.
+pub fn git_root(cwd: &str) -> (String, String) {
+    if cwd.is_empty() {
+        return (String::new(), String::new());
+    }
+    let mut p = Path::new(cwd);
+    for _ in 0..40 {
+        let g = p.join(".git");
+        if let Ok(m) = std::fs::symlink_metadata(&g) {
+            if m.is_dir() {
+                return (p.to_string_lossy().into_owned(), String::new());
+            }
+            let wt = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Some(txt) = sys::read_small(&g)
+                && let Some(gd) = txt.trim().strip_prefix("gitdir:")
+                && let Some((main, _)) = gd.trim().split_once("/.git/worktrees/")
+            {
+                return (main.to_string(), wt);
+            }
+            return (p.to_string_lossy().into_owned(), String::new());
+        }
+        match p.parent() {
+            Some(q) if q != p => p = q,
+            _ => break,
+        }
+    }
+    (cwd.to_string(), String::new())
+}
+
+/// The last path component ("" stays "").
+pub fn base(p: &str) -> &str {
+    let t = p.trim_end_matches('/');
+    t.rsplit('/').next().unwrap_or(t)
+}
+
+fn q(s: &str) -> String {
+    json::quote(s)
+}
+
+fn usage_json(o: &mut String, u: &Usage) {
+    let _ = write!(o, "\"in\":{},\"out\":{},\"cache_r\":{},\"cache_w\":{},\"reason\":{},\"tok\":{},\"cost\":", u.inp, u.out, u.cache_r, u.cache_w, u.reason, u.tokens());
+    match u.cost {
+        Some(c) => {
+            let _ = write!(o, "{:.4}", sys::zf(c));
+        }
+        None => o.push_str("null"),
+    }
+}
+
+impl Tracker {
+    pub fn new(o: Opts) -> Tracker {
+        let now = sys::now();
+        let mut t = Tracker {
+            o,
+            files: Vec::new(),
+            index: HashMap::new(),
+            dirs: HashMap::new(),
+            start_t: now,
+            last_pass_t: 0,
+            next_discover: 0,
+            last_save_t: now,
+            dirty: false,
+            loaded: false,
+            acc: Default::default(),
+            rates: [[0.0; 6]; NKINDS],
+            ses: [0; NKINDS],
+            ids: [None; NKINDS],
+            tot_ids: None,
+            lim_ids: HashMap::new(),
+            days: BTreeMap::new(),
+            limits: Vec::new(),
+            spark: Vec::new(),
+            repos: HashMap::new(),
+            buf: Vec::new(),
+            procs_at_ns: 0,
+            procs: Vec::new(),
+            cpu_prev: HashMap::new(),
+            cpu_pct: HashMap::new(),
+            pass_ns: 0,
+            bytes_read: 0,
+            passes: 0,
+        };
+        t.load();
+        t
+    }
+
+    /// Kinds that have logs on this host (the info key `agents`).
+    pub fn kinds_present(&self) -> Vec<Kind> {
+        let mut k: Vec<Kind> = self.files.iter().filter_map(|f| f.kind).collect();
+        k.sort();
+        k.dedup();
+        k
+    }
+
+    fn repo_of(&mut self, cwd: &str) -> (String, String) {
+        if let Some(r) = self.repos.get(cwd) {
+            return r.clone();
+        }
+        let r = git_root(cwd);
+        if self.repos.len() > 4096 {
+            self.repos.clear();
+        }
+        self.repos.insert(cwd.to_string(), r.clone());
+        r
+    }
+
+    // ------------------------------------------------------------ discovery
+
+    /// List a directory (cached while its mtime stays the same).
+    fn list(&mut self, p: &Path) -> Option<&DirEnt> {
+        let m = std::fs::metadata(p).ok()?;
+        if !m.is_dir() {
+            return None;
+        }
+        use std::os::unix::fs::MetadataExt;
+        let mt = m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128;
+        let stale = self.dirs.get(p).is_none_or(|d| d.mtime_ns != mt);
+        if stale {
+            let mut e = DirEnt { mtime_ns: mt, ..DirEnt::default() };
+            if let Ok(rd) = std::fs::read_dir(p) {
+                for x in rd.flatten() {
+                    let Ok(name) = x.file_name().into_string() else { continue };
+                    match x.file_type() {
+                        Ok(ft) if ft.is_dir() => e.dirs.push(name),
+                        Ok(ft) if ft.is_file() => e.files.push(name),
+                        _ => {}
+                    }
+                }
+            }
+            self.dirs.insert(p.to_path_buf(), e);
+        }
+        let d = self.dirs.get_mut(p)?;
+        d.seen = true;
+        Some(d)
+    }
+
+    fn walk(&mut self, dir: &Path, pat: &[&str], out: &mut Vec<PathBuf>) {
+        let Some((seg, rest)) = pat.split_first() else { return };
+        let Some(ent) = self.list(dir) else { return };
+        if rest.is_empty() {
+            for f in &ent.files {
+                if crate::series::glob_match(seg.as_bytes(), f.as_bytes()) {
+                    out.push(dir.join(f));
+                }
+            }
+            return;
+        }
+        let subs: Vec<String> = if *seg == "*" {
+            ent.dirs.iter().filter(|d| !d.starts_with('.')).cloned().collect()
+        } else {
+            ent.dirs.iter().filter(|d| d == seg).cloned().collect()
+        };
+        for s in subs {
+            self.walk(&dir.join(s), rest, out);
+        }
+    }
+
+    fn discover(&mut self, now: i64) {
+        for d in self.dirs.values_mut() {
+            d.seen = false;
+        }
+        let mut found: Vec<(Kind, PathBuf)> = Vec::new();
+        for (kind, base, pat) in roots(&self.o) {
+            let mut v = Vec::new();
+            self.walk(&base, pat, &mut v);
+            found.extend(v.into_iter().map(|p| (kind, p)));
+        }
+        self.dirs.retain(|_, d| d.seen);
+        for f in &mut self.files {
+            f.gone = true;
+        }
+        for (kind, p) in found {
+            if let Some(&i) = self.index.get(&p) {
+                self.files[i].gone = false;
+                continue;
+            }
+            let mut t = Tail::new(p.clone(), kind);
+            // first sight of a log older than the retention: only what is
+            // appended from now on counts
+            if let Ok(m) = std::fs::metadata(&p) {
+                use std::os::unix::fs::MetadataExt;
+                if m.mtime() < now - self.o.retention {
+                    t.dev = m.dev();
+                    t.ino = m.ino();
+                    t.off = m.len();
+                    t.size = m.len();
+                    t.mtime = m.mtime();
+                    t.next_stat = now + COLD_STAT_SECS;
+                    self.dirty = true;
+                }
+            }
+            self.index.insert(p, self.files.len());
+            self.files.push(t);
+        }
+        // forget logs that were deleted
+        if self.files.iter().any(|f| f.gone) {
+            self.files.retain(|f| !f.gone);
+            self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+            self.dirty = true;
+        }
+    }
+
+    // ------------------------------------------------------------ passes
+
+    /// Called every sample: a pass when due, then the series values.
+    pub fn tick(&mut self, t: i64, reg: &mut Registry, s: &mut Sample) {
+        if self.last_pass_t == 0 || t - self.last_pass_t >= self.o.scan_secs {
+            self.pass(t);
+        }
+        self.set_series(t, reg, s);
+    }
+
+    pub fn pass(&mut self, t: i64) {
+        let t0 = sys::mono_ns();
+        if t >= self.next_discover {
+            self.discover(t);
+            self.next_discover = t + DISCOVER_SECS;
+        }
+        let mut todo: Vec<usize> = Vec::new();
+        for (i, f) in self.files.iter_mut().enumerate() {
+            let hot = f.mtime >= t - HOT_SECS || f.off < f.size || f.skipping;
+            if !hot && f.next_stat > t {
+                continue;
+            }
+            if !hot {
+                // spread the cold stats over the minute
+                f.next_stat = t + COLD_STAT_SECS + (i % 12) as i64 * 5 - 30;
+            }
+            if let Ok(true) = f.changed() {
+                todo.push(i);
+            }
+        }
+        // newest first: a backlog (first start, or after a pause) does not
+        // hold up the sessions that are running
+        todo.sort_by_key(|&i| std::cmp::Reverse(self.files[i].mtime));
+        let mut budget = self.o.read_per_pass;
+        let mut buf = std::mem::take(&mut self.buf);
+        for i in todo {
+            if budget == 0 {
+                break;
+            }
+            let kind = self.files[i].kind.unwrap_or(Kind::Claude);
+            let mut found = Found::default();
+            let res = self.files[i].read_new(&mut budget, &mut buf, |line, ctx| parse::parse_line(kind, line, ctx, &mut found));
+            if let Ok(nb) = res {
+                self.bytes_read += nb;
+                if nb > 0 {
+                    self.dirty = true;
+                }
+            }
+            self.account(i, kind, found, t);
+        }
+        buf.clear();
+        if buf.capacity() > 4 * tail::CHUNK {
+            buf = Vec::new();
+        }
+        self.buf = buf;
+        // rates over the time since the last pass (each tick until the next
+        // pass carries them, so the stored minutes add up to the tokens)
+        let dt = if self.last_pass_t == 0 { self.o.scan_secs } else { (t - self.last_pass_t).max(1) } as f64;
+        for k in 0..NKINDS {
+            let a = &self.acc[k];
+            self.rates[k] = [
+                a.inp as f64 * 60.0 / dt,
+                a.out as f64 * 60.0 / dt,
+                a.cache_r as f64 * 60.0 / dt,
+                a.cache_w as f64 * 60.0 / dt,
+                a.reason as f64 * 60.0 / dt,
+                a.cost.unwrap_or(0.0) * 3600.0 / dt,
+            ];
+            self.acc[k] = Usage::default();
+        }
+        // active sessions: a main log written in the last 5 minutes
+        let mut seen: Vec<(Kind, &str)> = Vec::new();
+        for f in &self.files {
+            if f.ctx.sub || f.mtime < t - ACTIVE_SECS {
+                continue;
+            }
+            let Some(k) = f.kind else { continue };
+            let key = if f.ctx.session.is_empty() { f.path.to_str().unwrap_or("") } else { f.ctx.session.as_str() };
+            if !seen.iter().any(|(sk, s)| *sk == k && *s == key) {
+                seen.push((k, key));
+            }
+        }
+        self.ses = [0; NKINDS];
+        for (k, _) in seen {
+            self.ses[k as usize] += 1;
+        }
+        self.spark.retain(|(m, _)| *m > t / 60 - 60);
+        if self.dirty && t - self.last_save_t >= SAVE_SECS {
+            self.save(t);
+        }
+        self.last_pass_t = t;
+        self.passes += 1;
+        self.pass_ns = sys::mono_ns() - t0;
+    }
+
+    fn account(&mut self, i: usize, kind: Kind, found: Found, t: i64) {
+        let (cwd, sub, mtime) = {
+            let f = &self.files[i];
+            (f.ctx.cwd.clone(), f.ctx.sub, f.mtime)
+        };
+        let repo = if found.events.is_empty() { String::new() } else { self.repo_of(&cwd).0 };
+        let cutoff = t - self.o.retention;
+        for ev in found.events {
+            let ts = if ev.ts > 0 { ev.ts } else { mtime };
+            let tok = ev.usage.tokens();
+            if ts >= self.start_t - 1 && ts > t - LIVE_LAG_SECS {
+                self.acc[kind as usize].add(&ev.usage);
+                let f = &mut self.files[i];
+                f.recent.push((ts, tok));
+                if f.recent.len() > 256 {
+                    f.recent.drain(..128);
+                }
+                match self.spark.last_mut() {
+                    Some((m, v)) if *m == t / 60 => *v += tok,
+                    _ => self.spark.push((t / 60, tok)),
+                }
+            }
+            if ts < cutoff {
+                continue;
+            }
+            let day = local_day(ts);
+            let f = &mut self.files[i];
+            let new_session = !sub && f.last_day != day;
+            if new_session {
+                f.last_day = day.clone();
+            }
+            let new_min = ts / 60 != f.last_min;
+            f.last_min = ts / 60;
+            let row = self.days.entry((day, kind, ev.model, repo.clone())).or_default();
+            row.u.add(&ev.usage);
+            row.reqs += 1;
+            row.sessions += new_session as u64;
+            row.active_min += new_min as u64;
+        }
+        for l in found.limits {
+            match self.limits.iter_mut().find(|(k, x)| *k == kind && x.name == l.name) {
+                Some((_, x)) if x.ts <= l.ts => *x = l,
+                Some(_) => {}
+                None => self.limits.push((kind, l)),
+            }
+        }
+    }
+
+    fn set_series(&mut self, now: i64, reg: &mut Registry, s: &mut Sample) {
+        let tok_ids = |reg: &mut Registry, pre: &str| -> Ids {
+            let mut tok = [0u32; 6];
+            for (j, f) in TOK_FIELDS.iter().enumerate() {
+                tok[j] = reg.add(&format!("{pre}{f}"), if j == 5 { COST_SCALE } else { 1 });
+            }
+            Ids { tok, ses: 0 }
+        };
+        for k in KINDS {
+            let ki = k as usize;
+            if self.ids[ki].is_none() && (self.ses[ki] > 0 || self.rates[ki].iter().any(|&r| r > 0.0)) {
+                let mut ids = tok_ids(reg, &format!("tok.{}.", k.name()));
+                ids.ses = reg.add(&format!("ses.{}", k.name()), 1);
+                self.ids[ki] = Some(ids);
+            }
+        }
+        if self.tot_ids.is_none() && self.ids.iter().any(Option::is_some) {
+            let ids = tok_ids(reg, "tok.");
+            let ses = reg.add("ses", 1);
+            self.tot_ids = Some((ids, ses));
+        }
+        let mut tot = [0.0; 6];
+        let mut ses = 0;
+        let mut any_cost = false;
+        for k in KINDS {
+            let ki = k as usize;
+            let Some(ids) = self.ids[ki] else { continue };
+            let cost_known = self.rates[ki][5] != 0.0 || self.cost_known(k);
+            for (j, t) in tot.iter_mut().enumerate() {
+                // no cost series for a kind whose cost is never known
+                if j == 5 && !cost_known {
+                    continue;
+                }
+                s.set_f(ids.tok[j], if j == 5 { COST_SCALE } else { 1 }, self.rates[ki][j]);
+                *t += self.rates[ki][j];
+                any_cost |= j == 5;
+            }
+            s.set(ids.ses, self.ses[ki] as i64);
+            ses += self.ses[ki];
+        }
+        if let Some((ids, sid)) = self.tot_ids {
+            for (j, t) in tot.iter().enumerate() {
+                if j == 5 && !any_cost {
+                    continue;
+                }
+                s.set_f(ids.tok[j], if j == 5 { COST_SCALE } else { 1 }, *t);
+            }
+            s.set(sid, ses as i64);
+        }
+        for (k, l) in self.limits.iter().filter(|(_, l)| l.current(now)) {
+            let name = format!("lim.{}.{}", k.name(), l.name);
+            let id = match self.lim_ids.get(&name) {
+                Some(&id) => id,
+                None => {
+                    let id = reg.add(&name, 10);
+                    self.lim_ids.insert(name, id);
+                    id
+                }
+            };
+            s.set_f(id, 10, l.used_pct);
+        }
+    }
+
+    /// Whether this kind's logs give a cost (or the price table knows its
+    /// models): Copilot never does.
+    fn cost_known(&self, k: Kind) -> bool {
+        k != Kind::Copilot && self.files.iter().any(|f| f.kind == Some(k) && f.ctx.sum.cost.is_some())
+    }
+
+    // ------------------------------------------------------------ live list
+
+    /// The JSON answer to `g`: live sessions, today's totals per kind, plan
+    /// limits, the last hour's tokens per minute and (since > 0) the per-day
+    /// table from that time. `details`: session ids, paths, branches and
+    /// titles are included (the Unix socket, or `agent_details = "all"`).
+    pub fn write_json(&mut self, out: &mut String, now: i64, since: i64, details: bool) {
+        self.refresh_procs();
+        let live = self.live(now);
+        out.push_str("{\"t\":");
+        let _ = write!(out, "{now},\"details\":{details},\"kinds\":[");
+        for (i, k) in self.kinds_present().iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&q(k.name()));
+        }
+        out.push_str("],\"live\":[");
+        for (i, s) in live.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            s.json(out, details);
+        }
+        out.push_str("],\"today\":[");
+        let today = local_day(now);
+        let mut per: BTreeMap<Kind, DayRow> = BTreeMap::new();
+        for ((d, k, _, _), r) in &self.days {
+            if *d == today {
+                let e = per.entry(*k).or_default();
+                e.u.add(&r.u);
+                e.reqs += r.reqs;
+                e.sessions += r.sessions;
+                e.active_min += r.active_min;
+            }
+        }
+        for (i, (k, r)) in per.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"kind\":{},", q(k.name()));
+            usage_json(out, &r.u);
+            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}}}", r.reqs, r.sessions, r.active_min);
+        }
+        out.push_str("],\"limits\":[");
+        for (i, (k, l)) in self.limits.iter().filter(|(_, l)| l.current(now)).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), sys::zf(l.used_pct), l.resets_at, l.ts);
+        }
+        out.push_str("],\"spark\":[");
+        let m0 = now / 60 - 59;
+        for m in m0..=now / 60 {
+            if m > m0 {
+                out.push(',');
+            }
+            let v = self.spark.iter().find(|(x, _)| *x == m).map_or(0, |(_, v)| *v);
+            let _ = write!(out, "{v}");
+        }
+        out.push_str("],\"days\":");
+        write_days(out, &self.days, since, details);
+        out.push('}');
+    }
+
+    fn refresh_procs(&mut self) {
+        let now = sys::mono_ns();
+        if self.procs_at_ns != 0 && now - self.procs_at_ns < 1_000_000_000 {
+            return;
+        }
+        self.procs = procs::scan();
+        let mut next = HashMap::new();
+        self.cpu_pct.clear();
+        for a in &self.procs {
+            let key = (a.pid, a.start);
+            if let Some(&(c0, t0)) = self.cpu_prev.get(&key)
+                && now > t0
+            {
+                self.cpu_pct.insert(key, a.cpu_ns.saturating_sub(c0) as f64 / (now - t0) as f64 * 100.0);
+            }
+            next.insert(key, (a.cpu_ns, now));
+        }
+        self.cpu_prev = next;
+        self.procs_at_ns = now;
+    }
+
+    /// Sessions to show: every running agent process (matched to the most
+    /// recent session log of its kind and working directory), and every
+    /// session whose log was written in the last 15 minutes.
+    fn live(&mut self, now: i64) -> Vec<Live> {
+        // group logs by session (a Claude subagent log joins its parent)
+        let mut by: HashMap<(Kind, String), Live> = HashMap::new();
+        for f in &self.files {
+            let Some(k) = f.kind else { continue };
+            let key = if f.ctx.session.is_empty() { f.path.to_string_lossy().into_owned() } else { f.ctx.session.clone() };
+            let e = by.entry((k, key.clone())).or_insert_with(|| Live { kind: Some(k), session: key, ..Live::default() });
+            e.u.add(&f.ctx.sum);
+            e.last = e.last.max(f.mtime);
+            if f.ctx.first_ts > 0 && (e.start == 0 || f.ctx.first_ts < e.start) {
+                e.start = f.ctx.first_ts;
+            }
+            e.tok_min += f.recent.iter().filter(|(ts, _)| *ts > now - 60).map(|(_, v)| *v).sum::<u64>();
+            if !f.ctx.sub && f.mtime >= e.main_mtime {
+                e.main_mtime = f.mtime;
+                e.cwd = f.ctx.cwd.clone();
+                e.branch = f.ctx.branch.clone();
+                e.model = f.ctx.model.clone();
+                e.title = f.ctx.title.clone();
+                e.main = true;
+                if k == Kind::Claude {
+                    e.launch = f.path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                }
+            } else if e.cwd.is_empty() {
+                e.cwd = f.ctx.cwd.clone();
+                e.model = f.ctx.model.clone();
+            }
+            if f.ctx.sub {
+                e.subs += 1;
+            }
+        }
+        let mut out: Vec<Live> = Vec::new();
+        let mut claimed: Vec<(Kind, String)> = Vec::new();
+        let procs = self.procs.clone();
+        // each agent process takes the newest unclaimed main log of its kind
+        // whose working directory is the process's, or (an agent that
+        // changed directory) whose Claude project folder is the process's
+        // directory; then the remaining processes a log below theirs
+        let mut pick: Vec<Option<(Kind, String)>> = vec![None; procs.len()];
+        for level in [2u8, 1] {
+            for (i, a) in procs.iter().enumerate() {
+                let Some(k) = a.kind else { continue };
+                if pick[i].is_some() {
+                    continue;
+                }
+                let cwd = a.cwd.trim_end_matches('/');
+                let enc: String = cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+                let score = |l: &Live| -> u8 {
+                    let lc = l.cwd.trim_end_matches('/');
+                    if !cwd.is_empty() && (lc == cwd || (!l.launch.is_empty() && l.launch == enc)) {
+                        2
+                    } else if !cwd.is_empty() && lc.len() > cwd.len() && lc.starts_with(cwd) && lc.as_bytes()[cwd.len()] == b'/' {
+                        1
+                    } else {
+                        0
+                    }
+                };
+                let best = by
+                    .iter()
+                    .filter(|((bk, key), l)| *bk == k && l.main && score(l) == level && !claimed.iter().any(|(ck, c)| ck == bk && c == key))
+                    .max_by_key(|(_, l)| l.last)
+                    .map(|(key, _)| key.clone());
+                if let Some(key) = best {
+                    claimed.push(key.clone());
+                    pick[i] = Some(key);
+                }
+            }
+        }
+        for (a, key) in procs.iter().zip(pick) {
+            let Some(k) = a.kind else { continue };
+            let mut l = match key.and_then(|key| by.get(&key).cloned()) {
+                Some(l) => l,
+                None => Live { kind: Some(k), cwd: a.cwd.clone(), ..Live::default() },
+            };
+            l.pid = a.pid;
+            l.rss = Some(a.rss);
+            l.cpu = self.cpu_pct.get(&(a.pid, a.start)).copied();
+            l.nprocs = a.nprocs;
+            out.push(l);
+        }
+        for (key, l) in by {
+            if l.main && l.last >= now - HOT_SECS && !claimed.contains(&key) {
+                out.push(l);
+            }
+        }
+        for l in &mut out {
+            let (repo, wt) = self.repo_of(&l.cwd.clone());
+            l.repo = repo;
+            l.worktree = wt;
+            let busy = l.cpu.is_some_and(|c| c > 5.0);
+            l.state = if l.last >= now - WORKING_SECS || (l.pid > 0 && busy) {
+                "working"
+            } else if l.pid > 0 {
+                "idle"
+            } else {
+                "recent"
+            };
+        }
+        out.sort_by(|a, b| (a.state != "working").cmp(&(b.state != "working")).then(b.last.cmp(&a.last)));
+        out.truncate(64);
+        out
+    }
+
+    // ------------------------------------------------------------ state
+
+    pub fn save(&mut self, now: i64) {
+        let cutoff = local_day(now - self.o.retention);
+        self.days.retain(|(d, ..), _| *d >= cutoff);
+        let mut s = String::from("vitals-agents 1\n");
+        for f in &self.files {
+            let Some(k) = f.kind else { continue };
+            let p = f.path.to_string_lossy();
+            let _ = writeln!(
+                s,
+                "F\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                k.name(),
+                f.dev,
+                f.ino,
+                f.off,
+                f.mtime,
+                q(&f.last_day),
+                f.last_min,
+                q(&p),
+                parse::ctx_json(&f.ctx)
+            );
+        }
+        for ((d, k, m, r), row) in &self.days {
+            let u = &row.u;
+            let _ = writeln!(
+                s,
+                "D\t{d}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                k.name(),
+                q(m),
+                q(r),
+                u.inp,
+                u.out,
+                u.cache_r,
+                u.cache_w,
+                u.reason,
+                u.cost.map_or("-".to_string(), |c| format!("{c}")),
+                row.reqs,
+                row.sessions,
+                row.active_min
+            );
+        }
+        for (k, l) in &self.limits {
+            let _ = writeln!(s, "L\t{}\t{}\t{}\t{}\t{}", k.name(), q(&l.name), l.used_pct, l.resets_at, l.ts);
+        }
+        if sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, STATE_FILE, s.as_bytes()).is_ok() {
+            self.dirty = false;
+        }
+        self.last_save_t = now;
+    }
+
+    fn load(&mut self) {
+        if self.loaded {
+            return;
+        }
+        self.loaded = true;
+        let Ok(raw) = std::fs::read(self.o.dir.join(STATE_FILE)) else { return };
+        let text = String::from_utf8_lossy(&raw);
+        let st = parse_state(&text);
+        self.days = st.days;
+        self.limits = st.limits;
+        for f in st.files {
+            self.index.insert(f.path.clone(), self.files.len());
+            self.files.push(f);
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.save(sys::now());
+    }
+
+    #[cfg(test)]
+    pub fn file_count(&self) -> usize {
+        self.files.len()
+    }
+}
+
+/// A session row of the live list.
+#[derive(Clone, Default, Debug)]
+struct Live {
+    kind: Option<Kind>,
+    session: String,
+    pid: i32,
+    cwd: String,
+    repo: String,
+    worktree: String,
+    branch: String,
+    model: String,
+    title: String,
+    state: &'static str,
+    start: i64,
+    last: i64,
+    main_mtime: i64,
+    main: bool,
+    /// Claude: the project folder of the main log (the launch directory,
+    /// each non-alphanumeric character as '-')
+    launch: String,
+    subs: u32,
+    cpu: Option<f64>,
+    rss: Option<u64>,
+    nprocs: u32,
+    tok_min: u64,
+    u: Usage,
+}
+
+impl Live {
+    fn json(&self, o: &mut String, details: bool) {
+        let _ = write!(o, "{{\"kind\":{},\"pid\":{},\"state\":{},\"model\":{}", q(self.kind.map_or("", Kind::name)), self.pid, q(self.state), q(&self.model));
+        if details {
+            let _ = write!(
+                o,
+                ",\"session\":{},\"cwd\":{},\"repo\":{},\"worktree\":{},\"branch\":{},\"title\":{}",
+                q(&self.session),
+                q(&self.cwd),
+                q(&self.repo),
+                q(&self.worktree),
+                q(&self.branch),
+                q(&self.title)
+            );
+        }
+        let _ = write!(o, ",\"start\":{},\"last\":{},\"subagents\":{},\"procs\":{},\"cpu\":", self.start, self.last, self.subs, self.nprocs);
+        match self.cpu {
+            Some(c) => {
+                let _ = write!(o, "{:.1}", sys::zf(c));
+            }
+            None => o.push_str("null"),
+        }
+        o.push_str(",\"rss\":");
+        match self.rss {
+            Some(r) => {
+                let _ = write!(o, "{r}");
+            }
+            None => o.push_str("null"),
+        }
+        let _ = write!(o, ",\"tok_min\":{},", self.tok_min);
+        usage_json(o, &self.u);
+        o.push('}');
+    }
+}
+
+/// The per-day table from `since` (0: none) as a JSON array.
+pub fn write_days(out: &mut String, days: &BTreeMap<DayKey, DayRow>, since: i64, details: bool) {
+    out.push('[');
+    if since > 0 {
+        let from = local_day(since);
+        let mut first = true;
+        for ((d, k, m, r), row) in days {
+            if *d < from {
+                continue;
+            }
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            let _ = write!(out, "{{\"day\":{},\"kind\":{},\"model\":{},", q(d), q(k.name()), q(m));
+            if details {
+                let _ = write!(out, "\"repo\":{},", q(r));
+            }
+            usage_json(out, &row.u);
+            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}}}", row.reqs, row.sessions, row.active_min);
+        }
+    }
+    out.push(']');
+}
+
+#[derive(Default)]
+pub struct State {
+    pub files: Vec<Tail>,
+    pub days: BTreeMap<DayKey, DayRow>,
+    pub limits: Vec<(Kind, Limit)>,
+}
+
+fn unq(s: &str) -> Option<String> {
+    json::parse(s).ok()?.as_str().map(str::to_string)
+}
+
+/// Read the state file's text (unknown or broken lines are skipped).
+pub fn parse_state(text: &str) -> State {
+    let mut st = State::default();
+    let mut lines = text.lines();
+    if lines.next() != Some("vitals-agents 1") {
+        return st;
+    }
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        let num = |i: usize| f.get(i).and_then(|x| x.parse::<i64>().ok());
+        let unum = |i: usize| f.get(i).and_then(|x| x.parse::<u64>().ok());
+        match f.first().copied() {
+            Some("F") if f.len() == 10 => {
+                let (Some(k), Some(path), Some(ctx)) = (Kind::from_name(f[1]), unq(f[8]), parse::ctx_from_json(f[9])) else { continue };
+                let (Some(dev), Some(ino), Some(off), Some(mtime)) = (unum(2), unum(3), unum(4), num(5)) else { continue };
+                st.files.push(Tail {
+                    path: PathBuf::from(path),
+                    kind: Some(k),
+                    dev,
+                    ino,
+                    off,
+                    size: off,
+                    mtime,
+                    ctx,
+                    last_day: unq(f[6]).unwrap_or_default(),
+                    last_min: num(7).unwrap_or(0),
+                    ..Tail::default()
+                });
+            }
+            Some("D") if f.len() == 14 => {
+                let (Some(k), Some(m), Some(r)) = (Kind::from_name(f[2]), unq(f[3]), unq(f[4])) else { continue };
+                let u = Usage {
+                    inp: unum(5).unwrap_or(0),
+                    out: unum(6).unwrap_or(0),
+                    cache_r: unum(7).unwrap_or(0),
+                    cache_w: unum(8).unwrap_or(0),
+                    reason: unum(9).unwrap_or(0),
+                    cost: f[10].parse::<f64>().ok(),
+                };
+                let row = DayRow { u, reqs: unum(11).unwrap_or(0), sessions: unum(12).unwrap_or(0), active_min: unum(13).unwrap_or(0) };
+                st.days.insert((f[1].to_string(), k, m, r), row);
+            }
+            Some("L") if f.len() == 6 => {
+                let (Some(k), Some(name)) = (Kind::from_name(f[1]), unq(f[2])) else { continue };
+                let used_pct = f[3].parse::<f64>().unwrap_or(0.0);
+                st.limits.push((k, Limit { name, used_pct, resets_at: num(4).unwrap_or(0), ts: num(5).unwrap_or(0) }));
+            }
+            _ => {}
+        }
+    }
+    st
+}
+
+/// The `g` answer without a daemon: the per-day table and limits from the
+/// state file (no live sessions).
+pub fn offline_json(data_dir: &Path, now: i64, since: i64) -> String {
+    let st = std::fs::read(data_dir.join("agents").join(STATE_FILE)).map(|b| parse_state(&String::from_utf8_lossy(&b))).unwrap_or_default();
+    let mut o = format!("{{\"t\":{now},\"details\":true,\"offline\":true,\"kinds\":[],\"live\":[],\"today\":[],\"limits\":[");
+    for (i, (k, l)) in st.limits.iter().filter(|(_, l)| l.current(now)).enumerate() {
+        if i > 0 {
+            o.push(',');
+        }
+        let _ = write!(o, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), sys::zf(l.used_pct), l.resets_at, l.ts);
+    }
+    o.push_str("],\"spark\":[],\"days\":");
+    write_days(&mut o, &st.days, since, true);
+    o.push('}');
+    o
+}
+
+/// `vitals bench-agents [-n PASSES]` (development): the tracker over this
+/// user's real logs with a throwaway state directory: the first-start
+/// backfill (unbounded), then the cost of idle passes. Prints counts and
+/// times only.
+pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result<()> {
+    let n: u64 = args.opt("-n").and_then(|v| v.parse().ok()).unwrap_or(20).max(1);
+    let tmp = std::env::temp_dir().join(format!("vitals-bench-agents-{}", std::process::id()));
+    let mut o = Opts::from_config(cfg);
+    o.dir = tmp.clone();
+    o.read_per_pass = usize::MAX / 2;
+    let mut tr = Tracker::new(o);
+    let mut t = sys::now();
+    let (w0, c0) = (sys::mono_ns(), sys::thread_cpu_ns());
+    tr.pass(t);
+    let (w1, c1) = (sys::mono_ns(), sys::thread_cpu_ns());
+    let mut per: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+    for f in &tr.files {
+        let e = per.entry(f.kind.map_or("?", Kind::name)).or_default();
+        e.0 += 1;
+        e.1 += f.off;
+    }
+    println!("backfill (retention {} d): {} MB read in {:.2} s wall, {:.2} s CPU; {} day rows", tr.o.retention / 86400, tr.bytes_read / 1_000_000, (w1 - w0) as f64 / 1e9, (c1 - c0) as f64 / 1e9, tr.days.len());
+    for (k, (files, bytes)) in &per {
+        println!("  {k}: {files} logs, {} MB of them read or skipped", bytes / 1_000_000);
+    }
+    tr.o.read_per_pass = cfg.agents_read_kib.max(64) * 1024;
+    let c2 = sys::thread_cpu_ns();
+    let mut max_ns = 0;
+    for _ in 0..n {
+        t += tr.o.scan_secs;
+        let c = sys::thread_cpu_ns();
+        tr.pass(t);
+        max_ns = max_ns.max(sys::thread_cpu_ns() - c);
+    }
+    let per_pass = (sys::thread_cpu_ns() - c2) / n;
+    println!(
+        "idle pass: {} us CPU on average, {} us max ({} passes, one every {} s: {:.4}% of a core)",
+        per_pass / 1000,
+        max_ns / 1000,
+        n,
+        tr.o.scan_secs,
+        per_pass as f64 / (tr.o.scan_secs as f64 * 1e9) * 100.0
+    );
+    let c3 = sys::thread_cpu_ns();
+    let mut js = String::new();
+    tr.write_json(&mut js, sys::now(), sys::now() - 7 * 86400, false);
+    println!("live request: {} us CPU, {} sessions listed", (sys::thread_cpu_ns() - c3) / 1000, json::parse(&js).ok().and_then(|v| v.get("live").and_then(json::Value::as_arr).map(<[json::Value]>::len)).unwrap_or(0));
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

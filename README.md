@@ -14,7 +14,7 @@ only dependency is `libc`. It has three parts:
   classic view, a fleet view, process and sensors boxes, history zoom
   (live/1h/1d/1w/1mo) with scrollback, a per-job view, and a power and cost
   line.
-- **`vitals show | tail | summary | jobs | export | status | fsck | import-host-telemetry`**
+- **`vitals show | tail | summary | jobs | agents | export | status | fsck | import-host-telemetry`**
   report on the stored data; `vitals service enable` runs the daemon as a
   user service.
 
@@ -30,6 +30,19 @@ agent-coord is optional: without it (no `state.json` in `agent_coord_dir`)
 everything else works, the jobs view says "agent-coord not found on this
 host" and `vitals jobs` lists nothing. `jobs = false` in the config turns job
 tracking off; the jobs view and `vitals jobs` then say so.
+
+It also follows the coding agents on the host: Claude Code, Codex, Pi
+(and oh-my-pi), GitHub Copilot CLI and Antigravity (`agy`). From the session
+logs each agent already writes (nothing needs a provider login or a web
+request) it records tokens per minute (input, output, cache read and write,
+reasoning) and an estimated cost as series (`tok.*`), active sessions
+(`ses.*`) and Codex's plan-limit use (`lim.*`), and keeps a per-day table by
+agent, model and repository. The `a` view and `vitals agents --live` list the
+running sessions with their repository, model, state, CPU, memory and tokens.
+Logs are read incrementally (only appended bytes, newest first, at most
+`read_kib` per 5 s pass), so idle cost stays near zero. Credential files next
+to the logs are never opened. OpenCode (SQLite) is not covered yet.
+`agents = false` turns this off.
 
 Rust is the chosen implementation and the only one still developed. It was
 picked after an eleven-language shootout ([docs/SHOOTOUT.md](docs/SHOOTOUT.md));
@@ -212,7 +225,7 @@ this. For tests, use `--data DIR --socket PATH`.
 ```
 vitals [--host NAME|ADDR]                    TUI (local daemon by default)
        [--style btop|classic] [--fleet] [--privacy 1|2] [--no-mouse]
-       [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs]
+       [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs | --agents]
        [--keys STR] [--scroll N]             one frame as text (with colours), then exit
 vitals --version
 vitals daemon [--data DIR] [--socket P]      collector + read-only API
@@ -223,6 +236,8 @@ vitals summary --since 7d [--json]           avg/p5/p50/p95/max, time above thre
                                              kWh, cost, idle floor and its yearly cost,
                                              cpu/load1/mem.used by local hour of day
 vitals jobs [--since 7d] [--by label|as|repo] [--json]
+vitals agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
+vitals agents --live [--json] [--privacy 1]  running coding-agent sessions
 vitals export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 vitals fsck                                  verify every chunk (CRC and decode)
 vitals import-host-telemetry DIR             import the older Python collector's archives
@@ -275,6 +290,9 @@ in a loop:
   `--until` take local times such as `2026-12-08 13:40`).
 - `vitals jobs --since 7d`: what each agent-coord job reserved and what it
   used (cores, memory, energy), to size `--cores`/`--mem`.
+- `vitals agents --since 7d --by repo`: coding-agent tokens and estimated
+  cost per repository (or `--by kind|model|day`); `vitals agents --live`:
+  the sessions running now.
 
 Add `--host NAME` to ask another machine's daemon. Running the daemon is
 opt-in (`vitals service enable`); do not enable or disable it, change its
@@ -293,6 +311,7 @@ TUI keys:
 | `b` | switch between the btop-style and the classic view |
 | `s` | one scale for download and upload (btop view) |
 | `j` | jobs view |
+| `a` | agents view (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent) |
 | `f` | fleet view |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
@@ -432,7 +451,19 @@ footer shows it.
   sensor labels (`cpu 2`); the Tailscale traffic label in the net box
   reads `vpn`.
 
-Job labels are not masked.
+Job labels are not masked. In the agents view and `vitals agents`, level 1
+and above hide repository paths, worktrees, branches and session titles; the
+client asks the daemon not to send them at all.
+
+### Coding-agent cost
+
+Cost is what the log records where it records one in dollars (Pi), else an
+estimate from list API prices per million tokens in
+[src/agents/prices.rs](src/agents/prices.rs) (input, output, cache read,
+cache write). It is not a bill: subscriptions, discounts and batch pricing
+are not known to vitals. Models without a known price (and Copilot, whose
+log counts premium requests, not dollars) show no cost. Add or override
+prices in the config (`[agent_prices]`).
 
 ## Configuration
 
@@ -452,6 +483,14 @@ btop_theme = ""               # btop view theme name or path ("" = btop.conf's)
 raw = 30
 1m = 730
 15m = 3650
+agents = 30                   # how far back a first start reads agent logs; per-day rows kept
+
+[agents]                      # coding-agent tracking (agents = false at the top turns it off)
+scan_seconds = 5              # how often appended log bytes are read
+read_kib = 4096               # at most this much log per pass (a backlog is read over several)
+
+[agent_prices]                # USD per million tokens: "in, out, cache read[, write 5m, write 1h]"
+"claude-opus-5-5" = "4, 20, 0.2"   # longest model-name prefix wins; overrides the built-in table
 
 [cache]
 ttl = "15m"                   # TUI: how long a host you tab away from keeps its data
@@ -459,6 +498,7 @@ ttl = "15m"                   # TUI: how long a host you tab away from keeps its
 [api]
 listen = ["100.64.0.1:7777"]  # read-only TCP API; retried every 30 s until it binds
 proc_args = "local"           # process command lines: "local" (Unix socket only), "all", "none"
+agent_details = "local"       # agent repos, paths and titles: "local" (Unix socket only), "all", "none"
 auth = "required"             # TCP clients: "required", "optional" or "off"; unset: required
                               # when the tokens file exists, else off (with a warning)
 tokens = "~/.config/vitals/tokens"   # client tokens (vitals token add NAME), mode 0600

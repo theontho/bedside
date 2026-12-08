@@ -88,6 +88,10 @@ pub enum Unit {
     Rpm,
     /// stalled milliseconds per second (PSI totals)
     MsPerS,
+    /// coding-agent tokens per minute (`tok.*`)
+    TokPerMin,
+    /// estimated coding-agent spend, US dollars per hour (`tok.*cost`)
+    UsdPerH,
 }
 
 /// Display unit from a series name (see docs/PROTOCOL.md, "Series").
@@ -102,6 +106,12 @@ pub fn unit_of(name: &str) -> Unit {
     }
     if sw("stall.") {
         return Unit::MsPerS;
+    }
+    if sw("tok.") {
+        return if ew(".cost") || name == "tok.cost" { Unit::UsdPerH } else { Unit::TokPerMin };
+    }
+    if sw("lim.") {
+        return Unit::Pct;
     }
     // counts and levels whose prefix would otherwise make them % or MiB
     if name == "cpu.nbusy" || name == "mem.press" || name == "mem.dcmp" {
@@ -156,6 +166,8 @@ pub fn unit_suffix(u: Unit) -> &'static str {
         Unit::Mhz => "MHz",
         Unit::Rpm => "rpm",
         Unit::MsPerS => "ms/s",
+        Unit::TokPerMin => "tok/min",
+        Unit::UsdPerH => "$/h",
         _ => "",
     }
 }
@@ -308,6 +320,12 @@ mod tests {
         assert_eq!(unit_of("cpu.max"), Unit::Pct);
         assert_eq!(unit_of("cpu.nbusy"), Unit::Count);
         assert_eq!(unit_of("stall.io.f"), Unit::MsPerS);
+        assert_eq!(unit_of("tok.claude.out"), Unit::TokPerMin);
+        assert_eq!(unit_of("tok.in"), Unit::TokPerMin);
+        assert_eq!(unit_of("tok.codex.cost"), Unit::UsdPerH);
+        assert_eq!(unit_of("tok.cost"), Unit::UsdPerH);
+        assert_eq!(unit_of("lim.codex.5h"), Unit::Pct);
+        assert_eq!(unit_of("ses.claude"), Unit::Count);
         assert_eq!(unit_suffix(unit_of("stall.cpu")), "ms/s");
         assert_eq!(unit_of("mem.press"), Unit::Count);
         assert_eq!(unit_of("mem.dcmp"), Unit::Count);

@@ -5,6 +5,7 @@ use crate::codec::{MISSING, Put, Reader};
 use crate::collect::Collector;
 use crate::config::Config;
 use crate::db::Db;
+use crate::agents;
 use crate::jobs::Tracker;
 use crate::plug::Plug;
 use crate::procs;
@@ -378,6 +379,7 @@ pub struct Daemon<'a> {
     col: Collector,
     sample: Sample,
     jobs: Option<Tracker>,
+    agents: Option<agents::Tracker>,
     plug: Option<Plug>,
     listeners: Vec<Listener>,
     clients: Vec<Client>,
@@ -451,6 +453,8 @@ impl<'a> Daemon<'a> {
             Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok()
         };
         let jobs = if cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
+        agents::prices::set_extra(cfg.agent_prices.clone());
+        let agents = cfg.agents.then(|| agents::Tracker::new(agents::Opts::from_config(cfg)));
         let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         Ok(Daemon {
             cfg,
@@ -459,6 +463,7 @@ impl<'a> Daemon<'a> {
             col,
             sample: Sample::new(),
             jobs,
+            agents,
             plug,
             listeners: Vec::new(),
             clients: Vec::new(),
@@ -504,6 +509,11 @@ impl<'a> Daemon<'a> {
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
         s += if self.jobs.is_some() { "jobs=1\n" } else { "jobs=0\n" };
         s += &format!("procs={}\n", self.procs.keys_text());
+        if let Some(a) = &self.agents {
+            // the daemon answers `g`; the kinds whose logs exist here
+            let k: Vec<&str> = a.kinds_present().iter().map(|k| k.name()).collect();
+            s += &format!("agents={}\n", if k.is_empty() { "none".to_string() } else { k.join(",") });
+        }
         s += &format!("auth={}\n", self.mode.name());
         self.info = s.into_bytes();
     }
@@ -659,6 +669,9 @@ impl<'a> Daemon<'a> {
         }
         if let Some(j) = &mut self.jobs {
             j.tick(t, &mut self.col);
+        }
+        if let Some(a) = &mut self.agents {
+            a.tick(t, &mut self.reg, &mut self.sample);
         }
         let now = sys::mono_ns();
         // processes: while asked, every 2 s, or 4 s on hosts with many
@@ -971,6 +984,24 @@ impl<'a> Daemon<'a> {
                 let tcp = self.clients[ci].tcp;
                 self.answer_procs(tcp, payload, out);
             }
+            req::AGENTS => {
+                let mut r = Reader::new(payload);
+                let since = r.i64le().unwrap_or(0);
+                let flags = r.byte().unwrap_or(0);
+                let tcp = self.clients[ci].tcp;
+                let details = flags & proto::AGENTS_NO_DETAILS == 0
+                    && match self.cfg.agent_details.as_str() {
+                        "all" => true,
+                        "none" => false,
+                        _ => !tcp,
+                    };
+                let a = self.agents.as_mut().ok_or("NoAgents")?;
+                let at = proto::begin(out, resp::AGENTS);
+                let mut s = String::new();
+                a.write_json(&mut s, sys::now(), since, details);
+                out.extend_from_slice(s.as_bytes());
+                proto::end(out, at);
+            }
             req::SENSORS => {
                 let at = proto::begin(out, resp::SENSORS);
                 let mut s = format!("t={}\n\n", self.sample.t);
@@ -991,6 +1022,9 @@ impl Drop for Daemon<'_> {
         self.db.close();
         if let Some(j) = &mut self.jobs {
             j.shutdown();
+        }
+        if let Some(a) = &mut self.agents {
+            a.shutdown();
         }
         if !self.socket_path.is_empty() {
             let _ = std::fs::remove_file(&self.socket_path);
@@ -1073,7 +1107,7 @@ mod tests {
 
     fn test_cfg(tag: &str) -> (crate::store::TmpDir, Config) {
         let root = crate::store::TmpDir::new(tag);
-        let cfg = Config { data_dir: root.0.clone(), interval: 1, jobs: false, ..Config::default() };
+        let cfg = Config { data_dir: root.0.clone(), interval: 1, jobs: false, agents: false, ..Config::default() };
         (root, cfg)
     }
 

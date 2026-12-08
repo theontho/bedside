@@ -1128,6 +1128,12 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     if let Some(l) = d.get("load1") {
         parts.push(sf!(48, "load {l:.1}", l = zf(l)));
     }
+    // coding agents: active sessions and tokens per minute (src/agents)
+    let ses = d.get("ses").unwrap_or(0.0);
+    let tok: f64 = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w"].iter().filter_map(|n| d.get(n)).sum();
+    if ses > 0.0 || tok > 0.0 {
+        parts.push(sf!(48, "agents {:.0} {}tok/m", zf(ses), crate::agents::report::count(tok)));
+    }
     // the busiest process (its name hidden at privacy 2)
     if !h.top_name.is_empty()
         && let Some(cpu) = h.top_cpu
