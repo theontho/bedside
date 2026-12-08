@@ -1,6 +1,6 @@
 # vitals
 
-![vitals running in five layouts: a wide host view, the fleet view, a narrow sidebar and a bottom strip](docs/screenshot.png)
+![vitals in ten pane sizes at once: btop style, classic style and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
 
 A small native system monitor for Linux and macOS, written in Zig with no
 third-party dependencies. It has three parts:
