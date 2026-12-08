@@ -401,6 +401,50 @@ Rust 1.96.1, Apple clang 21 / GCC 16.2.1 (C, C++), Odin dev-2026-12, Go
 Foundation / GNUstep Base 1.31.1 on libobjc2 2.2.1 (built from source on
 Linux), CPython 3.15.2 (Mac) / 3.14.8 (Linux), Bun 1.3.13.
 
+### Disk used by builds and toolchains (added after the shootout)
+
+Measured on the Mac on 7 December, after the main runs: each port built
+from a fresh copy with every compiler cache pointed at an empty directory,
+counting everything the build wrote in the tree and in the caches.
+"Release" is the build timed above. "Development" is the normal edit loop:
+a debug build plus the test build (Zig `zig build` + `zig build test`;
+Rust `cargo build` + `cargo test --no-run`; C its build, unit tests and the
+ASan build, which is its debug build; C++ and Objective-C `make debug` +
+unit tests; Odin and Nim debug build + tests; Go build + every test binary;
+Swift debug build + `--build-tests`; TypeScript `bun install`, the bundle
+and `tsc --noEmit`; Python bytecode for code and tests). Toolchain sizes
+are as installed on the Mac; every native port except Python and
+TypeScript also needs Apple's Command Line Tools (1.35 GB) for the SDK and
+linker. Data: `docs/shootout/build-disk.csv`; scripts:
+`tools/shootout/build-disk.sh`, `tools/shootout/dev-disk.sh`.
+
+| port | release build | development build | shared std cache (once per machine) | toolchain |
+|---|---|---|---|---|
+| Python | 1.3 MB | 1.5 MB | none | 112 MB (CPython) |
+| Odin | 1.5 MB | 3.9 MB | none | 1.6 GB (Odin 90 MB + LLVM and lld 1.5 GB) |
+| C | 1.1 MB | 11 MB | none | Command Line Tools only |
+| Objective-C | 1.7 MB | 12 MB | none | Command Line Tools only (Linux: GNUstep built from source) |
+| Go | 15 MB | 35 MB | about 66 to 79 MB | 270 MB |
+| Zig | 21 MB | 60 MB | 58 MB | 250 MB |
+| Nim | 9.3 MB | 65 MB | none (std is compiled into each project's cache) | 34 MB |
+| TypeScript | 0.3 MB | 84 MB | none | 60 MB (Bun) |
+| C++ | 5.6 MB | 156 MB | none | Command Line Tools only |
+| Swift | 52 MB | 163 MB | none (std ships prebuilt) | about 1 GB (inside Xcode or the Command Line Tools) |
+| Rust | 8.8 MB | 192 MB | none (std ships prebuilt) | 0.55 GB for the Mac target (1.2 GB with the extra targets installed here) |
+
+The build columns are this project's own output. Zig and Go also compile
+their standard library on first use into a cache shared by every project
+on the machine; that is listed separately (Zig: its global cache, measured
+directly; Go: a cache warmed with the standard packages vitals imports,
+so the figure is approximate). With empty caches a first build writes
+both: Zig 78 MB release and 118 MB development, Go 80 MB and 114 MB.
+Rust's development build is almost all debug info and
+incremental-compilation state; it is small here because the Rust port has
+one dependency. Rust build output grows with the number of crates times
+every profile, feature set and target built, which is why Rust projects
+with large dependency trees reach hundreds of GB of build products while
+this one stays under 200 MB.
+
 ### Size and what it needs at run time
 
 The installed artifacts as they are on the hosts, in bytes. "Stripped"
@@ -824,7 +868,37 @@ That leaves five ports, each with a clear trade-off:
   independent port are worth keeping in CI as an oracle. Writing the ports
   found more Zig bugs than any other activity in the project.
 
+### Full order (added after the shootout)
+
+A later review ranked all eleven, discounting the Zig-bug counts for the
+order the ports were written in (see Caveats) and adding build disk use:
+
+1. **Rust**: ties for lowest cost, every parity check, strongest
+   compile-time and run-time checks, stable toolchain; heaviest
+   development build and toolchain.
+2. **Zig**: as cheap, cheapest TUI, best cross-compiling; pre-1.0 churn and
+   slow cold builds. Close to a tie with Rust.
+3. **Nim**: least code, 6 s builds, 34 MB toolchain, small
+   development build, release checks on; small ecosystem.
+4. **C++**: as cheap, fast import/export, mature tooling; no memory safety,
+   slow GCC builds, large debug builds.
+5. **C**: smallest binary and fastest build; no run-time checks, slow export.
+6. **Odin**: lowest idle CPU, fastest `summary`; no incremental builds,
+   1.5 GB LLVM dependency, slow Linux import.
+7. **Swift**: cheap at run time; slowest builds, 8.7 MB Linux runtime.
+8. **Go**: simple; 20 to 55% more CPU, twice the memory, most code.
+9. **Objective-C**: GNUstep on Linux, the only open crash.
+10. **TypeScript**: 1.4 to 3.5 times the CPU, 77 to 126 MB.
+11. **Python**: the costliest TUI and 5 to 30 times slower queries and imports.
+
 ## Caveats
+
+- **Zig bugs found depends on order and audit effort, not only on the
+  language.** Rust was the first port, written while Zig was still
+  changing, and had by far the most audit work (about 350 audit tool calls
+  against 1 to 8 for most ports, `effort.csv`); later ports were compared
+  with a Zig that already had those bugs fixed. The counts in section 5
+  should not be read as a measure of how strict each language is.
 
 - The machines are shared and were not idle: build times carry the load of
   other jobs (recorded in the agent-coord history), so differences under
