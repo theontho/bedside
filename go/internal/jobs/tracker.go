@@ -1,8 +1,14 @@
 package jobs
 
 // The tracker logic is OS-neutral so it can be tested against a fake cgroup
-// tree; NewTracker (tracker_linux.go) is the only way to get one in the
-// daemon, and it exists only on Linux.
+// tree or a fake process table; NewTracker (tracker_linux.go: cgroups,
+// tracker_darwin.go: process trees) is the only way to get one in the daemon.
+//
+// macOS has no cgroups: every 2 s the tracker reads state.json when it
+// changed, takes one process table snapshot and walks each lease's process
+// tree from its pid (tree.go), summing proc_pid_rusage: CPU time (own plus
+// reaped children), phys_footprint, disk bytes and ri_energy_nj. Pressure and
+// GPU fields are unavailable there (null in the JSON).
 
 import (
 	"encoding/json"
@@ -47,6 +53,7 @@ type Lease struct {
 	Cores, Mem, Granted                   float64
 	GpuLock                               bool
 	Locks                                 string
+	Pid                                   int64 // macOS: root of the job's process tree (0: none)
 }
 
 type cpuStat = collect.CpuStat
@@ -93,6 +100,13 @@ type job struct {
 	spark      [60]float32 // cores, last 2 minutes
 	sparkHead  int
 	alive      bool
+
+	// macOS: the lease's process tree
+	tree      *procTree
+	treeRoot  int32
+	treeStart uint64    // the root's start time (µs), 0 until seen
+	lifeBase  [2]uint64 // tree CPU (ns) from before the grant
+	prevE     *uint64   // energy counter (nJ) at the previous tick
 }
 
 func (j *job) clearBlock(start int64) {
@@ -120,7 +134,7 @@ func newJob(l Lease, unit string, now int64) *job {
 
 func alignDown(t int64) int64 { return store.FloorDiv(t, Interval) * Interval }
 
-// Tracker follows running agent-coord jobs (Linux only).
+// Tracker follows running agent-coord jobs (Linux cgroups, macOS process trees).
 type Tracker struct {
 	cfg           *config.Config
 	gpu           gpus
@@ -139,6 +153,8 @@ type Tracker struct {
 	scratch       codec.Scratch
 	buf           []byte
 	nowFn         func() int64
+	src           procSource // macOS: process trees instead of cgroups
+	procs         []procEntry
 }
 
 func newTracker(cfg *config.Config, g gpus) (*Tracker, error) {
@@ -197,6 +213,9 @@ func parseLeases(data []byte) ([]Lease, bool) {
 			ID: strCut(jstr(o["id"])), Agent: strCut(jstr(o["agent"])), Label: strCut(jstr(o["label"])),
 			Repo: strCut(jstr(o["repo"])), RunUnit: strCut(jstr(o["run_unit"])), Unit: strCut(jstr(o["unit"])),
 			Cores: jnum(o["cores"]), Mem: jnum(o["mem"]), Granted: jnum(o["granted"]),
+		}
+		if pid := jnum(o["pid"]); pid >= 1 && pid <= math.MaxInt32 {
+			l.Pid = int64(pid)
 		}
 		if lk, ok := o["locks"].([]any); ok {
 			// joined into a 96-byte buffer as in Zig: stop at the first
@@ -377,6 +396,14 @@ func closeJob(j *job) {
 // ------------------------------------------------------------ sampling
 
 func (t *Tracker) tick(now int64, sh *collect.Shared) {
+	if t.src != nil {
+		if store.FloorDiv(now, Interval)*Interval != now {
+			return
+		}
+		t.tickTrees(now)
+		t.endTick(now)
+		return
+	}
 	t.accBusyUs += sh.BusyUs
 	if sh.HasPkg {
 		t.accPkgJ += sh.PkgW * sh.DtS
@@ -444,7 +471,12 @@ func (t *Tracker) tick(now int64, sh *collect.Shared) {
 	}
 	t.accBusyUs, t.accPkgJ, t.accPkgOK = 0, 0, false
 	t.accGpuJ = [collect.MaxGpus]float64{}
-	// finished jobs: cgroup gone
+	t.endTick(now)
+}
+
+// endTick drops finished jobs (summary line), persists and applies retention.
+func (t *Tracker) endTick(now int64) {
+	// finished jobs: cgroup (or process tree) gone
 	for i := 0; i < len(t.jobs); {
 		j := t.jobs[i]
 		if !j.alive && now-j.lastSeen > 10 {
@@ -508,31 +540,10 @@ func (t *Tracker) sampleJob(j *job, now int64, nowNs uint64) {
 		return
 	}
 	j.lastSeen = now
-	cs := collect.ParseCpuStat(text)
-	if j.cpuBase == nil {
-		c := cs
-		j.cpuBase = &c
-	}
-	if p := j.prevCpu; p != nil && dt > 0 {
-		d := float64(satSub(cs.UsageUs, p.UsageUs))
-		j.cpuDeltaUs = d
-		cores := d / 1e6 / dt
-		t.record(j, now, sCpu, sys.RoundI64(cores*100))
-		t.record(j, now, sCpuSys, sys.RoundI64(float64(satSub(cs.SystemUs, p.SystemUs))/1e6/dt*100))
-		j.coresMax = max(j.coresMax, cores)
-		j.hist[int(min(255, math.Round(cores*4)))]++
-		j.spark[j.sparkHead] = float32(cores)
-		j.sparkHead = (j.sparkHead + 1) % len(j.spark)
-	}
-	c := cs
-	j.prevCpu = &c
-	j.cpu = cs
+	t.recordCpu(j, now, dt, collect.ParseCpuStat(text))
 	if m, ok := t.read(j.files[1]); ok {
 		if cur, ok := collect.ParseU64(strings.Trim(m, " \n")); ok {
-			t.record(j, now, sMem, int64(cur>>20))
-			j.memSum += float64(cur)
-			j.memN++
-			j.memPeak = max(j.memPeak, cur)
+			t.recordMem(j, now, cur)
 		}
 	}
 	if m, ok := t.read(j.files[2]); ok {
@@ -541,18 +552,7 @@ func (t *Tracker) sampleJob(j *job, now int64, nowNs uint64) {
 		}
 	}
 	if m, ok := t.read(j.files[3]); ok {
-		io := collect.ParseIoStat(m)
-		if j.ioBase == nil {
-			b := io
-			j.ioBase = &b
-		}
-		if p := j.prevIo; p != nil && dt > 0 {
-			t.record(j, now, sIoR, int64(collect.Sig(float64(satSub(io[0], p[0]))/1024/dt, 2)))
-			t.record(j, now, sIoW, int64(collect.Sig(float64(satSub(io[1], p[1]))/1024/dt, 2)))
-		}
-		p := io
-		j.prevIo = &p
-		j.io = io
+		t.recordIo(j, now, dt, collect.ParseIoStat(m))
 	}
 	for k := 0; k < 3; k++ {
 		text, ok := t.read(j.files[4+k])
@@ -576,6 +576,195 @@ func (t *Tracker) sampleJob(j *job, now int64, nowNs uint64) {
 		j.psiUs[k] = v
 	}
 	j.prevNs = nowNs
+}
+
+// recordCpu takes a job's cumulative CPU: the cpu and cpu.sys series, peaks,
+// sparkline.
+func (t *Tracker) recordCpu(j *job, now int64, dt float64, cs cpuStat) {
+	if j.cpuBase == nil {
+		c := cs
+		j.cpuBase = &c
+	}
+	if p := j.prevCpu; p != nil && dt > 0 {
+		d := float64(satSub(cs.UsageUs, p.UsageUs))
+		j.cpuDeltaUs = d
+		cores := d / 1e6 / dt
+		t.record(j, now, sCpu, sys.RoundI64(cores*100))
+		t.record(j, now, sCpuSys, sys.RoundI64(float64(satSub(cs.SystemUs, p.SystemUs))/1e6/dt*100))
+		j.coresMax = max(j.coresMax, cores)
+		j.hist[int(min(255, math.Round(cores*4)))]++
+		j.spark[j.sparkHead] = float32(cores)
+		j.sparkHead = (j.sparkHead + 1) % len(j.spark)
+	}
+	c := cs
+	j.prevCpu = &c
+	j.cpu = cs
+}
+
+// recordMem takes the memory in use now (bytes): the mem series, average and
+// peak.
+func (t *Tracker) recordMem(j *job, now int64, cur uint64) {
+	t.record(j, now, sMem, int64(cur>>20))
+	j.memSum += float64(cur)
+	j.memN++
+	j.memPeak = max(j.memPeak, cur)
+}
+
+// recordIo takes the cumulative disk bytes read and written: the io.r and io.w
+// series.
+func (t *Tracker) recordIo(j *job, now int64, dt float64, io [2]uint64) {
+	if j.ioBase == nil {
+		b := io
+		j.ioBase = &b
+	}
+	if p := j.prevIo; p != nil && dt > 0 {
+		t.record(j, now, sIoR, int64(collect.Sig(float64(satSub(io[0], p[0]))/1024/dt, 2)))
+		t.record(j, now, sIoW, int64(collect.Sig(float64(satSub(io[1], p[1]))/1024/dt, 2)))
+	}
+	p := io
+	j.prevIo = &p
+	j.io = io
+}
+
+// ------------------------------------------------------------ macOS trees
+
+func (t *Tracker) jobOfLease(id string) *job {
+	for _, j := range t.jobs {
+		if j.lease.ID == id {
+			return j
+		}
+	}
+	return nil
+}
+
+func treeUnit(l Lease) string {
+	if l.RunUnit != "" {
+		return l.RunUnit
+	}
+	if l.Unit != "" {
+		return l.Unit
+	}
+	return "pid-" + sys.Itoa(l.Pid)
+}
+
+func (t *Tracker) sampleTree(j *job, now int64, nowNs uint64) {
+	tr := j.tree
+	if j.treeStart == 0 {
+		for _, p := range t.procs {
+			if p.pid == j.treeRoot {
+				j.treeStart = p.startUs
+			}
+		}
+		if j.treeStart == 0 {
+			j.alive = false
+			return
+		}
+	}
+	if !tr.sample(t.procs, j.treeRoot, j.treeStart, t.src.read) {
+		j.alive = false
+		return
+	}
+	j.lastSeen = now
+	dt := 0.0
+	if j.prevNs > 0 {
+		dt = float64(nowNs-j.prevNs) / 1e9
+	}
+	j.cpuDeltaUs = 0
+	// a root older than the grant (hold --pid of a shell): its earlier CPU
+	// time is not the job's
+	if j.cpuBase == nil {
+		rootS := float64(j.treeStart) / 1e6
+		if j.lease.Granted > 0 && rootS < j.lease.Granted-2 {
+			j.lifeBase = [2]uint64{tr.u, tr.s}
+		}
+	}
+	var cs cpuStat
+	cs.UserUs = satSub(tr.u, j.lifeBase[0]) / 1000
+	cs.SystemUs = satSub(tr.s, j.lifeBase[1]) / 1000
+	cs.UsageUs = cs.UserUs + cs.SystemUs
+	t.recordCpu(j, now, dt, cs)
+	t.recordMem(j, now, tr.mem)
+	t.recordIo(j, now, dt, [2]uint64{tr.rd, tr.wr})
+	if tr.hasE {
+		if j.prevE != nil && dt > 0 {
+			ej := float64(satSub(tr.e, *j.prevE)) / 1e9
+			j.eCpuJ += ej
+			t.record(j, now, sW, sys.RoundI64(ej/dt*10))
+		}
+		e := tr.e
+		j.prevE = &e
+	}
+	j.prevNs = nowNs
+}
+
+// tickTrees makes leases with a pid jobs and walks each job's process tree in
+// one process table snapshot.
+func (t *Tracker) tickTrees(now int64) {
+	t.refreshLeases(true)
+	for _, j := range t.jobs {
+		j.alive = false
+	}
+	wantNew := false
+	for _, l := range t.leases {
+		if l.Pid <= 0 {
+			continue
+		}
+		j := t.jobOfLease(l.ID)
+		if j == nil {
+			wantNew = true
+			continue
+		}
+		if int64(j.treeRoot) != l.Pid {
+			// the lease's pid changed (a restarted unit or pidfile): follow
+			// the new tree; the job's totals keep counting
+			j.treeRoot = int32(l.Pid)
+			j.treeStart = 0
+			j.tree.members = j.tree.members[:0]
+			j.unit = strCut(treeUnit(l))
+		}
+		j.alive = true
+	}
+	any := wantNew
+	for _, j := range t.jobs {
+		any = any || j.alive
+	}
+	if !any {
+		return
+	}
+	var ok bool
+	if t.procs, ok = t.src.load(t.procs[:0]); !ok {
+		return
+	}
+	// a lease becomes a job once its process is seen (a lease whose process
+	// has ended is not tracked again)
+	if wantNew {
+		for _, l := range t.leases {
+			if l.Pid <= 0 || t.jobOfLease(l.ID) != nil {
+				continue
+			}
+			if len(t.jobs) >= maxJobs {
+				break
+			}
+			seen := false
+			for _, p := range t.procs {
+				seen = seen || int64(p.pid) == l.Pid
+			}
+			if !seen {
+				continue
+			}
+			j := newJob(l, strCut(treeUnit(l)), now)
+			j.tree = &procTree{}
+			j.treeRoot = int32(l.Pid)
+			t.jobs = append(t.jobs, j)
+			t.restore(j)
+		}
+	}
+	nowNs := sys.MonoNs()
+	for _, j := range t.jobs {
+		if j.alive {
+			t.sampleTree(j, now, nowNs)
+		}
+	}
 }
 
 // sampleGpu maps NVML per-process VRAM and SM utilisation to jobs through
@@ -890,16 +1079,21 @@ func commonJSON(b *codec.Buf, j *job, now int64) {
 	kv(b, "mem_avg", sys.ZF(memAvg, 0))
 	kv(b, "io_r", sys.Utoa(j.io[0]))
 	kv(b, "io_w", sys.Utoa(j.io[1]))
-	kv(b, "psi_cpu_s", sys.ZF(float64(j.psiUs[0])/1e6, 1))
-	kv(b, "psi_mem_s", sys.ZF(float64(j.psiUs[1])/1e6, 1))
-	kv(b, "psi_io_s", sys.ZF(float64(j.psiUs[2])/1e6, 1))
-	kv(b, "vram_peak", sys.Utoa(j.vramPeak))
-	smAvg := 0.0
-	if j.smN > 0 {
-		smAvg = j.smSum / float64(j.smN)
+	if j.tree != nil {
+		// macOS process trees: no pressure, no per-process GPU
+		b.String(`,"psi_cpu_s":null,"psi_mem_s":null,"psi_io_s":null,"vram_peak":null,"sm_avg":null,"gpu_active_s":null`)
+	} else {
+		kv(b, "psi_cpu_s", sys.ZF(float64(j.psiUs[0])/1e6, 1))
+		kv(b, "psi_mem_s", sys.ZF(float64(j.psiUs[1])/1e6, 1))
+		kv(b, "psi_io_s", sys.ZF(float64(j.psiUs[2])/1e6, 1))
+		kv(b, "vram_peak", sys.Utoa(j.vramPeak))
+		smAvg := 0.0
+		if j.smN > 0 {
+			smAvg = j.smSum / float64(j.smN)
+		}
+		kv(b, "sm_avg", sys.ZF(smAvg, 1))
+		kv(b, "gpu_active_s", sys.ZF(j.gpuActiveS, 0))
 	}
-	kv(b, "sm_avg", sys.ZF(smAvg, 1))
-	kv(b, "gpu_active_s", sys.ZF(j.gpuActiveS, 0))
 	kv(b, "e_cpu_wh", sys.ZF(j.eCpuJ/3600, 3))
 	kv(b, "e_gpu_wh", sys.ZF(j.eGpuJ/3600, 3))
 	kv(b, "e_wh", sys.ZF((j.eCpuJ+j.eGpuJ)/3600, 3))

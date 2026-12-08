@@ -36,6 +36,7 @@ func (a *App) draw() {
 	if a.showJobs {
 		a.jobs.price = a.info.num("price_per_kwh")
 		a.jobs.currency = a.info.getOr("currency", "$")
+		a.jobs.macos = a.info.getOr("os", "") == "macos"
 		if lm, ok := a.loadingMsg(); ok && a.connecting {
 			s.Text(0, 0, a.hostName(), bold, s.W)
 			s.Text(0, 2, lm, dimSt, s.W)

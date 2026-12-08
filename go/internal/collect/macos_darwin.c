@@ -795,6 +795,12 @@ int vg_rusage(int pid, int flavor, uint64_t *f80) {
     return 0;
 }
 
+// sysctl KERN_PROC_ALL (struct kinfo_proc array) into buf; 0 on success
+int vg_kinfo_all(void *buf, size_t *len) {
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    return sysctl(mib, 3, buf, len, NULL, 0);
+}
+
 int vg_timebase(uint32_t *num, uint32_t *den) {
     mach_timebase_info_data_t tb;
     if (mach_timebase_info(&tb) != 0 || tb.denom == 0) return -1;

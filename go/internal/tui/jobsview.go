@@ -58,6 +58,7 @@ type JobsView struct {
 	cachedAt  int64
 	price     opt
 	currency  string
+	macos     bool // jobs are process trees: measured energy, no pressure or per-process GPU
 }
 
 func newJobsView() *JobsView { return &JobsView{currency: "$"} }
@@ -239,7 +240,7 @@ func (v *JobsView) draw(s *Screen, host string, connected bool, tracked int) {
 		return
 	}
 	if tracked == 0 {
-		s.Text(0, y+1, "this host does not track agent-coord jobs (job tracking uses Linux cgroups)", dimSt, s.W)
+		s.Text(0, y+1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", dimSt, s.W)
 		return
 	}
 	if !v.have {
@@ -311,7 +312,11 @@ func (v *JobsView) draw(s *Screen, host string, connected bool, tracked int) {
 			g := "GPU " + sys.ZF(r.sm.or(0), 0) + "% " + human(r.vram.or(0)*1024*1024, "")
 			x += s.Text(x, y, g, pctColor(r.sm), max(0, w-x)) + 2
 		}
-		pw := wattsStr(r.watts.or(0)) + " " + sys.ZF(r.eWh, 1) + "Wh" + v.costStr(r.eWh)
+		ws := "n/a"
+		if r.watts.ok {
+			ws = wattsStr(r.watts.v)
+		}
+		pw := ws + " " + sys.ZF(r.eWh, 1) + "Wh" + v.costStr(r.eWh)
 		if w > x+len(pw) {
 			s.Text(w-len(pw), y, pw, fgc(ColYellow), len(pw))
 		} else {
@@ -342,5 +347,9 @@ func (v *JobsView) draw(s *Screen, host string, connected bool, tracked int) {
 		s.Text(nameW+1, y, line, sty, max(0, w-(nameW+1)))
 		y++
 	}
-	s.Text(0, s.H-1, "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM", dimSt, w)
+	foot := "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM"
+	if v.macos {
+		foot = "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+	}
+	s.Text(0, s.H-1, foot, dimSt, w)
 }

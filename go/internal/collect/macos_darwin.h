@@ -4,6 +4,7 @@
 #ifndef VG_MACOS_H
 #define VG_MACOS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 typedef struct {
@@ -82,6 +83,7 @@ int vg_battery_details(uint32_t obj, vg_batt *b);
 int vg_listpids(int *buf, int cap);
 int vg_listpids_need(void);
 int vg_rusage(int pid, int flavor, uint64_t *f80);
+int vg_kinfo_all(void *buf, size_t *len);
 int vg_timebase(uint32_t *num, uint32_t *den);
 int vg_proc_name(int pid, char *buf, int cap);
 int vg_proc_short(int pid, uint32_t *uid, char *comm17);

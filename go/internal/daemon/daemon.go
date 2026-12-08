@@ -256,7 +256,7 @@ func New(cfg *config.Config) (*Daemon, error) {
 			d.plug = p
 		}
 	}
-	if sys.IsLinux && cfg.Jobs {
+	if cfg.Jobs {
 		t, err := jobs.NewTracker(cfg, d.col)
 		if err != nil {
 			return nil, err

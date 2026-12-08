@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package jobs
 
@@ -9,7 +9,7 @@ import (
 	"vitals/internal/config"
 )
 
-// NewTracker: job tracking needs Linux cgroup v2.
+// NewTracker: job tracking needs Linux or macOS.
 func NewTracker(cfg *config.Config, col collect.Collector) (*Tracker, error) {
 	return nil, errors.New("NoJobs")
 }
