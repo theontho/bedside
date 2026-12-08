@@ -1042,7 +1042,10 @@ void JobTracker::json(std::string& out, int64_t since) {
     }
     out += "],\"done\":[";
     if (since > 0) append_summaries(jobs_dir_, since, out);
-    out += "]}";
+    // agent-coord is optional: say whether its state file exists
+    struct stat st{};
+    bool found = ::stat((cfg_.agent_coord_dir + "/state.json").c_str(), &st) == 0;
+    out += found ? "],\"agent_coord\":true}" : "],\"agent_coord\":false}";
 }
 
 // Series of one job (by lease id or unit); an empty result when unknown, as Zig.

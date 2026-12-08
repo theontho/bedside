@@ -530,7 +530,7 @@ void net_panel(App& app, P& p, size_t gh) {
         if (name.ends_with(".tx")) ts_tx = ts_tx.value_or(0) + app.dir.get(name).value_or(0) * 1024;
     }
     if (ts_rx || ts_tx) {
-        std::string l2 = fmtc(128, "{}  ·  tailscale ▼{} ▲{}", line, human(ts_rx.value_or(0), "/s"), human(ts_tx.value_or(0), "/s"));
+        std::string l2 = fmtc(128, "{}  ·  {} ▼{} ▲{}", line, vpn_label(), human(ts_rx.value_or(0), "/s"), human(ts_tx.value_or(0), "/s"));
         if (!l2.empty()) line = l2;
     }
     if (app.zoomed()) {

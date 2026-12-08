@@ -292,7 +292,7 @@ void Daemon::build_info() {
     col_->info(info_);
     if (cfg_.price_per_kwh) info_ += std::format("price_per_kwh={}\ncurrency={}\n", zfmt(*cfg_.price_per_kwh), cfg_.currency);
     info_ += std::format("baseline_watts={}\npsu_efficiency={}\n", zfmt(cfg_.baseline_watts), zfmt(cfg_.psu_efficiency));
-    if (jobs_) info_ += "jobs=1\n";
+    info_ += jobs_ ? "jobs=1\n" : "jobs=0\n";
     info_ += std::format("procs={}\n", procs_.keys_text());
 }
 

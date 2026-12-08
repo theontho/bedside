@@ -542,6 +542,16 @@ int cmd_jobs(Config& cfg, const std::optional<std::string>& host, const std::opt
             out("{} {:>4} {} {} {} {} {} {} {} {}{}\n", padl(k, 30), r.count, padr(dur(r.wall), 8), padr(cb, 13), padr(zfmt(r.p95_max, 1), 5),
                 padr(mb, 15), padr(vb, 7), padr(zfmt(r.gpu_s / 3600, 1), 6), padr(eb, 9), padr(kb, 8), r.live > 0 ? "  (running)" : "");
         }
+        if (rows.empty()) {
+            // why nothing is listed: tracking off (info jobs=0), agent-coord not
+            // installed (the answer's agent_coord is false), or no jobs
+            auto ji = src->get("jobs");
+            const Json* ac = v->get("agent_coord");
+            const char* note = ji && *ji == "0"                                       ? kJobsMsgOff
+                               : ac && ac->type == Json::Type::Bool && !ac->b ? kJobsMsgNoAgentCoord
+                                                                                : "no agent-coord jobs in this period";
+            out("{}\n", note);
+        }
     }
     out_flush();
     return 0;

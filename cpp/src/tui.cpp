@@ -75,6 +75,8 @@ std::string local_hms(int64_t t) {
     return std::format("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec);
 }
 
+const char* vpn_label() { return g_privacy >= 2 ? "vpn" : "tailscale"; }
+
 std::string masked(int level, std::string_view prefix, size_t n, std::string_view real) {
     if (g_privacy < level) return std::string(real);
     return std::format("{}{}", prefix, n);
@@ -932,7 +934,10 @@ void App::draw() {
             s.text(0, 2, *lm, Style::dimmed(), s.w);
             return;
         }
-        int tracked = !info.get("host") ? -1 : info.get("jobs") ? 1 : 0;
+        // jobs=1: tracked; jobs=0: off in its config
+        auto jv = info.get("jobs");
+        jobs.off = jv && *jv == "0";
+        int tracked = !info.get("host") ? -1 : jv && *jv == "1" ? 1 : 0;
         jobs.draw(s, host_name(), conn.has_value(), tracked);
         // its footer, when drawn, starts with "j back"
         if (s.w >= 6) {

@@ -15,6 +15,13 @@
 
 namespace vitals {
 
+// job tracking is off in the daemon's config
+inline constexpr const char* kJobsMsgOff = "job tracking is off on this host (jobs = false in its vitals config)";
+// the daemon predates job tracking on this OS (no `jobs` info key)
+inline constexpr const char* kJobsMsgOld = "this host's vitals daemon does not track agent-coord jobs (an older version)";
+// no agent-coord state on the host: agent-coord is optional
+inline constexpr const char* kJobsMsgNoAgentCoord = "agent-coord not found on this host (no state.json): no jobs to track";
+
 inline constexpr uint32_t kJobsInterval = 2;
 inline constexpr size_t kJobsBlockSlots = 150;
 inline constexpr size_t kJobsNSeries = 11;
