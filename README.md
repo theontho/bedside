@@ -109,6 +109,29 @@ plug gives power measured at the wall.
 
 ## Install
 
+### Download a release
+
+[Releases](https://github.com/theontho/vitals/releases) have a prebuilt
+`vitals` for macOS (Apple silicon and Intel) and Linux (x86_64 and arm64,
+glibc 2.35 or newer), as `vitals-<version>-<target>.tar.gz`, with a
+`SHA256SUMS` file. For example, on an Apple silicon Mac:
+
+```sh
+v=0.1.0 t=aarch64-apple-darwin
+curl -LO https://github.com/theontho/vitals/releases/download/v$v/vitals-$v-$t.tar.gz
+curl -LO https://github.com/theontho/vitals/releases/download/v$v/SHA256SUMS
+shasum -a 256 --ignore-missing -c SHA256SUMS     # Linux: sha256sum --ignore-missing -c SHA256SUMS
+tar -xzf vitals-$v-$t.tar.gz && cd vitals-$v-$t
+install -m 0755 vitals ~/.local/bin/vitals
+```
+
+Linux targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`;
+the Intel Mac target is `x86_64-apple-darwin`. Each archive also holds
+INSTALL.md and `contrib/` with the service files; install one as described in
+[Running the daemon as a user service](#running-the-daemon-as-a-user-service).
+
+### Build from source
+
 Requires Rust 1.88 or newer. Development uses 1.96.1.
 
 ```sh
