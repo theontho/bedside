@@ -813,7 +813,8 @@ final class JobTracker {
         }
         out += "],\"done\":["
         if since > 0 { appendSummaries(files.dir, since, &out) }
-        out += "]}"
+        // agent-coord is optional: say whether its state file exists
+        out += fileExists(agentCoordDir + "/state.json") ? "],\"agent_coord\":true}" : "],\"agent_coord\":false}"
     }
 
     /// Series of one job (lease id or unit) as a query result (tier "job").
@@ -1199,3 +1200,10 @@ func benchJobs(_ cfg: Config, _ args: Args) -> Int32 {
     say(o)
     return 0
 }
+
+/// Job tracking is off in the daemon's config.
+let jobsMsgOff = "job tracking is off on this host (jobs = false in its vitals config)"
+/// The daemon predates job tracking on this OS (no `jobs` info key).
+let jobsMsgOld = "this host's vitals daemon does not track agent-coord jobs (an older version)"
+/// No agent-coord state on the host: agent-coord is optional.
+let jobsMsgNoAgentCoord = "agent-coord not found on this host (no state.json): no jobs to track"

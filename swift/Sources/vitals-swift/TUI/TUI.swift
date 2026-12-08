@@ -49,6 +49,10 @@ let BLOCKS: [Unicode.Scalar] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "
 /// and IP addresses; 2 also hides hardware and OS identity.
 var gPrivacy: UInt8 = 0
 
+/// The tailnet interface's traffic label: "vpn" at privacy 2, which hides
+/// interface names (and so the VPN product).
+func vpnLabel() -> String { gPrivacy >= 2 ? "vpn" : "tailscale" }
+
 /// `real`, or "prefix N" when privacy is at least `level`.
 func masked(_ level: UInt8, _ prefix: String, _ n: Int, _ real: String) -> String {
     gPrivacy < level ? real : "\(prefix)\(n)"

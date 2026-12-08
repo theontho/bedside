@@ -76,6 +76,11 @@ final class JobsView {
     var cachedAt: Int64 = 0
     /// Jobs are process trees: measured energy, no pressure or per-process GPU.
     var macos = false
+    /// The daemon's config turns job tracking off (info jobs=0).
+    var off = false
+    /// The answer says agent-coord's state.json is missing (agent_coord
+    /// false; an older daemon does not say, and counts as found).
+    private(set) var noAgentCoord = false
 
     /// Ask for the jobs list at most every 2 s.
     func maybeRequest(_ cn: Conn) {
@@ -110,6 +115,7 @@ final class JobsView {
 
     private func parse(_ payload: [UInt8]) {
         guard let v = try? JSON.parse(payload), case .obj = v else { return }
+        noAgentCoord = v["agent_coord"] == .bool(false)
         live = rows(v["live"])
         done = rows(v["done"])
         sortDesc(&done) { $0.end }
@@ -142,7 +148,7 @@ final class JobsView {
             return
         }
         if !tr {
-            s.text(0, y + 1, "this host does not track agent-coord jobs (jobs = false, or an older daemon)", .dim_, w)
+            s.text(0, y + 1, off ? jobsMsgOff : jobsMsgOld, .dim_, w)
             return
         }
         if !have {
@@ -153,7 +159,7 @@ final class JobsView {
         s.text(2, y, " running \(live.count) ", .bold_, w)
         y += 1
         if live.isEmpty {
-            s.text(0, y, "no agent-coord jobs running", .dim_, w)
+            s.text(0, y, noAgentCoord ? jobsMsgNoAgentCoord : "no agent-coord jobs running", .dim_, w)
             y += 1
         }
         let nameW = Swift.min(w / 4, 28)
