@@ -189,6 +189,8 @@ p, li { max-width: 78ch; }
 @media (max-width: 900px) { .hero-grid { grid-template-columns: 1fr; } }
 .shot { margin: 0; }
 .shot-hero { margin: 0 0 1.5rem; }
+/* The hero is a window screenshot with transparent margins and shadow: no frame. */
+.shot-hero img { border: 0; border-radius: 0; background: transparent; }
 .shot img { width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--line); display: block; background: #000; }
 .shot figcaption { font-size: 0.85rem; color: var(--text-2); margin-top: 0.45rem; }
 
