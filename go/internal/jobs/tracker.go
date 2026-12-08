@@ -795,9 +795,8 @@ func (t *Tracker) WriteJSON(out *codec.Buf, since int64) {
 
 // Series returns one job's series (by lease id or unit).
 func (t *Tracker) Series(key string) (*store.Result, error) {
-	if key == "" {
-		return nil, errors.New("NoJob")
-	}
+	// An empty key is no error (as Zig): it matches live jobs and stored
+	// blocks without a unit or lease id, and otherwise gives an empty result.
 	var live *job
 	for _, j := range t.jobs {
 		if j.lease.ID == key || j.unit == key {

@@ -178,7 +178,9 @@ static int run(int argc, char **argv) {
 }
 
 int main(int argc, char **argv) {
+    int rc;
     @autoreleasepool {
-        return run(argc, argv);
+        rc = run(argc, argv);
     }
+    VTExitProcess(rc); // not a plain return: see VTExitProcess
 }

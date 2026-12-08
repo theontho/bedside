@@ -17,6 +17,8 @@ import (
 	"vitals/internal/tui"
 )
 
+// usage is Zig's text byte for byte. --listen (see README) is still accepted
+// but not listed, as in the other ports.
 const usage = `vitals: compact system stats daemon and TUI
 
 usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
@@ -28,7 +30,6 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
-              [--listen ADDR[,ADDR] | none]            TCP listeners (replaces [api] listen)
        vitals status                                     daemon and storage status
        vitals summary --since 7d [--json]                metric statistics, power and cost
        vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency

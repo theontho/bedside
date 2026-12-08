@@ -60,6 +60,11 @@ swift sdk install <swift-6.2.1-RELEASE_static-linux-0.0.1 bundle URL>
 ~/.swiftly/bin/swift build -c release --swift-sdk x86_64-swift-linux-musl
 ```
 
+Linux release builds are stripped at link time (`Package.swift` passes
+`--strip-all` to the linker on Linux, release only): the glibc build would
+otherwise carry about 9 MB of symbols and debug info (17.8 MB installed
+before branch fixes4). The macOS build is unchanged.
+
 The musl binary has no dependencies at all. A static binary cannot `dlopen`,
 though, so NVML (NVIDIA GPU) series are missing; use the glibc build on GPU hosts.
 

@@ -2115,6 +2115,127 @@ sorted by cpu:
 
 Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
 
+## Fixes on branch fixes4 (7 December 2026: Objective-C, Go, Swift)
+
+The remaining non-timing differences from docs/SHOOTOUT.md §5.
+
+| finding | port | fix | test |
+|---|---|---|---|
+| intermittent SIGSEGV (hostile-daemon bitflip, seed 3, jobs view, gpu-box) | objc | `main` ends with `VTExitProcess`: flush, then `_exit` under GNUstep (see below) | objc `tui_jobs_corrupt_frame_then_exit_is_clean` |
+| `k-empty` (hostile-client-answers, Linux) | go | `Tracker.Series("")` no longer refuses an empty key: like Zig's `series`, it answers with the series of jobs whose lease id or unit is empty (none: an empty result) | go `TestSeriesEmptyKeyIsNoError` (fails without the fix) |
+| `--help`/usage list `--listen` (flags 3/29) | go | the line is gone; `--help` is Zig's byte for byte. `--listen` is still accepted (the installed units use it), as in vitals-c | harness `flags` |
+| Linux binary 17.8 MB installed (unstripped) | swift | `Package.swift` passes `--strip-all` to the linker on Linux release builds; the macOS build is unchanged | stripped binary: `status`, `--dump`, `fuzz-wal -n 200` and the harness below |
+
+### The Objective-C crash
+
+The crash is at process exit, after the dump was printed, not in vitals
+code. A backtrace (an `LD_PRELOAD` SIGSEGV handler on an `-O2 -g` build;
+systemd-coredump keeps no cores on gpu-box):
+
+```
+exit -> __run_exit_handlers -> handleExit (NSObject+GNUstepBase.m:213)
+     -> +[NSUserDefaults atExit] (NSUserDefaults.m:665)
+     -> objc_release -> objc_delete_weak_refs   SEGV_MAPERR
+```
+
+libobjc2 2.2 keeps its weak-reference table in a function-local static
+(`weakRefs()` in arc.mm), so its C++ destructor is registered with
+`__cxa_atexit` when the first `__weak` reference is made. GNUstep registers
+its clean-up (`handleExit`, via `atexit`) earlier, from
+`+[NSString initialize]` (gdb on the registrations shows this order). Exit
+handlers run in reverse order: the table is destroyed first, then
+`handleExit` releases `NSUserDefaults`, which has a weak notification
+observer, and `objc_delete_weak_refs` looks it up in the freed table. Whether
+that faults depends on what the freed memory holds, hence about 1 exit in
+100. A failed `NSJSONSerialization` parse creates `NSUserDefaults` (GNUstep
+localizes the error message), which is why bit-flipped jobs frames (invalid
+JSON) set it up. ASan never crashed because its allocator quarantine keeps
+the freed table readable, and the Mac's Foundation has no such clean-up.
+
+Isolated outside vitals, on gpu-box (`-O2`, GNUstep base 1.31.1, libobjc2 2.2.1):
+
+| 10-line program, runs | crashes at exit |
+|---|---|
+| valid JSON parse, return from main, 500 | 0 |
+| invalid JSON parse, return from main, 300 | 1 |
+| `[NSUserDefaults standardUserDefaults]`, return from main, 1000 | 13 |
+| the same with a `__weak` reference made first, 1000 | 3 |
+| the same ending with `fflush(NULL); _exit(0)`, 1000 | 0 |
+
+Nothing in vitals-objc needs atexit handlers (output goes through
+`VTOutFlush`; the daemon closes its store before `main` returns), so `main`
+now ends with `VTExitProcess(rc)`: `VTOutFlush`, `fflush(NULL)`, `_exit`
+under GNUstep and `exit` on macOS. Ruled out on the way: the jobs view's
+JSON handling (GNUstep rejects invalid UTF-8 and lone surrogates; no NULL
+`UTF8String`), out-of-bounds reads on corrupt D/L/R frames, and threads
+(a dump has none).
+
+`hfuzz.py` (scratch) runs `--dump` against the harness's hostile fake daemon;
+each run is a new connection, so each gets new mutations (the fake seeds
+its rng with `seed*1000003 + connection`). Runs on gpu-box, 4 in parallel,
+0-50 ms start jitter:
+
+| binary | cases | runs | crashes |
+|---|---|---|---|
+| before, release (`-O2`) | bitflip, seeds 1-3, jobs view | 500 | 4 (SIGSEGV) |
+| before, release (`-O2`, `-O2 -g`), earlier runs | bitflip seed 3, jobs view | about 310 | 4 |
+| before, ASan+UBSan | bitflip seed 3, jobs view | 300 | 0 |
+| before, `-O0 -g` under gdb | bitflip seed 3, jobs view | 232 | 0 |
+| after, release | bitflip, seeds 1-3, jobs view | 1000 | 0 |
+| after, ASan+UBSan | all 17 hostile scenarios, seeds 1-3, all 5 views | 1020 | 0 (no sanitizer report) |
+
+The unit test forks 40 children that parse a corrupt jobs frame (which
+creates NSUserDefaults), make a weak reference, register an atexit
+handler and leave through `VTExitProcess(7)`: each must exit 7 without a
+signal and, under GNUstep, without running the handler. With `exit` instead
+of `_exit` it fails on gpu-box.
+
+### Verification
+
+- objc: `make test` (ASan+UBSan) on mac 121 tests and gpu-box 130 tests,
+  0 failed checks.
+- go: `go test ./...` passes on lin-omarchy; on the Mac everything passes
+  except `internal/tui` `TestMouseNeverKeys` ("esc then p"), which fails the
+  same way on main without these changes (not looked into here).
+- swift: `swift test` passes on mac (61 XCTest) and lin-big-omarchy (62);
+  the stripped Linux build is 8,736,760 bytes (installed was 17,793,008).
+- `parity/run.sh --only hostile-daemon,hostile-client,flags vitals-zig vitals-go vitals-objc`
+  (new builds), mac:
+
+```
+check                  | vitals-zig       | vitals-go        | vitals-objc     
+-----------------------+------------------+------------------+-----------------
+hostile-daemon         | ok               | ok               | ok              
+hostile-client         | ok               | ok               | ok              
+hostile-client-answers | -                | identical        | identical       
+flags                  | identical        | identical        | identical       
+flags-notty            | identical        | identical        | identical       
+flags-daemon-interval0 | identical        | identical        | identical       
+```
+
+  lin-big-omarchy (Go cross-built from the Mac as in go/README.md):
+
+```
+check                  | vitals-zig       | vitals-go        | vitals-objc      | vitals-swift    
+-----------------------+------------------+------------------+------------------+-----------------
+hostile-daemon         | ok               | ok               | ok               | ok              
+hostile-client         | ok               | ok               | ok               | ok              
+hostile-client-answers | -                | identical        | identical        | identical       
+flags                  | identical        | identical        | identical        | identical       
+flags-notty            | identical        | identical        | identical        | identical       
+flags-daemon-interval0 | identical        | identical        | identical        | identical       
+dump-fake-btop         | identical        | identical        | identical        | identical       
+dump-fake-classic      | identical        | identical        | identical        | identical       
+dump-fake-jobs         | identical        | identical        | identical        | identical       
+dump-fake-fleet        | identical        | identical        | identical        | identical       
+```
+
+  (with `dump` and the stripped vitals-swift added). No differences on
+  either host, timing ones included.
+
+Installed on mac, lin-big-omarchy and lin-omarchy (vitals-objc, vitals-go,
+vitals-swift; services restarted).
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;

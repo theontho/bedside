@@ -240,6 +240,19 @@ func countN(r *store.Result, name string) int64 {
 	return n
 }
 
+// An empty job key is answered with a (here empty) result, not an error,
+// as Zig's Tracker.series (parity hostile-client-answers k-empty).
+func TestSeriesEmptyKeyIsNoError(t *testing.T) {
+	tr := &Tracker{dir: t.TempDir(), nowFn: func() int64 { return 1_796_000_000 }}
+	res, err := tr.Series("")
+	if err != nil || res == nil {
+		t.Fatalf("Series(\"\") = %v, %v", res, err)
+	}
+	if countN(res, "cpu") != 0 {
+		t.Fatal("data for an empty key")
+	}
+}
+
 func TestJobOfCgroup(t *testing.T) {
 	tr := &Tracker{jobs: []*job{{unit: "a.service", alive: true}}}
 	if tr.jobOfCgroup("/user.slice/app.slice/xa.service") != nil {
