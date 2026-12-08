@@ -1,5 +1,10 @@
 # Development notes
 
+Rust is now the chosen implementation: it lives at the repository root
+and is installed as `vitals`. Here, written before the rename, "vitals-rs" is
+today's `vitals`, and "vitals" for the Zig build is today's `vitals-zig`
+(frozen in [testlangs/zig](../testlangs/zig/), with the other ports).
+
 These are measurements and lessons from porting vitals to Rust 1.96.1. They
 are meant to compare directly with the [vitals DEV-NOTES](https://github.com/theontho/vitals/blob/24df663/docs/DEV-NOTES.md).
 

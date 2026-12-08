@@ -42,7 +42,7 @@
 
 <main id="main">
 <header id="top" class="landing-hero">
-  <p class="eyebrow">Linux &amp; macOS · Single binary · Zero dependencies</p>
+  <p class="eyebrow">Linux &amp; macOS · Single binary · Written in Rust</p>
   <h1>Lightweight system monitoring for Linux and macOS.</h1>
   <p class="lede">vitals pairs a 1-second background daemon and local time-series store with an adaptive terminal UI and CLI queries. Watch live CPU, memory, GPUs, sensors, and power across a fleet, scroll back through history, or summarize power cost from one executable.</p>
   <div class="actions">
@@ -99,11 +99,12 @@
   <div class="cols-2">
     <div>
       <h3>Build from source</h3>
-      <pre class="code-block"><code>zig build -Drelease
-install -m 0755 zig-out/bin/vitals ~/.local/bin/
+      <pre class="code-block"><code>./install.sh                  # cargo build --release, ~/.local/bin/vitals
+./install.sh --service        # plus a systemd user unit or LaunchAgent
 
 # Optional: Linux RAPL CPU watts without running the daemon as root
-sudo install -m 0755 zig-out/bin/vitals-rapl /usr/local/bin/
+(cd testlangs/zig &amp;&amp; zig build -Drelease)
+sudo install -m 0755 testlangs/zig/zig-out/bin/vitals-rapl /usr/local/bin/
 sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl</code></pre>
     </div>
     <div>
@@ -121,19 +122,19 @@ vitals fsck                   # verify every chunk CRC and decode</code></pre>
 
 <section id="shootout" aria-labelledby="shootout-h">
   <h2 id="shootout-h">The 11-language shootout</h2>
-  <p>vitals started in Zig and was ported byte-for-byte to Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript (Bun), sharing one disk format and wire protocol. All eleven were benchmarked side by side on 7 December 2026 across a Mac (M1 Pro), a Linux GPU workstation, and a Linux NAS to pick one permanent codebase.</p>
+  <p>vitals started in Zig and was ported byte-for-byte to Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript (Bun), sharing one disk format and wire protocol. All eleven were benchmarked side by side on 7 December 2026 across a Mac (M1 Pro), a Linux GPU workstation, and a Linux NAS to pick one permanent codebase. Rust was chosen: it is now <code>vitals</code> at the root of the repository, and the other ten are a frozen comparison set in <a href="https://github.com/theontho/vitals/tree/main/testlangs">testlangs/</a>. The Rust row here is today’s <code>vitals</code>.</p>
 
   <div class="verdict">
     <h3>Verdict</h3>
     <p>The eight non-GC compiled ports tie at runtime: 0.17 to 0.20% idle CPU on the Mac and gpu-box, TUI draw costs within hundredths of a percent, and startup under 60 ms. With speed equal, safety, parity, and toolchain stability decide the winner.</p>
     <dl class="verdict-list">
       <div>
-        <dt>Keep Rust</dt>
+        <dt>Kept: Rust</dt>
         <dd>Best combined record: tied for lowest runtime cost, 22/22 parity on both hosts, compile-time ownership plus release overflow checks, fastest CSV exporter, and a stable toolchain.</dd>
       </div>
       <div>
         <dt>Runner-up: Zig</dt>
-        <dd>Reference implementation, equally cheap at runtime, and effortless cross-compilation. Trade-off: pre-1.0 churn (~15 breaking changes moving to 0.17).</dd>
+        <dd>The former reference implementation (now frozen as <code>vitals-zig</code>), equally cheap at runtime, and effortless cross-compilation. Trade-off: pre-1.0 churn (~15 breaking changes moving to 0.17).</dd>
       </div>
       <div>
         <dt>Keep C only for size</dt>

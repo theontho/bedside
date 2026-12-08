@@ -8,6 +8,13 @@ By December 2026 every port had caught up with Zig `main` (the history is in
 same work. One language will be kept; this document collects the numbers
 that decision needs.
 
+**Outcome.** Rust was kept. It is now `vitals`, at the repository root, and
+the only implementation still developed. Zig and the other nine are a frozen
+comparison set in [testlangs/](../testlangs/README.md): they still build,
+but get no new features or parity upkeep. The numbers below are unchanged
+from the shootout; in them the Rust row ("rs", `vitals-rs`) is today's
+`vitals`, and Zig's is today's `vitals-zig`.
+
 The raw numbers behind every table are in [shootout/](shootout/) and the
 scripts that produced them in [tools/shootout/](../tools/shootout/).
 
@@ -1083,6 +1090,10 @@ measured under load, so ports in the same cell are not distinguishable.
 | source size (§4) | Nim, Swift, Python (15-16.5k lines) | TypeScript, Zig, Odin, C++, Rust (17-19.5k) | Objective-C, C (21k), Go (23k) |
 
 ## Which to keep
+
+The decision that followed: **Rust was kept** and is now `vitals`; the
+others are frozen in [testlangs/](../testlangs/README.md). The analysis below is
+as written before it.
 
 At run time the measurements do not separate the eight compiled ports
 without a garbage collector: Zig, Rust, C, C++, Odin, Nim, Swift and

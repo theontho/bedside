@@ -2,23 +2,29 @@
 
 ![vitals in ten pane sizes at once: btop style, classic style and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
 
-A small native system monitor for Linux and macOS, written in Zig with no
-third-party dependencies. It has three parts:
+A small native system monitor for Linux and macOS, written in Rust. Its
+only dependency is `libc`. It has three parts:
 
 - **`vitals daemon`** samples the machine every second (every 2 s on macOS)
   and stores samples in a compact columnar time-series store. It keeps raw
   data for 30 days, 1-minute rollups for 2 years and 15-minute rollups for 10
   years, and serves a read-only API.
 - **`vitals`** is a terminal UI. It reads from the local daemon or a remote
-  one, and falls back to sampling by itself. It has history zoom
+  one, and falls back to sampling by itself. It has a btop-style and a
+  classic view, a fleet view, process and sensors boxes, history zoom
   (live/1h/1d/1w/1mo) with scrollback, a per-job view, and a power and cost
   line.
-- **`vitals summary | jobs | export | status | fsck`** report on the stored
-  data.
+- **`vitals summary | jobs | export | status | fsck | import-host-telemetry`**
+  report on the stored data.
 
 On Linux it also tracks [agent-coord](https://github.com/theontho/skill-dump)
 jobs per cgroup: CPU, memory, IO, pressure, GPU memory and utilization, and
 apportioned energy. It compares what each job reserved with what it used.
+
+Rust is the chosen implementation and the only one still developed. It was
+picked after an eleven-language shootout ([docs/SHOOTOUT.md](docs/SHOOTOUT.md));
+the other ten, including Zig, the former reference, are kept as a frozen
+comparison set in [testlangs/](testlangs/README.md).
 
 ```
 gpu-box                                                ↯411W                                               16:26:17
@@ -94,18 +100,25 @@ plug gives power measured at the wall.
 
 ## Install
 
-Requires Zig **0.17.1** (pinned in `mise.toml` and `build.zig.zon`).
+Requires Rust 1.88 or newer. Development uses 1.96.1.
 
 ```sh
-mise install                      # or install zig 0.17.1 another way
-zig build -Drelease               # ReleaseSafe; binaries in zig-out/bin
-install -m 0755 zig-out/bin/vitals ~/.local/bin/
-zig build test                    # unit tests
+./install.sh                     # cargo build --release, then ~/.local/bin/vitals
+./install.sh --service           # also install and start the daemon as a user service
+cargo test                       # unit tests
 ```
 
-`zig build release` cross-compiles the Linux x86_64 binaries into
-`zig-out/release/x86_64-linux`. Build the macOS binary natively on a Mac,
-because it links the system IOKit and CoreFoundation frameworks.
+`install.sh [PREFIX]` installs into another prefix. By hand:
+`cargo build --release` and `install -m 0755 target/release/vitals ~/.local/bin/`.
+
+Dependencies:
+
+- `libc`, for system calls.
+
+Everything else is written by hand, including CRC32, the xz/LZMA2 decoder
+for `import-host-telemetry`, JSON, the terminal UI, the plug's HTTP client
+and the macOS framework bindings. [docs/DEV-NOTES.md](docs/DEV-NOTES.md)
+explains why.
 
 ### CPU power on Linux (optional)
 
@@ -113,9 +126,11 @@ Since 2020 the RAPL energy counters are readable by root only. `vitals-rapl`
 is a tiny helper: it opens the counters, drops every capability, sets
 `no_new_privs` and then only answers "read the counter" requests over a pipe
 (protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md#vitals-rapl-helper-protocol)).
-Install it once:
+The helper is built from the Zig sources in testlangs/zig (Zig 0.17.1);
+install it once:
 
 ```sh
+cd testlangs/zig && zig build -Drelease
 sudo install -m 0755 zig-out/bin/vitals-rapl /usr/local/bin/vitals-rapl
 sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl
 ```
@@ -123,210 +138,201 @@ sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl
 The daemon looks for the helper next to its own binary, then in
 `/usr/local/bin`. Without the helper, power figures cover the GPUs only.
 
-### Running the daemon
+### Running the daemon as a user service
 
-Run `vitals daemon` under your service manager. Two examples (not installed
-by vitals):
+`./install.sh --service` installs and starts one of these (or copy them by
+hand):
 
-```ini
-# ~/.config/systemd/user/vitals.service
-[Unit]
-Description=vitals system stats daemon
-[Service]
-ExecStart=%h/.local/bin/vitals daemon
-Restart=on-failure
-Nice=5
-[Install]
-WantedBy=default.target
-```
+- Linux: [contrib/vitals.service](contrib/vitals.service) as
+  `~/.config/systemd/user/vitals.service`, then
+  `systemctl --user daemon-reload && systemctl --user enable --now vitals`.
+- macOS: [contrib/com.theontho.vitals.plist](contrib/com.theontho.vitals.plist)
+  as `~/Library/LaunchAgents/com.theontho.vitals.plist` with `@HOME@`
+  replaced by your home directory, then
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.vitals.plist`.
+  The log goes to `~/Library/Logs/vitals.log`.
 
-On macOS, use a LaunchAgent whose `ProgramArguments` is
-`[".../vitals", "daemon"]` and has `KeepAlive` set.
-
-Only one daemon can use a data directory at a time (it is guarded by
-`<data>/lock`). For tests, use `--data DIR --socket PATH`.
+Only one daemon can use a data directory at a time; `<data>/lock` enforces
+this. For tests, use `--data DIR --socket PATH`.
 
 ## Usage
 
 ```
-vitals [--host NAME|ADDR]                 TUI (local daemon by default)
-vitals daemon [--data DIR] [--socket P]   collector + read-only API
-vitals status                             daemon, storage use per tier, projection
-vitals summary --since 7d [--json]        avg/p5/p50/p95/max, time above thresholds,
-                                          kWh, cost, idle floor and its yearly cost
+vitals [--host NAME|ADDR]                    TUI (local daemon by default)
+       [--style btop|classic] [--fleet] [--privacy 1|2] [--no-mouse]
+       [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs]
+       [--keys STR] [--scroll N]             one frame as text (with colours), then exit
+vitals --version
+vitals daemon [--data DIR] [--socket P]      collector + read-only API
+vitals status                                daemon, storage use per tier, projection
+vitals summary --since 7d [--json]           avg/p5/p50/p95/max, time above thresholds,
+                                             kWh, cost, idle floor and its yearly cost
 vitals jobs [--since 7d] [--by label|as|repo] [--json]
-                                          reserved vs used cores, memory, GPU, energy
 vitals export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
-vitals fsck                               verify every chunk (CRC and decode)
+vitals fsck                                  verify every chunk (CRC and decode)
+vitals import-host-telemetry DIR             import the older Python collector's archives
 ```
 
-`--since` accepts `30m`, `12h`, `7d`, `2w`, `3mo`, `1y` or a local time
-(`2026-12-01` or `2026-12-01 08:00`). `summary`, `jobs` and `export` use the
-daemon, so the current hour is included. They also take `--host`. Without a
-daemon they read the chunk files directly.
+Every command also accepts `--config PATH`, `--data DIR` and `--socket PATH`.
 
-TUI keys: `q` quit · `tab`/`shift-tab` or `1`–`9` switch host · `-`/`+`
-(or `Z`/`z`) zoom out/in: live ↔ 1h ↔ 1d ↔ 1w ↔ 1mo · `←`/`→` (`h`/`l`) scroll back
-and forth · `L`/`g` back to live · `b` switch between the classic and the
-btop-style view · `s` one scale for download and upload (btop view) · `j`
-jobs view · `f` fleet view · `r` reconnect. With the process box on screen:
-`c`/`m`/`d`/`n`/`e` sort by CPU, memory, disk, network or energy (only the
-keys the host supports are shown in the box's border and respond), `↑`/`↓`
-and `PgUp`/`PgDn` scroll; `o` shows or hides the process and sensors boxes.
+`--since` accepts `30m`, `12h`, `7d`, `2w`, `3mo`, `1y`, or a local time such
+as `2026-12-01` or `2026-12-01 08:00`.
+
+Unknown options are rejected. The TUI needs a terminal; without one, use
+`--dump WxH`.
+
+TUI keys:
+
+| Key | Action |
+|---|---|
+| `q` | quit |
+| `tab` / `shift-tab`, or `1`–`9` | switch host (in the fleet view, `1`–`9` opens that host) |
+| `+` / `z` | zoom in |
+| `-` / `Z` | zoom out (live → 1h → 1d → 1w → 1mo) |
+| `←` / `→`, or `h` / `l` | scroll back and forth |
+| `L` / `g` | back to live |
+| `b` | switch between the btop-style and the classic view |
+| `s` | one scale for download and upload (btop view) |
+| `j` | jobs view |
+| `f` | fleet view |
+| `p` | privacy level for screenshots |
+| `r` | reconnect now |
+| `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy (only the keys the host offers) |
+| `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
+| `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
+| `o` | show or hide the process and sensors boxes |
 
 A narrow window too short for every box (a phone in portrait, a short
 split) gets a page taller than the window instead of dropping or squeezing
-boxes: the footer then shows `▲ N rows` / `▼ N rows`, and `Home`/`End`,
-`shift-↑`/`shift-↓`, `shift-PgUp`/`shift-PgDn`, the wheel or a swipe scroll
-it. `↑`/`↓` and `PgUp`/`PgDn` scroll the process list while its box is on
-screen (and the page at either end of the list), the page otherwise. When
-everything fits nothing changes.
+boxes; the footer shows `▲ N rows` / `▼ N rows`. At either end of the
+process list, `↑`/`↓` go on to scroll the page.
 
 ### Mouse and touch
 
-The TUI turns on mouse reporting (SGR, xterm modes 1000/1002/1006) and
-turns it off again on every exit, on `^Z` (back on with `fg`), on
-`SIGTERM`/`SIGINT`/`SIGHUP` and on a crash. Every click target is something
-on screen with a key:
+Mouse reporting (SGR, xterm modes 1000/1002/1006) is on only when the
+output is a terminal, and turned off again on every exit, on `^Z` (back on
+with `fg`), on `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT`, on a crash signal and
+on a panic. The wheel, a phone's swipe or a left-button drag scrolls (the
+fleet by card rows, the host page by 3 rows, the process list when the
+pointer is over it). A click acts on release over the target it was pressed
+on: fleet cards open their host, the sort keys in the process box's border
+sort, and footer hints that name a key act as that key (`q quits` does
+not). Hold `Shift` to select text, or start with `--no-mouse` (config
+`mouse = false`).
 
-- the wheel, a phone terminal's swipe (sent as wheel steps) or a drag with
-  the left button scrolls: the fleet by card rows, the host view's page by
-  3 rows, the process list when the pointer is over it;
-- a click on a fleet card opens that host (as its number key; also hosts
-  past 9);
-- a click on a sort key in the process box's border sorts by it;
-- a click on a footer hint that names a key acts as that key: `b`, `s`,
-  `o`, `+`, `-`, `←`, `→`, `tab host`, `j jobs` (`j back` in the jobs view),
-  `p privacy`, `f host view`, and the `▲`/`▼` counts (a page up or down).
-  `q quits` is not a click target.
-
-A click acts on release, where it was pressed; a press that moves is a
-drag. Mouse reporting stops the terminal's own text selection: hold `Shift`
-to select in most terminals (`Option` in iTerm2), or start with
-`--no-mouse` (config `mouse = false`). Without mouse reporting, terminals
-that turn the wheel into arrow keys in full-screen programs (xterm mode
-1007, on by default in Rex) scroll through the same `↑`/`↓` keys.
+`--dump` takes `--scroll N` (card rows in the fleet view, rows of a host
+page) and `--keys`, which also takes mouse reports, e.g.
+`--keys $'\e[<65;10;5M'` for one wheel step down at column 10, row 5.
 
 ### On a phone
 
-<img src="docs/phone.png" width="300" align="right" alt="vitals-rs on an iPhone in the Rex app, portrait: the host page with CPU, memory, disks, network and power boxes stacked into one column">
+<img src="docs/phone.png" width="300" align="right" alt="vitals on an iPhone in the Rex app, portrait: the host page with CPU, memory, disks, network and power boxes stacked into one column">
 
 From a phone, run the TUI in a terminal app over ssh, or open a Rex
 session from the Rex phone app (e.g. one made by
 `tools/showcase.sh --phone`). In portrait the host page stacks its boxes
 into one column and becomes a page taller than the screen: swipe to scroll
 it, tap a footer hint to act on it, and tap a fleet card to open that host.
-The screenshot is `vitals-rs --privacy 2` in the Rex iPhone app.
+The screenshot is `vitals --privacy 2` in the Rex iPhone app.
 
 <br clear="right">
 
+### btop-style view
+
+The default view is modelled on [btop](https://github.com/aristocratos/btop).
+It keeps vitals' own panels and adds a process box and a sensors box. `b` switches to the
+classic layout; so do `--style classic` and `style = "classic"` in the
+config.
+
+- **cpu:** a braille graph of total CPU. On hosts with any GPU (discrete,
+  Apple, or an APU's Radeon), the GPU total is mirrored below it; on other
+  hosts, the CPU is. A centred info box holds:
+  - the CPU row and per-core rows with history and %, plus temperatures
+    where the host reports them per core;
+  - load, GPU rows and the GPU detail line (NVIDIA clock and throttle
+    reason, power against the limit, AMD shared memory);
+  - E/P averages and the busiest core.
+
+  The top border shows the host, clock, total power, battery and the sample
+  interval.
+- **mem:** a stacked bar and a stacked braille graph. macOS kinds are
+  app/wired/comp/cache, Linux ones used/kernel/zram/cache, plus free and
+  available. `mem_graphs = "split"` gives one graph per kind.
+- **disks:** I/O rates, an `IO%` sparkline and Used/Free meters per
+  filesystem, plus swap and disks without a filesystem.
+- **net:** download above the centre line and upload below it, with a rates
+  box.
+- **power:** as in the classic view.
+- **proc:** the top processes with pid, program and command line, user,
+  CPU %, memory, disk and network rates and watts (measured on macOS, an
+  estimate from CPU share of package power on Linux). Narrow boxes drop
+  user, network, disk, energy and pid, never the sort column. The bottom
+  border shows the position and how many processes could not be read.
+- **sensors:** every temperature, fan, voltage, current and power reading,
+  grouped and flowing down columns; when not all fit, each group shows its
+  hottest readings and a "+N" count.
+
+Wide terminals (150+ columns) put the processes on the right at full height
+and the sensors beside power; medium ones (100–149) show them only after
+`o`, in the net and disks areas; stacks and strips add them after the other
+boxes. They appear only for daemons that advertise them (`procs=` and
+`sensors=1` in the info reply), and are requested only while on screen.
+
+The layout depends only on the terminal size, so values never move a box:
+
+- under 24 rows the boxes sit side by side (a bottom pane);
+- under 6 rows it becomes unboxed lines;
+- narrow panes stack the boxes, down to 16 columns;
+- under 40 columns each box keeps only its top rule.
+
+Colours and options come from your btop setup: `color_theme` in
+`~/.config/btop/btop.conf`, looked up in `~/.config/btop/themes/`,
+`/usr/share`, `/usr/local/share` and `/opt/homebrew/share/btop/themes/`.
+`theme_background`, `rounded_corners`, `cpu_single_graph`,
+`cpu_invert_lower`, `show_coretemp`, `show_cpu_freq`, `show_battery`,
+`show_uptime`, `net_sync`, `swap_disk` and `show_io_stat` are read too.
+`btop_theme = "name or path"` in the config overrides the theme. Colours
+are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
+256-colour palette is used.
+
+### Hosts, cache and reconnecting
+
+- Switching back to a host within `[cache] ttl` (15 minutes) shows its last
+  graphs and values at once, marked "cached Ns ago", and fetches only the
+  gap.
+- A host whose data has not arrived yet shows "loading…", never the
+  previous host's values.
+- A dropped, silent or refused connection is retried with backoff from 1 s
+  to 10 s. While the local daemon is down, the TUI samples by itself.
+- A `[hosts]` entry that is this machine is skipped, since the local socket
+  already shows it.
+
 ### Fleet view
 
-`f` (or `vitals --fleet`) shows every host in `[hosts]` at once, one box
-each: CPU, GPU and RAM meters with short histories, a CPU graph (GPU
-mirrored below) when there is room, power in the border, and network,
-busiest disk, hottest sensor and load on one line. It opens its own
-connection to each daemon while shown, retries unreachable hosts with the
-same backoff as the main view, and fills the graphs with the last few
-minutes on connect. A host listed twice (the local socket and its tailnet
-address) is shown once, as its first entry in `[hosts]`. `1`–`9` (or a click on its card) opens that host in
-the normal view; `f` goes back. With more hosts than fit (each card keeps at
-least 5 rows: CPU, RAM and the info line) the view scrolls by card rows
-with `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End`, the wheel or a swipe, and the
-footer counts the hosts above and below (`▲ 3 more · ▼ 12 more`). It
-shows up to 256 hosts; more are counted in the footer. `--dump WxH
---fleet` renders it as text.
-
-`--dump` takes `--scroll N` (card rows in the fleet view, rows of a host
-view page) and `--keys`, which also takes mouse reports, e.g.
-`--keys $'\e[<65;10;5M'` for one wheel step down at column 10, row 5.
+`f` (or `--fleet`) shows every host in `[hosts]` at once, one box each:
+CPU, GPU and RAM meters with short histories, a CPU graph with the GPU
+mirrored below when there is room, power and battery in the border, and a
+line with network, busiest disk, hottest sensor, load and the busiest
+process. The view keeps its own connections with the same backoff (name
+lookups run on a thread, every address is tried) and fills the graphs with
+the last few minutes on connect. A host listed twice is shown once. In short
+panes the hosts sit side by side. Cards keep at least 5 rows; with more
+hosts than fit the view scrolls by card rows and the footer counts the
+hosts above and below. Up to 256 hosts are shown; more are counted.
 
 ### Privacy for screenshots
 
-`p` cycles the privacy level (also `--privacy 1|2`); the footer shows it.
-Level 1 hides host names and IP addresses: hosts become `host 1`, `host 2`
-… by tab order, in every view including fleet and status messages; the
-process box drops its user column and command lines. Level 2 also hides
-hardware and OS identity: CPU and GPU models, network interface names,
-disk/volume names (`disk1`, `vol1`), program names (`process 3`) and sensor
-labels (`cpu 2`). Job labels in the jobs view are not masked.
+`p` cycles the privacy level; `--privacy 1|2` sets it at start, and the
+footer shows it.
 
-### btop-style view
+- **Level 1** hides host names and IP addresses: hosts become `host 1`,
+  `host 2` … by tab order, in every view and in status messages.
+  The process box drops its user column and command lines.
+- **Level 2** also hides CPU and GPU models, network interface names,
+  disk and volume names (`disk1`, `vol1`), program names (`process 3`) and
+  sensor labels (`cpu 2`).
 
-The default view is modelled on [btop](https://github.com/aristocratos/btop),
-keeping vitals' own panels and adding a sensors box. The original
-layout is still there: `b` toggles it, or start with `--style classic` or
-`style = "classic"` in the config. It adapts to the pane it is in: under 24
-rows the boxes sit side by side in one row (a bottom pane, the footer goes
-under 12 rows), under 6 rows it becomes unboxed CPU/RAM/GPU lines, and
-narrow panes stack the boxes (a sidebar works down to 16 columns; under
-40 columns each box keeps only its top rule and title, no sides or bottom). Linux
-memory is labelled used/kernel/zram/cache/free/avail, macOS app/wired/
-comp/cache/free. The btop view has:
-
-- **cpu**: braille graph of total CPU, with the GPU total mirrored below
-  (`total ▲▼ gpu-totals`) on hosts with any GPU (discrete, Apple, or an
-  APU's integrated Radeon), or the CPU mirrored on hosts without one; a centred info box with the CPU row (meter,
-  temperature history, °C, W), per-core rows in columns with history and
-  % (and temperature where the host reports it per core), load and GPU
-  rows, E/P averages and the busiest core. The top border holds the host,
-  clock, total power, battery and the sample interval (`2s`, or `zoom 1h`
-  when zoomed). Unlike btop, boxes carry no hotkey numbers and the interval
-  has no -/+ marks: here +/- zoom the history, and no key selects a box.
-  `s` in the net box's `sync` tag is a real key (one scale for both
-  directions).
-- **mem**: one stacked bar and one stacked braille graph of app, wired,
-  compressed and cache (`mem_graphs = "split"` for a graph per kind).
-- **disks**: per filesystem the I/O rates and size, an `IO%` sparkline of
-  the disks underneath, and Used/Free meters as room allows; swap, and
-  disks without a filesystem.
-- **net**: download up and upload down around the centre with auto scale
-  (`s` syncs the two scales), and a rates box with rate, top and total.
-- the GPU is part of the **cpu** box: its total below the CPU graph, a GPU
-  row (meter, %, history, memory, temperature, watts) and, when there is
-  room, a detail line (NVIDIA clock and throttle reason, power against the
-  limit, AMD shared memory). The **power** box is as in the classic view.
-- **proc**: the top processes with pid, program and command line, user,
-  CPU %, memory, disk and network rates and watts; columns the host cannot
-  measure are left out, and narrow boxes drop user, network, disk, energy
-  and pid (never the sort column). The top border holds the sort keys the
-  host supports, the bottom one the scroll position and how many processes
-  could not be read (other users' on macOS).
-- **sensors**: every temperature, fan, voltage, current and power reading,
-  grouped (cpu, gpu, soc, memory, drives, battery, fans, board, power, other,
-  voltage, current) and flowing down columns. When not everything fits each
-  group shows its hottest readings and how many more it has; when even that
-  does not fit, one line per group with its hottest value.
-
-Where they go: wide terminals (150+ columns) put processes on the right at
-full height and sensors beside power; medium ones (100–149) keep the usual
-boxes and `o` swaps processes into the net area and sensors into the disks
-area; narrow stacks and strips add them after the other boxes when there is
-room. `o` turns them off where they are on by default. They appear only for
-daemons that offer them (older daemons are never asked), and are requested
-only while on screen: processes every sample interval (at least 2 s; 4 s
-on hosts with more than about 1,000 processes, where a scan costs twice as
-much), sensors every 5 s.
-
-The layout adapts (CPU across the top, then memory/disks/network, then
-GPU/power; or everything stacked when narrow) and depends only on the
-terminal size, which boxes the host has and `o`, so values never move it.
-
-Colours and a few options come from your btop setup: `color_theme` in
-`~/.config/btop/btop.conf` (looked up in `~/.config/btop/themes/`, then
-`/usr/share`, `/usr/local/share` and `/opt/homebrew/share/btop/themes/`;
-`Default` is btop's built-in palette), and `theme_background`,
-`rounded_corners`, `cpu_single_graph`, `cpu_invert_lower`, `show_coretemp`,
-`show_cpu_freq`, `show_battery`, `show_uptime`, `net_sync`, `swap_disk` and
-`show_io_stat`. `btop_theme = "name or path"` in the vitals config picks a
-theme regardless of btop.conf. The theme is the viewing machine's, also for
-remote hosts. Graphs colour each row by its height on the theme's gradient
-(cpu, download, upload), mini graphs and meters by value along their length;
-memory kinds use used (app), available (wired), a used/cached blend
-(compressed) and cached (cache). Without btop installed the default palette
-is used. Colours use 24-bit SGR when `COLORTERM` is `truecolor` or `24bit`,
-else the 256-colour palette. The btop view draws at any size down to
-16×2 (see the layouts above); only `--style classic` or `b` selects classic.
+Job labels are not masked.
 
 ## Configuration
 
@@ -335,38 +341,36 @@ else the 256-colour palette. The btop view draws at any size down to
 ```toml
 price_per_kwh = 0.55          # enables cost figures
 currency = "$"
-baseline_watts = 30           # added to measured parts for the wall estimate
+baseline_watts = 30           # unmeasured parts, for the wall estimate
 psu_efficiency = 0.9
-interval = 1                  # seconds (macOS default 2)
 style = "btop"                # TUI look: "btop" (default) or "classic"
-mouse = true                  # TUI clicks, wheel and swipes (false: --no-mouse)
-mem_graphs = "merged"         # btop memory box: "merged" (stacked) or "split"
+mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
+mem_graphs = "merged"         # btop memory box: "merged" or "split"
 btop_theme = ""               # btop view theme name or path ("" = btop.conf's)
-data_dir = "~/.local/state/vitals"
 
-[retention]                   # bare numbers are days; 30d, 2y, ... also work
+[retention]                   # days, or 30d / 2y
 raw = 30
-"1m" = "2y"
-"15m" = "10y"
-jobs = 180
+1m = 730
+15m = 3650
 
 [cache]
-ttl = "15m"                   # TUI: a host you tab away from keeps its graphs
-                              # and values this long; returning only fetches the gap
+ttl = "15m"                   # TUI: how long a host you tab away from keeps its data
 
 [api]
-listen = ["100.x.y.z:7777"]   # read-only TCP listeners, e.g. on the tailnet address
+listen = ["100.64.0.1:7777"]  # read-only TCP API; retried every 30 s until it binds
 proc_args = "local"           # process command lines: "local" (Unix socket only), "all", "none"
 
-[hosts]                       # TUI tab / number keys, and --host NAME
-gpu-box = "100.x.y.z:7777"
-nas = "nas.example.ts.net:7777"
+[hosts]                       # for the TUI (tab / 1-9) and --host; port 7777 if none
+gpu-box = "100.64.0.2:7777"
 
 [plug]                        # optional smart plug -> p.wall
-type = "shelly"               # shelly (Gen2+/Plus, falls back to Gen1) or tasmota
+type = "shelly"               # shelly | shelly1 | tasmota
 url = "http://192.0.2.10"
-interval = 2
 ```
+
+Data lives in `~/.local/state/vitals` (`data_dir` in the config, or
+`--data`), the socket is `$XDG_RUNTIME_DIR/vitals.sock` (else `sock` in the
+data dir), and TCP listeners and host addresses default to port 7777.
 
 The TCP API is read-only and unauthenticated. Bind it to a private
 interface, such as a Tailscale address, not to `0.0.0.0` on an untrusted
@@ -386,60 +390,60 @@ network.
 - The format is fully specified in [docs/FORMAT.md](docs/FORMAT.md) and the
   daemon API in [docs/PROTOCOL.md](docs/PROTOCOL.md).
 
-Measured sizes, CPU and memory use, and the reasoning behind the encoding
-(including why there is no general-purpose compressor) are in
-[docs/DEV-NOTES.md](docs/DEV-NOTES.md).
+Measured sizes, CPU and memory use are in
+[docs/DEV-NOTES.md](docs/DEV-NOTES.md). The reasoning behind the encoding
+(including why there is no general-purpose compressor) was written with the
+Zig version, in
+[testlangs/zig/docs/DEV-NOTES.md](testlangs/zig/docs/DEV-NOTES.md#storage-size).
 
 ## Footprint
 
-Measured on the machines it was developed on (details in DEV-NOTES):
+Measured on the machines it was developed on (details in
+[docs/DEV-NOTES.md](docs/DEV-NOTES.md#footprint-measured)):
 
 | | CPU (share of one core) | RSS |
 |---|---|---|
-| daemon, Linux (Ryzen 5600X + RTX 3090, heavily loaded) | ≈0.09% (0.13% with job tracking) | 12.8 MB, of which 4.5 MB anonymous |
-| daemon, macOS (M1 Pro, 2 s interval) | ≈0.17% | 11.3 MB |
-| TUI against the daemon, Linux | ≈0.03% | 3.1 MB |
-| TUI sampling by itself, Linux | ≈0.27% | 29 MB (NVML loaded in-process) |
+| daemon, Linux (Ryzen 5600X + RTX 3090, loaded, job tracking on) | ≈0.15% | 13.4 MB, of which 4.5 MB anonymous |
+| daemon, macOS (M1 Pro, 2 s interval) | ≈0.08% | 11.3 MB |
+| TUI against the daemon, Linux | ≈0.03% | 4.0 MB |
 
-## Implementations
+## Documentation
 
-One repo holds every version while they are compared; one language will
-be kept. They share the on-disk format and wire protocol (docs/), so any
-TUI reads any daemon and the daemons can take over each other's data.
-Each port defaults to its own config (`~/.config/vitals-<impl>/config.toml`),
-data (`~/.local/state/vitals-<impl>`) and socket
-(`$XDG_RUNTIME_DIR/vitals-<impl>.sock`, else `sock` in the data dir), so its
-TUI and CLI exercise its own daemon; the Zig binary keeps `~/.config/vitals`
-and `~/.local/state/vitals`.
+- [docs/FORMAT.md](docs/FORMAT.md) and [docs/PROTOCOL.md](docs/PROTOCOL.md):
+  the on-disk format and the daemon's wire protocol, which every
+  implementation follows.
+- [docs/DEV-NOTES.md](docs/DEV-NOTES.md): build times, code size, tests,
+  footprint, storage size, dependencies and bugs.
+- [docs/COMPARISON.md](docs/COMPARISON.md): Rust and Zig compared, from when
+  the Rust version was written as a port of Zig.
+- [docs/SHOOTOUT.md](docs/SHOOTOUT.md): the measured comparison of all
+  eleven implementations, and why Rust was kept.
+- [parity/REPORT.md](parity/REPORT.md): the parity harness and its results.
 
-| dir | language | binary | build |
-|---|---|---|---|
-| `src/` (root) | Zig | `vitals-zig` | `zig build -Drelease` |
-| `rust/` | Rust | `vitals-rs` | `cd rust && cargo build --release` |
-| `odin/` | Odin | `vitals-odin` | `cd odin && ./build.sh` |
-| `c/` | C | `vitals-c` | `cd c && make` |
-| `cpp/` | C++ | `vitals-cpp` | `cd cpp && make -j4` |
-| `nim/` | Nim | `vitals-nim` | `cd nim && ./build.sh` |
-| `objc/` | Objective-C | `vitals-objc` | see testlangs/objc/README.md (GNUstep on Linux) |
-| `swift/` | Swift | `vitals-swift` | `cd swift && swift build -c release` |
-| `ts/` | TypeScript (Bun) | `vitals-ts` | see testlangs/ts/README.md |
-| `go/` | Go | `vitals-go` | `cd go && go build -o build/vitals-go ./cmd/vitals-go` |
-| `python/` | Python (port; stdlib only) | `vitals-py` | none (`cd python && ./install.sh`) |
-| `testlangs/python/original/` | Python (the original, no daemon) | `vitals` | none |
+## Other implementations
 
-Each port's README and docs/COMPARISON.md describe its build, install and
-how it compares (size, CPU/RAM, safety, bugs found in the others).
-docs/SHOOTOUT.md is the measured comparison of all eleven: idle and TUI
-cost, latency, build time, size, parity, safety and development effort,
-with a summary of which to keep.
+[testlangs/](testlangs/README.md) holds the ten other implementations from
+the shootout: Zig (the former reference) and ports to C, C++, Odin, Go,
+Nim, Swift, Objective-C, Python and TypeScript. They are frozen: no new
+features and no parity upkeep, but they still build and their tests still
+pass. They share the on-disk format and wire protocol, so any TUI reads any
+daemon. Each defaults to its own config (`~/.config/vitals-<impl>/`), data
+(`~/.local/state/vitals-<impl>`) and socket, so it can run beside vitals.
 
-To watch them side by side, `tools/wall.sh` opens every port's TUI in one
-Rex tab, a 4×3 grid of equal panes, with
-`tools/wall-mon.py` in the twelfth pane showing each TUI's and daemon's CPU
-(over the last 5 s and since it started) and memory. `tools/wall.sh HOST`
-opens them in a Rex session on HOST (a host from `rex hosts`, e.g. lin-gpu); `WALL_ARGS="--fleet" tools/wall.sh`
-passes arguments to every TUI. The monitor also runs alone in any terminal:
-`python3 tools/wall-mon.py`.
+In the shootout documents and the parity report, written before the
+rename, "vitals-rs" (the Rust port) is today's `vitals`, and "vitals (Zig)"
+there is today's `vitals-zig`.
+
+`parity/run.sh` compares any set of implementations against the first one,
+by default `vitals` against Zig, C, Odin, Nim and Swift.
+
+To watch them side by side, `tools/wall.sh` opens every implementation's
+TUI in one Rex tab, a 4×3 grid of equal panes, with `tools/wall-mon.py` in
+the twelfth pane showing each TUI's and daemon's CPU (over the last 5 s and
+since it started) and memory. `tools/wall.sh HOST` opens them in a Rex
+session on HOST (a host from `rex hosts`); `WALL_ARGS="--fleet"
+tools/wall.sh` passes arguments to every TUI. The monitor also runs alone
+in any terminal: `python3 tools/wall-mon.py`.
 
 `tools/showcase.sh` shows how one TUI adapts to its pane: a Rex tab
 "vitals showcase" with ten panes of deliberately different sizes and
@@ -448,19 +452,20 @@ classic style view, the fleet view, a small btop style and a small classic
 style pane, a tiny pane (unboxed CPU/RAM/GPU lines), a four-row fleet, a
 phone-shaped portrait pane, a narrow sidebar and a short strip across
 the bottom. Every pane runs with `--privacy 2`, so the tab can be
-screenshotted as is. `VITALS=vitals-rs tools/showcase.sh` shows another
-port; `tools/showcase.sh HOST` opens it in a Rex session on HOST.
+screenshotted as is. `VITALS=vitals-zig tools/showcase.sh` shows another
+implementation; `tools/showcase.sh HOST` opens it in a Rex session on HOST.
 `tools/showcase.sh --phone [HOST]` opens a Rex session "vitals phone" for
 the Rex phone app (or any client) instead: tabs `vitals`, `fleet` and
 `classic`, one full-screen pane each, sized by whichever client shows them.
 
 ## History
 
-`testlangs/python/original/vitals` is the original single-file Python monitor this
-project started from, kept unchanged for comparison (see
-testlangs/python/original/README.md). It moved there from `python/vitals` when
-`python/` became the full Python port (`vitals-py`: daemon, store, CLI and
-TUI, standard library only; see testlangs/python/README.md).
+The project started as a single-file Python monitor with no daemon, kept as
+[testlangs/python/original/](testlangs/python/original/README.md). It was
+installed as `vitals` until the Rust implementation took the name; it is
+now `vitals-legacy`. vitals was then written in Zig, ported to ten other
+languages, compared ([docs/SHOOTOUT.md](docs/SHOOTOUT.md)), and Rust was
+kept.
 
 ## License
 
