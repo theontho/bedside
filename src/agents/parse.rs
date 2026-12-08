@@ -7,7 +7,8 @@
 use super::prices;
 use crate::json::{self, Value};
 
-/// Agent kinds with an adapter. OpenCode (SQLite) is not one yet.
+/// Agent kinds with an adapter. OpenCode keeps its sessions in SQLite
+/// (`super::opencode`), not in a log these line parsers read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord)]
 pub enum Kind {
     Claude = 0,
@@ -15,14 +16,15 @@ pub enum Kind {
     Pi = 2,
     Copilot = 3,
     Agy = 4,
+    OpenCode = 5,
 }
 
-pub const KINDS: [Kind; 5] = [Kind::Claude, Kind::Codex, Kind::Pi, Kind::Copilot, Kind::Agy];
+pub const KINDS: [Kind; 6] = [Kind::Claude, Kind::Codex, Kind::Pi, Kind::Copilot, Kind::Agy, Kind::OpenCode];
 pub const NKINDS: usize = KINDS.len();
 
 impl Kind {
     pub fn name(self) -> &'static str {
-        ["claude", "codex", "pi", "copilot", "agy"][self as usize]
+        ["claude", "codex", "pi", "copilot", "agy", "opencode"][self as usize]
     }
     pub fn from_name(s: &str) -> Option<Kind> {
         KINDS.iter().copied().find(|k| k.name() == s)
@@ -203,6 +205,7 @@ pub fn parse_line(kind: Kind, line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         Kind::Pi => pi(line, ctx, out),
         Kind::Copilot => copilot(line, ctx, out),
         Kind::Agy => agy(line, ctx, out),
+        Kind::OpenCode => {}
     }
 }
 
@@ -211,7 +214,7 @@ fn parse(line: &[u8]) -> Option<Value> {
     json::parse(s).ok().filter(|v| matches!(v, Value::Obj(_)))
 }
 
-fn push(ctx: &mut Ctx, out: &mut Found, ts: i64, model: &str, u: Usage) {
+pub(super) fn push(ctx: &mut Ctx, out: &mut Found, ts: i64, model: &str, u: Usage) {
     if u.tokens() == 0 && u.cost.unwrap_or(0.0) == 0.0 {
         return;
     }
