@@ -200,6 +200,15 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
     unreachable!()
 }
 
+/// macOS memory pressure worth a warning line: "warn" (2) or "critical" (4).
+pub(crate) fn mem_press_word(level: Option<f64>) -> Option<&'static str> {
+    match level? as i64 {
+        2 => Some("warn"),
+        4 => Some("critical"),
+        _ => None,
+    }
+}
+
 pub(crate) fn watts_str(w: f64) -> SBuf<16> {
     if w < 10.0 { sf!(16, "{w:.1}W", w = zf(w)) } else { sf!(16, "{w:.0}W", w = zf(w)) }
 }
@@ -2456,6 +2465,9 @@ impl State<'_> {
         if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
             p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), Style::fg(Color::Yellow));
             p.nl();
+        } else if let Some(lv) = mem_press_word(d.get("mem.press")) {
+            p.txt(0, &sf!(96, "memory pressure {lv}"), Style::fg(Color::Yellow));
+            p.nl();
         }
     }
 
@@ -3368,6 +3380,14 @@ mod tests {
         assert_eq!(fmt_cut(10, format_args!("abcdef{}", "ééé")), "abcdef\u{2026}");
         assert_eq!(fmt_cut(10, format_args!("€€€€")), "€€\u{2026}");
         assert_eq!(fmt_cut(2, format_args!("abc")), "a");
+    }
+
+    #[test]
+    fn mac_memory_pressure_warns_from_level_2() {
+        assert_eq!(mem_press_word(None), None);
+        assert_eq!(mem_press_word(Some(1.0)), None);
+        assert_eq!(mem_press_word(Some(2.0)), Some("warn"));
+        assert_eq!(mem_press_word(Some(4.0)), Some("critical"));
     }
 
     #[test]

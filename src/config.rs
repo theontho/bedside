@@ -72,6 +72,9 @@ pub struct Config {
     pub btop_theme: String,
     /// TUI: how long a host switched away from keeps its state ([cache] ttl).
     pub cache_ttl: i64,
+    /// `summary`'s "% time above" limits ([thresholds]; names or globs),
+    /// in file order, consulted before the built-in defaults.
+    pub thresholds: Vec<crate::series::Threshold>,
 }
 
 impl Default for Config {
@@ -101,6 +104,7 @@ impl Default for Config {
             mem_graphs: "merged".into(),
             btop_theme: String::new(),
             cache_ttl: 900,
+            thresholds: Vec::new(),
         }
     }
 }
@@ -347,6 +351,15 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 "tokens" => cfg.tokens = PathBuf::from(expand(val)),
                 _ => {}
             },
+            "thresholds" => {
+                // a number, or false / "off" to turn a built-in default off
+                let limit = match val {
+                    "false" | "off" => None,
+                    v => Some(num(v).map_err(|e| format!("config line {}: {e}", lineno + 1))?),
+                };
+                cfg.thresholds.retain(|t| t.pattern != key);
+                cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
+            }
             "hosts" => cfg.hosts.push(parse_host(key, val_raw).map_err(|e| format!("config line {}: {e}", lineno + 1))?),
             "plug" | "power.plug" => match key {
                 "type" => cfg.plug.kind = val.to_string(),
@@ -406,6 +419,11 @@ url = "http://192.0.2.10"
         assert_eq!((cfg.hosts[2].addr.as_str(), cfg.hosts[2].token.as_str()), ("100.64.0.3:7777", "file:/keys/lab"));
         assert_eq!((cfg.hosts[3].name.as_str(), cfg.hosts[3].addr.as_str(), cfg.hosts[3].token.as_str()), ("odd", "[fd7a::1]:7777", "env:VITALS_KEY"));
         assert_eq!(cfg.plug.kind, "shelly");
+        assert!(cfg.thresholds.is_empty());
+        apply(&mut cfg, "[thresholds]\ncpu = 80  # busy\n\"t.cpu\" = 85\n\"g*.t\" = 80\n'd.*.u' = off\nmem.press = false\n").unwrap();
+        let th: Vec<(&str, Option<f64>)> = cfg.thresholds.iter().map(|t| (t.pattern.as_str(), t.limit)).collect();
+        assert_eq!(th, [("cpu", Some(80.0)), ("t.cpu", Some(85.0)), ("g*.t", Some(80.0)), ("d.*.u", None), ("mem.press", None)]);
+        assert!(apply(&mut cfg, "[thresholds]\ncpu = lots").is_err());
         assert!(apply(&mut cfg, "nonsense").is_err());
         assert!(apply(&mut cfg, "[hosts]\nx = { token = \"file:/k\" }").is_err(), "no addr");
         assert!(apply(&mut cfg, "[api]\nauth = \"maybe\"").is_err());

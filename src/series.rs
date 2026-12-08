@@ -86,6 +86,8 @@ pub enum Unit {
     Mhz,
     Load,
     Rpm,
+    /// stalled milliseconds per second (PSI totals)
+    MsPerS,
 }
 
 /// Display unit from a series name (see docs/PROTOCOL.md, "Series").
@@ -97,6 +99,13 @@ pub fn unit_of(name: &str) -> Unit {
     }
     if sw("fan.") {
         return Unit::Rpm;
+    }
+    if sw("stall.") {
+        return Unit::MsPerS;
+    }
+    // counts and levels whose prefix would otherwise make them % or MiB
+    if name == "cpu.nbusy" || name == "mem.press" || name == "mem.dcmp" {
+        return Unit::Count;
     }
     if sw("t.") || ew(".temp") {
         return Unit::Celsius;
@@ -146,6 +155,7 @@ pub fn unit_suffix(u: Unit) -> &'static str {
         Unit::Celsius => "C",
         Unit::Mhz => "MHz",
         Unit::Rpm => "rpm",
+        Unit::MsPerS => "ms/s",
         _ => "",
     }
 }
@@ -155,7 +165,11 @@ pub fn default_threshold(name: &str) -> Option<f64> {
     let gpu = name.starts_with('g');
     match name {
         "cpu" => Some(90.0),
+        // one core saturated (single-thread bound) while the average looks fine
+        "cpu.max" => Some(95.0),
         "t.cpu" => Some(85.0),
+        // macOS memory pressure: 2 = warn, 4 = critical
+        "mem.press" => Some(1.0),
         _ if gpu && name.ends_with(".t") => Some(80.0),
         _ if gpu && name.ends_with(".u") => Some(90.0),
         _ if name.starts_with("psi.mem") => Some(10.0),
@@ -163,6 +177,109 @@ pub fn default_threshold(name: &str) -> Option<f64> {
         _ if name.starts_with("d.") && name.ends_with(".u") => Some(90.0),
         _ => None,
     }
+}
+
+/// One `[thresholds]` entry of the config: a series name or a glob
+/// (`*`, `?`, `[abc]`, `[!a-z]`) and its limit; `None` turns a default off.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Threshold {
+    pub pattern: String,
+    pub limit: Option<f64>,
+}
+
+/// The "% time above" threshold of a series: an exact `[thresholds]` name
+/// first, then the first glob that matches (in config order), else the
+/// built-in default.
+pub fn threshold_for(name: &str, configured: &[Threshold]) -> Option<f64> {
+    if let Some(t) = configured.iter().find(|t| t.pattern == name) {
+        return t.limit;
+    }
+    if let Some(t) = configured.iter().find(|t| is_glob(&t.pattern) && glob_match(t.pattern.as_bytes(), name.as_bytes())) {
+        return t.limit;
+    }
+    default_threshold(name)
+}
+
+pub fn is_glob(p: &str) -> bool {
+    p.contains(['*', '?', '['])
+}
+
+/// Shell-style glob match (fnmatch without flags: `*` also matches dots).
+pub fn glob_match(p: &[u8], s: &[u8]) -> bool {
+    // iterative, with one backtrack point for the last `*`
+    let (mut pi, mut si) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        if pi < p.len() {
+            match p[pi] {
+                b'*' => {
+                    star = Some((pi, si));
+                    pi += 1;
+                    continue;
+                }
+                b'?' => {
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+                b'[' => {
+                    if let Some((ok, next)) = class_match(&p[pi..], s[si]) {
+                        if ok {
+                            pi += next;
+                            si += 1;
+                            continue;
+                        }
+                    } else if s[si] == b'[' {
+                        // an unclosed `[` is a literal
+                        pi += 1;
+                        si += 1;
+                        continue;
+                    }
+                }
+                c if c == s[si] => {
+                    pi += 1;
+                    si += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match star {
+            Some((sp, ss)) => {
+                pi = sp + 1;
+                si = ss + 1;
+                star = Some((sp, ss + 1));
+            }
+            None => return false,
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
+}
+
+/// `[...]` at the start of `p` against `c`: (matched, pattern bytes used),
+/// or None when the class is not closed.
+fn class_match(p: &[u8], c: u8) -> Option<(bool, usize)> {
+    let mut i = 1;
+    let neg = matches!(p.get(i), Some(b'!') | Some(b'^'));
+    if neg {
+        i += 1;
+    }
+    let mut hit = false;
+    let mut first = true;
+    while i < p.len() {
+        if p[i] == b']' && !first {
+            return Some((hit != neg, i + 1));
+        }
+        first = false;
+        if i + 2 < p.len() && p[i + 1] == b'-' && p[i + 2] != b']' {
+            hit |= p[i] <= c && c <= p[i + 2];
+            i += 3;
+        } else {
+            hit |= p[i] == c;
+            i += 1;
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -188,5 +305,47 @@ mod tests {
         assert_eq!(unit_of("load15"), Unit::Load);
         assert_eq!(unit_of("g0.mem"), Unit::Mib);
         assert_eq!(unit_of("g0.pw"), Unit::Watts);
+        assert_eq!(unit_of("cpu.max"), Unit::Pct);
+        assert_eq!(unit_of("cpu.nbusy"), Unit::Count);
+        assert_eq!(unit_of("stall.io.f"), Unit::MsPerS);
+        assert_eq!(unit_suffix(unit_of("stall.cpu")), "ms/s");
+        assert_eq!(unit_of("mem.press"), Unit::Count);
+        assert_eq!(unit_of("mem.dcmp"), Unit::Count);
+        assert_eq!(unit_of("mem.comp.orig"), Unit::Mib);
+        assert_eq!(unit_of("p.in"), Unit::Watts);
+    }
+
+    #[test]
+    fn globs_match_like_fnmatch() {
+        let m = |p: &str, s: &str| glob_match(p.as_bytes(), s.as_bytes());
+        assert!(m("g*.t", "g0.t"));
+        assert!(m("g*.t", "g12.t"));
+        assert!(!m("g*.t", "g0.tx"));
+        assert!(m("*", ""));
+        assert!(m("d.*.u", "d.nvme0n1.u"));
+        assert!(m("t.nvme?", "t.nvme0"));
+        assert!(!m("t.nvme?", "t.nvme10"));
+        assert!(m("g[01].pw", "g1.pw"));
+        assert!(!m("g[!01].pw", "g1.pw"));
+        assert!(m("g[0-3].pw", "g2.pw"));
+        assert!(!m("g[0-3].pw", "g7.pw"));
+        assert!(m("a[b", "a[b"), "an unclosed class is literal");
+        assert!(m("*.*.*", "n.eth0.rx"));
+        assert!(!m("cpu", "cpu.max"));
+        assert!(m("a*b*c", "aXXbYYbZc"));
+    }
+
+    #[test]
+    fn thresholds_exact_then_globs_in_order_then_defaults() {
+        let t = |p: &str, l: Option<f64>| Threshold { pattern: p.into(), limit: l };
+        let cfg = [t("g*.t", Some(70.0)), t("g0.t", Some(85.0)), t("g*", Some(1.0)), t("cpu", None), t("psi.*", Some(5.0))];
+        assert_eq!(threshold_for("g0.t", &cfg), Some(85.0), "an exact name wins over an earlier glob");
+        assert_eq!(threshold_for("g1.t", &cfg), Some(70.0), "the first matching glob wins");
+        assert_eq!(threshold_for("g1.pw", &cfg), Some(1.0));
+        assert_eq!(threshold_for("cpu", &cfg), None, "off");
+        assert_eq!(threshold_for("psi.mem", &cfg), Some(5.0));
+        assert_eq!(threshold_for("t.cpu", &cfg), Some(85.0), "built-in default");
+        assert_eq!(threshold_for("cpu", &[]), Some(90.0));
+        assert_eq!(threshold_for("stall.io", &[]), None);
     }
 }

@@ -188,6 +188,8 @@ unsafe extern "C" {
     pub fn IOServiceGetMatchingServices(main: mach_port_t, matching: CFTypeRef, it: *mut io_object_t) -> kern_return_t;
     pub safe fn IOIteratorNext(it: io_object_t) -> io_object_t;
     pub safe fn IOObjectRelease(o: io_object_t) -> kern_return_t;
+    /// Nonzero when both refer to the same kernel object.
+    pub safe fn IOObjectIsEqualTo(a: io_object_t, b: io_object_t) -> c_int;
     pub fn IORegistryEntryCreateCFProperty(e: io_object_t, key: CFTypeRef, alloc: *const c_void, opts: u32) -> CFTypeRef;
     pub fn IORegistryEntrySearchCFProperty(
         e: io_object_t,

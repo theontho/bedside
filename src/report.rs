@@ -1,12 +1,12 @@
 //! `vitals summary`, `vitals jobs` and `vitals export`.
 //!
 //! Data comes from the daemon (local socket, or `--host` name/address), which
-//! includes the open hour; without a daemon the local chunk files are read
-//! directly (the last, unsealed hour is then missing).
+//! includes the open hour; without a daemon the local chunk files and the
+//! WAL (the open hour) are read directly.
 use crate::config::Config;
 use crate::energy::{self, Params};
 use crate::proto::{self, Conn, RFrame, RSeries, resp};
-use crate::series::{default_threshold, unit_of, unit_suffix};
+use crate::series::{Threshold, threshold_for, unit_of, unit_suffix};
 use crate::store::{self, ChunkReader, QueryResult};
 use crate::{elog, json, jobs, sys};
 use std::fmt::Write as _;
@@ -85,9 +85,9 @@ impl<'a> Source<'a> {
                     cfg,
                     conn: None,
                     info,
-                    names: local_names(&cfg.data_dir),
+                    names: local_names(&cfg.data_dir, cfg.tiers),
                     interval: cfg.interval,
-                    label: format!("{} (files; open hour not included)", sys::hostname()),
+                    label: format!("{} (files, no daemon)", sys::hostname()),
                 })
             }
         }
@@ -125,6 +125,8 @@ impl<'a> Source<'a> {
         let tier = store::pick_tier(&self.cfg.tiers, start, step, sys::now());
         let mut res = QueryResult::new(names, start, end, step, tier.name);
         store::query_files(&self.cfg.data_dir, &tier, &mut res);
+        // the open hour, from the WAL the daemon left
+        crate::db::Db::add_wal_readonly(&self.cfg.data_dir, self.cfg.tiers, &mut res);
         Ok(RFrame::from_result(&res))
     }
 
@@ -145,10 +147,13 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Series names from the newest raw chunks (no daemon running).
-fn local_names(root: &std::path::Path) -> Vec<String> {
+/// Series names from the WAL and the newest raw chunks (no daemon running).
+fn local_names(root: &std::path::Path, tiers: store::Tiers) -> Vec<String> {
     let dir = store::tier_dir(root, "raw");
     let mut list: Vec<String> = Vec::new();
+    if let Some((_, reg)) = crate::db::Db::read_wal(root, tiers) {
+        list.extend(reg.list.into_iter().map(|s| s.name));
+    }
     for &start in store::list_chunks(&dir).iter().rev().take(3) {
         let Ok(data) = store::read_chunk(&dir, start) else { continue };
         let Ok(mut cr) = ChunkReader::open(&data) else { continue };
@@ -225,8 +230,8 @@ struct Stats {
     above: Option<f64>,
 }
 
-fn compute_stats(s: &RSeries) -> Option<Stats> {
-    let thr = default_threshold(&s.name);
+fn compute_stats(s: &RSeries, thresholds: &[Threshold]) -> Option<Stats> {
+    let thr = threshold_for(&s.name, thresholds);
     let (mut sum, mut n, mut mx, mut above) = (0.0, 0.0, f64::NEG_INFINITY, 0.0);
     let mut vals = Vec::new();
     for bk in s.b.iter().filter(|b| b.n > 0) {
@@ -255,6 +260,34 @@ fn compute_stats(s: &RSeries) -> Option<Stats> {
         thr,
         above: thr.map(|_| 100.0 * above / n),
     })
+}
+
+/// Series of the hour-of-day breakdown (host-telemetry's, minus GPU and PSI).
+const HOURLY: [&str; 3] = ["cpu", "load1", "mem.used"];
+
+/// Mean of each local hour of the day (0..23), weighted by samples: bucket
+/// `i` covers `[start + i*step, +step)` and counts for the hour its middle
+/// falls in. `hour_of` maps a Unix time to its local hour, so DST changes
+/// are followed (the repeated hour of a fall-back night gets both, a
+/// skipped spring-forward hour nothing). None for buckets over an hour.
+fn by_hour(s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) -> Option<[Option<f64>; 24]> {
+    if step == 0 || step > 3600 {
+        return None;
+    }
+    let mut sum = [(0.0f64, 0.0f64); 24];
+    for (i, bk) in s.b.iter().enumerate().filter(|(_, b)| b.n > 0) {
+        let mid = start + i as i64 * step as i64 + step as i64 / 2;
+        let h = (hour_of(mid) % 24) as usize;
+        let w = bk.n as f64;
+        sum[h].0 += real(bk.avg, s.scale) * w;
+        sum[h].1 += w;
+    }
+    Some(sum.map(|(v, n)| (n > 0.0).then(|| v / n)))
+}
+
+/// The local hour of a Unix time (on the machine running vitals).
+fn local_hour(t: i64) -> u32 {
+    sys::local_tm(t).hour
 }
 
 #[derive(Default)]
@@ -317,6 +350,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
     let mut stats = Vec::new();
     let mut tier = String::new();
     let mut coverage = 0.0;
+    let mut hours: Vec<(&str, [Option<f64>; 24])> = Vec::new();
     for name in src.names.clone() {
         if !wanted(&name) {
             continue;
@@ -329,10 +363,16 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
             let per_bucket = step as f64 / src.interval.max(1) as f64;
             coverage = 100.0 * n / (per_bucket * f.nb as f64);
         }
-        if let Some(st) = compute_stats(&f.series[0]) {
+        if let Some(st) = compute_stats(&f.series[0], &cfg.thresholds) {
             stats.push(st);
         }
+        if let Some(k) = HOURLY.iter().position(|h| *h == name)
+            && let Some(hs) = by_hour(&f.series[0], f.start, f.step, &local_hour)
+        {
+            hours.push((HOURLY[k], hs));
+        }
     }
+    hours.sort_by_key(|(n, _)| HOURLY.iter().position(|h| h == n));
     let es = compute_energy(&mut src, start, now, step)?;
     let price = src.num("price_per_kwh");
     let cur = src.get("currency").unwrap_or("$").to_string();
@@ -370,7 +410,33 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         json_num(&mut o, es.idle_w.map(|w| w * 8.766));
         o.push_str(",\"idle_cost_year\":");
         json_num(&mut o, es.idle_w.zip(price).map(|(w, p)| w * 8.766 * p));
-        let _ = writeln!(o, ",\"method\":{}}}}}", json::quote(es.method.map_or("none", |m| m.tag())));
+        let _ = write!(o, ",\"method\":{}}}", json::quote(es.method.map_or("none", |m| m.tag())));
+        // local hour of day -> mean, 24 entries each (null = no data)
+        o.push_str(",\"by_hour\":{");
+        for (k, (name, hs)) in hours.iter().enumerate() {
+            if k > 0 {
+                o.push(',');
+            }
+            let _ = write!(o, "{}:[", json::quote(name));
+            for (h, v) in hs.iter().enumerate() {
+                if h > 0 {
+                    o.push(',');
+                }
+                json_num(&mut o, *v);
+            }
+            o.push(']');
+        }
+        // the [thresholds] entries in effect (before the built-in defaults)
+        o.push_str("},\"thresholds\":[");
+        for (k, t) in cfg.thresholds.iter().enumerate() {
+            if k > 0 {
+                o.push(',');
+            }
+            let _ = write!(o, "{{\"pattern\":{},\"limit\":", json::quote(&t.pattern));
+            json_num(&mut o, t.limit);
+            o.push('}');
+        }
+        o.push_str("]}\n");
         return write_out(&o);
     }
     let _ = writeln!(
@@ -408,7 +474,62 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         }
         None => o.push_str("energy   no power series recorded\n"),
     }
+    hour_table(&mut o, &hours);
     write_out(&o)
+}
+
+/// `--metrics a,b,g0.*`: names as given, globs expanded in the host's
+/// series order; each series once.
+fn expand_metrics(list: &str, names: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if crate::series::is_glob(item) {
+            for n in names.iter().filter(|n| crate::series::glob_match(item.as_bytes(), n.as_bytes())) {
+                if !out.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+        } else if !out.iter().any(|o| o == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
+/// "by hour of day (local), averages:" and a row per hour with data.
+fn hour_table(o: &mut String, hours: &[(&str, [Option<f64>; 24])]) {
+    if hours.is_empty() {
+        return;
+    }
+    o.push_str("\nby hour of day (local), averages:\nhour");
+    for (name, _) in hours {
+        let label = if *name == "mem.used" { "mem.used G" } else { name };
+        let _ = write!(o, " {label:>10}");
+    }
+    o.push('\n');
+    for h in 0..24 {
+        if hours.iter().all(|(_, hs)| hs[h].is_none()) {
+            continue;
+        }
+        let _ = write!(o, "{h:02}  ");
+        for (name, hs) in hours {
+            match hs[h] {
+                Some(v) if *name == "mem.used" => {
+                    let _ = write!(o, " {:>10.1}", crate::sys::zf(v / 1024.0));
+                }
+                Some(v) if *name == "load1" => {
+                    let _ = write!(o, " {:>10.2}", crate::sys::zf(v));
+                }
+                Some(v) => {
+                    let _ = write!(o, " {:>10.1}", crate::sys::zf(v));
+                }
+                None => {
+                    let _ = write!(o, " {:>10}", "-");
+                }
+            }
+        }
+        o.push('\n');
+    }
 }
 
 fn write_out(s: &str) -> io::Result<()> {
@@ -642,7 +763,8 @@ pub fn export_csv(
     // before the columns are allocated (daemon or not)
     proto::check_query::<&str>(start, end, step, &[]).map_err(io::Error::other)?;
     let names: Vec<String> = match metrics {
-        Some(list) => list.split(',').filter(|n| !n.is_empty()).map(String::from).collect(),
+        // names, or globs (`g0.*`, `stall.*`) over the series the host has
+        Some(list) => expand_metrics(list, &src.names),
         None => src.names.iter().filter(|n| wanted(n)).cloned().collect(),
     };
     let nb = (end - start + step as i64 - 1).div_euclid(step as i64) as usize;
@@ -741,5 +863,93 @@ mod tests {
         assert!(o.contains(" 0.1/0.3 "), "{o}");
         assert!(o.contains("  0.3 "), "{o}");
         assert!(o.contains("0.3Wh"), "{o}");
+    }
+
+    fn series_of(name: &str, scale: u32, vals: &[Option<i32>]) -> RSeries {
+        let b = vals
+            .iter()
+            .map(|v| match v {
+                Some(x) => proto::Bucket { n: 1, min: *x, avg: *x, max: *x },
+                None => proto::Bucket { n: 0, min: proto::NONE, avg: proto::NONE, max: proto::NONE },
+            })
+            .collect();
+        RSeries { name: name.into(), scale, b }
+    }
+
+    /// America/New_York in 2026 without a tz database: EST (UTC-5), EDT
+    /// (UTC-4) from 2026-03-08 07:00 UTC to 2026-11-01 06:00 UTC.
+    const SPRING: i64 = 1_772_953_200;
+    const FALL: i64 = 1_793_512_800;
+    fn ny_hour(t: i64) -> u32 {
+        let off = if (SPRING..FALL).contains(&t) { -4 * 3600 } else { -5 * 3600 };
+        ((t + off).rem_euclid(86400) / 3600) as u32
+    }
+
+    #[test]
+    fn hour_of_day_means_are_weighted_and_follow_dst() {
+        // 15-minute buckets from 2026-03-08 00:00 EST across spring forward:
+        // local 00, 01, then 03 (02:00 does not exist that night)
+        let start = SPRING - 2 * 3600;
+        let vals: Vec<Option<i32>> = (0..12).map(|i| Some(i / 4 * 100 + 10)).collect();
+        let hs = by_hour(&series_of("cpu", 10, &vals), start, 900, &ny_hour).unwrap();
+        assert_eq!((hs[0], hs[1], hs[2], hs[3]), (Some(1.0), Some(11.0), None, Some(21.0)));
+        // fall back: 01:00-02:00 local happens twice and both count for 01
+        let start = FALL - 2 * 3600; // 00:00 EDT
+        let vals: Vec<Option<i32>> = (0..3).map(|i| Some((i + 1) * 10)).collect();
+        let hs = by_hour(&series_of("load1", 100, &vals), start, 3600, &ny_hour).unwrap();
+        assert_eq!(hs[0], Some(0.1));
+        assert_eq!(hs[1], Some(0.25), "01 EDT (0.2) and 01 EST (0.3)");
+        assert_eq!(hs[2], None);
+        // weights: n samples per bucket; missing buckets are skipped
+        let mut s = series_of("mem.used", 1, &[Some(1000), Some(4000), None]);
+        s.b[1].n = 3;
+        let hs = by_hour(&s, SPRING + 3600 * 5, 60, &ny_hour).unwrap();
+        assert_eq!(hs[ny_hour(SPRING + 3600 * 5) as usize], Some(3250.0));
+        // buckets wider than an hour cannot be split by hour
+        assert!(by_hour(&s, 0, 7200, &ny_hour).is_none());
+    }
+
+    /// The real conversion (localtime_r) across both 2026 New York changes,
+    /// run in a child process with a POSIX TZ rule (no tz database needed,
+    /// and this process's own TZ is left alone).
+    #[test]
+    fn local_hour_follows_the_tz_rules() {
+        if std::env::var_os("VITALS_TZ_CHILD").is_some() {
+            for t in (SPRING - 6 * 3600..SPRING + 6 * 3600).chain(FALL - 6 * 3600..FALL + 6 * 3600).step_by(300) {
+                assert_eq!(local_hour(t), ny_hour(t), "t={t}");
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "report::tests::local_hour_follows_the_tz_rules", "--test-threads=1"])
+            .env("VITALS_TZ_CHILD", "1")
+            .env("TZ", "EST5EDT,M3.2.0,M11.1.0")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    }
+
+    #[test]
+    fn export_metrics_expand_globs() {
+        let names: Vec<String> = ["cpu", "stall.io", "g0.t", "stall.mem", "g0.pw"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(expand_metrics("cpu,stall.*", &names), ["cpu", "stall.io", "stall.mem"]);
+        assert_eq!(expand_metrics("g0.*, g0.t,nope", &names), ["g0.t", "g0.pw", "nope"]);
+        assert!(expand_metrics("x*", &names).is_empty());
+    }
+
+    #[test]
+    fn hour_table_prints_hours_with_data() {
+        let mut cpu = [None; 24];
+        cpu[3] = Some(41.25);
+        let mut mem = [None; 24];
+        mem[3] = Some(2048.0);
+        mem[17] = Some(1024.0);
+        let mut o = String::new();
+        hour_table(&mut o, &[("cpu", cpu), ("mem.used", mem)]);
+        assert_eq!(
+            o,
+            "\nby hour of day (local), averages:\nhour        cpu mem.used G\n03         41.3        2.0\n17            -        1.0\n"
+        );
     }
 }

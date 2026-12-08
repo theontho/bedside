@@ -209,6 +209,35 @@ pub fn parse_pressure(text: &str) -> Pressure {
     p
 }
 
+/// Stalled milliseconds per second between two PSI `total=` readings
+/// (microseconds); None for a first reading, a counter that went back, or
+/// no elapsed time. Capped at 1000 (all of the interval), which timer
+/// jitter would otherwise exceed.
+pub fn stall_ms_per_s(prev_us: Option<u64>, cur_us: Option<u64>, dt: f64) -> Option<f64> {
+    let (p, c) = (prev_us?, cur_us?);
+    if dt <= 0.0 || c < p {
+        return None;
+    }
+    Some(((c - p) as f64 / 1000.0 / dt).min(1000.0))
+}
+
+/// A core counts as busy at or above this share (host-telemetry's `cbusy`).
+pub const BUSY_CORE_PCT: f64 = 80.0;
+
+/// Busiest core % and the number of cores at or above BUSY_CORE_PCT, from
+/// per-core busy percentages; None without any core.
+pub fn core_summary(busy: impl IntoIterator<Item = f64>) -> Option<(f64, i64)> {
+    let mut out: Option<(f64, i64)> = None;
+    for b in busy {
+        let (mx, n) = out.get_or_insert((f64::NEG_INFINITY, 0));
+        *mx = mx.max(b);
+        if b >= BUSY_CORE_PCT {
+            *n += 1;
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------- diskstats / net
 
 #[derive(Clone, Copy, Debug)]
@@ -427,6 +456,48 @@ processes 4242
 procs_running 3
 procs_blocked 1
 ";
+
+    /// /proc/pressure/* as a 6.x kernel prints them (cpu has a "full" line
+    /// since 5.13; zeros on the host level).
+    const PSI_CPU_T0: &str = "some avg10=2.04 avg60=1.10 avg300=0.52 total=81236548\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    const PSI_CPU_T1: &str = "some avg10=2.31 avg60=1.15 avg300=0.53 total=81361548\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+    const PSI_IO_T0: &str = "some avg10=0.00 avg60=0.12 avg300=0.40 total=9000000\nfull avg10=0.00 avg60=0.10 avg300=0.33 total=7000000\n";
+    const PSI_IO_T1: &str = "some avg10=4.80 avg60=1.12 avg300=0.61 total=9480000\nfull avg10=3.90 avg60=0.90 avg300=0.50 total=7390000\n";
+
+    #[test]
+    fn psi_totals_give_exact_stall_ms_per_second() {
+        let (a, b) = (parse_pressure(PSI_CPU_T0), parse_pressure(PSI_CPU_T1));
+        // 125 000 us stalled over 1 s = 125 ms/s (avg10 says 2.31%)
+        assert_eq!(stall_ms_per_s(a.some_us, b.some_us, 1.0), Some(125.0));
+        assert_eq!(stall_ms_per_s(a.full_us, b.full_us, 1.0), Some(0.0));
+        let (a, b) = (parse_pressure(PSI_IO_T0), parse_pressure(PSI_IO_T1));
+        // over 2 s: 480 ms and 390 ms stalled
+        assert_eq!(stall_ms_per_s(a.some_us, b.some_us, 2.0), Some(240.0));
+        assert_eq!(stall_ms_per_s(a.full_us, b.full_us, 2.0), Some(195.0));
+        // first reading, kernels without "full", a reset counter, no time
+        assert_eq!(stall_ms_per_s(None, b.some_us, 1.0), None);
+        assert_eq!(stall_ms_per_s(a.some_us, None, 1.0), None);
+        assert_eq!(stall_ms_per_s(b.some_us, a.some_us, 1.0), None);
+        assert_eq!(stall_ms_per_s(a.some_us, b.some_us, 0.0), None);
+        // jitter: 1.2 s of stall reported over a 1 s tick is capped
+        assert_eq!(stall_ms_per_s(Some(0), Some(1_200_000), 1.0), Some(1000.0));
+    }
+
+    #[test]
+    fn busiest_core_and_busy_core_count() {
+        assert_eq!(core_summary([]), None);
+        assert_eq!(core_summary([12.5, 99.6, 80.0, 79.9]), Some((99.6, 2)));
+        assert_eq!(core_summary([0.0, 0.0]), Some((0.0, 0)));
+        // from /proc/stat ticks, as the Linux collector computes them
+        let mut c0 = [[0u64; 8]; 4];
+        let mut c1 = [[0u64; 8]; 4];
+        parse_stat("cpu  0 0 0 0 0 0 0 0\ncpu0 100 0 0 900 0 0 0 0\ncpu1 100 0 0 900 0 0 0 0\n", &mut c0);
+        parse_stat("cpu  0 0 0 0 0 0 0 0\ncpu0 190 0 5 905 0 0 0 0\ncpu1 110 0 0 990 0 0 0 0\n", &mut c1);
+        let busy = (0..2).filter_map(|i| cpu_split(&c0[i], &c1[i])).map(|s| s.busy);
+        let (mx, n) = core_summary(busy).unwrap();
+        assert!((mx - 95.0).abs() < 1e-9, "{mx}");
+        assert_eq!(n, 1);
+    }
 
     #[test]
     fn stat_and_cpu_split() {

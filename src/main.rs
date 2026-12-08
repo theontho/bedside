@@ -18,6 +18,8 @@ mod proto;
 mod report;
 mod sensors;
 mod series;
+mod service;
+mod show;
 mod status;
 mod store;
 mod sys;
@@ -38,12 +40,16 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
                                                        own selection (config: mouse = false)
        vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
        vitals status                                     daemon and storage status
+       vitals show [-n 30]                               the latest samples, one line each
+       vitals tail [-n 10]                               the same, then follow new samples
        vitals summary --since 7d [--json]                metric statistics, power and cost
        vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
        vitals export --since 2h [--until T] [--step S] [--metrics a,b] --csv
        vitals fsck                                       verify stored chunks
        vitals token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        vitals import-host-telemetry DIR                  import host-telemetry archives
+       vitals service enable | disable | status [--dry-run]
+                                                       run the daemon as a user service (opt-in)
 ";
 
 /// Command-line options: `--name value` or `--name=value` anywhere.
@@ -72,7 +78,7 @@ const WITH_VALUE: [&str; 20] = [
     "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy",
     "--scroll", "--until", "--zoom", "-n", "--token",
 ];
-const FLAGS: [&str; 6] = ["--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse"];
+const FLAGS: [&str; 7] = ["--jobs", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run"];
 
 /// The positional words of `list` (command, then its arguments), skipping
 /// options and their values; Err(index) for an option that is not known.
@@ -212,6 +218,9 @@ fn main() {
             }
             Ok(())
         }
+        "show" => show::run(&cfg, host, args.opt("-n"), false),
+        "tail" => show::run(&cfg, host, args.opt("-n"), true),
+        "service" => service::run(&cfg, pos.get(1).map(String::as_str), args.flag("--dry-run")),
         "summary" => report::summary(&cfg, host, args.opt("--since"), args.flag("--json")),
         "jobs" => report::jobs(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--json")),
         "export" => report::export_csv(

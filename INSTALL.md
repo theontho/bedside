@@ -16,28 +16,21 @@ with curl or `gh release download` are not quarantined).
 ## Run the daemon as a user service
 
 The daemon records history and serves the TUI and the read-only API.
-
-Linux (systemd user unit):
-
-```sh
-mkdir -p ~/.config/systemd/user
-cp contrib/vitals.service ~/.config/systemd/user/vitals.service
-systemctl --user daemon-reload && systemctl --user enable --now vitals
-```
-
-The unit runs `%h/.local/bin/vitals daemon`; edit `ExecStart` if you
-installed the binary elsewhere.
-
-macOS (LaunchAgent):
+Running it is opt-in per machine:
 
 ```sh
-mkdir -p ~/Library/LaunchAgents ~/Library/Logs
-sed "s#@HOME@#$HOME#g" contrib/com.theontho.vitals.plist \
-  > ~/Library/LaunchAgents/com.theontho.vitals.plist
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.vitals.plist
+~/.local/bin/vitals service enable    # install the unit/LaunchAgent, start now and at login
+vitals service status
+vitals service disable                # stop it and keep it off
 ```
 
-The log goes to `~/Library/Logs/vitals.log`.
+`enable` writes `~/.config/systemd/user/vitals.service` on Linux or
+`~/Library/LaunchAgents/com.theontho.vitals.plist` on macOS (log:
+`~/Library/Logs/vitals.log`) pointing at the binary that ran it, then
+(re)starts it; run it again after replacing the binary. `--dry-run` prints
+the steps. The templates are `contrib/vitals.service` and
+`contrib/com.theontho.vitals.plist` if you would rather install them by
+hand.
 
 The TCP API, when enabled in the config, can require per-client tokens
 (`vitals token add NAME`, `[api] auth`; see "API tokens" in README.md); without
