@@ -516,10 +516,20 @@ impl PowerMean {
 
 // ---------------------------------------------------------------- scanner
 
+struct ProcMeta {
+    start: u64,
+    epoch: u32,
+    name: String,
+    user: String,
+    args: Option<String>,
+}
+
 pub struct Scanner {
     pub list: Vec<Proc>,
     prev: HashMap<i32, Prev, sys::FastBuildHasher>,
     next: HashMap<i32, Prev, sys::FastBuildHasher>,
+    meta: HashMap<i32, ProcMeta, sys::FastBuildHasher>,
+    scan_gen: u32,
     pub last_ns: u64,
     pub window_s: f64,
     unreadable: usize,
@@ -571,6 +581,8 @@ impl Scanner {
             list: Vec::new(),
             prev: HashMap::default(),
             next: HashMap::default(),
+            meta: HashMap::default(),
+            scan_gen: 0,
             last_ns: 0,
             window_s: 0.0,
             unreadable: 0,
@@ -651,6 +663,7 @@ impl Scanner {
     pub fn reset(&mut self) {
         Self::close_fds(&mut self.prev, &mut self.open_fds);
         self.prev.clear();
+        self.meta.clear();
         self.last_ns = 0;
         self.window_s = 0.0;
     }
@@ -695,6 +708,11 @@ impl Scanner {
         }
         Self::close_fds(&mut self.prev, &mut self.open_fds); // processes that are gone
         std::mem::swap(&mut self.prev, &mut self.next);
+        self.scan_gen = self.scan_gen.wrapping_add(1);
+        if !self.meta.is_empty() {
+            let live = &self.prev;
+            self.meta.retain(|pid, m| live.get(pid).is_some_and(|v| v.start == m.start));
+        }
         self.window_s = dt;
         self.last_ns = now_ns;
         self.period_ns = next_period(self.period_ns, self.list.len() + self.unreadable);
@@ -952,20 +970,41 @@ impl Scanner {
         );
         let top = top_n(&self.list, o.key, o.n.min(500));
         for i in top {
+            let pid = self.list[i].pid;
+            let start = self.prev.get(&pid).map_or(0, |v| v.start);
+            let ttl = 8 + (pid as u32 % 5);
+            let hit = start != 0
+                && self.meta.get(&pid).is_some_and(|m| {
+                    m.start == start
+                        && self.scan_gen.wrapping_sub(m.epoch) < ttl
+                        && (!o.args || m.args.is_some())
+                        && (!sys::IS_LINUX || m.name == self.list[i].name)
+                });
+            if hit {
+                let m = &self.meta[&pid];
+                #[cfg(target_os = "macos")]
+                if self.list[i].name.is_empty() && !m.name.is_empty() {
+                    self.list[i].set_name(m.name.as_bytes());
+                }
+                let args = if o.args { m.args.as_deref().unwrap_or("") } else { "" };
+                write_row(out, &self.list[i], &m.user, args);
+                continue;
+            }
             let mut user = String::new();
             let mut args = String::new();
             #[cfg(target_os = "linux")]
             {
-                let pid = self.list[i].pid;
+                let mut pbuf = [0u8; 12];
+                let pbytes = fmt_pid_bytes(&mut pbuf, pid);
                 let mut sb = [0u8; 2048];
-                if let Some(k) = read_at(self.proc_fd, &format!("{pid}/status"), &mut sb)
+                if let Some(k) = read_at_parts(self.proc_fd, pbytes, b"/status", &mut sb)
                     && let Some(uid) = parse_status_uid(&sb[..k])
                 {
                     user = self.users.name(uid).to_string();
                 }
                 if o.args {
                     let mut cb = [0u8; 512];
-                    if let Some(k) = read_at(self.proc_fd, &format!("{pid}/cmdline"), &mut cb) {
+                    if let Some(k) = read_at_parts(self.proc_fd, pbytes, b"/cmdline", &mut cb) {
                         args = cmdline(&cb[..k], 512);
                     }
                 }
@@ -973,7 +1012,6 @@ impl Scanner {
             #[cfg(target_os = "macos")]
             {
                 use crate::collect::darwin as d;
-                let pid = self.list[i].pid;
                 let mut nb = [0u8; 64];
                 // SAFETY: nb is a valid buffer of the given size.
                 let k = unsafe { d::proc_name(pid, nb.as_mut_ptr() as *mut libc::c_void, nb.len() as u32) };
@@ -1006,6 +1044,18 @@ impl Scanner {
                 }
             }
             write_row(out, &self.list[i], &user, &args);
+            if start != 0 {
+                self.meta.insert(
+                    pid,
+                    ProcMeta {
+                        start,
+                        epoch: self.scan_gen,
+                        name: self.list[i].name.clone(),
+                        user,
+                        args: if o.args { Some(args) } else { None },
+                    },
+                );
+            }
         }
     }
 }
@@ -1051,46 +1101,36 @@ fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8]) -> Optio
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn open_at(dirfd: i32, path: &str) -> i32 {
-    let Ok(z) = std::ffi::CString::new(path) else { return -1 };
-    // SAFETY: z is NUL-terminated; dirfd is an open directory or the call fails.
-    unsafe { libc::openat(dirfd, z.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) }
+fn fmt_pid_bytes(buf: &mut [u8; 12], pid: i32) -> &[u8] {
+    let mut v = pid.max(0) as u32;
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    &buf[i..]
 }
 
-/// The whole (small) file at offset 0 into `buf`; None on a read error.
+/// Single-shot pread at offset 0 into `buf`; None on a read error.
+/// Procfs seq_files (stat, io, status, cmdline) return their full contents
+/// in one syscall when smaller than `buf.len()`, halving syscalls per scan.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pread_all(fd: i32, buf: &mut [u8]) -> Option<usize> {
-    let mut n = 0;
-    while n < buf.len() {
-        // SAFETY: buf[n..] is valid for writes of its length.
-        let r = unsafe { libc::pread(fd, buf[n..].as_mut_ptr() as *mut libc::c_void, buf.len() - n, n as libc::off_t) };
+    loop {
+        // SAFETY: buf is valid for writes of its length.
+        let r = unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
         if r < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             return None;
         }
-        if r == 0 {
-            break;
-        }
-        n += r as usize;
+        return Some(r as usize);
     }
-    Some(n)
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn read_at(dirfd: i32, path: &str, buf: &mut [u8]) -> Option<usize> {
-    if dirfd < 0 {
-        return None;
-    }
-    let fd = open_at(dirfd, path);
-    if fd < 0 {
-        return None;
-    }
-    let r = pread_all(fd, buf);
-    // SAFETY: fd was opened above.
-    unsafe { libc::close(fd) };
-    r
 }
 
 /// Run a program (no shell, empty environment) and collect its stdout,

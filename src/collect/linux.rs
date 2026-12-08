@@ -178,20 +178,37 @@ fn pread_all<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
     Some(&buf[..n])
 }
 
+/// Single-shot pread at offset 0 for small sysfs / single-record procfs files
+/// (< buf.len()), avoiding a redundant second pread syscall just to observe EOF.
+fn pread_one<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    loop {
+        match f.read_at(buf, 0) {
+            Ok(k) => return Some(&buf[..k]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 fn read_text<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
     let b = pread_all(f.as_ref()?, buf)?;
     // /proc and /sys text is ASCII; tolerate stray bytes rather than drop the read
     Some(std::str::from_utf8(b).unwrap_or_else(|e| std::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or("")))
 }
 
+fn read_text_one<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
+    let b = pread_one(f.as_ref()?, buf)?;
+    Some(std::str::from_utf8(b).unwrap_or_else(|e| std::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or("")))
+}
+
 fn read_num(f: &Option<File>) -> Option<u64> {
     let mut b = [0u8; 64];
-    parse::parse_u64(read_text(f, &mut b)?.trim_matches([' ', '\n']))
+    parse::parse_u64(read_text_one(f, &mut b)?.trim_matches([' ', '\n']))
 }
 
 fn read_signed(f: &Option<File>) -> Option<i64> {
     let mut b = [0u8; 64];
-    parse::parse_i64(read_text(f, &mut b)?)
+    parse::parse_i64(read_text_one(f, &mut b)?)
 }
 
 fn exists(p: &str) -> bool {
@@ -345,7 +362,7 @@ impl Linux {
             let (mut sum, mut n) = (0f64, 0usize);
             for f in &self.freq {
                 let mut b = [0u8; 64];
-                let Some(v) = pread_all(f, &mut b)
+                let Some(v) = pread_one(f, &mut b)
                     .and_then(|b| std::str::from_utf8(b).ok())
                     .and_then(|t| parse::parse_u64(t.trim_matches([' ', '\n'])))
                 else {
@@ -684,7 +701,7 @@ impl Linux {
         for t in &mut self.temps {
             if slow_tick || t.last.is_none() || t.name == "cpu" {
                 let mut b = [0u8; 64];
-                if let Some(v) = pread_all(&t.file, &mut b).and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?)) {
+                if let Some(v) = pread_one(&t.file, &mut b).and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?)) {
                     t.last = Some(v.saturating_add(500).div_euclid(1000));
                 }
             }
@@ -698,7 +715,7 @@ impl Linux {
             self.last_medium = Some(now_ns);
             for (k, f) in self.ct_files.iter().enumerate() {
                 let mut b = [0u8; 64];
-                self.ct_last[k] = pread_all(f, &mut b)
+                self.ct_last[k] = pread_one(f, &mut b)
                     .and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?))
                     .map(|v| v.saturating_add(500).div_euclid(1000));
             }
@@ -816,7 +833,7 @@ impl Linux {
             }
             self.forks_prev = Some(st.forks);
         }
-        if let Some(v) = read_text(&self.f_load, buf).and_then(parse::parse_load) {
+        if let Some(v) = read_text_one(&self.f_load, buf).and_then(parse::parse_load) {
             s.set_f(id.load1, 100, v[0]);
             s.set_f(id.load5, 100, v[1]);
             s.set_f(id.load15, 100, v[2]);
@@ -827,7 +844,7 @@ impl Linux {
     /// the interval stalled, stall.* as stalled ms per second.
     fn sample_psi(&mut self, s: &mut Sample, buf: &mut [u8], dt: f64) {
         for k in 0..3 {
-            let Some(text) = read_text(&self.f_psi[k], buf) else { continue };
+            let Some(text) = read_text_one(&self.f_psi[k], buf) else { continue };
             let p = parse::parse_pressure(text);
             for (j, cur) in [p.some_us, p.full_us].into_iter().enumerate() {
                 if let (Some(v), Some(pv)) = (cur, self.psi_prev[k][j])
@@ -875,7 +892,7 @@ impl Linux {
         if !self.zram.is_empty() {
             let (mut orig, mut used) = (0u64, 0u64);
             for f in &self.zram {
-                let Some(text) = pread_all(f, buf).and_then(|b| std::str::from_utf8(b).ok()) else { continue };
+                let Some(text) = pread_one(f, buf).and_then(|b| std::str::from_utf8(b).ok()) else { continue };
                 let Some(mm) = parse::parse_mm_stat(text) else { continue };
                 orig = orig.saturating_add(mm[0]);
                 used = used.saturating_add(mm[2]);

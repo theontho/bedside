@@ -628,40 +628,67 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
 
 // ---------------------------------------------------------------- persistence
 
-/// The context as one JSON object (the state file keeps one per log).
-pub fn ctx_json(c: &Ctx) -> String {
-    let mut s = String::from("{");
-    let q = json::quote;
-    s += &format!("\"session\":{},\"cwd\":{},\"branch\":{},\"model\":{},\"title\":{}", q(&c.session), q(&c.cwd), q(&c.branch), q(&c.model), q(&c.title));
-    s += &format!(",\"sub\":{},\"seq\":{},\"first\":{},\"last\":{}", c.sub, c.seq, c.first_ts, c.last_ts);
-    s += ",\"ids\":[";
+/// Write the context as one JSON object into `s` (zero intermediate allocs).
+pub fn write_ctx_json(c: &Ctx, s: &mut String) {
+    use std::fmt::Write;
+    s.push_str("{\"session\":");
+    json::write_str(s, &c.session);
+    s.push_str(",\"cwd\":");
+    json::write_str(s, &c.cwd);
+    s.push_str(",\"branch\":");
+    json::write_str(s, &c.branch);
+    s.push_str(",\"model\":");
+    json::write_str(s, &c.model);
+    s.push_str(",\"title\":");
+    json::write_str(s, &c.title);
+    let _ = write!(s, ",\"sub\":{},\"seq\":{},\"first\":{},\"last\":{},\"ids\":[", c.sub, c.seq, c.first_ts, c.last_ts);
     for (i, k) in c.last_ids.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
-        s += &q(k);
+        json::write_str(s, k);
     }
-    s += &format!("],\"tot\":[{},{},{},{},{}]", c.tot[0], c.tot[1], c.tot[2], c.tot[3], c.tot[4]);
     let u = &c.sum;
-    s += &format!(",\"sum\":[{},{},{},{},{}]", u.inp, u.out, u.cache_r, u.cache_w, u.reason);
+    let _ = write!(
+        s,
+        "],\"tot\":[{},{},{},{},{}],\"sum\":[{},{},{},{},{}],\"cost\":",
+        c.tot[0], c.tot[1], c.tot[2], c.tot[3], c.tot[4], u.inp, u.out, u.cache_r, u.cache_w, u.reason
+    );
     match u.cost {
-        Some(x) => s += &format!(",\"cost\":{x}"),
-        None => s += ",\"cost\":null",
+        Some(x) => {
+            let _ = write!(s, "{x}");
+        }
+        None => s.push_str("null"),
     }
     for (k, list) in [("costs", &c.costs), ("logged", &c.logged), ("adj", &c.adj)] {
         if list.is_empty() {
             continue;
         }
-        let items: Vec<String> = list.iter().map(|(m, x)| format!("[{},{x}]", q(m))).collect();
-        s += &format!(",\"{k}\":[{}]", items.join(","));
+        let _ = write!(s, ",\"{k}\":[");
+        for (i, (m, x)) in list.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            s.push('[');
+            json::write_str(s, m);
+            let _ = write!(s, ",{x}]");
+        }
+        s.push(']');
     }
     if c.pending {
-        s += ",\"pending\":true";
+        s.push_str(",\"pending\":true");
     }
     if c.foreign {
-        s += ",\"foreign\":true";
+        s.push_str(",\"foreign\":true");
     }
     s.push('}');
+}
+
+/// The context as one JSON object (the state file keeps one per log).
+#[cfg(test)]
+pub fn ctx_json(c: &Ctx) -> String {
+    let mut s = String::with_capacity(256);
+    write_ctx_json(c, &mut s);
     s
 }
 

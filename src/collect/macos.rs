@@ -248,6 +248,8 @@ pub struct Mac {
     fan_last: Vec<Option<f64>>,
     batt_w_id: Option<u32>,
     batt_w_last: Option<f64>,
+    batt_pct_last: Option<f64>,
+    ac_last: Option<i64>,
     /// adapter input (PowerTelemetryData SystemPowerIn), every 10 s
     p_in_id: Option<u32>,
     p_in_last: Option<f64>,
@@ -410,6 +412,8 @@ impl Mac {
             fan_last: Vec::new(),
             batt_w_id: None,
             batt_w_last: None,
+            batt_pct_last: None,
+            ac_last: None,
             p_in_id: None,
             p_in_last: None,
             smc_list: Vec::new(),
@@ -744,10 +748,13 @@ impl Mac {
             self.last_slow = now_ns;
             self.read_temps();
             self.read_fans();
-            self.batt_w_last = self.battery_watts();
-            if self.p_in_id.is_some() {
-                self.p_in_last = self.adapter_input_watts();
-            }
+            self.read_battery_slow();
+        }
+        if let Some(pct) = self.batt_pct_last {
+            s.set_f(self.id.batt, 1, pct);
+        }
+        if let Some(e) = self.ac_last {
+            s.set(self.id.ac, e);
         }
         for (k, v) in self.fan_last.iter().enumerate() {
             if let Some(v) = v {
@@ -1042,25 +1049,39 @@ impl Mac {
         }
     }
 
-    fn bprop(&self, k: &Cf) -> Option<i64> {
-        d::io_property(self.batt, k).and_then(|p| d::to_i64(p.ptr()))
-    }
-
-    /// Power drawn from the adapter (0 on battery), from the battery
-    /// controller's PowerTelemetryData, as host-telemetry's `p.in`.
-    fn adapter_input_watts(&self) -> Option<f64> {
-        let t = d::io_property(self.batt, &self.k.telemetry)?;
-        telemetry_watts(d::dict_i64(t.ptr(), &self.k.power_in))
-    }
-
-    /// Battery power: + charging, - discharging (Voltage mV x Amperage mA).
-    fn battery_watts(&self) -> Option<f64> {
+    /// Read battery %, AC status, battery watts, and adapter input watts in a
+    /// single IOKit IPC on the 10 s slow tick instead of 6+ IPCs per sample.
+    fn read_battery_slow(&mut self) {
         if self.batt == 0 {
-            return None;
+            return;
         }
-        let v = self.bprop(&self.bk.voltage)?;
-        let a = self.bprop(&self.bk.amperage)?;
-        Some(v as f64 * a as f64 / 1e6)
+        let mut raw_dict: CFTypeRef = std::ptr::null();
+        // SAFETY: self.batt is a live io_object_t; raw_dict is a valid out-pointer (+1 on success).
+        let Some(dict) = (if unsafe { d::IORegistryEntryCreateCFProperties(self.batt, &mut raw_dict, std::ptr::null(), 0) } == 0 {
+            Cf::new(raw_dict)
+        } else {
+            None
+        }) else {
+            return;
+        };
+        let bprop = |k: &Cf| d::dict_i64(dict.ptr(), k);
+        self.batt_pct_last = match (bprop(&self.k.cur_cap), bprop(&self.k.max_cap)) {
+            (Some(cur), Some(max)) if max > 0 => Some(100.0 * cur as f64 / max as f64),
+            _ => None,
+        };
+        self.ac_last = bprop(&self.k.ext);
+        self.batt_w_last = match (bprop(&self.bk.voltage), bprop(&self.bk.amperage)) {
+            (Some(v), Some(a)) => Some(v as f64 * a as f64 / 1e6),
+            _ => None,
+        };
+        if self.p_in_id.is_some() {
+            let t = d::dict_get(dict.ptr(), &self.k.telemetry);
+            self.p_in_last = if !t.is_null() && d::type_of(t) == d::CFDictionaryGetTypeID() {
+                telemetry_watts(d::dict_i64(t, &self.k.power_in))
+            } else {
+                None
+            };
+        }
     }
 
     fn battery(&self, s: &Sample) -> Option<crate::sensors::Battery> {
@@ -1261,24 +1282,14 @@ impl Mac {
     }
 
     fn sample_battery(&self, s: &mut Sample, sys_from_smc: bool) {
-        if self.batt == 0 {
+        if self.batt == 0 || sys_from_smc {
             return;
         }
-        if !sys_from_smc
-            && let Some(t) = d::io_property(self.batt, &self.k.telemetry)
+        if let Some(t) = d::io_property(self.batt, &self.k.telemetry)
             && let Some(mw) = d::dict_i64(t.ptr(), &self.k.sys_load)
             && mw > 0
         {
             s.set_f(self.id.p_sys, 10, mw as f64 / 1000.0);
-        }
-        let prop = |k: &Cf| d::io_property(self.batt, k).and_then(|p| d::to_i64(p.ptr()));
-        if let (Some(cur), Some(max)) = (prop(&self.k.cur_cap), prop(&self.k.max_cap))
-            && max > 0
-        {
-            s.set_f(self.id.batt, 1, 100.0 * cur as f64 / max as f64);
-        }
-        if let Some(e) = prop(&self.k.ext) {
-            s.set(self.id.ac, e);
         }
     }
 

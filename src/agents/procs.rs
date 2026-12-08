@@ -3,7 +3,10 @@
 //! time and memory of each one's process tree (tools, MCP servers). Only
 //! read when a client asks for the live session list.
 use super::parse::Kind;
+use crate::sys::FastBuildHasher;
 use std::collections::HashMap;
+
+type FastMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
 /// One process of the table.
 #[derive(Clone, Debug, Default)]
@@ -84,7 +87,7 @@ pub fn classify(comm: &str, args: &[&str]) -> Option<Kind> {
 /// Agents of `table` (with `args(pid)` for script runtimes): the outermost
 /// process of each kind (a wrapper's native child is part of its tree).
 pub fn find_agents(table: &[PInfo], mut args: impl FnMut(i32) -> Vec<String>) -> Vec<(usize, Kind)> {
-    let mut kind_of: HashMap<i32, Kind> = HashMap::new();
+    let mut kind_of: FastMap<i32, Kind> = FastMap::with_hasher(FastBuildHasher::default());
     for p in table {
         let a = if matches!(p.comm.as_str(), "node" | "bun" | "deno") || p.comm.starts_with("node-") { args(p.pid) } else { Vec::new() };
         let refs: Vec<&str> = a.iter().map(String::as_str).collect();
@@ -92,7 +95,13 @@ pub fn find_agents(table: &[PInfo], mut args: impl FnMut(i32) -> Vec<String>) ->
             kind_of.insert(p.pid, k);
         }
     }
-    let parent: HashMap<i32, i32> = table.iter().map(|p| (p.pid, p.ppid)).collect();
+    if kind_of.is_empty() {
+        return Vec::new();
+    }
+    let mut parent: FastMap<i32, i32> = FastMap::with_capacity_and_hasher(table.len(), FastBuildHasher::default());
+    for p in table {
+        parent.insert(p.pid, p.ppid);
+    }
     let mut out = Vec::new();
     for (i, p) in table.iter().enumerate() {
         let Some(&k) = kind_of.get(&p.pid) else { continue };
@@ -113,14 +122,17 @@ pub fn find_agents(table: &[PInfo], mut args: impl FnMut(i32) -> Vec<String>) ->
     out
 }
 
-/// Members of the tree rooted at table[root] (indices, root first).
-pub fn tree(table: &[PInfo], root: usize) -> Vec<usize> {
-    let mut kids: HashMap<i32, Vec<usize>> = HashMap::new();
+fn build_kids(table: &[PInfo]) -> FastMap<i32, Vec<usize>> {
+    let mut kids: FastMap<i32, Vec<usize>> = FastMap::with_capacity_and_hasher(table.len() / 2, FastBuildHasher::default());
     for (i, p) in table.iter().enumerate() {
         if p.pid != p.ppid {
             kids.entry(p.ppid).or_default().push(i);
         }
     }
+    kids
+}
+
+fn tree_with(table: &[PInfo], kids: &FastMap<i32, Vec<usize>>, root: usize) -> Vec<usize> {
     let mut out = vec![root];
     let mut k = 0;
     while k < out.len() && out.len() < 4096 {
@@ -132,19 +144,91 @@ pub fn tree(table: &[PInfo], root: usize) -> Vec<usize> {
     out
 }
 
+/// Members of the tree rooted at table[root] (indices, root first).
+#[cfg(test)]
+pub fn tree(table: &[PInfo], root: usize) -> Vec<usize> {
+    let kids = build_kids(table);
+    tree_with(table, &kids, root)
+}
+
 // ---------------------------------------------------------------- OS readers
 
 #[cfg(target_os = "linux")]
+fn fmt_proc_path(buf: &mut [u8; 40], pid: i32, suffix: &[u8]) -> *const libc::c_char {
+    let mut n = 0;
+    buf[..6].copy_from_slice(b"/proc/");
+    n += 6;
+    let mut tmp = [0u8; 12];
+    let mut v = pid.max(0) as u32;
+    let mut d = 0;
+    loop {
+        tmp[d] = b'0' + (v % 10) as u8;
+        v /= 10;
+        d += 1;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in (0..d).rev() {
+        buf[n] = tmp[i];
+        n += 1;
+    }
+    buf[n..n + suffix.len()].copy_from_slice(suffix);
+    buf[n + suffix.len()] = 0;
+    buf.as_ptr() as *const libc::c_char
+}
+
+#[cfg(target_os = "linux")]
 pub fn table() -> Vec<PInfo> {
-    let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir("/proc") else { return out };
+    let mut out = Vec::with_capacity(512);
     // SAFETY: sysconf has no preconditions.
     let (hz, page) = unsafe { (libc::sysconf(libc::_SC_CLK_TCK).max(1) as u64, libc::sysconf(libc::_SC_PAGESIZE).max(1) as u64) };
-    for e in rd.flatten() {
-        let name = e.file_name();
-        let Some(pid) = name.to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-        let Ok(raw) = std::fs::read(format!("/proc/{pid}/stat")) else { continue };
-        let Some(st) = crate::procs::parse_stat(&raw) else { continue };
+    // SAFETY: c"/proc" is a valid NUL-terminated path.
+    let dir = unsafe { libc::opendir(c"/proc".as_ptr()) };
+    if dir.is_null() {
+        return out;
+    }
+    // SAFETY: dir is non-null and open until closedir below.
+    let dfd = unsafe { libc::dirfd(dir) };
+    let mut sub = [0u8; 32];
+    let mut buf = [0u8; 1024];
+    loop {
+        // SAFETY: dir is valid and single-threaded here.
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: d_name is a NUL-terminated C string inside dirent.
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
+        if name.is_empty() || name.len() > 10 || !name[0].is_ascii_digit() {
+            continue;
+        }
+        let mut pid = 0i32;
+        let mut ok = true;
+        for &b in name {
+            if !b.is_ascii_digit() {
+                ok = false;
+                break;
+            }
+            pid = pid.saturating_mul(10).saturating_add((b - b'0') as i32);
+        }
+        if !ok || pid <= 0 {
+            continue;
+        }
+        sub[..name.len()].copy_from_slice(name);
+        sub[name.len()..name.len() + 6].copy_from_slice(b"/stat\0");
+        // SAFETY: dfd is open /proc fd; sub is NUL-terminated.
+        let fd = unsafe { libc::openat(dfd, sub.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            continue;
+        }
+        // SAFETY: buf is writable for its length; fd is open and closed below.
+        let k = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        unsafe { libc::close(fd) };
+        if k <= 0 {
+            continue;
+        }
+        let Some(st) = crate::procs::parse_stat(&buf[..k as usize]) else { continue };
         out.push(PInfo {
             pid,
             ppid: st.ppid,
@@ -154,19 +238,41 @@ pub fn table() -> Vec<PInfo> {
             rss: Some(st.rss_pages.saturating_mul(page)),
         });
     }
+    // SAFETY: dir was returned non-null by opendir.
+    unsafe { libc::closedir(dir) };
     out
 }
 
 #[cfg(target_os = "linux")]
 pub fn args(pid: i32) -> Vec<String> {
-    std::fs::read(format!("/proc/{pid}/cmdline"))
-        .map(|b| b.split(|&c| c == 0).take(4).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
-        .unwrap_or_default()
+    let mut path = [0u8; 40];
+    let p = fmt_proc_path(&mut path, pid, b"/cmdline");
+    // SAFETY: p is NUL-terminated.
+    let fd = unsafe { libc::open(p, libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Vec::new();
+    }
+    let mut buf = [0u8; 4096];
+    // SAFETY: buf is writable for its length; fd is closed below.
+    let k = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+    unsafe { libc::close(fd) };
+    if k <= 0 {
+        return Vec::new();
+    }
+    buf[..k as usize].split(|&c| c == 0).take(4).map(|s| String::from_utf8_lossy(s).into_owned()).collect()
 }
 
 #[cfg(target_os = "linux")]
 pub fn cwd(pid: i32) -> String {
-    std::fs::read_link(format!("/proc/{pid}/cwd")).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+    let mut path = [0u8; 40];
+    let p = fmt_proc_path(&mut path, pid, b"/cwd");
+    let mut buf = [0u8; 1024];
+    // SAFETY: p is NUL-terminated; buf is writable for its length.
+    let k = unsafe { libc::readlink(p, buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if k <= 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf[..k as usize]).into_owned()
 }
 
 #[cfg(target_os = "linux")]
@@ -204,14 +310,22 @@ pub fn table() -> Vec<PInfo> {
 
 #[cfg(target_os = "macos")]
 pub fn args(pid: i32) -> Vec<String> {
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut len = buf.len();
     let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
-    // SAFETY: buf holds len bytes; mib has 3 entries.
-    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
-        return Vec::new();
-    }
-    let raw = &buf[..len];
+    let mut stack = [0u8; 4096];
+    let mut len = stack.len();
+    // SAFETY: stack holds len bytes; mib has 3 entries.
+    let mut heap = Vec::new();
+    let raw: &[u8] = if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, stack.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } == 0 {
+        &stack[..len]
+    } else {
+        heap.resize(64 * 1024, 0);
+        len = heap.len();
+        // SAFETY: heap holds len bytes; mib has 3 entries.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, heap.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } != 0 {
+            return Vec::new();
+        }
+        &heap[..len]
+    };
     if raw.len() < 4 {
         return Vec::new();
     }
@@ -232,7 +346,7 @@ pub fn args(pid: i32) -> Vec<String> {
 #[cfg(target_os = "macos")]
 pub fn cwd(pid: i32) -> String {
     use crate::collect::darwin as d;
-    let mut buf = vec![0u8; 2 * (152 + 1024)];
+    let mut buf = [0u8; 2 * (152 + 1024)];
     // SAFETY: buf is writable for its length.
     let n = unsafe { d::proc_pidinfo(pid, 9, 0, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as libc::c_int) };
     if n < (152 + 1024) as libc::c_int {
@@ -260,12 +374,17 @@ impl Usage {
 /// The running agents with their tree totals.
 pub fn scan() -> Vec<Agent> {
     let table = table();
+    let found = find_agents(&table, args);
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let kids = build_kids(&table);
     let mut usage = Usage::new();
-    find_agents(&table, args)
+    found
         .into_iter()
         .map(|(i, k)| {
             let mut a = Agent { kind: Some(k), pid: table[i].pid, start: table[i].start, cwd: cwd(table[i].pid), ..Agent::default() };
-            for m in tree(&table, i) {
+            for m in tree_with(&table, &kids, i) {
                 if let Some((c, r)) = usage.read(&table[m]) {
                     a.cpu_ns += c;
                     a.rss += r;

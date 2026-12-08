@@ -87,18 +87,28 @@ impl Db {
         Some((db, reg))
     }
 
+    /// Add this Db's open-hour slots into `res` if the open hour overlaps `res`.
+    pub fn add_open_to_result(&self, reg: &Registry, res: &mut QueryResult) {
+        let end = res.end();
+        if self.open_start >= end || self.open_start.saturating_add(self.tiers.raw.chunk_secs as i64) <= res.start {
+            return;
+        }
+        for si in 0..res.series.len() {
+            let Some(id) = reg.find(&res.series[si].name) else { continue };
+            let Some(Some(c)) = self.cols.get(id as usize) else { continue };
+            res.add_raw_slots(si, self.open_start, self.interval, c.iter().map(|&v| v as i64), reg.get(id).scale);
+        }
+    }
+
     /// Add the samples of `root/wal` to `res`, reading only: what a client
     /// sees of the open hour when no daemon is running (a stopped daemon,
     /// or right after a crash, before the next start seals it). Nothing is
     /// added when that hour was already sealed into a chunk file, which the
     /// file query has read.
+    #[cfg(test)]
     pub fn add_wal_readonly(root: &Path, tiers: Tiers, res: &mut QueryResult) {
         let Some((db, reg)) = Db::read_wal(root, tiers) else { return };
-        for si in 0..res.series.len() {
-            let Some(id) = reg.find(&res.series[si].name) else { continue };
-            let Some(Some(c)) = db.cols.get(id as usize) else { continue };
-            res.add_raw_slots(si, db.open_start, db.interval, c.iter().map(|&v| v as i64), reg.get(id).scale);
-        }
+        db.add_open_to_result(&reg, res);
     }
 
     fn wal_path(&self) -> PathBuf {
