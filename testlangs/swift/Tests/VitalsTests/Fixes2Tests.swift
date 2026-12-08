@@ -51,7 +51,7 @@ final class Fixes2Tests: XCTestCase {
         // regression (RC3, Zig): the later entry's info arriving first left
         // both shown; a hidden host also drops its reconnect
         let hs = [Host(name: "local", addr: "/x"), Host(name: "mac", addr: "/y"), Host(name: "other", addr: "/z")]
-        let names = ["host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"]
+        let names = ["host=mac\n", "host=mac\n", "host=gpu-box\n"]
         for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]] {
             let f = Fleet(hs)
             var peers: [Int32] = []

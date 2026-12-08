@@ -933,7 +933,7 @@ class ZigFixes2Test(Saved):
 
     def test_duplicates_independent_of_order(self) -> None:
         hosts = [config.Host("local", "/x"), config.Host("mac", "/y"), config.Host("other", "/z")]
-        names = ["host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"]
+        names = ["host=mac\n", "host=mac\n", "host=gpu-box\n"]
         for order in ((0, 1, 2), (1, 0, 2), (2, 1, 0), (1, 2, 0)):
             f = fleet.Fleet(hosts)
             for i in order:

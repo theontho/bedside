@@ -113,7 +113,7 @@ The LaunchAgent runs as `ProcessType` `Standard` without `LowPriorityIO`;
 the systemd units use `Nice=5` and `CPUWeight=20`.
 
 The binary is `~/.local/bin/vitals-go`. Example:
-`vitals-go --host 100.86.204.19:7782`, or `vitals-zig --host 100.86.204.19:7782`.
+`vitals-go --host 100.64.0.2:7782`, or `vitals-zig --host 100.64.0.2:7782`.
 
 See `docs/COMPARISON.md` for how the Go version compares with the Zig, Rust,
 Odin and C versions, and for the one known gap (on macOS a `kill -SEGV` sent to the

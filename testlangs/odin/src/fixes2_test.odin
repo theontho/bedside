@@ -68,7 +68,7 @@ test_fleet_duplicates_independent_of_arrival_order :: proc(t: ^testing.T) {
 	// shown; a hidden host also drops its reconnect
 	context.allocator = runtime.heap_allocator()
 	hosts := []Host{{name = "local", addr = "/x"}, {name = "mac", addr = "/y"}, {name = "other", addr = "/z"}}
-	names := [3]string{"host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"}
+	names := [3]string{"host=mac\n", "host=mac\n", "host=gpu-box\n"}
 	for order in ([][3]int{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}}) {
 		f := fleet_new(hosts)
 		peers: [3]posix.FD

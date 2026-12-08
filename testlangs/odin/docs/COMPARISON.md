@@ -52,10 +52,10 @@ Ported from `main` in three commits on branch odin-catchup:
 
 | check | result |
 |---|---|
-| unit tests, mac and lin-big-omarchy | 72 of 72 (Zig's regression tests for parsing, clicks, scrolling, layouts, terminal modes and fleet grid math ported in `tui_test.odin`) |
+| unit tests, mac and gpu-box | 72 of 72 (Zig's regression tests for parsing, clicks, scrolling, layouts, terminal modes and fleet grid math ported in `tui_test.odin`) |
 | `tests/compare-dump.py vitals-zig vitals-odin`: fake daemons with fixed process and sensor answers, 29 modes (privacy 0-2, three hosts, sort keys, `o`, arrows, PgDn, End, wheel, click, F-keys, shift-scroll, `--scroll`, classic, jobs, zoom, fleets of 3 and 40 hosts with scroll, wheel and End, `--no-mouse`) × 18 sizes from 200x60 to 1x1, clock masked | 522 of 522 identical (the `--quick` subset, 203, also on its own) |
 | `tests/pty-mouse.py` (mouse on after the alternate screen; off before leaving it on `q`, `^Z`, SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGSEGV; nothing with `--no-mouse`) | 15 of 15 for Odin, and for Zig |
-| `n` sensor rows and info keys vs the Zig daemon on lin-big-omarchy (hwmon, RAPL, NVML), lin-omarchy (APU) and mac (SMC, 306 rows; both daemons started together, since the SMC list is fixed at the first request) | identical |
+| `n` sensor rows and info keys vs the Zig daemon on gpu-box (hwmon, RAPL, NVML), nas (APU) and mac (SMC, 306 rows; both daemons started together, since the SMC list is fixed at the first request) | identical |
 | `parity/run.sh --quick vitals-zig vitals-odin` | every group identical or ok except `flags` 1/29: `host-unknown`, where Odin shows the connection error (Z6, as Rust and Swift); table in parity/REPORT.md |
 
 ### Daemon CPU and RSS (120 s, side by side)
@@ -63,8 +63,8 @@ Ported from `main` in three commits on branch odin-catchup:
 | host | Odin before | Odin after | Zig |
 |---|---|---|---|
 | mac (`ps` TIME) | 0.19%, 9.3 MB | 0.17%, 9.0 MB | 1.21% / 0.18%, 20.2 / 20.8 MB |
-| lin-big-omarchy (gpu-box) | 0.175%, 15.4 MB | 0.167%, 16.2 MB | 0.25% / 0.16%, 18.8 / 18.9 MB |
-| lin-omarchy (nas) | 0.083%, 7.3 MB | 0.092%, 7.7 MB | 0.092%, 6.5 MB |
+| gpu-box | 0.175%, 15.4 MB | 0.167%, 16.2 MB | 0.25% / 0.16%, 18.8 / 18.9 MB |
+| nas | 0.083%, 7.3 MB | 0.092%, 7.7 MB | 0.092%, 6.5 MB |
 
 The process scanner runs only while a client asks for processes (and for
 10 s after the last request), so an idle daemon costs the same as before. Where Zig has two figures they

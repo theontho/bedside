@@ -48,9 +48,9 @@ Hosts:
 | December 2026: installed daemon CPU, mac / gpu-box / nas (5 min) | 0.22% / 0.19% / 0.10% | 0.18% / 0.19% / 0.09% |
 | December 2026: installed daemon RSS, mac / gpu-box / nas | 28.6 / 13.4 / 30.9 MB | 12.5 / 12.5 / 30.8 MB |
 | catch-up (main, process and sensors boxes, mouse): release binary, mac / Linux x86_64 | 1.42 MB / 1.76 MB | 1.20 MB / 1.64 MB |
-| catch-up: idle daemon CPU, mac / lin-big-omarchy / lin-omarchy (10 min; before → after) | 0.17% → 0.73% (serving other clients during the second window) / 0.30% → 0.25% / 0.087% → 0.090% | 0.15% → 0.16% / 0.27% → 0.24% / 0.088% → 0.092% |
+| catch-up: idle daemon CPU, mac / gpu-box / nas (10 min; before → after) | 0.17% → 0.73% (serving other clients during the second window) / 0.30% → 0.25% / 0.087% → 0.090% | 0.15% → 0.16% / 0.27% → 0.24% / 0.088% → 0.092% |
 | catch-up: idle daemon RSS, same hosts (after) | 21.6 / 16.5 / 8.4 MB | 13.2 / 12.8 / 6.2 MB |
-| catch-up: daemon while a TUI shows the process and sensors boxes (5 min), CPU / RSS, mac / lin-big-omarchy / lin-omarchy | 0.61% / 21.6 MB, 1.46% / 18.8 MB, 0.30% / 7.1 MB | 0.61% / 13.4 MB, 1.53% / 16.1 MB, 0.31% / 7.0 MB |
+| catch-up: daemon while a TUI shows the process and sensors boxes (5 min), CPU / RSS, mac / gpu-box / nas | 0.61% / 21.6 MB, 1.46% / 18.8 MB, 0.30% / 7.1 MB | 0.61% / 13.4 MB, 1.53% / 16.1 MB, 0.31% / 7.0 MB |
 | catch-up: lines of Rust (`src/`, with tests), unit tests, `unsafe` blocks | | 25 705, 140, 161 |
 | TUI on its daemon, CPU / RSS, gpu-box | 0.024% / 3.4 MB | 0.032% / 4.0 MB |
 | per-sample cost, gpu-box (CPU) | 514–567 µs | 551–575 µs |
@@ -342,7 +342,7 @@ After porting a758771 the mac was compared again at 160x40, 80x40, 60x40,
 After the catch-up to `main` (process and sensors boxes, mouse, pages),
 `--dump` was compared against a fake daemon that also answers the process
 and sensor requests: 434 of 434 cases identical on the mac and 3108 of
-3162 on lin-big-omarchy, where the 54 differences are Zig bug 17 (a race
+3162 on gpu-box, where the 54 differences are Zig bug 17 (a race
 in fleet duplicate detection). See parity/REPORT.md, "Rust catch-up".
 
 Two things had to change to get there:

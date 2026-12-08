@@ -112,8 +112,8 @@ The binary is `~/.local/bin/vitals-cpp`. The service definitions are in
 LaunchAgent uses `ProcessType` Standard with normal I/O priority and `Nice` 5;
 the systemd unit uses `Nice=5` and `CPUWeight=20`.
 
-Example: `vitals-cpp --host 100.86.204.19:7781`, or
-`vitals-zig --host 100.86.204.19:7781`.
+Example: `vitals-cpp --host 100.64.0.2:7781`, or
+`vitals-zig --host 100.64.0.2:7781`.
 
 See `docs/COMPARISON.md` for how the C++ version compares with the Zig, Rust,
 Odin and C versions.

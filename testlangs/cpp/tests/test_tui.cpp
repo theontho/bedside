@@ -1580,7 +1580,7 @@ TEST(fleet_duplicate_hosts_do_not_depend_on_which_info_frame_arrives_first) {
     // regression (Zig RC3): the later entry's info arriving first left both shown
     std::vector<HostCfg> hosts = {{"local", "/x"}, {"mac", "/y"}, {"other", "/z"}};
     const std::array<std::array<size_t, 3>, 4> orders = {{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}}};
-    const char* names[] = {"host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"};
+    const char* names[] = {"host=mac\n", "host=mac\n", "host=gpu-box\n"};
     for (const auto& order : orders) {
         Fleet f(hosts);
         std::array<Feed, 3> feeds;

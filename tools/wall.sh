@@ -4,7 +4,7 @@
 #
 #   tools/wall.sh                 a new tab in your Rex session, on this machine
 #   tools/wall.sh HOST            a new Rex session on HOST, a host from
-#                                 `rex hosts` (for example lin-gpu); the TUIs,
+#                                 `rex hosts` (for example gpu-box); the TUIs,
 #                                 daemons and monitor all run on HOST
 #   WALL_ARGS="--fleet" tools/wall.sh   extra arguments for every TUI
 #   VITALS_RS_BIN=vitals-rs tools/wall.sh   the Rust pane runs vitals-rs (a

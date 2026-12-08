@@ -134,7 +134,7 @@ test("fleet: duplicate hosts do not depend on which info frame arrives first", (
     { name: "mac", addr: "/y" },
     { name: "other", addr: "/z" },
   ];
-  const names = ["host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"];
+  const names = ["host=mac\n", "host=mac\n", "host=gpu-box\n"];
   for (const order of [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]]) {
     const f = new fleet.Fleet(hosts);
     let closed = 0;

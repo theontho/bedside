@@ -134,7 +134,7 @@ binary with `install -m 0755 build/vitals-objc ~/.local/bin/vitals-objc.new &&
 mv -f ~/.local/bin/vitals-objc.new ~/.local/bin/vitals-objc`.
 
 The binary is `~/.local/bin/vitals-objc`. Example:
-`vitals-objc --host 100.86.204.19:7785`, or `vitals-zig --host 100.86.204.19:7785`.
+`vitals-objc --host 100.64.0.2:7785`, or `vitals-zig --host 100.64.0.2:7785`.
 
 See `docs/COMPARISON.md` for how the Objective-C version compares with the
 Zig, Rust, Odin and C versions.

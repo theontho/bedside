@@ -586,7 +586,7 @@ func TestFleetTopAndDups(t *testing.T) {
 		}
 	}
 	hosts := []config.Host{{Name: "local", Addr: "/x"}, {Name: "mac", Addr: "/y"}, {Name: "other", Addr: "/z"}}
-	names := []string{"host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"}
+	names := []string{"host=mac\n", "host=mac\n", "host=gpu-box\n"}
 	for _, order := range [][3]int{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}} {
 		g := newFleet(hosts)
 		for _, i := range order {

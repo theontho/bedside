@@ -225,14 +225,14 @@ clicks, wheel and drag scrolling, a paged narrow layout, a fleet of up to
 
 | check | result |
 |---|---|
-| `bun test` (51 tests), Mac and lin-big-omarchy | pass |
-| parity harness `--quick`, reference vitals-zig built from d304a77 | identical (or ok) in every group on the Mac and lin-big-omarchy, after the memory fix below. An earlier Linux run differed once in `summary --since 1d`, whose end is "now": the two binaries ran a second apart |
-| `--dump` against fake daemons that also answer `p` and `n` (three hosts; sizes 16x5 to 200x55; btop, classic, jobs, fleet; privacy 0 to 2; 18 `--keys` cases; `--scroll` 3 and 40) | Mac 1218 of 1218 byte-identical; lin-big-omarchy 1176 of 1218, the 42 others all fleet: there the local fixture and `gpu-box` report one host name, and which of the two cards is hidden depends on which info frame arrives first (RC3 in parity/REPORT.md, ported as Zig has it). Zig hid it in some runs, vitals-ts in others; run one at a time, both show the same 3 cards 8 times of 8 |
+| `bun test` (51 tests), Mac and gpu-box | pass |
+| parity harness `--quick`, reference vitals-zig built from d304a77 | identical (or ok) in every group on the Mac and gpu-box, after the memory fix below. An earlier Linux run differed once in `summary --since 1d`, whose end is "now": the two binaries ran a second apart |
+| `--dump` against fake daemons that also answer `p` and `n` (three hosts; sizes 16x5 to 200x55; btop, classic, jobs, fleet; privacy 0 to 2; 18 `--keys` cases; `--scroll` 3 and 40) | Mac 1218 of 1218 byte-identical; gpu-box 1176 of 1218, the 42 others all fleet: there the local fixture and `gpu-box` report one host name, and which of the two cards is hidden depends on which info frame arrives first (RC3 in parity/REPORT.md, ported as Zig has it). Zig hid it in some runs, vitals-ts in others; run one at a time, both show the same 3 cards 8 times of 8 |
 | pty: mouse modes on at start, off before the main screen on `q`, `SIGTERM`, `^Z` and an outside `SIGTSTP`, on again after `SIGCONT`; `--no-mouse` never on | the same as Zig |
 | sensors list (`n`) of fresh daemons started together on the Mac | the same 312 rows and labels |
 
 Cost. A process scan with its 60-row answer takes 3.0 ms for 620
-processes on the Mac and 8.7 ms for 572 on lin-big-omarchy (scan 5.3 ms,
+processes on the Mac and 8.7 ms for 572 on gpu-box (scan 5.3 ms,
 rows 3.4 ms), with no heap growth over 30 scans: readings live in typed
 arrays that grow by doubling, one Map entry per process is updated in
 place, `/proc/<pid>/stat` fds stay open between scans, and one read
@@ -243,10 +243,10 @@ buffer serves every row. Throwaway daemons (empty config, one GC marker),
 |---|---|---|
 | Mac, vitals-ts | 0.25%, 75 MB | 0.76%, 102 MB |
 | Mac, Zig | 0.12%, 13 MB | 0.38%, 14 MB |
-| lin-big-omarchy, vitals-ts | 0.55%, 110 MB | 1.12%, 125 MB |
-| lin-big-omarchy, Zig | 0.20%, 17 MB | 0.58%, 17 MB |
+| gpu-box, vitals-ts | 0.55%, 110 MB | 1.12%, 125 MB |
+| gpu-box, Zig | 0.20%, 17 MB | 0.58%, 17 MB |
 
-Over 180 s idle on lin-big-omarchy the new daemon used 0.43% against
+Over 180 s idle on gpu-box the new daemon used 0.43% against
 0.37% before this round (same RSS). `bench-sample` is 2.03 ms of CPU per
 sample against 1.93 ms before; the rest is the daemon loop.
 
@@ -318,9 +318,9 @@ The Zig regression tests are ported in `test/fixes2.test.ts`.
 
 | check | result |
 |---|---|
-| `bun test` (61 tests), Mac and lin-big-omarchy (compiled binary, `BUN_BE_BUN=1`) | pass |
-| `--dump` vs vitals-zig (bbb632a): 252 narrow process-box cases (20–40 columns, btop and classic, three hosts, privacy 0–2), 12 fleets with duplicate hosts, 12 long-status cases (socket paths and host names up to 600 columns) | Mac 276 of 276 identical; lin-big-omarchy 275, the other a clock cut at 20 columns (`##:##:4` against `:5`) |
+| `bun test` (61 tests), Mac and gpu-box (compiled binary, `BUN_BE_BUN=1`) | pass |
+| `--dump` vs vitals-zig (bbb632a): 252 narrow process-box cases (20–40 columns, btop and classic, three hosts, privacy 0–2), 12 fleets with duplicate hosts, 12 long-status cases (socket paths and host names up to 600 columns) | Mac 276 of 276 identical; gpu-box 275, the other a clock cut at 20 columns (`##:##:4` against `:5`) |
 | the catch-up's 1218-case panel sweep vs vitals-zig (bbb632a), Mac | 1218 identical |
-| import vs vitals-zig: every prefix and bit flip of six archives (none, CRC32, CRC64, SHA-256, two multi-block), 4,070 files | identical on the Mac and lin-big-omarchy (3,889 `ReadFailed`) |
-| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` | Mac 200 of 200, lin-big-omarchy 100 of 100 identical |
-| `parity/run.sh --quick vitals-zig vitals-ts` | Mac: identical / ok in every row, `flags` identical (`host-unknown` shows the cut status as Zig does); lin-big-omarchy: the same except `cli` 1/26, `summary-abs-json` ending a second later (timing) |
+| import vs vitals-zig: every prefix and bit flip of six archives (none, CRC32, CRC64, SHA-256, two multi-block), 4,070 files | identical on the Mac and gpu-box (3,889 `ReadFailed`) |
+| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` | Mac 200 of 200, gpu-box 100 of 100 identical |
+| `parity/run.sh --quick vitals-zig vitals-ts` | Mac: identical / ok in every row, `flags` identical (`host-unknown` shows the cut status as Zig does); gpu-box: the same except `cli` 1/26, `summary-abs-json` ending a second later (timing) |

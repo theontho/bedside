@@ -150,7 +150,7 @@ sed "s#__HOME__#$HOME#g" dist/com.theontho.vitals-swift.plist > ~/Library/Launch
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.vitals-swift.plist
 ```
 
-Example: `vitals-swift --host 100.86.204.19:7783`, or `vitals-zig --host 100.86.204.19:7783`.
+Example: `vitals-swift --host 100.64.0.2:7783`, or `vitals-zig --host 100.64.0.2:7783`.
 
 See `docs/COMPARISON.md` for how the Swift version compares with the others.
 

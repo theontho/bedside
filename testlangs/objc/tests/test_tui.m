@@ -683,7 +683,7 @@ TEST(tui_fleet_writes_stay_inside_the_screen) {
 
 TEST(tui_fleet_hides_duplicate_host_names) {
     VTFleet *f = [[VTFleet alloc] initWithHosts:@[ host(@"local", @"/x"), host(@"mac", @"/y") ]];
-    const char inf[] = "host=MacBookPro\n";
+    const char inf[] = "host=mac\n";
     [f.hosts[0]->info setBytes:inf length:sizeof inf - 1];
     [f.hosts[1]->info setBytes:inf length:sizeof inf - 1];
     [f markDups];
@@ -1840,7 +1840,7 @@ TEST(tui_fleet_top_process_name_cut_to_32_bytes_on_a_character_boundary) {
 TEST(tui_fleet_duplicates_do_not_depend_on_which_info_frame_arrives_first) {
     // regression (Zig RC3): the later entry's info arriving first left both shown
     const int orders[4][3] = {{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}};
-    const char *names[] = {"host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"};
+    const char *names[] = {"host=mac\n", "host=mac\n", "host=gpu-box\n"};
     for (int o = 0; o < 4; o++) {
         VTFleet *f = [[VTFleet alloc] initWithHosts:@[ host(@"local", @"/x"), host(@"mac", @"/y"), host(@"other", @"/z") ]];
         int peers[3];

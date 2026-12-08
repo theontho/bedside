@@ -12,19 +12,19 @@
 	<string>Standard</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Users/mac/.local/bin/vitals-objc</string>
+		<string>/Users/you/.local/bin/vitals-objc</string>
 		<string>daemon</string>
 		<string>--data</string>
-		<string>/Users/mac/.local/state/vitals-objc</string>
+		<string>/Users/you/.local/state/vitals-objc</string>
 		<string>--socket</string>
-		<string>/Users/mac/.local/state/vitals-objc/sock</string>
+		<string>/Users/you/.local/state/vitals-objc/sock</string>
 		<string>--listen</string>
-		<string>100.103.80.104:7785</string>
+		<string>100.64.0.1:7785</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>StandardErrorPath</key>
-	<string>/Users/mac/Library/Logs/vitals-objc.log</string>
+	<string>/Users/you/Library/Logs/vitals-objc.log</string>
 	<key>ThrottleInterval</key>
 	<integer>10</integer>
 </dict>

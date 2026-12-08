@@ -585,7 +585,7 @@ TEST(tui_fleet_writes_stay_inside_the_screen) {
 TEST(tui_fleet_hides_duplicate_host_names) {
     host_t hosts[2] = {{"local", "/x"}, {"mac", "/y"}};
     fleet_t *f = fleet_new(hosts, 2);
-    const char inf[] = "host=MacBookPro\n";
+    const char inf[] = "host=mac\n";
     info_set(&f->hosts[0].info, inf, sizeof inf - 1);
     info_set(&f->hosts[1].info, inf, sizeof inf - 1);
     fleet_mark_dups(f);
@@ -1794,7 +1794,7 @@ TEST(fleet_the_top_process_name_is_cut_to_32_bytes_on_a_character_boundary) {
 TEST(fleet_duplicate_hosts_do_not_depend_on_which_info_frame_arrives_first) {
     signal(SIGPIPE, SIG_IGN);
     static const size_t orders[4][3] = {{0, 1, 2}, {1, 0, 2}, {2, 1, 0}, {1, 2, 0}};
-    static const char *names[3] = {"host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"};
+    static const char *names[3] = {"host=mac\n", "host=mac\n", "host=gpu-box\n"};
     for (size_t o = 0; o < 4; o++) {
         fleet_t *f = fleet_new((host_t[]){{"local", "/x"}, {"mac", "/y"}, {"other", "/z"}}, 3);
         int peers[3];

@@ -3,9 +3,9 @@
 <plist version="1.0"><dict>
   <key>Label</key><string>com.theontho.vitals-odin</string>
   <key>ProgramArguments</key><array>
-    <string>/Users/mac/.local/bin/vitals-odin</string><string>daemon</string>
-    <string>--data</string><string>/Users/mac/.local/state/vitals-odin</string>
-    <string>--socket</string><string>/Users/mac/.local/state/vitals-odin/sock</string>
+    <string>/Users/you/.local/bin/vitals-odin</string><string>daemon</string>
+    <string>--data</string><string>/Users/you/.local/state/vitals-odin</string>
+    <string>--socket</string><string>/Users/you/.local/state/vitals-odin/sock</string>
     <string>--listen</string><string>LISTEN_ADDR</string>
   </array>
   <key>RunAtLoad</key><true/>
@@ -13,5 +13,5 @@
   <key>ThrottleInterval</key><integer>10</integer>
   <key>ProcessType</key><string>Standard</string>
   <key>Nice</key><integer>5</integer>
-  <key>StandardErrorPath</key><string>/Users/mac/Library/Logs/vitals-odin.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/Library/Logs/vitals-odin.log</string>
 </dict></plist>

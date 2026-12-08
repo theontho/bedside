@@ -25,12 +25,12 @@ container (below). The fleet's top-process cut was already Zig's new rule.
 
 | check | result |
 |---|---|
-| unit tests (ASan + UBSan), with the Zig tests ported (xz checks with every prefix and bit flip, `fmtCut`, status cut, process requests, header widths 22–60, top-process name, duplicates in 4 arrival orders) | 133 on the Mac, all pass; all pass on lin-big-omarchy (GCC 16) |
+| unit tests (ASan + UBSan), with the Zig tests ported (xz checks with every prefix and bit flip, `fmtCut`, status cut, process requests, header widths 22–60, top-process name, duplicates in 4 arrival orders) | 133 on the Mac, all pass; all pass on gpu-box (GCC 16) |
 | `tests/compare-dump.sh` against the Zig daemon: 17 sizes (1x1, 20x5, 22–40 columns by 40–60 rows with the process box, up to 200x60) × 10 modes (btop, classic, privacy 1/2, jobs, `--scroll`, `--keys m`/`o`/`b`) | 170/170 byte-identical |
 | `--dump` with a fleet config listing the same daemons twice (socket and TCP, and two sockets), privacy 0 and 2; long `--socket` paths (ASCII and 300 × "é") in btop, classic and jobs; 5 sizes up to 600x20 | 30/30 byte-identical |
-| `tests/compare-import.py` (Mac 150 cases, lin-big-omarchy 100) and every prefix and bit flip of six small archives (each check type, multi-block CRC64 and SHA-256), 4,070 files | identical output, exit code and chunk files |
+| `tests/compare-import.py` (Mac 150 cases, gpu-box 100) and every prefix and bit flip of six small archives (each check type, multi-block CRC64 and SHA-256), 4,070 files | identical output, exit code and chunk files |
 | `parity/run.sh --quick vitals-zig vitals-cpp` | identical or ok in every row, `flags` included (`host-unknown`) |
-| `make check`; `fuzz-xz -n 200000` and 20,000 on the real archive (ASan + UBSan, lin-big-omarchy) | 0 crashes |
+| `make check`; `fuzz-xz -n 200000` and 20,000 on the real archive (ASan + UBSan, gpu-box) | 0 crashes |
 
 ### Catch-up to main (75c4048, 7 December 2026)
 
@@ -158,7 +158,7 @@ the sources mark where the Zig behaviour differed.
 | `fuzz-wal -n 20000` (ASan + UBSan, gpu-box): CRC-valid mutated WALs replayed | 20,000 recovered, 0 crashes |
 | `fuzz-parsers -n 1000000` (ASan + UBSan): mutated protocol frames (`RFrame::decode`), config text and JSON | 141,451 frames, 146,549 configs and 28,402 JSON documents accepted; 0 crashes |
 | `fuzz-chunks -n 50000` (ASan + UBSan): mutated real Zig chunks from gpu-box with the CRC recomputed, so the decoder sees the damage | 7,419 decoded, 42,581 rejected, 0 crashes |
-| `fuzz-xz -n 500000` × 4 seeds (ASan + UBSan, GCC 16, lin-big-omarchy): mutated and truncated xz archives (16 seeds: every check type, multi-block, lc/lp/pb variants, stored chunks, real host-telemetry archives) through the decoder and the archive parser | 2,000,000 inputs, 32,164 decoded, 31,251 parsed, 0 crashes |
+| `fuzz-xz -n 500000` × 4 seeds (ASan + UBSan, GCC 16, gpu-box): mutated and truncated xz archives (16 seeds: every check type, multi-block, lc/lp/pb variants, stored chunks, real host-telemetry archives) through the decoder and the archive parser | 2,000,000 inputs, 32,164 decoded, 31,251 parsed, 0 crashes |
 | unit tests under ASan + UBSan after the catch-up | 126 on macOS (clang), 120 on Linux (GCC 16): all pass |
 
 The sanitizers never fired on finished code. The compiler caught one
@@ -263,8 +263,8 @@ side, CPU over the same 300 s window, RSS at its end (7 December 2026):
 | host | CPU (C++ / Zig) | RSS (C++ / Zig) | before the catch-up, CPU / RSS (C++ / Zig) |
 |---|---|---|---|
 | Mac, M1 Pro (interval 2 s) | 0.16% / 0.16% | 8.5 MB / 9.6 MB | 0.22% / 0.24%, 10.0 MB / 17.1 MB (lifetime averages) |
-| lin-big-omarchy (busy with other builds) | 0.26% / 0.26% | 14.9 MB / 18.8 MB | 0.19% / 0.18%, 14.4 MB / 15.6 MB |
-| lin-omarchy | 0.09% / 0.09% | 7.3 MB / 7.1 MB | not measured |
+| gpu-box (busy with other builds) | 0.26% / 0.26% | 14.9 MB / 18.8 MB | 0.19% / 0.18%, 14.4 MB / 15.6 MB |
+| nas | 0.09% / 0.09% | 7.3 MB / 7.1 MB | not measured |
 
 The process and sensors collectors run only while a client asks for them,
 so an idle daemon costs what it did before.

@@ -1251,14 +1251,14 @@ test "fleet: a host found to be a duplicate mid-drain stops reading its closed c
     const f = try Fleet.init(gpa, &hosts);
     defer f.deinit();
     defer dropConns(f);
-    f.hosts[0].info.set("host=MacBookPro\n");
+    f.hosts[0].info.set("host=mac\n");
     var live: [10]u8 = undefined;
     std.mem.writeInt(i64, live[0..8], 1, .little);
     std.mem.writeInt(u16, live[8..10], 0, .little);
     // the info frame closes the connection; the live frame behind it was
     // read from freed memory
     f.hosts[1].conn = .{ .fd = -100, .gpa = gpa }; // deinit closes it: an fd that is never open
-    try feedHost(f, &f.hosts[1], &.{ .{ .ty = 'I', .p = "host=MacBookPro\n" }, .{ .ty = 'L', .p = &live }, .{ .ty = 'L', .p = &live } });
+    try feedHost(f, &f.hosts[1], &.{ .{ .ty = 'I', .p = "host=mac\n" }, .{ .ty = 'L', .p = &live }, .{ .ty = 'L', .p = &live } });
     try testing.expect(f.hosts[1].dup and f.hosts[1].conn == null and !f.hosts[1].have);
 }
 
@@ -1334,7 +1334,7 @@ test "fleet: duplicate hosts do not depend on which info frame arrives first" {
         const f = try Fleet.init(gpa, &hosts);
         defer f.deinit();
         defer dropConns(f);
-        const names = [_][]const u8{ "host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n" };
+        const names = [_][]const u8{ "host=mac\n", "host=mac\n", "host=gpu-box\n" };
         for (order) |i| try feedHost(f, &f.hosts[i], &.{.{ .ty = 'I', .p = names[i] }});
         try testing.expect(!f.hosts[0].dup and f.hosts[1].dup and !f.hosts[2].dup);
         try testing.expect(f.hosts[1].conn == null);
@@ -1346,8 +1346,8 @@ test "fleet hides a host that reports the same name as an earlier one" {
     const hosts = [_]config.Host{ .{ .name = "local", .addr = "/x" }, .{ .name = "mac", .addr = "/y" } };
     const f = try Fleet.init(gpa, &hosts);
     defer f.deinit();
-    f.hosts[0].info.set("host=MacBookPro\n");
-    f.hosts[1].info.set("host=MacBookPro\n");
+    f.hosts[0].info.set("host=mac\n");
+    f.hosts[1].info.set("host=mac\n");
     f.markDups();
     try testing.expect(!f.hosts[0].dup and f.hosts[1].dup);
 }

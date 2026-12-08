@@ -5,7 +5,7 @@
 #   tools/showcase.sh             a new tab "vitals showcase" in your Rex
 #                                 session, on this machine
 #   tools/showcase.sh HOST        a new Rex session on HOST, a host from
-#                                 `rex hosts` (for example lin-gpu); every
+#                                 `rex hosts` (for example gpu-box); every
 #                                 TUI runs on HOST
 #   tools/showcase.sh --phone [HOST]
 #                                 a new Rex session "vitals phone" for a phone

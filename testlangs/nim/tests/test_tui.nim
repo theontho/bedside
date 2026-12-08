@@ -577,8 +577,8 @@ suite "fleet":
 
   test "fleet hides a host that reports the same name as an earlier one":
     let f = newFleet([Host(name: "local", address: "/x"), Host(name: "mac", address: "/y")])
-    f.hosts[0].info.set("host=MacBookPro\n")
-    f.hosts[1].info.set("host=MacBookPro\n")
+    f.hosts[0].info.set("host=mac\n")
+    f.hosts[1].info.set("host=mac\n")
     f.markDups()
     check not f.hosts[0].dup and f.hosts[1].dup
 
@@ -958,11 +958,11 @@ suite "tui_hostile_test (Zig main)":
 suite "fleet hostile (Zig main)":
   test "a host found to be a duplicate mid-drain stops reading its closed connection":
     let f = newFleet([Host(name: "local", address: "/x"), Host(name: "mac", address: "/y")])
-    f.hosts[0].info.set("host=MacBookPro\n")
+    f.hosts[0].info.set("host=mac\n")
     var live = ""
     live.addI64(1)
     live.addU16(0)
-    feedHost(f, f.hosts[1], [('I', "host=MacBookPro\n"), ('L', live), ('L', live)])
+    feedHost(f, f.hosts[1], [('I', "host=mac\n"), ('L', live), ('L', live)])
     check f.hosts[1].dup and not f.hosts[1].hasConn and not f.hosts[1].have
 
   test "fleet survives hostile and truncated frames":
@@ -1606,7 +1606,7 @@ suite "zig-fixes2":
     for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0], [1, 2, 0]]:
       let f = newFleet([Host(name: "local", address: "/x"), Host(name: "mac", address: "/y"),
                         Host(name: "other", address: "/z")])
-      let names = ["host=MacBookPro\n", "host=MacBookPro\n", "host=gpu-box\n"]
+      let names = ["host=mac\n", "host=mac\n", "host=gpu-box\n"]
       for i in order: feedHost(f, f.hosts[i], [('I', names[i])])
       check not f.hosts[0].dup and f.hosts[1].dup and not f.hosts[2].dup
       check not f.hosts[1].hasConn

@@ -120,7 +120,7 @@ Load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theont
 (after `launchctl bootout gui/$(id -u)/com.theontho.vitals-c` when changing it).
 
 The binary is `~/.local/bin/vitals-c`. Example:
-`vitals-c --host 100.86.204.19:7779`, or `vitals-zig --host 100.86.204.19:7779`.
+`vitals-c --host 100.64.0.2:7779`, or `vitals-zig --host 100.64.0.2:7779`.
 
 See `docs/COMPARISON.md` for how the C version compares with the Zig and
 Rust versions.

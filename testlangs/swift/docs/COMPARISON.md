@@ -224,8 +224,8 @@ client asking for processes:
 | host | before: CPU / RSS (Swift vs Zig) | after: CPU / RSS (Swift vs Zig) |
 |---|---|---|
 | Mac, M1 Pro | 0.21% / 10.7 MB vs 0.21% / 17.2 MB | 0.17% / 11.8 MB vs 0.16% / 21.8 MB |
-| lin-big-omarchy (gpu-box) | 0.28% / 18.7 MB vs 0.29% / 16.5 MB | 0.26% / 20.0 MB vs 0.83% / 18.8 MB |
-| lin-omarchy | 0.11% / 10.4 MB vs 0.08% / 8.6 MB | 0.10% / 10.5 MB vs 0.19% / 7.1 MB |
+| gpu-box | 0.28% / 18.7 MB vs 0.29% / 16.5 MB | 0.26% / 20.0 MB vs 0.83% / 18.8 MB |
+| nas | 0.11% / 10.4 MB vs 0.08% / 8.6 MB | 0.10% / 10.5 MB vs 0.19% / 7.1 MB |
 
 The Zig daemon's Linux figures vary between samples (0.29% then 0.83% on
 gpu-box), most likely with the TUI clients it serves; Swift's own cost did

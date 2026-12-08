@@ -220,7 +220,7 @@ shared with other agents' builds.
 | Mac, idle | 0.18%, 9.1 MB | 0.21%, 13.6 MB | 0.21% (1.17% in the first window), 10.8 MB (20.9 MB) |
 | Mac, a btop TUI on each daemon at 200x55 (process and sensors boxes shown) | | 0.78%, 14.3 MB | 0.78%, 12.1 MB |
 | gpu-box, idle | 0.16%, 17.6 MB | 0.17%, 16.2 MB | 0.19% (0.20%), 19.2 MB (16.9 MB) |
-| nas (lin-omarchy), idle | 0.09%, 10.9 MB | 0.09%, 9.2 MB | 0.11% (0.10%), 6.7 MB (8.6 MB) |
+| nas, idle | 0.09%, 10.9 MB | 0.09%, 9.2 MB | 0.11% (0.10%), 6.7 MB (8.6 MB) |
 
 On the Mac, the new daemon's RSS includes the process scanner's tables.
 Those were allocated by the TUI checks that asked it for processes before
@@ -264,10 +264,10 @@ The port copies the Zig fixes of branch zig-fixes2:
 
 | check | result |
 |---|---|
-| unit tests, with Zig's new tests ported (xz: every prefix and bit flip of five archives, SHA-256 known answers; cut text; status cut; process requests; header widths 22–60; top-process name; duplicates in 4 arrival orders) | all pass on the Mac and lin-big-omarchy |
+| unit tests, with Zig's new tests ported (xz: every prefix and bit flip of five archives, SHA-256 known answers; cut text; status cut; process requests; header widths 22–60; top-process name; duplicates in 4 arrival orders) | all pass on the Mac and gpu-box |
 | `--dump` against the Zig daemon: 17 sizes (incl. 22–40 columns with the process box) × 10 modes; duplicate-host fleets; long socket paths, up to 600 columns | 200 of 200 identical |
-| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 Mac, 100 lin-big-omarchy cases); every prefix and bit flip of six archives (4,070 files) | identical |
-| xz fuzz (mutated archives, runtime checks on, lin-big-omarchy) | 303,000 inputs, no Defect |
+| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 Mac, 100 gpu-box cases); every prefix and bit flip of six archives (4,070 files) | identical |
+| xz fuzz (mutated archives, runtime checks on, gpu-box) | 303,000 inputs, no Defect |
 | `parity/run.sh --quick vitals-zig vitals-nim` | identical or ok in every row, `flags` included (`host-unknown`) |
 
 **Friction met while porting**

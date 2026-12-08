@@ -103,7 +103,7 @@ in `rss-growth`: Odin 12.6 → 72 MB (was 550-945 MB), Rust 11 → 58 MB, Zig
 are the known low items (Z6, Z7, C1, S1, Rust's help text); `zoom-5` …
 `zoom-10` now match.
 
-lin-big-omarchy (x86_64), same binaries built from this branch: the same
+gpu-box (x86_64), same binaries built from this branch: the same
 picture. hostile-daemon: the old Zig crashes on 2 of 85 cases, all new
 builds are ok. hostile-client: old Zig crashes 2 of 41 (`tui-while-64-held`
 dies with SIGPIPE, rc=-13); every new build fails only Z2, and
@@ -127,11 +127,11 @@ unless noted ("by reading").
 | export/summary runaway (nim COMPARISON) | Without a daemon, `export`/`summary` apply the daemon's `checkQuery` (moved to proto.zig): `--since 999999999999d` gives `vitals: BadRange` (exit 1) instead of allocating ~22 GB. | `report` "file-mode queries refuse a huge --since…" |
 | `jobs` reply shape (nim COMPARISON) | A `J` reply that is not a JSON object (or not JSON) is `Corrupt`, not a panic. | `report` "jobs reply that is not a JSON object…" |
 | import order (python COMPARISON) | `import-host-telemetry` skips raw rows before their hour and 1m/15m rows before a segment's first row (as vitals-py) instead of panicking. | `import` "rows out of time order are skipped…" |
-| NVML (nim COMPARISON) | NVML is not loaded when `/proc/driver/nvidia/version` is missing, and is shut down and dlclosed when init or device listing fails. nvmlInit loads libcuda first and touches ~18.8 MiB: on lin-omarchy (libnvidia-ml installed, AMD GPU) the daemon started at 31 MB RSS, now 6 MB. A build from before the panels merge (0388b51) also starts at 31 MB, so the panels merge did not double RSS; lower readings earlier were those untouched pages swapped to zram, which a restart faults back in. | measured with a scratch daemon on lin-omarchy (by hand; no unit test) |
+| NVML (nim COMPARISON) | NVML is not loaded when `/proc/driver/nvidia/version` is missing, and is shut down and dlclosed when init or device listing fails. nvmlInit loads libcuda first and touches ~18.8 MiB: on nas (libnvidia-ml installed, AMD GPU) the daemon started at 31 MB RSS, now 6 MB. A build from before the panels merge (0388b51) also starts at 31 MB, so the panels merge did not double RSS; lower readings earlier were those untouched pages swapped to zram, which a restart faults back in. | measured with a scratch daemon on nas (by hand; no unit test) |
 | NVML maps | `pageOutInitMemory` keeps spaces in /proc/self/maps paths (the 64 KiB read limit was already gone). | `nvml` "maps path keeps spaces" |
 | RAPL helper | Every token of the helper's reply is read in place; once the package max was known, its token was left unread and became the core max. | `collect_linux` "RAPL helper reply: core max never taken…" |
 | fs | Disk lists use the 1024-byte field (were joined in 96 bytes: disks after ~12 dropped); udev records are read whole (were cut at 4 KiB) and the pool label compared per line (was built in 128 bytes); a `-N` suffix cuts the label instead of being dropped near the 80-byte limit (two filesystems wrote the same series); mount paths that do not fit in 1024 bytes are skipped instead of measured at the cut path. | `fs` "disk lists hold more than a dozen disks", "udev records past 4 KiB…", "mounts with paths longer than 1024 bytes are skipped…" (mounts fixture through `parseMounts`), "label suffixes are kept near the 80-byte limit" |
-| fs label numbering | **Series-name change**: the third filesystem with the same label (same mount path) is `data-3`, not `data-2-3` (fourth `data-4`). No host has such a mount (mac: `root`; lin-big-omarchy: `root`, `models`, `windows`; lin-omarchy: `root`, `nas`), so no existing series changes. | `fs` "three filesystems at the same path: data, data-2, data-3" |
+| fs label numbering | **Series-name change**: the third filesystem with the same label (same mount path) is `data-3`, not `data-2-3` (fourth `data-4`). No host has such a mount (mac: `root`; gpu-box: `root`, `models`, `windows`; nas: `root`, `nas`), so no existing series changes. | `fs` "three filesystems at the same path: data, data-2, data-3" |
 | macOS | A NaN HID temperature is skipped (it passed `v <= 0 or v > 150` and reached `@intFromFloat`); fans and temperatures go through `setF`. SystemConfiguration is loaded once, not every 60 s scan. The `mach_host_self()` port is released. The IOReport subscribed dictionary was already released (fa40716) and the process scan already lists every pid (a6264f4). | `collect_macos` "NaN temperatures are not plausible"; the rest by reading |
 | Z5 | Complete CSI and SS3 sequences are parsed as one key and ignored unless bound (F1, F2, F4, F5, shift/ctrl arrows); arrows also work as `ESC O C/D`; alt+key is skipped; a sequence split across reads waits for the rest. | `tui` "escape sequences are parsed whole", "F1, F2 and modified arrows are not read as their bytes"; harness `keys` ok |
 | reconnect status | After a reconnect the status line says "reconnected; waiting for data from …" until the first live frame, instead of a blank status over "loading…". | `tui` "after a reconnect the status says so until data arrives" |
@@ -209,7 +209,7 @@ reported as unknown instead of starting the TUI); `hostile-client-answers`
 are Z3 and Z4 (the old build closed the connection; the new one answers
 `R`).
 
-lin-big-omarchy (x86_64, RTX 3090), the same two builds: the same table,
+gpu-box (x86_64, RTX 3090), the same two builds: the same table,
 with the same intended differences (Z7, Z8; Z3 and Z4 answered; Z2 and
 the three `keys` checks ok for the new build, fail for the old).
 
@@ -238,7 +238,7 @@ are **not** ported. A later change will port them with the panels.
 | q-n65535 | py | The open hour is bucketed once per name and merged into each repeat. A query that names `cpu` 65 535 times took 6 s on mac and timed out on Linux, which made five later probes hang. It now takes 0.24 s. | py `tests/test_query.py` (merge equals per-series add) |
 | dump-0x0 | py | `--dump 0x0` prints no blank line before the separator. | harness `flags` `dump-0x0` |
 
-**NVML RSS** on lin-omarchy: libnvidia-ml is installed, the GPU is AMD and there is no NVIDIA driver. Values are daemon RSS in KiB, read from `/proc/PID/status` after restart. "nvml maps" counts the libnvidia-ml/libcuda mappings.
+**NVML RSS** on nas: libnvidia-ml is installed, the GPU is AMD and there is no NVIDIA driver. Values are daemon RSS in KiB, read from `/proc/PID/status` after restart. "nvml maps" counts the libnvidia-ml/libcuda mappings.
 
 | port | before | nvml maps | after (~10 min) | nvml maps |
 |---|---:|---:|---:|---:|
@@ -253,7 +253,7 @@ are **not** ported. A later change will port them with the panels.
 | ts | 81212 | 6 | 77952 | 0 |
 | zig (for reference, zig-fixes) | 32824 | 6 | 7324 | 0 |
 
-On lin-big-omarchy, which has an RTX 3090, every daemon still loads NVML.
+On gpu-box, which has an RTX 3090, every daemon still loads NVML.
 
 ### Re-run (`parity/run.sh --quick`, every port installed from port-fixes after `git merge main`, reference = installed vitals-zig from main)
 
@@ -295,7 +295,7 @@ keys: F1                      | ok               | fail             | fail      
 keys: F2                      | ok               | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail             | fail
 ```
 
-lin-big-omarchy (x86_64, RTX 3090):
+gpu-box (x86_64, RTX 3090):
 
 ```
 check                         | vitals-zig       | vitals-rs        | vitals-odin      | vitals-c         | vitals-cpp       | vitals-swift     | vitals-nim       | vitals-objc      | vitals-py        | vitals-ts       
@@ -334,7 +334,7 @@ keys: F2                      | ok               | fail             | fail      
 ```
 
 Then the objc, rs, py and ts fixes above (4706d3b to 4e46904) were
-installed. The affected groups were run again on lin-big-omarchy:
+installed. The affected groups were run again on gpu-box:
 
 ```
 check                  | vitals-zig       | vitals-rs        | vitals-objc      | vitals-py        | vitals-ts       
@@ -351,7 +351,7 @@ In this second run, objc's `hostile-daemon` crash is gone, and so are
 Python's five hangs after `q-n65535`. Python's `pipelined-1.5MiB` is still
 slow: it answers `R` but past the harness limit. That case falls under Z3.
 `flags` differs in 16-18 of 29 cases because main moved on between the
-runs: the installed vitals-zig on lin-big-omarchy was rebuilt at 02:58 with
+runs: the installed vitals-zig on gpu-box was rebuilt at 02:58 with
 mouse support (bb957cd), which adds `--no-mouse` to the help text and
 reorders the hint line. That is another Zig-only feature that is not ported
 here.
@@ -430,7 +430,7 @@ process and sensor answers (sizes × privacy × hosts with and without
 panels, sort keys, `o`, wheel and `--scroll`, classic, jobs, fleets of 40 and
 300 hosts) were all identical to vitals-zig, and a pty script checking mouse
 mode on/off around `q`, `^Z`, `SIGTERM`/`INT`/`HUP`/`QUIT`/`SEGV` and
-`--no-mouse` passed for both on mac and lin-big-omarchy. See
+`--no-mouse` passed for both on mac and gpu-box. See
 `testlangs/swift/docs/COMPARISON.md` for Zig issues found (fleet `onTop` buffer
 overflow on multi-byte names, procs header misaligned below 35 columns,
 process requests continuing in classic view).
@@ -521,7 +521,7 @@ keys: F1                    | ok               | ok
 keys: F2                    | ok               | ok              
 ```
 
-lin-big-omarchy (gpu-box):
+gpu-box:
 
 ```
 check                       | vitals-zig       | vitals-nim      
@@ -600,7 +600,7 @@ keys: F1                    | ok               | ok
 keys: F2                    | ok               | ok              
 ```
 
-lin-big-omarchy (x86_64, RTX 3090), the same binary installed on lin-omarchy:
+gpu-box (x86_64, RTX 3090), the same binary installed on nas:
 
 ```
 check                       | vitals-zig       | vitals-rs       
@@ -650,7 +650,7 @@ on a sort tag, `s`, `b`) and `--scroll` 0/3/40:
 | host | cases | identical | differ |
 |---|---|---|---|
 | mac (local fixture `mac`, a third of the cases) | 434 (btop 357, classic 21, fleet 35, jobs 21) | 434 | 0 |
-| lin-big-omarchy (local fixture `gpu-box`, every case) | 3162 (btop 2601, classic 153, fleet 255, jobs 153) | 3108 | 54, all fleet |
+| gpu-box (local fixture `gpu-box`, every case) | 3162 (btop 2601, classic 153, fleet 255, jobs 153) | 3108 | 54, all fleet |
 
 The 54 fleet differences are a Zig race (RC3 below): there the local
 fixture and the `gpu-box` host report the same host name, and vitals-zig
@@ -664,9 +664,9 @@ screen is left on `q`, on `SIGTERM` and on `^Z` (and on again after
 
 Daemon cost with a TUI showing the process and sensors boxes (5 min,
 installed daemons, CPU / RSS): mac 0.61% / 13.4 MB (Zig 0.61% / 21.6 MB),
-lin-big-omarchy 1.53% / 16.1 MB (Zig 1.46% / 18.8 MB), lin-omarchy
+gpu-box 1.53% / 16.1 MB (Zig 1.46% / 18.8 MB), nas
 0.31% / 7.0 MB (Zig 0.30% / 7.1 MB). Idle, before → after this branch:
-mac 0.15% → 0.16%, lin-big-omarchy 0.27% → 0.24%, lin-omarchy 0.088% →
+mac 0.15% → 0.16%, gpu-box 0.27% → 0.24%, nas 0.088% →
 0.092%.
 
 Found while porting (Zig, not fixed here):
@@ -722,8 +722,8 @@ sensor answers (29 modes: privacy, hosts with and without panels, sort keys,
 3 and 40 hosts; × 18 sizes down to 1x1): all identical to vitals-zig.
 `testlangs/odin/tests/pty-mouse.py` (mouse mode on/off around `q`, `^Z`,
 `SIGTERM`/`INT`/`HUP`/`QUIT`/`SEGV`, `--no-mouse`) passed for both. The
-daemons' `n` sensor rows and info keys match Zig on lin-big-omarchy,
-lin-omarchy and mac. See `testlangs/odin/docs/COMPARISON.md` for CPU/RSS and friction.
+daemons' `n` sensor rows and info keys match Zig on gpu-box,
+nas and mac. See `testlangs/odin/docs/COMPARISON.md` for CPU/RSS and friction.
 
 ### vitals-objc catch-up to main (branch objc-catchup, 7 December 2026)
 
@@ -762,7 +762,7 @@ keys: F2                     | ok               | ok
 ```
 
 Also: `testlangs/objc/tests/compare-dump.py` 468/468 byte-identical on the Mac and
-468/468 on lin-big-omarchy (host view with panels, sort keys, `o`, `--keys`
+468/468 on gpu-box (host view with panels, sort keys, `o`, `--keys`
 incl. SGR mouse reports, `--scroll`, privacy, classic, jobs, fleet);
 `testlangs/objc/tests/compare-import.py` 300/300 random import directories identical
 in output and chunk files; unit tests under ASan + UBSan pass on the Mac
@@ -857,11 +857,11 @@ CRC64 and SHA-256. The Zig regression tests are ported (`tests/test_import.cpp`,
 
 | check (Mac unless named) | result |
 |---|---|
-| unit tests, ASan + UBSan | 133 pass; all pass on lin-big-omarchy |
+| unit tests, ASan + UBSan | 133 pass; all pass on gpu-box |
 | `parity/run.sh --quick vitals-zig vitals-cpp` | identical / ok in every row; `flags` identical (`host-unknown` now shows the cut status as Zig does) |
 | `--dump` vs vitals-zig: 17 sizes incl. 22–40 columns with the process box × 10 modes; duplicate-host fleets; long socket paths up to 600 columns | 200/200 identical |
-| import vs vitals-zig: `compare-import.py` (150 Mac + 100 lin-big-omarchy cases), every prefix and bit flip of six archives (4,070 files) | identical |
-| `fuzz-xz` 220,000 inputs (ASan + UBSan, lin-big-omarchy), `make check` | 0 crashes |
+| import vs vitals-zig: `compare-import.py` (150 Mac + 100 gpu-box cases), every prefix and bit flip of six archives (4,070 files) | identical |
+| `fuzz-xz` 220,000 inputs (ASan + UBSan, gpu-box), `make check` | 0 crashes |
 
 ## Nim copies zig-fixes2
 
@@ -879,11 +879,11 @@ tests are ported (`tests/test_import.nim`, suite "zig-fixes2" in
 
 | check (Mac unless named) | result |
 |---|---|
-| unit tests | all pass on the Mac and lin-big-omarchy |
+| unit tests | all pass on the Mac and gpu-box |
 | `parity/run.sh --quick vitals-zig vitals-nim` | identical / ok in every row; `flags` identical (`host-unknown`) |
 | `--dump` vs vitals-zig: 17 sizes incl. 22–40 columns with the process box × 10 modes; duplicate-host fleets; long socket paths up to 600 columns | 200/200 identical |
-| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 Mac + 100 lin-big-omarchy cases), every prefix and bit flip of six archives (4,070 files) | identical |
-| xz fuzz, runtime checks on (lin-big-omarchy) | 303,000 inputs, no Defect |
+| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 Mac + 100 gpu-box cases), every prefix and bit flip of six archives (4,070 files) | identical |
+| xz fuzz, runtime checks on (gpu-box) | 303,000 inputs, no Defect |
 
 ## Objective-C copies zig-fixes2
 
@@ -899,11 +899,11 @@ longer cuts the group name at 23 bytes. The Zig regression tests are ported
 
 | check (Mac unless named) | result |
 |---|---|
-| unit tests, ASan + UBSan | Mac 117, lin-big-omarchy 125: all pass; `make check` clean |
+| unit tests, ASan + UBSan | Mac 117, gpu-box 125: all pass; `make check` clean |
 | `parity/run.sh --quick vitals-zig vitals-objc` | identical / ok in every row; `flags` identical (`host-unknown`) |
 | `--dump` vs vitals-zig: 17 sizes incl. 22–40 columns with the process box × 10 modes; duplicate-host fleets; long socket paths up to 600 columns | 200/200 identical |
 | import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 cases), every prefix and bit flip of six archives (4,070 files) | identical |
-| xz fuzz, ASan + UBSan (lin-big-omarchy, scratch harness over `xz_decode`) | 303,000 inputs, no reports |
+| xz fuzz, ASan + UBSan (gpu-box, scratch harness over `xz_decode`) | 303,000 inputs, no reports |
 
 ## vitals-c caught up with main 75c4048 (7 December 2026, branch c-catchup)
 
@@ -943,7 +943,7 @@ keys: F2                    | ok               | ok
 
 Every C row of the result matrix above that said `differs`, `crash` or
 `FAIL` (flags 5, hostile-daemon SIGPIPE, hostile-client, keys) is now
-`identical`/`ok`. Beyond the harness, on the Mac and on lin-big-omarchy
+`identical`/`ok`. Beyond the harness, on the Mac and on gpu-box
 against a ReleaseSafe build of main: `--dump` with recorded process and
 sensor panels, `--keys` and `--scroll` (176 cases per fixture; all identical
 but a clock cut too short to mask), fleet and `--host` dumps (88 of 88), and
@@ -952,7 +952,7 @@ chunk files).
 
 New Zig findings from this round, not fixed in Zig:
 `import-host-telemetry` needs memory quadratic in the rows of a live CSV
-(11 GB for 9,000 rows on the Mac; it passed 38 GB on lin-big-omarchy's
+(11 GB for 9,000 rows on the Mac; it passed 38 GB on gpu-box's
 47,000-row CSV). `std.compress.xz` never verifies block checks, and an
 archive cut inside a check field imports without that block and without an
 error.
@@ -966,7 +966,7 @@ boxes, mouse and touch, narrow pages and the scrolling fleet.
 
 The reference here is vitals-zig built from d304a77, not the installed
 `~/.local/bin/vitals-zig`: that binary was replaced during this work (06:12,
-on the Mac and lin-big-omarchy) by a build of branch zig-fixes2, whose
+on the Mac and gpu-box) by a build of branch zig-fixes2, whose
 process box aligns its header differently below 35 columns. A sweep
 against the replaced binary showed 46 differences, all from that change.
 
@@ -1002,8 +1002,8 @@ keys: F1                    | ok               | ok
 keys: F2                    | ok               | ok              
 ```
 
-lin-big-omarchy (x86_64, RTX 3090), the same executable installed on
-lin-omarchy:
+gpu-box (x86_64, RTX 3090), the same executable installed on
+nas:
 
 ```
 check                       | vitals-zig       | vitals-ts       
@@ -1051,7 +1051,7 @@ cases; `--scroll` 3 and 40), vitals-zig from d304a77 against vitals-ts:
 | host | cases | identical | differ |
 |---|---|---|---|
 | mac (local fixture `mac`) | 1218 (btop 924, classic 126, fleet 126, jobs 42) | 1218 | 0 |
-| lin-big-omarchy (local fixture `gpu-box`) | 1218 (the same) | 1176 | 42, all fleet |
+| gpu-box (local fixture `gpu-box`) | 1218 (the same) | 1176 | 42, all fleet |
 
 The 42 fleet differences are RC3: the local fixture and `gpu-box` report
 the same host name, and which card is hidden depends on which info frame
@@ -1068,11 +1068,11 @@ are on at start and off before the alternate screen is left on `q`,
 Daemon cost, throwaway daemons (empty config, one GC marker), 60 s after
 a 20 s warm-up, CPU / RSS, idle and with a client asking for `p` (40 rows)
 and `n` every 2 s: mac 0.25% / 75 MB and 0.76% / 102 MB (Zig 0.12% /
-13 MB and 0.38% / 14 MB); lin-big-omarchy 0.55% / 110 MB and 1.12% /
+13 MB and 0.38% / 14 MB); gpu-box 0.55% / 110 MB and 1.12% /
 125 MB (Zig 0.20% / 17 MB and 0.58% / 17 MB). Idle before → after this
-branch, lin-big-omarchy over 180 s: 0.37% → 0.43%, the same RSS. A process
+branch, gpu-box over 180 s: 0.37% → 0.43%, the same RSS. A process
 scan with its answer takes 3.0 ms for 620 processes on the Mac and 8.7 ms
-for 572 on lin-big-omarchy, with no heap growth over 30 scans.
+for 572 on gpu-box, with no heap growth over 30 scans.
 
 TS reproduces RC2 on purpose (statuses over 128 bytes are dropped, as in
 Zig), so `flags` is identical. RC1 cannot happen in TS: the name is cut
@@ -1108,14 +1108,14 @@ duplicates in 4 arrival orders, leaving btop stops requests, header below 35
 columns, xz every cut/every bit flip/changed data byte/stream-header names
 over the same five archives, CSV memory) plus CRC64/SHA-256 vectors and Zig
 integer errors; the top-name and header tests fail without the fix. `cargo
-test`: 149 passed on mac and lin-big-omarchy.
+test`: 149 passed on mac and gpu-box.
 
 Verification (release builds against the installed vitals-zig bbb632a):
 
 - `parity/run.sh --quick vitals-zig <new vitals-rs>`: every row identical/ok
-  on mac and lin-big-omarchy (flags incl. host-unknown).
+  on mac and gpu-box (flags incl. host-unknown).
 - import (`testlangs/cpp/tests/compare-import.py`): 300 random corpora on mac and 200
-  on lin-big-omarchy with valid, truncated and mutated archives: all
+  on gpu-box with valid, truncated and mutated archives: all
   identical (stdout, rc, every chunk file); before the fixes 35 of 150
   differed.
 - dumps: the parity fakes at 14 sizes of 20-40 columns × 3 hosts × 3
@@ -1126,7 +1126,7 @@ Verification (release builds against the installed vitals-zig bbb632a):
   connect" status for a 600-byte path is now cut exactly as Zig's (the old
   build showed it whole).
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## Swift copies zig-fixes2 (branch swift-fixes2, 7 December 2026, Swift only)
 
@@ -1154,15 +1154,15 @@ status cut, top name 32 bytes, duplicates in 4 arrival orders, leaving btop
 stops requests, header below 35 columns, xz every cut/every bit flip/changed
 data byte/trailing bytes/second stream/stream-header names over the same
 five archives, CSV memory) plus SHA-256 vectors and Zig integer errors.
-`swift test`: 58 tests pass on mac (Swift 6.4) and lin-big-omarchy (6.2.1).
+`swift test`: 58 tests pass on mac (Swift 6.4) and gpu-box (6.2.1).
 
 Verification (release builds against the installed vitals-zig bbb632a; Linux
 build `--static-swift-stdlib`):
 
 - `parity/run.sh --quick vitals-zig <new vitals-swift>`: every row
-  identical/ok on mac and lin-big-omarchy (flags incl. host-unknown).
+  identical/ok on mac and gpu-box (flags incl. host-unknown).
 - import (`testlangs/cpp/tests/compare-import.py`): 300 random corpora on mac and 200
-  on lin-big-omarchy with valid, truncated and mutated archives: all
+  on gpu-box with valid, truncated and mutated archives: all
   identical (stdout, rc, every chunk file).
 - dumps: the parity fakes at 14 sizes of 20-40 columns × 3 hosts × 3
   privacy levels (btop and classic), fleets with duplicate hosts, long socket
@@ -1171,7 +1171,7 @@ build `--static-swift-stdlib`):
   connect" status for a 600-byte path is cut exactly as Zig's (the old build
   showed it whole).
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## Odin copies zig-fixes2 (branch odin-fixes2, 7 December 2026, Odin only)
 
@@ -1198,7 +1198,7 @@ fields are now split as Zig's `splitScalar`. Integers are read as Zig's
 
 Leak: `nv_load_from` cloned each GPU name (`strings.clone`, nvml.odin:150)
 and nothing freed it, so every Linux test that made a collector on a host
-with an NVIDIA GPU warned "leak 8B" (reproduced on lin-big-omarchy);
+with an NVIDIA GPU warned "leak 8B" (reproduced on gpu-box);
 `collector_destroy` now deletes them.
 
 Tests: `src/fixes2_test.odin`, the Zig tests ported (fmt_cut, status cut,
@@ -1206,15 +1206,15 @@ top name 32 bytes, duplicates in 4 arrival orders, leaving btop stops
 requests, header below 35 columns, xz every cut/every bit flip/changed data
 byte/trailing bytes/second stream/stream-header names over the same five
 archives, CSV memory) plus trailing empty fields and Zig integer errors.
-`./build.sh test`: 82 tests pass on mac and lin-big-omarchy, with no leak
+`./build.sh test`: 82 tests pass on mac and gpu-box, with no leak
 warnings on Linux.
 
 Verification (release builds against the installed vitals-zig bbb632a):
 
 - `parity/run.sh --quick vitals-zig <new vitals-odin>` on mac and
-  lin-big-omarchy: every row identical/ok (flags incl. host-unknown).
+  gpu-box: every row identical/ok (flags incl. host-unknown).
 - import (`testlangs/cpp/tests/compare-import.py`): 300 random corpora on mac and 200
-  on lin-big-omarchy with valid, truncated and mutated archives: all
+  on gpu-box with valid, truncated and mutated archives: all
   identical (stdout, rc, every chunk file).
 - dumps: the parity fakes at 14 sizes of 20-40 columns × 3 hosts × 3
   privacy levels (btop and classic), fleets with duplicate hosts, long socket
@@ -1224,7 +1224,7 @@ Verification (release builds against the installed vitals-zig bbb632a):
   900-column "cannot connect" status for a 600-byte path is cut exactly as
   Zig's (the old build cut it at 160 bytes).
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## vitals-py caught up to main (branch python-catchup, 7 December 2026, Python only)
 
@@ -1274,7 +1274,7 @@ keys: F1                       | ok               | ok
 keys: F2                       | ok               | ok              
 ```
 
-lin-big-omarchy (gpu-box):
+gpu-box:
 
 ```
 check                          | vitals-zig       | vitals-py-new   
@@ -1391,12 +1391,12 @@ the xz one fails against the old decoder.
 
 | check (Mac unless named) | result |
 |---|---|
-| unit tests, ASan + UBSan | Mac 128, lin-big-omarchy 127: all pass; `make check` clean (gcc -Werror on Linux) |
+| unit tests, ASan + UBSan | Mac 128, gpu-box 127: all pass; `make check` clean (gcc -Werror on Linux) |
 | `parity/run.sh --quick vitals-zig vitals-c` | identical / ok in every row; `flags` identical (`host-unknown`) |
 | `--dump` with long socket paths (10–600 characters), btop/classic/jobs, 80x24 to 900x20 | 60/60 byte-identical |
 | process header lines vs vitals-zig, widths 22–60 × 5 modes | 95/95 identical |
-| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 Mac + 100 lin-big-omarchy cases), every prefix and byte flip of the five Zig test archives (1,129 cases) | identical |
-| libFuzzer xz decode (ASan + UBSan, lin-big-omarchy, 4 × 600 s); xz differential against Zig main's `xzText` (seeds, corpus, every prefix and 3 bit flips per byte) | 10.2 M runs, no reports; 34,910/34,910 identical |
+| import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 Mac + 100 gpu-box cases), every prefix and byte flip of the five Zig test archives (1,129 cases) | identical |
+| libFuzzer xz decode (ASan + UBSan, gpu-box, 4 × 600 s); xz differential against Zig main's `xzText` (seeds, corpus, every prefix and 3 bit flips per byte) | 10.2 M runs, no reports; 34,910/34,910 identical |
 
 Not identical: `--dump` against the long-running Zig daemons differs in a
 few history graph cells (and per-core values next to them) on both hosts.
@@ -1424,11 +1424,11 @@ ebd280f is unchanged.
 
 | check (Mac unless named) | result |
 |---|---|
-| `bun test`, typecheck | 61 pass on the Mac and lin-big-omarchy (compiled binary, `BUN_BE_BUN=1`) |
-| `parity/run.sh --quick vitals-zig vitals-ts` | identical / ok in every row; `flags` identical (`host-unknown`). lin-big-omarchy: the same but `cli` 1/26 (`summary-abs-json` one second later: timing) |
-| `--dump` vs vitals-zig: 14 narrow sizes (20–40 columns) × btop/classic × 3 hosts × privacy 0–2, duplicate-host fleets, long socket paths and host names up to 1000 columns | Mac 276/276 identical; lin-big-omarchy 275, the other a clock cut at 20 columns |
+| `bun test`, typecheck | 61 pass on the Mac and gpu-box (compiled binary, `BUN_BE_BUN=1`) |
+| `parity/run.sh --quick vitals-zig vitals-ts` | identical / ok in every row; `flags` identical (`host-unknown`). gpu-box: the same but `cli` 1/26 (`summary-abs-json` one second later: timing) |
+| `--dump` vs vitals-zig: 14 narrow sizes (20–40 columns) × btop/classic × 3 hosts × privacy 0–2, duplicate-host fleets, long socket paths and host names up to 1000 columns | Mac 276/276 identical; gpu-box 275, the other a clock cut at 20 columns |
 | the ts-catchup panel sweep (1218 cases) vs vitals-zig | 1218/1218 identical (the ts-catchup build differed in 46, all the header below 35 columns) |
-| import vs vitals-zig: every prefix and bit flip of six archives (4,070 files), `testlangs/cpp/tests/compare-import.py` (200 Mac + 100 lin-big-omarchy cases) | identical |
+| import vs vitals-zig: every prefix and bit flip of six archives (4,070 files), `testlangs/cpp/tests/compare-import.py` (200 Mac + 100 gpu-box cases) | identical |
 
 ## Real-history graph difference (branch graph-diff)
 
@@ -1458,7 +1458,7 @@ binaries):
 |---|---|
 | one recorded session (proxy) replayed to both, 160x50 | byte-identical |
 | Mac, `--socket` Zig daemon: 7 sizes × btop/classic × zoom 0–4 | 70/70 identical |
-| lin-big-omarchy, `--host …:7777`: same 70 views | 68/70; the 2 started on either side of a 1 s sample boundary |
+| gpu-box, `--host …:7777`: same 70 views | 68/70; the 2 started on either side of a 1 s sample boundary |
 | zig TUI on the C daemon vs c TUI on the C daemon (Mac 120x40, lin 160x50) | identical; zig TUI on the Zig daemon vs on the C daemon differs (6–22 lines), as it does against the Rust daemon (4–34) |
 | fleet, 3 hosts with a duplicate, `--socket` pinned, 120x40 | 3/3 identical (without `--socket`: the Mac card differs) |
 
@@ -1467,7 +1467,7 @@ query results (gaps, multi-sample and partial buckets, min ≠ max, raw/1m/15m
 tiers), stored zlib+base64 in the fixture. `fakedaemon.py` serves them,
 aligned to the end of any query with a recorded step, and falls back to the
 synthetic shape for other steps. New fixtures `mac-hist` (Mac, 10 cores, 2 s)
-and `lin-hist` (lin-big-omarchy, 12 cores + RTX 3090, 1 s) carry 21 recorded
+and `lin-hist` (gpu-box, 12 cores + RTX 3090, 1 s) carry 21 recorded
 steps: the prefill ring and the zoom 1–4 steps for btop 120/80 and classic
 200/120/80 columns. The new group `dump-hist` (`dump-real-history`) renders
 both hosts in btop and classic at every size, zoom 1–4, and the fleet (Mac
@@ -1532,7 +1532,7 @@ the zig-fixes and zig-fixes2 behaviours, the process and sensors
 collectors with the daemon's `p`/`n` requests and `proc_args`, the TUI's
 process and sensors boxes, mouse and touch, narrow paged host views and the
 scrolling fleet. Installed as `vitals-go` on the Mac (LaunchAgent, port 7782)
-and on lin-big-omarchy and lin-omarchy (systemd user units, `Nice=5`,
+and on gpu-box and nas (systemd user units, `Nice=5`,
 `CPUWeight=20`), with its own config and `~/.local/state/vitals-go`.
 
 `parity/parity.py vitals-zig vitals-go` (full run, Mac, reference =
@@ -1578,7 +1578,7 @@ file printed `FileNotFound` where Zig prints `NotFound`; fixed.
 | xz prefixes and bit flips of the test archives (about 4,100) | identical after the change below |
 | daemon `info`, `n` labels, `P` answers vs vitals-zig on both Linux hosts | identical |
 | pty mouse and signal tests | pass on Linux; macOS fails only the SIGSEGV case |
-| `go test ./...` and `go test -race ./...` | pass on the Mac and lin-omarchy |
+| `go test ./...` and `go test -race ./...` | pass on the Mac and nas |
 
 Zig finding: Zig's LZMA decoder does not require the range coder to end
 with `code == 0` at the end of an LZMA2 chunk. liblzma, `xz` and Python
@@ -1594,8 +1594,8 @@ Daemon cost, 120 s, no client (Go just restarted, Zig up 2 h 17 min):
 | host | CPU Go / Zig | RSS Go / Zig |
 |---|---|---|
 | Mac (M1 Pro) | 0.23% / 0.18% | 18.6 / 22.4 MiB |
-| lin-big-omarchy | 0.28% / 0.62% | 23.9 / 18.4 MiB |
-| lin-omarchy | 0.13% / 0.09% | 13.2 / 6.5 MiB |
+| gpu-box | 0.28% / 0.62% | 23.9 / 18.4 MiB |
+| nas | 0.13% / 0.09% | 13.2 / 6.5 MiB |
 
 With a client showing the process and sensors boxes on the Mac: Go 0.78%,
 Zig 0.72%. Binary 4.6 MB (Mac) and 5.4 MB (Linux, cgo for NVML) against
@@ -1656,7 +1656,7 @@ program raised its count where noted.
 | gpu-box, no children | idle | 2686-3029 | 0.233 | 0.242 |
 | | sort cpu | 532-579 | 0.400 | 0.400 |
 | | sort cpu | 579-627 | 0.492 | 0.483 |
-| nas (lin-omarchy) | sort cpu | 418-419 | 0.250 | 0.258 |
+| nas | sort cpu | 418-419 | 0.250 | 0.258 |
 | | sort cpu | 419-423 | 0.267 | 0.258 |
 | mac (2 s samples) | sort cpu | 904-895 | 0.408 | 0.425 |
 | | sort cpu | 895-915 | 0.492 | 0.467 |
@@ -1702,12 +1702,12 @@ which already rejects the fixture and all 440 bit flips. Tests:
 
 | check (Mac unless named) | result |
 |---|---|
-| `python3 -X dev -W error -m unittest discover`, `mypy --strict` | 58 pass on the Mac (fake `/proc` skipped), lin-big-omarchy and lin-omarchy; mypy clean |
+| `python3 -X dev -W error -m unittest discover`, `mypy --strict` | 58 pass on the Mac (fake `/proc` skipped), gpu-box and nas; mypy clean |
 | `parity/run.sh --quick vitals-zig vitals-py` | identical / ok in every row |
-| `P` vs vitals-zig on lin-big-omarchy (2,226 processes: 1,650 idle children added) | both `interval=4`, `window=4.00` after the first follow-up, the same 11 columns |
+| `P` vs vitals-zig on gpu-box (2,226 processes: 1,650 idle children added) | both `interval=4`, `window=4.00` after the first follow-up, the same 11 columns |
 | import vs vitals-zig: the fixture and its 440 bit flips (442 files), `testlangs/cpp/tests/compare-import.py` (40 cases) | identical (441 `ReadFailed`); 40/40 identical |
 
-Daemon CPU (% of one core) on lin-big-omarchy, 120 s, main and this
+Daemon CPU (% of one core) on gpu-box, 120 s, main and this
 branch side by side with temp data dirs, each with its own TUI in a
 200x60 tmux pane showing the process box sorted by cpu, 1,650 idle
 children added (other agents' jobs raised the count further):
@@ -1717,10 +1717,10 @@ children added (other agents' jobs raised the count further):
 | 2377-2698 | 2.008 | 1.217 (-39%) |
 | 2621-3693 | 2.733 | 1.633 (-40%) |
 
-Installed with `testlangs/python/install.sh` on the Mac, lin-big-omarchy and
-lin-omarchy and the service restarted; the installed daemons answer
-`interval=2` (Mac, 935 processes; lin-omarchy, 419) and `interval=4`
-(lin-big-omarchy).
+Installed with `testlangs/python/install.sh` on the Mac, gpu-box and
+nas and the service restarted; the installed daemons answer
+`interval=2` (Mac, 935 processes; nas, 419) and `interval=4`
+(gpu-box).
 
 ## TypeScript copies zig-fixes3
 
@@ -1743,12 +1743,12 @@ the request rate, the 440 bit flips).
 
 | check (Mac unless named) | result |
 |---|---|
-| `bun test`, typecheck | 65 pass + 1 skip (fake `/proc`) on the Mac; 66 pass on lin-big-omarchy and lin-omarchy (compiled binary, `BUN_BE_BUN=1`); tsc clean |
+| `bun test`, typecheck | 65 pass + 1 skip (fake `/proc`) on the Mac; 66 pass on gpu-box and nas (compiled binary, `BUN_BE_BUN=1`); tsc clean |
 | `parity/run.sh --quick vitals-zig vitals-ts` | identical / ok in every row |
-| `P` vs vitals-zig on lin-big-omarchy (4,378-4,833 processes: 1,650 idle children plus other agents' jobs) | both `interval=4`, `window` about 4.00, the same 11 columns |
+| `P` vs vitals-zig on gpu-box (4,378-4,833 processes: 1,650 idle children plus other agents' jobs) | both `interval=4`, `window` about 4.00, the same 11 columns |
 | import vs vitals-zig: the fixture and its 440 bit flips (442 files), `testlangs/cpp/tests/compare-import.py` (40 cases) | identical (441 `ReadFailed`); 40/40 identical |
 
-Daemon CPU (% of one core) on lin-big-omarchy, 120 s, main and this
+Daemon CPU (% of one core) on gpu-box, 120 s, main and this
 branch (compiled binaries, `BUN_JSC_numberOfGCMarkers=1`) side by side
 with temp data dirs, each with its own TUI in a 200x60 tmux pane showing
 the process box sorted by cpu, 1,650 idle children added:
@@ -1758,10 +1758,10 @@ the process box sorted by cpu, 1,650 idle children added:
 | 4291-4445 | 3.108 | 1.908 (-39%) |
 | 4523-3390 | 2.492 | 1.567 (-37%) |
 
-Installed per testlangs/ts/README.md on the Mac (bundle), lin-big-omarchy and
-lin-omarchy (compiled binary) and the service restarted; the installed
-daemons answer `interval=2` (Mac, 927 processes; lin-omarchy, 459) and
-`interval=4` (lin-big-omarchy, 2,221).
+Installed per testlangs/ts/README.md on the Mac (bundle), gpu-box and
+nas (compiled binary) and the service restarted; the installed
+daemons answer `interval=2` (Mac, 927 processes; nas, 459) and
+`interval=4` (gpu-box, 2,221).
 
 ## Go copies zig-fixes3 (branch go-fixes3, 7 December 2026, Go only)
 
@@ -1787,27 +1787,27 @@ trip, `TestProcScanPeriodFakeRoot` (Zig's 1,150-process fake /proc: 2 s
 after the first scan, then 4 s, 50% CPU / 2048 B/s / 6 W over 4 s, 950
 stays 4 s, 850 goes 2 s, 1,050 stays 2 s, reset), `TestLZMAEndCode` (the
 fixture with byte 84 flipped and all 440 bit flips rejected; it fails
-without the check). `go test ./...` passes on mac and lin-big-omarchy
+without the check). `go test ./...` passes on mac and gpu-box
 (cross-compiled test binaries).
 
 Verification (release builds against the installed vitals-zig c08c61d):
 
-- P answers on lin-big-omarchy with 1,600 idle children (about 2,150-3,800
+- P answers on gpu-box with 1,600 idle children (about 2,150-3,800
   processes): the new Go daemon and vitals-zig both say `interval=4`, 11
   columns per row; the first answer `window=0`, the next scan 2 s later.
 - import: the fixture and its 440 bit flips identical to vitals-zig (440
-  `ReadFailed`) on mac and lin-big-omarchy; `compare-import.py` 120 corpora
+  `ReadFailed`) on mac and gpu-box; `compare-import.py` 120 corpora
   on each: all identical.
 - `parity/run.sh --quick vitals-zig vitals-go`: identical/ok except
   `flags` 3/29 (the deliberate `--listen` usage line) on both, and on
-  lin-big-omarchy `hostile-client-answers` 1/41 (`k-empty`: Zig answers
+  gpu-box `hostile-client-answers` 1/41 (`k-empty`: Zig answers
   a job, Go `NoJob`), which the installed pre-change vitals-go shows too.
-- Daemon CPU on lin-big-omarchy, old (installed 3171ede) and new side by
+- Daemon CPU on gpu-box, old (installed 3171ede) and new side by
   side, scratch data dirs, each with its own btop TUI in a 200x60 tmux
   pane, 1,650 idle children, 120 s: 2,221-2,241 processes, old 1.450%, new
   0.867% of a core (40% lower).
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## Swift copies zig-fixes3 (branch swift-fixes3, 7 December 2026, Swift only)
 
@@ -1831,24 +1831,24 @@ Tests: `Tests/VitalsTests/Fixes3Tests.swift`, Zig's ported: nextPeriod and
 PowerMean, `interval=` parsed (0 when absent), the LZMA fixture (byte 84 and
 all 440 bit flips rejected), and on Linux the 1,150-process fake /proc
 (switching, hysteresis, 50% / 2048 B/s / 6 W over 4 s, reset). `swift
-test`: 61 tests on mac (Swift 6.4), 62 on lin-big-omarchy (6.2.1).
+test`: 61 tests on mac (Swift 6.4), 62 on gpu-box (6.2.1).
 
 Verification (release builds; Linux `--static-swift-stdlib`; against the
 installed vitals-zig c08c61d):
 
-- P answers on lin-big-omarchy with 1,600 idle children (about 2,180
+- P answers on gpu-box with 1,600 idle children (about 2,180
   processes): new Swift daemon and vitals-zig both `interval=4`, 11 columns;
   after the children exit both go back to `interval=2`.
 - import: fixture + 440 bit flips identical to vitals-zig (440 `ReadFailed`)
-  on mac and lin-big-omarchy; `compare-import.py` 120 corpora on each: all
+  on mac and gpu-box; `compare-import.py` 120 corpora on each: all
   identical.
 - `parity/run.sh --quick vitals-zig vitals-swift`: every row identical/ok on
-  mac and lin-big-omarchy.
-- Daemon CPU on lin-big-omarchy, old (installed) and new side by side, own
+  mac and gpu-box.
+- Daemon CPU on gpu-box, old (installed) and new side by side, own
   btop TUIs in 200x60 tmux panes, 1,650 idle children, 120 s: 2,498-2,966
   processes, old 1.542%, new 0.925% of a core (40% lower).
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## Nim copies zig-fixes3 (branch nim-fixes3, 7 December 2026, Nim only)
 
@@ -1872,23 +1872,23 @@ Tests: tests/test_panels.nim (nextPeriod and PowerMean, `interval=4` in the
 P round trip, and on Linux the 1,150-process fake /proc: switching,
 hysteresis, 50% / 2048 B/s / 6 W over 4 s, reset) and tests/test_import.nim
 (the LZMA fixture: byte 84 and all 440 bit flips rejected). `./build.sh
-test` passes on mac and lin-big-omarchy.
+test` passes on mac and gpu-box.
 
 Verification (release builds against the installed vitals-zig c08c61d):
 
-- P answers on lin-big-omarchy with 1,600 idle children (about 3,500
+- P answers on gpu-box with 1,600 idle children (about 3,500
   processes, other jobs running): new Nim daemon and vitals-zig both
   `interval=4`, 11 columns.
 - import: fixture + 440 bit flips identical to vitals-zig (440 `ReadFailed`)
-  on mac and lin-big-omarchy; `compare-import.py` 120 corpora on each: all
+  on mac and gpu-box; `compare-import.py` 120 corpora on each: all
   identical.
 - `parity/run.sh --quick vitals-zig vitals-nim`: every row identical/ok on
-  mac and lin-big-omarchy.
-- Daemon CPU on lin-big-omarchy, old (installed) and new side by side, own
+  mac and gpu-box.
+- Daemon CPU on gpu-box, old (installed) and new side by side, own
   btop TUIs in 200x60 tmux panes, 1,650 idle children, 120 s: 4,154-4,181
   processes, old 1.633%, new 0.992% of a core (39% lower).
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## Objective-C copies zig-fixes3 (branch objc-fixes3, 7 December 2026, Objective-C only)
 
@@ -1913,26 +1913,26 @@ Tests: tests/test_fixes3.m (nextPeriod and power mean, `interval=` parsed
 and 0 when absent, the LZMA fixture with byte 84 and all 440 bit flips
 rejected, and on Linux the 1,150-process fake /proc: switching, hysteresis,
 50% / 2048 B/s / 6 W over 4 s, reset); `interval=4` in the P round trip.
-`make test` (ASan + UBSan): 120 tests on mac, 129 on lin-big-omarchy, no
+`make test` (ASan + UBSan): 120 tests on mac, 129 on gpu-box, no
 failed checks.
 
 Verification (release builds; Linux built with the user-level GNUstep on
-lin-big-omarchy, the binary copied to lin-omarchy; against the installed
+gpu-box, the binary copied to nas; against the installed
 vitals-zig c08c61d):
 
-- P answers on lin-big-omarchy with 1,600 idle children (about 3,800
+- P answers on gpu-box with 1,600 idle children (about 3,800
   processes, other jobs running): new objc daemon and vitals-zig both
   `interval=4`, 11 columns.
 - import: fixture + 440 bit flips identical to vitals-zig (440 `ReadFailed`)
-  on mac and lin-big-omarchy; `compare-import.py` 120 corpora on each: all
+  on mac and gpu-box; `compare-import.py` 120 corpora on each: all
   identical.
 - `parity/run.sh --quick vitals-zig vitals-objc`: every row identical/ok on
-  mac and lin-big-omarchy.
-- Daemon CPU on lin-big-omarchy, old (installed) and new side by side, own
+  mac and gpu-box.
+- Daemon CPU on gpu-box, old (installed) and new side by side, own
   btop TUIs in 200x60 tmux panes, 1,650 idle children, 120 s: 2,264-2,265
   processes, old 1.225%, new 0.775% of a core (37% lower).
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## C copies zig-fixes3 (branch c-fixes3, 7 December 2026, C only)
 
@@ -1950,24 +1950,24 @@ The rules of "Fixes on branch zig-fixes3", in vitals-c:
 Tests: the Zig tests ported (`procs_next_period`/`power_mean`, the
 1,150-process fake `/proc` with `pscanner_new_at(root)`, `interval=4` in the
 P round trip, the LZMA fixture and its 440 bit flips). `make test` (ASan +
-UBSan): 130 passed, clean, on mac and lin-big-omarchy; `make check` (plus the
+UBSan): 130 passed, clean, on mac and gpu-box; `make check` (plus the
 WAL fuzz pass) clean on mac.
 
 Verification (release builds against the installed vitals-zig c08c61d):
 
 - `P` from a scratch vitals-c daemon and the installed vitals-zig daemon on
-  lin-big-omarchy (about 2,890 processes): both `interval=4`, same header
+  gpu-box (about 2,890 processes): both `interval=4`, same header
   keys and 11 columns; vitals-c answered `window=0`, then 2.09, then 4.03.
 - LZMA bit-flip set (the 440 flips of the Zig fixture plus 1,152 flips of two
   300-row archives at presets 0 and 6): identical to vitals-zig, all
-  `ReadFailed`, on mac and lin-big-omarchy; the old vitals-c differed on 55.
+  `ReadFailed`, on mac and gpu-box; the old vitals-c differed on 55.
 - `testlangs/cpp/tests/compare-import.py`: 150 corpora on mac and 100 on
-  lin-big-omarchy, all identical.
+  gpu-box, all identical.
 - `parity/run.sh --quick vitals-zig <new vitals-c>`: every row identical/ok
-  on mac and lin-big-omarchy.
+  on mac and gpu-box.
 
 Daemon CPU (% of one core, 120 s), old (installed, main) and new release
-daemons side by side on lin-big-omarchy with temp data dirs and an empty
+daemons side by side on gpu-box with temp data dirs and an empty
 config, each with a btop vitals-c TUI in a 200x60 tmux pane showing the
 process box sorted by cpu:
 
@@ -1978,7 +1978,7 @@ process box sorted by cpu:
 
 About 35% lower; the rest is mostly answering the TUI's live frames.
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## C++ copies zig-fixes3 (branch cpp-fixes3, 7 December 2026, C++ only)
 
@@ -1997,33 +1997,33 @@ Tests: the Zig tests ported (`next_period`/`PowerMean`, the 1,150-process
 fake `/proc` with `Scanner(root)`, files rewritten in place because stat fds
 are kept, `interval=4` in the P round trip, the LZMA fixture and its 440 bit
 flips). `make test` (ASan + UBSan): 135 passed on mac, 130 on
-lin-big-omarchy, clean; `make check` (WAL, parser and xz fuzz passes under the
+gpu-box, clean; `make check` (WAL, parser and xz fuzz passes under the
 sanitizers) clean on mac.
 
 Verification (release builds against the installed vitals-zig c08c61d):
 
 - `P` from a scratch vitals-cpp daemon and the installed vitals-zig daemon
-  on lin-big-omarchy with 1,700 idle `sleep` children (about 2,290
+  on gpu-box with 1,700 idle `sleep` children (about 2,290
   processes; without them the host had 585 and both said `interval=2`):
   both `interval=4`, same header keys and 11 columns; vitals-cpp answered
   `window=0`, then 2.08, then 4.02.
 - LZMA bit-flip set (the 440 flips of the Zig fixture plus 1,152 flips of two
   300-row archives at presets 0 and 6): identical to vitals-zig, all
-  `ReadFailed`, on mac and lin-big-omarchy; the old vitals-cpp differed on
+  `ReadFailed`, on mac and gpu-box; the old vitals-cpp differed on
   55.
 - `testlangs/cpp/tests/compare-import.py`: 150 corpora on mac and 100 on
-  lin-big-omarchy, all identical.
+  gpu-box, all identical.
 - `parity/run.sh --quick vitals-zig <new vitals-cpp>`: every row
-  identical/ok on mac and lin-big-omarchy.
+  identical/ok on mac and gpu-box.
 
 Daemon CPU (% of one core, 120 s), old (installed, main) and new release
-daemons side by side on lin-big-omarchy (+1,700 idle children, procs
+daemons side by side on gpu-box (+1,700 idle children, procs
 2316-2279) with temp data dirs and an empty config, each with a btop
 vitals-cpp TUI in a 200x60 tmux pane showing the process box sorted by cpu:
 old 1.075, new 0.692 (36% lower; the rest is mostly answering the TUI's live
 frames).
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## Odin copies zig-fixes3 (branch odin-fixes3, 7 December 2026, Odin only)
 
@@ -2041,34 +2041,34 @@ The rules of "Fixes on branch zig-fixes3", in vitals-odin:
 Tests: the Zig tests ported in `src/fixes3_test.odin` (`procs_next_period`/
 `Power_Mean`, the 1,150-process fake `/proc` with `procs_init_at(root)`,
 the LZMA fixture and its 440 bit flips) and `interval=4` in the P round
-trip. `./build.sh test`: 84 passed on mac, 85 on lin-big-omarchy.
+trip. `./build.sh test`: 84 passed on mac, 85 on gpu-box.
 
 Verification (release builds against the installed vitals-zig c08c61d):
 
 - `P` from a scratch vitals-odin daemon and the installed vitals-zig daemon
-  on lin-big-omarchy with 1,700 idle `sleep` children (about 4,240
+  on gpu-box with 1,700 idle `sleep` children (about 4,240
   processes with other agents' jobs): both `interval=4`, same header keys
   and 11 columns; vitals-odin answered `window=0`, then 2.13, then 4.03.
 - LZMA bit-flip set (the 440 flips of the Zig fixture plus 1,152 flips of two
   300-row archives at presets 0 and 6): identical to vitals-zig, all
-  `ReadFailed`, on mac and lin-big-omarchy.
+  `ReadFailed`, on mac and gpu-box.
 - `testlangs/cpp/tests/compare-import.py`: 150 corpora on mac and 100 on
-  lin-big-omarchy, all identical.
+  gpu-box, all identical.
 - `parity/run.sh --quick vitals-zig <new vitals-odin>`: every row
-  identical/ok on mac and lin-big-omarchy, except once `cli` 1/26 on
-  lin-big-omarchy: `summary-abs-json` ends at the wall-clock second, and
+  identical/ok on mac and gpu-box, except once `cli` 1/26 on
+  gpu-box: `summary-abs-json` ends at the wall-clock second, and
   the two runs straddled one (`end` 1796670521 vs 1796670522). The `cli`
   group re-run twice was identical; the old vitals-odin showed the same
   1/26 once.
 
 Daemon CPU (% of one core, 120 s), old (installed, main) and new release
-daemons side by side on lin-big-omarchy (+1,700 idle children, procs
+daemons side by side on gpu-box (+1,700 idle children, procs
 2285-2297) with temp data dirs and an empty config, each with a btop
 vitals-odin TUI in a 200x60 tmux pane showing the process box sorted by
 cpu: old 0.950, new 0.608 (36% lower; the rest is mostly answering the
 TUI's live frames).
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## Rust copies zig-fixes3 (branch rust-fixes3, 7 December 2026, Rust only)
 
@@ -2089,25 +2089,25 @@ fake `/proc` for switching, hysteresis, rates over 4 s, 6 W energy split and
 round trip; the LZMA fixture and its 440 bit flips) plus `xz -0/-9e/-6
 --check=sha256 --block-size` round trips of about 340 KB through the new decoder.
 The fixture test fails without the end check. `cargo test`: 152 passed on
-mac, 153 on lin-big-omarchy.
+mac, 153 on gpu-box.
 
 Verification (release builds against the installed vitals-zig c08c61d):
 
 - `P` from a scratch vitals-rs daemon and the installed vitals-zig daemon
-  on lin-big-omarchy (about 2,350 processes), asked every second for 14 s:
+  on gpu-box (about 2,350 processes), asked every second for 14 s:
   both `interval=4`, same header keys and 11 columns; vitals-rs answered
   `window=0`, then 2.10 (the 2 s follow-up), then 4.02.
 - LZMA bit-flip set (every single-bit flip of the Zig fixture's LZMA data,
   plus the last 12 bytes and 60 others of two 300-row archives at presets 0
   and 6: 1,592 archives) imported by both: identical, all `ReadFailed`, on
-  mac and lin-big-omarchy; the old vitals-rs differed on 55.
+  mac and gpu-box; the old vitals-rs differed on 55.
 - `testlangs/cpp/tests/compare-import.py`: 150 corpora on mac and 100 on
-  lin-big-omarchy, all identical.
+  gpu-box, all identical.
 - `parity/run.sh --quick vitals-zig <new vitals-rs>`: every row
-  identical/ok on mac and lin-big-omarchy.
+  identical/ok on mac and gpu-box.
 
 Daemon CPU (% of one core, 120 s), old (main) and new release daemons side
-by side on lin-big-omarchy with temp data dirs and an empty config, each
+by side on gpu-box with temp data dirs and an empty config, each
 with a btop vitals-rs TUI in a 200x60 tmux pane showing the process box
 sorted by cpu:
 
@@ -2118,7 +2118,7 @@ sorted by cpu:
 
 35 to 42% lower; the rest is mostly answering the TUI's live frames.
 
-Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
+Installed on mac, gpu-box and nas (services restarted).
 
 ## Fixes on branch fixes4 (7 December 2026: Objective-C, Go, Swift)
 
@@ -2199,10 +2199,10 @@ of `_exit` it fails on gpu-box.
 
 - objc: `make test` (ASan+UBSan) on mac 121 tests and gpu-box 130 tests,
   0 failed checks.
-- go: `go test ./...` passes on lin-omarchy; on the Mac everything passes
+- go: `go test ./...` passes on nas; on the Mac everything passes
   except `internal/tui` `TestMouseNeverKeys` ("esc then p"), which fails the
   same way on main without these changes (not looked into here).
-- swift: `swift test` passes on mac (61 XCTest) and lin-big-omarchy (62);
+- swift: `swift test` passes on mac (61 XCTest) and gpu-box (62);
   the stripped Linux build is 8,736,760 bytes (installed was 17,793,008).
 - `parity/run.sh --only hostile-daemon,hostile-client,flags vitals-zig vitals-go vitals-objc`
   (new builds), mac:
@@ -2218,7 +2218,7 @@ flags-notty            | identical        | identical        | identical
 flags-daemon-interval0 | identical        | identical        | identical       
 ```
 
-  lin-big-omarchy (Go cross-built from the Mac as in testlangs/go/README.md):
+  gpu-box (Go cross-built from the Mac as in testlangs/go/README.md):
 
 ```
 check                  | vitals-zig       | vitals-go        | vitals-objc      | vitals-swift    
@@ -2238,7 +2238,7 @@ dump-fake-fleet        | identical        | identical        | identical        
   (with `dump` and the stripped vitals-swift added). No differences on
   either host, timing ones included.
 
-Installed on mac, lin-big-omarchy and lin-omarchy (vitals-objc, vitals-go,
+Installed on mac, gpu-box and nas (vitals-objc, vitals-go,
 vitals-swift; services restarted).
 
 ## Fixes on branch zig-sync-frame (7 December 2026, Zig then all ports)
@@ -2291,7 +2291,7 @@ before in brackets): Mac 138-147 for the compiled ports [839-1147],
 Python 254 [1294], TypeScript 210 [209]; gpu-box 78-134 [908-944],
 Python 252 [876], TypeScript 189 [206]. Table in docs/SHOOTOUT.md §3.
 
-Tests: every port's unit tests on the Mac and on gpu-box (Go's on lin-nas,
+Tests: every port's unit tests on the Mac and on gpu-box (Go's on nas,
 which has the Go toolchain; TypeScript on Linux through the compiled
 executable with `BUN_BE_BUN=1`; Zig `zig build test` on both). All pass
 except Go's `TestMouseNeverKeys` on the Mac, which is flaky on main too
@@ -2354,13 +2354,13 @@ shootout run (empty job key) did not appear this time.
   fake clock that it advances; the code path is otherwise unchanged. On
   main: 5 of 6 `-count=5` runs failed on the Mac; with the fix
   `-count=50` passes on the Mac (6 runs focused, 1 whole package), gpu-box
-  and lin-nas (3 focused, 1 whole package each).
+  and nas (3 focused, 1 whole package each).
 
 ### Verification
 
-- c: `make test` 131 tests, 0 failed (Mac, gpu-box, lin-nas). objc: `make
+- c: `make test` 131 tests, 0 failed (Mac, gpu-box, nas). objc: `make
   test` Mac 121 tests, gpu-box 130, 0 failed checks. go: `go vet` and `go
-  test ./...` pass on Mac and gpu-box (and lin-nas).
+  test ./...` pass on Mac and gpu-box (and nas).
 - `parity/run.sh --only cli,dump,keys vitals-zig <new vitals-c, vitals-objc, vitals-go>`:
 
 ```
@@ -2383,8 +2383,8 @@ gpu-box: the same, except cli differs 1/26 for vitals-c, vitals-objc and vitals-
   ending a second later (timing, as in earlier runs); the export cases are
   identical. No new differences.
 
-Installed on mac, lin-big-omarchy and lin-omarchy (vitals-c, vitals-objc,
-vitals-go; services restarted; lin-omarchy's vitals-objc is the gpu-box
+Installed on mac, gpu-box and nas (vitals-c, vitals-objc,
+vitals-go; services restarted; nas's vitals-objc is the gpu-box
 build, as it has no GNUstep).
 
 ## Fixes on branch import-sync (7 December 2026, Zig then all ports)

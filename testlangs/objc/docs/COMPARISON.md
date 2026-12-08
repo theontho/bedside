@@ -168,12 +168,12 @@ main in five pieces, again following vitals-c's catch-up commits:
 | check | result |
 |---|---|
 | unit tests (ASan + UBSan), Mac | 109 tests, 0 failures |
-| unit tests (ASan + UBSan), lin-big-omarchy (GNUstep) | 117 tests, 0 failures |
+| unit tests (ASan + UBSan), gpu-box (GNUstep) | 117 tests, 0 failures |
 | `tests/compare-dump.py` against the same Zig daemon, Mac: 18 sizes × 26 modes (btop with panels, classic, jobs, fleet, zoom, privacy 1/2, ANSI, sort keys, `o`, `--keys` with SGR wheel/click/drag reports, `--scroll`, `--no-mouse`) | 468 of 468 byte-identical |
-| the same on lin-big-omarchy (Linux process and sensor boxes) | 468 of 468 byte-identical |
+| the same on gpu-box (Linux process and sensor boxes) | 468 of 468 byte-identical |
 | `tests/compare-import.py` 300 random import directories (valid, multi-block, two-stream, mutated `.htz`, torn `.csv`) | 300 of 300 identical in output, exit code and every chunk file (203 of them with decode or import errors) |
-| pty check: mouse on/off around `q`, a click, `SIGTERM`, `SIGINT`, `SIGHUP`, `^Z` + `SIGCONT`, `SIGSEGV`, `SIGABRT`, and `--no-mouse` | the same as vitals-zig on the Mac and on lin-big-omarchy: mouse off before the alternate screen is left, termios restored, `^Z` restores the terminal and `SIGCONT` takes it back |
-| `status` info keys of the new daemons on lin-big-omarchy and lin-omarchy, compared with the Zig daemons there | identical (`procs=`, `sensors=1`) |
+| pty check: mouse on/off around `q`, a click, `SIGTERM`, `SIGINT`, `SIGHUP`, `^Z` + `SIGCONT`, `SIGSEGV`, `SIGABRT`, and `--no-mouse` | the same as vitals-zig on the Mac and on gpu-box: mouse off before the alternate screen is left, termios restored, `^Z` restores the terminal and `SIGCONT` takes it back |
+| `status` info keys of the new daemons on gpu-box and nas, compared with the Zig daemons there | identical (`procs=`, `sensors=1`) |
 | vitals-zig TUI against the objc daemon | process and sensors boxes filled |
 
 Daemon cost of the installed daemons over 110 s, before (main 783f5bc port)
@@ -182,8 +182,8 @@ and after the catch-up, against the installed vitals-zig on the same host:
 | host | objc before | objc after | Zig |
 |---|---|---|---|
 | Mac, M1 Pro | 0.17% CPU, 11.6 MB | 0.15% CPU, 11.2 MB | 0.16% CPU, 13.2–20.8 MB |
-| lin-big-omarchy (NVIDIA) | 0.19% CPU, 23.8 MB | 0.21% CPU, 28.8 MB | 0.18–0.22% CPU, 20.0 MB |
-| lin-omarchy (AMD APU) | 0.10% CPU, 13.9 MB | 0.09% CPU, 19.0 MB | 0.09% CPU, 6.4 MB |
+| gpu-box (NVIDIA) | 0.19% CPU, 23.8 MB | 0.21% CPU, 28.8 MB | 0.18–0.22% CPU, 20.0 MB |
+| nas (AMD APU) | 0.10% CPU, 13.9 MB | 0.09% CPU, 19.0 MB | 0.09% CPU, 6.4 MB |
 
 CPU is unchanged: like Zig, the daemon scans processes only while a client
 asks for them, and the hwmon files stay open between reads. On Linux the
@@ -220,10 +220,10 @@ The port copies the Zig fixes of branch zig-fixes2:
 
 | check | result |
 |---|---|
-| unit tests (ASan + UBSan), with the Zig tests ported | Mac 117, lin-big-omarchy 125: all pass |
+| unit tests (ASan + UBSan), with the Zig tests ported | Mac 117, gpu-box 125: all pass |
 | `--dump` against the Zig daemon: 17 sizes (incl. 22–40 columns with the process box) × 10 modes; duplicate-host fleets; long socket paths, up to 600 columns | 200 of 200 byte-identical |
 | import vs vitals-zig: `testlangs/cpp/tests/compare-import.py` 200 cases; every prefix and bit flip of six archives (4,070 files) | identical |
-| xz fuzz under ASan + UBSan (lin-big-omarchy, a scratch harness over `xz_decode`: four seeds with each check type and three blocks, and the real host-telemetry archive) | 303,000 inputs, no reports |
+| xz fuzz under ASan + UBSan (gpu-box, a scratch harness over `xz_decode`: four seeds with each check type and three blocks, and the real host-telemetry archive) | 303,000 inputs, no reports |
 | `parity/run.sh --quick vitals-zig vitals-objc` | identical or ok in every row, `flags` included (`host-unknown`) |
 
 ### Friction met while porting these features

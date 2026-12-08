@@ -81,7 +81,7 @@ equivalent:
 ### Checks
 
 Against the installed vitals-zig built from main bbb632a, on the Mac and on
-gpu-box (lin-big-omarchy):
+gpu-box:
 
 - unit tests: 53 tests under `python3 -X dev -W error` on both; `mypy --strict`
   is clean for darwin and linux;

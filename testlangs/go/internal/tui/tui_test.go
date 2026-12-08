@@ -478,8 +478,8 @@ func TestFleetLayout(t *testing.T) {
 		}
 	}
 	g := newFleet([]config.Host{{Name: "local", Addr: "/x"}, {Name: "mac", Addr: "/y"}})
-	g.hosts[0].info.set([]byte("host=MacBookPro\n"))
-	g.hosts[1].info.set([]byte("host=MacBookPro\n"))
+	g.hosts[0].info.set([]byte("host=mac\n"))
+	g.hosts[1].info.set([]byte("host=mac\n"))
 	g.markDups()
 	if g.hosts[0].dup || !g.hosts[1].dup {
 		t.Error("dup")

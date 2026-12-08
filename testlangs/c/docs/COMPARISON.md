@@ -69,12 +69,12 @@ Checks for this round, against a ReleaseSafe build of main 75c4048:
 | check | result |
 |---|---|
 | unit tests under ASan and UBSan | 120 pass on macOS, 119 on Linux (gcc 16) |
-| `--dump` sweep against a fake daemon serving recorded `p`/`n` answers: 14 sizes × privacy 0/1/2 and classic, plus 17 `--keys` sequences (sort keys, `o`, arrows, PgDn, End, wheel, shift-arrow, `p`, `b`, `s`) and `--scroll 1/5/100` at 6 sizes | Mac (Mac fixture and panels) 176 of 176 identical; lin-big-omarchy: Mac fixture 176 of 176, gpu-box fixture with Linux panels 175 of 176 (the one difference is a clock cut to `05:19:1` that the mask does not catch) |
+| `--dump` sweep against a fake daemon serving recorded `p`/`n` answers: 14 sizes × privacy 0/1/2 and classic, plus 17 `--keys` sequences (sort keys, `o`, arrows, PgDn, End, wheel, shift-arrow, `p`, `b`, `s`) and `--scroll 1/5/100` at 6 sizes | Mac (Mac fixture and panels) 176 of 176 identical; gpu-box: Mac fixture 176 of 176, gpu-box fixture with Linux panels 175 of 176 (the one difference is a clock cut to `05:19:1` that the mask does not catch) |
 | fleet and `--host` sweep: three fake daemons and one dead host, `--fleet` at 8 sizes × privacy 0/1/2, 5 key sequences, `--host gpu-box\|nas\|dead` | 88 of 88 identical on the Mac and on Linux |
 | pty: mouse modes | `?1000h ?1002h ?1006h` on start, all three off after `q`, none with `--no-mouse`; same bytes as Zig |
 | `import-host-telemetry` against Zig: the real host-telemetry archives of both hosts, a synthetic state dir with edge cases (other hosts, torn CSV, out-of-order rows, `n`/`~max` columns, cut and non-xz archives, days covered by raw files), the same again into the result, and 2231 fuzzed xz streams as archives | identical stdout, stderr, exit code and every chunk file, on both hosts |
 | xz differential: 2331 streams (seeds from python `lzma` and `xz --block-size` at every check type, odd lc/lp/pb, concatenated streams, plus the libFuzzer corpus) through `xz_decode` and Zig's `std.compress.xz` | 2331 of 2331 identical (text or error name) |
-| libFuzzer under ASan+UBSan on lin-big-omarchy, 4 workers: xz decode + table parse (1.8 M runs), table parse and name mapping (26 M), `procs_parse`/`sensors_parse` (18 M), `parse_key` over key bursts (23 M) | one UBSan report in the first xz run (`memchr` on the NULL buffer of an empty xz stream, fixed and replayed); none after |
+| libFuzzer under ASan+UBSan on gpu-box, 4 workers: xz decode + table parse (1.8 M runs), table parse and name mapping (26 M), `procs_parse`/`sensors_parse` (18 M), `parse_key` over key bursts (23 M) | one UBSan report in the first xz run (`memchr` on the NULL buffer of an empty xz stream, fixed and replayed); none after |
 
 The C decoder follows Zig's `std.compress.xz` (0.17) step by step. It does not
 verify block checks either, because Zig does not. A Zig-only error name such as
@@ -98,7 +98,7 @@ Friction this round:
    `parseTable` grows every column by allocating a new slice one row longer
    and copying, in an arena that frees nothing, so a CSV of n rows and c
    columns allocates about 4·c·n² bytes. The Mac's 9,065-row CSV peaked at
-   11 GB RSS (C: 13 MB). lin-big-omarchy's 47,000-row, ~100-column CSV
+   11 GB RSS (C: 13 MB). gpu-box's 47,000-row, ~100-column CSV
    passed 38 GB in two minutes and would have needed several hundred GB.
    C imports it in 0.95 s and 42 MB.
 2. **Zig's xz decoder does not verify block checks.** `std.compress.xz`
@@ -132,14 +132,14 @@ old decoder: 208 bit flips decoded the wrong text, and 56 cuts decoded.
 
 | check | result |
 |---|---|
-| unit tests, ASan + UBSan | 128 on the Mac, 127 on lin-big-omarchy: all pass; `make check` clean on Linux |
+| unit tests, ASan + UBSan | 128 on the Mac, 127 on gpu-box: all pass; `make check` clean on Linux |
 | `parity/run.sh --quick vitals-zig build/vitals-c` (Mac) | identical / ok in every row; `flags` identical (`host-unknown` shows the cut status) |
 | `--dump` with long `--host` socket paths (10 to 600 characters) at 80x24 to 900x20, btop, classic and jobs | 60/60 byte-identical |
 | process box header lines vs vitals-zig (live daemon): widths 22–36, 38, 40, 50, 60 at 60 rows × privacy 0/1/2 and `--keys m`/`d` | 95/95 identical |
 | `--dump` vs vitals-zig, digits and graph cells masked (live daemons): 17 sizes incl. 22–40 columns × 10 modes; fleets with each daemon listed twice (socket and TCP), privacy 0/1/2, 6 sizes | host views 117 of 170, fleets 12 of 18 identical; the rest differ only in history graph cells (below) |
-| `import-host-telemetry` vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 cases on the Mac, 100 on lin-big-omarchy); every prefix and byte flip of the five Zig test archives (1,129 cases) | identical output, exit codes and chunk files |
-| libFuzzer, xz decode + table parse, ASan + UBSan, lin-big-omarchy, 4 workers × 600 s | 10.2 M runs, no reports |
-| xz differential against Zig main's `xzText` (ReleaseSafe), lin-big-omarchy: seeds, the fuzz corpus, and every prefix and 3 bit flips per byte of each seed up to 400 bytes | 34,910 of 34,910 identical (text or error name) |
+| `import-host-telemetry` vs vitals-zig: `testlangs/cpp/tests/compare-import.py` (200 cases on the Mac, 100 on gpu-box); every prefix and byte flip of the five Zig test archives (1,129 cases) | identical output, exit codes and chunk files |
+| libFuzzer, xz decode + table parse, ASan + UBSan, gpu-box, 4 workers × 600 s | 10.2 M runs, no reports |
+| xz differential against Zig main's `xzText` (ReleaseSafe), gpu-box: seeds, the fuzz corpus, and every prefix and 3 bit flips per byte of each seed up to 400 bytes | 34,910 of 34,910 identical (text or error name) |
 
 `--dump` against the long-running Zig daemons is not byte-identical, with or
 without this round: the old and new vitals-c give the same output (except the
@@ -275,8 +275,8 @@ while a client asks for `p`):
 | host | before: CPU (C / Zig) | before: RSS (C / Zig) | after: CPU (C / Zig) | after: RSS (C / Zig) |
 |---|---|---|---|---|
 | Mac, M1 Pro | 0.20% / 0.21% | 8.2 MB / 10.6 MB | 0.16% / 0.16% | 10.5 MB / 20.8 MB |
-| lin-big-omarchy | 0.14% / 0.16% | 11.6 MB / 18.9 MB | 0.18% / 0.52%* | 12.3 MB / 19.3 MB |
-| lin-omarchy | 0.08% / 0.08% | 5.9 MB / 6.5 MB | 0.08% / 0.10% | 5.1 MB / 6.5 MB |
+| gpu-box | 0.14% / 0.16% | 11.6 MB / 18.9 MB | 0.18% / 0.52%* | 12.3 MB / 19.3 MB |
+| nas | 0.08% / 0.08% | 5.9 MB / 6.5 MB | 0.08% / 0.10% | 5.1 MB / 6.5 MB |
 
 `*` other agents were querying the Zig daemon during that window.
 

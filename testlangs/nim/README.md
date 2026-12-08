@@ -107,7 +107,7 @@ port 7784 so the fleet view also reads vitals-nim daemons. `--config`,
 `--socket` or `--host` reach another implementation.
 
 The binary is `~/.local/bin/vitals-nim`. Example:
-`vitals-nim --host 100.86.204.19:7784`, or `vitals-zig --host 100.86.204.19:7784`.
+`vitals-nim --host 100.64.0.2:7784`, or `vitals-zig --host 100.64.0.2:7784`.
 
 ## Layout
 
