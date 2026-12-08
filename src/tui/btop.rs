@@ -2271,7 +2271,7 @@ pub(crate) mod tests {
 
     pub(crate) fn fake_state(cfg: &Config, mac: bool) -> State<'_> {
         let mut st = State::new(cfg);
-        st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into() });
+        st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
         let ncores = if mac { 10 } else { 12 };
         let fixed = [
             "cpu", "load1", "load5", "load15", "cpu.mhz", "t.cpu", "mem.total", "mem.used", "mem.avail", "mem.cache", "mem.free", "mem.app", "mem.wired", "mem.comp", "swap.total", "swap.used", "g0.u", "g0.mem", "g0.memt", "g0.t", "g0.pw", "p.pkg",
@@ -2575,7 +2575,7 @@ pub(crate) mod tests {
     fn host_switch_a_b_a_never_shows_a_under_b() {
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
-        st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into() });
+        st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), token: String::new() });
         let mut s = Screen::default();
         s.resize(160, 50);
         st.loaded = Some(0);

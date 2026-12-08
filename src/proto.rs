@@ -12,7 +12,8 @@ use std::time::Duration;
 
 pub const MAX_FRAME: u32 = 16 << 20;
 pub const MAX_REQUEST: u32 = 1 << 20;
-pub const VERSION: u32 = 1;
+/// 2: TCP authentication (`a`/`A`, `h`/`K`; see crate::auth)
+pub const VERSION: u32 = 2;
 /// Default TCP port of vitals (the frozen vitals-zig uses 7788; both can run side by side).
 pub const PORT_DEFAULT: u16 = 7777;
 pub const NONE: i32 = i32::MIN;
@@ -340,6 +341,8 @@ pub enum ConnError {
     Closed,
     Corrupt,
     Server(String),
+    /// the daemon refused our credentials, or we have none it accepts
+    Auth(String),
 }
 
 impl std::fmt::Display for ConnError {
@@ -350,6 +353,7 @@ impl std::fmt::Display for ConnError {
             ConnError::Closed => f.write_str("Closed"),
             ConnError::Corrupt => f.write_str("Corrupt"),
             ConnError::Server(s) => write!(f, "server error: {s}"),
+            ConnError::Auth(s) => write!(f, "auth failed: {s}"),
         }
     }
 }
@@ -368,6 +372,7 @@ impl From<ConnError> for io::Error {
     fn from(e: ConnError) -> Self {
         match e {
             ConnError::Io(e) => e,
+            ConnError::Auth(s) => io::Error::new(io::ErrorKind::PermissionDenied, format!("auth failed: {s}")),
             other => io::Error::other(other.to_string()),
         }
     }

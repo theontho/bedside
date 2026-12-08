@@ -6,10 +6,19 @@ use crate::sys;
 use std::io;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Host {
     pub name: String,
     pub addr: String,
+    /// the client token to authenticate with: "file:PATH" or "env:VAR"
+    /// ("" = none); see crate::auth::load_key
+    pub token: String,
+}
+
+impl Host {
+    pub fn new(name: &str, addr: &str) -> Host {
+        Host { name: name.into(), addr: addr.into(), token: String::new() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +61,11 @@ pub struct Config {
     /// [api] proc_args: who gets process command lines: "local" (the Unix
     /// socket only; TCP clients get names), "all" or "none"
     pub proc_args: String,
+    /// [api] auth: "required", "optional", "off", or "" (unset: required
+    /// when the tokens file exists, else off)
+    pub auth: String,
+    /// [api] tokens: the daemon's tokens file
+    pub tokens: PathBuf,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
     /// btop view theme: a btop theme name or path ("" = what btop.conf says).
@@ -82,6 +96,8 @@ impl Default for Config {
             style: "btop".into(),
             mouse: true,
             proc_args: "local".into(),
+            auth: String::new(),
+            tokens: PathBuf::new(),
             mem_graphs: "merged".into(),
             btop_theme: String::new(),
             cache_ttl: 900,
@@ -99,6 +115,13 @@ fn expand(p: &str) -> String {
     }
 }
 
+fn config_dir() -> String {
+    match sys::getenv("XDG_CONFIG_HOME") {
+        Some(x) => format!("{x}/{APP}"),
+        None => format!("{}/.config/{APP}", sys::home()),
+    }
+}
+
 pub fn default_socket(data_dir: &std::path::Path) -> String {
     match sys::getenv("XDG_RUNTIME_DIR") {
         Some(x) => format!("{x}/{APP}.sock"),
@@ -111,10 +134,7 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
     let mut cfg = Config::default();
     let p = match path {
         Some(p) => p.to_string(),
-        None => match sys::getenv("XDG_CONFIG_HOME") {
-            Some(x) => format!("{x}/{APP}/config.toml"),
-            None => format!("{}/.config/{APP}/config.toml", sys::home()),
-        },
+        None => format!("{}/config.toml", config_dir()),
     };
     // errors carry the name Zig prints ("vitals: config: NotFound")
     let text = match sys::read_file(&p, 1 << 20) {
@@ -161,6 +181,9 @@ pub fn finish(cfg: &mut Config) {
         let uid = unsafe { libc::getuid() };
         cfg.cgroup_root = PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"));
     }
+    if cfg.tokens.as_os_str().is_empty() {
+        cfg.tokens = PathBuf::from(format!("{}/tokens", config_dir()));
+    }
     cfg.tiers.raw.interval = cfg.interval;
 }
 
@@ -187,6 +210,56 @@ fn strip_comment(line: &str) -> &str {
         }
     }
     line
+}
+
+/// Split `a = "x", b = 'y, z'` at the commas outside quotes.
+fn split_top(v: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut q, mut from) = (0u8, 0);
+    for (i, c) in v.bytes().enumerate() {
+        if q != 0 {
+            if c == q {
+                q = 0;
+            }
+        } else if c == b'"' || c == b'\'' {
+            q = c;
+        } else if c == b',' {
+            out.push(&v[from..i]);
+            from = i + 1;
+        }
+    }
+    out.push(&v[from..]);
+    out
+}
+
+/// A `[hosts]` value: "addr", or an inline table
+/// `{ addr = "nas.example:7777", token = "file:~/.config/vitals/keys/nas" }`.
+fn parse_host(name: &str, val_raw: &str) -> Result<Host, String> {
+    let v = val_raw.trim();
+    let Some(inner) = v.strip_prefix('{').and_then(|r| r.strip_suffix('}')) else {
+        return Ok(Host::new(name, unquote(v)));
+    };
+    let mut h = Host::new(name, "");
+    for item in split_top(inner) {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        let (k, val) = item.split_once('=').ok_or_else(|| format!("host {name}: expected key = value in {{ }}"))?;
+        let val = unquote(val.trim());
+        match unquote(k.trim()) {
+            "addr" => h.addr = val.to_string(),
+            "token" => h.token = match val.strip_prefix("file:") {
+                Some(p) => format!("file:{}", expand(p)),
+                None => val.to_string(),
+            },
+            _ => {}
+        }
+    }
+    if h.addr.is_empty() {
+        return Err(format!("host {name}: no addr"));
+    }
+    Ok(h)
 }
 
 fn parse_array(v: &str) -> Vec<String> {
@@ -265,9 +338,16 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 "socket" => cfg.socket = expand(val),
                 "listen" => cfg.listen = parse_array(val_raw),
                 "proc_args" => cfg.proc_args = val.to_string(),
+                "auth" => {
+                    if crate::auth::Mode::parse(val).is_none() {
+                        return Err(format!("config line {}: auth must be \"required\", \"optional\" or \"off\"", lineno + 1));
+                    }
+                    cfg.auth = val.to_string()
+                }
+                "tokens" => cfg.tokens = PathBuf::from(expand(val)),
                 _ => {}
             },
-            "hosts" => cfg.hosts.push(Host { name: key.to_string(), addr: val.to_string() }),
+            "hosts" => cfg.hosts.push(parse_host(key, val_raw).map_err(|e| format!("config line {}: {e}", lineno + 1))?),
             "plug" | "power.plug" => match key {
                 "type" => cfg.plug.kind = val.to_string(),
                 "url" => cfg.plug.url = val.to_string(),
@@ -304,6 +384,8 @@ listen = ["100.64.0.1:7777", "127.0.0.1:7778"]
 [hosts]
 gpu-box = "100.64.0.1:7777"
 nas = "nas.example:7777"
+lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = inside
+"odd" = { token = 'env:VITALS_KEY', addr = "[fd7a::1]:7777", other = "x, y" }
 [plug]
 type = "shelly"
 url = "http://192.0.2.10"
@@ -318,10 +400,17 @@ url = "http://192.0.2.10"
         assert_eq!(cfg.tiers.raw.retention, 14 * 86400);
         assert_eq!(cfg.tiers.m1.retention, 365 * 86400);
         assert_eq!(cfg.listen, vec!["100.64.0.1:7777", "127.0.0.1:7778"]);
-        assert_eq!(cfg.hosts.len(), 2);
+        assert_eq!(cfg.hosts.len(), 4);
         assert_eq!(cfg.hosts[1].name, "nas");
+        assert_eq!(cfg.hosts[1].token, "");
+        assert_eq!((cfg.hosts[2].addr.as_str(), cfg.hosts[2].token.as_str()), ("100.64.0.3:7777", "file:/keys/lab"));
+        assert_eq!((cfg.hosts[3].name.as_str(), cfg.hosts[3].addr.as_str(), cfg.hosts[3].token.as_str()), ("odd", "[fd7a::1]:7777", "env:VITALS_KEY"));
         assert_eq!(cfg.plug.kind, "shelly");
         assert!(apply(&mut cfg, "nonsense").is_err());
+        assert!(apply(&mut cfg, "[hosts]\nx = { token = \"file:/k\" }").is_err(), "no addr");
+        assert!(apply(&mut cfg, "[api]\nauth = \"maybe\"").is_err());
+        apply(&mut cfg, "[api]\nauth = \"optional\"\ntokens = \"/etc/t\"").unwrap();
+        assert_eq!((cfg.auth.as_str(), cfg.tokens.to_str().unwrap()), ("optional", "/etc/t"));
     }
 
     #[test]

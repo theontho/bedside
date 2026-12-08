@@ -36,11 +36,11 @@ pub struct Source<'a> {
 
 impl<'a> Source<'a> {
     pub fn open(cfg: &'a Config, host: Option<&str>) -> io::Result<Source<'a>> {
-        let addr = match host {
-            Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or(h, |x| x.addr.as_str()),
-            None => cfg.socket.as_str(),
+        let (addr, token) = match host {
+            Some(h) => cfg.hosts.iter().find(|x| x.name == h).map_or((h, ""), |x| (x.addr.as_str(), x.token.as_str())),
+            None => (cfg.socket.as_str(), ""),
         };
-        match Conn::open(addr) {
+        match crate::auth::open(addr, token, 5000) {
             Ok(mut cn) => {
                 let mut b = Vec::new();
                 proto::simple(&mut b, proto::req::INFO);
@@ -50,7 +50,7 @@ impl<'a> Source<'a> {
                 let dir = cn.await_frame(resp::DIRECTORY, 5000)?;
                 // reconnect without the live subscription
                 drop(cn);
-                let cn = Conn::open(addr)?;
+                let cn = crate::auth::open(addr, token, 5000)?;
                 let mut r = crate::codec::Reader::new(&dir);
                 let corrupt = |_| io::Error::from(crate::codec::Corrupt);
                 r.u32le().map_err(corrupt)?;
@@ -66,9 +66,13 @@ impl<'a> Source<'a> {
                 Ok(s)
             }
             Err(e) => {
+                if let proto::ConnError::Auth(m) = &e {
+                    elog!("{addr}: auth failed: {m}");
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "AuthFailed"));
+                }
                 if host.is_some() {
                     elog!("cannot connect to {addr}");
-                    return Err(e);
+                    return Err(e.into());
                 }
                 let mut info = format!(
                     "baseline_watts={}\npsu_efficiency={}\ncurrency={}\n",

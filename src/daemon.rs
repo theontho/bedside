@@ -1,5 +1,6 @@
 //! `vitals daemon`: sample every interval, append to the store, serve the
 //! read-only API on a Unix socket and optional TCP listeners.
+use crate::auth::{self, Mode};
 use crate::codec::{MISSING, Put, Reader};
 use crate::collect::Collector;
 use crate::config::Config;
@@ -12,7 +13,7 @@ use crate::series::{Registry, Sample};
 use crate::{elog, sys};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
@@ -33,6 +34,18 @@ const MAX_REQ: usize = proto::MAX_REQUEST as usize;
 /// taken output for this long is closed.
 const IDLE_NS: u64 = 30_000_000_000;
 const LISTEN_RETRY_NS: u64 = 30_000_000_000;
+/// Largest request frame from a TCP client that has not authenticated yet
+/// (auth = required): `a` and `h` are tiny.
+const PREAUTH_REQ: usize = 1024;
+/// A TCP client must finish the handshake this soon after connecting.
+const AUTH_DEADLINE_NS: u64 = 10_000_000_000;
+/// A client being closed after an error frame: its remaining input is read
+/// and dropped (so the close does not reset the connection and lose the
+/// frame) for at most this long.
+const LINGER_NS: u64 = 2_000_000_000;
+/// How often the tokens file is checked for revocations while
+/// authenticated clients are connected.
+const TOKENS_CHECK_NS: u64 = 60_000_000_000;
 /// Pending-connection queue of each listener, as in the Zig daemon. std
 /// listens with 128; a short queue matters when the daemon stalls (a
 /// SIGSTOP, a starved process): once it is full, connects are refused at
@@ -83,15 +96,27 @@ impl Listener {
             Listener::Tcp(l) => l.as_raw_fd(),
         }
     }
-    fn accept(&self) -> io::Result<proto::Stream> {
+    fn accept(&self) -> io::Result<(proto::Stream, Option<IpAddr>)> {
         match self {
-            Listener::Unix(l) => l.accept().map(|(s, _)| proto::Stream::Unix(s)),
-            Listener::Tcp(l) => l.accept().map(|(s, _)| {
+            Listener::Unix(l) => l.accept().map(|(s, _)| (proto::Stream::Unix(s), None)),
+            Listener::Tcp(l) => l.accept().map(|(s, a)| {
                 let _ = s.set_nodelay(true);
-                proto::Stream::Tcp(s)
+                (proto::Stream::Tcp(s), Some(a.ip()))
             }),
         }
     }
+}
+
+/// Where a client stands with authentication.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Gate {
+    /// served: the Unix socket, auth off, authenticated, or let in
+    /// without a token by auth = optional
+    Open,
+    /// a TCP client that has not authenticated
+    Pending,
+    /// ... and was sent this nonce (one per connection)
+    Challenged(auth::Nonce),
 }
 
 struct Client {
@@ -106,11 +131,49 @@ struct Client {
     dead: bool,
     /// last accept, complete request or successful write (monotonic ns)
     active_ns: u64,
+    gate: Gate,
+    /// source address of a TCP client (rate limits, logs)
+    peer: Option<IpAddr>,
+    /// the token name it authenticated with ("" = none)
+    user: String,
+    /// largest request frame accepted now
+    limit: usize,
+    born_ns: u64,
+    /// an error frame was queued and the connection ends: send it, read
+    /// and drop the rest of the input, close at EOF or `close_at_ns`
+    closing: bool,
+    close_at_ns: u64,
+    shut: bool,
 }
 
 impl Client {
     fn new(stream: proto::Stream, tcp: bool, now: u64) -> Client {
-        Client { stream, inbuf: Vec::new(), out: Vec::new(), out_pos: 0, subscribed: false, dir_gen: u32::MAX, tcp, dead: false, active_ns: now }
+        Client {
+            stream,
+            inbuf: Vec::new(),
+            out: Vec::new(),
+            out_pos: 0,
+            subscribed: false,
+            dir_gen: u32::MAX,
+            tcp,
+            dead: false,
+            active_ns: now,
+            gate: Gate::Open,
+            peer: None,
+            user: String::new(),
+            limit: MAX_REQ,
+            born_ns: now,
+            closing: false,
+            close_at_ns: 0,
+            shut: false,
+        }
+    }
+
+    /// End the connection once the queued output (an `E` frame) is sent.
+    fn close(&mut self, now: u64) {
+        self.closing = true;
+        self.close_at_ns = now + LINGER_NS;
+        self.inbuf.clear();
     }
 
     /// Unread output.
@@ -147,6 +210,11 @@ impl Client {
         if self.pending() > MAX_OUT_HARD {
             self.dead = true;
         }
+        if self.closing && self.pending() == 0 && !self.shut {
+            self.shut = true;
+            // SAFETY: shutdown(2) on the socket this client owns.
+            unsafe { libc::shutdown(self.stream.as_raw_fd(), libc::SHUT_WR) };
+        }
     }
 
     /// Read what the socket has, keeping at most one full request frame
@@ -154,8 +222,26 @@ impl Client {
     /// over `MAX_OUT` nothing is read (back-pressure).
     fn read_input(&mut self) {
         let mut buf = [0u8; 16384];
-        while self.pending() <= MAX_OUT && self.inbuf.len() < 4 + MAX_REQ {
-            let room = buf.len().min(4 + MAX_REQ - self.inbuf.len());
+        if self.closing {
+            // drop whatever else it sent; EOF ends it
+            loop {
+                match self.stream.read(&mut buf) {
+                    Ok(0) => {
+                        self.dead = true;
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                    Err(_) => {
+                        self.dead = true;
+                        return;
+                    }
+                }
+            }
+        }
+        while self.pending() <= MAX_OUT && self.inbuf.len() < 4 + self.limit {
+            let room = buf.len().min(4 + self.limit - self.inbuf.len());
             match self.stream.read(&mut buf[..room]) {
                 Ok(0) => {
                     self.dead = true;
@@ -171,7 +257,7 @@ impl Client {
             // whole frames are taken out by next_frame between reads
             if self.inbuf.len() >= 4 {
                 let len = u32::from_le_bytes(self.inbuf[..4].try_into().unwrap()) as usize;
-                if len == 0 || len > MAX_REQ {
+                if len == 0 || len > self.limit {
                     self.dead = true;
                     return;
                 }
@@ -185,11 +271,11 @@ impl Client {
     /// Size of the next complete request, if the client may be answered
     /// now (its unread output is at most `MAX_OUT`).
     fn next_frame(&mut self) -> Option<usize> {
-        if self.dead || self.pending() > MAX_OUT || self.inbuf.len() < 4 {
+        if self.dead || self.closing || self.pending() > MAX_OUT || self.inbuf.len() < 4 {
             return None;
         }
         let len = u32::from_le_bytes(self.inbuf[..4].try_into().unwrap()) as usize;
-        if len == 0 || len > MAX_REQ {
+        if len == 0 || len > self.limit {
             self.dead = true;
             return None;
         }
@@ -200,14 +286,16 @@ impl Client {
     }
 }
 
-/// The client that has been idle longest and has not subscribed.
+/// The client that has been idle longest and has not subscribed; one that
+/// has not authenticated goes first.
 fn oldest_idle(clients: &[Client]) -> Option<usize> {
+    let key = |c: &Client| (c.gate == Gate::Open && !c.closing, c.active_ns);
     let mut best: Option<usize> = None;
     for (i, c) in clients.iter().enumerate() {
         if c.subscribed {
             continue;
         }
-        if best.is_none_or(|b| c.active_ns < clients[b].active_ns) {
+        if best.is_none_or(|b| key(c) < key(&clients[b])) {
             best = Some(i);
         }
     }
@@ -234,6 +322,13 @@ fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, now: u64) 
 fn sweep_idle(clients: &mut [Client], now: u64) {
     for c in clients {
         if !c.subscribed && now.saturating_sub(c.active_ns) >= IDLE_NS {
+            c.dead = true;
+        }
+        // a handshake that does not finish, a close that lingers
+        if c.gate != Gate::Open && now.saturating_sub(c.born_ns) >= AUTH_DEADLINE_NS {
+            c.dead = true;
+        }
+        if c.closing && now >= c.close_at_ns {
             c.dead = true;
         }
     }
@@ -302,6 +397,43 @@ pub struct Daemon<'a> {
     procs_until_ns: u64,
     /// CPU package power over the current scan window (energy split)
     procs_w: procs::PowerMean,
+    /// TCP authentication ([api] auth) and the tokens it checks
+    mode: Mode,
+    tokens: Option<auth::Tokens>,
+    limiter: auth::Limiter,
+    tokens_check_ns: u64,
+}
+
+/// The auth mode and tokens for `cfg`: `[api] auth` if set, else required
+/// when the tokens file exists and off (with a warning when TCP listeners
+/// are configured) when it does not. Err: the daemon must not start.
+pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> {
+    let path = &cfg.tokens;
+    let exists = !path.as_os_str().is_empty() && std::fs::symlink_metadata(path).is_ok();
+    let mode = match cfg.auth.as_str() {
+        "" if exists => Mode::Required,
+        "" => {
+            if !cfg.listen.is_empty() {
+                elog!(
+                    "warning: the TCP API has no authentication (no tokens file at {}); add client tokens with `vitals token add NAME` and restart, or set [api] auth",
+                    path.display()
+                );
+            }
+            Mode::Off
+        }
+        m => Mode::parse(m).ok_or_else(|| format!("[api] auth = \"{m}\": use required, optional or off"))?,
+    };
+    if mode == Mode::Off {
+        return Ok((mode, None));
+    }
+    if mode == Mode::Required && !exists {
+        return Err(format!("[api] auth = \"required\" but there is no tokens file at {}; create one with `vitals token add NAME`", path.display()));
+    }
+    let t = auth::Tokens::load(path)?;
+    if t.len() == 0 && !cfg.listen.is_empty() {
+        elog!("warning: no tokens in {}: no TCP client can authenticate", path.display());
+    }
+    Ok((mode, Some(t)))
 }
 
 /// Process scans while asked: every tick, but at most every 2 s (a scan
@@ -319,6 +451,7 @@ impl<'a> Daemon<'a> {
             Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok()
         };
         let jobs = if cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
+        let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         Ok(Daemon {
             cfg,
             reg,
@@ -341,7 +474,15 @@ impl<'a> Daemon<'a> {
             procs: procs::Scanner::new(),
             procs_until_ns: 0,
             procs_w: procs::PowerMean::default(),
+            mode,
+            tokens,
+            limiter: auth::Limiter::default(),
+            tokens_check_ns: 0,
         })
+    }
+
+    pub fn auth_mode(&self) -> Mode {
+        self.mode
     }
 
     pub fn series_count(&self) -> usize {
@@ -363,6 +504,7 @@ impl<'a> Daemon<'a> {
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
         s += if self.jobs.is_some() { "jobs=1\n" } else { "jobs=0\n" };
         s += &format!("procs={}\n", self.procs.keys_text());
+        s += &format!("auth={}\n", self.mode.name());
         self.info = s.into_bytes();
     }
 
@@ -460,10 +602,37 @@ impl<'a> Daemon<'a> {
 
     fn accept(&mut self, li: usize) {
         loop {
-            let Ok(s) = self.listeners[li].accept() else { return };
+            let Ok((s, peer)) = self.listeners[li].accept() else { return };
             let tcp = matches!(self.listeners[li], Listener::Tcp(_));
             // refused: dropping the stream closes the connection
-            let _ = add_client(&mut self.clients, s, tcp, sys::mono_ns());
+            if add_client(&mut self.clients, s, tcp, sys::mono_ns()).is_ok() {
+                let mode = self.mode;
+                let c = self.clients.last_mut().expect("just added");
+                c.peer = peer;
+                if tcp && mode != Mode::Off {
+                    c.gate = Gate::Pending;
+                    if mode == Mode::Required {
+                        c.limit = PREAUTH_REQ;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-read the tokens file if it changed, and drop the connections of
+    /// tokens no longer in it.
+    fn refresh_tokens(&mut self) {
+        let Some(t) = self.tokens.as_mut() else { return };
+        match t.refresh() {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(e) => elog!("auth: {e}; no client can authenticate until it is fixed"),
+        }
+        for c in &mut self.clients {
+            if !c.user.is_empty() && t.find(&c.user).is_none() {
+                elog!("auth: closing a connection of {} (token revoked)", c.user);
+                c.dead = true;
+            }
         }
     }
 
@@ -521,6 +690,12 @@ impl<'a> Daemon<'a> {
         if sys::mono_ns() - self.last_info_ns > 60_000_000_000 {
             self.build_info();
             self.last_info_ns = sys::mono_ns();
+        }
+        // revocations reach open connections within a minute; nothing is
+        // checked while no authenticated client is connected
+        if self.tokens.is_some() && sys::mono_ns().saturating_sub(self.tokens_check_ns) >= TOKENS_CHECK_NS && self.clients.iter().any(|c| !c.user.is_empty()) {
+            self.tokens_check_ns = sys::mono_ns();
+            self.refresh_tokens();
         }
         // live stream
         let generation = self.reg.generation;
@@ -648,7 +823,103 @@ impl<'a> Daemon<'a> {
         proto::end(out, at);
     }
 
+    /// The authentication requests (`a`, `h`), and the gate in front of
+    /// every other request from a TCP client that has not authenticated.
+    /// Ok(true): `ty` was handled here.
+    fn gate(&mut self, ci: usize, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<bool, &'static str> {
+        let now = sys::mono_ns();
+        let mode = self.mode;
+        let c = &mut self.clients[ci];
+        let ip = c.peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        match ty {
+            auth::req::HELLO => match c.gate {
+                // the Unix socket and auth = off: no token needed
+                Gate::Open if !c.tcp || mode == Mode::Off => {
+                    auth::encode_challenge(out, Mode::Off, None);
+                    Ok(true)
+                }
+                Gate::Pending => {
+                    if !self.limiter.allowed(ip, now) {
+                        c.close(now);
+                        return Err(auth::err::RATE);
+                    }
+                    let mut n = [0u8; auth::NONCE_LEN];
+                    if auth::random(&mut n).is_err() {
+                        c.close(now);
+                        return Err("Sys");
+                    }
+                    c.gate = Gate::Challenged(n);
+                    auth::encode_challenge(out, mode, Some(&n));
+                    Ok(true)
+                }
+                // a second challenge, or one after authenticating
+                _ => {
+                    c.close(now);
+                    Err(auth::err::STATE)
+                }
+            },
+            auth::req::RESPONSE => {
+                let Gate::Challenged(nonce) = c.gate else {
+                    c.close(now);
+                    return Err(auth::err::STATE);
+                };
+                // one response per nonce
+                c.gate = Gate::Pending;
+                if !self.limiter.allowed(ip, now) {
+                    c.close(now);
+                    return Err(auth::err::RATE);
+                }
+                let parsed = auth::parse_response(payload).ok().map(|(n, t)| (n.to_string(), t.to_vec()));
+                self.refresh_tokens();
+                let ok = match (&parsed, &self.tokens) {
+                    (Some((name, tag)), Some(t)) => t.check(name, &nonce, tag),
+                    _ => false,
+                };
+                let c = &mut self.clients[ci];
+                if ok {
+                    let name = parsed.map(|p| p.0).unwrap_or_default();
+                    self.limiter.success(ip);
+                    c.gate = Gate::Open;
+                    c.limit = MAX_REQ;
+                    let at = proto::begin(out, auth::resp::OK);
+                    out.extend_from_slice(name.as_bytes());
+                    proto::end(out, at);
+                    c.user = name;
+                    return Ok(true);
+                }
+                c.close(now);
+                let who = parsed.as_ref().map_or("(malformed response)".to_string(), |p| format!("as \"{}\"", auth::log_name(&p.0)));
+                match self.limiter.fail(ip, now) {
+                    auth::Fail::Log(n) => elog!("auth: failed attempt from {ip} {who} ({n} in the last 10 min)"),
+                    auth::Fail::Blocked => elog!("auth: blocking {ip} for {} min after {} failed attempts", auth::BLOCK_NS / 60_000_000_000, auth::MAX_FAILS),
+                    auth::Fail::Quiet => {}
+                }
+                Err(if parsed.is_none() { auth::err::CORRUPT } else { auth::err::FAILED })
+            }
+            _ if c.gate == Gate::Open => Ok(false),
+            // an unauthenticated request (a protocol 1 client, or one without a token)
+            _ if mode == Mode::Required => {
+                if self.limiter.log_unauth(ip, now) {
+                    elog!("auth: refused a client without a token from {ip} (auth = required)");
+                }
+                c.close(now);
+                Err(auth::err::REQUIRED)
+            }
+            _ => {
+                if self.limiter.log_unauth(ip, now) {
+                    elog!("auth: serving a client without a token from {ip} (auth = optional; logged once a minute per address)");
+                }
+                c.gate = Gate::Open;
+                c.limit = MAX_REQ;
+                Ok(false)
+            }
+        }
+    }
+
     fn handle(&mut self, ci: usize, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
+        if self.gate(ci, ty, payload, out)? {
+            return Ok(());
+        }
         match ty {
             req::INFO => {
                 let at = proto::begin(out, resp::INFO);
@@ -743,6 +1014,9 @@ pub fn main(cfg: &Config) -> io::Result<()> {
         cfg.data_dir.display(),
         cfg.socket
     );
+    if !cfg.listen.is_empty() {
+        elog!("TCP API auth: {}", d.auth_mode().name());
+    }
     d.run()?;
     elog!(
         "stopping after {} samples (avg {} us/sample)",
@@ -1105,5 +1379,281 @@ mod tests {
         cl.out.resize(n, b'L');
         cl.flush();
         assert!(cl.dead);
+    }
+
+    // ------------------------------------------------------------ auth
+
+    const SECRET: auth::Secret = [0x5a; 32];
+
+    /// A daemon with auth = `mode` and one token, "laptop".
+    fn auth_daemon(tag: &str, mode: &str) -> (crate::store::TmpDir, Config) {
+        let (root, mut cfg) = test_cfg(tag);
+        cfg.tokens = root.0.join("tokens");
+        cfg.auth = mode.into();
+        auth::write_tokens(&cfg.tokens, &[auth::Token { name: "laptop".into(), secret: SECRET, extra: String::new() }]).unwrap();
+        (root, cfg)
+    }
+
+    /// A client that came in over TCP from `ip` (a socket pair stands in).
+    fn attach_tcp(d: &mut Daemon, ip: &str) -> (UnixStream, usize) {
+        let (a, b) = UnixStream::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        let mut c = Client::new(proto::Stream::Unix(b), true, sys::mono_ns());
+        c.peer = Some(ip.parse().unwrap());
+        if d.mode != Mode::Off {
+            c.gate = Gate::Pending;
+            if d.mode == Mode::Required {
+                c.limit = PREAUTH_REQ;
+            }
+        }
+        d.clients.push(c);
+        (a, d.clients.len() - 1)
+    }
+
+    /// Send `data` as client `i`, let the daemon answer, read one frame.
+    fn roundtrip(d: &mut Daemon, i: usize, c: &mut UnixStream, data: &[u8]) -> (u8, Vec<u8>) {
+        c.write_all(data).unwrap();
+        d.read_client(i);
+        c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..200 {
+            d.clients[i].flush();
+            if let Ok(n) = c.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            if got.len() >= 4 {
+                let len = u32::from_le_bytes(got[..4].try_into().unwrap()) as usize;
+                if got.len() >= 4 + len {
+                    return (got[4], got[5..4 + len].to_vec());
+                }
+            }
+        }
+        panic!("no answer");
+    }
+
+    fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        let at = proto::begin(&mut b, ty);
+        b.extend_from_slice(payload);
+        proto::end(&mut b, at);
+        b
+    }
+
+    fn hello(d: &mut Daemon, i: usize, c: &mut UnixStream) -> (Mode, Option<auth::Nonce>) {
+        let (ty, p) = roundtrip(d, i, c, &frame(auth::req::HELLO, b""));
+        assert_eq!(ty, auth::resp::CHALLENGE, "{:?}", String::from_utf8_lossy(&p));
+        auth::parse_challenge(&p).unwrap()
+    }
+
+    fn response(name: &str, tag: &[u8; 32]) -> Vec<u8> {
+        let mut b = Vec::new();
+        auth::encode_response(&mut b, name, tag);
+        b
+    }
+
+    /// The client was told and is being closed: after its output it sees EOF.
+    fn assert_closed(d: &mut Daemon, i: usize, c: &mut UnixStream) {
+        assert!(d.clients[i].closing);
+        d.clients[i].flush();
+        c.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        let mut buf = [0u8; 256];
+        assert_eq!(c.read(&mut buf).unwrap(), 0, "EOF after the error frame");
+    }
+
+    #[test]
+    fn auth_handshake_serves_a_good_token_and_refuses_a_wrong_one() {
+        let (_root, cfg) = auth_daemon("dauth", "required");
+        let mut d = test_daemon(&cfg);
+        assert_eq!(d.mode, Mode::Required);
+        d.build_info();
+        let info = String::from_utf8_lossy(&d.info).into_owned();
+        assert!(info.contains("\nproto=2\n") && info.contains("\nauth=required\n"), "{info}");
+        // the good secret
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.5");
+        let (mode, nonce) = hello(&mut d, i, &mut c);
+        assert_eq!(mode, Mode::Required);
+        let nonce = nonce.unwrap();
+        let good = auth::mac(&SECRET, &nonce);
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &response("laptop", &good));
+        assert_eq!((ty, p.as_slice()), (auth::resp::OK, &b"laptop"[..]));
+        assert_eq!(d.clients[i].gate, Gate::Open);
+        assert_eq!(d.clients[i].limit, MAX_REQ);
+        let (ty, _) = roundtrip(&mut d, i, &mut c, &frame(req::INFO, b""));
+        assert_eq!(ty, resp::INFO);
+        // a second challenge on the same connection is refused
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, b""));
+        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::STATE.as_bytes()));
+        assert_closed(&mut d, i, &mut c);
+
+        // a wrong secret (another address, so no rate limit from before)
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.6");
+        let (_, nonce) = hello(&mut d, i, &mut c);
+        let mut wrong = SECRET;
+        wrong[0] ^= 1;
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &response("laptop", &auth::mac(&wrong, &nonce.unwrap())));
+        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::FAILED.as_bytes()));
+        assert_closed(&mut d, i, &mut c);
+        // an unknown name, the right secret
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.7");
+        let (_, nonce) = hello(&mut d, i, &mut c);
+        let (ty, _) = roundtrip(&mut d, i, &mut c, &response("nobody", &auth::mac(&SECRET, &nonce.unwrap())));
+        assert_eq!(ty, resp::ERR);
+
+        // replay: the response that worked above, on a new connection
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.8");
+        let (_, nonce2) = hello(&mut d, i, &mut c);
+        assert_ne!(nonce2, nonce, "a fresh nonce per connection");
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &response("laptop", &good));
+        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::FAILED.as_bytes()));
+        // ... and a response without a challenge, or a malformed one
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.9");
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &response("laptop", &good));
+        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::STATE.as_bytes()));
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.10");
+        hello(&mut d, i, &mut c);
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(auth::req::RESPONSE, b"\x05\x00ab"));
+        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::CORRUPT.as_bytes()));
+    }
+
+    #[test]
+    fn auth_failures_are_rate_limited_per_address() {
+        let (_root, cfg) = auth_daemon("dauthrl", "required");
+        let mut d = test_daemon(&cfg);
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.20");
+        let (_, n) = hello(&mut d, i, &mut c);
+        roundtrip(&mut d, i, &mut c, &response("laptop", &auth::mac(&[1; 32], &n.unwrap())));
+        // at once again from the same address: refused before any challenge
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.20");
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, b""));
+        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::RATE.as_bytes()));
+        assert_closed(&mut d, i, &mut c);
+        // another address is not affected
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.21");
+        let (_, n) = hello(&mut d, i, &mut c);
+        let (ty, _) = roundtrip(&mut d, i, &mut c, &response("laptop", &auth::mac(&SECRET, &n.unwrap())));
+        assert_eq!(ty, auth::resp::OK);
+        // five failures block the address even for the right secret
+        let ip: IpAddr = "100.64.0.22".parse().unwrap();
+        let now = sys::mono_ns();
+        for k in 0..auth::MAX_FAILS as u64 {
+            d.limiter.fail(ip, now - (10 - k) * auth::RETRY_NS);
+        }
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.22");
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &frame(auth::req::HELLO, b""));
+        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::RATE.as_bytes()));
+    }
+
+    /// An old (protocol 1) client sends `i` straight away: with auth
+    /// required it gets `E AuthRequired` and the connection closes (no
+    /// hang); with auth optional it is served. A new client's `a` on the
+    /// Unix socket or with auth off says no token is needed.
+    #[test]
+    fn auth_old_clients_and_modes() {
+        let (_root, cfg) = auth_daemon("dauthold", "required");
+        let mut d = test_daemon(&cfg);
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.30");
+        // an old TUI pipelines info and subscribe
+        let mut b = frame(req::INFO, b"");
+        b.extend(frame(req::SUBSCRIBE, b""));
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &b);
+        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::REQUIRED.as_bytes()));
+        assert!(!d.clients[i].subscribed);
+        assert_closed(&mut d, i, &mut c);
+        // before authenticating, a large frame drops the client (1 KiB cap)
+        let (c2, i) = attach_tcp(&mut d, "100.64.0.31");
+        (&c2).write_all(&((PREAUTH_REQ + 1) as u32).to_le_bytes()).unwrap();
+        d.read_client(i);
+        assert!(d.clients[i].dead);
+        // the Unix socket needs no token
+        let mut u = attach(&mut d);
+        let ui = d.clients.len() - 1;
+        assert_eq!(hello(&mut d, ui, &mut u), (Mode::Off, None));
+        let (ty, _) = roundtrip(&mut d, ui, &mut u, &frame(req::INFO, b""));
+        assert_eq!(ty, resp::INFO);
+
+        let (_root2, cfg) = auth_daemon("dauthopt", "optional");
+        let mut d = test_daemon(&cfg);
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.32");
+        let (ty, _) = roundtrip(&mut d, i, &mut c, &frame(req::INFO, b""));
+        assert_eq!(ty, resp::INFO, "optional serves a client without a token");
+        // a wrong token is still refused
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.33");
+        assert_eq!(hello(&mut d, i, &mut c).0, Mode::Optional);
+        let (ty, _) = roundtrip(&mut d, i, &mut c, &response("laptop", &[0; 32]));
+        assert_eq!(ty, resp::ERR);
+
+        let (_root3, cfg) = auth_daemon("dauthoff", "off");
+        let mut d = test_daemon(&cfg);
+        assert!(d.tokens.is_none());
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.34");
+        assert_eq!(hello(&mut d, i, &mut c), (Mode::Off, None));
+    }
+
+    #[test]
+    fn auth_revoked_tokens_lose_their_connections() {
+        let (_root, cfg) = auth_daemon("dauthrev", "required");
+        let mut d = test_daemon(&cfg);
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.40");
+        let (_, n) = hello(&mut d, i, &mut c);
+        assert_eq!(roundtrip(&mut d, i, &mut c, &response("laptop", &auth::mac(&SECRET, &n.unwrap()))).0, auth::resp::OK);
+        assert_eq!(d.clients[i].user, "laptop");
+        auth::token_cmd(&cfg.tokens, &["revoke".into(), "laptop".into()]).unwrap();
+        d.refresh_tokens();
+        assert!(d.clients[i].dead, "the open connection is closed");
+        let (mut c, i) = attach_tcp(&mut d, "100.64.0.41");
+        let (_, n) = hello(&mut d, i, &mut c);
+        let (ty, p) = roundtrip(&mut d, i, &mut c, &response("laptop", &auth::mac(&SECRET, &n.unwrap())));
+        assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::FAILED.as_bytes()));
+    }
+
+    #[test]
+    fn auth_setup_defaults_and_refusals() {
+        let (root, mut cfg) = test_cfg("dauthset");
+        cfg.tokens = root.0.join("tokens");
+        cfg.listen = vec!["127.0.0.1:0".into()];
+        // no tokens file: off (with a warning)
+        assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off);
+        cfg.auth = "required".into();
+        assert!(auth_setup(&cfg).unwrap_err().contains("no tokens file"));
+        cfg.auth = "optional".into();
+        assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Optional);
+        // a tokens file makes required the default
+        auth::write_tokens(&cfg.tokens, &[auth::Token { name: "a".into(), secret: SECRET, extra: String::new() }]).unwrap();
+        cfg.auth = String::new();
+        assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Required);
+        // one that others can read stops the daemon from starting
+        std::fs::set_permissions(&cfg.tokens, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(auth_setup(&cfg).unwrap_err().contains("readable by others"));
+        assert!(Daemon::new(&cfg).is_err());
+        cfg.auth = "off".into();
+        assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off);
+    }
+
+    /// A handshake that never finishes does not hold a slot.
+    #[test]
+    fn auth_pending_clients_time_out_and_are_evicted_first() {
+        let (_root, cfg) = auth_daemon("dauthto", "required");
+        let mut d = test_daemon(&cfg);
+        let (_c, i) = attach_tcp(&mut d, "100.64.0.50");
+        let born = d.clients[i].born_ns;
+        sweep_idle(&mut d.clients, born + AUTH_DEADLINE_NS - 1);
+        assert!(!d.clients[i].dead);
+        sweep_idle(&mut d.clients, born + AUTH_DEADLINE_NS);
+        assert!(d.clients[i].dead);
+        // eviction prefers a pending client over an older authenticated one
+        let mut clients = Vec::new();
+        let mut peers = Vec::new();
+        for k in 0..MAX_CLIENTS {
+            let (a, b) = pair_stream();
+            peers.push(a);
+            add_client(&mut clients, b, true, 1000 + k as u64).unwrap();
+        }
+        clients[MAX_CLIENTS - 1].gate = Gate::Pending;
+        let pend_fd = clients[MAX_CLIENTS - 1].stream.as_raw_fd();
+        let (a, b) = pair_stream();
+        peers.push(a);
+        add_client(&mut clients, b, true, 9000).unwrap();
+        assert!(clients.iter().all(|c| c.stream.as_raw_fd() != pend_fd || c.active_ns == 9000));
     }
 }

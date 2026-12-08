@@ -812,6 +812,9 @@ pub(crate) struct State<'c> {
     show_fleet: bool,
     /// A key asked to (re)connect the current host.
     want_connect: bool,
+    /// The current host refused our token (or wants one we do not have):
+    /// shown instead of "loading", not retried until `r` or a host switch.
+    auth_err: Option<String>,
     /// an escape sequence cut at the end of a read, and when a lone ESC
     /// at the end of a read was held back
     key_pend: Vec<u8>,
@@ -900,6 +903,7 @@ impl<'c> State<'c> {
             fleet: None,
             show_fleet: false,
             want_connect: false,
+            auth_err: None,
             key_pend: Vec::with_capacity(input::KEY_PEND_MAX),
             key_pend_ns: 0,
             await_live: false,
@@ -1040,6 +1044,21 @@ impl<'c> State<'c> {
         }
     }
 
+    /// The daemon refused to authenticate us: no automatic retries (they
+    /// would only run into its rate limit); `r` tries again.
+    fn auth_failed(&mut self, why: String) {
+        self.conn = None;
+        self.reconnect_at_ns = 0;
+        self.backoff_ms = 0;
+        let name = self.host_name().into_owned();
+        self.set_status(format_args!("auth failed for {name}: {why} (r retries)"));
+        if !self.have_data {
+            self.info.set(b"");
+            self.dir.clear();
+        }
+        self.auth_err = Some(why);
+    }
+
     /// A retry after a lost or failed connection (the status line says so):
     /// keep saying it until data arrives, not a plain "loading…".
     fn is_retry(&self) -> bool {
@@ -1048,6 +1067,7 @@ impl<'c> State<'c> {
 
     /// Subscribe on a fresh connection.
     fn connected(&mut self, mut cn: Conn, retry: bool) {
+        self.auth_err = None;
         self.reconnect_at_ns = 0;
         self.backoff_ms = 0;
         self.last_frame_ns = sys::mono_ns();
@@ -1071,13 +1091,15 @@ impl<'c> State<'c> {
         self.conn = None;
         let retry = self.is_retry();
         let since = self.switch_state();
-        let addr = self.hosts[self.host_i].addr.clone();
-        match Conn::open(&addr) {
+        let (addr, token) = (self.hosts[self.host_i].addr.clone(), self.hosts[self.host_i].token.clone());
+        self.auth_err = None;
+        match crate::auth::open(&addr, &token, 3000) {
             Ok(cn) => {
                 self.connected(cn, retry);
                 self.prefill(since);
                 self.apply_pend_live();
             }
+            Err(ConnError::Auth(why)) => self.auth_failed(why),
             Err(_) => self.connect_failed(),
         }
     }
@@ -1817,6 +1839,9 @@ impl<'c> State<'c> {
         let host = masked(1, "host ", self.host_i + 1, &self.hosts[self.host_i].name);
         if self.connecting {
             return Some(sf!(96, "connecting to {host}…"));
+        }
+        if self.auth_err.is_some() {
+            return Some(sf!(96, "auth failed for {host} (see the status line; r retries)"));
         }
         self.conn.as_ref()?; // failed: the status line explains
         if sys::mono_ns().saturating_sub(self.connect_ns) > 10_000_000_000 {
@@ -2695,8 +2720,9 @@ impl App<'_> {
         let since = self.st.switch_state();
         self.st.connecting = true;
         self.paint_now();
-        let addr = self.st.hosts[self.st.host_i].addr.clone();
-        let res = Conn::open(&addr);
+        let (addr, token) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone());
+        self.st.auth_err = None;
+        let res = crate::auth::open(&addr, &token, 3000);
         self.st.connecting = false;
         match res {
             Ok(cn) => {
@@ -2705,6 +2731,7 @@ impl App<'_> {
                 self.st.prefill(since);
                 self.st.apply_pend_live();
             }
+            Err(ConnError::Auth(why)) => self.st.auth_failed(why),
             Err(_) => self.st.connect_failed(),
         }
     }
@@ -3004,7 +3031,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if let Some(s) = &opts.style {
         st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
     }
-    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone() });
+    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new() });
     // a hosts entry for this machine (its tailnet address) would be a second
     // tab of the same host: the local socket already is it
     let mut self_name = None;
@@ -3021,7 +3048,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         match st.hosts.iter().position(|x| x.name == h) {
             Some(i) => st.host_i = i,
             None => {
-                st.hosts.push(Host { name: h.into(), addr: h.into() });
+                st.hosts.push(Host { name: h.into(), addr: h.into(), token: String::new() });
                 st.host_i = st.hosts.len() - 1;
             }
         }
@@ -3088,7 +3115,7 @@ mod tests {
     fn keys_zoom_direction() {
         let cfg = Config::default();
         let mut st = State::new(&cfg);
-        st.hosts.push(Host { name: "local".into(), addr: String::new() });
+        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
         st.on_keys(b"-");
         assert_eq!(st.mode, Mode::H1);
         st.on_keys(b"--+");
@@ -3146,7 +3173,7 @@ mod tests {
         let mut st = State::new(&cfg);
         st.style = ViewStyle::Classic;
         st.have_data = true;
-        st.hosts.push(Host { name: "local".into(), addr: String::new() });
+        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
         st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.g0=Test GPU\nif.eth0=ether\nprice_per_kwh=0.5\ninterval=1\n");
         let names = ["cpu", "c.0", "c.1", "c.2", "c.3", "mem.used", "mem.total", "p.pkg", "g0.u", "g0.pw", "g0.pl", "g0.mem", "g0.memt", "n.eth0.rx", "n.eth0.tx"];
         st.dir.set_all(names.iter().map(|&n| (n, 1)));
@@ -3208,7 +3235,7 @@ mod tests {
         let mut st = State::new(&cfg);
         st.style = ViewStyle::Classic;
         st.have_data = true;
-        st.hosts.push(Host { name: "local".into(), addr: String::new() });
+        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
         st.info.set(b"host=testbox\ncpu=Test CPU\ninterval=1\n");
         let names = ["cpu", "mem.used", "mem.total", "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w"];
         st.dir.set_all(names.iter().map(|&n| (n, 1)));
@@ -3274,8 +3301,8 @@ mod tests {
         // shift+right (ESC [ 1 ; 2 C) switched to host 2
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
-        st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into() });
-        st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into() });
+        st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
+        st.hosts.push(Host { name: "five".into(), addr: "/nonexistent-5".into(), token: String::new() });
         let priv0 = privacy();
         let _g = PrivacyGuard(priv0);
         for seq in [&b"\x1bOP"[..], b"\x1bOQ", b"\x1bOS", b"\x1b[1;2C", b"\x1b[1;5C", b"\x1b[15~", b"\x1b[2~", b"\x1b[1;2D"] {
@@ -3418,7 +3445,7 @@ mod tests {
         // cut by a read or a whole burst of them must not type any of it
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
-        st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into() });
+        st.hosts.push(Host { name: "two".into(), addr: "/nonexistent-2".into(), token: String::new() });
         let priv0 = privacy();
         let _g = PrivacyGuard(priv0);
         let mut s = Screen::default();
@@ -3504,7 +3531,7 @@ mod tests {
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
         for i in 1..30 {
-            st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into() });
+            st.hosts.push(Host { name: format!("h{i}"), addr: "/nonexistent-h".into(), token: String::new() });
         }
         st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
         st.show_fleet = true;
