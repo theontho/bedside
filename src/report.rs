@@ -142,6 +142,22 @@ impl<'a> Source<'a> {
         Ok(out)
     }
 
+    /// The `g` answer (JSON); without a daemon, the per-day table from the
+    /// state file.
+    pub fn agents_json(&mut self, since: i64, flags: u8) -> io::Result<String> {
+        let supported = self.get("agents").is_some();
+        if let Some(cn) = &mut self.conn {
+            if !supported {
+                elog!("this daemon does not track coding agents (an older version, or agents = false)");
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoAgents"));
+            }
+            let mut b = Vec::new();
+            proto::encode_agents(&mut b, since, flags);
+            return Ok(String::from_utf8_lossy(&cn.request(&b, resp::AGENTS, 30_000)?).into_owned());
+        }
+        Ok(crate::agents::offline_json(&self.cfg.data_dir, sys::now(), since))
+    }
+
     fn is_remote(&self) -> bool {
         self.conn.is_some()
     }
@@ -190,7 +206,7 @@ pub fn pick_step(interval: u32, span: i64, cap: i64) -> u32 {
     if step > 60 { step.div_ceil(60) * 60 } else { step.div_ceil(interval) * interval }
 }
 
-fn parse_since(arg: Option<&str>, default: &str) -> io::Result<i64> {
+pub(crate) fn parse_since(arg: Option<&str>, default: &str) -> io::Result<i64> {
     let txt = arg.unwrap_or(default);
     if let Some(t) = sys::parse_time(txt, sys::now()) {
         return Ok(t);
@@ -260,6 +276,25 @@ fn compute_stats(s: &RSeries, thresholds: &[Threshold]) -> Option<Stats> {
         thr,
         above: thr.map(|_| 100.0 * above / n),
     })
+}
+
+/// Coding-agent totals over the range from the host series `tok.*`
+/// (tokens per minute, cost per hour): in, out, cache read, cache write,
+/// reasoning, USD. None when the host has no such series.
+fn agent_totals(src: &mut Source, start: i64, end: i64, step: u32) -> io::Result<Option<[f64; 6]>> {
+    if !src.names.iter().any(|n| n == "tok.in") {
+        return Ok(None);
+    }
+    let names = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w", "tok.reason", "tok.cost"];
+    let f = src.query(&names, start, end, step)?;
+    let iv = src.interval.max(1) as f64;
+    let mut out = [0.0; 6];
+    for (k, s) in f.series.iter().enumerate() {
+        // per bucket: the mean rate times the time its samples cover
+        let per = if k == 5 { 3600.0 } else { 60.0 };
+        out[k] = s.b.iter().filter(|b| b.n > 0).map(|b| real(b.avg, s.scale) * b.n as f64 * iv / per).sum();
+    }
+    Ok(Some(out))
 }
 
 /// Series of the hour-of-day breakdown (host-telemetry's, minus GPU and PSI).
@@ -374,6 +409,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
     }
     hours.sort_by_key(|(n, _)| HOURLY.iter().position(|h| h == n));
     let es = compute_energy(&mut src, start, now, step)?;
+    let ag = agent_totals(&mut src, start, now, step)?;
     let price = src.num("price_per_kwh");
     let cur = src.get("currency").unwrap_or("$").to_string();
     let mut o = String::new();
@@ -411,6 +447,26 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         o.push_str(",\"idle_cost_year\":");
         json_num(&mut o, es.idle_w.zip(price).map(|(w, p)| w * 8.766 * p));
         let _ = write!(o, ",\"method\":{}}}", json::quote(es.method.map_or("none", |m| m.tag())));
+        // coding-agent tokens from the per-minute series (null: none recorded)
+        o.push_str(",\"agents\":");
+        match &ag {
+            Some(a) => {
+                let z = crate::sys::zf;
+                let _ = write!(
+                    o,
+                    "{{\"tokens\":{:.0},\"in\":{:.0},\"out\":{:.0},\"cache_r\":{:.0},\"cache_w\":{:.0},\"reason\":{:.0},\"cost_usd\":",
+                    z(a[0] + a[1] + a[2] + a[3]),
+                    z(a[0]),
+                    z(a[1]),
+                    z(a[2]),
+                    z(a[3]),
+                    z(a[4])
+                );
+                json_num(&mut o, Some(a[5]));
+                o.push('}');
+            }
+            None => o.push_str("null"),
+        }
         // local hour of day -> mean, 24 entries each (null = no data)
         o.push_str(",\"by_hour\":{");
         for (k, (name, hs)) in hours.iter().enumerate() {
@@ -474,6 +530,19 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         }
         None => o.push_str("energy   no power series recorded\n"),
     }
+    if let Some(a) = &ag {
+        use crate::agents::report::count;
+        let _ = writeln!(
+            o,
+            "agents   {} tokens (in {} · out {} · cache read {} · cache write {})  ·  est. ${:.2}",
+            count(a[0] + a[1] + a[2] + a[3]),
+            count(a[0]),
+            count(a[1]),
+            count(a[2]),
+            count(a[3]),
+            crate::sys::zf(a[5])
+        );
+    }
     hour_table(&mut o, &hours);
     write_out(&o)
 }
@@ -532,7 +601,7 @@ fn hour_table(o: &mut String, hours: &[(&str, [Option<f64>; 24])]) {
     }
 }
 
-fn write_out(s: &str) -> io::Result<()> {
+pub(crate) fn write_out(s: &str) -> io::Result<()> {
     let mut so = io::stdout().lock();
     match so.write_all(s.as_bytes()).and_then(|_| so.flush()) {
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),

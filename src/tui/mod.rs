@@ -25,6 +25,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
+pub mod agentsview;
 pub mod btheme;
 pub mod btop;
 pub mod fleet;
@@ -42,6 +43,8 @@ pub struct Dump {
     pub spec: String,
     pub zoom: u8,
     pub jobs: bool,
+    /// --agents: the agents view
+    pub agents: bool,
     /// --dump-ansi: keep the colours (truecolor SGR per style change).
     pub ansi: bool,
     /// --keys: key presses (and mouse reports) applied before the frame.
@@ -755,6 +758,7 @@ struct HostCache {
     h_rx: Hist,
     h_tx: Hist,
     jobs: Vec<u8>,
+    agents: Vec<u8>,
 }
 
 /// Everything but the screen, so drawing can borrow state and screen apart.
@@ -782,6 +786,8 @@ pub(crate) struct State<'c> {
     status: String,
     show_jobs: bool,
     jobs: jobsview::View,
+    show_agents: bool,
+    agents: agentsview::View,
     interval_s: u32,
     quit: bool,
     style: ViewStyle,
@@ -889,6 +895,8 @@ impl<'c> State<'c> {
             status: String::new(),
             show_jobs: false,
             jobs: jobsview::View::default(),
+            show_agents: false,
+            agents: agentsview::View::default(),
             interval_s: 1,
             quit: false,
             style: if cfg.style == "classic" { ViewStyle::Classic } else { ViewStyle::Btop },
@@ -958,6 +966,7 @@ impl<'c> State<'c> {
             h_rx: self.h_rx.clone(),
             h_tx: self.h_tx.clone(),
             jobs: std::mem::take(&mut self.jobs.raw),
+            agents: std::mem::take(&mut self.agents.raw),
         }));
     }
 
@@ -983,6 +992,9 @@ impl<'c> State<'c> {
         if !hc.jobs.is_empty() {
             self.jobs.restore(&hc.jobs, hc.saved);
         }
+        if !hc.agents.is_empty() {
+            self.agents.restore(&hc.agents, hc.saved);
+        }
         Some(hc.saved)
     }
 
@@ -993,6 +1005,7 @@ impl<'c> State<'c> {
     fn switch_state(&mut self) -> Option<i64> {
         self.save_host();
         self.jobs.reset();
+        self.agents.reset();
         self.pv.reset();
         let since = self.restore_host(self.host_i);
         self.cached_at = since.unwrap_or(0);
@@ -1235,6 +1248,7 @@ impl<'c> State<'c> {
                     resp::DIRECTORY => self.on_directory(&p),
                     resp::INFO => self.info.set(&p),
                     resp::JOBS => self.jobs.on_jobs(&p),
+                    resp::AGENTS => self.agents.on_agents(&p),
                     resp::LIVE => self.pend_live = p,
                     resp::ERR => return Err(ConnError::Server(String::from_utf8_lossy(&p).into())),
                     _ => {}
@@ -1258,6 +1272,7 @@ impl<'c> State<'c> {
                 resp::LIVE => self.on_live(&p),
                 resp::INFO => self.info.set(&p),
                 resp::JOBS => self.jobs.on_jobs(&p),
+                resp::AGENTS => self.agents.on_agents(&p),
                 resp::RESULT => self.on_result(&p),
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
@@ -1504,7 +1519,11 @@ impl<'c> State<'c> {
             };
             i += len;
             // process box sort keys (only those the host offers, only while shown)
-            if self.pv.want_procs && !self.show_jobs && !self.show_fleet && self.pv.on_key(k, &self.info) {
+            if self.show_agents && !self.show_fleet && self.agents.on_key(k) {
+                changed = true;
+                continue;
+            }
+            if self.pv.want_procs && !self.show_jobs && !self.show_agents && !self.show_fleet && self.pv.on_key(k, &self.info) {
                 changed = true;
                 continue;
             }
@@ -1522,7 +1541,13 @@ impl<'c> State<'c> {
                 }
                 b'j' | b'J' => {
                     self.show_jobs = !self.show_jobs;
+                    self.show_agents = false;
                     self.jobs.last_req_ns = 0;
+                }
+                b'a' | b'A' => {
+                    self.show_agents = !self.show_agents;
+                    self.show_jobs = false;
+                    self.agents.last_req_ns = 0;
                 }
                 b'r' => {
                     self.backoff_ms = 0;
@@ -1616,7 +1641,7 @@ impl<'c> State<'c> {
     /// window; at either end of the list, the page goes on (as nested scroll
     /// areas do in a browser). True when something moved.
     fn nav(&mut self, n: Nav, page: bool) -> bool {
-        if self.show_jobs {
+        if self.show_jobs || self.show_agents {
             return false;
         }
         if self.show_fleet {
@@ -2188,7 +2213,7 @@ impl State<'_> {
         // `o`, too small) means no process or sensor requests
         self.pv.want_procs = false;
         self.pv.want_sensors = false;
-        let tiny = if self.style == ViewStyle::Btop && !self.show_jobs { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
+        let tiny = if self.style == ViewStyle::Btop && !self.show_jobs && !self.show_agents { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
         if tiny {
             s.text(0, 0, "vitals: too small", Style::DIM, s.w);
             return;
@@ -2197,6 +2222,20 @@ impl State<'_> {
             && let Some(f) = self.fleet.as_mut()
         {
             fleet::draw(f, s, &self.status, Some(&mut self.hits));
+            return;
+        }
+        if self.show_agents {
+            if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
+                s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
+                s.text(0, 2, &lm, Style::DIM, s.w);
+                return;
+            }
+            // the daemon answers `g` when its info has `agents=`
+            let supported = self.info.get("host").map(|_| self.info.get("agents").is_some());
+            self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported);
+            if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("a back".chars()) {
+                self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'a'));
+            }
             return;
         }
         if self.show_jobs {
@@ -2354,6 +2393,7 @@ impl State<'_> {
             Hint::act(o, Act::Key(b'o')),
             Hint::act(if self.hosts.len() > 1 { "tab host" } else { "" }, Act::Key(b'\t')),
             Hint::act("j jobs", Act::Key(b'j')),
+            Hint::act("a agents", Act::Key(b'a')),
             Hint::act(pv, Act::Key(b'p')),
             Hint::new(&ivl),
             Hint::act(&up, Act::Nav(Nav::PageUp)),
@@ -2788,7 +2828,7 @@ impl App<'_> {
                 self.st.slow_painted = true; // "still waiting for data from …"
                 dirty = true;
             }
-            if (self.st.cached_at != 0 || self.st.jobs.cached_at != 0 || self.st.show_fleet) && sys::now() != last_age_s {
+            if (self.st.cached_at != 0 || self.st.jobs.cached_at != 0 || self.st.agents.cached_at != 0 || self.st.show_fleet) && sys::now() != last_age_s {
                 last_age_s = sys::now(); // the "cached Ns ago" label ticks
                 dirty = true;
             }
@@ -2812,7 +2852,13 @@ impl App<'_> {
             {
                 self.st.jobs.maybe_request(cn);
             }
+            if self.st.show_agents
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                self.st.agents.maybe_request(cn);
+            }
             if !self.st.show_jobs
+                && !self.st.show_agents
                 && !self.st.show_fleet
                 && let Some(cn) = self.st.conn.as_mut()
             {
@@ -2932,6 +2978,9 @@ impl App<'_> {
                     if st.show_jobs {
                         st.jobs.maybe_request(cn);
                     }
+                    if st.show_agents {
+                        st.agents.maybe_request(cn);
+                    }
                     let _ = cn.fill(200);
                     st.drain_frames();
                 } else {
@@ -2975,7 +3024,7 @@ impl App<'_> {
             }
         }
         // the process and sensors boxes ask once they are on screen
-        if !st.show_fleet && !st.show_jobs && (st.pv.want_procs || st.pv.want_sensors) {
+        if !st.show_fleet && !st.show_jobs && !st.show_agents && (st.pv.want_procs || st.pv.want_sensors) {
             if st.local.is_some() {
                 st.local_panels();
                 if st.pv.want_procs {
@@ -3074,6 +3123,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
             app.st.mode = Mode::ALL[(d.zoom as usize).min(4)];
         }
         app.st.show_jobs = d.jobs;
+        app.st.show_agents = d.agents && !d.jobs;
         return app.dump(&d.spec, d.ansi, d.keys.as_deref(), d.scroll);
     }
     let t0 = sys::mono_ns();
