@@ -1168,10 +1168,10 @@ impl Tree {
 
 /// The process table (macOS): one KERN_PROC_ALL snapshot, sorted by ppid.
 #[derive(Default)]
-struct ProcTable {
+pub(crate) struct ProcTable {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the macOS load() fills it
     raw: Vec<u8>,
-    procs: Vec<ProcEntry>,
+    pub(crate) procs: Vec<ProcEntry>,
 }
 
 impl ProcTable {
@@ -1180,14 +1180,14 @@ impl ProcTable {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn load(&mut self) -> bool {
+    pub(crate) fn load(&mut self) -> bool {
         false
     }
 
     /// struct kinfo_proc (LP64, arm64 and x86_64): 648 bytes;
     /// kp_proc.p_starttime (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
     #[cfg(target_os = "macos")]
-    fn load(&mut self) -> bool {
+    pub(crate) fn load(&mut self) -> bool {
         const KP: usize = 648;
         self.procs.clear();
         let mut mib = [1 as libc::c_int, 14, 0]; // CTL_KERN, KERN_PROC, KERN_PROC_ALL
@@ -1231,7 +1231,7 @@ impl ProcTable {
 }
 
 /// proc_pid_rusage reader (macOS): v6 for energy, v4 before macOS 14.
-struct RusageReader {
+pub(crate) struct RusageReader {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     tb_num: u64,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1241,7 +1241,7 @@ struct RusageReader {
 }
 
 impl RusageReader {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         #[allow(unused_mut)]
         let mut r = RusageReader { tb_num: 1, tb_den: 1, v6_ok: false };
         #[cfg(target_os = "macos")]
@@ -1257,12 +1257,12 @@ impl RusageReader {
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn read(&mut self, _pid: i32) -> Option<Usage> {
+    pub(crate) fn read(&mut self, _pid: i32) -> Option<Usage> {
         None
     }
 
     #[cfg(target_os = "macos")]
-    fn read(&mut self, pid: i32) -> Option<Usage> {
+    pub(crate) fn read(&mut self, pid: i32) -> Option<Usage> {
         use crate::collect::darwin as d;
         let mut ri = d::RusageV6 { uuid: [0; 16], f: [0; 80] };
         let mut v6 = true;
