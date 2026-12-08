@@ -2115,6 +2115,84 @@ sorted by cpu:
 
 Installed on mac, lin-big-omarchy and lin-omarchy (services restarted).
 
+## Fixes on branch zig-sync-frame (7 December 2026, Zig then all ports)
+
+Two behaviour differences found by docs/SHOOTOUT.md §3 (latency), made in
+Zig first and copied to every port.
+
+**Durable syncs on macOS.** Rust (`sync_all`/`sync_data`) and Go
+(`File.Sync`) already synced with `fcntl(F_FULLFSYNC)` on macOS through
+their standard libraries; the other nine used `fsync()`, which on macOS
+leaves the data in the drive's write cache (and Bun's `fs.fsyncSync` is
+a plain `fsync()` too: 0.03 ms a call against 8.6 ms for `F_FULLFSYNC`).
+Rule: one helper (Zig `sys.fsync`) that on macOS issues
+`fcntl(fd, F_FULLFSYNC)` and, if that fails, `fsync(fd)`; on Linux
+`fsync(fd)`. It is used at exactly these points, the same in all eleven:
+
+- the WAL sync (`Db.sync`, every `fsync_seconds` and at shutdown);
+- `writeAtomic`: the temp file before the rename, then the directory
+  (`fsyncDir`);
+- the jobs tracker's appends to `<day>.vjs` and `<month>.jsonl`.
+
+Rust's WAL used `sync_data` (fdatasync on Linux) and Swift's
+`fdatasync` on Linux; both now `fsync` like the rest. Go needed no
+change (its `File.Sync` falls back to `fsync` on ENOTSUP). No port synced
+more often than the others (the import writes, per imported hour, the raw
+chunk and its 1m and 15m rollup chunks, each with a file and a directory
+sync, in every port), so nothing was batched. docs/FORMAT.md says what
+"fsync" means.
+
+Cost on the M1 Pro, `import-host-telemetry` of the shootout archive
+(rebuilt from the same gpu-box day: 77,157 rows, 23 raw hours) into a
+fresh data dir, Zig release build run alone, 5 runs: before 0.273-0.289 s
+(median 0.276), after 1.37-1.84 s (median 1.56); Rust as installed
+1.34 s. Linux is unchanged.
+
+**Instant full frame.** Every TUI asked for the process and sensors boxes
+(`p`, `n`; and `j` in the jobs view) at the end of a main-loop pass, after
+the poll. Right after connecting nothing arrives until the next live
+sample, so the first request went out up to a second after the first
+paint, and the full frame came at 0.9-1.1 s. TypeScript's async
+connection woke its loop as soon as the subscription's `D` frame arrived,
+so it asked at once (0.2 s). The daemons were already identical (they
+answer from the cached scan while one is fresh). Rule: make the requests
+right after the draw, before waiting (the draw decides which boxes are on
+screen); nothing else moves. TypeScript now does it explicitly as well.
+`--dump` is unchanged. docs/PROTOCOL.md is unchanged (no protocol change).
+
+Full frame after the change (tools/shootout/latency.sh, median of 5, ms;
+before in brackets): Mac 138-147 for the compiled ports [839-1147],
+Python 254 [1294], TypeScript 210 [209]; gpu-box 78-134 [908-944],
+Python 252 [876], TypeScript 189 [206]. Table in docs/SHOOTOUT.md §3.
+
+Tests: every port's unit tests on the Mac and on gpu-box (Go's on lin-nas,
+which has the Go toolchain; TypeScript on Linux through the compiled
+executable with `BUN_BE_BUN=1`; Zig `zig build test` on both). All pass
+except Go's `TestMouseNeverKeys` on the Mac, which is flaky on main too
+(3 of 6 runs of `go test ./internal/tui/` fail on main without this
+branch; it fails every time with `-count=5`): it is not caused by this
+change and is left for a separate fix.
+
+Installed on the Mac, gpu-box and nas (all eleven, daemons restarted).
+
+### Re-run (`parity/run.sh`, all groups, every port installed from zig-sync-frame, reference = installed vitals-zig from zig-sync-frame)
+
+Mac (about 1 h 30 min) and gpu-box, all eleven, 4-core lease each.
+Excluding the `dump-real-daemon-*` rows (live daemons, timing):
+
+| check | Mac | gpu-box |
+|---|---|---|
+| `cli` | Rust identical, the other nine differ 1/26 (`summary --since 1d --json`, window ends a second later) | 1/26 to 3/26 for all ten (same timing) |
+| `flags` | Go 3/29 (its `--listen` in the help), rest identical | the same |
+| `dump-fake-btop` | Nim and Swift 1/108 each (`btop-nas-p0-100x4`: the CPU sparkline had one sample instead of the history); a re-run of the `dump` group for zig, nim and swift was identical, so timing | identical |
+| `dump-fake-classic/jobs/fleet` | identical | identical |
+| `dump-real-history` | identical | Python and TypeScript 1/100: the range label ends `12-08` instead of `12-07` (they ran after midnight UTC) |
+| daemon, hostile-daemon, hostile-client, stall, nodaemon, keys | ok / identical | ok / identical, except Python `hostile-client-answers` 1/41 (`pipelined-1.5MiB` connect timed out under load, as in the shootout run) |
+
+No new difference: the only non-timing ones are Go's `--listen`, as
+before. Go's gpu-box `hostile-client-answers` difference from the
+shootout run (empty job key) did not appear this time.
+
 ## Findings by severity
 
 **critical**: a remote client or a hostile daemon can crash a process;
