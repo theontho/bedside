@@ -2310,7 +2310,7 @@ pub(crate) mod tests {
 
     /// A host that offers processes and sensors, with answers in hand.
     pub(crate) fn fake_panels(st: &mut State) {
-        let cur = st.info.0.clone();
+        let cur = st.info.as_str().to_string();
         st.info.set(format!("{cur}procs=cpu,mem,disk,energy\nsensors=1\n").as_bytes());
         let mut pb = String::from("sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=37\nwindow=2.00\n\n");
         for i in 0..60usize {
@@ -2642,7 +2642,7 @@ pub(crate) mod tests {
         for (i, v) in st.dir.vals.iter_mut().enumerate() {
             *v = (10 + (i * 37) % 90) as i64;
         }
-        let cur = st.info.0.clone();
+        let cur = st.info.as_str().to_owned();
         st.info.set(format!("{cur}if.tailscale0=tailscale\n").as_bytes());
         let mut s = Screen::default();
         s.resize(200, 55);

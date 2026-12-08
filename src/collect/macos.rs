@@ -173,7 +173,9 @@ struct SmcKey {
     key: u32,
     info: [u32; 2],
     group: &'static str,
-    what: &'static str,
+    label: String,
+    unit: &'static str,
+    kind: u8,
     value: Option<f64>,
     rail: bool,
 }
@@ -203,7 +205,8 @@ pub struct Mac {
     ncores: usize,
     n_e: usize,
     cpu_name: String,
-    prev: Vec<[u32; 4]>,
+    prev: [[u32; 4]; MAX_CORES],
+    prev_len: usize,
     prev_vm: Option<d::VmStats64>,
     prev_ns: u64,
     mem_total: u64,
@@ -367,7 +370,8 @@ impl Mac {
             ncores,
             n_e,
             cpu_name,
-            prev: Vec::new(),
+            prev: [[0; 4]; MAX_CORES],
+            prev_len: 0,
             prev_vm: None,
             prev_ns: 0,
             mem_total,
@@ -575,8 +579,8 @@ impl Mac {
         for n in &mut self.nets {
             n.seen = false;
         }
-        for e in rt_entries(&mut self.rtbuf) {
-            let Some(name) = index_name(e.index) else { continue };
+        for_each_rt_entry(&mut self.rtbuf, |e| {
+            let Some(name) = index_name(e.index) else { return };
             let kind = if ts_name.as_deref() == Some(name.as_str()) {
                 "tailscale"
             } else if wifi.contains(&name) {
@@ -584,26 +588,26 @@ impl Mac {
             } else if ether.contains(&name) {
                 "ether"
             } else {
-                continue;
+                return;
             };
             // only interfaces that are up and have carried traffic
             if e.flags & 1 == 0 || (e.ibytes == 0 && e.obytes == 0) {
-                continue;
+                return;
             }
             if let Some(n) = self.nets.iter_mut().find(|n| n.name == name) {
                 n.seen = true;
                 n.index = e.index;
-                continue;
+                return;
             }
             if self.nets.len() == MAX_NETS {
-                continue;
+                return;
             }
             let rx = reg.add(&format!("n.{name}.rx"), 1);
             let tx = reg.add(&format!("n.{name}.tx"), 1);
             let rxt = reg.add(&format!("n.{name}.rxtot"), 1);
             let txt = reg.add(&format!("n.{name}.txtot"), 1);
             self.nets.push(Net { name, kind, index: e.index, rx, tx, rxt, txt, prev: None, seen: true });
-        }
+        });
     }
 
     fn scan_disks(&mut self, reg: &mut Registry) {
@@ -792,15 +796,19 @@ impl Mac {
         let n = (ncpu as usize).min(self.ncores);
         // SAFETY: the kernel returned `cnt` ints (4 per CPU, n <= ncpu) at `info`.
         let ticks = unsafe { std::slice::from_raw_parts(info as *const u32, cnt as usize) };
-        let cur: Vec<[u32; 4]> = (0..n.min(ticks.len() / 4)).map(|i| [ticks[i * 4], ticks[i * 4 + 1], ticks[i * 4 + 2], ticks[i * 4 + 3]]).collect();
+        let count = n.min(ticks.len() / 4);
+        let mut cur = [[0u32; 4]; MAX_CORES];
+        for i in 0..count {
+            cur[i] = [ticks[i * 4], ticks[i * 4 + 1], ticks[i * 4 + 2], ticks[i * 4 + 3]];
+        }
         // SAFETY: the array was vm_allocate'd for us; `ticks` is not used after this.
         unsafe { d::vm_deallocate(d::mach_task_self(), info as usize, cnt as usize * size_of::<c_int>()) };
-        if self.prev.len() == cur.len() {
+        if self.prev_len == count {
             let mut tot = [0u64; 4]; // user, system, idle, nice
             let mut grp = [[0f64; 2]; 2]; // [e/p][busy, total]
             let mut busy_pct = [0f64; MAX_CORES];
             let mut nb = 0;
-            for (i, (c, p)) in cur.iter().zip(&self.prev).enumerate() {
+            for (i, (c, p)) in cur[..count].iter().zip(&self.prev[..count]).enumerate() {
                 // u32 counters wrap
                 let dl: [u64; 4] = std::array::from_fn(|k| c[k].wrapping_sub(p[k]) as u64);
                 let all: u64 = dl.iter().sum();
@@ -839,7 +847,8 @@ impl Mac {
                 s.set_f(self.id.cpu_p, 1, 100.0 * grp[1][0] / grp[1][1]);
             }
         }
-        self.prev = cur;
+        self.prev[..count].copy_from_slice(&cur[..count]);
+        self.prev_len = count;
     }
 
     fn sample_mem(&mut self, s: &mut Sample, dt: f64) {
@@ -887,8 +896,12 @@ impl Mac {
         if self.nets.is_empty() {
             return;
         }
-        for e in rt_entries(&mut self.rtbuf) {
-            for n in self.nets.iter_mut().filter(|n| n.index == e.index && n.seen) {
+        // Query each tracked interface directly by index (mib[5] = index) so the
+        // kernel returns ~160 bytes per interface instead of dumping every
+        // virtual/utun/awdl/bridge interface on the system (~15-30 KB).
+        let mut buf = [0u8; 2048];
+        for n in self.nets.iter_mut().filter(|n| n.seen) {
+            if let Some(e) = rt_entry_for(n.index, &mut buf) {
                 if let Some((pi, po)) = n.prev
                     && dt > 0.0
                     && e.ibytes >= pi
@@ -1054,23 +1067,32 @@ impl Mac {
         if self.batt == 0 {
             return None;
         }
+        // Fetch all AppleSmartBattery properties in a single IOKit IPC instead of ~14 calls.
+        let mut raw_dict: CFTypeRef = std::ptr::null();
+        // SAFETY: self.batt is a live io_object_t; raw_dict is a valid out-pointer (+1 on success).
+        let dict = if unsafe { d::IORegistryEntryCreateCFProperties(self.batt, &mut raw_dict, std::ptr::null(), 0) } == 0 {
+            Cf::new(raw_dict)?
+        } else {
+            return None;
+        };
+        let bprop = |k: &Cf| d::dict_i64(dict.ptr(), k);
         let mut b = crate::sensors::Battery::default();
-        if let (Some(cur), Some(max)) = (self.bprop(&self.k.cur_cap), self.bprop(&self.k.max_cap))
+        if let (Some(cur), Some(max)) = (bprop(&self.k.cur_cap), bprop(&self.k.max_cap))
             && max > 0
         {
             b.pct = Some(100.0 * cur as f64 / max as f64);
         }
         let f = |v: Option<i64>| v.map(|y| y as f64);
-        b.cycles = f(self.bprop(&self.bk.cycles));
-        b.design_cycles = f(self.bprop(&self.bk.design_cycles));
-        b.volts = self.bprop(&self.bk.voltage).map(|v| v as f64 / 1000.0);
-        b.amps = self.bprop(&self.bk.amperage).map(|a| a as f64 / 1000.0);
+        b.cycles = f(bprop(&self.bk.cycles));
+        b.design_cycles = f(bprop(&self.bk.design_cycles));
+        b.volts = bprop(&self.bk.voltage).map(|v| v as f64 / 1000.0);
+        b.amps = bprop(&self.bk.amperage).map(|a| a as f64 / 1000.0);
         if let (Some(v), Some(a)) = (b.volts, b.amps) {
             b.watts = Some(v * a);
         }
-        let ext = self.bprop(&self.k.ext).unwrap_or(0) != 0;
-        let charging = self.bprop(&self.bk.charging).unwrap_or(0) != 0;
-        let full = self.bprop(&self.bk.full).unwrap_or(0) != 0;
+        let ext = bprop(&self.k.ext).unwrap_or(0) != 0;
+        let charging = bprop(&self.bk.charging).unwrap_or(0) != 0;
+        let full = bprop(&self.bk.full).unwrap_or(0) != 0;
         b.state = if charging {
             "charging"
         } else if full {
@@ -1081,9 +1103,9 @@ impl Mac {
             "discharging"
         };
         let mins = if charging {
-            self.bprop(&self.bk.to_full)
+            bprop(&self.bk.to_full)
         } else if !ext {
-            self.bprop(&self.bk.to_empty)
+            bprop(&self.bk.to_empty)
         } else {
             None
         };
@@ -1093,9 +1115,10 @@ impl Mac {
         {
             b.minutes = Some(t as f64);
         }
-        if let Some(dd) = d::io_property(self.batt, &self.bk.data) {
-            let design = d::dict_i64(dd.ptr(), &self.bk.design_cap);
-            let raw = d::dict_i64(dd.ptr(), &self.bk.raw_max).or_else(|| d::dict_i64(dd.ptr(), &self.bk.nominal));
+        let dd = d::dict_get(dict.ptr(), &self.bk.data);
+        if !dd.is_null() && d::type_of(dd) == d::CFDictionaryGetTypeID() {
+            let design = d::dict_i64(dd, &self.bk.design_cap);
+            let raw = d::dict_i64(dd, &self.bk.raw_max).or_else(|| d::dict_i64(dd, &self.bk.nominal));
             b.design_mah = f(design);
             b.full_mah = f(raw);
             if let (Some(de), Some(r)) = (design, raw)
@@ -1104,11 +1127,14 @@ impl Mac {
                 b.health = Some(100.0 * r as f64 / de as f64);
             }
         }
-        if ext && let Some(ad) = d::io_property(self.batt, &self.bk.adapter) {
-            b.adapter_w = f(d::dict_i64(ad.ptr(), &self.bk.watts));
+        if ext {
+            let ad = d::dict_get(dict.ptr(), &self.bk.adapter);
+            if !ad.is_null() && d::type_of(ad) == d::CFDictionaryGetTypeID() {
+                b.adapter_w = f(d::dict_i64(ad, &self.bk.watts));
+            }
         }
         // Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
-        if let Some(t) = self.bprop(&self.bk.temp) {
+        if let Some(t) = bprop(&self.bk.temp) {
             b.temp = Some(t as f64 / 100.0);
         } else if s.get(self.id.t[3]) != crate::series::MISSING {
             b.temp = Some(s.get(self.id.t[3]) as f64);
@@ -1134,7 +1160,15 @@ impl Mac {
             if !smc_plausible(kb[0], v) {
                 continue;
             }
-            self.smc_list.push(SmcKey { key, info: inf, group, what, value: Some(v), rail: kb[0] != b'T' });
+            let ks = String::from_utf8_lossy(&kb);
+            let label = if what.is_empty() { ks.into_owned() } else { format!("{what} {ks}") };
+            let unit = match kb[0] {
+                b'T' => "C",
+                b'P' => "W",
+                b'V' => "V",
+                _ => "A",
+            };
+            self.smc_list.push(SmcKey { key, info: inf, group, label, unit, kind: kb[0], value: Some(v), rail: kb[0] != b'T' });
         }
         self.smc_temps_ns = mono_ns();
     }
@@ -1179,17 +1213,8 @@ impl Mac {
             }
         }
         for k in &self.smc_list {
-            let kb = k.key.to_be_bytes();
-            let ks = String::from_utf8_lossy(&kb);
-            let label = if k.what.is_empty() { ks.into_owned() } else { format!("{} {ks}", k.what) };
-            let unit = match kb[0] {
-                b'T' => "C",
-                b'P' => "W",
-                b'V' => "V",
-                _ => "A",
-            };
-            let v = k.value.filter(|x| smc_plausible(kb[0], *x));
-            write_row(out, k.group, &label, unit, v, None);
+            let v = k.value.filter(|x| smc_plausible(k.kind, *x));
+            write_row(out, k.group, &k.label, k.unit, v, None);
         }
         for k in 0..self.fan_ids.len() {
             write_row(out, "fans", &format!("Fan {}", k + 1), "rpm", self.fan_last[k], self.fan_max[k]);
@@ -1303,7 +1328,9 @@ impl Mac {
             if k <= 0 {
                 continue;
             }
-            if let Some(a) = agent_kind(&String::from_utf8_lossy(&nb[..k as usize])) {
+            if let Ok(name) = std::str::from_utf8(&nb[..k as usize])
+                && let Some(a) = agent_kind(name)
+            {
                 ag[a] += 1;
             }
         }
@@ -1455,26 +1482,41 @@ struct RtEntry {
     obytes: u64,
 }
 
-/// sysctl NET_RT_IFLIST2 RTM_IFINFO2 messages (struct if_msghdr2 with
-/// struct if_data64 at offset 32: ibytes at +64, obytes at +72).
-fn rt_entries(buf: &mut [u8]) -> Vec<RtEntry> {
+/// Walk sysctl NET_RT_IFLIST2 RTM_IFINFO2 messages without allocating.
+fn for_each_rt_entry(buf: &mut [u8], mut f: impl FnMut(RtEntry)) {
     let mut mib: [c_int; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
     let mut len = buf.len();
     // SAFETY: buf is writable for len bytes.
     let r = unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
     if r != 0 {
-        return Vec::new();
+        return;
     }
-    parse_rt(&buf[..len.min(buf.len())])
+    parse_rt_into(&buf[..len.min(buf.len())], &mut f);
 }
 
-fn parse_rt(buf: &[u8]) -> Vec<RtEntry> {
-    let rd = |m: &[u8], at: usize, n: usize| m[at..at + n].iter().rev().fold(0u64, |acc, &b| acc << 8 | b as u64);
-    let mut out = Vec::new();
+/// Fetch one interface's RTM_IFINFO2 entry by interface index.
+fn rt_entry_for(index: u32, buf: &mut [u8]) -> Option<RtEntry> {
+    let mut mib: [c_int; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, index as c_int];
+    let mut len = buf.len();
+    // SAFETY: buf is writable for len bytes.
+    let r = unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
+    if r != 0 {
+        return None;
+    }
+    let mut found = None;
+    parse_rt_into(&buf[..len.min(buf.len())], &mut |e| {
+        if e.index == index {
+            found = Some(e);
+        }
+    });
+    found
+}
+
+fn parse_rt_into(buf: &[u8], f: &mut impl FnMut(RtEntry)) {
     let mut pos = 0;
     while pos + 4 <= buf.len() {
         let msg = &buf[pos..];
-        let mlen = rd(msg, 0, 2) as usize;
+        let mlen = u16::from_le_bytes([msg[0], msg[1]]) as usize;
         if mlen < 4 || mlen > msg.len() {
             break;
         }
@@ -1482,9 +1524,12 @@ fn parse_rt(buf: &[u8]) -> Vec<RtEntry> {
         if msg[3] != libc::RTM_IFINFO2 as u8 || mlen < 32 + 80 {
             continue;
         }
-        out.push(RtEntry { flags: rd(msg, 8, 4) as u32, index: rd(msg, 12, 2) as u32, ibytes: rd(msg, 96, 8), obytes: rd(msg, 104, 8) });
+        let flags = u32::from_le_bytes([msg[8], msg[9], msg[10], msg[11]]);
+        let index = u16::from_le_bytes([msg[12], msg[13]]) as u32;
+        let ibytes = u64::from_le_bytes(msg[96..104].try_into().unwrap());
+        let obytes = u64::from_le_bytes(msg[104..112].try_into().unwrap());
+        f(RtEntry { flags, index, ibytes, obytes });
     }
-    out
 }
 
 #[cfg(test)]

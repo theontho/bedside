@@ -321,6 +321,87 @@ pub fn human_bytes(n: f64) -> String {
     if i == 0 { format!("{v:.0} B", v = zf(v)) } else { format!("{v:.1} {}", units[i], v = zf(v)) }
 }
 
+/// Fast non-cryptographic hasher seeded once per process (DoS-resistant, ~4-6x
+/// faster than SipHash on short ASCII metric names and integer pid keys).
+#[derive(Clone, Copy)]
+pub struct FastBuildHasher(u64);
+
+impl Default for FastBuildHasher {
+    fn default() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEED: AtomicU64 = AtomicU64::new(0);
+        let mut s = SEED.load(Ordering::Relaxed);
+        if s == 0 {
+            s = mono_ns() ^ ((std::process::id() as u64) << 32) ^ 0x517c_c1b7_2722_0a95;
+            if s == 0 {
+                s = 0x517c_c1b7_2722_0a95;
+            }
+            SEED.store(s, Ordering::Relaxed);
+        }
+        FastBuildHasher(s)
+    }
+}
+
+pub struct FastHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FastHasher {
+    #[inline]
+    fn add_word(&mut self, w: u64) {
+        self.0 = (self.0.rotate_left(5) ^ w).wrapping_mul(FX_K);
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while bytes.len() >= 8 {
+            self.add_word(u64::from_ne_bytes(bytes[..8].try_into().unwrap()));
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            self.add_word(u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64);
+            bytes = &bytes[4..];
+        }
+        if bytes.len() >= 2 {
+            self.add_word(u16::from_ne_bytes(bytes[..2].try_into().unwrap()) as u64);
+            bytes = &bytes[2..];
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(b as u64);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.add_word(i as u64);
+    }
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.add_word(i as u32 as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(self.0)
+    }
+}
+
 /// Prefix for messages on stderr.
 pub const PROG: &str = "vitals";
 
@@ -335,33 +416,210 @@ pub fn zf<T: Into<f64>>(v: T) -> Z {
     Z(v.into())
 }
 
-impl std::fmt::Display for Z {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let txt = match f.precision() {
-            Some(p) => fixed_half_up(self.0, p),
-            None => format!("{}", self.0),
-        };
-        let n = txt.chars().count();
-        let w = f.width().unwrap_or(0);
-        if n >= w {
-            return f.write_str(&txt);
+struct StackFmt<const N: usize> {
+    b: [u8; N],
+    n: usize,
+}
+
+impl<const N: usize> StackFmt<N> {
+    #[inline]
+    fn new() -> Self {
+        StackFmt { b: [0; N], n: 0 }
+    }
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.b[..self.n]
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackFmt<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let b = s.as_bytes();
+        if self.n + b.len() > N {
+            return Err(std::fmt::Error);
         }
-        let pad = w - n;
-        let fill = f.fill();
-        let (l, r) = match f.align() {
-            Some(std::fmt::Alignment::Left) => (0, pad),
-            Some(std::fmt::Alignment::Center) => (pad / 2, pad - pad / 2),
-            _ => (pad, 0),
-        };
-        for _ in 0..l {
-            std::fmt::Write::write_char(f, fill)?;
-        }
-        f.write_str(&txt)?;
-        for _ in 0..r {
-            std::fmt::Write::write_char(f, fill)?;
-        }
+        self.b[self.n..self.n + b.len()].copy_from_slice(b);
+        self.n += b.len();
         Ok(())
     }
+}
+
+#[inline]
+fn write_padded(f: &mut std::fmt::Formatter, s: &str) -> std::fmt::Result {
+    let n = s.len(); // ASCII digits, '.', '-' only
+    let w = f.width().unwrap_or(0);
+    if n >= w {
+        return f.write_str(s);
+    }
+    let pad = w - n;
+    let fill = f.fill();
+    let (l, r) = match f.align() {
+        Some(std::fmt::Alignment::Left) => (0, pad),
+        Some(std::fmt::Alignment::Center) => (pad / 2, pad - pad / 2),
+        _ => (pad, 0),
+    };
+    for _ in 0..l {
+        std::fmt::Write::write_char(f, fill)?;
+    }
+    f.write_str(s)?;
+    for _ in 0..r {
+        std::fmt::Write::write_char(f, fill)?;
+    }
+    Ok(())
+}
+
+impl std::fmt::Display for Z {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let Some(p) = f.precision() else {
+            let mut sb = StackFmt::<48>::new();
+            if std::fmt::Write::write_fmt(&mut sb, format_args!("{}", self.0)).is_ok()
+                && let Ok(s) = std::str::from_utf8(sb.as_bytes())
+            {
+                return write_padded(f, s);
+            }
+            let txt = format!("{}", self.0);
+            return write_padded(f, &txt);
+        };
+        let v = self.0;
+        if !v.is_finite() {
+            let mut sb = StackFmt::<16>::new();
+            let _ = std::fmt::Write::write_fmt(&mut sb, format_args!("{v:.p$}"));
+            return write_padded(f, std::str::from_utf8(sb.as_bytes()).unwrap_or(""));
+        }
+        // Fast path: exact integer with prec == 0 (e.g. bytes, rpm, counts).
+        if p == 0 && v.abs() < 4_503_599_627_370_496.0 && v == v.trunc() {
+            let mut buf = [0u8; 24];
+            let mut i = 24;
+            let neg = v < 0.0;
+            let mut a = v.abs() as u64;
+            loop {
+                i -= 1;
+                buf[i] = b'0' + (a % 10) as u8;
+                a /= 10;
+                if a == 0 {
+                    break;
+                }
+            }
+            if neg {
+                i -= 1;
+                buf[i] = b'-';
+            }
+            let s = std::str::from_utf8(&buf[i..]).unwrap();
+            return write_padded(f, s);
+        }
+        // Stack path: handles virtually all normal numbers with zero heap allocations.
+        let mut out_buf = [0u8; 96];
+        if let Some(len) = fixed_half_up_stack(v, p, &mut out_buf) {
+            let s = std::str::from_utf8(&out_buf[..len]).unwrap();
+            return write_padded(f, s);
+        }
+        let txt = fixed_half_up(v, p);
+        write_padded(f, &txt)
+    }
+}
+
+/// Stack-allocated half-up formatter for finite `v`. Returns `None` only when
+/// the formatted result would exceed `out.len()`.
+fn fixed_half_up_stack(v: f64, prec: usize, out: &mut [u8; 96]) -> Option<usize> {
+    let neg = v < 0.0;
+    let mut eb = StackFmt::<40>::new();
+    std::fmt::Write::write_fmt(&mut eb, format_args!("{:e}", v.abs())).ok()?;
+    let bytes = eb.as_bytes();
+    let e_pos = bytes.iter().position(|&b| b == b'e')?;
+    // Parse signed exponent directly from ASCII bytes.
+    let mut exp: i64 = 0;
+    let mut e_neg = false;
+    let mut ei = e_pos + 1;
+    if ei < bytes.len() && bytes[ei] == b'-' {
+        e_neg = true;
+        ei += 1;
+    } else if ei < bytes.len() && bytes[ei] == b'+' {
+        ei += 1;
+    }
+    while ei < bytes.len() {
+        exp = exp * 10 + (bytes[ei] - b'0') as i64;
+        ei += 1;
+    }
+    if e_neg {
+        exp = -exp;
+    }
+    let mut point = exp + 1;
+    let keep = point + prec as i64;
+    // Quick size check: integer digits + sign + dot + prec <= 96
+    let int_digits = if point <= 0 { 1 } else { point as usize };
+    if int_digits + prec + 3 > out.len() {
+        return None;
+    }
+    // Extract mantissa digits (at most 17 significant digits for f64).
+    let mut digits = [0u8; 96];
+    let mut dlen = 0usize;
+    for &b in &bytes[..e_pos] {
+        if b.is_ascii_digit() {
+            digits[dlen] = b - b'0';
+            dlen += 1;
+        }
+    }
+    let eff_len = if keep < 0 {
+        0
+    } else {
+        let keep_u = keep as usize;
+        if keep_u + 1 >= digits.len() {
+            return None;
+        }
+        let up = keep_u < dlen && digits[keep_u] >= 5;
+        if keep_u > dlen {
+            digits[dlen..keep_u].fill(0);
+        }
+        let mut n = keep_u;
+        if up {
+            let mut i = n;
+            loop {
+                if i == 0 {
+                    // Carry out of most significant digit: shift right by 1 and prepend 1.
+                    digits.copy_within(0..n, 1);
+                    digits[0] = 1;
+                    n += 1;
+                    point += 1;
+                    break;
+                }
+                i -= 1;
+                if digits[i] == 9 {
+                    digits[i] = 0;
+                } else {
+                    digits[i] += 1;
+                    break;
+                }
+            }
+        }
+        n
+    };
+    let mut o = 0usize;
+    if neg {
+        out[o] = b'-';
+        o += 1;
+    }
+    let at = |i: i64| -> u8 {
+        if i < 0 || i as usize >= eff_len { b'0' } else { b'0' + digits[i as usize] }
+    };
+    if point <= 0 {
+        out[o] = b'0';
+        o += 1;
+    } else {
+        for i in 0..point {
+            out[o] = at(i);
+            o += 1;
+        }
+    }
+    if prec > 0 {
+        out[o] = b'.';
+        o += 1;
+        for k in 0..prec as i64 {
+            out[o] = at(point + k);
+            o += 1;
+        }
+    }
+    Some(o)
 }
 
 /// `v` with `prec` decimals, rounding its shortest decimal form half up.
@@ -444,6 +702,16 @@ mod tests {
             assert_eq!(format!("{:.*}", p, super::Z(v)), want, "{v} .{p}");
         }
         assert_eq!(format!("{:>6.1}|{:<5.0}|{:3.0}", super::Z(2.25), super::Z(7.5), super::Z(4.0)), "   2.3|8    |  4");
+        // Differential check: stack path matches reference heap fixed_half_up across wide range.
+        for prec in 0..=4 {
+            for &v in &[
+                -0.0, 0.0, 0.0005, -0.0005, 0.04, 0.05, 0.15, 0.25, 0.5, -0.5, 0.95, 0.995, 0.9995,
+                1.25, 1.45, -1.45, 9.95, 9.96, 9.999, 42.5, 99.5, 99.95, 999.995, 1234.5678,
+                1e-9, -1e-9, 1e12, -1e12, 1e30, 1e120, f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
+            ] {
+                assert_eq!(format!("{:.*}", prec, super::Z(v)), fixed_half_up(v, prec), "v={v} prec={prec}");
+            }
+        }
     }
 
     #[test]

@@ -142,6 +142,11 @@ impl<'a> ChunkReader<'a> {
         if codec::crc32(body) != u32::from_le_bytes(crc.try_into().unwrap()) {
             return Err(Corrupt);
         }
+        Self::open_header(body)
+    }
+
+    /// Open a chunk whose length and CRC32 were already verified.
+    fn open_header(body: &'a [u8]) -> Result<Self, Corrupt> {
         let mut r = Reader::new(body);
         r.take(4)?;
         if r.u16le()? != VERSION {
@@ -393,7 +398,7 @@ pub fn rollup_into(
     let mut u = Vec::new();
     let mut used = vec![false; raw.len()];
     if let Some(d) = &old_data {
-        let mut o = ChunkReader::open(d).expect("validated above");
+        let mut o = ChunkReader::open_header(&d[..d.len() - 4]).expect("validated above");
         while let Ok(Some(e)) = o.next_entry() {
             if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
                 continue;
@@ -414,6 +419,90 @@ pub fn rollup_into(
         w.add_series(scratch, rs.name, rs.scale, &cols.refs())?;
     }
     write_chunk(batch, &dir, &chunk_name(cstart), &w.finish())
+}
+
+/// In-memory accumulator for a single rollup chunk across multiple raw hours
+/// (used by `import-host-telemetry` to avoid decoding and re-encoding the same
+/// day's 1m chunk and week's 15m chunk for every hour). Produces byte-identical
+/// chunks to repeated `rollup_into` calls.
+pub struct RollupAccum {
+    tier: Tier,
+    cstart: i64,
+    loaded: bool,
+    series: Vec<(String, u32, Cols)>,
+}
+
+impl RollupAccum {
+    pub fn new(tier: Tier) -> Self {
+        RollupAccum { tier, cstart: 0, loaded: false, series: Vec::new() }
+    }
+
+    pub fn add_hour(
+        &mut self,
+        scratch: &mut Scratch,
+        root: &Path,
+        raw_start: i64,
+        raw_interval: u32,
+        raw: &[RawSeries],
+        mut batch: Option<&mut Batch>,
+    ) -> io::Result<()> {
+        let cstart = self.tier.chunk_start(raw_start);
+        if self.loaded && self.cstart != cstart {
+            self.flush(scratch, root, batch.as_deref_mut())?;
+        }
+        let slots = self.tier.slots() as usize;
+        if !self.loaded {
+            self.cstart = cstart;
+            self.loaded = true;
+            self.series.clear();
+            let dir = tier_dir(root, self.tier.name);
+            sys::mkdirp(&dir)?;
+            if let Some(d) = old_rollup(&dir, &self.tier, cstart, batch.as_deref()) {
+                let mut o = ChunkReader::open_header(&d[..d.len() - 4]).expect("validated above");
+                let mut u = Vec::new();
+                while let Ok(Some(e)) = o.next_entry() {
+                    let mut cols = Cols::new(slots);
+                    if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
+                        continue;
+                    }
+                    self.series.push((e.name.into_owned(), e.scale, cols));
+                }
+            }
+        }
+        let mut used = vec![false; raw.len()];
+        for (name, scale, cols) in &mut self.series {
+            if let Some(i) = (0..raw.len()).find(|&i| !used[i] && raw[i].name == name.as_str()) {
+                used[i] = true;
+                bucketize(cols, cstart, self.tier.interval, raw[i].vals, raw_start, raw_interval, *scale, raw[i].scale);
+            }
+        }
+        for (i, rs) in raw.iter().enumerate() {
+            if used[i] || rs.vals.iter().all(|&v| v == MISSING) {
+                continue;
+            }
+            let mut cols = Cols::new(slots);
+            bucketize(&mut cols, cstart, self.tier.interval, rs.vals, raw_start, raw_interval, rs.scale, rs.scale);
+            self.series.push((rs.name.to_string(), rs.scale, cols));
+        }
+        Ok(())
+    }
+
+    pub fn flush(&mut self, scratch: &mut Scratch, root: &Path, batch: Option<&mut Batch>) -> io::Result<()> {
+        if !self.loaded {
+            return Ok(());
+        }
+        let dir = tier_dir(root, self.tier.name);
+        sys::mkdirp(&dir)?;
+        let slots = self.tier.slots();
+        let mut w = ChunkWriter::new(Kind::Rollup, self.cstart, self.tier.interval, slots);
+        for (name, scale, cols) in &self.series {
+            w.add_series(scratch, name, *scale, &cols.refs())?;
+        }
+        write_chunk(batch, &dir, &chunk_name(self.cstart), &w.finish())?;
+        self.series.clear();
+        self.loaded = false;
+        Ok(())
+    }
 }
 
 /// Overwrite the buckets covered by the raw window with n/min/avg/max of the
@@ -494,7 +583,7 @@ pub fn merge_buckets(scratch: &mut Scratch, root: &Path, tier: &Tier, input: &[B
         let mut used = vec![false; input.len()];
         let mut any = false;
         if let Some(d) = &old_data {
-            let mut o = ChunkReader::open(d).expect("validated above");
+            let mut o = ChunkReader::open_header(&d[..d.len() - 4]).expect("validated above");
             while let Ok(Some(e)) = o.next_entry() {
                 if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
                     continue;
@@ -659,17 +748,27 @@ impl QueryResult {
 
     /// Add raw slots (e.g. the in-memory open chunk) into the buckets.
     pub fn add_raw_slots(&mut self, si: usize, start: i64, interval: u32, vals: impl Iterator<Item = i64>, scale: u32) {
+        if self.nb == 0 || interval == 0 {
+            return;
+        }
         let (rstart, step, nb) = (self.start, self.step as i64, self.nb as i64);
+        let end = self.end();
         let s = &mut self.series[si];
         if s.scale == 0 {
             s.scale = scale;
         }
+        if start >= end {
+            return;
+        }
+        let same_scale = scale == s.scale;
+        let to_scale = s.scale;
+        let iv = interval as i64;
         for (i, v) in vals.enumerate() {
             if v == MISSING || v == i32::MIN as i64 {
                 continue;
             }
-            let t = start.saturating_add((i as i64).saturating_mul(interval as i64));
-            if t < rstart {
+            let t = start.saturating_add((i as i64).saturating_mul(iv));
+            if t < rstart || t >= end {
                 continue;
             }
             let Some(off) = t.checked_sub(rstart) else { continue };
@@ -677,7 +776,7 @@ impl QueryResult {
             if b >= nb {
                 continue;
             }
-            s.aggs[b as usize].add_raw(rescale(v, scale, s.scale));
+            s.aggs[b as usize].add_raw(if same_scale { v } else { rescale(v, scale, to_scale) });
         }
     }
 }
@@ -692,24 +791,81 @@ pub fn pick_tier(tiers: &Tiers, start: i64, step: u32, now: i64) -> Tier {
     all.iter().find(|t| start >= now - t.retention).copied().unwrap_or(tiers.m15)
 }
 
+/// Read a chunk into a reusable buffer (failing if > 256 MiB).
+fn read_chunk_into(dir: &Path, start: i64, buf: &mut Vec<u8>) -> io::Result<()> {
+    use std::io::Read;
+    const MAX: usize = 256 << 20;
+    let mut f = std::fs::File::open(dir.join(chunk_name(start)))?;
+    buf.clear();
+    let n = (&mut f).take(MAX as u64 + 1).read_to_end(buf)?;
+    if n > MAX {
+        return Err(io::Error::other("file too large"));
+    }
+    Ok(())
+}
+
 /// Fill `res` from the chunk files of `tier` under root.
 pub fn query_files(root: &Path, tier: &Tier, res: &mut QueryResult) {
+    if res.nb == 0 || res.series.is_empty() {
+        return;
+    }
     let dir = tier_dir(root, tier.name);
     let end = res.end();
+    let step = res.step as i64;
     let mut cols = Vec::new();
     let mut u = Vec::new();
+    let mut file_buf = Vec::new();
     for s in list_chunks(&dir) {
         if s >= end || s.saturating_add(tier.chunk_secs as i64) <= res.start {
             continue;
         }
-        let Ok(data) = read_chunk(&dir, s) else { continue };
-        let Ok(mut cr) = ChunkReader::open(&data) else { continue };
+        if read_chunk_into(&dir, s, &mut file_buf).is_err() {
+            continue;
+        }
+        let Ok(mut cr) = ChunkReader::open(&file_buf) else { continue };
         // A CRC-valid header with an absurd start (far from the file name)
         // would overflow the slot times below; it cannot hold real data.
         if !sys::sane_time(cr.start) {
             continue;
         }
         let slots = cr.slots as usize;
+        let iv = cr.interval as i64;
+        // Precompute the exact slot index range [i_start, i_end) that falls in [res.start, end).
+        let iv128 = iv as i128;
+        let i_start = if cr.start >= res.start {
+            0usize
+        } else {
+            let diff = res.start as i128 - cr.start as i128;
+            let k = (diff + iv128 - 1) / iv128;
+            if k >= slots as i128 {
+                continue;
+            }
+            k as usize
+        };
+        let i_end = {
+            let diff = end as i128 - cr.start as i128;
+            if diff <= 0 {
+                continue;
+            }
+            let k = (diff + iv128 - 1) / iv128;
+            (k.min(slots as i128)) as usize
+        };
+        if i_start >= i_end {
+            continue;
+        }
+        // Compute starting bucket and remainder once; advance without division in the inner loop.
+        let t0 = cr.start as i128 + i_start as i128 * iv128;
+        let off0 = t0 - res.start as i128;
+        if off0 < 0 {
+            continue;
+        }
+        let b0 = (off0 / step as i128) as usize;
+        let rem0 = (off0 % step as i128) as i64;
+        if b0 >= res.nb {
+            continue;
+        }
+        let one_to_one = iv == step;
+        let iv_le_step = iv <= step;
         while let Ok(Some(e)) = cr.next_entry() {
             let Some(si) = res.series.iter().position(|r| r.name == e.name.as_ref()) else { continue };
             cols.resize(slots * e.ncols, 0);
@@ -720,28 +876,74 @@ pub fn query_files(root: &Path, tier: &Tier, res: &mut QueryResult) {
             if sr.scale == 0 {
                 sr.scale = e.scale;
             }
-            for i in 0..slots {
-                let t = cr.start + i as i64 * cr.interval as i64;
-                if t < res.start || t >= end {
-                    continue;
-                }
-                let Some(off) = t.checked_sub(res.start) else { continue };
-                let b = (off / res.step as i64) as usize;
-                if b >= res.nb {
-                    continue;
-                }
-                if cr.kind == Kind::Raw {
-                    let v = cols[i];
-                    if v != MISSING {
-                        sr.aggs[b].add_raw(rescale(v, e.scale, sr.scale));
+            let same_scale = e.scale == sr.scale;
+            let to_scale = sr.scale;
+            let aggs = &mut sr.aggs;
+            let nb = res.nb;
+            if cr.kind == Kind::Raw {
+                if one_to_one && same_scale {
+                    let count = (i_end - i_start).min(nb - b0);
+                    for (v, agg) in cols[i_start..i_start + count].iter().zip(&mut aggs[b0..b0 + count]) {
+                        if *v != MISSING {
+                            agg.add_raw(*v);
+                        }
                     }
                 } else {
-                    let n = cols[COL_N * slots + i];
-                    if n == MISSING || n <= 0 {
-                        continue;
+                    let mut b = b0;
+                    let mut rem = rem0;
+                    for &v in &cols[i_start..i_end] {
+                        if b >= nb {
+                            break;
+                        }
+                        if v != MISSING {
+                            aggs[b].add_raw(if same_scale { v } else { rescale(v, e.scale, to_scale) });
+                        }
+                        rem += iv;
+                        if rem >= step {
+                            if iv_le_step {
+                                rem -= step;
+                                b += 1;
+                            } else {
+                                b += (rem / step) as usize;
+                                rem %= step;
+                            }
+                        }
                     }
-                    let r = |c: usize| rescale(cols[c * slots + i], e.scale, sr.scale);
-                    sr.aggs[b].add_rollup(n, r(COL_MIN), r(COL_AVG), r(COL_MAX));
+                }
+            } else {
+                let cn = &cols[COL_N * slots..];
+                let cmin = &cols[COL_MIN * slots..];
+                let cavg = &cols[COL_AVG * slots..];
+                let cmax = &cols[COL_MAX * slots..];
+                let mut b = b0;
+                let mut rem = rem0;
+                for i in i_start..i_end {
+                    if b >= nb {
+                        break;
+                    }
+                    let n = cn[i];
+                    if n != MISSING && n > 0 {
+                        if same_scale {
+                            aggs[b].add_rollup(n, cmin[i], cavg[i], cmax[i]);
+                        } else {
+                            aggs[b].add_rollup(
+                                n,
+                                rescale(cmin[i], e.scale, to_scale),
+                                rescale(cavg[i], e.scale, to_scale),
+                                rescale(cmax[i], e.scale, to_scale),
+                            );
+                        }
+                    }
+                    rem += iv;
+                    if rem >= step {
+                        if iv_le_step {
+                            rem -= step;
+                            b += 1;
+                        } else {
+                            b += (rem / step) as usize;
+                            rem %= step;
+                        }
+                    }
                 }
             }
         }

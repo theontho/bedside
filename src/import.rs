@@ -87,9 +87,41 @@ fn zig_int(s: &str, lo: i128, hi: i128) -> io::Result<i128> {
     Ok(v)
 }
 
+/// Fast path for parsing an `i64` with Zig's rules (optional sign, digits,
+/// underscores between digits). Falls back to `zig_int` on edge cases so error
+/// precedence (Overflow vs InvalidCharacter) stays identical.
+#[inline]
+fn zig_i64(s: &str) -> io::Result<i64> {
+    let b = s.as_bytes();
+    if !b.is_empty() && b.len() <= 18 {
+        let (neg, start) = match b[0] {
+            b'-' => (true, 1usize),
+            b'+' => (false, 1usize),
+            _ => (false, 0usize),
+        };
+        if start < b.len() {
+            let mut v = 0i64;
+            let mut ok = true;
+            for &c in &b[start..] {
+                if c.is_ascii_digit() {
+                    v = v * 10 + (c - b'0') as i64;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Ok(if neg { -v } else { v });
+            }
+        }
+    }
+    zig_int(s, i64::MIN.into(), i64::MAX.into()).map(|v| v as i64)
+}
+
 fn parse_table(text: &str, archive: bool) -> io::Result<Table> {
     let mut t = Table::default();
     let mut lines = text.split('\n');
+    let mut row_buf = [0i64; 512];
     while let Some(line) = lines.next() {
         if line.is_empty() {
             continue;
@@ -117,7 +149,7 @@ fn parse_table(text: &str, archive: bool) -> io::Result<Table> {
                                 if field.is_empty() {
                                     col.push(MISSING);
                                 } else {
-                                    let d = zig_int(field, i64::MIN.into(), i64::MAX.into())? as i64;
+                                    let d = zig_i64(field)?;
                                     prev = prev.checked_add(d).ok_or(Corrupt)?;
                                     col.push(prev);
                                 }
@@ -137,25 +169,31 @@ fn parse_table(text: &str, archive: bool) -> io::Result<Table> {
         }
         // live CSV row; a torn last line has the wrong field count
         let Some(seg) = t.segments.last_mut() else { continue };
-        // at most 512 fields, as the Zig twin's row buffer
-        let vals: Option<Vec<i64>> = line
-            .split(',')
-            .enumerate()
-            .map(|(i, f)| {
-                if i >= 512 {
-                    None
-                } else if f.is_empty() {
-                    Some(MISSING)
-                } else {
-                    zig_int(f, i64::MIN.into(), i64::MAX.into()).ok().map(|v| v as i64)
-                }
-            })
-            .collect();
-        let Some(vals) = vals else { continue };
-        if vals.len() != seg.specs.len() || vals[0] == MISSING {
+        let ncols = seg.specs.len();
+        if ncols == 0 || ncols > 512 {
             continue;
         }
-        for (col, v) in seg.cols.iter_mut().zip(vals) {
+        let mut count = 0usize;
+        let mut ok = true;
+        for f in line.split(',') {
+            if count >= ncols {
+                ok = false;
+                break;
+            }
+            if f.is_empty() {
+                row_buf[count] = MISSING;
+            } else if let Ok(v) = zig_i64(f) {
+                row_buf[count] = v;
+            } else {
+                ok = false;
+                break;
+            }
+            count += 1;
+        }
+        if !ok || count != ncols || row_buf[0] == MISSING {
+            continue;
+        }
+        for (col, &v) in seg.cols.iter_mut().zip(&row_buf[..ncols]) {
             col.push(v);
         }
     }
@@ -713,10 +751,14 @@ impl Lzma {
             return None;
         }
         let from = dict.len() - dist;
-        dict.reserve(len);
-        for i in 0..len {
-            let b = dict[from + i];
-            dict.push(b);
+        if dist >= len {
+            dict.extend_from_within(from..from + len);
+        } else {
+            dict.reserve(len);
+            for i in 0..len {
+                let b = dict[from + i];
+                dict.push(b);
+            }
         }
         Some(())
     }
@@ -811,10 +853,10 @@ impl Lzma {
         Some(result)
     }
 }
-/// CRC-64/XZ (ECMA-182, reflected), the xz block check 0x04.
+/// CRC-64/XZ (ECMA-182, reflected), the xz block check 0x04 (slice-by-4).
 fn crc64(data: &[u8]) -> u64 {
-    const fn table() -> [u64; 256] {
-        let mut t = [0u64; 256];
+    const fn tables() -> [[u64; 256]; 4] {
+        let mut t = [[0u64; 256]; 4];
         let mut i = 0;
         while i < 256 {
             let mut c = i as u64;
@@ -823,15 +865,34 @@ fn crc64(data: &[u8]) -> u64 {
                 c = if c & 1 != 0 { 0xC96C_5795_D787_0F42 ^ (c >> 1) } else { c >> 1 };
                 k += 1;
             }
-            t[i] = c;
+            t[0][i] = c;
             i += 1;
+        }
+        let mut s = 1;
+        while s < 4 {
+            let mut i = 0;
+            while i < 256 {
+                let c = t[s - 1][i];
+                t[s][i] = (c >> 8) ^ t[0][(c & 0xff) as usize];
+                i += 1;
+            }
+            s += 1;
         }
         t
     }
-    static T: [u64; 256] = table();
+    static T: [[u64; 256]; 4] = tables();
     let mut c = !0u64;
-    for &b in data {
-        c = T[((c ^ b as u64) & 0xff) as usize] ^ (c >> 8);
+    let (chunks, rem) = data.as_chunks::<4>();
+    for &ch in chunks {
+        let w = (c as u32) ^ u32::from_le_bytes(ch);
+        c = (c >> 32)
+            ^ T[3][(w & 0xff) as usize]
+            ^ T[2][((w >> 8) & 0xff) as usize]
+            ^ T[1][((w >> 16) & 0xff) as usize]
+            ^ T[0][(w >> 24) as usize];
+    }
+    for &b in rem {
+        c = T[0][((c ^ b as u64) & 0xff) as usize] ^ (c >> 8);
     }
     !c
 }
@@ -975,6 +1036,8 @@ fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut
     let mut cursor = vec![0usize; segs.len()];
     let raw_dir = store::tier_dir(&cfg.data_dir, "raw");
     sys::mkdirp(&raw_dir)?;
+    let rollup_tiers = cfg.tiers.rollups();
+    let mut accums = [store::RollupAccum::new(rollup_tiers[0]), store::RollupAccum::new(rollup_tiers[1])];
     let mut h = lo - lo.rem_euclid(3600);
     // never the current hour
     while h <= hi && h + 3600 <= now - now.rem_euclid(3600) {
@@ -1029,16 +1092,22 @@ fn import_raw(cfg: &Config, scratch: &mut Scratch, t: &Table, now: i64, st: &mut
                 batch.write(&raw_dir, &store::chunk_name(h), &w.finish())?;
                 st.raw_chunks += 1;
             }
-            for tier in cfg.tiers.rollups() {
+            for (ti, tier) in rollup_tiers.iter().enumerate() {
                 if h + 3600 > now - tier.retention {
-                    store::rollup_into(scratch, &cfg.data_dir, &tier, h, iv as u32, &series, Some(batch))?;
+                    accums[ti].add_hour(scratch, &cfg.data_dir, h, iv as u32, &series, Some(batch))?;
                 }
             }
             if batch.pending.len() >= store::Batch::LIMIT {
+                for a in &mut accums {
+                    a.flush(scratch, &cfg.data_dir, Some(batch))?;
+                }
                 batch.flush()?;
             }
         }
         h += 3600;
+    }
+    for a in &mut accums {
+        a.flush(scratch, &cfg.data_dir, Some(batch))?;
     }
     Ok(())
 }

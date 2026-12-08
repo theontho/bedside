@@ -221,12 +221,11 @@ impl Client {
     /// Read what the socket has, keeping at most one full request frame
     /// buffered beyond what has been answered. While the unread output is
     /// over `MAX_OUT` nothing is read (back-pressure).
-    fn read_input(&mut self) {
-        let mut buf = [0u8; 16384];
+    fn read_input(&mut self, buf: &mut [u8]) {
         if self.closing {
             // drop whatever else it sent; EOF ends it
             loop {
-                match self.stream.read(&mut buf) {
+                match self.stream.read(buf) {
                     Ok(0) => {
                         self.dead = true;
                         return;
@@ -404,6 +403,11 @@ pub struct Daemon<'a> {
     tokens: Option<auth::Tokens>,
     limiter: auth::Limiter,
     tokens_check_ns: u64,
+    /// reusable scratch buffers (avoids per-tick / per-request allocations)
+    dir_buf: Vec<u8>,
+    live_buf: Vec<u8>,
+    text_buf: String,
+    read_buf: Vec<u8>,
 }
 
 /// The auth mode and tokens for `cfg`: `[api] auth` if set, else required
@@ -483,6 +487,10 @@ impl<'a> Daemon<'a> {
             tokens,
             limiter: auth::Limiter::default(),
             tokens_check_ns: 0,
+            dir_buf: Vec::new(),
+            live_buf: Vec::new(),
+            text_buf: String::new(),
+            read_buf: vec![0u8; 16384],
         })
     }
 
@@ -712,8 +720,10 @@ impl<'a> Daemon<'a> {
         }
         // live stream
         let generation = self.reg.generation;
-        let mut dir = Vec::new();
-        let mut live = Vec::new();
+        let mut dir = std::mem::take(&mut self.dir_buf);
+        let mut live = std::mem::take(&mut self.live_buf);
+        dir.clear();
+        live.clear();
         for i in 0..self.clients.len() {
             if !self.clients[i].subscribed || self.clients[i].dead {
                 continue;
@@ -737,6 +747,8 @@ impl<'a> Daemon<'a> {
             c.out.extend_from_slice(&live);
             c.flush();
         }
+        self.dir_buf = dir;
+        self.live_buf = live;
         self.clients.retain(|c| !c.dead);
         Ok(())
     }
@@ -763,15 +775,17 @@ impl<'a> Daemon<'a> {
     }
 
     fn read_client(&mut self, i: usize) {
+        let mut rbuf = std::mem::take(&mut self.read_buf);
         while !self.clients[i].dead {
             let before = self.clients[i].inbuf.len();
-            self.clients[i].read_input();
+            self.clients[i].read_input(&mut rbuf);
             self.answer(i);
             // stop when the socket had nothing new or output is over the cap
             if self.clients[i].inbuf.len() == before || self.clients[i].pending() > MAX_OUT {
                 break;
             }
         }
+        self.read_buf = rbuf;
     }
 
     /// Answer buffered requests while the client's unread output allows.
@@ -787,7 +801,11 @@ impl<'a> Daemon<'a> {
             let c = &mut self.clients[i];
             c.out = out;
             c.inbuf = inbuf;
-            c.inbuf.drain(..size);
+            if size == c.inbuf.len() {
+                c.inbuf.clear();
+            } else {
+                c.inbuf.drain(..size);
+            }
             c.active_ns = sys::mono_ns();
         }
         self.clients[i].flush();
@@ -830,9 +848,11 @@ impl<'a> Daemon<'a> {
             _ => !tcp,
         };
         let at = proto::begin(out, resp::PROCS);
-        let mut s = String::new();
+        let mut s = std::mem::take(&mut self.text_buf);
+        s.clear();
         self.procs.write(&mut s, procs::Opts { key, n: (n as usize).max(1), args });
         out.extend_from_slice(s.as_bytes());
+        self.text_buf = s;
         proto::end(out, at);
     }
 
@@ -967,12 +987,14 @@ impl<'a> Daemon<'a> {
             req::JOBS => {
                 let since = Reader::new(payload).i64le().unwrap_or(0);
                 let at = proto::begin(out, resp::JOBS);
-                let mut s = String::new();
+                let mut s = std::mem::take(&mut self.text_buf);
+                s.clear();
                 match &self.jobs {
                     Some(j) => j.write_json(&mut s, since),
                     None => s.push_str("{\"live\":[],\"done\":[]}"),
                 }
                 out.extend_from_slice(s.as_bytes());
+                self.text_buf = s;
                 proto::end(out, at);
             }
             req::JOB_SERIES => {
@@ -997,16 +1019,22 @@ impl<'a> Daemon<'a> {
                     };
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
                 let at = proto::begin(out, resp::AGENTS);
-                let mut s = String::new();
+                let mut s = std::mem::take(&mut self.text_buf);
+                s.clear();
                 a.write_json(&mut s, sys::now(), since, details);
                 out.extend_from_slice(s.as_bytes());
+                self.text_buf = s;
                 proto::end(out, at);
             }
             req::SENSORS => {
+                use std::fmt::Write as _;
                 let at = proto::begin(out, resp::SENSORS);
-                let mut s = format!("t={}\n\n", self.sample.t);
+                let mut s = std::mem::take(&mut self.text_buf);
+                s.clear();
+                let _ = write!(s, "t={}\n\n", self.sample.t);
                 self.col.sensor_list(&self.reg, &self.sample, &mut s);
                 out.extend_from_slice(s.as_bytes());
+                self.text_buf = s;
                 proto::end(out, at);
             }
             _ => return Err("UnknownRequest"),
@@ -1356,13 +1384,14 @@ mod tests {
             frame[4] = b'i';
             let mut sent = 0;
             let mut got = None;
+            let mut rbuf = [0u8; 16384];
             while !cl.dead && got.is_none() {
-                if sent < frame.len() {
-                    if let Ok(n) = a.write(&frame[sent..]) {
-                        sent += n;
-                    }
+                if sent < frame.len()
+                    && let Ok(n) = a.write(&frame[sent..])
+                {
+                    sent += n;
                 }
-                cl.read_input();
+                cl.read_input(&mut rbuf);
                 got = cl.next_frame();
             }
             if len == MAX_REQ {
@@ -1390,7 +1419,8 @@ mod tests {
         cl.out.resize(answer_len, b'R');
         // a second request is already buffered
         a.write_all(b"\x01\x00\x00\x00i").unwrap();
-        cl.read_input();
+        let mut rbuf = [0u8; 16384];
+        cl.read_input(&mut rbuf);
         cl.flush();
         assert!(!cl.dead);
         assert!(cl.pending() > MAX_OUT);
@@ -1406,7 +1436,7 @@ mod tests {
             cl.flush();
             assert!(!cl.dead);
         }
-        cl.read_input();
+        cl.read_input(&mut rbuf);
         assert_eq!(cl.next_frame(), Some(5));
         // past the hard cap (a client that never reads) it is dropped
         let n = cl.out.len() + MAX_OUT_HARD + (4 << 20);

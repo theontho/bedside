@@ -191,6 +191,7 @@ unsafe extern "C" {
     /// Nonzero when both refer to the same kernel object.
     pub safe fn IOObjectIsEqualTo(a: io_object_t, b: io_object_t) -> c_int;
     pub fn IORegistryEntryCreateCFProperty(e: io_object_t, key: CFTypeRef, alloc: *const c_void, opts: u32) -> CFTypeRef;
+    pub fn IORegistryEntryCreateCFProperties(e: io_object_t, props: *mut CFTypeRef, alloc: *const c_void, opts: u32) -> kern_return_t;
     pub fn IORegistryEntrySearchCFProperty(
         e: io_object_t,
         plane: *const c_char,

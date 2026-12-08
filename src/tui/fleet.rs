@@ -80,6 +80,8 @@ pub struct FHost {
     top_name: String,
     top_cpu: Option<f64>,
     top_req_ns: u64,
+    /// reusable buffer for incoming frames (avoids per-frame Vec allocation)
+    frame_buf: Vec<u8>,
 }
 
 impl FHost {
@@ -338,6 +340,7 @@ impl Fleet {
                 top_name: String::new(),
                 top_cpu: None,
                 top_req_ns: 0,
+                frame_buf: Vec::new(),
             })
             .collect();
         Fleet { hosts, fd_host: Vec::new(), open: false, extra, scroll: 0, grid: Grid::default() }
@@ -566,15 +569,16 @@ impl Fleet {
 // ---------------------------------------------------------------- frames
 
 fn drain(h: &mut FHost) {
-    loop {
-        let Some(cn) = h.conn.as_mut() else { return };
-        let Ok(Some((ty, p))) = cn.poll_frame() else { return };
+    let mut p = std::mem::take(&mut h.frame_buf);
+    while let Some(cn) = h.conn.as_mut() {
+        let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
         if let Some(hs) = h.hs.as_mut() {
             let mut out = Vec::new();
             match hs.on_frame(ty, &p, &mut out) {
                 Ok(None) => {
                     if !out.is_empty() && cn.send(&out).is_err() {
-                        return h.lost();
+                        h.lost();
+                        break;
                     }
                 }
                 Ok(Some(_)) => {
@@ -582,11 +586,15 @@ fn drain(h: &mut FHost) {
                     proto::simple(&mut out, proto::req::INFO);
                     proto::simple(&mut out, proto::req::SUBSCRIBE);
                     if cn.send(&out).is_err() {
-                        return h.lost();
+                        h.lost();
+                        break;
                     }
                     h.state = HostState::Live;
                 }
-                Err(_) => return h.auth_failed(),
+                Err(_) => {
+                    h.auth_failed();
+                    break;
+                }
             }
             continue;
         }
@@ -616,6 +624,7 @@ fn drain(h: &mut FHost) {
             _ => {}
         }
     }
+    h.frame_buf = p;
 }
 
 /// Ask for the last few minutes so the histories start full (the answer

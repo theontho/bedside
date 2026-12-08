@@ -190,8 +190,41 @@ fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
     at(v, path).and_then(Value::as_str).unwrap_or("")
 }
 
+/// Fast byte-substring search anchored on `pat[1]` via `libc::memchr`
+/// (JSON key/type tokens start with `'"'`, which is dense in JSON).
+#[inline]
 fn has(line: &[u8], pat: &[u8]) -> bool {
-    line.windows(pat.len()).any(|w| w == pat)
+    let plen = pat.len();
+    if plen == 0 {
+        return true;
+    }
+    if line.len() < plen {
+        return false;
+    }
+    if plen == 1 {
+        // SAFETY: line.as_ptr() is valid for line.len() bytes.
+        return !unsafe { libc::memchr(line.as_ptr().cast(), pat[0] as libc::c_int, line.len()) }.is_null();
+    }
+    let needle = pat[1] as libc::c_int;
+    let first = pat[0];
+    let last = pat[plen - 1];
+    let limit = line.len() - plen + 2;
+    let mut off = 1usize;
+    while off < limit {
+        let rem = limit - off;
+        // SAFETY: line[off..off + rem] is within bounds of line.
+        let p = unsafe { libc::memchr(line.as_ptr().add(off).cast(), needle, rem) };
+        if p.is_null() {
+            return false;
+        }
+        let idx = p as usize - line.as_ptr() as usize;
+        let start = idx - 1;
+        if line[start] == first && line[start + plen - 1] == last && &line[start..start + plen] == pat {
+            return true;
+        }
+        off = idx + 1;
+    }
+    false
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date.
@@ -412,10 +445,7 @@ fn claude_meta(v: &Value, ctx: &mut Ctx) {
 /// repeated event adds nothing), with `last_token_usage` when the total
 /// goes backwards.
 fn codex(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
-    let meta = has(line, b"\"session_meta\"");
-    let turn = has(line, b"\"turn_context\"");
-    let tc = has(line, b"\"token_count\"");
-    if !meta && !turn && !tc {
+    if !has(line, b"\"token_count\"") && !has(line, b"\"turn_context\"") && !has(line, b"\"session_meta\"") {
         return;
     }
     let Some(v) = parse(line) else { return };
@@ -488,10 +518,7 @@ fn codex(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
 /// Pi (and oh-my-pi): `~/.pi/agent/sessions/<cwd-slug>/*.jsonl`; assistant
 /// `message` lines carry `usage` with the cost Pi computed.
 fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
-    let session = has(line, b"\"session\"");
-    let usage = has(line, b"\"usage\"");
-    let change = has(line, b"\"model_change\"");
-    if !session && !usage && !change {
+    if !has(line, b"\"usage\"") && !has(line, b"\"session\"") && !has(line, b"\"model_change\"") {
         return;
     }
     let Some(v) = parse(line) else { return };
@@ -529,10 +556,7 @@ fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
 /// GitHub Copilot CLI: `~/.copilot/session-state/<session>/events.jsonl`.
 /// Copilot bills in premium requests, not dollars: no cost.
 fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
-    let start = has(line, b"\"session.start\"");
-    let rec = has(line, b"\"session.usage_record\"");
-    let change = has(line, b"\"session.model_change\"");
-    if !start && !rec && !change {
+    if !has(line, b"\"session.usage_record\"") && !has(line, b"\"session.start\"") && !has(line, b"\"session.model_change\"") {
         return;
     }
     let Some(v) = parse(line) else { return };
@@ -877,6 +901,26 @@ mod tests {
         let derived = |via: &str| format!(r#"{{"type":"derived-from","v":1,"sessionId":"a","sessions":[{{"type":"claude_code_session","id":"p","via":"{via}"}},{{"type":"claude_code_session","id":"a","via":"compact"}}]}}"#);
         for (via, foreign) in [("background", true), ("clear", false), ("subprocess", false)] {
             assert_eq!(run(Kind::Claude, &[&derived(via)]).0.foreign, foreign, "{via}");
+        }
+    }
+
+    #[test]
+    fn fast_has_matches_windows_search() {
+        for (hay, pat, want) in [
+            (b"" as &[u8], b"" as &[u8], true),
+            (b"abc", b"", true),
+            (b"", b"a", false),
+            (b"a", b"a", true),
+            (b"abc", b"c", true),
+            (b"abc", b"d", false),
+            (b"\"usage\"", b"\"usage\"", true),
+            (b"x\"usage\"", b"\"usage\"", true),
+            (b"\"usage\"x", b"\"usage\"", true),
+            (b"\"usagx\" \"usage\"", b"\"usage\"", true),
+            (b"\"usag\" \"usagx\"", b"\"usage\"", false),
+            (b"u", b"\"usage\"", false),
+        ] {
+            assert_eq!(has(hay, pat), want, "hay={hay:?} pat={pat:?}");
         }
     }
 }

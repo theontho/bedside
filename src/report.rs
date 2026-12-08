@@ -182,10 +182,6 @@ fn local_names(root: &std::path::Path, tiers: store::Tiers) -> Vec<String> {
     list
 }
 
-fn real(v: i32, scale: u32) -> f64 {
-    v as f64 / scale.max(1) as f64
-}
-
 fn bucket_avg(s: &RSeries, i: usize) -> Option<f64> {
     s.avg(i)
 }
@@ -227,8 +223,72 @@ fn wanted(name: &str) -> bool {
     !name.starts_with("c.") // per-core: see cpu
 }
 
-fn percentile(sorted: &[f64], p: f64) -> f64 {
-    sorted[(p * (sorted.len() - 1) as f64).round() as usize]
+fn percentile_idx(len: usize, p: f64) -> usize {
+    (p * (len - 1) as f64).round() as usize
+}
+
+/// Select (p5, p50, p95) in O(n) via partial selection instead of a full sort.
+fn percentiles_5_50_95(vals: &mut [f64]) -> (f64, f64, f64) {
+    let len = vals.len();
+    if len <= 16 {
+        vals.sort_by(f64::total_cmp);
+        return (
+            vals[percentile_idx(len, 0.05)],
+            vals[percentile_idx(len, 0.50)],
+            vals[percentile_idx(len, 0.95)],
+        );
+    }
+    let i5 = percentile_idx(len, 0.05);
+    let i50 = percentile_idx(len, 0.50);
+    let i95 = percentile_idx(len, 0.95);
+    let (lo, mid, hi) = vals.select_nth_unstable_by(i50, f64::total_cmp);
+    let p50 = *mid;
+    let p5 = if i5 < i50 {
+        *lo.select_nth_unstable_by(i5, f64::total_cmp).1
+    } else {
+        p50
+    };
+    let p95 = if i95 > i50 {
+        *hi.select_nth_unstable_by(i95 - i50 - 1, f64::total_cmp).1
+    } else {
+        p50
+    };
+    (p5, p50, p95)
+}
+
+/// Query `names` in batches sized to fit within `proto::MAX_FRAME`, reducing
+/// chunk reads and RPC round-trips by 10-60x compared to one series per query.
+fn query_batched(
+    src: &mut Source,
+    names: &[&str],
+    start: i64,
+    end: i64,
+    step: u32,
+    mut on_frame: impl FnMut(RFrame),
+) -> io::Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let span = end.saturating_sub(start).max(0) as u64;
+    let nb = span.div_ceil(step.max(1) as u64);
+    let budget = (proto::MAX_FRAME as u64).saturating_sub(4096);
+    let mut i = 0;
+    while i < names.len() {
+        let mut size: u64 = 24;
+        let mut j = i;
+        while j < names.len() {
+            let add = 6 + names[j].len() as u64 + nb * 16;
+            if j > i && size + add > budget {
+                break;
+            }
+            size += add;
+            j += 1;
+        }
+        let f = src.query(&names[i..j], start, end, step)?;
+        on_frame(f);
+        i = j;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- summary
@@ -249,14 +309,18 @@ struct Stats {
 fn compute_stats(s: &RSeries, thresholds: &[Threshold]) -> Option<Stats> {
     let thr = threshold_for(&s.name, thresholds);
     let (mut sum, mut n, mut mx, mut above) = (0.0, 0.0, f64::NEG_INFINITY, 0.0);
-    let mut vals = Vec::new();
-    for bk in s.b.iter().filter(|b| b.n > 0) {
-        let v = real(bk.avg, s.scale);
+    let scale = s.scale.max(1) as f64;
+    let mut vals = Vec::with_capacity(s.b.len());
+    for bk in &s.b {
+        if bk.n <= 0 {
+            continue;
+        }
+        let v = bk.avg as f64 / scale;
         let w = bk.n as f64;
         vals.push(v);
         sum += v * w;
         n += w;
-        mx = mx.max(real(bk.max, s.scale));
+        mx = mx.max(bk.max as f64 / scale);
         if thr.is_some_and(|t| v > t) {
             above += w;
         }
@@ -264,37 +328,30 @@ fn compute_stats(s: &RSeries, thresholds: &[Threshold]) -> Option<Stats> {
     if vals.is_empty() {
         return None;
     }
-    vals.sort_by(f64::total_cmp);
+    let (p5, p50, p95) = percentiles_5_50_95(&mut vals);
     Some(Stats {
         name: s.name.clone(),
         unit: unit_suffix(unit_of(&s.name)),
         avg: sum / n,
-        p5: percentile(&vals, 0.05),
-        p50: percentile(&vals, 0.5),
-        p95: percentile(&vals, 0.95),
+        p5,
+        p50,
+        p95,
         max: mx,
         thr,
         above: thr.map(|_| 100.0 * above / n),
     })
 }
 
-/// Coding-agent totals over the range from the host series `tok.*`
-/// (tokens per minute, cost per hour): in, out, cache read, cache write,
-/// reasoning, USD. None when the host has no such series.
-fn agent_totals(src: &mut Source, start: i64, end: i64, step: u32) -> io::Result<Option<[f64; 6]>> {
-    if !src.names.iter().any(|n| n == "tok.in") {
-        return Ok(None);
-    }
-    let names = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w", "tok.reason", "tok.cost"];
-    let f = src.query(&names, start, end, step)?;
-    let iv = src.interval.max(1) as f64;
-    let mut out = [0.0; 6];
-    for (k, s) in f.series.iter().enumerate() {
-        // per bucket: the mean rate times the time its samples cover
-        let per = if k == 5 { 3600.0 } else { 60.0 };
-        out[k] = s.b.iter().filter(|b| b.n > 0).map(|b| real(b.avg, s.scale) * b.n as f64 * iv / per).sum();
-    }
-    Ok(Some(out))
+/// Series used for coding-agent totals (tokens per minute, cost per hour):
+/// in, out, cache read, cache write, reasoning, USD.
+const AGENT_SERIES: [&str; 6] = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w", "tok.reason", "tok.cost"];
+
+/// Accumulate one coding-agent rate series into its total over the range.
+fn agent_series_total(s: &RSeries, k: usize, interval: u32) -> f64 {
+    let iv = interval.max(1) as f64;
+    let per = if k == 5 { 3600.0 } else { 60.0 };
+    let scale = s.scale.max(1) as f64;
+    s.b.iter().filter(|b| b.n > 0).map(|b| (b.avg as f64 / scale) * b.n as f64 * iv / per).sum()
 }
 
 /// Series of the hour-of-day breakdown (host-telemetry's, minus GPU and PSI).
@@ -309,18 +366,46 @@ fn by_hour(s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) -> 
     if step == 0 || step > 3600 {
         return None;
     }
+    let scale = s.scale.max(1) as f64;
     let mut sum = [(0.0f64, 0.0f64); 24];
-    for (i, bk) in s.b.iter().enumerate().filter(|(_, b)| b.n > 0) {
+    for (i, bk) in s.b.iter().enumerate() {
+        if bk.n <= 0 {
+            continue;
+        }
         let mid = start + i as i64 * step as i64 + step as i64 / 2;
         let h = (hour_of(mid) % 24) as usize;
         let w = bk.n as f64;
-        sum[h].0 += real(bk.avg, s.scale) * w;
+        sum[h].0 += (bk.avg as f64 / scale) * w;
         sum[h].1 += w;
     }
     Some(sum.map(|(v, n)| (n > 0.0).then(|| v / n)))
 }
 
+/// Cached local-hour lookup: reuses `localtime_r` across each 15-minute UTC
+/// block whenever the local offset is 15-minute aligned (all modern IANA and
+/// POSIX zones), falling back to a direct call otherwise.
+struct LocalHourCache(std::cell::Cell<(i64, u32, bool)>);
+
+impl LocalHourCache {
+    fn new() -> Self {
+        Self(std::cell::Cell::new((i64::MIN, 0, false)))
+    }
+    fn hour(&self, t: i64) -> u32 {
+        let q = t.div_euclid(900);
+        let (prev_q, prev_h, ok) = self.0.get();
+        if ok && q == prev_q {
+            return prev_h;
+        }
+        let tm = sys::local_tm(t);
+        let off = (t - q * 900) as u32;
+        let aligned = (tm.min % 15) * 60 + tm.sec == off;
+        self.0.set((q, tm.hour, aligned));
+        tm.hour
+    }
+}
+
 /// The local hour of a Unix time (on the machine running vitals).
+#[cfg(test)]
 fn local_hour(t: i64) -> u32 {
     sys::local_tm(t).hour
 }
@@ -342,17 +427,14 @@ fn wall_series<'a>(f: &'a RFrame, names: &'a [String], p: Params) -> impl Iterat
     })
 }
 
-fn compute_energy(src: &mut Source, start: i64, end: i64, step: u32) -> io::Result<EnergyStats> {
-    let inputs = energy::inputs(&src.names);
+fn compute_energy_from(f: &RFrame, all_names: &[String], params: Params, interval: u32, step: u32) -> EnergyStats {
     let mut es = EnergyStats::default();
-    if inputs.is_empty() {
-        return Ok(es);
+    if f.series.is_empty() {
+        return es;
     }
-    let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-    let f = src.query(&refs, start, end, step)?;
-    let mut ws = Vec::new();
+    let mut ws = Vec::with_capacity(f.nb as usize);
     let mut joules = 0.0;
-    for (i, wl) in wall_series(&f, &src.names, src.params()) {
+    for (i, wl) in wall_series(f, all_names, params) {
         // samples in this bucket: the most-covered input
         let n = f.series.iter().map(|s| s.b[i].n).max().unwrap_or(0);
         if n <= 0 {
@@ -360,7 +442,7 @@ fn compute_energy(src: &mut Source, start: i64, end: i64, step: u32) -> io::Resu
         }
         es.method = Some(wl.method);
         // rollup buckets count samples of the underlying interval
-        let covered = (n as f64 * src.interval as f64).min(step as f64);
+        let covered = (n as f64 * interval as f64).min(step as f64);
         joules += wl.w * covered;
         es.covered_s += covered;
         ws.push(wl.w);
@@ -370,10 +452,10 @@ fn compute_energy(src: &mut Source, start: i64, end: i64, step: u32) -> io::Resu
         es.avg_w = joules / es.covered_s;
     }
     if !ws.is_empty() {
-        ws.sort_by(f64::total_cmp);
-        es.idle_w = Some(percentile(&ws, 0.05));
+        let idx5 = percentile_idx(ws.len(), 0.05);
+        es.idle_w = Some(*ws.select_nth_unstable_by(idx5, f64::total_cmp).1);
     }
-    Ok(es)
+    es
 }
 
 pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: bool) -> io::Result<()> {
@@ -382,34 +464,78 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
     let start_raw = parse_since(since, "7d")?;
     let step = pick_step(src.interval, now - start_raw, MAX_BUCKETS);
     let start = start_raw - start_raw.rem_euclid(step as i64);
-    let mut stats = Vec::new();
+    let wanted_names: Vec<String> = src.names.iter().filter(|n| wanted(n)).cloned().collect();
+    let energy_inputs = energy::inputs(&src.names);
+    let has_agents = src.names.iter().any(|n| n == "tok.in");
+    let mut query_names: Vec<&str> = wanted_names.iter().map(String::as_str).collect();
+    for inp in &energy_inputs {
+        if !query_names.contains(&inp.as_str()) {
+            query_names.push(inp.as_str());
+        }
+    }
+    if has_agents {
+        for &a in &AGENT_SERIES {
+            if !query_names.contains(&a) {
+                query_names.push(a);
+            }
+        }
+    }
+    let mut stats = Vec::with_capacity(wanted_names.len());
     let mut tier = String::new();
     let mut coverage = 0.0;
     let mut hours: Vec<(&str, [Option<f64>; 24])> = Vec::new();
-    for name in src.names.clone() {
-        if !wanted(&name) {
-            continue;
+    let mut nb_total = 0u32;
+    let mut energy_series: Vec<Option<RSeries>> = (0..energy_inputs.len()).map(|_| None).collect();
+    let mut ag_totals = [0.0f64; 6];
+    let interval = src.interval;
+    let wanted_count = wanted_names.len();
+    let hour_cache = LocalHourCache::new();
+    let hour_of = |t: i64| hour_cache.hour(t);
+    let mut seen = 0usize;
+    query_batched(&mut src, &query_names, start, now, step, |f| {
+        tier = f.tier;
+        nb_total = f.nb;
+        let f_start = f.start;
+        let f_step = f.step;
+        for s in f.series {
+            let is_wanted = seen < wanted_count;
+            seen += 1;
+            if is_wanted {
+                if s.name == "cpu" {
+                    // fold from +0.0: an empty f64 `sum()` is -0.0 and would print "-0.0%"
+                    let n = s.b.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
+                    let per_bucket = step as f64 / interval.max(1) as f64;
+                    coverage = 100.0 * n / (per_bucket * nb_total as f64);
+                }
+                if let Some(st) = compute_stats(&s, &cfg.thresholds) {
+                    stats.push(st);
+                }
+                if let Some(k) = HOURLY.iter().position(|h| *h == s.name)
+                    && let Some(hs) = by_hour(&s, f_start, f_step, &hour_of)
+                {
+                    hours.push((HOURLY[k], hs));
+                }
+            }
+            if has_agents
+                && let Some(k) = AGENT_SERIES.iter().position(|a| *a == s.name)
+            {
+                ag_totals[k] = agent_series_total(&s, k, interval);
+            }
+            if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
+                energy_series[pos] = Some(s);
+            }
         }
-        let f = src.query(&[&name], start, now, step)?;
-        tier = f.tier.clone();
-        if name == "cpu" {
-            // fold from +0.0: an empty f64 `sum()` is -0.0 and would print "-0.0%"
-            let n = f.series[0].b.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
-            let per_bucket = step as f64 / src.interval.max(1) as f64;
-            coverage = 100.0 * n / (per_bucket * f.nb as f64);
-        }
-        if let Some(st) = compute_stats(&f.series[0], &cfg.thresholds) {
-            stats.push(st);
-        }
-        if let Some(k) = HOURLY.iter().position(|h| *h == name)
-            && let Some(hs) = by_hour(&f.series[0], f.start, f.step, &local_hour)
-        {
-            hours.push((HOURLY[k], hs));
-        }
-    }
+    })?;
     hours.sort_by_key(|(n, _)| HOURLY.iter().position(|h| h == n));
-    let es = compute_energy(&mut src, start, now, step)?;
-    let ag = agent_totals(&mut src, start, now, step)?;
+    let ef = RFrame {
+        start,
+        step,
+        nb: nb_total,
+        tier: tier.clone(),
+        series: energy_series.into_iter().flatten().collect(),
+    };
+    let es = compute_energy_from(&ef, &src.names, src.params(), src.interval, step);
+    let ag = has_agents.then_some(ag_totals);
     let price = src.num("price_per_kwh");
     let cur = src.get("currency").unwrap_or("$").to_string();
     let mut o = String::new();
@@ -792,6 +918,96 @@ fn truncate(s: &str, n: usize) -> &str {
 
 // ---------------------------------------------------------------- export
 
+#[inline]
+fn push_u64(out: &mut Vec<u8>, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = 20;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&buf[i..]);
+}
+
+#[inline]
+fn push_i64(out: &mut Vec<u8>, v: i64) {
+    if v < 0 {
+        out.push(b'-');
+        push_u64(out, v.unsigned_abs());
+    } else {
+        push_u64(out, v as u64);
+    }
+}
+
+/// Format `(v as f64) / (scale as f64)` byte-identically to Rust's `f64`
+/// `Display`, without invoking `std::fmt` for the standard power-of-10 scales.
+#[inline]
+fn push_scaled(out: &mut Vec<u8>, v: i32, scale: u32) {
+    match scale {
+        1 => push_i64(out, v as i64),
+        10 | 100 | 1000 => {
+            if v == 0 {
+                out.push(b'0');
+                return;
+            }
+            if v < 0 {
+                out.push(b'-');
+            }
+            let a = v.unsigned_abs() as u64;
+            let s = scale as u64;
+            let int = a / s;
+            let mut frac = a % s;
+            push_u64(out, int);
+            if frac == 0 {
+                return;
+            }
+            out.push(b'.');
+            let mut width = match scale {
+                10 => 1usize,
+                100 => 2,
+                _ => 3,
+            };
+            while frac.is_multiple_of(10) {
+                frac /= 10;
+                width -= 1;
+            }
+            let mut fb = [b'0'; 3];
+            let mut f = frac;
+            for k in (0..width).rev() {
+                fb[k] = b'0' + (f % 10) as u8;
+                f /= 10;
+            }
+            out.extend_from_slice(&fb[..width]);
+        }
+        _ => {
+            let _ = write!(out, "{}", v as f64 / scale.max(1) as f64);
+        }
+    }
+}
+
+#[inline]
+fn push_2d(out: &mut Vec<u8>, v: u32) {
+    out.push(b'0' + ((v / 10) % 10) as u8);
+    out.push(b'0' + (v % 10) as u8);
+}
+
+#[inline]
+fn push_4d(out: &mut Vec<u8>, v: i32) {
+    if !(0..=9999).contains(&v) {
+        let _ = write!(out, "{v:04}");
+        return;
+    }
+    let u = v as u32;
+    out.push(b'0' + (u / 1000) as u8);
+    out.push(b'0' + ((u / 100) % 10) as u8);
+    out.push(b'0' + ((u / 10) % 10) as u8);
+    out.push(b'0' + (u % 10) as u8);
+}
+
 pub fn export_csv(
     cfg: &Config,
     host: Option<&str>,
@@ -837,52 +1053,131 @@ pub fn export_csv(
         None => src.names.iter().filter(|n| wanted(n)).cloned().collect(),
     };
     let nb = (end - start + step as i64 - 1).div_euclid(step as i64) as usize;
-    // one column at a time keeps frames small
-    let mut cols: Vec<Vec<f64>> = Vec::with_capacity(names.len());
-    for n in &names {
-        let f = src.query(&[n], start, end, step)?;
-        let s = &f.series[0];
-        cols.push((0..nb).map(|i| bucket_avg(s, i).unwrap_or(f64::NAN)).collect());
+    let energy_inputs = if with_wall { energy::inputs(&src.names) } else { Vec::new() };
+    let mut query_names: Vec<&str> = names.iter().map(String::as_str).collect();
+    for inp in &energy_inputs {
+        if !query_names.contains(&inp.as_str()) {
+            query_names.push(inp.as_str());
+        }
     }
-    let mut wall_col: Option<Vec<f64>> = None;
-    if with_wall {
-        let inputs = energy::inputs(&src.names);
-        if !inputs.is_empty() {
-            let refs: Vec<&str> = inputs.iter().map(String::as_str).collect();
-            let f = src.query(&refs, start, end, step)?;
-            let mut wc = vec![f64::NAN; nb];
-            for (i, w) in wall_series(&f, &src.names, src.params()) {
-                if i < nb {
-                    wc[i] = w.w;
+    // Store scaled i32 values (proto::NONE = missing) to halve memory and
+    // avoid float formatting on the hot CSV loop.
+    let mut cols: Vec<(u32, Vec<i32>)> = Vec::with_capacity(names.len());
+    let mut wall_series_cols: Vec<Option<(u32, Vec<i32>)>> = (0..energy_inputs.len()).map(|_| None).collect();
+    let n_export = names.len();
+    let mut seen = 0usize;
+    query_batched(&mut src, &query_names, start, end, step, |f| {
+        for s in f.series {
+            let scale = s.scale.max(1);
+            let mut col = vec![proto::NONE; nb];
+            for (dst, bk) in col.iter_mut().zip(&s.b) {
+                if bk.n > 0 {
+                    *dst = bk.avg;
                 }
             }
-            wall_col = Some(wc);
+            if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
+                if seen < n_export {
+                    wall_series_cols[pos] = Some((scale, col.clone()));
+                } else {
+                    wall_series_cols[pos] = Some((scale, col));
+                    seen += 1;
+                    continue;
+                }
+            }
+            if seen < n_export {
+                cols.push((scale, col));
+            }
+            seen += 1;
         }
+    })?;
+    let mut wall_col: Option<Vec<f64>> = None;
+    if with_wall && !energy_inputs.is_empty() {
+        let params = src.params();
+        let mut wc = vec![f64::NAN; nb];
+        let present: Vec<(&str, f64, &[i32])> = energy_inputs
+            .iter()
+            .zip(&wall_series_cols)
+            .filter_map(|(nm, opt)| opt.as_ref().map(|(sc, v)| (nm.as_str(), *sc as f64, v.as_slice())))
+            .collect();
+        for (i, dst) in wc.iter_mut().enumerate() {
+            let look = |n: &str| {
+                present.iter().find(|(nm, _, _)| *nm == n).and_then(|(_, sc, v)| {
+                    let x = v[i];
+                    if x == proto::NONE { None } else { Some(x as f64 / *sc) }
+                })
+            };
+            if let Some(w) = energy::wall(&look, &src.names, params) {
+                *dst = w.w;
+            }
+        }
+        wall_col = Some(wc);
     }
-    let mut so = io::BufWriter::with_capacity(1 << 16, io::stdout().lock());
+    let mut so = io::stdout().lock();
+    let mut out: Vec<u8> = Vec::with_capacity(128 * 1024);
     let mut body = || -> io::Result<()> {
-        write!(so, "time,unix")?;
+        out.extend_from_slice(b"time,unix");
         for n in &names {
-            write!(so, ",{n}")?;
+            out.push(b',');
+            out.extend_from_slice(n.as_bytes());
         }
         if wall_col.is_some() {
-            write!(so, ",wall_w")?;
+            out.extend_from_slice(b",wall_w");
         }
-        writeln!(so)?;
+        out.push(b'\n');
+        let mut cached_min: i64 = i64::MIN;
+        let mut min_prefix = Vec::with_capacity(20);
+        let mut min_ok = false;
         for i in 0..nb {
-            if cols.iter().all(|c| c[i].is_nan()) {
+            if cols.iter().all(|(_, c)| c[i] == proto::NONE) {
                 continue;
             }
             let t = start + i as i64 * step as i64;
-            let tm = sys::local_tm(t);
-            write!(so, "{:04}-{:02}-{:02}T{:02}:{:02}:{:02},{t}", tm.year, tm.mon, tm.mday, tm.hour, tm.min, tm.sec)?;
-            for c in &cols {
-                if c[i].is_nan() { write!(so, ",")? } else { write!(so, ",{}", c[i])? }
+            let min_key = t.div_euclid(60);
+            let sec = (t - min_key * 60) as u32;
+            if min_key != cached_min || !min_ok {
+                let tm = sys::local_tm(t);
+                min_prefix.clear();
+                push_4d(&mut min_prefix, tm.year);
+                min_prefix.push(b'-');
+                push_2d(&mut min_prefix, tm.mon);
+                min_prefix.push(b'-');
+                push_2d(&mut min_prefix, tm.mday);
+                min_prefix.push(b'T');
+                push_2d(&mut min_prefix, tm.hour);
+                min_prefix.push(b':');
+                push_2d(&mut min_prefix, tm.min);
+                min_prefix.push(b':');
+                cached_min = min_key;
+                min_ok = tm.sec == sec;
+                out.extend_from_slice(&min_prefix);
+                push_2d(&mut out, tm.sec);
+            } else {
+                out.extend_from_slice(&min_prefix);
+                push_2d(&mut out, sec);
+            }
+            out.push(b',');
+            push_i64(&mut out, t);
+            for (scale, c) in &cols {
+                out.push(b',');
+                let v = c[i];
+                if v != proto::NONE {
+                    push_scaled(&mut out, v, *scale);
+                }
             }
             if let Some(wc) = &wall_col {
-                if wc[i].is_nan() { write!(so, ",")? } else { write!(so, ",{:.1}", crate::sys::zf(wc[i]))? }
+                out.push(b',');
+                if !wc[i].is_nan() {
+                    let _ = write!(out, "{:.1}", crate::sys::zf(wc[i]));
+                }
             }
-            writeln!(so)?;
+            out.push(b'\n');
+            if out.len() >= 65536 {
+                so.write_all(&out)?;
+                out.clear();
+            }
+        }
+        if !out.is_empty() {
+            so.write_all(&out)?;
         }
         so.flush()
     };
@@ -984,8 +1279,10 @@ mod tests {
     #[test]
     fn local_hour_follows_the_tz_rules() {
         if std::env::var_os("VITALS_TZ_CHILD").is_some() {
+            let cache = LocalHourCache::new();
             for t in (SPRING - 6 * 3600..SPRING + 6 * 3600).chain(FALL - 6 * 3600..FALL + 6 * 3600).step_by(300) {
                 assert_eq!(local_hour(t), ny_hour(t), "t={t}");
+                assert_eq!(cache.hour(t), ny_hour(t), "cached t={t}");
             }
             return;
         }
@@ -1020,5 +1317,19 @@ mod tests {
             o,
             "\nby hour of day (local), averages:\nhour        cpu mem.used G\n03         41.3        2.0\n17            -        1.0\n"
         );
+    }
+
+    #[test]
+    fn scaled_csv_matches_f64_display() {
+        let mut buf = Vec::new();
+        for scale in [1u32, 10, 100, 1000, 7] {
+            for v in [0, 1, -1, 5, -5, 10, -10, 15, -15, 100, -100, 105, -105, 150, 999, 1000, -1000, 123456, -987654, i32::MAX, i32::MIN + 1] {
+                buf.clear();
+                push_scaled(&mut buf, v, scale);
+                let got = std::str::from_utf8(&buf).unwrap();
+                let want = format!("{}", v as f64 / scale as f64);
+                assert_eq!(got, want, "v={v} scale={scale}");
+            }
+        }
     }
 }

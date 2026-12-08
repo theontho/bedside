@@ -1029,21 +1029,51 @@ impl Linux {
     }
 
     fn scan_procs(&self, s: &mut Sample) {
-        let Ok(rd) = std::fs::read_dir("/proc") else { return };
+        // SAFETY: literal NUL-terminated path.
+        let dir = unsafe { libc::opendir(c"/proc".as_ptr()) };
+        if dir.is_null() {
+            return;
+        }
+        // SAFETY: dir is a live DIR* from opendir.
+        let dfd = unsafe { libc::dirfd(dir) };
         let mut total = 0i64;
         let mut ag = [0i64; 3];
-        for e in rd.flatten() {
-            let name = e.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let mut path = [0u8; 32];
+        let mut comm_buf = [0u8; 64];
+        loop {
+            // SAFETY: dir is live; readdir returns NULL at end.
+            let ent = unsafe { libc::readdir(dir) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: d_name is NUL-terminated inside dirent.
+            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+            if !name.first().is_some_and(u8::is_ascii_digit) {
                 continue;
             }
             total += 1;
-            let Some(comm) = sys::read_small(format!("/proc/{name}/comm")) else { continue };
-            if let Some(k) = agent_kind(&comm) {
+            if dfd < 0 || name.len() + 6 > path.len() {
+                continue;
+            }
+            path[..name.len()].copy_from_slice(name);
+            path[name.len()..name.len() + 6].copy_from_slice(b"/comm\0");
+            // SAFETY: path is NUL-terminated; dfd is open.
+            let fd = unsafe { libc::openat(dfd, path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                continue;
+            }
+            // SAFETY: comm_buf is valid for its length.
+            let n = unsafe { libc::read(fd, comm_buf.as_mut_ptr().cast(), comm_buf.len()) };
+            unsafe { libc::close(fd) };
+            if n > 0
+                && let Ok(text) = std::str::from_utf8(&comm_buf[..n as usize])
+                && let Some(k) = agent_kind(text.trim())
+            {
                 ag[k] += 1;
             }
         }
+        // SAFETY: dir came from opendir above.
+        unsafe { libc::closedir(dir) };
         s.set(self.id.procs, total);
         for (&id, n) in self.id.ag.iter().zip(ag) {
             s.set(id, n);
