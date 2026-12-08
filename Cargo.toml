@@ -18,9 +18,11 @@ name = "vitals"
 path = "src/main.rs"
 
 [dependencies]
+hmac = { version = "0.13", default-features = false }
 # syscalls the std library does not wrap: poll, flock, pread on /proc, termios,
 # ioctl(TIOCGWINSZ), dlopen/dlsym (NVML, IOReport), madvise, sysctl, getifaddrs, Mach
 libc = "0.2"
+sha2 = { version = "0.11", default-features = false }
 
 [profile.release]
 opt-level = 3
