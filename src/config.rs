@@ -132,7 +132,7 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
     Ok(cfg)
 }
 
-/// The name of Zig's sys.Error for a failed read (src/sys.zig): NotFound,
+/// The name of Zig's sys.Error for a failed read (testlangs/zig/src/sys.zig): NotFound,
 /// Access, or Sys for anything else (a directory, a file over the limit).
 fn zig_error_name(e: &io::Error) -> &'static str {
     match e.kind() {

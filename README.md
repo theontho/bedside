@@ -420,12 +420,12 @@ and `~/.local/state/vitals`.
 | `c/` | C | `vitals-c` | `cd c && make` |
 | `cpp/` | C++ | `vitals-cpp` | `cd cpp && make -j4` |
 | `nim/` | Nim | `vitals-nim` | `cd nim && ./build.sh` |
-| `objc/` | Objective-C | `vitals-objc` | see objc/README.md (GNUstep on Linux) |
+| `objc/` | Objective-C | `vitals-objc` | see testlangs/objc/README.md (GNUstep on Linux) |
 | `swift/` | Swift | `vitals-swift` | `cd swift && swift build -c release` |
-| `ts/` | TypeScript (Bun) | `vitals-ts` | see ts/README.md |
+| `ts/` | TypeScript (Bun) | `vitals-ts` | see testlangs/ts/README.md |
 | `go/` | Go | `vitals-go` | `cd go && go build -o build/vitals-go ./cmd/vitals-go` |
 | `python/` | Python (port; stdlib only) | `vitals-py` | none (`cd python && ./install.sh`) |
-| `python/original/` | Python (the original, no daemon) | `vitals` | none |
+| `testlangs/python/original/` | Python (the original, no daemon) | `vitals` | none |
 
 Each port's README and docs/COMPARISON.md describe its build, install and
 how it compares (size, CPU/RAM, safety, bugs found in the others).
@@ -456,11 +456,11 @@ the Rex phone app (or any client) instead: tabs `vitals`, `fleet` and
 
 ## History
 
-`python/original/vitals` is the original single-file Python monitor this
+`testlangs/python/original/vitals` is the original single-file Python monitor this
 project started from, kept unchanged for comparison (see
-python/original/README.md). It moved there from `python/vitals` when
+testlangs/python/original/README.md). It moved there from `python/vitals` when
 `python/` became the full Python port (`vitals-py`: daemon, store, CLI and
-TUI, standard library only; see python/README.md).
+TUI, standard library only; see testlangs/python/README.md).
 
 ## License
 
