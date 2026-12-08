@@ -1,6 +1,6 @@
 ## Chunk files, rollup tiers, retention and range queries (docs/FORMAT.md).
 
-import std/[algorithm, strutils, math]
+import std/[algorithm, strutils, math, posix]
 import sys, codec
 
 const
@@ -179,6 +179,73 @@ proc listChunks*(dir: string): seq[int64] =
 proc readChunk*(dir: string, start: int64, outp: var string): bool =
   readFileMax(dir & "/" & $start & ".vch", 256 shl 20, outp)
 
+# ---------------------------------------------------------------- batch
+
+type
+  Batch* = ref object
+    ## Deferred durable writes, for import-host-telemetry (docs/FORMAT.md,
+    ## "Durability of import-host-telemetry"; store.zig Batch). A chunk
+    ## written through a batch goes to its temp file .tmp-<name> with no sync
+    ## and is not renamed; reads of it through the batch (`path`) see the
+    ## temp file. `flush` full-syncs every pending temp file once, then
+    ## renames the rollup-tier files and full-syncs their directories, then
+    ## renames the raw chunks and full-syncs the raw directory. `discardAll`
+    ## (without a flush) deletes the pending temp files.
+    root: string
+    pending*: seq[(string, string)]
+
+const BatchLimit* = 256
+  ## Import flushes, at a whole raw hour or a whole source file, once this
+  ## many files are pending: about ten days of raw hours with their rollups.
+
+proc newBatch*(root: string): Batch = Batch(root: root)
+
+proc batchTmp(dir, name: string): string = dir & "/.tmp-" & name
+
+proc path*(b: Batch, dir, name: string): string =
+  ## The file to read for dir/name: its pending temp file, or itself.
+  if (dir, name) in b.pending: batchTmp(dir, name) else: dir & "/" & name
+
+proc write*(b: Batch, dir, name: string, data: openArray[char]): bool =
+  if (dir, name) notin b.pending: b.pending.add (dir, name)
+  let fd = posix.open(batchTmp(dir, name).cstring, O_WRONLY or O_CREAT or O_TRUNC or O_CLOEXEC, 0o600)
+  if fd < 0: return false
+  result = writeAllFd(fd, data)
+  discard posix.close(fd)
+
+proc flush*(b: Batch): bool =
+  if b.pending.len == 0: return true
+  let rawDir = tierDir(b.root, "raw")
+  for (d, n) in b.pending:
+    let fd = posix.open(batchTmp(d, n).cstring, O_RDONLY or O_CLOEXEC)
+    if fd < 0: return false
+    let ok = fsyncFull(fd) == 0
+    discard posix.close(fd)
+    if not ok: return false
+  fsyncDir(b.root)   # tier directories this import created
+  for raw in [false, true]:
+    for (d, n) in b.pending:
+      if (d == rawDir) != raw: continue
+      if not posixRename(batchTmp(d, n), d & "/" & n): return false
+    for i, (d, n) in b.pending:
+      if (d == rawDir) != raw: continue
+      var seen = false
+      for k in 0 ..< i: seen = seen or b.pending[k][0] == d
+      if not seen: fsyncDir(d)
+  b.pending.setLen 0
+  true
+
+proc discardAll*(b: Batch) =
+  for (d, n) in b.pending: discard unlink(batchTmp(d, n).cstring)
+  b.pending.setLen 0
+
+proc writeChunk(batch: Batch, dir, name: string, data: openArray[char]): bool =
+  if batch != nil: batch.write(dir, name, data) else: writeAtomic(dir, name, data)
+
+proc readChunkIn(batch: Batch, dir: string, start: int64, outp: var string): bool =
+  if batch == nil: readChunk(dir, start, outp)
+  else: readFileMax(batch.path(dir, $start & ".vch"), 256 shl 20, outp)
+
 proc preserveCorrupt*(dir: string, start: int64) =
   ## Move an unreadable chunk aside (name.bad) instead of overwriting it.
   discard posixRename(dir & "/" & $start & ".vch", dir & "/" & $start & ".vch.bad")
@@ -246,7 +313,7 @@ proc bucketize(cols: var array[4, seq[int64]], cstart: int64, interval: uint32, 
     cols[colMax][b] = rescale(hi, fromScale, toScale)
 
 proc rollupInto*(s: var Scratch, root: string, tier: Tier, rawStart: int64, rawInterval: uint32,
-                 raw: openArray[RawSeries]): bool =
+                 raw: openArray[RawSeries], batch: Batch = nil): bool =
   ## Merge buckets of a raw window into the rollup chunk of `tier`; rewrites
   ## the tier chunk atomically.
   let dir = tierDir(root, tier.name)
@@ -256,7 +323,7 @@ proc rollupInto*(s: var Scratch, root: string, tier: Tier, rawStart: int64, rawI
   var oldData: string
   var old: ChunkReader
   var haveOld = false
-  if readChunk(dir, cstart, oldData):
+  if readChunkIn(batch, dir, cstart, oldData):
     try:
       old = openChunk(oldData)
       if old.slots != slots or old.interval != tier.interval or old.start != cstart or old.kind != kRollup:
@@ -295,7 +362,7 @@ proc rollupInto*(s: var Scratch, root: string, tier: Tier, rawStart: int64, rawI
     bucketize(cols, cstart, tier.interval, rs.vals[], rawStart, rawInterval, rs.scale, rs.scale)
     if not w.addSeries(s, rs.name, rs.scale, cols): ok = false
   w.finish()
-  if ok: ok = writeAtomic(dir, $cstart & ".vch", w.data)
+  if ok: ok = writeChunk(batch, dir, $cstart & ".vch", w.data)
   ok
 
 type
@@ -336,7 +403,8 @@ proc combine(cols: var array[4, seq[int64]], sums: var seq[float64], hit: var se
   for b in 0 ..< slots:
     if hit[b]: cols[colAvg][b] = satI64(round(sums[b] / float64(cols[colN][b])))
 
-proc mergeBuckets*(s: var Scratch, root: string, tier: Tier, inp: openArray[BucketSeries]): bool =
+proc mergeBuckets*(s: var Scratch, root: string, tier: Tier, inp: openArray[BucketSeries],
+                   batch: Batch = nil): bool =
   ## Merge pre-aggregated buckets into the `tier` chunk(s) they fall in:
   ## n summed, n-weighted avg, min of mins, max of maxes; tier buckets that
   ## receive input are replaced, others kept. `inp.interval` must divide
@@ -364,7 +432,7 @@ proc mergeBuckets*(s: var Scratch, root: string, tier: Tier, inp: openArray[Buck
     var oldData: string
     var old: ChunkReader
     var haveOld = false
-    if readChunk(dir, cstart, oldData):
+    if readChunkIn(batch, dir, cstart, oldData):
       try:
         old = openChunk(oldData)
         if old.slots != tier.slots or old.interval != tier.interval or old.start != cstart or old.kind != kRollup:
@@ -397,7 +465,7 @@ proc mergeBuckets*(s: var Scratch, root: string, tier: Tier, inp: openArray[Buck
       any = true
     if any:
       w.finish()
-      if not ok or not writeAtomic(dir, $cstart & ".vch", w.data): result = false
+      if not ok or not writeChunk(batch, dir, $cstart & ".vch", w.data): result = false
     cstart += int64(tier.chunkSecs)
 
 # ---------------------------------------------------------------- queries

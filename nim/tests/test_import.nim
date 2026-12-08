@@ -174,11 +174,13 @@ suite "import":
     cfg.dataDir = root
     var scratch: Scratch
     var st = newStats()
+    let batch = newBatch(root)
     let base = 1_796_594_400'i64
     let raw = parseTable("#cols t,cpu/10\n" & $(base + 3700) & ",5\n" & $(base + 100) & ",6\n" & $(base + 7300) & ",7\n", false)
-    importRaw(cfg, scratch, raw, base + 30 * 86400, st)
+    importRaw(cfg, scratch, raw, base + 30 * 86400, st, batch)
     check st.hours == 2
     let m1 = parseTable("#cols t,cpu/10\n" & $(base + 1000) & ",5\n" & $(base + 100) & ",6\n", false)
-    importBuckets(cfg, scratch, m1, [cfg.tiers.m1, cfg.tiers.m15], base + 86400, st)
+    importBuckets(cfg, scratch, m1, [cfg.tiers.m1, cfg.tiers.m15], base + 86400, st, batch)
     let m1b = parseTable("#cols t,cpu/10\n" & $(base + 120) & ",5\n" & $(base + 60) & ",6\n" & $(base + 240) & ",7\n", false)
-    importBuckets(cfg, scratch, m1b, [cfg.tiers.m1, cfg.tiers.m15], base + 86400, st)
+    importBuckets(cfg, scratch, m1b, [cfg.tiers.m1, cfg.tiers.m15], base + 86400, st, batch)
+    check batch.flush()
