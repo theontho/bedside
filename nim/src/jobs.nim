@@ -1,15 +1,23 @@
-## Per-job tracking for agent-coord leases (port of jobs.zig; Linux, cgroup v2).
+## Per-job tracking for agent-coord leases (port of jobs.zig).
 ##
-## Every 2 s: discover agent-coord job cgroups under the user manager
-## (`agent-coord-<lease>-<pid>.scope` and the leases' `run_unit`/`unit`
-## services), map them to lease id, label and requester from agent-coord's
-## state.json (read-only), and sample cpu.stat, memory.current/peak, io.stat,
-## pressure and NVML per-process VRAM/SM. Series go to jobs/<day>.vjs in
-## 5-minute blocks; a summary line goes to jobs/<YYYY-MM>.jsonl when the job
-## ends. See docs/FORMAT.md ("Job files").
+## Linux (cgroup v2), every 2 s: discover agent-coord job cgroups under the
+## user manager (`agent-coord-<lease>-<pid>.scope` and the leases'
+## `run_unit`/`unit` services), map them to lease id, label and requester
+## from agent-coord's state.json (read-only), and sample cpu.stat,
+## memory.current/peak, io.stat, pressure and NVML per-process VRAM/SM.
+##
+## macOS (no cgroups), every 2 s: read state.json when it changed, take one
+## process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's
+## process tree from its pid (jobs_tree.nim), summing proc_pid_rusage: CPU
+## time (own plus reaped children), phys_footprint, disk bytes and
+## ri_energy_nj. Pressure and GPU fields are unavailable there (null in the
+## JSON).
+##
+## Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
+## jobs/<YYYY-MM>.jsonl when the job ends. See docs/FORMAT.md ("Job files").
 ##
 ## The job files (readJobSeries, appendSummaries, monthName) work on every
-## platform; the tracker itself only runs on Linux (newTracker is nil
+## platform; the tracker runs on Linux and macOS (newTracker is nil
 ## elsewhere). Fixes over Zig (as in the C port): names are kept whole (Zig
 ## cuts them at 96 bytes), untrusted times from files (lease grant, block
 ## starts, live.state, .vjs names) must be sane before any arithmetic,
@@ -18,9 +26,11 @@
 ## e778660, whose sorted summary order this file also follows).
 
 import std/[json, options, math, strutils, posix, algorithm]
-import sys, codec, store, parse, config, collect, series
+import sys, codec, store, parse, config, collect, series, jobs_tree
 when isLinux:
   import nvml
+when isMacos:
+  import darwin
 
 const
   interval* = 2'u32
@@ -47,6 +57,7 @@ type
     id*, agent*, label*, repo*, runUnit*, unit*, locks*: string
     cores*, mem*, granted*: float64
     gpuLock*: bool
+    pid*: int64   ## macOS: root of the job's process tree (0: none)
 
   Job = ref object
     lease: Lease
@@ -88,6 +99,12 @@ type
     spark: array[nSpark, float32]   ## cores, last 2 minutes
     sparkHead: int
     alive: bool
+    # macOS: the lease's process tree
+    tree: ProcTree
+    treeRoot: int32
+    treeStart: uint64             ## the root's start time (µs), 0 until seen
+    lifeBase: array[2, uint64]    ## tree CPU (ns) from before the grant
+    prevE: Option[uint64]         ## energy counter (nJ) at the previous tick
 
   Tracker* = ref object
     cfg: Config
@@ -105,6 +122,11 @@ type
     when isLinux:
       procsBuf: seq[ProcessInfo]
       putilBuf: seq[ProcessUtil]
+    when isMacos:
+      raw: seq[byte]
+      procs: seq[ProcEntry]   ## sorted by ppid, then pid
+      tbNum, tbDen: uint64
+      v6Ok: bool
     restored: bool
 
 # ---------------------------------------------------------------- profiling
@@ -231,6 +253,8 @@ proc parseLeases*(data: string, outp: var seq[Lease]): bool =
     var l = Lease(id: jstr(x, "id"), agent: jstr(x, "agent"), label: jstr(x, "label"), repo: jstr(x, "repo"),
                   runUnit: jstr(x, "run_unit"), unit: jstr(x, "unit"), cores: jnum(x, "cores"),
                   mem: jnum(x, "mem"), granted: jnum(x, "granted"))
+    let pid = jnum(x, "pid")
+    if pid >= 1 and pid <= float64(high(int32)): l.pid = int64(pid)
     let lk = x.getOrDefault("locks")
     if lk != nil and lk.kind == JArray:
       for item in lk.elems:
@@ -480,12 +504,16 @@ proc commonJson(b: var string, j: Job, now: int64) =
   kvF(b, "mem_avg", 0, if j.memN > 0: j.memSum / float64(j.memN) else: 0)
   kvU(b, "io_r", j.io[0])
   kvU(b, "io_w", j.io[1])
-  kvF(b, "psi_cpu_s", 1, float64(j.psiUs[0]) / 1e6)
-  kvF(b, "psi_mem_s", 1, float64(j.psiUs[1]) / 1e6)
-  kvF(b, "psi_io_s", 1, float64(j.psiUs[2]) / 1e6)
-  kvU(b, "vram_peak", j.vramPeak)
-  kvF(b, "sm_avg", 1, if j.smN > 0: j.smSum / float64(j.smN) else: 0)
-  kvF(b, "gpu_active_s", 0, j.gpuActiveS)
+  if j.tree != nil:
+    # macOS process trees: no pressure, no per-process GPU
+    b.add ",\"psi_cpu_s\":null,\"psi_mem_s\":null,\"psi_io_s\":null,\"vram_peak\":null,\"sm_avg\":null,\"gpu_active_s\":null"
+  else:
+    kvF(b, "psi_cpu_s", 1, float64(j.psiUs[0]) / 1e6)
+    kvF(b, "psi_mem_s", 1, float64(j.psiUs[1]) / 1e6)
+    kvF(b, "psi_io_s", 1, float64(j.psiUs[2]) / 1e6)
+    kvU(b, "vram_peak", j.vramPeak)
+    kvF(b, "sm_avg", 1, if j.smN > 0: j.smSum / float64(j.smN) else: 0)
+    kvF(b, "gpu_active_s", 0, j.gpuActiveS)
   kvF(b, "e_cpu_wh", 3, j.eCpuJ / 3600)
   kvF(b, "e_gpu_wh", 3, j.eGpuJ / 3600)
   kvF(b, "e_wh", 3, (j.eCpuJ + j.eGpuJ) / 3600)
@@ -636,11 +664,18 @@ proc makeTracker(cfg: Config): Tracker =
   when isLinux:
     result.procsBuf = newSeq[ProcessInfo](256)
     result.putilBuf = newSeq[ProcessUtil](256)
+  when isMacos:
+    result.tbNum = 1
+    result.tbDen = 1
+    var tb: TimebaseInfo
+    if mach_timebase_info(addr tb) == 0 and tb.denom > 0:
+      result.tbNum = uint64(tb.numer)
+      result.tbDen = uint64(tb.denom)
 
 proc newTracker*(cfg: Config, col: Collector): Tracker =
-  ## The job tracker, or nil when unsupported (not Linux), disabled
+  ## The job tracker, or nil when unsupported (not Linux or macOS), disabled
   ## (cfg.jobs false) or its directory cannot be made.
-  when not isLinux:
+  when not (isLinux or isMacos):
     nil
   else:
     if not cfg.jobs: return nil
@@ -660,7 +695,7 @@ proc liveCount*(t: Tracker): int =
   for j in t.jobs:
     if j.alive: inc result
 
-when isLinux:
+when isLinux or isMacos:
   proc refreshLeases(t: Tracker, force: bool) =
     ## Re-read the leases from state.json if it changed (rate-limited).
     let nowNs = monoNs()
@@ -764,6 +799,10 @@ when isLinux:
         return true
       buf.setLen(buf.len * 2)
 
+  proc recordCpu(t: Tracker, j: Job, now: int64, dt: float64, cs: CpuStat)
+  proc recordMem(t: Tracker, j: Job, now: int64, v: uint64)
+  proc recordIo(t: Tracker, j: Job, now: int64, dt: float64, io: array[2, uint64])
+
   proc sampleJob(t: Tracker, j: Job, nowNs: uint64) =
     var buf = newString(4096)
     let dt = if j.prevNs > 0: float64(nowNs - j.prevNs) / 1e9 else: 0.0
@@ -773,7 +812,28 @@ when isLinux:
       j.alive = false
       return
     j.lastSeen = now
-    let cs = parseCpuStat(buf)
+    t.recordCpu(j, now, dt, parseCpuStat(buf))
+    var v: uint64
+    if readJobFd(j.fds[1], buf) and parseU64(buf, trim(buf, whole(buf), {' ', '\n'}), v):
+      t.recordMem(j, now, v)
+    if readJobFd(j.fds[2], buf) and parseU64(buf, trim(buf, whole(buf), {' ', '\n'}), v):
+      j.memPeak = max(j.memPeak, v)
+    if readJobFd(j.fds[3], buf):
+      t.recordIo(j, now, dt, parseIoStat(buf))
+    for k in 0 .. 2:
+      if not readJobFd(j.fds[4 + k], buf): continue
+      let ps = parsePressure(buf)
+      if ps.someUs.isNone: continue
+      let pv = ps.someUs.get
+      if j.psiBase[k].isNone: j.psiBase[k] = some(pv)
+      if j.prevPsi[k].isSome and dt > 0:
+        t.record(j, now, sPsiCpu + k, f2i(min(100.0, float64(subSat(pv, j.prevPsi[k].get)) / (dt * 1e4))))
+      j.prevPsi[k] = some(pv)
+      j.psiUs[k] = pv
+    j.prevNs = nowNs
+
+  proc recordCpu(t: Tracker, j: Job, now: int64, dt: float64, cs: CpuStat) =
+    ## Cumulative CPU of a job: the cpu and cpu.sys series, peaks, sparkline.
     if j.cpuBase.isNone: j.cpuBase = some(cs)
     if j.prevCpu.isSome and dt > 0:
       let p = j.prevCpu.get
@@ -789,94 +849,84 @@ when isLinux:
       j.sparkHead = (j.sparkHead + 1) mod nSpark
     j.prevCpu = some(cs)
     j.cpu = cs
-    var v: uint64
-    if readJobFd(j.fds[1], buf) and parseU64(buf, trim(buf, whole(buf), {' ', '\n'}), v):
-      t.record(j, now, sMem, int64(v shr 20))
-      j.memSum += float64(v)
-      inc j.memN
-      j.memPeak = max(j.memPeak, v)
-    if readJobFd(j.fds[2], buf) and parseU64(buf, trim(buf, whole(buf), {' ', '\n'}), v):
-      j.memPeak = max(j.memPeak, v)
-    if readJobFd(j.fds[3], buf):
-      let io = parseIoStat(buf)
-      if j.ioBase.isNone: j.ioBase = some(io)
-      if j.prevIo.isSome and dt > 0:
-        let p = j.prevIo.get
-        t.record(j, now, sIoR, f2i(sig(float64(subSat(io[0], p[0])) / 1024 / dt, 2)))
-        t.record(j, now, sIoW, f2i(sig(float64(subSat(io[1], p[1])) / 1024 / dt, 2)))
-      j.prevIo = some(io)
-      j.io = io
-    for k in 0 .. 2:
-      if not readJobFd(j.fds[4 + k], buf): continue
-      let ps = parsePressure(buf)
-      if ps.someUs.isNone: continue
-      let pv = ps.someUs.get
-      if j.psiBase[k].isNone: j.psiBase[k] = some(pv)
-      if j.prevPsi[k].isSome and dt > 0:
-        t.record(j, now, sPsiCpu + k, f2i(min(100.0, float64(subSat(pv, j.prevPsi[k].get)) / (dt * 1e4))))
-      j.prevPsi[k] = some(pv)
-      j.psiUs[k] = pv
-    j.prevNs = nowNs
 
-  proc jobOfPid(t: Tracker, pid: uint32): int =
-    var ok: bool
-    let text = readSmallOpt("/proc/" & $pid & "/cgroup", ok)
-    if not ok: return -1
-    let cg = cgroupV2Path(text)
-    if cg.isNone: return -1
-    for i, j in t.jobs:
-      if j.alive and j.unit in cg.get: return i
-    -1
+  proc recordMem(t: Tracker, j: Job, now: int64, v: uint64) =
+    ## Memory in use now (bytes): the mem series, average and peak.
+    t.record(j, now, sMem, int64(v shr 20))
+    j.memSum += float64(v)
+    inc j.memN
+    j.memPeak = max(j.memPeak, v)
 
-  proc sampleGpu(t: Tracker, col: Collector, now: int64) =
-    ## Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup.
-    ## NVML per-process queries cost ~1.5 ms each, so they run every 10 s
-    ## and the values are held in between (also skipped with no job running).
-    let nv = col.nv
-    if nv == nil: return
-    var any = false
-    for j in t.jobs: any = any or j.alive
-    if any and now - t.lastGpuQuery >= gpuEvery:
-      t.lastGpuQuery = now
+  proc recordIo(t: Tracker, j: Job, now: int64, dt: float64, io: array[2, uint64]) =
+    ## Cumulative disk bytes read and written: the io.r and io.w series.
+    if j.ioBase.isNone: j.ioBase = some(io)
+    if j.prevIo.isSome and dt > 0:
+      let p = j.prevIo.get
+      t.record(j, now, sIoR, f2i(sig(float64(subSat(io[0], p[0])) / 1024 / dt, 2)))
+      t.record(j, now, sIoW, f2i(sig(float64(subSat(io[1], p[1])) / 1024 / dt, 2)))
+    j.prevIo = some(io)
+    j.io = io
+
+  when isLinux:
+    proc jobOfPid(t: Tracker, pid: uint32): int =
+      var ok: bool
+      let text = readSmallOpt("/proc/" & $pid & "/cgroup", ok)
+      if not ok: return -1
+      let cg = cgroupV2Path(text)
+      if cg.isNone: return -1
+      for i, j in t.jobs:
+        if j.alive and j.unit in cg.get: return i
+      -1
+
+    proc sampleGpu(t: Tracker, col: Collector, now: int64) =
+      ## Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup.
+      ## NVML per-process queries cost ~1.5 ms each, so they run every 10 s
+      ## and the values are held in between (also skipped with no job running).
+      let nv = col.nv
+      if nv == nil: return
+      var any = false
+      for j in t.jobs: any = any or j.alive
+      if any and now - t.lastGpuQuery >= gpuEvery:
+        t.lastGpuQuery = now
+        for j in t.jobs:
+          j.vramNow = 0
+          j.smNow = 0
+          j.smSeen = false
+        for d in 0 ..< nv.n:
+          var pt = cpuNs()
+          let np = nv.processes(d, t.procsBuf)
+          mark(6, pt)
+          for p in t.procsBuf.toOpenArray(0, np - 1):
+            let ji = t.jobOfPid(uint32(p.pid))
+            if ji < 0: continue
+            if uint64(p.usedGpuMemory) < (1'u64 shl 50):
+              t.jobs[ji].vramNow = addSatU(t.jobs[ji].vramNow, uint64(p.usedGpuMemory))
+          mark(6, pt)
+          let nu = nv.processUtil(d, t.putilBuf)
+          mark(7, pt)
+          # several samples per pid are possible: average them per pid
+          for k in 0 ..< nu:
+            let u = t.putilBuf[k]
+            var dup = false
+            for e in t.putilBuf.toOpenArray(0, k - 1): dup = dup or e.pid == u.pid
+            if dup: continue
+            var sum, cnt: float64
+            for e in t.putilBuf.toOpenArray(k, nu - 1):
+              if e.pid == u.pid:
+                sum += float64(e.smUtil)
+                cnt += 1
+            let ji = t.jobOfPid(uint32(u.pid))
+            if ji < 0: continue
+            t.jobs[ji].smNow += sum / cnt
+            t.jobs[ji].smSeen = true
+        for j in t.jobs: j.smNow = min(j.smNow, 100)
       for j in t.jobs:
-        j.vramNow = 0
-        j.smNow = 0
-        j.smSeen = false
-      for d in 0 ..< nv.n:
-        var pt = cpuNs()
-        let np = nv.processes(d, t.procsBuf)
-        mark(6, pt)
-        for p in t.procsBuf.toOpenArray(0, np - 1):
-          let ji = t.jobOfPid(uint32(p.pid))
-          if ji < 0: continue
-          if uint64(p.usedGpuMemory) < (1'u64 shl 50):
-            t.jobs[ji].vramNow = addSatU(t.jobs[ji].vramNow, uint64(p.usedGpuMemory))
-        mark(6, pt)
-        let nu = nv.processUtil(d, t.putilBuf)
-        mark(7, pt)
-        # several samples per pid are possible: average them per pid
-        for k in 0 ..< nu:
-          let u = t.putilBuf[k]
-          var dup = false
-          for e in t.putilBuf.toOpenArray(0, k - 1): dup = dup or e.pid == u.pid
-          if dup: continue
-          var sum, cnt: float64
-          for e in t.putilBuf.toOpenArray(k, nu - 1):
-            if e.pid == u.pid:
-              sum += float64(e.smUtil)
-              cnt += 1
-          let ji = t.jobOfPid(uint32(u.pid))
-          if ji < 0: continue
-          t.jobs[ji].smNow += sum / cnt
-          t.jobs[ji].smSeen = true
-      for j in t.jobs: j.smNow = min(j.smNow, 100)
-    for j in t.jobs:
-      if not j.alive: continue
-      j.vramPeak = max(j.vramPeak, j.vramNow)
-      if j.smSeen:
-        j.smSum += j.smNow
-        inc j.smN
-        if j.smNow > 0: j.gpuActiveS += float64(interval)
+        if not j.alive: continue
+        j.vramPeak = max(j.vramPeak, j.vramNow)
+        if j.smSeen:
+          j.smSum += j.smNow
+          inc j.smN
+          if j.smNow > 0: j.gpuActiveS += float64(interval)
 
   proc finish(t: Tracker, j: Job, now: int64) =
     t.flushBlock(j)
@@ -887,9 +937,160 @@ when isLinux:
     b.add "}\n"
     discard appendFile(t.jobsDir & "/" & monthName(now) & ".jsonl", b)
 
+when isMacos:
+  # ---------------------------------------------------------------- macOS trees
+
+  proc tableLoad(t: Tracker): bool =
+    ## The process table: one KERN_PROC_ALL snapshot, sorted by ppid. struct
+    ## kinfo_proc (LP64, arm64 and x86_64) is 648 bytes; kp_proc.p_starttime
+    ## (timeval) at 0, p_pid at 40, kp_eproc.e_ppid at 560.
+    const kp = 648
+    t.procs.setLen(0)
+    var mib = [cint(1), 14, 0]   # CTL_KERN, KERN_PROC, KERN_PROC_ALL
+    for tries in 0 ..< 4:
+      var need: csize_t = 0
+      if t.raw.len < 64 * kp:
+        if sysctl(addr mib[0], 3, nil, addr need, nil, 0) != 0: return false
+        t.raw.setLen(int(need) + int(need) div 4 + 16 * kp)
+      var n = csize_t(t.raw.len)
+      if sysctl(addr mib[0], 3, addr t.raw[0], addr n, nil, 0) != 0:
+        # ENOMEM: the table grew past the buffer
+        need = 0
+        if sysctl(addr mib[0], 3, nil, addr need, nil, 0) != 0: return false
+        t.raw.setLen(max(int(need) + int(need) div 4, t.raw.len * 2))
+        continue
+      for i in 0 ..< int(n) div kp:
+        var sec: int64
+        var usec, pid, ppid: int32
+        copyMem(addr sec, addr t.raw[i * kp], 8)
+        copyMem(addr usec, addr t.raw[i * kp + 8], 4)
+        copyMem(addr pid, addr t.raw[i * kp + 40], 4)
+        copyMem(addr ppid, addr t.raw[i * kp + 560], 4)
+        t.procs.add ProcEntry(pid: pid, ppid: ppid,
+                              startUs: uint64(max(sec, 0)) * 1_000_000'u64 + uint64(max(usec, 0)))
+      sortProcEntries(t.procs)
+      return true
+    false
+
+  proc readUsage(t: Tracker, pid: int32, u: var ProcUsage): bool =
+    ## proc_pid_rusage: v6 for energy, v4 before macOS 14.
+    var ri: RusageV6
+    var v6 = true
+    if proc_pid_rusage(cint(pid), 6, addr ri) != 0:
+      v6 = false
+      if t.v6Ok or proc_pid_rusage(cint(pid), 4, addr ri) != 0: return false
+    if v6: t.v6Ok = true
+    let num = t.tbNum
+    let den = t.tbDen
+    proc ns(x: uint64): uint64 = (if x > high(uint64) div num: high(uint64) else: x * num) div den
+    u = ProcUsage(u: ns(ri.f[0]), s: ns(ri.f[1]), cu: ns(ri.f[10]), cs: ns(ri.f[11]), rd: ri.f[16],
+                  wr: ri.f[17], e: (if v6: ri.f[40] else: 0), mem: ri.f[7], hasE: v6)
+    true
+
+  proc jobOfLease(t: Tracker, id: string): Job =
+    for j in t.jobs:
+      if j.lease.id == id: return j
+    nil
+
+  proc treeUnit(l: Lease): string =
+    if l.runUnit.len > 0: l.runUnit
+    elif l.unit.len > 0: l.unit
+    else: "pid-" & $l.pid
+
+  proc sampleTree(t: Tracker, j: Job, now: int64, nowNs: uint64) =
+    let tr = j.tree
+    if j.treeStart == 0:
+      for p in t.procs:
+        if p.pid == j.treeRoot: j.treeStart = p.startUs
+      if j.treeStart == 0:
+        j.alive = false
+        return
+    let rd = proc(pid: int32, u: var ProcUsage): bool = t.readUsage(pid, u)
+    if not tr.sample(t.procs, j.treeRoot, j.treeStart, rd):
+      j.alive = false
+      return
+    j.lastSeen = now
+    let dt = if j.prevNs > 0: float64(nowNs - j.prevNs) / 1e9 else: 0.0
+    j.cpuDeltaUs = 0
+    # a root older than the grant (hold --pid of a shell): its earlier CPU
+    # time is not the job's
+    if j.cpuBase.isNone:
+      let rootS = float64(j.treeStart) / 1e6
+      if j.lease.granted > 0 and rootS < j.lease.granted - 2: j.lifeBase = [tr.u, tr.s]
+    var cs: CpuStat
+    cs.userUs = subSat(tr.u, j.lifeBase[0]) div 1000
+    cs.systemUs = subSat(tr.s, j.lifeBase[1]) div 1000
+    cs.usageUs = cs.userUs + cs.systemUs
+    t.recordCpu(j, now, dt, cs)
+    t.recordMem(j, now, tr.mem)
+    t.recordIo(j, now, dt, [tr.rd, tr.wr])
+    if tr.hasE:
+      if j.prevE.isSome and dt > 0:
+        let ej = float64(subSat(tr.e, j.prevE.get)) / 1e9
+        j.eCpuJ += ej
+        t.record(j, now, sW, f2i(ej / dt * 10))
+      j.prevE = some(tr.e)
+    j.prevNs = nowNs
+
+  proc tickTrees(t: Tracker, now: int64, pt: var uint64) =
+    ## Leases with a pid become jobs; each job's process tree is walked in
+    ## one process table snapshot.
+    t.refreshLeases(true)
+    mark(0, pt)
+    for j in t.jobs: j.alive = false
+    var wantNew = false
+    for l in t.leases:
+      if l.pid <= 0: continue
+      let j = t.jobOfLease(l.id)
+      if j == nil:
+        wantNew = true
+        continue
+      if int64(j.treeRoot) != l.pid:
+        # the lease's pid changed (a restarted unit or pidfile): follow the
+        # new tree; the job's totals keep counting
+        j.treeRoot = int32(l.pid)
+        j.treeStart = 0
+        j.tree.clear()
+        j.unit = utf8Prefix(treeUnit(l), strMax)
+      j.alive = true
+    var any = wantNew
+    for j in t.jobs: any = any or j.alive
+    if not any or not t.tableLoad(): return
+    mark(1, pt)
+    # a lease becomes a job once its process is seen (a lease whose process
+    # has ended is not tracked again)
+    if wantNew:
+      for l in t.leases:
+        if l.pid <= 0 or t.jobOfLease(l.id) != nil: continue
+        if t.jobs.len >= maxJobs: break
+        var seen = false
+        for p in t.procs: seen = seen or int64(p.pid) == l.pid
+        if not seen: continue
+        let j = Job(lease: l, unit: utf8Prefix(treeUnit(l), strMax), seenStart: now, lastSeen: now,
+                    alive: true, start: grantTime(l.granted, now), tree: ProcTree(), treeRoot: int32(l.pid))
+        for fd in j.fds.mitems: fd = -1
+        for x in j.last.mitems: x = MISSING
+        for x in j.spark.mitems: x = NaN.float32
+        j.clearBlock(now - floorMod64(now, int64(interval)))
+        t.jobs.add j
+        t.restore(j)
+    let nowNs = monoNs()
+    for j in t.jobs:
+      if j.alive: t.sampleTree(j, now, nowNs)
+    mark(2, pt)
+
+proc endTick(t: Tracker, now: int64, pt: var uint64)
+
 proc tick*(t: Tracker, now: int64, col: Collector) =
   ## Called every daemon tick (1 s); samples jobs every 2 s.
   if t == nil: return
+  when isMacos:
+    if floorMod64(now, int64(interval)) != 0: return
+    t.restored = true
+    var ptm = cpuNs()
+    t.tickTrees(now, ptm)
+    t.endTick(now, ptm)
+    return
   let sh = col.shared
   t.accBusyUs += sh.busyUs
   if not sh.pkgW.isNaN:
@@ -945,12 +1146,17 @@ proc tick*(t: Tracker, now: int64, col: Collector) =
   t.accPkgJ = 0
   t.accPkgKnown = false
   for x in t.accGpuJ.mitems: x = 0
-  # finished jobs: cgroup gone (swap-remove, as Zig, so the order matches)
+  t.endTick(now, pt)
+
+proc endTick(t: Tracker, now: int64, pt: var uint64) =
+  ## Drop finished jobs (summary line), persist and apply retention.
+  # finished jobs: cgroup (or process tree) gone (swap-remove, as Zig, so
+  # the order matches)
   var i = 0
   while i < t.jobs.len:
     let j = t.jobs[i]
     if not j.alive and now - j.lastSeen > 10:
-      when isLinux: t.finish(j, now)
+      when isLinux or isMacos: t.finish(j, now)
       t.jobs.del(i)
     else:
       inc i

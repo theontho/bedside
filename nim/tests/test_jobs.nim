@@ -231,3 +231,42 @@ suite "fuzz":
       discard writeAtomic(dir, "2026-12.jsonl", t)
       var o = ""
       appendSummaries(dir, int64(rnd.next() shr 1) - int64(rnd.next() shr 1), o)
+
+import std/tables
+import ../src/jobs_tree
+
+suite "process trees":
+  test "reaped children are counted once, escaped ones stop":
+    var u = initTable[int32, ProcUsage]()
+    let rd = proc(pid: int32, x: var ProcUsage): bool =
+      if pid notin u: return false
+      x = u[pid]
+      true
+    proc sorted(p: seq[ProcEntry]): seq[ProcEntry] =
+      result = p
+      sortProcEntries(result)
+    let tr = ProcTree()
+    # root 10 -> child 11 -> grandchild 12; 99 is unrelated
+    let p1 = sorted(@[ProcEntry(pid: 99, ppid: 1, startUs: 1), ProcEntry(pid: 10, ppid: 1, startUs: 5),
+                      ProcEntry(pid: 11, ppid: 10, startUs: 6), ProcEntry(pid: 12, ppid: 11, startUs: 7)])
+    u[99] = ProcUsage(u: 1000)
+    u[10] = ProcUsage(u: 100, mem: 1)
+    u[11] = ProcUsage(u: 200, s: 20, rd: 5, mem: 2)
+    u[12] = ProcUsage(u: 300, e: 7, mem: 4, hasE: true)
+    check tr.sample(p1, 10, 5, rd)
+    check tr.u == 600 and tr.mem == 7 and tr.hasE
+    # 12 runs on to 350 and is reaped by 11 (child time 350); 11 adds 10
+    let p2 = sorted(@[ProcEntry(pid: 99, ppid: 1, startUs: 1), ProcEntry(pid: 10, ppid: 1, startUs: 5),
+                      ProcEntry(pid: 11, ppid: 10, startUs: 6)])
+    u[11] = ProcUsage(u: 210, s: 20, cu: 350, rd: 9, mem: 2)
+    check tr.sample(p2, 10, 5, rd)
+    check tr.u == 660 and tr.rd == 9 and tr.e == 7
+    # 11 exits (reaped by 10 with child time 210+350), unseen child 13 of 10
+    # lived and was reaped in between (child time +40)
+    let p3 = sorted(@[ProcEntry(pid: 10, ppid: 1, startUs: 5), ProcEntry(pid: 14, ppid: 1, startUs: 9)])
+    u[10] = ProcUsage(u: 100, cu: 210 + 350 + 40, mem: 1)
+    check tr.sample(p3, 10, 5, rd)
+    check tr.u == 700 and tr.s == 20
+    # a pid reused by another process: the root is gone
+    check not tr.sample(@[ProcEntry(pid: 10, ppid: 1, startUs: 50)], 10, 5, rd)
+    check not tr.sample(@[], 10, 5, rd)

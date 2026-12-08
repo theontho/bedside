@@ -124,6 +124,7 @@ proc draw*(app: App) =
   if app.showJobs:
     app.jobs.price = app.info.num("price_per_kwh")
     app.jobs.currency = app.info.getOr("currency", "$")
+    app.jobs.macos = app.info.getOr("os", "") == "macos"
     let lm = app.loadingMsg()
     if lm.len > 0 and app.connecting:
       discard s.text(0, 0, app.hostName(), stBold, s.w)

@@ -268,7 +268,7 @@ proc newDaemon(cfg: Config): Daemon =
   d.db.syncEveryNs = uint64(cfg.fsyncSeconds) * 1_000_000_000'u64
   d.col = newCollector(d.reg)
   if cfg.plug.url.len > 0: d.plug = newPlug(cfg.plug, d.reg)
-  if isLinux and cfg.jobs: d.tracker = newTracker(cfg, d.col)
+  if cfg.jobs: d.tracker = newTracker(cfg, d.col)
   d
 
 proc buildInfo(d: Daemon) =
