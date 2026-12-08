@@ -52,8 +52,8 @@ function parseCSV(text) {
 }
 
 const FILES = ["idle", "idle-background", "procs", "procs-background", "tui", "tui-background",
-  "fleet", "fleet-background", "latency", "builds", "binaries", "loc", "effort",
-  "parity-mac", "parity-gpu", "zig-bugs-found", "toolchains"];
+  "fleet", "fleet-background", "fleet-remote", "fleet-remote-background", "latency", "builds",
+  "build-disk", "binaries", "loc", "effort", "parity-mac", "parity-gpu", "zig-bugs-found", "toolchains"];
 
 // ---------------------------------------------------------------- formatting
 // Python's format() rounds the exact binary value with ties to even; the
@@ -190,7 +190,7 @@ function renderPanels(el, panels, opts = {}) {
     }
     m = m * 1.02;
   }
-  const html = panels.map((p) => `<div class="panel">${p.title ? `<h4>${esc(p.title)}</h4>` : ""}${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}${barSVG(p.rows, { ...opts, max: m, title: (opts.title || "") + (p.title ? " — " + p.title : "") })}</div>`).join("");
+  const html = panels.map((p) => `<div class="panel">${p.title ? `<h4>${esc(p.title)}</h4>` : ""}${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}${barSVG(p.rows, { ...opts, max: m, title: (opts.title || "") + (p.title ? ": " + p.title : "") })}</div>`).join("");
   el.innerHTML = `<div class="panels">${html}</div>`;
 }
 
@@ -310,23 +310,77 @@ function tuiSections(D) {
   runtimeWindow(D, { file: "tui", role: "tui", bgFile: "tui-background", chartId: "c-tui-rss", tableId: "t-tui", title: "TUI memory", what: "rss" });
   runtimeWindow(D, { file: "tui", role: "daemon", bgFile: "tui-background", chartId: "c-tuid-cpu", tableId: "t-tuid", title: "Daemon CPU while serving its TUI" });
 
-  // Fleet view (Mac only): TUI and daemon CPU.
-  const f = D.fleet, fb = D["fleet-background"][0];
-  const get = (id, role) => f.find((r) => lid(r.impl) === id && r.role === role);
-  const order = LANGS.map((l) => l.id).sort((a, b) => +get(a, "tui").cpu_pct - +get(b, "tui").cpu_pct);
-  const mk = (role) => order.map((id) => {
-    const r = get(id, role);
+  // Fleet view (post-fix binaries on Mac + gpu-box): TUI CPU side by side.
+  const fp = D.fleet.filter((r) => r.window === "fleet-postfix");
+  const fb = (h) => D["fleet-background"].find((b) => b.host === h && b.window === "fleet-postfix");
+  const getF = (h, id, role) => fp.find((r) => r.host === h && lid(r.impl) === id && r.role === role);
+  const fOrder = LANGS.map((l) => l.id).sort((a, b) =>
+    (+getF("mac", a, "tui").cpu_pct + +getF("gpu-box", a, "tui").cpu_pct) -
+    (+getF("mac", b, "tui").cpu_pct + +getF("gpu-box", b, "tui").cpu_pct));
+  const mkF = (h, hn) => fOrder.map((id) => {
+    const r = getF(h, id, "tui");
     return { id, label: LANG[id].name, v: +r.cpu_pct, lo: +r.cpu_pct_min, hi: +r.cpu_pct_max, text: fx(+r.cpu_pct, 3),
-      tip: `<b>${LANG[id].name}</b> · fleet view, ${role === "tui" ? "TUI" : "local daemon"}<br>CPU ${cpuCell(r)} %<br>RSS ${rssCell(r)} MB`,
-      tipText: `${LANG[id].name} fleet ${role}: CPU ${cpuCell(r)} percent` };
+      tip: `<b>${LANG[id].name}</b> · ${hn}, --fleet TUI<br>CPU ${cpuCell(r)} %<br>RSS ${rssCell(r)} MB`,
+      tipText: `${LANG[id].name} fleet TUI on ${hn}: CPU ${cpuCell(r)} percent` };
   });
   const el = $("c-fleet");
   if (el) {
-    renderPanels(el, [{ title: "TUI with --fleet", ctx: bgLine(fb), rows: mk("tui") }, { title: "Its local daemon", ctx: "&nbsp;", rows: mk("daemon") }], { title: "Fleet view CPU on the Mac" });
-    el.insertAdjacentHTML("afterbegin", legendHTML(["bar: % of one core", LEG_WHISK]));
+    renderPanels(el, [
+      { title: "Mac (M1 Pro)", ctx: fb("mac") ? bgLine(fb("mac")) : "", rows: mkF("mac", "Mac (M1 Pro)") },
+      { title: "gpu-box", ctx: fb("gpu-box") ? bgLine(fb("gpu-box")) : "", rows: mkF("gpu-box", "gpu-box") },
+    ], { title: "Fleet view TUI CPU (Mac and gpu-box)" });
+    el.insertAdjacentHTML("afterbegin", legendHTML(["bar: TUI % of one core (post-fix binaries, 3-host fleet)", LEG_WHISK]));
   }
-  const trs = LANGS.map((l) => { const t = get(l.id, "tui"), d = get(l.id, "daemon"); return [langCell(l.id), cpuCell(t), rssCell(t), cpuCell(d), rssCell(d)]; });
-  put("t-fleet", details("Show the table", table(["port", "TUI CPU %", "TUI RSS MB mean / max", "daemon CPU %", "daemon RSS MB mean / max"], trs, { numCols: [1, 2, 3, 4] })));
+  const fTrs = LANGS.map((l) => {
+    const mt = getF("mac", l.id, "tui"), md = getF("mac", l.id, "daemon");
+    const gt = getF("gpu-box", l.id, "tui"), gd = getF("gpu-box", l.id, "daemon");
+    return [langCell(l.id), cpuCell(mt), rssCell(mt), cpuCell(md), cpuCell(gt), rssCell(gt), cpuCell(gd)];
+  });
+  put("t-fleet", details("Show the table", table(["port", "Mac TUI %", "Mac TUI RSS", "Mac daemon %", "gpu-box TUI %", "gpu-box TUI RSS", "gpu-box daemon %*"], fTrs, {
+    caption: "*gpu-box daemon column also served a single-host TUI wall during this window.",
+    numCols: [1, 2, 3, 4, 5, 6],
+  })));
+
+  // Remote daemon cost of a fleet TUI (nas and Mac: no-client baseline + added fleet client cost).
+  const fr = D["fleet-remote"] || [];
+  const frb = (h, w) => (D["fleet-remote-background"] || []).find((b) => b.host === h && b.window === w);
+  const getR = (h, w, id) => fr.find((r) => r.host === h && r.window === w && lid(r.impl) === id);
+  const rEl = $("c-fleet-remote");
+  if (rEl && fr.length) {
+    const rOrder = LANGS.map((l) => l.id).sort((a, b) =>
+      (+getR("nas", "fleet-from-gpu-box", a).cpu_pct + +getR("mac", "fleet-from-gpu-box", a).cpu_pct) -
+      (+getR("nas", "fleet-from-gpu-box", b).cpu_pct + +getR("mac", "fleet-from-gpu-box", b).cpu_pct));
+    const mkR = (h, hn) => rOrder.map((id) => {
+      const base = getR(h, "no-client", id), withC = getR(h, "fleet-from-gpu-box", id);
+      const b = +base.cpu_pct, w = +withC.cpu_pct, delta = Math.max(0, w - b);
+      const segs = [{ v: Math.min(b, w), fill: color(id), opacity: 0.35 }, { v: delta, fill: color(id) }];
+      const sign = w - b >= 0 ? "+" : "";
+      const txt = `${fx(w, 3)} (${sign}${fx(w - b, 3)})`;
+      return { id, label: LANG[id].name, segs, text: txt,
+        tip: `<b>${LANG[id].name}</b> · ${hn} daemon<br>no client: ${fx(b, 3)} % (${fx(+base.rss_mb_mean, 1)} MB)<br>1 fleet TUI (from gpu-box): ${fx(w, 3)} % (${fx(+withC.rss_mb_mean, 1)} MB)<br>added: ${sign}${fx(w - b, 3)} pts`,
+        tipText: `${LANG[id].name} remote daemon on ${hn}: ${fx(w, 3)} percent, added ${sign}${fx(w - b, 3)}` };
+    });
+    renderPanels(rEl, [
+      { title: "nas daemon (watched from gpu-box)", ctx: frb("nas", "fleet-from-gpu-box") ? bgLine(frb("nas", "fleet-from-gpu-box")) : "", rows: mkR("nas", "nas") },
+      { title: "Mac daemon (watched from gpu-box)", ctx: frb("mac", "fleet-from-gpu-box") ? bgLine(frb("mac", "fleet-from-gpu-box")) : "", rows: mkR("mac", "Mac (M1 Pro)") },
+    ], { title: "Remote daemon CPU with one fleet TUI", valW: 112 });
+    rEl.insertAdjacentHTML("afterbegin", legendHTML([
+      `<span class="sw" style="background:var(--text-2);opacity:.35"></span> no-client baseline`,
+      `<span class="sw" style="background:var(--text-2)"></span> extra CPU from 1 remote fleet TUI`,
+      "label: total (+added) % of one core",
+    ]));
+    const rTrs = LANGS.map((l) => {
+      const n0 = getR("nas", "no-client", l.id), ng = getR("nas", "fleet-from-gpu-box", l.id), nm = getR("nas", "fleet-from-mac", l.id);
+      const m0 = getR("mac", "no-client", l.id), mg = getR("mac", "fleet-from-gpu-box", l.id);
+      const cellD = (a, b) => `${fx(+b.cpu_pct, 3)} (+${fx(+b.cpu_pct - +a.cpu_pct, 3)})`;
+      return [langCell(l.id), fx(+n0.cpu_pct, 3), cellD(n0, ng), cellD(n0, nm), `${fx(+n0.rss_mb_mean, 1)} / ${fx(+ng.rss_mb_mean, 1)}`,
+        fx(+m0.cpu_pct, 3), cellD(m0, mg), `${fx(+m0.rss_mb_mean, 1)} / ${fx(+mg.rss_mb_mean, 1)}`];
+    });
+    put("t-fleet-remote", details("Show the remote daemon table", table(
+      ["port", "nas idle", "nas + gpu-box TUI", "nas + Mac TUI", "nas RSS (idle/with)", "Mac idle", "Mac + gpu-box TUI", "Mac RSS (idle/with)"],
+      rTrs, { numCols: [1, 2, 3, 4, 5, 6, 7] }
+    )));
+  }
 }
 
 // ------------------------------------------------ latency (tools/shootout/lat-table.py)
@@ -426,6 +480,77 @@ function buildSections(D) {
 
   const tc = D.toolchains.map((r) => [langCell(lid(r.port)), esc(r.mac_toolchain), esc(r.gpu_box_toolchain), `<code>${esc(r.release_build_command)}</code>`]);
   put("t-toolchains", details("Show the toolchains", table(["port", "Mac", "gpu-box", "release build"], tc)));
+}
+
+function buildDiskSections(D) {
+  const rows = D["build-disk"].map((r) => ({
+    id: lid(r.port),
+    mRelP: +r.mac_release_project_kb / 1024,
+    mDevP: +r.mac_dev_project_kb / 1024,
+    mSh: +r.mac_shared_std_cache_kb / 1024,
+    mDevT: +r.mac_dev_build_kb / 1024,
+    mTc: +r.mac_toolchain_mb,
+    mTcNote: r.mac_toolchain,
+    lRelP: +r.linux_release_project_kb / 1024,
+    lDevP: +r.linux_dev_project_kb / 1024,
+    lSh: +r.linux_shared_std_cache_kb / 1024,
+    lDevT: +r.linux_dev_build_kb / 1024,
+    lTc: +r.linux_toolchain_mb,
+    lTcNote: r.linux_toolchain,
+  })).sort((a, b) => a.mDevP - b.mDevP);
+  const fmtMB = (x) => (x < 10 ? fx(x, 1) : fx(x, 0)) + " MB";
+  const fmtTC = (x) => (x === 0 ? "CLT only" : x >= 1000 ? fx(x / 1000, 2) + " GB" : fx(x, 0) + " MB");
+  const mkDev = (projKey, shKey, totKey, relKey, hn) => rows.map((r) => {
+    const p = r[projKey], sh = r[shKey];
+    const segs = sh > 0
+      ? [{ v: p, fill: color(r.id) }, { v: sh, fill: color(r.id), opacity: 0.35 }]
+      : [{ v: p, fill: color(r.id) }];
+    const text = sh > 0 ? `${fmtMB(p)} (+${fmtMB(sh)})` : fmtMB(p);
+    const tip = sh > 0
+      ? `<b>${LANG[r.id].name}</b> · ${hn}<br>dev build (project): ${fmtMB(p)}<br>shared std cache (once/machine): ${fmtMB(sh)}<br>cold first dev build: ${fmtMB(r[totKey])}<br>release build (project): ${fmtMB(r[relKey])}`
+      : `<b>${LANG[r.id].name}</b> · ${hn}<br>dev build (debug + tests): ${fmtMB(p)}<br>release build: ${fmtMB(r[relKey])}`;
+    return { id: r.id, label: LANG[r.id].name, segs, text, tip, tipText: `${LANG[r.id].name} on ${hn}: dev build ${text}` };
+  });
+  const el = $("c-build-disk");
+  if (el) {
+    renderPanels(el, [
+      { title: "Mac (M1 Pro): dev build (MB)", rows: mkDev("mDevP", "mSh", "mDevT", "mRelP", "Mac (M1 Pro)") },
+      { title: "gpu-box (Linux): dev build (MB)", rows: mkDev("lDevP", "lSh", "lDevT", "lRelP", "gpu-box") },
+    ], { title: "Development build disk usage (Mac and gpu-box)", valW: 112 });
+    el.insertAdjacentHTML("afterbegin", legendHTML([
+      `<span class="sw" style="background:var(--text-2)"></span> project dev build (debug + tests, MiB)`,
+      `<span class="sw" style="background:var(--text-2);opacity:.35"></span> shared std cache (written once per machine)`,
+      "sorted by Mac project dev build; smaller is better",
+    ]));
+  }
+  const tel = $("c-toolchain-disk");
+  if (tel) {
+    const tcOrder = rows.slice().sort((a, b) => (a.mTc + a.lTc) - (b.mTc + b.lTc));
+    const mkTC = (tcKey, noteKey, hn) => tcOrder.map((r) => r[tcKey] === 0
+      ? { id: r.id, label: LANG[r.id].name, na: "Command Line Tools only", tip: `<b>${LANG[r.id].name}</b> · ${hn}<br>${esc(r[noteKey])}` }
+      : {
+        id: r.id, label: LANG[r.id].name, v: r[tcKey], text: fmtTC(r[tcKey]),
+        tip: `<b>${LANG[r.id].name}</b> · ${hn}<br>toolchain: ${fmtTC(r[tcKey])}<br>${esc(r[noteKey])}`,
+        tipText: `${LANG[r.id].name} toolchain on ${hn}: ${fmtTC(r[tcKey])}`,
+      });
+    renderPanels(tel, [
+      { title: "Mac (M1 Pro) toolchain (excl. 1.35 GB CLT)", rows: mkTC("mTc", "mTcNote", "Mac (M1 Pro)") },
+      { title: "gpu-box (Linux) toolchain", rows: mkTC("lTc", "lTcNote", "gpu-box") },
+    ], { title: "Installed toolchain size (Mac and gpu-box)", valW: 72 });
+    tel.insertAdjacentHTML("afterbegin", legendHTML(["bar: installed toolchain size in MB (Mac excludes Apple's 1.35 GB Command Line Tools)"]));
+  }
+  const trs = rows.map((r) => [
+    langCell(r.id),
+    `${fmtMB(r.mRelP)} / ${fmtMB(r.lRelP)}`,
+    `${fmtMB(r.mDevP)} / ${fmtMB(r.lDevP)}`,
+    r.mSh > 0 || r.lSh > 0 ? `${fmtMB(r.mSh)} / ${fmtMB(r.lSh)}` : "none",
+    fmtTC(r.mTc),
+    fmtTC(r.lTc),
+  ]);
+  put("t-build-disk", details("Show the table", table(
+    ["port", "release (Mac / Linux)", "dev (Mac / Linux)", "shared std (Mac / Linux)", "Mac toolchain", "Linux toolchain"],
+    trs, { numCols: [1, 2, 3, 4, 5] }
+  )));
 }
 
 function sizeSections(D) {
@@ -536,21 +661,38 @@ function langKey() {
 }
 
 // ---------------------------------------------------------------- main
+const PAGE_SECTIONS = [
+  { id: "c-idle-cpu", fn: idleSections, files: ["idle", "idle-background", "procs", "procs-background"] },
+  { id: "c-tui-cpu", fn: tuiSections, files: ["tui", "tui-background", "fleet", "fleet-background", "fleet-remote", "fleet-remote-background"] },
+  { id: "c-lat-first", fn: latencySections, files: ["latency"] },
+  { id: "c-build-clean", fn: buildSections, files: ["builds", "toolchains"] },
+  { id: "c-build-disk", fn: buildDiskSections, files: ["build-disk"] },
+  { id: "c-size", fn: sizeSections, files: ["binaries"] },
+  { id: "c-loc", fn: locSections, files: ["loc"] },
+  { id: "t-parity-mac", fn: paritySections, files: ["parity-mac", "parity-gpu"] },
+  { id: "c-bugs", fn: bugSections, files: ["zig-bugs-found"] },
+  { id: "c-effort-first", fn: effortSections, files: ["effort"] },
+];
+
 async function main() {
   langKey();
+  const active = PAGE_SECTIONS.filter((s) => $(s.id));
+  if (!active.length) {
+    document.documentElement.dataset.ready = "1";
+    return;
+  }
+  const needed = [...new Set(active.flatMap((s) => s.files))];
   let D;
   try {
-    const texts = await Promise.all(FILES.map((f) => fetch(`data/${f}.csv`).then((r) => { if (!r.ok) throw new Error(`data/${f}.csv: HTTP ${r.status}`); return r.text(); })));
-    D = Object.fromEntries(FILES.map((f, i) => [f, parseCSV(texts[i])]));
+    const texts = await Promise.all(needed.map((f) => fetch(`data/${f}.csv`).then((r) => { if (!r.ok) throw new Error(`data/${f}.csv: HTTP ${r.status}`); return r.text(); })));
+    D = Object.fromEntries(needed.map((f, i) => [f, parseCSV(texts[i])]));
   } catch (e) {
     for (const el of document.querySelectorAll(".chart")) el.innerHTML = `<p class="loaderr">Could not load the data (${esc(e.message)}). Serve the site over HTTP, e.g. <code>python3 -m http.server --directory site</code>.</p>`;
     return;
   }
-  const steps = [idleSections, tuiSections, latencySections, buildSections, sizeSections, locSections, paritySections, bugSections, effortSections];
-  for (const s of steps) {
-    try { s(D); } catch (e) { console.error(s.name, e); }
+  for (const s of active) {
+    try { s.fn(D); } catch (e) { console.error(s.fn.name, e); }
   }
-  // CSS colour for the harness row in the bugs chart.
   document.documentElement.dataset.ready = "1";
 }
 main();
