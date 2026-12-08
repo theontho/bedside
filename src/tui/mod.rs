@@ -257,12 +257,21 @@ impl Hist {
 }
 
 impl Src for Hist {
+    #[inline]
     fn at(&self, n: usize, i: usize) -> Option<f32> {
         if n > self.len {
             let pad = n - self.len;
             return if i < pad { None } else { self.at(self.len, i - pad) };
         }
-        let x = self.v[(self.head + HIST - n + i) % HIST];
+        let raw = self.head + HIST - n + i;
+        let idx = if raw < HIST {
+            raw
+        } else if raw < 2 * HIST {
+            raw - HIST
+        } else {
+            raw % HIST
+        };
+        let x = self.v[idx];
         (!x.is_nan()).then_some(x)
     }
     fn max(&self, n: usize) -> f32 {
@@ -302,7 +311,9 @@ pub(crate) struct Tracks {
     names: Vec<String>,
     hist: Vec<Hist>,
     z: Vec<Vec<f32>>,
-    map: HashMap<String, usize>,
+    /// Cached index in `Dir.vals` for each track (updated by `sync`).
+    dir_idx: Vec<Option<usize>>,
+    map: HashMap<String, usize, sys::FastBuildHasher>,
 }
 
 impl Tracks {
@@ -310,6 +321,7 @@ impl Tracks {
         self.names.clear();
         self.hist.clear();
         self.z.clear();
+        self.dir_idx.clear();
         self.map.clear();
     }
     fn wanted(name: &str) -> bool {
@@ -333,16 +345,23 @@ impl Tracks {
         }
         matches!(name, "mem.used" | "mem.avail" | "mem.cache" | "mem.free" | "mem.app" | "mem.wired" | "mem.comp" | "zram.mem" | "swap.used")
     }
-    /// Add tracks for wanted names new in the directory.
+    /// Add tracks for wanted names new in the directory and refresh cached indices.
     fn sync(&mut self, names: &[String]) {
-        for name in names {
-            if !Self::wanted(name) || self.map.contains_key(name) {
+        self.dir_idx.fill(None);
+        for (di, name) in names.iter().enumerate() {
+            if let Some(&ti) = self.map.get(name) {
+                self.dir_idx[ti] = Some(di);
                 continue;
             }
-            self.map.insert(name.clone(), self.names.len());
+            if !Self::wanted(name) {
+                continue;
+            }
+            let ti = self.names.len();
+            self.map.insert(name.clone(), ti);
             self.names.push(name.clone());
             self.hist.push(Hist::default());
             self.z.push(Vec::new());
+            self.dir_idx.push(Some(di));
         }
     }
     fn push(&mut self, look: Look) {
@@ -350,6 +369,12 @@ impl Tracks {
             h.push(look(n));
         }
     }
+    fn push_dir(&mut self, dir: &Dir) {
+        for (idx, h) in self.dir_idx.iter().zip(self.hist.iter_mut()) {
+            h.push(idx.and_then(|di| dir.val_at(di)));
+        }
+    }
+    #[inline]
     fn find(&self, name: &str) -> Option<usize> {
         self.map.get(name).copied()
     }
@@ -363,7 +388,7 @@ pub(crate) struct Dir {
     names: Vec<String>,
     scales: Vec<u32>,
     vals: Vec<i64>,
-    map: HashMap<String, usize>,
+    map: HashMap<String, usize, sys::FastBuildHasher>,
 }
 
 impl Dir {
@@ -416,42 +441,94 @@ impl Dir {
         Ok(t)
     }
 
+    #[inline]
+    fn val_at(&self, i: usize) -> Option<f64> {
+        let v = *self.vals.get(i)?;
+        (v != MISSING).then(|| v as f64 / self.scales[i] as f64)
+    }
+
+    #[inline]
     fn get(&self, name: &str) -> Option<f64> {
         let &i = self.map.get(name)?;
         let v = self.vals[i];
         (v != MISSING).then(|| v as f64 / self.scales[i] as f64)
     }
 
+    #[inline]
     fn has(&self, name: &str) -> bool {
         self.map.contains_key(name)
     }
 }
 
 /// Info text (key=value lines) from the daemon or the local collector.
+/// Pre-indexes `(line_start, eq_pos, line_end)` offsets on `set()` so per-frame
+/// lookups compare lengths before touching bytes and avoid rescanning lines.
 #[derive(Default, Clone)]
-pub(crate) struct Info(String);
+pub(crate) struct Info {
+    text: String,
+    kv: Vec<(u16, u16, u16)>,
+    linux: bool,
+}
 
 impl Info {
+    pub(crate) fn as_str(&self) -> &str {
+        &self.text
+    }
     fn set(&mut self, text: &[u8]) {
-        self.0.clear();
-        self.0.push_str(&String::from_utf8_lossy(&text[..text.len().min(8192)]));
+        self.text.clear();
+        self.text.push_str(&String::from_utf8_lossy(&text[..text.len().min(8192)]));
+        self.kv.clear();
+        self.linux = false;
+        let b = self.text.as_bytes();
+        let mut pos = 0usize;
+        while pos < b.len() {
+            let end = b[pos..].iter().position(|&c| c == b'\n').map_or(b.len(), |i| pos + i);
+            let line_end = if end > pos && b[end - 1] == b'\r' { end - 1 } else { end };
+            if let Some(rel) = b[pos..line_end].iter().position(|&c| c == b'=') {
+                let eq = pos + rel;
+                if let (Ok(s), Ok(e), Ok(le)) = (u16::try_from(pos), u16::try_from(eq), u16::try_from(line_end)) {
+                    self.kv.push((s, e, le));
+                    if &b[pos..eq] == b"os" && &b[eq + 1..line_end] == b"linux" {
+                        self.linux = true;
+                    }
+                }
+            }
+            pos = if end < b.len() { end + 1 } else { b.len() };
+        }
     }
     /// Value of `{prefix}{key}`.
+    #[inline]
     fn get2(&self, prefix: &str, key: &str) -> Option<&str> {
-        self.0.lines().find_map(|line| {
-            let (k, v) = line.split_once('=')?;
-            (k.len() == prefix.len() + key.len() && k.starts_with(prefix) && k.ends_with(key)).then_some(v)
-        })
+        let want = prefix.len() + key.len();
+        for &(s, eq, le) in &self.kv {
+            let (s, eq, le) = (s as usize, eq as usize, le as usize);
+            if eq - s == want {
+                let k = &self.text[s..eq];
+                if k.starts_with(prefix) && k.ends_with(key) {
+                    return Some(&self.text[eq + 1..le]);
+                }
+            }
+        }
+        None
     }
+    #[inline]
     fn get(&self, key: &str) -> Option<&str> {
-        self.get2("", key)
+        let want = key.len();
+        for &(s, eq, le) in &self.kv {
+            let (s, eq, le) = (s as usize, eq as usize, le as usize);
+            if eq - s == want && &self.text[s..eq] == key {
+                return Some(&self.text[eq + 1..le]);
+            }
+        }
+        None
     }
     fn num(&self, key: &str) -> Option<f64> {
         // remote text: non-finite values are treated as absent
         self.get(key)?.trim().parse().ok().filter(|v: &f64| v.is_finite())
     }
+    #[inline]
     fn is_linux(&self) -> bool {
-        self.get("os") == Some("linux")
+        self.linux
     }
 }
 
@@ -505,7 +582,7 @@ pub(crate) type Look<'a> = &'a dyn Fn(&str) -> Option<f64>;
 
 /// GPUs from the info `gpu.PREFIX=name` lines (at most MAX_GPUS).
 pub(crate) fn gpus_of(info: &Info) -> impl Iterator<Item = Gpu<'_>> {
-    info.0
+    info.as_str()
         .lines()
         .filter_map(|line| {
             let (k, name) = line.strip_prefix("gpu.")?.split_once('=')?;
@@ -858,6 +935,8 @@ pub(crate) struct State<'c> {
     /// the screen size of the last frame
     scr_w: usize,
     scr_h: usize,
+    /// reusable buffer for incoming daemon frames (avoids a Vec alloc per tick)
+    frame_buf: Vec<u8>,
 }
 
 pub struct App<'c> {
@@ -935,6 +1014,7 @@ impl<'c> State<'c> {
             press: None,
             scr_w: 0,
             scr_h: 0,
+            frame_buf: Vec::new(),
         }
     }
 
@@ -1262,11 +1342,11 @@ impl<'c> State<'c> {
         }
     }
 
-    /// Process every buffered frame from the daemon.
+    /// Process every buffered frame from the daemon without per-frame allocation.
     fn drain_frames(&mut self) {
-        loop {
-            let Some(cn) = self.conn.as_mut() else { return };
-            let Ok(Some((ty, p))) = cn.poll_frame() else { return };
+        let mut p = std::mem::take(&mut self.frame_buf);
+        while let Some(cn) = self.conn.as_mut() {
+            let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
             match ty {
                 resp::DIRECTORY => self.on_directory(&p),
                 resp::LIVE => self.on_live(&p),
@@ -1279,6 +1359,7 @@ impl<'c> State<'c> {
                 _ => {}
             }
         }
+        self.frame_buf = p;
     }
 
     fn on_directory(&mut self, p: &[u8]) {
@@ -1303,8 +1384,7 @@ impl<'c> State<'c> {
         let look = |n: &str| self.dir.get(n);
         let d = self.derive(&look);
         self.push_derived(d);
-        let dir = &self.dir;
-        self.tracks.push(&|n: &str| dir.get(n));
+        self.tracks.push_dir(&self.dir);
     }
 
     fn push_derived(&mut self, d: Derived) {

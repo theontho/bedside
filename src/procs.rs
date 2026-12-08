@@ -88,15 +88,22 @@ fn sum2(a: Option<f64>, b: Option<f64>) -> f64 {
 
 /// Indices of the `n` highest-ranked processes for `k` (ties: lower pid).
 pub fn top_n(list: &[Proc], k: Key, n: usize) -> Vec<usize> {
+    if n == 0 || list.is_empty() {
+        return Vec::new();
+    }
     let mut idx: Vec<usize> = (0..list.len()).collect();
-    idx.sort_by(|&a, &b| {
+    let cmp = |&a: &usize, &b: &usize| {
         let (ra, rb) = (list[a].rank(k), list[b].rank(k));
         if ra != rb {
             return rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal);
         }
         list[a].pid.cmp(&list[b].pid)
-    });
-    idx.truncate(n);
+    };
+    if n < idx.len() {
+        idx.select_nth_unstable_by(n, cmp);
+        idx.truncate(n);
+    }
+    idx.sort_by(cmp);
     idx
 }
 
@@ -115,23 +122,71 @@ pub struct StatFields<'a> {
     pub rss_pages: u64,
 }
 
+#[inline]
+fn parse_u64_bytes(s: &[u8]) -> Option<u64> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &b in s {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(v)
+}
+
+#[inline]
+fn parse_i32_bytes(s: &[u8]) -> Option<i32> {
+    let (neg, d) = match s.first() {
+        Some(b'-') => (true, &s[1..]),
+        _ => (false, s),
+    };
+    let u = parse_u64_bytes(d)?;
+    if neg {
+        if u > (i32::MAX as u64) + 1 {
+            return None;
+        }
+        Some((u as i64).wrapping_neg() as i32)
+    } else {
+        i32::try_from(u).ok()
+    }
+}
+
 /// Parse /proc/<pid>/stat. The command name may hold spaces and parentheses,
-/// so the fields start after the last ')'.
+/// so the fields start after the last ')'. Allocation-free.
 pub fn parse_stat(text: &[u8]) -> Option<StatFields<'_>> {
     let open = text.iter().position(|&b| b == b'(')?;
     let close = text.iter().rposition(|&b| b == b')')?;
     if close < open || close + 2 > text.len() {
         return None;
     }
-    let f: Vec<&[u8]> = text[close + 1..].split(|&b| b == b' ' || b == b'\n').filter(|x| !x.is_empty()).take(22).collect();
-    if f.len() < 22 {
+    let mut f: [&[u8]; 22] = [&[]; 22];
+    let mut count = 0usize;
+    let rest = &text[close + 1..];
+    let mut i = 0;
+    while i < rest.len() && count < 22 {
+        while i < rest.len() && (rest[i] == b' ' || rest[i] == b'\n') {
+            i += 1;
+        }
+        let start = i;
+        while i < rest.len() && rest[i] != b' ' && rest[i] != b'\n' {
+            i += 1;
+        }
+        if i > start {
+            f[count] = &rest[start..i];
+            count += 1;
+        }
+    }
+    if count < 22 {
         return None;
     }
-    let u = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+    let u = |s: &[u8]| parse_u64_bytes(s).unwrap_or(0);
     Some(StatFields {
         comm: &text[open + 1..close],
         state: f[0].first().copied().unwrap_or(b'?'),
-        ppid: std::str::from_utf8(f[1]).ok().and_then(|t| t.parse().ok()).unwrap_or(0),
+        ppid: parse_i32_bytes(f[1]).unwrap_or(0),
         ticks: u(f[11]).saturating_add(u(f[12])),
         threads: u(f[17]).min(u32::MAX as u64) as u32,
         start: u(f[19]),
@@ -363,7 +418,7 @@ pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str) {
 /// uid -> user name, cached (getpwuid once per uid).
 #[derive(Default)]
 pub struct Users {
-    map: HashMap<u32, String>,
+    map: HashMap<u32, String, sys::FastBuildHasher>,
 }
 
 impl Users {
@@ -463,8 +518,8 @@ impl PowerMean {
 
 pub struct Scanner {
     pub list: Vec<Proc>,
-    prev: HashMap<i32, Prev>,
-    next: HashMap<i32, Prev>,
+    prev: HashMap<i32, Prev, sys::FastBuildHasher>,
+    next: HashMap<i32, Prev, sys::FastBuildHasher>,
     pub last_ns: u64,
     pub window_s: f64,
     unreadable: usize,
@@ -475,6 +530,8 @@ pub struct Scanner {
     // Linux
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     root: String,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    dtks: Vec<u64>,
     proc_fd: i32,
     page: u64,
     /// stat files kept open, and how many may be (below RLIMIT_NOFILE)
@@ -492,8 +549,8 @@ pub struct Scanner {
     // network (macOS nettop), on demand
     net_until_ns: u64,
     net_last_ns: u64,
-    net_prev: HashMap<i32, [u64; 2]>,
-    net_rates: HashMap<i32, [f64; 2]>,
+    net_prev: HashMap<i32, [u64; 2], sys::FastBuildHasher>,
+    net_rates: HashMap<i32, [f64; 2], sys::FastBuildHasher>,
     net_ok: bool,
 }
 
@@ -512,8 +569,8 @@ impl Scanner {
     pub fn new_at(root: &str) -> Scanner {
         let mut s = Scanner {
             list: Vec::new(),
-            prev: HashMap::new(),
-            next: HashMap::new(),
+            prev: HashMap::default(),
+            next: HashMap::default(),
             last_ns: 0,
             window_s: 0.0,
             unreadable: 0,
@@ -521,6 +578,7 @@ impl Scanner {
             users: Users::default(),
             energy_est: sys::IS_LINUX,
             root: root.to_string(),
+            dtks: Vec::new(),
             proc_fd: -1,
             page: 4096,
             open_fds: 0,
@@ -531,8 +589,8 @@ impl Scanner {
             args_buf: Vec::new(),
             net_until_ns: 0,
             net_last_ns: 0,
-            net_prev: HashMap::new(),
-            net_rates: HashMap::new(),
+            net_prev: HashMap::default(),
+            net_rates: HashMap::default(),
             net_ok: false,
         };
         #[cfg(target_os = "linux")]
@@ -576,7 +634,7 @@ impl Scanner {
         s
     }
 
-    fn close_fds(map: &mut HashMap<i32, Prev>, open_fds: &mut usize) {
+    fn close_fds(map: &mut HashMap<i32, Prev, sys::FastBuildHasher>, open_fds: &mut usize) {
         for v in map.values_mut() {
             if v.stat_fd >= 0 {
                 // SAFETY: the fd is owned by this entry.
@@ -658,35 +716,50 @@ impl Scanner {
         if self.proc_fd < 0 {
             return;
         }
-        let Ok(rd) = std::fs::read_dir(&self.root) else { return };
+        let Ok(croot) = std::ffi::CString::new(self.root.as_str()) else { return };
+        // SAFETY: croot is NUL-terminated.
+        let dir = unsafe { libc::opendir(croot.as_ptr()) };
+        if dir.is_null() {
+            return;
+        }
         let mut total_dticks: u64 = 0;
         let mut buf = [0u8; 1024];
-        for ent in rd.flatten() {
-            let name = ent.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if !name.starts_with(|c: char| c.is_ascii_digit()) {
+        self.dtks.clear();
+        loop {
+            // SAFETY: dir is a live DIR* from opendir; readdir returns NULL at end.
+            let ent = unsafe { libc::readdir(dir) };
+            if ent.is_null() {
+                break;
+            }
+            // SAFETY: d_name is NUL-terminated inside dirent.
+            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
+            if !name.first().is_some_and(u8::is_ascii_digit) {
                 continue;
             }
-            let Ok(pid) = name.parse::<i32>() else { continue };
+            let Some(pid) = parse_i32_bytes(name) else { continue };
             // the stat fd kept from the last scan (a read fails once its
             // process is gone, even if the pid was reused), else open it
             let mut fd = -1;
             let mut n: Option<usize> = None;
-            if let Some(o) = self.prev.get_mut(&pid)
-                && o.stat_fd >= 0
-            {
-                fd = o.stat_fd;
-                o.stat_fd = -1;
-                n = pread_all(fd, &mut buf);
-                if n.is_none() {
-                    // SAFETY: fd was owned by the entry, now by us.
-                    unsafe { libc::close(fd) };
-                    self.open_fds = self.open_fds.saturating_sub(1);
-                    fd = -1;
+            let old = if let Some(o) = self.prev.get_mut(&pid) {
+                let copy = *o;
+                if o.stat_fd >= 0 {
+                    fd = o.stat_fd;
+                    o.stat_fd = -1;
+                    n = pread_all(fd, &mut buf);
+                    if n.is_none() {
+                        // SAFETY: fd was owned by the entry, now by us.
+                        unsafe { libc::close(fd) };
+                        self.open_fds = self.open_fds.saturating_sub(1);
+                        fd = -1;
+                    }
                 }
-            }
+                Some(copy)
+            } else {
+                None
+            };
             if n.is_none() {
-                fd = open_at(self.proc_fd, &format!("{name}/stat"));
+                fd = open_at_parts(self.proc_fd, name, b"/stat");
                 if fd < 0 {
                     continue;
                 }
@@ -710,12 +783,13 @@ impl Scanner {
             };
             let mut p = Proc { pid, mem: Some(st.rss_pages * self.page), ..Default::default() };
             p.set_name(st.comm);
-            let old = self.prev.get(&pid).copied();
             let same = old.is_some_and(|o| o.start == st.start);
             let mut np = Prev { start: st.start, cpu: st.ticks, stat_fd: fd, ..Default::default() };
+            let mut dtk_for_energy = u64::MAX;
             if same && dt > 0.0 {
                 let dtk = st.ticks.saturating_sub(old.unwrap().cpu);
                 total_dticks += dtk;
+                dtk_for_energy = dtk;
                 p.cpu = Some((dtk as f64 / 100.0 / dt * 100.0) as f32);
             }
             // storage I/O: readable for our own processes only; a denied
@@ -734,7 +808,7 @@ impl Scanner {
                 }
             } else if !(same && o.io_denied) {
                 let mut ib = [0u8; 512];
-                match read_at(self.proc_fd, &format!("{name}/io"), &mut ib) {
+                match read_at_parts(self.proc_fd, name, b"/io", &mut ib) {
                     Some(k) => {
                         if let Some(io) = parse_io(&ib[..k]) {
                             np.rd = Some(io[0]);
@@ -755,18 +829,19 @@ impl Scanner {
             }
             self.next.insert(pid, np);
             self.list.push(p);
+            self.dtks.push(dtk_for_energy);
         }
+        // SAFETY: dir came from opendir above.
+        unsafe { libc::closedir(dir) };
         // energy estimate: package power split by each process's CPU time
         if let Some(w) = cpu_w
             && total_dticks > 0
             && dt > 0.0
         {
-            for p in &mut self.list {
-                if let (Some(old), Some(cur)) = (self.prev.get(&p.pid), self.next.get(&p.pid))
-                    && old.start == cur.start
-                {
-                    let share = cur.cpu.saturating_sub(old.cpu) as f64 / total_dticks as f64;
-                    p.watts = Some((share * w) as f32);
+            let inv = w / total_dticks as f64;
+            for (p, &dtk) in self.list.iter_mut().zip(&self.dtks) {
+                if dtk != u64::MAX {
+                    p.watts = Some((dtk as f64 * inv) as f32);
                 }
             }
         }
@@ -835,7 +910,7 @@ impl Scanner {
         let dt = if self.net_last_ns > 0 { (now_ns - self.net_last_ns) as f64 / 1e9 } else { 0.0 };
         self.net_last_ns = now_ns;
         let Some(out) = run_capture("/usr/bin/nettop", &["-P", "-L", "1", "-x", "-n", "-J", "bytes_in,bytes_out"], 1500) else { return };
-        let mut cur = HashMap::new();
+        let mut cur = HashMap::default();
         self.net_rates.clear();
         for line in String::from_utf8_lossy(&out).split('\n') {
             let Some((pid, rx, tx)) = parse_nettop_line(line) else { continue };
@@ -944,6 +1019,35 @@ impl Drop for Scanner {
             unsafe { libc::close(self.proc_fd) };
         }
     }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> i32 {
+    let total = pid.len() + suffix.len();
+    if total >= 48 || pid.contains(&0) {
+        return -1;
+    }
+    let mut path = [0u8; 48];
+    path[..pid.len()].copy_from_slice(pid);
+    path[pid.len()..total].copy_from_slice(suffix);
+    // path[total] is already 0 (NUL terminator)
+    // SAFETY: path is NUL-terminated; dirfd is an open directory or the call fails.
+    unsafe { libc::openat(dirfd, path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
+    if dirfd < 0 {
+        return None;
+    }
+    let fd = open_at_parts(dirfd, pid, suffix);
+    if fd < 0 {
+        return None;
+    }
+    let r = pread_all(fd, buf);
+    // SAFETY: fd was opened above.
+    unsafe { libc::close(fd) };
+    r
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

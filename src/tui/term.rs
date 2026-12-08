@@ -198,30 +198,80 @@ impl Screen {
     /// Longest SGR sequence: "\x1b[0;1;2;38;2;255;255;255;48;2;255;255;255m".
     pub const MAX_SGR: usize = 48;
 
-    fn ink_sgr(out: &mut Vec<u8>, ink: Ink, bg: bool) {
-        let base = if bg { 48 } else { 38 };
+    #[inline]
+    fn push_u8(out: &mut Vec<u8>, v: u8) {
+        if v >= 100 {
+            out.push(b'0' + v / 100);
+            out.push(b'0' + (v / 10) % 10);
+            out.push(b'0' + v % 10);
+        } else if v >= 10 {
+            out.push(b'0' + v / 10);
+            out.push(b'0' + v % 10);
+        } else {
+            out.push(b'0' + v);
+        }
+    }
+
+    #[inline]
+    fn push_usize(out: &mut Vec<u8>, mut v: usize) {
+        if v < 10 {
+            out.push(b'0' + v as u8);
+            return;
+        }
+        if v < 100 {
+            out.push(b'0' + (v / 10) as u8);
+            out.push(b'0' + (v % 10) as u8);
+            return;
+        }
+        if v < 1000 {
+            out.push(b'0' + (v / 100) as u8);
+            out.push(b'0' + ((v / 10) % 10) as u8);
+            out.push(b'0' + (v % 10) as u8);
+            return;
+        }
+        let mut buf = [0u8; 20];
+        let mut i = 20;
+        while v > 0 {
+            i -= 1;
+            buf[i] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+        out.extend_from_slice(&buf[i..]);
+    }
+
+    #[inline]
+    fn ink_sgr(out: &mut Vec<u8>, ink: Ink, bg: bool, truecolor: bool) {
         match ink {
             Ink::Default => {}
             Ink::Ansi(c) => {
                 let n = c as u8;
                 if n != 0 {
-                    let _ = write!(out, ";{}", if bg { 40 } else { 30 } + n);
+                    out.push(b';');
+                    Self::push_u8(out, if bg { 40 } else { 30 } + n);
                 }
             }
             Ink::X256(i) => {
-                let _ = write!(out, ";{base};5;{i}");
+                out.extend_from_slice(if bg { b";48;5;" } else { b";38;5;" });
+                Self::push_u8(out, i);
             }
             Ink::Rgb(r, g, b) => {
-                if TRUECOLOR.load(Ordering::Relaxed) {
-                    let _ = write!(out, ";{base};2;{r};{g};{b}");
+                if truecolor {
+                    out.extend_from_slice(if bg { b";48;2;" } else { b";38;2;" });
+                    Self::push_u8(out, r);
+                    out.push(b';');
+                    Self::push_u8(out, g);
+                    out.push(b';');
+                    Self::push_u8(out, b);
                 } else {
-                    let _ = write!(out, ";{base};5;{}", to256(r, g, b));
+                    out.extend_from_slice(if bg { b";48;5;" } else { b";38;5;" });
+                    Self::push_u8(out, to256(r, g, b));
                 }
             }
         }
     }
 
-    pub fn sgr(out: &mut Vec<u8>, st: Style) {
+    #[inline]
+    fn sgr_tc(out: &mut Vec<u8>, st: Style, truecolor: bool) {
         out.extend_from_slice(b"\x1b[0");
         if st.bold {
             out.extend_from_slice(b";1");
@@ -229,36 +279,57 @@ impl Screen {
         if st.dim {
             out.extend_from_slice(b";2");
         }
-        Self::ink_sgr(out, st.fg, false);
-        Self::ink_sgr(out, st.bg, true);
+        Self::ink_sgr(out, st.fg, false, truecolor);
+        Self::ink_sgr(out, st.bg, true, truecolor);
         out.push(b'm');
+    }
+
+    pub fn sgr(out: &mut Vec<u8>, st: Style) {
+        Self::sgr_tc(out, st, TRUECOLOR.load(Ordering::Relaxed));
     }
 
     /// Emit changed cells and swap. Returns bytes written.
     pub fn flush(&mut self, w: &mut dyn Write) -> usize {
         let mut o = std::mem::take(&mut self.out);
         o.clear();
-        if self.full {
+        let full = self.full;
+        if full {
             o.extend_from_slice(b"\x1b[0m\x1b[2J");
         }
+        let truecolor = TRUECOLOR.load(Ordering::Relaxed);
         let mut cur: Option<Style> = None;
         let (mut cx, mut cy) = (usize::MAX, usize::MAX);
+        let width = self.w;
         for y in 0..self.h {
-            for x in 0..self.w {
-                let i = y * self.w + x;
-                let b = self.back[i];
-                if !self.full && b == self.front[i] {
+            let row_start = y * width;
+            let row_end = row_start + width;
+            let back_row = &self.back[row_start..row_end];
+            let front_row = &self.front[row_start..row_end];
+            if !full && back_row == front_row {
+                continue;
+            }
+            for x in 0..width {
+                let b = back_row[x];
+                if !full && b == front_row[x] {
                     continue;
                 }
                 if cy != y || cx != x {
-                    let _ = write!(o, "\x1b[{};{}H", y + 1, x + 1);
+                    o.extend_from_slice(b"\x1b[");
+                    Self::push_usize(&mut o, y + 1);
+                    o.push(b';');
+                    Self::push_usize(&mut o, x + 1);
+                    o.push(b'H');
                 }
                 if cur != Some(b.st) {
-                    Self::sgr(&mut o, b.st);
+                    Self::sgr_tc(&mut o, b.st, truecolor);
                     cur = Some(b.st);
                 }
-                let mut tmp = [0u8; 4];
-                o.extend_from_slice(b.ch.encode_utf8(&mut tmp).as_bytes());
+                if b.ch.is_ascii() {
+                    o.push(b.ch as u8);
+                } else {
+                    let mut tmp = [0u8; 4];
+                    o.extend_from_slice(b.ch.encode_utf8(&mut tmp).as_bytes());
+                }
                 cx = x + 1;
                 cy = y;
             }
@@ -269,9 +340,9 @@ impl Screen {
             o.extend_from_slice(b"\x1b[0m");
             let _ = w.write_all(&o);
             let _ = w.flush();
+            self.front.copy_from_slice(&self.back);
             o.len()
         };
-        self.front.copy_from_slice(&self.back);
         self.full = false;
         self.out = o;
         n

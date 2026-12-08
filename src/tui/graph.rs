@@ -59,17 +59,40 @@ pub const METER_BG: Ink = Ink::rgb(0x40, 0x40, 0x40);
 const UP_LEFT: [u8; 4] = [6, 2, 1, 0]; // dot bits from the bottom up
 const UP_RIGHT: [u8; 4] = [7, 5, 4, 3];
 
+const fn build_braille(up: bool) -> [[char; 5]; 5] {
+    let mut t = [['\u{2800}'; 5]; 5];
+    let mut l = 0usize;
+    while l < 5 {
+        let mut r = 0usize;
+        while r < 5 {
+            let mut bits: u32 = 0;
+            let mut k = 0;
+            while k < l {
+                bits |= 1 << if up { UP_LEFT[k] } else { UP_LEFT[3 - k] };
+                k += 1;
+            }
+            let mut k = 0;
+            while k < r {
+                bits |= 1 << if up { UP_RIGHT[k] } else { UP_RIGHT[3 - k] };
+                k += 1;
+            }
+            t[l][r] = char::from_u32(0x2800 + bits).unwrap();
+            r += 1;
+        }
+        l += 1;
+    }
+    t
+}
+
+static BRAILLE_UP: [[char; 5]; 5] = build_braille(true);
+static BRAILLE_DOWN: [[char; 5]; 5] = build_braille(false);
+
 /// Braille cell with the bottom `l` dots of the left column and `r` of the
 /// right one filled (Up), or the top ones (Down). l, r in 0..4.
+#[inline]
 pub fn cell(l: u8, r: u8, dir: Dir) -> char {
-    let mut bits: u32 = 0;
-    for k in 0..l.min(4) as usize {
-        bits |= 1 << if dir == Dir::Up { UP_LEFT[k] } else { UP_LEFT[3 - k] };
-    }
-    for k in 0..r.min(4) as usize {
-        bits |= 1 << if dir == Dir::Up { UP_RIGHT[k] } else { UP_RIGHT[3 - k] };
-    }
-    char::from_u32(0x2800 + bits).unwrap_or(' ')
+    let (l, r) = (l.min(4) as usize, r.min(4) as usize);
+    if dir == Dir::Up { BRAILLE_UP[l][r] } else { BRAILLE_DOWN[l][r] }
 }
 
 /// x > 0 (false for NaN).
@@ -114,41 +137,54 @@ pub fn draw(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Sr
         return;
     }
     let n = 2 * w;
+    let empty_bg = if o.background { BG } else { Ink::Default };
+    let empty_st = Style { bg: empty_bg, ..Style::PLAIN };
+    let base_ch = cell(1, 1, o.dir);
+    let base_row_idx = if o.dir == Dir::Up { h - 1 } else { 0 };
+    // Precompute row colours once when colouring by height (avoids h*w gradient calls).
+    let mut row_fg = [Ink::Default; 64];
+    if o.color == ColorBy::Height {
+        for r in 0..h.min(row_fg.len()) {
+            let frac = (if o.dir == Dir::Up { h - r } else { r + 1 }) as f64 / h as f64;
+            row_fg[r] = o.grad.at(frac);
+        }
+    }
     for cx in 0..w {
         let vl = src.at(n, 2 * cx);
         let vr = src.at(n, 2 * cx + 1);
         let ll = level(vl, o.top, h);
         let lr = level(vr, o.top, h);
-        let vmax = (vl.unwrap_or(0.0) as f64).max(vr.unwrap_or(0.0) as f64);
+        let val_fg = if o.color == ColorBy::Value && (ll > 0 || lr > 0) {
+            let vmax = (vl.unwrap_or(0.0) as f64).max(vr.unwrap_or(0.0) as f64);
+            o.grad.at(if o.top > 0.0 { vmax / o.top } else { 0.0 })
+        } else {
+            Ink::Default
+        };
         for r in 0..h {
             // dots below (up) or above (down) this row
             let base = if o.dir == Dir::Up { (h - 1 - r) * 4 } else { r * 4 };
             let fl = ll.saturating_sub(base).min(4) as u8;
             let fr = lr.saturating_sub(base).min(4) as u8;
-            let mut st = Style { bg: if o.background { BG } else { Ink::Default }, ..Style::PLAIN };
             if fl == 0 && fr == 0 {
-                let base_row = if o.dir == Dir::Up { r == h - 1 } else { r == 0 };
                 if let Some(bl) = o.baseline
-                    && base_row
+                    && r == base_row_idx
                 {
-                    s.put(x + cx, y + r, cell(1, 1, o.dir), Style::ink(bl));
+                    s.put(x + cx, y + r, base_ch, Style::ink(bl));
                     continue;
                 }
-                s.put(x + cx, y + r, ' ', st);
+                s.put(x + cx, y + r, ' ', empty_st);
                 continue;
             }
-            let frac = match o.color {
-                ColorBy::Height => (if o.dir == Dir::Up { h - r } else { r + 1 }) as f64 / h as f64,
-                ColorBy::Value => {
-                    if o.top > 0.0 {
-                        vmax / o.top
-                    } else {
-                        0.0
-                    }
+            let fg = if o.color == ColorBy::Height {
+                if r < row_fg.len() {
+                    row_fg[r]
+                } else {
+                    o.grad.at((if o.dir == Dir::Up { h - r } else { r + 1 }) as f64 / h as f64)
                 }
+            } else {
+                val_fg
             };
-            st.fg = o.grad.at(frac);
-            s.put(x + cx, y + r, cell(fl, fr, o.dir), st);
+            s.put(x + cx, y + r, cell(fl, fr, o.dir), Style { fg, bg: empty_bg, ..Style::PLAIN });
         }
     }
 }

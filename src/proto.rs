@@ -170,9 +170,24 @@ impl RFrame {
 
     /// Convert an in-process query result (the file fallback of the CLI).
     pub fn from_result(res: &QueryResult) -> RFrame {
-        let mut b = Vec::new();
-        encode_result(&mut b, res);
-        decode_result(&b[5..]).expect("own encoding")
+        let mut series = Vec::with_capacity(res.series.len());
+        for s in &res.series {
+            let scale = if s.scale == 0 { 1 } else { s.scale };
+            let mut b = Vec::with_capacity(s.aggs.len());
+            for a in &s.aggs {
+                b.push(match a.avg() {
+                    None => Bucket { n: 0, min: NONE, avg: NONE, max: NONE },
+                    Some(avg) => Bucket {
+                        n: a.n.min(i32::MAX as i64) as i32,
+                        min: clamp32(a.min),
+                        avg: clamp32(avg.round() as i64),
+                        max: clamp32(a.max),
+                    },
+                });
+            }
+            series.push(RSeries { name: s.name.clone(), scale, b });
+        }
+        RFrame { start: res.start, step: res.step, nb: res.nb as u32, tier: res.tier.clone(), series }
     }
 }
 
@@ -396,11 +411,12 @@ pub struct Conn {
     pub stream: Stream,
     inbuf: Vec<u8>,
     start: usize,
+    read_buf: Box<[u8; 65536]>,
 }
 
 impl Conn {
     pub fn new(stream: Stream) -> Conn {
-        Conn { stream, inbuf: Vec::with_capacity(64 * 1024), start: 0 }
+        Conn { stream, inbuf: Vec::with_capacity(64 * 1024), start: 0, read_buf: Box::new([0u8; 65536]) }
     }
 
     pub fn open(addr: &str) -> io::Result<Conn> {
@@ -415,8 +431,8 @@ impl Conn {
         self.stream.write_all(data)
     }
 
-    /// The next complete buffered frame (type, payload), if any.
-    pub fn poll_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, ConnError> {
+    /// The next complete buffered frame (type, payload slice), if any, without allocating.
+    pub fn poll_frame_ref(&mut self) -> Result<Option<(u8, &[u8])>, ConnError> {
         let avail = &self.inbuf[self.start..];
         if avail.len() < 4 {
             return Ok(None);
@@ -425,44 +441,51 @@ impl Conn {
         if n == 0 || n > MAX_FRAME {
             return Err(ConnError::Corrupt);
         }
-        if avail.len() < 4 + n as usize {
+        let total = 4 + n as usize;
+        if avail.len() < total {
             return Ok(None);
         }
-        let ty = avail[4];
-        let payload = avail[5..4 + n as usize].to_vec();
-        self.start += 4 + n as usize;
-        Ok(Some((ty, payload)))
+        let s = self.start;
+        self.start += total;
+        let ty = self.inbuf[s + 4];
+        Ok(Some((ty, &self.inbuf[s + 5..s + total])))
+    }
+
+    /// Copy the next complete buffered frame's payload into `out`, returning its
+    /// type byte (zero allocations once `out` has capacity).
+    pub fn poll_frame_into(&mut self, out: &mut Vec<u8>) -> Result<Option<u8>, ConnError> {
+        let Some((ty, p)) = self.poll_frame_ref()? else { return Ok(None) };
+        out.clear();
+        out.extend_from_slice(p);
+        Ok(Some(ty))
+    }
+
+    /// The next complete buffered frame (type, payload), if any.
+    pub fn poll_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>, ConnError> {
+        Ok(self.poll_frame_ref()?.map(|(ty, p)| (ty, p.to_vec())))
     }
 
     /// Read more bytes (wait up to timeout_ms). Ok(false) at EOF.
     pub fn fill(&mut self, timeout_ms: i32) -> Result<bool, ConnError> {
         if self.start > 0 {
-            self.inbuf.drain(..self.start);
+            if self.start == self.inbuf.len() {
+                self.inbuf.clear();
+            } else {
+                self.inbuf.drain(..self.start);
+            }
             self.start = 0;
         }
         if !wait_readable(self.fd(), timeout_ms)? {
             return Err(ConnError::Timeout);
         }
-        let old = self.inbuf.len();
-        self.inbuf.resize(old + 65536, 0);
-        let r = self.stream.read(&mut self.inbuf[old..]);
-        match r {
-            Ok(0) => {
-                self.inbuf.truncate(old);
-                Ok(false)
-            }
+        match self.stream.read(&mut self.read_buf[..]) {
+            Ok(0) => Ok(false),
             Ok(k) => {
-                self.inbuf.truncate(old + k);
+                self.inbuf.extend_from_slice(&self.read_buf[..k]);
                 Ok(true)
             }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => {
-                self.inbuf.truncate(old);
-                Ok(true)
-            }
-            Err(e) => {
-                self.inbuf.truncate(old);
-                Err(e.into())
-            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => Ok(true),
+            Err(e) => Err(e.into()),
         }
     }
 

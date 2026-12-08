@@ -40,8 +40,8 @@ pub fn unzigzag(u: u64) -> i64 {
 
 // ---------------------------------------------------------------- CRC32
 
-const fn crc_table() -> [u32; 256] {
-    let mut t = [0u32; 256];
+const fn crc_tables() -> [[u32; 256]; 8] {
+    let mut t = [[0u32; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut c = i as u32;
@@ -50,20 +50,76 @@ const fn crc_table() -> [u32; 256] {
             c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
             k += 1;
         }
-        t[i] = c;
+        t[0][i] = c;
         i += 1;
+    }
+    let mut s = 1;
+    while s < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let c = t[s - 1][i];
+            t[s][i] = (c >> 8) ^ t[0][(c & 0xff) as usize];
+            i += 1;
+        }
+        s += 1;
     }
     t
 }
-static CRC_TABLE: [u32; 256] = crc_table();
+static CRC_TABLES: [[u32; 256]; 8] = crc_tables();
+
+/// Slice-by-8 IEEE CRC32 (zlib/PNG), safe fallback on all architectures.
+fn crc32_sw(data: &[u8]) -> u32 {
+    let mut c = 0xFFFF_FFFFu32;
+    let (chunks, rem) = data.as_chunks::<8>();
+    for ch in chunks {
+        c ^= u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        let d = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+        c = CRC_TABLES[7][(c & 0xff) as usize]
+            ^ CRC_TABLES[6][((c >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[5][((c >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[4][(c >> 24) as usize]
+            ^ CRC_TABLES[3][(d & 0xff) as usize]
+            ^ CRC_TABLES[2][((d >> 8) & 0xff) as usize]
+            ^ CRC_TABLES[1][((d >> 16) & 0xff) as usize]
+            ^ CRC_TABLES[0][(d >> 24) as usize];
+    }
+    for &b in rem {
+        c = CRC_TABLES[0][((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    }
+    c ^ 0xFFFF_FFFF
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32_aarch64(data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32b, __crc32d, __crc32h, __crc32w};
+    let mut c = 0xFFFF_FFFFu32;
+    let (chunks, mut rem) = data.as_chunks::<8>();
+    for &ch in chunks {
+        c = __crc32d(c, u64::from_le_bytes(ch));
+    }
+    if rem.len() >= 4 {
+        c = __crc32w(c, u32::from_le_bytes(rem[..4].try_into().unwrap()));
+        rem = &rem[4..];
+    }
+    if rem.len() >= 2 {
+        c = __crc32h(c, u16::from_le_bytes(rem[..2].try_into().unwrap()));
+        rem = &rem[2..];
+    }
+    if let Some(&b) = rem.first() {
+        c = __crc32b(c, b);
+    }
+    c ^ 0xFFFF_FFFF
+}
 
 /// IEEE CRC32 (zlib/PNG).
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut c = 0xFFFF_FFFFu32;
-    for &b in data {
-        c = CRC_TABLE[((c ^ b as u32) & 0xff) as usize] ^ (c >> 8);
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("crc") {
+        // SAFETY: ARMv8 CRC32 feature detected at runtime.
+        return unsafe { crc32_aarch64(data) };
     }
-    c ^ 0xFFFF_FFFF
+    crc32_sw(data)
 }
 
 // ---------------------------------------------------------------- writing
@@ -84,28 +140,39 @@ pub trait Put {
 }
 
 impl Put for Vec<u8> {
+    #[inline]
     fn varint(&mut self, mut v: u64) {
+        if v < 0x80 {
+            self.push(v as u8);
+            return;
+        }
         while v >= 0x80 {
             self.push(v as u8 | 0x80);
             v >>= 7;
         }
         self.push(v as u8);
     }
+    #[inline]
     fn u16le(&mut self, v: u16) {
         self.extend_from_slice(&v.to_le_bytes())
     }
+    #[inline]
     fn u32le(&mut self, v: u32) {
         self.extend_from_slice(&v.to_le_bytes())
     }
+    #[inline]
     fn i32le(&mut self, v: i32) {
         self.extend_from_slice(&v.to_le_bytes())
     }
+    #[inline]
     fn u64le(&mut self, v: u64) {
         self.extend_from_slice(&v.to_le_bytes())
     }
+    #[inline]
     fn i64le(&mut self, v: i64) {
         self.extend_from_slice(&v.to_le_bytes())
     }
+    #[inline]
     fn vstr(&mut self, s: &[u8]) {
         self.varint(s.len() as u64);
         self.extend_from_slice(s);
@@ -122,17 +189,21 @@ pub struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    #[inline]
     pub fn new(data: &'a [u8]) -> Self {
         Reader { data, pos: 0 }
     }
+    #[inline]
     pub fn rest(&self) -> usize {
         self.data.len() - self.pos
     }
+    #[inline]
     pub fn byte(&mut self) -> Result<u8, Corrupt> {
         let b = *self.data.get(self.pos).ok_or(Corrupt)?;
         self.pos += 1;
         Ok(b)
     }
+    #[inline]
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], Corrupt> {
         if n > self.rest() {
             return Err(Corrupt);
@@ -140,27 +211,38 @@ impl<'a> Reader<'a> {
         self.pos += n;
         Ok(&self.data[self.pos - n..self.pos])
     }
+    #[inline]
     fn arr<const N: usize>(&mut self) -> Result<[u8; N], Corrupt> {
         Ok(self.take(N)?.try_into().unwrap())
     }
+    #[inline]
     pub fn u16le(&mut self) -> Result<u16, Corrupt> {
         Ok(u16::from_le_bytes(self.arr()?))
     }
+    #[inline]
     pub fn u32le(&mut self) -> Result<u32, Corrupt> {
         Ok(u32::from_le_bytes(self.arr()?))
     }
+    #[inline]
     pub fn i32le(&mut self) -> Result<i32, Corrupt> {
         Ok(i32::from_le_bytes(self.arr()?))
     }
+    #[inline]
     pub fn u64le(&mut self) -> Result<u64, Corrupt> {
         Ok(u64::from_le_bytes(self.arr()?))
     }
+    #[inline]
     pub fn i64le(&mut self) -> Result<i64, Corrupt> {
         Ok(i64::from_le_bytes(self.arr()?))
     }
+    #[inline]
     pub fn varint(&mut self) -> Result<u64, Corrupt> {
-        let mut v = 0u64;
-        let mut shift = 0u32;
+        let b0 = self.byte()?;
+        if b0 < 0x80 {
+            return Ok(b0 as u64);
+        }
+        let mut v = (b0 & 0x7f) as u64;
+        let mut shift = 7u32;
         loop {
             let b = self.byte()?;
             if shift == 63 && b > 1 {
@@ -176,10 +258,12 @@ impl<'a> Reader<'a> {
             }
         }
     }
+    #[inline]
     pub fn svarint(&mut self) -> Result<i64, Corrupt> {
         Ok(unzigzag(self.varint()?))
     }
     /// varint length + bytes
+    #[inline]
     pub fn vstr(&mut self) -> Result<&'a [u8], Corrupt> {
         let n = self.varint()?;
         if n > self.rest() as u64 {
@@ -193,13 +277,26 @@ impl<'a> Reader<'a> {
 
 const SEL_COUNT: [usize; 16] = [240, 120, 60, 30, 20, 15, 12, 10, 8, 7, 6, 5, 4, 3, 2, 1];
 const SEL_BITS: [u32; 16] = [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 30, 60];
+const SEL_MASK: [u64; 16] = [
+    0,
+    0,
+    (1u64 << 1) - 1,
+    (1u64 << 2) - 1,
+    (1u64 << 3) - 1,
+    (1u64 << 4) - 1,
+    (1u64 << 5) - 1,
+    (1u64 << 6) - 1,
+    (1u64 << 7) - 1,
+    (1u64 << 8) - 1,
+    (1u64 << 10) - 1,
+    (1u64 << 12) - 1,
+    (1u64 << 15) - 1,
+    (1u64 << 20) - 1,
+    (1u64 << 30) - 1,
+    (1u64 << 60) - 1,
+];
 
 pub const MAX_SIMPLE8B: u64 = (1 << 60) - 1;
-
-#[inline]
-fn bits_needed(v: u64) -> u32 {
-    64 - v.leading_zeros()
-}
 
 /// Append Simple-8b words for `vals` (each must be <= MAX_SIMPLE8B).
 /// Returns the number of words written.
@@ -208,27 +305,48 @@ pub fn simple8b_encode(out: &mut Vec<u8>, vals: &[u64]) -> usize {
     let mut words = 0;
     while i < vals.len() {
         let remaining = vals.len() - i;
-        let mut sel = 0;
-        while sel < 16 {
-            // zero-run selectors only for full runs, so the decoder knows n
-            if sel < 2 && remaining < SEL_COUNT[sel] {
-                sel += 1;
-                continue;
+        // Walk selectors from 15 (n=1, 60 bits) down to 2 (n=60, 1 bit): as s
+        // decreases, count grows and mask shrinks, so the first failure is the
+        // exact boundary of the lowest valid selector in 2..16.
+        let mut sel = 16usize;
+        let mut or_acc = 0u64;
+        let mut scanned = 0usize;
+        let tail = &vals[i..];
+        for s in (2..16).rev() {
+            let n = SEL_COUNT[s].min(remaining);
+            while scanned < n {
+                or_acc |= tail[scanned];
+                scanned += 1;
             }
-            let n = SEL_COUNT[sel].min(remaining);
-            let bits = SEL_BITS[sel];
-            if vals[i..i + n].iter().all(|&v| bits_needed(v) <= bits) {
+            if or_acc <= SEL_MASK[s] {
+                sel = s;
+            } else {
                 break;
             }
-            sel += 1;
+        }
+        // Only check zero-run selectors (0: 240 zeros, 1: 120 zeros) when all
+        // 60 values checked for sel 2 were zero and enough remain.
+        if sel == 2 && or_acc == 0 && remaining >= 120 {
+            let mut z = scanned;
+            let limit = remaining.min(240);
+            while z < limit && tail[z] == 0 {
+                z += 1;
+            }
+            if z >= 240 {
+                sel = 0;
+            } else if z >= 120 {
+                sel = 1;
+            }
         }
         assert!(sel < 16, "simple8b value exceeds 60 bits");
         let n = SEL_COUNT[sel].min(remaining);
         let mut word = (sel as u64) << 60;
         if sel >= 2 {
             let bits = SEL_BITS[sel];
-            for (k, &v) in vals[i..i + n].iter().enumerate() {
-                word |= v << (bits * k as u32);
+            let mut shift = 0u32;
+            for &v in &tail[..n] {
+                word |= v << shift;
+                shift += bits;
             }
         }
         out.u64le(word);
@@ -245,7 +363,6 @@ pub fn simple8b_decode(r: &mut Reader, nwords: usize, out: &mut [u64]) -> Result
         let word = r.u64le()?;
         let sel = (word >> 60) as usize;
         let n = SEL_COUNT[sel];
-        let bits = SEL_BITS[sel];
         let take = n.min(out.len() - i);
         if take == 0 {
             return Err(Corrupt);
@@ -256,9 +373,12 @@ pub fn simple8b_decode(r: &mut Reader, nwords: usize, out: &mut [u64]) -> Result
             }
             out[i..i + n].fill(0);
         } else {
-            let mask = (1u64 << bits) - 1;
-            for (k, o) in out[i..i + take].iter_mut().enumerate() {
-                *o = (word >> (bits * k as u32)) & mask;
+            let bits = SEL_BITS[sel];
+            let mask = SEL_MASK[sel];
+            let mut w = word;
+            for o in &mut out[i..i + take] {
+                *o = w & mask;
+                w >>= bits;
             }
         }
         i += take;
@@ -305,31 +425,45 @@ impl Scratch {
 
 fn encode_mode(u: &mut Vec<u64>, words: &mut Vec<u8>, out: &mut Vec<u8>, mode: Mode, vals: &[i64]) -> Result<(), Overflow> {
     u.clear();
+    let mut or_all = 0u64;
     match mode {
         Mode::Empty | Mode::Constant => unreachable!(),
         Mode::Frame => {
             let lo = *vals.iter().min().unwrap();
             out.svarint(lo);
-            u.extend(vals.iter().map(|&v| v.wrapping_sub(lo) as u64));
+            u.reserve(vals.len());
+            for &v in vals {
+                let x = v.wrapping_sub(lo) as u64;
+                or_all |= x;
+                u.push(x);
+            }
         }
         Mode::Delta => {
             out.svarint(vals[0]);
-            u.extend(vals.windows(2).map(|w| zigzag(w[1].wrapping_sub(w[0]))));
+            u.reserve(vals.len().saturating_sub(1));
+            for w in vals.windows(2) {
+                let x = zigzag(w[1].wrapping_sub(w[0]));
+                or_all |= x;
+                u.push(x);
+            }
         }
         Mode::Dod => {
             out.svarint(vals[0]);
             if vals.len() >= 2 {
                 let mut pd = vals[1].wrapping_sub(vals[0]);
                 out.svarint(pd);
+                u.reserve(vals.len() - 2);
                 for w in vals[1..].windows(2) {
                     let d = w[1].wrapping_sub(w[0]);
-                    u.push(zigzag(d.wrapping_sub(pd)));
+                    let x = zigzag(d.wrapping_sub(pd));
+                    or_all |= x;
+                    u.push(x);
                     pd = d;
                 }
             }
         }
     }
-    if u.iter().any(|&x| x > MAX_SIMPLE8B) {
+    if or_all > MAX_SIMPLE8B {
         return Err(Overflow);
     }
     // the word count comes first, so encode into a side buffer
@@ -348,6 +482,8 @@ pub fn encode_column(s: &mut Scratch, out: &mut Vec<u8>, slots: &[i64]) -> Resul
     let mut nruns = 0u64;
     let mut present = true;
     let mut run = 0u64;
+    let mut first_val = 0i64;
+    let mut all_same = true;
     for &v in slots {
         let p = v != MISSING;
         if p != present {
@@ -358,6 +494,11 @@ pub fn encode_column(s: &mut Scratch, out: &mut Vec<u8>, slots: &[i64]) -> Resul
         }
         run += 1;
         if p {
+            if s.vals.is_empty() {
+                first_val = v;
+            } else if v != first_val {
+                all_same = false;
+            }
             s.vals.push(v);
         }
     }
@@ -371,9 +512,9 @@ pub fn encode_column(s: &mut Scratch, out: &mut Vec<u8>, slots: &[i64]) -> Resul
         out.push(Mode::Empty as u8);
         return Ok(());
     }
-    if vals.iter().all(|&v| v == vals[0]) {
+    if all_same {
         out.push(Mode::Constant as u8);
-        out.svarint(vals[0]);
+        out.svarint(first_val);
         return Ok(());
     }
     let mut best: Option<Mode> = None;
@@ -410,21 +551,30 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
     let mut pos = 0usize;
     let mut present = true;
     let mut npresent = 0usize;
-    for _ in 0..nruns {
+    let all_present = nruns == 1;
+    if all_present {
         let run = r.varint()?;
-        if run > (out.len() - pos) as u64 {
+        if run != out.len() as u64 {
             return Err(Corrupt);
         }
-        let n = run as usize;
-        out[pos..pos + n].fill(if present { 0 } else { MISSING });
-        if present {
-            npresent += n;
+        npresent = out.len();
+    } else {
+        for _ in 0..nruns {
+            let run = r.varint()?;
+            if run > (out.len() - pos) as u64 {
+                return Err(Corrupt);
+            }
+            let n = run as usize;
+            out[pos..pos + n].fill(if present { 0 } else { MISSING });
+            if present {
+                npresent += n;
+            }
+            pos += n;
+            present = !present;
         }
-        pos += n;
-        present = !present;
-    }
-    if pos != out.len() {
-        return Err(Corrupt);
+        if pos != out.len() {
+            return Err(Corrupt);
+        }
     }
     let mode = r.byte()?;
     if mode == Mode::Empty as u8 {
@@ -433,13 +583,61 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
     if npresent == 0 {
         return Err(Corrupt);
     }
+    if mode == 1 {
+        let c = r.svarint()?;
+        if all_present {
+            out.fill(c);
+        } else {
+            for o in out.iter_mut() {
+                if *o != MISSING {
+                    *o = c;
+                }
+            }
+        }
+        return Ok(());
+    }
     u.clear();
     u.resize(npresent, 0);
-    match mode {
-        1 => {
-            let c = r.svarint()?;
-            u.fill(c as u64);
+    if all_present {
+        match mode {
+            2 => {
+                let lo = r.svarint()?;
+                read_words(r, u)?;
+                for (o, &v) in out.iter_mut().zip(u.iter()) {
+                    *o = lo.wrapping_add(v as i64);
+                }
+            }
+            3 => {
+                let mut prev = r.svarint()?;
+                read_words(r, &mut u[1..])?;
+                out[0] = prev;
+                for (o, &v) in out[1..].iter_mut().zip(&u[1..]) {
+                    prev = prev.wrapping_add(unzigzag(v));
+                    *o = prev;
+                }
+            }
+            4 => {
+                let mut prev = r.svarint()?;
+                out[0] = prev;
+                if npresent >= 2 {
+                    let mut d = r.svarint()?;
+                    prev = prev.wrapping_add(d);
+                    out[1] = prev;
+                    read_words(r, &mut u[2..])?;
+                    for (o, &v) in out[2..].iter_mut().zip(&u[2..]) {
+                        d = d.wrapping_add(unzigzag(v));
+                        prev = prev.wrapping_add(d);
+                        *o = prev;
+                    }
+                } else {
+                    read_words(r, &mut [])?;
+                }
+            }
+            _ => return Err(Corrupt),
         }
+        return Ok(());
+    }
+    match mode {
         2 => {
             let lo = r.svarint()?;
             read_words(r, u)?;
@@ -532,6 +730,11 @@ mod tests {
         assert_eq!(zigzag(-1), 1);
         assert_eq!(zigzag(1), 2);
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32_sw(b"123456789"), 0xCBF4_3926);
+        let sample: Vec<u8> = (0..1031).map(|i| (i * 37 + 13) as u8).collect();
+        for len in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1031] {
+            assert_eq!(crc32(&sample[..len]), crc32_sw(&sample[..len]), "len={len}");
+        }
     }
 
     #[test]

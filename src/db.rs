@@ -26,6 +26,7 @@ pub struct Db {
     scratch: Scratch,
     wal: Option<File>,
     wal_buf: Vec<u8>,
+    wal_scratch: Vec<u8>,
     wal_defined: usize,
     wal_prev: Vec<i64>,
     last_sync_ns: u64,
@@ -62,6 +63,7 @@ impl Db {
             scratch: Scratch::new(),
             wal: None,
             wal_buf: Vec::new(),
+            wal_scratch: Vec::with_capacity(256),
             wal_defined: 0,
             wal_prev: Vec::new(),
             last_sync_ns: 0,
@@ -142,17 +144,17 @@ impl Db {
     }
 
     fn wal_header(&mut self) {
-        let mut p = Vec::with_capacity(13);
-        p.push(b'H');
-        p.i64le(self.open_start);
-        p.u32le(self.interval);
+        let mut p = [0u8; 13];
+        p[0] = b'H';
+        p[1..9].copy_from_slice(&self.open_start.to_le_bytes());
+        p[9..13].copy_from_slice(&self.interval.to_le_bytes());
         self.wal_record(&p);
         self.wal_defined = 0;
         self.wal_prev.clear();
     }
 
     fn wal_sample(&mut self, reg: &Registry, slot: u32, vals: &[i64]) {
-        let mut p = Vec::with_capacity(16 + vals.len() * 2);
+        let mut p = std::mem::take(&mut self.wal_scratch);
         // definitions for new series first
         while self.wal_defined < vals.len() {
             let id = self.wal_defined;
@@ -180,6 +182,7 @@ impl Db {
             }
         }
         self.wal_record(&p);
+        self.wal_scratch = p;
     }
 
     /// Write buffered WAL records and fsync.
@@ -418,10 +421,12 @@ impl Db {
         let mut res = QueryResult::new(names, start, end, step, tier.name);
         store::query_files(&self.root, &tier, &mut res);
         // neither the raw nor the rollup files hold the open hour
-        for si in 0..res.series.len() {
-            let Some(id) = reg.find(&res.series[si].name) else { continue };
-            let Some(Some(c)) = self.cols.get(id as usize) else { continue };
-            res.add_raw_slots(si, self.open_start, self.interval, c.iter().map(|&v| v as i64), reg.get(id).scale);
+        if self.open_start < end && self.open_start.saturating_add(self.tiers.raw.chunk_secs as i64) > start {
+            for si in 0..res.series.len() {
+                let Some(id) = reg.find(&res.series[si].name) else { continue };
+                let Some(Some(c)) = self.cols.get(id as usize) else { continue };
+                res.add_raw_slots(si, self.open_start, self.interval, c.iter().map(|&v| v as i64), reg.get(id).scale);
+            }
         }
         res
     }

@@ -10,7 +10,9 @@ use crate::config::Config;
 use crate::proto::RFrame;
 use crate::report::Source;
 use crate::sys;
+use std::fmt::Write as _;
 use std::io::{self, Write};
+use std::ops::Range;
 
 /// The longest window `show` searches back for samples at full resolution.
 const MAX_WINDOW: i64 = 6 * 3600;
@@ -32,6 +34,15 @@ pub struct Cols {
     /// whole-machine (or CPU package) power
     power: Option<String>,
     press: Press,
+    // Precomputed indices into `query` for O(1) lookup in `Printer::print`.
+    idx_stall: Option<(usize, usize)>,
+    idx_disk_r: Range<usize>,
+    idx_disk_w: Range<usize>,
+    idx_disk_io: Range<usize>,
+    idx_net_rx: Range<usize>,
+    idx_net_tx: Range<usize>,
+    idx_gpu: Option<[usize; 3]>,
+    idx_power: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -92,16 +103,40 @@ impl Cols {
             gpu,
             power,
             press,
+            idx_stall: None,
+            idx_disk_r: 0..0,
+            idx_disk_w: 0..0,
+            idx_disk_io: 0..0,
+            idx_net_rx: 0..0,
+            idx_net_tx: 0..0,
+            idx_gpu: None,
+            idx_power: None,
         };
         let mut q: Vec<String> = FIXED.iter().map(|s| s.to_string()).collect();
         if press == Press::Stall {
+            let s = q.len();
             q.extend(["stall.mem".to_string(), "stall.io".to_string()]);
+            c.idx_stall = Some((s, s + 1));
         }
-        for list in [&c.disk_r, &c.disk_w, &c.disk_io, &c.net_rx, &c.net_tx] {
+        let mut push_range = |list: &[String]| -> Range<usize> {
+            let s = q.len();
             q.extend(list.iter().cloned());
+            s..q.len()
+        };
+        c.idx_disk_r = push_range(&c.disk_r);
+        c.idx_disk_w = push_range(&c.disk_w);
+        c.idx_disk_io = push_range(&c.disk_io);
+        c.idx_net_rx = push_range(&c.net_rx);
+        c.idx_net_tx = push_range(&c.net_tx);
+        if let Some(g) = &c.gpu {
+            let s = q.len();
+            q.extend(g.iter().cloned());
+            c.idx_gpu = Some([s, s + 1, s + 2]);
         }
-        q.extend(c.gpu.iter().flatten().cloned());
-        q.extend(c.power.iter().cloned());
+        if let Some(p) = &c.power {
+            c.idx_power = Some(q.len());
+            q.push(p.clone());
+        }
         c.query = q;
         c
     }
@@ -119,59 +154,198 @@ impl Cols {
     }
 
     /// One line for the sample at `t`; `get` reads a series' real value.
+    #[cfg(test)]
     pub fn row(&self, t: i64, get: &dyn Fn(&str) -> Option<f64>) -> String {
-        let num = |v: Option<f64>, d: usize| match v {
-            Some(x) => format!("{:.d$}", sys::zf(x)),
-            None => "-".to_string(),
-        };
-        let sum = |list: &[String]| -> Option<f64> {
-            let found: Vec<f64> = list.iter().filter_map(|n| get(n)).collect();
-            (!found.is_empty()).then(|| found.iter().sum())
-        };
-        let mb = |v: Option<f64>| num(v.map(|k| k / 1024.0), 1);
-        let gib = |n: &str| num(get(n).map(|m| m / 1024.0), 1);
-        let (mut dr, dw) = (sum(&self.disk_r), sum(&self.disk_w));
-        let disk = if dr.is_none() && dw.is_none() && !self.disk_io.is_empty() {
-            dr = sum(&self.disk_io);
-            format!("{}/-", mb(dr))
-        } else {
-            format!("{}/{}", mb(dr), mb(dw))
-        };
-        let press = match self.press {
-            Press::Stall => format!("{}/{}", num(get("stall.mem"), 0), num(get("stall.io"), 0)),
-            Press::Level => match get("mem.press").map(|v| v as i64) {
-                Some(1) => "normal".into(),
-                Some(2) => "warn".into(),
-                Some(4) => "critical".into(),
-                Some(v) => v.to_string(),
-                None => "-".into(),
-            },
-            Press::None => String::new(),
-        };
-        let gpu = match &self.gpu {
-            Some([w, tc, u]) => format!("{}/{}/{}", num(get(w), 0), num(get(tc), 0), num(get(u), 0)),
-            None => "-".into(),
-        };
         let tm = sys::local_tm(t);
-        format!(
-            "{:02}:{:02}:{:02} {:>5} {:>5} {:>4} {:>11} {:>5} {:>6} {:>5} {:>10} {:>13} {:>14} {:>5} {:>6} {:>12}",
-            tm.hour,
-            tm.min,
-            tm.sec,
-            num(get("cpu"), 0),
-            num(get("cpu.max"), 0),
-            num(get("cpu.nbusy"), 0),
-            format!("{}/{}/{}", num(get("cpu.usr"), 0), num(get("cpu.sys"), 0), num(get("cpu.iow"), 0)),
-            num(get("load1"), 1),
-            gib("mem.avail"),
-            gib("swap.used"),
-            press,
-            disk,
-            format!("{}/{}", mb(sum(&self.net_rx)), mb(sum(&self.net_tx))),
-            num(get("t.cpu"), 0),
-            num(self.power.as_deref().and_then(get), 0),
+        let mut out = String::with_capacity(140);
+        let mut cell = String::with_capacity(24);
+        let sum_names = |list: &[String]| -> Option<f64> {
+            let mut acc = 0.0;
+            let mut any = false;
+            for n in list {
+                if let Some(v) = get(n) {
+                    acc += v;
+                    any = true;
+                }
+            }
+            any.then_some(acc)
+        };
+        let stall = match self.press {
+            Press::Stall => Some((get("stall.mem"), get("stall.io"))),
+            _ => None,
+        };
+        let gpu = self.gpu.as_ref().map(|[w, tc, u]| [get(w), get(tc), get(u)]);
+        self.write_row(
+            &tm,
+            [
+                get("cpu"),
+                get("cpu.max"),
+                get("cpu.nbusy"),
+                get("cpu.usr"),
+                get("cpu.sys"),
+                get("cpu.iow"),
+                get("load1"),
+                get("mem.avail"),
+                get("swap.used"),
+                get("t.cpu"),
+                get("mem.press"),
+            ],
+            stall,
+            sum_names(&self.disk_r),
+            sum_names(&self.disk_w),
+            if !self.disk_io.is_empty() { sum_names(&self.disk_io) } else { None },
+            sum_names(&self.net_rx),
+            sum_names(&self.net_tx),
+            self.power.as_deref().and_then(get),
             gpu,
-        )
+            &mut cell,
+            &mut out,
+        );
+        out
+    }
+
+    /// Fast O(1)-indexed row formatter for `Printer::print` (avoids per-cell
+    /// heap allocations and repeated string lookups across `Cols::query`).
+    fn row_vals_into(&self, tm: &sys::Tm, vals: &[Option<f64>], cell: &mut String, out: &mut String) {
+        let at = |i: usize| vals.get(i).copied().flatten();
+        let sum_range = |r: &Range<usize>| -> Option<f64> {
+            let mut acc = 0.0;
+            let mut any = false;
+            for v in vals.get(r.clone()).into_iter().flatten().flatten() {
+                acc += *v;
+                any = true;
+            }
+            any.then_some(acc)
+        };
+        let fixed = [at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7), at(8), at(9), at(10)];
+        let stall = self.idx_stall.map(|(m, i)| (at(m), at(i)));
+        let gpu = self.idx_gpu.map(|[w, tc, u]| [at(w), at(tc), at(u)]);
+        self.write_row(
+            tm,
+            fixed,
+            stall,
+            sum_range(&self.idx_disk_r),
+            sum_range(&self.idx_disk_w),
+            if !self.idx_disk_io.is_empty() { sum_range(&self.idx_disk_io) } else { None },
+            sum_range(&self.idx_net_rx),
+            sum_range(&self.idx_net_tx),
+            self.idx_power.and_then(at),
+            gpu,
+            cell,
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_row(
+        &self,
+        tm: &sys::Tm,
+        fixed: [Option<f64>; 11],
+        stall: Option<(Option<f64>, Option<f64>)>,
+        disk_r: Option<f64>,
+        disk_w: Option<f64>,
+        disk_io: Option<f64>,
+        net_rx: Option<f64>,
+        net_tx: Option<f64>,
+        power: Option<f64>,
+        gpu: Option<[Option<f64>; 3]>,
+        cell: &mut String,
+        out: &mut String,
+    ) {
+        fn push_num(buf: &mut String, v: Option<f64>, d: usize) {
+            match v {
+                Some(x) => {
+                    let _ = write!(buf, "{:.d$}", sys::zf(x));
+                }
+                None => buf.push('-'),
+            }
+        }
+        fn push_col(out: &mut String, width: usize, s: &str) {
+            out.push(' ');
+            for _ in s.len()..width {
+                out.push(' ');
+            }
+            out.push_str(s);
+        }
+        let _ = write!(out, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
+        // cpu%, core%, busy
+        for (v, w) in [(fixed[0], 5), (fixed[1], 5), (fixed[2], 4)] {
+            cell.clear();
+            push_num(cell, v, 0);
+            push_col(out, w, cell);
+        }
+        // u/s/io%
+        cell.clear();
+        push_num(cell, fixed[3], 0);
+        cell.push('/');
+        push_num(cell, fixed[4], 0);
+        cell.push('/');
+        push_num(cell, fixed[5], 0);
+        push_col(out, 11, cell);
+        // load, availG, swapG
+        for (v, w) in [(fixed[6], 5), (fixed[7].map(|m| m / 1024.0), 6), (fixed[8].map(|m| m / 1024.0), 5)] {
+            cell.clear();
+            push_num(cell, v, 1);
+            push_col(out, w, cell);
+        }
+        // press
+        cell.clear();
+        match self.press {
+            Press::Stall => {
+                let (sm, si) = stall.unwrap_or((None, None));
+                push_num(cell, sm, 0);
+                cell.push('/');
+                push_num(cell, si, 0);
+            }
+            Press::Level => match fixed[10].map(|v| v as i64) {
+                Some(1) => cell.push_str("normal"),
+                Some(2) => cell.push_str("warn"),
+                Some(4) => cell.push_str("critical"),
+                Some(v) => {
+                    let _ = write!(cell, "{v}");
+                }
+                None => cell.push('-'),
+            },
+            Press::None => {}
+        }
+        push_col(out, 10, cell);
+        // disk r/w MB/s
+        cell.clear();
+        if disk_r.is_none() && disk_w.is_none() && !self.disk_io.is_empty() {
+            push_num(cell, disk_io.map(|k| k / 1024.0), 1);
+            cell.push_str("/-");
+        } else {
+            push_num(cell, disk_r.map(|k| k / 1024.0), 1);
+            cell.push('/');
+            push_num(cell, disk_w.map(|k| k / 1024.0), 1);
+        }
+        push_col(out, 13, cell);
+        // net rx/tx MB/s
+        cell.clear();
+        push_num(cell, net_rx.map(|k| k / 1024.0), 1);
+        cell.push('/');
+        push_num(cell, net_tx.map(|k| k / 1024.0), 1);
+        push_col(out, 14, cell);
+        // tCPU, W
+        cell.clear();
+        push_num(cell, fixed[9], 0);
+        push_col(out, 5, cell);
+        cell.clear();
+        push_num(cell, power, 0);
+        push_col(out, 6, cell);
+        // gpu W/°C/%
+        cell.clear();
+        match gpu {
+            Some([w, tc, u]) => {
+                push_num(cell, w, 0);
+                cell.push('/');
+                push_num(cell, tc, 0);
+                cell.push('/');
+                push_num(cell, u, 0);
+            }
+            None => cell.push('-'),
+        }
+        push_col(out, 12, cell);
     }
 }
 
@@ -181,12 +355,15 @@ pub type Row = (i64, Vec<Option<f64>>);
 /// The buckets of a frame that hold any value (one sample each when the
 /// step is the sampling interval).
 pub fn rows_of(f: &RFrame) -> Vec<Row> {
-    (0..f.nb as usize)
-        .filter_map(|i| {
-            let vals: Vec<Option<f64>> = f.series.iter().map(|s| s.avg(i)).collect();
-            vals.iter().any(Option::is_some).then(|| (f.start + i as i64 * f.step as i64, vals))
-        })
-        .collect()
+    let mut out = Vec::new();
+    for i in 0..f.nb as usize {
+        if !f.series.iter().any(|s| s.b.get(i).is_some_and(|b| b.n > 0)) {
+            continue;
+        }
+        let vals: Vec<Option<f64>> = f.series.iter().map(|s| s.avg(i)).collect();
+        out.push((f.start + i as i64 * f.step as i64, vals));
+    }
+    out
 }
 
 fn fetch(src: &mut Source, cols: &Cols, start: i64, end: i64) -> io::Result<Vec<Row>> {
@@ -238,18 +415,37 @@ struct Printer<'a> {
 
 impl Printer<'_> {
     fn print(&mut self, out: &mut dyn Write, rows: &[Row]) -> io::Result<()> {
-        let mut s = String::new();
+        let mut s = String::with_capacity(rows.len().min(512) * 140);
+        let mut cell = String::with_capacity(24);
+        let mut cached_min = i64::MIN;
+        let mut cached_tm = sys::Tm { year: 0, mon: 0, mday: 0, hour: 0, min: 0, sec: 0 };
+        let mut min_ok = false;
         for (t, vals) in rows {
-            let tm = sys::local_tm(*t);
+            let min_key = t.div_euclid(60);
+            let sec = (t - min_key * 60) as u32;
+            let tm = if min_ok && min_key == cached_min {
+                sys::Tm { sec, ..cached_tm }
+            } else {
+                let tm = sys::local_tm(*t);
+                cached_min = min_key;
+                cached_tm = tm;
+                min_ok = tm.sec == sec;
+                tm
+            };
             if self.day != Some((tm.year, tm.mon, tm.mday)) {
                 self.day = Some((tm.year, tm.mon, tm.mday));
-                s.push_str(&format!("-- {:04}-{:02}-{:02}\n", tm.year, tm.mon, tm.mday));
+                let _ = writeln!(s, "-- {:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday);
             }
-            let get = |name: &str| self.cols.query.iter().position(|q| q == name).and_then(|k| vals[k]);
-            s.push_str(&self.cols.row(*t, &get));
+            self.cols.row_vals_into(&tm, vals, &mut cell, &mut s);
             s.push('\n');
+            if s.len() >= 65536 {
+                out.write_all(s.as_bytes())?;
+                s.clear();
+            }
         }
-        out.write_all(s.as_bytes())?;
+        if !s.is_empty() {
+            out.write_all(s.as_bytes())?;
+        }
         out.flush()
     }
 }
