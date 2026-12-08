@@ -47,7 +47,12 @@ impl Db {
     pub fn new(root: &Path, tiers: Tiers) -> io::Result<Db> {
         sys::mkdirp(root)?;
         sys::mkdirp(root.join("raw"))?;
-        Ok(Db {
+        Ok(Db::detached(root, tiers))
+    }
+
+    /// A Db that has touched nothing on disk yet.
+    fn detached(root: &Path, tiers: Tiers) -> Db {
+        Db {
             root: root.to_path_buf(),
             tiers,
             interval: tiers.raw.interval,
@@ -65,7 +70,33 @@ impl Db {
             last_t: 0,
             sealed: 0,
             quiet: false,
-        })
+        }
+    }
+
+    /// The open hour that `root/wal` holds and the series it defines, read
+    /// only; None without a WAL, or when its hour is already sealed.
+    pub fn read_wal(root: &Path, tiers: Tiers) -> Option<(Db, Registry)> {
+        let data = sys::read_file(root.join("wal"), 1 << 30).ok()?;
+        let mut db = Db::detached(root, tiers);
+        let mut reg = Registry::new();
+        if !db.replay(&mut reg, &data).ok || root.join("raw").join(store::chunk_name(db.open_start)).exists() {
+            return None;
+        }
+        Some((db, reg))
+    }
+
+    /// Add the samples of `root/wal` to `res`, reading only: what a client
+    /// sees of the open hour when no daemon is running (a stopped daemon,
+    /// or right after a crash, before the next start seals it). Nothing is
+    /// added when that hour was already sealed into a chunk file, which the
+    /// file query has read.
+    pub fn add_wal_readonly(root: &Path, tiers: Tiers, res: &mut QueryResult) {
+        let Some((db, reg)) = Db::read_wal(root, tiers) else { return };
+        for si in 0..res.series.len() {
+            let Some(id) = reg.find(&res.series[si].name) else { continue };
+            let Some(Some(c)) = db.cols.get(id as usize) else { continue };
+            res.add_raw_slots(si, db.open_start, db.interval, c.iter().map(|&v| v as i64), reg.get(id).scale);
+        }
     }
 
     fn wal_path(&self) -> PathBuf {
@@ -400,6 +431,37 @@ impl Db {
 mod tests {
     use super::*;
     use crate::store::TmpDir;
+
+    #[test]
+    fn the_wal_is_readable_without_a_daemon() {
+        let root = TmpDir::new("walro");
+        let root = &root.0;
+        let hour: i64 = 1_796_594_400;
+        {
+            let mut reg = Registry::new();
+            let mut db = Db::new(root, Tiers::default()).unwrap();
+            db.recover(&mut reg, hour + 10).unwrap();
+            reg.add("cpu", 10);
+            for t in hour + 10..hour + 20 {
+                db.append(&mut reg, t, &[t - hour]).unwrap();
+            }
+            db.sync();
+            // a crash: no seal
+        }
+        let wal = std::fs::read(root.join("wal")).unwrap();
+        let mut res = QueryResult::new(&["cpu", "nope"], hour, hour + 30, 1, "raw");
+        Db::add_wal_readonly(root, Tiers::default(), &mut res);
+        let cpu = res.find("cpu").unwrap();
+        assert_eq!(cpu.scale, 10);
+        assert_eq!((cpu.aggs[9].n, cpu.aggs[10].n, cpu.aggs[19].max, cpu.aggs[20].n), (0, 1, 19, 0));
+        assert!(res.find("nope").unwrap().aggs.iter().all(|a| a.n == 0));
+        assert_eq!(std::fs::read(root.join("wal")).unwrap(), wal, "read only");
+        // once that hour is sealed, its chunk file holds it: not counted twice
+        std::fs::write(root.join("raw").join(store::chunk_name(hour)), b"x").unwrap();
+        let mut res = QueryResult::new(&["cpu"], hour, hour + 30, 1, "raw");
+        Db::add_wal_readonly(root, Tiers::default(), &mut res);
+        assert!(res.series[0].aggs.iter().all(|a| a.n == 0));
+    }
 
     #[test]
     fn append_recover_torn_tail_seal() {
