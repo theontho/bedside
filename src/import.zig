@@ -189,6 +189,10 @@ pub fn run(gpa: Allocator, cfg: *config.Config, src_dir: []const u8) !void {
     }
     var scratch = codec.Scratch.init(gpa);
     defer scratch.deinit();
+    // Files are written without syncs and made durable together (see
+    // store.Batch); on an error the unflushed ones are dropped.
+    var batch = store.Batch.init(gpa, cfg.data_dir);
+    defer batch.deinit();
     var st = Stats{};
     var out = sys.Out{};
     defer out.flush();
@@ -259,17 +263,19 @@ pub fn run(gpa: Allocator, cfg: *config.Config, src_dir: []const u8) !void {
                 var d: [10]u8 = undefined;
                 @memcpy(&d, day);
                 try raw_days.append(gpa, d);
-                try importRaw(gpa, a, cfg, &scratch, &table, now, &st);
+                try importRaw(gpa, a, cfg, &scratch, &table, now, &st, &batch);
             } else {
                 var d: [10]u8 = undefined;
                 @memcpy(&d, day);
                 if (std.mem.eql(u8, tier_name, "1m")) try m1_days.append(gpa, d);
                 const targets: []const store.Tier = if (std.mem.eql(u8, tier_name, "1m")) &.{ cfg.tiers.m1, cfg.tiers.m15 } else &.{cfg.tiers.m15};
-                try importBuckets(gpa, a, cfg, &scratch, &table, targets, now, &st);
+                try importBuckets(gpa, a, cfg, &scratch, &table, targets, now, &st, &batch);
             }
+            if (batch.pending.items.len >= store.Batch.limit) try batch.flush();
             out.print("{s}/{s}: {d} rows\n", .{ tier_name, name, nrows });
         }
     }
+    try batch.flush();
     out.print("imported {d} rows: {d} raw hours ({d} raw chunks written, {d} hours skipped because vitals already has them), {d} rollup-only files\n", .{ st.rows, st.hours, st.raw_chunks, st.skipped, st.buckets_files });
 }
 
@@ -460,7 +466,7 @@ fn mapSegment(a: Allocator, sg: *const Segment) ![]?Mapped {
     return m;
 }
 
-fn importRaw(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.Scratch, t: *const Table, now: i64, st: *Stats) !void {
+fn importRaw(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.Scratch, t: *const Table, now: i64, st: *Stats, batch: *store.Batch) !void {
     const iv: i64 = cfg.tiers.raw.interval;
     const slots: usize = cfg.tiers.raw.slots();
     var lo: i64 = std.math.maxInt(i64);
@@ -482,7 +488,7 @@ fn importRaw(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.
         if (h + 3600 > now - @mod(now, 3600)) break; // never the current hour
         var nb: [64]u8 = undefined;
         var pb: [1024]u8 = undefined;
-        const exists = sys.exists(try sys.fmtz(&pb, "{s}/{s}", .{ raw_dir, store.chunkName(&nb, h) }));
+        const exists = sys.exists(try batch.path(&pb, raw_dir, store.chunkName(&nb, h)));
         // hour's series
         var hour_arena = std.heap.ArenaAllocator.init(gpa);
         defer hour_arena.deinit();
@@ -532,17 +538,18 @@ fn importRaw(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.
             var w = try store.ChunkWriter.init(gpa, scratch, .raw, h, @intCast(iv), @intCast(slots));
             defer w.deinit();
             for (raws.items) |rs| try w.addSeries(rs.name, rs.scale, &.{rs.vals});
-            try sys.writeAtomic(raw_dir, store.chunkName(&nb, h), try w.finish());
+            try batch.write(raw_dir, store.chunkName(&nb, h), try w.finish());
             st.raw_chunks += 1;
         }
         for (cfg.tiers.rollups()) |tier| {
             if (h + 3600 <= now - tier.retention) continue;
-            try store.rollupInto(gpa, scratch, cfg.data_dir, tier, h, @intCast(iv), raws.items);
+            try store.rollupInto(gpa, scratch, cfg.data_dir, tier, h, @intCast(iv), raws.items, batch);
         }
+        if (batch.pending.items.len >= store.Batch.limit) try batch.flush();
     }
 }
 
-fn importBuckets(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.Scratch, t: *const Table, targets: []const store.Tier, now: i64, st: *Stats) !void {
+fn importBuckets(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *codec.Scratch, t: *const Table, targets: []const store.Tier, now: i64, st: *Stats, batch: *store.Batch) !void {
     _ = gpa;
     var list: std.ArrayList(store.BucketSeries) = .empty;
     for (t.segments.items) |*sg| {
@@ -606,7 +613,7 @@ fn importBuckets(gpa: Allocator, a: Allocator, cfg: *config.Config, scratch: *co
         if (list.items.len == 0) break;
         if (list.items[0].start + 86400 <= now - tier.retention) continue;
         if (@mod(@as(i64, tier.interval), @as(i64, list.items[0].interval)) != 0) continue;
-        try store.mergeBuckets(a, scratch, cfg.data_dir, tier, list.items);
+        try store.mergeBuckets(a, scratch, cfg.data_dir, tier, list.items, batch);
     }
     st.buckets_files += 1;
 }
@@ -710,17 +717,20 @@ test "rows out of time order are skipped, not a panic" {
     var scratch = codec.Scratch.init(gpa);
     defer scratch.deinit();
     var st = Stats{};
+    var batch = store.Batch.init(gpa, root);
+    defer batch.deinit();
     const base: i64 = 1_796_594_400; // an hour boundary
     const raw_text = try std.fmt.allocPrint(a, "#cols t,cpu/10\n{d},5\n{d},6\n{d},7\n", .{ base + 3700, base + 100, base + 7300 });
     const raw = try parseTable(a, raw_text, false);
-    try importRaw(gpa, a, &cfg, &scratch, &raw, base + 30 * 86400, &st);
+    try importRaw(gpa, a, &cfg, &scratch, &raw, base + 30 * 86400, &st, &batch);
     try testing.expectEqual(@as(usize, 2), st.hours);
     const m1_text = try std.fmt.allocPrint(a, "#cols t,cpu/10\n{d},5\n{d},6\n", .{ base + 1000, base + 100 });
     const m1 = try parseTable(a, m1_text, false);
-    try importBuckets(gpa, a, &cfg, &scratch, &m1, &.{ cfg.tiers.m1, cfg.tiers.m15 }, base + 86400, &st);
+    try importBuckets(gpa, a, &cfg, &scratch, &m1, &.{ cfg.tiers.m1, cfg.tiers.m15 }, base + 86400, &st, &batch);
     const m1b_text = try std.fmt.allocPrint(a, "#cols t,cpu/10\n{d},5\n{d},6\n{d},7\n", .{ base + 120, base + 60, base + 240 });
     const m1b = try parseTable(a, m1b_text, false);
-    try importBuckets(gpa, a, &cfg, &scratch, &m1b, &.{ cfg.tiers.m1, cfg.tiers.m15 }, base + 86400, &st);
+    try importBuckets(gpa, a, &cfg, &scratch, &m1b, &.{ cfg.tiers.m1, cfg.tiers.m15 }, base + 86400, &st, &batch);
+    try batch.flush();
 }
 
 fn unhex(comptime h: []const u8) [h.len / 2]u8 {
