@@ -868,6 +868,20 @@ That leaves five ports, each with a clear trade-off:
   independent port are worth keeping in CI as an oracle. Writing the ports
   found more Zig bugs than any other activity in the project.
 
+### Fixed after the shootout (branch fixes4, 7 December)
+
+- **Objective-C exit crash**: not in vitals' code. Under GNUstep,
+  libobjc2 2.2 frees its weak-reference table in an exit handler that
+  runs before GNUstep's own, which then releases `NSUserDefaults` into the
+  freed table (about 1 exit in 100 after any failed JSON parse). vitals-objc
+  now ends with `_exit` under GNUstep: 0 crashes in 1,000 release and 1,020
+  sanitizer runs that used to crash about 1% of the time.
+- **Go**: an empty job key now answers like Zig, and `--help` matches Zig
+  byte for byte (`--listen` is still accepted).
+- **Swift on Linux**: the installed binary is stripped, 17.8 MB to 8.7 MB.
+
+The measurements above are from before these fixes.
+
 ### Full order (added after the shootout)
 
 A later review ranked all eleven, discounting the Zig-bug counts for the
@@ -887,7 +901,8 @@ order the ports were written in (see Caveats) and adding build disk use:
    1.5 GB LLVM dependency, slow Linux import.
 7. **Swift**: cheap at run time; slowest builds, 8.7 MB Linux runtime.
 8. **Go**: simple; 20 to 55% more CPU, twice the memory, most code.
-9. **Objective-C**: GNUstep on Linux, the only open crash.
+9. **Objective-C**: needs GNUstep built from source on Linux, whose runtime
+   caused the one crash (worked around since).
 10. **TypeScript**: 1.4 to 3.5 times the CPU, 77 to 126 MB.
 11. **Python**: the costliest TUI and 5 to 30 times slower queries and imports.
 
