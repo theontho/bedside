@@ -1890,6 +1890,7 @@ app_draw :: proc(app: ^App) {
 	if app.show_jobs {
 		app.jobs.price = tinfo_num(&app.info, "price_per_kwh")
 		app.jobs.currency = tinfo_or(&app.info, "currency", "$")
+		app.jobs.macos = tinfo_or(&app.info, "os", "") == "macos"
 		lm, have := app_loading_msg(app)
 		if have && app.connecting {
 			scr_text(s, 0, 0, app_host_name(app), ST_BOLD, s.w)
