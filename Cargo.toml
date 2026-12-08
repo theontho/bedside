@@ -29,3 +29,12 @@ overflow-checks = true
 
 [profile.dev]
 opt-level = 1
+
+# Lints that clippy 1.96 reports on code that predates CI running clippy at
+# the root. manual_clamp and neg_cmp_op_on_partial_ord would change NaN
+# handling if "fixed" (clamp passes NaN through; .max().min() does not).
+[lints.clippy]
+manual_clamp = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+nonminimal_bool = "allow"
+collapsible_if = "allow"
