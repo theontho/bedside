@@ -426,19 +426,24 @@ Measured on the machines it was developed on (details in
 the shootout: Zig (the former reference) and ports to C, C++, Odin, Go,
 Nim, Swift, Objective-C, Python and TypeScript. They are frozen: no new
 features and no parity upkeep, but they still build and their tests still
-pass. They share the on-disk format and wire protocol, so any TUI reads any
-daemon. Each defaults to its own config (`~/.config/vitals-<impl>/`), data
-(`~/.local/state/vitals-<impl>`) and socket, so it can run beside vitals.
+pass. Only `vitals` is meant to be installed; the others are built and run
+from their own directories when needed. They share the on-disk format and
+wire protocol, so any TUI reads any daemon. Each defaults to its own config
+(`~/.config/vitals-<impl>/`), data (`~/.local/state/vitals-<impl>`) and
+socket, so it can run beside vitals.
 
 In the shootout documents and the parity report, written before the
 rename, "vitals-rs" (the Rust port) is today's `vitals`, and "vitals (Zig)"
 there is today's `vitals-zig`.
 
 `parity/run.sh` compares any set of implementations against the first one,
-by default `vitals` against Zig, C, Odin, Nim and Swift.
+by default `vitals` against Zig, C, Odin, Nim and Swift, each taken from
+PATH or else from its build directory under testlangs/.
 
-To watch them side by side, `tools/wall.sh` opens every implementation's
-TUI in one Rex tab, a 4×3 grid of equal panes, with `tools/wall-mon.py` in
+The shootout tools in tools/ and tools/shootout/ ran every implementation
+installed side by side as `vitals-<impl>` with its own service; they still
+expect that layout, which is no longer the default. To watch them side by
+side, `tools/wall.sh` opens every implementation's TUI in one Rex tab, a 4×3 grid of equal panes, with `tools/wall-mon.py` in
 the twelfth pane showing each TUI's and daemon's CPU (over the last 5 s and
 since it started) and memory. `tools/wall.sh HOST` opens them in a Rex
 session on HOST (a host from `rex hosts`); `WALL_ARGS="--fleet"

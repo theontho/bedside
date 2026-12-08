@@ -12,8 +12,10 @@ repository root as `vitals`. This directory keeps the other ten:
   TypeScript**.
 
 **They are not maintained.** They get no new features and no parity
-upkeep, and they will fall behind vitals. They are kept so that the
-shootout can be reproduced and its numbers checked, and they must still
+upkeep, and they will fall behind vitals. None of them is installed by
+default: only `vitals` is. Build and run them from their own directories
+(each port's README still has its install notes, from the shootout).
+They are kept so that the shootout can be reproduced and its numbers checked, and they must still
 build and pass their own unit tests (the `testlangs` CI workflow).
 
 All of them share the on-disk format and wire protocol in
@@ -44,9 +46,10 @@ toolchain versions, install steps and service files.
 | `nim/` | Nim | `vitals-nim` | `./build.sh` | `./build.sh test` |
 | `swift/` | Swift | `vitals-swift` | `swift build -c release` | `swift test` |
 | `objc/` | Objective-C | `vitals-objc` | `make` (GNUstep on Linux, see objc/README.md) | `make test` |
-| `python/` | Python (stdlib only) | `vitals-py` | none; `./install.sh` installs it | `python3 -m unittest discover -s tests -t .` |
+| `python/` | Python (stdlib only) | `vitals-py` | none (`PYTHONPATH=. python3 -m vitals_py`) | `python3 -m unittest discover -s tests -t .` |
 | `ts/` | TypeScript (Bun) | `vitals-ts` | `bun install && ./build.sh` | `bun test` |
 | `python/original/` | Python, the first monitor (no daemon) | `vitals-legacy` | none | none |
 
-`parity/run.sh` compares any of them with vitals, e.g.
+`parity/run.sh` compares any of them with vitals straight from the build
+directory, e.g.
 `parity/run.sh --quick vitals testlangs/c/build/vitals-c`.
