@@ -17,8 +17,11 @@ pub const MAX_ROWS: usize = 500;
 pub const MAX_SENSORS: usize = 1024;
 const PROC_HIST_LEN: usize = 40;
 
-/// Hotkeys of the sort keys, in procs::Key order.
-pub const SORT_KEYS: [u8; 5] = [b'c', b'm', b'd', b'n', b'e'];
+/// Hotkeys of the sort keys, in procs::Key order (`T`: TIME+, as `t` is tree).
+pub const SORT_KEYS: [u8; procs::KEY_COUNT] = [b'c', b'm', b'd', b'n', b'e', b'T'];
+
+/// Seconds between inspector reads while the detail card is open.
+const INSPECT_EVERY_NS: u64 = 2_000_000_000;
 
 /// One display row derived from `PanelState::rows` after filter/sort/tree.
 #[derive(Clone, Debug)]
@@ -59,7 +62,19 @@ pub struct PanelState {
     pub filter: String,
     pub filter_edit: bool,
     pub collapsed: HashSet<i32>,
-    pub kill_confirm: Option<i32>,
+    /// an action waiting for y/n (local host only)
+    pub kill_confirm: Option<(i32, procs::PAction)>,
+    /// the signal menu (`X`) is open for this pid
+    pub sig_menu: Option<i32>,
+    /// scope filter: only processes of the local user (`o`)
+    pub scope_mine: bool,
+    /// the local user's name (for the scope filter), looked up once
+    me: String,
+    /// on-demand details of the selected local process: (pid, read at, data)
+    pub insp: Option<(i32, u64, procs::Inspect)>,
+    /// idle wakeups per second from the last two inspections (macOS)
+    pub wake_rate: Option<f64>,
+    wake_prev: Option<(i32, u64, u64)>,
     /// Last displayed PID order (for sticky / lazy sort and selection cursor).
     pub view_pids: Vec<i32>,
     /// Per-process CPU% history (for the detail box graph).
@@ -86,6 +101,10 @@ impl PanelState {
         self.paused = false;
         self.filter_edit = false;
         self.kill_confirm = None;
+        self.sig_menu = None;
+        self.insp = None;
+        self.wake_prev = None;
+        self.wake_rate = None;
         self.collapsed.clear();
         self.view_pids.clear();
         self.proc_hist.clear();
@@ -125,7 +144,7 @@ impl PanelState {
     }
 
     fn want_rows(&self) -> usize {
-        if !self.filter.is_empty() || self.tree || self.reverse || self.selected_pid.is_some() {
+        if !self.filter.is_empty() || self.scope_mine || self.tree || self.reverse || self.selected_pid.is_some() {
             return MAX_ROWS;
         }
         MAX_ROWS.min(40usize.max(self.scroll + self.visible + 20))
@@ -225,7 +244,7 @@ impl PanelState {
 
     /// Clear detail / filter / selection on Esc. Returns true if anything changed.
     pub fn on_esc(&mut self) -> bool {
-        if self.kill_confirm.take().is_some() {
+        if self.kill_confirm.take().is_some() || self.sig_menu.take().is_some() {
             return true;
         }
         if self.filter_edit {
@@ -252,6 +271,7 @@ impl PanelState {
     /// Select a PID (clicking the same PID toggles the detail box).
     pub fn select_pid(&mut self, pid: i32) {
         self.kill_confirm = None;
+        self.sig_menu = None;
         if self.selected_pid == Some(pid) {
             self.detail = !self.detail;
         } else {
@@ -314,6 +334,12 @@ impl PanelState {
                 self.mem_pct = !self.mem_pct;
                 true
             }
+            b'o' => {
+                self.scope_mine = !self.scope_mine;
+                self.scroll = 0;
+                self.p_req_ns = 0;
+                true
+            }
             b'x' => {
                 if self.tree
                     && let Some(pid) = self.selected_pid
@@ -362,7 +388,7 @@ impl PanelState {
     }
 
     fn total(&self) -> usize {
-        if !self.filter.is_empty() || self.tree {
+        if !self.filter.is_empty() || self.scope_mine || self.tree {
             return self.view_pids.len();
         }
         self.hdr.procs.saturating_sub(self.hdr.unreadable).max(self.rows.len())
@@ -372,9 +398,51 @@ impl PanelState {
         self.total().min(MAX_ROWS).saturating_sub(self.visible)
     }
 
-    fn build_view(&self) -> Vec<ViewRow> {
+    /// The local user's name (the scope filter compares row users to it).
+    fn me(&mut self) -> &str {
+        if self.me.is_empty() {
+            // SAFETY: getuid has no arguments and cannot fail.
+            self.me = procs::Users::default().name(unsafe { libc::getuid() }).to_string();
+        }
+        &self.me
+    }
+
+    /// The inspector refresh for the detail card: local host only, every
+    /// 2 s while the card is open; dropped otherwise.
+    pub fn refresh_inspect(&mut self, local: bool) {
+        let pid = match self.selected_pid {
+            Some(p) if self.detail && local => p,
+            _ => {
+                self.insp = None;
+                return;
+            }
+        };
+        let now = sys::mono_ns();
+        if self.insp.as_ref().is_some_and(|(p, t, _)| *p == pid && now.saturating_sub(*t) < INSPECT_EVERY_NS) {
+            return;
+        }
+        let d = procs::inspect(pid);
+        self.wake_rate = None;
+        if let Some(w) = d.idle_wakeups {
+            if let Some((pp, pw, pt)) = self.wake_prev
+                && pp == pid
+                && now > pt
+                && w >= pw
+            {
+                self.wake_rate = Some((w - pw) as f64 / ((now - pt) as f64 / 1e9));
+            }
+            self.wake_prev = Some((pid, w, now));
+        }
+        self.insp = Some((pid, now, d));
+    }
+
+    fn build_view(&mut self) -> Vec<ViewRow> {
+        let me = if self.scope_mine { self.me().to_string() } else { String::new() };
         let needle = self.filter.to_ascii_lowercase();
         let matches = |r: &procs::Row| -> bool {
+            if !me.is_empty() && r.user != me {
+                return false;
+            }
             if needle.is_empty() {
                 return true;
             }
@@ -384,7 +452,7 @@ impl PanelState {
                 || r.pid.to_string().contains(&needle)
         };
         if self.tree {
-            return self.build_tree(&needle, matches);
+            return self.build_tree(!needle.is_empty() || !me.is_empty(), matches);
         }
         let mut rows: Vec<&procs::Row> = self.rows.iter().filter(|r| matches(r)).collect();
         if self.sticky && !self.view_pids.is_empty() {
@@ -396,7 +464,7 @@ impl PanelState {
         rows.into_iter().map(|r| ViewRow { row: r.clone(), prefix: String::new(), collapsed_n: 0, has_children: false }).collect()
     }
 
-    fn build_tree(&self, needle: &str, matches: impl Fn(&procs::Row) -> bool) -> Vec<ViewRow> {
+    fn build_tree(&self, filtering: bool, matches: impl Fn(&procs::Row) -> bool) -> Vec<ViewRow> {
         let by_pid: HashMap<i32, usize, sys::FastBuildHasher> = self.rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
         let mut kids: HashMap<i32, Vec<usize>, sys::FastBuildHasher> = HashMap::default();
         let mut roots: Vec<usize> = Vec::new();
@@ -484,7 +552,7 @@ impl PanelState {
         for (ri, &root) in roots.iter().enumerate() {
             walk(root, &self.rows, &kids, &self.collapsed, "", true, ri + 1 == roots.len(), 0, &mut out);
         }
-        if !needle.is_empty() {
+        if filtering {
             out.retain(|vr| matches(&vr.row));
         }
         out
@@ -556,10 +624,32 @@ enum Col {
     Disk,
     Net,
     Energy,
+    Time,
 }
 
 fn is_sort_col(c: Col, k: Key) -> bool {
-    matches!((k, c), (Key::Cpu, Col::Cpu) | (Key::Mem, Col::Mem) | (Key::Disk, Col::Disk) | (Key::Net, Col::Net) | (Key::Energy, Col::Energy))
+    matches!((k, c), (Key::Cpu, Col::Cpu) | (Key::Mem, Col::Mem) | (Key::Disk, Col::Disk) | (Key::Net, Col::Net) | (Key::Energy, Col::Energy) | (Key::Time, Col::Time))
+}
+
+/// Cumulative CPU time as top's TIME+: "1:23.45" (minutes:seconds.hundredths)
+/// under an hour, then "12h05m", then "3d04h".
+pub fn fmt_time(secs: f64) -> super::SBuf<16> {
+    let s = if secs.is_finite() && secs > 0.0 { secs } else { 0.0 };
+    let cs = (s * 100.0) as u64;
+    let whole = cs / 100;
+    if whole < 3600 {
+        sf!(16, "{}:{:02}.{:02}", whole / 60, whole % 60, cs % 100)
+    } else if whole < 100 * 3600 {
+        sf!(16, "{}h{:02}m", whole / 3600, whole % 3600 / 60)
+    } else {
+        sf!(16, "{}d{:02}h", whole / 86400, whole % 86400 / 3600)
+    }
+}
+
+/// Process CPU% as shown: of one core, or (proc_per_core off) of the whole
+/// machine (`cores` logical CPUs).
+fn cpu_shown(v: Option<f64>, cores: f64) -> Option<f64> {
+    if super::btheme::opts().proc_per_core || cores <= 1.0 { v } else { v.map(|x| x / cores) }
 }
 
 /// The process box: a header row and one row per process, sorted by the
@@ -573,6 +663,8 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     let col = btop::t().proc_box;
     let in_ = btop::box_(s, r, col, btop::BOX_PROCS, "proc");
     let mem_total_bytes = st.dir.get("mem.total").map(|m| m * 1048576.0).filter(|&b| b > 0.0);
+    let st_local = st.is_local_host();
+    st.pv.refresh_inspect(st_local);
     let pv = &mut st.pv;
     let info = &st.info;
     // active mode / filter badges right of the title ("⁶proc")
@@ -590,6 +682,9 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     }
     if pv.sticky {
         left_end += btop::tag(s, r, left_end, 0, col, &[("lazy", btop::title_st())], false);
+    }
+    if pv.scope_mine {
+        left_end += btop::tag(s, r, left_end, 0, col, &[("mine", btop::title_st())], false);
     }
     // sort keys, right-aligned in the top border: "c cpu" with the hotkey
     // lit; narrower: "c▼ m d"; narrower still: only the active key.
@@ -642,7 +737,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             end -= w;
         }
         // Tappable tree (`t`) and reverse (`v`) tags when room permits
-        for (k, on) in [(b'v', pv.reverse), (b't', pv.tree)] {
+        for (k, on) in [(b'v', pv.reverse), (b't', pv.tree), (b'o', pv.scope_mine)] {
             let kb = [k];
             let ks = std::str::from_utf8(&kb).unwrap_or("?");
             let segs: [Seg; 1] = [(ks, if on { btop::hi_st() } else { btop::inactive() })];
@@ -666,6 +761,8 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         return;
     }
     let view = pv.build_view();
+    let cores = info.num("cores").unwrap_or(1.0);
+    let per_core = super::btheme::opts().proc_per_core;
     pv.view_pids.clear();
     pv.view_pids.extend(view.iter().map(|vr| vr.row.pid));
     // Follow selected PID across refreshes
@@ -685,11 +782,18 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         && let Some(spid) = pv.selected_pid
         && let Some(sel) = pv.rows.iter().find(|r| r.pid == spid)
     {
-        let dh = 4usize;
+        // two more lines (totals, inspector) when the box is tall enough
+        let dh = if in_.r.h >= 14 { 6usize } else { 4 };
         let dg = in_.sub(0, 0, in_.r.w, dh);
-        draw_detail(s, dg, sel, mem_total_bytes, pv.proc_hist.get(&spid), pv.kill_confirm);
+        let insp = pv.insp.as_ref().filter(|(p, _, _)| *p == spid).map(|(_, _, d)| d);
+        let dd = Detail { mem_total: mem_total_bytes, hist: pv.proc_hist.get(&spid), confirm: pv.kill_confirm, menu: pv.sig_menu, insp, wake_rate: pv.wake_rate, local: st_local, cores };
+        draw_detail(s, dg, sel, &dd);
         // Tapping the detail header closes it without needing Enter/Esc
         st.hits.add(dg.r.x, dg.r.y, dg.r.w, 1, Act::Key(b'\r'));
+        // the hint line's "X signal" opens the signal menu (touch users)
+        if st_local && dg.r.w >= 10 {
+            st.hits.add(dg.r.x, dg.r.y + dh - 1, 8, 1, Act::Key(b'X'));
+        }
         for x in 0..in_.r.w {
             in_.put(s, x, dh, '─', btop::st_(col));
         }
@@ -710,7 +814,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     let any_args = pv.rows.iter().any(|r| !r.args.is_empty());
     let net_data = pv.rows.iter().any(|r| r.rx.is_some() || r.tx.is_some());
     // columns (right to left priority: what is dropped first when narrow)
-    let want: [(Col, usize, bool); 7] = [
+    let want: [(Col, usize, bool); 8] = [
         (Col::Pid, 8, true), // Linux pids reach 7 digits
         (Col::User, 9, privacy() == 0 && w_ >= 66),
         (Col::Cpu, 6, true),
@@ -718,10 +822,12 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         (Col::Disk, 8, has(Key::Disk)),
         (Col::Net, 8, has(Key::Net) && (net_data || pv.key == Key::Net)),
         (Col::Energy, 7, has(Key::Energy)),
+        // TIME+ only when sorting by it or on wide boxes
+        (Col::Time, 10, has(Key::Time) && (pv.key == Key::Time || w_ >= 100)),
     ];
-    let mut on: [bool; 7] = want.map(|x| x.2);
+    let mut on: [bool; 8] = want.map(|x| x.2);
     const NAME_MIN: usize = 14;
-    const DROP_ORDER: [Col; 6] = [Col::User, Col::Net, Col::Disk, Col::Energy, Col::Pid, Col::Mem];
+    const DROP_ORDER: [Col; 7] = [Col::Time, Col::User, Col::Net, Col::Disk, Col::Energy, Col::Pid, Col::Mem];
     loop {
         let used: usize = want.iter().zip(on).filter(|(_, o)| *o).map(|(x, _)| x.1).sum();
         if used + NAME_MIN <= w_ {
@@ -766,7 +872,8 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             }
             let label = match c.0 {
                 Col::User => "User",
-                Col::Cpu => "Cpu%",
+                Col::Cpu => if per_core { "Cpu%" } else { "Cpu%Σ" },
+                Col::Time => "TIME+",
                 Col::Mem => if pv.mem_pct { "Mem%" } else { "Mem" },
                 Col::Disk => "Disk/s",
                 Col::Net => "Net/s",
@@ -817,12 +924,17 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                     table_in.text(s, x, y, cut(&row.user, cw - 1), btop::inactive());
                 }
                 Col::Cpu => {
-                    let t = match row.cpu {
+                    let c = cpu_shown(row.cpu, cores);
+                    let t = match c {
                         Some(v) if v >= 100.0 => sf!(24, "{:.0}", zf(v)),
                         Some(v) => sf!(24, "{:.1}", zf(v)),
                         None => sf!(24, "-"),
                     };
-                    table_in.text_r(s, x + cw, y, &t, btop::pct_style(row.cpu.map(|v| v.min(100.0))));
+                    table_in.text_r(s, x + cw, y, &t, btop::pct_style(c.map(|v| v.min(100.0))));
+                }
+                Col::Time => {
+                    let t = row.time.map_or_else(|| sf!(16, "-"), fmt_time);
+                    table_in.text_r(s, x + cw, y, &t, if is_sort_col(Col::Time, pv.key) { btop::title_st() } else { PLAIN });
                 }
                 Col::Mem => {
                     let t = match row.mem {
@@ -866,15 +978,38 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         let n = view.len();
         let first = (pv.scroll + 1).min(n);
         let last = (pv.scroll + h_ - 1).min(n);
-        let pos = if let Some(kpid) = pv.kill_confirm {
-            sf!(48, "SIGTERM {kpid}? y/n")
+        let pos = if let Some((kpid, act)) = pv.kill_confirm {
+            sf!(64, "{} {kpid}? y/n", act.label())
+        } else if let Some(mpid) = pv.sig_menu {
+            sf!(64, "{mpid}: 1term 2kill 3hup 4int 5stop 6cont +/-nice")
         } else if total > h_ - 1 {
-            sf!(48, "↑↓ {first}-{last}/{total}")
+            sf!(64, "↑↓ {first}-{last}/{total}")
         } else {
-            sf!(48, "{total} processes")
+            sf!(64, "{total} processes")
         };
-        let psty = if pv.kill_confirm.is_some() { btop::warn_st() } else { btop::gtext() };
+        let prompt = pv.kill_confirm.is_some() || pv.sig_menu.is_some();
+        let psty = if prompt { btop::warn_st() } else { btop::gtext() };
         let w1 = btop::tag(s, r, 2, r.h - 1, col, &[(&pos, psty)], true);
+        // touch: each menu entry / y / n of the prompt is tappable
+        if prompt && w1 > 0 {
+            let x0 = r.x + 3; // tag: corner, bracket, then the text
+            let yb = r.y + r.h - 1;
+            let mut cx = 0usize;
+            for word in pos.split(' ') {
+                let ww = ulen(word);
+                let first = word.as_bytes().first().copied().unwrap_or(0);
+                if pv.sig_menu.is_some() && (b'1'..=b'6').contains(&first) {
+                    st.hits.add(x0 + cx, yb, ww, 1, Act::Key(first));
+                } else if word == "y/n" {
+                    st.hits.add(x0 + cx, yb, 1, 1, Act::Key(b'y'));
+                    st.hits.add(x0 + cx + 2, yb, 1, 1, Act::Key(b'n'));
+                } else if word == "+/-nice" {
+                    st.hits.add(x0 + cx, yb, 1, 1, Act::Key(b'+'));
+                    st.hits.add(x0 + cx + 2, yb, 1, 1, Act::Key(b'-'));
+                }
+                cx += ww + 1;
+            }
+        }
         if hdr.unreadable > 0 {
             let t = sf!(48, "{} other users' not readable", hdr.unreadable);
             if 2 + w1 + ulen(&t) + 6 <= r.w {
@@ -884,9 +1019,88 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     }
 }
 
+/// What the detail card shows besides the row.
+struct Detail<'a> {
+    mem_total: Option<f64>,
+    hist: Option<&'a VecDeque<f32>>,
+    confirm: Option<(i32, procs::PAction)>,
+    menu: Option<i32>,
+    insp: Option<&'a procs::Inspect>,
+    wake_rate: Option<f64>,
+    local: bool,
+    cores: f64,
+}
+
+/// Bytes for the detail card: "1.2G", "-".
+fn bytes(v: Option<f64>) -> super::SBuf<24> {
+    match v {
+        Some(x) if x >= 0.5 => human(x, ""),
+        Some(_) => sf!(24, "0"),
+        None => sf!(24, "-"),
+    }
+}
+
+/// The inspector line: nice, descriptors, architecture, wakeups, memory split.
+fn inspect_line(d: &procs::Inspect, wake_rate: Option<f64>) -> String {
+    use std::fmt::Write as _;
+    let mut l = String::with_capacity(128);
+    if let Some(n) = d.nice {
+        let _ = write!(l, "nice {n}");
+    }
+    let sep = |l: &mut String| {
+        if !l.is_empty() {
+            l.push_str(" · ");
+        }
+    };
+    if let Some(n) = d.fds {
+        sep(&mut l);
+        let _ = write!(l, "{n} fds ({} sock {} file {} pipe)", d.sockets, d.files, d.pipes);
+    }
+    if let Some(a) = d.arch {
+        sep(&mut l);
+        l.push_str(a);
+    }
+    if let Some(w) = d.idle_wakeups {
+        sep(&mut l);
+        match wake_rate {
+            Some(r) => {
+                let _ = write!(l, "{:.0} wakeups/s", zf(r));
+            }
+            None => {
+                let _ = write!(l, "{w} wakeups");
+            }
+        }
+    }
+    if let (Some(res), Some(fp)) = (d.resident, d.footprint) {
+        sep(&mut l);
+        let _ = write!(l, "res {} footprint {}", human(res as f64, ""), human(fp as f64, ""));
+    }
+    if let Some(a) = d.anon {
+        sep(&mut l);
+        let _ = write!(l, "private {}", human(a as f64, ""));
+        if let Some(f) = d.file {
+            let _ = write!(l, " file {}", human(f as f64, ""));
+        }
+        if let Some(sh) = d.shmem {
+            let _ = write!(l, " shared {}", human(sh as f64, ""));
+        }
+        if let Some(sw) = d.swap.filter(|&x| x > 0) {
+            let _ = write!(l, " swap {}", human(sw as f64, ""));
+        }
+    }
+    if let Some((v, i)) = d.ctx {
+        sep(&mut l);
+        let _ = write!(l, "ctxsw {v}/{i}");
+    }
+    l
+}
+
 /// Compact selected-process detail box: identity, state, threads, CPU graph,
-/// memory bytes + %, I/O, energy and full command line.
-fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, mem_total: Option<f64>, hist: Option<&VecDeque<f32>>, kill_confirm: Option<i32>) {
+/// memory bytes + %, I/O, energy and full command line; on taller boxes
+/// cumulative totals (TIME+, disk and network bytes) and the inspector line
+/// (local host: nice, open files and sockets, architecture, wakeups, memory
+/// split).
+fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     let w = g.r.w;
     if w < 12 || g.r.h < 3 {
         return;
@@ -898,30 +1112,40 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, mem_total: Option<f64>,
     let name = if privacy() >= 2 { "process" } else { row.name.as_str() };
     let l0 = sf!(128, "{} pid {}{ppid} state {st_ch}{thr}{user}", name, row.pid);
     g.text(s, 0, 0, cut(&l0, w), btop::title_st());
-    if let Some(kpid) = kill_confirm {
-        let kp = sf!(32, " SIGTERM {kpid}? y/n ");
+    if let Some((kpid, act)) = d.confirm {
+        let kp = sf!(40, " {} {kpid}? y/n ", act.label());
         if ulen(&kp) + 2 < w {
             g.text_r(s, w, 0, &kp, btop::warn_st());
+        }
+    } else if d.menu.is_some() {
+        let kp = " signal: 1-6 · +/- nice ";
+        if ulen(kp) + 2 < w {
+            g.text_r(s, w, 0, kp, btop::warn_st());
         }
     } else if w >= 16 {
         g.text_r(s, w, 0, " ×", btop::hi_st());
     }
     // Line 1: metrics + per-process CPU% sparkline
-    let mem_s = match (row.mem, mem_total) {
+    let mem_s = match (row.mem, d.mem_total) {
         (Some(m), Some(tot)) => sf!(32, "{} ({:.1}%)", human(m, ""), zf(m / tot * 100.0)),
         (Some(m), None) => sf!(32, "{}", human(m, "")),
         _ => sf!(32, "-"),
     };
-    let cpu_s = row.cpu.map_or_else(|| sf!(16, "-"), |c| sf!(16, "{:.1}%", zf(c)));
+    let cpu_s = cpu_shown(row.cpu, d.cores).map_or_else(|| sf!(16, "-"), |c| sf!(16, "{:.1}%", zf(c)));
     let io_s = if row.rd.is_some() || row.wr.is_some() {
         sf!(32, " io {}/{}", rate(row.rd), rate(row.wr))
     } else {
         sf!(32, "")
     };
     let w_s = row.watts.map_or_else(|| sf!(16, ""), |wt| sf!(16, " {:.2}W", zf(wt)));
-    let l1 = sf!(128, "CPU {cpu_s}  MEM {mem_s}{io_s}{w_s}");
+    // short cards have no totals line: TIME+ goes here
+    let t_s = match row.time {
+        Some(t) if g.r.h < 6 => sf!(24, " time {}", fmt_time(t)),
+        _ => sf!(24, ""),
+    };
+    let l1 = sf!(160, "CPU {cpu_s}  MEM {mem_s}{io_s}{w_s}{t_s}");
     let x1 = g.text(s, 0, 1, cut(&l1, w), PLAIN);
-    if let Some(h) = hist
+    if let Some(h) = d.hist
         && !h.is_empty()
         && w > x1 + 6
     {
@@ -946,8 +1170,37 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, mem_total: Option<f64>,
         };
         g.text(s, 0, 2, cut(cmd, w), btop::inactive());
     }
-    if g.r.h >= 4 {
-        g.text(s, 0, 3, cut("Enter close · / filter · t tree · x fold · v rev · u lazy · Space pause · % mem · K term", w), btop::gtext());
+    let mut y = 3;
+    if g.r.h >= 6 {
+        // totals since the process started
+        let mut l = String::with_capacity(96);
+        {
+            use std::fmt::Write as _;
+            let _ = write!(l, "TIME+ {}", row.time.map_or_else(|| sf!(16, "-"), fmt_time));
+            if row.rdtot.is_some() || row.wrtot.is_some() {
+                let _ = write!(l, "  read {}  written {}", bytes(row.rdtot), bytes(row.wrtot));
+            }
+            if row.rxtot.is_some() || row.txtot.is_some() {
+                let _ = write!(l, "  net rx {} tx {}", bytes(row.rxtot), bytes(row.txtot));
+            }
+        }
+        g.text(s, 0, y, cut(&l, w), PLAIN);
+        y += 1;
+        let il = match d.insp {
+            Some(ins) => inspect_line(ins, d.wake_rate),
+            None if d.local => "reading…".to_string(),
+            None => "open files, sockets and nice: local host only".to_string(),
+        };
+        g.text(s, 0, y, cut(&il, w), btop::gtext());
+        y += 1;
+    }
+    if g.r.h > y {
+        let hint = if d.local {
+            "X signal · K term · Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · v rev · u lazy · Space pause · % mem"
+        } else {
+            "Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · v rev · u lazy · Space pause · % mem"
+        };
+        g.text(s, 0, y, cut(hint, w), btop::gtext());
     }
 }
 
@@ -1342,5 +1595,61 @@ mod tests {
         assert_eq!(st.rows.len(), 3);
         assert!(st.on_key(b'%', &info));
         assert!(st.mem_pct);
+    }
+
+    #[test]
+    fn scope_filter_time_column_and_totals() {
+        let mut st = PanelState::new();
+        let mut info = Info::default();
+        info.set(b"procs=cpu,mem,disk,energy,time\ncores=4\n");
+        st.me = "mac".into();
+        let payload = b"sort=time\nkeys=cpu,mem,time\nprocs=3\nwindow=2.00\n\n\
+            100\tmac\t50.0\t1024\t-\t-\t-\t-\t-\tmine\t\t1\tR\t4\t3725.50\t1048576\t2048\t-\t-\n\
+            101\troot\t20.0\t1024\t-\t-\t-\t-\t-\ttheirs\t\t1\tS\t2\t61.25\t-\t-\t-\t-\n\
+            102\tmac\t5.0\t1024\t-\t-\t-\t-\t-\told-daemon-row\t\t1\tS\t1\n";
+        st.on_procs(payload);
+        assert!(st.hdr.keys[Key::Time as usize]);
+        assert_eq!(st.rows[0].time, Some(3725.5));
+        assert_eq!(st.rows[0].rdtot, Some(1048576.0));
+        assert_eq!(st.rows[1].rdtot, None);
+        assert_eq!(st.rows[2].time, None); // an older daemon: no such columns
+        // T sorts by TIME+ (offered), twice reverses
+        assert!(st.on_key(b'T', &info));
+        assert_eq!(st.key, Key::Time);
+        assert!(st.on_key(b'T', &info));
+        assert!(st.reverse);
+        st.reverse = false;
+        // o: only the local user's processes, flat and tree
+        assert!(st.on_key(b'o', &info));
+        assert_eq!(st.want_rows(), MAX_ROWS);
+        let v: Vec<i32> = st.build_view().iter().map(|r| r.row.pid).collect();
+        assert_eq!(v, vec![100, 102]);
+        st.tree = true;
+        let v: Vec<i32> = st.build_view().iter().map(|r| r.row.pid).collect();
+        assert_eq!(v, vec![100, 102]);
+        st.tree = false;
+        assert!(st.on_key(b'o', &info));
+        assert_eq!(st.build_view().len(), 3);
+        // a daemon without TIME+ ignores T
+        let mut old = Info::default();
+        old.set(b"procs=cpu,mem\n");
+        st.key = Key::Cpu;
+        assert!(!st.on_key(b'T', &old));
+        assert_eq!(st.key, Key::Cpu);
+    }
+
+    #[test]
+    fn time_format_and_inspector_line() {
+        assert_eq!(&*fmt_time(0.0), "0:00.00");
+        assert_eq!(&*fmt_time(83.456), "1:23.45");
+        assert_eq!(&*fmt_time(3725.5), "1h02m");
+        assert_eq!(&*fmt_time(400_000.0), "4d15h");
+        assert_eq!(&*fmt_time(f64::NAN), "0:00.00");
+        let d = procs::Inspect { nice: Some(5), fds: Some(10), sockets: 2, files: 6, pipes: 1, arch: Some("Intel"), idle_wakeups: Some(900), ..Default::default() };
+        let l = inspect_line(&d, Some(12.4));
+        assert_eq!(l, "nice 5 · 10 fds (2 sock 6 file 1 pipe) · Intel · 12 wakeups/s");
+        let d = procs::Inspect { anon: Some(2 << 20), file: Some(1 << 20), shmem: Some(0), swap: Some(0), ctx: Some((7, 3)), ..Default::default() };
+        let l = inspect_line(&d, None);
+        assert!(l.starts_with("private 2") && l.contains(" shared 0") && !l.contains("swap") && l.ends_with("ctxsw 7/3"), "{l}");
     }
 }
