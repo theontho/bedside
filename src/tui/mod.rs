@@ -964,7 +964,7 @@ pub(crate) struct State<'c> {
     /// `?` Help, live options & layout presets overlay.
     show_help: bool,
     help_sel: usize,
-    /// Full-screen big-button touch menu (opened by tapping `☰ MENU` on mobile).
+    /// Full-screen big-button touch menu (opened by tapping `≡ MENU` on mobile).
     show_menu: bool,
     menu_scroll: usize,
     menu_vmax: usize,

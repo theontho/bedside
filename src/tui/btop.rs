@@ -3134,7 +3134,7 @@ fn touch_tile(s: &mut Screen, hits: &mut Hits, r: Rect, key: &str, label: &str, 
 }
 
 /// 3-row thumb-friendly bottom dock for narrow phone screens (`w < BARE_BELOW`).
-/// Left = `f FLEET` (or `j JOBS`), Center = `☰ MENU`, Right = `Tab NEXT` (or `a AGENTS`).
+/// Left = `f FLEET` (or `j JOBS`), Center = `≡ MENU`, Right = `Tab NEXT` (or `a AGENTS`).
 pub(crate) fn draw_touch_dock(st: &State, s: &mut Screen, y: usize, w: usize, hits: &mut Hits) {
     let h = s.h.saturating_sub(y);
     if h < 3 || w < 16 {
@@ -3159,13 +3159,13 @@ pub(crate) fn draw_touch_dock(st: &State, s: &mut Screen, y: usize, w: usize, hi
         _ => "",
     };
     let menu_lbl = if !st.status.is_empty() {
-        sf!(48, "☰ {}", cut(&st.status, cw.saturating_sub(4)))
+        sf!(48, "≡ {}", cut(&st.status, cw.saturating_sub(4)))
     } else if st.mode != super::Mode::Live {
-        sf!(48, "☰ MENU {}{scroll_ind}", st.mode.name())
+        sf!(48, "≡ MENU {}{scroll_ind}", st.mode.name())
     } else if !scroll_ind.is_empty() {
-        sf!(48, "☰ MENU{scroll_ind}")
+        sf!(48, "≡ MENU{scroll_ind}")
     } else {
-        sf!(48, "☰  MENU")
+        sf!(48, "≡  MENU")
     };
     touch_tile(s, hits, cr, "", &menu_lbl, None, th.cpu_box, hi_st(), Some(Act::TouchMenu));
     if st.hosts.len() > 1 {
@@ -3185,10 +3185,10 @@ pub(crate) fn draw_subview_dock(s: &mut Screen, back_key_lbl: &str, back_label: 
     let lw = s.w / 2;
     let rw = s.w - lw;
     touch_tile(s, hits, Rect { x: 0, y, w: lw, h: 3 }, back_key_lbl, back_label, None, th.net_box, title_st(), Some(Act::Key(back_key)));
-    touch_tile(s, hits, Rect { x: lw, y, w: rw, h: 3 }, "", "☰  MENU", None, th.cpu_box, hi_st(), Some(Act::TouchMenu));
+    touch_tile(s, hits, Rect { x: lw, y, w: rw, h: 3 }, "", "≡  MENU", None, th.cpu_box, hi_st(), Some(Act::TouchMenu));
 }
 
-/// Full-screen big-button touch menu panel opened by tapping `☰ MENU` on mobile.
+/// Full-screen big-button touch menu panel opened by tapping `≡ MENU` on mobile.
 /// Scrollable via swipe/drag/wheel, arrows, or the pinned ▲/▼ dock buttons so
 /// every tile stays reachable even when an on-screen phone keyboard halves the
 /// terminal height.
@@ -3395,7 +3395,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     st.vscr = v;
 
     // Pinned Header (row 0)
-    let hdr = sf!(64, " ☰ MENU · {} · {}", host, st.mode.name());
+    let hdr = sf!(64, " ≡ MENU · {} · {}", host, st.mode.name());
     s.text(0, 0, cut(&hdr, w), Style { fg: th.title, bg, bold: true, dim: false }, w);
     if st.menu_vmax > 0 {
         let ind = match (st.menu_scroll > 0, st.menu_scroll < st.menu_vmax) {

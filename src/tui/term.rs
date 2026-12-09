@@ -389,7 +389,10 @@ impl Screen {
                     let mut tmp = [0u8; 4];
                     o.extend_from_slice(b.ch.encode_utf8(&mut tmp).as_bytes());
                 }
-                cx = x + 1;
+                // a symbol some terminals draw two columns wide (▲ ■ ↯):
+                // place the next cell explicitly, so the rest of the row
+                // never shifts and leaves stale characters
+                cx = if narrow_everywhere(b.ch) { x + 1 } else { usize::MAX };
                 cy = y;
             }
         }
@@ -406,6 +409,13 @@ impl Screen {
         self.out = o;
         n
     }
+}
+
+/// Characters every terminal draws one column wide: ASCII, Latin-1, box
+/// drawing, block elements and braille (the graphs). Others are placed
+/// one by one.
+fn narrow_everywhere(c: char) -> bool {
+    matches!(c as u32, 0x20..=0x7e | 0xa0..=0x24f | 0x2500..=0x259f | 0x2800..=0x28ff)
 }
 
 // ---------------------------------------------------------------- terminal mode
@@ -731,6 +741,19 @@ mod tests {
             libc::close(fds[1]);
         }
     }
+    #[test]
+    fn symbols_of_uncertain_width_reposition_the_cursor() {
+        let mut s = Screen::default();
+        s.resize(6, 1);
+        s.clear();
+        s.text(0, 0, "a▼b⣿─c", Style::PLAIN, 6);
+        let mut out = Vec::new();
+        s.flush(&mut out);
+        let t = String::from_utf8(out).unwrap();
+        // after ▼ the cursor is placed for b; braille and box drawing run on
+        assert!(t.contains("a▼\x1b[1;3Hb⣿─c"), "{t:?}");
+    }
+
     #[test]
     fn screen_diff_only_writes_changes() {
         let mut s = Screen::default();

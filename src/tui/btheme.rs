@@ -108,15 +108,15 @@ pub const LIGHT_THEME: Theme = Theme {
     mem_box: hex(0x8a6d0f),
     net_box: hex(0x3b4fb8),
     proc_box: hex(0xa33a4a),
-    temp: g3(0x2774cb, 0x6a4fd0, 0xd42a80),
-    cpu: g3(0x1a8353, 0x976b00, 0xd0312d),
-    free: g3(0x4b802f, 0x3b8228, 0x2c6e1c),
-    cached: g3(0x2c7c9c, 0x1e7aa9, 0x135d8a),
-    available: g3(0x916e10, 0x946c09, 0x8f6400),
-    used: g3(0xd43745, 0xcf3e4d, 0xa8233a),
-    download: g3(0x5a68d8, 0x4a55c8, 0x2b3299),
-    upload: g3(0xae43c4, 0xa24bb8, 0x7a2a91),
-    process: g3(0x1a8353, 0x976b00, 0xd0312d),
+    temp: g3(0x2266b4, 0x6a4fd0, 0xbb2471),
+    cpu: g3(0x167449, 0x855e00, 0xc02c29),
+    free: g3(0x427129, 0x347323, 0x2c6e1c),
+    cached: g3(0x266d89, 0x1a6c97, 0x135d8a),
+    available: g3(0x7f600d, 0x836007, 0x875e00),
+    used: g3(0xc02836, 0xbe2e3d, 0xa8233a),
+    download: g3(0x4958d5, 0x4a55c8, 0x2b3299),
+    upload: g3(0x9e37b3, 0x9542aa, 0x7a2a91),
+    process: g3(0x167449, 0x855e00, 0xc02c29),
 };
 
 /// Warm violet evening palette.
@@ -294,6 +294,14 @@ pub fn resolve_auto<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Option<
             "preset" => {}
             k => a.overrides.push((k.to_string(), v.as_ref().to_string())),
         }
+    }
+    // btop's default palette written out whole (old saves, and the first
+    // auto saves that kept it) is no override: it would paint the light
+    // side in dark colours
+    let mut probe = LIGHT_THEME;
+    apply_entries(&mut probe, &a.overrides);
+    if probe == DEFAULT_THEME {
+        a.overrides.clear();
     }
     Some(a)
 }
@@ -1261,7 +1269,13 @@ mod tests {
         std::fs::write(&path, &old).unwrap();
         let cfg = crate::config::load(Some(path.to_str().unwrap())).unwrap();
         assert!(cfg.theme_entries.len() > 30);
-        assert!(resolve_auto(&cfg.theme_entries).unwrap().overrides.len() > 30);
+        assert!(resolve_auto(&cfg.theme_entries).unwrap().overrides.is_empty(), "a whole default palette is no override");
+        // the same palette saved next to preset = "auto" (the first auto saves)
+        let mut both = cfg.theme_entries.clone();
+        both.insert(0, ("preset".to_string(), "\"auto\"".to_string()));
+        let a = resolve_auto(&both).unwrap();
+        assert!(a.overrides.is_empty());
+        assert_eq!(a.drawn(true, true), LIGHT_THEME);
         let a = resolve_auto(&[("preset", "auto"), ("dark", "dusk"), ("light", "mono"), ("hi_fg", "#010203")]).unwrap();
         assert_eq!((a.dark, a.light), ("dusk", "mono"));
         assert_eq!(a.theme(false).cpu, DUSK_THEME.cpu);
