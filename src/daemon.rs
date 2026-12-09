@@ -682,6 +682,8 @@ impl<'a> Daemon<'a> {
             a.tick(t, &mut self.reg, &mut self.sample);
         }
         let now = sys::mono_ns();
+        // the 12-hour per-app energy ledger (macOS; once a minute)
+        self.procs.tick_ledger(now);
         // processes: while asked, every 2 s, or 4 s on hosts with many
         // processes (procs::next_period)
         if now < self.procs_until_ns {
