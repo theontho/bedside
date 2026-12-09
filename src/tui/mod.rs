@@ -950,6 +950,9 @@ pub(crate) struct State<'c> {
     help_sel: usize,
     /// Full-screen big-button touch menu (opened by tapping `☰ MENU` on mobile).
     show_menu: bool,
+    menu_scroll: usize,
+    menu_vmax: usize,
+    menu_page: usize,
     /// Config path to auto-persist `[btop]`/`[theme]` changes to (None in tests/--dump).
     persist_cfg: Option<std::path::PathBuf>,
     /// Single-column (narrow) classic layout this frame: compact per-core numbers.
@@ -1066,6 +1069,9 @@ impl<'c> State<'c> {
             show_help: false,
             help_sel: 0,
             show_menu: false,
+            menu_scroll: 0,
+            menu_vmax: 0,
+            menu_page: 0,
             persist_cfg: None,
             narrow: false,
             layout: Layout::default(),
@@ -2025,6 +2031,22 @@ impl<'c> State<'c> {
     /// window; at either end of the list, the page goes on (as nested scroll
     /// areas do in a browser). True when something moved.
     fn nav(&mut self, n: Nav, page: bool) -> bool {
+        if self.show_menu {
+            if self.menu_vmax == 0 {
+                return false;
+            }
+            let step = match n {
+                Nav::Up | Nav::Down => 1,
+                Nav::PageUp | Nav::PageDown => self.menu_page.saturating_sub(2).max(3),
+                Nav::Home | Nav::End => self.menu_vmax,
+            };
+            let old = self.menu_scroll;
+            self.menu_scroll = match n {
+                Nav::Up | Nav::PageUp | Nav::Home => self.menu_scroll.saturating_sub(step),
+                Nav::Down | Nav::PageDown | Nav::End => (self.menu_scroll + step).min(self.menu_vmax),
+            };
+            return self.menu_scroll != old;
+        }
         if self.show_jobs || self.show_agents {
             return false;
         }
@@ -2195,6 +2217,7 @@ impl<'c> State<'c> {
                 self.show_menu = !self.show_menu;
                 if self.show_menu {
                     self.show_help = false;
+                    self.menu_scroll = 0;
                 }
                 true
             }
@@ -2636,16 +2659,14 @@ impl State<'_> {
             return;
         }
         if self.show_menu {
-            let mut hits = std::mem::take(&mut self.hits);
-            btop::draw_touch_menu(self, s, &mut hits);
-            self.hits = hits;
+            btop::draw_touch_menu(self, s);
             return;
         }
         if self.show_fleet
             && let Some(f) = self.fleet.as_mut()
         {
             fleet::draw(f, s, &self.status, Some(&mut self.hits));
-            if s.w < btop::BARE_BELOW && s.h >= 24 {
+            if s.w < btop::BARE_BELOW && s.h >= 16 {
                 let mut hits = std::mem::take(&mut self.hits);
                 btop::draw_subview_dock(s, "f", "HOST", b'f', &mut hits);
                 self.hits = hits;
@@ -2666,7 +2687,7 @@ impl State<'_> {
                 tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
             };
             self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
-            if s.w < btop::BARE_BELOW && s.h >= 24 {
+            if s.w < btop::BARE_BELOW && s.h >= 16 {
                 let mut hits = std::mem::take(&mut self.hits);
                 btop::draw_subview_dock(s, "a", "BACK", b'a', &mut hits);
                 self.hits = hits;
@@ -2690,7 +2711,7 @@ impl State<'_> {
             let tracked = self.info.get("host").map(|_| jv == Some("1"));
             let macos = self.info.get("os") == Some("macos");
             self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
-            if s.w < btop::BARE_BELOW && s.h >= 24 {
+            if s.w < btop::BARE_BELOW && s.h >= 16 {
                 let mut hits = std::mem::take(&mut self.hits);
                 btop::draw_subview_dock(s, "j", "BACK", b'j', &mut hits);
                 self.hits = hits;

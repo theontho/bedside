@@ -117,7 +117,7 @@ pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) -> Plan {
 pub fn kind_of(w: usize, h: usize) -> Kind {
     if h < 6 {
         Kind::Ticker
-    } else if h < 24 && w >= 48 {
+    } else if h < 24 && w >= BARE_BELOW {
         Kind::Strip
     } else if w >= 150 {
         Kind::Wide
@@ -141,10 +141,11 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
         return empty_plan(Kind::Ticker, h);
     }
     // short panes give the footer row to the boxes; narrow phone screens
-    // (< BARE_BELOW cols, >= 24 rows) reserve 3 rows for a fat thumb dock
+    // (< BARE_BELOW cols, >= 16 rows — including when the phone keyboard is up)
+    // reserve 3 rows for a fat thumb dock
     let footer_h = if h < 12 {
         0
-    } else if kind == Kind::Narrow && w < BARE_BELOW && h >= 24 {
+    } else if kind == Kind::Narrow && w < BARE_BELOW && h >= 16 {
         3
     } else {
         1
@@ -2840,10 +2841,14 @@ pub(crate) fn draw_subview_dock(s: &mut Screen, back_key_lbl: &str, back_label: 
 }
 
 /// Full-screen big-button touch menu panel opened by tapping `☰ MENU` on mobile.
-/// Every action is a 3-or-4-row-tall tile with its keyboard shortcut shown.
-pub(crate) fn draw_touch_menu(st: &State, s: &mut Screen, hits: &mut Hits) {
-    hits.clear();
-    if s.w < 20 || s.h < 14 {
+/// Scrollable via swipe/drag/wheel, arrows, or the pinned ▲/▼ dock buttons so
+/// every tile stays reachable even when an on-screen phone keyboard halves the
+/// terminal height.
+pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
+    st.hits.clear();
+    st.menu_vmax = 0;
+    st.menu_page = 0;
+    if s.w < 20 || s.h < 10 {
         return;
     }
     let th = t();
@@ -2854,44 +2859,58 @@ pub(crate) fn draw_touch_menu(st: &State, s: &mut Screen, hits: &mut Hits) {
     }
     let w = s.w;
     let h = s.h;
-    // Header
-    let host = st.host_name();
-    let hdr = sf!(64, " ☰ MENU · {} · {}", host, st.mode.name());
-    s.text(0, 0, cut(&hdr, w), Style { fg: th.title, bg, bold: true, dim: false }, w);
-
-    // Bottom Close + Quit bar reserved at bottom
     let bot_h = if h >= 36 { 4 } else { 3 };
-    let bot_y = h - bot_h;
-    let close_w = (w * 2) / 3;
-    touch_tile(s, hits, Rect { x: 0, y: bot_y, w: close_w, h: bot_h }, "Esc", "CLOSE MENU", None, th.cpu_box, title_st(), Some(Act::TouchMenu));
-    touch_tile(s, hits, Rect { x: close_w, y: bot_y, w: w - close_w, h: bot_h }, "q", "QUIT", None, th.proc_box, warn_st(), Some(Act::Quit));
+    let body_y = 1usize;
+    let bot_y = h.saturating_sub(bot_h);
+    let body_h = bot_y.saturating_sub(body_y);
+    if body_h < 3 {
+        return;
+    }
 
-    let max_y = bot_y;
+    // Virtual menu body height: compute exact rows so every section always draws
     let row_h = if h >= 44 { 4 } else { 3 };
     let sm_h = 3usize;
-    let mut y = 1usize;
+    // 4 section labels + 5 row_h tile rows + 3 sm_h tile rows
+    let total_h = 4 + 5 * row_h + 3 * sm_h;
 
+    st.menu_vmax = total_h.saturating_sub(body_h);
+    st.menu_page = body_h;
+    st.menu_scroll = st.menu_scroll.min(st.menu_vmax);
+
+    // Draw all menu tiles into off-screen `vscr` (zero clipping), then blit
+    // the visible slice [menu_scroll .. menu_scroll + body_h] into `s`.
+    let mut v = std::mem::take(&mut st.vscr);
+    v.resize_grid(w, total_h);
+    for cell in &mut v.back {
+        *cell = super::term::Cell { ch: ' ', st: fill };
+    }
+    v.clipped = 0;
+
+    let mut hits = std::mem::take(&mut st.hits);
+    hits.dy = st.menu_scroll;
+    hits.clip_h = body_h;
+
+    let host = st.host_name().into_owned();
     let half = w / 2;
     let r_w = w - half;
-    let sec = |s: &mut Screen, y: &mut usize, title: &str| {
-        if *y + 1 < max_y {
-            s.text(1, *y, cut(title, w.saturating_sub(2)), Style { fg: th.graph_text, bg, bold: true, dim: false }, w.saturating_sub(1));
-            *y += 1;
-        }
+    let mut y = 0usize;
+    let sec = |v: &mut Screen, y: &mut usize, title: &str| {
+        v.text(1, *y, cut(title, w.saturating_sub(2)), Style { fg: th.graph_text, bg, bold: true, dim: false }, w.saturating_sub(1));
+        *y += 1;
     };
 
     // 1. Views & Host switching
-    sec(s, &mut y, "VIEWS & HOSTS");
-    if y + row_h <= max_y {
+    sec(&mut v, &mut y, "VIEWS & HOSTS");
+    {
         let fl_sub = if st.show_fleet { Some("active") } else { Some("all hosts") };
-        touch_tile(s, hits, Rect { x: 0, y, w: half, h: row_h }, "f", "FLEET VIEW", fl_sub, if st.show_fleet { th.hi_fg } else { th.net_box }, title_st(), Some(Act::MenuDo(b'f')));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "f", "FLEET VIEW", fl_sub, if st.show_fleet { th.hi_fg } else { th.net_box }, title_st(), Some(Act::MenuDo(b'f')));
         let h_sub = sf!(24, "{}/{} {}", st.host_i + 1, st.hosts.len().max(1), cut(&host, 12));
-        touch_tile(s, hits, Rect { x: half, y, w: r_w, h: row_h }, "Tab", "NEXT HOST", Some(&h_sub), th.net_box, title_st(), Some(Act::MenuDo(b'\t')));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "Tab", "NEXT HOST", Some(&h_sub), th.net_box, title_st(), Some(Act::MenuDo(b'\t')));
         y += row_h;
     }
-    if y + row_h <= max_y {
-        touch_tile(s, hits, Rect { x: 0, y, w: half, h: row_h }, "j", "JOBS", if st.show_jobs { Some("active") } else { Some("agent-coord") }, if st.show_jobs { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::MenuDo(b'j')));
-        touch_tile(s, hits, Rect { x: half, y, w: r_w, h: row_h }, "a", "AGENTS", if st.show_agents { Some("active") } else { Some("tokens & cost") }, if st.show_agents { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::MenuDo(b'a')));
+    {
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "j", "JOBS", if st.show_jobs { Some("active") } else { Some("agent-coord") }, if st.show_jobs { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::MenuDo(b'j')));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "a", "AGENTS", if st.show_agents { Some("active") } else { Some("tokens & cost") }, if st.show_agents { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::MenuDo(b'a')));
         y += row_h;
     }
 
@@ -2901,67 +2920,112 @@ pub(crate) fn draw_touch_menu(st: &State, s: &mut Screen, hits: &mut Hits) {
     } else {
         sf!(40, "HISTORY · {}", st.mode.name())
     };
-    sec(s, &mut y, &hist_hdr);
-    if y + sm_h <= max_y {
+    sec(&mut v, &mut y, &hist_hdr);
+    {
         let q = w / 4;
         let q4 = w - 3 * q;
-        touch_tile(s, hits, Rect { x: 0, y, w: q, h: sm_h }, "+", "ZOOM", None, th.cpu_box, title_st(), Some(Act::Key(b'+')));
-        touch_tile(s, hits, Rect { x: q, y, w: q, h: sm_h }, "-", "ZOOM", None, th.cpu_box, title_st(), Some(Act::Key(b'-')));
-        touch_tile(s, hits, Rect { x: 2 * q, y, w: q, h: sm_h }, "h", "◀", None, th.cpu_box, title_st(), Some(Act::Key(b'h')));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: q, h: sm_h }, "+", "ZOOM", None, th.cpu_box, title_st(), Some(Act::Key(b'+')));
+        touch_tile(&mut v, &mut hits, Rect { x: q, y, w: q, h: sm_h }, "-", "ZOOM", None, th.cpu_box, title_st(), Some(Act::Key(b'-')));
+        touch_tile(&mut v, &mut hits, Rect { x: 2 * q, y, w: q, h: sm_h }, "h", "◀", None, th.cpu_box, title_st(), Some(Act::Key(b'h')));
         if st.mode != super::Mode::Live && st.offset == 0 {
-            touch_tile(s, hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "L", "LIVE", None, th.hi_fg, title_st(), Some(Act::MenuDo(b'L')));
+            touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "L", "LIVE", None, th.hi_fg, title_st(), Some(Act::MenuDo(b'L')));
         } else {
-            touch_tile(s, hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "l", "▶", None, th.cpu_box, title_st(), Some(Act::Key(b'l')));
+            touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "l", "▶", None, th.cpu_box, title_st(), Some(Act::Key(b'l')));
         }
         y += sm_h;
     }
 
     // 3. Quick Settings (all auto-saved to config.toml)
-    sec(s, &mut y, "SETTINGS (auto-saved)");
+    sec(&mut v, &mut y, "SETTINGS (auto-saved)");
     let bo = btheme::opts();
-    if y + row_h <= max_y {
+    {
         let g_sub = bo.graph_symbol.as_str();
-        touch_tile(s, hits, Rect { x: 0, y, w: half, h: row_h }, "", "GRAPH STYLE", Some(g_sub), th.mem_box, title_st(), Some(Act::HelpOpt(0)));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "GRAPH STYLE", Some(g_sub), th.mem_box, title_st(), Some(Act::HelpOpt(0)));
         let d_sub = if st.disk_io_mode { "I/O graphs" } else { "space bars" };
-        touch_tile(s, hits, Rect { x: half, y, w: r_w, h: row_h }, "I", "DISKS MODE", Some(d_sub), if st.disk_io_mode { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::Key(b'I')));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "I", "DISKS MODE", Some(d_sub), if st.disk_io_mode { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::Key(b'I')));
         y += row_h;
     }
-    if y + row_h <= max_y {
+    {
         let n_sub = st.net_iface.as_deref().unwrap_or("all NICs");
-        touch_tile(s, hits, Rect { x: 0, y, w: half, h: row_h }, "i", "NET IFACE", Some(n_sub), if st.net_iface.is_some() { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b'i')));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "i", "NET IFACE", Some(n_sub), if st.net_iface.is_some() { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b'i')));
         let t_sub = bo.temp_scale.as_str();
-        touch_tile(s, hits, Rect { x: half, y, w: r_w, h: row_h }, "", "TEMP UNIT", Some(t_sub), th.net_box, title_st(), Some(Act::HelpOpt(2)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "TEMP UNIT", Some(t_sub), th.net_box, title_st(), Some(Act::HelpOpt(2)));
         y += row_h;
     }
-    if y + row_h <= max_y {
+    {
         let v_sub = if st.style == super::ViewStyle::Btop { "btop" } else { "classic" };
-        touch_tile(s, hits, Rect { x: 0, y, w: half, h: row_h }, "b", "VIEW STYLE", Some(v_sub), th.div_line, title_st(), Some(Act::MenuDo(b'b')));
-        touch_tile(s, hits, Rect { x: half, y, w: r_w, h: row_h }, "?", "ALL OPTIONS", Some("more settings"), th.div_line, title_st(), Some(Act::MenuDo(b'?')));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "b", "VIEW STYLE", Some(v_sub), th.div_line, title_st(), Some(Act::MenuDo(b'b')));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "?", "ALL OPTIONS", Some("more settings"), th.div_line, title_st(), Some(Act::MenuDo(b'?')));
         y += row_h;
     }
 
     // 4. Panels 1-7 + All
-    sec(s, &mut y, "PANELS (keys 1-7)");
+    sec(&mut v, &mut y, "PANELS (keys 1-7)");
     let vis = st.box_opts(st.has_power()).visible(kind_of(w, h));
     let q = w / 4;
     let q4 = w - 3 * q;
     let row1 = [(0, "1", "CPU"), (1, "2", "MEM"), (2, "3", "DISK"), (3, "4", "NET")];
-    if y + sm_h <= max_y {
-        for (col_i, (bi, k, nm)) in row1.into_iter().enumerate() {
-            let tw = if col_i == 3 { q4 } else { q };
-            let on = vis[bi];
-            touch_tile(s, hits, Rect { x: col_i * q, y, w: tw, h: sm_h }, k, nm, None, if on { th.cpu_box } else { th.div_line }, if on { title_st() } else { inactive() }, Some(Act::HelpPanel(bi)));
-        }
-        y += sm_h;
+    for (col_i, (bi, k, nm)) in row1.into_iter().enumerate() {
+        let tw = if col_i == 3 { q4 } else { q };
+        let on = vis[bi];
+        touch_tile(&mut v, &mut hits, Rect { x: col_i * q, y, w: tw, h: sm_h }, k, nm, None, if on { th.cpu_box } else { th.div_line }, if on { title_st() } else { inactive() }, Some(Act::HelpPanel(bi)));
     }
+    y += sm_h;
     let row2 = [(4, "5", "PWR"), (5, "6", "PROC"), (6, "7", "SENS")];
-    if y + sm_h <= max_y {
-        for (col_i, (bi, k, nm)) in row2.into_iter().enumerate() {
-            let on = vis[bi];
-            touch_tile(s, hits, Rect { x: col_i * q, y, w: q, h: sm_h }, k, nm, None, if on { th.cpu_box } else { th.div_line }, if on { title_st() } else { inactive() }, Some(Act::HelpPanel(bi)));
-        }
-        touch_tile(s, hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "0", "ALL", None, th.div_line, title_st(), Some(Act::Key(b'0')));
+    for (col_i, (bi, k, nm)) in row2.into_iter().enumerate() {
+        let on = vis[bi];
+        touch_tile(&mut v, &mut hits, Rect { x: col_i * q, y, w: q, h: sm_h }, k, nm, None, if on { th.cpu_box } else { th.div_line }, if on { title_st() } else { inactive() }, Some(Act::HelpPanel(bi)));
     }
+    touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "0", "ALL", None, th.div_line, title_st(), Some(Act::Key(b'0')));
+
+    // Shift body hits down by body_y and reset clip window for pinned dock
+    for item in &mut hits.items {
+        item.y += body_y;
+    }
+    hits.dy = 0;
+    hits.clip_h = usize::MAX;
+    s.clipped += v.clipped;
+
+    // Blit visible body rows into s
+    let copy_h = body_h.min(total_h.saturating_sub(st.menu_scroll));
+    let src_off = st.menu_scroll * w;
+    let dst_off = body_y * w;
+    s.back[dst_off..dst_off + copy_h * w].copy_from_slice(&v.back[src_off..src_off + copy_h * w]);
+    st.vscr = v;
+
+    // Pinned Header (row 0)
+    let hdr = sf!(64, " ☰ MENU · {} · {}", host, st.mode.name());
+    s.text(0, 0, cut(&hdr, w), Style { fg: th.title, bg, bold: true, dim: false }, w);
+    if st.menu_vmax > 0 {
+        let ind = match (st.menu_scroll > 0, st.menu_scroll < st.menu_vmax) {
+            (true, true) => "▲▼ ",
+            (true, false) => "▲ ",
+            (false, true) => "▼ ",
+            _ => "",
+        };
+        if !ind.is_empty() && w > ulen(ind) + 8 {
+            s.text(w - ulen(ind), 0, ind, Style { fg: th.hi_fg, bg, bold: true, dim: false }, ulen(ind));
+        }
+    }
+
+    // Pinned Bottom bar: when scrollable (e.g. keyboard open), include big ▲ / ▼
+    // scroll buttons alongside CLOSE and QUIT so every section is 1 tap away.
+    if st.menu_vmax > 0 && w >= 28 {
+        let sw = (w / 5).max(5);
+        let qw = (w / 5).max(6);
+        let cw = w.saturating_sub(sw * 2 + qw);
+        let up_on = st.menu_scroll > 0;
+        let dn_on = st.menu_scroll < st.menu_vmax;
+        touch_tile(s, &mut hits, Rect { x: 0, y: bot_y, w: sw, h: bot_h }, "", "▲", None, if up_on { th.net_box } else { th.div_line }, if up_on { title_st() } else { inactive() }, up_on.then_some(Act::Nav(super::input::Nav::PageUp)));
+        touch_tile(s, &mut hits, Rect { x: sw, y: bot_y, w: cw, h: bot_h }, "Esc", "CLOSE", None, th.cpu_box, title_st(), Some(Act::TouchMenu));
+        touch_tile(s, &mut hits, Rect { x: sw + cw, y: bot_y, w: qw, h: bot_h }, "q", "QUIT", None, th.proc_box, warn_st(), Some(Act::Quit));
+        touch_tile(s, &mut hits, Rect { x: sw + cw + qw, y: bot_y, w: sw, h: bot_h }, "", "▼", None, if dn_on { th.net_box } else { th.div_line }, if dn_on { title_st() } else { inactive() }, dn_on.then_some(Act::Nav(super::input::Nav::PageDown)));
+    } else {
+        let close_w = (w * 2) / 3;
+        touch_tile(s, &mut hits, Rect { x: 0, y: bot_y, w: close_w, h: bot_h }, "Esc", "CLOSE MENU", None, th.cpu_box, title_st(), Some(Act::TouchMenu));
+        touch_tile(s, &mut hits, Rect { x: close_w, y: bot_y, w: w - close_w, h: bot_h }, "q", "QUIT", None, th.proc_box, warn_st(), Some(Act::Quit));
+    }
+    st.hits = hits;
 }
 
 // ---------------------------------------------------------------- tests
@@ -3682,6 +3746,27 @@ pub(crate) mod tests {
         // Tap FLEET VIEW -> closes menu and opens fleet view
         assert!(st.act(Act::MenuDo(b'f')));
         assert!(!st.show_menu && st.show_fleet);
+        // Short phone viewport when on-screen keyboard pops up (45x20, 49x22):
+        // stays Narrow with dock, and menu scrolls smoothly to reach all tiles!
+        st.show_fleet = false;
+        st.show_menu = true;
+        st.menu_scroll = 0;
+        s.resize(45, 20);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(st.menu_vmax > 0);
+        assert!(st.hits.has(Act::Nav(super::super::Nav::PageDown)));
+        // Scroll down to bottom via PageDown taps
+        while st.menu_scroll < st.menu_vmax {
+            assert!(st.act(Act::Nav(super::super::Nav::PageDown)));
+        }
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, "PANELS") && st.hits.has(Act::HelpPanel(BOX_PROCS)));
         btheme::set_opts(saved);
     }
 }
