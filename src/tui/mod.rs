@@ -187,20 +187,31 @@ pub(crate) fn pct_color(p: Option<f64>) -> Style {
     }
 }
 
-/// Compact binary size: 7.1G, 512M, 660B.
+/// Compact size: binary (1024) by default, or SI (1000) when `base_10_sizes`.
 pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
-    const UNITS: [&str; 5] = ["B", "K", "M", "G", "T"];
-    for (i, u) in UNITS.iter().enumerate() {
-        if n.abs() < 1000.0 || i == UNITS.len() - 1 {
+    let dec = btheme::opts().base_10_sizes;
+    let base = if dec { 1000.0 } else { 1024.0 };
+    let units = if dec { ["B", "k", "M", "G", "T"] } else { ["B", "K", "M", "G", "T"] };
+    for (i, u) in units.iter().enumerate() {
+        if n.abs() < 1000.0 || i == units.len() - 1 {
             return match i {
                 0 => sf!(24, "{n:.0}B{suffix}", n = zf(n)),
                 _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}", n = zf(n)),
                 _ => sf!(24, "{n:.0}{u}{suffix}", n = zf(n)),
             };
         }
-        n /= 1024.0;
+        n /= base;
     }
     unreachable!()
+}
+
+/// Format a temperature in °C according to `[btop] temp_scale`.
+pub(crate) fn fmt_temp(c: f64) -> SBuf<16> {
+    match btheme::opts().temp_scale {
+        btheme::TempScale::Celsius => sf!(16, "{:.0}°C", zf(c)),
+        btheme::TempScale::Fahrenheit => sf!(16, "{:.0}°F", zf(c * 9.0 / 5.0 + 32.0)),
+        btheme::TempScale::Kelvin => sf!(16, "{:.0}K", zf(c + 273.15)),
+    }
 }
 
 /// macOS memory pressure worth a warning line: "warn" (2) or "critical" (4).
@@ -342,7 +353,10 @@ impl Tracks {
         if name.starts_with("c.") && b.len() > 2 && b[2].is_ascii_digit() {
             return true;
         }
-        if name.starts_with("d.") && name.ends_with(".u") {
+        if name.starts_with("d.") && (name.ends_with(".u") || name.ends_with(".r") || name.ends_with(".w")) {
+            return true;
+        }
+        if name.starts_with("n.") && (name.ends_with(".rx") || name.ends_with(".tx")) {
             return true;
         }
         // temperatures (btop sparklines): CPU, per core, GPU
@@ -359,7 +373,21 @@ impl Tracks {
         if name.starts_with("tok.") && (name.ends_with(".in") || name.ends_with(".out") || name.ends_with(".cache_r") || name.ends_with(".cache_w")) {
             return true;
         }
-        matches!(name, "mem.used" | "mem.avail" | "mem.cache" | "mem.free" | "mem.app" | "mem.wired" | "mem.comp" | "zram.mem" | "swap.used")
+        matches!(
+            name,
+            "cpu.usr"
+                | "cpu.sys"
+                | "cpu.iow"
+                | "mem.used"
+                | "mem.avail"
+                | "mem.cache"
+                | "mem.free"
+                | "mem.app"
+                | "mem.wired"
+                | "mem.comp"
+                | "zram.mem"
+                | "swap.used"
+        )
     }
 
     /// Sum zoomed token-rate buckets across `in`/`out`/`cache_r`/`cache_w`
@@ -913,6 +941,13 @@ pub(crate) struct State<'c> {
     mem_split: bool,
     /// btop net graph: one scale for download and upload ("sync").
     net_sync: bool,
+    /// btop net box: pinned single interface (`i` cycles), or None for summed physical NICs.
+    net_iface: Option<String>,
+    /// btop disks box: mirrored Read/Write throughput graphs (`I` toggles).
+    disk_io_mode: bool,
+    /// `?` Help, live options & layout presets overlay.
+    show_help: bool,
+    help_sel: usize,
     /// Single-column (narrow) classic layout this frame: compact per-core numbers.
     narrow: bool,
     layout: Layout,
@@ -1022,6 +1057,10 @@ impl<'c> State<'c> {
             style: if cfg.style == "classic" { ViewStyle::Classic } else { ViewStyle::Btop },
             mem_split: cfg.mem_graphs == "split",
             net_sync: false,
+            net_iface: None,
+            disk_io_mode: false,
+            show_help: false,
+            help_sel: 0,
             narrow: false,
             layout: Layout::default(),
             cache: (0..MAX_CACHED).map(|_| None).collect(),
@@ -1623,12 +1662,93 @@ impl<'c> State<'c> {
 
     // ------------------------------------------------------------ keys
 
+    fn is_local_host(&self) -> bool {
+        self.local.is_some() || self.hosts.get(self.host_i).is_some_and(|h| h.addr.starts_with('/'))
+    }
+
+    fn cycle_net_iface(&mut self) {
+        let mut ifaces: Vec<String> = Vec::new();
+        for kind_pass in 0..2 {
+            for name in &self.dir.names {
+                let Some(ifn) = name.strip_prefix("n.").and_then(|x| x.strip_suffix(".rx")) else { continue };
+                let k = self.iface_kind(ifn);
+                let ok = if kind_pass == 0 { matches!(k, "ether" | "wifi") } else { k == "tailscale" };
+                if ok && !ifaces.iter().any(|x| x == ifn) {
+                    ifaces.push(ifn.to_string());
+                }
+            }
+        }
+        if ifaces.is_empty() {
+            self.net_iface = None;
+            return;
+        }
+        self.net_iface = match self.net_iface.as_deref() {
+            None => Some(ifaces[0].clone()),
+            Some(cur) => match ifaces.iter().position(|x| x == cur) {
+                Some(i) if i + 1 < ifaces.len() => Some(ifaces[i + 1].clone()),
+                _ => None,
+            },
+        };
+    }
+
+    fn apply_preset(&mut self, p: u8) {
+        self.panel_show = match p {
+            0 => [None; btop::BOX_COUNT],
+            1 => [Some(true), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false)],
+            _ => [Some(true), Some(true), Some(true), Some(true), Some(true), Some(false), Some(false)],
+        };
+        self.vscroll = 0;
+    }
+
+    fn toggle_help_opt(&mut self) {
+        let mut o = btheme::opts();
+        match self.help_sel {
+            0 => o.graph_symbol = o.graph_symbol.next(),
+            1 => o.low_color = !o.low_color,
+            2 => o.temp_scale = o.temp_scale.next(),
+            3 => o.base_10_sizes = !o.base_10_sizes,
+            4 => o.rounded = !o.rounded,
+            5 => o.background = !o.background,
+            6 => o.cpu_upper = o.cpu_upper.next(),
+            7 => o.cpu_lower = o.cpu_lower.next(),
+            8 => o.single_graph = !o.single_graph,
+            9 => {
+                self.disk_io_mode = !self.disk_io_mode;
+                o.io_mode = self.disk_io_mode;
+            }
+            10 => o.vim_keys = !o.vim_keys,
+            _ => return,
+        }
+        btheme::set_opts(o);
+    }
+
+    fn save_btop_config(&mut self) {
+        let dst = crate::config::default_path();
+        match btheme::save_current(&dst) {
+            Ok(()) => self.set_status(format_args!("saved [btop] and [theme] to {}", dst.display())),
+            Err(e) => self.set_status(format_args!("save failed: {e}")),
+        }
+    }
+
+    fn on_esc(&mut self) -> bool {
+        if self.show_help {
+            self.show_help = false;
+            return true;
+        }
+        if self.pv.want_procs && !self.show_jobs && !self.show_agents && !self.show_fleet {
+            return self.pv.on_esc();
+        }
+        false
+    }
+
     /// Returns true when the screen needs a redraw.
     fn on_keys(&mut self, keys_in: &[u8]) -> bool {
         // a lone ESC held from a read long ago was typed: drop it, so the
         // next key is not read as alt+key
+        let mut changed = false;
         if self.key_pend.len() == 1 && sys::mono_ns().saturating_sub(self.key_pend_ns) > input::ESC_JOIN_NS {
             self.key_pend.clear();
+            changed |= self.on_esc();
         }
         // a sequence cut by the previous read comes first
         let joined: Vec<u8>;
@@ -1642,7 +1762,6 @@ impl<'c> State<'c> {
             self.key_pend = Vec::with_capacity(input::KEY_PEND_MAX);
             &joined
         };
-        let mut changed = false;
         let mut i = 0;
         while i < keys.len() {
             // a read that ends in ESC may have cut a sequence (a burst of
@@ -1682,16 +1801,65 @@ impl<'c> State<'c> {
                 }
             };
             i += len;
-            // process box sort keys (only those the host offers, only while shown)
+            // `?` help & live options modal captures keys while open
+            if self.show_help {
+                match k {
+                    b'?' | b'q' | b'Q' => self.show_help = false,
+                    3 => self.quit = true,
+                    b'j' => self.help_sel = (self.help_sel + 1) % btop::HELP_OPT_COUNT,
+                    b'k' => self.help_sel = (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT,
+                    b'\r' | b'\n' | b' ' => self.toggle_help_opt(),
+                    b'0' => self.apply_preset(0),
+                    b'1' => self.apply_preset(1),
+                    b'2' => self.apply_preset(2),
+                    b'W' | b'w' => self.save_btop_config(),
+                    _ => continue,
+                }
+                changed = true;
+                continue;
+            }
+            // process box interactive keys (only while shown and not in overlay)
             if self.show_agents && !self.show_fleet && self.agents.on_key(k) {
                 changed = true;
                 continue;
             }
-            if self.pv.want_procs && !self.show_jobs && !self.show_agents && !self.show_fleet && self.pv.on_key(k, &self.info) {
-                changed = true;
-                continue;
+            if self.pv.want_procs && !self.show_jobs && !self.show_agents && !self.show_fleet {
+                if let Some(kpid) = self.pv.kill_confirm {
+                    self.pv.kill_confirm = None;
+                    if (k == b'y' || k == b'Y') && self.is_local_host() && kpid > 1 {
+                        // SAFETY: kill(2) sends SIGTERM to the user-confirmed local PID.
+                        let rc = unsafe { libc::kill(kpid, libc::SIGTERM) };
+                        if rc == 0 {
+                            self.set_status(format_args!("sent SIGTERM to pid {kpid}"));
+                        } else {
+                            self.set_status(format_args!("cannot SIGTERM pid {kpid}: {}", std::io::Error::last_os_error()));
+                        }
+                    }
+                    changed = true;
+                    continue;
+                }
+                if k == b'K' && !self.pv.filter_edit {
+                    if let Some(pid) = self.pv.selected_pid {
+                        if self.is_local_host() {
+                            self.pv.kill_confirm = Some(pid);
+                        } else {
+                            self.set_status(format_args!("signals are local-host only (remote hosts are read-only)"));
+                        }
+                        changed = true;
+                        continue;
+                    }
+                }
+                if btheme::opts().vim_keys && !self.pv.filter_edit && self.procs_on_screen && matches!(k, b'j' | b'k') {
+                    changed |= self.nav(if k == b'k' { Nav::Up } else { Nav::Down }, false);
+                    continue;
+                }
+                if self.pv.on_key(k, &self.info) {
+                    changed = true;
+                    continue;
+                }
             }
             match k {
+                b'?' => self.show_help = true,
                 b'q' | b'Q' | 3 => self.quit = true,
                 b'\t' => self.next_host(),
                 // + zooms in (shorter span), - zooms out (longer span)
@@ -1726,6 +1894,13 @@ impl<'c> State<'c> {
                     }
                 }
                 b's' | b'S' => self.net_sync = !self.net_sync,
+                b'i' => self.cycle_net_iface(),
+                b'I' => {
+                    self.disk_io_mode = !self.disk_io_mode;
+                    let mut o = btheme::opts();
+                    o.io_mode = self.disk_io_mode;
+                    btheme::set_opts(o);
+                }
                 b'f' | b'F' => self.toggle_fleet(),
                 b'p' | b'P' => {
                     set_privacy((privacy() + 1) % 3);
@@ -1764,6 +1939,15 @@ impl<'c> State<'c> {
             _ => return false,
         };
         if params.is_empty() {
+            if self.show_help {
+                match a {
+                    b'A' => self.help_sel = (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT,
+                    b'B' => self.help_sel = (self.help_sel + 1) % btop::HELP_OPT_COUNT,
+                    b'C' | b'D' => self.toggle_help_opt(),
+                    _ => return false,
+                }
+                return true;
+            }
             match a {
                 b'D' => self.scroll(1),
                 b'C' => self.scroll(-1),
@@ -1863,7 +2047,7 @@ impl<'c> State<'c> {
                 if self.show_fleet {
                     return self.nav(dir, false);
                 }
-                let on_procs = self.hits.at(m.x, m.y) == Some(Act::Procs);
+                let on_procs = matches!(self.hits.at(m.x, m.y), Some(Act::Procs | Act::ProcRow(_)));
                 let mut moved = false;
                 for _ in 0..input::WHEEL_LINES {
                     moved |= self.nav(dir, !on_procs);
@@ -1923,7 +2107,7 @@ impl<'c> State<'c> {
             }
             return moved;
         }
-        let on_procs = p.target == Some(Act::Procs);
+        let on_procs = matches!(p.target, Some(Act::Procs | Act::ProcRow(_)));
         let mut moved = false;
         for _ in 0..d.unsigned_abs() {
             moved = self.nav(if d > 0 { Nav::Down } else { Nav::Up }, !on_procs) || moved;
@@ -1951,6 +2135,10 @@ impl<'c> State<'c> {
             }
             Act::Nav(n) => self.nav(n, true),
             Act::Procs => false,
+            Act::ProcRow(pid) => {
+                self.pv.select_pid(pid);
+                true
+            }
         }
     }
 
@@ -2013,9 +2201,16 @@ impl<'c> State<'c> {
         masked(1, "host ", self.host_i + 1, self.info.get("host").unwrap_or(&self.hosts[self.host_i].name))
     }
 
-    /// The CPU model, or "CPU" at privacy 2.
-    fn cpu_model(&self) -> &str {
-        if privacy() >= 2 { "CPU" } else { self.info.get("cpu").unwrap_or("CPU") }
+    /// The CPU model, or `[btop] custom_cpu_name`, or "CPU" at privacy 2.
+    fn cpu_model(&self) -> Cow<'_, str> {
+        if privacy() >= 2 {
+            return Cow::Borrowed("CPU");
+        }
+        let custom = btheme::with_text(|t| t.custom_cpu_name.clone());
+        if !custom.is_empty() {
+            return Cow::Owned(custom);
+        }
+        Cow::Borrowed(self.info.get("cpu").unwrap_or("CPU"))
     }
 
     /// What panels show while the loaded host has no data yet, or None.
@@ -2419,6 +2614,9 @@ impl State<'_> {
         }
         if self.style == ViewStyle::Btop && btop::fits(s.w, s.h) {
             btop::draw(self, s);
+            if self.show_help {
+                btop::draw_help_overlay(self, s);
+            }
             return;
         }
         if let Some(lm) = self.loading_msg() {
@@ -2478,6 +2676,9 @@ impl State<'_> {
                 s.put(colw + 1, y, '│', Style::DIM);
             }
             self.footer(s, bottom, cols);
+        }
+        if self.show_help {
+            btop::draw_help_overlay(self, s);
         }
     }
 
@@ -2552,6 +2753,7 @@ impl State<'_> {
             Hint::act("j jobs", Act::Key(b'j')),
             Hint::act("a agents", Act::Key(b'a')),
             Hint::act(pv, Act::Key(b'p')),
+            Hint::act("? help", Act::Key(b'?')),
             Hint::new(&ivl),
             Hint::act(&up, Act::Nav(Nav::PageUp)),
             Hint::act(&down, Act::Nav(Nav::PageDown)),
@@ -2579,9 +2781,10 @@ impl State<'_> {
 
     fn cpu_panel(&self, p: &mut P, gh: usize) {
         let d = &self.dir;
-        p.section(self.cpu_model());
+        let model = self.cpu_model();
+        p.section(&model);
         let rw = right_width(p.w);
-        let temp = d.get("t.cpu").map_or_else(SBuf::new, |t| sf!(16, "{t:.0}°C", t = zf(t)));
+        let temp = d.get("t.cpu").map_or_else(SBuf::new, fmt_temp);
         let z = &self.z;
         let cpu = if self.zoomed() { last_z(&z.cpu[..z.n]) } else { d.get("cpu") };
         p.bar_line("CPU", cpu, &temp, rw, None, 4);
@@ -2675,7 +2878,7 @@ impl State<'_> {
         p.section(if privacy() >= 2 { "GPU" } else { g.name });
         let rw = right_width(p.w);
         let tkey = if g.kind == GpuKind::Amd { sf!(32, "t.agpu") } else { sf!(32, "{pre}.t") };
-        let temp = d.get(&tkey).map_or_else(SBuf::new, |t| sf!(16, "{t:.0}°C", t = zf(t)));
+        let temp = d.get(&tkey).map_or_else(SBuf::new, fmt_temp);
         let z = &self.z;
         let util = if self.zoomed() { last_z(&z.gpu[gi][..z.n]) } else { d.get(&sf!(32, "{pre}.u")) };
         p.bar_line("GPU", util, &temp, rw, None, 4);
@@ -3243,9 +3446,13 @@ pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
 pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
     term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
-    btheme::apply_config(cfg.btop_opts, &cfg.theme_entries);
+    btheme::apply_config(cfg.btop_opts, cfg.btop_text.clone(), &cfg.theme_entries);
     let mut st = State::new(cfg);
     st.net_sync = btheme::opts().net_sync;
+    st.disk_io_mode = btheme::opts().io_mode;
+    if !cfg.btop_text.net_iface.is_empty() {
+        st.net_iface = Some(cfg.btop_text.net_iface.clone());
+    }
     set_privacy(opts.privacy);
     if let Some(s) = &opts.style {
         st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };

@@ -10,8 +10,9 @@
 //! thin sidebar), strip (short and wide: boxes side by side) and ticker
 //! (under 6 rows: unboxed lines).
 use super::graph::{self, ColorBy, Grad};
+use super::input::{Act, Hits};
 use super::term::{Ink, Screen, Style};
-use super::{zf, GpuKind, Hist, Power, Src, State, btheme, human, sf, sys, ulen, watts_str};
+use super::{zf, GpuKind, Hist, Power, Src, State, btheme, fmt_temp, human, sf, sys, ulen, watts_str};
 use std::borrow::Cow;
 use std::cell::Cell;
 
@@ -456,7 +457,7 @@ fn div_st() -> Style {
 pub(crate) fn inactive() -> Style {
     st_(t().inactive_fg)
 }
-fn warn_st() -> Style {
+pub(crate) fn warn_st() -> Style {
     st_(t().available.e)
 }
 /// Number coloured by value on the cpu gradient (btop colours percentages so).
@@ -543,7 +544,7 @@ impl Reg {
         Reg { r: Rect { x: self.r.x + cx, y: self.r.y + cy, w: w.min(self.r.w - cx), h: h.min(self.r.h - cy) } }
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn graph_at(self, s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Src, o: graph::Opts) {
+    pub fn graph_at(self, s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Src, mut o: graph::Opts) {
         if w == 0 || h == 0 {
             return;
         }
@@ -551,6 +552,7 @@ impl Reg {
             s.clipped += 1;
             return;
         }
+        o.symbol = btheme::opts().graph_symbol;
         graph::draw(s, self.r.x + x, self.r.y + y, w, h, src, o);
     }
     fn meter_at(self, s: &mut Screen, x: usize, y: usize, w: usize, pct: Option<f64>) {
@@ -736,6 +738,18 @@ impl Src for MaxSrc<'_> {
     }
 }
 
+/// Scale every sample of a `Src` by a constant (e.g. KiB/s -> B/s).
+struct ScaleSrc<S>(S, f32);
+
+impl<S: Src> Src for ScaleSrc<S> {
+    fn at(&self, n: usize, i: usize) -> Option<f32> {
+        self.0.at(n, i).map(|v| v * self.1)
+    }
+    fn max(&self, n: usize) -> f32 {
+        self.0.max(n) * self.1
+    }
+}
+
 fn pick<'a>(st: &'a State, h: &'a Hist, z: &'a [f32]) -> BSrc<'a> {
     if st.zoomed() { BSrc::Zoom(z) } else { BSrc::Hist(h) }
 }
@@ -750,33 +764,36 @@ fn track<'a>(st: &'a State, name: &str) -> BSrc<'a> {
 
 // ---------------------------------------------------------------- formatting
 
-/// Byte rate with binary units: "1.21 MiB/s".
+/// Byte rate with binary (KiB/s) or SI (kB/s, when `base_10_sizes`) units.
 pub fn rate_str(bps: f64) -> super::SBuf<24> {
-    const UNITS: [&str; 4] = ["B/s", "KiB/s", "MiB/s", "GiB/s"];
+    let dec = btheme::opts().base_10_sizes;
+    let base = if dec { 1000.0 } else { 1024.0 };
+    let units = if dec { ["B/s", "kB/s", "MB/s", "GB/s"] } else { ["B/s", "KiB/s", "MiB/s", "GiB/s"] };
     let mut v = bps;
     let mut i = 0;
-    while v >= 1024.0 && i < UNITS.len() - 1 {
-        v /= 1024.0;
+    while v >= base && i < units.len() - 1 {
+        v /= base;
         i += 1;
     }
     if i == 0 {
-        sf!(24, "{v:.0} {}", UNITS[0], v = zf(v))
+        sf!(24, "{v:.0} {}", units[0], v = zf(v))
     } else if v < 10.0 {
-        sf!(24, "{v:.2} {}", UNITS[i], v = zf(v))
+        sf!(24, "{v:.2} {}", units[i], v = zf(v))
     } else if v < 100.0 {
-        sf!(24, "{v:.1} {}", UNITS[i], v = zf(v))
+        sf!(24, "{v:.1} {}", units[i], v = zf(v))
     } else {
-        sf!(24, "{v:.0} {}", UNITS[i], v = zf(v))
+        sf!(24, "{v:.0} {}", units[i], v = zf(v))
     }
 }
 
 /// Graph scale for a byte rate: 1, 2 or 5 × 10^k of the unit it is shown in.
 pub fn nice_rate(max: f64) -> f64 {
-    let mut unit = 1024.0;
-    while max >= unit * 512.0 && unit < (1u64 << 40) as f64 {
-        unit *= 1024.0;
+    let base = if btheme::opts().base_10_sizes { 1000.0 } else { 1024.0 };
+    let mut unit = base;
+    while max >= unit * (base * 0.5) && unit < (1u64 << 40) as f64 {
+        unit *= base;
     }
-    graph::nice_top(max.max(1024.0) / unit) * unit
+    graph::nice_top(max.max(base) / unit) * unit
 }
 
 fn mbps(bps: f64) -> super::SBuf<24> {
@@ -839,6 +856,7 @@ pub(crate) fn draw(st: &mut State, s: &mut Screen) {
 }
 
 fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
+    let mut hits = std::mem::take(&mut st.hits);
     {
         let st: &State = st;
         let pw = st.power(&|n| st.dir.get(n));
@@ -849,15 +867,16 @@ fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
             mem_box(st, s, p.mem);
         }
         if p.disks.h > 0 {
-            disk_box(st, s, p.disks);
+            disk_box(st, s, p.disks, &mut hits);
         }
         if p.net.h > 0 {
-            net_box(st, s, p.net);
+            net_box(st, s, p.net, &mut hits);
         }
         if p.power.h > 0 {
             power_box(st, s, p.power, &pw);
         }
     }
+    st.hits = hits;
     if p.procs.h > 0 {
         super::panels::proc_box(st, s, p.procs);
     }
@@ -1327,7 +1346,7 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
         };
         let fw = if freq.is_empty() { 0 } else { ulen(&freq) + 3 };
         let mlen = model.len().min(pr.w.saturating_sub(fw + 6));
-        tag(s, pr, 2, 0, th.div_line, &[(cut(model, mlen), title_st())], false);
+        tag(s, pr, 2, 0, th.div_line, &[(cut(&model, mlen), title_st())], false);
         if !freq.is_empty() {
             tag_r(s, pr, pr.w - 1, 0, th.div_line, &[(&freq, title_st())], false);
         }
@@ -1457,43 +1476,80 @@ fn cpu_graph(st: &State, s: &mut Screen, g: Reg, ng: usize) {
     }
 }
 
+fn cpu_stat_src<'a>(st: &'a State, which: btheme::CpuStat) -> BSrc<'a> {
+    let z = &st.z;
+    match which {
+        btheme::CpuStat::Total => pick(st, &st.h_cpu, &z.cpu[..z.n]),
+        btheme::CpuStat::User => track(st, "cpu.usr"),
+        btheme::CpuStat::System => track(st, "cpu.sys"),
+        btheme::CpuStat::Iowait => track(st, "cpu.iow"),
+    }
+}
+
 fn cpu_graph_body(st: &State, s: &mut Screen, g: Reg, ng: usize) {
     let (w, h) = (g.r.w, g.r.h);
-    let z = &st.z;
-    let cpu_src = pick(st, &st.h_cpu, &z.cpu[..z.n]);
+    let bo = btheme::opts();
+    let up_src = cpu_stat_src(st, bo.cpu_upper);
     let grad = t().cpu;
     let o = graph::Opts { grad, ..graph::Opts::default() };
-    let lower_dir = if btheme::opts().invert_lower { graph::Dir::Down } else { graph::Dir::Up };
-    if btheme::opts().single_graph || h < 4 {
-        g.graph_at(s, 0, 0, w, h, &cpu_src, o);
+    let lower_dir = if bo.invert_lower { graph::Dir::Down } else { graph::Dir::Up };
+    if bo.single_graph || h < 4 {
+        g.graph_at(s, 0, 0, w, h, &up_src, o);
         return;
     }
-    // GPU totals below whenever the host has any GPU (discrete, Apple or an
-    // APU's integrated Radeon), so every GPU host reads the same way; the CPU
-    // is mirrored only on hosts without a GPU
-    let mut ms = MaxSrc::default();
+    let z = &st.z;
+    let mut gpu_ms = MaxSrc::default();
     for gi in 0..ng.min(super::MAX_GPUS) {
-        ms.push(pick(st, &st.h_gpu[gi], &z.gpu[gi][..z.n]));
+        gpu_ms.push(pick(st, &st.h_gpu[gi], &z.gpu[gi][..z.n]));
     }
-    if !ms.is_empty() {
+    let draw_split = |s: &mut Screen, lbl: &str, dn_src: &dyn Src| {
         let up = (h - 1) / 2;
         let dn = h - 1 - up;
-        g.graph_at(s, 0, 0, w, up, &cpu_src, o);
-        // separator: "────total─▲▼─gpu-totals────"
+        g.graph_at(s, 0, 0, w, up, &up_src, o);
         for x in 0..w {
             g.put(s, x, up, '─', div_st());
         }
-        let lbl = "total ▲▼ gpu-totals";
         let lx = w.saturating_sub(ulen(lbl)) / 2;
         if w > ulen(lbl) + 2 {
             g.text(s, lx, up, lbl, gtext());
         }
-        g.graph_at(s, 0, up + 1, w, dn, &ms, graph::Opts { dir: lower_dir, ..o });
-        return;
+        g.graph_at(s, 0, up + 1, w, dn, dn_src, graph::Opts { dir: lower_dir, ..o });
+    };
+    match bo.cpu_lower {
+        btheme::CpuLower::Auto => {
+            if !gpu_ms.is_empty() {
+                let lbl = sf!(40, "{} ▲▼ gpu-totals", bo.cpu_upper.as_str());
+                draw_split(s, &lbl, &gpu_ms);
+                return;
+            }
+            if bo.cpu_upper != btheme::CpuStat::Total {
+                let lbl = sf!(40, "{} ▲▼ {}", bo.cpu_upper.as_str(), bo.cpu_upper.as_str());
+                draw_split(s, &lbl, &up_src);
+                return;
+            }
+        }
+        btheme::CpuLower::Gpu => {
+            let lbl = sf!(40, "{} ▲▼ gpu-totals", bo.cpu_upper.as_str());
+            draw_split(s, &lbl, &gpu_ms);
+            return;
+        }
+        other => {
+            let dn_stat = match other {
+                btheme::CpuLower::Total => btheme::CpuStat::Total,
+                btheme::CpuLower::User => btheme::CpuStat::User,
+                btheme::CpuLower::System => btheme::CpuStat::System,
+                btheme::CpuLower::Iowait => btheme::CpuStat::Iowait,
+                _ => btheme::CpuStat::Total,
+            };
+            let dn_src = cpu_stat_src(st, dn_stat);
+            let lbl = sf!(40, "{} ▲▼ {}", bo.cpu_upper.as_str(), dn_stat.as_str());
+            draw_split(s, &lbl, &dn_src);
+            return;
+        }
     }
     let up = h.div_ceil(2);
-    g.graph_at(s, 0, 0, w, up, &cpu_src, o);
-    g.graph_at(s, 0, up, w, h - up, &cpu_src, graph::Opts { dir: lower_dir, ..o });
+    g.graph_at(s, 0, 0, w, up, &up_src, o);
+    g.graph_at(s, 0, up, w, h - up, &up_src, graph::Opts { dir: lower_dir, ..o });
 }
 
 fn spark_opts(grad: Grad) -> graph::Opts {
@@ -1507,7 +1563,7 @@ fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
     let w = g.r.w;
     let cpu = d.get("cpu");
     let temp = d.get("t.cpu");
-    let ttxt = temp.map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C", c = zf(c)));
+    let ttxt = temp.map_or(sf!(16, ""), fmt_temp);
     let watts = cpu_watts(st).map_or(sf!(16, ""), watts_str);
     let mut right = 5; // " 100%"
     if !ttxt.is_empty() {
@@ -1559,7 +1615,7 @@ fn core_entry(st: &State, s: &mut Screen, g: Reg, i: usize, lw: usize, gw: usize
         }
         x += 6;
         if let Some(c) = st.dir.get(&tname) {
-            g.text_r(s, g.r.w.min(x + 6), 0, &sf!(16, "{c:.0}°C", c = zf(c)), temp_style(c));
+            g.text_r(s, g.r.w.min(x + 6), 0, &fmt_temp(c), temp_style(c));
         }
     }
 }
@@ -1633,7 +1689,7 @@ fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         (Some(u), Some(tt)) => sf!(32, "{}/{}", mib(u), mib(tt)),
         _ => sf!(32, ""),
     };
-    let temp = row.temp.map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C", c = zf(c)));
+    let temp = row.temp.map_or(sf!(16, ""), fmt_temp);
     let watts = row.watts.map_or(sf!(16, ""), watts_str);
     let lw = (ulen(&row.label) + 1).max(4);
     // optional parts, dropped from the right: watts, temp, temp history,
@@ -1979,22 +2035,64 @@ fn dev_list<'a>(st: &'a State, label: &str) -> Option<&'a str> {
     st.info.get2("fs.", &sf!(96, "{label}.dev"))
 }
 
-fn disk_box(st: &State, s: &mut Screen, r: Rect) {
+fn disks_filter_allows(filter: &str, label: &str) -> bool {
+    let f = filter.trim();
+    if f.is_empty() {
+        return true;
+    }
+    let (exclude, rest) = match f.strip_prefix("exclude=") {
+        Some(r) => (true, r),
+        None => (false, f),
+    };
+    let mut any = false;
+    let mut matched = false;
+    for tok in rest.split_whitespace() {
+        any = true;
+        let t = tok.trim_end_matches('/');
+        let norm_tok = if t.is_empty() { "/" } else { t };
+        let norm_lbl = if label == "root" { "/" } else { label };
+        if label == tok || norm_lbl == norm_tok || (norm_tok == "/" && label == "root") {
+            matched = true;
+            break;
+        }
+    }
+    if !any {
+        return true;
+    }
+    if exclude { !matched } else { matched }
+}
+
+fn disk_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
     let d = &st.dir;
-    let in_ = box_(s, r, t().mem_box, BOX_DISKS, "disks");
+    let col = t().mem_box;
+    let in_ = box_(s, r, col, BOX_DISKS, "disks");
     if in_.r.w < 12 || in_.r.h == 0 {
+        return;
+    }
+    // top-right `Io` toggle tag (clickable -> 'I')
+    let io_st = if st.disk_io_mode { title_st() } else { inactive() };
+    let tw = tag_r(s, r, r.w - 1, 0, col, &[("I", hi_st()), ("o", io_st)], false);
+    if tw > 0 {
+        hits.add(r.x + r.w - 1 - tw, r.y, tw, 1, Act::Key(b'I'));
+    }
+    // all disks present in series directory
+    let disks: Vec<&str> = d.names.iter().filter(|n| n.starts_with("d.") && n.ends_with(".u") && n.len() >= 4).map(|n| &n[2..n.len() - 2]).collect();
+    if st.disk_io_mode && !disks.is_empty() {
+        disk_io_graphs(st, s, in_, &disks);
         return;
     }
     const MAX_ENTS: usize = 24;
     let mut ents: Vec<DiskEnt> = Vec::new();
-    // the only disk, when filesystems do not name theirs (macOS)
-    let disks: Vec<&str> = d.names.iter().filter(|n| n.starts_with("d.") && n.ends_with(".u") && n.len() >= 4).map(|n| &n[2..n.len() - 2]).collect();
     let only_disk = if disks.len() == 1 { Some(disks[0]) } else { None };
+    let filter = btheme::with_text(|t| t.disks_filter.clone());
     for name in &d.names {
         if ents.len() + 2 >= MAX_ENTS {
             break;
         }
         let Some(label) = name.strip_prefix("fs.").and_then(|x| x.strip_suffix(".size")) else { continue };
+        if !disks_filter_allows(&filter, label) {
+            continue;
+        }
         let mut e = DiskEnt::new(label, DiskKind::Fs);
         e.size = d.get(name).unwrap_or(0.0);
         e.used = d.get(&sf!(96, "fs.{label}.used")).unwrap_or(0.0);
@@ -2152,9 +2250,56 @@ fn io_line(s: &mut Screen, g: Reg, x0: usize, e: &DiskEnt, rates: bool) {
     }
 }
 
+/// Mirrored Read ▲ / Write ▼ throughput graphs per disk (`I` toggle / `io_mode`).
+fn disk_io_graphs(st: &State, s: &mut Screen, in_: Reg, disks: &[&str]) {
+    let d = &st.dir;
+    let th = t();
+    let max_show = (in_.r.h / 2).max(1).min(disks.len());
+    let per = (in_.r.h / max_show).max(1);
+    let cols = btheme::opts().graph_symbol.cols();
+    let mut y = 0;
+    for (di, &dev) in disks.iter().take(max_show).enumerate() {
+        let h = if di + 1 == max_show { in_.r.h.saturating_sub(y) } else { per };
+        if h == 0 || y >= in_.r.h {
+            break;
+        }
+        let g = in_.sub(0, y, in_.r.w, h);
+        y += h;
+        let lbl = super::masked(2, "disk", di + 1, dev);
+        let rd = d.get(&sf!(96, "d.{dev}.r")).unwrap_or(0.0) * 1024.0;
+        let wr = d.get(&sf!(96, "d.{dev}.w")).unwrap_or(0.0) * 1024.0;
+        let util = d.get(&sf!(96, "d.{dev}.u"));
+        let u_s = util.map_or(sf!(8, ""), |u| sf!(8, " {u:.0}%", u = zf(u)));
+        let rates = sf!(64, " ▲{} ▼{}{u_s}", rate_str(rd), rate_str(wr));
+        let lw = ulen(&lbl).min(g.r.w.saturating_sub(ulen(&rates) + 1));
+        g.text(s, 0, 0, cut(&lbl, lw), title_st());
+        for x in lw..g.r.w.saturating_sub(ulen(&rates)) {
+            g.put(s, x, 0, '─', div_st());
+        }
+        g.text_r(s, g.r.w, 0, &rates, PLAIN);
+        if h <= 1 {
+            continue;
+        }
+        let gh = h - 1;
+        let up_h = gh.div_ceil(2);
+        let dn_h = gh - up_h;
+        let rd_src = ScaleSrc(track(st, &sf!(96, "d.{dev}.r")), 1024.0);
+        let wr_src = ScaleSrc(track(st, &sf!(96, "d.{dev}.w")), 1024.0);
+        let n = g.r.w * cols;
+        let top = nice_rate((rd_src.max(n) as f64).max(wr_src.max(n) as f64));
+        g.graph_at(s, 0, 1, g.r.w, up_h, &rd_src, graph::Opts { top, dir: graph::Dir::Up, grad: th.available, ..graph::Opts::default() });
+        if dn_h > 0 {
+            g.graph_at(s, 0, 1 + up_h, g.r.w, dn_h, &wr_src, graph::Opts { top, dir: graph::Dir::Down, grad: th.used, ..graph::Opts::default() });
+        }
+        if g.r.w > 8 {
+            g.text(s, 0, 1, &human(top, "/s"), gtext());
+        }
+    }
+}
+
 // ---------------------------------------------------------------- network
 
-fn net_box(st: &State, s: &mut Screen, r: Rect) {
+fn net_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
     let d = &st.dir;
     let th = t();
     let col = th.net_box;
@@ -2162,28 +2307,34 @@ fn net_box(st: &State, s: &mut Screen, r: Rect) {
     if in_.r.w < 10 || in_.r.h < 2 {
         return;
     }
-    // physical interfaces: the busiest names the box, totals are summed
-    let mut best = "";
+    // pinned interface (`i` key / `[btop] net_iface`), or summed physical interfaces
+    let pinned = st.net_iface.as_deref().filter(|ifn| d.has(&sf!(96, "n.{ifn}.rx")));
+    let mut best = pinned.unwrap_or("");
     let mut best_tot = -1.0;
     let (mut rx_tot, mut tx_tot) = (None::<f64>, None::<f64>);
-    for name in &d.names {
-        let Some(ifn) = name.strip_prefix("n.").and_then(|x| x.strip_suffix(".rxtot")) else { continue };
-        if !matches!(st.iface_kind(ifn), "ether" | "wifi") {
-            continue;
+    if let Some(ifn) = pinned {
+        rx_tot = d.get(&sf!(96, "n.{ifn}.rxtot"));
+        tx_tot = d.get(&sf!(96, "n.{ifn}.txtot"));
+    } else {
+        for name in &d.names {
+            let Some(ifn) = name.strip_prefix("n.").and_then(|x| x.strip_suffix(".rxtot")) else { continue };
+            if !matches!(st.iface_kind(ifn), "ether" | "wifi") {
+                continue;
+            }
+            let rt = d.get(name).unwrap_or(0.0);
+            let tt = d.get(&sf!(96, "n.{ifn}.txtot")).unwrap_or(0.0);
+            rx_tot = Some(rx_tot.unwrap_or(0.0) + rt);
+            tx_tot = Some(tx_tot.unwrap_or(0.0) + tt);
+            if rt + tt > best_tot {
+                best_tot = rt + tt;
+                best = ifn;
+            }
         }
-        let rt = d.get(name).unwrap_or(0.0);
-        let tt = d.get(&sf!(96, "n.{ifn}.txtot")).unwrap_or(0.0);
-        rx_tot = Some(rx_tot.unwrap_or(0.0) + rt);
-        tx_tot = Some(tx_tot.unwrap_or(0.0) + tt);
-        if rt + tt > best_tot {
-            best_tot = rt + tt;
-            best = ifn;
-        }
-    }
-    if best.is_empty() {
-        // no totals yet (older daemon): first physical interface with a rate
-        if let Some(ifn) = d.names.iter().filter_map(|n| n.strip_prefix("n.").and_then(|x| x.strip_suffix(".rx"))).find(|ifn| matches!(st.iface_kind(ifn), "ether" | "wifi")) {
-            best = ifn;
+        if best.is_empty() {
+            // no totals yet (older daemon): first physical interface with a rate
+            if let Some(ifn) = d.names.iter().filter_map(|n| n.strip_prefix("n.").and_then(|x| x.strip_suffix(".rx"))).find(|ifn| matches!(st.iface_kind(ifn), "ether" | "wifi")) {
+                best = ifn;
+            }
         }
     }
     // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐en0┌"
@@ -2192,12 +2343,20 @@ fn net_box(st: &State, s: &mut Screen, r: Rect) {
         let ip = if best.is_empty() || super::privacy() > 0 { "" } else { st.info.get2("addr.", best).unwrap_or("") };
         x += tag(s, r, x, 0, col, &[(ip, title_st())], false);
         let mut end = r.w - 1;
-        if super::privacy() < 2 {
-            end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(best, title_st())], false));
+        if super::privacy() < 2 && !best.is_empty() {
+            let if_st = if pinned.is_some() { hi_st() } else { title_st() };
+            let tw = tag_r(s, r, end, 0, col, &[(best, if_st)], false);
+            if tw > 0 {
+                hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b'i'));
+                end = end.saturating_sub(tw);
+            }
         }
         let sync_st = if st.net_sync { title_st() } else { inactive() };
         if end > x + 8 {
-            tag_r(s, r, end, 0, col, &[("s", hi_st()), ("ync", sync_st)], false);
+            let tw = tag_r(s, r, end, 0, col, &[("s", hi_st()), ("ync", sync_st)], false);
+            if tw > 0 {
+                hits.add(r.x + end - tw, r.y, tw, 1, Act::Key(b's'));
+            }
         }
     }
     {
@@ -2228,8 +2387,18 @@ fn net_box(st: &State, s: &mut Screen, r: Rect) {
     let der = st.derive(&|n| d.get(n));
     let zoomed = st.zoomed();
     let z = &st.z;
-    let rx_src = pick(st, &st.h_rx, &z.rx[..z.n]);
-    let tx_src = pick(st, &st.h_tx, &z.tx[..z.n]);
+    let rx_all = pick(st, &st.h_rx, &z.rx[..z.n]);
+    let tx_all = pick(st, &st.h_tx, &z.tx[..z.n]);
+    let rx_one = pinned.map(|ifn| ScaleSrc(track(st, &sf!(96, "n.{ifn}.rx")), 1024.0));
+    let tx_one = pinned.map(|ifn| ScaleSrc(track(st, &sf!(96, "n.{ifn}.tx")), 1024.0));
+    let rx_src: &dyn Src = match &rx_one {
+        Some(o) => o,
+        None => &rx_all,
+    };
+    let tx_src: &dyn Src = match &tx_one {
+        Some(o) => o,
+        None => &tx_all,
+    };
     // rates box on the right when there is room, else two lines below
     let ib_w = 27;
     let side = in_.r.w >= ib_w + 20 && in_.r.h >= 6;
@@ -2238,17 +2407,18 @@ fn net_box(st: &State, s: &mut Screen, r: Rect) {
     let gh_total = in_.r.h - info_rows;
     let up_h = gh_total.div_ceil(2);
     let dn_h = gh_total - up_h;
-    let n = 2 * gw;
+    let n = gw * btheme::opts().graph_symbol.cols();
     let rx_max = rx_src.max(n) as f64;
     let tx_max = tx_src.max(n) as f64;
-    let mut rtop = nice_rate(rx_max);
-    let mut ttop = nice_rate(tx_max);
+    let bo = btheme::opts();
+    let mut rtop = if !bo.net_auto && bo.net_download_mbit > 0 { bo.net_download_mbit as f64 * 125_000.0 } else { nice_rate(rx_max) };
+    let mut ttop = if !bo.net_auto && bo.net_upload_mbit > 0 { bo.net_upload_mbit as f64 * 125_000.0 } else { nice_rate(tx_max) };
     if st.net_sync {
         rtop = rtop.max(ttop);
         ttop = rtop;
     }
-    in_.graph_at(s, 0, 0, gw, up_h, &rx_src, graph::Opts { top: rtop, dir: graph::Dir::Up, grad: th.download, ..graph::Opts::default() });
-    in_.graph_at(s, 0, up_h, gw, dn_h, &tx_src, graph::Opts { top: ttop, dir: graph::Dir::Down, grad: th.upload, ..graph::Opts::default() });
+    in_.graph_at(s, 0, 0, gw, up_h, rx_src, graph::Opts { top: rtop, dir: graph::Dir::Up, grad: th.download, ..graph::Opts::default() });
+    in_.graph_at(s, 0, up_h, gw, dn_h, tx_src, graph::Opts { top: ttop, dir: graph::Dir::Down, grad: th.upload, ..graph::Opts::default() });
     // scale labels: top-left and bottom-left
     if gw > 8 {
         in_.text(s, 0, 0, &human(rtop, ""), gtext());
@@ -2256,8 +2426,8 @@ fn net_box(st: &State, s: &mut Screen, r: Rect) {
             in_.text(s, 0, gh_total - 1, &human(ttop, ""), gtext());
         }
     }
-    let rx = der.rx.unwrap_or(0.0);
-    let tx = der.tx.unwrap_or(0.0);
+    let rx = pinned.map_or_else(|| der.rx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.rx")).unwrap_or(0.0) * 1024.0);
+    let tx = pinned.map_or_else(|| der.tx.unwrap_or(0.0), |ifn| d.get(&sf!(96, "n.{ifn}.tx")).unwrap_or(0.0) * 1024.0);
     if side {
         // "▼ 5.97 KiB/s (0.05 Mbps)" / "▼ Top: …" / "▼ Total: …", then ▲
         let per = if in_.r.h >= 10 {
@@ -2308,6 +2478,126 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
         g.text(s, 0, y + 2, arrow, st_(col));
         g.text(s, 2, y + 2, "Total:", PLAIN);
         g.text_r(s, g.r.w, y + 2, &mib(tt), PLAIN);
+    }
+}
+
+// ---------------------------------------------------------------- help & options overlay
+
+pub(crate) const HELP_OPT_COUNT: usize = 11;
+
+/// Draw the centered `?` Help, Live Options & Layout Presets modal over `s`.
+pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen) {
+    if s.w < 24 || s.h < 10 {
+        return;
+    }
+    let th = t();
+    let mw = s.w.saturating_sub(4).min(86);
+    let mh = s.h.saturating_sub(2).min(22);
+    let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
+    let bg = if btheme::opts().background { th.main_bg } else { Ink::Default };
+    let fill = Style { fg: th.main_fg, bg, bold: false, dim: false };
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            s.put(x, y, ' ', fill);
+        }
+    }
+    frame(s, r, th.cpu_box);
+    tag(s, r, 2, 0, th.cpu_box, &[("?", hi_st()), (" help & options", title_st())], false);
+    tag_r(s, r, r.w - 1, 0, th.cpu_box, &[("Esc", hi_st()), (" close", gtext())], false);
+    let in_ = Reg { r }.sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
+    if in_.r.w < 10 || in_.r.h < 4 {
+        return;
+    }
+    let bo = btheme::opts();
+    let onoff = |b: bool| if b { "on" } else { "off" };
+    let opts: [(&str, &str); HELP_OPT_COUNT] = [
+        ("Graph symbol", bo.graph_symbol.as_str()),
+        ("16-color TTY", onoff(bo.low_color)),
+        ("Temp scale", bo.temp_scale.as_str()),
+        ("Base-10 sizes", onoff(bo.base_10_sizes)),
+        ("Rounded boxes", onoff(bo.rounded)),
+        ("Theme bg", onoff(bo.background)),
+        ("CPU upper", bo.cpu_upper.as_str()),
+        ("CPU lower", bo.cpu_lower.as_str()),
+        ("CPU single", onoff(bo.single_graph)),
+        ("Disk I/O mode", onoff(st.disk_io_mode)),
+        ("Vim keys j/k", onoff(bo.vim_keys)),
+    ];
+    let split = in_.r.w >= 64;
+    let body_h = in_.r.h.saturating_sub(2);
+    if split {
+        let lw = in_.r.w / 2;
+        let rw = in_.r.w - lw - 1;
+        for y in 0..body_h {
+            in_.put(s, lw, y, '│', div_st());
+        }
+        // Left: keys reference
+        let keys = [
+            ("1-7", "toggle boxes (cpu mem disk net pwr proc sens)"),
+            ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
+            ("Tab  f", "next host · fleet overview"),
+            ("j  a  b", "jobs · agents · btop/classic view"),
+            ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
+            ("/  t  x", "proc filter · tree · collapse children"),
+            ("Enter  K", "proc detail+graph · SIGTERM (local only)"),
+            ("Space v u", "proc pause · reverse · lazy sort · % mem"),
+            ("c m d n e", "proc sort: cpu · mem · io · name · watts"),
+            ("p  r  q", "privacy · reconnect · quit"),
+        ];
+        in_.text(s, 0, 0, "Keys", title_st());
+        for (idx, &(k, desc)) in keys.iter().enumerate() {
+            let y = 1 + idx;
+            if y >= body_h {
+                break;
+            }
+            in_.text(s, 0, y, k, hi_st());
+            let dx = 10.min(lw);
+            if lw > dx {
+                in_.text(s, dx, y, cut(desc, lw - dx), Style { fg: th.main_fg, bg, bold: false, dim: false });
+            }
+        }
+        // Right: interactive options
+        let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
+        rg.text(s, 0, 0, "Options (↑/↓ select · Enter/Space toggle)", title_st());
+        for (idx, &(name, val)) in opts.iter().enumerate() {
+            let y = 1 + idx;
+            if y >= rg.r.h {
+                break;
+            }
+            let sel = idx == st.help_sel;
+            let nst = if sel { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { Style { fg: th.main_fg, bg, bold: false, dim: false } };
+            let vst = if sel { Style { fg: th.title, bg, bold: true, dim: false } } else { Style { fg: th.graph_text, bg, bold: false, dim: false } };
+            rg.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
+            rg.text(s, 2, y, name, nst);
+            rg.text_r(s, rg.r.w, y, val, vst);
+        }
+    } else {
+        in_.text(s, 0, 0, "Options (↑/↓ · Enter/Space)", title_st());
+        for (idx, &(name, val)) in opts.iter().enumerate() {
+            let y = 1 + idx;
+            if y >= body_h {
+                break;
+            }
+            let sel = idx == st.help_sel;
+            let nst = if sel { hi_st() } else { Style { fg: th.main_fg, bg, bold: false, dim: false } };
+            in_.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
+            in_.text(s, 2, y, name, nst);
+            in_.text_r(s, in_.r.w, y, val, if sel { title_st() } else { gtext() });
+        }
+    }
+    // Bottom presets & save line
+    let py = in_.r.h.saturating_sub(2);
+    for x in 0..in_.r.w {
+        in_.put(s, x, py, '─', div_st());
+    }
+    let fy = in_.r.h - 1;
+    let mut x = 0;
+    for &(k, lbl) in &[("0", " default  "), ("1", " cpu+proc  "), ("2", " system  "), ("W", " save config.toml")] {
+        if x + ulen(k) + ulen(lbl) > in_.r.w {
+            break;
+        }
+        x += in_.text(s, x, fy, k, hi_st());
+        x += in_.text(s, x, fy, lbl, Style { fg: th.main_fg, bg, bold: false, dim: false });
     }
 }
 
@@ -2905,5 +3195,67 @@ pub(crate) mod tests {
         d.set_all([("a", 1), ("b", 10)].into_iter());
         assert!(d.has("a") && !d.has("c"));
         assert_eq!(Mode::H1.name(), "1h");
+    }
+
+    #[test]
+    fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
+        let saved = btheme::opts();
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        let mut s = Screen::default();
+        s.resize(160, 48);
+
+        // 1. Open `?` help overlay and verify zero clipping
+        assert!(st.on_keys(b"?"));
+        assert!(st.show_help);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, "help & options"));
+        assert!(screen_has(&s, "Graph symbol"));
+
+        // 2. Toggle Graph symbol -> block, Temp scale -> fahrenheit, Base-10 -> on
+        assert!(st.on_keys(b" ")); // opt 0: graph_symbol -> block
+        assert_eq!(btheme::opts().graph_symbol, graph::Symbol::Block);
+        assert!(st.on_keys(b"jj ")); // opt 2: temp_scale -> fahrenheit
+        assert_eq!(btheme::opts().temp_scale, btheme::TempScale::Fahrenheit);
+        assert!(st.on_keys(b"j ")); // opt 3: base_10_sizes -> on
+        assert!(btheme::opts().base_10_sizes);
+        assert_eq!(&*super::super::fmt_temp(0.0), "32°F");
+        assert_eq!(&*rate_str(1000.0), "1.00 kB/s");
+
+        // 3. Presets inside `?`: preset 1 = CPU+Procs, preset 0 = default
+        assert!(st.on_keys(b"1"));
+        assert_eq!(st.panel_show[BOX_CPU], Some(true));
+        assert_eq!(st.panel_show[BOX_MEM], Some(false));
+        assert_eq!(st.panel_show[BOX_PROCS], Some(true));
+        assert!(st.on_keys(b"0"));
+        assert!(st.panel_show.iter().all(Option::is_none));
+
+        // 4. Close overlay with '?'
+        assert!(st.on_keys(b"?"));
+        assert!(!st.show_help);
+
+        // 5. Disk I/O graph mode (`I`) and net interface cycling (`i`)
+        assert!(st.on_keys(b"I"));
+        assert!(st.disk_io_mode);
+        assert!(st.on_keys(b"i"));
+        assert!(st.net_iface.is_some());
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, "°F"));
+
+        // 6. disks_filter matching
+        assert!(disks_filter_allows("", "root"));
+        assert!(disks_filter_allows("/ /home", "root"));
+        assert!(!disks_filter_allows("/ /home", "/var"));
+        assert!(!disks_filter_allows("exclude=/boot", "/boot"));
+        assert!(disks_filter_allows("exclude=/boot", "root"));
+
+        // Restore thread-local opts so other tests in this thread see defaults
+        btheme::set_opts(saved);
     }
 }

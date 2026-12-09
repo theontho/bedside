@@ -72,6 +72,8 @@ pub struct Config {
     pub btop_theme: String,
     /// `[btop]` view options stored directly in vitals' config.toml.
     pub btop_opts: crate::tui::btheme::Opts,
+    /// String-valued `[btop]` options (`net_iface`, `disks_filter`, `custom_cpu_name`).
+    pub btop_text: crate::tui::btheme::TextOpts,
     /// `[theme]` colour entries (`main_bg`, `cpu_box`, `cpu_start`, ...).
     pub theme_entries: Vec<(String, String)>,
     /// TUI: how long a host switched away from keeps its state ([cache] ttl).
@@ -121,6 +123,7 @@ impl Default for Config {
             mem_graphs: "merged".into(),
             btop_theme: String::new(),
             btop_opts: crate::tui::btheme::Opts::default(),
+            btop_text: crate::tui::btheme::TextOpts::default(),
             theme_entries: Vec::new(),
             cache_ttl: 900,
             thresholds: Vec::new(),
@@ -409,7 +412,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
             }
             "btop" => {
-                crate::tui::btheme::apply_opt(&mut cfg.btop_opts, key, val);
+                crate::tui::btheme::apply_opt_text(&mut cfg.btop_opts, &mut cfg.btop_text, key, val);
             }
             "theme" => {
                 cfg.theme_entries.retain(|(k, _)| k != key);
