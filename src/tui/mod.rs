@@ -212,6 +212,19 @@ pub(crate) fn mem_press_word(level: Option<f64>) -> Option<&'static str> {
     }
 }
 
+/// macOS memory pressure label for the TUI memory box: percentage from
+/// `mem.press.pct` plus the band word when warn/critical, or the band word
+/// alone on older daemons. Returns `(label, warn_style)`.
+pub(crate) fn mem_press_label(pct: Option<f64>, level: Option<f64>) -> Option<(SBuf<32>, bool)> {
+    let word = mem_press_word(level);
+    match (pct, word) {
+        (Some(p), Some(w)) => Some((sf!(32, "{p:.0}% {w}", p = zf(p)), true)),
+        (Some(p), None) => Some((sf!(32, "{p:.0}%", p = zf(p)), p >= 50.0)),
+        (None, Some(w)) => Some((sf!(32, "{w}"), true)),
+        (None, None) => None,
+    }
+}
+
 pub(crate) fn watts_str(w: f64) -> SBuf<16> {
     if w < 10.0 { sf!(16, "{w:.1}W", w = zf(w)) } else { sf!(16, "{w:.0}W", w = zf(w)) }
 }
@@ -343,7 +356,35 @@ impl Tracks {
         if b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm') && b[1].is_ascii_digit() && (name.ends_with(".mem") || name.ends_with(".vram") || name.ends_with(".gtt")) {
             return true;
         }
+        if name.starts_with("tok.") && (name.ends_with(".in") || name.ends_with(".out") || name.ends_with(".cache_r") || name.ends_with(".cache_w")) {
+            return true;
+        }
         matches!(name, "mem.used" | "mem.avail" | "mem.cache" | "mem.free" | "mem.app" | "mem.wired" | "mem.comp" | "zram.mem" | "swap.used")
+    }
+
+    /// Sum zoomed token-rate buckets across `in`/`out`/`cache_r`/`cache_w`
+    /// for all kinds (`kind == None`) or one kind (`Some("claude")`).
+    pub(crate) fn tok_zoom(&self, kind: Option<&str>, n: usize) -> Option<Vec<f32>> {
+        if n == 0 {
+            return None;
+        }
+        let mut out = vec![0.0f32; n];
+        let mut any = false;
+        for suf in ["in", "out", "cache_r", "cache_w"] {
+            let key = match kind {
+                Some(k) => sf!(40, "tok.{k}.{suf}"),
+                None => sf!(40, "tok.{suf}"),
+            };
+            let Some(ti) = self.find(&key) else { continue };
+            let src = &self.z[ti];
+            for (o, &v) in out.iter_mut().zip(src.iter()) {
+                if !v.is_nan() {
+                    *o += v;
+                    any = true;
+                }
+            }
+        }
+        any.then_some(out)
     }
     /// Add tracks for wanted names new in the directory and refresh cached indices.
     fn sync(&mut self, names: &[String]) {
@@ -2344,7 +2385,12 @@ impl State<'_> {
             }
             // the daemon answers `g` when its info has `agents=`
             let supported = self.info.get("host").map(|_| self.info.get("agents").is_some());
-            self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported);
+            let zm = agentsview::Zoom {
+                mode: self.mode,
+                offset: self.offset,
+                tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
+            };
+            self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
             if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("a back".chars()) {
                 self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'a'));
             }
@@ -2616,8 +2662,9 @@ impl State<'_> {
         if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
             p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), Style::fg(Color::Yellow));
             p.nl();
-        } else if let Some(lv) = mem_press_word(d.get("mem.press")) {
-            p.txt(0, &sf!(96, "memory pressure {lv}"), Style::fg(Color::Yellow));
+        } else if let Some((lbl, warn)) = mem_press_label(d.get("mem.press.pct"), d.get("mem.press")) {
+            let st = if warn { Style::fg(Color::Yellow) } else { Style::DIM };
+            p.txt(0, &sf!(96, "memory pressure {lbl}"), st);
             p.nl();
         }
     }
@@ -3549,6 +3596,13 @@ mod tests {
         assert_eq!(mem_press_word(Some(1.0)), None);
         assert_eq!(mem_press_word(Some(2.0)), Some("warn"));
         assert_eq!(mem_press_word(Some(4.0)), Some("critical"));
+        assert!(mem_press_label(None, None).is_none());
+        assert!(mem_press_label(None, Some(1.0)).is_none());
+        assert_eq!(mem_press_label(Some(25.0), Some(1.0)).map(|(s, w)| (s.to_string(), w)), Some(("25%".into(), false)));
+        assert_eq!(mem_press_label(Some(55.0), Some(1.0)).map(|(s, w)| (s.to_string(), w)), Some(("55%".into(), true)));
+        assert_eq!(mem_press_label(Some(68.0), Some(2.0)).map(|(s, w)| (s.to_string(), w)), Some(("68% warn".into(), true)));
+        assert_eq!(mem_press_label(Some(91.0), Some(4.0)).map(|(s, w)| (s.to_string(), w)), Some(("91% critical".into(), true)));
+        assert_eq!(mem_press_label(None, Some(2.0)).map(|(s, w)| (s.to_string(), w)), Some(("warn".into(), true)));
     }
 
     #[test]

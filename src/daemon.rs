@@ -986,11 +986,23 @@ impl<'a> Daemon<'a> {
             }
             req::JOBS => {
                 let since = Reader::new(payload).i64le().unwrap_or(0);
+                let tcp = self.clients[ci].tcp;
+                let details = match self.cfg.agent_details.as_str() {
+                    "all" => true,
+                    "none" => false,
+                    _ => !tcp,
+                };
                 let at = proto::begin(out, resp::JOBS);
                 let mut s = std::mem::take(&mut self.text_buf);
                 s.clear();
                 match &self.jobs {
-                    Some(j) => j.write_json(&mut s, since),
+                    Some(j) => {
+                        let links = match self.agents.as_mut() {
+                            Some(a) => a.match_jobs(sys::now(), &j.live_links(), details),
+                            None => Vec::new(),
+                        };
+                        j.write_json_with_agents(&mut s, since, &links);
+                    }
                     None => s.push_str("{\"live\":[],\"done\":[]}"),
                 }
                 out.extend_from_slice(s.as_bytes());
@@ -1017,11 +1029,12 @@ impl<'a> Daemon<'a> {
                         "none" => false,
                         _ => !tcp,
                     };
+                let jlinks = self.jobs.as_ref().map(|j| j.live_links()).unwrap_or_default();
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
                 let at = proto::begin(out, resp::AGENTS);
                 let mut s = std::mem::take(&mut self.text_buf);
                 s.clear();
-                a.write_json(&mut s, sys::now(), since, details);
+                a.write_json_with_jobs(&mut s, sys::now(), since, details, &jlinks);
                 out.extend_from_slice(s.as_bytes());
                 self.text_buf = s;
                 proto::end(out, at);

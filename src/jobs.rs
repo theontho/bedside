@@ -327,6 +327,26 @@ struct SliceCache {
     units: Vec<(String, bool)>, // (unit_name, is_scope)
 }
 
+/// Lightweight summary of a live job for linking with live agent sessions.
+#[derive(Clone, Debug, Default)]
+pub struct JobLink {
+    pub lease: String,
+    pub label: String,
+    pub agent: String,
+    pub repo: String,
+    pub pid: i32,
+    pub cpu_h: f64,
+    pub mem_peak: u64,
+}
+
+/// Agent session matched to a live job lease (for `req::JOBS` JSON).
+#[derive(Clone, Debug, Default)]
+pub struct AgentLink {
+    pub lease: String,
+    pub kind: String,
+    pub session: String,
+}
+
 const PROF_NAMES: [&str; 8] = ["leases", "discover", "cgroups", "nvml", "files", "other", "nv.procs", "nv.util"];
 
 pub struct Tracker {
@@ -837,16 +857,51 @@ impl Tracker {
 
     // ------------------------------------------------------------ API
 
+    /// Summaries of currently alive jobs for linking with coding-agent sessions.
+    pub fn live_links(&self) -> Vec<JobLink> {
+        let mut out = Vec::new();
+        for j in self.jobs.iter().filter(|j| j.alive) {
+            let mut pid = if j.tree_root > 0 { j.tree_root } else { j.lease.pid as i32 };
+            if pid <= 0 {
+                let mut buf = [0u8; 64];
+                if let Some(txt) = read_text(&j.files[7], &mut buf)
+                    && let Some(first) = txt.lines().next()
+                    && let Ok(p) = first.trim().parse::<i32>()
+                {
+                    pid = p;
+                }
+            }
+            let cpu_h = j.cpu.user_us.saturating_add(j.cpu.system_us) as f64 / 3.6e9;
+            out.push(JobLink {
+                lease: j.lease.id.clone(),
+                label: j.lease.label.clone(),
+                agent: j.lease.agent.clone(),
+                repo: j.lease.repo.clone(),
+                pid,
+                cpu_h,
+                mem_peak: j.mem_peak,
+            });
+        }
+        out
+    }
+
     /// JSON for the 'j' request: `{"live":[...],"done":[...]}`, with summaries
     /// of jobs that ended at or after `since` (none when `since` is 0).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn write_json(&self, out: &mut String, since: i64) {
+        self.write_json_with_agents(out, since, &[]);
+    }
+
+    /// Same as `write_json`, tagging live jobs matched to an agent session.
+    pub fn write_json_with_agents(&self, out: &mut String, since: i64, agents: &[AgentLink]) {
         let now = sys::now();
         out.push_str("{\"live\":[");
         for (i, j) in self.jobs.iter().filter(|j| j.alive).enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            live_json(out, j, now);
+            let al = agents.iter().find(|a| !a.lease.is_empty() && a.lease == j.lease.id);
+            live_json_with_agent(out, j, now, al);
         }
         out.push_str("],\"done\":[");
         if since > 0 {
@@ -1561,8 +1616,23 @@ fn summary_json(b: &mut String, j: &Job, now: i64) {
     b.push('}');
 }
 
+#[cfg(test)]
 fn live_json(b: &mut String, j: &Job, now: i64) {
+    live_json_with_agent(b, j, now, None);
+}
+
+fn live_json_with_agent(b: &mut String, j: &Job, now: i64, agent: Option<&AgentLink>) {
     common_json(b, j, now);
+    if let Some(a) = agent {
+        if !a.kind.is_empty() {
+            b.push_str(",\"agent_kind\":");
+            json::write_str(b, &a.kind);
+        }
+        if !a.session.is_empty() {
+            b.push_str(",\"agent_session\":");
+            json::write_str(b, &a.session);
+        }
+    }
     b.push_str(",\"now\":{");
     let mut first = true;
     for si in 0..NS {

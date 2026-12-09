@@ -659,3 +659,50 @@ fn opencode_state_lines() {
     assert_eq!(st.opencode.len(), 1);
     assert_eq!(st.opencode[0], (PathBuf::from("/nonexistent/opencode.db"), 1796724000000, vec![(1796724000000, "msg-1".to_string())]));
 }
+
+/// Live sessions emit per-minute sparklines and link to agent-coord jobs by
+/// process tree descent, worktree/agent name, or repository.
+#[test]
+fn link_sessions_to_jobs_and_session_spark() {
+    let st = setup();
+    let now = sys::now();
+    let ts = iso(now - 2);
+    let claude = st.home.join(".claude/projects/-w-wt-a/s1.jsonl");
+    append(
+        &claude,
+        &format!(
+            r#"{{"type":"user","sessionId":"s1","cwd":"/w/wt-a","timestamp":"{ts}","message":{{"content":"build"}}}}
+{{"type":"assistant","sessionId":"s1","cwd":"/w/wt-a","timestamp":"{ts}","message":{{"id":"m1","model":"claude-opus-5-5","usage":{{"input_tokens":500,"output_tokens":200}}}}}}
+"#
+        ),
+    );
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.procs_at_ns = sys::mono_ns();
+    tr.procs = vec![procs::Agent { kind: Some(Kind::Claude), pid: 500, start: 1, cwd: "/w/wt-a".into(), cpu_ns: 0, rss: 1024, nprocs: 2, pids: vec![500, 501] }];
+    let jobs = vec![
+        crate::jobs::JobLink { lease: "L10".into(), label: "build".into(), agent: "other".into(), repo: "".into(), pid: 501, cpu_h: 0.25, mem_peak: 2 << 30 },
+        crate::jobs::JobLink { lease: "L11".into(), label: "test".into(), agent: "wt-a".into(), repo: "".into(), pid: 0, cpu_h: 0.5, mem_peak: 1 << 30 },
+        crate::jobs::JobLink { lease: "L99".into(), label: "unrelated".into(), agent: "elsewhere".into(), repo: "/other/repo".into(), pid: 999, cpu_h: 1.0, mem_peak: 1 << 30 },
+    ];
+    let mut out = String::new();
+    tr.write_json_with_jobs(&mut out, now, 0, true, &jobs);
+    let v = json::parse(&out).unwrap();
+    let row = &v.get("live").unwrap().as_arr().unwrap()[0];
+    let sp = row.get("spark").unwrap().as_arr().unwrap();
+    assert_eq!(sp.len(), 60);
+    assert!(sp.iter().any(|x| x.as_f64() == Some(700.0)), "per-session spark missing 700: {out}");
+    let linked: Vec<&str> = row.get("jobs").unwrap().as_arr().unwrap().iter().filter_map(|x| x.as_str()).collect();
+    assert_eq!(linked, ["L10", "L11"]);
+    assert!((row.num_of("jobs_cpu_h").unwrap() - 0.75).abs() < 0.01);
+    assert_eq!(row.num_of("jobs_mem_peak").unwrap() as u64, 2 << 30);
+    let matched = tr.match_jobs(now, &jobs, true);
+    assert_eq!(matched.len(), 2);
+    assert_eq!(matched[0].lease, "L10");
+    assert_eq!(matched[0].kind, "claude");
+    assert_eq!(matched[0].session, "s1");
+    // without details, session id is omitted
+    let nodet = tr.match_jobs(now, &jobs, false);
+    assert_eq!(nodet[0].kind, "claude");
+    assert!(nodet[0].session.is_empty());
+}

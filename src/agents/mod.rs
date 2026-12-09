@@ -609,7 +609,13 @@ impl Tracker {
         for (k, _) in seen {
             self.ses[k as usize] += 1;
         }
-        self.spark.retain(|(m, _)| *m > t / 60 - 60);
+        let min_m = t / 60 - 60;
+        self.spark.retain(|(m, _)| *m > min_m);
+        for f in &mut self.files {
+            if !f.spark.is_empty() {
+                f.spark.retain(|(m, _)| *m > min_m);
+            }
+        }
         if self.dirty && t - self.last_save_t >= SAVE_SECS {
             self.save(t);
         }
@@ -638,6 +644,15 @@ impl Tracker {
                 match self.spark.last_mut() {
                     Some((m, v)) if *m == t / 60 => *v += tok,
                     _ => self.spark.push((t / 60, tok)),
+                }
+            }
+            if tok > 0 && ts > t - 3600 {
+                let m = ts.div_euclid(60);
+                let sp = &mut self.files[i].spark;
+                if let Some((_, v)) = sp.iter_mut().find(|(x, _)| *x == m) {
+                    *v += tok;
+                } else {
+                    sp.push((m, tok));
                 }
             }
             if ts < cutoff {
@@ -790,8 +805,15 @@ impl Tracker {
     /// table from that time. `details`: session ids, paths, branches and
     /// titles are included (the Unix socket, or `agent_details = "all"`).
     pub fn write_json(&mut self, out: &mut String, now: i64, since: i64, details: bool) {
+        self.write_json_with_jobs(out, now, since, details, &[]);
+    }
+
+    /// Same as `write_json`, linking live `agent-coord` jobs onto the sessions
+    /// that own them (process tree descent, worktree/agent name, or repo).
+    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink]) {
         self.refresh_procs();
-        let live = self.live(now);
+        let mut live = self.live(now);
+        attach_jobs(&mut live, &self.procs, jobs);
         out.push_str("{\"t\":");
         let _ = write!(out, "{now},\"details\":{details},\"kinds\":[");
         for (i, k) in self.kinds_present().iter().enumerate() {
@@ -848,6 +870,27 @@ impl Tracker {
         out.push('}');
     }
 
+    /// Match live `agent-coord` jobs to live agent sessions (for `req::JOBS`).
+    pub fn match_jobs(&mut self, now: i64, jobs: &[crate::jobs::JobLink], details: bool) -> Vec<crate::jobs::AgentLink> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        self.refresh_procs();
+        let live = self.live(now);
+        let mut out = Vec::new();
+        for j in jobs {
+            if let Some(si) = best_session_for_job(&live, &self.procs, j) {
+                let s = &live[si];
+                out.push(crate::jobs::AgentLink {
+                    lease: j.lease.clone(),
+                    kind: s.kind.map_or("", Kind::name).to_string(),
+                    session: if details { s.session.clone() } else { String::new() },
+                });
+            }
+        }
+        out
+    }
+
     fn refresh_procs(&mut self) {
         let now = sys::mono_ns();
         if self.procs_at_ns != 0 && now - self.procs_at_ns < 1_000_000_000 {
@@ -874,6 +917,7 @@ impl Tracker {
     /// session whose log was written in the last 15 minutes.
     fn live(&mut self, now: i64) -> Vec<Live> {
         // group logs by session (a Claude subagent log joins its parent)
+        let m0 = now / 60 - 59;
         let mut by: HashMap<(Kind, String), Live> = HashMap::new();
         for f in &self.files {
             let Some(k) = f.kind else { continue };
@@ -885,6 +929,11 @@ impl Tracker {
                 e.start = f.ctx.first_ts;
             }
             e.tok_min += f.recent.iter().filter(|(ts, _)| *ts > now - 60).map(|(_, v)| *v).sum::<u64>();
+            for &(m, v) in &f.spark {
+                if m >= m0 && m < m0 + 60 {
+                    e.spark[(m - m0) as usize] += v;
+                }
+            }
             if !f.ctx.sub && f.mtime >= e.main_mtime {
                 e.main_mtime = f.mtime;
                 e.cwd = f.ctx.cwd.clone();
@@ -1089,7 +1138,7 @@ impl Tracker {
 }
 
 /// A session row of the live list.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Debug)]
 struct Live {
     kind: Option<Kind>,
     session: String,
@@ -1114,6 +1163,102 @@ struct Live {
     nprocs: u32,
     tok_min: u64,
     u: Usage,
+    spark: [u64; 60],
+    jobs: Vec<String>,
+    jobs_cpu_h: f64,
+    jobs_mem_peak: u64,
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Live {
+            kind: None,
+            session: String::new(),
+            pid: 0,
+            cwd: String::new(),
+            repo: String::new(),
+            worktree: String::new(),
+            branch: String::new(),
+            model: String::new(),
+            title: String::new(),
+            state: "",
+            start: 0,
+            last: 0,
+            main_mtime: 0,
+            main: false,
+            launch: String::new(),
+            subs: 0,
+            cpu: None,
+            rss: None,
+            nprocs: 0,
+            tok_min: 0,
+            u: Usage::default(),
+            spark: [0; 60],
+            jobs: Vec::new(),
+            jobs_cpu_h: 0.0,
+            jobs_mem_peak: 0,
+        }
+    }
+}
+
+/// Score how strongly a live agent session owns an `agent-coord` job:
+/// 4 = lease PID descends from the agent process tree,
+/// 3 = lease agent name matches the session's worktree/cwd folder,
+/// 2 = lease label starts with the session's worktree name,
+/// 1 = lease repo matches the session's repo.
+fn job_match_score(s: &Live, procs: &[procs::Agent], j: &crate::jobs::JobLink) -> u8 {
+    if j.pid > 0 && s.pid > 0 && procs.iter().any(|p| p.pid == s.pid && p.pids.contains(&j.pid)) {
+        return 4;
+    }
+    if !j.agent.is_empty() {
+        let cwd_base = base(&s.cwd);
+        let repo_base = base(&s.repo);
+        if (!s.worktree.is_empty() && j.agent == s.worktree)
+            || (!cwd_base.is_empty() && j.agent == cwd_base)
+            || (!repo_base.is_empty() && j.agent == repo_base)
+        {
+            return 3;
+        }
+    }
+    if !s.worktree.is_empty() && !j.label.is_empty() && j.label.starts_with(&s.worktree) {
+        return 2;
+    }
+    if !j.repo.is_empty() && !s.repo.is_empty() {
+        let jr = base(&j.repo);
+        let sr = base(&s.repo);
+        if j.repo == s.repo || (!jr.is_empty() && jr == sr) {
+            return 1;
+        }
+    }
+    0
+}
+
+fn best_session_for_job(live: &[Live], procs: &[procs::Agent], j: &crate::jobs::JobLink) -> Option<usize> {
+    let mut best: Option<(usize, u8, bool, i64)> = None;
+    for (i, s) in live.iter().enumerate() {
+        let sc = job_match_score(s, procs, j);
+        if sc == 0 {
+            continue;
+        }
+        let working = s.state == "working";
+        if best.is_none_or(|(_, bsc, bw, bl)| (sc, working, s.last) > (bsc, bw, bl)) {
+            best = Some((i, sc, working, s.last));
+        }
+    }
+    best.map(|(i, ..)| i)
+}
+
+fn attach_jobs(live: &mut [Live], procs: &[procs::Agent], jobs: &[crate::jobs::JobLink]) {
+    for j in jobs {
+        if let Some(si) = best_session_for_job(live, procs, j) {
+            let s = &mut live[si];
+            if !j.lease.is_empty() && !s.jobs.contains(&j.lease) {
+                s.jobs.push(j.lease.clone());
+            }
+            s.jobs_cpu_h += j.cpu_h;
+            s.jobs_mem_peak = s.jobs_mem_peak.max(j.mem_peak);
+        }
+    }
 }
 
 impl Live {
@@ -1147,6 +1292,26 @@ impl Live {
         }
         let _ = write!(o, ",\"tok_min\":{},", self.tok_min);
         usage_json(o, &self.u);
+        if self.spark.iter().any(|&v| v > 0) {
+            o.push_str(",\"spark\":[");
+            for (i, &v) in self.spark.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                let _ = write!(o, "{v}");
+            }
+            o.push(']');
+        }
+        if !self.jobs.is_empty() {
+            o.push_str(",\"jobs\":[");
+            for (i, l) in self.jobs.iter().enumerate() {
+                if i > 0 {
+                    o.push(',');
+                }
+                json::write_str(o, l);
+            }
+            let _ = write!(o, "],\"jobs_cpu_h\":{:.3},\"jobs_mem_peak\":{}", sys::zf(self.jobs_cpu_h), self.jobs_mem_peak);
+        }
         o.push('}');
     }
 }
