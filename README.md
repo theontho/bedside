@@ -342,7 +342,10 @@ TUI keys:
 | `f` | fleet view |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
-| `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy (only the keys the host offers) |
+| `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers) |
+| `Enter` | detail card of the selected process: totals (TIME+, disk and network bytes) and, on the local host, nice, open files and sockets, memory split (Linux private/file/shared/swap; macOS resident/footprint), architecture (Apple or Intel under Rosetta 2) and idle wakeups (macOS) |
+| `K` / `X` | local host only, after a `y`: SIGTERM the selected process / signal menu (`1`–`6` TERM KILL HUP INT STOP CONT, `+`/`-` renice by 5) |
+| `o` / `C` | process scope: only your own processes / CPU% of one core or of all cores (`proc_per_core`, saved) |
 | `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
 | `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
 | `1`–`7` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`) |

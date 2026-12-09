@@ -2551,7 +2551,7 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
 
 // ---------------------------------------------------------------- help & options overlay
 
-pub(crate) const HELP_OPT_COUNT: usize = 12;
+pub(crate) const HELP_OPT_COUNT: usize = 13;
 
 /// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
 /// over `s`, registering tap/click hits for every option, panel and action so
@@ -2564,7 +2564,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     let th = t();
     let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(86);
     let split_est = mw.saturating_sub(2) >= 64;
-    let want_h = if split_est { 19 } else { 18 };
+    let want_h = if split_est { 21 } else { 19 };
     let mh = s.h.saturating_sub(2).min(want_h);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
     let bg = if btheme::opts().background { th.main_bg } else { Ink::Default };
@@ -2603,6 +2603,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         ("Disk I/O mode", onoff(st.disk_io_mode)),
         ("Vim keys j/k", onoff(bo.vim_keys)),
         ("Sample rate", &rate_lbl),
+        ("Proc CPU%", if bo.proc_per_core { "1 core" } else { "all cores" }),
     ];
     // Reserve bottom 4 rows when room: divider, tappable Panels row, Presets/Actions row
     let show_panels_row = in_.r.h >= 15;
@@ -2623,8 +2624,10 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
             ("/  t  x", "proc filter · tree · collapse children"),
             ("Enter  K", "proc detail+graph · SIGTERM (local only)"),
+            ("X", "proc signal menu: KILL HUP STOP CONT… · renice"),
             ("Space v u", "proc pause · reverse · lazy sort · % mem"),
-            ("c m d n e", "proc sort: cpu · mem · io · name · watts"),
+            ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
+            ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
             ("p  r  q", "privacy · reconnect · quit"),
         ];
         in_.text(s, 0, 0, "Keys", title_st());
@@ -2884,8 +2887,8 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     // Virtual menu body height: keep 4-row tiles for all subtitle cards (menu scrolls cleanly)
     let row_h = 4usize;
     let sm_h = 3usize;
-    // 4 section labels + 11 row_h tile rows (2 views + 9 settings) + 3 sm_h tile rows
-    let total_h = 4 + 11 * row_h + 3 * sm_h;
+    // 4 section labels + 12 row_h tile rows (2 views + 10 settings) + 3 sm_h tile rows
+    let total_h = 4 + 12 * row_h + 3 * sm_h;
 
     st.menu_vmax = total_h.saturating_sub(body_h);
     st.menu_page = body_h;
@@ -2990,6 +2993,13 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     {
         touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "THEME BG", Some(onoff(bo.background)), th.div_line, title_st(), Some(Act::HelpOpt(5)));
         touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "VIM KEYS j/k", Some(onoff(bo.vim_keys)), if bo.vim_keys { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(10)));
+        y += row_h;
+    }
+    {
+        let pc_sub = if bo.proc_per_core { "of one core" } else { "of all cores" };
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "C", "PROC CPU%", Some(pc_sub), if bo.proc_per_core { th.proc_box } else { th.hi_fg }, title_st(), Some(Act::HelpOpt(12)));
+        let sc_sub = if st.pv.scope_mine { "my processes" } else { "all users" };
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "o", "PROC SCOPE", Some(sc_sub), if st.pv.scope_mine { th.hi_fg } else { th.proc_box }, title_st(), Some(Act::Key(b'o')));
         y += row_h;
     }
     {
