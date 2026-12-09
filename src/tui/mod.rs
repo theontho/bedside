@@ -1803,15 +1803,21 @@ impl<'c> State<'c> {
         false
     }
 
+    /// A lone ESC held longer than a sequence takes to arrive was typed:
+    /// act on it now. True when the screen needs a redraw.
+    fn take_lone_esc(&mut self) -> bool {
+        if self.key_pend == [0x1b] && sys::mono_ns().saturating_sub(self.key_pend_ns) > input::ESC_JOIN_NS {
+            self.key_pend.clear();
+            return self.on_esc();
+        }
+        false
+    }
+
     /// Returns true when the screen needs a redraw.
     fn on_keys(&mut self, keys_in: &[u8]) -> bool {
         // a lone ESC held from a read long ago was typed: drop it, so the
         // next key is not read as alt+key
-        let mut changed = false;
-        if self.key_pend.len() == 1 && sys::mono_ns().saturating_sub(self.key_pend_ns) > input::ESC_JOIN_NS {
-            self.key_pend.clear();
-            changed |= self.on_esc();
-        }
+        let mut changed = self.take_lone_esc();
         // a sequence cut by the previous read comes first
         let joined: Vec<u8>;
         let keys: &[u8] = if self.key_pend.is_empty() {
@@ -3509,7 +3515,16 @@ impl App<'_> {
                 let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
                 timeout = timeout.min(until);
             }
+            // a held lone ESC is a typed Escape once no sequence follows:
+            // wake for it instead of waiting for the next key
+            if self.st.key_pend.len() == 1 {
+                let left = (self.st.key_pend_ns + input::ESC_JOIN_NS).saturating_sub(sys::mono_ns());
+                timeout = timeout.min((left / 1_000_000) as i32 + 1);
+            }
             poll_fds(&mut pfds, timeout);
+            if self.st.take_lone_esc() {
+                dirty = true;
+            }
             let rev = |i: usize| pfds[i].revents;
             // the terminal went away (hangup, closed or invalid fd): leave
             // instead of spinning on a poll that returns at once
@@ -4218,6 +4233,14 @@ mod tests {
         assert!(!st.quit);
         assert_eq!(privacy(), priv0);
         assert_eq!(st.host_i, 0);
+        // one typed Escape closes an overlay by itself once no sequence
+        // follows (the loop wakes for it), without a second key
+        st.show_help = true;
+        st.on_keys(b"\x1b");
+        assert!(st.show_help && !st.take_lone_esc(), "not before the join window");
+        st.key_pend_ns = st.key_pend_ns.saturating_sub(2 * input::ESC_JOIN_NS);
+        assert!(st.take_lone_esc());
+        assert!(!st.show_help && st.key_pend.is_empty());
         // a typed ESC is dropped when the next key comes later: that key works
         st.on_keys(b"\x1b");
         assert_eq!(st.key_pend.len(), 1);
