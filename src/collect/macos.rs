@@ -229,6 +229,11 @@ pub struct Mac {
     smc_disp_key: u32,
     /// PDBR / PBwo key info
     smc_disp: Option<[u32; 2]>,
+    /// Direct AppleSMC CPU/GPU die temperature keys (used on M1/M1 Pro where
+    /// IOHID only exposes PMIC `PMU tdie*`/`PMU TP*g` sensors).
+    smc_cpu_temp: Vec<(u32, [u32; 2])>,
+    smc_gpu_temp: Vec<(u32, [u32; 2])>,
+    hid_has_mtr: [bool; 2],
     agx: io_object_t,
     k_perf: Cf,
     k_gin: Cf,
@@ -399,6 +404,9 @@ impl Mac {
             smc_sys: None,
             smc_disp_key: 0,
             smc_disp: None,
+            smc_cpu_temp: Vec::new(),
+            smc_gpu_temp: Vec::new(),
+            hid_has_mtr: [false; 2],
             agx: 0,
             k_perf: d::cfstr("PerformanceStatistics"),
             k_gin: d::cfstr("In use system memory"),
@@ -517,7 +525,7 @@ impl Mac {
         Some(Ior { r, sub, chans: ch, prev: None, prev_ns: 0 })
     }
 
-    fn init_temps(&self) -> Option<Temps> {
+    fn init_temps(&mut self) -> Option<Temps> {
         let h = d::Hid::load()?;
         // SAFETY: default allocator; result is +1.
         let client = Cf::new(unsafe { (h.client_create)(std::ptr::null()) })?;
@@ -542,7 +550,13 @@ impl Mac {
         for s in d::array_items(services.ptr()) {
             // SAFETY: s is an IOHIDServiceClient; result is +1.
             let Some(p) = Cf::new(unsafe { (h.service_copy_property)(s, self.k.product.ptr()) }) else { continue };
-            let Some(kind) = classify_temp(&d::to_string(p.ptr())) else { continue };
+            let pname = d::to_string(p.ptr());
+            let Some(kind) = classify_temp(&pname) else { continue };
+            if pname.contains("ACC MTR Temp") {
+                self.hid_has_mtr[0] = true;
+            } else if pname.starts_with("GPU MTR Temp") {
+                self.hid_has_mtr[1] = true;
+            }
             let cap = match kind {
                 TempKind::Cpu => 6,
                 TempKind::Gpu => 4,
@@ -1039,6 +1053,28 @@ impl Mac {
                 break;
             }
         }
+        // CPU die temp: prefer TCMb (Apple Silicon die mean, matching iStat Menus);
+        // fall back to sampling core sensors Tp*/Te*.
+        if let Some(inf) = sm.key_info(d::fourcc(b"TCMb")).filter(|&i| d::Smc::numeric_type(i)) {
+            self.smc_cpu_temp.push((d::fourcc(b"TCMb"), inf));
+        } else {
+            for k in [b"Tp01", b"Tp02", b"Tp05", b"Tp06", b"Tp09", b"Tp0A", b"Te00", b"Te01", b"Te02"] {
+                if self.smc_cpu_temp.len() >= 6 {
+                    break;
+                }
+                if let Some(inf) = sm.key_info(d::fourcc(k)).filter(|&i| d::Smc::numeric_type(i)) {
+                    self.smc_cpu_temp.push((d::fourcc(k), inf));
+                }
+            }
+        }
+        for k in [b"Tg04", b"Tg05", b"Tg0C", b"Tg0D", b"Tg0f", b"Tg0j"] {
+            if self.smc_gpu_temp.len() >= 4 {
+                break;
+            }
+            if let Some(inf) = sm.key_info(d::fourcc(k)).filter(|&i| d::Smc::numeric_type(i)) {
+                self.smc_gpu_temp.push((d::fourcc(k), inf));
+            }
+        }
         // kept open even without power keys: fans and the sensors panel use it
         self.smc = Some(sm);
     }
@@ -1333,30 +1369,57 @@ impl Mac {
     }
 
     fn read_temps(&mut self) {
-        let Some(t) = &self.temps else { return };
-        let mut sum = [0f64; 4];
-        let mut max = [-1000f64; 4];
-        let mut cnt = [0u32; 4];
-        for &(svc, kind) in &t.list {
-            // SAFETY: svc is a service client kept alive by t._services; result is +1.
-            let Some(ev) = Cf::new(unsafe { (t.h.service_copy_event)(svc, 15, 0, 0) }) else { continue };
-            // SAFETY: ev is a temperature event (type 15); field 15 << 16 is its level.
-            let v = unsafe { (t.h.event_get_float_value)(ev.ptr(), 15 << 16) };
-            if !plausible_temp(v) {
-                continue;
+        if let Some(t) = &self.temps {
+            let mut sum = [0f64; 4];
+            let mut max = [-1000f64; 4];
+            let mut cnt = [0u32; 4];
+            for &(svc, kind) in &t.list {
+                // SAFETY: svc is a service client kept alive by t._services; result is +1.
+                let Some(ev) = Cf::new(unsafe { (t.h.service_copy_event)(svc, 15, 0, 0) }) else { continue };
+                // SAFETY: ev is a temperature event (type 15); field 15 << 16 is its level.
+                let v = unsafe { (t.h.event_get_float_value)(ev.ptr(), 15 << 16) };
+                if !plausible_temp(v) {
+                    continue;
+                }
+                let k = kind as usize;
+                sum[k] += v;
+                cnt[k] += 1;
+                max[k] = max[k].max(v);
             }
-            let k = kind as usize;
-            sum[k] += v;
-            cnt[k] += 1;
-            max[k] = max[k].max(v);
+            for k in 0..4 {
+                // CPU: hottest die sensor on MTR hosts; others: average
+                self.temp_last[k] = match cnt[k] {
+                    0 => None,
+                    _ if k == 0 => Some(max[k]),
+                    c => Some(sum[k] / c as f64),
+                };
+            }
         }
-        for k in 0..4 {
-            // CPU: hottest die sensor (matches what throttling reacts to); others: average
-            self.temp_last[k] = match cnt[k] {
-                0 => None,
-                _ if k == 0 => Some(max[k]),
-                c => Some(sum[k] / c as f64),
+        // On M1/M1 Pro, IOHID only exposes PMIC `PMU tdie*`/`PMU TP*g` (~53 C);
+        // prefer real AppleSMC CPU/GPU die keys whenever IOHID lacks MTR sensors.
+        if let Some(sm) = &self.smc {
+            let smc_avg = |keys: &[(u32, [u32; 2])]| -> Option<f64> {
+                let (mut sum, mut n) = (0.0, 0u32);
+                for &(k, inf) in keys {
+                    if let Some(v) = sm.read_value(k, inf).filter(|&x| plausible_temp(x)) {
+                        sum += v;
+                        n += 1;
+                    }
+                }
+                (n > 0).then(|| sum / n as f64)
             };
+            if !self.hid_has_mtr[0]
+                && !self.smc_cpu_temp.is_empty()
+                && let Some(v) = smc_avg(&self.smc_cpu_temp)
+            {
+                self.temp_last[0] = Some(v);
+            }
+            if !self.hid_has_mtr[1]
+                && !self.smc_gpu_temp.is_empty()
+                && let Some(v) = smc_avg(&self.smc_gpu_temp)
+            {
+                self.temp_last[1] = Some(v);
+            }
         }
     }
 
