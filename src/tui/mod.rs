@@ -363,11 +363,18 @@ impl Tracks {
         if name.starts_with("t.c.") || name == "t.cpu" {
             return true;
         }
-        if b.len() > 2 && matches!(b[0], b'g' | b'm') && b[1].is_ascii_digit() && name.ends_with(".t") {
+        if b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v') && b[1].is_ascii_digit() && name.ends_with(".t") {
             return true;
         }
-        // GPU memory in use (VRAM/GMEM/SHRD history)
-        if b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm') && b[1].is_ascii_digit() && (name.ends_with(".mem") || name.ends_with(".vram") || name.ends_with(".gtt")) {
+        if name == "t.agpu" {
+            return true;
+        }
+        // GPU memory in use (VRAM/GMEM/SHRD history) and board power (GPU box)
+        if b.len() > 2
+            && matches!(b[0], b'g' | b'a' | b'm' | b'v')
+            && b[1].is_ascii_digit()
+            && (name.ends_with(".mem") || name.ends_with(".vram") || name.ends_with(".gtt") || name.ends_with(".pw"))
+        {
             return true;
         }
         if name.starts_with("tok.") && (name.ends_with(".in") || name.ends_with(".out") || name.ends_with(".cache_r") || name.ends_with(".cache_w")) {
@@ -390,6 +397,8 @@ impl Tracks {
                 | "arc.size"
                 | "mem.press.pct"
                 | "psi.mem"
+                | "p.gpu"
+                | "p.apu.gfx"
         )
     }
 
@@ -641,6 +650,9 @@ pub(crate) enum GpuKind {
     Nvidia,
     Amd,
     Apple,
+    /// Any other GPU (e.g. Raspberry Pi V3D, `gpu.v0`): utilization only,
+    /// plus whatever generic `.mem`/`.memt`/`.t`/`.pw` series it has.
+    Other,
 }
 
 #[derive(Clone, Copy)]
@@ -661,7 +673,8 @@ pub(crate) fn gpus_of(info: &Info) -> impl Iterator<Item = Gpu<'_>> {
             let kind = match k.as_bytes().first()? {
                 b'g' => GpuKind::Nvidia,
                 b'a' => GpuKind::Amd,
-                _ => GpuKind::Apple,
+                b'm' => GpuKind::Apple,
+                _ => GpuKind::Other,
             };
             Some(Gpu { prefix: k, kind, name })
         })
@@ -1371,7 +1384,7 @@ impl<'c> State<'c> {
     /// Which boxes the btop layout has for this host.
     fn box_opts(&self, has_power: bool) -> btop::Opts {
         btop::Opts {
-            has_gpu: false,
+            has_gpu: self.gpus().next().is_some(),
             has_power,
             procs: panels::supports_procs(&self.info),
             sensors: panels::supports_sensors(&self.info),
@@ -1379,7 +1392,7 @@ impl<'c> State<'c> {
         }
     }
 
-    /// Toggle one of the 7 numbered btop boxes (`1`–`7`), keeping at least
+    /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least
     /// one box visible. Returns true when visibility changed.
     fn toggle_panel(&mut self, idx: usize) -> bool {
         if idx >= btop::BOX_COUNT || self.style != ViewStyle::Btop || self.show_jobs || self.show_agents || self.show_fleet {
@@ -1556,7 +1569,7 @@ impl<'c> State<'c> {
                 break;
             }
             let b = name.as_bytes();
-            let is_gpu = b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm') && b[1].is_ascii_digit() && (name.ends_with(".u") || name.ends_with(".pw"));
+            let is_gpu = b.len() > 2 && matches!(b[0], b'g' | b'a' | b'm' | b'v') && b[1].is_ascii_digit() && (name.ends_with(".u") || name.ends_with(".pw"));
             let is_net = name.starts_with("n.") && (name.ends_with(".rx") || name.ends_with(".tx"));
             if is_gpu || is_net {
                 v.push(name);
@@ -1709,8 +1722,8 @@ impl<'c> State<'c> {
     fn apply_preset(&mut self, p: u8) {
         self.panel_show = match p {
             0 => [None; btop::BOX_COUNT],
-            1 => [Some(true), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false)],
-            _ => [Some(true), Some(true), Some(true), Some(true), Some(true), Some(false), Some(false)],
+            1 => [Some(true), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false), Some(false)],
+            _ => [Some(true), Some(true), Some(true), Some(true), Some(true), Some(false), Some(false), Some(true)],
         };
         self.vscroll = 0;
     }
@@ -2876,7 +2889,7 @@ impl State<'_> {
             (true, false) => "s sync",
         };
         let panels_hint = if btop_ && btop::kind_of(self.scr_w, self.scr_h) != btop::Kind::Ticker {
-            "1-7 panels"
+            "1-8 panels"
         } else {
             ""
         };
@@ -3043,6 +3056,7 @@ impl State<'_> {
             GpuKind::Nvidia => &[("VRAM", "mem", "memt")],
             GpuKind::Amd => &[("VRAM", "vram", "vramt"), ("SHRD", "gtt", "gttt")],
             GpuKind::Apple => &[("GMEM", "mem", "memt")],
+            GpuKind::Other => &[("MEM", "mem", "memt")],
         };
         for &(label, used_k, total_k) in mems {
             let (Some(used), Some(total)) = (d.get(&sf!(32, "{pre}.{used_k}")), d.get(&sf!(32, "{pre}.{total_k}"))) else { continue };

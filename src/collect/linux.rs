@@ -127,7 +127,7 @@ pub struct Linux {
     nets: Vec<NetState>,
     temps: Vec<TempState>,
     amd: Vec<AmdState>,
-    nv_ids: Vec<[u32; 12]>,
+    nv_ids: Vec<[u32; 14]>,
     nv_slow: Vec<[Option<f64>; 3]>,
     last_slow_dev: Option<u64>,
     nv_paged: usize,
@@ -286,9 +286,9 @@ impl Linux {
         if let Some(nv) = &l.nv {
             let _ = nv.read(0, true);
             l.nv_paged = Nvml::page_out_init_memory();
-            const NAMES: [&str; 12] = ["u", "mu", "mem", "memt", "pw", "pl", "t", "sm", "mclk", "thr", "fan", "ps"];
+            const NAMES: [&str; 14] = ["u", "mu", "mem", "memt", "pw", "pl", "t", "sm", "mclk", "thr", "fan", "ps", "enc", "dec"];
             for i in 0..nv.n() {
-                let mut ids = [0u32; 12];
+                let mut ids = [0u32; 14];
                 for (k, n) in NAMES.iter().enumerate() {
                     ids[k] = reg.add(&format!("g{i}.{n}"), if k == 4 { 10 } else { 1 });
                 }
@@ -1037,6 +1037,8 @@ impl Linux {
             set(s, 9, g.reasons.map(|v| (v & 0x7fff_ffff) as i64));
             set(s, 10, g.fan.map(i64::from));
             set(s, 11, g.pstate.map(i64::from));
+            set(s, 12, g.enc.map(i64::from));
+            set(s, 13, g.dec.map(i64::from));
         }
     }
 
