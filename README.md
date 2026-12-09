@@ -467,12 +467,11 @@ run `vitals import-btop` (unsupported `btop.conf` keys are reported and skipped)
 Built-in palettes: `default` (btop's), `dark`, `light`, `dusk` and `mono`,
 plus `auto`, which follows the terminal: `default` on a dark background and
 `light` on a light one. `auto` is what you get when `[theme]` sets no palette.
-It asks the terminal for its background colour (OSC 11) at startup, and
-switches live when the terminal changes appearance: at once on terminals
-that send colour-scheme reports (mode 2031: Ghostty, kitty, Contour and
-others), otherwise within 5 s on terminals that answer OSC 11. A terminal
-that answers neither stays dark unless `COLORFGBG` says its background is
-light. `dark = "NAME"` and `light = "NAME"` under `[theme]` choose the
+It asks the terminal for its colour scheme (DSR 996) and background colour
+(OSC 11) at startup and switches live when the terminal changes appearance:
+at once on terminals that send colour-scheme reports (mode 2031), otherwise
+within 5 s on terminals that answer either query. A terminal that answers
+neither stays dark unless `COLORFGBG` says its background is light. `dark = "NAME"` and `light = "NAME"` under `[theme]` choose the
 preset for each side. Pick a palette live with **Theme** in the `?` options
 overlay or the touch menu (it cycles through `auto` and every preset); the
 choice is saved as `preset = "NAME"` under `[theme]`. Colour keys under
