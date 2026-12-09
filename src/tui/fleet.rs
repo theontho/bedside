@@ -458,7 +458,13 @@ impl Fleet {
                 h.pend_failed();
                 changed = true;
             }
+            // only once the handshake is done: `have` and `info` survive a
+            // reconnect, and a request sent mid-handshake is refused by an
+            // auth = required daemon, which the handshake then takes as an
+            // authentication failure
             if h.have
+                && h.hs.is_none()
+                && h.state == HostState::Live
                 && h.info.get("procs").is_some_and(|v| !v.is_empty())
                 && now.saturating_sub(h.top_req_ns) >= 5_000_000_000
                 && let Some(cn) = h.conn.as_mut()
@@ -966,16 +972,30 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
         let gh = left;
         let w = in_.r.w;
         let mirror = want_gpu > 0 && gh >= 4;
-        let up_h = if mirror { gh - gh / 2 } else { gh };
+        // a divider row between CPU (growing up) and GPU (growing down) when
+        // there is room, so an idle GPU half does not read as empty CPU space
+        let divider = mirror;
+        let body_h = if divider { gh - 1 } else { gh };
+        let up_h = if mirror { body_h - body_h / 2 } else { gh };
+        let down_y = if divider { up_h + 1 } else { up_h };
         let o = graph::Opts { grad: t().cpu, ..graph::Opts::default() };
         in_.graph_at(s, 0, 0, w, up_h, &h.h_cpu, o);
         if mirror {
-            in_.graph_at(s, 0, up_h, w, gh - up_h, &h.h_gpu[0], graph::Opts { dir: graph::Dir::Down, ..o });
+            in_.graph_at(s, 0, down_y, w, gh - down_y, &h.h_gpu[0], graph::Opts { dir: graph::Dir::Down, ..o });
         }
-        // labels over the graph's left edge
-        in_.text(s, 0, 0, "cpu", gtext());
-        if mirror {
-            in_.text(s, 0, gh - 1, "gpu", gtext());
+        if divider {
+            let line = "─".repeat(w);
+            in_.text(s, 0, up_h, &line, st_(t().div_line));
+            in_.text(s, 1, up_h, " ▲ cpu ", gtext());
+            if w >= 20 {
+                in_.text(s, w - 8, up_h, " gpu ▼ ", gtext());
+            }
+        } else {
+            // labels over the graph's left edge
+            in_.text(s, 0, 0, "cpu", gtext());
+            if mirror {
+                in_.text(s, 0, gh - 1, "gpu", gtext());
+            }
         }
         y = gh;
     }
@@ -1212,6 +1232,37 @@ mod tests {
             draw(&mut f, &mut s, "", None);
             assert_eq!(s.clipped, 0, "fleet clipped at {w}x{h}");
         }
+    }
+
+    #[test]
+    fn fleet_sends_no_request_but_hello_while_a_reconnect_is_authenticating() {
+        // regression: after a reconnect `have` and `info` were still set, so
+        // the 5 s top-process request went out mid-handshake; a daemon with
+        // auth = required refused it, and the card stuck at "auth failed"
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        let mut f = Fleet::new(&hosts(&[("gpu-box", &addr)]));
+        let h = &mut f.hosts[0];
+        h.info.set(b"host=gpu-box\nprocs=cpu,mem\n");
+        h.have = true;
+        h.established(Stream::Tcp(std::net::TcpStream::connect(&addr).unwrap()));
+        assert_eq!(h.state, HostState::Connecting);
+        f.open = true;
+        f.tick();
+        let (mut srv, _) = l.accept().unwrap();
+        srv.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
+        let mut got = Vec::new();
+        let mut b = [0u8; 256];
+        while let Ok(n) = srv.read(&mut b) {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&b[..n]);
+        }
+        let mut hello = Vec::new();
+        crate::auth::ClientHs::hello(&mut hello);
+        assert_eq!(got, hello, "only the hello frame before authenticating");
     }
 
     #[test]
