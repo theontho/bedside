@@ -1,4 +1,4 @@
-//! `vitals` TUI. Two looks: the btop-style view (the default; see
+//! `bedside` TUI. Two looks: the btop-style view (the default; see
 //! `btop.rs`) and the classic view (one column on a narrow terminal, two on a
 //! wide one, graphs that grow with the space). Both have history zoom and
 //! scrollback from the daemon's rollups, a jobs view, host switching with a
@@ -1643,7 +1643,7 @@ impl<'c> State<'c> {
         self.z_last_ns = sys::mono_ns();
         if self.conn.is_none() {
             self.z.n = 0;
-            self.set_status(format_args!("history needs the daemon (vitals daemon)"));
+            self.set_status(format_args!("history needs the daemon (bedside daemon)"));
             return;
         }
         let span = self.mode.span();
@@ -2745,7 +2745,7 @@ impl State<'_> {
         self.pv.want_sensors = false;
         let tiny = if self.style == ViewStyle::Btop && !self.show_jobs && !self.show_agents { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
         if tiny {
-            s.text(0, 0, "vitals: too small", Style::DIM, s.w);
+            s.text(0, 0, "bedside: too small", Style::DIM, s.w);
             return;
         }
         if self.show_menu {
@@ -3732,7 +3732,7 @@ impl App<'_> {
     }
 }
 
-/// macOS's appearance (light or dark) when vitals runs on this Mac, not
+/// macOS's appearance (light or dark) when bedside runs on this Mac, not
 /// over SSH: `defaults` prints "Dark" in dark mode and fails in light mode.
 fn os_light() -> Option<bool> {
     if !cfg!(target_os = "macos") || std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
@@ -3805,7 +3805,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     }
     let t0 = sys::mono_ns();
     app.run()?;
-    if sys::getenv("VITALS_STATS").is_some() {
+    if sys::getenv("BEDSIDE_STATS").is_some() {
         let (cpu_us, rss_kib) = term::rusage();
         let wall_s = (sys::mono_ns() - t0) as f64 / 1e9;
         eprintln!(
@@ -4129,7 +4129,7 @@ mod tests {
         // as the Zig TUI's 512-byte status buffer (Z6/RC2 there)
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
-        let addr = format!("/private/var/folders/xy/{}/T/vitals-parity/host-unknown/vitals.sock", "d".repeat(120));
+        let addr = format!("/private/var/folders/xy/{}/T/vitals-parity/host-unknown/bedside.sock", "d".repeat(120));
         st.set_status(format_args!("cannot connect to {} ({}); retrying in {}s (r now)", "nope", addr, 1));
         assert!(st.status.starts_with("cannot connect to nope (/private"));
         assert!(st.status.ends_with("retrying in 1s (r now)")); // 191 bytes: fits

@@ -3,24 +3,20 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.theontho.vitals-helper</string>
+	<string>com.theontho.bedside</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>@BIN@</string>
-		<string>macos-helper</string>
-		<string>--socket</string>
-		<string>/var/run/vitals-helper.sock</string>
-		<string>--gid</string>
-		<string>@GID@</string>
+		<string>@HOME@/.local/bin/bedside</string>
+		<string>daemon</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>KeepAlive</key>
 	<true/>
 	<key>ProcessType</key>
-	<string>Background</string>
+	<string>Standard</string>
 	<key>StandardErrorPath</key>
-	<string>/var/log/vitals-helper.log</string>
+	<string>@HOME@/Library/Logs/bedside.log</string>
 	<key>ThrottleInterval</key>
 	<integer>10</integer>
 </dict>

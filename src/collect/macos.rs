@@ -27,7 +27,7 @@ const SEC: u64 = 1_000_000_000;
 const IOR_EVERY_NS: u64 = 3_900_000_000;
 const PROF_NAMES: [&str; 10] = ["scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs"];
 
-/// Significant-digit rounding for rates (vitals `parse.sig`).
+/// Significant-digit rounding for rates (bedside `parse.sig`).
 fn sig(v: f64, digits: u8) -> f64 {
     if v.is_nan() || v <= 0.0 {
         return 0.0;
@@ -130,7 +130,7 @@ struct Ids {
 
 struct Ior {
     r: d::IOReport,
-    /// IOReportSubscriptionRef; kept for the process lifetime (never released, as in vitals).
+    /// IOReportSubscriptionRef; kept for the process lifetime (never released, as in bedside).
     sub: *const c_void,
     chans: Cf,
     prev: Option<Cf>,
@@ -523,7 +523,7 @@ impl Mac {
         let mut subbed: CFTypeRef = std::ptr::null();
         // SAFETY: ch is a channel dictionary; subbed is a valid out-pointer.
         let sub = unsafe { (r.create_subscription)(std::ptr::null(), ch.ptr(), &mut subbed, 0, std::ptr::null()) };
-        // `subbed` is leaked as in vitals (a one-off at startup).
+        // `subbed` is leaked as in bedside (a one-off at startup).
         if sub.is_null() {
             return None;
         }
@@ -1739,7 +1739,7 @@ mod tests {
         assert!(info.starts_with("os=macos\nfs.root=/\n"), "{info}");
         assert!(info.contains("\ncpu=") && info.contains("\nboot="), "{info}");
         assert!(get("fs.root.size").is_some() && get("mem.app").is_some());
-        // registration order matches vitals
+        // registration order matches bedside
         let names: Vec<&str> = (0..reg.count() as u32).map(|i| reg.get(i).name.as_str()).collect();
         assert_eq!(&names[..10], ["cpu", "cpu.usr", "cpu.sys", "cpu.nice", "cpu.e", "cpu.p", "load1", "load5", "load15", "mem.total"]);
         assert_eq!(&names[13..17], ["mem.app", "mem.wired", "mem.comp", "mem.free"]);

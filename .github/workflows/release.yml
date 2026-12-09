@@ -1,6 +1,6 @@
 name: release
 
-# Builds vitals for macOS and Linux and publishes a GitHub release when a
+# Builds bedside for macOS and Linux and publishes a GitHub release when a
 # v* tag is pushed. Run it by hand (workflow_dispatch) to build and package
 # without publishing.
 #
@@ -63,7 +63,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          bin=target/$TARGET/release/vitals
+          bin=target/$TARGET/release/bedside
           file "$bin"
           run=()
           if [[ "$TARGET" == x86_64-apple-darwin ]]; then
@@ -84,16 +84,16 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          name=vitals-$VERSION-$TARGET
+          name=bedside-$VERSION-$TARGET
           mkdir -p "dist/$name"
-          install -m 0755 "target/$TARGET/release/vitals" "dist/$name/vitals"
+          install -m 0755 "target/$TARGET/release/bedside" "dist/$name/bedside"
           cp README.md LICENSE INSTALL.md "dist/$name/"
           cp -R contrib "dist/$name/contrib"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           tar -tzvf "dist/$name.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
-          name: vitals-${{ matrix.target }}
+          name: bedside-${{ matrix.target }}
           path: dist/*.tar.gz
           if-no-files-found: error
 
@@ -126,5 +126,5 @@ jobs:
           else
             set -- --generate-notes
           fi
-          gh release create "$TAG" --verify-tag --title "vitals $TAG" "$@" \
+          gh release create "$TAG" --verify-tag --title "bedside $TAG" "$@" \
             dist/*.tar.gz dist/SHA256SUMS

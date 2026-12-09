@@ -1,6 +1,6 @@
-//! `vitals show [-n N]` and `vitals tail`: the latest samples as readable
+//! `bedside show [-n N]` and `bedside tail`: the latest samples as readable
 //! text, one line per sample, for a quick look when diagnosing (the format
-//! of host-telemetry's `show`, with vitals' series).
+//! of host-telemetry's `show`, with bedside' series).
 //!
 //! Samples come through the daemon (the local socket, or `--host`), which
 //! includes the open hour; without a daemon from the chunk files and the
@@ -458,7 +458,7 @@ impl Printer<'_> {
     }
 }
 
-/// `vitals show [-n N]` (follow = false) and `vitals tail [-n N]`.
+/// `bedside show [-n N]` (follow = false) and `bedside tail [-n N]`.
 pub fn run(cfg: &Config, host: Option<&str>, n: Option<&str>, follow: bool) -> io::Result<()> {
     let n = match n {
         None => if follow { 10 } else { 30 },
@@ -482,7 +482,7 @@ pub fn show_to(out: &mut dyn Write, cfg: &Config, host: Option<&str>, n: usize, 
     };
     let rows = latest(&mut src, &cols, n, sys::now())?;
     if rows.is_empty() && !follow {
-        crate::elog!("no samples yet (is the daemon running? see vitals status)");
+        crate::elog!("no samples yet (is the daemon running? see bedside status)");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoSamples"));
     }
     writeln!(out, "{}", cols.header())?;

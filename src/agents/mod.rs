@@ -1444,7 +1444,7 @@ pub fn offline_json(data_dir: &Path, now: i64, since: i64) -> String {
     o
 }
 
-/// `vitals bench-agents [-n PASSES]` (development): the tracker over this
+/// `bedside bench-agents [-n PASSES]` (development): the tracker over this
 /// user's real logs with a throwaway state directory: the first-start
 /// backfill (unbounded), then the cost of idle passes. Prints counts and
 /// times only.

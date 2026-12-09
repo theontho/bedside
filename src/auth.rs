@@ -530,7 +530,7 @@ fn parse_key(text: &str) -> Result<Key, String> {
 }
 
 /// Resolve a `[hosts]` `token` (or `--token`): `file:PATH` (a private file
-/// holding `NAME SECRET`, as `vitals token add` prints) or `env:VAR`.
+/// holding `NAME SECRET`, as `bedside token add` prints) or `env:VAR`.
 pub fn load_key(spec: &str) -> Result<Key, String> {
     if let Some(p) = spec.strip_prefix("file:") {
         let path = expand(p);
@@ -660,10 +660,10 @@ pub fn handshake(mut cn: Conn, spec: &str, timeout_ms: i32) -> Result<Conn, Conn
 
 // --------------------------------------------------------------- the CLI
 
-/// `vitals token add NAME | list | revoke NAME`, on the tokens file at `path`.
+/// `bedside token add NAME | list | revoke NAME`, on the tokens file at `path`.
 pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
     let usage = || {
-        elog!("usage: vitals token add NAME | list | revoke NAME");
+        elog!("usage: bedside token add NAME | list | revoke NAME");
         io::Error::new(io::ErrorKind::InvalidInput, "BadArgs")
     };
     let fail = |m: String| {
@@ -731,7 +731,7 @@ pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
     }
-    let mut text = String::from("# vitals API tokens: NAME SECRET [added=DATE]. Keep this file mode 0600.\n");
+    let mut text = String::from("# bedside API tokens: NAME SECRET [added=DATE]. Keep this file mode 0600.\n");
     for t in list {
         text += &format!("{} {}{}{}\n", t.name, hex(&t.secret), if t.extra.is_empty() { "" } else { " " }, t.extra);
     }

@@ -31,13 +31,13 @@ use std::time::SystemTime;
 pub const INTERVAL: u32 = 2;
 
 /// Job tracking is off in the daemon's config.
-pub const MSG_OFF: &str = "job tracking is off on this host (jobs = false in its vitals config)";
+pub const MSG_OFF: &str = "job tracking is off on this host (jobs = false in its bedside config)";
 /// The daemon predates job tracking on this OS (no `jobs` info key).
-pub const MSG_OLD: &str = "this host's vitals daemon does not track agent-coord jobs (an older version)";
+pub const MSG_OLD: &str = "this host's bedside daemon does not track agent-coord jobs (an older version)";
 /// No agent-coord state on the host: agent-coord is optional.
 pub const MSG_NO_AGENT_COORD: &str = "agent-coord not found on this host (no state.json): no jobs to track";
 
-/// Why `vitals jobs` lists nothing: tracking off (info `jobs=0`), agent-coord
+/// Why `bedside jobs` lists nothing: tracking off (info `jobs=0`), agent-coord
 /// not installed (the answer's `agent_coord` is false), or no jobs.
 pub fn no_jobs_note(v: &crate::json::Value, jobs_info: Option<&str>) -> &'static str {
     if jobs_info == Some("0") {
@@ -69,7 +69,7 @@ mod s {
     pub const W: usize = 10;
 }
 
-/// vitals keeps lease strings in 96-byte buffers; truncate the same way
+/// bedside keeps lease strings in 96-byte buffers; truncate the same way
 /// (at a char boundary) so summaries match.
 const STR_MAX: usize = 96;
 fn short(s: &str) -> String {

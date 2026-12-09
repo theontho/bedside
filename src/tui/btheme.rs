@@ -1,8 +1,8 @@
 //! Colours and options for the btop-style view, configured in
-//! `~/.config/vitals/config.toml` (`[btop]` and `[theme]`). "Default" is
+//! `~/.config/bedside/config.toml` (`[btop]` and `[theme]`). "Default" is
 //! btop's built-in palette (its values, recorded as data).
 //!
-//! `vitals import-btop` imports an existing `btop.conf` and its theme file
+//! `bedside import-btop` imports an existing `btop.conf` and its theme file
 //! into `config.toml` once; the TUI itself never opens btop's files.
 use super::graph::{Grad, Symbol};
 use super::term::{self, Ink};
@@ -329,7 +329,7 @@ pub fn is_auto() -> bool {
 }
 
 /// The side auto draws: the terminal's, except that with the theme
-/// background on vitals paints its own background, so the theme stays on
+/// background on bedside paints its own background, so the theme stays on
 /// its dark side whatever the terminal does.
 fn auto_light() -> bool {
     LIGHT.with(Cell::get) && !opts().background
@@ -811,7 +811,7 @@ pub fn parse_theme(t: &mut Theme, text: &str) {
 }
 
 /// Read `btop.conf`: returns `(color_theme, skipped_keys)` and fills `o` and
-/// `text_opts` for every option vitals implements. Unimplemented keys are
+/// `text_opts` for every option bedside implements. Unimplemented keys are
 /// returned in file order (deduplicated) so `import-btop` can report and skip
 /// them.
 pub fn parse_conf_text(o: &mut Opts, to: &mut TextOpts, text: &str) -> (Option<String>, Vec<String>) {
@@ -834,7 +834,7 @@ pub fn parse_conf_text(o: &mut Opts, to: &mut TextOpts, text: &str) -> (Option<S
     (theme, skipped)
 }
 
-/// Apply `[btop]` options and `[theme]` colour entries from vitals' own
+/// Apply `[btop]` options and `[theme]` colour entries from bedside' own
 /// `config.toml`. Never reads btop's files.
 pub fn apply_config(o: Opts, to: TextOpts, theme_entries: &[(String, String)]) {
     OPTS.with(|c| c.set(o));
@@ -1005,8 +1005,8 @@ fn btop_config_dir() -> Option<String> {
     crate::sys::getenv("HOME").map(|h| format!("{h}/.config/btop"))
 }
 
-/// `vitals import-btop [--from PATH] [--theme NAME|PATH] [--config PATH] [--dry-run]`:
-/// one-shot import of `btop.conf` and its resolved theme colours into vitals'
+/// `bedside import-btop [--from PATH] [--theme NAME|PATH] [--config PATH] [--dry-run]`:
+/// one-shot import of `btop.conf` and its resolved theme colours into bedside'
 /// own `config.toml`. Reports any unsupported btop.conf keys and skips them.
 pub fn import_btop(from: Option<&str>, theme_over: Option<&str>, config_path: Option<&str>, dry_run: bool) -> io::Result<()> {
     let bdir = btop_config_dir().unwrap_or_default();
@@ -1049,7 +1049,7 @@ pub fn import_btop(from: Option<&str>, theme_over: Option<&str>, config_path: Op
             }
             None if preset(&name).is_some() => {
                 theme = preset(&name).unwrap_or(DEFAULT_THEME);
-                theme_src = format!("{} (vitals built-in)", name.to_ascii_lowercase());
+                theme_src = format!("{} (bedside built-in)", name.to_ascii_lowercase());
             }
             None => {
                 crate::elog!("import-btop: theme '{name}' not found; keeping Default palette");

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_vitals");
+const BIN: &str = env!("CARGO_BIN_EXE_bedside");
 
 struct Scratch(PathBuf);
 
@@ -45,8 +45,8 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
-/// `vitals ARGS --config CFG --data D --socket S`, with a clean environment.
-fn vitals(dir: &Path, args: &[&str]) -> Output {
+/// `bedside ARGS --config CFG --data D --socket S`, with a clean environment.
+fn bedside(dir: &Path, args: &[&str]) -> Output {
     Command::new(BIN)
         .args(args)
         .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
@@ -127,19 +127,19 @@ fn auth_required_daemon_over_tcp() {
     .unwrap();
 
     // token add prints the client's key line once; it goes into a 0600 key file
-    let o = vitals(dir, &["token", "add", "laptop"]);
+    let o = bedside(dir, &["token", "add", "laptop"]);
     assert!(o.status.success(), "{}", text(&o));
     let key_line = String::from_utf8(o.stdout.clone()).unwrap();
     assert!(key_line.starts_with("laptop ") && key_line.trim().len() == 7 + 64, "{key_line}");
     assert_eq!(std::fs::metadata(&tokens).unwrap().permissions().mode() & 0o777, 0o600);
     std::fs::write(dir.join("key"), &key_line).unwrap();
     std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    let o = vitals(dir, &["token", "add", "phone"]);
+    let o = bedside(dir, &["token", "add", "phone"]);
     assert!(o.status.success());
     let wrong = String::from_utf8(o.stdout).unwrap();
     std::fs::write(dir.join("wrong"), wrong.replacen("phone", "laptop", 1)).unwrap();
     std::fs::set_permissions(dir.join("wrong"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    let o = vitals(dir, &["token", "list"]);
+    let o = bedside(dir, &["token", "list"]);
     let l = String::from_utf8_lossy(&o.stdout);
     assert!(l.contains("laptop") && l.contains("phone") && !l.contains(key_line.split(' ').nth(1).unwrap().trim()), "list shows no secrets: {l}");
 
@@ -159,14 +159,14 @@ fn auth_required_daemon_over_tcp() {
 
     let since = ["--since", "5m"];
     // export, summary and the TUI with the token
-    let o = vitals(dir, &["export", "--host", "box", "--metrics", "cpu,mem.used", "--csv", since[0], since[1]]);
+    let o = bedside(dir, &["export", "--host", "box", "--metrics", "cpu,mem.used", "--csv", since[0], since[1]]);
     assert!(o.status.success(), "{}", text(&o));
     assert!(String::from_utf8_lossy(&o.stdout).lines().count() >= 3, "{}", text(&o));
-    let o = vitals(dir, &["summary", "--host", "box", since[0], since[1]]);
+    let o = bedside(dir, &["summary", "--host", "box", since[0], since[1]]);
     assert!(o.status.success(), "{}", text(&o));
     let v6 = TcpStream::connect(&addr6).is_ok();
     if v6 {
-        let o = vitals(dir, &["--host", "box6", "--dump", "100x30"]);
+        let o = bedside(dir, &["--host", "box6", "--dump", "100x30"]);
         assert!(o.status.success(), "{}", text(&o));
         let scr = String::from_utf8_lossy(&o.stdout);
         assert!(!scr.contains("auth failed") && !scr.contains("cannot connect") && !scr.contains("loading"), "{scr}");
@@ -175,7 +175,7 @@ fn auth_required_daemon_over_tcp() {
     }
     // --token for a bare address
     let keyspec = format!("file:{}", dir.join("key").display());
-    let o = vitals(dir, &["export", "--host", &addr, "--token", &keyspec, "--metrics", "cpu", "--csv", since[0], since[1]]);
+    let o = bedside(dir, &["export", "--host", &addr, "--token", &keyspec, "--metrics", "cpu", "--csv", since[0], since[1]]);
     assert!(o.status.success(), "{}", text(&o));
 
     // without a token, or with the wrong one: a clear auth failure
@@ -183,39 +183,39 @@ fn auth_required_daemon_over_tcp() {
         let mut a = vec!["export"];
         a.extend(&host);
         a.extend(["--metrics", "cpu", "--csv", since[0], since[1]]);
-        let o = vitals(dir, &a);
+        let o = bedside(dir, &a);
         assert!(!o.status.success(), "{}", text(&o));
         assert!(String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
         let mut a = vec!["summary"];
         a.extend(&host);
         a.extend(since);
-        let o = vitals(dir, &a);
+        let o = bedside(dir, &a);
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
         // the wrong secret counted as a failure; wait out the retry delay
         std::thread::sleep(Duration::from_millis(1100));
     }
     std::thread::sleep(Duration::from_millis(1100));
     if v6 {
-        let o = vitals(dir, &["--host", "bare6", "--dump", "100x30"]);
+        let o = bedside(dir, &["--host", "bare6", "--dump", "100x30"]);
         let scr = String::from_utf8_lossy(&o.stdout);
         assert!(scr.contains("auth failed"), "{}", text(&o));
         // the fleet view: the host with a token is live, the bare one says auth failed
-        let o = vitals(dir, &["--fleet", "--dump", "160x50"]);
+        let o = bedside(dir, &["--fleet", "--dump", "160x50"]);
         let scr = String::from_utf8_lossy(&o.stdout);
         assert!(scr.contains("auth failed"), "{}", text(&o));
         assert!(scr.contains("live"), "{}", text(&o));
     }
 
     // the Unix socket needs no token
-    let o = vitals(dir, &["export", "--socket", sock.to_str().unwrap(), "--metrics", "cpu", "--csv", since[0], since[1]]);
+    let o = bedside(dir, &["export", "--socket", sock.to_str().unwrap(), "--metrics", "cpu", "--csv", since[0], since[1]]);
     assert!(o.status.success(), "{}", text(&o));
-    let o = vitals(dir, &["--socket", sock.to_str().unwrap(), "--dump", "100x30"]);
+    let o = bedside(dir, &["--socket", sock.to_str().unwrap(), "--dump", "100x30"]);
     assert!(o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("auth failed"), "{}", text(&o));
 
     // revocation: the token stops working for new connections
-    let o = vitals(dir, &["token", "revoke", "laptop"]);
+    let o = bedside(dir, &["token", "revoke", "laptop"]);
     assert!(o.status.success(), "{}", text(&o));
-    let o = vitals(dir, &["export", "--host", "box", "--metrics", "cpu", "--csv", since[0], since[1]]);
+    let o = bedside(dir, &["export", "--host", "box", "--metrics", "cpu", "--csv", since[0], since[1]]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
 
     let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
@@ -237,7 +237,7 @@ fn optional_mode_serves_old_and_new_clients() {
         format!("[api]\nlisten = [\"{addr}\"]\nauth = \"optional\"\ntokens = \"{}\"\n[hosts]\nbox = {{ addr = \"{addr}\", token = \"file:{}\" }}\nbare = \"{addr}\"\n", dir.join("tokens").display(), dir.join("key").display()),
     )
     .unwrap();
-    let o = vitals(dir, &["token", "add", "laptop"]);
+    let o = bedside(dir, &["token", "add", "laptop"]);
     std::fs::write(dir.join("key"), &o.stdout).unwrap();
     std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
     let _d = start_daemon(dir, &sock);
@@ -251,7 +251,7 @@ fn optional_mode_serves_old_and_new_clients() {
     assert_eq!(ty, b'I');
     assert!(String::from_utf8_lossy(&p).contains("proto=2\n"));
     for h in ["box", "bare"] {
-        let o = vitals(dir, &["export", "--host", h, "--metrics", "cpu", "--csv", "--since", "5m"]);
+        let o = bedside(dir, &["export", "--host", h, "--metrics", "cpu", "--csv", "--since", "5m"]);
         assert!(o.status.success(), "{h}: {}", text(&o));
     }
     let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
@@ -264,7 +264,7 @@ fn a_tokens_file_others_can_read_stops_the_daemon() {
     let dir = &s.0;
     let tokens = dir.join("tokens");
     std::fs::write(dir.join("config.toml"), format!("[api]\nlisten = [\"127.0.0.1:{}\"]\ntokens = \"{}\"\n", free_port(), tokens.display())).unwrap();
-    assert!(vitals(dir, &["token", "add", "laptop"]).status.success());
+    assert!(bedside(dir, &["token", "add", "laptop"]).status.success());
     std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).unwrap();
     let o = Command::new(BIN)
         .args(["daemon", "--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
@@ -275,5 +275,5 @@ fn a_tokens_file_others_can_read_stops_the_daemon() {
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     assert!(String::from_utf8_lossy(&o.stderr).contains("readable by others"), "{}", text(&o));
     // and `token` refuses to touch it
-    assert!(!vitals(dir, &["token", "list"]).status.success());
+    assert!(!bedside(dir, &["token", "list"]).status.success());
 }

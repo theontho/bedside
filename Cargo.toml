@@ -1,20 +1,20 @@
 [package]
-name = "vitals"
-version = "0.1.0"
+name = "bedside"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
-description = "A small native system monitor for Linux and macOS: a daemon with a columnar time-series store, a TUI and a read-only API"
-repository = "https://github.com/theontho/vitals"
-homepage = "https://github.com/theontho/vitals"
+description = "A top-style system monitor with history for Linux and macOS: a daemon with a columnar time-series store, a TUI, a fleet view and a read-only API"
+repository = "https://github.com/theontho/bedside"
+homepage = "https://github.com/theontho/bedside"
 readme = "README.md"
 keywords = ["system-monitor", "tui", "metrics", "daemon", "time-series"]
 categories = ["command-line-utilities", "os"]
-# not on crates.io yet: the crate name is undecided
-publish = false
+# only the Rust program: the frozen ports under testlangs/ stay out
+include = ["/src/**/*.rs", "/tests/**/*.rs", "/contrib/*", "/docs/*.md", "/README.md", "/INSTALL.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
 
 [[bin]]
-name = "vitals"
+name = "bedside"
 path = "src/main.rs"
 
 [dependencies]

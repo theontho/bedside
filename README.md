@@ -1,21 +1,27 @@
-# vitals
+# bedside
 
-![vitals in ten pane sizes at once: btop style, classic style and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
+A top-style system monitor that keeps history, formerly called **vitals**.
+Upgrading from vitals: `./install.sh --service` replaces the old service,
+the first run moves `~/.config/vitals` and `~/.local/state/vitals` to
+`bedside` (leaving links at the old paths, so `file:~/.config/vitals/...`
+tokens keep working), and `vitals` stays a link to `bedside`.
+
+![bedside in ten pane sizes at once: btop style, classic style and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
 
 A small native system monitor for Linux and macOS, written in Rust. Its
 only dependency is `libc`. It has three parts:
 
-- **`vitals daemon`** samples the machine every second (every 2 s on macOS)
+- **`bedside daemon`** samples the machine every second (every 2 s on macOS)
   and stores samples in a compact columnar time-series store. It keeps raw
   data for 30 days, 1-minute rollups for 2 years and 15-minute rollups for 10
   years, and serves a read-only API.
-- **`vitals`** is a terminal UI. It reads from the local daemon or a remote
+- **`bedside`** is a terminal UI. It reads from the local daemon or a remote
   one, and falls back to sampling by itself. It has a btop-style and a
   classic view, a fleet view, process and sensors boxes, history zoom
   (live/1h/1d/1w/1mo) with scrollback, a per-job view, and a power and cost
   line.
-- **`vitals show | tail | summary | jobs | agents | export | status | fsck | import-host-telemetry`**
-  report on the stored data; `vitals service enable` runs the daemon as a
+- **`bedside show | tail | summary | jobs | agents | export | status | fsck | import-host-telemetry`**
+  report on the stored data; `bedside service enable` runs the daemon as a
   user service.
 
 It also tracks [agent-coord](https://github.com/theontho/skill-dump) jobs
@@ -28,8 +34,8 @@ the disk IO and energy of children that exit between 2 s samples are
 undercounted (details in [docs/FORMAT.md](docs/FORMAT.md#job-files-jobs)).
 agent-coord is optional: without it (no `state.json` in `agent_coord_dir`)
 everything else works, the jobs view says "agent-coord not found on this
-host" and `vitals jobs` lists nothing. `jobs = false` in the config turns job
-tracking off; the jobs view and `vitals jobs` then say so.
+host" and `bedside jobs` lists nothing. `jobs = false` in the config turns job
+tracking off; the jobs view and `bedside jobs` then say so.
 
 It also follows the coding agents on the host: Claude Code, Codex, Pi
 (and oh-my-pi), GitHub Copilot CLI, Antigravity (`agy`) and OpenCode. From the session
@@ -37,12 +43,12 @@ logs each agent already writes (nothing needs a provider login or a web
 request) it records tokens per minute (input, output, cache read and write,
 reasoning) and an estimated cost as series (`tok.*`), active sessions
 (`ses.*`) and Codex's plan-limit use (`lim.*`), and keeps a per-day table by
-agent, model and repository. The `a` view and `vitals agents --live` list the
+agent, model and repository. The `a` view and `bedside agents --live` list the
 running sessions with their repository, model, state, CPU, memory and tokens.
 Logs are read incrementally (only appended bytes, newest first, at most
 `read_kib` per 5 s pass), so idle cost stays near zero. Credential files next
 to the logs are never opened. OpenCode keeps its sessions in SQLite
-(`~/.local/share/opencode/opencode.db`): vitals reads it read-only with the
+(`~/.local/share/opencode/opencode.db`): bedside reads it read-only with the
 `sqlite3` shell (part of macOS, and packaged on every Linux distribution; no
 library is linked in), in the background and only when the database changed,
 selecting token counts, cost, model, session directory and title, never
@@ -139,18 +145,19 @@ plug gives power measured at the wall.
 
 ### Download a release
 
-[Releases](https://github.com/theontho/vitals/releases) have a prebuilt
-`vitals` for macOS (Apple silicon and Intel) and Linux (x86_64 and arm64,
-glibc 2.35 or newer), as `vitals-<version>-<target>.tar.gz`, with a
-`SHA256SUMS` file. For example, on an Apple silicon Mac:
+[Releases](https://github.com/theontho/bedside/releases) have a prebuilt
+`bedside` for macOS (Apple silicon and Intel) and Linux (x86_64 and arm64,
+glibc 2.35 or newer), as `bedside-<version>-<target>.tar.gz`, with a
+`SHA256SUMS` file (0.1.0, from before the rename, is `vitals-0.1.0-<target>.tar.gz`
+with a `vitals` binary). For example, on an Apple silicon Mac:
 
 ```sh
-v=0.1.0 t=aarch64-apple-darwin
-curl -LO https://github.com/theontho/vitals/releases/download/v$v/vitals-$v-$t.tar.gz
-curl -LO https://github.com/theontho/vitals/releases/download/v$v/SHA256SUMS
+v=0.2.0 t=aarch64-apple-darwin
+curl -LO https://github.com/theontho/bedside/releases/download/v$v/bedside-$v-$t.tar.gz
+curl -LO https://github.com/theontho/bedside/releases/download/v$v/SHA256SUMS
 shasum -a 256 --ignore-missing -c SHA256SUMS     # Linux: sha256sum --ignore-missing -c SHA256SUMS
-tar -xzf vitals-$v-$t.tar.gz && cd vitals-$v-$t
-install -m 0755 vitals ~/.local/bin/vitals
+tar -xzf bedside-$v-$t.tar.gz && cd bedside-$v-$t
+install -m 0755 bedside ~/.local/bin/bedside
 ```
 
 Linux targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`;
@@ -163,13 +170,13 @@ INSTALL.md and `contrib/` with the service files; install one as described in
 Requires Rust 1.88 or newer. Development uses 1.96.1.
 
 ```sh
-./install.sh                     # cargo build --release, then ~/.local/bin/vitals
+./install.sh                     # cargo build --release, then ~/.local/bin/bedside
 ./install.sh --service           # also install and start the daemon as a user service
 cargo test                       # unit tests
 ```
 
 `install.sh [PREFIX]` installs into another prefix. By hand:
-`cargo build --release` and `install -m 0755 target/release/vitals ~/.local/bin/`.
+`cargo build --release` and `install -m 0755 target/release/bedside ~/.local/bin/`.
 
 Dependencies:
 
@@ -200,7 +207,7 @@ The daemon looks for the helper next to its own binary, then in
 
 ### Raspberry Pi
 
-On a Pi, vitals reads the SoC temperature, the CPU clock, the V3D GPU's
+On a Pi, bedside reads the SoC temperature, the CPU clock, the V3D GPU's
 utilization (kernel 6.8 or later) and the firmware's under-voltage alarm
 (`pi.uv`, also in the sensors panel). It names the CPU by its core
 (`Cortex-A72`) and reports the board model as `board`. Two things need
@@ -219,15 +226,15 @@ daemon user's own processes (hiding system daemons like `WindowServer` and
 `kernel_task`), and `/usr/bin/wdutil info` requires root for Wi-Fi PHY
 metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`).
 
-`vitals macos-helper` is an optional, narrow, read-only LaunchDaemon
-listening on `/var/run/vitals-helper.sock` (mode `0660`, verified via
+`bedside macos-helper` is an optional, narrow, read-only LaunchDaemon
+listening on `/var/run/bedside-helper.sock` (mode `0660`, verified via
 `getpeereid`). Print the LaunchDaemon plist and install commands with:
 
 ```sh
-vitals service helper-plist
+bedside service helper-plist
 ```
 
-When the helper is not installed or stopped, `vitals daemon` silently falls
+When the helper is not installed or stopped, `bedside daemon` silently falls
 back to its unprivileged macOS collectors.
 
 ### Running the daemon as a user service
@@ -235,26 +242,26 @@ back to its unprivileged macOS collectors.
 Running the daemon is opt-in per machine:
 
 ```sh
-vitals service enable     # install the unit or LaunchAgent, start it now and at login
-vitals service status     # loaded / running, and where the socket and data are
-vitals service disable    # stop it; it stays off across logins
-vitals service enable --dry-run   # print the steps only
+bedside service enable     # install the unit or LaunchAgent, start it now and at login
+bedside service status     # loaded / running, and where the socket and data are
+bedside service disable    # stop it; it stays off across logins
+bedside service enable --dry-run   # print the steps only
 ```
 
 `enable` points the service at the binary that ran it, so run it as
-`~/.local/bin/vitals service enable` after installing. `./install.sh
---service` installs and then runs `vitals service enable`; running
+`~/.local/bin/bedside service enable` after installing. `./install.sh
+--service` installs and then runs `bedside service enable`; running
 `./install.sh` again later updates the binary and, with `--service`,
 restarts the daemon on it. The files it installs (or copy them by hand):
 
-- Linux: [contrib/vitals.service](contrib/vitals.service) as
-  `~/.config/systemd/user/vitals.service`, then
-  `systemctl --user daemon-reload && systemctl --user enable --now vitals`.
-- macOS: [contrib/com.theontho.vitals.plist](contrib/com.theontho.vitals.plist)
-  as `~/Library/LaunchAgents/com.theontho.vitals.plist` with `@HOME@`
+- Linux: [contrib/bedside.service](contrib/bedside.service) as
+  `~/.config/systemd/user/bedside.service`, then
+  `systemctl --user daemon-reload && systemctl --user enable --now bedside`.
+- macOS: [contrib/com.theontho.bedside.plist](contrib/com.theontho.bedside.plist)
+  as `~/Library/LaunchAgents/com.theontho.bedside.plist` with `@HOME@`
   replaced by your home directory, then
-  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.vitals.plist`.
-  The log goes to `~/Library/Logs/vitals.log`.
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.bedside.plist`.
+  The log goes to `~/Library/Logs/bedside.log`.
 
 Only one daemon can use a data directory at a time; `<data>/lock` enforces
 this. For tests, use `--data DIR --socket PATH`.
@@ -262,28 +269,28 @@ this. For tests, use `--data DIR --socket PATH`.
 ## Usage
 
 ```
-vitals [--host NAME|ADDR]                    TUI (local daemon by default)
+bedside [--host NAME|ADDR]                    TUI (local daemon by default)
        [--style btop|classic] [--fleet] [--privacy 1|2] [--no-mouse]
        [--dump WxH | --dump-ansi WxH] [--zoom N] [--jobs | --agents]
        [--keys STR] [--scroll N]             one frame as text (with colours), then exit
-vitals --version
-vitals daemon [--data DIR] [--socket P]      collector + read-only API
-vitals status                                daemon, storage use per tier, projection
-vitals show [-n 30]                          the latest samples, one line each
-vitals tail [-n 10]                          the same, then follow new samples
-vitals summary --since 7d [--json]           avg/p5/p50/p95/max, time above thresholds,
+bedside --version
+bedside daemon [--data DIR] [--socket P]      collector + read-only API
+bedside status                                daemon, storage use per tier, projection
+bedside show [-n 30]                          the latest samples, one line each
+bedside tail [-n 10]                          the same, then follow new samples
+bedside summary --since 7d [--json]           avg/p5/p50/p95/max, time above thresholds,
                                              kWh, cost, idle floor and its yearly cost,
                                              cpu/load1/mem.used by local hour of day
-vitals jobs [--since 7d] [--by label|as|repo] [--json]
-vitals agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
-vitals agents --live [--json] [--privacy 1]  running coding-agent sessions
-vitals export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
-vitals fsck                                  verify every chunk (CRC and decode)
-vitals import-btop [--from PATH] [--theme T] import btop.conf + theme into config.toml
-vitals import-host-telemetry DIR             import the older Python collector's archives
-vitals service enable | disable | status | helper-plist
+bedside jobs [--since 7d] [--by label|as|repo] [--json]
+bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
+bedside agents --live [--json] [--privacy 1]  running coding-agent sessions
+bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
+bedside fsck                                  verify every chunk (CRC and decode)
+bedside import-btop [--from PATH] [--theme T] import btop.conf + theme into config.toml
+bedside import-host-telemetry DIR             import the older Python collector's archives
+bedside service enable | disable | status | helper-plist
                                              the daemon as a user service (opt-in)
-vitals macos-helper [--socket P] [--gid G]   optional read-only root helper (macOS)
+bedside macos-helper [--socket P] [--gid G]   optional read-only root helper (macOS)
 ```
 
 Every command also accepts `--config PATH`, `--data DIR` and `--socket PATH`.
@@ -297,7 +304,7 @@ Unknown options are rejected. The TUI needs a terminal; without one, use
 `show`, `tail`, `summary` and `export` read through the daemon (the local
 socket, or `--host`), which includes the current hour. Without a running
 daemon they read the data directory directly, the current hour from the
-write-ahead log, so right after a crash and reboot `vitals show` prints the
+write-ahead log, so right after a crash and reboot `bedside show` prints the
 last seconds before it. `show` prints:
 
 ```
@@ -318,26 +325,26 @@ When diagnosing slowness, crashes, thermal or memory pressure or power use
 on a host that runs the daemon, read what it recorded instead of sampling
 in a loop:
 
-- `vitals status`: is the daemon running, since when, how much is stored.
-- `vitals show -n 30`: the last 30 samples, for a quick look at what is
+- `bedside status`: is the daemon running, since when, how much is stored.
+- `bedside show -n 30`: the last 30 samples, for a quick look at what is
   happening now (or, after a crash, what happened just before it).
-- `vitals tail`: the same, then each new sample as it comes; for watching a
+- `bedside tail`: the same, then each new sample as it comes; for watching a
   job run. Stop it with Ctrl-C.
-- `vitals summary --since 24h --json`: per-series avg/p50/p95/max, % of
+- `bedside summary --since 24h --json`: per-series avg/p50/p95/max, % of
   time above thresholds, energy and cost, and cpu/load/memory by local hour,
   for "how has this machine been doing". Use `--since 7d` for longer
   patterns.
-- `vitals export --since 2h --metrics 'cpu,cpu.max,stall.*' --csv`: the
+- `bedside export --since 2h --metrics 'cpu,cpu.max,stall.*' --csv`: the
   raw series of a window, for a closer look at one incident (`--since` and
   `--until` take local times such as `2026-12-08 13:40`).
-- `vitals jobs --since 7d`: what each agent-coord job reserved and what it
+- `bedside jobs --since 7d`: what each agent-coord job reserved and what it
   used (cores, memory, energy), to size `--cores`/`--mem`.
-- `vitals agents --since 7d --by repo`: coding-agent tokens and estimated
-  cost per repository (or `--by kind|model|day`); `vitals agents --live`:
+- `bedside agents --since 7d --by repo`: coding-agent tokens and estimated
+  cost per repository (or `--by kind|model|day`); `bedside agents --live`:
   the sessions running now.
 
 Add `--host NAME` to ask another machine's daemon. Running the daemon is
-opt-in (`vitals service enable`); do not enable or disable it, change its
+opt-in (`bedside service enable`); do not enable or disable it, change its
 retention or delete its data unless asked.
 
 TUI keys:
@@ -389,21 +396,21 @@ page) and `--keys`, which also takes mouse reports, e.g.
 
 ### On a phone
 
-<img src="docs/phone.png" width="300" align="right" alt="vitals on an iPhone in the Rex app, portrait: the host page with CPU, memory, disks, network and power boxes stacked into one column">
+<img src="docs/phone.png" width="300" align="right" alt="bedside on an iPhone in the Rex app, portrait: the host page with CPU, memory, disks, network and power boxes stacked into one column">
 
 From a phone, run the TUI in a terminal app over ssh, or open a Rex
 session from the Rex phone app (e.g. one made by
 `tools/showcase.sh --phone`). In portrait the host page stacks its boxes
 into one column and becomes a page taller than the screen: swipe to scroll
 it, tap a footer hint to act on it, and tap a fleet card to open that host.
-The screenshot is `vitals --privacy 2` in the Rex iPhone app.
+The screenshot is `bedside --privacy 2` in the Rex iPhone app.
 
 <br clear="right">
 
 ### btop-style view
 
 The default view is modelled on [btop](https://github.com/aristocratos/btop).
-It keeps vitals' own panels and adds a process box and a sensors box. `b` switches to the
+It keeps bedside' own panels and adds a process box and a sensors box. `b` switches to the
 classic layout; so do `--style classic` and `style = "classic"` in the
 config.
 
@@ -459,10 +466,10 @@ The layout depends only on the terminal size, so values never move a box:
 - narrow panes stack the boxes, down to 16 columns;
 - under 40 columns each box keeps only its top rule.
 
-Colours and btop-view options live in vitals' own `~/.config/vitals/config.toml`
+Colours and btop-view options live in bedside' own `~/.config/bedside/config.toml`
 (`[btop]` and `[theme]` sections); the TUI never opens btop's files on startup.
 To import an existing `btop.conf` and its theme palette into `config.toml` once,
-run `vitals import-btop` (unsupported `btop.conf` keys are reported and skipped).
+run `bedside import-btop` (unsupported `btop.conf` keys are reported and skipped).
 
 Built-in palettes: `default` (btop's), `dark`, `light`, `dusk` and `mono`,
 plus `auto`, which follows the terminal: `default` on a dark background and
@@ -476,7 +483,7 @@ appearance instead. Otherwise it stays dark unless `COLORFGBG` says the
 background is light. Auto follows the terminal only with
 `theme_background = false` (**Theme bg** off in `?`), keeping the
 terminal's own background and text colour so only the accents change.
-With the theme background on, vitals paints every cell itself, so auto
+With the theme background on, bedside paints every cell itself, so auto
 stays on its dark side whatever the terminal does. `dark = "NAME"` and `light = "NAME"` under `[theme]` choose the
 preset for each side. Pick a palette live with **Theme** in the `?` options
 overlay or the touch menu (it cycles through `auto` and every preset); the
@@ -484,7 +491,7 @@ choice is saved as `preset = "NAME"` under `[theme]`. Colour keys under
 `[theme]` override the preset (a palette that matches no preset is saved
 colour by colour). On a light terminal, `light` with `theme_background = false`
 keeps the terminal's own background and draws dark text on it.
-`vitals import-btop --theme light` also accepts these names.
+`bedside import-btop --theme light` also accepts these names.
 Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
 256-colour palette is used.
 
@@ -526,7 +533,7 @@ footer shows it.
   sensor labels (`cpu 2`); the Tailscale traffic label in the net box
   reads `vpn`.
 
-Job labels are not masked. In the agents view and `vitals agents`, level 1
+Job labels are not masked. In the agents view and `bedside agents`, level 1
 and above hide repository paths, worktrees, branches and session titles; the
 client asks the daemon not to send them at all.
 
@@ -541,13 +548,13 @@ when a session exits; where that figure is higher than the estimate (it
 includes calls that leave no response in the log, such as titles and
 compaction), it replaces the estimate for that session and model, on the
 day of its last response. It is not a bill: subscriptions, discounts and
-batch pricing are not known to vitals. Models without a known price (and Copilot, whose
+batch pricing are not known to bedside. Models without a known price (and Copilot, whose
 log counts premium requests, not dollars) show no cost. Add or override
 prices in the config (`[agent_prices]`).
 
 ## Configuration
 
-`~/.config/vitals/config.toml` (every key is optional):
+`~/.config/bedside/config.toml` (every key is optional):
 
 ```toml
 price_per_kwh = 0.55          # enables cost figures
@@ -558,7 +565,7 @@ style = "btop"                # TUI look: "btop" (default) or "classic"
 mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
 mem_graphs = "merged"         # btop memory box: "merged" or "split"
 # [btop] and [theme] sections hold btop-view options and palette colours
-# directly (run `vitals import-btop` to populate them from btop.conf).
+# directly (run `bedside import-btop` to populate them from btop.conf).
 # [theme] preset = "light" picks a built-in palette (auto default dark light dusk mono);
 # auto (the default) follows the terminal's light or dark background.
 
@@ -584,7 +591,7 @@ proc_args = "local"           # process command lines: "local" (Unix socket only
 agent_details = "local"       # agent repos, paths and titles: "local" (Unix socket only), "all", "none"
 auth = "required"             # TCP clients: "required", "optional" or "off"; unset: required
                               # when the tokens file exists, else off (with a warning)
-tokens = "~/.config/vitals/tokens"   # client tokens (vitals token add NAME), mode 0600
+tokens = "~/.config/bedside/tokens"   # client tokens (bedside token add NAME), mode 0600
 
 [thresholds]                  # summary's "% time above"; names or globs, first match wins
 cpu = 90                      # (an exact name before any glob); unset series keep the
@@ -594,15 +601,15 @@ cpu = 90                      # (an exact name before any glob); unset series ke
 
 [hosts]                       # for the TUI (tab / fleet) and --host; port 7777 if none
 gpu-box = "100.64.0.2:7777"   # no token
-nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/vitals/keys/nas" }
+nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas" }
 
 [plug]                        # optional smart plug -> p.wall
 type = "shelly"               # shelly | shelly1 | tasmota
 url = "http://192.0.2.10"
 ```
 
-Data lives in `~/.local/state/vitals` (`data_dir` in the config, or
-`--data`), the socket is `$XDG_RUNTIME_DIR/vitals.sock` (else `sock` in the
+Data lives in `~/.local/state/bedside` (`data_dir` in the config, or
+`--data`), the socket is `$XDG_RUNTIME_DIR/bedside.sock` (else `sock` in the
 data dir), and TCP listeners and host addresses default to port 7777.
 
 The TCP API is read-only. It can require a per-client token (below);
@@ -622,23 +629,23 @@ encrypted). The Unix socket never needs a token. The wire format is in
 On the host running the daemon (here `nas`), for a client called `laptop`:
 
 ```sh
-vitals token add laptop       # appends to ~/.config/vitals/tokens (mode 0600)
+bedside token add laptop       # appends to ~/.config/bedside/tokens (mode 0600)
                               # and prints "laptop <64 hex digits>" once
-vitals token list             # names and fingerprints, never the secrets
-vitals token revoke laptop    # takes effect at once, also for open connections
+bedside token list             # names and fingerprints, never the secrets
+bedside token revoke laptop    # takes effect at once, also for open connections
 ```
 
 On the client, save the printed line in a file only you can read and name
 it in `[hosts]`:
 
 ```sh
-mkdir -p ~/.config/vitals/keys
-(umask 077; cat > ~/.config/vitals/keys/nas)   # paste "laptop <secret>", then Ctrl-D
+mkdir -p ~/.config/bedside/keys
+(umask 077; cat > ~/.config/bedside/keys/nas)   # paste "laptop <secret>", then Ctrl-D
 ```
 
 ```toml
 [hosts]
-nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/vitals/keys/nas" }
+nas = { addr = "nas.example.ts.net:7777", token = "file:~/.config/bedside/keys/nas" }
 ```
 
 `token` may also be `"env:VAR"` (the variable holds `NAME SECRET`). The
@@ -662,7 +669,7 @@ tokens file exists, so set it explicitly while upgrading:
    old and new clients both work; clients without a token are logged
    (`auth: serving a client without a token from …`, once a minute per
    address).
-2. On each daemon host, `vitals token add` one token per client host, and
+2. On each daemon host, `bedside token add` one token per client host, and
    put the key files and `token = "file:…"` entries on the clients.
 3. Watch the daemon logs until no unauthenticated clients appear, then set
    `auth = "required"` (or remove the line) and restart the daemons. An old
@@ -711,7 +718,7 @@ Measured on the machines it was developed on (details in
 - [docs/SHOOTOUT.md](docs/SHOOTOUT.md): the measured comparison of all
   eleven implementations, and why Rust was kept.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): post-shootout optimization
-  benchmarks and the 3-host `vitals` vs `btop` comparison.
+  benchmarks and the 3-host `bedside` vs `btop` comparison.
 - [parity/REPORT.md](parity/REPORT.md): the parity harness and its results.
 
 ## Other implementations
@@ -720,18 +727,18 @@ Measured on the machines it was developed on (details in
 the shootout: Zig (the former reference) and ports to C, C++, Odin, Go,
 Nim, Swift, Objective-C, Python and TypeScript. They are frozen: no new
 features and no parity upkeep, but they still build and their tests still
-pass. Only `vitals` is meant to be installed; the others are built and run
+pass. Only `bedside` is meant to be installed; the others are built and run
 from their own directories when needed. They share the on-disk format and
 wire protocol, so any TUI reads any daemon. Each defaults to its own config
 (`~/.config/vitals-<impl>/`), data (`~/.local/state/vitals-<impl>`) and
-socket, so it can run beside vitals.
+socket, so it can run beside bedside.
 
 In the shootout documents and the parity report, written before the
-rename, "vitals-rs" (the Rust port) is today's `vitals`, and "vitals (Zig)"
+rename, "vitals-rs" (the Rust port) is today's `bedside`, and "vitals (Zig)"
 there is today's `vitals-zig`.
 
 `parity/run.sh` compares any set of implementations against the first one,
-by default `vitals` against Zig, C, Odin, Nim and Swift, each taken from
+by default `bedside` against Zig, C, Odin, Nim and Swift, each taken from
 PATH or else from its build directory under testlangs/.
 
 The shootout tools in tools/ and tools/shootout/ ran every implementation
@@ -745,16 +752,16 @@ tools/wall.sh` passes arguments to every TUI. The monitor also runs alone
 in any terminal: `python3 tools/wall-mon.py`.
 
 `tools/showcase.sh` shows how one TUI adapts to its pane: a Rex tab
-"vitals showcase" with ten panes of deliberately different sizes and
+"bedside showcase" with ten panes of deliberately different sizes and
 views, each labelled with what it shows: a large btop style view, a
 classic style view, the fleet view, a small btop style and a small classic
 style pane, a tiny pane (unboxed CPU/RAM/GPU lines), a four-row fleet, a
 phone-shaped portrait pane, a narrow sidebar and a short strip across
 the bottom. Every pane runs with `--privacy 2`, so the tab can be
-screenshotted as is. `VITALS=vitals-zig tools/showcase.sh` shows another
+screenshotted as is. `BEDSIDE=vitals-zig tools/showcase.sh` shows another
 implementation; `tools/showcase.sh HOST` opens it in a Rex session on HOST.
-`tools/showcase.sh --phone [HOST]` opens a Rex session "vitals phone" for
-the Rex phone app (or any client) instead: tabs `vitals`, `fleet` and
+`tools/showcase.sh --phone [HOST]` opens a Rex session "bedside phone" for
+the Rex phone app (or any client) instead: tabs `bedside`, `fleet` and
 `classic`, one full-screen pane each, sized by whichever client shows them.
 
 ## History
@@ -764,7 +771,10 @@ The project started as a single-file Python monitor with no daemon, kept as
 installed as `vitals` until the Rust implementation took the name; it is
 now `vitals-legacy`. vitals was then written in Zig, ported to ten other
 languages, compared ([docs/SHOOTOUT.md](docs/SHOOTOUT.md)), and Rust was
-kept.
+kept. In December 2026, with 0.2.0, it was renamed bedside: "vitals" was
+taken on crates.io and by several other monitors. Wire-protocol details
+keep the old name (`impl=vitals`, `vitals-auth-v1`), so bedside and vitals
+hosts talk to each other.
 
 ## License
 

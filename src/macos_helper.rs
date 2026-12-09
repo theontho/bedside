@@ -1,8 +1,8 @@
-//! Optional macOS privileged read-only helper (`vitals macos-helper`),
+//! Optional macOS privileged read-only helper (`bedside macos-helper`),
 //! designed to run as an opt-in root LaunchDaemon alongside the unprivileged
-//! `vitals daemon` (same narrow pattern as Linux's `vitals-rapl`).
+//! `bedside daemon` (same narrow pattern as Linux's `vitals-rapl`).
 //!
-//! When running, the helper listens on `/var/run/vitals-helper.sock` (mode
+//! When running, the helper listens on `/var/run/bedside-helper.sock` (mode
 //! `0660`, verified via `getpeereid`) and serves only three read-only queries:
 //! - `V\n` -> version/health check (`ok 1\n\n`)
 //! - `P\n` -> all-UID process rusage snapshot (`proc_pid_rusage` v6/v4)
@@ -10,17 +10,26 @@
 //!   optional `KERN_PROCARGS2`) for up to 500 PIDs
 //! - `W\n` -> rate-limited Wi-Fi PHY snapshot from `/usr/bin/wdutil info`
 //!
-//! When the helper is not installed or unreachable, `vitals` falls back
+//! When the helper is not installed or unreachable, `bedside` falls back
 //! silently to its unprivileged macOS collectors.
 #![allow(dead_code)]
 use std::fmt::Write as _;
 
-pub const DEFAULT_SOCK: &str = "/var/run/vitals-helper.sock";
+pub const DEFAULT_SOCK: &str = "/var/run/bedside-helper.sock";
+/// The socket of a helper installed when bedside was called vitals.
+pub const LEGACY_SOCK: &str = "/var/run/vitals-helper.sock";
 pub const MAX_META_PIDS: usize = 500;
 
-/// Resolve the helper socket path (`VITALS_HELPER_SOCK` or `DEFAULT_SOCK`).
+/// Resolve the helper socket path: `BEDSIDE_HELPER_SOCK` (or the old
+/// `VITALS_HELPER_SOCK`), else `DEFAULT_SOCK`, or the socket of a helper
+/// installed under the old name while no new one is.
 pub fn socket_path() -> String {
-    crate::sys::getenv("VITALS_HELPER_SOCK").filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_SOCK.to_string())
+    let env = |k| crate::sys::getenv(k).filter(|s: &String| !s.is_empty());
+    if let Some(p) = env("BEDSIDE_HELPER_SOCK").or_else(|| env("VITALS_HELPER_SOCK")) {
+        return p;
+    }
+    let exists = |p: &str| std::path::Path::new(p).exists();
+    if !exists(DEFAULT_SOCK) && exists(LEGACY_SOCK) { LEGACY_SOCK.to_string() } else { DEFAULT_SOCK.to_string() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

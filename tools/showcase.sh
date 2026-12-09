@@ -1,19 +1,19 @@
 #!/bin/sh
-# Show how the vitals TUI adapts to its pane: one Rex tab with the same TUI in
+# Show how the bedside TUI adapts to its pane: one Rex tab with the same TUI in
 # ten panes of deliberately different sizes and shapes, and different views.
 #
-#   tools/showcase.sh             a new tab "vitals showcase" in your Rex
+#   tools/showcase.sh             a new tab "bedside showcase" in your Rex
 #                                 session, on this machine
 #   tools/showcase.sh HOST        a new Rex session on HOST, a host from
 #                                 `rex hosts` (for example gpu-box); every
 #                                 TUI runs on HOST
 #   tools/showcase.sh --phone [HOST]
-#                                 a new Rex session "vitals phone" for a phone
-#                                 (or any client) to open: tabs "vitals"
+#                                 a new Rex session "bedside phone" for a phone
+#                                 (or any client) to open: tabs "bedside"
 #                                 (host page), "fleet" and "classic", each one
 #                                 full-screen pane that takes the size of
 #                                 whichever client shows it
-#   VITALS=vitals-zig tools/showcase.sh  another port (default vitals)
+#   BEDSIDE=vitals-zig tools/showcase.sh  another port (default bedside)
 #
 # Every pane runs with --privacy 2 (no host, hardware or program names), so
 # the tab is safe to screenshot. Each pane is labelled with what it shows,
@@ -24,7 +24,7 @@ if [ "${1:-}" = --phone ]; then phone=1; shift; fi
 host=${1:-}
 bin=${VITALS:-vitals}
 case $bin in
-  *[!A-Za-z0-9._-]*|'') echo "showcase: bad VITALS name: $bin" >&2; exit 2 ;;
+  *[!A-Za-z0-9._-]*|'') echo "showcase: bad BEDSIDE name: $bin" >&2; exit 2 ;;
 esac
 
 if [ -n "$host" ]; then
@@ -44,18 +44,18 @@ pane() { # pane TARGET DIRECTION RATIO LABEL ARGS...
 if [ -n "$phone" ]; then
   # No fixed size: a session no client has claimed takes the size of the
   # client that shows it, so the phone app gets a phone-shaped TUI.
-  title="vitals phone"
+  title="bedside phone"
   if rex ls --json | jq -e --arg t "$title" '.sessions[] | select(.label == $t)' >/dev/null; then
     echo "showcase: a session \"$title\" is already open${host:+ on $host}" >&2; exit 1
   fi
-  s=$(rex new "$title" --window vitals --json -- sh -c "$(cmd)" | jq -er .session_id)
+  s=$(rex new "$title" --window bedside --json -- sh -c "$(cmd)" | jq -er .session_id)
   rex window new fleet -s "$s" --focus=false --json -- sh -c "$(cmd --fleet)" >/dev/null
   rex window new classic -s "$s" --focus=false --json -- sh -c "$(cmd --style classic)" >/dev/null
-  echo "opened: session $title${host:+ on $host} (tabs vitals, fleet, classic)"
+  echo "opened: session $title${host:+ on $host} (tabs bedside, fleet, classic)"
   exit 0
 fi
 
-title="vitals showcase"
+title="bedside showcase"
 if [ -n "$host" ]; then
   a=$(rex new "$title" --window "$title" --json -- sh -c "$(cmd)" | new_id)
 else

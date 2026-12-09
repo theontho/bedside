@@ -19,7 +19,7 @@ pub fn now_ns() -> i128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
 }
 
-/// CLOCK_MONOTONIC in nanoseconds (time since boot, as in vitals): large from
+/// CLOCK_MONOTONIC in nanoseconds (time since boot, as in bedside): large from
 /// the first call, so "last run at 0" means "due now" for periodic work.
 pub fn mono_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
@@ -403,7 +403,7 @@ impl std::hash::BuildHasher for FastBuildHasher {
 }
 
 /// Prefix for messages on stderr.
-pub const PROG: &str = "vitals";
+pub const PROG: &str = "bedside";
 
 /// A float formatted as the Zig twin does with a precision (`{:.1}`): the
 /// shortest round-trip decimal rounded half up, so 1.25 shows as 1.3 and
