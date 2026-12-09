@@ -261,6 +261,9 @@ pub struct Mac {
     smc_tcur: usize,
     smc_rcur: usize,
     bk: BattKeys,
+    helper: crate::macos_helper::Client,
+    wifi_ids: Option<[u32; 3]>,
+    wifi_last: [Option<f64>; 3],
 }
 
 // SAFETY: the raw pointers are CF/IOReport/IOHID objects owned by this value and
@@ -441,6 +444,9 @@ impl Mac {
                 watts: d::cfstr("Watts"),
                 temp: d::cfstr("Temperature"),
             },
+            helper: crate::macos_helper::Client::default_path(),
+            wifi_ids: None,
+            wifi_last: [None; 3],
         };
         m.ior = m.init_ioreport();
         m.temps = m.init_temps();
@@ -752,6 +758,18 @@ impl Mac {
             self.read_temps();
             self.read_fans();
             self.read_battery_slow();
+            self.read_wifi_slow(reg);
+        }
+        if let Some(ids) = self.wifi_ids {
+            if let Some(v) = self.wifi_last[0] {
+                s.set(ids[0], v.round() as i64);
+            }
+            if let Some(v) = self.wifi_last[1] {
+                s.set(ids[1], v.round() as i64);
+            }
+            if let Some(v) = self.wifi_last[2] {
+                s.set_f(ids[2], 10, v);
+            }
         }
         if let Some(pct) = self.batt_pct_last {
             s.set_f(self.id.batt, 1, pct);
@@ -1299,6 +1317,21 @@ impl Mac {
         }
     }
 
+    fn read_wifi_slow(&mut self, reg: &mut Registry) {
+        let Some(w) = self.helper.wifi() else {
+            self.wifi_last = [None; 3];
+            return;
+        };
+        if w.rssi.is_some() || w.noise.is_some() || w.tx_rate.is_some() {
+            if self.wifi_ids.is_none() {
+                self.wifi_ids = Some([reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1), reg.add("wifi.rate", 10)]);
+            }
+            self.wifi_last = [w.rssi.map(f64::from), w.noise.map(f64::from), w.tx_rate];
+        } else {
+            self.wifi_last = [None; 3];
+        }
+    }
+
     fn read_temps(&mut self) {
         let Some(t) = &self.temps else { return };
         let mut sum = [0f64; 4];
@@ -1392,6 +1425,9 @@ impl Mac {
         }
         if self.smc.is_some() || self.batt != 0 {
             out.push_str("sensors=1\n");
+        }
+        if self.helper.is_active() || crate::macos_helper::probe_default() {
+            out.push_str("helper=1\n");
         }
     }
 

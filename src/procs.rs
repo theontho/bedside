@@ -51,6 +51,9 @@ impl Key {
 #[derive(Clone, Default, Debug)]
 pub struct Proc {
     pub pid: i32,
+    pub ppid: i32,
+    pub state: char,
+    pub threads: u32,
     /// % of one core
     pub cpu: Option<f32>,
     /// bytes (Linux RSS, macOS phys_footprint)
@@ -300,6 +303,9 @@ pub struct Header {
 #[derive(Clone, Default, Debug)]
 pub struct Row {
     pub pid: i32,
+    pub ppid: i32,
+    pub state: char,
+    pub threads: u32,
     pub user: String,
     pub cpu: Option<f64>,
     pub mem: Option<f64>,
@@ -369,7 +375,10 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
         let watts = opt_num(next());
         let name = next().to_string();
         let args = next().to_string();
-        rows.push(Row { pid, user, cpu, mem, rd, wr, rx, tx, watts, name, args });
+        let ppid = next().parse::<i32>().unwrap_or(0);
+        let state = next().chars().next().filter(|&c| c != '-').unwrap_or('\0');
+        let threads = next().parse::<u32>().unwrap_or(0);
+        rows.push(Row { pid, ppid, state, threads, user, cpu, mem, rd, wr, rx, tx, watts, name, args });
     }
     (hdr, rows)
 }
@@ -410,7 +419,14 @@ pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str) {
     field(out, &p.name);
     out.push('\t');
     field(out, args);
-    out.push('\n');
+    out.push('\t');
+    let _ = write!(out, "{}\t", p.ppid);
+    if p.state != '\0' {
+        out.push(p.state);
+    } else {
+        out.push('-');
+    }
+    let _ = writeln!(out, "\t{}", p.threads);
 }
 
 // ---------------------------------------------------------------- users
@@ -519,6 +535,8 @@ impl PowerMean {
 struct ProcMeta {
     start: u64,
     epoch: u32,
+    ppid: i32,
+    state: char,
     name: String,
     user: String,
     args: Option<String>,
@@ -556,6 +574,8 @@ pub struct Scanner {
     v6_ok: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     args_buf: Vec<u8>,
+    #[cfg(target_os = "macos")]
+    helper: crate::macos_helper::Client,
     // network (macOS nettop), on demand
     net_until_ns: u64,
     net_last_ns: u64,
@@ -599,6 +619,8 @@ impl Scanner {
             tb: (1, 1),
             v6_ok: false,
             args_buf: Vec::new(),
+            #[cfg(target_os = "macos")]
+            helper: crate::macos_helper::Client::default_path(),
             net_until_ns: 0,
             net_last_ns: 0,
             net_prev: HashMap::default(),
@@ -799,7 +821,8 @@ impl Scanner {
                 }
                 continue;
             };
-            let mut p = Proc { pid, mem: Some(st.rss_pages * self.page), ..Default::default() };
+            let state = if st.state.is_ascii_graphic() { st.state as char } else { '\0' };
+            let mut p = Proc { pid, ppid: st.ppid, state, threads: st.threads, mem: Some(st.rss_pages * self.page), ..Default::default() };
             p.set_name(st.comm);
             let same = old.is_some_and(|o| o.start == st.start);
             let mut np = Prev { start: st.start, cpu: st.ticks, stat_fd: fd, ..Default::default() };
@@ -866,7 +889,22 @@ impl Scanner {
     }
 
     #[cfg(target_os = "macos")]
+    #[cfg(test)]
+    pub fn new_with_helper(sock: String) -> Scanner {
+        let mut s = Self::new();
+        s.helper = crate::macos_helper::Client::new(sock);
+        s
+    }
+
+    #[cfg(target_os = "macos")]
     fn scan_mac(&mut self, dt: f64) {
+        if let Some((rows, unreadable)) = self.helper.procs() {
+            self.unreadable = unreadable;
+            for r in rows {
+                self.push_mac_proc(dt, r.pid, r.start, r.cpu_ns, r.mem, r.rd, r.wr, r.energy_nj);
+            }
+            return;
+        }
         use crate::collect::darwin as d;
         let mut pids = std::mem::take(&mut self.pids);
         // SAFETY: RusageV6 is plain old data.
@@ -899,23 +937,29 @@ impl Scanner {
             } else {
                 None
             };
-            let mut p = Proc { pid, mem: Some(f[7]), ..Default::default() };
-            let np = Prev { start: f[8], cpu: cpu_ns, rd: Some(f[16]), wr: Some(f[17]), energy, io_denied: false, stat_fd: -1 };
-            if let Some(old) = self.prev.get(&pid)
-                && old.start == np.start
-                && dt > 0.0
-            {
-                p.cpu = Some((cpu_ns.saturating_sub(old.cpu) as f64 / 1e9 / dt * 100.0) as f32);
-                p.rd = Some(f[16].saturating_sub(old.rd.unwrap_or(0)) as f64 / dt);
-                p.wr = Some(f[17].saturating_sub(old.wr.unwrap_or(0)) as f64 / dt);
-                if let (Some(e), Some(e0)) = (energy, old.energy) {
-                    p.watts = Some((e.saturating_sub(e0) as f64 / 1e9 / dt) as f32);
-                }
-            }
-            self.next.insert(pid, np);
-            self.list.push(p);
+            self.push_mac_proc(dt, pid, f[8], cpu_ns, f[7], f[16], f[17], energy);
         }
         self.pids = pids;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::too_many_arguments)]
+    fn push_mac_proc(&mut self, dt: f64, pid: i32, start: u64, cpu_ns: u64, mem: u64, rd: u64, wr: u64, energy: Option<u64>) {
+        let mut p = Proc { pid, mem: Some(mem), ..Default::default() };
+        let np = Prev { start, cpu: cpu_ns, rd: Some(rd), wr: Some(wr), energy, io_denied: false, stat_fd: -1 };
+        if let Some(old) = self.prev.get(&pid)
+            && old.start == np.start
+            && dt > 0.0
+        {
+            p.cpu = Some((cpu_ns.saturating_sub(old.cpu) as f64 / 1e9 / dt * 100.0) as f32);
+            p.rd = Some(rd.saturating_sub(old.rd.unwrap_or(0)) as f64 / dt);
+            p.wr = Some(wr.saturating_sub(old.wr.unwrap_or(0)) as f64 / dt);
+            if let (Some(e), Some(e0)) = (energy, old.energy) {
+                p.watts = Some((e.saturating_sub(e0) as f64 / 1e9 / dt) as f32);
+            }
+        }
+        self.next.insert(pid, np);
+        self.list.push(p);
     }
 
     /// Per-process network bytes from one run of nettop (macOS). Its
@@ -969,6 +1013,26 @@ impl Scanner {
             self.period_ns / 1_000_000_000
         );
         let top = top_n(&self.list, o.key, o.n.min(500));
+        #[cfg(target_os = "macos")]
+        let helper_meta: HashMap<i32, crate::macos_helper::MetaRow, sys::FastBuildHasher> = if self.helper.is_active() {
+            let missed: Vec<i32> = top
+                .iter()
+                .filter_map(|&i| {
+                    let pid = self.list[i].pid;
+                    let start = self.prev.get(&pid).map_or(0, |v| v.start);
+                    let ttl = 8 + (pid as u32 % 5);
+                    let hit = start != 0 && self.meta.get(&pid).is_some_and(|m| m.start == start && self.scan_gen.wrapping_sub(m.epoch) < ttl && (!o.args || m.args.is_some()));
+                    (!hit).then_some(pid)
+                })
+                .collect();
+            if missed.is_empty() {
+                HashMap::default()
+            } else {
+                self.helper.meta(&missed, o.args).unwrap_or_default().into_iter().map(|r| (r.pid, r)).collect()
+            }
+        } else {
+            HashMap::default()
+        };
         for i in top {
             let pid = self.list[i].pid;
             let start = self.prev.get(&pid).map_or(0, |v| v.start);
@@ -983,8 +1047,16 @@ impl Scanner {
             if hit {
                 let m = &self.meta[&pid];
                 #[cfg(target_os = "macos")]
-                if self.list[i].name.is_empty() && !m.name.is_empty() {
-                    self.list[i].set_name(m.name.as_bytes());
+                {
+                    if self.list[i].name.is_empty() && !m.name.is_empty() {
+                        self.list[i].set_name(m.name.as_bytes());
+                    }
+                    if self.list[i].ppid == 0 {
+                        self.list[i].ppid = m.ppid;
+                    }
+                    if self.list[i].state == '\0' {
+                        self.list[i].state = m.state;
+                    }
                 }
                 let args = if o.args { m.args.as_deref().unwrap_or("") } else { "" };
                 write_row(out, &self.list[i], &m.user, args);
@@ -1011,35 +1083,56 @@ impl Scanner {
             }
             #[cfg(target_os = "macos")]
             {
-                use crate::collect::darwin as d;
-                let mut nb = [0u8; 64];
-                // SAFETY: nb is a valid buffer of the given size.
-                let k = unsafe { d::proc_name(pid, nb.as_mut_ptr() as *mut libc::c_void, nb.len() as u32) };
-                if k > 0 {
-                    self.list[i].set_name(&nb[..k as usize]);
-                }
-                let mut si = d::BsdShortInfo::default();
-                let sz = std::mem::size_of::<d::BsdShortInfo>() as i32;
-                // SAFETY: si is a proc_bsdshortinfo-sized buffer.
-                if unsafe { d::proc_pidinfo(pid, 13, 0, &mut si as *mut _ as *mut libc::c_void, sz) } == sz {
-                    user = self.users.name(si.uid).to_string();
-                    if self.list[i].name.is_empty() {
-                        let end = si.comm.iter().position(|&b| b == 0).unwrap_or(16);
-                        let comm = si.comm;
-                        self.list[i].set_name(&comm[..end]);
+                if let Some(hm) = helper_meta.get(&pid) {
+                    if !hm.name.is_empty() {
+                        self.list[i].set_name(hm.name.as_bytes());
                     }
-                }
-                if o.args {
-                    // the argument area includes the environment: it can be
-                    // far over a page, and a short buffer fails the call
-                    if self.args_buf.is_empty() {
-                        self.args_buf = vec![0u8; 256 * 1024];
+                    self.list[i].ppid = hm.ppid;
+                    self.list[i].state = hm.state;
+                    user = self.users.name(hm.uid).to_string();
+                    if o.args {
+                        args = hm.args.clone();
                     }
-                    let mut len = self.args_buf.len();
-                    let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
-                    // SAFETY: args_buf holds len bytes; mib has 3 entries.
-                    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, self.args_buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } == 0 {
-                        args = proc_args2(&self.args_buf[..len], 512);
+                } else {
+                    use crate::collect::darwin as d;
+                    let mut nb = [0u8; 64];
+                    // SAFETY: nb is a valid buffer of the given size.
+                    let k = unsafe { d::proc_name(pid, nb.as_mut_ptr() as *mut libc::c_void, nb.len() as u32) };
+                    if k > 0 {
+                        self.list[i].set_name(&nb[..k as usize]);
+                    }
+                    let mut si = d::BsdShortInfo::default();
+                    let sz = std::mem::size_of::<d::BsdShortInfo>() as i32;
+                    // SAFETY: si is a proc_bsdshortinfo-sized buffer.
+                    if unsafe { d::proc_pidinfo(pid, 13, 0, &mut si as *mut _ as *mut libc::c_void, sz) } == sz {
+                        user = self.users.name(si.uid).to_string();
+                        self.list[i].ppid = si.ppid as i32;
+                        self.list[i].state = match si.status {
+                            1 => 'I',
+                            2 => 'R',
+                            3 => 'S',
+                            4 => 'T',
+                            5 => 'Z',
+                            _ => '\0',
+                        };
+                        if self.list[i].name.is_empty() {
+                            let end = si.comm.iter().position(|&b| b == 0).unwrap_or(16);
+                            let comm = si.comm;
+                            self.list[i].set_name(&comm[..end]);
+                        }
+                    }
+                    if o.args {
+                        // the argument area includes the environment: it can be
+                        // far over a page, and a short buffer fails the call
+                        if self.args_buf.is_empty() {
+                            self.args_buf = vec![0u8; 256 * 1024];
+                        }
+                        let mut len = self.args_buf.len();
+                        let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
+                        // SAFETY: args_buf holds len bytes; mib has 3 entries.
+                        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, self.args_buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } == 0 {
+                            args = proc_args2(&self.args_buf[..len], 512);
+                        }
                     }
                 }
             }
@@ -1050,6 +1143,8 @@ impl Scanner {
                     ProcMeta {
                         start,
                         epoch: self.scan_gen,
+                        ppid: self.list[i].ppid,
+                        state: self.list[i].state,
                         name: self.list[i].name.clone(),
                         user,
                         args: if o.args { Some(args) } else { None },
@@ -1407,5 +1502,42 @@ mod tests {
         assert_eq!(s.period_now(), PERIOD_SMALL_NS);
         drop(s);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_scanner_uses_helper_socket_when_available() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = crate::store::TmpDir::new("phlp");
+        let sock = dir.0.join("h.sock").to_string_lossy().into_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let sock_bg = sock.clone();
+        // SAFETY: getuid cannot fail.
+        let uid = unsafe { libc::getuid() };
+        let h = std::thread::spawn(move || {
+            let _ = crate::macos_helper::serve(&sock_bg, Some(uid), None, Some(&stop_bg));
+        });
+        for _ in 0..40 {
+            if crate::macos_helper::probe_path(&sock) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let mut sc = Scanner::new_with_helper(sock);
+        sc.scan(1_000_000_000, None);
+        sc.scan(3_000_000_000, None);
+        assert!(sc.helper.is_active());
+        let mut out = String::new();
+        sc.write(&mut out, Opts { key: Key::Mem, n: 20, args: true });
+        let (_hdr, rows) = parse(out.as_bytes(), 20);
+        assert!(!rows.is_empty());
+        assert!(rows.iter().any(|r| !r.name.is_empty() && !r.user.is_empty()));
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = h.join();
     }
 }
