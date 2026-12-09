@@ -271,10 +271,11 @@ impl PanelState {
                 return false;
             }
             if self.key == key {
-                // pressing the active sort key again flips direction only via `v`,
-                // keeping existing sort-key clicks idempotent
+                self.reverse = !self.reverse;
+            } else {
+                self.key = key;
+                self.reverse = false;
             }
-            self.key = key;
             self.scroll = 0;
             self.p_req_ns = 0;
             return true;
@@ -1231,6 +1232,20 @@ mod tests {
         let mut info = Info::default();
         info.set(b"host=x\nprocs=cpu,mem,disk,energy\n");
         let mut st = PanelState::new();
+        assert!(st.on_key(b'm', &info));
+        assert_eq!(st.key, Key::Mem);
+        assert!(!st.reverse);
+        // Pressing/tapping the active sort key again flips sort order
+        assert!(st.on_key(b'm', &info));
+        assert!(st.reverse);
+        assert!(st.on_key(b'm', &info));
+        assert!(!st.reverse);
+        assert!(st.on_key(b'm', &info));
+        assert!(st.reverse);
+        // Switching to a different sort key resets to descending
+        assert!(st.on_key(b'c', &info));
+        assert_eq!(st.key, Key::Cpu);
+        assert!(!st.reverse);
         assert!(st.on_key(b'm', &info));
         assert_eq!(st.key, Key::Mem);
         assert!(!st.on_key(b'n', &info)); // no per-process network here
