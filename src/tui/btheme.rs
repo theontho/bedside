@@ -227,8 +227,13 @@ impl Default for Auto {
 }
 
 impl Auto {
+    /// The palette for one side. The background, text and title colours are
+    /// the terminal's own (unless set under `[theme]`), as most programs
+    /// draw: a wrong guess at light or dark then only changes the accents
+    /// and never leaves pale text on a light screen or a painted black one.
     pub fn theme(&self, light: bool) -> Theme {
         let mut t = preset(if light { self.light } else { self.dark }).unwrap_or(DEFAULT_THEME);
+        (t.main_bg, t.main_fg, t.title) = (Ink::Default, Ink::Default, Ink::Default);
         apply_entries(&mut t, &self.overrides);
         t
     }
@@ -1176,7 +1181,7 @@ mod tests {
         assert_eq!(t.main_bg, DUSK_THEME.main_bg);
         assert_eq!(preset_of(&t), None);
         let none: [(&str, &str); 0] = [];
-        assert_eq!(resolve_theme(&none), DEFAULT_THEME);
+        assert_eq!(resolve_theme(&none), Auto::default().theme(false));
         assert_eq!(resolve_theme(&[("preset", "missing")]), DEFAULT_THEME);
     }
 
@@ -1239,20 +1244,28 @@ mod tests {
         assert!(resolve_auto(&cfg.theme_entries).unwrap().overrides.len() > 30);
         let a = resolve_auto(&[("preset", "auto"), ("dark", "dusk"), ("light", "mono"), ("hi_fg", "#010203")]).unwrap();
         assert_eq!((a.dark, a.light), ("dusk", "mono"));
-        assert_eq!(a.theme(false).main_bg, DUSK_THEME.main_bg);
-        assert_eq!(a.theme(true).main_bg, MONO_THEME.main_bg);
+        assert_eq!(a.theme(false).cpu, DUSK_THEME.cpu);
+        assert_eq!(a.theme(true).cpu, MONO_THEME.cpu);
         assert_eq!(a.theme(true).hi_fg, Ink::rgb(1, 2, 3));
 
+        // the terminal's own background and text, the side's accents
+        let d = Auto::default().theme(false);
+        assert_eq!((d.main_bg, d.main_fg, d.title), (Ink::Default, Ink::Default, Ink::Default));
+        assert_eq!((d.cpu, d.div_line), (DEFAULT_THEME.cpu, DEFAULT_THEME.div_line));
+        let l = Auto::default().theme(true);
+        assert_eq!((l.main_bg, l.cpu), (Ink::Default, LIGHT_THEME.cpu));
+        let o = resolve_auto(&[("preset", "auto"), ("main_bg", "#101010")]).unwrap().theme(true);
+        assert_eq!(o.main_bg, Ink::rgb(16, 16, 16), "an explicit background still applies");
+
         let saved = cur();
-        apply_config(opts(), text_opts(), &[]);
         LIGHT.with(|l| l.set(false));
         apply_config(opts(), text_opts(), &[]);
-        assert_eq!(cur(), DEFAULT_THEME);
+        assert_eq!(cur(), d);
         assert!(set_light(true));
-        assert_eq!((cur(), theme_name()), (LIGHT_THEME, "auto (light)"));
+        assert_eq!((cur(), theme_name()), (l, "auto (light)"));
         assert!(!set_light(true), "no change, no redraw");
         assert!(set_light(false));
-        assert_eq!(cur(), DEFAULT_THEME);
+        assert_eq!(cur(), d);
         // a fixed preset ignores the terminal
         apply_config(opts(), text_opts(), &[("preset".to_string(), "dusk".to_string())]);
         assert!(!set_light(true));
