@@ -13,6 +13,7 @@ mod import;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
 mod json;
+mod macos_helper;
 mod plug;
 mod procs;
 mod proto;
@@ -53,8 +54,9 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
        vitals token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        vitals import-btop [--from PATH] [--theme NAME]   import btop.conf + theme into config.toml
        vitals import-host-telemetry DIR                  import host-telemetry archives
-       vitals service enable | disable | status [--dry-run]
+       vitals service enable | disable | status | helper-plist [--dry-run]
                                                        run the daemon as a user service (opt-in)
+       vitals macos-helper [--socket PATH] [--gid GID] optional read-only root helper (macOS)
 ";
 
 /// Command-line options: `--name value` or `--name=value` anywhere.
@@ -79,9 +81,9 @@ impl Args {
     }
 }
 
-const WITH_VALUE: [&str; 22] = [
-    "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
-    "--theme", "--privacy", "--scroll", "--until", "--zoom", "-n", "--token",
+const WITH_VALUE: [&str; 24] = [
+    "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
+    "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
 ];
 const FLAGS: [&str; 9] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live"];
 
@@ -144,6 +146,14 @@ fn main() {
     let cmd = pos.first().map_or("tui", |c| c.as_str());
     if cmd == "import-btop" {
         if let Err(e) = tui::btheme::import_btop(args.opt("--from"), args.opt("--theme"), args.opt("--config"), args.flag("--dry-run")) {
+            fail(e);
+        }
+        return;
+    }
+    if cmd == "macos-helper" {
+        let uid = args.opt("--uid").and_then(|v| v.parse::<u32>().ok());
+        let gid = args.opt("--gid").and_then(|v| v.parse::<u32>().ok());
+        if let Err(e) = macos_helper::run(args.opt("--socket"), uid, gid) {
             fail(e);
         }
         return;

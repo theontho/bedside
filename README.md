@@ -197,6 +197,24 @@ sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl
 The daemon looks for the helper next to its own binary, then in
 `/usr/local/bin`. Without the helper, power figures cover the GPUs only.
 
+### All-UID processes and Wi-Fi PHY on macOS (optional)
+
+Without root, macOS restricts `proc_pid_rusage` and `KERN_PROCARGS2` to the
+daemon user's own processes (hiding system daemons like `WindowServer` and
+`kernel_task`), and `/usr/bin/wdutil info` requires root for Wi-Fi PHY
+metrics (`wifi.rssi`, `wifi.noise`, `wifi.rate`).
+
+`vitals macos-helper` is an optional, narrow, read-only LaunchDaemon
+listening on `/var/run/vitals-helper.sock` (mode `0660`, verified via
+`getpeereid`). Print the LaunchDaemon plist and install commands with:
+
+```sh
+vitals service helper-plist
+```
+
+When the helper is not installed or stopped, `vitals daemon` silently falls
+back to its unprivileged macOS collectors.
+
 ### Running the daemon as a user service
 
 Running the daemon is opt-in per machine:
@@ -246,8 +264,11 @@ vitals agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
 vitals agents --live [--json] [--privacy 1]  running coding-agent sessions
 vitals export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 vitals fsck                                  verify every chunk (CRC and decode)
+vitals import-btop [--from PATH] [--theme T] import btop.conf + theme into config.toml
 vitals import-host-telemetry DIR             import the older Python collector's archives
-vitals service enable | disable | status     the daemon as a user service (opt-in)
+vitals service enable | disable | status | helper-plist
+                                             the daemon as a user service (opt-in)
+vitals macos-helper [--socket P] [--gid G]   optional read-only root helper (macOS)
 ```
 
 Every command also accepts `--config PATH`, `--data DIR` and `--socket PATH`.

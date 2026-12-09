@@ -19,8 +19,10 @@ use std::process::Command;
 
 pub const UNIT: &str = "vitals.service";
 pub const LABEL: &str = "com.theontho.vitals";
+pub const HELPER_LABEL: &str = "com.theontho.vitals-helper";
 const SYSTEMD_UNIT: &str = include_str!("../contrib/vitals.service");
 const PLIST: &str = include_str!("../contrib/com.theontho.vitals.plist");
+const HELPER_PLIST: &str = include_str!("../contrib/com.theontho.vitals-helper.plist");
 
 #[derive(Debug, PartialEq)]
 enum Step {
@@ -62,6 +64,11 @@ fn render_unit(bin: &str) -> String {
 fn render_plist(bin: &str, home: &str) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     PLIST.replace("@HOME@/.local/bin/vitals", &esc(bin)).replace("@HOME@", &esc(home))
+}
+
+fn render_helper_plist(bin: &str, gid: u32) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    HELPER_PLIST.replace("@BIN@", &esc(bin)).replace("@GID@", &gid.to_string())
 }
 
 fn plan(env: &Env, verb: &str) -> Option<Vec<Step>> {
@@ -176,6 +183,15 @@ fn status(env: &Env, cfg: &Config) -> io::Result<()> {
             let file = Path::new(&env.home).join(format!("Library/LaunchAgents/{LABEL}.plist"));
             let installed = if file.exists() { "installed" } else { "not installed" };
             println!("{LABEL}: {state} ({installed})");
+            #[cfg(target_os = "macos")]
+            {
+                let hsock = crate::macos_helper::socket_path();
+                if crate::macos_helper::probe_path(&hsock) {
+                    println!("{HELPER_LABEL}: active ({hsock})");
+                } else {
+                    println!("{HELPER_LABEL}: not running (optional; 'vitals service helper-plist' for setup)");
+                }
+            }
         }
     }
     println!("socket {}  ·  data {}  (vitals status for the daemon's view)", cfg.socket, cfg.data_dir.display());
@@ -206,8 +222,23 @@ pub fn run(cfg: &Config, verb: Option<&str>, dry_run: bool) -> io::Result<()> {
     if verb == "status" {
         return status(&env, cfg);
     }
+    if verb == "helper-plist" {
+        // SAFETY: getgid cannot fail.
+        let gid = unsafe { libc::getgid() };
+        let plist = render_helper_plist(&env.bin, gid);
+        print!("{plist}");
+        eprintln!("\n# Optional macOS root helper install (read-only socket /var/run/vitals-helper.sock):");
+        eprintln!("#   vitals service helper-plist | sudo tee /Library/LaunchDaemons/{HELPER_LABEL}.plist >/dev/null");
+        eprintln!("#   sudo chown root:wheel /Library/LaunchDaemons/{HELPER_LABEL}.plist");
+        eprintln!("#   sudo chmod 644 /Library/LaunchDaemons/{HELPER_LABEL}.plist");
+        eprintln!("#   sudo launchctl bootstrap system /Library/LaunchDaemons/{HELPER_LABEL}.plist");
+        eprintln!("# Uninstall:");
+        eprintln!("#   sudo launchctl bootout system/{HELPER_LABEL}");
+        eprintln!("#   sudo rm -f /Library/LaunchDaemons/{HELPER_LABEL}.plist");
+        return Ok(());
+    }
     let Some(steps) = plan(&env, verb) else {
-        crate::elog!("usage: vitals service enable | disable | status [--dry-run]");
+        crate::elog!("usage: vitals service enable | disable | status | helper-plist [--dry-run]");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     };
     if dry_run {
@@ -269,6 +300,8 @@ mod tests {
         let off: Vec<String> = plan(&env(Os::Mac), "disable").unwrap().iter().map(describe).collect();
         assert_eq!(off, ["launchctl disable gui/501/com.theontho.vitals", "launchctl bootout gui/501/com.theontho.vitals (may fail)"]);
         assert!(render_plist("/a&b/vitals", "/h").contains("<string>/a&amp;b/vitals</string>"));
+        let hp = render_helper_plist("/opt/vitals", 20);
+        assert!(hp.contains("<string>/opt/vitals</string>") && hp.contains("<string>20</string>") && !hp.contains("@BIN@"));
         assert_eq!(launchd_state("gui/501/x = {\n\tactive count = 1\n\tstate = running\n"), Some("running"));
     }
 }
