@@ -2761,13 +2761,28 @@ fn touch_tile(s: &mut Screen, hits: &mut Hits, r: Rect, key: &str, label: &str, 
             }
         }
     };
-    if let Some(sub_s) = sub
-        && r.h >= 4
-    {
-        let cy = r.y + (r.h - 2) / 2;
-        draw_line(s, cy);
-        let l2 = cut(sub_s, inner_w);
-        s.text(r.x + 1 + inner_w.saturating_sub(ulen(l2)) / 2, cy + 1, l2, Style { fg: th.graph_text, bg, bold: false, dim: false }, inner_w);
+    if let Some(sub_s) = sub {
+        if r.h >= 4 {
+            let cy = r.y + (r.h - 2) / 2;
+            draw_line(s, cy);
+            let l2 = cut(sub_s, inner_w);
+            s.text(r.x + 1 + inner_w.saturating_sub(ulen(l2)) / 2, cy + 1, l2, Style { fg: th.graph_text, bg, bold: false, dim: false }, inner_w);
+        } else {
+            let cy = r.y + r.h / 2;
+            let combined = sf!(48, "{label}: {sub_s}");
+            if key.is_empty() {
+                let l = cut(&combined, inner_w);
+                s.text(r.x + 1 + inner_w.saturating_sub(ulen(l)) / 2, cy, l, tst, inner_w);
+            } else {
+                let kw = ulen(key);
+                let lw = ulen(&combined).min(inner_w.saturating_sub(kw + 1));
+                let x0 = r.x + 1 + inner_w.saturating_sub(kw + 1 + lw) / 2;
+                let used = s.text(x0, cy, cut(key, inner_w), kst, inner_w);
+                if lw > 0 {
+                    s.text(x0 + used + 1, cy, cut(&combined, lw), tst, inner_w.saturating_sub(used + 1));
+                }
+            }
+        }
     } else {
         draw_line(s, r.y + r.h / 2);
     }
@@ -2867,8 +2882,8 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
         return;
     }
 
-    // Virtual menu body height: compute exact rows so every section always draws
-    let row_h = if h >= 44 { 4 } else { 3 };
+    // Virtual menu body height: keep 4-row tiles for all subtitle cards (menu scrolls cleanly)
+    let row_h = 4usize;
     let sm_h = 3usize;
     // 4 section labels + 5 row_h tile rows + 3 sm_h tile rows
     let total_h = 4 + 5 * row_h + 3 * sm_h;
