@@ -2716,6 +2716,15 @@ fn right_width(w: usize) -> usize {
 
 impl State<'_> {
     fn draw(&mut self, s: &mut Screen) {
+        self.draw_view(s);
+        // after every overlay, dock and menu: no cell keeps the terminal's
+        // own colours while the theme paints the rest (classic draws plain)
+        if self.style == ViewStyle::Btop || self.show_fleet || self.show_menu {
+            btop::paint_theme(s);
+        }
+    }
+
+    fn draw_view(&mut self, s: &mut Screen) {
         s.clear();
         self.scr_w = s.w;
         self.scr_h = s.h;
