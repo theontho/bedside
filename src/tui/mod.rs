@@ -3243,7 +3243,7 @@ pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
 pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
     term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
-    btheme::load(&cfg.btop_theme);
+    btheme::apply_config(cfg.btop_opts, &cfg.theme_entries);
     let mut st = State::new(cfg);
     st.net_sync = btheme::opts().net_sync;
     set_privacy(opts.privacy);

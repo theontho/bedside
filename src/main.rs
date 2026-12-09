@@ -51,6 +51,7 @@ usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
        vitals export --since 2h [--until T] [--step S] [--metrics a,b] --csv
        vitals fsck                                       verify stored chunks
        vitals token add NAME | list | revoke NAME        API client tokens ([api] tokens)
+       vitals import-btop [--from PATH] [--theme NAME]   import btop.conf + theme into config.toml
        vitals import-host-telemetry DIR                  import host-telemetry archives
        vitals service enable | disable | status [--dry-run]
                                                        run the daemon as a user service (opt-in)
@@ -78,9 +79,9 @@ impl Args {
     }
 }
 
-const WITH_VALUE: [&str; 20] = [
-    "--by", "--config", "--data", "--dump", "--dump-ansi", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style", "--privacy",
-    "--scroll", "--until", "--zoom", "-n", "--token",
+const WITH_VALUE: [&str; 22] = [
+    "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
+    "--theme", "--privacy", "--scroll", "--until", "--zoom", "-n", "--token",
 ];
 const FLAGS: [&str; 9] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live"];
 
@@ -140,6 +141,13 @@ fn main() {
             exit(2);
         }
     };
+    let cmd = pos.first().map_or("tui", |c| c.as_str());
+    if cmd == "import-btop" {
+        if let Err(e) = tui::btheme::import_btop(args.opt("--from"), args.opt("--theme"), args.opt("--config"), args.flag("--dry-run")) {
+            fail(e);
+        }
+        return;
+    }
     let mut cfg = match config::load(args.opt("--config")) {
         Ok(c) => c,
         Err(e) => {
@@ -158,7 +166,6 @@ fn main() {
         cfg.interval = s.parse().unwrap_or(cfg.interval).clamp(1, 3600);
         cfg.tiers.raw.interval = cfg.interval;
     }
-    let cmd = pos.first().map_or("tui", |c| c.as_str());
     let host = args.opt("--host");
     // --token: for the --host given (a [hosts] name or an address)
     if let Some(t) = args.opt("--token") {

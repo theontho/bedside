@@ -411,14 +411,11 @@ The layout depends only on the terminal size, so values never move a box:
 - narrow panes stack the boxes, down to 16 columns;
 - under 40 columns each box keeps only its top rule.
 
-Colours and options come from your btop setup: `color_theme` in
-`~/.config/btop/btop.conf`, looked up in `~/.config/btop/themes/`,
-`/usr/share`, `/usr/local/share` and `/opt/homebrew/share/btop/themes/`.
-`theme_background`, `rounded_corners`, `cpu_single_graph`,
-`cpu_invert_lower`, `show_coretemp`, `show_cpu_freq`, `show_battery`,
-`show_uptime`, `net_sync`, `swap_disk` and `show_io_stat` are read too.
-`btop_theme = "name or path"` in the config overrides the theme. Colours
-are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
+Colours and btop-view options live in vitals' own `~/.config/vitals/config.toml`
+(`[btop]` and `[theme]` sections); the TUI never opens btop's files on startup.
+To import an existing `btop.conf` and its theme palette into `config.toml` once,
+run `vitals import-btop` (unsupported `btop.conf` keys are reported and skipped).
+Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
 256-colour palette is used.
 
 ### Hosts, cache and reconnecting
@@ -490,7 +487,8 @@ psu_efficiency = 0.9
 style = "btop"                # TUI look: "btop" (default) or "classic"
 mouse = true                  # TUI clicks, wheel and swipes (false: the terminal keeps its selection)
 mem_graphs = "merged"         # btop memory box: "merged" or "split"
-btop_theme = ""               # btop view theme name or path ("" = btop.conf's)
+# [btop] and [theme] sections hold btop-view options and palette colours
+# directly (run `vitals import-btop` to populate them from btop.conf).
 
 [retention]                   # days, or 30d / 2y
 raw = 30
