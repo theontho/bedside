@@ -436,6 +436,14 @@ Colours and btop-view options live in vitals' own `~/.config/vitals/config.toml`
 (`[btop]` and `[theme]` sections); the TUI never opens btop's files on startup.
 To import an existing `btop.conf` and its theme palette into `config.toml` once,
 run `vitals import-btop` (unsupported `btop.conf` keys are reported and skipped).
+
+Built-in palettes: `default` (btop's), `dark`, `light`, `dusk` and `mono`.
+Pick one live with **Theme** in the `?` options overlay or the touch menu; the
+choice is saved as `preset = "NAME"` under `[theme]`. Colour keys under
+`[theme]` override the preset (a palette that matches no preset is saved
+colour by colour). On a light terminal, `light` with `theme_background = false`
+keeps the terminal's own background and draws dark text on it.
+`vitals import-btop --theme light` also accepts these names.
 Colours are 24-bit when `COLORTERM` is `truecolor` or `24bit`; otherwise the
 256-colour palette is used.
 
@@ -510,6 +518,7 @@ mouse = true                  # TUI clicks, wheel and swipes (false: the termina
 mem_graphs = "merged"         # btop memory box: "merged" or "split"
 # [btop] and [theme] sections hold btop-view options and palette colours
 # directly (run `vitals import-btop` to populate them from btop.conf).
+# [theme] preset = "light" picks a built-in palette (default dark light dusk mono).
 
 [retention]                   # days, or 30d / 2y
 raw = 30

@@ -1730,6 +1730,7 @@ impl<'c> State<'c> {
             }
             10 => o.vim_keys = !o.vim_keys,
             11 => o.update_ms = btheme::next_update_ms(o.update_ms),
+            12 => btheme::next_preset(),
             _ => return,
         }
         btheme::set_opts(o);

@@ -68,6 +68,148 @@ pub const DEFAULT_THEME: Theme = Theme {
     process: g3(0x80d0a3, 0xdcd179, 0xd45454),
 };
 
+/// High-contrast dark palette: deep slate background, bright text.
+pub const DARK_THEME: Theme = Theme {
+    main_bg: hex(0x101418),
+    main_fg: hex(0xd8dee6),
+    title: hex(0xffffff),
+    hi_fg: hex(0xff6b6b),
+    inactive_fg: hex(0x4a5260),
+    graph_text: hex(0x7a8494),
+    meter_bg: hex(0x2a313c),
+    div_line: hex(0x2a313c),
+    cpu_box: hex(0x4f9d8a),
+    mem_box: hex(0xb59b4f),
+    net_box: hex(0x6d7fd1),
+    proc_box: hex(0xb5616a),
+    temp: g3(0x56a8f5, 0x8a7cf0, 0xff5fa2),
+    cpu: g3(0x5fd3a0, 0xf0d264, 0xff5c5c),
+    free: g3(0x2e6b3a, 0x7fdc7a, 0xc8ff8a),
+    cached: g3(0x1d4e6b, 0x5cc8f0, 0x9ae6ff),
+    available: g3(0x6b5314, 0xf5c451, 0xffe08a),
+    used: g3(0x6b2330, 0xf06a7a, 0xff8fa0),
+    download: g3(0x2c3a8c, 0x5e78e6, 0xaab8ff),
+    upload: g3(0x6b2a7a, 0xb066d6, 0xe6b0ff),
+    process: g3(0x5fd3a0, 0xf0d264, 0xff5c5c),
+};
+
+/// Light palette: dark text and saturated mid-tone graphs that stay readable
+/// on a white terminal, including with `theme_background = false`.
+pub const LIGHT_THEME: Theme = Theme {
+    main_bg: hex(0xfafafa),
+    main_fg: hex(0x2b2f36),
+    title: hex(0x111418),
+    hi_fg: hex(0xc4302b),
+    inactive_fg: hex(0xa8adb6),
+    graph_text: hex(0x5f6670),
+    meter_bg: hex(0xdfe2e7),
+    div_line: hex(0xc4c9d1),
+    cpu_box: hex(0x2f7d5b),
+    mem_box: hex(0x8a6d0f),
+    net_box: hex(0x3b4fb8),
+    proc_box: hex(0xa33a4a),
+    temp: g3(0x2b7bd6, 0x6a4fd0, 0xd42a80),
+    cpu: g3(0x1f9d63, 0xc28a00, 0xd0312d),
+    free: g3(0x5c9e3a, 0x3f8a2a, 0x2c6e1c),
+    cached: g3(0x3aa0c8, 0x1f7fb0, 0x135d8a),
+    available: g3(0xd4a017, 0xb8860b, 0x8f6400),
+    used: g3(0xe0707a, 0xd0404f, 0xa8233a),
+    download: g3(0x7b86e0, 0x4a55c8, 0x2b3299),
+    upload: g3(0xc77dd6, 0xa24bb8, 0x7a2a91),
+    process: g3(0x1f9d63, 0xc28a00, 0xd0312d),
+};
+
+/// Warm violet evening palette.
+pub const DUSK_THEME: Theme = Theme {
+    main_bg: hex(0x1b1626),
+    main_fg: hex(0xdcd3e8),
+    title: hex(0xf3eefa),
+    hi_fg: hex(0xff8a5c),
+    inactive_fg: hex(0x4b4160),
+    graph_text: hex(0x8a7fa3),
+    meter_bg: hex(0x342a48),
+    div_line: hex(0x2e2540),
+    cpu_box: hex(0x9b6fd1),
+    mem_box: hex(0xd18f6f),
+    net_box: hex(0x6f9bd1),
+    proc_box: hex(0xd16f9b),
+    temp: g3(0x6f9bd1, 0xb07fe0, 0xff6f91),
+    cpu: g3(0x8fd1b0, 0xf2c46f, 0xff6f6f),
+    free: g3(0x2f4a3a, 0x8fd1a0, 0xc6f2b0),
+    cached: g3(0x23344f, 0x7fb0e6, 0xa8d4ff),
+    available: g3(0x4f3a1f, 0xf2b36f, 0xffd29a),
+    used: g3(0x4f1f33, 0xe06f91, 0xff9ab8),
+    download: g3(0x2f2a6b, 0x7f6fe0, 0xc0b8ff),
+    upload: g3(0x5a1f5f, 0xc06fd1, 0xefb8f5),
+    process: g3(0x8fd1b0, 0xf2c46f, 0xff6f6f),
+};
+
+/// Greyscale with a single amber accent for high values.
+pub const MONO_THEME: Theme = Theme {
+    main_bg: hex(0x000000),
+    main_fg: hex(0xc8c8c8),
+    title: hex(0xffffff),
+    hi_fg: hex(0xffb000),
+    inactive_fg: hex(0x3c3c3c),
+    graph_text: hex(0x707070),
+    meter_bg: hex(0x303030),
+    div_line: hex(0x303030),
+    cpu_box: hex(0x8c8c8c),
+    mem_box: hex(0x7a7a7a),
+    net_box: hex(0x9e9e9e),
+    proc_box: hex(0x6e6e6e),
+    temp: g3(0x5a5a5a, 0xb0b0b0, 0xffb000),
+    cpu: g3(0x5a5a5a, 0xb0b0b0, 0xffb000),
+    free: g3(0x3a3a3a, 0x9a9a9a, 0xe0e0e0),
+    cached: g3(0x3a3a3a, 0x8a8a8a, 0xd0d0d0),
+    available: g3(0x3a3a3a, 0xa0a0a0, 0xf0f0f0),
+    used: g3(0x4a4a4a, 0xb8b8b8, 0xffb000),
+    download: g3(0x3a3a3a, 0x9a9a9a, 0xffffff),
+    upload: g3(0x3a3a3a, 0x9a9a9a, 0xffb000),
+    process: g3(0x5a5a5a, 0xb0b0b0, 0xffb000),
+};
+
+/// Built-in palettes, in the order the live switcher cycles them.
+pub const PRESETS: [(&str, Theme); 5] =
+    [("default", DEFAULT_THEME), ("dark", DARK_THEME), ("light", LIGHT_THEME), ("dusk", DUSK_THEME), ("mono", MONO_THEME)];
+
+/// A built-in palette by name (case-insensitive, so btop's "Default" too).
+pub fn preset(name: &str) -> Option<Theme> {
+    let n = name.trim();
+    PRESETS.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|&(_, t)| t)
+}
+
+/// The name of the preset `t` is identical to, or None for a custom palette.
+pub fn preset_of(t: &Theme) -> Option<&'static str> {
+    PRESETS.iter().find(|(_, p)| p == t).map(|&(k, _)| k)
+}
+
+/// Name shown in the options overlay: a preset name or "custom".
+pub fn theme_name() -> &'static str {
+    preset_of(&cur()).unwrap_or("custom")
+}
+
+/// Switch live to the preset after the current one (a custom palette goes
+/// to the first preset).
+pub fn next_preset() {
+    let cur_t = cur();
+    let i = PRESETS.iter().position(|(_, p)| *p == cur_t).map_or(0, |i| (i + 1) % PRESETS.len());
+    CUR.with(|c| c.set(PRESETS[i].1));
+}
+
+/// Resolve `[theme]` entries: `preset = "NAME"` picks the base palette
+/// (default otherwise) and any colour keys override it.
+pub fn resolve_theme<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Theme {
+    let mut theme = entries
+        .iter()
+        .rev()
+        .find(|(k, _)| k.as_ref() == "preset")
+        .and_then(|(_, v)| preset(v.as_ref().trim_matches(|c| c == '"' || c == '\'')))
+        .unwrap_or(DEFAULT_THEME);
+    apply_entries(&mut theme, entries);
+    theme
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum TempScale {
     #[default]
@@ -507,9 +649,7 @@ pub fn apply_config(o: Opts, to: TextOpts, theme_entries: &[(String, String)]) {
     OPTS.with(|c| c.set(o));
     term::set_low_color(o.low_color);
     TEXT.with(|c| *c.borrow_mut() = to);
-    let mut theme = DEFAULT_THEME;
-    apply_entries(&mut theme, theme_entries);
-    CUR.with(|c| c.set(theme));
+    CUR.with(|c| c.set(resolve_theme(theme_entries)));
 }
 
 fn hex_str(ink: Ink) -> String {
@@ -565,6 +705,12 @@ pub fn format_toml(o: &Opts, to: &TextOpts, t: &Theme) -> String {
         let _ = writeln!(s, "update_ms = {}", o.update_ms);
     }
     let _ = writeln!(s, "\n[theme]");
+    if let Some(name) = preset_of(t) {
+        // A built-in palette is saved by name, so editing `preset` by hand
+        // switches it; a custom palette keeps every colour below.
+        let _ = writeln!(s, "preset = \"{name}\"");
+        return s;
+    }
     for (k, v) in [
         ("main_bg", t.main_bg),
         ("main_fg", t.main_fg),
@@ -680,6 +826,10 @@ pub fn import_btop(from: Option<&str>, theme_over: Option<&str>, config_path: Op
             Some((p, t)) => {
                 parse_theme(&mut theme, &t);
                 theme_src = p;
+            }
+            None if preset(&name).is_some() => {
+                theme = preset(&name).unwrap_or(DEFAULT_THEME);
+                theme_src = format!("{} (vitals built-in)", name.to_ascii_lowercase());
             }
             None => {
                 crate::elog!("import-btop: theme '{name}' not found; keeping Default palette");
@@ -810,5 +960,72 @@ mod tests {
         let mut t2 = DEFAULT_THEME;
         apply_entries(&mut t2, &cfg.theme_entries);
         assert_eq!(t2, t);
+        assert_eq!(resolve_theme(&cfg.theme_entries), t);
+        assert!(!merged.contains("preset ="), "custom palettes are saved colour by colour");
+    }
+
+    #[test]
+    fn presets_are_distinct_and_named() {
+        for (i, (a, ta)) in PRESETS.iter().enumerate() {
+            assert_eq!(preset(a), Some(*ta));
+            assert_eq!(preset(&a.to_ascii_uppercase()), Some(*ta));
+            assert_eq!(preset_of(ta), Some(*a));
+            for (b, tb) in &PRESETS[i + 1..] {
+                assert_ne!(ta, tb, "{a} == {b}");
+            }
+        }
+        assert_eq!(preset("nope"), None);
+        // The light palette draws dark text, so it reads on a light terminal
+        // when theme_background = false.
+        let lum = |i: Ink| {
+            let (r, g, b) = i.rgb8();
+            (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000
+        };
+        assert!(lum(LIGHT_THEME.main_fg) < 80 && lum(LIGHT_THEME.main_bg) > 230);
+        assert!(lum(DARK_THEME.main_fg) > 180 && lum(DARK_THEME.main_bg) < 40);
+    }
+
+    #[test]
+    fn preset_entries_resolve_and_colours_override() {
+        let e = [("preset", "light")];
+        assert_eq!(resolve_theme(&e), LIGHT_THEME);
+        let e = [("preset", "\"Dusk\""), ("cpu_box", "#112233")];
+        let t = resolve_theme(&e);
+        assert_eq!(t.cpu_box, Ink::rgb(0x11, 0x22, 0x33));
+        assert_eq!(t.main_bg, DUSK_THEME.main_bg);
+        assert_eq!(preset_of(&t), None);
+        let none: [(&str, &str); 0] = [];
+        assert_eq!(resolve_theme(&none), DEFAULT_THEME);
+        assert_eq!(resolve_theme(&[("preset", "missing")]), DEFAULT_THEME);
+    }
+
+    #[test]
+    fn preset_persists_by_name_and_cycles_live() {
+        let saved = cur();
+        let dir = crate::store::TmpDir::new("theme-preset");
+        let dst = dir.0.join("config.toml");
+        std::fs::write(&dst, "interval = 2\n\n[theme]\nmain_bg = \"#000000\"\n").unwrap();
+        CUR.with(|c| c.set(DEFAULT_THEME));
+        let mut seen = Vec::new();
+        for _ in 0..PRESETS.len() {
+            next_preset();
+            seen.push(theme_name());
+            save_current(&dst).unwrap();
+            let text = std::fs::read_to_string(&dst).unwrap();
+            assert!(text.contains(&format!("preset = \"{}\"", theme_name())), "{text}");
+            assert!(!text.contains("main_bg"));
+            let cfg = crate::config::load(Some(dst.to_str().unwrap())).unwrap();
+            assert_eq!(cfg.interval, 2);
+            assert_eq!(resolve_theme(&cfg.theme_entries), cur());
+        }
+        assert_eq!(seen, ["dark", "light", "dusk", "mono", "default"]);
+        // a custom palette cycles to the first preset
+        let mut custom = DARK_THEME;
+        custom.hi_fg = Ink::rgb(1, 2, 3);
+        CUR.with(|c| c.set(custom));
+        assert_eq!(theme_name(), "custom");
+        next_preset();
+        assert_eq!(theme_name(), "default");
+        CUR.with(|c| c.set(saved));
     }
 }
