@@ -552,6 +552,39 @@ pub fn smc_group(key: &[u8]) -> Option<(&'static str, &'static str)> {
     }
 }
 
+/// The CPU core sensors of the M1 family (M1, Pro, Max, Ultra), as iStat
+/// Menus reads them (its "CPU Performance/Efficiency Core" sensors, whose
+/// average is its CPU temperature). Their other `Tp` keys run 10-15 C
+/// hotter and are not cores.
+pub const M1_CORE_KEYS: [(&[u8; 4], &str); 10] = [
+    (b"Tp01", "P-core"),
+    (b"Tp05", "P-core"),
+    (b"Tp0D", "P-core"),
+    (b"Tp0H", "P-core"),
+    (b"Tp0L", "P-core"),
+    (b"Tp0P", "P-core"),
+    (b"Tp0X", "P-core"),
+    (b"Tp0b", "P-core"),
+    (b"Tp09", "E-core"),
+    (b"Tp0T", "E-core"),
+];
+
+/// An M1-family chip, by its brand string ("Apple M1 Pro").
+pub fn is_m1_family(cpu_name: &str) -> bool {
+    cpu_name == "Apple M1" || cpu_name.starts_with("Apple M1 ")
+}
+
+/// `smc_group`, with the M1 family's core sensors named as cores and its
+/// other `Tp` keys as plain CPU sensors.
+pub fn smc_group_on(key: &[u8], m1: bool) -> Option<(&'static str, &'static str)> {
+    let g = smc_group(key)?;
+    if m1 && key[0] == b'T' && key[1] == b'p' {
+        let core = M1_CORE_KEYS.iter().find(|(k, _)| k[..] == *key).map(|&(_, l)| l);
+        return Some(("cpu", core.unwrap_or("CPU")));
+    }
+    Some(g)
+}
+
 fn smc_power_name(key: &[u8]) -> &'static str {
     const NAMES: [(&[u8], &str); 5] = [(b"PSTR", "System total"), (b"PDTR", "DC in"), (b"PPBR", "Battery"), (b"PDBR", "Display"), (b"PBwo", "Display")];
     NAMES.iter().find(|n| n.0 == key).map_or("", |n| n.1)
@@ -683,5 +716,12 @@ mod tests {
         assert_eq!(smc_group(b"PSTR").unwrap().1, "System total");
         assert_eq!(smc_group(b"VD0R").unwrap().0, "voltage");
         assert!(smc_group(b"F0Ac").is_none() && smc_group(b"Tp0").is_none());
+        // the M1 family: cores by iStat's map, the other Tp keys plain CPU
+        assert_eq!(smc_group_on(b"Tp09", true), Some(("cpu", "E-core")));
+        assert_eq!(smc_group_on(b"Tp0b", true), Some(("cpu", "P-core")));
+        assert_eq!(smc_group_on(b"Tp02", true), Some(("cpu", "CPU")));
+        assert_eq!(smc_group_on(b"Tp02", false), Some(("cpu", "P-core")));
+        assert_eq!(smc_group_on(b"Tg05", true), smc_group(b"Tg05"));
+        assert!(is_m1_family("Apple M1") && is_m1_family("Apple M1 Pro") && !is_m1_family("Apple M10") && !is_m1_family("Apple M2 Max"));
     }
 }
