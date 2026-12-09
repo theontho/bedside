@@ -1,6 +1,7 @@
 //! vitals: compact system stats daemon, columnar store and TUI.
 //! A Rust implementation of vitals (same on-disk format and wire protocol).
 mod agents;
+mod appenergy;
 mod auth;
 mod codec;
 mod collect;
