@@ -1339,7 +1339,7 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, hi
             lines += 1;
         }
         let gh = if in_.r.h > lines + 1 { in_.r.h - lines } else { 1 };
-        cpu_graph(st, s, in_.sub(0, 0, w, gh), ng);
+        cpu_graph(st, s, in_.sub(0, 0, w, gh), ng, true);
         let mut y = gh;
         if y < in_.r.h {
             cpu_line(st, s, in_.sub(0, y, w, 1));
@@ -1402,7 +1402,7 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, hi
     let gw = ew.saturating_sub(lw + 1 + 5 + temp_w);
     let panel_h = in_.r.h.min(2 + core_rows + fixed_rows);
     let graph_w = in_.r.w - panel_w;
-    cpu_graph(st, s, in_.sub(0, 0, graph_w, in_.r.h), ng);
+    cpu_graph(st, s, in_.sub(0, 0, graph_w, in_.r.h), ng, false);
     let pr = Rect { x: in_.r.x + graph_w, y: in_.r.y + (in_.r.h - panel_h) / 2, w: panel_w, h: panel_h };
     frame(s, pr, th.div_line);
     let pin = Reg { r: pr }.sub(1, 1, pr.w.saturating_sub(2), pr.h.saturating_sub(2));
@@ -1700,12 +1700,15 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
 /// btop's CPU graph: total CPU upward; the lower half shows the GPU total
 /// downward on GPU hosts (labelled "total ▲▼ gpu-totals"), or the CPU again
 /// inverted (cpu_invert_lower), or nothing with cpu_single_graph.
-fn cpu_graph(st: &State, s: &mut Screen, g: Reg, ng: usize) {
+/// `chip`: also name the CPU model at the right of the uptime line (the
+/// narrow layout, which has no core panel titled with it).
+fn cpu_graph(st: &State, s: &mut Screen, g: Reg, ng: usize, chip: bool) {
     let (w, h) = (g.r.w, g.r.h);
     if w == 0 || h == 0 {
         return;
     }
     cpu_graph_body(st, s, g, ng);
+    let mut used = 0;
     if btheme::opts().uptime
         && let Some(boot) = st.info.num("boot")
     {
@@ -1713,7 +1716,14 @@ fn cpu_graph(st: &State, s: &mut Screen, g: Reg, ng: usize) {
         // boot comes from the daemon: 1e300 or -1e300 must not overflow
         let u = sf!(40, " {}", uptime_str(now.saturating_sub(boot as i64)));
         if h >= 3 && w > ulen(&u) + 2 {
-            g.text(s, 0, h - 1, &u, gtext());
+            used = g.text(s, 0, h - 1, &u, gtext());
+        }
+    }
+    let model = st.cpu_model();
+    if chip && h >= 3 && st.info.get("cpu").is_some() && model != "CPU" {
+        let mw = ulen(&model);
+        if w >= used + mw + 3 {
+            g.text(s, w - mw - 1, h - 1, &model, gtext());
         }
     }
 }
@@ -3207,7 +3217,8 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     }
     let w = s.w;
     let h = s.h;
-    let bot_h = if h >= 36 { 4 } else { 3 };
+    // one line of text each: single height like every one-line tile
+    let bot_h = 3;
     let body_y = 1usize;
     let bot_y = h.saturating_sub(bot_h);
     let body_h = bot_y.saturating_sub(body_y);
