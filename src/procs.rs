@@ -66,6 +66,11 @@ pub struct Proc {
     pub tx: Option<f64>,
     pub watts: Option<f32>,
     pub name: String,
+    /// macOS: GPU % (time any GPU queue ran this process's work), joules
+    /// over the 12-hour ledger (its app name), power assertion codes
+    pub gpu: Option<f32>,
+    pub e12: Option<f64>,
+    pub sleep: String,
 }
 
 impl Proc {
@@ -298,6 +303,8 @@ pub struct Header {
     pub window: f64,
     /// seconds between the daemon's scans (0: not sent, an older daemon)
     pub interval: f64,
+    /// seconds the 12-hour energy column covers (0: not offered)
+    pub e12span: f64,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -316,6 +323,12 @@ pub struct Row {
     pub watts: Option<f64>,
     pub name: String,
     pub args: String,
+    /// GPU % (macOS)
+    pub gpu: Option<f64>,
+    /// joules over the host's 12-hour ledger (macOS)
+    pub e12: Option<f64>,
+    /// power assertion codes, comma-joined: sys disp bg net (macOS)
+    pub sleep: String,
 }
 
 fn opt_num(s: &str) -> Option<f64> {
@@ -351,6 +364,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
             "unreadable" => hdr.unreadable = v.parse().unwrap_or(0),
             "window" => hdr.window = opt_num(v).unwrap_or(0.0),
             "interval" => hdr.interval = opt_num(v).unwrap_or(0.0),
+            "e12span" => hdr.e12span = opt_num(v).unwrap_or(0.0),
             _ => {}
         }
     }
@@ -378,7 +392,11 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
         let ppid = next().parse::<i32>().unwrap_or(0);
         let state = next().chars().next().filter(|&c| c != '-').unwrap_or('\0');
         let threads = next().parse::<u32>().unwrap_or(0);
-        rows.push(Row { pid, ppid, state, threads, user, cpu, mem, rd, wr, rx, tx, watts, name, args });
+        let gpu = opt_num(next());
+        let e12 = opt_num(next());
+        let sleep = next();
+        let sleep = if sleep == "-" { String::new() } else { sleep.to_string() };
+        rows.push(Row { pid, ppid, state, threads, user, cpu, mem, rd, wr, rx, tx, watts, name, args, gpu, e12, sleep });
     }
     (hdr, rows)
 }
@@ -426,7 +444,17 @@ pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str) {
     } else {
         out.push('-');
     }
-    let _ = writeln!(out, "\t{}", p.threads);
+    let _ = write!(out, "\t{}\t", p.threads);
+    num(out, p.gpu.map(f64::from), 1);
+    out.push('\t');
+    num(out, p.e12, 0);
+    out.push('\t');
+    if p.sleep.is_empty() {
+        out.push('-');
+    } else {
+        field(out, &p.sleep);
+    }
+    out.push('\n');
 }
 
 // ---------------------------------------------------------------- users
@@ -576,6 +604,17 @@ pub struct Scanner {
     args_buf: Vec<u8>,
     #[cfg(target_os = "macos")]
     helper: crate::macos_helper::Client,
+    /// 12-hour per-app energy (macOS; ticked by tick_ledger)
+    #[cfg(target_os = "macos")]
+    apps: crate::appenergy::Tracker,
+    /// cumulative GPU ns per pid at the previous and this scan (macOS)
+    #[cfg(target_os = "macos")]
+    gpu_prev: HashMap<i32, u64, sys::FastBuildHasher>,
+    #[cfg(target_os = "macos")]
+    gpu_now: HashMap<i32, u64, sys::FastBuildHasher>,
+    /// pid -> power assertion codes, read at each scan (macOS)
+    #[cfg(target_os = "macos")]
+    asserts: HashMap<i32, String, sys::FastBuildHasher>,
     // network (macOS nettop), on demand
     net_until_ns: u64,
     net_last_ns: u64,
@@ -621,6 +660,14 @@ impl Scanner {
             args_buf: Vec::new(),
             #[cfg(target_os = "macos")]
             helper: crate::macos_helper::Client::default_path(),
+            #[cfg(target_os = "macos")]
+            apps: Default::default(),
+            #[cfg(target_os = "macos")]
+            gpu_prev: HashMap::default(),
+            #[cfg(target_os = "macos")]
+            gpu_now: HashMap::default(),
+            #[cfg(target_os = "macos")]
+            asserts: HashMap::default(),
             net_until_ns: 0,
             net_last_ns: 0,
             net_prev: HashMap::default(),
@@ -688,6 +735,19 @@ impl Scanner {
         self.meta.clear();
         self.last_ns = 0;
         self.window_s = 0.0;
+        #[cfg(target_os = "macos")]
+        self.gpu_prev.clear();
+    }
+
+    /// Keep the 12-hour per-app energy ledger (macOS; sweeps once a minute
+    /// whether or not anyone is looking). A no-op elsewhere.
+    pub fn tick_ledger(&mut self, now_ns: u64) {
+        #[cfg(target_os = "macos")]
+        if self.apps.due(now_ns) {
+            self.apps.sweep(now_ns, &mut self.helper);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = now_ns;
     }
 
     /// Time from the last scan to the next one. A scan without rates (the
@@ -898,6 +958,27 @@ impl Scanner {
 
     #[cfg(target_os = "macos")]
     fn scan_mac(&mut self, dt: f64) {
+        self.scan_mac_rusage(dt);
+        // GPU time of every Metal client, and power assertions: one
+        // IORegistry walk and one powerd call per scan
+        std::mem::swap(&mut self.gpu_prev, &mut self.gpu_now);
+        let gpu_ok = crate::appenergy::gpu_times(&mut self.gpu_now);
+        crate::appenergy::assertions(&mut self.asserts);
+        for p in &mut self.list {
+            if gpu_ok && dt > 0.0 && !self.gpu_prev.is_empty() {
+                let now = self.gpu_now.get(&p.pid).copied().unwrap_or(0);
+                let was = self.gpu_prev.get(&p.pid).copied().unwrap_or(0);
+                // a lower total: the pid was reused, or a client closed
+                p.gpu = Some(if now >= was { (now - was) as f64 / 1e9 / dt * 100.0 } else { 0.0 }.min(100.0) as f32);
+            }
+            if let Some(a) = self.asserts.get(&p.pid) {
+                p.sleep = a.clone();
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn scan_mac_rusage(&mut self, dt: f64) {
         if let Some((rows, unreadable)) = self.helper.procs() {
             self.unreadable = unreadable;
             for r in rows {
@@ -1012,6 +1093,12 @@ impl Scanner {
             zf(self.window_s),
             self.period_ns / 1_000_000_000
         );
+        #[cfg(target_os = "macos")]
+        {
+            // inserted before the blank line that ends the header
+            out.pop();
+            let _ = write!(out, "e12span={}\n\n", self.apps.ledger.span_s(sys::mono_ns()));
+        }
         let top = top_n(&self.list, o.key, o.n.min(500));
         #[cfg(target_os = "macos")]
         let helper_meta: HashMap<i32, crate::macos_helper::MetaRow, sys::FastBuildHasher> = if self.helper.is_active() {
@@ -1059,6 +1146,10 @@ impl Scanner {
                     }
                 }
                 let args = if o.args { m.args.as_deref().unwrap_or("") } else { "" };
+                #[cfg(target_os = "macos")]
+                {
+                    self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
+                }
                 write_row(out, &self.list[i], &m.user, args);
                 continue;
             }
@@ -1135,6 +1226,10 @@ impl Scanner {
                         }
                     }
                 }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                self.list[i].e12 = self.apps.ledger.total(&self.list[i].name);
             }
             write_row(out, &self.list[i], &user, &args);
             if start != 0 {
@@ -1345,6 +1440,17 @@ mod tests {
         assert_eq!(rows[0].args, "my proc --flag with tab");
         assert_eq!(rows[1].name, "sh");
         assert!(rows[1].mem.is_none());
+        assert!(rows[1].gpu.is_none() && rows[1].e12.is_none() && rows[1].sleep.is_empty());
+        assert!(rows[0].gpu.is_none() && rows[0].sleep.is_empty());
+        // macOS columns: GPU %, 12-hour joules, assertion codes; e12span header
+        let mut b = String::from("sort=cpu\ne12span=3600\n\n");
+        let q = Proc { pid: 5, gpu: Some(12.5), e12: Some(3600.4), sleep: "sys,disp".into(), ..Default::default() };
+        write_row(&mut b, &q, "u", "");
+        let (h, r) = parse(b.as_bytes(), 4);
+        assert_eq!(h.e12span, 3600.0);
+        assert_eq!(r[0].gpu, Some(12.5));
+        assert_eq!(r[0].e12, Some(3600.0));
+        assert_eq!(r[0].sleep, "sys,disp");
         // an old or garbled answer: no rows, defaults
         assert!(parse(b"", 4).1.is_empty());
         let (h, r) = parse(b"sort=bogus\n\nnot-a-pid\tx\n", 4);

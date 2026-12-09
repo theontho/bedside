@@ -173,6 +173,7 @@ impl PanelState {
             // on hosts with many processes, re-sorting the last scan in
             // between when the key or the scroll position changed
             let now0 = sys::mono_ns();
+            sc.tick_ledger(now0);
             let scan = sc.period_ns <= procs::PERIOD_SMALL_NS || sc.window_s == 0.0 || sc.due(now0, 100_000_000);
             if scan {
                 sc.scan(now0, pw.take(cpu_w));
@@ -687,7 +688,8 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     {
         let dh = 4usize;
         let dg = in_.sub(0, 0, in_.r.w, dh);
-        draw_detail(s, dg, sel, mem_total_bytes, pv.proc_hist.get(&spid), pv.kill_confirm);
+        let extras = mac_extras(sel, pv.hdr.e12span);
+        draw_detail(s, dg, sel, mem_total_bytes, pv.proc_hist.get(&spid), pv.kill_confirm, &extras);
         // Tapping the detail header closes it without needing Enter/Esc
         st.hits.add(dg.r.x, dg.r.y, dg.r.w, 1, Act::Key(b'\r'));
         for x in 0..in_.r.w {
@@ -886,7 +888,8 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
 
 /// Compact selected-process detail box: identity, state, threads, CPU graph,
 /// memory bytes + %, I/O, energy and full command line.
-fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, mem_total: Option<f64>, hist: Option<&VecDeque<f32>>, kill_confirm: Option<i32>) {
+#[allow(clippy::too_many_arguments)]
+fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, mem_total: Option<f64>, hist: Option<&VecDeque<f32>>, kill_confirm: Option<i32>, extras: &str) {
     let w = g.r.w;
     if w < 12 || g.r.h < 3 {
         return;
@@ -946,9 +949,43 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, mem_total: Option<f64>,
         };
         g.text(s, 0, 2, cut(cmd, w), btop::inactive());
     }
-    if g.r.h >= 4 {
+    if g.r.h >= 4 && !extras.is_empty() {
+        // macOS Activity Monitor fields take the hint line
+        let x = g.text(s, 0, 3, cut(extras, w), PLAIN);
+        if x + 3 < w {
+            g.text(s, x, 3, cut(" · Enter close · K term", w - x), btop::gtext());
+        }
+    } else if g.r.h >= 4 {
         g.text(s, 0, 3, cut("Enter close · / filter · t tree · x fold · v rev · u lazy · Space pause · % mem · K term", w), btop::gtext());
     }
+}
+
+/// macOS Activity Monitor fields of a process for the detail card: GPU %,
+/// energy over the daemon's 12-hour ledger ("12h", or the shorter time it
+/// has run), and what sleep its power assertions prevent. Empty elsewhere.
+pub(crate) fn mac_extras(row: &procs::Row, e12span: f64) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(g) = row.gpu {
+        parts.push(format!("GPU {:.1}%", zf(g)));
+    }
+    if let Some(j) = row.e12
+        && e12span > 0.0
+    {
+        let span = if e12span >= 12.0 * 3600.0 - 60.0 {
+            "12h".to_string()
+        } else if e12span >= 3600.0 {
+            format!("{:.0}h", (e12span / 3600.0).floor())
+        } else {
+            format!("{:.0}m", (e12span / 60.0).max(1.0).floor())
+        };
+        let wh = j / 3600.0;
+        let e = if wh >= 0.1 { format!("{:.1} Wh", zf(wh)) } else { format!("{:.0} J", zf(j)) };
+        parts.push(format!("{span} energy {e}"));
+    }
+    if !row.sleep.is_empty() {
+        parts.push(format!("preventing {}", crate::appenergy::describe_codes(&row.sleep)));
+    }
+    parts.join(" · ")
 }
 
 /// Program name, then (privacy off, room left) its command line dimmed.
@@ -1225,6 +1262,21 @@ mod tests {
         assert_eq!(args_tail("MainThread", "/usr/bin/node a.js"), "node a.js");
         assert_eq!(args_tail("identityservice", "/System/x/identityservicesd -l"), "-l");
         assert_eq!(args_tail("Brave Browser", "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser --type=gpu"), "--type=gpu");
+    }
+
+    #[test]
+    fn macos_detail_extras_gpu_energy_and_sleep_assertions() {
+        let mut r = procs::Row::default();
+        assert_eq!(mac_extras(&r, 43200.0), "");
+        r.gpu = Some(3.25);
+        r.e12 = Some(7200.0);
+        r.sleep = "sys,disp".into();
+        assert_eq!(mac_extras(&r, 43200.0), "GPU 3.3% · 12h energy 2.0 Wh · preventing system sleep, display sleep");
+        r.e12 = Some(42.0);
+        assert_eq!(mac_extras(&r, 3.5 * 3600.0), "GPU 3.3% · 3h energy 42 J · preventing system sleep, display sleep");
+        // no ledger yet (the daemon just started): the energy part is left out
+        r.sleep.clear();
+        assert_eq!(mac_extras(&r, 0.0), "GPU 3.3%");
     }
 
     #[test]
