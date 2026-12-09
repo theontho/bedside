@@ -81,7 +81,7 @@ impl Cols {
             v.sort();
             v
         };
-        let gpu = [("g0.pw", "g0.t", "g0.u"), ("a0.pw", "t.agpu", "a0.u"), ("p.gpu", "m0.t", "m0.u")]
+        let gpu = [("g0.pw", "g0.t", "g0.u"), ("a0.pw", "t.agpu", "a0.u"), ("p.gpu", "m0.t", "m0.u"), ("v0.pw", "v0.t", "v0.u")]
             .into_iter()
             .find(|(_, _, u)| has(u))
             .map(|(w, t, u)| [w.to_string(), t.to_string(), u.to_string()]);

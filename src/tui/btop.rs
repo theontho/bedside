@@ -2173,7 +2173,9 @@ fn mem_press_src<'a>(st: &'a State) -> Option<(BSrc<'a>, Option<f64>, &'static s
     if st.dir.has("mem.press.pct") {
         return Some((track(st, "mem.press.pct"), Some(100.0), "pressure"));
     }
-    if st.dir.has("psi.mem") {
+    // the series is always registered on Linux; kernels with PSI off
+    // (Raspberry Pi OS without psi=1) never give it a value
+    if st.dir.get("psi.mem").is_some() {
         return Some((track(st, "psi.mem"), None, "mem stall"));
     }
     None
