@@ -2885,8 +2885,8 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     // Virtual menu body height: keep 4-row tiles for all subtitle cards (menu scrolls cleanly)
     let row_h = 4usize;
     let sm_h = 3usize;
-    // 4 section labels + 5 row_h tile rows + 3 sm_h tile rows
-    let total_h = 4 + 5 * row_h + 3 * sm_h;
+    // 4 section labels + 10 row_h tile rows (2 views + 8 settings) + 3 sm_h tile rows
+    let total_h = 4 + 10 * row_h + 3 * sm_h;
 
     st.menu_vmax = total_h.saturating_sub(body_h);
     st.menu_page = body_h;
@@ -2950,12 +2950,12 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
         y += sm_h;
     }
 
-    // 3. Quick Settings (all auto-saved to config.toml)
+    // 3. All Settings (every option directly settable & auto-saved to config.toml)
     sec(&mut v, &mut y, "SETTINGS (auto-saved)");
     let bo = btheme::opts();
+    let onoff = |b: bool| if b { "on" } else { "off" };
     {
-        let g_sub = bo.graph_symbol.as_str();
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "GRAPH STYLE", Some(g_sub), th.mem_box, title_st(), Some(Act::HelpOpt(0)));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "GRAPH STYLE", Some(bo.graph_symbol.as_str()), th.mem_box, title_st(), Some(Act::HelpOpt(0)));
         let d_sub = if st.disk_io_mode { "I/O graphs" } else { "space bars" };
         touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "I", "DISKS MODE", Some(d_sub), if st.disk_io_mode { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::Key(b'I')));
         y += row_h;
@@ -2963,14 +2963,44 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     {
         let n_sub = st.net_iface.as_deref().unwrap_or("all NICs");
         touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "i", "NET IFACE", Some(n_sub), if st.net_iface.is_some() { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b'i')));
-        let t_sub = bo.temp_scale.as_str();
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "TEMP UNIT", Some(t_sub), th.net_box, title_st(), Some(Act::HelpOpt(2)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "s", "NET SYNC", Some(onoff(st.net_sync)), if st.net_sync { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b's')));
+        y += row_h;
+    }
+    {
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "TEMP UNIT", Some(bo.temp_scale.as_str()), th.net_box, title_st(), Some(Act::HelpOpt(2)));
+        let sz_sub = if bo.base_10_sizes { "base-10 (kB)" } else { "base-2 (KiB)" };
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "SIZE UNITS", Some(sz_sub), th.net_box, title_st(), Some(Act::HelpOpt(3)));
+        y += row_h;
+    }
+    {
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "CPU UPPER", Some(bo.cpu_upper.as_str()), th.cpu_box, title_st(), Some(Act::HelpOpt(6)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "CPU LOWER", Some(bo.cpu_lower.as_str()), th.cpu_box, title_st(), Some(Act::HelpOpt(7)));
+        y += row_h;
+    }
+    {
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "CPU SINGLE", Some(onoff(bo.single_graph)), if bo.single_graph { th.hi_fg } else { th.cpu_box }, title_st(), Some(Act::HelpOpt(8)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "16-COLOR TTY", Some(onoff(bo.low_color)), if bo.low_color { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(1)));
+        y += row_h;
+    }
+    {
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "ROUNDED BOX", Some(onoff(bo.rounded)), th.div_line, title_st(), Some(Act::HelpOpt(4)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "THEME BG", Some(onoff(bo.background)), th.div_line, title_st(), Some(Act::HelpOpt(5)));
+        y += row_h;
+    }
+    {
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "VIM KEYS j/k", Some(onoff(bo.vim_keys)), if bo.vim_keys { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(10)));
+        let pv_sub = match super::privacy() {
+            0 => "off",
+            1 => "hide names",
+            _ => "hide all",
+        };
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "p", "PRIVACY", Some(pv_sub), if super::privacy() > 0 { th.hi_fg } else { th.div_line }, title_st(), Some(Act::Key(b'p')));
         y += row_h;
     }
     {
         let v_sub = if st.style == super::ViewStyle::Btop { "btop" } else { "classic" };
         touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "b", "VIEW STYLE", Some(v_sub), th.div_line, title_st(), Some(Act::MenuDo(b'b')));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "?", "ALL OPTIONS", Some("more settings"), th.div_line, title_st(), Some(Act::MenuDo(b'?')));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "r", "RECONNECT", Some("refresh daemon"), th.div_line, title_st(), Some(Act::MenuDo(b'r')));
         y += row_h;
     }
 
@@ -3744,10 +3774,11 @@ pub(crate) mod tests {
         s.clipped = 0;
         st.draw(&mut s);
         assert_eq!(s.clipped, 0);
-        assert!(screen_has(&s, "FLEET VIEW") && screen_has(&s, "CLOSE MENU"));
+        assert!(screen_has(&s, "FLEET VIEW") && screen_has(&s, "CLOSE"));
+        assert!(!screen_has(&s, "ALL OPTIONS"));
         let fleet_hit = st.hits.items.iter().find(|t| t.act == Act::MenuDo(b'f')).expect("fleet tile");
         assert!(fleet_hit.w >= 18 && fleet_hit.h >= 3, "{fleet_hit:?}");
-        assert!(st.hits.has(Act::HelpOpt(0)) && st.hits.has(Act::HelpPanel(BOX_MEM)) && st.hits.has(Act::Quit));
+        assert!(st.hits.has(Act::HelpOpt(0)) && st.hits.has(Act::HelpOpt(6)) && st.hits.has(Act::Quit));
         // Tap GRAPH STYLE inside touch menu -> auto-persists to config.toml!
         let dir = crate::store::TmpDir::new("tui-save");
         let cfg_file = dir.0.join("config.toml");
