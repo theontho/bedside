@@ -1812,6 +1812,15 @@ impl<'c> State<'c> {
                     b'0' => self.apply_preset(0),
                     b'1' => self.apply_preset(1),
                     b'2' => self.apply_preset(2),
+                    b'b' | b'B' => {
+                        self.style = if self.style == ViewStyle::Classic { ViewStyle::Btop } else { ViewStyle::Classic };
+                        self.layout.valid = false;
+                        self.show_help = false;
+                    }
+                    b'p' | b'P' => {
+                        set_privacy((privacy() + 1) % 3);
+                        self.layout.valid = false;
+                    }
                     b'W' | b'w' => self.save_btop_config(),
                     _ => continue,
                 }
@@ -2139,6 +2148,16 @@ impl<'c> State<'c> {
                 self.pv.select_pid(pid);
                 true
             }
+            Act::HelpOpt(idx) => {
+                if idx < btop::HELP_OPT_COUNT {
+                    self.help_sel = idx;
+                    self.toggle_help_opt();
+                    true
+                } else {
+                    false
+                }
+            }
+            Act::HelpPanel(idx) => self.toggle_panel(idx),
         }
     }
 
@@ -2615,7 +2634,9 @@ impl State<'_> {
         if self.style == ViewStyle::Btop && btop::fits(s.w, s.h) {
             btop::draw(self, s);
             if self.show_help {
-                btop::draw_help_overlay(self, s);
+                let mut hits = std::mem::take(&mut self.hits);
+                btop::draw_help_overlay(self, s, &mut hits);
+                self.hits = hits;
             }
             return;
         }
@@ -2678,7 +2699,9 @@ impl State<'_> {
             self.footer(s, bottom, cols);
         }
         if self.show_help {
-            btop::draw_help_overlay(self, s);
+            let mut hits = std::mem::take(&mut self.hits);
+            btop::draw_help_overlay(self, s, &mut hits);
+            self.hits = hits;
         }
     }
 
@@ -2714,6 +2737,28 @@ impl State<'_> {
         if !self.status.is_empty() {
             let segs = [Hint::new(&self.status).styled(Style::fg(Color::Yellow)), Hint::act(&up, Act::Nav(Nav::PageUp)), Hint::act(&down, Act::Nav(Nav::PageDown))];
             input::hint_line(s, y, w, &segs, 1, Some(&mut self.hits));
+            return;
+        }
+        if w < 72 {
+            // Compact touch/phone footer: every key view and control fits in
+            // ~45 columns with generous tap targets so no keyboard is needed.
+            let up_m = if self.vscroll > 0 { sf!(16, "▲{}", self.vscroll) } else { SBuf::new() };
+            let dn_m = if self.vscroll < self.vmax { sf!(16, "▼{}", self.vmax - self.vscroll) } else { SBuf::new() };
+            let segs = [
+                Hint::act(if self.hosts.len() > 1 { "flt" } else { "" }, Act::Key(b'f')),
+                Hint::act(if self.hosts.len() > 1 { " host" } else { "" }, Act::Key(b'\t')).joined(),
+                Hint::act(if self.hosts.len() > 1 { " job" } else { "job" }, Act::Key(b'j')).joined(),
+                Hint::act(" ag", Act::Key(b'a')).joined(),
+                Hint::act(" +", Act::Key(b'+')).joined(),
+                Hint::act(" -", Act::Key(b'-')).joined(),
+                Hint::act(" ←", Act::Key(b'h')).joined(),
+                Hint::act(" →", Act::Key(b'l')).joined(),
+                Hint::act(if self.mode != Mode::Live { " live" } else { "" }, Act::Key(b'L')).joined(),
+                Hint::act(" ?", Act::Key(b'?')).joined(),
+                Hint::act(&up_m, Act::Nav(Nav::PageUp)),
+                Hint::act(&dn_m, Act::Nav(Nav::PageDown)),
+            ];
+            input::hint_line(s, y, w, &segs, segs.len() - 2, Some(&mut self.hits));
             return;
         }
         let m = self.mode.name();

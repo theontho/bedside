@@ -572,12 +572,12 @@ impl Reg {
 }
 
 thread_local! {
-    /// Skinny terminals (under 40 columns): boxes keep only their top rule
-    /// with its tags; no sides or bottom, so the content gets the full width
-    /// and one more row.
+    /// Narrow / phone terminals (under 64 columns): boxes keep only their top
+    /// rule with its tags; no sides or bottom, so the content gets the full
+    /// edge-to-edge width and one more row per box.
     static BARE: Cell<bool> = const { Cell::new(false) };
 }
-pub const BARE_BELOW: usize = 40;
+pub const BARE_BELOW: usize = 64;
 
 pub(crate) fn bare() -> bool {
     BARE.with(Cell::get)
@@ -861,7 +861,7 @@ fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
         let st: &State = st;
         let pw = st.power(&|n| st.dir.get(n));
         if p.cpu.h > 0 {
-            cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90));
+            cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), &mut hits);
         }
         if p.mem.h > 0 {
             mem_box(st, s, p.mem);
@@ -1164,7 +1164,7 @@ fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
         .collect()
 }
 
-fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
+fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, hits: &mut Hits) {
     let d = &st.dir;
     let th = t();
     let col = th.cpu_box;
@@ -1188,7 +1188,11 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
         // unlike btop where they set the interval, so no -/+ marks.
         let zl = if st.zoomed() { sf!(24, "zoom {}", st.mode.name()) } else { sf!(24, "{}s", st.interval_s) };
         let mut end = r.w - 1;
-        end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&zl, title_st())], false));
+        let zw = tag_r(s, r, end, 0, col, &[(&zl, title_st())], false);
+        if zw > 0 && st.zoomed() {
+            hits.add(r.x + end - zw, r.y, zw, 1, Act::Key(b'L'));
+        }
+        end = end.saturating_sub(zw);
         if btheme::opts().battery
             && let Some(b) = d.get("batt")
         {
@@ -1230,15 +1234,21 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool) {
                 end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&tx, warn_st())], false));
             }
         }
-        // host, truncated to the room the right-hand tags left
+        // host, truncated to the room the right-hand tags left (tappable -> next host)
         {
             let room = end.saturating_sub(hx + 1);
             x = hx;
-            if host_w <= room {
-                x += tag(s, r, hx, 0, col, &[(&host, title_st()), (&cl, gtext())], false);
+            let tw = if host_w <= room {
+                tag(s, r, hx, 0, col, &[(&host, title_st()), (&cl, gtext())], false)
             } else if room >= 5 {
-                x += tag(s, r, hx, 0, col, &[(cut(&host, room - 2), title_st())], false);
+                tag(s, r, hx, 0, col, &[(cut(&host, room - 2), title_st())], false)
+            } else {
+                0
+            };
+            if tw > 0 && st.hosts.len() > 1 {
+                hits.add(r.x + hx, r.y, tw, 1, Act::Key(b'\t'));
             }
+            x += tw;
         }
         let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
         let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
@@ -1776,14 +1786,19 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
     if in_.r.w < 8 || in_.r.h == 0 {
         return;
     }
-    if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0)
-        && !bare()
-    {
-        border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), warn_st());
-    } else if let Some((lbl, warn)) = super::mem_press_label(d.get("mem.press.pct"), d.get("mem.press"))
-        && !bare()
-    {
-        border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {lbl} "), if warn { warn_st() } else { gtext() });
+    if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
+        if bare() {
+            tag_r(s, r, r.w - 1, 0, t().mem_box, &[(&sf!(24, "psi {pm:.0}%", pm = zf(pm)), warn_st())], false);
+        } else {
+            border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), warn_st());
+        }
+    } else if let Some((lbl, warn)) = super::mem_press_label(d.get("mem.press.pct"), d.get("mem.press")) {
+        let pst = if warn { warn_st() } else { gtext() };
+        if bare() {
+            tag_r(s, r, r.w - 1, 0, t().mem_box, &[(&sf!(24, "press {lbl}"), pst)], false);
+        } else {
+            border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {lbl} "), pst);
+        }
     }
     let Some(total) = d.get("mem.total") else {
         in_.text(s, 0, 0, "no memory data", PLAIN);
@@ -1876,16 +1891,54 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
     stacked_graph(s, in_.sub(0, ly + 1, in_.r.w, in_.r.h - ly - 1), &srcs, &inks, total);
 }
 
-/// Braille stacked area chart: each sample stacks srcs[0..] from the
-/// bottom; a cell takes the colour of the segment covering most of its dots.
+/// Stacked area chart: each sample stacks srcs[0..] from the bottom; a cell
+/// takes the colour of the segment covering most of its vertical sub-levels.
+/// Honours `btheme::opts().graph_symbol` (`braille`, `block`, `tty`).
 fn stacked_graph(s: &mut Screen, g: Reg, srcs: &[BSrc], inks: &[Ink], top: f64) {
     let (w, h) = (g.r.w, g.r.h);
     if w == 0 || h == 0 || !graph::positive(top) {
         return;
     }
+    let sym = btheme::opts().graph_symbol;
+    let ns = srcs.len();
+    if sym != graph::Symbol::Braille {
+        const BLOCK_UP: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        const TTY_UP: [char; 5] = [' ', '.', ':', '=', '#'];
+        let per_row = if sym == graph::Symbol::Block { 8usize } else { 4usize };
+        let levels = (h * per_row) as f64;
+        let mut cum = [0usize; 5];
+        for cx in 0..w {
+            let mut acc = 0.0;
+            cum[0] = 0;
+            for (k, src) in srcs.iter().enumerate() {
+                acc += src.at(w, cx).unwrap_or(0.0) as f64;
+                cum[k + 1] = ((acc / top).clamp(0.0, 1.0) * levels).round() as usize;
+            }
+            for row in 0..h {
+                let base = (h - 1 - row) * per_row;
+                let f = cum[ns].saturating_sub(base).min(per_row);
+                if f == 0 {
+                    g.put(s, cx, row, ' ', PLAIN);
+                    continue;
+                }
+                let (mut best, mut best_n) = (0, 0);
+                for k in 0..ns {
+                    let lo = cum[k].max(base);
+                    let hi = cum[k + 1].min(base + per_row);
+                    let cnt = hi.saturating_sub(lo);
+                    if cnt > best_n {
+                        best_n = cnt;
+                        best = k;
+                    }
+                }
+                let ch = if sym == graph::Symbol::Block { BLOCK_UP[f] } else { TTY_UP[f] };
+                g.put(s, cx, row, ch, st_(inks[best]));
+            }
+        }
+        return;
+    }
     let n = 2 * w;
     let dots = (h * 4) as f64;
-    let ns = srcs.len();
     let mut cum = [[0usize; 5]; 2];
     for cx in 0..w {
         for (sub, c) in cum.iter_mut().enumerate() {
@@ -2485,14 +2538,19 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
 
 pub(crate) const HELP_OPT_COUNT: usize = 11;
 
-/// Draw the centered `?` Help, Live Options & Layout Presets modal over `s`.
-pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen) {
+/// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
+/// over `s`, registering tap/click hits for every option, panel and action so
+/// phone/Rex users never need a keyboard.
+pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
+    hits.clear();
     if s.w < 24 || s.h < 10 {
         return;
     }
     let th = t();
-    let mw = s.w.saturating_sub(4).min(86);
-    let mh = s.h.saturating_sub(2).min(22);
+    let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(86);
+    let split_est = mw.saturating_sub(2) >= 64;
+    let want_h = if split_est { 18 } else { 17 };
+    let mh = s.h.saturating_sub(2).min(want_h);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
     let bg = if btheme::opts().background { th.main_bg } else { Ink::Default };
     let fill = Style { fg: th.main_fg, bg, bold: false, dim: false };
@@ -2501,9 +2559,15 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen) {
             s.put(x, y, ' ', fill);
         }
     }
+    let was_bare = bare();
+    set_bare(false);
     frame(s, r, th.cpu_box);
     tag(s, r, 2, 0, th.cpu_box, &[("?", hi_st()), (" help & options", title_st())], false);
-    tag_r(s, r, r.w - 1, 0, th.cpu_box, &[("Esc", hi_st()), (" close", gtext())], false);
+    let cw = tag_r(s, r, r.w - 1, 0, th.cpu_box, &[("×", hi_st()), (" close", gtext())], false);
+    if cw > 0 {
+        hits.add(r.x + r.w - 1 - cw, r.y, cw, 1, Act::Key(b'?'));
+    }
+    set_bare(was_bare);
     let in_ = Reg { r }.sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
     if in_.r.w < 10 || in_.r.h < 4 {
         return;
@@ -2523,15 +2587,17 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen) {
         ("Disk I/O mode", onoff(st.disk_io_mode)),
         ("Vim keys j/k", onoff(bo.vim_keys)),
     ];
+    // Reserve bottom 4 rows when room: divider, tappable Panels row, Presets/Actions row
+    let show_panels_row = in_.r.h >= 15;
+    let footer_rows = if show_panels_row { 3 } else { 2 };
+    let body_h = in_.r.h.saturating_sub(footer_rows);
     let split = in_.r.w >= 64;
-    let body_h = in_.r.h.saturating_sub(2);
     if split {
         let lw = in_.r.w / 2;
         let rw = in_.r.w - lw - 1;
         for y in 0..body_h {
             in_.put(s, lw, y, '│', div_st());
         }
-        // Left: keys reference
         let keys = [
             ("1-7", "toggle boxes (cpu mem disk net pwr proc sens)"),
             ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
@@ -2556,9 +2622,8 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen) {
                 in_.text(s, dx, y, cut(desc, lw - dx), Style { fg: th.main_fg, bg, bold: false, dim: false });
             }
         }
-        // Right: interactive options
         let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
-        rg.text(s, 0, 0, "Options (↑/↓ select · Enter/Space toggle)", title_st());
+        rg.text(s, 0, 0, "Options (tap or Enter/Space)", title_st());
         for (idx, &(name, val)) in opts.iter().enumerate() {
             let y = 1 + idx;
             if y >= rg.r.h {
@@ -2570,9 +2635,10 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen) {
             rg.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
             rg.text(s, 2, y, name, nst);
             rg.text_r(s, rg.r.w, y, val, vst);
+            hits.add(rg.r.x, rg.r.y + y, rg.r.w, 1, Act::HelpOpt(idx));
         }
     } else {
-        in_.text(s, 0, 0, "Options (↑/↓ · Enter/Space)", title_st());
+        in_.text(s, 0, 0, "Options (tap to toggle)", title_st());
         for (idx, &(name, val)) in opts.iter().enumerate() {
             let y = 1 + idx;
             if y >= body_h {
@@ -2583,21 +2649,51 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen) {
             in_.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
             in_.text(s, 2, y, name, nst);
             in_.text_r(s, in_.r.w, y, val, if sel { title_st() } else { gtext() });
+            hits.add(in_.r.x, in_.r.y + y, in_.r.w, 1, Act::HelpOpt(idx));
         }
     }
-    // Bottom presets & save line
-    let py = in_.r.h.saturating_sub(2);
-    for x in 0..in_.r.w {
-        in_.put(s, x, py, '─', div_st());
+    // Divider
+    let py = body_h;
+    if py < in_.r.h {
+        for x in 0..in_.r.w {
+            in_.put(s, x, py, '─', div_st());
+        }
     }
+    // Tappable panels row: "1cpu 2mem 3dsk 4net 5pwr 6prc 7sns"
+    if show_panels_row && py + 1 < in_.r.h {
+        let pnames = ["cpu", "mem", "dsk", "net", "pwr", "prc", "sns"];
+        let vis = st.box_opts(st.has_power()).visible(kind_of(s.w, s.h));
+        let mut x = 0;
+        for (i, nm) in pnames.iter().enumerate() {
+            let tag_s = sf!(8, "{}{nm}", i + 1);
+            let tw = ulen(&tag_s);
+            if x + tw > in_.r.w {
+                break;
+            }
+            let st_on = if vis[i] { title_st() } else { inactive() };
+            in_.text(s, x, py + 1, &sf!(4, "{}", i + 1), if vis[i] { hi_st() } else { inactive() });
+            in_.text(s, x + 1, py + 1, nm, st_on);
+            hits.add(in_.r.x + x, in_.r.y + py + 1, tw, 1, Act::HelpPanel(i));
+            x += tw + 1;
+        }
+    }
+    // Bottom presets & actions row (every item clickable)
     let fy = in_.r.h - 1;
     let mut x = 0;
-    for &(k, lbl) in &[("0", " default  "), ("1", " cpu+proc  "), ("2", " system  "), ("W", " save config.toml")] {
-        if x + ulen(k) + ulen(lbl) > in_.r.w {
+    let items: [(&str, &str, u8); 6] = if in_.r.w >= 58 {
+        [("0", " def  ", b'0'), ("1", " cpu+proc  ", b'1'), ("2", " sys  ", b'2'), ("b", " view  ", b'b'), ("p", " priv  ", b'p'), ("W", " save", b'W')]
+    } else {
+        [("0", "def ", b'0'), ("1", "c+p ", b'1'), ("2", "sys ", b'2'), ("", "view ", b'b'), ("", "priv ", b'p'), ("", "save", b'W')]
+    };
+    for &(k, lbl, key) in &items {
+        let tw = ulen(k) + ulen(lbl);
+        if x + tw > in_.r.w {
             break;
         }
+        let x0 = x;
         x += in_.text(s, x, fy, k, hi_st());
         x += in_.text(s, x, fy, lbl, Style { fg: th.main_fg, bg, bold: false, dim: false });
+        hits.add(in_.r.x + x0, in_.r.y + fy, (x - x0).saturating_sub(1).max(2), 1, Act::Key(key));
     }
 }
 
@@ -3028,6 +3124,21 @@ pub(crate) mod tests {
         assert_eq!(s.back[4].st.fg, inks[1]);
         assert_eq!(s.back[0].st.fg, inks[2]);
         assert_eq!(s.back[0].ch, graph::cell(4, 4, graph::Dir::Up));
+
+        let saved = btheme::opts();
+        btheme::set_opts(btheme::Opts { graph_symbol: graph::Symbol::Block, ..saved });
+        s.clear();
+        stacked_graph(&mut s, g, &[BSrc::Zoom(&a), BSrc::Zoom(&b), BSrc::Zoom(&c)], &inks, 100.0);
+        assert_eq!(s.back[0].ch, '█');
+        assert_eq!(s.back[0].st.fg, inks[2]);
+        assert_eq!(s.back[4].st.fg, inks[1]);
+
+        btheme::set_opts(btheme::Opts { graph_symbol: graph::Symbol::Tty, ..saved });
+        s.clear();
+        stacked_graph(&mut s, g, &[BSrc::Zoom(&a), BSrc::Zoom(&b), BSrc::Zoom(&c)], &inks, 100.0);
+        assert_eq!(s.back[0].ch, '#');
+        assert!(s.back.iter().all(|c| c.ch.is_ascii()));
+        btheme::set_opts(saved);
     }
 
     pub(crate) fn screen_has(s: &Screen, needle: &str) -> bool {
@@ -3256,6 +3367,46 @@ pub(crate) mod tests {
         assert!(disks_filter_allows("exclude=/boot", "root"));
 
         // Restore thread-local opts so other tests in this thread see defaults
+        btheme::set_opts(saved);
+    }
+
+    #[test]
+    fn mobile_bare_layout_and_keyboard_free_tap_targets() {
+        let saved = btheme::opts();
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), token: String::new() });
+        let mut s = Screen::default();
+        for (w, h) in [(45, 49), (49, 45)] {
+            s.resize(w, h);
+            s.clear();
+            s.clipped = 0;
+            st.draw(&mut s);
+            assert_eq!(s.clipped, 0, "{w}x{h}");
+            // Borderless bare mode: top rule starts with '─', no side '│'
+            assert_eq!(s.back[0].ch, '─', "{w}x{h}");
+            assert_ne!(s.back[w].ch, '│', "{w}x{h}");
+            // Compact mobile footer exposes all key views as tap targets
+            assert!(st.hits.has(Act::Key(b'f')), "{w}x{h} missing fleet tap");
+            assert!(st.hits.has(Act::Key(b'j')), "{w}x{h} missing jobs tap");
+            assert!(st.hits.has(Act::Key(b'a')), "{w}x{h} missing agents tap");
+            assert!(st.hits.has(Act::Key(b'?')), "{w}x{h} missing ? tap");
+        }
+        // Tap `?` to open modal, tap option 0 (graph_symbol -> block), tap panel 1, tap close
+        assert!(st.act(Act::Key(b'?')));
+        s.resize(45, 49);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(st.hits.has(Act::HelpOpt(0)));
+        assert!(st.hits.has(Act::HelpPanel(BOX_MEM)));
+        assert!(st.act(Act::HelpOpt(0)));
+        assert_eq!(btheme::opts().graph_symbol, graph::Symbol::Block);
+        assert!(st.act(Act::HelpPanel(BOX_MEM)));
+        assert_eq!(st.panel_show[BOX_MEM], Some(false));
+        assert!(st.act(Act::Key(b'?')));
+        assert!(!st.show_help);
         btheme::set_opts(saved);
     }
 }

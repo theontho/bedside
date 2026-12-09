@@ -640,6 +640,21 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(SORT_KEYS[i]));
             end -= w;
         }
+        // Tappable tree (`t`) and reverse (`v`) tags when room permits
+        for (k, on) in [(b'v', pv.reverse), (b't', pv.tree)] {
+            let kb = [k];
+            let ks = std::str::from_utf8(&kb).unwrap_or("?");
+            let segs: [Seg; 1] = [(ks, if on { btop::hi_st() } else { btop::inactive() })];
+            if end < left_end + btop::tag_width(&segs) + 1 {
+                break;
+            }
+            let w = btop::tag_r(s, r, end, 0, col, &segs, false);
+            if w == 0 {
+                break;
+            }
+            st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(k));
+            end -= w;
+        }
     }
     if in_.r.w < 14 || in_.r.h < 2 {
         return;
@@ -670,7 +685,10 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         && let Some(sel) = pv.rows.iter().find(|r| r.pid == spid)
     {
         let dh = 4usize;
-        draw_detail(s, in_.sub(0, 0, in_.r.w, dh), sel, mem_total_bytes, pv.proc_hist.get(&spid), pv.kill_confirm);
+        let dg = in_.sub(0, 0, in_.r.w, dh);
+        draw_detail(s, dg, sel, mem_total_bytes, pv.proc_hist.get(&spid), pv.kill_confirm);
+        // Tapping the detail header closes it without needing Enter/Esc
+        st.hits.add(dg.r.x, dg.r.y, dg.r.w, 1, Act::Key(b'\r'));
         for x in 0..in_.r.w {
             in_.put(s, x, dh, '─', btop::st_(col));
         }
@@ -884,6 +902,8 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, mem_total: Option<f64>,
         if ulen(&kp) + 2 < w {
             g.text_r(s, w, 0, &kp, btop::warn_st());
         }
+    } else if w >= 16 {
+        g.text_r(s, w, 0, " ×", btop::hi_st());
     }
     // Line 1: metrics + per-process CPU% sparkline
     let mem_s = match (row.mem, mem_total) {
