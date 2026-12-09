@@ -256,6 +256,9 @@ pub struct Mac {
     batt_w_last: Option<f64>,
     batt_pct_last: Option<f64>,
     ac_last: Option<i64>,
+    /// batt.min: minutes to empty (on battery) or to full (charging)
+    batt_min_id: Option<u32>,
+    batt_min_last: Option<f64>,
     /// adapter input (PowerTelemetryData SystemPowerIn), every 10 s
     p_in_id: Option<u32>,
     p_in_last: Option<f64>,
@@ -428,6 +431,8 @@ impl Mac {
             batt_w_last: None,
             batt_pct_last: None,
             ac_last: None,
+            batt_min_id: None,
+            batt_min_last: None,
             p_in_id: None,
             p_in_last: None,
             smc_list: Vec::new(),
@@ -771,7 +776,7 @@ impl Mac {
             self.last_slow = now_ns;
             self.read_temps();
             self.read_fans();
-            self.read_battery_slow();
+            self.read_battery_slow(reg);
             self.read_wifi_slow(reg);
         }
         if let Some(ids) = self.wifi_ids {
@@ -790,6 +795,9 @@ impl Mac {
         }
         if let Some(e) = self.ac_last {
             s.set(self.id.ac, e);
+        }
+        if let (Some(id), Some(m)) = (self.batt_min_id, self.batt_min_last) {
+            s.set(id, m.round() as i64);
         }
         for (k, v) in self.fan_last.iter().enumerate() {
             if let Some(v) = v {
@@ -1111,7 +1119,7 @@ impl Mac {
 
     /// Read battery %, AC status, battery watts, and adapter input watts in a
     /// single IOKit IPC on the 10 s slow tick instead of 6+ IPCs per sample.
-    fn read_battery_slow(&mut self) {
+    fn read_battery_slow(&mut self, reg: &mut Registry) {
         if self.batt == 0 {
             return;
         }
@@ -1130,6 +1138,19 @@ impl Mac {
             _ => None,
         };
         self.ac_last = bprop(&self.k.ext);
+        // AvgTimeToFull while charging, AvgTimeToEmpty on battery; 65535
+        // means "still calculating"
+        let mins = if bprop(&self.bk.charging).unwrap_or(0) != 0 {
+            bprop(&self.bk.to_full)
+        } else if self.ac_last.unwrap_or(0) == 0 {
+            bprop(&self.bk.to_empty)
+        } else {
+            None
+        };
+        self.batt_min_last = mins.filter(|&t| t > 0 && t < 65535).map(|t| t as f64);
+        if self.batt_min_last.is_some() && self.batt_min_id.is_none() {
+            self.batt_min_id = Some(reg.add("batt.min", 1));
+        }
         self.batt_w_last = match (bprop(&self.bk.voltage), bprop(&self.bk.amperage)) {
             (Some(v), Some(a)) => Some(v as f64 * a as f64 / 1e6),
             _ => None,

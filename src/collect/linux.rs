@@ -158,6 +158,12 @@ pub struct Linux {
     board_id: Option<u32>,
     fan_ids: Vec<(u32, usize)>,
     batt_id: Option<u32>,
+    /// batt (%), ac (0/1) and batt.min (to empty, or to full when on AC)
+    batt_ids: Option<[u32; 3]>,
+    /// /proc/net/wireless: wifi.rssi and wifi.noise (dBm), registered once a
+    /// wireless interface reports a level
+    f_wifi: Option<File>,
+    wifi_ids: Option<[u32; 2]>,
 }
 
 fn open(path: impl AsRef<Path>) -> Option<File> {
@@ -269,6 +275,9 @@ impl Linux {
             board_id: None,
             fan_ids: Vec::new(),
             batt_id: None,
+            batt_ids: None,
+            f_wifi: open("/proc/net/wireless"),
+            wifi_ids: None,
         };
         l.register_fixed(reg);
         l.read_cpu_name();
@@ -465,6 +474,7 @@ impl Linux {
         }
         if self.batt_id.is_none() && sensors::linux_battery().is_some() {
             self.batt_id = Some(reg.add("batt.w", 10));
+            self.batt_ids = Some([reg.add("batt", 1), reg.add("ac", 1), reg.add("batt.min", 1)]);
         }
     }
 
@@ -747,10 +757,24 @@ impl Linux {
             }
         }
         if let Some(bid) = self.batt_id
-            && let Some(w) = sensors::linux_battery().and_then(|b| b.watts)
+            && let Some(b) = sensors::linux_battery()
         {
-            s.set_f(bid, 10, w);
+            if let Some(w) = b.watts {
+                s.set_f(bid, 10, w);
+            }
+            if let Some([pct, ac, min]) = self.batt_ids {
+                if let Some(p) = b.pct {
+                    s.set_f(pct, 1, p);
+                }
+                if !b.state.is_empty() {
+                    s.set(ac, i64::from(b.state != "discharging"));
+                }
+                if let Some(m) = b.minutes.filter(|m| (0.0..100_000.0).contains(m)) {
+                    s.set(min, m.round() as i64);
+                }
+            }
         }
+        self.sample_wifi(reg, s);
         self.mark(0, &mut pt);
 
         if self.rapl.mode != Mode::None {
@@ -782,6 +806,19 @@ impl Linux {
         self.mark(4, &mut pt);
         self.buf = buf;
         self.prev_ns = now_ns;
+    }
+
+    /// Wi-Fi signal and noise of the first associated wireless interface
+    /// (wifi.rssi / wifi.noise, as macOS reports them through its helper).
+    fn sample_wifi(&mut self, reg: &mut Registry, s: &mut Sample) {
+        let mut b = [0u8; 1024];
+        let Some(text) = read_text(&self.f_wifi, &mut b) else { return };
+        let Some((_, level, noise)) = parse::parse_wireless(text) else { return };
+        let ids = *self.wifi_ids.get_or_insert_with(|| [reg.add("wifi.rssi", 1), reg.add("wifi.noise", 1)]);
+        s.set(ids[0], level.round() as i64);
+        if let Some(n) = noise {
+            s.set(ids[1], n.round() as i64);
+        }
     }
 
     fn sample_cpu(&mut self, reg: &mut Registry, s: &mut Sample, buf: &mut [u8], dt: f64) {
