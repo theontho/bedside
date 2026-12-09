@@ -2792,51 +2792,42 @@ fn touch_tile(s: &mut Screen, hits: &mut Hits, r: Rect, key: &str, label: &str, 
 }
 
 /// 3-row thumb-friendly bottom dock for narrow phone screens (`w < BARE_BELOW`).
-/// Left = PageUp / Host, Center (50% width) = `☰ MENU`, Right = PageDown / Fleet.
+/// Left = `f FLEET` (or `j JOBS`), Center = `☰ MENU`, Right = `Tab NEXT` (or `a AGENTS`).
 pub(crate) fn draw_touch_dock(st: &State, s: &mut Screen, y: usize, w: usize, hits: &mut Hits) {
     let h = s.h.saturating_sub(y);
     if h < 3 || w < 16 {
         return;
     }
     let th = t();
-    let lw = (w / 4).max(6);
-    let rw = (w / 4).max(6);
+    let lw = (w * 28 / 100).max(7);
+    let rw = (w * 28 / 100).max(7);
     let cw = w.saturating_sub(lw + rw);
     let lr = Rect { x: 0, y, w: lw, h: 3 };
     let cr = Rect { x: lw, y, w: cw, h: 3 };
     let rr = Rect { x: lw + cw, y, w: rw, h: 3 };
-    // Left tile
-    if st.vmax > 0 {
-        if st.vscroll > 0 {
-            let lbl = sf!(16, "▲ {}", st.vscroll);
-            touch_tile(s, hits, lr, "", &lbl, None, th.net_box, title_st(), Some(Act::Nav(super::input::Nav::PageUp)));
-        } else {
-            touch_tile(s, hits, lr, "", "TOP", None, th.div_line, inactive(), None);
-        }
-    } else if st.hosts.len() > 1 {
-        touch_tile(s, hits, lr, "Tab", "HOST", None, th.net_box, title_st(), Some(Act::Key(b'\t')));
+    if st.hosts.len() > 1 {
+        touch_tile(s, hits, lr, "f", "FLEET", None, th.net_box, title_st(), Some(Act::Key(b'f')));
     } else {
         touch_tile(s, hits, lr, "j", "JOBS", None, th.net_box, title_st(), Some(Act::Key(b'j')));
     }
-    // Center tile: giant MENU button (shows status or zoom mode if active)
+    let scroll_ind = match (st.vscroll > 0, st.vscroll < st.vmax) {
+        (true, true) => " ▲▼",
+        (true, false) => " ▲",
+        (false, true) => " ▼",
+        _ => "",
+    };
     let menu_lbl = if !st.status.is_empty() {
         sf!(48, "☰ {}", cut(&st.status, cw.saturating_sub(4)))
     } else if st.mode != super::Mode::Live {
-        sf!(48, "☰ MENU · {}", st.mode.name())
+        sf!(48, "☰ MENU {}{scroll_ind}", st.mode.name())
+    } else if !scroll_ind.is_empty() {
+        sf!(48, "☰ MENU{scroll_ind}")
     } else {
         sf!(48, "☰  MENU")
     };
     touch_tile(s, hits, cr, "", &menu_lbl, None, th.cpu_box, hi_st(), Some(Act::TouchMenu));
-    // Right tile
-    if st.vmax > 0 {
-        if st.vscroll < st.vmax {
-            let lbl = sf!(16, "▼ {}", st.vmax - st.vscroll);
-            touch_tile(s, hits, rr, "", &lbl, None, th.net_box, title_st(), Some(Act::Nav(super::input::Nav::PageDown)));
-        } else {
-            touch_tile(s, hits, rr, "", "END", None, th.div_line, inactive(), None);
-        }
-    } else if st.hosts.len() > 1 {
-        touch_tile(s, hits, rr, "f", "FLEET", None, th.net_box, title_st(), Some(Act::Key(b'f')));
+    if st.hosts.len() > 1 {
+        touch_tile(s, hits, rr, "Tab", "NEXT", None, th.net_box, title_st(), Some(Act::Key(b'\t')));
     } else {
         touch_tile(s, hits, rr, "a", "AGENTS", None, th.net_box, title_st(), Some(Act::Key(b'a')));
     }
@@ -3053,23 +3044,10 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
         }
     }
 
-    // Pinned Bottom bar: when scrollable (e.g. keyboard open), include big ▲ / ▼
-    // scroll buttons alongside CLOSE and QUIT so every section is 1 tap away.
-    if st.menu_vmax > 0 && w >= 28 {
-        let sw = (w / 5).max(5);
-        let qw = (w / 5).max(6);
-        let cw = w.saturating_sub(sw * 2 + qw);
-        let up_on = st.menu_scroll > 0;
-        let dn_on = st.menu_scroll < st.menu_vmax;
-        touch_tile(s, &mut hits, Rect { x: 0, y: bot_y, w: sw, h: bot_h }, "", "▲", None, if up_on { th.net_box } else { th.div_line }, if up_on { title_st() } else { inactive() }, up_on.then_some(Act::Nav(super::input::Nav::PageUp)));
-        touch_tile(s, &mut hits, Rect { x: sw, y: bot_y, w: cw, h: bot_h }, "Esc", "CLOSE", None, th.cpu_box, title_st(), Some(Act::TouchMenu));
-        touch_tile(s, &mut hits, Rect { x: sw + cw, y: bot_y, w: qw, h: bot_h }, "q", "QUIT", None, th.proc_box, warn_st(), Some(Act::Quit));
-        touch_tile(s, &mut hits, Rect { x: sw + cw + qw, y: bot_y, w: sw, h: bot_h }, "", "▼", None, if dn_on { th.net_box } else { th.div_line }, if dn_on { title_st() } else { inactive() }, dn_on.then_some(Act::Nav(super::input::Nav::PageDown)));
-    } else {
-        let close_w = (w * 2) / 3;
-        touch_tile(s, &mut hits, Rect { x: 0, y: bot_y, w: close_w, h: bot_h }, "Esc", "CLOSE MENU", None, th.cpu_box, title_st(), Some(Act::TouchMenu));
-        touch_tile(s, &mut hits, Rect { x: close_w, y: bot_y, w: w - close_w, h: bot_h }, "q", "QUIT", None, th.proc_box, warn_st(), Some(Act::Quit));
-    }
+    // Pinned Bottom bar: giant CLOSE MENU (2/3) + QUIT (1/3); body scrolls via swipe/wheel
+    let close_w = (w * 2) / 3;
+    touch_tile(s, &mut hits, Rect { x: 0, y: bot_y, w: close_w, h: bot_h }, "Esc", "CLOSE MENU", None, th.cpu_box, title_st(), Some(Act::TouchMenu));
+    touch_tile(s, &mut hits, Rect { x: close_w, y: bot_y, w: w - close_w, h: bot_h }, "q", "QUIT", None, th.proc_box, warn_st(), Some(Act::Quit));
     st.hits = hits;
 }
 
@@ -3762,9 +3740,10 @@ pub(crate) mod tests {
             // Borderless bare mode: top rule starts with '─', no side '│'
             assert_eq!(s.back[0].ch, '─', "{w}x{h}");
             assert_ne!(s.back[w].ch, '│', "{w}x{h}");
-            // 3-row bottom dock exposes a large central MENU tap zone
+            // 3-row bottom dock exposes FLEET, MENU, and NEXT host tap zones
             let menu_hit = st.hits.items.iter().find(|t| t.act == Act::TouchMenu).expect("TouchMenu hit");
             assert!(menu_hit.w >= 15 && menu_hit.h == 3, "{w}x{h} {menu_hit:?}");
+            assert!(st.hits.has(Act::Key(b'f')) && st.hits.has(Act::Key(b'\t')));
         }
         // Tap MENU -> full-screen big-button touch deck (zero clipping)
         assert!(st.act(Act::TouchMenu));
@@ -3803,8 +3782,7 @@ pub(crate) mod tests {
         st.draw(&mut s);
         assert_eq!(s.clipped, 0);
         assert!(st.menu_vmax > 0);
-        assert!(st.hits.has(Act::Nav(super::super::Nav::PageDown)));
-        // Scroll down to bottom via PageDown taps
+        // Scroll down to bottom via swipe/wheel/PageDown nav
         while st.menu_scroll < st.menu_vmax {
             assert!(st.act(Act::Nav(super::super::Nav::PageDown)));
         }
