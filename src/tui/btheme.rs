@@ -209,6 +209,28 @@ pub struct Opts {
     pub temp_scale: TempScale, // temp_scale: celsius | fahrenheit | kelvin
     pub cpu_upper: CpuStat,    // cpu_graph_upper
     pub cpu_lower: CpuLower,   // cpu_graph_lower
+    pub update_ms: u32,        // update_ms: 0 = auto (daemon interval), else ms
+}
+
+pub const UPDATE_STEPS_MS: [u32; 6] = [0, 500, 1000, 2000, 5000, 10000];
+
+pub fn next_update_ms(cur: u32) -> u32 {
+    for &s in &UPDATE_STEPS_MS {
+        if s > cur {
+            return s;
+        }
+    }
+    0
+}
+
+pub fn update_ms_label(ms: u32) -> super::SBuf<16> {
+    if ms == 0 {
+        super::sf!(16, "auto")
+    } else if ms.is_multiple_of(1000) {
+        super::sf!(16, "{}s", ms / 1000)
+    } else {
+        super::sf!(16, "{:.1}s", ms as f64 / 1000.0)
+    }
 }
 
 impl Default for Opts {
@@ -237,6 +259,7 @@ impl Default for Opts {
             temp_scale: TempScale::Celsius,
             cpu_upper: CpuStat::Total,
             cpu_lower: CpuLower::Auto,
+            update_ms: 0,
         }
     }
 }
@@ -355,6 +378,13 @@ pub fn apply_opt(o: &mut Opts, key: &str, val: &str) -> bool {
         "cpu_graph_lower" => {
             if let Some(st) = CpuLower::parse(val) {
                 o.cpu_lower = st;
+            }
+        }
+        "update_ms" => {
+            if val.eq_ignore_ascii_case("auto") {
+                o.update_ms = 0;
+            } else if let Ok(n) = val.trim().parse::<u32>() {
+                o.update_ms = if n == 0 { 0 } else { n.clamp(200, 60_000) };
             }
         }
         _ => return false,
@@ -531,6 +561,9 @@ pub fn format_toml(o: &Opts, to: &TextOpts, t: &Theme) -> String {
         let _ = writeln!(s, "custom_cpu_name = \"{}\"", escape_toml(&to.custom_cpu_name));
     }
     let _ = writeln!(s, "show_uptime = {}", o.uptime);
+    if o.update_ms > 0 {
+        let _ = writeln!(s, "update_ms = {}", o.update_ms);
+    }
     let _ = writeln!(s, "\n[theme]");
     for (k, v) in [
         ("main_bg", t.main_bg),
@@ -727,10 +760,11 @@ mod tests {
         let (name, skipped) = parse_conf_text(
             &mut o,
             &mut to,
-            "color_theme = \"current\"\ntheme_background = false\nrounded_corners = true\ncpu_single_graph = false\nshow_coretemp = false\nnet_sync = true\nupdate_ms = 1500\nvim_keys = true\ngraph_symbol = \"block\"\ntemp_scale = \"fahrenheit\"\nbase_10_sizes = true\nio_mode = true\ncpu_graph_upper = \"user\"\ncpu_graph_lower = \"system\"\nnet_iface = \"en0\"\ndisks_filter = \"exclude=/boot\"\ncustom_cpu_name = \"My CPU\"\n",
+            "color_theme = \"current\"\ntheme_background = false\nrounded_corners = true\ncpu_single_graph = false\nshow_coretemp = false\nnet_sync = true\nupdate_ms = 1500\nclock_format = \"%X\"\nvim_keys = true\ngraph_symbol = \"block\"\ntemp_scale = \"fahrenheit\"\nbase_10_sizes = true\nio_mode = true\ncpu_graph_upper = \"user\"\ncpu_graph_lower = \"system\"\nnet_iface = \"en0\"\ndisks_filter = \"exclude=/boot\"\ncustom_cpu_name = \"My CPU\"\n",
         );
         assert_eq!(name.as_deref(), Some("current"));
         assert!(!o.background && o.rounded && !o.coretemp && o.net_sync && o.vim_keys && o.base_10_sizes && o.io_mode);
+        assert_eq!(o.update_ms, 1500);
         assert_eq!(o.graph_symbol, Symbol::Block);
         assert_eq!(o.temp_scale, TempScale::Fahrenheit);
         assert_eq!(o.cpu_upper, CpuStat::User);
@@ -738,7 +772,7 @@ mod tests {
         assert_eq!(to.net_iface, "en0");
         assert_eq!(to.disks_filter, "exclude=/boot");
         assert_eq!(to.custom_cpu_name, "My CPU");
-        assert_eq!(skipped, vec!["update_ms"]);
+        assert_eq!(skipped, vec!["clock_format"]);
     }
 
     #[test]

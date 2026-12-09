@@ -1195,11 +1195,17 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, hits: &mut Hits) {
         // what is left, so narrow windows keep the battery. The interval
         // shows live ("2s") or the zoom window ("zoom 1h"); +/- zoom here,
         // unlike btop where they set the interval, so no -/+ marks.
-        let zl = if st.zoomed() { sf!(24, "zoom {}", st.mode.name()) } else { sf!(24, "{}s", st.interval_s) };
+        let zl = if st.zoomed() {
+            sf!(24, "zoom {}", st.mode.name())
+        } else if btheme::opts().update_ms > 0 {
+            sf!(24, "{}", btheme::update_ms_label(btheme::opts().update_ms))
+        } else {
+            sf!(24, "{}s", st.interval_s)
+        };
         let mut end = r.w - 1;
         let zw = tag_r(s, r, end, 0, col, &[(&zl, title_st())], false);
-        if zw > 0 && st.zoomed() {
-            hits.add(r.x + end - zw, r.y, zw, 1, Act::Key(b'L'));
+        if zw > 0 {
+            hits.add(r.x + end - zw, r.y, zw, 1, if st.zoomed() { Act::Key(b'L') } else { Act::HelpOpt(11) });
         }
         end = end.saturating_sub(zw);
         if btheme::opts().battery
@@ -2545,7 +2551,7 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
 
 // ---------------------------------------------------------------- help & options overlay
 
-pub(crate) const HELP_OPT_COUNT: usize = 11;
+pub(crate) const HELP_OPT_COUNT: usize = 12;
 
 /// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
 /// over `s`, registering tap/click hits for every option, panel and action so
@@ -2558,7 +2564,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     let th = t();
     let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(86);
     let split_est = mw.saturating_sub(2) >= 64;
-    let want_h = if split_est { 18 } else { 17 };
+    let want_h = if split_est { 19 } else { 18 };
     let mh = s.h.saturating_sub(2).min(want_h);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
     let bg = if btheme::opts().background { th.main_bg } else { Ink::Default };
@@ -2583,6 +2589,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     }
     let bo = btheme::opts();
     let onoff = |b: bool| if b { "on" } else { "off" };
+    let rate_lbl = btheme::update_ms_label(bo.update_ms);
     let opts: [(&str, &str); HELP_OPT_COUNT] = [
         ("Graph symbol", bo.graph_symbol.as_str()),
         ("16-color TTY", onoff(bo.low_color)),
@@ -2595,6 +2602,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         ("CPU single", onoff(bo.single_graph)),
         ("Disk I/O mode", onoff(st.disk_io_mode)),
         ("Vim keys j/k", onoff(bo.vim_keys)),
+        ("Sample rate", &rate_lbl),
     ];
     // Reserve bottom 4 rows when room: divider, tappable Panels row, Presets/Actions row
     let show_panels_row = in_.r.h >= 15;
@@ -2876,8 +2884,8 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     // Virtual menu body height: keep 4-row tiles for all subtitle cards (menu scrolls cleanly)
     let row_h = 4usize;
     let sm_h = 3usize;
-    // 4 section labels + 10 row_h tile rows (2 views + 8 settings) + 3 sm_h tile rows
-    let total_h = 4 + 10 * row_h + 3 * sm_h;
+    // 4 section labels + 11 row_h tile rows (2 views + 9 settings) + 3 sm_h tile rows
+    let total_h = 4 + 11 * row_h + 3 * sm_h;
 
     st.menu_vmax = total_h.saturating_sub(body_h);
     st.menu_page = body_h;
@@ -2946,52 +2954,58 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     let bo = btheme::opts();
     let onoff = |b: bool| if b { "on" } else { "off" };
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "GRAPH STYLE", Some(bo.graph_symbol.as_str()), th.mem_box, title_st(), Some(Act::HelpOpt(0)));
+        let rate_sub = if bo.update_ms == 0 { sf!(24, "auto ({}s)", st.interval_s) } else { sf!(24, "{}", btheme::update_ms_label(bo.update_ms)) };
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "SAMPLE RATE", Some(&rate_sub), if bo.update_ms > 0 { th.hi_fg } else { th.cpu_box }, title_st(), Some(Act::HelpOpt(11)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "GRAPH STYLE", Some(bo.graph_symbol.as_str()), th.mem_box, title_st(), Some(Act::HelpOpt(0)));
+        y += row_h;
+    }
+    {
         let d_sub = if st.disk_io_mode { "I/O graphs" } else { "space bars" };
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "I", "DISKS MODE", Some(d_sub), if st.disk_io_mode { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::Key(b'I')));
-        y += row_h;
-    }
-    {
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "I", "DISKS MODE", Some(d_sub), if st.disk_io_mode { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::Key(b'I')));
         let n_sub = st.net_iface.as_deref().unwrap_or("all NICs");
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "i", "NET IFACE", Some(n_sub), if st.net_iface.is_some() { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b'i')));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "s", "NET SYNC", Some(onoff(st.net_sync)), if st.net_sync { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b's')));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "i", "NET IFACE", Some(n_sub), if st.net_iface.is_some() { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b'i')));
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "TEMP UNIT", Some(bo.temp_scale.as_str()), th.net_box, title_st(), Some(Act::HelpOpt(2)));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "s", "NET SYNC", Some(onoff(st.net_sync)), if st.net_sync { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b's')));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "TEMP UNIT", Some(bo.temp_scale.as_str()), th.net_box, title_st(), Some(Act::HelpOpt(2)));
+        y += row_h;
+    }
+    {
         let sz_sub = if bo.base_10_sizes { "base-10 (kB)" } else { "base-2 (KiB)" };
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "SIZE UNITS", Some(sz_sub), th.net_box, title_st(), Some(Act::HelpOpt(3)));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "SIZE UNITS", Some(sz_sub), th.net_box, title_st(), Some(Act::HelpOpt(3)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "CPU UPPER", Some(bo.cpu_upper.as_str()), th.cpu_box, title_st(), Some(Act::HelpOpt(6)));
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "CPU UPPER", Some(bo.cpu_upper.as_str()), th.cpu_box, title_st(), Some(Act::HelpOpt(6)));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "CPU LOWER", Some(bo.cpu_lower.as_str()), th.cpu_box, title_st(), Some(Act::HelpOpt(7)));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "CPU LOWER", Some(bo.cpu_lower.as_str()), th.cpu_box, title_st(), Some(Act::HelpOpt(7)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "CPU SINGLE", Some(onoff(bo.single_graph)), if bo.single_graph { th.hi_fg } else { th.cpu_box }, title_st(), Some(Act::HelpOpt(8)));
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "CPU SINGLE", Some(onoff(bo.single_graph)), if bo.single_graph { th.hi_fg } else { th.cpu_box }, title_st(), Some(Act::HelpOpt(8)));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "16-COLOR TTY", Some(onoff(bo.low_color)), if bo.low_color { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(1)));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "16-COLOR TTY", Some(onoff(bo.low_color)), if bo.low_color { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(1)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "ROUNDED BOX", Some(onoff(bo.rounded)), th.div_line, title_st(), Some(Act::HelpOpt(4)));
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "ROUNDED BOX", Some(onoff(bo.rounded)), th.div_line, title_st(), Some(Act::HelpOpt(4)));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "THEME BG", Some(onoff(bo.background)), th.div_line, title_st(), Some(Act::HelpOpt(5)));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "THEME BG", Some(onoff(bo.background)), th.div_line, title_st(), Some(Act::HelpOpt(5)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "VIM KEYS j/k", Some(onoff(bo.vim_keys)), if bo.vim_keys { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(10)));
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "VIM KEYS j/k", Some(onoff(bo.vim_keys)), if bo.vim_keys { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(10)));
         let pv_sub = match super::privacy() {
             0 => "off",
             1 => "hide names",
             _ => "hide all",
         };
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "p", "PRIVACY", Some(pv_sub), if super::privacy() > 0 { th.hi_fg } else { th.div_line }, title_st(), Some(Act::Key(b'p')));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "p", "PRIVACY", Some(pv_sub), if super::privacy() > 0 { th.hi_fg } else { th.div_line }, title_st(), Some(Act::Key(b'p')));
+        let v_sub = if st.style == super::ViewStyle::Btop { "btop" } else { "classic" };
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "b", "VIEW STYLE", Some(v_sub), th.div_line, title_st(), Some(Act::MenuDo(b'b')));
         y += row_h;
     }
     {
-        let v_sub = if st.style == super::ViewStyle::Btop { "btop" } else { "classic" };
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "b", "VIEW STYLE", Some(v_sub), th.div_line, title_st(), Some(Act::MenuDo(b'b')));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "r", "RECONNECT", Some("refresh daemon"), th.div_line, title_st(), Some(Act::MenuDo(b'r')));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "r", "RECONNECT", Some("refresh daemon"), th.div_line, title_st(), Some(Act::MenuDo(b'r')));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "0", "RESET PANELS", Some("show defaults"), th.div_line, title_st(), Some(Act::Key(b'0')));
         y += row_h;
     }
 

@@ -1729,6 +1729,7 @@ impl<'c> State<'c> {
                 o.io_mode = self.disk_io_mode;
             }
             10 => o.vim_keys = !o.vim_keys,
+            11 => o.update_ms = btheme::next_update_ms(o.update_ms),
             _ => return,
         }
         btheme::set_opts(o);
@@ -2859,7 +2860,11 @@ impl State<'_> {
         }
         let m = self.mode.name();
         let mode = if self.offset > 0 { sf!(32, "{m} -{}h", self.offset.div_euclid(3600)) } else { sf!(32, "{m}") };
-        let ivl = sf!(16, "{}s", self.interval_s);
+        let ivl = if btheme::opts().update_ms > 0 {
+            btheme::update_ms_label(btheme::opts().update_ms)
+        } else {
+            sf!(16, "{}s", self.interval_s)
+        };
         let btop_ = self.style == ViewStyle::Btop;
         let sync = match (btop_, self.net_sync) {
             (false, _) => "",
@@ -3310,6 +3315,7 @@ impl App<'_> {
         self.connect_host();
         let mut next_local_ns = sys::mono_ns() + 300_000_000;
         let mut dirty = true;
+        let mut last_draw_ns = 0u64;
         let mut last_age_s = 0;
         let mut stdout = io::stdout();
         let mut kb = [0u8; input::READ_MAX];
@@ -3343,6 +3349,7 @@ impl App<'_> {
                 self.st.draw(&mut self.scr);
                 self.bytes_out += self.scr.flush(&mut stdout) as u64;
                 self.frames += 1;
+                last_draw_ns = sys::mono_ns();
                 dirty = false;
             }
             // ask for what the frame just drawn shows (the drawing decides
@@ -3364,7 +3371,12 @@ impl App<'_> {
                 && !self.st.show_fleet
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                self.st.pv.maybe_request(cn, &self.st.info, self.st.interval_s);
+                let eff_s = if btheme::opts().update_ms > 0 {
+                    self.st.interval_s.max((btheme::opts().update_ms / 1000).max(1))
+                } else {
+                    self.st.interval_s
+                };
+                self.st.pv.maybe_request(cn, &self.st.info, eff_s);
             }
             // stdin, wake pipe, the main connection (fd -1 when there is
             // none: poll skips it), then the fleet view's connections
@@ -3424,15 +3436,22 @@ impl App<'_> {
                 && let Some(cn) = self.st.conn.as_mut()
             {
                 // timeout/interrupt: nothing new yet, the liveness check decides
+                let mut closed = false;
                 match cn.fill(0) {
                     Ok(true) => {
                         self.st.last_frame_ns = sys::mono_ns();
                         self.st.drain_frames();
                     }
-                    Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => self.st.conn_lost("closed"),
+                    Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => {
+                        self.st.conn_lost("closed");
+                        closed = true;
+                    }
                     Err(_) => {}
                 }
-                dirty = true;
+                let min_ns = btheme::opts().update_ms as u64 * 1_000_000;
+                if closed || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
+                    dirty = true;
+                }
             }
             // a connection that silently died (network change, sleep) sends
             // nothing: live frames arrive every interval, so give up after 3
@@ -3451,7 +3470,12 @@ impl App<'_> {
             }
             if self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
                 self.st.local_sample();
-                next_local_ns = sys::mono_ns() + self.st.interval_s as u64 * 1_000_000_000;
+                let step_ns = if btheme::opts().update_ms > 0 {
+                    btheme::opts().update_ms as u64 * 1_000_000
+                } else {
+                    self.st.interval_s as u64 * 1_000_000_000
+                };
+                next_local_ns = sys::mono_ns() + step_ns;
                 dirty = true;
             }
         }
