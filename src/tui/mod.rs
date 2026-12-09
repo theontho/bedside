@@ -1014,6 +1014,9 @@ pub(crate) struct State<'c> {
     bg_known: bool,
     /// the terminal answered the colour-scheme query (DSR 996)
     scheme_reports: bool,
+    /// local on macOS: the system appearance stands in for a terminal that
+    /// does not tell its background colour (OSC 11)
+    os_scheme: bool,
     /// The status line says "reconnected; waiting for data" until a live
     /// frame arrives.
     await_live: bool,
@@ -1116,6 +1119,7 @@ impl<'c> State<'c> {
             key_pend_ns: 0,
             bg_known: false,
             scheme_reports: false,
+            os_scheme: false,
             await_live: false,
             pv: panels::PanelState::new(),
             panel_show: [None; btop::BOX_COUNT],
@@ -1863,7 +1867,11 @@ impl<'c> State<'c> {
                 Key::Csi { params, fin } if btheme::scheme_report_light(params, fin).is_some() => {
                     i += len;
                     self.scheme_reports = true;
-                    changed |= btheme::scheme_report_light(params, fin).is_some_and(btheme::set_light);
+                    // a terminal that hides its background (Rex) may call
+                    // itself dark while it draws light: macOS knows better
+                    if !(self.os_scheme && !self.bg_known) {
+                        changed |= btheme::scheme_report_light(params, fin).is_some_and(btheme::set_light);
+                    }
                     continue;
                 }
                 Key::Csi { .. } | Key::Ss3(_) => {
@@ -3369,6 +3377,12 @@ impl App<'_> {
         if let Some(light) = std::env::var("COLORFGBG").ok().and_then(|v| btheme::colorfgbg_light(&v)) {
             btheme::set_light(light);
         }
+        if btheme::is_auto()
+            && let Some(light) = os_light()
+        {
+            self.st.os_scheme = true;
+            btheme::set_light(light);
+        }
         t.enter();
         self.st.tty = true;
         term::set_active(Some(&t));
@@ -3400,6 +3414,13 @@ impl App<'_> {
                 if btheme::is_auto() && (self.st.bg_known || self.st.scheme_reports) {
                     let _ = stdout.write_all(term::BG_QUERY.as_bytes());
                     let _ = stdout.flush();
+                }
+                if btheme::is_auto()
+                    && self.st.os_scheme
+                    && !self.st.bg_known
+                    && let Some(light) = os_light()
+                {
+                    dirty |= btheme::set_light(light);
                 }
             }
             let (w, h) = t.size();
@@ -3685,6 +3706,21 @@ impl App<'_> {
         writeln!(out, "----")?;
         out.flush()
     }
+}
+
+/// macOS's appearance (light or dark) when vitals runs on this Mac, not
+/// over SSH: `defaults` prints "Dark" in dark mode and fails in light mode.
+fn os_light() -> Option<bool> {
+    if !cfg!(target_os = "macos") || std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    Some(!(out.status.success() && String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark")))
 }
 
 /// How often the auto theme re-asks the terminal for its colour scheme.
