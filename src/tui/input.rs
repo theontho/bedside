@@ -22,6 +22,9 @@ pub enum Key<'a> {
     Ss3(u8),
     /// a mouse report (SGR ESC [ < b ; x ; y M/m, or legacy ESC [ M b x y)
     Mouse(Mouse),
+    /// ESC ] payload, ended by BEL or ESC \\ (a terminal's reply, such as
+    /// the background colour)
+    Osc(&'a [u8]),
     /// alt+key, a lone ESC, a malformed sequence: skipped
     Ignored,
     /// ESC [ or ESC O whose end is not in this read
@@ -166,6 +169,22 @@ pub fn parse_key(b: &[u8]) -> (Key<'_>, usize) {
                 return (Key::Ss3(if i == 2 { b[i] } else { 0 }), i + 1);
             }
             (Key::Ignored, i)
+        }
+        b']' => {
+            // a reply is never typed: read it whole up to its terminator
+            let mut i = 2;
+            while i < b.len() {
+                match b[i] {
+                    0x07 => return (Key::Osc(&b[2..i]), i + 1),
+                    0x1b if i + 1 < b.len() => {
+                        let n = if b[i + 1] == b'\\' { i + 2 } else { i + 1 };
+                        return (Key::Osc(&b[2..i]), n);
+                    }
+                    0x1b => break,
+                    _ => i += 1,
+                }
+            }
+            (Key::Incomplete, b.len())
         }
         // ESC ESC [ C (alt+arrow): the second ESC starts the sequence
         0x1b => (Key::Ignored, 1),
@@ -379,6 +398,17 @@ mod tests {
             Key::Mouse(m) => m,
             other => panic!("not a mouse report: {other:?}"),
         }
+    }
+
+    #[test]
+    fn osc_replies_are_one_key() {
+        let (k, n) = parse_key(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\q");
+        assert_eq!(k, Key::Osc(b"11;rgb:ffff/ffff/ffff"));
+        assert_eq!(n, 25);
+        let (k, n) = parse_key(b"\x1b]11;rgb:00/00/00\x07");
+        assert_eq!((k, n), (Key::Osc(b"11;rgb:00/00/00"), 18));
+        assert_eq!(parse_key(b"\x1b]11;rgb:ff").0, Key::Incomplete);
+        assert_eq!(parse_key(b"\x1b]11;rgb:ff\x1b").0, Key::Incomplete);
     }
 
     #[test]

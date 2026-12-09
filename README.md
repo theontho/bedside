@@ -464,8 +464,17 @@ Colours and btop-view options live in vitals' own `~/.config/vitals/config.toml`
 To import an existing `btop.conf` and its theme palette into `config.toml` once,
 run `vitals import-btop` (unsupported `btop.conf` keys are reported and skipped).
 
-Built-in palettes: `default` (btop's), `dark`, `light`, `dusk` and `mono`.
-Pick one live with **Theme** in the `?` options overlay or the touch menu; the
+Built-in palettes: `default` (btop's), `dark`, `light`, `dusk` and `mono`,
+plus `auto`, which follows the terminal: `default` on a dark background and
+`light` on a light one. `auto` is what you get when `[theme]` sets no palette.
+It asks the terminal for its background colour (OSC 11) at startup, and
+switches live when the terminal changes appearance: at once on terminals
+that send colour-scheme reports (mode 2031: Ghostty, kitty, Contour and
+others), otherwise within 5 s on terminals that answer OSC 11. A terminal
+that answers neither stays dark unless `COLORFGBG` says its background is
+light. `dark = "NAME"` and `light = "NAME"` under `[theme]` choose the
+preset for each side. Pick a palette live with **Theme** in the `?` options
+overlay or the touch menu (it cycles through `auto` and every preset); the
 choice is saved as `preset = "NAME"` under `[theme]`. Colour keys under
 `[theme]` override the preset (a palette that matches no preset is saved
 colour by colour). On a light terminal, `light` with `theme_background = false`
@@ -545,7 +554,8 @@ mouse = true                  # TUI clicks, wheel and swipes (false: the termina
 mem_graphs = "merged"         # btop memory box: "merged" or "split"
 # [btop] and [theme] sections hold btop-view options and palette colours
 # directly (run `vitals import-btop` to populate them from btop.conf).
-# [theme] preset = "light" picks a built-in palette (default dark light dusk mono).
+# [theme] preset = "light" picks a built-in palette (auto default dark light dusk mono);
+# auto (the default) follows the terminal's light or dark background.
 
 [retention]                   # days, or 30d / 2y
 raw = 30
