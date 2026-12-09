@@ -418,12 +418,13 @@ pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 const SCREEN_ON: &str = "\x1b[?1049h\x1b[?25l";
 const SCREEN_OFF: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
 /// Colour-scheme reports on (mode 2031: the terminal says when it turns
-/// light or dark) and a query for the background colour (OSC 11), which
-/// together let `preset = "auto"` follow the terminal.
-pub const APPEAR_ON: &str = "\x1b[?2031h\x1b]11;?\x1b\\";
+/// light or dark) and queries for the scheme now (DSR 996) and the
+/// background colour (OSC 11), so `preset = "auto"` can follow the terminal.
+pub const APPEAR_ON: &str = "\x1b[?2031h\x1b[?996n\x1b]11;?\x1b\\";
 const APPEAR_OFF: &str = "\x1b[?2031l";
-/// Ask again for the background colour (for terminals without mode 2031).
-pub const BG_QUERY: &str = "\x1b]11;?\x1b\\";
+/// Ask again for the colour scheme and background (for terminals that do
+/// not report a change by themselves).
+pub const BG_QUERY: &str = "\x1b[?996n\x1b]11;?\x1b\\";
 
 /// The terminal's modes. `leave` is async-signal-safe (write and tcsetattr
 /// only, flags in atomics): the signal and panic paths use it too.
@@ -492,7 +493,7 @@ impl Term {
             // SAFETY: tio is a valid termios derived from the saved one.
             unsafe { libc::tcsetattr(self.fd_in, libc::TCSAFLUSH, &tio) };
         }
-        let mut b = [0u8; 64];
+        let mut b = [0u8; 96];
         let mut n = SCREEN_ON.len();
         b[..n].copy_from_slice(SCREEN_ON.as_bytes());
         let on = self.mouse && out_tty;

@@ -1012,8 +1012,7 @@ pub(crate) struct State<'c> {
     key_pend_ns: u64,
     /// the terminal answered the background-colour query (OSC 11)
     bg_known: bool,
-    /// the terminal sends colour-scheme reports (mode 2031), so it need
-    /// not be asked again
+    /// the terminal answered the colour-scheme query (DSR 996)
     scheme_reports: bool,
     /// The status line says "reconnected; waiting for data" until a live
     /// frame arrives.
@@ -3394,11 +3393,11 @@ impl App<'_> {
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
         let mut next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
-            // auto theme on a terminal that answers OSC 11 but sends no
-            // scheme reports: ask again now and then to follow a change
+            // auto theme: ask a terminal that answered before again now and
+            // then, since not every one reports a change by itself
             if sys::mono_ns() >= next_bg_query_ns {
                 next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
-                if btheme::is_auto() && self.st.bg_known && !self.st.scheme_reports {
+                if btheme::is_auto() && (self.st.bg_known || self.st.scheme_reports) {
                     let _ = stdout.write_all(term::BG_QUERY.as_bytes());
                     let _ = stdout.flush();
                 }
@@ -3688,8 +3687,7 @@ impl App<'_> {
     }
 }
 
-/// How often the auto theme re-asks a terminal without scheme reports for
-/// its background colour.
+/// How often the auto theme re-asks the terminal for its colour scheme.
 const BG_QUERY_NS: u64 = 5_000_000_000;
 
 /// Zoom levels `--zoom` accepts (0 = live .. 4 = 1 month).
