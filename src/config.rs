@@ -68,8 +68,12 @@ pub struct Config {
     pub tokens: PathBuf,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
-    /// btop view theme: a btop theme name or path ("" = what btop.conf says).
+    /// Legacy key (kept parsed for backwards compatibility; use `[theme]` via `vitals import-btop`).
     pub btop_theme: String,
+    /// `[btop]` view options stored directly in vitals' config.toml.
+    pub btop_opts: crate::tui::btheme::Opts,
+    /// `[theme]` colour entries (`main_bg`, `cpu_box`, `cpu_start`, ...).
+    pub theme_entries: Vec<(String, String)>,
     /// TUI: how long a host switched away from keeps its state ([cache] ttl).
     pub cache_ttl: i64,
     /// `summary`'s "% time above" limits ([thresholds]; names or globs),
@@ -116,6 +120,8 @@ impl Default for Config {
             tokens: PathBuf::new(),
             mem_graphs: "merged".into(),
             btop_theme: String::new(),
+            btop_opts: crate::tui::btheme::Opts::default(),
+            theme_entries: Vec::new(),
             cache_ttl: 900,
             thresholds: Vec::new(),
             agents: true,
@@ -143,6 +149,10 @@ fn config_dir() -> String {
         Some(x) => format!("{x}/{APP}"),
         None => format!("{}/.config/{APP}", sys::home()),
     }
+}
+
+pub fn default_path() -> PathBuf {
+    PathBuf::from(format!("{}/config.toml", config_dir()))
 }
 
 pub fn default_socket(data_dir: &std::path::Path) -> String {
@@ -397,6 +407,13 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 };
                 cfg.thresholds.retain(|t| t.pattern != key);
                 cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
+            }
+            "btop" => {
+                crate::tui::btheme::apply_opt(&mut cfg.btop_opts, key, val);
+            }
+            "theme" => {
+                cfg.theme_entries.retain(|(k, _)| k != key);
+                cfg.theme_entries.push((key.to_string(), val.to_string()));
             }
             "hosts" => cfg.hosts.push(parse_host(key, val_raw).map_err(|e| format!("config line {}: {e}", lineno + 1))?),
             "plug" | "power.plug" => match key {
