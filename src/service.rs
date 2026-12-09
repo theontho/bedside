@@ -1,11 +1,11 @@
-//! `vitals service enable | disable | status`: run the daemon as a user
+//! `bedside service enable | disable | status`: run the daemon as a user
 //! service, opt-in per machine (as host-telemetry's enable/disable).
 //!
-//! - Linux: a systemd user unit, `~/.config/systemd/user/vitals.service`
-//!   (contrib/vitals.service); enable = install it, enable at login,
+//! - Linux: a systemd user unit, `~/.config/systemd/user/bedside.service`
+//!   (contrib/bedside.service); enable = install it, enable at login,
 //!   (re)start now; disable = stop and disable (the file stays).
-//! - macOS: a LaunchAgent, `~/Library/LaunchAgents/com.theontho.vitals.plist`
-//!   (contrib/com.theontho.vitals.plist); enable = install it, clear the
+//! - macOS: a LaunchAgent, `~/Library/LaunchAgents/com.theontho.bedside.plist`
+//!   (contrib/com.theontho.bedside.plist); enable = install it, clear the
 //!   launchd "disabled" override and (re)load it; disable = set the override
 //!   (so it stays off across logins) and unload it.
 //!
@@ -17,18 +17,23 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const UNIT: &str = "vitals.service";
-pub const LABEL: &str = "com.theontho.vitals";
-pub const HELPER_LABEL: &str = "com.theontho.vitals-helper";
-const SYSTEMD_UNIT: &str = include_str!("../contrib/vitals.service");
-const PLIST: &str = include_str!("../contrib/com.theontho.vitals.plist");
-const HELPER_PLIST: &str = include_str!("../contrib/com.theontho.vitals-helper.plist");
+pub const UNIT: &str = "bedside.service";
+pub const LABEL: &str = "com.theontho.bedside";
+pub const HELPER_LABEL: &str = "com.theontho.bedside-helper";
+/// The service names bedside had as vitals: `enable` replaces them.
+const LEGACY_UNIT: &str = "vitals.service";
+const LEGACY_LABEL: &str = "com.theontho.vitals";
+const SYSTEMD_UNIT: &str = include_str!("../contrib/bedside.service");
+const PLIST: &str = include_str!("../contrib/com.theontho.bedside.plist");
+const HELPER_PLIST: &str = include_str!("../contrib/com.theontho.bedside-helper.plist");
 
 #[derive(Debug, PartialEq)]
 enum Step {
     /// create the parent directory and write the file (if it differs)
     Write(PathBuf, String),
     Mkdir(PathBuf),
+    /// remove a file (a missing one is fine)
+    Remove(PathBuf),
     /// a command that must succeed
     Run(Vec<String>),
     /// a command whose failure is fine (unloading what is not loaded)
@@ -50,6 +55,14 @@ struct Env {
     uid: u32,
     /// systemd user unit directory
     unit_dir: PathBuf,
+    /// a service of the old name (vitals) is installed
+    legacy: bool,
+}
+
+impl Env {
+    fn legacy_plist(&self) -> String {
+        format!("{}/Library/LaunchAgents/{LEGACY_LABEL}.plist", self.home)
+    }
 }
 
 fn cmd(args: &[&str]) -> Vec<String> {
@@ -58,12 +71,12 @@ fn cmd(args: &[&str]) -> Vec<String> {
 
 fn render_unit(bin: &str) -> String {
     let exec = if bin.contains(char::is_whitespace) { format!("\"{bin}\"") } else { bin.to_string() };
-    SYSTEMD_UNIT.replace("%h/.local/bin/vitals", &exec)
+    SYSTEMD_UNIT.replace("%h/.local/bin/bedside", &exec)
 }
 
 fn render_plist(bin: &str, home: &str) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    PLIST.replace("@HOME@/.local/bin/vitals", &esc(bin)).replace("@HOME@", &esc(home))
+    PLIST.replace("@HOME@/.local/bin/bedside", &esc(bin)).replace("@HOME@", &esc(home))
 }
 
 fn render_helper_plist(bin: &str, gid: u32) -> String {
@@ -80,7 +93,23 @@ fn plan(env: &Env, verb: &str) -> Option<Vec<Step>> {
     let domain = format!("gui/{}", env.uid);
     let target = format!("{domain}/{LABEL}");
     let plist = format!("{}/Library/LaunchAgents/{LABEL}.plist", env.home);
-    Some(match (env.os, verb) {
+    // the old (vitals) service goes first: its daemon holds the data folder
+    let mut steps = Vec::new();
+    if env.legacy && verb == "enable" {
+        match env.os {
+            Os::Linux => {
+                steps.push(Step::Try(ctl(&["disable", "--now", LEGACY_UNIT])));
+                steps.push(Step::Remove(env.unit_dir.join(LEGACY_UNIT)));
+            }
+            Os::Mac => {
+                let old = format!("{domain}/{LEGACY_LABEL}");
+                steps.push(Step::Try(cmd(&["launchctl", "bootout", &old])));
+                steps.push(Step::WaitUnloaded(old));
+                steps.push(Step::Remove(env.legacy_plist().into()));
+            }
+        }
+    }
+    steps.extend(match (env.os, verb) {
         (Os::Linux, "enable") => vec![
             Step::Write(env.unit_dir.join(UNIT), render_unit(&env.bin)),
             Step::Run(ctl(&["daemon-reload"])),
@@ -100,13 +129,15 @@ fn plan(env: &Env, verb: &str) -> Option<Vec<Step>> {
         ],
         (Os::Mac, "disable") => vec![Step::Run(cmd(&["launchctl", "disable", &target])), Step::Try(cmd(&["launchctl", "bootout", &target]))],
         _ => return None,
-    })
+    });
+    Some(steps)
 }
 
 fn describe(s: &Step) -> String {
     match s {
         Step::Write(p, _) => format!("write {}", p.display()),
         Step::Mkdir(p) => format!("mkdir -p {}", p.display()),
+        Step::Remove(p) => format!("rm -f {}", p.display()),
         Step::Run(a) => a.join(" "),
         Step::Try(a) => format!("{} (may fail)", a.join(" ")),
         Step::WaitUnloaded(t) => format!("wait until {t} is unloaded"),
@@ -121,6 +152,11 @@ fn execute(steps: &[Step]) -> io::Result<()> {
     for s in steps {
         match s {
             Step::Mkdir(p) => sys::mkdirp(p)?,
+            Step::Remove(p) => match std::fs::remove_file(p) {
+                Ok(()) => println!("removed {}", p.display()),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            },
             Step::Write(p, text) => {
                 if let Some(dir) = p.parent() {
                     sys::mkdirp(dir)?;
@@ -189,12 +225,12 @@ fn status(env: &Env, cfg: &Config) -> io::Result<()> {
                 if crate::macos_helper::probe_path(&hsock) {
                     println!("{HELPER_LABEL}: active ({hsock})");
                 } else {
-                    println!("{HELPER_LABEL}: not running (optional; 'vitals service helper-plist' for setup)");
+                    println!("{HELPER_LABEL}: not running (optional; 'bedside service helper-plist' for setup)");
                 }
             }
         }
     }
-    println!("socket {}  ·  data {}  (vitals status for the daemon's view)", cfg.socket, cfg.data_dir.display());
+    println!("socket {}  ·  data {}  (bedside status for the daemon's view)", cfg.socket, cfg.data_dir.display());
     Ok(())
 }
 
@@ -206,13 +242,19 @@ fn this_env() -> io::Result<Env> {
         Some(x) => PathBuf::from(x).join("systemd/user"),
         None => PathBuf::from(&home).join(".config/systemd/user"),
     };
+    let os = if sys::IS_MACOS { Os::Mac } else { Os::Linux };
+    let legacy = match os {
+        Os::Linux => unit_dir.join(LEGACY_UNIT).exists(),
+        Os::Mac => PathBuf::from(format!("{home}/Library/LaunchAgents/{LEGACY_LABEL}.plist")).exists(),
+    };
     Ok(Env {
-        os: if sys::IS_MACOS { Os::Mac } else { Os::Linux },
+        os,
         bin,
         home,
         // SAFETY: getuid cannot fail.
         uid: unsafe { libc::getuid() },
         unit_dir,
+        legacy,
     })
 }
 
@@ -227,8 +269,8 @@ pub fn run(cfg: &Config, verb: Option<&str>, dry_run: bool) -> io::Result<()> {
         let gid = unsafe { libc::getgid() };
         let plist = render_helper_plist(&env.bin, gid);
         print!("{plist}");
-        eprintln!("\n# Optional macOS root helper install (read-only socket /var/run/vitals-helper.sock):");
-        eprintln!("#   vitals service helper-plist | sudo tee /Library/LaunchDaemons/{HELPER_LABEL}.plist >/dev/null");
+        eprintln!("\n# Optional macOS root helper install (read-only socket /var/run/bedside-helper.sock):");
+        eprintln!("#   bedside service helper-plist | sudo tee /Library/LaunchDaemons/{HELPER_LABEL}.plist >/dev/null");
         eprintln!("#   sudo chown root:wheel /Library/LaunchDaemons/{HELPER_LABEL}.plist");
         eprintln!("#   sudo chmod 644 /Library/LaunchDaemons/{HELPER_LABEL}.plist");
         eprintln!("#   sudo launchctl bootstrap system /Library/LaunchDaemons/{HELPER_LABEL}.plist");
@@ -238,7 +280,7 @@ pub fn run(cfg: &Config, verb: Option<&str>, dry_run: bool) -> io::Result<()> {
         return Ok(());
     }
     let Some(steps) = plan(&env, verb) else {
-        crate::elog!("usage: vitals service enable | disable | status | helper-plist [--dry-run]");
+        crate::elog!("usage: bedside service enable | disable | status | helper-plist [--dry-run]");
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     };
     if dry_run {
@@ -249,7 +291,7 @@ pub fn run(cfg: &Config, verb: Option<&str>, dry_run: bool) -> io::Result<()> {
     }
     execute(&steps)?;
     match verb {
-        "enable" => println!("enabled: the daemon runs now and at login (vitals service disable stops it)"),
+        "enable" => println!("enabled: the daemon runs now and at login (bedside service disable stops it)"),
         _ => println!("disabled: the daemon is stopped and does not start at login"),
     }
     Ok(())
@@ -260,48 +302,68 @@ mod tests {
     use super::*;
 
     fn env(os: Os) -> Env {
-        Env { os, bin: "/opt/vitals bin/vitals".into(), home: "/home/mac".into(), uid: 501, unit_dir: "/home/mac/.config/systemd/user".into() }
+        Env { os, bin: "/opt/bedside bin/bedside".into(), home: "/home/mac".into(), uid: 501, unit_dir: "/home/mac/.config/systemd/user".into(), legacy: false }
+    }
+
+    #[test]
+    fn enable_replaces_the_service_of_the_old_name() {
+        let lin = Env { legacy: true, ..env(Os::Linux) };
+        let cmds: Vec<String> = plan(&lin, "enable").unwrap().iter().map(describe).collect();
+        assert_eq!(cmds[..2], ["systemctl --user disable --now vitals.service (may fail)", "rm -f /home/mac/.config/systemd/user/vitals.service"]);
+        assert_eq!(cmds[2], "write /home/mac/.config/systemd/user/bedside.service");
+        let mac = Env { legacy: true, ..env(Os::Mac) };
+        let cmds: Vec<String> = plan(&mac, "enable").unwrap().iter().map(describe).collect();
+        assert_eq!(
+            cmds[..3],
+            [
+                "launchctl bootout gui/501/com.theontho.vitals (may fail)",
+                "wait until gui/501/com.theontho.vitals is unloaded",
+                "rm -f /home/mac/Library/LaunchAgents/com.theontho.vitals.plist"
+            ]
+        );
+        // disable leaves an old service alone
+        assert_eq!(plan(&lin, "disable").unwrap().len(), 1);
     }
 
     #[test]
     fn linux_enable_writes_the_unit_and_starts_it() {
         let steps = plan(&env(Os::Linux), "enable").unwrap();
         let Step::Write(path, text) = &steps[0] else { panic!("{steps:?}") };
-        assert_eq!(path, Path::new("/home/mac/.config/systemd/user/vitals.service"));
-        assert!(text.contains("\nExecStart=\"/opt/vitals bin/vitals\" daemon\n"), "{text}");
+        assert_eq!(path, Path::new("/home/mac/.config/systemd/user/bedside.service"));
+        assert!(text.contains("\nExecStart=\"/opt/bedside bin/bedside\" daemon\n"), "{text}");
         assert!(text.contains("Restart=always") && text.contains("WantedBy=default.target"));
         let cmds: Vec<String> = steps[1..].iter().map(describe).collect();
-        assert_eq!(cmds, ["systemctl --user daemon-reload", "systemctl --user enable vitals.service", "systemctl --user restart vitals.service"]);
+        assert_eq!(cmds, ["systemctl --user daemon-reload", "systemctl --user enable bedside.service", "systemctl --user restart bedside.service"]);
         let off: Vec<String> = plan(&env(Os::Linux), "disable").unwrap().iter().map(describe).collect();
-        assert_eq!(off, ["systemctl --user disable --now vitals.service"]);
+        assert_eq!(off, ["systemctl --user disable --now bedside.service"]);
         assert!(plan(&env(Os::Linux), "start").is_none());
-        assert_eq!(render_unit("/usr/bin/vitals").lines().find(|l| l.starts_with("ExecStart")), Some("ExecStart=/usr/bin/vitals daemon"));
+        assert_eq!(render_unit("/usr/bin/bedside").lines().find(|l| l.starts_with("ExecStart")), Some("ExecStart=/usr/bin/bedside daemon"));
     }
 
     #[test]
     fn macos_enable_installs_and_loads_the_agent() {
         let steps = plan(&env(Os::Mac), "enable").unwrap();
         let text = steps.iter().find_map(|s| if let Step::Write(_, t) = s { Some(t) } else { None }).unwrap();
-        assert!(text.contains("<string>/opt/vitals bin/vitals</string>"), "{text}");
-        assert!(text.contains("<string>/home/mac/Library/Logs/vitals.log</string>"), "{text}");
+        assert!(text.contains("<string>/opt/bedside bin/bedside</string>"), "{text}");
+        assert!(text.contains("<string>/home/mac/Library/Logs/bedside.log</string>"), "{text}");
         assert!(!text.contains("@HOME@"));
         let cmds: Vec<String> = steps.iter().map(describe).collect();
         assert_eq!(
             cmds,
             [
                 "mkdir -p /home/mac/Library/Logs",
-                "write /home/mac/Library/LaunchAgents/com.theontho.vitals.plist",
-                "launchctl enable gui/501/com.theontho.vitals",
-                "launchctl bootout gui/501/com.theontho.vitals (may fail)",
-                "wait until gui/501/com.theontho.vitals is unloaded",
-                "launchctl bootstrap gui/501 /home/mac/Library/LaunchAgents/com.theontho.vitals.plist",
+                "write /home/mac/Library/LaunchAgents/com.theontho.bedside.plist",
+                "launchctl enable gui/501/com.theontho.bedside",
+                "launchctl bootout gui/501/com.theontho.bedside (may fail)",
+                "wait until gui/501/com.theontho.bedside is unloaded",
+                "launchctl bootstrap gui/501 /home/mac/Library/LaunchAgents/com.theontho.bedside.plist",
             ]
         );
         let off: Vec<String> = plan(&env(Os::Mac), "disable").unwrap().iter().map(describe).collect();
-        assert_eq!(off, ["launchctl disable gui/501/com.theontho.vitals", "launchctl bootout gui/501/com.theontho.vitals (may fail)"]);
-        assert!(render_plist("/a&b/vitals", "/h").contains("<string>/a&amp;b/vitals</string>"));
-        let hp = render_helper_plist("/opt/vitals", 20);
-        assert!(hp.contains("<string>/opt/vitals</string>") && hp.contains("<string>20</string>") && !hp.contains("@BIN@"));
+        assert_eq!(off, ["launchctl disable gui/501/com.theontho.bedside", "launchctl bootout gui/501/com.theontho.bedside (may fail)"]);
+        assert!(render_plist("/a&b/bedside", "/h").contains("<string>/a&amp;b/bedside</string>"));
+        let hp = render_helper_plist("/opt/bedside", 20);
+        assert!(hp.contains("<string>/opt/bedside</string>") && hp.contains("<string>20</string>") && !hp.contains("@BIN@"));
         assert_eq!(launchd_state("gui/501/x = {\n\tactive count = 1\n\tstate = running\n"), Some("running"));
     }
 }

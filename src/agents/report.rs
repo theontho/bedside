@@ -1,4 +1,4 @@
-//! `vitals agents`: token totals, cost and sessions per kind, repository,
+//! `bedside agents`: token totals, cost and sessions per kind, repository,
 //! model or day (`--by`), and `--live`: the running sessions.
 use crate::config::Config;
 use crate::json::{self, Value};
@@ -209,7 +209,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
     let live_rows = arr("live");
     if !live_rows.is_empty() {
         let working = live_rows.iter().filter(|r| r.str_of("state") == "working").count();
-        let _ = writeln!(o, "\nlive: {} sessions, {working} working (vitals agents --live)", live_rows.len());
+        let _ = writeln!(o, "\nlive: {} sessions, {working} working (bedside agents --live)", live_rows.len());
     }
     write_out(&o)
 }
@@ -227,7 +227,7 @@ mod tests {
         assert_eq!(money(None), "-");
         assert_eq!(age(125), "2m");
         assert_eq!(age(7300), "2h01m");
-        assert_eq!(repo_label("/a/b/vitals", "wt-1"), "vitals (wt-1)");
+        assert_eq!(repo_label("/a/b/bedside", "wt-1"), "bedside (wt-1)");
         assert_eq!(repo_label("", ""), "-");
         assert_eq!(short_model("claude-opus-5-5"), "opus-5-5");
     }

@@ -1,7 +1,7 @@
-# vitals daemon protocol (version 2)
+# bedside daemon protocol (version 2)
 
 The daemon serves a **read-only** binary protocol on a Unix socket (default
-`$XDG_RUNTIME_DIR/vitals.sock`, else `<data>/sock`, mode 0600) and on optional
+`$XDG_RUNTIME_DIR/bedside.sock`, else `<data>/sock`, mode 0600) and on optional
 TCP listeners (`[api] listen = ["100.x.y.z:7777"]`). TCP clients can be
 required to authenticate with a per-client token (see
 [Authentication](#authentication-protocol-version-2)); version 2 differs
@@ -63,13 +63,13 @@ When `auth` is not set it is `required` if the tokens file exists and `off`
 (with a warning at start when TCP listeners are configured) if it does not.
 `required` without a tokens file is an error.
 
-The tokens file (`[api] tokens`, default `~/.config/vitals/tokens`) has one
+The tokens file (`[api] tokens`, default `~/.config/bedside/tokens`) has one
 line per client, `NAME SECRET [extra]`: the name (letters, digits, `.`,
 `_`, `-`, at most 64) and a 256-bit secret as 64 hex digits; `#` starts a
 comment. It must belong to the daemon's user and be readable by nobody else
 (mode 0600 or stricter): the daemon refuses to start otherwise. The daemon
 re-reads it when it changes (checked at each handshake, and every minute
-while authenticated clients are connected), so `vitals token revoke` takes
+while authenticated clients are connected), so `bedside token revoke` takes
 effect without a restart and closes the revoked client's open connections.
 A file that becomes unreadable, public or malformed accepts nobody until it
 is fixed.
@@ -349,7 +349,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | key | example | meaning |
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
-| `version` | `0.1.0` | vitals version |
+| `version` | `0.1.0` | bedside version |
 | `proto` | `2` | protocol version (2: TCP authentication) |
 | `auth` | `required` | the TCP auth mode: `required`, `optional` or `off` |
 | `interval` | `1` | raw sampling interval, seconds |
@@ -454,7 +454,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 
 The agent series are added when an agent first shows activity, and only
 usage logged while the daemon runs goes into them; older logs (within
-`[retention] agents`) fill only the per-day table of `vitals agents`.
+`[retention] agents`) fill only the per-day table of `bedside agents`.
 
 On macOS every physical disk is a `d.<d>` series (up to 16): disks are
 looked for again every 60 s, so an external drive attached later is added
@@ -462,16 +462,16 @@ once it has done I/O. Disk images are skipped.
 
 ### host-telemetry names
 
-`vitals import-host-telemetry` maps the older collector's columns to these
+`bedside import-host-telemetry` maps the older collector's columns to these
 series (each keeps its scale unless shown):
 
-| host-telemetry | vitals |
+| host-telemetry | bedside |
 |----------------|--------|
 | `cpu`, `usr`, `sys`, `iow`, `nic` | `cpu`, `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` |
 | `cmax`, `cbusy` | `cpu.max`, `cpu.nbusy` |
 | `load1`, `run`, `blk`, `forks`, `procs` | `load1`, `procs.run`, `procs.blk`, `forks`, `procs` |
 | `st.cpu`, `st.cpuf`, `st.mem`, `st.memf`, `st.io`, `st.iof` | `stall.cpu`, `stall.cpu.f`, `stall.mem`, `stall.mem.f`, `stall.io`, `stall.io.f`, and also `psi.*` (÷ 10, %) |
-| `psi.*` (avg10) | dropped: vitals keeps the exact totals above |
+| `psi.*` (avg10) | dropped: bedside keeps the exact totals above |
 | `mused`, `mavail`, `mcache`, `mwired`, `mcomp`, `mcsrc` | `mem.used`, `mem.avail`, `mem.cache`, `mem.wired`, `mem.comp`, `mem.comp.orig` |
 | `mpress`, `dcmp` | `mem.press`, `mem.dcmp` |
 | `swap`, `swin`, `swout`, `majflt`, `pgin` (macOS) | `swap.used`, `swap.in`, `swap.out`, `majflt`, `majflt` |

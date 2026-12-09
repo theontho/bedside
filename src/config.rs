@@ -1,4 +1,4 @@
-//! ~/.config/vitals/config.toml: a small TOML subset (see README "Configuration").
+//! ~/.config/bedside/config.toml: a small TOML subset (see README "Configuration").
 //! `[section]`, `key = value` with numbers, "strings", true/false and
 //! ["string", ...] arrays, and # comments.
 use crate::store::Tiers;
@@ -70,9 +70,9 @@ pub struct Config {
     pub tokens: PathBuf,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
-    /// Legacy key (kept parsed for backwards compatibility; use `[theme]` via `vitals import-btop`).
+    /// Legacy key (kept parsed for backwards compatibility; use `[theme]` via `bedside import-btop`).
     pub btop_theme: String,
-    /// `[btop]` view options stored directly in vitals' config.toml.
+    /// `[btop]` view options stored directly in bedside' config.toml.
     pub btop_opts: crate::tui::btheme::Opts,
     /// String-valued `[btop]` options (`net_iface`, `disks_filter`, `custom_cpu_name`).
     pub btop_text: crate::tui::btheme::TextOpts,
@@ -141,7 +141,59 @@ impl Default for Config {
 }
 
 /// Name used for the default config, state and socket paths.
-pub const APP: &str = "vitals";
+pub const APP: &str = "bedside";
+/// The name bedside had before: its folders are moved on first use.
+pub const LEGACY_APP: &str = "vitals";
+
+/// Move a folder of the old name to the new one and leave a link at the old
+/// path (configs refer to files such as `~/.config/vitals/keys/nas`). Nothing
+/// happens when the new folder exists, the old one is a link or missing, or
+/// (`lock`) a daemon still holds the old folder's `lock`. Returns true when
+/// it moved.
+pub fn migrate_dir(old: &std::path::Path, new: &std::path::Path, lock: bool) -> bool {
+    if new.symlink_metadata().is_ok() {
+        return false;
+    }
+    match old.symlink_metadata() {
+        Ok(m) if m.is_dir() => {}
+        _ => return false,
+    }
+    if lock && let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(old.join("lock")) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on an fd we own; LOCK_NB never blocks. The lock
+        // goes with the file when it closes.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return false; // an old daemon is running on it
+        }
+    }
+    if let Some(p) = new.parent() {
+        let _ = sys::mkdirp(p);
+    }
+    if std::fs::rename(old, new).is_err() {
+        return false;
+    }
+    let _ = std::os::unix::fs::symlink(new, old);
+    crate::elog!("moved {} to {} (a link stays at the old path)", old.display(), new.display());
+    true
+}
+
+/// Move the default config and state folders of the old name (`vitals`) to
+/// bedside's, once. Only the defaults: `--config`/`--data` paths are the
+/// caller's. The state folder waits until no old daemon holds it.
+pub fn migrate_legacy(config_default: bool, data_default: bool) {
+    let dirs = |base: Option<String>, fallback: &str| -> (PathBuf, PathBuf) {
+        let b = base.unwrap_or_else(|| format!("{}/{fallback}", sys::home()));
+        (PathBuf::from(format!("{b}/{LEGACY_APP}")), PathBuf::from(format!("{b}/{APP}")))
+    };
+    if config_default {
+        let (old, new) = dirs(sys::getenv("XDG_CONFIG_HOME"), ".config");
+        migrate_dir(&old, &new, false);
+    }
+    if data_default {
+        let (old, new) = dirs(sys::getenv("XDG_STATE_HOME"), ".local/state");
+        migrate_dir(&old, &new, true);
+    }
+}
 
 fn expand(p: &str) -> String {
     match p.strip_prefix("~/") {
@@ -175,7 +227,7 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
         Some(p) => p.to_string(),
         None => format!("{}/config.toml", config_dir()),
     };
-    // errors carry the name Zig prints ("vitals: config: NotFound")
+    // errors carry the name Zig prints ("bedside: config: NotFound")
     let text = match sys::read_file(&p, 1 << 20) {
         Ok(t) => String::from_utf8_lossy(&t).into_owned(),
         Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_none() => String::new(),
@@ -273,7 +325,7 @@ fn split_top(v: &str) -> Vec<&str> {
 }
 
 /// A `[hosts]` value: "addr", or an inline table
-/// `{ addr = "nas.example:7777", token = "file:~/.config/vitals/keys/nas" }`.
+/// `{ addr = "nas.example:7777", token = "file:~/.config/bedside/keys/nas" }`.
 fn parse_host(name: &str, val_raw: &str) -> Result<Host, String> {
     let v = val_raw.trim();
     let Some(inner) = v.strip_prefix('{').and_then(|r| r.strip_suffix('}')) else {
@@ -444,7 +496,7 @@ mod tests {
         let mut cfg = Config::default();
         apply(
             &mut cfg,
-            r#"# vitals config
+            r#"# bedside config
 price_per_kwh = 0.55   # USD
 baseline_watts = 25
 style = "btop"
@@ -460,7 +512,7 @@ listen = ["100.64.0.1:7777", "127.0.0.1:7778"]
 gpu-box = "100.64.0.1:7777"
 nas = "nas.example:7777"
 lab = { addr = "100.64.0.3:7777", token = "file:/keys/lab" }  # comment, with = inside
-"odd" = { token = 'env:VITALS_KEY', addr = "[fd7a::1]:7777", other = "x, y" }
+"odd" = { token = 'env:BEDSIDE_KEY', addr = "[fd7a::1]:7777", other = "x, y" }
 [plug]
 type = "shelly"
 url = "http://192.0.2.10"
@@ -479,7 +531,7 @@ url = "http://192.0.2.10"
         assert_eq!(cfg.hosts[1].name, "nas");
         assert_eq!(cfg.hosts[1].token, "");
         assert_eq!((cfg.hosts[2].addr.as_str(), cfg.hosts[2].token.as_str()), ("100.64.0.3:7777", "file:/keys/lab"));
-        assert_eq!((cfg.hosts[3].name.as_str(), cfg.hosts[3].addr.as_str(), cfg.hosts[3].token.as_str()), ("odd", "[fd7a::1]:7777", "env:VITALS_KEY"));
+        assert_eq!((cfg.hosts[3].name.as_str(), cfg.hosts[3].addr.as_str(), cfg.hosts[3].token.as_str()), ("odd", "[fd7a::1]:7777", "env:BEDSIDE_KEY"));
         assert_eq!(cfg.plug.kind, "shelly");
         assert!(cfg.thresholds.is_empty());
         apply(&mut cfg, "[thresholds]\ncpu = 80  # busy\n\"t.cpu\" = 85\n\"g*.t\" = 80\n'd.*.u' = off\nmem.press = false\n").unwrap();
@@ -518,9 +570,32 @@ url = "http://192.0.2.10"
     /// Zig prints NotFound, Access or Sys.
     #[test]
     fn config_read_errors_use_zig_names() {
-        let e = load(Some("/nonexistent/vitals/config.toml")).err().unwrap();
+        let e = load(Some("/nonexistent/bedside/config.toml")).err().unwrap();
         assert_eq!(e.to_string(), "NotFound");
         let e = load(Some("/")).err().unwrap();
         assert_eq!(e.to_string(), "Sys");
     }
+    #[test]
+    fn legacy_folders_move_once_and_leave_a_link() {
+        let tmp = crate::store::TmpDir::new("migrate");
+        let (old, new) = (tmp.0.join("vitals"), tmp.0.join("bedside"));
+        std::fs::create_dir_all(old.join("keys")).unwrap();
+        std::fs::write(old.join("keys/nas"), "secret").unwrap();
+        assert!(migrate_dir(&old, &new, false));
+        assert!(new.join("keys/nas").is_file());
+        assert!(old.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(old.join("keys/nas")).unwrap(), "secret", "old paths still work");
+        assert!(!migrate_dir(&old, &new, false), "once");
+        // a state folder whose lock a daemon holds stays put
+        let (old2, new2) = (tmp.0.join("state-vitals"), tmp.0.join("state-bedside"));
+        std::fs::create_dir_all(&old2).unwrap();
+        let held = std::fs::File::create(old2.join("lock")).unwrap();
+        use std::os::fd::AsRawFd;
+        // SAFETY: flock on a file we own.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert!(!migrate_dir(&old2, &new2, true));
+        drop(held);
+        assert!(migrate_dir(&old2, &new2, true));
+    }
+
 }

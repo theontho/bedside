@@ -1,4 +1,4 @@
-//! `vitals summary`, `vitals jobs` and `vitals export`.
+//! `bedside summary`, `bedside jobs` and `bedside export`.
 //!
 //! Data comes from the daemon (local socket, or `--host` name/address), which
 //! includes the open hour; without a daemon the local chunk files and the
@@ -655,7 +655,7 @@ impl LocalHourCache {
     }
 }
 
-/// The local hour of a Unix time (on the machine running vitals).
+/// The local hour of a Unix time (on the machine running bedside).
 #[cfg(test)]
 fn local_hour(t: i64) -> u32 {
     sys::local_tm(t).hour
@@ -1827,7 +1827,7 @@ mod tests {
     /// and this process's own TZ is left alone).
     #[test]
     fn local_hour_follows_the_tz_rules() {
-        if std::env::var_os("VITALS_TZ_CHILD").is_some() {
+        if std::env::var_os("BEDSIDE_TZ_CHILD").is_some() {
             let cache = LocalHourCache::new();
             for t in (SPRING - 6 * 3600..SPRING + 6 * 3600).chain(FALL - 6 * 3600..FALL + 6 * 3600).step_by(300) {
                 assert_eq!(local_hour(t), ny_hour(t), "t={t}");
@@ -1837,7 +1837,7 @@ mod tests {
         }
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "report::tests::local_hour_follows_the_tz_rules", "--test-threads=1"])
-            .env("VITALS_TZ_CHILD", "1")
+            .env("BEDSIDE_TZ_CHILD", "1")
             .env("TZ", "EST5EDT,M3.2.0,M11.1.0")
             .output()
             .unwrap();

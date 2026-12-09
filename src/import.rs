@@ -1,4 +1,4 @@
-//! `vitals import-host-telemetry DIR`: import the archives of the older
+//! `bedside import-host-telemetry DIR`: import the archives of the older
 //! Python host-telemetry collector (DIR = its state directory with raw/, 1m/
 //! and 15m/ holding YYYY-MM-DD.htz (xz) and .csv files).
 //!
@@ -11,7 +11,7 @@
 //!   so existing data always wins. The daemon must not be running (the data
 //!   directory lock is taken).
 //!
-//! Metric names are mapped to vitals names (see `map_name`); unknown metrics
+//! Metric names are mapped to bedside names (see `map_name`); unknown metrics
 //! are kept under an `ht.` prefix.
 use crate::codec::{Corrupt, MISSING, Scratch};
 use crate::config::Config;
@@ -219,7 +219,7 @@ fn target(name: impl Into<Cow<'static, str>>, scale: u32) -> Option<Target> {
     Some(Target { name: name.into(), scale, mul: 1.0 })
 }
 
-/// host-telemetry metric -> vitals series (None = drop). Columns vitals
+/// host-telemetry metric -> bedside series (None = drop). Columns bedside
 /// has no series for keep their name under `ht.`.
 fn map_name(name: &str) -> Option<Target> {
     const FIXED: [(&str, &str, u32); 31] = [
@@ -248,7 +248,7 @@ fn map_name(name: &str) -> Option<Target> {
         ("swin", "swap.in", 1),
         ("swout", "swap.out", 1),
         ("majflt", "majflt", 1),
-        // macOS: page-ins are vitals' majflt there
+        // macOS: page-ins are bedside' majflt there
         ("pgin", "majflt", 1),
         ("mwired", "mem.wired", 1),
         ("mcomp", "mem.comp", 1),
@@ -264,13 +264,13 @@ fn map_name(name: &str) -> Option<Target> {
         return target(format!("stall.{base}{full}"), 1);
     }
     if name.starts_with("psi.") {
-        return None; // avg10 windows: vitals keeps exact totals
+        return None; // avg10 windows: bedside keeps exact totals
     }
     let owned = || Cow::Owned(name.to_string());
     if name.starts_with("ag.") || name.starts_with("t.") || name.starts_with("n.") || (name.starts_with("d.") && !name.ends_with(".io")) {
         return target(owned(), 1);
     }
-    // battery power, + into / - out of the battery, as vitals' batt.w
+    // battery power, + into / - out of the battery, as bedside' batt.w
     if name == "p.batt" {
         return target("batt.w", 10);
     }
@@ -297,7 +297,7 @@ fn stall_parts(name: &str) -> Option<(&str, &'static str)> {
     })
 }
 
-/// Every vitals series a host-telemetry column feeds: the stall columns
+/// Every bedside series a host-telemetry column feeds: the stall columns
 /// fill both `stall.*` (ms/s) and `psi.*` (% of time), as the daemon records.
 fn map_targets(name: &str) -> Vec<Target> {
     let mut out: Vec<Target> = map_name(name).into_iter().collect();
@@ -1019,7 +1019,7 @@ pub fn run(cfg: &Config, src_dir: &str) -> io::Result<()> {
     let mut msg = String::new();
     let _ = writeln!(
         msg,
-        "imported {} rows: {} raw hours ({} raw chunks written, {} hours skipped because vitals already has them), {} rollup-only files",
+        "imported {} rows: {} raw hours ({} raw chunks written, {} hours skipped because bedside already has them), {} rollup-only files",
         st.rows, st.hours, st.raw_chunks, st.skipped, st.buckets_files
     );
     so.write_all(msg.as_bytes())
@@ -1397,9 +1397,9 @@ mod tests {
         assert_eq!(map_targets("st.mem")[1].name, "psi.mem");
         assert_eq!(convert(731, 10, &map_name("t.cpu").unwrap()), 73);
         assert!(map_name("psi.cpu").is_none());
-        assert!(map_targets("psi.memf").is_empty(), "avg10 windows: vitals keeps exact totals");
+        assert!(map_targets("psi.memf").is_empty(), "avg10 windows: bedside keeps exact totals");
         assert_eq!(map_name("nic").unwrap().name, "cpu.nice");
-        // the columns vitals now records under its own names
+        // the columns bedside now records under its own names
         // (column, its scale, a stored value) -> (series, its scale, stored value)
         for (from, from_scale, v, to, to_scale, want) in [
             ("cmax", 10, 993, "cpu.max", 10, 993),
@@ -1455,7 +1455,7 @@ mod tests {
         let cmax = res.find("cpu.max").unwrap();
         assert_eq!((cmax.scale, cmax.aggs[0].max), (10, 995));
         assert_eq!(res.find("cpu.nbusy").unwrap().aggs[0].max, 3);
-        // a second run skips the hours vitals already has
+        // a second run skips the hours bedside already has
         run(&cfg, src.to_str().unwrap()).unwrap();
         assert_eq!(store::list_chunks(&root.0.join("data/raw")).len(), 2);
     }

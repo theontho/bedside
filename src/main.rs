@@ -1,5 +1,5 @@
-//! vitals: compact system stats daemon, columnar store and TUI.
-//! A Rust implementation of vitals (same on-disk format and wire protocol).
+//! bedside: compact system stats daemon, columnar store and TUI.
+//! A Rust implementation of bedside (same on-disk format and wire protocol).
 mod agents;
 mod appenergy;
 mod auth;
@@ -30,34 +30,34 @@ mod tui;
 
 use std::process::exit;
 
-const USAGE: &str = "vitals: compact system stats daemon and TUI
+const USAGE: &str = "bedside: compact system stats daemon and TUI
 
-usage: vitals [--host NAME|ADDR] [--config PATH]         TUI (default)
+usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--token file:PATH|env:VAR]              token for --host (else its [hosts] entry's)
-       vitals --version | --help
+       bedside --version | --help
               [--style btop|classic]                   TUI look (b toggles it; config: style)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
-       vitals daemon [--data DIR] [--socket PATH]        collector + read-only API
-       vitals status                                     daemon and storage status
-       vitals show [-n 30]                               the latest samples, one line each
-       vitals tail [-n 10]                               the same, then follow new samples
-       vitals summary --since 7d [--json]                metric statistics, power and cost
-       vitals jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
-       vitals agents [--since 7d] [--by kind|repo|model|day] [--json]
+       bedside daemon [--data DIR] [--socket PATH]        collector + read-only API
+       bedside status                                     daemon and storage status
+       bedside show [-n 30]                               the latest samples, one line each
+       bedside tail [-n 10]                               the same, then follow new samples
+       bedside summary --since 7d [--json]                metric statistics, power and cost
+       bedside jobs [--since 7d] [--by label] [--json]    agent-coord job efficiency
+       bedside agents [--since 7d] [--by kind|repo|model|day] [--json]
                                                        coding-agent tokens, cost and sessions
-       vitals agents --live [--privacy 1]              running agent sessions
-       vitals export --since 2h [--until T] [--step S] [--metrics a,b] --csv
-       vitals fsck                                       verify stored chunks
-       vitals token add NAME | list | revoke NAME        API client tokens ([api] tokens)
-       vitals import-btop [--from PATH] [--theme NAME]   import btop.conf + theme into config.toml
-       vitals import-host-telemetry DIR                  import host-telemetry archives
-       vitals service enable | disable | status | helper-plist [--dry-run]
+       bedside agents --live [--privacy 1]              running agent sessions
+       bedside export --since 2h [--until T] [--step S] [--metrics a,b] --csv
+       bedside fsck                                       verify stored chunks
+       bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
+       bedside import-btop [--from PATH] [--theme NAME]   import btop.conf + theme into config.toml
+       bedside import-host-telemetry DIR                  import host-telemetry archives
+       bedside service enable | disable | status | helper-plist [--dry-run]
                                                        run the daemon as a user service (opt-in)
-       vitals macos-helper [--socket PATH] [--gid GID] optional read-only root helper (macOS)
+       bedside macos-helper [--socket PATH] [--gid GID] optional read-only root helper (macOS)
 ";
 
 /// Command-line options: `--name value` or `--name=value` anywhere.
@@ -130,17 +130,17 @@ fn main() {
         return;
     }
     if args.flag("-V") || args.flag("--version") {
-        println!("vitals {}", daemon::VERSION);
+        println!("bedside {}", daemon::VERSION);
         return;
     }
     // reject unknown options rather than ignoring them (an unknown flag used
     // to fall through to the TUI, which then ran without a terminal); the
     // command and its arguments are the words that are not options or
-    // option values, wherever they are (`vitals --data D daemon`)
+    // option values, wherever they are (`bedside --data D daemon`)
     let pos = match split_args(&args.list) {
         Ok(p) => p,
         Err(bad) => {
-            eprint!("vitals: unknown option {}\n\n{USAGE}", args.list[bad]);
+            eprint!("bedside: unknown option {}\n\n{USAGE}", args.list[bad]);
             exit(2);
         }
     };
@@ -159,6 +159,8 @@ fn main() {
         }
         return;
     }
+    // bedside was called vitals: move its default folders over, once
+    config::migrate_legacy(args.opt("--config").is_none(), args.opt("--data").is_none());
     let mut cfg = match config::load(args.opt("--config")) {
         Ok(c) => c,
         Err(e) => {
@@ -268,7 +270,7 @@ fn main() {
         "import-host-telemetry" => match pos.get(1) {
             Some(d) => import::run(&cfg, d),
             None => {
-                elog!("usage: vitals import-host-telemetry DIR [--data DIR]");
+                elog!("usage: bedside import-host-telemetry DIR [--data DIR]");
                 exit(2);
             }
         },
@@ -285,7 +287,7 @@ fn main() {
             Err(e) => Err(e),
         },
         _ => {
-            eprint!("vitals: unknown command '{cmd}'\n\n{USAGE}");
+            eprint!("bedside: unknown command '{cmd}'\n\n{USAGE}");
             exit(2);
         }
     };
@@ -302,7 +304,7 @@ mod tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Regression (Zig 5b04630): `vitals --data D daemon` started the TUI.
+    /// Regression (Zig 5b04630): `bedside --data D daemon` started the TUI.
     #[test]
     fn the_command_is_found_after_options() {
         assert_eq!(split_args(&v(&["--data", "D", "daemon"])).unwrap(), v(&["daemon"]));

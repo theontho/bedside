@@ -1,6 +1,6 @@
-# vitals storage format (version 1)
+# bedside storage format (version 1)
 
-This document specifies everything vitals writes to disk, precisely enough to
+This document specifies everything bedside writes to disk, precisely enough to
 re-implement a compatible reader or writer in another language. All integers
 are **little-endian**. "varint" is unsigned LEB128 (7 bits per byte, low
 groups first, high bit = continuation, at most 10 bytes, value < 2^64).
@@ -53,7 +53,7 @@ when its whole span is older than `now - retention`.
 ## Directory layout
 
 ```
-<data>/                      default $XDG_STATE_HOME/vitals or ~/.local/state/vitals
+<data>/                      default $XDG_STATE_HOME/bedside or ~/.local/state/bedside
   lock                       flock(2) held by the running daemon
   wal                        write-ahead log of the open raw chunk
   raw/<start>.vch            sealed raw chunks (start = Unix seconds, decimal)
@@ -199,7 +199,7 @@ Selectors 0 and 1 are runs of 240 / 120 zeros and are only used for full
 runs. The last word of a sequence may be partially used (selector >= 2): the
 decoder takes `min(count, remaining)` values from it. Values must be
 < 2^60; a column whose values cannot be expressed that way is not encodable
-(vitals never produces one: stored values are within i32 range).
+(bedside never produces one: stored values are within i32 range).
 
 The encoder picks, for each word, the first selector whose count (limited to
 the remaining values) all fit in its bit width.
@@ -268,7 +268,7 @@ process tree, or its lease) disappears (UTC month of the end time). Fields: `v` 
 (requester), `repo`, `locks` (comma-separated), `start`, `end`, `wall` (s),
 `res_cores`, `res_mem` (bytes) — the reservation from agent-coord —
 `cpu_user_s`, `cpu_sys_s` (cgroup lifetime), `cpu_seen_s` (observed by
-vitals), `cores_avg`, `cores_p95`, `cores_max`, `mem_peak`, `mem_avg`
+bedside), `cores_avg`, `cores_p95`, `cores_max`, `mem_peak`, `mem_avg`
 (bytes), `io_r`, `io_w` (bytes), `psi_cpu_s`, `psi_mem_s`, `psi_io_s`
 (stalled seconds), `vram_peak` (bytes), `sm_avg` (%), `gpu_active_s`,
 `e_cpu_wh`, `e_gpu_wh`, `e_wh` (apportioned energy). A field that the host
@@ -297,7 +297,7 @@ use after its last sample, and all of a child that lived less than one
 tick, is not counted (an undercount for jobs of many short processes).
 `cpu_user_s`/`cpu_sys_s` cover the tree since its root started, unless the
 root is older than the grant (`hold --pid` of a shell): then they count
-from when vitals first saw it. When the lease's pid changes (a restarted
+from when bedside first saw it. When the lease's pid changes (a restarted
 unit), the job follows the new tree and keeps its totals. GPU per process
 is not tracked: IOAccelerator's per-client `AppUsage` GPU time is readable
 (about 1.4 ms for 80 clients) but undocumented and lost when a Metal device

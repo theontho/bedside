@@ -189,7 +189,7 @@ impl View {
         }
         y += 1;
         if !connected {
-            s.text(0, y + 1, "jobs need a daemon (vitals daemon)", Style::DIM, w);
+            s.text(0, y + 1, "jobs need a daemon (bedside daemon)", Style::DIM, w);
             return;
         }
         match tracked {

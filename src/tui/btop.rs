@@ -2,7 +2,7 @@
 //! config `style = "btop"`): rounded boxes with titles in the border, a large
 //! braille CPU graph beside per-core rows, memory parts with their own
 //! graphs, disks with I/O sparklines and used bars, and a mirrored network
-//! graph. The look follows btop's; the code is written for vitals' data.
+//! graph. The look follows btop's; the code is written for bedside' data.
 //!
 //! Layout depends on the terminal size only (never on content), so boxes do
 //! not move between frames: wide (CPU on top, mem | disks | net below),
@@ -2009,7 +2009,7 @@ fn load_line(st: &State, s: &mut Screen, g: Reg, right: bool) {
 
 // ---------------------------------------------------------------- memory
 
-/// vitals' four memory kinds in the theme's hues: app = used, wired =
+/// bedside' four memory kinds in the theme's hues: app = used, wired =
 /// available, comp = a blend of used and cached, cache = cached.
 pub(crate) fn mem_inks() -> [Ink; 4] {
     let th = t();

@@ -240,7 +240,7 @@ impl View {
             tx += s.text(tx, 0, &sf!(48, " · cached {a}s ago"), Style::DIM, w.saturating_sub(tx));
         }
         let msg = if !connected {
-            Some("agents need a daemon (vitals daemon)")
+            Some("agents need a daemon (bedside daemon)")
         } else if supported.is_none() || (supported == Some(true) && !self.have) {
             Some("loading…")
         } else if supported == Some(false) {

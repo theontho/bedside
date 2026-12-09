@@ -1,4 +1,4 @@
-//! `vitals daemon`: sample every interval, append to the store, serve the
+//! `bedside daemon`: sample every interval, append to the store, serve the
 //! read-only API on a Unix socket and optional TCP listeners.
 use crate::auth::{self, Mode};
 use crate::codec::{MISSING, Put, Reader};
@@ -421,7 +421,7 @@ pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> 
         "" => {
             if !cfg.listen.is_empty() {
                 elog!(
-                    "warning: the TCP API has no authentication (no tokens file at {}); add client tokens with `vitals token add NAME` and restart, or set [api] auth",
+                    "warning: the TCP API has no authentication (no tokens file at {}); add client tokens with `bedside token add NAME` and restart, or set [api] auth",
                     path.display()
                 );
             }
@@ -433,7 +433,7 @@ pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> 
         return Ok((mode, None));
     }
     if mode == Mode::Required && !exists {
-        return Err(format!("[api] auth = \"required\" but there is no tokens file at {}; create one with `vitals token add NAME`", path.display()));
+        return Err(format!("[api] auth = \"required\" but there is no tokens file at {}; create one with `bedside token add NAME`", path.display()));
     }
     let t = auth::Tokens::load(path)?;
     if t.len() == 0 && !cfg.listen.is_empty() {

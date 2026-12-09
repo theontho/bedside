@@ -1,9 +1,9 @@
 [Unit]
-Description=vitals system stats daemon
+Description=bedside system stats daemon
 After=network-online.target
 
 [Service]
-ExecStart=%h/.local/bin/vitals daemon
+ExecStart=%h/.local/bin/bedside daemon
 Restart=always
 RestartSec=5
 Nice=5

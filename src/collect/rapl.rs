@@ -155,8 +155,10 @@ impl Rapl {
         if let Ok(exe) = std::fs::read_link("/proc/self/exe")
             && let Some(dir) = exe.parent()
         {
+            paths.push(dir.join("bedside-rapl"));
             paths.push(dir.join("vitals-rapl"));
         }
+        paths.push(PathBuf::from("/usr/local/bin/bedside-rapl"));
         paths.push(PathBuf::from("/usr/local/bin/vitals-rapl"));
         for p in paths {
             use std::os::unix::fs::PermissionsExt;

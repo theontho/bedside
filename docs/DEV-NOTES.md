@@ -1,12 +1,12 @@
 # Development notes
 
 Rust is now the chosen implementation: it lives at the repository root
-and is installed as `vitals`. Here, written before the rename, "vitals-rs" is
-today's `vitals`, and "vitals" for the Zig build is today's `vitals-zig`
+and is installed as `bedside`. Here, written before the rename, "vitals-rs" is
+today's `bedside`, and "bedside" for the Zig build is today's `vitals-zig`
 (frozen in [testlangs/zig](../testlangs/zig/), with the other ports).
 
-These are measurements and lessons from porting vitals to Rust 1.96.1. They
-are meant to compare directly with the [vitals DEV-NOTES](https://github.com/theontho/vitals/blob/24df663/docs/DEV-NOTES.md).
+These are measurements and lessons from porting bedside to Rust 1.96.1. They
+are meant to compare directly with the [bedside DEV-NOTES](https://github.com/theontho/bedside/blob/24df663/docs/DEV-NOTES.md).
 
 The hosts:
 
@@ -16,7 +16,7 @@ The hosts:
 | **nas** | Ryzen 5 PRO 5350GE APU, ZFS | Load 11 to 14. |
 | **mac** | M1 Pro laptop | Load 6 to 11. |
 
-The Zig figures in this file come from vitals at 9724d45, built here with
+The Zig figures in this file come from bedside at 9724d45, built here with
 `zig build -Drelease` (ReleaseSafe). They were measured at the same time and
 on the same hosts as the Rust figures.
 
@@ -49,7 +49,7 @@ Notes:
 | shipping profile: `opt-level=3`, fat LTO, `codegen-units=1`, `panic=abort`, `strip`, overflow checks on | **838 KB** | **1.09 MB** |
 | cargo's default release profile (no LTO, 16 CGUs, unwind, not stripped) | 1.29 MB | — |
 | debug | 1.5 MB | — |
-| vitals (Zig) ReleaseSafe, for comparison | 822 KB | 1.05 MB |
+| bedside (Zig) ReleaseSafe, for comparison | 822 KB | 1.05 MB |
 
 The release profile keeps `overflow-checks = true` on purpose, to match Zig
 ReleaseSafe: arithmetic overflow panics instead of wrapping silently.
@@ -268,7 +268,7 @@ In the Rust code:
   `&str` forced a decision that Zig never made. Found because the fuzz
   corpus produced two files where the two `fsck`s disagreed. Fix: lossy
   decoding. FORMAT.md now says readers should be lenient
-  ([theontho/vitals#1](https://github.com/theontho/vitals/pull/1)).
+  ([theontho/bedside#1](https://github.com/theontho/bedside/pull/1)).
 - **`fsck` output differed** on corrupt chunks with mismatched headers: Zig
   reports the header mismatch and then CORRUPT. Found the same way. Fixed
   for identical output.
