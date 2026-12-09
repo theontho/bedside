@@ -353,6 +353,7 @@ pub struct Opts {
     pub cpu_upper: CpuStat,    // cpu_graph_upper
     pub cpu_lower: CpuLower,   // cpu_graph_lower
     pub update_ms: u32,        // update_ms: 0 = auto (daemon interval), else ms
+    pub proc_per_core: bool,   // proc_per_core: process CPU% of one core (true) or of all cores
 }
 
 pub const UPDATE_STEPS_MS: [u32; 6] = [0, 500, 1000, 2000, 5000, 10000];
@@ -404,6 +405,7 @@ impl Default for Opts {
             cpu_upper: CpuStat::Total,
             cpu_lower: CpuLower::Auto,
             update_ms: 0,
+            proc_per_core: true,
         }
     }
 }
@@ -505,6 +507,7 @@ pub fn apply_opt(o: &mut Opts, key: &str, val: &str) -> bool {
         "force_tty" | "low_color" => o.low_color = yes,
         "base_10_sizes" => o.base_10_sizes = yes,
         "vim_keys" => o.vim_keys = yes,
+        "proc_per_core" => o.proc_per_core = yes,
         "graph_symbol" => {
             if let Some(sym) = Symbol::parse(val) {
                 o.graph_symbol = sym;
@@ -675,6 +678,7 @@ pub fn format_toml(o: &Opts, to: &TextOpts, t: &Theme) -> String {
     let _ = writeln!(s, "temp_scale = \"{}\"", o.temp_scale.as_str());
     let _ = writeln!(s, "base_10_sizes = {}", o.base_10_sizes);
     let _ = writeln!(s, "vim_keys = {}", o.vim_keys);
+    let _ = writeln!(s, "proc_per_core = {}", o.proc_per_core);
     let _ = writeln!(s, "cpu_single_graph = {}", o.single_graph);
     let _ = writeln!(s, "cpu_invert_lower = {}", o.invert_lower);
     let _ = writeln!(s, "cpu_graph_upper = \"{}\"", o.cpu_upper.as_str());
@@ -914,8 +918,9 @@ mod tests {
         let (name, skipped) = parse_conf_text(
             &mut o,
             &mut to,
-            "color_theme = \"current\"\ntheme_background = false\nrounded_corners = true\ncpu_single_graph = false\nshow_coretemp = false\nnet_sync = true\nupdate_ms = 1500\nclock_format = \"%X\"\nvim_keys = true\ngraph_symbol = \"block\"\ntemp_scale = \"fahrenheit\"\nbase_10_sizes = true\nio_mode = true\ncpu_graph_upper = \"user\"\ncpu_graph_lower = \"system\"\nnet_iface = \"en0\"\ndisks_filter = \"exclude=/boot\"\ncustom_cpu_name = \"My CPU\"\n",
+            "color_theme = \"current\"\ntheme_background = false\nrounded_corners = true\ncpu_single_graph = false\nshow_coretemp = false\nnet_sync = true\nupdate_ms = 1500\nclock_format = \"%X\"\nvim_keys = true\ngraph_symbol = \"block\"\ntemp_scale = \"fahrenheit\"\nbase_10_sizes = true\nio_mode = true\ncpu_graph_upper = \"user\"\ncpu_graph_lower = \"system\"\nnet_iface = \"en0\"\ndisks_filter = \"exclude=/boot\"\ncustom_cpu_name = \"My CPU\"\nproc_per_core = false\n",
         );
+        assert!(!o.proc_per_core);
         assert_eq!(name.as_deref(), Some("current"));
         assert!(!o.background && o.rounded && !o.coretemp && o.net_sync && o.vim_keys && o.base_10_sizes && o.io_mode);
         assert_eq!(o.update_ms, 1500);

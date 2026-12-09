@@ -30,9 +30,12 @@ pub enum Key {
     Disk = 2,
     Net = 3,
     Energy = 4,
+    /// cumulative CPU time (TIME+); daemons before it never offer it
+    Time = 5,
 }
-pub const KEY_NAMES: [&str; 5] = ["cpu", "mem", "disk", "net", "energy"];
-pub const KEYS: [Key; 5] = [Key::Cpu, Key::Mem, Key::Disk, Key::Net, Key::Energy];
+pub const KEY_COUNT: usize = 6;
+pub const KEY_NAMES: [&str; KEY_COUNT] = ["cpu", "mem", "disk", "net", "energy", "time"];
+pub const KEYS: [Key; KEY_COUNT] = [Key::Cpu, Key::Mem, Key::Disk, Key::Net, Key::Energy, Key::Time];
 
 impl Key {
     pub fn from_u8(v: u8) -> Option<Key> {
@@ -65,6 +68,14 @@ pub struct Proc {
     pub rx: Option<f64>,
     pub tx: Option<f64>,
     pub watts: Option<f32>,
+    /// cumulative CPU seconds (user + system)
+    pub time_s: Option<f64>,
+    /// cumulative disk bytes read / written (None: not readable)
+    pub rdtot: Option<u64>,
+    pub wrtot: Option<u64>,
+    /// cumulative network bytes (macOS nettop, while sampled)
+    pub rxtot: Option<u64>,
+    pub txtot: Option<u64>,
     pub name: String,
     /// macOS: GPU % (time any GPU queue ran this process's work), joules
     /// over the 12-hour ledger (its app name), power assertion codes
@@ -86,6 +97,7 @@ impl Proc {
             Key::Net => sum2(self.rx, self.tx),
             Key::Energy => self.watts.map_or(-1.0, f64::from),
             Key::Cpu => self.cpu.map_or(-1.0, f64::from),
+            Key::Time => self.time_s.unwrap_or(-1.0),
         }
     }
 }
@@ -296,7 +308,7 @@ pub struct Opts {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Header {
     pub sort: Key,
-    pub keys: [bool; 5],
+    pub keys: [bool; KEY_COUNT],
     pub energy_est: bool,
     pub procs: usize,
     pub unreadable: usize,
@@ -323,6 +335,13 @@ pub struct Row {
     pub watts: Option<f64>,
     pub name: String,
     pub args: String,
+    /// cumulative CPU seconds; disk and network byte totals (None: not
+    /// sent, an older daemon, or not readable)
+    pub time: Option<f64>,
+    pub rdtot: Option<f64>,
+    pub wrtot: Option<f64>,
+    pub rxtot: Option<f64>,
+    pub txtot: Option<f64>,
     /// GPU % (macOS)
     pub gpu: Option<f64>,
     /// joules over the host's 12-hour ledger (macOS)
@@ -392,11 +411,16 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
         let ppid = next().parse::<i32>().unwrap_or(0);
         let state = next().chars().next().filter(|&c| c != '-').unwrap_or('\0');
         let threads = next().parse::<u32>().unwrap_or(0);
+        let time = opt_num(next());
+        let rdtot = opt_num(next());
+        let wrtot = opt_num(next());
+        let rxtot = opt_num(next());
+        let txtot = opt_num(next());
         let gpu = opt_num(next());
         let e12 = opt_num(next());
         let sleep = next();
         let sleep = if sleep == "-" { String::new() } else { sleep.to_string() };
-        rows.push(Row { pid, ppid, state, threads, user, cpu, mem, rd, wr, rx, tx, watts, name, args, gpu, e12, sleep });
+        rows.push(Row { pid, ppid, state, threads, user, cpu, mem, rd, wr, rx, tx, watts, name, args, time, rdtot, wrtot, rxtot, txtot, gpu, e12, sleep });
     }
     (hdr, rows)
 }
@@ -445,6 +469,12 @@ pub fn write_row(out: &mut String, p: &Proc, user: &str, args: &str) {
         out.push('-');
     }
     let _ = write!(out, "\t{}\t", p.threads);
+    num(out, p.time_s, 2);
+    for v in [p.rdtot, p.wrtot, p.rxtot, p.txtot] {
+        out.push('\t');
+        num(out, v.map(|x| x as f64), 0);
+    }
+    out.push('\t');
     num(out, p.gpu.map(f64::from), 1);
     out.push('\t');
     num(out, p.e12, 0);
@@ -763,8 +793,8 @@ impl Scanner {
     }
 
     /// Sort keys this host can answer.
-    pub fn keys(&self) -> [bool; 5] {
-        let mut k = [true; 5];
+    pub fn keys(&self) -> [bool; KEY_COUNT] {
+        let mut k = [true; KEY_COUNT];
         k[Key::Net as usize] = sys::IS_MACOS && self.net_ok;
         k
     }
@@ -806,6 +836,10 @@ impl Scanner {
                 if let Some(r) = self.net_rates.get(&p.pid) {
                     p.rx = Some(r[0]);
                     p.tx = Some(r[1]);
+                }
+                if let Some(t) = self.net_prev.get(&p.pid) {
+                    p.rxtot = Some(t[0]);
+                    p.txtot = Some(t[1]);
                 }
             }
         }
@@ -884,6 +918,7 @@ impl Scanner {
             let state = if st.state.is_ascii_graphic() { st.state as char } else { '\0' };
             let mut p = Proc { pid, ppid: st.ppid, state, threads: st.threads, mem: Some(st.rss_pages * self.page), ..Default::default() };
             p.set_name(st.comm);
+            p.time_s = Some(st.ticks as f64 / 100.0);
             let same = old.is_some_and(|o| o.start == st.start);
             let mut np = Prev { start: st.start, cpu: st.ticks, stat_fd: fd, ..Default::default() };
             let mut dtk_for_energy = u64::MAX;
@@ -928,6 +963,8 @@ impl Scanner {
             } else {
                 np.io_denied = true;
             }
+            p.rdtot = np.rd;
+            p.wrtot = np.wr;
             self.next.insert(pid, np);
             self.list.push(p);
             self.dtks.push(dtk_for_energy);
@@ -1026,7 +1063,7 @@ impl Scanner {
     #[cfg(target_os = "macos")]
     #[allow(clippy::too_many_arguments)]
     fn push_mac_proc(&mut self, dt: f64, pid: i32, start: u64, cpu_ns: u64, mem: u64, rd: u64, wr: u64, energy: Option<u64>) {
-        let mut p = Proc { pid, mem: Some(mem), ..Default::default() };
+        let mut p = Proc { pid, mem: Some(mem), time_s: Some(cpu_ns as f64 / 1e9), rdtot: Some(rd), wrtot: Some(wr), ..Default::default() };
         let np = Prev { start, cpu: cpu_ns, rd: Some(rd), wr: Some(wr), energy, io_denied: false, stat_fd: -1 };
         if let Some(old) = self.prev.get(&pid)
             && old.start == np.start
@@ -1261,6 +1298,266 @@ impl Drop for Scanner {
     }
 }
 
+// ---------------------------------------------------------------- actions
+
+/// What the process box can do to a local process (never to a remote host:
+/// the TUI checks that the host is this machine before calling `act`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PAction {
+    /// send a signal (number, name without "SIG")
+    Signal(i32, &'static str),
+    /// change the nice value by this much (clamped to -20..19)
+    Renice(i32),
+}
+
+/// Signals offered by the signal menu, in menu order (keys 1-6).
+pub const SIGNALS: [(i32, &str); 6] =
+    [(libc::SIGTERM, "TERM"), (libc::SIGKILL, "KILL"), (libc::SIGHUP, "HUP"), (libc::SIGINT, "INT"), (libc::SIGSTOP, "STOP"), (libc::SIGCONT, "CONT")];
+
+/// How much `+` / `-` in the signal menu change the nice value.
+pub const RENICE_STEP: i32 = 5;
+
+impl PAction {
+    /// Menu entry `k` (b'1'..b'6' signals, b'+' / b'-' renice).
+    pub fn from_menu_key(k: u8) -> Option<PAction> {
+        match k {
+            b'1'..=b'6' => SIGNALS.get((k - b'1') as usize).map(|&(n, s)| PAction::Signal(n, s)),
+            b'+' | b'=' => Some(PAction::Renice(RENICE_STEP)),
+            b'-' | b'_' => Some(PAction::Renice(-RENICE_STEP)),
+            _ => None,
+        }
+    }
+
+    /// "SIGKILL", "nice +5"
+    pub fn label(self) -> String {
+        match self {
+            PAction::Signal(_, s) => format!("SIG{s}"),
+            PAction::Renice(d) => format!("nice {d:+}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn errno_loc() -> *mut libc::c_int {
+    // SAFETY: always valid for the calling thread.
+    unsafe { libc::__errno_location() }
+}
+#[cfg(not(target_os = "linux"))]
+fn errno_loc() -> *mut libc::c_int {
+    // SAFETY: always valid for the calling thread.
+    unsafe { libc::__error() }
+}
+
+/// The nice value of a process (None: gone or unreadable).
+pub fn nice_of(pid: i32) -> Option<i32> {
+    if pid <= 0 {
+        return None;
+    }
+    // getpriority can return -1 legitimately: errno tells them apart
+    // SAFETY: errno_loc points at this thread's errno.
+    unsafe { *errno_loc() = 0 };
+    // SAFETY: getpriority has no memory arguments.
+    let v = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+    // SAFETY: as above.
+    if v == -1 && unsafe { *errno_loc() } != 0 { None } else { Some(v) }
+}
+
+/// Do `a` to the local process `pid`; Ok holds a status line. pid 0 and 1
+/// (and negative pids, which mean process groups) are refused.
+pub fn act(pid: i32, a: PAction) -> Result<String, String> {
+    if pid <= 1 {
+        return Err(format!("refusing to act on pid {pid}"));
+    }
+    match a {
+        PAction::Signal(sig, name) => {
+            // SAFETY: kill(2) to one user-confirmed local pid.
+            if unsafe { libc::kill(pid, sig) } == 0 {
+                Ok(format!("sent SIG{name} to pid {pid}"))
+            } else {
+                Err(format!("cannot SIG{name} pid {pid}: {}", std::io::Error::last_os_error()))
+            }
+        }
+        PAction::Renice(d) => {
+            let Some(cur) = nice_of(pid) else { return Err(format!("cannot read nice of pid {pid}: {}", std::io::Error::last_os_error())) };
+            let new = (cur + d).clamp(-20, 19);
+            // SAFETY: setpriority has no memory arguments.
+            if unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, new) } == 0 {
+                Ok(format!("pid {pid} nice {cur} -> {new}"))
+            } else {
+                let e = std::io::Error::last_os_error();
+                let hint = if new < cur { " (lowering nice needs root)" } else { "" };
+                Err(format!("cannot renice pid {pid}: {e}{hint}"))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- inspector
+
+/// Details of one local process for the detail card, read on demand (only
+/// while the card is open, every few seconds): what is too costly to read
+/// for every process in a scan. Fields are None when the OS does not give
+/// them or the process is not readable (another user's, without root).
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Inspect {
+    pub nice: Option<i32>,
+    /// open descriptors, and of them sockets, files (vnodes) and pipes
+    pub fds: Option<usize>,
+    pub sockets: usize,
+    pub files: usize,
+    pub pipes: usize,
+    /// macOS: "Apple" or "Intel" (Rosetta 2 translated, or an Intel Mac)
+    pub arch: Option<&'static str>,
+    /// macOS: package idle wakeups since start (ri_pkg_idle_wkups)
+    pub idle_wakeups: Option<u64>,
+    /// macOS: resident and footprint bytes
+    pub resident: Option<u64>,
+    pub footprint: Option<u64>,
+    /// Linux /proc/<pid>/status: RssAnon (private), RssFile, RssShmem (shared), VmSwap
+    pub anon: Option<u64>,
+    pub file: Option<u64>,
+    pub shmem: Option<u64>,
+    pub swap: Option<u64>,
+    /// Linux: voluntary / involuntary context switches
+    pub ctx: Option<(u64, u64)>,
+}
+
+/// Fields of /proc/<pid>/status the inspector shows (kB values in bytes).
+pub fn parse_status_detail(text: &str, out: &mut Inspect) {
+    let mut vol = None;
+    let mut inv = None;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once(':') else { continue };
+        let num = || v.trim().trim_end_matches("kB").trim().parse::<u64>().ok();
+        match k {
+            "RssAnon" => out.anon = num().map(|x| x * 1024),
+            "RssFile" => out.file = num().map(|x| x * 1024),
+            "RssShmem" => out.shmem = num().map(|x| x * 1024),
+            "VmSwap" => out.swap = num().map(|x| x * 1024),
+            "voluntary_ctxt_switches" => vol = num(),
+            "nonvoluntary_ctxt_switches" => inv = num(),
+            _ => {}
+        }
+    }
+    if let (Some(a), Some(b)) = (vol, inv) {
+        out.ctx = Some((a, b));
+    }
+}
+
+/// Kind of a /proc/<pid>/fd link target: 0 socket, 1 file, 2 pipe, 3 other.
+pub fn fd_kind(target: &[u8]) -> u8 {
+    if target.starts_with(b"socket:") {
+        0
+    } else if target.starts_with(b"pipe:") {
+        2
+    } else if target.starts_with(b"/") {
+        1
+    } else {
+        3
+    }
+}
+
+/// Most descriptors counted per inspection (a process with more shows this many).
+pub const INSPECT_MAX_FDS: usize = 8192;
+
+/// Linux inspector reading `<root>/<pid>/…` (tests use a fake root).
+pub fn inspect_linux_at(root: &str, pid: i32, out: &mut Inspect) {
+    if let Ok(t) = std::fs::read_to_string(format!("{root}/{pid}/status")) {
+        parse_status_detail(&t, out);
+    }
+    let Ok(rd) = std::fs::read_dir(format!("{root}/{pid}/fd")) else { return };
+    let mut n = 0;
+    for e in rd.flatten().take(INSPECT_MAX_FDS) {
+        n += 1;
+        let Ok(t) = std::fs::read_link(e.path()) else { continue };
+        use std::os::unix::ffi::OsStrExt;
+        match fd_kind(t.as_os_str().as_bytes()) {
+            0 => out.sockets += 1,
+            1 => out.files += 1,
+            2 => out.pipes += 1,
+            _ => {}
+        }
+    }
+    out.fds = Some(n);
+}
+
+/// Read the inspector fields of local process `pid`.
+pub fn inspect(pid: i32) -> Inspect {
+    let mut out = Inspect { nice: nice_of(pid), ..Default::default() };
+    #[cfg(target_os = "linux")]
+    inspect_linux_at("/proc", pid, &mut out);
+    #[cfg(target_os = "macos")]
+    inspect_mac(pid, &mut out);
+    out
+}
+
+/// kinfo_proc (macOS) is 648 bytes; kp_proc.p_flag is at 32 and p_pid at
+/// 40 (extern_proc: a 16-byte union, two pointers, p_flag, p_stat, p_pid).
+#[cfg(target_os = "macos")]
+const KINFO_SIZE: usize = 648;
+#[cfg(target_os = "macos")]
+const P_TRANSLATED: i32 = 0x0002_0000;
+
+/// (p_flag, p_pid) of any user's process, from sysctl kern.proc.pid.
+#[cfg(target_os = "macos")]
+pub fn kinfo_flag(pid: i32) -> Option<(i32, i32)> {
+    let mut buf = [0u8; KINFO_SIZE];
+    let mut len = buf.len();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // SAFETY: buf holds len bytes; mib has 4 entries.
+    let rc = unsafe { libc::sysctl(mib.as_mut_ptr(), 4, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) };
+    if rc != 0 || len < 44 {
+        return None;
+    }
+    let rd = |o: usize| i32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+    Some((rd(32), rd(40)))
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_mac(pid: i32, out: &mut Inspect) {
+    use crate::collect::darwin as d;
+    if let Some((flag, p)) = kinfo_flag(pid)
+        && p == pid
+    {
+        out.arch = Some(if flag & P_TRANSLATED != 0 || cfg!(target_arch = "x86_64") { "Intel" } else { "Apple" });
+    }
+    // SAFETY: RusageV6 is plain old data.
+    let mut ri: d::RusageV6 = unsafe { std::mem::zeroed() };
+    // SAFETY: ri is larger than rusage_info_v4.
+    if unsafe { d::proc_pid_rusage(pid, 4, &mut ri) } == 0 {
+        out.idle_wakeups = Some(ri.f[2]);
+        out.resident = Some(ri.f[6]);
+        out.footprint = Some(ri.f[7]);
+    }
+    // PROC_PIDLISTFDS: an array of proc_fdinfo { int32 fd; uint32 type }
+    let mut cap = 1024usize;
+    let mut fds = vec![0u32; cap * 2];
+    loop {
+        let bytes = (cap * 8) as i32;
+        // SAFETY: fds holds `bytes` bytes.
+        let n = unsafe { d::proc_pidinfo(pid, 1, 0, fds.as_mut_ptr() as *mut libc::c_void, bytes) };
+        if n <= 0 {
+            return;
+        }
+        let cnt = n as usize / 8;
+        if cnt >= cap && cap < INSPECT_MAX_FDS {
+            cap = (cap * 4).min(INSPECT_MAX_FDS);
+            fds.resize(cap * 2, 0);
+            continue;
+        }
+        for i in 0..cnt {
+            match fds[2 * i + 1] {
+                1 => out.files += 1,   // PROX_FDTYPE_VNODE
+                2 => out.sockets += 1, // PROX_FDTYPE_SOCKET
+                6 => out.pipes += 1,   // PROX_FDTYPE_PIPE
+                _ => {}
+            }
+        }
+        out.fds = Some(cnt);
+        return;
+    }
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> i32 {
     let total = pid.len() + suffix.len();
@@ -1419,7 +1716,7 @@ mod tests {
     #[test]
     fn p_payload_round_trip() {
         let mut b = String::from("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n");
-        let mut p = Proc { pid: 77, cpu: Some(12.34), mem: Some(1 << 30), rd: Some(512.0), wr: None, watts: Some(1.5), ..Default::default() };
+        let mut p = Proc { pid: 77, cpu: Some(12.34), mem: Some(1 << 30), rd: Some(512.0), wr: None, watts: Some(1.5), time_s: Some(65.432), rdtot: Some(4096), wrtot: Some(0), ..Default::default() };
         p.set_name(b"my\tproc");
         write_row(&mut b, &p, "alice", "my proc --flag\twith tab");
         b += "88\tbob\t1.0\t-\t-\t-\t-\t-\t-\tsh\t\textra\tcolumns\n";
@@ -1438,8 +1735,11 @@ mod tests {
         assert!(rows[0].wr.is_none() && rows[0].rx.is_none());
         assert_eq!(rows[0].name, "my proc");
         assert_eq!(rows[0].args, "my proc --flag with tab");
+        assert_eq!(rows[0].time, Some(65.43));
+        assert_eq!((rows[0].rdtot, rows[0].wrtot, rows[0].rxtot), (Some(4096.0), Some(0.0), None));
         assert_eq!(rows[1].name, "sh");
         assert!(rows[1].mem.is_none());
+        assert!(rows[1].time.is_none() && rows[1].rdtot.is_none());
         assert!(rows[1].gpu.is_none() && rows[1].e12.is_none() && rows[1].sleep.is_empty());
         assert!(rows[0].gpu.is_none() && rows[0].sleep.is_empty());
         // macOS columns: GPU %, 12-hour joules, assertion codes; e12span header
@@ -1645,5 +1945,65 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = h.join();
+    }
+
+    #[test]
+    fn time_key_menu_actions_and_status_detail() {
+        let list = vec![Proc { pid: 1, time_s: Some(5.0), ..Default::default() }, Proc { pid: 2, time_s: Some(50.0), ..Default::default() }, Proc { pid: 3, ..Default::default() }];
+        let top = top_n(&list, Key::Time, 3);
+        assert_eq!(top.iter().map(|&i| list[i].pid).collect::<Vec<_>>(), vec![2, 1, 3]);
+        assert_eq!(Key::from_u8(5), Some(Key::Time));
+        assert_eq!(Key::from_name("time"), Some(Key::Time));
+        assert!(Scanner::new().keys_text().ends_with(",time"));
+        assert_eq!(PAction::from_menu_key(b'2'), Some(PAction::Signal(libc::SIGKILL, "KILL")));
+        assert_eq!(PAction::from_menu_key(b'5'), Some(PAction::Signal(libc::SIGSTOP, "STOP")));
+        assert_eq!(PAction::from_menu_key(b'-'), Some(PAction::Renice(-RENICE_STEP)));
+        assert_eq!(PAction::from_menu_key(b'7'), None);
+        assert_eq!(PAction::Renice(5).label(), "nice +5");
+        assert!(act(1, PAction::Signal(libc::SIGCONT, "CONT")).is_err());
+        assert!(act(0, PAction::Renice(5)).is_err());
+        let mut d = Inspect::default();
+        parse_status_detail("Name:\tx\nVmSwap:\t     8 kB\nRssAnon:\t    1024 kB\nRssFile:\t  512 kB\nRssShmem:\t       0 kB\nvoluntary_ctxt_switches:\t12\nnonvoluntary_ctxt_switches:\t3\n", &mut d);
+        assert_eq!((d.anon, d.file, d.shmem, d.swap, d.ctx), (Some(1 << 20), Some(512 << 10), Some(0), Some(8 << 10), Some((12, 3))));
+        assert_eq!([fd_kind(b"socket:[123]"), fd_kind(b"/dev/null"), fd_kind(b"pipe:[9]"), fd_kind(b"anon_inode:[eventfd]")], [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn linux_inspector_counts_descriptors_from_a_fake_proc() {
+        let root = crate::store::TmpDir::new("insp");
+        let base = root.0.join("42");
+        sys::mkdirp(base.join("fd")).unwrap();
+        std::fs::write(base.join("status"), "RssAnon:\t 4 kB\nvoluntary_ctxt_switches:\t1\nnonvoluntary_ctxt_switches:\t2\n").unwrap();
+        for (n, t) in [("0", "/dev/null"), ("1", "socket:[1]"), ("2", "socket:[2]"), ("3", "pipe:[3]"), ("4", "anon_inode:[x]")] {
+            std::os::unix::fs::symlink(t, base.join("fd").join(n)).unwrap();
+        }
+        let mut d = Inspect::default();
+        inspect_linux_at(root.0.to_str().unwrap(), 42, &mut d);
+        assert_eq!((d.fds, d.sockets, d.files, d.pipes), (Some(5), 2, 1, 1));
+        assert_eq!((d.anon, d.ctx), (Some(4096), Some((1, 2))));
+        // a missing process: nothing
+        let mut e = Inspect::default();
+        inspect_linux_at(root.0.to_str().unwrap(), 43, &mut e);
+        assert_eq!(e, Inspect::default());
+    }
+
+    #[test]
+    fn inspector_reads_this_process() {
+        let me = std::process::id() as i32;
+        let d = inspect(me);
+        assert!(d.nice.is_some());
+        let f = std::fs::File::open("/dev/null").unwrap();
+        let d2 = inspect(me);
+        assert!(d2.fds.unwrap() >= 1 && d2.files >= 1, "{d2:?}");
+        drop(f);
+        #[cfg(target_os = "macos")]
+        {
+            let (_, pid) = kinfo_flag(me).unwrap();
+            assert_eq!(pid, me, "kinfo_proc p_pid offset");
+            assert_eq!(d.arch, Some(if cfg!(target_arch = "x86_64") { "Intel" } else { "Apple" }));
+            assert!(d.idle_wakeups.is_some() && d.footprint.unwrap() > 0);
+        }
+        #[cfg(target_os = "linux")]
+        assert!(d.anon.is_some() && d.ctx.is_some());
     }
 }
