@@ -184,30 +184,173 @@ pub fn preset_of(t: &Theme) -> Option<&'static str> {
     PRESETS.iter().find(|(_, p)| p == t).map(|&(k, _)| k)
 }
 
-/// Name shown in the options overlay: a preset name or "custom".
+/// Name shown in the options overlay: a preset name, "custom", or in
+/// auto mode which side of it the terminal picked.
 pub fn theme_name() -> &'static str {
+    if AUTO.with(|a| a.borrow().is_some()) {
+        return if LIGHT.with(Cell::get) { "auto (light)" } else { "auto (dark)" };
+    }
     preset_of(&cur()).unwrap_or("custom")
 }
 
-/// Switch live to the preset after the current one (a custom palette goes
-/// to the first preset).
+/// Switch live to the next palette: auto, then each preset in order, then
+/// auto again (a custom palette goes to auto).
 pub fn next_preset() {
+    if AUTO.with(|a| a.borrow_mut().take()).is_some() {
+        CUR.with(|c| c.set(PRESETS[0].1));
+        return;
+    }
     let cur_t = cur();
-    let i = PRESETS.iter().position(|(_, p)| *p == cur_t).map_or(0, |i| (i + 1) % PRESETS.len());
-    CUR.with(|c| c.set(PRESETS[i].1));
+    match PRESETS.iter().position(|(_, p)| *p == cur_t) {
+        Some(i) if i + 1 < PRESETS.len() => CUR.with(|c| c.set(PRESETS[i + 1].1)),
+        _ => {
+            AUTO.with(|a| *a.borrow_mut() = Some(Auto::default()));
+            pick_auto();
+        }
+    }
+}
+
+/// `preset = "auto"`: the palette follows the terminal's background.
+/// `dark` and `light` name the preset used on each side; colour keys
+/// override both.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Auto {
+    pub dark: &'static str,
+    pub light: &'static str,
+    pub overrides: Vec<(String, String)>,
+}
+
+impl Default for Auto {
+    fn default() -> Self {
+        Auto { dark: "default", light: "light", overrides: Vec::new() }
+    }
+}
+
+impl Auto {
+    pub fn theme(&self, light: bool) -> Theme {
+        let mut t = preset(if light { self.light } else { self.dark }).unwrap_or(DEFAULT_THEME);
+        apply_entries(&mut t, &self.overrides);
+        t
+    }
+}
+
+fn unquote(v: &str) -> &str {
+    v.trim().trim_matches(|c| c == '"' || c == '\'')
+}
+
+fn preset_name(v: &str) -> Option<&'static str> {
+    let v = unquote(v);
+    PRESETS.iter().find(|(k, _)| k.eq_ignore_ascii_case(v)).map(|&(k, _)| k)
+}
+
+/// Auto mode from `[theme]` entries: `preset = "auto"`, no `[theme]`
+/// palette at all, or btop's default palette written out colour by colour
+/// with no preset (what saving did before presets existed). None for a
+/// fixed palette, `preset = "default"` included.
+pub fn resolve_auto<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Option<Auto> {
+    let pre = entries.iter().rev().find(|(k, _)| k.as_ref() == "preset").map(|(_, v)| unquote(v.as_ref()));
+    let side_key = |k: &str| k == "dark" || k == "light";
+    let colours = entries.iter().any(|(k, _)| k.as_ref() != "preset" && !side_key(k.as_ref()));
+    let auto = match pre {
+        Some(p) => p.eq_ignore_ascii_case("auto"),
+        None if !colours => true,
+        None => {
+            let mut t = DEFAULT_THEME;
+            apply_entries(&mut t, entries);
+            t == DEFAULT_THEME
+        }
+    };
+    if !auto {
+        return None;
+    }
+    let mut a = Auto::default();
+    for (k, v) in entries {
+        match k.as_ref() {
+            "dark" => a.dark = preset_name(v.as_ref()).unwrap_or(a.dark),
+            "light" => a.light = preset_name(v.as_ref()).unwrap_or(a.light),
+            "preset" => {}
+            k => a.overrides.push((k.to_string(), v.as_ref().to_string())),
+        }
+    }
+    Some(a)
 }
 
 /// Resolve `[theme]` entries: `preset = "NAME"` picks the base palette
-/// (default otherwise) and any colour keys override it.
+/// (default otherwise) and any colour keys override it. In auto mode this
+/// is the dark side, until the terminal reports a light background.
 pub fn resolve_theme<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Theme {
+    if let Some(a) = resolve_auto(entries) {
+        return a.theme(false);
+    }
     let mut theme = entries
         .iter()
         .rev()
         .find(|(k, _)| k.as_ref() == "preset")
-        .and_then(|(_, v)| preset(v.as_ref().trim_matches(|c| c == '"' || c == '\'')))
+        .and_then(|(_, v)| preset(unquote(v.as_ref())))
         .unwrap_or(DEFAULT_THEME);
     apply_entries(&mut theme, entries);
     theme
+}
+
+/// Whether the palette follows the terminal (`preset = "auto"`).
+pub fn is_auto() -> bool {
+    AUTO.with(|a| a.borrow().is_some())
+}
+
+fn pick_auto() {
+    let light = LIGHT.with(Cell::get);
+    if let Some(t) = AUTO.with(|a| a.borrow().as_ref().map(|a| a.theme(light))) {
+        CUR.with(|c| c.set(t));
+    }
+}
+
+/// The terminal's background is light (or dark): in auto mode switch to the
+/// matching palette. True when the palette in use changed.
+pub fn set_light(light: bool) -> bool {
+    LIGHT.with(|l| l.set(light));
+    let before = cur();
+    pick_auto();
+    cur() != before
+}
+
+/// A background colour is light when its luminance is above half.
+pub fn is_light_rgb(r: f64, g: f64, b: f64) -> bool {
+    0.2126 * r + 0.7152 * g + 0.0722 * b > 0.5
+}
+
+/// The reply to an OSC 11 background query, `11;rgb:RRRR/GGGG/BBBB` (1 to
+/// 4 hex digits a channel): whether the background is light.
+pub fn osc11_light(payload: &[u8]) -> Option<bool> {
+    let s = std::str::from_utf8(payload).ok()?;
+    let rest = s.strip_prefix("11;")?;
+    let rest = rest.strip_prefix("rgb:").or_else(|| rest.strip_prefix("rgba:"))?;
+    let mut ch = [0f64; 3];
+    let mut parts = rest.split('/');
+    for c in &mut ch {
+        let h = parts.next()?;
+        if h.is_empty() || h.len() > 4 {
+            return None;
+        }
+        let v = u32::from_str_radix(h, 16).ok()?;
+        *c = v as f64 / ((1u32 << (4 * h.len())) - 1) as f64;
+    }
+    Some(is_light_rgb(ch[0], ch[1], ch[2]))
+}
+
+/// A colour-scheme report (`CSI ? 997 ; 1 n` dark, `; 2 n` light), sent by
+/// terminals with mode 2031 on when their appearance changes.
+pub fn scheme_report_light(params: &[u8], fin: u8) -> Option<bool> {
+    match (params, fin) {
+        (b"?997;1", b'n') => Some(false),
+        (b"?997;2", b'n') => Some(true),
+        _ => None,
+    }
+}
+
+/// `COLORFGBG` ("15;0", "0;default;15"): whether its background is light.
+pub fn colorfgbg_light(v: &str) -> Option<bool> {
+    let bg: u8 = v.rsplit(';').next()?.trim().parse().ok()?;
+    Some(bg == 7 || bg >= 9)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -420,6 +563,8 @@ pub struct TextOpts {
 
 thread_local! {
     static CUR: Cell<Theme> = const { Cell::new(DEFAULT_THEME) };
+    static AUTO: RefCell<Option<Auto>> = const { RefCell::new(None) };
+    static LIGHT: Cell<bool> = const { Cell::new(false) };
     static OPTS: Cell<Opts> = Cell::new(Opts::default());
     static TEXT: RefCell<TextOpts> = const { RefCell::new(TextOpts { net_iface: String::new(), disks_filter: String::new(), custom_cpu_name: String::new() }) };
 }
@@ -655,7 +800,14 @@ pub fn apply_config(o: Opts, to: TextOpts, theme_entries: &[(String, String)]) {
     OPTS.with(|c| c.set(o));
     term::set_low_color(o.low_color);
     TEXT.with(|c| *c.borrow_mut() = to);
-    CUR.with(|c| c.set(resolve_theme(theme_entries)));
+    let auto = resolve_auto(theme_entries);
+    let auto_on = auto.is_some();
+    AUTO.with(|a| *a.borrow_mut() = auto);
+    if auto_on {
+        pick_auto();
+    } else {
+        CUR.with(|c| c.set(resolve_theme(theme_entries)));
+    }
 }
 
 fn hex_str(ink: Ink) -> String {
@@ -669,6 +821,12 @@ fn escape_toml(s: &str) -> String {
 
 /// Format `[btop]` options and resolved `[theme]` colours as TOML sections.
 pub fn format_toml(o: &Opts, to: &TextOpts, t: &Theme) -> String {
+    format_toml_auto(o, to, t, None)
+}
+
+/// `format_toml`, saving `preset = "auto"` (and its sides and overrides)
+/// instead of the palette when `auto` is given.
+pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>) -> String {
     let mut s = String::with_capacity(1280);
     let _ = writeln!(s, "[btop]");
     let _ = writeln!(s, "theme_background = {}", o.background);
@@ -713,6 +871,20 @@ pub fn format_toml(o: &Opts, to: &TextOpts, t: &Theme) -> String {
         let _ = writeln!(s, "update_ms = {}", o.update_ms);
     }
     let _ = writeln!(s, "\n[theme]");
+    if let Some(a) = auto {
+        let _ = writeln!(s, "preset = \"auto\"");
+        let d = Auto::default();
+        if a.dark != d.dark {
+            let _ = writeln!(s, "dark = \"{}\"", a.dark);
+        }
+        if a.light != d.light {
+            let _ = writeln!(s, "light = \"{}\"", a.light);
+        }
+        for (k, v) in &a.overrides {
+            let _ = writeln!(s, "{k} = \"{}\"", escape_toml(unquote(v)));
+        }
+        return s;
+    }
     if let Some(name) = preset_of(t) {
         // A built-in palette is saved by name, so editing `preset` by hand
         // switches it; a custom palette keeps every colour below.
@@ -878,7 +1050,7 @@ pub fn write_sections(dst: &std::path::Path, block: &str) -> io::Result<()> {
 
 /// Save the active `[btop]` options and `[theme]` colours to `config.toml`.
 pub fn save_current(dst: &std::path::Path) -> io::Result<()> {
-    let block = format_toml(&opts(), &text_opts(), &cur());
+    let block = AUTO.with(|a| format_toml_auto(&opts(), &text_opts(), &cur(), a.borrow().as_ref()));
     write_sections(dst, &block)
 }
 
@@ -1015,26 +1187,101 @@ mod tests {
         let dst = dir.0.join("config.toml");
         std::fs::write(&dst, "interval = 2\n\n[theme]\nmain_bg = \"#000000\"\n").unwrap();
         CUR.with(|c| c.set(DEFAULT_THEME));
+        AUTO.with(|a| *a.borrow_mut() = None);
+        LIGHT.with(|l| l.set(false));
         let mut seen = Vec::new();
-        for _ in 0..PRESETS.len() {
+        for _ in 0..PRESETS.len() + 1 {
             next_preset();
             seen.push(theme_name());
             save_current(&dst).unwrap();
             let text = std::fs::read_to_string(&dst).unwrap();
-            assert!(text.contains(&format!("preset = \"{}\"", theme_name())), "{text}");
+            let want = if is_auto() { "auto" } else { theme_name() };
+            assert!(text.contains(&format!("preset = \"{want}\"")), "{text}");
             assert!(!text.contains("main_bg"));
             let cfg = crate::config::load(Some(dst.to_str().unwrap())).unwrap();
             assert_eq!(cfg.interval, 2);
             assert_eq!(resolve_theme(&cfg.theme_entries), cur());
+            assert_eq!(resolve_auto(&cfg.theme_entries).is_some(), is_auto());
         }
-        assert_eq!(seen, ["dark", "light", "dusk", "mono", "default"]);
-        // a custom palette cycles to the first preset
+        assert_eq!(seen, ["dark", "light", "dusk", "mono", "auto (dark)", "default"]);
+        // a custom palette cycles to auto
         let mut custom = DARK_THEME;
         custom.hi_fg = Ink::rgb(1, 2, 3);
         CUR.with(|c| c.set(custom));
         assert_eq!(theme_name(), "custom");
         next_preset();
-        assert_eq!(theme_name(), "default");
+        assert_eq!(theme_name(), "auto (dark)");
+        AUTO.with(|a| *a.borrow_mut() = None);
         CUR.with(|c| c.set(saved));
+    }
+
+    /// DEFAULT_THEME, but `format_toml` writes it colour by colour as the
+    /// old saves did (no preset matches a theme passed through this way).
+    const CUSTOM_DEFAULT: Theme = Theme { hi_fg: hex(0xb54041), ..DEFAULT_THEME };
+
+    #[test]
+    fn auto_follows_the_terminal_background() {
+        // no palette configured, or preset = "auto": follow the terminal
+        let none: [(&str, &str); 0] = [];
+        assert_eq!(resolve_auto(&none), Some(Auto::default()));
+        assert!(resolve_auto(&[("preset", "\"Auto\"")]).is_some());
+        assert_eq!(resolve_auto(&[("preset", "dark")]), None);
+        assert_eq!(resolve_auto(&[("main_bg", "#123456")]), None, "a custom palette stays fixed");
+        assert_eq!(resolve_auto(&[("preset", "default")]), None);
+        // the default palette saved colour by colour (before presets) is auto
+        let old = format_toml(&Opts::default(), &TextOpts::default(), &CUSTOM_DEFAULT).replace("#b54041", "#b54040");
+        assert!(old.contains("main_bg = \"#000000\"") && !old.contains("preset"));
+        let cfg_dir = crate::store::TmpDir::new("theme-old-default");
+        let path = cfg_dir.0.join("config.toml");
+        std::fs::write(&path, &old).unwrap();
+        let cfg = crate::config::load(Some(path.to_str().unwrap())).unwrap();
+        assert!(cfg.theme_entries.len() > 30);
+        assert!(resolve_auto(&cfg.theme_entries).unwrap().overrides.len() > 30);
+        let a = resolve_auto(&[("preset", "auto"), ("dark", "dusk"), ("light", "mono"), ("hi_fg", "#010203")]).unwrap();
+        assert_eq!((a.dark, a.light), ("dusk", "mono"));
+        assert_eq!(a.theme(false).main_bg, DUSK_THEME.main_bg);
+        assert_eq!(a.theme(true).main_bg, MONO_THEME.main_bg);
+        assert_eq!(a.theme(true).hi_fg, Ink::rgb(1, 2, 3));
+
+        let saved = cur();
+        apply_config(opts(), text_opts(), &[]);
+        LIGHT.with(|l| l.set(false));
+        apply_config(opts(), text_opts(), &[]);
+        assert_eq!(cur(), DEFAULT_THEME);
+        assert!(set_light(true));
+        assert_eq!((cur(), theme_name()), (LIGHT_THEME, "auto (light)"));
+        assert!(!set_light(true), "no change, no redraw");
+        assert!(set_light(false));
+        assert_eq!(cur(), DEFAULT_THEME);
+        // a fixed preset ignores the terminal
+        apply_config(opts(), text_opts(), &[("preset".to_string(), "dusk".to_string())]);
+        assert!(!set_light(true));
+        assert_eq!(cur(), DUSK_THEME);
+        // auto with its sides is saved as such
+        let a = Auto { dark: "dark", light: "light", overrides: vec![("hi_fg".into(), "#010203".into())] };
+        let toml = format_toml_auto(&opts(), &text_opts(), &cur(), Some(&a));
+        assert!(toml.contains("preset = \"auto\"\ndark = \"dark\"\nhi_fg = \"#010203\"\n"), "{toml}");
+        LIGHT.with(|l| l.set(false));
+        AUTO.with(|x| *x.borrow_mut() = None);
+        CUR.with(|c| c.set(saved));
+    }
+
+    #[test]
+    fn background_replies_and_scheme_reports() {
+        assert_eq!(osc11_light(b"11;rgb:ffff/ffff/ffff"), Some(true));
+        assert_eq!(osc11_light(b"11;rgb:1e1e/1e1e/2e2e"), Some(false));
+        assert_eq!(osc11_light(b"11;rgb:fa/fa/fa"), Some(true));
+        assert_eq!(osc11_light(b"11;rgb:0/0/0"), Some(false));
+        assert_eq!(osc11_light(b"11;rgba:ffff/ffff/ffff/ffff"), Some(true));
+        assert_eq!(osc11_light(b"11;?"), None);
+        assert_eq!(osc11_light(b"10;rgb:ffff/ffff/ffff"), None, "foreground, not background");
+        assert_eq!(osc11_light(b"11;rgb:fffff/0/0"), None);
+        assert_eq!(scheme_report_light(b"?997;1", b'n'), Some(false));
+        assert_eq!(scheme_report_light(b"?997;2", b'n'), Some(true));
+        assert_eq!(scheme_report_light(b"?997;2", b'm'), None);
+        assert_eq!(colorfgbg_light("15;0"), Some(false));
+        assert_eq!(colorfgbg_light("0;15"), Some(true));
+        assert_eq!(colorfgbg_light("0;default;7"), Some(true));
+        assert_eq!(colorfgbg_light("x"), None);
     }
 }

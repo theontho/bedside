@@ -417,6 +417,13 @@ pub const MOUSE_ON: &str = "\x1b[?1000h\x1b[?1002h\x1b[?1006h";
 pub const MOUSE_OFF: &str = "\x1b[?1006l\x1b[?1002l\x1b[?1000l";
 const SCREEN_ON: &str = "\x1b[?1049h\x1b[?25l";
 const SCREEN_OFF: &str = "\x1b[0m\x1b[?25h\x1b[?1049l";
+/// Colour-scheme reports on (mode 2031: the terminal says when it turns
+/// light or dark) and a query for the background colour (OSC 11), which
+/// together let `preset = "auto"` follow the terminal.
+pub const APPEAR_ON: &str = "\x1b[?2031h\x1b]11;?\x1b\\";
+const APPEAR_OFF: &str = "\x1b[?2031l";
+/// Ask again for the background colour (for terminals without mode 2031).
+pub const BG_QUERY: &str = "\x1b]11;?\x1b\\";
 
 /// The terminal's modes. `leave` is async-signal-safe (write and tcsetattr
 /// only, flags in atomics): the signal and panic paths use it too.
@@ -431,11 +438,13 @@ pub struct Term {
     pub mouse_active: AtomicBool,
     /// in the alternate screen with the raw mode set
     pub active: AtomicBool,
+    /// colour-scheme reports are on (leave turns them off)
+    appear_active: AtomicBool,
 }
 
 impl Default for Term {
     fn default() -> Self {
-        Term { fd_in: 0, fd_out: 1, saved: None, mouse: false, mouse_active: AtomicBool::new(false), active: AtomicBool::new(false) }
+        Term { fd_in: 0, fd_out: 1, saved: None, mouse: false, mouse_active: AtomicBool::new(false), active: AtomicBool::new(false), appear_active: AtomicBool::new(false) }
     }
 }
 
@@ -492,6 +501,11 @@ impl Term {
             b[n..n + MOUSE_ON.len()].copy_from_slice(MOUSE_ON.as_bytes());
             n += MOUSE_ON.len();
         }
+        self.appear_active.store(out_tty, Ordering::SeqCst);
+        if out_tty {
+            b[n..n + APPEAR_ON.len()].copy_from_slice(APPEAR_ON.as_bytes());
+            n += APPEAR_ON.len();
+        }
         self.active.store(true, Ordering::SeqCst);
         write_all_fd(self.fd_out, &b[..n]);
     }
@@ -508,6 +522,10 @@ impl Term {
         if self.mouse_active.swap(false, Ordering::SeqCst) {
             b[..MOUSE_OFF.len()].copy_from_slice(MOUSE_OFF.as_bytes());
             n = MOUSE_OFF.len();
+        }
+        if self.appear_active.swap(false, Ordering::SeqCst) {
+            b[n..n + APPEAR_OFF.len()].copy_from_slice(APPEAR_OFF.as_bytes());
+            n += APPEAR_OFF.len();
         }
         b[n..n + SCREEN_OFF.len()].copy_from_slice(SCREEN_OFF.as_bytes());
         n += SCREEN_OFF.len();
@@ -684,19 +702,19 @@ mod tests {
         // on a terminal: alternate screen, cursor hidden, mouse reporting on;
         // leave turns mouse reporting off before leaving the alternate screen
         tm.enter_tty(true);
-        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}"));
+        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}{APPEAR_ON}"));
         tm.leave();
         let off = read_pipe(fds[0]);
-        assert_eq!(off, format!("{MOUSE_OFF}{SCREEN_OFF}"));
+        assert_eq!(off, format!("{MOUSE_OFF}{APPEAR_OFF}{SCREEN_OFF}"));
         for m in ["\x1b[?1000l", "\x1b[?1002l", "\x1b[?1006l"] {
             assert!(off.contains(m));
         }
         // a second leave (signal path, then the normal exit) writes nothing
         tm.leave();
         tm.enter_tty(true); // SIGCONT: the same sequences again
-        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}"));
+        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{MOUSE_ON}{APPEAR_ON}"));
         tm.leave();
-        assert_eq!(read_pipe(fds[0]), format!("{MOUSE_OFF}{SCREEN_OFF}"));
+        assert_eq!(read_pipe(fds[0]), format!("{MOUSE_OFF}{APPEAR_OFF}{SCREEN_OFF}"));
         // not a terminal, or --no-mouse: never enabled, so not disabled either
         tm.enter_tty(false);
         tm.leave();
@@ -705,7 +723,7 @@ mod tests {
         tm.enter_tty(true);
         assert!(!tm.mouse_active.load(Ordering::SeqCst));
         tm.leave();
-        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{SCREEN_OFF}"));
+        assert_eq!(read_pipe(fds[0]), format!("{SCREEN_ON}{APPEAR_ON}{APPEAR_OFF}{SCREEN_OFF}"));
         // SAFETY: both fds are ours.
         unsafe {
             libc::close(fds[0]);

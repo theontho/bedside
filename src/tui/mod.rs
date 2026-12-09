@@ -1010,6 +1010,11 @@ pub(crate) struct State<'c> {
     /// at the end of a read was held back
     key_pend: Vec<u8>,
     key_pend_ns: u64,
+    /// the terminal answered the background-colour query (OSC 11)
+    bg_known: bool,
+    /// the terminal sends colour-scheme reports (mode 2031), so it need
+    /// not be asked again
+    scheme_reports: bool,
     /// The status line says "reconnected; waiting for data" until a live
     /// frame arrives.
     await_live: bool,
@@ -1110,6 +1115,8 @@ impl<'c> State<'c> {
             auth_err: None,
             key_pend: Vec::with_capacity(input::KEY_PEND_MAX),
             key_pend_ns: 0,
+            bg_known: false,
+            scheme_reports: false,
             await_live: false,
             pv: panels::PanelState::new(),
             panel_show: [None; btop::BOX_COUNT],
@@ -1844,6 +1851,20 @@ impl<'c> State<'c> {
                 }
                 Key::Ignored => {
                     i += len;
+                    continue;
+                }
+                Key::Osc(p) => {
+                    i += len;
+                    if let Some(light) = btheme::osc11_light(p) {
+                        self.bg_known = true;
+                        changed |= btheme::set_light(light);
+                    }
+                    continue;
+                }
+                Key::Csi { params, fin } if btheme::scheme_report_light(params, fin).is_some() => {
+                    i += len;
+                    self.scheme_reports = true;
+                    changed |= btheme::scheme_report_light(params, fin).is_some_and(btheme::set_light);
                     continue;
                 }
                 Key::Csi { .. } | Key::Ss3(_) => {
@@ -3345,6 +3366,10 @@ impl App<'_> {
     fn run(&mut self) -> io::Result<()> {
         let mut t = term::Term::default();
         t.mouse = self.mouse;
+        // a first guess at light or dark until the terminal answers
+        if let Some(light) = std::env::var("COLORFGBG").ok().and_then(|v| btheme::colorfgbg_light(&v)) {
+            btheme::set_light(light);
+        }
         t.enter();
         self.st.tty = true;
         term::set_active(Some(&t));
@@ -3367,7 +3392,17 @@ impl App<'_> {
         let mut stdout = io::stdout();
         let mut kb = [0u8; input::READ_MAX];
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
+        let mut next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
+            // auto theme on a terminal that answers OSC 11 but sends no
+            // scheme reports: ask again now and then to follow a change
+            if sys::mono_ns() >= next_bg_query_ns {
+                next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
+                if btheme::is_auto() && self.st.bg_known && !self.st.scheme_reports {
+                    let _ = stdout.write_all(term::BG_QUERY.as_bytes());
+                    let _ = stdout.flush();
+                }
+            }
             let (w, h) = t.size();
             if w != self.scr.w || h != self.scr.h {
                 self.scr.resize(w, h);
@@ -3652,6 +3687,10 @@ impl App<'_> {
         out.flush()
     }
 }
+
+/// How often the auto theme re-asks a terminal without scheme reports for
+/// its background colour.
+const BG_QUERY_NS: u64 = 5_000_000_000;
 
 /// Zoom levels `--zoom` accepts (0 = live .. 4 = 1 month).
 pub const ZOOM_LEVELS: usize = Mode::ALL.len();
