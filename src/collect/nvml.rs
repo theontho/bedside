@@ -54,6 +54,9 @@ struct F {
     reasons: Option<unsafe extern "C" fn(Dev, *mut c_ulonglong) -> Ret>,
     fan: Option<FnU>,
     pstate: Option<unsafe extern "C" fn(Dev, *mut c_int) -> Ret>,
+    /// nvmlDeviceGetEncoderUtilization / DecoderUtilization (util, sampling period µs)
+    enc: Option<unsafe extern "C" fn(Dev, *mut c_uint, *mut c_uint) -> Ret>,
+    dec: Option<unsafe extern "C" fn(Dev, *mut c_uint, *mut c_uint) -> Ret>,
     compute: Option<FnProcs>,
     graphics: Option<FnProcs>,
     putil: Option<unsafe extern "C" fn(Dev, *mut ProcessUtil, *mut c_uint, c_ulonglong) -> Ret>,
@@ -73,6 +76,8 @@ pub struct Stats {
     pub reasons: Option<u64>,
     pub fan: Option<u32>,
     pub pstate: Option<i32>,
+    pub enc: Option<u32>,
+    pub dec: Option<u32>,
 }
 
 pub const MAX_DEVS: usize = 8;
@@ -142,6 +147,8 @@ impl Nvml {
                     .or_else(|| sym(lib, c"nvmlDeviceGetCurrentClocksThrottleReasons")),
                 fan: sym(lib, c"nvmlDeviceGetFanSpeed"),
                 pstate: sym(lib, c"nvmlDeviceGetPerformanceState"),
+                enc: sym(lib, c"nvmlDeviceGetEncoderUtilization"),
+                dec: sym(lib, c"nvmlDeviceGetDecoderUtilization"),
                 compute: sym(lib, c"nvmlDeviceGetComputeRunningProcesses_v3")
                     .or_else(|| sym(lib, c"nvmlDeviceGetComputeRunningProcesses_v2")),
                 graphics: sym(lib, c"nvmlDeviceGetGraphicsRunningProcesses_v3")
@@ -273,6 +280,17 @@ impl Nvml {
                 if g(h, &mut r) == 0 {
                     s.reasons = Some(r);
                 }
+            }
+            let mut period: c_uint = 0;
+            if let Some(g) = f.enc
+                && g(h, &mut x, &mut period) == 0
+            {
+                s.enc = Some(x);
+            }
+            if let Some(g) = f.dec
+                && g(h, &mut x, &mut period) == 0
+            {
+                s.dec = Some(x);
             }
             if slow {
                 if let Some(g) = f.fan

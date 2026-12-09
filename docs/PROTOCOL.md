@@ -392,6 +392,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `gN.sm`, `gN.mclk` | MHz | 1 | clocks |
 | `gN.thr` | | 1 | NVML clock-event-reason bitmask |
 | `gN.fan`, `gN.ps` | %, P-state | 1 | every 10 s |
+| `gN.enc`, `gN.dec` | % | 1 | NVENC / NVDEC utilization |
 | `aN.u` | % | 1 | AMD busy |
 | `aN.vram`, `aN.vramt`, `aN.gtt`, `aN.gttt` | MiB | 1 | |
 | `aN.pw` | W | 10 | discrete AMD power |

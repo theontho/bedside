@@ -86,7 +86,8 @@ every 30 s):
   interfaces are skipped.
 - Temperatures.
 - NVIDIA GPUs through NVML, loaded with dlopen: utilization, memory, power,
-  clocks, throttle reasons, per-process VRAM and SM use.
+  clocks, throttle reasons, fan, P-state, NVENC/NVDEC utilization,
+  per-process VRAM and SM use.
 - AMD GPUs and APUs from `gpu_metrics`, including the APU CPU/SoC/GFX power
   split.
 - CPU package power from RAPL, via the `vitals-rapl` helper.
@@ -345,7 +346,7 @@ TUI keys:
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy (only the keys the host offers) |
 | `↑` `↓` `PgUp` `PgDn` | scroll the process list while it is on screen, else a page taller than the window |
 | `Home` `End`, `shift-↑` `shift-↓`, `shift-PgUp` `shift-PgDn` | scroll the page |
-| `1`–`7` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`) |
+| `1`–`8` | show or hide individual panels in the btop view (`¹cpu`, `²mem`, `³disks`, `⁴net`, `⁵power`, `⁶proc`, `⁷sensors`, `⁸gpu`) |
 
 A narrow window too short for every box (a phone in portrait, a short
 split) gets a page taller than the window instead of dropping or squeezing
@@ -398,6 +399,15 @@ config.
     reason, power against the limit, AMD shared memory);
   - E/P averages and the busiest core.
 
+  With the GPU box on, the GPU rows and the mirrored GPU graph move there.
+- **gpu** (`8`, off by default; GPU hosts only): one section per GPU with
+  its name, utilization, temperature and power, a utilization history
+  graph, a memory meter with its history, and a line of clocks, fan,
+  encoder/decoder use, power against the limit and P-state, as far as the
+  GPU reports them. A GPU with utilization only (such as a Raspberry Pi's
+  V3D) gets the graph alone; when the box is too short, each GPU gets one
+  row.
+
   The top border shows the host, clock, total power, battery and the sample
   interval.
 - **mem:** a stacked bar and a stacked braille graph. macOS kinds are
@@ -420,8 +430,8 @@ config.
 Wide terminals (150+ columns) put the processes on the right at full height
 and the sensors beside power; medium ones (100–149) start with them hidden
 until toggled on with `6` / `7`; stacks and strips add them after the other
-boxes. Every box is numbered (`¹`–`⁷`) and can be shown or hidden
-independently with keys `1`–`7`. Processes and sensors appear only for
+boxes. Every box is numbered (`¹`–`⁸`) and can be shown or hidden
+independently with keys `1`–`8`. Processes and sensors appear only for
 daemons that advertise them (`procs=` and `sensors=1` in the info reply),
 and are requested only while on screen.
 

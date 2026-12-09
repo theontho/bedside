@@ -50,8 +50,8 @@ pub struct Plan {
     pub footer_y: usize,
 }
 
-/// The seven btop boxes, numbered 1–7 like btop.
-pub const BOX_COUNT: usize = 7;
+/// The eight btop boxes, numbered 1–8 (btop's 1–7 plus a dedicated GPU box).
+pub const BOX_COUNT: usize = 8;
 pub const BOX_CPU: usize = 0;
 pub const BOX_MEM: usize = 1;
 pub const BOX_DISKS: usize = 2;
@@ -59,12 +59,17 @@ pub const BOX_NET: usize = 3;
 pub const BOX_POWER: usize = 4;
 pub const BOX_PROCS: usize = 5;
 pub const BOX_SENSORS: usize = 6;
+/// Dedicated GPU box (`8`). Off by default, like btop's gpu boxes: the GPU
+/// summary rows live in the CPU box until this box is toggled on, and then
+/// move here.
+pub const BOX_GPU: usize = 7;
 
-const BOX_SUP: [&str; BOX_COUNT] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷"];
+const BOX_SUP: [&str; BOX_COUNT] = ["¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸"];
 
-/// Which boxes exist on the host and any user visibility overrides (`1`–`7`).
-/// `show[i] == None` uses the layout's default (all available boxes on; on
-/// medium terminals `6 proc` and `7 sensors` start off until toggled on).
+/// Which boxes exist on the host and any user visibility overrides (`1`–`8`).
+/// `show[i] == None` uses the layout's default (all available boxes on but
+/// `8 gpu`; on medium terminals `6 proc` and `7 sensors` start off until
+/// toggled on).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Opts {
     pub has_gpu: bool,
@@ -75,12 +80,12 @@ pub struct Opts {
 }
 
 impl Opts {
-    /// Which of the 7 numbered boxes the host can show.
+    /// Which of the 8 numbered boxes the host can show.
     pub fn avail(&self) -> [bool; BOX_COUNT] {
-        [true, true, true, true, self.has_power, self.procs, self.sensors]
+        [true, true, true, true, self.has_power, self.procs, self.sensors, self.has_gpu]
     }
 
-    /// Resolved visibility for each of the 7 numbered boxes at `kind`.
+    /// Resolved visibility for each of the 8 numbered boxes at `kind`.
     /// Never turns every box off (keeps `cpu` if nothing else is visible).
     pub fn visible(&self, kind: Kind) -> [bool; BOX_COUNT] {
         let av = self.avail();
@@ -91,11 +96,12 @@ impl Opts {
             }
             let def = match i {
                 BOX_PROCS | BOX_SENSORS => kind != Kind::Medium,
+                BOX_GPU => false,
                 _ => true,
             };
             vis[i] = self.show[i].unwrap_or(def);
         }
-        if !vis.iter().any(|&v| v) && !self.has_gpu {
+        if !vis.iter().any(|&v| v) {
             vis[BOX_CPU] = true;
         }
         vis
@@ -109,9 +115,11 @@ pub fn fits(w: usize, h: usize) -> bool {
 
 /// Box placement from the terminal size and which boxes exist, never from
 /// their content: a value that adds or drops a line moves nothing, so the
-/// layout is sticky by construction.
+/// layout is sticky by construction. `has_gpu` here also shows the GPU box.
 pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) -> Plan {
-    plan_with(w, h, Opts { has_gpu, has_power, ..Opts::default() })
+    let mut show = [None; BOX_COUNT];
+    show[BOX_GPU] = Some(has_gpu);
+    plan_with(w, h, Opts { has_gpu, has_power, show, ..Opts::default() })
 }
 
 /// The kind of layout a size gets.
@@ -157,14 +165,14 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
         return strip_plan(w, avail, vis);
     }
     if matches!(kind, Kind::Wide | Kind::Medium) {
-        return grid_plan(w, avail, kind, vis, o.has_gpu);
+        return grid_plan(w, avail, kind, vis);
     }
     // narrow: stacked; boxes join in priority order while their minimum
     // heights fit, then the rest is shared by weight
     const ORDER: [usize; 8] = [0, 1, 3, 4, 5, 2, 6, 7]; // cpu mem net gpu power disks procs sensors
     const MINS: [usize; 8] = [8, 4, 4, 5, 5, 5, 6, 5]; // cpu mem disks net gpu power procs sensors
     const WEIGHTS: [usize; 8] = [30, 14, 12, 14, 15, 15, 24, 14];
-    let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], o.has_gpu, vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
+    let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], vis[BOX_GPU], vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
     let mut on = [false; 8];
     let mut used = 0;
     for i in ORDER {
@@ -223,11 +231,12 @@ fn split_weights<const N: usize>(total: usize, weights: [usize; N]) -> [usize; N
 }
 
 /// Wide (`w >= 150`) and Medium (`100 <= w < 150`) grid layout supporting
-/// arbitrary subsets of visible panels (`1`–`7`): CPU across the top,
+/// arbitrary subsets of visible panels (`1`–`8`): CPU across the top,
 /// processes on the right at full body height, mem/disks/net in the middle
 /// left band and gpu/power/sensors in the bottom left band. Hidden panels
 /// give their space to the remaining visible boxes.
-fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT], has_gpu: bool) -> Plan {
+fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan {
+    let has_gpu = vis[BOX_GPU];
     let wide = kind == Kind::Wide;
     let has_top = vis[BOX_CPU];
     let has_mid = vis[BOX_MEM] || vis[BOX_DISKS] || vis[BOX_NET];
@@ -347,14 +356,14 @@ fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT], has_gpu
     p
 }
 
-/// One row of boxes, full height: cpu, mem, disks, net, power, procs, sensors.
-/// Boxes join in priority order while their minimum widths fit; the spare
-/// width is shared by weight.
+/// One row of boxes, full height: cpu, mem, disks, net, power, procs,
+/// sensors, gpu. Boxes join in priority order while their minimum widths
+/// fit; the spare width is shared by weight.
 fn strip_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
-    const MINS: [usize; 7] = [30, 22, 22, 22, 24, 44, 28]; // cpu mem disks net power procs sensors
-    const WEIGHTS: [usize; 7] = [60, 16, 12, 14, 14, 40, 18];
-    const ORDER: [usize; 7] = [0, 1, 3, 4, 2, 5, 6];
-    let mut on = [false; 7];
+    const MINS: [usize; 8] = [30, 22, 22, 22, 24, 44, 28, 26]; // cpu mem disks net power procs sensors gpu
+    const WEIGHTS: [usize; 8] = [60, 16, 12, 14, 14, 40, 18, 18];
+    const ORDER: [usize; 8] = [0, 1, 3, 7, 4, 2, 5, 6];
+    let mut on = [false; 8];
     let mut used = 0;
     for i in ORDER {
         if !vis[i] || (used > 0 && used + MINS[i] > w) {
@@ -363,12 +372,12 @@ fn strip_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
         on[i] = true;
         used += MINS[i].min(w);
     }
-    let wsum: usize = (0..7).filter(|&i| on[i]).map(|i| WEIGHTS[i]).sum();
+    let wsum: usize = (0..8).filter(|&i| on[i]).map(|i| WEIGHTS[i]).sum();
     let spare = w.saturating_sub(used);
-    let mut ws = [0usize; 7];
+    let mut ws = [0usize; 8];
     let mut left = spare;
     let mut first_on = None;
-    for i in 0..7 {
+    for i in 0..8 {
         if on[i] {
             if first_on.is_none() {
                 first_on = Some(i);
@@ -381,13 +390,15 @@ fn strip_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
     if let Some(fi) = first_on {
         ws[fi] += left;
     }
-    let mut rects = [Rect::default(); 7];
+    // drawn left to right in box order, with the GPU after the network
+    const XORDER: [usize; 8] = [0, 1, 2, 3, 7, 4, 5, 6];
+    let mut rects = [Rect::default(); 8];
     let mut x = 0;
-    for i in 0..7 {
+    for i in XORDER {
         rects[i] = Rect { x, y: 0, w: ws[i], h: if on[i] { avail } else { 0 } };
         x += ws[i];
     }
-    Plan { kind: Kind::Strip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: Rect::default(), power: rects[4], procs: rects[5], sensors: rects[6], footer_y: avail }
+    Plan { kind: Kind::Strip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[7], power: rects[4], procs: rects[5], sensors: rects[6], footer_y: avail }
 }
 
 /// Under 6 rows: no boxes, one line each for CPU, GPUs, RAM and net/power,
@@ -846,6 +857,7 @@ pub(crate) fn draw(st: &mut State, s: &mut Screen) {
     // presence from the series directory, not from this sample's values
     let has_power = st.has_power();
     // the GPU lives in the CPU box (mirrored graph, GPU row and detail line)
+    // unless its own box (`8`) is on
     let o = st.box_opts(has_power);
     let p = plan_with(s.w, s.h, o);
     st.pv.want_procs = false;
@@ -871,7 +883,7 @@ fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
         let st: &State = st;
         let pw = st.power(&|n| st.dir.get(n));
         if p.cpu.h > 0 {
-            cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), &mut hits);
+            cpu_box(st, s, p.cpu, p.kind == Kind::Narrow || (p.kind == Kind::Strip && p.cpu.w < 90), p.gpu.h == 0, &mut hits);
         }
         if p.mem.h > 0 {
             mem_box(st, s, p.mem);
@@ -881,6 +893,9 @@ fn draw_boxes(st: &mut State, s: &mut Screen, p: Plan) {
         }
         if p.net.h > 0 {
             net_box(st, s, p.net, &mut hits);
+        }
+        if p.gpu.h > 0 {
+            gpu_box(st, s, p.gpu);
         }
         if p.power.h > 0 {
             power_box(st, s, p.power, &pw);
@@ -906,7 +921,7 @@ const TALL_H: [usize; 8] = [14, 8, 7, 8, 9, 9, 14, 9];
 /// boxes present only, like every plan.
 pub fn tall_plan(w: usize, avail: usize, o: Opts) -> Option<Plan> {
     let vis = o.visible(Kind::Narrow);
-    let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], o.has_gpu, vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
+    let present = [vis[BOX_CPU], vis[BOX_MEM], vis[BOX_DISKS], vis[BOX_NET], vis[BOX_GPU], vis[BOX_POWER], vis[BOX_PROCS], vis[BOX_SENSORS]];
     let total: usize = present.iter().zip(TALL_H).map(|(&on, th)| if on { th } else { 0 }).sum();
     if total <= avail {
         return None;
@@ -1174,6 +1189,7 @@ fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
                 GpuKind::Nvidia => (k("mem"), k("memt"), k("t"), k("pw")),
                 GpuKind::Amd => (k("vram"), k("vramt"), d.get("t.agpu").or_else(|| k("t")), d.get("p.apu.gfx").or_else(|| k("pw"))),
                 GpuKind::Apple => (k("mem"), k("memt"), k("t"), d.get("p.gpu")),
+                GpuKind::Other => (k("mem"), k("memt"), k("t"), k("pw")),
             };
             GpuRow {
                 label: if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") },
@@ -1190,7 +1206,9 @@ fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
         .collect()
 }
 
-fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, hits: &mut Hits) {
+/// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
+/// drawn here (false when the dedicated GPU box is on).
+fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, hits: &mut Hits) {
     let d = &st.dir;
     let th = t();
     let col = th.cpu_box;
@@ -1305,7 +1323,7 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, hits: &mut Hits) {
         tag(s, r, 2, r.h - 1, col, &[(&zl, warn_st())], true);
     }
     let nc = count_cores(st);
-    let gr = gpu_rows(st);
+    let gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
     let ng = gr.len();
     let has_load = d.has("load1");
 
@@ -1452,7 +1470,7 @@ fn has_detail(st: &State, row: &GpuRow) -> bool {
     match row.kind {
         GpuKind::Nvidia => has("sm") || has("pl"),
         GpuKind::Amd => has("gttt") || has("pl"),
-        GpuKind::Apple => has("pl"),
+        GpuKind::Apple | GpuKind::Other => has("pl"),
     }
 }
 
@@ -1504,6 +1522,179 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
         x += g.text(s, x, 0, p, if warn && i == 0 { warn_st() } else { gtext() });
     }
     true
+}
+
+// ---------------------------------------------------------------- gpu
+
+/// Box `8`, the dedicated GPU box: one section per GPU. A section is a
+/// title row (name, utilization, temperature, power), the utilization
+/// history graph, a memory meter with its history and a dim line of clocks,
+/// fan, encoder/decoder, power against its limit and P-state. Lines a GPU
+/// has no data for are left out (a Raspberry Pi V3D has utilization only).
+/// When the box is too short to give every GPU a graph, each GPU gets its
+/// one-line row instead.
+fn gpu_box(st: &State, s: &mut Screen, r: Rect) {
+    let in_ = box_(s, r, t().cpu_box, BOX_GPU, "gpu");
+    if in_.r.w < 8 || in_.r.h < 1 {
+        return;
+    }
+    let rows = gpu_rows(st);
+    let ng = rows.len();
+    if ng == 0 {
+        return;
+    }
+    let per = in_.r.h / ng;
+    if per < 3 {
+        for (i, g) in rows.iter().enumerate().take(in_.r.h) {
+            gpu_line(st, s, in_.sub(0, i, in_.r.w, 1), g);
+        }
+        return;
+    }
+    let mut y = 0;
+    for (i, g) in rows.iter().enumerate() {
+        let hh = if i + 1 == ng { in_.r.h - y } else { per };
+        gpu_section(st, s, in_.sub(0, y, in_.r.w, hh), g);
+        y += hh;
+    }
+}
+
+/// Memory series of a GPU: (label, used suffix, total suffix).
+fn gpu_mem_keys(kind: GpuKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        GpuKind::Amd => ("VRAM", "vram", "vramt"),
+        GpuKind::Apple => ("GMEM", "mem", "memt"),
+        GpuKind::Nvidia => ("VRAM", "mem", "memt"),
+        GpuKind::Other => ("MEM", "mem", "memt"),
+    }
+}
+
+/// The dim detail parts of a GPU section, most useful first, each with
+/// whether it is a warning (throttling).
+fn gpu_info_parts(st: &State, row: &GpuRow) -> Vec<(super::SBuf<40>, bool)> {
+    let d = &st.dir;
+    let pre = row.prefix;
+    let k = |suf: &str| d.get(&sf!(32, "{pre}.{suf}"));
+    let mut parts = Vec::new();
+    if let Some(clk) = k("sm") {
+        parts.push((sf!(40, "core {:.0}MHz", zf(clk)), false));
+    }
+    if row.kind == GpuKind::Nvidia {
+        let thr = k("thr").map_or(0, |v| v.max(0.0) as u32);
+        if thr & 0x60 != 0 {
+            parts.push((sf!(40, "thermal throttle"), true));
+        } else if thr & 0x4 != 0 {
+            parts.push((sf!(40, "power cap"), true));
+        }
+    }
+    if let Some(clk) = k("mclk") {
+        parts.push((sf!(40, "mem {:.0}MHz", zf(clk)), false));
+    }
+    if let Some(f) = k("fan") {
+        parts.push((sf!(40, "fan {:.0}%", zf(f)), false));
+    }
+    if let Some(e) = k("enc") {
+        parts.push((sf!(40, "enc {:.0}%", zf(e)), false));
+    }
+    if let Some(e) = k("dec") {
+        parts.push((sf!(40, "dec {:.0}%", zf(e)), false));
+    }
+    if let (Some(w), Some(l)) = (row.watts, k("pl"))
+        && l > 0.0
+    {
+        parts.push((sf!(40, "{} of {:.0}W", watts_str(w), zf(l)), false));
+    }
+    if row.kind == GpuKind::Amd
+        && let (Some(u), Some(tt)) = (k("gtt"), k("gttt"))
+        && tt > 0.0
+    {
+        parts.push((sf!(40, "shared {}/{}", mib(u), mib(tt)), false));
+    }
+    if let Some(p) = k("ps") {
+        parts.push((sf!(40, "P{:.0}", zf(p)), false));
+    }
+    parts
+}
+
+/// One GPU's section of the GPU box (see gpu_box).
+fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
+    let (w, h) = (g.r.w, g.r.h);
+    if w == 0 || h == 0 {
+        return;
+    }
+    if h < 2 {
+        return gpu_line(st, s, g, row);
+    }
+    let d = &st.dir;
+    let pre = row.prefix;
+    // title: name, then "37% 61°C 182W" on the right
+    let name = match st.gpus().nth(row.gi) {
+        Some(gp) if super::privacy() < 2 => sf!(48, "{}", gp.name),
+        _ => sf!(48, "{}", &*row.label),
+    };
+    let util = if st.zoomed() { super::last_z(&st.z.gpu[row.gi][..st.z.n]) } else { row.util };
+    let pct = util.map_or(sf!(8, "-"), |u| sf!(8, "{:.0}%", zf(u)));
+    let temp = row.temp.map_or(sf!(16, ""), fmt_temp);
+    let watts = row.watts.map_or(sf!(16, ""), watts_str);
+    let mut rw = ulen(&pct);
+    for part in [&temp, &watts] {
+        if !part.is_empty() {
+            rw += 1 + ulen(part);
+        }
+    }
+    let nw = w.saturating_sub(rw + 1);
+    if nw > 0 {
+        g.text(s, 0, 0, cut(&name, nw), BOLD);
+    }
+    if rw <= w {
+        let mut x = w - rw;
+        x += g.text(s, x, 0, &pct, pct_style(util));
+        if !temp.is_empty() {
+            x += 1 + g.text(s, x + 1, 0, &temp, temp_style(row.temp.unwrap_or(0.0)));
+        }
+        if !watts.is_empty() {
+            g.text(s, x + 1, 0, &watts, PLAIN);
+        }
+    }
+
+    // optional rows under the graph: memory meter, then details
+    let (mlabel, mused, mtotal) = gpu_mem_keys(row.kind);
+    let mem = match (d.get(&sf!(32, "{pre}.{mused}")), d.get(&sf!(32, "{pre}.{mtotal}"))) {
+        (Some(u), Some(tt)) if tt > 0.0 => Some((u, tt)),
+        _ => None,
+    };
+    let info = gpu_info_parts(st, row);
+    let mut mem_on = mem.is_some();
+    let mut info_on = !info.is_empty();
+    let body = h - 1;
+    // the graph keeps at least one row: details go first, then memory
+    if body < 1 + usize::from(mem_on) + usize::from(info_on) {
+        info_on = false;
+    }
+    if body < 1 + usize::from(mem_on) {
+        mem_on = false;
+    }
+    let gh = body - usize::from(mem_on) - usize::from(info_on);
+    let z = &st.z;
+    g.graph_at(s, 0, 1, w, gh, &pick(st, &st.h_gpu[row.gi], &z.gpu[row.gi][..z.n]), graph::Opts { grad: t().cpu, ..graph::Opts::default() });
+    let mut y = 1 + gh;
+    if mem_on && let Some((u, tt)) = mem {
+        let right = sf!(40, "{}/{}", mib(u), mib(tt));
+        meter_line(s, g.sub(0, y, w, 1), mlabel, Some(100.0 * u / tt), &track(st, &sf!(32, "{pre}.{mused}")), tt, &right);
+        y += 1;
+    }
+    if info_on && y < h {
+        let mut x = 0;
+        for (i, (p, warn)) in info.iter().enumerate() {
+            let sep = if i > 0 { 3 } else { 0 };
+            if x + sep + ulen(p) > w {
+                break;
+            }
+            if i > 0 {
+                x += g.text(s, x, y, " · ", gtext());
+            }
+            x += g.text(s, x, y, p, if *warn { warn_st() } else { gtext() });
+        }
+    }
 }
 
 /// btop's CPU graph: total CPU upward; the lower half shows the GPU total
@@ -2748,7 +2939,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
             in_.put(s, lw, y, '│', div_st());
         }
         let keys = [
-            ("1-7", "toggle boxes (cpu mem disk net pwr proc sens)"),
+            ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
             ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
             ("Tab  f", "next host · fleet overview"),
             ("j  a  b", "jobs · agents · btop/classic view"),
@@ -2808,12 +2999,17 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
             in_.put(s, x, py, '─', div_st());
         }
     }
-    // Tappable panels row: "1cpu 2mem 3dsk 4net 5pwr 6prc 7sns"
+    // Tappable panels row: "1cpu 2mem 3dsk 4net 5pwr 6prc 7sns 8gpu"
     if show_panels_row && py + 1 < in_.r.h {
-        let pnames = ["cpu", "mem", "dsk", "net", "pwr", "prc", "sns"];
-        let vis = st.box_opts(st.has_power()).visible(kind_of(s.w, s.h));
+        let pnames = ["cpu", "mem", "dsk", "net", "pwr", "prc", "sns", "gpu"];
+        let bo = st.box_opts(st.has_power());
+        let vis = bo.visible(kind_of(s.w, s.h));
+        let av = bo.avail();
         let mut x = 0;
         for (i, nm) in pnames.iter().enumerate() {
+            if i == BOX_GPU && !av[i] {
+                continue;
+            }
             let tag_s = sf!(8, "{}{nm}", i + 1);
             let tw = ulen(&tag_s);
             if x + tw > in_.r.w {
@@ -3145,9 +3341,10 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
         y += row_h;
     }
 
-    // 4. Panels 1-7 + All
-    sec(&mut v, &mut y, "PANELS (keys 1-7)");
-    let vis = st.box_opts(st.has_power()).visible(kind_of(w, h));
+    // 4. Panels 1-8 (GPU on GPU hosts, else All)
+    let bo = st.box_opts(st.has_power());
+    sec(&mut v, &mut y, if bo.has_gpu { "PANELS (keys 1-8)" } else { "PANELS (keys 1-7)" });
+    let vis = bo.visible(kind_of(w, h));
     let q = w / 4;
     let q4 = w - 3 * q;
     let row1 = [(0, "1", "CPU"), (1, "2", "MEM"), (2, "3", "DISK"), (3, "4", "NET")];
@@ -3162,7 +3359,12 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
         let on = vis[bi];
         touch_tile(&mut v, &mut hits, Rect { x: col_i * q, y, w: q, h: sm_h }, k, nm, None, if on { th.cpu_box } else { th.div_line }, if on { title_st() } else { inactive() }, Some(Act::HelpPanel(bi)));
     }
-    touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "0", "ALL", None, th.div_line, title_st(), Some(Act::Key(b'0')));
+    if bo.has_gpu {
+        let on = vis[BOX_GPU];
+        touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "8", "GPU", None, if on { th.cpu_box } else { th.div_line }, if on { title_st() } else { inactive() }, Some(Act::HelpPanel(BOX_GPU)));
+    } else {
+        touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "0", "ALL", None, th.div_line, title_st(), Some(Act::Key(b'0')));
+    }
 
     // Shift body hits down by body_y and reset clip window for pinned dock
     for item in &mut hits.items {
@@ -3244,13 +3446,13 @@ pub(crate) mod tests {
                 Opts { procs: true, ..Opts::default() },
                 Opts { has_power: true, sensors: true, ..Opts::default() },
                 // hide procs only (sensors stays on)
-                Opts { has_power: true, procs: true, sensors: true, show: [None, None, None, None, None, Some(false), Some(true)], ..Opts::default() },
+                Opts { has_power: true, procs: true, sensors: true, show: [None, None, None, None, None, Some(false), Some(true), None], ..Opts::default() },
                 // hide cpu + disks + net (only mem, power, procs, sensors)
-                Opts { has_power: true, procs: true, sensors: true, show: [Some(false), Some(true), Some(false), Some(false), Some(true), Some(true), Some(true)], ..Opts::default() },
+                Opts { has_power: true, procs: true, sensors: true, show: [Some(false), Some(true), Some(false), Some(false), Some(true), Some(true), Some(true), None], ..Opts::default() },
                 // single fullscreen procs
-                Opts { has_power: true, procs: true, sensors: true, show: [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false)], ..Opts::default() },
+                Opts { has_power: true, procs: true, sensors: true, show: [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false), None], ..Opts::default() },
                 // single fullscreen cpu
-                Opts { has_power: true, procs: true, sensors: true, show: [Some(true), Some(false), Some(false), Some(false), Some(false), Some(false), Some(false)], ..Opts::default() },
+                Opts { has_power: true, procs: true, sensors: true, show: [Some(true), Some(false), Some(false), Some(false), Some(false), Some(false), Some(false), None], ..Opts::default() },
             ];
             for o in opts {
                 let p = plan_with(w, h, o);
@@ -3444,8 +3646,9 @@ pub(crate) mod tests {
             (200, 10), (160, 12), (120, 16), (100, 8), (60, 20), (48, 6), (24, 50), (34, 40), (16, 30), (30, 12), (120, 4), (80, 3), (20, 2),
         ];
         for mac in [false, true] {
-            // 0: an old daemon (no panels); 1: panels as default; 2: procs hidden, sensors shown
-            for pmode in 0..3 {
+            // 0: an old daemon (no panels); 1: panels as default; 2: procs hidden, sensors shown;
+            // 3: panels and the GPU box on
+            for pmode in 0..4 {
                 let mut st = fake_state(&cfg, mac);
                 if pmode > 0 {
                     fake_panels(&mut st);
@@ -3453,6 +3656,9 @@ pub(crate) mod tests {
                 if pmode == 2 {
                     st.panel_show[BOX_PROCS] = Some(false);
                     st.panel_show[BOX_SENSORS] = Some(true);
+                }
+                if pmode == 3 {
+                    st.panel_show[BOX_GPU] = Some(true);
                 }
                 let mut s = Screen::default();
                 for (w, h) in sizes {
@@ -3633,6 +3839,107 @@ pub(crate) mod tests {
         assert!(st.on_keys(b"1"));
         assert!(!st.show_fleet);
         assert_eq!(st.host_i, 0);
+    }
+
+    /// gpu-box plus a utilization-only GPU (a Raspberry Pi's V3D).
+    fn fake_two_gpus(st: &mut State) {
+        let mut names = st.dir.names.clone();
+        names.extend(["g0.sm", "g0.mclk", "g0.fan", "g0.enc", "g0.dec", "g0.pl", "g0.ps", "v0.u"].map(String::from));
+        st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
+        for (i, v) in st.dir.vals.iter_mut().enumerate() {
+            *v = (10 + (i * 37) % 90) as i64;
+        }
+        if let Some(i) = st.dir.names.iter().position(|n| n == "g0.memt") {
+            st.dir.vals[i] = 24576;
+        }
+        if let Some(i) = st.dir.names.iter().position(|n| n == "g0.pl") {
+            st.dir.vals[i] = 350;
+        }
+        st.tracks.sync(&st.dir.names);
+        let cur = st.info.as_str().to_string();
+        st.info.set(format!("{cur}gpu.v0=V3D\n").as_bytes());
+        for i in 0..200usize {
+            for g in 0..2 {
+                st.h_gpu[g].push(Some(((i * (g + 3)) % 100) as f64));
+            }
+            let dir = &st.dir;
+            st.tracks.push(&|n| dir.get(n));
+        }
+    }
+
+    #[test]
+    fn gpu_box_is_off_by_default_and_key_8_shows_it() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        fake_two_gpus(&mut st);
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        st.draw(&mut s);
+        assert!(!screen_has(&s, "⁸gpu"));
+        assert!(screen_has(&s, "gpu-totals"), "the CPU box mirrors the GPUs while the GPU box is off");
+        assert!(st.on_keys(b"8"));
+        assert_eq!(st.panel_show[BOX_GPU], Some(true));
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        assert!(screen_has(&s, "⁸gpu"));
+        let p = plan_with(200, 55, st.box_opts(true));
+        assert!(p.gpu.h > 0 && p.gpu.w > 0);
+        // both GPUs have a section: the NVIDIA one with memory and details,
+        // the V3D with its name and graph only
+        let text: String = (p.gpu.y..p.gpu.y + p.gpu.h).map(|y| (p.gpu.x..p.gpu.x + p.gpu.w).map(|x| s.back[y * 200 + x].ch).collect::<String>() + "\n").collect();
+        assert!(text.contains("RTX 3090"), "{text}");
+        assert!(text.contains("V3D"), "{text}");
+        assert!(text.contains("VRAM"), "{text}");
+        assert!(text.contains("core ") && text.contains("fan "), "{text}");
+        // details that do not fit the width are dropped from the right
+        let rows = gpu_rows(&st);
+        let parts: Vec<String> = gpu_info_parts(&st, &rows[0]).iter().map(|(p, _)| p.to_string()).collect();
+        for want in ["enc ", "dec ", "of 350W", "P"] {
+            assert!(parts.iter().any(|p| p.starts_with(want) || p.contains(want)), "{want} in {parts:?}");
+        }
+        assert!(gpu_info_parts(&st, &rows[1]).is_empty(), "V3D has utilization only");
+        // the GPU rows left the CPU box
+        assert!(!screen_has(&s, "gpu-totals"));
+        // and 8 again hides it
+        assert!(st.on_keys(b"8"));
+        s.clear();
+        st.draw(&mut s);
+        assert!(!screen_has(&s, "⁸gpu"));
+    }
+
+    #[test]
+    fn gpu_box_stays_inside_at_every_size_and_is_not_offered_without_a_gpu() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_two_gpus(&mut st);
+        st.panel_show[BOX_GPU] = Some(true);
+        let mut s = Screen::default();
+        for (w, h) in [(200, 55), (160, 30), (120, 40), (100, 24), (80, 30), (60, 40), (40, 60), (200, 10), (150, 14), (30, 12), (24, 50)] {
+            s.resize(w, h);
+            st.vscroll = 0;
+            loop {
+                s.clear();
+                s.clipped = 0;
+                st.draw(&mut s);
+                assert_eq!(s.clipped, 0, "clipped writes at {w}x{h} scroll={}", st.vscroll);
+                if st.vscroll >= st.vmax {
+                    break;
+                }
+                st.vscroll = (st.vscroll + 3).min(st.vmax);
+            }
+        }
+        // the strip layout gives the GPU its own column
+        let p = plan_with(200, 10, st.box_opts(false));
+        assert!(p.gpu.h > 0 && p.gpu.w >= 26);
+        // a host without GPUs: no box 8, the key does nothing
+        let mut st = fake_state(&cfg, false);
+        st.info.set(b"host=pi\nos=linux\ncores=4\n");
+        s.resize(200, 55);
+        assert!(!st.box_opts(true).avail()[BOX_GPU]);
+        assert!(!st.on_keys(b"8"));
     }
 
     #[test]
