@@ -473,8 +473,10 @@ at once on terminals that send colour-scheme reports (mode 2031), otherwise
 within 5 s on terminals that answer either query. Run locally on macOS in a
 terminal that does not tell its background colour, it follows the system
 appearance instead. Otherwise it stays dark unless `COLORFGBG` says the
-background is light. Auto draws on the terminal's own background and text
-colour, so only the accents change between the two sides. `dark = "NAME"` and `light = "NAME"` under `[theme]` choose the
+background is light. With `theme_background = true`
+(**Theme bg** in `?`) the chosen palette paints every cell, its own
+background included; with it off, auto keeps the terminal's own background
+and text colour, so only the accents change between the two sides. `dark = "NAME"` and `light = "NAME"` under `[theme]` choose the
 preset for each side. Pick a palette live with **Theme** in the `?` options
 overlay or the touch menu (it cycles through `auto` and every preset); the
 choice is saved as `preset = "NAME"` under `[theme]`. Colour keys under

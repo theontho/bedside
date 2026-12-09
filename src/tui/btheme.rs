@@ -100,23 +100,23 @@ pub const LIGHT_THEME: Theme = Theme {
     main_fg: hex(0x2b2f36),
     title: hex(0x111418),
     hi_fg: hex(0xc4302b),
-    inactive_fg: hex(0xa8adb6),
+    inactive_fg: hex(0x737b8a),
     graph_text: hex(0x5f6670),
-    meter_bg: hex(0xdfe2e7),
-    div_line: hex(0xc4c9d1),
+    meter_bg: hex(0xced2da),
+    div_line: hex(0x939cab),
     cpu_box: hex(0x2f7d5b),
     mem_box: hex(0x8a6d0f),
     net_box: hex(0x3b4fb8),
     proc_box: hex(0xa33a4a),
-    temp: g3(0x2b7bd6, 0x6a4fd0, 0xd42a80),
-    cpu: g3(0x1f9d63, 0xc28a00, 0xd0312d),
-    free: g3(0x5c9e3a, 0x3f8a2a, 0x2c6e1c),
-    cached: g3(0x3aa0c8, 0x1f7fb0, 0x135d8a),
-    available: g3(0xd4a017, 0xb8860b, 0x8f6400),
-    used: g3(0xe0707a, 0xd0404f, 0xa8233a),
-    download: g3(0x7b86e0, 0x4a55c8, 0x2b3299),
-    upload: g3(0xc77dd6, 0xa24bb8, 0x7a2a91),
-    process: g3(0x1f9d63, 0xc28a00, 0xd0312d),
+    temp: g3(0x2774cb, 0x6a4fd0, 0xd42a80),
+    cpu: g3(0x1a8353, 0x976b00, 0xd0312d),
+    free: g3(0x4b802f, 0x3b8228, 0x2c6e1c),
+    cached: g3(0x2c7c9c, 0x1e7aa9, 0x135d8a),
+    available: g3(0x916e10, 0x946c09, 0x8f6400),
+    used: g3(0xd43745, 0xcf3e4d, 0xa8233a),
+    download: g3(0x5a68d8, 0x4a55c8, 0x2b3299),
+    upload: g3(0xae43c4, 0xa24bb8, 0x7a2a91),
+    process: g3(0x1a8353, 0x976b00, 0xd0312d),
 };
 
 /// Warm violet evening palette.
@@ -227,14 +227,32 @@ impl Default for Auto {
 }
 
 impl Auto {
-    /// The palette for one side. The background, text and title colours are
-    /// the terminal's own (unless set under `[theme]`), as most programs
-    /// draw: a wrong guess at light or dark then only changes the accents
-    /// and never leaves pale text on a light screen or a painted black one.
+    /// The palette for one side, painting its own background.
     pub fn theme(&self, light: bool) -> Theme {
         let mut t = preset(if light { self.light } else { self.dark }).unwrap_or(DEFAULT_THEME);
-        (t.main_bg, t.main_fg, t.title) = (Ink::Default, Ink::Default, Ink::Default);
         apply_entries(&mut t, &self.overrides);
+        t
+    }
+
+    /// The palette as drawn: with `theme_background` off the background,
+    /// text and title colours are the terminal's own (unless set under
+    /// `[theme]`), as most programs draw, so a wrong guess at light or dark
+    /// only changes the accents. With it on the palette paints everything.
+    pub fn drawn(&self, light: bool, background: bool) -> Theme {
+        let mut t = self.theme(light);
+        if !background {
+            let base = preset(if light { self.light } else { self.dark }).unwrap_or(DEFAULT_THEME);
+            let keep = |k: &str| self.overrides.iter().any(|(o, _)| o == k);
+            if !keep("main_bg") {
+                t.main_bg = Ink::Default;
+            }
+            if !keep("main_fg") && t.main_fg == base.main_fg {
+                t.main_fg = Ink::Default;
+            }
+            if !keep("title") && t.title == base.title {
+                t.title = Ink::Default;
+            }
+        }
         t
     }
 }
@@ -304,7 +322,8 @@ pub fn is_auto() -> bool {
 
 fn pick_auto() {
     let light = LIGHT.with(Cell::get);
-    if let Some(t) = AUTO.with(|a| a.borrow().as_ref().map(|a| a.theme(light))) {
+    let bg = opts().background;
+    if let Some(t) = AUTO.with(|a| a.borrow().as_ref().map(|a| a.drawn(light, bg))) {
         CUR.with(|c| c.set(t));
     }
 }
@@ -586,6 +605,7 @@ pub fn opts() -> Opts {
 pub fn set_opts(o: Opts) {
     OPTS.with(|c| c.set(o));
     term::set_low_color(o.low_color);
+    pick_auto(); // theme_background decides who paints the background
 }
 
 pub fn with_text<R>(f: impl FnOnce(&TextOpts) -> R) -> R {
@@ -1248,24 +1268,33 @@ mod tests {
         assert_eq!(a.theme(true).cpu, MONO_THEME.cpu);
         assert_eq!(a.theme(true).hi_fg, Ink::rgb(1, 2, 3));
 
-        // the terminal's own background and text, the side's accents
-        let d = Auto::default().theme(false);
+        // theme background off: the terminal's own background and text,
+        // the side's accents; on: the palette paints everything
+        let d = Auto::default().drawn(false, false);
         assert_eq!((d.main_bg, d.main_fg, d.title), (Ink::Default, Ink::Default, Ink::Default));
         assert_eq!((d.cpu, d.div_line), (DEFAULT_THEME.cpu, DEFAULT_THEME.div_line));
-        let l = Auto::default().theme(true);
+        let l = Auto::default().drawn(true, false);
         assert_eq!((l.main_bg, l.cpu), (Ink::Default, LIGHT_THEME.cpu));
-        let o = resolve_auto(&[("preset", "auto"), ("main_bg", "#101010")]).unwrap().theme(true);
+        assert_eq!(Auto::default().drawn(true, true), LIGHT_THEME);
+        assert_eq!(Auto::default().drawn(false, true), DEFAULT_THEME);
+        let o = resolve_auto(&[("preset", "auto"), ("main_bg", "#101010")]).unwrap().drawn(true, false);
         assert_eq!(o.main_bg, Ink::rgb(16, 16, 16), "an explicit background still applies");
 
         let saved = cur();
+        let saved_o = opts();
         LIGHT.with(|l| l.set(false));
-        apply_config(opts(), text_opts(), &[]);
+        apply_config(Opts { background: false, ..saved_o }, text_opts(), &[]);
         assert_eq!(cur(), d);
         assert!(set_light(true));
         assert_eq!((cur(), theme_name()), (l, "auto (light)"));
         assert!(!set_light(true), "no change, no redraw");
+        // turning the theme background on paints the light palette
+        set_opts(Opts { background: true, ..saved_o });
+        assert_eq!(cur(), LIGHT_THEME);
+        set_opts(Opts { background: false, ..saved_o });
         assert!(set_light(false));
         assert_eq!(cur(), d);
+        OPTS.with(|c| c.set(saved_o));
         // a fixed preset ignores the terminal
         apply_config(opts(), text_opts(), &[("preset".to_string(), "dusk".to_string())]);
         assert!(!set_light(true));
