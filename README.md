@@ -639,6 +639,8 @@ Measured on the machines it was developed on (details in
   the Rust version was written as a port of Zig.
 - [docs/SHOOTOUT.md](docs/SHOOTOUT.md): the measured comparison of all
   eleven implementations, and why Rust was kept.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): post-shootout optimization
+  benchmarks and the 3-host `vitals` vs `btop` comparison.
 - [parity/REPORT.md](parity/REPORT.md): the parity harness and its results.
 
 ## Other implementations
