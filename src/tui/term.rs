@@ -75,15 +75,54 @@ impl Style {
 }
 
 /// How RGB inks are written: 24-bit SGR when the terminal says it can
-/// (COLORTERM=truecolor or 24bit), else mapped to the 256-colour cube.
+/// (COLORTERM=truecolor or 24bit), else mapped to the 256-colour cube, or to
+/// the 16-colour ANSI palette when `LOW_COLOR` (`force_tty`) is enabled.
 static TRUECOLOR: AtomicBool = AtomicBool::new(false);
+static LOW_COLOR: AtomicBool = AtomicBool::new(false);
 
 pub fn set_truecolor(on: bool) {
     TRUECOLOR.store(on, Ordering::Relaxed);
 }
 
+pub fn set_low_color(on: bool) {
+    LOW_COLOR.store(on, Ordering::Relaxed);
+}
+
 pub fn detect_truecolor() -> bool {
     matches!(std::env::var("COLORTERM").as_deref(), Ok("truecolor") | Ok("24bit"))
+}
+
+/// Nearest standard 16-colour ANSI palette index (0..7 normal, 8..15 bright).
+pub fn to16(r: u8, g: u8, b: u8) -> u8 {
+    const PAL: [(i32, i32, i32); 16] = [
+        (0, 0, 0),
+        (170, 0, 0),
+        (0, 170, 0),
+        (170, 170, 0),
+        (0, 0, 170),
+        (170, 0, 170),
+        (0, 170, 170),
+        (170, 170, 170),
+        (85, 85, 85),
+        (255, 85, 85),
+        (85, 255, 85),
+        (255, 255, 85),
+        (85, 85, 255),
+        (255, 85, 255),
+        (85, 255, 255),
+        (255, 255, 255),
+    ];
+    let (r, g, b) = (r as i32, g as i32, b as i32);
+    let mut best = 0u8;
+    let mut best_d = i32::MAX;
+    for (i, &(pr, pg, pb)) in PAL.iter().enumerate() {
+        let d = (r - pr) * (r - pr) + (g - pg) * (g - pg) + (b - pb) * (b - pb);
+        if d < best_d {
+            best_d = d;
+            best = i as u8;
+        }
+    }
+    best
 }
 
 /// Nearest xterm-256 index for an RGB colour (6x6x6 cube or the grey ramp).
@@ -240,7 +279,20 @@ impl Screen {
     }
 
     #[inline]
-    fn ink_sgr(out: &mut Vec<u8>, ink: Ink, bg: bool, truecolor: bool) {
+    fn ansi16_sgr(out: &mut Vec<u8>, idx: u8, bg: bool) {
+        out.push(b';');
+        let base = if idx < 8 {
+            if bg { 40 } else { 30 }
+        } else if bg {
+            100
+        } else {
+            90
+        };
+        Self::push_u8(out, base + (idx & 7));
+    }
+
+    #[inline]
+    fn ink_sgr(out: &mut Vec<u8>, ink: Ink, bg: bool, truecolor: bool, low_color: bool) {
         match ink {
             Ink::Default => {}
             Ink::Ansi(c) => {
@@ -251,11 +303,17 @@ impl Screen {
                 }
             }
             Ink::X256(i) => {
-                out.extend_from_slice(if bg { b";48;5;" } else { b";38;5;" });
-                Self::push_u8(out, i);
+                if low_color {
+                    Self::ansi16_sgr(out, if i < 16 { i } else { 7 }, bg);
+                } else {
+                    out.extend_from_slice(if bg { b";48;5;" } else { b";38;5;" });
+                    Self::push_u8(out, i);
+                }
             }
             Ink::Rgb(r, g, b) => {
-                if truecolor {
+                if low_color {
+                    Self::ansi16_sgr(out, to16(r, g, b), bg);
+                } else if truecolor {
                     out.extend_from_slice(if bg { b";48;2;" } else { b";38;2;" });
                     Self::push_u8(out, r);
                     out.push(b';');
@@ -271,7 +329,7 @@ impl Screen {
     }
 
     #[inline]
-    fn sgr_tc(out: &mut Vec<u8>, st: Style, truecolor: bool) {
+    fn sgr_tc(out: &mut Vec<u8>, st: Style, truecolor: bool, low_color: bool) {
         out.extend_from_slice(b"\x1b[0");
         if st.bold {
             out.extend_from_slice(b";1");
@@ -279,13 +337,13 @@ impl Screen {
         if st.dim {
             out.extend_from_slice(b";2");
         }
-        Self::ink_sgr(out, st.fg, false, truecolor);
-        Self::ink_sgr(out, st.bg, true, truecolor);
+        Self::ink_sgr(out, st.fg, false, truecolor, low_color);
+        Self::ink_sgr(out, st.bg, true, truecolor, low_color);
         out.push(b'm');
     }
 
     pub fn sgr(out: &mut Vec<u8>, st: Style) {
-        Self::sgr_tc(out, st, TRUECOLOR.load(Ordering::Relaxed));
+        Self::sgr_tc(out, st, TRUECOLOR.load(Ordering::Relaxed), LOW_COLOR.load(Ordering::Relaxed));
     }
 
     /// Emit changed cells and swap. Returns bytes written.
@@ -297,6 +355,7 @@ impl Screen {
             o.extend_from_slice(b"\x1b[0m\x1b[2J");
         }
         let truecolor = TRUECOLOR.load(Ordering::Relaxed);
+        let low_color = LOW_COLOR.load(Ordering::Relaxed);
         let mut cur: Option<Style> = None;
         let (mut cx, mut cy) = (usize::MAX, usize::MAX);
         let width = self.w;
@@ -321,7 +380,7 @@ impl Screen {
                     o.push(b'H');
                 }
                 if cur != Some(b.st) {
-                    Self::sgr_tc(&mut o, b.st, truecolor);
+                    Self::sgr_tc(&mut o, b.st, truecolor, low_color);
                     cur = Some(b.st);
                 }
                 if b.ch.is_ascii() {
@@ -690,6 +749,12 @@ mod tests {
         set_truecolor(false);
         assert_eq!(sgr(Style::ink(Ink::rgb(255, 0, 0))), "\x1b[0;38;5;196m");
         assert_eq!(sgr(Style::fg(Color::Red)), "\x1b[0;31m");
+        set_low_color(true);
+        assert_eq!(to16(0, 0, 0), 0);
+        assert_eq!(to16(255, 255, 255), 15);
+        assert_eq!(sgr(Style::ink(Ink::rgb(255, 85, 85))), "\x1b[0;91m");
+        assert_eq!(sgr(Style { fg: Ink::rgb(0, 170, 0), bg: Ink::rgb(0, 0, 0), bold: false, dim: false }), "\x1b[0;32;40m");
+        set_low_color(false);
         set_truecolor(saved);
     }
 }

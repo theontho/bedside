@@ -18,6 +18,45 @@ pub enum ColorBy {
     Value,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Symbol {
+    #[default]
+    Braille,
+    Block,
+    Tty,
+}
+
+impl Symbol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Symbol::Braille => "braille",
+            Symbol::Block => "block",
+            Symbol::Tty => "tty",
+        }
+    }
+    pub fn parse(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "braille" | "default" => Some(Symbol::Braille),
+            "block" => Some(Symbol::Block),
+            "tty" | "ascii" => Some(Symbol::Tty),
+            _ => None,
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Symbol::Braille => Symbol::Block,
+            Symbol::Block => Symbol::Tty,
+            Symbol::Tty => Symbol::Braille,
+        }
+    }
+    pub fn cols(self) -> usize {
+        match self {
+            Symbol::Braille => 2,
+            Symbol::Block | Symbol::Tty => 1,
+        }
+    }
+}
+
 /// A three-stop colour gradient (start → mid → end), as in btop themes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Grad {
@@ -123,23 +162,38 @@ pub struct Opts {
     pub background: bool,
     /// Draw empty columns of a one-row graph as a dim baseline (⣀).
     pub baseline: Option<Ink>,
+    /// Glyph style: 2×4 braille (default), 8-level block, or pure-ASCII tty.
+    pub symbol: Symbol,
 }
 
 impl Default for Opts {
     fn default() -> Self {
-        Opts { top: 100.0, dir: Dir::Up, color: ColorBy::Height, grad: DEFAULT_GRAD, background: false, baseline: None }
+        Opts { top: 100.0, dir: Dir::Up, color: ColorBy::Height, grad: DEFAULT_GRAD, background: false, baseline: None, symbol: Symbol::Braille }
     }
 }
 
-/// Draw the last 2w samples of `src` (i = 0 oldest) into the w×h cells at (x, y).
+const BLOCK_UP: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const BLOCK_DN: [char; 5] = [' ', '▔', '▀', '▀', '█'];
+const TTY_UP: [char; 5] = [' ', '.', ':', '=', '#'];
+const TTY_DN: [char; 5] = [' ', '\'', ':', '=', '#'];
+
+fn level_n(v: Option<f32>, top: f64, levels: usize) -> usize {
+    let Some(x) = v else { return 0 };
+    if !positive(top) || !positive(x as f64) {
+        return 0;
+    }
+    let lv = ((x as f64 / top).clamp(0.0, 1.0) * levels as f64).round() as usize;
+    lv.max(1)
+}
+
+/// Draw the last `w * symbol.cols()` samples of `src` (i = 0 oldest) into the
+/// w×h cells at (x, y).
 pub fn draw(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Src, o: Opts) {
     if w == 0 || h == 0 {
         return;
     }
-    let n = 2 * w;
     let empty_bg = if o.background { BG } else { Ink::Default };
     let empty_st = Style { bg: empty_bg, ..Style::PLAIN };
-    let base_ch = cell(1, 1, o.dir);
     let base_row_idx = if o.dir == Dir::Up { h - 1 } else { 0 };
     // Precompute row colours once when colouring by height (avoids h*w gradient calls).
     let mut row_fg = [Ink::Default; 64];
@@ -149,6 +203,59 @@ pub fn draw(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Sr
             row_fg[r] = o.grad.at(frac);
         }
     }
+    if o.symbol != Symbol::Braille {
+        let per_row = if o.symbol == Symbol::Block && o.dir == Dir::Up { 8 } else { 4 };
+        let base_ch = match (o.symbol, o.dir) {
+            (Symbol::Block, Dir::Up) => '▁',
+            (Symbol::Block, Dir::Down) => '▔',
+            (Symbol::Tty, Dir::Up) => '.',
+            (Symbol::Tty, Dir::Down) => '\'',
+            _ => ' ',
+        };
+        for cx in 0..w {
+            let v = src.at(w, cx);
+            let lv = level_n(v, o.top, h * per_row);
+            let val_fg = if o.color == ColorBy::Value && lv > 0 {
+                o.grad.at(if o.top > 0.0 { v.unwrap_or(0.0) as f64 / o.top } else { 0.0 })
+            } else {
+                Ink::Default
+            };
+            for r in 0..h {
+                let base = if o.dir == Dir::Up { (h - 1 - r) * per_row } else { r * per_row };
+                let f = lv.saturating_sub(base).min(per_row);
+                if f == 0 {
+                    if let Some(bl) = o.baseline
+                        && r == base_row_idx
+                    {
+                        s.put(x + cx, y + r, base_ch, Style::ink(bl));
+                        continue;
+                    }
+                    s.put(x + cx, y + r, ' ', empty_st);
+                    continue;
+                }
+                let ch = match (o.symbol, o.dir) {
+                    (Symbol::Block, Dir::Up) => BLOCK_UP[f],
+                    (Symbol::Block, Dir::Down) => BLOCK_DN[f],
+                    (Symbol::Tty, Dir::Up) => TTY_UP[f],
+                    (Symbol::Tty, Dir::Down) => TTY_DN[f],
+                    _ => ' ',
+                };
+                let fg = if o.color == ColorBy::Height {
+                    if r < row_fg.len() {
+                        row_fg[r]
+                    } else {
+                        o.grad.at((if o.dir == Dir::Up { h - r } else { r + 1 }) as f64 / h as f64)
+                    }
+                } else {
+                    val_fg
+                };
+                s.put(x + cx, y + r, ch, Style { fg, bg: empty_bg, ..Style::PLAIN });
+            }
+        }
+        return;
+    }
+    let n = 2 * w;
+    let base_ch = cell(1, 1, o.dir);
     for cx in 0..w {
         let vl = src.at(n, 2 * cx);
         let vr = src.at(n, 2 * cx + 1);
@@ -302,5 +409,25 @@ mod tests {
         meter(&mut s, 0, 5, 10, Some(40.0), MeterOpts::default());
         assert_eq!(s.clipped, 0);
         assert!(matches!(s.back[5 * 10 + 3].st.fg, Ink::Rgb(..)));
+    }
+
+    #[test]
+    fn block_and_tty_graph_symbols() {
+        let mut s = Screen::default();
+        s.resize(8, 4);
+        s.clear();
+        let vals = [0.0, 50.0, 100.0];
+        draw(&mut s, 0, 0, 3, 2, &ZSrc(&vals), Opts { symbol: Symbol::Block, ..Opts::default() });
+        assert_eq!(s.back[8].ch, ' ');
+        assert_eq!(s.back[8 + 1].ch, '█');
+        assert_eq!(s.back[1].ch, ' ');
+        assert_eq!(s.back[2].ch, '█');
+        assert_eq!(s.back[8 + 2].ch, '█');
+
+        s.clear();
+        draw(&mut s, 0, 0, 3, 2, &ZSrc(&vals), Opts { symbol: Symbol::Tty, ..Opts::default() });
+        assert_eq!(s.back[8 + 1].ch, '#');
+        assert_eq!(s.back[2].ch, '#');
+        assert!(s.back.iter().all(|c| c.ch.is_ascii()));
     }
 }

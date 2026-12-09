@@ -6,17 +6,31 @@
 use super::btop::{self, Rect, Reg, Seg, PLAIN};
 use super::input::Act;
 use super::term::{Screen, Style};
-use super::{Info, State, human, privacy, sf, ulen, zf};
+use super::{BLOCKS, Info, State, human, privacy, sf, ulen, zf};
 use crate::procs::{self, KEY_NAMES, Key};
 use crate::proto::Conn;
 use crate::sensors;
 use crate::sys;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const MAX_ROWS: usize = 500;
 pub const MAX_SENSORS: usize = 1024;
+const PROC_HIST_LEN: usize = 40;
 
 /// Hotkeys of the sort keys, in procs::Key order.
 pub const SORT_KEYS: [u8; 5] = [b'c', b'm', b'd', b'n', b'e'];
+
+/// One display row derived from `PanelState::rows` after filter/sort/tree.
+#[derive(Clone, Debug)]
+struct ViewRow {
+    row: procs::Row,
+    /// Tree indentation prefix (empty in flat mode).
+    prefix: String,
+    /// Number of hidden descendants when this tree node is collapsed.
+    collapsed_n: usize,
+    /// Whether this node has children in the current snapshot.
+    has_children: bool,
+}
 
 #[derive(Default)]
 pub struct PanelState {
@@ -34,6 +48,22 @@ pub struct PanelState {
     pub want_sensors: bool,
     /// process rows that fit in the box (scroll paging, request size)
     pub visible: usize,
+    /// Interactive process features (#15):
+    pub selected_pid: Option<i32>,
+    pub detail: bool,
+    pub paused: bool,
+    pub reverse: bool,
+    pub sticky: bool,
+    pub tree: bool,
+    pub mem_pct: bool,
+    pub filter: String,
+    pub filter_edit: bool,
+    pub collapsed: HashSet<i32>,
+    pub kill_confirm: Option<i32>,
+    /// Last displayed PID order (for sticky / lazy sort and selection cursor).
+    pub view_pids: Vec<i32>,
+    /// Per-process CPU% history (for the detail box graph).
+    proc_hist: HashMap<i32, VecDeque<f32>, sys::FastBuildHasher>,
 }
 
 impl PanelState {
@@ -51,10 +81,35 @@ impl PanelState {
         self.s_req_ns = 0;
         self.scroll = 0;
         self.hdr = procs::Header::default();
+        self.selected_pid = None;
+        self.detail = false;
+        self.paused = false;
+        self.filter_edit = false;
+        self.kill_confirm = None;
+        self.collapsed.clear();
+        self.view_pids.clear();
+        self.proc_hist.clear();
     }
 
     pub fn on_procs(&mut self, payload: &[u8]) {
+        if self.paused && self.have_procs {
+            return;
+        }
         let (h, rows) = procs::parse(payload, MAX_ROWS);
+        // Update per-process CPU% history for the detail box graph
+        for r in &rows {
+            if let Some(c) = r.cpu {
+                let q = self.proc_hist.entry(r.pid).or_insert_with(|| VecDeque::with_capacity(PROC_HIST_LEN));
+                if q.len() >= PROC_HIST_LEN {
+                    q.pop_front();
+                }
+                q.push_back(c as f32);
+            }
+        }
+        if self.proc_hist.len() > MAX_ROWS * 2 {
+            let live: HashSet<i32> = rows.iter().map(|r| r.pid).collect();
+            self.proc_hist.retain(|pid, _| live.contains(pid));
+        }
         self.hdr = h;
         self.rows = rows;
         self.have_procs = true;
@@ -70,6 +125,9 @@ impl PanelState {
     }
 
     fn want_rows(&self) -> usize {
+        if !self.filter.is_empty() || self.tree || self.reverse || self.selected_pid.is_some() {
+            return MAX_ROWS;
+        }
         MAX_ROWS.min(40usize.max(self.scroll + self.visible + 20))
     }
 
@@ -85,7 +143,7 @@ impl PanelState {
         // gains nothing)
         let scan_s: u64 = if self.hdr.interval >= 1.0 && self.hdr.interval <= 60.0 { self.hdr.interval as u64 } else { 0 };
         let every = if self.have_procs && self.hdr.window == 0.0 { 1_000_000_000 } else { (interval_s as u64).max(2).max(scan_s) * 1_000_000_000 };
-        if self.want_procs && supports_procs(info) && (self.p_req_ns == 0 || now.saturating_sub(self.p_req_ns) >= every) {
+        if self.want_procs && !self.paused && supports_procs(info) && (self.p_req_ns == 0 || now.saturating_sub(self.p_req_ns) >= every) {
             self.p_req_ns = now;
             let mut b = [0u8; 8];
             b[..4].copy_from_slice(&4u32.to_le_bytes());
@@ -107,7 +165,7 @@ impl PanelState {
     #[allow(clippy::too_many_arguments)]
     pub fn local_refresh(&mut self, sc: &mut procs::Scanner, pw: &mut procs::PowerMean, col: &mut crate::collect::Collector, reg: &crate::series::Registry, sample: &crate::series::Sample, cpu_w: Option<f64>) {
         let mut b = String::new();
-        if self.want_procs {
+        if self.want_procs && !self.paused {
             if self.key == Key::Net {
                 sc.want_net(sys::mono_ns());
             }
@@ -135,33 +193,300 @@ impl PanelState {
         }
     }
 
-    /// A key for the boxes; true when handled. Sort keys the host does not
-    /// offer do nothing (they are not shown either).
-    pub fn on_key(&mut self, k: u8, info: &Info) -> bool {
-        let Some(i) = SORT_KEYS.iter().position(|&sk| sk == k) else { return false };
-        let key = procs::KEYS[i];
-        if !has_key(info, key) {
+    /// Handle key input while typing a process filter (`/`). Returns true when consumed.
+    pub fn on_filter_key(&mut self, k: u8) -> bool {
+        if !self.filter_edit {
             return false;
         }
-        self.key = key;
-        self.scroll = 0;
-        self.p_req_ns = 0;
+        match k {
+            b'\r' | b'\n' => {
+                self.filter_edit = false;
+                self.scroll = 0;
+                self.p_req_ns = 0;
+            }
+            0x1b => {
+                self.filter_edit = false;
+                self.filter.clear();
+                self.scroll = 0;
+            }
+            8 | 127 => {
+                self.filter.pop();
+                self.scroll = 0;
+            }
+            0x20..=0x7e if self.filter.len() < 48 => {
+                self.filter.push(k as char);
+                self.scroll = 0;
+                self.p_req_ns = 0;
+            }
+            _ => {}
+        }
         true
     }
 
-    /// Scroll the process list by `n` rows (negative: up).
+    /// Clear detail / filter / selection on Esc. Returns true if anything changed.
+    pub fn on_esc(&mut self) -> bool {
+        if self.kill_confirm.take().is_some() {
+            return true;
+        }
+        if self.filter_edit {
+            self.filter_edit = false;
+            self.filter.clear();
+            self.scroll = 0;
+            return true;
+        }
+        if self.detail {
+            self.detail = false;
+            return true;
+        }
+        if !self.filter.is_empty() {
+            self.filter.clear();
+            self.scroll = 0;
+            return true;
+        }
+        if self.selected_pid.take().is_some() {
+            return true;
+        }
+        false
+    }
+
+    /// Select a PID (clicking the same PID toggles the detail box).
+    pub fn select_pid(&mut self, pid: i32) {
+        self.kill_confirm = None;
+        if self.selected_pid == Some(pid) {
+            self.detail = !self.detail;
+        } else {
+            self.selected_pid = Some(pid);
+        }
+    }
+
+    /// A key for the boxes; true when handled. Sort keys the host does not
+    /// offer do nothing (they are not shown either).
+    pub fn on_key(&mut self, k: u8, info: &Info) -> bool {
+        if self.filter_edit {
+            return self.on_filter_key(k);
+        }
+        if let Some(i) = SORT_KEYS.iter().position(|&sk| sk == k) {
+            let key = procs::KEYS[i];
+            if !has_key(info, key) {
+                return false;
+            }
+            if self.key == key {
+                // pressing the active sort key again flips direction only via `v`,
+                // keeping existing sort-key clicks idempotent
+            }
+            self.key = key;
+            self.scroll = 0;
+            self.p_req_ns = 0;
+            return true;
+        }
+        match k {
+            b'/' => {
+                self.filter_edit = true;
+                self.kill_confirm = None;
+                self.p_req_ns = 0;
+                true
+            }
+            b' ' => {
+                self.paused = !self.paused;
+                if !self.paused {
+                    self.p_req_ns = 0;
+                }
+                true
+            }
+            b'v' => {
+                self.reverse = !self.reverse;
+                self.scroll = 0;
+                self.p_req_ns = 0;
+                true
+            }
+            b'u' => {
+                self.sticky = !self.sticky;
+                true
+            }
+            b't' => {
+                self.tree = !self.tree;
+                self.scroll = 0;
+                self.p_req_ns = 0;
+                true
+            }
+            b'%' => {
+                self.mem_pct = !self.mem_pct;
+                true
+            }
+            b'x' => {
+                if self.tree
+                    && let Some(pid) = self.selected_pid
+                {
+                    if !self.collapsed.remove(&pid) {
+                        self.collapsed.insert(pid);
+                    }
+                    return true;
+                }
+                false
+            }
+            b'\r' | b'\n' => {
+                if self.selected_pid.is_none() {
+                    if let Some(&pid) = self.view_pids.get(self.scroll).or_else(|| self.view_pids.first()) {
+                        self.selected_pid = Some(pid);
+                        self.detail = true;
+                        return true;
+                    }
+                    return false;
+                }
+                self.detail = !self.detail;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Move selection cursor if a row is selected, else scroll the list by `n`.
     pub fn scroll_by(&mut self, n: isize) {
+        if let Some(pid) = self.selected_pid
+            && !self.view_pids.is_empty()
+        {
+            let cur = self.view_pids.iter().position(|&p| p == pid).unwrap_or(self.scroll.min(self.view_pids.len() - 1));
+            let next = (cur as isize + n).clamp(0, (self.view_pids.len() - 1) as isize) as usize;
+            self.selected_pid = Some(self.view_pids[next]);
+            if next < self.scroll {
+                self.scroll = next;
+            } else if self.visible > 0 && next >= self.scroll + self.visible {
+                self.scroll = next + 1 - self.visible;
+            }
+            return;
+        }
         let max = self.max_scroll() as isize;
         self.scroll = (self.scroll as isize + n).clamp(0, max) as usize;
         self.p_req_ns = 0;
     }
 
     fn total(&self) -> usize {
+        if !self.filter.is_empty() || self.tree {
+            return self.view_pids.len();
+        }
         self.hdr.procs.saturating_sub(self.hdr.unreadable).max(self.rows.len())
     }
 
     fn max_scroll(&self) -> usize {
         self.total().min(MAX_ROWS).saturating_sub(self.visible)
+    }
+
+    fn build_view(&self) -> Vec<ViewRow> {
+        let needle = self.filter.to_ascii_lowercase();
+        let matches = |r: &procs::Row| -> bool {
+            if needle.is_empty() {
+                return true;
+            }
+            r.name.to_ascii_lowercase().contains(&needle)
+                || r.args.to_ascii_lowercase().contains(&needle)
+                || r.user.to_ascii_lowercase().contains(&needle)
+                || r.pid.to_string().contains(&needle)
+        };
+        if self.tree {
+            return self.build_tree(&needle, matches);
+        }
+        let mut rows: Vec<&procs::Row> = self.rows.iter().filter(|r| matches(r)).collect();
+        if self.sticky && !self.view_pids.is_empty() {
+            let pos: HashMap<i32, usize, sys::FastBuildHasher> = self.view_pids.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+            rows.sort_by_key(|r| pos.get(&r.pid).copied().unwrap_or(usize::MAX));
+        } else if self.reverse {
+            rows.reverse();
+        }
+        rows.into_iter().map(|r| ViewRow { row: r.clone(), prefix: String::new(), collapsed_n: 0, has_children: false }).collect()
+    }
+
+    fn build_tree(&self, needle: &str, matches: impl Fn(&procs::Row) -> bool) -> Vec<ViewRow> {
+        let by_pid: HashMap<i32, usize, sys::FastBuildHasher> = self.rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
+        let mut kids: HashMap<i32, Vec<usize>, sys::FastBuildHasher> = HashMap::default();
+        let mut roots: Vec<usize> = Vec::new();
+        for (i, r) in self.rows.iter().enumerate() {
+            if r.ppid > 0 && r.ppid != r.pid && by_pid.contains_key(&r.ppid) {
+                kids.entry(r.ppid).or_default().push(i);
+            } else {
+                roots.push(i);
+            }
+        }
+        if self.reverse {
+            roots.reverse();
+            for ch in kids.values_mut() {
+                ch.reverse();
+            }
+        }
+        fn sum_subtree(idx: usize, rows: &[procs::Row], kids: &HashMap<i32, Vec<usize>, sys::FastBuildHasher>, acc: &mut procs::Row, cnt: &mut usize, depth: usize) {
+            if depth > 32 {
+                return;
+            }
+            let Some(ch) = kids.get(&rows[idx].pid) else { return };
+            for &c in ch {
+                *cnt += 1;
+                let r = &rows[c];
+                if let Some(v) = r.cpu {
+                    acc.cpu = Some(acc.cpu.unwrap_or(0.0) + v);
+                }
+                if let Some(v) = r.mem {
+                    acc.mem = Some(acc.mem.unwrap_or(0.0) + v);
+                }
+                if let Some(v) = r.rd {
+                    acc.rd = Some(acc.rd.unwrap_or(0.0) + v);
+                }
+                if let Some(v) = r.wr {
+                    acc.wr = Some(acc.wr.unwrap_or(0.0) + v);
+                }
+                if let Some(v) = r.watts {
+                    acc.watts = Some(acc.watts.unwrap_or(0.0) + v);
+                }
+                sum_subtree(c, rows, kids, acc, cnt, depth + 1);
+            }
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn walk(
+            idx: usize,
+            rows: &[procs::Row],
+            kids: &HashMap<i32, Vec<usize>, sys::FastBuildHasher>,
+            collapsed: &HashSet<i32>,
+            pfx: &str,
+            is_root: bool,
+            is_last: bool,
+            depth: usize,
+            out: &mut Vec<ViewRow>,
+        ) {
+            if depth > 32 || out.len() >= MAX_ROWS {
+                return;
+            }
+            let mut row = rows[idx].clone();
+            let ch = kids.get(&row.pid);
+            let has_children = ch.is_some_and(|v| !v.is_empty());
+            let mut collapsed_n = 0;
+            if has_children && collapsed.contains(&row.pid) {
+                sum_subtree(idx, rows, kids, &mut row, &mut collapsed_n, depth);
+            }
+            let mut prefix = String::new();
+            if !is_root {
+                prefix.push_str(pfx);
+                prefix.push_str(if is_last { "└─" } else { "├─" });
+            }
+            out.push(ViewRow { row, prefix, collapsed_n, has_children });
+            if collapsed_n > 0 {
+                return;
+            }
+            if let Some(ch) = ch {
+                let mut next_pfx = pfx.to_string();
+                if !is_root {
+                    next_pfx.push_str(if is_last { "  " } else { "│ " });
+                }
+                for (ci, &c) in ch.iter().enumerate() {
+                    walk(c, rows, kids, collapsed, &next_pfx, false, ci + 1 == ch.len(), depth + 1, out);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(self.rows.len());
+        for (ri, &root) in roots.iter().enumerate() {
+            walk(root, &self.rows, &kids, &self.collapsed, "", true, ri + 1 == roots.len(), 0, &mut out);
+        }
+        if !needle.is_empty() {
+            out.retain(|vr| matches(&vr.row));
+        }
+        out
     }
 }
 
@@ -246,12 +571,29 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     st.procs_on_screen = st.hits.add(r.x, r.y, r.w, r.h, Act::Procs);
     let col = btop::t().proc_box;
     let in_ = btop::box_(s, r, col, btop::BOX_PROCS, "proc");
+    let mem_total_bytes = st.dir.get("mem.total").map(|m| m * 1048576.0).filter(|&b| b > 0.0);
     let pv = &mut st.pv;
     let info = &st.info;
+    // active mode / filter badges right of the title ("⁶proc")
+    let mut left_end = 10usize;
+    if pv.filter_edit || !pv.filter.is_empty() {
+        let ftxt = if pv.filter_edit { sf!(56, "/{}_", pv.filter) } else { sf!(56, "/{}", pv.filter) };
+        let w = btop::tag(s, r, left_end, 0, col, &[(&ftxt, btop::hi_st())], false);
+        left_end += w;
+    }
+    if pv.paused {
+        left_end += btop::tag(s, r, left_end, 0, col, &[("paused", btop::warn_st())], false);
+    }
+    if pv.tree {
+        left_end += btop::tag(s, r, left_end, 0, col, &[("tree", btop::title_st())], false);
+    }
+    if pv.sticky {
+        left_end += btop::tag(s, r, left_end, 0, col, &[("lazy", btop::title_st())], false);
+    }
     // sort keys, right-aligned in the top border: "c cpu" with the hotkey
-    // lit; narrower: "c▼ m d"; narrower still: only the active key. The
-    // title ("⁶proc", 9 columns with its corner) is never overwritten.
+    // lit; narrower: "c▼ m d"; narrower still: only the active key.
     {
+        let arrow = if pv.reverse { "▲" } else { "▼" };
         let mut full_w = 0;
         let mut short_w = 0;
         for (i, k) in procs::KEYS.iter().enumerate() {
@@ -262,10 +604,9 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             full_w += 2 + 2 + KEY_NAMES[i].len() + act;
             short_w += 2 + 1 + act;
         }
-        const TITLE_W: usize = 10;
-        let mode = if full_w + TITLE_W <= r.w {
+        let mode = if full_w + left_end <= r.w {
             2
-        } else if short_w + TITLE_W <= r.w {
+        } else if short_w + left_end <= r.w {
             1
         } else {
             0
@@ -283,12 +624,12 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             let kb = [SORT_KEYS[i]];
             let ks = std::str::from_utf8(&kb).unwrap_or("?");
             let name = if mode == 2 {
-                sf!(16, " {}{}", KEY_NAMES[i], if active { "▼" } else { "" })
+                sf!(16, " {}{}", KEY_NAMES[i], if active { arrow } else { "" })
             } else {
-                sf!(16, "{}", if active { "▼" } else { "" })
+                sf!(16, "{}", if active { arrow } else { "" })
             };
             let segs: [Seg; 2] = [(ks, btop::hi_st()), (&name, if active { btop::title_st() } else { btop::inactive() })];
-            if end < TITLE_W + btop::tag_width(&segs) {
+            if end < left_end + btop::tag_width(&segs) {
                 break;
             }
             let w = btop::tag_r(s, r, end, 0, col, &segs, false);
@@ -308,8 +649,38 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         in_.text(s, in_.r.w.saturating_sub(ulen(m)) / 2, in_.r.h / 2, cut(m, in_.r.w), PLAIN);
         return;
     }
-    let w_ = in_.r.w;
-    let h_ = in_.r.h;
+    let view = pv.build_view();
+    pv.view_pids.clear();
+    pv.view_pids.extend(view.iter().map(|vr| vr.row.pid));
+    // Follow selected PID across refreshes
+    if let Some(spid) = pv.selected_pid
+        && let Some(pos) = pv.view_pids.iter().position(|&p| p == spid)
+    {
+        if pos < pv.scroll {
+            pv.scroll = pos;
+        } else if pv.visible > 0 && pos >= pv.scroll + pv.visible {
+            pv.scroll = pos + 1 - pv.visible;
+        }
+    }
+    let mut table_in = in_;
+    // Optional detail sub-pane at the top of the proc box when Enter pressed
+    if pv.detail
+        && in_.r.h >= 8
+        && let Some(spid) = pv.selected_pid
+        && let Some(sel) = pv.rows.iter().find(|r| r.pid == spid)
+    {
+        let dh = 4usize;
+        draw_detail(s, in_.sub(0, 0, in_.r.w, dh), sel, mem_total_bytes, pv.proc_hist.get(&spid), pv.kill_confirm);
+        for x in 0..in_.r.w {
+            in_.put(s, x, dh, '─', btop::st_(col));
+        }
+        table_in = in_.sub(0, dh + 1, in_.r.w, in_.r.h - dh - 1);
+    }
+    let w_ = table_in.r.w;
+    let h_ = table_in.r.h;
+    if h_ < 2 {
+        return;
+    }
     pv.visible = h_ - 1;
     if pv.scroll > pv.max_scroll() {
         pv.scroll = pv.max_scroll();
@@ -360,7 +731,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         let hs = btop::title_st();
         let prog = if privacy() == 0 && any_args && name_w >= 18 { "Program  Command" } else { "Program" };
         if !on[0] {
-            in_.text(s, 0, 0, prog, hs);
+            table_in.text(s, 0, 0, prog, hs);
             x = name_w;
         }
         for (i, c) in want.iter().enumerate() {
@@ -368,16 +739,16 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                 continue;
             }
             if c.0 == Col::Pid {
-                in_.text_r(s, x + c.1 - 1, 0, "Pid", hs);
+                table_in.text_r(s, x + c.1 - 1, 0, "Pid", hs);
                 x += c.1;
-                in_.text(s, x, 0, prog, hs);
+                table_in.text(s, x, 0, prog, hs);
                 x += name_w;
                 continue;
             }
             let label = match c.0 {
                 Col::User => "User",
                 Col::Cpu => "Cpu%",
-                Col::Mem => "Mem",
+                Col::Mem => if pv.mem_pct { "Mem%" } else { "Mem" },
                 Col::Disk => "Disk/s",
                 Col::Net => "Net/s",
                 Col::Energy => {
@@ -390,9 +761,9 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                 Col::Pid => "",
             };
             if c.0 == Col::User {
-                in_.text(s, x, 0, label, hs);
+                table_in.text(s, x, 0, label, hs);
             } else {
-                in_.text_r(s, x + c.1, 0, label, if is_sort_col(c.0, pv.key) { btop::hi_st() } else { hs });
+                table_in.text_r(s, x + c.1, 0, label, if is_sort_col(c.0, pv.key) { btop::hi_st() } else { hs });
             }
             x += c.1;
         }
@@ -400,11 +771,14 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     // rows
     let mut y = 1;
     let mut ri = pv.scroll;
-    while y < h_ && ri < pv.rows.len() {
-        let row = &pv.rows[ri];
+    while y < h_ && ri < view.len() {
+        let vr = &view[ri];
+        let row = &vr.row;
+        let selected = pv.selected_pid == Some(row.pid);
+        st.hits.add(table_in.r.x, table_in.r.y + y, table_in.r.w, 1, Act::ProcRow(row.pid));
         let mut x = 0;
         if !on[0] {
-            proc_name(s, in_, 0, y, name_w, row, ri);
+            proc_name(s, table_in, 0, y, name_w, vr, ri, selected);
             x = name_w;
         }
         for (i, c) in want.iter().enumerate() {
@@ -414,14 +788,14 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             let cw = c.1;
             match c.0 {
                 Col::Pid => {
-                    in_.text_r(s, x + cw - 1, y, &sf!(24, "{}", row.pid), btop::gtext());
+                    table_in.text_r(s, x + cw - 1, y, &sf!(24, "{}", row.pid), if selected { btop::hi_st() } else { btop::gtext() });
                     x += cw;
-                    proc_name(s, in_, x, y, name_w, row, ri);
+                    proc_name(s, table_in, x, y, name_w, vr, ri, selected);
                     x += name_w;
                     continue;
                 }
                 Col::User => {
-                    in_.text(s, x, y, cut(&row.user, cw - 1), btop::inactive());
+                    table_in.text(s, x, y, cut(&row.user, cw - 1), btop::inactive());
                 }
                 Col::Cpu => {
                     let t = match row.cpu {
@@ -429,22 +803,26 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                         Some(v) => sf!(24, "{:.1}", zf(v)),
                         None => sf!(24, "-"),
                     };
-                    in_.text_r(s, x + cw, y, &t, btop::pct_style(row.cpu.map(|v| v.min(100.0))));
+                    table_in.text_r(s, x + cw, y, &t, btop::pct_style(row.cpu.map(|v| v.min(100.0))));
                 }
                 Col::Mem => {
                     let t = match row.mem {
+                        Some(v) if pv.mem_pct => match mem_total_bytes {
+                            Some(tot) => sf!(24, "{:.1}%", zf(v / tot * 100.0)),
+                            None => human(v, ""),
+                        },
                         Some(v) => human(v, ""),
                         None => sf!(24, "-"),
                     };
-                    in_.text_r(s, x + cw, y, &t, PLAIN);
+                    table_in.text_r(s, x + cw, y, &t, if selected { btop::title_st() } else { PLAIN });
                 }
                 Col::Disk => {
                     let t = if row.rd.is_none() && row.wr.is_none() { sf!(24, "-") } else { rate(Some(row.rd.unwrap_or(0.0) + row.wr.unwrap_or(0.0))) };
-                    in_.text_r(s, x + cw, y, &t, PLAIN);
+                    table_in.text_r(s, x + cw, y, &t, PLAIN);
                 }
                 Col::Net => {
                     let t = if row.rx.is_none() && row.tx.is_none() { sf!(24, "-") } else { rate(Some(row.rx.unwrap_or(0.0) + row.tx.unwrap_or(0.0))) };
-                    in_.text_r(s, x + cw, y, &t, PLAIN);
+                    table_in.text_r(s, x + cw, y, &t, PLAIN);
                 }
                 Col::Energy => {
                     let t = match row.watts {
@@ -452,7 +830,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                         Some(v) => sf!(24, "{:.2}", zf(v)),
                         None => sf!(24, "-"),
                     };
-                    in_.text_r(s, x + cw, y, &t, PLAIN);
+                    table_in.text_r(s, x + cw, y, &t, PLAIN);
                 }
             }
             x += cw;
@@ -460,17 +838,24 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         y += 1;
         ri += 1;
     }
-    if pv.rows.is_empty() {
-        in_.text(s, 0, 1, "no readable processes", btop::inactive());
+    if view.is_empty() {
+        table_in.text(s, 0, 1, if pv.filter.is_empty() { "no readable processes" } else { "no matching processes" }, btop::inactive());
     }
-    // bottom border: position and what was not readable
+    // bottom border: position, interactive hint / kill prompt, and unreadable count
     if !btop::bare() && r.h >= 3 {
         let total = pv.total();
-        let n = pv.rows.len();
+        let n = view.len();
         let first = (pv.scroll + 1).min(n);
         let last = (pv.scroll + h_ - 1).min(n);
-        let pos = if total > h_ - 1 { sf!(48, "↑↓ {first}-{last}/{total}") } else { sf!(48, "{total} processes") };
-        let w1 = btop::tag(s, r, 2, r.h - 1, col, &[(&pos, btop::gtext())], true);
+        let pos = if let Some(kpid) = pv.kill_confirm {
+            sf!(48, "SIGTERM {kpid}? y/n")
+        } else if total > h_ - 1 {
+            sf!(48, "↑↓ {first}-{last}/{total}")
+        } else {
+            sf!(48, "{total} processes")
+        };
+        let psty = if pv.kill_confirm.is_some() { btop::warn_st() } else { btop::gtext() };
+        let w1 = btop::tag(s, r, 2, r.h - 1, col, &[(&pos, psty)], true);
         if hdr.unreadable > 0 {
             let t = sf!(48, "{} other users' not readable", hdr.unreadable);
             if 2 + w1 + ulen(&t) + 6 <= r.w {
@@ -480,11 +865,99 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     }
 }
 
+/// Compact selected-process detail box: identity, state, threads, CPU graph,
+/// memory bytes + %, I/O, energy and full command line.
+fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, mem_total: Option<f64>, hist: Option<&VecDeque<f32>>, kill_confirm: Option<i32>) {
+    let w = g.r.w;
+    if w < 12 || g.r.h < 3 {
+        return;
+    }
+    let st_ch = if row.state != '\0' { row.state } else { '-' };
+    let thr = if row.threads > 0 { sf!(16, " thr {}", row.threads) } else { sf!(16, "") };
+    let ppid = if row.ppid > 0 { sf!(16, " ppid {}", row.ppid) } else { sf!(16, "") };
+    let user = if privacy() == 0 && !row.user.is_empty() { sf!(24, " {}", row.user) } else { sf!(24, "") };
+    let name = if privacy() >= 2 { "process" } else { row.name.as_str() };
+    let l0 = sf!(128, "{} pid {}{ppid} state {st_ch}{thr}{user}", name, row.pid);
+    g.text(s, 0, 0, cut(&l0, w), btop::title_st());
+    if let Some(kpid) = kill_confirm {
+        let kp = sf!(32, " SIGTERM {kpid}? y/n ");
+        if ulen(&kp) + 2 < w {
+            g.text_r(s, w, 0, &kp, btop::warn_st());
+        }
+    }
+    // Line 1: metrics + per-process CPU% sparkline
+    let mem_s = match (row.mem, mem_total) {
+        (Some(m), Some(tot)) => sf!(32, "{} ({:.1}%)", human(m, ""), zf(m / tot * 100.0)),
+        (Some(m), None) => sf!(32, "{}", human(m, "")),
+        _ => sf!(32, "-"),
+    };
+    let cpu_s = row.cpu.map_or_else(|| sf!(16, "-"), |c| sf!(16, "{:.1}%", zf(c)));
+    let io_s = if row.rd.is_some() || row.wr.is_some() {
+        sf!(32, " io {}/{}", rate(row.rd), rate(row.wr))
+    } else {
+        sf!(32, "")
+    };
+    let w_s = row.watts.map_or_else(|| sf!(16, ""), |wt| sf!(16, " {:.2}W", zf(wt)));
+    let l1 = sf!(128, "CPU {cpu_s}  MEM {mem_s}{io_s}{w_s}");
+    let x1 = g.text(s, 0, 1, cut(&l1, w), PLAIN);
+    if let Some(h) = hist
+        && !h.is_empty()
+        && w > x1 + 6
+    {
+        let sw = (w - x1 - 2).min(h.len()).min(24);
+        let start = h.len() - sw;
+        let top = h.iter().skip(start).fold(10.0f32, |m, &x| m.max(x));
+        let x0 = w - sw;
+        for i in 0..sw {
+            let v = h[start + i];
+            let lvl = if v > 0.0 { ((v / top * 8.0).round() as usize).clamp(1, 8) } else { 0 };
+            g.put(s, x0 + i, 1, BLOCKS[lvl], btop::pct_style(Some(v.min(100.0) as f64)));
+        }
+    }
+    // Line 2: full command line (when privacy == 0)
+    if g.r.h >= 3 {
+        let cmd = if privacy() > 0 {
+            "(hidden by privacy mode)"
+        } else if !row.args.is_empty() {
+            &row.args
+        } else {
+            name
+        };
+        g.text(s, 0, 2, cut(cmd, w), btop::inactive());
+    }
+    if g.r.h >= 4 {
+        g.text(s, 0, 3, cut("Enter close · / filter · t tree · x fold · v rev · u lazy · Space pause · % mem · K term", w), btop::gtext());
+    }
+}
+
 /// Program name, then (privacy off, room left) its command line dimmed.
 /// Privacy 1 hides command lines and users, 2 also program names.
-fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, row: &procs::Row, i: usize) {
+#[allow(clippy::too_many_arguments)]
+fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRow, i: usize, selected: bool) {
     if w < 2 {
         return;
+    }
+    let row = &vr.row;
+    let mut cx = x;
+    let mut avail = w;
+    if selected && avail >= 2 {
+        in_.put(s, cx, y, '▸', btop::hi_st());
+        cx += 1;
+        avail -= 1;
+    }
+    if !vr.prefix.is_empty() {
+        let pw = ulen(&vr.prefix).min(avail.saturating_sub(2));
+        if pw > 0 {
+            in_.text(s, cx, y, cut(&vr.prefix, pw), btop::gtext());
+            cx += pw;
+            avail = avail.saturating_sub(pw);
+        }
+    }
+    if vr.has_children && avail >= 3 {
+        let mark = if vr.collapsed_n > 0 { '+' } else { '-' };
+        in_.put(s, cx, y, mark, btop::hi_st());
+        cx += 1;
+        avail -= 1;
     }
     let masked = sf!(32, "process {}", i + 1);
     let name: &str = if privacy() >= 2 {
@@ -494,18 +967,26 @@ fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, row: &procs
     } else {
         "?"
     };
-    let nw = ulen(name).min(w - 1);
-    in_.text(s, x, y, cut(name, nw), PLAIN);
+    let nw = ulen(name).min(avail.saturating_sub(1));
+    in_.text(s, cx, y, cut(name, nw), if selected { btop::hi_st() } else { PLAIN });
+    if vr.collapsed_n > 0 {
+        let tag = sf!(16, " [+{}]", vr.collapsed_n);
+        let tw = ulen(&tag);
+        if nw + tw < avail {
+            in_.text(s, cx + nw, y, &tag, btop::title_st());
+        }
+        return;
+    }
     if privacy() > 0 || row.args.is_empty() {
         return;
     }
-    let room = w.saturating_sub(nw + 2);
+    let room = avail.saturating_sub(nw + 2);
     if room < 6 {
         return;
     }
     let tail = args_tail(&row.name, &row.args);
     if !tail.is_empty() {
-        in_.text(s, x + nw + 1, y, cut(tail, room), btop::inactive());
+        in_.text(s, cx + nw + 1, y, cut(tail, room), btop::inactive());
     }
 }
 
@@ -516,7 +997,7 @@ fn unit_text(e: &sensors::Entry) -> super::SBuf<24> {
         return if e.text.is_empty() { sf!(24, "-") } else { sf!(24, "{}", e.text) };
     };
     match e.unit.as_str() {
-        "C" => sf!(24, "{:.0}°C", zf(v)),
+        "C" => sf!(24, "{}", super::fmt_temp(v)),
         "rpm" => sf!(24, "{:.0}rpm", zf(v)),
         "V" => sf!(24, "{:.2}V", zf(v)),
         "A" => sf!(24, "{:.2}A", zf(v)),
@@ -668,7 +1149,7 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
         g.text(s, 0, cy, sp.name, btop::title_st());
         if sp.shown < sp.n {
             let more = match sp.max {
-                Some(m) if sp.temps => sf!(32, "+{} max {:.0}°C", sp.n - sp.shown, zf(m)),
+                Some(m) if sp.temps => sf!(32, "+{} max {}", sp.n - sp.shown, super::fmt_temp(m)),
                 _ => sf!(32, "+{}", sp.n - sp.shown),
             };
             if ulen(sp.name) + 1 + ulen(&more) <= g.r.w {
@@ -781,5 +1262,50 @@ mod tests {
         b.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
         st.maybe_request(&mut cn, &info, 2);
         assert!(std::io::Read::read(&mut b, &mut buf).is_err());
+    }
+
+    #[test]
+    fn interactive_proc_filter_tree_collapse_detail_pause_and_reverse() {
+        let mut st = PanelState::new();
+        let mut info = Info::default();
+        info.set(b"procs=cpu,mem,disk,energy\n");
+        let payload = b"sort=cpu\nkeys=cpu,mem\nprocs=3\nwindow=2.00\n\n\
+            100\tmac\t50.0\t209715200\t-\t-\t-\t-\t-\tparent\t/bin/parent --flag\t1\tR\t4\n\
+            101\tmac\t20.0\t104857600\t-\t-\t-\t-\t-\tchild-a\t/bin/child-a\t100\tS\t2\n\
+            102\tmac\t5.0\t52428800\t-\t-\t-\t-\t-\tother\t/bin/other\t1\tS\t1\n";
+        st.on_procs(payload);
+        assert_eq!(st.rows[0].ppid, 1);
+        assert_eq!(st.rows[0].state, 'R');
+        assert_eq!(st.rows[0].threads, 4);
+        // tree view + collapse aggregates child CPU and mem onto parent
+        assert!(st.on_key(b't', &info));
+        let v = st.build_view();
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[1].row.pid, 101);
+        assert!(v[1].prefix.contains("└─"));
+        st.selected_pid = Some(100);
+        assert!(st.on_key(b'x', &info));
+        let vc = st.build_view();
+        assert_eq!(vc.len(), 2);
+        assert_eq!(vc[0].collapsed_n, 1);
+        assert_eq!(vc[0].row.cpu, Some(70.0));
+        assert_eq!(vc[0].row.mem, Some(314_572_800.0));
+        // exit tree, test filter + reverse + pause + mem%
+        assert!(st.on_key(b't', &info));
+        assert!(st.on_key(b'/', &info));
+        for ch in b"child\r" {
+            assert!(st.on_key(*ch, &info));
+        }
+        assert!(!st.filter_edit && st.filter == "child");
+        assert_eq!(st.build_view().len(), 1);
+        assert!(st.on_esc()); // clears filter
+        assert!(st.filter.is_empty());
+        assert!(st.on_key(b'v', &info)); // reverse
+        assert_eq!(st.build_view()[0].row.pid, 102);
+        assert!(st.on_key(b' ', &info)); // pause ignores new snapshots
+        st.on_procs(b"sort=cpu\nkeys=cpu\nprocs=0\nwindow=2.00\n\n");
+        assert_eq!(st.rows.len(), 3);
+        assert!(st.on_key(b'%', &info));
+        assert!(st.mem_pct);
     }
 }

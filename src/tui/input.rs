@@ -195,6 +195,8 @@ pub enum Act {
     Nav(Nav),
     /// the process list: the wheel scrolls it; a click does nothing
     Procs,
+    /// one row in the process list: click selects; wheel scrolls the list
+    ProcRow(i32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
