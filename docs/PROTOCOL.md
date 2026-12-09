@@ -185,9 +185,30 @@ window=2.00                    seconds the rates are averaged over (0: first sca
 interval=2                     seconds between the daemon's scans now (2, or 4 above ~1,000
                                processes); clients need not ask more often. Absent from
                                older daemons: assume 2
+e12span=3600                   macOS: seconds the e12 column covers (the daemon's 12-hour
+                               energy ledger has run this long, at most 43200; 0 or absent:
+                               no ledger yet)
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
+ppid  state  threads  gpu%  e12_J  sleep
 ```
+
+The last three columns are macOS only (`-` elsewhere and from older
+daemons):
+
+- `gpu%`: share of wall time the GPU ran this process's work over the scan
+  window, from the `accumulatedGPUTime` (ns) of each of its Metal clients
+  (`AppUsage` of the AGX user clients in the IORegistry, readable without
+  root).
+- `e12_J`: joules used over the last 12 hours (`e12span`) by every process
+  with this one's name. The daemon sweeps `ri_energy_nj` of every readable
+  process once a minute, whether or not anyone asks, into 13 hourly buckets
+  per name (at most 1024 names); the ledger lives in memory only.
+- `sleep`: power assertions the process holds that keep the Mac awake
+  (`IOPMCopyAssertionsByProcess`), comma-joined: `sys` (system sleep:
+  PreventUserIdleSystemSleep, PreventSystemSleep), `disp` (display sleep),
+  `bg` (BackgroundTask, ApplePushServiceTask), `net`
+  (NetworkClientActive); `-` for none.
 
 A field that is not available is `-` (e.g. disk I/O of another user's process
 on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).

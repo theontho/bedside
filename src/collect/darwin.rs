@@ -165,6 +165,7 @@ unsafe extern "C" {
     pub fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, size: CFIndex, enc: u32) -> u8;
     pub fn CFDictionaryGetValue(d: CFTypeRef, key: CFTypeRef) -> CFTypeRef;
     pub fn CFDictionaryGetCount(d: CFTypeRef) -> CFIndex;
+    pub fn CFDictionaryGetKeysAndValues(d: CFTypeRef, keys: *mut CFTypeRef, values: *mut CFTypeRef);
     pub fn CFDictionaryCreateMutableCopy(alloc: *const c_void, cap: CFIndex, d: CFTypeRef) -> CFTypeRef;
     pub fn CFDictionaryCreateMutable(alloc: *const c_void, cap: CFIndex, kcb: *const Opaque, vcb: *const Opaque) -> CFTypeRef;
     pub fn CFDictionarySetValue(d: CFTypeRef, key: CFTypeRef, value: CFTypeRef);
@@ -200,6 +201,9 @@ unsafe extern "C" {
         opts: u32,
     ) -> CFTypeRef;
     pub fn IORegistryEntryGetChildEntry(e: io_object_t, plane: *const c_char, child: *mut io_object_t) -> kern_return_t;
+    pub fn IORegistryEntryGetChildIterator(e: io_object_t, plane: *const c_char, it: *mut io_object_t) -> kern_return_t;
+    /// CFDictionary of pid (CFNumber) -> CFArray of assertion dictionaries (+1).
+    pub fn IOPMCopyAssertionsByProcess(out: *mut CFTypeRef) -> kern_return_t;
     pub fn IORegistryEntryGetName(e: io_object_t, name: *mut c_char) -> kern_return_t;
     pub fn IOServiceOpen(svc: io_object_t, task: mach_port_t, ty: u32, conn: *mut io_object_t) -> kern_return_t;
     pub safe fn IOServiceClose(conn: io_object_t) -> kern_return_t;
