@@ -16,20 +16,11 @@
 use std::fmt::Write as _;
 
 pub const DEFAULT_SOCK: &str = "/var/run/bedside-helper.sock";
-/// The socket of a helper installed when bedside was called vitals.
-pub const LEGACY_SOCK: &str = "/var/run/vitals-helper.sock";
 pub const MAX_META_PIDS: usize = 500;
 
-/// Resolve the helper socket path: `BEDSIDE_HELPER_SOCK` (or the old
-/// `VITALS_HELPER_SOCK`), else `DEFAULT_SOCK`, or the socket of a helper
-/// installed under the old name while no new one is.
+/// Resolve the helper socket path (`BEDSIDE_HELPER_SOCK` or `DEFAULT_SOCK`).
 pub fn socket_path() -> String {
-    let env = |k| crate::sys::getenv(k).filter(|s: &String| !s.is_empty());
-    if let Some(p) = env("BEDSIDE_HELPER_SOCK").or_else(|| env("VITALS_HELPER_SOCK")) {
-        return p;
-    }
-    let exists = |p: &str| std::path::Path::new(p).exists();
-    if !exists(DEFAULT_SOCK) && exists(LEGACY_SOCK) { LEGACY_SOCK.to_string() } else { DEFAULT_SOCK.to_string() }
+    crate::sys::getenv("BEDSIDE_HELPER_SOCK").filter(|s| !s.is_empty()).unwrap_or_else(|| DEFAULT_SOCK.to_string())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

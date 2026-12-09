@@ -1,11 +1,5 @@
 # bedside
 
-A top-style system monitor that keeps history, formerly called **vitals**.
-Upgrading from vitals: `./install.sh --service` replaces the old service,
-the first run moves `~/.config/vitals` and `~/.local/state/vitals` to
-`bedside` (leaving links at the old paths, so `file:~/.config/vitals/...`
-tokens keep working), and `vitals` stays a link to `bedside`.
-
 ![bedside in ten pane sizes at once: btop style, classic style and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
 
 A small native system monitor for Linux and macOS, written in Rust. Its
@@ -148,8 +142,7 @@ plug gives power measured at the wall.
 [Releases](https://github.com/theontho/bedside/releases) have a prebuilt
 `bedside` for macOS (Apple silicon and Intel) and Linux (x86_64 and arm64,
 glibc 2.35 or newer), as `bedside-<version>-<target>.tar.gz`, with a
-`SHA256SUMS` file (0.1.0, from before the rename, is `vitals-0.1.0-<target>.tar.gz`
-with a `vitals` binary). For example, on an Apple silicon Mac:
+`SHA256SUMS` file. For example, on an Apple silicon Mac:
 
 ```sh
 v=0.2.0 t=aarch64-apple-darwin
@@ -771,10 +764,8 @@ The project started as a single-file Python monitor with no daemon, kept as
 installed as `vitals` until the Rust implementation took the name; it is
 now `vitals-legacy`. vitals was then written in Zig, ported to ten other
 languages, compared ([docs/SHOOTOUT.md](docs/SHOOTOUT.md)), and Rust was
-kept. In December 2026, with 0.2.0, it was renamed bedside: "vitals" was
-taken on crates.io and by several other monitors. Wire-protocol details
-keep the old name (`impl=vitals`, `vitals-auth-v1`), so bedside and vitals
-hosts talk to each other.
+kept. In December 2026 it was renamed bedside ("vitals" was taken on
+crates.io).
 
 ## License
 

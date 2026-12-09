@@ -90,7 +90,7 @@ i, s, q, ... as in version 1
   random source, new for every connection. On the Unix socket and with auth
   off the answer is `A` with mode 0 and no nonce: nothing more is needed.
 - `h` answers with the client's name and
-  `MAC = HMAC-SHA256(secret, nonce || "vitals-auth-v1")` (32 bytes). The
+  `MAC = HMAC-SHA256(secret, nonce || "bedside-auth-v1")` (32 bytes). The
   daemon compares it in constant time (an unknown name costs the same HMAC)
   and answers `K` with the name; from then on the connection is served as
   in version 1.

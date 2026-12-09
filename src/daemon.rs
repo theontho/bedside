@@ -505,7 +505,7 @@ impl<'a> Daemon<'a> {
     fn build_info(&mut self) {
         let c = self.cfg;
         let mut s = format!(
-            "host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=vitals\n",
+            "host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=bedside\n",
             self.host,
             proto::VERSION,
             c.interval

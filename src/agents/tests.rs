@@ -241,7 +241,7 @@ fn live_list_details_and_privacy() {
 
 #[test]
 fn state_file_lines_that_do_not_parse_are_skipped() {
-    let st = parse_state("vitals-agents 1\nF\tclaude\tx\nD\t2026-12-08\tclaude\t\"m\"\t\"r\"\t1\t2\t3\t4\t5\t-\t1\t1\t1\nL\tnope\t\"5h\"\t1\t2\t3\ngarbage\n");
+    let st = parse_state("bedside-agents 1\nF\tclaude\tx\nD\t2026-12-08\tclaude\t\"m\"\t\"r\"\t1\t2\t3\t4\t5\t-\t1\t1\t1\nL\tnope\t\"5h\"\t1\t2\t3\ngarbage\n");
     assert!(st.files.is_empty());
     assert_eq!(st.days.len(), 1);
     assert!(st.limits.is_empty());
@@ -655,7 +655,7 @@ fn opencode_paging_and_long_replies() {
 /// The state file keeps each database's cursor and the ids counted near it.
 #[test]
 fn opencode_state_lines() {
-    let st = parse_state("vitals-agents 1\nO\t\"/nonexistent/opencode.db\"\t1796724000000\t[[1796724000000,\"msg-1\"],[\"bad\"]]\nO\tbroken\n");
+    let st = parse_state("bedside-agents 1\nO\t\"/nonexistent/opencode.db\"\t1796724000000\t[[1796724000000,\"msg-1\"],[\"bad\"]]\nO\tbroken\n");
     assert_eq!(st.opencode.len(), 1);
     assert_eq!(st.opencode[0], (PathBuf::from("/nonexistent/opencode.db"), 1796724000000, vec![(1796724000000, "msg-1".to_string())]));
 }
