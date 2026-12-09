@@ -948,6 +948,8 @@ pub(crate) struct State<'c> {
     /// `?` Help, live options & layout presets overlay.
     show_help: bool,
     help_sel: usize,
+    /// Full-screen big-button touch menu (opened by tapping `☰ MENU` on mobile).
+    show_menu: bool,
     /// Config path to auto-persist `[btop]`/`[theme]` changes to (None in tests/--dump).
     persist_cfg: Option<std::path::PathBuf>,
     /// Single-column (narrow) classic layout this frame: compact per-core numbers.
@@ -1063,6 +1065,7 @@ impl<'c> State<'c> {
             disk_io_mode: false,
             show_help: false,
             help_sel: 0,
+            show_menu: false,
             persist_cfg: None,
             narrow: false,
             layout: Layout::default(),
@@ -1742,6 +1745,10 @@ impl<'c> State<'c> {
     }
 
     fn on_esc(&mut self) -> bool {
+        if self.show_menu {
+            self.show_menu = false;
+            return true;
+        }
         if self.show_help {
             self.show_help = false;
             return true;
@@ -1838,6 +1845,9 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
+            if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'j' | b'J' | b'a' | b'A' | b'b' | b'B' | b'?' | b'L') {
+                self.show_menu = false;
+            }
             // process box interactive keys (only while shown and not in overlay)
             if self.show_agents && !self.show_fleet && self.agents.on_key(k) {
                 changed = true;
@@ -1933,6 +1943,7 @@ impl<'c> State<'c> {
                     set_privacy((privacy() + 1) % 3);
                     self.layout.valid = false;
                 }
+                b'0' if self.show_menu => self.apply_preset(0),
                 b'1'..=b'9' => {
                     let idx = (k - b'1') as usize;
                     if self.show_fleet {
@@ -2179,6 +2190,23 @@ impl<'c> State<'c> {
             Act::Quit => {
                 self.quit = true;
                 true
+            }
+            Act::TouchMenu => {
+                self.show_menu = !self.show_menu;
+                if self.show_menu {
+                    self.show_help = false;
+                }
+                true
+            }
+            Act::MenuDo(k) => {
+                self.show_menu = false;
+                if k == b'f' {
+                    self.show_jobs = false;
+                    self.show_agents = false;
+                } else if matches!(k, b'j' | b'a' | b'\t' | b'b' | b'?') && self.show_fleet {
+                    self.toggle_fleet();
+                }
+                self.on_keys(&[k])
             }
         }
     }
@@ -2607,10 +2635,21 @@ impl State<'_> {
             s.text(0, 0, "vitals: too small", Style::DIM, s.w);
             return;
         }
+        if self.show_menu {
+            let mut hits = std::mem::take(&mut self.hits);
+            btop::draw_touch_menu(self, s, &mut hits);
+            self.hits = hits;
+            return;
+        }
         if self.show_fleet
             && let Some(f) = self.fleet.as_mut()
         {
             fleet::draw(f, s, &self.status, Some(&mut self.hits));
+            if s.w < btop::BARE_BELOW && s.h >= 24 {
+                let mut hits = std::mem::take(&mut self.hits);
+                btop::draw_subview_dock(s, "f", "HOST", b'f', &mut hits);
+                self.hits = hits;
+            }
             return;
         }
         if self.show_agents {
@@ -2627,7 +2666,11 @@ impl State<'_> {
                 tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
             };
             self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
-            if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("a back".chars()) {
+            if s.w < btop::BARE_BELOW && s.h >= 24 {
+                let mut hits = std::mem::take(&mut self.hits);
+                btop::draw_subview_dock(s, "a", "BACK", b'a', &mut hits);
+                self.hits = hits;
+            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("a back".chars()) {
                 self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'a'));
             }
             return;
@@ -2647,8 +2690,11 @@ impl State<'_> {
             let tracked = self.info.get("host").map(|_| jv == Some("1"));
             let macos = self.info.get("os") == Some("macos");
             self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
-            // its footer, when drawn, starts with "j back"
-            if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("j back".chars()) {
+            if s.w < btop::BARE_BELOW && s.h >= 24 {
+                let mut hits = std::mem::take(&mut self.hits);
+                btop::draw_subview_dock(s, "j", "BACK", b'j', &mut hits);
+                self.hits = hits;
+            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("j back".chars()) {
                 self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'j'));
             }
             return;
@@ -2751,6 +2797,13 @@ impl State<'_> {
 
     fn footer(&mut self, s: &mut Screen, y: usize, w: usize) {
         if y >= s.h {
+            return;
+        }
+        // Narrow mobile screens with a 3-row dock reserved get giant thumb buttons
+        if w < btop::BARE_BELOW && s.h.saturating_sub(y) >= 3 {
+            let mut hits = std::mem::take(&mut self.hits);
+            btop::draw_touch_dock(self, s, y, w, &mut hits);
+            self.hits = hits;
             return;
         }
         // a page taller than the window: rows above and below, kept in view
@@ -4103,13 +4156,13 @@ mod tests {
             assert!(!st.on_keys(b"\x1b[H"));
             assert!(!st.on_keys(b"\x1b[1;2B"));
         }
-        // phone portrait, short: a page taller than the window
+        // phone portrait, short: a page taller than the window (3-row touch dock at bottom)
         s.resize(60, 40);
         st.vscroll = 0;
         st.draw(&mut s);
         assert!(st.vmax > 0);
-        assert_eq!(st.vpage, 39);
-        let foot = screen_row(&s, 39);
+        assert_eq!(st.vpage, 37);
+        let foot = screen_row(&s, 38);
         assert!(foot.contains('▼') && !foot.contains('▲'), "{foot}");
         // the wheel outside the process box scrolls the page by 3 rows
         assert!(st.on_keys(b"\x1b[<65;5;3M"));
@@ -4121,14 +4174,14 @@ mod tests {
         st.on_keys(b"\x1b[F");
         assert_eq!(st.vscroll, st.vmax);
         st.draw(&mut s);
-        let foot2 = screen_row(&s, 39);
+        let foot2 = screen_row(&s, 38);
         assert!(foot2.contains('▲') && !foot2.contains('▼'), "{foot2}");
         st.on_keys(b"\x1b[H");
         assert_eq!(st.vscroll, 0);
         st.on_keys(b"\x1b[1;2B");
         assert_eq!(st.vscroll, 1);
         st.on_keys(b"\x1b[6;2~");
-        assert_eq!(st.vscroll, (1 + 38).min(st.vmax));
+        assert_eq!(st.vscroll, (1 + 36).min(st.vmax));
         st.on_keys(b"\x1b[H");
         st.draw(&mut s);
         // the process box is off screen: ↓ and PgDn scroll the page
