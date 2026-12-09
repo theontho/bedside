@@ -2623,7 +2623,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
             }
         }
         let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
-        rg.text(s, 0, 0, "Options (tap or Enter/Space)", title_st());
+        rg.text(s, 0, 0, "Options (auto-saved on change)", title_st());
         for (idx, &(name, val)) in opts.iter().enumerate() {
             let y = 1 + idx;
             if y >= rg.r.h {
@@ -2638,7 +2638,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
             hits.add(rg.r.x, rg.r.y + y, rg.r.w, 1, Act::HelpOpt(idx));
         }
     } else {
-        in_.text(s, 0, 0, "Options (tap to toggle)", title_st());
+        in_.text(s, 0, 0, "Options (tap; auto-saved)", title_st());
         for (idx, &(name, val)) in opts.iter().enumerate() {
             let y = 1 + idx;
             if y >= body_h {
@@ -2680,12 +2680,26 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     // Bottom presets & actions row (every item clickable)
     let fy = in_.r.h - 1;
     let mut x = 0;
-    let items: [(&str, &str, u8); 6] = if in_.r.w >= 58 {
-        [("0", " def  ", b'0'), ("1", " cpu+proc  ", b'1'), ("2", " sys  ", b'2'), ("b", " view  ", b'b'), ("p", " priv  ", b'p'), ("W", " save", b'W')]
+    let items: [(&str, &str, Act); 6] = if in_.r.w >= 58 {
+        [
+            ("0", " def  ", Act::Key(b'0')),
+            ("1", " cpu+proc  ", Act::Key(b'1')),
+            ("2", " sys  ", Act::Key(b'2')),
+            ("b", " view  ", Act::Key(b'b')),
+            ("p", " priv  ", Act::Key(b'p')),
+            ("q", " quit", Act::Quit),
+        ]
     } else {
-        [("0", "def ", b'0'), ("1", "c+p ", b'1'), ("2", "sys ", b'2'), ("", "view ", b'b'), ("", "priv ", b'p'), ("", "save", b'W')]
+        [
+            ("0", "def ", Act::Key(b'0')),
+            ("1", "c+p ", Act::Key(b'1')),
+            ("2", "sys ", Act::Key(b'2')),
+            ("", "view ", Act::Key(b'b')),
+            ("", "priv ", Act::Key(b'p')),
+            ("", "quit", Act::Quit),
+        ]
     };
-    for &(k, lbl, key) in &items {
+    for &(k, lbl, act) in &items {
         let tw = ulen(k) + ulen(lbl);
         if x + tw > in_.r.w {
             break;
@@ -2693,7 +2707,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         let x0 = x;
         x += in_.text(s, x, fy, k, hi_st());
         x += in_.text(s, x, fy, lbl, Style { fg: th.main_fg, bg, bold: false, dim: false });
-        hits.add(in_.r.x + x0, in_.r.y + fy, (x - x0).saturating_sub(1).max(2), 1, Act::Key(key));
+        hits.add(in_.r.x + x0, in_.r.y + fy, (x - x0).saturating_sub(1).max(2), 1, act);
     }
 }
 
@@ -3392,7 +3406,11 @@ pub(crate) mod tests {
             assert!(st.hits.has(Act::Key(b'a')), "{w}x{h} missing agents tap");
             assert!(st.hits.has(Act::Key(b'?')), "{w}x{h} missing ? tap");
         }
-        // Tap `?` to open modal, tap option 0 (graph_symbol -> block), tap panel 1, tap close
+        // Tap `?` to open modal, tap option 0 (graph_symbol -> block), verify auto-persist!
+        let dir = crate::store::TmpDir::new("tui-save");
+        let cfg_file = dir.0.join("config.toml");
+        std::fs::write(&cfg_file, "interval = 2\n").unwrap();
+        st.persist_cfg = Some(cfg_file.clone());
         assert!(st.act(Act::Key(b'?')));
         s.resize(45, 49);
         s.clear();
@@ -3401,8 +3419,12 @@ pub(crate) mod tests {
         assert_eq!(s.clipped, 0);
         assert!(st.hits.has(Act::HelpOpt(0)));
         assert!(st.hits.has(Act::HelpPanel(BOX_MEM)));
+        assert!(st.hits.has(Act::Quit));
         assert!(st.act(Act::HelpOpt(0)));
         assert_eq!(btheme::opts().graph_symbol, graph::Symbol::Block);
+        let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
+        assert_eq!(loaded.btop_opts.graph_symbol, graph::Symbol::Block);
+        assert_eq!(loaded.interval, 2);
         assert!(st.act(Act::HelpPanel(BOX_MEM)));
         assert_eq!(st.panel_show[BOX_MEM], Some(false));
         assert!(st.act(Act::Key(b'?')));

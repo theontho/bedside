@@ -948,6 +948,8 @@ pub(crate) struct State<'c> {
     /// `?` Help, live options & layout presets overlay.
     show_help: bool,
     help_sel: usize,
+    /// Config path to auto-persist `[btop]`/`[theme]` changes to (None in tests/--dump).
+    persist_cfg: Option<std::path::PathBuf>,
     /// Single-column (narrow) classic layout this frame: compact per-core numbers.
     narrow: bool,
     layout: Layout,
@@ -1061,6 +1063,7 @@ impl<'c> State<'c> {
             disk_io_mode: false,
             show_help: false,
             help_sel: 0,
+            persist_cfg: None,
             narrow: false,
             layout: Layout::default(),
             cache: (0..MAX_CACHED).map(|_| None).collect(),
@@ -1720,10 +1723,18 @@ impl<'c> State<'c> {
             _ => return,
         }
         btheme::set_opts(o);
+        self.persist_btop_opts();
+    }
+
+    fn persist_btop_opts(&mut self) {
+        let Some(dst) = self.persist_cfg.as_ref() else { return };
+        if let Err(e) = btheme::save_current(dst) {
+            self.set_status(format_args!("save failed: {e}"));
+        }
     }
 
     fn save_btop_config(&mut self) {
-        let dst = crate::config::default_path();
+        let dst = self.persist_cfg.clone().unwrap_or_else(crate::config::default_path);
         match btheme::save_current(&dst) {
             Ok(()) => self.set_status(format_args!("saved [btop] and [theme] to {}", dst.display())),
             Err(e) => self.set_status(format_args!("save failed: {e}")),
@@ -1902,13 +1913,20 @@ impl<'c> State<'c> {
                         self.z_dirty = true;
                     }
                 }
-                b's' | b'S' => self.net_sync = !self.net_sync,
+                b's' | b'S' => {
+                    self.net_sync = !self.net_sync;
+                    let mut o = btheme::opts();
+                    o.net_sync = self.net_sync;
+                    btheme::set_opts(o);
+                    self.persist_btop_opts();
+                }
                 b'i' => self.cycle_net_iface(),
                 b'I' => {
                     self.disk_io_mode = !self.disk_io_mode;
                     let mut o = btheme::opts();
                     o.io_mode = self.disk_io_mode;
                     btheme::set_opts(o);
+                    self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
                 b'p' | b'P' => {
@@ -2158,6 +2176,10 @@ impl<'c> State<'c> {
                 }
             }
             Act::HelpPanel(idx) => self.toggle_panel(idx),
+            Act::Quit => {
+                self.quit = true;
+                true
+            }
         }
     }
 
@@ -3493,6 +3515,9 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
     btheme::apply_config(cfg.btop_opts, cfg.btop_text.clone(), &cfg.theme_entries);
     let mut st = State::new(cfg);
+    if dump.is_none() && !cfg.config_path.as_os_str().is_empty() {
+        st.persist_cfg = Some(cfg.config_path.clone());
+    }
     st.net_sync = btheme::opts().net_sync;
     st.disk_io_mode = btheme::opts().io_mode;
     if !cfg.btop_text.net_iface.is_empty() {

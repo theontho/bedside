@@ -37,6 +37,8 @@ impl Default for Plug {
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Path this config was loaded from (empty for in-memory `Config::default()`).
+    pub config_path: PathBuf,
     pub data_dir: PathBuf,
     pub socket: String,
     pub interval: u32,
@@ -99,6 +101,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            config_path: PathBuf::new(),
             data_dir: PathBuf::new(),
             socket: String::new(),
             interval: if sys::IS_MACOS { 2 } else { 1 },
@@ -185,6 +188,7 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "BadConfig"));
     }
     finish(&mut cfg);
+    cfg.config_path = PathBuf::from(&p);
     Ok(cfg)
 }
 

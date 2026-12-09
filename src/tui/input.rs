@@ -201,6 +201,8 @@ pub enum Act {
     HelpOpt(usize),
     /// a panel toggle inside the `?` overlay (0..7)
     HelpPanel(usize),
+    /// quit the TUI (tappable `quit` inside `?` overlay)
+    Quit,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
