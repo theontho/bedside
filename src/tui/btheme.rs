@@ -341,6 +341,7 @@ pub struct Opts {
     pub net_download_mbit: u64, // net_download (Mbit/s fixed ceiling when !net_auto)
     pub net_upload_mbit: u64,  // net_upload (Mbit/s fixed ceiling when !net_auto)
     pub swap_disk: bool,       // swap_disk
+    pub zfs_arc_cached: bool,  // zfs_arc_cached: count ZFS ARC as cached, not used
     pub io_stat: bool,         // show_io_stat
     pub io_mode: bool,         // io_mode: mirrored disk Read/Write graphs
     pub uptime: bool,          // show_uptime
@@ -391,6 +392,7 @@ impl Default for Opts {
             net_download_mbit: 100,
             net_upload_mbit: 100,
             swap_disk: true,
+            zfs_arc_cached: true,
             io_stat: true,
             io_mode: false,
             uptime: true,
@@ -496,6 +498,7 @@ pub fn apply_opt(o: &mut Opts, key: &str, val: &str) -> bool {
             }
         }
         "swap_disk" => o.swap_disk = yes,
+        "zfs_arc_cached" => o.zfs_arc_cached = yes,
         "show_io_stat" => o.io_stat = yes,
         "io_mode" => o.io_mode = yes,
         "show_uptime" => o.uptime = yes,
@@ -692,6 +695,7 @@ pub fn format_toml(o: &Opts, to: &TextOpts, t: &Theme) -> String {
         let _ = writeln!(s, "net_iface = \"{}\"", escape_toml(&to.net_iface));
     }
     let _ = writeln!(s, "swap_disk = {}", o.swap_disk);
+    let _ = writeln!(s, "zfs_arc_cached = {}", o.zfs_arc_cached);
     let _ = writeln!(s, "show_io_stat = {}", o.io_stat);
     let _ = writeln!(s, "io_mode = {}", o.io_mode);
     if !to.disks_filter.is_empty() {

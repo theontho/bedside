@@ -387,6 +387,9 @@ impl Tracks {
                 | "mem.comp"
                 | "zram.mem"
                 | "swap.used"
+                | "arc.size"
+                | "mem.press.pct"
+                | "psi.mem"
         )
     }
 

@@ -309,6 +309,20 @@ pub fn parse_arcstats(text: &str) -> Arc {
     a
 }
 
+/// /proc/net/wireless: the first interface's signal level and noise (dBm),
+/// as (interface, level, noise). Fields carry a trailing '.' ("-54."); a
+/// noise outside -150..0 (drivers print -256) means none is reported.
+pub fn parse_wireless(text: &str) -> Option<(&str, f64, Option<f64>)> {
+    let num = |v: &str| v.trim_end_matches('.').parse::<f64>().ok().filter(|x| (-150.0..0.0).contains(x));
+    text.split('\n').skip(2).find_map(|line| {
+        let (ifn, rest) = line.split_once(':')?;
+        let mut f = fields(rest);
+        let (_status, _link) = (f.next()?, f.next()?);
+        let level = num(f.next()?)?;
+        Some((ifn.trim(), level, f.next().and_then(num)))
+    })
+}
+
 /// zram mm_stat: (orig_data_size, compr_data_size, mem_used_total) bytes.
 pub fn parse_mm_stat(text: &str) -> Option<[u64; 3]> {
     let mut f = fields(text);
@@ -445,6 +459,15 @@ pub fn cgroup_v2_path(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wireless_level_and_noise() {
+        let text = "Inter-| sta-|   Quality        |   Discarded packets               | Missed | WE\n face | tus | link level noise |  nwid  crypt   frag  retry   misc | beacon | 22\n wlan0: 0000   70.  -54.  -92.        0      0      0      0      0        0\n";
+        assert_eq!(parse_wireless(text), Some(("wlan0", -54.0, Some(-92.0))));
+        assert_eq!(parse_wireless(&text.replace("-92.", "-256")), Some(("wlan0", -54.0, None)));
+        // header only (Wi-Fi down)
+        assert_eq!(parse_wireless(&text[..text.rfind(" wlan0").unwrap()]), None);
+    }
 
     const STAT: &str = "cpu  1000 50 300 8000 100 10 20 0 0 0
 cpu0 500 25 150 4000 50 5 10 0 0 0

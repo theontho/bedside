@@ -15,6 +15,7 @@ use super::term::{Ink, Screen, Style};
 use super::{zf, GpuKind, Hist, Power, Src, State, btheme, fmt_temp, human, sf, sys, ulen, watts_str};
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Rect {
@@ -1000,6 +1001,13 @@ fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &BSrc
 
 // ---------------------------------------------------------------- power
 
+/// Battery time remaining from `batt.min` as "H:MM", and whether it is the
+/// time to full (on AC) rather than to empty.
+fn batt_eta(d: &super::Dir) -> Option<(super::SBuf<16>, bool)> {
+    let m = d.get("batt.min").filter(|&m| m > 0.0 && m < 100_000.0)?.round() as u64;
+    Some((sf!(16, "{}:{:02}", m / 60, m % 60), d.get("ac").unwrap_or(0.0) > 0.0))
+}
+
 /// Total watts and its source, battery, a braille history, the per-part
 /// bars, the cost line (or the zoom window's kWh and cost) and any note.
 fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
@@ -1016,9 +1024,18 @@ fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
         x += in_.text(s, x, 0, "total n/a", PLAIN);
     }
     if let Some(b) = d.get("batt") {
-        let e = sf!(32, "batt {b:.0}%{}", if d.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" }, b = zf(b));
-        if x + 2 + ulen(&e) <= in_.r.w {
-            in_.text_r(s, in_.r.w, 0, &e, PLAIN);
+        let ac = if d.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
+        let e = sf!(32, "batt {b:.0}%{ac}", b = zf(b));
+        // "batt 80% 3:08 left" / "batt 60% AC 1:10 to full", else without the time
+        let long = batt_eta(d).map(|(eta, full)| sf!(48, "{e} {eta} {}", if full { "to full" } else { "left" }));
+        match long {
+            Some(l) if x + 2 + ulen(&l) <= in_.r.w => {
+                in_.text_r(s, in_.r.w, 0, &l, PLAIN);
+            }
+            _ if x + 2 + ulen(&e) <= in_.r.w => {
+                in_.text_r(s, in_.r.w, 0, &e, PLAIN);
+            }
+            _ => {}
         }
     }
     // bottom-up: note, cost, parts; the graph takes what is left
@@ -1219,11 +1236,18 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, hits: &mut Hits) {
             } else {
                 "▼"
             };
-            let bt = sf!(24, "BAT{sym} {b:.0}% ", b = zf(b));
+            // with the time left (or to full) when the daemon reports it:
+            // "BAT▼ 80% 3:08 ■■■■■■■■■■", dropping the meter, then the time
+            let bt = match batt_eta(d) {
+                Some((eta, _)) => sf!(32, "BAT{sym} {b:.0}% {eta} ", b = zf(b)),
+                None => sf!(32, "BAT{sym} {b:.0}% ", b = zf(b)),
+            };
             let bt_short = &bt[..bt.len() - 1];
+            let bt_pct = sf!(24, "BAT{sym} {b:.0}%", b = zf(b));
             let mw = 10;
             let full = tag_width(&[(&bt, PLAIN)]) + mw;
             let short = tag_width(&[(bt_short, PLAIN)]);
+            let pct_only = tag_width(&[(&bt_pct, PLAIN)]);
             if end > x + full + 1 {
                 let bx = end - full;
                 tag(s, r, bx, 0, col, &[(&bt, title_st())], false);
@@ -1234,6 +1258,8 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, hits: &mut Hits) {
                 end = bx;
             } else if end > x + short + 1 {
                 end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(bt_short, title_st())], false));
+            } else if pct_only < short && end > x + pct_only + 1 {
+                end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&bt_pct, title_st())], false));
             } else {
                 // skinny: "■100%"
                 let tiny = sf!(16, "{sym}{b:.0}%", b = zf(b));
@@ -1835,6 +1861,15 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
     let free = d.get("mem.free").unwrap_or(0.0);
     let rest = (total - v[0] - v[1] - v[2] - free).max(0.0);
     v[3] = d.get("mem.cache").unwrap_or(rest).min(rest);
+    // ZFS ARC counts as used on Linux (it is outside MemAvailable); btop's
+    // zfs_arc_cached moves it to the cached segment, as it can be evicted
+    let arc = d.get("arc.size");
+    let arc_cached = btheme::opts().zfs_arc_cached;
+    if arc_cached && let Some(a) = arc {
+        let moved = a.min(v[0]).max(0.0);
+        v[0] -= moved;
+        v[3] += moved;
+    }
     let used = v[0] + v[1] + v[2];
     let pct = 100.0 * used / total.max(1.0);
     // row 0: RAM ■■■■■■■■■■ 38% 23.5G/62.7G (narrow boxes: used only, so
@@ -1872,19 +1907,30 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
     let linux = st.info.is_linux();
     let names = if linux { &MEM_NAMES_LINUX } else { &MEM_NAMES_MAC };
     let avail = d.get("mem.avail");
-    for k in 0..6 {
+    for k in 0..7 {
         if k == 2 && comp_name.is_none() {
             continue;
         }
         if k == 5 && (!linux || avail.is_none()) {
             continue;
         }
+        if k == 6 && arc.is_none() {
+            continue;
+        }
         let txt = match k {
             0..4 => sf!(32, "{} {}", names[k], mib(v[k])),
             4 => sf!(32, "free {}", mib(free)),
-            _ => sf!(32, "avail {}", mib(avail.unwrap_or(0.0))),
+            5 => sf!(32, "avail {}", mib(avail.unwrap_or(0.0))),
+            _ => match d.get("arc.hit") {
+                Some(h) => sf!(32, "arc {} {h:.0}%hit", mib(arc.unwrap_or(0.0)), h = zf(h)),
+                None => sf!(32, "arc {}", mib(arc.unwrap_or(0.0))),
+            },
         };
-        let tst = if k < 4 { PLAIN } else { st_(t().free.m) };
+        let tst = match k {
+            0..4 => PLAIN,
+            6 => gtext(),
+            _ => st_(t().free.m),
+        };
         let need = ulen(&txt) + usize::from(k < 4);
         if x > 0 && x + need > in_.r.w {
             if ly + 1 >= in_.r.h.saturating_sub(1) {
@@ -1901,15 +1947,71 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
     if in_.r.h < ly + 2 {
         return;
     }
-    // the rest: the same stack over time, as a braille area chart
-    let srcs = [track(st, "mem.app"), track(st, "mem.wired"), comp_name.map_or(BSrc::None, |c| track(st, c)), track(st, "mem.cache")];
-    stacked_graph(s, in_.sub(0, ly + 1, in_.r.w, in_.r.h - ly - 1), &srcs, &inks, total);
+    // the rest: the same stack over time, as a braille area chart, with a
+    // memory pressure timeline under it when there is room
+    let mut gh = in_.r.h - ly - 1;
+    let press = mem_press_src(st);
+    let ph = match press {
+        Some(_) if gh >= 12 => 2,
+        Some(_) if gh >= 5 => 1,
+        _ => 0,
+    };
+    gh -= ph;
+    let (app, cache) = (track(st, "mem.app"), track(st, "mem.cache"));
+    let arc_src = if arc_cached && arc.is_some() { track(st, "arc.size") } else { BSrc::None };
+    let app_s = ArcShift { base: app, app, arc: arc_src, add: false };
+    let cache_s = ArcShift { base: cache, app, arc: arc_src, add: true };
+    let (wired, comp) = (track(st, "mem.wired"), comp_name.map_or(BSrc::None, |c| track(st, c)));
+    stacked_graph(s, in_.sub(0, ly + 1, in_.r.w, gh), &[&app_s, &wired, &comp, &cache_s], &inks, total);
+    if let Some((src, top, label)) = press
+        && ph > 0
+    {
+        let y = ly + 1 + gh;
+        let top = top.unwrap_or_else(|| graph::nice_top((src.max(2 * in_.r.w) as f64).max(10.0)));
+        in_.graph_at(s, 0, y, in_.r.w, ph, &src, graph::Opts { top, color: ColorBy::Value, grad: t().cpu, baseline: Some(t().meter_bg), ..graph::Opts::default() });
+        if in_.r.w > 14 {
+            in_.text(s, 0, y, label, gtext());
+        }
+    }
+}
+
+/// Memory pressure history for the ²mem timeline: macOS's pressure % (0 to
+/// 100, Activity Monitor's green/yellow/red graph) or Linux PSI memory
+/// stall % (scaled to its peak, at least 10%).
+fn mem_press_src<'a>(st: &'a State) -> Option<(BSrc<'a>, Option<f64>, &'static str)> {
+    if st.dir.has("mem.press.pct") {
+        return Some((track(st, "mem.press.pct"), Some(100.0), "pressure"));
+    }
+    if st.dir.has("psi.mem") {
+        return Some((track(st, "psi.mem"), None, "mem stall"));
+    }
+    None
+}
+
+/// A memory segment with ZFS ARC moved from app (used) to cache, sample by
+/// sample (`zfs_arc_cached`): app - min(arc, app), or cache + min(arc, app).
+struct ArcShift<'a> {
+    base: BSrc<'a>,
+    app: BSrc<'a>,
+    arc: BSrc<'a>,
+    add: bool,
+}
+
+impl Src for ArcShift<'_> {
+    fn at(&self, n: usize, i: usize) -> Option<f32> {
+        let b = self.base.at(n, i)?;
+        let moved = match (self.arc.at(n, i), self.app.at(n, i)) {
+            (Some(a), Some(p)) => a.min(p).max(0.0),
+            _ => 0.0,
+        };
+        Some(if self.add { b + moved } else { (b - moved).max(0.0) })
+    }
 }
 
 /// Stacked area chart: each sample stacks srcs[0..] from the bottom; a cell
 /// takes the colour of the segment covering most of its vertical sub-levels.
 /// Honours `btheme::opts().graph_symbol` (`braille`, `block`, `tty`).
-fn stacked_graph(s: &mut Screen, g: Reg, srcs: &[BSrc], inks: &[Ink], top: f64) {
+fn stacked_graph(s: &mut Screen, g: Reg, srcs: &[&dyn Src], inks: &[Ink], top: f64) {
     let (w, h) = (g.r.w, g.r.h);
     if w == 0 || h == 0 || !graph::positive(top) {
         return;
@@ -2447,9 +2549,39 @@ fn net_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
                 ts_tx = Some(ts_tx.unwrap_or(0.0) + v);
             }
         }
+        let mut ts_w = 0;
         if (ts_rx.is_some() || ts_tx.is_some()) && !bare() {
             let tl = sf!(80, "{} ▼{} ▲{}", super::vpn_label(), rate_str(ts_rx.unwrap_or(0.0)), rate_str(ts_tx.unwrap_or(0.0)));
-            tag_r(s, r, r.w - 1, r.h - 1, col, &[(&tl, gtext())], true);
+            ts_w = tag_r(s, r, r.w - 1, r.h - 1, col, &[(&tl, gtext())], true);
+        }
+        // Wi-Fi PHY on the bottom border when the shown interface is Wi-Fi:
+        // "-54dBm snr 38 · 866Mb/s", the signal coloured by quality
+        if !bare()
+            && st.iface_kind(best) == "wifi"
+            && let Some(rssi) = d.get("wifi.rssi")
+        {
+            let sig = sf!(24, "{rssi:.0}dBm", rssi = zf(rssi));
+            let sig_st = if rssi >= -60.0 {
+                st_(t().cpu.s)
+            } else if rssi >= -70.0 {
+                st_(t().cpu.m)
+            } else {
+                warn_st()
+            };
+            let mut rest = super::SBuf::<48>::new();
+            if let Some(n) = d.get("wifi.noise") {
+                let _ = write!(rest, " snr {:.0}", zf(rssi - n));
+            }
+            if let Some(rate) = d.get("wifi.rate").filter(|&x| x > 0.0) {
+                let _ = write!(rest, " · {:.0}Mb/s", zf(rate));
+            }
+            let parts = [(&*sig, sig_st), (&*rest, gtext())];
+            let full_w = tag_width(&parts);
+            if 2 + full_w + ts_w + 1 < r.w {
+                tag(s, r, 2, r.h - 1, col, &parts, true);
+            } else if 2 + tag_width(&parts[..1]) + ts_w + 1 < r.w {
+                tag(s, r, 2, r.h - 1, col, &parts[..1], true);
+            }
         }
     }
     let der = st.derive(&|n| d.get(n));
@@ -3233,6 +3365,76 @@ pub(crate) mod tests {
         st.pv.on_sensors(sens.as_bytes());
     }
 
+    /// fake_state plus the metrics of issue #17: memory pressure (macOS) or
+    /// PSI and ZFS ARC (Linux), Wi-Fi PHY on the shown interface, battery
+    /// with time left.
+    fn fake_state_extras(cfg: &Config, mac: bool) -> State<'_> {
+        let mut st = fake_state(cfg, mac);
+        let mut names: Vec<String> = st.dir.names.clone();
+        let extra: &[(&str, i64)] = if mac {
+            &[("mem.press.pct", 64), ("mem.press", 2), ("wifi.rssi", -58), ("wifi.noise", -92), ("wifi.rate", 866), ("batt", 80), ("ac", 0), ("batt.min", 188)]
+        } else {
+            &[("psi.mem", 3), ("arc.size", 8000), ("arc.hit", 97), ("wifi.rssi", -72), ("wifi.noise", -95), ("batt", 60), ("ac", 1), ("batt.min", 70)]
+        };
+        names.extend(extra.iter().map(|(n, _)| n.to_string()));
+        let old: Vec<i64> = st.dir.vals.clone();
+        st.dir.set_all(names.iter().map(|n| (n.as_str(), 1)));
+        st.dir.vals[..old.len()].copy_from_slice(&old);
+        for (k, (_, v)) in extra.iter().enumerate() {
+            st.dir.vals[old.len() + k] = *v;
+        }
+        let info = st.info.as_str().replace("if.eno1=ether", "if.eno1=wifi");
+        st.info.set(info.as_bytes());
+        st.tracks.sync(&st.dir.names);
+        for _ in 0..700 {
+            let dir = &st.dir;
+            st.tracks.push(&|n| dir.get(n));
+        }
+        st
+    }
+
+    #[test]
+    fn issue17_metrics_render_inside_boxes() {
+        let cfg = Config::default();
+        for mac in [false, true] {
+            let mut st = fake_state_extras(&cfg, mac);
+            let mut s = Screen::default();
+            for (w, h) in [(200, 55), (160, 50), (120, 40), (80, 30), (60, 40), (100, 24), (40, 60), (30, 12), (200, 10)] {
+                s.resize(w, h);
+                st.vscroll = 0;
+                s.clear();
+                s.clipped = 0;
+                st.draw(&mut s);
+                assert_eq!(s.clipped, 0, "clipped writes at {w}x{h} mac={mac}");
+            }
+            s.resize(160, 50);
+            s.clear();
+            st.draw(&mut s);
+            if mac {
+                assert!(screen_has(&s, "BAT▼ 80% 3:08"), "battery time left in the cpu box");
+                assert!(screen_has(&s, "-58dBm snr 34 · 866Mb/s"), "Wi-Fi PHY in the net box");
+                assert!(screen_has(&s, "pressure"), "memory pressure timeline");
+            } else {
+                assert!(screen_has(&s, "BAT▲ 60% 1:10"), "battery time to full in the cpu box");
+                assert!(screen_has(&s, "-72dBm snr 23"), "Wi-Fi PHY in the net box");
+                assert!(screen_has(&s, "mem stall"), "PSI memory stall timeline");
+                assert!(screen_has(&s, "97%hit"), "ZFS ARC in the mem legend");
+            }
+        }
+    }
+
+    #[test]
+    fn arc_shift_moves_arc_from_app_to_cache() {
+        let (app, cache, arc) = ([10.0f32, 3.0], [5.0f32, 5.0], [4.0f32, 8.0]);
+        let a = ArcShift { base: BSrc::Zoom(&app), app: BSrc::Zoom(&app), arc: BSrc::Zoom(&arc), add: false };
+        let c = ArcShift { base: BSrc::Zoom(&cache), app: BSrc::Zoom(&app), arc: BSrc::Zoom(&arc), add: true };
+        assert_eq!((a.at(2, 0), c.at(2, 0)), (Some(6.0), Some(9.0)));
+        // never more than app itself moves
+        assert_eq!((a.at(2, 1), c.at(2, 1)), (Some(0.0), Some(8.0)));
+        let none = ArcShift { base: BSrc::Zoom(&app), app: BSrc::Zoom(&app), arc: BSrc::None, add: false };
+        assert_eq!(none.at(2, 0), Some(10.0));
+    }
+
     #[test]
     fn btop_layout_writes_stay_inside_their_boxes_at_every_size() {
         let cfg = Config::default();
@@ -3491,7 +3693,7 @@ pub(crate) mod tests {
         let c = [50.0f32; 8];
         let inks = [Ink::rgb(1, 0, 0), Ink::rgb(2, 0, 0), Ink::rgb(3, 0, 0)];
         let g = Reg { r: Rect { x: 0, y: 0, w: 4, h: 2 } };
-        stacked_graph(&mut s, g, &[BSrc::Zoom(&a), BSrc::Zoom(&b), BSrc::Zoom(&c)], &inks, 100.0);
+        stacked_graph(&mut s, g, &[&BSrc::Zoom(&a), &BSrc::Zoom(&b), &BSrc::Zoom(&c)], &inks, 100.0);
         assert_eq!(s.clipped, 0);
         assert_eq!(s.back[4].st.fg, inks[1]);
         assert_eq!(s.back[0].st.fg, inks[2]);
@@ -3500,14 +3702,14 @@ pub(crate) mod tests {
         let saved = btheme::opts();
         btheme::set_opts(btheme::Opts { graph_symbol: graph::Symbol::Block, ..saved });
         s.clear();
-        stacked_graph(&mut s, g, &[BSrc::Zoom(&a), BSrc::Zoom(&b), BSrc::Zoom(&c)], &inks, 100.0);
+        stacked_graph(&mut s, g, &[&BSrc::Zoom(&a), &BSrc::Zoom(&b), &BSrc::Zoom(&c)], &inks, 100.0);
         assert_eq!(s.back[0].ch, '█');
         assert_eq!(s.back[0].st.fg, inks[2]);
         assert_eq!(s.back[4].st.fg, inks[1]);
 
         btheme::set_opts(btheme::Opts { graph_symbol: graph::Symbol::Tty, ..saved });
         s.clear();
-        stacked_graph(&mut s, g, &[BSrc::Zoom(&a), BSrc::Zoom(&b), BSrc::Zoom(&c)], &inks, 100.0);
+        stacked_graph(&mut s, g, &[&BSrc::Zoom(&a), &BSrc::Zoom(&b), &BSrc::Zoom(&c)], &inks, 100.0);
         assert_eq!(s.back[0].ch, '#');
         assert!(s.back.iter().all(|c| c.ch.is_ascii()));
         btheme::set_opts(saved);
