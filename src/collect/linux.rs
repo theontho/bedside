@@ -164,7 +164,16 @@ pub struct Linux {
     /// wireless interface reports a level
     f_wifi: Option<File>,
     wifi_ids: Option<[u32; 2]>,
+    /// device-tree board name (ARM boards: "Raspberry Pi 4 Model B Rev 1.2")
+    board: Option<String>,
+    /// Broadcom V3D (Raspberry Pi 4/5): gpu_stats, last reading, v0.u id
+    v3d: Option<(File, Option<V3dReading>, u32)>,
+    /// Raspberry Pi firmware under-voltage alarm (rpi_volt in0_lcrit_alarm), pi.uv id
+    uv: Option<(File, u32)>,
 }
+
+/// gpu_stats timestamp and per-queue runtimes (ns)
+type V3dReading = (u64, Vec<u64>);
 
 fn open(path: impl AsRef<Path>) -> Option<File> {
     File::open(path).ok()
@@ -278,6 +287,9 @@ impl Linux {
             batt_ids: None,
             f_wifi: open("/proc/net/wireless"),
             wifi_ids: None,
+            board: None,
+            v3d: None,
+            uv: None,
         };
         l.register_fixed(reg);
         l.read_cpu_name();
@@ -442,8 +454,10 @@ impl Linux {
                 t.split('\n')
                     .filter(|l| l.starts_with("model name"))
                     .find_map(|l| l.find(':').map(|c| clean_cpu_name(l[c + 1..].trim_matches(' '))))
+                    .or_else(|| parse::arm_cpu_name(t))
             })
             .unwrap_or_else(|| "CPU".into());
+        self.board = std::fs::read("/proc/device-tree/model").ok().and_then(|b| parse::dt_model(&b));
     }
 
     // ------------------------------------------------------------ discovery
@@ -455,6 +469,7 @@ impl Linux {
         self.ct_scanned = true; // coretemp inputs are fixed; map them once
         self.scan_zram(reg);
         self.scan_amd(reg);
+        self.scan_v3d(reg);
         self.scan_sensors(reg);
     }
 
@@ -504,6 +519,12 @@ impl Linux {
         }
         if let Some(b) = sensors::linux_battery() {
             b.write(out);
+        }
+        if let Some((_, id)) = self.uv {
+            sensors::write_row(out, "power", "Under-voltage (Pi firmware)", "", sval(id), Some(1.0));
+        }
+        if let Some((_, _, id)) = self.v3d {
+            sensors::write_row(out, "gpu", "V3D busy", "%", sval(id), Some(100.0));
         }
     }
 
@@ -580,7 +601,16 @@ impl Linux {
             let Some(name) = sys::read_small(format!("{base}/name")) else { continue };
             let input = format!("{base}/temp1_input");
             match name.as_str() {
-                "k10temp" | "zenpower" => self.add_temp(reg, "cpu", &input),
+                // ARM SoCs: the thermal zone's hwmon (Raspberry Pi
+                // "cpu_thermal", Rockchip "soc_thermal", ...)
+                "k10temp" | "zenpower" | "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => {
+                    self.add_temp(reg, "cpu", &input)
+                }
+                "rpi_volt" if self.uv.is_none() => {
+                    if let Some(f) = open(format!("{base}/in0_lcrit_alarm")) {
+                        self.uv = Some((f, reg.add("pi.uv", 1)));
+                    }
+                }
                 "coretemp" => {
                     self.add_temp(reg, "cpu", &input);
                     if !self.ct_scanned {
@@ -618,6 +648,28 @@ impl Linux {
         if !self.zram.is_empty() {
             self.id.zorig = reg.add("zram.orig", 1);
             self.id.zmem = reg.add("zram.mem", 1);
+        }
+    }
+
+    /// Broadcom V3D (Raspberry Pi 4/5): utilization from the driver's
+    /// per-queue runtimes (kernel 6.8+).
+    fn scan_v3d(&mut self, reg: &mut Registry) {
+        if self.v3d.is_some() {
+            return;
+        }
+        for card in sys::list_dir("/sys/class/drm") {
+            if !card.starts_with("card") || card.contains('-') {
+                continue;
+            }
+            let dev = format!("/sys/class/drm/{card}/device");
+            let drv = std::fs::read_link(format!("{dev}/driver")).ok();
+            if drv.as_ref().and_then(|p| p.file_name()).and_then(|s| s.to_str()) != Some("v3d") {
+                continue;
+            }
+            if let Some(f) = open(format!("{dev}/gpu_stats")) {
+                self.v3d = Some((f, None, reg.add("v0.u", 1)));
+                return;
+            }
         }
     }
 
@@ -719,6 +771,7 @@ impl Linux {
                 s.set(t.id, v);
             }
         }
+        self.sample_pi(s);
         // CPU frequency and per-core temperatures change slowly and some of
         // their reads cost an IPI per CPU, so they are read every 5 s and held.
         if self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS) {
@@ -1136,12 +1189,40 @@ impl Linux {
         }
     }
 
+    /// Raspberry Pi: V3D GPU busy % and the firmware's under-voltage alarm.
+    fn sample_pi(&mut self, s: &mut Sample) {
+        if let Some((f, prev, id)) = &mut self.v3d {
+            let mut b = [0u8; 512];
+            let cur = pread_all(f, &mut b).and_then(|t| parse::parse_v3d_stats(std::str::from_utf8(t).ok()?));
+            if let (Some(p), Some(c)) = (prev.as_ref(), cur.as_ref())
+                && let Some(u) = parse::v3d_busy(p, c)
+            {
+                s.set(*id, u.round() as i64);
+            }
+            if cur.is_some() {
+                *prev = cur;
+            }
+        }
+        if let Some((f, id)) = &self.uv {
+            let mut b = [0u8; 16];
+            if let Some(v) = pread_one(f, &mut b).and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?)) {
+                s.set(*id, i64::from(v != 0));
+            }
+        }
+    }
+
     /// Host description for clients (key=value lines; see docs/PROTOCOL.md).
     pub fn info(&self, out: &mut String) {
         use std::fmt::Write as _;
         out.push_str("os=linux\n");
         self.fs.info(out);
         let _ = write!(out, "cpu={}\ncores={}\n", self.cpu_name, self.ncores);
+        if let Some(b) = &self.board {
+            let _ = writeln!(out, "board={b}");
+        }
+        if self.v3d.is_some() {
+            out.push_str("gpu.v0=V3D\n");
+        }
         if let Some(b) = self.boot_time {
             let _ = writeln!(out, "boot={b}");
         }

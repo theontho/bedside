@@ -456,6 +456,90 @@ pub fn cgroup_v2_path(text: &str) -> Option<&str> {
     text.split('\n').find_map(|l| l.strip_prefix("0::"))
 }
 
+/// ARM cores have no "model name" in /proc/cpuinfo: name them from the
+/// first "CPU implementer" / "CPU part" pair (Arm Ltd. parts, plus the
+/// common non-Arm ones), e.g. 0x41/0xd08 -> "Cortex-A72".
+pub fn arm_cpu_name(text: &str) -> Option<String> {
+    let val = |key: &str| {
+        text.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            (k.trim() == key).then(|| v.trim().to_string())
+        })
+    };
+    let hex = |s: String| u64::from_str_radix(s.trim_start_matches("0x"), 16).ok();
+    let imp = hex(val("CPU implementer")?)?;
+    let part = val("CPU part").and_then(hex);
+    let arm = |p: u64| -> Option<&'static str> {
+        Some(match p {
+            0xd03 => "Cortex-A53",
+            0xd04 => "Cortex-A35",
+            0xd05 => "Cortex-A55",
+            0xd07 => "Cortex-A57",
+            0xd08 => "Cortex-A72",
+            0xd09 => "Cortex-A73",
+            0xd0a => "Cortex-A75",
+            0xd0b => "Cortex-A76",
+            0xd0c => "Neoverse-N1",
+            0xd0d => "Cortex-A77",
+            0xd40 => "Neoverse-V1",
+            0xd41 => "Cortex-A78",
+            0xd44 => "Cortex-X1",
+            0xd46 => "Cortex-A510",
+            0xd47 => "Cortex-A710",
+            0xd48 => "Cortex-X2",
+            0xd49 => "Neoverse-N2",
+            0xd4b => "Cortex-A78C",
+            0xd4d => "Cortex-A715",
+            0xd4e => "Cortex-X3",
+            0xd4f => "Neoverse-V2",
+            0xd80 => "Cortex-A520",
+            0xd81 => "Cortex-A720",
+            0xd82 => "Cortex-X4",
+            0xd87 => "Cortex-A725",
+            _ => return None,
+        })
+    };
+    let name = match imp {
+        0x41 => part.and_then(arm).map(str::to_string),
+        0x61 => Some("Apple".to_string()),
+        0x51 => Some("Qualcomm".to_string()),
+        0x46 => Some("Fujitsu".to_string()),
+        0x48 => Some("HiSilicon".to_string()),
+        0xc0 => Some("Ampere".to_string()),
+        _ => None,
+    };
+    name.or_else(|| Some(format!("ARM 0x{imp:02x}/0x{:03x}", part.unwrap_or(0))))
+}
+
+/// Board name from the device tree ("Raspberry Pi 4 Model B Rev 1.2\0").
+pub fn dt_model(raw: &[u8]) -> Option<String> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = String::from_utf8_lossy(&raw[..end]).trim().to_string();
+    (!s.is_empty() && s.len() <= 80).then_some(s)
+}
+
+/// Broadcom V3D `gpu_stats` (Raspberry Pi 4/5): "queue timestamp jobs
+/// runtime" rows, nanoseconds. Returns (timestamp, runtime per queue).
+pub fn parse_v3d_stats(text: &str) -> Option<(u64, Vec<u64>)> {
+    let mut ts = None;
+    let mut run = Vec::new();
+    for l in text.lines().skip(1) {
+        let mut f = l.split_whitespace();
+        let (_q, t, _jobs, r) = (f.next()?, f.next()?, f.next()?, f.next()?);
+        ts = Some(parse_u64(t)?);
+        run.push(parse_u64(r)?);
+    }
+    Some((ts?, run))
+}
+
+/// GPU busy % between two `gpu_stats` readings: the busiest queue's share
+/// of the elapsed time (queues run concurrently, so they are not summed).
+pub fn v3d_busy(prev: &(u64, Vec<u64>), cur: &(u64, Vec<u64>)) -> Option<f64> {
+    let dt = cur.0.checked_sub(prev.0).filter(|&d| d > 0)? as f64;
+    let max = cur.1.iter().zip(&prev.1).map(|(c, p)| c.saturating_sub(*p)).max()? as f64;
+    Some((max / dt * 100.0).clamp(0.0, 100.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,5 +746,22 @@ size                            4    2147483648
         assert_eq!(wrap_delta(5, 90, 0), 0);
         assert_eq!(wrap_delta(5, 500, 100), 0);
         assert_eq!(wrap_delta(5, 10, u64::MAX), u64::MAX - 5);
+    }
+
+    #[test]
+    fn arm_cpu_names_board_model_and_v3d_busy() {
+        let pi4 = "processor\t: 0\nBogoMIPS\t: 108.00\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd08\n";
+        assert_eq!(arm_cpu_name(pi4).as_deref(), Some("Cortex-A72"));
+        assert_eq!(arm_cpu_name("CPU implementer : 0x41\nCPU part : 0xd0b\n").as_deref(), Some("Cortex-A76"));
+        assert_eq!(arm_cpu_name("CPU implementer : 0x41\nCPU part : 0xfff\n").as_deref(), Some("ARM 0x41/0xfff"));
+        assert_eq!(arm_cpu_name("model name : AMD Ryzen\n"), None);
+        assert_eq!(dt_model(b"Raspberry Pi 4 Model B Rev 1.2\0").as_deref(), Some("Raspberry Pi 4 Model B Rev 1.2"));
+        assert_eq!(dt_model(b"\0"), None);
+        let a = parse_v3d_stats("queue\ttimestamp\tjobs\truntime\nbin\t1000\t0\t0\nrender\t1000\t3\t500\n").unwrap();
+        assert_eq!(a, (1000, vec![0, 500]));
+        let b = parse_v3d_stats("queue\ttimestamp\tjobs\truntime\nbin\t2000\t1\t100\nrender\t2000\t9\t750\n").unwrap();
+        assert_eq!(v3d_busy(&a, &b), Some(25.0));
+        assert_eq!(v3d_busy(&b, &b), None);
+        assert_eq!(parse_v3d_stats("queue\ttimestamp\tjobs\truntime\n"), None);
     }
 }

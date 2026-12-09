@@ -355,10 +355,11 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `interval` | `1` | raw sampling interval, seconds |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
 | `os` | `linux` | `linux` or `macos` |
-| `cpu` | `Ryzen 5 5600X 6-Core` | CPU model |
+| `cpu` | `Ryzen 5 5600X 6-Core` | CPU model (ARM without a model name: the core, `Cortex-A72`) |
 | `cores` | `12` | logical CPUs |
 | `cores.e` | `2` | efficiency cores (Apple Silicon; they are `c.0 .. c.(e-1)`) |
-| `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA, `aN` AMD, `m0` Apple |
+| `gpu.<p>` | `gpu.g0=RTX 3090` | one per GPU; `<p>` is the series prefix: `gN` NVIDIA, `aN` AMD, `m0` Apple, `v0` Broadcom V3D (Raspberry Pi) |
+| `board` | `board=Raspberry Pi 4 Model B Rev 1.2` | Linux: the device tree's model (ARM boards); absent elsewhere |
 | `if.<name>` | `if.eth0=ether` | interface kind: `ether`, `wifi`, `tailscale` or `vpn` (WireGuard) |
 | `fs.<label>` | `fs.root=/` | mount point of filesystem series `fs.<label>.used` / `fs.<label>.size` (MiB) |
 | `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
@@ -426,6 +427,8 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `aN.u` | % | 1 | AMD busy |
 | `aN.vram`, `aN.vramt`, `aN.gtt`, `aN.gttt` | MiB | 1 | |
 | `aN.pw` | W | 10 | discrete AMD power |
+| `v0.u` | % | 1 | Raspberry Pi V3D busy: the busiest queue's share of the time in the driver's `gpu_stats` (kernel 6.8+) |
+| `pi.uv` | 0/1 | 1 | Raspberry Pi firmware under-voltage alarm (`rpi_volt` `in0_lcrit_alarm`) |
 | `m0.u` | % | 1 | Apple GPU active residency |
 | `m0.t` | °C | 1 | Apple GPU temperature |
 | `p.pkg`, `p.core` | W | 10 | RAPL package / cores |

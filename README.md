@@ -198,6 +198,20 @@ sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl
 The daemon looks for the helper next to its own binary, then in
 `/usr/local/bin`. Without the helper, power figures cover the GPUs only.
 
+### Raspberry Pi
+
+On a Pi, vitals reads the SoC temperature, the CPU clock, the V3D GPU's
+utilization (kernel 6.8 or later) and the firmware's under-voltage alarm
+(`pi.uv`, also in the sensors panel). It names the CPU by its core
+(`Cortex-A72`) and reports the board model as `board`. Two things need
+changes on the Pi itself:
+
+- **Memory and I/O stall (PSI):** Raspberry Pi OS kernels build PSI but
+  turn it off. Add `psi=1` to `/boot/firmware/cmdline.txt` and reboot to
+  get `psi.*` and the memory-stall graph.
+- **Power:** the Pi 4 has no power sensor, so there are no watts and no
+  energy totals. A smart plug (`[plug]`) gives wall power.
+
 ### All-UID processes and Wi-Fi PHY on macOS (optional)
 
 Without root, macOS restricts `proc_pid_rusage` and `KERN_PROCARGS2` to the
