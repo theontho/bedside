@@ -1747,10 +1747,20 @@ impl<'c> State<'c> {
             10 => o.vim_keys = !o.vim_keys,
             11 => o.update_ms = btheme::next_update_ms(o.update_ms),
             12 => btheme::next_preset(),
+            13 => o.proc_per_core = !o.proc_per_core,
             _ => return,
         }
         btheme::set_opts(o);
         self.persist_btop_opts();
+    }
+
+    /// `C`: process CPU% of one core (can exceed 100) or of the whole machine.
+    fn toggle_proc_per_core(&mut self) {
+        let mut o = btheme::opts();
+        o.proc_per_core = !o.proc_per_core;
+        btheme::set_opts(o);
+        self.persist_btop_opts();
+        self.set_status(format_args!("process CPU%: {}", if o.proc_per_core { "of one core" } else { "of all cores" }));
     }
 
     fn persist_btop_opts(&mut self) {
@@ -1878,30 +1888,49 @@ impl<'c> State<'c> {
                 continue;
             }
             if self.pv.want_procs && !self.show_jobs && !self.show_agents && !self.show_fleet {
-                if let Some(kpid) = self.pv.kill_confirm {
+                // step 2 of a process action: y runs it, any other key cancels
+                if let Some((kpid, act)) = self.pv.kill_confirm {
                     self.pv.kill_confirm = None;
                     if (k == b'y' || k == b'Y') && self.is_local_host() && kpid > 1 {
-                        // SAFETY: kill(2) sends SIGTERM to the user-confirmed local PID.
-                        let rc = unsafe { libc::kill(kpid, libc::SIGTERM) };
-                        if rc == 0 {
-                            self.set_status(format_args!("sent SIGTERM to pid {kpid}"));
-                        } else {
-                            self.set_status(format_args!("cannot SIGTERM pid {kpid}: {}", std::io::Error::last_os_error()));
+                        match crate::procs::act(kpid, act) {
+                            Ok(m) | Err(m) => self.set_status(format_args!("{m}")),
                         }
+                        self.pv.p_req_ns = 0;
+                        self.pv.insp = None;
                     }
                     changed = true;
                     continue;
                 }
-                if k == b'K' && !self.pv.filter_edit {
+                // step 1 from the signal menu: pick a signal (1-6) or renice (+/-)
+                if let Some(mpid) = self.pv.sig_menu {
+                    self.pv.sig_menu = None;
+                    if let Some(act) = crate::procs::PAction::from_menu_key(k)
+                        && self.is_local_host()
+                    {
+                        self.pv.kill_confirm = Some((mpid, act));
+                    }
+                    changed = true;
+                    continue;
+                }
+                if (k == b'K' || k == b'X') && !self.pv.filter_edit {
                     if let Some(pid) = self.pv.selected_pid {
                         if self.is_local_host() {
-                            self.pv.kill_confirm = Some(pid);
+                            if k == b'K' {
+                                self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(libc::SIGTERM, "TERM")));
+                            } else {
+                                self.pv.sig_menu = Some(pid);
+                            }
                         } else {
                             self.set_status(format_args!("signals are local-host only (remote hosts are read-only)"));
                         }
                         changed = true;
                         continue;
                     }
+                }
+                if k == b'C' && !self.pv.filter_edit {
+                    self.toggle_proc_per_core();
+                    changed = true;
+                    continue;
                 }
                 if btheme::opts().vim_keys && !self.pv.filter_edit && self.procs_on_screen && matches!(k, b'j' | b'k') {
                     changed |= self.nav(if k == b'k' { Nav::Up } else { Nav::Down }, false);
@@ -4273,5 +4302,97 @@ mod tests {
         st.draw(&mut s);
         assert!(hit_of(&st, Act::Key(b'm')).is_none());
         assert!(screen_has(&s, "cpu"));
+    }
+
+    #[test]
+    fn signal_menu_and_renice_act_on_a_local_child_after_confirmation() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        st.pv.want_procs = true;
+        assert!(st.is_local_host());
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = child.id() as i32;
+        st.pv.selected_pid = Some(pid);
+        // renice: X, +, then y
+        st.on_keys(b"X");
+        assert_eq!(st.pv.sig_menu, Some(pid));
+        st.on_keys(b"+");
+        assert_eq!(st.pv.sig_menu, None);
+        assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Renice(crate::procs::RENICE_STEP))));
+        let n0 = crate::procs::nice_of(pid).unwrap();
+        st.on_keys(b"y");
+        assert_eq!(crate::procs::nice_of(pid), Some((n0 + crate::procs::RENICE_STEP).min(19)));
+        // any key but y cancels; Esc closes the menu
+        st.on_keys(b"X2n");
+        assert!(st.pv.kill_confirm.is_none() && st.pv.sig_menu.is_none());
+        st.on_keys(b"X");
+        assert!(st.pv.on_esc());
+        assert!(st.pv.sig_menu.is_none());
+        assert!(child.try_wait().unwrap().is_none(), "nothing was sent without y");
+        // SIGKILL: X, 2, y
+        st.on_keys(b"X2");
+        assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(libc::SIGKILL, "KILL"))));
+        st.on_keys(b"y");
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(st.status.contains("SIGKILL"), "{}", st.status);
+    }
+
+    #[test]
+    fn detail_card_shows_totals_inspector_and_prompts() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        st.draw(&mut s);
+        let me = std::process::id() as i32;
+        st.pv.rows[0].pid = me;
+        st.pv.rows[0].time = Some(83.5);
+        st.pv.selected_pid = Some(me);
+        st.pv.detail = true;
+        st.draw(&mut s);
+        let dump = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen_has(&s, "TIME+ 1:23.50"), "{}", dump(&s));
+        assert!(screen_has(&s, "fds ("), "{}", dump(&s));
+        assert!(hit_of(&st, Act::Key(b'X')).is_some());
+        st.on_keys(b"X");
+        st.draw(&mut s);
+        assert!(screen_has(&s, "1term 2kill"));
+        let k2 = hit_of(&st, Act::Key(b'2')).expect("menu entry hit");
+        assert!(click(&mut st, &mut s, k2.x, k2.y));
+        assert!(screen_has(&s, "SIGKILL"));
+        assert!(hit_of(&st, Act::Key(b'y')).is_some());
+        let n = hit_of(&st, Act::Key(b'n')).expect("cancel hit");
+        assert!(click(&mut st, &mut s, n.x, n.y));
+        assert!(st.pv.kill_confirm.is_none());
+        // a remote host: no inspector, no signal hit
+        st.hosts[0].addr = "gpu-box:7777".into();
+        st.draw(&mut s);
+        assert!(screen_has(&s, "local host only"));
+        assert!(hit_of(&st, Act::Key(b'X')).is_none());
+    }
+
+    #[test]
+    fn signals_are_refused_on_remote_hosts_and_per_core_toggles() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        st.pv.want_procs = true;
+        st.hosts[0].addr = "gpu-box:7777".into();
+        assert!(!st.is_local_host());
+        st.pv.selected_pid = Some(1001);
+        st.on_keys(b"X");
+        assert!(st.pv.sig_menu.is_none());
+        st.on_keys(b"K");
+        assert!(st.pv.kill_confirm.is_none());
+        assert!(st.status.contains("local-host only"));
+        let o0 = btheme::opts();
+        st.on_keys(b"C");
+        assert_eq!(btheme::opts().proc_per_core, !o0.proc_per_core);
+        st.on_keys(b"C");
+        assert_eq!(btheme::opts().proc_per_core, o0.proc_per_core);
     }
 }

@@ -145,7 +145,7 @@ would only run into the rate limit.
 | `q`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `R` |
 | `j`  | jobs        | i64 since (0 = live jobs only) | `J` |
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `R` (tier `job`) |
-| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy), u16 n | `P` |
+| `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
 | `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details) | `G` |
 
@@ -175,7 +175,7 @@ be ignored), then one row per process, tab-separated, sorted by the key
 
 ```
 sort=cpu                       the key actually used (an unsupported key falls back to cpu)
-keys=cpu,mem,disk,energy       sort keys this host supports (net only where per-process
+keys=cpu,mem,disk,energy,time  sort keys this host supports (net only where per-process
                                network counters exist: macOS with nettop)
 energy=est|measured            measured: macOS per-process energy (rusage ri_energy_nj);
                                est: Linux, CPU-time share × CPU package power (RAPL/APU)
@@ -190,10 +190,19 @@ e12span=3600                   macOS: seconds the e12 column covers (the daemon'
                                no ledger yet)
 
 pid  user  cpu%  mem_bytes  read_B/s  write_B/s  rx_B/s  tx_B/s  watts  name  args
-ppid  state  threads  gpu%  e12_J  sleep
+ppid  state  threads  time_s  read_total  write_total  rx_total  tx_total  gpu%  e12_J  sleep
 ```
 
-The last three columns are macOS only (`-` elsewhere and from older
+The second line continues the same row (one line per process on the wire).
+`time_s` is cumulative CPU time (user + system, seconds, TIME+);
+`read_total`/`write_total` are cumulative disk bytes (`-` where the rate is
+not readable either), `rx_total`/`tx_total` cumulative network bytes of the
+open sockets (macOS nettop, only while sorting by network). Daemons that send
+`time_s` list `time` in `keys=` and in the info's `procs=`, and accept it as
+sort key 5 (`p` key byte); older daemons answer key 5 with `sort=cpu`.
+Clients of older daemons see these columns missing and treat them as `-`.
+
+The last three columns (`gpu%`, `e12_J`, `sleep`) are macOS only (`-` elsewhere and from older
 daemons):
 
 - `gpu%`: share of wall time the GPU ran this process's work over the scan
