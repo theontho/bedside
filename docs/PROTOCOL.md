@@ -371,6 +371,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `mem.comp` | MiB | 1 | macOS compressor; on Linux the compressed size is `zram.mem` |
 | `mem.comp.orig` | MiB | 1 | macOS: what the compressor holds, uncompressed (`total_uncompressed_pages_in_compressor`); the Linux analogue is `zram.orig` |
 | `mem.press` | | 1 | macOS memory-pressure level: 1 normal, 2 warn, 4 critical (`kern.memorystatus_vm_pressure_level`) |
+| `mem.press.pct` | % | 1 | macOS memory-pressure percentage: `100 − kern.memorystatus_level` (0–100, matching Activity Monitor) |
 | `mem.dcmp` | /s | 1 | macOS decompressions per second; 2 significant digits |
 | `swap.total`, `swap.used` | MiB | 1 | |
 | `swap.in`, `swap.out`, `majflt` | pages/s | 1 | 2 significant digits; macOS `majflt` = page-ins |

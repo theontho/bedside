@@ -38,6 +38,8 @@ pub struct Tail {
     pub gone: bool,
     /// (time, tokens) of recent events, for tokens per minute (not persisted)
     pub recent: Vec<(i64, u64)>,
+    /// per-minute token totals over the last hour (minute, tokens; not persisted)
+    pub spark: Vec<(i64, u64)>,
 }
 
 impl Tail {

@@ -1724,10 +1724,10 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
         && !bare()
     {
         border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {pm:.0}% stalled · io {:.0}% ", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), warn_st());
-    } else if let Some(lv) = super::mem_press_word(d.get("mem.press"))
+    } else if let Some((lbl, warn)) = super::mem_press_label(d.get("mem.press.pct"), d.get("mem.press"))
         && !bare()
     {
-        border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {lv} "), warn_st());
+        border_text(s, r, 2, r.h - 1, &sf!(64, " memory pressure {lbl} "), if warn { warn_st() } else { gtext() });
     }
     let Some(total) = d.get("mem.total") else {
         in_.text(s, 0, 0, "no memory data", PLAIN);

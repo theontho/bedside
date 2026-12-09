@@ -99,9 +99,10 @@ every 30 s):
 - CPU per core with efficiency/performance cluster averages, the busiest
   core and the cores at or above 80 %; 1/5/15-minute load.
 - Memory as Activity Monitor computes it, split into app, wired, compressed,
-  cached files and free, and swap; the memory-pressure level (`mem.press`:
-  1 normal, 2 warn, 4 critical), decompressions per second and what the
-  compressor holds uncompressed.
+  cached files and free, and swap; the memory-pressure percentage
+  (`mem.press.pct`, 0–100 as Activity Monitor shows) and jetsam band
+  (`mem.press`: 1 normal, 2 warn, 4 critical), decompressions per second and
+  what the compressor holds uncompressed.
 - Wi-Fi, Ethernet and Tailscale traffic, separately, with totals since boot.
 - Every physical disk, including external drives attached later (looked
   for every 60 s); disk images are skipped.
@@ -518,7 +519,7 @@ tokens = "~/.config/vitals/tokens"   # client tokens (vitals token add NAME), mo
 [thresholds]                  # summary's "% time above"; names or globs, first match wins
 cpu = 90                      # (an exact name before any glob); unset series keep the
 "t.cpu" = 85                  # built-in defaults: cpu 90, cpu.max 95, t.cpu 85,
-"g*.t" = 80                   # mem.press 1, gN.t 80, gN.u 90, psi.mem 10, psi.io 20,
+"g*.t" = 80                   # mem.press 1, mem.press.pct 50, gN.t 80, gN.u 90, psi.mem 10, psi.io 20,
 "d.*.u" = "off"               # d.<d>.u 90; "off" (or false) turns one off
 
 [hosts]                       # for the TUI (tab / fleet) and --host; port 7777 if none

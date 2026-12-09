@@ -114,6 +114,9 @@ pub fn unit_of(name: &str) -> Unit {
         return Unit::Pct;
     }
     // counts and levels whose prefix would otherwise make them % or MiB
+    if name == "mem.press.pct" {
+        return Unit::Pct;
+    }
     if name == "cpu.nbusy" || name == "mem.press" || name == "mem.dcmp" {
         return Unit::Count;
     }
@@ -180,8 +183,9 @@ pub fn default_threshold(name: &str) -> Option<f64> {
         // one core saturated (single-thread bound) while the average looks fine
         "cpu.max" => Some(95.0),
         "t.cpu" => Some(85.0),
-        // macOS memory pressure: 2 = warn, 4 = critical
+        // macOS memory pressure: band 2 = warn / 4 = critical; percentage leaves normal near 50%
         "mem.press" => Some(1.0),
+        "mem.press.pct" => Some(50.0),
         _ if gpu && name.ends_with(".t") => Some(80.0),
         _ if gpu && name.ends_with(".u") => Some(90.0),
         _ if name.starts_with("psi.mem") => Some(10.0),
@@ -328,6 +332,9 @@ mod tests {
         assert_eq!(unit_of("ses.claude"), Unit::Count);
         assert_eq!(unit_suffix(unit_of("stall.cpu")), "ms/s");
         assert_eq!(unit_of("mem.press"), Unit::Count);
+        assert_eq!(unit_of("mem.press.pct"), Unit::Pct);
+        assert_eq!(default_threshold("mem.press"), Some(1.0));
+        assert_eq!(default_threshold("mem.press.pct"), Some(50.0));
         assert_eq!(unit_of("mem.dcmp"), Unit::Count);
         assert_eq!(unit_of("mem.comp.orig"), Unit::Mib);
         assert_eq!(unit_of("p.in"), Unit::Watts);

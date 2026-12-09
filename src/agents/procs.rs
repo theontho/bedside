@@ -34,6 +34,8 @@ pub struct Agent {
     pub cpu_ns: u64,
     pub rss: u64,
     pub nprocs: u32,
+    /// PIDs in this agent's process tree (for linking agent-coord leases).
+    pub pids: Vec<i32>,
 }
 
 /// Agent kind from a process name, or (for script runtimes) from the
@@ -384,10 +386,15 @@ pub fn scan() -> Vec<Agent> {
         .into_iter()
         .map(|(i, k)| {
             let mut a = Agent { kind: Some(k), pid: table[i].pid, start: table[i].start, cwd: cwd(table[i].pid), ..Agent::default() };
-            for m in tree_with(&table, &kids, i) {
+            let members = tree_with(&table, &kids, i);
+            a.pids.reserve(members.len().min(256));
+            for m in members {
                 if let Some((c, r)) = usage.read(&table[m]) {
                     a.cpu_ns += c;
                     a.rss += r;
+                }
+                if a.pids.len() < 256 {
+                    a.pids.push(table[m].pid);
                 }
                 a.nprocs += 1;
             }

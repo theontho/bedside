@@ -54,8 +54,8 @@ enum Press {
     None,
 }
 
-const FIXED: [&str; 11] =
-    ["cpu", "cpu.max", "cpu.nbusy", "cpu.usr", "cpu.sys", "cpu.iow", "load1", "mem.avail", "swap.used", "t.cpu", "mem.press"];
+const FIXED: [&str; 12] =
+    ["cpu", "cpu.max", "cpu.nbusy", "cpu.usr", "cpu.sys", "cpu.iow", "load1", "mem.avail", "swap.used", "t.cpu", "mem.press", "mem.press.pct"];
 
 impl Cols {
     /// `kind_of(if)` is the interface kind from the daemon's info
@@ -88,7 +88,7 @@ impl Cols {
         let power = ["p.wall", "p.sys", "p.pkg", "p.apu"].into_iter().find(|p| has(p)).map(str::to_string);
         let press = if has("stall.mem") {
             Press::Stall
-        } else if has("mem.press") {
+        } else if has("mem.press.pct") || has("mem.press") {
             Press::Level
         } else {
             Press::None
@@ -189,6 +189,7 @@ impl Cols {
                 get("swap.used"),
                 get("t.cpu"),
                 get("mem.press"),
+                get("mem.press.pct"),
             ],
             stall,
             sum_names(&self.disk_r),
@@ -217,7 +218,7 @@ impl Cols {
             }
             any.then_some(acc)
         };
-        let fixed = [at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7), at(8), at(9), at(10)];
+        let fixed = [at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7), at(8), at(9), at(10), at(11)];
         let stall = self.idx_stall.map(|(m, i)| (at(m), at(i)));
         let gpu = self.idx_gpu.map(|[w, tc, u]| [at(w), at(tc), at(u)]);
         self.write_row(
@@ -240,7 +241,7 @@ impl Cols {
     fn write_row(
         &self,
         tm: &sys::Tm,
-        fixed: [Option<f64>; 11],
+        fixed: [Option<f64>; 12],
         stall: Option<(Option<f64>, Option<f64>)>,
         disk_r: Option<f64>,
         disk_w: Option<f64>,
@@ -297,15 +298,22 @@ impl Cols {
                 cell.push('/');
                 push_num(cell, si, 0);
             }
-            Press::Level => match fixed[10].map(|v| v as i64) {
-                Some(1) => cell.push_str("normal"),
-                Some(2) => cell.push_str("warn"),
-                Some(4) => cell.push_str("critical"),
-                Some(v) => {
-                    let _ = write!(cell, "{v}");
+            Press::Level => {
+                if let Some(pct) = fixed[11] {
+                    push_num(cell, Some(pct), 0);
+                    cell.push('%');
+                } else {
+                    match fixed[10].map(|v| v as i64) {
+                        Some(1) => cell.push_str("normal"),
+                        Some(2) => cell.push_str("warn"),
+                        Some(4) => cell.push_str("critical"),
+                        Some(v) => {
+                            let _ = write!(cell, "{v}");
+                        }
+                        None => cell.push('-'),
+                    }
                 }
-                None => cell.push('-'),
-            },
+            }
             Press::None => {}
         }
         push_col(out, 10, cell);
@@ -588,6 +596,16 @@ mod tests {
         let row = c.row(0, &get);
         assert!(row.contains("       warn         2.0/-  "), "{row}");
         assert!(row.ends_with("     14       1/-/12"), "{row}");
+        // when mem.press.pct is present, show prints the 0-100 percentage
+        let all_pct = names(&["cpu", "mem.press", "mem.press.pct"]);
+        let cp = Cols::new(&all_pct, &|_| None);
+        assert_eq!(cp.press, Press::Level);
+        let row_pct = cp.row(0, &|n| match n {
+            "mem.press" => Some(1.0),
+            "mem.press.pct" => Some(25.0),
+            _ => None,
+        });
+        assert!(row_pct.contains("        25% "), "{row_pct}");
         // imported host-telemetry disks (reads and writes together)
         let c = Cols::new(&names(&["cpu", "d.disk8.io"]), &|_| None);
         let row = c.row(0, &|n| (n == "d.disk8.io").then_some(2048.0));

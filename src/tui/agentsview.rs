@@ -5,11 +5,55 @@
 //! 2 s. Columns are dropped as the window narrows; at privacy 1 and above
 //! repositories and titles are not shown (and not asked for).
 use super::term::{Color, Screen, Style};
-use super::{BLOCKS, SBuf, human, privacy, sf, ulen, zf};
+use super::{BLOCKS, Mode, SBuf, Tracks, human, privacy, sf, ulen, zf};
 use crate::agents::report::{age, count, money, repo_label, short_model};
 use crate::json::{self, Value};
 use crate::proto::{self, Conn};
 use crate::sys;
+
+/// Zoom window context passed from `State` so the agents view's header and
+/// per-session token-rate sparklines follow `+`/`-` zoom and `←`/`→` scroll.
+#[derive(Clone, Copy)]
+pub struct Zoom<'a> {
+    pub mode: Mode,
+    pub offset: i64,
+    pub tracks: Option<(&'a Tracks, usize)>,
+}
+
+impl Default for Zoom<'_> {
+    fn default() -> Self {
+        Zoom { mode: Mode::Live, offset: 0, tracks: None }
+    }
+}
+
+/// Resample `src` into `w` buckets (max per bucket, or nearest when upsampling)
+/// and draw a 1-row block sparkline at `(x, y)`.
+fn draw_spark_row(s: &mut Screen, x: usize, y: usize, w: usize, src: &[f64], sty: Style) {
+    if w == 0 || src.is_empty() {
+        return;
+    }
+    let mut vals = [0.0f64; 64];
+    let n = w.min(vals.len());
+    let mut top = 1.0f64;
+    for (i, slot) in vals[..n].iter_mut().enumerate() {
+        let lo = i * src.len() / n;
+        let hi = ((i + 1) * src.len() / n).max(lo + 1).min(src.len());
+        let mut m = 0.0f64;
+        for &v in &src[lo..hi] {
+            if v.is_finite() && v > m {
+                m = v;
+            }
+        }
+        *slot = m;
+        if m > top {
+            top = m;
+        }
+    }
+    for (i, &v) in vals[..n].iter().enumerate() {
+        let lvl = if v > 0.0 { ((v / top * 8.0).round() as usize).clamp(1, 8) } else { 0 };
+        s.put(x + i, y, BLOCKS[lvl], sty);
+    }
+}
 
 const MAX_ROWS: usize = 64;
 
@@ -48,6 +92,10 @@ struct Row {
     tok: f64,
     cost: Option<f64>,
     subs: f64,
+    spark: Vec<f64>,
+    jobs: Vec<String>,
+    jobs_cpu_h: f64,
+    jobs_mem_peak: f64,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -156,6 +204,10 @@ impl View {
                 tok: o.num_of("tok").unwrap_or(0.0),
                 cost: o.num_of("cost"),
                 subs: o.num_of("subagents").unwrap_or(0.0),
+                spark: o.get("spark").and_then(Value::as_arr).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default(),
+                jobs: o.get("jobs").and_then(Value::as_arr).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                jobs_cpu_h: o.num_of("jobs_cpu_h").unwrap_or(0.0),
+                jobs_mem_peak: o.num_of("jobs_mem_peak").unwrap_or(0.0),
             })
             .collect();
         self.today = arr("today")
@@ -176,7 +228,7 @@ impl View {
 
     /// `supported`: None while the host's info is unknown, Some(false) when
     /// its daemon does not answer `g`.
-    pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, supported: Option<bool>) {
+    pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, supported: Option<bool>, zm: &Zoom<'_>) {
         let w = s.w;
         if w == 0 || s.h == 0 {
             return;
@@ -202,17 +254,31 @@ impl View {
             }
             return;
         }
-        // the last hour's tokens per minute, right of the title
-        let sw = self.spark.len().min(w.saturating_sub(tx + 12) / 2).min(60);
+        // top-right tokens/min sparkline: live 60m spark, or zoomed tok.* series
+        let zoomed_hist = zm.mode != Mode::Live && !(zm.mode == Mode::H1 && zm.offset == 0);
+        let hdr_zoom: Option<Vec<f64>> = if zm.mode != Mode::Live {
+            zm.tracks.and_then(|(tr, zn)| tr.tok_zoom(None, zn)).map(|v| v.into_iter().map(f64::from).collect())
+        } else {
+            None
+        };
+        let hdr_src: &[f64] = hdr_zoom.as_deref().unwrap_or(&self.spark);
+        let max_sw = w.saturating_sub(tx + 14) / 2;
+        let sw = if hdr_zoom.is_some() && !hdr_src.is_empty() { max_sw.min(60) } else { hdr_src.len().min(max_sw).min(60) };
         if sw >= 8 {
-            let tail = &self.spark[self.spark.len() - sw..];
-            let top = tail.iter().fold(1.0f64, |m, &x| m.max(x));
-            let label = sf!(24, "{}/min ", count(*tail.last().unwrap_or(&0.0)));
-            let x0 = w - sw - ulen(&label);
-            s.text(x0, 0, &label, Style::DIM, ulen(&label));
-            for (i, &x) in tail.iter().enumerate() {
-                let lvl = if x > 0.0 { ((x / top * 8.0).round() as usize).clamp(1, 8) } else { 0 };
-                s.put(w - sw + i, 0, BLOCKS[lvl], Style::fg(Color::Cyan));
+            let label = if zm.mode != Mode::Live {
+                if zm.offset > 0 {
+                    sf!(28, "{} -{}h ", zm.mode.name(), zm.offset.div_euclid(3600))
+                } else {
+                    sf!(28, "{} {}/m ", zm.mode.name(), count(*hdr_src.last().unwrap_or(&0.0)))
+                }
+            } else {
+                sf!(28, "{}/min ", count(*hdr_src.last().unwrap_or(&0.0)))
+            };
+            let x0 = w.saturating_sub(sw + ulen(&label));
+            if x0 > tx + 1 {
+                s.text(x0, 0, &label, Style::DIM, ulen(&label));
+                let slice = if hdr_zoom.is_some() { hdr_src } else { &hdr_src[hdr_src.len() - sw..] };
+                draw_spark_row(s, w - sw, 0, sw, slice, Style::fg(Color::Cyan));
             }
         }
         let foot_y = s.h - 1;
@@ -224,13 +290,25 @@ impl View {
             y += 1;
         }
         let hide = privacy() >= 1;
-        // columns: (title, width, right aligned); dropped from the end of
-        // this priority list as the window narrows; repo takes the rest
-        let cols: [(&str, usize); 8] = [("state", 8), ("tok/min", 8), ("tokens", 8), ("cpu%", 5), ("cost", 8), ("age", 6), ("rss", 6), ("model", 14)];
+        let has_jobs = self.rows.iter().any(|r| !r.jobs.is_empty());
+        // columns: (title, width); dropped from the end of this priority list
+        // as the window narrows; repo takes the rest
+        let cols: [(&str, usize); 10] = [
+            ("state", 8),
+            ("tok/min", 8),
+            ("graph", 12),
+            ("tokens", 8),
+            ("cpu%", 5),
+            ("cost", 8),
+            ("jobs", if has_jobs { 18 } else { 0 }),
+            ("age", 6),
+            ("rss", 6),
+            ("model", 14),
+        ];
         let kind_w = 8;
         let min_repo = 10;
         let mut used = kind_w + min_repo;
-        let mut on = [false; 8];
+        let mut on = [false; 10];
         for (i, (_, cw)) in cols.iter().enumerate() {
             if *cw > 0 && used + cw < w {
                 on[i] = true;
@@ -251,7 +329,7 @@ impl View {
             x += repo_w;
             for (i, (name, cw)) in cols.iter().enumerate() {
                 if on[i] {
-                    let left = *name == "state" || *name == "model";
+                    let left = *name == "state" || *name == "model" || *name == "graph";
                     s.text(if left { x + 1 } else { x + 1 + cw - name.len().min(*cw) }, y, name, Style::DIM, *cw);
                     x += cw + 1;
                 }
@@ -292,12 +370,41 @@ impl View {
                 if !on[i] {
                     continue;
                 }
+                if *name == "graph" {
+                    let kind_z: Option<Vec<f64>> = if zoomed_hist {
+                        zm.tracks.and_then(|(tr, zn)| tr.tok_zoom(Some(&r.kind), zn)).map(|v| v.into_iter().map(f64::from).collect())
+                    } else {
+                        None
+                    };
+                    if let Some(kz) = kind_z.as_deref() {
+                        draw_spark_row(s, x + 1, y, *cw, kz, Style::fg(Color::Cyan));
+                    } else if !r.spark.is_empty() {
+                        draw_spark_row(s, x + 1, y, *cw, &r.spark, Style::fg(Color::Cyan));
+                    } else if r.tok_min > 0.0 {
+                        // older daemon without per-session spark: light up the last cell
+                        s.put(x + *cw, y, BLOCKS[4], Style::fg(Color::Cyan));
+                    }
+                    x += cw + 1;
+                    continue;
+                }
                 let (txt, sty): (SBuf<32>, Style) = match *name {
                     "state" => (sf!(32, "{}", r.state), st),
                     "tok/min" => (sf!(32, "{}", count(r.tok_min)), if r.tok_min > 0.0 { Style::fg(Color::Cyan) } else { Style::DIM }),
                     "tokens" => (sf!(32, "{}", count(r.tok)), Style::PLAIN),
                     "cpu%" => (r.cpu.map_or(sf!(32, "-"), |c| sf!(32, "{:.0}", zf(c))), super::pct_color(r.cpu)),
                     "cost" => (sf!(32, "{}", money(r.cost)), Style::fg(Color::Yellow)),
+                    "jobs" => {
+                        if r.jobs.is_empty() {
+                            (sf!(32, "-"), Style::DIM)
+                        } else {
+                            let tag = if r.jobs.len() == 1 {
+                                sf!(32, "{} {:.1}h {}", r.jobs[0], zf(r.jobs_cpu_h), human(r.jobs_mem_peak, ""))
+                            } else {
+                                sf!(32, "{}j {:.1}h {}", r.jobs.len(), zf(r.jobs_cpu_h), human(r.jobs_mem_peak, ""))
+                            };
+                            (tag, Style::fg(Color::Cyan))
+                        }
+                    }
                     "age" => (if r.start > 0 { sf!(32, "{}", age(self.now - r.start)) } else { sf!(32, "-") }, Style::DIM),
                     "rss" => (r.rss.map_or(sf!(32, "-"), |m| sf!(32, "{}", &*human(m, ""))), Style::PLAIN),
                     "model" => (sf!(32, "{}", r.model), Style::DIM),
@@ -332,7 +439,7 @@ impl View {
                 x += s.text(x, y, &t, super::pct_color(Some(*pct)), w.saturating_sub(x));
             }
         }
-        let foot = sf!(160, "a back · q quits · sort {} (t tok/min c cpu m mem n recent) · cost: logged or estimated", self.sort.name());
+        let foot = sf!(160, "a back · q quits · {} · +/- zoom · sort {} (t tok/min c cpu m mem n recent)", zm.mode.name(), self.sort.name());
         s.text(0, foot_y, &foot, Style::DIM, w);
     }
 }
@@ -342,7 +449,7 @@ mod tests {
     use super::*;
 
     const ANSWER: &[u8] = br#"{"t":1796724000,"details":true,"kinds":["claude","codex"],
-      "live":[{"kind":"claude","pid":42,"state":"working","model":"claude-opus-5-5","session":"s1","cwd":"/w/proj","repo":"/w/proj","worktree":"wt-a","title":"Made-up title","start":1796720000,"last":1796723990,"subagents":2,"procs":3,"cpu":12.5,"rss":314572800,"tok_min":4500,"in":10,"out":20,"cache_r":3000,"cache_w":40,"reason":0,"tok":3070,"cost":1.25},
+      "live":[{"kind":"claude","pid":42,"state":"working","model":"claude-opus-5-5","session":"s1","cwd":"/w/proj","repo":"/w/proj","worktree":"wt-a","title":"Made-up title","start":1796720000,"last":1796723990,"subagents":2,"procs":3,"cpu":12.5,"rss":314572800,"tok_min":4500,"in":10,"out":20,"cache_r":3000,"cache_w":40,"reason":0,"tok":3070,"cost":1.25,"spark":[0,0,100,400,1200,4500]},
               {"kind":"codex","pid":0,"state":"recent","model":"gpt-x","start":0,"last":1796723000,"subagents":0,"procs":0,"cpu":null,"rss":null,"tok_min":0,"tok":99,"cost":null}],
       "today":[{"kind":"claude","in":1,"out":2,"cache_r":3,"cache_w":4,"reason":0,"tok":10,"cost":0.5,"reqs":1,"sessions":1,"active_min":1}],
       "limits":[{"kind":"codex","name":"5h","used_pct":91.0,"resets_at":0,"ts":0}],
@@ -360,7 +467,7 @@ mod tests {
         assert_eq!(v.rows[0].kind, "claude", "busiest first");
         let mut s = Screen::default();
         s.resize(140, 12);
-        v.draw(&mut s, "box", true, Some(true));
+        v.draw(&mut s, "box", true, Some(true), &Zoom::default());
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
         assert!(row(&s, 0).starts_with("box · agents"), "{all}");
         assert!(all.contains("sessions 2 · working 1"), "{all}");
@@ -368,13 +475,37 @@ mod tests {
         assert!(all.contains("4.5k"), "{all}");
         assert!(all.contains("$1.25"), "{all}");
         assert!(all.contains("codex 5h 91%"), "{all}");
+        // per-session sparkline drawn in the graph column
+        assert!(row(&s, 3).contains('█'), "missing per-session sparkline: {}", row(&s, 3));
         assert!(row(&s, 11).starts_with("a back"), "{all}");
         set_privacy_for_test(1);
         s.clear();
-        v.draw(&mut s, "box", true, Some(true));
+        v.draw(&mut s, "box", true, Some(true), &Zoom::default());
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
         set_privacy_for_test(0);
         assert!(!all.contains("proj") && !all.contains("Made-up"), "{all}");
+        // zoomed mode: draws zoomed tok.* series for header and per-kind rows
+        let mut tr = Tracks::default();
+        let names = vec!["tok.in".into(), "tok.claude.in".into(), "tok.codex.in".into()];
+        tr.sync(&names);
+        tr.z[0] = vec![100.0, 200.0, 400.0, 800.0];
+        tr.z[1] = vec![50.0, 100.0, 200.0, 400.0];
+        tr.z[2] = vec![10.0, 20.0, 30.0, 40.0];
+        s.clear();
+        v.draw(&mut s, "box", true, Some(true), &Zoom { mode: Mode::D1, offset: 0, tracks: Some((&tr, 4)) });
+        assert!(row(&s, 0).contains("1d "), "{}", row(&s, 0));
+        assert!(row(&s, 4).contains('█'), "zoomed codex row missing sparkline: {}", row(&s, 4));
+        // linked jobs column appears when a session owns agent-coord leases
+        let mut vj = View::default();
+        vj.on_agents(
+            br#"{"t":1796724000,"details":true,"kinds":["claude"],
+              "live":[{"kind":"claude","pid":42,"state":"working","model":"claude-opus-5-5","session":"s1","repo":"/w/proj","worktree":"wt-a","start":1796720000,"last":1796723990,"tok_min":4500,"tok":3070,"cost":1.25,"jobs":["L42"],"jobs_cpu_h":0.5,"jobs_mem_peak":1073741824}],
+              "today":[],"limits":[],"spark":[],"days":[]}"#,
+        );
+        s.clear();
+        vj.draw(&mut s, "box", true, Some(true), &Zoom::default());
+        assert!(row(&s, 2).contains("jobs"), "{}", row(&s, 2));
+        assert!(row(&s, 3).contains("L42 0.5h 1.0G"), "{}", row(&s, 3));
         // sort keys
         assert!(v.on_key(b'n'));
         assert_eq!(v.rows[0].kind, "claude");
@@ -395,19 +526,19 @@ mod tests {
             for h in [1usize, 2, 3, 5, 8, 13, 30] {
                 let mut s = Screen::default();
                 s.resize(w, h);
-                v.draw(&mut s, "a-host-name", true, Some(true));
+                v.draw(&mut s, "a-host-name", true, Some(true), &Zoom::default());
                 assert_eq!(s.clipped, 0, "{w}x{h}");
             }
         }
         let mut s = Screen::default();
         s.resize(90, 6);
-        View::default().draw(&mut s, "h", true, Some(false));
+        View::default().draw(&mut s, "h", true, Some(false), &Zoom::default());
         assert!(row(&s, 2).contains("does not track coding agents"));
         s.clear();
-        View::default().draw(&mut s, "h", false, None);
+        View::default().draw(&mut s, "h", false, None, &Zoom::default());
         assert!(row(&s, 2).contains("need a daemon"));
         s.clear();
-        View::default().draw(&mut s, "h", true, Some(true));
+        View::default().draw(&mut s, "h", true, Some(true), &Zoom::default());
         assert!(row(&s, 2).contains("loading"));
     }
 }

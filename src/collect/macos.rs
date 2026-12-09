@@ -123,6 +123,7 @@ struct Ids {
     cmax: u32,
     cbusy: u32,
     mpress: u32,
+    mpress_pct: u32,
     dcmp: u32,
     mcorig: u32,
 }
@@ -334,6 +335,7 @@ impl Mac {
             mpress: 0,
             dcmp: 0,
             mcorig: 0,
+            mpress_pct: 0,
         };
         let mut id = id;
         id.power[4] = reg.add("m0.u", 1);
@@ -347,6 +349,7 @@ impl Mac {
         id.mpress = reg.add("mem.press", 1);
         id.dcmp = reg.add("mem.dcmp", 1);
         id.mcorig = reg.add("mem.comp.orig", 1);
+        id.mpress_pct = reg.add("mem.press.pct", 1);
         let k = Keys {
             stats: d::cfstr("Statistics"),
             bytes_r: d::cfstr("Bytes (Read)"),
@@ -893,6 +896,9 @@ impl Mac {
         if let Some(l) = d::sysctl_int::<c_int>("kern.memorystatus_vm_pressure_level").and_then(pressure_level) {
             s.set(self.id.mpress, l);
         }
+        if let Some(p) = d::sysctl_int::<c_int>("kern.memorystatus_level").and_then(pressure_pct) {
+            s.set(self.id.mpress_pct, p);
+        }
         if let Some(xs) = d::sysctl_int::<d::XswUsage>("vm.swapusage") {
             s.set(self.id.swtotal, (xs.total >> 20) as i64);
             s.set(self.id.swused, (xs.used >> 20) as i64);
@@ -1405,6 +1411,12 @@ fn pressure_level(v: c_int) -> Option<i64> {
     matches!(v, 1 | 2 | 4).then_some(v as i64)
 }
 
+/// `kern.memorystatus_level` is the 0–100 system-wide memory free percentage;
+/// Activity Monitor and iStat Menus graph `100 - level` as memory pressure %.
+fn pressure_pct(free_level: c_int) -> Option<i64> {
+    (0..=100).contains(&free_level).then_some((100 - free_level) as i64)
+}
+
 /// A PowerTelemetryData milliwatt field as watts (negative = not a reading).
 fn telemetry_watts(mw: Option<i64>) -> Option<f64> {
     mw.filter(|&v| v >= 0).map(|v| v as f64 / 1000.0)
@@ -1603,6 +1615,7 @@ mod tests {
         assert!(get("cpu.max").is_some_and(|v| (0..=1000).contains(&v)));
         assert!(get("cpu.nbusy").is_some());
         assert!(matches!(get("mem.press"), Some(1 | 2 | 4)));
+        assert!(get("mem.press.pct").is_some_and(|v| (0..=100).contains(&v)));
         assert!(get("mem.dcmp").is_some() && get("mem.comp.orig").is_some());
     }
 
@@ -1613,6 +1626,11 @@ mod tests {
         assert_eq!(pressure_level(4), Some(4));
         assert_eq!(pressure_level(0), None);
         assert_eq!(pressure_level(3), None);
+        assert_eq!(pressure_pct(100), Some(0));
+        assert_eq!(pressure_pct(75), Some(25));
+        assert_eq!(pressure_pct(0), Some(100));
+        assert_eq!(pressure_pct(-1), None);
+        assert_eq!(pressure_pct(101), None);
         assert_eq!(telemetry_watts(Some(61_234)), Some(61.234));
         assert_eq!(telemetry_watts(Some(0)), Some(0.0), "on battery");
         assert_eq!(telemetry_watts(Some(-1)), None);

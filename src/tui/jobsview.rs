@@ -14,6 +14,8 @@ struct Row {
     lease: String,
     label: String,
     who: String,
+    agent_kind: String,
+    agent_session: String,
     wall: f64,
     res_cores: f64,
     res_mem: f64, // bytes (agent-coord "mem")
@@ -38,6 +40,8 @@ impl Row {
             lease: o.str_of("lease").into(),
             label: o.str_of("label").into(),
             who: o.str_of("as").into(),
+            agent_kind: o.str_of("agent_kind").into(),
+            agent_session: o.str_of("agent_session").into(),
             wall: n("wall"),
             res_cores: n("res_cores"),
             res_mem: n("res_mem"),
@@ -217,8 +221,16 @@ impl View {
                 break;
             }
             s.text(0, y, r.name(), Style::BOLD, name_w);
-            let x = name_w + 1;
-            s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", r.who, r.lease)), Style::DIM, w.saturating_sub(x));
+            let mut x = name_w + 1;
+            x += s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", r.who, r.lease)), Style::DIM, w.saturating_sub(x));
+            if !r.agent_kind.is_empty() && x + 4 < w {
+                let tag = if !r.agent_session.is_empty() && super::privacy() == 0 {
+                    sf!(48, " · {} {}", r.agent_kind, super::cut(&r.agent_session, 8))
+                } else {
+                    sf!(48, " · {}", r.agent_kind)
+                };
+                s.text(x, y, &tag, Style::fg(Color::Cyan), w.saturating_sub(x));
+            }
             let wall = dur(r.wall);
             if w > wall.len() {
                 s.text(w - wall.len(), y, &wall, Style::DIM, wall.len());
@@ -301,7 +313,7 @@ mod tests {
     fn parse_and_draw_jobs() {
         let mut v = View::default();
         v.on_jobs(
-            br#"{"live":[{"lease":"L1","label":"build","as":"agent-a","wall":75,"res_cores":4,"res_mem":4294967296,
+            br#"{"live":[{"lease":"L1","label":"build","as":"agent-a","agent_kind":"claude","agent_session":"sess123456","wall":75,"res_cores":4,"res_mem":4294967296,
                  "now":{"cpu":3.5,"mem":1024,"w":42.5},"e_wh":1.25,"spark":[1,2,3,null,4]},
                  {"lease":"L2","label":"","as":"b","now":{"w":90}}],
                "done":[{"lease":"D1","label":"old","end":100,"wall":4000,"cores_avg":1,"res_cores":2,"cores_p95":3},
@@ -318,6 +330,7 @@ mod tests {
         let row = |y: usize| s.back[y * 100..(y + 1) * 100].iter().map(|c| c.ch).collect::<String>();
         assert!(row(0).starts_with("box · jobs"));
         assert!(row(1).contains(" running 2 "));
+        assert!(row(4).contains("claude sess1234"), "{}", row(4));
         assert!(row(5).contains("CPU  3.50/4.0"), "{}", row(5));
         assert!(row(6).contains(" ended in 24h: 2 "));
         assert!(row(11).starts_with("j back"));
