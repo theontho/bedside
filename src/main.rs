@@ -159,8 +159,6 @@ fn main() {
         }
         return;
     }
-    // bedside was called vitals: move its default folders over, once
-    config::migrate_legacy(args.opt("--config").is_none(), args.opt("--data").is_none());
     let mut cfg = match config::load(args.opt("--config")) {
         Ok(c) => c,
         Err(e) => {

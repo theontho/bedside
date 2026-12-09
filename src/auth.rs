@@ -6,7 +6,7 @@
 //!   (`NAME SECRET`, the secret 64 hex digits = 256 bits), mode 0600.
 //! - A client asks for a challenge (`a`); the daemon answers `A` with its
 //!   mode and a fresh 32-byte nonce for this connection. The client answers
-//!   `h` with its name and `HMAC-SHA256(secret, nonce || "vitals-auth-v1")`;
+//!   `h` with its name and `HMAC-SHA256(secret, nonce || "bedside-auth-v1")`;
 //!   the daemon checks it in constant time and answers `K`, or `E` and closes.
 //! - No secret crosses the wire, and a response is good for one nonce, so
 //!   one seen on the network cannot be replayed on another connection.
@@ -25,7 +25,7 @@ pub const SECRET_LEN: usize = 32;
 pub const NONCE_LEN: usize = 32;
 pub const MAC_LEN: usize = 32;
 /// Appended to the nonce before the MAC, so a tag is bound to this use.
-pub const CONTEXT: &[u8] = b"vitals-auth-v1";
+pub const CONTEXT: &[u8] = b"bedside-auth-v1";
 /// Longest client name in a tokens file.
 pub const MAX_NAME: usize = 64;
 

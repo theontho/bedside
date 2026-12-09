@@ -1030,7 +1030,7 @@ impl Tracker {
         let cutoff = local_day(now - self.o.retention);
         self.days.retain(|(d, ..), _| *d >= cutoff);
         let mut s = String::with_capacity(self.files.len() * 320 + self.days.len() * 96 + 64);
-        s.push_str("vitals-agents 1\n");
+        s.push_str("bedside-agents 1\n");
         for f in &self.files {
             let Some(k) = f.kind else { continue };
             let p = f.path.to_string_lossy();
@@ -1359,7 +1359,7 @@ fn unq(s: &str) -> Option<String> {
 pub fn parse_state(text: &str) -> State {
     let mut st = State::default();
     let mut lines = text.lines();
-    if lines.next() != Some("vitals-agents 1") {
+    if lines.next() != Some("bedside-agents 1") {
         return st;
     }
     for line in lines {

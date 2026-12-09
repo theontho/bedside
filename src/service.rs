@@ -20,9 +20,6 @@ use std::process::Command;
 pub const UNIT: &str = "bedside.service";
 pub const LABEL: &str = "com.theontho.bedside";
 pub const HELPER_LABEL: &str = "com.theontho.bedside-helper";
-/// The service names bedside had as vitals: `enable` replaces them.
-const LEGACY_UNIT: &str = "vitals.service";
-const LEGACY_LABEL: &str = "com.theontho.vitals";
 const SYSTEMD_UNIT: &str = include_str!("../contrib/bedside.service");
 const PLIST: &str = include_str!("../contrib/com.theontho.bedside.plist");
 const HELPER_PLIST: &str = include_str!("../contrib/com.theontho.bedside-helper.plist");
@@ -32,8 +29,6 @@ enum Step {
     /// create the parent directory and write the file (if it differs)
     Write(PathBuf, String),
     Mkdir(PathBuf),
-    /// remove a file (a missing one is fine)
-    Remove(PathBuf),
     /// a command that must succeed
     Run(Vec<String>),
     /// a command whose failure is fine (unloading what is not loaded)
@@ -55,14 +50,6 @@ struct Env {
     uid: u32,
     /// systemd user unit directory
     unit_dir: PathBuf,
-    /// a service of the old name (vitals) is installed
-    legacy: bool,
-}
-
-impl Env {
-    fn legacy_plist(&self) -> String {
-        format!("{}/Library/LaunchAgents/{LEGACY_LABEL}.plist", self.home)
-    }
 }
 
 fn cmd(args: &[&str]) -> Vec<String> {
@@ -93,23 +80,7 @@ fn plan(env: &Env, verb: &str) -> Option<Vec<Step>> {
     let domain = format!("gui/{}", env.uid);
     let target = format!("{domain}/{LABEL}");
     let plist = format!("{}/Library/LaunchAgents/{LABEL}.plist", env.home);
-    // the old (vitals) service goes first: its daemon holds the data folder
-    let mut steps = Vec::new();
-    if env.legacy && verb == "enable" {
-        match env.os {
-            Os::Linux => {
-                steps.push(Step::Try(ctl(&["disable", "--now", LEGACY_UNIT])));
-                steps.push(Step::Remove(env.unit_dir.join(LEGACY_UNIT)));
-            }
-            Os::Mac => {
-                let old = format!("{domain}/{LEGACY_LABEL}");
-                steps.push(Step::Try(cmd(&["launchctl", "bootout", &old])));
-                steps.push(Step::WaitUnloaded(old));
-                steps.push(Step::Remove(env.legacy_plist().into()));
-            }
-        }
-    }
-    steps.extend(match (env.os, verb) {
+    Some(match (env.os, verb) {
         (Os::Linux, "enable") => vec![
             Step::Write(env.unit_dir.join(UNIT), render_unit(&env.bin)),
             Step::Run(ctl(&["daemon-reload"])),
@@ -129,15 +100,13 @@ fn plan(env: &Env, verb: &str) -> Option<Vec<Step>> {
         ],
         (Os::Mac, "disable") => vec![Step::Run(cmd(&["launchctl", "disable", &target])), Step::Try(cmd(&["launchctl", "bootout", &target]))],
         _ => return None,
-    });
-    Some(steps)
+    })
 }
 
 fn describe(s: &Step) -> String {
     match s {
         Step::Write(p, _) => format!("write {}", p.display()),
         Step::Mkdir(p) => format!("mkdir -p {}", p.display()),
-        Step::Remove(p) => format!("rm -f {}", p.display()),
         Step::Run(a) => a.join(" "),
         Step::Try(a) => format!("{} (may fail)", a.join(" ")),
         Step::WaitUnloaded(t) => format!("wait until {t} is unloaded"),
@@ -152,11 +121,6 @@ fn execute(steps: &[Step]) -> io::Result<()> {
     for s in steps {
         match s {
             Step::Mkdir(p) => sys::mkdirp(p)?,
-            Step::Remove(p) => match std::fs::remove_file(p) {
-                Ok(()) => println!("removed {}", p.display()),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
-            },
             Step::Write(p, text) => {
                 if let Some(dir) = p.parent() {
                     sys::mkdirp(dir)?;
@@ -242,19 +206,13 @@ fn this_env() -> io::Result<Env> {
         Some(x) => PathBuf::from(x).join("systemd/user"),
         None => PathBuf::from(&home).join(".config/systemd/user"),
     };
-    let os = if sys::IS_MACOS { Os::Mac } else { Os::Linux };
-    let legacy = match os {
-        Os::Linux => unit_dir.join(LEGACY_UNIT).exists(),
-        Os::Mac => PathBuf::from(format!("{home}/Library/LaunchAgents/{LEGACY_LABEL}.plist")).exists(),
-    };
     Ok(Env {
-        os,
+        os: if sys::IS_MACOS { Os::Mac } else { Os::Linux },
         bin,
         home,
         // SAFETY: getuid cannot fail.
         uid: unsafe { libc::getuid() },
         unit_dir,
-        legacy,
     })
 }
 
@@ -302,27 +260,7 @@ mod tests {
     use super::*;
 
     fn env(os: Os) -> Env {
-        Env { os, bin: "/opt/bedside bin/bedside".into(), home: "/home/mac".into(), uid: 501, unit_dir: "/home/mac/.config/systemd/user".into(), legacy: false }
-    }
-
-    #[test]
-    fn enable_replaces_the_service_of_the_old_name() {
-        let lin = Env { legacy: true, ..env(Os::Linux) };
-        let cmds: Vec<String> = plan(&lin, "enable").unwrap().iter().map(describe).collect();
-        assert_eq!(cmds[..2], ["systemctl --user disable --now vitals.service (may fail)", "rm -f /home/mac/.config/systemd/user/vitals.service"]);
-        assert_eq!(cmds[2], "write /home/mac/.config/systemd/user/bedside.service");
-        let mac = Env { legacy: true, ..env(Os::Mac) };
-        let cmds: Vec<String> = plan(&mac, "enable").unwrap().iter().map(describe).collect();
-        assert_eq!(
-            cmds[..3],
-            [
-                "launchctl bootout gui/501/com.theontho.vitals (may fail)",
-                "wait until gui/501/com.theontho.vitals is unloaded",
-                "rm -f /home/mac/Library/LaunchAgents/com.theontho.vitals.plist"
-            ]
-        );
-        // disable leaves an old service alone
-        assert_eq!(plan(&lin, "disable").unwrap().len(), 1);
+        Env { os, bin: "/opt/bedside bin/bedside".into(), home: "/home/mac".into(), uid: 501, unit_dir: "/home/mac/.config/systemd/user".into() }
     }
 
     #[test]

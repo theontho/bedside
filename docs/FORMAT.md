@@ -314,7 +314,7 @@ Job files are deleted after `jobs_retention` (default 180 days).
 ## Coding-agent state (`agents/state`)
 
 Text, written atomically every 5 minutes when changed and at shutdown. The
-first line is `vitals-agents 1`; then tab-separated lines (strings are JSON
+first line is `bedside-agents 1`; then tab-separated lines (strings are JSON
 strings):
 
 - `F kind dev ino offset mtime last_day last_minute path ctx`: one per

@@ -22,7 +22,7 @@ set -eu
 phone=
 if [ "${1:-}" = --phone ]; then phone=1; shift; fi
 host=${1:-}
-bin=${VITALS:-vitals}
+bin=${BEDSIDE:-bedside}
 case $bin in
   *[!A-Za-z0-9._-]*|'') echo "showcase: bad BEDSIDE name: $bin" >&2; exit 2 ;;
 esac

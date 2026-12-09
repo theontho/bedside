@@ -871,7 +871,7 @@ def group_hostile_client(ctx, res):
 
 
 # ------------------------------------------------------------ hostile auth
-AUTH_CONTEXT = b"vitals-auth-v1"
+AUTH_CONTEXT = b"bedside-auth-v1"
 
 
 def auth_frames(seq_timeout, s):
