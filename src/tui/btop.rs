@@ -2551,7 +2551,7 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
 
 // ---------------------------------------------------------------- help & options overlay
 
-pub(crate) const HELP_OPT_COUNT: usize = 12;
+pub(crate) const HELP_OPT_COUNT: usize = 13;
 
 /// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
 /// over `s`, registering tap/click hits for every option, panel and action so
@@ -2563,8 +2563,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     }
     let th = t();
     let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(86);
-    let split_est = mw.saturating_sub(2) >= 64;
-    let want_h = if split_est { 19 } else { 18 };
+    let want_h = 19;
     let mh = s.h.saturating_sub(2).min(want_h);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
     let bg = if btheme::opts().background { th.main_bg } else { Ink::Default };
@@ -2603,6 +2602,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         ("Disk I/O mode", onoff(st.disk_io_mode)),
         ("Vim keys j/k", onoff(bo.vim_keys)),
         ("Sample rate", &rate_lbl),
+        ("Theme", btheme::theme_name()),
     ];
     // Reserve bottom 4 rows when room: divider, tappable Panels row, Presets/Actions row
     let show_panels_row = in_.r.h >= 15;
@@ -2885,7 +2885,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     let row_h = 4usize;
     let sm_h = 3usize;
     // 4 section labels + 11 row_h tile rows (2 views + 9 settings) + 3 sm_h tile rows
-    let total_h = 4 + 11 * row_h + 3 * sm_h;
+    let total_h = 4 + 12 * row_h + 3 * sm_h;
 
     st.menu_vmax = total_h.saturating_sub(body_h);
     st.menu_page = body_h;
@@ -2988,8 +2988,12 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "THEME BG", Some(onoff(bo.background)), th.div_line, title_st(), Some(Act::HelpOpt(5)));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "VIM KEYS j/k", Some(onoff(bo.vim_keys)), if bo.vim_keys { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(10)));
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "THEME", Some(btheme::theme_name()), th.hi_fg, title_st(), Some(Act::HelpOpt(12)));
+        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "THEME BG", Some(onoff(bo.background)), th.div_line, title_st(), Some(Act::HelpOpt(5)));
+        y += row_h;
+    }
+    {
+        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "VIM KEYS j/k", Some(onoff(bo.vim_keys)), if bo.vim_keys { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(10)));
         y += row_h;
     }
     {
@@ -3692,7 +3696,7 @@ pub(crate) mod tests {
         st.draw(&mut s);
         assert_eq!(s.clipped, 0);
         assert!(screen_has(&s, "help & options"));
-        assert!(screen_has(&s, "Graph symbol"));
+        assert!(screen_has(&s, "Graph symbol") && screen_has(&s, "Theme") && screen_has(&s, "Sample rate"));
 
         // 2. Toggle Graph symbol -> block, Temp scale -> fahrenheit, Base-10 -> on
         assert!(st.on_keys(b" ")); // opt 0: graph_symbol -> block
@@ -3782,6 +3786,19 @@ pub(crate) mod tests {
         let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
         assert_eq!(loaded.btop_opts.graph_symbol, graph::Symbol::Block);
         assert_eq!(loaded.interval, 2);
+        // Tap THEME -> next built-in palette, applied live and saved by name
+        let saved_theme = btheme::cur();
+        assert!(st.hits.has(Act::HelpOpt(12)));
+        assert!(st.act(Act::HelpOpt(12)));
+        assert_eq!(btheme::theme_name(), "dark");
+        assert_eq!(t().main_bg, btheme::DARK_THEME.main_bg);
+        let loaded = crate::config::load(Some(cfg_file.to_str().unwrap())).unwrap();
+        assert_eq!(btheme::resolve_theme(&loaded.theme_entries), btheme::DARK_THEME);
+        s.clear();
+        s.clipped = 0;
+        st.draw(&mut s);
+        assert_eq!(s.clipped, 0);
+        btheme::apply_config(btheme::opts(), btheme::text_opts(), &[("preset".to_string(), btheme::preset_of(&saved_theme).unwrap_or("default").to_string())]);
         // Tap FLEET VIEW -> closes menu and opens fleet view
         assert!(st.act(Act::MenuDo(b'f')));
         assert!(!st.show_menu && st.show_fleet);
