@@ -188,7 +188,7 @@ pub fn preset_of(t: &Theme) -> Option<&'static str> {
 /// auto mode which side of it the terminal picked.
 pub fn theme_name() -> &'static str {
     if AUTO.with(|a| a.borrow().is_some()) {
-        return if LIGHT.with(Cell::get) { "auto (light)" } else { "auto (dark)" };
+        return if auto_light() { "auto (light)" } else { "auto (dark)" };
     }
     preset_of(&cur()).unwrap_or("custom")
 }
@@ -328,8 +328,15 @@ pub fn is_auto() -> bool {
     AUTO.with(|a| a.borrow().is_some())
 }
 
+/// The side auto draws: the terminal's, except that with the theme
+/// background on vitals paints its own background, so the theme stays on
+/// its dark side whatever the terminal does.
+fn auto_light() -> bool {
+    LIGHT.with(Cell::get) && !opts().background
+}
+
 fn pick_auto() {
-    let light = LIGHT.with(Cell::get);
+    let light = auto_light();
     let bg = opts().background;
     if let Some(t) = AUTO.with(|a| a.borrow().as_ref().map(|a| a.drawn(light, bg))) {
         CUR.with(|c| c.set(t));
@@ -1302,10 +1309,12 @@ mod tests {
         assert!(set_light(true));
         assert_eq!((cur(), theme_name()), (l, "auto (light)"));
         assert!(!set_light(true), "no change, no redraw");
-        // turning the theme background on paints the light palette
+        // the theme background on locks the theme to its dark side
         set_opts(Opts { background: true, ..saved_o });
-        assert_eq!(cur(), LIGHT_THEME);
+        assert_eq!((cur(), theme_name()), (DEFAULT_THEME, "auto (dark)"));
+        assert!(!set_light(true), "the terminal no longer matters");
         set_opts(Opts { background: false, ..saved_o });
+        assert_eq!(cur(), l, "and follows it again with the background off");
         assert!(set_light(false));
         assert_eq!(cur(), d);
         OPTS.with(|c| c.set(saved_o));

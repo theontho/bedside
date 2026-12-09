@@ -1061,9 +1061,20 @@ impl Mac {
                 break;
             }
         }
-        // CPU die temp: prefer TCMb (Apple Silicon die mean, matching iStat Menus);
-        // fall back to sampling core sensors Tp*/Te*.
-        if let Some(inf) = sm.key_info(d::fourcc(b"TCMb")).filter(|&i| d::Smc::numeric_type(i)) {
+        // CPU temperature: on the M1 family the mean of the core sensors,
+        // as iStat Menus shows it (TCMb runs a few degrees above); elsewhere
+        // TCMb (the die mean), else a sample of the Tp*/Te* sensors.
+        if crate::sensors::is_m1_family(&self.cpu_name) {
+            for (k, _) in crate::sensors::M1_CORE_KEYS {
+                if let Some(inf) = sm.key_info(d::fourcc(k)).filter(|&i| d::Smc::numeric_type(i)) {
+                    self.smc_cpu_temp.push((d::fourcc(k), inf));
+                }
+            }
+        }
+        let tcmb = sm.key_info(d::fourcc(b"TCMb")).filter(|&i| d::Smc::numeric_type(i));
+        if !self.smc_cpu_temp.is_empty() {
+            // the M1 core sensors above
+        } else if let Some(inf) = tcmb {
             self.smc_cpu_temp.push((d::fourcc(b"TCMb"), inf));
         } else {
             for k in [b"Tp01", b"Tp02", b"Tp05", b"Tp06", b"Tp09", b"Tp0A", b"Te00", b"Te01", b"Te02"] {
@@ -1248,12 +1259,13 @@ impl Mac {
     /// 0.4 s on an M1 Pro: 2000+ keys, one call each).
     fn enumerate_smc(&mut self) {
         self.smc_enumerated = true;
+        let m1 = crate::sensors::is_m1_family(&self.cpu_name);
         let Some(sm) = &self.smc else { return };
         let n = sm.key_count();
         for i in 0..n.min(8192) {
             let Some(key) = sm.key_at(i) else { continue };
             let kb = key.to_be_bytes();
-            let Some((group, what)) = crate::sensors::smc_group(&kb) else { continue };
+            let Some((group, what)) = crate::sensors::smc_group_on(&kb, m1) else { continue };
             let Some(inf) = sm.key_info(key) else { continue };
             if !d::Smc::numeric_type(inf) {
                 continue;
