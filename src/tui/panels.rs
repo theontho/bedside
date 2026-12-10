@@ -6,7 +6,7 @@
 use super::btop::{self, Rect, Reg, Seg, PLAIN};
 use super::input::Act;
 use super::term::{Screen, Style};
-use super::{BLOCKS, Info, State, human, privacy, sf, ulen, zf};
+use super::{BLOCKS, Info, State, cut, human, privacy, sf, ulen, zf};
 use crate::procs::{self, KEY_NAMES, Key};
 use crate::proto::Conn;
 use crate::sensors;
@@ -567,10 +567,6 @@ pub fn has_key(info: &Info, k: Key) -> bool {
 
 // ---------------------------------------------------------------- drawing
 
-fn cut(s: &str, n: usize) -> &str {
-    sys::ucut(s, n)
-}
-
 /// A byte rate for a column headed "/s": "1.2M", "0".
 fn rate(v: Option<f64>) -> super::SBuf<24> {
     match v {
@@ -759,7 +755,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     }
     if !pv.have_procs {
         let m = loading.as_deref().unwrap_or("loading…");
-        in_.text(s, in_.r.w.saturating_sub(ulen(m)) / 2, in_.r.h / 2, cut(m, in_.r.w), PLAIN);
+        in_.text_mid(s, m, PLAIN);
         return;
     }
     let view = pv.build_view();
@@ -1373,7 +1369,7 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
     }
     if !pv.have_sensors {
         let m = loading.as_deref().unwrap_or("loading…");
-        in_.text(s, in_.r.w.saturating_sub(ulen(m)) / 2, in_.r.h / 2, cut(m, in_.r.w), PLAIN);
+        in_.text_mid(s, m, PLAIN);
         return;
     }
     if pv.ents.is_empty() {

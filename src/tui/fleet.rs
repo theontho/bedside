@@ -3,10 +3,10 @@
 //! is shown, separate from the main single-host connection) with the same
 //! reconnect backoff as the main view, and a short in-memory history per
 //! host from live frames.
-use super::btop::{self, Reg, Rect, paint_theme, tag, tag_r};
+use super::btop::{self, Reg, Rect, gtext, hi_st, paint_theme, pct_style, st_, t, tag, tag_r, title_st, warn_st};
 use super::graph::{self, ColorBy, Grad};
 use super::term::{Ink, Screen, Style};
-use super::{zf, Dir, GpuKind, Hist, Info, btheme, gpus_of, human, power_of, sf, ulen, watts_str};
+use super::{zf, Dir, GpuKind, Hist, Info, gpus_of, human, power_of, sf, ulen, watts_str};
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, ConnError, Stream, resp};
 use super::input::{Act, Hint, Hits, Nav};
@@ -694,31 +694,6 @@ fn ram_pct(look: super::Look) -> Option<f64> {
 
 // ---------------------------------------------------------------- drawing
 
-fn t() -> btheme::Theme {
-    btheme::cur()
-}
-fn st_(k: Ink) -> Style {
-    Style::ink(k)
-}
-fn title_st() -> Style {
-    Style { fg: t().title, bold: true, ..Style::PLAIN }
-}
-fn hi_st() -> Style {
-    Style { fg: t().hi_fg, bold: true, ..Style::PLAIN }
-}
-fn gtext() -> Style {
-    st_(t().graph_text)
-}
-fn warn_st() -> Style {
-    st_(t().available.e)
-}
-fn pct_style(p: Option<f64>) -> Style {
-    match p {
-        Some(v) => st_(t().cpu.at(v / 100.0)),
-        None => st_(t().inactive_fg),
-    }
-}
-
 fn box_ink(i: usize) -> Ink {
     let th = t();
     match i % 4 {
@@ -898,13 +873,7 @@ fn host_box(s: &mut Screen, r: Rect, h: &FHost, i: usize) {
         && let Some(bp) = h.dir.get("batt")
     {
         let charging = h.dir.get("ac").unwrap_or(0.0) > 0.0;
-        let sym = if bp >= 99.5 && charging {
-            "■"
-        } else if charging {
-            "▲"
-        } else {
-            "▼"
-        };
+        let sym = btop::batt_sym(bp, charging);
         let bt = sf!(24, "BAT{sym} {bp:.0}%", bp = zf(bp));
         let bst = if bp < 20.0 && !charging { warn_st() } else { title_st() };
         let mw = 8;
@@ -941,8 +910,7 @@ fn host_box(s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     }
     if !h.have {
         let msg = if sl.is_empty() { "waiting…" } else { &sl };
-        let m = super::cut(msg, in_.r.w);
-        in_.text(s, in_.r.w.saturating_sub(ulen(m)) / 2, in_.r.h / 2, m, if warn { warn_st() } else { gtext() });
+        in_.text_mid(s, msg, if warn { warn_st() } else { gtext() });
         return;
     }
     body(s, in_, h);
@@ -1031,7 +999,7 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
 fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist, right_in: &str, grad: Grad) {
     let w = g.r.w;
     let lw = ulen(label).max(3) + 1;
-    let pt = pct.map_or(sf!(8, "n/a"), |p| sf!(8, "{p:.0}%", p = zf(p)));
+    let pt = btop::pct_txt(pct, "n/a");
     if w < lw + 5 {
         g.text(s, 0, 0, label, Style::BOLD);
         g.text_r(s, w, 0, &pt, pct_style(pct));
@@ -1058,21 +1026,8 @@ fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist,
 /// RAM ■■■■■■■■ 33% 20.4G/62.7G with app / wired / comp / cache stacked.
 fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
     let Some(total) = d.get("mem.total") else { return };
-    let comp_name = if d.has("mem.comp") {
-        Some("mem.comp")
-    } else if d.has("zram.mem") {
-        Some("zram.mem")
-    } else {
-        None
-    };
-    let mut v = [d.get("mem.app").unwrap_or(0.0), d.get("mem.wired").unwrap_or(0.0), comp_name.and_then(|c| d.get(c)).unwrap_or(0.0), 0.0];
     // hosts without the split: everything used is "app"
-    if v[0] == 0.0 && v[1] == 0.0 {
-        v[0] = d.get("mem.used").unwrap_or(0.0);
-    }
-    let free = d.get("mem.free").unwrap_or(0.0);
-    let rest = (total - v[0] - v[1] - v[2] - free).max(0.0);
-    v[3] = d.get("mem.cache").unwrap_or(rest).min(rest);
+    let v = btop::mem_parts(d, total, true).v;
     let used = v[0] + v[1] + v[2];
     let pct = 100.0 * used / total.max(1.0);
     let w = g.r.w;
@@ -1083,22 +1038,7 @@ fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
     let rw = if right.is_empty() { 0 } else { ulen(&right) + 1 };
     g.text(s, 0, 0, "RAM", Style::BOLD);
     let bw = w.saturating_sub(4 + 5 + rw);
-    let inks = btop::mem_inks();
-    if bw > 0 {
-        let (mut acc, mut drawn) = (0.0, 0);
-        for k in 0..4 {
-            acc += v[k];
-            let upto = ((acc / total).clamp(0.0, 1.0) * bw as f64).round() as usize;
-            while drawn < upto {
-                g.put(s, 4 + drawn, 0, '■', st_(inks[k]));
-                drawn += 1;
-            }
-        }
-        while drawn < bw {
-            g.put(s, 4 + drawn, 0, '■', st_(t().meter_bg));
-            drawn += 1;
-        }
-    }
+    btop::mem_meter(s, g, 4, bw, &v, total);
     if w >= 4 + bw + 5 {
         g.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%", pct = zf(pct)), pct_style(Some(pct)));
     }
@@ -1112,29 +1052,11 @@ fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
 fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     let d = &h.dir;
     let mut parts: Vec<super::SBuf<48>> = Vec::new();
-    // network: physical interfaces only (as the main view's totals)
-    let (mut rx, mut tx, mut any_net) = (0.0, 0.0, false);
     let mut disk: Option<f64> = None;
     let mut tmax: Option<f64> = None;
     for name in &d.names {
         let b = name.as_bytes();
-        if name.starts_with("n.") {
-            let is_rx = name.ends_with(".rx");
-            if (!is_rx && !name.ends_with(".tx")) || name.len() < 5 {
-                continue;
-            }
-            let kind = h.info.get2("if.", &name[2..name.len() - 3]).unwrap_or("");
-            if kind != "ether" && kind != "wifi" {
-                continue;
-            }
-            let Some(v) = d.get(name) else { continue };
-            any_net = true;
-            if is_rx {
-                rx += v * 1024.0;
-            } else {
-                tx += v * 1024.0;
-            }
-        } else if name.starts_with("d.") && name.ends_with(".u") {
+        if name.starts_with("d.") && name.ends_with(".u") {
             if let Some(u) = d.get(name) {
                 disk = Some(disk.unwrap_or(0.0).max(u));
             }
@@ -1144,7 +1066,8 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
             tmax = Some(tmax.unwrap_or(0.0).max(c));
         }
     }
-    if any_net {
+    // network: physical interfaces only (as the main view's totals)
+    if let Some((rx, tx)) = super::phys_net(&h.info, &d.names, &|n| d.get(n)) {
         parts.push(sf!(48, "▼{} ▲{}", human(rx, "/s"), human(tx, "/s")));
     }
     if let Some(u) = disk {

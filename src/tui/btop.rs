@@ -12,7 +12,7 @@
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hits};
 use super::term::{Ink, Screen, Style};
-use super::{zf, GpuKind, Hist, Power, Src, State, btheme, fmt_temp, human, sf, sys, ulen, watts_str};
+use super::{zf, GpuKind, Hist, Power, Src, State, btheme, cut, fmt_temp, human, sf, sys, ulen, watts_str};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt::Write as _;
@@ -492,6 +492,36 @@ pub(crate) fn pct_style(p: Option<f64>) -> Style {
 pub(crate) fn temp_style(c: f64) -> Style {
     st_(t().temp.at(c / 100.0))
 }
+/// The battery tag's symbol: full on AC, charging, or discharging.
+pub(crate) fn batt_sym(pct: f64, charging: bool) -> &'static str {
+    if pct >= 99.5 && charging {
+        "■"
+    } else if charging {
+        "▲"
+    } else {
+        "▼"
+    }
+}
+
+/// Why an NVIDIA GPU runs slower (`{gpu}.thr` reason bits), if it does.
+pub(crate) fn gpu_throttle(thr: Option<f64>) -> Option<&'static str> {
+    let thr = thr.map_or(0, |v| v.max(0.0) as u32);
+    if thr & 0x60 != 0 {
+        Some("thermal throttle")
+    } else if thr & 0x4 != 0 {
+        Some("power cap")
+    } else {
+        None
+    }
+}
+
+/// "42%" (no decimals), or `none` without a value.
+pub(crate) fn pct_txt(p: Option<f64>, none: &str) -> super::SBuf<8> {
+    match p {
+        Some(p) => sf!(8, "{p:.0}%", p = zf(p)),
+        None => sf!(8, "{none}"),
+    }
+}
 fn blend(a: Ink, b: Ink) -> Ink {
     let (a, b) = (a.rgb8(), b.rgb8());
     Ink::rgb(((a.0 as u16 + b.0 as u16) / 2) as u8, ((a.1 as u16 + b.1 as u16) / 2) as u8, ((a.2 as u16 + b.2 as u16) / 2) as u8)
@@ -559,6 +589,11 @@ impl Reg {
             return;
         }
         self.text(s, end - n, y, str, sty);
+    }
+    /// Text in the middle of the region (a loading or waiting message).
+    pub fn text_mid(self, s: &mut Screen, str: &str, sty: Style) {
+        let m = cut(str, self.r.w);
+        self.text(s, (self.r.w - ulen(m)) / 2, self.r.h / 2, m, sty);
     }
     pub fn sub(self, x: usize, y: usize, w: usize, h: usize) -> Reg {
         let cx = x.min(self.r.w);
@@ -841,11 +876,6 @@ pub fn uptime_str(secs: i64) -> super::SBuf<32> {
     if d > 0 { sf!(32, "up {d}d {h:02}:{m:02}") } else { sf!(32, "up {h:02}:{m:02}") }
 }
 
-/// The first `n` codepoints of `s`.
-fn cut(s: &str, n: usize) -> &str {
-    super::cut(s, n)
-}
-
 // ---------------------------------------------------------------- frame
 
 pub(crate) fn draw(st: &mut State, s: &mut Screen) {
@@ -984,8 +1014,7 @@ fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
         if in_.r.w == 0 || in_.r.h == 0 {
             continue;
         }
-        let m = cut(msg, in_.r.w);
-        in_.text(s, in_.r.w.saturating_sub(ulen(m)) / 2, in_.r.h / 2, m, PLAIN);
+        in_.text_mid(s, msg, PLAIN);
     }
     tag(s, p.cpu, 9, 0, th.cpu_box, &[(&st.host_name(), title_st())], false);
     st.footer(s, p.footer_y, s.w);
@@ -1004,10 +1033,7 @@ fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &BSrc
     if mw > 0 {
         g.meter_g(s, lw, 0, mw, pct, t().used);
     }
-    let pt = match pct {
-        Some(p) => sf!(8, "{p:.0}%", p = zf(p)),
-        None => sf!(8, "n/a"),
-    };
+    let pt = pct_txt(pct, "n/a");
     g.text_r(s, lw + mw + 5, 0, &pt, pct_style(pct));
     if spark > 0 {
         g.graph_at(s, lw + mw + 6, 0, spark, 1, hist, graph::Opts { top, color: ColorBy::Value, grad: t().used, baseline: Some(t().inactive_fg), ..graph::Opts::default() });
@@ -1055,8 +1081,8 @@ fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
         }
     }
     // bottom-up: note, cost, parts; the graph takes what is left
-    let price = st.info.num("price_per_kwh");
-    let has_cost = price.is_some() && (st.zoomed() || pw.total.is_some());
+    let cost = st.cost_line(pw);
+    let has_cost = cost.is_some();
     let has_note = !pw.note.is_empty();
     let tail = usize::from(has_cost) + usize::from(has_note);
     let parts_rows = pw.parts.len().min(in_.r.h.saturating_sub(1 + tail));
@@ -1098,29 +1124,9 @@ fn power_box(st: &State, s: &mut Screen, r: Rect, pw: &Power) {
         }
         g.text_r(s, g.r.w, 0, &share, PLAIN);
     }
-    if has_cost && y < in_.r.h {
-        let price = price.unwrap_or(0.0);
-        let cur = st.info.get("currency").unwrap_or("$");
-        let line = if st.zoomed() {
-            let kwh = st.z.kwh;
-            sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", st.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price))
-        } else {
-            let tot = pw.total.unwrap_or(0.0);
-            let wall_known = pw.label == "whole Mac";
-            let base = st.info.num("baseline_watts").unwrap_or(30.0);
-            let eff = st.info.num("psu_efficiency").unwrap_or(0.9);
-            let plug = d.get("p.wall");
-            let wall = plug.unwrap_or(if wall_known { tot } else { (tot + base) / eff });
-            let approx = if plug.is_some() || wall_known { "" } else { "≈" };
-            let tg = if plug.is_some() {
-                " wall"
-            } else if wall_known {
-                ""
-            } else {
-                " wall est."
-            };
-            sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tg}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall))
-        };
+    if let Some(line) = cost
+        && y < in_.r.h
+    {
         in_.text(s, 0, y, &line, PLAIN);
         y += 1;
     }
@@ -1247,14 +1253,7 @@ fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, hi
         if btheme::opts().battery
             && let Some(b) = d.get("batt")
         {
-            let charging = d.get("ac").unwrap_or(0.0) > 0.0;
-            let sym = if b >= 99.5 && charging {
-                "■"
-            } else if charging {
-                "▲"
-            } else {
-                "▼"
-            };
+            let sym = batt_sym(b, d.get("ac").unwrap_or(0.0) > 0.0);
             // with the time left (or to full) when the daemon reports it:
             // "BAT▼ 80% 3:08 ■■■■■■■■■■", dropping the meter, then the time
             let bt = match batt_eta(d) {
@@ -1484,18 +1483,10 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
     if row.kind == GpuKind::Nvidia
         && let Some(clk) = k("sm")
     {
-        let thr = k("thr").map_or(0, |v| v.max(0.0) as u32);
-        let why = if thr & 0x20 != 0 || thr & 0x40 != 0 {
-            " · thermal throttle"
-        } else if thr & 0x4 != 0 {
-            " · power cap"
-        } else {
-            ""
-        };
-        if !why.is_empty() {
-            warn = true;
-        }
-        parts.push(sf!(48, "{clk:.0} MHz{why}", clk = zf(clk)));
+        let why = gpu_throttle(k("thr"));
+        warn = why.is_some();
+        let sep = if warn { " · " } else { "" };
+        parts.push(sf!(48, "{clk:.0} MHz{sep}{}", why.unwrap_or(""), clk = zf(clk)));
     }
     if let (Some(w), Some(l)) = (row.watts, k("pl"))
         && l > 0.0
@@ -1511,18 +1502,23 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
     if parts.is_empty() {
         return false;
     }
-    let mut x = 4;
-    for (i, p) in parts.iter().enumerate() {
+    dot_parts(s, g, 4, 0, parts.iter().enumerate().map(|(i, p)| (&**p, if warn && i == 0 { warn_st() } else { gtext() })));
+    true
+}
+
+/// Parts joined by " · " from column x of row y, up to the first that does
+/// not fit.
+fn dot_parts<'p>(s: &mut Screen, g: Reg, mut x: usize, y: usize, parts: impl Iterator<Item = (&'p str, Style)>) {
+    for (i, (p, sty)) in parts.enumerate() {
         let sep = if i > 0 { 3 } else { 0 };
         if x + sep + ulen(p) > g.r.w {
             break;
         }
         if i > 0 {
-            x += g.text(s, x, 0, " · ", gtext());
+            x += g.text(s, x, y, " · ", gtext());
         }
-        x += g.text(s, x, 0, p, if warn && i == 0 { warn_st() } else { gtext() });
+        x += g.text(s, x, y, p, sty);
     }
-    true
 }
 
 // ---------------------------------------------------------------- gpu
@@ -1579,13 +1575,10 @@ fn gpu_info_parts(st: &State, row: &GpuRow) -> Vec<(super::SBuf<40>, bool)> {
     if let Some(clk) = k("sm") {
         parts.push((sf!(40, "core {:.0}MHz", zf(clk)), false));
     }
-    if row.kind == GpuKind::Nvidia {
-        let thr = k("thr").map_or(0, |v| v.max(0.0) as u32);
-        if thr & 0x60 != 0 {
-            parts.push((sf!(40, "thermal throttle"), true));
-        } else if thr & 0x4 != 0 {
-            parts.push((sf!(40, "power cap"), true));
-        }
+    if row.kind == GpuKind::Nvidia
+        && let Some(why) = gpu_throttle(k("thr"))
+    {
+        parts.push((sf!(40, "{why}"), true));
     }
     if let Some(clk) = k("mclk") {
         parts.push((sf!(40, "mem {:.0}MHz", zf(clk)), false));
@@ -1633,7 +1626,7 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         _ => sf!(48, "{}", &*row.label),
     };
     let util = if st.zoomed() { super::last_z(&st.z.gpu[row.gi][..st.z.n]) } else { row.util };
-    let pct = util.map_or(sf!(8, "-"), |u| sf!(8, "{:.0}%", zf(u)));
+    let pct = pct_txt(util, "-");
     let temp = row.temp.map_or(sf!(16, ""), fmt_temp);
     let watts = row.watts.map_or(sf!(16, ""), watts_str);
     let mut rw = ulen(&pct);
@@ -1684,17 +1677,7 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         y += 1;
     }
     if info_on && y < h {
-        let mut x = 0;
-        for (i, (p, warn)) in info.iter().enumerate() {
-            let sep = if i > 0 { 3 } else { 0 };
-            if x + sep + ulen(p) > w {
-                break;
-            }
-            if i > 0 {
-                x += g.text(s, x, y, " · ", gtext());
-            }
-            x += g.text(s, x, y, p, if *warn { warn_st() } else { gtext() });
-        }
+        dot_parts(s, g, 0, y, info.iter().map(|(p, warn)| (&**p, if *warn { warn_st() } else { gtext() })));
     }
 }
 
@@ -1832,7 +1815,7 @@ fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
         g.meter_at(s, 4, 0, mw, cpu);
     }
     let mut x = 4 + mw;
-    let pt = cpu.map_or(sf!(8, ""), |v| sf!(8, "{v:.0}%", v = zf(v)));
+    let pt = pct_txt(cpu, "");
     g.text_r(s, x + 5, 0, &pt, pct_style(cpu));
     x += 5;
     if spark > 0 {
@@ -1859,7 +1842,7 @@ fn core_entry(st: &State, s: &mut Screen, g: Reg, i: usize, lw: usize, gw: usize
         x += gw;
     }
     let v = st.dir.get(&name);
-    g.text_r(s, x + 5, 0, &v.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%", p = zf(p))), pct_style(v));
+    g.text_r(s, x + 5, 0, &pct_txt(v, ""), pct_style(v));
     x += 5;
     if temp_on {
         let tname = sf!(16, "t.c.{i}");
@@ -1969,7 +1952,7 @@ fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         g.meter_at(s, lw, 0, mw, row.util);
     }
     let mut x = lw + mw;
-    g.text_r(s, x + 5, 0, &row.util.map_or(sf!(8, ""), |u| sf!(8, "{u:.0}%", u = zf(u))), pct_style(row.util));
+    g.text_r(s, x + 5, 0, &pct_txt(row.util, ""), pct_style(row.util));
     x += 5;
     if lens[0] > 0 {
         let z = &st.z;
@@ -2017,6 +2000,52 @@ pub(crate) fn mem_inks() -> [Ink; 4] {
     [th.used.e, th.available.e, blend(th.used.e, th.cached.e), th.cached.m]
 }
 
+/// Memory in MiB as the four segments app, wired, comp (mem.comp, else
+/// zram) and cache (at most what the others and free leave), and free.
+pub(crate) struct MemParts {
+    pub v: [f64; 4],
+    pub free: f64,
+    /// the series comp comes from (None: the host has neither)
+    pub comp: Option<&'static str>,
+}
+
+/// `used_as_app`: a host without the split counts everything used as app.
+pub(crate) fn mem_parts(d: &super::Dir, total: f64, used_as_app: bool) -> MemParts {
+    let comp = if d.has("mem.comp") {
+        Some("mem.comp")
+    } else if d.has("zram.mem") {
+        Some("zram.mem")
+    } else {
+        None
+    };
+    let mut v = [d.get("mem.app").unwrap_or(0.0), d.get("mem.wired").unwrap_or(0.0), comp.and_then(|c| d.get(c)).unwrap_or(0.0), 0.0];
+    if used_as_app && v[0] == 0.0 && v[1] == 0.0 {
+        v[0] = d.get("mem.used").unwrap_or(0.0);
+    }
+    let free = d.get("mem.free").unwrap_or(0.0);
+    let rest = (total - v[0] - v[1] - v[2] - free).max(0.0);
+    v[3] = d.get("mem.cache").unwrap_or(rest).min(rest);
+    MemParts { v, free, comp }
+}
+
+/// The segments stacked in one "■" meter `bw` cells wide from column x.
+pub(crate) fn mem_meter(s: &mut Screen, g: Reg, x: usize, bw: usize, v: &[f64; 4], total: f64) {
+    let inks = mem_inks();
+    let (mut acc, mut drawn) = (0.0, 0);
+    for k in 0..4 {
+        acc += v[k];
+        let upto = ((acc / total).clamp(0.0, 1.0) * bw as f64).round() as usize;
+        while drawn < upto {
+            g.put(s, x + drawn, 0, '■', st_(inks[k]));
+            drawn += 1;
+        }
+    }
+    while drawn < bw {
+        g.put(s, x + drawn, 0, '■', st_(t().meter_bg));
+        drawn += 1;
+    }
+}
+
 /// Segment names as each OS reports them: macOS's Activity Monitor terms,
 /// and on Linux used (anonymous/app), kernel (unreclaimable slab, stacks,
 /// page tables), zram and buffers/cache.
@@ -2051,18 +2080,7 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
         return mem_split(st, s, in_, total);
     }
     let inks = mem_inks();
-    // segment values: app, wired, comp (mem.comp or zram), cache (capped)
-    let comp_name = if d.has("mem.comp") {
-        Some("mem.comp")
-    } else if d.has("zram.mem") {
-        Some("zram.mem")
-    } else {
-        None
-    };
-    let mut v = [d.get("mem.app").unwrap_or(0.0), d.get("mem.wired").unwrap_or(0.0), comp_name.and_then(|c| d.get(c)).unwrap_or(0.0), 0.0];
-    let free = d.get("mem.free").unwrap_or(0.0);
-    let rest = (total - v[0] - v[1] - v[2] - free).max(0.0);
-    v[3] = d.get("mem.cache").unwrap_or(rest).min(rest);
+    let MemParts { mut v, free, comp: comp_name } = mem_parts(d, total, false);
     // ZFS ARC counts as used on Linux (it is outside MemAvailable); btop's
     // zfs_arc_cached moves it to the cached segment, as it can be evicted
     let arc = d.get("arc.size");
@@ -2080,24 +2098,7 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
     let right = if in_.r.w > 4 + 6 + 5 + ulen(&full) { full } else { sf!(40, "{}", mib(used)) };
     in_.text(s, 0, 0, "RAM", BOLD);
     let bw = in_.r.w.saturating_sub(4 + 5 + ulen(&right) + 1);
-    if bw > 0 {
-        let (mut acc, mut drawn) = (0.0, 0);
-        for k in 0..4 {
-            if k == 2 && comp_name.is_none() {
-                continue;
-            }
-            acc += v[k];
-            let upto = ((acc / total).clamp(0.0, 1.0) * bw as f64).round() as usize;
-            while drawn < upto {
-                in_.put(s, 4 + drawn, 0, '■', st_(inks[k]));
-                drawn += 1;
-            }
-        }
-        while drawn < bw {
-            in_.put(s, 4 + drawn, 0, '■', st_(t().meter_bg));
-            drawn += 1;
-        }
-    }
+    mem_meter(s, in_, 4, bw, &v, total);
     in_.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%", pct = zf(pct)), pct_style(Some(pct)));
     in_.text_r(s, in_.r.w, 0, &right, PLAIN);
     if in_.r.h < 2 {
@@ -2328,7 +2329,7 @@ fn mem_split(st: &State, s: &mut Screen, in_: Reg, total: f64) {
         let v = d.get(series);
         let pct = v.map(|x| 100.0 * x / total.max(1.0));
         let val = v.map_or(sf!(24, "-"), mib);
-        let ptxt = pct.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%", p = zf(p)));
+        let ptxt = pct_txt(pct, "");
         let src = track(st, series);
         if per >= 2 {
             // "Used:      42%      13.3G" then its history below
@@ -2541,7 +2542,7 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
     let w = g.r.w;
     let lw = ulen(&e.label).clamp(4, 12);
     let pct = (e.size > 0.0).then(|| 100.0 * e.used / e.size);
-    let pt = pct.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%", p = zf(p)));
+    let pt = pct_txt(pct, "");
     let label = cut(&e.label, lw);
     if mode == 1 {
         // name ■■■■ 45% 420G/1.9T   (or: name IO ⣀⣤ ▼1M ▲2M 12%)
@@ -2593,7 +2594,7 @@ fn disk_entry(s: &mut Screen, g: Reg, e: &DiskEnt, mode: usize) {
         let fp = (e.size > 0.0).then(|| 100.0 * v / e.size);
         let vs = mib(v);
         g.text(s, 1, y, l, PLAIN);
-        g.text_r(s, 11, y, &fp.map_or(sf!(8, ""), |p| sf!(8, "{p:.0}%", p = zf(p))), pct_style(fp));
+        g.text_r(s, 11, y, &pct_txt(fp, ""), pct_style(fp));
         let mx = 12;
         if w > mx + ulen(&vs) + 2 {
             g.meter_g(s, mx, y, w - mx - ulen(&vs) - 1, fp, grad);
@@ -2734,28 +2735,11 @@ fn net_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
         }
     }
     {
-        let (mut ts_rx, mut ts_tx) = (None::<f64>, None::<f64>);
-        for name in &d.names {
-            if !name.starts_with("n.") || name.len() < 6 {
-                continue;
-            }
-            let is_rx = name.ends_with(".rx");
-            if !is_rx && !name.ends_with(".tx") {
-                continue;
-            }
-            if st.iface_kind(&name[2..name.len() - 3]) != "tailscale" {
-                continue;
-            }
-            let v = d.get(name).unwrap_or(0.0) * 1024.0;
-            if is_rx {
-                ts_rx = Some(ts_rx.unwrap_or(0.0) + v);
-            } else {
-                ts_tx = Some(ts_tx.unwrap_or(0.0) + v);
-            }
-        }
         let mut ts_w = 0;
-        if (ts_rx.is_some() || ts_tx.is_some()) && !bare() {
-            let tl = sf!(80, "{} ▼{} ▲{}", super::vpn_label(), rate_str(ts_rx.unwrap_or(0.0)), rate_str(ts_tx.unwrap_or(0.0)));
+        if let Some((ts_rx, ts_tx)) = st.vpn_rates()
+            && !bare()
+        {
+            let tl = sf!(80, "{} ▼{} ▲{}", super::vpn_label(), rate_str(ts_rx), rate_str(ts_tx));
             ts_w = tag_r(s, r, r.w - 1, r.h - 1, col, &[(&tl, gtext())], true);
         }
         // Wi-Fi PHY on the bottom border when the shown interface is Wi-Fi:

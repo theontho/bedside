@@ -663,6 +663,31 @@ pub(crate) struct Gpu<'a> {
 
 pub(crate) type Look<'a> = &'a dyn Fn(&str) -> Option<f64>;
 
+/// Download and upload in B/s summed over the physical interfaces (ether,
+/// wifi) among `names`, or None when none of them has a value.
+pub(crate) fn phys_net(info: &Info, names: &[String], look: Look) -> Option<(f64, f64)> {
+    let (mut rx, mut tx, mut any) = (0.0, 0.0, false);
+    for name in names {
+        let Some(rest) = name.strip_prefix("n.") else { continue };
+        let (ifname, is_rx) = match (rest.strip_suffix(".rx"), rest.strip_suffix(".tx")) {
+            (Some(i), _) => (i, true),
+            (_, Some(i)) => (i, false),
+            _ => continue,
+        };
+        if !matches!(info.get2("if.", ifname).unwrap_or(""), "ether" | "wifi") {
+            continue;
+        }
+        let Some(v) = look(name) else { continue };
+        any = true;
+        if is_rx {
+            rx += v * 1024.0;
+        } else {
+            tx += v * 1024.0;
+        }
+    }
+    any.then_some((rx, tx))
+}
+
 /// GPUs from the info `gpu.PREFIX=name` lines (at most MAX_GPUS).
 pub(crate) fn gpus_of(info: &Info) -> impl Iterator<Item = Gpu<'_>> {
     info.as_str()
@@ -1605,30 +1630,59 @@ impl<'c> State<'c> {
             d.gpu[i] = look(&sf!(32, "{}.u", g.prefix));
         }
         d.watts = self.power(look).total;
-        let (mut rx, mut tx, mut any) = (0.0, 0.0, false);
-        for name in &self.dir.names {
-            let Some(rest) = name.strip_prefix("n.") else { continue };
-            let (ifname, is_rx) = match (rest.strip_suffix(".rx"), rest.strip_suffix(".tx")) {
-                (Some(i), _) => (i, true),
-                (_, Some(i)) => (i, false),
-                _ => continue,
-            };
-            if !matches!(self.iface_kind(ifname), "ether" | "wifi") {
-                continue;
-            }
-            let Some(v) = look(name) else { continue };
-            any = true;
-            if is_rx {
-                rx += v * 1024.0;
-            } else {
-                tx += v * 1024.0;
-            }
-        }
-        if any {
+        if let Some((rx, tx)) = phys_net(&self.info, &self.dir.names, look) {
             d.rx = Some(rx);
             d.tx = Some(tx);
         }
         d
+    }
+
+    /// Traffic of the tailnet interfaces in B/s (down, up), None without one.
+    fn vpn_rates(&self) -> Option<(f64, f64)> {
+        let (mut rx, mut tx) = (None::<f64>, None::<f64>);
+        for name in &self.dir.names {
+            if !name.starts_with("n.") || name.len() < 6 {
+                continue;
+            }
+            let is_rx = name.ends_with(".rx");
+            if !is_rx && !name.ends_with(".tx") {
+                continue;
+            }
+            if self.iface_kind(&name[2..name.len() - 3]) != "tailscale" {
+                continue;
+            }
+            let v = self.dir.get(name).unwrap_or(0.0) * 1024.0;
+            let sum = if is_rx { &mut rx } else { &mut tx };
+            *sum = Some(sum.unwrap_or(0.0) + v);
+        }
+        (rx.is_some() || tx.is_some()).then(|| (rx.unwrap_or(0.0), tx.unwrap_or(0.0)))
+    }
+
+    /// The cost line under the power parts: the zoom window's energy and
+    /// cost, or the cost per hour and day at the wall (a smart plug, the
+    /// whole Mac, or estimated from the total). None without a price.
+    fn cost_line(&self, pw: &Power) -> Option<SBuf<128>> {
+        let price = self.info.num("price_per_kwh")?;
+        let cur = self.info.get("currency").unwrap_or("$");
+        if self.zoomed() {
+            let kwh = self.z.kwh;
+            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price)));
+        }
+        let t = pw.total?;
+        let plug = self.dir.get("p.wall");
+        let whole = pw.label == "whole Mac";
+        let base = self.info.num("baseline_watts").unwrap_or(30.0);
+        let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
+        let wall = plug.unwrap_or(if whole { t } else { (t + base) / eff });
+        let approx = if plug.is_some() || whole { "" } else { "≈" };
+        let tag = if plug.is_some() {
+            " wall"
+        } else if whole {
+            ""
+        } else {
+            " wall est."
+        };
+        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall)))
     }
 
     fn power(&self, look: Look) -> Power<'_> {
@@ -2698,8 +2752,6 @@ impl P<'_> {
     }
 }
 
-/// The first `n` bytes of `s`, cut back to a char boundary.
-/// The first `n` codepoints of `s` (labels cut to a column width).
 /// `--dump WxH`: None when it is not two numbers or larger than a terminal
 /// (as in Zig, over 900 columns or 1000 rows).
 pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
@@ -2711,6 +2763,7 @@ pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
     Some((w, h))
 }
 
+/// The first `n` codepoints of `s` (labels cut to a column width).
 fn cut(s: &str, n: usize) -> &str {
     sys::ucut(s, n)
 }
@@ -3139,15 +3192,9 @@ impl State<'_> {
         }
         if g.kind == GpuKind::Nvidia
             && let Some(clk) = d.get(&sf!(32, "{pre}.sm")) {
-                let t = d.get(&sf!(32, "{pre}.thr")).map_or(0, |x| x as u32);
-                let why = if t & 0x60 != 0 {
-                    "  thermal throttle"
-                } else if t & 0x4 != 0 {
-                    "  power cap"
-                } else {
-                    ""
-                };
-                p.txt(0, &sf!(96, "{clk:.0} MHz{why}", clk = zf(clk)), if why.is_empty() { Style::DIM } else { Style::fg(Color::Yellow) });
+                let why = btop::gpu_throttle(d.get(&sf!(32, "{pre}.thr")));
+                let sep = if why.is_some() { "  " } else { "" };
+                p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or(""), clk = zf(clk)), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
                 p.nl();
             }
     }
@@ -3201,31 +3248,9 @@ impl State<'_> {
             };
             p.bar_line(pt.label, Some(100.0 * w / pt.limit.unwrap_or(reference)), &right, rw, Some(&watts_str(w)), lw);
         }
-        // cost line
-        if let Some(price) = self.info.num("price_per_kwh") {
-            let cur = self.info.get("currency").unwrap_or("$");
-            if self.zoomed() {
-                let kwh = self.z.kwh;
-                p.txt(0, &sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price)), Style::DIM);
-                p.nl();
-            } else if let Some(t) = pw.total {
-                let plug = self.dir.get("p.wall");
-                let whole = pw.label == "whole Mac";
-                let base = self.info.num("baseline_watts").unwrap_or(30.0);
-                let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
-                let wall = plug.unwrap_or(if whole { t } else { (t + base) / eff });
-                let approx = if plug.is_some() || whole { "" } else { "≈" };
-                let tag = if plug.is_some() {
-                    " wall"
-                } else if whole {
-                    ""
-                } else {
-                    " wall est."
-                };
-                let line = sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall));
-                p.txt(0, &line, Style::DIM);
-                p.nl();
-            }
+        if let Some(line) = self.cost_line(&pw) {
+            p.txt(0, &line, Style::DIM);
+            p.nl();
         }
         if !pw.note.is_empty() {
             p.txt(0, pw.note, Style::DIM);
@@ -3294,21 +3319,8 @@ impl State<'_> {
         }
         let mut line = sf!(192, "peak {}", human(top, "/s"));
         // tailscale separately
-        let (mut ts_rx, mut ts_tx) = (None::<f64>, None::<f64>);
-        for name in &self.dir.names {
-            if !name.starts_with("n.") || name.len() < 6 || self.iface_kind(&name[2..name.len() - 3]) != "tailscale" {
-                continue;
-            }
-            let v = self.dir.get(name).unwrap_or(0.0) * 1024.0;
-            if name.ends_with(".rx") {
-                ts_rx = Some(ts_rx.unwrap_or(0.0) + v);
-            }
-            if name.ends_with(".tx") {
-                ts_tx = Some(ts_tx.unwrap_or(0.0) + v);
-            }
-        }
-        if ts_rx.is_some() || ts_tx.is_some() {
-            let _ = write!(line, "  ·  {} ▼{} ▲{}", vpn_label(), human(ts_rx.unwrap_or(0.0), "/s"), human(ts_tx.unwrap_or(0.0), "/s"));
+        if let Some((ts_rx, ts_tx)) = self.vpn_rates() {
+            let _ = write!(line, "  ·  {} ▼{} ▲{}", vpn_label(), human(ts_rx, "/s"), human(ts_tx, "/s"));
         }
         if self.zoomed() {
             let (a, b) = (sys::fmt_local(self.z.start), sys::fmt_local(self.z.end));
