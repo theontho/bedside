@@ -158,7 +158,7 @@ impl<'a> Source<'a> {
         let supported = self.get("agents").is_some();
         if let Some(cn) = &mut self.conn {
             if !supported {
-                elog!("this daemon does not track coding agents (an older version, or agents = false)");
+                elog!("{}", crate::agents::MSG_OFF);
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, "NoAgents"));
             }
             let mut b = Vec::new();

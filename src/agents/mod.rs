@@ -27,6 +27,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use tail::Tail;
 
+/// The daemon does not track agents (no `agents=` info key).
+pub const MSG_OFF: &str = "agent tracking is off on this host (agents = false in its bedside config)";
+
 /// A log written to in this window keeps being stat'ed every pass.
 const HOT_SECS: i64 = 900;
 /// Other logs are stat'ed about once a minute (a resumed session).

@@ -2707,12 +2707,6 @@ fn net_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
                 best = ifn;
             }
         }
-        if best.is_empty() {
-            // no totals yet (older daemon): first physical interface with a rate
-            if let Some(ifn) = d.names.iter().filter_map(|n| n.strip_prefix("n.").and_then(|x| x.strip_suffix(".rx"))).find(|ifn| matches!(st.iface_kind(ifn), "ether" | "wifi")) {
-                best = ifn;
-            }
-        }
     }
     // title: "┐192.168.1.5┌" after the name; right: "┐sync┌┐en0┌"
     {
@@ -3641,7 +3635,7 @@ pub(crate) mod tests {
             (200, 10), (160, 12), (120, 16), (100, 8), (60, 20), (48, 6), (24, 50), (34, 40), (16, 30), (30, 12), (120, 4), (80, 3), (20, 2),
         ];
         for mac in [false, true] {
-            // 0: an old daemon (no panels); 1: panels as default; 2: procs hidden, sensors shown;
+            // 0: no panels (the info has not offered them); 1: panels as default; 2: procs hidden, sensors shown;
             // 3: panels and the GPU box on
             for pmode in 0..4 {
                 let mut st = fake_state(&cfg, mac);
