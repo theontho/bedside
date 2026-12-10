@@ -399,6 +399,18 @@ impl From<ConnError> for io::Error {
     }
 }
 
+/// Size of the frame at the start of `buf`, its 4-byte length included:
+/// None until all of it is buffered; Corrupt when its length is 0 or over
+/// `max`.
+pub fn frame_size(buf: &[u8], max: usize) -> Result<Option<usize>, ConnError> {
+    let Some(h) = buf.first_chunk::<4>() else { return Ok(None) };
+    let n = u32::from_le_bytes(*h) as usize;
+    if n == 0 || n > max {
+        return Err(ConnError::Corrupt);
+    }
+    Ok((buf.len() >= 4 + n).then_some(4 + n))
+}
+
 /// Buffered client connection with frame parsing.
 pub struct Conn {
     pub stream: Stream,
@@ -426,18 +438,7 @@ impl Conn {
 
     /// The next complete buffered frame (type, payload slice), if any, without allocating.
     pub fn poll_frame_ref(&mut self) -> Result<Option<(u8, &[u8])>, ConnError> {
-        let avail = &self.inbuf[self.start..];
-        if avail.len() < 4 {
-            return Ok(None);
-        }
-        let n = u32::from_le_bytes(avail[..4].try_into().unwrap());
-        if n == 0 || n > MAX_FRAME {
-            return Err(ConnError::Corrupt);
-        }
-        let total = 4 + n as usize;
-        if avail.len() < total {
-            return Ok(None);
-        }
+        let Some(total) = frame_size(&self.inbuf[self.start..], MAX_FRAME as usize)? else { return Ok(None) };
         let s = self.start;
         self.start += total;
         let ty = self.inbuf[s + 4];
@@ -529,6 +530,15 @@ mod tests {
         assert_eq!(cpu.b[0].n, 2);
         assert_eq!(cpu.b[0].avg, 60);
         assert_eq!(cpu.b[1].avg, NONE);
+    }
+
+    #[test]
+    fn frame_sizes() {
+        assert!(matches!(frame_size(&[3, 0, 0], 9), Ok(None)));
+        assert!(matches!(frame_size(&[3, 0, 0, 0, 1, 2], 9), Ok(None)));
+        assert!(matches!(frame_size(&[3, 0, 0, 0, 1, 2, 3, 4], 9), Ok(Some(7))));
+        assert!(matches!(frame_size(&[0, 0, 0, 0], 9), Err(ConnError::Corrupt)));
+        assert!(matches!(frame_size(&[10, 0, 0, 0], 9), Err(ConnError::Corrupt)));
     }
 
     #[test]
