@@ -171,14 +171,37 @@ scoop bucket add theontho https://github.com/theontho/scoop-bucket
 scoop install bedside                       # Windows (Scoop)
 ```
 
-Debian, Ubuntu, Fedora and RHEL: each release has `.deb` and `.rpm`
-packages for x86_64 and arm64 (glibc 2.35 or newer), which install
-`/usr/bin/bedside` and a systemd user unit:
+On Linux, signed apt, dnf and pacman repositories (x86_64 and arm64,
+glibc 2.35 or newer) keep bedside up to date with the rest of the system.
+They install `/usr/bin/bedside` and a systemd user unit; run the daemon
+with `systemctl --user enable --now bedside`.
+
+Debian and Ubuntu:
 
 ```sh
-sudo apt install ./bedside_0.2.0_amd64.deb           # or: sudo dnf install ./bedside-0.2.0-1.x86_64.rpm
-systemctl --user enable --now bedside                # optional: run the daemon
+sudo install -d /etc/apt/keyrings
+curl -fsSL https://theontho.github.io/bedside/bedside.asc | sudo tee /etc/apt/keyrings/bedside.asc > /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/bedside.asc] https://theontho.github.io/bedside/apt ./" | sudo tee /etc/apt/sources.list.d/bedside.list
+sudo apt update && sudo apt install bedside
 ```
+
+Fedora and RHEL:
+
+```sh
+sudo curl -fsSL https://theontho.github.io/bedside/rpm/bedside.repo -o /etc/yum.repos.d/bedside.repo
+sudo dnf install bedside
+```
+
+Arch Linux:
+
+```sh
+curl -fsSL https://theontho.github.io/bedside/bedside.asc | sudo pacman-key --add -
+sudo pacman-key --lsign-key 3037DB8B9FD873CBDDA20A5685BF277C716E851C
+printf '\n[bedside]\nServer = https://theontho.github.io/bedside/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Sy bedside-bin
+```
+
+Each release also has the `.deb` and `.rpm` files for installing by hand.
 
 With Homebrew, `brew services start bedside` runs the daemon; elsewhere
 `bedside service enable` installs and starts it as a user service.

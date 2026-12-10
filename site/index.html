@@ -94,6 +94,40 @@
 
 <section id="install" aria-labelledby="install-h">
   <h2 id="install-h">Install and use</h2>
+  <h3>Package managers</h3>
+  <pre class="code-block"><code>brew install theontho/tap/bedside            # macOS and Linux
+cargo install bedside                        # anywhere, from source
+scoop bucket add theontho https://github.com/theontho/scoop-bucket
+scoop install bedside                        # Windows</code></pre>
+
+  <div class="cols-3">
+    <div>
+      <h3>Debian, Ubuntu</h3>
+      <pre class="code-block"><code>sudo install -d /etc/apt/keyrings
+curl -fsSL https://theontho.github.io/bedside/bedside.asc \
+  | sudo tee /etc/apt/keyrings/bedside.asc &gt; /dev/null
+echo "deb [signed-by=/etc/apt/keyrings/bedside.asc] https://theontho.github.io/bedside/apt ./" \
+  | sudo tee /etc/apt/sources.list.d/bedside.list
+sudo apt update &amp;&amp; sudo apt install bedside</code></pre>
+    </div>
+    <div>
+      <h3>Fedora, RHEL</h3>
+      <pre class="code-block"><code>sudo curl -fsSL https://theontho.github.io/bedside/rpm/bedside.repo \
+  -o /etc/yum.repos.d/bedside.repo
+sudo dnf install bedside</code></pre>
+    </div>
+    <div>
+      <h3>Arch Linux</h3>
+      <pre class="code-block"><code>curl -fsSL https://theontho.github.io/bedside/bedside.asc \
+  | sudo pacman-key --add -
+sudo pacman-key --lsign-key 3037DB8B9FD873CBDDA20A5685BF277C716E851C
+printf '\n[bedside]\nServer = https://theontho.github.io/bedside/arch/$arch\n' \
+  | sudo tee -a /etc/pacman.conf
+sudo pacman -Sy bedside-bin</code></pre>
+    </div>
+  </div>
+  <p class="small muted">The Linux packages run the daemon with <code>systemctl --user enable --now bedside</code>; with Homebrew, <code>brew services start bedside</code>.</p>
+
   <div class="cols-2">
     <div>
       <h3>Build from source</h3>

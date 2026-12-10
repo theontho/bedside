@@ -1,8 +1,10 @@
 name: pages
 
-# Publishes site/ (the shootout website) to GitHub Pages. The site reads its
-# numbers from site/data/*.csv, which are refreshed here from docs/shootout/
-# so the published charts always match the committed report data.
+# Publishes site/ (the website) to GitHub Pages. The site reads its numbers
+# from site/data/*.csv, which are refreshed here from docs/shootout/ so the
+# published charts always match the committed report data. The apt, dnf and
+# pacman repositories under apt/, rpm/ and arch/ are rebuilt from the
+# releases' packages on every deploy; the release workflow starts one.
 
 on:
   push:
@@ -31,6 +33,27 @@ jobs:
         run: |
           cp docs/shootout/*.csv site/data/
           ls -l site/data
+      - name: Package repositories (apt, dnf, pacman)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGES_GPG_KEY: ${{ secrets.PACKAGES_GPG_KEY }}
+          KEY: 3037DB8B9FD873CBDDA20A5685BF277C716E851C
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends apt-utils createrepo-c rpm > /dev/null
+          gpg --batch --quiet --import <<< "$PACKAGES_GPG_KEY"
+          assets=$RUNNER_TEMP/assets
+          mkdir -p "$assets"
+          # every release with Linux packages (0.2.0 and later)
+          for tag in $(gh release list --exclude-drafts --exclude-pre-releases --limit 100 --json tagName --jq '.[].tagName'); do
+            v=${tag#v}
+            gh release download "$tag" -D "$assets" -p "bedside_${v}_*.deb" 2> /dev/null || continue
+            gh release download "$tag" -D "$assets" -p "bedside-$v-*.rpm" -p "bedside-$v-*-unknown-linux-gnu.tar.gz"
+            gh release download "$tag" -D "$assets" -p SHA256SUMS -O "$assets/SHA256SUMS-$v"
+          done
+          ls -l "$assets"
+          packaging/repos.sh "$assets" site
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site

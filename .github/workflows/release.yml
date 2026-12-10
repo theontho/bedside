@@ -185,6 +185,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -210,3 +211,8 @@ jobs:
           fi
           gh release create "$TAG" --verify-tag --title "bedside $TAG" "$@" \
             dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS
+      - name: Rebuild the package repositories
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # a release made with this token starts no workflow by itself
+        run: gh workflow run pages.yml --ref main
