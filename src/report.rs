@@ -112,8 +112,9 @@ impl<'a> Source<'a> {
         if let Some(cn) = &mut self.conn {
             let mut b = Vec::new();
             proto::encode_query(&mut b, start, end, step, names);
-            let payload = cn.request(&b, resp::RESULT, 60_000)?;
-            let f = proto::decode_result(&payload)?;
+            cn.send(&b)?;
+            let (ty, payload) = cn.await_any(&[resp::RESULT, resp::COMPACT], 60_000)?;
+            let f = proto::decode_any(ty, &payload)?;
             // callers index series by position: a daemon must answer every name
             if f.series.len() != names.len() {
                 return Err(crate::codec::Corrupt.into());
