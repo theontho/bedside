@@ -659,73 +659,54 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
         }
         return Ok(());
     }
+    if all_present {
+        // SAFETY: i64 and u64 have the same size and alignment, and every bit
+        // pattern is valid for both; the values are rebuilt in place.
+        let vals = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u64>(), out.len()) };
+        return decode_values(r, mode, vals);
+    }
     u.clear();
     u.resize(npresent, 0);
-    if all_present {
-        match mode {
-            2 => {
-                let lo = r.svarint()?;
-                read_words(r, u)?;
-                for (o, &v) in out.iter_mut().zip(u.iter()) {
-                    *o = lo.wrapping_add(v as i64);
-                }
-            }
-            3 => {
-                let mut prev = r.svarint()?;
-                read_words(r, &mut u[1..])?;
-                out[0] = prev;
-                for (o, &v) in out[1..].iter_mut().zip(&u[1..]) {
-                    prev = prev.wrapping_add(unzigzag(v));
-                    *o = prev;
-                }
-            }
-            4 => {
-                let mut prev = r.svarint()?;
-                out[0] = prev;
-                if npresent >= 2 {
-                    let mut d = r.svarint()?;
-                    prev = prev.wrapping_add(d);
-                    out[1] = prev;
-                    read_words(r, &mut u[2..])?;
-                    for (o, &v) in out[2..].iter_mut().zip(&u[2..]) {
-                        d = d.wrapping_add(unzigzag(v));
-                        prev = prev.wrapping_add(d);
-                        *o = prev;
-                    }
-                } else {
-                    read_words(r, &mut [])?;
-                }
-            }
-            _ => return Err(Corrupt),
+    decode_values(r, mode, u)?;
+    let mut j = 0;
+    for o in out.iter_mut() {
+        if *o != MISSING {
+            *o = u[j] as i64;
+            j += 1;
         }
-        return Ok(());
     }
+    Ok(())
+}
+
+/// The payload of a mode 2, 3 or 4 column: its present values (at least
+/// one), rebuilt in place in `vals` as i64 bit patterns.
+fn decode_values(r: &mut Reader, mode: u8, vals: &mut [u64]) -> Result<(), Corrupt> {
     match mode {
         2 => {
             let lo = r.svarint()?;
-            read_words(r, u)?;
-            for v in u.iter_mut() {
+            read_words(r, vals)?;
+            for v in vals.iter_mut() {
                 *v = lo.wrapping_add(*v as i64) as u64;
             }
         }
         3 => {
             let mut prev = r.svarint()?;
-            read_words(r, &mut u[1..])?;
-            u[0] = prev as u64;
-            for v in u[1..].iter_mut() {
+            read_words(r, &mut vals[1..])?;
+            vals[0] = prev as u64;
+            for v in vals[1..].iter_mut() {
                 prev = prev.wrapping_add(unzigzag(*v));
                 *v = prev as u64;
             }
         }
         4 => {
             let mut prev = r.svarint()?;
-            u[0] = prev as u64;
-            if npresent >= 2 {
+            vals[0] = prev as u64;
+            if vals.len() >= 2 {
                 let mut d = r.svarint()?;
                 prev = prev.wrapping_add(d);
-                u[1] = prev as u64;
-                read_words(r, &mut u[2..])?;
-                for v in u[2..].iter_mut() {
+                vals[1] = prev as u64;
+                read_words(r, &mut vals[2..])?;
+                for v in vals[2..].iter_mut() {
                     d = d.wrapping_add(unzigzag(*v));
                     prev = prev.wrapping_add(d);
                     *v = prev as u64;
@@ -735,13 +716,6 @@ pub fn decode_column(r: &mut Reader, out: &mut [i64], u: &mut Vec<u64>) -> Resul
             }
         }
         _ => return Err(Corrupt),
-    }
-    let mut j = 0;
-    for o in out.iter_mut() {
-        if *o != MISSING {
-            *o = u[j] as i64;
-            j += 1;
-        }
     }
     Ok(())
 }
