@@ -287,3 +287,45 @@ fn a_tokens_file_others_can_read_stops_the_daemon() {
     // and `token` refuses to touch it
     assert!(!bedside(dir, &["token", "list"]).status.success());
 }
+
+/// `bedside connect --stdio` carries frames both ways between a pipe and the
+/// daemon's local socket, with no token: what a client runs over SSH.
+#[test]
+fn connect_stdio_bridges_to_the_local_daemon() {
+    let s = scratch("stdio");
+    let dir = &s.0;
+    let sock = dir.join("sock");
+    std::fs::write(dir.join("config.toml"), "").unwrap();
+    let _d = start_daemon(dir, &sock);
+    wait_for("the daemon's socket", || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
+
+    let mut child = Command::new(bin())
+        .args(["connect", "--stdio", "--socket", sock.to_str().unwrap()])
+        .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut from = child.stdout.take().unwrap();
+    // two pipelined requests: both answers come back, in order
+    to.write_all(&frame(b'i', &[])).unwrap();
+    to.write_all(&frame(b'n', &[])).unwrap();
+    let mut read = |from: &mut std::process::ChildStdout| {
+        let mut h = [0u8; 4];
+        from.read_exact(&mut h).unwrap();
+        let mut b = vec![0u8; u32::from_le_bytes(h) as usize];
+        from.read_exact(&mut b).unwrap();
+        b
+    };
+    let info = read(&mut from);
+    assert_eq!(info[0], b'I', "{:?}", String::from_utf8_lossy(&info));
+    assert!(String::from_utf8_lossy(&info).contains("impl=bedside"));
+    let sensors = read(&mut from);
+    assert_ne!(sensors[0], b'E', "{:?}", String::from_utf8_lossy(&sensors));
+    // the end of stdin ends the session
+    drop(to);
+    let st = child.wait().unwrap();
+    assert!(st.success(), "{st:?}");
+}

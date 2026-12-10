@@ -53,6 +53,8 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
        bedside agents --live [--privacy 1]              running agent sessions
        bedside export --since 2h [--until T] [--step S] [--metrics a,b] --csv
        bedside fsck                                       verify stored chunks
+       bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
+                                                       for clients over SSH (ssh HOST bedside connect --stdio)
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        bedside import-btop [--from PATH] [--theme NAME]   import btop.conf + theme into config.toml
        bedside service enable | disable | status | helper-plist [--dry-run]
@@ -90,7 +92,7 @@ const WITH_VALUE: [&str; 25] = [
     "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--log", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
     "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
 ];
-const FLAGS: [&str; 9] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live"];
+const FLAGS: [&str; 10] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio"];
 
 /// The positional words of `list` (command, then its arguments), skipping
 /// options and their values; Err(index) for an option that is not known.
@@ -290,6 +292,11 @@ fn main() {
         "fuzz-chunks" => status::fuzz_chunks(&args),
         "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
+        "connect" if args.flag("--stdio") => proto::stdio_bridge(&cfg.socket),
+        "connect" => {
+            eprintln!("bedside: connect needs --stdio (the only transport so far)");
+            exit(2);
+        }
         "token" => auth::token_cmd(&cfg.tokens, &pos[1..]),
         "fsck" => match status::fsck(&cfg) {
             Ok(0) => Ok(()),

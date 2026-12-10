@@ -704,6 +704,14 @@ without one, anything that can reach the port can read every series, the
 process list, jobs, disks, network and power, so bind it to a private
 interface such as a Tailscale address.
 
+### Over SSH
+
+`bedside connect --stdio` carries the protocol between its stdin and stdout
+and the host's local daemon socket. A client that already reaches a host
+over SSH runs `ssh HOST bedside connect --stdio` and talks to that host's
+daemon through it: no TCP listener, no token, and SSH authenticates and
+encrypts the traffic. It ends when the client closes its end.
+
 ### API tokens
 
 Each client that reads a host over TCP gets its own token on that host.
