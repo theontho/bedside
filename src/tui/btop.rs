@@ -116,6 +116,7 @@ pub fn fits(w: usize, h: usize) -> bool {
 /// Box placement from the terminal size and which boxes exist, never from
 /// their content: a value that adds or drops a line moves nothing, so the
 /// layout is sticky by construction. `has_gpu` here also shows the GPU box.
+#[cfg(test)]
 pub fn plan(w: usize, h: usize, has_gpu: bool, has_power: bool) -> Plan {
     let mut show = [None; BOX_COUNT];
     show[BOX_GPU] = Some(has_gpu);
@@ -996,7 +997,9 @@ fn draw_paged(st: &mut State, s: &mut Screen, tp: Plan, avail: usize) {
 
 /// Box frames with the message in each body until the host's data arrives.
 fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
-    let p = plan(s.w, s.h, false, false);
+    // the boxes the host will have (or the screen had), so nothing moves
+    // when the data arrives
+    let p = plan_with(s.w, s.h, st.loading_layout());
     BARE.with(|b| b.set(s.w < BARE_BELOW && p.kind == Kind::Narrow));
     if p.kind == Kind::Ticker {
         s.text(0, 0, &st.host_name(), title_st(), s.w);
@@ -1006,7 +1009,17 @@ fn draw_loading(st: &mut State, s: &mut Screen, msg: &str) {
         return paint_theme(s);
     }
     let th = t();
-    for (r, col, num, title) in [(p.cpu, th.cpu_box, BOX_CPU, "cpu"), (p.mem, th.mem_box, BOX_MEM, "mem"), (p.disks, th.mem_box, BOX_DISKS, "disks"), (p.net, th.net_box, BOX_NET, "net")] {
+    let boxes = [
+        (p.cpu, th.cpu_box, BOX_CPU, "cpu"),
+        (p.mem, th.mem_box, BOX_MEM, "mem"),
+        (p.disks, th.mem_box, BOX_DISKS, "disks"),
+        (p.net, th.net_box, BOX_NET, "net"),
+        (p.gpu, th.cpu_box, BOX_GPU, "gpu"),
+        (p.power, pwr_box_ink(), BOX_POWER, "power"),
+        (p.procs, th.proc_box, BOX_PROCS, "proc"),
+        (p.sensors, th.cpu_box, BOX_SENSORS, "sensors"),
+    ];
+    for (r, col, num, title) in boxes {
         if r.h == 0 {
             continue;
         }
@@ -3736,6 +3749,55 @@ pub(crate) mod tests {
         s.clear();
         st.draw(&mut s);
         assert!(!st.pv.want_procs && !st.pv.want_sensors);
+    }
+
+    /// Switching to a host with nothing cached: frames are held back until
+    /// its screen is complete (or SETTLE_NS passes), and a placeholder keeps
+    /// the boxes the screen had instead of the bare four.
+    #[test]
+    fn a_first_switch_holds_frames_and_keeps_the_box_layout() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        fake_panels(&mut st);
+        st.hosts.push(Host { name: "other".into(), addr: "/nonexistent2".into(), token: String::new() });
+        let mut s = Screen::default();
+        s.resize(200, 55);
+        st.draw(&mut s);
+        let titles = |s: &Screen| -> Vec<&str> {
+            let text: String = s.back.iter().map(|c| c.ch).collect();
+            ["cpu", "mem", "disks", "net", "gpu", "power", "proc", "sensors"].into_iter().filter(|t| text.contains(&format!("{t}┌"))).collect()
+        };
+        let shown = titles(&s);
+        assert!(shown.len() >= 6, "{shown:?}");
+        let before = st.box_opts(st.has_power());
+        assert!(before.has_gpu && before.procs && before.sensors);
+        st.host_i = 1;
+        assert!(st.switch_state().is_none(), "nothing cached");
+        st.connecting = true;
+        assert!(st.settling(), "no data yet: held back");
+        // the placeholder: same boxes as before the switch
+        let o = st.loading_layout();
+        assert_eq!((o.has_gpu, o.has_power, o.procs, o.sensors), (before.has_gpu, before.has_power, before.procs, before.sensors));
+        s.clear();
+        st.draw(&mut s);
+        assert_eq!(titles(&s), shown, "the same boxes");
+        let text: String = s.back.iter().map(|c| c.ch).collect();
+        assert!(text.contains("connecting"));
+        // data without the process rows the screen shows: still held
+        st.connecting = false;
+        st.have_data = true;
+        st.pv.want_procs = true;
+        st.pv.have_procs = false;
+        st.conn = Some(crate::proto::Conn::new(crate::proto::Stream::Local(crate::sys::LocalStream::pair().unwrap().0)));
+        assert!(st.settling());
+        st.pv.have_procs = true;
+        st.pv.want_sensors = false;
+        assert!(!st.settling(), "complete: shown at once");
+        // the wait ends after SETTLE_NS even when incomplete
+        st.settle_until_ns = 1;
+        st.pv.have_procs = false;
+        assert!(!st.settling());
+        st.conn = None;
     }
 
     #[test]
