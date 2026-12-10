@@ -238,6 +238,35 @@ pub fn read_small(path: impl AsRef<Path>) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..n]).trim().to_string())
 }
 
+/// pread from offset 0 until EOF or `buf` is full.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn pread_all<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read_at(&mut buf[n..], n as u64) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(&buf[..n])
+}
+
+/// Single-shot pread at offset 0, for small sysfs, procfs and cgroupfs
+/// files (< buf.len()): they arrive whole in one call, without a second
+/// pread just to observe EOF.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn pread_one<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    loop {
+        match f.read_at(buf, 0) {
+            Ok(k) => return Some(&buf[..k]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+}
+
 pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
     let mut b = fs::DirBuilder::new();
     b.recursive(true);

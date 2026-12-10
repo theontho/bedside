@@ -11,7 +11,7 @@ use crate::sensors::{self, Hwmon};
 use crate::sys;
 use std::fs::File;
 use std::io;
-use crate::sys::FileExt;
+use crate::sys::{pread_all, pread_one};
 use std::path::Path;
 
 pub const MAX_CORES: usize = 256;
@@ -178,32 +178,6 @@ type V3dReading = (u64, Vec<u64>);
 
 fn open(path: impl AsRef<Path>) -> Option<File> {
     File::open(path).ok()
-}
-
-/// pread from offset 0 until EOF or `buf` is full.
-fn pread_all<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-    let mut n = 0;
-    while n < buf.len() {
-        match f.read_at(&mut buf[n..], n as u64) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    Some(&buf[..n])
-}
-
-/// Single-shot pread at offset 0 for small sysfs / single-record procfs files
-/// (< buf.len()), avoiding a redundant second pread syscall just to observe EOF.
-fn pread_one<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-    loop {
-        match f.read_at(buf, 0) {
-            Ok(k) => return Some(&buf[..k]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
 }
 
 /// /proc and /sys text is ASCII; tolerate stray bytes rather than drop the read.
