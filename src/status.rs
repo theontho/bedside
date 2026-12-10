@@ -175,8 +175,16 @@ pub fn chunk_stats(path: &str) -> io::Result<()> {
             }
             prev = v;
         }
-        // mode byte of the first column (see FORMAT.md)
-        let mode = e.body.first().copied().unwrap_or(0);
+        // mode byte of the first column, after its presence runs (see
+        // "Column encoding" in FORMAT.md)
+        let mut r = codec::Reader::new(e.body);
+        let mode = (|| {
+            for _ in 0..r.varint()? {
+                r.varint()?;
+            }
+            r.byte()
+        })()
+        .unwrap_or(0);
         let _ = writeln!(
             o,
             "{:<20} {:>6} B  {:>5} present  {:>5} changes  {:.2} bits/value  mode {mode}",
