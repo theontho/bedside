@@ -550,6 +550,10 @@ impl Info {
     pub(crate) fn as_str(&self) -> &str {
         &self.text
     }
+    /// The daemon answers compact queries (`c`).
+    pub(crate) fn compact(&self) -> bool {
+        self.num("proto").is_some_and(|v| v >= proto::VERSION_COMPACT as f64)
+    }
     fn set(&mut self, text: &[u8]) {
         self.text.clear();
         self.text.push_str(&String::from_utf8_lossy(&text[..text.len().min(8192)]));
@@ -1476,12 +1480,12 @@ impl<'c> State<'c> {
             start = start.max(s0);
         }
         let mut b = Vec::new();
-        proto::encode_query(&mut b, start, now, iv as u32, &self.graph_names());
+        proto::encode_query_as(&mut b, self.info.compact(), start, now, iv as u32, &self.graph_names());
         if self.conn.as_mut().is_none_or(|c| c.send(&b).is_err()) {
             return;
         }
-        let Ok(payload) = self.await_frame(resp::RESULT, 5000) else { return };
-        let Ok(f) = proto::decode_result(&payload) else { return };
+        let Ok((ty, payload)) = self.await_any(&[resp::RESULT, resp::COMPACT], 5000) else { return };
+        let Ok(f) = proto::decode_any(ty, &payload) else { return };
         for i in 0..f.nb as usize {
             let look = f.at(i);
             let d = self.derive(&look);
@@ -1504,11 +1508,16 @@ impl<'c> State<'c> {
     /// that arrive meanwhile are applied; a live sample is kept for after
     /// the history so it stays in time order.
     fn await_frame(&mut self, want: u8, timeout_ms: i32) -> Result<Vec<u8>, ConnError> {
+        self.await_any(&[want], timeout_ms).map(|(_, p)| p)
+    }
+
+    /// As `await_frame`, for a frame of any type in `want`.
+    fn await_any(&mut self, want: &[u8], timeout_ms: i32) -> Result<(u8, Vec<u8>), ConnError> {
         loop {
             let cn = self.conn.as_mut().ok_or(ConnError::Closed)?;
             match cn.poll_frame()? {
                 Some((ty, p)) => match ty {
-                    t if t == want => return Ok(p),
+                    t if want.contains(&t) => return Ok((t, p)),
                     resp::DIRECTORY => self.on_directory(&p),
                     resp::INFO => self.info.set(&p),
                     resp::JOBS => self.jobs.on_jobs(&p),
@@ -1543,7 +1552,7 @@ impl<'c> State<'c> {
                 resp::INFO => self.info.set(&p),
                 resp::JOBS => self.jobs.on_jobs(&p),
                 resp::AGENTS => self.agents.on_agents(&p),
-                resp::RESULT => self.on_result(&p),
+                resp::RESULT | resp::COMPACT => self.on_result(ty, &p),
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 _ => {}
@@ -1712,15 +1721,15 @@ impl<'c> State<'c> {
         let nb = want.clamp(8, ZMAX) as i64;
         let step = (span / nb).max(1) as u32;
         let mut b = Vec::new();
-        proto::encode_query(&mut b, end - span, end, step, &self.graph_names());
+        proto::encode_query_as(&mut b, self.info.compact(), end - span, end, step, &self.graph_names());
         // the answer arrives through drain_frames -> on_result
         if let Some(cn) = self.conn.as_mut() {
             let _ = cn.send(&b);
         }
     }
 
-    fn on_result(&mut self, payload: &[u8]) {
-        let Ok(f) = proto::decode_result(payload) else { return };
+    fn on_result(&mut self, ty: u8, payload: &[u8]) {
+        let Ok(f) = proto::decode_any(ty, payload) else { return };
         let mut z = std::mem::take(&mut self.z);
         let n = (f.nb as usize).min(ZMAX);
         z.n = n;

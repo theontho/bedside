@@ -1032,7 +1032,7 @@ impl<'a> Daemon<'a> {
                     self.write_live(out);
                 }
             }
-            req::QUERY => {
+            req::QUERY | req::QUERY_COMPACT => {
                 let mut r = Reader::new(payload);
                 let (start, stop) = (r.i64le().map_err(|_| "Corrupt")?, r.i64le().map_err(|_| "Corrupt")?);
                 let step = r.u32le().map_err(|_| "Corrupt")?.max(1);
@@ -1047,7 +1047,11 @@ impl<'a> Daemon<'a> {
                 check_query(start, stop, step, &raw)?;
                 let names: Vec<&str> = raw.iter().map(|b| std::str::from_utf8(b).unwrap_or("\0")).collect();
                 let res = self.db.query(&self.reg, &names, start, stop, step);
-                proto::encode_result_raw(out, &res, Some(&raw));
+                if ty == req::QUERY_COMPACT {
+                    proto::encode_result_compact(out, &res, Some(&raw));
+                } else {
+                    proto::encode_result_raw(out, &res, Some(&raw));
+                }
             }
             req::JOBS => {
                 let since = Reader::new(payload).i64le().unwrap_or(0);
@@ -1194,7 +1198,7 @@ mod tests {
 
     fn query_frame(start: i64, stop: i64, step: u32, names: &[&str]) -> Vec<u8> {
         let mut b = Vec::new();
-        proto::encode_query(&mut b, start, stop, step, names);
+        proto::encode_query_as(&mut b, false, start, stop, step, names);
         b
     }
 
@@ -1314,6 +1318,34 @@ mod tests {
         let win = |pat: &[u8]| body.windows(pat.len()).any(|w| w == pat);
         assert!(win(b"\x02\x00\xff\xfe"), "raw name echoed");
         assert!(win(b"\x05\x00cpu\0x"));
+    }
+
+    /// `c` is answered with `C`, which decodes to what `q` answers.
+    #[test]
+    fn compact_query_answers_like_query() {
+        let (_root, cfg) = test_cfg("dqc");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        let now = sys::now();
+        let mut frames = Vec::new();
+        for compact in [false, true] {
+            let mut b = Vec::new();
+            proto::encode_query_as(&mut b, compact, now - 600, now, 10, &["cpu", "nope"]);
+            c.write_all(&b).unwrap();
+            d.read_client(0);
+            let mut buf = vec![0u8; 1 << 16];
+            let n = c.read(&mut buf).unwrap();
+            buf.truncate(n);
+            frames.push(buf);
+        }
+        assert_eq!((frames[0][4], frames[1][4]), (resp::RESULT, resp::COMPACT));
+        assert!(frames[1].len() < frames[0].len());
+        let (r, k) = (proto::decode_any(frames[0][4], &frames[0][5..]).unwrap(), proto::decode_any(frames[1][4], &frames[1][5..]).unwrap());
+        assert_eq!((r.nb, r.series.len()), (k.nb, k.series.len()));
+        for (a, b) in r.series.iter().zip(&k.series) {
+            assert_eq!((&a.name, a.scale), (&b.name, b.scale));
+            assert!(a.b.iter().zip(&b.b).all(|(x, y)| (x.n, x.min, x.avg, x.max) == (y.n, y.min, y.avg, y.max)));
+        }
     }
 
     /// Regression: `q` with start = i64::MIN, end = i64::MAX overflowed
@@ -1607,7 +1639,7 @@ mod tests {
         assert_eq!(d.mode, Mode::Required);
         d.build_info();
         let info = String::from_utf8_lossy(&d.info).into_owned();
-        assert!(info.contains("\nproto=2\n") && info.contains("\nauth=required\n"), "{info}");
+        assert!(info.contains("\nproto=3\n") && info.contains("\nauth=required\n"), "{info}");
         // the good secret
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.5");
         let (mode, nonce) = hello(&mut d, i, &mut c);

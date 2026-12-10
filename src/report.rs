@@ -111,9 +111,11 @@ impl<'a> Source<'a> {
     pub fn query(&mut self, names: &[&str], start: i64, end: i64, step: u32) -> io::Result<RFrame> {
         if let Some(cn) = &mut self.conn {
             let mut b = Vec::new();
-            proto::encode_query(&mut b, start, end, step, names);
-            let payload = cn.request(&b, resp::RESULT, 60_000)?;
-            let f = proto::decode_result(&payload)?;
+            let compact = self.info.lines().any(|l| l.strip_prefix("proto=").and_then(|v| v.parse::<u32>().ok()).is_some_and(|v| v >= proto::VERSION_COMPACT));
+            proto::encode_query_as(&mut b, compact, start, end, step, names);
+            cn.send(&b)?;
+            let (ty, payload) = cn.await_any(&[resp::RESULT, resp::COMPACT], 60_000)?;
+            let f = proto::decode_any(ty, &payload)?;
             // callers index series by position: a daemon must answer every name
             if f.series.len() != names.len() {
                 return Err(crate::codec::Corrupt.into());
