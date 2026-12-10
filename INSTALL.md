@@ -35,4 +35,4 @@ hand.
 The TCP API, when enabled in the config, can require per-client tokens
 (`bedside token add NAME`, `[api] auth`; see "API tokens" in README.md); without
 them it is unauthenticated, so bind it only to a private interface. See README.md for configuration, CPU power on Linux (the
-optional `vitals-rapl` helper) and the rest.
+optional `bedside-rapl` helper) and the rest.
