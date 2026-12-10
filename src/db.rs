@@ -435,13 +435,7 @@ impl Db {
         let mut res = QueryResult::new(names, start, end, step, tier.name);
         store::query_files(&self.root, &tier, &mut res);
         // neither the raw nor the rollup files hold the open hour
-        if self.open_start < end && self.open_start.saturating_add(self.tiers.raw.chunk_secs as i64) > start {
-            for si in 0..res.series.len() {
-                let Some(id) = reg.find(&res.series[si].name) else { continue };
-                let Some(Some(c)) = self.cols.get(id as usize) else { continue };
-                res.add_raw_slots(si, self.open_start, self.interval, c.iter().map(|&v| v as i64), reg.get(id).scale);
-            }
-        }
+        self.add_open_to_result(reg, &mut res);
         res
     }
 }
@@ -450,6 +444,13 @@ impl Db {
 mod tests {
     use super::*;
     use crate::store::TmpDir;
+
+    /// Append a WAL record (length, CRC32, payload) to `w`.
+    fn wal_rec(w: &mut Vec<u8>, p: &[u8]) {
+        w.u32le(p.len() as u32);
+        w.u32le(codec::crc32(p));
+        w.extend_from_slice(p);
+    }
 
     #[test]
     fn the_wal_is_readable_without_a_daemon() {
@@ -562,11 +563,7 @@ mod tests {
         // CRC-valid records whose deltas overflow i64 when summed
         let root = TmpDir::new("walwild");
         let mut w = Vec::new();
-        let mut rec = |p: &[u8]| {
-            w.u32le(p.len() as u32);
-            w.u32le(codec::crc32(p));
-            w.extend_from_slice(p);
-        };
+        let mut rec = |p: &[u8]| wal_rec(&mut w, p);
         let mut h = vec![b'H'];
         h.i64le(1_796_594_400);
         h.u32le(1);
@@ -597,11 +594,7 @@ mod tests {
         for start in [i64::MAX - 100, i64::MIN + 7, 1_796_594_400] {
             let root = TmpDir::new("walstart");
             let mut w = Vec::new();
-            let mut rec = |p: &[u8]| {
-                w.u32le(p.len() as u32);
-                w.u32le(codec::crc32(p));
-                w.extend_from_slice(p);
-            };
+            let mut rec = |p: &[u8]| wal_rec(&mut w, p);
             let mut h = vec![b'H'];
             h.i64le(start);
             h.u32le(1);
