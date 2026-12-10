@@ -103,14 +103,7 @@ fn rows(v: Option<&Value>) -> Vec<Row> {
 }
 
 fn dur(s: f64) -> SBuf<24> {
-    let s = s.max(0.0) as u64;
-    if s < 3600 {
-        sf!(24, "{}m{:02}s", s / 60, s % 60)
-    } else if s < 86400 {
-        sf!(24, "{}h{:02}m", s / 3600, s % 3600 / 60)
-    } else {
-        sf!(24, "{}d{:02}h", s / 86400, s % 86400 / 3600)
-    }
+    sf!(24, "{}", sys::Dur { s: s.max(0.0) as u64, secs: true, days_from: 86400 })
 }
 
 impl View {
