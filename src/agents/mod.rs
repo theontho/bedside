@@ -108,6 +108,15 @@ pub struct DayRow {
     pub active_min: u64,
 }
 
+impl DayRow {
+    fn add(&mut self, o: &DayRow) {
+        self.u.add(&o.u);
+        self.reqs += o.reqs;
+        self.sessions += o.sessions;
+        self.active_min += o.active_min;
+    }
+}
+
 type DayKey = (String, Kind, String, String);
 
 #[derive(Default)]
@@ -149,6 +158,8 @@ pub struct Tracker {
     /// tokens per minute of the last hour, all kinds (minute, tokens)
     spark: Vec<(i64, u64)>,
     repos: HashMap<String, (String, String)>,
+    /// `.git` lookups of the current pass or live request (see git_root_cached)
+    git_dirs: GitDirs,
     buf: Vec<u8>,
     /// live list: the last process scan, and CPU times for rates
     procs_at_ns: u64,
@@ -166,6 +177,12 @@ pub struct Tracker {
     pub passes: u64,
 }
 
+/// Modification time in ns (a directory's or database's version).
+fn mtime_ns(m: &std::fs::Metadata) -> i128 {
+    use crate::sys::MetadataExt;
+    m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128
+}
+
 fn local_day(ts: i64) -> String {
     let tm = sys::local_tm(ts);
     format!("{:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday)
@@ -173,25 +190,33 @@ fn local_day(ts: i64) -> String {
 
 /// The repository of a working directory: its git root, or for a linked
 /// worktree the main repository and the worktree's name.
+#[cfg(test)]
 pub fn git_root(cwd: &str) -> (String, String) {
+    git_root_cached(cwd, &mut HashMap::new())
+}
+
+/// What a directory's `.git` says, by directory (None: it has none).
+type GitDirs = HashMap<PathBuf, Option<(String, String)>>;
+
+/// `git_root`, looking at each directory's `.git` once per `dirs`: the
+/// working directories of a host's logs share their parents, and a stat
+/// under an automounted path (/home on macOS) takes milliseconds.
+fn git_root_cached(cwd: &str, dirs: &mut GitDirs) -> (String, String) {
     if cwd.is_empty() {
         return (String::new(), String::new());
     }
     let mut p = Path::new(cwd);
     for _ in 0..40 {
-        let g = p.join(".git");
-        if let Ok(m) = std::fs::symlink_metadata(&g) {
-            if m.is_dir() {
-                return (p.to_string_lossy().into_owned(), String::new());
+        let found = match dirs.get(p) {
+            Some(r) => r.clone(),
+            None => {
+                let r = dot_git(p);
+                dirs.insert(p.to_path_buf(), r.clone());
+                r
             }
-            let wt = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if let Some(txt) = sys::read_small(&g)
-                && let Some(gd) = txt.trim().strip_prefix("gitdir:")
-                && let Some((main, _)) = gd.trim().split_once("/.git/worktrees/")
-            {
-                return (main.to_string(), wt);
-            }
-            return (p.to_string_lossy().into_owned(), String::new());
+        };
+        if let Some(r) = found {
+            return r;
         }
         match p.parent() {
             Some(q) if q != p => p = q,
@@ -199,6 +224,23 @@ pub fn git_root(cwd: &str) -> (String, String) {
         }
     }
     (cwd.to_string(), String::new())
+}
+
+/// The repository `p/.git` makes `p` part of, if there is one.
+fn dot_git(p: &Path) -> Option<(String, String)> {
+    let g = p.join(".git");
+    let m = std::fs::symlink_metadata(&g).ok()?;
+    if m.is_dir() {
+        return Some((p.to_string_lossy().into_owned(), String::new()));
+    }
+    let wt = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if let Some(txt) = sys::read_small(&g)
+        && let Some(gd) = txt.trim().strip_prefix("gitdir:")
+        && let Some((main, _)) = gd.trim().split_once("/.git/worktrees/")
+    {
+        return Some((main.to_string(), wt));
+    }
+    Some((p.to_string_lossy().into_owned(), String::new()))
 }
 
 /// The last path component ("" stays "").
@@ -246,6 +288,7 @@ impl Tracker {
             limits: Vec::new(),
             spark: Vec::new(),
             repos: HashMap::new(),
+            git_dirs: HashMap::new(),
             buf: Vec::new(),
             procs_at_ns: 0,
             procs: Vec::new(),
@@ -273,7 +316,7 @@ impl Tracker {
         if let Some(r) = self.repos.get(cwd) {
             return r.clone();
         }
-        let r = git_root(cwd);
+        let r = git_root_cached(cwd, &mut self.git_dirs);
         if self.repos.len() > 4096 {
             self.repos.clear();
         }
@@ -290,8 +333,7 @@ impl Tracker {
         if !m.is_dir() {
             return (None, false);
         }
-        use crate::sys::MetadataExt;
-        let mt = m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128;
+        let mt = mtime_ns(&m);
         let stale = self.dirs.get(p).is_none_or(|d| d.mtime_ns != mt);
         if stale {
             let mut e = DirEnt { mtime_ns: mt, ..DirEnt::default() };
@@ -383,8 +425,7 @@ impl Tracker {
             let cutoff = now - self.o.retention;
             if self.files.iter().any(|f| f.kind == Some(Kind::OpenCode) && f.mtime < cutoff) {
                 self.files.retain(|f| f.kind != Some(Kind::OpenCode) || f.mtime >= cutoff);
-                self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
-                self.dirty = true;
+                self.reindex();
             }
             return;
         }
@@ -428,10 +469,15 @@ impl Tracker {
         // forget logs that were deleted
         if self.files.iter().any(|f| f.gone) {
             self.files.retain(|f| !f.gone);
-            self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
-            self.dirty = true;
+            self.reindex();
         }
         self.discover_synced = true;
+    }
+
+    /// Rebuild `index` after logs were dropped from `files`.
+    fn reindex(&mut self) {
+        self.index = self.files.iter().enumerate().map(|(i, f)| (f.path.clone(), i)).collect();
+        self.dirty = true;
     }
 
     /// OpenCode databases: `opencode*.db` in its data directory (a channel
@@ -531,6 +577,7 @@ impl Tracker {
 
     pub fn pass(&mut self, t: i64) {
         let t0 = sys::mono_ns();
+        self.git_dirs.clear();
         if t >= self.next_discover {
             self.discover(t);
             self.next_discover = t + DISCOVER_SECS;
@@ -836,11 +883,7 @@ impl Tracker {
         let mut per: BTreeMap<Kind, DayRow> = BTreeMap::new();
         for ((d, k, _, _), r) in &self.days {
             if *d == today {
-                let e = per.entry(*k).or_default();
-                e.u.add(&r.u);
-                e.reqs += r.reqs;
-                e.sessions += r.sessions;
-                e.active_min += r.active_min;
+                per.entry(*k).or_default().add(r);
             }
         }
         for (i, (k, r)) in per.iter().enumerate() {
@@ -851,14 +894,9 @@ impl Tracker {
             usage_json(out, &r.u);
             let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}}}", r.reqs, r.sessions, r.active_min);
         }
-        out.push_str("],\"limits\":[");
-        for (i, (k, l)) in self.limits.iter().filter(|(_, l)| l.current(now)).enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), sys::zf(l.used_pct), l.resets_at, l.ts);
-        }
-        out.push_str("],\"spark\":[");
+        out.push_str("],\"limits\":");
+        write_limits(out, &self.limits, now);
+        out.push_str(",\"spark\":[");
         let m0 = now / 60 - 59;
         for m in m0..=now / 60 {
             if m > m0 {
@@ -918,6 +956,7 @@ impl Tracker {
     /// recent session log of its kind and working directory), and every
     /// session whose log was written in the last 15 minutes.
     fn live(&mut self, now: i64) -> Vec<Live> {
+        self.git_dirs.clear();
         // group logs by session (a Claude subagent log joins its parent)
         let m0 = now / 60 - 59;
         let mut by: HashMap<(Kind, String), Live> = HashMap::new();
@@ -956,7 +995,7 @@ impl Tracker {
         }
         let mut out: Vec<Live> = Vec::new();
         let mut claimed: Vec<(Kind, String)> = Vec::new();
-        let procs = self.procs.clone();
+        let procs = std::mem::take(&mut self.procs);
         // each agent process takes the newest unclaimed main log of its kind
         // whose working directory is the process's, or (an agent that
         // changed directory) whose Claude project folder is the process's
@@ -1003,13 +1042,14 @@ impl Tracker {
             l.nprocs = a.nprocs;
             out.push(l);
         }
+        self.procs = procs;
         for (key, l) in by {
             if l.main && l.last >= now - HOT_SECS && !claimed.contains(&key) {
                 out.push(l);
             }
         }
         for l in &mut out {
-            let (repo, wt) = self.repo_of(&l.cwd.clone());
+            let (repo, wt) = self.repo_of(&l.cwd);
             l.repo = repo;
             l.worktree = wt;
             let busy = l.cpu.is_some_and(|c| c > 5.0);
@@ -1318,6 +1358,18 @@ impl Live {
     }
 }
 
+/// The plan limits that are current at `now` as a JSON array.
+fn write_limits(out: &mut String, limits: &[(Kind, Limit)], now: i64) {
+    out.push('[');
+    for (i, (k, l)) in limits.iter().filter(|(_, l)| l.current(now)).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), sys::zf(l.used_pct), l.resets_at, l.ts);
+    }
+    out.push(']');
+}
+
 /// The per-day table from `since` (0: none) as a JSON array.
 pub fn write_days(out: &mut String, days: &BTreeMap<DayKey, DayRow>, since: i64, details: bool) {
     out.push('[');
@@ -1433,14 +1485,9 @@ pub fn parse_state(text: &str) -> State {
 /// state file (no live sessions).
 pub fn offline_json(data_dir: &Path, now: i64, since: i64) -> String {
     let st = std::fs::read(data_dir.join("agents").join(STATE_FILE)).map(|b| parse_state(&String::from_utf8_lossy(&b))).unwrap_or_default();
-    let mut o = format!("{{\"t\":{now},\"details\":true,\"offline\":true,\"kinds\":[],\"live\":[],\"today\":[],\"limits\":[");
-    for (i, (k, l)) in st.limits.iter().filter(|(_, l)| l.current(now)).enumerate() {
-        if i > 0 {
-            o.push(',');
-        }
-        let _ = write!(o, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), sys::zf(l.used_pct), l.resets_at, l.ts);
-    }
-    o.push_str("],\"spark\":[],\"days\":");
+    let mut o = format!("{{\"t\":{now},\"details\":true,\"offline\":true,\"kinds\":[],\"live\":[],\"today\":[],\"limits\":");
+    write_limits(&mut o, &st.limits, now);
+    o.push_str(",\"spark\":[],\"days\":");
     write_days(&mut o, &st.days, since, true);
     o.push('}');
     o
