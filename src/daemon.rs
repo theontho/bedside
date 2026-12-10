@@ -259,7 +259,10 @@ impl Client {
         if self.out_pos == self.out.len() {
             self.out.clear();
             self.out_pos = 0;
-        } else if self.out_pos >= 1 << 20 {
+        } else if self.out_pos >= 1 << 20 && self.out_pos >= self.pending() {
+            // only once at least as much was sent as is left: each compaction
+            // moves no more than was written since the last one (a 16 MB
+            // answer drained at every MB moved ~130 MB)
             self.out.drain(..self.out_pos);
             self.out_pos = 0;
         }

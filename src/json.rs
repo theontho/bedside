@@ -169,6 +169,10 @@ impl P<'_> {
         self.i += 1;
         let mut out = Vec::new();
         loop {
+            // copy the run up to the next quote or backslash in one go
+            let run = self.s[self.i..].iter().position(|&c| c == b'"' || c == b'\\').unwrap_or(self.s.len() - self.i);
+            out.extend_from_slice(&self.s[self.i..self.i + run]);
+            self.i += run;
             let Some(&c) = self.s.get(self.i) else { return self.err() };
             self.i += 1;
             match c {
@@ -251,5 +255,9 @@ mod tests {
         assert!(parse("[1,]").is_err());
         assert!(parse(&"[".repeat(1000)).is_err());
         assert_eq!(quote("a\"b\u{1}"), r#""a\"b\u0001""#);
+        // runs between escapes, escapes at both ends, a surrogate pair
+        assert_eq!(parse(r#""\tab\u00e9cd\\ef\ud83d\ude00""#), Ok(Value::Str("\tab\u{e9}cd\\ef\u{1f600}".into())));
+        assert_eq!(parse(r#""abc"#), Err(ParseError(4)));
+        assert_eq!(parse(r#""ab\"#), Err(ParseError(4)));
     }
 }

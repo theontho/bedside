@@ -183,6 +183,10 @@ unsafe extern "C" {
     pub fn CFArrayGetValueAtIndex(a: CFTypeRef, i: CFIndex) -> CFTypeRef;
     pub fn CFNumberCreate(alloc: *const c_void, ty: CFIndex, v: *const c_void) -> CFTypeRef;
     pub fn CFNumberGetValue(n: CFTypeRef, ty: CFIndex, v: *mut c_void) -> u8;
+    pub fn CFPreferencesCopyValue(key: CFTypeRef, app: CFTypeRef, user: CFTypeRef, host: CFTypeRef) -> CFTypeRef;
+    pub static kCFPreferencesAnyApplication: CFTypeRef;
+    pub static kCFPreferencesCurrentUser: CFTypeRef;
+    pub static kCFPreferencesAnyHost: CFTypeRef;
     pub static kCFTypeArrayCallBacks: Opaque;
     pub static kCFTypeDictionaryKeyCallBacks: Opaque;
     pub static kCFTypeDictionaryValueCallBacks: Opaque;

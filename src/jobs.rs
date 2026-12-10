@@ -353,6 +353,8 @@ pub struct Tracker {
     acc_gpu_j: [f64; crate::collect::MAX_GPUS],
     last_gpu_query: i64,
     last_persist: i64,
+    /// what live.state holds (written by this tracker), to skip rewriting it
+    persisted: Option<String>,
     last_retention: i64,
     files: Files,
     #[cfg(target_os = "linux")]
@@ -394,6 +396,7 @@ impl Tracker {
             acc_gpu_j: [0.0; crate::collect::MAX_GPUS],
             last_gpu_query: 0,
             last_persist: 0,
+            persisted: None,
             last_retention: 0,
             files: Files { dir, scratch: Scratch::new() },
             #[cfg(target_os = "linux")]
@@ -786,7 +789,7 @@ impl Tracker {
     }
 
     /// Persist live accumulators so a daemon restart keeps job energy and peaks.
-    fn persist(&self) {
+    fn persist(&mut self) {
         let mut b = String::new();
         for j in self.jobs.iter().filter(|j| j.alive) {
             let _ = writeln!(
@@ -794,7 +797,14 @@ impl Tracker {
                 "{} {} {:.3} {:.3} {:.3} {} {} {:.1} {} {:.1}",
                 j.unit, j.start, crate::sys::zf(j.e_cpu_j), crate::sys::zf(j.e_gpu_j), crate::sys::zf(j.cores_max), j.mem_peak, j.vram_peak, crate::sys::zf(j.sm_sum), j.sm_n, crate::sys::zf(j.gpu_active_s));
         }
-        let _ = sys::write_atomic(&self.files.dir, "live.state", b.as_bytes());
+        // unchanged (no live jobs, most of the time): no rewrite, which is
+        // two F_FULLFSYNCs on macOS
+        if self.persisted.as_deref() == Some(b.as_str()) {
+            return;
+        }
+        if sys::write_atomic(&self.files.dir, "live.state", b.as_bytes()).is_ok() {
+            self.persisted = Some(b);
+        }
     }
 
     fn restore(&self, j: &mut Job) {
@@ -1852,6 +1862,25 @@ mod tests {
         assert_eq!(res.find("mem").unwrap().aggs[3].min, 512);
         assert_eq!(read_job_series(&dir.0, "agent-coord-L42-1.scope", 0).find("cpu").unwrap().aggs[149].max, 1490);
         assert_eq!(read_job_series(&dir.0, "L43", 0).find("cpu").unwrap().aggs[0].n, 0);
+    }
+
+    #[test]
+    fn live_state_is_rewritten_only_when_it_changes() {
+        let tmp = TmpDir::new("jobspersist");
+        let mut cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
+        crate::config::finish(&mut cfg);
+        let mut t = Tracker::new(&cfg).unwrap();
+        let path = t.files.dir.join("live.state");
+        t.persist();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        // unchanged: not written again (a removed file stays removed)
+        std::fs::remove_file(&path).unwrap();
+        t.persist();
+        assert!(!path.exists());
+        // a different content is written
+        t.persisted = Some("x".into());
+        t.persist();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
     }
 
     #[test]
