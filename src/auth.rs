@@ -107,21 +107,23 @@ impl Mode {
 
 // ----------------------------------------------------------------- crypto
 
-/// HMAC-SHA256(secret, nonce || CONTEXT).
-pub fn mac(secret: &Secret, nonce: &Nonce) -> [u8; MAC_LEN] {
+/// The HMAC-SHA256 state after (nonce || CONTEXT) under `secret`.
+fn hmac_of(secret: &Secret, nonce: &Nonce) -> Hmac<Sha256> {
     let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("HMAC takes any key length");
     m.update(nonce);
     m.update(CONTEXT);
-    m.finalize().into_bytes().into()
+    m
+}
+
+/// HMAC-SHA256(secret, nonce || CONTEXT).
+pub fn mac(secret: &Secret, nonce: &Nonce) -> [u8; MAC_LEN] {
+    hmac_of(secret, nonce).finalize().into_bytes().into()
 }
 
 /// Whether `tag` is the MAC of `nonce` under `secret`; constant time in
 /// the tag's contents (hmac's `verify_slice`).
 pub fn verify(secret: &Secret, nonce: &Nonce, tag: &[u8]) -> bool {
-    let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("HMAC takes any key length");
-    m.update(nonce);
-    m.update(CONTEXT);
-    m.verify_slice(tag).is_ok()
+    hmac_of(secret, nonce).verify_slice(tag).is_ok()
 }
 
 /// Fill `buf` from the OS random source (getentropy: Linux 3.17+/glibc
@@ -141,9 +143,10 @@ pub fn random(buf: &mut [u8]) -> io::Result<()> {
 }
 
 pub fn hex(b: &[u8]) -> String {
+    use std::fmt::Write as _;
     let mut s = String::with_capacity(b.len() * 2);
     for x in b {
-        s.push_str(&format!("{x:02x}"));
+        let _ = write!(s, "{x:02x}");
     }
     s
 }
@@ -525,13 +528,6 @@ impl std::fmt::Debug for Key {
     }
 }
 
-fn expand(p: &str) -> PathBuf {
-    match p.strip_prefix("~/") {
-        Some(rest) => PathBuf::from(format!("{}/{rest}", sys::home())),
-        None => PathBuf::from(p),
-    }
-}
-
 /// Parse `NAME SECRET` (or `NAME:SECRET`): a key file's first line.
 fn parse_key(text: &str) -> Result<Key, String> {
     let line = text.lines().map(|l| l.split('#').next().unwrap_or("").trim()).find(|l| !l.is_empty()).ok_or("empty")?;
@@ -548,7 +544,7 @@ fn parse_key(text: &str) -> Result<Key, String> {
 /// holding `NAME SECRET`, as `bedside token add` prints) or `env:VAR`.
 pub fn load_key(spec: &str) -> Result<Key, String> {
     if let Some(p) = spec.strip_prefix("file:") {
-        let path = expand(p);
+        let path = PathBuf::from(crate::config::expand(p));
         let text = read_private(&path)?.ok_or_else(|| format!("{}: no such file", path.display()))?;
         return parse_key(&text).map_err(|e| format!("{}: {e}", path.display()));
     }
