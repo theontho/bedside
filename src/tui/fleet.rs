@@ -6,7 +6,7 @@
 use super::btop::{self, Reg, Rect, gtext, hi_st, paint_theme, pct_style, st_, t, tag, tag_r, title_st, warn_st};
 use super::graph::{self, ColorBy, Grad};
 use super::term::{Ink, Screen, Style};
-use super::{zf, Dir, GpuKind, Hist, Info, gpus_of, human, power_of, sf, ulen, watts_str};
+use super::{Dir, GpuKind, Hist, Info, gpus_of, human, power_of, sf, ulen, watts_str};
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, ConnError, Stream, resp};
 use super::input::{Act, Hint, Hits, Nav};
@@ -874,7 +874,7 @@ fn host_box(s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     {
         let charging = h.dir.get("ac").unwrap_or(0.0) > 0.0;
         let sym = btop::batt_sym(bp, charging);
-        let bt = sf!(24, "BAT{sym} {bp:.0}%", bp = zf(bp));
+        let bt = sf!(24, "BAT{sym} {bp:.0}%");
         let bst = if bp < 20.0 && !charging { warn_st() } else { title_st() };
         let mw = 8;
         if end > x + ulen(&bt) + mw + 3 + 12 {
@@ -969,7 +969,7 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
     }
     // CPU ■■■■■■ 42% ⣀⣤⣶ 66°C
     {
-        let right = d.get("t.cpu").map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C", c = zf(c)));
+        let right = d.get("t.cpu").map_or(sf!(16, ""), |c| sf!(16, "{c:.0}°C"));
         meter_row(s, in_.sub(0, y, in_.r.w, 1), "CPU", d.get("cpu"), &h.h_cpu, &right, t().cpu);
         y += 1;
     }
@@ -1041,7 +1041,7 @@ fn ram_row(s: &mut Screen, g: Reg, d: &Dir) {
     let bw = w.saturating_sub(4 + 5 + rw);
     btop::mem_meter(s, g, 4, bw, &v, total);
     if w >= 4 + bw + 5 {
-        g.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%", pct = zf(pct)), pct_style(Some(pct)));
+        g.text_r(s, 4 + bw + 5, 0, &sf!(8, "{pct:.0}%"), pct_style(Some(pct)));
     }
     if !right.is_empty() {
         g.text_r(s, w, 0, &right, Style::PLAIN);
@@ -1072,25 +1072,25 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
         parts.push(sf!(48, "▼{} ▲{}", human(rx, "/s"), human(tx, "/s")));
     }
     if let Some(u) = disk {
-        parts.push(sf!(48, "disk {u:.0}%", u = zf(u)));
+        parts.push(sf!(48, "disk {u:.0}%"));
     }
     if let Some(c) = tmax {
-        parts.push(sf!(48, "max {c:.0}°C", c = zf(c)));
+        parts.push(sf!(48, "max {c:.0}°C"));
     }
     if let Some(l) = d.get("load1") {
-        parts.push(sf!(48, "load {l:.1}", l = zf(l)));
+        parts.push(sf!(48, "load {l:.1}"));
     }
     // coding agents: active sessions and tokens per minute (src/agents)
     let ses = d.get("ses").unwrap_or(0.0);
     let tok: f64 = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w"].iter().filter_map(|n| d.get(n)).sum();
     if ses > 0.0 || tok > 0.0 {
-        parts.push(sf!(48, "agents {:.0} {}tok/m", zf(ses), crate::agents::report::count(tok)));
+        parts.push(sf!(48, "agents {:.0} {}tok/m", ses, crate::agents::report::count(tok)));
     }
     // the busiest process (its name hidden at privacy 2)
     if !h.top_name.is_empty()
         && let Some(cpu) = h.top_cpu
     {
-        parts.push(if super::privacy() >= 2 { sf!(48, "top {:.0}%", zf(cpu)) } else { sf!(48, "top {} {:.0}%", h.top_name, zf(cpu)) });
+        parts.push(if super::privacy() >= 2 { sf!(48, "top {:.0}%", cpu) } else { sf!(48, "top {} {:.0}%", h.top_name, cpu) });
     }
     let mut x = 0;
     for (i, p) in parts.iter().enumerate() {

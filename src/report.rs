@@ -21,10 +21,6 @@ fn bad_args(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
 
-fn silent_bad_args() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, "BadArgs")
-}
-
 pub struct Source<'a> {
     cfg: &'a Config,
     conn: Option<Conn>,
@@ -219,7 +215,7 @@ pub(crate) fn parse_since(arg: Option<&str>, default: &str) -> io::Result<i64> {
 fn json_num(out: &mut String, v: Option<f64>) {
     match v {
         Some(x) if x.is_finite() => {
-            let _ = write!(out, "{x:.3}", x = crate::sys::zf(x));
+            let _ = write!(out, "{x:.3}");
         }
         _ => out.push_str("null"),
     }
@@ -936,16 +932,15 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         o.push_str(",\"agents\":");
         match &ag {
             Some(a) => {
-                let z = crate::sys::zf;
                 let _ = write!(
                     o,
                     "{{\"tokens\":{:.0},\"in\":{:.0},\"out\":{:.0},\"cache_r\":{:.0},\"cache_w\":{:.0},\"reason\":{:.0},\"cost_usd\":",
-                    z(a[0] + a[1] + a[2] + a[3]),
-                    z(a[0]),
-                    z(a[1]),
-                    z(a[2]),
-                    z(a[3]),
-                    z(a[4])
+                    a[0] + a[1] + a[2] + a[3],
+                    a[0],
+                    a[1],
+                    a[2],
+                    a[3],
+                    a[4]
                 );
                 json_num(&mut o, Some(a[5]));
                 o.push('}');
@@ -986,29 +981,29 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         src.label,
         sys::fmt_local(start),
         sys::fmt_local(now)
-    , coverage = crate::sys::zf(coverage));
+    );
     let _ = writeln!(o, "{:<18} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9}  time above", "series", "unit", "avg", "p5", "p50", "p95", "max");
     for s in &stats {
         let above = match (s.above, s.thr) {
-            (Some(p), Some(t)) => format!("{p:>5.1}% >{t}", p = crate::sys::zf(p)),
+            (Some(p), Some(t)) => format!("{p:>5.1}% >{t}"),
             _ => String::new(),
         };
         let _ = writeln!(
             o,
             "{:<18} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1}  {above}",
-            s.name, s.unit, crate::sys::zf(s.avg), crate::sys::zf(s.p5), crate::sys::zf(s.p50), crate::sys::zf(s.p95), crate::sys::zf(s.max));
+            s.name, s.unit, s.avg, s.p5, s.p50, s.p95, s.max);
     }
     o.push('\n');
     match es.method {
         Some(m) => {
-            let _ = writeln!(o, "energy   {:.2} kWh over {:.1} h  ·  avg {:.0} W  ·  {}", crate::sys::zf(es.kwh), crate::sys::zf(es.covered_s / 3600.0), crate::sys::zf(es.avg_w), m.text());
+            let _ = writeln!(o, "energy   {:.2} kWh over {:.1} h  ·  avg {:.0} W  ·  {}", es.kwh, es.covered_s / 3600.0, es.avg_w, m.text());
             if let Some(p) = price {
-                let _ = writeln!(o, "cost     {cur}{:.2} at {cur}{p}/kWh", crate::sys::zf(es.kwh * p));
+                let _ = writeln!(o, "cost     {cur}{:.2} at {cur}{p}/kWh", es.kwh * p);
             }
             if let Some(w) = es.idle_w {
-                let _ = write!(o, "idle     floor (p5) {w:.0} W  ·  {:.0} kWh/year", crate::sys::zf(w * 8.766), w = crate::sys::zf(w));
+                let _ = write!(o, "idle     floor (p5) {w:.0} W  ·  {:.0} kWh/year", w * 8.766);
                 if let Some(p) = price {
-                    let _ = write!(o, "  ·  {cur}{:.0}/year", crate::sys::zf(w * 8.766 * p));
+                    let _ = write!(o, "  ·  {cur}{:.0}/year", w * 8.766 * p);
                 }
                 o.push('\n');
             }
@@ -1025,7 +1020,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
             count(a[1]),
             count(a[2]),
             count(a[3]),
-            crate::sys::zf(a[5])
+            a[5]
         );
     }
     hour_table(&mut o, &hours);
@@ -1069,13 +1064,13 @@ fn hour_table(o: &mut String, hours: &[(&str, [Option<f64>; 24])]) {
         for (name, hs) in hours {
             match hs[h] {
                 Some(v) if *name == "mem.used" => {
-                    let _ = write!(o, " {:>10.1}", crate::sys::zf(v / 1024.0));
+                    let _ = write!(o, " {:>10.1}", v / 1024.0);
                 }
                 Some(v) if *name == "load1" => {
-                    let _ = write!(o, " {:>10.2}", crate::sys::zf(v));
+                    let _ = write!(o, " {:>10.2}", v);
                 }
                 Some(v) => {
-                    let _ = write!(o, " {:>10.1}", crate::sys::zf(v));
+                    let _ = write!(o, " {:>10.1}", v);
                 }
                 None => {
                     let _ = write!(o, " {:>10}", "-");
@@ -1187,15 +1182,15 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
                 json::quote(&r.key),
                 r.count,
                 r.live,
-                crate::sys::zf(r.wall),
-                crate::sys::zf(r.res_core_s / 3600.0),
-                crate::sys::zf(r.used_core_s / 3600.0),
-                crate::sys::zf(r.p95_max),
-                crate::sys::zf(r.mem_peak),
-                crate::sys::zf(r.res_mem),
-                crate::sys::zf(r.vram_peak),
-                crate::sys::zf(r.gpu_s),
-                crate::sys::zf(r.wh));
+                r.wall,
+                r.res_core_s / 3600.0,
+                r.used_core_s / 3600.0,
+                r.p95_max,
+                r.mem_peak,
+                r.res_mem,
+                r.vram_peak,
+                r.gpu_s,
+                r.wh);
             json_num(&mut o, price.map(|p| r.wh / 1000.0 * p));
             o.push('}');
         }
@@ -1233,8 +1228,7 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
     write_out(&o)
 }
 
-/// One line of the `jobs` table; numbers round as Zig's `{d:.1}` (ties away
-/// from zero on the shortest decimal), not as Rust's `{:.1}`.
+/// One line of the `jobs` table.
 fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
     let key = if r.key.is_empty() { "(none)" } else { sys::str_prefix(&r.key, 30) };
     let mem = format!(
@@ -1247,12 +1241,12 @@ fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
         "{key:<30} {:>4} {:>8} {:>13} {:>5.1} {mem:>15} {:>7} {:>6.1} {:>9} {:>8}{}",
         r.count,
         dur(r.wall),
-        format!("{:.1}/{:.1}", crate::sys::zf(r.used_core_s / 3600.0), crate::sys::zf(r.res_core_s / 3600.0)),
-        crate::sys::zf(r.p95_max),
+        format!("{:.1}/{:.1}", r.used_core_s / 3600.0, r.res_core_s / 3600.0),
+        r.p95_max,
         if r.vram_peak > 0.0 { sys::human_bytes(r.vram_peak) } else { "-".into() },
-        crate::sys::zf(r.gpu_s / 3600.0),
-        format!("{:.1}Wh", crate::sys::zf(r.wh)),
-        price.map_or("-".into(), |p| format!("{cur}{:.2}", crate::sys::zf(r.wh / 1000.0 * p))),
+        r.gpu_s / 3600.0,
+        format!("{:.1}Wh", r.wh),
+        price.map_or("-".into(), |p| format!("{cur}{:.2}", r.wh / 1000.0 * p)),
         if r.live > 0 { "  (running)" } else { "" }
     );
 }
@@ -1432,23 +1426,23 @@ pub fn export_csv(
     let mut src = Source::open(cfg, host)?;
     let start_raw = parse_since(since, "1d")?;
     let end = match until {
-        Some(u) => sys::parse_time(u, sys::now()).ok_or_else(silent_bad_args)?,
+        Some(u) => sys::parse_time(u, sys::now()).ok_or_else(|| bad_args(format!("bad --until '{u}' (use 7d, 12h, 30m or YYYY-MM-DD[ HH:MM])")))?,
         None => sys::now(),
     };
-    // as Zig: BadArgs without a message (exit 1)
-    if end <= start_raw {
-        return Err(silent_bad_args());
-    }
     // the store cannot hold times outside ±2^62 s; refusing them here keeps
     // the bucket arithmetic below from overflowing
     if !sys::sane_time(start_raw) || !sys::sane_time(end) {
-        return Err(silent_bad_args());
+        return Err(bad_args("--since or --until is out of range".into()));
+    }
+    if end <= start_raw {
+        return Err(bad_args("--until must be later than --since".into()));
     }
     let span = end - start_raw;
     let mut step = match step_arg {
         Some(s) => {
-            let v = sys::parse_duration(s).ok_or_else(silent_bad_args)?;
-            u32::try_from(v).map_err(|_| silent_bad_args())?.max(1)
+            let bad = || bad_args(format!("bad --step '{s}' (use a duration such as 10s, 1m or 1h)"));
+            let v = sys::parse_duration(s).ok_or_else(bad)?;
+            u32::try_from(v).map_err(|_| bad())?.max(1)
         }
         None => pick_step(src.interval, span, 200_000),
     };
@@ -1558,7 +1552,7 @@ pub fn export_csv(
                         let v = slab[idx * snb + i];
                         (v != proto::NONE).then(|| v as f64 / scales[idx] as f64)
                     }) {
-                        let _ = write!(out, "{:.1}", crate::sys::zf(w.w));
+                        let _ = write!(out, "{:.1}", w.w);
                     }
                 }
                 out.push(b'\n');
@@ -1643,7 +1637,7 @@ pub fn export_csv(
                         let x = v[i];
                         (x != proto::NONE).then(|| x as f64 / *sc as f64)
                     }) {
-                        let _ = write!(out, "{:.1}", crate::sys::zf(w.w));
+                        let _ = write!(out, "{:.1}", w.w);
                     }
                 }
                 out.push(b'\n');
@@ -1697,14 +1691,13 @@ mod tests {
         assert_eq!(dur(f64::NAN), "0m00s");
     }
     #[test]
-    fn jobs_table_rounds_ties_as_zig() {
-        // regression: Rust's {:.1} rounds 0.25 to 0.2; Zig prints 0.3
+    fn jobs_table_row() {
         let r = JobRow { key: "steer-collect".into(), count: 1, used_core_s: 0.1 * 3600.0, res_core_s: 0.25 * 3600.0, p95_max: 0.25, wh: 0.25, ..Default::default() };
         let mut o = String::new();
         job_row(&mut o, &r, Some(0.125), "$");
-        assert!(o.contains(" 0.1/0.3 "), "{o}");
-        assert!(o.contains("  0.3 "), "{o}");
-        assert!(o.contains("0.3Wh"), "{o}");
+        assert!(o.contains(" 0.1/0.2 "), "{o}");
+        assert!(o.contains("  0.2 "), "{o}");
+        assert!(o.contains("0.2Wh"), "{o}");
     }
 
     fn series_of(name: &str, scale: u32, vals: &[Option<i32>]) -> RSeries {
@@ -1793,7 +1786,7 @@ mod tests {
         hour_table(&mut o, &[("cpu", cpu), ("mem.used", mem)]);
         assert_eq!(
             o,
-            "\nby hour of day (local), averages:\nhour        cpu mem.used G\n03         41.3        2.0\n17            -        1.0\n"
+            "\nby hour of day (local), averages:\nhour        cpu mem.used G\n03         41.2        2.0\n17            -        1.0\n"
         );
     }
 

@@ -192,7 +192,7 @@ pub fn chunk_stats(path: &str) -> io::Result<()> {
             e.body.len(),
             present,
             runs,
-            crate::sys::zf((e.body.len() * 8) as f64 / present.max(1) as f64));
+            (e.body.len() * 8) as f64 / present.max(1) as f64);
         total += e.body.len();
     }
     let _ = writeln!(o, "total {total} B of {} (header+names {})", data.len(), data.len() - total);

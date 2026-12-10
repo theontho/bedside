@@ -170,7 +170,7 @@ fn main() {
     let mut cfg = match config::load(args.opt("--config")) {
         Ok(c) => c,
         Err(e) => {
-            elog!("config: {e}");
+            elog!("config {e}");
             exit(2);
         }
     };
