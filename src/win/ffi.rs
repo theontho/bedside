@@ -1,0 +1,657 @@
+//! Hand-declared Win32 and Native API functions and structures (the crate
+//! links no Windows bindings crate, as it links no CoreFoundation crate on
+//! macOS). Only what bedside calls; layouts are the x86_64/aarch64 ones.
+#![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, clippy::upper_case_acronyms, dead_code)]
+
+use std::ffi::c_void;
+
+pub type BOOL = i32;
+pub type HANDLE = *mut c_void;
+pub type SOCKET = usize;
+pub type HKEY = *mut c_void;
+pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
+pub const INVALID_SOCKET: SOCKET = !0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct FILETIME {
+    pub lo: u32,
+    pub hi: u32,
+}
+
+impl FILETIME {
+    pub fn u64(self) -> u64 {
+        (self.hi as u64) << 32 | self.lo as u64
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MEMORYSTATUSEX {
+    pub dwLength: u32,
+    pub dwMemoryLoad: u32,
+    pub ullTotalPhys: u64,
+    pub ullAvailPhys: u64,
+    pub ullTotalPageFile: u64,
+    pub ullAvailPageFile: u64,
+    pub ullTotalVirtual: u64,
+    pub ullAvailVirtual: u64,
+    pub ullAvailExtendedVirtual: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PERFORMANCE_INFORMATION {
+    pub cb: u32,
+    pub CommitTotal: usize,
+    pub CommitLimit: usize,
+    pub CommitPeak: usize,
+    pub PhysicalTotal: usize,
+    pub PhysicalAvailable: usize,
+    pub SystemCache: usize,
+    pub KernelTotal: usize,
+    pub KernelPaged: usize,
+    pub KernelNonpaged: usize,
+    pub PageSize: usize,
+    pub HandleCount: u32,
+    pub ProcessCount: u32,
+    pub ThreadCount: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PROCESS_MEMORY_COUNTERS_EX {
+    pub cb: u32,
+    pub PageFaultCount: u32,
+    pub PeakWorkingSetSize: usize,
+    pub WorkingSetSize: usize,
+    pub QuotaPeakPagedPoolUsage: usize,
+    pub QuotaPagedPoolUsage: usize,
+    pub QuotaPeakNonPagedPoolUsage: usize,
+    pub QuotaNonPagedPoolUsage: usize,
+    pub PagefileUsage: usize,
+    pub PeakPagefileUsage: usize,
+    pub PrivateUsage: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct IO_COUNTERS {
+    pub ReadOperationCount: u64,
+    pub WriteOperationCount: u64,
+    pub OtherOperationCount: u64,
+    pub ReadTransferCount: u64,
+    pub WriteTransferCount: u64,
+    pub OtherTransferCount: u64,
+}
+
+/// NtQuerySystemInformation(SystemProcessorPerformanceInformation): one per
+/// logical processor, 100 ns units; KernelTime includes IdleTime.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug)]
+pub struct SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION {
+    pub IdleTime: i64,
+    pub KernelTime: i64,
+    pub UserTime: i64,
+    pub DpcTime: i64,
+    pub InterruptTime: i64,
+    pub InterruptCount: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UNICODE_STRING {
+    pub Length: u16,
+    pub MaximumLength: u16,
+    pub Buffer: *mut u16,
+}
+
+/// NtQuerySystemInformation(SystemProcessInformation): a chain of these,
+/// each followed by NumberOfThreads SYSTEM_THREAD_INFORMATION.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_PROCESS_INFORMATION {
+    pub NextEntryOffset: u32,
+    pub NumberOfThreads: u32,
+    pub WorkingSetPrivateSize: i64,
+    pub HardFaultCount: u32,
+    pub NumberOfThreadsHighWatermark: u32,
+    pub CycleTime: u64,
+    pub CreateTime: i64,
+    pub UserTime: i64,
+    pub KernelTime: i64,
+    pub ImageName: UNICODE_STRING,
+    pub BasePriority: i32,
+    pub UniqueProcessId: usize,
+    pub InheritedFromUniqueProcessId: usize,
+    pub HandleCount: u32,
+    pub SessionId: u32,
+    pub UniqueProcessKey: usize,
+    pub PeakVirtualSize: usize,
+    pub VirtualSize: usize,
+    pub PageFaultCount: u32,
+    pub PeakWorkingSetSize: usize,
+    pub WorkingSetSize: usize,
+    pub QuotaPeakPagedPoolUsage: usize,
+    pub QuotaPagedPoolUsage: usize,
+    pub QuotaPeakNonPagedPoolUsage: usize,
+    pub QuotaNonPagedPoolUsage: usize,
+    pub PagefileUsage: usize,
+    pub PeakPagefileUsage: usize,
+    pub PrivatePageCount: usize,
+    pub ReadOperationCount: i64,
+    pub WriteOperationCount: i64,
+    pub OtherOperationCount: i64,
+    pub ReadTransferCount: i64,
+    pub WriteTransferCount: i64,
+    pub OtherTransferCount: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SYSTEM_THREAD_INFORMATION {
+    pub KernelTime: i64,
+    pub UserTime: i64,
+    pub CreateTime: i64,
+    pub WaitTime: u32,
+    pub StartAddress: *mut c_void,
+    pub UniqueProcess: usize,
+    pub UniqueThread: usize,
+    pub Priority: i32,
+    pub BasePriority: i32,
+    pub ContextSwitches: u32,
+    pub ThreadState: u32,
+    pub WaitReason: u32,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() == 256);
+    assert!(std::mem::size_of::<SYSTEM_THREAD_INFORMATION>() == 80);
+    assert!(std::mem::size_of::<MIB_IF_ROW2>() == 1352);
+    assert!(std::mem::size_of::<DISK_PERFORMANCE>() == 88);
+};
+
+pub const SystemProcessInformation: u32 = 5;
+pub const SystemProcessorPerformanceInformation: u32 = 8;
+pub const ProcessCommandLineInformation: u32 = 60;
+pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PROCESSOR_POWER_INFORMATION {
+    pub Number: u32,
+    pub MaxMhz: u32,
+    pub CurrentMhz: u32,
+    pub MhzLimit: u32,
+    pub MaxIdleState: u32,
+    pub CurrentIdleState: u32,
+}
+pub const ProcessorInformation: u32 = 11;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SYSTEM_POWER_STATUS {
+    pub ACLineStatus: u8,
+    pub BatteryFlag: u8,
+    pub BatteryLifePercent: u8,
+    pub SystemStatusFlag: u8,
+    pub BatteryLifeTime: u32,
+    pub BatteryFullLifeTime: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GUID {
+    pub d1: u32,
+    pub d2: u16,
+    pub d3: u16,
+    pub d4: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MIB_IF_ROW2 {
+    pub InterfaceLuid: u64,
+    pub InterfaceIndex: u32,
+    pub InterfaceGuid: GUID,
+    pub Alias: [u16; 257],
+    pub Description: [u16; 257],
+    pub PhysicalAddressLength: u32,
+    pub PhysicalAddress: [u8; 32],
+    pub PermanentPhysicalAddress: [u8; 32],
+    pub Mtu: u32,
+    pub Type: u32,
+    pub TunnelType: u32,
+    pub MediaType: u32,
+    pub PhysicalMediumType: u32,
+    pub AccessType: u32,
+    pub DirectionType: u32,
+    /// bit 0 HardwareInterface, 1 FilterInterface, 2 ConnectorPresent, ...
+    pub InterfaceAndOperStatusFlags: u8,
+    pub OperStatus: u32,
+    pub AdminStatus: u32,
+    pub MediaConnectState: u32,
+    pub NetworkGuid: GUID,
+    pub ConnectionType: u32,
+    pub TransmitLinkSpeed: u64,
+    pub ReceiveLinkSpeed: u64,
+    pub InOctets: u64,
+    pub InUcastPkts: u64,
+    pub InNUcastPkts: u64,
+    pub InDiscards: u64,
+    pub InErrors: u64,
+    pub InUnknownProtos: u64,
+    pub InUcastOctets: u64,
+    pub InMulticastOctets: u64,
+    pub InBroadcastOctets: u64,
+    pub OutOctets: u64,
+    pub OutUcastPkts: u64,
+    pub OutNUcastPkts: u64,
+    pub OutDiscards: u64,
+    pub OutErrors: u64,
+    pub OutUcastOctets: u64,
+    pub OutMulticastOctets: u64,
+    pub OutBroadcastOctets: u64,
+    pub OutQLen: u64,
+}
+
+#[repr(C)]
+pub struct MIB_IF_TABLE2 {
+    pub NumEntries: u32,
+    pub Table: [MIB_IF_ROW2; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct MIB_IPADDRROW {
+    pub dwAddr: u32,
+    pub dwIndex: u32,
+    pub dwMask: u32,
+    pub dwBCastAddr: u32,
+    pub dwReasmSize: u32,
+    pub unused1: u16,
+    pub wType: u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DISK_PERFORMANCE {
+    pub BytesRead: i64,
+    pub BytesWritten: i64,
+    pub ReadTime: i64,
+    pub WriteTime: i64,
+    pub IdleTime: i64,
+    pub ReadCount: u32,
+    pub WriteCount: u32,
+    pub QueueDepth: u32,
+    pub SplitCount: u32,
+    pub QueryTime: i64,
+    pub StorageDeviceNumber: u32,
+    pub StorageManagerName: [u16; 8],
+}
+pub const IOCTL_DISK_PERFORMANCE: u32 = 0x0007_0020;
+
+// console
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct COORD {
+    pub X: i16,
+    pub Y: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SMALL_RECT {
+    pub Left: i16,
+    pub Top: i16,
+    pub Right: i16,
+    pub Bottom: i16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CONSOLE_SCREEN_BUFFER_INFO {
+    pub dwSize: COORD,
+    pub dwCursorPosition: COORD,
+    pub wAttributes: u16,
+    pub srWindow: SMALL_RECT,
+    pub dwMaximumWindowSize: COORD,
+}
+
+/// INPUT_RECORD with the KEY_EVENT_RECORD arm of the union spelled out (the
+/// other arms are read through it as raw words).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct INPUT_RECORD {
+    pub EventType: u16,
+    pub bKeyDown: i32,
+    pub wRepeatCount: u16,
+    pub wVirtualKeyCode: u16,
+    pub wVirtualScanCode: u16,
+    pub UnicodeChar: u16,
+    pub dwControlKeyState: u32,
+}
+pub const KEY_EVENT: u16 = 1;
+pub const WINDOW_BUFFER_SIZE_EVENT: u16 = 4;
+
+pub const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+pub const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+pub const STD_ERROR_HANDLE: u32 = -12i32 as u32;
+pub const ENABLE_PROCESSED_INPUT: u32 = 0x1;
+pub const ENABLE_LINE_INPUT: u32 = 0x2;
+pub const ENABLE_ECHO_INPUT: u32 = 0x4;
+pub const ENABLE_WINDOW_INPUT: u32 = 0x8;
+pub const ENABLE_MOUSE_INPUT: u32 = 0x10;
+pub const ENABLE_QUICK_EDIT_MODE: u32 = 0x40;
+pub const ENABLE_EXTENDED_FLAGS: u32 = 0x80;
+pub const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x200;
+pub const ENABLE_PROCESSED_OUTPUT: u32 = 0x1;
+pub const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x4;
+pub const DISABLE_NEWLINE_AUTO_RETURN: u32 = 0x8;
+pub const CP_UTF8: u32 = 65001;
+
+// processes
+pub const PROCESS_TERMINATE: u32 = 0x0001;
+pub const PROCESS_SET_INFORMATION: u32 = 0x0200;
+pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+pub const SYNCHRONIZE: u32 = 0x0010_0000;
+pub const WAIT_OBJECT_0: u32 = 0;
+pub const WAIT_TIMEOUT: u32 = 0x102;
+pub const STILL_ACTIVE: u32 = 259;
+
+// files
+pub const GENERIC_READ: u32 = 0x8000_0000;
+pub const FILE_SHARE_READ: u32 = 1;
+pub const FILE_SHARE_WRITE: u32 = 2;
+pub const FILE_SHARE_DELETE: u32 = 4;
+pub const OPEN_EXISTING: u32 = 3;
+pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// GetFileInformationByHandle's answer (FILETIMEs as two DWORDs each).
+#[repr(C)]
+#[derive(Default)]
+pub struct BY_HANDLE_FILE_INFORMATION {
+    pub dwFileAttributes: u32,
+    pub ftCreationTime: [u32; 2],
+    pub ftLastAccessTime: [u32; 2],
+    pub ftLastWriteTime: [u32; 2],
+    pub dwVolumeSerialNumber: u32,
+    pub nFileSizeHigh: u32,
+    pub nFileSizeLow: u32,
+    pub nNumberOfLinks: u32,
+    pub nFileIndexHigh: u32,
+    pub nFileIndexLow: u32,
+}
+pub const DRIVE_FIXED: u32 = 3;
+pub const DRIVE_REMOVABLE: u32 = 2;
+
+// registry
+pub const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002_usize as HKEY;
+pub const RRF_RT_REG_SZ: u32 = 0x2;
+pub const RRF_RT_REG_DWORD: u32 = 0x10;
+
+// computer name
+pub const ComputerNameDnsHostname: u32 = 1;
+
+// sockets
+pub const AF_INET: i32 = 2;
+pub const AF_INET6: i32 = 23;
+pub const SOCK_STREAM: i32 = 1;
+pub const FIONBIO: i32 = 0x8004_667E_u32 as i32;
+pub const WSA_FLAG_OVERLAPPED: u32 = 0x01;
+pub const WSA_FLAG_NO_HANDLE_INHERIT: u32 = 0x80;
+pub const WSAEWOULDBLOCK: i32 = 10035;
+pub const WSAEINPROGRESS: i32 = 10036;
+pub const SOMAXCONN: i32 = 0x7fff_ffff;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct sockaddr_in {
+    pub sin_family: u16,
+    pub sin_port: u16,
+    pub sin_addr: [u8; 4],
+    pub sin_zero: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct sockaddr_in6 {
+    pub sin6_family: u16,
+    pub sin6_port: u16,
+    pub sin6_flowinfo: u32,
+    pub sin6_addr: [u8; 16],
+    pub sin6_scope_id: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct WSAPOLLFD {
+    pub fd: isize,
+    pub events: i16,
+    pub revents: i16,
+}
+
+pub type CtrlHandler = unsafe extern "system" fn(u32) -> BOOL;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn GetLastError() -> u32;
+    pub fn CloseHandle(h: HANDLE) -> BOOL;
+    pub fn QueryPerformanceCounter(c: *mut i64) -> BOOL;
+    pub fn QueryPerformanceFrequency(f: *mut i64) -> BOOL;
+    pub fn GetTickCount64() -> u64;
+    pub fn GetCurrentThread() -> HANDLE;
+    pub fn QueryThreadCycleTime(h: HANDLE, cycles: *mut u64) -> BOOL;
+    pub fn QueryProcessCycleTime(h: HANDLE, cycles: *mut u64) -> BOOL;
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn LocalFree(p: *mut c_void) -> *mut c_void;
+    pub fn GetThreadTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
+    pub fn GetProcessTimes(h: HANDLE, c: *mut FILETIME, e: *mut FILETIME, k: *mut FILETIME, u: *mut FILETIME) -> BOOL;
+    pub fn GetSystemTimes(idle: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> BOOL;
+    pub fn GetSystemTimeAsFileTime(t: *mut FILETIME);
+    pub fn GlobalMemoryStatusEx(m: *mut MEMORYSTATUSEX) -> BOOL;
+    pub fn K32GetPerformanceInfo(p: *mut PERFORMANCE_INFORMATION, cb: u32) -> BOOL;
+    pub fn K32GetProcessMemoryInfo(h: HANDLE, p: *mut PROCESS_MEMORY_COUNTERS_EX, cb: u32) -> BOOL;
+    pub fn GetProcessIoCounters(h: HANDLE, io: *mut IO_COUNTERS) -> BOOL;
+    pub fn GetActiveProcessorCount(group: u16) -> u32;
+    pub fn GetComputerNameExW(kind: u32, buf: *mut u16, n: *mut u32) -> BOOL;
+    pub fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
+    pub fn TerminateProcess(h: HANDLE, code: u32) -> BOOL;
+    pub fn GetExitCodeProcess(h: HANDLE, code: *mut u32) -> BOOL;
+    pub fn GetPriorityClass(h: HANDLE) -> u32;
+    pub fn SetPriorityClass(h: HANDLE, class: u32) -> BOOL;
+    pub fn QueryFullProcessImageNameW(h: HANDLE, flags: u32, buf: *mut u16, n: *mut u32) -> BOOL;
+    pub fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
+    pub fn GetSystemPowerStatus(s: *mut SYSTEM_POWER_STATUS) -> BOOL;
+    pub fn GetLogicalDriveStringsW(n: u32, buf: *mut u16) -> u32;
+    pub fn GetDriveTypeW(root: *const u16) -> u32;
+    pub fn GetDiskFreeSpaceExW(root: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL;
+    pub fn GetVolumeInformationW(
+        root: *const u16,
+        name: *mut u16,
+        name_n: u32,
+        serial: *mut u32,
+        max_comp: *mut u32,
+        flags: *mut u32,
+        fs: *mut u16,
+        fs_n: u32,
+    ) -> BOOL;
+    pub fn GetFileInformationByHandle(h: HANDLE, info: *mut BY_HANDLE_FILE_INFORMATION) -> BOOL;
+    pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, tmpl: HANDLE) -> HANDLE;
+    pub fn DeviceIoControl(
+        h: HANDLE,
+        code: u32,
+        inb: *mut c_void,
+        in_n: u32,
+        outb: *mut c_void,
+        out_n: u32,
+        ret: *mut u32,
+        ov: *mut c_void,
+    ) -> BOOL;
+    pub fn GetStdHandle(which: u32) -> HANDLE;
+    pub fn SetStdHandle(which: u32, h: HANDLE) -> BOOL;
+    pub fn GetConsoleProcessList(list: *mut u32, n: u32) -> u32;
+    pub fn FreeConsole() -> BOOL;
+    pub fn GetConsoleMode(h: HANDLE, mode: *mut u32) -> BOOL;
+    pub fn SetConsoleMode(h: HANDLE, mode: u32) -> BOOL;
+    pub fn GetConsoleScreenBufferInfo(h: HANDLE, info: *mut CONSOLE_SCREEN_BUFFER_INFO) -> BOOL;
+    pub fn ReadConsoleInputW(h: HANDLE, buf: *mut INPUT_RECORD, n: u32, read: *mut u32) -> BOOL;
+    pub fn GetConsoleOutputCP() -> u32;
+    pub fn SetConsoleOutputCP(cp: u32) -> BOOL;
+    pub fn GetConsoleTitleW(buf: *mut u16, n: u32) -> u32;
+    pub fn SetConsoleTitleW(title: *const u16) -> BOOL;
+    pub fn GetConsoleCP() -> u32;
+    pub fn SetConsoleCP(cp: u32) -> BOOL;
+    pub fn SetConsoleCtrlHandler(h: Option<CtrlHandler>, add: BOOL) -> BOOL;
+    pub fn GetFileType(h: HANDLE) -> u32;
+    pub fn ReadFile(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, ov: *mut c_void) -> BOOL;
+    pub fn WriteFile(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, ov: *mut c_void) -> BOOL;
+    pub fn FileTimeToLocalFileTime(ft: *const FILETIME, local: *mut FILETIME) -> BOOL;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    pub fn RegGetValueW(key: HKEY, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut c_void, n: *mut u32) -> i32;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    pub fn NtQuerySystemInformation(class: u32, buf: *mut c_void, n: u32, ret: *mut u32) -> i32;
+    pub fn NtQueryInformationProcess(h: HANDLE, class: u32, buf: *mut c_void, n: u32, ret: *mut u32) -> i32;
+}
+
+#[link(name = "powrprof")]
+unsafe extern "system" {
+    pub fn CallNtPowerInformation(level: u32, inb: *mut c_void, in_n: u32, outb: *mut c_void, out_n: u32) -> i32;
+}
+
+#[link(name = "iphlpapi")]
+unsafe extern "system" {
+    pub fn GetIfEntry2(row: *mut MIB_IF_ROW2) -> u32;
+    pub fn GetIfTable2(t: *mut *mut MIB_IF_TABLE2) -> u32;
+    pub fn FreeMibTable(p: *mut c_void);
+    pub fn GetIpAddrTable(t: *mut u8, n: *mut u32, order: BOOL) -> u32;
+}
+
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    pub fn BCryptGenRandom(alg: *mut c_void, buf: *mut u8, n: u32, flags: u32) -> i32;
+}
+pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+
+#[link(name = "ws2_32")]
+unsafe extern "system" {
+    pub fn WSAStartup(ver: u16, data: *mut u8) -> i32;
+    pub fn WSAGetLastError() -> i32;
+    pub fn WSASocketW(af: i32, ty: i32, proto: i32, info: *mut c_void, g: u32, flags: u32) -> SOCKET;
+    pub fn bind(s: SOCKET, addr: *const c_void, len: i32) -> i32;
+    pub fn listen(s: SOCKET, backlog: i32) -> i32;
+    pub fn accept(s: SOCKET, addr: *mut c_void, len: *mut i32) -> SOCKET;
+    pub fn connect(s: SOCKET, addr: *const c_void, len: i32) -> i32;
+    pub fn closesocket(s: SOCKET) -> i32;
+    pub fn ioctlsocket(s: SOCKET, cmd: i32, arg: *mut u32) -> i32;
+    pub fn WSAPoll(fds: *mut WSAPOLLFD, n: u32, timeout: i32) -> i32;
+}
+
+pub const TOKEN_QUERY: u32 = 0x0008;
+pub const TokenUser: u32 = 1;
+pub const IDLE_PRIORITY_CLASS: u32 = 0x40;
+pub const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x4000;
+pub const NORMAL_PRIORITY_CLASS: u32 = 0x20;
+pub const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x8000;
+pub const HIGH_PRIORITY_CLASS: u32 = 0x80;
+pub const REALTIME_PRIORITY_CLASS: u32 = 0x100;
+pub const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    pub fn OpenProcessToken(h: HANDLE, access: u32, token: *mut HANDLE) -> BOOL;
+    pub fn GetTokenInformation(t: HANDLE, class: u32, buf: *mut c_void, n: u32, ret: *mut u32) -> BOOL;
+    pub fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> BOOL;
+    pub fn GetLengthSid(sid: *mut c_void) -> u32;
+    pub fn LookupAccountSidW(sys: *const u16, sid: *mut c_void, name: *mut u16, name_n: *mut u32, dom: *mut u16, dom_n: *mut u32, use_: *mut u32) -> BOOL;
+    pub fn GetUserNameW(buf: *mut u16, n: *mut u32) -> BOOL;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    pub fn NtSuspendProcess(h: HANDLE) -> i32;
+    pub fn NtResumeProcess(h: HANDLE) -> i32;
+}
+
+pub const PROCESS_VM_READ: u32 = 0x0010;
+pub const ProcessBasicInformation: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct PROCESS_BASIC_INFORMATION {
+    pub ExitStatus: i32,
+    pub PebBaseAddress: usize,
+    pub AffinityMask: usize,
+    pub BasePriority: i32,
+    pub UniqueProcessId: usize,
+    pub InheritedFromUniqueProcessId: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn ReadProcessMemory(h: HANDLE, addr: *const c_void, buf: *mut c_void, n: usize, read: *mut usize) -> BOOL;
+}
+
+// ---------------------------------------------------------------- named pipes
+
+#[repr(C)]
+pub struct OVERLAPPED {
+    pub Internal: usize,
+    pub InternalHigh: usize,
+    pub Offset: u32,
+    pub OffsetHigh: u32,
+    pub hEvent: HANDLE,
+}
+
+#[repr(C)]
+pub struct SECURITY_ATTRIBUTES {
+    pub nLength: u32,
+    pub lpSecurityDescriptor: *mut c_void,
+    pub bInheritHandle: BOOL,
+}
+
+pub const GENERIC_WRITE: u32 = 0x4000_0000;
+pub const PIPE_ACCESS_DUPLEX: u32 = 3;
+pub const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+pub const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+pub const PIPE_TYPE_BYTE: u32 = 0;
+pub const PIPE_REJECT_REMOTE_CLIENTS: u32 = 8;
+pub const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+pub const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+pub const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
+pub const ERROR_ACCESS_DENIED: u32 = 5;
+pub const ERROR_BROKEN_PIPE: u32 = 109;
+pub const ERROR_PIPE_BUSY: u32 = 231;
+pub const ERROR_NO_DATA: u32 = 232;
+pub const ERROR_PIPE_CONNECTED: u32 = 535;
+pub const ERROR_OPERATION_ABORTED: u32 = 995;
+pub const ERROR_IO_PENDING: u32 = 997;
+pub const INFINITE: u32 = 0xFFFF_FFFF;
+pub const SE_KERNEL_OBJECT: u32 = 6;
+pub const OWNER_SECURITY_INFORMATION: u32 = 1;
+pub const SDDL_REVISION_1: u32 = 1;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn CreateNamedPipeW(name: *const u16, open_mode: u32, pipe_mode: u32, max: u32, out_n: u32, in_n: u32, timeout: u32, sa: *mut SECURITY_ATTRIBUTES) -> HANDLE;
+    pub fn ConnectNamedPipe(h: HANDLE, ov: *mut OVERLAPPED) -> BOOL;
+    pub fn WaitNamedPipeW(name: *const u16, ms: u32) -> BOOL;
+    pub fn GetOverlappedResult(h: HANDLE, ov: *mut OVERLAPPED, n: *mut u32, wait: BOOL) -> BOOL;
+    pub fn CreateEventW(sa: *mut c_void, manual: BOOL, initial: BOOL, name: *const u16) -> HANDLE;
+    pub fn SetEvent(h: HANDLE) -> BOOL;
+    pub fn WaitForMultipleObjects(n: u32, hs: *const HANDLE, all: BOOL, ms: u32) -> u32;
+    pub fn CancelIoEx(h: HANDLE, ov: *mut OVERLAPPED) -> BOOL;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, rev: u32, sd: *mut *mut c_void, len: *mut u32) -> BOOL;
+    pub fn GetSecurityInfo(h: HANDLE, kind: u32, info: u32, owner: *mut *mut c_void, group: *mut *mut c_void, dacl: *mut *mut c_void, sacl: *mut *mut c_void, sd: *mut *mut c_void) -> u32;
+}

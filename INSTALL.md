@@ -13,6 +13,24 @@ On macOS, a binary downloaded with a browser is quarantined; clear that with
 `xattr -d com.apple.quarantine bedside` before running it (archives fetched
 with curl or `gh release download` are not quarantined).
 
+On Windows the archive is a `.zip` holding `bedside.exe`. In PowerShell
+(`$v` is the version, `x86_64` or `aarch64` the machine):
+
+```powershell
+$v = "0.1.0"; $t = "x86_64-pc-windows-msvc"
+Expand-Archive "bedside-$v-$t.zip" .
+$dir = "$env:LOCALAPPDATA\Programs\bedside"
+New-Item -ItemType Directory -Force $dir | Out-Null
+Copy-Item "bedside-$v-$t\bedside.exe" $dir
+# add $dir to your PATH once (new terminals pick it up)
+[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$dir", "User")
+& "$dir\bedside.exe" --version
+```
+
+It needs Windows 10 or Windows Server 2016 or newer. A browser marks a
+download as coming from the internet; `Unblock-File` on the zip before
+extracting it clears that.
+
 ## Run the daemon as a user service
 
 The daemon records history and serves the TUI and the read-only API.
@@ -31,6 +49,11 @@ bedside service disable                # stop it and keep it off
 the steps. The templates are `contrib/bedside.service` and
 `contrib/com.theontho.bedside.plist` if you would rather install them by
 hand.
+
+On Windows, `enable` registers a Task Scheduler task named `bedside` from
+`contrib/bedside-task.xml` that runs the daemon at boot and at logon as you
+(log: `%LOCALAPPDATA%\bedside\bedside.log`). Windows cannot replace a running
+`bedside.exe`: `disable` first, replace it, then `enable`.
 
 The TCP API, when enabled in the config, can require per-client tokens
 (`bedside token add NAME`, `[api] auth`; see "API tokens" in README.md); without

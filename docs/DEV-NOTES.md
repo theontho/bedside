@@ -196,6 +196,26 @@ On nas both daemons hold about 23 MB of anonymous memory, against about
 investigated further; it is probably the amdgpu/DRM side of `gpu_metrics`
 reading.
 
+Windows 11, December 2026, in a 6-core VM (16 GB) on gpu-box's Ryzen, from
+process cycle counts (`QueryProcessCycleTime`; Windows charges process times
+a whole 15.6 ms tick at a time, too coarse for these figures):
+
+| | CPU | memory |
+|---|---|---|
+| daemon, 1 s, idle (20 s) | 0.063% | 8.5 MB working set, 2.3 MB private, 5 threads |
+| daemon with a TUI attached | 0.078% | 10.4 MB working set, 4.4 MB private |
+| TUI on it, through ssh (ConPTY) | 0.039% | 8.7 MB working set |
+
+Parts (`cargo test -- --ignored --nocapture call_costs windows_proc_costs
+connection_costs` in a Windows build): a sample is about 0.3 ms of CPU, the
+system process list (read every 5 s) about 0.3 ms with 105 processes and
+1.9 ms on a busy guest, a `P` answer (top 40) 18 µs. A connection over the
+named pipe (connect, request, 2 KB answer, close) is 1.7 ms of CPU for both
+ends together, most of it the loopback socket pair (0.3 ms each end) and
+the two copy threads (0.09 ms each) of each end's bridge; a request and
+answer on an open connection 0.09 ms of CPU and 0.65 ms of wall time.
+Starting `bedside.exe` dominates a CLI call: 18 to 24 ms for `status`.
+
 Per-sample collection cost (`bench-sample -n 20`, 100 ms apart):
 
 | | Rust wall / CPU | Zig wall / CPU |

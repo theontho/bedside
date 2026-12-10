@@ -2,8 +2,15 @@
 //! only changed cells (cursor moves + SGR + UTF-8) in one write(). Buffers are
 //! sized on resize only, so steady-state rendering does not allocate.
 use std::io::{self, Write};
-use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, Ordering};
+use crate::sys::RawFd;
+#[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+#[cfg(unix)]
+type Saved = libc::termios;
+#[cfg(windows)]
+type Saved = ();
 
 /// The 8 basic ANSI colors (the full palette, not all used).
 #[allow(dead_code)]
@@ -88,8 +95,15 @@ pub fn set_low_color(on: bool) {
     LOW_COLOR.store(on, Ordering::Relaxed);
 }
 
+/// Windows programs get no COLORTERM (Windows Terminal sets none and ssh
+/// passes none on), but every Windows 10 console and Windows Terminal draw
+/// 24-bit colour: there it is the default unless COLORTERM says otherwise.
 pub fn detect_truecolor() -> bool {
-    matches!(std::env::var("COLORTERM").as_deref(), Ok("truecolor") | Ok("24bit"))
+    match std::env::var("COLORTERM").as_deref() {
+        Ok("truecolor") | Ok("24bit") => true,
+        Ok(v) if !v.is_empty() => false,
+        _ => crate::sys::IS_WINDOWS,
+    }
 }
 
 /// Nearest standard 16-colour ANSI palette index (0..7 normal, 8..15 bright).
@@ -383,7 +397,13 @@ impl Screen {
                     Self::sgr_tc(&mut o, b.st, truecolor, low_color);
                     cur = Some(b.st);
                 }
-                if b.ch.is_ascii() {
+                if b.ch == ' ' && WIN_FILL && b.st.bg != Ink::Default {
+                    // Windows' console host skips plain spaces it thinks are
+                    // blank and clears with erase sequences, which terminals
+                    // without "background colour erase" (bce) leave in their
+                    // own colour: a no-break space looks the same and is sent
+                    o.extend_from_slice("\u{a0}".as_bytes());
+                } else if b.ch.is_ascii() {
                     o.push(b.ch as u8);
                 } else {
                     let mut tmp = [0u8; 4];
@@ -410,6 +430,9 @@ impl Screen {
         n
     }
 }
+
+/// Painted blanks as no-break spaces (see `flush`).
+const WIN_FILL: bool = crate::sys::IS_WINDOWS;
 
 /// Characters every terminal draws one column wide: ASCII, Latin-1, box
 /// drawing, block elements and braille (the graphs). Others are placed
@@ -439,10 +462,11 @@ pub const BG_QUERY: &str = "\x1b[?996n\x1b]11;?\x1b\\";
 /// The terminal's modes. `leave` is async-signal-safe (write and tcsetattr
 /// only, flags in atomics): the signal and panic paths use it too.
 pub struct Term {
+    #[cfg_attr(windows, allow(dead_code))]
     pub fd_in: RawFd,
     pub fd_out: RawFd,
     /// the terminal's mode before enter (restored by leave)
-    saved: Option<libc::termios>,
+    saved: Option<Saved>,
     /// mouse reporting wanted (the TUI: on unless --no-mouse or `mouse = false`)
     pub mouse: bool,
     /// mouse reporting is on now (leave turns it off)
@@ -459,6 +483,14 @@ impl Default for Term {
     }
 }
 
+#[cfg(windows)]
+fn write_all_fd(_fd: RawFd, b: &[u8]) {
+    let mut o = io::stdout().lock();
+    let _ = o.write_all(b);
+    let _ = o.flush();
+}
+
+#[cfg(unix)]
 fn write_all_fd(fd: RawFd, mut b: &[u8]) {
     while !b.is_empty() {
         // SAFETY: b is valid for b.len() bytes; write(2) is async-signal-safe.
@@ -478,17 +510,26 @@ fn write_all_fd(fd: RawFd, mut b: &[u8]) {
 
 impl Term {
     pub fn enter(&mut self) {
-        // SAFETY: isatty/tcgetattr on fd_in with a valid termios buffer.
-        unsafe {
-            if libc::isatty(self.fd_in) != 0 {
-                let mut tio: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(self.fd_in, &mut tio) == 0 {
-                    self.saved = Some(tio);
+        #[cfg(windows)]
+        let out_tty = {
+            crate::win::console::enter();
+            self.saved = Some(());
+            crate::win::console::is_console_out()
+        };
+        #[cfg(unix)]
+        let out_tty = {
+            // SAFETY: isatty/tcgetattr on fd_in with a valid termios buffer.
+            unsafe {
+                if libc::isatty(self.fd_in) != 0 {
+                    let mut tio: libc::termios = std::mem::zeroed();
+                    if libc::tcgetattr(self.fd_in, &mut tio) == 0 {
+                        self.saved = Some(tio);
+                    }
                 }
             }
-        }
-        // SAFETY: isatty has no memory arguments.
-        let out_tty = unsafe { libc::isatty(self.fd_out) } != 0;
+            // SAFETY: isatty has no memory arguments.
+            unsafe { libc::isatty(self.fd_out) != 0 }
+        };
         self.enter_tty(out_tty);
     }
 
@@ -496,6 +537,7 @@ impl Term {
     /// wanted) mouse reporting. Also used on SIGCONT: the saved mode stays
     /// the one from before the first enter.
     pub fn enter_tty(&self, out_tty: bool) {
+        #[cfg(unix)]
         if let Some(mut tio) = self.saved {
             tio.c_lflag &= !(libc::ICANON | libc::ECHO);
             tio.c_cc[libc::VMIN] = 1;
@@ -541,18 +583,28 @@ impl Term {
         b[n..n + SCREEN_OFF.len()].copy_from_slice(SCREEN_OFF.as_bytes());
         n += SCREEN_OFF.len();
         write_all_fd(self.fd_out, &b[..n]);
+        #[cfg(unix)]
         if let Some(tio) = self.saved {
             // SAFETY: restores the attributes saved by enter().
             unsafe { libc::tcsetattr(self.fd_in, libc::TCSAFLUSH, &tio) };
+        }
+        #[cfg(windows)]
+        if self.saved.is_some() {
+            crate::win::console::leave();
         }
     }
 
     /// (columns, rows) of the terminal on stdout, 80x24 if unknown.
     pub fn size(&self) -> (usize, usize) {
-        // SAFETY: TIOCGWINSZ writes a winsize into ws.
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        let r = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) };
-        if r == 0 && ws.ws_col > 0 && ws.ws_row > 0 { (ws.ws_col as usize, ws.ws_row as usize) } else { (80, 24) }
+        #[cfg(windows)]
+        return crate::win::console::size().unwrap_or((80, 24));
+        #[cfg(unix)]
+        {
+            // SAFETY: TIOCGWINSZ writes a winsize into ws.
+            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+            let r = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) };
+            if r == 0 && ws.ws_col > 0 && ws.ws_row > 0 { (ws.ws_col as usize, ws.ws_row as usize) } else { (80, 24) }
+        }
     }
 }
 
@@ -562,10 +614,12 @@ impl Term {
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 /// Set on SIGCONT: repaint every cell.
 pub static REDRAW_ALL: AtomicBool = AtomicBool::new(false);
+#[cfg(unix)]
 static WAKE_FD: AtomicI32 = AtomicI32::new(-1);
 /// The terminal set up by the TUI (restored by the signal and panic paths).
 static ACTIVE_TERM: AtomicPtr<Term> = AtomicPtr::new(std::ptr::null_mut());
 
+#[cfg(unix)]
 fn wake() {
     let fd = WAKE_FD.load(Ordering::Relaxed);
     if fd >= 0 {
@@ -594,6 +648,7 @@ pub fn emergency_restore() {
     with_term(Term::leave);
 }
 
+#[cfg(unix)]
 extern "C" fn on_signal(sig: libc::c_int) {
     if sig != libc::SIGWINCH {
         QUIT.store(true, Ordering::Relaxed); // TERM, INT, HUP, QUIT
@@ -601,6 +656,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
     wake();
 }
 
+#[cfg(unix)]
 fn set_handler(sig: libc::c_int, h: libc::sighandler_t) {
     // SAFETY: a zeroed sigaction with a plain handler (or SIG_DFL) is valid.
     unsafe {
@@ -610,6 +666,7 @@ fn set_handler(sig: libc::c_int, h: libc::sighandler_t) {
     }
 }
 
+#[cfg(unix)]
 /// ^Z: give the terminal back (mouse reporting off, main screen, the saved
 /// mode), stop as the default action would, and take it again on fg. When
 /// the stop is discarded (an orphaned process group) the terminal is taken
@@ -630,12 +687,14 @@ extern "C" fn on_tstp(_: libc::c_int) {
     retake();
 }
 
+#[cfg(unix)]
 /// fg (also a SIGCONT after an outside SIGSTOP): repaint, and take the
 /// terminal again if it was given back.
 extern "C" fn on_cont(_: libc::c_int) {
     retake();
 }
 
+#[cfg(unix)]
 fn retake() {
     with_term(|t| {
         if !t.active.load(Ordering::SeqCst) {
@@ -647,6 +706,7 @@ fn retake() {
     wake();
 }
 
+#[cfg(unix)]
 /// A crash: restore the terminal, then die of the same signal.
 extern "C" fn on_crash(sig: libc::c_int) {
     emergency_restore();
@@ -655,6 +715,7 @@ extern "C" fn on_crash(sig: libc::c_int) {
     unsafe { libc::raise(sig) };
 }
 
+#[cfg(unix)]
 /// SIGWINCH and the quit signals wake the loop through `wake_fd` (a
 /// non-blocking socket); ^Z and fg give the terminal back and take it again;
 /// crashes and panics restore it before the process dies.
@@ -678,12 +739,14 @@ pub fn install_signals(wake_fd: RawFd) {
     }));
 }
 
+#[cfg(unix)]
 /// read(2) straight from a raw fd (stdin is used unbuffered); <= 0 on EOF/error.
 pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> isize {
     // SAFETY: buf is valid for buf.len() bytes.
     unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
 }
 
+#[cfg(unix)]
 /// (user+system CPU microseconds, max RSS KiB) of this process.
 pub fn rusage() -> (i64, i64) {
     // SAFETY: getrusage fills a zeroed rusage.
@@ -694,10 +757,81 @@ pub fn rusage() -> (i64, i64) {
     (us, rss)
 }
 
+// ---------------------------------------------------------------- Windows
+
+#[cfg(windows)]
+static WIN_WAKE: std::sync::OnceLock<std::net::TcpStream> = std::sync::OnceLock::new();
+#[cfg(windows)]
+static WIN_INPUT: std::sync::OnceLock<crate::sys::LocalStream> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+fn wake() {
+    if let Some(w) = WIN_WAKE.get() {
+        let _ = (&mut &*w).write(b"x");
+    }
+}
+
+/// ^C, ^Break and closing the console window quit through the loop (as the
+/// quit signals do on Unix); console input arrives on a socket fed by a
+/// reader thread (`input_fd`) and resizes wake the loop; panics restore the
+/// console first.
+#[cfg(windows)]
+pub fn install_signals(wake_fd: RawFd) {
+    use std::os::windows::io::FromRawSocket;
+    // SAFETY: wake_fd is the loop's socket; ManuallyDrop leaves it open and
+    // try_clone gives this module its own handles to it.
+    let w = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_socket(wake_fd as u64) });
+    if let (Ok(w1), Ok(w2)) = (w.try_clone(), w.try_clone()) {
+        let _ = WIN_WAKE.set(w1);
+        if let Ok((r, keys)) = crate::sys::LocalStream::pair() {
+            let _ = r.set_nonblocking(true);
+            if WIN_INPUT.set(r).is_ok() {
+                crate::win::console::spawn_reader(keys, w2);
+            }
+        }
+    }
+    crate::win::console::on_ctrl_event(|| {
+        QUIT.store(true, Ordering::Relaxed);
+        wake();
+    });
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        emergency_restore();
+        prev(info);
+    }));
+}
+
+/// Where keyboard input is read from: fd 0 on Unix, the console reader's
+/// socket on Windows.
+pub fn input_fd() -> RawFd {
+    #[cfg(windows)]
+    return WIN_INPUT.get().map_or(-1, crate::sys::AsRawFd::as_raw_fd);
+    #[cfg(unix)]
+    return 0;
+}
+
+#[cfg(windows)]
+pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> isize {
+    use std::os::windows::io::FromRawSocket;
+    // SAFETY: fd is a socket owned elsewhere; ManuallyDrop keeps it open.
+    let s = std::mem::ManuallyDrop::new(unsafe { std::net::TcpStream::from_raw_socket(fd as u64) });
+    match io::Read::read(&mut &*s, buf) {
+        Ok(n) => n as isize,
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => -1,
+        Err(_) => -1,
+    }
+}
+
+#[cfg(windows)]
+pub fn rusage() -> (i64, i64) {
+    crate::win::rusage()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn read_pipe(fd: RawFd) -> String {
         let mut b = [0u8; 256];
         let n = read_fd(fd, &mut b);
@@ -705,6 +839,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn terminal_modes_mouse_on_only_on_a_terminal_always_off_on_leave() {
         let mut fds = [0; 2];
         // SAFETY: fds holds two ints.

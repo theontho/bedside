@@ -2,12 +2,180 @@
 //! Most of this is std; libc is used for localtime/mktime and hostname.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const IS_LINUX: bool = cfg!(target_os = "linux");
 pub const IS_MACOS: bool = cfg!(target_os = "macos");
+pub const IS_WINDOWS: bool = cfg!(windows);
+
+// ---------------------------------------------------------------- sockets and poll
+// One set of names for both families. The local connection to the daemon
+// is a Unix socket on Unix and a named pipe on Windows (crate::win::pipe);
+// the loops wait with poll(2), or WSAPoll on Windows (crate::win::net).
+
+#[cfg(unix)]
+pub use libc::{POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT};
+#[cfg(unix)]
+pub use std::os::fd::{AsRawFd, RawFd};
+#[cfg(unix)]
+pub use std::os::unix::net::{UnixListener as LocalListener, UnixStream as LocalStream};
+#[cfg(unix)]
+pub type PollFd = libc::pollfd;
+#[cfg(windows)]
+pub use crate::win::net::{AsRawFd, POLLERR, POLLHUP, POLLIN, POLLNVAL, POLLOUT, PollFd, RawFd};
+#[cfg(windows)]
+pub use crate::win::pipe::{LocalListener, LocalStream};
+
+// ---------------------------------------------------------------- file metadata
+// The Unix extension traits, and on Windows the same methods from what
+// Windows keeps: times from the last-write and creation FILETIMEs, the
+// creation time standing in for the inode (a replaced log is a new file),
+// no owners or mode bits (files under the profile are private by ACL).
+
+#[cfg(unix)]
+pub use std::os::unix::fs::{FileExt, MetadataExt};
+
+/// (device, inode) of an open file: its identity, which replacing it under
+/// the same name (a rename over it) changes. Windows: (volume serial
+/// number, file index).
+pub fn file_id_of(f: &fs::File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let m = f.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        crate::win::file_id(f)
+    }
+}
+
+/// `file_id_of` by path (Windows opens it for attributes only, sharing
+/// everything, so a writer or a rename is never blocked).
+pub fn file_id(p: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let m = fs::metadata(p)?;
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(crate::win::ffi::FILE_SHARE_READ | crate::win::ffi::FILE_SHARE_WRITE | crate::win::ffi::FILE_SHARE_DELETE)
+            .custom_flags(crate::win::ffi::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(p)?;
+        crate::win::file_id(&f)
+    }
+}
+
+#[cfg(windows)]
+pub trait MetadataExt {
+    fn ino(&self) -> u64;
+    fn mtime(&self) -> i64;
+    fn mtime_nsec(&self) -> i64;
+    fn ctime(&self) -> i64;
+    fn ctime_nsec(&self) -> i64;
+    fn nlink(&self) -> u64;
+    fn size(&self) -> u64;
+}
+
+#[cfg(windows)]
+impl MetadataExt for fs::Metadata {
+    fn ino(&self) -> u64 {
+        std::os::windows::fs::MetadataExt::creation_time(self)
+    }
+    fn mtime(&self) -> i64 {
+        crate::win::filetime_unix(std::os::windows::fs::MetadataExt::last_write_time(self))
+    }
+    fn mtime_nsec(&self) -> i64 {
+        (std::os::windows::fs::MetadataExt::last_write_time(self) % 10_000_000) as i64 * 100
+    }
+    fn ctime(&self) -> i64 {
+        self.mtime()
+    }
+    fn ctime_nsec(&self) -> i64 {
+        self.mtime_nsec()
+    }
+    fn nlink(&self) -> u64 {
+        1
+    }
+    fn size(&self) -> u64 {
+        self.len()
+    }
+}
+
+/// pread-style reads (Windows: seek_read, which also moves the file
+/// position; every caller reads by offset only).
+#[cfg(windows)]
+pub trait FileExt {
+    fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize>;
+    fn read_exact_at(&self, mut buf: &mut [u8], mut off: u64) -> io::Result<()> {
+        while !buf.is_empty() {
+            match self.read_at(buf, off) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "failed to fill whole buffer")),
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    off += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl FileExt for File {
+    fn read_at(&self, buf: &mut [u8], off: u64) -> io::Result<usize> {
+        std::os::windows::fs::FileExt::seek_read(self, buf, off)
+    }
+}
+
+/// The real user id (0 on Windows, which has none).
+pub fn uid() -> u32 {
+    #[cfg(unix)]
+    // SAFETY: getuid has no arguments and cannot fail.
+    return unsafe { libc::getuid() };
+    #[cfg(windows)]
+    return 0;
+}
+
+/// A pollfd waiting for `events` on `fd` (a negative fd is skipped).
+pub fn pollfd(fd: RawFd, events: i16) -> PollFd {
+    PollFd { fd, events, revents: 0 }
+}
+
+/// poll(2) / WSAPoll over `fds`; the number ready, or < 0 on error.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i32 {
+    #[cfg(unix)]
+    // SAFETY: fds is a valid, initialized pollfd slice.
+    return unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+    #[cfg(windows)]
+    return crate::win::net::poll(fds, timeout_ms);
+}
+
+/// True when `addr` names a Unix socket path rather than "host[:port]":
+/// absolute or ./relative, and on Windows a drive or UNC path too.
+pub fn is_socket_path(addr: &str) -> bool {
+    let b = addr.as_bytes();
+    addr.starts_with('/')
+        || addr.starts_with('.')
+        || (IS_WINDOWS && (addr.starts_with('\\') || (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/'))))
+}
+
+/// Owner-only permissions for a new file (Unix 0600; on Windows files under
+/// the user's profile are private by inheritance).
+pub fn private(o: &mut OpenOptions) -> &mut OpenOptions {
+    #[cfg(unix)]
+    o.mode(0o600);
+    o
+}
 
 /// Unix seconds (wall clock).
 pub fn now() -> i64 {
@@ -21,6 +189,17 @@ pub fn now_ns() -> i128 {
 
 /// CLOCK_MONOTONIC in nanoseconds (time since boot, as in bedside): large from
 /// the first call, so "last run at 0" means "due now" for periodic work.
+#[cfg(windows)]
+pub fn mono_ns() -> u64 {
+    crate::win::mono_ns()
+}
+
+#[cfg(windows)]
+pub fn thread_cpu_ns() -> u64 {
+    crate::win::thread_cpu_ns()
+}
+
+#[cfg(unix)]
 pub fn mono_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: valid out-pointer; CLOCK_MONOTONIC always exists.
@@ -29,6 +208,7 @@ pub fn mono_ns() -> u64 {
 }
 
 /// CPU time of the calling thread in ns (for per-phase profiles).
+#[cfg(unix)]
 pub fn thread_cpu_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: ts is a valid out-pointer.
@@ -57,13 +237,30 @@ pub fn read_small(path: impl AsRef<Path>) -> Option<String> {
 }
 
 pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(path)
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    b.mode(0o700);
+    b.create(path)
 }
 
 /// Make a file's data and metadata durable, like fsync. On macOS fsync()
 /// only hands the data to the drive, which may keep it in its write cache;
 /// F_FULLFSYNC also flushes that cache. It falls back to fsync() where the
 /// file system does not support it.
+#[cfg(windows)]
+pub fn fsync(f: &File) -> io::Result<()> {
+    f.sync_all()
+}
+
+/// fsync a file by name. Windows flushes only through a handle with write
+/// access (FlushFileBuffers), so the file is opened for writing there.
+pub fn fsync_path(p: impl AsRef<Path>) -> io::Result<()> {
+    let f = if IS_WINDOWS { OpenOptions::new().write(true).open(p)? } else { File::open(p)? };
+    fsync(&f)
+}
+
+#[cfg(unix)]
 pub fn fsync(f: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
     let fd = f.as_raw_fd();
@@ -75,6 +272,10 @@ pub fn fsync(f: &File) -> io::Result<()> {
 }
 
 pub fn fsync_dir(dir: impl AsRef<Path>) {
+    // Windows cannot open a directory as a file (and NTFS journals renames)
+    #[cfg(windows)]
+    let _ = dir;
+    #[cfg(unix)]
     if let Ok(f) = File::open(dir) {
         let _ = fsync(&f);
     }
@@ -85,7 +286,7 @@ pub fn write_atomic(dir: impl AsRef<Path>, name: &str, data: &[u8]) -> io::Resul
     let dir = dir.as_ref();
     let tmp = dir.join(format!(".tmp-{name}"));
     let res = (|| {
-        let mut f = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        let mut f = private(OpenOptions::new().write(true).create(true).truncate(true)).open(&tmp)?;
         f.write_all(data)?;
         fsync(&f)
     })();
@@ -100,7 +301,7 @@ pub fn write_atomic(dir: impl AsRef<Path>, name: &str, data: &[u8]) -> io::Resul
 
 /// Open for append (create, 0600).
 pub fn open_append(path: impl AsRef<Path>) -> io::Result<File> {
-    OpenOptions::new().append(true).create(true).mode(0o600).open(path)
+    private(OpenOptions::new().append(true).create(true)).open(path)
 }
 
 pub fn file_size(path: impl AsRef<Path>) -> Option<u64> {
@@ -115,6 +316,17 @@ pub fn list_dir(path: impl AsRef<Path>) -> Vec<String> {
     }
 }
 
+#[cfg(windows)]
+pub fn hostname() -> String {
+    crate::win::hostname()
+}
+
+#[cfg(windows)]
+pub fn ipv4_addrs() -> Vec<(String, String)> {
+    crate::win::ipv4_addrs()
+}
+
+#[cfg(unix)]
 pub fn hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: buf is valid for buf.len() bytes.
@@ -132,6 +344,7 @@ pub fn hostname() -> String {
 
 /// Every IPv4 address of this machine's interfaces as (interface, dotted text),
 /// in getifaddrs order.
+#[cfg(unix)]
 pub fn ipv4_addrs() -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -164,6 +377,7 @@ pub fn ipv4_addrs() -> Vec<(String, String)> {
 }
 
 /// First IPv4 address of interface `name` as dotted text.
+#[cfg(unix)]
 pub fn ipv4_of(name: &str) -> Option<String> {
     ipv4_addrs().into_iter().find(|(n, _)| n == name).map(|(_, a)| a)
 }
@@ -183,7 +397,11 @@ pub fn getenv(name: &str) -> Option<String> {
 }
 
 pub fn home() -> String {
-    getenv("HOME").unwrap_or_else(|| "/tmp".into())
+    #[cfg(windows)]
+    if let Some(h) = getenv("USERPROFILE") {
+        return h;
+    }
+    getenv("HOME").unwrap_or_else(|| if IS_WINDOWS { std::env::temp_dir().to_string_lossy().into_owned() } else { "/tmp".into() })
 }
 
 // ---------------------------------------------------------------- local time
@@ -243,7 +461,10 @@ pub fn local_tm(t: i64) -> Tm {
     let tt = t.clamp(-62_167_219_200 + 86400, 253_402_300_799 - 86400) as libc::time_t;
     // SAFETY: zeroed tm is a valid value; localtime_r only writes into it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    #[cfg(unix)]
     unsafe { libc::localtime_r(&tt, &mut tm) };
+    #[cfg(windows)]
+    unsafe { libc::localtime_s(&mut tm, &tt) };
     Tm {
         year: tm.tm_year + 1900,
         mon: (tm.tm_mon + 1) as u32,
@@ -306,7 +527,15 @@ pub fn parse_time(s: &str, now_s: i64) -> Option<i64> {
             tm.tm_sec = s.get(17..19).and_then(|x| x.parse().ok()).unwrap_or(0);
         }
     }
-    Some(unsafe { libc::mktime(&mut tm) } as i64)
+    #[cfg(unix)]
+    return Some(unsafe { libc::mktime(&mut tm) } as i64);
+    #[cfg(windows)]
+    {
+        unsafe extern "C" {
+            fn _mktime64(tm: *mut libc::tm) -> i64;
+        }
+        Some(unsafe { _mktime64(&mut tm) })
+    }
 }
 
 /// "1.5 KiB" style sizes (binary units).
@@ -684,6 +913,41 @@ fn fixed_half_up(v: f64, prec: usize) -> String {
     out
 }
 
+/// Send this process's stderr (and so `elog!`) to `path`, appended. A log
+/// over 1 MiB is moved to `path.1` first, so two at most are kept.
+pub fn log_to(path: &Path) -> io::Result<()> {
+    if fs::metadata(path).is_ok_and(|m| m.len() > 1 << 20) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = fs::rename(path, old);
+    }
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        mkdirp(dir)?;
+    }
+    let f = OpenOptions::new().create(true).append(true).open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::IntoRawFd;
+        // SAFETY: fd is ours; dup2 makes it fd 2 (the original is closed).
+        let fd = f.into_raw_fd();
+        if unsafe { libc::dup2(fd, 2) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd 2 now refers to the file too.
+        unsafe { libc::close(fd) };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::IntoRawHandle;
+        // SAFETY: the handle is ours from here on (std reads it anew for
+        // every write to stderr).
+        if unsafe { crate::win::ffi::SetStdHandle(crate::win::ffi::STD_ERROR_HANDLE, f.into_raw_handle()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 #[macro_export]
 macro_rules! elog {
     ($($arg:tt)*) => { eprintln!("{}: {}", $crate::sys::PROG, format_args!($($arg)*)) };
@@ -729,6 +993,21 @@ mod tests {
             assert!((0..=9999).contains(&tm.year), "{t}: {}", tm.year);
         }
         assert_eq!(parse_duration("999999999999999999y"), None);
+    }
+
+    #[test]
+    fn appended_and_atomic_files_can_be_synced() {
+        let d = std::env::temp_dir().join(format!("bedside-sync-{}", std::process::id()));
+        mkdirp(&d).unwrap();
+        let mut f = open_append(d.join("a")).unwrap();
+        f.write_all(b"x").unwrap();
+        fsync(&f).unwrap();
+        drop(f);
+        write_atomic(&d, "b", b"y").unwrap();
+        write_atomic(&d, "b", b"z").unwrap();
+        fsync_path(d.join("b")).unwrap();
+        assert_eq!(fs::read(d.join("b")).unwrap(), b"z");
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -6,8 +6,7 @@ use crate::codec::{Corrupt, Put, Reader};
 use crate::store::QueryResult;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::net::UnixStream;
+use crate::sys::{AsRawFd, RawFd, LocalStream};
 use std::time::Duration;
 
 pub const MAX_FRAME: u32 = 16 << 20;
@@ -244,14 +243,14 @@ pub fn encode_jobs(b: &mut Vec<u8>, since: i64) {
 
 /// A connected Unix or TCP stream.
 pub enum Stream {
-    Unix(UnixStream),
+    Local(LocalStream),
     Tcp(TcpStream),
 }
 
 impl Read for Stream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
-            Stream::Unix(s) => s.read(buf),
+            Stream::Local(s) => s.read(buf),
             Stream::Tcp(s) => s.read(buf),
         }
     }
@@ -260,7 +259,7 @@ impl Read for Stream {
 impl Write for Stream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         match self {
-            Stream::Unix(s) => s.write(buf),
+            Stream::Local(s) => s.write(buf),
             Stream::Tcp(s) => s.write(buf),
         }
     }
@@ -272,16 +271,24 @@ impl Write for Stream {
 impl AsRawFd for Stream {
     fn as_raw_fd(&self) -> RawFd {
         match self {
-            Stream::Unix(s) => s.as_raw_fd(),
+            Stream::Local(s) => s.as_raw_fd(),
             Stream::Tcp(s) => s.as_raw_fd(),
         }
     }
 }
 
 impl Stream {
+    /// Half-close: no more output (the peer reads EOF after what was sent).
+    pub fn shutdown_write(&self) -> io::Result<()> {
+        match self {
+            Stream::Local(s) => s.shutdown(std::net::Shutdown::Write),
+            Stream::Tcp(s) => s.shutdown(std::net::Shutdown::Write),
+        }
+    }
+
     pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
         match self {
-            Stream::Unix(s) => s.set_nonblocking(nb),
+            Stream::Local(s) => s.set_nonblocking(nb),
             Stream::Tcp(s) => s.set_nonblocking(nb),
         }
     }
@@ -333,8 +340,8 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
 /// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7777).
 pub fn connect(addr: &str) -> io::Result<Stream> {
     let path = addr.strip_prefix("unix:").unwrap_or(addr);
-    if path.starts_with('/') || path.starts_with('.') {
-        return UnixStream::connect(path).map(Stream::Unix);
+    if crate::sys::is_socket_path(path) {
+        return LocalStream::connect(path).map(Stream::Local);
     }
     let (host, port) = split_host_port(addr, PORT_DEFAULT);
     let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
@@ -353,9 +360,8 @@ pub fn connect(addr: &str) -> io::Result<Stream> {
 /// Wait until `fd` is readable or `timeout_ms` passes (-1 = forever).
 /// Returns Ok(false) on timeout.
 pub fn wait_readable(fd: RawFd, timeout_ms: i32) -> io::Result<bool> {
-    let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-    // SAFETY: one valid pollfd.
-    let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    let mut pfd = [crate::sys::pollfd(fd, crate::sys::POLLIN)];
+    let r = crate::sys::poll(&mut pfd, timeout_ms);
     if r < 0 {
         return Err(io::Error::last_os_error());
     }
