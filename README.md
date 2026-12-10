@@ -185,7 +185,7 @@ echo "deb [signed-by=/etc/apt/keyrings/bedside.asc] https://theontho.github.io/b
 sudo apt update && sudo apt install bedside
 ```
 
-Fedora and RHEL:
+Fedora:
 
 ```sh
 sudo curl -fsSL https://theontho.github.io/bedside/rpm/bedside.repo -o /etc/yum.repos.d/bedside.repo
