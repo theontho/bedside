@@ -1,4 +1,4 @@
-# bedside daemon protocol (version 2)
+# bedside daemon protocol (version 3)
 
 The daemon serves a **read-only** binary protocol on a Unix socket (default
 `$XDG_RUNTIME_DIR/bedside.sock`, else `<data>/sock`, mode 0600) and on optional
@@ -146,6 +146,7 @@ would only run into the rate limit.
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
 | `q`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `R` |
+| `c`  | compact query | as `q` (proto 3) | `C`, or `R` when that is not larger |
 | `j`  | jobs        | i64 since (0 = live jobs only) | `J` |
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `R` (tier `job`) |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
@@ -282,6 +283,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `D`  | directory | u32 generation, u16 n, n × (str16 name, u32 scale) |
 | `L`  | live sample | i64 t, u16 n, n × i32 value (index = directory position; `NONE` = -2147483648 missing) |
 | `R`  | result | i64 start, u32 step, u32 nb, str16 tier, u16 ns, then per series: str16 name, u32 scale, nb × (i32 n, i32 min, i32 avg, i32 max) |
+| `C`  | compact result | as `R`, but per series: str16 name, u32 scale, u32 len, then `len` bytes of packed buckets (below) |
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
@@ -295,6 +297,17 @@ samples. `avg` is the n-weighted mean, rounded. The directory only grows
 while the daemon runs (new disks, interfaces or GPUs append entries); the
 generation number changes whenever it does. An `L` frame may have fewer
 values than the directory has entries; missing trailing values are `NONE`.
+
+`C` carries the same buckets as `R` in less space (a 7-day query of every
+series is about a seventh of the `R` size, as most buckets are empty or
+close to the one before). Its packed buckets are, for each bucket with
+`n > 0`: varint count of empty buckets before it, varint `n`, svarint
+`avg` minus the previous such bucket's `avg` (0 before the first), svarint
+`avg - min`, svarint `max - avg`; then the varint count of trailing empty
+buckets, if any. (varint: unsigned LEB128; svarint: zigzag, then varint.)
+The daemon answers `c` with `R` when that would be no larger, so a `c`
+answer is never larger than the `q` answer and the same size limits apply.
+Clients send `c` only to a daemon whose info has `proto` 3 or higher.
 
 ### `J` objects
 
@@ -348,7 +361,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
 | `version` | `0.1.0` | bedside version |
-| `proto` | `2` | protocol version (2: TCP authentication) |
+| `proto` | `3` | protocol version (2: TCP authentication; 3: compact query `c`) |
 | `auth` | `required` | the TCP auth mode: `required` or `off` |
 | `interval` | `1` | raw sampling interval, seconds |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
