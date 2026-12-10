@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bedside: native system monitor &amp; 11-language shootout</title>
-<meta name="description" content="A lightweight native system monitor for Linux and macOS with a 1-second daemon, local time-series store, and fleet TUI, built in eleven languages and benchmarked side by side.">
+<meta name="description" content="A lightweight native system monitor for Linux, macOS and Windows with a 1-second daemon, local time-series store, and fleet TUI, built in eleven languages and benchmarked side by side.">
 <link rel="canonical" href="https://theontho.github.io/bedside/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="bedside">
 <meta property="og:url" content="https://theontho.github.io/bedside/">
 <meta property="og:title" content="bedside: native system monitor in 11 languages">
-<meta property="og:description" content="1-second daemon, local time-series store, and fleet TUI for Linux and macOS, implemented in Zig, Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript and benchmarked side by side.">
+<meta property="og:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, implemented in Zig, Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript and benchmarked side by side.">
 <meta property="og:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
@@ -18,7 +18,7 @@
 <meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 11-language shootout metrics">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="bedside: native system monitor in 11 languages">
-<meta name="twitter:description" content="1-second daemon, local time-series store, and fleet TUI for Linux and macOS, benchmarked across 11 languages.">
+<meta name="twitter:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, benchmarked across 11 languages.">
 <meta name="twitter:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 11-language shootout metrics">
 <meta name="theme-color" content="#111419">
@@ -43,8 +43,8 @@
 <main id="main">
 <header id="top" class="landing-hero">
   <img class="hero-icon" src="img/bedside.svg" alt="" width="88" height="88">
-  <p class="eyebrow">Linux &amp; macOS · Single binary · Written in Rust</p>
-  <h1>Lightweight system monitoring for Linux and macOS.</h1>
+  <p class="eyebrow">Linux, macOS &amp; Windows · Single binary · Written in Rust</p>
+  <h1>Lightweight system monitoring for Linux, macOS and Windows.</h1>
   <p class="lede">bedside pairs a 1-second background daemon and local time-series store with an adaptive terminal UI and CLI queries. Watch live CPU, memory, GPUs, sensors, and power across a fleet, scroll back through history, or summarize power cost from one executable.</p>
   <div class="actions">
     <a class="btn btn-primary" href="#install">Install &amp; usage</a>
@@ -70,7 +70,7 @@
   <div class="cols-3">
     <article class="card">
       <h3><code>bedside daemon</code></h3>
-      <p>Samples every 1 s on Linux (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, and serves a read-only Unix/TCP API.</p>
+      <p>Samples every 1 s on Linux (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, and serves a read-only API over a local socket (a named pipe on Windows) or TCP.</p>
     </article>
     <article class="card">
       <h3><code>bedside</code></h3>
@@ -82,7 +82,7 @@
     </article>
   </div>
 
-  <div class="cols-2" style="margin-top:1.1rem">
+  <div class="cols-3" style="margin-top:1.1rem">
     <div class="card">
       <h3>Linux metrics</h3>
       <p>Per-core CPU, frequencies, core temps, load, and PSI pressure; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA GPUs via <code>dlopen</code> NVML and AMD GPUs/APUs via <code>gpu_metrics</code>; RAPL package watts through a tiny capability-dropped helper.</p>
@@ -90,6 +90,10 @@
     <div class="card">
       <h3>macOS metrics (no sudo)</h3>
       <p>Per-core E/P cluster CPU, Activity Monitor memory split, Wi-Fi/Ethernet/Tailscale traffic, disks, IOReport CPU/GPU/ANE/DRAM power, Apple GPU unified memory, SMC whole-system and display watts, IOHID temperatures, fans, and battery health.</p>
+    </div>
+    <div class="card">
+      <h3>Windows metrics (no admin)</h3>
+      <p>CPU per logical processor with the user/system split and mean clock, a Unix-style load average computed from runnable threads, Task Manager's memory split with page files as swap, disk I/O per physical disk, space per drive, Ethernet/Wi-Fi/Tailscale traffic, and battery. No temperatures or power: Windows only exposes them to drivers or administrators.</p>
     </div>
   </div>
   <p class="note-line">Per-process CPU, memory, disk, network (macOS), and energy are read only while a TUI requests them and never stored. Optional Shelly or Tasmota smart plugs add wall wattage and live $/day cost.</p>

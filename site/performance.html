@@ -144,7 +144,7 @@
     </table>
   </div>
   <p>The debug profile builds with <code>opt-level = 1</code> so the codec and fuzz tests run quickly. The release profile is fat LTO with one codegen unit and keeps overflow checks on; that makes every release build a whole-program build.</p>
-  <p>CI runs the unit tests, clippy, a release build and smoke tests of the collector and daemon on Linux and macOS (and Windows from the Windows port on): a median of 3 min 5 s per push over the last 26 green runs on <code>main</code>. The Windows build cross-compiles from Linux with <code>rustup target add x86_64-pc-windows-gnu</code> and MinGW, so one machine can build all three.</p>
+  <p>CI runs the unit tests, clippy, a release build and smoke tests of the collector and daemon on Linux, macOS and Windows: a median of 3 min 5 s per push over the last 26 green runs on <code>main</code>. The Windows build cross-compiles from Linux with <code>rustup target add x86_64-pc-windows-gnu</code> and MinGW, so one machine can build all three.</p>
 </section>
 
 <section id="method" aria-labelledby="method-h">
