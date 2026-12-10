@@ -132,9 +132,14 @@
       <caption>Build and test times on gpu-box (4 cores of a Ryzen 5 5600X, while other jobs ran)</caption>
       <thead><tr><th scope="col">step</th><th scope="col" class="num">time</th></tr></thead>
       <tbody>
-        <tr><th scope="row">unit tests, 262 on Linux (built)</th><td class="num">6.2 s</td></tr>
-        <tr><th scope="row">integration tests, 3 (the API with tokens, over TCP)</th><td class="num">15 s</td></tr>
-        <!-- BUILD_ROWS -->
+        <tr><th scope="row">clean debug build (<code>cargo build</code>, dependencies included)</th><td class="num">22.4 s</td></tr>
+        <tr><th scope="row">debug rebuild after touching <code>tui/mod.rs</code></th><td class="num">1.1 s</td></tr>
+        <tr><th scope="row">building the tests, after the debug build</th><td class="num">28.3 s</td></tr>
+        <tr><th scope="row">running the tests: 262 unit tests (6.6 s) and 3 API integration tests (15 s)</th><td class="num">21.7 s</td></tr>
+        <tr><th scope="row"><code>cargo clippy --all-targets</code>, after the build</th><td class="num">13.8 s</td></tr>
+        <tr><th scope="row">clean release build (fat LTO, one codegen unit)</th><td class="num">56.3 s</td></tr>
+        <tr><th scope="row">release rebuild after touching <code>tui/mod.rs</code></th><td class="num">50.6 s</td></tr>
+        <tr><th scope="row">release binary, x86_64 Linux</th><td class="num">2.5 MB</td></tr>
       </tbody>
     </table>
   </div>
