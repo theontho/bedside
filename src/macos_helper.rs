@@ -364,8 +364,7 @@ mod imp {
     // ------------------------------------------------------------ server
 
     struct HelperState {
-        tb: (u64, u64),
-        v6_ok: bool,
+        rusage: crate::jobs::RusageReader,
         pids: Vec<i32>,
         args_buf: Vec<u8>,
         wifi_last_ns: u64,
@@ -374,16 +373,8 @@ mod imp {
 
     impl HelperState {
         fn new() -> Self {
-            let mut tb = d::TimebaseInfo::default();
-            // SAFETY: tb is a valid out-pointer.
-            let ratio = if unsafe { d::mach_timebase_info(&mut tb) } == 0 && tb.denom > 0 {
-                (tb.numer as u64, tb.denom as u64)
-            } else {
-                (1, 1)
-            };
             HelperState {
-                tb: ratio,
-                v6_ok: false,
+                rusage: crate::jobs::RusageReader::new(),
                 pids: Vec::with_capacity(1024),
                 args_buf: Vec::new(),
                 wifi_last_ns: 0,
@@ -425,29 +416,10 @@ mod imp {
                 if pid <= 0 {
                     continue;
                 }
-                let mut energy_ok = true;
-                // SAFETY: ri is sized past any SDK's rusage_info_v6.
-                if unsafe { d::proc_pid_rusage(pid, 6, &mut ri) } != 0 {
-                    energy_ok = false;
-                    // SAFETY: as above.
-                    if self.v6_ok || unsafe { d::proc_pid_rusage(pid, 4, &mut ri) } != 0 {
-                        unreadable += 1;
-                        continue;
-                    }
+                match self.rusage.proc_row(pid, &mut ri) {
+                    Some(r) => format_proc_row(out, &r),
+                    None => unreadable += 1,
                 }
-                if energy_ok {
-                    self.v6_ok = true;
-                }
-                let f = &ri.f;
-                let cpu_ns = (f[0].saturating_add(f[1]) as u128 * self.tb.0 as u128 / self.tb.1 as u128).min(u64::MAX as u128) as u64;
-                let energy_nj = if energy_ok && f[40] > 0 {
-                    Some(f[40])
-                } else if f[31] > 0 {
-                    Some(f[31])
-                } else {
-                    None
-                };
-                format_proc_row(out, &ProcRow { pid, start: f[8], cpu_ns, mem: f[7], rd: f[16], wr: f[17], energy_nj });
             }
             self.pids = pids;
             let _ = writeln!(out, "unreadable\t{unreadable}");
@@ -457,49 +429,17 @@ mod imp {
             let mut parts = rest.splitn(2, ' ');
             let want_args = parts.next() == Some("1");
             let pid_list = parts.next().unwrap_or("");
-            if want_args && self.args_buf.is_empty() {
-                self.args_buf = vec![0u8; 256 * 1024];
-            }
             for tok in pid_list.split(',').take(MAX_META_PIDS) {
                 let Ok(pid) = tok.trim().parse::<i32>() else { continue };
                 if pid <= 0 {
                     continue;
                 }
-                let mut name = crate::appenergy::proc_name(pid);
-                let mut si = d::BsdShortInfo::default();
-                let sz = std::mem::size_of::<d::BsdShortInfo>() as i32;
-                // SAFETY: si is a proc_bsdshortinfo-sized buffer.
-                let got_si = unsafe { d::proc_pidinfo(pid, 13, 0, &mut si as *mut _ as *mut libc::c_void, sz) } == sz;
-                if !got_si && name.is_empty() {
+                let m = crate::procs::mac_meta(pid, want_args.then_some(&mut self.args_buf));
+                if m.ids.is_none() && m.name.is_empty() {
                     continue;
                 }
-                let (uid, ppid, state) = if got_si {
-                    if name.is_empty() {
-                        let end = si.comm.iter().position(|&b| b == 0).unwrap_or(16);
-                        name = String::from_utf8_lossy(sys::utf8_prefix(&si.comm[..end], 32)).into_owned();
-                    }
-                    let st = match si.status {
-                        1 => 'I',
-                        2 => 'R',
-                        3 => 'S',
-                        4 => 'T',
-                        5 => 'Z',
-                        _ => '\0',
-                    };
-                    (si.uid, si.ppid as i32, st)
-                } else {
-                    (0, 0, '\0')
-                };
-                let mut args = String::new();
-                if want_args {
-                    let mut len = self.args_buf.len();
-                    let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
-                    // SAFETY: args_buf holds len bytes; mib has 3 entries.
-                    if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, self.args_buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } == 0 {
-                        args = crate::procs::proc_args2(&self.args_buf[..len], 512);
-                    }
-                }
-                format_meta_row(out, &MetaRow { pid, uid, ppid, state, name, args });
+                let (uid, ppid, state) = m.ids.unwrap_or((0, 0, '\0'));
+                format_meta_row(out, &MetaRow { pid, uid, ppid, state, name: m.name, args: m.args });
             }
         }
 

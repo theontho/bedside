@@ -310,6 +310,58 @@ pub fn proc_args2(raw: &[u8], max: usize) -> String {
     String::from_utf8_lossy(sys::utf8_prefix(&o, n)).into_owned()
 }
 
+/// A process's metadata from libproc (macOS), as the helper's `M` query
+/// and the unprivileged scan both read it.
+#[cfg(target_os = "macos")]
+pub(crate) struct MacMeta {
+    /// proc_name, else the 16-byte comm (empty: neither readable)
+    pub name: String,
+    /// (uid, ppid, state) when proc_bsdshortinfo is readable
+    pub ids: Option<(u32, i32, char)>,
+    /// joined arguments, at most 512 bytes (empty unless asked for)
+    pub args: String,
+}
+
+/// `pid`'s name, ids and, given a buffer for KERN_PROCARGS2, arguments.
+#[cfg(target_os = "macos")]
+pub(crate) fn mac_meta(pid: i32, args_buf: Option<&mut Vec<u8>>) -> MacMeta {
+    use crate::collect::darwin as d;
+    let mut name = crate::appenergy::proc_name(pid);
+    let mut si = d::BsdShortInfo::default();
+    let sz = std::mem::size_of::<d::BsdShortInfo>() as i32;
+    // SAFETY: si is a proc_bsdshortinfo-sized buffer.
+    let ids = (unsafe { d::proc_pidinfo(pid, 13, 0, &mut si as *mut _ as *mut libc::c_void, sz) } == sz).then(|| {
+        if name.is_empty() {
+            let end = si.comm.iter().position(|&b| b == 0).unwrap_or(16);
+            name = String::from_utf8_lossy(sys::utf8_prefix(&si.comm[..end], 32)).into_owned();
+        }
+        let state = match si.status {
+            1 => 'I',
+            2 => 'R',
+            3 => 'S',
+            4 => 'T',
+            5 => 'Z',
+            _ => '\0',
+        };
+        (si.uid, si.ppid as i32, state)
+    });
+    let mut args = String::new();
+    if let Some(buf) = args_buf {
+        // the argument area includes the environment: it can be far over a
+        // page, and a short buffer fails the call
+        if buf.is_empty() {
+            *buf = vec![0u8; 256 * 1024];
+        }
+        let mut len = buf.len();
+        let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
+        // SAFETY: buf holds len bytes; mib has 3 entries.
+        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } == 0 {
+            args = proc_args2(&buf[..len], 512);
+        }
+    }
+    MacMeta { name, ids, args }
+}
+
 /// One line of `nettop -P -L 1 -x -J bytes_in,bytes_out`: "name.pid,in,out,".
 pub fn parse_nettop_line(line: &str) -> Option<(i32, u64, u64)> {
     let mut it = line.split(',');
@@ -1063,21 +1115,11 @@ impl Scanner {
             if pid <= 0 {
                 continue;
             }
-            let Some(energy_ok) = self.rusage.raw(pid, &mut ri) else {
+            let Some(r) = self.rusage.proc_row(pid, &mut ri) else {
                 self.unreadable += 1;
                 continue;
             };
-            let f = &ri.f;
-            let (tb_num, tb_den) = self.rusage.timebase();
-            let cpu_ns = (f[0].saturating_add(f[1]) as u128 * tb_num as u128 / tb_den as u128).min(u64::MAX as u128) as u64;
-            let energy = if energy_ok && f[40] > 0 {
-                Some(f[40])
-            } else if f[31] > 0 {
-                Some(f[31])
-            } else {
-                None
-            };
-            self.push_mac_proc(dt, pid, f[8], cpu_ns, f[7], f[16], f[17], energy);
+            self.push_mac_proc(dt, r.pid, r.start, r.cpu_ns, r.mem, r.rd, r.wr, r.energy_nj);
         }
         self.pids = pids;
     }
@@ -1269,45 +1311,16 @@ impl Scanner {
                         args = hm.args.clone();
                     }
                 } else {
-                    use crate::collect::darwin as d;
-                    let mut nb = [0u8; 64];
-                    let name = d::name_of(pid, &mut nb);
-                    if !name.is_empty() {
-                        self.list[i].set_name(name);
+                    let m = mac_meta(pid, o.args.then_some(&mut self.args_buf));
+                    if !m.name.is_empty() {
+                        self.list[i].name = m.name;
                     }
-                    let mut si = d::BsdShortInfo::default();
-                    let sz = std::mem::size_of::<d::BsdShortInfo>() as i32;
-                    // SAFETY: si is a proc_bsdshortinfo-sized buffer.
-                    if unsafe { d::proc_pidinfo(pid, 13, 0, &mut si as *mut _ as *mut libc::c_void, sz) } == sz {
-                        user = self.users.name(si.uid).to_string();
-                        self.list[i].ppid = si.ppid as i32;
-                        self.list[i].state = match si.status {
-                            1 => 'I',
-                            2 => 'R',
-                            3 => 'S',
-                            4 => 'T',
-                            5 => 'Z',
-                            _ => '\0',
-                        };
-                        if self.list[i].name.is_empty() {
-                            let end = si.comm.iter().position(|&b| b == 0).unwrap_or(16);
-                            let comm = si.comm;
-                            self.list[i].set_name(&comm[..end]);
-                        }
+                    if let Some((uid, ppid, state)) = m.ids {
+                        user = self.users.name(uid).to_string();
+                        self.list[i].ppid = ppid;
+                        self.list[i].state = state;
                     }
-                    if o.args {
-                        // the argument area includes the environment: it can be
-                        // far over a page, and a short buffer fails the call
-                        if self.args_buf.is_empty() {
-                            self.args_buf = vec![0u8; 256 * 1024];
-                        }
-                        let mut len = self.args_buf.len();
-                        let mut mib = [libc::CTL_KERN, 49, pid]; // KERN_PROCARGS2
-                        // SAFETY: args_buf holds len bytes; mib has 3 entries.
-                        if unsafe { libc::sysctl(mib.as_mut_ptr(), 3, self.args_buf.as_mut_ptr() as *mut libc::c_void, &mut len, std::ptr::null_mut(), 0) } == 0 {
-                            args = proc_args2(&self.args_buf[..len], 512);
-                        }
-                    }
+                    args = m.args;
                 }
             }
             #[cfg(target_os = "macos")]
