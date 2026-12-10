@@ -644,7 +644,7 @@ fn prefill(h: &mut FHost) {
     let step = h.interval_s;
     let end = sys::now();
     let mut b = Vec::new();
-    proto::encode_query_as(&mut b, h.info.compact(), end - PREFILL_SAMPLES * step as i64, end, step, &names);
+    proto::encode_query(&mut b, end - PREFILL_SAMPLES * step as i64, end, step, &names);
     if let Some(cn) = h.conn.as_mut() {
         let _ = cn.send(&b);
     }

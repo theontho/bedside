@@ -550,10 +550,6 @@ impl Info {
     pub(crate) fn as_str(&self) -> &str {
         &self.text
     }
-    /// The daemon answers compact queries (`c`).
-    pub(crate) fn compact(&self) -> bool {
-        self.num("proto").is_some_and(|v| v >= proto::VERSION_COMPACT as f64)
-    }
     fn set(&mut self, text: &[u8]) {
         self.text.clear();
         self.text.push_str(&String::from_utf8_lossy(&text[..text.len().min(8192)]));
@@ -1480,7 +1476,7 @@ impl<'c> State<'c> {
             start = start.max(s0);
         }
         let mut b = Vec::new();
-        proto::encode_query_as(&mut b, self.info.compact(), start, now, iv as u32, &self.graph_names());
+        proto::encode_query(&mut b, start, now, iv as u32, &self.graph_names());
         if self.conn.as_mut().is_none_or(|c| c.send(&b).is_err()) {
             return;
         }
@@ -1721,7 +1717,7 @@ impl<'c> State<'c> {
         let nb = want.clamp(8, ZMAX) as i64;
         let step = (span / nb).max(1) as u32;
         let mut b = Vec::new();
-        proto::encode_query_as(&mut b, self.info.compact(), end - span, end, step, &self.graph_names());
+        proto::encode_query(&mut b, end - span, end, step, &self.graph_names());
         // the answer arrives through drain_frames -> on_result
         if let Some(cn) = self.conn.as_mut() {
             let _ = cn.send(&b);

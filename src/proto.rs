@@ -12,10 +12,9 @@ use std::time::Duration;
 pub const MAX_FRAME: u32 = 16 << 20;
 pub const MAX_REQUEST: u32 = 1 << 20;
 /// 2: TCP authentication (`a`/`A`, `h`/`K`; see crate::auth)
-/// 3: compact query (`c` answered by `C`, or by `R` when that is smaller)
+/// 3: the history query is `c`, answered by `C` (packed buckets), or by
+/// `R` when that is no larger; `q` is gone
 pub const VERSION: u32 = 3;
-/// The first protocol version with the compact query.
-pub const VERSION_COMPACT: u32 = 3;
 /// Most buckets one query may ask for.
 pub const MAX_BUCKETS: u64 = 200_000;
 /// Default TCP port of bedside.
@@ -25,9 +24,8 @@ pub const NONE: i32 = i32::MIN;
 pub mod req {
     pub const INFO: u8 = b'i';
     pub const SUBSCRIBE: u8 = b's';
-    pub const QUERY: u8 = b'q';
-    /// as `q`; the answer is `C` (or `R` when that is smaller)
-    pub const QUERY_COMPACT: u8 = b'c';
+    /// history: the answer is `C`, or `R` when that is no larger
+    pub const QUERY: u8 = b'c';
     pub const JOBS: u8 = b'j';
     pub const JOB_SERIES: u8 = b'k';
     /// u8 sort key, u16 rows: top processes (answer `P`, text)
@@ -94,6 +92,7 @@ pub fn clamp32(v: i64) -> i32 {
 }
 
 /// Encode a query result ('R').
+#[cfg(test)]
 pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
     encode_result_raw(b, res, None)
 }
@@ -126,8 +125,8 @@ fn result_len(res: &QueryResult, raw: Option<&[&[u8]]>) -> usize {
     1 + 8 + 4 + 4 + 2 + res.tier.len() + 2 + names + res.series.len() * (2 + 4 + res.nb * 16)
 }
 
-/// Answer a `c` query: a `C` frame, or the `R` frame when that is not
-/// larger (so no answer exceeds the size `check_query` allows for `R`).
+/// Answer a query (`c`, `k`): a `C` frame, or the `R` frame when that is
+/// not larger (so no answer exceeds the size `check_query` allows for `R`).
 ///
 /// `C` has the header of `R`; each series is str16 name, u32 scale, u32 len,
 /// then `len` bytes: for each bucket with data, varint count of empty
@@ -324,10 +323,9 @@ pub fn decode_any(ty: u8, payload: &[u8]) -> Result<RFrame, Corrupt> {
     }
 }
 
-/// A query frame; `compact`: ask for `C` (the daemon's proto must be at
-/// least VERSION_COMPACT).
-pub fn encode_query_as(b: &mut Vec<u8>, compact: bool, start: i64, stop: i64, step: u32, names: &[&str]) {
-    let at = begin(b, if compact { req::QUERY_COMPACT } else { req::QUERY });
+/// A history query frame (`c`).
+pub fn encode_query(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[&str]) {
+    let at = begin(b, req::QUERY);
     b.i64le(start);
     b.i64le(stop);
     b.u32le(step);

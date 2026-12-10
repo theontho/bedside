@@ -145,10 +145,9 @@ would only run into the rate limit.
 | `h`  | auth response | str16 name, 32-byte HMAC | `K`, or `E` and close |
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
-| `q`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `R` |
-| `c`  | compact query | as `q` (proto 3) | `C`, or `R` when that is not larger |
+| `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C`, or `R` when that is not larger |
 | `j`  | jobs        | i64 since (0 = live jobs only) | `J` |
-| `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `R` (tier `job`) |
+| `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` or `R` (tier `job`), as for `c` |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
 | `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details) | `G` |
@@ -305,9 +304,10 @@ close to the one before). Its packed buckets are, for each bucket with
 `avg` minus the previous such bucket's `avg` (0 before the first), svarint
 `avg - min`, svarint `max - avg`; then the varint count of trailing empty
 buckets, if any. (varint: unsigned LEB128; svarint: zigzag, then varint.)
-The daemon answers `c` with `R` when that would be no larger, so a `c`
-answer is never larger than the `q` answer and the same size limits apply.
-Clients send `c` only to a daemon whose info has `proto` 3 or higher.
+The daemon answers with `R` instead when that would be no larger, so an
+answer never exceeds the `R` size the limits are stated in. Clients accept
+both. (Protocol 2 had a query `q` answered only by `R`; it is gone, and a
+daemon answers it `E` `UnknownRequest`.)
 
 ### `J` objects
 
@@ -361,7 +361,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 |-----|---------|---------|
 | `host` | `gpu-box` | hostname |
 | `version` | `0.1.0` | bedside version |
-| `proto` | `3` | protocol version (2: TCP authentication; 3: compact query `c`) |
+| `proto` | `3` | protocol version (2: TCP authentication; 3: the query is `c`, answered in packed form) |
 | `auth` | `required` | the TCP auth mode: `required` or `off` |
 | `interval` | `1` | raw sampling interval, seconds |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
