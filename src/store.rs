@@ -323,6 +323,18 @@ pub fn preserve_corrupt(dir: &Path, start: i64) {
 
 // ---------------------------------------------------------------- rollups
 
+/// The entries of a chunk that `old_rollup` validated.
+fn entries_of(data: &[u8]) -> ChunkReader<'_> {
+    ChunkReader::open_header(&data[..data.len() - 4]).expect("validated by old_rollup")
+}
+
+/// The first raw series named `name` not yet merged; marks it merged.
+fn take_raw(raw: &[RawSeries], used: &mut [bool], name: &str) -> Option<usize> {
+    let i = (0..raw.len()).find(|&i| !used[i] && raw[i].name == name)?;
+    used[i] = true;
+    Some(i)
+}
+
 /// One raw series as input to rollups (slots at the raw interval).
 pub struct RawSeries<'a> {
     pub name: &'a str,
@@ -357,7 +369,7 @@ impl Cols {
 }
 
 /// Read the existing rollup chunk at `cstart`, if valid; a corrupt or
-/// mismatched one is moved aside.
+/// mismatched one is moved aside. Its entries are read with `entries_of`.
 fn old_rollup(dir: &Path, tier: &Tier, cstart: i64, batch: Option<&Batch>) -> Option<Vec<u8>> {
     let data = match batch {
         Some(b) => sys::read_file(b.path(dir, &chunk_name(cstart)), 256 << 20),
@@ -397,13 +409,12 @@ pub fn rollup_into(
     let mut u = Vec::new();
     let mut used = vec![false; raw.len()];
     if let Some(d) = &old_data {
-        let mut o = ChunkReader::open_header(&d[..d.len() - 4]).expect("validated above");
+        let mut o = entries_of(d);
         while let Ok(Some(e)) = o.next_entry() {
             if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
                 continue;
             }
-            if let Some(i) = (0..raw.len()).find(|&i| !used[i] && raw[i].name == e.name.as_ref()) {
-                used[i] = true;
+            if let Some(i) = take_raw(raw, &mut used, &e.name) {
                 bucketize(&mut cols, cstart, tier.interval, raw[i].vals, raw_start, raw_interval, e.scale, raw[i].scale);
             }
             w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
@@ -457,7 +468,7 @@ impl RollupAccum {
             let dir = tier_dir(root, self.tier.name);
             sys::mkdirp(&dir)?;
             if let Some(d) = old_rollup(&dir, &self.tier, cstart, batch.as_deref()) {
-                let mut o = ChunkReader::open_header(&d[..d.len() - 4]).expect("validated above");
+                let mut o = entries_of(&d);
                 let mut u = Vec::new();
                 while let Ok(Some(e)) = o.next_entry() {
                     let mut cols = Cols::new(slots);
@@ -470,8 +481,7 @@ impl RollupAccum {
         }
         let mut used = vec![false; raw.len()];
         for (name, scale, cols) in &mut self.series {
-            if let Some(i) = (0..raw.len()).find(|&i| !used[i] && raw[i].name == name.as_str()) {
-                used[i] = true;
+            if let Some(i) = take_raw(raw, &mut used, name) {
                 bucketize(cols, cstart, self.tier.interval, raw[i].vals, raw_start, raw_interval, *scale, raw[i].scale);
             }
         }
@@ -582,7 +592,7 @@ pub fn merge_buckets(scratch: &mut Scratch, root: &Path, tier: &Tier, input: &[B
         let mut used = vec![false; input.len()];
         let mut any = false;
         if let Some(d) = &old_data {
-            let mut o = ChunkReader::open_header(&d[..d.len() - 4]).expect("validated above");
+            let mut o = entries_of(d);
             while let Ok(Some(e)) = o.next_entry() {
                 if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
                     continue;
@@ -723,12 +733,17 @@ pub struct QueryResult {
     pub series: Vec<SeriesResult>,
 }
 
+/// Buckets of `step` seconds covering [start, end) (none when end <= start).
+fn bucket_count(start: i64, end: i64, step: i64) -> usize {
+    // saturating: start and end may come from a client or the command line
+    let span = end.saturating_sub(start).max(0);
+    (span / step + (span % step != 0) as i64) as usize
+}
+
 impl QueryResult {
     pub fn new(names: &[&str], start: i64, end: i64, step: u32, tier: &str) -> Self {
         let step = step.max(1);
-        // saturating: start and end may come from a client or the command line
-        let span = end.saturating_sub(start).max(0);
-        let nb = (span / step as i64 + (span % step as i64 != 0) as i64) as usize;
+        let nb = bucket_count(start, end, step as i64);
         let series = names
             .iter()
             .map(|n| SeriesResult { name: n.to_string(), scale: 0, aggs: vec![Agg::default(); nb] })
@@ -748,9 +763,7 @@ impl QueryResult {
     /// Reuse this `QueryResult`'s allocations for a new `[start, end)` time slice
     /// (preserving each series' `scale` once established, matching a full-range query).
     pub fn reset(&mut self, start: i64, end: i64) {
-        let step = self.step.max(1) as i64;
-        let span = end.saturating_sub(start).max(0);
-        let nb = (span / step + (span % step != 0) as i64) as usize;
+        let nb = bucket_count(start, end, self.step.max(1) as i64);
         self.start = start;
         self.nb = nb;
         for sr in &mut self.series {
@@ -913,6 +926,19 @@ impl FileQuerySession {
             }
             let one_to_one = iv == step;
             let iv_le_step = iv <= step;
+            // the next slot's bucket and offset in it, without a division per slot
+            let advance = |b: &mut usize, rem: &mut i64| {
+                *rem += iv;
+                if *rem >= step {
+                    if iv_le_step {
+                        *rem -= step;
+                        *b += 1;
+                    } else {
+                        *b += (*rem / step) as usize;
+                        *rem %= step;
+                    }
+                }
+            };
             while let Ok(Some(e)) = cr.next_entry() {
                 let si = match &self.name_idx {
                     Some(m) => match m.get(e.name.as_ref()) {
@@ -954,16 +980,7 @@ impl FileQuerySession {
                             if v != MISSING {
                                 aggs[b].add_raw(if same_scale { v } else { rescale(v, e.scale, to_scale) });
                             }
-                            rem += iv;
-                            if rem >= step {
-                                if iv_le_step {
-                                    rem -= step;
-                                    b += 1;
-                                } else {
-                                    b += (rem / step) as usize;
-                                    rem %= step;
-                                }
-                            }
+                            advance(&mut b, &mut rem);
                         }
                     }
                 } else {
@@ -990,16 +1007,7 @@ impl FileQuerySession {
                                 );
                             }
                         }
-                        rem += iv;
-                        if rem >= step {
-                            if iv_le_step {
-                                rem -= step;
-                                b += 1;
-                            } else {
-                                b += (rem / step) as usize;
-                                rem %= step;
-                            }
-                        }
+                        advance(&mut b, &mut rem);
                     }
                 }
             }
