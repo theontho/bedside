@@ -1,5 +1,5 @@
 //! `bedside service enable | disable | status`: run the daemon as a user
-//! service, opt-in per machine (as host-telemetry's enable/disable).
+//! service, opt-in per machine.
 //!
 //! - Linux: a systemd user unit, `~/.config/systemd/user/bedside.service`
 //!   (contrib/bedside.service); enable = install it, enable at login,

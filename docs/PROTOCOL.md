@@ -408,7 +408,6 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `arc.size` | MiB | 1 | ZFS ARC; `arc.hit` % |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
-| `d.<d>.io` | KiB/s | 1 | reads and writes together; only in data imported from host-telemetry on macOS (see below) |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.agpu`, `t.ssd`, `t.batt` | °C | 1 | |
@@ -457,29 +456,6 @@ usage logged while the daemon runs goes into them; older logs (within
 On macOS every physical disk is a `d.<d>` series (up to 16): disks are
 looked for again every 60 s, so an external drive attached later is added
 once it has done I/O. Disk images are skipped.
-
-### host-telemetry names
-
-Data directories that once imported the older host-telemetry collector's
-archives (bedside 0.2 had an importer) hold its columns under these series
-names (each keeps its scale unless shown):
-
-| host-telemetry | bedside |
-|----------------|--------|
-| `cpu`, `usr`, `sys`, `iow`, `nic` | `cpu`, `cpu.usr`, `cpu.sys`, `cpu.iow`, `cpu.nice` |
-| `cmax`, `cbusy` | `cpu.max`, `cpu.nbusy` |
-| `load1`, `run`, `blk`, `forks`, `procs` | `load1`, `procs.run`, `procs.blk`, `forks`, `procs` |
-| `st.cpu`, `st.cpuf`, `st.mem`, `st.memf`, `st.io`, `st.iof` | `stall.cpu`, `stall.cpu.f`, `stall.mem`, `stall.mem.f`, `stall.io`, `stall.io.f`, and also `psi.*` (÷ 10, %) |
-| `psi.*` (avg10) | dropped: bedside keeps the exact totals above |
-| `mused`, `mavail`, `mcache`, `mwired`, `mcomp`, `mcsrc` | `mem.used`, `mem.avail`, `mem.cache`, `mem.wired`, `mem.comp`, `mem.comp.orig` |
-| `mpress`, `dcmp` | `mem.press`, `mem.dcmp` |
-| `swap`, `swin`, `swout`, `majflt`, `pgin` (macOS) | `swap.used`, `swap.in`, `swap.out`, `majflt`, `majflt` |
-| `zorig`, `zmem`, `arc` | `zram.orig`, `zram.mem`, `arc.size` |
-| `d.<d>.r/.w/.u`, `n.<if>.rx/.tx`, `t.*`, `gN.*`, `ag.*`, `p.*` | the same names |
-| `d.<d>.io` (macOS) | `d.<d>.io` |
-| `p.in`, `p.batt` | `p.in`, `batt.w` |
-| `therm`, `batt`, `ac` | `thermal`, `batt`, `ac` |
-| anything else | `ht.<name>` |
 
 Whole-machine power for cost figures is `p.wall` if present, else `p.sys`,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
