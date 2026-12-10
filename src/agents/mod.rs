@@ -1450,7 +1450,7 @@ pub fn offline_json(data_dir: &Path, now: i64, since: i64) -> String {
 /// times only.
 pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result<()> {
     let n: u64 = args.opt("-n").and_then(|v| v.parse().ok()).unwrap_or(20).max(1);
-    let tmp = std::env::temp_dir().join(format!("vitals-bench-agents-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("bedside-bench-agents-{}", std::process::id()));
     let mut o = Opts::from_config(cfg);
     o.dir = tmp.clone();
     o.read_per_pass = usize::MAX / 2;

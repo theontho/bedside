@@ -1,5 +1,5 @@
 //! Linux sampler: /proc and /sys through files kept open and re-read with
-//! pread, NVML through dlopen, RAPL directly or through the vitals-rapl
+//! pread, NVML through dlopen, RAPL directly or through the bedside-rapl
 //! helper. No process is spawned per sample.
 use super::nvml::{self, Nvml};
 use super::parse::{self, CpuTicks};
