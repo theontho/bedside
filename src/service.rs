@@ -72,8 +72,12 @@ fn render_unit(bin: &str) -> String {
     SYSTEMD_UNIT.replace("%h/.local/bin/bedside", &exec)
 }
 
+/// `s` as XML text.
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 fn render_plist(bin: &str, home: &str) -> String {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     PLIST.replace("@HOME@/.local/bin/bedside", &esc(bin)).replace("@HOME@", &esc(home))
 }
 
@@ -82,12 +86,10 @@ fn render_plist(bin: &str, home: &str) -> String {
 const LOG_FILE: &str = "bedside.log";
 
 fn render_task(bin: &str, user: &str, log: &str) -> String {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     TASK_XML.replace("@BIN@", &esc(bin)).replace("@USER@", &esc(user)).replace("@LOG@", &esc(log))
 }
 
 fn render_helper_plist(bin: &str, gid: u32) -> String {
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     HELPER_PLIST.replace("@BIN@", &esc(bin)).replace("@GID@", &gid.to_string())
 }
 
