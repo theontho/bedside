@@ -167,10 +167,8 @@ plug gives power measured at the wall.
 ```sh
 brew install theontho/tap/bedside           # macOS and Linux (Homebrew)
 cargo install bedside                       # any platform, builds from source
-yay -S bedside-bin                          # Arch Linux (AUR)
 scoop bucket add theontho https://github.com/theontho/scoop-bucket
 scoop install bedside                       # Windows (Scoop)
-winget install theontho.bedside             # Windows (winget)
 ```
 
 Debian, Ubuntu, Fedora and RHEL: each release has `.deb` and `.rpm`
