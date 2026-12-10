@@ -1527,10 +1527,16 @@ impl<'c> State<'c> {
     }
 
     /// Process every buffered frame from the daemon without per-frame allocation.
-    fn drain_frames(&mut self) {
+    /// Handle every frame received. True when one should show at once: an
+    /// answer to a request (processes, sensors, info, jobs, agents, history)
+    /// or the first live sample of a host; later live samples may wait for
+    /// the `update_ms` redraw limit.
+    fn drain_frames(&mut self) -> bool {
         let mut p = std::mem::take(&mut self.frame_buf);
+        let mut now = false;
         while let Some(cn) = self.conn.as_mut() {
             let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
+            now |= ty != resp::LIVE || !self.have_data;
             match ty {
                 resp::DIRECTORY => self.on_directory(&p),
                 resp::LIVE => self.on_live(&p),
@@ -1544,6 +1550,7 @@ impl<'c> State<'c> {
             }
         }
         self.frame_buf = p;
+        now
     }
 
     fn on_directory(&mut self, p: &[u8]) {
@@ -3436,6 +3443,8 @@ impl App<'_> {
         let mut next_local_ns = sys::mono_ns() + 300_000_000;
         let mut dirty = true;
         let mut last_draw_ns = 0u64;
+        // a live sample held back by the update_ms limit, drawn at this time
+        let mut held_ns = 0u64;
         let mut last_age_s = 0;
         let mut stdout = io::stdout();
         let mut kb = [0u8; input::READ_MAX];
@@ -3493,6 +3502,7 @@ impl App<'_> {
                 self.bytes_out += self.scr.flush(&mut stdout) as u64;
                 self.frames += 1;
                 last_draw_ns = sys::mono_ns();
+                held_ns = 0;
                 dirty = false;
             }
             // ask for what the frame just drawn shows (the drawing decides
@@ -3541,6 +3551,9 @@ impl App<'_> {
                 let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
                 timeout = timeout.min(until);
             }
+            if held_ns != 0 {
+                timeout = timeout.min((held_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+            }
             // a held lone ESC is a typed Escape once no sequence follows:
             // wake for it instead of waiting for the next key
             if self.st.key_pend.len() == 1 {
@@ -3549,6 +3562,9 @@ impl App<'_> {
             }
             poll_fds(&mut pfds, timeout);
             if self.st.take_lone_esc() {
+                dirty = true;
+            }
+            if held_ns != 0 && sys::mono_ns() >= held_ns {
                 dirty = true;
             }
             let rev = |i: usize| pfds[i].revents;
@@ -3589,10 +3605,11 @@ impl App<'_> {
             {
                 // timeout/interrupt: nothing new yet, the liveness check decides
                 let mut closed = false;
+                let mut at_once = false;
                 match cn.fill(0) {
                     Ok(true) => {
                         self.st.last_frame_ns = sys::mono_ns();
-                        self.st.drain_frames();
+                        at_once = self.st.drain_frames();
                     }
                     Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => {
                         self.st.conn_lost("closed");
@@ -3601,8 +3618,12 @@ impl App<'_> {
                     Err(_) => {}
                 }
                 let min_ns = btheme::opts().update_ms as u64 * 1_000_000;
-                if closed || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
+                if closed || at_once || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
                     dirty = true;
+                } else {
+                    // a live sample inside the limit: draw it when the limit
+                    // ends, not at the next sample (which would skip a beat)
+                    held_ns = last_draw_ns + min_ns;
                 }
             }
             // a connection that silently died (network change, sleep) sends
