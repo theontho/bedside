@@ -144,7 +144,7 @@ Development commands (not in the usage text):
 
 | command | does |
 |---|---|
-| `vitals-rs chunk-stats FILE.vch` | bytes and bits per value for each series (same output as Zig) |
+| `vitals-rs chunk-stats FILE.vch` | bytes and bits per value for each series (as Zig, except `mode`: Zig printed the first column's presence-run count there, not its mode byte) |
 | `vitals-rs bench-sample [-n N] [--sleep-ms MS]` | collector cost, per phase |
 | `vitals-rs bench-jobs [-n N]` | job-tracker tick cost, per phase |
 | `vitals-rs recode IN OUT` | decode and re-encode a chunk; reports whether the bytes are identical |

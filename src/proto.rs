@@ -3,7 +3,7 @@
 //! Frame: u32 LE length N, then N bytes: u8 type, payload. All integers LE.
 //! Strings (str16): u16 LE length + bytes.
 use crate::codec::{Corrupt, Put, Reader};
-use crate::store::QueryResult;
+use crate::store::{Agg, QueryResult};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use crate::sys::{AsRawFd, RawFd, LocalStream};
@@ -66,9 +66,14 @@ pub fn simple(b: &mut Vec<u8>, ty: u8) {
 }
 
 pub fn str16(b: &mut Vec<u8>, s: &str) {
+    bytes16(b, s.as_bytes())
+}
+
+/// str16 of raw bytes (cut at 65535).
+fn bytes16(b: &mut Vec<u8>, s: &[u8]) {
     let n = s.len().min(65535);
     b.u16le(n as u16);
-    b.extend_from_slice(&s.as_bytes()[..n]);
+    b.extend_from_slice(&s[..n]);
 }
 
 pub fn read_str16<'a>(r: &mut Reader<'a>) -> Result<&'a str, Corrupt> {
@@ -94,30 +99,14 @@ pub fn encode_result_raw(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]
     str16(b, &res.tier);
     b.u16le(res.series.len() as u16);
     for (i, s) in res.series.iter().enumerate() {
-        match raw.and_then(|r| r.get(i)) {
-            Some(nm) => {
-                let n = nm.len().min(65535);
-                b.u16le(n as u16);
-                b.extend_from_slice(&nm[..n]);
-            }
-            None => str16(b, &s.name),
-        }
+        bytes16(b, raw.and_then(|r| r.get(i)).copied().unwrap_or(s.name.as_bytes()));
         b.u32le(if s.scale == 0 { 1 } else { s.scale });
         for a in &s.aggs {
-            match a.avg() {
-                None => {
-                    b.i32le(0);
-                    b.i32le(NONE);
-                    b.i32le(NONE);
-                    b.i32le(NONE);
-                }
-                Some(avg) => {
-                    b.i32le(a.n.min(i32::MAX as i64) as i32);
-                    b.i32le(clamp32(a.min));
-                    b.i32le(clamp32(avg.round() as i64));
-                    b.i32le(clamp32(a.max));
-                }
-            }
+            let bk = Bucket::of(a);
+            b.i32le(bk.n);
+            b.i32le(bk.min);
+            b.i32le(bk.avg);
+            b.i32le(bk.max);
         }
     }
     end(b, at);
@@ -132,6 +121,16 @@ pub struct Bucket {
     pub min: i32,
     pub avg: i32,
     pub max: i32,
+}
+
+impl Bucket {
+    /// A query bucket as the wire carries it.
+    pub fn of(a: &Agg) -> Bucket {
+        match a.avg() {
+            None => Bucket { n: 0, min: NONE, avg: NONE, max: NONE },
+            Some(avg) => Bucket { n: a.n.min(i32::MAX as i64) as i32, min: clamp32(a.min), avg: clamp32(avg.round() as i64), max: clamp32(a.max) },
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -169,23 +168,11 @@ impl RFrame {
 
     /// Convert an in-process query result (the file fallback of the CLI).
     pub fn from_result(res: &QueryResult) -> RFrame {
-        let mut series = Vec::with_capacity(res.series.len());
-        for s in &res.series {
-            let scale = if s.scale == 0 { 1 } else { s.scale };
-            let mut b = Vec::with_capacity(s.aggs.len());
-            for a in &s.aggs {
-                b.push(match a.avg() {
-                    None => Bucket { n: 0, min: NONE, avg: NONE, max: NONE },
-                    Some(avg) => Bucket {
-                        n: a.n.min(i32::MAX as i64) as i32,
-                        min: clamp32(a.min),
-                        avg: clamp32(avg.round() as i64),
-                        max: clamp32(a.max),
-                    },
-                });
-            }
-            series.push(RSeries { name: s.name.clone(), scale, b });
-        }
+        let series = res
+            .series
+            .iter()
+            .map(|s| RSeries { name: s.name.clone(), scale: if s.scale == 0 { 1 } else { s.scale }, b: s.aggs.iter().map(Bucket::of).collect() })
+            .collect();
         RFrame { start: res.start, step: res.step, nb: res.nb as u32, tier: res.tier.clone(), series }
     }
 }
@@ -412,6 +399,18 @@ impl From<ConnError> for io::Error {
     }
 }
 
+/// Size of the frame at the start of `buf`, its 4-byte length included:
+/// None until all of it is buffered; Corrupt when its length is 0 or over
+/// `max`.
+pub fn frame_size(buf: &[u8], max: usize) -> Result<Option<usize>, ConnError> {
+    let Some(h) = buf.first_chunk::<4>() else { return Ok(None) };
+    let n = u32::from_le_bytes(*h) as usize;
+    if n == 0 || n > max {
+        return Err(ConnError::Corrupt);
+    }
+    Ok((buf.len() >= 4 + n).then_some(4 + n))
+}
+
 /// Buffered client connection with frame parsing.
 pub struct Conn {
     pub stream: Stream,
@@ -439,18 +438,7 @@ impl Conn {
 
     /// The next complete buffered frame (type, payload slice), if any, without allocating.
     pub fn poll_frame_ref(&mut self) -> Result<Option<(u8, &[u8])>, ConnError> {
-        let avail = &self.inbuf[self.start..];
-        if avail.len() < 4 {
-            return Ok(None);
-        }
-        let n = u32::from_le_bytes(avail[..4].try_into().unwrap());
-        if n == 0 || n > MAX_FRAME {
-            return Err(ConnError::Corrupt);
-        }
-        let total = 4 + n as usize;
-        if avail.len() < total {
-            return Ok(None);
-        }
+        let Some(total) = frame_size(&self.inbuf[self.start..], MAX_FRAME as usize)? else { return Ok(None) };
         let s = self.start;
         self.start += total;
         let ty = self.inbuf[s + 4];
@@ -542,6 +530,15 @@ mod tests {
         assert_eq!(cpu.b[0].n, 2);
         assert_eq!(cpu.b[0].avg, 60);
         assert_eq!(cpu.b[1].avg, NONE);
+    }
+
+    #[test]
+    fn frame_sizes() {
+        assert!(matches!(frame_size(&[3, 0, 0], 9), Ok(None)));
+        assert!(matches!(frame_size(&[3, 0, 0, 0, 1, 2], 9), Ok(None)));
+        assert!(matches!(frame_size(&[3, 0, 0, 0, 1, 2, 3, 4], 9), Ok(Some(7))));
+        assert!(matches!(frame_size(&[0, 0, 0, 0], 9), Err(ConnError::Corrupt)));
+        assert!(matches!(frame_size(&[10, 0, 0, 0], 9), Err(ConnError::Corrupt)));
     }
 
     #[test]

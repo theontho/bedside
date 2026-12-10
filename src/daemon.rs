@@ -9,7 +9,7 @@ use crate::agents;
 use crate::jobs::Tracker;
 use crate::plug::Plug;
 use crate::procs;
-use crate::proto::{self, req, resp};
+use crate::proto::{self, check_query, req, resp};
 use crate::series::{Registry, Sample};
 use crate::{elog, sys};
 use std::fs::{File, OpenOptions};
@@ -214,6 +214,17 @@ impl Client {
         }
     }
 
+    /// A TCP client must authenticate first unless auth is off; with auth
+    /// required, only the tiny handshake frames are read until it has.
+    fn admit(&mut self, mode: Mode) {
+        if self.tcp && mode != Mode::Off {
+            self.gate = Gate::Pending;
+            if mode == Mode::Required {
+                self.limit = PREAUTH_REQ;
+            }
+        }
+    }
+
     /// End the connection once the queued output (an `E` frame) is sent.
     fn close(&mut self, now: u64) {
         self.closing = true;
@@ -248,7 +259,10 @@ impl Client {
         if self.out_pos == self.out.len() {
             self.out.clear();
             self.out_pos = 0;
-        } else if self.out_pos >= 1 << 20 {
+        } else if self.out_pos >= 1 << 20 && self.out_pos >= self.pending() {
+            // only once at least as much was sent as is left: each compaction
+            // moves no more than was written since the last one (a 16 MB
+            // answer drained at every MB moved ~130 MB)
             self.out.drain(..self.out_pos);
             self.out_pos = 0;
         }
@@ -298,14 +312,12 @@ impl Client {
                 }
             }
             // whole frames are taken out by next_frame between reads
-            if self.inbuf.len() >= 4 {
-                let len = u32::from_le_bytes(self.inbuf[..4].try_into().unwrap()) as usize;
-                if len == 0 || len > self.limit {
+            match proto::frame_size(&self.inbuf, self.limit) {
+                Ok(None) => {}
+                Ok(Some(_)) => break,
+                Err(_) => {
                     self.dead = true;
                     return;
-                }
-                if self.inbuf.len() >= 4 + len {
-                    break;
                 }
             }
         }
@@ -314,18 +326,12 @@ impl Client {
     /// Size of the next complete request, if the client may be answered
     /// now (its unread output is at most `MAX_OUT`).
     fn next_frame(&mut self) -> Option<usize> {
-        if self.dead || self.closing || self.pending() > MAX_OUT || self.inbuf.len() < 4 {
+        if self.dead || self.closing || self.pending() > MAX_OUT {
             return None;
         }
-        let len = u32::from_le_bytes(self.inbuf[..4].try_into().unwrap()) as usize;
-        if len == 0 || len > self.limit {
-            self.dead = true;
-            return None;
-        }
-        if self.inbuf.len() < 4 + len {
-            return None;
-        }
-        Some(4 + len)
+        let size = proto::frame_size(&self.inbuf, self.limit);
+        self.dead = size.is_err();
+        size.ok().flatten()
     }
 }
 
@@ -463,6 +469,26 @@ pub struct Daemon<'a> {
     live_buf: Vec<u8>,
     text_buf: String,
     read_buf: Vec<u8>,
+}
+
+/// A `[api] proc_args` / `agent_details` setting: "all", "none", or
+/// "local" (the default: the Unix socket only, not TCP clients).
+fn disclose(setting: &str, tcp: bool) -> bool {
+    match setting {
+        "all" => true,
+        "none" => false,
+        _ => !tcp,
+    }
+}
+
+/// A frame of type `ty` whose payload is the text `f` writes, through the
+/// reused buffer `buf`.
+fn text_frame(buf: &mut String, out: &mut Vec<u8>, ty: u8, f: impl FnOnce(&mut String)) {
+    buf.clear();
+    f(buf);
+    let at = proto::begin(out, ty);
+    out.extend_from_slice(buf.as_bytes());
+    proto::end(out, at);
 }
 
 /// The auth mode and tokens for `cfg`: `[api] auth` if set, else required
@@ -678,15 +704,9 @@ impl<'a> Daemon<'a> {
             let tcp = matches!(self.listeners[li], Listener::Tcp(_));
             // refused: dropping the stream closes the connection
             if add_client(&mut self.clients, s, tcp, sys::mono_ns()).is_ok() {
-                let mode = self.mode;
                 let c = self.clients.last_mut().expect("just added");
                 c.peer = peer;
-                if tcp && mode != Mode::Off {
-                    c.gate = Gate::Pending;
-                    if mode == Mode::Required {
-                        c.limit = PREAUTH_REQ;
-                    }
-                }
+                c.admit(self.mode);
             }
         }
     }
@@ -898,18 +918,8 @@ impl<'a> Daemon<'a> {
             self.procs.scan(now, mean);
         }
         self.procs_until_ns = sys::mono_ns() + 10_000_000_000;
-        let args = match self.cfg.proc_args.as_str() {
-            "all" => true,
-            "none" => false,
-            _ => !tcp,
-        };
-        let at = proto::begin(out, resp::PROCS);
-        let mut s = std::mem::take(&mut self.text_buf);
-        s.clear();
-        self.procs.write(&mut s, procs::Opts { key, n: (n as usize).max(1), args });
-        out.extend_from_slice(s.as_bytes());
-        self.text_buf = s;
-        proto::end(out, at);
+        let args = disclose(&self.cfg.proc_args, tcp);
+        text_frame(&mut self.text_buf, out, resp::PROCS, |s| self.procs.write(s, procs::Opts { key, n: (n as usize).max(1), args }));
     }
 
     /// The authentication requests (`a`, `h`), and the gate in front of
@@ -1042,28 +1052,17 @@ impl<'a> Daemon<'a> {
             }
             req::JOBS => {
                 let since = Reader::new(payload).i64le().unwrap_or(0);
-                let tcp = self.clients[ci].tcp;
-                let details = match self.cfg.agent_details.as_str() {
-                    "all" => true,
-                    "none" => false,
-                    _ => !tcp,
-                };
-                let at = proto::begin(out, resp::JOBS);
-                let mut s = std::mem::take(&mut self.text_buf);
-                s.clear();
-                match &self.jobs {
+                let details = disclose(&self.cfg.agent_details, self.clients[ci].tcp);
+                text_frame(&mut self.text_buf, out, resp::JOBS, |s| match &self.jobs {
                     Some(j) => {
                         let links = match self.agents.as_mut() {
                             Some(a) => a.match_jobs(sys::now(), &j.live_links(), details),
                             None => Vec::new(),
                         };
-                        j.write_json_with_agents(&mut s, since, &links);
+                        j.write_json_with_agents(s, since, &links);
                     }
                     None => s.push_str("{\"live\":[],\"done\":[]}"),
-                }
-                out.extend_from_slice(s.as_bytes());
-                self.text_buf = s;
-                proto::end(out, at);
+                });
             }
             req::JOB_SERIES => {
                 let key = proto::read_str16(&mut Reader::new(payload)).map_err(|_| "Corrupt")?;
@@ -1078,41 +1077,23 @@ impl<'a> Daemon<'a> {
                 let mut r = Reader::new(payload);
                 let since = r.i64le().unwrap_or(0);
                 let flags = r.byte().unwrap_or(0);
-                let tcp = self.clients[ci].tcp;
-                let details = flags & proto::AGENTS_NO_DETAILS == 0
-                    && match self.cfg.agent_details.as_str() {
-                        "all" => true,
-                        "none" => false,
-                        _ => !tcp,
-                    };
+                let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].tcp);
                 let jlinks = self.jobs.as_ref().map(|j| j.live_links()).unwrap_or_default();
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
-                let at = proto::begin(out, resp::AGENTS);
-                let mut s = std::mem::take(&mut self.text_buf);
-                s.clear();
-                a.write_json_with_jobs(&mut s, sys::now(), since, details, &jlinks);
-                out.extend_from_slice(s.as_bytes());
-                self.text_buf = s;
-                proto::end(out, at);
+                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks));
             }
             req::SENSORS => {
                 use std::fmt::Write as _;
-                let at = proto::begin(out, resp::SENSORS);
-                let mut s = std::mem::take(&mut self.text_buf);
-                s.clear();
-                let _ = write!(s, "t={}\n\n", self.sample.t);
-                self.col.sensor_list(&self.reg, &self.sample, &mut s);
-                out.extend_from_slice(s.as_bytes());
-                self.text_buf = s;
-                proto::end(out, at);
+                text_frame(&mut self.text_buf, out, resp::SENSORS, |s| {
+                    let _ = write!(s, "t={}\n\n", self.sample.t);
+                    self.col.sensor_list(&self.reg, &self.sample, s);
+                });
             }
             _ => return Err("UnknownRequest"),
         }
         Ok(())
     }
 }
-
-pub use proto::check_query;
 
 impl Drop for Daemon<'_> {
     fn drop(&mut self) {
@@ -1214,15 +1195,7 @@ mod tests {
 
     fn query_frame(start: i64, stop: i64, step: u32, names: &[&str]) -> Vec<u8> {
         let mut b = Vec::new();
-        let at = proto::begin(&mut b, req::QUERY);
-        b.i64le(start);
-        b.i64le(stop);
-        b.u32le(step);
-        b.u16le(names.len() as u16);
-        for n in names {
-            proto::str16(&mut b, n);
-        }
-        proto::end(&mut b, at);
+        proto::encode_query(&mut b, start, stop, step, names);
         b
     }
 
@@ -1233,14 +1206,14 @@ mod tests {
         a
     }
 
-    /// One answer frame, flushing the daemon's side while it is larger
-    /// than the socket buffer.
-    fn read_answer(d: &mut Daemon, c: &mut LocalStream) -> (u8, Vec<u8>) {
+    /// One answer frame to client `i`, flushing the daemon's side while it
+    /// is larger than the socket buffer.
+    fn read_answer_of(d: &mut Daemon, i: usize, c: &mut LocalStream) -> (u8, Vec<u8>) {
         c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
         let mut got = Vec::new();
         let mut buf = vec![0u8; 1 << 16];
         for _ in 0..500 {
-            d.clients[0].flush();
+            d.clients[i].flush();
             if let Ok(n) = c.read(&mut buf) {
                 got.extend_from_slice(&buf[..n]);
             }
@@ -1252,6 +1225,10 @@ mod tests {
             }
         }
         panic!("no answer");
+    }
+
+    fn read_answer(d: &mut Daemon, c: &mut LocalStream) -> (u8, Vec<u8>) {
+        read_answer_of(d, 0, c)
     }
 
     /// `p` scans on demand (rates on a later request), falls back to cpu for
@@ -1541,12 +1518,7 @@ mod tests {
         b.set_nonblocking(true).unwrap();
         let mut c = Client::new(proto::Stream::Local(b), true, sys::mono_ns());
         c.peer = Some(ip.parse().unwrap());
-        if d.mode != Mode::Off {
-            c.gate = Gate::Pending;
-            if d.mode == Mode::Required {
-                c.limit = PREAUTH_REQ;
-            }
-        }
+        c.admit(d.mode);
         d.clients.push(c);
         (a, d.clients.len() - 1)
     }
@@ -1555,22 +1527,7 @@ mod tests {
     fn roundtrip(d: &mut Daemon, i: usize, c: &mut LocalStream, data: &[u8]) -> (u8, Vec<u8>) {
         c.write_all(data).unwrap();
         d.read_client(i);
-        c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
-        let mut got = Vec::new();
-        let mut buf = vec![0u8; 1 << 16];
-        for _ in 0..200 {
-            d.clients[i].flush();
-            if let Ok(n) = c.read(&mut buf) {
-                got.extend_from_slice(&buf[..n]);
-            }
-            if got.len() >= 4 {
-                let len = u32::from_le_bytes(got[..4].try_into().unwrap()) as usize;
-                if got.len() >= 4 + len {
-                    return (got[4], got[5..4 + len].to_vec());
-                }
-            }
-        }
-        panic!("no answer");
+        read_answer_of(d, i, c)
     }
 
     fn frame(ty: u8, payload: &[u8]) -> Vec<u8> {

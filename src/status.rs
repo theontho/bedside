@@ -175,8 +175,16 @@ pub fn chunk_stats(path: &str) -> io::Result<()> {
             }
             prev = v;
         }
-        // mode byte of the first column (see FORMAT.md)
-        let mode = e.body.first().copied().unwrap_or(0);
+        // mode byte of the first column, after its presence runs (see
+        // "Column encoding" in FORMAT.md)
+        let mut r = codec::Reader::new(e.body);
+        let mode = (|| {
+            for _ in 0..r.varint()? {
+                r.varint()?;
+            }
+            r.byte()
+        })()
+        .unwrap_or(0);
         let _ = writeln!(
             o,
             "{:<20} {:>6} B  {:>5} present  {:>5} changes  {:.2} bits/value  mode {mode}",
@@ -199,13 +207,8 @@ fn rusage_us() -> i64 {
 }
 
 #[cfg(unix)]
-#[allow(clippy::unnecessary_cast)]
 fn rusage_us() -> i64 {
-    // SAFETY: zeroed rusage is valid; getrusage writes it.
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    let tv = |t: libc::timeval| t.tv_sec as i64 * 1_000_000 + t.tv_usec as i64;
-    tv(ru.ru_utime) + tv(ru.ru_stime)
+    crate::sys::rusage().0
 }
 
 fn arg_num(args: &Args, name: &str, default: u64) -> u64 {

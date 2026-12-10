@@ -30,7 +30,8 @@ pub struct Entry {
     pub text: String,
 }
 
-fn field(out: &mut String, s: &str) {
+/// `s` with tabs and line breaks (the wire format's separators) as spaces.
+pub fn field(out: &mut String, s: &str) {
     out.extend(s.chars().map(|ch| if ch == '\t' || ch == '\n' || ch == '\r' { ' ' } else { ch }));
 }
 
@@ -396,26 +397,12 @@ impl Hwmon {
                 continue;
             }
             let Ok(fd) = std::fs::File::open(format!("{dir}/{f}")) else { continue };
-            let igroup: &'static str = if kind == Kind::Fan && group != "gpu" {
-                "fans"
-            } else {
-                match kind {
-                    Kind::In => {
-                        if group == "gpu" {
-                            group
-                        } else {
-                            "voltage"
-                        }
-                    }
-                    Kind::Curr => {
-                        if group == "gpu" {
-                            group
-                        } else {
-                            "current"
-                        }
-                    }
-                    _ => group,
-                }
+            // a GPU keeps its fans, voltages and currents in its own group
+            let igroup: &'static str = match kind {
+                Kind::Fan if group != "gpu" => "fans",
+                Kind::In if group != "gpu" => "voltage",
+                Kind::Curr if group != "gpu" => "current",
+                _ => group,
             };
             let board = group == "board" && kind == Kind::Temp;
             let pre = KIND_PREFIX[kind as usize];
@@ -500,20 +487,26 @@ fn read_item(it: &mut Item) {
     };
 }
 
-/// Linux batteries: the first power_supply of type Battery (uevent).
-pub fn linux_battery() -> Option<Battery> {
-    for name in crate::sys::list_dir("/sys/class/power_supply") {
-        let Some(ty) = read_trim(&format!("/sys/class/power_supply/{name}/type")) else { continue };
-        if ty != "Battery" {
-            continue;
+const POWER_SUPPLY: &str = "/sys/class/power_supply";
+
+/// The battery of power_supply `name` (its uevent), if it reports a charge
+/// or a state.
+pub fn linux_battery_at(name: &str) -> Option<Battery> {
+    let raw = crate::sys::read_file(format!("{POWER_SUPPLY}/{name}/uevent"), 2048).ok()?;
+    let b = parse_uevent(&String::from_utf8_lossy(&raw));
+    (b.pct.is_some() || !b.state.is_empty()).then_some(b)
+}
+
+/// Linux batteries: the first power_supply of type Battery (uevent), and
+/// its name (for `linux_battery_at`).
+pub fn find_linux_battery() -> Option<(String, Battery)> {
+    crate::sys::list_dir(POWER_SUPPLY).into_iter().find_map(|name| {
+        if read_trim(&format!("{POWER_SUPPLY}/{name}/type"))? != "Battery" {
+            return None;
         }
-        let Ok(raw) = crate::sys::read_file(format!("/sys/class/power_supply/{name}/uevent"), 2048) else { continue };
-        let b = parse_uevent(&String::from_utf8_lossy(&raw));
-        if b.pct.is_some() || !b.state.is_empty() {
-            return Some(b);
-        }
-    }
-    None
+        let b = linux_battery_at(&name)?;
+        Some((name, b))
+    })
 }
 
 // ---------------------------------------------------------------- macOS SMC keys

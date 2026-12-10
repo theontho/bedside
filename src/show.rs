@@ -156,57 +156,14 @@ impl Cols {
     /// One line for the sample at `t`; `get` reads a series' real value.
     #[cfg(test)]
     pub fn row(&self, t: i64, get: &dyn Fn(&str) -> Option<f64>) -> String {
-        let tm = sys::local_tm(t);
+        let vals: Vec<Option<f64>> = self.query.iter().map(|n| get(n)).collect();
         let mut out = String::with_capacity(140);
-        let mut cell = String::with_capacity(24);
-        let sum_names = |list: &[String]| -> Option<f64> {
-            let mut acc = 0.0;
-            let mut any = false;
-            for n in list {
-                if let Some(v) = get(n) {
-                    acc += v;
-                    any = true;
-                }
-            }
-            any.then_some(acc)
-        };
-        let stall = match self.press {
-            Press::Stall => Some((get("stall.mem"), get("stall.io"))),
-            _ => None,
-        };
-        let gpu = self.gpu.as_ref().map(|[w, tc, u]| [get(w), get(tc), get(u)]);
-        self.write_row(
-            &tm,
-            [
-                get("cpu"),
-                get("cpu.max"),
-                get("cpu.nbusy"),
-                get("cpu.usr"),
-                get("cpu.sys"),
-                get("cpu.iow"),
-                get("load1"),
-                get("mem.avail"),
-                get("swap.used"),
-                get("t.cpu"),
-                get("mem.press"),
-                get("mem.press.pct"),
-            ],
-            stall,
-            sum_names(&self.disk_r),
-            sum_names(&self.disk_w),
-            if !self.disk_io.is_empty() { sum_names(&self.disk_io) } else { None },
-            sum_names(&self.net_rx),
-            sum_names(&self.net_tx),
-            self.power.as_deref().and_then(get),
-            gpu,
-            &mut cell,
-            &mut out,
-        );
+        self.row_vals_into(&sys::local_tm(t), &vals, &mut String::with_capacity(24), &mut out);
         out
     }
 
-    /// Fast O(1)-indexed row formatter for `Printer::print` (avoids per-cell
-    /// heap allocations and repeated string lookups across `Cols::query`).
+    /// One line for a sample: `vals` holds each `query` series' value (by
+    /// the precomputed indices, so no per-cell allocation or name lookup).
     fn row_vals_into(&self, tm: &sys::Tm, vals: &[Option<f64>], cell: &mut String, out: &mut String) {
         let at = |i: usize| vals.get(i).copied().flatten();
         let sum_range = |r: &Range<usize>| -> Option<f64> {
@@ -218,41 +175,15 @@ impl Cols {
             }
             any.then_some(acc)
         };
-        let fixed = [at(0), at(1), at(2), at(3), at(4), at(5), at(6), at(7), at(8), at(9), at(10), at(11)];
+        let fixed: [Option<f64>; 12] = std::array::from_fn(at);
         let stall = self.idx_stall.map(|(m, i)| (at(m), at(i)));
+        let disk_r = sum_range(&self.idx_disk_r);
+        let disk_w = sum_range(&self.idx_disk_w);
+        let disk_io = if !self.idx_disk_io.is_empty() { sum_range(&self.idx_disk_io) } else { None };
+        let net_rx = sum_range(&self.idx_net_rx);
+        let net_tx = sum_range(&self.idx_net_tx);
+        let power = self.idx_power.and_then(at);
         let gpu = self.idx_gpu.map(|[w, tc, u]| [at(w), at(tc), at(u)]);
-        self.write_row(
-            tm,
-            fixed,
-            stall,
-            sum_range(&self.idx_disk_r),
-            sum_range(&self.idx_disk_w),
-            if !self.idx_disk_io.is_empty() { sum_range(&self.idx_disk_io) } else { None },
-            sum_range(&self.idx_net_rx),
-            sum_range(&self.idx_net_tx),
-            self.idx_power.and_then(at),
-            gpu,
-            cell,
-            out,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn write_row(
-        &self,
-        tm: &sys::Tm,
-        fixed: [Option<f64>; 12],
-        stall: Option<(Option<f64>, Option<f64>)>,
-        disk_r: Option<f64>,
-        disk_w: Option<f64>,
-        disk_io: Option<f64>,
-        net_rx: Option<f64>,
-        net_tx: Option<f64>,
-        power: Option<f64>,
-        gpu: Option<[Option<f64>; 3]>,
-        cell: &mut String,
-        out: &mut String,
-    ) {
         fn push_num(buf: &mut String, v: Option<f64>, d: usize) {
             match v {
                 Some(x) => {

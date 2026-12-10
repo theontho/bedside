@@ -200,20 +200,22 @@ pub fn thread_cpu_ns() -> u64 {
 }
 
 #[cfg(unix)]
-pub fn mono_ns() -> u64 {
+fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: valid out-pointer; CLOCK_MONOTONIC always exists.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    // SAFETY: valid out-pointer; the clocks used here always exist.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+#[cfg(unix)]
+pub fn mono_ns() -> u64 {
+    clock_ns(libc::CLOCK_MONOTONIC)
 }
 
 /// CPU time of the calling thread in ns (for per-phase profiles).
 #[cfg(unix)]
 pub fn thread_cpu_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: ts is a valid out-pointer.
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    clock_ns(libc::CLOCK_THREAD_CPUTIME_ID)
 }
 
 /// Read a whole file, failing if it exceeds `max` bytes.
@@ -234,6 +236,35 @@ pub fn read_small(path: impl AsRef<Path>) -> Option<String> {
     let mut buf = [0u8; 256];
     let n = f.read(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf[..n]).trim().to_string())
+}
+
+/// pread from offset 0 until EOF or `buf` is full.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn pread_all<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read_at(&mut buf[n..], n as u64) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(&buf[..n])
+}
+
+/// Single-shot pread at offset 0, for small sysfs, procfs and cgroupfs
+/// files (< buf.len()): they arrive whole in one call, without a second
+/// pread just to observe EOF.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn pread_one<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
+    loop {
+        match f.read_at(buf, 0) {
+            Ok(k) => return Some(&buf[..k]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
@@ -342,15 +373,14 @@ pub fn hostname() -> String {
     }
 }
 
-/// Every IPv4 address of this machine's interfaces as (interface, dotted text),
-/// in getifaddrs order.
+/// Call `f` with the interface name and the address (network order) of
+/// every IPv4 address of this machine's interfaces, in getifaddrs order.
 #[cfg(unix)]
-pub fn ipv4_addrs() -> Vec<(String, String)> {
-    let mut out = Vec::new();
+pub fn for_each_ipv4(mut f: impl FnMut(&std::ffi::CStr, [u8; 4])) {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `head` with a list we free below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return out;
+        return;
     }
     let mut it = head;
     while !it.is_null() {
@@ -366,20 +396,40 @@ pub fn ipv4_addrs() -> Vec<(String, String)> {
             continue;
         }
         let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-        let a = u32::from_be(sin.sin_addr.s_addr).to_be_bytes();
         // SAFETY: ifa_name is a NUL-terminated C string.
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
-        out.push((name, format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])));
+        f(unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }, sin.sin_addr.s_addr.to_ne_bytes());
     }
     // SAFETY: head came from getifaddrs and is freed once.
     unsafe { libc::freeifaddrs(head) };
+}
+
+/// Every IPv4 address of this machine's interfaces as (interface, dotted text),
+/// in getifaddrs order.
+#[cfg(unix)]
+pub fn ipv4_addrs() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for_each_ipv4(|name, a| out.push((name.to_string_lossy().into_owned(), format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))));
     out
 }
 
-/// First IPv4 address of interface `name` as dotted text.
+/// The address of interface `name` (Windows: its index) in `ipv4_addrs()`
+/// (the first one).
+pub fn ipv4_in<'a>(addrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    addrs.iter().find(|(n, _)| n == name).map(|(_, a)| a.as_str())
+}
+
+/// Resolve `name` in the dlopen handle `lib` as a function pointer of type `F`.
+///
+/// # Safety
+/// `lib` is a live dlopen handle and `F` the `extern "C"` fn pointer type of
+/// the symbol's real signature.
 #[cfg(unix)]
-pub fn ipv4_of(name: &str) -> Option<String> {
-    ipv4_addrs().into_iter().find(|(n, _)| n == name).map(|(_, a)| a)
+pub unsafe fn dlsym<F: Copy>(lib: *mut libc::c_void, name: &std::ffi::CStr) -> Option<F> {
+    assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*mut libc::c_void>());
+    // SAFETY: lib is a live dlopen handle.
+    let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
+    // SAFETY: the caller guarantees F is the symbol's fn pointer type; sizes match.
+    (!p.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut libc::c_void, F>(&p) })
 }
 
 /// True when `addr` ("host:port" or "host") names this machine: localhost,
@@ -548,6 +598,27 @@ pub fn human_bytes(n: f64) -> String {
         i += 1;
     }
     if i == 0 { format!("{v:.0} B", v = zf(v)) } else { format!("{v:.1} {}", units[i], v = zf(v)) }
+}
+
+/// A duration for tables: "1m05s" (or "1m" without `secs`) under an hour,
+/// "2h05m" under `days_from` seconds, else "3d02h".
+pub struct Dur {
+    pub s: u64,
+    pub secs: bool,
+    pub days_from: u64,
+}
+
+impl std::fmt::Display for Dur {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let s = self.s;
+        if s < 3600 {
+            if self.secs { write!(f, "{}m{:02}s", s / 60, s % 60) } else { write!(f, "{}m", s / 60) }
+        } else if s < self.days_from {
+            write!(f, "{}h{:02}m", s / 3600, s % 3600 / 60)
+        } else {
+            write!(f, "{}d{:02}h", s / 86400, s % 86400 / 3600)
+        }
+    }
 }
 
 /// Fast non-cryptographic hasher seeded once per process (DoS-resistant, ~4-6x
@@ -953,6 +1024,23 @@ macro_rules! elog {
     ($($arg:tt)*) => { eprintln!("{}: {}", $crate::sys::PROG, format_args!($($arg)*)) };
 }
 
+/// (user+system CPU microseconds, max RSS KiB) of this process.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+pub fn rusage() -> (i64, i64) {
+    // SAFETY: getrusage fills a zeroed rusage.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    let us = (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) as i64 * 1_000_000 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as i64;
+    let rss = if cfg!(target_os = "macos") { ru.ru_maxrss as i64 / 1024 } else { ru.ru_maxrss as i64 };
+    (us, rss)
+}
+
+#[cfg(windows)]
+pub fn rusage() -> (i64, i64) {
+    crate::win::rusage()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,3 +1109,4 @@ mod tests {
         assert!(parse_time("2026-12-01 08:00", 0).is_some());
     }
 }
+

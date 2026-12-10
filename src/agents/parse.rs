@@ -190,45 +190,43 @@ fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
     at(v, path).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Fast byte-substring search anchored on `pat[1]` via `libc::memchr`
-/// (JSON key/type tokens start with `'"'`, which is dense in JSON).
-#[inline]
+/// Byte-substring search. Eight candidate starts at a time (SWAR): a start
+/// is checked only where both the first and the last byte of `pat` match.
+/// Anchoring `libc::memchr` on one byte stopped every few dozen bytes on
+/// JSON text (letters and `"` are dense) and ran at a third of this speed.
 fn has(line: &[u8], pat: &[u8]) -> bool {
-    let plen = pat.len();
-    if plen == 0 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m = pat.len();
+    if m == 0 {
         return true;
     }
-    if line.len() < plen {
+    if line.len() < m {
         return false;
     }
-    if plen == 1 {
-        // SAFETY: line.as_ptr() is valid for line.len() bytes.
-        return !unsafe { libc::memchr(line.as_ptr().cast(), pat[0] as libc::c_int, line.len()) }.is_null();
-    }
-    let needle = pat[1] as libc::c_int;
-    let first = pat[0];
-    let last = pat[plen - 1];
-    let limit = line.len() - plen + 2;
-    let mut off = 1usize;
-    while off < limit {
-        let rem = limit - off;
-        // SAFETY: line[off..off + rem] is within bounds of line.
-        let p = unsafe { libc::memchr(line.as_ptr().add(off).cast(), needle, rem) };
-        if p.is_null() {
-            return false;
+    let last = line.len() - m; // the last possible start
+    let (first_b, last_b) = (LO * pat[0] as u64, LO * pat[m - 1] as u64);
+    let word = |i: usize| u64::from_le_bytes(line[i..i + 8].try_into().unwrap());
+    let mut i = 0;
+    while i + 8 <= last + 1 {
+        // zero bytes of x: starts i+k whose first and last bytes both match
+        let x = (word(i) ^ first_b) | (word(i + m - 1) ^ last_b);
+        // marks every zero byte (and maybe a byte above one: checked anyway)
+        let mut z = x.wrapping_sub(LO) & !x & HI;
+        while z != 0 {
+            let k = (z.trailing_zeros() / 8) as usize;
+            if &line[i + k..i + k + m] == pat {
+                return true;
+            }
+            z &= z - 1;
         }
-        let idx = p as usize - line.as_ptr() as usize;
-        let start = idx - 1;
-        if line[start] == first && line[start + plen - 1] == last && &line[start..start + plen] == pat {
-            return true;
-        }
-        off = idx + 1;
+        i += 8;
     }
-    false
+    (i..=last).any(|i| line[i] == pat[0] && &line[i..i + m] == pat)
 }
 
 /// Days since 1970-01-01 of a proleptic Gregorian date.
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -236,6 +234,20 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146097 + doe - 719468
+}
+
+/// (year, month, day) of days since 1970-01-01, the inverse of
+/// days_from_civil (Howard Hinnant's civil_from_days).
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = z.div_euclid(146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
 }
 
 /// "2026-12-08T10:11:12.345Z" (or "+02:00", or no zone = UTC) -> Unix seconds.
@@ -948,6 +960,15 @@ mod tests {
             (b"u", b"\"usage\"", false),
         ] {
             assert_eq!(has(hay, pat), want, "hay={hay:?} pat={pat:?}");
+        }
+        // random lines over a small alphabet (many near misses), every
+        // length around the 8-byte steps and the needle at every offset
+        let mut rng = crate::codec::Rng(11);
+        for _ in 0..20_000 {
+            let line: Vec<u8> = (0..rng.below(40)).map(|_| b"ab\"\0"[rng.below(4) as usize]).collect();
+            let pat: Vec<u8> = (0..1 + rng.below(6)).map(|_| b"ab\"\0"[rng.below(4) as usize]).collect();
+            let want = line.windows(pat.len()).any(|w| w == pat.as_slice());
+            assert_eq!(has(&line, &pat), want, "line={line:?} pat={pat:?}");
         }
     }
 }

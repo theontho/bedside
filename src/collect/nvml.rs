@@ -89,15 +89,7 @@ pub struct Nvml {
     last_putil_ts: Vec<u64>,
 }
 
-/// Resolve `name` in `lib` as a function pointer of type T.
-///
-/// # Safety
-/// T must be the C function pointer type of the symbol.
-unsafe fn sym<T>(lib: *mut c_void, name: &CStr) -> Option<T> {
-    // SAFETY: dlsym on a valid handle; the caller guarantees T matches.
-    let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
-    if p.is_null() { None } else { Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&p) }) }
-}
+use crate::sys::dlsym as sym;
 
 impl Nvml {
     pub fn load() -> Option<Nvml> {

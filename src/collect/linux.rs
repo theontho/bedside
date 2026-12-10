@@ -5,13 +5,13 @@ use super::nvml::{self, Nvml};
 use super::parse::{self, CpuTicks};
 use super::rapl::{Mode, Rapl};
 use super::fs::Fs;
-use super::{Shared, agent_kind, clean_cpu_name};
+use super::{Prof, Shared, agent_kind, clean_cpu_name};
 use crate::series::{Registry, Sample};
 use crate::sensors::{self, Hwmon};
 use crate::sys;
 use std::fs::File;
 use std::io;
-use crate::sys::FileExt;
+use crate::sys::{pread_all, pread_one};
 use std::path::Path;
 
 pub const MAX_CORES: usize = 256;
@@ -150,8 +150,7 @@ pub struct Linux {
     ct_scanned: bool,
     id: Ids,
     core_ids: Vec<u32>,
-    profile_on: bool,
-    prof_ns: [u64; 9],
+    prof: Prof<9>,
     /// every hwmon reading, for the sensors panel; board temperatures and
     /// chassis fans also become series (t.board, fan.N)
     hw: Hwmon,
@@ -160,6 +159,8 @@ pub struct Linux {
     batt_id: Option<u32>,
     /// batt (%), ac (0/1) and batt.min (to empty, or to full when on AC)
     batt_ids: Option<[u32; 3]>,
+    /// the power_supply the battery was found under (see `battery`)
+    batt_dir: Option<String>,
     /// /proc/net/wireless: wifi.rssi and wifi.noise (dBm), registered once a
     /// wireless interface reports a level
     f_wifi: Option<File>,
@@ -179,51 +180,34 @@ fn open(path: impl AsRef<Path>) -> Option<File> {
     File::open(path).ok()
 }
 
-/// pread from offset 0 until EOF or `buf` is full.
-fn pread_all<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-    let mut n = 0;
-    while n < buf.len() {
-        match f.read_at(&mut buf[n..], n as u64) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    Some(&buf[..n])
-}
-
-/// Single-shot pread at offset 0 for small sysfs / single-record procfs files
-/// (< buf.len()), avoiding a redundant second pread syscall just to observe EOF.
-fn pread_one<'a>(f: &File, buf: &'a mut [u8]) -> Option<&'a [u8]> {
-    loop {
-        match f.read_at(buf, 0) {
-            Ok(k) => return Some(&buf[..k]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
+/// /proc and /sys text is ASCII; tolerate stray bytes rather than drop the read.
+fn text(b: &[u8]) -> &str {
+    std::str::from_utf8(b).unwrap_or_else(|e| std::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or(""))
 }
 
 fn read_text<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
-    let b = pread_all(f.as_ref()?, buf)?;
-    // /proc and /sys text is ASCII; tolerate stray bytes rather than drop the read
-    Some(std::str::from_utf8(b).unwrap_or_else(|e| std::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or("")))
+    pread_all(f.as_ref()?, buf).map(text)
 }
 
 fn read_text_one<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
-    let b = pread_one(f.as_ref()?, buf)?;
-    Some(std::str::from_utf8(b).unwrap_or_else(|e| std::str::from_utf8(&b[..e.valid_up_to()]).unwrap_or("")))
+    pread_one(f.as_ref()?, buf).map(text)
 }
 
-fn read_num(f: &Option<File>) -> Option<u64> {
+/// A sysfs file holding one unsigned number.
+fn read_u64(f: &File) -> Option<u64> {
     let mut b = [0u8; 64];
-    parse::parse_u64(read_text_one(f, &mut b)?.trim_matches([' ', '\n']))
+    parse::parse_u64(text(pread_one(f, &mut b)?).trim_matches([' ', '\n']))
 }
 
-fn read_signed(f: &Option<File>) -> Option<i64> {
+/// A sysfs file holding one signed number.
+fn read_i64(f: &File) -> Option<i64> {
     let mut b = [0u8; 64];
-    parse::parse_i64(read_text_one(f, &mut b)?)
+    parse::parse_i64(text(pread_one(f, &mut b)?))
+}
+
+/// A sysfs temperature (millidegrees) in whole degrees, rounded.
+fn read_temp(f: &File) -> Option<i64> {
+    read_i64(f).map(|v| v.saturating_add(500).div_euclid(1000))
 }
 
 fn exists(p: &str) -> bool {
@@ -278,13 +262,13 @@ impl Linux {
             ct_scanned: false,
             id: Ids::default(),
             core_ids: vec![0; MAX_CORES],
-            profile_on: false,
-            prof_ns: [0; 9],
+            prof: Prof::new(PHASES, sys::mono_ns),
             hw: Hwmon::default(),
             board_id: None,
             fan_ids: Vec::new(),
             batt_id: None,
             batt_ids: None,
+            batt_dir: None,
             f_wifi: open("/proc/net/wireless"),
             wifi_ids: None,
             board: None,
@@ -381,14 +365,7 @@ impl Linux {
     fn read_mhz(&self, buf: &mut [u8]) -> Option<f64> {
         if !self.freq.is_empty() {
             let (mut sum, mut n) = (0f64, 0usize);
-            for f in &self.freq {
-                let mut b = [0u8; 64];
-                let Some(v) = pread_one(f, &mut b)
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .and_then(|t| parse::parse_u64(t.trim_matches([' ', '\n'])))
-                else {
-                    continue;
-                };
+            for v in self.freq.iter().filter_map(read_u64) {
                 sum += v as f64;
                 n += 1;
             }
@@ -487,10 +464,23 @@ impl Linux {
                 self.fan_ids.push((reg.add(&format!("fan.{}", self.fan_ids.len()), 1), i));
             }
         }
-        if self.batt_id.is_none() && sensors::linux_battery().is_some() {
+        let found = sensors::find_linux_battery();
+        if self.batt_id.is_none() && found.is_some() {
             self.batt_id = Some(reg.add("batt.w", 10));
             self.batt_ids = Some([reg.add("batt", 1), reg.add("ac", 1), reg.add("batt.min", 1)]);
         }
+        self.batt_dir = found.map(|(name, _)| name);
+    }
+
+    /// The battery found at the last rescan, read without listing
+    /// power_supply again; searched for anew if it stops answering.
+    fn battery(&mut self) -> Option<sensors::Battery> {
+        if let Some(b) = self.batt_dir.as_deref().and_then(sensors::linux_battery_at) {
+            return Some(b);
+        }
+        let (name, b) = sensors::find_linux_battery()?;
+        self.batt_dir = Some(name);
+        Some(b)
     }
 
     /// Sensor list for the sensors panel (see docs/PROTOCOL.md, `N`).
@@ -517,7 +507,7 @@ impl Linux {
             sensors::write_row(out, "power", "APU SoC", "W", sval(a.ids[7]), None);
             sensors::write_row(out, "power", "APU GFX", "W", sval(a.ids[8]), None);
         }
-        if let Some(b) = sensors::linux_battery() {
+        if let Some(b) = self.battery() {
             b.write(out);
         }
         if let Some((_, id)) = self.uv {
@@ -545,7 +535,7 @@ impl Linux {
             if self.disks.len() == MAX_ITEMS {
                 continue;
             }
-            let ids = [reg.add(&format!("d.{name}.r"), 1), reg.add(&format!("d.{name}.w"), 1), reg.add(&format!("d.{name}.u"), 1)];
+            let ids = super::disk_ids(reg, &name);
             self.disks.push(DiskState { name, ids, prev: None, seen: true });
         }
     }
@@ -574,12 +564,7 @@ impl Linux {
             if self.nets.len() == MAX_ITEMS {
                 continue;
             }
-            let ids = [
-                reg.add(&format!("n.{name}.rx"), 1),
-                reg.add(&format!("n.{name}.tx"), 1),
-                reg.add(&format!("n.{name}.rxtot"), 1),
-                reg.add(&format!("n.{name}.txtot"), 1),
-            ];
+            let ids = super::net_ids(reg, &name);
             self.nets.push(NetState { name, kind, ids, prev: None, seen: true });
         }
     }
@@ -728,18 +713,9 @@ impl Linux {
 
     // ------------------------------------------------------------ sampling
 
-    fn mark(&mut self, slot: usize, t0: &mut u64) {
-        if !self.profile_on {
-            return;
-        }
-        let t = sys::mono_ns();
-        self.prof_ns[slot] += t - *t0;
-        *t0 = t;
-    }
-
     pub fn sample(&mut self, reg: &mut Registry, s: &mut Sample) {
         let now_ns = sys::mono_ns();
-        let mut pt = now_ns;
+        let mut pt = self.prof.start();
         if now_ns - self.last_scan >= RESCAN_NS {
             self.rescan(reg);
             self.last_scan = now_ns;
@@ -748,24 +724,23 @@ impl Linux {
         self.shared.dt_s = dt;
         let mut buf = std::mem::take(&mut self.buf);
         self.sample_cpu(reg, s, &mut buf, dt);
-        self.mark(5, &mut pt);
+        self.prof.mark(5, &mut pt);
         self.sample_psi(s, &mut buf, dt);
-        self.mark(6, &mut pt);
+        self.prof.mark(6, &mut pt);
         self.sample_mem(s, &mut buf, dt);
-        self.mark(7, &mut pt);
+        self.prof.mark(7, &mut pt);
         self.sample_disk_net(s, &mut buf, dt);
-        self.mark(8, &mut pt);
+        self.prof.mark(8, &mut pt);
 
         // temperatures (millidegrees). Only the CPU sensor every sample: NVMe
         // and drive sensors issue device commands (milliseconds of blocking),
         // so they refresh every 10 s.
         let slow_tick = self.last_slow_dev.is_none_or(|t| now_ns - t >= SLOW_DEV_NS);
         for t in &mut self.temps {
-            if slow_tick || t.last.is_none() || t.name == "cpu" {
-                let mut b = [0u8; 64];
-                if let Some(v) = pread_one(&t.file, &mut b).and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?)) {
-                    t.last = Some(v.saturating_add(500).div_euclid(1000));
-                }
+            if (slow_tick || t.last.is_none() || t.name == "cpu")
+                && let Some(v) = read_temp(&t.file)
+            {
+                t.last = Some(v);
             }
             if let Some(v) = t.last {
                 s.set(t.id, v);
@@ -776,11 +751,8 @@ impl Linux {
         // their reads cost an IPI per CPU, so they are read every 5 s and held.
         if self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS) {
             self.last_medium = Some(now_ns);
-            for (k, f) in self.ct_files.iter().enumerate() {
-                let mut b = [0u8; 64];
-                self.ct_last[k] = pread_one(f, &mut b)
-                    .and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?))
-                    .map(|v| v.saturating_add(500).div_euclid(1000));
+            for (last, f) in self.ct_last.iter_mut().zip(&self.ct_files) {
+                *last = read_temp(f);
             }
             if !self.freq.is_empty() || self.f_cpuinfo.is_some() {
                 self.mhz_last = self.read_mhz(&mut buf);
@@ -810,7 +782,7 @@ impl Linux {
             }
         }
         if let Some(bid) = self.batt_id
-            && let Some(b) = sensors::linux_battery()
+            && let Some(b) = self.battery()
         {
             if let Some(w) = b.watts {
                 s.set_f(bid, 10, w);
@@ -828,7 +800,7 @@ impl Linux {
             }
         }
         self.sample_wifi(reg, s);
-        self.mark(0, &mut pt);
+        self.prof.mark(0, &mut pt);
 
         if self.rapl.mode != Mode::None {
             let w = self.rapl.watts(now_ns);
@@ -840,12 +812,12 @@ impl Linux {
             }
             self.shared.pkg_w = w[0];
         }
-        self.mark(1, &mut pt);
+        self.prof.mark(1, &mut pt);
 
         self.sample_nvml(s, slow_tick);
-        self.mark(2, &mut pt);
+        self.prof.mark(2, &mut pt);
         self.sample_amd(s);
-        self.mark(3, &mut pt);
+        self.prof.mark(3, &mut pt);
 
         if slow_tick {
             self.last_slow_dev = Some(now_ns);
@@ -856,7 +828,7 @@ impl Linux {
             self.last_slow = Some(now_ns);
             self.scan_procs(s);
         }
-        self.mark(4, &mut pt);
+        self.prof.mark(4, &mut pt);
         self.buf = buf;
         self.prev_ns = now_ns;
     }
@@ -1034,17 +1006,7 @@ impl Linux {
                 if !ns.seen {
                     continue;
                 }
-                if let Some(p) = ns.prev
-                    && dt > 0.0
-                    && n.rx >= p[0]
-                    && n.tx >= p[1]
-                {
-                    s.set_f(ns.ids[0], 1, parse::sig((n.rx - p[0]) as f64 / 1024.0 / dt, 2));
-                    s.set_f(ns.ids[1], 1, parse::sig((n.tx - p[1]) as f64 / 1024.0 / dt, 2));
-                }
-                ns.prev = Some([n.rx, n.tx]);
-                s.set(ns.ids[2], (n.rx >> 20) as i64);
-                s.set(ns.ids[3], (n.tx >> 20) as i64);
+                super::set_net(s, &ns.ids, &mut ns.prev, n.rx, n.tx, dt);
             }
         }
     }
@@ -1097,21 +1059,21 @@ impl Linux {
 
     fn sample_amd(&mut self, s: &mut Sample) {
         for a in &self.amd {
-            if let Some(v) = read_num(&a.busy) {
+            if let Some(v) = a.busy.as_ref().and_then(read_u64) {
                 s.set(a.ids[0], v.min(i64::MAX as u64) as i64);
             }
-            if let Some(v) = read_num(&a.vram) {
+            if let Some(v) = a.vram.as_ref().and_then(read_u64) {
                 s.set(a.ids[1], (v >> 20) as i64);
             }
             s.set(a.ids[2], (a.vram_total >> 20) as i64);
-            if let Some(v) = read_num(&a.gtt) {
+            if let Some(v) = a.gtt.as_ref().and_then(read_u64) {
                 s.set(a.ids[3], (v >> 20) as i64);
             }
             s.set(a.ids[4], (a.gtt_total >> 20) as i64);
-            if let Some(v) = read_signed(&a.temp) {
-                s.set(a.ids[9], v.saturating_add(500).div_euclid(1000));
+            if let Some(v) = a.temp.as_ref().and_then(read_temp) {
+                s.set(a.ids[9], v);
             }
-            let mut pw = read_num(&a.power).map(|v| v as f64 / 1e6);
+            let mut pw = a.power.as_ref().and_then(read_u64).map(|v| v as f64 / 1e6);
             if a.apu
                 && let Some(f) = &a.metrics
             {
@@ -1203,11 +1165,10 @@ impl Linux {
                 *prev = cur;
             }
         }
-        if let Some((f, id)) = &self.uv {
-            let mut b = [0u8; 16];
-            if let Some(v) = pread_one(f, &mut b).and_then(|b| parse::parse_i64(std::str::from_utf8(b).ok()?)) {
-                s.set(*id, i64::from(v != 0));
-            }
+        if let Some((f, id)) = &self.uv
+            && let Some(v) = read_i64(f)
+        {
+            s.set(*id, i64::from(v != 0));
         }
     }
 
@@ -1234,9 +1195,10 @@ impl Linux {
         for (i, a) in self.amd.iter().enumerate() {
             let _ = writeln!(out, "gpu.a{i}={}", if a.apu { "Radeon (integrated)" } else { "Radeon" });
         }
+        let addrs = sys::ipv4_addrs();
         for n in &self.nets {
             let _ = writeln!(out, "if.{}={}", n.name, n.kind);
-            if let Some(a) = sys::ipv4_of(&n.name) {
+            if let Some(a) = sys::ipv4_in(&addrs, &n.name) {
                 let _ = writeln!(out, "addr.{}={a}", n.name);
             }
         }
@@ -1262,13 +1224,12 @@ impl Linux {
     }
 
     pub fn set_profile(&mut self, on: bool) {
-        self.profile_on = on;
-        self.prof_ns = [0; 9];
+        self.prof.set(on);
     }
 
     /// Wall ns per phase, summed over samples since `set_profile(true)`.
     pub fn profile(&self) -> Vec<(&'static str, u64)> {
-        PHASES.iter().copied().zip(self.prof_ns).collect()
+        self.prof.list()
     }
 }
 

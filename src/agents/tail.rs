@@ -11,6 +11,17 @@ use std::io;
 use crate::sys::{self, FileExt, MetadataExt};
 use std::path::PathBuf;
 
+/// Index of the first newline of `b` (libc's memchr; an iterator scan
+/// for it cost a tenth of a first-start backfill's CPU).
+fn newline(b: &[u8]) -> Option<usize> {
+    if b.is_empty() {
+        return None;
+    }
+    // SAFETY: b is valid for b.len() bytes.
+    let p = unsafe { libc::memchr(b.as_ptr().cast(), b'\n' as libc::c_int, b.len()) };
+    (!p.is_null()).then(|| p as usize - b.as_ptr() as usize)
+}
+
 pub const CHUNK: usize = 1 << 20;
 pub const MAX_LINE: usize = 8 << 20;
 
@@ -95,7 +106,7 @@ impl Tail {
             }
             let mut start = 0;
             if self.skipping {
-                match buf.iter().position(|&b| b == b'\n') {
+                match newline(buf) {
                     Some(nl) => {
                         start = nl + 1;
                         self.skipping = false;
@@ -107,7 +118,7 @@ impl Tail {
                     }
                 }
             }
-            while let Some(k) = buf[start..].iter().position(|&b| b == b'\n') {
+            while let Some(k) = newline(&buf[start..]) {
                 let mut line = &buf[start..start + k];
                 if line.last() == Some(&b'\r') {
                     line = &line[..line.len() - 1];

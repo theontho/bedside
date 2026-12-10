@@ -83,6 +83,10 @@ impl Args {
     pub fn flag(&self, name: &str) -> bool {
         self.list.iter().any(|x| x == name)
     }
+    /// `--privacy 1|2` (0 without it; anything else is 1).
+    pub fn privacy(&self) -> u8 {
+        self.opt("--privacy").map_or(0, |v| v.parse::<u8>().unwrap_or(1).min(2))
+    }
 }
 
 const WITH_VALUE: [&str; 25] = [
@@ -242,7 +246,7 @@ fn main() {
             let opts = tui::Opts {
                 style: args.opt("--style").map(str::to_string),
                 fleet: args.flag("--fleet"),
-                privacy: args.opt("--privacy").map_or(0, |v| v.parse::<u8>().unwrap_or(1).min(2)),
+                privacy: args.privacy(),
                 no_mouse: args.flag("--no-mouse"),
             };
             tui::main(&cfg, host, dump, opts)
@@ -272,7 +276,7 @@ fn main() {
             args.opt("--by"),
             args.flag("--live"),
             args.flag("--json"),
-            args.opt("--privacy").map_or(0, |v| v.parse::<u8>().unwrap_or(1).min(2)),
+            args.privacy(),
         ),
         "bench-agents" => agents::bench(&cfg, &args),
         "export" => report::export_csv(
