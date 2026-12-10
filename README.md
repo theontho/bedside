@@ -162,6 +162,29 @@ plug gives power measured at the wall.
 
 ## Install
 
+### Package managers
+
+```sh
+brew install theontho/tap/bedside           # macOS and Linux (Homebrew)
+cargo install bedside                       # any platform, builds from source
+yay -S bedside-bin                          # Arch Linux (AUR)
+scoop bucket add theontho https://github.com/theontho/scoop-bucket
+scoop install bedside                       # Windows (Scoop)
+winget install theontho.bedside             # Windows (winget)
+```
+
+Debian, Ubuntu, Fedora and RHEL: each release has `.deb` and `.rpm`
+packages for x86_64 and arm64 (glibc 2.35 or newer), which install
+`/usr/bin/bedside` and a systemd user unit:
+
+```sh
+sudo apt install ./bedside_0.2.0_amd64.deb           # or: sudo dnf install ./bedside-0.2.0-1.x86_64.rpm
+systemctl --user enable --now bedside                # optional: run the daemon
+```
+
+With Homebrew, `brew services start bedside` runs the daemon; elsewhere
+`bedside service enable` installs and starts it as a user service.
+
 ### Download a release
 
 [Releases](https://github.com/theontho/bedside/releases) have a prebuilt
