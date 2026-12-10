@@ -3756,13 +3756,25 @@ fn os_light() -> Option<bool> {
     if !cfg!(target_os = "macos") || std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
         return None;
     }
-    let out = std::process::Command::new("/usr/bin/defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    Some(!(out.status.success() && String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark")))
+    os_dark().map(|dark| !dark)
+}
+
+/// What `defaults read -g AppleInterfaceStyle` reads, read in process:
+/// running `defaults` (asked every 5 s while the terminal does not report
+/// its colours) cost about 10 ms of CPU a time.
+#[cfg(target_os = "macos")]
+fn os_dark() -> Option<bool> {
+    use crate::collect::darwin as d;
+    let key = d::cfstr("AppleInterfaceStyle");
+    // SAFETY: key is a CFString and the domain constants are CoreFoundation's;
+    // the result follows the Create rule (owned by Cf).
+    let v = d::Cf::new(unsafe { d::CFPreferencesCopyValue(key.ptr(), d::kCFPreferencesAnyApplication, d::kCFPreferencesCurrentUser, d::kCFPreferencesAnyHost) });
+    Some(v.is_some_and(|v| d::to_string(v.ptr()).trim().eq_ignore_ascii_case("dark")))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn os_dark() -> Option<bool> {
+    None
 }
 
 /// How often the auto theme re-asks the terminal for its colour scheme.
@@ -3840,6 +3852,14 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn os_dark_reads_what_defaults_prints() {
+        let out = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleInterfaceStyle"]).stderr(std::process::Stdio::null()).output().unwrap();
+        let dark = out.status.success() && String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark");
+        assert_eq!(os_dark(), Some(dark));
+    }
 
     #[test]
     fn formatting_helpers() {
