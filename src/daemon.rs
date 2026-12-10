@@ -309,14 +309,12 @@ impl Client {
                 }
             }
             // whole frames are taken out by next_frame between reads
-            if self.inbuf.len() >= 4 {
-                let len = u32::from_le_bytes(self.inbuf[..4].try_into().unwrap()) as usize;
-                if len == 0 || len > self.limit {
+            match proto::frame_size(&self.inbuf, self.limit) {
+                Ok(None) => {}
+                Ok(Some(_)) => break,
+                Err(_) => {
                     self.dead = true;
                     return;
-                }
-                if self.inbuf.len() >= 4 + len {
-                    break;
                 }
             }
         }
@@ -325,18 +323,12 @@ impl Client {
     /// Size of the next complete request, if the client may be answered
     /// now (its unread output is at most `MAX_OUT`).
     fn next_frame(&mut self) -> Option<usize> {
-        if self.dead || self.closing || self.pending() > MAX_OUT || self.inbuf.len() < 4 {
+        if self.dead || self.closing || self.pending() > MAX_OUT {
             return None;
         }
-        let len = u32::from_le_bytes(self.inbuf[..4].try_into().unwrap()) as usize;
-        if len == 0 || len > self.limit {
-            self.dead = true;
-            return None;
-        }
-        if self.inbuf.len() < 4 + len {
-            return None;
-        }
-        Some(4 + len)
+        let size = proto::frame_size(&self.inbuf, self.limit);
+        self.dead = size.is_err();
+        size.ok().flatten()
     }
 }
 
