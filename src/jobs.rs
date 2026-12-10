@@ -24,7 +24,6 @@ use crate::sys;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write as _};
-use crate::sys::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -298,15 +297,7 @@ fn encode_block(p: &mut Vec<u8>, scratch: &mut Scratch, lease: &str, unit: &str,
 /// Cgroupfs seq_files (and small test files) complete in one pread when
 /// smaller than `buf.len()`, halving syscalls per tick.
 fn read_text<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
-    let f = f.as_ref()?;
-    let n = loop {
-        match f.read_at(buf, 0) {
-            Ok(k) => break k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    };
-    std::str::from_utf8(&buf[..n]).ok()
+    sys::pread_one(f.as_ref()?, buf).and_then(|b| std::str::from_utf8(b).ok())
 }
 
 type DirStamp = (i64, i64, i64, i64, u64);
