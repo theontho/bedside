@@ -248,12 +248,35 @@ fn status(env: &Env, cfg: &Config) -> io::Result<()> {
     Ok(())
 }
 
+/// A package manager's path for the binary that survives upgrades, for one
+/// that canonicalizes into a versioned directory the next upgrade deletes:
+/// Homebrew's `<prefix>/Cellar/bedside/<version>/bin/bedside` is also
+/// `<prefix>/opt/bedside/bin/bedside`, and Scoop's
+/// `...\apps\bedside\<version>\bedside.exe` is also `...\apps\bedside\current\bedside.exe`.
+fn unversioned(bin: &str) -> Option<String> {
+    for (marker, sep) in [("/Cellar/bedside/", '/'), ("\\apps\\bedside\\", '\\')] {
+        let Some(at) = bin.find(marker) else { continue };
+        let rest = &bin[at + marker.len()..];
+        let (_version, tail) = rest.split_once(sep)?;
+        return Some(if sep == '/' {
+            format!("{}/opt/bedside/{tail}", &bin[..at])
+        } else {
+            format!("{}{marker}current\\{tail}", &bin[..at])
+        });
+    }
+    None
+}
+
 fn this_env() -> io::Result<Env> {
     let exe = std::env::current_exe()?;
     let bin = std::fs::canonicalize(&exe).unwrap_or(exe).to_string_lossy().into_owned();
     let home = sys::home();
     // canonicalize gives \\?\C:\...: the task wants a plain path
     let bin = bin.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(bin);
+    let bin = match unversioned(&bin) {
+        Some(stable) if std::path::Path::new(&stable).exists() => stable,
+        _ => bin,
+    };
     let unit_dir = match sys::getenv("XDG_CONFIG_HOME") {
         _ if sys::IS_WINDOWS => crate::config::state_home().join(crate::config::APP),
         Some(x) => PathBuf::from(x).join("systemd/user"),
@@ -328,6 +351,15 @@ mod tests {
     #[cfg(unix)]
     fn env(os: Os) -> Env {
         Env { os, bin: "/opt/bedside bin/bedside".into(), home: "/home/mac".into(), uid: 501, unit_dir: "/home/mac/.config/systemd/user".into(), user: String::new() }
+    }
+
+    #[test]
+    fn unversioned_paths_survive_upgrades() {
+        assert_eq!(unversioned("/opt/homebrew/Cellar/bedside/0.2.0/bin/bedside").as_deref(), Some("/opt/homebrew/opt/bedside/bin/bedside"));
+        assert_eq!(unversioned("/home/linuxbrew/.linuxbrew/Cellar/bedside/0.2.0_1/bin/bedside").as_deref(), Some("/home/linuxbrew/.linuxbrew/opt/bedside/bin/bedside"));
+        assert_eq!(unversioned(r"C:\Users\me\scoop\apps\bedside\0.2.0\bedside.exe").as_deref(), Some(r"C:\Users\me\scoop\apps\bedside\current\bedside.exe"));
+        assert_eq!(unversioned("/home/me/.local/bin/bedside"), None);
+        assert_eq!(unversioned("/usr/bin/bedside"), None);
     }
 
     #[test]
