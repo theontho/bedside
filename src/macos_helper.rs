@@ -55,9 +55,7 @@ pub struct WifiInfo {
 
 // ---------------------------------------------------------------- wire format
 
-pub fn sanitize_field(out: &mut String, s: &str) {
-    out.extend(s.chars().map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }));
-}
+pub use crate::sensors::field as sanitize_field;
 
 pub fn format_proc_row(out: &mut String, r: &ProcRow) {
     let _ = writeln!(out, "{}\t{}\t{}\t{}\t{}\t{}\t{}", r.pid, r.start, r.cpu_ns, r.mem, r.rd, r.wr, r.energy_nj.unwrap_or(0));
