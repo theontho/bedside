@@ -85,10 +85,8 @@ pub struct View {
     /// When the shown list was cached (restored from the host cache), or 0
     /// when it is fresh from the daemon.
     pub cached_at: i64,
-    /// The daemon's config turns job tracking off (info `jobs=0`).
-    pub off: bool,
     /// The answer says agent-coord's state.json is missing (`agent_coord`
-    /// false; an older daemon does not say, and counts as found).
+    /// false).
     no_agent_coord: bool,
 }
 
@@ -163,8 +161,8 @@ impl View {
     }
 
     /// `tracked`: None while the host's info is unknown, Some(false) when its
-    /// daemon does not track agent-coord jobs (`jobs = false`, or an older
-    /// daemon). `macos`: jobs are process trees (measured energy, no pressure
+    /// daemon does not track agent-coord jobs (`jobs=0`: `jobs = false` in
+    /// its config). `macos`: jobs are process trees (measured energy, no pressure
     /// or per-process GPU).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str, macos: bool) {
@@ -185,7 +183,7 @@ impl View {
                 return;
             }
             Some(false) => {
-                s.text(0, y + 1, if self.off { crate::jobs::MSG_OFF } else { crate::jobs::MSG_OLD }, Style::DIM, w);
+                s.text(0, y + 1, crate::jobs::MSG_OFF, Style::DIM, w);
                 return;
             }
             Some(true) => {}
@@ -329,14 +327,10 @@ mod tests {
         let has = |s: &Screen, needle: &str| (0..s.h).any(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().contains(needle));
         s.clear();
         v.draw(&mut s, "mac", true, Some(false), None, "$", false);
-        assert!(has(&s, "does not track agent-coord jobs (an older version)"));
-        assert!(!has(&s, "no agent-coord jobs running"));
-        let mut off = View { have: true, off: true, ..View::default() };
-        s.clear();
-        off.draw(&mut s, "mac", true, Some(false), None, "$", false);
         assert!(has(&s, "job tracking is off on this host"));
+        assert!(!has(&s, "no agent-coord jobs running"));
+        let mut off = View { have: true, ..View::default() };
         // no state.json: agent-coord is not installed (an answer without the key: found)
-        off.off = false;
         off.on_jobs(br#"{"live":[],"done":[],"agent_coord":false}"#);
         s.clear();
         off.draw(&mut s, "gpu-box", true, Some(true), None, "$", false);
