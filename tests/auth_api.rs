@@ -167,8 +167,17 @@ fn auth_required_daemon_over_tcp() {
     // Windows: the local address is a named pipe, not a file; the daemon
     // opens it before its TCP ports
     wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok() && (cfg!(windows) || sock.exists()), 20);
-    // a few samples for export and summary
-    std::thread::sleep(Duration::from_secs(4));
+    // export and summary need two samples; the daemon takes one a second, later
+    // on a busy machine, so wait until an export shows them rather than sleeping
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let o = bedside(dir, &["export", "--host", "box", "--metrics", "cpu,mem.used", "--csv", "--since", "5m"]);
+        if o.status.success() && String::from_utf8_lossy(&o.stdout).lines().count() >= 3 {
+            break;
+        }
+        assert!(Instant::now() < until, "no two samples after 30 s: {}", text(&o));
+        std::thread::sleep(Duration::from_millis(250));
+    }
 
     // requests before the handshake: an E frame straight away, then EOF
     let mut c = TcpStream::connect(&addr).unwrap();
