@@ -1366,17 +1366,29 @@ impl RusageReader {
         None
     }
 
-    /// Mach absolute time units -> ns: (numerator, denominator).
+    /// One process's rusage as a helper `P` row: user+system CPU in ns, and
+    /// energy from ri_energy_nj (v6), else ri_billed_energy (None when
+    /// neither is set). None: not readable.
     #[cfg(target_os = "macos")]
-    pub(crate) fn timebase(&self) -> (u64, u64) {
-        (self.tb_num, self.tb_den)
+    pub(crate) fn proc_row(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<crate::macos_helper::ProcRow> {
+        let v6 = self.raw(pid, ri)?;
+        let f = &ri.f;
+        let cpu_ns = (f[0].saturating_add(f[1]) as u128 * self.tb_num as u128 / self.tb_den as u128).min(u64::MAX as u128) as u64;
+        let energy_nj = if v6 && f[40] > 0 {
+            Some(f[40])
+        } else if f[31] > 0 {
+            Some(f[31])
+        } else {
+            None
+        };
+        Some(crate::macos_helper::ProcRow { pid, start: f[8], cpu_ns, mem: f[7], rd: f[16], wr: f[17], energy_nj })
     }
 
     /// proc_pid_rusage of `pid` into `ri`: v6 (Some(true)), else v4 (macOS
     /// before 14 has no v6; v4 lacks ri_energy_nj). Once v6 worked, a
     /// failure means no access: no second call. None: not readable.
     #[cfg(target_os = "macos")]
-    pub(crate) fn raw(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<bool> {
+    fn raw(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<bool> {
         use crate::collect::darwin as d;
         // SAFETY: ri is larger than any SDK's rusage_info_v6.
         if unsafe { d::proc_pid_rusage(pid, 6, ri) } == 0 {
