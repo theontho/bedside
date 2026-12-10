@@ -970,6 +970,32 @@ impl FileQuerySession {
                                 agg.add_raw(*v);
                             }
                         }
+                    } else if same_scale && step % iv == 0 {
+                        // a whole number of slots per bucket: after the first
+                        // (partial) bucket, every bucket takes step / iv slots,
+                        // so fold each run into its bucket in registers (the
+                        // same additions, in the same order)
+                        let per = (step / iv) as usize;
+                        let mut take = ((step - rem0 + iv - 1) / iv) as usize;
+                        let mut i = i_start;
+                        let mut b = b0;
+                        while i < i_end && b < nb {
+                            let n = take.min(i_end - i);
+                            let agg = &mut aggs[b];
+                            let (mut cnt, mut lo, mut hi, mut sum) = (agg.n, agg.min, agg.max, agg.sum);
+                            for &v in &self.cols[i..i + n] {
+                                if v != MISSING {
+                                    cnt += 1;
+                                    lo = lo.min(v);
+                                    hi = hi.max(v);
+                                    sum += v as f64;
+                                }
+                            }
+                            *agg = Agg { n: cnt, min: lo, max: hi, sum };
+                            i += n;
+                            b += 1;
+                            take = per;
+                        }
                     } else {
                         let mut b = b0;
                         let mut rem = rem0;
@@ -1132,6 +1158,36 @@ mod tests {
         t2.retention = 86400;
         assert_eq!(apply_retention(root, &t2, day + 86400 + 100), 0);
         assert_eq!(apply_retention(root, &t2, day + 2 * 86400 + 100), 1);
+    }
+
+    #[test]
+    fn raw_queries_match_slot_by_slot_bucketing() {
+        // every bucketing path of fill (1:1, whole slots per bucket, other
+        // steps) against add_raw_slots, which divides per slot
+        let root = TmpDir::new("rawq");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let mut raw = tiers.raw;
+        raw.interval = 2;
+        let day: i64 = 1_796_515_200;
+        let mut rng = codec::Rng(7);
+        let vals: Vec<i64> = (0..1800).map(|i| if i % 13 == 5 { MISSING } else { rng.range(-1000, 1_000_000) }).collect();
+        let mut w = ChunkWriter::new(Kind::Raw, day, 2, 1800);
+        w.add_series(&mut Scratch::new(), "x", 1, &[&vals]).unwrap();
+        let dir = tier_dir(root, "raw");
+        sys::mkdirp(&dir).unwrap();
+        std::fs::write(dir.join(chunk_name(day)), w.finish()).unwrap();
+        for step in [2u32, 3, 4, 6, 14, 60, 3600, 7200] {
+            for (s0, e0) in [(day, day + 3600), (day - 7, day + 1801), (day + 1, day + 3599), (day + 5, day + 3600), (day + 3598, day + 9000)] {
+                let mut got = QueryResult::new(&["x"], s0, e0, step, "raw");
+                query_files(root, &raw, &mut got);
+                let mut want = QueryResult::new(&["x"], s0, e0, step, "raw");
+                want.add_raw_slots(0, day, 2, vals.iter().copied(), 1);
+                for (b, (g, w)) in got.series[0].aggs.iter().zip(&want.series[0].aggs).enumerate() {
+                    assert_eq!((g.n, g.min, g.max, g.sum.to_bits()), (w.n, w.min, w.max, w.sum.to_bits()), "step {step} from {s0} bucket {b}");
+                }
+            }
+        }
     }
 
     #[test]
