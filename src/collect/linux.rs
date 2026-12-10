@@ -11,7 +11,7 @@ use crate::sensors::{self, Hwmon};
 use crate::sys;
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
+use crate::sys::FileExt;
 use std::path::Path;
 
 pub const MAX_CORES: usize = 256;

@@ -8,7 +8,7 @@
 use super::parse::{Ctx, Kind};
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use crate::sys::{FileExt, MetadataExt};
 use std::path::PathBuf;
 
 pub const CHUNK: usize = 1 << 20;

@@ -268,11 +268,10 @@ impl Batch {
 
     pub fn write(&mut self, dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
         if !self.find(dir, name) {
             self.pending.push((dir.to_path_buf(), name.to_string()));
         }
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(Self::tmp(dir, name))?;
+        let mut f = crate::sys::private(std::fs::OpenOptions::new().write(true).create(true).truncate(true)).open(Self::tmp(dir, name))?;
         f.write_all(data)
     }
 
@@ -282,7 +281,7 @@ impl Batch {
         }
         let raw_dir = tier_dir(&self.root, "raw");
         for (d, n) in &self.pending {
-            sys::fsync(&std::fs::File::open(Self::tmp(d, n))?)?;
+            sys::fsync_path(Self::tmp(d, n))?;
         }
         sys::fsync_dir(&self.root); // tier directories this import created
         for raw in [false, true] {

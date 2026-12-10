@@ -290,7 +290,7 @@ impl Tracker {
         if !m.is_dir() {
             return (None, false);
         }
-        use std::os::unix::fs::MetadataExt;
+        use crate::sys::MetadataExt;
         let mt = m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128;
         let stale = self.dirs.get(p).is_none_or(|d| d.mtime_ns != mt);
         if stale {
@@ -409,7 +409,7 @@ impl Tracker {
             // first sight of a log older than the retention: only what is
             // appended from now on counts
             if let Ok(m) = std::fs::metadata(&p) {
-                use std::os::unix::fs::MetadataExt;
+                use crate::sys::MetadataExt;
                 if m.mtime() < now - self.o.retention {
                     t.dev = m.dev();
                     t.ino = m.ino();

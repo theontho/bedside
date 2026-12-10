@@ -29,7 +29,7 @@
 //! OpenCode processes commit in any order) and skips the ids it has counted.
 use super::parse::Usage;
 use std::fs::File;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use crate::sys::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -168,7 +168,10 @@ pub fn sqlite3() -> Option<PathBuf> {
     for d in ["/usr/bin", "/bin", "/usr/local/bin", "/opt/homebrew/bin", "/opt/local/bin"] {
         dirs.push(PathBuf::from(d));
     }
-    dirs.into_iter().map(|d| d.join("sqlite3")).find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0))
+    #[cfg(windows)]
+    return dirs.into_iter().map(|d| d.join("sqlite3.exe")).find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file()));
+    #[cfg(unix)]
+    return dirs.into_iter().map(|d| d.join("sqlite3")).find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0));
 }
 
 /// `path` as an SQLite URI with `immutable=1` (no locks, no -wal or -shm).

@@ -32,8 +32,13 @@ pub mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::Mac as Collector;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-compile_error!("bedside supports Linux and macOS");
+#[cfg(windows)]
+pub mod windows;
+#[cfg(windows)]
+pub use windows::Win as Collector;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+compile_error!("bedside supports Linux, macOS and Windows");
 
 pub const MAX_GPUS: usize = 8;
 

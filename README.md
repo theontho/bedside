@@ -2,8 +2,8 @@
 
 ![bedside in ten pane sizes at once: btop style, classic style and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
 
-A small native system monitor for Linux and macOS, written in Rust. Its
-only dependency is `libc`. It has three parts:
+A small native system monitor for Linux, macOS and Windows, written in Rust.
+Its only dependency is `libc`. It has three parts:
 
 - **`bedside daemon`** samples the machine every second (every 2 s on macOS)
   and stores samples in a compact columnar time-series store. It keeps raw
@@ -119,18 +119,43 @@ every 30 s):
   and the battery's health, cycles, charge rate, time remaining and adapter
   watts.
 
-**Processes** (both, on request only): the process box asks the daemon for
+**Windows** (every second, no administrator rights; Windows 10 or Windows
+Server 2016 and newer, which is what Rust supports):
+- CPU per logical processor, with the busiest core and the cores at or
+  above 80 %, the user/system split and the mean clock.
+- A 1/5/15-minute load average. Windows keeps none, so bedside computes the
+  Unix one: runnable threads counted every 5 s, damped the same way.
+- Memory: app, kernel (non-paged pool), cache (the standby list and the
+  system cache), free and available, as Task Manager counts them; page
+  files as swap.
+- Disk I/O per physical disk (read/write rate, busy %), space per fixed
+  drive, and network rates and totals for Ethernet, Wi-Fi and Tailscale.
+- Battery and AC state, and process and coding-agent process counts.
+- No temperatures, fans or power: Windows exposes them only to a kernel
+  driver or to WMI with administrator rights.
+
+**Processes** (all three, on request only): the process box asks the daemon for
 the top processes by CPU, memory, disk I/O, network (macOS) or energy; the
 daemon reads them only while some client is asking (10 s after the last
 request) and stores nothing. What each system can measure without root:
 
-| sort key | Linux | macOS |
-|----------|-------|-------|
-| CPU % | every process (`/proc/<pid>/stat`) | own user's processes (`proc_pid_rusage`); others are counted as not readable |
-| memory | every process (resident, `statm`) | own user's (physical footprint) |
-| disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) |
-| network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from one `nettop -L 1` run every 5 s, only while sorted by net |
-| energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes |
+| sort key | Linux | macOS | Windows |
+|----------|-------|-------|---------|
+| CPU % | every process (`/proc/<pid>/stat`) | own user's processes (`proc_pid_rusage`); others are counted as not readable | every process (one system process list) |
+| memory | every process (resident, `statm`) | own user's (physical footprint) | every process (private working set) |
+| disk read/write | own user's (`/proc/<pid>/io` needs ptrace access) | own user's (`ri_diskio_*`) | every process (I/O transfer counts) |
+| network | n/a: Linux has no per-process byte counters without eBPF/root | every process, from one `nettop -L 1` run every 5 s, only while sorted by net | n/a |
+| energy | estimate: CPU-time share × CPU package power (RAPL or APU), shown as `W est` | measured by the kernel (`ri_energy_nj`) for own user's processes | n/a |
+
+On Windows the process menu (`X`) offers what Windows can do to another
+process: end it, suspend it or resume it; `K` ends it. `+` and `-` move it
+one priority class down or up, from low to high (never realtime), and the
+detail card shows the class and the handle count.
+
+The CLI and the TUI reach the local daemon through a Unix socket, or on
+Windows through a named pipe, `\\.\pipe\bedside-<your SID>`, that only your
+account (and SYSTEM) can open and that refuses other machines; a client
+checks the pipe belongs to you before it sends anything.
 
 Nothing spawns a process per sample. Optionally, a Shelly or Tasmota smart
 plug gives power measured at the wall.
@@ -154,7 +179,10 @@ install -m 0755 bedside ~/.local/bin/bedside
 ```
 
 Linux targets are `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`;
-the Intel Mac target is `x86_64-apple-darwin`. Each archive also holds
+the Intel Mac target is `x86_64-apple-darwin`. Windows archives are `.zip`
+files, `bedside-$v-x86_64-pc-windows-msvc.zip` and
+`bedside-$v-aarch64-pc-windows-msvc.zip` (ARM), holding `bedside.exe`; INSTALL.md
+has the PowerShell steps. Each archive also holds
 INSTALL.md and `contrib/` with the service files; install one as described in
 [Running the daemon as a user service](#running-the-daemon-as-a-user-service).
 
@@ -170,6 +198,12 @@ cargo test                       # unit tests
 
 `install.sh [PREFIX]` installs into another prefix. By hand:
 `cargo build --release` and `install -m 0755 target/release/bedside ~/.local/bin/`.
+
+On Windows, `cargo build --release` gives `target\release\bedside.exe`; copy
+it to a folder on your `PATH`. From Linux it cross-compiles with
+`rustup target add x86_64-pc-windows-gnu` and MinGW-w64
+(`cargo build --release --target x86_64-pc-windows-gnu`). Run the TUI in
+Windows Terminal or any console with VT support (Windows 10 or newer).
 
 Dependencies:
 
@@ -256,6 +290,16 @@ restarts the daemon on it. The files it installs (or copy them by hand):
   replaced by your home directory, then
   `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.theontho.bedside.plist`.
   The log goes to `~/Library/Logs/bedside.log`.
+- Windows: a Task Scheduler task named `bedside`, from
+  [contrib/bedside-task.xml](contrib/bedside-task.xml) with `@BIN@` replaced
+  by the path of `bedside.exe`, `@USER@` by your account (name or SID) and
+  `@LOG@` by the log file's path, registered with
+  `schtasks /Create /TN bedside /XML bedside-task.xml`. It runs at boot and
+  at logon as you, without a stored password (S4U), and is restarted if it
+  stops. `enable` keeps the file and the log, `bedside.log` (`daemon --log`;
+  kept under 1 MiB, the previous one as `bedside.log.1`), in
+  `%LOCALAPPDATA%\bedside`. Windows cannot replace a running `bedside.exe`:
+  run `bedside service disable` before updating it, then `enable` again.
 
 Only one daemon can use a data directory at a time; `<data>/lock` enforces
 this. For tests, use `--data DIR --socket PATH`.
@@ -269,6 +313,7 @@ bedside [--host NAME|ADDR]                    TUI (local daemon by default)
        [--keys STR] [--scroll N]             one frame as text (with colours), then exit
 bedside --version
 bedside daemon [--data DIR] [--socket P]      collector + read-only API
+       [--log FILE]                          messages to FILE (kept under 1 MiB), not stderr
 bedside status                                daemon, storage use per tier, projection
 bedside show [-n 30]                          the latest samples, one line each
 bedside tail [-n 10]                          the same, then follow new samples
@@ -548,7 +593,10 @@ prices in the config (`[agent_prices]`).
 
 ## Configuration
 
-`~/.config/bedside/config.toml` (every key is optional):
+`~/.config/bedside/config.toml` (every key is optional). On Windows the
+configuration is in `%APPDATA%\bedside`, the data in `%LOCALAPPDATA%\bedside`
+and the daemon listens on a named pipe; `~` in paths is your profile
+folder.
 
 ```toml
 price_per_kwh = 0.55          # enables cost figures
@@ -581,8 +629,8 @@ ttl = "15m"                   # TUI: how long a host you tab away from keeps its
 
 [api]
 listen = ["100.64.0.1:7777"]  # read-only TCP API; retried every 30 s until it binds
-proc_args = "local"           # process command lines: "local" (Unix socket only), "all", "none"
-agent_details = "local"       # agent repos, paths and titles: "local" (Unix socket only), "all", "none"
+proc_args = "local"           # process command lines: "local" (local socket or pipe only), "all", "none"
+agent_details = "local"       # agent repos, paths and titles: "local" (local socket or pipe only), "all", "none"
 auth = "required"             # TCP clients: "required", "optional" or "off"; unset: required
                               # when the tokens file exists, else off (with a warning)
 tokens = "~/.config/bedside/tokens"   # client tokens (bedside token add NAME), mode 0600
@@ -617,7 +665,8 @@ Each client that reads a host over TCP gets its own token on that host.
 The daemon sends a fresh random challenge on every connection and the
 client answers with an HMAC-SHA256 of it, so no secret crosses the network
 and a captured answer cannot be replayed (the traffic itself is not
-encrypted). The Unix socket never needs a token. The wire format is in
+encrypted). The local socket (the named pipe on Windows) never needs a
+token. The wire format is in
 [docs/PROTOCOL.md](docs/PROTOCOL.md#authentication-protocol-version-2).
 
 On the host running the daemon (here `nas`), for a client called `laptop`:
@@ -698,7 +747,9 @@ Measured on the machines it was developed on (details in
 |---|---|---|
 | daemon, Linux (Ryzen 5600X + RTX 3090, loaded, job tracking on) | ≈0.15% | 13.4 MB, of which 4.5 MB anonymous |
 | daemon, macOS (M1 Pro, 2 s interval) | ≈0.08% | 11.3 MB |
+| daemon, Windows 11 (6-core VM on the Ryzen) | ≈0.06% | 8.5 MB working set, of which 2.3 MB private |
 | TUI against the daemon, Linux | ≈0.03% | 4.0 MB |
+| TUI against the daemon, Windows 11 over ssh | ≈0.04% | 8.7 MB working set |
 
 ## Documentation
 

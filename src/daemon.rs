@@ -15,9 +15,7 @@ use crate::{elog, sys};
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
+use crate::sys::{AsRawFd, RawFd, LocalListener};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -53,14 +51,28 @@ const TOKENS_CHECK_NS: u64 = 60_000_000_000;
 /// once, so a TUI falls back to sampling locally instead of waiting on a
 /// connection the daemon will not answer, and few dead connections pile
 /// up for the daemon to wade through when it resumes.
-const LISTEN_BACKLOG: libc::c_int = 16;
+const LISTEN_BACKLOG: i32 = 16;
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Release);
 }
 
+/// ^C, ^Break, closing the console, logoff and shutdown stop the daemon
+/// cleanly (the store is synced) on Windows.
+#[cfg(windows)]
+pub fn install_signals() {
+    crate::win::console::on_ctrl_event(|| {
+        STOP.store(true, Ordering::Release);
+        // the handler thread returns at once, which would end the process:
+        // give the loop (it polls at least every second) time to finish
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    });
+}
+
+#[cfg(unix)]
 pub fn install_signals() {
     // SAFETY: the handler only stores to an atomic (async-signal-safe).
     unsafe {
@@ -77,8 +89,31 @@ pub fn stopping() -> bool {
 /// Exclusive lock on <data>/lock (held for the life of the returned file).
 pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
     sys::mkdirp(&cfg.data_dir)?;
-    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).mode(0o600).open(cfg.data_dir.join("lock"))?;
+    let mut o = OpenOptions::new();
+    sys::private(o.read(true).write(true).create(true).truncate(false));
+    // Windows: no other handle may open the file while it is held (share
+    // mode 0); a second daemon fails with a sharing violation
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+    // A daemon that was just ended (`service enable` over a running task)
+    // holds the file until Windows has torn its process down: wait a
+    // moment before calling it another daemon.
+    #[cfg(windows)]
+    let f = {
+        let mut tries = 0;
+        loop {
+            match o.open(cfg.data_dir.join("lock")) {
+                Err(e) if e.raw_os_error() == Some(32) && tries < 20 => tries += 1,
+                Err(e) if e.raw_os_error() == Some(32) => return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning")),
+                r => break r?,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    #[cfg(unix)]
+    let f = o.open(cfg.data_dir.join("lock"))?;
     // SAFETY: valid fd owned by f.
+    #[cfg(unix)]
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
     }
@@ -86,20 +121,20 @@ pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
 }
 
 enum Listener {
-    Unix(UnixListener),
+    Local(LocalListener),
     Tcp(TcpListener),
 }
 
 impl Listener {
     fn fd(&self) -> RawFd {
         match self {
-            Listener::Unix(l) => l.as_raw_fd(),
+            Listener::Local(l) => l.as_raw_fd(),
             Listener::Tcp(l) => l.as_raw_fd(),
         }
     }
     fn accept(&self) -> io::Result<(proto::Stream, Option<IpAddr>)> {
         match self {
-            Listener::Unix(l) => l.accept().map(|(s, _)| (proto::Stream::Unix(s), None)),
+            Listener::Local(l) => l.accept().map(|(s, _)| (proto::Stream::Local(s), None)),
             Listener::Tcp(l) => l.accept().map(|(s, a)| {
                 let _ = s.set_nodelay(true);
                 (proto::Stream::Tcp(s), Some(a.ip()))
@@ -213,8 +248,7 @@ impl Client {
         }
         if self.closing && self.pending() == 0 && !self.shut {
             self.shut = true;
-            // SAFETY: shutdown(2) on the socket this client owns.
-            unsafe { libc::shutdown(self.stream.as_raw_fd(), libc::SHUT_WR) };
+            let _ = self.stream.shutdown_write();
         }
     }
 
@@ -334,18 +368,26 @@ fn sweep_idle(clients: &mut [Client], now: u64) {
     }
 }
 
-fn listen_unix(path: &str) -> io::Result<UnixListener> {
-    // a stale socket from a crashed daemon: remove it if nobody answers
+/// The local socket (Unix) or named pipe (Windows) for the CLI and the TUI.
+fn listen_local(path: &str) -> io::Result<LocalListener> {
     if proto::connect(path).is_ok() {
         return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
     }
-    let _ = std::fs::remove_file(path);
-    if let Some(parent) = std::path::Path::new(path).parent() {
-        sys::mkdirp(parent)?;
+    // a stale socket from a crashed daemon (nobody answered); a pipe goes
+    // away with its process
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(path);
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            sys::mkdirp(parent)?;
+        }
     }
-    let l = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    set_backlog(l.as_raw_fd())?;
+    let l = LocalListener::bind(path)?;
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        set_backlog(l.as_raw_fd())?;
+    }
     l.set_nonblocking(true)?;
     Ok(l)
 }
@@ -364,10 +406,14 @@ fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
 /// listen(2) again on a listening socket: Linux and macOS take the new
 /// queue length.
 fn set_backlog(fd: RawFd) -> io::Result<()> {
+    #[cfg(windows)]
+    return crate::win::net::set_backlog(fd, LISTEN_BACKLOG);
     // SAFETY: fd is a valid listening socket owned by the caller.
+    #[cfg(unix)]
     if unsafe { libc::listen(fd, LISTEN_BACKLOG) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(unix)]
     Ok(())
 }
 
@@ -529,9 +575,9 @@ impl<'a> Daemon<'a> {
     pub fn run(&mut self) -> io::Result<()> {
         let now = sys::now();
         self.db.recover(&mut self.reg, now)?;
-        match listen_unix(&self.cfg.socket) {
+        match listen_local(&self.cfg.socket) {
             Ok(l) => {
-                self.listeners.push(Listener::Unix(l));
+                self.listeners.push(Listener::Local(l));
                 self.socket_path = self.cfg.socket.clone();
             }
             Err(e) => {
@@ -558,7 +604,7 @@ impl<'a> Daemon<'a> {
         self.last_info_ns = sys::mono_ns();
         let iv = self.cfg.interval as i128 * 1_000_000_000;
         let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
-        let mut pfds: Vec<libc::pollfd> = Vec::new();
+        let mut pfds: Vec<crate::sys::PollFd> = Vec::new();
         while !stopping() {
             let wait_ns = next_ns - sys::now_ns();
             if wait_ns <= 0 {
@@ -574,16 +620,15 @@ impl<'a> Daemon<'a> {
                 continue;
             }
             pfds.clear();
-            pfds.extend(self.listeners.iter().map(|l| libc::pollfd { fd: l.fd(), events: libc::POLLIN, revents: 0 }));
-            pfds.extend(self.clients.iter().map(|c| libc::pollfd {
+            pfds.extend(self.listeners.iter().map(|l| crate::sys::PollFd { fd: l.fd(), events: crate::sys::POLLIN, revents: 0 }));
+            pfds.extend(self.clients.iter().map(|c| crate::sys::PollFd {
                 fd: c.stream.as_raw_fd(),
                 // over the output cap: only write until the client catches up
-                events: if c.pending() > MAX_OUT { 0 } else { libc::POLLIN } | if c.pending() > 0 { libc::POLLOUT } else { 0 },
+                events: if c.pending() > MAX_OUT { 0 } else { crate::sys::POLLIN } | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
                 revents: 0,
             }));
-            let ms = (wait_ns / 1_000_000 + 1).min(1000) as libc::c_int;
-            // SAFETY: pfds is a valid array of pfds.len() pollfds.
-            let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms) };
+            let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
+            let n = sys::poll(&mut pfds, ms);
             sweep_idle(&mut self.clients, sys::mono_ns());
             if n <= 0 {
                 self.clients.retain(|c| !c.dead);
@@ -594,22 +639,22 @@ impl<'a> Daemon<'a> {
             let ncl = pfds.len() - nl;
             for i in 0..ncl {
                 let re = pfds[nl + i].revents;
-                if re & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                if re & (crate::sys::POLLIN | crate::sys::POLLHUP | crate::sys::POLLERR) != 0 {
                     self.read_client(i);
                 }
-                if re & libc::POLLOUT != 0 {
+                if re & crate::sys::POLLOUT != 0 {
                     self.clients[i].flush();
                     // requests held back by the output cap
                     self.answer(i);
                 }
                 // the peer is gone while output is held back: nothing to read
-                if re & (libc::POLLHUP | libc::POLLERR) != 0 && self.clients[i].pending() > MAX_OUT {
+                if re & (crate::sys::POLLHUP | crate::sys::POLLERR) != 0 && self.clients[i].pending() > MAX_OUT {
                     self.clients[i].dead = true;
                 }
             }
             self.clients.retain(|c| !c.dead);
             for (i, p) in pfds[..nl].iter().enumerate() {
-                if p.revents & libc::POLLIN != 0 {
+                if p.revents & crate::sys::POLLIN != 0 {
                     self.accept(i);
                 }
             }
@@ -1085,10 +1130,11 @@ pub fn main(cfg: &Config) -> io::Result<()> {
         }
     })?;
     elog!(
-        "daemon on {}: {} series, data in {}, socket {}",
+        "daemon on {}: {} series, data in {}, {} {}",
         d.host,
         d.series_count(),
         cfg.data_dir.display(),
+        if sys::IS_WINDOWS { "pipe" } else { "socket" },
         cfg.socket
     );
     if !cfg.listen.is_empty() {
@@ -1106,18 +1152,21 @@ pub fn main(cfg: &Config) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::net::UnixStream;
+    use crate::sys::LocalStream;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     /// A stalled daemon (nobody accepting) must refuse new connections
     /// after a short queue, as the Zig daemon does, so a TUI's connect fails
     /// and it samples locally instead of waiting on a dead connection.
     #[test]
+    #[cfg(unix)]
     fn stalled_listener_refuses_after_a_short_queue() {
         let dir = std::env::temp_dir().join(format!("bedside-backlog-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("sock");
         let path = path.to_str().unwrap();
-        let l = listen_unix(path).unwrap();
+        let l = listen_local(path).unwrap();
         let mut held = Vec::new();
         let mut refused = false;
         for _ in 0..64 {
@@ -1131,8 +1180,8 @@ mod tests {
                 *d = s as libc::c_char;
             }
             let r = unsafe { libc::connect(fd, (&sa as *const libc::sockaddr_un).cast(), std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t) };
-            // SAFETY: fd is ours; UnixStream closes it on drop
-            held.push(unsafe { <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+            // SAFETY: fd is ours; LocalStream closes it on drop
+            held.push(unsafe { <LocalStream as std::os::fd::FromRawFd>::from_raw_fd(fd) });
             if r != 0 {
                 refused = true;
                 break;
@@ -1168,16 +1217,16 @@ mod tests {
         b
     }
 
-    fn attach(d: &mut Daemon) -> UnixStream {
-        let (a, b) = UnixStream::pair().unwrap();
+    fn attach(d: &mut Daemon) -> LocalStream {
+        let (a, b) = LocalStream::pair().unwrap();
         b.set_nonblocking(true).unwrap();
-        d.clients.push(Client::new(proto::Stream::Unix(b), false, sys::mono_ns()));
+        d.clients.push(Client::new(proto::Stream::Local(b), false, sys::mono_ns()));
         a
     }
 
     /// One answer frame, flushing the daemon's side while it is larger
     /// than the socket buffer.
-    fn read_answer(d: &mut Daemon, c: &mut UnixStream) -> (u8, Vec<u8>) {
+    fn read_answer(d: &mut Daemon, c: &mut LocalStream) -> (u8, Vec<u8>) {
         c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
         let mut got = Vec::new();
         let mut buf = vec![0u8; 1 << 16];
@@ -1334,9 +1383,9 @@ mod tests {
         assert!(d.clients[0].pending() <= MAX_OUT + proto::MAX_FRAME as usize, "{} bytes buffered", d.clients[0].pending());
     }
 
-    fn pair_stream() -> (UnixStream, proto::Stream) {
-        let (a, b) = UnixStream::pair().unwrap();
-        (a, proto::Stream::Unix(b))
+    fn pair_stream() -> (LocalStream, proto::Stream) {
+        let (a, b) = LocalStream::pair().unwrap();
+        (a, proto::Stream::Local(b))
     }
 
     /// Regression: 64 idle connections locked every other client out.
@@ -1421,7 +1470,11 @@ mod tests {
 
     /// Regression: an 8-16 MiB answer the socket could not take at once
     /// dropped the client without an R or E frame.
+    // Windows' loopback sockets (the pipe bridge's) take the whole answer
+    // into the kernel at once, so the back-pressure this checks never
+    // starts there
     #[test]
+    #[cfg(unix)]
     fn an_answer_over_the_8mib_backlog_is_delivered_requests_wait_until_it_drains() {
         let (mut a, b) = pair_stream();
         let mut clients = Vec::new();
@@ -1474,10 +1527,10 @@ mod tests {
     }
 
     /// A client that came in over TCP from `ip` (a socket pair stands in).
-    fn attach_tcp(d: &mut Daemon, ip: &str) -> (UnixStream, usize) {
-        let (a, b) = UnixStream::pair().unwrap();
+    fn attach_tcp(d: &mut Daemon, ip: &str) -> (LocalStream, usize) {
+        let (a, b) = LocalStream::pair().unwrap();
         b.set_nonblocking(true).unwrap();
-        let mut c = Client::new(proto::Stream::Unix(b), true, sys::mono_ns());
+        let mut c = Client::new(proto::Stream::Local(b), true, sys::mono_ns());
         c.peer = Some(ip.parse().unwrap());
         if d.mode != Mode::Off {
             c.gate = Gate::Pending;
@@ -1490,7 +1543,7 @@ mod tests {
     }
 
     /// Send `data` as client `i`, let the daemon answer, read one frame.
-    fn roundtrip(d: &mut Daemon, i: usize, c: &mut UnixStream, data: &[u8]) -> (u8, Vec<u8>) {
+    fn roundtrip(d: &mut Daemon, i: usize, c: &mut LocalStream, data: &[u8]) -> (u8, Vec<u8>) {
         c.write_all(data).unwrap();
         d.read_client(i);
         c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
@@ -1519,7 +1572,7 @@ mod tests {
         b
     }
 
-    fn hello(d: &mut Daemon, i: usize, c: &mut UnixStream) -> (Mode, Option<auth::Nonce>) {
+    fn hello(d: &mut Daemon, i: usize, c: &mut LocalStream) -> (Mode, Option<auth::Nonce>) {
         let (ty, p) = roundtrip(d, i, c, &frame(auth::req::HELLO, b""));
         assert_eq!(ty, auth::resp::CHALLENGE, "{:?}", String::from_utf8_lossy(&p));
         auth::parse_challenge(&p).unwrap()
@@ -1532,7 +1585,7 @@ mod tests {
     }
 
     /// The client was told and is being closed: after its output it sees EOF.
-    fn assert_closed(d: &mut Daemon, i: usize, c: &mut UnixStream) {
+    fn assert_closed(d: &mut Daemon, i: usize, c: &mut LocalStream) {
         assert!(d.clients[i].closing);
         d.clients[i].flush();
         c.set_read_timeout(Some(std::time::Duration::from_millis(200))).unwrap();
@@ -1687,6 +1740,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn auth_setup_defaults_and_refusals() {
         let (root, mut cfg) = test_cfg("dauthset");
         cfg.tokens = root.0.join("tokens");
