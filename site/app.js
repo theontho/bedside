@@ -1,4 +1,4 @@
-// vitals shootout site: reads the shootout CSVs (copied from docs/shootout/)
+// bedside shootout site: reads the shootout CSVs (copied from docs/shootout/)
 // and draws the charts and tables. No dependencies.
 "use strict";
 
