@@ -1798,43 +1798,54 @@ impl<'c> State<'c> {
     }
 
     fn toggle_help_opt(&mut self) {
-        let mut o = btheme::opts();
         match self.help_sel {
-            0 => o.graph_symbol = o.graph_symbol.next(),
-            1 => o.low_color = !o.low_color,
-            2 => o.temp_scale = o.temp_scale.next(),
-            3 => o.base_10_sizes = !o.base_10_sizes,
-            4 => o.rounded = !o.rounded,
-            5 => o.background = !o.background,
-            6 => o.cpu_upper = o.cpu_upper.next(),
-            7 => o.cpu_lower = o.cpu_lower.next(),
-            8 => o.single_graph = !o.single_graph,
+            0 => btheme::update_opts(|o| o.graph_symbol = o.graph_symbol.next()),
+            1 => btheme::update_opts(|o| o.low_color = !o.low_color),
+            2 => btheme::update_opts(|o| o.temp_scale = o.temp_scale.next()),
+            3 => btheme::update_opts(|o| o.base_10_sizes = !o.base_10_sizes),
+            4 => btheme::update_opts(|o| o.rounded = !o.rounded),
+            5 => btheme::update_opts(|o| o.background = !o.background),
+            6 => btheme::update_opts(|o| o.cpu_upper = o.cpu_upper.next()),
+            7 => btheme::update_opts(|o| o.cpu_lower = o.cpu_lower.next()),
+            8 => btheme::update_opts(|o| o.single_graph = !o.single_graph),
             9 => {
                 self.disk_io_mode = !self.disk_io_mode;
-                o.io_mode = self.disk_io_mode;
+                let on = self.disk_io_mode;
+                btheme::update_opts(|o| o.io_mode = on);
             }
-            10 => o.vim_keys = !o.vim_keys,
-            11 => o.update_ms = btheme::next_update_ms(o.update_ms),
-            12 => btheme::next_preset(),
-            13 => o.proc_per_core = !o.proc_per_core,
+            10 => btheme::update_opts(|o| o.vim_keys = !o.vim_keys),
+            11 => btheme::update_opts(|o| o.update_ms = btheme::next_update_ms(o.update_ms)),
+            // picking a palette stops following btop's: the palette and the
+            // flag are saved as they are after the switch
+            12 => {
+                btheme::next_preset();
+                self.sync_btop_opts();
+            }
+            13 => btheme::update_opts(|o| o.proc_per_core = !o.proc_per_core),
             14 => {
                 btheme::set_follow(!btheme::following());
-                self.persist_btop_opts();
-                return;
+                self.sync_btop_opts();
             }
             _ => return,
         }
-        btheme::set_opts(o);
         self.persist_btop_opts();
+    }
+
+    /// The options `State` keeps its own copy of, after the options were
+    /// reloaded (following btop turned on or off, btop.conf edited).
+    fn sync_btop_opts(&mut self) {
+        let o = btheme::opts();
+        self.net_sync = o.net_sync;
+        self.disk_io_mode = o.io_mode;
+        self.net_iface = btheme::with_text(|t| (!t.net_iface.is_empty()).then(|| t.net_iface.clone()));
+        self.layout.valid = false;
     }
 
     /// `C`: process CPU% of one core (can exceed 100) or of the whole machine.
     fn toggle_proc_per_core(&mut self) {
-        let mut o = btheme::opts();
-        o.proc_per_core = !o.proc_per_core;
-        btheme::set_opts(o);
+        btheme::update_opts(|o| o.proc_per_core = !o.proc_per_core);
         self.persist_btop_opts();
-        self.set_status(format_args!("process CPU%: {}", if o.proc_per_core { "of one core" } else { "of all cores" }));
+        self.set_status(format_args!("process CPU%: {}", if btheme::opts().proc_per_core { "of one core" } else { "of all cores" }));
     }
 
     fn persist_btop_opts(&mut self) {
@@ -2076,17 +2087,15 @@ impl<'c> State<'c> {
                 }
                 b's' | b'S' => {
                     self.net_sync = !self.net_sync;
-                    let mut o = btheme::opts();
-                    o.net_sync = self.net_sync;
-                    btheme::set_opts(o);
+                    let on = self.net_sync;
+                    btheme::update_opts(|o| o.net_sync = on);
                     self.persist_btop_opts();
                 }
                 b'i' => self.cycle_net_iface(),
                 b'I' => {
                     self.disk_io_mode = !self.disk_io_mode;
-                    let mut o = btheme::opts();
-                    o.io_mode = self.disk_io_mode;
-                    btheme::set_opts(o);
+                    let on = self.disk_io_mode;
+                    btheme::update_opts(|o| o.io_mode = on);
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
@@ -3455,7 +3464,10 @@ impl App<'_> {
             // follow_btop: a theme switch (Omarchy's) or an edit to btop.conf
             if sys::mono_ns() >= next_btop_poll_ns {
                 next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
-                dirty |= btheme::poll_btop();
+                if btheme::poll_btop() {
+                    self.st.sync_btop_opts();
+                    dirty = true;
+                }
             }
             // auto theme: ask a terminal that answered before again now and
             // then, since not every one reports a change by itself
@@ -3822,11 +3834,8 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if dump.is_none() && !cfg.config_path.as_os_str().is_empty() {
         st.persist_cfg = Some(cfg.config_path.clone());
     }
-    st.net_sync = btheme::opts().net_sync;
-    st.disk_io_mode = btheme::opts().io_mode;
-    if !cfg.btop_text.net_iface.is_empty() {
-        st.net_iface = Some(cfg.btop_text.net_iface.clone());
-    }
+    // from the resolved options: btop.conf's when following it
+    st.sync_btop_opts();
     set_privacy(opts.privacy);
     if let Some(s) = &opts.style {
         st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
