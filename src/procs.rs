@@ -177,7 +177,7 @@ fn parse_u64_bytes(s: &[u8]) -> Option<u64> {
 }
 
 #[inline]
-fn parse_i32_bytes(s: &[u8]) -> Option<i32> {
+pub(crate) fn parse_i32_bytes(s: &[u8]) -> Option<i32> {
     let (neg, d) = match s.first() {
         Some(b'-') => (true, &s[1..]),
         _ => (false, s),
@@ -269,10 +269,10 @@ pub fn cmdline(raw: &[u8], max: usize) -> String {
 }
 
 /// macOS KERN_PROCARGS2 buffer: i32 argc, exec path, NULs, argc strings.
-/// Returns the arguments joined by spaces, at most `max` bytes.
-pub fn proc_args2(raw: &[u8], max: usize) -> String {
+/// Returns argc and the bytes from the first argument on.
+pub(crate) fn procargs2_split(raw: &[u8]) -> Option<(i32, &[u8])> {
     if raw.len() < 4 {
-        return String::new();
+        return None;
     }
     let argc = i32::from_le_bytes(raw[..4].try_into().unwrap());
     let mut i = 4;
@@ -282,6 +282,14 @@ pub fn proc_args2(raw: &[u8], max: usize) -> String {
     while i < raw.len() && raw[i] == 0 {
         i += 1; // padding
     }
+    Some((argc, &raw[i..]))
+}
+
+/// The arguments of a KERN_PROCARGS2 buffer joined by spaces, at most
+/// `max` bytes.
+pub fn proc_args2(raw: &[u8], max: usize) -> String {
+    let Some((argc, raw)) = procargs2_split(raw) else { return String::new() };
+    let mut i = 0;
     let mut o: Vec<u8> = Vec::new();
     let mut k = 0;
     while k < argc && i < raw.len() && o.len() < max {
@@ -650,10 +658,9 @@ pub struct Scanner {
     // macOS
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pids: Vec<i32>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    tb: (u64, u64),
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    v6_ok: bool,
+    /// proc_pid_rusage with its timebase (macOS)
+    #[cfg(target_os = "macos")]
+    rusage: crate::jobs::RusageReader,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     args_buf: Vec<u8>,
     /// Windows: the system process list buffer, kept between scans
@@ -713,8 +720,8 @@ impl Scanner {
             open_fds: 0,
             fd_budget: 0,
             pids: Vec::new(),
-            tb: (1, 1),
-            v6_ok: false,
+            #[cfg(target_os = "macos")]
+            rusage: crate::jobs::RusageReader::new(),
             args_buf: Vec::new(),
             #[cfg(windows)]
             win_buf: Vec::new(),
@@ -763,12 +770,6 @@ impl Scanner {
         }
         #[cfg(target_os = "macos")]
         {
-            use crate::collect::darwin as d;
-            let mut tb = d::TimebaseInfo::default();
-            // SAFETY: tb is a valid out-pointer.
-            if unsafe { d::mach_timebase_info(&mut tb) } == 0 && tb.denom > 0 {
-                s.tb = (tb.numer as u64, tb.denom as u64);
-            }
             // SAFETY: literal path.
             s.net_ok = unsafe { libc::access(c"/usr/bin/nettop".as_ptr(), libc::X_OK) } == 0;
         }
@@ -1066,23 +1067,13 @@ impl Scanner {
             if pid <= 0 {
                 continue;
             }
-            let mut energy_ok = true;
-            // SAFETY: ri is larger than any SDK's rusage_info_v6.
-            if unsafe { d::proc_pid_rusage(pid, 6, &mut ri) } != 0 {
-                energy_ok = false;
-                // macOS before 14 has no v6: v4 lacks ri_energy_nj. Once v6
-                // worked, a failure means no access: skip the second call.
-                // SAFETY: as above.
-                if self.v6_ok || unsafe { d::proc_pid_rusage(pid, 4, &mut ri) } != 0 {
-                    self.unreadable += 1;
-                    continue;
-                }
-            }
-            if energy_ok {
-                self.v6_ok = true;
-            }
+            let Some(energy_ok) = self.rusage.raw(pid, &mut ri) else {
+                self.unreadable += 1;
+                continue;
+            };
             let f = &ri.f;
-            let cpu_ns = (f[0].saturating_add(f[1]) as u128 * self.tb.0 as u128 / self.tb.1 as u128).min(u64::MAX as u128) as u64;
+            let (tb_num, tb_den) = self.rusage.timebase();
+            let cpu_ns = (f[0].saturating_add(f[1]) as u128 * tb_num as u128 / tb_den as u128).min(u64::MAX as u128) as u64;
             let energy = if energy_ok && f[40] > 0 {
                 Some(f[40])
             } else if f[31] > 0 {
@@ -1169,6 +1160,24 @@ impl Scanner {
         }
     }
 
+    /// The start time of `list[i]`'s process (0: unknown), and whether its
+    /// cached name, user and arguments can be used: same process, younger
+    /// than its ttl (8-12 scans, staggered by pid), with arguments when
+    /// asked for (Linux: and the name still the same; it changes at exec).
+    fn meta_hit(&self, i: usize, args: bool) -> (u64, bool) {
+        let pid = self.list[i].pid;
+        let start = self.prev.get(&pid).map_or(0, |v| v.start);
+        let ttl = 8 + (pid as u32 % 5);
+        let hit = start != 0
+            && self.meta.get(&pid).is_some_and(|m| {
+                m.start == start
+                    && self.scan_gen.wrapping_sub(m.epoch) < ttl
+                    && (!args || m.args.is_some())
+                    && (!sys::IS_LINUX || m.name == self.list[i].name)
+            });
+        (start, hit)
+    }
+
     /// Answer: header, then the top `o.n` rows for `o.key`.
     pub fn write(&mut self, out: &mut String, o: Opts) {
         let _ = write!(
@@ -1191,16 +1200,7 @@ impl Scanner {
         let top = top_n(&self.list, o.key, o.n.min(500));
         #[cfg(target_os = "macos")]
         let helper_meta: HashMap<i32, crate::macos_helper::MetaRow, sys::FastBuildHasher> = if self.helper.is_active() {
-            let missed: Vec<i32> = top
-                .iter()
-                .filter_map(|&i| {
-                    let pid = self.list[i].pid;
-                    let start = self.prev.get(&pid).map_or(0, |v| v.start);
-                    let ttl = 8 + (pid as u32 % 5);
-                    let hit = start != 0 && self.meta.get(&pid).is_some_and(|m| m.start == start && self.scan_gen.wrapping_sub(m.epoch) < ttl && (!o.args || m.args.is_some()));
-                    (!hit).then_some(pid)
-                })
-                .collect();
+            let missed: Vec<i32> = top.iter().filter(|&&i| !self.meta_hit(i, o.args).1).map(|&i| self.list[i].pid).collect();
             if missed.is_empty() {
                 HashMap::default()
             } else {
@@ -1211,15 +1211,7 @@ impl Scanner {
         };
         for i in top {
             let pid = self.list[i].pid;
-            let start = self.prev.get(&pid).map_or(0, |v| v.start);
-            let ttl = 8 + (pid as u32 % 5);
-            let hit = start != 0
-                && self.meta.get(&pid).is_some_and(|m| {
-                    m.start == start
-                        && self.scan_gen.wrapping_sub(m.epoch) < ttl
-                        && (!o.args || m.args.is_some())
-                        && (!sys::IS_LINUX || m.name == self.list[i].name)
-                });
+            let (start, hit) = self.meta_hit(i, o.args);
             if hit {
                 let m = &self.meta[&pid];
                 #[cfg(target_os = "macos")]
@@ -1682,7 +1674,7 @@ fn inspect_mac(pid: i32, out: &mut Inspect) {
 
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> i32 {
+pub(crate) fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> i32 {
     let total = pid.len() + suffix.len();
     if total >= 48 || pid.contains(&0) {
         return -1;
@@ -1697,7 +1689,7 @@ fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> i32 {
 
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
+pub(crate) fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
     if dirfd < 0 {
         return None;
     }
@@ -1712,7 +1704,7 @@ fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8]) -> Optio
 }
 
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn fmt_pid_bytes(buf: &mut [u8; 12], pid: i32) -> &[u8] {
+pub(crate) fn fmt_pid_bytes(buf: &mut [u8; 12], pid: i32) -> &[u8] {
     let mut v = pid.max(0) as u32;
     let mut i = buf.len();
     loop {
@@ -1726,12 +1718,43 @@ fn fmt_pid_bytes(buf: &mut [u8; 12], pid: i32) -> &[u8] {
     &buf[i..]
 }
 
+/// "/proc/<pid><suffix>", NUL-terminated in `buf` (for readers that keep
+/// no /proc directory fd).
+#[cfg(target_os = "linux")]
+pub(crate) fn proc_path(buf: &mut [u8; 48], pid: i32, suffix: &[u8]) -> *const libc::c_char {
+    let mut pb = [0u8; 12];
+    let p = fmt_pid_bytes(&mut pb, pid);
+    let n = 6 + p.len();
+    buf[..6].copy_from_slice(b"/proc/");
+    buf[6..n].copy_from_slice(p);
+    buf[n..n + suffix.len()].copy_from_slice(suffix);
+    buf[n + suffix.len()] = 0;
+    buf.as_ptr().cast()
+}
+
+/// Read "/proc/<pid><suffix>" into `buf` with one pread; None when it
+/// cannot be opened or read, or is empty.
+#[cfg(target_os = "linux")]
+pub(crate) fn read_proc(pid: i32, suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
+    let mut path = [0u8; 48];
+    let p = proc_path(&mut path, pid, suffix);
+    // SAFETY: p is NUL-terminated.
+    let fd = unsafe { libc::open(p, libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let r = pread_all(fd, buf);
+    // SAFETY: fd was opened above.
+    unsafe { libc::close(fd) };
+    r.filter(|&k| k > 0)
+}
+
 #[cfg(unix)]
 /// Single-shot pread at offset 0 into `buf`; None on a read error.
 /// Procfs seq_files (stat, io, status, cmdline) return their full contents
 /// in one syscall when smaller than `buf.len()`, halving syscalls per scan.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn pread_all(fd: i32, buf: &mut [u8]) -> Option<usize> {
+pub(crate) fn pread_all(fd: i32, buf: &mut [u8]) -> Option<usize> {
     loop {
         // SAFETY: buf is valid for writes of its length.
         let r = unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };

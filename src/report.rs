@@ -192,10 +192,6 @@ fn local_names(root: &std::path::Path, wal_reg: Option<&crate::series::Registry>
     list
 }
 
-fn bucket_avg(s: &RSeries, i: usize) -> Option<f64> {
-    s.avg(i)
-}
-
 /// The daemon's sampling interval, clamped to 1 s .. 1 day: 0 divided by
 /// zero in `summary`, and a huge value is not an interval.
 fn remote_interval(v: Option<f64>) -> u32 {
@@ -313,6 +309,99 @@ fn agg_avg_i32(a: &store::Agg) -> i32 {
     }
 }
 
+/// A series' buckets as the reports read them: from a daemon's answer
+/// (`RSeries`) or from a local query (`SeriesResult`), so both take the
+/// same code.
+trait Buckets {
+    /// the scale of the raw values (at least 1)
+    fn scale(&self) -> u32;
+    fn nb(&self) -> usize;
+    /// samples in bucket `i` (0 or less: no data)
+    fn n(&self, i: usize) -> i32;
+    /// raw average and maximum of bucket `i` (one with samples)
+    fn avg_max(&self, i: usize) -> (i32, i32);
+
+    /// Real value of bucket `i`'s average, if it has data.
+    fn avg(&self, i: usize) -> Option<f64> {
+        (self.n(i) > 0).then(|| self.avg_max(i).0 as f64 / self.scale() as f64)
+    }
+
+    /// (index, raw average, raw maximum, samples) of each bucket with data.
+    fn data(&self) -> impl Iterator<Item = (usize, i32, i32, f64)> + '_ {
+        (0..self.nb()).filter_map(move |i| {
+            let n = self.n(i);
+            (n > 0).then(|| {
+                let (avg, max) = self.avg_max(i);
+                (i, avg, max, n as f64)
+            })
+        })
+    }
+}
+
+impl Buckets for RSeries {
+    fn scale(&self) -> u32 {
+        self.scale.max(1)
+    }
+    fn nb(&self) -> usize {
+        self.b.len()
+    }
+    fn n(&self, i: usize) -> i32 {
+        self.b.get(i).map_or(0, |b| b.n)
+    }
+    fn avg_max(&self, i: usize) -> (i32, i32) {
+        (self.b[i].avg, self.b[i].max)
+    }
+}
+
+impl Buckets for store::SeriesResult {
+    fn scale(&self) -> u32 {
+        self.scale.max(1)
+    }
+    fn nb(&self) -> usize {
+        self.aggs.len()
+    }
+    fn n(&self, i: usize) -> i32 {
+        self.aggs.get(i).map_or(0, |a| a.n.min(i32::MAX as i64) as i32)
+    }
+    fn avg_max(&self, i: usize) -> (i32, i32) {
+        let a = &self.aggs[i];
+        (agg_avg_i32(a), proto::clamp32(a.max))
+    }
+}
+
+/// Slices of `nb` buckets from `start`, at most `slice_nb` each, as (first
+/// bucket, count). When the step divides `chunk_secs`, slices are whole
+/// chunks and the first one ends at a chunk boundary, so each chunk file on
+/// disk is read once.
+fn slices(start: i64, nb: usize, step64: i64, slice_nb: usize, chunk_secs: i64) -> Vec<(usize, usize)> {
+    let aligned = chunk_secs >= step64 && chunk_secs % step64 == 0;
+    let mut slice_nb = slice_nb.max(1).min(nb);
+    if slice_nb < nb && aligned {
+        let chunk_b = (chunk_secs / step64) as usize;
+        if slice_nb >= chunk_b {
+            slice_nb = (slice_nb / chunk_b) * chunk_b;
+        }
+    }
+    let mut out = Vec::new();
+    let mut i0 = 0usize;
+    while i0 < nb {
+        let mut cnt = slice_nb.min(nb - i0);
+        if i0 == 0 && cnt < nb && aligned {
+            let rem_s = start.rem_euclid(chunk_secs);
+            if rem_s != 0 {
+                let to_boundary = ((chunk_secs - rem_s) / step64) as usize;
+                let chunk_b = (chunk_secs / step64) as usize;
+                if to_boundary > 0 && to_boundary < cnt {
+                    cnt = to_boundary + ((cnt - to_boundary) / chunk_b) * chunk_b;
+                }
+            }
+        }
+        out.push((i0, cnt));
+        i0 += cnt;
+    }
+    out
+}
+
 /// Time-sliced local file query reusing a single L3-resident `QueryResult` and
 /// `FileQuerySession` (zero `RFrame`/`Bucket` conversion, zero repeated chunk reads).
 fn query_local_sliced(
@@ -331,30 +420,10 @@ fn query_local_sliced(
     }
     let step64 = step.max(1) as i64;
     let nb = (end - start + step64 - 1).div_euclid(step64) as usize;
-    let chunk_secs = tier.chunk_secs as i64;
-    let mut slice_nb = max_slice_nb.max(1).min(nb);
-    if slice_nb < nb && chunk_secs >= step64 && chunk_secs % step64 == 0 {
-        let chunk_b = (chunk_secs / step64) as usize;
-        if slice_nb >= chunk_b {
-            slice_nb = (slice_nb / chunk_b) * chunk_b;
-        }
-    }
     let mut session = store::FileQuerySession::new(&src.cfg.data_dir, tier, names);
     let mut res = QueryResult::new(names, start, start, step, tier.name);
-    let mut i0 = 0usize;
-    while i0 < nb {
+    for (i0, cnt) in slices(start, nb, step64, max_slice_nb, tier.chunk_secs as i64) {
         let s0 = start + i0 as i64 * step64;
-        let mut cnt = slice_nb.min(nb - i0);
-        if i0 == 0 && cnt < nb && chunk_secs >= step64 && chunk_secs % step64 == 0 {
-            let rem_s = s0.rem_euclid(chunk_secs);
-            if rem_s != 0 {
-                let to_boundary = ((chunk_secs - rem_s) / step64) as usize;
-                let chunk_b = (chunk_secs / step64) as usize;
-                if to_boundary > 0 && to_boundary < cnt {
-                    cnt = to_boundary + ((cnt - to_boundary) / chunk_b) * chunk_b;
-                }
-            }
-        }
         let s1 = (s0 + cnt as i64 * step64).min(end);
         res.reset(s0, s1);
         session.fill(&mut res);
@@ -362,7 +431,6 @@ fn query_local_sliced(
             db.add_open_to_result(reg, &mut res);
         }
         on_slice(&res)?;
-        i0 += cnt;
     }
     Ok(tier_name)
 }
@@ -392,7 +460,7 @@ fn query_time_sliced(
     if hdr + per_bucket > budget {
         return Ok(false);
     }
-    let mut slice_nb = ((budget - hdr) / per_bucket) as usize;
+    let slice_nb = ((budget - hdr) / per_bucket) as usize;
     let chunk_secs: i64 = if step < 60 {
         3600
     } else if step < 900 {
@@ -400,26 +468,8 @@ fn query_time_sliced(
     } else {
         7 * 86400
     };
-    if slice_nb < nb && chunk_secs >= step64 && chunk_secs % step64 == 0 {
-        let chunk_b = (chunk_secs / step64) as usize;
-        if slice_nb >= chunk_b {
-            slice_nb = (slice_nb / chunk_b) * chunk_b;
-        }
-    }
-    let mut i0 = 0usize;
-    while i0 < nb {
+    for (i0, cnt) in slices(start, nb, step64, slice_nb, chunk_secs) {
         let s0 = start + i0 as i64 * step64;
-        let mut cnt = slice_nb.min(nb - i0);
-        if i0 == 0 && cnt < nb && chunk_secs >= step64 && chunk_secs % step64 == 0 {
-            let rem_s = s0.rem_euclid(chunk_secs);
-            if rem_s != 0 {
-                let to_boundary = ((chunk_secs - rem_s) / step64) as usize;
-                let chunk_b = (chunk_secs / step64) as usize;
-                if to_boundary > 0 && to_boundary < cnt {
-                    cnt = to_boundary + ((cnt - to_boundary) / chunk_b) * chunk_b;
-                }
-            }
-        }
         let s1 = (s0 + cnt as i64 * step64).min(end);
         let f = src.query(names, s0, s1, step)?;
         if i0 == 0 && i0 + cnt < nb {
@@ -429,7 +479,6 @@ fn query_time_sliced(
             }
         }
         on_slice(f)?;
-        i0 += cnt;
     }
     Ok(true)
 }
@@ -466,51 +515,12 @@ impl SeriesAccum {
         SeriesAccum { name, scale: 0, thr, sum: 0.0, n: 0.0, mx_raw: i32::MIN, above: 0.0, vals: Vec::new() }
     }
 
-    fn feed(&mut self, s: &RSeries) {
-        let s_scale = s.scale.max(1);
-        for bk in &s.b {
-            if bk.n <= 0 {
-                continue;
-            }
+    fn feed(&mut self, s: &impl Buckets) {
+        let s_scale = s.scale();
+        for (_, raw_avg, raw_max, w) in s.data() {
             if self.scale == 0 {
                 self.scale = s_scale;
             }
-            let (avg_raw, max_raw) = if s_scale == self.scale {
-                (bk.avg, bk.max)
-            } else {
-                (
-                    store::rescale(bk.avg as i64, s_scale, self.scale) as i32,
-                    store::rescale(bk.max as i64, s_scale, self.scale) as i32,
-                )
-            };
-            let scale = self.scale as f64;
-            let v = avg_raw as f64 / scale;
-            let w = bk.n as f64;
-            self.vals.push(avg_raw);
-            self.sum += v * w;
-            self.n += w;
-            if max_raw > self.mx_raw {
-                self.mx_raw = max_raw;
-            }
-            if let Some(t) = self.thr
-                && v > t
-            {
-                self.above += w;
-            }
-        }
-    }
-
-    fn feed_aggs(&mut self, sr: &store::SeriesResult) {
-        let s_scale = sr.scale.max(1);
-        for a in &sr.aggs {
-            if a.n <= 0 {
-                continue;
-            }
-            if self.scale == 0 {
-                self.scale = s_scale;
-            }
-            let raw_avg = agg_avg_i32(a);
-            let raw_max = proto::clamp32(a.max);
             let (avg_raw, max_raw) = if s_scale == self.scale {
                 (raw_avg, raw_max)
             } else {
@@ -521,7 +531,6 @@ impl SeriesAccum {
             };
             let scale = self.scale as f64;
             let v = avg_raw as f64 / scale;
-            let w = a.n.min(i32::MAX as i64) as f64;
             self.vals.push(avg_raw);
             self.sum += v * w;
             self.n += w;
@@ -568,52 +577,23 @@ fn compute_stats(s: &RSeries, thresholds: &[Threshold]) -> Option<Stats> {
 const AGENT_SERIES: [&str; 6] = ["tok.in", "tok.out", "tok.cache_r", "tok.cache_w", "tok.reason", "tok.cost"];
 
 /// Accumulate one coding-agent rate series into its total over the range.
-fn agent_series_total(s: &RSeries, k: usize, interval: u32) -> f64 {
+fn agent_series_total(s: &impl Buckets, k: usize, interval: u32) -> f64 {
     let iv = interval.max(1) as f64;
     let per = if k == 5 { 3600.0 } else { 60.0 };
-    let scale = s.scale.max(1) as f64;
-    s.b.iter().filter(|b| b.n > 0).map(|b| (b.avg as f64 / scale) * b.n as f64 * iv / per).sum()
-}
-
-fn agent_aggs_total(sr: &store::SeriesResult, k: usize, interval: u32) -> f64 {
-    let iv = interval.max(1) as f64;
-    let per = if k == 5 { 3600.0 } else { 60.0 };
-    let scale = sr.scale.max(1) as f64;
-    sr.aggs
-        .iter()
-        .filter(|a| a.n > 0)
-        .map(|a| (agg_avg_i32(a) as f64 / scale) * a.n.min(i32::MAX as i64) as f64 * iv / per)
-        .sum()
+    let scale = s.scale() as f64;
+    s.data().map(|(_, avg, _, w)| (avg as f64 / scale) * w * iv / per).sum()
 }
 
 /// Series of the hour-of-day breakdown (host-telemetry's, minus GPU and PSI).
 const HOURLY: [&str; 3] = ["cpu", "load1", "mem.used"];
 
 /// Feed a series slice into an hour-of-day `(weighted_sum, weight)` accumulator.
-fn feed_by_hour(sum: &mut [(f64, f64); 24], s: &RSeries, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) {
-    let scale = s.scale.max(1) as f64;
-    for (i, bk) in s.b.iter().enumerate() {
-        if bk.n <= 0 {
-            continue;
-        }
+fn feed_by_hour(sum: &mut [(f64, f64); 24], s: &impl Buckets, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) {
+    let scale = s.scale() as f64;
+    for (i, avg, _, w) in s.data() {
         let mid = start + i as i64 * step as i64 + step as i64 / 2;
         let h = (hour_of(mid) % 24) as usize;
-        let w = bk.n as f64;
-        sum[h].0 += (bk.avg as f64 / scale) * w;
-        sum[h].1 += w;
-    }
-}
-
-fn feed_by_hour_aggs(sum: &mut [(f64, f64); 24], sr: &store::SeriesResult, start: i64, step: u32, hour_of: &dyn Fn(i64) -> u32) {
-    let scale = sr.scale.max(1) as f64;
-    for (i, a) in sr.aggs.iter().enumerate() {
-        if a.n <= 0 {
-            continue;
-        }
-        let mid = start + i as i64 * step as i64 + step as i64 / 2;
-        let h = (hour_of(mid) % 24) as usize;
-        let w = a.n.min(i32::MAX as i64) as f64;
-        sum[h].0 += (agg_avg_i32(a) as f64 / scale) * w;
+        sum[h].0 += (avg as f64 / scale) * w;
         sum[h].1 += w;
     }
 }
@@ -670,37 +650,105 @@ struct EnergyStats {
     method: Option<energy::Method>,
 }
 
+/// Wall energy over a query's buckets, as `WallPlan` estimates it.
+#[derive(Default)]
+struct EnergyAcc {
+    es: EnergyStats,
+    joules: f64,
+    ws: Vec<f64>,
+}
+
+impl EnergyAcc {
+    /// Add buckets `0..nb` of `series`; `inputs` are the plan's series (the
+    /// samples of a bucket: the most-covered input).
+    fn feed<S: Buckets>(&mut self, plan: &energy::WallPlan, series: &[S], inputs: &[usize], nb: usize, interval: u32, step: u32) {
+        for i in 0..nb {
+            let Some(wl) = plan.eval(|idx| series[idx].avg(i)) else { continue };
+            let n = inputs.iter().map(|&idx| series[idx].n(i)).max().unwrap_or(0);
+            if n <= 0 {
+                continue;
+            }
+            self.es.method = Some(wl.method);
+            // rollup buckets count samples of the underlying interval
+            let covered = (n as f64 * interval as f64).min(step as f64);
+            self.joules += wl.w * covered;
+            self.es.covered_s += covered;
+            self.ws.push(wl.w);
+        }
+    }
+
+    fn finish(mut self) -> EnergyStats {
+        let mut es = self.es;
+        es.kwh = self.joules / 3.6e6;
+        if es.covered_s > 0.0 {
+            es.avg_w = self.joules / es.covered_s;
+        }
+        if !self.ws.is_empty() {
+            let idx5 = percentile_idx(self.ws.len(), 0.05);
+            es.idle_w = Some(*self.ws.select_nth_unstable_by(idx5, f64::total_cmp).1);
+        }
+        es
+    }
+}
+
 fn compute_energy_from(f: &RFrame, all_names: &[String], params: Params, interval: u32, step: u32) -> EnergyStats {
-    let mut es = EnergyStats::default();
     if f.series.is_empty() {
-        return es;
+        return EnergyStats::default();
     }
     let plan = energy::WallPlan::new(all_names, |nm| f.series.iter().position(|s| s.name == nm), params);
-    let mut ws = Vec::with_capacity(f.nb as usize);
-    let mut joules = 0.0;
-    for i in 0..f.nb as usize {
-        let Some(wl) = plan.eval(|idx| bucket_avg(&f.series[idx], i)) else { continue };
-        // samples in this bucket: the most-covered input
-        let n = f.series.iter().map(|s| s.b[i].n).max().unwrap_or(0);
-        if n <= 0 {
-            continue;
+    let inputs: Vec<usize> = (0..f.series.len()).collect();
+    let mut acc = EnergyAcc { ws: Vec::with_capacity(f.nb as usize), ..EnergyAcc::default() };
+    acc.feed(&plan, &f.series, &inputs, f.nb as usize, interval, step);
+    acc.finish()
+}
+
+/// What `summary` adds up while the slices of its query arrive.
+struct SummaryAcc<'a> {
+    accs: Vec<SeriesAccum>,
+    cpu_idx: Option<usize>,
+    cpu_n: f64,
+    nb_total: u64,
+    hourly_idxs: [Option<usize>; 3],
+    hour_sums: [[(f64, f64); 24]; 3],
+    /// positions of AGENT_SERIES (when the host has them)
+    agent_idxs: Option<[Option<usize>; 6]>,
+    ag_totals: [f64; 6],
+    wall_plan: Option<energy::WallPlan>,
+    energy_idxs: Vec<usize>,
+    energy: EnergyAcc,
+    interval: u32,
+    step: u32,
+    hour_of: &'a dyn Fn(i64) -> u32,
+}
+
+impl SummaryAcc<'_> {
+    /// One slice: `series` in query order, `nb` buckets of `f_step` from `f_start`.
+    fn feed<S: Buckets>(&mut self, series: &[S], f_start: i64, f_step: u32, nb: usize) {
+        self.nb_total += nb as u64;
+        for (acc, s) in self.accs.iter_mut().zip(series) {
+            acc.feed(s);
         }
-        es.method = Some(wl.method);
-        // rollup buckets count samples of the underlying interval
-        let covered = (n as f64 * interval as f64).min(step as f64);
-        joules += wl.w * covered;
-        es.covered_s += covered;
-        ws.push(wl.w);
+        if let Some(ci) = self.cpu_idx {
+            self.cpu_n += series[ci].data().fold(0.0, |acc, (.., w)| acc + w);
+        }
+        if f_step > 0 && f_step <= 3600 {
+            for (k, idx) in self.hourly_idxs.iter().enumerate() {
+                if let Some(si) = idx {
+                    feed_by_hour(&mut self.hour_sums[k], &series[*si], f_start, f_step, self.hour_of);
+                }
+            }
+        }
+        if let Some(idxs) = &self.agent_idxs {
+            for (k, idx) in idxs.iter().enumerate() {
+                if let Some(si) = idx {
+                    self.ag_totals[k] += agent_series_total(&series[*si], k, self.interval);
+                }
+            }
+        }
+        if let Some(plan) = &self.wall_plan {
+            self.energy.feed(plan, series, &self.energy_idxs, nb, self.interval, self.step);
+        }
     }
-    es.kwh = joules / 3.6e6;
-    if es.covered_s > 0.0 {
-        es.avg_w = joules / es.covered_s;
-    }
-    if !ws.is_empty() {
-        let idx5 = percentile_idx(ws.len(), 0.05);
-        es.idle_w = Some(*ws.select_nth_unstable_by(idx5, f64::total_cmp).1);
-    }
-    es
 }
 
 pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: bool) -> io::Result<()> {
@@ -733,7 +781,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
     let all_names = src.names.clone();
 
     let est_nb = (now.saturating_sub(start).max(0) as u64).div_ceil(step.max(1) as u64).min(MAX_BUCKETS as u64) as usize;
-    let mut accs: Vec<SeriesAccum> = wanted_names
+    let accs: Vec<SeriesAccum> = wanted_names
         .iter()
         .map(|n| {
             let mut a = SeriesAccum::new(n.clone(), &cfg.thresholds);
@@ -741,144 +789,59 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
             a
         })
         .collect();
-    let cpu_idx = wanted_names.iter().position(|n| n == "cpu");
-    let hourly_idxs: [Option<usize>; 3] = std::array::from_fn(|k| wanted_names.iter().position(|n| n == HOURLY[k]));
-    let agent_idxs: [Option<usize>; 6] = std::array::from_fn(|k| query_names.iter().position(|&n| n == AGENT_SERIES[k]));
     let energy_idxs: Vec<usize> = energy_inputs.iter().filter_map(|e| query_names.iter().position(|&n| n == e)).collect();
     let wall_plan = (!energy_idxs.is_empty()).then(|| energy::WallPlan::new(&all_names, |nm| query_names.iter().position(|&q| q == nm), params));
+    let mut acc = SummaryAcc {
+        accs,
+        cpu_idx: wanted_names.iter().position(|n| n == "cpu"),
+        cpu_n: 0.0,
+        nb_total: 0,
+        hourly_idxs: std::array::from_fn(|k| wanted_names.iter().position(|n| n == HOURLY[k])),
+        hour_sums: [[(0.0, 0.0); 24]; 3],
+        agent_idxs: has_agents.then(|| std::array::from_fn(|k| query_names.iter().position(|&n| n == AGENT_SERIES[k]))),
+        ag_totals: [0.0; 6],
+        energy: EnergyAcc { ws: Vec::with_capacity(if wall_plan.is_some() { est_nb } else { 0 }), ..EnergyAcc::default() },
+        wall_plan,
+        energy_idxs,
+        interval,
+        step,
+        hour_of: &hour_of,
+    };
 
     let mut tier = String::new();
-    let mut nb_total = 0u64;
-    let mut cpu_n = 0.0f64;
-    let mut hour_sums = [[(0.0f64, 0.0f64); 24]; 3];
-    let mut ag_totals = [0.0f64; 6];
-    let mut es = EnergyStats::default();
-    let mut joules = 0.0f64;
-    let mut ws: Vec<f64> = Vec::with_capacity(if wall_plan.is_some() { est_nb } else { 0 });
-
     let sliced = if !src.is_remote() {
         // Keep the reusable QueryResult L3-resident (~4-10 MB) and skip RFrame/Bucket conversion.
         let max_slice = (327_680 / query_names.len().max(1)).clamp(256, 4096);
         tier = query_local_sliced(&src, &query_names, start, now, step, max_slice, |res| {
-            nb_total += res.nb as u64;
-            let f_start = res.start;
-            let f_step = res.step;
-            for (si, acc) in accs.iter_mut().enumerate() {
-                acc.feed_aggs(&res.series[si]);
-            }
-            if let Some(ci) = cpu_idx {
-                cpu_n += res.series[ci]
-                    .aggs
-                    .iter()
-                    .filter(|a| a.n > 0)
-                    .fold(0.0, |acc, a| acc + a.n.min(i32::MAX as i64) as f64);
-            }
-            if f_step > 0 && f_step <= 3600 {
-                for (k, idx) in hourly_idxs.iter().enumerate() {
-                    if let Some(si) = idx {
-                        feed_by_hour_aggs(&mut hour_sums[k], &res.series[*si], f_start, f_step, &hour_of);
-                    }
-                }
-            }
-            if has_agents {
-                for (k, idx) in agent_idxs.iter().enumerate() {
-                    if let Some(si) = idx {
-                        ag_totals[k] += agent_aggs_total(&res.series[*si], k, interval);
-                    }
-                }
-            }
-            if let Some(plan) = &wall_plan {
-                for i in 0..res.nb {
-                    let Some(wl) = plan.eval(|idx| {
-                        let sr = &res.series[idx];
-                        let a = &sr.aggs[i];
-                        (a.n > 0).then(|| agg_avg_i32(a) as f64 / sr.scale.max(1) as f64)
-                    }) else {
-                        continue;
-                    };
-                    let n = energy_idxs.iter().map(|&idx| res.series[idx].aggs[i].n.min(i32::MAX as i64) as i32).max().unwrap_or(0);
-                    if n <= 0 {
-                        continue;
-                    }
-                    es.method = Some(wl.method);
-                    let covered = (n as f64 * interval as f64).min(step as f64);
-                    joules += wl.w * covered;
-                    es.covered_s += covered;
-                    ws.push(wl.w);
-                }
-            }
+            acc.feed(&res.series, res.start, res.step, res.nb);
             Ok(())
         })?;
         true
     } else {
         query_time_sliced(&mut src, &query_names, start, now, step, |f| {
+            acc.feed(&f.series, f.start, f.step, f.nb as usize);
             tier = f.tier;
-            nb_total += f.nb as u64;
-            let f_start = f.start;
-            let f_step = f.step;
-            for (si, acc) in accs.iter_mut().enumerate() {
-                acc.feed(&f.series[si]);
-            }
-            if let Some(ci) = cpu_idx {
-                cpu_n += f.series[ci].b.iter().filter(|b| b.n > 0).fold(0.0, |acc, b| acc + b.n as f64);
-            }
-            if f_step > 0 && f_step <= 3600 {
-                for (k, idx) in hourly_idxs.iter().enumerate() {
-                    if let Some(si) = idx {
-                        feed_by_hour(&mut hour_sums[k], &f.series[*si], f_start, f_step, &hour_of);
-                    }
-                }
-            }
-            if has_agents {
-                for (k, idx) in agent_idxs.iter().enumerate() {
-                    if let Some(si) = idx {
-                        ag_totals[k] += agent_series_total(&f.series[*si], k, interval);
-                    }
-                }
-            }
-            if let Some(plan) = &wall_plan {
-                for i in 0..f.nb as usize {
-                    let Some(wl) = plan.eval(|idx| bucket_avg(&f.series[idx], i)) else { continue };
-                    let n = energy_idxs.iter().map(|&idx| f.series[idx].b[i].n).max().unwrap_or(0);
-                    if n <= 0 {
-                        continue;
-                    }
-                    es.method = Some(wl.method);
-                    let covered = (n as f64 * interval as f64).min(step as f64);
-                    joules += wl.w * covered;
-                    es.covered_s += covered;
-                    ws.push(wl.w);
-                }
-            }
             Ok(())
         })?
     };
 
     let (stats, coverage, hours, es) = if sliced {
-        let stats: Vec<Stats> = accs.into_iter().filter_map(SeriesAccum::finish).collect();
-        let coverage = if cpu_idx.is_some() {
+        let stats: Vec<Stats> = std::mem::take(&mut acc.accs).into_iter().filter_map(SeriesAccum::finish).collect();
+        let coverage = if acc.cpu_idx.is_some() {
             let per_bucket = step as f64 / interval.max(1) as f64;
-            100.0 * cpu_n / (per_bucket * nb_total as f64)
+            100.0 * acc.cpu_n / (per_bucket * acc.nb_total as f64)
         } else {
             0.0
         };
         let mut hours = Vec::new();
         if step > 0 && step <= 3600 {
-            for (k, idx) in hourly_idxs.iter().enumerate() {
+            for (k, idx) in acc.hourly_idxs.iter().enumerate() {
                 if idx.is_some() {
-                    hours.push((HOURLY[k], hour_sums[k].map(|(v, n)| (n > 0.0).then(|| v / n))));
+                    hours.push((HOURLY[k], acc.hour_sums[k].map(|(v, n)| (n > 0.0).then(|| v / n))));
                 }
             }
         }
-        es.kwh = joules / 3.6e6;
-        if es.covered_s > 0.0 {
-            es.avg_w = joules / es.covered_s;
-        }
-        if !ws.is_empty() {
-            let idx5 = percentile_idx(ws.len(), 0.05);
-            es.idle_w = Some(*ws.select_nth_unstable_by(idx5, f64::total_cmp).1);
-        }
-        (stats, coverage, hours, es)
+        (stats, coverage, hours, std::mem::take(&mut acc.energy).finish())
     } else {
         // Rare fallback: remote daemon query spanning across a retention boundary.
         let mut stats = Vec::with_capacity(wanted_count);
@@ -913,7 +876,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
                 if has_agents
                     && let Some(k) = AGENT_SERIES.iter().position(|a| *a == s.name)
                 {
-                    ag_totals[k] = agent_series_total(&s, k, interval);
+                    acc.ag_totals[k] = agent_series_total(&s, k, interval);
                 }
                 if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
                     energy_series[pos] = Some(s);
@@ -931,7 +894,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         let es = compute_energy_from(&ef, &all_names, params, interval, step);
         (stats, coverage, hours, es)
     };
-    let ag = has_agents.then_some(ag_totals);
+    let ag = has_agents.then_some(acc.ag_totals);
     let price = src.num("price_per_kwh");
     let cur = src.get("currency").unwrap_or("$").to_string();
     let mut o = String::new();
@@ -1279,7 +1242,7 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
 /// One line of the `jobs` table; numbers round as Zig's `{d:.1}` (ties away
 /// from zero on the shortest decimal), not as Rust's `{:.1}`.
 fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
-    let key = if r.key.is_empty() { "(none)" } else { truncate(&r.key, 30) };
+    let key = if r.key.is_empty() { "(none)" } else { sys::str_prefix(&r.key, 30) };
     let mem = format!(
         "{}/{}",
         sys::human_bytes(r.mem_peak.max(0.0)),
@@ -1298,18 +1261,6 @@ fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
         price.map_or("-".into(), |p| format!("{cur}{:.2}", crate::sys::zf(r.wh / 1000.0 * p))),
         if r.live > 0 { "  (running)" } else { "" }
     );
-}
-
-/// At most `n` bytes, cut at a char boundary.
-fn truncate(s: &str, n: usize) -> &str {
-    if s.len() <= n {
-        return s;
-    }
-    let mut i = n;
-    while !s.is_char_boundary(i) {
-        i -= 1;
-    }
-    &s[..i]
 }
 
 // ---------------------------------------------------------------- export
@@ -1450,6 +1401,29 @@ fn push_4d(out: &mut Vec<u8>, v: i32) {
     out.push(b'0' + ((u / 100) % 10) as u8);
     out.push(b'0' + ((u / 10) % 10) as u8);
     out.push(b'0' + (u % 10) as u8);
+}
+
+/// Copy a slice's bucket averages into `slab` (series-major, `snb` per
+/// series; `proto::NONE` without data) and their scales into `scales`;
+/// `has_row[i]` is set when one of the first `n_export` series has data.
+fn fill_slab<S: Buckets>(series: &[S], snb: usize, n_export: usize, slab: &mut Vec<i32>, scales: &mut [u32], has_row: &mut Vec<u8>) {
+    slab.resize(series.len() * snb, proto::NONE);
+    has_row.clear();
+    has_row.resize(snb, 0);
+    for (si, s) in series.iter().enumerate() {
+        scales[si] = s.scale();
+        let dst = &mut slab[si * snb..(si + 1) * snb];
+        for (i, d) in dst.iter_mut().enumerate().take(s.nb()) {
+            if s.n(i) > 0 {
+                *d = s.avg_max(i).0;
+                if si < n_export {
+                    has_row[i] = 1;
+                }
+            } else {
+                *d = proto::NONE;
+            }
+        }
+    }
 }
 
 pub fn export_csv(
@@ -1610,27 +1584,7 @@ pub fn export_csv(
                 if snb == 0 || n_export == 0 {
                     return Ok(());
                 }
-                slab.resize(res.series.len() * snb, proto::NONE);
-                has_row.clear();
-                has_row.resize(snb, 0);
-                for (si, sr) in res.series.iter().enumerate() {
-                    scales[si] = sr.scale.max(1);
-                    let dst = &mut slab[si * snb..(si + 1) * snb];
-                    if si < n_export {
-                        for (i, (d, a)) in dst.iter_mut().zip(&sr.aggs).enumerate() {
-                            if a.n > 0 {
-                                *d = agg_avg_i32(a);
-                                has_row[i] = 1;
-                            } else {
-                                *d = proto::NONE;
-                            }
-                        }
-                    } else {
-                        for (d, a) in dst.iter_mut().zip(&sr.aggs) {
-                            *d = if a.n > 0 { agg_avg_i32(a) } else { proto::NONE };
-                        }
-                    }
-                }
+                fill_slab(&res.series, snb, n_export, &mut slab, &mut scales, &mut has_row);
                 emit_slab(&mut so, &mut out, &mut write_ts, &slab, &scales, &has_row, res.start, res.step as i64, snb)
             })?;
             true
@@ -1640,27 +1594,7 @@ pub fn export_csv(
                 if snb == 0 || n_export == 0 {
                     return Ok(());
                 }
-                slab.resize(f.series.len() * snb, proto::NONE);
-                has_row.clear();
-                has_row.resize(snb, 0);
-                for (si, s) in f.series.iter().enumerate() {
-                    scales[si] = s.scale.max(1);
-                    let dst = &mut slab[si * snb..(si + 1) * snb];
-                    if si < n_export {
-                        for (i, (d, bk)) in dst.iter_mut().zip(&s.b).enumerate() {
-                            if bk.n > 0 {
-                                *d = bk.avg;
-                                has_row[i] = 1;
-                            } else {
-                                *d = proto::NONE;
-                            }
-                        }
-                    } else {
-                        for (d, bk) in dst.iter_mut().zip(&s.b) {
-                            *d = if bk.n > 0 { bk.avg } else { proto::NONE };
-                        }
-                    }
-                }
+                fill_slab(&f.series, snb, n_export, &mut slab, &mut scales, &mut has_row);
                 emit_slab(&mut so, &mut out, &mut write_ts, &slab, &scales, &has_row, f.start, f.step as i64, snb)
             })?
         };
@@ -1751,7 +1685,7 @@ mod tests {
         assert_eq!(dur(65.0), "1m05s");
         assert_eq!(dur(7200.0), "2h00m");
         assert_eq!(dur(3.0 * 86400.0), "3d00h");
-        assert_eq!(truncate("héllo", 2), "h");
+        assert_eq!(sys::str_prefix("héllo", 2), "h");
     }
     #[test]
     fn remote_interval_and_huge_spans_saturate() {

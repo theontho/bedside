@@ -115,7 +115,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
     let v = json::parse(&text).map_err(|_| io::Error::from(crate::codec::Corrupt))?;
     let now = v.num_of("t").unwrap_or(sys::now() as f64) as i64;
     let details = matches!(v.get("details"), Some(Value::Bool(true))) && privacy == 0;
-    let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]).to_vec();
+    let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]);
     let mut o = String::new();
     if live {
         let _ = writeln!(o, "{}  ·  live agent sessions\n", if privacy >= 1 { "host" } else { src.label.as_str() });
@@ -125,7 +125,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
             return write_out(&o);
         }
         let _ = writeln!(o, "{:<8} {:<8} {:<28} {:<16} {:>6} {:>6} {:>7} {:>8} {:>8} {:>8} {:>7}", "kind", "state", "repo", "model", "age", "cpu%", "rss", "tok/min", "tokens", "cost", "pid");
-        for r in &rows {
+        for r in rows {
             let repo = if details { repo_label(r.str_of("repo"), r.str_of("worktree")) } else { "-".into() };
             let start = r.num_of("start").unwrap_or(0.0) as i64;
             let pid = r.num_of("pid").unwrap_or(0.0) as i64;
@@ -169,8 +169,8 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
             "day" => d.str_of("day").to_string(),
             _ => d.str_of("kind").to_string(),
         };
-        add(groups.entry(key).or_default(), &d);
-        add(&mut total, &d);
+        add(groups.entry(key).or_default(), d);
+        add(&mut total, d);
     }
     if groups.is_empty() {
         o.push_str("no agent usage recorded in this period\n");
