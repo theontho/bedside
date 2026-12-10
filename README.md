@@ -806,7 +806,8 @@ Measured on the machines it was developed on (details in
   eleven implementations, and why Rust was kept.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): post-shootout optimization
   benchmarks and the 3-host `bedside` vs `btop` comparison.
-- [parity/REPORT.md](parity/REPORT.md): the parity harness and its results.
+- [docs/PARITY.md](docs/PARITY.md): the parity audit of the implementations
+  against Zig, from the shootout (historical).
 
 ## Other implementations
 
@@ -823,10 +824,6 @@ socket, so it can run beside bedside.
 In the shootout documents and the parity report, written before the
 rename, "vitals-rs" (the Rust port) is today's `bedside`, and "vitals (Zig)"
 there is today's `vitals-zig`.
-
-`parity/run.sh` compares any set of implementations against the first one,
-by default `bedside` against Zig, C, Odin, Nim and Swift, each taken from
-PATH or else from its build directory under testlangs/.
 
 The shootout tools in tools/ and tools/shootout/ ran every implementation
 installed side by side as `vitals-<impl>` with its own service; they still

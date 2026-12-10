@@ -343,7 +343,7 @@ After the catch-up to `main` (process and sensors boxes, mouse, pages),
 `--dump` was compared against a fake daemon that also answers the process
 and sensor requests: 434 of 434 cases identical on the mac and 3108 of
 3162 on gpu-box, where the 54 differences are Zig bug 17 (a race
-in fleet duplicate detection). See parity/REPORT.md, "Rust catch-up".
+in fleet duplicate detection). See [PARITY.md](PARITY.md), "Rust catch-up".
 
 Two things had to change to get there:
 
