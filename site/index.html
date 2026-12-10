@@ -3,24 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bedside: native system monitor &amp; 11-language shootout</title>
-<meta name="description" content="A lightweight native system monitor for Linux, macOS and Windows with a 1-second daemon, local time-series store, and fleet TUI, built in eleven languages and benchmarked side by side.">
+<title>bedside: native system monitor for Linux, macOS and Windows</title>
+<meta name="description" content="A lightweight native system monitor for Linux, macOS and Windows with a 1-second daemon, local time-series store, and fleet TUI in one small Rust binary.">
 <link rel="canonical" href="https://theontho.github.io/bedside/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="bedside">
 <meta property="og:url" content="https://theontho.github.io/bedside/">
-<meta property="og:title" content="bedside: native system monitor in 11 languages">
+<meta property="og:title" content="bedside: native system monitor for Linux, macOS and Windows">
 <meta property="og:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, implemented in Zig, Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript and benchmarked side by side.">
 <meta property="og:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 11-language shootout metrics">
+<meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="bedside: native system monitor in 11 languages">
-<meta name="twitter:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, benchmarked across 11 languages.">
+<meta name="twitter:title" content="bedside: native system monitor for Linux, macOS and Windows">
+<meta name="twitter:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, in one small Rust binary.">
 <meta name="twitter:image" content="https://theontho.github.io/bedside/img/og-card.png">
-<meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 11-language shootout metrics">
+<meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels">
 <meta name="theme-color" content="#111419">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="img/bedside.svg" type="image/svg+xml">
@@ -57,10 +57,10 @@
   </figure>
 
   <div class="stats" role="list">
-    <div class="stat" role="listitem"><div class="n">0.09-0.18%</div><div class="l">idle daemon CPU (share of one core)</div></div>
-    <div class="stat" role="listitem"><div class="n">6-15 MB</div><div class="l">daemon resident memory</div></div>
-    <div class="stat" role="listitem"><div class="n">25-55 ms</div><div class="l">TUI startup to first paint</div></div>
-    <div class="stat" role="listitem"><div class="n">11 ports</div><div class="l">one disk format, wire protocol, CLI &amp; TUI</div></div>
+    <div class="stat" role="listitem"><div class="n">0.06-0.25%</div><div class="l">idle daemon CPU (share of one core)</div></div>
+    <div class="stat" role="listitem"><div class="n">8-38 MB</div><div class="l">daemon resident memory</div></div>
+    <div class="stat" role="listitem"><div class="n">16 ms</div><div class="l">TUI start to its first full frame</div></div>
+    <div class="stat" role="listitem"><div class="n">1 binary</div><div class="l">daemon, TUI &amp; CLI on Linux, macOS &amp; Windows</div></div>
   </div>
 </header>
 
@@ -125,7 +125,7 @@ bedside fsck                   # verify every chunk CRC and decode</code></pre>
 </section>
 
 <section id="shootout" aria-labelledby="shootout-h">
-  <h2 id="shootout-h">The 11-language shootout</h2>
+  <h2 id="shootout-h">How Rust was chosen: an 11-language experiment</h2>
   <p>bedside started in Zig and was ported byte-for-byte to Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript (Bun), sharing one disk format and wire protocol. All eleven were benchmarked side by side on 7 December 2026 across a Mac (M1 Pro), a Linux GPU workstation, and a Linux NAS to pick one permanent codebase. Rust was chosen: it is now <code>bedside</code> at the root of the repository, and the other ten are a frozen comparison set in <a href="https://github.com/theontho/bedside/tree/main/testlangs">testlangs/</a>. The Rust row here is today’s <code>bedside</code>.</p>
 
   <div class="verdict">
