@@ -571,6 +571,27 @@ pub fn human_bytes(n: f64) -> String {
     if i == 0 { format!("{v:.0} B", v = zf(v)) } else { format!("{v:.1} {}", units[i], v = zf(v)) }
 }
 
+/// A duration for tables: "1m05s" (or "1m" without `secs`) under an hour,
+/// "2h05m" under `days_from` seconds, else "3d02h".
+pub struct Dur {
+    pub s: u64,
+    pub secs: bool,
+    pub days_from: u64,
+}
+
+impl std::fmt::Display for Dur {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let s = self.s;
+        if s < 3600 {
+            if self.secs { write!(f, "{}m{:02}s", s / 60, s % 60) } else { write!(f, "{}m", s / 60) }
+        } else if s < self.days_from {
+            write!(f, "{}h{:02}m", s / 3600, s % 3600 / 60)
+        } else {
+            write!(f, "{}d{:02}h", s / 86400, s % 86400 / 3600)
+        }
+    }
+}
+
 /// Fast non-cryptographic hasher seeded once per process (DoS-resistant, ~4-6x
 /// faster than SipHash on short ASCII metric names and integer pid keys).
 #[derive(Clone, Copy)]

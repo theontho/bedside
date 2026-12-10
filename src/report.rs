@@ -1113,15 +1113,9 @@ struct JobRow {
     last_end: f64,
 }
 
+/// Hours up to two days ("47h59m"), then days.
 fn dur(s: f64) -> String {
-    let s = s.max(0.0) as u64;
-    if s < 3600 {
-        format!("{}m{:02}s", s / 60, s % 60)
-    } else if s < 86400 * 2 {
-        format!("{}h{:02}m", s / 3600, s % 3600 / 60)
-    } else {
-        format!("{}d{:02}h", s / 86400, s % 86400 / 3600)
-    }
+    sys::Dur { s: s.max(0.0) as u64, secs: true, days_from: 2 * 86400 }.to_string()
 }
 
 pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&str>, as_json: bool) -> io::Result<()> {
@@ -1684,6 +1678,7 @@ mod tests {
     fn durations_and_truncate() {
         assert_eq!(dur(65.0), "1m05s");
         assert_eq!(dur(7200.0), "2h00m");
+        assert_eq!(dur(90000.0), "25h00m");
         assert_eq!(dur(3.0 * 86400.0), "3d00h");
         assert_eq!(sys::str_prefix("héllo", 2), "h");
     }
