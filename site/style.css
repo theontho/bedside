@@ -367,3 +367,21 @@ footer .inner { max-width: 1160px; margin: 0 auto; }
 @media (forced-colors: active) {
   svg.bars rect.bar { stroke: CanvasText; stroke-width: 1; }
 }
+
+/* Copy buttons on install commands (copy.js) */
+.copy-wrap { position: relative; }
+pre.copyable { padding-right: 4.75rem; }
+.copy-btn {
+  position: absolute; top: 0.5rem; right: 0.5rem;
+  font: 600 0.78rem/1.4 var(--sans);
+  padding: 0.15rem 0.55rem;
+  color: var(--text-2); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px;
+  cursor: pointer;
+}
+.copy-btn:hover { color: var(--text); border-color: var(--text-3); }
+@media print { .copy-btn { display: none; } }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+}
