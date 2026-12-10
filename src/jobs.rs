@@ -73,11 +73,7 @@ mod s {
 /// (at a char boundary) so summaries match.
 const STR_MAX: usize = 96;
 fn short(s: &str) -> String {
-    let mut n = s.len().min(STR_MAX);
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    s[..n].to_string()
+    sys::str_prefix(s, STR_MAX).to_string()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1370,20 +1366,34 @@ impl RusageReader {
         None
     }
 
+    /// Mach absolute time units -> ns: (numerator, denominator).
+    #[cfg(target_os = "macos")]
+    pub(crate) fn timebase(&self) -> (u64, u64) {
+        (self.tb_num, self.tb_den)
+    }
+
+    /// proc_pid_rusage of `pid` into `ri`: v6 (Some(true)), else v4 (macOS
+    /// before 14 has no v6; v4 lacks ri_energy_nj). Once v6 worked, a
+    /// failure means no access: no second call. None: not readable.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn raw(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<bool> {
+        use crate::collect::darwin as d;
+        // SAFETY: ri is larger than any SDK's rusage_info_v6.
+        if unsafe { d::proc_pid_rusage(pid, 6, ri) } == 0 {
+            self.v6_ok = true;
+            return Some(true);
+        }
+        // SAFETY: as above.
+        if self.v6_ok || unsafe { d::proc_pid_rusage(pid, 4, ri) } != 0 {
+            return None;
+        }
+        Some(false)
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn read(&mut self, pid: i32) -> Option<Usage> {
-        use crate::collect::darwin as d;
-        let mut ri = d::RusageV6 { uuid: [0; 16], f: [0; 80] };
-        let mut v6 = true;
-        if unsafe { d::proc_pid_rusage(pid, 6, &mut ri) } != 0 {
-            v6 = false;
-            if self.v6_ok || unsafe { d::proc_pid_rusage(pid, 4, &mut ri) } != 0 {
-                return None;
-            }
-        }
-        if v6 {
-            self.v6_ok = true;
-        }
+        let mut ri = crate::collect::darwin::RusageV6 { uuid: [0; 16], f: [0; 80] };
+        let v6 = self.raw(pid, &mut ri)?;
         let f = &ri.f;
         let ns = |x: u64| x.saturating_mul(self.tb_num) / self.tb_den;
         Some(Usage {
@@ -1412,39 +1422,9 @@ fn cached_job_of_pid(jobs: &[Job], cache: &mut Vec<(u32, Option<usize>)>, pid: u
 
 #[cfg(target_os = "linux")]
 fn job_of_pid(jobs: &[Job], pid: u32) -> Option<usize> {
-    let mut path = [0u8; 40];
-    let mut n = 0;
-    path[..6].copy_from_slice(b"/proc/");
-    n += 6;
-    let mut tmp = [0u8; 10];
-    let mut v = pid;
-    let mut d = 0;
-    loop {
-        tmp[d] = b'0' + (v % 10) as u8;
-        v /= 10;
-        d += 1;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in (0..d).rev() {
-        path[n] = tmp[i];
-        n += 1;
-    }
-    path[n..n + 8].copy_from_slice(b"/cgroup\0");
-    // SAFETY: path is NUL-terminated.
-    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return None;
-    }
     let mut buf = [0u8; 512];
-    // SAFETY: buf is writable for its length; fd is open and closed below.
-    let k = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    unsafe { libc::close(fd) };
-    if k <= 0 {
-        return None;
-    }
-    let text = std::str::from_utf8(&buf[..k as usize]).ok()?;
+    let k = crate::procs::read_proc(i32::try_from(pid).ok()?, b"/cgroup", &mut buf)?;
+    let text = std::str::from_utf8(&buf[..k]).ok()?;
     let cg = parse::cgroup_v2_path(text)?;
     jobs.iter().position(|j| j.alive && cg.contains(j.unit.as_str()))
 }
@@ -1796,14 +1776,7 @@ pub fn month_name(ts: i64) -> String {
 
 /// Unix time of the first second of month `m` (1-12) of year `y`, UTC.
 fn month_start(y: i32, m: i32) -> i64 {
-    // days from civil (Howard Hinnant)
-    let yy = if m <= 2 { y as i64 - 1 } else { y as i64 };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let mp = (m as i64 + 9).rem_euclid(12);
-    let doy = (153 * mp + 2) / 5;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146097 + doe - 719468) * 86400
+    crate::agents::parse::days_from_civil(y as i64, m as i64, 1) * 86400
 }
 
 /// Append summary objects (comma-separated) of jobs that ended at or after `since`.
