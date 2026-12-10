@@ -1774,15 +1774,7 @@ const MAX_MONTH_TS: i64 = 253_402_300_799;
 
 /// "YYYY-MM" (UTC) of a timestamp.
 pub fn month_name(ts: i64) -> String {
-    // civil from days (Howard Hinnant)
-    let z = ts.clamp(0, MAX_MONTH_TS) / 86400 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    let (y, m, _) = crate::agents::parse::civil_from_days(ts.clamp(0, MAX_MONTH_TS) / 86400);
     format!("{y:04}-{m:02}")
 }
 
