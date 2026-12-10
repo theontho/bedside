@@ -90,7 +90,7 @@ every 30 s):
   per-process VRAM and SM use.
 - AMD GPUs and APUs from `gpu_metrics`, including the APU CPU/SoC/GFX power
   split.
-- CPU package power from RAPL, via the `vitals-rapl` helper.
+- CPU package power from RAPL, via the `bedside-rapl` helper.
 - Process count and coding-agent process counts.
 - Every hwmon sensor (temperatures, fans, voltages, currents, power) for the
   sensors box; chassis fans (`fan.N`), the hottest motherboard sensor
@@ -182,17 +182,18 @@ explains why.
 
 ### CPU power on Linux (optional)
 
-Since 2020 the RAPL energy counters are readable by root only. `vitals-rapl`
+Since 2020 the RAPL energy counters are readable by root only. `bedside-rapl`
 is a tiny helper: it opens the counters, drops every capability, sets
 `no_new_privs` and then only answers "read the counter" requests over a pipe
 (protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md#vitals-rapl-helper-protocol)).
-The helper is built from the Zig sources in testlangs/zig (Zig 0.17.1);
-install it once:
+The helper is built from the Zig sources in testlangs/zig (Zig 0.17.1),
+where it keeps its old name, `vitals-rapl`; install it once as
+`bedside-rapl`:
 
 ```sh
 cd testlangs/zig && zig build -Drelease
-sudo install -m 0755 zig-out/bin/vitals-rapl /usr/local/bin/vitals-rapl
-sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl
+sudo install -m 0755 zig-out/bin/vitals-rapl /usr/local/bin/bedside-rapl
+sudo setcap cap_dac_read_search=ep /usr/local/bin/bedside-rapl
 ```
 
 The daemon looks for the helper next to its own binary, then in

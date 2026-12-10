@@ -1113,7 +1113,7 @@ mod tests {
     /// and it samples locally instead of waiting on a dead connection.
     #[test]
     fn stalled_listener_refuses_after_a_short_queue() {
-        let dir = std::env::temp_dir().join(format!("vitals-backlog-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bedside-backlog-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("sock");
         let path = path.to_str().unwrap();

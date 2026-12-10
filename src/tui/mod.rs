@@ -744,7 +744,7 @@ pub(crate) fn power_of<'a>(info: &'a Info, look: Look) -> Power<'a> {
         (None, true) => {
             p.total = Some(gsum);
             p.label = "GPU only";
-            p.note = info.get("note.rapl").unwrap_or("CPU power: RAPL is root-only (install vitals-rapl)");
+            p.note = info.get("note.rapl").unwrap_or("CPU power: RAPL is root-only (install bedside-rapl)");
         }
         (Some(x), false) => {
             p.total = Some(x);
@@ -4074,7 +4074,7 @@ mod tests {
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
         // a daemon that accepts and never answers
-        let path = format!("/tmp/vitals-test-stall-{}.sock", std::process::id());
+        let path = format!("/tmp/bedside-test-stall-{}.sock", std::process::id());
         let _ = std::fs::remove_file(&path);
         let _l = std::os::unix::net::UnixListener::bind(&path).unwrap();
         st.hosts[0].addr = path.clone();
