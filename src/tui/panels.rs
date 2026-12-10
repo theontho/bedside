@@ -315,12 +315,6 @@ impl PanelState {
                 }
                 true
             }
-            b'v' => {
-                self.reverse = !self.reverse;
-                self.scroll = 0;
-                self.p_req_ns = 0;
-                true
-            }
             b'u' => {
                 self.sticky = !self.sticky;
                 true
@@ -737,19 +731,26 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(SORT_KEYS[i]));
             end -= w;
         }
-        // Tappable tree (`t`) and reverse (`v`) tags when room permits
-        for (k, on) in [(b'v', pv.reverse), (b't', pv.tree), (b'o', pv.scope_mine)] {
-            let kb = [k];
-            let ks = std::str::from_utf8(&kb).unwrap_or("?");
-            let segs: [Seg; 1] = [(ks, if on { btop::hi_st() } else { btop::inactive() })];
-            if end < left_end + btop::tag_width(&segs) + 1 {
+        // Tappable `tree` and `own` (scope) tags when room permits, lit
+        // like `Io` and `sync`; only the key letter when the name won't fit.
+        // (The order reverses with the active sort key, tapped again.)
+        for (name, on) in [("tree", pv.tree), ("own", pv.scope_mine)] {
+            let (ks, rest) = name.split_at(1);
+            let rest_st = if on { btop::title_st() } else { btop::inactive() };
+            let full: [Seg; 2] = [(ks, btop::hi_st()), (rest, rest_st)];
+            let short: [Seg; 1] = [(ks, if on { btop::hi_st() } else { btop::inactive() })];
+            let segs: &[Seg] = if end > left_end + btop::tag_width(&full) {
+                &full
+            } else if end > left_end + btop::tag_width(&short) {
+                &short
+            } else {
                 break;
-            }
-            let w = btop::tag_r(s, r, end, 0, col, &segs, false);
+            };
+            let w = btop::tag_r(s, r, end, 0, col, segs, false);
             if w == 0 {
                 break;
             }
-            st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(k));
+            st.hits.add(r.x + end - w, r.y, w, 1, Act::Key(ks.as_bytes()[0]));
             end -= w;
         }
     }
@@ -1205,9 +1206,9 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
     }
     if g.r.h > y {
         let hint = if d.local {
-            "X signal · K term · Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · v rev · u lazy · Space pause · % mem"
+            "X signal · K term · Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · u lazy · Space pause · % mem"
         } else {
-            "Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · v rev · u lazy · Space pause · % mem"
+            "Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · u lazy · Space pause · % mem"
         };
         g.text(s, 0, y, cut(hint, w), btop::gtext());
     }
@@ -1640,7 +1641,8 @@ mod tests {
         assert_eq!(st.build_view().len(), 1);
         assert!(st.on_esc()); // clears filter
         assert!(st.filter.is_empty());
-        assert!(st.on_key(b'v', &info)); // reverse
+        assert!(!st.on_key(b'v', &info)); // no longer a key
+        assert!(st.on_key(b'c', &info)); // the active sort key again: reverse
         assert_eq!(st.build_view()[0].row.pid, 102);
         assert!(st.on_key(b' ', &info)); // pause ignores new snapshots
         st.on_procs(b"sort=cpu\nkeys=cpu\nprocs=0\nwindow=2.00\n\n");

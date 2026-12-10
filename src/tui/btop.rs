@@ -278,7 +278,8 @@ fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan
     } else if !has_left {
         w
     } else {
-        (w * 36 / 100).clamp(24, w.saturating_sub(24))
+        // 40%: wide enough at 160 columns for every sort key and `own tree`
+        (w * 40 / 100).clamp(24, w.saturating_sub(24))
     };
     let lw = w - pw;
     if has_right {
