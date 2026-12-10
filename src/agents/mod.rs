@@ -27,6 +27,9 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use tail::Tail;
 
+/// The daemon does not track agents (no `agents=` info key).
+pub const MSG_OFF: &str = "agent tracking is off on this host (agents = false in its bedside config)";
+
 /// A log written to in this window keeps being stat'ed every pass.
 const HOT_SECS: i64 = 900;
 /// Other logs are stat'ed about once a minute (a resumed session).
@@ -257,7 +260,7 @@ fn usage_json(o: &mut String, u: &Usage) {
     let _ = write!(o, "\"in\":{},\"out\":{},\"cache_r\":{},\"cache_w\":{},\"reason\":{},\"tok\":{},\"cost\":", u.inp, u.out, u.cache_r, u.cache_w, u.reason, u.tokens());
     match u.cost {
         Some(c) => {
-            let _ = write!(o, "{:.4}", sys::zf(c));
+            let _ = write!(o, "{:.4}", c);
         }
         None => o.push_str("null"),
     }
@@ -1321,7 +1324,7 @@ impl Live {
         let _ = write!(o, ",\"start\":{},\"last\":{},\"subagents\":{},\"procs\":{},\"cpu\":", self.start, self.last, self.subs, self.nprocs);
         match self.cpu {
             Some(c) => {
-                let _ = write!(o, "{:.1}", sys::zf(c));
+                let _ = write!(o, "{:.1}", c);
             }
             None => o.push_str("null"),
         }
@@ -1352,7 +1355,7 @@ impl Live {
                 }
                 json::write_str(o, l);
             }
-            let _ = write!(o, "],\"jobs_cpu_h\":{:.3},\"jobs_mem_peak\":{}", sys::zf(self.jobs_cpu_h), self.jobs_mem_peak);
+            let _ = write!(o, "],\"jobs_cpu_h\":{:.3},\"jobs_mem_peak\":{}", self.jobs_cpu_h, self.jobs_mem_peak);
         }
         o.push('}');
     }
@@ -1365,7 +1368,7 @@ fn write_limits(out: &mut String, limits: &[(Kind, Limit)], now: i64) {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(out, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), sys::zf(l.used_pct), l.resets_at, l.ts);
+        let _ = write!(out, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), l.used_pct, l.resets_at, l.ts);
     }
     out.push(']');
 }

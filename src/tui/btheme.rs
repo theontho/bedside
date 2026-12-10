@@ -3,7 +3,9 @@
 //! btop's built-in palette (its values, recorded as data).
 //!
 //! `bedside import-btop` imports an existing `btop.conf` and its theme file
-//! into `config.toml` once; the TUI itself never opens btop's files.
+//! into `config.toml` once. With `follow_btop` (on by default under Omarchy,
+//! whose theme switcher drives btop) the TUI instead reads btop's own
+//! `btop.conf` and theme, and follows changes to them while it runs.
 use super::graph::{Grad, Symbol};
 use super::term::{self, Ink};
 use std::cell::{Cell, RefCell};
@@ -187,6 +189,9 @@ pub fn preset_of(t: &Theme) -> Option<&'static str> {
 /// Name shown in the options overlay: a preset name, "custom", or in
 /// auto mode which side of it the terminal picked.
 pub fn theme_name() -> &'static str {
+    if following() {
+        return "btop";
+    }
     if AUTO.with(|a| a.borrow().is_some()) {
         return if auto_light() { "auto (light)" } else { "auto (dark)" };
     }
@@ -196,6 +201,10 @@ pub fn theme_name() -> &'static str {
 /// Switch live to the next palette: auto, then each preset in order, then
 /// auto again (a custom palette goes to auto).
 pub fn next_preset() {
+    if following() {
+        // picking a palette by hand stops following btop's
+        set_follow(false);
+    }
     if AUTO.with(|a| a.borrow_mut().take()).is_some() {
         CUR.with(|c| c.set(PRESETS[0].1));
         return;
@@ -536,6 +545,17 @@ pub struct Opts {
     pub cpu_lower: CpuLower,   // cpu_graph_lower
     pub update_ms: u32,        // update_ms: 0 = auto (daemon interval), else ms
     pub proc_per_core: bool,   // proc_per_core: process CPU% of one core (true) or of all cores
+    pub follow_btop: Follow,   // follow_btop: btop's btop.conf and theme decide, live
+}
+
+/// `follow_btop`: whether btop's own config decides the options and palette.
+/// Auto (the default) follows it under Omarchy, which switches btop's theme
+/// with its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Follow {
+    Auto,
+    On,
+    Off,
 }
 
 pub const UPDATE_STEPS_MS: [u32; 6] = [0, 500, 1000, 2000, 5000, 10000];
@@ -556,6 +576,19 @@ pub fn update_ms_label(ms: u32) -> super::SBuf<16> {
         super::sf!(16, "{}s", ms / 1000)
     } else {
         super::sf!(16, "{:.1}s", ms as f64 / 1000.0)
+    }
+}
+
+/// The sample rate as the TUI gets it: the chosen `update_ms`, and the
+/// daemon's interval when that is slower (the TUI cannot draw new data
+/// faster than the daemon samples it).
+pub fn rate_label(ms: u32, interval_s: u32) -> super::SBuf<32> {
+    if ms == 0 {
+        super::sf!(32, "auto ({interval_s}s)")
+    } else if u64::from(ms) < u64::from(interval_s) * 1000 {
+        super::sf!(32, "{} (daemon {interval_s}s)", update_ms_label(ms))
+    } else {
+        super::sf!(32, "{}", update_ms_label(ms))
     }
 }
 
@@ -588,6 +621,7 @@ impl Default for Opts {
             cpu_lower: CpuLower::Auto,
             update_ms: 0,
             proc_per_core: true,
+            follow_btop: Follow::Auto,
         }
     }
 }
@@ -606,6 +640,34 @@ thread_local! {
     static LIGHT: Cell<bool> = const { Cell::new(false) };
     static OPTS: Cell<Opts> = Cell::new(Opts::default());
     static TEXT: RefCell<TextOpts> = const { RefCell::new(TextOpts { net_iface: String::new(), disks_filter: String::new(), custom_cpu_name: String::new() }) };
+    /// bedside's own options and palette, kept while btop's config is
+    /// followed so that saving and unfollowing use them (taken when
+    /// following starts; only edits made while following change it)
+    static BASE: RefCell<Own> = RefCell::new(Own { o: Opts::default(), to: TextOpts::default(), theme: DEFAULT_THEME, auto: None });
+    /// following btop's config: its directory, and the files' last state
+    static FOLLOWING: RefCell<Option<Followed>> = const { RefCell::new(None) };
+}
+
+/// bedside's own `[btop]` options, string options and palette
+#[derive(Clone)]
+struct Own {
+    o: Opts,
+    to: TextOpts,
+    theme: Theme,
+    auto: Option<Auto>,
+}
+
+impl Own {
+    /// The settings in use now (not following btop).
+    fn current() -> Own {
+        Own { o: opts(), to: text_opts(), theme: cur(), auto: AUTO.with(|a| a.borrow().clone()) }
+    }
+}
+
+struct Followed {
+    dir: String,
+    theme: Option<String>,
+    stamp: u64,
 }
 
 /// The theme in use (`apply_config` loads it from `config.toml`).
@@ -621,6 +683,18 @@ pub fn set_opts(o: Opts) {
     OPTS.with(|c| c.set(o));
     term::set_low_color(o.low_color);
     pick_auto(); // theme_background decides who paints the background
+}
+
+/// Change options by hand: `f` applies to the options in use and, while
+/// btop's config is followed, to bedside's own too, so the change is saved
+/// and kept after unfollowing (btop's other options are not copied over).
+pub fn update_opts(f: impl Fn(&mut Opts)) {
+    let mut o = opts();
+    f(&mut o);
+    if following() {
+        BASE.with(|b| f(&mut b.borrow_mut().o));
+    }
+    set_opts(o);
 }
 
 pub fn with_text<R>(f: impl FnOnce(&TextOpts) -> R) -> R {
@@ -693,6 +767,13 @@ pub fn apply_opt(o: &mut Opts, key: &str, val: &str) -> bool {
         "base_10_sizes" => o.base_10_sizes = yes,
         "vim_keys" => o.vim_keys = yes,
         "proc_per_core" => o.proc_per_core = yes,
+        "follow_btop" => {
+            o.follow_btop = match val.trim() {
+                "auto" | "Auto" => Follow::Auto,
+                _ if yes => Follow::On,
+                _ => Follow::Off,
+            }
+        }
         "graph_symbol" => {
             if let Some(sym) = Symbol::parse(val) {
                 o.graph_symbol = sym;
@@ -837,16 +918,32 @@ pub fn parse_conf_text(o: &mut Opts, to: &mut TextOpts, text: &str) -> (Option<S
 /// Apply `[btop]` options and `[theme]` colour entries from bedside' own
 /// `config.toml`. Never reads btop's files.
 pub fn apply_config(o: Opts, to: TextOpts, theme_entries: &[(String, String)]) {
-    OPTS.with(|c| c.set(o));
-    term::set_low_color(o.low_color);
-    TEXT.with(|c| *c.borrow_mut() = to);
-    let auto = resolve_auto(theme_entries);
-    let auto_on = auto.is_some();
-    AUTO.with(|a| *a.borrow_mut() = auto);
+    let own = Own { o, to, theme: resolve_theme(theme_entries), auto: resolve_auto(theme_entries) };
+    BASE.with(|b| *b.borrow_mut() = own.clone());
+    FOLLOWING.with(|f| *f.borrow_mut() = None);
+    let follow = match o.follow_btop {
+        Follow::On => true,
+        Follow::Off => false,
+        Follow::Auto => omarchy(),
+    };
+    if follow && let Some(dir) = btop_config_dir() {
+        if follow_btop_at(&dir) {
+            return;
+        }
+    }
+    apply_own(own);
+}
+
+fn apply_own(own: Own) {
+    OPTS.with(|c| c.set(own.o));
+    term::set_low_color(own.o.low_color);
+    TEXT.with(|c| *c.borrow_mut() = own.to);
+    let auto_on = own.auto.is_some();
+    AUTO.with(|a| *a.borrow_mut() = own.auto);
     if auto_on {
         pick_auto();
     } else {
-        CUR.with(|c| c.set(resolve_theme(theme_entries)));
+        CUR.with(|c| c.set(own.theme));
     }
 }
 
@@ -907,6 +1004,12 @@ pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>)
         let _ = writeln!(s, "custom_cpu_name = \"{}\"", escape_toml(&to.custom_cpu_name));
     }
     let _ = writeln!(s, "show_uptime = {}", o.uptime);
+    match o.follow_btop {
+        Follow::Auto => {}
+        f => {
+            let _ = writeln!(s, "follow_btop = {}", f == Follow::On);
+        }
+    }
     if o.update_ms > 0 {
         let _ = writeln!(s, "update_ms = {}", o.update_ms);
     }
@@ -1005,6 +1108,116 @@ fn btop_config_dir() -> Option<String> {
     crate::sys::getenv("HOME").map(|h| format!("{h}/.config/btop"))
 }
 
+/// A btop theme by `color_theme` value: a path, or a name looked up in each
+/// of `dirs`' `themes/` and then btop's installed themes. Its path and text.
+fn find_theme(name: &str, dirs: &[&str]) -> Option<(String, String)> {
+    if name.contains('/') {
+        return read_small(name).map(|t| (name.to_string(), t));
+    }
+    dirs.iter().copied().chain(["/usr/share/btop", "/usr/local/share/btop", "/opt/homebrew/share/btop"]).filter(|d| !d.is_empty()).find_map(|d| {
+        let p = format!("{d}/themes/{name}.theme");
+        read_small(&p).map(|t| (p, t))
+    })
+}
+
+/// Omarchy drives btop's theme from its own theme switcher.
+fn omarchy() -> bool {
+    let Some(home) = crate::sys::getenv("HOME").filter(|h| !h.is_empty()) else { return false };
+    [".local/state/omarchy/current/theme", ".config/omarchy/current/theme"].iter().any(|p| std::path::Path::new(&format!("{home}/{p}")).is_dir())
+}
+
+/// Whether btop's own config is being followed (`follow_btop`).
+pub fn following() -> bool {
+    FOLLOWING.with(|f| f.borrow().is_some())
+}
+
+/// Turn following btop's config on or off, from the options menu.
+pub fn set_follow(on: bool) {
+    set_follow_in(on, btop_config_dir().as_deref());
+}
+
+/// `set_follow`, with btop's config directory given.
+fn set_follow_in(on: bool, dir: Option<&str>) {
+    // starting to follow: what is in use now (edits since startup included)
+    // is what saving and unfollowing go back to
+    let mut own = if following() { BASE.with(|b| b.borrow().clone()) } else { Own::current() };
+    own.o.follow_btop = if on { Follow::On } else { Follow::Off };
+    BASE.with(|b| *b.borrow_mut() = own.clone());
+    FOLLOWING.with(|f| *f.borrow_mut() = None);
+    if on && let Some(dir) = dir && follow_btop_at(dir) {
+        return;
+    }
+    apply_own(own);
+}
+
+/// A cheap fingerprint of files: size, modification time and (on Unix) the
+/// inode, following links. Omarchy swaps the whole theme directory.
+fn stamp(paths: &[&str]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in paths {
+        match std::fs::metadata(p) {
+            Ok(m) => {
+                m.len().hash(&mut h);
+                m.modified().ok().hash(&mut h);
+                #[cfg(unix)]
+                std::os::unix::fs::MetadataExt::ino(&m).hash(&mut h);
+            }
+            Err(_) => 0u8.hash(&mut h),
+        }
+    }
+    h.finish()
+}
+
+/// Apply btop's `btop.conf` in `dir`, and the theme its `color_theme`
+/// names, over bedside's own options. False when there is no `btop.conf`.
+fn follow_btop_at(dir: &str) -> bool {
+    let conf = format!("{dir}/btop.conf");
+    let Some(text) = read_small(&conf) else { return false };
+    let Own { mut o, mut to, .. } = BASE.with(|b| b.borrow().clone());
+    let follow = o.follow_btop;
+    let (name, _) = parse_conf_text(&mut o, &mut to, &text);
+    o.follow_btop = follow;
+    let name = name.unwrap_or_default();
+    let mut theme = DEFAULT_THEME;
+    let mut theme_path = None;
+    if name.eq_ignore_ascii_case("TTY") {
+        o.low_color = true;
+    } else if !(name.is_empty() || name.eq_ignore_ascii_case("Default")) {
+        if let Some((p, t)) = find_theme(&name, &[dir]) {
+            parse_theme(&mut theme, &t);
+            theme_path = Some(p);
+        } else if let Some(t) = preset(&name) {
+            theme = t;
+        }
+    }
+    OPTS.with(|c| c.set(o));
+    term::set_low_color(o.low_color);
+    TEXT.with(|c| *c.borrow_mut() = to);
+    AUTO.with(|a| *a.borrow_mut() = None);
+    CUR.with(|c| c.set(theme));
+    let stamp = stamp(&[&conf, theme_path.as_deref().unwrap_or("")]);
+    FOLLOWING.with(|f| *f.borrow_mut() = Some(Followed { dir: dir.to_string(), theme: theme_path, stamp }));
+    true
+}
+
+/// While following btop's config, pick up a change to `btop.conf` or its
+/// theme (Omarchy switching themes): true when the palette or options were
+/// reloaded. Two `stat`s when nothing changed.
+pub fn poll_btop() -> bool {
+    let Some((dir, theme, old)) = FOLLOWING.with(|f| f.borrow().as_ref().map(|x| (x.dir.clone(), x.theme.clone(), x.stamp))) else { return false };
+    let conf = format!("{dir}/btop.conf");
+    if stamp(&[&conf, theme.as_deref().unwrap_or("")]) == old {
+        return false;
+    }
+    if !follow_btop_at(&dir) {
+        // btop.conf went away: back to bedside's own settings
+        FOLLOWING.with(|f| *f.borrow_mut() = None);
+        apply_own(BASE.with(|b| b.borrow().clone()));
+    }
+    true
+}
+
 /// `bedside import-btop [--from PATH] [--theme NAME|PATH] [--config PATH] [--dry-run]`:
 /// one-shot import of `btop.conf` and its resolved theme colours into bedside'
 /// own `config.toml`. Reports any unsupported btop.conf keys and skips them.
@@ -1031,18 +1244,7 @@ pub fn import_btop(from: Option<&str>, theme_over: Option<&str>, config_path: Op
         theme_src = String::from("TTY (16-color)");
     } else if !(name.is_empty() || name.eq_ignore_ascii_case("Default")) {
         let parent = std::path::Path::new(&src).parent().and_then(|p| p.to_str()).unwrap_or("");
-        let found = if name.contains('/') {
-            read_small(&name).map(|t| (name.clone(), t))
-        } else {
-            [parent, bdir.as_str(), "/usr/share/btop", "/usr/local/share/btop", "/opt/homebrew/share/btop"]
-                .iter()
-                .filter(|d| !d.is_empty())
-                .find_map(|d| {
-                    let p = format!("{d}/themes/{name}.theme");
-                    read_small(&p).map(|t| (p, t))
-                })
-        };
-        match found {
+        match find_theme(&name, &[parent, bdir.as_str()]) {
             Some((p, t)) => {
                 parse_theme(&mut theme, &t);
                 theme_src = p;
@@ -1090,6 +1292,14 @@ pub fn write_sections(dst: &std::path::Path, block: &str) -> io::Result<()> {
 
 /// Save the active `[btop]` options and `[theme]` colours to `config.toml`.
 pub fn save_current(dst: &std::path::Path) -> io::Result<()> {
+    if following() {
+        // btop's palette stays btop's: save bedside's own beside the flag
+        let block = BASE.with(|b| {
+            let own = &*b.borrow();
+            format_toml_auto(&own.o, &own.to, &own.theme, own.auto.as_ref())
+        });
+        return write_sections(dst, &block);
+    }
     let block = AUTO.with(|a| format_toml_auto(&opts(), &text_opts(), &cur(), a.borrow().as_ref()));
     write_sections(dst, &block)
 }
@@ -1348,5 +1558,101 @@ mod tests {
         assert_eq!(colorfgbg_light("0;15"), Some(true));
         assert_eq!(colorfgbg_light("0;default;7"), Some(true));
         assert_eq!(colorfgbg_light("x"), None);
+    }
+
+    #[test]
+    fn follows_btops_config_and_theme_switches() {
+        let d = crate::store::TmpDir::new("follow-btop");
+        let dir = d.0.to_str().unwrap();
+        std::fs::create_dir_all(d.0.join("themes")).unwrap();
+        std::fs::write(d.0.join("btop.conf"), "color_theme = \"current\"\nrounded_corners = False\nvim_keys = True\n").unwrap();
+        let theme = d.0.join("themes/current.theme");
+        std::fs::write(&theme, "theme[main_bg]=\"#2d353b\"\ntheme[cpu_box]=\"#d699b6\"\n").unwrap();
+        // bedside's own settings: a preset, and a key btop.conf leaves alone
+        let mut own = Opts { follow_btop: Follow::On, swap_disk: false, ..Opts::default() };
+        own.rounded = true;
+        let entries = vec![("preset".to_string(), "dusk".to_string())];
+        BASE.with(|b| *b.borrow_mut() = Own { o: own, to: TextOpts::default(), theme: resolve_theme(&entries), auto: None });
+        assert!(follow_btop_at(dir));
+        assert!(following());
+        assert_eq!(theme_name(), "btop");
+        assert_eq!(cur().main_bg, Ink::rgb(0x2d, 0x35, 0x3b));
+        let o = opts();
+        assert!(!o.rounded && o.vim_keys && !o.swap_disk && o.follow_btop == Follow::On);
+        assert!(!poll_btop(), "nothing changed");
+
+        // a theme switch: the file is replaced
+        std::fs::remove_file(&theme).unwrap();
+        std::fs::write(&theme, "theme[main_bg]=\"#282828\"\ntheme[cpu_box]=\"#fabd2f\"\ntheme[title]=\"#ebdbb2\"\n").unwrap();
+        assert!(poll_btop());
+        assert_eq!(cur().cpu_box, Ink::rgb(0xfa, 0xbd, 0x2f));
+        assert!(!poll_btop());
+
+        // saving keeps bedside's own palette and the flag, not btop's colours
+        let cfg = d.0.join("config.toml");
+        save_current(&cfg).unwrap();
+        let saved = std::fs::read_to_string(&cfg).unwrap();
+        assert!(saved.contains("follow_btop = true") && saved.contains("preset = \"dusk\""), "{saved}");
+        assert!(!saved.contains("#fabd2f"), "{saved}");
+
+        // btop.conf gone: back to bedside's own settings
+        std::fs::remove_file(d.0.join("btop.conf")).unwrap();
+        assert!(poll_btop());
+        assert!(!following());
+        assert_eq!(cur(), preset("dusk").unwrap());
+        assert!(opts().rounded);
+        std::fs::remove_dir_all(&d.0).unwrap();
+    }
+
+    /// Following starts from the settings in use (edits since startup
+    /// included); an option changed while following changes only that
+    /// option of bedside's own; unfollowing restores them.
+    #[test]
+    fn following_keeps_edits_made_before_and_during_it() {
+        let d = crate::store::TmpDir::new("follow-edits");
+        let dir = d.0.to_str().unwrap();
+        std::fs::write(d.0.join("btop.conf"), "rounded_corners = False\nvim_keys = True\n").unwrap();
+        apply_config(Opts { follow_btop: Follow::Off, rounded: true, vim_keys: false, low_color: false, ..Opts::default() }, TextOpts::default(), &[("preset".to_string(), "dusk".to_string())]);
+        // edits before following: a palette and an option
+        next_preset();
+        let picked = cur();
+        assert_ne!(picked, DUSK_THEME);
+        update_opts(|o| o.low_color = true);
+        set_follow_in(true, Some(dir));
+        assert!(following());
+        assert!(!opts().rounded && opts().vim_keys, "btop's options apply");
+        // an edit while following: only that option becomes bedside's own
+        update_opts(|o| o.single_graph = !o.single_graph);
+        let single = opts().single_graph;
+        set_follow_in(false, Some(dir));
+        assert!(!following());
+        let o = opts();
+        assert_eq!((o.rounded, o.vim_keys, o.low_color, o.single_graph), (true, false, true, single));
+        assert_eq!(cur(), picked, "the palette picked before following");
+        set_opts(Opts { low_color: false, ..o });
+        std::fs::remove_dir_all(&d.0).unwrap();
+    }
+
+    #[test]
+    fn follow_btop_setting_round_trips() {
+        let mut o = Opts::default();
+        assert_eq!(o.follow_btop, Follow::Auto);
+        assert!(!format_toml(&o, &TextOpts::default(), &DEFAULT_THEME).contains("follow_btop"));
+        assert!(apply_opt(&mut o, "follow_btop", "false"));
+        assert_eq!(o.follow_btop, Follow::Off);
+        assert!(format_toml(&o, &TextOpts::default(), &DEFAULT_THEME).contains("follow_btop = false"));
+        apply_opt(&mut o, "follow_btop", "true");
+        assert_eq!(o.follow_btop, Follow::On);
+        apply_opt(&mut o, "follow_btop", "auto");
+        assert_eq!(o.follow_btop, Follow::Auto);
+    }
+
+    #[test]
+    fn rate_label_names_a_slower_daemon() {
+        assert_eq!(&*rate_label(0, 2), "auto (2s)");
+        assert_eq!(&*rate_label(1000, 2), "1s (daemon 2s)");
+        assert_eq!(&*rate_label(500, 1), "0.5s (daemon 1s)");
+        assert_eq!(&*rate_label(2000, 2), "2s");
+        assert_eq!(&*rate_label(1000, 1), "1s");
     }
 }

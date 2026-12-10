@@ -1,6 +1,5 @@
 //! `bedside show [-n N]` and `bedside tail`: the latest samples as readable
-//! text, one line per sample, for a quick look when diagnosing (the format
-//! of host-telemetry's `show`, with bedside' series).
+//! text, one line per sample, for a quick look when diagnosing.
 //!
 //! Samples come through the daemon (the local socket, or `--host`), which
 //! includes the open hour; without a daemon from the chunk files and the
@@ -25,8 +24,6 @@ pub struct Cols {
     pub query: Vec<String>,
     disk_r: Vec<String>,
     disk_w: Vec<String>,
-    /// macOS disks imported from host-telemetry: reads and writes together
-    disk_io: Vec<String>,
     net_rx: Vec<String>,
     net_tx: Vec<String>,
     /// W, °C, % of the first GPU
@@ -38,7 +35,6 @@ pub struct Cols {
     idx_stall: Option<(usize, usize)>,
     idx_disk_r: Range<usize>,
     idx_disk_w: Range<usize>,
-    idx_disk_io: Range<usize>,
     idx_net_rx: Range<usize>,
     idx_net_tx: Range<usize>,
     idx_gpu: Option<[usize; 3]>,
@@ -97,7 +93,6 @@ impl Cols {
             query: Vec::new(),
             disk_r: pick(".r"),
             disk_w: pick(".w"),
-            disk_io: pick(".io"),
             net_rx: net(".rx"),
             net_tx: net(".tx"),
             gpu,
@@ -106,7 +101,6 @@ impl Cols {
             idx_stall: None,
             idx_disk_r: 0..0,
             idx_disk_w: 0..0,
-            idx_disk_io: 0..0,
             idx_net_rx: 0..0,
             idx_net_tx: 0..0,
             idx_gpu: None,
@@ -125,7 +119,6 @@ impl Cols {
         };
         c.idx_disk_r = push_range(&c.disk_r);
         c.idx_disk_w = push_range(&c.disk_w);
-        c.idx_disk_io = push_range(&c.disk_io);
         c.idx_net_rx = push_range(&c.net_rx);
         c.idx_net_tx = push_range(&c.net_tx);
         if let Some(g) = &c.gpu {
@@ -179,7 +172,6 @@ impl Cols {
         let stall = self.idx_stall.map(|(m, i)| (at(m), at(i)));
         let disk_r = sum_range(&self.idx_disk_r);
         let disk_w = sum_range(&self.idx_disk_w);
-        let disk_io = if !self.idx_disk_io.is_empty() { sum_range(&self.idx_disk_io) } else { None };
         let net_rx = sum_range(&self.idx_net_rx);
         let net_tx = sum_range(&self.idx_net_tx);
         let power = self.idx_power.and_then(at);
@@ -187,7 +179,7 @@ impl Cols {
         fn push_num(buf: &mut String, v: Option<f64>, d: usize) {
             match v {
                 Some(x) => {
-                    let _ = write!(buf, "{:.d$}", sys::zf(x));
+                    let _ = write!(buf, "{:.d$}", x);
                 }
                 None => buf.push('-'),
             }
@@ -250,14 +242,9 @@ impl Cols {
         push_col(out, 10, cell);
         // disk r/w MB/s
         cell.clear();
-        if disk_r.is_none() && disk_w.is_none() && !self.disk_io.is_empty() {
-            push_num(cell, disk_io.map(|k| k / 1024.0), 1);
-            cell.push_str("/-");
-        } else {
-            push_num(cell, disk_r.map(|k| k / 1024.0), 1);
-            cell.push('/');
-            push_num(cell, disk_w.map(|k| k / 1024.0), 1);
-        }
+        push_num(cell, disk_r.map(|k| k / 1024.0), 1);
+        cell.push('/');
+        push_num(cell, disk_w.map(|k| k / 1024.0), 1);
         push_col(out, 13, cell);
         // net rx/tx MB/s
         cell.clear();
@@ -506,7 +493,7 @@ mod tests {
         let t = 1_796_594_405;
         assert_eq!(
             c.row(t, &get),
-            format!("{}    46   100    3     30/12/3   7.3   20.0   0.5     12/240       1.5/2.0        3.0/0.1    71     88    312/66/98", hms(t))
+            format!("{}    46   100    3     30/12/3   7.2   20.0   0.5     12/240       1.5/2.0        3.0/0.1    71     88    312/66/98", hms(t))
         );
         // a sample where nothing but cpu was measured
         let only = |n: &str| (n == "cpu").then_some(1.0);
@@ -537,10 +524,6 @@ mod tests {
             _ => None,
         });
         assert!(row_pct.contains("        25% "), "{row_pct}");
-        // imported host-telemetry disks (reads and writes together)
-        let c = Cols::new(&names(&["cpu", "d.disk8.io"]), &|_| None);
-        let row = c.row(0, &|n| (n == "d.disk8.io").then_some(2048.0));
-        assert!(row.contains("2.0/-"), "{row}");
     }
 
     #[test]

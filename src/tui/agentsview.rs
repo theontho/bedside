@@ -5,7 +5,7 @@
 //! 2 s. Columns are dropped as the window narrows; at privacy 1 and above
 //! repositories and titles are not shown (and not asked for).
 use super::term::{Color, Screen, Style};
-use super::{BLOCKS, Mode, SBuf, Tracks, human, privacy, sf, ulen, zf};
+use super::{BLOCKS, Mode, SBuf, Tracks, human, privacy, sf, ulen};
 use crate::agents::report::{age, count, money, repo_label, short_model};
 use crate::json::{self, Value};
 use crate::proto::{self, Conn};
@@ -228,7 +228,7 @@ impl View {
     }
 
     /// `supported`: None while the host's info is unknown, Some(false) when
-    /// its daemon does not answer `g`.
+    /// its daemon does not track agents (no `agents=` key: `agents = false`).
     pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, supported: Option<bool>, zm: &Zoom<'_>) {
         let w = s.w;
         if w == 0 || s.h == 0 {
@@ -240,7 +240,7 @@ impl View {
         } else if supported.is_none() || (supported == Some(true) && !self.have) {
             Some("loading…")
         } else if supported == Some(false) {
-            Some("this daemon does not track coding agents (an older version, or agents = false)")
+            Some(crate::agents::MSG_OFF)
         } else {
             None
         };
@@ -375,9 +375,6 @@ impl View {
                         draw_spark_row(s, x + 1, y, *cw, kz, Style::fg(Color::Cyan));
                     } else if !r.spark.is_empty() {
                         draw_spark_row(s, x + 1, y, *cw, &r.spark, Style::fg(Color::Cyan));
-                    } else if r.tok_min > 0.0 {
-                        // older daemon without per-session spark: light up the last cell
-                        s.put(x + *cw, y, BLOCKS[4], Style::fg(Color::Cyan));
                     }
                     x += cw + 1;
                     continue;
@@ -386,16 +383,16 @@ impl View {
                     "state" => (sf!(32, "{}", r.state), st),
                     "tok/min" => (sf!(32, "{}", count(r.tok_min)), if r.tok_min > 0.0 { Style::fg(Color::Cyan) } else { Style::DIM }),
                     "tokens" => (sf!(32, "{}", count(r.tok)), Style::PLAIN),
-                    "cpu%" => (r.cpu.map_or(sf!(32, "-"), |c| sf!(32, "{:.0}", zf(c))), super::pct_color(r.cpu)),
+                    "cpu%" => (r.cpu.map_or(sf!(32, "-"), |c| sf!(32, "{:.0}", c)), super::pct_color(r.cpu)),
                     "cost" => (sf!(32, "{}", money(r.cost)), Style::fg(Color::Yellow)),
                     "jobs" => {
                         if r.jobs.is_empty() {
                             (sf!(32, "-"), Style::DIM)
                         } else {
                             let tag = if r.jobs.len() == 1 {
-                                sf!(32, "{} {:.1}h {}", r.jobs[0], zf(r.jobs_cpu_h), human(r.jobs_mem_peak, ""))
+                                sf!(32, "{} {:.1}h {}", r.jobs[0], r.jobs_cpu_h, human(r.jobs_mem_peak, ""))
                             } else {
-                                sf!(32, "{}j {:.1}h {}", r.jobs.len(), zf(r.jobs_cpu_h), human(r.jobs_mem_peak, ""))
+                                sf!(32, "{}j {:.1}h {}", r.jobs.len(), r.jobs_cpu_h, human(r.jobs_mem_peak, ""))
                             };
                             (tag, Style::fg(Color::Cyan))
                         }
@@ -421,7 +418,7 @@ impl View {
                 if y >= foot_y.saturating_sub(limit_lines) || y >= foot_y {
                     break;
                 }
-                let line = sf!(128, "{:<8}{:>8} tokens  {:>7} out  {:>8}  {:.0} sessions", t.kind, count(t.tok), count(t.out), money(t.cost), zf(t.sessions));
+                let line = sf!(128, "{:<8}{:>8} tokens  {:>7} out  {:>8}  {:.0} sessions", t.kind, count(t.tok), count(t.out), money(t.cost), t.sessions);
                 s.text(0, y, &line, Style::PLAIN, w);
                 y += 1;
             }
@@ -429,7 +426,7 @@ impl View {
         if !self.limits.is_empty() && y < foot_y {
             let mut x = s.text(0, y, "limits ", Style::DIM, w);
             for (name, pct) in &self.limits {
-                let t = sf!(48, "{name} {:.0}%  ", zf(*pct));
+                let t = sf!(48, "{name} {:.0}%  ", *pct);
                 x += s.text(x, y, &t, super::pct_color(Some(*pct)), w.saturating_sub(x));
             }
         }
@@ -527,7 +524,7 @@ mod tests {
         let mut s = Screen::default();
         s.resize(90, 6);
         View::default().draw(&mut s, "h", true, Some(false), &Zoom::default());
-        assert!(row(&s, 2).contains("does not track coding agents"));
+        assert!(row(&s, 2).contains("agent tracking is off on this host"));
         s.clear();
         View::default().draw(&mut s, "h", false, None, &Zoom::default());
         assert!(row(&s, 2).contains("need a daemon"));

@@ -1,5 +1,4 @@
 //! bedside: compact system stats daemon, columnar store and TUI.
-//! A Rust implementation of bedside (same on-disk format and wire protocol).
 mod agents;
 mod appenergy;
 mod auth;
@@ -9,7 +8,6 @@ mod config;
 mod daemon;
 mod db;
 mod energy;
-mod import;
 // the job tracker runs on Linux only (cgroup v2); elsewhere it is compiled for tests
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
@@ -55,9 +53,10 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
        bedside agents --live [--privacy 1]              running agent sessions
        bedside export --since 2h [--until T] [--step S] [--metrics a,b] --csv
        bedside fsck                                       verify stored chunks
+       bedside connect --stdio                            the local daemon's protocol on stdin/stdout,
+                                                       for clients over SSH (ssh HOST bedside connect --stdio)
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        bedside import-btop [--from PATH] [--theme NAME]   import btop.conf + theme into config.toml
-       bedside import-host-telemetry DIR                  import host-telemetry archives
        bedside service enable | disable | status | helper-plist [--dry-run]
                                                        run the daemon as a user service (opt-in)
        bedside macos-helper [--socket PATH] [--gid GID] optional read-only root helper (macOS)
@@ -93,7 +92,7 @@ const WITH_VALUE: [&str; 25] = [
     "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--log", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
     "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
 ];
-const FLAGS: [&str; 9] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live"];
+const FLAGS: [&str; 10] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio"];
 
 /// The positional words of `list` (command, then its arguments), skipping
 /// options and their values; Err(index) for an option that is not known.
@@ -172,7 +171,7 @@ fn main() {
     let mut cfg = match config::load(args.opt("--config")) {
         Ok(c) => c,
         Err(e) => {
-            elog!("config: {e}");
+            elog!("config {e}");
             exit(2);
         }
     };
@@ -215,7 +214,6 @@ fn main() {
                 exit(2);
             }
             // reported before anything is drawn, with the usage exit code
-            // (as C, Nim and Odin; Zig prints a raw error name, Z7)
             if let Some(sp) = spec
                 && tui::dump_size(sp).is_none()
             {
@@ -288,19 +286,17 @@ fn main() {
             args.opt("--metrics"),
             args.flag("--wall"),
         ),
-        "import-host-telemetry" => match pos.get(1) {
-            Some(d) => import::run(&cfg, d),
-            None => {
-                elog!("usage: bedside import-host-telemetry DIR [--data DIR]");
-                exit(2);
-            }
-        },
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),
         "bench-sample" => status::bench_sample(&args),
         "bench-jobs" => status::bench_jobs(&cfg, &args),
         "fuzz-chunks" => status::fuzz_chunks(&args),
         "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
+        "connect" if args.flag("--stdio") => proto::stdio_bridge(&cfg.socket),
+        "connect" => {
+            eprintln!("bedside: connect needs --stdio (the only transport so far)");
+            exit(2);
+        }
         "token" => auth::token_cmd(&cfg.tokens, &pos[1..]),
         "fsck" => match status::fsck(&cfg) {
             Ok(0) => Ok(()),
@@ -325,13 +321,13 @@ mod tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Regression (Zig 5b04630): `bedside --data D daemon` started the TUI.
+    /// Regression: `bedside --data D daemon` started the TUI.
     #[test]
     fn the_command_is_found_after_options() {
         assert_eq!(split_args(&v(&["--data", "D", "daemon"])).unwrap(), v(&["daemon"]));
         assert_eq!(split_args(&v(&["--config=X", "status"])).unwrap(), v(&["status"]));
-        assert_eq!(split_args(&v(&["import-host-telemetry", "--data", "D", "DIR"])).unwrap(), v(&["import-host-telemetry", "DIR"]));
-        assert_eq!(split_args(&v(&["--data", "D", "import-host-telemetry", "DIR"])).unwrap(), v(&["import-host-telemetry", "DIR"]));
+        assert_eq!(split_args(&v(&["recode", "--data", "D", "IN", "OUT"])).unwrap(), v(&["recode", "IN", "OUT"]));
+        assert_eq!(split_args(&v(&["--data", "D", "chunk-stats", "F"])).unwrap(), v(&["chunk-stats", "F"]));
         assert!(split_args(&v(&["--dump", "80x24", "--host", "h"])).unwrap().is_empty());
         assert_eq!(split_args(&v(&["status", "--nope"])), Err(1));
     }

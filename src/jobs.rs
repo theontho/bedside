@@ -31,8 +31,6 @@ pub const INTERVAL: u32 = 2;
 
 /// Job tracking is off in the daemon's config.
 pub const MSG_OFF: &str = "job tracking is off on this host (jobs = false in its bedside config)";
-/// The daemon predates job tracking on this OS (no `jobs` info key).
-pub const MSG_OLD: &str = "this host's bedside daemon does not track agent-coord jobs (an older version)";
 /// No agent-coord state on the host: agent-coord is optional.
 pub const MSG_NO_AGENT_COORD: &str = "agent-coord not found on this host (no state.json): no jobs to track";
 
@@ -795,7 +793,7 @@ impl Tracker {
             let _ = writeln!(
                 b,
                 "{} {} {:.3} {:.3} {:.3} {} {} {:.1} {} {:.1}",
-                j.unit, j.start, crate::sys::zf(j.e_cpu_j), crate::sys::zf(j.e_gpu_j), crate::sys::zf(j.cores_max), j.mem_peak, j.vram_peak, crate::sys::zf(j.sm_sum), j.sm_n, crate::sys::zf(j.gpu_active_s));
+                j.unit, j.start, j.e_cpu_j, j.e_gpu_j, j.cores_max, j.mem_peak, j.vram_peak, j.sm_sum, j.sm_n, j.gpu_active_s);
         }
         // unchanged (no live jobs, most of the time): no rewrite, which is
         // two F_FULLFSYNCs on macOS
@@ -1560,17 +1558,17 @@ fn common_json(b: &mut String, j: &Job, now: i64) {
     json::write_str(b, &j.lease.locks);
     kv(b, "start", format_args!("{}", j.start));
     kv(b, "wall", format_args!("{}", now - j.start));
-    kv(b, "res_cores", format_args!("{:.2}", crate::sys::zf(j.lease.cores)));
-    kv(b, "res_mem", format_args!("{:.0}", crate::sys::zf(j.lease.mem)));
+    kv(b, "res_cores", format_args!("{:.2}", j.lease.cores));
+    kv(b, "res_mem", format_args!("{:.0}", j.lease.mem));
     let base = j.cpu_base.unwrap_or(j.cpu);
     let user_s = j.cpu.user_us.saturating_sub(base.user_us) as f64 / 1e6;
     let sys_s = j.cpu.system_us.saturating_sub(base.system_us) as f64 / 1e6;
     // CPU time since the cgroup was created when we saw it from the start
     let total_user = j.cpu.user_us as f64 / 1e6;
     let total_sys = j.cpu.system_us as f64 / 1e6;
-    kv(b, "cpu_user_s", format_args!("{total_user:.1}", total_user = crate::sys::zf(total_user)));
-    kv(b, "cpu_sys_s", format_args!("{total_sys:.1}", total_sys = crate::sys::zf(total_sys)));
-    kv(b, "cpu_seen_s", format_args!("{:.1}", crate::sys::zf(user_s + sys_s)));
+    kv(b, "cpu_user_s", format_args!("{total_user:.1}"));
+    kv(b, "cpu_sys_s", format_args!("{total_sys:.1}"));
+    kv(b, "cpu_seen_s", format_args!("{:.1}", user_s + sys_s));
     let wall = (now - j.start).max(1) as f64;
     // without a grant time the cgroup may predate what we saw: use observed CPU only
     let avg = if j.lease.granted > 0.0 {
@@ -1578,11 +1576,11 @@ fn common_json(b: &mut String, j: &Job, now: i64) {
     } else {
         (user_s + sys_s) / (now - j.seen_start).max(1) as f64
     };
-    kv(b, "cores_avg", format_args!("{avg:.2}", avg = crate::sys::zf(avg)));
-    kv(b, "cores_p95", format_args!("{:.2}", crate::sys::zf(cores_p95(j))));
-    kv(b, "cores_max", format_args!("{:.2}", crate::sys::zf(j.cores_max)));
+    kv(b, "cores_avg", format_args!("{avg:.2}"));
+    kv(b, "cores_p95", format_args!("{:.2}", cores_p95(j)));
+    kv(b, "cores_max", format_args!("{:.2}", j.cores_max));
     kv(b, "mem_peak", format_args!("{}", j.mem_peak));
-    kv(b, "mem_avg", format_args!("{:.0}", crate::sys::zf(if j.mem_n > 0 { j.mem_sum / j.mem_n as f64 } else { 0.0 })));
+    kv(b, "mem_avg", format_args!("{:.0}", if j.mem_n > 0 { j.mem_sum / j.mem_n as f64 } else { 0.0 }));
     kv(b, "io_r", format_args!("{}", j.io[0]));
     kv(b, "io_w", format_args!("{}", j.io[1]));
     if j.tree.is_some() {
@@ -1591,16 +1589,16 @@ fn common_json(b: &mut String, j: &Job, now: i64) {
             kv(b, k, format_args!("null"));
         }
     } else {
-        kv(b, "psi_cpu_s", format_args!("{:.1}", crate::sys::zf(j.psi_us[0] as f64 / 1e6)));
-        kv(b, "psi_mem_s", format_args!("{:.1}", crate::sys::zf(j.psi_us[1] as f64 / 1e6)));
-        kv(b, "psi_io_s", format_args!("{:.1}", crate::sys::zf(j.psi_us[2] as f64 / 1e6)));
+        kv(b, "psi_cpu_s", format_args!("{:.1}", j.psi_us[0] as f64 / 1e6));
+        kv(b, "psi_mem_s", format_args!("{:.1}", j.psi_us[1] as f64 / 1e6));
+        kv(b, "psi_io_s", format_args!("{:.1}", j.psi_us[2] as f64 / 1e6));
         kv(b, "vram_peak", format_args!("{}", j.vram_peak));
-        kv(b, "sm_avg", format_args!("{:.1}", crate::sys::zf(if j.sm_n > 0 { j.sm_sum / j.sm_n as f64 } else { 0.0 })));
-        kv(b, "gpu_active_s", format_args!("{:.0}", crate::sys::zf(j.gpu_active_s)));
+        kv(b, "sm_avg", format_args!("{:.1}", if j.sm_n > 0 { j.sm_sum / j.sm_n as f64 } else { 0.0 }));
+        kv(b, "gpu_active_s", format_args!("{:.0}", j.gpu_active_s));
     }
-    kv(b, "e_cpu_wh", format_args!("{:.3}", crate::sys::zf(j.e_cpu_j / 3600.0)));
-    kv(b, "e_gpu_wh", format_args!("{:.3}", crate::sys::zf(j.e_gpu_j / 3600.0)));
-    kv(b, "e_wh", format_args!("{:.3}", crate::sys::zf((j.e_cpu_j + j.e_gpu_j) / 3600.0)));
+    kv(b, "e_cpu_wh", format_args!("{:.3}", j.e_cpu_j / 3600.0));
+    kv(b, "e_gpu_wh", format_args!("{:.3}", j.e_gpu_j / 3600.0));
+    kv(b, "e_wh", format_args!("{:.3}", (j.e_cpu_j + j.e_gpu_j) / 3600.0));
 }
 
 fn summary_json(b: &mut String, j: &Job, now: i64) {
@@ -1648,7 +1646,7 @@ fn live_json_with_agent(b: &mut String, j: &Job, now: i64, agent: Option<&AgentL
         if x.is_nan() {
             b.push_str("null");
         } else {
-            let _ = write!(b, "{x:.2}", x = crate::sys::zf(x));
+            let _ = write!(b, "{x:.2}");
         }
     }
     b.push_str("]}");

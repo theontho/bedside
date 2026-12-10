@@ -16,6 +16,12 @@ include = ["/src/**/*.rs", "/tests/**/*.rs", "/contrib/*", "/docs/*.md", "/READM
 name = "bedside"
 path = "src/main.rs"
 
+# Linux: reads the root-only RAPL counters for the daemon, given
+# cap_dac_read_search (README, "CPU power on Linux")
+[[bin]]
+name = "bedside-rapl"
+path = "src/bin/bedside-rapl.rs"
+
 [dependencies]
 hmac = { version = "0.13", default-features = false }
 # syscalls the std library does not wrap: poll, flock, pread on /proc, termios,

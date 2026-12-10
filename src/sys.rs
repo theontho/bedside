@@ -284,13 +284,6 @@ pub fn fsync(f: &File) -> io::Result<()> {
     f.sync_all()
 }
 
-/// fsync a file by name. Windows flushes only through a handle with write
-/// access (FlushFileBuffers), so the file is opened for writing there.
-pub fn fsync_path(p: impl AsRef<Path>) -> io::Result<()> {
-    let f = if IS_WINDOWS { OpenOptions::new().write(true).open(p)? } else { File::open(p)? };
-    fsync(&f)
-}
-
 #[cfg(unix)]
 pub fn fsync(f: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -597,7 +590,7 @@ pub fn human_bytes(n: f64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{v:.0} B", v = zf(v)) } else { format!("{v:.1} {}", units[i], v = zf(v)) }
+    if i == 0 { format!("{v:.0} B") } else { format!("{v:.1} {}", units[i]) }
 }
 
 /// A duration for tables: "1m05s" (or "1m" without `secs`) under an hour,
@@ -705,285 +698,6 @@ impl std::hash::BuildHasher for FastBuildHasher {
 /// Prefix for messages on stderr.
 pub const PROG: &str = "bedside";
 
-/// A float formatted as the Zig twin does with a precision (`{:.1}`): the
-/// shortest round-trip decimal rounded half up, so 1.25 shows as 1.3 and
-/// 42.5 as 43 (Rust's own formatting rounds the exact binary value, ties to
-/// even). Keeps both TUIs' text identical for the same data.
-#[derive(Clone, Copy, Debug)]
-pub struct Z(pub f64);
-
-pub fn zf<T: Into<f64>>(v: T) -> Z {
-    Z(v.into())
-}
-
-struct StackFmt<const N: usize> {
-    b: [u8; N],
-    n: usize,
-}
-
-impl<const N: usize> StackFmt<N> {
-    #[inline]
-    fn new() -> Self {
-        StackFmt { b: [0; N], n: 0 }
-    }
-    #[inline]
-    fn as_bytes(&self) -> &[u8] {
-        &self.b[..self.n]
-    }
-}
-
-impl<const N: usize> std::fmt::Write for StackFmt<N> {
-    #[inline]
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        let b = s.as_bytes();
-        if self.n + b.len() > N {
-            return Err(std::fmt::Error);
-        }
-        self.b[self.n..self.n + b.len()].copy_from_slice(b);
-        self.n += b.len();
-        Ok(())
-    }
-}
-
-#[inline]
-fn write_padded(f: &mut std::fmt::Formatter, s: &str) -> std::fmt::Result {
-    let n = s.len(); // ASCII digits, '.', '-' only
-    let w = f.width().unwrap_or(0);
-    if n >= w {
-        return f.write_str(s);
-    }
-    let pad = w - n;
-    let fill = f.fill();
-    let (l, r) = match f.align() {
-        Some(std::fmt::Alignment::Left) => (0, pad),
-        Some(std::fmt::Alignment::Center) => (pad / 2, pad - pad / 2),
-        _ => (pad, 0),
-    };
-    for _ in 0..l {
-        std::fmt::Write::write_char(f, fill)?;
-    }
-    f.write_str(s)?;
-    for _ in 0..r {
-        std::fmt::Write::write_char(f, fill)?;
-    }
-    Ok(())
-}
-
-impl std::fmt::Display for Z {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let Some(p) = f.precision() else {
-            let mut sb = StackFmt::<48>::new();
-            if std::fmt::Write::write_fmt(&mut sb, format_args!("{}", self.0)).is_ok()
-                && let Ok(s) = std::str::from_utf8(sb.as_bytes())
-            {
-                return write_padded(f, s);
-            }
-            let txt = format!("{}", self.0);
-            return write_padded(f, &txt);
-        };
-        let v = self.0;
-        if !v.is_finite() {
-            let mut sb = StackFmt::<16>::new();
-            let _ = std::fmt::Write::write_fmt(&mut sb, format_args!("{v:.p$}"));
-            return write_padded(f, std::str::from_utf8(sb.as_bytes()).unwrap_or(""));
-        }
-        // Fast path: exact integer with prec == 0 (e.g. bytes, rpm, counts).
-        if p == 0 && v.abs() < 4_503_599_627_370_496.0 && v == v.trunc() {
-            let mut buf = [0u8; 24];
-            let mut i = 24;
-            let neg = v < 0.0;
-            let mut a = v.abs() as u64;
-            loop {
-                i -= 1;
-                buf[i] = b'0' + (a % 10) as u8;
-                a /= 10;
-                if a == 0 {
-                    break;
-                }
-            }
-            if neg {
-                i -= 1;
-                buf[i] = b'-';
-            }
-            let s = std::str::from_utf8(&buf[i..]).unwrap();
-            return write_padded(f, s);
-        }
-        // Stack path: handles virtually all normal numbers with zero heap allocations.
-        let mut out_buf = [0u8; 96];
-        if let Some(len) = fixed_half_up_stack(v, p, &mut out_buf) {
-            let s = std::str::from_utf8(&out_buf[..len]).unwrap();
-            return write_padded(f, s);
-        }
-        let txt = fixed_half_up(v, p);
-        write_padded(f, &txt)
-    }
-}
-
-/// Stack-allocated half-up formatter for finite `v`. Returns `None` only when
-/// the formatted result would exceed `out.len()`.
-fn fixed_half_up_stack(v: f64, prec: usize, out: &mut [u8; 96]) -> Option<usize> {
-    let neg = v < 0.0;
-    let mut eb = StackFmt::<40>::new();
-    std::fmt::Write::write_fmt(&mut eb, format_args!("{:e}", v.abs())).ok()?;
-    let bytes = eb.as_bytes();
-    let e_pos = bytes.iter().position(|&b| b == b'e')?;
-    // Parse signed exponent directly from ASCII bytes.
-    let mut exp: i64 = 0;
-    let mut e_neg = false;
-    let mut ei = e_pos + 1;
-    if ei < bytes.len() && bytes[ei] == b'-' {
-        e_neg = true;
-        ei += 1;
-    } else if ei < bytes.len() && bytes[ei] == b'+' {
-        ei += 1;
-    }
-    while ei < bytes.len() {
-        exp = exp * 10 + (bytes[ei] - b'0') as i64;
-        ei += 1;
-    }
-    if e_neg {
-        exp = -exp;
-    }
-    let mut point = exp + 1;
-    let keep = point + prec as i64;
-    // Quick size check: integer digits + sign + dot + prec <= 96
-    let int_digits = if point <= 0 { 1 } else { point as usize };
-    if int_digits + prec + 3 > out.len() {
-        return None;
-    }
-    // Extract mantissa digits (at most 17 significant digits for f64).
-    let mut digits = [0u8; 96];
-    let mut dlen = 0usize;
-    for &b in &bytes[..e_pos] {
-        if b.is_ascii_digit() {
-            digits[dlen] = b - b'0';
-            dlen += 1;
-        }
-    }
-    let eff_len = if keep < 0 {
-        0
-    } else {
-        let keep_u = keep as usize;
-        if keep_u + 1 >= digits.len() {
-            return None;
-        }
-        let up = keep_u < dlen && digits[keep_u] >= 5;
-        if keep_u > dlen {
-            digits[dlen..keep_u].fill(0);
-        }
-        let mut n = keep_u;
-        if up {
-            let mut i = n;
-            loop {
-                if i == 0 {
-                    // Carry out of most significant digit: shift right by 1 and prepend 1.
-                    digits.copy_within(0..n, 1);
-                    digits[0] = 1;
-                    n += 1;
-                    point += 1;
-                    break;
-                }
-                i -= 1;
-                if digits[i] == 9 {
-                    digits[i] = 0;
-                } else {
-                    digits[i] += 1;
-                    break;
-                }
-            }
-        }
-        n
-    };
-    let mut o = 0usize;
-    if neg {
-        out[o] = b'-';
-        o += 1;
-    }
-    let at = |i: i64| -> u8 {
-        if i < 0 || i as usize >= eff_len { b'0' } else { b'0' + digits[i as usize] }
-    };
-    if point <= 0 {
-        out[o] = b'0';
-        o += 1;
-    } else {
-        for i in 0..point {
-            out[o] = at(i);
-            o += 1;
-        }
-    }
-    if prec > 0 {
-        out[o] = b'.';
-        o += 1;
-        for k in 0..prec as i64 {
-            out[o] = at(point + k);
-            o += 1;
-        }
-    }
-    Some(o)
-}
-
-/// `v` with `prec` decimals, rounding its shortest decimal form half up.
-fn fixed_half_up(v: f64, prec: usize) -> String {
-    if !v.is_finite() {
-        return format!("{v:.prec$}");
-    }
-    let neg = v < 0.0;
-    let e = format!("{:e}", v.abs()); // "1.45e0", "4.25e1", "0e0"
-    let (mant, exp) = e.split_once('e').unwrap_or((&e, "0"));
-    let exp: i64 = exp.parse().unwrap_or(0);
-    let mut digits: Vec<u8> = mant.bytes().filter(u8::is_ascii_digit).map(|b| b - b'0').collect();
-    // digits d0 d1 ... with the decimal point after d0, times 10^exp; keep
-    // the digits up to 10^-prec
-    let mut point = exp + 1; // digits before the decimal point
-    let keep = point + prec as i64;
-    if keep < 0 {
-        digits.clear();
-    } else {
-        let keep = keep as usize;
-        let up = digits.get(keep).is_some_and(|&d| d >= 5);
-        digits.resize(keep, 0);
-        if up {
-            let mut i = keep;
-            loop {
-                if i == 0 {
-                    digits.insert(0, 1);
-                    point += 1;
-                    break;
-                }
-                i -= 1;
-                if digits[i] == 9 {
-                    digits[i] = 0;
-                } else {
-                    digits[i] += 1;
-                    break;
-                }
-            }
-        }
-    }
-    // integer part: digits before the point (zero-padded), then the fraction
-    let mut out = String::new();
-    if neg {
-        out.push('-');
-    }
-    let at = |i: i64| -> char {
-        if i < 0 || i as usize >= digits.len() { '0' } else { (b'0' + digits[i as usize]) as char }
-    };
-    if point <= 0 {
-        out.push('0');
-    } else {
-        for i in 0..point {
-            out.push(at(i));
-        }
-    }
-    if prec > 0 {
-        out.push('.');
-        for k in 0..prec as i64 {
-            out.push(at(point + k));
-        }
-    }
-    out
-}
-
 /// Send this process's stderr (and so `elog!`) to `path`, appended. A log
 /// over 1 MiB is moved to `path.1` first, so two at most are kept.
 pub fn log_to(path: &Path) -> io::Result<()> {
@@ -1045,28 +759,6 @@ pub fn rusage() -> (i64, i64) {
 mod tests {
     use super::*;
     #[test]
-    fn floats_round_like_the_zig_twin() {
-        for (v, p, want) in [
-            (1.25, 1, "1.3"), (1.45, 1, "1.5"), (42.5, 0, "43"), (0.5, 0, "1"), (0.04, 1, "0.0"), (9.96, 1, "10.0"),
-            (99.5, 0, "100"), (0.0, 2, "0.00"), (-1.25, 1, "-1.3"), (1234.5678, 2, "1234.57"), (0.0005, 3, "0.001"), (3.0, 0, "3"),
-            (1e-9, 2, "0.00"), (12345678.0, 0, "12345678"),
-        ] {
-            assert_eq!(format!("{:.*}", p, super::Z(v)), want, "{v} .{p}");
-        }
-        assert_eq!(format!("{:>6.1}|{:<5.0}|{:3.0}", super::Z(2.25), super::Z(7.5), super::Z(4.0)), "   2.3|8    |  4");
-        // Differential check: stack path matches reference heap fixed_half_up across wide range.
-        for prec in 0..=4 {
-            for &v in &[
-                -0.0, 0.0, 0.0005, -0.0005, 0.04, 0.05, 0.15, 0.25, 0.5, -0.5, 0.95, 0.995, 0.9995,
-                1.25, 1.45, -1.45, 9.95, 9.96, 9.999, 42.5, 99.5, 99.95, 999.995, 1234.5678,
-                1e-9, -1e-9, 1e12, -1e12, 1e30, 1e120, f64::NAN, f64::INFINITY, f64::NEG_INFINITY,
-            ] {
-                assert_eq!(format!("{:.*}", prec, super::Z(v)), fixed_half_up(v, prec), "v={v} prec={prec}");
-            }
-        }
-    }
-
-    #[test]
     fn hardening_helpers() {
         assert!(sane_time(0) && sane_time((1 << 62) - 1) && !sane_time(1 << 62) && !sane_time(i64::MIN));
         assert_eq!(utf8_prefix(b"ab", 5), b"ab");
@@ -1093,7 +785,6 @@ mod tests {
         drop(f);
         write_atomic(&d, "b", b"y").unwrap();
         write_atomic(&d, "b", b"z").unwrap();
-        fsync_path(d.join("b")).unwrap();
         assert_eq!(fs::read(d.join("b")).unwrap(), b"z");
         let _ = fs::remove_dir_all(&d);
     }

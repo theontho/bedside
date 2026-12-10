@@ -5,8 +5,8 @@
 //!   payload    mode-specific header varints + Simple-8b words
 //!
 //! The encoder tries modes 2, 3 and 4 on the present values and keeps the
-//! shortest (ties: the earlier mode), so its output is byte-identical to the
-//! Zig implementation's.
+//! shortest (ties: the earlier mode), so the same values always encode to the
+//! same bytes.
 use std::fmt;
 
 /// Missing value marker inside i64 columns.
