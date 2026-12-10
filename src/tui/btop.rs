@@ -2867,7 +2867,7 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
 
 // ---------------------------------------------------------------- help & options overlay
 
-pub(crate) const HELP_OPT_COUNT: usize = 14;
+pub(crate) const HELP_OPT_COUNT: usize = 15;
 
 /// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
 /// over `s`, registering tap/click hits for every option, panel and action so
@@ -2913,6 +2913,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         ("Sample rate", &rate_lbl),
         ("Theme", btheme::theme_name()),
         ("Proc CPU%", if bo.proc_per_core { "1 core" } else { "all cores" }),
+        ("Follow btop", onoff(btheme::following())),
     ];
     // Reserve bottom 4 rows when room: divider, tappable Panels row, Presets/Actions row
     let show_panels_row = in_.r.h >= 15;
