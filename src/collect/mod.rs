@@ -52,6 +52,76 @@ pub struct Shared {
     pub gpu_w: [Option<f64>; MAX_GPUS],
 }
 
+/// Per-phase cost of `sample` for bench-sample: ns summed per phase since
+/// `set(true)`, from `clock` (wall or thread CPU time).
+pub struct Prof<const N: usize> {
+    names: [&'static str; N],
+    clock: fn() -> u64,
+    on: bool,
+    ns: [u64; N],
+}
+
+impl<const N: usize> Prof<N> {
+    pub fn new(names: [&'static str; N], clock: fn() -> u64) -> Self {
+        Prof { names, clock, on: false, ns: [0; N] }
+    }
+
+    pub fn set(&mut self, on: bool) {
+        self.on = on;
+        self.ns = [0; N];
+    }
+
+    /// The clock now when profiling (the start of the first phase), else 0.
+    pub fn start(&self) -> u64 {
+        if self.on { (self.clock)() } else { 0 }
+    }
+
+    /// Charge the time since `*t` to phase `slot` and restart `*t`.
+    pub fn mark(&mut self, slot: usize, t: &mut u64) {
+        if self.on {
+            let now = (self.clock)();
+            self.ns[slot] += now - *t;
+            *t = now;
+        }
+    }
+
+    pub fn list(&self) -> Vec<(&'static str, u64)> {
+        self.names.iter().copied().zip(self.ns).collect()
+    }
+}
+
+/// The ids of an interface's n.NAME.rx / tx / rxtot / txtot series.
+pub fn net_ids(reg: &mut crate::series::Registry, name: &str) -> [u32; 4] {
+    ["rx", "tx", "rxtot", "txtot"].map(|k| reg.add(&format!("n.{name}.{k}"), 1))
+}
+
+/// The ids of a disk's d.NAME.r / w / u series.
+pub fn disk_ids(reg: &mut crate::series::Registry, name: &str) -> [u32; 3] {
+    ["r", "w", "u"].map(|k| reg.add(&format!("d.{name}.{k}"), 1))
+}
+
+/// A byte count over `dt` seconds as KiB/s, to two significant digits.
+pub fn kib_per_s(bytes: u64, dt: f64) -> f64 {
+    parse::sig(bytes as f64 / 1024.0 / dt, 2)
+}
+
+/// An interface's byte counters into its `net_ids` series: rates against
+/// `prev` (none for the first reading or a counter that went back) and the
+/// totals in MiB.
+pub fn set_net(s: &mut crate::series::Sample, ids: &[u32; 4], prev: &mut Option<[u64; 2]>, rx: u64, tx: u64, dt: f64) {
+    if let Some(p) = *prev
+        && dt > 0.0
+        && rx >= p[0]
+        && tx >= p[1]
+    {
+        s.set_f(ids[0], 1, kib_per_s(rx - p[0], dt));
+        s.set_f(ids[1], 1, kib_per_s(tx - p[1], dt));
+    }
+    *prev = Some([rx, tx]);
+    s.set(ids[2], (rx >> 20) as i64);
+    s.set(ids[3], (tx >> 20) as i64);
+}
+
 /// A sample value in real units, or None.
 pub fn sval(reg: &crate::series::Registry, s: &crate::series::Sample, id: u32) -> Option<f64> {
     if id as usize >= reg.count() {

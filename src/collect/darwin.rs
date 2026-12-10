@@ -316,9 +316,14 @@ impl Smc {
     /// Number of keys ('#KEY', big-endian ui32).
     pub fn key_count(&self) -> u32 {
         let k = fourcc(b"#KEY");
-        let Some(inf) = self.key_info(k) else { return 0 };
-        let Some(out) = self.call(&SmcKeyData { key: k, info_size: inf[0], info_type: inf[1], data8: 5, ..Default::default() }) else { return 0 };
-        u32::from_be_bytes([out.bytes[0], out.bytes[1], out.bytes[2], out.bytes[3]])
+        let Some(b) = self.key_info(k).and_then(|inf| self.read_bytes(k, inf)) else { return 0 };
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    /// The raw value bytes of `key` (`info` from key_info).
+    fn read_bytes(&self, key: u32, info: [u32; 2]) -> Option<[u8; 32]> {
+        let out = self.call(&SmcKeyData { key, info_size: info[0], info_type: info[1], data8: 5, ..Default::default() })?;
+        Some(out.bytes)
     }
 
     /// Read a numeric key of a known type: 'flt ' (Apple Silicon), 'sp78'
@@ -330,8 +335,7 @@ impl Smc {
         if info[1] == fourcc(b"flt ") {
             return self.read_float(key, info).map(f64::from);
         }
-        let out = self.call(&SmcKeyData { key, info_size: info[0], info_type: info[1], data8: 5, ..Default::default() })?;
-        let b = out.bytes;
+        let b = self.read_bytes(key, info)?;
         match info[1] {
             t if t == fourcc(b"sp78") => Some(i16::from_be_bytes([b[0], b[1]]) as f64 / 256.0),
             t if t == fourcc(b"fpe2") => Some(u16::from_be_bytes([b[0], b[1]]) as f64 / 4.0),
@@ -357,8 +361,8 @@ impl Smc {
         if info[0] != 4 || info[1] != fourcc(b"flt ") {
             return None;
         }
-        let out = self.call(&SmcKeyData { key, info_size: info[0], info_type: info[1], data8: 5, ..Default::default() })?;
-        let v = f32::from_le_bytes([out.bytes[0], out.bytes[1], out.bytes[2], out.bytes[3]]);
+        let b = self.read_bytes(key, info)?;
+        let v = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
         v.is_finite().then_some(v)
     }
 }
@@ -470,23 +474,25 @@ pub fn io_property(obj: io_object_t, key: &Cf) -> Option<Cf> {
     Cf::new(unsafe { IORegistryEntryCreateCFProperty(obj, key.ptr(), std::ptr::null(), 0) })
 }
 
-/// sysctlbyname for a plain integer value.
-pub fn sysctl_int<T: Copy + Default>(name: &str) -> Option<T> {
-    let c = CString::new(name).ok()?;
-    let mut v = T::default();
-    let mut len = std::mem::size_of::<T>();
-    // SAFETY: v is valid for len bytes.
-    let r = unsafe { libc::sysctlbyname(c.as_ptr(), &mut v as *mut T as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
-    (r == 0).then_some(v)
+/// sysctlbyname into `buf`; the length written.
+fn sysctl_raw(name: &CStr, buf: *mut c_void, cap: usize) -> Option<usize> {
+    let mut len = cap;
+    // SAFETY: buf is valid for cap bytes.
+    let r = unsafe { libc::sysctlbyname(name.as_ptr(), buf, &mut len, std::ptr::null_mut(), 0) };
+    (r == 0).then_some(len)
 }
 
-pub fn sysctl_str(name: &str) -> Option<String> {
-    let c = CString::new(name).ok()?;
+/// sysctlbyname for a plain integer value (or struct).
+pub fn sysctl_int<T: Copy + Default>(name: &CStr) -> Option<T> {
+    let mut v = T::default();
+    sysctl_raw(name, &mut v as *mut T as *mut c_void, std::mem::size_of::<T>())?;
+    Some(v)
+}
+
+pub fn sysctl_str(name: &CStr) -> Option<String> {
     let mut buf = [0u8; 128];
-    let mut len = buf.len();
-    // SAFETY: buf is valid for len bytes.
-    let r = unsafe { libc::sysctlbyname(c.as_ptr(), buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
-    if r != 0 || len == 0 {
+    let len = sysctl_raw(name, buf.as_mut_ptr() as *mut c_void, buf.len())?.min(buf.len());
+    if len == 0 {
         return None;
     }
     let n = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
@@ -495,28 +501,13 @@ pub fn sysctl_str(name: &str) -> Option<String> {
 
 // ---------------------------------------------------------------- dlsym tables
 
-fn dl_open(path: &str) -> Option<*mut c_void> {
-    let c = CString::new(path).ok()?;
+fn dl_open(path: &CStr) -> Option<*mut c_void> {
     // SAFETY: valid path string; RTLD_LAZY.
-    let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_LAZY) };
+    let h = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_LAZY) };
     (!h.is_null()).then_some(h)
 }
 
-/// Resolve `name` in `h` as a function pointer of type `F`.
-///
-/// # Safety
-/// `F` must be an `extern "C"` fn pointer type matching the symbol's real signature.
-unsafe fn dl_sym<F: Copy>(h: *mut c_void, name: &str) -> Option<F> {
-    assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*mut c_void>());
-    let c = CString::new(name).ok()?;
-    // SAFETY: h is a live dlopen handle.
-    let p = unsafe { libc::dlsym(h, c.as_ptr()) };
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: caller guarantees F is the symbol's fn pointer type; sizes match.
-    Some(unsafe { std::mem::transmute_copy::<*mut c_void, F>(&p) })
-}
+use crate::sys::dlsym as dl_sym;
 
 type D = CFTypeRef;
 
@@ -539,22 +530,22 @@ pub struct IOReport {
 
 impl IOReport {
     pub fn load() -> Option<IOReport> {
-        let h = dl_open("/usr/lib/libIOReport.dylib")?;
+        let h = dl_open(c"/usr/lib/libIOReport.dylib")?;
         // SAFETY: each type matches the (reverse-engineered, widely used) IOReport signature.
         unsafe {
             Some(IOReport {
-                copy_channels_in_group: dl_sym(h, "IOReportCopyChannelsInGroup")?,
-                merge_channels: dl_sym(h, "IOReportMergeChannels")?,
-                create_subscription: dl_sym(h, "IOReportCreateSubscription")?,
-                create_samples: dl_sym(h, "IOReportCreateSamples")?,
-                create_samples_delta: dl_sym(h, "IOReportCreateSamplesDelta")?,
-                channel_get_group: dl_sym(h, "IOReportChannelGetGroup")?,
-                channel_get_channel_name: dl_sym(h, "IOReportChannelGetChannelName")?,
-                channel_get_unit_label: dl_sym(h, "IOReportChannelGetUnitLabel")?,
-                simple_get_integer_value: dl_sym(h, "IOReportSimpleGetIntegerValue")?,
-                state_get_count: dl_sym(h, "IOReportStateGetCount")?,
-                state_get_name_for_index: dl_sym(h, "IOReportStateGetNameForIndex")?,
-                state_get_residency: dl_sym(h, "IOReportStateGetResidency")?,
+                copy_channels_in_group: dl_sym(h, c"IOReportCopyChannelsInGroup")?,
+                merge_channels: dl_sym(h, c"IOReportMergeChannels")?,
+                create_subscription: dl_sym(h, c"IOReportCreateSubscription")?,
+                create_samples: dl_sym(h, c"IOReportCreateSamples")?,
+                create_samples_delta: dl_sym(h, c"IOReportCreateSamplesDelta")?,
+                channel_get_group: dl_sym(h, c"IOReportChannelGetGroup")?,
+                channel_get_channel_name: dl_sym(h, c"IOReportChannelGetChannelName")?,
+                channel_get_unit_label: dl_sym(h, c"IOReportChannelGetUnitLabel")?,
+                simple_get_integer_value: dl_sym(h, c"IOReportSimpleGetIntegerValue")?,
+                state_get_count: dl_sym(h, c"IOReportStateGetCount")?,
+                state_get_name_for_index: dl_sym(h, c"IOReportStateGetNameForIndex")?,
+                state_get_residency: dl_sym(h, c"IOReportStateGetResidency")?,
             })
         }
     }
@@ -573,16 +564,16 @@ pub struct Hid {
 
 impl Hid {
     pub fn load() -> Option<Hid> {
-        let h = dl_open("/System/Library/Frameworks/IOKit.framework/IOKit")?;
+        let h = dl_open(c"/System/Library/Frameworks/IOKit.framework/IOKit")?;
         // SAFETY: signatures as used by every IOHID temperature reader.
         unsafe {
             Some(Hid {
-                client_create: dl_sym(h, "IOHIDEventSystemClientCreate")?,
-                set_matching: dl_sym(h, "IOHIDEventSystemClientSetMatching")?,
-                copy_services: dl_sym(h, "IOHIDEventSystemClientCopyServices")?,
-                service_copy_property: dl_sym(h, "IOHIDServiceClientCopyProperty")?,
-                service_copy_event: dl_sym(h, "IOHIDServiceClientCopyEvent")?,
-                event_get_float_value: dl_sym(h, "IOHIDEventGetFloatValue")?,
+                client_create: dl_sym(h, c"IOHIDEventSystemClientCreate")?,
+                set_matching: dl_sym(h, c"IOHIDEventSystemClientSetMatching")?,
+                copy_services: dl_sym(h, c"IOHIDEventSystemClientCopyServices")?,
+                service_copy_property: dl_sym(h, c"IOHIDServiceClientCopyProperty")?,
+                service_copy_event: dl_sym(h, c"IOHIDServiceClientCopyEvent")?,
+                event_get_float_value: dl_sym(h, c"IOHIDEventGetFloatValue")?,
             })
         }
     }
@@ -598,13 +589,13 @@ pub struct Sc {
 
 impl Sc {
     pub fn load() -> Option<Sc> {
-        let h = dl_open("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration")?;
+        let h = dl_open(c"/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration")?;
         // SAFETY: documented SCNetworkInterface signatures.
         unsafe {
             Some(Sc {
-                copy_all: dl_sym(h, "SCNetworkInterfaceCopyAll")?,
-                get_bsd_name: dl_sym(h, "SCNetworkInterfaceGetBSDName")?,
-                get_type: dl_sym(h, "SCNetworkInterfaceGetInterfaceType")?,
+                copy_all: dl_sym(h, c"SCNetworkInterfaceCopyAll")?,
+                get_bsd_name: dl_sym(h, c"SCNetworkInterfaceGetBSDName")?,
+                get_type: dl_sym(h, c"SCNetworkInterfaceGetInterfaceType")?,
             })
         }
     }

@@ -13,7 +13,8 @@
 //! - Thermal pressure via notify(3); battery percent and AC state.
 use super::darwin::{self as d, Cf, CFTypeRef, io_object_t};
 use super::fs::Fs;
-use super::{Shared, agent_kind};
+use super::parse::sig;
+use super::{Prof, Shared, agent_kind, kib_per_s};
 use crate::series::{Registry, Sample};
 use crate::sys::{mono_ns, thread_cpu_ns};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
@@ -27,34 +28,21 @@ const SEC: u64 = 1_000_000_000;
 const IOR_EVERY_NS: u64 = 3_900_000_000;
 const PROF_NAMES: [&str; 10] = ["scan", "cpu", "mem", "net", "disk", "ioreport", "battery", "temps", "thermal", "procs"];
 
-/// Significant-digit rounding for rates (bedside `parse.sig`).
-fn sig(v: f64, digits: u8) -> f64 {
-    if v.is_nan() || v <= 0.0 {
-        return 0.0;
-    }
-    let mag = v.log10().floor() + 1.0;
-    let p = 10f64.powf(mag - digits as f64);
-    if p <= 1.0 { v.round() } else { (v / p).round() * p }
-}
-
 struct Net {
     name: String,
     kind: &'static str,
     index: u32,
-    rx: u32,
-    tx: u32,
-    rxt: u32,
-    txt: u32,
-    prev: Option<(u64, u64)>,
+    /// rx tx rxtot txtot
+    ids: [u32; 4],
+    prev: Option<[u64; 2]>,
     seen: bool,
 }
 
 struct Disk {
     name: String,
     obj: io_object_t,
-    r: u32,
-    w: u32,
-    u: u32,
+    /// r w u
+    ids: [u32; 3],
     prev: Option<[u64; 3]>,
 }
 
@@ -181,6 +169,23 @@ struct SmcKey {
     rail: bool,
 }
 
+/// Re-read the next `max` keys of `list` that are rails (or temperatures,
+/// `rail` false), continuing round from `*cur`; one pass over the list at most.
+fn reread_smc(sm: &d::Smc, list: &mut [SmcKey], cur: &mut usize, rail: bool, max: usize) {
+    let n = list.len();
+    let (mut done, mut i) = (0, 0);
+    while i < n && done < max {
+        i += 1;
+        *cur = (*cur + 1) % n;
+        let k = &mut list[*cur];
+        if k.rail != rail {
+            continue;
+        }
+        k.value = sm.read_value(k.key, k.info);
+        done += 1;
+    }
+}
+
 struct BattKeys {
     voltage: Cf,
     amperage: Cf,
@@ -242,8 +247,7 @@ pub struct Mac {
     k: Keys,
     id: Ids,
     core_ids: Vec<u32>,
-    profiling: bool,
-    prof_ns: [u64; 10],
+    prof: Prof<10>,
     pids: Vec<c_int>,
     sc_tried: bool,
     sc: Option<d::Sc>,
@@ -297,16 +301,16 @@ impl Drop for Mac {
 
 impl Mac {
     pub fn new(reg: &mut Registry) -> io::Result<Mac> {
-        let page = d::sysctl_int::<u64>("hw.pagesize").unwrap_or(16384);
-        let mem_total = d::sysctl_int::<u64>("hw.memsize").unwrap_or(0);
-        let ncores = (d::sysctl_int::<u32>("hw.ncpu").unwrap_or(1) as usize).min(MAX_CORES);
+        let page = d::sysctl_int::<u64>(c"hw.pagesize").unwrap_or(16384);
+        let mem_total = d::sysctl_int::<u64>(c"hw.memsize").unwrap_or(0);
+        let ncores = (d::sysctl_int::<u32>(c"hw.ncpu").unwrap_or(1) as usize).min(MAX_CORES);
         // On Apple Silicon the efficiency cores come first.
-        let n_e = if d::sysctl_int::<u32>("hw.nperflevels").unwrap_or(1) > 1 {
-            d::sysctl_int::<u32>("hw.perflevel1.logicalcpu").unwrap_or(0) as usize
+        let n_e = if d::sysctl_int::<u32>(c"hw.nperflevels").unwrap_or(1) > 1 {
+            d::sysctl_int::<u32>(c"hw.perflevel1.logicalcpu").unwrap_or(0) as usize
         } else {
             0
         };
-        let cpu_name = d::sysctl_str("machdep.cpu.brand_string").unwrap_or_else(|| "Mac".into());
+        let cpu_name = d::sysctl_str(c"machdep.cpu.brand_string").unwrap_or_else(|| "Mac".into());
         let id = Ids {
             cpu: reg.add("cpu", 10),
             usr: reg.add("cpu.usr", 1),
@@ -418,8 +422,7 @@ impl Mac {
             k,
             id,
             core_ids,
-            profiling: false,
-            prof_ns: [0; 10],
+            prof: Prof::new(PROF_NAMES, thread_cpu_ns),
             pids: Vec::new(),
             sc_tried: false,
             sc: None,
@@ -611,7 +614,7 @@ impl Mac {
         for n in &mut self.nets {
             n.seen = false;
         }
-        for_each_rt_entry(&mut self.rtbuf, |e| {
+        for_each_rt_entry(0, &mut self.rtbuf, |e| {
             let Some(name) = index_name(e.index) else { return };
             let kind = if ts_name.as_deref() == Some(name.as_str()) {
                 "tailscale"
@@ -634,11 +637,8 @@ impl Mac {
             if self.nets.len() == MAX_NETS {
                 return;
             }
-            let rx = reg.add(&format!("n.{name}.rx"), 1);
-            let tx = reg.add(&format!("n.{name}.tx"), 1);
-            let rxt = reg.add(&format!("n.{name}.rxtot"), 1);
-            let txt = reg.add(&format!("n.{name}.txtot"), 1);
-            self.nets.push(Net { name, kind, index: e.index, rx, tx, rxt, txt, prev: None, seen: true });
+            let ids = super::net_ids(reg, &name);
+            self.nets.push(Net { name, kind, index: e.index, ids, prev: None, seen: true });
         });
     }
 
@@ -684,10 +684,8 @@ impl Mac {
                 d::IOObjectRelease(obj);
                 continue;
             }
-            let r = reg.add(&format!("d.{nm}.r"), 1);
-            let w = reg.add(&format!("d.{nm}.w"), 1);
-            let u = reg.add(&format!("d.{nm}.u"), 1);
-            self.disks.push(Disk { name: nm, obj, r, w, u, prev: None });
+            let ids = super::disk_ids(reg, &nm);
+            self.disks.push(Disk { name: nm, obj, ids, prev: None });
         }
         d::IOObjectRelease(iter);
     }
@@ -715,25 +713,17 @@ impl Mac {
 
     // ------------------------------------------------------------ sampling
 
-    fn mark(&mut self, slot: usize, t: &mut u64) {
-        if self.profiling {
-            let n = thread_cpu_ns();
-            self.prof_ns[slot] += n - *t;
-            *t = n;
-        }
-    }
-
     pub fn sample(&mut self, reg: &mut Registry, s: &mut Sample) {
         let now_ns = mono_ns();
         let dt = if self.prev_ns > 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
         self.prev_ns = now_ns;
         self.shared = Shared { dt_s: dt, ..Shared::default() };
-        let mut pt = if self.profiling { thread_cpu_ns() } else { 0 };
+        let mut pt = self.prof.start();
         if now_ns - self.last_scan > 60 * SEC {
             self.last_scan = now_ns;
             self.scan(reg);
         }
-        self.mark(0, &mut pt);
+        self.prof.mark(0, &mut pt);
         self.sample_cpu(s);
         let mut la = [0f64; 3];
         // SAFETY: la holds 3 doubles.
@@ -742,14 +732,14 @@ impl Mac {
             s.set_f(self.id.load5, 100, la[1]);
             s.set_f(self.id.load15, 100, la[2]);
         }
-        self.mark(1, &mut pt);
+        self.prof.mark(1, &mut pt);
         self.sample_mem(s, dt);
-        self.mark(2, &mut pt);
+        self.prof.mark(2, &mut pt);
         self.sample_net(s, dt);
-        self.mark(3, &mut pt);
+        self.prof.mark(3, &mut pt);
         self.sample_disk(s, dt);
         self.fs.sample(reg, s, now_ns);
-        self.mark(4, &mut pt);
+        self.prof.mark(4, &mut pt);
         // IOReport sampling costs ~4.5 ms of CPU (mostly inside the Energy
         // Model driver), so it runs every 4 s; counters are cumulative, so
         // energy stays exact and the held power is the 4 s average.
@@ -765,13 +755,13 @@ impl Mac {
         }
         self.shared.pkg_w = self.power_last[0];
         self.shared.gpu_w[0] = self.power_last[1];
-        self.mark(5, &mut pt);
+        self.prof.mark(5, &mut pt);
         // SMC first: the battery's SystemLoad is the fallback when PSTR is
         // missing or fails to read this sample
         let sys_from_smc = self.sample_smc(s);
         self.sample_battery(s, sys_from_smc);
         self.sample_gpu_mem(s);
-        self.mark(6, &mut pt);
+        self.prof.mark(6, &mut pt);
         if self.last_slow == 0 || now_ns - self.last_slow >= 10 * SEC {
             self.last_slow = now_ns;
             self.read_temps();
@@ -819,7 +809,7 @@ impl Mac {
                 s.set(self.id.t[i], v.round() as i64);
             }
         }
-        self.mark(7, &mut pt);
+        self.prof.mark(7, &mut pt);
         if let Some(tok) = self.thermal_token {
             let mut st = 0u64;
             // SAFETY: tok came from notify_register_check; st is a valid out-pointer.
@@ -827,12 +817,12 @@ impl Mac {
                 s.set(self.id.thermal, st.min(100) as i64);
             }
         }
-        self.mark(8, &mut pt);
+        self.prof.mark(8, &mut pt);
         if self.last_procs == 0 || now_ns - self.last_procs >= 30 * SEC {
             self.last_procs = now_ns;
             self.scan_procs(s);
         }
-        self.mark(9, &mut pt);
+        self.prof.mark(9, &mut pt);
     }
 
     fn sample_cpu(&mut self, s: &mut Sample) {
@@ -933,13 +923,13 @@ impl Mac {
             }
             self.prev_vm = Some(vm);
         }
-        if let Some(l) = d::sysctl_int::<c_int>("kern.memorystatus_vm_pressure_level").and_then(pressure_level) {
+        if let Some(l) = d::sysctl_int::<c_int>(c"kern.memorystatus_vm_pressure_level").and_then(pressure_level) {
             s.set(self.id.mpress, l);
         }
-        if let Some(p) = d::sysctl_int::<c_int>("kern.memorystatus_level").and_then(pressure_pct) {
+        if let Some(p) = d::sysctl_int::<c_int>(c"kern.memorystatus_level").and_then(pressure_pct) {
             s.set(self.id.mpress_pct, p);
         }
-        if let Some(xs) = d::sysctl_int::<d::XswUsage>("vm.swapusage") {
+        if let Some(xs) = d::sysctl_int::<d::XswUsage>(c"vm.swapusage") {
             s.set(self.id.swtotal, (xs.total >> 20) as i64);
             s.set(self.id.swused, (xs.used >> 20) as i64);
         }
@@ -955,17 +945,7 @@ impl Mac {
         let mut buf = [0u8; 2048];
         for n in self.nets.iter_mut().filter(|n| n.seen) {
             if let Some(e) = rt_entry_for(n.index, &mut buf) {
-                if let Some((pi, po)) = n.prev
-                    && dt > 0.0
-                    && e.ibytes >= pi
-                    && e.obytes >= po
-                {
-                    s.set_f(n.rx, 1, sig((e.ibytes - pi) as f64 / 1024.0 / dt, 2));
-                    s.set_f(n.tx, 1, sig((e.obytes - po) as f64 / 1024.0 / dt, 2));
-                }
-                n.prev = Some((e.ibytes, e.obytes));
-                s.set(n.rxt, (e.ibytes >> 20) as i64);
-                s.set(n.txt, (e.obytes >> 20) as i64);
+                super::set_net(s, &n.ids, &mut n.prev, e.ibytes, e.obytes, dt);
             }
         }
     }
@@ -977,9 +957,9 @@ impl Mac {
             if let Some(p) = dk.prev
                 && dt > 0.0
             {
-                s.set_f(dk.r, 1, sig(cur[0].saturating_sub(p[0]) as f64 / 1024.0 / dt, 2));
-                s.set_f(dk.w, 1, sig(cur[1].saturating_sub(p[1]) as f64 / 1024.0 / dt, 2));
-                s.set_f(dk.u, 1, (cur[2].saturating_sub(p[2]) as f64 / 1e7 / dt).min(100.0));
+                s.set_f(dk.ids[0], 1, kib_per_s(cur[0].saturating_sub(p[0]), dt));
+                s.set_f(dk.ids[1], 1, kib_per_s(cur[1].saturating_sub(p[1]), dt));
+                s.set_f(dk.ids[2], 1, (cur[2].saturating_sub(p[2]) as f64 / 1e7 / dt).min(100.0));
             }
             dk.prev = Some(cur);
         }
@@ -1064,36 +1044,21 @@ impl Mac {
         // CPU temperature: on the M1 family the mean of the core sensors,
         // as iStat Menus shows it (TCMb runs a few degrees above); elsewhere
         // TCMb (the die mean), else a sample of the Tp*/Te* sensors.
+        let numeric = |k: &[u8; 4]| sm.key_info(d::fourcc(k)).filter(|&i| d::Smc::numeric_type(i)).map(|i| (d::fourcc(k), i));
+        // the first `max` of `keys` the SMC has
+        let some = |keys: &[&[u8; 4]], max: usize| -> Vec<(u32, [u32; 2])> { keys.iter().filter_map(|k| numeric(k)).take(max).collect() };
         if crate::sensors::is_m1_family(&self.cpu_name) {
-            for (k, _) in crate::sensors::M1_CORE_KEYS {
-                if let Some(inf) = sm.key_info(d::fourcc(k)).filter(|&i| d::Smc::numeric_type(i)) {
-                    self.smc_cpu_temp.push((d::fourcc(k), inf));
-                }
-            }
+            self.smc_cpu_temp = crate::sensors::M1_CORE_KEYS.iter().filter_map(|(k, _)| numeric(k)).collect();
         }
-        let tcmb = sm.key_info(d::fourcc(b"TCMb")).filter(|&i| d::Smc::numeric_type(i));
+        let tcmb = numeric(b"TCMb");
         if !self.smc_cpu_temp.is_empty() {
             // the M1 core sensors above
-        } else if let Some(inf) = tcmb {
-            self.smc_cpu_temp.push((d::fourcc(b"TCMb"), inf));
+        } else if let Some(t) = tcmb {
+            self.smc_cpu_temp.push(t);
         } else {
-            for k in [b"Tp01", b"Tp02", b"Tp05", b"Tp06", b"Tp09", b"Tp0A", b"Te00", b"Te01", b"Te02"] {
-                if self.smc_cpu_temp.len() >= 6 {
-                    break;
-                }
-                if let Some(inf) = sm.key_info(d::fourcc(k)).filter(|&i| d::Smc::numeric_type(i)) {
-                    self.smc_cpu_temp.push((d::fourcc(k), inf));
-                }
-            }
+            self.smc_cpu_temp = some(&[b"Tp01", b"Tp02", b"Tp05", b"Tp06", b"Tp09", b"Tp0A", b"Te00", b"Te01", b"Te02"], 6);
         }
-        for k in [b"Tg04", b"Tg05", b"Tg0C", b"Tg0D", b"Tg0f", b"Tg0j"] {
-            if self.smc_gpu_temp.len() >= 4 {
-                break;
-            }
-            if let Some(inf) = sm.key_info(d::fourcc(k)).filter(|&i| d::Smc::numeric_type(i)) {
-                self.smc_gpu_temp.push((d::fourcc(k), inf));
-            }
-        }
+        self.smc_gpu_temp = some(&[b"Tg04", b"Tg05", b"Tg0C", b"Tg0D", b"Tg0f", b"Tg0j"], 4);
         // kept open even without power keys: fans and the sensors panel use it
         self.smc = Some(sm);
     }
@@ -1128,37 +1093,51 @@ impl Mac {
         }
     }
 
-    /// Read battery %, AC status, battery watts, and adapter input watts in a
-    /// single IOKit IPC on the 10 s slow tick instead of 6+ IPCs per sample.
-    fn read_battery_slow(&mut self, reg: &mut Registry) {
+    /// Every AppleSmartBattery property, in one IOKit IPC (instead of one
+    /// per property).
+    fn batt_props(&self) -> Option<Cf> {
         if self.batt == 0 {
-            return;
+            return None;
         }
         let mut raw_dict: CFTypeRef = std::ptr::null();
         // SAFETY: self.batt is a live io_object_t; raw_dict is a valid out-pointer (+1 on success).
-        let Some(dict) = (if unsafe { d::IORegistryEntryCreateCFProperties(self.batt, &mut raw_dict, std::ptr::null(), 0) } == 0 {
-            Cf::new(raw_dict)
-        } else {
-            None
-        }) else {
-            return;
-        };
+        if unsafe { d::IORegistryEntryCreateCFProperties(self.batt, &mut raw_dict, std::ptr::null(), 0) } != 0 {
+            return None;
+        }
+        Cf::new(raw_dict)
+    }
+
+    /// Charge % from the battery properties.
+    fn batt_pct(&self, dict: &Cf) -> Option<f64> {
         let bprop = |k: &Cf| d::dict_i64(dict.ptr(), k);
-        self.batt_pct_last = match (bprop(&self.k.cur_cap), bprop(&self.k.max_cap)) {
+        match (bprop(&self.k.cur_cap), bprop(&self.k.max_cap)) {
             (Some(cur), Some(max)) if max > 0 => Some(100.0 * cur as f64 / max as f64),
             _ => None,
-        };
-        self.ac_last = bprop(&self.k.ext);
-        // AvgTimeToFull while charging, AvgTimeToEmpty on battery; 65535
-        // means "still calculating"
-        let mins = if bprop(&self.bk.charging).unwrap_or(0) != 0 {
-            bprop(&self.bk.to_full)
-        } else if self.ac_last.unwrap_or(0) == 0 {
-            bprop(&self.bk.to_empty)
+        }
+    }
+
+    /// AvgTimeToFull while charging, AvgTimeToEmpty on battery (not on
+    /// `ext`ernal power); 65535 means "still calculating".
+    fn batt_minutes(&self, dict: &Cf, charging: bool, ext: bool) -> Option<f64> {
+        let mins = if charging {
+            d::dict_i64(dict.ptr(), &self.bk.to_full)
+        } else if !ext {
+            d::dict_i64(dict.ptr(), &self.bk.to_empty)
         } else {
             None
         };
-        self.batt_min_last = mins.filter(|&t| t > 0 && t < 65535).map(|t| t as f64);
+        mins.filter(|&t| t > 0 && t < 65535).map(|t| t as f64)
+    }
+
+    /// Read battery %, AC status, battery watts, and adapter input watts in a
+    /// single IOKit IPC on the 10 s slow tick instead of 6+ IPCs per sample.
+    fn read_battery_slow(&mut self, reg: &mut Registry) {
+        let Some(dict) = self.batt_props() else { return };
+        let bprop = |k: &Cf| d::dict_i64(dict.ptr(), k);
+        self.batt_pct_last = self.batt_pct(&dict);
+        self.ac_last = bprop(&self.k.ext);
+        let charging = bprop(&self.bk.charging).unwrap_or(0) != 0;
+        self.batt_min_last = self.batt_minutes(&dict, charging, self.ac_last.unwrap_or(0) != 0);
         if self.batt_min_last.is_some() && self.batt_min_id.is_none() {
             self.batt_min_id = Some(reg.add("batt.min", 1));
         }
@@ -1167,34 +1146,15 @@ impl Mac {
             _ => None,
         };
         if self.p_in_id.is_some() {
-            let t = d::dict_get(dict.ptr(), &self.k.telemetry);
-            self.p_in_last = if !t.is_null() && d::type_of(t) == d::CFDictionaryGetTypeID() {
-                telemetry_watts(d::dict_i64(t, &self.k.power_in))
-            } else {
-                None
-            };
+            // dict_i64 is None unless the telemetry is a dictionary
+            self.p_in_last = telemetry_watts(d::dict_i64(d::dict_get(dict.ptr(), &self.k.telemetry), &self.k.power_in));
         }
     }
 
     fn battery(&self, s: &Sample) -> Option<crate::sensors::Battery> {
-        if self.batt == 0 {
-            return None;
-        }
-        // Fetch all AppleSmartBattery properties in a single IOKit IPC instead of ~14 calls.
-        let mut raw_dict: CFTypeRef = std::ptr::null();
-        // SAFETY: self.batt is a live io_object_t; raw_dict is a valid out-pointer (+1 on success).
-        let dict = if unsafe { d::IORegistryEntryCreateCFProperties(self.batt, &mut raw_dict, std::ptr::null(), 0) } == 0 {
-            Cf::new(raw_dict)?
-        } else {
-            return None;
-        };
+        let dict = self.batt_props()?;
         let bprop = |k: &Cf| d::dict_i64(dict.ptr(), k);
-        let mut b = crate::sensors::Battery::default();
-        if let (Some(cur), Some(max)) = (bprop(&self.k.cur_cap), bprop(&self.k.max_cap))
-            && max > 0
-        {
-            b.pct = Some(100.0 * cur as f64 / max as f64);
-        }
+        let mut b = crate::sensors::Battery { pct: self.batt_pct(&dict), ..Default::default() };
         let f = |v: Option<i64>| v.map(|y| y as f64);
         b.cycles = f(bprop(&self.bk.cycles));
         b.design_cycles = f(bprop(&self.bk.design_cycles));
@@ -1215,36 +1175,20 @@ impl Mac {
         } else {
             "discharging"
         };
-        let mins = if charging {
-            bprop(&self.bk.to_full)
-        } else if !ext {
-            bprop(&self.bk.to_empty)
-        } else {
-            None
-        };
-        if let Some(t) = mins
-            && t > 0
-            && t < 65535
-        {
-            b.minutes = Some(t as f64);
-        }
+        b.minutes = self.batt_minutes(&dict, charging, ext);
+        // dict_i64 is None unless BatteryData / AdapterDetails are dictionaries
         let dd = d::dict_get(dict.ptr(), &self.bk.data);
-        if !dd.is_null() && d::type_of(dd) == d::CFDictionaryGetTypeID() {
-            let design = d::dict_i64(dd, &self.bk.design_cap);
-            let raw = d::dict_i64(dd, &self.bk.raw_max).or_else(|| d::dict_i64(dd, &self.bk.nominal));
-            b.design_mah = f(design);
-            b.full_mah = f(raw);
-            if let (Some(de), Some(r)) = (design, raw)
-                && de > 0
-            {
-                b.health = Some(100.0 * r as f64 / de as f64);
-            }
+        let design = d::dict_i64(dd, &self.bk.design_cap);
+        let raw = d::dict_i64(dd, &self.bk.raw_max).or_else(|| d::dict_i64(dd, &self.bk.nominal));
+        b.design_mah = f(design);
+        b.full_mah = f(raw);
+        if let (Some(de), Some(r)) = (design, raw)
+            && de > 0
+        {
+            b.health = Some(100.0 * r as f64 / de as f64);
         }
         if ext {
-            let ad = d::dict_get(dict.ptr(), &self.bk.adapter);
-            if !ad.is_null() && d::type_of(ad) == d::CFDictionaryGetTypeID() {
-                b.adapter_w = f(d::dict_i64(ad, &self.bk.watts));
-            }
+            b.adapter_w = f(d::dict_i64(d::dict_get(dict.ptr(), &self.bk.adapter), &self.bk.watts));
         }
         // Intel Macs report Temperature in 0.01 C; Apple Silicon has the gas gauge sensor
         if let Some(t) = bprop(&self.bk.temp) {
@@ -1300,30 +1244,9 @@ impl Mac {
         if now.saturating_sub(self.smc_temps_ns) >= 4 * SEC {
             self.smc_temps_ns = now;
             if let Some(sm) = &self.smc {
-                let n = self.smc_list.len();
                 // temperatures from one cursor, rails from the other
-                let (mut temps, mut i) = (0, 0);
-                while i < n && temps < 40 {
-                    i += 1;
-                    self.smc_tcur = (self.smc_tcur + 1) % n;
-                    let k = &mut self.smc_list[self.smc_tcur];
-                    if k.rail {
-                        continue;
-                    }
-                    k.value = sm.read_value(k.key, k.info);
-                    temps += 1;
-                }
-                let (mut rails, mut i) = (0, 0);
-                while i < n && rails < 8 {
-                    i += 1;
-                    self.smc_rcur = (self.smc_rcur + 1) % n;
-                    let k = &mut self.smc_list[self.smc_rcur];
-                    if !k.rail {
-                        continue;
-                    }
-                    k.value = sm.read_value(k.key, k.info);
-                    rails += 1;
-                }
+                reread_smc(sm, &mut self.smc_list, &mut self.smc_tcur, false, 40);
+                reread_smc(sm, &mut self.smc_list, &mut self.smc_rcur, true, 8);
             }
         }
         for k in &self.smc_list {
@@ -1496,7 +1419,7 @@ impl Mac {
         if self.n_e > 0 {
             let _ = writeln!(out, "cores.e={}", self.n_e);
         }
-        if let Some(bt) = d::sysctl_int::<libc::timeval>("kern.boottime")
+        if let Some(bt) = d::sysctl_int::<libc::timeval>(c"kern.boottime")
             && bt.tv_sec > 0
         {
             let _ = writeln!(out, "boot={}", bt.tv_sec);
@@ -1504,9 +1427,10 @@ impl Mac {
         if self.ior.is_some() {
             let _ = writeln!(out, "gpu.m0={} GPU", self.cpu_name);
         }
+        let addrs = crate::sys::ipv4_addrs();
         for n in &self.nets {
             let _ = writeln!(out, "if.{}={}", n.name, n.kind);
-            if let Some(a) = crate::sys::ipv4_of(&n.name) {
+            if let Some(a) = crate::sys::ipv4_in(&addrs, &n.name) {
                 let _ = writeln!(out, "addr.{}={a}", n.name);
             }
         }
@@ -1528,12 +1452,11 @@ impl Mac {
     }
 
     pub fn set_profile(&mut self, on: bool) {
-        self.profiling = on;
-        self.prof_ns = [0; 10];
+        self.prof.set(on);
     }
 
     pub fn profile(&self) -> Vec<(&'static str, u64)> {
-        PROF_NAMES.iter().copied().zip(self.prof_ns).collect()
+        self.prof.list()
     }
 }
 
@@ -1586,35 +1509,13 @@ pub fn classify_temp(name: &str) -> Option<TempKind> {
 
 /// Name of the Tailscale interface: a utun with an IPv4 address in 100.64.0.0/10.
 fn tailscale_if() -> Option<String> {
-    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    // SAFETY: ifap is a valid out-pointer.
-    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
-        return None;
-    }
     let mut found = None;
-    let mut it = ifap;
-    while !it.is_null() {
-        // SAFETY: it is a node of the list getifaddrs returned (freed below).
-        let ifa = unsafe { &*it };
-        it = ifa.ifa_next;
-        if ifa.ifa_addr.is_null() {
-            continue;
-        }
-        // SAFETY: ifa_addr is non-null and its family says whether it is a sockaddr_in.
-        let a = unsafe {
-            if (*ifa.ifa_addr).sa_family as c_int != libc::AF_INET {
-                continue;
-            }
-            (*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr.to_ne_bytes()
-        };
-        // SAFETY: ifa_name is a NUL-terminated C string.
-        let nm = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+    crate::sys::for_each_ipv4(|name, a| {
+        let nm = name.to_string_lossy();
         if nm.starts_with("utun") && a[0] == 100 && (a[1] & 0xc0) == 64 {
             found = Some(nm.into_owned());
         }
-    }
-    // SAFETY: ifap came from getifaddrs and is not used afterwards.
-    unsafe { libc::freeifaddrs(ifap) };
+    });
     found
 }
 
@@ -1637,9 +1538,10 @@ struct RtEntry {
     obytes: u64,
 }
 
-/// Walk sysctl NET_RT_IFLIST2 RTM_IFINFO2 messages without allocating.
-fn for_each_rt_entry(buf: &mut [u8], mut f: impl FnMut(RtEntry)) {
-    let mut mib: [c_int; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, 0];
+/// Walk the RTM_IFINFO2 messages of sysctl NET_RT_IFLIST2 for interface
+/// `index` (0: every interface) without allocating.
+fn for_each_rt_entry(index: u32, buf: &mut [u8], mut f: impl FnMut(RtEntry)) {
+    let mut mib: [c_int; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, index as c_int];
     let mut len = buf.len();
     // SAFETY: buf is writable for len bytes.
     let r = unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
@@ -1651,15 +1553,8 @@ fn for_each_rt_entry(buf: &mut [u8], mut f: impl FnMut(RtEntry)) {
 
 /// Fetch one interface's RTM_IFINFO2 entry by interface index.
 fn rt_entry_for(index: u32, buf: &mut [u8]) -> Option<RtEntry> {
-    let mut mib: [c_int; 6] = [libc::CTL_NET, libc::PF_ROUTE, 0, 0, libc::NET_RT_IFLIST2, index as c_int];
-    let mut len = buf.len();
-    // SAFETY: buf is writable for len bytes.
-    let r = unsafe { libc::sysctl(mib.as_mut_ptr(), mib.len() as c_uint, buf.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut(), 0) };
-    if r != 0 {
-        return None;
-    }
     let mut found = None;
-    parse_rt_into(&buf[..len.min(buf.len())], &mut |e| {
+    for_each_rt_entry(index, buf, |e| {
         if e.index == index {
             found = Some(e);
         }
