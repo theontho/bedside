@@ -112,10 +112,19 @@ pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
     };
     #[cfg(unix)]
     let f = o.open(cfg.data_dir.join("lock"))?;
-    // SAFETY: valid fd owned by f.
+    // A process forked while the lock was held (by a thread of a process that
+    // has just let it go) shares the lock until it execs or exits: retry for
+    // a moment before calling the holder another daemon.
     #[cfg(unix)]
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
+    for tries in 0.. {
+        // SAFETY: valid fd owned by f.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        if tries == 10 {
+            return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     Ok(f)
 }
