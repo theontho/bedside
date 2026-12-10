@@ -290,6 +290,8 @@ fn a_tokens_file_others_can_read_stops_the_daemon() {
 
 /// `bedside connect --stdio` carries frames both ways between a pipe and the
 /// daemon's local socket, with no token: what a client runs over SSH.
+#[cfg(unix)]
+#[cfg(unix)]
 #[test]
 fn connect_stdio_bridges_to_the_local_daemon() {
     let s = scratch("stdio");
@@ -312,7 +314,7 @@ fn connect_stdio_bridges_to_the_local_daemon() {
     // two pipelined requests: both answers come back, in order
     to.write_all(&frame(b'i', &[])).unwrap();
     to.write_all(&frame(b'n', &[])).unwrap();
-    let mut read = |from: &mut std::process::ChildStdout| {
+    let read = |from: &mut std::process::ChildStdout| {
         let mut h = [0u8; 4];
         from.read_exact(&mut h).unwrap();
         let mut b = vec![0u8; u32::from_le_bytes(h) as usize];
