@@ -246,6 +246,20 @@ pub fn split_args(cmd: &str) -> Vec<String> {
 }
 
 /// Windows FILETIME (100 ns since 1601) to Unix seconds.
+/// (volume serial number, file index) of an open file: its identity, which
+/// replacing it under the same name changes. (Its creation time does not:
+/// Windows gives a file created or renamed onto a name freed moments
+/// before the old file's creation time, "tunneling".)
+pub fn file_id(f: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    let mut i = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: an open file's handle and an out-pointer of the right type.
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut i) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((i.dwVolumeSerialNumber as u64, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64))
+}
+
 pub fn filetime_unix(ft: u64) -> i64 {
     (ft / 10_000_000) as i64 - 11_644_473_600
 }

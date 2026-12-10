@@ -8,7 +8,7 @@
 use super::parse::{Ctx, Kind};
 use std::fs::File;
 use std::io;
-use crate::sys::{FileExt, MetadataExt};
+use crate::sys::{self, FileExt, MetadataExt};
 use std::path::PathBuf;
 
 pub const CHUNK: usize = 1 << 20;
@@ -53,7 +53,8 @@ impl Tail {
         let m = std::fs::metadata(&self.path)?;
         self.size = m.len();
         self.mtime = m.mtime();
-        Ok(m.dev() != self.dev || m.ino() != self.ino || m.len() != self.off)
+        let (dev, ino) = sys::file_id(&self.path)?;
+        Ok(dev != self.dev || ino != self.ino || m.len() != self.off)
     }
 
     /// Read what was appended since the last call, at most `*budget` bytes
@@ -62,7 +63,7 @@ impl Tail {
     pub fn read_new(&mut self, budget: &mut usize, buf: &mut Vec<u8>, mut on_line: impl FnMut(&[u8], &mut Ctx)) -> io::Result<u64> {
         let f = File::open(&self.path)?;
         let m = f.metadata()?;
-        let (dev, ino, size) = (m.dev(), m.ino(), m.len());
+        let ((dev, ino), size) = (sys::file_id_of(&f)?, m.len());
         self.size = size;
         self.mtime = m.mtime();
         if dev != self.dev || ino != self.ino || size < self.off {

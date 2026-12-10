@@ -38,9 +38,43 @@ pub use crate::win::pipe::{LocalListener, LocalStream};
 #[cfg(unix)]
 pub use std::os::unix::fs::{FileExt, MetadataExt};
 
+/// (device, inode) of an open file: its identity, which replacing it under
+/// the same name (a rename over it) changes. Windows: (volume serial
+/// number, file index).
+pub fn file_id_of(f: &fs::File) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let m = f.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        crate::win::file_id(f)
+    }
+}
+
+/// `file_id_of` by path (Windows opens it for attributes only, sharing
+/// everything, so a writer or a rename is never blocked).
+pub fn file_id(p: &Path) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let m = fs::metadata(p)?;
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let f = fs::OpenOptions::new()
+            .access_mode(0)
+            .share_mode(crate::win::ffi::FILE_SHARE_READ | crate::win::ffi::FILE_SHARE_WRITE | crate::win::ffi::FILE_SHARE_DELETE)
+            .custom_flags(crate::win::ffi::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(p)?;
+        crate::win::file_id(&f)
+    }
+}
+
 #[cfg(windows)]
 pub trait MetadataExt {
-    fn dev(&self) -> u64;
     fn ino(&self) -> u64;
     fn mtime(&self) -> i64;
     fn mtime_nsec(&self) -> i64;
@@ -52,9 +86,6 @@ pub trait MetadataExt {
 
 #[cfg(windows)]
 impl MetadataExt for fs::Metadata {
-    fn dev(&self) -> u64 {
-        0
-    }
     fn ino(&self) -> u64 {
         std::os::windows::fs::MetadataExt::creation_time(self)
     }

@@ -366,6 +366,23 @@ pub const FILE_SHARE_READ: u32 = 1;
 pub const FILE_SHARE_WRITE: u32 = 2;
 pub const FILE_SHARE_DELETE: u32 = 4;
 pub const OPEN_EXISTING: u32 = 3;
+pub const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// GetFileInformationByHandle's answer (FILETIMEs as two DWORDs each).
+#[repr(C)]
+#[derive(Default)]
+pub struct BY_HANDLE_FILE_INFORMATION {
+    pub dwFileAttributes: u32,
+    pub ftCreationTime: [u32; 2],
+    pub ftLastAccessTime: [u32; 2],
+    pub ftLastWriteTime: [u32; 2],
+    pub dwVolumeSerialNumber: u32,
+    pub nFileSizeHigh: u32,
+    pub nFileSizeLow: u32,
+    pub nNumberOfLinks: u32,
+    pub nFileIndexHigh: u32,
+    pub nFileIndexLow: u32,
+}
 pub const DRIVE_FIXED: u32 = 3;
 pub const DRIVE_REMOVABLE: u32 = 2;
 
@@ -460,6 +477,7 @@ unsafe extern "system" {
         fs: *mut u16,
         fs_n: u32,
     ) -> BOOL;
+    pub fn GetFileInformationByHandle(h: HANDLE, info: *mut BY_HANDLE_FILE_INFORMATION) -> BOOL;
     pub fn CreateFileW(name: *const u16, access: u32, share: u32, sa: *mut c_void, disp: u32, flags: u32, tmpl: HANDLE) -> HANDLE;
     pub fn DeviceIoControl(
         h: HANDLE,
