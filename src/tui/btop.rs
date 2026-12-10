@@ -3736,9 +3736,9 @@ pub(crate) mod tests {
         s.clear();
         st.draw(&mut s);
         assert!(st.pv.want_procs && st.pv.want_sensors);
-        assert!(screen_has(&s, "c cpu"));
-        assert!(screen_has(&s, "e energy"));
-        assert!(!screen_has(&s, "n net")); // not offered by this host
+        assert!(screen_has(&s, "┐cpu▼┌") && screen_has(&s, "┐Time┌"));
+        assert!(screen_has(&s, "┐energy┌"));
+        assert!(!screen_has(&s, "┐net┌")); // not offered by this host
         assert!(screen_has(&s, "W est"));
         assert!(screen_has(&s, "37 other users"));
         assert!(screen_has(&s, "↑↓ 1-"));
