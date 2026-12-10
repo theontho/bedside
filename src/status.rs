@@ -192,7 +192,7 @@ pub fn chunk_stats(path: &str) -> io::Result<()> {
             e.body.len(),
             present,
             runs,
-            crate::sys::zf((e.body.len() * 8) as f64 / present.max(1) as f64));
+            (e.body.len() * 8) as f64 / present.max(1) as f64);
         total += e.body.len();
     }
     let _ = writeln!(o, "total {total} B of {} (header+names {})", data.len(), data.len() - total);
@@ -318,8 +318,8 @@ pub fn mutate(rng: &mut codec::Rng, data: &mut Vec<u8>) {
 }
 
 /// `fuzz-chunks --from DATA --out DIR [-n N] [--seed S]`: write N mutated
-/// copies of DATA's chunks (valid CRCs) into DIR/{raw,1m,15m}/ for any
-/// implementation's fsck/summary, and decode + query them in process.
+/// copies of DATA's chunks (valid CRCs) into DIR/{raw,1m,15m}/ for `fsck` or
+/// `summary --data DIR`, and decode + query them in process.
 pub fn fuzz_chunks(args: &Args) -> io::Result<()> {
     let from = Path::new(args.opt("--from").unwrap_or("."));
     let out = args.opt("--out").map(Path::new);

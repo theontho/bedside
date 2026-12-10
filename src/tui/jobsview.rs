@@ -2,7 +2,7 @@
 //! power, energy) plus jobs that ended in the last 24 h. Data comes from the
 //! daemon's 'j' request every 2 s.
 use super::term::{Color, Screen, Style};
-use super::{BLOCKS, zf, SBuf, human, pct_color, sf, watts_str};
+use super::{BLOCKS, SBuf, human, pct_color, sf, watts_str};
 use crate::json::{self, Value};
 use crate::proto::{Conn, req};
 use crate::sys;
@@ -85,10 +85,8 @@ pub struct View {
     /// When the shown list was cached (restored from the host cache), or 0
     /// when it is fresh from the daemon.
     pub cached_at: i64,
-    /// The daemon's config turns job tracking off (info `jobs=0`).
-    pub off: bool,
     /// The answer says agent-coord's state.json is missing (`agent_coord`
-    /// false; an older daemon does not say, and counts as found).
+    /// false).
     no_agent_coord: bool,
 }
 
@@ -163,13 +161,13 @@ impl View {
     }
 
     /// `tracked`: None while the host's info is unknown, Some(false) when its
-    /// daemon does not track agent-coord jobs (`jobs = false`, or an older
-    /// daemon). `macos`: jobs are process trees (measured energy, no pressure
+    /// daemon does not track agent-coord jobs (`jobs=0`: `jobs = false` in
+    /// its config). `macos`: jobs are process trees (measured energy, no pressure
     /// or per-process GPU).
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str, macos: bool) {
         let cost = |wh: f64| match price {
-            Some(p) => sf!(32, " {}{:.2}", cur, zf(wh / 1000.0 * p)),
+            Some(p) => sf!(32, " {}{:.2}", cur, wh / 1000.0 * p),
             None => SBuf::new(),
         };
         let w = s.w;
@@ -185,7 +183,7 @@ impl View {
                 return;
             }
             Some(false) => {
-                s.text(0, y + 1, if self.off { crate::jobs::MSG_OFF } else { crate::jobs::MSG_OLD }, Style::DIM, w);
+                s.text(0, y + 1, crate::jobs::MSG_OFF, Style::DIM, w);
                 return;
             }
             Some(true) => {}
@@ -225,7 +223,7 @@ impl View {
             // cores: used/reserved + sparkline
             let cn = r.cores_now.unwrap_or(0.0);
             let pct = (r.res_cores > 0.0).then(|| cn / r.res_cores * 100.0);
-            let mut x = s.text(0, y, &sf!(32, "CPU {:>5.2}/{:<4.1}", zf(cn), zf(r.res_cores)), pct_color(pct), w) + 1;
+            let mut x = s.text(0, y, &sf!(32, "CPU {:>5.2}/{:<4.1}", cn, r.res_cores), pct_color(pct), w) + 1;
             let sw = (w / 4).min(30).min(r.spark.len());
             let top = r.spark.iter().flatten().fold(r.res_cores.max(1.0) as f32, |m, &q| m.max(q));
             for i in 0..sw {
@@ -239,12 +237,12 @@ impl View {
             let mem = sf!(64, "mem {} pk {}/{}", human(r.mem_now.unwrap_or(0.0) * 1048576.0, ""), human(r.mem_peak, ""), res);
             x += s.text(x, y, &mem, Style::PLAIN, w.saturating_sub(x)) + 2;
             if r.vram.is_some() || r.vram_peak > 0.0 {
-                let g = sf!(48, "GPU {:.0}% {}", zf(r.sm.unwrap_or(0.0)), human(r.vram.unwrap_or(0.0) * 1048576.0, ""));
+                let g = sf!(48, "GPU {:.0}% {}", r.sm.unwrap_or(0.0), human(r.vram.unwrap_or(0.0) * 1048576.0, ""));
                 x += s.text(x, y, &g, pct_color(r.sm), w.saturating_sub(x)) + 2;
             }
             let pw = match r.watts {
-                Some(x) => sf!(64, "{} {:.1}Wh{}", watts_str(x), zf(r.e_wh), cost(r.e_wh)),
-                None => sf!(64, "n/a {:.1}Wh{}", zf(r.e_wh), cost(r.e_wh)),
+                Some(x) => sf!(64, "{} {:.1}Wh{}", watts_str(x), r.e_wh, cost(r.e_wh)),
+                None => sf!(64, "n/a {:.1}Wh{}", r.e_wh, cost(r.e_wh)),
             };
             let pl = pw.chars().count();
             if w > x + pl {
@@ -271,11 +269,11 @@ impl View {
                 tm.hour,
                 tm.min,
                 &*dur(r.wall),
-                zf(r.cores_avg),
-                zf(r.res_cores),
-                zf(r.cores_p95),
+                r.cores_avg,
+                r.res_cores,
+                r.cores_p95,
                 human(r.mem_peak, ""),
-                zf(r.e_wh),
+                r.e_wh,
                 cost(r.e_wh)
             );
             let over = r.res_cores > 0.0 && r.cores_p95 > r.res_cores * 1.1;
@@ -329,14 +327,10 @@ mod tests {
         let has = |s: &Screen, needle: &str| (0..s.h).any(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>().contains(needle));
         s.clear();
         v.draw(&mut s, "mac", true, Some(false), None, "$", false);
-        assert!(has(&s, "does not track agent-coord jobs (an older version)"));
-        assert!(!has(&s, "no agent-coord jobs running"));
-        let mut off = View { have: true, off: true, ..View::default() };
-        s.clear();
-        off.draw(&mut s, "mac", true, Some(false), None, "$", false);
         assert!(has(&s, "job tracking is off on this host"));
+        assert!(!has(&s, "no agent-coord jobs running"));
+        let mut off = View { have: true, ..View::default() };
         // no state.json: agent-coord is not installed (an answer without the key: found)
-        off.off = false;
         off.on_jobs(br#"{"live":[],"done":[],"agent_coord":false}"#);
         s.clear();
         off.draw(&mut s, "gpu-box", true, Some(true), None, "$", false);

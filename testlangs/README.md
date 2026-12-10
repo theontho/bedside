@@ -6,8 +6,8 @@ one could be chosen on measurements rather than taste. The comparison is
 repository root as `vitals`. This directory keeps the other ten:
 
 - **zig/**: the original implementation and the parity reference until the
-  decision. It also builds `vitals-rapl`, the RAPL helper the Rust daemon
-  uses on Linux.
+  decision. It also builds `vitals-rapl`, the RAPL helper the ports use;
+  bedside has its own, `bedside-rapl`, written in Rust.
 - the ports to **C, C++, Odin, Go, Nim, Swift, Objective-C, Python and
   TypeScript**.
 

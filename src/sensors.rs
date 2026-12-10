@@ -7,7 +7,6 @@
 // Readers for one OS (procfs and hwmon on Linux, proc_pid_rusage and the
 // SMC on macOS) are unused on the other; their tests run everywhere.
 #![allow(dead_code)]
-use crate::sys::zf;
 use std::fmt::Write as _;
 
 /// Group order for display. Unknown groups sort last.
@@ -37,9 +36,9 @@ pub fn field(out: &mut String, s: &str) {
 
 fn fmt_val(out: &mut String, unit: &str, v: f64) {
     let _ = match unit {
-        "V" | "A" => write!(out, "{:.3}", zf(v)),
-        "W" | "C" => write!(out, "{:.2}", zf(v)),
-        _ => write!(out, "{:.0}", zf(v)),
+        "V" | "A" => write!(out, "{:.3}", v),
+        "W" | "C" => write!(out, "{:.2}", v),
+        _ => write!(out, "{:.0}", v),
     };
 }
 

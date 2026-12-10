@@ -1206,7 +1206,7 @@ impl Linux {
             let _ = writeln!(out, "note.rapl={}", self.rapl.problem);
         }
         match self.rapl.mode {
-            Mode::Helper => out.push_str(if self.rapl.legacy { "rapl=helper-legacy\n" } else { "rapl=helper\n" }),
+            Mode::Helper => out.push_str("rapl=helper\n"),
             Mode::Direct => out.push_str("rapl=direct\n"),
             Mode::None => {}
         }
@@ -1214,7 +1214,7 @@ impl Linux {
             let it = &self.hw.items[item];
             let _ = writeln!(out, "fan.{k}={}", it.label);
             if let Some(x) = it.max {
-                let _ = writeln!(out, "fan.{k}.max={:.0}", sys::zf(x));
+                let _ = writeln!(out, "fan.{k}.max={:.0}", x);
             }
         }
         out.push_str("sensors=1\n");

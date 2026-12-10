@@ -170,7 +170,7 @@ fn auth_required_daemon_over_tcp() {
     // a few samples for export and summary
     std::thread::sleep(Duration::from_secs(4));
 
-    // an old (protocol 1) client: an E frame straight away, then EOF
+    // requests before the handshake: an E frame straight away, then EOF
     let mut c = TcpStream::connect(&addr).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     c.write_all(&[frame(b'i', b""), frame(b's', b"")].concat()).unwrap();
@@ -242,42 +242,29 @@ fn auth_required_daemon_over_tcp() {
 
     let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
     assert!(log.contains("TCP API auth: required"), "{log}");
-    assert!(log.contains("refused a client without a token"), "{log}");
     assert!(log.contains("failed attempt"), "{log}");
     assert!(!log.contains(key_line.split(' ').nth(1).unwrap().trim()), "no secret in the log");
 }
 
+/// `auth = "optional"` (served clients without a token) is gone: the
+/// daemon refuses to start and names the valid values.
 #[test]
-fn optional_mode_serves_old_and_new_clients() {
+fn auth_optional_is_a_config_error() {
     let s = scratch("authopt");
     let dir = &s.0;
-    let port = free_port();
-    let sock = dir.join("sock");
-    let addr = format!("127.0.0.1:{port}");
-    std::fs::write(
-        dir.join("config.toml"),
-        format!("[api]\nlisten = [\"{addr}\"]\nauth = \"optional\"\ntokens = \"{}\"\n[hosts]\nbox = {{ addr = \"{addr}\", token = \"file:{}\" }}\nbare = \"{addr}\"\n", dir.join("tokens").display(), dir.join("key").display()),
-    )
-    .unwrap();
+    std::fs::write(dir.join("config.toml"), format!("[api]\nlisten = [\"127.0.0.1:{}\"]\nauth = \"optional\"\ntokens = \"{}\"\n", free_port(), dir.join("tokens").display())).unwrap();
+    // every command reads the config: `token add` fails the same way
     let o = bedside(dir, &["token", "add", "laptop"]);
-    std::fs::write(dir.join("key"), &o.stdout).unwrap();
-    chmod(&dir.join("key"), 0o600);
-    let _d = start_daemon(dir, &sock);
-    wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok(), 20);
-    std::thread::sleep(Duration::from_secs(3));
-    // an old client is served
-    let mut c = TcpStream::connect(&addr).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    c.write_all(&frame(b'i', b"")).unwrap();
-    let (ty, p) = read_frame(&mut c).unwrap();
-    assert_eq!(ty, b'I');
-    assert!(String::from_utf8_lossy(&p).contains("proto=2\n"));
-    for h in ["box", "bare"] {
-        let o = bedside(dir, &["export", "--host", h, "--metrics", "cpu", "--csv", "--since", "5m"]);
-        assert!(o.status.success(), "{h}: {}", text(&o));
-    }
-    let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
-    assert!(log.contains("serving a client without a token"), "{log}");
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("\"required\" or \"off\""), "{}", text(&o));
+    let o = Command::new(bin())
+        .args(["daemon", "--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
+        .args(["--socket", dir.join("sock").to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("\"optional\"") && err.contains("\"required\" or \"off\""), "{}", text(&o));
 }
 
 #[test]
@@ -299,4 +286,48 @@ fn a_tokens_file_others_can_read_stops_the_daemon() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("readable by others"), "{}", text(&o));
     // and `token` refuses to touch it
     assert!(!bedside(dir, &["token", "list"]).status.success());
+}
+
+/// `bedside connect --stdio` carries frames both ways between a pipe and the
+/// daemon's local socket, with no token: what a client runs over SSH.
+#[cfg(unix)]
+#[cfg(unix)]
+#[test]
+fn connect_stdio_bridges_to_the_local_daemon() {
+    let s = scratch("stdio");
+    let dir = &s.0;
+    let sock = dir.join("sock");
+    std::fs::write(dir.join("config.toml"), "").unwrap();
+    let _d = start_daemon(dir, &sock);
+    wait_for("the daemon's socket", || std::os::unix::net::UnixStream::connect(&sock).is_ok(), 20);
+
+    let mut child = Command::new(bin())
+        .args(["connect", "--stdio", "--socket", sock.to_str().unwrap()])
+        .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut from = child.stdout.take().unwrap();
+    // two pipelined requests: both answers come back, in order
+    to.write_all(&frame(b'i', &[])).unwrap();
+    to.write_all(&frame(b'n', &[])).unwrap();
+    let read = |from: &mut std::process::ChildStdout| {
+        let mut h = [0u8; 4];
+        from.read_exact(&mut h).unwrap();
+        let mut b = vec![0u8; u32::from_le_bytes(h) as usize];
+        from.read_exact(&mut b).unwrap();
+        b
+    };
+    let info = read(&mut from);
+    assert_eq!(info[0], b'I', "{:?}", String::from_utf8_lossy(&info));
+    assert!(String::from_utf8_lossy(&info).contains("impl=bedside"));
+    let sensors = read(&mut from);
+    assert_ne!(sensors[0], b'E', "{:?}", String::from_utf8_lossy(&sensors));
+    // the end of stdin ends the session
+    drop(to);
+    let st = child.wait().unwrap();
+    assert!(st.success(), "{st:?}");
 }

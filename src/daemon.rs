@@ -45,8 +45,8 @@ const LINGER_NS: u64 = 2_000_000_000;
 /// How often the tokens file is checked for revocations while
 /// authenticated clients are connected.
 const TOKENS_CHECK_NS: u64 = 60_000_000_000;
-/// Pending-connection queue of each listener, as in the Zig daemon. std
-/// listens with 128; a short queue matters when the daemon stalls (a
+/// Pending-connection queue of each listener. std listens with 128; a
+/// short queue matters when the daemon stalls (a
 /// SIGSTOP, a starved process): once it is full, connects are refused at
 /// once, so a TUI falls back to sampling locally instead of waiting on a
 /// connection the daemon will not answer, and few dead connections pile
@@ -155,8 +155,7 @@ impl Listener {
 /// Where a client stands with authentication.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Gate {
-    /// served: the Unix socket, auth off, authenticated, or let in
-    /// without a token by auth = optional
+    /// served: the Unix socket, auth off, or authenticated
     Open,
     /// a TCP client that has not authenticated
     Pending,
@@ -189,6 +188,10 @@ struct Client {
     closing: bool,
     close_at_ns: u64,
     shut: bool,
+    /// the client closed its side (`connect --stdio` at the end of its
+    /// stdin): the requests it sent are still answered and the answers
+    /// sent, then the connection ends
+    eof: bool,
 }
 
 impl Client {
@@ -211,17 +214,16 @@ impl Client {
             closing: false,
             close_at_ns: 0,
             shut: false,
+            eof: false,
         }
     }
 
-    /// A TCP client must authenticate first unless auth is off; with auth
-    /// required, only the tiny handshake frames are read until it has.
+    /// A TCP client must authenticate first unless auth is off; only the
+    /// tiny handshake frames are read until it has.
     fn admit(&mut self, mode: Mode) {
-        if self.tcp && mode != Mode::Off {
+        if self.tcp && mode == Mode::Required {
             self.gate = Gate::Pending;
-            if mode == Mode::Required {
-                self.limit = PREAUTH_REQ;
-            }
+            self.limit = PREAUTH_REQ;
         }
     }
 
@@ -297,11 +299,12 @@ impl Client {
                 }
             }
         }
-        while self.pending() <= MAX_OUT && self.inbuf.len() < 4 + self.limit {
+        while !self.eof && self.pending() <= MAX_OUT && self.inbuf.len() < 4 + self.limit {
             let room = buf.len().min(4 + self.limit - self.inbuf.len());
             match self.stream.read(&mut buf[..room]) {
                 Ok(0) => {
-                    self.dead = true;
+                    // answer what it sent before ending (see `answer`)
+                    self.eof = true;
                     return;
                 }
                 Ok(n) => self.inbuf.extend_from_slice(&buf[..n]),
@@ -508,7 +511,7 @@ pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> 
             }
             Mode::Off
         }
-        m => Mode::parse(m).ok_or_else(|| format!("[api] auth = \"{m}\": use required, optional or off"))?,
+        m => Mode::parse(m).ok_or_else(|| format!("[api] auth = \"{m}\": use \"required\" or \"off\""))?,
     };
     if mode == Mode::Off {
         return Ok((mode, None));
@@ -658,8 +661,9 @@ impl<'a> Daemon<'a> {
             pfds.extend(self.listeners.iter().map(|l| crate::sys::PollFd { fd: l.fd(), events: crate::sys::POLLIN, revents: 0 }));
             pfds.extend(self.clients.iter().map(|c| crate::sys::PollFd {
                 fd: c.stream.as_raw_fd(),
-                // over the output cap: only write until the client catches up
-                events: if c.pending() > MAX_OUT { 0 } else { crate::sys::POLLIN } | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
+                // over the output cap: only write until the client catches up;
+                // after its EOF there is nothing more to read
+                events: if c.pending() > MAX_OUT || c.eof { 0 } else { crate::sys::POLLIN } | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
                 revents: 0,
             }));
             let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
@@ -884,7 +888,13 @@ impl<'a> Daemon<'a> {
             }
             c.active_ns = sys::mono_ns();
         }
-        self.clients[i].flush();
+        let c = &mut self.clients[i];
+        c.flush();
+        // its input ended: done once every request is answered and sent (a
+        // request held back by the output cap is answered after a flush)
+        if c.eof && c.pending() == 0 && c.next_frame().is_none() {
+            c.dead = true;
+        }
     }
 
     /// Answer one request into `out`; Err(name) becomes an 'E' frame.
@@ -996,21 +1006,10 @@ impl<'a> Daemon<'a> {
                 Err(if parsed.is_none() { auth::err::CORRUPT } else { auth::err::FAILED })
             }
             _ if c.gate == Gate::Open => Ok(false),
-            // an unauthenticated request (a protocol 1 client, or one without a token)
-            _ if mode == Mode::Required => {
-                if self.limiter.log_unauth(ip, now) {
-                    elog!("auth: refused a client without a token from {ip} (auth = required)");
-                }
+            // any other request before authenticating
+            _ => {
                 c.close(now);
                 Err(auth::err::REQUIRED)
-            }
-            _ => {
-                if self.limiter.log_unauth(ip, now) {
-                    elog!("auth: serving a client without a token from {ip} (auth = optional; logged once a minute per address)");
-                }
-                c.gate = Gate::Open;
-                c.limit = MAX_REQ;
-                Ok(false)
             }
         }
     }
@@ -1038,8 +1037,8 @@ impl<'a> Daemon<'a> {
                 let (start, stop) = (r.i64le().map_err(|_| "Corrupt")?, r.i64le().map_err(|_| "Corrupt")?);
                 let step = r.u32le().map_err(|_| "Corrupt")?.max(1);
                 let n = r.u16le().map_err(|_| "Corrupt")?;
-                // names are bytes on the wire, as in Zig: one that is not
-                // UTF-8 (or holds a NUL) matches no series and is echoed back
+                // names are bytes on the wire: one that is not UTF-8 (or
+                // holds a NUL) matches no series and is echoed back
                 let mut raw = Vec::with_capacity(n as usize);
                 for _ in 0..n {
                     let len = r.u16le().map_err(|_| "Corrupt")? as usize;
@@ -1147,7 +1146,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// A stalled daemon (nobody accepting) must refuse new connections
-    /// after a short queue, as the Zig daemon does, so a TUI's connect fails
+    /// after a short queue, so a TUI's connect fails
     /// and it samples locally instead of waiting on a dead connection.
     #[test]
     #[cfg(unix)]
@@ -1286,8 +1285,8 @@ mod tests {
         crate::sensors::parse(&body, 1000); // well-formed or empty
     }
 
-    /// Regression (hostile-client q-bad-names): a name that is not UTF-8
-    /// got `E:Corrupt` for the whole query; Zig answers with empty series.
+    /// Regression: a name that is not UTF-8 got `E:Corrupt` for the whole
+    /// query instead of an empty series for that name.
     #[test]
     fn query_names_that_are_not_utf8_get_empty_series() {
         let (_root, cfg) = test_cfg("dqn");
@@ -1318,8 +1317,7 @@ mod tests {
     }
 
     /// Regression: `q` with start = i64::MIN, end = i64::MAX overflowed
-    /// `stop - start` and killed the daemon (hostile-client q-i64-full,
-    /// q-near-i64min).
+    /// `stop - start` and killed the daemon.
     #[test]
     fn extreme_query_times_get_bad_range_not_a_panic() {
         let (_root, cfg) = test_cfg("dq");
@@ -1350,7 +1348,7 @@ mod tests {
         assert!(check_query(0, 3600, 1, &many).is_ok());
     }
 
-    /// Regression (hostile-client q-big-answer): a client pipelining large
+    /// Regression: a client pipelining large
     /// queries without reading had every answer buffered (Rust 333 MB).
     /// Now its further requests wait (back-pressure) instead of dropping it.
     #[test]
@@ -1499,6 +1497,49 @@ mod tests {
         assert!(cl.dead);
     }
 
+    /// Regression: a client that ends its input (`connect --stdio` at the
+    /// end of stdin) while an answer is backed up was dropped with the
+    /// answer unsent. Its pending output and the requests it sent are still
+    /// delivered; then the connection ends.
+    #[test]
+    #[cfg(unix)]
+    fn eof_with_output_backed_up_still_delivers_every_answer() {
+        let (_root, cfg) = test_cfg("deof");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        // a large answer the socket cannot take at once, then a request held
+        // back by the output cap, then the end of the input
+        let answer_len = 11 << 20;
+        d.clients[0].out.resize(answer_len, b'R');
+        c.write_all(b"\x01\x00\x00\x00i").unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        d.read_client(0);
+        assert!(!d.clients[0].dead);
+        c.set_nonblocking(true).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match c.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+            if !d.clients.is_empty() {
+                // what the poll loop does on POLLIN and POLLOUT
+                d.read_client(0);
+                d.clients[0].flush();
+                d.answer(0);
+                d.clients.retain(|c| !c.dead);
+            }
+        }
+        assert!(d.clients.is_empty(), "the connection ends once all is sent");
+        assert!(got[..answer_len].iter().all(|&b| b == b'R'));
+        assert_eq!(got[answer_len + 4], resp::INFO, "the held-back request was answered");
+        let n = u32::from_le_bytes(got[answer_len..answer_len + 4].try_into().unwrap()) as usize;
+        assert_eq!(got.len(), answer_len + 4 + n);
+    }
+
     // ------------------------------------------------------------ auth
 
     const SECRET: auth::Secret = [0x5a; 32];
@@ -1642,16 +1683,15 @@ mod tests {
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::RATE.as_bytes()));
     }
 
-    /// An old (protocol 1) client sends `i` straight away: with auth
-    /// required it gets `E AuthRequired` and the connection closes (no
-    /// hang); with auth optional it is served. A new client's `a` on the
+    /// A TCP client that sends `i` before authenticating gets
+    /// `E AuthRequired` and the connection closes (no hang). `a` on the
     /// Unix socket or with auth off says no token is needed.
     #[test]
-    fn auth_old_clients_and_modes() {
+    fn auth_unauthenticated_requests_and_modes() {
         let (_root, cfg) = auth_daemon("dauthold", "required");
         let mut d = test_daemon(&cfg);
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.30");
-        // an old TUI pipelines info and subscribe
+        // info and subscribe pipelined without a handshake
         let mut b = frame(req::INFO, b"");
         b.extend(frame(req::SUBSCRIBE, b""));
         let (ty, p) = roundtrip(&mut d, i, &mut c, &b);
@@ -1669,17 +1709,6 @@ mod tests {
         assert_eq!(hello(&mut d, ui, &mut u), (Mode::Off, None));
         let (ty, _) = roundtrip(&mut d, ui, &mut u, &frame(req::INFO, b""));
         assert_eq!(ty, resp::INFO);
-
-        let (_root2, cfg) = auth_daemon("dauthopt", "optional");
-        let mut d = test_daemon(&cfg);
-        let (mut c, i) = attach_tcp(&mut d, "100.64.0.32");
-        let (ty, _) = roundtrip(&mut d, i, &mut c, &frame(req::INFO, b""));
-        assert_eq!(ty, resp::INFO, "optional serves a client without a token");
-        // a wrong token is still refused
-        let (mut c, i) = attach_tcp(&mut d, "100.64.0.33");
-        assert_eq!(hello(&mut d, i, &mut c).0, Mode::Optional);
-        let (ty, _) = roundtrip(&mut d, i, &mut c, &response("laptop", &[0; 32]));
-        assert_eq!(ty, resp::ERR);
 
         let (_root3, cfg) = auth_daemon("dauthoff", "off");
         let mut d = test_daemon(&cfg);
@@ -1716,7 +1745,7 @@ mod tests {
         cfg.auth = "required".into();
         assert!(auth_setup(&cfg).unwrap_err().contains("no tokens file"));
         cfg.auth = "optional".into();
-        assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Optional);
+        assert!(auth_setup(&cfg).unwrap_err().contains("\"required\" or \"off\""));
         // a tokens file makes required the default
         auth::write_tokens(&cfg.tokens, &[auth::Token { name: "a".into(), secret: SECRET, extra: String::new() }]).unwrap();
         cfg.auth = String::new();

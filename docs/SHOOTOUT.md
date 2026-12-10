@@ -4,7 +4,7 @@ vitals exists in eleven implementations that share one on-disk format, one
 wire protocol, one CLI and one TUI: the Zig original (`testlangs/zig/src/`) and ports to
 Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python and TypeScript (Bun).
 By December 2026 every port had caught up with Zig `main` (the history is in
-[parity/REPORT.md](../parity/REPORT.md)), so they can be compared on the
+[PARITY.md](PARITY.md)), so they can be compared on the
 same work. One language will be kept; this document collects the numbers
 that decision needs.
 
@@ -865,7 +865,7 @@ Reading:
 - Python's single gpu-box timeout came while that machine had about 2,400
   processes and other jobs running. It has not been reproduced and may
   come from the load.
-- The previous recorded runs (parity/REPORT.md) also listed `keys` and
+- The previous recorded runs ([PARITY.md](PARITY.md)) also listed `keys` and
   `hostile-client` failures for the ports (Zig bugs Z2 to Z5). These are
   now ok for every port, because the ports took the Zig fixes.
 
@@ -891,7 +891,7 @@ recorded run, not a sum):
 
 Every port also passed the 440-archive LZMA bit-flip set and the
 `compare-import.py` corpora identically to Zig in the zig-fixes3 round
-(parity/REPORT.md).
+([PARITY.md](PARITY.md)).
 
 ### Zig bugs the ports found
 
@@ -899,7 +899,7 @@ Porting turned out to be an adversarial review of the reference: every
 port reread the Zig code with different rules, and most found real bugs.
 Counts are what each port's COMPARISON.md lists as new (bugs already listed
 by an earlier port are not counted again); all were fixed in Zig or are
-recorded in parity/REPORT.md. Data:
+recorded in [PARITY.md](PARITY.md). Data:
 [shootout/zig-bugs-found.csv](shootout/zig-bugs-found.csv).
 
 | found by | Zig bugs | the most serious |

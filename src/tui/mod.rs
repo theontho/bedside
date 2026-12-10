@@ -52,8 +52,6 @@ pub struct Dump {
     pub scroll: usize,
 }
 
-pub use crate::sys::zf;
-
 thread_local! {
     /// Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names
     /// and IP addresses ("host 2", tab number); 2 also hides hardware and OS
@@ -145,7 +143,7 @@ impl<const N: usize> fmt::Display for SBuf<N> {
 /// STATUS_MAX - 3 bytes (cut on a character boundary) and "…" (set_status).
 pub(crate) const STATUS_MAX: usize = 512;
 
-/// `args` formatted for a buffer of `max` bytes (as Zig's sys.fmtCut): text
+/// `args` formatted for a buffer of `max` bytes: text
 /// that does not fit is cut rather than dropped, to the longest prefix that
 /// ends on a character boundary and leaves room for "…" (3 bytes), then "…".
 /// Under 3 bytes only the cut prefix is kept.
@@ -194,9 +192,9 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
     for (i, u) in units.iter().enumerate() {
         if n.abs() < 1000.0 || i == units.len() - 1 {
             return match i {
-                0 => sf!(24, "{n:.0}B{suffix}", n = zf(n)),
-                _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}", n = zf(n)),
-                _ => sf!(24, "{n:.0}{u}{suffix}", n = zf(n)),
+                0 => sf!(24, "{n:.0}B{suffix}"),
+                _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}"),
+                _ => sf!(24, "{n:.0}{u}{suffix}"),
             };
         }
         n /= base;
@@ -207,9 +205,9 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
 /// Format a temperature in °C according to `[btop] temp_scale`.
 pub(crate) fn fmt_temp(c: f64) -> SBuf<16> {
     match btheme::opts().temp_scale {
-        btheme::TempScale::Celsius => sf!(16, "{:.0}°C", zf(c)),
-        btheme::TempScale::Fahrenheit => sf!(16, "{:.0}°F", zf(c * 9.0 / 5.0 + 32.0)),
-        btheme::TempScale::Kelvin => sf!(16, "{:.0}K", zf(c + 273.15)),
+        btheme::TempScale::Celsius => sf!(16, "{:.0}°C", c),
+        btheme::TempScale::Fahrenheit => sf!(16, "{:.0}°F", c * 9.0 / 5.0 + 32.0),
+        btheme::TempScale::Kelvin => sf!(16, "{:.0}K", c + 273.15),
     }
 }
 
@@ -223,20 +221,18 @@ pub(crate) fn mem_press_word(level: Option<f64>) -> Option<&'static str> {
 }
 
 /// macOS memory pressure label for the TUI memory box: percentage from
-/// `mem.press.pct` plus the band word when warn/critical, or the band word
-/// alone on older daemons. Returns `(label, warn_style)`.
+/// `mem.press.pct` plus the band word when warn/critical. Returns
+/// `(label, warn_style)`.
 pub(crate) fn mem_press_label(pct: Option<f64>, level: Option<f64>) -> Option<(SBuf<32>, bool)> {
-    let word = mem_press_word(level);
-    match (pct, word) {
-        (Some(p), Some(w)) => Some((sf!(32, "{p:.0}% {w}", p = zf(p)), true)),
-        (Some(p), None) => Some((sf!(32, "{p:.0}%", p = zf(p)), p >= 50.0)),
-        (None, Some(w)) => Some((sf!(32, "{w}"), true)),
-        (None, None) => None,
-    }
+    let p = pct?;
+    Some(match mem_press_word(level) {
+        Some(w) => (sf!(32, "{p:.0}% {w}"), true),
+        None => (sf!(32, "{p:.0}%"), p >= 50.0),
+    })
 }
 
 pub(crate) fn watts_str(w: f64) -> SBuf<16> {
-    if w < 10.0 { sf!(16, "{w:.1}W", w = zf(w)) } else { sf!(16, "{w:.0}W", w = zf(w)) }
+    if w < 10.0 { sf!(16, "{w:.1}W") } else { sf!(16, "{w:.0}W") }
 }
 
 pub(crate) fn ulen(s: &str) -> usize {
@@ -945,6 +941,7 @@ struct HostCache {
     h_tx: Hist,
     jobs: Vec<u8>,
     agents: Vec<u8>,
+    panels: panels::PanelData,
 }
 
 /// Everything but the screen, so drawing can borrow state and screen apart.
@@ -1161,7 +1158,7 @@ impl<'c> State<'c> {
     }
 
     fn set_status(&mut self, args: fmt::Arguments) {
-        // cut with "…" past STATUS_MAX bytes, as the Zig TUI's 512-byte buffer
+        // cut with "…" past STATUS_MAX bytes, so a long path cannot flood the line
         self.status = fmt_cut(STATUS_MAX, args);
     }
 
@@ -1189,6 +1186,7 @@ impl<'c> State<'c> {
             h_tx: self.h_tx.clone(),
             jobs: std::mem::take(&mut self.jobs.raw),
             agents: std::mem::take(&mut self.agents.raw),
+            panels: self.pv.take_data(),
         }));
     }
 
@@ -1217,6 +1215,7 @@ impl<'c> State<'c> {
         if !hc.agents.is_empty() {
             self.agents.restore(&hc.agents, hc.saved);
         }
+        self.pv.restore_data(hc.panels);
         Some(hc.saved)
     }
 
@@ -1528,10 +1527,16 @@ impl<'c> State<'c> {
     }
 
     /// Process every buffered frame from the daemon without per-frame allocation.
-    fn drain_frames(&mut self) {
+    /// Handle every frame received. True when one should show at once: an
+    /// answer to a request (processes, sensors, info, jobs, agents, history)
+    /// or the first live sample of a host; later live samples may wait for
+    /// the `update_ms` redraw limit.
+    fn drain_frames(&mut self) -> bool {
         let mut p = std::mem::take(&mut self.frame_buf);
+        let mut now = false;
         while let Some(cn) = self.conn.as_mut() {
             let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
+            now |= ty != resp::LIVE || !self.have_data;
             match ty {
                 resp::DIRECTORY => self.on_directory(&p),
                 resp::LIVE => self.on_live(&p),
@@ -1545,6 +1550,7 @@ impl<'c> State<'c> {
             }
         }
         self.frame_buf = p;
+        now
     }
 
     fn on_directory(&mut self, p: &[u8]) {
@@ -1666,7 +1672,7 @@ impl<'c> State<'c> {
         let cur = self.info.get("currency").unwrap_or("$");
         if self.zoomed() {
             let kwh = self.z.kwh;
-            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price)));
+            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
         }
         let t = pw.total?;
         let plug = self.dir.get("p.wall");
@@ -1682,7 +1688,7 @@ impl<'c> State<'c> {
         } else {
             " wall est."
         };
-        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall)))
+        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", wall / 1000.0 * price, wall * 24.0 / 1000.0 * price))
     }
 
     fn power(&self, look: Look) -> Power<'_> {
@@ -1792,38 +1798,54 @@ impl<'c> State<'c> {
     }
 
     fn toggle_help_opt(&mut self) {
-        let mut o = btheme::opts();
         match self.help_sel {
-            0 => o.graph_symbol = o.graph_symbol.next(),
-            1 => o.low_color = !o.low_color,
-            2 => o.temp_scale = o.temp_scale.next(),
-            3 => o.base_10_sizes = !o.base_10_sizes,
-            4 => o.rounded = !o.rounded,
-            5 => o.background = !o.background,
-            6 => o.cpu_upper = o.cpu_upper.next(),
-            7 => o.cpu_lower = o.cpu_lower.next(),
-            8 => o.single_graph = !o.single_graph,
+            0 => btheme::update_opts(|o| o.graph_symbol = o.graph_symbol.next()),
+            1 => btheme::update_opts(|o| o.low_color = !o.low_color),
+            2 => btheme::update_opts(|o| o.temp_scale = o.temp_scale.next()),
+            3 => btheme::update_opts(|o| o.base_10_sizes = !o.base_10_sizes),
+            4 => btheme::update_opts(|o| o.rounded = !o.rounded),
+            5 => btheme::update_opts(|o| o.background = !o.background),
+            6 => btheme::update_opts(|o| o.cpu_upper = o.cpu_upper.next()),
+            7 => btheme::update_opts(|o| o.cpu_lower = o.cpu_lower.next()),
+            8 => btheme::update_opts(|o| o.single_graph = !o.single_graph),
             9 => {
                 self.disk_io_mode = !self.disk_io_mode;
-                o.io_mode = self.disk_io_mode;
+                let on = self.disk_io_mode;
+                btheme::update_opts(|o| o.io_mode = on);
             }
-            10 => o.vim_keys = !o.vim_keys,
-            11 => o.update_ms = btheme::next_update_ms(o.update_ms),
-            12 => btheme::next_preset(),
-            13 => o.proc_per_core = !o.proc_per_core,
+            10 => btheme::update_opts(|o| o.vim_keys = !o.vim_keys),
+            11 => btheme::update_opts(|o| o.update_ms = btheme::next_update_ms(o.update_ms)),
+            // picking a palette stops following btop's: the palette and the
+            // flag are saved as they are after the switch
+            12 => {
+                btheme::next_preset();
+                self.sync_btop_opts();
+            }
+            13 => btheme::update_opts(|o| o.proc_per_core = !o.proc_per_core),
+            14 => {
+                btheme::set_follow(!btheme::following());
+                self.sync_btop_opts();
+            }
             _ => return,
         }
-        btheme::set_opts(o);
         self.persist_btop_opts();
+    }
+
+    /// The options `State` keeps its own copy of, after the options were
+    /// reloaded (following btop turned on or off, btop.conf edited).
+    fn sync_btop_opts(&mut self) {
+        let o = btheme::opts();
+        self.net_sync = o.net_sync;
+        self.disk_io_mode = o.io_mode;
+        self.net_iface = btheme::with_text(|t| (!t.net_iface.is_empty()).then(|| t.net_iface.clone()));
+        self.layout.valid = false;
     }
 
     /// `C`: process CPU% of one core (can exceed 100) or of the whole machine.
     fn toggle_proc_per_core(&mut self) {
-        let mut o = btheme::opts();
-        o.proc_per_core = !o.proc_per_core;
-        btheme::set_opts(o);
+        btheme::update_opts(|o| o.proc_per_core = !o.proc_per_core);
         self.persist_btop_opts();
-        self.set_status(format_args!("process CPU%: {}", if o.proc_per_core { "of one core" } else { "of all cores" }));
+        self.set_status(format_args!("process CPU%: {}", if btheme::opts().proc_per_core { "of one core" } else { "of all cores" }));
     }
 
     fn persist_btop_opts(&mut self) {
@@ -2065,17 +2087,15 @@ impl<'c> State<'c> {
                 }
                 b's' | b'S' => {
                     self.net_sync = !self.net_sync;
-                    let mut o = btheme::opts();
-                    o.net_sync = self.net_sync;
-                    btheme::set_opts(o);
+                    let on = self.net_sync;
+                    btheme::update_opts(|o| o.net_sync = on);
                     self.persist_btop_opts();
                 }
                 b'i' => self.cycle_net_iface(),
                 b'I' => {
                     self.disk_io_mode = !self.disk_io_mode;
-                    let mut o = btheme::opts();
-                    o.io_mode = self.disk_io_mode;
-                    btheme::set_opts(o);
+                    let on = self.disk_io_mode;
+                    btheme::update_opts(|o| o.io_mode = on);
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
@@ -2557,7 +2577,7 @@ impl P<'_> {
     /// `LABEL ████░░░ 42% right` (the bar takes the width left over).
     fn bar_line(&mut self, label: &str, pct: Option<f64>, right: &str, rw: usize, value: Option<&str>, lw: usize) {
         let vb = match pct {
-            Some(v) => sf!(16, "{v:3.0}%", v = zf(v)),
+            Some(v) => sf!(16, "{v:3.0}%"),
             None => sf!(16, " n/a"),
         };
         let value = value.unwrap_or(&vb);
@@ -2625,7 +2645,7 @@ impl P<'_> {
         let segs: Vec<_> = all.iter().enumerate().filter(|(i, _)| *i != 2 || comp_v.is_some()).map(|(_, s)| *s).collect();
         let used = app + wired + comp;
         let pct = 100.0 * used / mt;
-        let value = sf!(16, "{pct:3.0}%", pct = zf(pct));
+        let value = sf!(16, "{pct:3.0}%");
         let vw = ulen(&value).max(4);
         let need = 4 + 1 + 1 + vw + 1 + rw;
         let bw = if self.w > need + 4 { self.w - need } else { 4 };
@@ -2773,7 +2793,7 @@ impl P<'_> {
 }
 
 /// `--dump WxH`: None when it is not two numbers or larger than a terminal
-/// (as in Zig, over 900 columns or 1000 rows).
+/// (over 900 columns or 1000 rows).
 pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
     let (w, h) = spec.split_once('x')?;
     let (w, h): (usize, usize) = (w.parse().ok()?, h.parse().ok()?);
@@ -2850,12 +2870,10 @@ impl State<'_> {
                 self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
                 b'a'
             } else {
-                // the daemon advertises job tracking with jobs=1 (Linux and
-                // macOS); only judge once the host's info has arrived
-                // (jobs=0: off in its config)
-                let jv = self.info.get("jobs");
-                self.jobs.off = jv == Some("0");
-                let tracked = self.info.get("host").map(|_| jv == Some("1"));
+                // the daemon advertises job tracking with jobs=1, jobs=0 when
+                // it is off in its config; only judge once the host's info
+                // has arrived
+                let tracked = self.info.get("host").map(|_| self.info.get("jobs") == Some("1"));
                 let macos = self.info.get("os") == Some("macos");
                 let cur = self.info.get("currency").unwrap_or("$");
                 self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
@@ -3010,9 +3028,9 @@ impl State<'_> {
         let m = self.mode.name();
         let mode = if self.offset > 0 { sf!(32, "{m} -{}h", self.offset.div_euclid(3600)) } else { sf!(32, "{m}") };
         let ivl = if btheme::opts().update_ms > 0 {
-            btheme::update_ms_label(btheme::opts().update_ms)
+            btheme::rate_label(btheme::opts().update_ms, self.interval_s)
         } else {
-            sf!(16, "{}s", self.interval_s)
+            sf!(32, "{}s", self.interval_s)
         };
         let btop_ = self.style == ViewStyle::Btop;
         let sync = match (btop_, self.net_sync) {
@@ -3123,13 +3141,13 @@ impl State<'_> {
             }
             let hot = cores.iter().filter(|&&v| v >= 90.0).count();
             let detail = match (d.get("cpu.e"), d.get("cpu.p")) {
-                (Some(e), Some(pp)) => sf!(48, "E {e:.0}%  P {pp:.0}%  ·  ", e = zf(e), pp = zf(pp)),
+                (Some(e), Some(pp)) => sf!(48, "E {e:.0}%  P {pp:.0}%  ·  "),
                 _ => SBuf::new(),
             };
             let line = if hot > 0 {
-                sf!(160, "{detail}max c{top} {:.0}%  ·  {hot} of {nc} ≥90%", zf(cores[top]))
+                sf!(160, "{detail}max c{top} {:.0}%  ·  {hot} of {nc} ≥90%", cores[top])
             } else {
-                sf!(160, "{detail}max c{top} {:.0}%  ·  {nc} cores", zf(cores[top]))
+                sf!(160, "{detail}max c{top} {:.0}%  ·  {nc} cores", cores[top])
             };
             p.txt(0, &line, Style::DIM);
             p.nl();
@@ -3158,7 +3176,7 @@ impl State<'_> {
             p.bar_line("SWAP", Some(100.0 * su / st), &right, rw, None, 4);
         }
         if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
-            p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), Style::fg(Color::Yellow));
+            p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", d.get("psi.io").unwrap_or(0.0)), Style::fg(Color::Yellow));
             p.nl();
         } else if let Some((lbl, warn)) = mem_press_label(d.get("mem.press.pct"), d.get("mem.press")) {
             let st = if warn { Style::fg(Color::Yellow) } else { Style::DIM };
@@ -3202,7 +3220,7 @@ impl State<'_> {
             && let Some(clk) = d.get(&sf!(32, "{pre}.sm")) {
                 let why = btop::gpu_throttle(d.get(&sf!(32, "{pre}.thr")));
                 let sep = if why.is_some() { "  " } else { "" };
-                p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or(""), clk = zf(clk)), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
+                p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or("")), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
                 p.nl();
             }
     }
@@ -3221,7 +3239,7 @@ impl State<'_> {
         // extras (right aligned)
         if let Some(b) = self.dir.get("batt") {
             let ac = if self.dir.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
-            let extra = sf!(96, "batt {b:.0}%{ac}", b = zf(b));
+            let extra = sf!(96, "batt {b:.0}%{ac}");
             let el = ulen(&extra);
             if x + 2 + el <= p.w {
                 p.txt(p.w - el, &extra, Style::DIM);
@@ -3250,8 +3268,8 @@ impl State<'_> {
                 continue;
             };
             let right = match (pt.limit, pw.total) {
-                (Some(l), _) => sf!(32, "of {l:.0}W", l = zf(l)),
-                (None, Some(_)) => sf!(32, "{:.0}% of total", zf(100.0 * w / reference)),
+                (Some(l), _) => sf!(32, "of {l:.0}W"),
+                (None, Some(_)) => sf!(32, "{:.0}% of total", 100.0 * w / reference),
                 _ => SBuf::new(),
             };
             p.bar_line(pt.label, Some(100.0 * w / pt.limit.unwrap_or(reference)), &right, rw, Some(&watts_str(w)), lw);
@@ -3434,12 +3452,23 @@ impl App<'_> {
         let mut next_local_ns = sys::mono_ns() + 300_000_000;
         let mut dirty = true;
         let mut last_draw_ns = 0u64;
+        // a live sample held back by the update_ms limit, drawn at this time
+        let mut held_ns = 0u64;
         let mut last_age_s = 0;
         let mut stdout = io::stdout();
         let mut kb = [0u8; input::READ_MAX];
         let mut pfds: Vec<crate::sys::PollFd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
         let mut next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
+        let mut next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
+            // follow_btop: a theme switch (Omarchy's) or an edit to btop.conf
+            if sys::mono_ns() >= next_btop_poll_ns {
+                next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
+                if btheme::poll_btop() {
+                    self.st.sync_btop_opts();
+                    dirty = true;
+                }
+            }
             // auto theme: ask a terminal that answered before again now and
             // then, since not every one reports a change by itself
             if sys::mono_ns() >= next_bg_query_ns {
@@ -3485,6 +3514,7 @@ impl App<'_> {
                 self.bytes_out += self.scr.flush(&mut stdout) as u64;
                 self.frames += 1;
                 last_draw_ns = sys::mono_ns();
+                held_ns = 0;
                 dirty = false;
             }
             // ask for what the frame just drawn shows (the drawing decides
@@ -3533,6 +3563,9 @@ impl App<'_> {
                 let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
                 timeout = timeout.min(until);
             }
+            if held_ns != 0 {
+                timeout = timeout.min((held_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+            }
             // a held lone ESC is a typed Escape once no sequence follows:
             // wake for it instead of waiting for the next key
             if self.st.key_pend.len() == 1 {
@@ -3541,6 +3574,9 @@ impl App<'_> {
             }
             poll_fds(&mut pfds, timeout);
             if self.st.take_lone_esc() {
+                dirty = true;
+            }
+            if held_ns != 0 && sys::mono_ns() >= held_ns {
                 dirty = true;
             }
             let rev = |i: usize| pfds[i].revents;
@@ -3581,10 +3617,11 @@ impl App<'_> {
             {
                 // timeout/interrupt: nothing new yet, the liveness check decides
                 let mut closed = false;
+                let mut at_once = false;
                 match cn.fill(0) {
                     Ok(true) => {
                         self.st.last_frame_ns = sys::mono_ns();
-                        self.st.drain_frames();
+                        at_once = self.st.drain_frames();
                     }
                     Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => {
                         self.st.conn_lost("closed");
@@ -3593,8 +3630,12 @@ impl App<'_> {
                     Err(_) => {}
                 }
                 let min_ns = btheme::opts().update_ms as u64 * 1_000_000;
-                if closed || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
+                if closed || at_once || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
                     dirty = true;
+                } else {
+                    // a live sample inside the limit: draw it when the limit
+                    // ends, not at the next sample (which would skip a beat)
+                    held_ns = last_draw_ns + min_ns;
                 }
             }
             // a connection that silently died (network change, sleep) sends
@@ -3780,6 +3821,9 @@ fn os_dark() -> Option<bool> {
 /// How often the auto theme re-asks the terminal for its colour scheme.
 const BG_QUERY_NS: u64 = 5_000_000_000;
 
+/// How often `follow_btop` looks at btop's config and theme for changes.
+const BTOP_POLL_NS: u64 = 2_000_000_000;
+
 /// Zoom levels `--zoom` accepts (0 = live .. 4 = 1 month).
 pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
@@ -3790,11 +3834,8 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if dump.is_none() && !cfg.config_path.as_os_str().is_empty() {
         st.persist_cfg = Some(cfg.config_path.clone());
     }
-    st.net_sync = btheme::opts().net_sync;
-    st.disk_io_mode = btheme::opts().io_mode;
-    if !cfg.btop_text.net_iface.is_empty() {
-        st.net_iface = Some(cfg.btop_text.net_iface.clone());
-    }
+    // from the resolved options: btop.conf's when following it
+    st.sync_btop_opts();
     set_privacy(opts.privacy);
     if let Some(s) = &opts.style {
         st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
@@ -3841,10 +3882,10 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         eprintln!(
             "tui: {wall_s:.1}s wall, {} ms CPU ({:.3}% of a core), max RSS {rss_kib} KiB, {} frames, {} bytes out",
             cpu_us / 1000,
-            zf(cpu_us as f64 / 1e4 / wall_s),
+            cpu_us as f64 / 1e4 / wall_s,
             app.frames,
             app.bytes_out
-        , wall_s = zf(wall_s));
+        );
     }
     Ok(())
 }
@@ -3866,7 +3907,7 @@ mod tests {
         assert_eq!(&*human(660.0, ""), "660B");
         assert_eq!(&*human(7.1 * 1024.0 * 1024.0 * 1024.0, ""), "7.1G");
         assert_eq!(&*human(512.0 * 1048576.0, "/s"), "512M/s");
-        assert_eq!(&*watts_str(4.25), "4.3W"); // half up, as the Zig twin
+        assert_eq!(&*watts_str(4.25), "4.2W");
         assert_eq!(&*watts_str(142.0), "142W");
         let s = sf!(4, "héllo");
         assert_eq!(&*s, "hél");
@@ -4160,15 +4201,14 @@ mod tests {
         assert_eq!(mem_press_label(Some(55.0), Some(1.0)).map(|(s, w)| (s.to_string(), w)), Some(("55%".into(), true)));
         assert_eq!(mem_press_label(Some(68.0), Some(2.0)).map(|(s, w)| (s.to_string(), w)), Some(("68% warn".into(), true)));
         assert_eq!(mem_press_label(Some(91.0), Some(4.0)).map(|(s, w)| (s.to_string(), w)), Some(("91% critical".into(), true)));
-        assert_eq!(mem_press_label(None, Some(2.0)).map(|(s, w)| (s.to_string(), w)), Some(("warn".into(), true)));
+        assert!(mem_press_label(None, Some(2.0)).is_none());
     }
 
     #[test]
     fn a_status_message_too_long_for_its_buffer_is_cut_with_an_ellipsis() {
-        // as the Zig TUI's 512-byte status buffer (Z6/RC2 there)
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
-        let addr = format!("/private/var/folders/xy/{}/T/vitals-parity/host-unknown/bedside.sock", "d".repeat(120));
+        let addr = format!("/private/var/folders/xy/{}/T/bedside-test/host-unknown/bedside.sock", "d".repeat(120));
         st.set_status(format_args!("cannot connect to {} ({}); retrying in {}s (r now)", "nope", addr, 1));
         assert!(st.status.starts_with("cannot connect to nope (/private"));
         assert!(st.status.ends_with("retrying in 1s (r now)")); // 191 bytes: fits
