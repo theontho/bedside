@@ -1206,7 +1206,7 @@ impl Linux {
             let _ = writeln!(out, "note.rapl={}", self.rapl.problem);
         }
         match self.rapl.mode {
-            Mode::Helper => out.push_str(if self.rapl.legacy { "rapl=helper-legacy\n" } else { "rapl=helper\n" }),
+            Mode::Helper => out.push_str("rapl=helper\n"),
             Mode::Direct => out.push_str("rapl=direct\n"),
             Mode::None => {}
         }

@@ -6,11 +6,9 @@
 //! capability and sets no_new_privs before reading any input. It never opens
 //! another file.
 //!
-//! Protocol (stdin/stdout, one line each way; see docs/PROTOCOL.md):
-//!   at start      prints "<pkg_uj>\n"                                  (legacy-compatible)
-//!   "z\n"         prints "<pkg_uj> <core_uj> <pkg_max> <core_max>\n"  ("-" if absent)
-//!   any other line prints "<pkg_uj>\n"
-//! It exits on EOF.
+//! Protocol (stdin/stdout, one line each way; see docs/PROTOCOL.md): each
+//! request line is answered with "<pkg_uj> <core_uj> <pkg_max> <core_max>\n"
+//! ("-" for an absent field). It exits on EOF.
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -119,11 +117,6 @@ mod linux {
         }
         let (mut a, mut b, mut m1, mut m2) = ([0u8; 24], [0u8; 24], [0u8; 24], [0u8; 24]);
         let mut line = Vec::with_capacity(128);
-        line.extend_from_slice(read_num(fds[0], &mut a));
-        line.push(b'\n');
-        if !emit(&line) {
-            return;
-        }
         let mut input = [0u8; 256];
         let mut have = 0usize;
         loop {
@@ -134,17 +127,12 @@ mod linux {
             }
             have += n as usize;
             while let Some(nl) = input[..have].iter().position(|&c| c == b'\n') {
-                let req = input[..nl].trim_ascii();
                 line.clear();
-                if req == b"z" {
-                    for (i, v) in [read_num(fds[0], &mut a), read_num(fds[1], &mut b), read_num(fds[2], &mut m1), read_num(fds[3], &mut m2)].iter().enumerate() {
-                        if i > 0 {
-                            line.push(b' ');
-                        }
-                        line.extend_from_slice(v);
+                for (i, v) in [read_num(fds[0], &mut a), read_num(fds[1], &mut b), read_num(fds[2], &mut m1), read_num(fds[3], &mut m2)].iter().enumerate() {
+                    if i > 0 {
+                        line.push(b' ');
                     }
-                } else {
-                    line.extend_from_slice(read_num(fds[0], &mut a));
+                    line.extend_from_slice(v);
                 }
                 line.push(b'\n');
                 if !emit(&line) {
