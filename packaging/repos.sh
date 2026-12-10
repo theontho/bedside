@@ -63,6 +63,8 @@ EOF
 arch=$out/arch
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+# the build user in the container is not this user: it must be able to enter
+chmod 755 "$work"
 for sums in "$assets"/SHA256SUMS-*; do
 	version=${sums##*/SHA256SUMS-}
 	SUMS=$sums "$here/render.sh" "$version" "$work/render-$version" >/dev/null
@@ -84,6 +86,8 @@ docker run --rm --platform linux/amd64 -v "$work:/w" -v "$arch:/out" archlinux:l
 		done
 	done
 	for a in x86_64 aarch64; do cp /w/pkg-*/$a/*.pkg.tar.zst /out/$a/; done
+	# hand everything back, so this user can sign and clean up
+	chown -R '"$(id -u):$(id -g)"' /w /out
 '
 for a in x86_64 aarch64; do
 	for p in "$arch/$a"/*.pkg.tar.zst; do
