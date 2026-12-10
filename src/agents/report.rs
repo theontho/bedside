@@ -33,15 +33,8 @@ pub fn money(c: Option<f64>) -> String {
 }
 
 /// "3m", "2h05m", "4d02h".
-pub fn age(s: i64) -> String {
-    let s = s.max(0);
-    if s < 3600 {
-        format!("{}m", s / 60)
-    } else if s < 86400 {
-        format!("{}h{:02}m", s / 3600, s % 3600 / 60)
-    } else {
-        format!("{}d{:02}h", s / 86400, s % 86400 / 3600)
-    }
+pub fn age(s: i64) -> sys::Dur {
+    sys::Dur { s: s.max(0) as u64, secs: false, days_from: 86400 }
 }
 
 /// The repository column: its last component, with the worktree.
@@ -115,7 +108,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
     let v = json::parse(&text).map_err(|_| io::Error::from(crate::codec::Corrupt))?;
     let now = v.num_of("t").unwrap_or(sys::now() as f64) as i64;
     let details = matches!(v.get("details"), Some(Value::Bool(true))) && privacy == 0;
-    let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]).to_vec();
+    let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]);
     let mut o = String::new();
     if live {
         let _ = writeln!(o, "{}  ·  live agent sessions\n", if privacy >= 1 { "host" } else { src.label.as_str() });
@@ -125,7 +118,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
             return write_out(&o);
         }
         let _ = writeln!(o, "{:<8} {:<8} {:<28} {:<16} {:>6} {:>6} {:>7} {:>8} {:>8} {:>8} {:>7}", "kind", "state", "repo", "model", "age", "cpu%", "rss", "tok/min", "tokens", "cost", "pid");
-        for r in &rows {
+        for r in rows {
             let repo = if details { repo_label(r.str_of("repo"), r.str_of("worktree")) } else { "-".into() };
             let start = r.num_of("start").unwrap_or(0.0) as i64;
             let pid = r.num_of("pid").unwrap_or(0.0) as i64;
@@ -136,7 +129,7 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
                 r.str_of("state"),
                 sys::ucut(&repo, 28),
                 sys::ucut(short_model(r.str_of("model")), 16),
-                if start > 0 { age(now - start) } else { "-".into() },
+                if start > 0 { age(now - start).to_string() } else { "-".into() },
                 r.num_of("cpu").map_or("-".into(), |c| format!("{:.0}", sys::zf(c))),
                 r.num_of("rss").map_or("-".into(), |m| crate::tui::human(m, "").to_string()),
                 count(r.num_of("tok_min").unwrap_or(0.0)),
@@ -169,8 +162,8 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
             "day" => d.str_of("day").to_string(),
             _ => d.str_of("kind").to_string(),
         };
-        add(groups.entry(key).or_default(), &d);
-        add(&mut total, &d);
+        add(groups.entry(key).or_default(), d);
+        add(&mut total, d);
     }
     if groups.is_empty() {
         o.push_str("no agent usage recorded in this period\n");
@@ -225,8 +218,8 @@ mod tests {
         assert_eq!(count(123_456_789.0), "123M");
         assert_eq!(money(Some(1.234)), "$1.23");
         assert_eq!(money(None), "-");
-        assert_eq!(age(125), "2m");
-        assert_eq!(age(7300), "2h01m");
+        assert_eq!(age(125).to_string(), "2m");
+        assert_eq!(age(7300).to_string(), "2h01m");
         assert_eq!(repo_label("/a/b/bedside", "wt-1"), "bedside (wt-1)");
         assert_eq!(repo_label("", ""), "-");
         assert_eq!(short_model("claude-opus-5-5"), "opus-5-5");

@@ -663,6 +663,31 @@ pub(crate) struct Gpu<'a> {
 
 pub(crate) type Look<'a> = &'a dyn Fn(&str) -> Option<f64>;
 
+/// Download and upload in B/s summed over the physical interfaces (ether,
+/// wifi) among `names`, or None when none of them has a value.
+pub(crate) fn phys_net(info: &Info, names: &[String], look: Look) -> Option<(f64, f64)> {
+    let (mut rx, mut tx, mut any) = (0.0, 0.0, false);
+    for name in names {
+        let Some(rest) = name.strip_prefix("n.") else { continue };
+        let (ifname, is_rx) = match (rest.strip_suffix(".rx"), rest.strip_suffix(".tx")) {
+            (Some(i), _) => (i, true),
+            (_, Some(i)) => (i, false),
+            _ => continue,
+        };
+        if !matches!(info.get2("if.", ifname).unwrap_or(""), "ether" | "wifi") {
+            continue;
+        }
+        let Some(v) = look(name) else { continue };
+        any = true;
+        if is_rx {
+            rx += v * 1024.0;
+        } else {
+            tx += v * 1024.0;
+        }
+    }
+    any.then_some((rx, tx))
+}
+
 /// GPUs from the info `gpu.PREFIX=name` lines (at most MAX_GPUS).
 pub(crate) fn gpus_of(info: &Info) -> impl Iterator<Item = Gpu<'_>> {
     info.as_str()
@@ -1605,30 +1630,59 @@ impl<'c> State<'c> {
             d.gpu[i] = look(&sf!(32, "{}.u", g.prefix));
         }
         d.watts = self.power(look).total;
-        let (mut rx, mut tx, mut any) = (0.0, 0.0, false);
-        for name in &self.dir.names {
-            let Some(rest) = name.strip_prefix("n.") else { continue };
-            let (ifname, is_rx) = match (rest.strip_suffix(".rx"), rest.strip_suffix(".tx")) {
-                (Some(i), _) => (i, true),
-                (_, Some(i)) => (i, false),
-                _ => continue,
-            };
-            if !matches!(self.iface_kind(ifname), "ether" | "wifi") {
-                continue;
-            }
-            let Some(v) = look(name) else { continue };
-            any = true;
-            if is_rx {
-                rx += v * 1024.0;
-            } else {
-                tx += v * 1024.0;
-            }
-        }
-        if any {
+        if let Some((rx, tx)) = phys_net(&self.info, &self.dir.names, look) {
             d.rx = Some(rx);
             d.tx = Some(tx);
         }
         d
+    }
+
+    /// Traffic of the tailnet interfaces in B/s (down, up), None without one.
+    fn vpn_rates(&self) -> Option<(f64, f64)> {
+        let (mut rx, mut tx) = (None::<f64>, None::<f64>);
+        for name in &self.dir.names {
+            if !name.starts_with("n.") || name.len() < 6 {
+                continue;
+            }
+            let is_rx = name.ends_with(".rx");
+            if !is_rx && !name.ends_with(".tx") {
+                continue;
+            }
+            if self.iface_kind(&name[2..name.len() - 3]) != "tailscale" {
+                continue;
+            }
+            let v = self.dir.get(name).unwrap_or(0.0) * 1024.0;
+            let sum = if is_rx { &mut rx } else { &mut tx };
+            *sum = Some(sum.unwrap_or(0.0) + v);
+        }
+        (rx.is_some() || tx.is_some()).then(|| (rx.unwrap_or(0.0), tx.unwrap_or(0.0)))
+    }
+
+    /// The cost line under the power parts: the zoom window's energy and
+    /// cost, or the cost per hour and day at the wall (a smart plug, the
+    /// whole Mac, or estimated from the total). None without a price.
+    fn cost_line(&self, pw: &Power) -> Option<SBuf<128>> {
+        let price = self.info.num("price_per_kwh")?;
+        let cur = self.info.get("currency").unwrap_or("$");
+        if self.zoomed() {
+            let kwh = self.z.kwh;
+            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price)));
+        }
+        let t = pw.total?;
+        let plug = self.dir.get("p.wall");
+        let whole = pw.label == "whole Mac";
+        let base = self.info.num("baseline_watts").unwrap_or(30.0);
+        let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
+        let wall = plug.unwrap_or(if whole { t } else { (t + base) / eff });
+        let approx = if plug.is_some() || whole { "" } else { "≈" };
+        let tag = if plug.is_some() {
+            " wall"
+        } else if whole {
+            ""
+        } else {
+            " wall est."
+        };
+        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall)))
     }
 
     fn power(&self, look: Look) -> Power<'_> {
@@ -2415,6 +2469,26 @@ impl<'c> State<'c> {
 
 // ---------------------------------------------------------------- drawing
 
+/// A sub-view's title line: "host · jobs", and " · cached 12s ago" while
+/// it shows a cached answer (`cached_at` != 0). Returns the columns used.
+pub(crate) fn view_title(s: &mut Screen, host: &str, view: &str, cached_at: i64) -> usize {
+    let w = s.w;
+    let hl = s.text(0, 0, host, Style::BOLD, w);
+    let mut x = hl + s.text(hl, 0, view, Style::DIM, w.saturating_sub(hl));
+    if cached_at != 0 {
+        let a = (sys::now() - cached_at).max(0);
+        x += s.text(x, 0, &sf!(48, " · cached {a}s ago"), Style::DIM, w.saturating_sub(x));
+    }
+    x
+}
+
+/// A rule across the screen on row y with a bold title: "── running 2 ───".
+pub(crate) fn section_rule(s: &mut Screen, y: usize, title: &str) {
+    let w = s.w;
+    s.repeat(0, y, '─', w, Style::DIM);
+    s.text(2.min(w), y, title, Style::BOLD, w.saturating_sub(2));
+}
+
 fn graph_width(cols: usize) -> usize {
     if cols < 84 { cols.min(72) } else { (cols - 3) / 2 }
 }
@@ -2698,8 +2772,6 @@ impl P<'_> {
     }
 }
 
-/// The first `n` bytes of `s`, cut back to a char boundary.
-/// The first `n` codepoints of `s` (labels cut to a column width).
 /// `--dump WxH`: None when it is not two numbers or larger than a terminal
 /// (as in Zig, over 900 columns or 1000 rows).
 pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
@@ -2711,6 +2783,7 @@ pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
     Some((w, h))
 }
 
+/// The first `n` codepoints of `s` (labels cut to a column width).
 fn cut(s: &str, n: usize) -> &str {
     sys::ucut(s, n)
 }
@@ -2756,56 +2829,44 @@ impl State<'_> {
         {
             fleet::draw(f, s, &self.status, Some(&mut self.hits));
             if s.w < btop::BARE_BELOW && s.h >= 16 {
-                let mut hits = std::mem::take(&mut self.hits);
-                btop::draw_subview_dock(s, "f", "HOST", b'f', &mut hits);
-                self.hits = hits;
+                btop::draw_subview_dock(s, "f", "HOST", b'f', &mut self.hits);
             }
             return;
         }
-        if self.show_agents {
+        if self.show_agents || self.show_jobs {
             if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
                 s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
                 s.text(0, 2, &lm, Style::DIM, s.w);
                 return;
             }
-            // the daemon answers `g` when its info has `agents=`
-            let supported = self.info.get("host").map(|_| self.info.get("agents").is_some());
-            let zm = agentsview::Zoom {
-                mode: self.mode,
-                offset: self.offset,
-                tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
+            let back = if self.show_agents {
+                // the daemon answers `g` when its info has `agents=`
+                let supported = self.info.get("host").map(|_| self.info.get("agents").is_some());
+                let zm = agentsview::Zoom {
+                    mode: self.mode,
+                    offset: self.offset,
+                    tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
+                };
+                self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
+                b'a'
+            } else {
+                // the daemon advertises job tracking with jobs=1 (Linux and
+                // macOS); only judge once the host's info has arrived
+                // (jobs=0: off in its config)
+                let jv = self.info.get("jobs");
+                self.jobs.off = jv == Some("0");
+                let tracked = self.info.get("host").map(|_| jv == Some("1"));
+                let macos = self.info.get("os") == Some("macos");
+                let cur = self.info.get("currency").unwrap_or("$");
+                self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
+                b'j'
             };
-            self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
+            // the way back: the touch dock on a phone, else the footer's "j back"
             if s.w < btop::BARE_BELOW && s.h >= 16 {
-                let mut hits = std::mem::take(&mut self.hits);
-                btop::draw_subview_dock(s, "a", "BACK", b'a', &mut hits);
-                self.hits = hits;
-            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("a back".chars()) {
-                self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'a'));
-            }
-            return;
-        }
-        if self.show_jobs {
-            let cur = self.info.get("currency").unwrap_or("$");
-            if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
-                s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
-                s.text(0, 2, &lm, Style::DIM, s.w);
-                return;
-            }
-            // the daemon advertises job tracking with jobs=1 (Linux and
-            // macOS); only judge once the host's info has arrived
-            // (jobs=0: off in its config)
-            let jv = self.info.get("jobs");
-            self.jobs.off = jv == Some("0");
-            let tracked = self.info.get("host").map(|_| jv == Some("1"));
-            let macos = self.info.get("os") == Some("macos");
-            self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
-            if s.w < btop::BARE_BELOW && s.h >= 16 {
-                let mut hits = std::mem::take(&mut self.hits);
-                btop::draw_subview_dock(s, "j", "BACK", b'j', &mut hits);
-                self.hits = hits;
-            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("j back".chars()) {
-                self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'j'));
+                let lbl = [back];
+                btop::draw_subview_dock(s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, &mut self.hits);
+            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq(std::iter::once(back as char).chain(" back".chars())) {
+                self.hits.add(0, s.h - 1, 6, 1, Act::Key(back));
             }
             return;
         }
@@ -3139,15 +3200,9 @@ impl State<'_> {
         }
         if g.kind == GpuKind::Nvidia
             && let Some(clk) = d.get(&sf!(32, "{pre}.sm")) {
-                let t = d.get(&sf!(32, "{pre}.thr")).map_or(0, |x| x as u32);
-                let why = if t & 0x60 != 0 {
-                    "  thermal throttle"
-                } else if t & 0x4 != 0 {
-                    "  power cap"
-                } else {
-                    ""
-                };
-                p.txt(0, &sf!(96, "{clk:.0} MHz{why}", clk = zf(clk)), if why.is_empty() { Style::DIM } else { Style::fg(Color::Yellow) });
+                let why = btop::gpu_throttle(d.get(&sf!(32, "{pre}.thr")));
+                let sep = if why.is_some() { "  " } else { "" };
+                p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or(""), clk = zf(clk)), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
                 p.nl();
             }
     }
@@ -3201,31 +3256,9 @@ impl State<'_> {
             };
             p.bar_line(pt.label, Some(100.0 * w / pt.limit.unwrap_or(reference)), &right, rw, Some(&watts_str(w)), lw);
         }
-        // cost line
-        if let Some(price) = self.info.num("price_per_kwh") {
-            let cur = self.info.get("currency").unwrap_or("$");
-            if self.zoomed() {
-                let kwh = self.z.kwh;
-                p.txt(0, &sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price)), Style::DIM);
-                p.nl();
-            } else if let Some(t) = pw.total {
-                let plug = self.dir.get("p.wall");
-                let whole = pw.label == "whole Mac";
-                let base = self.info.num("baseline_watts").unwrap_or(30.0);
-                let eff = self.info.num("psu_efficiency").unwrap_or(0.9);
-                let wall = plug.unwrap_or(if whole { t } else { (t + base) / eff });
-                let approx = if plug.is_some() || whole { "" } else { "≈" };
-                let tag = if plug.is_some() {
-                    " wall"
-                } else if whole {
-                    ""
-                } else {
-                    " wall est."
-                };
-                let line = sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall));
-                p.txt(0, &line, Style::DIM);
-                p.nl();
-            }
+        if let Some(line) = self.cost_line(&pw) {
+            p.txt(0, &line, Style::DIM);
+            p.nl();
         }
         if !pw.note.is_empty() {
             p.txt(0, pw.note, Style::DIM);
@@ -3294,21 +3327,8 @@ impl State<'_> {
         }
         let mut line = sf!(192, "peak {}", human(top, "/s"));
         // tailscale separately
-        let (mut ts_rx, mut ts_tx) = (None::<f64>, None::<f64>);
-        for name in &self.dir.names {
-            if !name.starts_with("n.") || name.len() < 6 || self.iface_kind(&name[2..name.len() - 3]) != "tailscale" {
-                continue;
-            }
-            let v = self.dir.get(name).unwrap_or(0.0) * 1024.0;
-            if name.ends_with(".rx") {
-                ts_rx = Some(ts_rx.unwrap_or(0.0) + v);
-            }
-            if name.ends_with(".tx") {
-                ts_tx = Some(ts_tx.unwrap_or(0.0) + v);
-            }
-        }
-        if ts_rx.is_some() || ts_tx.is_some() {
-            let _ = write!(line, "  ·  {} ▼{} ▲{}", vpn_label(), human(ts_rx.unwrap_or(0.0), "/s"), human(ts_tx.unwrap_or(0.0), "/s"));
+        if let Some((ts_rx, ts_tx)) = self.vpn_rates() {
+            let _ = write!(line, "  ·  {} ▼{} ▲{}", vpn_label(), human(ts_rx, "/s"), human(ts_tx, "/s"));
         }
         if self.zoomed() {
             let (a, b) = (sys::fmt_local(self.z.start), sys::fmt_local(self.z.end));
@@ -3736,13 +3756,25 @@ fn os_light() -> Option<bool> {
     if !cfg!(target_os = "macos") || std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
         return None;
     }
-    let out = std::process::Command::new("/usr/bin/defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    Some(!(out.status.success() && String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark")))
+    os_dark().map(|dark| !dark)
+}
+
+/// What `defaults read -g AppleInterfaceStyle` reads, read in process:
+/// running `defaults` (asked every 5 s while the terminal does not report
+/// its colours) cost about 10 ms of CPU a time.
+#[cfg(target_os = "macos")]
+fn os_dark() -> Option<bool> {
+    use crate::collect::darwin as d;
+    let key = d::cfstr("AppleInterfaceStyle");
+    // SAFETY: key is a CFString and the domain constants are CoreFoundation's;
+    // the result follows the Create rule (owned by Cf).
+    let v = d::Cf::new(unsafe { d::CFPreferencesCopyValue(key.ptr(), d::kCFPreferencesAnyApplication, d::kCFPreferencesCurrentUser, d::kCFPreferencesAnyHost) });
+    Some(v.is_some_and(|v| d::to_string(v.ptr()).trim().eq_ignore_ascii_case("dark")))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn os_dark() -> Option<bool> {
+    None
 }
 
 /// How often the auto theme re-asks the terminal for its colour scheme.
@@ -3804,7 +3836,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     let t0 = sys::mono_ns();
     app.run()?;
     if sys::getenv("BEDSIDE_STATS").is_some() {
-        let (cpu_us, rss_kib) = term::rusage();
+        let (cpu_us, rss_kib) = crate::sys::rusage();
         let wall_s = (sys::mono_ns() - t0) as f64 / 1e9;
         eprintln!(
             "tui: {wall_s:.1}s wall, {} ms CPU ({:.3}% of a core), max RSS {rss_kib} KiB, {} frames, {} bytes out",
@@ -3820,6 +3852,14 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn os_dark_reads_what_defaults_prints() {
+        let out = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleInterfaceStyle"]).stderr(std::process::Stdio::null()).output().unwrap();
+        let dark = out.status.success() && String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark");
+        assert_eq!(os_dark(), Some(dark));
+    }
 
     #[test]
     fn formatting_helpers() {

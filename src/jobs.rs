@@ -24,7 +24,6 @@ use crate::sys;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write as _};
-use crate::sys::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -73,11 +72,7 @@ mod s {
 /// (at a char boundary) so summaries match.
 const STR_MAX: usize = 96;
 fn short(s: &str) -> String {
-    let mut n = s.len().min(STR_MAX);
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    s[..n].to_string()
+    sys::str_prefix(s, STR_MAX).to_string()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -247,7 +242,7 @@ impl Files {
             return;
         }
         let slot = ((now - j.block_start) / IV) as usize;
-        j.block[si][slot] = v.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32;
+        j.block[si][slot] = crate::proto::clamp32(v);
         j.block_used = true;
         j.last[si] = v;
     }
@@ -302,15 +297,7 @@ fn encode_block(p: &mut Vec<u8>, scratch: &mut Scratch, lease: &str, unit: &str,
 /// Cgroupfs seq_files (and small test files) complete in one pread when
 /// smaller than `buf.len()`, halving syscalls per tick.
 fn read_text<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
-    let f = f.as_ref()?;
-    let n = loop {
-        match f.read_at(buf, 0) {
-            Ok(k) => break k,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    };
-    std::str::from_utf8(&buf[..n]).ok()
+    sys::pread_one(f.as_ref()?, buf).and_then(|b| std::str::from_utf8(b).ok())
 }
 
 type DirStamp = (i64, i64, i64, i64, u64);
@@ -366,6 +353,8 @@ pub struct Tracker {
     acc_gpu_j: [f64; crate::collect::MAX_GPUS],
     last_gpu_query: i64,
     last_persist: i64,
+    /// what live.state holds (written by this tracker), to skip rewriting it
+    persisted: Option<String>,
     last_retention: i64,
     files: Files,
     #[cfg(target_os = "linux")]
@@ -407,6 +396,7 @@ impl Tracker {
             acc_gpu_j: [0.0; crate::collect::MAX_GPUS],
             last_gpu_query: 0,
             last_persist: 0,
+            persisted: None,
             last_retention: 0,
             files: Files { dir, scratch: Scratch::new() },
             #[cfg(target_os = "linux")]
@@ -799,7 +789,7 @@ impl Tracker {
     }
 
     /// Persist live accumulators so a daemon restart keeps job energy and peaks.
-    fn persist(&self) {
+    fn persist(&mut self) {
         let mut b = String::new();
         for j in self.jobs.iter().filter(|j| j.alive) {
             let _ = writeln!(
@@ -807,7 +797,14 @@ impl Tracker {
                 "{} {} {:.3} {:.3} {:.3} {} {} {:.1} {} {:.1}",
                 j.unit, j.start, crate::sys::zf(j.e_cpu_j), crate::sys::zf(j.e_gpu_j), crate::sys::zf(j.cores_max), j.mem_peak, j.vram_peak, crate::sys::zf(j.sm_sum), j.sm_n, crate::sys::zf(j.gpu_active_s));
         }
-        let _ = sys::write_atomic(&self.files.dir, "live.state", b.as_bytes());
+        // unchanged (no live jobs, most of the time): no rewrite, which is
+        // two F_FULLFSYNCs on macOS
+        if self.persisted.as_deref() == Some(b.as_str()) {
+            return;
+        }
+        if sys::write_atomic(&self.files.dir, "live.state", b.as_bytes()).is_ok() {
+            self.persisted = Some(b);
+        }
     }
 
     fn restore(&self, j: &mut Job) {
@@ -1041,8 +1038,8 @@ fn record_io(files: &mut Files, j: &mut Job, now: i64, dt: f64, io: [u64; 2]) {
     if let Some(p) = j.prev_io
         && dt > 0.0
     {
-        files.record(j, now, s::IO_R, parse::sig(io[0].saturating_sub(p[0]) as f64 / 1024.0 / dt, 2) as i64);
-        files.record(j, now, s::IO_W, parse::sig(io[1].saturating_sub(p[1]) as f64 / 1024.0 / dt, 2) as i64);
+        files.record(j, now, s::IO_R, crate::collect::kib_per_s(io[0].saturating_sub(p[0]), dt) as i64);
+        files.record(j, now, s::IO_W, crate::collect::kib_per_s(io[1].saturating_sub(p[1]), dt) as i64);
     }
     j.prev_io = Some(io);
     j.io = io;
@@ -1370,20 +1367,46 @@ impl RusageReader {
         None
     }
 
+    /// One process's rusage as a helper `P` row: user+system CPU in ns, and
+    /// energy from ri_energy_nj (v6), else ri_billed_energy (None when
+    /// neither is set). None: not readable.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn proc_row(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<crate::macos_helper::ProcRow> {
+        let v6 = self.raw(pid, ri)?;
+        let f = &ri.f;
+        let cpu_ns = (f[0].saturating_add(f[1]) as u128 * self.tb_num as u128 / self.tb_den as u128).min(u64::MAX as u128) as u64;
+        let energy_nj = if v6 && f[40] > 0 {
+            Some(f[40])
+        } else if f[31] > 0 {
+            Some(f[31])
+        } else {
+            None
+        };
+        Some(crate::macos_helper::ProcRow { pid, start: f[8], cpu_ns, mem: f[7], rd: f[16], wr: f[17], energy_nj })
+    }
+
+    /// proc_pid_rusage of `pid` into `ri`: v6 (Some(true)), else v4 (macOS
+    /// before 14 has no v6; v4 lacks ri_energy_nj). Once v6 worked, a
+    /// failure means no access: no second call. None: not readable.
+    #[cfg(target_os = "macos")]
+    fn raw(&mut self, pid: i32, ri: &mut crate::collect::darwin::RusageV6) -> Option<bool> {
+        use crate::collect::darwin as d;
+        // SAFETY: ri is larger than any SDK's rusage_info_v6.
+        if unsafe { d::proc_pid_rusage(pid, 6, ri) } == 0 {
+            self.v6_ok = true;
+            return Some(true);
+        }
+        // SAFETY: as above.
+        if self.v6_ok || unsafe { d::proc_pid_rusage(pid, 4, ri) } != 0 {
+            return None;
+        }
+        Some(false)
+    }
+
     #[cfg(target_os = "macos")]
     pub(crate) fn read(&mut self, pid: i32) -> Option<Usage> {
-        use crate::collect::darwin as d;
-        let mut ri = d::RusageV6 { uuid: [0; 16], f: [0; 80] };
-        let mut v6 = true;
-        if unsafe { d::proc_pid_rusage(pid, 6, &mut ri) } != 0 {
-            v6 = false;
-            if self.v6_ok || unsafe { d::proc_pid_rusage(pid, 4, &mut ri) } != 0 {
-                return None;
-            }
-        }
-        if v6 {
-            self.v6_ok = true;
-        }
+        let mut ri = crate::collect::darwin::RusageV6 { uuid: [0; 16], f: [0; 80] };
+        let v6 = self.raw(pid, &mut ri)?;
         let f = &ri.f;
         let ns = |x: u64| x.saturating_mul(self.tb_num) / self.tb_den;
         Some(Usage {
@@ -1412,39 +1435,9 @@ fn cached_job_of_pid(jobs: &[Job], cache: &mut Vec<(u32, Option<usize>)>, pid: u
 
 #[cfg(target_os = "linux")]
 fn job_of_pid(jobs: &[Job], pid: u32) -> Option<usize> {
-    let mut path = [0u8; 40];
-    let mut n = 0;
-    path[..6].copy_from_slice(b"/proc/");
-    n += 6;
-    let mut tmp = [0u8; 10];
-    let mut v = pid;
-    let mut d = 0;
-    loop {
-        tmp[d] = b'0' + (v % 10) as u8;
-        v /= 10;
-        d += 1;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in (0..d).rev() {
-        path[n] = tmp[i];
-        n += 1;
-    }
-    path[n..n + 8].copy_from_slice(b"/cgroup\0");
-    // SAFETY: path is NUL-terminated.
-    let fd = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return None;
-    }
     let mut buf = [0u8; 512];
-    // SAFETY: buf is writable for its length; fd is open and closed below.
-    let k = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    unsafe { libc::close(fd) };
-    if k <= 0 {
-        return None;
-    }
-    let text = std::str::from_utf8(&buf[..k as usize]).ok()?;
+    let k = crate::procs::read_proc(i32::try_from(pid).ok()?, b"/cgroup", &mut buf)?;
+    let text = std::str::from_utf8(&buf[..k]).ok()?;
     let cg = parse::cgroup_v2_path(text)?;
     jobs.iter().position(|j| j.alive && cg.contains(j.unit.as_str()))
 }
@@ -1782,28 +1775,13 @@ const MAX_MONTH_TS: i64 = 253_402_300_799;
 
 /// "YYYY-MM" (UTC) of a timestamp.
 pub fn month_name(ts: i64) -> String {
-    // civil from days (Howard Hinnant)
-    let z = ts.clamp(0, MAX_MONTH_TS) / 86400 + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    let (y, m, _) = crate::agents::parse::civil_from_days(ts.clamp(0, MAX_MONTH_TS) / 86400);
     format!("{y:04}-{m:02}")
 }
 
 /// Unix time of the first second of month `m` (1-12) of year `y`, UTC.
 fn month_start(y: i32, m: i32) -> i64 {
-    // days from civil (Howard Hinnant)
-    let yy = if m <= 2 { y as i64 - 1 } else { y as i64 };
-    let era = yy.div_euclid(400);
-    let yoe = yy - era * 400;
-    let mp = (m as i64 + 9).rem_euclid(12);
-    let doy = (153 * mp + 2) / 5;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    (era * 146097 + doe - 719468) * 86400
+    crate::agents::parse::days_from_civil(y as i64, m as i64, 1) * 86400
 }
 
 /// Append summary objects (comma-separated) of jobs that ended at or after `since`.
@@ -1884,6 +1862,25 @@ mod tests {
         assert_eq!(res.find("mem").unwrap().aggs[3].min, 512);
         assert_eq!(read_job_series(&dir.0, "agent-coord-L42-1.scope", 0).find("cpu").unwrap().aggs[149].max, 1490);
         assert_eq!(read_job_series(&dir.0, "L43", 0).find("cpu").unwrap().aggs[0].n, 0);
+    }
+
+    #[test]
+    fn live_state_is_rewritten_only_when_it_changes() {
+        let tmp = TmpDir::new("jobspersist");
+        let mut cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
+        crate::config::finish(&mut cfg);
+        let mut t = Tracker::new(&cfg).unwrap();
+        let path = t.files.dir.join("live.state");
+        t.persist();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        // unchanged: not written again (a removed file stays removed)
+        std::fs::remove_file(&path).unwrap();
+        t.persist();
+        assert!(!path.exists());
+        // a different content is written
+        t.persisted = Some("x".into());
+        t.persist();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
     }
 
     #[test]

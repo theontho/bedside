@@ -143,7 +143,8 @@ impl Default for Config {
 /// Name used for the default config, state and socket paths.
 pub const APP: &str = "bedside";
 
-fn expand(p: &str) -> String {
+/// `~/x` under the home directory.
+pub fn expand(p: &str) -> String {
     match p.strip_prefix("~/") {
         Some(rest) => format!("{}/{rest}", sys::home()),
         None => p.to_string(),

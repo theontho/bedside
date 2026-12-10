@@ -27,9 +27,12 @@
 //! message counts once, when it is completed: the cursor is the latest
 //! completion time counted, each query looks 5 minutes back from it (two
 //! OpenCode processes commit in any order) and skips the ids it has counted.
+use super::mtime_ns;
 use super::parse::Usage;
 use std::fs::File;
-use crate::sys::{FileExt, MetadataExt};
+use crate::sys::FileExt;
+#[cfg(unix)]
+use crate::sys::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -149,10 +152,6 @@ pub struct Db {
     pub queries: u64,
     pub errors: u64,
     pub last_err: String,
-}
-
-fn mtime_ns(m: &std::fs::Metadata) -> i128 {
-    m.mtime() as i128 * 1_000_000_000 + m.mtime_nsec() as i128
 }
 
 fn wal_path(p: &Path) -> PathBuf {
@@ -505,8 +504,7 @@ fn scratch(dir: &Path) -> Option<File> {
 fn read_all(f: &File) -> Vec<u8> {
     let len = f.metadata().map(|m| m.len()).unwrap_or(0).min(MAX_OUT) as usize;
     let mut v = vec![0u8; len];
-    let n = f.read_at(&mut v, 0).unwrap_or(0);
-    let mut got = n;
+    let mut got = 0;
     while got < len {
         match f.read_at(&mut v[got..], got as u64) {
             Ok(0) | Err(_) => break,

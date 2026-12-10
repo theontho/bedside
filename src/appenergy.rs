@@ -238,12 +238,7 @@ impl Tracker {
 #[cfg(target_os = "macos")]
 pub fn proc_name(pid: i32) -> String {
     let mut nb = [0u8; 64];
-    // SAFETY: nb is a valid buffer of the given size.
-    let k = unsafe { crate::collect::darwin::proc_name(pid, nb.as_mut_ptr() as *mut libc::c_void, nb.len() as u32) };
-    if k <= 0 {
-        return String::new();
-    }
-    String::from_utf8_lossy(sys::utf8_prefix(&nb[..k as usize], 32)).into_owned()
+    String::from_utf8_lossy(sys::utf8_prefix(crate::collect::darwin::name_of(pid, &mut nb), 32)).into_owned()
 }
 
 /// Cumulative GPU nanoseconds per pid, summed over each process's GPU
@@ -273,11 +268,19 @@ pub fn gpu_times(out: &mut HashMap<i32, u64, sys::FastBuildHasher>) -> bool {
                 if c == 0 {
                     break;
                 }
-                if let Some(pid) = d::io_property(c, &k_creator).and_then(|p| parse_creator(&d::to_string(p.ptr())))
-                    && let Some(usage) = d::io_property(c, &k_usage)
+                // all of the client's properties in one registry call: two
+                // single-property lookups per client took ~30% more CPU
+                let mut props: d::CFTypeRef = std::ptr::null();
+                // SAFETY: c is a live registry entry; props is a valid out-pointer and the result is +1 (owned by Cf).
+                if unsafe { d::IORegistryEntryCreateCFProperties(c, &mut props, std::ptr::null(), 0) } == 0
+                    && let Some(props) = d::Cf::new(props)
+                    && let Some(pid) = parse_creator(&d::to_string(d::dict_get(props.ptr(), &k_creator)))
                 {
-                    let ns: i64 = d::array_items(usage.ptr()).into_iter().filter_map(|u| d::dict_i64(u, &k_time)).filter(|&v| v > 0).sum();
-                    *out.entry(pid).or_insert(0) += ns as u64;
+                    let usage = d::dict_get(props.ptr(), &k_usage);
+                    if !usage.is_null() {
+                        let ns: i64 = d::array_items(usage).into_iter().filter_map(|u| d::dict_i64(u, &k_time)).filter(|&v| v > 0).sum();
+                        *out.entry(pid).or_insert(0) += ns as u64;
+                    }
                 }
                 d::IOObjectRelease(c);
             }
@@ -424,3 +427,4 @@ mod tests {
         assert!(a.values().all(|s| !s.is_empty()));
     }
 }
+

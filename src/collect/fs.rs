@@ -63,11 +63,7 @@ pub struct Fs {
 
 #[cfg_attr(windows, allow(dead_code))]
 fn clip(s: &str, max: usize) -> String {
-    let mut n = s.len().min(max);
-    while !s.is_char_boundary(n) {
-        n -= 1;
-    }
-    s[..n].to_string()
+    crate::sys::str_prefix(s, max).to_string()
 }
 
 impl Fs {
@@ -89,10 +85,11 @@ impl Fs {
 
     /// `fs.<label>=<mount point>` lines for the host description.
     pub fn info(&self, out: &mut String) {
+        use std::fmt::Write as _;
         for e in self.entries.iter().filter(|e| e.seen) {
-            *out += &format!("fs.{}={}\n", e.label, e.mount);
+            let _ = writeln!(out, "fs.{}={}", e.label, e.mount);
             if !e.devs.is_empty() {
-                *out += &format!("fs.{}.dev={}\n", e.label, e.devs);
+                let _ = writeln!(out, "fs.{}.dev={}", e.label, e.devs);
             }
         }
     }
@@ -226,11 +223,7 @@ fn unique_labels(ps: &mut [Pick]) {
 /// suffix is never dropped, or two filesystems would write the same series.
 fn suffixed(base: &str, k: usize) -> String {
     let suf = format!("-{k}");
-    let mut keep = base.len().min(LABEL_MAX - suf.len());
-    while !base.is_char_boundary(keep) {
-        keep -= 1;
-    }
-    format!("{}{suf}", &base[..keep])
+    format!("{}{suf}", crate::sys::str_prefix(base, LABEL_MAX - suf.len()))
 }
 
 /// The last `parts` path components joined with '-', sanitised; "/" is root.

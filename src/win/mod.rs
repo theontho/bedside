@@ -36,8 +36,7 @@ pub fn mono_ns() -> u64 {
     (c as u128 * 1_000_000_000 / f as u128) as u64
 }
 
-/// CPU time (user + kernel) of the calling thread in ns.
-/// CPU time of this thread. Windows charges thread times a whole clock
+/// CPU time (user + kernel) of the calling thread in ns. Windows charges thread times a whole clock
 /// tick (15.6 ms) at a time, so short spans read 0: count CPU cycles
 /// instead, in the time-stamp counter's units, and convert.
 pub fn thread_cpu_ns() -> u64 {
@@ -150,18 +149,24 @@ pub fn reg_string(key: &str, value: &str) -> Option<String> {
     Some(from_wide(&buf).trim().to_string())
 }
 
-/// An owned process handle.
-pub struct Process(pub HANDLE);
+/// An owned kernel handle (a process, token, file, event or pipe), closed on Drop.
+pub struct Handle(pub HANDLE);
 
-impl Process {
-    pub fn open(pid: u32, access: u32) -> Option<Process> {
+// SAFETY: kernel handles may be used from any thread.
+unsafe impl Send for Handle {}
+// SAFETY: as above; the calls made on a shared handle are thread-safe.
+unsafe impl Sync for Handle {}
+
+impl Handle {
+    /// Open process `pid` with `access`.
+    pub fn process(pid: u32, access: u32) -> Option<Handle> {
         // SAFETY: OpenProcess has no memory arguments.
         let h = unsafe { OpenProcess(access, 0, pid) };
-        (!h.is_null()).then_some(Process(h))
+        (!h.is_null()).then_some(Handle(h))
     }
 }
 
-impl Drop for Process {
+impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: the handle is owned.
         unsafe { CloseHandle(self.0) };
@@ -171,7 +176,7 @@ impl Drop for Process {
 /// A process's command line (Windows 8.1 and later; needs only limited
 /// query access, so it works for most processes of other users too).
 pub fn command_line(pid: u32, scratch: &mut Vec<u64>) -> Option<String> {
-    let p = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     if scratch.len() < 512 {
         scratch.resize(512, 0);
     }
@@ -245,7 +250,6 @@ pub fn split_args(cmd: &str) -> Vec<String> {
     out
 }
 
-/// Windows FILETIME (100 ns since 1601) to Unix seconds.
 /// (volume serial number, file index) of an open file: its identity, which
 /// replacing it under the same name changes. (Its creation time does not:
 /// Windows gives a file created or renamed onto a name freed moments
@@ -260,6 +264,7 @@ pub fn file_id(f: &std::fs::File) -> std::io::Result<(u64, u64)> {
     Ok((i.dwVolumeSerialNumber as u64, (i.nFileIndexHigh as u64) << 32 | i.nFileIndexLow as u64))
 }
 
+/// Windows FILETIME (100 ns since 1601) to Unix seconds.
 pub fn filetime_unix(ft: u64) -> i64 {
     (ft / 10_000_000) as i64 - 11_644_473_600
 }

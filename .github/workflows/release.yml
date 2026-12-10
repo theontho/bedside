@@ -103,12 +103,80 @@ jobs:
             tar -C dist -czf "dist/$name.tar.gz" "$name"
             tar -tzvf "dist/$name.tar.gz"
           fi
+      - name: Linux packages (.deb, .rpm)
+        if: contains(matrix.target, 'linux')
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            x86_64-*) deb_arch=amd64 rpm_arch=x86_64 ;;
+            aarch64-*) deb_arch=arm64 rpm_arch=aarch64 ;;
+          esac
+          # one tree for both: the binary, its docs, and the user unit (not
+          # enabled: `systemctl --user enable --now bedside` or
+          # `bedside service enable` opts in)
+          root=$PWD/pkgroot
+          install -Dm 0755 "target/$TARGET/release/bedside" "$root/usr/bin/bedside"
+          install -Dm 0644 README.md "$root/usr/share/doc/bedside/README.md"
+          install -Dm 0644 INSTALL.md "$root/usr/share/doc/bedside/INSTALL.md"
+          install -Dm 0644 LICENSE "$root/usr/share/licenses/bedside/LICENSE"
+          sed 's|%h/.local/bin/bedside|/usr/bin/bedside|' contrib/bedside.service \
+            | install -Dm 0644 /dev/stdin "$root/usr/lib/systemd/user/bedside.service"
+          desc="System monitor with history: a daemon with a time-series store, a TUI, a fleet view and a read-only API"
+
+          deb=$PWD/debroot
+          cp -a "$root" "$deb"
+          mkdir -p "$deb/DEBIAN"
+          cat > "$deb/DEBIAN/control" <<CONTROL
+          Package: bedside
+          Version: $VERSION
+          Architecture: $deb_arch
+          Maintainer: theontho <theontho@users.noreply.github.com>
+          Depends: libc6 (>= 2.35)
+          Section: admin
+          Priority: optional
+          Homepage: https://theontho.github.io/bedside/
+          Description: $desc
+          CONTROL
+          dpkg-deb --root-owner-group --build "$deb" "dist/bedside_${VERSION}_${deb_arch}.deb"
+          dpkg-deb --info "dist/bedside_${VERSION}_${deb_arch}.deb"
+
+          sudo apt-get install -y --no-install-recommends rpm > /dev/null
+          top=$PWD/rpmbuild
+          mkdir -p "$top/SPECS"
+          cat > "$top/SPECS/bedside.spec" <<SPEC
+          Name: bedside
+          Version: $VERSION
+          Release: 1
+          Summary: $desc
+          License: MIT
+          URL: https://theontho.github.io/bedside/
+          Requires: glibc >= 2.35
+          %description
+          $desc.
+          %install
+          cp -a $root/. %{buildroot}/
+          %files
+          /usr/bin/bedside
+          /usr/lib/systemd/user/bedside.service
+          %doc /usr/share/doc/bedside
+          %license /usr/share/licenses/bedside/LICENSE
+          SPEC
+          rpmbuild -bb --target "$rpm_arch" --define "_topdir $top" --define "debug_package %{nil}" \
+            --define "__strip /bin/true" "$top/SPECS/bedside.spec"
+          cp "$top/RPMS/$rpm_arch/bedside-$VERSION-1.$rpm_arch.rpm" dist/
+          rpm -qpil "dist/bedside-$VERSION-1.$rpm_arch.rpm"
       - uses: actions/upload-artifact@v4
         with:
           name: bedside-${{ matrix.target }}
           path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/*.deb
+            dist/*.rpm
           if-no-files-found: error
 
   release:
@@ -126,7 +194,7 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum -- *.tar.gz *.zip > SHA256SUMS
+          sha256sum -- *.tar.gz *.zip *.deb *.rpm > SHA256SUMS
           cat SHA256SUMS
       - name: Create the release
         env:
@@ -141,4 +209,4 @@ jobs:
             set -- --generate-notes
           fi
           gh release create "$TAG" --verify-tag --title "bedside $TAG" "$@" \
-            dist/*.tar.gz dist/*.zip dist/SHA256SUMS
+            dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS

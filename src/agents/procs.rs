@@ -38,6 +38,11 @@ pub struct Agent {
     pub pids: Vec<i32>,
 }
 
+/// A script runtime: its agent is named by the script it runs.
+fn is_runtime(comm: &str) -> bool {
+    matches!(comm, "node" | "bun" | "deno") || comm.starts_with("node-")
+}
+
 /// Agent kind from a process name, or (for script runtimes) from the
 /// first arguments.
 pub fn classify(comm: &str, args: &[&str]) -> Option<Kind> {
@@ -59,7 +64,7 @@ pub fn classify(comm: &str, args: &[&str]) -> Option<Kind> {
     if !comm.is_empty() && comm.bytes().all(|c| c == b'.' || c.is_ascii_digit()) && comm.matches('.').count() == 2 {
         return Some(Kind::Claude);
     }
-    if !matches!(comm, "node" | "bun" | "deno") && !comm.starts_with("node-") {
+    if !is_runtime(comm) {
         return None;
     }
     for a in args.iter().skip(1).take(3) {
@@ -93,7 +98,7 @@ pub fn classify(comm: &str, args: &[&str]) -> Option<Kind> {
 pub fn find_agents(table: &[PInfo], mut args: impl FnMut(i32) -> Vec<String>) -> Vec<(usize, Kind)> {
     let mut kind_of: FastMap<i32, Kind> = FastMap::with_hasher(FastBuildHasher::default());
     for p in table {
-        let a = if matches!(p.comm.as_str(), "node" | "bun" | "deno") || p.comm.starts_with("node-") { args(p.pid) } else { Vec::new() };
+        let a = if is_runtime(&p.comm) { args(p.pid) } else { Vec::new() };
         let refs: Vec<&str> = a.iter().map(String::as_str).collect();
         if let Some(k) = classify(&p.comm, &refs) {
             kind_of.insert(p.pid, k);
@@ -158,31 +163,6 @@ pub fn tree(table: &[PInfo], root: usize) -> Vec<usize> {
 // ---------------------------------------------------------------- OS readers
 
 #[cfg(target_os = "linux")]
-fn fmt_proc_path(buf: &mut [u8; 40], pid: i32, suffix: &[u8]) -> *const libc::c_char {
-    let mut n = 0;
-    buf[..6].copy_from_slice(b"/proc/");
-    n += 6;
-    let mut tmp = [0u8; 12];
-    let mut v = pid.max(0) as u32;
-    let mut d = 0;
-    loop {
-        tmp[d] = b'0' + (v % 10) as u8;
-        v /= 10;
-        d += 1;
-        if v == 0 {
-            break;
-        }
-    }
-    for i in (0..d).rev() {
-        buf[n] = tmp[i];
-        n += 1;
-    }
-    buf[n..n + suffix.len()].copy_from_slice(suffix);
-    buf[n + suffix.len()] = 0;
-    buf.as_ptr() as *const libc::c_char
-}
-
-#[cfg(target_os = "linux")]
 pub fn table() -> Vec<PInfo> {
     let mut out = Vec::with_capacity(512);
     // SAFETY: sysconf has no preconditions.
@@ -194,7 +174,6 @@ pub fn table() -> Vec<PInfo> {
     }
     // SAFETY: dir is non-null and open until closedir below.
     let dfd = unsafe { libc::dirfd(dir) };
-    let mut sub = [0u8; 32];
     let mut buf = [0u8; 1024];
     loop {
         // SAFETY: dir is valid and single-threaded here.
@@ -204,35 +183,12 @@ pub fn table() -> Vec<PInfo> {
         }
         // SAFETY: d_name is a NUL-terminated C string inside dirent.
         let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()).to_bytes() };
-        if name.is_empty() || name.len() > 10 || !name[0].is_ascii_digit() {
+        if !name.first().is_some_and(u8::is_ascii_digit) {
             continue;
         }
-        let mut pid = 0i32;
-        let mut ok = true;
-        for &b in name {
-            if !b.is_ascii_digit() {
-                ok = false;
-                break;
-            }
-            pid = pid.saturating_mul(10).saturating_add((b - b'0') as i32);
-        }
-        if !ok || pid <= 0 {
-            continue;
-        }
-        sub[..name.len()].copy_from_slice(name);
-        sub[name.len()..name.len() + 6].copy_from_slice(b"/stat\0");
-        // SAFETY: dfd is open /proc fd; sub is NUL-terminated.
-        let fd = unsafe { libc::openat(dfd, sub.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            continue;
-        }
-        // SAFETY: buf is writable for its length; fd is open and closed below.
-        let k = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        unsafe { libc::close(fd) };
-        if k <= 0 {
-            continue;
-        }
-        let Some(st) = crate::procs::parse_stat(&buf[..k as usize]) else { continue };
+        let Some(pid) = crate::procs::parse_i32_bytes(name).filter(|&p| p > 0) else { continue };
+        let Some(k) = crate::procs::read_at_parts(dfd, name, b"/stat", &mut buf).filter(|&k| k > 0) else { continue };
+        let Some(st) = crate::procs::parse_stat(&buf[..k]) else { continue };
         out.push(PInfo {
             pid,
             ppid: st.ppid,
@@ -249,27 +205,15 @@ pub fn table() -> Vec<PInfo> {
 
 #[cfg(target_os = "linux")]
 pub fn args(pid: i32) -> Vec<String> {
-    let mut path = [0u8; 40];
-    let p = fmt_proc_path(&mut path, pid, b"/cmdline");
-    // SAFETY: p is NUL-terminated.
-    let fd = unsafe { libc::open(p, libc::O_RDONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Vec::new();
-    }
     let mut buf = [0u8; 4096];
-    // SAFETY: buf is writable for its length; fd is closed below.
-    let k = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-    unsafe { libc::close(fd) };
-    if k <= 0 {
-        return Vec::new();
-    }
-    buf[..k as usize].split(|&c| c == 0).take(4).map(|s| String::from_utf8_lossy(s).into_owned()).collect()
+    let Some(k) = crate::procs::read_proc(pid, b"/cmdline", &mut buf) else { return Vec::new() };
+    buf[..k].split(|&c| c == 0).take(4).map(|s| String::from_utf8_lossy(s).into_owned()).collect()
 }
 
 #[cfg(target_os = "linux")]
 pub fn cwd(pid: i32) -> String {
-    let mut path = [0u8; 40];
-    let p = fmt_proc_path(&mut path, pid, b"/cwd");
+    let mut path = [0u8; 48];
+    let p = crate::procs::proc_path(&mut path, pid, b"/cwd");
     let mut buf = [0u8; 1024];
     // SAFETY: p is NUL-terminated; buf is writable for its length.
     let k = unsafe { libc::readlink(p, buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
@@ -279,17 +223,6 @@ pub fn cwd(pid: i32) -> String {
     String::from_utf8_lossy(&buf[..k as usize]).into_owned()
 }
 
-
-#[cfg(target_os = "linux")]
-impl Usage {
-    pub fn new() -> Self {
-        Usage
-    }
-    /// (CPU ns, RSS bytes) of one process (already in the Linux table).
-    pub fn read(&mut self, p: &PInfo) -> Option<(u64, u64)> {
-        Some((p.cpu_ns?, p.rss?))
-    }
-}
 
 #[cfg(target_os = "macos")]
 pub fn table() -> Vec<PInfo> {
@@ -302,9 +235,7 @@ pub fn table() -> Vec<PInfo> {
         .iter()
         .map(|p| {
             let mut nb = [0u8; 64];
-            // SAFETY: nb is writable for its length.
-            let k = unsafe { d::proc_name(p.pid, nb.as_mut_ptr() as *mut libc::c_void, nb.len() as u32) };
-            let comm = if k > 0 { String::from_utf8_lossy(&nb[..k as usize]).into_owned() } else { String::new() };
+            let comm = String::from_utf8_lossy(d::name_of(p.pid, &mut nb)).into_owned();
             PInfo { pid: p.pid, ppid: p.ppid, start: p.start_us, comm, cpu_ns: None, rss: None }
         })
         .collect()
@@ -328,18 +259,8 @@ pub fn args(pid: i32) -> Vec<String> {
         }
         &heap[..len]
     };
-    if raw.len() < 4 {
-        return Vec::new();
-    }
-    let argc = i32::from_le_bytes(raw[..4].try_into().unwrap()).max(0) as usize;
-    let mut i = 4;
-    while i < raw.len() && raw[i] != 0 {
-        i += 1; // exec path
-    }
-    while i < raw.len() && raw[i] == 0 {
-        i += 1;
-    }
-    raw[i..].split(|&c| c == 0).take(argc.min(4)).map(|s| String::from_utf8_lossy(s).into_owned()).collect()
+    let Some((argc, rest)) = crate::procs::procargs2_split(raw) else { return Vec::new() };
+    rest.split(|&c| c == 0).take((argc.max(0) as usize).min(4)).map(|s| String::from_utf8_lossy(s).into_owned()).collect()
 }
 
 /// The working directory (proc_pidinfo PROC_PIDVNODEPATHINFO: struct
@@ -411,12 +332,13 @@ pub fn cwd(pid: i32) -> String {
 #[cfg(any(target_os = "linux", windows))]
 pub struct Usage;
 
-#[cfg(windows)]
+#[cfg(any(target_os = "linux", windows))]
 impl Usage {
     pub fn new() -> Self {
         Usage
     }
-    /// (CPU ns, private working set bytes), from the process list.
+    /// (CPU ns, resident bytes) of one process, already in the table (the
+    /// Linux /proc read; Windows: private working set, from the process list).
     pub fn read(&mut self, p: &PInfo) -> Option<(u64, u64)> {
         Some((p.cpu_ns?, p.rss?))
     }

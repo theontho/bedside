@@ -6,11 +6,12 @@
 use super::btop::{self, Rect, Reg, Seg, PLAIN};
 use super::input::Act;
 use super::term::{Screen, Style};
-use super::{BLOCKS, Info, State, human, privacy, sf, ulen, zf};
+use super::{BLOCKS, Info, State, cut, human, privacy, sf, ulen, zf};
 use crate::procs::{self, KEY_NAMES, Key};
 use crate::proto::Conn;
 use crate::sensors;
 use crate::sys;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 pub const MAX_ROWS: usize = 500;
@@ -23,10 +24,11 @@ pub const SORT_KEYS: [u8; procs::KEY_COUNT] = [b'c', b'm', b'd', b'n', b'e', b'T
 /// Seconds between inspector reads while the detail card is open.
 const INSPECT_EVERY_NS: u64 = 2_000_000_000;
 
-/// One display row derived from `PanelState::rows` after filter/sort/tree.
+/// One display row derived from `PanelState::rows` after filter/sort/tree:
+/// the row itself, or its copy with a collapsed subtree's totals added.
 #[derive(Clone, Debug)]
-struct ViewRow {
-    row: procs::Row,
+struct ViewRow<'r> {
+    row: Cow<'r, procs::Row>,
     /// Tree indentation prefix (empty in flat mode).
     prefix: String,
     /// Number of hidden descendants when this tree node is collapsed.
@@ -430,9 +432,21 @@ impl PanelState {
         self.insp = Some((pid, now, d));
     }
 
-    fn build_view(&mut self) -> Vec<ViewRow> {
-        let me = if self.scope_mine { self.me().to_string() } else { String::new() };
-        let needle = self.filter.to_ascii_lowercase();
+    #[cfg(test)]
+    fn build_view(&mut self) -> Vec<ViewRow<'_>> {
+        if self.scope_mine {
+            self.me();
+        }
+        Self::view_of(&self.rows, self)
+    }
+
+    /// The rows of `pv` (`rows`, borrowed apart so the view outlives other
+    /// borrows of the state) after the filter, the scope (`me()` looked up
+    /// before), and the tree or the order. Rows are copied only to add a
+    /// collapsed subtree's totals.
+    fn view_of<'r>(rows: &'r [procs::Row], pv: &PanelState) -> Vec<ViewRow<'r>> {
+        let me = if pv.scope_mine { pv.me.as_str() } else { "" };
+        let needle = pv.filter.to_ascii_lowercase();
         let matches = |r: &procs::Row| -> bool {
             if !me.is_empty() && r.user != me {
                 return false;
@@ -440,36 +454,33 @@ impl PanelState {
             if needle.is_empty() {
                 return true;
             }
-            r.name.to_ascii_lowercase().contains(&needle)
-                || r.args.to_ascii_lowercase().contains(&needle)
-                || r.user.to_ascii_lowercase().contains(&needle)
-                || r.pid.to_string().contains(&needle)
+            contains_ci(&r.name, &needle) || contains_ci(&r.args, &needle) || contains_ci(&r.user, &needle) || sf!(16, "{}", r.pid).contains(&needle)
         };
-        if self.tree {
-            return self.build_tree(!needle.is_empty() || !me.is_empty(), matches);
+        if pv.tree {
+            return Self::tree_of(rows, pv, !needle.is_empty() || !me.is_empty(), matches);
         }
-        let mut rows: Vec<&procs::Row> = self.rows.iter().filter(|r| matches(r)).collect();
-        if self.sticky && !self.view_pids.is_empty() {
-            let pos: HashMap<i32, usize, sys::FastBuildHasher> = self.view_pids.iter().enumerate().map(|(i, &p)| (p, i)).collect();
-            rows.sort_by_key(|r| pos.get(&r.pid).copied().unwrap_or(usize::MAX));
-        } else if self.reverse {
-            rows.reverse();
+        let mut view: Vec<&procs::Row> = rows.iter().filter(|r| matches(r)).collect();
+        if pv.sticky && !pv.view_pids.is_empty() {
+            let pos: HashMap<i32, usize, sys::FastBuildHasher> = pv.view_pids.iter().enumerate().map(|(i, &p)| (p, i)).collect();
+            view.sort_by_key(|r| pos.get(&r.pid).copied().unwrap_or(usize::MAX));
+        } else if pv.reverse {
+            view.reverse();
         }
-        rows.into_iter().map(|r| ViewRow { row: r.clone(), prefix: String::new(), collapsed_n: 0, has_children: false }).collect()
+        view.into_iter().map(|r| ViewRow { row: Cow::Borrowed(r), prefix: String::new(), collapsed_n: 0, has_children: false }).collect()
     }
 
-    fn build_tree(&self, filtering: bool, matches: impl Fn(&procs::Row) -> bool) -> Vec<ViewRow> {
-        let by_pid: HashMap<i32, usize, sys::FastBuildHasher> = self.rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
+    fn tree_of<'r>(rows: &'r [procs::Row], pv: &PanelState, filtering: bool, matches: impl Fn(&procs::Row) -> bool) -> Vec<ViewRow<'r>> {
+        let by_pid: HashMap<i32, usize, sys::FastBuildHasher> = rows.iter().enumerate().map(|(i, r)| (r.pid, i)).collect();
         let mut kids: HashMap<i32, Vec<usize>, sys::FastBuildHasher> = HashMap::default();
         let mut roots: Vec<usize> = Vec::new();
-        for (i, r) in self.rows.iter().enumerate() {
+        for (i, r) in rows.iter().enumerate() {
             if r.ppid > 0 && r.ppid != r.pid && by_pid.contains_key(&r.ppid) {
                 kids.entry(r.ppid).or_default().push(i);
             } else {
                 roots.push(i);
             }
         }
-        if self.reverse {
+        if pv.reverse {
             roots.reverse();
             for ch in kids.values_mut() {
                 ch.reverse();
@@ -502,26 +513,26 @@ impl PanelState {
             }
         }
         #[allow(clippy::too_many_arguments)]
-        fn walk(
+        fn walk<'r>(
             idx: usize,
-            rows: &[procs::Row],
+            rows: &'r [procs::Row],
             kids: &HashMap<i32, Vec<usize>, sys::FastBuildHasher>,
             collapsed: &HashSet<i32>,
             pfx: &str,
             is_root: bool,
             is_last: bool,
             depth: usize,
-            out: &mut Vec<ViewRow>,
+            out: &mut Vec<ViewRow<'r>>,
         ) {
             if depth > 32 || out.len() >= MAX_ROWS {
                 return;
             }
-            let mut row = rows[idx].clone();
+            let mut row = Cow::Borrowed(&rows[idx]);
             let ch = kids.get(&row.pid);
             let has_children = ch.is_some_and(|v| !v.is_empty());
             let mut collapsed_n = 0;
             if has_children && collapsed.contains(&row.pid) {
-                sum_subtree(idx, rows, kids, &mut row, &mut collapsed_n, depth);
+                sum_subtree(idx, rows, kids, row.to_mut(), &mut collapsed_n, depth);
             }
             let mut prefix = String::new();
             if !is_root {
@@ -542,15 +553,22 @@ impl PanelState {
                 }
             }
         }
-        let mut out = Vec::with_capacity(self.rows.len());
+        let mut out = Vec::with_capacity(rows.len());
         for (ri, &root) in roots.iter().enumerate() {
-            walk(root, &self.rows, &kids, &self.collapsed, "", true, ri + 1 == roots.len(), 0, &mut out);
+            walk(root, rows, &kids, &pv.collapsed, "", true, ri + 1 == roots.len(), 0, &mut out);
         }
         if filtering {
             out.retain(|vr| matches(&vr.row));
         }
         out
     }
+}
+
+/// Whether `hay` contains `needle_lower` (lower case) ignoring ASCII case,
+/// as `hay.to_ascii_lowercase().contains(needle_lower)` without the copy.
+fn contains_ci(hay: &str, needle_lower: &str) -> bool {
+    let n = needle_lower.as_bytes();
+    n.is_empty() || hay.as_bytes().windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
 pub fn supports_procs(info: &Info) -> bool {
@@ -566,10 +584,6 @@ pub fn has_key(info: &Info, k: Key) -> bool {
 }
 
 // ---------------------------------------------------------------- drawing
-
-fn cut(s: &str, n: usize) -> &str {
-    sys::ucut(s, n)
-}
 
 /// A byte rate for a column headed "/s": "1.2M", "0".
 fn rate(v: Option<f64>) -> super::SBuf<24> {
@@ -759,10 +773,13 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     }
     if !pv.have_procs {
         let m = loading.as_deref().unwrap_or("loading…");
-        in_.text(s, in_.r.w.saturating_sub(ulen(m)) / 2, in_.r.h / 2, cut(m, in_.r.w), PLAIN);
+        in_.text_mid(s, m, PLAIN);
         return;
     }
-    let view = pv.build_view();
+    if pv.scope_mine {
+        pv.me();
+    }
+    let view = PanelState::view_of(&pv.rows, pv);
     let cores = info.num("cores").unwrap_or(1.0);
     let per_core = super::btheme::opts().proc_per_core;
     pv.view_pids.clear();
@@ -1255,7 +1272,7 @@ pub(crate) fn mac_extras(row: &procs::Row, e12span: f64) -> String {
 /// Program name, then (privacy off, room left) its command line dimmed.
 /// Privacy 1 hides command lines and users, 2 also program names.
 #[allow(clippy::too_many_arguments)]
-fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRow, i: usize, selected: bool) {
+fn proc_name(s: &mut Screen, in_: Reg, x: usize, y: usize, w: usize, vr: &ViewRow<'_>, i: usize, selected: bool) {
     if w < 2 {
         return;
     }
@@ -1373,7 +1390,7 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
     }
     if !pv.have_sensors {
         let m = loading.as_deref().unwrap_or("loading…");
-        in_.text(s, in_.r.w.saturating_sub(ulen(m)) / 2, in_.r.h / 2, cut(m, in_.r.w), PLAIN);
+        in_.text_mid(s, m, PLAIN);
         return;
     }
     if pv.ents.is_empty() {
@@ -1504,8 +1521,13 @@ pub(crate) fn sensors_box(st: &mut State, s: &mut Screen, r: Rect) {
             let gg = in_.sub(cx * cw, 0, cw - 1, in_.r.h);
             let ent = &ents[e];
             let val = unit_text(ent);
-            let masked = super::fmt_cut(32, format_args!("{} {}", sp.name, k + 1));
-            let label: &str = if privacy() >= 2 { &masked } else { &ent.label };
+            let masked;
+            let label: &str = if privacy() >= 2 {
+                masked = super::fmt_cut(32, format_args!("{} {}", sp.name, k + 1));
+                &masked
+            } else {
+                &ent.label
+            };
             let room = gg.r.w.saturating_sub(ulen(&val) + 1);
             gg.text(s, 0, cy, cut(label, room), PLAIN);
             gg.text_r(s, gg.r.w, cy, &val, value_style(ent));
