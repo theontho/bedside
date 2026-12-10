@@ -1027,6 +1027,8 @@ pub(crate) struct State<'c> {
     /// Live frame received while waiting for the prefill result; applied
     /// after the history so it stays in time order.
     pend_live: Vec<u8>,
+    /// history being filled in after connecting (see `start_prefill`)
+    prefill: Option<Prefill>,
     /// Fleet view (f): every host at once over its own connections.
     fleet: Option<Box<fleet::Fleet>>,
     show_fleet: bool,
@@ -1081,6 +1083,18 @@ pub struct App<'c> {
     bytes_out: u64,
     /// mouse reporting while the TUI runs (config `mouse`, --no-mouse)
     mouse: bool,
+    /// a connection being opened on a thread: (host index, retry, cache
+    /// time, the thread's answer); a newer switch replaces it
+    opening: Option<Opening>,
+    /// written by a connect thread when it is done, to wake the loop
+    wake: Option<LocalStream>,
+}
+
+struct Opening {
+    host_i: usize,
+    retry: bool,
+    since: Option<i64>,
+    rx: std::sync::mpsc::Receiver<Result<Conn, ConnError>>,
 }
 
 impl<'c> State<'c> {
@@ -1142,6 +1156,7 @@ impl<'c> State<'c> {
             tty: false,
             slow_painted: false,
             pend_live: Vec::new(),
+            prefill: None,
             fleet: None,
             show_fleet: false,
             want_connect: false,
@@ -1354,8 +1369,20 @@ impl<'c> State<'c> {
         match crate::auth::open(&addr, &token, 3000) {
             Ok(cn) => {
                 self.connected(cn, retry);
-                self.prefill(since);
-                self.apply_pend_live();
+                self.start_prefill(since);
+                // without a terminal nothing else runs meanwhile: wait for it
+                let until = sys::mono_ns() + PREFILL_NS;
+                while self.prefill.is_some() && sys::mono_ns() < until {
+                    let Some(cn) = self.conn.as_mut() else { break };
+                    match cn.fill(100) {
+                        Ok(true) => {
+                            self.drain_frames();
+                        }
+                        Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => break,
+                        Err(_) => {}
+                    }
+                }
+                self.end_prefill();
             }
             Err(ConnError::Auth(why)) => self.auth_failed(why),
             Err(_) => self.connect_failed(),
@@ -1498,88 +1525,69 @@ impl<'c> State<'c> {
         true
     }
 
-    /// Load history for every graphed series (the whole ring, or only the gap
-    /// since `since` for a host restored from the cache), then seed values
-    /// still missing from the newest bucket so bars show numbers at once.
-    /// Waits for info and the directory first (the query names depend on both).
-    fn prefill(&mut self, since: Option<i64>) {
-        let Ok(info) = self.await_frame(resp::INFO, 3000) else { return };
-        self.info.set(&info);
-        self.interval_s = self.info.num("interval").unwrap_or(1.0).clamp(1.0, 3600.0) as u32;
-        if self.dir.names.is_empty() {
-            let Ok(d) = self.await_frame(resp::DIRECTORY, 3000) else { return };
-            self.on_directory(&d);
+    /// Fill in the history since the cached snapshot (or the whole graph
+    /// width) once the host's info and directory have arrived: no waiting,
+    /// the steps run as their frames come in (`drain_frames`). Live samples
+    /// meanwhile are held so the history stays in time order.
+    fn start_prefill(&mut self, since: Option<i64>) {
+        self.prefill = Some(Prefill { since, sent: false, info: false, at_ns: sys::mono_ns() });
+    }
+
+    /// Send the history query once info and directory are in.
+    fn prefill_step(&mut self) {
+        let Some(pf) = self.prefill.as_ref() else { return };
+        if pf.sent || !pf.info || self.dir.names.is_empty() {
+            return;
         }
+        let since = pf.since;
         let now = sys::now();
         let iv = self.interval_s as i64;
         let mut start = now - HIST as i64 * iv;
         if let Some(s0) = since {
             if now - s0 < iv {
-                return;
+                return self.end_prefill();
             }
             start = start.max(s0);
         }
         let mut b = Vec::new();
         proto::encode_query(&mut b, start, now, iv as u32, &self.graph_names());
         if self.conn.as_mut().is_none_or(|c| c.send(&b).is_err()) {
-            return;
+            return self.end_prefill();
         }
-        let Ok((ty, payload)) = self.await_any(&[resp::RESULT, resp::COMPACT], 5000) else { return };
-        let Ok(f) = proto::decode_any(ty, &payload) else { return };
-        for i in 0..f.nb as usize {
-            let look = f.at(i);
-            let d = self.derive(&look);
-            self.push_derived(d);
-            self.tracks.push(&look);
-        }
-        for di in 0..self.dir.names.len() {
-            if self.dir.vals[di] != MISSING {
-                continue;
-            }
-            let Some(sr) = f.find(&self.dir.names[di]) else { continue };
-            if let Some(v) = (0..f.nb as usize).rev().find_map(|k| sr.avg(k)) {
-                self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
-                self.have_data = true;
-            }
+        if let Some(pf) = self.prefill.as_mut() {
+            pf.sent = true;
         }
     }
 
-    /// Wait for one frame of type `want`. Directory, info and jobs frames
-    /// that arrive meanwhile are applied; a live sample is kept for after
-    /// the history so it stays in time order.
-    fn await_frame(&mut self, want: u8, timeout_ms: i32) -> Result<Vec<u8>, ConnError> {
-        self.await_any(&[want], timeout_ms).map(|(_, p)| p)
-    }
-
-    /// As `await_frame`, for a frame of any type in `want`.
-    fn await_any(&mut self, want: &[u8], timeout_ms: i32) -> Result<(u8, Vec<u8>), ConnError> {
-        loop {
-            let cn = self.conn.as_mut().ok_or(ConnError::Closed)?;
-            match cn.poll_frame()? {
-                Some((ty, p)) => match ty {
-                    t if want.contains(&t) => return Ok((t, p)),
-                    resp::DIRECTORY => self.on_directory(&p),
-                    resp::INFO => self.info.set(&p),
-                    resp::JOBS => self.jobs.on_jobs(&p),
-                    resp::AGENTS => self.agents.on_agents(&p),
-                    resp::LIVE => self.pend_live = p,
-                    resp::ERR => return Err(ConnError::Server(String::from_utf8_lossy(&p).into())),
-                    _ => {}
-                },
-                None => {
-                    if !cn.fill(timeout_ms)? {
-                        return Err(ConnError::Closed);
-                    }
+    /// The history query's answer.
+    fn prefill_answer(&mut self, ty: u8, payload: &[u8]) {
+        if let Ok(f) = proto::decode_any(ty, payload) {
+            for i in 0..f.nb as usize {
+                let look = f.at(i);
+                let d = self.derive(&look);
+                self.push_derived(d);
+                self.tracks.push(&look);
+            }
+            for di in 0..self.dir.names.len() {
+                if self.dir.vals[di] != MISSING {
+                    continue;
+                }
+                let Some(sr) = f.find(&self.dir.names[di]) else { continue };
+                if let Some(v) = (0..f.nb as usize).rev().find_map(|k| sr.avg(k)) {
+                    self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
+                    self.have_data = true;
                 }
             }
         }
+        self.end_prefill();
     }
 
-    /// Process every buffered frame from the daemon without per-frame allocation.
-    /// Handle every frame received. True when one should show at once: an
-    /// answer to a request (processes, sensors, info, jobs, agents, history)
-    /// or the first live sample of a host; later live samples may wait for
-    /// the `update_ms` redraw limit.
+    /// Done (or given up): the held live sample follows the history.
+    fn end_prefill(&mut self) {
+        self.prefill = None;
+        self.apply_pend_live();
+    }
+
     fn drain_frames(&mut self) -> bool {
         let mut p = std::mem::take(&mut self.frame_buf);
         let mut now = false;
@@ -1587,12 +1595,26 @@ impl<'c> State<'c> {
             let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
             now |= ty != resp::LIVE || !self.have_data;
             match ty {
-                resp::DIRECTORY => self.on_directory(&p),
+                resp::DIRECTORY => {
+                    self.on_directory(&p);
+                    self.prefill_step();
+                }
+                resp::LIVE if self.prefill.is_some() => self.pend_live = p.clone(),
                 resp::LIVE => self.on_live(&p),
-                resp::INFO => self.info.set(&p),
+                resp::INFO => {
+                    self.info.set(&p);
+                    if let Some(pf) = self.prefill.as_mut() {
+                        pf.info = true;
+                        self.interval_s = self.info.num("interval").unwrap_or(1.0).clamp(1.0, 3600.0) as u32;
+                        self.prefill_step();
+                    }
+                }
                 resp::JOBS => self.jobs.on_jobs(&p),
                 resp::AGENTS => self.agents.on_agents(&p),
+                resp::RESULT | resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(ty, &p),
                 resp::RESULT | resp::COMPACT => self.on_result(ty, &p),
+                // the history query failed: go on without it
+                resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.end_prefill(),
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 _ => {}
@@ -3430,58 +3452,56 @@ fn pfd(fd: crate::sys::RawFd) -> crate::sys::PollFd {
 }
 
 impl App<'_> {
-    /// Draw and flush now (connect progress, before the event loop runs),
-    /// unless frames are held back after a switch.
-    fn paint_now(&mut self) {
-        if !self.st.tty {
-            return;
-        }
-        let (w, h) = term::Term::default().size();
-        if w != self.scr.w || h != self.scr.h {
-            self.scr.resize(w, h);
-        }
-        self.st.draw(&mut self.scr);
-        if !self.st.settling() {
-            self.bytes_out += self.scr.flush(&mut io::stdout()) as u64;
-        }
-    }
-
-    /// (Re)connect the current host, painting "connecting to …" when the
-    /// connection takes longer than `SETTLE_NS`.
+    /// (Re)connect the current host. The connection is opened on a thread
+    /// and the loop goes on (keys, drawing): a cached host shows at once,
+    /// and holding Tab never waits for the network. `finish_connect` takes
+    /// the connection when the thread is done.
     fn connect_host(&mut self) {
         if !self.st.tty {
             return self.st.connect_host();
         }
         self.st.conn = None;
+        self.st.prefill = None;
         let retry = self.st.is_retry();
         let since = self.st.switch_state();
         self.st.connecting = true;
         let (addr, token) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone());
         self.st.auth_err = None;
-        // connect on a thread so a slow host can be painted as connecting
-        // once SETTLE_NS has passed; a fast one never is
         let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
         std::thread::spawn(move || {
-            let _ = tx.send(crate::auth::open(&addr, &token, 3000));
-        });
-        let wait = std::time::Duration::from_nanos(self.st.settle_until_ns.saturating_sub(sys::mono_ns()));
-        let res = match rx.recv_timeout(wait) {
-            Ok(r) => r,
-            Err(_) => {
-                self.paint_now();
-                rx.recv().unwrap_or(Err(ConnError::Closed))
+            // after a newer switch nobody listens: the connection is dropped
+            if tx.send(crate::auth::open(&addr, &token, 3000)).is_ok()
+                && let Some(mut w) = wake
+            {
+                let _ = io::Write::write(&mut w, b"c");
             }
+        });
+        self.opening = Some(Opening { host_i: self.st.host_i, retry, since, rx });
+    }
+
+    /// Take the connection the thread opened, if it is done. True when it was.
+    fn finish_connect(&mut self) -> bool {
+        let Some(op) = self.opening.as_ref() else { return false };
+        let res = match op.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(ConnError::Closed),
         };
+        let Some(op) = self.opening.take() else { return false };
+        if op.host_i != self.st.host_i {
+            return false;
+        }
         self.st.connecting = false;
         match res {
             Ok(cn) => {
-                self.st.connected(cn, retry);
-                self.st.prefill(since);
-                self.st.apply_pend_live();
+                self.st.connected(cn, op.retry);
+                self.st.start_prefill(op.since);
             }
             Err(ConnError::Auth(why)) => self.st.auth_failed(why),
             Err(_) => self.st.connect_failed(),
         }
+        true
     }
 
     fn run(&mut self) -> io::Result<()> {
@@ -3511,6 +3531,7 @@ impl App<'_> {
         wake_r.set_nonblocking(true)?;
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
+        self.wake = wake_w.try_clone().ok();
         self.connect_host();
         let mut next_local_ns = sys::mono_ns() + 300_000_000;
         let mut dirty = true;
@@ -3556,7 +3577,8 @@ impl App<'_> {
                     self.st.z_dirty = true;
                 }
             }
-            if self.st.mode != Mode::Live && (self.st.z_dirty || sys::mono_ns() - self.st.z_last_ns > 30_000_000_000) {
+            // after the history fill-in: its answer is the next result frame
+            if self.st.mode != Mode::Live && self.st.prefill.is_none() && (self.st.z_dirty || sys::mono_ns() - self.st.z_last_ns > 30_000_000_000) {
                 self.st.refresh_zoom(graph_width(self.scr.w), self.scr.w);
             }
             if !self.st.have_data && self.st.conn.is_some() && !self.st.slow_painted && sys::mono_ns().saturating_sub(self.st.connect_ns) > 10_000_000_000 {
@@ -3642,6 +3664,13 @@ impl App<'_> {
                 timeout = timeout.min((left / 1_000_000) as i32 + 1);
             }
             poll_fds(&mut pfds, timeout);
+            if self.finish_connect() {
+                dirty = true;
+            }
+            if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > PREFILL_NS) {
+                self.st.end_prefill();
+                dirty = true;
+            }
             if self.st.take_lone_esc() {
                 dirty = true;
             }
@@ -3896,6 +3925,19 @@ const BG_QUERY_NS: u64 = 5_000_000_000;
 
 /// How often `follow_btop` looks at btop's config and theme for changes.
 const BTOP_POLL_NS: u64 = 2_000_000_000;
+/// How long the history fill-in after connecting may take before it is
+/// given up (live samples are held meanwhile).
+const PREFILL_NS: u64 = 5_000_000_000;
+
+struct Prefill {
+    since: Option<i64>,
+    /// the host's info has arrived
+    info: bool,
+    /// the query is sent; the next `R`/`C` is its answer
+    sent: bool,
+    at_ns: u64,
+}
+
 /// After a switch, how long frames wait for the host's data before an
 /// incomplete one ("connecting", "loading") is shown: a host that answers
 /// sooner goes straight from the previous screen to its full one.
@@ -3942,7 +3984,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if opts.fleet {
         st.toggle_fleet();
     }
-    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse };
+    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse, opening: None, wake: None };
     if let Some(d) = dump {
         if d.zoom > 0 {
             app.st.mode = Mode::ALL[(d.zoom as usize).min(4)];
