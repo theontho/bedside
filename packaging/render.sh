@@ -190,6 +190,8 @@ license=('MIT')
 depends=('glibc')
 provides=('bedside')
 conflicts=('bedside')
+# the release binaries are already stripped
+options=('!strip' '!debug')
 source_x86_64=("$base/$lin_x86.tar.gz")
 source_aarch64=("$base/$lin_arm.tar.gz")
 sha256sums_x86_64=('$(sha "$lin_x86.tar.gz")')
@@ -217,6 +219,8 @@ pkgbase = bedside-bin
 	depends = glibc
 	provides = bedside
 	conflicts = bedside
+	options = !strip
+	options = !debug
 	source_x86_64 = $base/$lin_x86.tar.gz
 	sha256sums_x86_64 = $(sha "$lin_x86.tar.gz")
 	source_aarch64 = $base/$lin_arm.tar.gz
