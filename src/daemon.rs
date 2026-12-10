@@ -188,6 +188,10 @@ struct Client {
     closing: bool,
     close_at_ns: u64,
     shut: bool,
+    /// the client closed its side (`connect --stdio` at the end of its
+    /// stdin): the requests it sent are still answered and the answers
+    /// sent, then the connection ends
+    eof: bool,
 }
 
 impl Client {
@@ -210,6 +214,7 @@ impl Client {
             closing: false,
             close_at_ns: 0,
             shut: false,
+            eof: false,
         }
     }
 
@@ -294,11 +299,12 @@ impl Client {
                 }
             }
         }
-        while self.pending() <= MAX_OUT && self.inbuf.len() < 4 + self.limit {
+        while !self.eof && self.pending() <= MAX_OUT && self.inbuf.len() < 4 + self.limit {
             let room = buf.len().min(4 + self.limit - self.inbuf.len());
             match self.stream.read(&mut buf[..room]) {
                 Ok(0) => {
-                    self.dead = true;
+                    // answer what it sent before ending (see `answer`)
+                    self.eof = true;
                     return;
                 }
                 Ok(n) => self.inbuf.extend_from_slice(&buf[..n]),
@@ -655,8 +661,9 @@ impl<'a> Daemon<'a> {
             pfds.extend(self.listeners.iter().map(|l| crate::sys::PollFd { fd: l.fd(), events: crate::sys::POLLIN, revents: 0 }));
             pfds.extend(self.clients.iter().map(|c| crate::sys::PollFd {
                 fd: c.stream.as_raw_fd(),
-                // over the output cap: only write until the client catches up
-                events: if c.pending() > MAX_OUT { 0 } else { crate::sys::POLLIN } | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
+                // over the output cap: only write until the client catches up;
+                // after its EOF there is nothing more to read
+                events: if c.pending() > MAX_OUT || c.eof { 0 } else { crate::sys::POLLIN } | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
                 revents: 0,
             }));
             let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
@@ -881,7 +888,13 @@ impl<'a> Daemon<'a> {
             }
             c.active_ns = sys::mono_ns();
         }
-        self.clients[i].flush();
+        let c = &mut self.clients[i];
+        c.flush();
+        // its input ended: done once every request is answered and sent (a
+        // request held back by the output cap is answered after a flush)
+        if c.eof && c.pending() == 0 && c.next_frame().is_none() {
+            c.dead = true;
+        }
     }
 
     /// Answer one request into `out`; Err(name) becomes an 'E' frame.
@@ -1482,6 +1495,49 @@ mod tests {
         cl.out.resize(n, b'L');
         cl.flush();
         assert!(cl.dead);
+    }
+
+    /// Regression: a client that ends its input (`connect --stdio` at the
+    /// end of stdin) while an answer is backed up was dropped with the
+    /// answer unsent. Its pending output and the requests it sent are still
+    /// delivered; then the connection ends.
+    #[test]
+    #[cfg(unix)]
+    fn eof_with_output_backed_up_still_delivers_every_answer() {
+        let (_root, cfg) = test_cfg("deof");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        // a large answer the socket cannot take at once, then a request held
+        // back by the output cap, then the end of the input
+        let answer_len = 11 << 20;
+        d.clients[0].out.resize(answer_len, b'R');
+        c.write_all(b"\x01\x00\x00\x00i").unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        d.read_client(0);
+        assert!(!d.clients[0].dead);
+        c.set_nonblocking(true).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match c.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+            if !d.clients.is_empty() {
+                // what the poll loop does on POLLIN and POLLOUT
+                d.read_client(0);
+                d.clients[0].flush();
+                d.answer(0);
+                d.clients.retain(|c| !c.dead);
+            }
+        }
+        assert!(d.clients.is_empty(), "the connection ends once all is sent");
+        assert!(got[..answer_len].iter().all(|&b| b == b'R'));
+        assert_eq!(got[answer_len + 4], resp::INFO, "the held-back request was answered");
+        let n = u32::from_le_bytes(got[answer_len..answer_len + 4].try_into().unwrap()) as usize;
+        assert_eq!(got.len(), answer_len + 4 + n);
     }
 
     // ------------------------------------------------------------ auth

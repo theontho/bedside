@@ -78,7 +78,8 @@ mod linux {
         inheritable: u32,
     }
 
-    /// Drop every capability and set no_new_privs. False when the parent is
+    /// Drop every capability and set no_new_privs. False when either fails
+    /// (the helper must not serve with its capability kept) or the parent is
     /// already gone.
     fn drop_privileges() -> bool {
         const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
@@ -86,8 +87,12 @@ mod linux {
         let data = [CapData { effective: 0, permitted: 0, inheritable: 0 }; 2];
         // SAFETY: capset reads a v3 header and two data structs, as given.
         unsafe {
-            libc::syscall(libc::SYS_capset, &mut hdr as *mut CapHeader, data.as_ptr());
-            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+            if libc::syscall(libc::SYS_capset, &mut hdr as *mut CapHeader, data.as_ptr()) != 0 {
+                return false;
+            }
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                return false;
+            }
             // The kernel clears pdeath_signal on execve of a setcap binary, so
             // set it here after execve; exit at once if the parent already died.
             libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);

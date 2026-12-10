@@ -640,15 +640,29 @@ thread_local! {
     static LIGHT: Cell<bool> = const { Cell::new(false) };
     static OPTS: Cell<Opts> = Cell::new(Opts::default());
     static TEXT: RefCell<TextOpts> = const { RefCell::new(TextOpts { net_iface: String::new(), disks_filter: String::new(), custom_cpu_name: String::new() }) };
-    /// bedside's own `[btop]` options and `[theme]` entries, kept while
-    /// btop's config is followed so that saving and unfollowing use them
-    static BASE: RefCell<Own> = RefCell::new((Opts::default(), TextOpts::default(), Vec::new()));
+    /// bedside's own options and palette, kept while btop's config is
+    /// followed so that saving and unfollowing use them (taken when
+    /// following starts; only edits made while following change it)
+    static BASE: RefCell<Own> = RefCell::new(Own { o: Opts::default(), to: TextOpts::default(), theme: DEFAULT_THEME, auto: None });
     /// following btop's config: its directory, and the files' last state
     static FOLLOWING: RefCell<Option<Followed>> = const { RefCell::new(None) };
 }
 
-/// bedside's own `[btop]` options, string options and `[theme]` entries
-type Own = (Opts, TextOpts, Vec<(String, String)>);
+/// bedside's own `[btop]` options, string options and palette
+#[derive(Clone)]
+struct Own {
+    o: Opts,
+    to: TextOpts,
+    theme: Theme,
+    auto: Option<Auto>,
+}
+
+impl Own {
+    /// The settings in use now (not following btop).
+    fn current() -> Own {
+        Own { o: opts(), to: text_opts(), theme: cur(), auto: AUTO.with(|a| a.borrow().clone()) }
+    }
+}
 
 struct Followed {
     dir: String,
@@ -667,11 +681,20 @@ pub fn opts() -> Opts {
 
 pub fn set_opts(o: Opts) {
     OPTS.with(|c| c.set(o));
-    if following() {
-        BASE.with(|b| b.borrow_mut().0 = o);
-    }
     term::set_low_color(o.low_color);
     pick_auto(); // theme_background decides who paints the background
+}
+
+/// Change options by hand: `f` applies to the options in use and, while
+/// btop's config is followed, to bedside's own too, so the change is saved
+/// and kept after unfollowing (btop's other options are not copied over).
+pub fn update_opts(f: impl Fn(&mut Opts)) {
+    let mut o = opts();
+    f(&mut o);
+    if following() {
+        BASE.with(|b| f(&mut b.borrow_mut().o));
+    }
+    set_opts(o);
 }
 
 pub fn with_text<R>(f: impl FnOnce(&TextOpts) -> R) -> R {
@@ -895,7 +918,8 @@ pub fn parse_conf_text(o: &mut Opts, to: &mut TextOpts, text: &str) -> (Option<S
 /// Apply `[btop]` options and `[theme]` colour entries from bedside' own
 /// `config.toml`. Never reads btop's files.
 pub fn apply_config(o: Opts, to: TextOpts, theme_entries: &[(String, String)]) {
-    BASE.with(|b| *b.borrow_mut() = (o, to.clone(), theme_entries.to_vec()));
+    let own = Own { o, to, theme: resolve_theme(theme_entries), auto: resolve_auto(theme_entries) };
+    BASE.with(|b| *b.borrow_mut() = own.clone());
     FOLLOWING.with(|f| *f.borrow_mut() = None);
     let follow = match o.follow_btop {
         Follow::On => true,
@@ -907,20 +931,19 @@ pub fn apply_config(o: Opts, to: TextOpts, theme_entries: &[(String, String)]) {
             return;
         }
     }
-    apply_own(o, to, theme_entries);
+    apply_own(own);
 }
 
-fn apply_own(o: Opts, to: TextOpts, theme_entries: &[(String, String)]) {
-    OPTS.with(|c| c.set(o));
-    term::set_low_color(o.low_color);
-    TEXT.with(|c| *c.borrow_mut() = to);
-    let auto = resolve_auto(theme_entries);
-    let auto_on = auto.is_some();
-    AUTO.with(|a| *a.borrow_mut() = auto);
+fn apply_own(own: Own) {
+    OPTS.with(|c| c.set(own.o));
+    term::set_low_color(own.o.low_color);
+    TEXT.with(|c| *c.borrow_mut() = own.to);
+    let auto_on = own.auto.is_some();
+    AUTO.with(|a| *a.borrow_mut() = own.auto);
     if auto_on {
         pick_auto();
     } else {
-        CUR.with(|c| c.set(resolve_theme(theme_entries)));
+        CUR.with(|c| c.set(own.theme));
     }
 }
 
@@ -1110,9 +1133,21 @@ pub fn following() -> bool {
 
 /// Turn following btop's config on or off, from the options menu.
 pub fn set_follow(on: bool) {
-    let (mut o, to, e) = BASE.with(|b| b.borrow().clone());
-    o.follow_btop = if on { Follow::On } else { Follow::Off };
-    apply_config(o, to, &e);
+    set_follow_in(on, btop_config_dir().as_deref());
+}
+
+/// `set_follow`, with btop's config directory given.
+fn set_follow_in(on: bool, dir: Option<&str>) {
+    // starting to follow: what is in use now (edits since startup included)
+    // is what saving and unfollowing go back to
+    let mut own = if following() { BASE.with(|b| b.borrow().clone()) } else { Own::current() };
+    own.o.follow_btop = if on { Follow::On } else { Follow::Off };
+    BASE.with(|b| *b.borrow_mut() = own.clone());
+    FOLLOWING.with(|f| *f.borrow_mut() = None);
+    if on && let Some(dir) = dir && follow_btop_at(dir) {
+        return;
+    }
+    apply_own(own);
 }
 
 /// A cheap fingerprint of files: size, modification time and (on Unix) the
@@ -1139,7 +1174,7 @@ fn stamp(paths: &[&str]) -> u64 {
 fn follow_btop_at(dir: &str) -> bool {
     let conf = format!("{dir}/btop.conf");
     let Some(text) = read_small(&conf) else { return false };
-    let (mut o, mut to, _) = BASE.with(|b| b.borrow().clone());
+    let Own { mut o, mut to, .. } = BASE.with(|b| b.borrow().clone());
     let follow = o.follow_btop;
     let (name, _) = parse_conf_text(&mut o, &mut to, &text);
     o.follow_btop = follow;
@@ -1177,9 +1212,8 @@ pub fn poll_btop() -> bool {
     }
     if !follow_btop_at(&dir) {
         // btop.conf went away: back to bedside's own settings
-        let (o, to, e) = BASE.with(|b| b.borrow().clone());
         FOLLOWING.with(|f| *f.borrow_mut() = None);
-        apply_own(o, to, &e);
+        apply_own(BASE.with(|b| b.borrow().clone()));
     }
     true
 }
@@ -1261,8 +1295,8 @@ pub fn save_current(dst: &std::path::Path) -> io::Result<()> {
     if following() {
         // btop's palette stays btop's: save bedside's own beside the flag
         let block = BASE.with(|b| {
-            let (o, to, e) = &*b.borrow();
-            format_toml_auto(o, to, &resolve_theme(e), resolve_auto(e).as_ref())
+            let own = &*b.borrow();
+            format_toml_auto(&own.o, &own.to, &own.theme, own.auto.as_ref())
         });
         return write_sections(dst, &block);
     }
@@ -1538,7 +1572,7 @@ mod tests {
         let mut own = Opts { follow_btop: Follow::On, swap_disk: false, ..Opts::default() };
         own.rounded = true;
         let entries = vec![("preset".to_string(), "dusk".to_string())];
-        BASE.with(|b| *b.borrow_mut() = (own, TextOpts::default(), entries.clone()));
+        BASE.with(|b| *b.borrow_mut() = Own { o: own, to: TextOpts::default(), theme: resolve_theme(&entries), auto: None });
         assert!(follow_btop_at(dir));
         assert!(following());
         assert_eq!(theme_name(), "btop");
@@ -1567,6 +1601,35 @@ mod tests {
         assert!(!following());
         assert_eq!(cur(), preset("dusk").unwrap());
         assert!(opts().rounded);
+        std::fs::remove_dir_all(&d.0).unwrap();
+    }
+
+    /// Following starts from the settings in use (edits since startup
+    /// included); an option changed while following changes only that
+    /// option of bedside's own; unfollowing restores them.
+    #[test]
+    fn following_keeps_edits_made_before_and_during_it() {
+        let d = crate::store::TmpDir::new("follow-edits");
+        let dir = d.0.to_str().unwrap();
+        std::fs::write(d.0.join("btop.conf"), "rounded_corners = False\nvim_keys = True\n").unwrap();
+        apply_config(Opts { follow_btop: Follow::Off, rounded: true, vim_keys: false, low_color: false, ..Opts::default() }, TextOpts::default(), &[("preset".to_string(), "dusk".to_string())]);
+        // edits before following: a palette and an option
+        next_preset();
+        let picked = cur();
+        assert_ne!(picked, DUSK_THEME);
+        update_opts(|o| o.low_color = true);
+        set_follow_in(true, Some(dir));
+        assert!(following());
+        assert!(!opts().rounded && opts().vim_keys, "btop's options apply");
+        // an edit while following: only that option becomes bedside's own
+        update_opts(|o| o.single_graph = !o.single_graph);
+        let single = opts().single_graph;
+        set_follow_in(false, Some(dir));
+        assert!(!following());
+        let o = opts();
+        assert_eq!((o.rounded, o.vim_keys, o.low_color, o.single_graph), (true, false, true, single));
+        assert_eq!(cur(), picked, "the palette picked before following");
+        set_opts(Opts { low_color: false, ..o });
         std::fs::remove_dir_all(&d.0).unwrap();
     }
 

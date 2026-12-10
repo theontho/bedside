@@ -33,12 +33,18 @@ mv -f "$bin.new" "$bin"
 echo "installed $bin"
 if [ "$(uname -s)" = Linux ]; then
   rapl=$prefix/bin/bedside-rapl
+  had_cap=
   if [ -e "$rapl" ] && command -v getcap > /dev/null && getcap "$rapl" | grep -q cap_dac_read_search; then
-    # a capability belongs to the file: replacing it would drop it
-    echo "kept $rapl (it has its capability; reinstall it by hand to update)"
+    had_cap=1
+  fi
+  # always replace it: an older helper (such as the Zig one) speaks a protocol
+  # this bedside no longer reads. The capability belongs to the old file, so
+  # it has to be given again.
+  install -m 0755 "$here/target/release/bedside-rapl" "$rapl.new"
+  mv -f "$rapl.new" "$rapl"
+  if [ -n "$had_cap" ]; then
+    echo "installed $rapl; it lost its capability: sudo setcap cap_dac_read_search=ep $rapl"
   else
-    install -m 0755 "$here/target/release/bedside-rapl" "$rapl.new"
-    mv -f "$rapl.new" "$rapl"
     echo "installed $rapl (for CPU power: sudo setcap cap_dac_read_search=ep $rapl)"
   fi
 fi
