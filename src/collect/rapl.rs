@@ -25,7 +25,6 @@ struct Helper {
 
 pub struct Rapl {
     pub mode: Mode,
-    pub legacy: bool,
     pub problem: &'static str,
     files: [Option<File>; 2],
     max: [u64; 2],
@@ -116,7 +115,6 @@ impl Rapl {
     pub fn new_inactive() -> Rapl {
         Rapl {
             mode: Mode::None,
-            legacy: false,
             problem: "",
             files: [None, None],
             max: [0, 0],
@@ -173,14 +171,12 @@ impl Rapl {
 
     fn try_helper(&mut self, path: &Path) -> bool {
         let Some(mut h) = Helper::spawn(path) else { return false };
-        let ok = h.read_line().is_some_and(|first| parse_u64(&first).is_some());
-        // probe the extended request; a legacy helper answers with one number
-        let resp = if ok { h.request() } else { None };
-        let Some(resp) = resp else {
+        // it answers with four fields, the package counter readable
+        let ok = h.request().is_some_and(|r| fields(&r).count() == 4 && fields(&r).next().and_then(parse_u64).is_some());
+        if !ok {
             h.stop();
             return false;
-        };
-        self.legacy = fields(&resp).count() < 4;
+        }
         self.helper = Some(h);
         self.mode = Mode::Helper;
         true
@@ -207,15 +203,11 @@ impl Rapl {
                 };
                 let mut f = fields(&resp);
                 let mut next = || f.next().and_then(parse_u64);
-                out[0] = next();
-                if !self.legacy {
-                    out[1] = next();
-                    let (m0, m1) = (next(), next());
-                    if self.max[0] == 0 {
-                        self.max[0] = m0.unwrap_or(0);
-                    }
-                    if self.max[1] == 0 {
-                        self.max[1] = m1.unwrap_or(0);
+                out = [next(), next()];
+                for m in &mut self.max {
+                    let v = next();
+                    if *m == 0 {
+                        *m = v.unwrap_or(0);
                     }
                 }
             }
@@ -270,13 +262,12 @@ mod tests {
         let script = write_script(
             &dir,
             "fake-rapl",
-            "#!/bin/sh\necho 1000000\nwhile read -r line; do\n  echo \"2000000 500000 10000000 10000000\"\ndone\n",
+            "#!/bin/sh\nwhile read -r line; do\n  echo \"2000000 500000 10000000 10000000\"\ndone\n",
         );
 
         let mut r = Rapl::new_inactive();
         assert!(r.try_helper(&script));
         assert_eq!(r.mode, Mode::Helper);
-        assert!(!r.legacy);
         let pid = r.helper.as_ref().unwrap().child.id() as libc::pid_t;
         let _ = r.watts(1_000_000_000);
         let w = r.watts(2_000_000_000);
