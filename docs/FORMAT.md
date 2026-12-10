@@ -129,7 +129,8 @@ end-4  4     u32 CRC32 of every preceding byte of the file
 Entry:
 
 ```
-varint name_len, name bytes (UTF-8)
+varint name_len, name bytes (UTF-8; a reader should not reject a chunk
+                              only because a name is not valid UTF-8)
 varint scale                  (>= 1)
 u8     ncols                  1 for raw, 4 for rollup
 varint body_len
@@ -223,7 +224,10 @@ Payload, first byte = type:
 
 In an `S` record each value is `0` (missing) or `zigzag(value - prev[id]) + 1`,
 where `prev[id]` is the last present value of that id since the `H` record
-(initially 0). Values are clamped to the i32 range.
+(initially 0). Values are clamped to `[i32::MIN + 1, i32::MAX]` (i32::MIN is
+the protocol's "no value"), so every delta a writer produces fits easily in
+64 bits. `prev` is an i64; a reader must not trap on a CRC-valid but corrupt
+record whose deltas overflow it (wrap, or stop the replay there).
 
 Records are appended every tick and the file is fsynced every 5 s (so a crash
 loses at most ~5 s). On start, the daemon replays the WAL: it stops at the
