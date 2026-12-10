@@ -4,13 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>bedside: native system monitor &amp; 11-language shootout</title>
-<meta name="description" content="A lightweight native system monitor for Linux and macOS with a 1-second daemon, local time-series store, and fleet TUI, built in eleven languages and benchmarked side by side.">
+<meta name="description" content="A lightweight native system monitor for Linux, macOS and Windows with a 1-second daemon, local time-series store, and fleet TUI, built in eleven languages and benchmarked side by side.">
 <link rel="canonical" href="https://theontho.github.io/bedside/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="bedside">
 <meta property="og:url" content="https://theontho.github.io/bedside/">
 <meta property="og:title" content="bedside: native system monitor in 11 languages">
-<meta property="og:description" content="1-second daemon, local time-series store, and fleet TUI for Linux and macOS, implemented in Zig, Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript and benchmarked side by side.">
+<meta property="og:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, implemented in Zig, Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript and benchmarked side by side.">
 <meta property="og:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
@@ -18,23 +18,23 @@
 <meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 11-language shootout metrics">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="bedside: native system monitor in 11 languages">
-<meta name="twitter:description" content="1-second daemon, local time-series store, and fleet TUI for Linux and macOS, benchmarked across 11 languages.">
+<meta name="twitter:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, benchmarked across 11 languages.">
 <meta name="twitter:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 11-language shootout metrics">
 <meta name="theme-color" content="#111419">
 <meta name="color-scheme" content="light dark">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%231a1c20'/%3E%3Cpath d='M2 10h3l2-6 2 9 2-5h3' fill='none' stroke='%23e08117' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="icon" href="img/bedside.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <nav class="topnav" aria-label="Site sections">
   <div class="inner">
-    <a class="brand" href="index.html">bedside</a>
+    <a class="brand" href="index.html"><img src="img/bedside.svg" alt="" width="26" height="26">bedside</a>
     <ul class="page-tabs">
       <li><a class="is-active" aria-current="page" href="index.html">Overview</a></li>
       <li><a href="performance.html">Performance</a></li>
-      <li><a href="dev.html">Dev experience</a></li>
+      <li><a href="shootout.html">11-language shootout</a></li>
     </ul>
     <a class="nav-ext" href="https://github.com/theontho/bedside">GitHub</a>
   </div>
@@ -42,13 +42,14 @@
 
 <main id="main">
 <header id="top" class="landing-hero">
-  <p class="eyebrow">Linux &amp; macOS · Single binary · Written in Rust</p>
-  <h1>Lightweight system monitoring for Linux and macOS.</h1>
+  <img class="hero-icon" src="img/bedside.svg" alt="" width="88" height="88">
+  <p class="eyebrow">Linux, macOS &amp; Windows · Single binary · Written in Rust</p>
+  <h1>Lightweight system monitoring for Linux, macOS and Windows.</h1>
   <p class="lede">bedside pairs a 1-second background daemon and local time-series store with an adaptive terminal UI and CLI queries. Watch live CPU, memory, GPUs, sensors, and power across a fleet, scroll back through history, or summarize power cost from one executable.</p>
   <div class="actions">
     <a class="btn btn-primary" href="#install">Install &amp; usage</a>
     <a class="btn btn-secondary" href="performance.html">Performance</a>
-    <a class="btn btn-secondary" href="dev.html">Dev experience</a>
+    <a class="btn btn-secondary" href="shootout.html">11-language shootout</a>
   </div>
 
   <figure class="shot shot-hero">
@@ -69,7 +70,7 @@
   <div class="cols-3">
     <article class="card">
       <h3><code>bedside daemon</code></h3>
-      <p>Samples every 1 s on Linux (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, and serves a read-only Unix/TCP API.</p>
+      <p>Samples every 1 s on Linux (2 s on macOS) with zero subprocesses. Stores hourly raw chunks, daily 1-minute rollups, and weekly 15-minute rollups in CRC-checked Simple-8b columns with an fsynced WAL, and serves a read-only API over a local socket (a named pipe on Windows) or TCP.</p>
     </article>
     <article class="card">
       <h3><code>bedside</code></h3>
@@ -81,7 +82,7 @@
     </article>
   </div>
 
-  <div class="cols-2" style="margin-top:1.1rem">
+  <div class="cols-3" style="margin-top:1.1rem">
     <div class="card">
       <h3>Linux metrics</h3>
       <p>Per-core CPU, frequencies, core temps, load, and PSI pressure; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA GPUs via <code>dlopen</code> NVML and AMD GPUs/APUs via <code>gpu_metrics</code>; RAPL package watts through a tiny capability-dropped helper.</p>
@@ -89,6 +90,10 @@
     <div class="card">
       <h3>macOS metrics (no sudo)</h3>
       <p>Per-core E/P cluster CPU, Activity Monitor memory split, Wi-Fi/Ethernet/Tailscale traffic, disks, IOReport CPU/GPU/ANE/DRAM power, Apple GPU unified memory, SMC whole-system and display watts, IOHID temperatures, fans, and battery health.</p>
+    </div>
+    <div class="card">
+      <h3>Windows metrics (no admin)</h3>
+      <p>CPU per logical processor with the user/system split and mean clock, a Unix-style load average computed from runnable threads, Task Manager's memory split with page files as swap, disk I/O per physical disk, space per drive, Ethernet/Wi-Fi/Tailscale traffic, and battery. No temperatures or power: Windows only exposes them to drivers or administrators.</p>
     </div>
   </div>
   <p class="note-line">Per-process CPU, memory, disk, network (macOS), and energy are read only while a TUI requests them and never stored. Optional Shelly or Tasmota smart plugs add wall wattage and live $/day cost.</p>
@@ -104,8 +109,8 @@
 
 # Optional: Linux RAPL CPU watts without running the daemon as root
 (cd testlangs/zig &amp;&amp; zig build -Drelease)
-sudo install -m 0755 testlangs/zig/zig-out/bin/vitals-rapl /usr/local/bin/
-sudo setcap cap_dac_read_search=ep /usr/local/bin/vitals-rapl</code></pre>
+sudo install -m 0755 testlangs/zig/zig-out/bin/vitals-rapl /usr/local/bin/bedside-rapl
+sudo setcap cap_dac_read_search=ep /usr/local/bin/bedside-rapl</code></pre>
     </div>
     <div>
       <h3>Everyday commands</h3>
@@ -168,28 +173,28 @@ bedside fsck                   # verify every chunk CRC and decode</code></pre>
       <caption>Summary ranking by axis (ties share one cell; click any axis for full charts)</caption>
       <thead><tr><th scope="col">axis</th><th scope="col">best</th><th scope="col">middle</th><th scope="col">worst</th></tr></thead>
       <tbody>
-        <tr><th scope="row"><a href="performance.html#idle">idle daemon CPU</a></th><td>C, C++, Odin, Rust, Zig, Nim, Objective-C, Swift (0.17-0.20%)</td><td>Go (+20-55%)</td><td>Python (+40-85%), TypeScript (1.4-3.5x)</td></tr>
-        <tr><th scope="row"><a href="performance.html#idle">idle daemon memory</a></th><td>C, Rust, C++ (5-16 MB)</td><td>Zig, Odin, Nim, Swift (8-20 MB)</td><td>Go, ObjC Linux (17-30 MB), Python (25-37 MB), TS (77-126 MB)</td></tr>
-        <tr><th scope="row"><a href="performance.html#tui">TUI &amp; client cost</a></th><td>Zig, C++, Odin, Rust (0.05-0.09% TUI)</td><td>Nim, Go, Swift, C, Objective-C (0.09-0.17%)</td><td>TypeScript (~0.6-0.9%, 71-130 MB), Python (~1%, 2.1-2.5% fleet)</td></tr>
-        <tr><th scope="row"><a href="performance.html#latency">startup &amp; CLI speed</a></th><td>Rust export, Odin summary, C-family/Zig import; all compiled &lt;60 ms paint</td><td>Zig, Nim, Swift</td><td>TypeScript (3-6x), Python (7-18x)</td></tr>
-        <tr><th scope="row"><a href="performance.html#size">binary &amp; deployment</a></th><td>C (0.4-0.5 MB)</td><td>ObjC (Mac), Nim, C++, Rust, Zig, Odin (1-2 MB)</td><td>Go (5 MB), Swift Linux (8.7 MB), ObjC GNUstep, Py/TS (60-100 MB)</td></tr>
-        <tr><th scope="row"><a href="dev.html#build">build times</a></th><td>Py/TS (none), C, ObjC, Go, Nim (&lt;6 s clean)</td><td>C++, Odin, Rust, Zig cached (13-28 s)</td><td>Swift (40-62 s), Zig cold (80-136 s); Odin no incremental (18-38 s)</td></tr>
-        <tr><th scope="row"><a href="dev.html#disk">build &amp; toolchain disk</a></th><td>Python (1.5 MB), Odin (4 MB dev), C (11/24 MB), ObjC (12/24 MB)</td><td>Go (35/30 MB + ~70 MB std), Nim (65/80 MB), TS (84/85 MB), Zig (60/155 MB + 60 MB std)</td><td>Swift (163/81 MB + 1/3.2 GB), Rust (192/282 MB + 0.6 GB), C++ (156/309 MB), Odin (1.6 GB Mac LLVM)</td></tr>
-        <tr><th scope="row"><a href="dev.html#correctness">parity with Zig</a></th><td>Rust (22/22 on both hosts)</td><td>C, C++, Odin, Nim, Swift, TS (clock-only CLI diff)</td><td>Python (1 load timeout), Go (2 diffs), Objective-C (1 Linux crash)</td></tr>
-        <tr><th scope="row"><a href="dev.html#safety">runtime safety</a></th><td>Rust, Swift, Nim, Zig (bounds + overflow); Py, TS</td><td>Go, Odin (bounds only)</td><td>C, C++, Objective-C (unchecked; ASan/UBSan + fuzzing)</td></tr>
-        <tr><th scope="row"><a href="dev.html#effort">code size &amp; effort</a></th><td>15-16.5k LOC: Nim, Swift, Python; 1.6-2.2 h first port: Py, Odin, TS, Rust</td><td>17-19.5k LOC: TS, Zig, Odin, C++, Rust</td><td>21-23.4k LOC: ObjC, C, Go; 3.2-3.9 h first port</td></tr>
+        <tr><th scope="row"><a href="shootout.html#idle">idle daemon CPU</a></th><td>C, C++, Odin, Rust, Zig, Nim, Objective-C, Swift (0.17-0.20%)</td><td>Go (+20-55%)</td><td>Python (+40-85%), TypeScript (1.4-3.5x)</td></tr>
+        <tr><th scope="row"><a href="shootout.html#idle">idle daemon memory</a></th><td>C, Rust, C++ (5-16 MB)</td><td>Zig, Odin, Nim, Swift (8-20 MB)</td><td>Go, ObjC Linux (17-30 MB), Python (25-37 MB), TS (77-126 MB)</td></tr>
+        <tr><th scope="row"><a href="shootout.html#tui">TUI &amp; client cost</a></th><td>Zig, C++, Odin, Rust (0.05-0.09% TUI)</td><td>Nim, Go, Swift, C, Objective-C (0.09-0.17%)</td><td>TypeScript (~0.6-0.9%, 71-130 MB), Python (~1%, 2.1-2.5% fleet)</td></tr>
+        <tr><th scope="row"><a href="shootout.html#latency">startup &amp; CLI speed</a></th><td>Rust export, Odin summary, C-family/Zig import; all compiled &lt;60 ms paint</td><td>Zig, Nim, Swift</td><td>TypeScript (3-6x), Python (7-18x)</td></tr>
+        <tr><th scope="row"><a href="shootout.html#size">binary &amp; deployment</a></th><td>C (0.4-0.5 MB)</td><td>ObjC (Mac), Nim, C++, Rust, Zig, Odin (1-2 MB)</td><td>Go (5 MB), Swift Linux (8.7 MB), ObjC GNUstep, Py/TS (60-100 MB)</td></tr>
+        <tr><th scope="row"><a href="shootout-dev.html#build">build times</a></th><td>Py/TS (none), C, ObjC, Go, Nim (&lt;6 s clean)</td><td>C++, Odin, Rust, Zig cached (13-28 s)</td><td>Swift (40-62 s), Zig cold (80-136 s); Odin no incremental (18-38 s)</td></tr>
+        <tr><th scope="row"><a href="shootout-dev.html#disk">build &amp; toolchain disk</a></th><td>Python (1.5 MB), Odin (4 MB dev), C (11/24 MB), ObjC (12/24 MB)</td><td>Go (35/30 MB + ~70 MB std), Nim (65/80 MB), TS (84/85 MB), Zig (60/155 MB + 60 MB std)</td><td>Swift (163/81 MB + 1/3.2 GB), Rust (192/282 MB + 0.6 GB), C++ (156/309 MB), Odin (1.6 GB Mac LLVM)</td></tr>
+        <tr><th scope="row"><a href="shootout-dev.html#correctness">parity with Zig</a></th><td>Rust (22/22 on both hosts)</td><td>C, C++, Odin, Nim, Swift, TS (clock-only CLI diff)</td><td>Python (1 load timeout), Go (2 diffs), Objective-C (1 Linux crash)</td></tr>
+        <tr><th scope="row"><a href="shootout-dev.html#safety">runtime safety</a></th><td>Rust, Swift, Nim, Zig (bounds + overflow); Py, TS</td><td>Go, Odin (bounds only)</td><td>C, C++, Objective-C (unchecked; ASan/UBSan + fuzzing)</td></tr>
+        <tr><th scope="row"><a href="shootout-dev.html#effort">code size &amp; effort</a></th><td>15-16.5k LOC: Nim, Swift, Python; 1.6-2.2 h first port: Py, Odin, TS, Rust</td><td>17-19.5k LOC: TS, Zig, Odin, C++, Rust</td><td>21-23.4k LOC: ObjC, C, Go; 3.2-3.9 h first port</td></tr>
       </tbody>
     </table>
   </div>
 
   <div class="cols-2" style="margin-top:1.5rem">
-    <a class="section-card" href="performance.html">
+    <a class="section-card" href="shootout.html">
       <span class="eyebrow">Section 2</span>
       <h3>Performance</h3>
       <p>Idle daemon CPU and RAM, 2,800-process scaling, TUI and 3-host fleet overhead, CLI/export/import latency, binary sizes, and deployment dependencies across three hosts.</p>
       <span class="card-link">Explore performance charts</span>
     </a>
-    <a class="section-card" href="dev.html">
+    <a class="section-card" href="shootout-dev.html">
       <span class="eyebrow">Section 3</span>
       <h3>Dev experience</h3>
       <p>Clean and no-op build times, source lines, 22-group parity matrices, ~80 Zig bugs uncovered during porting, safety and fuzzing records, agent hours, and per-language friction.</p>
@@ -201,7 +206,7 @@ bedside fsck                   # verify every chunk CRC and decode</code></pre>
 
 <footer>
   <div class="inner">
-    <p><a href="index.html">Overview</a> · <a href="performance.html">Performance</a> · <a href="dev.html">Dev experience</a> · <a href="https://github.com/theontho/bedside">GitHub</a> · <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">full report</a> · <a href="https://github.com/theontho/bedside/tree/main/docs/shootout">raw CSVs</a></p>
+    <p><a href="index.html">Overview</a> · <a href="performance.html">Performance</a> · <a href="shootout.html">Shootout: performance</a> · <a href="shootout-dev.html">Shootout: dev experience</a> · <a href="https://github.com/theontho/bedside">GitHub</a> · <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">full report</a> · <a href="https://github.com/theontho/bedside/tree/main/docs/shootout">raw CSVs</a></p>
     <p>Measured 7 December 2026. Static site with no trackers, cookies, or external requests.</p>
   </div>
 </footer>

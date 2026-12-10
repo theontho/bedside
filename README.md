@@ -1,4 +1,4 @@
-# bedside
+# <img src="docs/bedside.svg" width="48" height="48" alt="" align="top"> bedside
 
 ![bedside in ten pane sizes at once: btop style, classic style and fleet views, from a full window down to a phone-width column, a narrow sidebar and a bottom strip](docs/screenshot.png)
 

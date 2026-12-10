@@ -111,8 +111,16 @@ code { font-family: var(--mono); font-size: 0.88em; background: var(--bg-3); pad
   border-bottom: 1px solid var(--line);
 }
 .topnav .inner { max-width: 1160px; margin: 0 auto; padding: 0.55rem 1.25rem; display: flex; gap: 1.25rem; align-items: center; overflow-x: auto; scrollbar-width: thin; }
-.topnav .brand { font-weight: 700; white-space: nowrap; color: var(--text); text-decoration: none; letter-spacing: -0.015em; font-size: 1.02rem; }
+.topnav .brand { font-weight: 700; white-space: nowrap; color: var(--text); text-decoration: none; letter-spacing: -0.015em; font-size: 1.02rem; display: inline-flex; align-items: center; gap: 0.45rem; }
+.topnav .brand img { width: 26px; height: 26px; display: block; }
+.landing-hero .hero-icon { display: block; width: 88px; height: 88px; margin: 1.5rem 0 0.75rem; }
 .topnav ul.page-tabs { list-style: none; display: flex; gap: 0.25rem; margin: 0; padding: 0; align-items: center; }
+/* the shootout's two pages, under its nav tab */
+.section-tabs { display: flex; gap: 0.4rem; margin: 1.75rem 0 -1rem; flex-wrap: wrap; }
+.section-tabs a { padding: 0.3rem 0.8rem; border-radius: 999px; border: 1px solid var(--line); color: var(--text-2); text-decoration: none; font-size: 0.88rem; font-weight: 500; }
+.section-tabs a:hover { color: var(--text); border-color: var(--accent); }
+.section-tabs a.is-active { background: var(--accent); border-color: var(--accent); color: #ffffff; }
+@media (prefers-color-scheme: dark) { .section-tabs a.is-active { color: #0f131a; } }
 .topnav ul.page-tabs a {
   display: inline-block;
   color: var(--text-2);
@@ -190,8 +198,9 @@ p, li { max-width: 78ch; }
 .shot { margin: 0; }
 .shot-hero { margin: 0 0 1.5rem; }
 /* The hero is a window screenshot with transparent margins and shadow: no frame. */
-.shot-hero img { border: 0; border-radius: 0; background: transparent; }
 .shot img { width: 100%; height: auto; border-radius: 10px; border: 1px solid var(--line); display: block; background: #000; }
+/* after .shot img, which it overrides (same specificity) */
+.shot-hero img { border: 0; border-radius: 0; background: transparent; }
 .shot figcaption { font-size: 0.85rem; color: var(--text-2); margin-top: 0.45rem; }
 
 /* Cards & grids */
@@ -392,6 +401,7 @@ svg.bars .na { font-size: 11px; fill: var(--text-3); font-style: italic; }
 .st-na { color: var(--text-3); }
 
 .cols-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
+.cols-2 > *, .cols-3 > * { min-width: 0; }  /* let wide code blocks scroll inside their column */
 @media (max-width: 800px) { .cols-2 { grid-template-columns: 1fr; } }
 
 footer { border-top: 1px solid var(--line); margin-top: 3rem; padding: 1.5rem 1.25rem 3rem; color: var(--text-2); font-size: 0.9rem; }
