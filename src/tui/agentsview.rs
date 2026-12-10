@@ -10,6 +10,7 @@ use crate::agents::report::{age, count, money, repo_label, short_model};
 use crate::json::{self, Value};
 use crate::proto::{self, Conn};
 use crate::sys;
+use std::fmt::Write as _;
 
 /// Zoom window context passed from `State` so the agents view's header and
 /// per-session token-rate sparklines follow `+`/`-` zoom and `←`/`→` scroll.
@@ -233,12 +234,7 @@ impl View {
         if w == 0 || s.h == 0 {
             return;
         }
-        let hl = s.text(0, 0, host, Style::BOLD, w);
-        let mut tx = hl + s.text(hl, 0, " · agents", Style::DIM, w.saturating_sub(hl));
-        if self.cached_at != 0 && self.have {
-            let a = (sys::now() - self.cached_at).max(0);
-            tx += s.text(tx, 0, &sf!(48, " · cached {a}s ago"), Style::DIM, w.saturating_sub(tx));
-        }
+        let tx = super::view_title(s, host, " · agents", if self.have { self.cached_at } else { 0 });
         let msg = if !connected {
             Some("agents need a daemon (bedside daemon)")
         } else if supported.is_none() || (supported == Some(true) && !self.have) {
@@ -285,8 +281,7 @@ impl View {
         let mut y = 1;
         let working = self.rows.iter().filter(|r| r.state == "working").count();
         if y < foot_y {
-            s.repeat(0, y, '─', w, Style::DIM);
-            s.text(2.min(w), y, &sf!(48, " sessions {} · working {working} ", self.rows.len()), Style::BOLD, w.saturating_sub(2));
+            super::section_rule(s, y, &sf!(48, " sessions {} · working {working} ", self.rows.len()));
             y += 1;
         }
         let hide = privacy() >= 1;
@@ -350,10 +345,10 @@ impl View {
             s.text(0, y, &r.kind, Style::BOLD, kind_w.saturating_sub(1).min(w));
             let mut name = if hide { "-".to_string() } else { r.repo.clone() };
             if r.subs > 0.0 {
-                name += &format!(" +{}", r.subs);
+                let _ = write!(name, " +{}", r.subs);
             }
             if !hide && !r.title.is_empty() && repo_w > ulen(&name) + 12 {
-                name += &format!(" · {}", r.title);
+                let _ = write!(name, " · {}", r.title);
             }
             let nw = s.text(kind_w, y, &super::fmt_cut(repo_w.saturating_sub(1) * 4, format_args!("{name}")), Style::PLAIN, repo_w.saturating_sub(1));
             if !hide && !r.title.is_empty() && nw > ulen(&r.repo) {
@@ -420,8 +415,7 @@ impl View {
         }
         // today per kind
         if !self.today.is_empty() && y + 1 < foot_y {
-            s.repeat(0, y, '─', w, Style::DIM);
-            s.text(2.min(w), y, " today ", Style::BOLD, w.saturating_sub(2));
+            super::section_rule(s, y, " today ");
             y += 1;
             for t in &self.today {
                 if y >= foot_y.saturating_sub(limit_lines) || y >= foot_y {

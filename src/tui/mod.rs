@@ -2469,6 +2469,26 @@ impl<'c> State<'c> {
 
 // ---------------------------------------------------------------- drawing
 
+/// A sub-view's title line: "host · jobs", and " · cached 12s ago" while
+/// it shows a cached answer (`cached_at` != 0). Returns the columns used.
+pub(crate) fn view_title(s: &mut Screen, host: &str, view: &str, cached_at: i64) -> usize {
+    let w = s.w;
+    let hl = s.text(0, 0, host, Style::BOLD, w);
+    let mut x = hl + s.text(hl, 0, view, Style::DIM, w.saturating_sub(hl));
+    if cached_at != 0 {
+        let a = (sys::now() - cached_at).max(0);
+        x += s.text(x, 0, &sf!(48, " · cached {a}s ago"), Style::DIM, w.saturating_sub(x));
+    }
+    x
+}
+
+/// A rule across the screen on row y with a bold title: "── running 2 ───".
+pub(crate) fn section_rule(s: &mut Screen, y: usize, title: &str) {
+    let w = s.w;
+    s.repeat(0, y, '─', w, Style::DIM);
+    s.text(2.min(w), y, title, Style::BOLD, w.saturating_sub(2));
+}
+
 fn graph_width(cols: usize) -> usize {
     if cols < 84 { cols.min(72) } else { (cols - 3) / 2 }
 }
@@ -2809,56 +2829,44 @@ impl State<'_> {
         {
             fleet::draw(f, s, &self.status, Some(&mut self.hits));
             if s.w < btop::BARE_BELOW && s.h >= 16 {
-                let mut hits = std::mem::take(&mut self.hits);
-                btop::draw_subview_dock(s, "f", "HOST", b'f', &mut hits);
-                self.hits = hits;
+                btop::draw_subview_dock(s, "f", "HOST", b'f', &mut self.hits);
             }
             return;
         }
-        if self.show_agents {
+        if self.show_agents || self.show_jobs {
             if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
                 s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
                 s.text(0, 2, &lm, Style::DIM, s.w);
                 return;
             }
-            // the daemon answers `g` when its info has `agents=`
-            let supported = self.info.get("host").map(|_| self.info.get("agents").is_some());
-            let zm = agentsview::Zoom {
-                mode: self.mode,
-                offset: self.offset,
-                tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
+            let back = if self.show_agents {
+                // the daemon answers `g` when its info has `agents=`
+                let supported = self.info.get("host").map(|_| self.info.get("agents").is_some());
+                let zm = agentsview::Zoom {
+                    mode: self.mode,
+                    offset: self.offset,
+                    tracks: if self.zoomed() && self.z.n > 0 { Some((&self.tracks, self.z.n)) } else { None },
+                };
+                self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
+                b'a'
+            } else {
+                // the daemon advertises job tracking with jobs=1 (Linux and
+                // macOS); only judge once the host's info has arrived
+                // (jobs=0: off in its config)
+                let jv = self.info.get("jobs");
+                self.jobs.off = jv == Some("0");
+                let tracked = self.info.get("host").map(|_| jv == Some("1"));
+                let macos = self.info.get("os") == Some("macos");
+                let cur = self.info.get("currency").unwrap_or("$");
+                self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
+                b'j'
             };
-            self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
+            // the way back: the touch dock on a phone, else the footer's "j back"
             if s.w < btop::BARE_BELOW && s.h >= 16 {
-                let mut hits = std::mem::take(&mut self.hits);
-                btop::draw_subview_dock(s, "a", "BACK", b'a', &mut hits);
-                self.hits = hits;
-            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("a back".chars()) {
-                self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'a'));
-            }
-            return;
-        }
-        if self.show_jobs {
-            let cur = self.info.get("currency").unwrap_or("$");
-            if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
-                s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
-                s.text(0, 2, &lm, Style::DIM, s.w);
-                return;
-            }
-            // the daemon advertises job tracking with jobs=1 (Linux and
-            // macOS); only judge once the host's info has arrived
-            // (jobs=0: off in its config)
-            let jv = self.info.get("jobs");
-            self.jobs.off = jv == Some("0");
-            let tracked = self.info.get("host").map(|_| jv == Some("1"));
-            let macos = self.info.get("os") == Some("macos");
-            self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
-            if s.w < btop::BARE_BELOW && s.h >= 16 {
-                let mut hits = std::mem::take(&mut self.hits);
-                btop::draw_subview_dock(s, "j", "BACK", b'j', &mut hits);
-                self.hits = hits;
-            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq("j back".chars()) {
-                self.hits.add(0, s.h - 1, 6, 1, Act::Key(b'j'));
+                let lbl = [back];
+                btop::draw_subview_dock(s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, &mut self.hits);
+            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq(std::iter::once(back as char).chain(" back".chars())) {
+                self.hits.add(0, s.h - 1, 6, 1, Act::Key(back));
             }
             return;
         }

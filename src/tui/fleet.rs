@@ -951,8 +951,9 @@ fn body(s: &mut Screen, in_: Reg, h: &FHost) {
             in_.graph_at(s, 0, down_y, w, gh - down_y, &h.h_gpu[0], graph::Opts { dir: graph::Dir::Down, ..o });
         }
         if divider {
-            let line = "─".repeat(w);
-            in_.text(s, 0, up_h, &line, st_(t().div_line));
+            for x in 0..w {
+                in_.put(s, x, up_h, '─', st_(t().div_line));
+            }
             in_.text(s, 1, up_h, " ▲ cpu ", gtext());
             if w >= 20 {
                 in_.text(s, w - 8, up_h, " gpu ▼ ", gtext());
