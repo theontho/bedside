@@ -17,6 +17,7 @@
 //! the other end is the `LocalStream` the loops read and write. Local
 //! traffic is small, so the extra copy costs nothing measurable.
 use super::ffi::*;
+use super::Handle;
 use super::net::{AsRawFd, RawFd, tcp_pair};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -52,21 +53,6 @@ pub fn pipe_name(addr: &str) -> String {
 pub fn default_name() -> String {
     let who = super::procs::my_sid().unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default());
     format!("{PREFIX}bedside-{who}")
-}
-
-/// An owned kernel handle.
-struct Handle(HANDLE);
-
-// SAFETY: kernel handles may be used from any thread.
-unsafe impl Send for Handle {}
-// SAFETY: as above; the calls made on a shared handle are thread-safe.
-unsafe impl Sync for Handle {}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: the handle is owned.
-        unsafe { CloseHandle(self.0) };
-    }
 }
 
 fn last_error() -> u32 {

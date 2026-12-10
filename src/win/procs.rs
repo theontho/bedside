@@ -3,7 +3,7 @@
 //! handle needed, so other users' processes are readable too); names of
 //! users and command lines are looked up only for the rows sent.
 use super::ffi::*;
-use super::{Process, from_wide};
+use super::{Handle, from_wide};
 
 /// One process from the system process list.
 pub struct WinProc {
@@ -117,7 +117,7 @@ pub fn scan(buf: &mut Vec<u64>, mut f: impl FnMut(WinProc)) -> bool {
 /// The account a process runs as ("dev", "SYSTEM"); None when its token
 /// cannot be read (another user's process, without administrator rights).
 pub fn user_of(pid: u32) -> Option<String> {
-    let p = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     let mut buf = [0u64; 64];
     let sid = token_user(p.0, &mut buf)?;
     // the name lookup costs ~50 us (the token ~5 us): once per account
@@ -152,7 +152,7 @@ fn token_user(proc_: HANDLE, buf: &mut [u64; 64]) -> Option<*mut std::ffi::c_voi
     if unsafe { OpenProcessToken(proc_, TOKEN_QUERY, &mut tok) } == 0 {
         return None;
     }
-    let tok = Process(tok); // closes the token too
+    let tok = Handle(tok);
     let mut n = 0u32;
     // SAFETY: buf holds 512 bytes, 8-aligned.
     if unsafe { GetTokenInformation(tok.0, TokenUser, buf.as_mut_ptr().cast(), 512, &mut n) } == 0 {
@@ -206,7 +206,7 @@ pub fn my_user() -> String {
 
 /// Priority class as a Unix nice value (the process box shows nice).
 pub fn nice_of(pid: u32) -> Option<i32> {
-    let p = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     // SAFETY: a valid process handle.
     Some(match unsafe { GetPriorityClass(p.0) } {
         0 => return None,
@@ -228,7 +228,7 @@ pub fn set_nice(pid: u32, nice: i32) -> std::io::Result<()> {
         -9..=-5 => ABOVE_NORMAL_PRIORITY_CLASS,
         _ => HIGH_PRIORITY_CLASS, // never realtime
     };
-    let p = Process::open(pid, PROCESS_SET_INFORMATION).ok_or_else(std::io::Error::last_os_error)?;
+    let p = Handle::process(pid, PROCESS_SET_INFORMATION).ok_or_else(std::io::Error::last_os_error)?;
     // SAFETY: a valid process handle.
     if unsafe { SetPriorityClass(p.0, class) } == 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) }
 }
@@ -270,12 +270,12 @@ pub fn signal(pid: u32, sig: i32) -> std::io::Result<()> {
     use crate::procs::sig as s;
     let err = || std::io::Error::last_os_error();
     if sig == s::SIGSTOP || sig == s::SIGCONT {
-        let p = Process::open(pid, PROCESS_SUSPEND_RESUME).ok_or_else(err)?;
+        let p = Handle::process(pid, PROCESS_SUSPEND_RESUME).ok_or_else(err)?;
         // SAFETY: a valid process handle.
         let st = unsafe { if sig == s::SIGSTOP { NtSuspendProcess(p.0) } else { NtResumeProcess(p.0) } };
         return if st == 0 { Ok(()) } else { Err(std::io::Error::other(format!("NTSTATUS {st:#x}"))) };
     }
-    let p = Process::open(pid, PROCESS_TERMINATE).ok_or_else(err)?;
+    let p = Handle::process(pid, PROCESS_TERMINATE).ok_or_else(err)?;
     // SAFETY: a valid process handle.
     if unsafe { TerminateProcess(p.0, 1) } == 0 { Err(err()) } else { Ok(()) }
 }
@@ -293,7 +293,7 @@ fn read_mem(h: HANDLE, addr: usize, buf: &mut [u8]) -> bool {
 /// parameters). Readable for the user's own processes.
 #[cfg(target_pointer_width = "64")]
 pub fn cwd(pid: u32) -> Option<String> {
-    let p = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)?;
+    let p = Handle::process(pid, PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ)?;
     let mut pbi = PROCESS_BASIC_INFORMATION::default();
     let mut ret = 0u32;
     // SAFETY: pbi is a PROCESS_BASIC_INFORMATION-sized out-buffer.
