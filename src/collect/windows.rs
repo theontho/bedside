@@ -22,11 +22,12 @@
 //!
 //! Temperatures and fans need a kernel driver or WMI with administrator
 //! rights on Windows; they are not read.
-use super::parse::{core_summary, sig};
-use super::{Shared, agent_kind, clean_cpu_name};
+use super::parse::core_summary;
+use super::{Prof, Shared, agent_kind, clean_cpu_name, kib_per_s};
 use crate::collect::fs::Fs;
 use crate::series::{Registry, Sample};
 use crate::sys;
+use crate::win::Handle;
 use crate::win::ffi::*;
 use std::io;
 
@@ -69,17 +70,10 @@ struct Ids {
 
 struct Disk {
     name: String,
-    h: HANDLE,
+    h: Handle,
     ids: [u32; 3],
     /// bytes read, bytes written, idle time, query time (100 ns)
     prev: Option<[u64; 4]>,
-}
-
-impl Drop for Disk {
-    fn drop(&mut self) {
-        // SAFETY: the handle is owned.
-        unsafe { CloseHandle(self.h) };
-    }
 }
 
 struct Net {
@@ -113,8 +107,9 @@ pub struct Win {
     proc_buf: Vec<u64>,
     pf_buf: Vec<u64>,
     batt_ids: Option<[u32; 3]>,
-    profile_on: bool,
-    prof_ns: [u64; 5],
+    /// per-core busy %, kept between samples for its allocation
+    busy: Vec<f64>,
+    prof: Prof<5>,
 }
 
 /// "Ethernet 2" -> "ethernet-2": series names keep [a-z0-9_.-].
@@ -164,8 +159,8 @@ impl Win {
             proc_buf: Vec::new(),
             pf_buf: Vec::new(),
             batt_ids: None,
-            profile_on: false,
-            prof_ns: [0; 5],
+            busy: Vec::new(),
+            prof: Prof::new(PHASES, sys::mono_ns),
         };
         let r = reg;
         let id = &mut w.id;
@@ -202,15 +197,6 @@ impl Win {
         Ok(w)
     }
 
-    fn mark(&mut self, slot: usize, t0: &mut u64) {
-        if !self.profile_on {
-            return;
-        }
-        let t = sys::mono_ns();
-        self.prof_ns[slot] += t - *t0;
-        *t0 = t;
-    }
-
     fn rescan(&mut self, reg: &mut Registry) {
         self.scan_disks(reg);
     }
@@ -229,18 +215,18 @@ impl Win {
             if h == INVALID_HANDLE_VALUE {
                 continue;
             }
-            let mut d = Disk { name, h, ids: [0; 3], prev: None };
-            if disk_perf(h).is_none() {
+            let h = Handle(h);
+            if disk_perf(h.0).is_none() {
                 continue; // dropped: closes the handle
             }
-            d.ids = [reg.add(&format!("d.{}.r", d.name), 1), reg.add(&format!("d.{}.w", d.name), 1), reg.add(&format!("d.{}.u", d.name), 1)];
-            self.disks.push(d);
+            let ids = super::disk_ids(reg, &name);
+            self.disks.push(Disk { name, h, ids, prev: None });
         }
     }
 
     pub fn sample(&mut self, reg: &mut Registry, s: &mut Sample) {
         let now_ns = sys::mono_ns();
-        let mut pt = now_ns;
+        let mut pt = self.prof.start();
         let rescan = now_ns - self.last_scan >= RESCAN_NS;
         if rescan {
             self.rescan(reg);
@@ -249,7 +235,7 @@ impl Win {
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };
         self.shared.dt_s = dt;
         self.sample_cpu(reg, s);
-        self.mark(0, &mut pt);
+        self.prof.mark(0, &mut pt);
         if self.last_load.is_none_or(|t| now_ns - t >= LOAD_NS) {
             let ldt = self.last_load.map_or(0.0, |t| (now_ns - t) as f64 / 1e9);
             self.last_load = Some(now_ns);
@@ -260,12 +246,12 @@ impl Win {
             s.set_f(self.id.load5, 100, l[1]);
             s.set_f(self.id.load15, 100, l[2]);
         }
-        self.mark(1, &mut pt);
+        self.prof.mark(1, &mut pt);
         self.sample_mem(s);
-        self.mark(2, &mut pt);
+        self.prof.mark(2, &mut pt);
         self.sample_disks(s, dt);
         self.sample_nets(reg, s, dt, rescan || self.prev_ns == 0);
-        self.mark(3, &mut pt);
+        self.prof.mark(3, &mut pt);
         if self.last_medium.is_none_or(|t| now_ns - t >= MEDIUM_NS) {
             self.last_medium = Some(now_ns);
             self.mhz_last = cpu_mhz(self.ncores.max(1));
@@ -275,7 +261,7 @@ impl Win {
         }
         self.sample_battery(s);
         self.fs.sample(reg, s, now_ns);
-        self.mark(4, &mut pt);
+        self.prof.mark(4, &mut pt);
         self.prev_ns = now_ns;
     }
 
@@ -297,7 +283,8 @@ impl Win {
         }
         if self.prev.len() == n {
             let (mut tot, mut idle, mut user) = (0u64, 0u64, 0u64);
-            let mut busy = Vec::with_capacity(n);
+            let busy = &mut self.busy;
+            busy.clear();
             for (i, (c, p)) in self.cur[..n].iter().zip(&self.prev).enumerate() {
                 let di = c.IdleTime.wrapping_sub(p.IdleTime).max(0) as u64;
                 let dk = c.KernelTime.wrapping_sub(p.KernelTime).max(0) as u64;
@@ -319,7 +306,7 @@ impl Win {
                 s.set_f(self.id.sys, 1, 100.0 * (b - user as f64).max(0.0) / tot as f64);
                 self.shared.busy_us = b / 10.0;
             }
-            if let Some((mx, nb)) = core_summary(busy) {
+            if let Some((mx, nb)) = core_summary(busy.iter().copied()) {
                 s.set_f(self.id.cmax, 10, mx);
                 s.set(self.id.cbusy, nb);
             }
@@ -338,7 +325,8 @@ impl Win {
         let ok = crate::win::procs::scan(&mut buf, |p| {
             n += 1;
             run += p.runnable;
-            let lower = p.name.to_ascii_lowercase();
+            let mut lower = p.name;
+            lower.make_ascii_lowercase();
             if let Some(k) = agent_kind(lower.strip_suffix(".exe").unwrap_or(&lower)) {
                 ag[k] += 1;
             }
@@ -425,13 +413,13 @@ impl Win {
 
     fn sample_disks(&mut self, s: &mut Sample, dt: f64) {
         for d in &mut self.disks {
-            let Some(p) = disk_perf(d.h) else { continue };
+            let Some(p) = disk_perf(d.h.0) else { continue };
             let cur = [p.BytesRead as u64, p.BytesWritten as u64, p.IdleTime as u64, p.QueryTime as u64];
             if let Some(o) = d.prev
                 && dt > 0.0
             {
-                s.set_f(d.ids[0], 1, sig(cur[0].saturating_sub(o[0]) as f64 / 1024.0 / dt, 2));
-                s.set_f(d.ids[1], 1, sig(cur[1].saturating_sub(o[1]) as f64 / 1024.0 / dt, 2));
+                s.set_f(d.ids[0], 1, kib_per_s(cur[0].saturating_sub(o[0]), dt));
+                s.set_f(d.ids[1], 1, kib_per_s(cur[1].saturating_sub(o[1]), dt));
                 let q = cur[3].saturating_sub(o[3]);
                 if q > 0 {
                     let idle = cur[2].saturating_sub(o[2]).min(q);
@@ -459,18 +447,7 @@ impl Win {
                 n.prev = None;
                 continue;
             }
-            let (rx, tx) = (row.InOctets, row.OutOctets);
-            if let Some(p) = n.prev
-                && dt > 0.0
-                && rx >= p[0]
-                && tx >= p[1]
-            {
-                s.set_f(n.ids[0], 1, sig((rx - p[0]) as f64 / 1024.0 / dt, 2));
-                s.set_f(n.ids[1], 1, sig((tx - p[1]) as f64 / 1024.0 / dt, 2));
-            }
-            n.prev = Some([rx, tx]);
-            s.set(n.ids[2], (rx >> 20) as i64);
-            s.set(n.ids[3], (tx >> 20) as i64);
+            super::set_net(s, &n.ids, &mut n.prev, row.InOctets, row.OutOctets, dt);
         }
     }
 
@@ -509,12 +486,7 @@ impl Win {
             if self.nets.iter().any(|n| n.name == name) {
                 name = format!("{name}-{}", r.InterfaceIndex);
             }
-            let ids = [
-                reg.add(&format!("n.{name}.rx"), 1),
-                reg.add(&format!("n.{name}.tx"), 1),
-                reg.add(&format!("n.{name}.rxtot"), 1),
-                reg.add(&format!("n.{name}.txtot"), 1),
-            ];
+            let ids = super::net_ids(reg, &name);
             self.nets.push(Net { luid: r.InterfaceLuid, index: r.InterfaceIndex, name, kind, ids, prev: None, seen: false });
         }
         // SAFETY: allocated by GetIfTable2.
@@ -550,21 +522,20 @@ impl Win {
         let addrs = sys::ipv4_addrs();
         for n in self.nets.iter().filter(|n| n.seen) {
             let _ = writeln!(out, "if.{}={}", n.name, n.kind);
-            let idx = n.index.to_string();
-            if let Some((_, a)) = addrs.iter().find(|(i, _)| *i == idx) {
+            // Windows lists addresses by interface index
+            if let Some(a) = sys::ipv4_in(&addrs, &n.index.to_string()) {
                 let _ = writeln!(out, "addr.{}={a}", n.name);
             }
         }
     }
 
     pub fn set_profile(&mut self, on: bool) {
-        self.profile_on = on;
-        self.prof_ns = [0; 5];
+        self.prof.set(on);
     }
 
     /// Wall ns per phase, summed over samples since `set_profile(true)`.
     pub fn profile(&self) -> Vec<(&'static str, u64)> {
-        PHASES.iter().copied().zip(self.prof_ns).collect()
+        self.prof.list()
     }
 }
 

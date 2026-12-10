@@ -200,20 +200,22 @@ pub fn thread_cpu_ns() -> u64 {
 }
 
 #[cfg(unix)]
-pub fn mono_ns() -> u64 {
+fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: valid out-pointer; CLOCK_MONOTONIC always exists.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    // SAFETY: valid out-pointer; the clocks used here always exist.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
+#[cfg(unix)]
+pub fn mono_ns() -> u64 {
+    clock_ns(libc::CLOCK_MONOTONIC)
 }
 
 /// CPU time of the calling thread in ns (for per-phase profiles).
 #[cfg(unix)]
 pub fn thread_cpu_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: ts is a valid out-pointer.
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+    clock_ns(libc::CLOCK_THREAD_CPUTIME_ID)
 }
 
 /// Read a whole file, failing if it exceeds `max` bytes.
@@ -342,15 +344,14 @@ pub fn hostname() -> String {
     }
 }
 
-/// Every IPv4 address of this machine's interfaces as (interface, dotted text),
-/// in getifaddrs order.
+/// Call `f` with the interface name and the address (network order) of
+/// every IPv4 address of this machine's interfaces, in getifaddrs order.
 #[cfg(unix)]
-pub fn ipv4_addrs() -> Vec<(String, String)> {
-    let mut out = Vec::new();
+pub fn for_each_ipv4(mut f: impl FnMut(&std::ffi::CStr, [u8; 4])) {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `head` with a list we free below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
-        return out;
+        return;
     }
     let mut it = head;
     while !it.is_null() {
@@ -366,20 +367,40 @@ pub fn ipv4_addrs() -> Vec<(String, String)> {
             continue;
         }
         let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
-        let a = u32::from_be(sin.sin_addr.s_addr).to_be_bytes();
         // SAFETY: ifa_name is a NUL-terminated C string.
-        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
-        out.push((name, format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])));
+        f(unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }, sin.sin_addr.s_addr.to_ne_bytes());
     }
     // SAFETY: head came from getifaddrs and is freed once.
     unsafe { libc::freeifaddrs(head) };
+}
+
+/// Every IPv4 address of this machine's interfaces as (interface, dotted text),
+/// in getifaddrs order.
+#[cfg(unix)]
+pub fn ipv4_addrs() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for_each_ipv4(|name, a| out.push((name.to_string_lossy().into_owned(), format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))));
     out
 }
 
-/// First IPv4 address of interface `name` as dotted text.
+/// The address of interface `name` (Windows: its index) in `ipv4_addrs()`
+/// (the first one).
+pub fn ipv4_in<'a>(addrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    addrs.iter().find(|(n, _)| n == name).map(|(_, a)| a.as_str())
+}
+
+/// Resolve `name` in the dlopen handle `lib` as a function pointer of type `F`.
+///
+/// # Safety
+/// `lib` is a live dlopen handle and `F` the `extern "C"` fn pointer type of
+/// the symbol's real signature.
 #[cfg(unix)]
-pub fn ipv4_of(name: &str) -> Option<String> {
-    ipv4_addrs().into_iter().find(|(n, _)| n == name).map(|(_, a)| a)
+pub unsafe fn dlsym<F: Copy>(lib: *mut libc::c_void, name: &std::ffi::CStr) -> Option<F> {
+    assert_eq!(std::mem::size_of::<F>(), std::mem::size_of::<*mut libc::c_void>());
+    // SAFETY: lib is a live dlopen handle.
+    let p = unsafe { libc::dlsym(lib, name.as_ptr()) };
+    // SAFETY: the caller guarantees F is the symbol's fn pointer type; sizes match.
+    (!p.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut libc::c_void, F>(&p) })
 }
 
 /// True when `addr` ("host:port" or "host") names this machine: localhost,
