@@ -2529,8 +2529,10 @@ fn disk_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
         if y >= in_.r.h {
             break;
         }
-        if e.kind != DiskKind::Swap {
-            e.label = Cow::Owned(super::masked(2, "disk", ei + 1, &e.label).into_owned());
+        if e.kind != DiskKind::Swap
+            && let Cow::Owned(m) = super::masked(2, "disk", ei + 1, &e.label)
+        {
+            e.label = Cow::Owned(m);
         }
         let g = in_.sub(0, y, in_.r.w, e.rows(mode));
         y += e.rows(mode);
@@ -2887,22 +2889,14 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     let want_h = if split_est { 21 } else { 20 };
     let mh = s.h.saturating_sub(2).min(want_h);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
-    let bg = if btheme::opts().background { th.main_bg } else { Ink::Default };
+    let bg = bg_ink();
     let fill = Style { fg: th.main_fg, bg, bold: false, dim: false };
-    for y in r.y..r.y + r.h {
-        for x in r.x..r.x + r.w {
-            s.put(x, y, ' ', fill);
-        }
-    }
-    let was_bare = bare();
-    set_bare(false);
-    frame(s, r, th.cpu_box);
+    panel(s, r, th.cpu_box, fill);
     tag(s, r, 2, 0, th.cpu_box, &[("?", hi_st()), (" help & options", title_st())], false);
     let cw = tag_r(s, r, r.w - 1, 0, th.cpu_box, &[("×", hi_st()), (" close", gtext())], false);
     if cw > 0 {
         hits.add(r.x + r.w - 1 - cw, r.y, cw, 1, Act::Key(b'?'));
     }
-    set_bare(was_bare);
     let in_ = Reg { r }.sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
     if in_.r.w < 10 || in_.r.h < 4 {
         return;
@@ -2960,7 +2954,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
             in_.text(s, 0, y, k, hi_st());
             let dx = 10.min(lw);
             if lw > dx {
-                in_.text(s, dx, y, cut(desc, lw - dx), Style { fg: th.main_fg, bg, bold: false, dim: false });
+                in_.text(s, dx, y, cut(desc, lw - dx), fill);
             }
         }
         let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
@@ -2971,7 +2965,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
                 break;
             }
             let sel = idx == st.help_sel;
-            let nst = if sel { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { Style { fg: th.main_fg, bg, bold: false, dim: false } };
+            let nst = if sel { Style { fg: th.hi_fg, bg, bold: true, dim: false } } else { fill };
             let vst = if sel { Style { fg: th.title, bg, bold: true, dim: false } } else { Style { fg: th.graph_text, bg, bold: false, dim: false } };
             rg.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
             rg.text(s, 2, y, name, nst);
@@ -2986,7 +2980,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
                 break;
             }
             let sel = idx == st.help_sel;
-            let nst = if sel { hi_st() } else { Style { fg: th.main_fg, bg, bold: false, dim: false } };
+            let nst = if sel { hi_st() } else { fill };
             in_.text(s, 0, y, if sel { "▸ " } else { "  " }, nst);
             in_.text(s, 2, y, name, nst);
             in_.text_r(s, in_.r.w, y, val, if sel { title_st() } else { gtext() });
@@ -3052,12 +3046,29 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         }
         let x0 = x;
         x += in_.text(s, x, fy, k, hi_st());
-        x += in_.text(s, x, fy, lbl, Style { fg: th.main_fg, bg, bold: false, dim: false });
+        x += in_.text(s, x, fy, lbl, fill);
         hits.add(in_.r.x + x0, in_.r.y + fy, (x - x0).saturating_sub(1).max(2), 1, act);
     }
 }
 
 // ---------------------------------------------------------------- mobile touch dock & full-screen menu
+
+/// The theme's background, or the terminal's own with theme_background off.
+fn bg_ink() -> Ink {
+    if btheme::opts().background { t().main_bg } else { Ink::Default }
+}
+
+/// An opaque framed panel over whatever is below (overlays and tiles keep
+/// their sides on bare narrow screens too).
+fn panel(s: &mut Screen, r: Rect, border: Ink, fill: Style) {
+    for y in r.y..r.y + r.h {
+        s.repeat(r.x, y, ' ', r.w, fill);
+    }
+    let was_bare = bare();
+    set_bare(false);
+    frame(s, r, border);
+    set_bare(was_bare);
+}
 
 /// Draw one framed big button tile (`r.h >= 3`) with optional highlighted
 /// keyboard shortcut prefix, centered label/subtitle, and full-tile tap hit.
@@ -3067,21 +3078,13 @@ fn touch_tile(s: &mut Screen, hits: &mut Hits, r: Rect, key: &str, label: &str, 
         return;
     }
     let th = t();
-    let bg = if btheme::opts().background { th.main_bg } else { Ink::Default };
-    let fill = Style { fg: th.main_fg, bg, bold: false, dim: false };
-    for y in r.y..r.y + r.h {
-        for x in r.x..r.x + r.w {
-            s.put(x, y, ' ', fill);
-        }
-    }
-    let was_bare = bare();
-    set_bare(false);
-    frame(s, r, border);
-    set_bare(was_bare);
+    let bg = bg_ink();
+    panel(s, r, border, Style { fg: th.main_fg, bg, bold: false, dim: false });
     let inner_w = r.w.saturating_sub(2);
     let tst = Style { bg, ..text_st };
     let kst = Style { bg, ..hi_st() };
-    let draw_line = |s: &mut Screen, cy: usize| {
+    // the key, a gap and the label, centred on row cy
+    let draw_line = |s: &mut Screen, cy: usize, label: &str| {
         if key.is_empty() {
             let l = cut(label, inner_w);
             s.text(r.x + 1 + inner_w.saturating_sub(ulen(l)) / 2, cy, l, tst, inner_w);
@@ -3101,27 +3104,14 @@ fn touch_tile(s: &mut Screen, hits: &mut Hits, r: Rect, key: &str, label: &str, 
     if let Some(sub_s) = sub {
         if r.h >= 4 {
             let cy = r.y + (r.h - 2) / 2;
-            draw_line(s, cy);
+            draw_line(s, cy, label);
             let l2 = cut(sub_s, inner_w);
             s.text(r.x + 1 + inner_w.saturating_sub(ulen(l2)) / 2, cy + 1, l2, Style { fg: th.graph_text, bg, bold: false, dim: false }, inner_w);
         } else {
-            let cy = r.y + r.h / 2;
-            let combined = sf!(48, "{label}: {sub_s}");
-            if key.is_empty() {
-                let l = cut(&combined, inner_w);
-                s.text(r.x + 1 + inner_w.saturating_sub(ulen(l)) / 2, cy, l, tst, inner_w);
-            } else {
-                let kw = ulen(key);
-                let lw = ulen(&combined).min(inner_w.saturating_sub(kw + 1));
-                let x0 = r.x + 1 + inner_w.saturating_sub(kw + 1 + lw) / 2;
-                let used = s.text(x0, cy, cut(key, inner_w), kst, inner_w);
-                if lw > 0 {
-                    s.text(x0 + used + 1, cy, cut(&combined, lw), tst, inner_w.saturating_sub(used + 1));
-                }
-            }
+            draw_line(s, r.y + r.h / 2, &sf!(48, "{label}: {sub_s}"));
         }
     } else {
-        draw_line(s, r.y + r.h / 2);
+        draw_line(s, r.y + r.h / 2, label);
     }
     if let Some(a) = act {
         hits.add(r.x, r.y, r.w, r.h, a);
@@ -3195,11 +3185,9 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
         return;
     }
     let th = t();
-    let bg = if btheme::opts().background { th.main_bg } else { Ink::Default };
-    let fill = Style { fg: th.main_fg, bg, bold: false, dim: false };
-    for cell in &mut s.back {
-        *cell = super::term::Cell { ch: ' ', st: fill };
-    }
+    let bg = bg_ink();
+    let fill = super::term::Cell { ch: ' ', st: Style { fg: th.main_fg, bg, bold: false, dim: false } };
+    s.back.fill(fill);
     let w = s.w;
     let h = s.h;
     // one line of text each: single height like every one-line tile
@@ -3225,9 +3213,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     // the visible slice [menu_scroll .. menu_scroll + body_h] into `s`.
     let mut v = std::mem::take(&mut st.vscr);
     v.resize_grid(w, total_h);
-    for cell in &mut v.back {
-        *cell = super::term::Cell { ch: ' ', st: fill };
-    }
+    v.back.fill(fill);
     v.clipped = 0;
 
     let mut hits = std::mem::take(&mut st.hits);
