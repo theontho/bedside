@@ -35,7 +35,8 @@ jobs:
           d=$(mktemp -d)
           : > "$d/empty.toml"
           v() { ./target/release/bedside "$@" --config "$d/empty.toml" --data "$d/data" --socket "$d/sock"; }
-          v daemon > "$d/log" 2>&1 &
+          # not through v: $! must be bedside itself, or TERM stops only the subshell
+          ./target/release/bedside daemon --config "$d/empty.toml" --data "$d/data" --socket "$d/sock" > "$d/log" 2>&1 &
           pid=$!
           sleep 8
           v status
