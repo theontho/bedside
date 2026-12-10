@@ -41,6 +41,14 @@ Limits:
   longest-idle client that has not subscribed; only if all 64 are
   subscribed is the new connection closed at once.
 
+## Over a byte stream
+
+`bedside connect --stdio` copies bytes unchanged between stdin/stdout and the
+daemon's local socket, so the same frames run over any transport that gives
+a pair of pipes, such as `ssh HOST bedside connect --stdio`. The daemon sees
+a local client: no authentication step. The connection ends when the daemon
+closes it; the end of stdin half-closes it.
+
 ## Authentication
 
 TCP clients can be required to prove they hold a per-client secret before
