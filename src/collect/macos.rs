@@ -912,7 +912,7 @@ impl Mac {
             s.set(self.id.mwired, (wired >> 20) as i64);
             s.set(self.id.mcomp, (compressed >> 20) as i64);
             s.set(self.id.mfree, (((vm.free_count as u64 + vm.speculative_count as u64) * pg) >> 20) as i64);
-            // what the compressor holds, uncompressed (host-telemetry's mcsrc)
+            // what the compressor holds, uncompressed
             s.set(self.id.mcorig, ((vm.total_uncompressed_pages_in_compressor * pg) >> 20) as i64);
             if let Some(p) = self.prev_vm
                 && dt > 0.0

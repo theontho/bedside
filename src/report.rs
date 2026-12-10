@@ -580,7 +580,7 @@ fn agent_series_total(s: &impl Buckets, k: usize, interval: u32) -> f64 {
     s.data().map(|(_, avg, _, w)| (avg as f64 / scale) * w * iv / per).sum()
 }
 
-/// Series of the hour-of-day breakdown (host-telemetry's, minus GPU and PSI).
+/// Series of the hour-of-day breakdown.
 const HOURLY: [&str; 3] = ["cpu", "load1", "mem.used"];
 
 /// Feed a series slice into an hour-of-day `(weighted_sum, weight)` accumulator.
