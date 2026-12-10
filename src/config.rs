@@ -63,7 +63,7 @@ pub struct Config {
     /// [api] proc_args: who gets process command lines: "local" (the Unix
     /// socket only; TCP clients get names), "all" or "none"
     pub proc_args: String,
-    /// [api] auth: "required", "optional", "off", or "" (unset: required
+    /// [api] auth: "required", "off", or "" (unset: required
     /// when the tokens file exists, else off)
     pub auth: String,
     /// [api] tokens: the daemon's tokens file
@@ -405,7 +405,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 "proc_args" => cfg.proc_args = val.to_string(),
                 "auth" => {
                     if crate::auth::Mode::parse(val).is_none() {
-                        return Err(format!("config line {}: auth must be \"required\", \"optional\" or \"off\"", lineno + 1));
+                        return Err(format!("config line {}: auth = \"{val}\": must be \"required\" or \"off\"", lineno + 1));
                     }
                     cfg.auth = val.to_string()
                 }
@@ -512,14 +512,16 @@ url = "http://192.0.2.10"
         assert!(apply(&mut cfg, "nonsense").is_err());
         assert!(apply(&mut cfg, "[hosts]\nx = { token = \"file:/k\" }").is_err(), "no addr");
         assert!(apply(&mut cfg, "[api]\nauth = \"maybe\"").is_err());
-        apply(&mut cfg, "[api]\nauth = \"optional\"\ntokens = \"/etc/t\"").unwrap();
+        let e = apply(&mut cfg, "[api]\nauth = \"optional\"").unwrap_err();
+        assert!(e.contains("\"optional\"") && e.contains("\"required\" or \"off\""), "{e}");
+        apply(&mut cfg, "[api]\nauth = \"off\"\ntokens = \"/etc/t\"").unwrap();
         assert!(apply(&mut cfg, "[api]\nagent_details = \"some\"").is_err());
         apply(&mut cfg, "agents = false\n[api]\nagent_details = \"none\"\n[retention]\nagents = 7\n[agents]\nscan_seconds = 10\n[agent_prices]\n\"gpt-x\" = \"1, 8, 0.1\"\n").unwrap();
         assert!(!cfg.agents);
         assert_eq!((cfg.agent_details.as_str(), cfg.agents_retention, cfg.agents_scan), ("none", 7 * 86400, 10));
         assert_eq!(cfg.agent_prices, [("gpt-x".to_string(), [1.0, 8.0, 0.1, 1.25, 2.0])]);
         assert!(apply(&mut cfg, "[agent_prices]\nm = \"cheap\"").is_err());
-        assert_eq!((cfg.auth.as_str(), cfg.tokens.to_str().unwrap()), ("optional", "/etc/t"));
+        assert_eq!((cfg.auth.as_str(), cfg.tokens.to_str().unwrap()), ("off", "/etc/t"));
     }
 
     #[test]

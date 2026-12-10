@@ -675,7 +675,7 @@ ttl = "15m"                   # TUI: how long a host you tab away from keeps its
 listen = ["100.64.0.1:7777"]  # read-only TCP API; retried every 30 s until it binds
 proc_args = "local"           # process command lines: "local" (local socket or pipe only), "all", "none"
 agent_details = "local"       # agent repos, paths and titles: "local" (local socket or pipe only), "all", "none"
-auth = "required"             # TCP clients: "required", "optional" or "off"; unset: required
+auth = "required"             # TCP clients: "required" or "off"; unset: required
                               # when the tokens file exists, else off (with a warning)
 tokens = "~/.config/bedside/tokens"   # client tokens (bedside token add NAME), mode 0600
 
@@ -711,7 +711,7 @@ client answers with an HMAC-SHA256 of it, so no secret crosses the network
 and a captured answer cannot be replayed (the traffic itself is not
 encrypted). The local socket (the named pipe on Windows) never needs a
 token. The wire format is in
-[docs/PROTOCOL.md](docs/PROTOCOL.md#authentication-protocol-version-2).
+[docs/PROTOCOL.md](docs/PROTOCOL.md#authentication).
 
 On the host running the daemon (here `nas`), for a client called `laptop`:
 
@@ -749,18 +749,11 @@ address may retry after 1 s; five failures in 10 minutes block it for 5
 minutes. Failures are logged with the address and claimed name, never the
 secret.
 
-**Rolling it out across hosts.** `auth` defaults to `required` once a
-tokens file exists, so set it explicitly while upgrading:
-
-1. Upgrade every host to this version with `[api] auth = "optional"`:
-   old and new clients both work; clients without a token are logged
-   (`auth: serving a client without a token from …`, once a minute per
-   address).
-2. On each daemon host, `bedside token add` one token per client host, and
-   put the key files and `token = "file:…"` entries on the clients.
-3. Watch the daemon logs until no unauthenticated clients appear, then set
-   `auth = "required"` (or remove the line) and restart the daemons. An old
-   client then gets a clear `AuthRequired` error, not a hang.
+`auth` defaults to `required` once a tokens file exists, and `off` (with
+a warning when TCP listeners are configured) when it does not. Any other
+value, including the former `"optional"`, stops the daemon with a config
+error. A TCP request sent before authenticating gets `AuthRequired` and the
+connection closes.
 
 ## Storage
 

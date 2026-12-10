@@ -170,7 +170,7 @@ fn auth_required_daemon_over_tcp() {
     // a few samples for export and summary
     std::thread::sleep(Duration::from_secs(4));
 
-    // an old (protocol 1) client: an E frame straight away, then EOF
+    // requests before the handshake: an E frame straight away, then EOF
     let mut c = TcpStream::connect(&addr).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     c.write_all(&[frame(b'i', b""), frame(b's', b"")].concat()).unwrap();
@@ -242,42 +242,29 @@ fn auth_required_daemon_over_tcp() {
 
     let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
     assert!(log.contains("TCP API auth: required"), "{log}");
-    assert!(log.contains("refused a client without a token"), "{log}");
     assert!(log.contains("failed attempt"), "{log}");
     assert!(!log.contains(key_line.split(' ').nth(1).unwrap().trim()), "no secret in the log");
 }
 
+/// `auth = "optional"` (served clients without a token) is gone: the
+/// daemon refuses to start and names the valid values.
 #[test]
-fn optional_mode_serves_old_and_new_clients() {
+fn auth_optional_is_a_config_error() {
     let s = scratch("authopt");
     let dir = &s.0;
-    let port = free_port();
-    let sock = dir.join("sock");
-    let addr = format!("127.0.0.1:{port}");
-    std::fs::write(
-        dir.join("config.toml"),
-        format!("[api]\nlisten = [\"{addr}\"]\nauth = \"optional\"\ntokens = \"{}\"\n[hosts]\nbox = {{ addr = \"{addr}\", token = \"file:{}\" }}\nbare = \"{addr}\"\n", dir.join("tokens").display(), dir.join("key").display()),
-    )
-    .unwrap();
+    std::fs::write(dir.join("config.toml"), format!("[api]\nlisten = [\"127.0.0.1:{}\"]\nauth = \"optional\"\ntokens = \"{}\"\n", free_port(), dir.join("tokens").display())).unwrap();
+    // every command reads the config: `token add` fails the same way
     let o = bedside(dir, &["token", "add", "laptop"]);
-    std::fs::write(dir.join("key"), &o.stdout).unwrap();
-    chmod(&dir.join("key"), 0o600);
-    let _d = start_daemon(dir, &sock);
-    wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok(), 20);
-    std::thread::sleep(Duration::from_secs(3));
-    // an old client is served
-    let mut c = TcpStream::connect(&addr).unwrap();
-    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    c.write_all(&frame(b'i', b"")).unwrap();
-    let (ty, p) = read_frame(&mut c).unwrap();
-    assert_eq!(ty, b'I');
-    assert!(String::from_utf8_lossy(&p).contains("proto=2\n"));
-    for h in ["box", "bare"] {
-        let o = bedside(dir, &["export", "--host", h, "--metrics", "cpu", "--csv", "--since", "5m"]);
-        assert!(o.status.success(), "{h}: {}", text(&o));
-    }
-    let log = std::fs::read_to_string(dir.join("daemon.log")).unwrap();
-    assert!(log.contains("serving a client without a token"), "{log}");
+    assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("\"required\" or \"off\""), "{}", text(&o));
+    let o = Command::new(bin())
+        .args(["daemon", "--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
+        .args(["--socket", dir.join("sock").to_str().unwrap()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{}", text(&o));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("\"optional\"") && err.contains("\"required\" or \"off\""), "{}", text(&o));
 }
 
 #[test]

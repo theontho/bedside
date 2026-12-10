@@ -42,7 +42,7 @@ pub mod req {
 }
 
 pub mod resp {
-    /// u8 mode (0 off, 1 optional, 2 required), then 32-byte nonce unless off
+    /// u8 mode (0 off, 2 required), then 32-byte nonce unless off
     pub const CHALLENGE: u8 = b'A';
     /// authenticated: text, the client name
     pub const OK: u8 = b'K';
@@ -60,10 +60,6 @@ pub mod err {
     pub const STATE: &str = "AuthState";
     /// a malformed `h` payload
     pub const CORRUPT: &str = "AuthCorrupt";
-
-    pub fn is_auth(e: &str) -> bool {
-        matches!(e, REQUIRED | FAILED | RATE | STATE | CORRUPT)
-    }
 }
 
 // ------------------------------------------------------------------- mode
@@ -71,10 +67,9 @@ pub mod err {
 /// `[api] auth`: who may use the TCP listeners.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
-    /// no authentication (protocol version 1 behaviour)
+    /// no authentication
     Off = 0,
-    /// tokens are checked when offered; clients without one are served and logged
-    Optional = 1,
+    // 1 was "optional" (clients without a token served); no longer valid
     /// every TCP client must authenticate first
     Required = 2,
 }
@@ -83,7 +78,6 @@ impl Mode {
     pub fn parse(s: &str) -> Option<Mode> {
         match s {
             "off" => Some(Mode::Off),
-            "optional" => Some(Mode::Optional),
             "required" => Some(Mode::Required),
             _ => None,
         }
@@ -91,7 +85,6 @@ impl Mode {
     pub fn from_u8(b: u8) -> Option<Mode> {
         match b {
             0 => Some(Mode::Off),
-            1 => Some(Mode::Optional),
             2 => Some(Mode::Required),
             _ => None,
         }
@@ -99,7 +92,6 @@ impl Mode {
     pub fn name(self) -> &'static str {
         match self {
             Mode::Off => "off",
-            Mode::Optional => "optional",
             Mode::Required => "required",
         }
     }
@@ -381,7 +373,6 @@ struct Entry {
     last_fail_ns: u64,
     blocked_until_ns: u64,
     log_ns: u64,
-    unauth_log_ns: u64,
 }
 
 /// Per-source-address limits on failed authentication. IPv6 addresses are
@@ -440,7 +431,7 @@ impl Limiter {
                 }
             }
         }
-        self.list.push(Entry { key, fails: 0, last_fail_ns: 0, blocked_until_ns: 0, log_ns: 0, unauth_log_ns: 0 });
+        self.list.push(Entry { key, fails: 0, last_fail_ns: 0, blocked_until_ns: 0, log_ns: 0 });
         self.list.last_mut().expect("just pushed")
     }
 
@@ -484,22 +475,6 @@ impl Limiter {
     pub fn success(&mut self, ip: IpAddr) {
         let key = source_key(ip);
         self.list.retain(|e| e.key != key);
-    }
-
-    /// Whether to log an unauthenticated client from `ip` now (optional
-    /// mode, or an old client refused in required mode): once a minute per
-    /// address.
-    pub fn log_unauth(&mut self, ip: IpAddr, now: u64) -> bool {
-        let e = self.entry(source_key(ip), now);
-        if e.unauth_log_ns == 0 || now.saturating_sub(e.unauth_log_ns) >= LOG_EVERY_NS {
-            e.unauth_log_ns = now;
-            // an entry made only for this is not a failure record
-            if e.last_fail_ns == 0 {
-                e.last_fail_ns = now.saturating_sub(FAIL_WINDOW_NS);
-            }
-            return true;
-        }
-        false
     }
 
     #[cfg(test)]
@@ -567,8 +542,7 @@ pub struct ClientHs {
 pub enum Done {
     /// authenticated as this token name
     Authenticated,
-    /// the daemon does not need a token here (auth off or optional, or a
-    /// version 1 daemon that does not know `a`)
+    /// the daemon does not need a token here (the Unix socket, or auth off)
     Open,
 }
 
@@ -595,24 +569,18 @@ impl ClientHs {
     /// with a message for the user.
     pub fn on_frame(&mut self, ty: u8, payload: &[u8], out: &mut Vec<u8>) -> Result<Option<Done>, String> {
         match ty {
-            proto::resp::ERR => {
-                let e = String::from_utf8_lossy(payload);
-                if err::is_auth(&e) || self.sent {
-                    return Err(describe(&e));
-                }
-                // a version 1 daemon: "UnknownRequest" for `a`
-                Ok(Some(Done::Open))
-            }
+            proto::resp::ERR => Err(describe(&String::from_utf8_lossy(payload))),
             resp::CHALLENGE if !self.sent => {
-                let (mode, nonce) = parse_challenge(payload).map_err(|_| "malformed challenge from the daemon".to_string())?;
+                // a nonce comes with auth = required, none with auth = off
+                let (_, nonce) = parse_challenge(payload).map_err(|_| "malformed challenge from the daemon".to_string())?;
                 match (nonce, &self.key) {
                     (Some(n), Some(k)) => {
                         encode_response(out, &k.name, &mac(&k.secret, &n));
                         self.sent = true;
                         Ok(None)
                     }
-                    (Some(_), None) if mode == Mode::Required => Err(describe("NoToken")),
-                    _ => Ok(Some(Done::Open)),
+                    (Some(_), None) => Err(describe("NoToken")),
+                    (None, _) => Ok(Some(Done::Open)),
                 }
             }
             resp::OK if self.sent => Ok(Some(Done::Authenticated)),
@@ -663,7 +631,6 @@ pub fn handshake(mut cn: Conn, spec: &str, timeout_ms: i32) -> Result<Conn, Conn
             return Err(ConnError::Timeout);
         }
         if !cn.fill((left / 1_000_000).max(1) as i32)? {
-            // closed without a word: a daemon that drops unknown requests
             return Err(ConnError::Closed);
         }
     }
@@ -948,21 +915,8 @@ mod tests {
         for i in 0..5000u32 {
             let ip = IpAddr::V4(std::net::Ipv4Addr::from(0x6440_0000 + i));
             l.fail(ip, now + i as u64);
-            l.log_unauth(ip, now);
         }
         assert!(l.len() <= MAX_ENTRIES);
-    }
-
-    #[test]
-    fn unauthenticated_clients_are_logged_once_a_minute_per_address() {
-        let mut l = Limiter::default();
-        let ip: IpAddr = "100.64.0.9".parse().unwrap();
-        let now = 1_000_000_000_000u64;
-        assert!(l.log_unauth(ip, now));
-        assert!(!l.log_unauth(ip, now + 1_000_000_000));
-        assert!(l.log_unauth(ip, now + LOG_EVERY_NS));
-        // logging is not a failure
-        assert!(l.allowed(ip, now + 1));
     }
 
     fn key() -> Key {
@@ -990,11 +944,9 @@ mod tests {
         assert_eq!(hs.on_frame(resp::OK, b"laptop", &mut Vec::new()), Ok(Some(Done::Authenticated)));
         // rejected
         let mut hs = ClientHs::with_key(Some(key()));
-        hs.on_frame(resp::CHALLENGE, &challenge(Mode::Optional, Some(&N1)), &mut Vec::new()).unwrap();
+        hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut Vec::new()).unwrap();
         assert!(hs.on_frame(proto::resp::ERR, b"AuthFailed", &mut Vec::new()).unwrap_err().contains("rejected"));
-        // no key: optional serves, required fails
-        let mut hs = ClientHs::with_key(None);
-        assert_eq!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Optional, Some(&N1)), &mut Vec::new()), Ok(Some(Done::Open)));
+        // no key: required fails
         let mut hs = ClientHs::with_key(None);
         assert!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut Vec::new()).is_err());
         // auth off: no h even with a key
@@ -1002,10 +954,9 @@ mod tests {
         let mut out = Vec::new();
         assert_eq!(hs.on_frame(resp::CHALLENGE, &challenge(Mode::Off, None), &mut out), Ok(Some(Done::Open)));
         assert!(out.is_empty());
-        // new client, old daemon: `a` is an unknown request
+        // any error, before or after h, is a failure
         let mut hs = ClientHs::with_key(Some(key()));
-        assert_eq!(hs.on_frame(proto::resp::ERR, b"UnknownRequest", &mut Vec::new()), Ok(Some(Done::Open)));
-        // but an unknown error after h is a failure
+        assert!(hs.on_frame(proto::resp::ERR, b"UnknownRequest", &mut Vec::new()).is_err());
         let mut hs = ClientHs::with_key(Some(key()));
         hs.on_frame(resp::CHALLENGE, &challenge(Mode::Required, Some(&N1)), &mut Vec::new()).unwrap();
         assert!(hs.on_frame(proto::resp::ERR, b"Whatever", &mut Vec::new()).is_err());
@@ -1013,6 +964,10 @@ mod tests {
         let mut hs = ClientHs::with_key(Some(key()));
         assert!(hs.on_frame(resp::CHALLENGE, &[2, 1, 2], &mut Vec::new()).is_err());
         assert!(hs.on_frame(resp::CHALLENGE, &[9], &mut Vec::new()).is_err());
+        // mode 1 (the former "optional") is not a mode
+        let mut one = challenge(Mode::Required, Some(&N1));
+        one[0] = 1;
+        assert!(ClientHs::with_key(Some(key())).on_frame(resp::CHALLENGE, &one, &mut Vec::new()).is_err());
     }
 
     #[test]
@@ -1039,7 +994,7 @@ mod tests {
         let mut good = Vec::new();
         encode_response(&mut good, "laptop", &mac(&S1, &N1));
         let good = good[5..].to_vec();
-        let goodc = challenge(Mode::Optional, Some(&N1));
+        let goodc = challenge(Mode::Required, Some(&N1));
         for i in 0..200_000u32 {
             let base: &[u8] = if i % 3 == 0 { &good } else if i % 3 == 1 { &goodc } else { &[] };
             let mut p: Vec<u8> = if base.is_empty() || rng.below(4) == 0 {
