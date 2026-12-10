@@ -27,6 +27,8 @@ mod status;
 mod store;
 mod sys;
 mod tui;
+#[cfg(windows)]
+mod win;
 
 use std::process::exit;
 
@@ -42,6 +44,7 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--no-mouse]                             no clicks/wheel; the terminal keeps its
                                                        own selection (config: mouse = false)
        bedside daemon [--data DIR] [--socket PATH]        collector + read-only API
+              [--log FILE]                             messages to FILE, not stderr (the service's)
        bedside status                                     daemon and storage status
        bedside show [-n 30]                               the latest samples, one line each
        bedside tail [-n 10]                               the same, then follow new samples
@@ -82,8 +85,8 @@ impl Args {
     }
 }
 
-const WITH_VALUE: [&str; 24] = [
-    "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
+const WITH_VALUE: [&str; 25] = [
+    "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--log", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
     "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
 ];
 const FLAGS: [&str; 9] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live"];
@@ -123,6 +126,9 @@ fn fail(e: std::io::Error) -> ! {
 }
 
 fn main() {
+    // ANSI colours in CLI output (the TUI sets its own console modes)
+    #[cfg(windows)]
+    win::console::enable_vt_output();
     let argv: Vec<String> = std::env::args().collect();
     let args = Args { list: argv[1..].to_vec() };
     if args.flag("-h") || args.flag("--help") {
@@ -171,6 +177,12 @@ fn main() {
     }
     if let Some(s) = args.opt("--socket") {
         cfg.socket = s.into();
+    }
+    // Windows: the local address is a named pipe; a path (from a config or
+    // a script written for Unix) names one, shown as the pipe it opens
+    #[cfg(windows)]
+    if sys::is_socket_path(&cfg.socket) {
+        cfg.socket = win::pipe::pipe_name(&cfg.socket);
     }
     if let Some(s) = args.opt("--interval") {
         // 0 would divide by zero (slots per chunk); as in config.toml, 1..3600
@@ -236,6 +248,13 @@ fn main() {
             tui::main(&cfg, host, dump, opts)
         }
         "daemon" => {
+            if let Some(p) = args.opt("--log")
+                && let Err(e) = sys::log_to(std::path::Path::new(p))
+            {
+                elog!("cannot log to {p}: {e}");
+            }
+            #[cfg(windows)]
+            win::console::detach_if_alone();
             if daemon::main(&cfg).is_err() {
                 exit(1);
             }

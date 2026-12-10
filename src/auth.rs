@@ -18,7 +18,9 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::io::{self, Write};
 use std::net::IpAddr;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use crate::sys::MetadataExt;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const SECRET_LEN: usize = 32;
@@ -125,12 +127,16 @@ pub fn verify(secret: &Secret, nonce: &Nonce, tag: &[u8]) -> bool {
 /// Fill `buf` from the OS random source (getentropy: Linux 3.17+/glibc
 /// 2.25+, macOS 10.12+; at most 256 bytes per call).
 pub fn random(buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(windows)]
+    return if crate::win::random(buf) { Ok(()) } else { Err(io::Error::other("BCryptGenRandom failed")) };
+    #[cfg(unix)]
     for chunk in buf.chunks_mut(256) {
         // SAFETY: chunk is a valid writable buffer of chunk.len() <= 256 bytes.
         if unsafe { libc::getentropy(chunk.as_mut_ptr().cast(), chunk.len()) } != 0 {
             return Err(io::Error::last_os_error());
         }
     }
+    #[cfg(unix)]
     Ok(())
 }
 
@@ -203,6 +209,15 @@ pub fn parse_tokens(text: &str) -> Result<Vec<Token>, String> {
 }
 
 /// A secret file must belong to us and be unreadable by anyone else.
+/// (Windows: not checked; files under the user's profile get an ACL that
+/// admits only the user, SYSTEM and administrators.)
+#[cfg(windows)]
+pub fn check_private(_path: &Path, _md: &std::fs::Metadata) -> Result<(), String> {
+    Ok(())
+}
+
+/// A secret file must belong to us and be unreadable by anyone else.
+#[cfg(unix)]
 pub fn check_private(path: &Path, md: &std::fs::Metadata) -> Result<(), String> {
     // SAFETY: geteuid cannot fail.
     let me = unsafe { libc::geteuid() };
@@ -630,7 +645,7 @@ pub fn open(addr: &str, spec: &str, timeout_ms: i32) -> Result<Conn, ConnError> 
 
 /// Run the client handshake on a fresh connection (a no-op on a Unix socket).
 pub fn handshake(mut cn: Conn, spec: &str, timeout_ms: i32) -> Result<Conn, ConnError> {
-    if matches!(cn.stream, Stream::Unix(_)) {
+    if matches!(cn.stream, Stream::Local(_)) {
         return Ok(cn);
     }
     let mut hs = ClientHs::new(spec).map_err(ConnError::Auth)?;
@@ -728,7 +743,7 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
 pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         if !dir.as_os_str().is_empty() && !dir.exists() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+            sys::mkdirp(dir)?;
         }
     }
     let mut text = String::from("# bedside API tokens: NAME SECRET [added=DATE]. Keep this file mode 0600.\n");
@@ -737,14 +752,12 @@ pub fn write_tokens(path: &Path, list: &[Token]) -> io::Result<()> {
     }
     let tmp = path.with_extension("tmp");
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = sys::private(std::fs::OpenOptions::new().write(true).create_new(true)).open(&tmp)?;
     f.write_all(text.as_bytes())?;
     f.sync_all()?;
     drop(f);
     std::fs::rename(&tmp, path)
 }
-
-use std::os::unix::fs::DirBuilderExt;
 
 #[cfg(test)]
 mod tests {
@@ -807,15 +820,18 @@ mod tests {
         assert!(!valid_name(&"x".repeat(65)));
     }
 
+    #[cfg(unix)]
     fn tmp(tag: &str) -> crate::store::TmpDir {
         crate::store::TmpDir::new(tag)
     }
 
+    #[cfg(unix)]
     fn set_mode(p: &Path, m: u32) {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
     }
 
     #[test]
+    #[cfg(unix)]
     fn tokens_file_must_be_private() {
         let d = tmp("tokperm");
         let p = d.0.join("tokens");
@@ -845,6 +861,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn revocation_is_picked_up_on_refresh_and_a_bad_file_accepts_nobody() {
         let d = tmp("tokrev");
         let p = d.0.join("tokens");
@@ -871,6 +888,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn token_add_writes_a_private_file_and_refuses_duplicates() {
         let d = tmp("tokadd");
         let p = d.0.join("sub/tokens");

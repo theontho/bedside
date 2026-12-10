@@ -8,6 +8,10 @@
 //!   (contrib/com.theontho.bedside.plist); enable = install it, clear the
 //!   launchd "disabled" override and (re)load it; disable = set the override
 //!   (so it stays off across logins) and unload it.
+//! - Windows: a Task Scheduler task, `bedside` (contrib/bedside-task.xml),
+//!   run as the user at boot and at logon (S4U: no stored password, no
+//!   console window); enable = register it (replacing an older one), stop
+//!   what runs and start it now; disable = stop it and disable the task.
 //!
 //! The service runs the binary that ran `service enable`. `--dry-run`
 //! prints the steps instead.
@@ -23,11 +27,15 @@ pub const HELPER_LABEL: &str = "com.theontho.bedside-helper";
 const SYSTEMD_UNIT: &str = include_str!("../contrib/bedside.service");
 const PLIST: &str = include_str!("../contrib/com.theontho.bedside.plist");
 const HELPER_PLIST: &str = include_str!("../contrib/com.theontho.bedside-helper.plist");
+pub const TASK: &str = "bedside";
+const TASK_XML: &str = include_str!("../contrib/bedside-task.xml");
 
 #[derive(Debug, PartialEq)]
 enum Step {
     /// create the parent directory and write the file (if it differs)
     Write(PathBuf, String),
+    /// the same as UTF-16LE with a byte-order mark (schtasks reads task XML so)
+    WriteUtf16(PathBuf, String),
     Mkdir(PathBuf),
     /// a command that must succeed
     Run(Vec<String>),
@@ -41,6 +49,7 @@ enum Step {
 enum Os {
     Linux,
     Mac,
+    Windows,
 }
 
 struct Env {
@@ -48,8 +57,10 @@ struct Env {
     bin: String,
     home: String,
     uid: u32,
-    /// systemd user unit directory
+    /// systemd user unit directory; on Windows where the task XML is kept
     unit_dir: PathBuf,
+    /// Windows: the SID of the user the task runs as
+    user: String,
 }
 
 fn cmd(args: &[&str]) -> Vec<String> {
@@ -64,6 +75,15 @@ fn render_unit(bin: &str) -> String {
 fn render_plist(bin: &str, home: &str) -> String {
     let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     PLIST.replace("@HOME@/.local/bin/bedside", &esc(bin)).replace("@HOME@", &esc(home))
+}
+
+/// The daemon's log on Windows, beside the task file (a task's console is
+/// hidden, so its messages would be lost).
+const LOG_FILE: &str = "bedside.log";
+
+fn render_task(bin: &str, user: &str, log: &str) -> String {
+    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    TASK_XML.replace("@BIN@", &esc(bin)).replace("@USER@", &esc(user)).replace("@LOG@", &esc(log))
 }
 
 fn render_helper_plist(bin: &str, gid: u32) -> String {
@@ -99,13 +119,25 @@ fn plan(env: &Env, verb: &str) -> Option<Vec<Step>> {
             Step::Run(cmd(&["launchctl", "bootstrap", &domain, &plist])),
         ],
         (Os::Mac, "disable") => vec![Step::Run(cmd(&["launchctl", "disable", &target])), Step::Try(cmd(&["launchctl", "bootout", &target]))],
+        (Os::Windows, "enable") => {
+            let xml = env.unit_dir.join("bedside-task.xml");
+            let xs = xml.to_string_lossy().into_owned();
+            let log = env.unit_dir.join(LOG_FILE);
+            vec![
+                Step::WriteUtf16(xml, render_task(&env.bin, &env.user, &log.to_string_lossy())),
+                Step::Try(cmd(&["schtasks", "/End", "/TN", TASK])),
+                Step::Run(cmd(&["schtasks", "/Create", "/TN", TASK, "/XML", &xs, "/F"])),
+                Step::Run(cmd(&["schtasks", "/Run", "/TN", TASK])),
+            ]
+        }
+        (Os::Windows, "disable") => vec![Step::Try(cmd(&["schtasks", "/End", "/TN", TASK])), Step::Run(cmd(&["schtasks", "/Change", "/TN", TASK, "/DISABLE"]))],
         _ => return None,
     })
 }
 
 fn describe(s: &Step) -> String {
     match s {
-        Step::Write(p, _) => format!("write {}", p.display()),
+        Step::Write(p, _) | Step::WriteUtf16(p, _) => format!("write {}", p.display()),
         Step::Mkdir(p) => format!("mkdir -p {}", p.display()),
         Step::Run(a) => a.join(" "),
         Step::Try(a) => format!("{} (may fail)", a.join(" ")),
@@ -129,6 +161,15 @@ fn execute(steps: &[Step]) -> io::Result<()> {
                     std::fs::write(p, text)?;
                     println!("wrote {}", p.display());
                 }
+            }
+            Step::WriteUtf16(p, text) => {
+                if let Some(dir) = p.parent() {
+                    sys::mkdirp(dir)?;
+                }
+                let mut b = vec![0xFF, 0xFE];
+                b.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+                std::fs::write(p, b)?;
+                println!("wrote {}", p.display());
             }
             Step::Run(a) => {
                 if !run_cmd(a)? {
@@ -175,6 +216,12 @@ fn status(env: &Env, cfg: &Config) -> io::Result<()> {
             let enabled = capture(&["systemctl", "--user", "is-enabled", UNIT]).filter(|s| !s.is_empty()).unwrap_or_else(|| "not installed".into());
             println!("{UNIT}: {active} ({enabled})");
         }
+        Os::Windows => {
+            // "Status:   Running" from schtasks /Query /FO LIST
+            let text = capture(&["schtasks", "/Query", "/TN", TASK, "/FO", "LIST"]).unwrap_or_default();
+            let state = text.lines().find_map(|l| l.strip_prefix("Status:")).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("not installed");
+            println!("task {TASK}: {state}  ·  log {}", env.unit_dir.join(LOG_FILE).display());
+        }
         Os::Mac => {
             let target = format!("gui/{}/{LABEL}", env.uid);
             let out = Command::new("launchctl").args(["print", &target]).output()?;
@@ -194,7 +241,8 @@ fn status(env: &Env, cfg: &Config) -> io::Result<()> {
             }
         }
     }
-    println!("socket {}  ·  data {}  (bedside status for the daemon's view)", cfg.socket, cfg.data_dir.display());
+    let what = if sys::IS_WINDOWS { "pipe" } else { "socket" };
+    println!("{what} {}  ·  data {}  (bedside status for the daemon's view)", cfg.socket, cfg.data_dir.display());
     Ok(())
 }
 
@@ -202,17 +250,30 @@ fn this_env() -> io::Result<Env> {
     let exe = std::env::current_exe()?;
     let bin = std::fs::canonicalize(&exe).unwrap_or(exe).to_string_lossy().into_owned();
     let home = sys::home();
+    // canonicalize gives \\?\C:\...: the task wants a plain path
+    let bin = bin.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(bin);
     let unit_dir = match sys::getenv("XDG_CONFIG_HOME") {
+        _ if sys::IS_WINDOWS => crate::config::state_home().join(crate::config::APP),
         Some(x) => PathBuf::from(x).join("systemd/user"),
         None => PathBuf::from(&home).join(".config/systemd/user"),
     };
+    #[cfg(windows)]
+    let user = crate::win::procs::my_sid().ok_or_else(|| io::Error::other("cannot read this user's SID"))?;
+    #[cfg(unix)]
+    let user = String::new();
     Ok(Env {
-        os: if sys::IS_MACOS { Os::Mac } else { Os::Linux },
+        os: if sys::IS_MACOS {
+            Os::Mac
+        } else if sys::IS_WINDOWS {
+            Os::Windows
+        } else {
+            Os::Linux
+        },
         bin,
         home,
-        // SAFETY: getuid cannot fail.
-        uid: unsafe { libc::getuid() },
+        uid: sys::uid(),
         unit_dir,
+        user,
     })
 }
 
@@ -223,8 +284,11 @@ pub fn run(cfg: &Config, verb: Option<&str>, dry_run: bool) -> io::Result<()> {
         return status(&env, cfg);
     }
     if verb == "helper-plist" {
+        #[cfg(unix)]
         // SAFETY: getgid cannot fail.
         let gid = unsafe { libc::getgid() };
+        #[cfg(windows)]
+        let gid = 0;
         let plist = render_helper_plist(&env.bin, gid);
         print!("{plist}");
         eprintln!("\n# Optional macOS root helper install (read-only socket /var/run/bedside-helper.sock):");
@@ -259,11 +323,13 @@ pub fn run(cfg: &Config, verb: Option<&str>, dry_run: bool) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn env(os: Os) -> Env {
-        Env { os, bin: "/opt/bedside bin/bedside".into(), home: "/home/mac".into(), uid: 501, unit_dir: "/home/mac/.config/systemd/user".into() }
+        Env { os, bin: "/opt/bedside bin/bedside".into(), home: "/home/mac".into(), uid: 501, unit_dir: "/home/mac/.config/systemd/user".into(), user: String::new() }
     }
 
     #[test]
+    #[cfg(unix)]
     fn linux_enable_writes_the_unit_and_starts_it() {
         let steps = plan(&env(Os::Linux), "enable").unwrap();
         let Step::Write(path, text) = &steps[0] else { panic!("{steps:?}") };
@@ -279,6 +345,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn macos_enable_installs_and_loads_the_agent() {
         let steps = plan(&env(Os::Mac), "enable").unwrap();
         let text = steps.iter().find_map(|s| if let Step::Write(_, t) = s { Some(t) } else { None }).unwrap();
@@ -303,5 +370,30 @@ mod tests {
         let hp = render_helper_plist("/opt/bedside", 20);
         assert!(hp.contains("<string>/opt/bedside</string>") && hp.contains("<string>20</string>") && !hp.contains("@BIN@"));
         assert_eq!(launchd_state("gui/501/x = {\n\tactive count = 1\n\tstate = running\n"), Some("running"));
+    }
+
+    #[test]
+    fn windows_enable_registers_and_runs_the_task() {
+        let e = Env {
+            os: Os::Windows,
+            bin: r"C:\Program Files\bedside\bedside.exe".into(),
+            home: r"C:\Users\dev".into(),
+            uid: 0,
+            unit_dir: r"C:\Users\dev\AppData\Local\bedside".into(),
+            user: r"PC\dev".into(),
+        };
+        let steps = plan(&e, "enable").unwrap();
+        let Step::WriteUtf16(path, xml) = &steps[0] else { panic!("{steps:?}") };
+        assert!(path.to_string_lossy().ends_with("bedside-task.xml"));
+        assert!(xml.contains(r"<Command>C:\Program Files\bedside\bedside.exe</Command>") && xml.contains(r"<UserId>PC\dev</UserId>"), "{xml}");
+        // (the test runs on Unix too, where the path joins with '/')
+        assert!(xml.contains(r#"<Arguments>daemon --log "C:\Users\dev\AppData\Local\bedside"#) && xml.contains(r#"bedside.log"</Arguments>"#), "{xml}");
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>") && xml.contains("<LogonType>S4U</LogonType>") && !xml.contains('@'));
+        let cmds: Vec<String> = steps[1..].iter().map(describe).collect();
+        assert_eq!(cmds[0], "schtasks /End /TN bedside (may fail)");
+        assert!(cmds[1].starts_with("schtasks /Create /TN bedside /XML ") && cmds[1].ends_with(" /F"));
+        assert_eq!(cmds[2], "schtasks /Run /TN bedside");
+        let off: Vec<String> = plan(&e, "disable").unwrap().iter().map(describe).collect();
+        assert_eq!(off, ["schtasks /End /TN bedside (may fail)", "schtasks /Change /TN bedside /DISABLE"]);
     }
 }

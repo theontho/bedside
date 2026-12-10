@@ -4,12 +4,17 @@
 //! tokens file that others can read.
 use std::io::{Read, Write};
 use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_bedside");
+/// The binary under test; BEDSIDE_BIN overrides it (a cross-compiled test
+/// run on another machine, where cargo's build path does not exist).
+fn bin() -> String {
+    std::env::var("BEDSIDE_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bedside").to_string())
+}
 
 struct Scratch(PathBuf);
 
@@ -24,11 +29,25 @@ struct Daemon(Child);
 impl Drop for Daemon {
     fn drop(&mut self) {
         // SAFETY: signalling our own child.
-        unsafe { libc_kill(self.0.id() as i32, 15) };
+        #[cfg(unix)]
+        unsafe {
+            libc_kill(self.0.id() as i32, 15)
+        };
+        #[cfg(windows)]
+        let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
+/// Owner-only (or as given) permissions; Windows keeps the inherited ACL.
+fn chmod(p: &Path, mode: u32) {
+    #[cfg(unix)]
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
+    #[cfg(windows)]
+    let _ = (p, mode);
+}
+
+#[cfg(unix)]
 unsafe extern "C" {
     #[link_name = "kill"]
     fn libc_kill(pid: i32, sig: i32) -> i32;
@@ -47,7 +66,7 @@ fn free_port() -> u16 {
 
 /// `bedside ARGS --config CFG --data D --socket S`, with a clean environment.
 fn bedside(dir: &Path, args: &[&str]) -> Output {
-    Command::new(BIN)
+    Command::new(bin())
         .args(args)
         .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
         .env("XDG_CONFIG_HOME", dir.join("xdg"))
@@ -63,7 +82,7 @@ fn text(o: &Output) -> String {
 
 fn start_daemon(dir: &Path, sock: &Path) -> Daemon {
     let log = std::fs::File::create(dir.join("daemon.log")).unwrap();
-    let child = Command::new(BIN)
+    let child = Command::new(bin())
         .args(["daemon", "--interval", "1"])
         .args(["--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
         .args(["--socket", sock.to_str().unwrap()])
@@ -131,20 +150,23 @@ fn auth_required_daemon_over_tcp() {
     assert!(o.status.success(), "{}", text(&o));
     let key_line = String::from_utf8(o.stdout.clone()).unwrap();
     assert!(key_line.starts_with("laptop ") && key_line.trim().len() == 7 + 64, "{key_line}");
+    #[cfg(unix)]
     assert_eq!(std::fs::metadata(&tokens).unwrap().permissions().mode() & 0o777, 0o600);
     std::fs::write(dir.join("key"), &key_line).unwrap();
-    std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    chmod(&dir.join("key"), 0o600);
     let o = bedside(dir, &["token", "add", "phone"]);
     assert!(o.status.success());
     let wrong = String::from_utf8(o.stdout).unwrap();
     std::fs::write(dir.join("wrong"), wrong.replacen("phone", "laptop", 1)).unwrap();
-    std::fs::set_permissions(dir.join("wrong"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    chmod(&dir.join("wrong"), 0o600);
     let o = bedside(dir, &["token", "list"]);
     let l = String::from_utf8_lossy(&o.stdout);
     assert!(l.contains("laptop") && l.contains("phone") && !l.contains(key_line.split(' ').nth(1).unwrap().trim()), "list shows no secrets: {l}");
 
     let _d = start_daemon(dir, &sock);
-    wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok() && sock.exists(), 20);
+    // Windows: the local address is a named pipe, not a file; the daemon
+    // opens it before its TCP ports
+    wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok() && (cfg!(windows) || sock.exists()), 20);
     // a few samples for export and summary
     std::thread::sleep(Duration::from_secs(4));
 
@@ -239,7 +261,7 @@ fn optional_mode_serves_old_and_new_clients() {
     .unwrap();
     let o = bedside(dir, &["token", "add", "laptop"]);
     std::fs::write(dir.join("key"), &o.stdout).unwrap();
-    std::fs::set_permissions(dir.join("key"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    chmod(&dir.join("key"), 0o600);
     let _d = start_daemon(dir, &sock);
     wait_for("the daemon's TCP port", || TcpStream::connect(&addr).is_ok(), 20);
     std::thread::sleep(Duration::from_secs(3));
@@ -259,14 +281,15 @@ fn optional_mode_serves_old_and_new_clients() {
 }
 
 #[test]
+#[cfg(unix)]
 fn a_tokens_file_others_can_read_stops_the_daemon() {
     let s = scratch("authperm");
     let dir = &s.0;
     let tokens = dir.join("tokens");
     std::fs::write(dir.join("config.toml"), format!("[api]\nlisten = [\"127.0.0.1:{}\"]\ntokens = \"{}\"\n", free_port(), tokens.display())).unwrap();
     assert!(bedside(dir, &["token", "add", "laptop"]).status.success());
-    std::fs::set_permissions(&tokens, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let o = Command::new(BIN)
+    chmod(&tokens, 0o644);
+    let o = Command::new(bin())
         .args(["daemon", "--config", dir.join("config.toml").to_str().unwrap(), "--data", dir.join("data").to_str().unwrap()])
         .args(["--socket", dir.join("sock").to_str().unwrap()])
         .stdin(Stdio::null())

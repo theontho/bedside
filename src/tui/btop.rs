@@ -2960,8 +2960,8 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
             ("j  a  b", "jobs · agents · btop/classic view"),
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
             ("/  t  x", "proc filter · tree · collapse children"),
-            ("Enter  K", "proc detail+graph · SIGTERM (local only)"),
-            ("X", "proc signal menu: KILL HUP STOP CONT… · renice"),
+            ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
+            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP CONT… · renice" }),
             ("Space v u", "proc pause · reverse · lazy sort · % mem"),
             ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
             ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
@@ -3436,7 +3436,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::{Config, Host};
     use crate::proto::{Conn, Stream};
-    use std::os::unix::net::UnixStream;
+    use crate::sys::LocalStream;
 
     #[test]
     fn plan_boxes_tile_the_screen_at_every_size() {
@@ -4052,8 +4052,8 @@ pub(crate) mod tests {
     }
 
     fn dummy_conn() -> Conn {
-        let (a, _b) = UnixStream::pair().unwrap();
-        Conn::new(Stream::Unix(a))
+        let (a, _b) = LocalStream::pair().unwrap();
+        Conn::new(Stream::Local(a))
     }
 
     #[test]

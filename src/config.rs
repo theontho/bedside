@@ -153,7 +153,23 @@ fn expand(p: &str) -> String {
 fn config_dir() -> String {
     match sys::getenv("XDG_CONFIG_HOME") {
         Some(x) => format!("{x}/{APP}"),
+        // Windows: %APPDATA%\bedside
+        None if sys::IS_WINDOWS && sys::getenv("APPDATA").is_some() => format!("{}\\{APP}", sys::getenv("APPDATA").unwrap_or_default()),
         None => format!("{}/.config/{APP}", sys::home()),
+    }
+}
+
+/// Windows: %LOCALAPPDATA% (where state lives there, as agent-coord's).
+fn local_appdata() -> Option<String> {
+    if sys::IS_WINDOWS { sys::getenv("LOCALAPPDATA") } else { None }
+}
+
+/// Where state lives: $XDG_STATE_HOME, else %LOCALAPPDATA% on Windows and
+/// ~/.local/state elsewhere.
+pub fn state_home() -> PathBuf {
+    match sys::getenv("XDG_STATE_HOME").or_else(local_appdata) {
+        Some(x) => PathBuf::from(x),
+        None => PathBuf::from(format!("{}/.local/state", sys::home())),
     }
 }
 
@@ -161,7 +177,14 @@ pub fn default_path() -> PathBuf {
     PathBuf::from(format!("{}/config.toml", config_dir()))
 }
 
+/// The daemon's local address: a Unix socket, or on Windows a named pipe
+/// per user (`\\.\pipe\bedside-<SID>`).
 pub fn default_socket(data_dir: &std::path::Path) -> String {
+    #[cfg(windows)]
+    let _ = data_dir;
+    #[cfg(windows)]
+    return crate::win::pipe::default_name();
+    #[cfg(unix)]
     match sys::getenv("XDG_RUNTIME_DIR") {
         Some(x) => format!("{x}/{APP}.sock"),
         None => data_dir.join("sock").to_string_lossy().into_owned(),
@@ -207,18 +230,17 @@ pub fn finish(cfg: &mut Config) {
     if cfg.data_dir.as_os_str().is_empty() {
         cfg.data_dir = match sys::getenv("XDG_STATE_HOME") {
             Some(x) => PathBuf::from(format!("{x}/{APP}")),
-            None => PathBuf::from(format!("{}/.local/state/{APP}", sys::home())),
+            None => state_home().join(APP),
         };
     }
     if cfg.socket.is_empty() {
         cfg.socket = default_socket(&cfg.data_dir);
     }
     if cfg.agent_coord_dir.as_os_str().is_empty() {
-        cfg.agent_coord_dir = PathBuf::from(format!("{}/.local/state/agent-coord", sys::home()));
+        cfg.agent_coord_dir = if sys::IS_WINDOWS { state_home().join("agent-coord") } else { PathBuf::from(format!("{}/.local/state/agent-coord", sys::home())) };
     }
     if cfg.cgroup_root.as_os_str().is_empty() {
-        // SAFETY: getuid cannot fail.
-        let uid = unsafe { libc::getuid() };
+        let uid = sys::uid();
         cfg.cgroup_root = PathBuf::from(format!("/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service"));
     }
     if cfg.tokens.as_os_str().is_empty() {
@@ -520,7 +542,8 @@ url = "http://192.0.2.10"
     fn config_read_errors_use_zig_names() {
         let e = load(Some("/nonexistent/bedside/config.toml")).err().unwrap();
         assert_eq!(e.to_string(), "NotFound");
-        let e = load(Some("/")).err().unwrap();
-        assert_eq!(e.to_string(), "Sys");
+        // a directory (Windows refuses to open one: Access)
+        #[cfg(unix)]
+        assert_eq!(load(Some("/")).err().unwrap().to_string(), "Sys");
     }
 }
