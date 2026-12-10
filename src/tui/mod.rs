@@ -1807,6 +1807,11 @@ impl<'c> State<'c> {
             11 => o.update_ms = btheme::next_update_ms(o.update_ms),
             12 => btheme::next_preset(),
             13 => o.proc_per_core = !o.proc_per_core,
+            14 => {
+                btheme::set_follow(!btheme::following());
+                self.persist_btop_opts();
+                return;
+            }
             _ => return,
         }
         btheme::set_opts(o);
@@ -3433,7 +3438,13 @@ impl App<'_> {
         let mut kb = [0u8; input::READ_MAX];
         let mut pfds: Vec<crate::sys::PollFd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
         let mut next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
+        let mut next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
+            // follow_btop: a theme switch (Omarchy's) or an edit to btop.conf
+            if sys::mono_ns() >= next_btop_poll_ns {
+                next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
+                dirty |= btheme::poll_btop();
+            }
             // auto theme: ask a terminal that answered before again now and
             // then, since not every one reports a change by itself
             if sys::mono_ns() >= next_bg_query_ns {
@@ -3773,6 +3784,9 @@ fn os_dark() -> Option<bool> {
 
 /// How often the auto theme re-asks the terminal for its colour scheme.
 const BG_QUERY_NS: u64 = 5_000_000_000;
+
+/// How often `follow_btop` looks at btop's config and theme for changes.
+const BTOP_POLL_NS: u64 = 2_000_000_000;
 
 /// Zoom levels `--zoom` accepts (0 = live .. 4 = 1 month).
 pub const ZOOM_LEVELS: usize = Mode::ALL.len();
