@@ -38,7 +38,6 @@ cat >"$out/homebrew/Formula/bedside.rb" <<EOF
 class Bedside < Formula
   desc "$desc"
   homepage "$homepage"
-  version "$version"
   license "MIT"
 
   on_macos do
