@@ -50,7 +50,7 @@ jobs:
             v=${tag#v}
             gh release download "$tag" -D "$assets" -p "bedside_${v}_*.deb" 2> /dev/null || continue
             gh release download "$tag" -D "$assets" -p "bedside-$v-*.rpm" -p "bedside-$v-*-unknown-linux-gnu.tar.gz"
-            gh release download "$tag" -D "$assets" -p SHA256SUMS -O "$assets/SHA256SUMS-$v"
+            gh release download "$tag" -p SHA256SUMS -O "$assets/SHA256SUMS-$v"
           done
           ls -l "$assets"
           packaging/repos.sh "$assets" site
