@@ -1006,6 +1006,14 @@ pub(crate) struct State<'c> {
     cached_at: i64,
     /// A connection attempt is in progress (painted as "connecting to …").
     connecting: bool,
+    /// After a switch to a host with nothing cached: frames are drawn but
+    /// not shown until the screen is complete or this time (monotonic ns)
+    /// passes, so a host that answers within `SETTLE_NS` shows no
+    /// "connecting"/"loading" frame and no box layout that then changes.
+    settle_until_ns: u64,
+    /// The boxes the screen showed before switching to a host whose own are
+    /// not known yet: the placeholder keeps them instead of a bare layout.
+    layout_hint: Option<btop::Opts>,
     connect_ns: u64,
     // automatic reconnection: when the daemon connection drops, goes silent
     // or cannot be made, retry with backoff (1 s doubling to 10 s); while the
@@ -1125,6 +1133,8 @@ impl<'c> State<'c> {
             have_data: false,
             cached_at: 0,
             connecting: false,
+            settle_until_ns: 0,
+            layout_hint: None,
             connect_ns: 0,
             reconnect_at_ns: 0,
             backoff_ms: 0,
@@ -1224,6 +1234,7 @@ impl<'c> State<'c> {
     /// Nothing of the previous host stays on screen. Returns the restored
     /// snapshot's time, if any.
     fn switch_state(&mut self) -> Option<i64> {
+        let shown = self.info.get("host").is_some().then(|| self.box_opts(self.has_power()));
         self.save_host();
         self.jobs.reset();
         self.agents.reset();
@@ -1247,6 +1258,10 @@ impl<'c> State<'c> {
         self.z_dirty = true;
         self.have_data = since.is_some();
         self.connect_ns = sys::mono_ns();
+        if since.is_none() {
+            self.layout_hint = shown.or(self.layout_hint);
+        }
+        self.settle_until_ns = if since.is_none() { self.connect_ns + SETTLE_NS } else { 0 };
         self.slow_painted = false;
         self.status.clear();
         since
@@ -1423,6 +1438,35 @@ impl<'c> State<'c> {
             sensors: panels::supports_sensors(&self.info),
             show: self.panel_show,
         }
+    }
+
+    /// The boxes a placeholder ("connecting", "loading") is drawn with: the
+    /// host's own once its info is known, else those shown before the
+    /// switch, so the layout does not change when the data arrives.
+    fn loading_layout(&self) -> btop::Opts {
+        if self.info.get("host").is_some() {
+            return self.box_opts(self.has_power());
+        }
+        let mut o = self.layout_hint.unwrap_or_default();
+        o.show = self.panel_show;
+        o
+    }
+
+    /// Whether the frame just drawn is complete: data, and the process and
+    /// sensor rows of the boxes it shows; or a failure to report.
+    fn settled(&self) -> bool {
+        if self.local.is_some() || self.conn.is_none() && !self.connecting {
+            return true;
+        }
+        self.have_data && (!self.pv.want_procs || self.pv.have_procs) && (!self.pv.want_sensors || self.pv.have_sensors)
+    }
+
+    /// Frames are being held back after a switch (see `settle_until_ns`).
+    fn settling(&mut self) -> bool {
+        if self.settle_until_ns != 0 && (sys::mono_ns() >= self.settle_until_ns || self.settled()) {
+            self.settle_until_ns = 0;
+        }
+        self.settle_until_ns != 0
     }
 
     /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least
@@ -3386,7 +3430,8 @@ fn pfd(fd: crate::sys::RawFd) -> crate::sys::PollFd {
 }
 
 impl App<'_> {
-    /// Draw and flush now (connect progress, before the event loop runs).
+    /// Draw and flush now (connect progress, before the event loop runs),
+    /// unless frames are held back after a switch.
     fn paint_now(&mut self) {
         if !self.st.tty {
             return;
@@ -3396,11 +3441,13 @@ impl App<'_> {
             self.scr.resize(w, h);
         }
         self.st.draw(&mut self.scr);
-        self.bytes_out += self.scr.flush(&mut io::stdout()) as u64;
+        if !self.st.settling() {
+            self.bytes_out += self.scr.flush(&mut io::stdout()) as u64;
+        }
     }
 
-    /// (Re)connect the current host, painting "connecting to …" while the
-    /// connection is made.
+    /// (Re)connect the current host, painting "connecting to …" when the
+    /// connection takes longer than `SETTLE_NS`.
     fn connect_host(&mut self) {
         if !self.st.tty {
             return self.st.connect_host();
@@ -3409,15 +3456,26 @@ impl App<'_> {
         let retry = self.st.is_retry();
         let since = self.st.switch_state();
         self.st.connecting = true;
-        self.paint_now();
         let (addr, token) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone());
         self.st.auth_err = None;
-        let res = crate::auth::open(&addr, &token, 3000);
+        // connect on a thread so a slow host can be painted as connecting
+        // once SETTLE_NS has passed; a fast one never is
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::auth::open(&addr, &token, 3000));
+        });
+        let wait = std::time::Duration::from_nanos(self.st.settle_until_ns.saturating_sub(sys::mono_ns()));
+        let res = match rx.recv_timeout(wait) {
+            Ok(r) => r,
+            Err(_) => {
+                self.paint_now();
+                rx.recv().unwrap_or(Err(ConnError::Closed))
+            }
+        };
         self.st.connecting = false;
         match res {
             Ok(cn) => {
                 self.st.connected(cn, retry);
-                self.paint_now();
                 self.st.prefill(since);
                 self.st.apply_pend_live();
             }
@@ -3516,10 +3574,13 @@ impl App<'_> {
             }
             if dirty {
                 self.st.draw(&mut self.scr);
-                self.bytes_out += self.scr.flush(&mut stdout) as u64;
-                self.frames += 1;
-                last_draw_ns = sys::mono_ns();
-                held_ns = 0;
+                // drawn either way: the drawing decides what is asked for below
+                if !self.st.settling() {
+                    self.bytes_out += self.scr.flush(&mut stdout) as u64;
+                    self.frames += 1;
+                    last_draw_ns = sys::mono_ns();
+                    held_ns = 0;
+                }
                 dirty = false;
             }
             // ask for what the frame just drawn shows (the drawing decides
@@ -3571,6 +3632,9 @@ impl App<'_> {
             if held_ns != 0 {
                 timeout = timeout.min((held_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
             }
+            if self.st.settle_until_ns != 0 {
+                timeout = timeout.min((self.st.settle_until_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+            }
             // a held lone ESC is a typed Escape once no sequence follows:
             // wake for it instead of waiting for the next key
             if self.st.key_pend.len() == 1 {
@@ -3582,6 +3646,10 @@ impl App<'_> {
                 dirty = true;
             }
             if held_ns != 0 && sys::mono_ns() >= held_ns {
+                dirty = true;
+            }
+            // held back after a switch: show what there is once the wait ends
+            if self.st.settle_until_ns != 0 && sys::mono_ns() >= self.st.settle_until_ns {
                 dirty = true;
             }
             let rev = |i: usize| pfds[i].revents;
@@ -3828,6 +3896,10 @@ const BG_QUERY_NS: u64 = 5_000_000_000;
 
 /// How often `follow_btop` looks at btop's config and theme for changes.
 const BTOP_POLL_NS: u64 = 2_000_000_000;
+/// After a switch, how long frames wait for the host's data before an
+/// incomplete one ("connecting", "loading") is shown: a host that answers
+/// sooner goes straight from the previous screen to its full one.
+const SETTLE_NS: u64 = 100_000_000;
 
 /// Zoom levels `--zoom` accepts (0 = live .. 4 = 1 month).
 pub const ZOOM_LEVELS: usize = Mode::ALL.len();
