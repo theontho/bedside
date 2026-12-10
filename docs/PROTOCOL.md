@@ -365,7 +365,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `fs.<label>.dev` | `fs.nas.dev=sdb,sdc,sdd` | block devices (`d.<d>` series) under the filesystem: the disk of a partition, the slaves of a dm/md device, the member disks of a ZFS pool (Linux) |
 | `boot` | `1795946074` | boot time, Unix seconds (uptime = sample time − boot) |
 | `addr.<if>` | `addr.eth0=192.168.1.5` | first IPv4 address of the interface when the host description was made |
-| `rapl` | `helper` | how CPU package power is read: `direct`, `helper`, `helper-legacy` |
+| `rapl` | `helper` | how CPU package power is read: `direct`, `helper` |
 | `note.rapl` | text | why CPU power is unavailable |
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
@@ -491,10 +491,8 @@ else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 `bedside-rapl` (installed with `cap_dac_read_search`) talks over its stdin and
 stdout, one line each way:
 
-- at start it prints `<pkg_uj>\n`;
-- request `z\n` → `<pkg_uj> <core_uj> <pkg_max_uj> <core_max_uj>\n` (`-` for
-  an unavailable field);
-- any other line → `<pkg_uj>\n`;
+- each request line (bedside sends `z\n`) → `<pkg_uj> <core_uj> <pkg_max_uj>
+  <core_max_uj>\n`, `-` for an unavailable field;
 - it exits at EOF.
 
 Counters are the raw `energy_uj` values of `intel-rapl:0` and `intel-rapl:0:0`
