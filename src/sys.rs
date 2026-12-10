@@ -284,13 +284,6 @@ pub fn fsync(f: &File) -> io::Result<()> {
     f.sync_all()
 }
 
-/// fsync a file by name. Windows flushes only through a handle with write
-/// access (FlushFileBuffers), so the file is opened for writing there.
-pub fn fsync_path(p: impl AsRef<Path>) -> io::Result<()> {
-    let f = if IS_WINDOWS { OpenOptions::new().write(true).open(p)? } else { File::open(p)? };
-    fsync(&f)
-}
-
 #[cfg(unix)]
 pub fn fsync(f: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -1093,7 +1086,6 @@ mod tests {
         drop(f);
         write_atomic(&d, "b", b"y").unwrap();
         write_atomic(&d, "b", b"z").unwrap();
-        fsync_path(d.join("b")).unwrap();
         assert_eq!(fs::read(d.join("b")).unwrap(), b"z");
         let _ = fs::remove_dir_all(&d);
     }

@@ -9,7 +9,6 @@ mod config;
 mod daemon;
 mod db;
 mod energy;
-mod import;
 // the job tracker runs on Linux only (cgroup v2); elsewhere it is compiled for tests
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod jobs;
@@ -57,7 +56,6 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
        bedside fsck                                       verify stored chunks
        bedside token add NAME | list | revoke NAME        API client tokens ([api] tokens)
        bedside import-btop [--from PATH] [--theme NAME]   import btop.conf + theme into config.toml
-       bedside import-host-telemetry DIR                  import host-telemetry archives
        bedside service enable | disable | status | helper-plist [--dry-run]
                                                        run the daemon as a user service (opt-in)
        bedside macos-helper [--socket PATH] [--gid GID] optional read-only root helper (macOS)
@@ -288,13 +286,6 @@ fn main() {
             args.opt("--metrics"),
             args.flag("--wall"),
         ),
-        "import-host-telemetry" => match pos.get(1) {
-            Some(d) => import::run(&cfg, d),
-            None => {
-                elog!("usage: bedside import-host-telemetry DIR [--data DIR]");
-                exit(2);
-            }
-        },
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),
         "bench-sample" => status::bench_sample(&args),
         "bench-jobs" => status::bench_jobs(&cfg, &args),
@@ -330,8 +321,8 @@ mod tests {
     fn the_command_is_found_after_options() {
         assert_eq!(split_args(&v(&["--data", "D", "daemon"])).unwrap(), v(&["daemon"]));
         assert_eq!(split_args(&v(&["--config=X", "status"])).unwrap(), v(&["status"]));
-        assert_eq!(split_args(&v(&["import-host-telemetry", "--data", "D", "DIR"])).unwrap(), v(&["import-host-telemetry", "DIR"]));
-        assert_eq!(split_args(&v(&["--data", "D", "import-host-telemetry", "DIR"])).unwrap(), v(&["import-host-telemetry", "DIR"]));
+        assert_eq!(split_args(&v(&["recode", "--data", "D", "IN", "OUT"])).unwrap(), v(&["recode", "IN", "OUT"]));
+        assert_eq!(split_args(&v(&["--data", "D", "chunk-stats", "F"])).unwrap(), v(&["chunk-stats", "F"]));
         assert!(split_args(&v(&["--dump", "80x24", "--host", "h"])).unwrap().is_empty());
         assert_eq!(split_args(&v(&["status", "--nope"])), Err(1));
     }

@@ -14,7 +14,7 @@ Its only dependency is `libc`. It has three parts:
   classic view, a fleet view, process and sensors boxes, history zoom
   (live/1h/1d/1w/1mo) with scrollback, a per-job view, and a power and cost
   line.
-- **`bedside show | tail | summary | jobs | agents | export | status | fsck | import-host-telemetry`**
+- **`bedside show | tail | summary | jobs | agents | export | status | fsck`**
   report on the stored data; `bedside service enable` runs the daemon as a
   user service.
 
@@ -253,8 +253,7 @@ Dependencies:
 
 - `libc`, for system calls.
 
-Everything else is written by hand, including CRC32, the xz/LZMA2 decoder
-for `import-host-telemetry`, JSON, the terminal UI, the plug's HTTP client
+Everything else is written by hand, including CRC32, JSON, the terminal UI, the plug's HTTP client
 and the macOS framework bindings. [docs/DEV-NOTES.md](docs/DEV-NOTES.md)
 explains why.
 
@@ -370,7 +369,6 @@ bedside agents --live [--json] [--privacy 1]  running coding-agent sessions
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 bedside fsck                                  verify every chunk (CRC and decode)
 bedside import-btop [--from PATH] [--theme T] import btop.conf + theme into config.toml
-bedside import-host-telemetry DIR             import the older Python collector's archives
 bedside service enable | disable | status | helper-plist
                                              the daemon as a user service (opt-in)
 bedside macos-helper [--socket P] [--gid G]   optional read-only root helper (macOS)

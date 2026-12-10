@@ -410,7 +410,7 @@ Names are dot-separated; `<d>` is a block device, `<if>` a network interface,
 | `arc.size` | MiB | 1 | ZFS ARC; `arc.hit` % |
 | `d.<d>.r`, `d.<d>.w` | KiB/s | 1 | 2 significant digits |
 | `d.<d>.u` | % | 1 | busy time |
-| `d.<d>.io` | KiB/s | 1 | reads and writes together; only in data imported from host-telemetry on macOS |
+| `d.<d>.io` | KiB/s | 1 | reads and writes together; only in data imported from host-telemetry on macOS (see below) |
 | `n.<if>.rx`, `n.<if>.tx` | KiB/s | 1 | 2 significant digits; physical interfaces plus Tailscale and WireGuard (Linux), Wi-Fi/Ethernet/Tailscale (macOS); loopback, veth, docker and bridges are skipped |
 | `n.<if>.rxtot`, `n.<if>.txtot` | MiB | 1 | bytes received / sent since the interface came up (normally boot) |
 | `t.cpu`, `t.nvmeN`, `t.<d>`, `t.agpu`, `t.ssd`, `t.batt` | °C | 1 | |
@@ -462,8 +462,9 @@ once it has done I/O. Disk images are skipped.
 
 ### host-telemetry names
 
-`bedside import-host-telemetry` maps the older collector's columns to these
-series (each keeps its scale unless shown):
+Data directories that once imported the older host-telemetry collector's
+archives (bedside 0.2 had an importer) hold its columns under these series
+names (each keeps its scale unless shown):
 
 | host-telemetry | bedside |
 |----------------|--------|
