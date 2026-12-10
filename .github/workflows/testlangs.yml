@@ -2,21 +2,19 @@ name: testlangs
 
 # The frozen comparison ports under testlangs/ (Zig, the former reference,
 # and nine others). They get no new features, but they must keep building and
-# passing their own unit tests. This runs only when they or the shared spec
-# change.
+# passing their own unit tests. They are independent of bedside (its docs/
+# describe bedside, which has moved on), so this runs only when they or this
+# workflow change: on pull requests, and on pushes to main.
 
 on:
   push:
+    branches: [main]
     paths:
       - "testlangs/**"
-      - "docs/FORMAT.md"
-      - "docs/PROTOCOL.md"
       - ".github/workflows/testlangs.yml"
   pull_request:
     paths:
       - "testlangs/**"
-      - "docs/FORMAT.md"
-      - "docs/PROTOCOL.md"
       - ".github/workflows/testlangs.yml"
   workflow_dispatch:
 
