@@ -617,7 +617,7 @@ fn drain(h: &mut FHost) {
                     push_hist(h);
                 }
             }
-            resp::RESULT => on_result(h, &p),
+            resp::RESULT | resp::COMPACT => on_result(h, ty, &p),
             resp::PROCS => h.on_top(&p),
             resp::INFO => {
                 h.info.set(&p);
@@ -650,8 +650,8 @@ fn prefill(h: &mut FHost) {
     }
 }
 
-fn on_result(h: &mut FHost, payload: &[u8]) {
-    let Ok(r) = proto::decode_result(payload) else { return };
+fn on_result(h: &mut FHost, ty: u8, payload: &[u8]) {
+    let Ok(r) = proto::decode_any(ty, payload) else { return };
     let gpu_u: Vec<String> = gpus_of(&h.info).map(|g| format!("{}.u", g.prefix)).collect();
     h.h_cpu.clear();
     h.h_ram.clear();
