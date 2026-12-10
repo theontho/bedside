@@ -31,8 +31,6 @@ pub const INTERVAL: u32 = 2;
 
 /// Job tracking is off in the daemon's config.
 pub const MSG_OFF: &str = "job tracking is off on this host (jobs = false in its bedside config)";
-/// The daemon predates job tracking on this OS (no `jobs` info key).
-pub const MSG_OLD: &str = "this host's bedside daemon does not track agent-coord jobs (an older version)";
 /// No agent-coord state on the host: agent-coord is optional.
 pub const MSG_NO_AGENT_COORD: &str = "agent-coord not found on this host (no state.json): no jobs to track";
 

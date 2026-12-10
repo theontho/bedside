@@ -223,16 +223,14 @@ pub(crate) fn mem_press_word(level: Option<f64>) -> Option<&'static str> {
 }
 
 /// macOS memory pressure label for the TUI memory box: percentage from
-/// `mem.press.pct` plus the band word when warn/critical, or the band word
-/// alone on older daemons. Returns `(label, warn_style)`.
+/// `mem.press.pct` plus the band word when warn/critical. Returns
+/// `(label, warn_style)`.
 pub(crate) fn mem_press_label(pct: Option<f64>, level: Option<f64>) -> Option<(SBuf<32>, bool)> {
-    let word = mem_press_word(level);
-    match (pct, word) {
-        (Some(p), Some(w)) => Some((sf!(32, "{p:.0}% {w}", p = zf(p)), true)),
-        (Some(p), None) => Some((sf!(32, "{p:.0}%", p = zf(p)), p >= 50.0)),
-        (None, Some(w)) => Some((sf!(32, "{w}"), true)),
-        (None, None) => None,
-    }
+    let p = pct?;
+    Some(match mem_press_word(level) {
+        Some(w) => (sf!(32, "{p:.0}% {w}", p = zf(p)), true),
+        None => (sf!(32, "{p:.0}%", p = zf(p)), p >= 50.0),
+    })
 }
 
 pub(crate) fn watts_str(w: f64) -> SBuf<16> {
@@ -2850,12 +2848,10 @@ impl State<'_> {
                 self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
                 b'a'
             } else {
-                // the daemon advertises job tracking with jobs=1 (Linux and
-                // macOS); only judge once the host's info has arrived
-                // (jobs=0: off in its config)
-                let jv = self.info.get("jobs");
-                self.jobs.off = jv == Some("0");
-                let tracked = self.info.get("host").map(|_| jv == Some("1"));
+                // the daemon advertises job tracking with jobs=1, jobs=0 when
+                // it is off in its config; only judge once the host's info
+                // has arrived
+                let tracked = self.info.get("host").map(|_| self.info.get("jobs") == Some("1"));
                 let macos = self.info.get("os") == Some("macos");
                 let cur = self.info.get("currency").unwrap_or("$");
                 self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
@@ -4160,7 +4156,7 @@ mod tests {
         assert_eq!(mem_press_label(Some(55.0), Some(1.0)).map(|(s, w)| (s.to_string(), w)), Some(("55%".into(), true)));
         assert_eq!(mem_press_label(Some(68.0), Some(2.0)).map(|(s, w)| (s.to_string(), w)), Some(("68% warn".into(), true)));
         assert_eq!(mem_press_label(Some(91.0), Some(4.0)).map(|(s, w)| (s.to_string(), w)), Some(("91% critical".into(), true)));
-        assert_eq!(mem_press_label(None, Some(2.0)).map(|(s, w)| (s.to_string(), w)), Some(("warn".into(), true)));
+        assert!(mem_press_label(None, Some(2.0)).is_none());
     }
 
     #[test]

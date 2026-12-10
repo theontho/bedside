@@ -228,7 +228,7 @@ impl View {
     }
 
     /// `supported`: None while the host's info is unknown, Some(false) when
-    /// its daemon does not answer `g`.
+    /// its daemon does not track agents (no `agents=` key: `agents = false`).
     pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, supported: Option<bool>, zm: &Zoom<'_>) {
         let w = s.w;
         if w == 0 || s.h == 0 {
@@ -240,7 +240,7 @@ impl View {
         } else if supported.is_none() || (supported == Some(true) && !self.have) {
             Some("loading…")
         } else if supported == Some(false) {
-            Some("this daemon does not track coding agents (an older version, or agents = false)")
+            Some(crate::agents::MSG_OFF)
         } else {
             None
         };
@@ -375,9 +375,6 @@ impl View {
                         draw_spark_row(s, x + 1, y, *cw, kz, Style::fg(Color::Cyan));
                     } else if !r.spark.is_empty() {
                         draw_spark_row(s, x + 1, y, *cw, &r.spark, Style::fg(Color::Cyan));
-                    } else if r.tok_min > 0.0 {
-                        // older daemon without per-session spark: light up the last cell
-                        s.put(x + *cw, y, BLOCKS[4], Style::fg(Color::Cyan));
                     }
                     x += cw + 1;
                     continue;
@@ -527,7 +524,7 @@ mod tests {
         let mut s = Screen::default();
         s.resize(90, 6);
         View::default().draw(&mut s, "h", true, Some(false), &Zoom::default());
-        assert!(row(&s, 2).contains("does not track coding agents"));
+        assert!(row(&s, 2).contains("agent tracking is off on this host"));
         s.clear();
         View::default().draw(&mut s, "h", false, None, &Zoom::default());
         assert!(row(&s, 2).contains("need a daemon"));
