@@ -35,7 +35,7 @@ unsafe extern "C" {
 }
 
 fn scratch(tag: &str) -> Scratch {
-    let d = std::env::temp_dir().join(format!("vitals-it-{tag}-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("bedside-it-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     Scratch(d)

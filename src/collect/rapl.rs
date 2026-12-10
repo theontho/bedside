@@ -1,5 +1,5 @@
 //! RAPL energy counters (CPU package and cores): read directly from powercap
-//! when readable, else through the `vitals-rapl` helper (docs/PROTOCOL.md,
+//! when readable, else through the `bedside-rapl` helper (docs/PROTOCOL.md,
 //! "RAPL helper"), which is installed separately with cap_dac_read_search.
 use super::parse::{fields, parse_u64};
 use std::fs::File;
@@ -155,9 +155,9 @@ impl Rapl {
         if let Ok(exe) = std::fs::read_link("/proc/self/exe")
             && let Some(dir) = exe.parent()
         {
-            paths.push(dir.join("vitals-rapl"));
+            paths.push(dir.join("bedside-rapl"));
         }
-        paths.push(PathBuf::from("/usr/local/bin/vitals-rapl"));
+        paths.push(PathBuf::from("/usr/local/bin/bedside-rapl"));
         for p in paths {
             use std::os::unix::fs::PermissionsExt;
             let executable = std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
@@ -168,7 +168,7 @@ impl Rapl {
                 return;
             }
         }
-        self.problem = "RAPL is root-only; install vitals-rapl with cap_dac_read_search (see README)";
+        self.problem = "RAPL is root-only; install bedside-rapl with cap_dac_read_search (see README)";
     }
 
     fn try_helper(&mut self, path: &Path) -> bool {
@@ -202,7 +202,7 @@ impl Rapl {
                         h.stop();
                     }
                     self.mode = Mode::None;
-                    self.problem = "vitals-rapl helper stopped answering";
+                    self.problem = "bedside-rapl helper stopped answering";
                     return out;
                 };
                 let mut f = fields(&resp);
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn helper_protocol_and_clean_shutdown() {
-        let dir = std::env::temp_dir().join(format!("vitals-rapl-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bedside-rapl-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let script = write_script(
