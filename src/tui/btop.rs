@@ -4059,6 +4059,31 @@ pub(crate) mod tests {
         assert!(screen_has(&s, "still waiting for data from local"));
     }
 
+    /// Back on a cached host, its process list and sensors show at once
+    /// instead of "loading" until the next answers; another host never
+    /// shows them.
+    #[test]
+    fn host_switch_keeps_each_hosts_processes_and_sensors() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        st.hosts.push(Host { name: "nas".into(), addr: "/nonexistent".into(), token: String::new() });
+        st.loaded = Some(0);
+        st.pv.on_procs(b"sort=mem\nkeys=cpu,mem\nprocs=2\nwindow=2.00\n\n7\troot\t1.5\t4096\t-\t-\t-\t-\t-\tinit\t/sbin/init\n");
+        st.pv.on_sensors(b"t=1\n\nfans\tFan 1\trpm\t1200\t5000\n");
+        assert!(st.pv.have_procs && st.pv.have_sensors);
+        st.host_i = 1;
+        assert!(st.switch_state().is_none());
+        assert!(!st.pv.have_procs && st.pv.rows.is_empty() && st.pv.ents.is_empty());
+        st.loaded = Some(1);
+        st.host_i = 0;
+        assert!(st.switch_state().is_some());
+        assert!(st.pv.have_procs && st.pv.have_sensors);
+        assert_eq!(st.pv.rows[0].pid, 7);
+        assert_eq!(st.pv.ents.len(), 1);
+        // and fresh answers are asked for at once
+        assert_eq!((st.pv.p_req_ns, st.pv.s_req_ns), (0, 0));
+    }
+
     #[test]
     fn host_switch_a_b_a_never_shows_a_under_b() {
         let cfg = Config::default();

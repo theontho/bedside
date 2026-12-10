@@ -941,6 +941,7 @@ struct HostCache {
     h_tx: Hist,
     jobs: Vec<u8>,
     agents: Vec<u8>,
+    panels: panels::PanelData,
 }
 
 /// Everything but the screen, so drawing can borrow state and screen apart.
@@ -1185,6 +1186,7 @@ impl<'c> State<'c> {
             h_tx: self.h_tx.clone(),
             jobs: std::mem::take(&mut self.jobs.raw),
             agents: std::mem::take(&mut self.agents.raw),
+            panels: self.pv.take_data(),
         }));
     }
 
@@ -1213,6 +1215,7 @@ impl<'c> State<'c> {
         if !hc.agents.is_empty() {
             self.agents.restore(&hc.agents, hc.saved);
         }
+        self.pv.restore_data(hc.panels);
         Some(hc.saved)
     }
 
