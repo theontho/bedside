@@ -252,7 +252,9 @@ pub struct Mac {
     sc_tried: bool,
     sc: Option<d::Sc>,
     // fans (SMC F<n>Ac) and battery power, every 10 s
-    fan_info: Vec<[u32; 2]>,
+    /// (SMC F<n>Ac key, its key info) for each fan kept: n is the SMC index,
+    /// which differs from the position once a fan is skipped
+    fan_info: Vec<(u32, [u32; 2])>,
     fan_ids: Vec<u32>,
     fan_max: Vec<Option<f64>>,
     fan_last: Vec<Option<f64>>,
@@ -1077,7 +1079,7 @@ impl Mac {
                 continue;
             }
             let k = self.fan_ids.len();
-            self.fan_info.push(inf);
+            self.fan_info.push((key, inf));
             self.fan_ids.push(reg.add(&format!("fan.{k}"), 1));
             let mk = fan_key(i, b"Mx");
             self.fan_max.push(sm.key_info(mk).and_then(|li| sm.read_value(mk, li)));
@@ -1088,8 +1090,8 @@ impl Mac {
     fn read_fans(&mut self) {
         let Some(sm) = &self.smc else { return };
         for k in 0..self.fan_ids.len() {
-            let key = fan_key(k, b"Ac");
-            self.fan_last[k] = sm.read_value(key, self.fan_info[k]).filter(|x| (0.0..30000.0).contains(x));
+            let (key, inf) = self.fan_info[k];
+            self.fan_last[k] = sm.read_value(key, inf).filter(|x| (0.0..30000.0).contains(x));
         }
     }
 
