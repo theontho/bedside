@@ -746,17 +746,6 @@ pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> isize {
     unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) }
 }
 
-#[cfg(unix)]
-/// (user+system CPU microseconds, max RSS KiB) of this process.
-pub fn rusage() -> (i64, i64) {
-    // SAFETY: getrusage fills a zeroed rusage.
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    let us = (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) as i64 * 1_000_000 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as i64;
-    let rss = if cfg!(target_os = "macos") { ru.ru_maxrss as i64 / 1024 } else { ru.ru_maxrss as i64 };
-    (us, rss)
-}
-
 // ---------------------------------------------------------------- Windows
 
 #[cfg(windows)]
@@ -820,11 +809,6 @@ pub fn read_fd(fd: RawFd, buf: &mut [u8]) -> isize {
         Err(e) if e.kind() == io::ErrorKind::WouldBlock => -1,
         Err(_) => -1,
     }
-}
-
-#[cfg(windows)]
-pub fn rusage() -> (i64, i64) {
-    crate::win::rusage()
 }
 
 #[cfg(test)]

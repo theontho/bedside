@@ -152,6 +152,14 @@ unsafe extern "C" {
     pub fn notify_get_state(token: c_int, state: *mut u64) -> u32;
 }
 
+/// A process's name (empty when it is gone); `proc_name` works for every
+/// user's processes.
+pub fn name_of(pid: c_int, buf: &mut [u8; 64]) -> &[u8] {
+    // SAFETY: buf is writable for its length.
+    let k = unsafe { proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    &buf[..k.max(0) as usize]
+}
+
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     pub fn CFRelease(cf: CFTypeRef);

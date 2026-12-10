@@ -235,9 +235,7 @@ pub fn table() -> Vec<PInfo> {
         .iter()
         .map(|p| {
             let mut nb = [0u8; 64];
-            // SAFETY: nb is writable for its length.
-            let k = unsafe { d::proc_name(p.pid, nb.as_mut_ptr() as *mut libc::c_void, nb.len() as u32) };
-            let comm = if k > 0 { String::from_utf8_lossy(&nb[..k as usize]).into_owned() } else { String::new() };
+            let comm = String::from_utf8_lossy(d::name_of(p.pid, &mut nb)).into_owned();
             PInfo { pid: p.pid, ppid: p.ppid, start: p.start_us, comm, cpu_ns: None, rss: None }
         })
         .collect()

@@ -465,14 +465,7 @@ mod imp {
                 if pid <= 0 {
                     continue;
                 }
-                let mut nb = [0u8; 64];
-                // SAFETY: nb is writable for its length.
-                let k = unsafe { d::proc_name(pid, nb.as_mut_ptr() as *mut libc::c_void, nb.len() as u32) };
-                let mut name = if k > 0 {
-                    String::from_utf8_lossy(sys::utf8_prefix(&nb[..k as usize], 32)).into_owned()
-                } else {
-                    String::new()
-                };
+                let mut name = crate::appenergy::proc_name(pid);
                 let mut si = d::BsdShortInfo::default();
                 let sz = std::mem::size_of::<d::BsdShortInfo>() as i32;
                 // SAFETY: si is a proc_bsdshortinfo-sized buffer.
