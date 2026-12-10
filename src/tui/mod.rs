@@ -3009,9 +3009,9 @@ impl State<'_> {
         let m = self.mode.name();
         let mode = if self.offset > 0 { sf!(32, "{m} -{}h", self.offset.div_euclid(3600)) } else { sf!(32, "{m}") };
         let ivl = if btheme::opts().update_ms > 0 {
-            btheme::update_ms_label(btheme::opts().update_ms)
+            btheme::rate_label(btheme::opts().update_ms, self.interval_s)
         } else {
-            sf!(16, "{}s", self.interval_s)
+            sf!(32, "{}s", self.interval_s)
         };
         let btop_ = self.style == ViewStyle::Btop;
         let sync = match (btop_, self.net_sync) {
