@@ -252,7 +252,7 @@ def main():
     iv_s = get_daemon_interval(vitals)
     iv_ms = iv_s * 1000
     dpid = find_pid("vitals daemon")
-    rpid = find_pid("vitals-rapl")
+    rpid = find_pid("bedside-rapl") or find_pid("vitals-rapl")
     extra = {"daemon": dpid}
     if rpid:
         extra["rapl"] = rpid

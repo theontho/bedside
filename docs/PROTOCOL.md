@@ -486,9 +486,9 @@ Whole-machine power for cost figures is `p.wall` if present, else `p.sys`,
 else `(measured parts + baseline_watts) / psu_efficiency`, where parts are
 `p.apu`, or `p.cpu + p.gpu + p.ane + p.dram`, or `p.pkg + Σ gN.pw + Σ aN.pw`.
 
-## vitals-rapl helper protocol
+## bedside-rapl helper protocol
 
-`vitals-rapl` (installed with `cap_dac_read_search`) talks over its stdin and
+`bedside-rapl` (installed with `cap_dac_read_search`) talks over its stdin and
 stdout, one line each way:
 
 - at start it prints `<pkg_uj>\n`;

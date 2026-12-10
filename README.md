@@ -263,16 +263,19 @@ explains why.
 Since 2020 the RAPL energy counters are readable by root only. `bedside-rapl`
 is a tiny helper: it opens the counters, drops every capability, sets
 `no_new_privs` and then only answers "read the counter" requests over a pipe
-(protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md#vitals-rapl-helper-protocol)).
-The helper is built from the Zig sources in testlangs/zig (Zig 0.17.1),
-where it keeps its old name, `vitals-rapl`; install it once as
-`bedside-rapl`:
+(protocol in [docs/PROTOCOL.md](docs/PROTOCOL.md#bedside-rapl-helper-protocol)).
+It is part of bedside: `install.sh`, the release archives and the Linux
+packages install it next to `bedside`, which looks for it there and in
+`/usr/local/bin`. Give it its capability once (again after each update,
+since a capability belongs to the file):
 
 ```sh
-cd testlangs/zig && zig build -Drelease
-sudo install -m 0755 zig-out/bin/vitals-rapl /usr/local/bin/bedside-rapl
-sudo setcap cap_dac_read_search=ep /usr/local/bin/bedside-rapl
+sudo setcap cap_dac_read_search=ep "$(dirname "$(command -v bedside)")/bedside-rapl"
 ```
+
+It is not granted by default: the counters were made root-only because
+other users can learn about the machine's work from its power use, and the
+capability lets any user who can run the helper read them.
 
 The daemon looks for the helper next to its own binary, then in
 `/usr/local/bin`. Without the helper, power figures cover the GPUs only.

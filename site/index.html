@@ -134,10 +134,8 @@ sudo pacman -Sy bedside-bin</code></pre>
       <pre class="code-block"><code>./install.sh                  # cargo build --release, ~/.local/bin/bedside
 ./install.sh --service        # plus a systemd user unit or LaunchAgent
 
-# Optional: Linux RAPL CPU watts without running the daemon as root
-(cd testlangs/zig &amp;&amp; zig build -Drelease)
-sudo install -m 0755 testlangs/zig/zig-out/bin/vitals-rapl /usr/local/bin/bedside-rapl
-sudo setcap cap_dac_read_search=ep /usr/local/bin/bedside-rapl</code></pre>
+# Optional, Linux: CPU package watts through the bedside-rapl helper
+sudo setcap cap_dac_read_search=ep ~/.local/bin/bedside-rapl</code></pre>
     </div>
     <div>
       <h3>Everyday commands</h3>
