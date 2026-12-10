@@ -579,6 +579,19 @@ pub fn update_ms_label(ms: u32) -> super::SBuf<16> {
     }
 }
 
+/// The sample rate as the TUI gets it: the chosen `update_ms`, and the
+/// daemon's interval when that is slower (the TUI cannot draw new data
+/// faster than the daemon samples it).
+pub fn rate_label(ms: u32, interval_s: u32) -> super::SBuf<32> {
+    if ms == 0 {
+        super::sf!(32, "auto ({interval_s}s)")
+    } else if u64::from(ms) < u64::from(interval_s) * 1000 {
+        super::sf!(32, "{} (daemon {interval_s}s)", update_ms_label(ms))
+    } else {
+        super::sf!(32, "{}", update_ms_label(ms))
+    }
+}
+
 impl Default for Opts {
     fn default() -> Self {
         Opts {
@@ -1569,5 +1582,14 @@ mod tests {
         assert_eq!(o.follow_btop, Follow::On);
         apply_opt(&mut o, "follow_btop", "auto");
         assert_eq!(o.follow_btop, Follow::Auto);
+    }
+
+    #[test]
+    fn rate_label_names_a_slower_daemon() {
+        assert_eq!(&*rate_label(0, 2), "auto (2s)");
+        assert_eq!(&*rate_label(1000, 2), "1s (daemon 2s)");
+        assert_eq!(&*rate_label(500, 1), "0.5s (daemon 1s)");
+        assert_eq!(&*rate_label(2000, 2), "2s");
+        assert_eq!(&*rate_label(1000, 1), "1s");
     }
 }

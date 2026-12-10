@@ -2897,7 +2897,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     }
     let bo = btheme::opts();
     let onoff = |b: bool| if b { "on" } else { "off" };
-    let rate_lbl = btheme::update_ms_label(bo.update_ms);
+    let rate_lbl = btheme::rate_label(bo.update_ms, st.interval_s);
     let opts: [(&str, &str); HELP_OPT_COUNT] = [
         ("Graph symbol", bo.graph_symbol.as_str()),
         ("16-color TTY", onoff(bo.low_color)),
@@ -3265,7 +3265,7 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     let bo = btheme::opts();
     let onoff = |b: bool| if b { "on" } else { "off" };
     {
-        let rate_sub = if bo.update_ms == 0 { sf!(24, "auto ({}s)", st.interval_s) } else { sf!(24, "{}", btheme::update_ms_label(bo.update_ms)) };
+        let rate_sub = btheme::rate_label(bo.update_ms, st.interval_s);
         touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "SAMPLE RATE", Some(&rate_sub), if bo.update_ms > 0 { th.hi_fg } else { th.cpu_box }, title_st(), Some(Act::HelpOpt(11)));
         touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "GRAPH STYLE", Some(bo.graph_symbol.as_str()), th.mem_box, title_st(), Some(Act::HelpOpt(0)));
         y += row_h;
