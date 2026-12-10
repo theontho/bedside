@@ -1442,7 +1442,7 @@ impl Mac {
         for k in 0..self.fan_ids.len() {
             let _ = writeln!(out, "fan.{k}=Fan {}", k + 1);
             if let Some(x) = self.fan_max[k] {
-                let _ = writeln!(out, "fan.{k}.max={:.0}", crate::sys::zf(x));
+                let _ = writeln!(out, "fan.{k}.max={:.0}", x);
             }
         }
         if self.smc.is_some() || self.batt != 0 {

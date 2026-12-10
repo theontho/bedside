@@ -70,8 +70,6 @@ pub struct Config {
     pub tokens: PathBuf,
     /// btop view memory box: "merged" (stacked bar + stacked graph) or "split".
     pub mem_graphs: String,
-    /// Legacy key (kept parsed for backwards compatibility; use `[theme]` via `bedside import-btop`).
-    pub btop_theme: String,
     /// `[btop]` view options stored directly in bedside' config.toml.
     pub btop_opts: crate::tui::btheme::Opts,
     /// String-valued `[btop]` options (`net_iface`, `disks_filter`, `custom_cpu_name`).
@@ -124,7 +122,6 @@ impl Default for Config {
             auth: String::new(),
             tokens: PathBuf::new(),
             mem_graphs: "merged".into(),
-            btop_theme: String::new(),
             btop_opts: crate::tui::btheme::Opts::default(),
             btop_text: crate::tui::btheme::TextOpts::default(),
             theme_entries: Vec::new(),
@@ -199,31 +196,18 @@ pub fn load(path: Option<&str>) -> io::Result<Config> {
         Some(p) => p.to_string(),
         None => format!("{}/config.toml", config_dir()),
     };
-    // errors carry the name Zig prints ("bedside: config: NotFound")
+    // errors name the file: "PATH: No such file or directory", "PATH: line 3: ..."
     let text = match sys::read_file(&p, 1 << 20) {
         Ok(t) => String::from_utf8_lossy(&t).into_owned(),
         Err(e) if e.kind() == io::ErrorKind::NotFound && path.is_none() => String::new(),
-        Err(e) => return Err(io::Error::new(e.kind(), zig_error_name(&e))),
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{p}: {e}"))),
     };
     if let Err(m) = apply(&mut cfg, &text) {
-        if m.starts_with("config line") {
-            crate::elog!("{m}");
-        }
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "BadConfig"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{p}: {m}")));
     }
     finish(&mut cfg);
     cfg.config_path = PathBuf::from(&p);
     Ok(cfg)
-}
-
-/// The name of Zig's sys.Error for a failed read (testlangs/zig/src/sys.zig): NotFound,
-/// Access, or Sys for anything else (a directory, a file over the limit).
-fn zig_error_name(e: &io::Error) -> &'static str {
-    match e.kind() {
-        io::ErrorKind::NotFound => "NotFound",
-        io::ErrorKind::PermissionDenied => "Access",
-        _ => "Sys",
-    }
 }
 
 /// Fill in path defaults that depend on the environment.
@@ -359,7 +343,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
             continue;
         }
         let Some(eq) = line.find('=') else {
-            return Err(format!("config line {}: expected key = value", lineno + 1));
+            return Err(format!("line {}: expected key = value", lineno + 1));
         };
         let key = unquote(line[..eq].trim_matches(|c| c == ' ' || c == '\t'));
         let val_raw = line[eq + 1..].trim_matches(|c| c == ' ' || c == '\t');
@@ -380,7 +364,6 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 "style" => cfg.style = val.to_string(),
                 "mouse" => cfg.mouse = val != "false",
                 "mem_graphs" => cfg.mem_graphs = val.to_string(),
-                "btop_theme" => cfg.btop_theme = expand(val),
                 _ => {}
             },
             "retention" => {
@@ -405,14 +388,14 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 "proc_args" => cfg.proc_args = val.to_string(),
                 "auth" => {
                     if crate::auth::Mode::parse(val).is_none() {
-                        return Err(format!("config line {}: auth must be \"required\", \"optional\" or \"off\"", lineno + 1));
+                        return Err(format!("line {}: auth must be \"required\", \"optional\" or \"off\"", lineno + 1));
                     }
                     cfg.auth = val.to_string()
                 }
                 "tokens" => cfg.tokens = PathBuf::from(expand(val)),
                 "agent_details" => {
                     if !matches!(val, "local" | "all" | "none") {
-                        return Err(format!("config line {}: agent_details must be \"local\", \"all\" or \"none\"", lineno + 1));
+                        return Err(format!("line {}: agent_details must be \"local\", \"all\" or \"none\"", lineno + 1));
                     }
                     cfg.agent_details = val.to_string()
                 }
@@ -425,7 +408,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 _ => {}
             },
             "agent_prices" => {
-                let p = crate::agents::prices::parse_entry(val).ok_or_else(|| format!("config line {}: want \"input, output, cache_read[, write_5m, write_1h]\" in USD per million tokens", lineno + 1))?;
+                let p = crate::agents::prices::parse_entry(val).ok_or_else(|| format!("line {}: want \"input, output, cache_read[, write_5m, write_1h]\" in USD per million tokens", lineno + 1))?;
                 cfg.agent_prices.retain(|(m, _)| m != key);
                 cfg.agent_prices.push((key.to_string(), p));
             }
@@ -433,7 +416,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 // a number, or false / "off" to turn a built-in default off
                 let limit = match val {
                     "false" | "off" => None,
-                    v => Some(num(v).map_err(|e| format!("config line {}: {e}", lineno + 1))?),
+                    v => Some(num(v).map_err(|e| format!("line {}: {e}", lineno + 1))?),
                 };
                 cfg.thresholds.retain(|t| t.pattern != key);
                 cfg.thresholds.push(crate::series::Threshold { pattern: key.to_string(), limit });
@@ -445,7 +428,7 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 cfg.theme_entries.retain(|(k, _)| k != key);
                 cfg.theme_entries.push((key.to_string(), val.to_string()));
             }
-            "hosts" => cfg.hosts.push(parse_host(key, val_raw).map_err(|e| format!("config line {}: {e}", lineno + 1))?),
+            "hosts" => cfg.hosts.push(parse_host(key, val_raw).map_err(|e| format!("line {}: {e}", lineno + 1))?),
             "plug" | "power.plug" => match key {
                 "type" => cfg.plug.kind = val.to_string(),
                 "url" => cfg.plug.url = val.to_string(),
@@ -537,14 +520,16 @@ url = "http://192.0.2.10"
         assert_eq!(cfg.fsync_seconds, u32::MAX);
     }
 
-    /// Regression (flags config-missing): Rust printed the OS error text;
-    /// Zig prints NotFound, Access or Sys.
     #[test]
-    fn config_read_errors_use_zig_names() {
-        let e = load(Some("/nonexistent/bedside/config.toml")).err().unwrap();
-        assert_eq!(e.to_string(), "NotFound");
-        // a directory (Windows refuses to open one: Access)
-        #[cfg(unix)]
-        assert_eq!(load(Some("/")).err().unwrap().to_string(), "Sys");
+    fn config_errors_name_the_file() {
+        let p = "/nonexistent/bedside/config.toml";
+        let e = load(Some(p)).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound);
+        assert!(e.to_string().starts_with(&format!("{p}: ")), "{e}");
+        let d = std::env::temp_dir().join(format!("bedside-badcfg-{}", std::process::id()));
+        std::fs::write(&d, "interval = 2\noops\n").unwrap();
+        let e = load(Some(d.to_str().unwrap())).err().unwrap();
+        assert_eq!(e.to_string(), format!("{}: line 2: expected key = value", d.display()));
+        let _ = std::fs::remove_file(&d);
     }
 }

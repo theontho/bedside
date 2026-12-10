@@ -52,8 +52,6 @@ pub struct Dump {
     pub scroll: usize,
 }
 
-pub use crate::sys::zf;
-
 thread_local! {
     /// Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names
     /// and IP addresses ("host 2", tab number); 2 also hides hardware and OS
@@ -194,9 +192,9 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
     for (i, u) in units.iter().enumerate() {
         if n.abs() < 1000.0 || i == units.len() - 1 {
             return match i {
-                0 => sf!(24, "{n:.0}B{suffix}", n = zf(n)),
-                _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}", n = zf(n)),
-                _ => sf!(24, "{n:.0}{u}{suffix}", n = zf(n)),
+                0 => sf!(24, "{n:.0}B{suffix}"),
+                _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}"),
+                _ => sf!(24, "{n:.0}{u}{suffix}"),
             };
         }
         n /= base;
@@ -207,9 +205,9 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
 /// Format a temperature in °C according to `[btop] temp_scale`.
 pub(crate) fn fmt_temp(c: f64) -> SBuf<16> {
     match btheme::opts().temp_scale {
-        btheme::TempScale::Celsius => sf!(16, "{:.0}°C", zf(c)),
-        btheme::TempScale::Fahrenheit => sf!(16, "{:.0}°F", zf(c * 9.0 / 5.0 + 32.0)),
-        btheme::TempScale::Kelvin => sf!(16, "{:.0}K", zf(c + 273.15)),
+        btheme::TempScale::Celsius => sf!(16, "{:.0}°C", c),
+        btheme::TempScale::Fahrenheit => sf!(16, "{:.0}°F", c * 9.0 / 5.0 + 32.0),
+        btheme::TempScale::Kelvin => sf!(16, "{:.0}K", c + 273.15),
     }
 }
 
@@ -228,15 +226,15 @@ pub(crate) fn mem_press_word(level: Option<f64>) -> Option<&'static str> {
 pub(crate) fn mem_press_label(pct: Option<f64>, level: Option<f64>) -> Option<(SBuf<32>, bool)> {
     let word = mem_press_word(level);
     match (pct, word) {
-        (Some(p), Some(w)) => Some((sf!(32, "{p:.0}% {w}", p = zf(p)), true)),
-        (Some(p), None) => Some((sf!(32, "{p:.0}%", p = zf(p)), p >= 50.0)),
+        (Some(p), Some(w)) => Some((sf!(32, "{p:.0}% {w}"), true)),
+        (Some(p), None) => Some((sf!(32, "{p:.0}%"), p >= 50.0)),
         (None, Some(w)) => Some((sf!(32, "{w}"), true)),
         (None, None) => None,
     }
 }
 
 pub(crate) fn watts_str(w: f64) -> SBuf<16> {
-    if w < 10.0 { sf!(16, "{w:.1}W", w = zf(w)) } else { sf!(16, "{w:.0}W", w = zf(w)) }
+    if w < 10.0 { sf!(16, "{w:.1}W") } else { sf!(16, "{w:.0}W") }
 }
 
 pub(crate) fn ulen(s: &str) -> usize {
@@ -1666,7 +1664,7 @@ impl<'c> State<'c> {
         let cur = self.info.get("currency").unwrap_or("$");
         if self.zoomed() {
             let kwh = self.z.kwh;
-            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price)));
+            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
         }
         let t = pw.total?;
         let plug = self.dir.get("p.wall");
@@ -1682,7 +1680,7 @@ impl<'c> State<'c> {
         } else {
             " wall est."
         };
-        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall)))
+        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", wall / 1000.0 * price, wall * 24.0 / 1000.0 * price))
     }
 
     fn power(&self, look: Look) -> Power<'_> {
@@ -2557,7 +2555,7 @@ impl P<'_> {
     /// `LABEL ████░░░ 42% right` (the bar takes the width left over).
     fn bar_line(&mut self, label: &str, pct: Option<f64>, right: &str, rw: usize, value: Option<&str>, lw: usize) {
         let vb = match pct {
-            Some(v) => sf!(16, "{v:3.0}%", v = zf(v)),
+            Some(v) => sf!(16, "{v:3.0}%"),
             None => sf!(16, " n/a"),
         };
         let value = value.unwrap_or(&vb);
@@ -2625,7 +2623,7 @@ impl P<'_> {
         let segs: Vec<_> = all.iter().enumerate().filter(|(i, _)| *i != 2 || comp_v.is_some()).map(|(_, s)| *s).collect();
         let used = app + wired + comp;
         let pct = 100.0 * used / mt;
-        let value = sf!(16, "{pct:3.0}%", pct = zf(pct));
+        let value = sf!(16, "{pct:3.0}%");
         let vw = ulen(&value).max(4);
         let need = 4 + 1 + 1 + vw + 1 + rw;
         let bw = if self.w > need + 4 { self.w - need } else { 4 };
@@ -3123,13 +3121,13 @@ impl State<'_> {
             }
             let hot = cores.iter().filter(|&&v| v >= 90.0).count();
             let detail = match (d.get("cpu.e"), d.get("cpu.p")) {
-                (Some(e), Some(pp)) => sf!(48, "E {e:.0}%  P {pp:.0}%  ·  ", e = zf(e), pp = zf(pp)),
+                (Some(e), Some(pp)) => sf!(48, "E {e:.0}%  P {pp:.0}%  ·  "),
                 _ => SBuf::new(),
             };
             let line = if hot > 0 {
-                sf!(160, "{detail}max c{top} {:.0}%  ·  {hot} of {nc} ≥90%", zf(cores[top]))
+                sf!(160, "{detail}max c{top} {:.0}%  ·  {hot} of {nc} ≥90%", cores[top])
             } else {
-                sf!(160, "{detail}max c{top} {:.0}%  ·  {nc} cores", zf(cores[top]))
+                sf!(160, "{detail}max c{top} {:.0}%  ·  {nc} cores", cores[top])
             };
             p.txt(0, &line, Style::DIM);
             p.nl();
@@ -3158,7 +3156,7 @@ impl State<'_> {
             p.bar_line("SWAP", Some(100.0 * su / st), &right, rw, None, 4);
         }
         if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
-            p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), Style::fg(Color::Yellow));
+            p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", d.get("psi.io").unwrap_or(0.0)), Style::fg(Color::Yellow));
             p.nl();
         } else if let Some((lbl, warn)) = mem_press_label(d.get("mem.press.pct"), d.get("mem.press")) {
             let st = if warn { Style::fg(Color::Yellow) } else { Style::DIM };
@@ -3202,7 +3200,7 @@ impl State<'_> {
             && let Some(clk) = d.get(&sf!(32, "{pre}.sm")) {
                 let why = btop::gpu_throttle(d.get(&sf!(32, "{pre}.thr")));
                 let sep = if why.is_some() { "  " } else { "" };
-                p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or(""), clk = zf(clk)), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
+                p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or("")), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
                 p.nl();
             }
     }
@@ -3221,7 +3219,7 @@ impl State<'_> {
         // extras (right aligned)
         if let Some(b) = self.dir.get("batt") {
             let ac = if self.dir.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
-            let extra = sf!(96, "batt {b:.0}%{ac}", b = zf(b));
+            let extra = sf!(96, "batt {b:.0}%{ac}");
             let el = ulen(&extra);
             if x + 2 + el <= p.w {
                 p.txt(p.w - el, &extra, Style::DIM);
@@ -3250,8 +3248,8 @@ impl State<'_> {
                 continue;
             };
             let right = match (pt.limit, pw.total) {
-                (Some(l), _) => sf!(32, "of {l:.0}W", l = zf(l)),
-                (None, Some(_)) => sf!(32, "{:.0}% of total", zf(100.0 * w / reference)),
+                (Some(l), _) => sf!(32, "of {l:.0}W"),
+                (None, Some(_)) => sf!(32, "{:.0}% of total", 100.0 * w / reference),
                 _ => SBuf::new(),
             };
             p.bar_line(pt.label, Some(100.0 * w / pt.limit.unwrap_or(reference)), &right, rw, Some(&watts_str(w)), lw);
@@ -3841,10 +3839,10 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         eprintln!(
             "tui: {wall_s:.1}s wall, {} ms CPU ({:.3}% of a core), max RSS {rss_kib} KiB, {} frames, {} bytes out",
             cpu_us / 1000,
-            zf(cpu_us as f64 / 1e4 / wall_s),
+            cpu_us as f64 / 1e4 / wall_s,
             app.frames,
             app.bytes_out
-        , wall_s = zf(wall_s));
+        );
     }
     Ok(())
 }
@@ -3866,7 +3864,7 @@ mod tests {
         assert_eq!(&*human(660.0, ""), "660B");
         assert_eq!(&*human(7.1 * 1024.0 * 1024.0 * 1024.0, ""), "7.1G");
         assert_eq!(&*human(512.0 * 1048576.0, "/s"), "512M/s");
-        assert_eq!(&*watts_str(4.25), "4.3W"); // half up, as the Zig twin
+        assert_eq!(&*watts_str(4.25), "4.2W");
         assert_eq!(&*watts_str(142.0), "142W");
         let s = sf!(4, "héllo");
         assert_eq!(&*s, "hél");

@@ -1214,7 +1214,7 @@ impl Linux {
             let it = &self.hw.items[item];
             let _ = writeln!(out, "fan.{k}={}", it.label);
             if let Some(x) = it.max {
-                let _ = writeln!(out, "fan.{k}.max={:.0}", sys::zf(x));
+                let _ = writeln!(out, "fan.{k}.max={:.0}", x);
             }
         }
         out.push_str("sensors=1\n");

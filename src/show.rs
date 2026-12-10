@@ -187,7 +187,7 @@ impl Cols {
         fn push_num(buf: &mut String, v: Option<f64>, d: usize) {
             match v {
                 Some(x) => {
-                    let _ = write!(buf, "{:.d$}", sys::zf(x));
+                    let _ = write!(buf, "{:.d$}", x);
                 }
                 None => buf.push('-'),
             }
@@ -506,7 +506,7 @@ mod tests {
         let t = 1_796_594_405;
         assert_eq!(
             c.row(t, &get),
-            format!("{}    46   100    3     30/12/3   7.3   20.0   0.5     12/240       1.5/2.0        3.0/0.1    71     88    312/66/98", hms(t))
+            format!("{}    46   100    3     30/12/3   7.2   20.0   0.5     12/240       1.5/2.0        3.0/0.1    71     88    312/66/98", hms(t))
         );
         // a sample where nothing but cpu was measured
         let only = |n: &str| (n == "cpu").then_some(1.0);
