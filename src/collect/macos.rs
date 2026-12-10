@@ -1666,7 +1666,7 @@ mod tests {
         assert_eq!(telemetry_watts(None), None);
     }
 
-    /// Throwaway comparison against `vitals-zig bench-sample`:
+    /// Prints every series of a live sample, to check the collector by eye:
     /// `cargo test --release dump_sample -- --ignored --nocapture`.
     #[test]
     #[ignore]

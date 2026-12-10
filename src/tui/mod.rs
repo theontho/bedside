@@ -143,7 +143,7 @@ impl<const N: usize> fmt::Display for SBuf<N> {
 /// STATUS_MAX - 3 bytes (cut on a character boundary) and "…" (set_status).
 pub(crate) const STATUS_MAX: usize = 512;
 
-/// `args` formatted for a buffer of `max` bytes (as Zig's sys.fmtCut): text
+/// `args` formatted for a buffer of `max` bytes: text
 /// that does not fit is cut rather than dropped, to the longest prefix that
 /// ends on a character boundary and leaves room for "…" (3 bytes), then "…".
 /// Under 3 bytes only the cut prefix is kept.
@@ -1159,7 +1159,7 @@ impl<'c> State<'c> {
     }
 
     fn set_status(&mut self, args: fmt::Arguments) {
-        // cut with "…" past STATUS_MAX bytes, as the Zig TUI's 512-byte buffer
+        // cut with "…" past STATUS_MAX bytes, so a long path cannot flood the line
         self.status = fmt_cut(STATUS_MAX, args);
     }
 
@@ -2771,7 +2771,7 @@ impl P<'_> {
 }
 
 /// `--dump WxH`: None when it is not two numbers or larger than a terminal
-/// (as in Zig, over 900 columns or 1000 rows).
+/// (over 900 columns or 1000 rows).
 pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
     let (w, h) = spec.split_once('x')?;
     let (w, h): (usize, usize) = (w.parse().ok()?, h.parse().ok()?);
@@ -4163,10 +4163,9 @@ mod tests {
 
     #[test]
     fn a_status_message_too_long_for_its_buffer_is_cut_with_an_ellipsis() {
-        // as the Zig TUI's 512-byte status buffer (Z6/RC2 there)
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
-        let addr = format!("/private/var/folders/xy/{}/T/vitals-parity/host-unknown/bedside.sock", "d".repeat(120));
+        let addr = format!("/private/var/folders/xy/{}/T/bedside-test/host-unknown/bedside.sock", "d".repeat(120));
         st.set_status(format_args!("cannot connect to {} ({}); retrying in {}s (r now)", "nope", addr, 1));
         assert!(st.status.starts_with("cannot connect to nope (/private"));
         assert!(st.status.ends_with("retrying in 1s (r now)")); // 191 bytes: fits

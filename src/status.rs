@@ -318,8 +318,8 @@ pub fn mutate(rng: &mut codec::Rng, data: &mut Vec<u8>) {
 }
 
 /// `fuzz-chunks --from DATA --out DIR [-n N] [--seed S]`: write N mutated
-/// copies of DATA's chunks (valid CRCs) into DIR/{raw,1m,15m}/ for any
-/// implementation's fsck/summary, and decode + query them in process.
+/// copies of DATA's chunks (valid CRCs) into DIR/{raw,1m,15m}/ for `fsck` or
+/// `summary --data DIR`, and decode + query them in process.
 pub fn fuzz_chunks(args: &Args) -> io::Result<()> {
     let from = Path::new(args.opt("--from").unwrap_or("."));
     let out = args.opt("--out").map(Path::new);
