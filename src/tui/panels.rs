@@ -681,8 +681,9 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
     if pv.scope_mine {
         left_end += btop::tag(s, r, left_end, 0, col, &[("mine", btop::title_st())], false);
     }
-    // sort keys, right-aligned in the top border: "c cpu" with the hotkey
-    // lit; narrower: "c▼ m d"; narrower still: only the active key.
+    // sort keys, right-aligned in the top border: "cpu" with its hotkey
+    // letter lit (TIME+ is "Time", for T), as "Io" and "sync" are;
+    // narrower: "c▼ m d"; narrower still: only the active key.
     {
         let arrow = if pv.reverse { "▲" } else { "▼" };
         let mut full_w = 0;
@@ -692,7 +693,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
                 continue;
             }
             let act = usize::from(pv.key == *k);
-            full_w += 2 + 2 + KEY_NAMES[i].len() + act;
+            full_w += 2 + KEY_NAMES[i].len() + act;
             short_w += 2 + 1 + act;
         }
         let mode = if full_w + left_end <= r.w {
@@ -715,7 +716,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             let kb = [SORT_KEYS[i]];
             let ks = std::str::from_utf8(&kb).unwrap_or("?");
             let name = if mode == 2 {
-                sf!(16, " {}{}", KEY_NAMES[i], if active { arrow } else { "" })
+                sf!(16, "{}{}", &KEY_NAMES[i][1..], if active { arrow } else { "" })
             } else {
                 sf!(16, "{}", if active { arrow } else { "" })
             };
