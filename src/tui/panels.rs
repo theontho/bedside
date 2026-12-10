@@ -83,9 +83,43 @@ pub struct PanelState {
     proc_hist: HashMap<i32, VecDeque<f32>, sys::FastBuildHasher>,
 }
 
+/// A host's last process list and sensor readings, kept in the host cache.
+#[derive(Default)]
+pub struct PanelData {
+    hdr: procs::Header,
+    rows: Vec<procs::Row>,
+    have_procs: bool,
+    ents: Vec<sensors::Entry>,
+    have_sensors: bool,
+    proc_hist: HashMap<i32, VecDeque<f32>, sys::FastBuildHasher>,
+}
+
 impl PanelState {
     pub fn new() -> Self {
         PanelState { visible: 20, ..Default::default() }
+    }
+
+    /// The host's process and sensor data, moved out for the host cache.
+    pub fn take_data(&mut self) -> PanelData {
+        PanelData {
+            hdr: std::mem::take(&mut self.hdr),
+            rows: std::mem::take(&mut self.rows),
+            have_procs: self.have_procs,
+            ents: std::mem::take(&mut self.ents),
+            have_sensors: self.have_sensors,
+            proc_hist: std::mem::take(&mut self.proc_hist),
+        }
+    }
+
+    /// Show a cached host's process and sensor data until fresh answers
+    /// arrive (after `reset`, which asks for them at once).
+    pub fn restore_data(&mut self, d: PanelData) {
+        self.hdr = d.hdr;
+        self.rows = d.rows;
+        self.have_procs = d.have_procs;
+        self.ents = d.ents;
+        self.have_sensors = d.have_sensors;
+        self.proc_hist = d.proc_hist;
     }
 
     /// Another host: nothing of the previous one stays.
