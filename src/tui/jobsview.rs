@@ -179,15 +179,9 @@ impl View {
             Some(p) => sf!(32, " {}{:.2}", cur, zf(wh / 1000.0 * p)),
             None => SBuf::new(),
         };
-        let mut y = 0;
         let w = s.w;
-        let hl = s.text(0, y, host, Style::BOLD, w);
-        let tx = hl + s.text(hl, y, " · jobs", Style::DIM, w.saturating_sub(hl));
-        if self.cached_at != 0 && self.have {
-            let age = (sys::now() - self.cached_at).max(0);
-            s.text(tx, y, &sf!(48, " · cached {age}s ago"), Style::DIM, w.saturating_sub(tx));
-        }
-        y += 1;
+        super::view_title(s, host, " · jobs", if self.have { self.cached_at } else { 0 });
+        let mut y = 1;
         if !connected {
             s.text(0, y + 1, "jobs need a daemon (bedside daemon)", Style::DIM, w);
             return;
@@ -208,8 +202,7 @@ impl View {
             return;
         }
         // live jobs: two lines each
-        s.repeat(0, y, '─', w, Style::DIM);
-        s.text(2, y, &sf!(32, " running {} ", self.live.len()), Style::BOLD, w);
+        super::section_rule(s, y, &sf!(32, " running {} ", self.live.len()));
         y += 1;
         if self.live.is_empty() {
             s.text(0, y, if self.no_agent_coord { crate::jobs::MSG_NO_AGENT_COORD } else { "no agent-coord jobs running" }, Style::DIM, w);
@@ -270,8 +263,7 @@ impl View {
         }
         // finished jobs: one line each
         if y + 2 < s.h {
-            s.repeat(0, y, '─', w, Style::DIM);
-            s.text(2, y, &sf!(32, " ended in 24h: {} ", self.done.len()), Style::BOLD, w);
+            super::section_rule(s, y, &sf!(32, " ended in 24h: {} ", self.done.len()));
             y += 1;
         }
         for r in &self.done {
