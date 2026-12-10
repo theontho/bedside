@@ -13,7 +13,7 @@ pub const MAX_FRAME: u32 = 16 << 20;
 pub const MAX_REQUEST: u32 = 1 << 20;
 /// 2: TCP authentication (`a`/`A`, `h`/`K`; see crate::auth)
 pub const VERSION: u32 = 2;
-/// Default TCP port of bedside (the frozen vitals-zig uses 7788; both can run side by side).
+/// Default TCP port of bedside.
 pub const PORT_DEFAULT: u16 = 7777;
 pub const NONE: i32 = i32::MIN;
 

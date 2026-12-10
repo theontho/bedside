@@ -3745,7 +3745,7 @@ pub(crate) mod tests {
 
     #[test]
     fn leaving_the_btop_view_stops_the_process_and_sensor_requests() {
-        // regression (Zig): want_procs was reset only when the btop view drew,
+        // regression: want_procs was reset only when the btop view drew,
         // so after `b` (classic) or `j` (jobs) the TUI kept asking every
         // interval; here a loading screen kept the last frame's flags
         let cfg = Config::default();
@@ -3939,7 +3939,7 @@ pub(crate) mod tests {
 
     #[test]
     fn process_box_below_35_columns_the_header_lines_up_with_the_rows() {
-        // regression (Zig, copied here): without the pid column the header
+        // regression: without the pid column the header
         // drew its titles from x = 0 and then wrote "Program" over them
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);

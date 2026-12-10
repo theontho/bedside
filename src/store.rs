@@ -116,7 +116,7 @@ impl ChunkWriter {
 // ---------------------------------------------------------------- reader
 
 pub struct Entry<'a> {
-    /// UTF-8 per FORMAT.md; invalid bytes are replaced (Zig keeps them raw)
+    /// UTF-8 per FORMAT.md; invalid bytes are replaced
     pub name: std::borrow::Cow<'a, str>,
     pub scale: u32,
     pub ncols: usize,

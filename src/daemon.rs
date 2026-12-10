@@ -45,8 +45,8 @@ const LINGER_NS: u64 = 2_000_000_000;
 /// How often the tokens file is checked for revocations while
 /// authenticated clients are connected.
 const TOKENS_CHECK_NS: u64 = 60_000_000_000;
-/// Pending-connection queue of each listener, as in the Zig daemon. std
-/// listens with 128; a short queue matters when the daemon stalls (a
+/// Pending-connection queue of each listener. std listens with 128; a
+/// short queue matters when the daemon stalls (a
 /// SIGSTOP, a starved process): once it is full, connects are refused at
 /// once, so a TUI falls back to sampling locally instead of waiting on a
 /// connection the daemon will not answer, and few dead connections pile
@@ -1038,8 +1038,8 @@ impl<'a> Daemon<'a> {
                 let (start, stop) = (r.i64le().map_err(|_| "Corrupt")?, r.i64le().map_err(|_| "Corrupt")?);
                 let step = r.u32le().map_err(|_| "Corrupt")?.max(1);
                 let n = r.u16le().map_err(|_| "Corrupt")?;
-                // names are bytes on the wire, as in Zig: one that is not
-                // UTF-8 (or holds a NUL) matches no series and is echoed back
+                // names are bytes on the wire: one that is not UTF-8 (or
+                // holds a NUL) matches no series and is echoed back
                 let mut raw = Vec::with_capacity(n as usize);
                 for _ in 0..n {
                     let len = r.u16le().map_err(|_| "Corrupt")? as usize;
@@ -1147,7 +1147,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// A stalled daemon (nobody accepting) must refuse new connections
-    /// after a short queue, as the Zig daemon does, so a TUI's connect fails
+    /// after a short queue, so a TUI's connect fails
     /// and it samples locally instead of waiting on a dead connection.
     #[test]
     #[cfg(unix)]
@@ -1286,8 +1286,8 @@ mod tests {
         crate::sensors::parse(&body, 1000); // well-formed or empty
     }
 
-    /// Regression (hostile-client q-bad-names): a name that is not UTF-8
-    /// got `E:Corrupt` for the whole query; Zig answers with empty series.
+    /// Regression: a name that is not UTF-8 got `E:Corrupt` for the whole
+    /// query instead of an empty series for that name.
     #[test]
     fn query_names_that_are_not_utf8_get_empty_series() {
         let (_root, cfg) = test_cfg("dqn");
@@ -1318,8 +1318,7 @@ mod tests {
     }
 
     /// Regression: `q` with start = i64::MIN, end = i64::MAX overflowed
-    /// `stop - start` and killed the daemon (hostile-client q-i64-full,
-    /// q-near-i64min).
+    /// `stop - start` and killed the daemon.
     #[test]
     fn extreme_query_times_get_bad_range_not_a_panic() {
         let (_root, cfg) = test_cfg("dq");
@@ -1350,7 +1349,7 @@ mod tests {
         assert!(check_query(0, 3600, 1, &many).is_ok());
     }
 
-    /// Regression (hostile-client q-big-answer): a client pipelining large
+    /// Regression: a client pipelining large
     /// queries without reading had every answer buffered (Rust 333 MB).
     /// Now its further requests wait (back-pressure) instead of dropping it.
     #[test]

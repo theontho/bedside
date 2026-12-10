@@ -1,5 +1,4 @@
 //! bedside: compact system stats daemon, columnar store and TUI.
-//! A Rust implementation of bedside (same on-disk format and wire protocol).
 mod agents;
 mod appenergy;
 mod auth;
@@ -213,7 +212,6 @@ fn main() {
                 exit(2);
             }
             // reported before anything is drawn, with the usage exit code
-            // (as C, Nim and Odin; Zig prints a raw error name, Z7)
             if let Some(sp) = spec
                 && tui::dump_size(sp).is_none()
             {
@@ -316,7 +314,7 @@ mod tests {
         a.iter().map(|s| s.to_string()).collect()
     }
 
-    /// Regression (Zig 5b04630): `bedside --data D daemon` started the TUI.
+    /// Regression: `bedside --data D daemon` started the TUI.
     #[test]
     fn the_command_is_found_after_options() {
         assert_eq!(split_args(&v(&["--data", "D", "daemon"])).unwrap(), v(&["daemon"]));

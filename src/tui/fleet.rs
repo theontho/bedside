@@ -226,8 +226,7 @@ impl FHost {
         match rows.first() {
             Some(r) => {
                 // 32 characters, then at most 32 bytes ending on a character
-                // boundary (Zig's 32-byte top_name; a daemon other than ours
-                // may send any name)
+                // boundary (a daemon other than ours may send any name)
                 self.top_name = sys::str_prefix(sys::ucut(&r.name, 32), 32).to_string();
                 self.top_cpu = r.cpu;
             }
@@ -1200,8 +1199,8 @@ mod tests {
 
     #[test]
     fn fleet_the_top_process_name_is_cut_to_32_bytes_on_a_character_boundary() {
-        // regression (RC1): Zig's 32-byte top_name overran for 20 × "Ä";
-        // here the name was cut to 32 characters only (up to 128 bytes)
+        // regression: the name was cut to 32 characters only (up to 128
+        // bytes), not to 32 bytes
         let hs = hosts(&[("local", "/x")]);
         let mut f = Fleet::new(&hs);
         let h = &mut f.hosts[0];
@@ -1222,7 +1221,7 @@ mod tests {
 
     #[test]
     fn fleet_duplicate_hosts_do_not_depend_on_which_info_frame_arrives_first() {
-        // regression (RC3, Zig): the later entry's info arriving first left
+        // regression: the later entry's info arriving first left
         // both shown; a hidden host also drops its reconnect
         let hs = hosts(&[("local", "/x"), ("mac", "/y"), ("other", "/z")]);
         let names: [&[u8]; 3] = [b"host=mac\n", b"host=mac\n", b"host=gpu-box\n"];
