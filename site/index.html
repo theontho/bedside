@@ -10,7 +10,7 @@
 <meta property="og:site_name" content="bedside">
 <meta property="og:url" content="https://theontho.github.io/bedside/">
 <meta property="og:title" content="bedside: overoptimized system monitoring">
-<meta property="og:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, implemented in Zig, Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript and benchmarked side by side.">
+<meta property="og:description" content="A 1-second daemon, local time-series store and fleet TUI in one small Rust binary, for Linux, macOS and Windows.">
 <meta property="og:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
@@ -18,7 +18,7 @@
 <meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="twitter:title" content="bedside: overoptimized system monitoring">
-<meta name="twitter:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, in one small Rust binary.">
+<meta name="twitter:description" content="A 1-second daemon, local time-series store and fleet TUI in one small Rust binary, for Linux, macOS and Windows.">
 <meta name="twitter:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels">
 <meta name="theme-color" content="#111419">
@@ -137,6 +137,7 @@ sudo pacman -Sy bedside-bin</code></pre>
     </div>
   </div>
   <p class="small muted">The Linux packages need glibc 2.35 or newer (Ubuntu 22.04, Debian 12, current Fedora and Arch) and run the daemon with <code>systemctl --user enable --now bedside</code>; with Homebrew, <code>brew services start bedside</code>. Archives for every platform are on the <a href="https://github.com/theontho/bedside/releases/latest">releases page</a>.</p>
+  <p class="small muted">On Omarchy, use the Arch commands, then add bedside to the launcher with Super + Space → Install → TUI and the command <code>bedside</code>.</p>
 
   <div class="cols-2">
     <div>
