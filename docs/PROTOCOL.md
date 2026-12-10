@@ -4,8 +4,7 @@ The daemon serves a **read-only** binary protocol on a Unix socket (default
 `$XDG_RUNTIME_DIR/bedside.sock`, else `<data>/sock`, mode 0600) and on optional
 TCP listeners (`[api] listen = ["100.x.y.z:7777"]`). TCP clients can be
 required to authenticate with a per-client token (see
-[Authentication](#authentication-protocol-version-2)); version 2 differs
-from version 1 only in that handshake. All integers are little-endian.
+[Authentication](#authentication)). All integers are little-endian.
 
 ## Framing
 
@@ -42,7 +41,7 @@ Limits:
   longest-idle client that has not subscribed; only if all 64 are
   subscribed is the new connection closed at once.
 
-## Authentication (protocol version 2)
+## Authentication
 
 TCP clients can be required to prove they hold a per-client secret before
 anything else is served. The Unix socket never asks: its file mode already
@@ -56,8 +55,10 @@ link for that).
 | mode | TCP clients |
 |------|-------------|
 | `required` | must authenticate first; anything else gets `E AuthRequired` and the connection is closed |
-| `optional` | a client that offers a token is checked (a wrong one is refused); one that does not is served and logged (at most once a minute per address) |
-| `off` | no authentication: protocol version 1 behaviour |
+| `off` | no authentication: every request is served |
+
+Any other value (including the former `optional`) is a config error and
+the daemon does not start.
 
 When `auth` is not set it is `required` if the tokens file exists and `off`
 (with a warning at start when TCP listeners are configured) if it does not.
@@ -82,18 +83,17 @@ a   (no payload)                  ->
                                   <-    A   u8 mode, 32-byte nonce
 h   str16 name, 32-byte MAC       ->
                                   <-    K   name           (or E, then close)
-i, s, q, ... as in version 1
+i, s, q, ... (see Requests)
 ```
 
-- `a` asks for a challenge. `A` carries the daemon's mode (`0` off, `1`
-  optional, `2` required) and, unless the mode is 0, a nonce from the OS
+- `a` asks for a challenge. `A` carries the daemon's mode (`0` off, `2`
+  required; `1` is not used) and, with mode 2, a nonce from the OS
   random source, new for every connection. On the Unix socket and with auth
   off the answer is `A` with mode 0 and no nonce: nothing more is needed.
 - `h` answers with the client's name and
   `MAC = HMAC-SHA256(secret, nonce || "bedside-auth-v1")` (32 bytes). The
   daemon compares it in constant time (an unknown name costs the same HMAC)
-  and answers `K` with the name; from then on the connection is served as
-  in version 1.
+  and answers `K` with the name; from then on every request is served.
 - Each nonce takes one response, and each connection gets one challenge.
   A response seen on the network is useless on another connection, whose
   nonce differs.
@@ -104,7 +104,7 @@ reset):
 
 | `E` text | when |
 |----------|------|
-| `AuthRequired` | auth = required and the first request is not `a` (e.g. a version 1 client) |
+| `AuthRequired` | auth = required and the first request is not `a` |
 | `AuthFailed` | unknown name, wrong or revoked secret |
 | `AuthCorrupt` | a malformed `h` |
 | `AuthState` | `h` without a challenge, a second `a`, or `a` after authenticating |
@@ -120,15 +120,10 @@ failures within 10 minutes block it for 5 minutes (`E RateLimited` at `a`).
 A success clears its record. Failures are logged with the address and the
 claimed name, never the MAC; the daemon keeps at most 256 addresses.
 
-**Old and new clients and daemons.**
-
-| client | daemon | result |
-|--------|--------|--------|
-| version 1 | version 2, auth off or optional | served as before (optional logs it) |
-| version 1 | version 2, auth required | its first request gets `E AuthRequired`, then the connection closes; no hang |
-| version 2 | version 1 | `a` gets `E UnknownRequest` (any `E` that is not one of the names above): the client goes on without auth |
-| version 2, no token | version 2, required | the client stops after `A` and reports that the host needs a token |
-| version 2, token | version 2, optional | the token is checked; a wrong one fails rather than falling back |
+**Clients.** A client always starts with `a`. Mode 0 (no nonce): it goes
+on without a token. Mode 2 without a token for the host: it stops after
+`A` and reports that the host needs a token. Any `E` during the handshake
+is an authentication failure.
 
 Clients show an authentication failure as its own state ("auth failed"),
 not as an unreachable host, and do not retry it on their own: retries
@@ -149,11 +144,10 @@ would only run into the rate limit.
 | `n`  | sensors     | none | `N` |
 | `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details) | `G` |
 
-`p` and `n` are newer than protocol version 1 itself. A daemon that serves
-them says so in its info (`procs=…`, `sensors=1`); clients must not send
-them otherwise, since an older daemon answers an unknown request with `E`.
-Clients of an older daemon simply show no process or sensors box.
-Likewise `g` only when the info has `agents=`.
+The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
+`sensors=1`, absent where the platform has no sensor readings; `agents=…`,
+absent with `agents = false`); clients send them only then, and show no
+process, sensors or agents box otherwise.
 
 ### Processes (`p` → `P`)
 
@@ -183,8 +177,7 @@ procs=412                      processes seen
 unreadable=3                   processes whose counters could not be read (other users' on macOS)
 window=2.00                    seconds the rates are averaged over (0: first scan, no rates)
 interval=2                     seconds between the daemon's scans now (2, or 4 above ~1,000
-                               processes); clients need not ask more often. Absent from
-                               older daemons: assume 2
+                               processes); clients need not ask more often
 e12span=3600                   macOS: seconds the e12 column covers (the daemon's 12-hour
                                energy ledger has run this long, at most 43200; 0 or absent:
                                no ledger yet)
@@ -197,13 +190,10 @@ The second line continues the same row (one line per process on the wire).
 `time_s` is cumulative CPU time (user + system, seconds, TIME+);
 `read_total`/`write_total` are cumulative disk bytes (`-` where the rate is
 not readable either), `rx_total`/`tx_total` cumulative network bytes of the
-open sockets (macOS nettop, only while sorting by network). Daemons that send
-`time_s` list `time` in `keys=` and in the info's `procs=`, and accept it as
-sort key 5 (`p` key byte); older daemons answer key 5 with `sort=cpu`.
-Clients of older daemons see these columns missing and treat them as `-`.
+open sockets (macOS nettop, only while sorting by network). Sort key 5
+(`p` key byte) sorts by `time_s`.
 
-The last three columns (`gpu%`, `e12_J`, `sleep`) are macOS only (`-` elsewhere and from older
-daemons):
+The last three columns (`gpu%`, `e12_J`, `sleep`) are macOS only (`-` elsewhere):
 
 - `gpu%`: share of wall time the GPU ran this process's work over the scan
   window, from the `accumulatedGPUTime` (ns) of each of its Metal clients
@@ -225,7 +215,7 @@ on Linux, net everywhere but macOS). `cpu%` is of one core (can exceed 100).
 `ri_phys_footprint`). `args` is the command line (spaces between arguments)
 and is sent only to Unix-socket clients unless `[api] proc_args = "all"`
 (`"none"` never sends it): command lines can carry secrets, and a TCP client
-may be unauthenticated (auth off or optional). More columns may be appended; clients must ignore
+may be unauthenticated (auth off). More columns may be appended; clients must ignore
 them.
 
 ### Sensors (`n` → `N`)
@@ -287,7 +277,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
-| `A`  | auth challenge | u8 mode (0 off, 1 optional, 2 required), 32-byte nonce unless mode 0 |
+| `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2 |
 | `K`  | authenticated | text, the client's token name |
 | `E`  | error | text (error name) |
 
@@ -351,7 +341,7 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `host` | `gpu-box` | hostname |
 | `version` | `0.1.0` | bedside version |
 | `proto` | `2` | protocol version (2: TCP authentication) |
-| `auth` | `required` | the TCP auth mode: `required`, `optional` or `off` |
+| `auth` | `required` | the TCP auth mode: `required` or `off` |
 | `interval` | `1` | raw sampling interval, seconds |
 | `source` | `daemon` | `daemon`, or `local` in a standalone TUI |
 | `os` | `linux` | `linux` or `macos` |
@@ -370,10 +360,10 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `nvml_paged_kib` | `18868` | NVML init memory paged out at start |
 | `price_per_kwh`, `currency` | `0.55`, `$` | from the config |
 | `baseline_watts`, `psu_efficiency` | `30`, `0.9` | wall-power estimate parameters |
-| `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`). Daemons before this key are older |
+| `jobs` | `1` or `0` | `1`: per-job tracking of agent-coord leases is active (Linux: cgroups; macOS: process trees); `0`: off (`jobs = false`) |
 | `procs` | `cpu,mem,disk,energy` | the daemon answers `p`; the sort keys it supports |
 | `sensors` | `1` | the daemon answers `n` |
-| `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host |
+| `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
 
 Unknown keys must be ignored.

@@ -155,8 +155,7 @@ impl Listener {
 /// Where a client stands with authentication.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Gate {
-    /// served: the Unix socket, auth off, authenticated, or let in
-    /// without a token by auth = optional
+    /// served: the Unix socket, auth off, or authenticated
     Open,
     /// a TCP client that has not authenticated
     Pending,
@@ -214,14 +213,12 @@ impl Client {
         }
     }
 
-    /// A TCP client must authenticate first unless auth is off; with auth
-    /// required, only the tiny handshake frames are read until it has.
+    /// A TCP client must authenticate first unless auth is off; only the
+    /// tiny handshake frames are read until it has.
     fn admit(&mut self, mode: Mode) {
-        if self.tcp && mode != Mode::Off {
+        if self.tcp && mode == Mode::Required {
             self.gate = Gate::Pending;
-            if mode == Mode::Required {
-                self.limit = PREAUTH_REQ;
-            }
+            self.limit = PREAUTH_REQ;
         }
     }
 
@@ -508,7 +505,7 @@ pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> 
             }
             Mode::Off
         }
-        m => Mode::parse(m).ok_or_else(|| format!("[api] auth = \"{m}\": use required, optional or off"))?,
+        m => Mode::parse(m).ok_or_else(|| format!("[api] auth = \"{m}\": use \"required\" or \"off\""))?,
     };
     if mode == Mode::Off {
         return Ok((mode, None));
@@ -996,21 +993,10 @@ impl<'a> Daemon<'a> {
                 Err(if parsed.is_none() { auth::err::CORRUPT } else { auth::err::FAILED })
             }
             _ if c.gate == Gate::Open => Ok(false),
-            // an unauthenticated request (a protocol 1 client, or one without a token)
-            _ if mode == Mode::Required => {
-                if self.limiter.log_unauth(ip, now) {
-                    elog!("auth: refused a client without a token from {ip} (auth = required)");
-                }
+            // any other request before authenticating
+            _ => {
                 c.close(now);
                 Err(auth::err::REQUIRED)
-            }
-            _ => {
-                if self.limiter.log_unauth(ip, now) {
-                    elog!("auth: serving a client without a token from {ip} (auth = optional; logged once a minute per address)");
-                }
-                c.gate = Gate::Open;
-                c.limit = MAX_REQ;
-                Ok(false)
             }
         }
     }
@@ -1641,16 +1627,15 @@ mod tests {
         assert_eq!((ty, p.as_slice()), (resp::ERR, auth::err::RATE.as_bytes()));
     }
 
-    /// An old (protocol 1) client sends `i` straight away: with auth
-    /// required it gets `E AuthRequired` and the connection closes (no
-    /// hang); with auth optional it is served. A new client's `a` on the
+    /// A TCP client that sends `i` before authenticating gets
+    /// `E AuthRequired` and the connection closes (no hang). `a` on the
     /// Unix socket or with auth off says no token is needed.
     #[test]
-    fn auth_old_clients_and_modes() {
+    fn auth_unauthenticated_requests_and_modes() {
         let (_root, cfg) = auth_daemon("dauthold", "required");
         let mut d = test_daemon(&cfg);
         let (mut c, i) = attach_tcp(&mut d, "100.64.0.30");
-        // an old TUI pipelines info and subscribe
+        // info and subscribe pipelined without a handshake
         let mut b = frame(req::INFO, b"");
         b.extend(frame(req::SUBSCRIBE, b""));
         let (ty, p) = roundtrip(&mut d, i, &mut c, &b);
@@ -1668,17 +1653,6 @@ mod tests {
         assert_eq!(hello(&mut d, ui, &mut u), (Mode::Off, None));
         let (ty, _) = roundtrip(&mut d, ui, &mut u, &frame(req::INFO, b""));
         assert_eq!(ty, resp::INFO);
-
-        let (_root2, cfg) = auth_daemon("dauthopt", "optional");
-        let mut d = test_daemon(&cfg);
-        let (mut c, i) = attach_tcp(&mut d, "100.64.0.32");
-        let (ty, _) = roundtrip(&mut d, i, &mut c, &frame(req::INFO, b""));
-        assert_eq!(ty, resp::INFO, "optional serves a client without a token");
-        // a wrong token is still refused
-        let (mut c, i) = attach_tcp(&mut d, "100.64.0.33");
-        assert_eq!(hello(&mut d, i, &mut c).0, Mode::Optional);
-        let (ty, _) = roundtrip(&mut d, i, &mut c, &response("laptop", &[0; 32]));
-        assert_eq!(ty, resp::ERR);
 
         let (_root3, cfg) = auth_daemon("dauthoff", "off");
         let mut d = test_daemon(&cfg);
@@ -1715,7 +1689,7 @@ mod tests {
         cfg.auth = "required".into();
         assert!(auth_setup(&cfg).unwrap_err().contains("no tokens file"));
         cfg.auth = "optional".into();
-        assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Optional);
+        assert!(auth_setup(&cfg).unwrap_err().contains("\"required\" or \"off\""));
         // a tokens file makes required the default
         auth::write_tokens(&cfg.tokens, &[auth::Token { name: "a".into(), secret: SECRET, extra: String::new() }]).unwrap();
         cfg.auth = String::new();

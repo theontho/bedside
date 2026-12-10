@@ -1,8 +1,8 @@
 //! The btop view's process and sensors boxes: request state (answers from
 //! the daemon's `p` / `n` requests, or the local collector), key handling and
 //! drawing. Requests are sent only while a box is on screen and only to
-//! daemons that advertise them (`procs=` / `sensors=1` info keys), so older
-//! daemons never see an unknown request.
+//! daemons that advertise them (`procs=` / `sensors=1` info keys: no
+//! sensors on Windows, nothing before the host's info has arrived).
 use super::btop::{self, Rect, Reg, Seg, PLAIN};
 use super::input::Act;
 use super::term::{Screen, Style};
@@ -155,8 +155,8 @@ impl PanelState {
     /// Ask the daemon for what the visible boxes show: processes every
     /// sampling interval, at least 2 s and at least the daemon's scan
     /// interval (`interval=` in the P header: 4 s on hosts with many
-    /// processes), sensors every 5 s. Old daemons (no info key) are never
-    /// asked.
+    /// processes), sensors every 5 s. A host whose info does not offer a
+    /// box is never asked for it.
     pub fn maybe_request(&mut self, cn: &mut Conn, info: &Info, interval_s: u32) {
         let now = sys::mono_ns();
         // the first answer after a pause has no rates (window=0): ask again
@@ -1589,7 +1589,7 @@ mod tests {
         assert!(!st.on_key(b'n', &info)); // no per-process network here
         assert_eq!(st.key, Key::Mem);
         assert!(!st.on_key(b'x', &info));
-        info.set(b"host=x\n"); // an older daemon
+        info.set(b"host=x\n"); // no info keys: nothing is offered
         assert!(!st.on_key(b'c', &info));
         assert!(!supports_procs(&info) && !supports_sensors(&info));
     }
@@ -1602,13 +1602,13 @@ mod tests {
         st.want_procs = true;
         st.want_sensors = true;
         let mut info = Info::default();
-        // an older daemon: nothing is sent
-        info.set(b"host=x\nproto=1\n");
+        // the host's info has not arrived: nothing is sent
+        info.set(b"");
         st.maybe_request(&mut cn, &info, 1);
         b.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
         let mut buf = [0u8; 64];
         assert!(std::io::Read::read(&mut b, &mut buf).is_err());
-        // a new one: `p` (key, n) and `n`
+        // the info offers both: `p` (key, n) and `n`
         info.set(b"host=x\nprocs=cpu,mem,disk,energy\nsensors=1\n");
         st.on_key(b'm', &info);
         st.maybe_request(&mut cn, &info, 1);
@@ -1692,13 +1692,13 @@ mod tests {
         let payload = b"sort=time\nkeys=cpu,mem,time\nprocs=3\nwindow=2.00\n\n\
             100\tmac\t50.0\t1024\t-\t-\t-\t-\t-\tmine\t\t1\tR\t4\t3725.50\t1048576\t2048\t-\t-\n\
             101\troot\t20.0\t1024\t-\t-\t-\t-\t-\ttheirs\t\t1\tS\t2\t61.25\t-\t-\t-\t-\n\
-            102\tmac\t5.0\t1024\t-\t-\t-\t-\t-\told-daemon-row\t\t1\tS\t1\n";
+            102\tmac\t5.0\t1024\t-\t-\t-\t-\t-\tshort-row\t\t1\tS\t1\n";
         st.on_procs(payload);
         assert!(st.hdr.keys[Key::Time as usize]);
         assert_eq!(st.rows[0].time, Some(3725.5));
         assert_eq!(st.rows[0].rdtot, Some(1048576.0));
         assert_eq!(st.rows[1].rdtot, None);
-        assert_eq!(st.rows[2].time, None); // an older daemon: no such columns
+        assert_eq!(st.rows[2].time, None); // a short row: missing columns read as -
         // T sorts by TIME+ (offered), twice reverses
         assert!(st.on_key(b'T', &info));
         assert_eq!(st.key, Key::Time);
@@ -1716,12 +1716,6 @@ mod tests {
         st.tree = false;
         assert!(st.on_key(b'o', &info));
         assert_eq!(st.build_view().len(), 3);
-        // a daemon without TIME+ ignores T
-        let mut old = Info::default();
-        old.set(b"procs=cpu,mem\n");
-        st.key = Key::Cpu;
-        assert!(!st.on_key(b'T', &old));
-        assert_eq!(st.key, Key::Cpu);
     }
 
     #[test]
