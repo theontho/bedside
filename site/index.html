@@ -3,13 +3,13 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>bedside: native system monitor for Linux, macOS and Windows</title>
+<title>bedside: overoptimized system monitoring</title>
 <meta name="description" content="A lightweight native system monitor for Linux, macOS and Windows with a 1-second daemon, local time-series store, and fleet TUI in one small Rust binary.">
 <link rel="canonical" href="https://theontho.github.io/bedside/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="bedside">
 <meta property="og:url" content="https://theontho.github.io/bedside/">
-<meta property="og:title" content="bedside: native system monitor for Linux, macOS and Windows">
+<meta property="og:title" content="bedside: overoptimized system monitoring">
 <meta property="og:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, implemented in Zig, Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, Python, and TypeScript and benchmarked side by side.">
 <meta property="og:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta property="og:image:type" content="image/png">
@@ -17,7 +17,7 @@
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="bedside: native system monitor for Linux, macOS and Windows">
+<meta name="twitter:title" content="bedside: overoptimized system monitoring">
 <meta name="twitter:description" content="1-second daemon, local time-series store, and fleet TUI for Linux, macOS and Windows, in one small Rust binary.">
 <meta name="twitter:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels">
@@ -42,14 +42,9 @@
 
 <main id="main">
 <header id="top" class="landing-hero">
-  <p class="eyebrow">Linux, macOS &amp; Windows · Single binary · Written in Rust</p>
-  <h1>Lightweight system monitoring for Linux, macOS and Windows.</h1>
+  <h1>Overoptimized system monitoring.</h1>
   <p class="lede">bedside pairs a 1-second background daemon and local time-series store with an adaptive terminal UI and CLI queries. Watch live CPU, memory, GPUs, sensors, and power across a fleet, scroll back through history, or summarize power cost from one executable.</p>
-  <div class="actions">
-    <a class="btn btn-primary" href="#install">Install &amp; usage</a>
-    <a class="btn btn-secondary" href="performance.html">Performance</a>
-    <a class="btn btn-secondary" href="shootout.html">11-language shootout</a>
-  </div>
+  <p class="actions"><a class="btn btn-primary" href="#install">Install</a></p>
 
   <figure class="shot shot-hero">
     <img src="img/vitals-tui.webp" width="2032" height="1162" alt="Ten bedside terminal UIs side by side in one window, each pane a different size: a large btop-style host view, a classic-style view, the fleet view of three hosts, small and tiny panes, a phone-shaped portrait pane, a narrow sidebar and a one-line-per-metric strip" fetchpriority="high" decoding="async">
@@ -60,7 +55,6 @@
     <div class="stat" role="listitem"><div class="n">0.06-0.25%</div><div class="l">idle daemon CPU (share of one core)</div></div>
     <div class="stat" role="listitem"><div class="n">8-38 MB</div><div class="l">daemon resident memory</div></div>
     <div class="stat" role="listitem"><div class="n">16 ms</div><div class="l">TUI start to its first full frame</div></div>
-    <div class="stat" role="listitem"><div class="n">1 binary</div><div class="l">daemon, TUI &amp; CLI on Linux, macOS &amp; Windows</div></div>
   </div>
 </header>
 
@@ -81,7 +75,7 @@
     </article>
   </div>
 
-  <div class="cols-3" style="margin-top:1.1rem">
+  <div class="cols-3">
     <div class="card">
       <h3>Linux metrics</h3>
       <p>Per-core CPU, frequencies, core temps, load, and PSI pressure; macOS-style memory breakdown (used/kernel/zram/cache/ZFS ARC); disks and network with Tailscale separated; every <code>hwmon</code> sensor; NVIDIA GPUs via <code>dlopen</code> NVML and AMD GPUs/APUs via <code>gpu_metrics</code>; RAPL package watts through a tiny capability-dropped helper.</p>
@@ -186,19 +180,15 @@ bedside fsck                   # verify every chunk CRC and decode</code></pre>
     </table>
   </div>
 
-  <div class="cols-2" style="margin-top:1.5rem">
-    <a class="section-card" href="shootout.html">
-      <span class="eyebrow">Section 2</span>
-      <h3>Performance</h3>
-      <p>Idle daemon CPU and RAM, 2,800-process scaling, TUI and 3-host fleet overhead, CLI/export/import latency, binary sizes, and deployment dependencies across three hosts.</p>
-      <span class="card-link">Explore performance charts</span>
-    </a>
-    <a class="section-card" href="shootout-dev.html">
-      <span class="eyebrow">Section 3</span>
-      <h3>Dev experience</h3>
-      <p>Clean and no-op build times, source lines, 22-group parity matrices, ~80 Zig bugs uncovered during porting, safety and fuzzing records, agent hours, and per-language friction.</p>
-      <span class="card-link">Explore dev benchmarks</span>
-    </a>
+  <div class="cols-2">
+    <div>
+      <h3><a href="shootout.html">Shootout: performance</a></h3>
+      <p class="muted">Idle daemon CPU and RAM, 2,800-process scaling, TUI and 3-host fleet overhead, CLI/export/import latency, binary sizes, and deployment dependencies across three hosts.</p>
+    </div>
+    <div>
+      <h3><a href="shootout-dev.html">Shootout: dev experience</a></h3>
+      <p class="muted">Clean and no-op build times, source lines, 22-group parity matrices, ~80 Zig bugs uncovered during porting, safety and fuzzing records, agent hours, and per-language friction.</p>
+    </div>
   </div>
 </section>
 </main>
@@ -206,7 +196,7 @@ bedside fsck                   # verify every chunk CRC and decode</code></pre>
 <footer>
   <div class="inner">
     <p><a href="index.html">Overview</a> · <a href="performance.html">Performance</a> · <a href="shootout.html">Shootout: performance</a> · <a href="shootout-dev.html">Shootout: dev experience</a> · <a href="https://github.com/theontho/bedside">GitHub</a> · <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">full report</a> · <a href="https://github.com/theontho/bedside/tree/main/docs/shootout">raw CSVs</a></p>
-    <p>Measured 7 December 2026. Static site with no trackers, cookies, or external requests.</p>
+    <p>Measured 7 December 2026.</p>
   </div>
 </footer>
 </body>

@@ -43,7 +43,6 @@
 <main id="main">
 <header id="top">
   <nav class="section-tabs" aria-label="Shootout pages"><a href="shootout.html">Performance</a><a class="is-active" aria-current="page" href="shootout-dev.html">Dev experience</a></nav>
-  <p class="eyebrow">11-language shootout · 90 Claude agents · 13,865 tool calls</p>
   <h1>Dev experience</h1>
   <p class="lede">Build speed, codebase size, byte-for-byte parity against Zig, bugs uncovered during porting, safety checks, agent effort, and the concrete friction each language introduced. Rust was chosen: it is now <code>bedside</code> at the root of the repository, and the other ten are a frozen comparison set in <a href="https://github.com/theontho/bedside/tree/main/testlangs">testlangs/</a>. The Rust row here is today’s <code>bedside</code>.</p>
   <noscript><p class="noscript">Charts and expandable tables require JavaScript. The static report is in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p></noscript>
@@ -59,9 +58,9 @@
     <a href="#friction">Per-language notes</a>
   </nav>
 
-  <div class="callout"><strong>How the ports were built.</strong> Every implementation was written by Claude agents (<code>claude-opus-5-5</code>) in one long Claude Code session (19.75 active coordinator hours across 22.3 wall hours), using the Zig source, format and protocol specs, and earlier ports' notes. First versions took 1.6 to 3.9 active hours in every language; most debugging hours went into matching Zig's output quirks byte for byte.</div>
+  <p><strong>How the ports were built.</strong> Every implementation was written by Claude agents (<code>claude-opus-5-5</code>) in one long Claude Code session (19.75 active coordinator hours across 22.3 wall hours), using the Zig source, format and protocol specs, and earlier ports' notes. First versions took 1.6 to 3.9 active hours in every language; most debugging hours went into matching Zig's output quirks byte for byte.</p>
 
-  <p class="small muted">One colour per language across all charts (colour-vision-deficiency separated), with direct labels on every bar:</p>
+  <p class="small muted">One colour per language in every chart:</p>
   <ul id="langkey" class="langkey" aria-label="Language colours"></ul>
 </header>
 
@@ -181,48 +180,48 @@
   <h2 id="friction-h">Per-language engineering notes</h2>
   <p>Concrete wins and friction points logged in each port's <code>COMPARISON.md</code> during development.</p>
   <div class="cols-2">
-    <article class="card lang-card" style="--lc:var(--rs)">
-      <h3>Rust</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--rs)"></span>Rust</h3>
       <p>Borrow splitting in draw code required about ten statement reorderings; signal handlers went through <code>AtomicPtr</code>; 118 <code>unsafe</code> blocks sit strictly at the C boundary. Its own bugs were pure logic issues (monotonic clock origin, <code>-0.0</code> from empty <code>sum()</code>, split HTTP writes). Dropped its only non-<code>libc</code> crate (<code>lzma-rs</code>) to enforce the LZMA end check directly.</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--zig)">
-      <h3>Zig (reference)</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--zig)"></span>Zig (reference)</h3>
       <p>Zero-setup cross-compilation is the standout tool feature. Moving to 0.17 brought ~15 stdlib and build-system breaks (<code>std.posix</code> shrank, <code>std.Thread.sleep</code> and <code>**</code> removed, readers/writers redone). Its stdlib xz decoder skipped block checks and accepted truncated archives, so vitals parses the xz container itself.</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--c)">
-      <h3>C</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--c)"></span>C</h3>
       <p>Silent overflow forced explicit wrap/saturate/reject checks on untrusted inputs, backed by one bounds-checked reader (<code>rd_t</code>) and UBSan (<code>-fno-sanitize-recover</code>) on every test. GCC 16 added extra <code>-Werror</code> warnings on Linux. Caught the most serious Zig bugs, including the remote daemon crash and 11 GB import.</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--cpp)">
-      <h3>C++</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--cpp)"></span>C++</h3>
       <p>RAII eliminated cleanup paths and macOS leaks; <code>std::expected</code> and <code>optional</code> made errors explicit. Overflow stays silent, clang and GCC disagree on several constructs (requiring both in CI), ASan caught a dangling <code>string_view</code> into a temporary, and header edits trigger slow rebuilds.</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--odin)">
-      <h3>Odin</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--odin)"></span>Odin</h3>
       <p>Easiest C-style port (slices, <code>defer</code>, multiple returns, direct C FFI, zeroed memory, release bounds checks). Trade-offs: silent wrapping integers, unspecified float-to-int conversions, unchecked errors, a single flat package namespace (causing merge clashes), and no incremental builds.</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--go)">
-      <h3>Go</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--go)"></span>Go</h3>
       <p>Goroutines, <code>net</code> timeouts, <code>go vet</code>, native fuzzing, and the race detector worked out of the box with fast clean builds. Friction: cgo for macOS and NVML turned cross-compiling into a <code>zig cc</code> problem; macOS <code>kill -SEGV</code> cannot restore the terminal; no stdlib xz (750-line custom decoder).</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--nim)">
-      <h3>Nim</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--nim)"></span>Nim</h3>
       <p><code>-d:release</code> keeps bounds, overflow, and range checks; <code>importc</code> made C bindings fast; survived every hostile-daemon case on the first audit. Friction: no signed wrapping operators, style-insensitive identifiers clashing with stdlib (<code>getenv</code>/<code>getEnv</code>), and a mis-scoped <code>defer</code> that unloaded NVML on the success path.</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--swift)">
-      <h3>Swift</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--swift)"></span>Swift</h3>
       <p>Bounds, overflow, and NaN traps remain active in release and CoreFoundation objects are memory-managed. Friction: avoiding Foundation to keep Linux binaries at 8.7 MB instead of 56 MB forced rewriting basics; Swift 6.4 vs 6.2.1 mismatches; whole-module release rebuilds; Arch requires an Ubuntu tarball with symlinked sonames.</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--objc)">
-      <h3>Objective-C</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--objc)"></span>Objective-C</h3>
       <p>ARC and Foundation fit macOS IOKit/CF cleanly, while hot paths stayed plain C. <code>NSString</code> rejects invalid UTF-8, overflow is silent, and Linux required building GNUstep Base and libobjc2 from source (four attempts, three compiler workarounds, plus ivar link errors during catch-up).</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--py)">
-      <h3>Python</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--py)"></span>Python</h3>
       <p>Zero build step, stdlib only, clean under <code>mypy --strict</code>. Friction: <code>select.select</code> fails above 1,024 fds during large process scans; no <code>f32</code>; unchecked <code>ctypes</code>. A variable renamed for mypy left a stale binding that crash-looped the NVIDIA daemon until deployment testing.</p>
     </article>
-    <article class="card lang-card" style="--lc:var(--ts)">
-      <h3>TypeScript (Bun)</h3>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--ts)"></span>TypeScript (Bun)</h3>
       <p><code>bun:ffi</code> calls IOKit, IOReport, SMC, and NVML without a C compiler; <code>tsc</code> runs in 0.25 s. Friction: every <code>i64</code> requires a <code>number</code>/<code>bigint</code> split (double precision loss hung WAL recovery in fuzzing); Bun ignores listen backlog; JSC spawned one GC thread per core until capped; macOS code signing kills compiled binaries, requiring a pinned <code>bun</code> bundle.</p>
     </article>
   </div>
@@ -243,7 +242,7 @@
 <footer>
   <div class="inner">
     <p><a href="index.html">Overview</a> · <a href="performance.html">Performance</a> · <a href="shootout.html">Shootout: performance</a> · <a href="shootout-dev.html">Shootout: dev experience</a> · <a href="https://github.com/theontho/bedside">GitHub</a> · <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">full report</a> · <a href="https://github.com/theontho/bedside/tree/main/docs/shootout">raw CSVs</a></p>
-    <p>Measured 7 December 2026. Static site with no trackers, cookies, or external requests.</p>
+    <p>Measured 7 December 2026.</p>
   </div>
 </footer>
 <script src="app.js" defer></script>
