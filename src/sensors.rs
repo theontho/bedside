@@ -397,26 +397,12 @@ impl Hwmon {
                 continue;
             }
             let Ok(fd) = std::fs::File::open(format!("{dir}/{f}")) else { continue };
-            let igroup: &'static str = if kind == Kind::Fan && group != "gpu" {
-                "fans"
-            } else {
-                match kind {
-                    Kind::In => {
-                        if group == "gpu" {
-                            group
-                        } else {
-                            "voltage"
-                        }
-                    }
-                    Kind::Curr => {
-                        if group == "gpu" {
-                            group
-                        } else {
-                            "current"
-                        }
-                    }
-                    _ => group,
-                }
+            // a GPU keeps its fans, voltages and currents in its own group
+            let igroup: &'static str = match kind {
+                Kind::Fan if group != "gpu" => "fans",
+                Kind::In if group != "gpu" => "voltage",
+                Kind::Curr if group != "gpu" => "current",
+                _ => group,
             };
             let board = group == "board" && kind == Kind::Temp;
             let pre = KIND_PREFIX[kind as usize];
