@@ -1032,7 +1032,7 @@ impl<'a> Daemon<'a> {
                     self.write_live(out);
                 }
             }
-            req::QUERY | req::QUERY_COMPACT => {
+            req::QUERY => {
                 let mut r = Reader::new(payload);
                 let (start, stop) = (r.i64le().map_err(|_| "Corrupt")?, r.i64le().map_err(|_| "Corrupt")?);
                 let step = r.u32le().map_err(|_| "Corrupt")?.max(1);
@@ -1047,11 +1047,7 @@ impl<'a> Daemon<'a> {
                 check_query(start, stop, step, &raw)?;
                 let names: Vec<&str> = raw.iter().map(|b| std::str::from_utf8(b).unwrap_or("\0")).collect();
                 let res = self.db.query(&self.reg, &names, start, stop, step);
-                if ty == req::QUERY_COMPACT {
-                    proto::encode_result_compact(out, &res, Some(&raw));
-                } else {
-                    proto::encode_result_raw(out, &res, Some(&raw));
-                }
+                proto::encode_result_compact(out, &res, Some(&raw));
             }
             req::JOBS => {
                 let since = Reader::new(payload).i64le().unwrap_or(0);
@@ -1070,7 +1066,7 @@ impl<'a> Daemon<'a> {
             req::JOB_SERIES => {
                 let key = proto::read_str16(&mut Reader::new(payload)).map_err(|_| "Corrupt")?;
                 let j = self.jobs.as_ref().ok_or("NoJobs")?;
-                proto::encode_result(out, &j.series(key));
+                proto::encode_result_compact(out, &j.series(key), None);
             }
             req::PROCS => {
                 let tcp = self.clients[ci].tcp;
@@ -1198,7 +1194,7 @@ mod tests {
 
     fn query_frame(start: i64, stop: i64, step: u32, names: &[&str]) -> Vec<u8> {
         let mut b = Vec::new();
-        proto::encode_query_as(&mut b, false, start, stop, step, names);
+        proto::encode_query(&mut b, start, stop, step, names);
         b
     }
 
@@ -1313,42 +1309,49 @@ mod tests {
         assert!(!d.clients[0].dead);
         let mut buf = vec![0u8; 1 << 16];
         let n = c.read(&mut buf).unwrap();
-        assert_eq!(buf[4], b'R', "{:?}", String::from_utf8_lossy(&buf[4..n.min(40)]));
+        assert_eq!(buf[4], b'C', "{:?}", String::from_utf8_lossy(&buf[4..n.min(40)]));
         let body = &buf[5..n];
         let win = |pat: &[u8]| body.windows(pat.len()).any(|w| w == pat);
         assert!(win(b"\x02\x00\xff\xfe"), "raw name echoed");
         assert!(win(b"\x05\x00cpu\0x"));
     }
 
-    /// `c` is answered with `C`, which decodes to what `q` answers.
+    /// A query is answered with `C`, holding the buckets an `R` of the same
+    /// result would; the old query `q` is refused.
     #[test]
-    fn compact_query_answers_like_query() {
+    fn query_answers_compact_and_q_is_gone() {
         let (_root, cfg) = test_cfg("dqc");
         let mut d = test_daemon(&cfg);
         let mut c = attach(&mut d);
         let now = sys::now();
-        let mut frames = Vec::new();
-        for compact in [false, true] {
-            let mut b = Vec::new();
-            proto::encode_query_as(&mut b, compact, now - 600, now, 10, &["cpu", "nope"]);
-            c.write_all(&b).unwrap();
+        let ask = |d: &mut Daemon, c: &mut LocalStream, b: &[u8]| {
+            c.write_all(b).unwrap();
             d.read_client(0);
             let mut buf = vec![0u8; 1 << 16];
             let n = c.read(&mut buf).unwrap();
             buf.truncate(n);
-            frames.push(buf);
-        }
-        assert_eq!((frames[0][4], frames[1][4]), (resp::RESULT, resp::COMPACT));
-        assert!(frames[1].len() < frames[0].len());
-        let (r, k) = (proto::decode_any(frames[0][4], &frames[0][5..]).unwrap(), proto::decode_any(frames[1][4], &frames[1][5..]).unwrap());
+            buf
+        };
+        let mut b = Vec::new();
+        proto::encode_query(&mut b, now - 600, now, 10, &["cpu", "nope"]);
+        let got = ask(&mut d, &mut c, &b);
+        assert_eq!(got[4], resp::COMPACT);
+        let k = proto::decode_any(got[4], &got[5..]).unwrap();
+        let mut rb = Vec::new();
+        proto::encode_result(&mut rb, &d.db.query(&d.reg, &["cpu", "nope"], now - 600, now, 10));
+        let r = proto::decode_result(&rb[5..]).unwrap();
+        assert!(got.len() < rb.len());
         assert_eq!((r.nb, r.series.len()), (k.nb, k.series.len()));
         for (a, b) in r.series.iter().zip(&k.series) {
             assert_eq!((&a.name, a.scale), (&b.name, b.scale));
             assert!(a.b.iter().zip(&b.b).all(|(x, y)| (x.n, x.min, x.avg, x.max) == (y.n, y.min, y.avg, y.max)));
         }
+        b[4] = b'q';
+        let got = ask(&mut d, &mut c, &b);
+        assert_eq!((got[4], &got[5..]), (resp::ERR, &b"UnknownRequest"[..]));
     }
 
-    /// Regression: `q` with start = i64::MIN, end = i64::MAX overflowed
+    /// Regression: a query with start = i64::MIN, end = i64::MAX overflowed
     /// `stop - start` and killed the daemon.
     #[test]
     fn extreme_query_times_get_bad_range_not_a_panic() {
