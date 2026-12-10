@@ -1,0 +1,260 @@
+//! Windows support: what libc gives the Unix builds (sockets, polling,
+//! console modes, clocks), from the Win32 API.
+pub mod console;
+pub mod ffi;
+pub mod net;
+pub mod pipe;
+pub mod procs;
+
+use ffi::*;
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+/// NUL-terminated UTF-16 for a Win32 `W` function.
+pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// UTF-16 (up to the first NUL) as a String.
+pub fn from_wide(w: &[u16]) -> String {
+    let n = w.iter().position(|&c| c == 0).unwrap_or(w.len());
+    OsString::from_wide(&w[..n]).to_string_lossy().into_owned()
+}
+
+/// QueryPerformanceCounter in nanoseconds (time since boot).
+pub fn mono_ns() -> u64 {
+    static FREQ: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    let f = *FREQ.get_or_init(|| {
+        let mut f = 0i64;
+        // SAFETY: valid out-pointer.
+        unsafe { QueryPerformanceFrequency(&mut f) };
+        f.max(1)
+    });
+    let mut c = 0i64;
+    // SAFETY: valid out-pointer.
+    unsafe { QueryPerformanceCounter(&mut c) };
+    (c as u128 * 1_000_000_000 / f as u128) as u64
+}
+
+/// CPU time (user + kernel) of the calling thread in ns.
+/// CPU time of this thread. Windows charges thread times a whole clock
+/// tick (15.6 ms) at a time, so short spans read 0: count CPU cycles
+/// instead, in the time-stamp counter's units, and convert.
+pub fn thread_cpu_ns() -> u64 {
+    let mut c = 0u64;
+    // SAFETY: the pseudo-handle and an out-pointer.
+    if unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) } == 0 {
+        let (mut a, mut b, mut k, mut u) = Default::default();
+        // SAFETY: the pseudo-handle and four valid out-pointers.
+        unsafe { GetThreadTimes(GetCurrentThread(), &mut a, &mut b, &mut k, &mut u) };
+        return (k.u64() + u.u64()) * 100;
+    }
+    cycles_to_ns(c)
+}
+
+/// CPU time of this process, in cycles converted as for `thread_cpu_ns`.
+pub fn process_cpu_ns() -> u64 {
+    let mut c = 0u64;
+    // SAFETY: the pseudo-handle and an out-pointer.
+    unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut c) };
+    cycles_to_ns(c)
+}
+
+/// Cycle counts tick with the time-stamp counter; its rate, measured once
+/// against the monotonic clock over 20 ms (a sleep: the counter runs on).
+fn cycles_to_ns(c: u64) -> u64 {
+    static PER_NS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let per_ns = *PER_NS.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: rdtsc has no preconditions on x86_64.
+            let (t0, c0) = (mono_ns(), unsafe { std::arch::x86_64::_rdtsc() });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // SAFETY: as above.
+            let (t1, c1) = (mono_ns(), unsafe { std::arch::x86_64::_rdtsc() });
+            ((c1 - c0) as f64 / (t1 - t0).max(1) as f64).max(0.1)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            1.0
+        }
+    });
+    (c as f64 / per_ns) as u64
+}
+
+/// (user+kernel CPU microseconds, peak working set KiB) of this process.
+pub fn rusage() -> (i64, i64) {
+    let (mut a, mut b, mut k, mut u) = Default::default();
+    let mut m = PROCESS_MEMORY_COUNTERS_EX { cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32, ..Default::default() };
+    // SAFETY: the pseudo-handle and valid out-pointers of the right sizes.
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), &mut a, &mut b, &mut k, &mut u);
+        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb);
+    }
+    (((k.u64() + u.u64()) / 10) as i64, (m.PeakWorkingSetSize / 1024) as i64)
+}
+
+pub fn hostname() -> String {
+    let mut buf = [0u16; 256];
+    let mut n = buf.len() as u32;
+    // SAFETY: buf holds n UTF-16 units.
+    if unsafe { GetComputerNameExW(ComputerNameDnsHostname, buf.as_mut_ptr(), &mut n) } == 0 {
+        return std::env::var("COMPUTERNAME").map(|s| s.to_lowercase()).unwrap_or_else(|_| "localhost".into());
+    }
+    from_wide(&buf[..n as usize])
+}
+
+/// Every IPv4 address of this machine as (interface index, dotted text).
+pub fn ipv4_addrs() -> Vec<(String, String)> {
+    let mut n: u32 = 0;
+    // SAFETY: a size query with a null buffer.
+    unsafe { GetIpAddrTable(std::ptr::null_mut(), &mut n, 0) };
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u64; (n as usize).div_ceil(8)];
+    // SAFETY: buf holds n bytes, 8-aligned.
+    if unsafe { GetIpAddrTable(buf.as_mut_ptr().cast(), &mut n, 0) } != 0 {
+        return Vec::new();
+    }
+    let p = buf.as_ptr() as *const u8;
+    // SAFETY: MIB_IPADDRTABLE: a u32 count, then the rows.
+    let count = unsafe { *(p as *const u32) } as usize;
+    let rows = unsafe { std::slice::from_raw_parts(p.add(4) as *const MIB_IPADDRROW, count) };
+    rows.iter()
+        .map(|r| {
+            let a = r.dwAddr.to_ne_bytes();
+            (r.dwIndex.to_string(), format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3]))
+        })
+        .collect()
+}
+
+/// Fill `buf` from the system's preferred random source.
+pub fn random(buf: &mut [u8]) -> bool {
+    // SAFETY: buf is valid for buf.len() bytes.
+    unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0 }
+}
+
+/// A string value under HKEY_LOCAL_MACHINE.
+pub fn reg_string(key: &str, value: &str) -> Option<String> {
+    let (k, v) = (wide(key), wide(value));
+    let mut buf = [0u16; 512];
+    let mut n = (buf.len() * 2) as u32;
+    // SAFETY: buf holds n bytes; the key and value names are NUL-terminated.
+    let r = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut n)
+    };
+    if r != 0 {
+        return None;
+    }
+    Some(from_wide(&buf).trim().to_string())
+}
+
+/// An owned process handle.
+pub struct Process(pub HANDLE);
+
+impl Process {
+    pub fn open(pid: u32, access: u32) -> Option<Process> {
+        // SAFETY: OpenProcess has no memory arguments.
+        let h = unsafe { OpenProcess(access, 0, pid) };
+        (!h.is_null()).then_some(Process(h))
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // SAFETY: the handle is owned.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// A process's command line (Windows 8.1 and later; needs only limited
+/// query access, so it works for most processes of other users too).
+pub fn command_line(pid: u32, scratch: &mut Vec<u64>) -> Option<String> {
+    let p = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    if scratch.len() < 512 {
+        scratch.resize(512, 0);
+    }
+    for _ in 0..3 {
+        let mut ret = 0u32;
+        let bytes = (scratch.len() * 8) as u32;
+        // SAFETY: scratch holds `bytes` bytes, 8-aligned.
+        let st = unsafe { NtQueryInformationProcess(p.0, ProcessCommandLineInformation, scratch.as_mut_ptr().cast(), bytes, &mut ret) };
+        if st == STATUS_INFO_LENGTH_MISMATCH || (st as u32 == 0x8000_0005) || (st as u32 == 0xC000_0023) {
+            scratch.resize((ret as usize).div_ceil(8) + 8, 0);
+            continue;
+        }
+        if st != 0 {
+            return None;
+        }
+        // SAFETY: the buffer starts with a UNICODE_STRING pointing into it.
+        let us = unsafe { &*(scratch.as_ptr() as *const UNICODE_STRING) };
+        if us.Buffer.is_null() {
+            return Some(String::new());
+        }
+        let s = unsafe { std::slice::from_raw_parts(us.Buffer, us.Length as usize / 2) };
+        return Some(OsString::from_wide(s).to_string_lossy().into_owned());
+    }
+    None
+}
+
+/// Split a Windows command line into arguments (CommandLineToArgvW rules,
+/// simplified: quotes group, backslashes before a quote escape it).
+pub fn split_args(cmd: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut inq = false;
+    let mut have = false;
+    let mut bs = 0usize;
+    for c in cmd.chars() {
+        match c {
+            '\\' => {
+                bs += 1;
+                have = true;
+            }
+            '"' => {
+                cur.extend(std::iter::repeat_n('\\', bs / 2));
+                if bs % 2 == 1 {
+                    cur.push('"');
+                } else {
+                    inq = !inq;
+                }
+                bs = 0;
+                have = true;
+            }
+            ' ' | '\t' if !inq => {
+                cur.extend(std::iter::repeat_n('\\', bs));
+                bs = 0;
+                if have {
+                    out.push(std::mem::take(&mut cur));
+                    have = false;
+                }
+            }
+            _ => {
+                cur.extend(std::iter::repeat_n('\\', bs));
+                bs = 0;
+                cur.push(c);
+                have = true;
+            }
+        }
+    }
+    cur.extend(std::iter::repeat_n('\\', bs));
+    if have {
+        out.push(cur);
+    }
+    out
+}
+
+/// Windows FILETIME (100 ns since 1601) to Unix seconds.
+pub fn filetime_unix(ft: u64) -> i64 {
+    (ft / 10_000_000) as i64 - 11_644_473_600
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn split_args() {
+        assert_eq!(super::split_args(r#"C:\x\node.exe "a b" c\d "e\"f" """#), vec![r"C:\x\node.exe", "a b", r"c\d", "e\"f", ""]);
+        assert_eq!(super::split_args(r#"x "a\\" b"#), vec!["x", r"a\", "b"]);
+    }
+}

@@ -24,7 +24,7 @@ use crate::sys;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write as _};
-use std::os::unix::fs::FileExt;
+use crate::sys::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -316,7 +316,7 @@ fn read_text<'a>(f: &Option<File>, buf: &'a mut [u8]) -> Option<&'a str> {
 type DirStamp = (i64, i64, i64, i64, u64);
 
 fn dir_stamp(p: &Path) -> Option<DirStamp> {
-    use std::os::unix::fs::MetadataExt;
+    use crate::sys::MetadataExt;
     let m = std::fs::metadata(p).ok()?;
     Some((m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.nlink()))
 }

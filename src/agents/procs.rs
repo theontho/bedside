@@ -18,9 +18,9 @@ pub struct PInfo {
     pub comm: String,
     /// CPU time (ns) and resident memory (bytes), when already known
     /// (Linux: from the same /proc read)
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub cpu_ns: Option<u64>,
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub rss: Option<u64>,
 }
 
@@ -66,6 +66,8 @@ pub fn classify(comm: &str, args: &[&str]) -> Option<Kind> {
         if a.starts_with('-') {
             continue;
         }
+        // Windows paths: C:\...\node_modules\@openai\codex\bin\codex.js
+        let a = &a.replace('\\', "/");
         for (pkg, k) in [
             ("@anthropic-ai/claude-code", Kind::Claude),
             ("@openai/codex", Kind::Codex),
@@ -277,8 +279,6 @@ pub fn cwd(pid: i32) -> String {
     String::from_utf8_lossy(&buf[..k as usize]).into_owned()
 }
 
-#[cfg(target_os = "linux")]
-pub struct Usage;
 
 #[cfg(target_os = "linux")]
 impl Usage {
@@ -373,6 +373,55 @@ impl Usage {
     }
 }
 
+/// Every process (Windows): names without ".exe", lowercased; a parent
+/// that started after its child is a reused pid, not the parent.
+#[cfg(windows)]
+pub fn table() -> Vec<PInfo> {
+    let mut out = Vec::new();
+    crate::win::procs::scan(&mut Vec::new(), |w| {
+        let lower = w.name.to_ascii_lowercase();
+        out.push(PInfo {
+            pid: w.pid as i32,
+            ppid: w.ppid as i32,
+            start: w.start,
+            comm: lower.strip_suffix(".exe").unwrap_or(&lower).to_string(),
+            cpu_ns: Some(w.cpu_ns),
+            rss: Some(w.mem),
+        });
+    });
+    let starts: FastMap<i32, u64> = out.iter().map(|p| (p.pid, p.start)).collect();
+    for p in &mut out {
+        if starts.get(&p.ppid).is_none_or(|&s| s > p.start) {
+            p.ppid = 0;
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub fn args(pid: i32) -> Vec<String> {
+    crate::win::command_line(pid as u32, &mut Vec::new()).map(|c| crate::win::split_args(&c)).unwrap_or_default()
+}
+
+#[cfg(windows)]
+pub fn cwd(pid: i32) -> String {
+    crate::win::procs::cwd(pid as u32).unwrap_or_default()
+}
+
+#[cfg(any(target_os = "linux", windows))]
+pub struct Usage;
+
+#[cfg(windows)]
+impl Usage {
+    pub fn new() -> Self {
+        Usage
+    }
+    /// (CPU ns, private working set bytes), from the process list.
+    pub fn read(&mut self, p: &PInfo) -> Option<(u64, u64)> {
+        Some((p.cpu_ns?, p.rss?))
+    }
+}
+
 /// The running agents with their tree totals.
 pub fn scan() -> Vec<Agent> {
     let table = table();
@@ -410,6 +459,7 @@ mod tests {
     #[test]
     fn agents_by_name_or_script_outermost_only() {
         assert_eq!(classify("claude", &[]), Some(Kind::Claude));
+        assert_eq!(classify("node", &["node", r"C:\Users\dev\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js"]), Some(Kind::Codex));
         assert_eq!(classify("2.1.30", &[]), Some(Kind::Claude));
         assert_eq!(classify("node", &["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"]), Some(Kind::Codex));
         assert_eq!(classify("node", &["node", "--no-warnings", "/home/u/.npm/bin/pi"]), Some(Kind::Pi));

@@ -15,12 +15,31 @@
 //!   are counted as unreadable): CPU time, phys_footprint, disk bytes and
 //!   ri_energy_nj (measured energy). Network per process comes from
 //!   /usr/bin/nettop, run once per refresh while a client sorts by network.
+//! - Windows: NtQuerySystemInformation lists every process of every user:
+//!   CPU time, private working set, I/O bytes (all reads and writes, not
+//!   only disk). No per-process network or energy.
 // Readers for one OS (procfs and hwmon on Linux, proc_pid_rusage and the
 // SMC on macOS) are unused on the other; their tests run everywhere.
 #![allow(dead_code)]
 use crate::sys::{self, zf};
 use std::collections::HashMap;
 use std::fmt::Write as _;
+
+/// Signal numbers for the signal menu (Windows has no kill(2): see
+/// `crate::win::procs::signal` for what each one does there).
+#[cfg(unix)]
+pub mod sig {
+    pub use libc::{SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGSTOP, SIGTERM};
+}
+#[cfg(windows)]
+pub mod sig {
+    pub const SIGHUP: i32 = 1;
+    pub const SIGINT: i32 = 2;
+    pub const SIGKILL: i32 = 9;
+    pub const SIGTERM: i32 = 15;
+    pub const SIGCONT: i32 = 18;
+    pub const SIGSTOP: i32 = 19;
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Key {
@@ -498,14 +517,19 @@ pub struct Users {
 impl Users {
     pub fn name(&mut self, uid: u32) -> &str {
         self.map.entry(uid).or_insert_with(|| {
-            // SAFETY: getpwuid returns NULL or a pointer to a static passwd
-            // whose pw_name is NUL-terminated; it is copied at once.
-            let pw = unsafe { libc::getpwuid(uid) };
-            if pw.is_null() || unsafe { (*pw).pw_name }.is_null() {
-                return uid.to_string();
+            #[cfg(windows)]
+            return uid.to_string();
+            #[cfg(unix)]
+            {
+                // SAFETY: getpwuid returns NULL or a pointer to a static passwd
+                // whose pw_name is NUL-terminated; it is copied at once.
+                let pw = unsafe { libc::getpwuid(uid) };
+                if pw.is_null() || unsafe { (*pw).pw_name }.is_null() {
+                    return uid.to_string();
+                }
+                let s = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_bytes();
+                String::from_utf8_lossy(sys::utf8_prefix(s, 23)).into_owned()
             }
-            let s = unsafe { std::ffi::CStr::from_ptr((*pw).pw_name) }.to_bytes();
-            String::from_utf8_lossy(sys::utf8_prefix(s, 23)).into_owned()
         })
     }
 }
@@ -632,6 +656,9 @@ pub struct Scanner {
     v6_ok: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     args_buf: Vec<u8>,
+    /// Windows: the system process list buffer, kept between scans
+    #[cfg(windows)]
+    win_buf: Vec<u64>,
     #[cfg(target_os = "macos")]
     helper: crate::macos_helper::Client,
     /// 12-hour per-app energy (macOS; ticked by tick_ledger)
@@ -666,6 +693,7 @@ impl Scanner {
 
     /// A scanner reading processes under `root` (Linux; tests use a fake one).
     pub fn new_at(root: &str) -> Scanner {
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut s = Scanner {
             list: Vec::new(),
             prev: HashMap::default(),
@@ -688,6 +716,8 @@ impl Scanner {
             tb: (1, 1),
             v6_ok: false,
             args_buf: Vec::new(),
+            #[cfg(windows)]
+            win_buf: Vec::new(),
             #[cfg(target_os = "macos")]
             helper: crate::macos_helper::Client::default_path(),
             #[cfg(target_os = "macos")]
@@ -817,6 +847,11 @@ impl Scanner {
         {
             let _ = cpu_w;
             self.scan_mac(dt);
+        }
+        #[cfg(windows)]
+        {
+            let _ = cpu_w;
+            self.scan_win(dt);
         }
         Self::close_fds(&mut self.prev, &mut self.open_fds); // processes that are gone
         std::mem::swap(&mut self.prev, &mut self.next);
@@ -1060,7 +1095,24 @@ impl Scanner {
         self.pids = pids;
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(windows)]
+    fn scan_win(&mut self, dt: f64) {
+        let mut buf = std::mem::take(&mut self.win_buf);
+        let mut rows = Vec::new();
+        crate::win::procs::scan(&mut buf, |p| rows.push(p));
+        self.win_buf = buf;
+        for w in rows {
+            self.push_mac_proc(dt, w.pid as i32, w.start, w.cpu_ns, w.mem, w.rd, w.wr, None);
+            if let Some(p) = self.list.last_mut() {
+                p.ppid = w.ppid as i32;
+                p.state = w.state;
+                p.threads = w.threads;
+                p.set_name(w.name.strip_suffix(".exe").unwrap_or(&w.name).as_bytes());
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
     #[allow(clippy::too_many_arguments)]
     fn push_mac_proc(&mut self, dt: f64, pid: i32, start: u64, cpu_ns: u64, mem: u64, rd: u64, wr: u64, energy: Option<u64>) {
         let mut p = Proc { pid, mem: Some(mem), time_s: Some(cpu_ns as f64 / 1e9), rdtot: Some(rd), wrtot: Some(wr), ..Default::default() };
@@ -1190,7 +1242,14 @@ impl Scanner {
                 write_row(out, &self.list[i], &m.user, args);
                 continue;
             }
+            #[cfg(windows)]
+            let (user, args) = (
+                crate::win::procs::user_of(pid as u32).unwrap_or_default(),
+                if o.args { crate::win::command_line(pid as u32, &mut Vec::new()).map(|a| sys::str_prefix(&a, 512).to_string()).unwrap_or_default() } else { String::new() },
+            );
+            #[cfg(unix)]
             let mut user = String::new();
+            #[cfg(unix)]
             let mut args = String::new();
             #[cfg(target_os = "linux")]
             {
@@ -1311,8 +1370,20 @@ pub enum PAction {
 }
 
 /// Signals offered by the signal menu, in menu order (keys 1-6).
-pub const SIGNALS: [(i32, &str); 6] =
-    [(libc::SIGTERM, "TERM"), (libc::SIGKILL, "KILL"), (libc::SIGHUP, "HUP"), (libc::SIGINT, "INT"), (libc::SIGSTOP, "STOP"), (libc::SIGCONT, "CONT")];
+#[cfg(unix)]
+pub const SIGNALS: &[(i32, &str)] =
+    &[(sig::SIGTERM, "TERM"), (sig::SIGKILL, "KILL"), (sig::SIGHUP, "HUP"), (sig::SIGINT, "INT"), (sig::SIGSTOP, "STOP"), (sig::SIGCONT, "CONT")];
+/// What Windows can do to another process: end it (there is no polite
+/// request to send an arbitrary process), suspend or resume it.
+#[cfg(windows)]
+pub const SIGNALS: &[(i32, &str)] = &[(sig::SIGTERM, "end"), (sig::SIGSTOP, "suspend"), (sig::SIGCONT, "resume")];
+/// `K`: the first entry (SIGTERM; on Windows, end).
+pub const TERM: (i32, &str) = SIGNALS[0];
+/// The menu as the process box's bottom line and the detail card show it.
+#[cfg(unix)]
+pub const MENU: (&str, &str) = ("1term 2kill 3hup 4int 5stop 6cont +/-nice", " signal: 1-6 · +/- nice ");
+#[cfg(windows)]
+pub const MENU: (&str, &str) = ("1end 2suspend 3resume +/-priority", " 1 end · 2 suspend · 3 resume · +/- priority ");
 
 /// How much `+` / `-` in the signal menu change the nice value.
 pub const RENICE_STEP: i32 = 5;
@@ -1321,20 +1392,39 @@ impl PAction {
     /// Menu entry `k` (b'1'..b'6' signals, b'+' / b'-' renice).
     pub fn from_menu_key(k: u8) -> Option<PAction> {
         match k {
-            b'1'..=b'6' => SIGNALS.get((k - b'1') as usize).map(|&(n, s)| PAction::Signal(n, s)),
+            b'1'..=b'9' => SIGNALS.get((k - b'1') as usize).map(|&(n, s)| PAction::Signal(n, s)),
             b'+' | b'=' => Some(PAction::Renice(RENICE_STEP)),
             b'-' | b'_' => Some(PAction::Renice(-RENICE_STEP)),
             _ => None,
         }
     }
 
-    /// "SIGKILL", "nice +5"
+    /// "SIGKILL", "nice +5"; on Windows "end", "priority down"
     pub fn label(self) -> String {
         match self {
+            PAction::Signal(_, s) if sys::IS_WINDOWS => s.to_string(),
             PAction::Signal(_, s) => format!("SIG{s}"),
+            PAction::Renice(d) if sys::IS_WINDOWS => format!("priority {}", if d > 0 { "down" } else { "up" }),
             PAction::Renice(d) => format!("nice {d:+}"),
         }
     }
+}
+
+#[cfg(windows)]
+pub fn nice_of(pid: i32) -> Option<i32> {
+    if pid <= 0 {
+        return None;
+    }
+    crate::win::procs::nice_of(pid as u32)
+}
+
+/// The local user's name (the process box's scope filter).
+pub fn my_user() -> String {
+    #[cfg(windows)]
+    return crate::win::procs::my_user();
+    #[cfg(unix)]
+    // SAFETY: getuid has no arguments and cannot fail.
+    return Users::default().name(unsafe { libc::getuid() }).to_string();
 }
 
 #[cfg(target_os = "linux")]
@@ -1342,13 +1432,14 @@ fn errno_loc() -> *mut libc::c_int {
     // SAFETY: always valid for the calling thread.
     unsafe { libc::__errno_location() }
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn errno_loc() -> *mut libc::c_int {
     // SAFETY: always valid for the calling thread.
     unsafe { libc::__error() }
 }
 
 /// The nice value of a process (None: gone or unreadable).
+#[cfg(unix)]
 pub fn nice_of(pid: i32) -> Option<i32> {
     if pid <= 0 {
         return None;
@@ -1370,18 +1461,41 @@ pub fn act(pid: i32, a: PAction) -> Result<String, String> {
     }
     match a {
         PAction::Signal(sig, name) => {
+            #[cfg(windows)]
+            let sent = crate::win::procs::signal(pid as u32, sig).is_ok();
             // SAFETY: kill(2) to one user-confirmed local pid.
-            if unsafe { libc::kill(pid, sig) } == 0 {
+            #[cfg(unix)]
+            let sent = unsafe { libc::kill(pid, sig) } == 0;
+            let e = std::io::Error::last_os_error();
+            #[cfg(windows)]
+            return match sent {
+                true => Ok(format!("{} pid {pid}", crate::win::procs::past_tense(name))),
+                false => Err(format!("cannot {name} pid {pid}: {e}")),
+            };
+            #[cfg(unix)]
+            if sent {
                 Ok(format!("sent SIG{name} to pid {pid}"))
             } else {
-                Err(format!("cannot SIG{name} pid {pid}: {}", std::io::Error::last_os_error()))
+                Err(format!("cannot SIG{name} pid {pid}: {e}"))
             }
         }
+        #[cfg(windows)]
+        PAction::Renice(d) => {
+            use crate::win::procs::{priority_name, set_nice, step_nice};
+            let Some(cur) = nice_of(pid) else { return Err(format!("cannot read the priority of pid {pid}: {}", std::io::Error::last_os_error())) };
+            let new = step_nice(cur, d > 0);
+            match set_nice(pid as u32, new) {
+                Ok(()) => Ok(format!("pid {pid} priority {} -> {}", priority_name(cur), priority_name(new))),
+                Err(e) => Err(format!("cannot change the priority of pid {pid}: {e}")),
+            }
+        }
+        #[cfg(unix)]
         PAction::Renice(d) => {
             let Some(cur) = nice_of(pid) else { return Err(format!("cannot read nice of pid {pid}: {}", std::io::Error::last_os_error())) };
             let new = (cur + d).clamp(-20, 19);
             // SAFETY: setpriority has no memory arguments.
-            if unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, new) } == 0 {
+            let done = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, new) } == 0;
+            if done {
                 Ok(format!("pid {pid} nice {cur} -> {new}"))
             } else {
                 let e = std::io::Error::last_os_error();
@@ -1460,6 +1574,7 @@ pub fn fd_kind(target: &[u8]) -> u8 {
 /// Most descriptors counted per inspection (a process with more shows this many).
 pub const INSPECT_MAX_FDS: usize = 8192;
 
+#[cfg(unix)]
 /// Linux inspector reading `<root>/<pid>/…` (tests use a fake root).
 pub fn inspect_linux_at(root: &str, pid: i32, out: &mut Inspect) {
     if let Ok(t) = std::fs::read_to_string(format!("{root}/{pid}/status")) {
@@ -1488,6 +1603,13 @@ pub fn inspect(pid: i32) -> Inspect {
     inspect_linux_at("/proc", pid, &mut out);
     #[cfg(target_os = "macos")]
     inspect_mac(pid, &mut out);
+    #[cfg(windows)]
+    crate::win::procs::scan(&mut Vec::new(), |p| {
+        if p.pid == pid as u32 {
+            out.fds = Some(p.handles as usize);
+            out.resident = Some(p.mem);
+        }
+    });
     out
 }
 
@@ -1558,6 +1680,7 @@ fn inspect_mac(pid: i32, out: &mut Inspect) {
     }
 }
 
+#[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> i32 {
     let total = pid.len() + suffix.len();
@@ -1572,6 +1695,7 @@ fn open_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8]) -> i32 {
     unsafe { libc::openat(dirfd, path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) }
 }
 
+#[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn read_at_parts(dirfd: i32, pid: &[u8], suffix: &[u8], buf: &mut [u8]) -> Option<usize> {
     if dirfd < 0 {
@@ -1602,6 +1726,7 @@ fn fmt_pid_bytes(buf: &mut [u8; 12], pid: i32) -> &[u8] {
     &buf[i..]
 }
 
+#[cfg(unix)]
 /// Single-shot pread at offset 0 into `buf`; None on a read error.
 /// Procfs seq_files (stat, io, status, cmdline) return their full contents
 /// in one syscall when smaller than `buf.len()`, halving syscalls per scan.
@@ -1620,6 +1745,12 @@ fn pread_all(fd: i32, buf: &mut [u8]) -> Option<usize> {
     }
 }
 
+#[cfg(windows)]
+fn run_capture(_prog: &str, _args: &[&str], _ms: u64) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(unix)]
 /// Run a program (no shell, empty environment) and collect its stdout,
 /// waiting at most `ms`.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -1637,9 +1768,8 @@ fn run_capture(prog: &str, args: &[&str], ms: u64) -> Option<Vec<u8>> {
         if now >= deadline {
             break;
         }
-        let mut pfd = libc::pollfd { fd: so.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        // SAFETY: one valid pollfd.
-        if unsafe { libc::poll(&mut pfd, 1, ((deadline - now) / 1_000_000 + 1) as libc::c_int) } <= 0 {
+        let mut pfd = [crate::sys::pollfd(so.as_raw_fd(), crate::sys::POLLIN)];
+        if crate::sys::poll(&mut pfd, ((deadline - now) / 1_000_000 + 1) as i32) <= 0 {
             break;
         }
         match so.read(&mut buf) {
@@ -1955,12 +2085,25 @@ mod tests {
         assert_eq!(Key::from_u8(5), Some(Key::Time));
         assert_eq!(Key::from_name("time"), Some(Key::Time));
         assert!(Scanner::new().keys_text().ends_with(",time"));
-        assert_eq!(PAction::from_menu_key(b'2'), Some(PAction::Signal(libc::SIGKILL, "KILL")));
-        assert_eq!(PAction::from_menu_key(b'5'), Some(PAction::Signal(libc::SIGSTOP, "STOP")));
+        #[cfg(unix)]
+        {
+            assert_eq!(PAction::from_menu_key(b'2'), Some(PAction::Signal(sig::SIGKILL, "KILL")));
+            assert_eq!(PAction::from_menu_key(b'5'), Some(PAction::Signal(sig::SIGSTOP, "STOP")));
+            assert_eq!(PAction::from_menu_key(b'7'), None);
+            assert_eq!(PAction::Renice(5).label(), "nice +5");
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(PAction::from_menu_key(b'2'), Some(PAction::Signal(sig::SIGSTOP, "suspend")));
+            assert_eq!(PAction::from_menu_key(b'4'), None);
+            assert_eq!(PAction::Signal(sig::SIGTERM, "end").label(), "end");
+            assert_eq!(PAction::Renice(5).label(), "priority down");
+            use crate::win::procs::{priority_name, step_nice};
+            assert_eq!([step_nice(0, true), step_nice(10, true), step_nice(19, true), step_nice(10, false), step_nice(-10, false), step_nice(-20, true)], [10, 19, 19, 0, -10, -5]);
+            assert_eq!([priority_name(19), priority_name(10), priority_name(0), priority_name(-5), priority_name(-10)], ["low", "below normal", "normal", "above normal", "high"]);
+        }
         assert_eq!(PAction::from_menu_key(b'-'), Some(PAction::Renice(-RENICE_STEP)));
-        assert_eq!(PAction::from_menu_key(b'7'), None);
-        assert_eq!(PAction::Renice(5).label(), "nice +5");
-        assert!(act(1, PAction::Signal(libc::SIGCONT, "CONT")).is_err());
+        assert!(act(1, PAction::Signal(sig::SIGCONT, "CONT")).is_err());
         assert!(act(0, PAction::Renice(5)).is_err());
         let mut d = Inspect::default();
         parse_status_detail("Name:\tx\nVmSwap:\t     8 kB\nRssAnon:\t    1024 kB\nRssFile:\t  512 kB\nRssShmem:\t       0 kB\nvoluntary_ctxt_switches:\t12\nnonvoluntary_ctxt_switches:\t3\n", &mut d);
@@ -1969,6 +2112,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn linux_inspector_counts_descriptors_from_a_fake_proc() {
         let root = crate::store::TmpDir::new("insp");
         let base = root.0.join("42");
@@ -1987,7 +2131,71 @@ mod tests {
         assert_eq!(e, Inspect::default());
     }
 
+    /// Wall time of the process scan and of a `P` answer on this machine
+    /// (cargo test -- --ignored --nocapture windows_proc_costs).
     #[test]
+    #[cfg(windows)]
+    #[ignore]
+    fn windows_proc_costs() {
+        let mut s = Scanner::new();
+        s.scan(sys::mono_ns(), None);
+        let time = |name: &str, n: u64, f: &mut dyn FnMut()| {
+            let mut v: Vec<u64> = (0..n)
+                .map(|_| {
+                    let t0 = sys::mono_ns();
+                    f();
+                    sys::mono_ns() - t0
+                })
+                .collect();
+            v.sort_unstable();
+            eprintln!("{name:28} median {:6} us  min {:6} us", v[v.len() / 2] / 1000, v[0] / 1000);
+        };
+        time("scan", 20, &mut || s.scan(sys::mono_ns(), None));
+        let mut out = String::new();
+        time("write cpu top 40, args", 20, &mut || {
+            out.clear();
+            s.write(&mut out, Opts { key: Key::Cpu, n: 40, args: true });
+        });
+        time("write cpu top 40, no args", 20, &mut || {
+            out.clear();
+            s.write(&mut out, Opts { key: Key::Cpu, n: 40, args: false });
+        });
+        let pids: Vec<u32> = s.list.iter().map(|p| p.pid as u32).collect();
+        time(&format!("user_of x{}", pids.len()), 5, &mut || {
+            for &p in &pids {
+                std::hint::black_box(crate::win::procs::user_of(p));
+            }
+        });
+        let mut scratch = Vec::new();
+        time(&format!("command_line x{}", pids.len()), 5, &mut || {
+            for &p in &pids {
+                std::hint::black_box(crate::win::command_line(p, &mut scratch));
+            }
+        });
+        eprintln!("{} processes, answer {} bytes", s.list.len(), out.len());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn inspector_reads_this_process_windows() {
+        let me = std::process::id() as i32;
+        let d = inspect(me);
+        // a priority class (CI runners start tests below normal)
+        assert!(matches!(d.nice, Some(-10 | -5 | 0 | 10 | 19)), "{d:?}");
+        assert!(d.fds.unwrap() >= 3 && d.resident.unwrap() > 0, "{d:?}");
+        let mut s = Scanner::new();
+        s.scan(sys::mono_ns(), None);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        s.scan(sys::mono_ns(), None);
+        let p = s.list.iter().find(|p| p.pid == me).expect("this process is listed");
+        assert!(p.cpu.is_some() && p.mem.unwrap() > 0 && p.threads >= 1 && p.ppid > 0 && !p.name.is_empty(), "{p:?}");
+        let mut out = String::new();
+        s.write(&mut out, Opts { key: Key::Mem, n: 5, args: true });
+        assert!(out.contains("sort=mem\n") && out.lines().count() > 8, "{out}");
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn inspector_reads_this_process() {
         let me = std::process::id() as i32;
         let d = inspect(me);

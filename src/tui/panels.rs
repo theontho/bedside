@@ -396,8 +396,7 @@ impl PanelState {
     /// The local user's name (the scope filter compares row users to it).
     fn me(&mut self) -> &str {
         if self.me.is_empty() {
-            // SAFETY: getuid has no arguments and cannot fail.
-            self.me = procs::Users::default().name(unsafe { libc::getuid() }).to_string();
+            self.me = procs::my_user();
         }
         &self.me
     }
@@ -985,7 +984,7 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         let pos = if let Some((kpid, act)) = pv.kill_confirm {
             sf!(64, "{} {kpid}? y/n", act.label())
         } else if let Some(mpid) = pv.sig_menu {
-            sf!(64, "{mpid}: 1term 2kill 3hup 4int 5stop 6cont +/-nice")
+            sf!(64, "{mpid}: {}", procs::MENU.0)
         } else if total > h_ - 1 {
             sf!(64, "↑↓ {first}-{last}/{total}")
         } else {
@@ -1002,12 +1001,12 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             for word in pos.split(' ') {
                 let ww = ulen(word);
                 let first = word.as_bytes().first().copied().unwrap_or(0);
-                if pv.sig_menu.is_some() && (b'1'..=b'6').contains(&first) {
+                if pv.sig_menu.is_some() && first >= b'1' && first < b'1' + procs::SIGNALS.len() as u8 {
                     st.hits.add(x0 + cx, yb, ww, 1, Act::Key(first));
                 } else if word == "y/n" {
                     st.hits.add(x0 + cx, yb, 1, 1, Act::Key(b'y'));
                     st.hits.add(x0 + cx + 2, yb, 1, 1, Act::Key(b'n'));
-                } else if word == "+/-nice" {
+                } else if word == "+/-nice" || word == "+/-priority" {
                     st.hits.add(x0 + cx, yb, 1, 1, Act::Key(b'+'));
                     st.hits.add(x0 + cx + 2, yb, 1, 1, Act::Key(b'-'));
                 }
@@ -1051,6 +1050,9 @@ fn inspect_line(d: &procs::Inspect, wake_rate: Option<f64>) -> String {
     use std::fmt::Write as _;
     let mut l = String::with_capacity(128);
     if let Some(n) = d.nice {
+        #[cfg(windows)]
+        let _ = write!(l, "priority {}", crate::win::procs::priority_name(n));
+        #[cfg(unix)]
         let _ = write!(l, "nice {n}");
     }
     let sep = |l: &mut String| {
@@ -1060,7 +1062,11 @@ fn inspect_line(d: &procs::Inspect, wake_rate: Option<f64>) -> String {
     };
     if let Some(n) = d.fds {
         sep(&mut l);
-        let _ = write!(l, "{n} fds ({} sock {} file {} pipe)", d.sockets, d.files, d.pipes);
+        if sys::IS_WINDOWS {
+            let _ = write!(l, "{n} handles");
+        } else {
+            let _ = write!(l, "{n} fds ({} sock {} file {} pipe)", d.sockets, d.files, d.pipes);
+        }
     }
     if let Some(a) = d.arch {
         sep(&mut l);
@@ -1124,7 +1130,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
             g.text_r(s, w, 0, &kp, btop::warn_st());
         }
     } else if d.menu.is_some() {
-        let kp = " signal: 1-6 · +/- nice ";
+        let kp = procs::MENU.1;
         if ulen(kp) + 2 < w {
             g.text_r(s, w, 0, kp, btop::warn_st());
         }
@@ -1195,6 +1201,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         let il = match d.insp {
             Some(ins) => inspect_line(ins, d.wake_rate),
             None if d.local => "reading…".to_string(),
+            None if sys::IS_WINDOWS => "handles and priority: local host only".to_string(),
             None => "open files, sockets and nice: local host only".to_string(),
         };
         g.text(s, 0, y, cut(&il, w), btop::gtext());
@@ -1206,7 +1213,9 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         y += 1;
     }
     if g.r.h > y {
-        let hint = if d.local {
+        let hint = if d.local && sys::IS_WINDOWS {
+            "X menu · K end · Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · u lazy · Space pause · % mem"
+        } else if d.local {
             "X signal · K term · Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · u lazy · Space pause · % mem"
         } else {
             "Enter close · / filter · t tree · x fold · o mine · C cpu% · T time · u lazy · Space pause · % mem"
@@ -1565,8 +1574,8 @@ mod tests {
 
     #[test]
     fn requests_reach_only_daemons_that_offer_them_answers_round_trip() {
-        let (a, mut b) = std::os::unix::net::UnixStream::pair().unwrap();
-        let mut cn = Conn::new(crate::proto::Stream::Unix(a));
+        let (a, mut b) = crate::sys::LocalStream::pair().unwrap();
+        let mut cn = Conn::new(crate::proto::Stream::Local(a));
         let mut st = PanelState::new();
         st.want_procs = true;
         st.want_sensors = true;
@@ -1702,7 +1711,10 @@ mod tests {
         assert_eq!(&*fmt_time(f64::NAN), "0:00.00");
         let d = procs::Inspect { nice: Some(5), fds: Some(10), sockets: 2, files: 6, pipes: 1, arch: Some("Intel"), idle_wakeups: Some(900), ..Default::default() };
         let l = inspect_line(&d, Some(12.4));
+        #[cfg(unix)]
         assert_eq!(l, "nice 5 · 10 fds (2 sock 6 file 1 pipe) · Intel · 12 wakeups/s");
+        #[cfg(windows)]
+        assert_eq!(l, "priority below normal · 10 handles · Intel · 12 wakeups/s");
         let d = procs::Inspect { anon: Some(2 << 20), file: Some(1 << 20), shmem: Some(0), swap: Some(0), ctx: Some((7, 3)), ..Default::default() };
         let l = inspect_line(&d, None);
         assert!(l.starts_with("private 2") && l.contains(" shared 0") && !l.contains("swap") && l.ends_with("ctxsw 7/3"), "{l}");

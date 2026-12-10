@@ -1,7 +1,8 @@
 name: release
 
-# Builds bedside for macOS and Linux and publishes a GitHub release when a
-# v* tag is pushed. Run it by hand (workflow_dispatch) to build and package
+# Builds bedside for macOS, Linux and Windows and publishes a GitHub release
+# when a v* tag is pushed. Windows archives are .zip files holding bedside.exe;
+# the others are .tar.gz. Run it by hand (workflow_dispatch) to build and package
 # without publishing.
 #
 # No musl/static Linux build: the GPU collector dlopen()s libnvidia-ml.so.1
@@ -34,6 +35,10 @@ jobs:
             os: ubuntu-22.04
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -64,7 +69,8 @@ jobs:
         run: |
           set -euo pipefail
           bin=target/$TARGET/release/bedside
-          file "$bin"
+          [[ "$TARGET" == *windows* ]] && bin=$bin.exe
+          if command -v file > /dev/null; then file "$bin"; fi
           run=()
           if [[ "$TARGET" == x86_64-apple-darwin ]]; then
             if arch -x86_64 /usr/bin/true 2>/dev/null; then
@@ -86,15 +92,23 @@ jobs:
           set -euo pipefail
           name=bedside-$VERSION-$TARGET
           mkdir -p "dist/$name"
-          install -m 0755 "target/$TARGET/release/bedside" "dist/$name/bedside"
           cp README.md LICENSE INSTALL.md "dist/$name/"
           cp -R contrib "dist/$name/contrib"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          tar -tzvf "dist/$name.tar.gz"
+          if [[ "$TARGET" == *windows* ]]; then
+            cp "target/$TARGET/release/bedside.exe" "dist/$name/bedside.exe"
+            pwsh -NoProfile -Command "Compress-Archive -Path dist/$name -DestinationPath dist/$name.zip"
+            pwsh -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::OpenRead('dist/$name.zip').Entries | % FullName"
+          else
+            install -m 0755 "target/$TARGET/release/bedside" "dist/$name/bedside"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            tar -tzvf "dist/$name.tar.gz"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: bedside-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
           if-no-files-found: error
 
   release:
@@ -112,7 +126,7 @@ jobs:
       - name: Checksums
         working-directory: dist
         run: |
-          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum -- *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
       - name: Create the release
         env:
@@ -127,4 +141,4 @@ jobs:
             set -- --generate-notes
           fi
           gh release create "$TAG" --verify-tag --title "bedside $TAG" "$@" \
-            dist/*.tar.gz dist/SHA256SUMS
+            dist/*.tar.gz dist/*.zip dist/SHA256SUMS

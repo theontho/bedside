@@ -20,8 +20,7 @@ use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write as _};
 use std::ops::Deref;
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
+use crate::sys::{AsRawFd, LocalStream};
 use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
@@ -1701,7 +1700,7 @@ impl<'c> State<'c> {
     // ------------------------------------------------------------ keys
 
     fn is_local_host(&self) -> bool {
-        self.local.is_some() || self.hosts.get(self.host_i).is_some_and(|h| h.addr.starts_with('/'))
+        self.local.is_some() || self.hosts.get(self.host_i).is_some_and(|h| sys::is_socket_path(&h.addr))
     }
 
     fn cycle_net_iface(&mut self) {
@@ -1950,7 +1949,7 @@ impl<'c> State<'c> {
                     if let Some(pid) = self.pv.selected_pid {
                         if self.is_local_host() {
                             if k == b'K' {
-                                self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(libc::SIGTERM, "TERM")));
+                                self.pv.kill_confirm = Some((pid, crate::procs::PAction::Signal(crate::procs::TERM.0, crate::procs::TERM.1)));
                             } else {
                                 self.pv.sig_menu = Some(pid);
                             }
@@ -3335,13 +3334,12 @@ fn two_col_height(h: &[usize]) -> usize {
 // ---------------------------------------------------------------- main loop
 
 /// poll(2) over `fds`; negative fds are skipped by the kernel.
-fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: i32) {
-    // SAFETY: fds is a valid, initialized pollfd slice.
-    unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+fn poll_fds(fds: &mut [crate::sys::PollFd], timeout_ms: i32) {
+    crate::sys::poll(fds, timeout_ms);
 }
 
-fn pfd(fd: i32) -> libc::pollfd {
-    libc::pollfd { fd, events: libc::POLLIN, revents: 0 }
+fn pfd(fd: crate::sys::RawFd) -> crate::sys::PollFd {
+    crate::sys::pollfd(fd, crate::sys::POLLIN)
 }
 
 impl App<'_> {
@@ -3408,7 +3406,7 @@ impl App<'_> {
     }
 
     fn run_loop(&mut self, t: &term::Term) -> io::Result<()> {
-        let (wake_r, wake_w) = UnixStream::pair()?;
+        let (wake_r, wake_w) = LocalStream::pair()?;
         wake_r.set_nonblocking(true)?;
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
@@ -3419,7 +3417,7 @@ impl App<'_> {
         let mut last_age_s = 0;
         let mut stdout = io::stdout();
         let mut kb = [0u8; input::READ_MAX];
-        let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
+        let mut pfds: Vec<crate::sys::PollFd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
         let mut next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
             // auto theme: ask a terminal that answered before again now and
@@ -3498,7 +3496,7 @@ impl App<'_> {
             // stdin, wake pipe, the main connection (fd -1 when there is
             // none: poll skips it), then the fleet view's connections
             pfds.clear();
-            pfds.push(pfd(0));
+            pfds.push(pfd(term::input_fd()));
             pfds.push(pfd(wake_r.as_raw_fd()));
             pfds.push(pfd(self.st.conn.as_ref().map_or(-1, Conn::fd)));
             let mut timeout: i32 = 1000;
@@ -3528,12 +3526,12 @@ impl App<'_> {
             let rev = |i: usize| pfds[i].revents;
             // the terminal went away (hangup, closed or invalid fd): leave
             // instead of spinning on a poll that returns at once
-            if rev(0) & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && rev(0) & libc::POLLIN == 0 {
+            if rev(0) & (crate::sys::POLLHUP | crate::sys::POLLERR | crate::sys::POLLNVAL) != 0 && rev(0) & crate::sys::POLLIN == 0 {
                 break;
             }
-            if rev(0) & libc::POLLIN != 0 {
-                let n = term::read_fd(0, &mut kb);
-                if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            if rev(0) & crate::sys::POLLIN != 0 {
+                let n = term::read_fd(term::input_fd(), &mut kb);
+                if n < 0 && matches!(io::Error::last_os_error().kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
                     continue; // ^Z and back, a resize
                 }
                 if n <= 0 {
@@ -3544,7 +3542,7 @@ impl App<'_> {
                     self.connect_host();
                 }
             }
-            if rev(1) & libc::POLLIN != 0 {
+            if rev(1) & crate::sys::POLLIN != 0 {
                 let _ = io::Read::read(&mut &wake_r, &mut kb);
                 dirty = true;
             }
@@ -3558,7 +3556,7 @@ impl App<'_> {
                     dirty = true;
                 }
             }
-            if net & (libc::POLLIN | libc::POLLHUP) != 0
+            if net & (crate::sys::POLLIN | crate::sys::POLLHUP) != 0
                 && let Some(cn) = self.st.conn.as_mut()
             {
                 // timeout/interrupt: nothing new yet, the liveness check decides
@@ -4068,6 +4066,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn after_a_reconnect_the_status_says_so_until_data_arrives() {
         // regression: the status line was cleared on reconnect, so a stalled
         // daemon showed a plain "loading…"
@@ -4410,6 +4409,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn signal_menu_and_renice_act_on_a_local_child_after_confirmation() {
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
@@ -4437,7 +4437,7 @@ mod tests {
         assert!(child.try_wait().unwrap().is_none(), "nothing was sent without y");
         // SIGKILL: X, 2, y
         st.on_keys(b"X2");
-        assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(libc::SIGKILL, "KILL"))));
+        assert_eq!(st.pv.kill_confirm, Some((pid, crate::procs::PAction::Signal(crate::procs::sig::SIGKILL, "KILL"))));
         st.on_keys(b"y");
         let status = child.wait().unwrap();
         use std::os::unix::process::ExitStatusExt;
@@ -4461,14 +4461,14 @@ mod tests {
         st.draw(&mut s);
         let dump = |s: &Screen| (0..s.h).map(|y| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>()).collect::<Vec<_>>().join("\n");
         assert!(screen_has(&s, "TIME+ 1:23.50"), "{}", dump(&s));
-        assert!(screen_has(&s, "fds ("), "{}", dump(&s));
+        assert!(screen_has(&s, if sys::IS_WINDOWS { " handles" } else { "fds (" }), "{}", dump(&s));
         assert!(hit_of(&st, Act::Key(b'X')).is_some());
         st.on_keys(b"X");
         st.draw(&mut s);
-        assert!(screen_has(&s, "1term 2kill"));
+        assert!(screen_has(&s, if sys::IS_WINDOWS { "1end 2suspend" } else { "1term 2kill" }));
         let k2 = hit_of(&st, Act::Key(b'2')).expect("menu entry hit");
         assert!(click(&mut st, &mut s, k2.x, k2.y));
-        assert!(screen_has(&s, "SIGKILL"));
+        assert!(screen_has(&s, if sys::IS_WINDOWS { "suspend " } else { "SIGKILL" }));
         assert!(hit_of(&st, Act::Key(b'y')).is_some());
         let n = hit_of(&st, Act::Key(b'n')).expect("cancel hit");
         assert!(click(&mut st, &mut s, n.x, n.y));
