@@ -3824,7 +3824,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     let t0 = sys::mono_ns();
     app.run()?;
     if sys::getenv("BEDSIDE_STATS").is_some() {
-        let (cpu_us, rss_kib) = term::rusage();
+        let (cpu_us, rss_kib) = crate::sys::rusage();
         let wall_s = (sys::mono_ns() - t0) as f64 / 1e9;
         eprintln!(
             "tui: {wall_s:.1}s wall, {} ms CPU ({:.3}% of a core), max RSS {rss_kib} KiB, {} frames, {} bytes out",

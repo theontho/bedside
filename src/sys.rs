@@ -974,6 +974,23 @@ macro_rules! elog {
     ($($arg:tt)*) => { eprintln!("{}: {}", $crate::sys::PROG, format_args!($($arg)*)) };
 }
 
+/// (user+system CPU microseconds, max RSS KiB) of this process.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+pub fn rusage() -> (i64, i64) {
+    // SAFETY: getrusage fills a zeroed rusage.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
+    let us = (ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) as i64 * 1_000_000 + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) as i64;
+    let rss = if cfg!(target_os = "macos") { ru.ru_maxrss as i64 / 1024 } else { ru.ru_maxrss as i64 };
+    (us, rss)
+}
+
+#[cfg(windows)]
+pub fn rusage() -> (i64, i64) {
+    crate::win::rusage()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1042,3 +1059,4 @@ mod tests {
         assert!(parse_time("2026-12-01 08:00", 0).is_some());
     }
 }
+

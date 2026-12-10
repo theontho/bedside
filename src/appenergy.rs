@@ -238,12 +238,7 @@ impl Tracker {
 #[cfg(target_os = "macos")]
 pub fn proc_name(pid: i32) -> String {
     let mut nb = [0u8; 64];
-    // SAFETY: nb is a valid buffer of the given size.
-    let k = unsafe { crate::collect::darwin::proc_name(pid, nb.as_mut_ptr() as *mut libc::c_void, nb.len() as u32) };
-    if k <= 0 {
-        return String::new();
-    }
-    String::from_utf8_lossy(sys::utf8_prefix(&nb[..k as usize], 32)).into_owned()
+    String::from_utf8_lossy(sys::utf8_prefix(crate::collect::darwin::name_of(pid, &mut nb), 32)).into_owned()
 }
 
 /// Cumulative GPU nanoseconds per pid, summed over each process's GPU

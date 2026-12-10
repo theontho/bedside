@@ -243,7 +243,7 @@ impl Files {
             return;
         }
         let slot = ((now - j.block_start) / IV) as usize;
-        j.block[si][slot] = v.clamp(i32::MIN as i64 + 1, i32::MAX as i64) as i32;
+        j.block[si][slot] = crate::proto::clamp32(v);
         j.block_used = true;
         j.last[si] = v;
     }
@@ -1037,8 +1037,8 @@ fn record_io(files: &mut Files, j: &mut Job, now: i64, dt: f64, io: [u64; 2]) {
     if let Some(p) = j.prev_io
         && dt > 0.0
     {
-        files.record(j, now, s::IO_R, parse::sig(io[0].saturating_sub(p[0]) as f64 / 1024.0 / dt, 2) as i64);
-        files.record(j, now, s::IO_W, parse::sig(io[1].saturating_sub(p[1]) as f64 / 1024.0 / dt, 2) as i64);
+        files.record(j, now, s::IO_R, crate::collect::kib_per_s(io[0].saturating_sub(p[0]), dt) as i64);
+        files.record(j, now, s::IO_W, crate::collect::kib_per_s(io[1].saturating_sub(p[1]), dt) as i64);
     }
     j.prev_io = Some(io);
     j.io = io;

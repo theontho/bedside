@@ -21,6 +21,7 @@
 // Readers for one OS (procfs and hwmon on Linux, proc_pid_rusage and the
 // SMC on macOS) are unused on the other; their tests run everywhere.
 #![allow(dead_code)]
+use crate::sensors::field;
 use crate::sys::{self, zf};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -450,11 +451,6 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
         rows.push(Row { pid, ppid, state, threads, user, cpu, mem, rd, wr, rx, tx, watts, name, args, time, rdtot, wrtot, rxtot, txtot, gpu, e12, sleep });
     }
     (hdr, rows)
-}
-
-/// Text field with tabs and line breaks replaced (they delimit the format).
-fn field(out: &mut String, s: &str) {
-    out.extend(s.chars().map(|ch| if ch == '\t' || ch == '\n' || ch == '\r' { ' ' } else { ch }));
 }
 
 fn num(out: &mut String, v: Option<f64>, prec: usize) {
@@ -1275,10 +1271,9 @@ impl Scanner {
                 } else {
                     use crate::collect::darwin as d;
                     let mut nb = [0u8; 64];
-                    // SAFETY: nb is a valid buffer of the given size.
-                    let k = unsafe { d::proc_name(pid, nb.as_mut_ptr() as *mut libc::c_void, nb.len() as u32) };
-                    if k > 0 {
-                        self.list[i].set_name(&nb[..k as usize]);
+                    let name = d::name_of(pid, &mut nb);
+                    if !name.is_empty() {
+                        self.list[i].set_name(name);
                     }
                     let mut si = d::BsdShortInfo::default();
                     let sz = std::mem::size_of::<d::BsdShortInfo>() as i32;
