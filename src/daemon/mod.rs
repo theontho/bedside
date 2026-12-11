@@ -1,0 +1,662 @@
+//! `bedside daemon`: sample every interval, append to the store, serve the
+//! read-only API on a Unix socket and optional TCP listeners.
+use crate::agents;
+use crate::auth::{self, Mode};
+use crate::budget;
+use crate::codec::{MISSING, Put};
+use crate::collect::Collector;
+use crate::config::Config;
+use crate::db::Db;
+use crate::jobs::Tracker;
+use crate::plug::Plug;
+use crate::procs;
+use crate::proto::{self, resp};
+use crate::series::{Registry, Sample};
+use crate::sys::AsRawFd;
+use crate::{elog, sys};
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+mod api;
+mod conn;
+
+use api::auth_setup;
+use conn::{Client, Listener, listen_local, listen_tcp, sweep_idle};
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Requests are not answered while more than this much output is unread;
+/// one answer (at most `proto::MAX_FRAME`) may go beyond it.
+const MAX_OUT: usize = 8 << 20;
+/// Largest request frame (type + payload), as in docs/PROTOCOL.md.
+const MAX_REQ: usize = proto::MAX_REQUEST as usize;
+const LISTEN_RETRY_NS: u64 = 30_000_000_000;
+/// How often the tokens file is checked for revocations while
+/// authenticated clients are connected.
+const TOKENS_CHECK_NS: u64 = 60_000_000_000;
+/// how often the info's `store.*` disk-use lines are measured again
+const STORE_INFO_NS: u64 = 300_000_000_000;
+
+static STOP: AtomicBool = AtomicBool::new(false);
+/// SIGHUP: re-read `[retention]` and `[budget]` (Daemon::reload)
+static RELOAD: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+extern "C" fn on_hup(_: libc::c_int) {
+    RELOAD.store(true, Ordering::Release);
+}
+
+/// ^C, ^Break, closing the console, logoff and shutdown stop the daemon
+/// cleanly (the store is synced) on Windows.
+#[cfg(windows)]
+pub fn install_signals() {
+    crate::win::console::on_ctrl_event(|| {
+        STOP.store(true, Ordering::Release);
+        // the handler thread returns at once, which would end the process:
+        // give the loop (it polls at least every second) time to finish
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    });
+}
+
+#[cfg(unix)]
+pub fn install_signals() {
+    // SAFETY: the handler only stores to an atomic (async-signal-safe).
+    unsafe {
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_hup as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+pub fn stopping() -> bool {
+    STOP.load(Ordering::Acquire)
+}
+
+/// Exclusive lock on <data>/lock (held for the life of the returned file).
+pub fn lock_data_dir(cfg: &Config) -> io::Result<File> {
+    sys::mkdirp(&cfg.data_dir)?;
+    let mut o = OpenOptions::new();
+    sys::private(o.read(true).write(true).create(true).truncate(false));
+    // Windows: no other handle may open the file while it is held (share
+    // mode 0); a second daemon fails with a sharing violation
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut o, 0);
+    // A daemon that was just ended (`service enable` over a running task)
+    // holds the file until Windows has torn its process down: wait a
+    // moment before calling it another daemon.
+    #[cfg(windows)]
+    let f = {
+        let mut tries = 0;
+        loop {
+            match o.open(cfg.data_dir.join("lock")) {
+                Err(e) if e.raw_os_error() == Some(32) && tries < 20 => tries += 1,
+                Err(e) if e.raw_os_error() == Some(32) => return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning")),
+                r => break r?,
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    };
+    #[cfg(unix)]
+    let f = o.open(cfg.data_dir.join("lock"))?;
+    // A process forked while the lock was held (by a thread of a process that
+    // has just let it go) shares the lock until it execs or exits: retry for
+    // a moment before calling the holder another daemon.
+    #[cfg(unix)]
+    for tries in 0.. {
+        // SAFETY: valid fd owned by f.
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            break;
+        }
+        if tries == 10 {
+            return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(f)
+}
+
+pub struct Daemon<'a> {
+    cfg: &'a Config,
+    reg: Registry,
+    db: Db,
+    col: Collector,
+    sample: Sample,
+    jobs: Option<Tracker>,
+    agents: Option<agents::Tracker>,
+    plug: Option<Plug>,
+    listeners: Vec<Listener>,
+    clients: Vec<Client>,
+    socket_path: String,
+    info: Vec<u8>,
+    /// the `store.*` info lines (crate::budget::info_lines), refreshed
+    /// every few minutes, after a seal and after a reload
+    store_info: String,
+    store_info_ns: u64,
+    store_sealed: u64,
+    host: String,
+    _lock: File,
+    last_info_ns: u64,
+    pub ticks: u64,
+    pub sample_ns_total: u64,
+    /// TCP listen addresses that failed to bind (e.g. at boot before the
+    /// tailnet address exists, or port in use); retried every 30 s.
+    pending_listen: Vec<String>,
+    last_listen_try_ns: u64,
+    /// per-process statistics, scanned only while a client asks (`p`)
+    procs: procs::Scanner,
+    procs_until_ns: u64,
+    /// CPU package power over the current scan window (energy split)
+    procs_w: procs::PowerMean,
+    /// TCP authentication ([api] auth) and the tokens it checks
+    mode: Mode,
+    tokens: Option<auth::Tokens>,
+    limiter: auth::Limiter,
+    tokens_check_ns: u64,
+    /// reusable scratch buffers (avoids per-tick / per-request allocations)
+    dir_buf: Vec<u8>,
+    live_buf: Vec<u8>,
+    text_buf: String,
+    read_buf: Vec<u8>,
+}
+
+/// Process scans while asked: every tick, but at most every 2 s (a scan
+/// reads a few files per process: ~5 ms for 600 processes).
+impl<'a> Daemon<'a> {
+    pub fn new(cfg: &'a Config) -> io::Result<Daemon<'a>> {
+        let lock = lock_data_dir(cfg)?;
+        let mut db = Db::new(&cfg.data_dir, cfg.tiers)?;
+        db.sync_every_ns = cfg.fsync_seconds as u64 * 1_000_000_000;
+        db.budgets = cfg.budgets;
+        db.jobs_retention = cfg.jobs_retention;
+        let mut reg = Registry::new();
+        let col = Collector::new(&mut reg)?;
+        let plug = if cfg.plug.url.is_empty() { None } else { Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok() };
+        let jobs = if cfg.jobs { Some(Tracker::new(cfg)?) } else { None };
+        agents::prices::install(cfg);
+        let agents = cfg.agents.then(|| agents::Tracker::new(agents::Opts::from_config(cfg)));
+        let (mode, tokens) = auth_setup(cfg).map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        Ok(Daemon {
+            cfg,
+            reg,
+            db,
+            col,
+            sample: Sample::new(),
+            jobs,
+            agents,
+            plug,
+            listeners: Vec::new(),
+            clients: Vec::new(),
+            socket_path: String::new(),
+            info: Vec::new(),
+            store_info: String::new(),
+            store_info_ns: 0,
+            store_sealed: 0,
+            host: sys::hostname(),
+            _lock: lock,
+            last_info_ns: 0,
+            ticks: 0,
+            sample_ns_total: 0,
+            pending_listen: Vec::new(),
+            last_listen_try_ns: 0,
+            procs: procs::Scanner::new(),
+            procs_until_ns: 0,
+            procs_w: procs::PowerMean::default(),
+            mode,
+            tokens,
+            limiter: auth::Limiter::default(),
+            tokens_check_ns: 0,
+            dir_buf: Vec::new(),
+            live_buf: Vec::new(),
+            text_buf: String::new(),
+            read_buf: vec![0u8; 16384],
+        })
+    }
+
+    pub fn auth_mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn series_count(&self) -> usize {
+        self.reg.count()
+    }
+
+    fn build_info(&mut self) {
+        let c = self.cfg;
+        let mut s = format!("host={}\nversion={VERSION}\nproto={}\ninterval={}\nsource=daemon\nimpl=bedside\n", self.host, proto::VERSION, c.interval);
+        self.col.info(&mut s);
+        if let Some(p) = c.price_per_kwh {
+            s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
+        }
+        s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
+        s += if self.jobs.is_some() { "jobs=1\njob_groups=1\n" } else { "jobs=0\n" };
+        s += &format!("procs={}\n", self.procs.keys_text());
+        if let Some(a) = &self.agents {
+            // the daemon answers `g`; the kinds whose logs exist here
+            let k: Vec<&str> = a.kinds_present().iter().map(|k| k.name()).collect();
+            s += &format!("agents={}\n", if k.is_empty() { "none".to_string() } else { k.join(",") });
+        }
+        s += &format!("auth={}\n", self.mode.name());
+        let now_ns = sys::mono_ns();
+        if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
+            self.store_info.clear();
+            let u = budget::usage(&self.db.root, &self.db.tiers, self.db.jobs_retention, &self.db.budgets, sys::now());
+            budget::info_lines(&u, &mut self.store_info);
+            self.store_info_ns = now_ns;
+            self.store_sealed = self.db.sealed;
+        }
+        s += &self.store_info;
+        self.info = s.into_bytes();
+    }
+
+    /// Re-read `[retention]` and `[budget]` from the config file (SIGHUP or
+    /// a local `l` request). The tiers and budgets apply from the next
+    /// retention pass (the hourly seal), jobs' from its next daily pass.
+    /// Every other setting needs a restart.
+    pub fn reload(&mut self) -> Result<String, String> {
+        let path = &self.cfg.config_path;
+        let c = if path.as_os_str().is_empty() {
+            Config::default()
+        } else {
+            match crate::config::load(Some(&path.to_string_lossy())) {
+                Ok(c) => c,
+                // a removed config file means the defaults
+                Err(e) if e.kind() == ErrorKind::NotFound => Config::default(),
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        for (t, n) in [(&mut self.db.tiers.raw, c.tiers.raw), (&mut self.db.tiers.m1, c.tiers.m1), (&mut self.db.tiers.m15, c.tiers.m15)] {
+            t.retention = n.retention;
+        }
+        self.db.budgets = c.budgets;
+        self.db.jobs_retention = c.jobs_retention;
+        if let Some(j) = &mut self.jobs {
+            j.set_retention(c.jobs_retention);
+        }
+        if let Some(a) = &mut self.agents {
+            a.set_retention(c.agents_retention);
+        }
+        self.store_info.clear();
+        self.build_info();
+        let d = |s: i64| s.div_euclid(86400);
+        let b = |x: Option<u64>| x.map_or("off".to_string(), budget::fmt_size);
+        let msg = format!(
+            "reloaded {}: retention raw {} d, 1m {} d, 15m {} d, jobs {} d; budget raw {}, 1m {}, 15m {}, jobs {}, total {}",
+            path.display(),
+            d(c.tiers.raw.retention),
+            d(c.tiers.m1.retention),
+            d(c.tiers.m15.retention),
+            d(c.jobs_retention),
+            b(c.budgets.cat[0]),
+            b(c.budgets.cat[1]),
+            b(c.budgets.cat[2]),
+            b(c.budgets.cat[3]),
+            b(c.budgets.total)
+        );
+        Ok(msg)
+    }
+
+    pub fn run(&mut self) -> io::Result<()> {
+        let now = sys::now();
+        self.db.recover(&mut self.reg, now)?;
+        // retention and budgets as configured now, not only from the next seal
+        self.db.retention(now);
+        match listen_local(&self.cfg.socket) {
+            Ok(l) => {
+                self.listeners.push(Listener::Local(l));
+                self.socket_path = self.cfg.socket.clone();
+            }
+            Err(e) => {
+                elog!("cannot listen on {}: {e}", self.cfg.socket);
+                if e.kind() == ErrorKind::AddrInUse {
+                    return Err(e);
+                }
+            }
+        }
+        for addr in &self.cfg.listen {
+            match listen_tcp(addr) {
+                Ok(l) => self.listeners.push(Listener::Tcp(l)),
+                Err(e) => {
+                    elog!("cannot listen on {addr}: {e}; retrying every 30 s");
+                    self.pending_listen.push(addr.clone());
+                }
+            }
+        }
+        self.last_listen_try_ns = sys::mono_ns();
+        // prime rate counters
+        self.sample.reset(self.reg.count(), now);
+        self.col.sample(&mut self.reg, &mut self.sample);
+        self.build_info();
+        self.last_info_ns = sys::mono_ns();
+        let iv = self.cfg.interval as i128 * 1_000_000_000;
+        let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
+        let mut pfds: Vec<crate::sys::PollFd> = Vec::new();
+        while !stopping() {
+            if RELOAD.swap(false, Ordering::AcqRel) {
+                match self.reload() {
+                    Ok(m) => elog!("{m}"),
+                    Err(e) => elog!("reload failed, settings unchanged: {e}"),
+                }
+            }
+            let wait_ns = next_ns - sys::now_ns();
+            if wait_ns > iv {
+                // the clock was set back: sample from now on rather than
+                // waiting for the old time to come round (Db::append then
+                // seals and reopens the earlier hour)
+                next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
+                continue;
+            }
+            if wait_ns <= 0 {
+                let t = next_ns.div_euclid(1_000_000_000) as i64;
+                if let Err(e) = self.tick(t) {
+                    elog!("tick failed: {e}");
+                }
+                next_ns += iv;
+                let behind = sys::now_ns() - next_ns;
+                if behind > 0 {
+                    next_ns += behind.div_euclid(iv) * iv + iv;
+                }
+                continue;
+            }
+            pfds.clear();
+            pfds.extend(self.listeners.iter().map(|l| crate::sys::PollFd { fd: l.fd(), events: crate::sys::POLLIN, revents: 0 }));
+            pfds.extend(self.clients.iter().map(|c| crate::sys::PollFd {
+                fd: c.stream.as_raw_fd(),
+                // over the output cap: only write until the client catches up;
+                // after its EOF there is nothing more to read
+                events: if c.pending() > MAX_OUT || c.eof { 0 } else { crate::sys::POLLIN } | if c.pending() > 0 { crate::sys::POLLOUT } else { 0 },
+                revents: 0,
+            }));
+            let ms = (wait_ns / 1_000_000 + 1).min(1000) as i32;
+            let n = sys::poll(&mut pfds, ms);
+            sweep_idle(&mut self.clients, sys::mono_ns());
+            if n <= 0 {
+                self.clients.retain(|c| !c.dead);
+                continue;
+            }
+            let nl = self.listeners.len();
+            // clients first: accepting may evict one and reorder the list
+            let ncl = pfds.len() - nl;
+            for i in 0..ncl {
+                let re = pfds[nl + i].revents;
+                if re & (crate::sys::POLLIN | crate::sys::POLLHUP | crate::sys::POLLERR) != 0 {
+                    self.read_client(i);
+                }
+                if re & crate::sys::POLLOUT != 0 {
+                    self.clients[i].flush();
+                    // requests held back by the output cap
+                    self.answer(i);
+                }
+                // the peer is gone while output is held back: nothing to read
+                if re & (crate::sys::POLLHUP | crate::sys::POLLERR) != 0 && self.clients[i].pending() > MAX_OUT {
+                    self.clients[i].dead = true;
+                }
+            }
+            self.clients.retain(|c| !c.dead);
+            for (i, p) in pfds[..nl].iter().enumerate() {
+                if p.revents & crate::sys::POLLIN != 0 {
+                    self.accept(i);
+                }
+            }
+        }
+        self.db.sync();
+        Ok(())
+    }
+
+    fn tick(&mut self, t: i64) -> io::Result<()> {
+        let t0 = sys::mono_ns();
+        self.sample.reset(self.reg.count(), t);
+        self.col.sample(&mut self.reg, &mut self.sample);
+        if let Some(p) = &mut self.plug {
+            p.sample(&mut self.sample);
+        }
+        if let Some(j) = &mut self.jobs {
+            j.tick(t, &mut self.col);
+        }
+        if let Some(a) = &mut self.agents {
+            a.tick(t, &mut self.reg, &mut self.sample);
+        }
+        let now = sys::mono_ns();
+        // the 12-hour per-app energy ledger (macOS; once a minute)
+        self.procs.tick_ledger(now);
+        // processes: while asked, every 2 s, or 4 s on hosts with many
+        // processes (procs::next_period)
+        if now < self.procs_until_ns {
+            let w = self.cpu_watts();
+            self.procs_w.add(w);
+            if self.procs.due(now, 100_000_000) {
+                let mean = self.procs_w.take(w);
+                self.procs.scan(now, mean);
+            }
+        }
+        // nobody is asking any more: drop the kept /proc fds and old readings
+        if now >= self.procs_until_ns && self.procs.last_ns != 0 {
+            self.procs.reset();
+            self.procs_w = procs::PowerMean::default();
+        }
+        // a series registered after reset() but never set must still get an id slot
+        if self.sample.vals.len() < self.reg.count() {
+            self.sample.vals.resize(self.reg.count(), MISSING);
+        }
+        self.db.append(&mut self.reg, t, &self.sample.vals)?;
+        self.sample_ns_total += sys::mono_ns() - t0;
+        self.ticks += 1;
+        if !self.pending_listen.is_empty() && sys::mono_ns() - self.last_listen_try_ns >= LISTEN_RETRY_NS {
+            self.last_listen_try_ns = sys::mono_ns();
+            self.retry_listeners();
+        }
+        if sys::mono_ns() - self.last_info_ns > 60_000_000_000 {
+            self.build_info();
+            self.last_info_ns = sys::mono_ns();
+        }
+        // revocations reach open connections within a minute; nothing is
+        // checked while no authenticated client is connected
+        if self.tokens.is_some() && sys::mono_ns().saturating_sub(self.tokens_check_ns) >= TOKENS_CHECK_NS && self.clients.iter().any(|c| !c.user.is_empty()) {
+            self.tokens_check_ns = sys::mono_ns();
+            self.refresh_tokens();
+        }
+        // live stream
+        let generation = self.reg.generation;
+        let mut dir = std::mem::take(&mut self.dir_buf);
+        let mut live = std::mem::take(&mut self.live_buf);
+        dir.clear();
+        live.clear();
+        for i in 0..self.clients.len() {
+            if !self.clients[i].subscribed || self.clients[i].dead {
+                continue;
+            }
+            // a subscriber that stopped reading
+            if self.clients[i].pending() > MAX_OUT {
+                self.clients[i].dead = true;
+                continue;
+            }
+            if self.clients[i].dir_gen != generation {
+                if dir.is_empty() {
+                    self.write_directory(&mut dir);
+                }
+                self.clients[i].out.extend_from_slice(&dir);
+                self.clients[i].dir_gen = generation;
+            }
+            if live.is_empty() {
+                self.write_live(&mut live);
+            }
+            let c = &mut self.clients[i];
+            c.out.extend_from_slice(&live);
+            c.flush();
+        }
+        self.dir_buf = dir;
+        self.live_buf = live;
+        self.clients.retain(|c| !c.dead);
+        Ok(())
+    }
+
+    fn write_directory(&self, b: &mut Vec<u8>) {
+        let at = proto::begin(b, resp::DIRECTORY);
+        b.u32le(self.reg.generation);
+        b.u16le(self.reg.count() as u16);
+        for s in &self.reg.list {
+            proto::str16(b, &s.name);
+            b.u32le(s.scale);
+        }
+        proto::end(b, at);
+    }
+
+    fn write_live(&self, b: &mut Vec<u8>) {
+        let at = proto::begin(b, resp::LIVE);
+        b.i64le(self.sample.t);
+        b.u16le(self.sample.vals.len() as u16);
+        for &v in &self.sample.vals {
+            b.i32le(if v == MISSING { proto::NONE } else { proto::clamp32(v) });
+        }
+        proto::end(b, at);
+    }
+}
+
+impl Drop for Daemon<'_> {
+    fn drop(&mut self) {
+        self.db.close();
+        if let Some(j) = &mut self.jobs {
+            j.shutdown();
+        }
+        if let Some(a) = &mut self.agents {
+            a.shutdown();
+        }
+        if !self.socket_path.is_empty() {
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+}
+
+pub fn main(cfg: &Config) -> io::Result<()> {
+    install_signals();
+    let mut d = Daemon::new(cfg).inspect_err(|e| {
+        if e.kind() == ErrorKind::AddrInUse {
+            elog!("another daemon already uses {}", cfg.data_dir.display());
+        } else {
+            elog!("{e}");
+        }
+    })?;
+    elog!(
+        "daemon on {}: {} series, data in {}, {} {}",
+        d.host,
+        d.series_count(),
+        cfg.data_dir.display(),
+        if sys::IS_WINDOWS { "pipe" } else { "socket" },
+        cfg.socket
+    );
+    if !cfg.listen.is_empty() {
+        elog!("TCP API auth: {}", d.auth_mode().name());
+    }
+    d.run()?;
+    elog!("stopping after {} samples (avg {} us/sample)", d.ticks, d.sample_ns_total.checked_div(d.ticks).unwrap_or(0) / 1000);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::req;
+    pub(super) use crate::sys::LocalStream;
+    use std::io::{Read, Write};
+
+    pub(super) fn test_daemon(cfg: &Config) -> Daemon<'_> {
+        Daemon::new(cfg).unwrap()
+    }
+
+    pub(super) fn test_cfg(tag: &str) -> (crate::store::TmpDir, Config) {
+        let root = crate::store::TmpDir::new(tag);
+        let cfg = Config { data_dir: root.0.clone(), interval: 1, jobs: false, agents: false, ..Config::default() };
+        (root, cfg)
+    }
+
+    pub(super) fn query_frame(start: i64, stop: i64, step: u32, names: &[&str]) -> Vec<u8> {
+        let mut b = Vec::new();
+        proto::encode_query(&mut b, start, stop, step, names);
+        b
+    }
+
+    pub(super) fn attach(d: &mut Daemon) -> LocalStream {
+        let (a, b) = LocalStream::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        d.clients.push(Client::new(proto::Stream::Local(b), false, sys::mono_ns()));
+        a
+    }
+
+    /// One answer frame to client `i`, flushing the daemon's side while it
+    /// is larger than the socket buffer.
+    pub(super) fn read_answer_of(d: &mut Daemon, i: usize, c: &mut LocalStream) -> (u8, Vec<u8>) {
+        c.set_read_timeout(Some(std::time::Duration::from_millis(20))).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        for _ in 0..500 {
+            d.clients[i].flush();
+            if let Ok(n) = c.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            if got.len() >= 4 {
+                let len = u32::from_le_bytes(got[..4].try_into().unwrap()) as usize;
+                if got.len() >= 4 + len {
+                    return (got[4], got[5..4 + len].to_vec());
+                }
+            }
+        }
+        panic!("no answer");
+    }
+
+    pub(super) fn read_answer(d: &mut Daemon, c: &mut LocalStream) -> (u8, Vec<u8>) {
+        read_answer_of(d, 0, c)
+    }
+
+    /// `l` re-reads [retention] and [budget] from the config file for a
+    /// local client, and is refused over TCP; the info advertises the new
+    /// figures at once.
+    #[test]
+    fn reload_is_local_only_and_takes_new_retention_and_budgets() {
+        let (root, mut cfg) = test_cfg("dreload");
+        let file = root.0.join("config.toml");
+        std::fs::write(&file, "# mine\n[retention]\nraw = 30\n").unwrap();
+        cfg.config_path = file.clone();
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        let info = String::from_utf8_lossy(&d.info).into_owned();
+        assert!(info.contains("\nstore.raw=0,,2592000,,0\n") && info.contains("\nstore.total=0,,,,0\n"), "{info}");
+        std::fs::write(&file, "# mine\n[retention]\nraw = 7\njobs = 20\n[budget]\nraw = \"1M\"\ntotal = 2G\n").unwrap();
+        let mut reload = Vec::new();
+        proto::simple(&mut reload, req::RELOAD);
+        let mut c = attach(&mut d);
+        d.clients[0].tcp = true;
+        c.write_all(&reload).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        assert_eq!((ty, String::from_utf8_lossy(&body).as_ref()), (resp::ERR, "LocalOnly"));
+        assert_eq!(d.db.tiers.raw.retention, 30 * 86400, "unchanged");
+        d.clients[0].tcp = false;
+        c.write_all(&reload).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(ty, resp::RELOADED, "{body}");
+        assert!(body.contains("retention raw 7 d") && body.contains("budget raw 1M") && body.contains("total 2G"), "{body}");
+        assert_eq!(
+            (d.db.tiers.raw.retention, d.db.jobs_retention, d.db.budgets.cat[0], d.db.budgets.total),
+            (7 * 86400, 20 * 86400, Some(1 << 20), Some(2 << 30))
+        );
+        assert_eq!(d.db.tiers.m1.retention, Config::default().tiers.m1.retention);
+        let info = String::from_utf8_lossy(&d.info).into_owned();
+        assert!(info.contains("\nstore.raw=0,,604800,1048576,0\n") && info.contains("\nstore.total=0,,,2147483648,0\n"), "{info}");
+        // a broken file leaves the settings as they were
+        std::fs::write(&file, "[budget]\nraw = lots\n").unwrap();
+        assert!(d.reload().is_err());
+        assert_eq!(d.db.budgets.cat[0], Some(1 << 20));
+    }
+
+    pub(super) fn pair_stream() -> (LocalStream, proto::Stream) {
+        let (a, b) = LocalStream::pair().unwrap();
+        (a, proto::Stream::Local(b))
+    }
+}

@@ -357,6 +357,19 @@ fn hwmon_dirs(root: &str) -> Vec<String> {
     names
 }
 
+/// The entries of an hwmon tree with their inode numbers, sorted. It stays
+/// the same while no chip is added, removed or re-created (a new sysfs
+/// node gets a new inode, even under a reused hwmonN), so a rescan that
+/// finds it unchanged can keep every file it has open.
+#[cfg(unix)]
+pub fn hwmon_sig(root: &str) -> Vec<(String, u64)> {
+    use std::os::unix::fs::DirEntryExt;
+    let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut v: Vec<(String, u64)> = rd.filter_map(|e| e.ok()).filter_map(|e| Some((e.file_name().into_string().ok()?, e.ino()))).collect();
+    v.sort_unstable();
+    v
+}
+
 /// The temperature sources an hwmon tree (/sys/class/hwmon) offers now.
 /// A device that went away is not listed; one that came back under a new
 /// hwmonN is listed with its new path.
@@ -548,24 +561,51 @@ fn read_item(it: &mut Item) {
 
 const POWER_SUPPLY: &str = "/sys/class/power_supply";
 
-/// The battery of power_supply `name` (its uevent), if it reports a charge
-/// or a state.
-pub fn linux_battery_at(name: &str) -> Option<Battery> {
-    let raw = crate::sys::read_file(format!("{POWER_SUPPLY}/{name}/uevent"), 2048).ok()?;
-    let b = parse_uevent(&String::from_utf8_lossy(&raw));
+/// A battery from the bytes of its uevent, if it reports a charge or a state.
+pub fn battery_from_uevent(raw: &[u8]) -> Option<Battery> {
+    let b = parse_uevent(&String::from_utf8_lossy(raw));
     (b.pct.is_some() || !b.state.is_empty()).then_some(b)
 }
 
-/// Linux batteries: the first power_supply of type Battery (uevent), and
-/// its name (for `linux_battery_at`).
-pub fn find_linux_battery() -> Option<(String, Battery)> {
-    crate::sys::list_dir(POWER_SUPPLY).into_iter().find_map(|name| {
-        if read_trim(&format!("{POWER_SUPPLY}/{name}/type"))? != "Battery" {
-            return None;
-        }
-        let b = linux_battery_at(&name)?;
-        Some((name, b))
-    })
+/// A power_supply battery's uevent, kept open and re-read with pread into
+/// a stack buffer (sysfs regenerates the text on every read at offset 0).
+pub struct BatteryFile {
+    /// the power_supply name (BAT0)
+    pub name: String,
+    file: std::fs::File,
+}
+
+impl BatteryFile {
+    /// The battery now, None when the read fails (battery gone) or it
+    /// reports neither a charge nor a state.
+    pub fn read(&self) -> Option<Battery> {
+        let mut buf = [0u8; 4096];
+        battery_from_uevent(crate::sys::pread_one(&self.file, &mut buf)?)
+    }
+
+    /// Open the uevent of power_supply `name` under `root`.
+    pub fn open_at(root: &str, name: &str) -> Option<BatteryFile> {
+        let file = std::fs::File::open(format!("{root}/{name}/uevent")).ok()?;
+        Some(BatteryFile { name: name.to_string(), file })
+    }
+
+    /// The first power_supply of type Battery under `root` that reports a
+    /// charge or a state, opened, with its reading.
+    pub fn find_at(root: &str) -> Option<(BatteryFile, Battery)> {
+        crate::sys::list_dir(root).into_iter().find_map(|name| {
+            if read_trim(&format!("{root}/{name}/type"))? != "Battery" {
+                return None;
+            }
+            let f = BatteryFile::open_at(root, &name)?;
+            let b = f.read()?;
+            Some((f, b))
+        })
+    }
+
+    /// Linux batteries (/sys/class/power_supply).
+    pub fn find() -> Option<(BatteryFile, Battery)> {
+        Self::find_at(POWER_SUPPLY)
+    }
 }
 
 // ---------------------------------------------------------------- macOS SMC keys
@@ -793,6 +833,58 @@ mod tests {
         assert!((c2.health.unwrap() - 80.0).abs() < 1e-9);
         assert!((c2.minutes.unwrap() - 60.0).abs() < 1e-6);
         assert!(parse_uevent("POWER_SUPPLY_TYPE=Mains\nPOWER_SUPPLY_ONLINE=1\n").pct.is_none());
+    }
+
+    /// The battery read through its open uevent gives what parsing the
+    /// text gives, follows changes, and is found past a non-battery supply.
+    #[test]
+    fn battery_file_reads_the_same_as_parsing() {
+        let root = crate::store::TmpDir::new("psupply");
+        let put = |p: &str, body: &str| {
+            let path = root.0.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        let text = "POWER_SUPPLY_NAME=BAT0\nPOWER_SUPPLY_STATUS=Discharging\nPOWER_SUPPLY_POWER_NOW=9500000\nPOWER_SUPPLY_ENERGY_FULL_DESIGN=57000000\nPOWER_SUPPLY_ENERGY_FULL=48450000\nPOWER_SUPPLY_ENERGY_NOW=19000000\nPOWER_SUPPLY_CAPACITY=39\n";
+        put("AC/type", "Mains\n");
+        put("AC/uevent", "POWER_SUPPLY_ONLINE=0\n");
+        put("BAT0/type", "Battery\n");
+        put("BAT0/uevent", text);
+        let r = root.0.to_string_lossy().into_owned();
+        let (f, b) = BatteryFile::find_at(&r).unwrap();
+        assert_eq!(f.name, "BAT0");
+        let want = parse_uevent(text);
+        let again = f.read().unwrap();
+        for got in [&b, &again] {
+            assert_eq!(format!("{got:?}"), format!("{want:?}"));
+        }
+        assert!((again.minutes.unwrap() - 120.0).abs() < 1e-6);
+        // rewritten in place: the open file reads the new text
+        put("BAT0/uevent", "POWER_SUPPLY_STATUS=Charging\nPOWER_SUPPLY_CAPACITY=40\n");
+        let c = f.read().unwrap();
+        assert_eq!((c.state, c.pct), ("charging", Some(40.0)));
+        // nothing that reports a charge or a state is not a battery
+        put("BAT0/uevent", "POWER_SUPPLY_PRESENT=0\n");
+        assert!(f.read().is_none());
+        assert!(BatteryFile::find_at(&r).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hwmon_sig_changes_when_a_chip_comes_or_goes() {
+        let root = crate::store::TmpDir::new("hwsig");
+        let r = root.0.to_string_lossy().into_owned();
+        std::fs::create_dir_all(root.0.join("hwmon0")).unwrap();
+        std::fs::create_dir_all(root.0.join("hwmon1")).unwrap();
+        let a = hwmon_sig(&r);
+        assert_eq!(a.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["hwmon0", "hwmon1"]);
+        assert_eq!(hwmon_sig(&r), a);
+        std::fs::remove_dir_all(root.0.join("hwmon1")).unwrap();
+        let b = hwmon_sig(&r);
+        assert_ne!(b, a);
+        std::fs::create_dir_all(root.0.join("hwmon2")).unwrap();
+        assert_ne!(hwmon_sig(&r), b);
+        assert!(hwmon_sig("/nonexistent-bedside").is_empty());
     }
 
     #[test]
