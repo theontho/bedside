@@ -158,6 +158,9 @@ pub struct Daemon<'a> {
     tokens: Option<auth::Tokens>,
     limiter: auth::Limiter,
     tokens_check_ns: u64,
+    /// a local connection from another user was refused (logged once)
+    #[cfg_attr(windows, allow(dead_code))]
+    refused_local: bool,
     /// reusable scratch buffers (avoids per-tick / per-request allocations)
     dir_buf: Vec<u8>,
     live_buf: Vec<u8>,
@@ -211,6 +214,7 @@ impl<'a> Daemon<'a> {
             tokens,
             limiter: auth::Limiter::default(),
             tokens_check_ns: 0,
+            refused_local: false,
             dir_buf: Vec::new(),
             live_buf: Vec::new(),
             text_buf: String::new(),
