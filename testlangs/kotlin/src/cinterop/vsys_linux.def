@@ -1,0 +1,3 @@
+headers = vsys.h ifaddrs.h net/if.h netinet/in.h spawn.h dlfcn.h sys/resource.h
+headerFilter = vsys.h ifaddrs.h net/if.h netinet/in.h spawn.h dlfcn.h sys/resource.h
+package = vsys

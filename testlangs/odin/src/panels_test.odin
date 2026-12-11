@@ -152,7 +152,10 @@ test_procs_live_scan :: proc(t: ^testing.T) {
 	when IS_LINUX {
 		testing.expect(t, s.open_fds > 0 && s.open_fds <= s.fd_budget)
 		held := 0
-		for _, v in s.prev do if v.stat_fd >= 0 do held += 1
+		for _, v in s.prev {
+			if v.stat_fd >= 0 do held += 1
+			if v.io_fd >= 0 do held += 1
+		}
 		testing.expect_value(t, s.open_fds, held)
 		procs_reset(&s)
 		testing.expect_value(t, s.open_fds, 0)

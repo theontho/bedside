@@ -48,7 +48,7 @@ proc specName(spec: string): string =
   let i = spec.find('/')
   if i >= 0: spec[0 ..< i] else: spec
 
-proc zParseInt*(s: string, unsigned = false): int64 =
+proc zParseInt*(s: openArray[char], unsigned = false): int64 =
   ## Zig std.fmt.parseInt (base 10): optional sign, digits with '_' between
   ## them; errors named as in Zig.
   if s.len == 0: fail("InvalidCharacter")
@@ -87,18 +87,42 @@ proc specScale(spec: string): uint32 =
 const maxImportTime = 1'i64 shl 34
   ## Timestamps an archive may hold: 1970 to about 2514.
 
+iterator fieldRanges(s: string, a0, b0: int, sep: char): (int, int) =
+  ## [a, b) of each field of s[a0 ..< b0] exactly as strutils.split(s[a0 ..< b0],
+  ## sep) yields them (offsets into s), without allocating a string per field.
+  var a = a0
+  for i in a0 ..< b0:
+    if s[i] == sep:
+      yield (a, i)
+      a = i + 1
+  yield (a, b0)
+
+proc takeLine(text: string, pos: var int, more: var bool): (int, int) {.inline.} =
+  ## The next line [a, b) of text as strutils.split(text, '\n') yields them:
+  ## more turns false after the last one (the text after the last newline).
+  var i = text.find('\n', pos)   # memchr
+  if i < 0: i = text.len
+  result = (pos, i)
+  if i < text.len:
+    pos = i + 1
+  else:
+    pos = text.len
+    more = false
+
 proc parseTable*(text: string, archive: bool): Table =
-  ## Parse decompressed .htz text or live .csv text.
-  let lines = text.split('\n')
-  var li = 0
+  ## Parse decompressed .htz text or live .csv text. Lines and fields are
+  ## index ranges into text: only header lines are copied.
+  var vals: seq[int64]   # one live row, reused
+  var pos = 0
+  var more = true
   var cur = -1
-  template nextLine(): string =
-    (if li < lines.len: (inc li; lines[li - 1]) else: fail("Corrupt"))
-  while li < lines.len:
-    let line = lines[li]
-    inc li
-    if line.len == 0: continue
-    if line[0] == '#':
+  template nextLine(): (int, int) =
+    (if more: takeLine(text, pos, more) else: fail("Corrupt"))
+  while more:
+    let (ls, le) = takeLine(text, pos, more)
+    if le == ls: continue
+    if text[ls] == '#':
+      let line = text[ls ..< le]
       if line.startsWith("#ht1"):
         for word in line.split(' '):
           if word.startsWith("host="): result.host = word[5 .. ^1]
@@ -108,24 +132,25 @@ proc parseTable*(text: string, archive: bool): Table =
         result.segments.add sg
         cur = result.segments.high
         if archive:
-          let rl = nextLine()
+          let (ra, rb) = nextLine()
+          let rl = text[ra ..< rb]
           if not rl.startsWith("#rows "): fail("Corrupt")
           let nrows = int(zParseInt(rl[6 .. ^1].strip(chars = {' ', '\r'}), true))
           for ci in 0 ..< result.segments[cur].cols.len:
-            let cl = nextLine()
+            let (ca, cb) = nextLine()
             # grown as the fields are read (Zig allocates nrows first; a line
             # with fewer fields is Corrupt after its fields parse, so a bad
             # field still reports InvalidCharacter as in Zig)
-            var col = newSeqOfCap[int64](min(nrows, cl.len + 1))
+            var col = newSeqOfCap[int64](min(nrows, cb - ca + 1))
             var prev = 0'i64
             var k = 0
             if nrows > 0:
-              for field in cl.split(','):
+              for (a, b) in text.fieldRanges(ca, cb, ','):
                 if k >= nrows: fail("Corrupt")
-                if field.len == 0:
+                if b == a:
                   col.add MISSING
                 else:
-                  let delta = zParseInt(field)
+                  let delta = zParseInt(text.toOpenArray(a, b - 1))
                   if (delta > 0 and prev > high(int64) - delta) or (delta < 0 and prev < low(int64) - delta):
                     fail("Corrupt")
                   prev += delta
@@ -137,16 +162,16 @@ proc parseTable*(text: string, archive: bool): Table =
     if archive: continue
     # live CSV row; a torn last line has the wrong field count
     if cur < 0: continue
-    var vals: seq[int64]
+    vals.setLen(0)
     var ok = true
-    for field in line.split(','):
+    for (a, b) in text.fieldRanges(ls, le, ','):
       if vals.len >= 512:
         ok = false
         break
-      if field.len == 0:
+      if b == a:
         vals.add MISSING
       else:
-        try: vals.add zParseInt(field)
+        try: vals.add zParseInt(text.toOpenArray(a, b - 1))
         except ImportError:
           ok = false
           break

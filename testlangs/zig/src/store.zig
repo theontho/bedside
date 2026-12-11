@@ -82,7 +82,7 @@ pub const ChunkWriter = struct {
     /// Patch the series count, append the CRC; returns the encoded file.
     pub fn finish(w: *ChunkWriter) ![]const u8 {
         std.mem.writeInt(u32, w.out.items()[24..28], w.nseries, .little);
-        const crc = std.hash.Crc32.hash(w.out.items());
+        const crc = sys.crc32(w.out.items());
         try w.out.int(u32, crc);
         return w.out.items();
     }
@@ -114,7 +114,7 @@ pub const ChunkReader = struct {
         if (!std.mem.eql(u8, data[0..4], magic)) return error.Corrupt;
         const body = data[0 .. data.len - 4];
         const crc = std.mem.readInt(u32, data[data.len - 4 ..][0..4], .little);
-        if (std.hash.Crc32.hash(body) != crc) return error.Corrupt;
+        if (sys.crc32(body) != crc) return error.Corrupt;
         var r = codec.Reader.init(body);
         _ = try r.take(4);
         if (try r.int(u16) != version) return error.Corrupt;

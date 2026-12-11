@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"vitals/internal/codec"
 	"vitals/internal/sys"
@@ -134,43 +135,74 @@ func pu(s string) uint64 {
 }
 
 // ParseStat parses /proc/<pid>/stat. The command name may hold spaces and
-// parentheses, so the fields start after the last ')'.
+// parentheses, so the fields start after the last ')'. The fields are found
+// in place (no copy, no slice of strings): the daemon parses every process's
+// stat on each scan, and splitting allocated about 0.5 kB per process.
 func ParseStat(text []byte) (StatFields, bool) {
 	open := bytes.IndexByte(text, '(')
 	cl := bytes.LastIndexByte(text, ')')
 	if open < 0 || cl < 0 || cl < open || cl+2 > len(text) {
 		return StatFields{}, false
 	}
-	f := strings.FieldsFunc(string(text[cl+1:]), func(r rune) bool { return r == ' ' || r == '\n' })
-	if len(f) < 22 {
+	// fields 0 (state) to 21 (rss) after the name, separated by runs of ' '
+	// or '\n'
+	var f [22][]byte
+	n := 0
+	rest := text[cl+1:]
+	for i := 0; i < len(rest) && n < len(f); {
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\n') {
+			i++
+		}
+		j := i
+		for j < len(rest) && rest[j] != ' ' && rest[j] != '\n' {
+			j++
+		}
+		if j > i {
+			f[n] = rest[i:j]
+			n++
+		}
+		i = j
+	}
+	if n < len(f) {
 		return StatFields{}, false
 	}
-	st := StatFields{Comm: string(text[open+1 : cl]), State: '?'}
-	if len(f[0]) > 0 {
-		st.State = f[0][0]
-	}
-	if v, err := strconv.ParseInt(f[1], 10, 32); err == nil {
+	st := StatFields{Comm: string(text[open+1 : cl]), State: f[0][0]}
+	if v, err := strconv.ParseInt(bstr(f[1]), 10, 32); err == nil {
 		st.Ppid = int32(v)
 	}
-	a, b := pu(f[11]), pu(f[12])
+	a, b := pu(bstr(f[11])), pu(bstr(f[12]))
 	st.Ticks = a + b
 	if st.Ticks < a {
 		st.Ticks = math.MaxUint64
 	}
-	st.Threads = uint32(min(pu(f[17]), math.MaxUint32))
-	st.Start = pu(f[19])
-	st.RssPages = pu(f[21])
+	st.Threads = uint32(min(pu(bstr(f[17])), math.MaxUint32))
+	st.Start = pu(bstr(f[19]))
+	st.RssPages = pu(bstr(f[21]))
 	return st, true
+}
+
+// bstr views b as a string without copying (only for parsing; not kept).
+func bstr(b []byte) string { return unsafe.String(unsafe.SliceData(b), len(b)) }
+
+// nextLine returns the text up to the next '\n' and the rest after it, as
+// strings.Split(text, "\n") would yield them one by one.
+func nextLine(text []byte) (line, rest []byte, more bool) {
+	if k := bytes.IndexByte(text, '\n'); k >= 0 {
+		return text[:k], text[k+1:], true
+	}
+	return text, nil, false
 }
 
 // ParseIo reads read_bytes and write_bytes from /proc/<pid>/io.
 func ParseIo(text []byte) (uint64, uint64, bool) {
 	var out [2]uint64
 	var ok [2]bool
-	for _, line := range strings.Split(string(text), "\n") {
+	for rest, more := text, true; more; {
+		var line []byte
+		line, rest, more = nextLine(rest)
 		for i, k := range [2]string{"read_bytes:", "write_bytes:"} {
-			if strings.HasPrefix(line, k) {
-				v, err := strconv.ParseUint(strings.Trim(line[len(k):], " \t"), 10, 64)
+			if bytes.HasPrefix(line, []byte(k)) {
+				v, err := strconv.ParseUint(strings.Trim(bstr(line[len(k):]), " \t"), 10, 64)
 				out[i], ok[i] = v, err == nil
 			}
 		}
@@ -180,15 +212,20 @@ func ParseIo(text []byte) (uint64, uint64, bool) {
 
 // ParseStatusUID is the real uid from /proc/<pid>/status.
 func ParseStatusUID(text []byte) (uint32, bool) {
-	for _, line := range strings.Split(string(text), "\n") {
-		if !strings.HasPrefix(line, "Uid:") {
+	for rest, more := text, true; more; {
+		var line []byte
+		line, rest, more = nextLine(rest)
+		if !bytes.HasPrefix(line, []byte("Uid:")) {
 			continue
 		}
-		f := strings.FieldsFunc(line[4:], func(r rune) bool { return r == ' ' || r == '\t' })
+		f := strings.TrimLeft(bstr(line[4:]), " \t")
 		if len(f) == 0 {
 			return 0, false
 		}
-		v, err := strconv.ParseUint(f[0], 10, 32)
+		if k := strings.IndexAny(f, " \t"); k >= 0 {
+			f = f[:k]
+		}
+		v, err := strconv.ParseUint(f, 10, 32)
 		return uint32(v), err == nil
 	}
 	return 0, false

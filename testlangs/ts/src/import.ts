@@ -16,6 +16,7 @@ import { xzDecode } from "./xz.ts";
 const MAX_IMPORT_TIME = 2 ** 34;
 const I64_MAX = 9223372036854775807n;
 const I64_MIN = -9223372036854775808n;
+const MAX_SAFE_BIG = BigInt(Number.MAX_SAFE_INTEGER);
 
 interface Segment {
   specs: string[];
@@ -75,18 +76,39 @@ export function parseTable(text: string, archive: boolean): Table {
             const cl = next();
             if (cl === null) throw new Corrupt();
             const col: number[] = [];
-            let prev = 0n;
+            // the running sum in a number while it is exact (|sum| < 2^53),
+            // in a BigInt only outside that range (as the live-CSV path)
+            let prev = 0;
+            let big: bigint | null = null;
             let k = 0;
             if (nrows > 0) {
               for (const field of cl.split(",")) {
                 if (k >= nrows) throw new Corrupt();
-                if (field.length === 0) col.push(MISSING);
-                else {
-                  prev += parseI64Z(field);
-                  if (prev > I64_MAX || prev < I64_MIN) throw new Corrupt();
-                  col.push(Number(prev));
-                }
                 k++;
+                if (field.length === 0) {
+                  col.push(MISSING);
+                  continue;
+                }
+                if (big === null) {
+                  const f = sys.parseSmallInt(field);
+                  if (f !== null) {
+                    // both exact, so a result within ±(2^53-1) is exact too
+                    const s = prev + f;
+                    if (s <= Number.MAX_SAFE_INTEGER && s >= -Number.MAX_SAFE_INTEGER) {
+                      prev = s;
+                      col.push(s);
+                      continue;
+                    }
+                  }
+                  big = BigInt(prev);
+                }
+                big += parseI64Z(field);
+                if (big > I64_MAX || big < I64_MIN) throw new Corrupt();
+                col.push(Number(big));
+                if (big <= MAX_SAFE_BIG && big >= -MAX_SAFE_BIG) {
+                  prev = Number(big);
+                  big = null;
+                }
               }
             }
             if (k !== nrows) throw new Corrupt();
@@ -108,12 +130,12 @@ export function parseTable(text: string, archive: boolean): Table {
       }
       if (field.length === 0) vals.push(MISSING);
       else {
-        const v = sys.parseIntZ(field, I64_MIN, I64_MAX);
+        const v = sys.parseI64Num(field);
         if (v === null) {
           ok = false;
           break;
         }
-        vals.push(Number(v));
+        vals.push(v);
       }
     }
     if (!ok || vals.length !== seg.specs.length || vals[0] === MISSING) continue;

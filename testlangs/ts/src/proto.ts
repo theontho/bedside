@@ -77,20 +77,21 @@ export function encodeResult(b: Buf, res: Result): void {
     str16(b, s.name);
     b.u32(s.scale === 0 ? 1 : s.scale);
     const a = s.aggs;
+    const w = new Int32Array(a.length * 4);
     for (let i = 0; i < a.length; i++) {
       const n = a.n[i]!;
       if (n === 0) {
-        b.i32(0);
-        b.i32(NONE);
-        b.i32(NONE);
-        b.i32(NONE);
+        w[i * 4 + 1] = NONE;
+        w[i * 4 + 2] = NONE;
+        w[i * 4 + 3] = NONE;
       } else {
-        b.i32(Math.min(n, 2147483647));
-        b.i32(clamp32(a.min[i]!));
-        b.i32(clamp32(sys.satI64(zround(a.sum[i]! / n))));
-        b.i32(clamp32(a.max[i]!));
+        w[i * 4] = Math.min(n, 2147483647);
+        w[i * 4 + 1] = clamp32(a.min[i]!);
+        w[i * 4 + 2] = clamp32(sys.satI64(zround(a.sum[i]! / n)));
+        w[i * 4 + 3] = clamp32(a.max[i]!);
       }
     }
+    b.i32s(w);
   }
   end(b, at);
 }
@@ -128,8 +129,7 @@ export function decodeResult(payload: Uint8Array): RFrame {
     const name = readStr16(r);
     const scale = r.u32();
     if (nb * 16 > r.rest()) corrupt();
-    const bb = new Int32Array(nb * 4);
-    for (let k = 0; k < nb * 4; k++) bb[k] = r.i32();
+    const bb = r.i32s(nb * 4);
     series.push({ name, scale, b: bb });
   }
   return { start: Number(startBig), startBig, step, nb, tier, series };

@@ -422,21 +422,7 @@ func (h *Hwmon) Close() {
 
 // readPrefix reads at most n bytes of a file (Zig's preadAll into a buffer).
 func readPrefix(path string, n int) ([]byte, bool) {
-	f, err := os.Open(path)
-	if err != nil {
-		return nil, false
-	}
-	defer f.Close()
-	b := make([]byte, n)
-	k := 0
-	for k < n {
-		m, err := f.ReadAt(b[k:], int64(k))
-		k += m
-		if err != nil || m == 0 {
-			break
-		}
-	}
-	return b[:k], true
+	return sys.ReadInto(path, make([]byte, n))
 }
 
 // readSmall is Zig's sys.readSmall with a buffer of n bytes.
@@ -524,7 +510,7 @@ func (h *Hwmon) scanChip(hw string) {
 				continue
 			}
 		}
-		fd, err := os.Open(dir + "/" + f)
+		fd, err := sys.OpenRead(dir + "/" + f)
 		if err != nil {
 			continue
 		}

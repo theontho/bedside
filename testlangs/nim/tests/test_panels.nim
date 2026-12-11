@@ -92,6 +92,12 @@ suite "procs":
     check rows.len > 0 and rows.len <= 5
     check rows[0].name.len > 0
     if rows.len > 1: check rows[0].mem >= rows[1].mem
+    when defined(linux):
+      # stat (and busy processes' io) fds are kept within the budget and
+      # all dropped on reset
+      check s.openFds > 0 and s.openFds <= s.fdBudget
+      s.reset()
+      check s.openFds == 0
 
   test "scan period: 2 s up to about 1,000 processes, 4 s above, with hysteresis":
     const S = periodSmallNs

@@ -17,6 +17,8 @@ WARN := -Wall -Wextra -Werror -Wshadow -Wpointer-arith -Wstrict-prototypes -Wmis
         -Wno-unused-parameter
 BASE := -std=c17 -D_GNU_SOURCE -D_DARWIN_C_SOURCE $(WARN) -Isrc
 CFLAGS ?= -O2 -g0
+# link-time optimisation for the release binary (compile and link)
+LTO ?= -flto
 SANFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 
 SRC := $(wildcard src/*.c)
@@ -28,11 +30,11 @@ TEST_SRC := $(wildcard tests/*.c)
 all: build/vitals-c
 
 build/vitals-c: $(OBJ)
-	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
+	$(CC) $(CFLAGS) $(LTO) -o $@ $(OBJ) $(LDLIBS)
 	strip $@ 2>/dev/null || true
 
 build/obj/%.o: src/%.c $(wildcard src/*.h) | build/obj
-	$(CC) $(BASE) $(CFLAGS) -c -o $@ $<
+	$(CC) $(BASE) $(CFLAGS) $(LTO) -c -o $@ $<
 
 build/asan/%.o: src/%.c $(wildcard src/*.h) | build/asan
 	$(CC) $(BASE) $(SANFLAGS) -c -o $@ $<
@@ -52,7 +54,7 @@ test: build/unit-tests
 
 # differential check of src/zigfmt.c against the old trial-loop formatter
 build/zigfmt-diff: tests/zigfmt-diff.c tests/zigfmt_ref.h $(filter-out build/obj/main.o,$(OBJ)) $(wildcard src/*.h)
-	$(CC) $(BASE) $(CFLAGS) -DZIGFMT_DIFF_MAIN -o $@ tests/zigfmt-diff.c $(filter-out build/obj/main.o,$(OBJ)) $(LDLIBS)
+	$(CC) $(BASE) $(CFLAGS) $(LTO) -DZIGFMT_DIFF_MAIN -o $@ tests/zigfmt-diff.c $(filter-out build/obj/main.o,$(OBJ)) $(LDLIBS)
 
 zigfmt-diff: build/zigfmt-diff
 	./build/zigfmt-diff -n $(or $(N),2000000)

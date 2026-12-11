@@ -163,6 +163,16 @@ func EncodeResult(b *codec.Buf, res *store.Result) {
 	End(b, at)
 }
 
+// ResultSize is the size of the 'R' frame EncodeResult writes for res.
+func ResultSize(res *store.Result) int {
+	n := 4 + 1 + 8 + 4 + 4 + 2 + min(len(res.Tier), 65535) + 2
+	for i := range res.Series {
+		s := &res.Series[i]
+		n += 2 + min(len(s.Name), 65535) + 4 + 16*len(s.Aggs)
+	}
+	return n
+}
+
 // ResultBytes is the size of the 'R' frame EncodeResult would write.
 func ResultBytes(names []string, nb int, tier string) int64 {
 	n := int64(4 + 1 + 8 + 4 + 4 + 2 + len(tier) + 2)

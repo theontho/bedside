@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -106,6 +107,25 @@ func (cl *client) queue(b []byte) {
 	cl.signal()
 }
 
+// queueResult encodes a query answer straight into the client's output
+// buffer, grown once to the answer's size (as queue, a single answer always
+// goes out whole).
+func (cl *client) queueResult(res *store.Result) {
+	n := proto.ResultSize(res)
+	cl.mu.Lock()
+	b := codec.Buf{B: slices.Grow(cl.out, n)}
+	proto.EncodeResult(&b, res)
+	cl.pend += len(b.B) - len(cl.out)
+	cl.out = b.B
+	over := cl.pend > maxOutHard
+	cl.mu.Unlock()
+	if over {
+		cl.kill()
+		return
+	}
+	cl.signal()
+}
+
 // queueLive appends a live frame; a subscriber that stopped reading (over
 // 8 MiB unread) is dropped instead.
 func (cl *client) queueLive(b []byte) {
@@ -159,11 +179,13 @@ func (cl *client) writer() {
 		for {
 			cl.mu.Lock()
 			buf := cl.out
-			cl.out = nil
-			cl.mu.Unlock()
 			if len(buf) == 0 {
+				cl.mu.Unlock()
 				break
 			}
+			cl.out = nil
+			cl.mu.Unlock()
+			all := buf
 			for len(buf) > 0 {
 				k := min(len(buf), writeChunk)
 				n, err := cl.c.Write(buf[:k])
@@ -180,6 +202,13 @@ func (cl *client) writer() {
 				}
 				buf = buf[k:]
 			}
+			// keep the drained buffer's capacity for the next answers (as
+			// Zig's out list), unless new output arrived meanwhile
+			cl.mu.Lock()
+			if cl.out == nil {
+				cl.out = all[:0]
+			}
+			cl.mu.Unlock()
 		}
 	}
 }
@@ -205,6 +234,7 @@ type Daemon struct {
 
 	clientsMu sync.Mutex
 	clients   map[*client]bool
+	clientIn  chan struct{} // a client was added (wakes the idle sweeper)
 	listeners []net.Listener
 	sockPath  string
 	pending   []string
@@ -228,7 +258,7 @@ func SetGC() {
 }
 
 func New(cfg *config.Config) (*Daemon, error) {
-	d := &Daemon{cfg: cfg, host: sys.Hostname(), clients: map[*client]bool{}, stop: make(chan struct{}), procs: collect.NewProcScanner()}
+	d := &Daemon{cfg: cfg, host: sys.Hostname(), clients: map[*client]bool{}, clientIn: make(chan struct{}, 1), stop: make(chan struct{}), procs: collect.NewProcScanner()}
 	if err := sys.Mkdirp(cfg.DataDir); err != nil {
 		return nil, err
 	}
@@ -390,7 +420,17 @@ func (d *Daemon) addClient(cl *client) bool {
 		delete(d.clients, victim)
 	}
 	d.clients[cl] = true
+	select {
+	case d.clientIn <- struct{}{}:
+	default:
+	}
 	return true
+}
+
+func (d *Daemon) clientCount() int {
+	d.clientsMu.Lock()
+	defer d.clientsMu.Unlock()
+	return len(d.clients)
 }
 
 // sweepIdle closes clients that have not subscribed and have been idle for
@@ -558,8 +598,8 @@ func (d *Daemon) handle(cl *client, ty byte, payload []byte) error {
 		if err := checkQuery(start, stop, step, names); err != nil {
 			return err
 		}
-		res := d.query(names, start, stop, step)
-		proto.EncodeResult(&b, res)
+		cl.queueResult(d.query(names, start, stop, step))
+		return nil
 	case proto.ReqJobs:
 		r := codec.NewReader(payload)
 		since, err := r.I64()
@@ -601,7 +641,8 @@ func (d *Daemon) handle(cl *client, ty byte, payload []byte) error {
 		if err != nil {
 			return err
 		}
-		proto.EncodeResult(&b, res)
+		cl.queueResult(res)
+		return nil
 	default:
 		return errUnknown
 	}
@@ -808,17 +849,27 @@ func (d *Daemon) Run() error {
 		<-sigs
 		close(d.stop)
 	}()
-	// unsubscribed clients idle past their limit are closed (checked every s)
+	// unsubscribed clients idle past their limit are closed (checked every
+	// s); with no client the ticker is stopped, so an idle daemon wakes only
+	// to sample
 	go func() {
-		t := time.NewTicker(time.Second)
-		defer t.Stop()
 		for {
 			select {
 			case <-d.stop:
 				return
-			case <-t.C:
-				d.sweepIdle(sys.MonoNs())
+			case <-d.clientIn:
 			}
+			t := time.NewTicker(time.Second)
+			for d.clientCount() > 0 {
+				select {
+				case <-d.stop:
+					t.Stop()
+					return
+				case <-t.C:
+					d.sweepIdle(sys.MonoNs())
+				}
+			}
+			t.Stop()
 		}
 	}()
 	now := sys.Now()

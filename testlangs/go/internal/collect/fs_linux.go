@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"vitals/internal/sys"
 )
 
 var fsLinuxTypes = map[string]bool{
@@ -18,7 +20,7 @@ var fsLinuxTypes = map[string]bool{
 
 func fsList() []fsMnt {
 	// the mount table can be large (containers, snaps): read it whole
-	text, err := os.ReadFile("/proc/self/mounts")
+	text, err := sys.ReadFile("/proc/self/mounts")
 	if err != nil {
 		return nil
 	}
@@ -106,11 +108,11 @@ func fsDevs(key string, isZfs bool) string {
 	var out []string
 	if isZfs {
 		for _, name := range fsListDir("/sys/class/block") {
-			dev, err := os.ReadFile("/sys/class/block/" + name + "/dev")
+			dev, err := sys.ReadFile("/sys/class/block/" + name + "/dev")
 			if err != nil {
 				continue
 			}
-			text, err := os.ReadFile("/run/udev/data/b" + strings.Trim(string(dev), " \t\r\n"))
+			text, err := sys.ReadFile("/run/udev/data/b" + strings.Trim(string(dev), " \t\r\n"))
 			if err != nil {
 				continue
 			}
@@ -132,21 +134,13 @@ func fsDevs(key string, isZfs bool) string {
 	return fsJoinDisks(out)
 }
 
-func fsListDir(dir string) []string {
-	f, err := os.Open(dir)
-	if err != nil {
-		return nil
-	}
-	defer f.Close()
-	n, _ := f.Readdirnames(-1)
-	return n
-}
+func fsListDir(dir string) []string { return sys.ListDir(dir) }
 
 func fsLeaves(out []string, name string, depth int) []string {
 	if depth > 4 {
 		return out
 	}
-	slaves, err := os.Open("/sys/class/block/" + name + "/slaves")
+	slaves, err := sys.OpenRead("/sys/class/block/" + name + "/slaves")
 	any := false
 	if err == nil {
 		names, _ := slaves.Readdirnames(-1)

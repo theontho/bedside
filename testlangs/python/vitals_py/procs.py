@@ -80,9 +80,7 @@ def top_n(lst: list[Proc], k: int, n: int) -> list[Proc]:
         key: Any = lambda p: (-(p.cpu if p.cpu is not None else -1.0), p.pid)  # noqa: E731
     else:
         key = lambda p: (-p.rank(k), p.pid)  # noqa: E731
-    if n < len(lst) // 4:
-        import heapq
-        return heapq.nsmallest(n, lst, key=key)
+    # a full sort, as Zig (sort keys computed once per process)
     return sorted(lst, key=key)[:n]
 
 
@@ -384,7 +382,7 @@ class Users:
 # ---------------------------------------------------------------- scanner
 
 # Prev entries are lists (cheaper than objects): [start, cpu, rd, wr, energy, io_denied, stat_fd]
-_START, _CPU, _RD, _WR, _EN, _DENIED, _FD = range(7)
+_START, _CPU, _RD, _WR, _EN, _DENIED, _FD, _IOFD = range(8)
 
 # rusage_info_v6 after the 16-byte uuid, only the fields the scan uses:
 # user and system time [0, 1], phys_footprint [7], proc_start_abstime [8],
@@ -509,14 +507,15 @@ class Scanner:
 
     def _close_fds(self, m: dict[int, list[Any]]) -> None:
         for v in m.values():
-            fd = v[_FD]
-            if fd >= 0:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-                v[_FD] = -1
-                self.open_fds = max(self.open_fds - 1, 0)
+            for k in (_FD, _IOFD):
+                fd = v[k]
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                    v[k] = -1
+                    self.open_fds = max(self.open_fds - 1, 0)
 
     def close(self) -> None:
         self._close_fds(self.prev)
@@ -656,7 +655,7 @@ class Scanner:
                 ticks, start, rss = _u64(f[11]) + _u64(f[12]), _u64(f[19]), _u64(f[21])
             p = Proc(pid, rss * page, utf8_prefix(text[op + 1:cl], 32))
             same = old is not None and old[_START] == start
-            np: list[Any] = [start, ticks, None, None, None, False, fd]
+            np: list[Any] = [start, ticks, None, None, None, False, fd, -1]
             if same and dt > 0:
                 dtk = ticks - old[_CPU]  # type: ignore[index]
                 if dtk < 0:
@@ -667,26 +666,51 @@ class Scanner:
             # storage I/O: readable for our own processes only; a denied
             # process is not retried. /proc/<pid>/io costs as much as stat,
             # so a process that used no CPU since the last scan (it cannot
-            # have issued I/O) keeps its counters
+            # have issued I/O) keeps its counters. Its fd is kept like
+            # stat's (only for the same process: a reused pid opens afresh)
             if same and ticks == old[_CPU] and not old[_DENIED]:  # type: ignore[index]
                 np[_RD] = old[_RD]  # type: ignore[index]
                 np[_WR] = old[_WR]  # type: ignore[index]
+                np[_IOFD] = old[_IOFD]  # type: ignore[index]
+                old[_IOFD] = -1  # type: ignore[index]
                 if dt > 0 and np[_RD] is not None:
                     p.rd = 0.0
                     p.wr = 0.0
             elif not (same and old[_DENIED]):  # type: ignore[index]
+                # readIo: the fd kept for the same process, else a fresh
+                # open, kept (within the budget) only for a process seen
+                # before; a kept fd that fails is retried by a fresh open
+                itext: bytes | None = None
+                if same and old[_IOFD] >= 0:  # type: ignore[index]
+                    ifd = old[_IOFD]  # type: ignore[index]
+                    old[_IOFD] = -1  # type: ignore[index]
+                    try:
+                        itext = pread(ifd, 512, 0)
+                        np[_IOFD] = ifd
+                    except OSError:
+                        oclose(ifd)
+                        open_fds -= 1
+                if itext is None:
+                    try:
+                        ifd = oopen(name + "/io", flags, dir_fd=pfd)
+                    except OSError:
+                        ifd = -1
+                    if ifd >= 0:
+                        try:
+                            itext = pread(ifd, 512, 0)
+                        except OSError:
+                            oclose(ifd)
+                        else:
+                            if same and open_fds < budget:
+                                np[_IOFD] = ifd
+                                open_fds += 1
+                            else:
+                                oclose(ifd)
                 io = None
-                try:
-                    ifd = oopen(name + "/io", flags, dir_fd=pfd)
-                except OSError:
+                if itext is None:
                     np[_DENIED] = True
                 else:
-                    try:
-                        io = parse_io(pread(ifd, 512, 0))
-                    except OSError:
-                        np[_DENIED] = True
-                    finally:
-                        oclose(ifd)
+                    io = parse_io(itext)
                 if io is not None:
                     np[_RD], np[_WR] = io
                     if same and dt > 0 and old[_RD] is not None and old[_WR] is not None:  # type: ignore[index]
@@ -730,7 +754,7 @@ class Scanner:
             cpu_ns = min(ut + st, (1 << 64) - 1) * tbn // tbd
             energy = enj if energy_ok and enj > 0 else (billed if billed > 0 else None)
             p = Proc(pid, foot)
-            np: list[Any] = [start, cpu_ns, rd, wr, energy, False, -1]
+            np: list[Any] = [start, cpu_ns, rd, wr, energy, False, -1, -1]
             old = prev.get(pid)
             if old is not None and old[_START] == start and dt > 0:
                 p.cpu = f32(max(cpu_ns - old[_CPU], 0) / 1e9 / dt * 100)

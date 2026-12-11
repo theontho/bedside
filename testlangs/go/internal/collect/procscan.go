@@ -22,11 +22,11 @@ type ProcScanner struct {
 	unreadable int
 	// PeriodNs is the scan period chosen from the last scan's process count
 	// (procs.NextPeriod)
-	PeriodNs uint64
-	users      map[uint32]string
-	energyEst  bool
-	root       string // Linux: the proc root ("/proc"; a fake one in tests)
-	os         procOS // per-OS state
+	PeriodNs  uint64
+	users     map[uint32]string
+	energyEst bool
+	root      string // Linux: the proc root ("/proc"; a fake one in tests)
+	os        procOS // per-OS state
 }
 
 type procPrev struct {
@@ -38,6 +38,7 @@ type procPrev struct {
 	hasE     bool
 	ioDenied bool
 	statFd   int // Linux: /proc/<pid>/stat kept open (-1: none)
+	ioFd     int // Linux: /proc/<pid>/io kept open (-1: none)
 }
 
 // ProcOpts are the options of one answer.

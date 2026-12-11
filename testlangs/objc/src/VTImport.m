@@ -696,7 +696,7 @@ int VTImportHostTelemetry(VTConfig *cfg, NSString *srcS) {
                 table_t table = {0};
                 const char *err = NULL;
                 int r = 0;
-                NSMutableData *blob = VTReadFile(@(path), (size_t)1 << 30, &r);
+                NSData *blob = VTReadFile(@(path), (size_t)1 << 30, &r);
                 bool archive = ends(str_c(name), ".htz");
                 if (!blob) {
                     err = r == EFBIG ? "Sys" : errno_name(-r);

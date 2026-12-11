@@ -1036,7 +1036,7 @@ pub const Tracker = struct {
         var frame = codec.Buf.init(t.gpa);
         defer frame.deinit();
         frame.int(u32, @intCast(p.len())) catch return;
-        frame.int(u32, std.hash.Crc32.hash(p.items())) catch return;
+        frame.int(u32, sys.crc32(p.items())) catch return;
         frame.bytes(p.items()) catch return;
         var pb: [1024]u8 = undefined;
         const path = sys.fmtz(&pb, "{s}/{d}.vjs", .{ t.jobs_dir, dayStart(j.block_start) }) catch return;
@@ -1284,7 +1284,7 @@ pub const FrameIter = struct {
         const crc = std.mem.readInt(u32, f.data[f.pos + 4 ..][0..4], .little);
         if (len > f.data.len - f.pos - 8) return null;
         const payload = f.data[f.pos + 8 ..][0..len];
-        if (std.hash.Crc32.hash(payload) != crc) return null;
+        if (sys.crc32(payload) != crc) return null;
         f.pos += 8 + len;
         return payload;
     }
@@ -1563,7 +1563,7 @@ test "job block encode and read back" {
     var frame = codec.Buf.init(gpa);
     defer frame.deinit();
     try frame.int(u32, @intCast(p.len()));
-    try frame.int(u32, std.hash.Crc32.hash(p.items()));
+    try frame.int(u32, sys.crc32(p.items()));
     try frame.bytes(p.items());
     try frame.bytes(&.{ 9, 0, 0 }); // torn tail
     var nb: [64]u8 = undefined;
@@ -1644,7 +1644,7 @@ test "readJobSeries skips blocks with absurd start times or scales" {
         defer p.deinit();
         try encodeBlock(&p, &scratch, "L9", "u", st, &block);
         try frame.int(u32, @intCast(p.len()));
-        try frame.int(u32, std.hash.Crc32.hash(p.items()));
+        try frame.int(u32, sys.crc32(p.items()));
         try frame.bytes(p.items());
     }
     // a block whose cpu series claims a scale beyond u32
@@ -1662,7 +1662,7 @@ test "readJobSeries skips blocks with absurd start times or scales" {
         var v64: [block_slots]i64 = @splat(1);
         try codec.encodeColumn(&scratch, &p, &v64);
         try frame.int(u32, @intCast(p.len()));
-        try frame.int(u32, std.hash.Crc32.hash(p.items()));
+        try frame.int(u32, sys.crc32(p.items()));
         try frame.bytes(p.items());
     }
     var nb: [64]u8 = undefined;

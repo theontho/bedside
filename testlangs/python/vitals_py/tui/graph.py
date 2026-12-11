@@ -34,33 +34,50 @@ def fdiv(a: float, b: float) -> float:
         return math.copysign(math.inf, a) * math.copysign(1.0, b)
 
 
-def _mix(a: int, b: int, k: float) -> int:
-    v = float(a) + (float(b) - float(a)) * k
-    return int(round_half_away(fclamp(v, 0.0, 255.0)))
-
-
 class Grad:
-    __slots__ = ("s", "m", "e", "_cache")
+    __slots__ = ("s", "m", "e")
 
     def __init__(self, s: int, m: int, e: int) -> None:
         self.s = s
         self.m = m
         self.e = e
-        self._cache: dict[int, int] = {}
 
     def at(self, frac_in: float) -> int:
-        fr = fclamp(frac_in, 0.0, 1.0)
-        q = int(round_half_away(fr * 200))
-        r = self._cache.get(q)
-        if r is not None:
-            return r
+        """Colour at frac (0..1), quantized to 1/200 steps. fclamp, @round
+        and mix are written out here: the values are finite and not
+        negative, so rounding half away from zero is truncation plus one at
+        a half or more."""
+        if not (frac_in <= 1.0):
+            x = 200.0  # also NaN, as fclamp
+        elif frac_in < 0.0:
+            x = 0.0
+        else:
+            x = frac_in * 200
+        q = int(x)
+        if x - q >= 0.5:
+            q += 1
         f = q / 200
-        a = self.s if f < 0.5 else self.m
-        b = self.m if f < 0.5 else self.e
-        k = f * 2 if f < 0.5 else (f - 0.5) * 2
-        r = T.rgb(_mix(T.r8(a), T.r8(b), k), _mix(T.g8(a), T.g8(b), k), _mix(T.b8(a), T.b8(b), k))
-        self._cache[q] = r
-        return r
+        if f < 0.5:
+            a = self.s
+            b = self.m
+            k = f * 2
+        else:
+            a = self.m
+            b = self.e
+            k = (f - 0.5) * 2
+        k8 = 0
+        for sh in (16, 8, 0):
+            ca = (a >> sh) & 0xFF
+            v = ca + (((b >> sh) & 0xFF) - ca) * k
+            if v < 0.0:
+                v = 0.0
+            elif v > 255.0:
+                v = 255.0
+            i = int(v)
+            if v - i >= 0.5:
+                i += 1
+            k8 = (k8 << 8) | i
+        return (T.K_RGB << 24) | k8
 
     def __eq__(self, o: object) -> bool:
         return isinstance(o, Grad) and (self.s, self.m, self.e) == (o.s, o.m, o.e)
@@ -81,22 +98,15 @@ METER_BG = T.rgb(0x40, 0x40, 0x40)
 
 _UP_LEFT = (6, 2, 1, 0)
 _UP_RIGHT = (7, 5, 4, 3)
-_CELL: dict[tuple[int, int, int], int] = {}
 
 
 def cell(l: int, r: int, d: int) -> int:
-    key = (l, r, d)
-    c = _CELL.get(key)
-    if c is not None:
-        return c
     bits = 0
     for k in range(min(l, 4)):
         bits |= 1 << (_UP_LEFT[k] if d == UP else _UP_LEFT[3 - k])
     for k in range(min(r, 4)):
         bits |= 1 << (_UP_RIGHT[k] if d == UP else _UP_RIGHT[3 - k])
-    c = 0x2800 + bits
-    _CELL[key] = c
-    return c
+    return 0x2800 + bits
 
 
 def level(v: float | None, top: float, h: int) -> int:
@@ -104,9 +114,20 @@ def level(v: float | None, top: float, h: int) -> int:
         return 0
     if not (top > 0) or not (v > 0):
         return 0
-    dots = float(h * 4)
-    lv = int(round_half_away(fclamp(v / top, 0.0, 1.0) * dots))
-    return max(lv, 1)
+    return max(dots_of(v / top, h * 4), 1)
+
+
+def dots_of(frac: float, dots: int) -> int:
+    """int(round_half_away(fclamp(frac, 0, 1) * dots)), without the calls:
+    the product is finite and not negative, so rounding half away from zero
+    is truncation plus one at a half or more."""
+    if not (frac <= 1.0):
+        frac = 1.0  # also NaN, as fclamp
+    elif frac < 0.0:
+        frac = 0.0
+    x = frac * dots
+    i = int(x)
+    return i + 1 if x - i >= 0.5 else i
 
 
 class Opts:
@@ -130,6 +151,57 @@ def draw(s: Screen, x: int, y: int, w: int, h: int, src: Any, o: Opts) -> None:
     bgst = T.style(bg=BG) if o.background else 0
     top = o.top
     vals = values(src, n)
+    sw = s.w
+    if x < 0 or y < 0 or x + w > sw or y + h > s.h:
+        _draw_cells(s, x, y, w, h, vals, o, up, bgst)
+        return
+    # each column's cells as Zig draws them, then stored into the screen's
+    # column with one slice assignment each for characters and styles
+    height = o.color == HEIGHT
+    grad_at = o.grad.at
+    ch = s.ch
+    st = s.st
+    span = h * sw
+    i = y * sw + x
+    d = o.dir
+    bl = o.baseline
+    fh = float(h)
+    for cx in range(w):
+        vl = vals[2 * cx]
+        vr = vals[2 * cx + 1]
+        ll = level(vl, top, h)
+        lr = level(vr, top, h)
+        vmax = max(vl if vl is not None else 0.0, vr if vr is not None else 0.0)
+        chs: list[int] = []
+        sts: list[int] = []
+        for r in range(h):
+            base = (h - 1 - r) * 4 if up else r * 4
+            fl = min(4, max(ll - base, 0))
+            fr = min(4, max(lr - base, 0))
+            if fl == 0 and fr == 0:
+                if bl is not None and ((r == h - 1) if up else (r == 0)):
+                    chs.append(cell(1, 1, d))
+                    sts.append(bl)
+                    continue
+                chs.append(32)
+                sts.append(bgst)
+                continue
+            if height:
+                frac = float(h - r if up else r + 1) / fh
+            else:
+                frac = vmax / top if top > 0 else 0.0
+            chs.append(cell(fl, fr, d))
+            sts.append(bgst | grad_at(frac))
+        j = i + cx
+        ch[j:j + span:sw] = chs
+        st[j:j + span:sw] = sts
+
+
+def _draw_cells(s: Screen, x: int, y: int, w: int, h: int, vals: list[float | None], o: Opts, up: bool,
+                bgst: int) -> None:
+    """draw, cell by cell, for a graph not wholly on the screen (each cell
+    off it counts as clipped)."""
+    top = o.top
     put = s.put
     for cx in range(w):
         vl = vals[2 * cx]
@@ -178,6 +250,15 @@ def meter(s: Screen, x: int, y: int, w: int, pct: float | None, o: MeterOpts) ->
         return
     fw = float(w)
     n = int(round_half_away(fclamp(pct, 0.0, 100.0) / 100 * fw))
+    if x >= 0 and y >= 0 and x + w <= s.w and y < s.h:
+        # wholly on the screen: the row's cells as Zig computes them, stored
+        # with one slice assignment
+        sts = [o.grad.at(1 - (float(i) + 1) / fw + 1 / fw if o.reverse else (float(i) + 1) / fw)
+               if i < n else o.empty for i in range(w)]
+        i0 = y * s.w + x
+        s.ch[i0:i0 + w] = [0x25A0] * w
+        s.st[i0:i0 + w] = sts
+        return
     for i in range(w):
         pos = (float(i) + 1) / fw
         if i < n:

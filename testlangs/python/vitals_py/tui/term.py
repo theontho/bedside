@@ -126,19 +126,9 @@ def _ink_sgr(k: int, bg: bool) -> str:
     return ";%d;5;%d" % (48 if bg else 38, to256((k >> 16) & 0xFF, (k >> 8) & 0xFF, k & 0xFF))
 
 
-_SGR_CACHE: dict[tuple[int, int], str] = {}
-
-
 def sgr(st: int) -> str:
-    key = (st, color_mode)
-    s = _SGR_CACHE.get(key)
-    if s is None:
-        s = "\x1b[0" + (";1" if st & BOLD else "") + (";2" if st & DIM else "") + _ink_sgr(st & INK_MASK, False) + \
-            _ink_sgr((st >> 26) & INK_MASK, True) + "m"
-        if len(_SGR_CACHE) > 8192:
-            _SGR_CACHE.clear()
-        _SGR_CACHE[key] = s
-    return s
+    return "\x1b[0" + (";1" if st & BOLD else "") + (";2" if st & DIM else "") + _ink_sgr(st & INK_MASK, False) + \
+        _ink_sgr((st >> 26) & INK_MASK, True) + "m"
 
 
 # ---------------------------------------------------------------- text helpers
@@ -192,7 +182,7 @@ def ucut(s: str, n: int) -> str:
 def cells_of(s: str) -> list[int]:
     """Codepoints a text puts on screen: a bad byte is U+FFFD."""
     if s.isascii():
-        return [ord(c) for c in s]
+        return list(s.encode("ascii"))
     return [0xFFFD if 0xDC80 <= ord(c) <= 0xDCFF else ord(c) for c in s]
 
 

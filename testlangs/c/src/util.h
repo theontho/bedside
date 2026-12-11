@@ -210,6 +210,10 @@ void out_write(const void *p, size_t n);
 void out_str(const char *s);
 void out_printf(const char *fmt, ...) PRINTF(1, 2);
 void out_flush(void);
+/* n (at most 64 KiB) bytes of room at the end of the stdout buffer, flushing
+ * first when it has less; out_commit(k) keeps the first k of them. */
+char *out_room(size_t n);
+void out_commit(size_t k);
 /* Pad to width: align '<' left, '>' right. */
 void out_pad(const char *s, int width, char align);
 void eprint(const char *fmt, ...) PRINTF(1, 2);
