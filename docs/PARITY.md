@@ -7,6 +7,12 @@ the git history). In this report Zig is the reference, "vitals-rs" is
 today's `bedside`, Zig's binary is today's `vitals-zig`, and the ports'
 paths are now under `testlangs/`.
 
+bedside's classic view was removed on 2026-12-11 (#96): `--style classic`
+now shows the btop view with a warning, so the `dump-fake-classic` rows,
+the classic cases of the other groups and the R4 test name below describe
+past runs. `testlangs/parity/parity.py` no longer has classic cases (the
+hostile-daemon group zooms the btop view instead).
+
 Six implementations compared against Zig main (`testlangs/zig/src/`, then the reference):
 Rust (`vitals-rs`), C (`vitals-c`), Odin (`vitals-odin`), Nim
 (`vitals-nim`) and Swift (`vitals-swift`). The binaries were the ones

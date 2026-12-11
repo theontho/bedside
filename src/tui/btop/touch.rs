@@ -506,19 +506,6 @@ pub(crate) fn draw_touch_menu(st: &mut State, cx: &Ctx, s: &mut Screen) {
             cx.title_st(),
             Some(Act::Key(b'p')),
         );
-        let v_sub = if st.style == crate::tui::ViewStyle::Btop { "btop" } else { "classic" };
-        touch_tile(
-            cx,
-            &mut v,
-            &mut hits,
-            Rect { x: half, y, w: r_w, h: row_h },
-            "b",
-            "VIEW STYLE",
-            Some(v_sub),
-            th.div_line,
-            cx.title_st(),
-            Some(Act::MenuDo(b'b')),
-        );
         y += row_h;
     }
     {

@@ -61,9 +61,12 @@ impl Src for Hist {
     }
 }
 
-/// A slice of zoom buckets, right-aligned in the graph.
+/// A slice of zoom buckets, right-aligned in the graph (tests feed graphs
+/// with it).
+#[cfg(test)]
 pub(crate) struct ZSrc<'a>(pub &'a [f32]);
 
+#[cfg(test)]
 impl Src for ZSrc<'_> {
     fn at(&self, n: usize, i: usize) -> Option<f32> {
         let len = self.0.len();

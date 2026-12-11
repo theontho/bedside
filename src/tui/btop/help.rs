@@ -30,7 +30,7 @@ fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
             ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
             ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
             ("Tab  f", "next host · fleet overview"),
-            ("j  a  b", "jobs · agents · btop/classic view"),
+            ("j  a", "jobs · agents view"),
             ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
             ("/  t  x", "proc filter · tree · collapse children"),
             ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
@@ -291,12 +291,11 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
     // Bottom presets & actions row (every item clickable)
     let fy = in_.r.h - 1;
     let mut x = 0;
-    let items: [(&str, &str, Act); 7] = if in_.r.w >= 66 {
+    let items: [(&str, &str, Act); 6] = if in_.r.w >= 66 {
         [
             ("0", " def  ", Act::Key(b'0')),
             ("1", " cpu+proc  ", Act::Key(b'1')),
             ("2", " sys  ", Act::Key(b'2')),
-            ("b", " view  ", Act::Key(b'b')),
             ("p", " priv  ", Act::Key(b'p')),
             ("S", " storage  ", Act::Key(b'S')),
             ("q", " quit", Act::Quit),
@@ -306,7 +305,6 @@ pub(crate) fn draw_help_overlay(st: &State, cx: &Ctx, s: &mut Screen, hits: &mut
             ("0", "def ", Act::Key(b'0')),
             ("1", "c+p ", Act::Key(b'1')),
             ("2", "sys ", Act::Key(b'2')),
-            ("", "view ", Act::Key(b'b')),
             ("", "priv ", Act::Key(b'p')),
             ("S", "disk ", Act::Key(b'S')),
             ("", "quit", Act::Quit),

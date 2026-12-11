@@ -137,7 +137,7 @@ pub(super) fn disk_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, hits: &mut
         e.used = d.get("swap.used").unwrap_or(0.0);
         ents.push(e);
     }
-    // disks under no listed filesystem get an I/O entry (as classic shows)
+    // disks under no listed filesystem get an I/O entry
     if only_disk.is_none() {
         for &dev in &disks {
             if ents.len() == MAX_ENTS {
