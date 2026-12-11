@@ -916,6 +916,16 @@ fn help_overlay_options_presets_disk_io_net_iface_temp_scale_and_base10() {
     st.draw(&mut s);
     assert_eq!(s.clipped, 0);
     assert!(screen_has(&s, "help & options"));
+    assert!(screen_has(&s, &format!("v{}", crate::daemon::VERSION)), "the banner shows on a tall screen");
+    // a phone-width column gets the compact banner, unclipped
+    s.resize(40, 50);
+    s.clear();
+    st.draw(&mut s);
+    assert_eq!(s.clipped, 0);
+    assert!(screen_has(&s, "bedside") && screen_has(&s, "Graph symbol"), "the compact banner on a phone");
+    s.resize(160, 48);
+    s.clear();
+    st.draw(&mut s);
     assert!(screen_has(&s, "Graph symbol") && screen_has(&s, "Theme") && screen_has(&s, "Sample rate"));
 
     // 2. Toggle Graph symbol -> block, Temp scale -> fahrenheit, Base-10 -> on
