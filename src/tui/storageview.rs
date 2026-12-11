@@ -94,6 +94,12 @@ fn short(b: f64) -> String {
 pub fn draw(v: &View, s: &mut Screen, hits: &mut Hits, host: &str, local: bool, figs: Option<[Usage; 5]>) {
     hits.clear();
     if s.w < 24 || s.h < 8 {
+        // the page still takes the keys: say so rather than draw nothing
+        if s.w > 0 && s.h > 0 {
+            let y = s.h / 2;
+            s.repeat(0, y, ' ', s.w, Style::PLAIN);
+            s.text(0, y, "storage: too small · q closes", Style::BOLD, s.w);
+        }
         return;
     }
     let th = t();

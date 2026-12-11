@@ -210,7 +210,8 @@ fn auth_required_daemon_over_tcp() {
     assert!(o.status.success(), "{}", text(&o));
 
     // without a token, or with the wrong one: a clear auth failure
-    for host in [vec!["--host", "bare"], vec!["--host", "box", "--token", &format!("file:{}", dir.join("wrong").display())]] {
+    let wrong = format!("file:{}", dir.join("wrong").display());
+    for host in [vec!["--host", "bare"], vec!["--host", "box", "--token", &wrong]] {
         let mut a = vec!["export"];
         a.extend(&host);
         a.extend(["--metrics", "cpu", "--csv", since[0], since[1]]);
@@ -222,10 +223,12 @@ fn auth_required_daemon_over_tcp() {
         a.extend(since);
         let o = bedside(dir, &a);
         assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("auth failed"), "{}", text(&o));
-        // the wrong secret counted as a failure; wait out the retry delay
-        std::thread::sleep(Duration::from_millis(1100));
+        // a wrong secret counts as a failure (no token does not): wait out
+        // the retry delay before the fleet view connects with the key
+        if host.len() > 2 {
+            std::thread::sleep(Duration::from_millis(1100));
+        }
     }
-    std::thread::sleep(Duration::from_millis(1100));
     if v6 {
         let o = bedside(dir, &["--host", "bare6", "--dump", "100x30"]);
         let scr = String::from_utf8_lossy(&o.stdout);
@@ -303,7 +306,6 @@ fn a_tokens_file_others_can_read_stops_the_daemon() {
 
 /// `bedside connect --stdio` carries frames both ways between a pipe and the
 /// daemon's local socket, with no token: what a client runs over SSH.
-#[cfg(unix)]
 #[cfg(unix)]
 #[test]
 fn connect_stdio_bridges_to_the_local_daemon() {
