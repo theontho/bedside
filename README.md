@@ -723,8 +723,9 @@ ttl = "15m"                   # TUI: how long a host you tab away from keeps its
 listen = ["100.64.0.1:7777"]  # read-only TCP API; retried every 30 s until it binds
 proc_args = "local"           # process command lines: "local" (local socket or pipe only), "all", "none"
 agent_details = "local"       # agent repos, paths and titles: "local" (local socket or pipe only), "all", "none"
-auth = "required"             # TCP clients: "required" or "off"; unset: required
-                              # when the tokens file exists, else off (with a warning)
+auth = "required"             # TCP clients: "required" or "off"; unset: required when the
+                              # tokens file exists; without one, a listener reachable from the
+                              # network stops the daemon, a loopback-only one runs with a warning
 tokens = "~/.config/bedside/tokens"   # client tokens (bedside token add NAME), mode 0600
 
 [thresholds]                  # summary's "% time above"; names or globs, first match wins
@@ -823,8 +824,12 @@ address may retry after 1 s; five failures in 10 minutes block it for 5
 minutes. Failures are logged with the address and claimed name, never the
 secret.
 
-`auth` defaults to `required` once a tokens file exists, and `off` (with
-a warning when TCP listeners are configured) when it does not. Any other
+`auth` defaults to `required` once a tokens file exists. Without one, a
+`listen` address reachable from the network (anything but loopback or
+`localhost`) stops the daemon with a config error naming the missing file:
+running a TCP API without authentication has to be written down as
+`auth = "off"`, not left to a missing file. Loopback-only listeners still
+start without tokens, with a warning. Any other
 value, including the former `"optional"`, stops the daemon with a config
 error. A TCP request sent before authenticating gets `AuthRequired` and the
 connection closes.

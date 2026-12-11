@@ -29,18 +29,36 @@ fn text_frame(buf: &mut String, out: &mut Vec<u8>, ty: u8, f: impl FnOnce(&mut S
     proto::end(out, at);
 }
 
+/// Whether a `[api] listen` address only accepts connections from this
+/// machine: a loopback IP or `localhost`. A bare port, a wildcard or a name
+/// that is not `localhost` counts as the network.
+fn loopback_only(addr: &str) -> bool {
+    // the same split `listen_tcp` binds with, so both agree on the host
+    let (host, _) = proto::split_host_port(addr, proto::PORT_DEFAULT);
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
 /// The auth mode and tokens for `cfg`: `[api] auth` if set, else required
-/// when the tokens file exists and off (with a warning when TCP listeners
-/// are configured) when it does not. Err: the daemon must not start.
+/// when the tokens file exists. Without a tokens file and without `[api]
+/// auth`, a daemon listening beyond loopback refuses to start: running the
+/// TCP API with no authentication has to be chosen with `auth = "off"`, not
+/// follow from a missing file. Loopback-only listeners run without auth,
+/// with a warning. Err: the daemon must not start.
 pub fn auth_setup(cfg: &Config) -> Result<(Mode, Option<auth::Tokens>), String> {
     let path = &cfg.tokens;
     let exists = !path.as_os_str().is_empty() && std::fs::symlink_metadata(path).is_ok();
     let mode = match cfg.auth.as_str() {
         "" if exists => Mode::Required,
         "" => {
+            if let Some(a) = cfg.listen.iter().find(|a| !loopback_only(a)) {
+                return Err(format!(
+                    "[api] listen = \"{a}\" is reachable from the network, but there is no tokens file at {}: add client tokens with `bedside token add NAME`, or set [api] auth = \"off\" to run the TCP API without authentication",
+                    path.display()
+                ));
+            }
             if !cfg.listen.is_empty() {
                 elog!(
-                    "warning: the TCP API has no authentication (no tokens file at {}); add client tokens with `bedside token add NAME` and restart, or set [api] auth",
+                    "warning: the TCP API (loopback only) has no authentication (no tokens file at {}); add client tokens with `bedside token add NAME`, or set [api] auth",
                     path.display()
                 );
             }
@@ -663,8 +681,23 @@ mod tests {
         let (root, mut cfg) = test_cfg("dauthset");
         cfg.tokens = root.0.join("tokens");
         cfg.listen = vec!["127.0.0.1:0".into()];
-        // no tokens file: off (with a warning)
+        // no tokens file, loopback only: off (with a warning)
         assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off);
+        // ... but reachable from the network: refused unless auth is off
+        // on purpose
+        for a in ["0.0.0.0:47123", "192.168.1.5:47123", "[::]:47123", ":47123", "nas.local:47123", "::1:1234", "[::1:1234]", "fe80::1"] {
+            cfg.listen = vec!["127.0.0.1:0".into(), a.into()];
+            let e = auth_setup(&cfg).unwrap_err();
+            assert!(e.contains(a) && e.contains("auth = \"off\""), "{a}: {e}");
+            cfg.auth = "off".into();
+            assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off, "{a}");
+            cfg.auth = String::new();
+        }
+        for a in ["127.0.0.1:1", "[::1]:1", "localhost:1", "LOCALHOST:1", "127.1.2.3:1", "::1", "[::1]", "localhost", "127.0.0.1"] {
+            cfg.listen = vec![a.into()];
+            assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off, "{a}");
+        }
+        cfg.listen = vec!["127.0.0.1:0".into()];
         cfg.auth = "required".into();
         assert!(auth_setup(&cfg).unwrap_err().contains("no tokens file"));
         cfg.auth = "optional".into();
