@@ -740,6 +740,8 @@ mod tests {
         assert_eq!(h.board_max(), Some(52.0));
     }
 
+    // sysfs-like tree with symlinks (Unix only)
+    #[cfg(unix)]
     #[test]
     fn temp_sources_follow_the_tree() {
         let root = crate::store::TmpDir::new("tsrc");
