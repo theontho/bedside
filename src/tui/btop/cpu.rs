@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%" (the classic CPU detail line).
+/// "E 36% P 27% · max c2 57% · 3 of 12 ≥90%".
 fn core_summary(st: &State, nc: usize) -> crate::tui::SBuf<128> {
     if nc == 0 {
         return sf!(128, "");

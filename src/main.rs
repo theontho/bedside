@@ -37,7 +37,8 @@ const USAGE: &str = "bedside: compact system stats daemon and TUI
 usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
               [--token file:PATH|env:VAR]              token for --host (else its [hosts] entry's)
        bedside --version | --help
-              [--style btop|classic]                   TUI look (b toggles it; config: style)
+              [--style btop]                           TUI look (config: style; classic was
+                                                       removed and shows btop)
               [--privacy 1|2]                          for screenshots: 1 hides host names and
                                                        IPs, 2 also CPU/GPU, disk and NIC names (p)
               [--fleet]                                every host at once (f toggles it)
@@ -509,6 +510,7 @@ mod tests {
             "--host box --token file:/k --config C",
             "--style classic --privacy 2 --fleet --no-mouse",
             "--privacy 0",
+            // the removed classic style still parses (it falls back to btop)
             "--privacy 2 --style classic",
             "--config C --data D --socket S --dump 100x30",
             "--dump 120x40 --zoom 4 --jobs --keys oo --scroll 3",

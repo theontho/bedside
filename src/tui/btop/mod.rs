@@ -1,8 +1,8 @@
-//! btop-style view of the TUI (the default; `b` toggles it, `--style btop`,
-//! config `style = "btop"`): rounded boxes with titles in the border, a large
-//! braille CPU graph beside per-core rows, memory parts with their own
-//! graphs, disks with I/O sparklines and used bars, and a mirrored network
-//! graph. The look follows btop's; the code is written for bedside' data.
+//! btop-style view of the TUI (its only look since the classic view was
+//! removed; `style = "classic"` falls back to it): rounded boxes with
+//! titles in the border, a large braille CPU graph beside per-core rows,
+//! memory parts with their own graphs, disks with I/O sparklines and used
+//! bars, and a mirrored network graph. The look follows btop's; the code is written for bedside' data.
 //!
 //! Layout depends on the terminal size only (never on content), so boxes do
 //! not move between frames: wide (CPU on top, mem | disks | net below),

@@ -57,7 +57,7 @@ pub struct Config {
     pub agent_coord_dir: PathBuf,
     pub cgroup_root: PathBuf,
     pub jobs: bool,
-    /// TUI look: "classic" or "btop".
+    /// TUI look: "btop"; "classic" (removed) falls back to it with a warning.
     pub style: String,
     /// TUI: mouse reporting (clicks, wheel, swipes). Off keeps the
     /// terminal's own text selection without holding Shift.

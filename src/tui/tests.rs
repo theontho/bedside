@@ -48,8 +48,6 @@ fn keys_zoom_direction() {
     assert_eq!(st.offset, 43200);
     st.on_keys(b"g");
     assert_eq!((st.mode, st.offset), (Mode::Live, 0));
-    st.on_keys(b"b");
-    assert_eq!(st.style, ViewStyle::Classic);
     st.on_keys(b"r");
     assert!(st.want_connect);
 }
@@ -57,26 +55,6 @@ fn keys_zoom_direction() {
 /// `S` in the `?` overlay opens the storage page: it draws inside the
 /// screen at every size; on the local host a change is written into the
 /// config file (nothing else in it changes); remote hosts are read-only.
-#[test]
-fn classic_panel_count_matches_a_dry_measure() {
-    let cfg = Config::default();
-    for case in 0..3 {
-        let mut st = fake_state(&cfg, case == 1);
-        if case == 2 {
-            // no GPU, no disks
-            st.dir.set_all([("cpu", 1), ("n.eno1.rx", 1)].into_iter());
-        }
-        let mut s = Screen::default();
-        s.resize(100, 40);
-        let mut np = 0;
-        while st.panel(np, &mut P { scr: &mut s, cx: &btop::Ctx::DEFAULT, x: 0, w: 60, y: 0, dry: true, lines: 0 }, 0).is_some() {
-            np += 1;
-        }
-        assert_eq!(st.panel_count(16), np, "case {case}");
-        assert!(np >= if case == 2 { 3 } else { 5 }, "case {case}: {np}");
-    }
-}
-
 #[test]
 fn storage_page_too_small_says_so_and_still_closes() {
     let cfg = Config::default();
@@ -111,23 +89,19 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     let sizes = [(24, 8), (30, 10), (38, 12), (45, 49), (60, 20), (70, 9), (80, 24), (120, 40), (200, 60)];
     // the page adds no write outside the screen to what the view below makes
     let inside = |st: &mut State, s: &mut Screen, what: &str| {
-        for style in [ViewStyle::Btop, ViewStyle::Classic] {
-            st.style = style;
-            for (w, h) in sizes {
-                s.resize(w, h);
-                st.show_storage = false;
-                s.clear();
-                s.clipped = 0;
-                st.draw(s);
-                let below = s.clipped;
-                st.show_storage = true;
-                s.clear();
-                s.clipped = 0;
-                st.draw(s);
-                assert_eq!(s.clipped, below, "{what} {style:?} {w}x{h}");
-            }
+        for (w, h) in sizes {
+            s.resize(w, h);
+            st.show_storage = false;
+            s.clear();
+            s.clipped = 0;
+            st.draw(s);
+            let below = s.clipped;
+            st.show_storage = true;
+            s.clear();
+            s.clipped = 0;
+            st.draw(s);
+            assert_eq!(s.clipped, below, "{what} {w}x{h}");
         }
-        st.style = ViewStyle::Btop;
     };
     inside(&mut st, &mut s, "local");
     s.resize(100, 30);
@@ -170,75 +144,6 @@ fn storage_page_edits_the_local_config_and_stays_inside() {
     assert!(screen_has(&s, "does not report storage"));
 }
 
-#[test]
-fn layout_stays_put_when_panel_heights_fluctuate() {
-    // Greedy assignment flips between these two height sets (L R L R vs
-    // L R R L); the sticky layout must not.
-    let frame = std::cell::Cell::new(0usize);
-    let mut measure = |gh: usize, out: &mut [usize]| {
-        let src = if frame.get().is_multiple_of(2) { [10, 10, 5, 5] } else { [10, 9, 5, 5] };
-        for (o, x) in out.iter_mut().zip(src) {
-            *o = x + gh;
-        }
-        4
-    };
-    let mut h = [0usize; 16];
-    let key = LayoutKey { w: 160, h: 50, np: 4, ..LayoutKey::default() };
-    let mut l = Layout::default();
-    l.plan(key, 50, 2, &mut measure, &mut h);
-    let (side0, gh0) = (l.side, l.gh);
-    frame.set(1);
-    let mut fresh = Layout::default();
-    fresh.plan(key, 50, 2, &mut measure, &mut h);
-    assert_ne!(side0[..4], fresh.side[..4]);
-    for i in 0..20 {
-        frame.set(i);
-        l.plan(key, 50, 2, &mut measure, &mut h);
-        assert_eq!(side0[..4], l.side[..4]);
-        assert_eq!(gh0, l.gh);
-    }
-    // too tight for the cached gh: shrink gh, keep the columns
-    l.plan(key, 2 + 15 + 2 * gh0 - 2, 2, &mut measure, &mut h);
-    assert_eq!(side0[..4], l.side[..4]);
-    assert!(l.gh < gh0);
-    // a new terminal size re-plans
-    l.plan(LayoutKey { w: 100, h: 50, np: 4, ..LayoutKey::default() }, 50, 2, &mut measure, &mut h);
-    assert_eq!(l.key.w, 100);
-}
-
-/// Draw from a synthetic directory (no daemon) and check the layout.
-#[test]
-fn render_two_columns() {
-    let cfg = Config::default();
-    let mut st = State::new(&cfg);
-    st.style = ViewStyle::Classic;
-    st.have_data = true;
-    st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
-    st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.g0=Test GPU\nif.eth0=ether\nprice_per_kwh=0.5\ninterval=1\n");
-    let names = ["cpu", "c.0", "c.1", "c.2", "c.3", "mem.used", "mem.total", "p.pkg", "g0.u", "g0.pw", "g0.pl", "g0.mem", "g0.memt", "n.eth0.rx", "n.eth0.tx"];
-    st.dir.set_all(names.iter().map(|&n| (n, 1)));
-    let vals = [42, 10, 95, 50, 70, 4096, 16384, 60, 80, 200, 300, 1000, 8000, 100, 50];
-    st.dir.vals.copy_from_slice(&vals.map(|v| v as i64));
-    st.interval_s = 1;
-    for _ in 0..5 {
-        st.push_hist();
-    }
-    let mut s = Screen::default();
-    s.resize(120, 40);
-    st.draw(&mut s);
-    let row = |y: usize| s.back[y * 120..(y + 1) * 120].iter().map(|c| c.ch).collect::<String>().trim_end().to_string();
-    let all = (0..40).map(row).collect::<Vec<_>>().join("\n");
-    assert!(row(0).starts_with("testbox") && row(0).contains("↯260W"), "{all}");
-    assert!(row(1).starts_with("─ Test CPU ─"), "{all}");
-    assert!(all.contains("─ Test GPU ─"), "{all}");
-    assert!(all.contains("─ Power ─") && all.contains("260W total · CPU+GPU"), "{all}");
-    assert!(all.contains("max c1 95%  ·  1 of 4 ≥90%"), "{all}");
-    assert!(all.contains("95%") && all.contains(" 10%"), "{all}");
-    assert!(all.contains("▼ 100K/s"), "{all}");
-    assert!(all.contains("≈"), "{all}"); // estimated wall cost
-    assert!(all.contains("q quits · live · +/- zoom"), "{all}");
-}
-
 /// Regressions (hostile-daemon `extremes`): `boot=-1e300` overflowed the
 /// uptime subtraction; `d.u`, `n.rx`, `n.tx` and `fs.size` sliced past
 /// their ends; a result frame near i64::MAX overflowed the zoom end.
@@ -256,62 +161,55 @@ fn hostile_names_and_info_draw_without_panicking() {
         st.tracks.sync(&st.dir.names);
         st.info.set(format!("host=x\nos=linux\ncpu=C\nboot={boot}\ngpu.=x\nif.=ether\nif.n=ether\n").as_bytes());
         let mut s = Screen::default();
-        for style in [ViewStyle::Btop, ViewStyle::Classic] {
-            st.style = style;
-            for (w, h) in [(160, 50), (80, 24), (40, 12)] {
-                s.resize(w, h);
-                s.clear();
-                st.draw(&mut s);
-            }
+        for (w, h) in [(160, 50), (80, 24), (40, 12)] {
+            s.resize(w, h);
+            s.clear();
+            st.draw(&mut s);
         }
     }
 }
 
 /// An AMD GPU's temperature: the SoC sensor `t.agpu` when the host has one,
-/// else the GPU's own `.t`, in both styles (classic showed none without
-/// `t.agpu`).
+/// else the GPU's own `.t`.
 #[test]
 fn amd_gpu_temperature_falls_back_to_its_own_sensor() {
     let cfg = Config::default();
     for (agpu, want) in [(None, "61°C"), (Some(55), "55°C")] {
-        for style in [ViewStyle::Classic, ViewStyle::Btop] {
-            let mut st = State::new(&cfg);
-            st.style = style;
-            st.have_data = true;
-            st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
-            st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.a0=Test APU\ninterval=1\n");
-            let mut names = vec!["cpu", "mem.used", "mem.total", "a0.u", "a0.t"];
-            let mut vals = vec![42, 4096, 16384, 30, 61];
-            if let Some(t) = agpu {
-                names.push("t.agpu");
-                vals.push(t);
-            }
-            st.dir.set_all(names.iter().map(|&n| (n, 1)));
-            st.dir.vals.copy_from_slice(&vals);
-            st.interval_s = 1;
-            st.push_hist();
-            let mut s = Screen::default();
-            s.resize(160, 50);
-            st.draw(&mut s);
-            let all = (0..50).map(|y| screen_row(&s, y)).collect::<Vec<_>>().join("\n");
-            assert!(all.contains(want), "{style:?} {agpu:?}: {all}");
+        let mut st = State::new(&cfg);
+        st.have_data = true;
+        st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
+        st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.a0=Test APU\ninterval=1\n");
+        let mut names = vec!["cpu", "mem.used", "mem.total", "a0.u", "a0.t"];
+        let mut vals = vec![42, 4096, 16384, 30, 61];
+        if let Some(t) = agpu {
+            names.push("t.agpu");
+            vals.push(t);
         }
+        st.dir.set_all(names.iter().map(|&n| (n, 1)));
+        st.dir.vals.copy_from_slice(&vals);
+        st.interval_s = 1;
+        st.push_hist();
+        let mut s = Screen::default();
+        s.resize(160, 50);
+        st.draw(&mut s);
+        let all = (0..50).map(|y| screen_row(&s, y)).collect::<Vec<_>>().join("\n");
+        assert!(all.contains(want), "{agpu:?}: {all}");
     }
 }
 
-/// Regression R4: at privacy 2 the classic disk panel looked up the
-/// rates of the masked name (`d.disk1.r`) and showed 0 B.
+/// Regression R4: at privacy 2 the disk rates were looked up by the
+/// masked name (`d.disk1.r`) and showed 0 B.
 #[test]
-fn classic_disk_rates_use_the_real_device_at_privacy_2() {
+fn disk_rates_use_the_real_device_at_privacy_2() {
     let cfg = Config::default();
     let mut st = State::new(&cfg);
-    st.style = ViewStyle::Classic;
     st.have_data = true;
     st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
     st.info.set(b"host=testbox\ncpu=Test CPU\ninterval=1\n");
-    let names = ["cpu", "mem.used", "mem.total", "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w"];
+    // two disks under no filesystem: each gets an I/O entry
+    let names = ["cpu", "mem.used", "mem.total", "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w", "d.sda.u", "d.sda.r", "d.sda.w"];
     st.dir.set_all(names.iter().map(|&n| (n, 1)));
-    st.dir.vals.copy_from_slice(&[42, 4096, 16384, 30, 4096, 8192]);
+    st.dir.vals.copy_from_slice(&[42, 4096, 16384, 30, 4096, 8192, 0, 0, 0]);
     st.interval_s = 1;
     st.push_hist();
     st.privacy = 2;
@@ -595,28 +493,29 @@ fn clicks_sort_tags_footer_keys_nothing_else_drags_do_not_click() {
     assert!(m.y < s.h - 1);
     assert!(click(&mut st, &mut s, m.x + 1, m.y));
     assert_eq!(st.pv.key, crate::procs::Key::Mem);
-    // footer hints: privacy, then the btop/classic switch
+    // footer hints: privacy, then the net sync switch
     let ph = hit_of(&st, Act::Key(b'p')).expect("privacy hint");
     assert_eq!(ph.y, s.h - 1);
     assert!(click(&mut st, &mut s, ph.x, ph.y));
     assert_eq!(st.privacy, (priv0 + 1) % 3);
     // a drag that starts on a hint is not a click
-    let bh = hit_of(&st, Act::Key(b'b')).expect("style hint");
+    let sync0 = st.net_sync;
+    let bh = hit_of(&st, Act::Key(b's')).expect("sync hint");
     st.on_keys(b"\x1b[<0;1;1M");
     st.on_keys(format!("\x1b[<0;{};{}M\x1b[<32;{};{}M\x1b[<0;{};{}m", bh.x + 1, bh.y + 1, bh.x + 1, bh.y, bh.x + 1, bh.y + 1).as_bytes());
-    assert_eq!(st.style, ViewStyle::Btop);
+    assert_eq!(st.net_sync, sync0);
     // pressed on one hint, released on another: nothing
     st.on_keys(format!("\x1b[<0;{};{}M\x1b[<0;{};{}m", bh.x + 1, bh.y + 1, ph.x + 1, ph.y + 1).as_bytes());
-    assert_eq!(st.style, ViewStyle::Btop);
+    assert_eq!(st.net_sync, sync0);
     assert!(click(&mut st, &mut s, bh.x, bh.y));
-    assert_eq!(st.style, ViewStyle::Classic);
+    assert_eq!(st.net_sync, !sync0);
     // "q quits" and plain text are not click targets; right clicks do nothing
     assert!(!click(&mut st, &mut s, 0, 54));
     assert!(!st.quit);
     assert!(!click(&mut st, &mut s, 100, 27));
-    let bh2 = hit_of(&st, Act::Key(b'b')).expect("style hint");
+    let bh2 = hit_of(&st, Act::Key(b's')).expect("sync hint");
     st.on_keys(format!("\x1b[<2;{};{}M\x1b[<2;{};{}m", bh2.x + 1, bh2.y + 1, bh2.x + 1, bh2.y + 1).as_bytes());
-    assert_eq!(st.style, ViewStyle::Classic);
+    assert_eq!(st.net_sync, !sync0);
 }
 
 #[test]
