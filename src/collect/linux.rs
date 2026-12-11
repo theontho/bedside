@@ -120,46 +120,25 @@ impl CommWalk {
 
     /// (processes, agents by kind), None when the root cannot be listed.
     fn count(&mut self) -> Option<(i64, [i64; 3])> {
-        use std::os::fd::FromRawFd;
         use sys::FileExt;
-        // SAFETY: root is NUL-terminated.
-        let dir = unsafe { libc::opendir(self.root.as_ptr()) };
-        if dir.is_null() {
-            return None;
-        }
-        // SAFETY: dir is a live DIR* from opendir.
-        let dfd = unsafe { libc::dirfd(dir) };
+        let dir = sys::ProcDir::open(&self.root)?;
+        let dfd = dir.fd();
         let cap = Self::cap();
         let mut total = 0i64;
         let mut ag = [0i64; 3];
-        let mut path = [0u8; 32];
         let mut comm_buf = [0u8; 64];
         self.next.clear();
-        loop {
-            // SAFETY: dir is live; readdir returns NULL at end.
-            let ent = unsafe { libc::readdir(dir) };
-            if ent.is_null() {
-                break;
-            }
-            // SAFETY: d_name is NUL-terminated inside dirent.
-            let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) }.to_bytes();
-            if !name.first().is_some_and(u8::is_ascii_digit) {
-                continue;
-            }
+        for e in dir {
             total += 1;
-            let Some(pid) = crate::procs::parse_i32_bytes(name) else { continue };
+            let pid = e.pid;
             let mut read = |f: &File| f.read_at(&mut comm_buf, 0).ok().filter(|&n| n > 0);
             let mut got = self.fds.remove(&pid).and_then(|f| read(&f).map(|n| (f, n)));
-            if got.is_none() && dfd >= 0 && name.len() + 6 <= path.len() {
-                path[..name.len()].copy_from_slice(name);
-                path[name.len()..name.len() + 6].copy_from_slice(b"/comm\0");
-                // SAFETY: path is NUL-terminated; dfd is open.
-                let fd = unsafe { libc::openat(dfd, path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
-                if fd >= 0 {
-                    // SAFETY: fd was just opened and is owned by nothing else.
-                    let f = unsafe { File::from_raw_fd(fd) };
-                    got = read(&f).map(|n| (f, n));
-                }
+            if got.is_none()
+                && dfd >= 0
+                && let Some(fd) = crate::procs::open_at_parts(dfd, e.name(), b"/comm")
+            {
+                let f = File::from(fd);
+                got = read(&f).map(|n| (f, n));
             }
             let Some((f, n)) = got else { continue };
             if let Ok(text) = std::str::from_utf8(&comm_buf[..n])
@@ -171,8 +150,6 @@ impl CommWalk {
                 self.next.insert(pid, f);
             }
         }
-        // SAFETY: dir came from opendir above.
-        unsafe { libc::closedir(dir) };
         // files of processes not seen this walk close here
         std::mem::swap(&mut self.fds, &mut self.next);
         self.next.clear();

@@ -1,0 +1,703 @@
+//! Connections: the listeners, each client's buffered input and output,
+//! and the limits that keep one client from holding up the rest.
+use super::{Daemon, MAX_OUT, MAX_REQ};
+use crate::auth::{self, Mode};
+use crate::proto::{self, resp};
+use crate::sys::{AsRawFd, LocalListener, RawFd};
+use crate::{elog, sys};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener};
+
+pub(super) const MAX_CLIENTS: usize = 64;
+/// A client whose unread output passes this is dropped (cannot happen to a
+/// client that sends requests: see `MAX_OUT`; a stalled subscriber is
+/// dropped at `MAX_OUT`).
+const MAX_OUT_HARD: usize = MAX_OUT + proto::MAX_FRAME as usize + (1 << 20);
+/// A client that has not subscribed and has neither sent a request nor
+/// taken output for this long is closed.
+const IDLE_NS: u64 = 30_000_000_000;
+/// Largest request frame from a TCP client that has not authenticated yet
+/// (auth = required): `a` and `h` are tiny.
+pub(super) const PREAUTH_REQ: usize = 1024;
+/// A TCP client must finish the handshake this soon after connecting.
+pub(super) const AUTH_DEADLINE_NS: u64 = 10_000_000_000;
+/// A client being closed after an error frame: its remaining input is read
+/// and dropped (so the close does not reset the connection and lose the
+/// frame) for at most this long.
+const LINGER_NS: u64 = 2_000_000_000;
+/// Pending-connection queue of each listener. std listens with 128; a
+/// short queue matters when the daemon stalls (a
+/// SIGSTOP, a starved process): once it is full, connects are refused at
+/// once, so a TUI falls back to sampling locally instead of waiting on a
+/// connection the daemon will not answer, and few dead connections pile
+/// up for the daemon to wade through when it resumes.
+const LISTEN_BACKLOG: i32 = 16;
+
+pub(super) enum Listener {
+    Local(LocalListener),
+    Tcp(TcpListener),
+}
+
+impl Listener {
+    pub(super) fn fd(&self) -> RawFd {
+        match self {
+            Listener::Local(l) => l.as_raw_fd(),
+            Listener::Tcp(l) => l.as_raw_fd(),
+        }
+    }
+    pub(super) fn accept(&self) -> io::Result<(proto::Stream, Option<IpAddr>)> {
+        match self {
+            Listener::Local(l) => l.accept().map(|(s, _)| (proto::Stream::Local(s), None)),
+            Listener::Tcp(l) => l.accept().map(|(s, a)| {
+                let _ = s.set_nodelay(true);
+                (proto::Stream::Tcp(s), Some(a.ip()))
+            }),
+        }
+    }
+}
+
+/// Where a client stands with authentication.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Gate {
+    /// served: the Unix socket, auth off, or authenticated
+    Open,
+    /// a TCP client that has not authenticated
+    Pending,
+    /// ... and was sent this nonce (one per connection)
+    Challenged(auth::Nonce),
+}
+
+pub(super) struct Client {
+    pub(super) stream: proto::Stream,
+    pub(super) inbuf: Vec<u8>,
+    /// bytes of `inbuf` already answered: a read of many small requests
+    /// takes them out by moving this, and the buffer is compacted once
+    /// before the next read instead of after every frame
+    pub(super) in_pos: usize,
+    pub(super) out: Vec<u8>,
+    /// bytes of `out` already written to the socket
+    pub(super) out_pos: usize,
+    pub(super) subscribed: bool,
+    pub(super) dir_gen: u32,
+    pub(super) tcp: bool,
+    pub(super) dead: bool,
+    /// last accept, complete request or successful write (monotonic ns)
+    pub(super) active_ns: u64,
+    pub(super) gate: Gate,
+    /// source address of a TCP client (rate limits, logs)
+    pub(super) peer: Option<IpAddr>,
+    /// the token name it authenticated with ("" = none)
+    pub(super) user: String,
+    /// largest request frame accepted now
+    pub(super) limit: usize,
+    pub(super) born_ns: u64,
+    /// an error frame was queued and the connection ends: send it, read
+    /// and drop the rest of the input, close at EOF or `close_at_ns`
+    pub(super) closing: bool,
+    pub(super) close_at_ns: u64,
+    pub(super) shut: bool,
+    /// the client closed its side (`connect --stdio` at the end of its
+    /// stdin): the requests it sent are still answered and the answers
+    /// sent, then the connection ends
+    pub(super) eof: bool,
+}
+
+impl Client {
+    pub(super) fn new(stream: proto::Stream, tcp: bool, now: u64) -> Client {
+        Client {
+            stream,
+            inbuf: Vec::new(),
+            in_pos: 0,
+            out: Vec::new(),
+            out_pos: 0,
+            subscribed: false,
+            dir_gen: u32::MAX,
+            tcp,
+            dead: false,
+            active_ns: now,
+            gate: Gate::Open,
+            peer: None,
+            user: String::new(),
+            limit: MAX_REQ,
+            born_ns: now,
+            closing: false,
+            close_at_ns: 0,
+            shut: false,
+            eof: false,
+        }
+    }
+
+    /// A TCP client must authenticate first unless auth is off; only the
+    /// tiny handshake frames are read until it has.
+    pub(super) fn admit(&mut self, mode: Mode) {
+        if self.tcp && mode == Mode::Required {
+            self.gate = Gate::Pending;
+            self.limit = PREAUTH_REQ;
+        }
+    }
+
+    /// End the connection once the queued output (an `E` frame) is sent.
+    pub(super) fn close(&mut self, now: u64) {
+        self.closing = true;
+        self.close_at_ns = now + LINGER_NS;
+        self.inbuf.clear();
+        self.in_pos = 0;
+    }
+
+    /// Buffered input not answered yet.
+    pub(super) fn unanswered(&self) -> &[u8] {
+        &self.inbuf[self.in_pos..]
+    }
+
+    /// Unread output.
+    pub(super) fn pending(&self) -> usize {
+        self.out.len() - self.out_pos
+    }
+
+    /// Write as much buffered output as the socket takes.
+    pub(super) fn flush(&mut self) {
+        while self.pending() > 0 {
+            match self.stream.write(&self.out[self.out_pos..]) {
+                Ok(0) => {
+                    self.dead = true;
+                    return;
+                }
+                Ok(n) => {
+                    self.active_ns = sys::mono_ns();
+                    self.out_pos += n;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => break,
+                Err(_) => {
+                    self.dead = true;
+                    return;
+                }
+            }
+        }
+        if self.out_pos == self.out.len() {
+            self.out.clear();
+            self.out_pos = 0;
+        } else if self.out_pos >= 1 << 20 && self.out_pos >= self.pending() {
+            // only once at least as much was sent as is left: each compaction
+            // moves no more than was written since the last one (a 16 MB
+            // answer drained at every MB moved ~130 MB)
+            self.out.drain(..self.out_pos);
+            self.out_pos = 0;
+        }
+        if self.pending() > MAX_OUT_HARD {
+            self.dead = true;
+        }
+        if self.closing && self.pending() == 0 && !self.shut {
+            self.shut = true;
+            let _ = self.stream.shutdown_write();
+        }
+    }
+
+    /// Read what the socket has, keeping at most one full request frame
+    /// buffered beyond what has been answered. While the unread output is
+    /// over `MAX_OUT` nothing is read (back-pressure).
+    pub(super) fn read_input(&mut self, buf: &mut [u8]) {
+        if self.closing {
+            // drop whatever else it sent; EOF ends it
+            loop {
+                match self.stream.read(buf) {
+                    Ok(0) => {
+                        self.dead = true;
+                        return;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+                    Err(_) => {
+                        self.dead = true;
+                        return;
+                    }
+                }
+            }
+        }
+        if self.in_pos > 0 {
+            self.inbuf.drain(..self.in_pos);
+            self.in_pos = 0;
+        }
+        while !self.eof && self.pending() <= MAX_OUT && self.inbuf.len() < 4 + self.limit {
+            let room = buf.len().min(4 + self.limit - self.inbuf.len());
+            match self.stream.read(&mut buf[..room]) {
+                Ok(0) => {
+                    // answer what it sent before ending (see `answer`)
+                    self.eof = true;
+                    return;
+                }
+                Ok(n) => self.inbuf.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted => break,
+                Err(_) => {
+                    self.dead = true;
+                    return;
+                }
+            }
+            // whole frames are taken out by next_frame between reads
+            match proto::frame_size(self.unanswered(), self.limit) {
+                Ok(None) => {}
+                Ok(Some(_)) => break,
+                Err(_) => {
+                    self.dead = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Size of the next complete request, if the client may be answered
+    /// now (its unread output is at most `MAX_OUT`).
+    pub(super) fn next_frame(&mut self) -> Option<usize> {
+        if self.dead || self.closing || self.pending() > MAX_OUT {
+            return None;
+        }
+        let size = proto::frame_size(self.unanswered(), self.limit);
+        self.dead = size.is_err();
+        size.ok().flatten()
+    }
+}
+
+/// The client that has been idle longest and has not subscribed; one that
+/// has not authenticated goes first.
+fn oldest_idle(clients: &[Client]) -> Option<usize> {
+    let key = |c: &Client| (c.gate == Gate::Open && !c.closing, c.active_ns);
+    let mut best: Option<usize> = None;
+    for (i, c) in clients.iter().enumerate() {
+        if c.subscribed {
+            continue;
+        }
+        if best.is_none_or(|b| key(c) < key(&clients[b])) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// Serve a new connection. When all slots are taken, the client that has
+/// been idle longest (not subscribed) makes room; if every client is
+/// subscribed, the new one is closed (dropped).
+pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, now: u64) -> Result<(), &'static str> {
+    clients.retain(|c| !c.dead);
+    if clients.len() >= MAX_CLIENTS {
+        let victim = oldest_idle(clients).ok_or("Full")?;
+        clients.swap_remove(victim);
+    }
+    s.set_nonblocking(true).map_err(|_| "Sys")?;
+    clients.push(Client::new(s, tcp, now));
+    Ok(())
+}
+
+/// Close clients that have not subscribed and have been idle for `IDLE_NS`
+/// (no request, no output taken): idle or half-open connections must not
+/// hold the 64 slots.
+pub(super) fn sweep_idle(clients: &mut [Client], now: u64) {
+    for c in clients {
+        if !c.subscribed && now.saturating_sub(c.active_ns) >= IDLE_NS {
+            c.dead = true;
+        }
+        // a handshake that does not finish, a close that lingers
+        if c.gate != Gate::Open && now.saturating_sub(c.born_ns) >= AUTH_DEADLINE_NS {
+            c.dead = true;
+        }
+        if c.closing && now >= c.close_at_ns {
+            c.dead = true;
+        }
+    }
+}
+
+/// The local socket (Unix) or named pipe (Windows) for the CLI and the TUI.
+pub(super) fn listen_local(path: &str) -> io::Result<LocalListener> {
+    if proto::connect(path).is_ok() {
+        return Err(io::Error::new(ErrorKind::AddrInUse, "AlreadyRunning"));
+    }
+    // a stale socket from a crashed daemon (nobody answered); a pipe goes
+    // away with its process
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(path);
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            sys::mkdirp(parent)?;
+        }
+    }
+    let l = LocalListener::bind(path)?;
+    #[cfg(unix)]
+    {
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+        set_backlog(l.as_raw_fd())?;
+    }
+    l.set_nonblocking(true)?;
+    Ok(l)
+}
+
+/// Bind a numeric "ip:port" (or "[v6]:port", port defaults to 7777).
+pub(super) fn listen_tcp(addr: &str) -> io::Result<TcpListener> {
+    let (host, port) = proto::split_host_port(addr, proto::PORT_DEFAULT);
+    let ip: std::net::IpAddr = host.parse().map_err(|_| io::Error::new(ErrorKind::InvalidInput, "Resolve"))?;
+    // std sets SO_REUSEADDR on Unix
+    let l = TcpListener::bind(SocketAddr::new(ip, port))?;
+    set_backlog(l.as_raw_fd())?;
+    l.set_nonblocking(true)?;
+    Ok(l)
+}
+
+/// listen(2) again on a listening socket: Linux and macOS take the new
+/// queue length.
+fn set_backlog(fd: RawFd) -> io::Result<()> {
+    #[cfg(windows)]
+    return crate::win::net::set_backlog(fd, LISTEN_BACKLOG);
+    // SAFETY: fd is a valid listening socket owned by the caller.
+    #[cfg(unix)]
+    if unsafe { libc::listen(fd, LISTEN_BACKLOG) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(unix)]
+    Ok(())
+}
+
+impl Daemon<'_> {
+    pub(super) fn accept(&mut self, li: usize) {
+        loop {
+            let Ok((s, peer)) = self.listeners[li].accept() else { return };
+            let tcp = matches!(self.listeners[li], Listener::Tcp(_));
+            // refused: dropping the stream closes the connection
+            if add_client(&mut self.clients, s, tcp, sys::mono_ns()).is_ok() {
+                let c = self.clients.last_mut().expect("just added");
+                c.peer = peer;
+                c.admit(self.mode);
+            }
+        }
+    }
+
+    pub(super) fn retry_listeners(&mut self) {
+        let mut still = Vec::new();
+        for addr in std::mem::take(&mut self.pending_listen) {
+            match listen_tcp(&addr) {
+                Ok(l) => {
+                    elog!("now listening on {addr}");
+                    self.listeners.push(Listener::Tcp(l));
+                }
+                Err(_) => still.push(addr),
+            }
+        }
+        self.pending_listen = still;
+    }
+
+    pub(super) fn read_client(&mut self, i: usize) {
+        let mut rbuf = std::mem::take(&mut self.read_buf);
+        while !self.clients[i].dead {
+            let before = self.clients[i].unanswered().len();
+            self.clients[i].read_input(&mut rbuf);
+            self.answer(i);
+            // stop when the socket had nothing new or output is over the cap
+            if self.clients[i].unanswered().len() == before || self.clients[i].pending() > MAX_OUT {
+                break;
+            }
+        }
+        self.read_buf = rbuf;
+    }
+
+    /// Answer buffered requests while the client's unread output allows.
+    pub(super) fn answer(&mut self, i: usize) {
+        while let Some(size) = self.clients[i].next_frame() {
+            let inbuf = std::mem::take(&mut self.clients[i].inbuf);
+            let pos = self.clients[i].in_pos;
+            let mut out = std::mem::take(&mut self.clients[i].out);
+            if let Err(e) = self.handle(i, inbuf[pos + 4], &inbuf[pos + 5..pos + size], &mut out) {
+                let at = proto::begin(&mut out, resp::ERR);
+                out.extend_from_slice(e.as_bytes());
+                proto::end(&mut out, at);
+            }
+            let c = &mut self.clients[i];
+            c.out = out;
+            c.inbuf = inbuf;
+            c.in_pos = pos + size;
+            if c.in_pos == c.inbuf.len() {
+                c.inbuf.clear();
+                c.in_pos = 0;
+            }
+            c.active_ns = sys::mono_ns();
+        }
+        let c = &mut self.clients[i];
+        c.flush();
+        // its input ended: done once every request is answered and sent (a
+        // request held back by the output cap is answered after a flush)
+        if c.eof && c.pending() == 0 && c.next_frame().is_none() {
+            c.dead = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::tests::*;
+
+    /// A stalled daemon (nobody accepting) must refuse new connections
+    /// after a short queue, so a TUI's connect fails
+    /// and it samples locally instead of waiting on a dead connection.
+    #[test]
+    #[cfg(unix)]
+    fn stalled_listener_refuses_after_a_short_queue() {
+        let dir = std::env::temp_dir().join(format!("bedside-backlog-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("sock");
+        let path = path.to_str().unwrap();
+        let l = listen_local(path).unwrap();
+        let mut held = Vec::new();
+        let mut refused = false;
+        for _ in 0..64 {
+            // non-blocking connect: Linux would block on a full queue
+            let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+            assert!(fd >= 0);
+            unsafe { libc::fcntl(fd, libc::F_SETFL, libc::fcntl(fd, libc::F_GETFL) | libc::O_NONBLOCK) };
+            let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+            sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            for (d, s) in sa.sun_path.iter_mut().zip(path.bytes()) {
+                *d = s as libc::c_char;
+            }
+            let r = unsafe { libc::connect(fd, (&sa as *const libc::sockaddr_un).cast(), std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t) };
+            // SAFETY: fd is ours; LocalStream closes it on drop
+            held.push(unsafe { <LocalStream as std::os::fd::FromRawFd>::from_raw_fd(fd) });
+            if r != 0 {
+                refused = true;
+                break;
+            }
+        }
+        assert!(refused, "64 connects queued on a listener nobody accepts");
+        assert!(held.len() <= LISTEN_BACKLOG as usize + 2, "{} connects queued", held.len());
+        drop(l);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Many small requests sent back to back, cut across reads at odd
+    /// places, are each answered once and in order (the input is consumed
+    /// through a read offset, not by moving the buffer after every frame).
+    #[test]
+    fn pipelined_small_requests_are_answered_in_order() {
+        let (_root, cfg) = test_cfg("dpipe");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        c.set_nonblocking(true).unwrap();
+        let n = 20_000;
+        let mut reqs = Vec::new();
+        let mut want = Vec::new();
+        for k in 0..n {
+            let at = proto::begin(&mut reqs, if k % 3 == 2 { b'z' } else { proto::req::INFO });
+            reqs.extend(std::iter::repeat_n(b'.', k % 7));
+            proto::end(&mut reqs, at);
+            want.push(if k % 3 == 2 { resp::ERR } else { resp::INFO });
+        }
+        let (mut sent, mut got, mut types) = (0, Vec::new(), Vec::new());
+        let mut buf = vec![0u8; 1 << 16];
+        let t0 = std::time::Instant::now();
+        while types.len() < n {
+            if sent < reqs.len()
+                && let Ok(k) = c.write(&reqs[sent..reqs.len().min(sent + 7777)])
+            {
+                sent += k;
+            }
+            d.read_client(0);
+            d.clients[0].flush();
+            assert!(!d.clients[0].dead);
+            while let Ok(k) = c.read(&mut buf) {
+                got.extend_from_slice(&buf[..k]);
+            }
+            let mut at = 0;
+            while let Ok(Some(size)) = proto::frame_size(&got[at..], proto::MAX_FRAME as usize) {
+                types.push(got[at + 4]);
+                at += size;
+            }
+            got.drain(..at);
+            assert!(t0.elapsed().as_secs() < 60, "{} of {n} answers", types.len());
+        }
+        assert_eq!(types, want);
+        assert!(got.is_empty());
+    }
+
+    /// Regression: a client pipelining large
+    /// queries without reading had every answer buffered (Rust 333 MB).
+    /// Now its further requests wait (back-pressure) instead of dropping it.
+    #[test]
+    fn unread_output_is_capped_while_answering() {
+        let (_root, cfg) = test_cfg("dcap");
+        let mut d = test_daemon(&cfg);
+        let c = attach(&mut d);
+        let now = sys::now();
+        let mut reqs = Vec::new();
+        for _ in 0..20 {
+            reqs.extend(query_frame(now - 200_000, now, 1, &["cpu"]));
+        }
+        (&c).write_all(&reqs).unwrap();
+        d.read_client(0);
+        assert!(!d.clients[0].dead);
+        assert!(d.clients[0].pending() <= MAX_OUT + proto::MAX_FRAME as usize, "{} bytes buffered", d.clients[0].pending());
+    }
+
+    /// Regression: 64 idle connections locked every other client out.
+    #[test]
+    fn idle_clients_are_closed_after_30s_and_evicted_when_all_slots_are_taken() {
+        let mut clients: Vec<Client> = Vec::new();
+        let mut peers = Vec::new();
+        for i in 0..MAX_CLIENTS {
+            let (a, b) = pair_stream();
+            peers.push(a);
+            add_client(&mut clients, b, true, 1000 + i as u64).unwrap();
+        }
+        // the TUI keeps its subscription however long it is quiet
+        clients[0].subscribed = true;
+        let sub_fd = clients[0].stream.as_raw_fd();
+        let oldest_idle_fd = clients[1].stream.as_raw_fd();
+        let (a, b) = pair_stream();
+        peers.push(a);
+        add_client(&mut clients, b, true, 5000).unwrap();
+        assert_eq!(clients.len(), MAX_CLIENTS);
+        assert!(clients.iter().all(|c| c.stream.as_raw_fd() != oldest_idle_fd || c.active_ns == 5000));
+        assert!(clients.iter().any(|c| c.stream.as_raw_fd() == sub_fd && c.subscribed));
+        // every slot subscribed: the newcomer is refused, nobody is evicted
+        for c in clients.iter_mut() {
+            c.subscribed = true;
+        }
+        let (a, b) = pair_stream();
+        peers.push(a);
+        assert_eq!(add_client(&mut clients, b, true, 6000), Err("Full"));
+        assert_eq!(clients.len(), MAX_CLIENTS);
+        // idle sweep: only clients without a subscription
+        let sub = clients.iter().position(|c| c.stream.as_raw_fd() == sub_fd && c.active_ns == 1000).unwrap();
+        for (i, c) in clients.iter_mut().enumerate() {
+            c.subscribed = i == sub;
+        }
+        sweep_idle(&mut clients, 5000 + IDLE_NS - 1);
+        clients.retain(|c| !c.dead);
+        // left: the subscriber and the newest client (active at 5000)
+        assert_eq!(clients.len(), 2);
+        sweep_idle(&mut clients, 5000 + IDLE_NS);
+        clients.retain(|c| !c.dead);
+        assert_eq!(clients.len(), 1);
+        assert!(clients[0].subscribed);
+        sweep_idle(&mut clients, u64::MAX);
+        clients.retain(|c| !c.dead);
+        assert_eq!(clients.len(), 1);
+    }
+
+    /// Regression: the buffered frame, header included, was compared to 1 MiB.
+    #[test]
+    fn a_request_of_exactly_1mib_is_served_a_larger_one_drops_the_client() {
+        for len in [MAX_REQ, MAX_REQ + 1] {
+            let (mut a, b) = pair_stream();
+            a.set_nonblocking(true).unwrap();
+            let mut clients = Vec::new();
+            add_client(&mut clients, b, false, 0).unwrap();
+            let cl = &mut clients[0];
+            let mut frame = vec![0u8; 4 + len];
+            frame[..4].copy_from_slice(&(len as u32).to_le_bytes());
+            frame[4] = b'i';
+            let mut sent = 0;
+            let mut got = None;
+            let mut rbuf = [0u8; 16384];
+            while !cl.dead && got.is_none() {
+                if sent < frame.len()
+                    && let Ok(n) = a.write(&frame[sent..])
+                {
+                    sent += n;
+                }
+                cl.read_input(&mut rbuf);
+                got = cl.next_frame();
+            }
+            if len == MAX_REQ {
+                assert!(!cl.dead);
+                assert_eq!(got, Some(4 + MAX_REQ));
+                assert_eq!(cl.inbuf[4], b'i');
+            } else {
+                assert!(cl.dead);
+            }
+        }
+    }
+
+    /// Regression: an 8-16 MiB answer the socket could not take at once
+    /// dropped the client without an R or E frame.
+    // Windows' loopback sockets (the pipe bridge's) take the whole answer
+    // into the kernel at once, so the back-pressure this checks never
+    // starts there
+    #[test]
+    #[cfg(unix)]
+    fn an_answer_over_the_8mib_backlog_is_delivered_requests_wait_until_it_drains() {
+        let (mut a, b) = pair_stream();
+        let mut clients = Vec::new();
+        add_client(&mut clients, b, false, 0).unwrap();
+        let cl = &mut clients[0];
+        // an 11 MB answer (65 535 one-letter names over 10 buckets) passes check_query
+        let names = vec!["x"; 65535];
+        assert!(proto::check_query(0, 10, 1, &names).is_ok());
+        let answer_len = 11 << 20;
+        cl.out.resize(answer_len, b'R');
+        // a second request is already buffered
+        a.write_all(b"\x01\x00\x00\x00i").unwrap();
+        let mut rbuf = [0u8; 16384];
+        cl.read_input(&mut rbuf);
+        cl.flush();
+        assert!(!cl.dead);
+        assert!(cl.pending() > MAX_OUT);
+        assert_eq!(cl.next_frame(), None);
+        // the client reads its answer; then the next request is answered
+        a.set_nonblocking(true).unwrap();
+        let mut buf = vec![0u8; 65536];
+        let mut got = 0;
+        while got < answer_len {
+            if let Ok(n) = a.read(&mut buf) {
+                got += n;
+            }
+            cl.flush();
+            assert!(!cl.dead);
+        }
+        cl.read_input(&mut rbuf);
+        assert_eq!(cl.next_frame(), Some(5));
+        // past the hard cap (a client that never reads) it is dropped
+        let n = cl.out.len() + MAX_OUT_HARD + (4 << 20);
+        cl.out.resize(n, b'L');
+        cl.flush();
+        assert!(cl.dead);
+    }
+
+    /// Regression: a client that ends its input (`connect --stdio` at the
+    /// end of stdin) while an answer is backed up was dropped with the
+    /// answer unsent. Its pending output and the requests it sent are still
+    /// delivered; then the connection ends.
+    #[test]
+    #[cfg(unix)]
+    fn eof_with_output_backed_up_still_delivers_every_answer() {
+        let (_root, cfg) = test_cfg("deof");
+        let mut d = test_daemon(&cfg);
+        let mut c = attach(&mut d);
+        // a large answer the socket cannot take at once, then a request held
+        // back by the output cap, then the end of the input
+        let answer_len = 11 << 20;
+        d.clients[0].out.resize(answer_len, b'R');
+        c.write_all(b"\x01\x00\x00\x00i").unwrap();
+        c.shutdown(std::net::Shutdown::Write).unwrap();
+        d.read_client(0);
+        assert!(!d.clients[0].dead);
+        c.set_nonblocking(true).unwrap();
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 1 << 16];
+        loop {
+            match c.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+            if !d.clients.is_empty() {
+                // what the poll loop does on POLLIN and POLLOUT
+                d.read_client(0);
+                d.clients[0].flush();
+                d.answer(0);
+                d.clients.retain(|c| !c.dead);
+            }
+        }
+        assert!(d.clients.is_empty(), "the connection ends once all is sent");
+        assert!(got[..answer_len].iter().all(|&b| b == b'R'));
+        assert_eq!(got[answer_len + 4], resp::INFO, "the held-back request was answered");
+        let n = u32::from_le_bytes(got[answer_len..answer_len + 4].try_into().unwrap()) as usize;
+        assert_eq!(got.len(), answer_len + 4 + n);
+    }
+}
