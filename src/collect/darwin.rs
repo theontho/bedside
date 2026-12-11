@@ -157,6 +157,7 @@ pub fn name_of(pid: c_int, buf: &mut [u8; 64]) -> &[u8] {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     pub fn CFRelease(cf: CFTypeRef);
+    pub fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     pub fn CFGetTypeID(cf: CFTypeRef) -> usize;
     pub safe fn CFStringGetTypeID() -> usize;
     pub safe fn CFNumberGetTypeID() -> usize;
@@ -383,6 +384,11 @@ impl Cf {
     pub fn new(p: CFTypeRef) -> Option<Cf> {
         NonNull::new(p as *mut c_void).map(Cf)
     }
+    /// Take a +1 reference to a borrowed (Get rule) object; None for NULL.
+    pub fn retain(p: CFTypeRef) -> Option<Cf> {
+        // SAFETY: p is a live CF object (checked non-null); CFRetain returns it +1.
+        Cf::new(if p.is_null() { p } else { unsafe { CFRetain(p) } })
+    }
     pub fn ptr(&self) -> CFTypeRef {
         self.0.as_ptr()
     }
@@ -412,16 +418,22 @@ pub fn type_of(p: CFTypeRef) -> usize {
 
 /// A CFString (or NULL / other type) as a Rust string ("" otherwise).
 pub fn to_string(p: CFTypeRef) -> String {
+    to_str(p, &mut [0; 256]).to_owned()
+}
+
+/// A CFString (or NULL / other type) as a `&str` in `buf`, without
+/// allocating ("" otherwise, and for strings longer than the buffer).
+pub fn to_str(p: CFTypeRef, buf: &mut [u8; 256]) -> &str {
     if type_of(p) != CFStringGetTypeID() {
-        return String::new();
+        return "";
     }
-    let mut buf = [0 as c_char; 256];
     // SAFETY: p is a CFString; buf is writable for its length.
-    if unsafe { CFStringGetCString(p, buf.as_mut_ptr(), buf.len() as CFIndex, UTF8) } == 0 {
-        return String::new();
+    if unsafe { CFStringGetCString(p, buf.as_mut_ptr().cast(), buf.len() as CFIndex, UTF8) } == 0 {
+        return "";
     }
-    // SAFETY: CFStringGetCString NUL-terminated buf.
-    unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned()
+    // CFStringGetCString NUL-terminated buf with UTF-8, so this never fails
+    let n = buf.iter().position(|&b| b == 0).unwrap_or(0);
+    std::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
 /// A CFNumber or CFBoolean as i64.
