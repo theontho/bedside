@@ -69,6 +69,24 @@ const COLD_EVERY_SECS: i64 = 86400;
 /// ... or sooner when this many quiet logs wait in the state file (the
 /// first start reads a year of them)
 const COLD_BATCH: usize = 256;
+/// The format of the state, cold, days and seen files: their first line is
+/// `bedside-agents <FORMAT>`. A change an older build would misread (count
+/// tokens twice, drop a file's meaning) raises it; a build that finds a
+/// higher one leaves the files alone (see `Tracker::load`).
+pub const FORMAT: u32 = 1;
+const MAGIC: &str = "bedside-agents";
+
+/// The first line of the agents' files.
+pub fn header() -> String {
+    format!("{MAGIC} {FORMAT}\n")
+}
+
+/// The format version on a file's first line (`None`: not an agents file).
+pub fn format_of(text: &str) -> Option<u32> {
+    let first = text.lines().next()?;
+    let v = first.strip_prefix(MAGIC)?.strip_prefix(' ')?;
+    v.split_whitespace().next()?.parse().ok()
+}
 
 /// The token series of one kind (and of the host totals): tokens per minute
 /// (scale 1) and the cost in USD per hour (scale 1000).
@@ -214,6 +232,8 @@ struct Ids {
 }
 
 pub struct Tracker {
+    /// why nothing is saved (the files are a newer build's format)
+    unsaved: Option<String>,
     /// `agents-backfill`: every event accounted, kept here
     capture: Option<Vec<backfill::Captured>>,
     /// the seen file holds every key but `seen.fresh` (else: rewrite it)
@@ -378,6 +398,7 @@ impl Tracker {
         let now = sys::now();
         let mut t = Tracker {
             o,
+            unsaved: None,
             files: Vec::new(),
             capture: None,
             seen_written: false,
@@ -566,21 +587,23 @@ impl Tracker {
                 continue;
             }
             let mut t = Tail::new(p.clone(), kind);
-            // first sight of a log older than the retention: only what is
-            // appended from now on counts
             if let Ok(m) = std::fs::metadata(&p) {
                 use crate::sys::MetadataExt;
                 if m.mtime() < now - self.o.retention
                     && let Ok((dev, ino)) = tail::id_of(&m, &p)
                 {
+                    // first sight of a log older than the retention: only
+                    // what is appended from now on counts
                     t.dev = dev;
                     t.ino = ino;
                     t.off = m.len();
-                    t.size = m.len();
-                    t.mtime = m.mtime();
                     t.next_stat = now + COLD_STAT_SECS;
                     self.dirty = true;
                 }
+                // its size and time from this stat: it waits for its turn
+                // to be read without another one (`pass`)
+                t.size = m.len();
+                t.mtime = m.mtime();
             }
             self.index.insert(p, self.files.len());
             self.files.push(t);
@@ -707,7 +730,15 @@ impl Tracker {
             if f.kind == Some(Kind::OpenCode) {
                 continue;
             }
-            let hot = f.mtime >= t - HOT_SECS || f.off < f.size || f.skipping;
+            let recent = f.mtime >= t - HOT_SECS;
+            let pending = f.off < f.size || f.skipping;
+            if pending && !recent {
+                // a backlog log (first start, or after a pause): not stat'ed
+                // until its turn comes below (reading it stats it)
+                todo.push(i);
+                continue;
+            }
+            let hot = recent || pending;
             if !hot && f.next_stat > t {
                 continue;
             }
@@ -726,9 +757,7 @@ impl Tracker {
                 todo.push(i);
             }
         }
-        // newest first: a backlog (first start, or after a pause) does not
-        // hold up the sessions that are running
-        todo.sort_by_key(|&i| std::cmp::Reverse(self.files[i].mtime));
+        self.read_order(&mut todo);
         let mut budget = self.o.read_per_pass;
         let mut buf = std::mem::take(&mut self.buf);
         for i in todo {
@@ -801,6 +830,61 @@ impl Tracker {
         self.last_pass_t = t;
         self.passes += 1;
         self.pass_ns = sys::mono_ns() - t0;
+    }
+
+    /// Newest first, so a backlog (first start, or after a pause) does not
+    /// hold up the sessions that are running: the logs written in the last
+    /// day, then older ones backwards. The unit is a Claude session (its
+    /// log and the `<session>/` logs of its subagents), placed by its newest
+    /// log; within it, the session's log comes first, then its subagents'
+    /// oldest write first. A forked subagent's log starts with copies of
+    /// the session's responses, a resumed one's with copies of the
+    /// subagent's before it (counted once, see `parse::Seen`): this way the
+    /// log they were copied from counts them, as it did when they were
+    /// written, whichever session is read first. (A subagent is not written
+    /// to once it is resumed into a new log.) Other kinds' logs are units of
+    /// their own.
+    fn read_order(&self, todo: &mut [usize]) {
+        if todo.len() < 2 {
+            return;
+        }
+        let files = &self.files;
+        // (unit, is a subagent's log)
+        let unit = |i: usize| -> (&Path, bool) {
+            let p = files[i].path.as_path();
+            if files[i].kind == Some(Kind::Claude)
+                && let Some(d) = p.parent().filter(|d| d.file_name().is_some_and(|n| n == "subagents"))
+            {
+                return (d.parent().unwrap_or(d), true);
+            }
+            (p, false)
+        };
+        // a session's log stands for its unit: `<session>.jsonl` for `<session>/`
+        let key = |i: usize| -> std::borrow::Cow<'_, Path> {
+            match unit(i) {
+                (d, true) => d.into(),
+                (p, false) if files[i].kind == Some(Kind::Claude) => p.with_extension("").into(),
+                (p, false) => p.into(),
+            }
+        };
+        let mut newest: HashMap<std::borrow::Cow<'_, Path>, i64> = HashMap::with_capacity(todo.len());
+        for &i in todo.iter() {
+            let e = newest.entry(key(i)).or_insert(i64::MIN);
+            *e = (*e).max(files[i].mtime);
+        }
+        let mut keyed: Vec<(i64, std::borrow::Cow<'_, Path>, bool, i64, usize)> = todo
+            .iter()
+            .map(|&i| {
+                let k = key(i);
+                (newest[&k], k, unit(i).1, files[i].mtime, i)
+            })
+            .collect();
+        keyed.sort_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)).then_with(|| files[a.4].path.cmp(&files[b.4].path))
+        });
+        for (slot, k) in todo.iter_mut().zip(keyed) {
+            *slot = k.4;
+        }
     }
 
     fn account(&mut self, i: usize, kind: Kind, found: Found, t: i64) {
@@ -1062,6 +1146,10 @@ impl Tracker {
         }
         out.push_str("],\"days\":");
         write_days(out, &self.days, since, details);
+        if let Some(why) = &self.unsaved {
+            out.push_str(",\"unsaved\":");
+            out.push_str(&q(why));
+        }
         out.push('}');
     }
 
@@ -1301,12 +1389,23 @@ impl Tracker {
     pub fn save(&mut self, now: i64) {
         let cutoff = local_day(now - self.o.retention);
         self.days.retain(|(d, ..), _| *d >= cutoff);
+        if self.unsaved.is_some() {
+            // a newer build's files stay as they are
+            if now - self.seen_pruned_t >= 86400 && !self.files.iter().any(|f| f.off < f.size) {
+                self.seen_pruned_t = now;
+                self.seen.prune(now - parse::SEEN_SECS);
+            }
+            self.seen.fresh.clear();
+            self.dirty = false;
+            self.last_save_t = now;
+            return;
+        }
         // first: a log moved to the cold file leaves the state file after
         // it is written there
         self.save_cold(now);
         let hot = self.files.iter().filter(|f| !f.cold).count();
         let mut s = String::with_capacity(hot * 320 + self.days.len() * 96 + 64);
-        s.push_str("bedside-agents 1\n");
+        s.push_str(&header());
         for f in self.files.iter().filter(|f| !f.cold) {
             write_log(&mut s, 'F', f);
         }
@@ -1373,7 +1472,7 @@ impl Tracker {
         let mut list: Vec<&Tail> = self.files.iter().filter(|f| quiet(f)).collect();
         list.sort_by(|a, b| a.path.cmp(&b.path));
         let mut s = String::with_capacity(list.len() * 400 + 32);
-        s.push_str("bedside-agents 1\n");
+        s.push_str(&header());
         for f in list {
             write_log(&mut s, 'C', f);
         }
@@ -1392,7 +1491,7 @@ impl Tracker {
 
     /// The days file, when its rows differ from what was last written.
     fn save_old_days(&mut self, recent: &str) {
-        let mut s = String::from("bedside-agents 1\n");
+        let mut s = header();
         write_day_rows(&mut s, self.days.iter().filter(|((d, ..), _)| d.as_str() < recent));
         let h = parse::Seen::hash(&s);
         if h == self.days_hash {
@@ -1416,7 +1515,7 @@ impl Tracker {
         }
         let ok = if full {
             let all: Vec<(u64, i64)> = self.seen.keys.iter().map(|(h, t)| (*h, *t)).collect();
-            let mut s = String::from("bedside-agents 1\n");
+            let mut s = header();
             write_seen(&mut s, &all);
             sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, SEEN_FILE, s.as_bytes()).is_ok()
         } else if self.seen.fresh.is_empty() {
@@ -1437,32 +1536,49 @@ impl Tracker {
             return;
         }
         self.loaded = true;
+        let dir = self.o.dir.clone();
+        let read = |name: &str| {
+            std::fs::read(dir.join(name)).ok().map(|b| String::from_utf8(b).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+        };
+        let (days, cold, state, seen) = (read(DAYS_FILE), read(COLD_FILE), read(STATE_FILE), read(SEEN_FILE));
+        // a newer build's files may mean something this one would misread
+        // (count tokens twice): none is read or written over, and this
+        // run counts from scratch in memory
+        for (name, text) in [(STATE_FILE, &state), (COLD_FILE, &cold), (DAYS_FILE, &days), (SEEN_FILE, &seen)] {
+            if let Some(v) = text.as_deref().and_then(format_of).filter(|&v| v > FORMAT) {
+                let why = format!(
+                    "{} is format {v}, newer than this build's {FORMAT}: not read or written; counting from scratch without saving",
+                    dir.join(name).display()
+                );
+                eprintln!("bedside: agents: {why}");
+                self.unsaved = Some(why);
+                return;
+            }
+        }
         // older days from their own file (read even without a state file,
         // which the next save would otherwise write over with nothing); the
         // state file's rows (newer, or an older version's, which kept them
         // all there) win
-        if let Ok(raw) = std::fs::read(self.o.dir.join(DAYS_FILE)) {
-            self.days = parse_state(&String::from_utf8_lossy(&raw)).days;
+        if let Some(text) = &days {
+            self.days = parse_state(text).days;
         }
         // quiet logs from the cold file; the state file's line of a log in
         // both (it changed since the cold file was written) wins
-        if let Ok(raw) = std::fs::read(self.o.dir.join(COLD_FILE)) {
-            let text = String::from_utf8_lossy(&raw);
-            self.cold_hash = parse::Seen::hash(&text);
-            for f in parse_state(&text).files {
+        if let Some(text) = &cold {
+            self.cold_hash = parse::Seen::hash(text);
+            for f in parse_state(text).files {
                 self.index.insert(f.path.clone(), self.files.len());
                 self.files.push(f);
             }
         }
-        let Ok(raw) = std::fs::read(self.o.dir.join(STATE_FILE)) else { return };
-        let text = String::from_utf8_lossy(&raw);
+        let Some(text) = state else { return };
         let st = parse_state(&text);
         self.days.extend(st.days);
         self.limits = st.limits;
         // an older version kept the keys in the state file; now their own
         self.seen = st.seen;
-        if let Ok(raw) = std::fs::read(self.o.dir.join(SEEN_FILE)) {
-            self.seen.keys.extend(parse_state(&String::from_utf8_lossy(&raw)).seen.keys);
+        if let Some(seen) = &seen {
+            self.seen.keys.extend(parse_state(seen).seen.keys);
             // as read: the file holds them all until something is added
             self.seen_written = !text.contains("\nK\t");
         }
@@ -1840,7 +1956,8 @@ fn unq(s: &str) -> Option<String> {
 pub fn parse_state(text: &str) -> State {
     let mut st = State::default();
     let mut lines = text.lines();
-    if lines.next() != Some("bedside-agents 1") {
+    // another version's lines may mean something else: none are read
+    if lines.next().is_none() || format_of(text) != Some(FORMAT) {
         return st;
     }
     for line in lines {

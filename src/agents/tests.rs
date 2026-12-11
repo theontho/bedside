@@ -1639,3 +1639,306 @@ fn live_processes_claim_sessions_newest_first() {
     // (a process without a log has no last write: last of its group)
     assert_eq!(rows, [(0, "th-c", "working"), (3, "", "working"), (1, "s-new", "idle"), (2, "s-old", "idle"), (4, "", "idle")]);
 }
+
+/// The logs of the order-independence fixture: (path below the home,
+/// content, last write). Copies come after what they copy (in this list
+/// too): a forked or resumed subagent's log and a session moved to the
+/// background start with copies of earlier responses.
+fn order_fixture(now: i64) -> Vec<(String, String, i64)> {
+    // day `d` back, minute `m` of a two-hour window that ends an hour ago
+    let at = |d: i64, m: i64| now - d * 86400 - 3 * 3600 + m * 60;
+    let sess = |l: String, s: &str| l.replace("sess-a", s);
+    let side = |l: String| l.replace("\"isSidechain\":false", "\"isSidechain\":true");
+    let proj2 = |l: String| l.replace("/nonexistent/u/proj", "/nonexistent/u/proj2");
+    let cost_state = |s: &str, usd: f64| {
+        format!(
+            r#"{{"type":"cost-state","sessionId":"{s}","modelUsage":{{"claude-haiku-5-5":{{"inputTokens":1,"outputTokens":1,"costUSD":{usd}}}}},"hasUnknownModelCost":false}}"#
+        ) + "\n"
+    };
+    let p = ".claude/projects/-nonexistent-u-proj";
+    let a = |id: &str, d: i64, m: i64, out: u64| claude_line(at(d, m), id, out);
+    let e = |id: &str, d: i64, m: i64, out: u64| sess(a(id, d, m, out), "sess-e");
+    let x = |id: &str, d: i64, m: i64, out: u64| proj2(sess(a(id, d, m, out), "sess-x"));
+    let y = |l: String| l.replace("sess-x", "sess-y");
+    let derived =
+        r#"{"type":"derived-from","v":1,"sessionId":"sess-y","sessions":[{"type":"claude_code_session","id":"sess-x","via":"background"}]}"#.to_string() + "\n";
+    let codex = |t: i64, i: u64, o: u64| codex_lines(t, i, o);
+    let pi = |t: i64, id: &str, out: u64| {
+        format!(
+            r#"{{"type":"message","id":"{id}","timestamp":"{}","message":{{"role":"assistant","model":"pi-model","provider":"x","usage":{{"input":100,"output":{out},"cacheRead":300,"cacheWrite":0,"reasoning":5,"totalTokens":420,"cost":{{"total":0.0125}}}}}}}}"#,
+            iso(t)
+        ) + "\n"
+    };
+    let rec = |t: i64, seq: u32| {
+        format!(
+            r#"{{"type":"session.usage_record","timestamp":"{}","data":{{"usage":{{"model":"m-x","inputTokens":1000,"outputTokens":10,"cacheReadTokens":600,"cacheWriteTokens":300,"reasoningTokens":4,"copilotUsage":{{"totalNanoAiu":3854320000}},"accounting":{{"sequence":{seq}}}}}}}}}"#,
+            iso(t)
+        ) + "\n"
+    };
+    vec![
+        // a session over two days whose last day's responses all reach a
+        // fork (read first, the fork would take the day's session); a5 and
+        // a4 share a minute
+        (
+            format!("{p}/sess-a.jsonl"),
+            a("a1", 3, 0, 10)
+                + &a("a2", 3, 1, 20)
+                + &a("a3", 2, 0, 30)
+                + &a("a4", 2, 5, 40)
+                + &a("a4", 2, 5, 40)
+                + &a("a5", 2, 5, 50)
+                + &cost_state("sess-a", 0.5),
+            at(2, 10),
+        ),
+        (
+            format!("{p}/sess-a/subagents/agent-1.jsonl"),
+            side(a("a3", 2, 0, 30) + &a("a4", 2, 5, 40) + &a("a5", 2, 5, 50) + &a("f1", 2, 20, 7) + &a("f2", 1, 0, 8)),
+            at(1, 0),
+        ),
+        // a resumed subagent: copies of the first one's responses
+        (format!("{p}/sess-a/subagents/agent-2.jsonl"), side(a("f1", 2, 20, 7) + &a("f2", 1, 0, 8) + &a("g1", 1, 30, 9)), at(1, 30)),
+        // a fork that copies one of two responses of a minute
+        (format!("{p}/sess-e.jsonl"), e("e1", 1, 0, 11) + &e("e2", 1, 0, 12) + &e("e3", 1, 3, 13) + &cost_state("sess-e", 0.3), at(1, 5)),
+        (format!("{p}/sess-e/subagents/agent-3.jsonl"), side(e("e2", 1, 0, 12) + &e("h1", 0, 0, 14)), at(0, 1)),
+        // a session moved to the background: the new one copies the old
+        // one's responses and logs its cost with its own
+        (".claude/projects/-nonexistent-u-proj2/sess-x.jsonl".into(), x("x1", 1, 40, 15) + &x("x2", 1, 41, 16) + &cost_state("sess-x", 0.4), at(1, 45)),
+        (
+            ".claude/projects/-nonexistent-u-proj2/sess-y.jsonl".into(),
+            derived + &y(x("x1", 1, 40, 15) + &x("x2", 1, 41, 16) + &x("y1", 0, 2, 17)) + &cost_state("sess-y", 0.9),
+            at(0, 3),
+        ),
+        // Codex: cumulative totals, one repeated, over two days
+        (
+            ".codex/sessions/2026/12/01/rollout-1.jsonl".into(),
+            codex_meta(at(2, 0)) + &codex(at(2, 1), 500, 50) + &codex(at(2, 2), 500, 50) + &codex(at(1, 0), 900, 70),
+            at(1, 0),
+        ),
+        (".codex/sessions/2026/12/02/rollout-2.jsonl".into(), codex_meta(at(0, 0)) + &codex(at(0, 1), 300, 30) + &codex(at(0, 9), 700, 31), at(0, 9)),
+        (
+            ".pi/agent/sessions/x/p.jsonl".into(),
+            format!(r#"{{"type":"session","version":3,"id":"p-1","timestamp":"{}","cwd":"/nonexistent/u/p"}}"#, iso(at(1, 0)))
+                + "\n"
+                + &pi(at(1, 1), "m1", 20)
+                + &pi(at(0, 1), "m2", 21),
+            at(0, 1),
+        ),
+        (
+            ".copilot/session-state/c1/events.jsonl".into(),
+            format!(r#"{{"type":"session.start","data":{{"sessionId":"c-1","context":{{"cwd":"/nonexistent/u/c"}}}},"timestamp":"{}"}}"#, iso(at(2, 0)))
+                + "\n"
+                + &rec(at(2, 1), 1)
+                + &rec(at(2, 1), 1)
+                + &rec(at(2, 2), 2),
+            at(2, 2),
+        ),
+    ]
+}
+
+/// What a tracker counted: per-day rows, and each log's offset, totals,
+/// estimates and logged-cost adjustment.
+type Counted = (BTreeMap<DayKey, DayRow>, Vec<(String, u64, u64, f64, f64)>);
+
+/// Read the fixture to its end, `budget` bytes per pass. `seed` 0: the
+/// logs' real last writes (newest first); otherwise they are shuffled
+/// among the logs (a resumed subagent's still after the one it resumes),
+/// as is the order the logs are made in (a copy after what it copies).
+fn read_fixture(seed: u64, budget: usize) -> (Counted, u64) {
+    let st = setup();
+    let now = sys::now();
+    let mut logs = order_fixture(now);
+    let mut rng = seed;
+    let mut next = |n: usize| {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (rng >> 33) as usize % n
+    };
+    if seed != 0 {
+        for i in (1..logs.len()).rev() {
+            let j = next(i + 1);
+            let (ti, tj) = (logs[i].2, logs[j].2);
+            (logs[i].2, logs[j].2) = (tj, ti);
+        }
+        // a resumed subagent's log is written after the one it resumes
+        let (a1, a2) = (logs.iter().position(|l| l.0.ends_with("agent-1.jsonl")).unwrap(), logs.iter().position(|l| l.0.ends_with("agent-2.jsonl")).unwrap());
+        if logs[a1].2 > logs[a2].2 {
+            let (t1, t2) = (logs[a1].2, logs[a2].2);
+            (logs[a1].2, logs[a2].2) = (t2, t1);
+        }
+    }
+    // made in a shuffled order, each copy after its original
+    let copies = |p: &str| p.contains("subagents") || p.contains("sess-y");
+    let mut order: Vec<usize> = (0..logs.len()).collect();
+    if seed != 0 {
+        for i in (1..order.len()).rev() {
+            order.swap(i, next(i + 1));
+        }
+    }
+    order.sort_by_key(|&i| (copies(&logs[i].0), logs[i].0.contains("agent-2")));
+    for i in order {
+        let (p, text, mtime) = &logs[i];
+        let path = st.home.join(p);
+        append(&path, text);
+        set_mtime(&path, *mtime);
+    }
+    let mut o = opts(&st);
+    o.read_per_pass = budget;
+    let mut tr = Tracker::new(o);
+    let mut passes = 0;
+    loop {
+        tr.pass(now + passes as i64 * 5);
+        passes += 1;
+        if !tr.files.iter().any(|f| f.off < f.size || f.skipping || f.ctx.pending) || passes > 10_000 {
+            break;
+        }
+    }
+    let mut files: Vec<(String, u64, u64, f64, f64)> = tr
+        .files
+        .iter()
+        .map(|f| {
+            let rel = f.path.strip_prefix(&st.home).unwrap().to_string_lossy().into_owned();
+            (rel, f.off, f.ctx.sum.tokens(), f.ctx.costs.iter().map(|c| c.1).sum(), f.ctx.adj.iter().map(|c| c.1).sum())
+        })
+        .collect();
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    ((tr.days.clone(), files), passes)
+}
+
+/// Day totals, per-day rows and costs come out the same whatever order the
+/// logs are read in: newest first a few hundred bytes per pass, in one
+/// pass, or with the logs' times shuffled. A session moved to the
+/// background may move a copied response's session and active minute to
+/// the other session's row, but not its tokens or cost.
+#[test]
+fn backlog_order_does_not_change_the_totals() {
+    let ((want, want_files), _) = read_fixture(0, usize::MAX / 2);
+    assert!(!want.is_empty());
+    let claude_reqs: u64 = want.iter().filter(|((_, k, ..), _)| *k == Kind::Claude).map(|(_, r)| r.reqs).sum();
+    // a1-a5, f1, f2, g1, e1-e3, h1, x1, x2, y1: each once
+    assert_eq!(claude_reqs, 15);
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-12;
+    // (a pass reads whole lines: a budget below the longest one stalls)
+    let mut runs = vec![(0, 700)];
+    runs.extend((1..=8).map(|s| (s, 700 + s as usize * 41)));
+    for (seed, budget) in runs {
+        let ((got, files), passes) = read_fixture(seed, budget);
+        assert!(passes > 10, "seed {seed}: {passes} passes: the budget interleaves the logs");
+        assert_eq!(got.keys().collect::<Vec<_>>(), want.keys().collect::<Vec<_>>(), "seed {seed}");
+        for (k, w) in &want {
+            let g = &got[k];
+            let background = k.3.ends_with("proj2");
+            let what = format!(
+                "seed {seed} budget {budget}: {k:?}: {:?} vs {:?}",
+                (g.reqs, g.sessions, g.active_min, g.u.cost),
+                (w.reqs, w.sessions, w.active_min, w.u.cost)
+            );
+            assert_eq!(
+                (g.u.inp, g.u.out, g.u.cache_r, g.u.cache_w, g.u.reason, g.reqs),
+                (w.u.inp, w.u.out, w.u.cache_r, w.u.cache_w, w.u.reason, w.reqs),
+                "{what}"
+            );
+            assert!(g.u.cost.is_some() == w.u.cost.is_some() && near(g.u.cost.unwrap_or(0.0), w.u.cost.unwrap_or(0.0)), "{what}");
+            if !background {
+                assert_eq!((g.sessions, g.active_min), (w.sessions, w.active_min), "{what}");
+            }
+        }
+        for (g, w) in files.iter().zip(&want_files) {
+            if g.0.contains("proj2") {
+                continue;
+            }
+            assert!(g.0 == w.0 && g.1 == w.1 && g.2 == w.2 && near(g.3, w.3) && near(g.4, w.4), "seed {seed}: {g:?} vs {w:?}");
+        }
+    }
+}
+
+/// A backlog log is not stat'ed while it waits for its turn: what is
+/// appended meanwhile is found when it is read.
+#[test]
+fn backlog_logs_wait_for_their_turn_unpolled() {
+    let st = setup();
+    let now = sys::now();
+    let dir = st.home.join(".claude/projects/-nonexistent-u-proj");
+    let (a, b) = (dir.join("sess-a.jsonl"), dir.join("sess-b.jsonl"));
+    let lines = |s: &str, from: i64, n: i64| {
+        (0..n).map(|i| claude_line(now - 7200 + from + i, &format!("{s}-{}", from + i), 1).replace("sess-a", s)).collect::<String>()
+    };
+    append(&a, &lines("sess-a", 0, 20));
+    set_mtime(&a, now - 3600);
+    append(&b, &lines("sess-b", 100, 20));
+    set_mtime(&b, now - 7000);
+    let mut o = opts(&st);
+    o.read_per_pass = 1000;
+    let mut tr = Tracker::new(o);
+    tr.pass(now);
+    let (ia, ib) = (tr.index[&a], tr.index[&b]);
+    assert!(tr.files[ia].off > 0 && tr.files[ib].off == 0, "the newer log first");
+    // more for the older log while it waits, its time still old
+    let size_b = tr.files[ib].size;
+    append(&b, &lines("sess-b", 200, 5));
+    set_mtime(&b, now - 6900);
+    tr.pass(now + 5);
+    assert_eq!(tr.files[ib].size, size_b, "not stat'ed while it waits");
+    let mut t = now + 10;
+    while tr.files.iter().any(|f| f.off < f.size) {
+        tr.pass(t);
+        t += 5;
+    }
+    let reqs: u64 = tr.days.values().map(|r| r.reqs).sum();
+    assert_eq!(reqs, 45, "the appended lines too");
+}
+
+/// Files of a newer format are neither read nor written: this run counts
+/// from scratch in memory and says so in its answer. Files of this one
+/// (`bedside-agents 1`, what every version so far wrote) load as before.
+#[test]
+fn a_newer_format_is_left_alone() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &(claude_line(now - 60, "1", 30) + &claude_line(now - 30, "2", 60)));
+    let dir = st.data.join("agents");
+    sys::mkdirp(&dir).unwrap();
+    let day = local_day(now);
+    let row = format!("D\t{day}\tclaude\t\"claude-haiku-5-5\"\t\"/nonexistent/u/proj\"\t1\t2\t3\t4\t5\t-\t1\t1\t1\n");
+    let files = [
+        (STATE_FILE, format!("bedside-agents 2\nF\tclaude\t1\t2\t3\t4\t\"\"\t0\t\"/x\"\t{{}}\n{row}")),
+        (COLD_FILE, "bedside-agents 1\n".to_string()),
+        (DAYS_FILE, format!("bedside-agents 1\n{row}")),
+        (SEEN_FILE, "bedside-agents 1\nK\t0\tabc\n".to_string()),
+    ];
+    for (name, text) in &files {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let mut tr = Tracker::new(opts(&st));
+    assert!(tr.unsaved.as_deref().is_some_and(|w| w.contains("format 2")), "{:?}", tr.unsaved);
+    assert!(tr.days.is_empty() && tr.seen.keys.is_empty(), "nothing read, the older days file neither");
+    tr.pass(now);
+    tr.save(now + 1);
+    tr.shutdown();
+    let row = &tr.days[&(day.clone(), Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())];
+    assert_eq!((row.reqs, row.u.out), (2, 90), "counted in memory");
+    let mut js = String::new();
+    tr.write_json(&mut js, now, now - 86400, false);
+    let v = json::parse(&js).unwrap();
+    assert!(v.str_of("unsaved").contains("newer than this build's 1"), "{js}");
+    for (name, text) in &files {
+        assert_eq!(&std::fs::read_to_string(dir.join(name)).unwrap(), text, "{name} untouched");
+    }
+    drop(tr);
+
+    // the same files at format 1 (as written so far): loaded, and saved
+    std::fs::write(dir.join(STATE_FILE), files[0].1.replace("bedside-agents 2", "bedside-agents 1")).unwrap();
+    let mut tr = Tracker::new(opts(&st));
+    assert!(tr.unsaved.is_none());
+    assert_eq!(tr.days[&(day, Kind::Claude, "claude-haiku-5-5".into(), "/nonexistent/u/proj".into())].reqs, 1);
+    assert_eq!(tr.seen.keys.len(), 1);
+    let mut js = String::new();
+    tr.write_json(&mut js, now, now - 86400, false);
+    assert!(!js.contains("unsaved"));
+    tr.pass(now);
+    tr.save(now + 1);
+    assert!(std::fs::read_to_string(dir.join(STATE_FILE)).unwrap().starts_with("bedside-agents 1\n"));
+    assert_eq!(format_of("bedside-agents 1\n"), Some(1));
+    assert_eq!(format_of("bedside-agents 12 more\n"), Some(12));
+    assert_eq!(format_of("bedside-agents\n"), None);
+    assert_eq!(format_of("something else\n"), None);
+}
