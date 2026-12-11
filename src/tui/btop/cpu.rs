@@ -715,60 +715,41 @@ fn e_break(st: &State) -> Option<usize> {
     st.info.num("cores.e").map(|e| e.max(0.0) as usize)
 }
 
+/// Core `i`'s compact number and its value.
+fn core_number(st: &State, i: usize) -> (Option<f64>, crate::tui::SBuf<8>) {
+    let v = st.dir.get(&sf!(16, "c.{i}"));
+    (v, sf!(8, "{:.0}", v.unwrap_or(0.0).clamp(0.0, 100.0)))
+}
+
 /// Rows of the compact per-core numbers ("51 50 │ 72 53 ...") at width w.
 fn core_number_rows(st: &State, nc: usize, w: usize) -> usize {
     if nc == 0 {
         return 0;
     }
-    let brk = e_break(st);
-    let (mut rows, mut x) = (1, 0);
+    let mut wr = CoreWrap::new(w, e_break(st));
     for i in 0..nc {
-        let v = st.dir.get(&sf!(16, "c.{i}")).unwrap_or(0.0);
-        let len = if v >= 99.5 {
-            3
-        } else if v >= 9.5 {
-            2
-        } else {
-            1
-        };
-        let need = usize::from(x > 0) + if brk == Some(i) && i > 0 { 2 } else { 0 } + len;
-        if x > 0 && x + need > w {
-            rows += 1;
-            x = 0;
-        }
-        x += need;
+        wr.place(i, core_number(st, i).1.len());
     }
-    rows
+    wr.row + 1
 }
 
 fn core_numbers(st: &State, s: &mut Screen, g: Reg, nc: usize) -> usize {
     if nc == 0 {
         return 0;
     }
-    let brk = e_break(st);
-    let (mut x, mut y) = (0, 0);
+    let mut wr = CoreWrap::new(g.r.w, e_break(st));
     for i in 0..nc {
-        let v = st.dir.get(&sf!(16, "c.{i}"));
-        let txt = sf!(8, "{:.0}", v.unwrap_or(0.0).clamp(0.0, 100.0));
-        let sep = brk == Some(i) && i > 0;
-        let need = usize::from(x > 0) + if sep { 2 } else { 0 } + txt.len();
-        if x > 0 && x + need > g.r.w {
-            y += 1;
-            x = 0;
+        let (v, txt) = core_number(st, i);
+        let (_, sep_x, x) = wr.place(i, txt.len());
+        if wr.row >= g.r.h {
+            return wr.row;
         }
-        if y >= g.r.h {
-            return y;
+        if let Some(sx) = sep_x {
+            g.put(s, sx, wr.row, '│', PLAIN);
         }
-        if x > 0 {
-            x += 1;
-        }
-        if sep {
-            g.put(s, x, y, '│', PLAIN);
-            x += 2;
-        }
-        x += g.text(s, x, y, &txt, pct_style(v));
+        g.text(s, x, wr.row, &txt, pct_style(v));
     }
-    y + 1
+    wr.row + 1
 }
 
 /// "GPU ■■■ 10% ⣀⣀⣿⣿ 26G/32G ⣀⣀⣤⣤ 57°C 0.06W": meter, %, utilization

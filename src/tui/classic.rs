@@ -271,23 +271,17 @@ impl P<'_> {
     /// Narrow layouts: per-core percentages only, as compact numbers that
     /// wrap ("51 50 │ 72 53 ..."), with the E|P separator before core `brk`.
     fn core_numbers(&mut self, cores: &[f64], brk: Option<usize>) {
-        let mut x = 0;
+        let mut wr = CoreWrap::new(self.w, brk);
         for (i, &v) in cores.iter().enumerate() {
             let t = sf!(8, "{}", v.clamp(0.0, 100.0).round() as u32);
-            let sep = brk == Some(i) && i > 0;
-            let need = usize::from(x > 0) + if sep { 2 } else { 0 } + t.len();
-            if x > 0 && x + need > self.w {
+            let (wrap, sep_x, x) = wr.place(i, t.len());
+            if wrap {
                 self.nl();
-                x = 0;
             }
-            if x > 0 {
-                x += 1;
+            if let Some(sx) = sep_x {
+                self.put(sx, '│', Style::DIM);
             }
-            if sep {
-                self.put(x, '│', Style::DIM);
-                x += 2;
-            }
-            x += self.txt(x, &t, pct_color(Some(v)));
+            self.txt(x, &t, pct_color(Some(v)));
         }
         self.nl();
     }
