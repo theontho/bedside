@@ -141,9 +141,23 @@ impl Group {
     }
 }
 
+/// A host's jobs totals over a period (`Feed::group_totals`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupTotals {
+    /// the start they count from
+    pub from: i64,
+    pub jobs: f64,
+    pub wh: f64,
+    /// the daemon left some labels out (the least energy): the totals are
+    /// lower bounds
+    pub partial: bool,
+}
+
 #[derive(Default, Clone)]
 pub struct Feed {
     live: Vec<Row>,
+    /// running jobs in the last answer (`live` keeps at most MAX_ROWS)
+    live_n: usize,
     done: Vec<Row>,
     /// totals by label of the jobs that ended since `groups_from` (a
     /// `JOBS_GROUPS` answer; `groups_from` 0: none came)
@@ -165,18 +179,22 @@ impl Feed {
         self.have
     }
 
-    /// Running jobs as of the last answer (at most `MAX_ROWS`).
+    /// Running jobs as of the last answer (all of them, not only the
+    /// `MAX_ROWS` kept to show).
     pub fn running(&self) -> usize {
-        self.live.len()
+        self.live_n
     }
 
-    /// The totals by label held, summed: (the start they count from, jobs,
-    /// Wh), None before a `JOBS_GROUPS` answer. Labels the daemon left out
-    /// (the least energy) are not in them.
-    pub fn group_totals(&self) -> Option<(i64, f64, f64)> {
+    /// The totals by label held, summed; None before a `JOBS_GROUPS`
+    /// answer.
+    pub fn group_totals(&self) -> Option<GroupTotals> {
         // (0.0 + : an empty sum is -0.0)
-        (self.groups_from != 0)
-            .then(|| (self.groups_from, 0.0 + self.groups.iter().map(|g| g.jobs).sum::<f64>(), 0.0 + self.groups.iter().map(|g| g.wh).sum::<f64>()))
+        (self.groups_from != 0).then(|| GroupTotals {
+            from: self.groups_from,
+            jobs: 0.0 + self.groups.iter().map(|g| g.jobs).sum::<f64>(),
+            wh: 0.0 + self.groups.iter().map(|g| g.wh).sum::<f64>(),
+            partial: self.groups_more > 0.0,
+        })
     }
 
     /// The `since` to ask with: the whole day until an answer came, then
@@ -210,6 +228,7 @@ impl Feed {
             self.groups_more = val.num_of("groups_more").unwrap_or(0.0);
             self.oldest = val.num_of("oldest").unwrap_or(0.0) as i64;
         }
+        self.live_n = val.get("live").and_then(Value::as_arr).map_or(0, |a| a.iter().filter(|o| matches!(o, Value::Obj(_))).count());
         self.live = rows(val.get("live"), MAX_ROWS);
         self.live.sort_by(|x, y| y.watts.unwrap_or(0.0).total_cmp(&x.watts.unwrap_or(0.0)));
         self.done.extend(rows(val.get("done"), usize::MAX));
@@ -378,6 +397,7 @@ impl View {
         f.groups_more = 0.0;
         f.oldest = 0;
         f.have = false;
+        f.live_n = 0;
         // "no agent-coord" only when no host has it
         f.no_agent_coord = true;
         for (i, (host, feed)) in hosts.iter().enumerate() {
@@ -385,6 +405,7 @@ impl View {
                 continue;
             }
             f.have = true;
+            f.live_n += feed.live_n;
             f.no_agent_coord &= feed.no_agent_coord;
             let (price, cur) = prices.get(i).cloned().unwrap_or((None, String::new()));
             for (list, from) in [(&mut f.live, &feed.live), (&mut f.done, &feed.done)] {
@@ -919,5 +940,25 @@ mod tests {
         assert_eq!(v.feed.since(now), now - 50 - OVERLAP_S, "a restored list asks only for what is new");
         v.on_jobs(&answer(&[]));
         assert_eq!((v.cached_at, v.feed.done.len()), (0, 3));
+    }
+
+    #[test]
+    fn running_counts_every_live_job_not_only_those_kept_and_groups_say_when_partial() {
+        // regression: the count was of the 48 rows kept to show
+        let live: Vec<String> = (0..60).map(|i| format!(r#"{{"lease":"L{i}","unit":"u{i}","start":1}}"#)).collect();
+        let body = format!(r#"{{"live":[{}],"done":[]}}"#, live.join(","));
+        let mut f = Feed::default();
+        assert!(f.merge(body.as_bytes(), 1000));
+        assert_eq!((f.running(), f.live.len()), (60, MAX_ROWS));
+        let mut v = View::default();
+        v.set_fleet(&[("a".into(), &f), ("b".into(), &f)], &[], 0);
+        assert_eq!(v.feed.running(), 120);
+        // the daemon caps the labels: what it left out makes the totals partial
+        assert_eq!(f.group_totals(), None);
+        assert!(f.merge(br#"{"live":[],"from":500,"groups":[{"label":"x","jobs":2,"wh":10}],"groups_more":0}"#, 1000));
+        assert_eq!(f.group_totals(), Some(GroupTotals { from: 500, jobs: 2.0, wh: 10.0, partial: false }));
+        assert_eq!(f.running(), 0);
+        assert!(f.merge(br#"{"live":[],"from":500,"groups":[],"groups_more":7}"#, 1000));
+        assert_eq!(f.group_totals(), Some(GroupTotals { from: 500, jobs: 0.0, wh: 0.0, partial: true }));
     }
 }

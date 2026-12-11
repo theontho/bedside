@@ -643,7 +643,9 @@ average watts and the hours with samples, by the same rules as `summary`),
 its cost at that host's `price_per_kwh`, the coding agents' tokens, cost
 and sessions, and the agent-coord jobs and their energy, over today or the
 last 7, 30 or `D` days (calendar days, today included), with the fleet's
-totals below. It is built from what every daemon already keeps: the agents'
+totals below (a daemon keeps job totals for its 200 labels with the most
+energy; when it has more, its job counts read `≥`). It is built from what
+every daemon already keeps: the agents'
 per-day totals, the jobs' totals by label and the power series' rollups,
 asked for once a minute.
 
