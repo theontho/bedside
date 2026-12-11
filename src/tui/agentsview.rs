@@ -109,6 +109,8 @@ struct Row {
     out: f64,
     tok: f64,
     cost: Option<f64>,
+    /// the session's model has no price (the daemon's `unpriced`): its full name
+    unpriced: Option<String>,
     subs: f64,
     subs_active: f64,
     spark: Vec<f64>,
@@ -126,6 +128,8 @@ struct Today {
     out: f64,
     cost: Option<f64>,
     sessions: f64,
+    /// models of this kind whose tokens have no price (newer daemons)
+    unpriced: Vec<String>,
 }
 
 #[derive(Default)]
@@ -292,6 +296,12 @@ impl View {
         let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]);
         let now = v.num_of("t").unwrap_or(0.0) as i64;
         self.now = self.now.max(now);
+        // the live sessions' models without a price (absent from older daemons)
+        let unpriced: Vec<&str> = arr("unpriced").iter().filter_map(Value::as_str).collect();
+        let no_price = |o: &Value| {
+            let m = o.str_of("model");
+            (o.num_of("cost").is_none() && unpriced.contains(&m)).then(|| m.to_string())
+        };
         self.rows.extend(arr("live").iter().take(MAX_ROWS).map(|o| Row {
             host: host.into(),
             now,
@@ -310,6 +320,7 @@ impl View {
             out: o.num_of("out").unwrap_or(0.0),
             tok: o.num_of("tok").unwrap_or(0.0),
             cost: o.num_of("cost"),
+            unpriced: no_price(o),
             subs: o.num_of("subagents").unwrap_or(0.0),
             subs_active: o.num_of("subs_active").unwrap_or(0.0),
             spark: o.get("spark").and_then(Value::as_arr).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default(),
@@ -405,7 +416,13 @@ impl View {
                 draw_spark_row(s, w - sw, 0, sw, slice, Style::fg(Color::Cyan));
             }
         }
-        let foot_y = s.h - 1;
+        // a hint above the footer when a row or total has no price (and the
+        // window has room for it)
+        let any_unpriced = self.rows.iter().any(|r| r.unpriced.is_some()) || self.totals().1.iter().any(|t| !t.unpriced.is_empty());
+        let hint_y = (any_unpriced && s.h >= 8).then(|| s.h - 2);
+        let foot_y = hint_y.unwrap_or(s.h - 1);
+        // the models without a price among the rows and totals shown
+        let mut missing: Vec<&str> = Vec::new();
         let mut y = 1;
         let working = self.rows.iter().filter(|r| r.state == "working").count();
         if y < foot_y {
@@ -484,6 +501,11 @@ impl View {
             if y >= row_end {
                 break;
             }
+            if let Some(m) = &r.unpriced
+                && !missing.contains(&m.as_str())
+            {
+                missing.push(m);
+            }
             let st = if r.state == "working" { Style::fg(Color::Green) } else { Style::PLAIN };
             if host_w > 0 {
                 s.text(0, y, &r.host, Style::fg(Color::Cyan), (host_w - 1).min(w));
@@ -549,10 +571,15 @@ impl View {
                     "model" => (sf!(32, "{}", r.model), Style::DIM),
                     _ => (sf!(32, ""), Style::DIM),
                 };
-                let tl = ulen(&txt).min(*cw);
+                // no price: a dim "?" after the dash
+                let mark = *name == "cost" && r.unpriced.is_some() && *cw >= 2;
+                let tl = ulen(&txt).min(*cw - usize::from(mark));
                 let left = *name == "state" || *name == "model";
-                let tx0 = if left { x + 1 } else { x + 1 + cw - tl };
+                let tx0 = if left { x + 1 } else { x + 1 + cw - tl - usize::from(mark) };
                 s.text(tx0, y, &txt, sty, tl);
+                if mark {
+                    s.text(tx0 + tl, y, "?", Style::DIM, 1);
+                }
                 x += cw + 1;
             }
             y += 1;
@@ -570,18 +597,27 @@ impl View {
                 if y >= foot_y.saturating_sub(limit_lines) || y >= foot_y {
                     break;
                 }
-                let line = sf!(
+                // no price for some of its models: a dim "?" after the cost
+                let mark = if t.unpriced.is_empty() { "" } else { "?" };
+                let head = sf!(
                     160,
-                    "{:<8}{:>8} total  {:>7} input  {:>7} cached  {:>7} output  {:>8}  {:.0} sessions",
+                    "{:<8}{:>8} total  {:>7} input  {:>7} cached  {:>7} output  {:>w$}",
                     t.kind,
                     count(t.tok),
                     count(t.inp),
                     count(t.cached),
                     count(t.out),
                     money(t.cost),
-                    t.sessions
+                    w = 8 - mark.len()
                 );
-                s.text(0, y, &line, Style::PLAIN, w);
+                let mut x = s.text(0, y, &head, Style::PLAIN, w);
+                x += s.text(x, y, mark, Style::DIM, w.saturating_sub(x));
+                s.text(x, y, &sf!(40, "  {:.0} sessions", t.sessions), Style::PLAIN, w.saturating_sub(x));
+                for m in &t.unpriced {
+                    if !missing.contains(&m.as_str()) {
+                        missing.push(m);
+                    }
+                }
                 y += 1;
             }
         }
@@ -592,6 +628,13 @@ impl View {
                 x += s.text(x, y, &t, super::pct_color(Some(*pct)), w.saturating_sub(x));
             }
         }
+        if let (Some(hy), Some(m)) = (hint_y, missing.first()) {
+            let more = if missing.len() > 1 { sf!(24, " +{} more", missing.len() - 1) } else { sf!(24, "") };
+            let them = if missing.len() > 1 { "them" } else { "it" };
+            let hint = sf!(200, "no price for {m}{more}: add {them} to prices.toml (bedside prices)");
+            s.text(0, hy, &hint, Style::fg(Color::Yellow), w);
+        }
+        let foot_y = s.h - 1;
         let foot = if self.fleet {
             sf!(
                 160,
@@ -616,6 +659,7 @@ fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
             out: o.num_of("out").unwrap_or(0.0),
             cost: o.num_of("cost"),
             sessions: o.num_of("sessions").unwrap_or(0.0),
+            unpriced: o.get("unpriced").and_then(Value::as_arr).map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect()).unwrap_or_default(),
         };
         match list.iter_mut().find(|x| x.kind == t.kind) {
             Some(x) => {
@@ -624,6 +668,11 @@ fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
                 x.cached += t.cached;
                 x.out += t.out;
                 x.sessions += t.sessions;
+                for m in t.unpriced {
+                    if !x.unpriced.contains(&m) {
+                        x.unpriced.push(m);
+                    }
+                }
                 x.cost = match (x.cost, t.cost) {
                     (None, None) => None,
                     (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
@@ -731,6 +780,70 @@ mod tests {
         assert!(v.on_key(b'n'));
         assert_eq!(v.rows[0].kind, "claude");
         assert!(!v.on_key(b'x'));
+    }
+
+    /// Regression (#103): a session or total whose model has no price gets
+    /// a dim "?" after its cost and a hint above the footer; an older daemon
+    /// (no `unpriced`) gets neither; the fleet merges the lists.
+    #[test]
+    fn unpriced_models_are_marked_with_a_hint() {
+        let ans: &[u8] = br#"{"t":1796724000,"live":[
+            {"kind":"codex","state":"working","model":"gpt-x","start":1796720000,"last":1796723990,"tok_min":900,"tok":99,"cost":null},
+            {"kind":"claude","state":"idle","model":"claude-opus-5-5","start":1796720000,"last":1796723000,"tok_min":0,"tok":50,"cost":0.5}],
+          "unpriced":["gpt-x"],
+          "today":[{"kind":"claude","tok":50,"cost":0.5,"sessions":1},{"kind":"codex","tok":99,"cost":null,"sessions":1,"unpriced":["gpt-x","gpt-y"]}],
+          "limits":[],"spark":[]}"#;
+        let render = |v: &View, host: &str, w: usize, h: usize| -> (Screen, String) {
+            let mut s = Screen::default();
+            s.resize(w, h);
+            v.draw(&Ctx::DEFAULT, &mut s, host, true, Some(true), &Zoom::default());
+            let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
+            (s, all)
+        };
+        let mut v = View::default();
+        v.on_agents(ans, 0);
+        assert_eq!(v.rows[0].unpriced.as_deref(), Some("gpt-x"));
+        assert_eq!(v.rows[1].unpriced, None);
+        let (s, all) = render(&v, "box", 160, 12);
+        // the codex row: "-?" ending the cost column, the "?" dim
+        let r3 = row(&s, 3);
+        let q = r3.find("-?").unwrap_or_else(|| panic!("{all}"));
+        assert_eq!(s.back[3 * s.w + q + 1].st, Style::DIM);
+        assert!(!row(&s, 4).contains('?'), "{all}");
+        let codex = (0..s.h).map(|y| row(&s, y)).find(|l| l.starts_with("codex ") && l.contains(" total ")).unwrap();
+        assert!(codex.contains(" output        -?  1 sessions"), "{all}");
+        assert_eq!(row(&s, 10).trim_end(), "no price for gpt-x +1 more: add them to prices.toml (bedside prices)", "{all}");
+        assert!(row(&s, 11).starts_with("a back"), "{all}");
+        // one model: named alone
+        let one = String::from_utf8(ans.to_vec()).unwrap().replace(r#","gpt-y""#, "");
+        v.on_agents(one.as_bytes(), 0);
+        let (s, all) = render(&v, "box", 160, 12);
+        assert_eq!(row(&s, 10).trim_end(), "no price for gpt-x: add it to prices.toml (bedside prices)", "{all}");
+        // an older daemon: no marker, no hint
+        let old = one.replace(r#""unpriced":["gpt-x"],"#, "").replace(r#","unpriced":["gpt-x"]"#, "");
+        assert!(!old.contains("unpriced"), "{old}");
+        v.on_agents(old.as_bytes(), 0);
+        let (_, all) = render(&v, "box", 160, 12);
+        assert!(!all.contains('?') && !all.contains("no price"), "{all}");
+        // fleet: one new host, one old; the lists merge per kind
+        let other: &[u8] = br#"{"t":1796724000,"live":[],"unpriced":[],
+          "today":[{"kind":"codex","tok":1,"cost":null,"sessions":0,"unpriced":["gpt-z","gpt-x"]}],"limits":[],"spark":[]}"#;
+        let mut f = View::default();
+        f.set_fleet(&[("mac".into(), ans), ("old".into(), old.as_bytes()), ("gpu".into(), other)], 0);
+        let codex = f.today.iter().find(|t| t.kind == "codex").unwrap();
+        assert_eq!(codex.unpriced, ["gpt-x", "gpt-y", "gpt-z"]);
+        assert_eq!(f.rows.iter().filter(|r| r.unpriced.is_some()).count(), 1, "only the new host's row");
+        let (s, all) = render(&f, "fleet", 200, 12);
+        assert!(all.contains("no price for gpt-x +2 more"), "{all}");
+        assert!(row(&s, 11).contains("1-9 open a host"), "{all}");
+        // tiny windows: no hint, nothing drawn outside
+        for (w, h) in [(20, 3), (40, 7), (60, 8), (5, 30)] {
+            let (s, _) = render(&f, "fleet", w, h);
+            assert_eq!(s.clipped, 0, "{w}x{h}");
+        }
+        // no unpriced model visible (all priced): no hint line reserved
+        let (s, _) = render(&View::default(), "box", 160, 12);
+        assert!(!row(&s, 10).contains("no price"));
     }
 
     #[test]

@@ -1956,3 +1956,60 @@ fn a_newer_format_is_left_alone() {
     assert_eq!(format_of("bedside-agents\n"), None);
     assert_eq!(format_of("something else\n"), None);
 }
+
+/// Regression (#103): the answer names the models whose tokens have no
+/// cost and no price: the live sessions' at the top, each period's per kind
+/// (absent when every model there has a price).
+#[test]
+fn answer_lists_models_without_a_price() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &(claude_line(now - 1, "1", 30) + &claude_line(now, "2", 20).replace("claude-haiku-5-5", "mystery-model-9")));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    // a priced model with tokens, and a row of a known model without cost
+    tr.days.insert((local_day(now), Kind::Codex, "other-unknown".into(), "/r".into()), DayRow { u: Usage { out: 5, ..Usage::default() }, ..DayRow::default() });
+    tr.days.insert((local_day(now), Kind::Codex, "empty-unknown".into(), "/r".into()), DayRow { reqs: 1, ..DayRow::default() });
+    let mut o = String::new();
+    tr.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS, 0);
+    let v = json::parse(&o).unwrap();
+    let names = |x: Option<&json::Value>| -> Vec<String> {
+        x.and_then(json::Value::as_arr).map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string)).collect()).unwrap_or_default()
+    };
+    // the session's model is its last one; its cost is known (haiku priced)
+    // (agents running on this machine show up with no tokens)
+    let live: Vec<&json::Value> = v.get("live").and_then(json::Value::as_arr).unwrap().iter().filter(|l| l.num_of("tok") > Some(0.0)).collect();
+    assert_eq!(live.len(), 1, "{o}");
+    assert!(live[0].num_of("cost").is_some(), "{o}");
+    assert_eq!(names(v.get("unpriced")), Vec::<String>::new(), "{o}");
+    let today = v.get("today").and_then(json::Value::as_arr).unwrap();
+    let of = |k: &str| today.iter().find(|t| t.str_of("kind") == k).unwrap();
+    assert_eq!(names(of("claude").get("unpriced")), ["mystery-model-9"], "{o}");
+    assert_eq!(names(of("codex").get("unpriced")), ["other-unknown"], "no tokens, nothing to price: {o}");
+    let p7 = &v.get("periods").and_then(json::Value::as_arr).unwrap()[2];
+    let k7 = p7.get("kinds").and_then(json::Value::as_arr).unwrap();
+    assert_eq!(names(k7[0].get("unpriced")), ["mystery-model-9"]);
+    // only the unknown model's turn: no cost for the session at all
+    let st2 = setup();
+    let cl = st2.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(now, "1", 30).replace("claude-haiku-5-5", "mystery-model-9"));
+    let mut tr = Tracker::new(opts(&st2));
+    tr.pass(now);
+    let mut o = String::new();
+    tr.write_json(&mut o, now, 0, false);
+    let v = json::parse(&o).unwrap();
+    assert_eq!(names(v.get("unpriced")), ["mystery-model-9"], "{o}");
+    let today = v.get("today").and_then(json::Value::as_arr).unwrap();
+    assert_eq!(names(today[0].get("unpriced")), ["mystery-model-9"]);
+    // a priced kind has no field
+    tr.days.clear();
+    tr.days.insert(
+        (local_day(now), Kind::Claude, "claude-haiku-5-5".into(), "/r".into()),
+        DayRow { u: Usage { out: 5, cost: Some(0.1), ..Usage::default() }, ..DayRow::default() },
+    );
+    let mut o = String::new();
+    tr.write_json(&mut o, now, 0, false);
+    let v = json::parse(&o).unwrap();
+    assert!(v.get("today").and_then(json::Value::as_arr).unwrap()[0].get("unpriced").is_none(), "{o}");
+}
