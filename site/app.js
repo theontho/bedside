@@ -206,17 +206,27 @@ function renderPanels(el, panels, opts = {}) {
   }).map(([r]) => r);
   const svgFor = (p, mode) => barSVG(mode === "original" ? p.rows : bestOrder(p.rows),
     { ...opts, max: m, title: (opts.title || "") + (p.title ? ": " + p.title : "") });
-  el.innerHTML = `<div class="panels">${panels.map((p, k) => `<div class="panel" data-k="${k}" data-mode="original">` +
-    `<div class="panel-head">${p.title ? `<h4>${esc(p.title)}</h4>` : "<span></span>"}${sortButton("original")}</div>` +
-    `${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}<div class="panel-svg">${svgFor(p, "original")}</div></div>`).join("")}</div>`;
+  // A chart can be drawn again (a variant toggle): each column keeps its sort.
+  const modes = el._sortModes || (el._sortModes = []);
+  el._panels = panels;
+  el._svgFor = svgFor;
+  el.innerHTML = `<div class="panels">${panels.map((p, k) => {
+    const mode = modes[k] || "original";
+    return `<div class="panel" data-k="${k}" data-mode="${mode}">` +
+      `<div class="panel-head">${p.title ? `<h4>${esc(p.title)}</h4>` : "<span></span>"}${sortButton(mode)}</div>` +
+      `${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}<div class="panel-svg">${svgFor(p, mode)}</div></div>`;
+  }).join("")}</div>`;
+  if (el._sortBound) return;
+  el._sortBound = true;
   el.addEventListener("click", (e) => {
     const btn = e.target.closest(".sortbtn");
     if (!btn) return;
     const pe = btn.closest(".panel");
+    const k = +pe.dataset.k;
     const mode = pe.dataset.mode === "best" ? "original" : "best";
-    pe.dataset.mode = mode;
+    pe.dataset.mode = el._sortModes[k] = mode;
     btn.outerHTML = sortButton(mode);
-    pe.querySelector(".panel-svg").innerHTML = svgFor(panels[+pe.dataset.k], mode);
+    pe.querySelector(".panel-svg").innerHTML = el._svgFor(el._panels[k], mode);
     pe.querySelector(".sortbtn").focus();
   });
 }
@@ -439,6 +449,8 @@ function latencySections(D) {
   const rps = (r) => ROWS / (+r.ms_median / 1000);
   const mbsCell = (r) => fx(mbs(r), 1);
   const rpsCell = (r) => fx(rps(r) / 1000, 0) + "k";
+  // Runs per test, from the data (round 1 and 2: 10, import 5).
+  const nOf = (test) => { const ns = [...new Set(L.filter((r) => r.test === test).map((r) => r.n))]; return ns.length === 1 ? ns[0] : ns.join(" to "); };
 
   const chart = (id, test, { value, text, unit, better, title, tipExtra }) => {
     const hs = HOSTS;
@@ -457,7 +469,8 @@ function latencySections(D) {
     }));
     const el = $(id);
     renderPanels(el, panels, { title, better, tickFmt: unit === "rows/s" ? (t) => (t >= 1000 ? t / 1000 + "k" : String(t)) : null });
-    el.insertAdjacentHTML("afterbegin", legendHTML([`bar: ${better === "higher" ? "median throughput" : "median of 5 runs"} (${unit}); ${better} is better`, ...(better === "lower" ? [`<span class="whisk" aria-hidden="true"></span> fastest to slowest run`] : [])]));
+    const nRuns = nOf(test);
+    el.insertAdjacentHTML("afterbegin", legendHTML([`bar: ${better === "higher" ? `median throughput of ${nRuns} runs` : `median of ${nRuns} runs`} (${unit}); ${better} is better`, ...(better === "lower" ? [`<span class="whisk" aria-hidden="true"></span> fastest to slowest run`] : [])]));
   };
   chart("c-lat-first", "first-paint", { value: (r) => +r.ms_median, text: msCell, unit: "ms", better: "lower", title: "First paint" });
   chart("c-lat-export", "export-1d", { value: mbs, text: mbsCell, unit: "MB/s", better: "higher", title: "Export 1d throughput", tipExtra: (r) => `<br>output ${r.out_mb} MB` });
@@ -475,7 +488,7 @@ function latencySections(D) {
       if (lab.endsWith("MB/s")) return mbsCell(r);
       return msCell(r);
     })]);
-    html += table(["port", ...tests.map((t) => t[1])], trs, { caption: `<strong>${h.name}</strong> (median of 5, ms)`, numCols: tests.map((_, i) => i + 1) });
+    html += table(["port", ...tests.map((t) => t[1])], trs, { caption: `<strong>${h.name}</strong> (median of ${nOf("first-paint")}; import median of ${nOf("import")}; ms)`, numCols: tests.map((_, i) => i + 1) });
   }
   put("t-lat", details("Show the full latency tables (all three hosts)", html));
 }
@@ -541,8 +554,8 @@ function buildDiskSections(D) {
   })).sort((a, b) => a.mDevP - b.mDevP);
   const fmtMB = (x) => (x < 10 ? fx(x, 1) : fx(x, 0)) + " MB";
   const fmtTC = (x) => (x === 0 ? "CLT only" : x >= 1000 ? fx(x / 1000, 2) + " GB" : fx(x, 0) + " MB");
-  const mkDev = (projKey, shKey, totKey, relKey, hn) => rows.map((r) => {
-    const p = r[projKey], sh = r[shKey];
+  const mkDev = (projKey, shKey, totKey, relKey, hn, withShared) => rows.map((r) => {
+    const p = r[projKey], sh = withShared ? r[shKey] : 0;
     const segs = sh > 0
       ? [{ v: p, fill: color(r.id) }, { v: sh, fill: color(r.id), opacity: 0.35 }]
       : [{ v: p, fill: color(r.id) }];
@@ -555,15 +568,21 @@ function buildDiskSections(D) {
   const linux = D["build-disk"].every((r) => r.linux_dev_project_kb !== "" && r.linux_toolchain_mb !== "");
   const el = $("c-build-disk");
   if (el) {
-    renderPanels(el, [
-      { title: "Mac (M1 Pro): dev build (MB)", rows: mkDev("mDevP", "mSh", "mDevT", "mRelP", "Mac (M1 Pro)") },
-      ...(linux ? [{ title: "gpu-box (Linux): dev build (MB)", rows: mkDev("lDevP", "lSh", "lDevT", "lRelP", "gpu-box") }] : []),
-    ], { title: "Development build disk usage", valW: 112 });
-    el.insertAdjacentHTML("afterbegin", legendHTML([
-      `<span class="sw" style="background:var(--text-2)"></span> project dev build (debug + tests, MiB)`,
-      `<span class="sw" style="background:var(--text-2);opacity:.35"></span> shared std cache (written once per machine)`,
-      "smaller is better",
-    ]));
+    // The shared std cache is written once per machine, not per project:
+    // a switch leaves it out of the bars, the scale and the best-to-worst sort.
+    const draw = (withShared) => {
+      renderPanels(el, [
+        { title: "Mac (M1 Pro): dev build (MB)", rows: mkDev("mDevP", "mSh", "mDevT", "mRelP", "Mac (M1 Pro)", withShared) },
+        ...(linux ? [{ title: "gpu-box (Linux): dev build (MB)", rows: mkDev("lDevP", "lSh", "lDevT", "lRelP", "gpu-box", withShared) }] : []),
+      ], { title: "Development build disk usage", valW: 112 });
+      el.insertAdjacentHTML("afterbegin", legendHTML([
+        `<span class="sw" style="background:var(--text-2)"></span> project dev build (debug + tests, MiB)`,
+        ...(withShared ? [`<span class="sw" style="background:var(--text-2);opacity:.35"></span> shared std cache (written once per machine)`] : []),
+        "smaller is better",
+      ]) + `<label class="segswitch"><input type="checkbox" ${withShared ? "checked" : ""}> include the shared std cache</label>`);
+      el.querySelector(".segswitch input").addEventListener("change", (e) => draw(e.target.checked));
+    };
+    draw(true);
   }
   const tel = $("c-toolchain-disk");
   if (tel) {
@@ -651,14 +670,19 @@ function paritySections(D) {
     const notes = [...m.bad.map((b) => "Mac: " + b), ...g.bad.map((b) => "gpu-box: " + b)];
     return [langCell(l.id), m.txt, g.txt, notes.length ? notes.join("; ") : "none"];
   });
+  // gpu-box may still be an earlier run that covered fewer implementations
+  // (the site falls back to it until the current round's file exists).
+  const nImpl = (f) => new Set((D[f] || []).map((r) => lid(r.impl))).size;
+  const gpuOlder = nImpl("parity-gpu") < nImpl("parity-mac");
+  const gpuNote = gpuOlder ? ` The gpu-box column is the 7 December run, which covered ${nImpl("parity-gpu")} implementations (– = not in that run); this round's gpu-box run is not in yet.` : "";
   put("t-parity-sum", table(["implementation", "Mac", "gpu-box", "differences"], sTrs,
-    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)", numCols: [1, 2] }));
+    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)." + gpuNote, numCols: [1, 2] }));
 
   const label = { ok: "✓", identical: "✓", differs: "≠", crash: "✕" };
   const cls = { ok: "st-ok", identical: "st-ok", differs: "st-diff", crash: "st-crash" };
   const word = { ok: "ok", identical: "identical", differs: "differs", crash: "crash" };
-  const hostTables = [["parity-mac", "Mac (M1 Pro)"], ["parity-gpu", "gpu-box"]];
-  for (const [f, hn, id] of [["parity-mac", "Mac (M1 Pro)", "t-parity-mac"], ["parity-gpu", "gpu-box", "t-parity-gpu"]]) {
+  for (const [f, hn0, id] of [["parity-mac", "Mac (M1 Pro)", "t-parity-mac"], ["parity-gpu", "gpu-box", "t-parity-gpu"]]) {
+    const hn = f === "parity-gpu" && gpuOlder ? "gpu-box, 7 December run" : hn0;
     const checks = [...new Set(D[f].map((r) => r.check))];
     const trs = checks.map((c) => [esc(c), ...LANGS.filter((l) => D[f].some((x) => lid(x.impl) === l.id)).map((l) => {
       const r = D[f].find((x) => x.check === c && lid(x.impl) === l.id);
@@ -673,13 +697,18 @@ function paritySections(D) {
   }
 }
 
+// Kotlin/Native and Kotlin/JVM are one codebase; the bug and effort rows
+// ("kt") cover both builds.
+const codebaseName = (id) => id === "kt" ? "Kotlin (both)" : LANG[id].name;
+
 function bugSections(D) {
   const rows = D["zig-bugs-found"].map((r) => {
     const id = r.port === "harness" ? "harness" : lid(r.port);
     const n = parseInt(r.bugs_in_zig_reported, 10);
-    return { id, label: id === "harness" ? "parity harness" : LANG[id].name, v: n, text: r.bugs_in_zig_reported, hl: r.highlights, src: r.source,
-      tip: `<b>${id === "harness" ? "the parity harness" : LANG[id].name}</b>: ${esc(r.bugs_in_zig_reported)}<br>${esc(r.highlights)}`,
-      tipText: `${id === "harness" ? "parity harness" : LANG[id].name}: ${r.bugs_in_zig_reported} Zig bugs` };
+    const name = id === "harness" ? "parity harness" : codebaseName(id);
+    return { id, label: name, v: n, text: r.bugs_in_zig_reported, hl: r.highlights, src: r.source,
+      tip: `<b>${id === "harness" ? "the parity harness" : name}</b>: ${esc(r.bugs_in_zig_reported)}<br>${esc(r.highlights)}`,
+      tipText: `${name}: ${r.bugs_in_zig_reported} Zig bugs` };
   });
   const el = $("c-bugs");
   renderPanels(el, [{ rows: rows.sort((a, b) => b.v - a.v) }], { better: "higher", title: "Zig bugs found by each port", width: 640, labelW: 110, valW: 190 });
@@ -699,24 +728,24 @@ function effortSections(D) {
   });
   // First version only, in each language's colour.
   const fvRows = rows.slice().sort((a, b) => a.fv[1] - b.fv[1]).map((x) => ({
-    id: x.id, label: LANG[x.id].name, v: x.fv[1], text: `${fxh(x.fv[1], 1)} h`,
-    tip: `<b>${LANG[x.id].name}</b><br>first version: ${int(x.fv[0])} tool calls, ${fxh(x.fv[1], 1)} active hours`,
-    tipText: `${LANG[x.id].name}: first version ${fxh(x.fv[1], 1)} active hours, ${int(x.fv[0])} tool calls`,
+    id: x.id, label: codebaseName(x.id), v: x.fv[1], text: `${fxh(x.fv[1], 1)} h`,
+    tip: `<b>${codebaseName(x.id)}</b><br>first version: ${int(x.fv[0])} tool calls, ${fxh(x.fv[1], 1)} active hours`,
+    tipText: `${codebaseName(x.id)}: first version ${fxh(x.fv[1], 1)} active hours, ${int(x.fv[0])} tool calls`,
   }));
   renderPanels($("c-effort-first"), [{ rows: fvRows }], { title: "First version, active hours", width: 640, valW: 60 });
   $("c-effort-first").insertAdjacentHTML("afterbegin", legendHTML(["bar: active hours to write the first version; fewer is quicker"]));
 
   const PH = [["fv", "first version", "var(--phase-1)"], ["fc", "features + catch-up", "var(--phase-2)"], ["fx", "fixes", "var(--phase-3)"], ["qa", "audit/QA", "var(--phase-4)"]];
   const stRows = rows.slice().sort((a, b) => +a.r["total active_h"] - +b.r["total active_h"]).map((x) => ({
-    id: x.id, label: LANG[x.id].name, segs: PH.map(([k, , fill]) => ({ v: x[k][1], fill })), text: `${fxh(+x.r["total active_h"], 1)} h`,
-    tip: `<b>${LANG[x.id].name}</b> · total ${fxh(+x.r["total active_h"], 1)} active h, ${int(+x.r["total calls"])} calls<br>` +
+    id: x.id, label: codebaseName(x.id), segs: PH.map(([k, , fill]) => ({ v: x[k][1], fill })), text: `${fxh(+x.r["total active_h"], 1)} h`,
+    tip: `<b>${codebaseName(x.id)}</b> · total ${fxh(+x.r["total active_h"], 1)} active h, ${int(+x.r["total calls"])} calls<br>` +
       PH.map(([k, n]) => `${n}: ${int(x[k][0])} calls, ${fxh(x[k][1], 1)} h`).join("<br>"),
-    tipText: `${LANG[x.id].name}: total ${fxh(+x.r["total active_h"], 1)} active hours; ` + PH.map(([k, n]) => `${n} ${fxh(x[k][1], 1)} h`).join(", "),
+    tipText: `${codebaseName(x.id)}: total ${fxh(+x.r["total active_h"], 1)} active hours; ` + PH.map(([k, n]) => `${n} ${fxh(x[k][1], 1)} h`).join(", "),
   }));
   renderPanels($("c-effort-total"), [{ rows: stRows }], { title: "Active hours by phase", width: 640, valW: 60 });
   $("c-effort-total").insertAdjacentHTML("afterbegin", legendHTML(PH.map(([, n, fill]) => `<span class="sw" style="background:${fill}"></span> ${n}`)));
 
-  const trs = rows.map((x) => [langCell(x.id), `${int(x.fv[0])}, ${fxh(x.fv[1], 1)}`, `${int(x.fc[0])}, ${fxh(x.fc[1], 1)}`, `${int(x.fx[0])}, ${fxh(x.fx[1], 1)}`,
+  const trs = rows.map((x) => [langCell(x.id, codebaseName(x.id)), `${int(x.fv[0])}, ${fxh(x.fv[1], 1)}`, `${int(x.fc[0])}, ${fxh(x.fc[1], 1)}`, `${int(x.fx[0])}, ${fxh(x.fx[1], 1)}`,
     `${int(x.qa[0])}, ${fxh(x.qa[1], 1)}`, int(+x.r["total calls"]), fxh(+x.r["total active_h"], 1), fxh(+x.r["output Mtok"], 2), fxh(+x.r["processed Mtok"], 0), x.r.agents]);
   put("t-effort", details("Show the table", table(["port", "first version: calls, active h", "features + catch-up: calls, active h", "fixes: calls, active h", "audit/QA: calls, active h", "total calls", "total active h", "output Mtok", "processed Mtok", "agents"], trs, { numCols: [1, 2, 3, 4, 5, 6, 7, 8, 9] })));
 }

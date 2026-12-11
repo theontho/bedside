@@ -12,15 +12,22 @@ at most 5 minutes per gap, so waits for builds, leases and pauses don't count.
 import collections, glob, json, os, re, sys
 from datetime import datetime
 
-PORTS = ["zig", "rust", "c", "cpp", "odin", "go", "nim", "swift", "objc", "python", "ts"]
-ALIAS = {"rs": "rust", "py": "python", "rust": "rust", "python": "python"}
+# Kotlin/Native and Kotlin/JVM are one codebase (testlangs/kotlin), so both
+# count as "kt".
+PORTS = ["zig", "rust", "c", "cpp", "odin", "go", "nim", "swift", "objc", "python", "ts",
+         "java", "cs", "kt", "lisp"]
+ALIAS = {"rs": "rust", "py": "python", "rust": "rust", "python": "python",
+         "csharp": "cs", "kotlin": "kt", "ktjvm": "kt"}
 PAT = [
     (re.compile(r"worktrees/(zig|rust|rs|c|cpp|odin|go|nim|swift|objc|python|py|ts)[-_/]"), None),
     (re.compile(r"/work/vitals/(rust|c|cpp|odin|go|nim|swift|objc|python|ts)/"), None),
-    (re.compile(r"testlangs/(zig|c|cpp|odin|go|nim|swift|objc|python|ts)/"), None),
-    (re.compile(r"(?<![\w-])(rust|c|cpp|odin|go|nim|swift|objc|python|ts)/(src|tests?|Sources|Tests|internal|cmd|vitals_py|docs|README|Makefile|build|Cargo|Package|mk\.sh|build\.sh)"), None),
+    (re.compile(r"testlangs/(zig|rust|c|cpp|odin|go|nim|swift|objc|python|ts|java|csharp|kotlin|lisp)/"), None),
+    (re.compile(r"(?<![\w-])(rust|c|cpp|odin|go|nim|swift|objc|python|ts|java|csharp|kotlin|lisp)/(src|tests?|Sources|Tests|internal|cmd|vitals_py|docs|README|Makefile|build|Cargo|Package|mk\.sh|build\.sh)"), None),
     (re.compile(r"/work/vitals-(rs|c|cpp|odin|go|nim|swift|objc|py|ts)\b"), None),
-    (re.compile(r"\bvitals-(zig|rs|c|cpp|odin|go|nim|swift|objc|py|ts)\b"), None),
+    (re.compile(r"\bvitals-(zig|rs|c|cpp|odin|go|nim|swift|objc|py|ts|java|cs|ktjvm|kt|lisp)\b"), None),
+    # the new ports' scratch dirs (port brief: scratchpad/<dir>/ on the Mac,
+    # ~/.cache/shootout-ports/<dir>/ on Linux)
+    (re.compile(r"(?:scratchpad|shootout-ports)/(java|csharp|kotlin|lisp)/"), None),
     (re.compile(r"/work/vitals/(src|build\.zig)"), "zig"),
     (re.compile(r"worktrees/(zig)-"), None),
     (re.compile(r"\bzig build\b"), "zig"),
@@ -30,6 +37,10 @@ PAT = [
     (re.compile(r"\bnim c\b|\bnimble\b"), "nim"),
     (re.compile(r"\bodin (build|test|run|check)\b"), "odin"),
     (re.compile(r"\bbun (test|build|run)\b|\btsc\b"), "ts"),
+    (re.compile(r"\bjavac\b"), "java"),
+    (re.compile(r"\bdotnet\b"), "cs"),
+    (re.compile(r"\bgradlew?\b"), "kt"),
+    (re.compile(r"\bsbcl\b"), "lisp"),
 ]
 CAP = 300.0
 
@@ -48,12 +59,21 @@ def ts(s):
 
 
 NOT_VITALS = re.compile(r"telemetry deep dive|AI token usage|agent-coord|macmon|host telemetry tool", re.I)
+# agents that write the shootout site itself, not the ports
+NOT_PORT_WORK = re.compile(r"^dev page|round-2 report", re.I)
+# Work across every port (measuring all of them, auditing all at once) is
+# nobody's port effort: it all goes to "shared".
+SHARED_WORK = re.compile(r"re-measurement|shootout runtime measurement|hot-path methods across", re.I)
 
 
 def phase_of(desc, prompt):
     d = desc.lower()
     if re.search(r"audit|bug hunt|map zig fix commits|diagnose|shootout", d):
         return "audit/QA"
+    # leveling after the first versions: "Even out Go hot paths", "Swift: import,
+    # export, TUI gaps", "Kotlin evenness fixes", "Frozen Rust port: create and level"
+    if re.search(r"\bgaps?\b|even out|evenness|\blevel", d):
+        return "fixes"
     if re.search(r"catch-up|catch up|bring c port up|port zig features to vitals-rs|finish go port", d):
         return "catch-up"
     if re.search(r"^zig (sensors|mouse|process scan|adaptive)|^btop-style|^implement fleet|own daemon", d):
@@ -87,7 +107,7 @@ def main():
                 c = e["message"]["content"]
                 prompt = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c if isinstance(x, dict))
                 break
-        if NOT_VITALS.search(meta.get("description", "")):
+        if NOT_VITALS.search(meta.get("description", "")) or NOT_PORT_WORK.search(meta.get("description", "")):
             continue
         agents[aid] = dict(meta=meta, events=events, prompt=prompt)
     # main port per agent: most votes over all its tool inputs + prompt
@@ -125,7 +145,7 @@ def main():
         span = (evt[-1] - evt[0]) if len(evt) > 1 else 0
         tot_calls = sum(n for _, n, _, _ in msgs) or 1
         for v, n, u, t in msgs:
-            port = v.most_common(1)[0][0] if v else main_port
+            port = "shared" if SHARED_WORK.search(desc) else (v.most_common(1)[0][0] if v else main_port)
             out = u.get("output_tokens", 0) or 0
             inp = (u.get("input_tokens", 0) or 0) + (u.get("cache_creation_input_tokens", 0) or 0) + (u.get("cache_read_input_tokens", 0) or 0)
             rows.append(dict(agent=aid, desc=desc, phase=ph, port=port, calls=n, out=out, inp=inp,

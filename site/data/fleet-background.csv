@@ -1,3 +1,3 @@
 host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
-mac,fleet,300,9.47,5.00,13.32,1120,1107,1131,python3.13 77%; Brave 37%; WindowServer 21%; ArqAgent 20%; CodexBar 13%; fseventsd 12%; io.tailscale.ipn.macsys.network-extension 10%; eslogger 5%
-gpu-box,fleet,300,16.43,8.37,24.58,1426,494,3313,python 271%; qemu-system-x86_64 174%; tmux 3%; claude 3%; agent-coord 3%; tailscaled 1%; systemd 1%; u48:49-btrfs-endio] 0%
+mac,fleet,300,18.95,4.77,34.74,1137,1130,1143,python3.13 98%; fseventsd 18%; WindowServer 16%; ArqAgent 13%; eslogger 10%; 1Password 7%; python 5%; syspolicyd 4%
+gpu-box,fleet,300,27.05,7.61,60.63,1635,1026,3757,qemu-system-x86_64 235%; python 123%; python3 30%; agent-coord 2%; ffmpeg 1%; claude 0%
