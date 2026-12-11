@@ -689,13 +689,18 @@ function paritySections(D) {
   }
 }
 
+// Kotlin/Native and Kotlin/JVM are one codebase; the bug and effort rows
+// ("kt") cover both builds.
+const codebaseName = (id) => id === "kt" ? "Kotlin (both)" : LANG[id].name;
+
 function bugSections(D) {
   const rows = D["zig-bugs-found"].map((r) => {
     const id = r.port === "harness" ? "harness" : lid(r.port);
     const n = parseInt(r.bugs_in_zig_reported, 10);
-    return { id, label: id === "harness" ? "parity harness" : LANG[id].name, v: n, text: r.bugs_in_zig_reported, hl: r.highlights, src: r.source,
-      tip: `<b>${id === "harness" ? "the parity harness" : LANG[id].name}</b>: ${esc(r.bugs_in_zig_reported)}<br>${esc(r.highlights)}`,
-      tipText: `${id === "harness" ? "parity harness" : LANG[id].name}: ${r.bugs_in_zig_reported} Zig bugs` };
+    const name = id === "harness" ? "parity harness" : codebaseName(id);
+    return { id, label: name, v: n, text: r.bugs_in_zig_reported, hl: r.highlights, src: r.source,
+      tip: `<b>${id === "harness" ? "the parity harness" : name}</b>: ${esc(r.bugs_in_zig_reported)}<br>${esc(r.highlights)}`,
+      tipText: `${name}: ${r.bugs_in_zig_reported} Zig bugs` };
   });
   const el = $("c-bugs");
   renderPanels(el, [{ rows: rows.sort((a, b) => b.v - a.v) }], { better: "higher", title: "Zig bugs found by each port", width: 640, labelW: 110, valW: 190 });
@@ -715,24 +720,24 @@ function effortSections(D) {
   });
   // First version only, in each language's colour.
   const fvRows = rows.slice().sort((a, b) => a.fv[1] - b.fv[1]).map((x) => ({
-    id: x.id, label: LANG[x.id].name, v: x.fv[1], text: `${fxh(x.fv[1], 1)} h`,
-    tip: `<b>${LANG[x.id].name}</b><br>first version: ${int(x.fv[0])} tool calls, ${fxh(x.fv[1], 1)} active hours`,
-    tipText: `${LANG[x.id].name}: first version ${fxh(x.fv[1], 1)} active hours, ${int(x.fv[0])} tool calls`,
+    id: x.id, label: codebaseName(x.id), v: x.fv[1], text: `${fxh(x.fv[1], 1)} h`,
+    tip: `<b>${codebaseName(x.id)}</b><br>first version: ${int(x.fv[0])} tool calls, ${fxh(x.fv[1], 1)} active hours`,
+    tipText: `${codebaseName(x.id)}: first version ${fxh(x.fv[1], 1)} active hours, ${int(x.fv[0])} tool calls`,
   }));
   renderPanels($("c-effort-first"), [{ rows: fvRows }], { title: "First version, active hours", width: 640, valW: 60 });
   $("c-effort-first").insertAdjacentHTML("afterbegin", legendHTML(["bar: active hours to write the first version; fewer is quicker"]));
 
   const PH = [["fv", "first version", "var(--phase-1)"], ["fc", "features + catch-up", "var(--phase-2)"], ["fx", "fixes", "var(--phase-3)"], ["qa", "audit/QA", "var(--phase-4)"]];
   const stRows = rows.slice().sort((a, b) => +a.r["total active_h"] - +b.r["total active_h"]).map((x) => ({
-    id: x.id, label: LANG[x.id].name, segs: PH.map(([k, , fill]) => ({ v: x[k][1], fill })), text: `${fxh(+x.r["total active_h"], 1)} h`,
-    tip: `<b>${LANG[x.id].name}</b> · total ${fxh(+x.r["total active_h"], 1)} active h, ${int(+x.r["total calls"])} calls<br>` +
+    id: x.id, label: codebaseName(x.id), segs: PH.map(([k, , fill]) => ({ v: x[k][1], fill })), text: `${fxh(+x.r["total active_h"], 1)} h`,
+    tip: `<b>${codebaseName(x.id)}</b> · total ${fxh(+x.r["total active_h"], 1)} active h, ${int(+x.r["total calls"])} calls<br>` +
       PH.map(([k, n]) => `${n}: ${int(x[k][0])} calls, ${fxh(x[k][1], 1)} h`).join("<br>"),
-    tipText: `${LANG[x.id].name}: total ${fxh(+x.r["total active_h"], 1)} active hours; ` + PH.map(([k, n]) => `${n} ${fxh(x[k][1], 1)} h`).join(", "),
+    tipText: `${codebaseName(x.id)}: total ${fxh(+x.r["total active_h"], 1)} active hours; ` + PH.map(([k, n]) => `${n} ${fxh(x[k][1], 1)} h`).join(", "),
   }));
   renderPanels($("c-effort-total"), [{ rows: stRows }], { title: "Active hours by phase", width: 640, valW: 60 });
   $("c-effort-total").insertAdjacentHTML("afterbegin", legendHTML(PH.map(([, n, fill]) => `<span class="sw" style="background:${fill}"></span> ${n}`)));
 
-  const trs = rows.map((x) => [langCell(x.id), `${int(x.fv[0])}, ${fxh(x.fv[1], 1)}`, `${int(x.fc[0])}, ${fxh(x.fc[1], 1)}`, `${int(x.fx[0])}, ${fxh(x.fx[1], 1)}`,
+  const trs = rows.map((x) => [langCell(x.id, codebaseName(x.id)), `${int(x.fv[0])}, ${fxh(x.fv[1], 1)}`, `${int(x.fc[0])}, ${fxh(x.fc[1], 1)}`, `${int(x.fx[0])}, ${fxh(x.fx[1], 1)}`,
     `${int(x.qa[0])}, ${fxh(x.qa[1], 1)}`, int(+x.r["total calls"]), fxh(+x.r["total active_h"], 1), fxh(+x.r["output Mtok"], 2), fxh(+x.r["processed Mtok"], 0), x.r.agents]);
   put("t-effort", details("Show the table", table(["port", "first version: calls, active h", "features + catch-up: calls, active h", "fixes: calls, active h", "audit/QA: calls, active h", "total calls", "total active h", "output Mtok", "processed Mtok", "agents"], trs, { numCols: [1, 2, 3, 4, 5, 6, 7, 8, 9] })));
 }
