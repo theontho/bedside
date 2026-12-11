@@ -281,7 +281,9 @@ impl Db {
             self.wal_torn = self.truncate_wal().is_err();
             return Err(e);
         }
-        let _ = sys::fsync(f);
+        // the WAL's replay drops a torn tail, so ordering is enough (not a
+        // full drive cache flush every 5 s); seals use sys::fsync
+        let _ = sys::fsync_barrier(f);
         Ok(())
     }
 
