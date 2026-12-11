@@ -103,6 +103,17 @@ impl ChunkWriter {
         Ok(())
     }
 
+    /// Add a series whose columns are already encoded (an entry of another
+    /// chunk of the same kind and slot count), copying them as they are.
+    pub fn add_encoded(&mut self, name: &str, scale: u32, body: &[u8]) {
+        self.out.vstr(name.as_bytes());
+        self.out.varint(scale as u64);
+        self.out.push(self.ncols as u8);
+        self.out.varint(body.len() as u64);
+        self.out.extend_from_slice(body);
+        self.nseries += 1;
+    }
+
     /// Patch the series count, append the CRC; returns the encoded file.
     pub fn finish(mut self) -> Vec<u8> {
         self.out[24..28].copy_from_slice(&self.nseries.to_le_bytes());
@@ -372,10 +383,16 @@ pub fn rollup_into(scratch: &mut Scratch, root: &Path, tier: &Tier, raw_start: i
             if decode_entry(&e, &mut cols.buf, slots, &mut u).is_err() {
                 continue;
             }
-            if let Some(i) = take_raw(raw, &mut used, &e.name) {
-                bucketize(&mut cols, cstart, tier.interval, raw[i].vals, raw_start, raw_interval, e.scale, raw[i].scale);
+            // a series the raw window adds nothing to keeps its buckets, so
+            // its encoded columns are copied rather than encoded again (the
+            // decode above still drops an entry that does not decode)
+            match take_raw(raw, &mut used, &e.name) {
+                Some(i) if raw[i].vals.iter().any(|&v| v != MISSING) => {
+                    bucketize(&mut cols, cstart, tier.interval, raw[i].vals, raw_start, raw_interval, e.scale, raw[i].scale);
+                    w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
+                }
+                _ => w.add_encoded(&e.name, e.scale, e.body),
             }
-            w.add_series(scratch, &e.name, e.scale, &cols.refs())?;
         }
     }
     for (i, rs) in raw.iter().enumerate() {
@@ -1098,5 +1115,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_seal_copies_series_it_adds_nothing_to_verbatim() {
+        // three series in the day's chunk; the next hour has data for "a"
+        // only, nothing at all for "c" and no "b": "b" and "c" are copied
+        // as they were, and the file is byte for byte what decoding and
+        // encoding every series again (as seals did before) writes
+        let root = TmpDir::new("verbatim");
+        let root = &root.0;
+        let mut s = Scratch::new();
+        let tier = Tiers::default().m1;
+        let day: i64 = 1_796_515_200;
+        let mut rng = codec::Rng(3);
+        let mut r = || (0..3600).map(|_| rng.range(-1000, 1000)).collect::<Vec<i64>>();
+        let (a, b, c) = (r(), r(), r());
+        let first = [RawSeries { name: "a", scale: 1, vals: &a }, RawSeries { name: "b", scale: 10, vals: &b }, RawSeries { name: "c", scale: 1, vals: &c }];
+        rollup_into(&mut s, root, &tier, day, 1, &first).unwrap();
+        let dir = tier_dir(root, tier.name);
+        let before = read_chunk(&dir, day).unwrap();
+        let a2 = r();
+        let none = vec![MISSING; 3600];
+        rollup_into(&mut s, root, &tier, day + 3600, 1, &[RawSeries { name: "a", scale: 1, vals: &a2 }, RawSeries { name: "c", scale: 1, vals: &none }])
+            .unwrap();
+        let after = read_chunk(&dir, day).unwrap();
+        let entries = |d: &[u8]| {
+            let mut cr = ChunkReader::open(d).unwrap();
+            let mut v = Vec::new();
+            while let Some(e) = cr.next_entry().unwrap() {
+                v.push((e.name.into_owned(), e.scale, e.body.to_vec()));
+            }
+            v
+        };
+        let (old, new) = (entries(&before), entries(&after));
+        assert_eq!(new.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
+        assert_ne!(old[0], new[0], "a took the new hour");
+        assert_eq!((&old[1], &old[2]), (&new[1], &new[2]), "b and c copied as they were");
+        let mut w = ChunkWriter::new(Kind::Rollup, day, tier.interval, tier.slots());
+        let mut cr = ChunkReader::open(&after).unwrap();
+        let mut cols = Cols::new(tier.slots() as usize);
+        while let Some(e) = cr.next_entry().unwrap() {
+            decode_entry(&e, &mut cols.buf, cols.slots, &mut Vec::new()).unwrap();
+            w.add_series(&mut s, &e.name, e.scale, &cols.refs()).unwrap();
+        }
+        assert!(w.finish() == after, "the same bytes as encoding every series again");
     }
 }
