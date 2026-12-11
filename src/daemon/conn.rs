@@ -9,6 +9,12 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 
 pub(super) const MAX_CLIENTS: usize = 64;
+/// Unauthenticated TCP connections one source (an IPv4 address, an IPv6
+/// /64) may hold at once; another from it replaces its own oldest. Without
+/// this, one host connecting in a loop pushed everyone else's handshake out
+/// of the slots (the oldest pending connection makes room) before it could
+/// finish, so no new client could authenticate.
+pub(super) const MAX_PENDING_PER_SOURCE: usize = 8;
 /// A client whose unread output passes this is dropped (cannot happen to a
 /// client that sends requests: see `MAX_OUT`; a stalled subscriber is
 /// dropped at `MAX_OUT`).
@@ -287,6 +293,29 @@ pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool,
     Ok(())
 }
 
+/// Serve a new connection from `peer` (TCP) and put it behind the auth
+/// gate. A source at its `MAX_PENDING_PER_SOURCE` loses its oldest
+/// unauthenticated connection first.
+pub(super) fn add_peer(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, peer: Option<IpAddr>, mode: Mode, now: u64) -> Result<(), &'static str> {
+    if tcp
+        && mode == Mode::Required
+        && let Some(ip) = peer
+    {
+        let key = auth::source_key(ip);
+        let mine = || clients.iter().enumerate().filter(|(_, c)| !c.dead && c.gate != Gate::Open && c.peer.map(auth::source_key) == Some(key));
+        if mine().count() >= MAX_PENDING_PER_SOURCE
+            && let Some((i, _)) = mine().min_by_key(|(_, c)| c.born_ns)
+        {
+            clients[i].dead = true;
+        }
+    }
+    add_client(clients, s, tcp, now)?;
+    let c = clients.last_mut().expect("just added");
+    c.peer = peer;
+    c.admit(mode);
+    Ok(())
+}
+
 /// Close clients that have not subscribed and have been idle for `IDLE_NS`
 /// (no request, no output taken): idle or half-open connections must not
 /// hold the 64 slots.
@@ -360,11 +389,7 @@ impl Daemon<'_> {
             let Ok((s, peer)) = self.listeners[li].accept() else { return };
             let tcp = matches!(self.listeners[li], Listener::Tcp(_));
             // refused: dropping the stream closes the connection
-            if add_client(&mut self.clients, s, tcp, sys::mono_ns()).is_ok() {
-                let c = self.clients.last_mut().expect("just added");
-                c.peer = peer;
-                c.admit(self.mode);
-            }
+            let _ = add_peer(&mut self.clients, s, tcp, peer, self.mode, sys::mono_ns());
         }
     }
 

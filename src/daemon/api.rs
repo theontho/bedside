@@ -299,7 +299,7 @@ impl Daemon<'_> {
 mod tests {
     use super::*;
     use crate::codec::Put;
-    use crate::daemon::conn::{AUTH_DEADLINE_NS, Client, MAX_CLIENTS, PREAUTH_REQ, add_client, sweep_idle};
+    use crate::daemon::conn::{AUTH_DEADLINE_NS, Client, MAX_CLIENTS, MAX_PENDING_PER_SOURCE, PREAUTH_REQ, add_client, add_peer, sweep_idle};
     use crate::daemon::tests::*;
     use crate::sys::AsRawFd;
     use std::io::{Read, Write};
@@ -675,6 +675,50 @@ mod tests {
         assert!(Daemon::new(&cfg).is_err());
         cfg.auth = "off".into();
         assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off);
+    }
+
+    /// Regression: a host that connected in a loop and never authenticated
+    /// evicted every other client's pending handshake (the oldest pending
+    /// connection makes room), so over a link slower than its loop nobody
+    /// could authenticate (measured: 0 of 10 with a 200 ms handshake against
+    /// ~1000 connects/s). Now it only replaces its own connections.
+    #[test]
+    fn one_source_cannot_push_other_handshakes_out() {
+        let (_root, cfg) = auth_daemon("dauthflood", "required");
+        let mut d = test_daemon(&cfg);
+        let mode = d.mode;
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let (mut legit, b) = pair_stream();
+        add_peer(&mut d.clients, b, true, ip("100.64.0.60"), mode, 1).unwrap();
+        // an authenticated client that is idle
+        let (_idle, b) = pair_stream();
+        add_peer(&mut d.clients, b, true, ip("100.64.0.61"), mode, 2).unwrap();
+        d.clients[1].gate = Gate::Open;
+        for k in 0..500u64 {
+            // the far ends close at once; the daemon's side stays pending
+            let (_far, b) = pair_stream();
+            add_peer(&mut d.clients, b, true, ip("100.64.0.66"), mode, 10 + k).unwrap();
+            // a whole IPv6 /64 is one source
+            let (_far, b) = pair_stream();
+            add_peer(&mut d.clients, b, true, ip(&format!("fd7a:115c:a1e0:7::{k:x}")), mode, 10 + k).unwrap();
+        }
+        d.clients.retain(|c| !c.dead);
+        let from = |s: &str| d.clients.iter().filter(|c| c.peer.map(auth::source_key) == ip(s).map(auth::source_key)).count();
+        assert_eq!(from("100.64.0.66"), MAX_PENDING_PER_SOURCE);
+        assert_eq!(from("fd7a:115c:a1e0:7::1"), MAX_PENDING_PER_SOURCE);
+        assert!(d.clients[1].gate == Gate::Open && d.clients[1].born_ns == 2, "the authenticated client stays");
+        // the first client still finishes its handshake
+        assert_eq!(d.clients[0].born_ns, 1);
+        let (_, n) = hello(&mut d, 0, &mut legit);
+        let (ty, _) = roundtrip(&mut d, 0, &mut legit, &response("laptop", &auth::mac(&SECRET, &n.unwrap())));
+        assert_eq!(ty, auth::resp::OK);
+        // auth off, or the Unix socket: no pending clients, no per-source limit
+        let mut clients = Vec::new();
+        for k in 0..20 {
+            let (_far, b) = pair_stream();
+            add_peer(&mut clients, b, true, ip("100.64.0.66"), Mode::Off, k).unwrap();
+        }
+        assert_eq!(clients.len(), 20);
     }
 
     /// A handshake that never finishes does not hold a slot.
