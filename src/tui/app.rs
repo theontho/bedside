@@ -1,0 +1,527 @@
+//! The main loop, `--dump` and `main`.
+
+use super::*;
+
+/// `--dump WxH`: None when it is not two numbers or larger than a terminal
+/// (over 900 columns or 1000 rows).
+pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
+    let (w, h) = spec.split_once('x')?;
+    let (w, h): (usize, usize) = (w.parse().ok()?, h.parse().ok()?);
+    if w > 900 || h > 1000 {
+        return None;
+    }
+    Some((w, h))
+}
+
+/// poll(2) over `fds`; negative fds are skipped by the kernel.
+pub(super) fn poll_fds(fds: &mut [crate::sys::PollFd], timeout_ms: i32) {
+    crate::sys::poll(fds, timeout_ms);
+}
+
+fn pfd(fd: crate::sys::RawFd) -> crate::sys::PollFd {
+    crate::sys::pollfd(fd, crate::sys::POLLIN)
+}
+
+impl App<'_> {
+    fn run(&mut self) -> io::Result<()> {
+        let mut t = term::Term::default();
+        t.mouse = self.mouse;
+        // a first guess at light or dark until the terminal answers
+        if let Some(light) = std::env::var("COLORFGBG").ok().and_then(|v| btheme::colorfgbg_light(&v)) {
+            btheme::set_light(light);
+        }
+        if btheme::is_auto()
+            && let Some(light) = os_light()
+        {
+            self.st.os_scheme = true;
+            btheme::set_light(light);
+        }
+        t.enter();
+        self.st.tty = true;
+        term::set_active(Some(&t));
+        let r = self.run_loop(&t);
+        term::set_active(None);
+        t.leave();
+        r
+    }
+
+    fn run_loop(&mut self, t: &term::Term) -> io::Result<()> {
+        let (wake_r, wake_w) = LocalStream::pair()?;
+        wake_r.set_nonblocking(true)?;
+        wake_w.set_nonblocking(true)?;
+        term::install_signals(wake_w.as_raw_fd());
+        self.wake = wake_w.try_clone().ok();
+        self.connect_host();
+        let mut next_local_ns = sys::mono_ns() + 300_000_000;
+        let mut dirty = true;
+        let mut last_draw_ns = 0u64;
+        // a live sample held back by the update_ms limit, drawn at this time
+        let mut held_ns = 0u64;
+        let mut last_age_s = 0;
+        let mut stdout = io::stdout();
+        let mut kb = [0u8; input::READ_MAX];
+        let mut pfds: Vec<crate::sys::PollFd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
+        let mut next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
+        let mut next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
+        while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
+            // follow_btop: a theme switch (Omarchy's) or an edit to btop.conf
+            if sys::mono_ns() >= next_btop_poll_ns {
+                next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
+                if btheme::poll_btop() {
+                    self.st.sync_btop_opts();
+                    dirty = true;
+                }
+            }
+            // auto theme: ask a terminal that answered before again now and
+            // then, since not every one reports a change by itself
+            if sys::mono_ns() >= next_bg_query_ns {
+                next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
+                if btheme::is_auto() && (self.st.bg_known || self.st.scheme_reports) {
+                    let _ = stdout.write_all(term::BG_QUERY.as_bytes());
+                    let _ = stdout.flush();
+                }
+                if btheme::is_auto()
+                    && self.st.os_scheme
+                    && !self.st.bg_known
+                    && let Some(light) = os_light()
+                {
+                    dirty |= btheme::set_light(light);
+                }
+            }
+            let (w, h) = t.size();
+            if w != self.scr.w || h != self.scr.h {
+                self.scr.resize(w, h);
+                dirty = true;
+                if self.st.mode != Mode::Live {
+                    self.st.z_dirty = true;
+                }
+            }
+            // after the history fill-in: its answer is the next result frame
+            if self.st.mode != Mode::Live && self.st.prefill.is_none() && (self.st.z_dirty || sys::mono_ns() - self.st.z_last_ns > 30_000_000_000) {
+                self.st.refresh_zoom(graph_width(self.scr.w), self.scr.w);
+            }
+            if !self.st.have_data && self.st.conn.is_some() && !self.st.slow_painted && sys::mono_ns().saturating_sub(self.st.connect_ns) > 10_000_000_000 {
+                self.st.slow_painted = true; // "still waiting for data from …"
+                dirty = true;
+            }
+            if (self.st.cached_at != 0 || self.st.jobs.cached_at != 0 || self.st.agents.cached_at != 0 || self.st.show_fleet) && sys::now() != last_age_s {
+                last_age_s = sys::now(); // the "cached Ns ago" label ticks
+                dirty = true;
+            }
+            if term::REDRAW_ALL.swap(false, Ordering::Relaxed) {
+                // back from ^Z: the terminal was in another state meanwhile
+                self.scr.invalidate();
+                dirty = true;
+            }
+            if dirty {
+                self.st.draw(&mut self.scr);
+                // drawn either way: the drawing decides what is asked for below
+                if !self.st.settling() {
+                    self.bytes_out += self.scr.flush(&mut stdout) as u64;
+                    self.frames += 1;
+                    last_draw_ns = sys::mono_ns();
+                    held_ns = 0;
+                }
+                dirty = false;
+            }
+            // ask for what the frame just drawn shows (the drawing decides
+            // which boxes are on screen) before waiting: right after connecting
+            // the daemon's cached process scan and sensors then arrive at
+            // once instead of after the next live sample, up to a second later
+            if self.st.show_jobs
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                let groups = self.st.info.get("job_groups") == Some("1");
+                self.st.jobs.maybe_request(cn, groups);
+            }
+            if self.st.show_agents
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                self.st.agents.maybe_request(cn);
+            }
+            if !self.st.show_jobs
+                && !self.st.show_agents
+                && !self.st.show_fleet
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                let eff_s = if btheme::opts().update_ms > 0 { self.st.interval_s.max((btheme::opts().update_ms / 1000).max(1)) } else { self.st.interval_s };
+                self.st.pv.maybe_request(cn, &self.st.info, eff_s);
+            }
+            // stdin, wake pipe, the main connection (fd -1 when there is
+            // none: poll skips it), then the fleet view's connections
+            pfds.clear();
+            pfds.push(pfd(term::input_fd()));
+            pfds.push(pfd(wake_r.as_raw_fd()));
+            pfds.push(pfd(self.st.conn.as_ref().map_or(-1, Conn::fd)));
+            let mut timeout: i32 = 1000;
+            let sub = self.st.fleet_sub();
+            if let Some(f) = self.st.fleet.as_mut() {
+                f.set_sub(sub);
+                f.fds(&mut pfds);
+                timeout = timeout.min(f.timeout_ms());
+            }
+            if self.st.local.is_some() {
+                let now = sys::mono_ns();
+                timeout = if next_local_ns > now { ((next_local_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
+            }
+            if self.st.reconnect_at_ns != 0 {
+                let now = sys::mono_ns();
+                let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
+                timeout = timeout.min(until);
+            }
+            if held_ns != 0 {
+                timeout = timeout.min((held_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+            }
+            if self.st.settle_until_ns != 0 {
+                timeout = timeout.min((self.st.settle_until_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+            }
+            // a held lone ESC is a typed Escape once no sequence follows:
+            // wake for it instead of waiting for the next key
+            if self.st.key_pend.len() == 1 {
+                let left = (self.st.key_pend_ns + input::ESC_JOIN_NS).saturating_sub(sys::mono_ns());
+                timeout = timeout.min((left / 1_000_000) as i32 + 1);
+            }
+            poll_fds(&mut pfds, timeout);
+            if self.finish_connect() {
+                dirty = true;
+            }
+            if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > self.st.prefill_ns) {
+                self.st.end_prefill();
+                dirty = true;
+            }
+            if self.st.take_lone_esc() {
+                dirty = true;
+            }
+            if held_ns != 0 && sys::mono_ns() >= held_ns {
+                dirty = true;
+            }
+            // held back after a switch: show what there is once the wait ends
+            if self.st.settle_until_ns != 0 && sys::mono_ns() >= self.st.settle_until_ns {
+                dirty = true;
+            }
+            let rev = |i: usize| pfds[i].revents;
+            // the terminal went away (hangup, closed or invalid fd): leave
+            // instead of spinning on a poll that returns at once
+            if rev(0) & (crate::sys::POLLHUP | crate::sys::POLLERR | crate::sys::POLLNVAL) != 0 && rev(0) & crate::sys::POLLIN == 0 {
+                break;
+            }
+            if rev(0) & crate::sys::POLLIN != 0 {
+                let n = term::read_fd(term::input_fd(), &mut kb);
+                if n < 0 && matches!(io::Error::last_os_error().kind(), io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock) {
+                    continue; // ^Z and back, a resize
+                }
+                if n <= 0 {
+                    break;
+                }
+                dirty |= self.st.on_keys(&kb[..n as usize]);
+                if std::mem::take(&mut self.st.want_connect) {
+                    self.connect_host();
+                }
+            }
+            if rev(1) & crate::sys::POLLIN != 0 {
+                let _ = io::Read::read(&mut &wake_r, &mut kb);
+                dirty = true;
+            }
+            let net = rev(2);
+            let show_fleet = self.st.show_fleet;
+            if let Some(f) = self.st.fleet.as_mut() {
+                if f.handle(&pfds[3..]) && show_fleet {
+                    dirty = true;
+                }
+                if f.tick() && show_fleet {
+                    dirty = true;
+                }
+            }
+            if net & (crate::sys::POLLIN | crate::sys::POLLHUP) != 0
+                && let Some(cn) = self.st.conn.as_mut()
+            {
+                // timeout/interrupt: nothing new yet, the liveness check decides
+                let mut closed = false;
+                let mut at_once = false;
+                match cn.fill(0) {
+                    Ok(true) => {
+                        self.st.last_frame_ns = sys::mono_ns();
+                        at_once = self.st.drain_frames();
+                    }
+                    Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => {
+                        self.st.conn_lost("closed");
+                        closed = true;
+                    }
+                    Err(_) => {}
+                }
+                let min_ns = btheme::opts().update_ms as u64 * 1_000_000;
+                if closed || at_once || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
+                    dirty = true;
+                } else {
+                    // a live sample inside the limit: draw it when the limit
+                    // ends, not at the next sample (which would skip a beat)
+                    held_ns = last_draw_ns + min_ns;
+                }
+            }
+            // a connection that silently died (network change, sleep) sends
+            // nothing: live frames arrive every interval, so give up after 3
+            // intervals or 10 s, whichever is longer
+            if self.st.conn.is_some() {
+                let quiet = (3 * self.st.interval_s as u64 * 1_000_000_000).max(10_000_000_000);
+                if sys::mono_ns().saturating_sub(self.st.last_frame_ns) > quiet {
+                    self.st.conn_lost("went silent");
+                    dirty = true;
+                }
+            }
+            if self.st.reconnect_at_ns != 0 && sys::mono_ns() >= self.st.reconnect_at_ns {
+                self.st.reconnect_at_ns = 0;
+                self.connect_host();
+                dirty = true;
+            }
+            if self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
+                self.st.local_sample();
+                let step_ns =
+                    if btheme::opts().update_ms > 0 { btheme::opts().update_ms as u64 * 1_000_000 } else { self.st.interval_s as u64 * 1_000_000_000 };
+                next_local_ns = sys::mono_ns() + step_ns;
+                dirty = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Render one frame as text (tests and screenshots).
+    fn dump(&mut self, spec: &str, ansi: bool, keys: Option<&[u8]>, scroll: usize) -> io::Result<()> {
+        let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
+        self.scr.resize(w, h);
+        let st = &mut self.st;
+        if st.show_fleet {
+            // one live frame from every host, at most 3 s, then the agents or
+            // jobs shown, at most 3 s more
+            let sub = st.fleet_sub();
+            if let Some(f) = st.fleet.as_mut() {
+                f.gather(3000);
+                if sub != fleet::Sub::Cards {
+                    f.gather_sub(sub, 3000);
+                }
+            }
+        } else {
+            let n0 = st.live_n;
+            st.connect_host();
+            // gather 2 samples, at most 2.5 s; the jobs and agents views
+            // take the whole time (their answers and totals come later)
+            let until = sys::mono_ns() + 2_500_000_000;
+            let lists = st.show_jobs || st.show_agents;
+            while sys::mono_ns() < until && !(st.live_n - n0 >= 2 && !lists) {
+                if st.local.is_some() {
+                    st.local_sample();
+                    if st.live_n - n0 < 2 || lists {
+                        std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
+                    }
+                } else if let Some(cn) = st.conn.as_mut() {
+                    if st.show_jobs {
+                        st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"));
+                    }
+                    if st.show_agents {
+                        st.agents.maybe_request(cn);
+                    }
+                    let gone = matches!(cn.fill(200), Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt));
+                    st.drain_frames();
+                    if gone {
+                        break;
+                    }
+                } else {
+                    // auth failed or no connection: nothing more comes
+                    break;
+                }
+            }
+        }
+        if st.mode != Mode::Live {
+            st.refresh_zoom(graph_width(w), w);
+            let t_end = sys::mono_ns() + 3_000_000_000;
+            while st.z.n == 0 && sys::mono_ns() < t_end {
+                let Some(cn) = st.conn.as_mut() else { break };
+                let _ = cn.fill(200);
+                st.drain_frames();
+            }
+        }
+        st.draw(&mut self.scr);
+        // --scroll N: card rows (fleet) or page rows (host view) scrolled
+        if scroll > 0 {
+            if st.show_fleet {
+                if let Some(f) = st.fleet.as_mut() {
+                    f.scroll = scroll;
+                }
+            } else {
+                st.vscroll = scroll;
+            }
+            st.draw(&mut self.scr);
+        }
+        // --keys: keys pressed before the screenshot (o, sort keys, arrows,
+        // mouse reports such as "\e[<65;10;5M" for a wheel step down)
+        if let Some(ks) = keys {
+            let mut i = 0;
+            while i < ks.len() {
+                let n = input::parse_key(&ks[i..]).1.max(1).min(ks.len() - i);
+                st.on_keys(&ks[i..i + n]);
+                if std::mem::take(&mut st.want_connect) {
+                    st.connect_host();
+                }
+                st.draw(&mut self.scr);
+                i += n;
+            }
+        }
+        // the process and sensors boxes ask once they are on screen
+        if !st.show_fleet && !st.show_jobs && !st.show_agents && (st.pv.want_procs || st.pv.want_sensors) {
+            if st.local.is_some() {
+                st.local_panels();
+                if st.pv.want_procs {
+                    std::thread::sleep(std::time::Duration::from_secs(1)); // a second scan: rates
+                    st.local_panels();
+                }
+            } else if let Some(cn) = st.conn.as_mut() {
+                st.pv.maybe_request(cn, &st.info, st.interval_s);
+                let t_end = sys::mono_ns() + 4_000_000_000;
+                loop {
+                    let pv = &st.pv;
+                    let waiting = (pv.want_procs && panels::supports_procs(&st.info) && (!pv.have_procs || pv.hdr.window == 0.0))
+                        || (pv.want_sensors && panels::supports_sensors(&st.info) && !pv.have_sensors);
+                    if !waiting || sys::mono_ns() >= t_end {
+                        break;
+                    }
+                    let Some(cn) = st.conn.as_mut() else { break };
+                    match cn.fill(200) {
+                        Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => break,
+                        _ => {}
+                    }
+                    st.drain_frames();
+                    let Some(cn) = st.conn.as_mut() else { break };
+                    st.pv.maybe_request(cn, &st.info, st.interval_s); // rates: a second answer
+                }
+            }
+            st.draw(&mut self.scr);
+        }
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        let mut line: Vec<u8> = Vec::with_capacity(w * 64);
+        for y in 0..h {
+            line.clear();
+            let mut cur: Option<Style> = None;
+            for c in &self.scr.back[y * w..(y + 1) * w] {
+                if c.ch == term::WIDE_TAIL {
+                    continue;
+                }
+                if ansi && cur != Some(c.st) {
+                    Screen::sgr(&mut line, c.st);
+                    cur = Some(c.st);
+                }
+                let mut tmp = [0u8; 4];
+                line.extend_from_slice(c.ch.encode_utf8(&mut tmp).as_bytes());
+            }
+            if ansi {
+                line.extend_from_slice(b"\x1b[0m");
+            } else {
+                while line.last() == Some(&b' ') {
+                    line.pop();
+                }
+            }
+            out.write_all(&line)?;
+            out.write_all(b"\n")?;
+        }
+        writeln!(out, "----")?;
+        out.flush()
+    }
+}
+
+/// macOS's appearance (light or dark) when bedside runs on this Mac, not
+/// over SSH: `defaults` prints "Dark" in dark mode and fails in light mode.
+fn os_light() -> Option<bool> {
+    if !cfg!(target_os = "macos") || std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return None;
+    }
+    os_dark().map(|dark| !dark)
+}
+
+/// What `defaults read -g AppleInterfaceStyle` reads, read in process:
+/// running `defaults` (asked every 5 s while the terminal does not report
+/// its colours) cost about 10 ms of CPU a time.
+#[cfg(target_os = "macos")]
+pub(super) fn os_dark() -> Option<bool> {
+    use crate::collect::darwin as d;
+    let key = d::cfstr("AppleInterfaceStyle");
+    // SAFETY: key is a CFString and the domain constants are CoreFoundation's;
+    // the result follows the Create rule (owned by Cf).
+    let v =
+        d::Cf::new(unsafe { d::CFPreferencesCopyValue(key.ptr(), d::kCFPreferencesAnyApplication, d::kCFPreferencesCurrentUser, d::kCFPreferencesAnyHost) });
+    Some(v.is_some_and(|v| d::to_string(v.ptr()).trim().eq_ignore_ascii_case("dark")))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn os_dark() -> Option<bool> {
+    None
+}
+
+/// How often the auto theme re-asks the terminal for its colour scheme.
+const BG_QUERY_NS: u64 = 5_000_000_000;
+
+/// How often `follow_btop` looks at btop's config and theme for changes.
+const BTOP_POLL_NS: u64 = 2_000_000_000;
+
+/// Zoom levels `--zoom` accepts (0 = live .. 4 = 1 month).
+pub const ZOOM_LEVELS: usize = Mode::ALL.len();
+
+pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) -> io::Result<()> {
+    term::set_truecolor(dump.as_ref().is_some_and(|d| d.ansi) || term::detect_truecolor());
+    btheme::apply_config(cfg.btop_opts, cfg.btop_text.clone(), &cfg.theme_entries);
+    let mut st = State::new(cfg);
+    if dump.is_none() && !cfg.config_path.as_os_str().is_empty() {
+        st.persist_cfg = Some(cfg.config_path.clone());
+    }
+    // from the resolved options: btop.conf's when following it
+    st.sync_btop_opts();
+    set_privacy(opts.privacy);
+    if let Some(s) = &opts.style {
+        st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
+    }
+    st.hosts.push(Host { name: "local".into(), addr: cfg.socket.clone(), token: String::new() });
+    // a hosts entry for this machine (its tailnet address) would be a second
+    // tab of the same host: the local socket already is it
+    let mut self_name = None;
+    for h in &cfg.hosts {
+        if sys::is_local_addr(&h.addr) {
+            self_name = Some(h.name.as_str());
+            continue;
+        }
+        st.hosts.push(h.clone());
+    }
+    if let Some(h) = host
+        && self_name != Some(h)
+    {
+        match st.hosts.iter().position(|x| x.name == h) {
+            Some(i) => st.host_i = i,
+            None => {
+                st.hosts.push(Host { name: h.into(), addr: h.into(), token: String::new() });
+                st.host_i = st.hosts.len() - 1;
+            }
+        }
+    }
+    if opts.fleet {
+        st.toggle_fleet();
+    }
+    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse, opening: None, wake: None };
+    if let Some(d) = dump {
+        if d.zoom > 0 {
+            app.st.mode = Mode::ALL[(d.zoom as usize).min(4)];
+        }
+        app.st.show_jobs = d.jobs;
+        app.st.show_agents = d.agents && !d.jobs;
+        return app.dump(&d.spec, d.ansi, d.keys.as_deref(), d.scroll);
+    }
+    let t0 = sys::mono_ns();
+    app.run()?;
+    if sys::getenv("BEDSIDE_STATS").is_some() {
+        let (cpu_us, rss_kib) = crate::sys::rusage();
+        let wall_s = (sys::mono_ns() - t0) as f64 / 1e9;
+        eprintln!(
+            "tui: {wall_s:.1}s wall, {} ms CPU ({:.3}% of a core), max RSS {rss_kib} KiB, {} frames, {} bytes out",
+            cpu_us / 1000,
+            cpu_us as f64 / 1e4 / wall_s,
+            app.frames,
+            app.bytes_out
+        );
+    }
+    Ok(())
+}
