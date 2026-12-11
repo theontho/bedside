@@ -31,6 +31,12 @@ pub(super) const AUTH_DEADLINE_NS: u64 = 10_000_000_000;
 /// and dropped (so the close does not reset the connection and lose the
 /// frame) for at most this long.
 const LINGER_NS: u64 = 2_000_000_000;
+/// Reads of one client per poll round (each at most 16 KiB, or the rest of
+/// one request). A client that sent small requests as fast as it read the
+/// answers kept the loop to itself (it stops only when a read leaves the
+/// same partial frame as before, and 16 KiB reads of 5-byte requests never
+/// do): other clients waited 0.4-2 s and the sampling tick ran late.
+const READS_PER_TURN: usize = 64;
 /// Pending-connection queue of each listener. std listens with 128; a
 /// short queue matters when the daemon stalls (a
 /// SIGSTOP, a starved process): once it is full, connects are refused at
@@ -448,9 +454,15 @@ impl Daemon<'_> {
         self.pending_listen = still;
     }
 
+    /// Read and answer what client `i` sent, for at most `READS_PER_TURN`
+    /// reads: a client that keeps sending is served again at the next poll
+    /// round, after the other clients and the sampling tick.
     pub(super) fn read_client(&mut self, i: usize) {
         let mut rbuf = std::mem::take(&mut self.read_buf);
-        while !self.clients[i].dead {
+        for _ in 0..READS_PER_TURN {
+            if self.clients[i].dead {
+                break;
+            }
             let before = self.clients[i].unanswered().len();
             self.clients[i].read_input(&mut rbuf);
             self.answer(i);
@@ -603,6 +615,60 @@ mod tests {
         }
         assert_eq!(types, want);
         assert!(got.is_empty());
+    }
+
+    /// Regression: a client that keeps sending small requests and reading
+    /// the answers held `read_client` for as long as it kept sending (see
+    /// `READS_PER_TURN`). Over TCP, so reads take 16 KiB at a time.
+    #[test]
+    fn a_client_that_keeps_sending_yields_after_a_turn() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let (_root, cfg) = test_cfg("dturn");
+        let mut d = test_daemon(&cfg);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (srv, _) = l.accept().unwrap();
+        srv.set_nonblocking(true).unwrap();
+        d.clients.push(Client::new(proto::Stream::Tcp(srv), true, sys::mono_ns()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (w, r) = (c.try_clone().unwrap(), c);
+        let (s1, s2) = (stop.clone(), stop.clone());
+        let writer = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            for _ in 0..4000 {
+                proto::simple(&mut b, b'z');
+            }
+            // bounded, so the old code (which looped until the input
+            // stopped) fails rather than hangs
+            let t = std::time::Instant::now();
+            while !s1.load(Relaxed) && t.elapsed().as_secs() < 3 {
+                if (&w).write_all(&b).is_err() {
+                    break;
+                }
+            }
+        });
+        let reader = std::thread::spawn(move || {
+            r.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+            let mut buf = vec![0u8; 1 << 16];
+            while !s2.load(Relaxed) {
+                let _ = (&r).read(&mut buf);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let t0 = std::time::Instant::now();
+        let mut longest = std::time::Duration::ZERO;
+        let mut turns = 0;
+        while t0.elapsed().as_millis() < 500 {
+            let t = std::time::Instant::now();
+            d.read_client(0);
+            longest = longest.max(t.elapsed());
+            turns += 1;
+        }
+        stop.store(true, Relaxed);
+        d.clients.clear();
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert!(turns > 10 && longest.as_millis() < 200, "{turns} turns, the longest {longest:?}");
     }
 
     /// Regression: a client pipelining large
