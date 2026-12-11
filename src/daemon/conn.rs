@@ -209,8 +209,10 @@ impl Client {
     /// over `MAX_OUT` nothing is read (back-pressure).
     pub(super) fn read_input(&mut self, buf: &mut [u8]) {
         if self.closing {
-            // drop whatever else it sent; EOF ends it
-            loop {
+            // drop whatever else it sent; EOF ends it. Bounded like other
+            // reads: a client that keeps streaming is drained a turn at a
+            // time until the linger deadline closes it.
+            for _ in 0..READS_PER_TURN {
                 match self.stream.read(buf) {
                     Ok(0) => {
                         self.dead = true;
@@ -225,6 +227,7 @@ impl Client {
                     }
                 }
             }
+            return;
         }
         if self.in_pos > 0 {
             self.inbuf.drain(..self.in_pos);
