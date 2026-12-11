@@ -4,13 +4,16 @@
 //! user manager (`agent-coord-<lease>-<pid>.scope` and the leases'
 //! `run_unit`/`unit` services), map them to lease id, label and requester
 //! from agent-coord's state.json (read-only), and sample cpu.stat,
-//! memory.current/peak, io.stat, pressure and NVML per-process VRAM/SM.
+//! memory.current/peak, io.stat, pressure and per-process GPU use: NVML
+//! VRAM/SM on NVIDIA, DRM fdinfo engine time and VRAM on other drivers
+//! (see jobgpu.rs).
 //!
 //! macOS (no cgroups), every 2 s: read state.json when it changed, take one
 //! process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's
 //! process tree from its `pid`, summing proc_pid_rusage: CPU time (own plus
-//! reaped children), phys_footprint, disk bytes and ri_energy_nj. Pressure and
-//! GPU fields are unavailable there (null in the JSON, series absent).
+//! reaped children), phys_footprint, disk bytes and ri_energy_nj, plus GPU
+//! time from the Apple GPU's user clients (jobgpu.rs). Pressure and VRAM are
+//! unavailable there (null in the JSON, series absent).
 //!
 //! Series go to jobs/<day>.vjs in 5-minute blocks; a summary line goes to
 //! jobs/<YYYY-MM>.jsonl when the job ends. See docs/FORMAT.md ("Job files").
@@ -129,6 +132,16 @@ struct Job {
     vram_now: u64,
     sm_now: f64,
     sm_seen: bool,
+    /// mono ns of the job's previous per-process GPU scan, or of its
+    /// discovery when the tracker was already running (GPU time of clients
+    /// seen first counts from then); 0: baseline at the first scan
+    gpu_scan_ns: u64,
+    /// a per-process GPU scan covered the job (macOS: GPU fields not null)
+    gpu_read: bool,
+    /// the previous DRM/AGX scan found a GPU client of the job
+    gpu_had: bool,
+    /// macOS: measured energy of this tick (J), for the w series
+    tick_e_j: f64,
     cpu_delta_us: f64,
     // current block
     block_start: i64,
@@ -185,6 +198,10 @@ impl Job {
             vram_now: 0,
             sm_now: 0.0,
             sm_seen: false,
+            gpu_scan_ns: 0,
+            gpu_read: false,
+            gpu_had: false,
+            tick_e_j: 0.0,
             cpu_delta_us: 0.0,
             block_start: 0,
             block: Box::new([[i32::MIN; BLOCK_SLOTS]; NS]),
@@ -332,7 +349,8 @@ pub struct AgentLink {
     pub session: String,
 }
 
-const PROF_NAMES: [&str; 8] = ["leases", "discover", "cgroups", "nvml", "files", "other", "nv.procs", "nv.util"];
+const NPROF: usize = 10;
+const PROF_NAMES: [&str; NPROF] = ["leases", "discover", "cgroups", "gpu", "files", "other", "nv.procs", "nv.util", "drm", "agx"];
 
 pub struct Tracker {
     agent_coord_dir: PathBuf,
@@ -363,14 +381,24 @@ pub struct Tracker {
     putil_buf: Vec<crate::collect::nvml::ProcessUtil>,
     #[cfg(target_os = "linux")]
     gpu_pid_map: Vec<(u32, Option<usize>)>,
-    prof_ns: [u64; 8],
+    /// DRM fdinfo scanner (hosts with a non-NVIDIA DRM device)
+    #[cfg(target_os = "linux")]
+    drm: Option<crate::jobgpu::DrmScan>,
+    #[cfg(target_os = "linux")]
+    pid_buf: Vec<u8>,
+    /// Apple GPU user clients
+    #[cfg(target_os = "macos")]
+    agx: Option<crate::jobgpu::AgxScan>,
+    prof_ns: [u64; NPROF],
+    /// a tick has run: jobs found from now on started under this tracker
+    ticked: bool,
     shut: bool,
     // macOS process trees
     table: ProcTable,
     reader: RusageReader,
 }
 
-fn mark(prof: &mut [u64; 8], slot: usize, t: &mut u64) {
+fn mark(prof: &mut [u64; NPROF], slot: usize, t: &mut u64) {
     let n = sys::thread_cpu_ns();
     prof[slot] += n.saturating_sub(*t);
     *t = n;
@@ -407,7 +435,14 @@ impl Tracker {
             putil_buf: vec![Default::default(); 256],
             #[cfg(target_os = "linux")]
             gpu_pid_map: Vec::new(),
-            prof_ns: [0; 8],
+            #[cfg(target_os = "linux")]
+            drm: crate::jobgpu::has_drm().then(crate::jobgpu::DrmScan::new),
+            #[cfg(target_os = "linux")]
+            pid_buf: Vec::new(),
+            #[cfg(target_os = "macos")]
+            agx: crate::jobgpu::AgxScan::new(),
+            prof_ns: [0; NPROF],
+            ticked: false,
             shut: false,
             table: ProcTable::default(),
             reader: RusageReader::new(),
@@ -534,6 +569,9 @@ impl Tracker {
             return;
         }
         let mut j = Job::new(lease, unit, now);
+        if self.ticked {
+            j.gpu_scan_ns = sys::mono_ns();
+        }
         j.open_files(cdir);
         self.restore(&mut j);
         self.jobs.push(j);
@@ -559,11 +597,14 @@ impl Tracker {
         }
         let mut pt = sys::thread_cpu_ns();
         if sys::IS_MACOS {
+            let gpu_j: f64 = self.acc_gpu_j.iter().sum();
             self.acc_busy_us = 0.0;
             self.acc_pkg_j = 0.0;
             self.acc_pkg_known = false;
             self.acc_gpu_j = [0.0; crate::collect::MAX_GPUS];
             self.tick_trees(now, &mut pt);
+            self.gpu_trees(now, gpu_j);
+            mark(&mut self.prof_ns, 3, &mut pt);
             self.end_tick(now, &mut pt);
             return;
         }
@@ -624,6 +665,7 @@ impl Tracker {
 
     /// Drop finished jobs (summary line), persist and apply retention.
     fn end_tick(&mut self, now: i64, pt: &mut u64) {
+        self.ticked = true;
         // finished jobs: cgroup (or process tree) gone
         let mut i = 0;
         while i < self.jobs.len() {
@@ -694,6 +736,9 @@ impl Tracker {
                 }
                 let l = l.clone();
                 let mut j = Job::new(l.clone(), &tree_unit(&l), now);
+                if self.ticked {
+                    j.gpu_scan_ns = sys::mono_ns();
+                }
                 j.tree = Some(Box::default());
                 j.tree_root = l.pid as i32;
                 self.restore(&mut j);
@@ -707,12 +752,15 @@ impl Tracker {
         mark(&mut self.prof_ns, 2, pt);
     }
 
-    /// Map NVML per-process VRAM and SM util to jobs via /proc/PID/cgroup.
-    /// NVML per-process queries cost ~1.5 ms each, so they run every 10 s and
-    /// the values are held in between (also skipped when no job is running).
+    /// Per-process GPU use of the jobs every GPU_EVERY s (values held in
+    /// between; nothing runs while no job is alive): NVML per-process VRAM and
+    /// SM util mapped to jobs via /proc/PID/cgroup (the queries cost ~1.5 ms
+    /// each), then DRM fdinfo of the jobs' own processes (other drivers).
     #[cfg(target_os = "linux")]
     fn sample_gpu(&mut self, col: &mut Collector, now: i64) {
-        let Some(nv) = col.nv.as_mut() else { return };
+        if col.nv.is_none() && self.drm.is_none() {
+            return;
+        }
         let any = self.jobs.iter().any(|j| j.alive);
         if any && now - self.last_gpu_query >= GPU_EVERY {
             self.last_gpu_query = now;
@@ -721,41 +769,83 @@ impl Tracker {
                 j.sm_now = 0.0;
                 j.sm_seen = false;
             }
-            self.gpu_pid_map.clear();
-            for d in 0..nv.n() {
-                let mut pt = sys::thread_cpu_ns();
-                let np = nv.processes(d, &mut self.procs_buf);
-                mark(&mut self.prof_ns, 6, &mut pt);
-                for p in &self.procs_buf[..np] {
-                    let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, p.pid) else { continue };
-                    if p.used_gpu_memory < (1 << 50) {
-                        self.jobs[ji].vram_now += p.used_gpu_memory;
+            if let Some(nv) = col.nv.as_mut() {
+                self.gpu_pid_map.clear();
+                for d in 0..nv.n() {
+                    let mut pt = sys::thread_cpu_ns();
+                    let np = nv.processes(d, &mut self.procs_buf);
+                    mark(&mut self.prof_ns, 6, &mut pt);
+                    for p in &self.procs_buf[..np] {
+                        let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, p.pid) else { continue };
+                        if p.used_gpu_memory < (1 << 50) {
+                            self.jobs[ji].vram_now += p.used_gpu_memory;
+                        }
                     }
-                }
-                mark(&mut self.prof_ns, 6, &mut pt);
-                let nu = nv.process_util(d, &mut self.putil_buf);
-                mark(&mut self.prof_ns, 7, &mut pt);
-                // several samples per pid are possible: average them per pid
-                let ps = &self.putil_buf[..nu];
-                for (k, u) in ps.iter().enumerate() {
-                    if ps[..k].iter().any(|e| e.pid == u.pid) {
-                        continue;
+                    mark(&mut self.prof_ns, 6, &mut pt);
+                    let nu = nv.process_util(d, &mut self.putil_buf);
+                    mark(&mut self.prof_ns, 7, &mut pt);
+                    // several samples per pid are possible: average them per pid
+                    let ps = &self.putil_buf[..nu];
+                    for (k, u) in ps.iter().enumerate() {
+                        if ps[..k].iter().any(|e| e.pid == u.pid) {
+                            continue;
+                        }
+                        let (mut sum, mut cnt) = (0.0, 0.0);
+                        for e in ps[k..].iter().filter(|e| e.pid == u.pid) {
+                            sum += e.sm_util as f64;
+                            cnt += 1.0;
+                        }
+                        let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, u.pid) else { continue };
+                        let j = &mut self.jobs[ji];
+                        j.sm_now += sum / cnt;
+                        j.sm_seen = true;
                     }
-                    let (mut sum, mut cnt) = (0.0, 0.0);
-                    for e in ps[k..].iter().filter(|e| e.pid == u.pid) {
-                        sum += e.sm_util as f64;
-                        cnt += 1.0;
-                    }
-                    let Some(ji) = cached_job_of_pid(&self.jobs, &mut self.gpu_pid_map, u.pid) else { continue };
-                    let j = &mut self.jobs[ji];
-                    j.sm_now += sum / cnt;
-                    j.sm_seen = true;
                 }
             }
+            self.sample_drm();
             for j in &mut self.jobs {
                 j.sm_now = j.sm_now.min(100.0);
             }
         }
+        self.accumulate_gpu();
+    }
+
+    /// DRM fdinfo of each live job's processes (its cgroup.procs).
+    #[cfg(target_os = "linux")]
+    fn sample_drm(&mut self) {
+        let Some(drm) = self.drm.as_mut() else { return };
+        let mut pt = sys::thread_cpu_ns();
+        let now_ns = sys::mono_ns();
+        drm.begin(now_ns);
+        let mut pids = Vec::new();
+        if self.pid_buf.is_empty() {
+            self.pid_buf = vec![0; 64 << 10];
+        }
+        for j in self.jobs.iter_mut().filter(|j| j.alive) {
+            pids.clear();
+            if let Some(f) = j.files[7].as_ref()
+                && let Some(b) = sys::pread_all(f, &mut self.pid_buf)
+            {
+                pids.extend(std::str::from_utf8(b).unwrap_or("").lines().filter_map(|l| l.trim().parse::<i32>().ok()));
+            }
+            let fresh = (j.gpu_scan_ns > 0).then_some(j.gpu_scan_ns);
+            let g = drm.job(&pids, fresh);
+            if let Some(g) = g {
+                j.vram_now = j.vram_now.saturating_add(g.vram);
+                j.sm_now += g.busy;
+                j.sm_seen = true;
+                backfill_gpu(j, g.busy, now_ns);
+            }
+            j.gpu_had = g.is_some();
+            j.gpu_scan_ns = now_ns;
+            j.gpu_read = true;
+        }
+        drm.end();
+        mark(&mut self.prof_ns, 8, &mut pt);
+    }
+
+    /// Peaks, averages and active time from the held GPU readings (every tick).
+    fn accumulate_gpu(&mut self) {
         for j in self.jobs.iter_mut().filter(|j| j.alive) {
             j.vram_peak = j.vram_peak.max(j.vram_now);
             if j.sm_seen {
@@ -769,7 +859,58 @@ impl Tracker {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn sample_gpu(&mut self, _col: &mut Collector, _now: i64) {
+    fn sample_gpu(&mut self, _col: &mut Collector, _now: i64) {}
+
+    /// macOS: GPU time of each job's process tree from the Apple GPU's user
+    /// clients (every GPU_EVERY s), the sm series, and the GPU energy of the
+    /// tick (`gpu_j`) split by each job's share of GPU time.
+    #[cfg(target_os = "macos")]
+    fn gpu_trees(&mut self, now: i64, gpu_j: f64) {
+        let Some(agx) = self.agx.as_mut() else { return };
+        if !self.jobs.iter().any(|j| j.alive) {
+            return;
+        }
+        if now - self.last_gpu_query >= GPU_EVERY {
+            self.last_gpu_query = now;
+            let mut pt = sys::thread_cpu_ns();
+            let now_ns = sys::mono_ns();
+            let jobs = &self.jobs;
+            agx.scan(now_ns, |pid| jobs.iter().position(|j| j.alive && j.tree.as_ref().is_some_and(|t| t.has(pid))));
+            for (ji, j) in self.jobs.iter_mut().enumerate() {
+                j.sm_now = 0.0;
+                j.sm_seen = false;
+                if !j.alive {
+                    continue;
+                }
+                let fresh = (j.gpu_scan_ns > 0).then_some(j.gpu_scan_ns);
+                let g = agx.job(ji, fresh);
+                if let Some(g) = g {
+                    j.sm_now = g.busy;
+                    j.sm_seen = true;
+                    backfill_gpu(j, g.busy, now_ns);
+                }
+                j.gpu_had = g.is_some();
+                j.gpu_scan_ns = now_ns;
+                j.gpu_read = true;
+            }
+            mark(&mut self.prof_ns, 9, &mut pt);
+        }
+        self.accumulate_gpu();
+        // GPU time shares of the whole GPU; scaled down if they add up past it
+        let total: f64 = self.jobs.iter().filter(|j| j.alive && j.sm_seen).map(|j| j.sm_now / 100.0).sum();
+        let scale = if total > 1.0 { 1.0 / total } else { 1.0 };
+        for j in self.jobs.iter_mut().filter(|j| j.alive && j.sm_seen) {
+            let eg = gpu_j * j.sm_now / 100.0 * scale;
+            j.e_gpu_j += eg;
+            self.files.record(j, now, s::SM, j.sm_now.round() as i64);
+            if eg > 0.0 {
+                self.files.record(j, now, s::W, ((j.tick_e_j + eg) / INTERVAL as f64 * 10.0).round() as i64);
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn gpu_trees(&mut self, _now: i64, _gpu_j: f64) {
         let _ = GPU_EVERY;
     }
 
@@ -958,13 +1099,31 @@ impl Tracker {
     }
 
     pub fn reset_profile(&mut self) {
-        self.prof_ns = [0; 8];
+        self.prof_ns = [0; NPROF];
     }
 }
 
 impl Drop for Tracker {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// A job's GPU clients appeared since its previous scan (or its discovery):
+/// their busy time was measured over the ticks since then, which held no
+/// reading. Count those ticks too, so a short job's GPU time is not cut by
+/// the scan phase. Not for NVML (instantaneous readings).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn backfill_gpu(j: &mut Job, busy: f64, now_ns: u64) {
+    if j.gpu_had || j.gpu_scan_ns == 0 {
+        return;
+    }
+    let ticks = now_ns.saturating_sub(j.gpu_scan_ns) / (INTERVAL as u64 * 1_000_000_000);
+    let extra = ticks.saturating_sub(1).min(GPU_EVERY as u64 / INTERVAL as u64);
+    j.sm_sum += busy * extra as f64;
+    j.sm_n += extra;
+    if busy > 0.0 {
+        j.gpu_active_s += (extra * INTERVAL as u64) as f64;
     }
 }
 
@@ -1112,12 +1271,14 @@ fn sample_tree(files: &mut Files, table: &ProcTable, reader: &mut RusageReader, 
     record_cpu(files, j, now, dt, CpuStat { usage_us: user_us + sys_us, user_us, system_us: sys_us });
     record_mem(files, j, now, mem);
     record_io(files, j, now, dt, [rd, wr]);
+    j.tick_e_j = 0.0;
     if has_e {
         if let Some(e0) = j.prev_e
             && dt > 0.0
         {
             let ej = e.saturating_sub(e0) as f64 / 1e9;
             j.e_cpu_j += ej;
+            j.tick_e_j = ej;
             files.record(j, now, s::W, (ej / dt * 10.0).round() as i64);
         }
         j.prev_e = Some(e);
@@ -1195,6 +1356,12 @@ fn find_in(list: &[Member], pid: i32, start_us: u64) -> Option<usize> {
 }
 
 impl Tree {
+    /// `pid` was a member at the last sample.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn has(&self, pid: i32) -> bool {
+        by_pid(&self.members, pid).is_some()
+    }
+
     /// Walk the tree of `root` in `procs` (sorted by ppid, then pid) and add
     /// what its members used since the last call. `read(pid)` gives a
     /// process's counters or None when it cannot be read. False: the root is
@@ -1578,9 +1745,17 @@ fn common_json(b: &mut String, j: &Job, now: i64) {
     kv(b, "io_r", format_args!("{}", j.io[0]));
     kv(b, "io_w", format_args!("{}", j.io[1]));
     if j.tree.is_some() {
-        // macOS process trees: no pressure, no per-process GPU
-        for k in ["psi_cpu_s", "psi_mem_s", "psi_io_s", "vram_peak", "sm_avg", "gpu_active_s"] {
+        // macOS process trees: no pressure, no VRAM; GPU time when the
+        // Apple GPU was read
+        for k in ["psi_cpu_s", "psi_mem_s", "psi_io_s", "vram_peak"] {
             kv(b, k, format_args!("null"));
+        }
+        if j.gpu_read {
+            kv(b, "sm_avg", format_args!("{:.1}", if j.sm_n > 0 { j.sm_sum / j.sm_n as f64 } else { 0.0 }));
+            kv(b, "gpu_active_s", format_args!("{:.0}", j.gpu_active_s));
+        } else {
+            kv(b, "sm_avg", format_args!("null"));
+            kv(b, "gpu_active_s", format_args!("null"));
         }
     } else {
         kv(b, "psi_cpu_s", format_args!("{:.1}", j.psi_us[0] as f64 / 1e6));
@@ -2193,5 +2368,31 @@ mod tests {
         let mut b = String::new();
         summary_json(&mut b, &j, 160);
         assert!(b.contains(r#""psi_cpu_s":null,"psi_mem_s":null,"psi_io_s":null,"vram_peak":null,"sm_avg":null,"gpu_active_s":null,"e_cpu_wh""#), "{b}");
+        // once the Apple GPU was read: busy figures, VRAM still null
+        j.gpu_read = true;
+        j.sm_sum = 150.0;
+        j.sm_n = 3;
+        j.gpu_active_s = 4.0;
+        b.clear();
+        summary_json(&mut b, &j, 160);
+        assert!(b.contains(r#""vram_peak":null,"sm_avg":50.0,"gpu_active_s":4,"e_cpu_wh""#), "{b}");
+    }
+
+    #[test]
+    fn gpu_backfill_counts_the_ticks_before_a_new_client() {
+        let s = 1_000_000_000u64;
+        let mut j = Job::new(Lease::default(), "agent-coord-L1-1.scope", 100);
+        // found at daemon start (no time base): no backfill
+        backfill_gpu(&mut j, 80.0, 10 * s);
+        assert_eq!((j.sm_n, j.gpu_active_s), (0, 0.0));
+        // clients new since the scan 10 s ago: 4 earlier ticks (this one is
+        // counted by accumulate_gpu)
+        j.gpu_scan_ns = 10 * s;
+        backfill_gpu(&mut j, 80.0, 20 * s);
+        assert_eq!((j.sm_n, j.sm_sum, j.gpu_active_s), (4, 320.0, 8.0));
+        // clients already seen at the previous scan: nothing to add
+        j.gpu_had = true;
+        backfill_gpu(&mut j, 80.0, 30 * s);
+        assert_eq!(j.sm_n, 4);
     }
 }
