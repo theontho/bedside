@@ -1,0 +1,17 @@
+port,pi_installed_bytes,pi_stripped_bytes,pi_shared_libs,pi_runtime_needed,third_party_deps
+zig,1567008,1567000,"libc",none,0
+rs,1381080,1381080,"libc, libm, libgcc_s",none,1 (libc crate)
+c,463024,463024,"libc, libm",none,0
+cpp,855576,855576,"libc, libm, libstdc++, libgcc_s",none,0
+odin,1853584,1739624,"libc, libm",none,0
+go,4615848,4615848,"libc",none (cgo for NVML),0
+nim,1315624,1315624,"libc, libm",none,0
+swift,7970120,7970120,"libc, libm, libstdc++, libgcc_s (Swift runtime linked statically)",none,0
+objc,998968,998968,"libc, libm, libstdc++, libgcc_s + GNUstep Base and libobjc2 (5.6 MB in ~/.local/lib/vitals-objc) which pull in about 35 system libraries (curl and its TLS/HTTP stack, gmp, libffi, zlib, zstd, krb5, ldap, ...)",GNUstep Base 1.31.1 + libobjc2 2.2.1 (built from source),0 (the GNUstep runtime)
+py,1834000,,"",the system Python (Debian 13: CPython 3.13.5),0 (standard library only)
+ts,101648704,,"libc (Bun runtime inside the executable)",none,0 at run time; 2 for development
+java,"554908 jar + 16515072 AOT cache",,"",a JDK 27 (Temurin 27.0.1.1+4 aarch64: 318 MB installed),0 (java.base + FFM)
+cs,2907496,2907496,"libc, libm",none (NativeAOT),0
+kt,2906152,2210592,"libc, libm, libresolv, libutil, libcrypt, librt, libdl, libpthread, libgcc_s",none,0 (Kotlin stdlib compiled in)
+ktjvm,"2889496 jar + 20971520 AOT cache",,"",a JDK 27 (Temurin 27.0.1.1+4 aarch64),0 (Kotlin stdlib in the jar)
+lisp,47125656,,"libc, libm (SBCL runtime + core in one executable; strip would cut off the core)",none,0 (SBCL and its contribs only)

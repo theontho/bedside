@@ -1,0 +1,4 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+pi,latency,4780,1.10,0.09,4.04,186,181,192,python3 14%; vitals-lisp 5%; vitals-kt 3%; java 3%; vitals-cs 1%; vitals-ts 1%; vitals-go 1%; vitals-odin 1%
+pi,latency-first-frame,610,0.71,0.08,1.76,192,184,195,python3 6%; tailscaled 0%; java 0%; python 0%; vitals-ts 0%; 0:1H-mmc_complete] 0%; vitals-kt 0%
+pi,latency-rerun,960,1.91,0.16,3.43,190,187,195,vitals-lisp 25%; java 13%; vitals-cs 6%; vitals-ts 0%; avahi-daemon: 0%; tailscaled 0%; dbus-daemon 0%
