@@ -289,8 +289,10 @@ conn_fill :: proc(cn: ^Conn, timeout_ms: c.int) -> Conn_Error {
 	if pr == 0 do return .Timeout
 	if pr < 0 do return .Interrupted
 	old := len(cn.input)
-	if cap(cn.input) - old < 65536 do reserve(&cn.input, old + 65536)
-	resize(&cn.input, cap(cn.input))
+	// grow geometrically and without zeroing: a fixed 64 KiB step and a
+	// zeroing resize made reading one large answer quadratic
+	if cap(cn.input) - old < 65536 do reserve(&cn.input, old + 65536 + cap(cn.input))
+	non_zero_resize(&cn.input, cap(cn.input))
 	room := len(cn.input) - old
 	k := posix.read(cn.fd, raw_data(cn.input[old:]), c.size_t(room))
 	if k <= 0 {

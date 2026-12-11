@@ -2076,10 +2076,11 @@ typedef struct {
 } gspan_t;
 
 static const pview_t *sort_pv;
+static const uint8_t *sort_rank; /* sensor_group_rank of each entry, computed once per frame */
 static int group_cmp(const void *a, const void *b) {
     uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
     const sentry_t *ea = &sort_pv->ents[x], *eb = &sort_pv->ents[y];
-    size_t ga = sensor_group_rank(ea->group.p, ea->group.n), gb = sensor_group_rank(eb->group.p, eb->group.n);
+    size_t ga = sort_rank[x], gb = sort_rank[y];
     if (ga != gb) return ga < gb ? -1 : 1;
     if (ga == SENSOR_GROUPS) {
         size_t n = ea->group.n < eb->group.n ? ea->group.n : eb->group.n;
@@ -2130,9 +2131,15 @@ static void sensors_box(VTTuiApp *app, VTRect r) {
     size_t n = pv->nents;
     uint32_t *idx = xmalloc(n * sizeof *idx);
     uint32_t *pick = xmalloc(n * sizeof *pick);
-    for (size_t i = 0; i < n; i++) idx[i] = (uint32_t)i;
+    uint8_t *rank = xmalloc(n);
+    for (size_t i = 0; i < n; i++) {
+        idx[i] = (uint32_t)i;
+        rank[i] = (uint8_t)sensor_group_rank(pv->ents[i].group.p, pv->ents[i].group.n);
+    }
     sort_pv = pv;
+    sort_rank = rank;
     qsort(idx, n, sizeof *idx, group_cmp);
+    free(rank);
     gspan_t spans[32];
     size_t ns = 0;
     for (size_t i = 0; i < n; i++) {

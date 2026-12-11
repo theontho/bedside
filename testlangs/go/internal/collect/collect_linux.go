@@ -178,7 +178,7 @@ func (l *Linux) mark(slot int, t0 *uint64) {
 }
 
 func openOpt(path string) *os.File {
-	f, err := os.Open(path)
+	f, err := sys.OpenRead(path)
 	if err != nil {
 		return nil
 	}
@@ -1183,12 +1183,10 @@ func (l *Linux) Sample(s *series.Sample) error {
 }
 
 func (l *Linux) scanProcs(s *series.Sample) {
-	f, err := os.Open("/proc")
-	if err != nil {
+	names := sys.ListDir("/proc")
+	if names == nil {
 		return
 	}
-	names, _ := f.Readdirnames(-1)
-	f.Close()
 	var total int64
 	var ag [3]int64
 	var cb [64]byte
@@ -1197,13 +1195,13 @@ func (l *Linux) scanProcs(s *series.Sample) {
 			continue
 		}
 		total++
-		cf, err := os.Open("/proc/" + name + "/comm")
-		if err != nil {
+		// one read of comm with plain system calls (os.Open costs four more
+		// per process, see sys.OpenRead)
+		comm, ok := sys.ReadOnce("/proc/"+name+"/comm", cb[:])
+		if !ok {
 			continue
 		}
-		n, _ := cf.Read(cb[:])
-		cf.Close()
-		if k := AgentKind(strings.Trim(string(cb[:max(n, 0)]), " \t\r\n")); k >= 0 {
+		if k := AgentKind(strings.Trim(unsafe.String(unsafe.SliceData(comm), len(comm)), " \t\r\n")); k >= 0 {
 			ag[k]++
 		}
 	}

@@ -310,17 +310,14 @@ void Hwmon::scan_chip(const std::string& hw) {
 namespace {
 void read_item(Item& it) {
     char b[32];
-    size_t n = 0;
-    while (n < sizeof b) {
-        const ssize_t r = ::pread(it.fd.get(), b + n, sizeof b - n, static_cast<off_t>(n));
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            it.value.reset();
-            return;
-        }
-        if (r == 0) break;
-        n += static_cast<size_t>(r);
+    // a sysfs attribute is one show(): a single read gets all of it
+    ssize_t r;
+    while ((r = ::pread(it.fd.get(), b, sizeof b, 0)) < 0 && errno == EINTR) {}
+    if (r < 0) {
+        it.value.reset();
+        return;
     }
+    const size_t n = static_cast<size_t>(r);
     auto x = parse_f64(trim(std::string_view(b, n), " \n"));
     if (!x) {
         it.value.reset();

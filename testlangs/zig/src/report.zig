@@ -225,7 +225,7 @@ fn parseSince(args_since: ?[]const u8, default: []const u8) !i64 {
 
 fn jsonNum(out: *sys.Out, v: ?f64) void {
     if (v) |x| {
-        if (std.math.isFinite(x)) out.print("{d:.3}", .{x}) else out.write("null");
+        if (std.math.isFinite(x)) out.float(x, 3) else out.write("null");
     } else out.write("null");
 }
 
@@ -651,10 +651,16 @@ pub fn exportCsv(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_a
     // one column at a time keeps frames small
     const nb: usize = @intCast(@divFloor(end - start + step - 1, step));
     const cols = try a.alloc([]f64, names.items.len);
+    // each column's answer (payload and decoded frame) lives only until it
+    // is copied into its column; keeping them all held 3 to 4 times the
+    // columns' size (about 200 MB for a day of 60 series at 1 s)
+    var qarena = std.heap.ArenaAllocator.init(gpa);
+    defer qarena.deinit();
     for (names.items, cols) |n, *col| {
         col.* = try a.alloc(f64, nb);
         @memset(col.*, std.math.nan(f64));
-        const f = try src.query(a, &.{n}, start, end, step);
+        _ = qarena.reset(.retain_capacity);
+        const f = try src.query(qarena.allocator(), &.{n}, start, end, step);
         const s = &f.series[0];
         for (s.b, 0..) |bk, i| if (bk.n > 0 and i < nb) {
             col.*[i] = real(bk.avg, s.scale);
@@ -701,10 +707,16 @@ pub fn exportCsv(gpa: Allocator, cfg: *config.Config, host: ?[]const u8, since_a
         out.write(std.fmt.bufPrint(&tb, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u32, @intCast(tm.year + 1900)), @as(u32, @intCast(tm.mon + 1)), @as(u32, @intCast(tm.mday)), @as(u32, @intCast(tm.hour)), @as(u32, @intCast(tm.min)), @as(u32, @intCast(tm.sec)) }) catch "");
         out.print(",{d}", .{t});
         for (cols) |col| {
-            if (std.math.isNan(col[i])) out.write(",") else out.print(",{d}", .{col[i]});
+            if (std.math.isNan(col[i])) out.write(",") else {
+                out.write(",");
+                out.float(col[i], null);
+            }
         }
         if (wall_col) |wc| {
-            if (std.math.isNan(wc[i])) out.write(",") else out.print(",{d:.1}", .{wc[i]});
+            if (std.math.isNan(wc[i])) out.write(",") else {
+                out.write(",");
+                out.float(wc[i], 1);
+            }
         }
         out.write("\n");
     }

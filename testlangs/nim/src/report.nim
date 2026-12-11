@@ -554,6 +554,7 @@ proc exportCsv*(cfg: Config, host: string, hasHost: bool, since: string, hasSinc
   for n in names: outWrite("," & n)
   if haveWall: outWrite(",wall_w")
   outWrite("\n")
+  var row: string   # one line, reused: cells are appended in place
   for i in 0 ..< nb:
     var any = false
     for c in cols:
@@ -562,12 +563,17 @@ proc exportCsv*(cfg: Config, host: string, hasHost: bool, since: string, hasSinc
     let t = start + int64(i) * int64(step)
     let tm = localTm(t)
     proc p2(v: cint): string = align($v, 2, '0')
-    outWrite(align($(tm.tm_year + 1900), 4, '0') & "-" & p2(tm.tm_mon + 1) & "-" & p2(tm.tm_mday) & "T" &
-      p2(tm.tm_hour) & ":" & p2(tm.tm_min) & ":" & p2(tm.tm_sec))
-    outWrite("," & $t)
+    row.setLen(0)
+    row.add align($(tm.tm_year + 1900), 4, '0') & "-" & p2(tm.tm_mon + 1) & "-" & p2(tm.tm_mday) & "T" &
+      p2(tm.tm_hour) & ":" & p2(tm.tm_min) & ":" & p2(tm.tm_sec)
+    row.add ','
+    row.addInt t
     for c in cols:
-      if c[i] != c[i]: outWrite(",") else: outWrite("," & zfmt(c[i]))
+      row.add ','
+      if c[i] == c[i]: row.zfmtAdd(c[i])
     if haveWall:
-      if wallCol[i] != wallCol[i]: outWrite(",") else: outWrite("," & zfmt(wallCol[i], 1))
-    outWrite("\n")
+      row.add ','
+      if wallCol[i] == wallCol[i]: row.zfmtAdd(wallCol[i], 1)
+    row.add '\n'
+    outWrite(row)
   outFlush()

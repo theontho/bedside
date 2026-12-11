@@ -499,7 +499,7 @@ hwmon_value_at :: proc(h: ^Hwmon, i: int) -> Maybe(f64) {
 @(private = "file")
 hw_read_item :: proc(it: ^Hw_Item) {
 	b: [32]u8
-	s, err := pread_all(it.fd, b[:])
+	s, err := pread_once(it.fd, b[:])
 	if err != .None {
 		it.value = nil
 		return

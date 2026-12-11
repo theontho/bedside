@@ -50,7 +50,19 @@ export interface Client {
   activeNs: number;
   /** reading stopped: its unread output is over MAX_OUT (back-pressure) */
   held: boolean;
+  /** output not yet handed to the socket, written WRITE_CHUNK at a time */
+  q: Uint8Array[];
+  /** bytes of q[0] already handed over, and the unsent total */
+  qOff: number;
+  qBytes: number;
 }
+
+/** Output goes to the socket in pieces of this size, the next one only when
+ * the socket has taken the last (its write() returned true, or 'drain').
+ * Handing node:net in Bun a whole 1.4 MB query answer that the socket cannot
+ * take at once cost about 0.4 s of CPU per 84 MB (it re-buffers what is
+ * left); in 64 KiB pieces the same bytes cost about 0.08 s. */
+const WRITE_CHUNK = 64 << 10;
 
 export { ReqError, checkQuery };
 
@@ -208,7 +220,7 @@ export class Daemon {
       if (victim === null) return false;
       this.kill(victim);
     }
-    const cl: Client = { sock, inb: Buffer.alloc(0), out: new Buf(256), subscribed: false, dirGen: 0xffffffff, dead: false, tcp, activeNs: now, held: false };
+    const cl: Client = { sock, inb: Buffer.alloc(0), out: new Buf(256), subscribed: false, dirGen: 0xffffffff, dead: false, tcp, activeNs: now, held: false, q: [], qOff: 0, qBytes: 0 };
     this.clients.add(cl);
     sock.on("data", (d: Buffer) => this.readClient(cl, d));
     sock.on("drain", () => this.onDrain(cl));
@@ -236,26 +248,48 @@ export class Daemon {
   /** Unread output: what the socket has not taken yet, plus what is
    * buffered here. */
   pending(cl: Client): number {
-    return cl.sock.writableLength + cl.out.len;
+    return cl.sock.writableLength + cl.qBytes + cl.out.len;
   }
 
   private flush(cl: Client): void {
     if (cl.dead || cl.out.len === 0) return;
     const big = cl.out.len > 4 << 20;
-    cl.sock.write(cl.out.toBytes(), (err) => {
-      if (!err) cl.activeNs = sys.monoNs();
-      // a big answer left megabytes of garbage: collect it now rather than
-      // whenever the heap next grows (rare; a full collection costs ms)
-      if (big) Bun.gc(true);
-    });
+    cl.q.push(cl.out.toBytes());
+    cl.qBytes += cl.out.len;
     if (big) cl.out = new Buf(4096);
     else cl.out.clear();
+    this.pump(cl);
   }
 
-  /** The socket took its queued output: answer the requests held back. */
+  /** Hand queued output to the socket until it pushes back. */
+  private pump(cl: Client): void {
+    while (!cl.dead && cl.q.length > 0) {
+      const b = cl.q[0]!;
+      const end = Math.min(b.length, cl.qOff + WRITE_CHUNK);
+      const last = end === b.length;
+      // a big answer left megabytes of garbage: collect it once it is sent
+      // rather than whenever the heap next grows (rare; a full collection
+      // costs ms)
+      const big = last && b.length > 4 << 20;
+      const ok = cl.sock.write(b.subarray(cl.qOff, end), (err) => {
+        if (!err) cl.activeNs = sys.monoNs();
+        if (big) Bun.gc(true);
+      });
+      cl.qBytes -= end - cl.qOff;
+      if (last) {
+        cl.q.shift();
+        cl.qOff = 0;
+      } else cl.qOff = end;
+      if (!ok) return;
+    }
+  }
+
+  /** The socket took its queued output: send more, then answer the
+   * requests held back. */
   private onDrain(cl: Client): void {
     cl.activeNs = sys.monoNs();
-    if (!cl.held || cl.dead) return;
+    this.pump(cl);
+    if (!cl.held || cl.dead || cl.q.length > 0) return;
     cl.held = false;
     cl.sock.resume();
     this.answer(cl);

@@ -21,6 +21,8 @@ endif
 WARN := -Wall -Wextra -Werror -Wshadow -Wpointer-arith -Wnon-virtual-dtor -Wno-unused-parameter
 BASE := -std=c++23 -D_GNU_SOURCE -D_DARWIN_C_SOURCE $(WARN) -Isrc -MMD -MP
 RELFLAGS ?= -O2 -g0
+# link-time optimisation for the release binary (compile and link)
+LTO ?= -flto
 DBGFLAGS := -O0 -g
 SANFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 
@@ -38,7 +40,7 @@ TEST_OBJ := $(patsubst tests/%.cpp,build/tests/%.o,$(TEST_SRC))
 all: build/vitals-cpp
 
 build/vitals-cpp: $(OBJ)
-	$(CXX) $(RELFLAGS) -o $@ $(OBJ) $(LDLIBS)
+	$(CXX) $(RELFLAGS) $(LTO) -o $@ $(OBJ) $(LDLIBS)
 	strip $@ 2>/dev/null || true
 
 debug: build/vitals-cpp-debug
@@ -50,7 +52,7 @@ build/vitals-cpp-asan: $(ASAN_OBJ)
 	$(CXX) $(SANFLAGS) -o $@ $(ASAN_OBJ) $(LDLIBS)
 
 build/rel/%.o: src/%.cpp | build/rel
-	$(CXX) $(BASE) $(RELFLAGS) -c -o $@ $<
+	$(CXX) $(BASE) $(RELFLAGS) $(LTO) -c -o $@ $<
 build/dbg/%.o: src/%.cpp | build/dbg
 	$(CXX) $(BASE) $(DBGFLAGS) -c -o $@ $<
 build/asan/%.o: src/%.cpp | build/asan

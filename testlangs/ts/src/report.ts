@@ -582,14 +582,18 @@ export async function exportCsv(cfg: Config, host: string | null, sinceArg: stri
     for (const n of names) out.write(`,${n}`);
     if (wallCol) out.write(",wall_w");
     out.write("\n");
+    const nc = cols.length;
     for (let i = 0; i < nb; i++) {
       let any = false;
-      for (const c of cols) any = any || !Number.isNaN(c[i]!);
+      for (let k = 0; k < nc && !any; k++) any = !Number.isNaN(cols[k]![i]!);
       if (!any) continue;
       const t = start + i * step;
       const tm = sys.localTm(t);
       let line = `${sys.pad0(tm.year + 1900, 4)}-${sys.pad0(tm.mon + 1, 2)}-${sys.pad0(tm.mday, 2)}T${sys.pad0(tm.hour, 2)}:${sys.pad0(tm.min, 2)}:${sys.pad0(tm.sec, 2)},${t}`;
-      for (const c of cols) line += Number.isNaN(c[i]!) ? "," : `,${fmtD(c[i]!)}`;
+      for (let k = 0; k < nc; k++) {
+        const v = cols[k]![i]!;
+        line += Number.isNaN(v) ? "," : "," + fmtD(v);
+      }
       if (wallCol) line += Number.isNaN(wallCol[i]!) ? "," : `,${fmtD(wallCol[i]!, 1)}`;
       out.write(line + "\n");
     }

@@ -87,6 +87,21 @@ fd_close :: proc(fd: posix.FD) {
 	posix.close(fd)
 }
 
+// One pread from offset 0 into buf, for files the kernel generates whole on
+// each read (/proc/<pid>/stat, io, status; hwmon attributes): a buffer
+// larger than the content gets all of it, so this saves the extra pread that
+// pread_all makes to see end of file.
+pread_once :: proc(fd: posix.FD, buf: []u8) -> ([]u8, Error) {
+	for {
+		r := posix.pread(fd, raw_data(buf), c.size_t(len(buf)), 0)
+		if r < 0 {
+			if posix.errno() == .EINTR do continue
+			return nil, errno_err()
+		}
+		return buf[:r], .None
+	}
+}
+
 // pread from offset 0 into buf; /proc and sysfs regenerate content on each read.
 pread_all :: proc(fd: posix.FD, buf: []u8) -> ([]u8, Error) {
 	n := 0
@@ -137,9 +152,12 @@ read_file :: proc(path: string, max: int, allocator := context.allocator) -> ([]
 	defer fd_close(fd)
 	list := make([dynamic]u8, 0, 65536, allocator)
 	for {
-		if cap(list) - len(list) < 65536 do reserve(&list, len(list) + 65536)
+		// grow geometrically and without zeroing: a fixed 64 KiB step copied
+		// the buffer once per step, quadratic in the file size (a 14 MB
+		// import CSV used 1.6 GB)
+		if cap(list) - len(list) < 65536 do reserve(&list, len(list) + 65536 + cap(list))
 		off := len(list)
-		resize(&list, cap(list))
+		non_zero_resize(&list, cap(list))
 		rem := len(list) - off
 		r := posix.read(fd, raw_data(list[off:]), c.size_t(rem))
 		if r < 0 {
@@ -508,6 +526,28 @@ eprintf :: proc(format: string, args: ..any) {
 @(private = "file")
 shortest_digits :: proc(v: f64, digits: ^[32]u8) -> (n: int, dp: int, ok: bool) {
 	if math.is_nan(v) || math.is_inf(v) do return 0, 0, false
+	// Fast path: an exact integer below 2^53 (most exported cells: counters,
+	// bytes, MHz). Its neighbours are at most 1 apart, so its shortest
+	// round-trip digits are its own decimal digits.
+	if av := abs(v); av < 1 << 53 && av == math.trunc(av) {
+		u := u64(av)
+		if u == 0 {
+			digits[0] = '0'
+			return 1, 1, true
+		}
+		tmp: [20]u8
+		k := len(tmp)
+		for u > 0 {
+			k -= 1
+			tmp[k] = u8('0' + u % 10)
+			u /= 10
+		}
+		dp = len(tmp) - k
+		n = dp
+		for n > 1 && tmp[k + n - 1] == '0' do n -= 1
+		copy(digits[:], tmp[k:k + n])
+		return n, dp, true
+	}
 	buf: [64]u8
 	s := string(strconv.generic_ftoa(buf[:], abs(v), 'e', -1, 64, {}))
 	// "d.ddde+XX" or "de+XX"
@@ -526,31 +566,60 @@ shortest_digits :: proc(v: f64, digits: ^[32]u8) -> (n: int, dp: int, ok: bool) 
 	return n, int(exp) + 1, true
 }
 
+// Append fmt_float(v, -1) (Zig's `{d}`) to buf without allocating anything else.
+append_float :: proc(buf: ^[dynamic]u8, v: f64) {
+	if math.is_nan(v) {
+		append(buf, "nan")
+		return
+	}
+	if math.is_inf(v) {
+		append(buf, v > 0 ? "inf" : "-inf")
+		return
+	}
+	digits: [32]u8
+	n, dp, _ := shortest_digits(v, &digits)
+	if math.sign_bit(v) do append(buf, '-')
+	if dp <= 0 {
+		append(buf, "0.")
+		for _ in 0 ..< -dp do append(buf, '0')
+		append(buf, string(digits[:n]))
+	} else if dp >= n {
+		append(buf, string(digits[:n]))
+		for _ in 0 ..< dp - n do append(buf, '0')
+	} else {
+		append(buf, string(digits[:dp]))
+		append(buf, '.')
+		append(buf, string(digits[dp:n]))
+	}
+}
+
+// Append the decimal digits of v, zero-padded to at least width digits.
+append_int :: proc(buf: ^[dynamic]u8, v: i64, width := 1) {
+	tmp: [24]u8
+	k := len(tmp)
+	u := v < 0 ? u64(-(v + 1)) + 1 : u64(v)
+	for u > 0 || len(tmp) - k < width {
+		k -= 1
+		tmp[k] = u8('0' + u % 10)
+		u /= 10
+	}
+	if v < 0 do append(buf, '-')
+	append(buf, string(tmp[k:]))
+}
+
 // Format like Zig's `{d}` (prec < 0) or `{d:.N}`: shortest digits, then the
 // precision is applied by rounding those digits half up.
 fmt_float :: proc(v: f64, prec: int, allocator := context.temp_allocator) -> string {
 	if math.is_nan(v) do return "nan"
 	if math.is_inf(v) do return v > 0 ? "inf" : "-inf"
-	digits: [32]u8
-	n, dp, _ := shortest_digits(v, &digits)
-	neg := math.sign_bit(v)
 	b := strings.builder_make(allocator)
-	if neg do strings.write_byte(&b, '-')
 	if prec < 0 {
-		if dp <= 0 {
-			strings.write_string(&b, "0.")
-			for _ in 0 ..< -dp do strings.write_byte(&b, '0')
-			strings.write_string(&b, string(digits[:n]))
-		} else if dp >= n {
-			strings.write_string(&b, string(digits[:n]))
-			for _ in 0 ..< dp - n do strings.write_byte(&b, '0')
-		} else {
-			strings.write_string(&b, string(digits[:dp]))
-			strings.write_byte(&b, '.')
-			strings.write_string(&b, string(digits[dp:n]))
-		}
+		append_float(&b.buf, v)
 		return strings.to_string(b)
 	}
+	digits: [32]u8
+	n, dp, _ := shortest_digits(v, &digits)
+	if math.sign_bit(v) do strings.write_byte(&b, '-')
 	// keep = number of significant digits that survive
 	keep := dp + prec
 	d := make([dynamic]u8, 0, 400, context.temp_allocator)

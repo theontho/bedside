@@ -109,7 +109,7 @@ func (s *ProcScanner) scanOS(dt, _ float64, _ bool) {
 			energy, hasE = u(31), true
 		}
 		p := procs.Proc{Pid: pid, Mem: procs.Some(float64(u(7)))}
-		np := procPrev{start: u(8), cpu: cpuNs, rd: u(16), wr: u(17), hasIo: true, energy: energy, hasE: hasE, statFd: -1}
+		np := procPrev{start: u(8), cpu: cpuNs, rd: u(16), wr: u(17), hasIo: true, energy: energy, hasE: hasE, statFd: -1, ioFd: -1}
 		if old, ok := s.prev[pid]; ok && old.start == np.start && dt > 0 {
 			p.CPU = procs.Some(procs.F32(float64(satSubU(cpuNs, old.cpu)) / 1e9 / dt * 100))
 			p.Rd = procs.Some(float64(satSubU(np.rd, old.rd)) / dt)

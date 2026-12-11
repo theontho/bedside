@@ -1,4 +1,6 @@
 #include "util.h"
+
+#include "crc32.h"
 #include "zigfmt.h"
 
 #include <ctype.h>
@@ -248,25 +250,7 @@ int rd_str16(rd_t *r, str_t *out) {
 
 /* ------------------------------------------------------------ crc32 */
 
-static uint32_t crc_table[256];
-static bool crc_ready;
-
-static void crc_init(void) {
-    for (uint32_t i = 0; i < 256; i++) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-        crc_table[i] = c;
-    }
-    crc_ready = true;
-}
-
-uint32_t crc32(const void *data, size_t n) {
-    if (!crc_ready) crc_init();
-    const uint8_t *p = data;
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; i++) c = crc_table[(c ^ p[i]) & 0xff] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
-}
+uint32_t crc32(const void *data, size_t n) { return crc32_s8(data, n); }
 
 size_t utf8_prefix(const char *s, size_t len, size_t max) {
     if (len <= max) return len;
@@ -563,7 +547,7 @@ void human_bytes(char *buf, size_t cap, double n) {
 
 /* ------------------------------------------------------------ stdout */
 
-static char obuf[8192];
+static char obuf[65536]; /* 64 KiB, as every port */
 static size_t olen;
 
 void out_flush(void) {
@@ -582,6 +566,13 @@ void out_write(const void *p, size_t n) {
 }
 
 void out_str(const char *s) { out_write(s, strlen(s)); }
+
+char *out_room(size_t n) {
+    if (n > sizeof obuf - olen) out_flush();
+    return obuf + olen;
+}
+
+void out_commit(size_t k) { olen += k; }
 
 void out_printf(const char *fmt, ...) {
     va_list ap;

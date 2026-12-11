@@ -127,7 +127,9 @@ final class Screen {
     }
 
     func clear() {
-        for i in back.indices { back[i] = Cell() }
+        back.withUnsafeMutableBufferPointer { b in
+            for i in b.indices { b[i] = Cell() }
+        }
     }
 
     @inline(__always) func put(_ x: Int, _ y: Int, _ ch: Unicode.Scalar, _ st: Style) {
@@ -142,11 +144,22 @@ final class Screen {
     @discardableResult
     func text(_ x: Int, _ y: Int, _ s: String, _ st: Style, _ maxw: Int) -> Int {
         var n = 0
-        for ch in s.unicodeScalars {
-            if n >= maxw { break }
-            put(x + n, y, ch, st)
-            n += 1
+        let w = self.w, h = self.h
+        var clip = 0
+        // one access to the grid for the whole string (not one per cell)
+        back.withUnsafeMutableBufferPointer { b in
+            for ch in s.unicodeScalars {
+                if n >= maxw { break }
+                let cx = x + n
+                if cx < 0 || y < 0 || cx >= w || y >= h {
+                    clip += 1
+                } else {
+                    b[y * w + cx] = Cell(ch: ch, st: st)
+                }
+                n += 1
+            }
         }
+        clipped += clip
         return n
     }
 
@@ -196,37 +209,47 @@ final class Screen {
 
     /// Emit changed cells and swap. Returns bytes written.
     func flush(_ fd: Int32) -> Int {
-        out.removeAll(keepingCapacity: true)
-        if full { out.append(contentsOf: Array("\u{1b}[0m\u{1b}[2J".utf8)) }
+        // the grids and the output buffer are taken out of the object for
+        // the loop: no exclusivity check per cell
+        var o: [UInt8] = []
+        swap(&o, &out)
+        defer { swap(&o, &out) }
+        o.removeAll(keepingCapacity: true)
+        let w = self.w, h = self.h, full = self.full
+        if full { o.append(contentsOf: Array("\u{1b}[0m\u{1b}[2J".utf8)) }
         var cur: Style? = nil
         var cx = -1, cy = -1
-        for y in 0..<h {
-            for x in 0..<w {
-                let i = y * w + x
-                let b = back[i]
-                if !full && b == front[i] { continue }
-                if cy != y || cx != x {
-                    out.append(27); out.append(91)
-                    appendInt(&out, y + 1); out.append(59); appendInt(&out, x + 1)
-                    out.append(UInt8(ascii: "H"))
+        back.withUnsafeBufferPointer { back in
+            front.withUnsafeBufferPointer { front in
+                for y in 0..<h {
+                    for x in 0..<w {
+                        let i = y * w + x
+                        let b = back[i]
+                        if !full && b == front[i] { continue }
+                        if cy != y || cx != x {
+                            o.append(27); o.append(91)
+                            appendInt(&o, y + 1); o.append(59); appendInt(&o, x + 1)
+                            o.append(UInt8(ascii: "H"))
+                        }
+                        if cur != b.st {
+                            Screen.sgr(&o, b.st)
+                            cur = b.st
+                        }
+                        appendScalar(&o, b.ch)
+                        cx = x + 1
+                        cy = y
+                    }
                 }
-                if cur != b.st {
-                    Screen.sgr(&out, b.st)
-                    cur = b.st
-                }
-                appendScalar(&out, b.ch)
-                cx = x + 1
-                cy = y
             }
         }
         var n = 0
-        if !out.isEmpty {
-            out.append(contentsOf: [27, 91, 48, 109])
-            _ = writeAll(fd, out)
-            n = out.count
+        if !o.isEmpty {
+            o.append(contentsOf: [27, 91, 48, 109])
+            _ = writeAll(fd, o)
+            n = o.count
         }
         front = back
-        full = false
+        self.full = false
         return n
     }
 }

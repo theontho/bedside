@@ -205,6 +205,19 @@ export function closeFd(fd: number): void {
   } catch {}
 }
 
+/** One pread at offset 0; null on error. /proc stat, io and status are
+ * generated whole on each read, so a buffer big enough gets all of it, and a
+ * second read at the end would only make the kernel render it again (Zig's
+ * sys.preadOnce). */
+export function preadOnce(fd: number, buf: Uint8Array): number | null {
+  if (fd < 0) return null;
+  try {
+    return fs.readSync(fd, buf, 0, buf.length, 0);
+  } catch {
+    return null;
+  }
+}
+
 /** pread from offset 0 until EOF or `buf` is full; null on error. */
 export function preadAll(fd: number, buf: Uint8Array): number | null {
   if (fd < 0) return null;
@@ -323,6 +336,43 @@ export function divFloor(a: number, b: number): number {
 /** Parse a decimal integer the way std.fmt.parseInt(T, s, 10) does: optional
  * sign, digits (underscores allowed between digits), range-checked. */
 export function parseIntZ(s: string, lo: bigint, hi: bigint): bigint | null {
+  const f = parseSmallInt(s);
+  if (f !== null) {
+    const b = BigInt(f);
+    return b < lo || b > hi ? null : b;
+  }
+  return parseIntZBig(s, lo, hi);
+}
+
+/** Fast path of parseIntZ: an optional sign and 1 to 15 plain digits (exact
+ * as a double), else null (the caller takes the BigInt path, which also
+ * handles underscores and rejects what is malformed). A BigInt step per digit
+ * was the import's largest cost (one call per CSV field). */
+export function parseSmallInt(s: string): number | null {
+  const n = s.length;
+  if (n === 0 || n > 16) return null;
+  let i = 0;
+  const c0 = s.charCodeAt(0);
+  if (c0 === 43 || c0 === 45) i = 1;
+  if (i >= n || n - i > 15) return null;
+  let v = 0;
+  for (; i < n; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 48 || c > 57) return null;
+    v = v * 10 + (c - 48);
+  }
+  return c0 === 45 && v !== 0 ? -v : v;
+}
+
+/** parseIntZ(s, I64_MIN, I64_MAX) as a number (the nearest double above 2^53). */
+export function parseI64Num(s: string): number | null {
+  const f = parseSmallInt(s);
+  if (f !== null) return f;
+  const v = parseIntZBig(s, I64_MIN, I64_MAX);
+  return v === null ? null : Number(v);
+}
+
+function parseIntZBig(s: string, lo: bigint, hi: bigint): bigint | null {
   if (s.length === 0) return null;
   let i = 0;
   let neg = false;
@@ -488,7 +538,9 @@ export class Out {
   write(s: string): void {
     this.parts.push(s);
     this.n += s.length;
-    if (this.n > 8192) this.flush();
+    // 64 KiB of output per write(2), as every port (counted in UTF-16
+    // units: the export is ASCII, so that is bytes)
+    if (this.n >= 65536) this.flush();
   }
   print(s: string): void {
     this.write(s);
@@ -648,6 +700,14 @@ function shortest(v: number, f32 = false): { m: string; e: number } {
 /** Format like Zig's `{d}` (prec < 0) or `{d:.N}`: shortest round-trip digits
  * in decimal notation, then (for a precision) half-up rounding on those digits. */
 export function fmtD(v: number, prec = -1, f32 = false): string {
+  // Fast path: JS's own shortest round-trip digits are the same digits, and
+  // in this range String() writes them in plain decimal notation as Zig does
+  // (-0 and exponent notation outside it take the general path).
+  if (prec < 0 && !f32) {
+    const a = v < 0 ? -v : v;
+    if (a >= 1e-6 && a < 1e21) return String(v);
+    if (v === 0 && !Object.is(v, -0)) return "0";
+  }
   if (Number.isNaN(v)) return "nan";
   if (!Number.isFinite(v)) return v < 0 ? "-inf" : "inf";
   const neg = v < 0 || Object.is(v, -0);
@@ -668,7 +728,7 @@ export function fmtD(v: number, prec = -1, f32 = false): string {
       const last = m.charCodeAt(m.length - 1) - 48;
       if (last >= 5) {
         // (Zig's power-of-ten check never fires: it only matches 0)
-        m = (BigInt(m.length > 1 ? m.slice(0, -1) : "0") + 1n).toString();
+        m = incDigits(m.length > 1 ? m.slice(0, -1) : "0");
         e += 1;
       }
     }
@@ -701,6 +761,16 @@ export function fmtD(v: number, prec = -1, f32 = false): string {
     out += s;
   }
   return out;
+}
+
+/** A decimal digit string (no leading zeros, or "0") plus one, exactly:
+ * the carry runs over the trailing nines (no BigInt). */
+function incDigits(d: string): string {
+  let j = d.length - 1;
+  while (j >= 0 && d.charCodeAt(j) === 57) j--;
+  const zeros = "0".repeat(d.length - 1 - j);
+  if (j < 0) return "1" + zeros;
+  return d.slice(0, j) + String.fromCharCode(d.charCodeAt(j) + 1) + zeros;
 }
 
 /** Zig `{d:.N}` of an f32 value. */

@@ -384,15 +384,21 @@ proc scan*(h: Hwmon) =
     cmp(a, b))
   for hw in names: h.scanChip(hw)
 
+var itemBuf = newString(32)   ## one reading at a time; reused
+
 proc readItem(it: var Item) =
-  var b = newString(32)
-  let n = preadAll(it.fd, b)
+  itemBuf.setLen(32)
+  let n = preadOnce(it.fd, itemBuf)
   if n < 0:
     it.value = NaN
     return
-  b.setLen(n)
+  # trimmed in place (a leading blank, never seen in sysfs, takes a copy)
+  var e = n
+  while e > 0 and itemBuf[e - 1] in {' ', '\n'}: dec e
+  itemBuf.setLen(e)
+  if e > 0 and itemBuf[0] in {' ', '\n'}: itemBuf = itemBuf.strip(chars = {' ', '\n'})
   var x: float64
-  if not zparseFloat(b.strip(chars = {' ', '\n'}), x):
+  if not zparseFloat(itemBuf, x):
     it.value = NaN
     return
   let v = x / kindDiv[ord(it.kind)]

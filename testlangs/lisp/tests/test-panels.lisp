@@ -1,0 +1,78 @@
+;;;; Tests for panels.lisp (ports of the zig/src/panels.zig tests).
+
+(in-package :vitals)
+
+(deftest panels-args-tail ()
+  (check= "--x 1" (panels-args-tail "bun" "/opt/bin/bun --x 1"))
+  (check= "" (panels-args-tail "corespotlightd" "/System/Library/corespotlightd"))
+  (check= "claude --flag" (panels-args-tail "2.1.337" "claude --flag"))
+  (check= "node a.js" (panels-args-tail "MainThread" "/usr/bin/node a.js"))
+  (check= "-l" (panels-args-tail "identityservice" "/System/x/identityservicesd -l"))
+  (check= "--type=gpu" (panels-args-tail "Brave Browser" "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser --type=gpu")))
+
+(deftest panels-sort-keys ()
+  (let ((info (make-tui-info)) (st (make-panels-state)))
+    (tui-info-set info "host=x\nprocs=cpu,mem,disk,energy\n")
+    (check (panels-state-on-key st (char-code #\m) info))
+    (check= :mem (panels-state-key st))
+    (check (not (panels-state-on-key st (char-code #\n) info))) ; no per-process network here
+    (check= :mem (panels-state-key st))
+    (check (not (panels-state-on-key st (char-code #\x) info)))
+    (tui-info-set info "host=x\n")    ; an older daemon
+    (check (not (panels-state-on-key st (char-code #\c) info)))
+    (check (and (not (panels-supports-procs info)) (not (panels-supports-sensors info))))))
+
+(deftest panels-requests-round-trip ()
+  (destructuring-bind (a b) (net-socketpair)
+    (let ((cn (make-proto-conn a)) (peer (make-proto-conn b))
+          (st (make-panels-state)) (info (make-tui-info)))
+      (unwind-protect
+           (progn
+             (setf (panels-state-want-procs st) t (panels-state-want-sensors st) t)
+             ;; an older daemon: nothing is sent
+             (tui-info-set info "host=x\nproto=1\n")
+             (panels-state-maybe-request st cn info 1)
+             (check= 0 (net-poll1 b 1 50))
+             ;; a new one: `p` (key, n) and `n`
+             (tui-info-set info "host=x\nprocs=cpu,mem,disk,energy\nsensors=1\n")
+             (panels-state-on-key st (char-code #\m) info)
+             (panels-state-maybe-request st cn info 1)
+             (proto-conn-fill peer 500)
+             (multiple-value-bind (ty s e) (proto-conn-poll peer)
+               (declare (ignore e))
+               (check= (char-code #\p) ty)
+               (let ((in (proto-conn-in peer)))
+                 (check= 1 (aref in s))
+                 (check (>= (logior (aref in (+ s 1)) (ash (aref in (+ s 2)) 8)) 40))))
+             (multiple-value-bind (ty) (or (proto-conn-poll peer) (progn (proto-conn-fill peer 500) (proto-conn-poll peer)))
+               (check= (char-code #\n) ty))
+             ;; answers, framed as the daemon frames them
+             (let ((buf (make-codec-buf)))
+               (let ((at (proto-begin buf +resp-procs+)))
+                 (codec-buf-bytes buf "sort=mem\nkeys=cpu,mem\nprocs=2\nwindow=2.00\n\n7\troot\t1.5\t4096\t-\t-\t-\t-\t-\tinit\t/sbin/init\n")
+                 (proto-end buf at))
+               (let ((at (proto-begin buf +resp-sensors+)))
+                 (codec-buf-bytes buf "t=1\n\nfans\tFan 1\trpm\t1200\t5000\n")
+                 (proto-end buf at))
+               (proto-conn-send peer (codec-buf-items buf)))
+             (let ((got 0))
+               (loop while (< got 2)
+                     do (proto-conn-fill cn 500)
+                        (loop
+                          (multiple-value-bind (ty s e) (proto-conn-poll cn)
+                            (unless ty (return))
+                            (let ((p (subseq (proto-conn-in cn) s e)))
+                              (cond ((= ty +resp-procs+) (panels-state-on-procs st p) (incf got))
+                                    ((= ty +resp-sensors+) (panels-state-on-sensors st p) (incf got))))))))
+             (check= 1 (panels-state-nrows st))
+             (let ((r (aref (panels-state-rows st) 0)))
+               (check= "init" (procs-row-name r))
+               (check= 4096d0 (procs-row-mem r))
+               (check (null (procs-row-rd r))))
+             (check= 1 (panels-state-nents st))
+             (check= 5000d0 (sensors-entry-max (aref (panels-state-ents st) 0)))
+             ;; within the interval nothing is asked again
+             (panels-state-maybe-request st cn info 2)
+             (check= 0 (net-poll1 b 1 50)))
+        (proto-conn-deinit cn)
+        (proto-conn-deinit peer)))))

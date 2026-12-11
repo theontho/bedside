@@ -1,4 +1,4 @@
-host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max
-gpu-box,tui,600,4.39,1.95,8.03,1583,599,3103
-mac,tui,600,11.32,3.97,24.84,992,975,1003
-nas,tui,600,8.87,3.57,24.63,444,431,469
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+mac,tui,600,14.73,8.20,23.53,1125,1120,1148,python3.13 138%; Brave 30%; ArqAgent 17%; WindowServer 16%; eslogger 11%; fseventsd 10%; corespotlightd 3%; Raycast 3%
+gpu-box,tui,600,20.73,11.36,34.95,1580,518,3361,python 390%; qemu-system-x86_64 257%; chromium 32%; [kswapd0] 2%; [python] 2%; node 1%; tmux 1%; [chromium] 1%
+nas,tui,600,11.09,7.48,13.85,482,472,498,python3.13 59%; pi 16%; node 12%; git 11%; rsync 10%; chrome-headless-shell 4%; tmux 1%; [kswapd0] 1%

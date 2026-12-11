@@ -6,7 +6,6 @@
 ##   mode       u8: 0 empty, 1 const, 2 frame-of-reference, 3 delta, 4 delta-of-delta
 ##   payload    mode-specific header varints + Simple-8b words
 
-import std/bitops
 import sys
 
 type
@@ -26,11 +25,11 @@ const
   selBits = [0'u8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 30, 60]
   maxSimple8b* = (1'u64 shl 60) - 1
 
-proc bitsNeeded(v: uint64): int {.inline.} =
-  if v == 0: 0 else: 64 - countLeadingZeroBits(v)
-
 proc simple8bEncode*(outp: var string, vals: openArray[uint64]): int =
   ## Append Simple-8b words for vals (each <= maxSimple8b); returns word count.
+  ## The inner loops walk a checked sub-range (one bounds check per word, not
+  ## one per value) and compare with the largest value that fits in `bits`
+  ## (v needs more than `bits` bits exactly when v > 2^bits - 1).
   var i = 0
   while i < vals.len:
     let remaining = vals.len - i
@@ -41,10 +40,10 @@ proc simple8bEncode*(outp: var string, vals: openArray[uint64]): int =
       if sel < 2 and remaining < int(selCount[sel]):
         inc sel
         continue
-      let bits = int(selBits[sel])
+      let limit = (1'u64 shl selBits[sel]) - 1
       var ok = true
-      for k in i ..< i + n:
-        if bitsNeeded(vals[k]) > bits:
+      for v in vals.toOpenArray(i, i + n - 1):
+        if v > limit:
           ok = false
           break
       if ok: break
@@ -54,8 +53,10 @@ proc simple8bEncode*(outp: var string, vals: openArray[uint64]): int =
     var word = uint64(sel) shl 60
     if sel >= 2:
       let bits = int(selBits[sel])
-      for k in 0 ..< n:
-        word = word or (vals[i + k] shl (bits * k))
+      var sh = 0
+      for v in vals.toOpenArray(i, i + n - 1):
+        word = word or (v shl sh)
+        sh += bits
     outp.addU64(word)
     inc result
     i += n

@@ -3,8 +3,8 @@
 #
 #   tools/shootout/tui-window.sh OUTDIR TAG SECONDS [START_EPOCH] [-- TUI ARGS]
 #
-# Starts each installed TUI ($HOME/.local/bin/vitals-<impl>; for rs, vitals
-# itself, or $VITALS_RS_BIN, e.g. vitals-rs before the rename) in its own
+# Starts each installed TUI ($HOME/.local/bin/vitals-<impl>; for rs
+# $VITALS_RS_BIN if set, else vitals-rs) in its own
 # detached tmux session of 160x48 on a private tmux server, so every TUI draws
 # the same layout (btop view with the process and sensors boxes). After a
 # 60 s warm-up (or at START_EPOCH, whichever is later) it runs sample.py for
@@ -17,10 +17,10 @@ if [ $# -gt 0 ] && [ "$1" != "--" ]; then start=$1; shift; fi
 args="$*"
 here=$(cd "$(dirname "$0")" && pwd)
 sock="vshoot-$$"
-impls="zig rs c cpp odin go nim swift objc py ts"
+impls=${IMPLS:-"zig rs c cpp odin go nim swift objc py ts java cs kt ktjvm lisp"}
 mkdir -p "$out"
 for i in $impls; do
-  case $i in rs) b=${VITALS_RS_BIN:-vitals} ;; *) b=vitals-$i ;; esac
+  case $i in rs) b=${VITALS_RS_BIN:-vitals-rs} ;; *) b=vitals-$i ;; esac
   tmux -L "$sock" new-session -d -s "$i" -x 160 -y 48 \
     "COLORTERM=truecolor exec \"\$HOME/.local/bin/$b\" $args"
 done

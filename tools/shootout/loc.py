@@ -1,8 +1,26 @@
 import os,re,sys,subprocess
 # Source, test and total code lines per port (non-blank, non-comment). Usage: loc.py [REPO]
 R=sys.argv[1] if len(sys.argv)>1 else os.path.abspath(os.path.join(os.path.dirname(__file__),'..','..'))
-EXT={'.zig','.rs','.c','.h','.cpp','.hpp','.cc','.odin','.go','.nim','.swift','.m','.py','.ts'}
-SKIPD={'node_modules','.build','zig-cache','.zig-cache','target','build','__pycache__','.mypy_cache','zig-out','original','packaging','docs','fixtures','.git'}
+EXT={'.zig','.rs','.c','.h','.cpp','.hpp','.cc','.odin','.go','.nim','.swift','.m','.py','.ts','.java','.cs','.kt','.lisp','.asd'}
+# Build scripts are not counted (build.zig is outside zig/src, Makefiles and
+# build.sh have no listed extension): the same for build.gradle.kts
+# (.kts is not listed) and the Lisp port's build.lisp.
+SKIPF={'build.lisp'}
+SKIPD={'node_modules','.build','zig-cache','.zig-cache','target','build','__pycache__','.mypy_cache','zig-out','original','packaging','docs','fixtures','.git','.gradle','.kotlin','obj','bin'}
+def lisp_code_lines(lines):
+    # Lisp: ';' line comments and '#| |#' block comments ('#' starts code)
+    out=[];inblk=False
+    for l in lines:
+        s=l.strip()
+        if inblk:
+            if '|#' in s: inblk=False
+            continue
+        if not s or s.startswith(';'): continue
+        if s.startswith('#|'):
+            if '|#' not in s: inblk=True
+            continue
+        out.append(l)
+    return out
 def code_lines(lines):
     # non-blank, not a pure comment line (//, #, --, /* */ handled approx)
     out=[];inblk=False
@@ -37,7 +55,7 @@ def inline_tests(path,lines):
 def is_test(rel):
     b=os.path.basename(rel); parts=rel.split('/')
     return any(p in ('tests','test','Tests','testdata','fuzz') for p in parts) or b.startswith(('test_','fuzz')) or re.search(r'(_test\.(go|odin|zig)|\.test\.ts|^tests?\.odin)$',b)
-ports=[('Zig','testlangs/zig/src',None),('Rust','src',None),('C','testlangs/c',None),('C++','testlangs/cpp',None),('Odin','testlangs/odin',None),('Go','testlangs/go',None),('Nim','testlangs/nim',None),('Swift','testlangs/swift',None),('Objective-C','testlangs/objc',None),('Python','testlangs/python',None),('TypeScript','testlangs/ts',None)]
+ports=[('Zig','testlangs/zig/src',None),('Rust','testlangs/rust',None),('C','testlangs/c',None),('C++','testlangs/cpp',None),('Odin','testlangs/odin',None),('Go','testlangs/go',None),('Nim','testlangs/nim',None),('Swift','testlangs/swift',None),('Objective-C','testlangs/objc',None),('Python','testlangs/python',None),('TypeScript','testlangs/ts',None),('Java','testlangs/java',None),('C#','testlangs/csharp',None),('Kotlin','testlangs/kotlin',None),('Common Lisp','testlangs/lisp',None)]
 for name,d,_ in ports:
     base=os.path.join(R,d); src=tst=0
     roots=[base] if d!='src' else [os.path.join(R,'src')]
@@ -46,10 +64,10 @@ for name,d,_ in ports:
         for dp,dn,fn in os.walk(root):
             dn[:]=[x for x in dn if x not in SKIPD]
             for f in fn:
-                if os.path.splitext(f)[1] not in EXT: continue
+                if os.path.splitext(f)[1] not in EXT or f in SKIPF: continue
                 p=os.path.join(dp,f); rel=os.path.relpath(p,base)
                 lines=open(p,errors='replace').read().split('\n')
-                c=len(code_lines(lines))
+                c=len(lisp_code_lines(lines) if f.endswith(('.lisp','.asd')) else code_lines(lines))
                 if is_test(rel) or (d=='src' and root.endswith('/tests')): tst+=c
                 else:
                     it=inline_tests(p,lines); tst+=it; src+=c-it

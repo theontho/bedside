@@ -78,7 +78,7 @@ proc listenUnix(s: var Server, path: string) =
   discard posixUnlink(path)
   let slash = path.rfind('/')
   if slash > 0: discard mkdirp(path[0 ..< slash])
-  var sa: Sockaddr_un
+  var sa: UnixSockAddr
   if not unixAddr(path, sa): raise newException(DaemonError, "NameTooLong")
   let fd = cint(socket(AF_UNIX, SOCK_STREAM, 0))
   if fd < 0: raise newException(DaemonError, "Socket")
@@ -520,7 +520,8 @@ proc run(d: Daemon) =
       if cl.pending > 0: ev = ev or POLLOUT
       pfds.add TPollfd(fd: cl.fd, events: ev, revents: 0)
     let ms = cint(min(waitNs div 1_000_000 + 1, 1000))
-    let n = poll(addr pfds[0], Tnfds(pfds.len), ms)
+    # no listener and no client (the socket could not be bound): just wait
+    let n = if pfds.len == 0: poll(nil, Tnfds(0), ms) else: poll(addr pfds[0], Tnfds(pfds.len), ms)
     d.server.sweepIdle(monoNs())
     if n <= 0:
       d.server.reap()

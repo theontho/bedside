@@ -17,7 +17,7 @@ The only dependencies are libc, pthreads and the OS frameworks:
 ## Build
 
 ```sh
-make            # build/vitals-c (clang on macOS, cc on Linux; -Wall -Wextra -Werror)
+make            # build/vitals-c (clang on macOS, cc on Linux; -O2 -flto; -Wall -Wextra -Werror)
 make test       # unit tests built with AddressSanitizer + UBSan
 make asan       # build/vitals-c-asan, the whole program with sanitizers
 make check      # tests plus a WAL fuzz pass under the sanitizers

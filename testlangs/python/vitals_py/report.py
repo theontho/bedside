@@ -546,13 +546,14 @@ def export_csv(cfg: Config, host: str | None, since_arg: str | None, until_arg: 
         names = [n for n in series_arg.split(",") if n] if series_arg is not None else [n for n in src.names if not n.startswith("c.")]
         nb = (end - start + step - 1) // step
         cols: list[list[float]] = []
+        nan = math.nan
         for n in names:
-            col = [math.nan] * nb
             f = src.query([n], start, end, step)
             s = f.series[0]
-            for i in range(min(len(s.n), nb)):
-                if s.n[i] > 0:
-                    col[i] = real(s.avg[i], s.scale)
+            fs = float(max(s.scale, 1))  # real(v, scale)
+            col = [float(a) / fs if c > 0 else nan for c, a in zip(s.n[:nb], s.avg)]
+            if len(col) < nb:
+                col += [nan] * (nb - len(col))
             cols.append(col)
         wall_col: list[float] | None = None
         if with_wall:
@@ -568,15 +569,14 @@ def export_csv(cfg: Config, host: str | None, since_arg: str | None, until_arg: 
                 wall_col = wc
         out = Out()
         out.write("time,unix" + "".join("," + n for n in names) + (",wall_w" if wall_col is not None else "") + "\n")
-        for i in range(nb):
-            if not any(c[i] == c[i] for c in cols):
+        # row by row over the transposed columns; a row with no value is left out
+        for i, row in enumerate(zip(*cols)):
+            if not any(x == x for x in row):
                 continue
             t = start + i * step
             tm = util.local_tm(t)
-            line = [f"{tm.tm_year:04d}-{tm.tm_mon:02d}-{tm.tm_mday:02d}T{tm.tm_hour:02d}:{tm.tm_min:02d}:{tm.tm_sec:02d},{t}"]
-            for c in cols:
-                x = c[i]
-                line.append("," if x != x else "," + zfmt(x))
+            line = [f"{tm.tm_year:04d}-{tm.tm_mon:02d}-{tm.tm_mday:02d}T{tm.tm_hour:02d}:{tm.tm_min:02d}:{tm.tm_sec:02d},{t},",
+                    ",".join(["" if x != x else zfmt(x) for x in row])]
             if wall_col is not None:
                 x = wall_col[i]
                 line.append("," if x != x else "," + zfmt(x, 1))

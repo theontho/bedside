@@ -442,7 +442,7 @@ func sensorsBox(_ st: TState, _ s: Screen, _ r: Rect) {
     let NG = SENSOR_GROUPS.count
     let idx = ents.indices.sorted { a, b in
         if ranks[a] != ranks[b] { return ranks[a] < ranks[b] }
-        if ranks[a] == NG && ents[a].group != ents[b].group { return Array(ents[a].group.utf8).lexicographicallyPrecedes(Array(ents[b].group.utf8)) }
+        if ranks[a] == NG && ents[a].group != ents[b].group { return ents[a].group.utf8.lexicographicallyPrecedes(ents[b].group.utf8) }
         return a < b
     }
     var spans: [GroupSpan] = []
@@ -518,12 +518,14 @@ func sensorsBox(_ st: TState, _ s: Screen, _ r: Rect) {
         // the shown entries: all in order, or the largest values first
         var pick = Array(idx[sp.first..<(sp.first + sp.n)])
         if sp.shown < sp.n {
-            let pos = Dictionary(uniqueKeysWithValues: pick.enumerated().map { ($1, $0) })
-            pick.sort { a, b in
-                let va = ents[a].value ?? -1e9, vb = ents[b].value ?? -1e9
-                if va != vb { return va > vb }
-                return pos[a]! < pos[b]!
+            // (value, position, entry): the position breaks ties, so the
+            // order is total and needs no lookups while sorting
+            var keyed = pick.enumerated().map { (ents[$1].value ?? -1e9, $0, $1) }
+            keyed.sort { a, b in
+                if a.0 != b.0 { return a.0 > b.0 }
+                return a.1 < b.1
             }
+            pick = keyed.map { $0.2 }
         }
         var shown = 0
         for (k, e) in pick.enumerated() {

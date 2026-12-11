@@ -294,17 +294,18 @@ def paint_theme(s: Screen) -> None:
     mask = T.INK_MASK
     bgmask = mask << 26
     out = s.st
-    cache: dict[int, int] = {}
-    for i, v in enumerate(out):
-        r = cache.get(v)
-        if r is None:
-            r = v
-            if (v & mask) >> 24 == 0:
-                r = (r & ~mask) | fg
-            if paint_bg and ((v & bgmask) >> 26) >> 24 == 0:
-                r = (r & ~bgmask) | (bgk << 26)
-            cache[v] = r
-        out[i] = r
+    # every cell tested, as Zig; the grid rebuilt in one pass. An ink's
+    # kind is its bits from 24 up: default (0) takes the theme's colour
+    fkind = mask & ~0xFFFFFF
+    bkind = fkind << 26
+    nfg = ~mask
+    if paint_bg:
+        nbg = ~bgmask
+        bgv = bgk << 26
+        out[:] = [((v & nfg) | fg if not v & fkind else v) & nbg | bgv if not v & bkind else
+                  ((v & nfg) | fg if not v & fkind else v) for v in out]
+    else:
+        out[:] = [(v & nfg) | fg if not v & fkind else v for v in out]
 
 
 # ---------------------------------------------------------------- region writer
@@ -365,6 +366,35 @@ bare = False
 BARE_BELOW = 40
 
 
+def frame_fast(s: Screen, r: Rect, col: int, rd: bool) -> bool:
+    """A full frame (r at least 2x2) wholly on the screen, drawn a line at a
+    time; false (nothing drawn) when part of it is off the screen."""
+    if not (r.x >= 0 and r.y >= 0 and r.x + r.w <= s.w and r.y + r.h <= s.h):
+        return False
+    sw = s.w
+    top = r.y * sw + r.x
+    bot = (r.y + r.h - 1) * sw + r.x
+    ch = s.ch
+    st = s.st
+    ch[top] = 0x256D if rd else 0x250C
+    ch[top + r.w - 1] = 0x256E if rd else 0x2510
+    ch[bot] = 0x2570 if rd else 0x2514
+    ch[bot + r.w - 1] = 0x256F if rd else 0x2518
+    ch[top + 1:top + r.w - 1] = [0x2500] * (r.w - 2)
+    ch[bot + 1:bot + r.w - 1] = [0x2500] * (r.w - 2)
+    st[top:top + r.w] = [col] * r.w
+    st[bot:bot + r.w] = [col] * r.w
+    side = [0x2502] * (r.h - 2)
+    sides = [col] * (r.h - 2)
+    a = top + sw
+    ch[a:bot:sw] = side
+    st[a:bot:sw] = sides
+    a += r.w - 1
+    ch[a:bot:sw] = side
+    st[a:bot:sw] = sides
+    return True
+
+
 def frame(s: Screen, r: Rect, col: int) -> None:
     g = Reg(s, r)
     if r.w < 2 or r.h < 2:
@@ -374,6 +404,8 @@ def frame(s: Screen, r: Rect, col: int) -> None:
             g.put(x, 0, 0x2500, col)
         return
     rd = btheme.opts.rounded
+    if frame_fast(s, r, col, rd):
+        return
     g.put(0, 0, 0x256D if rd else 0x250C, col)
     g.put(r.w - 1, 0, 0x256E if rd else 0x2510, col)
     g.put(0, r.h - 1, 0x2570 if rd else 0x2514, col)
@@ -1460,6 +1492,38 @@ def mem_box(app: App, r: Rect) -> None:
     stacked_graph(inr.sub(0, ly + 1, inr.r.w, inr.r.h - ly - 1), srcs, inks, total)
 
 
+def _stacked_column(h: int, c0: tuple[int, ...], c1: tuple[int, ...],
+                    inks: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """One column of the stacked graph, top row first: c0 and c1 are the
+    cumulative dot heights of the left and right samples."""
+    ns = len(inks)
+    cum = (c0, c1)
+    chs: list[int] = []
+    sts: list[int] = []
+    for row in range(h):
+        base = (h - 1 - row) * 4
+        fl = min(4, max(c0[ns] - base, 0))
+        fr = min(4, max(c1[ns] - base, 0))
+        if fl == 0 and fr == 0:
+            chs.append(32)
+            sts.append(0)
+            continue
+        best = 0
+        best_n = 0
+        for k in range(ns):
+            cnt = 0
+            for sub in range(2):
+                lo = max(cum[sub][k], base)
+                hi = min(cum[sub][k + 1], base + 4)
+                cnt += max(hi - lo, 0)
+            if cnt > best_n:
+                best_n = cnt
+                best = k
+        chs.append(graph.cell(fl, fr, graph.UP))
+        sts.append(inks[best])
+    return tuple(chs), tuple(sts)
+
+
 def stacked_graph(g: Reg, srcs: list[Any], inks: tuple[int, ...], top: float) -> None:
     w = g.r.w
     h = g.r.h
@@ -1469,36 +1533,31 @@ def stacked_graph(g: Reg, srcs: list[Any], inks: tuple[int, ...], top: float) ->
     dots = h * 4
     ns = len(srcs)
     vals = [graph.values(s, n) for s in srcs]
-    fd = float(dots)
+    sc = g.s
+    x0 = g.r.x
+    y0 = g.r.y
+    sw = sc.w
+    fits = x0 >= 0 and y0 >= 0 and x0 + w <= sw and y0 + h <= sc.h
+    dots_of = graph.dots_of
+    span = h * sw
     for cx in range(w):
-        cum: list[list[int]] = []
+        cum: list[tuple[int, ...]] = []
         for sub in range(2):
             acc = 0.0
             row_c = [0]
             for k in range(ns):
                 x = vals[k][2 * cx + sub]
                 acc += x if x is not None else 0.0
-                row_c.append(int(round_half_away(fclamp(acc / top, 0, 1) * fd)))
-            cum.append(row_c)
-        for row in range(h):
-            base = (h - 1 - row) * 4
-            fl = min(4, max(cum[0][ns] - base, 0))
-            fr = min(4, max(cum[1][ns] - base, 0))
-            if fl == 0 and fr == 0:
-                g.put(cx, row, 32, 0)
-                continue
-            best = 0
-            best_n = 0
-            for k in range(ns):
-                cnt = 0
-                for sub in range(2):
-                    lo = max(cum[sub][k], base)
-                    hi = min(cum[sub][k + 1], base + 4)
-                    cnt += max(hi - lo, 0)
-                if cnt > best_n:
-                    best_n = cnt
-                    best = k
-            g.put(cx, row, graph.cell(fl, fr, graph.UP), inks[best])
+                row_c.append(dots_of(acc / top, dots))
+            cum.append(tuple(row_c))
+        col = _stacked_column(h, cum[0], cum[1], inks)
+        if fits:
+            j = y0 * sw + x0 + cx
+            sc.ch[j:j + span:sw] = col[0]
+            sc.st[j:j + span:sw] = col[1]
+        else:
+            for row in range(h):
+                g.put(cx, row, col[0][row], col[1][row])
 
 
 def mem_grad(series: str) -> Grad:

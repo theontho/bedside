@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "../../c/src/crc32.h"
 #include "../../c/src/zigfmt.h"
 
 // ------------------------------------------------------------ integers
@@ -26,24 +27,7 @@ int64_t vt_f2i(double x) {
     return (int64_t)x;
 }
 
-static uint32_t crc_table[256];
-
-static void crc_init(void) {
-    for (uint32_t i = 0; i < 256; i++) {
-        uint32_t c = i;
-        for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-        crc_table[i] = c;
-    }
-}
-
-uint32_t vt_crc32(const void *data, size_t n) {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
-    pthread_once(&once, crc_init);
-    const uint8_t *p = data;
-    uint32_t c = 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; i++) c = crc_table[(c ^ p[i]) & 0xff] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
-}
+uint32_t vt_crc32(const void *data, size_t n) { return crc32_s8(data, n); }
 
 // ------------------------------------------------------------ cursor
 
@@ -221,20 +205,35 @@ NSString *VTStringFromData(NSData *d) { return VTString(d.bytes, d.length); }
 
 // ------------------------------------------------------------ files
 
-NSMutableData *VTReadFile(NSString *path, size_t max, int *err) {
+// Reads into a malloc'd buffer that grows geometrically (at least 64 KiB of
+// spare space per read, never zeroed), reading into all the spare space; the
+// NSData takes the buffer over without a copy.
+NSData *VTReadFile(NSString *path, size_t max, int *err) {
     int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         if (err) *err = errno;
         return nil;
     }
-    NSMutableData *out = [NSMutableData data];
-    size_t len = 0;
+    uint8_t *p = NULL;
+    size_t len = 0, cap = 0;
     for (;;) {
-        if (out.length - len < 65536) out.length = len + 65536;
-        ssize_t r = read(fd, (uint8_t *)out.mutableBytes + len, out.length - len);
+        if (cap - len < 65536) {
+            size_t ncap = cap * 2 > len + 65536 ? cap * 2 : len + 65536;
+            uint8_t *np = realloc(p, ncap);
+            if (!np) {
+                if (err) *err = ENOMEM;
+                free(p);
+                close(fd);
+                return nil;
+            }
+            p = np;
+            cap = ncap;
+        }
+        ssize_t r = read(fd, p + len, cap - len);
         if (r < 0) {
             if (errno == EINTR) continue;
             if (err) *err = errno;
+            free(p);
             close(fd);
             return nil;
         }
@@ -242,13 +241,13 @@ NSMutableData *VTReadFile(NSString *path, size_t max, int *err) {
         len += (size_t)r;
         if (len > max) {
             if (err) *err = EFBIG;
+            free(p);
             close(fd);
             return nil;
         }
     }
     close(fd);
-    out.length = len;
-    return out;
+    return [[NSData alloc] initWithBytesNoCopy:p length:len freeWhenDone:YES];
 }
 
 NSString *VTReadSmall(NSString *path) {
@@ -488,7 +487,7 @@ void VTIgnoreSigpipe(void) {
 
 // ------------------------------------------------------------ stdout
 
-static char obuf[8192];
+static char obuf[65536]; // 64 KiB, as every port
 static size_t olen;
 
 void VTOutFlush(void) {

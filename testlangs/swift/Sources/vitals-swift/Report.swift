@@ -506,9 +506,31 @@ func exportCsv(_ cfg: Config, _ host: String?, _ sinceArg: String?, _ untilArg: 
         if !cols.contains(where: { !$0[i].isNaN }) { continue }
         let t = start + Int64(i) * Int64(step)
         let tm = localTm(t)
-        out.put("\(pad0(tm.year, 4))-\(pad0(tm.mon, 2))-\(pad0(tm.mday, 2))T\(pad0(tm.hour, 2)):\(pad0(tm.min, 2)):\(pad0(tm.sec, 2)),\(t)")
-        for col in cols { out.put(col[i].isNaN ? "," : ",\(zf(col[i]))") }
-        if let wc = wallCol { out.put(wc[i].isNaN ? "," : ",\(zf(wc[i], 1))") }
-        out.put("\n")
+        // straight into the output buffer: no String per cell
+        appendPad0(&out.buf, tm.year, 4)
+        out.buf.append(UInt8(ascii: "-"))
+        appendPad0(&out.buf, tm.mon, 2)
+        out.buf.append(UInt8(ascii: "-"))
+        appendPad0(&out.buf, tm.mday, 2)
+        out.buf.append(UInt8(ascii: "T"))
+        appendPad0(&out.buf, tm.hour, 2)
+        out.buf.append(UInt8(ascii: ":"))
+        appendPad0(&out.buf, tm.min, 2)
+        out.buf.append(UInt8(ascii: ":"))
+        appendPad0(&out.buf, tm.sec, 2)
+        out.buf.append(UInt8(ascii: ","))
+        if t < 0 { out.buf.append(UInt8(ascii: "-")) }
+        appendDecimal(&out.buf, t.magnitude)
+        for col in cols {
+            out.buf.append(UInt8(ascii: ","))
+            let x = col[i]
+            if !x.isNaN { zfAppend(&out.buf, x) }
+        }
+        if let wc = wallCol {
+            out.buf.append(UInt8(ascii: ","))
+            if !wc[i].isNaN { zfAppend(&out.buf, wc[i], 1) }
+        }
+        out.buf.append(10)
+        out.maybeFlush()
     }
 }

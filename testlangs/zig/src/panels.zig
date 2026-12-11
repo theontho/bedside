@@ -470,14 +470,18 @@ fn valueStyle(e: *const sensors.Entry) Style {
 const GroupSpan = struct { name: []const u8, first: usize, n: usize, shown: usize = 0, max: ?f64 = null, temps: bool = false };
 
 /// Indices of the entries of `g`, hottest (largest) first when not all fit.
+/// Each entry's group rank is computed once, not per comparison.
 fn groupOrder(pv: *const State, idx: []u32) void {
-    std.mem.sort(u32, idx, pv, struct {
-        fn lt(p: *const State, a: u32, b: u32) bool {
-            const ga = sensors.groupRank(p.ents[a].group);
-            const gb = sensors.groupRank(p.ents[b].group);
+    var rank: [max_sensors]u8 = undefined;
+    for (idx) |i| rank[i] = @intCast(sensors.groupRank(pv.ents[i].group));
+    const Ctx = struct { p: *const State, rank: *const [max_sensors]u8 };
+    std.mem.sort(u32, idx, Ctx{ .p = pv, .rank = &rank }, struct {
+        fn lt(cx: Ctx, a: u32, b: u32) bool {
+            const ga = cx.rank[a];
+            const gb = cx.rank[b];
             if (ga != gb) return ga < gb;
             if (ga == sensors.groups.len) {
-                const o = std.mem.order(u8, p.ents[a].group, p.ents[b].group);
+                const o = std.mem.order(u8, cx.p.ents[a].group, cx.p.ents[b].group);
                 if (o != .eq) return o == .lt;
             }
             return a < b;

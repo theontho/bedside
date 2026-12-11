@@ -726,9 +726,14 @@ void sensors_box(App& app, Rect r) {
     const auto& ents = pv.ents;
     const size_t n = ents.size();
     std::vector<uint32_t> idx(n);
-    for (size_t i = 0; i < n; i++) idx[i] = static_cast<uint32_t>(i);
+    // each entry's group rank, computed once per frame
+    std::vector<uint8_t> rank(n);
+    for (size_t i = 0; i < n; i++) {
+        idx[i] = static_cast<uint32_t>(i);
+        rank[i] = static_cast<uint8_t>(sensors::group_rank(ents[i].group));
+    }
     std::stable_sort(idx.begin(), idx.end(), [&](uint32_t a, uint32_t b) {
-        const size_t ga = sensors::group_rank(ents[a].group), gb = sensors::group_rank(ents[b].group);
+        const size_t ga = rank[a], gb = rank[b];
         if (ga != gb) return ga < gb;
         if (ga == sensors::kGroups.size() && ents[a].group != ents[b].group) return ents[a].group < ents[b].group;
         return a < b;

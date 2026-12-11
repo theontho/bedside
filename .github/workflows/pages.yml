@@ -30,8 +30,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Copy the shootout data into the site
+        # docs/shootout/NAME.csv is the first round (7 December); a later
+        # round writes NAME-ROUND.csv beside it. docs/shootout/CURRENT names
+        # the round the site shows: its files replace the first round's, and
+        # data that round did not remeasure stays from the first.
         run: |
-          cp docs/shootout/*.csv site/data/
+          set -eu
+          for f in docs/shootout/*.csv; do
+            case "$(basename "$f")" in *-dec[0-9][0-9].csv) ;; *) cp "$f" site/data/ ;; esac
+          done
+          round=$(tr -d ' \n' < docs/shootout/CURRENT)
+          for f in docs/shootout/*-"$round".csv; do
+            cp "$f" "site/data/$(basename "$f" "-$round.csv").csv"
+          done
           ls -l site/data
       - name: Package repositories (apt, dnf, pacman)
         env:

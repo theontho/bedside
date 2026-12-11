@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>vitals-cs</AssemblyName>
+    <RootNamespace>Vitals</RootNamespace>
+    <StartupObject>Vitals.Program</StartupObject>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <!-- Zig ReleaseSafe panics on integer overflow and on lossy @intCast;
+         checked arithmetic and casts throw OverflowException instead.
+         Zig's wrapping operators (+%, -%, *%, @truncate) are unchecked(...). -->
+    <CheckForOverflowUnderflow>true</CheckForOverflowUnderflow>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- daemon: small idle footprint (see README "Runtime settings") -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+    <TieredPGO>true</TieredPGO>
+    <IsAotCompatible>true</IsAotCompatible>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Aot)' == 'true'">
+    <PublishAot>true</PublishAot>
+    <StripSymbols>true</StripSymbols>
+  </PropertyGroup>
+  <!-- Homebrew's .NET SDK adds -lssl -lcrypto -lbrotli* (from its own
+       packaging) to every NativeAOT link; nothing here uses them, so drop
+       unused dylibs instead of shipping a dependency on Homebrew OpenSSL.
+       Build with LIBRARY_PATH=/opt/homebrew/lib so the link can resolve them. -->
+  <ItemGroup Condition="'$(Aot)' == 'true' And $([MSBuild]::IsOSPlatform('OSX'))">
+    <LinkerArg Include="-Wl,-dead_strip_dylibs" />
+  </ItemGroup>
+</Project>

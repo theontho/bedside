@@ -180,9 +180,12 @@ private:
         std::optional<uint64_t> rd, wr, energy;
         bool io_denied = false;
         Fd stat_fd;  // Linux: /proc/<pid>/stat kept open
+        Fd io_fd;    // Linux: /proc/<pid>/io kept open (a process that used CPU)
     };
     using Map = std::unordered_map<int32_t, Prev>;
     void close_fds(Map& m);
+    void drop_fd(Fd& fd);
+    std::optional<std::string_view> read_io(Prev* old, std::string_view name, Fd& keep, char* buf, size_t cap);
     void scan_linux(double dt, std::optional<double> cpu_w);
     void scan_mac(double dt);
     void sample_net(uint64_t now_ns);

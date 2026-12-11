@@ -4,7 +4,7 @@
 ## Byte buffers are plain `string`s (Nim strings may hold any byte), which
 ## keeps file and socket I/O free of conversions.
 
-import std/[posix, strutils, math, os]
+import std/[posix, strutils, math, os, formatfloat]
 
 const
   isLinux* = defined(linux)
@@ -128,10 +128,14 @@ proc addU16*(b: var string, v: uint16) =
   b.add char(v and 0xff); b.add char(v shr 8)
 
 proc addU32*(b: var string, v: uint32) =
-  for i in 0..3: b.add char((v shr (8*i)) and 0xff)
+  let at = b.len
+  b.setLen(at + 4)
+  for i in 0..3: b[at+i] = char((v shr (8*i)) and 0xff)
 
 proc addU64*(b: var string, v: uint64) =
-  for i in 0..7: b.add char((v shr (8*i)) and 0xff)
+  let at = b.len
+  b.setLen(at + 8)
+  for i in 0..7: b[at+i] = char((v shr (8*i)) and 0xff)
 
 proc addI32*(b: var string, v: int32) {.inline.} = b.addU32(cast[uint32](v))
 proc addI64*(b: var string, v: int64) {.inline.} = b.addU64(cast[uint64](v))
@@ -155,7 +159,7 @@ proc rdLe32*(s: openArray[char], at: int): uint32 {.inline.} =
 proc rdLe64*(s: openArray[char], at: int): uint64 {.inline.} =
   uint64(rdLe32(s, at)) or (uint64(rdLe32(s, at+4)) shl 32)
 
-proc wrLe32*(s: var string, at: int, v: uint32) =
+proc wrLe32*(s: var string, at: int, v: uint32) {.inline.} =
   for i in 0..3: s[at+i] = char((v shr (8*i)) and 0xff)
 
 # ---------------------------------------------------------------- reader
@@ -238,26 +242,49 @@ proc str16*(r: var Reader): string =
 
 # ---------------------------------------------------------------- crc32
 
-proc makeCrcTable(): array[256, uint32] =
+# Slicing-by-8 (Intel): eight 256-entry tables, eight bytes per step, then
+# byte at a time for the tail. Nim's stdlib has no CRC-32; this is the same
+# hand-written algorithm as the other ports without one.
+
+proc makeCrcTables(): array[8, array[256, uint32]] =
   for i in 0 ..< 256:
     var c = uint32(i)
     for _ in 0 ..< 8:
       c = if (c and 1) != 0: 0xEDB88320'u32 xor (c shr 1) else: c shr 1
-    result[i] = c
+    result[0][i] = c
+  for i in 0 ..< 256:
+    var c = result[0][i]
+    for k in 1 ..< 8:
+      c = result[0][c and 0xff] xor (c shr 8)
+      result[k][i] = c
 
-const crcTable = makeCrcTable()
-
-proc crc32*(data: openArray[char]): uint32 =
-  var c = 0xFFFFFFFF'u32
-  for ch in data:
-    c = crcTable[(c xor uint32(ch)) and 0xff] xor (c shr 8)
-  c xor 0xFFFFFFFF'u32
+const crcT = makeCrcTables()
 
 proc crc32*(p: ptr UncheckedArray[char], n: int): uint32 =
   var c = 0xFFFFFFFF'u32
-  for i in 0 ..< n:
-    c = crcTable[(c xor uint32(p[i])) and 0xff] xor (c shr 8)
+  var i = 0
+  while i + 8 <= n:
+    var one, two: uint32
+    when cpuEndian == littleEndian:
+      copyMem(addr one, addr p[i], 4)
+      copyMem(addr two, addr p[i + 4], 4)
+    else:
+      one = uint32(p[i]) or (uint32(p[i+1]) shl 8) or (uint32(p[i+2]) shl 16) or (uint32(p[i+3]) shl 24)
+      two = uint32(p[i+4]) or (uint32(p[i+5]) shl 8) or (uint32(p[i+6]) shl 16) or (uint32(p[i+7]) shl 24)
+    one = one xor c
+    c = crcT[7][one and 0xff] xor crcT[6][(one shr 8) and 0xff] xor
+        crcT[5][(one shr 16) and 0xff] xor crcT[4][one shr 24] xor
+        crcT[3][two and 0xff] xor crcT[2][(two shr 8) and 0xff] xor
+        crcT[1][(two shr 16) and 0xff] xor crcT[0][two shr 24]
+    i += 8
+  while i < n:
+    c = crcT[0][(c xor uint32(p[i])) and 0xff] xor (c shr 8)
+    inc i
   c xor 0xFFFFFFFF'u32
+
+proc crc32*(data: openArray[char]): uint32 =
+  if data.len == 0: return 0
+  crc32(cast[ptr UncheckedArray[char]](unsafeAddr data[0]), data.len)
 
 # ---------------------------------------------------------------- files
 
@@ -299,6 +326,18 @@ proc readFileOpt*(path: string, max = 256 shl 20): (bool, string) =
   var s: string
   let ok = readFileMax(path, max, s)
   (ok, s)
+
+proc preadOnce*(fd: cint, buf: var string): int =
+  ## One pread from offset 0 into buf (its length is the capacity); returns
+  ## bytes read or -1. For files the kernel generates whole on each read
+  ## (/proc/<pid>/stat, io, status; hwmon attributes): a buffer larger than
+  ## the content gets all of it, without preadAll's extra pread to see EOF.
+  while true:
+    let r = pread(fd, addr buf[0], buf.len, Off(0))
+    if r < 0:
+      if errno == EINTR: continue
+      return -1
+    return r
 
 proc preadAll*(fd: cint, buf: var string): int =
   ## pread from offset 0 into buf (its length is the capacity); returns bytes
@@ -519,20 +558,46 @@ proc homePath*(rel: string): string = getenvOr("HOME", "/tmp") & "/" & rel
 
 proc shortest(v: float64, mant: var uint64, exp10: var int) =
   ## Shortest round-trip decimal digits of v >= 0: v = mant * 10^exp10.
-  var s = $v       # Nim 2: shortest round-trip, e.g. "0.1", "1e+22", "12.0"
+  if v < 9007199254740992.0 and v == floor(v):
+    # a whole number below 2^53 (most exported cells): every integer there is
+    # exact and its neighbours are 1 apart, so its own digits are the shortest
+    var m = uint64(v)
+    var ex = 0
+    if m == 0:
+      mant = 0; exp10 = 0
+      return
+    while m mod 10 == 0:
+      m = m div 10
+      inc ex
+    mant = m
+    exp10 = ex
+    return
+  # Nim's shortest round-trip (what `$v` uses), e.g. "0.1", "1e+22",
+  # "12.0", written into a stack buffer: no string per value
+  var s {.noinit.}: array[65, char]
+  let sl = writeFloatToBufferRoundtrip(s, v)
   var m = 0'u64
   var nd = 0
   var dot = -1
   var e = 0
   var i = 0
-  while i < s.len:
+  while i < sl:
     let c = s[i]
     if c == '.': dot = nd
     elif c in {'0'..'9'}:
       m = m * 10 + uint64(ord(c) - ord('0'))
       inc nd
     elif c == 'e' or c == 'E':
-      e = parseInt(s[i+1 .. ^1])
+      # the exponent in place: an optional sign, then digits
+      var j = i + 1
+      var eneg = false
+      if j < sl and (s[j] == '-' or s[j] == '+'):
+        eneg = s[j] == '-'
+        inc j
+      while j < sl and s[j] in {'0'..'9'}:
+        e = e * 10 + (ord(s[j]) - ord('0'))
+        inc j
+      if eneg: e = -e
       break
     inc i
   if dot < 0: dot = nd
@@ -554,11 +619,23 @@ proc decLen(v: uint64): int =
     x = x div 10
     inc result
 
-proc zfmt*(v: float64, prec = -1): string =
-  ## Format like Zig's "{d}" (prec < 0) and "{d:.N}": shortest round-trip digits
-  ## in plain decimal; with prec those digits are rounded half up.
-  if v.isNaN: return (if signbit(v): "-nan" else: "nan")
-  if classify(v) in {fcInf, fcNegInf}: return (if v < 0: "-inf" else: "inf")
+proc addDigits(dst: var string, d: openArray[char], a, b: int) {.inline.} =
+  ## dst.add d[a ..< b] without a temporary string
+  if b > a:
+    let at = dst.len
+    dst.setLen(at + (b - a))
+    copyMem(addr dst[at], unsafeAddr d[a], b - a)
+
+proc zfmtAdd*(dst: var string, v: float64, prec = -1) =
+  ## Append v formatted like Zig's "{d}" (prec < 0) and "{d:.N}": shortest
+  ## round-trip digits in plain decimal; with prec those digits are rounded
+  ## half up.
+  if v.isNaN:
+    dst.add(if signbit(v): "-nan" else: "nan")
+    return
+  if classify(v) in {fcInf, fcNegInf}:
+    dst.add(if v < 0: "-inf" else: "inf")
+    return
   let neg = signbit(v)
   var m: uint64
   var e: int
@@ -582,34 +659,42 @@ proc zfmt*(v: float64, prec = -1): string =
           m = m div 10
           inc e
     olen = decLen(m)
-  let digits = $m
-  result = ""
-  if neg: result.add '-'
+  var digits: array[20, char]   # u64 has at most 20 decimal digits
+  block:
+    var x = m
+    for i in countdown(olen - 1, 0):
+      digits[i] = char(ord('0') + int(x mod 10))
+      x = x div 10
+  if neg: dst.add '-'
   let dp = e + olen
   if dp <= 0:
-    result.add "0."
-    let dpi = result.len
-    for i in 0 ..< -dp: result.add '0'
-    result.add digits[0 ..< olen]
+    dst.add "0."
+    let dpi = dst.len
+    for i in 0 ..< -dp: dst.add '0'
+    dst.addDigits(digits, 0, olen)
     if prec >= 0:
-      let written = result.len - dpi
-      for i in written ..< prec: result.add '0'
-      result.setLen(dpi + prec - (if prec == 0: 1 else: 0))
+      let written = dst.len - dpi
+      for i in written ..< prec: dst.add '0'
+      dst.setLen(dpi + prec - (if prec == 0: 1 else: 0))
   elif dp >= olen:
-    result.add digits[0 ..< olen]
-    for i in olen ..< dp: result.add '0'
+    dst.addDigits(digits, 0, olen)
+    for i in olen ..< dp: dst.add '0'
     if prec > 0:
-      result.add '.'
-      for i in 0 ..< prec: result.add '0'
+      dst.add '.'
+      for i in 0 ..< prec: dst.add '0'
   else:
-    result.add digits[0 ..< dp]
-    result.add '.'
-    let dpi = result.len
-    result.add digits[dp ..< olen]
+    dst.addDigits(digits, 0, dp)
+    dst.add '.'
+    let dpi = dst.len
+    dst.addDigits(digits, dp, olen)
     if prec >= 0:
       let written = olen - dp
-      for i in written ..< prec: result.add '0'
-      result.setLen(dpi + prec - (if prec == 0: 1 else: 0))
+      for i in written ..< prec: dst.add '0'
+      dst.setLen(dpi + prec - (if prec == 0: 1 else: 0))
+
+proc zfmt*(v: float64, prec = -1): string =
+  ## zfmtAdd into a new string.
+  zfmtAdd(result, v, prec)
 
 proc humanBytes*(n: float64): string =
   const units = ["B", "KiB", "MiB", "GiB", "TiB"]
@@ -637,8 +722,11 @@ proc outFlush*() =
     outBuf.setLen(0)
 
 proc outWrite*(s: openArray[char]) =
-  for c in s: outBuf.add c
-  if outBuf.len >= 8192: outFlush()
+  if s.len > 0:
+    let at = outBuf.len
+    outBuf.setLen(at + s.len)
+    copyMem(addr outBuf[at], unsafeAddr s[0], s.len)
+  if outBuf.len >= 65536: outFlush()
 
 proc eprint*(s: string) =
   discard writeAllFd(2, s)

@@ -1,5 +1,6 @@
 #include "procs.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pwd.h>
@@ -9,6 +10,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <memory>
 #include <charconv>
 #include <cmath>
 #include <utility>
@@ -293,6 +295,18 @@ std::string_view Users::name(uint32_t uid) {
 namespace {
 
 #if VITALS_LINUX
+// One pread at offset 0, for files the kernel generates whole on each read
+// (/proc/<pid>/{stat,io,status}): it returns everything that fits in buf, so
+// the extra pread that pread_into makes to see end of file would only return
+// 0. Zig's sys.preadOnce.
+std::optional<std::string_view> pread_once(int fd, char* buf, size_t cap) {
+    for (;;) {
+        const ssize_t r = ::pread(fd, buf, cap, 0);
+        if (r >= 0) return std::string_view(buf, static_cast<size_t>(r));
+        if (errno != EINTR) return std::nullopt;
+    }
+}
+
 std::optional<std::string_view> pread_into(int fd, char* buf, size_t cap) {
     size_t n = 0;
     while (n < cap) {
@@ -307,11 +321,13 @@ std::optional<std::string_view> pread_into(int fd, char* buf, size_t cap) {
     return std::string_view(buf, n);
 }
 
-std::optional<std::string_view> read_at(int dirfd, const std::string& path, char* buf, size_t cap) {
+// A file under /proc: `once` for files generated whole on each read (see
+// pread_once); cmdline is read from the process's memory and reads to EOF.
+std::optional<std::string_view> read_at(int dirfd, const std::string& path, char* buf, size_t cap, bool once) {
     if (dirfd < 0 || path.empty()) return std::nullopt;
     Fd fd(::openat(dirfd, path.c_str(), O_RDONLY | O_CLOEXEC));
     if (!fd) return std::nullopt;
-    return pread_into(fd.get(), buf, cap);
+    return once ? pread_once(fd.get(), buf, cap) : pread_into(fd.get(), buf, cap);
 }
 #endif
 
@@ -406,14 +422,49 @@ Scanner::~Scanner() {
     close_fds(next_);
 }
 
+void Scanner::drop_fd(Fd& fd) {
+    if (!fd) return;
+    fd.reset();
+    if (open_fds_ > 0) open_fds_--;
+}
+
 void Scanner::close_fds(Map& m) {
     for (auto& [pid, v] : m) {
-        if (v.stat_fd) {
-            v.stat_fd.reset();
-            if (open_fds_ > 0) open_fds_--;
-        }
+        drop_fd(v.stat_fd);
+        drop_fd(v.io_fd);
     }
 }
+
+#if VITALS_LINUX
+// /proc/<pid>/io through the fd kept for the same process (old), else a
+// fresh open. The fd is kept in `keep` (within the fd budget) only for a
+// process seen before that used CPU, so idle processes do not each pin an
+// open file. A kept fd that fails is retried by a fresh open. As Zig's
+// Scanner.readIo.
+std::optional<std::string_view> Scanner::read_io(Prev* old, std::string_view name, Fd& keep, char* buf, size_t cap) {
+    if (old && old->io_fd) {
+        Fd fd = std::move(old->io_fd);
+        if (auto t = pread_once(fd.get(), buf, cap)) {
+            keep = std::move(fd);
+            return t;
+        }
+        drop_fd(fd);
+    }
+    char pb[48];
+    const auto r = std::format_to_n(pb, sizeof pb - 1, "{}/io", name);
+    if (static_cast<size_t>(r.size) >= sizeof pb - 1) return std::nullopt;
+    *r.out = 0;
+    Fd fd(::openat(proc_fd_.get(), pb, O_RDONLY | O_CLOEXEC));
+    if (!fd) return std::nullopt;
+    auto t = pread_once(fd.get(), buf, cap);
+    if (!t) return std::nullopt;
+    if (old && open_fds_ < fd_budget_) {
+        keep = std::move(fd);
+        open_fds_++;
+    }
+    return t;
+}
+#endif
 
 void Scanner::reset() {
     close_fds(prev_);
@@ -466,11 +517,12 @@ void Scanner::scan(uint64_t now_ns, std::optional<double> cpu_w) {
 void Scanner::scan_linux(double dt, std::optional<double> cpu_w) {
 #if VITALS_LINUX
     if (!proc_fd_) return;
-    auto names = list_dir(root_);
-    if (!names) return;
+    std::unique_ptr<DIR, int (*)(DIR*)> dir(::opendir(root_.c_str()), ::closedir);
+    if (!dir) return;
     uint64_t total_dticks = 0;
     char buf[1024];
-    for (const auto& name : *names) {
+    while (const dirent* de = ::readdir(dir.get())) {
+        const std::string_view name = de->d_name;
         if (name.empty() || name[0] < '0' || name[0] > '9') continue;
         auto pid_o = parse_int<int32_t>(name);
         if (!pid_o) continue;
@@ -482,16 +534,20 @@ void Scanner::scan_linux(double dt, std::optional<double> cpu_w) {
         auto oit = prev_.find(pid);
         if (oit != prev_.end() && oit->second.stat_fd) {
             fd = std::move(oit->second.stat_fd);
-            text = pread_into(fd.get(), buf, sizeof buf);
+            text = pread_once(fd.get(), buf, sizeof buf);
             if (!text) {
                 fd.reset();
                 if (open_fds_ > 0) open_fds_--;
             }
         }
         if (!text) {
-            fd = Fd(::openat(proc_fd_.get(), (name + "/stat").c_str(), O_RDONLY | O_CLOEXEC));
+            char pb[48];
+            const auto r = std::format_to_n(pb, sizeof pb - 1, "{}/stat", name);
+            if (static_cast<size_t>(r.size) >= sizeof pb - 1) continue;
+            *r.out = 0;
+            fd = Fd(::openat(proc_fd_.get(), pb, O_RDONLY | O_CLOEXEC));
             if (!fd) continue;
-            text = pread_into(fd.get(), buf, sizeof buf);
+            text = pread_once(fd.get(), buf, sizeof buf);
             if (!text || open_fds_ >= fd_budget_) fd.reset();
             else open_fds_++;
         }
@@ -508,7 +564,7 @@ void Scanner::scan_linux(double dt, std::optional<double> cpu_w) {
         p.pid = pid;
         p.mem = st->rss_pages * page_;
         p.set_name(st->comm);
-        const Prev* old = oit != prev_.end() ? &oit->second : nullptr;
+        Prev* old = oit != prev_.end() ? &oit->second : nullptr;
         const bool same = old && old->start == st->start;
         Prev np;
         np.start = st->start;
@@ -526,13 +582,14 @@ void Scanner::scan_linux(double dt, std::optional<double> cpu_w) {
             np.rd = old->rd;
             np.wr = old->wr;
             np.io_denied = old->io_denied;
+            np.io_fd = std::move(old->io_fd);
             if (dt > 0 && np.rd) {
                 p.rd = 0;
                 p.wr = 0;
             }
         } else if (!(same && old->io_denied)) {
             char ib[512];
-            if (auto io_text = read_at(proc_fd_.get(), name + "/io", ib, sizeof ib)) {
+            if (auto io_text = read_io(same ? old : nullptr, name, np.io_fd, ib, sizeof ib)) {
                 if (auto io = parse_io(*io_text)) {
                     np.rd = (*io)[0];
                     np.wr = (*io)[1];
@@ -696,11 +753,11 @@ void Scanner::write(std::string& out, const Opts& o) {
         std::string args;
 #if VITALS_LINUX
         char sb[2048];
-        if (auto t = read_at(proc_fd_.get(), std::format("{}/status", p.pid), sb, sizeof sb))
+        if (auto t = read_at(proc_fd_.get(), std::format("{}/status", p.pid), sb, sizeof sb, true))
             if (auto uid = parse_status_uid(*t)) user = users_.name(*uid);
         if (o.args) {
             char cb[512];
-            if (auto t = read_at(proc_fd_.get(), std::format("{}/cmdline", p.pid), cb, sizeof cb)) args = cmdline(*t);
+            if (auto t = read_at(proc_fd_.get(), std::format("{}/cmdline", p.pid), cb, sizeof cb, false)) args = cmdline(*t);
         }
 #endif
 #if VITALS_MACOS
