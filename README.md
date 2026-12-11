@@ -361,6 +361,7 @@ bedside --version
 bedside daemon [--data DIR] [--socket P]      collector + read-only API
        [--log FILE]                          messages to FILE (kept under 1 MiB), not stderr
 bedside status                                daemon, storage use per tier, projection
+bedside reload                                daemon re-reads [retention] and [budget] (or SIGHUP)
 bedside show [-n 30]                          the latest samples, one line each
 bedside tail [-n 10]                          the same, then follow new samples
 bedside summary --since 7d [--json]           avg/p5/p50/p95/max, time above thresholds,
@@ -660,7 +661,15 @@ mem_graphs = "merged"         # btop memory box: "merged" or "split"
 raw = 30
 1m = 730
 15m = 3650
+jobs = 180                    # per-job series and summaries (jobs/)
 agents = 30                   # how far back a first start reads agent logs; per-day rows kept
+
+[budget]                      # size limits on top of the retention; unset = unlimited
+raw = "500M"                  # 500M, 2G, 800k (binary units); a bare number is MB
+1m = "1G"
+15m = "250M"
+jobs = "100M"
+total = "2G"                  # raw + 1m + 15m + jobs together
 
 [agents]                      # coding-agent tracking (agents = false at the top turns it off)
 scan_seconds = 5              # how often appended log bytes are read
@@ -698,6 +707,24 @@ url = "http://192.0.2.10"
 Data lives in `~/.local/state/bedside` (`data_dir` in the config, or
 `--data`), the socket is `$XDG_RUNTIME_DIR/bedside.sock` (else `sock` in the
 data dir), and TCP listeners and host addresses default to port 7777.
+
+Retention deletes whole files once they are older than their tier's
+retention. `[budget]` caps the size as well: after each hourly retention
+pass, a category over its budget loses its oldest whole files (raw hours,
+1m days, 15m weeks, jobs days and months) until it fits; over `total`, the
+file deleted is the oldest one of the category furthest through its own
+retention (oldest file's age ÷ retention; ties go raw, 1m, 15m, jobs), so
+each loses about the same share of its history. The newest file of each
+kind, today's and this week's or month's files, the WAL (the open hour),
+`jobs/live.state` and `agents/` are never deleted, so a budget below
+those can be exceeded. The daemon logs each pass that deletes files.
+`bedside status` shows each category's use, growth per day (from the last
+week's complete files), the size its retention leads to, and how many days
+a budget holds. In the TUI, `S` in the `?` overlay opens the same figures
+for the host shown; on the local host ←/→ change the retention and budgets
+and Enter writes them into this config file (only those keys) and has the
+daemon reload them (`bedside reload` or SIGHUP after editing by hand).
+Remote hosts are read-only there.
 
 The TCP API is read-only. It can require a per-client token (below);
 without one, anything that can reach the port can read every series, the

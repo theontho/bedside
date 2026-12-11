@@ -34,6 +34,10 @@ pub mod req {
     pub const SENSORS: u8 = b'n';
     /// i64 since, u8 flags: coding agents (answer `G`, JSON)
     pub const AGENTS: u8 = b'g';
+    /// no payload: re-read `[retention]` and `[budget]` from the daemon's
+    /// config file (answer `O`, text). Local socket or pipe only: a TCP
+    /// client gets `E` "LocalOnly".
+    pub const RELOAD: u8 = b'l';
 }
 
 /// `g` flags: leave out session ids, paths, branches and titles.
@@ -50,6 +54,7 @@ pub mod resp {
     pub const PROCS: u8 = b'P';
     pub const SENSORS: u8 = b'N';
     pub const AGENTS: u8 = b'G';
+    pub const RELOADED: u8 = b'O';
 }
 
 /// Start a frame of `ty` in `b`; returns the offset to pass to `end`.

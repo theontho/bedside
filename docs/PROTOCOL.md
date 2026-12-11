@@ -151,11 +151,20 @@ would only run into the rate limit.
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
 | `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details) | `G` |
+| `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 
 The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;
 `sensors=1`, absent where the platform has no sensor readings; `agents=…`,
 absent with `agents = false`); clients send them only then, and show no
 process, sensors or agents box otherwise.
+
+`l` makes the daemon re-read `[retention]` and `[budget]` from its config
+file, as SIGHUP does (`bedside reload` sends it); the tiers and budgets
+apply from the next retention pass (the hourly seal), jobs' retention from
+its next daily pass. It is the only request that changes anything, so it is
+served on the local socket or pipe only: a TCP client gets `E` `LocalOnly`
+(authenticated or not). A config file the daemon cannot parse is answered
+`E` `ReloadFailed` and the settings stay as they were.
 
 ### Processes (`p` → `P`)
 
@@ -286,6 +295,7 @@ is included. Unknown names yield a series with scale 0 and no data.
 | `J`  | jobs | JSON: `{"live":[...],"done":[...],"agent_coord":true}` |
 | `P`  | processes | text (see "Processes") |
 | `N`  | sensors | text (see "Sensors") |
+| `O`  | reloaded | text: the retention and budgets now in use |
 | `A`  | auth challenge | u8 mode (0 off, 2 required), 32-byte nonce with mode 2 |
 | `K`  | authenticated | text, the client's token name |
 | `E`  | error | text (error name) |
@@ -386,6 +396,8 @@ A daemon with tracking off answers `E` `NoAgents`.
 | `sensors` | `1` | the daemon answers `n` |
 | `agents` | `claude,codex` or `none` | the daemon answers `g`; the agents with logs on the host (absent: `agents = false`) |
 | `fan.N`, `fan.N.max` | `fan.0=Fan 1`, `fan.0.max=5779` | label and maximum rpm of fan series `fan.N` |
+| `store.<c>` | `store.raw=9646899,2306867,2592000,52428800,102` | disk use of `raw`, `1m`, `15m` or `jobs`: bytes, bytes per day (recent growth; empty until known), retention seconds, budget bytes (empty: none), files. Measured every 5 minutes and after each seal or reload |
+| `store.total` | `store.total=12416613,2563787,,1073741824,144` | the four together: bytes, bytes per day, (empty), `[budget] total`, files |
 
 Unknown keys must be ignored.
 

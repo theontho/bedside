@@ -49,6 +49,8 @@ pub struct Config {
     pub psu_efficiency: f64,
     pub tiers: Tiers,
     pub jobs_retention: i64,
+    /// [budget]: size limits on top of the retention (crate::budget)
+    pub budgets: crate::budget::Budgets,
     pub listen: Vec<String>,
     pub hosts: Vec<Host>,
     pub plug: Plug,
@@ -110,6 +112,7 @@ impl Default for Config {
             psu_efficiency: 0.9,
             tiers: Tiers::default(),
             jobs_retention: 180 * 86400,
+            budgets: crate::budget::Budgets::default(),
             listen: Vec::new(),
             hosts: Vec::new(),
             plug: Plug::default(),
@@ -372,6 +375,13 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                     _ => {}
                 }
             }
+            "budget" => {
+                let b = crate::budget::parse_size(val).map_err(|e| format!("line {}: {e}", lineno + 1))?;
+                match cfg.budgets.slot(key) {
+                    Some(slot) => *slot = b,
+                    None => return Err(format!("line {}: [budget] {key}: want raw, 1m, 15m, jobs or total", lineno + 1)),
+                }
+            }
             "cache" => {
                 if key == "ttl" {
                     cfg.cache_ttl = sys::parse_duration(val).ok_or_else(|| format!("bad duration '{val}'"))?;
@@ -436,6 +446,151 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `text` with the keys of `[section]` set (Some) or removed (None), every
+/// other line, comment and section kept as it is. A set key keeps its
+/// line, spelling and trailing comment; a missing one is added after the
+/// section's last line, or in a new section at the end.
+pub fn set_keys(text: &str, section: &str, keys: &[(&str, Option<String>)]) -> String {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    if lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    let mut done = vec![false; keys.len()];
+    let mut cur = String::new();
+    // where the first [section] ends: after its last key line
+    let mut insert_at: Option<usize> = None;
+    let (mut seen, mut in_first) = (false, false);
+    let mut i = 0;
+    while i < lines.len() {
+        let code = strip_comment(&lines[i]).trim_matches(|c| c == ' ' || c == '\t' || c == '\r');
+        if code.starts_with('[') {
+            cur = code.trim_matches(|c| c == ' ' || c == '[' || c == ']').to_string();
+            in_first = cur == section && !seen;
+            if in_first {
+                seen = true;
+                insert_at = Some(i + 1);
+            }
+            i += 1;
+            continue;
+        }
+        if cur == section && !code.is_empty() {
+            if in_first {
+                insert_at = Some(i + 1);
+            }
+            if let Some(eq) = code.find('=') {
+                let k = unquote(code[..eq].trim_matches(|c| c == ' ' || c == '\t'));
+                if let Some(ki) = keys.iter().position(|(name, _)| *name == k) {
+                    done[ki] = true;
+                    match &keys[ki].1 {
+                        None => {
+                            lines.remove(i);
+                            if insert_at.is_some_and(|at| at > i) {
+                                insert_at = insert_at.map(|at| at - 1);
+                            }
+                            continue;
+                        }
+                        Some(v) => {
+                            let line = &lines[i];
+                            let code_raw = strip_comment(line);
+                            let comment = &line[code_raw.len()..];
+                            let eqpos = code_raw.find('=').unwrap_or(code_raw.len());
+                            let mut new = format!("{} = {v}", code_raw[..eqpos].trim_end());
+                            if !comment.is_empty() {
+                                // the comment stays in its column when the value fits
+                                let pad = code_raw.len().max(new.len() + 1);
+                                while new.len() < pad {
+                                    new.push(' ');
+                                }
+                                new.push_str(comment);
+                            }
+                            lines[i] = new;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let missing: Vec<String> = keys.iter().zip(&done).filter(|(_, d)| !**d).filter_map(|((k, v), _)| v.as_ref().map(|v| format!("{k} = {v}"))).collect();
+    if !missing.is_empty() {
+        match insert_at {
+            Some(at) => {
+                for (n, l) in missing.into_iter().enumerate() {
+                    lines.insert(at + n, l);
+                }
+            }
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{section}]"));
+                lines.extend(missing);
+            }
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// A retention as written to the config: whole days bare ("30"), else "90m".
+pub fn fmt_retention(secs: i64) -> String {
+    if secs % 86400 == 0 { (secs / 86400).to_string() } else { format!("\"{}m\"", secs.div_euclid(60).max(1)) }
+}
+
+/// The `[retention]` and `[budget]` settings the TUI's storage page edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Storage {
+    /// raw, 1m, 15m, jobs (seconds)
+    pub retention: [i64; 4],
+    pub budgets: crate::budget::Budgets,
+}
+
+impl Storage {
+    pub fn of(cfg: &Config) -> Storage {
+        Storage { retention: [cfg.tiers.raw.retention, cfg.tiers.m1.retention, cfg.tiers.m15.retention, cfg.jobs_retention], budgets: cfg.budgets }
+    }
+}
+
+/// Write the settings of `st` that differ from `old` into the config file
+/// at `path` (created when missing), changing only those `[retention]` and
+/// `[budget]` keys. A budget set to unlimited loses its line.
+pub fn save_storage(path: &std::path::Path, old: &Storage, st: &Storage) -> io::Result<()> {
+    let text = match sys::read_file(path, 1 << 20) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
+    let names = crate::budget::NAMES;
+    let ret: Vec<(&str, Option<String>)> =
+        (0..4).filter(|&i| st.retention[i] != old.retention[i]).map(|i| (names[i], Some(fmt_retention(st.retention[i])))).collect();
+    let size = |b: Option<u64>| b.map(|b| format!("\"{}\"", crate::budget::fmt_size(b)));
+    let mut bud: Vec<(&str, Option<String>)> =
+        (0..4).filter(|&i| st.budgets.cat[i] != old.budgets.cat[i]).map(|i| (names[i], size(st.budgets.cat[i]))).collect();
+    if st.budgets.total != old.budgets.total {
+        bud.push(("total", size(st.budgets.total)));
+    }
+    if ret.is_empty() && bud.is_empty() && path.exists() {
+        return Ok(());
+    }
+    let text = if ret.is_empty() { text } else { set_keys(&text, "retention", &ret) };
+    let text = if bud.is_empty() { text } else { set_keys(&text, "budget", &bud) };
+    // a mistake here must not leave a config the daemon refuses
+    let mut check = Config::default();
+    apply(&mut check, &text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
+    let file = path.file_name().and_then(|n| n.to_str()).unwrap_or("config.toml");
+    sys::mkdirp(dir)?;
+    sys::write_atomic(dir, file, text.as_bytes())
+}
+
+/// Re-read only `[retention]` and `[budget]` from the config file at `path`.
+pub fn load_storage(path: &std::path::Path) -> io::Result<Storage> {
+    let mut cfg = load(Some(&path.to_string_lossy()))?;
+    finish(&mut cfg);
+    Ok(Storage::of(&cfg))
 }
 
 #[cfg(test)]
@@ -517,6 +672,64 @@ url = "http://192.0.2.10"
         apply(&mut cfg, "interval = 2.5\nfsync_seconds = 1e10").unwrap();
         assert_eq!(cfg.interval, 2);
         assert_eq!(cfg.fsync_seconds, u32::MAX);
+    }
+
+    #[test]
+    fn budget_section() {
+        let mut cfg = Config::default();
+        assert!(!cfg.budgets.any(), "no budget by default");
+        apply(&mut cfg, "[budget]\nraw = \"500MB\"\n1m = 2G\n15m = 800k\njobs = 50\ntotal = \"off\"\n").unwrap();
+        assert_eq!(cfg.budgets.cat, [Some(500 << 20), Some(2 << 30), Some(800 << 10), Some(50 << 20)]);
+        assert_eq!(cfg.budgets.total, None);
+        apply(&mut cfg, "[budget]\ntotal = 1.5G").unwrap();
+        assert_eq!(cfg.budgets.total, Some(3 << 29));
+        let e = apply(&mut cfg, "[budget]\nraw = lots").unwrap_err();
+        assert!(e.starts_with("line 2: bad size 'lots'"), "{e}");
+        assert!(apply(&mut cfg, "[budget]\nraw = -1G").is_err());
+        assert!(apply(&mut cfg, "[budget]\nraw = 99999999999999T").is_err(), "overflow");
+        assert!(apply(&mut cfg, "[budget]\nagents = 1G").unwrap_err().contains("want raw, 1m, 15m, jobs or total"));
+        apply(&mut cfg, "[retention]\njobs = 20").unwrap();
+        assert_eq!(cfg.jobs_retention, 20 * 86400);
+    }
+
+    /// Saving the storage page's settings changes only those keys: comments,
+    /// other sections and key spellings stay; a removed budget loses its line.
+    #[test]
+    fn storage_settings_rewrite_only_their_keys() {
+        let text = "# my bedside\nprice_per_kwh = 0.3   # cheap\n\n[retention]   # days\nraw = 30      # a month\n\"1m\" = 730\n# keep agents short\nagents = 7\n\n[budget]\njobs = \"100M\" # tiny\n\n[hosts]\nnas = \"nas:7777\"\n";
+        let dir = crate::store::TmpDir::new("cfg-storage");
+        let p = dir.0.join("config.toml");
+        std::fs::write(&p, text).unwrap();
+        let before = load(Some(p.to_str().unwrap())).unwrap();
+        let mut st = Storage::of(&before);
+        assert_eq!(st.retention, [30 * 86400, 730 * 86400, 3650 * 86400, 180 * 86400]);
+        st.retention[0] = 7 * 86400;
+        st.retention[2] = 90 * 60; // not whole days
+        st.budgets.cat[0] = Some(250 << 20);
+        st.budgets.cat[3] = None;
+        st.budgets.total = Some(2 << 30);
+        save_storage(&p, &Storage::of(&before), &st).unwrap();
+        let out = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(
+            out,
+            "# my bedside\nprice_per_kwh = 0.3   # cheap\n\n[retention]   # days\nraw = 7       # a month\n\"1m\" = 730\n# keep agents short\nagents = 7\n15m = \"90m\"\n\n[budget]\nraw = \"250M\"\ntotal = \"2G\"\n\n[hosts]\nnas = \"nas:7777\"\n"
+        );
+        let after = load(Some(p.to_str().unwrap())).unwrap();
+        assert_eq!(Storage::of(&after), st);
+        assert_eq!((after.price_per_kwh, after.agents_retention, after.hosts.len()), (Some(0.3), 7 * 86400, 1));
+        // no file yet: sections are created; unchanged settings write nothing
+        let q = dir.0.join("new.toml");
+        let mut s2 = Storage::of(&Config::default());
+        save_storage(&q, &s2, &s2).unwrap();
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), "");
+        s2.budgets.cat[1] = Some(1 << 30);
+        save_storage(&q, &Storage::of(&Config::default()), &s2).unwrap();
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), "[budget]\n1m = \"1G\"\n");
+        // set_keys: a key in a repeated section is changed where it is
+        assert_eq!(
+            set_keys("[budget]\nraw = 1\n[x]\n[budget]\ntotal = 2\n", "budget", &[("total", Some("3".into())), ("jobs", Some("4".into()))]),
+            "[budget]\nraw = 1\njobs = 4\n[x]\n[budget]\ntotal = 3\n"
+        );
     }
 
     #[test]

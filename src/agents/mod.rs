@@ -1179,6 +1179,11 @@ impl Tracker {
         }
     }
 
+    /// A reloaded `[retention] agents`.
+    pub fn set_retention(&mut self, secs: i64) {
+        self.o.retention = secs;
+    }
+
     pub fn shutdown(&mut self) {
         self.save(sys::now());
         // a running query is killed (and reaped) with its Db
