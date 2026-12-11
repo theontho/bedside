@@ -76,8 +76,10 @@ fn build(caps: &[Captured], sessions: &[String], start: i64, n: usize) -> Minute
         }
         let m = m as usize;
         let t = mm.tok.entry(c.kind).or_insert_with(|| std::array::from_fn(|_| vec![0; n]));
+        // saturating: the counts come from logs (a u64 past i64::MAX, or
+        // many large events in one minute, would overflow and abort)
         for (j, v) in [c.u.inp, c.u.out, c.u.cache_r, c.u.cache_w, c.u.reason].into_iter().enumerate() {
-            t[j][m] += v as i64;
+            t[j][m] = t[j][m].saturating_add(i64::try_from(v).unwrap_or(i64::MAX));
         }
         if let Some(x) = c.u.cost {
             mm.cost.insert(c.kind);
@@ -170,7 +172,7 @@ fn window(mm: &Minutes, start: i64, interval: u32, slots: usize, old: &HashMap<S
                 }
                 let v: Vec<i64> = slot_min.iter().map(|m| m.map_or(0, |m| t[j][m])).collect();
                 for (a, x) in tot[j].iter_mut().zip(&v) {
-                    *a += x;
+                    *a = a.saturating_add(*x);
                 }
                 any_cost |= j == 5;
                 out.push((tok_name(Some(k), j), scale_of(j), v));
@@ -178,7 +180,7 @@ fn window(mm: &Minutes, start: i64, interval: u32, slots: usize, old: &HashMap<S
             let s = &mm.ses[&k];
             let v: Vec<i64> = slot_min.iter().map(|m| m.map_or(0, |m| s[m])).collect();
             for (a, x) in tot_ses.iter_mut().zip(&v) {
-                *a += x;
+                *a = a.saturating_add(*x);
             }
             out.push((ses_name(Some(k)), 1, v));
             any_tot = true;
@@ -188,7 +190,7 @@ fn window(mm: &Minutes, start: i64, interval: u32, slots: usize, old: &HashMap<S
                 if let Some((sc, v)) = old.get(&tok_name(Some(k), j)) {
                     for (a, &x) in tj.iter_mut().zip(v) {
                         if x != MISSING {
-                            *a += store::rescale(x, *sc, scale_of(j));
+                            *a = a.saturating_add(store::rescale(x, *sc, scale_of(j)));
                         }
                     }
                     any_cost |= j == 5;
@@ -198,7 +200,7 @@ fn window(mm: &Minutes, start: i64, interval: u32, slots: usize, old: &HashMap<S
             if let Some((_, v)) = old.get(&ses_name(Some(k))) {
                 for (a, &x) in tot_ses.iter_mut().zip(v) {
                     if x != MISSING {
-                        *a += x;
+                        *a = a.saturating_add(x);
                     }
                 }
             }
@@ -550,5 +552,33 @@ F\tweird line kept\n";
         assert!(!w.iter().any(|(n, ..)| n == "tok.codex.in"), "untouched series are not rewritten");
         assert!(!w.iter().any(|(n, ..)| n == "tok.pi.cost"), "no cost series without a cost");
         assert!(managed("tok.claude.in") && managed("ses") && !managed("cpu") && !managed("tok_x"));
+    }
+
+    /// Token sums saturate: counts from logs past i64::MAX (or many large
+    /// ones in a minute), and stored series near it, overflowed (an abort
+    /// in release builds, which check overflow).
+    #[test]
+    fn huge_counts_saturate() {
+        let s = vec!["a".to_string()];
+        let caps = [
+            cap(Kind::Claude, 1000 * 60, u64::MAX, None, 0, false),
+            cap(Kind::Claude, 1000 * 60 + 1, 1, None, 0, false),
+            cap(Kind::Pi, 1000 * 60, 1 << 62, None, 0, false),
+            cap(Kind::Pi, 1000 * 60 + 2, 1 << 62, None, 0, false),
+        ];
+        let mm = build(&caps, &s, 1000 * 60, 2);
+        assert_eq!(mm.tok[&Kind::Claude][0][0], i64::MAX);
+        assert_eq!(mm.tok[&Kind::Pi][0][0], i64::MAX);
+        let mut old = HashMap::new();
+        old.insert("tok.codex.in".to_string(), (1, vec![i64::MAX - 1; 60]));
+        old.insert("tok.codex.out".to_string(), (1, vec![i64::MAX; 60]));
+        old.insert("tok.codex.cost".to_string(), (1, vec![i64::MAX; 60]));
+        old.insert("ses.codex".to_string(), (1, vec![i64::MAX; 60]));
+        let w = window(&mm, 1000 * 60, 2, 60, &old);
+        let get = |n: &str| w.iter().find(|(x, ..)| x == n).map(|(_, _, v)| v.clone()).unwrap();
+        assert_eq!(get("tok.in")[0], i64::MAX);
+        assert_eq!(get("tok.out")[0], i64::MAX);
+        assert_eq!(get("tok.cost")[0], i64::MAX);
+        assert_eq!(get("ses")[0], i64::MAX);
     }
 }
