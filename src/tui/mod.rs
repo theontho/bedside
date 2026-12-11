@@ -1,6 +1,4 @@
-//! `bedside` TUI. Two looks: the btop-style view (the default; see
-//! `btop/`) and the classic view (one column on a narrow terminal, two on a
-//! wide one, graphs that grow with the space). Both have history zoom and
+//! `bedside` TUI: the btop-style view (see `btop/`) with history zoom and
 //! scrollback from the daemon's rollups, a jobs view, host switching with a
 //! per-host cache, a fleet view of every host and a power/cost line. Falls
 //! back to sampling locally when no daemon runs on the local socket, and
@@ -25,11 +23,10 @@ use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
 mod app;
-mod classic;
 mod conn;
+mod draw;
 mod fmt;
 mod keys;
-mod layout;
 mod model;
 mod settings;
 #[cfg(test)]
@@ -49,12 +46,11 @@ pub mod term;
 
 use app::*;
 pub use app::{ZOOM_LEVELS, dump_size, main};
-use classic::*;
 use conn::*;
+use draw::*;
 pub(crate) use fmt::human;
 use fmt::*;
 use keys::*;
-use layout::*;
 use model::*;
 use zoom::*;
 
@@ -90,7 +86,8 @@ pub(crate) fn masked<'a>(privacy: u8, level: u8, prefix: &str, n: usize, real: &
 /// TUI options from the command line.
 #[derive(Clone, Debug, Default)]
 pub struct Opts {
-    /// --style btop|classic (over the config's `style`).
+    /// --style btop|classic (over the config's `style`); "classic" was
+    /// removed and falls back to btop with a warning.
     pub style: Option<String>,
     /// --fleet: start in the fleet view.
     pub fleet: bool,
@@ -109,13 +106,6 @@ const MAX_GPUS: usize = 4;
 const MAX_CACHED: usize = 10;
 
 pub(crate) const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
-
-/// TUI look.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum ViewStyle {
-    Classic,
-    Btop,
-}
 
 /// Everything but the screen, so drawing can borrow state and screen apart.
 pub(crate) struct State<'c> {
@@ -146,7 +136,6 @@ pub(crate) struct State<'c> {
     agents: agentsview::View,
     interval_s: u32,
     quit: bool,
-    style: ViewStyle,
     /// btop memory box: one graph per kind instead of the stacked one.
     mem_split: bool,
     /// btop net graph: one scale for download and upload ("sync").
@@ -171,9 +160,6 @@ pub(crate) struct State<'c> {
     menu_page: usize,
     /// Config path to auto-persist `[btop]`/`[theme]` changes to (None in tests/--dump).
     persist_cfg: Option<std::path::PathBuf>,
-    /// Single-column (narrow) classic layout this frame: compact per-core numbers.
-    narrow: bool,
-    layout: Layout,
     cache: Vec<Option<Box<HostCache>>>,
     /// Host whose state is loaded (None before the first connect).
     loaded: Option<usize>,
@@ -316,7 +302,6 @@ impl<'c> State<'c> {
             agents: agentsview::View::default(),
             interval_s: 1,
             quit: false,
-            style: if cfg.style == "classic" { ViewStyle::Classic } else { ViewStyle::Btop },
             mem_split: cfg.mem_graphs == "split",
             net_sync: false,
             net_iface: None,
@@ -331,8 +316,6 @@ impl<'c> State<'c> {
             menu_vmax: 0,
             menu_page: 0,
             persist_cfg: None,
-            narrow: false,
-            layout: Layout::default(),
             cache: (0..MAX_CACHED).map(|_| None).collect(),
             loaded: None,
             cache_ttl: cfg.cache_ttl,
@@ -434,7 +417,7 @@ impl<'c> State<'c> {
     /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least
     /// one box visible. Returns true when visibility changed.
     fn toggle_panel(&mut self, idx: usize) -> bool {
-        if idx >= btop::BOX_COUNT || self.style != ViewStyle::Btop || self.show_jobs || self.show_agents || self.show_fleet {
+        if idx >= btop::BOX_COUNT || self.show_jobs || self.show_agents || self.show_fleet {
             return false;
         }
         let kind = btop::kind_of(self.scr_w, self.scr_h);

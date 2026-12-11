@@ -101,11 +101,6 @@ impl Opts {
     }
 }
 
-/// Smallest terminal the btop view draws on; smaller ones use classic.
-pub fn fits(w: usize, h: usize) -> bool {
-    w >= 16 && h >= 2
-}
-
 /// Box placement from the terminal size and which boxes exist, never from
 /// their content: a value that adds or drops a line moves nothing, so the
 /// layout is sticky by construction. `has_gpu` here also shows the GPU box.

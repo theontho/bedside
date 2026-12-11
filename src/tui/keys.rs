@@ -191,15 +191,7 @@ impl<'c> State<'c> {
                     b'0' => self.apply_preset(0),
                     b'1' => self.apply_preset(1),
                     b'2' => self.apply_preset(2),
-                    b'b' | b'B' => {
-                        self.style = if self.style == ViewStyle::Classic { ViewStyle::Btop } else { ViewStyle::Classic };
-                        self.layout.valid = false;
-                        self.show_help = false;
-                    }
-                    b'p' | b'P' => {
-                        self.privacy = (self.privacy + 1) % 3;
-                        self.layout.valid = false;
-                    }
+                    b'p' | b'P' => self.privacy = (self.privacy + 1) % 3,
                     b'W' | b'w' => self.save_btop_config(),
                     b'S' => self.open_storage(),
                     _ => continue,
@@ -207,7 +199,7 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
-            if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'j' | b'J' | b'a' | b'A' | b'b' | b'B' | b'?' | b'L') {
+            if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'j' | b'J' | b'a' | b'A' | b'?' | b'L') {
                 self.show_menu = false;
             }
             // typing a custom period: digits, backspace, Enter, Esc
@@ -347,13 +339,6 @@ impl<'c> State<'c> {
                     self.reconnect_at_ns = 0;
                     self.want_connect = true;
                 }
-                b'b' | b'B' => {
-                    self.style = if self.style == ViewStyle::Classic { ViewStyle::Btop } else { ViewStyle::Classic };
-                    self.layout.valid = false;
-                    if self.mode != Mode::Live {
-                        self.z_dirty = true;
-                    }
-                }
                 b's' | b'S' => {
                     self.net_sync = !self.net_sync;
                     let on = self.net_sync;
@@ -368,10 +353,7 @@ impl<'c> State<'c> {
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
-                b'p' | b'P' => {
-                    self.privacy = (self.privacy + 1) % 3;
-                    self.layout.valid = false;
-                }
+                b'p' | b'P' => self.privacy = (self.privacy + 1) % 3,
                 b'0' if self.show_menu => self.apply_preset(0),
                 b'1'..=b'9' => {
                     let idx = (k - b'1') as usize;
@@ -676,7 +658,7 @@ impl<'c> State<'c> {
                 if k == b'f' {
                     self.show_jobs = false;
                     self.show_agents = false;
-                } else if matches!(k, b'\t' | b'b' | b'?') && self.show_fleet {
+                } else if matches!(k, b'\t' | b'?') && self.show_fleet {
                     self.toggle_fleet();
                 }
                 self.on_keys(&[k])
@@ -701,7 +683,6 @@ impl<'c> State<'c> {
             if let Some(f) = self.fleet.as_mut() {
                 f.close();
             }
-            self.layout.valid = false;
             return;
         }
         let f = self.fleet.get_or_insert_with(|| Box::new(fleet::Fleet::new(&self.hosts)));
