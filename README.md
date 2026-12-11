@@ -880,6 +880,11 @@ Measured on the machines it was developed on (details in
 
 ## Other implementations
 
+The shootout is moving to its own repository,
+[bedside-testlangs](https://github.com/theontho/bedside-testlangs), which
+has the full history; `testlangs/` will be removed from this one once the
+last pending port has moved over. New work on the ports goes there.
+
 [testlangs/](testlangs/README.md) holds the ten other implementations from
 the shootout: Zig (the former reference) and ports to C, C++, Odin, Go,
 Nim, Swift, Objective-C, Python and TypeScript. They are frozen: no new
