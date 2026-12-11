@@ -144,9 +144,9 @@ impl<'c> State<'c> {
         let h = self.hosts[self.host_i].clone();
         if self.host_i == 0 {
             self.start_local();
-            let addr = if privacy() >= 1 { "this host" } else { &h.addr };
+            let addr = if self.privacy >= 1 { "this host" } else { &h.addr };
             self.set_status(format_args!("no daemon on {addr}: sampling locally, retrying in {wait}s"));
-        } else if privacy() >= 1 {
+        } else if self.privacy >= 1 {
             let name = self.host_name().into_owned();
             self.set_status(format_args!("cannot connect to {name}; retrying in {wait}s (r now)"));
         } else {

@@ -120,8 +120,8 @@ pub struct FHost {
 }
 
 impl FHost {
-    fn label(&self) -> std::borrow::Cow<'_, str> {
-        super::masked(1, "host ", self.idx + 1, self.info.get("host").unwrap_or(&self.name))
+    fn label(&self, privacy: u8) -> std::borrow::Cow<'_, str> {
+        super::masked(privacy, 1, "host ", self.idx + 1, self.info.get("host").unwrap_or(&self.name))
     }
 
     fn schedule(&mut self) {
@@ -620,7 +620,7 @@ impl Fleet {
     }
 
     /// `o`: the options the requests follow (periods, token kinds).
-    pub fn set_sub(&mut self, sub: Sub, o: &super::btheme::Opts) {
+    pub fn set_sub(&mut self, sub: Sub, o: &super::btheme::Opts, privacy: u8) {
         if sub != self.sub {
             for h in &mut self.hosts {
                 h.agents.req_ns = 0;
@@ -633,7 +633,7 @@ impl Fleet {
             return;
         }
         let now = sys::mono_ns();
-        let no_details = super::privacy() >= 1;
+        let no_details = privacy >= 1;
         let days = self.jobs.days(o.job_days);
         for h in &mut self.hosts {
             if h.dup {
@@ -703,17 +703,17 @@ impl Fleet {
     }
 
     /// Merge the hosts' answers into the sub-view's list when one changed.
-    fn rebuild_sub(&mut self, o: &super::btheme::Opts) {
+    fn rebuild_sub(&mut self, o: &super::btheme::Opts, privacy: u8) {
         if !std::mem::take(&mut self.sub_dirty) {
             return;
         }
         if self.sub == Sub::Agents {
             let answers: Vec<(String, &[u8])> =
-                self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label().into_owned(), h.agents.raw.as_slice())).collect();
+                self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label(privacy).into_owned(), h.agents.raw.as_slice())).collect();
             self.agents.set_fleet(&answers, o.agent_days);
         } else {
             let shown = || self.hosts.iter().filter(|h| !h.dup && h.jobs_feed.have());
-            let feeds: Vec<(String, &super::jobsview::Feed)> = shown().map(|h| (h.label().into_owned(), &h.jobs_feed)).collect();
+            let feeds: Vec<(String, &super::jobsview::Feed)> = shown().map(|h| (h.label(privacy).into_owned(), &h.jobs_feed)).collect();
             let prices: Vec<(Option<f64>, String)> =
                 shown().map(|h| (h.info.num("price_per_kwh"), h.info.get("currency").unwrap_or("$").to_string())).collect();
             self.jobs.set_fleet(&feeds, &prices, o.job_days);
@@ -723,10 +723,10 @@ impl Fleet {
 
     /// Headless: after gather(), ask for the sub-view and wait (at most
     /// `ms`) until every host that tracks it has answered.
-    pub fn gather_sub(&mut self, sub: Sub, ms: u64, o: &super::btheme::Opts) {
+    pub fn gather_sub(&mut self, sub: Sub, ms: u64, o: &super::btheme::Opts, privacy: u8) {
         let until = sys::mono_ns() + ms * 1_000_000;
         let mut pfds = Vec::new();
-        self.set_sub(sub, o);
+        self.set_sub(sub, o, privacy);
         while sys::mono_ns() < until {
             let waiting = self.hosts.iter().any(|h| {
                 let (on, a) = match sub {
@@ -745,7 +745,7 @@ impl Fleet {
             }
             super::poll_fds(&mut pfds, 100);
             self.handle(&pfds);
-            self.set_sub(sub, o);
+            self.set_sub(sub, o, privacy);
         }
     }
 
@@ -1053,7 +1053,7 @@ pub(crate) fn draw(f: &mut Fleet, cx: &Ctx, s: &mut Screen, status: &str, mut hi
 /// The fleet's agents or jobs view: every host's list merged.
 pub(crate) fn draw_sub(f: &mut Fleet, cx: &Ctx, s: &mut Screen) {
     let sub = f.sub;
-    f.rebuild_sub(cx.o);
+    f.rebuild_sub(cx.o, cx.privacy);
     let tracked = f.sub_tracked(sub);
     let connected = f.hosts.iter().any(|h| !h.dup && (h.conn.is_some() || h.have));
     if sub == Sub::Agents {
@@ -1090,7 +1090,7 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     let col = box_ink(cx, i);
     btop::frame(cx, s, r, col);
     let num = SUPERSCRIPT.get(h.idx).copied().unwrap_or("");
-    let name = h.label();
+    let name = h.label(cx.privacy);
     let name = super::cut(&name, r.w.saturating_sub(6));
     let mut x = 2;
     x += tag(cx, s, r, x, 0, col, &[(num, cx.hi_st()), (name, cx.title_st())], false);
@@ -1132,7 +1132,7 @@ fn host_box(cx: &Ctx, s: &mut Screen, r: Rect, h: &FHost, i: usize) {
     // bottom border: CPU model
     if let Some(model) = h.info.get("cpu")
         && r.h > 2
-        && super::privacy() < 2
+        && cx.privacy < 2
     {
         let ml = model.len().min(r.w.saturating_sub(8));
         if ml > 4 {
@@ -1337,7 +1337,7 @@ fn info_row(s: &mut Screen, g: Reg, h: &FHost) {
     if !h.top_name.is_empty()
         && let Some(cpu) = h.top_cpu
     {
-        parts.push(if super::privacy() >= 2 { sf!(48, "top {:.0}%", cpu) } else { sf!(48, "top {} {:.0}%", h.top_name, cpu) });
+        parts.push(if cx.privacy >= 2 { sf!(48, "top {:.0}%", cpu) } else { sf!(48, "top {} {:.0}%", h.top_name, cpu) });
     }
     let mut x = 0;
     for (i, p) in parts.iter().enumerate() {
@@ -1547,7 +1547,7 @@ mod tests {
         // the `since` of the jobs request the fleet sends now
         fn ask(f: &mut Fleet, srv: &mut crate::sys::LocalStream) -> i64 {
             f.hosts[0].jobs.req_ns = 0;
-            f.set_sub(Sub::Jobs, &crate::tui::btheme::Opts::DEFAULT);
+            f.set_sub(Sub::Jobs, &crate::tui::btheme::Opts::DEFAULT, 0);
             let mut fr = [0u8; 13];
             srv.read_exact(&mut fr).unwrap();
             assert_eq!(fr[4], proto::req::JOBS);
@@ -1577,7 +1577,7 @@ mod tests {
         assert!(h.jobs_feed.have());
         assert_eq!(ask(&mut f, &mut srv), end - 120, "then only what ended since the newest end held");
         f.sub_dirty = true;
-        f.rebuild_sub(&crate::tui::btheme::Opts::DEFAULT);
+        f.rebuild_sub(&crate::tui::btheme::Opts::DEFAULT, 0);
         assert!(f.jobs.feed.have());
         assert_eq!(f.jobs.feed.since(now), end - 120);
     }

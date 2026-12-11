@@ -367,7 +367,7 @@ impl State<'_> {
         // the palette and options this frame is drawn with: copied once, so
         // drawing borrows them while it changes the rest of the state
         let (th, o) = (*self.look.theme(), *self.look.opts());
-        let cx = &btop::Ctx::new(&th, &o);
+        let cx = &btop::Ctx::new(&th, &o, self.privacy);
         // `?` over whichever view is shown (not over the touch menu, nor a
         // window too small for any view)
         let full = self.draw_view(cx, s);
@@ -617,7 +617,7 @@ impl State<'_> {
             (true, false) => "s sync",
         };
         let panels_hint = if btop_ && btop::kind_of(self.scr_w, self.scr_h) != btop::Kind::Ticker { "1-8 panels" } else { "" };
-        let pv = match privacy() {
+        let pv = match cx.privacy {
             0 => "p privacy",
             1 => "p privacy:names",
             _ => "p privacy:all",
@@ -770,7 +770,7 @@ impl State<'_> {
         let cx = p.cx;
         let d = &self.dir;
         let pre = g.prefix;
-        p.section(if privacy() >= 2 { "GPU" } else { g.name });
+        p.section(if cx.privacy >= 2 { "GPU" } else { g.name });
         let rw = right_width(p.w);
         let tkey = if g.kind == GpuKind::Amd { sf!(32, "t.agpu") } else { sf!(32, "{pre}.t") };
         let temp = d.get(&tkey).map_or_else(SBuf::new, |c| cx.temp(c));
@@ -880,7 +880,7 @@ impl State<'_> {
             // rates are looked up by the real device; privacy masks the label only
             let r = d.get(&sf!(64, "d.{real}.r")).unwrap_or(0.0);
             let w = d.get(&sf!(64, "d.{real}.w")).unwrap_or(0.0);
-            let dn = masked(2, "disk", di + 1, real);
+            let dn = masked(cx.privacy, 2, "disk", di + 1, real);
             let dn = dn.as_ref();
             let right = sf!(48, "▼{} ▲{}", cx.human(r * 1024.0, ""), cx.human(w * 1024.0, ""));
             p.bar_line(cut(dn, lw), d.get(name), &right, rw.max(ulen(&right)), None, lw);
@@ -891,7 +891,7 @@ impl State<'_> {
             let Some(size) = d.get(name) else { continue };
             let Some(used) = d.get(&sf!(64, "fs.{lbl}.used")) else { continue };
             vol_i += 1;
-            let lbl = masked(2, "vol", vol_i, lbl);
+            let lbl = masked(cx.privacy, 2, "vol", vol_i, lbl);
             let lbl = lbl.as_ref();
             let right = sf!(40, "{}/{}", cx.human(used * 1048576.0, ""), cx.human(size * 1048576.0, ""));
             p.bar_line(cut(lbl, lw), (size > 0.0).then(|| 100.0 * used / size), &right, rw.max(ulen(&right)), None, lw);
@@ -926,7 +926,7 @@ impl State<'_> {
         let mut line = sf!(192, "peak {}", cx.human(top, "/s"));
         // tailscale separately
         if let Some((ts_rx, ts_tx)) = self.vpn_rates() {
-            let _ = write!(line, "  ·  {} ▼{} ▲{}", vpn_label(), cx.human(ts_rx, "/s"), cx.human(ts_tx, "/s"));
+            let _ = write!(line, "  ·  {} ▼{} ▲{}", vpn_label(cx.privacy), cx.human(ts_rx, "/s"), cx.human(ts_tx, "/s"));
         }
         if self.zoomed() {
             let (a, b) = (sys::fmt_local(self.z.start), sys::fmt_local(self.z.end));
