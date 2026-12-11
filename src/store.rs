@@ -219,7 +219,22 @@ pub fn list_chunks(dir: &Path) -> Vec<i64> {
 }
 
 pub fn read_chunk(dir: &Path, start: i64) -> io::Result<Vec<u8>> {
-    sys::read_file(dir.join(chunk_name(start)), 256 << 20)
+    let mut buf = Vec::new();
+    read_chunk_into(dir, start, &mut buf)?;
+    Ok(buf)
+}
+
+/// Read a chunk into a reusable buffer (failing if > 256 MiB).
+fn read_chunk_into(dir: &Path, start: i64, buf: &mut Vec<u8>) -> io::Result<()> {
+    use std::io::Read;
+    const MAX: usize = 256 << 20;
+    let mut f = std::fs::File::open(dir.join(chunk_name(start)))?;
+    buf.clear();
+    let n = (&mut f).take(MAX as u64 + 1).read_to_end(buf)?;
+    if n > MAX {
+        return Err(io::Error::other("file too large"));
+    }
+    Ok(())
 }
 
 /// Move an unreadable chunk aside (name.bad) instead of overwriting it.
@@ -554,19 +569,6 @@ pub fn pick_tier(tiers: &Tiers, start: i64, step: u32, now: i64) -> Tier {
         return *t;
     }
     all.iter().find(|t| start >= now - t.retention).copied().unwrap_or(tiers.m15)
-}
-
-/// Read a chunk into a reusable buffer (failing if > 256 MiB).
-fn read_chunk_into(dir: &Path, start: i64, buf: &mut Vec<u8>) -> io::Result<()> {
-    use std::io::Read;
-    const MAX: usize = 256 << 20;
-    let mut f = std::fs::File::open(dir.join(chunk_name(start)))?;
-    buf.clear();
-    let n = (&mut f).take(MAX as u64 + 1).read_to_end(buf)?;
-    if n > MAX {
-        return Err(io::Error::other("file too large"));
-    }
-    Ok(())
 }
 
 /// Reusable session for ascending time-sliced local file queries: lists the tier's
