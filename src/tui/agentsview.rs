@@ -4,8 +4,13 @@
 //! per kind and plan limits. Data comes from the daemon's `g` request every
 //! 2 s. Columns are dropped as the window narrows; at privacy 1 and above
 //! repositories and titles are not shown (and not asked for).
+//!
+//! In the fleet view (`f`, then `a`) the same view shows every host's
+//! sessions at once: the fleet asks each host that tracks agents, and the
+//! answers are merged here with a host column, today's totals summed per
+//! kind, plan limits at their highest use and the tokens/min line summed.
 use super::term::{Color, Screen, Style};
-use super::{BLOCKS, Mode, SBuf, Tracks, human, privacy, sf, ulen};
+use super::{BLOCKS, ListScroll, Mode, SBuf, Tracks, human, more_tag, privacy, sf, ulen};
 use crate::agents::report::{age, count, money, repo_label, short_model};
 use crate::json::{self, Value};
 use crate::proto::{self, Conn};
@@ -57,6 +62,8 @@ fn draw_spark_row(s: &mut Screen, x: usize, y: usize, w: usize, src: &[f64], sty
 }
 
 const MAX_ROWS: usize = 64;
+/// Sessions kept from all hosts together in the fleet view.
+const MAX_FLEET_ROWS: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Sort {
@@ -80,6 +87,10 @@ impl Sort {
 
 #[derive(Default, Clone, Debug)]
 struct Row {
+    /// the host it runs on (fleet view only)
+    host: String,
+    /// that host's clock when it answered (ages are on its clock)
+    now: i64,
     kind: String,
     state: String,
     repo: String,
@@ -90,6 +101,11 @@ struct Row {
     cpu: Option<f64>,
     rss: Option<f64>,
     tok_min: f64,
+    /// input not read from the cache (fresh input plus cache writes), input
+    /// read from the cache, output (with reasoning), and all four together
+    inp: f64,
+    cached: f64,
+    out: f64,
     tok: f64,
     cost: Option<f64>,
     subs: f64,
@@ -103,6 +119,8 @@ struct Row {
 struct Today {
     kind: String,
     tok: f64,
+    inp: f64,
+    cached: f64,
     out: f64,
     cost: Option<f64>,
     sessions: f64,
@@ -117,7 +135,13 @@ pub struct View {
     spark: Vec<f64>,
     now: i64,
     have: bool,
+    /// merged from the fleet's hosts (host column, fleet footer)
+    fleet: bool,
+    /// hosts whose answer is in the fleet view
+    hosts: usize,
     pub sort: Sort,
+    /// sessions scrolled past (arrows, PgUp/PgDn, wheel)
+    pub scroll: ListScroll,
     /// Last answer as received (the per-host cache keeps a copy).
     pub raw: Vec<u8>,
     pub cached_at: i64,
@@ -152,7 +176,11 @@ impl View {
     }
 
     pub fn reset(&mut self) {
-        *self = View { sort: self.sort, ..View::default() };
+        *self = View {
+            sort: self.sort,
+            scroll: ListScroll::default(),
+            ..View::default()
+        };
     }
 
     /// Sort keys of the view: t tokens/min, c CPU, m memory, n most recent.
@@ -181,17 +209,52 @@ impl View {
     }
 
     fn parse(&mut self, payload: &[u8]) {
-        let Ok(text) = std::str::from_utf8(payload) else { return };
-        let Ok(v) = json::parse(text) else { return };
-        if !matches!(v, Value::Obj(_)) {
-            return;
+        let Some(v) = parse_obj(payload) else { return };
+        self.clear_data();
+        self.fleet = false;
+        self.add(&v, "");
+        self.have = true;
+        self.sort_rows();
+    }
+
+    /// The fleet view: every host's last answer (label, payload), merged.
+    /// Nothing to show until one of them parses.
+    pub fn set_fleet(&mut self, answers: &[(String, &[u8])]) {
+        self.clear_data();
+        self.fleet = true;
+        self.cached_at = 0;
+        for (host, p) in answers {
+            if let Some(v) = parse_obj(p) {
+                self.add(&v, host);
+                self.hosts += 1;
+            }
         }
+        self.have = self.hosts > 0;
+        self.sort_rows();
+        self.rows.truncate(MAX_FLEET_ROWS);
+    }
+
+    fn clear_data(&mut self) {
+        self.rows.clear();
+        self.today.clear();
+        self.limits.clear();
+        self.spark.clear();
+        self.now = 0;
+        self.hosts = 0;
+    }
+
+    /// Add one host's answer: its sessions, today's totals per kind (summed
+    /// with what is there), its limits (the higher use wins: hosts signed in
+    /// to the same account report the same limit) and its tokens/min line
+    /// (summed, aligned on the newest minute).
+    fn add(&mut self, v: &Value, host: &str) {
         let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]);
-        self.now = v.num_of("t").unwrap_or(0.0) as i64;
-        self.rows = arr("live")
-            .iter()
-            .take(MAX_ROWS)
-            .map(|o| Row {
+        let now = v.num_of("t").unwrap_or(0.0) as i64;
+        self.now = self.now.max(now);
+        self.rows.extend(arr("live").iter().take(MAX_ROWS).map(|o| {
+            Row {
+                host: host.into(),
+                now,
                 kind: o.str_of("kind").into(),
                 state: o.str_of("state").into(),
                 repo: repo_label(o.str_of("repo"), o.str_of("worktree")),
@@ -202,6 +265,9 @@ impl View {
                 cpu: o.num_of("cpu"),
                 rss: o.num_of("rss"),
                 tok_min: o.num_of("tok_min").unwrap_or(0.0),
+                inp: fresh_in(o),
+                cached: o.num_of("cache_r").unwrap_or(0.0),
+                out: o.num_of("out").unwrap_or(0.0),
                 tok: o.num_of("tok").unwrap_or(0.0),
                 cost: o.num_of("cost"),
                 subs: o.num_of("subagents").unwrap_or(0.0),
@@ -209,22 +275,53 @@ impl View {
                 jobs: o.get("jobs").and_then(Value::as_arr).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
                 jobs_cpu_h: o.num_of("jobs_cpu_h").unwrap_or(0.0),
                 jobs_mem_peak: o.num_of("jobs_mem_peak").unwrap_or(0.0),
-            })
-            .collect();
-        self.today = arr("today")
-            .iter()
-            .map(|o| Today {
+            }
+        }));
+        for o in arr("today") {
+            let t = Today {
                 kind: o.str_of("kind").into(),
                 tok: o.num_of("tok").unwrap_or(0.0),
+                inp: fresh_in(o),
+                cached: o.num_of("cache_r").unwrap_or(0.0),
                 out: o.num_of("out").unwrap_or(0.0),
                 cost: o.num_of("cost"),
                 sessions: o.num_of("sessions").unwrap_or(0.0),
-            })
+            };
+            match self.today.iter_mut().find(|x| x.kind == t.kind) {
+                Some(x) => {
+                    x.tok += t.tok;
+                    x.inp += t.inp;
+                    x.cached += t.cached;
+                    x.out += t.out;
+                    x.sessions += t.sessions;
+                    x.cost = match (x.cost, t.cost) {
+                        (None, None) => None,
+                        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+                    };
+                }
+                None => self.today.push(t),
+            }
+        }
+        for o in arr("limits") {
+            let name = format!("{} {}", o.str_of("kind"), o.str_of("name"));
+            let pct = o.num_of("used_pct").unwrap_or(0.0);
+            match self.limits.iter_mut().find(|(n, _)| *n == name) {
+                Some(l) => l.1 = l.1.max(pct),
+                None => self.limits.push((name, pct)),
+            }
+        }
+        let sp: Vec<f64> = arr("spark")
+            .iter()
+            .map(|x| x.as_f64().unwrap_or(0.0))
             .collect();
-        self.limits = arr("limits").iter().map(|o| (format!("{} {}", o.str_of("kind"), o.str_of("name")), o.num_of("used_pct").unwrap_or(0.0))).collect();
-        self.spark = arr("spark").iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
-        self.have = true;
-        self.sort_rows();
+        if sp.len() > self.spark.len() {
+            let pad = sp.len() - self.spark.len();
+            self.spark.splice(0..0, std::iter::repeat_n(0.0, pad));
+        }
+        let off = self.spark.len() - sp.len();
+        for (d, x) in self.spark[off..].iter_mut().zip(&sp) {
+            *d += x;
+        }
     }
 
     /// `supported`: None while the host's info is unknown, Some(false) when
@@ -236,11 +333,19 @@ impl View {
         }
         let tx = super::view_title(s, host, " · agents", if self.have { self.cached_at } else { 0 });
         let msg = if !connected {
-            Some("agents need a daemon (bedside daemon)")
+            Some(if self.fleet {
+                "no host of the fleet is connected yet"
+            } else {
+                "agents need a daemon (bedside daemon)"
+            })
         } else if supported.is_none() || (supported == Some(true) && !self.have) {
             Some("loading…")
         } else if supported == Some(false) {
-            Some(crate::agents::MSG_OFF)
+            Some(if self.fleet {
+                "no host of the fleet tracks agents"
+            } else {
+                crate::agents::MSG_OFF
+            })
         } else {
             None
         };
@@ -281,36 +386,66 @@ impl View {
         let mut y = 1;
         let working = self.rows.iter().filter(|r| r.state == "working").count();
         if y < foot_y {
-            super::section_rule(s, y, &sf!(48, " sessions {} · working {working} ", self.rows.len()));
+            let hosts = if self.fleet {
+                sf!(24, "· {} hosts ", self.hosts)
+            } else {
+                sf!(24, "")
+            };
+            super::section_rule(
+                s,
+                y,
+                &sf!(
+                    72,
+                    " sessions {} · working {working} {hosts}",
+                    self.rows.len()
+                ),
+            );
             y += 1;
         }
         let hide = privacy() >= 1;
         let has_jobs = self.rows.iter().any(|r| !r.jobs.is_empty());
         // columns: (title, width); dropped from the end of this priority list
         // as the window narrows; repo takes the rest
-        let cols: [(&str, usize); 10] = [
+        let cols: [(&str, usize); 13] = [
             ("state", 8),
             ("tok/min", 8),
             ("graph", 12),
-            ("tokens", 8),
+            ("total", 7),
             ("cpu%", 5),
             ("cost", 8),
+            ("input", 7),
+            ("cached", 7),
+            ("output", 7),
             ("jobs", if has_jobs { 18 } else { 0 }),
             ("age", 6),
             ("rss", 6),
             ("model", 14),
         ];
+        // fleet: the host first, as wide as the longest name (4 to 16)
+        let host_w = if self.fleet {
+            self.rows
+                .iter()
+                .map(|r| ulen(&r.host))
+                .max()
+                .unwrap_or(0)
+                .clamp(4, 16)
+                + 1
+        } else {
+            0
+        };
         let kind_w = 8;
         let min_repo = 10;
-        let mut used = kind_w + min_repo;
-        let mut on = [false; 10];
+        let mut used = host_w + kind_w + min_repo;
+        let mut on = [false; 13];
         for (i, (_, cw)) in cols.iter().enumerate() {
             if *cw > 0 && used + cw < w {
                 on[i] = true;
                 used += cw + 1;
             }
         }
-        let repo_w = (w.saturating_sub(used - min_repo)).max(1).min(w.saturating_sub(kind_w));
+        let repo_w = (w.saturating_sub(used - min_repo))
+            .max(1)
+            .min(w.saturating_sub(host_w + kind_w));
         if self.rows.is_empty() {
             if y < foot_y {
                 s.text(0, y, "no agent sessions in the last 15 minutes", Style::DIM, w);
@@ -318,8 +453,18 @@ impl View {
             }
         } else if y < foot_y {
             // header
-            let mut x = s.text(0, y, "kind", Style::DIM, kind_w.min(w));
-            x = x.max(kind_w);
+            if host_w > 0 {
+                s.text(0, y, "host", Style::DIM, host_w.min(w));
+            }
+            let mut x = host_w
+                + s.text(
+                    host_w,
+                    y,
+                    "kind",
+                    Style::DIM,
+                    kind_w.min(w.saturating_sub(host_w)),
+                );
+            x = x.max(host_w + kind_w);
             s.text(x, y, "repo", Style::DIM, repo_w);
             x += repo_w;
             for (i, (name, cw)) in cols.iter().enumerate() {
@@ -335,32 +480,64 @@ impl View {
         let reserve = if self.today.is_empty() { 0 } else { 1 + self.today.len().min(4) } + limit_lines;
         // rows first; the totals below only when there is room for both
         let avail = foot_y.saturating_sub(y);
-        let rows_room = if avail > reserve + 1 { avail - reserve } else { avail };
-        let row_end = y + rows_room.min(self.rows.len());
-        for r in &self.rows {
+        let rows_room = if avail > reserve + 1 {
+            avail - reserve
+        } else {
+            avail
+        };
+        let first = self.scroll.layout(self.rows.len(), rows_room);
+        let row_end = y + rows_room.min(self.rows.len() - first);
+        let more = more_tag(first, row_end - y, self.rows.len());
+        if !more.is_empty() && w > ulen(&more) + 2 && foot_y > 1 {
+            s.text(w - ulen(&more) - 2, 1, &more, Style::BOLD, ulen(&more));
+        }
+        for r in &self.rows[first..] {
             if y >= row_end {
                 break;
             }
-            let st = if r.state == "working" { Style::fg(Color::Green) } else { Style::PLAIN };
-            s.text(0, y, &r.kind, Style::BOLD, kind_w.saturating_sub(1).min(w));
-            let mut name = if hide { "-".to_string() } else { r.repo.clone() };
+            let st = if r.state == "working" {
+                Style::fg(Color::Green)
+            } else {
+                Style::PLAIN
+            };
+            if host_w > 0 {
+                s.text(0, y, &r.host, Style::fg(Color::Cyan), (host_w - 1).min(w));
+            }
+            s.text(
+                host_w,
+                y,
+                &r.kind,
+                Style::BOLD,
+                kind_w.saturating_sub(1).min(w.saturating_sub(host_w)),
+            );
+            let mut name = if hide {
+                "-".to_string()
+            } else {
+                r.repo.clone()
+            };
             if r.subs > 0.0 {
                 let _ = write!(name, " +{}", r.subs);
             }
             if !hide && !r.title.is_empty() && repo_w > ulen(&name) + 12 {
                 let _ = write!(name, " · {}", r.title);
             }
-            let nw = s.text(kind_w, y, &super::fmt_cut(repo_w.saturating_sub(1) * 4, format_args!("{name}")), Style::PLAIN, repo_w.saturating_sub(1));
+            let nw = s.text(
+                host_w + kind_w,
+                y,
+                &super::fmt_cut(repo_w.saturating_sub(1) * 4, format_args!("{name}")),
+                Style::PLAIN,
+                repo_w.saturating_sub(1),
+            );
             if !hide && !r.title.is_empty() && nw > ulen(&r.repo) {
                 // the title part, dimmed
-                let tx0 = kind_w + ulen(&r.repo);
-                for i in tx0..kind_w + nw {
+                let tx0 = host_w + kind_w + ulen(&r.repo);
+                for i in tx0..host_w + kind_w + nw {
                     if let Some(c) = s.back.get_mut(y * s.w + i) {
                         c.st = Style::DIM;
                     }
                 }
             }
-            let mut x = kind_w + repo_w;
+            let mut x = host_w + kind_w + repo_w;
             for (i, (name, cw)) in cols.iter().enumerate() {
                 if !on[i] {
                     continue;
@@ -381,9 +558,22 @@ impl View {
                 }
                 let (txt, sty): (SBuf<32>, Style) = match *name {
                     "state" => (sf!(32, "{}", r.state), st),
-                    "tok/min" => (sf!(32, "{}", count(r.tok_min)), if r.tok_min > 0.0 { Style::fg(Color::Cyan) } else { Style::DIM }),
-                    "tokens" => (sf!(32, "{}", count(r.tok)), Style::PLAIN),
-                    "cpu%" => (r.cpu.map_or(sf!(32, "-"), |c| sf!(32, "{:.0}", c)), super::pct_color(r.cpu)),
+                    "tok/min" => (
+                        sf!(32, "{}", count(r.tok_min)),
+                        if r.tok_min > 0.0 {
+                            Style::fg(Color::Cyan)
+                        } else {
+                            Style::DIM
+                        },
+                    ),
+                    "total" => (sf!(32, "{}", count(r.tok)), Style::PLAIN),
+                    "input" => (sf!(32, "{}", count(r.inp)), Style::PLAIN),
+                    "cached" => (sf!(32, "{}", count(r.cached)), Style::DIM),
+                    "output" => (sf!(32, "{}", count(r.out)), Style::PLAIN),
+                    "cpu%" => (
+                        r.cpu.map_or(sf!(32, "-"), |c| sf!(32, "{:.0}", c)),
+                        super::pct_color(r.cpu),
+                    ),
                     "cost" => (sf!(32, "{}", money(r.cost)), Style::fg(Color::Yellow)),
                     "jobs" => {
                         if r.jobs.is_empty() {
@@ -397,8 +587,19 @@ impl View {
                             (tag, Style::fg(Color::Cyan))
                         }
                     }
-                    "age" => (if r.start > 0 { sf!(32, "{}", age(self.now - r.start)) } else { sf!(32, "-") }, Style::DIM),
-                    "rss" => (r.rss.map_or(sf!(32, "-"), |m| sf!(32, "{}", &*human(m, ""))), Style::PLAIN),
+                    "age" => (
+                        if r.start > 0 {
+                            sf!(32, "{}", age(r.now - r.start))
+                        } else {
+                            sf!(32, "-")
+                        },
+                        Style::DIM,
+                    ),
+                    "rss" => (
+                        r.rss
+                            .map_or(sf!(32, "-"), |m| sf!(32, "{}", &*human(m, ""))),
+                        Style::PLAIN,
+                    ),
                     "model" => (sf!(32, "{}", r.model), Style::DIM),
                     _ => (sf!(32, ""), Style::DIM),
                 };
@@ -418,7 +619,17 @@ impl View {
                 if y >= foot_y.saturating_sub(limit_lines) || y >= foot_y {
                     break;
                 }
-                let line = sf!(128, "{:<8}{:>8} tokens  {:>7} out  {:>8}  {:.0} sessions", t.kind, count(t.tok), count(t.out), money(t.cost), t.sessions);
+                let line = sf!(
+                    160,
+                    "{:<8}{:>8} total  {:>7} input  {:>7} cached  {:>7} output  {:>8}  {:.0} sessions",
+                    t.kind,
+                    count(t.tok),
+                    count(t.inp),
+                    count(t.cached),
+                    count(t.out),
+                    money(t.cost),
+                    t.sessions
+                );
                 s.text(0, y, &line, Style::PLAIN, w);
                 y += 1;
             }
@@ -430,9 +641,33 @@ impl View {
                 x += s.text(x, y, &t, super::pct_color(Some(*pct)), w.saturating_sub(x));
             }
         }
-        let foot = sf!(160, "a back · q quits · {} · +/- zoom · sort {} (t tok/min c cpu m mem n recent)", zm.mode.name(), self.sort.name());
+        let foot = if self.fleet {
+            sf!(
+                160,
+                "a back · q quits · f host view · 1-9 open a host · sort {} (t tok/min c cpu m mem n recent) · ↑↓ scroll",
+                self.sort.name()
+            )
+        } else {
+            sf!(
+                160,
+                "a back · q quits · {} · +/- zoom · sort {} (t tok/min c cpu m mem n recent)",
+                zm.mode.name(),
+                self.sort.name()
+            )
+        };
         s.text(0, foot_y, &foot, Style::DIM, w);
     }
+}
+
+/// Input tokens not read from the cache: fresh input and cache writes
+/// (`tok` = this + `cache_r` + `out`).
+fn fresh_in(o: &Value) -> f64 {
+    o.num_of("in").unwrap_or(0.0) + o.num_of("cache_w").unwrap_or(0.0)
+}
+
+fn parse_obj(payload: &[u8]) -> Option<Value> {
+    let v = json::parse(std::str::from_utf8(payload).ok()?).ok()?;
+    matches!(v, Value::Obj(_)).then_some(v)
 }
 
 #[cfg(test)]
@@ -457,7 +692,7 @@ mod tests {
         assert_eq!(v.rows.len(), 2);
         assert_eq!(v.rows[0].kind, "claude", "busiest first");
         let mut s = Screen::default();
-        s.resize(140, 12);
+        s.resize(160, 12);
         v.draw(&mut s, "box", true, Some(true), &Zoom::default());
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
         assert!(row(&s, 0).starts_with("box · agents"), "{all}");
@@ -501,6 +736,90 @@ mod tests {
         assert!(v.on_key(b'n'));
         assert_eq!(v.rows[0].kind, "claude");
         assert!(!v.on_key(b'x'));
+    }
+
+    #[test]
+    fn fleet_merges_hosts_with_a_host_column_summed_totals_and_scrolls() {
+        let other: &[u8] = br#"{"t":1796724005,"kinds":["claude"],
+          "live":[{"kind":"claude","state":"idle","model":"claude-sonnet-5-5","repo":"/w/other","start":1796723000,"last":1796723500,"tok_min":0,"in":5,"out":7,"cache_r":100,"cache_w":3,"tok":115,"cost":0.25}],
+          "today":[{"kind":"claude","in":10,"out":20,"cache_r":30,"cache_w":40,"tok":100,"cost":1.5,"sessions":2}],
+          "limits":[{"kind":"codex","name":"5h","used_pct":40.0}],
+          "spark":[1,2,3]}"#;
+        let mut v = View::default();
+        v.set_fleet(&[
+            ("mac".into(), ANSWER),
+            ("gpu-box".into(), other),
+            ("dead".into(), b"not json"),
+        ]);
+        assert_eq!((v.rows.len(), v.hosts), (3, 2));
+        assert_eq!(v.today.len(), 1);
+        let t = &v.today[0];
+        // claude today: in 1 + 10, cache_w 4 + 40 -> input 55; cached 3 + 30
+        assert_eq!(
+            (t.tok, t.inp, t.cached, t.out, t.sessions),
+            (110.0, 55.0, 33.0, 22.0, 3.0)
+        );
+        assert_eq!(t.cost, Some(2.0));
+        assert_eq!(
+            v.limits,
+            vec![("codex 5h".to_string(), 91.0)],
+            "highest use wins"
+        );
+        assert_eq!(v.spark.len(), 10);
+        assert_eq!(
+            &v.spark[7..],
+            &[161.0, 322.0, 643.0],
+            "summed on the newest minute"
+        );
+        let mut s = Screen::default();
+        s.resize(200, 12);
+        v.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+        let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
+        assert!(
+            row(&s, 1).contains("sessions 3 · working 1 · 2 hosts"),
+            "{all}"
+        );
+        assert!(row(&s, 2).starts_with("host"), "{all}");
+        assert!(
+            row(&s, 2).contains("input")
+                && row(&s, 2).contains("cached")
+                && row(&s, 2).contains("output")
+                && row(&s, 2).contains("total"),
+            "{all}"
+        );
+        assert!(row(&s, 3).starts_with("mac"), "{all}");
+        assert!(
+            all.contains("gpu-box claude") && all.contains("other"),
+            "{all}"
+        );
+        assert!(row(&s, 11).contains("1-9 open a host"), "{all}");
+        // 3 sessions, 2 rows of room: scrolls by one, no further
+        s.resize(200, 6);
+        s.clear();
+        v.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+        assert!(row(&s, 1).contains("▼ 1 more"), "{}", row(&s, 1));
+        assert!(v.scroll.nav(super::super::Nav::End));
+        assert!(!v.scroll.nav(super::super::Nav::Down));
+        s.clear();
+        v.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+        assert!(row(&s, 1).contains("▲ 1 more"), "{}", row(&s, 1));
+        for w in [1usize, 5, 12, 20, 33, 60, 99, 200] {
+            for h in [1usize, 2, 3, 5, 8, 30] {
+                let mut s = Screen::default();
+                s.resize(w, h);
+                v.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+                assert_eq!(s.clipped, 0, "{w}x{h}");
+            }
+        }
+        // nothing answered: loading; nobody tracks agents: says so
+        let mut e = View::default();
+        e.set_fleet(&[]);
+        s.clear();
+        e.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+        assert!(row(&s, 2).contains("loading"));
+        s.clear();
+        e.draw(&mut s, "fleet", true, Some(false), &Zoom::default());
+        assert!(row(&s, 2).contains("no host of the fleet tracks agents"));
     }
 
     fn set_privacy_for_test(l: u8) {
