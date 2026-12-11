@@ -606,7 +606,6 @@ impl FileQuerySession {
             return;
         }
         let end = res.end();
-        let step = res.step as i64;
         let chunk_secs = self.tier.chunk_secs as i64;
         // Advance cursor past chunks that end at or before res.start (ascending queries).
         while self.cursor < self.chunks.len() && self.chunks[self.cursor].saturating_add(chunk_secs) <= res.start {
@@ -630,56 +629,7 @@ impl FileQuerySession {
                 continue;
             }
             let slots = cr.slots as usize;
-            let iv = cr.interval as i64;
-            // Precompute the exact slot index range [i_start, i_end) that falls in [res.start, end).
-            let iv128 = iv as i128;
-            let i_start = if cr.start >= res.start {
-                0usize
-            } else {
-                let diff = res.start as i128 - cr.start as i128;
-                let k = (diff + iv128 - 1) / iv128;
-                if k >= slots as i128 {
-                    continue;
-                }
-                k as usize
-            };
-            let i_end = {
-                let diff = end as i128 - cr.start as i128;
-                if diff <= 0 {
-                    continue;
-                }
-                let k = (diff + iv128 - 1) / iv128;
-                (k.min(slots as i128)) as usize
-            };
-            if i_start >= i_end {
-                continue;
-            }
-            // Compute starting bucket and remainder once; advance without division in the inner loop.
-            let t0 = cr.start as i128 + i_start as i128 * iv128;
-            let off0 = t0 - res.start as i128;
-            if off0 < 0 {
-                continue;
-            }
-            let b0 = (off0 / step as i128) as usize;
-            let rem0 = (off0 % step as i128) as i64;
-            if b0 >= res.nb {
-                continue;
-            }
-            let one_to_one = iv == step;
-            let iv_le_step = iv <= step;
-            // the next slot's bucket and offset in it, without a division per slot
-            let advance = |b: &mut usize, rem: &mut i64| {
-                *rem += iv;
-                if *rem >= step {
-                    if iv_le_step {
-                        *rem -= step;
-                        *b += 1;
-                    } else {
-                        *b += (*rem / step) as usize;
-                        *rem %= step;
-                    }
-                }
-            };
+            let Some(w) = slot_window(cr.start, cr.interval, slots, res) else { continue };
             while let Ok(Some(e)) = cr.next_entry() {
                 let si = match &self.name_idx {
                     Some(m) => match m.get(e.name.as_ref()) {
@@ -699,86 +649,166 @@ impl FileQuerySession {
                 if sr.scale == 0 {
                     sr.scale = e.scale;
                 }
-                let same_scale = e.scale == sr.scale;
                 let to_scale = sr.scale;
-                let aggs = &mut sr.aggs;
-                let nb = res.nb;
                 if cr.kind == Kind::Raw {
-                    if one_to_one && same_scale {
-                        let count = (i_end - i_start).min(nb - b0);
-                        for (v, agg) in self.cols[i_start..i_start + count].iter().zip(&mut aggs[b0..b0 + count]) {
-                            if *v != MISSING {
-                                agg.add_raw(*v);
-                            }
-                        }
-                    } else if same_scale && step % iv == 0 {
-                        // a whole number of slots per bucket: after the first
-                        // (partial) bucket, every bucket takes step / iv slots,
-                        // so fold each run into its bucket in registers (the
-                        // same additions, in the same order)
-                        let per = (step / iv) as usize;
-                        let mut take = ((step - rem0 + iv - 1) / iv) as usize;
-                        let mut i = i_start;
-                        let mut b = b0;
-                        while i < i_end && b < nb {
-                            let n = take.min(i_end - i);
-                            let agg = &mut aggs[b];
-                            let (mut cnt, mut lo, mut hi, mut sum) = (agg.n, agg.min, agg.max, agg.sum);
-                            for &v in &self.cols[i..i + n] {
-                                if v != MISSING {
-                                    cnt += 1;
-                                    lo = lo.min(v);
-                                    hi = hi.max(v);
-                                    sum += v as f64;
-                                }
-                            }
-                            *agg = Agg { n: cnt, min: lo, max: hi, sum };
-                            i += n;
-                            b += 1;
-                            take = per;
-                        }
-                    } else {
-                        let mut b = b0;
-                        let mut rem = rem0;
-                        for &v in &self.cols[i_start..i_end] {
-                            if b >= nb {
-                                break;
-                            }
-                            if v != MISSING {
-                                aggs[b].add_raw(if same_scale { v } else { rescale(v, e.scale, to_scale) });
-                            }
-                            advance(&mut b, &mut rem);
-                        }
-                    }
+                    fold_raw(&w, &self.cols, &mut sr.aggs, e.scale, to_scale);
                 } else {
-                    let cn = &self.cols[COL_N * slots..];
-                    let cmin = &self.cols[COL_MIN * slots..];
-                    let cavg = &self.cols[COL_AVG * slots..];
-                    let cmax = &self.cols[COL_MAX * slots..];
-                    let mut b = b0;
-                    let mut rem = rem0;
-                    for i in i_start..i_end {
-                        if b >= nb {
-                            break;
-                        }
-                        let n = cn[i];
-                        if n != MISSING && n > 0 {
-                            if same_scale {
-                                aggs[b].add_rollup(n, cmin[i], cavg[i], cmax[i]);
-                            } else {
-                                aggs[b].add_rollup(
-                                    n,
-                                    rescale(cmin[i], e.scale, to_scale),
-                                    rescale(cavg[i], e.scale, to_scale),
-                                    rescale(cmax[i], e.scale, to_scale),
-                                );
-                            }
-                        }
-                        advance(&mut b, &mut rem);
-                    }
+                    fold_rollup(&w, &self.cols, slots, &mut sr.aggs, e.scale, to_scale);
                 }
             }
         }
+    }
+}
+
+/// Where a chunk's slots land in a query's buckets: the slots
+/// [i_start, i_end) fall in [res.start, res.end()), the first of them in
+/// bucket `b0` at `rem0` seconds into it.
+struct SlotWindow {
+    i_start: usize,
+    i_end: usize,
+    b0: usize,
+    rem0: i64,
+    /// slot interval and bucket step (s)
+    iv: i64,
+    step: i64,
+    nb: usize,
+}
+
+impl SlotWindow {
+    /// The next slot's bucket and offset in it, without a division per slot.
+    fn advance(&self, b: &mut usize, rem: &mut i64) {
+        *rem += self.iv;
+        if *rem >= self.step {
+            if self.iv <= self.step {
+                *rem -= self.step;
+                *b += 1;
+            } else {
+                *b += (*rem / self.step) as usize;
+                *rem %= self.step;
+            }
+        }
+    }
+}
+
+/// The slots of a chunk starting at `cstart` that fall in `res`; None when
+/// none do.
+fn slot_window(cstart: i64, interval: u32, slots: usize, res: &QueryResult) -> Option<SlotWindow> {
+    let end = res.end();
+    let step = res.step as i64;
+    let iv = interval as i64;
+    // Precompute the exact slot index range [i_start, i_end) that falls in [res.start, end).
+    let iv128 = iv as i128;
+    let i_start = if cstart >= res.start {
+        0usize
+    } else {
+        let diff = res.start as i128 - cstart as i128;
+        let k = (diff + iv128 - 1) / iv128;
+        if k >= slots as i128 {
+            return None;
+        }
+        k as usize
+    };
+    let i_end = {
+        let diff = end as i128 - cstart as i128;
+        if diff <= 0 {
+            return None;
+        }
+        let k = (diff + iv128 - 1) / iv128;
+        (k.min(slots as i128)) as usize
+    };
+    if i_start >= i_end {
+        return None;
+    }
+    // Compute starting bucket and remainder once; advance without division in the inner loop.
+    let t0 = cstart as i128 + i_start as i128 * iv128;
+    let off0 = t0 - res.start as i128;
+    if off0 < 0 {
+        return None;
+    }
+    let b0 = (off0 / step as i128) as usize;
+    let rem0 = (off0 % step as i128) as i64;
+    if b0 >= res.nb {
+        return None;
+    }
+    Some(SlotWindow { i_start, i_end, b0, rem0, iv, step, nb: res.nb })
+}
+
+/// Add the raw values `vals` (one per slot, at `from_scale`) in the window
+/// to `aggs` (at `to_scale`).
+fn fold_raw(w: &SlotWindow, vals: &[i64], aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
+    let (i_start, i_end, b0, nb, iv, step) = (w.i_start, w.i_end, w.b0, w.nb, w.iv, w.step);
+    let same_scale = from_scale == to_scale;
+    if iv == step && same_scale {
+        let count = (i_end - i_start).min(nb - b0);
+        for (v, agg) in vals[i_start..i_start + count].iter().zip(&mut aggs[b0..b0 + count]) {
+            if *v != MISSING {
+                agg.add_raw(*v);
+            }
+        }
+    } else if same_scale && step % iv == 0 {
+        // a whole number of slots per bucket: after the first
+        // (partial) bucket, every bucket takes step / iv slots,
+        // so fold each run into its bucket in registers (the
+        // same additions, in the same order)
+        let per = (step / iv) as usize;
+        let mut take = ((step - w.rem0 + iv - 1) / iv) as usize;
+        let mut i = i_start;
+        let mut b = b0;
+        while i < i_end && b < nb {
+            let n = take.min(i_end - i);
+            let agg = &mut aggs[b];
+            let (mut cnt, mut lo, mut hi, mut sum) = (agg.n, agg.min, agg.max, agg.sum);
+            for &v in &vals[i..i + n] {
+                if v != MISSING {
+                    cnt += 1;
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                    sum += v as f64;
+                }
+            }
+            *agg = Agg { n: cnt, min: lo, max: hi, sum };
+            i += n;
+            b += 1;
+            take = per;
+        }
+    } else {
+        let mut b = b0;
+        let mut rem = w.rem0;
+        for &v in &vals[i_start..i_end] {
+            if b >= nb {
+                break;
+            }
+            if v != MISSING {
+                aggs[b].add_raw(if same_scale { v } else { rescale(v, from_scale, to_scale) });
+            }
+            w.advance(&mut b, &mut rem);
+        }
+    }
+}
+
+/// Add the rollup buckets in `cols` (the four columns of `slots` each, at
+/// `from_scale`) in the window to `aggs` (at `to_scale`).
+fn fold_rollup(w: &SlotWindow, cols: &[i64], slots: usize, aggs: &mut [Agg], from_scale: u32, to_scale: u32) {
+    let same_scale = from_scale == to_scale;
+    let cn = &cols[COL_N * slots..];
+    let cmin = &cols[COL_MIN * slots..];
+    let cavg = &cols[COL_AVG * slots..];
+    let cmax = &cols[COL_MAX * slots..];
+    let mut b = w.b0;
+    let mut rem = w.rem0;
+    for i in w.i_start..w.i_end {
+        if b >= w.nb {
+            break;
+        }
+        let n = cn[i];
+        if n != MISSING && n > 0 {
+            if same_scale {
+                aggs[b].add_rollup(n, cmin[i], cavg[i], cmax[i]);
+            } else {
+                aggs[b].add_rollup(n, rescale(cmin[i], from_scale, to_scale), rescale(cavg[i], from_scale, to_scale), rescale(cmax[i], from_scale, to_scale));
+            }
+        }
+        w.advance(&mut b, &mut rem);
     }
 }
 
