@@ -37,17 +37,34 @@ if [ "$(uname -s)" = Linux ]; then
   if [ -e "$rapl" ] && command -v getcap > /dev/null && getcap "$rapl" | grep -q cap_dac_read_search; then
     had_cap=1
   fi
-  # always replace it: an older helper (such as the Zig one) speaks a protocol
-  # this bedside no longer reads. The capability belongs to the old file, so
-  # it has to be given again.
-  install -m 0755 "$here/target/release/bedside-rapl" "$rapl.new"
-  mv -f "$rapl.new" "$rapl"
-  if [ -n "$had_cap" ]; then
-    echo "installed $rapl; it lost its capability: sudo setcap cap_dac_read_search=ep $rapl"
+  # replace it unless it is byte for byte the same: an older helper (such as
+  # the Zig one) speaks a protocol this bedside no longer reads. The
+  # capability belongs to the old file, so a new one has to be given it again.
+  if [ -e "$rapl" ] && cmp -s "$here/target/release/bedside-rapl" "$rapl"; then
+    echo "$rapl unchanged"
   else
-    echo "installed $rapl (for CPU power: sudo setcap cap_dac_read_search=ep $rapl)"
+    install -m 0755 "$here/target/release/bedside-rapl" "$rapl.new"
+    mv -f "$rapl.new" "$rapl"
+    if [ -n "$had_cap" ]; then
+      echo "installed $rapl; it lost its capability: sudo setcap cap_dac_read_search=ep $rapl"
+      echo "  (the daemon picks the helper up within a minute; no restart needed)"
+    else
+      echo "installed $rapl (for CPU power: sudo setcap cap_dac_read_search=ep $rapl; picked up within a minute)"
+    fi
   fi
 fi
 
 [ -n "$service" ] || exit 0
 "$bin" service enable
+# the optional macOS root helper runs this binary too: restart it, through
+# sudo -n or an active sudo-session, else say how
+helper=/Library/LaunchDaemons/com.theontho.bedside-helper.plist
+if [ "$(uname -s)" = Darwin ] && [ -f "$helper" ]; then
+  if sudo -n launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null 2>&1 \
+    || { command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 \
+      && sudo-session run -- launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null; }; then
+    echo "root helper restarted"
+  else
+    echo "the root helper still runs the old binary: sudo launchctl kickstart -k system/com.theontho.bedside-helper"
+  fi
+fi
