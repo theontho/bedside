@@ -48,6 +48,10 @@ const OPEN_SECS: i64 = 1800;
 const LIVE_LAG_SECS: i64 = 600;
 const SAVE_SECS: i64 = 300;
 pub const STATE_FILE: &str = "state";
+/// Counted Claude responses (`K` lines), appended at each save and rewritten
+/// when old ones are forgotten (at most daily): the state file stays small
+/// and is not rewritten for them every few minutes.
+pub const SEEN_FILE: &str = "seen";
 
 /// The token series of one kind (and of the host totals): tokens per minute
 /// (scale 1) and the cost in USD per hour (scale 1000).
@@ -103,7 +107,49 @@ pub fn roots(o: &Opts) -> Vec<(Kind, PathBuf, &'static [&'static str])> {
         (Kind::Pi, h.join(".omp/agent/sessions"), &["*", "*", "*.jsonl"]),
         (Kind::Copilot, h.join(".copilot/session-state"), &["*", "events.jsonl"]),
         (Kind::Agy, h.join(".gemini/antigravity-cli/brain"), &["*", ".system_generated", "logs", "transcript_full.jsonl"]),
+        (Kind::Grok, h.join(".grok/sessions"), &["*", "*", "events.jsonl"]),
     ]
+}
+
+/// A Grok session's other files, read when its events log grew: new turns
+/// from `usage.json`, the working directory from the project folder's name
+/// (the path, percent-encoded) and the title from `summary.json`.
+fn grok_side_files(f: &mut Tail, found: &mut Found) {
+    let Some(dir) = f.path.parent() else { return };
+    if let Ok(t) = sys::read_file(dir.join("usage.json"), 16 << 20) {
+        parse::grok_usage(&String::from_utf8_lossy(&t), &mut f.ctx, found);
+    }
+    if f.ctx.cwd.is_empty()
+        && let Some(p) = dir.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+    {
+        f.ctx.cwd = percent_decode(&p);
+    }
+    if f.ctx.title.is_empty()
+        && let Ok(t) = sys::read_file(dir.join("summary.json"), 1 << 20)
+        && let Ok(v) = json::parse(&String::from_utf8_lossy(&t))
+    {
+        f.ctx.title = sys::str_prefix(v.str_of("generated_title"), 200).to_string();
+    }
+}
+
+/// "%2Fhome%2Fx" -> "/home/x" (bytes that do not decode stay as they are).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(x) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+        {
+            out.push(x);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// oh-my-pi keeps copies of other machines' sessions in
@@ -152,6 +198,10 @@ struct Ids {
 pub struct Tracker {
     /// `agents-backfill`: every event accounted, kept here
     capture: Option<Vec<backfill::Captured>>,
+    /// the seen file holds every key but `seen.fresh` (else: rewrite it)
+    seen_written: bool,
+    /// last time old keys were forgotten
+    seen_pruned_t: i64,
     o: Opts,
     files: Vec<Tail>,
     index: HashMap<PathBuf, usize>,
@@ -287,6 +337,8 @@ impl Tracker {
             o,
             files: Vec::new(),
             capture: None,
+            seen_written: false,
+            seen_pruned_t: 0,
             index: HashMap::new(),
             dirs: HashMap::new(),
             start_t: now,
@@ -637,6 +689,9 @@ impl Tracker {
                 self.bytes_read += nb;
                 if nb > 0 {
                     self.dirty = true;
+                    if kind == Kind::Grok {
+                        grok_side_files(&mut self.files[i], &mut found);
+                    }
                 }
             }
             self.account(i, kind, found, t);
@@ -878,12 +933,12 @@ impl Tracker {
     /// table from that time. `details`: session ids, paths, branches and
     /// titles are included (the Unix socket, or `agent_details = "all"`).
     pub fn write_json(&mut self, out: &mut String, now: i64, since: i64, details: bool) {
-        self.write_json_with_jobs(out, now, since, details, &[]);
+        self.write_json_with_jobs(out, now, since, details, &[], false);
     }
 
     /// Same as `write_json`, linking live `agent-coord` jobs onto the sessions
     /// that own them (process tree descent, worktree/agent name, or repo).
-    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink]) {
+    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink], periods: bool) {
         self.refresh_procs();
         let mut live = self.live(now);
         attach_jobs(&mut live, &self.procs, jobs);
@@ -902,23 +957,25 @@ impl Tracker {
             }
             s.json(out, details);
         }
-        out.push_str("],\"today\":[");
+        out.push_str("],\"today\":");
         let today = local_day(now);
-        let mut per: BTreeMap<Kind, DayRow> = BTreeMap::new();
-        for ((d, k, _, _), r) in &self.days {
-            if *d == today {
-                per.entry(*k).or_default().add(r);
+        self.write_kinds(out, &today, &today);
+        if periods {
+            // calendar days, today included
+            out.push_str(",\"periods\":[");
+            let yesterday = local_day(now - 86400);
+            let list = [("today", today.clone(), today.clone()), ("yesterday", yesterday.clone(), yesterday), ("7d", local_day(now - 6 * 86400), today.clone()), ("30d", local_day(now - 29 * 86400), today)];
+            for (i, (name, from, to)) in list.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{{\"name\":{},\"from\":{},\"kinds\":", q(name), q(from));
+                self.write_kinds(out, from, to);
+                out.push('}');
             }
+            out.push(']');
         }
-        for (i, (k, r)) in per.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            let _ = write!(out, "{{\"kind\":{},", q(k.name()));
-            usage_json(out, &r.u);
-            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}}}", r.reqs, r.sessions, r.active_min);
-        }
-        out.push_str("],\"limits\":");
+        out.push_str(",\"limits\":");
         write_limits(out, &self.limits, now);
         out.push_str(",\"spark\":[");
         let m0 = now / 60 - 59;
@@ -932,6 +989,26 @@ impl Tracker {
         out.push_str("],\"days\":");
         write_days(out, &self.days, since, details);
         out.push('}');
+    }
+
+    /// Per-kind totals of the local days from..=to (YYYY-MM-DD) as a JSON array.
+    fn write_kinds(&self, out: &mut String, from: &str, to: &str) {
+        let mut per: BTreeMap<Kind, DayRow> = BTreeMap::new();
+        for ((d, k, _, _), r) in &self.days {
+            if d.as_str() >= from && d.as_str() <= to {
+                per.entry(*k).or_default().add(r);
+            }
+        }
+        out.push('[');
+        for (i, (k, r)) in per.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"kind\":{},", q(k.name()));
+            usage_json(out, &r.u);
+            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}}}", r.reqs, r.sessions, r.active_min);
+        }
+        out.push(']');
     }
 
     /// Match live `agent-coord` jobs to live agent sessions (for `req::JOBS`).
@@ -1163,30 +1240,40 @@ impl Tracker {
             }
             s.push_str("]\n");
         }
-        // counted Claude responses, by day (not pruned while a backlog is
-        // read: its old responses may still be copied by a later log)
-        if !self.files.iter().any(|f| f.off < f.size) {
-            self.seen.prune(now - parse::SEEN_SECS);
-        }
-        let mut by_day: BTreeMap<i64, Vec<u64>> = BTreeMap::new();
-        for (h, ts) in &self.seen.keys {
-            by_day.entry(ts.div_euclid(86400) * 86400).or_default().push(*h);
-        }
-        for (d, mut hs) in by_day {
-            hs.sort_unstable();
-            let _ = write!(s, "K\t{d}\t");
-            for (i, h) in hs.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                let _ = write!(s, "{h:x}");
-            }
-            s.push('\n');
-        }
         if sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, STATE_FILE, s.as_bytes()).is_ok() {
             self.dirty = false;
         }
+        self.save_seen(now);
         self.last_save_t = now;
+    }
+
+    /// The counted Claude responses: new ones appended to the seen file;
+    /// the whole file rewritten after forgetting old ones (at most daily,
+    /// and not while a backlog is read: its old responses may still be
+    /// copied by a later log) or when it was never written.
+    fn save_seen(&mut self, now: i64) {
+        let backlog = self.files.iter().any(|f| f.off < f.size);
+        let mut full = !self.seen_written;
+        if !backlog && now - self.seen_pruned_t >= 86400 {
+            self.seen_pruned_t = now;
+            full |= self.seen.prune(now - parse::SEEN_SECS);
+        }
+        let ok = if full {
+            let all: Vec<(u64, i64)> = self.seen.keys.iter().map(|(h, t)| (*h, *t)).collect();
+            let mut s = String::from("bedside-agents 1\n");
+            write_seen(&mut s, &all);
+            sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, SEEN_FILE, s.as_bytes()).is_ok()
+        } else if self.seen.fresh.is_empty() {
+            true
+        } else {
+            let mut s = String::new();
+            write_seen(&mut s, &self.seen.fresh);
+            std::fs::OpenOptions::new().append(true).open(self.o.dir.join(SEEN_FILE)).and_then(|mut f| std::io::Write::write_all(&mut f, s.as_bytes())).is_ok()
+        };
+        if ok {
+            self.seen_written = true;
+            self.seen.fresh.clear();
+        }
     }
 
     fn load(&mut self) {
@@ -1199,7 +1286,13 @@ impl Tracker {
         let st = parse_state(&text);
         self.days = st.days;
         self.limits = st.limits;
+        // an older version kept the keys in the state file; now their own
         self.seen = st.seen;
+        if let Ok(raw) = std::fs::read(self.o.dir.join(SEEN_FILE)) {
+            self.seen.keys.extend(parse_state(&String::from_utf8_lossy(&raw)).seen.keys);
+            // as read: the file holds them all until something is added
+            self.seen_written = !text.contains("\nK\t");
+        }
         for (path, cursor, ids) in st.opencode {
             let mut db = opencode::Db::new(path, self.o.dir.clone());
             db.cursor = cursor;
@@ -1462,6 +1555,25 @@ pub struct State {
     pub minutes: Vec<(PathBuf, u64, Minutes)>,
     /// `P` line: the host's per-minute tokens
     pub spark: Vec<(i64, u64)>,
+}
+
+/// `K` lines: response key hashes by UTC day.
+fn write_seen(s: &mut String, keys: &[(u64, i64)]) {
+    let mut by_day: BTreeMap<i64, Vec<u64>> = BTreeMap::new();
+    for (h, ts) in keys {
+        by_day.entry(ts.div_euclid(86400) * 86400).or_default().push(*h);
+    }
+    for (d, mut hs) in by_day {
+        hs.sort_unstable();
+        let _ = write!(s, "K\t{d}\t");
+        for (i, h) in hs.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{h:x}");
+        }
+        s.push('\n');
+    }
 }
 
 /// Per-minute token totals: (Unix minute, tokens).

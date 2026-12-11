@@ -32,7 +32,7 @@ host" and `bedside jobs` lists nothing. `jobs = false` in the config turns job
 tracking off; the jobs view and `bedside jobs` then say so.
 
 It also follows the coding agents on the host: Claude Code, Codex, Pi
-(and oh-my-pi), GitHub Copilot CLI, Antigravity (`agy`) and OpenCode. From the session
+(and oh-my-pi), GitHub Copilot CLI, Antigravity (`agy`), Grok Build and OpenCode. From the session
 logs each agent already writes (nothing needs a provider login or a web
 request) it records tokens per minute (input, output, cache read and write,
 reasoning) and an estimated cost as series (`tok.*`), active sessions
@@ -369,6 +369,7 @@ bedside summary --since 7d [--json]           avg/p5/p50/p95/max, time above thr
 bedside jobs [--since 7d] [--by label|as|repo] [--json]
 bedside agents [--since 7d] [--by kind|repo|model|day] [--json] [--privacy 1]
 bedside agents --live [--json] [--privacy 1]  running coding-agent sessions
+bedside agents-backfill [--since 30d] [--apply]  rebuild the tok.*/ses.* series from the agents' logs
 bedside export --since 2h [--until T] [--step 1m] [--metrics a,b] [--wall] --csv
 bedside fsck                                  verify every chunk (CRC and decode)
 bedside import-btop [--from PATH] [--theme T] import btop.conf + theme into config.toml
@@ -426,6 +427,11 @@ in a loop:
 - `bedside agents --since 7d --by repo`: coding-agent tokens and estimated
   cost per repository (or `--by kind|model|day`); `bedside agents --live`:
   the sessions running now.
+- `bedside agents-backfill --since 30d`: compare the stored token series
+  with a fresh count of the agents' logs; `--apply` (daemon stopped)
+  rewrites them from the logs, filling hours the daemon missed and dropping
+  what a tracker bug counted. Rewritten chunks are copied to
+  `<data>/backfill-backup-<time>/` first.
 
 Add `--host NAME` to ask another machine's daemon. Running the daemon is
 opt-in (`bedside service enable`); do not enable or disable it, change its
@@ -444,7 +450,7 @@ TUI keys:
 | `b` | switch between the btop-style and the classic view |
 | `s` | one scale for download and upload (btop view) |
 | `j` | jobs view (in the fleet view: every host's jobs, tagged with their host) |
-| `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; in the fleet view: every host's sessions with a host column, today's totals summed) |
+| `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days; in the fleet view: every host's sessions with a host column, the totals summed) |
 | `f` | fleet view (from the jobs or agents view: the same view for every host) |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |

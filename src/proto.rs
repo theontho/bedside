@@ -38,6 +38,9 @@ pub mod req {
 
 /// `g` flags: leave out session ids, paths, branches and titles.
 pub const AGENTS_NO_DETAILS: u8 = 1;
+/// `g` flag: add `periods` (per-kind totals for today, yesterday, the last
+/// 7 and 30 days); daemons without it answer as before
+pub const AGENTS_PERIODS: u8 = 2;
 
 pub mod resp {
     pub const INFO: u8 = b'I';

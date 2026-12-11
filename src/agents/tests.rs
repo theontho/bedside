@@ -239,6 +239,92 @@ fn state_file_lines_that_do_not_parse_are_skipped() {
 }
 
 #[test]
+fn periods_sum_calendar_days_per_kind() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-p.jsonl");
+    append(&cl, &(claude_line(now - 3 * 86400, "1", 30) + &claude_line(now - 86400, "2", 20) + &claude_line(now, "3", 10)));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let mut o = String::new();
+    tr.write_json_with_jobs(&mut o, now, 0, false, &[], true);
+    let v = json::parse(&o).unwrap();
+    let ps = v.get("periods").and_then(json::Value::as_arr).unwrap();
+    let names: Vec<&str> = ps.iter().map(|p| p.str_of("name")).collect();
+    assert_eq!(names, ["today", "yesterday", "7d", "30d"]);
+    let out = |i: usize| ps[i].get("kinds").and_then(json::Value::as_arr).unwrap().first().and_then(|k| k.num_of("out"));
+    // claude_line(.., out) answers: 30 three days ago, 20 yesterday, 10 now
+    assert_eq!((out(0), out(1), out(2), out(3)), (Some(10.0), Some(20.0), Some(60.0), Some(60.0)), "{o}");
+    assert_eq!(v.get("today").and_then(json::Value::as_arr).unwrap()[0].num_of("out"), Some(10.0));
+    let mut plain = String::new();
+    tr.write_json(&mut plain, now, 0, false);
+    assert!(!plain.contains("\"periods\""), "only when asked");
+}
+
+#[test]
+fn grok_sessions_count_each_turn_once_with_state_and_cwd() {
+    let st = setup();
+    let now = sys::now();
+    let dir = st.home.join(".grok/sessions/%2Fnonexistent%2Fgrokproj/01-sess");
+    sys::mkdirp(&dir).unwrap();
+    let turn = |n: i64, t: i64| format!(r#"{{"turnNumber":{n},"endedAt":"{}","inputTokens":1000,"outputTokens":50,"cachedReadTokens":800,"cacheCreationTokens":0,"reasoningTokens":20,"costUsdTicks":20000000000,"primaryModelId":"grok-4.7-build"}}"#, iso(t));
+    let usage = |turns: &[String]| format!(r#"{{"sessionId":"01-sess","session":{{}},"turns":[{}]}}"#, turns.join(","));
+    std::fs::write(dir.join("usage.json"), usage(&[turn(1, now - 60)])).unwrap();
+    std::fs::write(dir.join("summary.json"), r#"{"generated_title":"Made-up grok task"}"#).unwrap();
+    let ev = dir.join("events.jsonl");
+    append(&ev, &format!("{{\"ts\":\"{}\",\"type\":\"turn_started\",\"session_id\":\"01-sess\",\"model_id\":\"grok-4.7\"}}\n", iso(now - 70)));
+    append(&ev, &format!("{{\"ts\":\"{}\",\"type\":\"turn_ended\"}}\n", iso(now - 60)));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let f = tr.files.iter().find(|f| f.kind == Some(Kind::Grok)).expect("found");
+    assert_eq!((f.ctx.sum.inp, f.ctx.sum.cache_r, f.ctx.sum.out), (200, 800, 50));
+    assert_eq!(f.ctx.sum.cost, Some(2.0), "ticks of 1e-10 USD");
+    assert_eq!((f.ctx.cwd.as_str(), f.ctx.title.as_str(), f.ctx.turn_open), ("/nonexistent/grokproj", "Made-up grok task", false));
+    // the next turn starts, then ends with usage.json rewritten: only turn 2 is new
+    append(&ev, &format!("{{\"ts\":\"{}\",\"type\":\"turn_started\"}}\n", iso(now - 5)));
+    tr.pass(now + 5);
+    assert!(tr.files.iter().find(|f| f.kind == Some(Kind::Grok)).unwrap().ctx.turn_open);
+    std::fs::write(dir.join("usage.json"), usage(&[turn(1, now - 60), turn(2, now)])).unwrap();
+    append(&ev, &format!("{{\"ts\":\"{}\",\"type\":\"turn_ended\"}}\n", iso(now)));
+    tr.pass(now + 10);
+    let f = tr.files.iter().find(|f| f.kind == Some(Kind::Grok)).unwrap();
+    assert_eq!((f.ctx.sum.inp, f.ctx.seq), (400, 2));
+    assert!(super::procs::classify("grok-1.0.104", &[]) == Some(Kind::Grok));
+    assert_eq!(super::percent_decode("%2Fa%20b%zz"), "/a b%zz");
+}
+
+#[test]
+fn seen_keys_live_in_their_own_appended_file() {
+    let st = setup();
+    let now = sys::now();
+    let dir = st.data.join("agents");
+    sys::mkdirp(&dir).unwrap();
+    // an older version's state file, with its K line
+    std::fs::write(dir.join(STATE_FILE), format!("bedside-agents 1\nK\t{}\tabc\n", now.div_euclid(86400) * 86400)).unwrap();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(now, "1", 30));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.save(now);
+    let state = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+    let seen = std::fs::read_to_string(dir.join(SEEN_FILE)).unwrap();
+    assert!(!state.contains("\nK\t"), "moved out: {state}");
+    assert!(seen.contains("abc") && seen.matches("\nK\t").count() == 1, "{seen}");
+    assert!(state.matches("msg-").count() <= 1, "one id per log: {state}");
+    // a new response is appended, not the whole file rewritten
+    append(&cl, &claude_line(now + 1, "2", 30));
+    tr.pass(now + 5);
+    tr.save(now + 5);
+    let seen2 = std::fs::read_to_string(dir.join(SEEN_FILE)).unwrap();
+    assert!(seen2.starts_with(&seen) && seen2.matches("\nK\t").count() == 2, "{seen2}");
+    // a restart knows all three keys: the same response in another log is not counted again
+    let mut tr2 = Tracker::new(opts(&st));
+    tr2.load();
+    assert_eq!(tr2.seen.keys.len(), 3);
+    assert!(!tr2.seen.first("msg-2/req-2", now));
+}
+
+#[test]
 fn state_file_keeps_minutes_and_start_hashes() {
     let st = parse_state("bedside-agents 1\nS\t\"/l/a.jsonl\"\tff\t29000:10,29001:20\nP\t29001:30\nS\tbroken\n");
     assert_eq!(st.minutes, vec![(PathBuf::from("/l/a.jsonl"), 0xff, vec![(29000, 10), (29001, 20)])]);
@@ -691,7 +777,7 @@ fn link_sessions_to_jobs_and_session_spark() {
         crate::jobs::JobLink { lease: "L99".into(), label: "unrelated".into(), agent: "elsewhere".into(), repo: "/other/repo".into(), pid: 999, cpu_h: 1.0, mem_peak: 1 << 30 },
     ];
     let mut out = String::new();
-    tr.write_json_with_jobs(&mut out, now, 0, true, &jobs);
+    tr.write_json_with_jobs(&mut out, now, 0, true, &jobs, false);
     let v = json::parse(&out).unwrap();
     let row = &v.get("live").unwrap().as_arr().unwrap()[0];
     let sp = row.get("spark").unwrap().as_arr().unwrap();

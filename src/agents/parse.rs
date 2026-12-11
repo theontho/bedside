@@ -17,14 +17,15 @@ pub enum Kind {
     Copilot = 3,
     Agy = 4,
     OpenCode = 5,
+    Grok = 6,
 }
 
-pub const KINDS: [Kind; 6] = [Kind::Claude, Kind::Codex, Kind::Pi, Kind::Copilot, Kind::Agy, Kind::OpenCode];
+pub const KINDS: [Kind; 7] = [Kind::Claude, Kind::Codex, Kind::Pi, Kind::Copilot, Kind::Agy, Kind::OpenCode, Kind::Grok];
 pub const NKINDS: usize = KINDS.len();
 
 impl Kind {
     pub fn name(self) -> &'static str {
-        ["claude", "codex", "pi", "copilot", "agy", "opencode"][self as usize]
+        ["claude", "codex", "pi", "copilot", "agy", "opencode", "grok"][self as usize]
     }
     pub fn from_name(s: &str) -> Option<Kind> {
         KINDS.iter().copied().find(|k| k.name() == s)
@@ -147,6 +148,8 @@ pub fn get_of(list: &[(String, f64)], model: &str) -> f64 {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Seen {
     pub keys: std::collections::HashMap<u64, i64>,
+    /// keys added since the seen file was last written (appended to it)
+    pub fresh: Vec<(u64, i64)>,
 }
 
 /// How long a response key is remembered.
@@ -163,12 +166,16 @@ impl Seen {
             std::collections::hash_map::Entry::Occupied(_) => false,
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(ts);
+                self.fresh.push((Self::hash(key), ts));
                 true
             }
         }
     }
-    pub fn prune(&mut self, before: i64) {
+    /// Forget keys older than `before`; true when some were.
+    pub fn prune(&mut self, before: i64) -> bool {
+        let n = self.keys.len();
         self.keys.retain(|_, ts| *ts >= before);
+        self.keys.len() != n
     }
 }
 
@@ -313,6 +320,7 @@ pub fn parse_line(kind: Kind, line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: 
         Kind::Pi => pi(line, ctx, out),
         Kind::Copilot => copilot(line, ctx, out),
         Kind::Agy => agy(line, ctx, out),
+        Kind::Grok => grok(line, ctx),
         Kind::OpenCode => {}
     }
 }
@@ -659,6 +667,52 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
     push(ctx, out, ts, &model, us);
 }
 
+/// Grok Build: `~/.grok/sessions/<cwd, percent-encoded>/<session>/`.
+/// `events.jsonl` (tailed here) gives the session, model and whether a turn
+/// is in progress; the tokens are in `usage.json` next to it, a document
+/// rewritten after each turn (`grok_usage`).
+fn grok(line: &[u8], ctx: &mut Ctx) {
+    if !has(line, b"\"turn_started\"") && !has(line, b"\"turn_ended\"") {
+        return;
+    }
+    let Some(v) = parse(line) else { return };
+    match text(&v, &["type"]) {
+        "turn_started" => {
+            ctx.turn_open = true;
+            set_if(&mut ctx.session, text(&v, &["session_id"]));
+            set_if(&mut ctx.model, text(&v, &["model_id"]));
+        }
+        "turn_ended" => ctx.turn_open = false,
+        _ => {}
+    }
+}
+
+/// Grok's `usage.json`: one event per turn not counted yet (`ctx.seq` is
+/// the last turn number counted), at the turn's end. `inputTokens`
+/// includes the cached part, `outputTokens` the reasoning; the cost is in
+/// ticks of 1e-10 USD.
+pub fn grok_usage(text_: &str, ctx: &mut Ctx, out: &mut Found) {
+    let Ok(v) = json::parse(text_) else { return };
+    set_if(&mut ctx.session, text(&v, &["sessionId"]));
+    let Some(turns) = v.get("turns").and_then(Value::as_arr) else { return };
+    let mut list: Vec<(i64, &Value)> = turns.iter().filter_map(|t| t.num_of("turnNumber").map(|n| (n as i64, t))).filter(|(n, _)| *n > ctx.seq).collect();
+    list.sort_by_key(|(n, _)| *n);
+    for (n, t) in list {
+        ctx.seq = n;
+        let cached = num(t, &["cachedReadTokens"]);
+        let us = Usage {
+            inp: num(t, &["inputTokens"]).saturating_sub(cached),
+            out: num(t, &["outputTokens"]),
+            cache_r: cached,
+            cache_w: num(t, &["cacheCreationTokens"]),
+            reason: num(t, &["reasoningTokens"]),
+            cost: t.num_of("costUsdTicks").map(|x| x / 1e10),
+        };
+        let model = text(t, &["primaryModelId"]).to_string();
+        push(ctx, out, time_of(t.get("endedAt")).unwrap_or(0), &model, us);
+    }
+}
+
 // ---------------------------------------------------------------- persistence
 
 /// Write the context as one JSON object into `s` (zero intermediate allocs).
@@ -675,10 +729,9 @@ pub fn write_ctx_json(c: &Ctx, s: &mut String) {
     s.push_str(",\"title\":");
     json::write_str(s, &c.title);
     let _ = write!(s, ",\"sub\":{},\"seq\":{},\"first\":{},\"last\":{},\"ids\":[", c.sub, c.seq, c.first_ts, c.last_ts);
-    for (i, k) in c.last_ids.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
+    // only the last: a response's repeated lines are consecutive, and the
+    // seen keys catch the rest (each id is ~110 bytes, in every log's line)
+    if let Some(k) = c.last_ids.last() {
         json::write_str(s, k);
     }
     let u = &c.sum;
