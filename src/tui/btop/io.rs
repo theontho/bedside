@@ -95,7 +95,7 @@ pub(super) fn disk_box(st: &State, s: &mut Screen, r: Rect, hits: &mut Hits) {
         hits.add(r.x + r.w - 1 - tw, r.y, tw, 1, Act::Key(b'I'));
     }
     // all disks present in series directory
-    let disks: Vec<&str> = d.names.iter().filter(|n| n.starts_with("d.") && n.ends_with(".u") && n.len() >= 4).map(|n| &n[2..n.len() - 2]).collect();
+    let disks: Vec<&str> = d.disks().map(|(_, dev)| dev).collect();
     if st.disk_io_mode && !disks.is_empty() {
         disk_io_graphs(st, s, in_, &disks);
         return;

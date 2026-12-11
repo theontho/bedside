@@ -59,13 +59,23 @@ pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
         .map(|(gi, g)| {
             let pre = g.prefix;
             let k = |suf: &str| d.get(&sf!(32, "{pre}.{suf}"));
-            let (used, total, temp, watts) = match g.kind {
-                GpuKind::Nvidia => (k("mem"), k("memt"), k("t"), k("pw")),
-                GpuKind::Amd => (k("vram"), k("vramt"), d.get("t.agpu").or_else(|| k("t")), d.get("p.apu.gfx").or_else(|| k("pw"))),
-                GpuKind::Apple => (k("mem"), k("memt"), k("t"), d.get("p.gpu")),
-                GpuKind::Other => (k("mem"), k("memt"), k("t"), k("pw")),
+            let (_, used, total) = g.kind.mem_keys();
+            let (temp, watts) = match g.kind {
+                GpuKind::Nvidia | GpuKind::Other => (k("t"), k("pw")),
+                GpuKind::Amd => (d.get("t.agpu").or_else(|| k("t")), d.get("p.apu.gfx").or_else(|| k("pw"))),
+                GpuKind::Apple => (k("t"), d.get("p.gpu")),
             };
-            GpuRow { label: if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") }, prefix: pre, util: k("u"), used, total, temp, watts, gi, kind: g.kind }
+            GpuRow {
+                label: if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") },
+                prefix: pre,
+                util: k("u"),
+                used: k(used),
+                total: k(total),
+                temp,
+                watts,
+                gi,
+                kind: g.kind,
+            }
         })
         .collect()
 }
@@ -410,16 +420,6 @@ pub(super) fn gpu_box(st: &State, s: &mut Screen, r: Rect) {
     }
 }
 
-/// Memory series of a GPU: (label, used suffix, total suffix).
-fn gpu_mem_keys(kind: GpuKind) -> (&'static str, &'static str, &'static str) {
-    match kind {
-        GpuKind::Amd => ("VRAM", "vram", "vramt"),
-        GpuKind::Apple => ("GMEM", "mem", "memt"),
-        GpuKind::Nvidia => ("VRAM", "mem", "memt"),
-        GpuKind::Other => ("MEM", "mem", "memt"),
-    }
-}
-
 /// The dim detail parts of a GPU section, most useful first, each with
 /// whether it is a warning (throttling).
 pub(super) fn gpu_info_parts(st: &State, row: &GpuRow) -> Vec<(crate::tui::SBuf<40>, bool)> {
@@ -506,7 +506,7 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
     }
 
     // optional rows under the graph: memory meter, then details
-    let (mlabel, mused, mtotal) = gpu_mem_keys(row.kind);
+    let (mlabel, mused, mtotal) = row.kind.mem_keys();
     let mem = match (d.get(&sf!(32, "{pre}.{mused}")), d.get(&sf!(32, "{pre}.{mtotal}"))) {
         (Some(u), Some(tt)) if tt > 0.0 => Some((u, tt)),
         _ => None,

@@ -240,6 +240,19 @@ pub(crate) struct Dir {
 }
 
 impl Dir {
+    /// "batt 80%", "batt 60% AC": the battery's charge, if it has one.
+    pub(super) fn batt_label(&self) -> Option<SBuf<32>> {
+        let b = self.get("batt")?;
+        let ac = if self.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
+        Some(sf!(32, "batt {b:.0}%{ac}"))
+    }
+
+    /// Physical disks: each `d.DEV.u` (busy %) series and its DEV (a bare
+    /// `d.u` names no disk).
+    pub(super) fn disks(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.names.iter().filter(|n| n.starts_with("d.") && n.ends_with(".u") && n.len() >= 4).map(|n| (n.as_str(), &n[2..n.len() - 2]))
+    }
+
     pub(super) fn set_all<'a>(&mut self, list: impl Iterator<Item = (&'a str, u32)>) {
         self.names.clear();
         self.scales.clear();
@@ -422,6 +435,19 @@ pub(crate) enum GpuKind {
     /// Any other GPU (e.g. Raspberry Pi V3D, `gpu.v0`): utilization only,
     /// plus whatever generic `.mem`/`.memt`/`.t`/`.pw` series it has.
     Other,
+}
+
+impl GpuKind {
+    /// The memory a GPU of this kind reports: (label, used series, total
+    /// series), suffixes of its prefix (AMD's shared GTT comes on top).
+    pub(super) fn mem_keys(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            GpuKind::Amd => ("VRAM", "vram", "vramt"),
+            GpuKind::Apple => ("GMEM", "mem", "memt"),
+            GpuKind::Nvidia => ("VRAM", "mem", "memt"),
+            GpuKind::Other => ("MEM", "mem", "memt"),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
