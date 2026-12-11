@@ -300,7 +300,9 @@ def tui_argv(ctx, impl, size, view="btop", privacy=0, host="local", extra=()):
         a += ["--privacy", str(privacy)]
     if host != "local":
         a += ["--host", host]
-    if view == "fleet":
+    if view == "classic":
+        a += ["--style", "classic"]
+    elif view == "fleet":
         a += ["--fleet"]
     elif view == "jobs":
         a += ["--jobs"]
@@ -389,6 +391,8 @@ def group_flags(ctx, res):
     ]
     for z in range(10):
         simple.append(("zoom-%d" % z, ["--dump", "120x40", "--zoom", str(z)]))
+        if z in (1, 3):
+            simple.append(("zoom-%d-classic" % z, ["--dump", "100x30", "--zoom", str(z), "--style", "classic"]))
     simple.append(("zoom-10", ["--dump", "80x24", "--zoom", "10"]))
 
     def runner(impl, case):
@@ -436,8 +440,7 @@ def group_flags(ctx, res):
 def group_dump(ctx, res):
     sizes = QUICK_SIZES if ctx.quick else SIZES
     cases = []
-    # the classic view was removed from bedside on 2026-12-11 (no classic cases)
-    for view in ("btop", "jobs"):
+    for view in ("btop", "classic", "jobs"):
         for host in ("local", "gpu-box", "nas"):
             for pv in (0, 1, 2):
                 for sz in sizes:
@@ -474,12 +477,13 @@ def group_dump_hist(ctx, res):
     sizes = QUICK_SIZES if ctx.quick else SIZES
     cases = []
     for host in ("mac-hist", "lin-hist"):
-        for sz in sizes:
-            cases.append(("btop-%s-%s" % (host, sz), host, sz, ["--style", "btop"]))
-        for z in range(1, 5):
-            # zoom steps depend on the width: these are the ones recorded
-            for sz in ("120x40", "80x24"):
-                cases.append(("btop-%s-z%d-%s" % (host, z, sz), host, sz, ["--style", "btop", "--zoom", str(z)]))
+        for view in ("btop", "classic"):
+            for sz in sizes:
+                cases.append(("%s-%s-%s" % (view, host, sz), host, sz, ["--style", view]))
+            for z in range(1, 5):
+                # zoom steps depend on the width: these are the ones recorded
+                for sz in ("120x40", "80x24") + (("200x60",) if view == "classic" else ()):
+                    cases.append(("%s-%s-z%d-%s" % (view, host, z, sz), host, sz, ["--style", view, "--zoom", str(z)]))
     for sz in sizes:
         cases.append(("fleet-%s" % sz, "mac-hist", sz, ["--fleet"]))
 
@@ -652,13 +656,15 @@ def group_daemon(ctx, res):
     for di, (p, sock) in ctx.daemons.items():
         if di not in infos:
             continue
-        cases = [("btop-p%d-%s" % (pv, sz), "btop", pv, sz) for pv in (0, 2) for sz in sizes]
+        cases = [("%s-p%d-%s" % (v, pv, sz), v, pv, sz) for v in ("btop", "classic") for pv in (0, 2) for sz in sizes]
 
         def runner(impl, case, sock=sock):
-            _, _, pv, sz = case
+            _, v, pv, sz = case
             a = [impl, "--config", ctx.cfg_empty, "--socket", sock, "--dump", sz]
             if pv:
                 a += ["--privacy", str(pv)]
+            if v == "classic":
+                a += ["--style", "classic"]
             return run(ctx, a, timeout=40)
         compare_group(ctx, res, "dump-real-daemon-" + os.path.basename(di), cases, runner,
                       lambda i, r: mask_live(norm_text(ctx, r["out"], i, [mask_clock])))
@@ -671,7 +677,7 @@ def group_hostile_daemon(ctx, res):
     for k, (name, _) in enumerate(fakedaemon.SCENARIOS):
         for seed in ((1, 2, 3) if name in randomized and not ctx.quick else (1,)):
             scen.append((k, name, seed))
-    views = [("btop", []), ("btop-zoom2", ["--zoom", "2"]), ("jobs", ["--jobs"]),
+    views = [("btop", []), ("classic-zoom2", ["--style", "classic", "--zoom", "2"]), ("jobs", ["--jobs"]),
              ("fleet", ["--fleet"]), ("btop-small", [])]
     hd = os.path.join(ctx.work, "hostile")
     os.makedirs(hd, exist_ok=True)
