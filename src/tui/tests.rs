@@ -527,9 +527,16 @@ fn fleet_a_click_on_a_card_opens_that_host_wheel_and_keys_scroll_by_rows() {
     }
     st.fleet = Some(Box::new(fleet::Fleet::new(&st.hosts)));
     st.show_fleet = true;
+    // the cards (thirty hosts would get the table by themselves)
+    st.on_keys(b"v");
     let mut s = Screen::default();
     s.resize(80, 24);
     st.draw(&mut s);
+    st.on_keys(b"v");
+    assert_eq!(st.fleet.as_ref().unwrap().layout, fleet::table::Layout::Auto);
+    st.on_keys(b"v");
+    st.draw(&mut s);
+    assert_eq!(st.fleet.as_ref().unwrap().layout, fleet::table::Layout::Cards);
     let f = |st: &State| -> (usize, fleet::Grid) {
         let f = st.fleet.as_ref().unwrap();
         (f.scroll, f.grid)

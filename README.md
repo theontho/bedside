@@ -465,6 +465,10 @@ TUI keys:
 | `j` | jobs view (in it, `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host) |
 | `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days, or the last `D` days (typed in, 1-3650; `agent_days` in `[btop]`, saved); `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
 | `f` | fleet view (from the jobs or agents view: the same view for every host) |
+| `v` | fleet view: cards or a table with one line per host; by default the table when the cards do not fit (`v` picks the other one, `v` again goes back to choosing by size) |
+| `n` `s` `c` `m` `w` `g` `t` `l` `u` | fleet view: sort the hosts (cards and table) by name, state, CPU, memory, power, GPU, agent tokens/min, load or uptime; `<` / `>` step through every column (jobs too), a click on a table heading sorts by it; the same key again reverses the order |
+| `/` | fleet view: show only hosts whose name holds the text typed (`Enter` keeps it, `Esc` clears it) |
+| `e` | fleet view: energy, cost and tokens per host over a period (in it, `d` switches between today and the last 7 or 30 days, `D` types in another number of days, `n` `w` `c` `t` sort by name, kWh, cost, tokens) |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
 | `c` `m` `d` `n` `e` | sort the process box by CPU, memory, disk, network or energy; `T` by cumulative CPU time, TIME+ (only the keys the host offers); the active key again (or a tap on its tag) reverses the order |
@@ -624,6 +628,24 @@ the last few minutes on connect. A host listed twice is shown once. In short
 panes the hosts sit side by side. Cards keep at least 5 rows; with more
 hosts than fit the view scrolls by card rows and the footer counts the
 hosts above and below. Up to 256 hosts are shown; more are counted.
+
+When the cards do not fit, the view shows a table instead, one line per
+host: a state dot, its number (`1`-`9` open it), state, CPU, memory, power,
+busiest GPU, agent tokens per minute, running jobs, load, uptime and, on
+wide screens, a CPU history; columns drop out as the window narrows. `v`
+picks cards or the table by hand. The hosts sort by any column (the keys
+above, `<` / `>`, or a click on a heading) and `/` filters them by name, in
+the cards as in the table. The table asks each host for nothing the cards
+do not, except its running jobs every 15 s.
+
+`e` shows the fleet's period view: per host the energy at the wall (kWh,
+average watts and the hours with samples, by the same rules as `summary`),
+its cost at that host's `price_per_kwh`, the coding agents' tokens, cost
+and sessions, and the agent-coord jobs and their energy, over today or the
+last 7, 30 or `D` days (calendar days, today included), with the fleet's
+totals below. It is built from what every daemon already keeps: the agents'
+per-day totals, the jobs' totals by label and the power series' rollups,
+asked for once a minute.
 
 ### Privacy for screenshots
 
