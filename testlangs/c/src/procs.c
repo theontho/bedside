@@ -740,7 +740,7 @@ static void scan_linux(pscanner_t *s, double dt, bool has_w, double cpu_w) {
         p.has_mem = true;
         p.mem = st.rss_pages * s->page;
         proc_set_name(&p, st.comm.p, st.comm.n);
-        prev_t old;
+        prev_t old = {0};
         bool has_old = o != NULL;
         if (o) old = *o;
         bool same = has_old && old.start == st.start;
