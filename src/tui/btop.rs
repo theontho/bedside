@@ -2927,7 +2927,47 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
 
 // ---------------------------------------------------------------- help & options overlay
 
-pub(crate) const HELP_OPT_COUNT: usize = 15;
+pub(crate) const HELP_OPT_COUNT: usize = 16;
+
+/// The keys the `?` overlay lists: those of the view under it.
+fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
+    let common = [("p  r  q", "privacy · reconnect · quit"), ("?  Esc", "close this help")];
+    let mut k: Vec<(&str, &str)> = if st.show_agents {
+        vec![
+            ("t c m n", "sort: tokens/min · CPU · memory · most recent"),
+            ("d", "totals: today · yesterday · last 7 · last 30 days"),
+            ("i", "tokens/min counts: all · input+output · output · ..."),
+            ("↑↓ PgUp/Dn", "scroll the sessions · Home/End"),
+            ("+/-  h/l", "zoom the history · scroll back/fwd · L live"),
+            ("a  j", "back · jobs view"),
+            ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's agents (fleet)" }),
+        ]
+    } else if st.show_jobs {
+        vec![
+            ("↑↓ PgUp/Dn", "scroll the jobs · Home/End"),
+            ("j  a", "back · agents view"),
+            ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's jobs (fleet)" }),
+        ]
+    } else if st.show_fleet {
+        vec![("1-9", "open a host"), ("a  j", "every host's agents · jobs"), ("f  Tab", "host view · next host"), ("↑↓ PgUp/Dn", "scroll the hosts")]
+    } else {
+        vec![
+            ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
+            ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
+            ("Tab  f", "next host · fleet overview"),
+            ("j  a  b", "jobs · agents · btop/classic view"),
+            ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
+            ("/  t  x", "proc filter · tree · collapse children"),
+            ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
+            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP CONT… · renice" }),
+            ("Space v u", "proc pause · reverse · lazy sort · % mem"),
+            ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
+            ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
+        ]
+    };
+    k.extend(common);
+    k
+}
 
 /// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
 /// over `s`, registering tap/click hits for every option, panel and action so
@@ -2938,9 +2978,10 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         return;
     }
     let th = t();
-    let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(86);
-    let split_est = mw.saturating_sub(2) >= 64;
-    let want_h = if split_est { 21 } else { 20 };
+    let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(110);
+    // title, every option, divider, panels row (host view), actions row
+    let host_view = !st.show_agents && !st.show_jobs && !st.show_fleet;
+    let want_h = HELP_OPT_COUNT + 1 + 3 + 2 - usize::from(!host_view);
     let mh = s.h.saturating_sub(2).min(want_h);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
     let bg = bg_ink();
@@ -2958,6 +2999,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     let bo = btheme::opts();
     let onoff = |b: bool| if b { "on" } else { "off" };
     let rate_lbl = btheme::rate_label(bo.update_ms, st.interval_s);
+    let tok_lbl = btheme::rate_label_tok(bo.rate_skip);
     let opts: [(&str, &str); HELP_OPT_COUNT] = [
         ("Graph symbol", bo.graph_symbol.as_str()),
         ("16-color TTY", onoff(bo.low_color)),
@@ -2974,32 +3016,22 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         ("Theme", btheme::theme_name()),
         ("Proc CPU%", if bo.proc_per_core { "1 core" } else { "all cores" }),
         ("Follow btop", onoff(btheme::following())),
+        ("Agent tok/min", &tok_lbl),
     ];
     // Reserve bottom 4 rows when room: divider, tappable Panels row, Presets/Actions row
-    let show_panels_row = in_.r.h >= 15;
+    let show_panels_row = host_view && in_.r.h >= 15;
     let footer_rows = if show_panels_row { 3 } else { 2 };
     let body_h = in_.r.h.saturating_sub(footer_rows);
     let split = in_.r.w >= 64;
     if split {
-        let lw = in_.r.w / 2;
-        let rw = in_.r.w - lw - 1;
+        // the options need about 40 columns; the keys get the rest
+        let rw = (in_.r.w / 2).min(44);
+        let lw = in_.r.w - rw - 1;
         for y in 0..body_h {
             in_.put(s, lw, y, '│', div_st());
         }
-        let keys = [
-            ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
-            ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
-            ("Tab  f", "next host · fleet overview"),
-            ("j  a  b", "jobs · agents · btop/classic view"),
-            ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
-            ("/  t  x", "proc filter · tree · collapse children"),
-            ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
-            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP CONT… · renice" }),
-            ("Space v u", "proc pause · reverse · lazy sort · % mem"),
-            ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
-            ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
-            ("p  r  q", "privacy · reconnect · quit"),
-        ];
+        let keys = help_keys(st);
+        let dx = (keys.iter().map(|(k, _)| ulen(k)).max().unwrap_or(9) + 1).min(lw / 3).max(1);
         in_.text(s, 0, 0, "Keys", title_st());
         for (idx, &(k, desc)) in keys.iter().enumerate() {
             let y = 1 + idx;
@@ -3007,15 +3039,16 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
                 break;
             }
             in_.text(s, 0, y, k, hi_st());
-            let dx = 10.min(lw);
             if lw > dx {
                 in_.text(s, dx, y, cut(desc, lw - dx), fill);
             }
         }
         let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
         rg.text(s, 0, 0, "Options (auto-saved on change)", title_st());
-        for (idx, &(name, val)) in opts.iter().enumerate() {
-            let y = 1 + idx;
+        // a short window scrolls the list to keep the selected one shown
+        let first = st.help_sel.saturating_sub(rg.r.h.saturating_sub(2));
+        for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
+            let y = 1 + idx - first;
             if y >= rg.r.h {
                 break;
             }
@@ -3029,8 +3062,9 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         }
     } else {
         in_.text(s, 0, 0, "Options (tap; auto-saved)", title_st());
-        for (idx, &(name, val)) in opts.iter().enumerate() {
-            let y = 1 + idx;
+        let first = st.help_sel.saturating_sub(body_h.saturating_sub(2));
+        for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
+            let y = 1 + idx - first;
             if y >= body_h {
                 break;
             }
@@ -4543,8 +4577,7 @@ pub(crate) mod tests {
                     b.extend_from_slice(&(v as i32).to_le_bytes());
                 }
                 st.on_live(&b);
-                let again = st.jobs.raw.clone();
-                st.jobs.on_jobs(&again);
+                st.jobs.on_jobs(br#"{"live":[{"label":"train-on-A","lease":"L1"}],"done":[]}"#);
                 s.clear();
                 st.draw(&mut s);
                 assert!(!screen_has(&s, "cached"));
