@@ -3,7 +3,7 @@
 //! Frame: u32 LE length N, then N bytes: u8 type, payload. All integers LE.
 //! Strings (str16): u16 LE length + bytes.
 use crate::codec::{Corrupt, Put, Reader};
-use crate::store::{Agg, QueryResult};
+use crate::store::{Agg, QueryResult, SeriesResult};
 use crate::sys::{AsRawFd, LocalStream, RawFd};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -111,17 +111,30 @@ pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
     encode_result_raw(b, res, None)
 }
 
-/// As `encode_result`, with each series named by the request's raw bytes.
-pub fn encode_result_raw(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
-    let at = begin(b, resp::RESULT);
+/// The header `R` and `C` share: start, step, bucket count, tier, number
+/// of series.
+fn write_result_head(b: &mut Vec<u8>, res: &QueryResult) {
     b.i64le(res.start);
     b.u32le(res.step);
     b.u32le(res.nb as u32);
     str16(b, &res.tier);
     b.u16le(res.series.len() as u16);
+}
+
+/// What starts each series in `R` and `C`: its name (the request's raw
+/// bytes when given, so a name that is not UTF-8 is echoed back) and its
+/// scale (0 goes out as 1).
+fn write_series_head(b: &mut Vec<u8>, s: &SeriesResult, raw: Option<&[u8]>) {
+    bytes16(b, raw.unwrap_or(s.name.as_bytes()));
+    b.u32le(if s.scale == 0 { 1 } else { s.scale });
+}
+
+/// As `encode_result`, with each series named by the request's raw bytes.
+pub fn encode_result_raw(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
+    let at = begin(b, resp::RESULT);
+    write_result_head(b, res);
     for (i, s) in res.series.iter().enumerate() {
-        bytes16(b, raw.and_then(|r| r.get(i)).copied().unwrap_or(s.name.as_bytes()));
-        b.u32le(if s.scale == 0 { 1 } else { s.scale });
+        write_series_head(b, s, raw.and_then(|r| r.get(i)).copied());
         for a in &s.aggs {
             let bk = Bucket::of(a);
             b.i32le(bk.n);
@@ -149,14 +162,9 @@ fn result_len(res: &QueryResult, raw: Option<&[&[u8]]>) -> usize {
 /// then the varint count of trailing empty buckets, if any.
 pub fn encode_result_compact(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
     let at = begin(b, resp::COMPACT);
-    b.i64le(res.start);
-    b.u32le(res.step);
-    b.u32le(res.nb as u32);
-    str16(b, &res.tier);
-    b.u16le(res.series.len() as u16);
+    write_result_head(b, res);
     for (i, s) in res.series.iter().enumerate() {
-        bytes16(b, raw.and_then(|r| r.get(i)).copied().unwrap_or(s.name.as_bytes()));
-        b.u32le(if s.scale == 0 { 1 } else { s.scale });
+        write_series_head(b, s, raw.and_then(|r| r.get(i)).copied());
         let len_at = b.len();
         b.u32le(0);
         let mut empty = 0u64;
@@ -877,5 +885,40 @@ mod tests {
         assert_eq!(split_host_port("nas.example", 7777), ("nas.example".into(), 7777));
         assert_eq!(split_host_port("[::1]:9", 7777), ("::1".into(), 9));
         assert_eq!(split_host_port("::1", 7777), ("::1".into(), 7777));
+    }
+
+    /// The exact bytes of an `R` and a `C` frame (raw names, a scale of 0,
+    /// empty and trailing empty buckets), so a refactor of the encoders
+    /// cannot change what goes on the wire.
+    #[test]
+    fn result_frames_are_byte_for_byte_stable() {
+        let mut res = QueryResult::new(&["cpu", "mem.used", "x"], 1000, 1080, 10, "1m");
+        res.series[0].scale = 10;
+        for v in [55, 65, -3] {
+            res.series[0].aggs[1].add_raw(v);
+        }
+        res.series[0].aggs[5].add_raw(1 << 40);
+        res.series[1].scale = 1;
+        res.series[1].aggs[0].add_raw(7);
+        let raw: [&[u8]; 3] = [b"cpu", b"\xff\xfe", b"x"];
+        let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        let mut r = Vec::new();
+        encode_result_raw(&mut r, &res, Some(&raw));
+        let mut c = Vec::new();
+        encode_result_compact(&mut c, &res, Some(&raw));
+        let mut c2 = Vec::new();
+        encode_result_compact(&mut c2, &res, None);
+        assert_eq!(
+            hex(&r),
+            "af01000052e8030000000000000a000000080000000200316d030003006370750a0000000000000000000080000000800000008003000000fdffffff270000004100000000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008001000000ffffff7fffffff7fffffff7f00000000000000800000008000000080000000000000008000000080000000800200fffe010000000100000007000000070000000700000000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080010078010000000000000000000080000000800000008000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080000000000000008000000080000000800000000000000080000000800000008000000000000000800000008000000080"
+        );
+        assert_eq!(
+            hex(&c),
+            "5100000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f0000020200fffe010000000600000000010e000007010078010000000100000008"
+        );
+        assert_eq!(
+            hex(&c2),
+            "5700000043e8030000000000000a000000080000000200316d030003006370750a0000000f00000001034e54340301b0ffffff0f00000208006d656d2e75736564010000000600000000010e000007010078010000000100000008"
+        );
     }
 }
