@@ -116,8 +116,7 @@ unsafe fn crc32_aarch64(data: &[u8]) -> u32 {
 #[target_feature(enable = "pclmulqdq,sse4.1")]
 unsafe fn crc32_x86_pclmul(data: &[u8]) -> u32 {
     use std::arch::x86_64::{
-        __m128i, _mm_and_si128, _mm_clmulepi64_si128, _mm_cvtsi32_si128, _mm_extract_epi32, _mm_loadu_si128,
-        _mm_set_epi64x, _mm_srli_si128, _mm_xor_si128,
+        __m128i, _mm_and_si128, _mm_clmulepi64_si128, _mm_cvtsi32_si128, _mm_extract_epi32, _mm_loadu_si128, _mm_set_epi64x, _mm_srli_si128, _mm_xor_si128,
     };
     if data.len() < 64 {
         return crc32_sw(data);
@@ -800,8 +799,7 @@ mod tests {
     #[test]
     fn simple8b_round_trip() {
         let mut rng = Rng(1);
-        let vals: Vec<u64> =
-            (0..1000).map(|i| if i % 97 < 50 { 0 } else { rng.next() >> (4 + rng.below(60)) }).collect();
+        let vals: Vec<u64> = (0..1000).map(|i| if i % 97 < 50 { 0 } else { rng.next() >> (4 + rng.below(60)) }).collect();
         let mut b = Vec::new();
         let n = simple8b_encode(&mut b, &vals);
         let mut out = vec![0u64; 1000];
@@ -844,7 +842,11 @@ mod tests {
                         1 => x.wrapping_add(rng.range(-3, 3)),
                         2 => x.wrapping_add(5),
                         3 => {
-                            if rng.below(2) == 0 { 0 } else { amp }
+                            if rng.below(2) == 0 {
+                                0
+                            } else {
+                                amp
+                            }
                         }
                         _ => rng.range(i32::MIN as i64, i32::MAX as i64),
                     };

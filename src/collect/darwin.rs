@@ -133,13 +133,7 @@ pub fn list_all_pids(buf: &mut Vec<c_int>) -> &[c_int] {
 unsafe extern "C" {
     pub safe fn mach_host_self() -> mach_port_t;
     pub safe fn mach_task_self() -> mach_port_t;
-    pub fn host_processor_info(
-        host: mach_port_t,
-        flavor: c_int,
-        out_count: *mut natural_t,
-        info: *mut *mut c_int,
-        info_count: *mut c_uint,
-    ) -> kern_return_t;
+    pub fn host_processor_info(host: mach_port_t, flavor: c_int, out_count: *mut natural_t, info: *mut *mut c_int, info_count: *mut c_uint) -> kern_return_t;
     pub fn host_statistics64(host: mach_port_t, flavor: c_int, info: *mut c_void, count: *mut c_uint) -> kern_return_t;
     pub fn vm_deallocate(task: mach_port_t, addr: usize, size: usize) -> kern_return_t;
     pub fn proc_listallpids(buf: *mut c_void, size: c_int) -> c_int;
@@ -205,13 +199,7 @@ unsafe extern "C" {
     pub safe fn IOObjectIsEqualTo(a: io_object_t, b: io_object_t) -> c_int;
     pub fn IORegistryEntryCreateCFProperty(e: io_object_t, key: CFTypeRef, alloc: *const c_void, opts: u32) -> CFTypeRef;
     pub fn IORegistryEntryCreateCFProperties(e: io_object_t, props: *mut CFTypeRef, alloc: *const c_void, opts: u32) -> kern_return_t;
-    pub fn IORegistryEntrySearchCFProperty(
-        e: io_object_t,
-        plane: *const c_char,
-        key: CFTypeRef,
-        alloc: *const c_void,
-        opts: u32,
-    ) -> CFTypeRef;
+    pub fn IORegistryEntrySearchCFProperty(e: io_object_t, plane: *const c_char, key: CFTypeRef, alloc: *const c_void, opts: u32) -> CFTypeRef;
     pub fn IORegistryEntryGetChildEntry(e: io_object_t, plane: *const c_char, child: *mut io_object_t) -> kern_return_t;
     pub fn IORegistryEntryGetChildIterator(e: io_object_t, plane: *const c_char, it: *mut io_object_t) -> kern_return_t;
     /// CFDictionary of pid (CFNumber) -> CFArray of assertion dictionaries (+1).

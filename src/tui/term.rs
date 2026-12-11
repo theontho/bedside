@@ -1,8 +1,8 @@
 //! Terminal output: a cell grid with front/back buffers; each frame writes
 //! only changed cells (cursor moves + SGR + UTF-8) in one write(). Buffers are
 //! sized on resize only, so steady-state rendering does not allocate.
-use std::io::{self, Write};
 use crate::sys::RawFd;
+use std::io::{self, Write};
 #[cfg(unix)]
 use std::sync::atomic::AtomicI32;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
@@ -479,7 +479,15 @@ pub struct Term {
 
 impl Default for Term {
     fn default() -> Self {
-        Term { fd_in: 0, fd_out: 1, saved: None, mouse: false, mouse_active: AtomicBool::new(false), active: AtomicBool::new(false), appear_active: AtomicBool::new(false) }
+        Term {
+            fd_in: 0,
+            fd_out: 1,
+            saved: None,
+            mouse: false,
+            mouse_active: AtomicBool::new(false),
+            active: AtomicBool::new(false),
+            appear_active: AtomicBool::new(false),
+        }
     }
 }
 

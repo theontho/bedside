@@ -14,13 +14,13 @@ use crate::config::{Config, Host};
 use crate::proto::{self, Conn, ConnError, resp};
 use crate::series::{MISSING, Registry, Sample};
 use crate::sys;
+use crate::sys::{AsRawFd, LocalStream};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io::{self, Write as _};
 use std::ops::Deref;
-use crate::sys::{AsRawFd, LocalStream};
 use std::sync::atomic::Ordering;
 use term::{Color, Screen, Style};
 
@@ -496,7 +496,9 @@ impl Dir {
             let name = proto::read_str16(&mut r)?;
             list.push((name, r.u32le()?));
         }
-        let same = n > 0 && list.len() == self.names.len() && list.iter().zip(self.names.iter().zip(&self.scales)).all(|((a, sa), (b, sb))| a == b && (*sa).max(1) == *sb);
+        let same = n > 0
+            && list.len() == self.names.len()
+            && list.iter().zip(self.names.iter().zip(&self.scales)).all(|((a, sa), (b, sb))| a == b && (*sa).max(1) == *sb);
         if !same {
             self.set_all(list.into_iter());
         }
@@ -1672,7 +1674,10 @@ impl<'c> State<'c> {
 
     /// Series needed for graphs (history queries).
     fn graph_names(&self) -> Vec<&str> {
-        const FIXED: [&str; 16] = ["cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.wall"];
+        const FIXED: [&str; 16] = [
+            "cpu", "mem.used", "mem.total", "p.pkg", "p.core", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram",
+            "p.display", "p.wall",
+        ];
         const MAX: usize = 512;
         let mut v: Vec<&str> = FIXED.to_vec();
         for name in &self.dir.names {
@@ -2281,11 +2286,7 @@ impl<'c> State<'c> {
             return self.menu_scroll != old;
         }
         if self.show_jobs || self.show_agents {
-            let fleet = if self.show_fleet {
-                self.fleet.as_deref_mut()
-            } else {
-                None
-            };
+            let fleet = if self.show_fleet { self.fleet.as_deref_mut() } else { None };
             return match fleet {
                 Some(f) if self.show_agents => f.agents.scroll.nav(n),
                 Some(f) => f.jobs.scroll.nav(n),
@@ -2638,19 +2639,8 @@ pub(crate) fn more_tag(first: usize, shown: usize, items: usize) -> SBuf<40> {
 fn subview_back(s: &mut Screen, back: u8, hits: &mut Hits) {
     if s.w < btop::BARE_BELOW && s.h >= 16 {
         let lbl = [back];
-        btop::draw_subview_dock(
-            s,
-            std::str::from_utf8(&lbl).unwrap_or("?"),
-            "BACK",
-            back,
-            hits,
-        );
-    } else if s.w >= 6
-        && s.back[(s.h - 1) * s.w..][..6]
-            .iter()
-            .map(|c| c.ch)
-            .eq(std::iter::once(back as char).chain(" back".chars()))
-    {
+        btop::draw_subview_dock(s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, hits);
+    } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq(std::iter::once(back as char).chain(" back".chars())) {
         hits.add(0, s.h - 1, 6, 1, Act::Key(back));
     }
 }
@@ -3016,11 +3006,7 @@ impl State<'_> {
         {
             // every host's agents or jobs
             fleet::draw_sub(f, s);
-            subview_back(
-                s,
-                if self.show_agents { b'a' } else { b'j' },
-                &mut self.hits,
-            );
+            subview_back(s, if self.show_agents { b'a' } else { b'j' }, &mut self.hits);
             return;
         }
         if self.show_fleet
@@ -3172,7 +3158,8 @@ impl State<'_> {
         let up = if self.vscroll > 0 { sf!(24, "▲ {} rows", self.vscroll) } else { SBuf::new() };
         let down = if self.vscroll < self.vmax { sf!(24, "▼ {} rows", self.vmax - self.vscroll) } else { SBuf::new() };
         if !self.status.is_empty() {
-            let segs = [Hint::new(&self.status).styled(Style::fg(Color::Yellow)), Hint::act(&up, Act::Nav(Nav::PageUp)), Hint::act(&down, Act::Nav(Nav::PageDown))];
+            let segs =
+                [Hint::new(&self.status).styled(Style::fg(Color::Yellow)), Hint::act(&up, Act::Nav(Nav::PageUp)), Hint::act(&down, Act::Nav(Nav::PageDown))];
             input::hint_line(s, y, w, &segs, 1, Some(&mut self.hits));
             return;
         }
@@ -3200,22 +3187,14 @@ impl State<'_> {
         }
         let m = self.mode.name();
         let mode = if self.offset > 0 { sf!(32, "{m} -{}h", self.offset.div_euclid(3600)) } else { sf!(32, "{m}") };
-        let ivl = if btheme::opts().update_ms > 0 {
-            btheme::rate_label(btheme::opts().update_ms, self.interval_s)
-        } else {
-            sf!(32, "{}s", self.interval_s)
-        };
+        let ivl = if btheme::opts().update_ms > 0 { btheme::rate_label(btheme::opts().update_ms, self.interval_s) } else { sf!(32, "{}s", self.interval_s) };
         let btop_ = self.style == ViewStyle::Btop;
         let sync = match (btop_, self.net_sync) {
             (false, _) => "",
             (true, true) => "s unsync",
             (true, false) => "s sync",
         };
-        let panels_hint = if btop_ && btop::kind_of(self.scr_w, self.scr_h) != btop::Kind::Ticker {
-            "1-8 panels"
-        } else {
-            ""
-        };
+        let panels_hint = if btop_ && btop::kind_of(self.scr_w, self.scr_h) != btop::Kind::Ticker { "1-8 panels" } else { "" };
         let pv = match privacy() {
             0 => "p privacy",
             1 => "p privacy:names",
@@ -3390,12 +3369,13 @@ impl State<'_> {
             p.bar_line(label, Some(100.0 * used / total), &right, rw, None, 4);
         }
         if g.kind == GpuKind::Nvidia
-            && let Some(clk) = d.get(&sf!(32, "{pre}.sm")) {
-                let why = btop::gpu_throttle(d.get(&sf!(32, "{pre}.thr")));
-                let sep = if why.is_some() { "  " } else { "" };
-                p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or("")), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
-                p.nl();
-            }
+            && let Some(clk) = d.get(&sf!(32, "{pre}.sm"))
+        {
+            let why = btop::gpu_throttle(d.get(&sf!(32, "{pre}.thr")));
+            let sep = if why.is_some() { "  " } else { "" };
+            p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or("")), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
+            p.nl();
+        }
     }
 
     fn power_panel(&self, p: &mut P, gh: usize) {
@@ -3726,11 +3706,7 @@ impl App<'_> {
                 && !self.st.show_fleet
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                let eff_s = if btheme::opts().update_ms > 0 {
-                    self.st.interval_s.max((btheme::opts().update_ms / 1000).max(1))
-                } else {
-                    self.st.interval_s
-                };
+                let eff_s = if btheme::opts().update_ms > 0 { self.st.interval_s.max((btheme::opts().update_ms / 1000).max(1)) } else { self.st.interval_s };
                 self.st.pv.maybe_request(cn, &self.st.info, eff_s);
             }
             // stdin, wake pipe, the main connection (fd -1 when there is
@@ -3861,11 +3837,8 @@ impl App<'_> {
             }
             if self.st.local.is_some() && sys::mono_ns() >= next_local_ns {
                 self.st.local_sample();
-                let step_ns = if btheme::opts().update_ms > 0 {
-                    btheme::opts().update_ms as u64 * 1_000_000
-                } else {
-                    self.st.interval_s as u64 * 1_000_000_000
-                };
+                let step_ns =
+                    if btheme::opts().update_ms > 0 { btheme::opts().update_ms as u64 * 1_000_000 } else { self.st.interval_s as u64 * 1_000_000_000 };
                 next_local_ns = sys::mono_ns() + step_ns;
                 dirty = true;
             }
@@ -3958,7 +3931,8 @@ impl App<'_> {
                 let t_end = sys::mono_ns() + 4_000_000_000;
                 loop {
                     let pv = &st.pv;
-                    let waiting = (pv.want_procs && panels::supports_procs(&st.info) && (!pv.have_procs || pv.hdr.window == 0.0)) || (pv.want_sensors && panels::supports_sensors(&st.info) && !pv.have_sensors);
+                    let waiting = (pv.want_procs && panels::supports_procs(&st.info) && (!pv.have_procs || pv.hdr.window == 0.0))
+                        || (pv.want_sensors && panels::supports_sensors(&st.info) && !pv.have_sensors);
                     if !waiting || sys::mono_ns() >= t_end {
                         break;
                     }
@@ -4020,7 +3994,8 @@ fn os_dark() -> Option<bool> {
     let key = d::cfstr("AppleInterfaceStyle");
     // SAFETY: key is a CFString and the domain constants are CoreFoundation's;
     // the result follows the Create rule (owned by Cf).
-    let v = d::Cf::new(unsafe { d::CFPreferencesCopyValue(key.ptr(), d::kCFPreferencesAnyApplication, d::kCFPreferencesCurrentUser, d::kCFPreferencesAnyHost) });
+    let v =
+        d::Cf::new(unsafe { d::CFPreferencesCopyValue(key.ptr(), d::kCFPreferencesAnyApplication, d::kCFPreferencesCurrentUser, d::kCFPreferencesAnyHost) });
     Some(v.is_some_and(|v| d::to_string(v.ptr()).trim().eq_ignore_ascii_case("dark")))
 }
 
@@ -4125,7 +4100,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn os_dark_reads_what_defaults_prints() {
-        let out = std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleInterfaceStyle"]).stderr(std::process::Stdio::null()).output().unwrap();
+        let out =
+            std::process::Command::new("/usr/bin/defaults").args(["read", "-g", "AppleInterfaceStyle"]).stderr(std::process::Stdio::null()).output().unwrap();
         let dark = out.status.success() && String::from_utf8_lossy(&out.stdout).trim().eq_ignore_ascii_case("dark");
         assert_eq!(os_dark(), Some(dark));
     }
@@ -4221,7 +4197,8 @@ mod tests {
         st.have_data = true;
         st.hosts.push(Host { name: "local".into(), addr: String::new(), token: String::new() });
         st.info.set(b"host=testbox\ncpu=Test CPU\ngpu.g0=Test GPU\nif.eth0=ether\nprice_per_kwh=0.5\ninterval=1\n");
-        let names = ["cpu", "c.0", "c.1", "c.2", "c.3", "mem.used", "mem.total", "p.pkg", "g0.u", "g0.pw", "g0.pl", "g0.mem", "g0.memt", "n.eth0.rx", "n.eth0.tx"];
+        let names =
+            ["cpu", "c.0", "c.1", "c.2", "c.3", "mem.used", "mem.total", "p.pkg", "g0.u", "g0.pw", "g0.pl", "g0.mem", "g0.memt", "n.eth0.rx", "n.eth0.tx"];
         st.dir.set_all(names.iter().map(|&n| (n, 1)));
         let vals = [42, 10, 95, 50, 70, 4096, 16384, 60, 80, 200, 300, 1000, 8000, 100, 50];
         st.dir.vals.copy_from_slice(&vals.map(|v| v as i64));

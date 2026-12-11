@@ -118,11 +118,7 @@ impl WallPlan {
         if let Some(w) = self.p_apu.and_then(&get) {
             parts = Some(w);
         } else if let Some(w) = self.p_cpu.and_then(&get) {
-            parts = Some(
-                w + self.p_gpu.and_then(&get).unwrap_or(0.0)
-                    + self.p_ane.and_then(&get).unwrap_or(0.0)
-                    + self.p_dram.and_then(&get).unwrap_or(0.0),
-            );
+            parts = Some(w + self.p_gpu.and_then(&get).unwrap_or(0.0) + self.p_ane.and_then(&get).unwrap_or(0.0) + self.p_dram.and_then(&get).unwrap_or(0.0));
         } else {
             parts = self.p_pkg.and_then(&get).or(parts);
             for &g in &self.gpus {

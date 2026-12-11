@@ -17,7 +17,10 @@ pub const ESC_JOIN_NS: u64 = 50_000_000;
 pub enum Key<'a> {
     Byte(u8),
     /// ESC [ params final
-    Csi { params: &'a [u8], fin: u8 },
+    Csi {
+        params: &'a [u8],
+        fin: u8,
+    },
     /// ESC O final (F1-F4, application-mode arrows); 0 when modified
     Ss3(u8),
     /// a mouse report (SGR ESC [ < b ; x ; y M/m, or legacy ESC [ M b x y)
@@ -461,7 +464,12 @@ mod tests {
         s.resize(30, 1);
         s.clear();
         let mut hits = Hits::default();
-        let segs = [Hint::new("q quits"), Hint::act("b classic", Act::Key(b'b')), Hint::act("p privacy", Act::Key(b'p')), Hint::act("▼ 5 more", Act::Nav(Nav::PageDown))];
+        let segs = [
+            Hint::new("q quits"),
+            Hint::act("b classic", Act::Key(b'b')),
+            Hint::act("p privacy", Act::Key(b'p')),
+            Hint::act("▼ 5 more", Act::Nav(Nav::PageDown)),
+        ];
         hint_line(&mut s, 0, 30, &segs, 3, Some(&mut hits));
         let line: String = s.back[..30].iter().map(|c| c.ch).collect();
         // too long: "p privacy" is cut, "▼ 5 more" stays at the right edge
