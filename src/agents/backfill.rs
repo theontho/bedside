@@ -384,7 +384,7 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
             if apply {
                 sys::mkdirp(&bdir)?;
                 std::fs::copy(&state_path, bdir.join("agents-state"))?;
-                sys::write_atomic(&root.join("agents"), super::STATE_FILE, fixed.as_bytes())?;
+                sys::write_atomic(root.join("agents"), super::STATE_FILE, fixed.as_bytes())?;
                 println!("priced {n} per-day rows that had no cost: ${usd:.2}");
             } else {
                 println!("{n} per-day rows without a cost would be priced: ${usd:.2}");

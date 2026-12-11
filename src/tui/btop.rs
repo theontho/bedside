@@ -4226,7 +4226,7 @@ pub(crate) mod tests {
         st.draw(&mut s);
         assert!(!screen_has(&s, "⁶proc") && screen_has(&s, "⁷sensors"));
         // hiding every remaining box except one keeps the last box visible
-        for k in [b'1', b'3', b'4', b'5'] {
+        for k in *b"1345" {
             assert!(st.on_keys(&[k]));
         }
         assert!(!st.on_keys(b"7")); // cannot hide the last remaining panel (sensors)
@@ -4262,8 +4262,8 @@ pub(crate) mod tests {
         let cur = st.info.as_str().to_string();
         st.info.set(format!("{cur}gpu.v0=V3D\n").as_bytes());
         for i in 0..200usize {
-            for g in 0..2 {
-                st.h_gpu[g].push(Some(((i * (g + 3)) % 100) as f64));
+            for (g, h) in st.h_gpu.iter_mut().enumerate().take(2) {
+                h.push(Some(((i * (g + 3)) % 100) as f64));
             }
             let dir = &st.dir;
             st.tracks.push(&|n| dir.get(n));

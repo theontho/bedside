@@ -1,0 +1,17 @@
+port,mac_toolchain,gpu_box_toolchain,nas_toolchain,release_build_command
+zig,Zig 0.17.1,Zig 0.17.1 (mise),"built on gpu-box (Zig 0.17.1 installed with mise, not on PATH)",zig build -Drelease (ReleaseSafe)
+rs,rustc/cargo 1.96.1,rustc/cargo 1.96.1,"built on gpu-box (rustc 1.96.1 with mise and the system rustc 1.99.1 installed)",cargo build --release in testlangs/rust (fat LTO; overflow checks on)
+c,Apple clang 21.0.0,GCC 16.2.1,built on gpu-box (GCC 16.2.1 installed),make (-O2)
+cpp,Apple clang 21.0.0 (C++23),GCC 16.2.1 (C++23),built on gpu-box (GCC 16.2.1 installed),make (-O2)
+odin,Odin dev-2026-12 (709b1cf),Odin dev-2026-12 (709b1cf),built on gpu-box (Odin dev-2026-12 709b1cf installed),odin build src -o:speed
+go,Go 1.27.3,"Go 1.27.3 (official tarball, user-level; cgo with GCC 16.2.1)",built on gpu-box (system Go 1.27.0 installed),go build -trimpath -ldflags=-s
+nim,Nim 2.4.2 (clang backend),Nim 2.4.2 (gcc backend),built on gpu-box (Nim 2.4.2 installed),nim c -d:release --mm:orc
+swift,Apple Swift 6.4,Swift 6.2.1 (Ubuntu 24.04 tarball on Arch),built on gpu-box (no Swift toolchain),swift build -c release (--static-swift-stdlib on Linux)
+objc,Apple clang 21.0.0 + system Foundation,clang 23.1.3 + GNUstep Base 1.31.1 / libobjc2 2.2.1 (built from source),"built on gpu-box (no GNUstep; its two libraries copied beside the binary)",make (-O2 -fobjc-arc)
+py,CPython 3.15.2 (Homebrew),CPython 3.14.8 (system),runs on CPython 3.14.8 (system),none (python -m compileall)
+ts,Bun 1.3.13 (tsc 7 for type checks),"Bun 1.3.13 (official installer, user-level)",built on gpu-box (no Bun; the executable carries it),bun build --minify (Mac bundle) / bun build --compile (Linux executable)
+java,OpenJDK 27.0.1 (Homebrew),"Temurin 27.0.1.1+4 (mise, user-level)",built on gpu-box; runs on Temurin 27.0.1.1+4 (mise),./build.sh (javac --release 27 + jar + AOT cache training run)
+cs,".NET SDK 10.0.403 (Homebrew), runtime 10.0.14, ILCompiler 10.0.14",".NET SDK 10.0.403 (dotnet-install.sh, user-level), runtime 10.0.14, ILCompiler 10.0.14","built on gpu-box (.NET SDK 10.0.404, runtime 10.0.15 installed)",dotnet publish -c Release -p:Aot=true (NativeAOT)
+kt,"Kotlin 2.5.0 (Kotlin/Native, macos-aarch64 distribution), Gradle 9.8.2 on OpenJDK 27.0.1","Kotlin 2.5.0 (Kotlin/Native, linux-x86_64 distribution), Gradle 9.8.2 on Temurin 27.0.1.1+4",built on gpu-box (no Kotlin toolchain),gradlew linkReleaseExecutableMacosArm64 / linkReleaseExecutableLinuxX64 (Kotlin/Native release; kotlin.native.cacheKind=none)
+ktjvm,"Kotlin 2.5.0 (JVM), Gradle 9.8.2, OpenJDK 27.0.1","Kotlin 2.5.0 (JVM), Gradle 9.8.2, Temurin 27.0.1.1+4",built on gpu-box; runs on Temurin 27.0.1.1+4 (mise),gradlew ktjvmAot (jar with the Kotlin stdlib + AOT cache training run)
+lisp,SBCL 2.6.11 (Homebrew),"SBCL 2.6.11 (official binary tarball, user-level)",built on gpu-box (no SBCL),./build.sh (compile-file every module + save-lisp-and-die)
