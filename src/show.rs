@@ -379,7 +379,13 @@ impl Printer<'_> {
 /// `bedside show [-n N]` (follow = false) and `bedside tail [-n N]`.
 pub fn run(cfg: &Config, host: Option<&str>, n: Option<&str>, follow: bool) -> io::Result<()> {
     let n = match n {
-        None => if follow { 10 } else { 30 },
+        None => {
+            if follow {
+                10
+            } else {
+                30
+            }
+        }
         Some(v) => v.parse::<usize>().ok().filter(|&k| (1..=100_000).contains(&k)).ok_or_else(|| {
             crate::elog!("-n takes a number of samples (1 to 100000)");
             io::Error::new(io::ErrorKind::InvalidInput, "BadArgs")
@@ -437,7 +443,7 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::series::Registry;
-    use crate::store::{QueryResult, TmpDir, Tiers};
+    use crate::store::{QueryResult, Tiers, TmpDir};
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -451,9 +457,9 @@ mod tests {
     #[test]
     fn linux_columns_and_row() {
         let all = names(&[
-            "cpu", "cpu.usr", "cpu.sys", "cpu.iow", "cpu.max", "cpu.nbusy", "c.0", "load1", "mem.avail", "swap.used", "psi.mem", "stall.mem",
-            "stall.io", "d.sda.r", "d.sda.w", "d.sda.u", "d.nvme0n1.r", "d.nvme0n1.w", "n.eth0.rx", "n.eth0.tx", "n.eth0.rxtot",
-            "n.tailscale0.rx", "n.tailscale0.tx", "t.cpu", "g0.pw", "g0.t", "g0.u", "p.pkg",
+            "cpu", "cpu.usr", "cpu.sys", "cpu.iow", "cpu.max", "cpu.nbusy", "c.0", "load1", "mem.avail", "swap.used", "psi.mem", "stall.mem", "stall.io",
+            "d.sda.r", "d.sda.w", "d.sda.u", "d.nvme0n1.r", "d.nvme0n1.w", "n.eth0.rx", "n.eth0.tx", "n.eth0.rxtot", "n.tailscale0.rx", "n.tailscale0.tx",
+            "t.cpu", "g0.pw", "g0.t", "g0.u", "p.pkg",
         ]);
         let kind = |i: &str| (i == "tailscale0").then(|| "tailscale".to_string());
         let c = Cols::new(&all, &kind);
@@ -461,10 +467,7 @@ mod tests {
         assert_eq!(c.disk_r, names(&["d.nvme0n1.r", "d.sda.r"]));
         assert_eq!(c.net_rx, names(&["n.eth0.rx"]), "tunnels and totals are not counted");
         assert!(c.query.contains(&"g0.u".to_string()) && c.query.contains(&"p.pkg".to_string()));
-        assert_eq!(
-            c.header(),
-            "time      cpu% core% busy     u/s/io%  load availG swapG stall m/io disk r/w MB/s net rx/tx MB/s  tCPU      W   gpu W/°C/%"
-        );
+        assert_eq!(c.header(), "time      cpu% core% busy     u/s/io%  load availG swapG stall m/io disk r/w MB/s net rx/tx MB/s  tCPU      W   gpu W/°C/%");
         let vals = [
             ("cpu", 45.7),
             ("cpu.max", 99.6),
@@ -505,7 +508,9 @@ mod tests {
 
     #[test]
     fn macos_columns() {
-        let all = names(&["cpu", "cpu.max", "mem.press", "d.disk0.r", "d.disk0.w", "d.disk4.r", "d.disk4.w", "n.en0.rx", "n.en0.tx", "p.sys", "p.gpu", "m0.t", "m0.u"]);
+        let all = names(&[
+            "cpu", "cpu.max", "mem.press", "d.disk0.r", "d.disk0.w", "d.disk4.r", "d.disk4.w", "n.en0.rx", "n.en0.tx", "p.sys", "p.gpu", "m0.t", "m0.u",
+        ]);
         let c = Cols::new(&all, &|_| None);
         assert_eq!(c.press, Press::Level);
         assert!(c.header().contains(" mem press "));

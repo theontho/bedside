@@ -21,7 +21,7 @@ pub mod tail;
 use crate::json;
 use crate::series::{Registry, Sample};
 use crate::sys;
-use parse::{Found, Kind, KINDS, Limit, NKINDS, Usage};
+use parse::{Found, KINDS, Kind, Limit, NKINDS, Usage};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -257,7 +257,16 @@ fn q(s: &str) -> String {
 }
 
 fn usage_json(o: &mut String, u: &Usage) {
-    let _ = write!(o, "\"in\":{},\"out\":{},\"cache_r\":{},\"cache_w\":{},\"reason\":{},\"tok\":{},\"cost\":", u.inp, u.out, u.cache_r, u.cache_w, u.reason, u.tokens());
+    let _ = write!(
+        o,
+        "\"in\":{},\"out\":{},\"cache_r\":{},\"cache_w\":{},\"reason\":{},\"tok\":{},\"cost\":",
+        u.inp,
+        u.out,
+        u.cache_r,
+        u.cache_w,
+        u.reason,
+        u.tokens()
+    );
     match u.cost {
         Some(c) => {
             let _ = write!(o, "{:.4}", c);
@@ -590,7 +599,7 @@ impl Tracker {
             if f.kind == Some(Kind::OpenCode) {
                 continue;
             }
-            let hot =f.mtime >= t - HOT_SECS || f.off < f.size || f.skipping;
+            let hot = f.mtime >= t - HOT_SECS || f.off < f.size || f.skipping;
             if !hot && f.next_stat > t {
                 continue;
             }
@@ -1258,9 +1267,7 @@ fn job_match_score(s: &Live, procs: &[procs::Agent], j: &crate::jobs::JobLink) -
     if !j.agent.is_empty() {
         let cwd_base = base(&s.cwd);
         let repo_base = base(&s.repo);
-        if (!s.worktree.is_empty() && j.agent == s.worktree)
-            || (!cwd_base.is_empty() && j.agent == cwd_base)
-            || (!repo_base.is_empty() && j.agent == repo_base)
+        if (!s.worktree.is_empty() && j.agent == s.worktree) || (!cwd_base.is_empty() && j.agent == cwd_base) || (!repo_base.is_empty() && j.agent == repo_base)
         {
             return 3;
         }
@@ -1368,7 +1375,8 @@ fn write_limits(out: &mut String, limits: &[(Kind, Limit)], now: i64) {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(out, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), l.used_pct, l.resets_at, l.ts);
+        let _ =
+            write!(out, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), l.used_pct, l.resets_at, l.ts);
     }
     out.push(']');
 }
@@ -1518,7 +1526,14 @@ pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result
         e.0 += 1;
         e.1 += f.off;
     }
-    println!("backfill (retention {} d): {} MB read in {:.2} s wall, {:.2} s CPU; {} day rows", tr.o.retention / 86400, tr.bytes_read / 1_000_000, (w1 - w0) as f64 / 1e9, (c1 - c0) as f64 / 1e9, tr.days.len());
+    println!(
+        "backfill (retention {} d): {} MB read in {:.2} s wall, {:.2} s CPU; {} day rows",
+        tr.o.retention / 86400,
+        tr.bytes_read / 1_000_000,
+        (w1 - w0) as f64 / 1e9,
+        (c1 - c0) as f64 / 1e9,
+        tr.days.len()
+    );
     for (k, (files, bytes)) in &per {
         println!("  {k}: {files} logs, {} MB of them read or skipped", bytes / 1_000_000);
     }
@@ -1558,7 +1573,11 @@ pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result
     let c3 = sys::thread_cpu_ns();
     let mut js = String::new();
     tr.write_json(&mut js, sys::now(), sys::now() - 7 * 86400, false);
-    println!("live request: {} us CPU, {} sessions listed", (sys::thread_cpu_ns() - c3) / 1000, json::parse(&js).ok().and_then(|v| v.get("live").and_then(json::Value::as_arr).map(<[json::Value]>::len)).unwrap_or(0));
+    println!(
+        "live request: {} us CPU, {} sessions listed",
+        (sys::thread_cpu_ns() - c3) / 1000,
+        json::parse(&js).ok().and_then(|v| v.get("live").and_then(json::Value::as_arr).map(<[json::Value]>::len)).unwrap_or(0)
+    );
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

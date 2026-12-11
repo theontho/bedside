@@ -92,8 +92,7 @@ impl ChunkWriter {
         assert_eq!(cols.len(), self.ncols);
         self.body.clear();
         for col in cols {
-            codec::encode_column(scratch, &mut self.body, col)
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Overflow"))?;
+            codec::encode_column(scratch, &mut self.body, col).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Overflow"))?;
         }
         self.out.vstr(name.as_bytes());
         self.out.varint(scale as u64);
@@ -280,9 +279,7 @@ impl Cols {
 fn old_rollup(dir: &Path, tier: &Tier, cstart: i64) -> Option<Vec<u8>> {
     let data = read_chunk(dir, cstart).ok()?;
     match ChunkReader::open(&data) {
-        Ok(o) if o.slots == tier.slots() && o.interval == tier.interval && o.start == cstart && o.kind == Kind::Rollup => {
-            Some(data)
-        }
+        Ok(o) if o.slots == tier.slots() && o.interval == tier.interval && o.start == cstart && o.kind == Kind::Rollup => Some(data),
         _ => {
             preserve_corrupt(dir, cstart);
             None
@@ -293,14 +290,7 @@ fn old_rollup(dir: &Path, tier: &Tier, cstart: i64) -> Option<Vec<u8>> {
 /// Merge buckets computed from a raw window into the rollup chunk for `tier`
 /// and rewrite that chunk atomically. Existing series keep their file order
 /// and scale; new series are appended in `raw` order.
-pub fn rollup_into(
-    scratch: &mut Scratch,
-    root: &Path,
-    tier: &Tier,
-    raw_start: i64,
-    raw_interval: u32,
-    raw: &[RawSeries],
-) -> io::Result<()> {
+pub fn rollup_into(scratch: &mut Scratch, root: &Path, tier: &Tier, raw_start: i64, raw_interval: u32, raw: &[RawSeries]) -> io::Result<()> {
     let dir = tier_dir(root, tier.name);
     sys::mkdirp(&dir)?;
     let cstart = tier.chunk_start(raw_start);
@@ -445,10 +435,7 @@ impl QueryResult {
     pub fn new(names: &[&str], start: i64, end: i64, step: u32, tier: &str) -> Self {
         let step = step.max(1);
         let nb = bucket_count(start, end, step as i64);
-        let series = names
-            .iter()
-            .map(|n| SeriesResult { name: n.to_string(), scale: 0, aggs: vec![Agg::default(); nb] })
-            .collect();
+        let series = names.iter().map(|n| SeriesResult { name: n.to_string(), scale: 0, aggs: vec![Agg::default(); nb] }).collect();
         QueryResult { start, step, nb, tier: tier.to_string(), series }
     }
 
@@ -762,12 +749,7 @@ impl TmpDir {
     pub fn new(tag: &str) -> TmpDir {
         static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let base = std::env::temp_dir();
-        let p = base.join(format!(
-            "bedside-test-{tag}-{}-{}-{}",
-            std::process::id(),
-            sys::mono_ns(),
-            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
+        let p = base.join(format!("bedside-test-{tag}-{}-{}-{}", std::process::id(), sys::mono_ns(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
         sys::mkdirp(&p).unwrap();
         TmpDir(p)
     }
@@ -824,15 +806,8 @@ mod tests {
         for (i, v) in vals.iter_mut().enumerate() {
             *v = if i < 600 { MISSING } else { 50 };
         }
-        rollup_into(
-            &mut s,
-            root,
-            &tiers.m1,
-            day + 3600,
-            1,
-            &[RawSeries { name: "x", scale: 1, vals: &vals }, RawSeries { name: "y", scale: 10, vals: &vals }],
-        )
-        .unwrap();
+        rollup_into(&mut s, root, &tiers.m1, day + 3600, 1, &[RawSeries { name: "x", scale: 1, vals: &vals }, RawSeries { name: "y", scale: 10, vals: &vals }])
+            .unwrap();
         let mut res = QueryResult::new(&["x", "y", "z"], day, day + 7200, 60, "1m");
         query_files(root, &tiers.m1, &mut res);
         let x = res.find("x").unwrap();

@@ -416,7 +416,8 @@ impl Hwmon {
                 Kind::Fan | Kind::In | Kind::Curr => "max",
                 Kind::Power => "cap",
             };
-            let max = read_trim(&format!("{dir}/{pre}{n}_{max_name}")).and_then(|m| m.parse::<f64>().ok()).filter(|&m| m > 0.0).map(|m| m / KIND_DIV[kind as usize]);
+            let max =
+                read_trim(&format!("{dir}/{pre}{n}_{max_name}")).and_then(|m| m.parse::<f64>().ok()).filter(|&m| m > 0.0).map(|m| m / KIND_DIV[kind as usize]);
             self.items.push(Item {
                 fd,
                 kind,
@@ -481,7 +482,11 @@ fn read_item(it: &mut Item) {
     use crate::sys::FileExt;
     let mut b = [0u8; 32];
     it.value = match it.fd.read_at(&mut b, 0) {
-        Ok(n) => std::str::from_utf8(&b[..n]).ok().and_then(|s| s.trim_matches([' ', '\n']).parse::<f64>().ok()).map(|x| x / KIND_DIV[it.kind as usize]).filter(|&v| plausible(it.kind, v)),
+        Ok(n) => std::str::from_utf8(&b[..n])
+            .ok()
+            .and_then(|s| s.trim_matches([' ', '\n']).parse::<f64>().ok())
+            .map(|x| x / KIND_DIV[it.kind as usize])
+            .filter(|&v| plausible(it.kind, v)),
         Err(_) => None,
     };
 }
@@ -692,7 +697,9 @@ mod tests {
         assert!((b.minutes.unwrap() - 120.0).abs() < 1e-6);
         assert!((b.temp.unwrap() - 31.2).abs() < 1e-9);
         // charge-based battery charging, power from current x voltage
-        let c2 = parse_uevent("POWER_SUPPLY_STATUS=Charging\nPOWER_SUPPLY_CURRENT_NOW=1500000\nPOWER_SUPPLY_VOLTAGE_NOW=12000000\nPOWER_SUPPLY_CHARGE_FULL=4000000\nPOWER_SUPPLY_CHARGE_FULL_DESIGN=5000000\nPOWER_SUPPLY_CHARGE_NOW=2500000\nPOWER_SUPPLY_CAPACITY=62\n");
+        let c2 = parse_uevent(
+            "POWER_SUPPLY_STATUS=Charging\nPOWER_SUPPLY_CURRENT_NOW=1500000\nPOWER_SUPPLY_VOLTAGE_NOW=12000000\nPOWER_SUPPLY_CHARGE_FULL=4000000\nPOWER_SUPPLY_CHARGE_FULL_DESIGN=5000000\nPOWER_SUPPLY_CHARGE_NOW=2500000\nPOWER_SUPPLY_CAPACITY=62\n",
+        );
         assert!((c2.watts.unwrap() - 18.0).abs() < 1e-9);
         assert!((c2.health.unwrap() - 80.0).abs() < 1e-9);
         assert!((c2.minutes.unwrap() - 60.0).abs() < 1e-6);

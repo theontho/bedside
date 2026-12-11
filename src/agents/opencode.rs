@@ -29,10 +29,10 @@
 //! OpenCode processes commit in any order) and skips the ids it has counted.
 use super::mtime_ns;
 use super::parse::Usage;
-use std::fs::File;
 use crate::sys::FileExt;
 #[cfg(unix)]
 use crate::sys::MetadataExt;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -227,7 +227,12 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
     let (typ, role) = if s.typed { ("AND type = 'assistant'", String::new()) } else { ("", format!("AND {} = 'assistant'", x("role"))) };
     let dir = if s.dir && s.ses.is_some() { "s.directory" } else { "NULL" };
     // invalid JSON reads as {} (json_extract would fail the whole query)
-    let cte = |cols: &str, cond: &str| format!("WITH m AS (SELECT id, session_id, {cols} CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" WHERE time_created >= {created_lo} {cond} {typ})", s.msg);
+    let cte = |cols: &str, cond: &str| {
+        format!(
+            "WITH m AS (SELECT id, session_id, {cols} CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" WHERE time_created >= {created_lo} {cond} {typ})",
+            s.msg
+        )
+    };
     let c = x("time.completed");
     let from = match after {
         Some((t, id)) => format!("({c} > {t} OR ({c} = {t} AND m.id > '{}'))", id.replace('\'', "''")),
@@ -284,7 +289,14 @@ pub fn parse_rows(rows: &[Vec<String>]) -> Found {
             Some("M") if r.len() == 14 => {
                 let (inp, out, reason) = (tok(&r[8]), tok(&r[9]), tok(&r[10]));
                 // OpenCode's output excludes reasoning; ours includes it
-                let mut u = Usage { inp, out: out + reason, cache_r: tok(&r[11]), cache_w: tok(&r[12]), reason, cost: r[13].parse::<f64>().ok().filter(|c| c.is_finite() && *c >= 0.0) };
+                let mut u = Usage {
+                    inp,
+                    out: out + reason,
+                    cache_r: tok(&r[11]),
+                    cache_w: tok(&r[12]),
+                    reason,
+                    cost: r[13].parse::<f64>().ok().filter(|c| c.is_finite() && *c >= 0.0),
+                };
                 let model = short(&r[7], 200);
                 if u.cost.is_none() {
                     u.cost = super::prices::estimate(&model, &u, 0, false);
@@ -525,7 +537,8 @@ mod tests {
 
     #[test]
     fn rows_schema_and_uri() {
-        let out = b"M\x1fm1\x1fs1\x1f\x1f/p\x1ft\x1f1000\x1fclaude-haiku-5-5\x1f10\x1f20\x1f5\x1f100\x1f0\x1f\x1eA\x1fs1\x1f\x1f/p\x1ft\x1f2000\x1eM\x1fshort\x1e\n";
+        let out =
+            b"M\x1fm1\x1fs1\x1f\x1f/p\x1ft\x1f1000\x1fclaude-haiku-5-5\x1f10\x1f20\x1f5\x1f100\x1f0\x1f\x1eA\x1fs1\x1f\x1f/p\x1ft\x1f2000\x1eM\x1fshort\x1e\n";
         let f = parse_rows(&split_rows(out));
         assert_eq!(f.msgs.len(), 1, "a row of another shape is skipped");
         let u = f.msgs[0].usage;
@@ -534,7 +547,14 @@ mod tests {
         assert!(u.cost.is_some_and(|c| c > 0.0));
         assert_eq!(f.active, [Active { session: "s1".into(), cwd: "/p".into(), title: "t".into(), updated_ms: 2000, ..Active::default() }]);
 
-        let probe = [row(&["session_message", "id"]), row(&["session_message", "session_id"]), row(&["session_message", "time_created"]), row(&["session_message", "data"]), row(&["session_v2", "id"]), row(&["session_v2", "zzz"])];
+        let probe = [
+            row(&["session_message", "id"]),
+            row(&["session_message", "session_id"]),
+            row(&["session_message", "time_created"]),
+            row(&["session_message", "data"]),
+            row(&["session_v2", "id"]),
+            row(&["session_v2", "zzz"]),
+        ];
         let s = schema_of(&probe).unwrap();
         assert_eq!((s.msg, s.typed, s.ses, s.dir, s.parent), ("session_message", false, Some("session_v2"), false, false));
         assert!(query_sql(&s, 0, None, 0).contains("'$.role') = 'assistant'"));

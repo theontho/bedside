@@ -172,8 +172,7 @@ pub const MONO_THEME: Theme = Theme {
 };
 
 /// Built-in palettes, in the order the live switcher cycles them.
-pub const PRESETS: [(&str, Theme); 5] =
-    [("default", DEFAULT_THEME), ("dark", DARK_THEME), ("light", LIGHT_THEME), ("dusk", DUSK_THEME), ("mono", MONO_THEME)];
+pub const PRESETS: [(&str, Theme); 5] = [("default", DEFAULT_THEME), ("dark", DARK_THEME), ("light", LIGHT_THEME), ("dusk", DUSK_THEME), ("mono", MONO_THEME)];
 
 /// A built-in palette by name (case-insensitive, so btop's "Default" too).
 pub fn preset(name: &str) -> Option<Theme> {
@@ -322,12 +321,7 @@ pub fn resolve_theme<K: AsRef<str>, V: AsRef<str>>(entries: &[(K, V)]) -> Theme 
     if let Some(a) = resolve_auto(entries) {
         return a.theme(false);
     }
-    let mut theme = entries
-        .iter()
-        .rev()
-        .find(|(k, _)| k.as_ref() == "preset")
-        .and_then(|(_, v)| preset(unquote(v.as_ref())))
-        .unwrap_or(DEFAULT_THEME);
+    let mut theme = entries.iter().rev().find(|(k, _)| k.as_ref() == "preset").and_then(|(_, v)| preset(unquote(v.as_ref()))).unwrap_or(DEFAULT_THEME);
     apply_entries(&mut theme, entries);
     theme
 }
@@ -519,33 +513,33 @@ impl CpuLower {
 /// `[btop]` options this view follows (kept `Copy` for zero-alloc per-frame reads).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Opts {
-    pub background: bool,      // theme_background: paint main_bg
-    pub rounded: bool,         // rounded_corners
-    pub single_graph: bool,    // cpu_single_graph: no lower half
-    pub invert_lower: bool,    // cpu_invert_lower
-    pub coretemp: bool,        // show_coretemp
-    pub cpu_freq: bool,        // show_cpu_freq
-    pub battery: bool,         // show_battery
-    pub battery_watts: bool,   // show_battery_watts
-    pub net_sync: bool,        // net_sync (initial state of the s toggle)
-    pub net_auto: bool,        // net_auto (false uses net_download/net_upload)
+    pub background: bool,       // theme_background: paint main_bg
+    pub rounded: bool,          // rounded_corners
+    pub single_graph: bool,     // cpu_single_graph: no lower half
+    pub invert_lower: bool,     // cpu_invert_lower
+    pub coretemp: bool,         // show_coretemp
+    pub cpu_freq: bool,         // show_cpu_freq
+    pub battery: bool,          // show_battery
+    pub battery_watts: bool,    // show_battery_watts
+    pub net_sync: bool,         // net_sync (initial state of the s toggle)
+    pub net_auto: bool,         // net_auto (false uses net_download/net_upload)
     pub net_download_mbit: u64, // net_download (Mbit/s fixed ceiling when !net_auto)
-    pub net_upload_mbit: u64,  // net_upload (Mbit/s fixed ceiling when !net_auto)
-    pub swap_disk: bool,       // swap_disk
-    pub zfs_arc_cached: bool,  // zfs_arc_cached: count ZFS ARC as cached, not used
-    pub io_stat: bool,         // show_io_stat
-    pub io_mode: bool,         // io_mode: mirrored disk Read/Write graphs
-    pub uptime: bool,          // show_uptime
-    pub low_color: bool,       // force_tty / 16-color ANSI quantization
-    pub base_10_sizes: bool,   // base_10_sizes: 1000 vs 1024 byte units
-    pub vim_keys: bool,        // vim_keys: j/k list navigation
-    pub graph_symbol: Symbol,  // graph_symbol: braille | block | tty
-    pub temp_scale: TempScale, // temp_scale: celsius | fahrenheit | kelvin
-    pub cpu_upper: CpuStat,    // cpu_graph_upper
-    pub cpu_lower: CpuLower,   // cpu_graph_lower
-    pub update_ms: u32,        // update_ms: 0 = auto (daemon interval), else ms
-    pub proc_per_core: bool,   // proc_per_core: process CPU% of one core (true) or of all cores
-    pub follow_btop: Follow,   // follow_btop: btop's btop.conf and theme decide, live
+    pub net_upload_mbit: u64,   // net_upload (Mbit/s fixed ceiling when !net_auto)
+    pub swap_disk: bool,        // swap_disk
+    pub zfs_arc_cached: bool,   // zfs_arc_cached: count ZFS ARC as cached, not used
+    pub io_stat: bool,          // show_io_stat
+    pub io_mode: bool,          // io_mode: mirrored disk Read/Write graphs
+    pub uptime: bool,           // show_uptime
+    pub low_color: bool,        // force_tty / 16-color ANSI quantization
+    pub base_10_sizes: bool,    // base_10_sizes: 1000 vs 1024 byte units
+    pub vim_keys: bool,         // vim_keys: j/k list navigation
+    pub graph_symbol: Symbol,   // graph_symbol: braille | block | tty
+    pub temp_scale: TempScale,  // temp_scale: celsius | fahrenheit | kelvin
+    pub cpu_upper: CpuStat,     // cpu_graph_upper
+    pub cpu_lower: CpuLower,    // cpu_graph_lower
+    pub update_ms: u32,         // update_ms: 0 = auto (daemon interval), else ms
+    pub proc_per_core: bool,    // proc_per_core: process CPU% of one core (true) or of all cores
+    pub follow_btop: Follow,    // follow_btop: btop's btop.conf and theme decide, live
 }
 
 /// `follow_btop`: whether btop's own config decides the options and palette.
@@ -861,7 +855,8 @@ pub fn apply_entries<K: AsRef<str>, V: AsRef<str>>(t: &mut Theme, entries: &[(K,
             seen[gi] = true;
         }
     }
-    let fields: [&mut Grad; 9] = [&mut t.temp, &mut t.cpu, &mut t.free, &mut t.cached, &mut t.available, &mut t.used, &mut t.download, &mut t.upload, &mut t.process];
+    let fields: [&mut Grad; 9] =
+        [&mut t.temp, &mut t.cpu, &mut t.free, &mut t.cached, &mut t.available, &mut t.used, &mut t.download, &mut t.upload, &mut t.process];
     for (gi, f) in fields.into_iter().enumerate() {
         if !seen[gi] {
             continue;
@@ -1144,7 +1139,10 @@ fn set_follow_in(on: bool, dir: Option<&str>) {
     own.o.follow_btop = if on { Follow::On } else { Follow::Off };
     BASE.with(|b| *b.borrow_mut() = own.clone());
     FOLLOWING.with(|f| *f.borrow_mut() = None);
-    if on && let Some(dir) = dir && follow_btop_at(dir) {
+    if on
+        && let Some(dir) = dir
+        && follow_btop_at(dir)
+    {
         return;
     }
     apply_own(own);
@@ -1612,7 +1610,11 @@ mod tests {
         let d = crate::store::TmpDir::new("follow-edits");
         let dir = d.0.to_str().unwrap();
         std::fs::write(d.0.join("btop.conf"), "rounded_corners = False\nvim_keys = True\n").unwrap();
-        apply_config(Opts { follow_btop: Follow::Off, rounded: true, vim_keys: false, low_color: false, ..Opts::default() }, TextOpts::default(), &[("preset".to_string(), "dusk".to_string())]);
+        apply_config(
+            Opts { follow_btop: Follow::Off, rounded: true, vim_keys: false, low_color: false, ..Opts::default() },
+            TextOpts::default(),
+            &[("preset".to_string(), "dusk".to_string())],
+        );
         // edits before following: a palette and an option
         next_preset();
         let picked = cur();

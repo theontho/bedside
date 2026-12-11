@@ -91,13 +91,7 @@ pub struct View {
 }
 
 fn rows(v: Option<&Value>) -> Vec<Row> {
-    v.and_then(Value::as_arr)
-        .unwrap_or(&[])
-        .iter()
-        .filter(|o| matches!(o, Value::Obj(_)))
-        .take(MAX_ROWS)
-        .map(Row::from_json)
-        .collect()
+    v.and_then(Value::as_arr).unwrap_or(&[]).iter().filter(|o| matches!(o, Value::Obj(_))).take(MAX_ROWS).map(Row::from_json).collect()
 }
 
 fn dur(s: f64) -> SBuf<24> {

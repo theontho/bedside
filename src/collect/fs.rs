@@ -250,11 +250,7 @@ fn label_for(mount: &str, parts: usize) -> String {
 
 /// Keep [A-Za-z0-9_-], replace other bytes by '_', at most 80 bytes.
 fn sanitize(s: &str) -> String {
-    let out: String = s
-        .bytes()
-        .take(LABEL_MAX)
-        .map(|ch| if ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_' { ch as char } else { '_' })
-        .collect();
+    let out: String = s.bytes().take(LABEL_MAX).map(|ch| if ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_' { ch as char } else { '_' }).collect();
     if out.is_empty() { "fs".into() } else { out }
 }
 
@@ -327,7 +323,9 @@ mod win {
             }
             let mut serial = 0u32;
             // SAFETY: as above; the name buffers are not wanted.
-            unsafe { GetVolumeInformationW(w.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0) };
+            unsafe {
+                GetVolumeInformationW(w.as_ptr(), std::ptr::null_mut(), 0, &mut serial, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0)
+            };
             let mount = String::from_utf16_lossy(root);
             out.push(Mnt {
                 key: if serial != 0 { format!("{serial:08x}") } else { mount.clone() },
@@ -380,10 +378,8 @@ mod linux {
     use super::{MAX_MOUNTS, Mnt, PATH_MAX, append_disk, clip, unescape, zfs_member_of};
     use std::ffi::CString;
 
-    const TYPES: [&str; 15] = [
-        "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "zfs", "ntfs3", "ntfs", "exfat", "fuseblk", "vfat", "jfs",
-        "reiserfs",
-    ];
+    const TYPES: [&str; 15] =
+        ["ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "zfs", "ntfs3", "ntfs", "exfat", "fuseblk", "vfat", "jfs", "reiserfs"];
 
     pub(super) fn list() -> Vec<Mnt> {
         // the mount table can be large (containers, snaps): read it whole
@@ -593,10 +589,11 @@ mod tests {
 
     #[test]
     fn same_last_component_gets_distinct_labels() {
-        let mnts: Vec<Mnt> = [("/dev/sda1", "/mnt/a/data"), ("/dev/sdb1", "/mnt/b/data"), ("/dev/sdc1", "/srv/models"), ("/dev/sdd1", "/x/data"), ("/dev/sde1", "/y/data")]
-            .iter()
-            .map(|&(k, m)| mnt(k, m, false, 2, 1, 1))
-            .collect();
+        let mnts: Vec<Mnt> =
+            [("/dev/sda1", "/mnt/a/data"), ("/dev/sdb1", "/mnt/b/data"), ("/dev/sdc1", "/srv/models"), ("/dev/sdd1", "/x/data"), ("/dev/sde1", "/y/data")]
+                .iter()
+                .map(|&(k, m)| mnt(k, m, false, 2, 1, 1))
+                .collect();
         let labels: Vec<String> = pick_all(&mnts).into_iter().map(|p| p.label).collect();
         assert_eq!(labels, ["a-data", "b-data", "models", "x-data", "y-data"]);
         // identical paths (two devices on one mount point) end with suffixes
