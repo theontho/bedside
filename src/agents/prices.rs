@@ -206,6 +206,11 @@ fn rates(model: &str) -> Option<(Rates, Option<Tier>)> {
     rates_in(table(), model)
 }
 
+/// Whether the price table has an entry for `model`.
+pub fn has_price(model: &str) -> bool {
+    rates(model).is_some()
+}
+
 #[cfg(test)]
 pub fn lookup(model: &str) -> Option<Rates> {
     rates(model).map(|(p, _)| p)
