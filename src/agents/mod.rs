@@ -11,6 +11,7 @@
 //! disk are read, and never the credential files next to them. OpenCode's
 //! sessions are in a SQLite database, read with the `sqlite3` shell when it
 //! changes (`opencode`).
+pub mod backfill;
 pub mod opencode;
 pub mod parse;
 pub mod prices;
@@ -149,6 +150,8 @@ struct Ids {
 }
 
 pub struct Tracker {
+    /// `agents-backfill`: every event accounted, kept here
+    capture: Option<Vec<backfill::Captured>>,
     o: Opts,
     files: Vec<Tail>,
     index: HashMap<PathBuf, usize>,
@@ -283,6 +286,7 @@ impl Tracker {
         let mut t = Tracker {
             o,
             files: Vec::new(),
+            capture: None,
             index: HashMap::new(),
             dirs: HashMap::new(),
             start_t: now,
@@ -699,6 +703,9 @@ impl Tracker {
         let cutoff = t - self.o.retention;
         for ev in found.events {
             let ts = if ev.ts > 0 { ev.ts } else { mtime };
+            if let Some(c) = self.capture.as_mut() {
+                c.push(backfill::Captured { kind, ts, u: ev.usage, file: i, sub });
+            }
             let tok = ev.usage.tokens();
             if ts >= self.start_t - 1 && ts > t - LIVE_LAG_SECS {
                 self.acc[kind as usize].add(&ev.usage);
