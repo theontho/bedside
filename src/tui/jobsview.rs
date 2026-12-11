@@ -599,19 +599,21 @@ impl View {
                 Some(p) => sf!(32, " {}{:.4}", if g.cur.is_empty() { cur } else { &g.cur }, g.wh / 1000.0 * p),
                 None => SBuf::new(),
             };
+            // what matters most first, for narrow windows: count, time,
+            // energy, cost, GPU; then cores and memory
             let line = sf!(
                 256,
-                "{}{:>4} jobs {:>7} core-h {:.1}/{:.1} p95 {:.1}  pk {}{}  {:.1}Wh{}",
+                "{}{:>4} jobs {:>7} {:>7.1}Wh{}{}  core-h {:.1}/{:.1} p95 {:.1}  pk {}",
                 host,
                 g.jobs,
                 &*dur(g.wall),
+                g.wh,
+                cost,
+                gpu,
                 g.used_core_h,
                 g.res_core_h,
                 g.p95,
-                human(g.mem_peak, ""),
-                gpu,
-                g.wh,
-                cost
+                human(g.mem_peak, "")
             );
             s.text(name_w + 1, *y, &line, Style::DIM, w.saturating_sub(name_w + 1));
             *y += 1;
