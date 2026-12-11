@@ -297,14 +297,13 @@ fn xzText(a: Allocator, blob: []const u8) ![]u8 {
     if (blob.len < 6) return error.EndOfStream;
     if (!std.mem.eql(u8, blob[0..6], &.{ 0xFD, '7', 'z', 'X', 'Z', 0x00 })) return error.NotXzStream;
     if (blob.len < 12) return error.EndOfStream;
-    if (Crc32.hash(blob[6..8]) != std.mem.readInt(u32, blob[8..12], .little)) return error.WrongChecksum;
+    if (sys.crc32(blob[6..8]) != std.mem.readInt(u32, blob[8..12], .little)) return error.WrongChecksum;
     return xzBody(a, blob) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.ReadFailed,
     };
 }
 
-const Crc32 = std.hash.crc.@"CRC-32/ISO-HDLC";
 const Crc64 = std.hash.crc.@"CRC-64/XZ";
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
@@ -331,7 +330,7 @@ fn xzBody(a: Allocator, blob: []const u8) ![]u8 {
         if (first == 0) break; // the index
         const hsize = (@as(usize, first) + 1) * 4;
         const hdr = try in.take(hsize);
-        if (Crc32.hash(hdr[0 .. hsize - 4]) != std.mem.readInt(u32, hdr[hsize - 4 ..][0..4], .little)) return error.WrongChecksum;
+        if (sys.crc32(hdr[0 .. hsize - 4]) != std.mem.readInt(u32, hdr[hsize - 4 ..][0..4], .little)) return error.WrongChecksum;
         var hr = std.Io.Reader.fixed(hdr[0 .. hsize - 4]);
         hr.seek = 1;
         const flags = try hr.takeByte();
@@ -354,7 +353,7 @@ fn xzBody(a: Allocator, blob: []const u8) ![]u8 {
         const want = try in.take(check_len);
         const ok = switch (check) {
             0x00 => true,
-            0x01 => Crc32.hash(data) == std.mem.readInt(u32, want[0..4], .little),
+            0x01 => sys.crc32(data) == std.mem.readInt(u32, want[0..4], .little),
             0x04 => Crc64.hash(data) == std.mem.readInt(u64, want[0..8], .little),
             else => blk: {
                 var h: [Sha256.digest_length]u8 = undefined;
@@ -375,10 +374,10 @@ fn xzBody(a: Allocator, blob: []const u8) ![]u8 {
     }
     for (try in.take((4 - (in.seek - istart) % 4) % 4)) |b| if (b != 0) return error.CorruptInput;
     const isize_ = in.seek - istart;
-    if (Crc32.hash(blob[istart..in.seek]) != try in.takeInt(u32, .little)) return error.WrongChecksum;
+    if (sys.crc32(blob[istart..in.seek]) != try in.takeInt(u32, .little)) return error.WrongChecksum;
     // footer: CRC32 of (backward size, flags), backward size, flags, "YZ"
     const foot = try in.take(12);
-    if (Crc32.hash(foot[4..10]) != std.mem.readInt(u32, foot[0..4], .little)) return error.WrongChecksum;
+    if (sys.crc32(foot[4..10]) != std.mem.readInt(u32, foot[0..4], .little)) return error.WrongChecksum;
     if ((@as(u64, std.mem.readInt(u32, foot[4..8], .little)) + 1) * 4 != isize_ + 4) return error.CorruptInput;
     if (!std.mem.eql(u8, foot[8..10], blob[6..8]) or !std.mem.eql(u8, foot[10..12], "YZ")) return error.CorruptInput;
     return out.toOwnedSlice();

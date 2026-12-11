@@ -216,10 +216,7 @@ Fill Conn::fill(int timeout_ms) {
     const int pr = ::poll(&p, 1, timeout_ms);
     if (pr == 0) return Fill::Timeout;
     if (pr < 0) return errno == EINTR ? Fill::Data : Fill::Error;
-    const size_t old = in_.size();
-    in_.resize(old + 65536);
-    const ssize_t k = ::read(fd_.get(), in_.data() + old, 65536);
-    in_.resize(old + (k > 0 ? static_cast<size_t>(k) : 0));
+    const ssize_t k = read_append(fd_.get(), in_);
     if (k < 0 && (errno == EINTR || errno == EAGAIN)) return Fill::Data;
     if (k < 0) return Fill::Error;
     if (k == 0) return Fill::Eof;

@@ -43,7 +43,17 @@ fn setup() -> Setup {
 }
 
 fn opts(s: &Setup) -> Opts {
-    Opts { home: s.home.clone(), claude_dir: None, codex_dir: None, opencode_dir: None, opencode_db: None, dir: s.data.join("agents"), retention: 30 * 86400, scan_secs: 5, read_per_pass: 1 << 20 }
+    Opts {
+        home: s.home.clone(),
+        claude_dir: None,
+        codex_dir: None,
+        opencode_dir: None,
+        opencode_db: None,
+        dir: s.data.join("agents"),
+        retention: 30 * 86400,
+        scan_secs: 5,
+        read_per_pass: 1 << 20,
+    }
 }
 
 fn value(reg: &Registry, s: &Sample, name: &str) -> Option<f64> {
@@ -61,7 +71,12 @@ fn series_rates_day_table_offsets_and_restart() {
     // one response split over two lines, then another one
     append(&cl, &(claude_line(now, "1", 30) + &claude_line(now, "1", 30) + &claude_line(now, "2", 60)));
     let cx = st.home.join(".codex/sessions/2026/12/08/rollout-x.jsonl");
-    append(&cx, &(format!(r#"{{"timestamp":"{}","type":"session_meta","payload":{{"id":"th-1","cwd":"/nonexistent/u/other"}}}}"#, iso(now)) + "\n" + &codex_lines(now, 500, 50)));
+    append(
+        &cx,
+        &(format!(r#"{{"timestamp":"{}","type":"session_meta","payload":{{"id":"th-1","cwd":"/nonexistent/u/other"}}}}"#, iso(now))
+            + "\n"
+            + &codex_lines(now, 500, 50)),
+    );
 
     let mut tr = Tracker::new(opts(&st));
     let mut reg = Registry::new();
@@ -153,7 +168,9 @@ fn claude_copies_count_once_and_logged_cost_is_preferred() {
     let side = |l: String| l.replace("\"isSidechain\":false", "\"isSidechain\":true");
     append(&sub, &(side(claude_line(now - 2, "2", 60)) + &side(claude_line(now - 1, "3", 10))));
     let cost_state = |sess: &str, usd: f64| {
-        format!(r#"{{"type":"cost-state","sessionId":"{sess}","totalCostUSD":{usd},"modelUsage":{{"claude-haiku-5-5":{{"inputTokens":1,"outputTokens":1,"costUSD":{usd}}}}},"hasUnknownModelCost":false}}"#) + "\n"
+        format!(
+            r#"{{"type":"cost-state","sessionId":"{sess}","totalCostUSD":{usd},"modelUsage":{{"claude-haiku-5-5":{{"inputTokens":1,"outputTokens":1,"costUSD":{usd}}}}},"hasUnknownModelCost":false}}"#
+        ) + "\n"
     };
     let claude = |tr: &Tracker| {
         let rows = tr.days.iter().filter(|((_, k, ..), _)| *k == Kind::Claude).map(|(_, r)| r);
@@ -239,10 +256,127 @@ fn state_file_lines_that_do_not_parse_are_skipped() {
 }
 
 #[test]
+fn periods_sum_calendar_days_per_kind() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-p.jsonl");
+    append(&cl, &(claude_line(now - 3 * 86400, "1", 30) + &claude_line(now - 86400, "2", 20) + &claude_line(now, "3", 10)));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let mut o = String::new();
+    tr.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS);
+    let v = json::parse(&o).unwrap();
+    let ps = v.get("periods").and_then(json::Value::as_arr).unwrap();
+    let names: Vec<&str> = ps.iter().map(|p| p.str_of("name")).collect();
+    assert_eq!(names, ["today", "yesterday", "7d", "30d"]);
+    let out = |i: usize| ps[i].get("kinds").and_then(json::Value::as_arr).unwrap().first().and_then(|k| k.num_of("out"));
+    // claude_line(.., out) answers: 30 three days ago, 20 yesterday, 10 now
+    assert_eq!((out(0), out(1), out(2), out(3)), (Some(10.0), Some(20.0), Some(60.0), Some(60.0)), "{o}");
+    assert_eq!(v.get("today").and_then(json::Value::as_arr).unwrap()[0].num_of("out"), Some(10.0));
+    let mut plain = String::new();
+    tr.write_json(&mut plain, now, 0, false);
+    assert!(!plain.contains("\"periods\""), "only when asked");
+}
+
+#[test]
+fn grok_sessions_count_each_turn_once_with_state_and_cwd() {
+    let st = setup();
+    let now = sys::now();
+    let dir = st.home.join(".grok/sessions/%2Fnonexistent%2Fgrokproj/01-sess");
+    sys::mkdirp(&dir).unwrap();
+    let turn = |n: i64, t: i64| {
+        format!(
+            r#"{{"turnNumber":{n},"endedAt":"{}","inputTokens":1000,"outputTokens":50,"cachedReadTokens":800,"cacheCreationTokens":0,"reasoningTokens":20,"costUsdTicks":20000000000,"primaryModelId":"grok-4.7-build"}}"#,
+            iso(t)
+        )
+    };
+    let usage = |turns: &[String]| format!(r#"{{"sessionId":"01-sess","session":{{}},"turns":[{}]}}"#, turns.join(","));
+    std::fs::write(dir.join("usage.json"), usage(&[turn(1, now - 60)])).unwrap();
+    std::fs::write(dir.join("summary.json"), r#"{"generated_title":"Made-up grok task"}"#).unwrap();
+    let ev = dir.join("events.jsonl");
+    append(&ev, &format!("{{\"ts\":\"{}\",\"type\":\"turn_started\",\"session_id\":\"01-sess\",\"model_id\":\"grok-4.7\"}}\n", iso(now - 70)));
+    append(&ev, &format!("{{\"ts\":\"{}\",\"type\":\"turn_ended\"}}\n", iso(now - 60)));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let f = tr.files.iter().find(|f| f.kind == Some(Kind::Grok)).expect("found");
+    assert_eq!((f.ctx.sum.inp, f.ctx.sum.cache_r, f.ctx.sum.out), (200, 800, 50));
+    assert_eq!(f.ctx.sum.cost, Some(2.0), "ticks of 1e-10 USD");
+    assert_eq!((f.ctx.cwd.as_str(), f.ctx.title.as_str(), f.ctx.turn_open), ("/nonexistent/grokproj", "Made-up grok task", false));
+    // the next turn starts, then ends with usage.json rewritten: only turn 2 is new
+    append(&ev, &format!("{{\"ts\":\"{}\",\"type\":\"turn_started\"}}\n", iso(now - 5)));
+    tr.pass(now + 5);
+    assert!(tr.files.iter().find(|f| f.kind == Some(Kind::Grok)).unwrap().ctx.turn_open);
+    std::fs::write(dir.join("usage.json"), usage(&[turn(1, now - 60), turn(2, now)])).unwrap();
+    append(&ev, &format!("{{\"ts\":\"{}\",\"type\":\"turn_ended\"}}\n", iso(now)));
+    tr.pass(now + 10);
+    let f = tr.files.iter().find(|f| f.kind == Some(Kind::Grok)).unwrap();
+    assert_eq!((f.ctx.sum.inp, f.ctx.seq), (400, 2));
+    assert!(super::procs::classify("grok-1.0.104", &[]) == Some(Kind::Grok));
+    assert_eq!(super::percent_decode("%2Fa%20b%zz"), "/a b%zz");
+}
+
+/// The rates count the token kinds the request asks for; an older
+/// client's request (no skip bits) counts them all.
+#[test]
+fn rates_leave_out_the_kinds_asked() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    // 100 input, 30 output, 1000 cache reads
+    append(&cl, &claude_line(now, "1", 30));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let tok_min = |tr: &mut Tracker, flags: u8| {
+        let mut o = String::new();
+        tr.write_json_with_jobs(&mut o, now, 0, false, &[], flags);
+        let v = json::parse(&o).unwrap();
+        let live = v.get("live").and_then(json::Value::as_arr).unwrap()[0].num_of("tok_min").unwrap();
+        let spark: f64 = v.get("spark").and_then(json::Value::as_arr).unwrap().iter().filter_map(json::Value::as_f64).sum();
+        (live, spark)
+    };
+    use crate::proto::{AGENTS_SKIP_CACHED, AGENTS_SKIP_INPUT};
+    assert_eq!(tok_min(&mut tr, 0), (1130.0, 1130.0));
+    assert_eq!(tok_min(&mut tr, AGENTS_SKIP_CACHED), (130.0, 130.0));
+    assert_eq!(tok_min(&mut tr, AGENTS_SKIP_CACHED | AGENTS_SKIP_INPUT), (30.0, 30.0));
+}
+
+#[test]
+fn seen_keys_live_in_their_own_appended_file() {
+    let st = setup();
+    let now = sys::now();
+    let dir = st.data.join("agents");
+    sys::mkdirp(&dir).unwrap();
+    // an older version's state file, with its K line
+    std::fs::write(dir.join(STATE_FILE), format!("bedside-agents 1\nK\t{}\tabc\n", now.div_euclid(86400) * 86400)).unwrap();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &claude_line(now, "1", 30));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.save(now);
+    let state = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+    let seen = std::fs::read_to_string(dir.join(SEEN_FILE)).unwrap();
+    assert!(!state.contains("\nK\t"), "moved out: {state}");
+    assert!(seen.contains("abc") && seen.matches("\nK\t").count() == 1, "{seen}");
+    assert!(state.matches("msg-").count() <= 1, "one id per log: {state}");
+    // a new response is appended, not the whole file rewritten
+    append(&cl, &claude_line(now + 1, "2", 30));
+    tr.pass(now + 5);
+    tr.save(now + 5);
+    let seen2 = std::fs::read_to_string(dir.join(SEEN_FILE)).unwrap();
+    assert!(seen2.starts_with(&seen) && seen2.matches("\nK\t").count() == 2, "{seen2}");
+    // a restart knows all three keys: the same response in another log is not counted again
+    let mut tr2 = Tracker::new(opts(&st));
+    tr2.load();
+    assert_eq!(tr2.seen.keys.len(), 3);
+    assert!(!tr2.seen.first("msg-2/req-2", now));
+}
+
+#[test]
 fn state_file_keeps_minutes_and_start_hashes() {
-    let st = parse_state("bedside-agents 1\nS\t\"/l/a.jsonl\"\tff\t29000:10,29001:20\nP\t29001:30\nS\tbroken\n");
-    assert_eq!(st.minutes, vec![(PathBuf::from("/l/a.jsonl"), 0xff, vec![(29000, 10), (29001, 20)])]);
-    assert_eq!(st.spark, vec![(29001, 30)]);
+    // input/cached/output per minute; an older version's "minute:total" is dropped
+    let st = parse_state("bedside-agents 1\nS\t\"/l/a.jsonl\"\tff\t29000:1/8/1,29001:20\nP\t29001:3/20/7\nS\tbroken\n");
+    assert_eq!(st.minutes, vec![(PathBuf::from("/l/a.jsonl"), 0xff, vec![(29000, [1, 8, 1])])]);
+    assert_eq!(st.spark, vec![(29001, [3, 20, 7])]);
 }
 
 #[test]
@@ -284,13 +418,41 @@ fn processes_are_matched_to_their_logs() {
     tr.pass(now);
     let agent = |pid: i32, cwd: &str| procs::Agent { kind: Some(Kind::Claude), pid, cwd: cwd.into(), rss: 1, nprocs: 1, ..procs::Agent::default() };
     tr.procs = vec![agent(10, "/nonexistent/y"), agent(11, "/nonexistent/w"), agent(12, "/nonexistent/x"), agent(13, "/nonexistent/z")];
-    let live = tr.live(now);
+    let live = tr.live(now, 0);
     let pid_of = |s: &str| live.iter().find(|l| l.session == s).map(|l| l.pid);
     assert_eq!(pid_of("s-moved"), Some(11));
     assert_eq!(pid_of("s-x"), Some(12));
     assert_eq!(pid_of("s-y"), Some(10));
     assert!(live.iter().any(|l| l.pid == 13 && l.session.is_empty()), "a process without a log is listed");
     assert_eq!(live.len(), 4);
+}
+
+/// A session whose own turn ended works while a subagent does (a
+/// background one in a long tool run writes nothing for minutes); the
+/// count of working subagents is reported apart from the total.
+#[test]
+fn a_session_works_while_its_subagents_do() {
+    let st = setup();
+    let now = sys::now();
+    let stop = |t: i64, id: &str, why: &str| claude_line(t, id, 5).replace(r#""content":[]"#, &format!(r#""stop_reason":"{why}","content":[]"#));
+    let dir = st.home.join(".claude/projects/-nonexistent-u-proj");
+    append(&dir.join("sess-a.jsonl"), &stop(now, "1", "end_turn"));
+    let sub = |n: &str| dir.join("sess-a/subagents").join(format!("agent-{n}.jsonl"));
+    let side = |l: String| l.replace(r#""isSidechain":false"#, r#""isSidechain":true"#);
+    append(&sub("bg"), &side(stop(now, "2", "tool_use")));
+    append(&sub("done"), &side(stop(now, "3", "end_turn")));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.procs = vec![procs::Agent { kind: Some(Kind::Claude), pid: 10, cwd: "/nonexistent/u/proj".into(), rss: 1, nprocs: 1, ..procs::Agent::default() }];
+    // five minutes later: nothing written since
+    let l = tr.live(now + 300, 0).into_iter().find(|l| l.session == "sess-a").unwrap();
+    assert_eq!((l.state, l.subs, l.subs_active), ("working", 2, 1));
+    // the background subagent finishes: the session is idle
+    append(&sub("bg"), &side(stop(now, "4", "end_turn")));
+    tr.pass(now + 300);
+    tr.procs = vec![procs::Agent { kind: Some(Kind::Claude), pid: 10, cwd: "/nonexistent/u/proj".into(), rss: 1, nprocs: 1, ..procs::Agent::default() }];
+    let l = tr.live(now + 600, 0).into_iter().find(|l| l.session == "sess-a").unwrap();
+    assert_eq!((l.state, l.subs_active), ("idle", 0));
 }
 
 // ---------------------------------------------------------------- OpenCode
@@ -322,7 +484,13 @@ mod oc {
 
     /// Run a script on `db` (created when missing).
     pub fn run(db: &Path, script: &str) {
-        let mut c = Command::new(sqlite3().unwrap()).args(["-init", "/dev/null", "-batch", "-bail"]).arg(db).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+        let mut c = Command::new(sqlite3().unwrap())
+            .args(["-init", "/dev/null", "-batch", "-bail"])
+            .arg(db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
         c.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
         assert!(c.wait().unwrap().success(), "fixture script failed");
     }
@@ -331,7 +499,14 @@ mod oc {
     /// stdin stays open until `release`). It waits for the lock: the
     /// test's own probes hold a shared lock for a moment.
     pub fn hold(db: &Path, script: &str) -> Child {
-        let mut c = Command::new(sqlite3().unwrap()).args(["-init", "/dev/null", "-batch", "-cmd", ".timeout 10000"]).arg(db).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let mut c = Command::new(sqlite3().unwrap())
+            .args(["-init", "/dev/null", "-batch", "-cmd", ".timeout 10000"])
+            .arg(db)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
         c.stdin.as_mut().unwrap().write_all(script.as_bytes()).unwrap();
         c.stdin.as_mut().unwrap().flush().unwrap();
         c
@@ -346,13 +521,20 @@ mod oc {
 
     /// Whether a reader that does not wait gets "database is locked".
     pub fn locked(db: &Path) -> bool {
-        let o = Command::new(sqlite3().unwrap()).args(["-init", "/dev/null", "-readonly", "-batch", "-bail", "-cmd", ".timeout 0"]).arg(db).arg("SELECT count(*) FROM sqlite_master;").output().unwrap();
+        let o = Command::new(sqlite3().unwrap())
+            .args(["-init", "/dev/null", "-readonly", "-batch", "-bail", "-cmd", ".timeout 0"])
+            .arg(db)
+            .arg("SELECT count(*) FROM sqlite_master;")
+            .output()
+            .unwrap();
         !o.status.success()
     }
 
     pub fn session(id: &str, parent: Option<&str>, dir: &str, t_ms: i64) -> String {
         let p = parent.map_or("NULL".to_string(), |p| format!("'{p}'"));
-        format!("INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES ('{id}', 'prj', {p}, 'slug', '{dir}', 'Made-up title', '2.0.0', {t_ms}, {t_ms});\n")
+        format!(
+            "INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated) VALUES ('{id}', 'prj', {p}, 'slug', '{dir}', 'Made-up title', '2.0.0', {t_ms}, {t_ms});\n"
+        )
     }
 
     /// An assistant message; `done` None: still streaming (no tokens yet).
@@ -364,7 +546,10 @@ mod oc {
             ),
             None => format!(r#"{{"agent":"build","model":{{"id":"made-up-model"}},"content":[],"time":{{"created":{t_ms}}}}}"#),
         };
-        format!("INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('{id}', '{ses}', 'assistant', 0, {t_ms}, {}, '{data}');\n", done.unwrap_or(t_ms))
+        format!(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('{id}', '{ses}', 'assistant', 0, {t_ms}, {}, '{data}');\n",
+            done.unwrap_or(t_ms)
+        )
     }
 
     pub fn db_path(st: &Setup) -> PathBuf {
@@ -409,7 +594,9 @@ fn opencode_messages_sessions_and_restart() {
     script += &oc::message("msg-3", "ses-a", ms - 10_000, None, [0; 5], 0.0);
     script += &oc::message("msg-old", "ses-a", ms - 40 * 86_400_000, Some(ms - 40 * 86_400_000 + 1000), [7, 7, 0, 0, 0], 0.5);
     script += &format!("INSERT INTO session_message VALUES ('msg-bad', 'ses-a', 'assistant', 1, {ms}, {ms}, 'not json', NULL);\n");
-    script += &format!("INSERT INTO session_message VALUES ('msg-user', 'ses-a', 'user', 2, {ms}, {ms}, '{{\"time\":{{\"completed\":{ms}}},\"tokens\":{{\"input\":9}}}}', NULL);\n");
+    script += &format!(
+        "INSERT INTO session_message VALUES ('msg-user', 'ses-a', 'user', 2, {ms}, {ms}, '{{\"time\":{{\"completed\":{ms}}},\"tokens\":{{\"input\":9}}}}', NULL);\n"
+    );
     oc::run(&db, &script);
     // closed: SQLite removes the -wal and -shm files (macOS's keeps an
     // empty -wal and the -shm, which mean the same once nobody has it open)
@@ -455,8 +642,11 @@ fn opencode_messages_sessions_and_restart() {
     let tokens = r#"{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}"#;
     oc::run(
         &db,
-        &(format!("UPDATE session_message SET time_updated = {}, data = json_set(data, '$.time.completed', {}, '$.tokens', json('{tokens}'), '$.cost', 0) WHERE id = 'msg-3';\n", ms + 1000, ms + 1000)
-            + &oc::message("msg-4", "ses-a", ms + 2000, Some(ms + 3000), [3, 3, 0, 0, 0], 0.001)),
+        &(format!(
+            "UPDATE session_message SET time_updated = {}, data = json_set(data, '$.time.completed', {}, '$.tokens', json('{tokens}'), '$.cost', 0) WHERE id = 'msg-3';\n",
+            ms + 1000,
+            ms + 1000
+        ) + &oc::message("msg-4", "ses-a", ms + 2000, Some(ms + 3000), [3, 3, 0, 0, 0], 0.001)),
     );
     tr.pass(now + 5);
     tr.settle(now + 5);
@@ -587,7 +777,9 @@ fn opencode_locked_and_busy_databases() {
     let db = oc::db_path(&st);
     let now = sys::now();
     let ms = now * 1000;
-    let base = oc::V2.replace("PRAGMA journal_mode=WAL;", "PRAGMA journal_mode=DELETE;") + &oc::session("s1", None, "/nonexistent/l", ms) + &oc::message("m1", "s1", ms - 5000, Some(ms - 4000), [1, 1, 0, 0, 0], 0.0);
+    let base = oc::V2.replace("PRAGMA journal_mode=WAL;", "PRAGMA journal_mode=DELETE;")
+        + &oc::session("s1", None, "/nonexistent/l", ms)
+        + &oc::message("m1", "s1", ms - 5000, Some(ms - 4000), [1, 1, 0, 0, 0], 0.0);
     oc::run(&db, &base);
     let holder = oc::hold(&db, &format!("BEGIN EXCLUSIVE;\n{}", oc::message("m2", "s1", ms - 3000, Some(ms - 2000), [2, 2, 0, 0, 0], 0.0)));
     let t0 = sys::mono_ns();
@@ -615,7 +807,10 @@ fn opencode_locked_and_busy_databases() {
     // WAL: a transaction in progress is not seen, and does not block
     let st = setup();
     let db = oc::db_path(&st);
-    oc::run(&db, &(oc::V2.to_string() + &oc::session("s1", None, "/nonexistent/w", ms) + &oc::message("m1", "s1", ms - 5000, Some(ms - 4000), [1, 1, 0, 0, 0], 0.0)));
+    oc::run(
+        &db,
+        &(oc::V2.to_string() + &oc::session("s1", None, "/nonexistent/w", ms) + &oc::message("m1", "s1", ms - 5000, Some(ms - 4000), [1, 1, 0, 0, 0], 0.0)),
+    );
     let holder = oc::hold(&db, &format!("BEGIN IMMEDIATE;\n{}", oc::message("m2", "s1", ms - 3000, Some(ms - 2000), [2, 2, 0, 0, 0], 0.0)));
     std::thread::sleep(std::time::Duration::from_millis(300));
     let mut tr = Tracker::new(opts(&st));
@@ -641,7 +836,8 @@ fn opencode_paging_and_long_replies() {
     let now = sys::now();
     let ms = now * 1000;
     let n = opencode::BATCH + 3;
-    let data = format!(r#"{{"time":{{"created":{ms},"completed":{ms}}},"tokens":{{"input":1,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"cost":0}}"#);
+    let data =
+        format!(r#"{{"time":{{"created":{ms},"completed":{ms}}},"tokens":{{"input":1,"output":0,"reasoning":0,"cache":{{"read":0,"write":0}}}},"cost":0}}"#);
     let script = oc::V2.to_string()
         + &oc::session("s1", None, "/nonexistent/p", ms)
         + &oc::session("s2", None, "/nonexistent/q", ms - 3_600_000)
@@ -684,14 +880,23 @@ fn link_sessions_to_jobs_and_session_spark() {
     let mut tr = Tracker::new(opts(&st));
     tr.pass(now);
     tr.procs_at_ns = sys::mono_ns();
-    tr.procs = vec![procs::Agent { kind: Some(Kind::Claude), pid: 500, start: 1, cwd: "/w/wt-a".into(), cpu_ns: 0, rss: 1024, nprocs: 2, pids: vec![500, 501] }];
+    tr.procs =
+        vec![procs::Agent { kind: Some(Kind::Claude), pid: 500, start: 1, cwd: "/w/wt-a".into(), cpu_ns: 0, rss: 1024, nprocs: 2, pids: vec![500, 501] }];
     let jobs = vec![
         crate::jobs::JobLink { lease: "L10".into(), label: "build".into(), agent: "other".into(), repo: "".into(), pid: 501, cpu_h: 0.25, mem_peak: 2 << 30 },
         crate::jobs::JobLink { lease: "L11".into(), label: "test".into(), agent: "wt-a".into(), repo: "".into(), pid: 0, cpu_h: 0.5, mem_peak: 1 << 30 },
-        crate::jobs::JobLink { lease: "L99".into(), label: "unrelated".into(), agent: "elsewhere".into(), repo: "/other/repo".into(), pid: 999, cpu_h: 1.0, mem_peak: 1 << 30 },
+        crate::jobs::JobLink {
+            lease: "L99".into(),
+            label: "unrelated".into(),
+            agent: "elsewhere".into(),
+            repo: "/other/repo".into(),
+            pid: 999,
+            cpu_h: 1.0,
+            mem_peak: 1 << 30,
+        },
     ];
     let mut out = String::new();
-    tr.write_json_with_jobs(&mut out, now, 0, true, &jobs);
+    tr.write_json_with_jobs(&mut out, now, 0, true, &jobs, 0);
     let v = json::parse(&out).unwrap();
     let row = &v.get("live").unwrap().as_arr().unwrap()[0];
     let sp = row.get("spark").unwrap().as_arr().unwrap();

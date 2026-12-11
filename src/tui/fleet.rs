@@ -8,18 +8,16 @@
 //! shown, every host that tracks them is asked every 2 s over the same
 //! connections, and the answers are merged into one list with a host
 //! column (`agentsview::View::set_fleet`, `jobsview::View::set_fleet`).
-use super::btop::{
-    self, Rect, Reg, gtext, hi_st, paint_theme, pct_style, st_, t, tag, tag_r, title_st, warn_st,
-};
+use super::btop::{self, Rect, Reg, gtext, hi_st, paint_theme, pct_style, st_, t, tag, tag_r, title_st, warn_st};
 use super::graph::{self, ColorBy, Grad};
+use super::input::{Act, Hint, Hits, Nav};
 use super::term::{Ink, Screen, Style};
 use super::{Dir, GpuKind, Hist, Info, gpus_of, human, power_of, sf, ulen, watts_str};
 use crate::config::Host as CfgHost;
 use crate::proto::{self, Conn, ConnError, Stream, resp};
-use super::input::{Act, Hint, Hits, Nav};
 use crate::sys;
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use crate::sys::AsRawFd;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
 
 /// Hosts the fleet view connects to and shows (more are counted in the
@@ -33,22 +31,8 @@ const SUB_EVERY_NS: u64 = 2_000_000_000;
 /// A host's answer older than this is dropped from a fleet sub-view (the
 /// host stopped answering: down, or lost its tracking).
 const SUB_STALE_NS: u64 = 10_000_000_000;
-const PREFILL_NAMES: [&str; 14] = [
-    "cpu",
-    "mem.used",
-    "mem.total",
-    "p.sys",
-    "p.cpu",
-    "p.gpu",
-    "p.ane",
-    "p.dram",
-    "p.display",
-    "p.apu",
-    "p.apu.cpu",
-    "p.apu.soc",
-    "p.apu.gfx",
-    "p.pkg",
-];
+const PREFILL_NAMES: [&str; 14] =
+    ["cpu", "mem.used", "mem.total", "p.sys", "p.cpu", "p.gpu", "p.ane", "p.dram", "p.display", "p.apu", "p.apu.cpu", "p.apu.soc", "p.apu.gfx", "p.pkg"];
 
 /// The fleet's sub-view: the cards, or every host's agents or jobs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -621,6 +605,14 @@ impl Fleet {
     /// wait of the main loop: while a sub-view is shown it asks each host
     /// that tracks it every 2 s (at once when the sub-view opens) and drops
     /// answers that stopped coming.
+    /// Ask every host for the agents again at the next `set_sub` (a
+    /// setting of the request changed).
+    pub fn ask_sub_now(&mut self) {
+        for h in &mut self.hosts {
+            h.agents.req_ns = 0;
+        }
+    }
+
     pub fn set_sub(&mut self, sub: Sub) {
         if sub != self.sub {
             for h in &mut self.hosts {
@@ -655,11 +647,7 @@ impl Fleet {
                 Sub::Agents => (h.info.get("agents").is_some(), &mut h.agents),
                 _ => (h.info.get("jobs") == Some("1"), &mut h.jobs),
             };
-            if !tracked
-                || h.hs.is_some()
-                || h.state != HostState::Live
-                || (a.req_ns != 0 && now.saturating_sub(a.req_ns) < SUB_EVERY_NS)
-            {
+            if !tracked || h.hs.is_some() || h.state != HostState::Live || (a.req_ns != 0 && now.saturating_sub(a.req_ns) < SUB_EVERY_NS) {
                 continue;
             }
             let Some(cn) = h.conn.as_mut() else { continue };
@@ -669,11 +657,7 @@ impl Fleet {
                 proto::encode_agents(
                     &mut b,
                     0,
-                    if no_details {
-                        proto::AGENTS_NO_DETAILS
-                    } else {
-                        0
-                    },
+                    proto::AGENTS_PERIODS | super::btheme::opts().rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 },
                 );
             } else {
                 super::jobsview::encode_request(&mut b, h.jobs_feed.since(sys::now()));
@@ -694,9 +678,7 @@ impl Fleet {
             if on {
                 return Some(true);
             }
-            if h.info.get("host").is_none()
-                && !matches!(h.state, HostState::Down | HostState::AuthFailed)
-            {
+            if h.info.get("host").is_none() && !matches!(h.state, HostState::Down | HostState::AuthFailed) {
                 pending = true;
             }
         }
@@ -709,25 +691,14 @@ impl Fleet {
             return;
         }
         if self.sub == Sub::Agents {
-            let answers: Vec<(String, &[u8])> = self
-                .hosts
-                .iter()
-                .filter(|h| !h.dup && !h.agents.raw.is_empty())
-                .map(|h| (h.label().into_owned(), h.agents.raw.as_slice()))
-                .collect();
+            let answers: Vec<(String, &[u8])> =
+                self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label().into_owned(), h.agents.raw.as_slice())).collect();
             self.agents.set_fleet(&answers);
         } else {
             let shown = || self.hosts.iter().filter(|h| !h.dup && h.jobs_feed.have());
-            let feeds: Vec<(String, &super::jobsview::Feed)> =
-                shown().map(|h| (h.label().into_owned(), &h.jobs_feed)).collect();
-            let prices: Vec<(Option<f64>, String)> = shown()
-                .map(|h| {
-                    (
-                        h.info.num("price_per_kwh"),
-                        h.info.get("currency").unwrap_or("$").to_string(),
-                    )
-                })
-                .collect();
+            let feeds: Vec<(String, &super::jobsview::Feed)> = shown().map(|h| (h.label().into_owned(), &h.jobs_feed)).collect();
+            let prices: Vec<(Option<f64>, String)> =
+                shown().map(|h| (h.info.num("price_per_kwh"), h.info.get("currency").unwrap_or("$").to_string())).collect();
             self.jobs.set_fleet(&feeds, &prices);
         }
     }
@@ -1045,11 +1016,7 @@ pub(crate) fn draw(f: &mut Fleet, s: &mut Screen, status: &str, mut hits: Option
             let nb = sf!(24, "1-{} open a host", f.hosts.len().clamp(1, 9));
             let hb = sf!(24, "{nv} hosts");
             // past the fleet's MAX_HOSTS: counted, never shown
-            let mb = if f.extra > 0 {
-                sf!(32, "+{} not shown", f.extra)
-            } else {
-                sf!(32, "")
-            };
+            let mb = if f.extra > 0 { sf!(32, "+{} not shown", f.extra) } else { sf!(32, "") };
             let segs = [
                 Hint::new("q quits"),
                 Hint::act("f host view", Act::Key(b'f')),
@@ -1072,21 +1039,11 @@ pub(crate) fn draw_sub(f: &mut Fleet, s: &mut Screen) {
     let sub = f.sub;
     f.rebuild_sub();
     let tracked = f.sub_tracked(sub);
-    let connected = f
-        .hosts
-        .iter()
-        .any(|h| !h.dup && (h.conn.is_some() || h.have));
+    let connected = f.hosts.iter().any(|h| !h.dup && (h.conn.is_some() || h.have));
     if sub == Sub::Agents {
-        f.agents.draw(
-            s,
-            "fleet",
-            connected,
-            tracked,
-            &super::agentsview::Zoom::default(),
-        );
+        f.agents.draw(s, "fleet", connected, tracked, &super::agentsview::Zoom::default());
     } else {
-        f.jobs
-            .draw(s, "fleet", connected, tracked, None, "$", false);
+        f.jobs.draw(s, "fleet", connected, tracked, None, "$", false);
     }
 }
 
@@ -1279,7 +1236,15 @@ fn meter_row(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &Hist,
     }
     g.text_r(s, lw + mw + 5, 0, &pt, pct_style(pct));
     if spark > 0 {
-        g.graph_at(s, lw + mw + 6, 0, spark, 1, hist, graph::Opts { top: 100.0, color: ColorBy::Value, grad, baseline: Some(t().inactive_fg), ..graph::Opts::default() });
+        g.graph_at(
+            s,
+            lw + mw + 6,
+            0,
+            spark,
+            1,
+            hist,
+            graph::Opts { top: 100.0, color: ColorBy::Value, grad, baseline: Some(t().inactive_fg), ..graph::Opts::default() },
+        );
     }
     if !right.is_empty() {
         g.text_r(s, w, 0, right, Style::PLAIN);
@@ -1380,13 +1345,20 @@ mod tests {
             h.reconnect_at_ns = sys::mono_ns() + 4_000_000_000;
             return;
         }
-        let names = ["cpu", "load1", "t.cpu", "mem.total", "mem.used", "mem.free", "mem.app", "mem.wired", "mem.comp", "mem.cache", "g0.u", "g0.mem", "g0.memt", "g0.t", "g0.pw", "g0.pl", "p.pkg", "d.nvme0n1.u", "n.eno1.rx", "n.eno1.tx"];
+        let names = [
+            "cpu", "load1", "t.cpu", "mem.total", "mem.used", "mem.free", "mem.app", "mem.wired", "mem.comp", "mem.cache", "g0.u", "g0.mem", "g0.memt", "g0.t",
+            "g0.pw", "g0.pl", "p.pkg", "d.nvme0n1.u", "n.eno1.rx", "n.eno1.tx",
+        ];
         h.dir.set_all(names.iter().map(|&n| (n, 1)));
         for (k, v) in h.dir.vals.iter_mut().enumerate() {
             *v = (5 + (k * 37) % 90) as i64;
         }
         h.dir.vals[3] = 64000;
-        h.info.set(if kind == b'g' { b"host=gpu-box\ncpu=Ryzen 5 5600X 6-Core\ngpu.g0=RTX 3090\nif.eno1=ether\ninterval=1\n" } else { b"host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n" });
+        h.info.set(if kind == b'g' {
+            b"host=gpu-box\ncpu=Ryzen 5 5600X 6-Core\ngpu.g0=RTX 3090\nif.eno1=ether\ninterval=1\n"
+        } else {
+            b"host=nas\ncpu=Ryzen 3 PRO 5350GE\nif.eno1=ether\n"
+        });
         h.have = true;
         h.live_seen = true;
         h.state = HostState::Live;
@@ -1468,8 +1440,8 @@ mod tests {
         let mut f = Fleet::new(&hs);
         let h = &mut f.hosts[0];
         let cases = [
-            ("Ä".repeat(20), "Ä".repeat(16)),  // 2-byte: 32 bytes exactly
-            ("€".repeat(20), "€".repeat(10)),  // 3-byte: 30, not 33
+            ("Ä".repeat(20), "Ä".repeat(16)), // 2-byte: 32 bytes exactly
+            ("€".repeat(20), "€".repeat(10)), // 3-byte: 30, not 33
             ("😀".repeat(9), "😀".repeat(8)), // 4-byte: 32
             ("a".repeat(40), "a".repeat(32)),
             ("x".repeat(31) + "Ä", "x".repeat(31)), // a character straddling byte 32
@@ -1707,7 +1679,7 @@ mod tests {
             let mut f = Fleet::new(&list[..n]);
             assert_eq!(f.extra, 0);
             for i in 0..n {
-                fake_host(&mut f, i, [b'g', b'n', b'x'][i % 3]);
+                fake_host(&mut f, i, b"gnx"[i % 3]);
             }
             let mut s = Screen::default();
             for (w, h) in [(40, 80), (80, 24), (120, 40), (200, 60)] {

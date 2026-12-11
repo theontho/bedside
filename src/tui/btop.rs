@@ -207,7 +207,18 @@ pub fn plan_with(w: usize, h: usize, o: Opts) -> Plan {
         rects[i] = Rect { x: 0, y, w: if on[i] { w } else { 0 }, h: hs[i] };
         y += hs[i];
     }
-    Plan { kind: Kind::Narrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], power: rects[5], procs: rects[6], sensors: rects[7], footer_y: avail }
+    Plan {
+        kind: Kind::Narrow,
+        cpu: rects[0],
+        mem: rects[1],
+        disks: rects[2],
+        net: rects[3],
+        gpu: rects[4],
+        power: rects[5],
+        procs: rects[6],
+        sensors: rects[7],
+        footer_y: avail,
+    }
 }
 
 /// Split width `total` across `weights`, returning a width for every entry
@@ -248,7 +259,13 @@ fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan
     let stacked_mid = !wide && vis[BOX_MEM] && vis[BOX_DISKS] && vis[BOX_NET];
 
     let min_body = match (has_mid, has_bot) {
-        (true, true) => if stacked_mid { 9 } else { 6 },
+        (true, true) => {
+            if stacked_mid {
+                9
+            } else {
+                6
+            }
+        }
         (true, false) if stacked_mid => 6,
         _ => 3,
     };
@@ -258,11 +275,7 @@ fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan
         avail
     } else {
         let max_ch = avail.saturating_sub(min_body).max(3);
-        let want = if has_bot {
-            (avail * if wide { 34 } else { 32 } / 100).max(10)
-        } else {
-            (avail * 45 / 100).max(10)
-        };
+        let want = if has_bot { (avail * if wide { 34 } else { 32 } / 100).max(10) } else { (avail * 45 / 100).max(10) };
         want.min(max_ch)
     };
     let rest = avail - ch;
@@ -317,10 +330,8 @@ fn grid_plan(w: usize, avail: usize, kind: Kind, vis: [bool; BOX_COUNT]) -> Plan
             p.net = Rect { x: lcol, y: ch, w: lw - lcol, h: mh };
         } else {
             let mw_w = if has_right { [32, 32, 36] } else { [27, 30, 43] };
-            let ws = split_weights(
-                lw,
-                [if vis[BOX_MEM] { mw_w[0] } else { 0 }, if vis[BOX_DISKS] { mw_w[1] } else { 0 }, if vis[BOX_NET] { mw_w[2] } else { 0 }],
-            );
+            let ws =
+                split_weights(lw, [if vis[BOX_MEM] { mw_w[0] } else { 0 }, if vis[BOX_DISKS] { mw_w[1] } else { 0 }, if vis[BOX_NET] { mw_w[2] } else { 0 }]);
             let mut x = 0;
             if ws[0] > 0 {
                 p.mem = Rect { x, y: ch, w: ws[0], h: mh };
@@ -400,7 +411,18 @@ fn strip_plan(w: usize, avail: usize, vis: [bool; BOX_COUNT]) -> Plan {
         rects[i] = Rect { x, y: 0, w: ws[i], h: if on[i] { avail } else { 0 } };
         x += ws[i];
     }
-    Plan { kind: Kind::Strip, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[7], power: rects[4], procs: rects[5], sensors: rects[6], footer_y: avail }
+    Plan {
+        kind: Kind::Strip,
+        cpu: rects[0],
+        mem: rects[1],
+        disks: rects[2],
+        net: rects[3],
+        gpu: rects[7],
+        power: rects[4],
+        procs: rects[5],
+        sensors: rects[6],
+        footer_y: avail,
+    }
 }
 
 /// Under 6 rows: no boxes, one line each for CPU, GPUs, RAM and net/power,
@@ -965,7 +987,18 @@ pub fn tall_plan(w: usize, avail: usize, o: Opts) -> Option<Plan> {
         rects[i] = Rect { x: 0, y, w: if present[i] { w } else { 0 }, h: hh };
         y += hh;
     }
-    Some(Plan { kind: Kind::Narrow, cpu: rects[0], mem: rects[1], disks: rects[2], net: rects[3], gpu: rects[4], power: rects[5], procs: rects[6], sensors: rects[7], footer_y: total })
+    Some(Plan {
+        kind: Kind::Narrow,
+        cpu: rects[0],
+        mem: rects[1],
+        disks: rects[2],
+        net: rects[3],
+        gpu: rects[4],
+        power: rects[5],
+        procs: rects[6],
+        sensors: rects[7],
+        footer_y: total,
+    })
 }
 
 /// Draw the tall page off screen, then show its rows from st.vscroll.
@@ -1049,7 +1082,15 @@ fn meter_line(s: &mut Screen, g: Reg, label: &str, pct: Option<f64>, hist: &BSrc
     let pt = pct_txt(pct, "n/a");
     g.text_r(s, lw + mw + 5, 0, &pt, pct_style(pct));
     if spark > 0 {
-        g.graph_at(s, lw + mw + 6, 0, spark, 1, hist, graph::Opts { top, color: ColorBy::Value, grad: t().used, baseline: Some(t().inactive_fg), ..graph::Opts::default() });
+        g.graph_at(
+            s,
+            lw + mw + 6,
+            0,
+            spark,
+            1,
+            hist,
+            graph::Opts { top, color: ColorBy::Value, grad: t().used, baseline: Some(t().inactive_fg), ..graph::Opts::default() },
+        );
     }
     g.text_r(s, w, 0, right, PLAIN);
 }
@@ -1211,17 +1252,7 @@ fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
                 GpuKind::Apple => (k("mem"), k("memt"), k("t"), d.get("p.gpu")),
                 GpuKind::Other => (k("mem"), k("memt"), k("t"), k("pw")),
             };
-            GpuRow {
-                label: if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") },
-                prefix: pre,
-                util: k("u"),
-                used,
-                total,
-                temp,
-                watts,
-                gi,
-                kind: g.kind,
-            }
+            GpuRow { label: if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") }, prefix: pre, util: k("u"), used, total, temp, watts, gi, kind: g.kind }
         })
         .collect()
 }
@@ -2184,7 +2215,15 @@ fn mem_box(st: &State, s: &mut Screen, r: Rect) {
     {
         let y = ly + 1 + gh;
         let top = top.unwrap_or_else(|| graph::nice_top((src.max(2 * in_.r.w) as f64).max(10.0)));
-        in_.graph_at(s, 0, y, in_.r.w, ph, &src, graph::Opts { top, color: ColorBy::Value, grad: t().cpu, baseline: Some(t().meter_bg), ..graph::Opts::default() });
+        in_.graph_at(
+            s,
+            0,
+            y,
+            in_.r.w,
+            ph,
+            &src,
+            graph::Opts { top, color: ColorBy::Value, grad: t().cpu, baseline: Some(t().meter_bg), ..graph::Opts::default() },
+        );
         if in_.r.w > 14 {
             in_.text(s, 0, y, label, gtext());
         }
@@ -2362,7 +2401,15 @@ fn mem_split(st: &State, s: &mut Screen, in_: Reg, total: f64) {
             let vw = ulen(&val);
             let gx = lw + 5;
             if in_.r.w > gx + vw + 2 {
-                in_.graph_at(s, gx, y, in_.r.w - gx - vw - 1, 1, &src, graph::Opts { top: total, color: ColorBy::Value, grad: mem_grad(series), ..graph::Opts::default() });
+                in_.graph_at(
+                    s,
+                    gx,
+                    y,
+                    in_.r.w - gx - vw - 1,
+                    1,
+                    &src,
+                    graph::Opts { top: total, color: ColorBy::Value, grad: mem_grad(series), ..graph::Opts::default() },
+                );
             }
             in_.text_r(s, in_.r.w, y, &val, PLAIN);
         }
@@ -2880,7 +2927,47 @@ fn net_info(s: &mut Screen, g: Reg, y: usize, rows: usize, arrow: &str, col: Ink
 
 // ---------------------------------------------------------------- help & options overlay
 
-pub(crate) const HELP_OPT_COUNT: usize = 15;
+pub(crate) const HELP_OPT_COUNT: usize = 16;
+
+/// The keys the `?` overlay lists: those of the view under it.
+fn help_keys(st: &State) -> Vec<(&'static str, &'static str)> {
+    let common = [("p  r  q", "privacy · reconnect · quit"), ("?  Esc", "close this help")];
+    let mut k: Vec<(&str, &str)> = if st.show_agents {
+        vec![
+            ("t c m n", "sort: tokens/min · CPU · memory · most recent"),
+            ("d", "totals: today · yesterday · last 7 · last 30 days"),
+            ("i", "tokens/min counts: all · input+output · output · ..."),
+            ("↑↓ PgUp/Dn", "scroll the sessions · Home/End"),
+            ("+/-  h/l", "zoom the history · scroll back/fwd · L live"),
+            ("a  j", "back · jobs view"),
+            ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's agents (fleet)" }),
+        ]
+    } else if st.show_jobs {
+        vec![
+            ("↑↓ PgUp/Dn", "scroll the jobs · Home/End"),
+            ("j  a", "back · agents view"),
+            ("f  1-9", if st.show_fleet { "this host's view · open a host" } else { "every host's jobs (fleet)" }),
+        ]
+    } else if st.show_fleet {
+        vec![("1-9", "open a host"), ("a  j", "every host's agents · jobs"), ("f  Tab", "host view · next host"), ("↑↓ PgUp/Dn", "scroll the hosts")]
+    } else {
+        vec![
+            ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
+            ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
+            ("Tab  f", "next host · fleet overview"),
+            ("j  a  b", "jobs · agents · btop/classic view"),
+            ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
+            ("/  t  x", "proc filter · tree · collapse children"),
+            ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
+            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP CONT… · renice" }),
+            ("Space v u", "proc pause · reverse · lazy sort · % mem"),
+            ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
+            ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
+        ]
+    };
+    k.extend(common);
+    k
+}
 
 /// Draw the centered `?` Help, Live Options, Panels & Layout Presets modal
 /// over `s`, registering tap/click hits for every option, panel and action so
@@ -2891,9 +2978,10 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         return;
     }
     let th = t();
-    let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(86);
-    let split_est = mw.saturating_sub(2) >= 64;
-    let want_h = if split_est { 21 } else { 20 };
+    let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(110);
+    // title, every option, divider, panels row (host view), actions row
+    let host_view = !st.show_agents && !st.show_jobs && !st.show_fleet;
+    let want_h = HELP_OPT_COUNT + 1 + 3 + 2 - usize::from(!host_view);
     let mh = s.h.saturating_sub(2).min(want_h);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
     let bg = bg_ink();
@@ -2911,6 +2999,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     let bo = btheme::opts();
     let onoff = |b: bool| if b { "on" } else { "off" };
     let rate_lbl = btheme::rate_label(bo.update_ms, st.interval_s);
+    let tok_lbl = btheme::rate_label_tok(bo.rate_skip);
     let opts: [(&str, &str); HELP_OPT_COUNT] = [
         ("Graph symbol", bo.graph_symbol.as_str()),
         ("16-color TTY", onoff(bo.low_color)),
@@ -2927,32 +3016,22 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         ("Theme", btheme::theme_name()),
         ("Proc CPU%", if bo.proc_per_core { "1 core" } else { "all cores" }),
         ("Follow btop", onoff(btheme::following())),
+        ("Agent tok/min", &tok_lbl),
     ];
     // Reserve bottom 4 rows when room: divider, tappable Panels row, Presets/Actions row
-    let show_panels_row = in_.r.h >= 15;
+    let show_panels_row = host_view && in_.r.h >= 15;
     let footer_rows = if show_panels_row { 3 } else { 2 };
     let body_h = in_.r.h.saturating_sub(footer_rows);
     let split = in_.r.w >= 64;
     if split {
-        let lw = in_.r.w / 2;
-        let rw = in_.r.w - lw - 1;
+        // the options need about 40 columns; the keys get the rest
+        let rw = (in_.r.w / 2).min(44);
+        let lw = in_.r.w - rw - 1;
         for y in 0..body_h {
             in_.put(s, lw, y, '│', div_st());
         }
-        let keys = [
-            ("1-8", "toggle boxes (cpu mem disk net pwr proc sens gpu)"),
-            ("+/-  h/l", "zoom history · scroll back/fwd · L live"),
-            ("Tab  f", "next host · fleet overview"),
-            ("j  a  b", "jobs · agents · btop/classic view"),
-            ("s  i  I", "net sync · cycle net NIC · disk I/O graph"),
-            ("/  t  x", "proc filter · tree · collapse children"),
-            ("Enter  K", if crate::sys::IS_WINDOWS { "proc detail+graph · end it (local only)" } else { "proc detail+graph · SIGTERM (local only)" }),
-            ("X", if crate::sys::IS_WINDOWS { "proc menu: end · suspend · resume · priority" } else { "proc signal menu: KILL HUP STOP CONT… · renice" }),
-            ("Space v u", "proc pause · reverse · lazy sort · % mem"),
-            ("o  C  T", "proc scope mine · CPU% 1/all cores · TIME+"),
-            ("c m d n e", "proc sort: cpu · mem · io · net · watts"),
-            ("p  r  q", "privacy · reconnect · quit"),
-        ];
+        let keys = help_keys(st);
+        let dx = (keys.iter().map(|(k, _)| ulen(k)).max().unwrap_or(9) + 1).min(lw / 3).max(1);
         in_.text(s, 0, 0, "Keys", title_st());
         for (idx, &(k, desc)) in keys.iter().enumerate() {
             let y = 1 + idx;
@@ -2960,15 +3039,16 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
                 break;
             }
             in_.text(s, 0, y, k, hi_st());
-            let dx = 10.min(lw);
             if lw > dx {
                 in_.text(s, dx, y, cut(desc, lw - dx), fill);
             }
         }
         let rg = in_.sub(lw + 2, 0, rw.saturating_sub(1), body_h);
         rg.text(s, 0, 0, "Options (auto-saved on change)", title_st());
-        for (idx, &(name, val)) in opts.iter().enumerate() {
-            let y = 1 + idx;
+        // a short window scrolls the list to keep the selected one shown
+        let first = st.help_sel.saturating_sub(rg.r.h.saturating_sub(2));
+        for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
+            let y = 1 + idx - first;
             if y >= rg.r.h {
                 break;
             }
@@ -2982,8 +3062,9 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
         }
     } else {
         in_.text(s, 0, 0, "Options (tap; auto-saved)", title_st());
-        for (idx, &(name, val)) in opts.iter().enumerate() {
-            let y = 1 + idx;
+        let first = st.help_sel.saturating_sub(body_h.saturating_sub(2));
+        for (idx, &(name, val)) in opts.iter().enumerate().skip(first) {
+            let y = 1 + idx - first;
             if y >= body_h {
                 break;
             }
@@ -3241,23 +3322,60 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     sec(&mut v, &mut y, "VIEWS & HOSTS");
     {
         let fl_sub = if st.show_fleet { Some("active") } else { Some("all hosts") };
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "f", "FLEET VIEW", fl_sub, if st.show_fleet { th.hi_fg } else { th.net_box }, title_st(), Some(Act::MenuDo(b'f')));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "f",
+            "FLEET VIEW",
+            fl_sub,
+            if st.show_fleet { th.hi_fg } else { th.net_box },
+            title_st(),
+            Some(Act::MenuDo(b'f')),
+        );
         let h_sub = sf!(24, "{}/{} {}", st.host_i + 1, st.hosts.len().max(1), cut(&host, 12));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "Tab", "NEXT HOST", Some(&h_sub), th.net_box, title_st(), Some(Act::MenuDo(b'\t')));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "Tab",
+            "NEXT HOST",
+            Some(&h_sub),
+            th.net_box,
+            title_st(),
+            Some(Act::MenuDo(b'\t')),
+        );
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "j", "JOBS", if st.show_jobs { Some("active") } else { Some("agent-coord") }, if st.show_jobs { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::MenuDo(b'j')));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "a", "AGENTS", if st.show_agents { Some("active") } else { Some("tokens & cost") }, if st.show_agents { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::MenuDo(b'a')));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "j",
+            "JOBS",
+            if st.show_jobs { Some("active") } else { Some("agent-coord") },
+            if st.show_jobs { th.hi_fg } else { th.mem_box },
+            title_st(),
+            Some(Act::MenuDo(b'j')),
+        );
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "a",
+            "AGENTS",
+            if st.show_agents { Some("active") } else { Some("tokens & cost") },
+            if st.show_agents { th.hi_fg } else { th.mem_box },
+            title_st(),
+            Some(Act::MenuDo(b'a')),
+        );
         y += row_h;
     }
 
     // 2. History Zoom & Scroll
-    let hist_hdr = if st.offset > 0 {
-        sf!(40, "HISTORY · {} -{}h", st.mode.name(), st.offset.div_euclid(3600))
-    } else {
-        sf!(40, "HISTORY · {}", st.mode.name())
-    };
+    let hist_hdr =
+        if st.offset > 0 { sf!(40, "HISTORY · {} -{}h", st.mode.name(), st.offset.div_euclid(3600)) } else { sf!(40, "HISTORY · {}", st.mode.name()) };
     sec(&mut v, &mut y, &hist_hdr);
     {
         let q = w / 4;
@@ -3279,52 +3397,212 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     let onoff = |b: bool| if b { "on" } else { "off" };
     {
         let rate_sub = btheme::rate_label(bo.update_ms, st.interval_s);
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "SAMPLE RATE", Some(&rate_sub), if bo.update_ms > 0 { th.hi_fg } else { th.cpu_box }, title_st(), Some(Act::HelpOpt(11)));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "GRAPH STYLE", Some(bo.graph_symbol.as_str()), th.mem_box, title_st(), Some(Act::HelpOpt(0)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "",
+            "SAMPLE RATE",
+            Some(&rate_sub),
+            if bo.update_ms > 0 { th.hi_fg } else { th.cpu_box },
+            title_st(),
+            Some(Act::HelpOpt(11)),
+        );
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "",
+            "GRAPH STYLE",
+            Some(bo.graph_symbol.as_str()),
+            th.mem_box,
+            title_st(),
+            Some(Act::HelpOpt(0)),
+        );
         y += row_h;
     }
     {
         let d_sub = if st.disk_io_mode { "I/O graphs" } else { "space bars" };
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "I", "DISKS MODE", Some(d_sub), if st.disk_io_mode { th.hi_fg } else { th.mem_box }, title_st(), Some(Act::Key(b'I')));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "I",
+            "DISKS MODE",
+            Some(d_sub),
+            if st.disk_io_mode { th.hi_fg } else { th.mem_box },
+            title_st(),
+            Some(Act::Key(b'I')),
+        );
         let n_sub = st.net_iface.as_deref().unwrap_or("all NICs");
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "i", "NET IFACE", Some(n_sub), if st.net_iface.is_some() { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b'i')));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "i",
+            "NET IFACE",
+            Some(n_sub),
+            if st.net_iface.is_some() { th.hi_fg } else { th.net_box },
+            title_st(),
+            Some(Act::Key(b'i')),
+        );
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "s", "NET SYNC", Some(onoff(st.net_sync)), if st.net_sync { th.hi_fg } else { th.net_box }, title_st(), Some(Act::Key(b's')));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "TEMP UNIT", Some(bo.temp_scale.as_str()), th.net_box, title_st(), Some(Act::HelpOpt(2)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "s",
+            "NET SYNC",
+            Some(onoff(st.net_sync)),
+            if st.net_sync { th.hi_fg } else { th.net_box },
+            title_st(),
+            Some(Act::Key(b's')),
+        );
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "",
+            "TEMP UNIT",
+            Some(bo.temp_scale.as_str()),
+            th.net_box,
+            title_st(),
+            Some(Act::HelpOpt(2)),
+        );
         y += row_h;
     }
     {
         let sz_sub = if bo.base_10_sizes { "base-10 (kB)" } else { "base-2 (KiB)" };
         touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "SIZE UNITS", Some(sz_sub), th.net_box, title_st(), Some(Act::HelpOpt(3)));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "CPU UPPER", Some(bo.cpu_upper.as_str()), th.cpu_box, title_st(), Some(Act::HelpOpt(6)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "",
+            "CPU UPPER",
+            Some(bo.cpu_upper.as_str()),
+            th.cpu_box,
+            title_st(),
+            Some(Act::HelpOpt(6)),
+        );
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "CPU LOWER", Some(bo.cpu_lower.as_str()), th.cpu_box, title_st(), Some(Act::HelpOpt(7)));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "CPU SINGLE", Some(onoff(bo.single_graph)), if bo.single_graph { th.hi_fg } else { th.cpu_box }, title_st(), Some(Act::HelpOpt(8)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "",
+            "CPU LOWER",
+            Some(bo.cpu_lower.as_str()),
+            th.cpu_box,
+            title_st(),
+            Some(Act::HelpOpt(7)),
+        );
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "",
+            "CPU SINGLE",
+            Some(onoff(bo.single_graph)),
+            if bo.single_graph { th.hi_fg } else { th.cpu_box },
+            title_st(),
+            Some(Act::HelpOpt(8)),
+        );
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "16-COLOR TTY", Some(onoff(bo.low_color)), if bo.low_color { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(1)));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "ROUNDED BOX", Some(onoff(bo.rounded)), th.div_line, title_st(), Some(Act::HelpOpt(4)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "",
+            "16-COLOR TTY",
+            Some(onoff(bo.low_color)),
+            if bo.low_color { th.hi_fg } else { th.div_line },
+            title_st(),
+            Some(Act::HelpOpt(1)),
+        );
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "",
+            "ROUNDED BOX",
+            Some(onoff(bo.rounded)),
+            th.div_line,
+            title_st(),
+            Some(Act::HelpOpt(4)),
+        );
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "THEME", Some(btheme::theme_name()), th.hi_fg, title_st(), Some(Act::HelpOpt(12)));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "", "THEME BG", Some(onoff(bo.background)), th.div_line, title_st(), Some(Act::HelpOpt(5)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "",
+            "THEME",
+            Some(btheme::theme_name()),
+            th.hi_fg,
+            title_st(),
+            Some(Act::HelpOpt(12)),
+        );
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "",
+            "THEME BG",
+            Some(onoff(bo.background)),
+            th.div_line,
+            title_st(),
+            Some(Act::HelpOpt(5)),
+        );
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "", "VIM KEYS j/k", Some(onoff(bo.vim_keys)), if bo.vim_keys { th.hi_fg } else { th.div_line }, title_st(), Some(Act::HelpOpt(10)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "",
+            "VIM KEYS j/k",
+            Some(onoff(bo.vim_keys)),
+            if bo.vim_keys { th.hi_fg } else { th.div_line },
+            title_st(),
+            Some(Act::HelpOpt(10)),
+        );
         y += row_h;
     }
     {
         let pc_sub = if bo.proc_per_core { "of one core" } else { "of all cores" };
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "C", "PROC CPU%", Some(pc_sub), if bo.proc_per_core { th.proc_box } else { th.hi_fg }, title_st(), Some(Act::HelpOpt(13)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "C",
+            "PROC CPU%",
+            Some(pc_sub),
+            if bo.proc_per_core { th.proc_box } else { th.hi_fg },
+            title_st(),
+            Some(Act::HelpOpt(13)),
+        );
         let sc_sub = if st.pv.scope_mine { "my processes" } else { "all users" };
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "o", "PROC SCOPE", Some(sc_sub), if st.pv.scope_mine { th.hi_fg } else { th.proc_box }, title_st(), Some(Act::Key(b'o')));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "o",
+            "PROC SCOPE",
+            Some(sc_sub),
+            if st.pv.scope_mine { th.hi_fg } else { th.proc_box },
+            title_st(),
+            Some(Act::Key(b'o')),
+        );
         y += row_h;
     }
     {
@@ -3333,14 +3611,44 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
             1 => "hide names",
             _ => "hide all",
         };
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "p", "PRIVACY", Some(pv_sub), if super::privacy() > 0 { th.hi_fg } else { th.div_line }, title_st(), Some(Act::Key(b'p')));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "p",
+            "PRIVACY",
+            Some(pv_sub),
+            if super::privacy() > 0 { th.hi_fg } else { th.div_line },
+            title_st(),
+            Some(Act::Key(b'p')),
+        );
         let v_sub = if st.style == super::ViewStyle::Btop { "btop" } else { "classic" };
         touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "b", "VIEW STYLE", Some(v_sub), th.div_line, title_st(), Some(Act::MenuDo(b'b')));
         y += row_h;
     }
     {
-        touch_tile(&mut v, &mut hits, Rect { x: 0, y, w: half, h: row_h }, "r", "RECONNECT", Some("refresh daemon"), th.div_line, title_st(), Some(Act::MenuDo(b'r')));
-        touch_tile(&mut v, &mut hits, Rect { x: half, y, w: r_w, h: row_h }, "0", "RESET PANELS", Some("show defaults"), th.div_line, title_st(), Some(Act::Key(b'0')));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 0, y, w: half, h: row_h },
+            "r",
+            "RECONNECT",
+            Some("refresh daemon"),
+            th.div_line,
+            title_st(),
+            Some(Act::MenuDo(b'r')),
+        );
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: half, y, w: r_w, h: row_h },
+            "0",
+            "RESET PANELS",
+            Some("show defaults"),
+            th.div_line,
+            title_st(),
+            Some(Act::Key(b'0')),
+        );
         y += row_h;
     }
 
@@ -3354,17 +3662,47 @@ pub(crate) fn draw_touch_menu(st: &mut State, s: &mut Screen) {
     for (col_i, (bi, k, nm)) in row1.into_iter().enumerate() {
         let tw = if col_i == 3 { q4 } else { q };
         let on = vis[bi];
-        touch_tile(&mut v, &mut hits, Rect { x: col_i * q, y, w: tw, h: sm_h }, k, nm, None, if on { th.cpu_box } else { th.div_line }, if on { title_st() } else { inactive() }, Some(Act::HelpPanel(bi)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: col_i * q, y, w: tw, h: sm_h },
+            k,
+            nm,
+            None,
+            if on { th.cpu_box } else { th.div_line },
+            if on { title_st() } else { inactive() },
+            Some(Act::HelpPanel(bi)),
+        );
     }
     y += sm_h;
     let row2 = [(4, "5", "PWR"), (5, "6", "PROC"), (6, "7", "SENS")];
     for (col_i, (bi, k, nm)) in row2.into_iter().enumerate() {
         let on = vis[bi];
-        touch_tile(&mut v, &mut hits, Rect { x: col_i * q, y, w: q, h: sm_h }, k, nm, None, if on { th.cpu_box } else { th.div_line }, if on { title_st() } else { inactive() }, Some(Act::HelpPanel(bi)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: col_i * q, y, w: q, h: sm_h },
+            k,
+            nm,
+            None,
+            if on { th.cpu_box } else { th.div_line },
+            if on { title_st() } else { inactive() },
+            Some(Act::HelpPanel(bi)),
+        );
     }
     if bo.has_gpu {
         let on = vis[BOX_GPU];
-        touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "8", "GPU", None, if on { th.cpu_box } else { th.div_line }, if on { title_st() } else { inactive() }, Some(Act::HelpPanel(BOX_GPU)));
+        touch_tile(
+            &mut v,
+            &mut hits,
+            Rect { x: 3 * q, y, w: q4, h: sm_h },
+            "8",
+            "GPU",
+            None,
+            if on { th.cpu_box } else { th.div_line },
+            if on { title_st() } else { inactive() },
+            Some(Act::HelpPanel(BOX_GPU)),
+        );
     } else {
         touch_tile(&mut v, &mut hits, Rect { x: 3 * q, y, w: q4, h: sm_h }, "0", "ALL", None, th.div_line, title_st(), Some(Act::Key(b'0')));
     }
@@ -3451,11 +3789,29 @@ pub(crate) mod tests {
                 // hide procs only (sensors stays on)
                 Opts { has_power: true, procs: true, sensors: true, show: [None, None, None, None, None, Some(false), Some(true), None], ..Opts::default() },
                 // hide cpu + disks + net (only mem, power, procs, sensors)
-                Opts { has_power: true, procs: true, sensors: true, show: [Some(false), Some(true), Some(false), Some(false), Some(true), Some(true), Some(true), None], ..Opts::default() },
+                Opts {
+                    has_power: true,
+                    procs: true,
+                    sensors: true,
+                    show: [Some(false), Some(true), Some(false), Some(false), Some(true), Some(true), Some(true), None],
+                    ..Opts::default()
+                },
                 // single fullscreen procs
-                Opts { has_power: true, procs: true, sensors: true, show: [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false), None], ..Opts::default() },
+                Opts {
+                    has_power: true,
+                    procs: true,
+                    sensors: true,
+                    show: [Some(false), Some(false), Some(false), Some(false), Some(false), Some(true), Some(false), None],
+                    ..Opts::default()
+                },
                 // single fullscreen cpu
-                Opts { has_power: true, procs: true, sensors: true, show: [Some(true), Some(false), Some(false), Some(false), Some(false), Some(false), Some(false), None], ..Opts::default() },
+                Opts {
+                    has_power: true,
+                    procs: true,
+                    sensors: true,
+                    show: [Some(true), Some(false), Some(false), Some(false), Some(false), Some(false), Some(false), None],
+                    ..Opts::default()
+                },
             ];
             for o in opts {
                 let p = plan_with(w, h, o);
@@ -3528,8 +3884,10 @@ pub(crate) mod tests {
         st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
         let ncores = if mac { 10 } else { 12 };
         let fixed = [
-            "cpu", "load1", "load5", "load15", "cpu.mhz", "t.cpu", "mem.total", "mem.used", "mem.avail", "mem.cache", "mem.free", "mem.app", "mem.wired", "mem.comp", "swap.total", "swap.used", "g0.u", "g0.mem", "g0.memt", "g0.t", "g0.pw", "p.pkg",
-            "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w", "d.sda.u", "d.sda.r", "d.sda.w", "fs.root.used", "fs.root.size", "fs.models.used", "fs.models.size", "n.eno1.rx", "n.eno1.tx", "n.eno1.rxtot", "n.eno1.txtot",
+            "cpu", "load1", "load5", "load15", "cpu.mhz", "t.cpu", "mem.total", "mem.used", "mem.avail", "mem.cache", "mem.free", "mem.app", "mem.wired",
+            "mem.comp", "swap.total", "swap.used", "g0.u", "g0.mem", "g0.memt", "g0.t", "g0.pw", "p.pkg", "d.nvme0n1.u", "d.nvme0n1.r", "d.nvme0n1.w",
+            "d.sda.u", "d.sda.r", "d.sda.w", "fs.root.used", "fs.root.size", "fs.models.used", "fs.models.size", "n.eno1.rx", "n.eno1.tx", "n.eno1.rxtot",
+            "n.eno1.txtot",
         ];
         let mut names: Vec<String> = fixed.iter().map(|s| s.to_string()).collect();
         names.extend((0..ncores).map(|i| format!("c.{i}")));
@@ -3561,7 +3919,15 @@ pub(crate) mod tests {
         st.info.set(format!("{cur}procs=cpu,mem,disk,energy\nsensors=1\n").as_bytes());
         let mut pb = String::from("sort=cpu\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=37\nwindow=2.00\n\n");
         for i in 0..60usize {
-            pb.push_str(&format!("{}\tsecretuser\t{}.5\t{}\t{}\t{}\t-\t-\t{}.25\tsshd-session\t/usr/sbin/sshd-session --token=hunter2 -D\n", 1000 + i, 99 - i, (60 - i) * 1048576, i * 4096, i * 512, i % 7));
+            pb.push_str(&format!(
+                "{}\tsecretuser\t{}.5\t{}\t{}\t{}\t-\t-\t{}.25\tsshd-session\t/usr/sbin/sshd-session --token=hunter2 -D\n",
+                1000 + i,
+                99 - i,
+                (60 - i) * 1048576,
+                i * 4096,
+                i * 512,
+                i % 7
+            ));
         }
         st.pv.on_procs(pb.as_bytes());
         let sens = "t=1\n\ncpu\tk10temp Tctl\tC\t71.50\t95\ncpu\tk10temp Tccd1\tC\t68.00\ngpu\tRTX 3090 temperature\tC\t55\ndrives\tnvme0 Composite\tC\t41.85\t84.85\n\
@@ -3644,9 +4010,28 @@ pub(crate) mod tests {
     fn btop_layout_writes_stay_inside_their_boxes_at_every_size() {
         let cfg = Config::default();
         let sizes = [
-            (200, 55), (160, 50), (120, 40), (80, 30), (40, 60), (60, 40), (100, 24), (150, 24),
+            (200, 55),
+            (160, 50),
+            (120, 40),
+            (80, 30),
+            (40, 60),
+            (60, 40),
+            (100, 24),
+            (150, 24),
             // strip (bottom pane), sidebar, ticker and in-between sizes
-            (200, 10), (160, 12), (120, 16), (100, 8), (60, 20), (48, 6), (24, 50), (34, 40), (16, 30), (30, 12), (120, 4), (80, 3), (20, 2),
+            (200, 10),
+            (160, 12),
+            (120, 16),
+            (100, 8),
+            (60, 20),
+            (48, 6),
+            (24, 50),
+            (34, 40),
+            (16, 30),
+            (30, 12),
+            (120, 4),
+            (80, 3),
+            (20, 2),
         ];
         for mac in [false, true] {
             // 0: no panels (the info has not offered them); 1: panels as default; 2: procs hidden, sensors shown;
@@ -3875,7 +4260,7 @@ pub(crate) mod tests {
         st.draw(&mut s);
         assert!(!screen_has(&s, "⁶proc") && screen_has(&s, "⁷sensors"));
         // hiding every remaining box except one keeps the last box visible
-        for k in [b'1', b'3', b'4', b'5'] {
+        for k in *b"1345" {
             assert!(st.on_keys(&[k]));
         }
         assert!(!st.on_keys(b"7")); // cannot hide the last remaining panel (sensors)
@@ -3911,8 +4296,8 @@ pub(crate) mod tests {
         let cur = st.info.as_str().to_string();
         st.info.set(format!("{cur}gpu.v0=V3D\n").as_bytes());
         for i in 0..200usize {
-            for g in 0..2 {
-                st.h_gpu[g].push(Some(((i * (g + 3)) % 100) as f64));
+            for (g, h) in st.h_gpu.iter_mut().enumerate().take(2) {
+                h.push(Some(((i * (g + 3)) % 100) as f64));
             }
             let dir = &st.dir;
             st.tracks.push(&|n| dir.get(n));
@@ -3941,7 +4326,8 @@ pub(crate) mod tests {
         assert!(p.gpu.h > 0 && p.gpu.w > 0);
         // both GPUs have a section: the NVIDIA one with memory and details,
         // the V3D with its name and graph only
-        let text: String = (p.gpu.y..p.gpu.y + p.gpu.h).map(|y| (p.gpu.x..p.gpu.x + p.gpu.w).map(|x| s.back[y * 200 + x].ch).collect::<String>() + "\n").collect();
+        let text: String =
+            (p.gpu.y..p.gpu.y + p.gpu.h).map(|y| (p.gpu.x..p.gpu.x + p.gpu.w).map(|x| s.back[y * 200 + x].ch).collect::<String>() + "\n").collect();
         assert!(text.contains("RTX 3090"), "{text}");
         assert!(text.contains("V3D"), "{text}");
         assert!(text.contains("VRAM"), "{text}");

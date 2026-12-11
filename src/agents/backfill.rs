@@ -24,8 +24,8 @@
 //! `<data>/backfill-backup-<time>/` first.
 use super::parse::{KINDS, Kind, Usage};
 use super::{COST_SCALE, TOK_FIELDS, Tracker};
-use crate::config::Config;
 use crate::codec::{MISSING, Scratch};
+use crate::config::Config;
 use crate::store::{self, ChunkReader, ChunkWriter, RawSeries, Tier};
 use crate::sys;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -269,6 +269,7 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
         return Err(io::Error::other("the daemon is running: stop it first (its next seal would overwrite the rollups)"));
     }
     let root = &cfg.data_dir;
+    super::prices::install(cfg);
 
     // read every log from the start with a throwaway tracker
     let tmp = std::env::temp_dir().join(format!("bedside-backfill-{}", std::process::id()));
@@ -282,10 +283,16 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
     tr.settle(now);
     let _ = std::fs::remove_dir_all(&tmp);
     let caps = tr.capture.take().unwrap_or_default();
-    let sessions: Vec<String> = tr.files.iter().map(|f| if f.ctx.session.is_empty() { f.path.to_string_lossy().into_owned() } else { f.ctx.session.clone() }).collect();
+    let sessions: Vec<String> =
+        tr.files.iter().map(|f| if f.ctx.session.is_empty() { f.path.to_string_lossy().into_owned() } else { f.ctx.session.clone() }).collect();
     let n = ((end - start) / 60) as usize;
     let mm = build(&caps, &sessions, start, n);
-    eprintln!("read {} logs, {} MB: {} events in range", tr.files.len(), tr.bytes_read / 1_000_000, caps.iter().filter(|c| c.ts >= start && c.ts < end).count());
+    eprintln!(
+        "read {} logs, {} MB: {} events in range",
+        tr.files.len(),
+        tr.bytes_read / 1_000_000,
+        caps.iter().filter(|c| c.ts >= start && c.ts < end).count()
+    );
 
     // raw chunks in the range
     let raw_dir = store::tier_dir(root, tiers.raw.name);
@@ -369,12 +376,56 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
             store::rollup_into(&mut scratch, root, &tier, a, 60, &raws)?;
         }
     }
+    // per-day rows stored without a cost that the recount can price (a
+    // newer parser reads the cost from the log)
+    let state_path = root.join("agents").join(super::STATE_FILE);
+    if let Ok(text) = std::fs::read_to_string(&state_path) {
+        let (fixed, n, usd) = fill_day_costs(&text, &tr.days);
+        if n > 0 {
+            if apply {
+                sys::mkdirp(&bdir)?;
+                std::fs::copy(&state_path, bdir.join("agents-state"))?;
+                sys::write_atomic(root.join("agents"), super::STATE_FILE, fixed.as_bytes())?;
+                println!("priced {n} per-day rows that had no cost: ${usd:.2}");
+            } else {
+                println!("{n} per-day rows without a cost would be priced: ${usd:.2}");
+            }
+        }
+    }
     if apply {
         println!("rewrote {rewritten} raw chunks and backfilled {gap_hours} hours without one; originals in {}", bdir.display());
     } else {
         println!("{} raw chunks and {gap_hours} hours without one would be rewritten (dry run: --apply writes, with the daemon stopped)", raw_starts.len());
     }
     Ok(())
+}
+
+/// The state file's text with the cost of each `D` row that has none (`-`)
+/// taken from the same row of `days` when that one has a cost. Every other
+/// line is kept byte for byte. Returns the text, rows priced, their total.
+fn fill_day_costs(text: &str, days: &BTreeMap<super::DayKey, super::DayRow>) -> (String, usize, f64) {
+    let unq = |f: &str| crate::json::parse(f).ok().and_then(|v| v.as_str().map(str::to_string));
+    let (mut out, mut n, mut usd) = (String::with_capacity(text.len()), 0, 0.0);
+    for line in text.split_inclusive('\n') {
+        let f: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
+        if f.len() >= 14
+            && f[0] == "D"
+            && f[10] == "-"
+            && let (Some(kind), Some(model), Some(repo)) = (Kind::from_name(f[2]), unq(f[3]), unq(f[4]))
+            && let Some(c) = days.get(&(f[1].to_string(), kind, model, repo)).and_then(|r| r.u.cost)
+        {
+            let mut g = f.clone();
+            let cs = c.to_string();
+            g[10] = &cs;
+            out.push_str(&g.join("\t"));
+            out.push('\n');
+            n += 1;
+            usd += c;
+            continue;
+        }
+        out.push_str(line);
+    }
+    (out, n, usd)
 }
 
 /// The agent series stored in the 1m tier over [a, a + 60 * slots) (their
@@ -404,6 +455,22 @@ fn rollup_old(root: &Path, m1: &Tier, a: i64, slots: usize) -> HashMap<String, (
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_rows_without_a_cost_take_the_recounts() {
+        let mut days = BTreeMap::new();
+        let row = |c: Option<f64>| super::super::DayRow { u: Usage { inp: 5, cost: c, ..Usage::default() }, ..Default::default() };
+        days.insert(("2026-12-08".to_string(), Kind::Copilot, "m-x".to_string(), "/r".to_string()), row(Some(0.25)));
+        days.insert(("2026-12-09".to_string(), Kind::Copilot, "m-x".to_string(), "/r".to_string()), row(None));
+        let text = "bedside-agents 1\n\
+D\t2026-12-08\tcopilot\t\"m-x\"\t\"/r\"\t5\t0\t0\t0\t0\t-\t1\t1\t2\n\
+D\t2026-12-09\tcopilot\t\"m-x\"\t\"/r\"\t5\t0\t0\t0\t0\t-\t1\t1\t2\n\
+D\t2026-12-08\tclaude\t\"m-x\"\t\"/r\"\t5\t0\t0\t0\t0\t1.5\t1\t1\t2\n\
+F\tweird line kept\n";
+        let (out, n, usd) = fill_day_costs(text, &days);
+        assert_eq!((n, usd), (1, 0.25));
+        assert_eq!(out, text.replacen("\t-\t1\t1\t2", "\t0.25\t1\t1\t2", 1), "only the priced row changes");
+    }
 
     fn cap(kind: Kind, ts: i64, inp: u64, cost: Option<f64>, file: usize, sub: bool) -> Captured {
         Captured { kind, ts, u: Usage { inp, cost, ..Usage::default() }, file, sub }

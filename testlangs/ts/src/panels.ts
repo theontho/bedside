@@ -517,12 +517,21 @@ export function sensorsBox(app: App, r: btop.Rect): void {
   const idx: number[] = [];
   for (let i = 0; i < n; i++) idx.push(i);
   const NG = sensors.GROUPS.length;
+  // sort keys once per frame: the group rank, and for groups outside the
+  // known list their UTF-8 bytes (compared bytewise, as Zig's order)
+  const rank = new Int32Array(n);
+  const bytes: (Buffer | null)[] = new Array(n);
+  for (let i = 0; i < n; i++) {
+    const g = ents[i]!.group;
+    rank[i] = sensors.groupRank(g);
+    bytes[i] = rank[i] === NG ? Buffer.from(g) : null;
+  }
   idx.sort((a, b) => {
-    const ga = sensors.groupRank(ents[a]!.group);
-    const gb = sensors.groupRank(ents[b]!.group);
+    const ga = rank[a]!;
+    const gb = rank[b]!;
     if (ga !== gb) return ga - gb;
     if (ga === NG) {
-      const o = Buffer.compare(Buffer.from(ents[a]!.group), Buffer.from(ents[b]!.group));
+      const o = Buffer.compare(bytes[a]!, bytes[b]!);
       if (o !== 0) return o;
     }
     return a - b;

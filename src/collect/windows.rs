@@ -544,7 +544,16 @@ fn disk_perf(h: HANDLE) -> Option<DISK_PERFORMANCE> {
     let mut ret = 0u32;
     // SAFETY: p is a DISK_PERFORMANCE-sized out-buffer.
     let ok = unsafe {
-        DeviceIoControl(h, IOCTL_DISK_PERFORMANCE, std::ptr::null_mut(), 0, (&mut p as *mut DISK_PERFORMANCE).cast(), std::mem::size_of::<DISK_PERFORMANCE>() as u32, &mut ret, std::ptr::null_mut())
+        DeviceIoControl(
+            h,
+            IOCTL_DISK_PERFORMANCE,
+            std::ptr::null_mut(),
+            0,
+            (&mut p as *mut DISK_PERFORMANCE).cast(),
+            std::mem::size_of::<DISK_PERFORMANCE>() as u32,
+            &mut ret,
+            std::ptr::null_mut(),
+        )
     };
     (ok != 0).then_some(p)
 }
@@ -593,7 +602,14 @@ mod tests {
         let mut cur = vec![SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION::default(); 64];
         t("cores", &mut || {
             let mut ret = 0;
-            unsafe { NtQuerySystemInformation(SystemProcessorPerformanceInformation, cur.as_mut_ptr().cast(), (64 * std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>()) as u32, &mut ret) };
+            unsafe {
+                NtQuerySystemInformation(
+                    SystemProcessorPerformanceInformation,
+                    cur.as_mut_ptr().cast(),
+                    (64 * std::mem::size_of::<SYSTEM_PROCESSOR_PERFORMANCE_INFORMATION>()) as u32,
+                    &mut ret,
+                )
+            };
         });
         t("count", &mut || {
             unsafe { GetActiveProcessorCount(0xFFFF) };

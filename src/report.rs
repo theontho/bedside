@@ -8,7 +8,7 @@ use crate::energy::{self, Params};
 use crate::proto::{self, Conn, RFrame, RSeries, resp};
 use crate::series::{Threshold, threshold_for, unit_of, unit_suffix};
 use crate::store::{self, ChunkReader, QueryResult};
-use crate::{elog, json, jobs, sys};
+use crate::{elog, jobs, json, sys};
 use std::fmt::Write as _;
 use std::io::{self, Write};
 
@@ -71,24 +71,13 @@ impl<'a> Source<'a> {
                     elog!("cannot connect to {addr}");
                     return Err(e.into());
                 }
-                let mut info = format!(
-                    "baseline_watts={}\npsu_efficiency={}\ncurrency={}\n",
-                    cfg.baseline_watts, cfg.psu_efficiency, cfg.currency
-                );
+                let mut info = format!("baseline_watts={}\npsu_efficiency={}\ncurrency={}\n", cfg.baseline_watts, cfg.psu_efficiency, cfg.currency);
                 if let Some(p) = cfg.price_per_kwh {
                     let _ = writeln!(info, "price_per_kwh={p}");
                 }
                 let wal = crate::db::Db::read_wal(&cfg.data_dir, cfg.tiers);
                 let names = local_names(&cfg.data_dir, wal.as_ref().map(|(_, r)| r));
-                Ok(Source {
-                    cfg,
-                    conn: None,
-                    wal,
-                    info,
-                    names,
-                    interval: cfg.interval,
-                    label: format!("{} (files, no daemon)", sys::hostname()),
-                })
+                Ok(Source { cfg, conn: None, wal, info, names, interval: cfg.interval, label: format!("{} (files, no daemon)", sys::hostname()) })
             }
         }
     }
@@ -102,10 +91,7 @@ impl<'a> Source<'a> {
     }
 
     pub fn params(&self) -> Params {
-        Params {
-            baseline_watts: self.num("baseline_watts").unwrap_or(30.0),
-            psu_efficiency: self.num("psu_efficiency").unwrap_or(0.9),
-        }
+        Params { baseline_watts: self.num("baseline_watts").unwrap_or(30.0), psu_efficiency: self.num("psu_efficiency").unwrap_or(0.9) }
     }
 
     pub fn query(&mut self, names: &[&str], start: i64, end: i64, step: u32) -> io::Result<RFrame> {
@@ -236,40 +222,21 @@ fn percentiles_5_50_95_i32(vals: &mut [i32]) -> (i32, i32, i32) {
     let len = vals.len();
     if len <= 16 {
         vals.sort_unstable();
-        return (
-            vals[percentile_idx(len, 0.05)],
-            vals[percentile_idx(len, 0.50)],
-            vals[percentile_idx(len, 0.95)],
-        );
+        return (vals[percentile_idx(len, 0.05)], vals[percentile_idx(len, 0.50)], vals[percentile_idx(len, 0.95)]);
     }
     let i5 = percentile_idx(len, 0.05);
     let i50 = percentile_idx(len, 0.50);
     let i95 = percentile_idx(len, 0.95);
     let (lo, mid, hi) = vals.select_nth_unstable(i50);
     let p50 = *mid;
-    let p5 = if i5 < i50 {
-        *lo.select_nth_unstable(i5).1
-    } else {
-        p50
-    };
-    let p95 = if i95 > i50 {
-        *hi.select_nth_unstable(i95 - i50 - 1).1
-    } else {
-        p50
-    };
+    let p5 = if i5 < i50 { *lo.select_nth_unstable(i5).1 } else { p50 };
+    let p95 = if i95 > i50 { *hi.select_nth_unstable(i95 - i50 - 1).1 } else { p50 };
     (p5, p50, p95)
 }
 
 /// Query `names` in batches sized to fit within `proto::MAX_FRAME`, reducing
 /// chunk reads and RPC round-trips by 10-60x compared to one series per query.
-fn query_batched(
-    src: &mut Source,
-    names: &[&str],
-    start: i64,
-    end: i64,
-    step: u32,
-    mut on_frame: impl FnMut(RFrame),
-) -> io::Result<()> {
+fn query_batched(src: &mut Source, names: &[&str], start: i64, end: i64, step: u32, mut on_frame: impl FnMut(RFrame)) -> io::Result<()> {
     if names.is_empty() {
         return Ok(());
     }
@@ -299,11 +266,7 @@ fn query_batched(
 /// skipping float division and rounding on the common single-sample bucket.
 #[inline]
 fn agg_avg_i32(a: &store::Agg) -> i32 {
-    if a.n == 1 && a.min == a.max {
-        proto::clamp32(a.min)
-    } else {
-        proto::clamp32((a.sum / a.n as f64).round() as i64)
-    }
+    if a.n == 1 && a.min == a.max { proto::clamp32(a.min) } else { proto::clamp32((a.sum / a.n as f64).round() as i64) }
 }
 
 /// A series' buckets as the reports read them: from a daemon's answer
@@ -521,10 +484,7 @@ impl SeriesAccum {
             let (avg_raw, max_raw) = if s_scale == self.scale {
                 (raw_avg, raw_max)
             } else {
-                (
-                    store::rescale(raw_avg as i64, s_scale, self.scale) as i32,
-                    store::rescale(raw_max as i64, s_scale, self.scale) as i32,
-                )
+                (store::rescale(raw_avg as i64, s_scale, self.scale) as i32, store::rescale(raw_max as i64, s_scale, self.scale) as i32)
             };
             let scale = self.scale as f64;
             let v = avg_raw as f64 / scale;
@@ -870,9 +830,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
                         hours.push((HOURLY[k], hs));
                     }
                 }
-                if has_agents
-                    && let Some(k) = AGENT_SERIES.iter().position(|a| *a == s.name)
-                {
+                if has_agents && let Some(k) = AGENT_SERIES.iter().position(|a| *a == s.name) {
                     acc.ag_totals[k] = agent_series_total(&s, k, interval);
                 }
                 if let Some(pos) = energy_inputs.iter().position(|e| e == &s.name) {
@@ -881,13 +839,7 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
             }
         })?;
         hours.sort_by_key(|(n, _)| HOURLY.iter().position(|h| h == n));
-        let ef = RFrame {
-            start,
-            step,
-            nb: nb_fb,
-            tier: tier.clone(),
-            series: energy_series.into_iter().flatten().collect(),
-        };
+        let ef = RFrame { start, step, nb: nb_fb, tier: tier.clone(), series: energy_series.into_iter().flatten().collect() };
         let es = compute_energy_from(&ef, &all_names, params, interval, step);
         (stats, coverage, hours, es)
     };
@@ -896,7 +848,12 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
     let cur = src.get("currency").unwrap_or("$").to_string();
     let mut o = String::new();
     if as_json {
-        let _ = write!(o, "{{\"host\":{},\"start\":{start},\"end\":{now},\"step\":{step},\"tier\":{},\"coverage_pct\":", json::quote(&src.label), json::quote(&tier));
+        let _ = write!(
+            o,
+            "{{\"host\":{},\"start\":{start},\"end\":{now},\"step\":{step},\"tier\":{},\"coverage_pct\":",
+            json::quote(&src.label),
+            json::quote(&tier)
+        );
         json_num(&mut o, Some(coverage));
         o.push_str(",\"series\":[");
         for (i, s) in stats.iter().enumerate() {
@@ -976,23 +933,14 @@ pub fn summary(cfg: &Config, host: Option<&str>, since: Option<&str>, as_json: b
         o.push_str("]}\n");
         return write_out(&o);
     }
-    let _ = writeln!(
-        o,
-        "{}  ·  {} → {}  ·  coverage {coverage:.1}%  ·  {tier} tier, {step}s buckets\n",
-        src.label,
-        sys::fmt_local(start),
-        sys::fmt_local(now)
-    );
+    let _ = writeln!(o, "{}  ·  {} → {}  ·  coverage {coverage:.1}%  ·  {tier} tier, {step}s buckets\n", src.label, sys::fmt_local(start), sys::fmt_local(now));
     let _ = writeln!(o, "{:<18} {:>6} {:>9} {:>9} {:>9} {:>9} {:>9}  time above", "series", "unit", "avg", "p5", "p50", "p95", "max");
     for s in &stats {
         let above = match (s.above, s.thr) {
             (Some(p), Some(t)) => format!("{p:>5.1}% >{t}"),
             _ => String::new(),
         };
-        let _ = writeln!(
-            o,
-            "{:<18} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1}  {above}",
-            s.name, s.unit, s.avg, s.p5, s.p50, s.p95, s.max);
+        let _ = writeln!(o, "{:<18} {:>6} {:>9.1} {:>9.1} {:>9.1} {:>9.1} {:>9.1}  {above}", s.name, s.unit, s.avg, s.p5, s.p50, s.p95, s.max);
     }
     o.push('\n');
     match es.method {
@@ -1191,20 +1139,15 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
                 r.res_mem,
                 r.vram_peak,
                 r.gpu_s,
-                r.wh);
+                r.wh
+            );
             json_num(&mut o, price.map(|p| r.wh / 1000.0 * p));
             o.push('}');
         }
         o.push_str("]\n");
         return write_out(&o);
     }
-    let _ = writeln!(
-        o,
-        "{}  ·  jobs since {}{}\n",
-        src.label,
-        sys::fmt_local(since),
-        if src.is_remote() { "" } else { " (finished jobs only)" }
-    );
+    let _ = writeln!(o, "{}  ·  jobs since {}{}\n", src.label, sys::fmt_local(since), if src.is_remote() { "" } else { " (finished jobs only)" });
     let _ = writeln!(
         o,
         "{:<30} {:>4} {:>8} {:>13} {:>5} {:>15} {:>7} {:>6} {:>9} {:>8}",
@@ -1232,11 +1175,7 @@ pub fn jobs(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&s
 /// One line of the `jobs` table.
 fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
     let key = if r.key.is_empty() { "(none)" } else { sys::str_prefix(&r.key, 30) };
-    let mem = format!(
-        "{}/{}",
-        sys::human_bytes(r.mem_peak.max(0.0)),
-        if r.res_mem > 0.0 { sys::human_bytes(r.res_mem) } else { "-".into() }
-    );
+    let mem = format!("{}/{}", sys::human_bytes(r.mem_peak.max(0.0)), if r.res_mem > 0.0 { sys::human_bytes(r.res_mem) } else { "-".into() });
     let _ = writeln!(
         o,
         "{key:<30} {:>4} {:>8} {:>13} {:>5.1} {mem:>15} {:>7} {:>6.1} {:>9} {:>8}{}",
@@ -1247,7 +1186,7 @@ fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
         if r.vram_peak > 0.0 { sys::human_bytes(r.vram_peak) } else { "-".into() },
         r.gpu_s / 3600.0,
         format!("{:.1}Wh", r.wh),
-        price.map_or("-".into(), |p| format!("{cur}{:.2}", r.wh / 1000.0 * p)),
+        price.map_or("-".into(), |p| format!("{cur}{:.4}", r.wh / 1000.0 * p)),
         if r.live > 0 { "  (running)" } else { "" }
     );
 }
@@ -1693,7 +1632,15 @@ mod tests {
     }
     #[test]
     fn jobs_table_row() {
-        let r = JobRow { key: "steer-collect".into(), count: 1, used_core_s: 0.1 * 3600.0, res_core_s: 0.25 * 3600.0, p95_max: 0.25, wh: 0.25, ..Default::default() };
+        let r = JobRow {
+            key: "steer-collect".into(),
+            count: 1,
+            used_core_s: 0.1 * 3600.0,
+            res_core_s: 0.25 * 3600.0,
+            p95_max: 0.25,
+            wh: 0.25,
+            ..Default::default()
+        };
         let mut o = String::new();
         job_row(&mut o, &r, Some(0.125), "$");
         assert!(o.contains(" 0.1/0.2 "), "{o}");
@@ -1785,10 +1732,7 @@ mod tests {
         mem[17] = Some(1024.0);
         let mut o = String::new();
         hour_table(&mut o, &[("cpu", cpu), ("mem.used", mem)]);
-        assert_eq!(
-            o,
-            "\nby hour of day (local), averages:\nhour        cpu mem.used G\n03         41.2        2.0\n17            -        1.0\n"
-        );
+        assert_eq!(o, "\nby hour of day (local), averages:\nhour        cpu mem.used G\n03         41.2        2.0\n17            -        1.0\n");
     }
 
     #[test]

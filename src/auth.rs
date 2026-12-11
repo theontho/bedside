@@ -13,12 +13,12 @@
 //! - The Unix socket never needs a token: its file mode limits it to the user.
 use crate::codec::{Corrupt, Reader};
 use crate::proto::{self, Conn, ConnError, Stream};
+use crate::sys::MetadataExt;
 use crate::{elog, sys};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::io::{self, Write};
 use std::net::IpAddr;
-use crate::sys::MetadataExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -667,7 +667,14 @@ pub fn token_cmd(path: &Path, args: &[String]) -> io::Result<()> {
             }
             let mut secret = [0u8; SECRET_LEN];
             random(&mut secret)?;
-            list.push(Token { name: name.clone(), secret, extra: { let tm = sys::local_tm(sys::now()); format!("added={:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday) } });
+            list.push(Token {
+                name: name.clone(),
+                secret,
+                extra: {
+                    let tm = sys::local_tm(sys::now());
+                    format!("added={:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday)
+                },
+            });
             write_tokens(path, &list)?;
             elog!("added {name} to {}; its secret is shown only now.", path.display());
             elog!("put this line in the client's key file (mode 0600) and name it in [hosts]: token = \"file:PATH\"");
@@ -830,7 +837,8 @@ mod tests {
         let p = d.0.join("tokens");
         let mut s2 = S1;
         s2[0] = 9;
-        write_tokens(&p, &[Token { name: "a".into(), secret: S1, extra: String::new() }, Token { name: "b".into(), secret: s2, extra: String::new() }]).unwrap();
+        write_tokens(&p, &[Token { name: "a".into(), secret: S1, extra: String::new() }, Token { name: "b".into(), secret: s2, extra: String::new() }])
+            .unwrap();
         let mut t = Tokens::load(&p).unwrap();
         assert!(t.check("a", &N1, &mac(&S1, &N1)));
         assert!(!t.refresh().unwrap(), "unchanged");
@@ -996,7 +1004,13 @@ mod tests {
         let good = good[5..].to_vec();
         let goodc = challenge(Mode::Required, Some(&N1));
         for i in 0..200_000u32 {
-            let base: &[u8] = if i % 3 == 0 { &good } else if i % 3 == 1 { &goodc } else { &[] };
+            let base: &[u8] = if i % 3 == 0 {
+                &good
+            } else if i % 3 == 1 {
+                &goodc
+            } else {
+                &[]
+            };
             let mut p: Vec<u8> = if base.is_empty() || rng.below(4) == 0 {
                 let n = rng.below(80) as usize;
                 (0..n).map(|_| rng.next() as u8).collect()

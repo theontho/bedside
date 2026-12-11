@@ -261,7 +261,11 @@ fn auth_required_daemon_over_tcp() {
 fn auth_optional_is_a_config_error() {
     let s = scratch("authopt");
     let dir = &s.0;
-    std::fs::write(dir.join("config.toml"), format!("[api]\nlisten = [\"127.0.0.1:{}\"]\nauth = \"optional\"\ntokens = \"{}\"\n", free_port(), dir.join("tokens").display())).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("[api]\nlisten = [\"127.0.0.1:{}\"]\nauth = \"optional\"\ntokens = \"{}\"\n", free_port(), dir.join("tokens").display()),
+    )
+    .unwrap();
     // every command reads the config: `token add` fails the same way
     let o = bedside(dir, &["token", "add", "laptop"]);
     assert!(!o.status.success() && String::from_utf8_lossy(&o.stderr).contains("\"required\" or \"off\""), "{}", text(&o));

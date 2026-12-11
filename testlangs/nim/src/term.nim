@@ -270,9 +270,9 @@ proc flush*(s: Screen, fd: cint): int =
       if not s.full and b == s.front[i]: continue
       if cy != y or cx != x:
         o.add "\e["
-        o.add $(y + 1)
+        o.addInt(y + 1)   # digits straight into the frame, no string
         o.add ';'
-        o.add $(x + 1)
+        o.addInt(x + 1)
         o.add 'H'
       if not haveSt or curSt != b.st:
         sgr(o, b.st)

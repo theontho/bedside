@@ -16,7 +16,7 @@ import argparse, csv, os, re, subprocess, sys, time
 
 LINUX = sys.platform.startswith("linux")
 TICK = os.sysconf("SC_CLK_TCK") if LINUX else 100
-IMPL_RE = re.compile(r"vitals(?:-(zig|rs|c|cpp|odin|go|swift|nim|objc|ts))?$")
+IMPL_RE = re.compile(r"vitals(?:-(zig|rs|c|cpp|odin|go|swift|nim|objc|ts|cs|kt|lisp))?$")
 
 
 def impl_of(args):
@@ -32,6 +32,10 @@ def impl_of(args):
         return "ts"
     if first.lower().startswith("python") and "vitals_py" in args:
         return "py"
+    if first == "java" and "vitals-ktjvm" in args:
+        return "ktjvm"
+    if first == "java" and "vitals-java" in args:
+        return "java"
     return None
 
 

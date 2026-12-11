@@ -505,17 +505,14 @@ pub fn local_tm(t: i64) -> Tm {
     // SAFETY: zeroed tm is a valid value; localtime_r only writes into it.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     #[cfg(unix)]
-    unsafe { libc::localtime_r(&tt, &mut tm) };
+    unsafe {
+        libc::localtime_r(&tt, &mut tm)
+    };
     #[cfg(windows)]
-    unsafe { libc::localtime_s(&mut tm, &tt) };
-    Tm {
-        year: tm.tm_year + 1900,
-        mon: (tm.tm_mon + 1) as u32,
-        mday: tm.tm_mday as u32,
-        hour: tm.tm_hour as u32,
-        min: tm.tm_min as u32,
-        sec: tm.tm_sec as u32,
-    }
+    unsafe {
+        libc::localtime_s(&mut tm, &tt)
+    };
+    Tm { year: tm.tm_year + 1900, mon: (tm.tm_mon + 1) as u32, mday: tm.tm_mday as u32, hour: tm.tm_hour as u32, min: tm.tm_min as u32, sec: tm.tm_sec as u32 }
 }
 
 /// "2026-12-06 14:05" in local time.
@@ -800,4 +797,3 @@ mod tests {
         assert!(parse_time("2026-12-01 08:00", 0).is_some());
     }
 }
-

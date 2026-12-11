@@ -11,7 +11,8 @@ standard archive). For first-frame: first paint and full frame medians.
 import csv, json, statistics, sys
 ROWS = 77159
 names = {"zig": "Zig", "rs": "Rust", "c": "C", "cpp": "C++", "odin": "Odin", "go": "Go", "nim": "Nim",
-         "swift": "Swift", "objc": "Objective-C", "py": "Python", "ts": "TypeScript"}
+         "swift": "Swift", "objc": "Objective-C", "py": "Python", "ts": "TypeScript", "java": "Java",
+         "cs": "C#", "kt": "Kotlin/Native", "ktjvm": "Kotlin/JVM", "lisp": "Common Lisp"}
 out = sys.argv[1]
 data = {}
 for a in sys.argv[2:]:
@@ -61,8 +62,15 @@ def cell(h, i, t, rate=False, mbs=False):
 tests = [("first-paint", "first paint"), ("full-frame", "full frame"), ("dump", "--dump"),
          ("export-1d", "export 1d"), ("export-1d", "export 1d MB/s"), ("export-7d", "export 7d"), ("summary-1d", "summary 1d"),
          ("summary-7d", "summary 7d"), ("import", "import (ms)"), ("import", "import rows/s")]
+def runs(h):
+    ns = sorted({r["n"] + r["failed"] for k, r in idx.items() if k[0] == h and k[2] != "import"})
+    ni = sorted({r["n"] + r["failed"] for k, r in idx.items() if k[0] == h and k[2] == "import"})
+    s = "median of " + "/".join(map(str, ns))
+    if ni and ni != ns:
+        s += "; import median of " + "/".join(map(str, ni))
+    return s
 for h in hosts:
-    print(f"\n**{label[h]}** (median of 5, ms)\n")
+    print(f"\n**{label[h]}** ({runs(h)}, ms)\n")
     print("| port | " + " | ".join(t[1] for t in tests) + " |")
     print("|---|" + "---|" * len(tests))
     for i in names:

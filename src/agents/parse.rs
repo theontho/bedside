@@ -17,17 +17,35 @@ pub enum Kind {
     Copilot = 3,
     Agy = 4,
     OpenCode = 5,
+    Grok = 6,
 }
 
-pub const KINDS: [Kind; 6] = [Kind::Claude, Kind::Codex, Kind::Pi, Kind::Copilot, Kind::Agy, Kind::OpenCode];
+pub const KINDS: [Kind; 7] = [Kind::Claude, Kind::Codex, Kind::Pi, Kind::Copilot, Kind::Agy, Kind::OpenCode, Kind::Grok];
 pub const NKINDS: usize = KINDS.len();
 
 impl Kind {
     pub fn name(self) -> &'static str {
-        ["claude", "codex", "pi", "copilot", "agy", "opencode"][self as usize]
+        ["claude", "codex", "pi", "copilot", "agy", "opencode", "grok"][self as usize]
     }
     pub fn from_name(s: &str) -> Option<Kind> {
         KINDS.iter().copied().find(|k| k.name() == s)
+    }
+}
+
+/// Tokens by the kinds a token rate can count: input (fresh input and
+/// cache writes), cached input (cache reads), output.
+pub type Tk = [u64; 3];
+
+/// Tokens of `t` that a rate counts: `skip` is the `g` request's flags,
+/// whose `proto::AGENTS_SKIP_*` bits leave a kind out.
+pub fn counted(t: &Tk, skip: u8) -> u64 {
+    use crate::proto::{AGENTS_SKIP_CACHED, AGENTS_SKIP_INPUT, AGENTS_SKIP_OUTPUT};
+    [(AGENTS_SKIP_INPUT, t[0]), (AGENTS_SKIP_CACHED, t[1]), (AGENTS_SKIP_OUTPUT, t[2])].iter().filter(|(b, _)| skip & b == 0).map(|(_, v)| v).sum()
+}
+
+pub fn tk_add(a: &mut Tk, b: &Tk) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += y;
     }
 }
 
@@ -47,6 +65,10 @@ pub struct Usage {
 impl Usage {
     pub fn tokens(&self) -> u64 {
         self.inp + self.out + self.cache_r + self.cache_w
+    }
+    /// The three kinds a rate can count (`Tk`).
+    pub fn tk(&self) -> Tk {
+        [self.inp + self.cache_w, self.cache_r, self.out]
     }
     pub fn add(&mut self, o: &Usage) {
         self.inp += o.inp;
@@ -147,6 +169,8 @@ pub fn get_of(list: &[(String, f64)], model: &str) -> f64 {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Seen {
     pub keys: std::collections::HashMap<u64, i64>,
+    /// keys added since the seen file was last written (appended to it)
+    pub fresh: Vec<(u64, i64)>,
 }
 
 /// How long a response key is remembered.
@@ -163,12 +187,16 @@ impl Seen {
             std::collections::hash_map::Entry::Occupied(_) => false,
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(ts);
+                self.fresh.push((Self::hash(key), ts));
                 true
             }
         }
     }
-    pub fn prune(&mut self, before: i64) {
+    /// Forget keys older than `before`; true when some were.
+    pub fn prune(&mut self, before: i64) -> bool {
+        let n = self.keys.len();
         self.keys.retain(|_, ts| *ts >= before);
+        self.keys.len() != n
     }
 }
 
@@ -313,6 +341,7 @@ pub fn parse_line(kind: Kind, line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: 
         Kind::Pi => pi(line, ctx, out),
         Kind::Copilot => copilot(line, ctx, out),
         Kind::Agy => agy(line, ctx, out),
+        Kind::Grok => grok(line, ctx),
         Kind::OpenCode => {}
     }
 }
@@ -459,7 +488,13 @@ fn claude_meta(v: &Value, ctx: &mut Ctx) {
                 let n = |k: &str| num(mu, &[k]);
                 // older lines have no 5m/1h split: their cost stands as logged
                 let t = mu.get("cacheCreationEphemeral1hInputTokens").map(|_| {
-                    [n("inputTokens"), n("outputTokens"), n("cacheReadInputTokens"), n("cacheCreationEphemeral5mInputTokens"), n("cacheCreationEphemeral1hInputTokens")]
+                    [
+                        n("inputTokens"),
+                        n("outputTokens"),
+                        n("cacheReadInputTokens"),
+                        n("cacheCreationEphemeral5mInputTokens"),
+                        n("cacheCreationEphemeral1hInputTokens"),
+                    ]
                 });
                 logged.push((model.clone(), prices::check_logged(model, t, n("webSearchRequests"), cost)));
             }
@@ -612,16 +647,20 @@ fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
             }
             let (cr, cw) = (num(u, &["cacheReadTokens"]), num(u, &["cacheWriteTokens"]));
             // inputTokens includes the cached and cache-written part
-            let us = Usage {
+            let mut us = Usage {
                 inp: num(u, &["inputTokens"]).saturating_sub(cr).saturating_sub(cw),
                 out: num(u, &["outputTokens"]),
                 cache_r: cr,
                 cache_w: cw,
                 reason: num(u, &["reasoningTokens"]),
-                cost: None,
+                // what the call cost in AI credits, in billionths
+                cost: at(u, &["copilotUsage", "totalNanoAiu"]).and_then(Value::as_f64).map(|n| n / 1e9 * prices::copilot_usd_per_credit()),
             };
             let ts = time_of(v.get("timestamp")).unwrap_or(0);
             let model = text(u, &["model"]).to_string();
+            if us.cost.is_none() {
+                us.cost = prices::estimate(&model, &us, 0, false);
+            }
             push(ctx, out, ts, &model, us);
         }
         _ => {}
@@ -646,7 +685,7 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         }
         ctx.seq = step;
     }
-    let us = Usage {
+    let mut us = Usage {
         inp: num(&v, &["input_tokens"]),
         out: num(&v, &["output_tokens"]),
         cache_r: num(&v, &["cache_read_tokens"]),
@@ -655,8 +694,55 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         cost: None,
     };
     let model = text(&v, &["model"]).to_string();
+    us.cost = prices::estimate(&model, &us, 0, false);
     let ts = time_of(v.get("created_at")).unwrap_or(0);
     push(ctx, out, ts, &model, us);
+}
+
+/// Grok Build: `~/.grok/sessions/<cwd, percent-encoded>/<session>/`.
+/// `events.jsonl` (tailed here) gives the session, model and whether a turn
+/// is in progress; the tokens are in `usage.json` next to it, a document
+/// rewritten after each turn (`grok_usage`).
+fn grok(line: &[u8], ctx: &mut Ctx) {
+    if !has(line, b"\"turn_started\"") && !has(line, b"\"turn_ended\"") {
+        return;
+    }
+    let Some(v) = parse(line) else { return };
+    match text(&v, &["type"]) {
+        "turn_started" => {
+            ctx.turn_open = true;
+            set_if(&mut ctx.session, text(&v, &["session_id"]));
+            set_if(&mut ctx.model, text(&v, &["model_id"]));
+        }
+        "turn_ended" => ctx.turn_open = false,
+        _ => {}
+    }
+}
+
+/// Grok's `usage.json`: one event per turn not counted yet (`ctx.seq` is
+/// the last turn number counted), at the turn's end. `inputTokens`
+/// includes the cached part, `outputTokens` the reasoning; the cost is in
+/// ticks of 1e-10 USD.
+pub fn grok_usage(text_: &str, ctx: &mut Ctx, out: &mut Found) {
+    let Ok(v) = json::parse(text_) else { return };
+    set_if(&mut ctx.session, text(&v, &["sessionId"]));
+    let Some(turns) = v.get("turns").and_then(Value::as_arr) else { return };
+    let mut list: Vec<(i64, &Value)> = turns.iter().filter_map(|t| t.num_of("turnNumber").map(|n| (n as i64, t))).filter(|(n, _)| *n > ctx.seq).collect();
+    list.sort_by_key(|(n, _)| *n);
+    for (n, t) in list {
+        ctx.seq = n;
+        let cached = num(t, &["cachedReadTokens"]);
+        let us = Usage {
+            inp: num(t, &["inputTokens"]).saturating_sub(cached),
+            out: num(t, &["outputTokens"]),
+            cache_r: cached,
+            cache_w: num(t, &["cacheCreationTokens"]),
+            reason: num(t, &["reasoningTokens"]),
+            cost: t.num_of("costUsdTicks").map(|x| x / 1e10),
+        };
+        let model = text(t, &["primaryModelId"]).to_string();
+        push(ctx, out, time_of(t.get("endedAt")).unwrap_or(0), &model, us);
+    }
 }
 
 // ---------------------------------------------------------------- persistence
@@ -675,10 +761,9 @@ pub fn write_ctx_json(c: &Ctx, s: &mut String) {
     s.push_str(",\"title\":");
     json::write_str(s, &c.title);
     let _ = write!(s, ",\"sub\":{},\"seq\":{},\"first\":{},\"last\":{},\"ids\":[", c.sub, c.seq, c.first_ts, c.last_ts);
-    for (i, k) in c.last_ids.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
+    // only the last: a response's repeated lines are consecutive, and the
+    // seen keys catch the rest (each id is ~110 bytes, in every log's line)
+    if let Some(k) = c.last_ids.last() {
         json::write_str(s, k);
     }
     let u = &c.sum;
@@ -787,7 +872,9 @@ mod tests {
         let result = r#"{"parentUuid":"a","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}"#;
         let done = r#"{"type":"assistant","sessionId":"s","requestId":"r2","message":{"id":"m2","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}}"#;
         let stop = r#"{"parentUuid":"b","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#;
-        for (lines, open) in [(vec![user], true), (vec![user, tool], true), (vec![user, tool, result], true), (vec![user, tool, result, done], false), (vec![user, stop], false)] {
+        for (lines, open) in
+            [(vec![user], true), (vec![user, tool], true), (vec![user, tool, result], true), (vec![user, tool, result, done], false), (vec![user, stop], false)]
+        {
             let (ctx, _) = run(Kind::Claude, &lines);
             assert_eq!(ctx.turn_open, open, "{lines:?}");
         }
@@ -899,19 +986,35 @@ mod tests {
         assert_eq!((ctx.session.as_str(), ctx.cwd.as_str()), ("p-1", "/home/u/p"));
 
         let rec = |seq: u32| {
-            format!(r#"{{"type":"session.usage_record","timestamp":"2026-12-08T10:00:00Z","data":{{"usage":{{"model":"m-x","inputTokens":1000,"outputTokens":10,"cacheReadTokens":600,"cacheWriteTokens":300,"reasoningTokens":4,"cost":1.0,"accounting":{{"sequence":{seq}}}}}}}}}"#)
+            format!(
+                r#"{{"type":"session.usage_record","timestamp":"2026-12-08T10:00:00Z","data":{{"usage":{{"model":"m-x","inputTokens":1000,"outputTokens":10,"cacheReadTokens":600,"cacheWriteTokens":300,"reasoningTokens":4,"cost":1.0,"accounting":{{"sequence":{seq}}}}}}}}}"#
+            )
         };
         let (ctx, f) = run(
             Kind::Copilot,
-            &[r#"{"type":"session.start","data":{"sessionId":"c-1","context":{"cwd":"/home/u/c","branch":"dev"}},"timestamp":"2026-12-08T09:00:00Z"}"#, &rec(1), &rec(1), &rec(2)],
+            &[
+                r#"{"type":"session.start","data":{"sessionId":"c-1","context":{"cwd":"/home/u/c","branch":"dev"}},"timestamp":"2026-12-08T09:00:00Z"}"#,
+                &rec(1),
+                &rec(1),
+                &rec(2),
+            ],
         );
         assert_eq!(f.events.len(), 2, "sequence dedupes");
         assert_eq!((f.events[0].usage.inp, f.events[0].usage.cache_r, f.events[0].usage.cache_w), (100, 600, 300));
-        assert_eq!(f.events[0].usage.cost, None);
+        assert_eq!(f.events[0].usage.cost, None, "no credits recorded: cost unknown");
         assert_eq!(ctx.cwd, "/home/u/c");
+        // copilotUsage.totalNanoAiu: billionths of an AI credit, $0.01 each
+        let priced = rec(3).replace(r#""cost":1.0"#, r#""copilotUsage":{"totalNanoAiu":3854320000},"cost":1.0"#);
+        let (_, f) = run(Kind::Copilot, &[&priced]);
+        assert!((f.events[0].usage.cost.unwrap() - 0.0385432).abs() < 1e-12);
 
-        let step = |i: u32| format!(r#"{{"step_index":{i},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-08T10:00:00Z","model":"g-1","input_tokens":50,"cache_read_tokens":70,"output_tokens":9,"tool_calls":[]}}"#);
-        let (_, f) = run(Kind::Agy, &[&step(1), r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","input_tokens":5}"#, &step(3), &step(3), &step(2)]);
+        let step = |i: u32| {
+            format!(
+                r#"{{"step_index":{i},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-08T10:00:00Z","model":"g-1","input_tokens":50,"cache_read_tokens":70,"output_tokens":9,"tool_calls":[]}}"#
+            )
+        };
+        let (_, f) =
+            run(Kind::Agy, &[&step(1), r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","input_tokens":5}"#, &step(3), &step(3), &step(2)]);
         assert_eq!(f.events.len(), 2, "step_index dedupes and orders");
         assert_eq!(f.events[0].usage.tokens(), 129);
     }
@@ -954,7 +1057,9 @@ mod tests {
     #[test]
     fn claude_seen_cost_state_and_derived_from() {
         let resp = |sess: &str, id: &str| {
-            format!(r#"{{"type":"assistant","sessionId":"{sess}","isSidechain":false,"timestamp":"2026-12-08T10:00:00Z","requestId":"r{id}","message":{{"id":"m{id}","model":"claude-sonnet-5-5","usage":{{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"server_tool_use":{{"web_search_requests":2}},"inference_geo":"us"}}}}}}"#)
+            format!(
+                r#"{{"type":"assistant","sessionId":"{sess}","isSidechain":false,"timestamp":"2026-12-08T10:00:00Z","requestId":"r{id}","message":{{"id":"m{id}","model":"claude-sonnet-5-5","usage":{{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"server_tool_use":{{"web_search_requests":2}},"inference_geo":"us"}}}}}}"#
+            )
         };
         let mut seen = Seen::default();
         let (ctx, f) = run_seen(Kind::Claude, &[&resp("a", "1")], &mut seen);
@@ -966,7 +1071,9 @@ mod tests {
         assert_eq!(seen.keys.len(), 2);
 
         let cs = |sess: &str, split: &str, unknown: bool| {
-            format!(r#"{{"type":"cost-state","sessionId":"{sess}","totalCostUSD":9,"modelUsage":{{"claude-opus-5-5":{{"inputTokens":0,"outputTokens":0,"cacheReadInputTokens":0,"cacheCreationInputTokens":1000000{split},"webSearchRequests":0,"costUSD":8}},"x-model":{{"costUSD":1}}}},"hasUnknownModelCost":{unknown}}}"#)
+            format!(
+                r#"{{"type":"cost-state","sessionId":"{sess}","totalCostUSD":9,"modelUsage":{{"claude-opus-5-5":{{"inputTokens":0,"outputTokens":0,"cacheReadInputTokens":0,"cacheCreationInputTokens":1000000{split},"webSearchRequests":0,"costUSD":8}},"x-model":{{"costUSD":1}}}},"hasUnknownModelCost":{unknown}}}"#
+            )
         };
         let split = r#","cacheCreationEphemeral5mInputTokens":1000000,"cacheCreationEphemeral1hInputTokens":0"#;
         let (ctx, _) = run(Kind::Claude, &[&resp("a", "1"), &cs("a", "", false)]);
@@ -975,11 +1082,16 @@ mod tests {
         // 1M 5-minute writes cost $5 on opus 5.5: a log that says $8 is held to $5.10
         let (ctx, _) = run(Kind::Claude, &[&resp("a", "1"), &cs("a", split, false)]);
         assert!((ctx.logged[0].1 - 5.1).abs() < 1e-9);
-        for (lines, why) in [(vec![resp("a", "1"), cs("other", "", false)], "another session"), (vec![resp("a", "1"), cs("a", "", true)], "unknown model cost")] {
+        for (lines, why) in [(vec![resp("a", "1"), cs("other", "", false)], "another session"), (vec![resp("a", "1"), cs("a", "", true)], "unknown model cost")]
+        {
             let l: Vec<&str> = lines.iter().map(String::as_str).collect();
             assert!(!run(Kind::Claude, &l).0.pending, "{why}");
         }
-        let derived = |via: &str| format!(r#"{{"type":"derived-from","v":1,"sessionId":"a","sessions":[{{"type":"claude_code_session","id":"p","via":"{via}"}},{{"type":"claude_code_session","id":"a","via":"compact"}}]}}"#);
+        let derived = |via: &str| {
+            format!(
+                r#"{{"type":"derived-from","v":1,"sessionId":"a","sessions":[{{"type":"claude_code_session","id":"p","via":"{via}"}},{{"type":"claude_code_session","id":"a","via":"compact"}}]}}"#
+            )
+        };
         for (via, foreign) in [("background", true), ("clear", false), ("subprocess", false)] {
             assert_eq!(run(Kind::Claude, &[&derived(via)]).0.foreign, foreign, "{via}");
         }

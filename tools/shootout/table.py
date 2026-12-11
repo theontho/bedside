@@ -12,7 +12,8 @@ child = "--child" in sys.argv
 rows = list(csv.DictReader(open(path)))
 hosts = [h for h in ("mac", "gpu-box", "nas") if any(r["host"] == h for r in rows)]
 names = {"zig": "Zig", "rs": "Rust", "c": "C", "cpp": "C++", "odin": "Odin", "go": "Go", "nim": "Nim",
-         "swift": "Swift", "objc": "Objective-C", "py": "Python", "ts": "TypeScript"}
+         "swift": "Swift", "objc": "Objective-C", "py": "Python", "ts": "TypeScript", "java": "Java",
+         "cs": "C#", "kt": "Kotlin/Native", "ktjvm": "Kotlin/JVM", "lisp": "Common Lisp"}
 d = {(r["host"], r["impl"], r["role"]): r for r in rows}
 label = {"mac": "Mac (M1 Pro)", "gpu-box": "gpu-box", "nas": "nas"}
 print("| port | " + " | ".join(f"{label[h]}: CPU % | {label[h]}: RSS MB mean / max" for h in hosts) + " |")

@@ -304,7 +304,7 @@ func parseSince(arg, def string) (int64, error) {
 
 func jsonNum(out *sys.Out, v float64, ok bool) {
 	if ok && !isInfNaN(v) {
-		out.Write(sys.ZF(v, 3))
+		out.ZF(v, 3)
 	} else {
 		out.Write("null")
 	}

@@ -24,7 +24,8 @@ with open(out, "w", newline="") as f:
 d = collections.defaultdict(list)
 for r in rows:
     d[(r["port"], r["host"], r["kind"])].append(float(r["seconds"]))
-order = ["zig", "zig-warm", "rs", "c", "cpp", "odin", "go", "nim", "swift", "objc", "ts", "py"]
+order = ["zig", "zig-warm", "rs", "c", "cpp", "odin", "go", "nim", "swift", "objc", "ts", "py",
+         "java", "cs", "kt", "ktjvm", "lisp"]
 hosts = ["mac", "gpu-box"]
 
 

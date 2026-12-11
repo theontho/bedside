@@ -14,16 +14,29 @@ import (
 // dropped. bits is 64 or 32 (f32 values are formatted through their own
 // shortest form, as Zig does).
 func shortest(v float64, bits int) (uint64, int) {
-	s := strconv.FormatFloat(math.Abs(v), 'e', -1, bits) // "d.ddde±XX"
-	ePos := strings.IndexByte(s, 'e')
-	exp, _ := strconv.Atoi(s[ePos+1:])
-	var m uint64
+	var sb [32]byte
+	s := strconv.AppendFloat(sb[:0], math.Abs(v), 'e', -1, bits) // "d.ddde±XX"
+	m := uint64(0)
 	nd := 0
-	for i := 0; i < ePos; i++ {
+	i := 0
+	for ; i < len(s) && s[i] != 'e'; i++ {
 		if c := s[i]; c >= '0' && c <= '9' {
 			m = m*10 + uint64(c-'0')
 			nd++
 		}
+	}
+	exp := 0
+	neg := false
+	i++ // 'e'
+	if i < len(s) && (s[i] == '+' || s[i] == '-') {
+		neg = s[i] == '-'
+		i++
+	}
+	for ; i < len(s); i++ {
+		exp = exp*10 + int(s[i]-'0')
+	}
+	if neg {
+		exp = -exp
 	}
 	for m != 0 && m%10 == 0 {
 		m /= 10
@@ -57,25 +70,59 @@ func pow10ish(n uint64) bool {
 // ZF formats v the way Zig's `{d}` (prec < 0) or `{d:.N}` (prec = N) does:
 // the shortest round-trip digits in plain decimal notation, and for a fixed
 // precision those shortest digits rounded half up.
-func ZF(v float64, prec int) string { return zfmt(v, prec, 64) }
+func ZF(v float64, prec int) string {
+	var b [64]byte
+	return string(appendZF(b[:0], v, prec, 64))
+}
 
 // ZF32 is ZF for a value that Zig holds as an f32.
-func ZF32(v float32, prec int) string { return zfmt(float64(v), prec, 32) }
+func ZF32(v float32, prec int) string {
+	var b [64]byte
+	return string(appendZF(b[:0], float64(v), prec, 32))
+}
 
-func zfmt(v float64, prec, bits int) string {
+// AppendZF appends ZF(v, prec) to dst without allocating.
+func AppendZF(dst []byte, v float64, prec int) []byte { return appendZF(dst, v, prec, 64) }
+
+// AppendZF32 appends ZF32(v, prec) to dst without allocating.
+func AppendZF32(dst []byte, v float32, prec int) []byte {
+	return appendZF(dst, float64(v), prec, 32)
+}
+
+func appendZF(dst []byte, v float64, prec, bits int) []byte {
 	if math.IsNaN(v) {
 		if math.Signbit(v) {
-			return "-nan"
+			return append(dst, "-nan"...)
 		}
-		return "nan"
+		return append(dst, "nan"...)
 	}
 	if math.IsInf(v, 0) {
 		if v < 0 {
-			return "-inf"
+			return append(dst, "-inf"...)
 		}
-		return "inf"
+		return append(dst, "inf"...)
 	}
 	neg := math.Signbit(v)
+	if neg {
+		dst = append(dst, '-')
+	}
+	// integer fast path: a whole number below 2^53 (2^24 for an f32) is its
+	// own shortest form, and no precision rounds it
+	a := math.Abs(v)
+	lim := 0x1p53
+	if bits == 32 {
+		lim = 0x1p24
+	}
+	if a < lim && a == math.Trunc(a) {
+		dst = strconv.AppendUint(dst, uint64(a), 10)
+		if prec > 0 {
+			dst = append(dst, '.')
+			for i := 0; i < prec; i++ {
+				dst = append(dst, '0')
+			}
+		}
+		return dst
+	}
 	m, e := shortest(v, bits)
 	olen := decLen(m)
 	if prec >= 0 {
@@ -104,60 +151,56 @@ func zfmt(v float64, prec, bits int) string {
 		}
 		olen = decLen(m)
 	}
-	digits := strconv.FormatUint(m, 10)
-	var b strings.Builder
-	if neg {
-		b.WriteByte('-')
-	}
+	var db [24]byte
+	digits := strconv.AppendUint(db[:0], m, 10)
 	dp := e + olen
 	switch {
 	case dp <= 0:
-		b.WriteString("0.")
-		dpi := b.Len()
-		for i := 0; i < -dp; i++ {
-			b.WriteByte('0')
-		}
-		b.WriteString(digits[:olen])
-		if prec >= 0 {
-			s := b.String()
-			for i := len(s) - dpi; i < prec; i++ {
-				s += "0"
-			}
-			end := dpi + prec
-			if prec == 0 {
-				end--
-			}
-			return s[:end]
-		}
+		dst = append(dst, '0')
+		return appendFrac(dst, -dp, digits[:olen], prec)
 	case dp >= olen:
-		b.WriteString(digits[:olen])
+		dst = append(dst, digits[:olen]...)
 		for i := olen; i < dp; i++ {
-			b.WriteByte('0')
+			dst = append(dst, '0')
 		}
 		if prec > 0 {
-			b.WriteByte('.')
+			dst = append(dst, '.')
 			for i := 0; i < prec; i++ {
-				b.WriteByte('0')
+				dst = append(dst, '0')
 			}
 		}
+		return dst
 	default:
-		b.WriteString(digits[:dp])
-		b.WriteByte('.')
-		dpi := b.Len()
-		b.WriteString(digits[dp:olen])
-		if prec >= 0 {
-			s := b.String()
-			for i := olen - dp; i < prec; i++ {
-				s += "0"
-			}
-			end := dpi + prec
-			if prec == 0 {
-				end--
-			}
-			return s[:end]
-		}
+		dst = append(dst, digits[:dp]...)
+		return appendFrac(dst, 0, digits[dp:olen], prec)
 	}
-	return b.String()
+}
+
+// appendFrac appends the fraction: lead zeros, then digits; for prec >= 0
+// cut or zero-padded to prec digits (no point at all for prec 0).
+func appendFrac(dst []byte, lead int, digits []byte, prec int) []byte {
+	if prec == 0 {
+		return dst
+	}
+	dst = append(dst, '.')
+	n := lead + len(digits)
+	if prec < 0 || prec >= n {
+		for i := 0; i < lead; i++ {
+			dst = append(dst, '0')
+		}
+		dst = append(dst, digits...)
+		for i := n; i < prec; i++ {
+			dst = append(dst, '0')
+		}
+		return dst
+	}
+	for i := 0; i < min(lead, prec); i++ {
+		dst = append(dst, '0')
+	}
+	if prec > lead {
+		dst = append(dst, digits[:prec-lead]...)
+	}
+	return dst
 }
 
 // PadL left-aligns s in a field of w bytes (Zig `{s:<w}`; Zig counts bytes).

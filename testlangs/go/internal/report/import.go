@@ -7,6 +7,7 @@ package report
 // (and 15m) buckets; hours vitals already has are skipped.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
@@ -68,56 +69,116 @@ func specScale(spec string) uint32 {
 	return max(1, uint32(v)) // "x/0" would write chunks with scale 0
 }
 
-// zigInt parses like Zig's std.fmt.parseInt(i64, s, 10), with its error names.
-func zigInt(s string) (int64, error) {
-	v, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		if errors.Is(err, strconv.ErrRange) {
-			return 0, errOverflow
-		}
+// zigInt parses like strconv.ParseInt(s, 10, 64), in place and with the
+// same errors (named as Zig's): a value out of range is Overflow, anything
+// else that is not [+-]digits is InvalidCharacter. As ParseUint, overflow
+// past 2^64 is reported at the digit where it happens.
+func zigInt(s []byte) (int64, error) {
+	if len(s) == 0 {
 		return 0, errInvalidCharacter
 	}
-	return v, nil
+	neg := false
+	if s[0] == '+' || s[0] == '-' {
+		neg = s[0] == '-'
+		s = s[1:]
+		if len(s) == 0 {
+			return 0, errInvalidCharacter
+		}
+	}
+	const cutoff = math.MaxUint64/10 + 1
+	var n uint64
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return 0, errInvalidCharacter
+		}
+		if n >= cutoff {
+			return 0, errOverflow
+		}
+		n *= 10
+		n1 := n + uint64(c-'0')
+		if n1 < n {
+			return 0, errOverflow
+		}
+		n = n1
+	}
+	if neg {
+		if n > 1<<63 {
+			return 0, errOverflow
+		}
+		return -int64(n), nil
+	}
+	if n >= 1<<63 {
+		return 0, errOverflow
+	}
+	return int64(n), nil
 }
 
-// parseTable parses decompressed .htz text or live .csv text.
-func parseTable(text string, archive bool) (*table, error) {
-	t := &table{}
-	lines := strings.Split(text, "\n")
-	var cur *segment
-	li := 0
-	next := func() (string, bool) {
-		if li >= len(lines) {
-			return "", false
-		}
-		li++
-		return lines[li-1], true
+// lineIter walks text line by line ('\n'-separated, as strings.Split: a
+// final empty piece after a trailing newline included) without copying.
+type lineIter struct {
+	text []byte
+	pos  int
+	done bool
+}
+
+func (it *lineIter) next() ([]byte, bool) {
+	if it.done {
+		return nil, false
 	}
+	rest := it.text[it.pos:]
+	if i := bytes.IndexByte(rest, '\n'); i >= 0 {
+		it.pos += i + 1
+		return rest[:i], true
+	}
+	it.done = true
+	return rest, true
+}
+
+// nextField cuts the next ','-separated field off *s; ok is false once the
+// last field was taken (as strings.Split, "" is one empty field).
+func nextField(s *[]byte, more *bool) []byte {
+	if i := bytes.IndexByte(*s, ','); i >= 0 {
+		f := (*s)[:i]
+		*s = (*s)[i+1:]
+		return f
+	}
+	f := *s
+	*s = nil
+	*more = false
+	return f
+}
+
+// parseTable parses decompressed .htz text or live .csv text in place.
+func parseTable(text []byte, archive bool) (*table, error) {
+	t := &table{}
+	lines := lineIter{text: text}
+	var cur *segment
+	var vals [512]int64
 	for {
-		line, ok := next()
+		line, ok := lines.next()
 		if !ok {
 			break
 		}
-		if line == "" {
+		if len(line) == 0 {
 			continue
 		}
 		if line[0] == '#' {
-			if strings.HasPrefix(line, "#ht1") {
-				for _, w := range strings.Split(line, " ") {
-					if strings.HasPrefix(w, "host=") {
-						t.host = w[5:]
+			if bytes.HasPrefix(line, []byte("#ht1")) {
+				for _, w := range bytes.Split(line, []byte(" ")) {
+					if bytes.HasPrefix(w, []byte("host=")) {
+						t.host = string(w[5:])
 					}
 				}
-			} else if strings.HasPrefix(line, "#cols ") {
-				specs := strings.Split(line[6:], ",")
+			} else if bytes.HasPrefix(line, []byte("#cols ")) {
+				specs := strings.Split(string(line[6:]), ",")
 				cur = &segment{specs: specs, cols: make([][]int64, len(specs))}
 				t.segments = append(t.segments, cur)
 				if archive {
-					rl, ok := next()
-					if !ok || !strings.HasPrefix(rl, "#rows ") {
+					rl, ok := lines.next()
+					if !ok || !bytes.HasPrefix(rl, []byte("#rows ")) {
 						return nil, errCorrupt
 					}
-					nr, err := strconv.ParseUint(strings.Trim(rl[6:], " \r"), 10, 64)
+					nr, err := strconv.ParseUint(string(bytes.Trim(rl[6:], " \r")), 10, 64)
 					if err != nil {
 						if errors.Is(err, strconv.ErrRange) {
 							return nil, errOverflow
@@ -130,18 +191,19 @@ func parseTable(text string, archive bool) (*table, error) {
 					}
 					nrows := int(nr)
 					for c := range cur.cols {
-						cl, ok := next()
+						cl, ok := lines.next()
 						if !ok {
 							return nil, errCorrupt
 						}
 						col := make([]int64, 0, nrows)
 						var prev int64
 						if nrows > 0 {
-							for _, field := range strings.Split(cl, ",") {
+							for more := true; more; {
+								field := nextField(&cl, &more)
 								if len(col) >= nrows {
 									return nil, errCorrupt
 								}
-								if field == "" {
+								if len(field) == 0 {
 									col = append(col, missing)
 									continue
 								}
@@ -170,25 +232,26 @@ func parseTable(text string, archive bool) (*table, error) {
 			continue
 		}
 		// live CSV row; a torn last line has the wrong field count
-		fields := strings.Split(line, ",")
-		if len(fields) > 512 || len(fields) != len(cur.specs) {
-			continue
-		}
-		vals := make([]int64, len(fields))
+		n := 0
 		bad := false
-		for i, f := range fields {
-			if f == "" {
-				vals[i] = missing
+		for more := true; more; n++ {
+			f := nextField(&line, &more)
+			if n >= len(vals) {
+				bad = true
+				break
+			}
+			if len(f) == 0 {
+				vals[n] = missing
 				continue
 			}
-			v, err := strconv.ParseInt(f, 10, 64)
+			v, err := zigInt(f)
 			if err != nil {
 				bad = true
 				break
 			}
-			vals[i] = v
+			vals[n] = v
 		}
-		if bad || vals[0] == missing {
+		if bad || n != len(cur.specs) || vals[0] == missing {
 			continue
 		}
 		for i := range cur.cols {
@@ -364,7 +427,7 @@ func Import(cfg *config.Config, srcDir string) error {
 					continue
 				}
 			}
-			tb, err := parseTable(string(text), archive)
+			tb, err := parseTable(text, archive)
 			if err != nil {
 				out.Printf("%s: %s\n", path, errName(err))
 				continue
@@ -463,41 +526,10 @@ func importRaw(cfg *config.Config, scratch *codec.Scratch, t *table, now int64, 
 	if err := sys.Mkdirp(rawDir); err != nil {
 		return err
 	}
-	nowHour := now - store.FloorMod(now, 3600)
-	existing := append(store.ListChunks(rawDir), batch.PendingChunks(rawDir)...)
 	h := lo - store.FloorMod(lo, 3600)
 	for h <= hi {
-		if h+3600 > nowHour {
+		if h+3600 > now-store.FloorMod(now, 3600) {
 			break // never the current hour
-		}
-		// an hour no segment has rows in: jump to the next row's hour,
-		// counting the existing raw chunks in between as skipped (Zig walks
-		// every hour, which never ends for absurd time ranges)
-		nextRow := int64(math.MaxInt64)
-		for si, sg := range t.segments {
-			times := sg.cols[0]
-			r := cursor[si]
-			for r < len(times) && times[r] < h {
-				r++
-			}
-			cursor[si] = r
-			if r < len(times) {
-				nextRow = min(nextRow, times[r])
-			}
-		}
-		if nextRow >= h+3600 {
-			nh := nextRow - store.FloorMod(nextRow, 3600)
-			if nextRow == math.MaxInt64 || nh > hi {
-				nh = hi - store.FloorMod(hi, 3600) + 3600
-			}
-			end := min(nh, nowHour)
-			for _, s := range existing {
-				if s >= h && s < end && store.FloorMod(s, 3600) == 0 && s+3600 <= nowHour {
-					st.skipped++
-				}
-			}
-			h = nh
-			continue
 		}
 		exists := sys.Exists(batch.Path(rawDir, store.ChunkName(h)))
 		var raws []store.RawSeries
@@ -505,6 +537,9 @@ func importRaw(cfg *config.Config, scratch *codec.Scratch, t *table, now int64, 
 		for si, sg := range t.segments {
 			times := sg.cols[0]
 			r := cursor[si]
+			for r < len(times) && times[r] < h {
+				r++
+			}
 			first := r
 			for r < len(times) && times[r] < h+3600 {
 				r++

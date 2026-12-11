@@ -464,8 +464,10 @@ Proc_Prev :: struct {
 	energy:    Maybe(u64), // nJ
 	io_denied: bool,
 	// Linux: /proc/<pid>/stat kept open (pread is ~2.5x cheaper than
-	// openat + read + close); owned by whichever map holds the entry
+	// openat + read + close); owned by whichever map holds the entry.
+	// io_fd likewise for /proc/<pid>/io (see read_io)
 	stat_fd:   posix.FD,
+	io_fd:     posix.FD,
 }
 
 // ---------------------------------------------------------------- scan period
@@ -589,12 +591,17 @@ procs_init_at :: proc(s: ^Proc_Scanner, root: cstring) {
 @(private = "file")
 close_fds :: proc(s: ^Proc_Scanner, m: ^map[i32]Proc_Prev) {
 	for _, &v in m {
-		if v.stat_fd >= 0 {
-			posix.close(v.stat_fd)
-			v.stat_fd = -1
-			s.open_fds = max(s.open_fds - 1, 0)
-		}
+		drop_fd(s, &v.stat_fd)
+		drop_fd(s, &v.io_fd)
 	}
+}
+
+@(private = "file")
+drop_fd :: proc(s: ^Proc_Scanner, fd: ^posix.FD) {
+	if fd^ < 0 do return
+	posix.close(fd^)
+	fd^ = -1
+	s.open_fds = max(s.open_fds - 1, 0)
 }
 
 procs_destroy :: proc(s: ^Proc_Scanner) {
@@ -677,14 +684,69 @@ procs_scan :: proc(s: ^Proc_Scanner, now_ns: u64, cpu_w: Maybe(f64)) {
 	}
 }
 
+// "<a><b>" as a C string in pb (no allocation); "" when it does not fit.
 @(private = "file")
-read_at :: proc(dirfd: posix.FD, path: string, buf: []u8) -> ([]u8, bool) {
+proc_path :: proc(pb: []u8, a: string, b: string) -> cstring {
+	n := len(a) + len(b)
+	if n + 1 > len(pb) do return ""
+	copy(pb, a)
+	copy(pb[len(a):], b)
+	pb[n] = 0
+	return cstring(raw_data(pb))
+}
+
+// Read a file under /proc. once: files generated whole on each read (see
+// pread_once); cmdline is read from the process's memory and keeps pread_all.
+@(private = "file")
+read_at :: proc(dirfd: posix.FD, path: cstring, buf: []u8, once: bool) -> ([]u8, bool) {
 	if dirfd < 0 || len(path) == 0 do return nil, false
-	fd := posix.openat(dirfd, cz(path), {.CLOEXEC})
+	fd := posix.openat(dirfd, path, {.CLOEXEC})
 	if fd < 0 do return nil, false
 	defer posix.close(fd)
-	t, err := pread_all(fd, buf)
+	t: []u8
+	err: Error
+	if once do t, err = pread_once(fd, buf)
+	else do t, err = pread_all(fd, buf)
 	return t, err == .None
+}
+
+// /proc/<pid>/io through the fd kept for the same process (old), else a
+// fresh open. The fd is kept in keep (within the fd budget) only for a
+// process seen before that used CPU: a process's first read does not keep
+// one, so idle processes do not each pin an open file and its page-sized
+// kernel buffer. A kept fd that fails (the process changed its credentials)
+// is retried by a fresh open, as without kept fds.
+when IS_LINUX {
+	@(private = "file")
+	read_io :: proc(s: ^Proc_Scanner, old: ^Proc_Prev, name: string, keep: ^posix.FD, buf: []u8) -> ([]u8, bool) {
+		if old != nil && old.io_fd >= 0 {
+			fd := old.io_fd
+			old.io_fd = -1
+			if t, err := pread_once(fd, buf); err == .None {
+				keep^ = fd
+				return t, true
+			}
+			posix.close(fd)
+			s.open_fds = max(s.open_fds - 1, 0)
+		}
+		pb: [48]u8
+		z := proc_path(pb[:], name, "/io")
+		if len(z) == 0 do return nil, false
+		fd := posix.openat(s.proc_fd, z, {.CLOEXEC})
+		if fd < 0 do return nil, false
+		t, err := pread_once(fd, buf)
+		if err != .None {
+			posix.close(fd)
+			return nil, false
+		}
+		if old != nil && s.open_fds < s.fd_budget {
+			keep^ = fd
+			s.open_fds += 1
+		} else {
+			posix.close(fd)
+		}
+		return t, true
+	}
 }
 
 when IS_LINUX {
@@ -706,13 +768,16 @@ when IS_LINUX {
 			pid := i32(pid64)
 			// the stat fd kept from the last scan (a read fails once its
 			// process is gone, even if the pid was reused), else open it
+			// the previous reading; its fds move to the new one or stay for
+			// close_fds (a process that is gone)
+			oldp, has_old := &s.prev[pid]
 			fd: posix.FD = -1
 			text: []u8
 			have := false
-			if o, ok := &s.prev[pid]; ok && o.stat_fd >= 0 {
+			if o := oldp; has_old && o.stat_fd >= 0 {
 				fd = o.stat_fd
 				o.stat_fd = -1
-				t, err := pread_all(fd, buf[:])
+				t, err := pread_once(fd, buf[:])
 				if err == .None {
 					text = t
 					have = true
@@ -723,9 +788,12 @@ when IS_LINUX {
 				}
 			}
 			if !have {
-				fd = posix.openat(s.proc_fd, cz(tprintf("%s/stat", name)), {.CLOEXEC})
+				pb: [48]u8
+				z := proc_path(pb[:], name, "/stat")
+				if len(z) == 0 do continue
+				fd = posix.openat(s.proc_fd, z, {.CLOEXEC})
 				if fd < 0 do continue
-				t, err := pread_all(fd, buf[:])
+				t, err := pread_once(fd, buf[:])
 				if err == .None {
 					text = t
 					have = true
@@ -751,12 +819,14 @@ when IS_LINUX {
 				mem = st.rss_pages * s.page,
 			}
 			proc_set_name(&p, st.comm)
-			old, has_old := s.prev[pid]
+			old: Proc_Prev
+			if has_old do old = oldp^
 			same := has_old && old.start == st.start
 			np := Proc_Prev {
 				start   = st.start,
 				cpu     = st.ticks,
 				stat_fd = fd,
+				io_fd   = -1,
 			}
 			if same && dt > 0 {
 				dtk := sat_sub_u64(st.ticks, old.cpu)
@@ -765,19 +835,23 @@ when IS_LINUX {
 			}
 			// storage I/O: readable for our own processes only; a denied
 			// process is not retried. A process that used no CPU since the
-			// last scan (it cannot have issued I/O) keeps its counters.
+			// last scan (it cannot have issued I/O) keeps its counters. Its
+			// fd is kept like stat's (only for the same process: a reused
+			// pid opens afresh)
 			idle := same && st.ticks == old.cpu && !old.io_denied
 			if idle {
 				np.rd = old.rd
 				np.wr = old.wr
 				np.io_denied = old.io_denied
+				np.io_fd = old.io_fd
+				oldp.io_fd = -1
 				if dt > 0 && np.rd != nil {
 					p.rd = 0
 					p.wr = 0
 				}
 			} else if !(same && old.io_denied) {
 				ib: [512]u8
-				if io_text, ok := read_at(s.proc_fd, tprintf("%s/io", name), ib[:]); ok {
+				if io_text, ok := read_io(s, same ? oldp : nil, name, &np.io_fd, ib[:]); ok {
 					if io, okio := parse_proc_io(string(io_text)); okio {
 						np.rd = io[0]
 						np.wr = io[1]
@@ -848,6 +922,7 @@ when IS_MACOS {
 				wr      = ri.f[17],
 				energy  = energy,
 				stat_fd = -1,
+				io_fd   = -1,
 			}
 			if old, ok := s.prev[i32(pid)]; ok && old.start == np.start && dt > 0 {
 				p.cpu = f32(f64(sat_sub_u64(cpu_ns, old.cpu)) / 1e9 / dt * 100)
@@ -923,12 +998,13 @@ procs_write :: proc(s: ^Proc_Scanner, out: ^Buf, o: Procs_Opts) {
 		args := ""
 		when IS_LINUX {
 			sb: [2048]u8
-			if t, ok := read_at(s.proc_fd, tprintf("%d/status", p.pid), sb[:]); ok {
+			pb: [48]u8
+			if t, ok := read_at(s.proc_fd, proc_path(pb[:], tprintf("%d", p.pid), "/status"), sb[:], true); ok {
 				if uid, oku := parse_status_uid(string(t)); oku do user = user_name(s, uid)
 			}
 			if o.args {
 				cb: [512]u8
-				if t, ok := read_at(s.proc_fd, tprintf("%d/cmdline", p.pid), cb[:]); ok do args = proc_cmdline(t, ab[:])
+				if t, ok := read_at(s.proc_fd, proc_path(pb[:], tprintf("%d", p.pid), "/cmdline"), cb[:], false); ok do args = proc_cmdline(t, ab[:])
 			}
 		}
 		when IS_MACOS {

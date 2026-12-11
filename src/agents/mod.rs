@@ -22,7 +22,7 @@ pub mod tail;
 use crate::json;
 use crate::series::{Registry, Sample};
 use crate::sys;
-use parse::{Found, Kind, KINDS, Limit, NKINDS, Usage};
+use parse::{Found, KINDS, Kind, Limit, NKINDS, Usage};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -48,6 +48,10 @@ const OPEN_SECS: i64 = 1800;
 const LIVE_LAG_SECS: i64 = 600;
 const SAVE_SECS: i64 = 300;
 pub const STATE_FILE: &str = "state";
+/// Counted Claude responses (`K` lines), appended at each save and rewritten
+/// when old ones are forgotten (at most daily): the state file stays small
+/// and is not rewritten for them every few minutes.
+pub const SEEN_FILE: &str = "seen";
 
 /// The token series of one kind (and of the host totals): tokens per minute
 /// (scale 1) and the cost in USD per hour (scale 1000).
@@ -103,7 +107,49 @@ pub fn roots(o: &Opts) -> Vec<(Kind, PathBuf, &'static [&'static str])> {
         (Kind::Pi, h.join(".omp/agent/sessions"), &["*", "*", "*.jsonl"]),
         (Kind::Copilot, h.join(".copilot/session-state"), &["*", "events.jsonl"]),
         (Kind::Agy, h.join(".gemini/antigravity-cli/brain"), &["*", ".system_generated", "logs", "transcript_full.jsonl"]),
+        (Kind::Grok, h.join(".grok/sessions"), &["*", "*", "events.jsonl"]),
     ]
+}
+
+/// A Grok session's other files, read when its events log grew: new turns
+/// from `usage.json`, the working directory from the project folder's name
+/// (the path, percent-encoded) and the title from `summary.json`.
+fn grok_side_files(f: &mut Tail, found: &mut Found) {
+    let Some(dir) = f.path.parent() else { return };
+    if let Ok(t) = sys::read_file(dir.join("usage.json"), 16 << 20) {
+        parse::grok_usage(&String::from_utf8_lossy(&t), &mut f.ctx, found);
+    }
+    if f.ctx.cwd.is_empty()
+        && let Some(p) = dir.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned())
+    {
+        f.ctx.cwd = percent_decode(&p);
+    }
+    if f.ctx.title.is_empty()
+        && let Ok(t) = sys::read_file(dir.join("summary.json"), 1 << 20)
+        && let Ok(v) = json::parse(&String::from_utf8_lossy(&t))
+    {
+        f.ctx.title = sys::str_prefix(v.str_of("generated_title"), 200).to_string();
+    }
+}
+
+/// "%2Fhome%2Fx" -> "/home/x" (bytes that do not decode stay as they are).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(x) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16)
+        {
+            out.push(x);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// oh-my-pi keeps copies of other machines' sessions in
@@ -132,7 +178,7 @@ impl DayRow {
     }
 }
 
-type DayKey = (String, Kind, String, String);
+pub type DayKey = (String, Kind, String, String);
 
 #[derive(Default)]
 struct DirEnt {
@@ -152,6 +198,10 @@ struct Ids {
 pub struct Tracker {
     /// `agents-backfill`: every event accounted, kept here
     capture: Option<Vec<backfill::Captured>>,
+    /// the seen file holds every key but `seen.fresh` (else: rewrite it)
+    seen_written: bool,
+    /// last time old keys were forgotten
+    seen_pruned_t: i64,
     o: Opts,
     files: Vec<Tail>,
     index: HashMap<PathBuf, usize>,
@@ -173,7 +223,7 @@ pub struct Tracker {
     pub days: BTreeMap<DayKey, DayRow>,
     pub limits: Vec<(Kind, Limit)>,
     /// tokens per minute of the last hour, all kinds (minute, tokens)
-    spark: Vec<(i64, u64)>,
+    spark: Minutes,
     repos: HashMap<String, (String, String)>,
     /// `.git` lookups of the current pass or live request (see git_root_cached)
     git_dirs: GitDirs,
@@ -271,7 +321,16 @@ fn q(s: &str) -> String {
 }
 
 fn usage_json(o: &mut String, u: &Usage) {
-    let _ = write!(o, "\"in\":{},\"out\":{},\"cache_r\":{},\"cache_w\":{},\"reason\":{},\"tok\":{},\"cost\":", u.inp, u.out, u.cache_r, u.cache_w, u.reason, u.tokens());
+    let _ = write!(
+        o,
+        "\"in\":{},\"out\":{},\"cache_r\":{},\"cache_w\":{},\"reason\":{},\"tok\":{},\"cost\":",
+        u.inp,
+        u.out,
+        u.cache_r,
+        u.cache_w,
+        u.reason,
+        u.tokens()
+    );
     match u.cost {
         Some(c) => {
             let _ = write!(o, "{:.4}", c);
@@ -287,6 +346,8 @@ impl Tracker {
             o,
             files: Vec::new(),
             capture: None,
+            seen_written: false,
+            seen_pruned_t: 0,
             index: HashMap::new(),
             dirs: HashMap::new(),
             start_t: now,
@@ -608,7 +669,7 @@ impl Tracker {
             if f.kind == Some(Kind::OpenCode) {
                 continue;
             }
-            let hot =f.mtime >= t - HOT_SECS || f.off < f.size || f.skipping;
+            let hot = f.mtime >= t - HOT_SECS || f.off < f.size || f.skipping;
             if !hot && f.next_stat > t {
                 continue;
             }
@@ -637,6 +698,9 @@ impl Tracker {
                 self.bytes_read += nb;
                 if nb > 0 {
                     self.dirty = true;
+                    if kind == Kind::Grok {
+                        grok_side_files(&mut self.files[i], &mut found);
+                    }
                 }
             }
             self.account(i, kind, found, t);
@@ -706,7 +770,7 @@ impl Tracker {
             if let Some(c) = self.capture.as_mut() {
                 c.push(backfill::Captured { kind, ts, u: ev.usage, file: i, sub });
             }
-            let tok = ev.usage.tokens();
+            let tok = ev.usage.tk();
             if ts >= self.start_t - 1 && ts > t - LIVE_LAG_SECS {
                 self.acc[kind as usize].add(&ev.usage);
                 let f = &mut self.files[i];
@@ -715,15 +779,15 @@ impl Tracker {
                     f.recent.drain(..128);
                 }
                 match self.spark.last_mut() {
-                    Some((m, v)) if *m == t / 60 => *v += tok,
+                    Some((m, v)) if *m == t / 60 => parse::tk_add(v, &tok),
                     _ => self.spark.push((t / 60, tok)),
                 }
             }
-            if tok > 0 && ts > t - 3600 {
+            if tok.iter().any(|&x| x > 0) && ts > t - 3600 {
                 let m = ts.div_euclid(60);
                 let sp = &mut self.files[i].spark;
                 if let Some((_, v)) = sp.iter_mut().find(|(x, _)| *x == m) {
-                    *v += tok;
+                    parse::tk_add(v, &tok);
                 } else {
                     sp.push((m, tok));
                 }
@@ -878,14 +942,17 @@ impl Tracker {
     /// table from that time. `details`: session ids, paths, branches and
     /// titles are included (the Unix socket, or `agent_details = "all"`).
     pub fn write_json(&mut self, out: &mut String, now: i64, since: i64, details: bool) {
-        self.write_json_with_jobs(out, now, since, details, &[]);
+        self.write_json_with_jobs(out, now, since, details, &[], 0);
     }
 
     /// Same as `write_json`, linking live `agent-coord` jobs onto the sessions
     /// that own them (process tree descent, worktree/agent name, or repo).
-    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink]) {
+    /// `flags`: the `g` request's (`proto::AGENTS_PERIODS`, `AGENTS_SKIP_*`).
+    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink], flags: u8) {
+        let periods = flags & crate::proto::AGENTS_PERIODS != 0;
+        let skip = flags & crate::proto::AGENTS_SKIP;
         self.refresh_procs();
-        let mut live = self.live(now);
+        let mut live = self.live(now, skip);
         attach_jobs(&mut live, &self.procs, jobs);
         out.push_str("{\"t\":");
         let _ = write!(out, "{now},\"details\":{details},\"kinds\":[");
@@ -902,14 +969,54 @@ impl Tracker {
             }
             s.json(out, details);
         }
-        out.push_str("],\"today\":[");
+        out.push_str("],\"today\":");
         let today = local_day(now);
+        self.write_kinds(out, &today, &today);
+        if periods {
+            // calendar days, today included
+            out.push_str(",\"periods\":[");
+            let yesterday = local_day(now - 86400);
+            let list = [
+                ("today", today.clone(), today.clone()),
+                ("yesterday", yesterday.clone(), yesterday),
+                ("7d", local_day(now - 6 * 86400), today.clone()),
+                ("30d", local_day(now - 29 * 86400), today),
+            ];
+            for (i, (name, from, to)) in list.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{{\"name\":{},\"from\":{},\"kinds\":", q(name), q(from));
+                self.write_kinds(out, from, to);
+                out.push('}');
+            }
+            out.push(']');
+        }
+        out.push_str(",\"limits\":");
+        write_limits(out, &self.limits, now);
+        out.push_str(",\"spark\":[");
+        let m0 = now / 60 - 59;
+        for m in m0..=now / 60 {
+            if m > m0 {
+                out.push(',');
+            }
+            let v = self.spark.iter().find(|(x, _)| *x == m).map_or(0, |(_, v)| parse::counted(v, skip));
+            let _ = write!(out, "{v}");
+        }
+        out.push_str("],\"days\":");
+        write_days(out, &self.days, since, details);
+        out.push('}');
+    }
+
+    /// Per-kind totals of the local days from..=to (YYYY-MM-DD) as a JSON array.
+    fn write_kinds(&self, out: &mut String, from: &str, to: &str) {
         let mut per: BTreeMap<Kind, DayRow> = BTreeMap::new();
         for ((d, k, _, _), r) in &self.days {
-            if *d == today {
+            if d.as_str() >= from && d.as_str() <= to {
                 per.entry(*k).or_default().add(r);
             }
         }
+        out.push('[');
         for (i, (k, r)) in per.iter().enumerate() {
             if i > 0 {
                 out.push(',');
@@ -918,20 +1025,7 @@ impl Tracker {
             usage_json(out, &r.u);
             let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}}}", r.reqs, r.sessions, r.active_min);
         }
-        out.push_str("],\"limits\":");
-        write_limits(out, &self.limits, now);
-        out.push_str(",\"spark\":[");
-        let m0 = now / 60 - 59;
-        for m in m0..=now / 60 {
-            if m > m0 {
-                out.push(',');
-            }
-            let v = self.spark.iter().find(|(x, _)| *x == m).map_or(0, |(_, v)| *v);
-            let _ = write!(out, "{v}");
-        }
-        out.push_str("],\"days\":");
-        write_days(out, &self.days, since, details);
-        out.push('}');
+        out.push(']');
     }
 
     /// Match live `agent-coord` jobs to live agent sessions (for `req::JOBS`).
@@ -940,7 +1034,7 @@ impl Tracker {
             return Vec::new();
         }
         self.refresh_procs();
-        let live = self.live(now);
+        let live = self.live(now, 0);
         let mut out = Vec::new();
         for j in jobs {
             if let Some(si) = best_session_for_job(&live, &self.procs, j) {
@@ -979,7 +1073,8 @@ impl Tracker {
     /// Sessions to show: every running agent process (matched to the most
     /// recent session log of its kind and working directory), and every
     /// session whose log was written in the last 15 minutes.
-    fn live(&mut self, now: i64) -> Vec<Live> {
+    /// `skip`: the kinds of token the rates leave out (`proto::AGENTS_SKIP_*`).
+    fn live(&mut self, now: i64, skip: u8) -> Vec<Live> {
         self.git_dirs.clear();
         // group logs by session (a Claude subagent log joins its parent)
         let m0 = now / 60 - 59;
@@ -993,10 +1088,10 @@ impl Tracker {
             if f.ctx.first_ts > 0 && (e.start == 0 || f.ctx.first_ts < e.start) {
                 e.start = f.ctx.first_ts;
             }
-            e.tok_min += f.recent.iter().filter(|(ts, _)| *ts > now - 60).map(|(_, v)| *v).sum::<u64>();
-            for &(m, v) in &f.spark {
-                if m >= m0 && m < m0 + 60 {
-                    e.spark[(m - m0) as usize] += v;
+            e.tok_min += f.recent.iter().filter(|(ts, _)| *ts > now - 60).map(|(_, v)| parse::counted(v, skip)).sum::<u64>();
+            for (m, v) in &f.spark {
+                if *m >= m0 && *m < m0 + 60 {
+                    e.spark[(m - m0) as usize] += parse::counted(v, skip);
                 }
             }
             if !f.ctx.sub && f.mtime >= e.main_mtime {
@@ -1016,6 +1111,9 @@ impl Tracker {
             }
             if f.ctx.sub {
                 e.subs += 1;
+                if f.mtime >= now - WORKING_SECS || (f.ctx.turn_open && f.mtime >= now - OPEN_SECS) {
+                    e.subs_active += 1;
+                }
             }
         }
         let mut out: Vec<Live> = Vec::new();
@@ -1080,7 +1178,9 @@ impl Tracker {
             let busy = l.cpu.is_some_and(|c| c > 5.0);
             // a running agent whose turn is open is working while its log is
             // quiet (a long generation or tool run), for up to OPEN_SECS
-            let open = l.pid > 0 && l.open && l.last >= now - OPEN_SECS;
+            // so is one whose subagents work (background ones, after its
+            // own turn ended)
+            let open = l.pid > 0 && ((l.open && l.last >= now - OPEN_SECS) || l.subs_active > 0);
             l.state = if l.last >= now - WORKING_SECS || (l.pid > 0 && busy) || open {
                 "working"
             } else if l.pid > 0 {
@@ -1163,30 +1263,40 @@ impl Tracker {
             }
             s.push_str("]\n");
         }
-        // counted Claude responses, by day (not pruned while a backlog is
-        // read: its old responses may still be copied by a later log)
-        if !self.files.iter().any(|f| f.off < f.size) {
-            self.seen.prune(now - parse::SEEN_SECS);
-        }
-        let mut by_day: BTreeMap<i64, Vec<u64>> = BTreeMap::new();
-        for (h, ts) in &self.seen.keys {
-            by_day.entry(ts.div_euclid(86400) * 86400).or_default().push(*h);
-        }
-        for (d, mut hs) in by_day {
-            hs.sort_unstable();
-            let _ = write!(s, "K\t{d}\t");
-            for (i, h) in hs.iter().enumerate() {
-                if i > 0 {
-                    s.push(',');
-                }
-                let _ = write!(s, "{h:x}");
-            }
-            s.push('\n');
-        }
         if sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, STATE_FILE, s.as_bytes()).is_ok() {
             self.dirty = false;
         }
+        self.save_seen(now);
         self.last_save_t = now;
+    }
+
+    /// The counted Claude responses: new ones appended to the seen file;
+    /// the whole file rewritten after forgetting old ones (at most daily,
+    /// and not while a backlog is read: its old responses may still be
+    /// copied by a later log) or when it was never written.
+    fn save_seen(&mut self, now: i64) {
+        let backlog = self.files.iter().any(|f| f.off < f.size);
+        let mut full = !self.seen_written;
+        if !backlog && now - self.seen_pruned_t >= 86400 {
+            self.seen_pruned_t = now;
+            full |= self.seen.prune(now - parse::SEEN_SECS);
+        }
+        let ok = if full {
+            let all: Vec<(u64, i64)> = self.seen.keys.iter().map(|(h, t)| (*h, *t)).collect();
+            let mut s = String::from("bedside-agents 1\n");
+            write_seen(&mut s, &all);
+            sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, SEEN_FILE, s.as_bytes()).is_ok()
+        } else if self.seen.fresh.is_empty() {
+            true
+        } else {
+            let mut s = String::new();
+            write_seen(&mut s, &self.seen.fresh);
+            std::fs::OpenOptions::new().append(true).open(self.o.dir.join(SEEN_FILE)).and_then(|mut f| std::io::Write::write_all(&mut f, s.as_bytes())).is_ok()
+        };
+        if ok {
+            self.seen_written = true;
+            self.seen.fresh.clear();
+        }
     }
 
     fn load(&mut self) {
@@ -1199,7 +1309,13 @@ impl Tracker {
         let st = parse_state(&text);
         self.days = st.days;
         self.limits = st.limits;
+        // an older version kept the keys in the state file; now their own
         self.seen = st.seen;
+        if let Ok(raw) = std::fs::read(self.o.dir.join(SEEN_FILE)) {
+            self.seen.keys.extend(parse_state(&String::from_utf8_lossy(&raw)).seen.keys);
+            // as read: the file holds them all until something is added
+            self.seen_written = !text.contains("\nK\t");
+        }
         for (path, cursor, ids) in st.opencode {
             let mut db = opencode::Db::new(path, self.o.dir.clone());
             db.cursor = cursor;
@@ -1254,6 +1370,9 @@ struct Live {
     /// each non-alphanumeric character as '-')
     launch: String,
     subs: u32,
+    /// subagents working now: written in the last WORKING_SECS, or in a
+    /// turn (a long generation or tool run) that has not ended
+    subs_active: u32,
     cpu: Option<f64>,
     rss: Option<u64>,
     nprocs: u32,
@@ -1285,6 +1404,7 @@ impl Default for Live {
             open: false,
             launch: String::new(),
             subs: 0,
+            subs_active: 0,
             cpu: None,
             rss: None,
             nprocs: 0,
@@ -1310,9 +1430,7 @@ fn job_match_score(s: &Live, procs: &[procs::Agent], j: &crate::jobs::JobLink) -
     if !j.agent.is_empty() {
         let cwd_base = base(&s.cwd);
         let repo_base = base(&s.repo);
-        if (!s.worktree.is_empty() && j.agent == s.worktree)
-            || (!cwd_base.is_empty() && j.agent == cwd_base)
-            || (!repo_base.is_empty() && j.agent == repo_base)
+        if (!s.worktree.is_empty() && j.agent == s.worktree) || (!cwd_base.is_empty() && j.agent == cwd_base) || (!repo_base.is_empty() && j.agent == repo_base)
         {
             return 3;
         }
@@ -1373,7 +1491,11 @@ impl Live {
                 q(&self.title)
             );
         }
-        let _ = write!(o, ",\"start\":{},\"last\":{},\"subagents\":{},\"procs\":{},\"cpu\":", self.start, self.last, self.subs, self.nprocs);
+        let _ = write!(
+            o,
+            ",\"start\":{},\"last\":{},\"subagents\":{},\"subs_active\":{},\"procs\":{},\"cpu\":",
+            self.start, self.last, self.subs, self.subs_active, self.nprocs
+        );
         match self.cpu {
             Some(c) => {
                 let _ = write!(o, "{:.1}", c);
@@ -1420,7 +1542,8 @@ fn write_limits(out: &mut String, limits: &[(Kind, Limit)], now: i64) {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(out, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), l.used_pct, l.resets_at, l.ts);
+        let _ =
+            write!(out, "{{\"kind\":{},\"name\":{},\"used_pct\":{:.1},\"resets_at\":{},\"ts\":{}}}", q(k.name()), q(&l.name), l.used_pct, l.resets_at, l.ts);
     }
     out.push(']');
 }
@@ -1461,24 +1584,52 @@ pub struct State {
     /// `S` lines: a log's per-minute tokens and start hash
     pub minutes: Vec<(PathBuf, u64, Minutes)>,
     /// `P` line: the host's per-minute tokens
-    pub spark: Vec<(i64, u64)>,
+    pub spark: Minutes,
+}
+
+/// `K` lines: response key hashes by UTC day.
+fn write_seen(s: &mut String, keys: &[(u64, i64)]) {
+    let mut by_day: BTreeMap<i64, Vec<u64>> = BTreeMap::new();
+    for (h, ts) in keys {
+        by_day.entry(ts.div_euclid(86400) * 86400).or_default().push(*h);
+    }
+    for (d, mut hs) in by_day {
+        hs.sort_unstable();
+        let _ = write!(s, "K\t{d}\t");
+        for (i, h) in hs.iter().enumerate() {
+            if i > 0 {
+                s.push(',');
+            }
+            let _ = write!(s, "{h:x}");
+        }
+        s.push('\n');
+    }
 }
 
 /// Per-minute token totals: (Unix minute, tokens).
-pub type Minutes = Vec<(i64, u64)>;
+pub type Minutes = Vec<(i64, parse::Tk)>;
 
-/// "minute:tokens,..." (an `S` or `P` line's list).
-fn write_minutes(s: &mut String, v: &[(i64, u64)]) {
+/// "minute:input/cached/output,..." (an `S` or `P` line's list).
+fn write_minutes(s: &mut String, v: &[(i64, parse::Tk)]) {
     for (i, (m, t)) in v.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
-        let _ = write!(s, "{m}:{t}");
+        let _ = write!(s, "{m}:{}/{}/{}", t[0], t[1], t[2]);
     }
 }
 
-fn read_minutes(s: &str) -> Vec<(i64, u64)> {
-    s.split(',').filter_map(|e| e.split_once(':')).filter_map(|(m, t)| Some((m.parse().ok()?, t.parse().ok()?))).collect()
+/// An older version's "minute:tokens" (not split by kind) is dropped: the
+/// graphs of the hour before the upgrade start empty.
+fn read_minutes(s: &str) -> Minutes {
+    s.split(',')
+        .filter_map(|e| e.split_once(':'))
+        .filter_map(|(m, t)| {
+            let mut p = t.split('/').map(|x| x.parse::<u64>().ok());
+            let v = [p.next()??, p.next()??, p.next()??];
+            Some((m.parse().ok()?, v))
+        })
+        .collect()
 }
 
 fn unq(s: &str) -> Option<String> {
@@ -1597,7 +1748,14 @@ pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result
         e.0 += 1;
         e.1 += f.off;
     }
-    println!("backfill (retention {} d): {} MB read in {:.2} s wall, {:.2} s CPU; {} day rows", tr.o.retention / 86400, tr.bytes_read / 1_000_000, (w1 - w0) as f64 / 1e9, (c1 - c0) as f64 / 1e9, tr.days.len());
+    println!(
+        "backfill (retention {} d): {} MB read in {:.2} s wall, {:.2} s CPU; {} day rows",
+        tr.o.retention / 86400,
+        tr.bytes_read / 1_000_000,
+        (w1 - w0) as f64 / 1e9,
+        (c1 - c0) as f64 / 1e9,
+        tr.days.len()
+    );
     for (k, (files, bytes)) in &per {
         println!("  {k}: {files} logs, {} MB of them read or skipped", bytes / 1_000_000);
     }
@@ -1637,7 +1795,11 @@ pub fn bench(cfg: &crate::config::Config, args: &crate::Args) -> std::io::Result
     let c3 = sys::thread_cpu_ns();
     let mut js = String::new();
     tr.write_json(&mut js, sys::now(), sys::now() - 7 * 86400, false);
-    println!("live request: {} us CPU, {} sessions listed", (sys::thread_cpu_ns() - c3) / 1000, json::parse(&js).ok().and_then(|v| v.get("live").and_then(json::Value::as_arr).map(<[json::Value]>::len)).unwrap_or(0));
+    println!(
+        "live request: {} us CPU, {} sessions listed",
+        (sys::thread_cpu_ns() - c3) / 1000,
+        json::parse(&js).ok().and_then(|v| v.get("live").and_then(json::Value::as_arr).map(<[json::Value]>::len)).unwrap_or(0)
+    );
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }

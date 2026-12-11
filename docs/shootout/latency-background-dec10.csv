@@ -1,0 +1,4 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+mac,latency,1160,10.52,5.75,15.03,1105,1088,1156,python3.13 93%; Brave 35%; WindowServer 23%; ArqAgent 15%; fseventsd 12%; eslogger 8%; Python 4%; Raycast 3%
+gpu-box,latency,1710,16.87,6.63,25.10,1576,465,6121,python 411%; qemu-system-x86_64 286%; node 39%; python3 11%; vitals-lisp 7%; java 3%; vitals-kt 3%; vitals-go 2%
+nas,latency,1410,6.91,4.12,11.92,447,425,491,python3.13 80%; python3 30%; vitals-lisp 5%; vitals-kt 3%; java 3%; vitals-go 2%; modkit 2%; python 2%

@@ -37,11 +37,18 @@ const CRC_TABLE = (() => {
   return t;
 })();
 
+/** CRC-32 (IEEE, zlib's). Bun's native crc32 is the same function, about
+ * 80 times faster than the table loop below (0.5 ms against 39 ms for 4 MB);
+ * every query checks the CRC of each chunk it reads. */
 export function crc32(data: Uint8Array, start = 0, end = data.length): number {
+  if (typeof Bun !== "undefined") return Bun.hash.crc32(start === 0 && end === data.length ? data : data.subarray(start, end));
   let c = 0xffffffff;
   for (let i = start; i < end; i++) c = CRC_TABLE[(c ^ data[i]!) & 0xff]! ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
+
+/** Typed arrays use the host's byte order; the formats are little-endian. */
+export const HOST_LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
 
 // ---------------------------------------------------------------- zigzag
 
@@ -134,6 +141,15 @@ export class Buf {
     this.grow(4);
     this.dv.setInt32(this.len, v, true);
     this.len += 4;
+  }
+  /** Append i32 words little-endian: one copy on a little-endian host
+   * (DataView.setInt32 per word cost the daemon about 0.25 s per export). */
+  i32s(a: Int32Array): void {
+    if (HOST_LE) {
+      this.bytes(new Uint8Array(a.buffer, a.byteOffset, a.byteLength));
+      return;
+    }
+    for (let i = 0; i < a.length; i++) this.i32(a[i]!);
   }
   i64(v: number | bigint): void {
     this.grow(8);
@@ -263,6 +279,19 @@ export class Reader {
     this.pos += 4;
     return v;
   }
+  /** n i32 words little-endian, as a new array (a copy). */
+  i32s(n: number): Int32Array {
+    if (n * 4 > this.rest()) corrupt();
+    let out: Int32Array;
+    if (HOST_LE) {
+      out = new Int32Array(this.data.slice(this.pos, this.pos + n * 4).buffer);
+      this.pos += n * 4;
+    } else {
+      out = new Int32Array(n);
+      for (let k = 0; k < n; k++) out[k] = this.i32();
+    }
+    return out;
+  }
   i64Big(): bigint {
     if (this.rest() < 8) corrupt();
     const v = this.dv.getBigInt64(this.pos, true);
@@ -333,7 +362,24 @@ export function simple8bEncode(out: Buf, vals: ArrayLike<number>, n_vals = vals.
     const n = Math.min(SEL_COUNT[sel]!, remaining);
     let lo = 0;
     let hi = sel * 268435456; // sel << 28
-    if (sel >= 2) {
+    if (sel >= 2 && SEL_BITS[sel]! <= 30) {
+      // every value is below 2^30: pack with 32-bit integer shifts (the
+      // division and modulo below were most of an import's encode time)
+      const bits = SEL_BITS[sel]!;
+      let l = 0;
+      let h = 0;
+      for (let k = 0; k < n; k++) {
+        const v = vals[i + k]!;
+        const off = bits * k;
+        if (off >= 32) h |= v << (off - 32);
+        else {
+          l |= v << off;
+          if (off + bits > 32) h |= v >>> (32 - off);
+        }
+      }
+      lo = l >>> 0;
+      hi += h >>> 0;
+    } else if (sel >= 2) {
       const bits = SEL_BITS[sel]!;
       for (let k = 0; k < n; k++) {
         const v = vals[i + k]!;

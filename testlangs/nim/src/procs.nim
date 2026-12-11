@@ -52,9 +52,14 @@ proc newProc(pid: int32): Proc =
   Proc(pid: pid, cpu: NaN, mem: -1, rd: NaN, wr: NaN, rx: NaN, tx: NaN, watts: NaN)
 
 proc setName(p: var Proc, s: openArray[char]) =
-  var t = newString(s.len)
-  for i, ch in s: t[i] = ch
-  p.name = utf8Prefix(t, 32)
+  ## The longest prefix of at most 32 bytes not ending inside a UTF-8
+  ## sequence (sys.utf8Prefix), copied once.
+  var e = s.len
+  if e > 32:
+    e = 32
+    while e > 0 and (ord(s[e]) and 0xC0) == 0x80: dec e
+  p.name.setLen(e)
+  if e > 0: copyMem(addr p.name[0], unsafeAddr s[0], e)
 
 proc rank*(p: Proc, k: int): float64 =
   ## The value a sort key ranks by (higher first); -1 when unknown.
@@ -91,14 +96,22 @@ type
     start*: uint64    ## starttime, clock ticks after boot
     rssPages*: uint64
 
-proc pu64(s: string): uint64 =
-  if s.len == 0: return 0
-  for ch in s:
+proc pu64(s: openArray[char], a, b: int): uint64 =
+  ## s[a ..< b] as an unsigned decimal; 0 when empty, not all digits or out
+  ## of range.
+  if b <= a: return 0
+  var v = 0'u64
+  for i in a ..< b:
+    let ch = s[i]
     if ch notin {'0'..'9'}: return 0
-  try: uint64(parseBiggestUInt(s)) except ValueError: 0
+    let d = uint64(ord(ch) - ord('0'))
+    if v > (high(uint64) - d) div 10: return 0
+    v = v * 10 + d
+  v
 
 proc parseStat*(text: openArray[char], st: var StatFields): bool =
-  ## Parse /proc/<pid>/stat. The command name may hold spaces and
+  ## Parse /proc/<pid>/stat in place (fields are offsets into text; st.comm
+  ## reuses its capacity). The command name may hold spaces and
   ## parentheses, so the fields start after the last ')'.
   var open = -1
   for i in 0 ..< text.len:
@@ -111,75 +124,106 @@ proc parseStat*(text: openArray[char], st: var StatFields): bool =
       close = i
       break
   if open < 0 or close < 0 or close < open or close + 2 > text.len: return false
-  var f: array[22, string]
+  var fa, fb: array[22, int]
   var n = 0
   var i = close + 1
-  while n < f.len and i < text.len:
+  while n < fa.len and i < text.len:
     while i < text.len and text[i] in {' ', '\n'}: inc i
     if i >= text.len: break
     var j = i
     while j < text.len and text[j] notin {' ', '\n'}: inc j
-    f[n] = newString(j - i)
-    for k in i ..< j: f[n][k - i] = text[k]
+    fa[n] = i
+    fb[n] = j
     inc n
     i = j
   if n < 22: return false
-  st.comm = newString(close - open - 1)
-  for k in open + 1 ..< close: st.comm[k - open - 1] = text[k]
-  st.state = if f[0].len > 0: f[0][0] else: '?'
+  let cl = close - open - 1
+  st.comm.setLen(cl)
+  if cl > 0: copyMem(addr st.comm[0], unsafeAddr text[open + 1], cl)
+  st.state = if fb[0] > fa[0]: text[fa[0]] else: '?'
   st.ppid = 0
-  try:
-    let v = parseBiggestInt(f[1])
-    if v >= int64(low(int32)) and v <= int64(high(int32)): st.ppid = int32(v)
-  except ValueError: discard
-  st.ticks = satAddU(pu64(f[11]), pu64(f[12]))
-  st.threads = uint32(min(pu64(f[17]), uint64(high(uint32))))
-  st.start = pu64(f[19])
-  st.rssPages = pu64(f[21])
+  # strutils.parseBiggestInt: the whole field (sign, digits, '_' between
+  # digits); out of range or anything else leaves 0
+  if fb[1] > fa[1]:
+    try:
+      var v: BiggestInt
+      if parseutils.parseBiggestInt(text.toOpenArray(fa[1], fb[1] - 1), v) == fb[1] - fa[1]:
+        if v >= int64(low(int32)) and v <= int64(high(int32)): st.ppid = int32(v)
+    except ValueError: discard
+  st.ticks = satAddU(pu64(text, fa[11], fb[11]), pu64(text, fa[12], fb[12]))
+  st.threads = uint32(min(pu64(text, fa[17], fb[17]), uint64(high(uint32))))
+  st.start = pu64(text, fa[19], fb[19])
+  st.rssPages = pu64(text, fa[21], fb[21])
   true
 
-proc parseIo*(text: string, rd, wr: var uint64): bool =
-  ## read_bytes and write_bytes from /proc/<pid>/io (storage I/O, not cache).
+iterator lineRanges(s: openArray[char]): (int, int) =
+  ## [a, b) of each line as strutils.split(s, '\n') yields them.
+  var a = 0
+  for i in 0 ..< s.len:
+    if s[i] == '\n':
+      yield (a, i)
+      a = i + 1
+  yield (a, s.len)
+
+proc hasPrefix(s: openArray[char], a, b: int, k: string): bool {.inline.} =
+  if b - a < k.len: return false
+  for i in 0 ..< k.len:
+    if s[a + i] != k[i]: return false
+  true
+
+proc parseIo*(text: openArray[char], rd, wr: var uint64): bool =
+  ## read_bytes and write_bytes from /proc/<pid>/io (storage I/O, not cache),
+  ## parsed in place.
   var got: array[2, bool]
   var vals: array[2, uint64]
   const keys = ["read_bytes:", "write_bytes:"]
-  for line in text.split('\n'):
+  for (la, lb) in lineRanges(text):
     for i, k in keys:
-      if line.startsWith(k):
-        let t = line[k.len .. ^1].strip(chars = {' ', '\t'})
+      if hasPrefix(text, la, lb, k):
+        var a = la + k.len
+        var b = lb
+        while a < b and text[a] in {' ', '\t'}: inc a
+        while b > a and text[b - 1] in {' ', '\t'}: dec b
         got[i] = false
-        if t.len > 0:
+        if b > a:
           var ok = true
-          for ch in t:
-            if ch notin {'0'..'9'}: ok = false
+          var v = 0'u64
+          for j in a ..< b:
+            let ch = text[j]
+            if ch notin {'0'..'9'}:
+              ok = false
+              break
+            let d = uint64(ord(ch) - ord('0'))
+            if v > (high(uint64) - d) div 10:
+              ok = false
+              break
+            v = v * 10 + d
           if ok:
-            try:
-              vals[i] = uint64(parseBiggestUInt(t))
-              got[i] = true
-            except ValueError: discard
+            vals[i] = v
+            got[i] = true
   if got[0] and got[1]:
     rd = vals[0]
     wr = vals[1]
     return true
   false
 
-proc parseStatusUid*(text: string, uid: var uint32): bool =
-  ## Real uid from /proc/<pid>/status ("Uid:\treal\teffective...").
-  for line in text.split('\n'):
-    if not line.startsWith("Uid:"): continue
-    let rest = line[4 .. ^1].strip(chars = {' ', '\t'}, trailing = false)
-    var e = 0
-    while e < rest.len and rest[e] notin {' ', '\t'}: inc e
-    let t = rest[0 ..< e]
-    if t.len == 0: return false
-    for ch in t:
+proc parseStatusUid*(text: openArray[char], uid: var uint32): bool =
+  ## Real uid from /proc/<pid>/status ("Uid:\treal\teffective..."), in place.
+  for (la, lb) in lineRanges(text):
+    if not hasPrefix(text, la, lb, "Uid:"): continue
+    var a = la + 4
+    while a < lb and text[a] in {' ', '\t'}: inc a
+    var e = a
+    while e < lb and text[e] notin {' ', '\t'}: inc e
+    if e == a: return false
+    var v = 0'u64
+    for j in a ..< e:
+      let ch = text[j]
       if ch notin {'0'..'9'}: return false
-    try:
-      let v = parseBiggestUInt(t)
+      v = v * 10 + uint64(ord(ch) - ord('0'))
       if v > uint64(high(uint32)): return false
-      uid = uint32(v)
-      return true
-    except ValueError: return false
+    uid = uint32(v)
+    return true
   false
 
 proc cmdline*(raw: string, cap: int): string =
@@ -447,6 +491,7 @@ type
     hasEnergy: bool
     ioDenied: bool
     statFd: cint          ## Linux: /proc/<pid>/stat kept open (-1: none)
+    ioFd: cint            ## Linux: /proc/<pid>/io kept open (-1: none; see readIo)
 
   Scanner* = ref object
     list*: seq[Proc]
@@ -501,12 +546,16 @@ proc newScanner*(root = "/proc"): Scanner =
       result.tbDen = tb.denom
     result.netOk = access("/usr/bin/nettop", X_OK) == 0
 
+proc dropFd(s: Scanner, fd: var cint) =
+  if fd < 0: return
+  discard posix.close(fd)
+  fd = -1
+  if s.openFds > 0: dec s.openFds
+
 proc closeFds(s: Scanner, m: var Table[int32, Prev]) =
   for v in m.mvalues:
-    if v.statFd >= 0:
-      discard posix.close(v.statFd)
-      v.statFd = -1
-      if s.openFds > 0: dec s.openFds
+    s.dropFd(v.statFd)
+    s.dropFd(v.ioFd)
 
 proc close*(s: Scanner) =
   s.closeFds(s.prev)
@@ -545,16 +594,62 @@ proc keysText*(s: Scanner): string =
       if result.len > 0: result.add ','
       result.add keyNames[i]
 
-proc readAt(dirfd: cint, path: string, cap: int, outp: var string): bool =
+proc procPath(pb: var array[48, char], a: openArray[char], b: string): cstring =
+  ## "<a><b>" as a C string in pb (no allocation); "" when it does not fit.
+  let n = a.len + b.len
+  if n + 1 > pb.len: return cstring("")
+  for i in 0 ..< a.len: pb[i] = a[i]
+  for i in 0 ..< b.len: pb[a.len + i] = b[i]
+  pb[n] = '\0'
+  cast[cstring](addr pb[0])
+
+proc readAt(dirfd: cint, path: cstring, cap: int, outp: var string, once: bool): bool =
+  ## Read a file under /proc. `once`: files generated whole on each read
+  ## (see preadOnce); cmdline is read from the process's memory and keeps
+  ## preadAll.
   if dirfd < 0 or path.len == 0: return false
-  let fd = openat(dirfd, path.cstring, O_RDONLY or O_CLOEXEC)
+  let fd = openat(dirfd, path, O_RDONLY or O_CLOEXEC)
   if fd < 0: return false
   defer: discard posix.close(fd)
   outp.setLen(cap)
-  let n = preadAll(fd, outp)
+  let n = if once: preadOnce(fd, outp) else: preadAll(fd, outp)
   if n < 0: return false
   outp.setLen(n)
   true
+
+proc readIo(s: Scanner, old: ptr Prev, name: openArray[char], keep: var cint, buf: var string): int =
+  ## /proc/<pid>/io through the fd kept for the same process (`old`), else a
+  ## fresh open; bytes read into buf, -1 when unreadable. The fd is kept in
+  ## `keep` (within the fd budget) only for a process seen before that used
+  ## CPU: a process's first read does not keep one, so idle processes do not
+  ## each pin an open file and its page-sized kernel buffer. A kept fd that
+  ## fails (the process changed its credentials) is retried by a fresh open,
+  ## as without kept fds.
+  buf.setLen(512)
+  if old != nil and old.ioFd >= 0:
+    let fd = old.ioFd
+    old.ioFd = -1
+    let n = preadOnce(fd, buf)
+    if n >= 0:
+      keep = fd
+      return n
+    discard posix.close(fd)
+    if s.openFds > 0: dec s.openFds
+  var pb: array[48, char]
+  let z = procPath(pb, name, "/io")
+  if z.len == 0: return -1
+  let fd = openat(s.procFd, z, O_RDONLY or O_CLOEXEC)
+  if fd < 0: return -1
+  let n = preadOnce(fd, buf)
+  if n < 0:
+    discard posix.close(fd)
+    return -1
+  if old != nil and s.openFds < s.fdBudget:
+    keep = fd
+    inc s.openFds
+  else:
+    discard posix.close(fd)
+  n
 
 proc scanLinux(s: Scanner, dt: float64, cpuW: float64, hasW: bool) =
   if s.procFd < 0: return
@@ -563,36 +658,51 @@ proc scanLinux(s: Scanner, dt: float64, cpuW: float64, hasW: bool) =
   defer: discard closedir(dir)
   var totalDticks = 0'u64
   var st: StatFields
-  var ioText: string
+  var ioText = newString(512)
   while true:
     let e = readdir(dir)
     if e == nil: break
-    let name = $cast[cstring](addr e.d_name[0])
-    if name.len == 0 or name[0] notin {'0'..'9'}: continue
+    # the name in place (d_name is NUL-terminated)
+    let dn = cast[ptr UncheckedArray[char]](addr e.d_name[0])
+    var nl = 0
+    while nl < 256 and dn[nl] != '\0': inc nl
+    if nl == 0 or dn[0] notin {'0'..'9'}: continue
     var pid: int32
-    try:
-      let v = parseBiggestInt(name)
-      if v < 0 or v > int64(high(int32)): continue
-      pid = int32(v)
-    except ValueError: continue
+    var v = 0'i64
+    var okp = true
+    for k in 0 ..< nl:
+      let ch = dn[k]
+      if ch notin {'0'..'9'} or v > int64(high(int32)):
+        okp = false
+        break
+      v = v * 10 + (ord(ch) - ord('0'))
+    if not okp or v > int64(high(int32)): continue
+    pid = int32(v)
+    template name(): untyped = dn.toOpenArray(0, nl - 1)
+    # the previous reading; its fds move to the new one or stay for
+    # closeFds (a process that is gone)
+    var oldp: ptr Prev = nil
+    s.prev.withValue(pid, o): oldp = o
     # the stat fd kept from the last scan (a read fails once its process is
     # gone, even if the pid was reused), else open it
     var fd: cint = -1
     var n = -1
     s.readBuf.setLen(1024)
-    s.prev.withValue(pid, o):
-      if o.statFd >= 0:
-        fd = o.statFd
-        o.statFd = -1
-        n = preadAll(fd, s.readBuf)
-        if n < 0:
-          discard posix.close(fd)
-          if s.openFds > 0: dec s.openFds
-          fd = -1
+    if oldp != nil and oldp.statFd >= 0:
+      fd = oldp.statFd
+      oldp.statFd = -1
+      n = preadOnce(fd, s.readBuf)
+      if n < 0:
+        discard posix.close(fd)
+        if s.openFds > 0: dec s.openFds
+        fd = -1
     if n < 0:
-      fd = openat(s.procFd, cstring(name & "/stat"), O_RDONLY or O_CLOEXEC)
+      var pb: array[48, char]
+      let z = procPath(pb, name, "/stat")
+      if z.len == 0: continue
+      fd = openat(s.procFd, z, O_RDONLY or O_CLOEXEC)
       if fd < 0: continue
-      n = preadAll(fd, s.readBuf)
+      n = preadOnce(fd, s.readBuf)
       if n < 0 or s.openFds >= s.fdBudget:
         discard posix.close(fd)
         fd = -1
@@ -606,30 +716,33 @@ proc scanLinux(s: Scanner, dt: float64, cpuW: float64, hasW: bool) =
     var p = newProc(pid)
     p.mem = float64(st.rssPages * s.page)
     p.setName(st.comm)
-    let hasOld = s.prev.hasKey(pid)
-    let old = if hasOld: s.prev[pid] else: Prev()
-    let same = hasOld and old.start == st.start
-    var np = Prev(start: st.start, cpu: st.ticks, statFd: fd)
+    let old = if oldp != nil: oldp[] else: Prev(statFd: -1, ioFd: -1)
+    let same = oldp != nil and old.start == st.start
+    var np = Prev(start: st.start, cpu: st.ticks, statFd: fd, ioFd: -1)
     if same and dt > 0:
       let dtk = if st.ticks > old.cpu: st.ticks - old.cpu else: 0'u64
       totalDticks += dtk
       p.cpu = float32(float64(dtk) / 100.0 / dt * 100)
     # storage I/O: readable for our own processes only; a denied process is
     # not retried. A process that used no CPU since the last scan (it cannot
-    # have issued I/O) keeps its counters
+    # have issued I/O) keeps its counters. Its fd is kept like stat's (only
+    # for the same process: a reused pid opens afresh)
     let idle = same and st.ticks == old.cpu and not old.ioDenied
     if idle:
       np.rd = old.rd
       np.wr = old.wr
       np.hasIo = old.hasIo
       np.ioDenied = old.ioDenied
+      np.ioFd = old.ioFd
+      oldp.ioFd = -1
       if dt > 0 and np.hasIo:
         p.rd = 0
         p.wr = 0
     elif not (same and old.ioDenied):
-      if readAt(s.procFd, name & "/io", 512, ioText):
+      let ni = s.readIo(if same: oldp else: nil, name, np.ioFd, ioText)
+      if ni >= 0:
         var r, w: uint64
-        if parseIo(ioText, r, w):
+        if parseIo(ioText.toOpenArray(0, ni - 1), r, w):
           np.rd = r
           np.wr = w
           np.hasIo = true
@@ -678,7 +791,7 @@ when isMacos:
       var p = newProc(int32(pid))
       p.mem = float64(ri.f[7])
       let np = Prev(start: ri.f[8], cpu: cpuNs, rd: ri.f[16], wr: ri.f[17], hasIo: true, energy: energy,
-                    hasEnergy: hasE, statFd: -1)
+                    hasEnergy: hasE, statFd: -1, ioFd: -1)
       if s.prev.hasKey(int32(pid)):
         let old = s.prev[int32(pid)]
         if old.start == np.start and dt > 0:
@@ -802,11 +915,12 @@ proc write*(s: Scanner, outp: var string, key, n: int, args: bool) =
     var user = ""
     var a = ""
     when isLinux:
-      if readAt(s.procFd, $s.list[i].pid & "/status", 2048, t):
+      var pb: array[48, char]
+      if readAt(s.procFd, procPath(pb, $s.list[i].pid, "/status"), 2048, t, true):
         var uid: uint32
         if parseStatusUid(t, uid): user = s.userName(uid)
       if args:
-        if readAt(s.procFd, $s.list[i].pid & "/cmdline", 512, t): a = cmdline(t, 512)
+        if readAt(s.procFd, procPath(pb, $s.list[i].pid, "/cmdline"), 512, t, false): a = cmdline(t, 512)
     elif isMacos:
       var nb: array[64, char]
       let k = proc_name(cint(s.list[i].pid), addr nb[0], uint32(nb.len))

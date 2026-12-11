@@ -84,18 +84,20 @@ func encodeResult(_ b: inout [UInt8], _ res: QueryResult) {
     for s in res.series.prefix(65535) {
         str16(&b, s.name)
         b.u32le(s.scale == 0 ? 1 : s.scale)
-        b.reserveCapacity(b.count + s.aggs.count * 16)
-        for a in s.aggs {
-            if let avg = a.avg {
-                b.i32le(Int32(min(a.n, Int64(Int32.max))))
-                b.i32le(clamp32(a.min))
-                b.i32le(clamp32(sat64(avg.rounded())))
-                b.i32le(clamp32(a.max))
-            } else {
-                b.i32le(0)
-                b.i32le(NONE32)
-                b.i32le(NONE32)
-                b.i32le(NONE32)
+        // the buckets in one pass over the bytes (not four appends each)
+        let base = b.count
+        b.append(contentsOf: repeatElement(0, count: s.aggs.count * 16))
+        b.withUnsafeMutableBytes { raw in
+            for (k, a) in s.aggs.enumerated() {
+                var q: (Int32, Int32, Int32, Int32) = (0, NONE32, NONE32, NONE32)
+                if let avg = a.avg {
+                    q = (Int32(min(a.n, Int64(Int32.max))), clamp32(a.min), clamp32(sat64(avg.rounded())), clamp32(a.max))
+                }
+                let o = base + 16 * k
+                raw.storeBytes(of: q.0.littleEndian, toByteOffset: o, as: Int32.self)
+                raw.storeBytes(of: q.1.littleEndian, toByteOffset: o + 4, as: Int32.self)
+                raw.storeBytes(of: q.2.littleEndian, toByteOffset: o + 8, as: Int32.self)
+                raw.storeBytes(of: q.3.littleEndian, toByteOffset: o + 12, as: Int32.self)
             }
         }
     }
@@ -153,11 +155,21 @@ func decodeResult(_ payload: [UInt8]) throws -> RFrame {
         let name = try r.str16()
         let scale = try r.u32le()
         if UInt64(nb) * 16 > UInt64(r.rest) { throw VError.corrupt }
-        var b: [Bucket] = []
-        b.reserveCapacity(Int(nb))
-        for _ in 0..<nb {
-            b.append(Bucket(n: try r.i32le(), min: try r.i32le(), avg: try r.i32le(), max: try r.i32le()))
+        // bounds checked above: read the buckets in one pass
+        let at = r.pos
+        let b = payload.withUnsafeBytes { raw in
+            [Bucket](unsafeUninitializedCapacity: Int(nb)) { buf, n in
+                for k in 0..<Int(nb) {
+                    let o = at + 16 * k
+                    buf[k] = Bucket(n: Int32(littleEndian: raw.loadUnaligned(fromByteOffset: o, as: Int32.self)),
+                                    min: Int32(littleEndian: raw.loadUnaligned(fromByteOffset: o + 4, as: Int32.self)),
+                                    avg: Int32(littleEndian: raw.loadUnaligned(fromByteOffset: o + 8, as: Int32.self)),
+                                    max: Int32(littleEndian: raw.loadUnaligned(fromByteOffset: o + 12, as: Int32.self)))
+                }
+                n = Int(nb)
+            }
         }
+        r.pos += 16 * Int(nb)
         series.append(RSeries(name: name, scale: scale, b: b))
     }
     return RFrame(start: start, step: step, nb: nb, tier: tier, series: series)
@@ -341,17 +353,24 @@ enum ConnError: Error, CustomStringConvertible {
 /// Buffered client connection with frame parsing.
 final class Conn {
     let fd: Int32
-    private var inbuf: [UInt8] = []
+    /// Receive buffer: bytes [start, len) are unread; capacity `cap`. Grown
+    /// geometrically with realloc, never zeroed (Zig's ArrayList).
+    private var inbuf: UnsafeMutablePointer<UInt8>
+    private var cap = 64 * 1024
+    private var len = 0
     private var start = 0
     /// A write failed (EPIPE: the daemon closed first): the connection is lost.
     private(set) var broken = false
 
     init(fd: Int32) {
         self.fd = fd
-        inbuf.reserveCapacity(64 * 1024)
+        inbuf = UnsafeMutablePointer<UInt8>.allocate(capacity: cap)
     }
 
-    deinit { close(fd) }
+    deinit {
+        close(fd)
+        inbuf.deallocate()
+    }
 
     static func open(_ addr: String) throws -> Conn { Conn(fd: try connectAddr(addr)) }
 
@@ -364,13 +383,14 @@ final class Conn {
 
     /// The next complete buffered frame (type, payload), if any.
     func pollFrame() throws -> (UInt8, [UInt8])? {
-        let avail = inbuf.count - start
+        let avail = len - start
         if avail < 4 { return nil }
-        let n = le32(inbuf, start)
+        let p = inbuf + start
+        let n = UInt32(p[0]) | UInt32(p[1]) << 8 | UInt32(p[2]) << 16 | UInt32(p[3]) << 24
         if n == 0 || n > MAX_FRAME { throw ConnError.corrupt }
         if avail < 4 + Int(n) { return nil }
-        let ty = inbuf[start + 4]
-        let payload = Array(inbuf[(start + 5)..<(start + 4 + Int(n))])
+        let ty = p[4]
+        let payload = Array(UnsafeBufferPointer(start: p + 5, count: Int(n) - 1))
         start += 4 + Int(n)
         return (ty, payload)
     }
@@ -378,7 +398,9 @@ final class Conn {
     /// Read more bytes (wait up to timeoutMs). false at EOF.
     func fill(_ timeoutMs: Int32) throws -> Bool {
         if start > 0 {
-            inbuf.removeSubrange(0..<start)
+            let rest = len - start
+            if rest > 0 { memmove(inbuf, inbuf + start, rest) }
+            len = rest
             start = 0
         }
         do {
@@ -386,14 +408,21 @@ final class Conn {
         } catch let e as VError {
             throw ConnError.io(e)
         }
-        let old = inbuf.count
-        inbuf.append(contentsOf: repeatElement(0, count: 65536))
-        let r = inbuf.withUnsafeMutableBytes { read(fd, $0.baseAddress! + old, 65536) }
+        if cap - len < 65536 {
+            // geometric growth, uninitialised (no zeroing of the spare space)
+            var ncap = cap
+            while ncap - len < 65536 { ncap *= 2 }
+            let nb = UnsafeMutablePointer<UInt8>.allocate(capacity: ncap)
+            nb.update(from: inbuf, count: len)
+            inbuf.deallocate()
+            inbuf = nb
+            cap = ncap
+        }
+        let r = read(fd, inbuf + len, cap - len)
         if r > 0 {
-            inbuf.removeSubrange((old + r)...)
+            len += r
             return true
         }
-        inbuf.removeSubrange(old...)
         if r == 0 { return false }
         if errno == EINTR || errno == EAGAIN { return true }
         throw ConnError.io(VError.last)

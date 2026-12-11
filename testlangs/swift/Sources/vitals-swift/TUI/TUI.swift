@@ -89,9 +89,18 @@ func wattsStr(_ w: Double) -> String { w < 10 ? "\(zf(w, 1))W" : "\(zf(w, 0))W" 
 /// The first `n` codepoints of `s` (labels cut to a column width).
 func cut(_ s: String, _ n: Int) -> String {
     if n <= 0 { return "" }
+    // a scalar is at least one UTF-8 byte; otherwise walk only the first n
+    // scalars (process command lines are long: no count of all of them)
+    if s.utf8.count <= n { return s }
     let u = s.unicodeScalars
-    if u.count <= n { return s }
-    return String(String.UnicodeScalarView(u.prefix(n)))
+    var i = u.startIndex
+    var k = 0
+    while k < n && i != u.endIndex {
+        u.formIndex(after: &i)
+        k += 1
+    }
+    if i == u.endIndex { return s }
+    return String(u[..<i])
 }
 
 /// At most `max` UTF-8 bytes of `s`, ending on a character boundary (Zig's

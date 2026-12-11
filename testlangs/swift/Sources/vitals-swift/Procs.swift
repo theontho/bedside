@@ -43,8 +43,15 @@ struct Proc {
 
     init(pid: Int32) { self.pid = pid }
 
-    mutating func setName<C: Collection>(_ s: C) where C.Element == UInt8 {
-        name = Array(utf8PrefixBytes(Array(s), 32))
+    /// The name, cut to 32 bytes on a UTF-8 boundary: one copy, made from
+    /// the source slice in place.
+    mutating func setName(_ s: ArraySlice<UInt8>) {
+        var e = s.endIndex
+        if s.count > 32 {
+            e = s.startIndex + 32
+            while e > s.startIndex && (s[e] & 0xC0) == 0x80 { e -= 1 }
+        }
+        name = Array(s[s.startIndex..<e])
     }
 
     /// The value a sort key ranks by (higher first); -1 when unknown.
@@ -109,24 +116,61 @@ func parseProcStat(_ text: ArraySlice<UInt8>) -> ProcStatFields? {
     guard let open = text.firstIndex(of: UInt8(ascii: "(")),
           let close = text.lastIndex(of: UInt8(ascii: ")")) else { return nil }
     if close < open || close + 2 > text.endIndex { return nil }
-    var f: [ArraySlice<UInt8>] = []
-    f.reserveCapacity(22)
+    // the first 22 fields after the name, split on spaces and newlines (runs
+    // count as one), parsed in place: only the fields used are kept, as
+    // index ranges (no per-process array)
+    var n = 0
+    var state = UInt8(ascii: "?")
+    var ppid: Int32 = 0
+    var utime: UInt64 = 0, stime: UInt64 = 0, threads: UInt64 = 0, start: UInt64 = 0, rss: UInt64 = 0
     var i = close + 1
     let e = text.endIndex
-    while f.count < 22 {
+    while n < 22 {
         while i < e && (text[i] == 32 || text[i] == 10) { i += 1 }
         if i >= e { break }
         let s = i
         while i < e && text[i] != 32 && text[i] != 10 { i += 1 }
-        f.append(text[s..<i])
+        let f = text[s..<i]
+        switch n {
+        case 0: state = text[s]
+        case 1: ppid = pI32(f)
+        case 11: utime = pU64(f)
+        case 12: stime = pU64(f)
+        case 17: threads = pU64(f)
+        case 19: start = pU64(f)
+        case 21: rss = pU64(f)
+        default: break
+        }
+        n += 1
     }
-    if f.count < 22 { return nil }
-    let (t, o) = pU64(f[11]).addingReportingOverflow(pU64(f[12]))
-    var ppid: Int32 = 0
-    if let v = Int32(String(decoding: f[1], as: UTF8.self)) { ppid = v }
-    return ProcStatFields(comm: text[(open + 1)..<close], state: f[0].first ?? UInt8(ascii: "?"), ppid: ppid,
-                          ticks: o ? UInt64.max : t, threads: UInt32(min(pU64(f[17]), UInt64(UInt32.max))),
-                          start: pU64(f[19]), rssPages: pU64(f[21]))
+    if n < 22 { return nil }
+    let (t, o) = utime.addingReportingOverflow(stime)
+    return ProcStatFields(comm: text[(open + 1)..<close], state: state, ppid: ppid,
+                          ticks: o ? UInt64.max : t, threads: UInt32(min(threads, UInt64(UInt32.max))),
+                          start: start, rssPages: rss)
+}
+
+/// Int32(String(decoding: s)) ?? 0 without the String: an optional sign,
+/// then decimal digits only; 0 when empty, malformed or out of range.
+private func pI32(_ s: ArraySlice<UInt8>) -> Int32 {
+    var i = s.startIndex
+    var neg = false
+    if i < s.endIndex && (s[i] == 43 || s[i] == 45) {
+        neg = s[i] == 45
+        i += 1
+    }
+    if i == s.endIndex { return 0 }
+    var v: Int64 = 0
+    while i < s.endIndex {
+        let c = s[i]
+        guard c >= 48 && c <= 57 else { return 0 }
+        v = v * 10 + Int64(c - 48)
+        if v > 2_147_483_648 { return 0 }
+        i += 1
+    }
+    if neg { v = -v }
+    if v > Int64(Int32.max) { return 0 }
+    return Int32(v)
 }
 
 private func trimSpTab(_ s: ArraySlice<UInt8>) -> ArraySlice<UInt8> {
@@ -365,6 +409,9 @@ private struct ProcPrev {
     /// Linux: /proc/<pid>/stat kept open (pread is cheaper than open + read +
     /// close); owned by whichever map holds the entry
     var statFd: Int32 = -1
+    /// Linux: /proc/<pid>/io kept open for a process that used CPU (within
+    /// the fd budget), owned like statFd
+    var ioFd: Int32 = -1
 }
 
 #if os(macOS)
@@ -528,10 +575,17 @@ final class ProcScanner {
     }
 
     private func closeFds(_ m: inout [Int32: ProcPrev]) {
-        for (k, v) in m where v.statFd >= 0 {
-            close(v.statFd)
-            m[k]!.statFd = -1
-            openFds = max(openFds - 1, 0)
+        for (k, v) in m where v.statFd >= 0 || v.ioFd >= 0 {
+            if v.statFd >= 0 {
+                close(v.statFd)
+                m[k]!.statFd = -1
+                openFds = max(openFds - 1, 0)
+            }
+            if v.ioFd >= 0 {
+                close(v.ioFd)
+                m[k]!.ioFd = -1
+                openFds = max(openFds - 1, 0)
+            }
         }
     }
 
@@ -650,7 +704,7 @@ final class ProcScanner {
             if let o = prev[pid], o.statFd >= 0 {
                 fd = o.statFd
                 prev[pid]!.statFd = -1
-                n = preadCount(fd, &statBuf)
+                n = preadOnce(fd, &statBuf)
                 if n < 0 {
                     close(fd)
                     openFds = max(openFds - 1, 0)
@@ -661,7 +715,7 @@ final class ProcScanner {
                 path("/stat")
                 fd = openat(procFd, pathBuf, O_RDONLY | O_CLOEXEC)
                 if fd < 0 { continue }
-                n = preadCount(fd, &statBuf)
+                n = preadOnce(fd, &statBuf)
                 if n < 0 || openFds >= fdBudget {
                     close(fd)
                     fd = -1
@@ -696,13 +750,17 @@ final class ProcScanner {
                 np.rd = old!.rd
                 np.wr = old!.wr
                 np.ioDenied = old!.ioDenied
+                np.ioFd = old!.ioFd
+                prev[pid]!.ioFd = -1
                 if dt > 0 && np.rd != nil {
                     p.rd = 0
                     p.wr = 0
                 }
             } else if !(same && old!.ioDenied) {
-                path("/io")
-                let k = readAt(pathBuf, &ioBuf)
+                let k = readIo(same ? pid : nil, &np.ioFd, &ioBuf) {
+                    path("/io")
+                    return openat(procFd, pathBuf, O_RDONLY | O_CLOEXEC)
+                }
                 if k >= 0 {
                     if let io = parseProcIo(ioBuf[0..<k]) {
                         np.rd = io.0
@@ -718,9 +776,15 @@ final class ProcScanner {
             } else {
                 np.ioDenied = true
             }
-            if let dup = next[pid], dup.statFd >= 0 {
-                close(dup.statFd)
-                openFds = max(openFds - 1, 0)
+            if let dup = next[pid] {
+                if dup.statFd >= 0 {
+                    close(dup.statFd)
+                    openFds = max(openFds - 1, 0)
+                }
+                if dup.ioFd >= 0 {
+                    close(dup.ioFd)
+                    openFds = max(openFds - 1, 0)
+                }
             }
             next[pid] = np
             list.append(p)
@@ -737,11 +801,47 @@ final class ProcScanner {
         }
     }
 
-    private func readAt(_ path: [CChar], _ buf: inout [UInt8]) -> Int {
+    /// /proc/<pid>/io through the fd kept for the same process (`oldPid`),
+    /// else a fresh open (`openIo` opens "<pid>/io"). The fd
+    /// is kept in `keep` (within the fd budget) only for a process seen
+    /// before that used CPU, as Zig's readIo. A kept fd that fails is
+    /// retried by a fresh open. Returns the byte count, -1 when unreadable.
+    private func readIo(_ oldPid: Int32?, _ keep: inout Int32, _ buf: inout [UInt8],
+                        _ openIo: () -> Int32) -> Int {
+        if let pid = oldPid, let o = prev[pid], o.ioFd >= 0 {
+            let fd = o.ioFd
+            prev[pid]!.ioFd = -1
+            let n = preadOnce(fd, &buf)
+            if n >= 0 {
+                keep = fd
+                return n
+            }
+            close(fd)
+            openFds = max(openFds - 1, 0)
+        }
+        let fd = openIo()
+        if fd < 0 { return -1 }
+        let n = preadOnce(fd, &buf)
+        if n < 0 {
+            close(fd)
+            return -1
+        }
+        if oldPid != nil && openFds < fdBudget {
+            keep = fd
+            openFds += 1
+        } else {
+            close(fd)
+        }
+        return n
+    }
+
+    /// A file under /proc: `once` for files generated whole on each read
+    /// (status), else read to EOF (cmdline comes from the process's memory).
+    private func readAt(_ path: [CChar], _ buf: inout [UInt8], once: Bool) -> Int {
         let fd = openat(procFd, path, O_RDONLY | O_CLOEXEC)
         if fd < 0 { return -1 }
         defer { close(fd) }
-        return preadCount(fd, &buf)
+        return once ? preadOnce(fd, &buf) : preadCount(fd, &buf)
     }
     #endif
 
@@ -848,12 +948,12 @@ final class ProcScanner {
             #if os(Linux)
             var sb = [UInt8](repeating: 0, count: 2048)
             var pb = Array("\(p.pid)/status".utf8CString)
-            var k = readAt(pb, &sb)
+            var k = readAt(pb, &sb, once: true)
             if k >= 0, let uid = parseStatusUid(sb[0..<k]) { user = userName(uid) }
             if withArgs {
                 pb = Array("\(p.pid)/cmdline".utf8CString)
                 var cb = [UInt8](repeating: 0, count: 512)
-                k = readAt(pb, &cb)
+                k = readAt(pb, &cb, once: false)
                 if k >= 0 { args = procCmdline(cb[0..<k]) }
             }
             #elseif os(macOS)
@@ -889,6 +989,21 @@ final class ProcScanner {
 }
 
 /// pread the whole (small) file from offset 0 into `buf`; -1 on error.
+/// One pread at offset 0 (EINTR retried): /proc stat, io and status are
+/// generated whole on each read, so a buffer big enough gets all of it, and
+/// a second read at the end would only make the kernel render it again.
+/// Zig's sys.preadOnce.
+func preadOnce(_ fd: Int32, _ buf: inout [UInt8]) -> Int {
+    while true {
+        let n = buf.withUnsafeMutableBytes { pread(fd, $0.baseAddress!, $0.count, 0) }
+        if n < 0 {
+            if errno == EINTR { continue }
+            return -1
+        }
+        return n
+    }
+}
+
 func preadCount(_ fd: Int32, _ buf: inout [UInt8]) -> Int {
     var got = 0
     while got < buf.count {

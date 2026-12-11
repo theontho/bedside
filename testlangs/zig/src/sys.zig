@@ -448,7 +448,7 @@ test "fmtCut keeps what fits and ends a cut text with an ellipsis" {
 /// Buffered stdout writer for CLI output (no std.Io dependency).
 pub const Out = struct {
     fd: c.fd_t = 1,
-    buf: [8192]u8 = undefined,
+    buf: [65536]u8 = undefined,
     n: usize = 0,
 
     pub fn write(o: *Out, s: []const u8) void {
@@ -461,15 +461,55 @@ pub const Out = struct {
         o.n += s.len;
     }
     pub fn print(o: *Out, comptime f: []const u8, args: anytype) void {
-        var tmp: [4096]u8 = undefined;
-        const s = std.fmt.bufPrint(&tmp, f, args) catch {
-            // too long for the temp buffer: allocate
-            const big = std.fmt.allocPrint(std.heap.c_allocator, f, args) catch return;
-            defer std.heap.c_allocator.free(big);
-            o.write(big);
+        // Format straight into the free part of the buffer (flushing once if
+        // it does not fit). A 4 KB stack temporary here was filled with 0xaa
+        // on every call in safe builds (`undefined`), once per cell in export.
+        if (std.fmt.bufPrint(o.buf[o.n..], f, args)) |s| {
+            o.n += s.len;
             return;
-        };
-        o.write(s);
+        } else |_| {}
+        o.flush();
+        if (std.fmt.bufPrint(&o.buf, f, args)) |s| {
+            o.n = s.len;
+            return;
+        } else |_| {}
+        // too long for the buffer: allocate
+        const big = std.fmt.allocPrint(std.heap.c_allocator, f, args) catch return;
+        defer std.heap.c_allocator.free(big);
+        o.write(big);
+    }
+    /// `{d}` (prec null) or `{d:.N}` of an f64, exactly as std.fmt prints
+    /// it, with an integer fast path: a whole number below 2^53 is its own
+    /// shortest representation, so its digits are written directly instead
+    /// of running Ryu. Everything else goes to std.fmt.
+    pub fn float(o: *Out, v: f64, comptime prec: ?usize) void {
+        const a = @abs(v);
+        if (a < 9007199254740992.0 and a == @trunc(a)) {
+            const p = prec orelse 0;
+            if (o.buf.len - o.n < 24 + p) o.flush();
+            if (std.math.signbit(v)) {
+                o.buf[o.n] = '-';
+                o.n += 1;
+            }
+            var m: u64 = @intFromFloat(a);
+            var d: [20]u8 = undefined;
+            var k: usize = d.len;
+            while (true) {
+                k -= 1;
+                d[k] = @intCast('0' + m % 10);
+                m /= 10;
+                if (m == 0) break;
+            }
+            @memcpy(o.buf[o.n..][0 .. d.len - k], d[k..]);
+            o.n += d.len - k;
+            if (p > 0) {
+                o.buf[o.n] = '.';
+                @memset(o.buf[o.n + 1 ..][0..p], '0');
+                o.n += 1 + p;
+            }
+            return;
+        }
+        if (prec) |p| o.print(std.fmt.comptimePrint("{{d:.{d}}}", .{p}), .{v}) else o.print("{d}", .{v});
     }
     pub fn flush(o: *Out) void {
         writeAll(o.fd, o.buf[0..o.n]) catch {};
@@ -586,4 +626,71 @@ pub fn humanBytes(buf: []u8, n: f64) []const u8 {
     while (@abs(v) >= 1024 and i + 1 < units.len) : (i += 1) v /= 1024;
     if (i == 0) return std.fmt.bufPrint(buf, "{d:.0} B", .{v}) catch "?";
     return std.fmt.bufPrint(buf, "{d:.1} {s}", .{ v, units[i] }) catch "?";
+}
+
+/// CRC-32 (ISO-HDLC, as zlib and std.hash.Crc32), slicing-by-8: eight
+/// 256-entry tables, eight bytes per step. std's Crc32 is one table, byte at
+/// a time; every port without a stdlib CRC uses this same algorithm.
+const crc_tables: [8][256]u32 = blk: {
+    @setEvalBranchQuota(20000);
+    var t: [8][256]u32 = undefined;
+    for (0..256) |i| {
+        var x: u32 = i;
+        for (0..8) |_| x = if (x & 1 != 0) (x >> 1) ^ 0xedb88320 else x >> 1;
+        t[0][i] = x;
+    }
+    for (0..256) |i| {
+        for (1..8) |k| t[k][i] = (t[k - 1][i] >> 8) ^ t[0][t[k - 1][i] & 0xff];
+    }
+    break :blk t;
+};
+
+pub fn crc32(data: []const u8) u32 {
+    const t = &crc_tables;
+    var crc: u32 = 0xffffffff;
+    var p = data;
+    while (p.len >= 8) {
+        const one = std.mem.readInt(u32, p[0..4], .little) ^ crc;
+        const two = std.mem.readInt(u32, p[4..8], .little);
+        crc = t[7][one & 0xff] ^ t[6][(one >> 8) & 0xff] ^ t[5][(one >> 16) & 0xff] ^ t[4][one >> 24] ^
+            t[3][two & 0xff] ^ t[2][(two >> 8) & 0xff] ^ t[1][(two >> 16) & 0xff] ^ t[0][two >> 24];
+        p = p[8..];
+    }
+    for (p) |b| crc = (crc >> 8) ^ t[0][(crc ^ b) & 0xff];
+    return ~crc;
+}
+
+test "crc32 slicing-by-8 matches std Crc32" {
+    try std.testing.expectEqual(@as(u32, 0xcbf43926), crc32("123456789"));
+    try std.testing.expectEqual(@as(u32, 0), crc32(""));
+    var prng = std.Random.DefaultPrng.init(42);
+    var buf: [4096]u8 = undefined;
+    prng.random().bytes(&buf);
+    for (0..300) |i| {
+        const off = i % 13;
+        const len = prng.random().uintLessThan(usize, buf.len - off);
+        try std.testing.expectEqual(std.hash.Crc32.hash(buf[off..][0..len]), crc32(buf[off..][0..len]));
+    }
+}
+
+test "Out.float prints as std.fmt does" {
+    const vals = [_]f64{ 0, -0.0, 1, -1, 0.5, -0.5, 1.5, 2.5, 123456789, -42, 1e15, 1e16, 9007199254740991, 9007199254740992, 9007199254740994, 18014398509481984, -9007199254740991, -9007199254740992, 1e300, 5e-324, std.math.inf(f64), -std.math.inf(f64), std.math.nan(f64), 0.1, 99.95, 1e-7, 4503599627370495.5 };
+    var prng = std.Random.DefaultPrng.init(7);
+    const r = prng.random();
+    var o = Out{};
+    var want: [512]u8 = undefined;
+    for (0..20000 + vals.len) |i| {
+        const v: f64 = if (i < vals.len) vals[i] else switch (i % 4) {
+            0 => @floatFromInt(r.int(i64) >> r.uintLessThan(u6, 63)),
+            1 => @as(f64, @bitCast(r.int(u64))),
+            2 => @as(f64, @floatFromInt(r.intRangeAtMost(i64, -1000000, 1000000))) / 10,
+            else => (r.float(f64) - 0.5) * 1e6,
+        };
+        inline for (.{ @as(?usize, null), @as(?usize, 0), @as(?usize, 1), @as(?usize, 2), @as(?usize, 3), @as(?usize, 4) }) |p| {
+            o.n = 0;
+            o.float(v, p);
+            const w = if (p) |q| try std.fmt.bufPrint(&want, std.fmt.comptimePrint("{{d:.{d}}}", .{q}), .{v}) else try std.fmt.bufPrint(&want, "{d}", .{v});
+            try std.testing.expectEqualStrings(w, o.buf[0..o.n]);
+        }
+    }
 }

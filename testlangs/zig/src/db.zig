@@ -111,7 +111,7 @@ pub const Db = struct {
 
     fn walRecord(db: *Db, payload: []const u8) !void {
         try db.wal_buf.int(u32, @intCast(payload.len));
-        try db.wal_buf.int(u32, std.hash.Crc32.hash(payload));
+        try db.wal_buf.int(u32, sys.crc32(payload));
         try db.wal_buf.bytes(payload);
     }
 
@@ -236,7 +236,7 @@ pub const Db = struct {
             const crc = r.int(u32) catch unreachable;
             if (len > r.rest()) return .{ .ok = have_header, .torn = true, .samples = samples };
             const payload = r.take(len) catch unreachable;
-            if (std.hash.Crc32.hash(payload) != crc or payload.len == 0) return .{ .ok = have_header, .torn = true, .samples = samples };
+            if (sys.crc32(payload) != crc or payload.len == 0) return .{ .ok = have_header, .torn = true, .samples = samples };
             var pr = codec.Reader.init(payload);
             const ty = pr.byte() catch unreachable;
             switch (ty) {
@@ -525,7 +525,7 @@ test "WAL replay survives CRC-valid records with overflowing deltas" {
     const rec = struct {
         fn add(w: *Buf, payload: []const u8) !void {
             try w.int(u32, @intCast(payload.len));
-            try w.int(u32, std.hash.Crc32.hash(payload));
+            try w.int(u32, sys.crc32(payload));
             try w.bytes(payload);
         }
     }.add;
@@ -571,7 +571,7 @@ test "WAL replay ignores a CRC-valid header with an absurd start" {
         const rec = struct {
             fn add(w: *Buf, payload: []const u8) !void {
                 try w.int(u32, @intCast(payload.len));
-                try w.int(u32, std.hash.Crc32.hash(payload));
+                try w.int(u32, sys.crc32(payload));
                 try w.bytes(payload);
             }
         }.add;

@@ -1,0 +1,167 @@
+;;;; Db tests (zig/src/db.zig tests).
+
+(in-package :vitals)
+
+(defun db-test-quiet (msg) (declare (ignore msg)))
+
+(defun db-test-rec (w payload)
+  "Append one WAL record (u32 len, u32 crc, payload) to the codec-buf W."
+  (let ((p (codec-buf-items payload)))
+    (codec-buf-int w 4 (length p))
+    (codec-buf-int w 4 (store-crc32 p))
+    (codec-buf-bytes w p)))
+
+(defun db-test-vals (&rest xs) (coerce xs '(simple-array (signed-byte 64) (*))))
+
+(deftest db-append-recover-torn-tail-seal ()
+  (let ((root (store-tmp-dir "db"))
+        (hour 1796594400))
+    (unwind-protect
+         (progn
+           (let* ((reg (make-series-registry))
+                  (db (db-db-init root (make-store-tiers) reg)))
+             (db-db-recover db (+ hour 10))
+             (series-registry-add reg "cpu" 10)
+             (series-registry-add reg "mem.used" 1)
+             (loop for tm from (+ hour 10) below (+ hour 110)
+                   do (db-db-append db tm (db-test-vals (* (rem tm 7) 10) (+ 1000 (rem tm 3)))))
+             (db-db-sync db)
+             ;; simulate a torn write: append half a record
+             (let ((fd (sys-open-flags (db-db-wal-path db) (logior sb-posix:o-wronly sb-posix:o-append) 0)))
+               (sys-write-all fd (coerce #(50 0 0 0 1 2) 'octets))
+               (sys-close fd))
+             ;; no close(): crash
+             (db-db-deinit db))
+           (let* ((reg (make-series-registry)))
+             ;; a different registration order after restart
+             (series-registry-add reg "mem.used" 1)
+             (let ((db (db-db-init root (make-store-tiers) reg)))
+               (setf (db-db-log db) #'db-test-quiet)
+               (db-db-recover db (+ hour 200))
+               (let ((cpu (series-registry-find reg "cpu"))
+                     (mem (series-registry-find reg "mem.used")))
+                 (check= (* (rem (+ hour 50) 7) 10) (db-db-value-at db cpu (+ hour 50)))
+                 (check= (+ 1000 (rem (+ hour 109) 3)) (db-db-value-at db mem (+ hour 109)))
+                 (check= +missing+ (db-db-value-at db mem (+ hour 110)))
+                 ;; keep appending after recovery, then cross the hour -> seal
+                 (let ((vals (db-test-vals 5 +missing+)))
+                   (setf (aref vals mem) 7 (aref vals cpu) 3)
+                   (db-db-append db (+ hour 200) vals)
+                   (db-db-append db (+ hour 3600 5) vals))
+                 (let ((q (db-db-query db '("cpu" "mem.used") hour (+ hour 7200) 60)))
+                   (check= "1m" (store-result-tier q))
+                   (check= 50 (store-agg-n (store-agg-at q "cpu" 1)))
+                   (check= 1 (store-agg-n (store-agg-at q "cpu" 60)))) ; open chunk
+                 (let ((r (db-db-query db '("cpu") hour (+ hour 7200) 1)))
+                   (check= "raw" (store-result-tier r))
+                   (check= 3 (store-agg-min (store-agg-at r "cpu" 200)))))
+               (db-db-close db)
+               (db-db-deinit db)))
+           ;; restart in the new hour: WAL holds hour+3605; earlier hour sealed
+           (let* ((reg (make-series-registry))
+                  (db (db-db-init root (make-store-tiers) reg)))
+             (db-db-recover db (+ hour 3700))
+             (check= 3 (db-db-value-at db (series-registry-find reg "cpu") (+ hour 3605)))
+             (db-db-sync db)
+             (db-db-deinit db))
+           ;; restart much later: stale WAL chunk is sealed on recovery
+           (let* ((reg (make-series-registry))
+                  (db (db-db-init root (make-store-tiers) reg)))
+             (db-db-recover db (+ hour (* 4 3600)))
+             (check= (db-test-vals hour (+ hour 3600)) (store-list-chunks (store-tier-dir root "raw")))
+             (db-db-deinit db)))
+      (store-rm-tree root))))
+
+(deftest db-wal-garbage-is-tolerated ()
+  (let ((root (store-tmp-dir "walfuzz"))
+        (*random-state* (sb-ext:seed-random-state 99)))
+    (unwind-protect
+         (dotimes (iter 50)
+           (let* ((reg (make-series-registry))
+                  (db (db-db-init root (make-store-tiers) reg))
+                  (junk (make-octets (random 300))))
+             (setf (db-db-log db) #'db-test-quiet)
+             (dotimes (i (length junk)) (setf (aref junk i) (random 256)))
+             ;; a valid prefix sometimes
+             (sys-write-atomic root "wal" junk)
+             (db-db-recover db (+ 1796594400 5))
+             (db-db-deinit db)))
+      (store-rm-tree root))))
+
+(deftest db-wal-replay-survives-overflowing-deltas ()
+  ;; regression: `prev += unzigzag(x - 1)` overflowed i64 and the daemon
+  ;; could not start until the WAL was deleted
+  (let* ((root (store-tmp-dir "waloverflow"))
+         (reg (make-series-registry))
+         (db (db-db-init root (make-store-tiers) reg))
+         (now (+ 1796594400 5))
+         (wal (make-codec-buf)) (p (make-codec-buf)))
+    (unwind-protect
+         (progn
+           (setf (db-db-log db) #'db-test-quiet)
+           (codec-buf-byte p (char-code #\H))
+           (codec-buf-int p 8 (store-tier-chunk-start (store-tiers-raw (db-db-tiers db)) now))
+           (codec-buf-int p 4 (db-db-interval db))
+           (db-test-rec wal p)
+           (codec-buf-clear p)
+           (codec-buf-byte p (char-code #\D))
+           (codec-buf-varint p 0)
+           (codec-buf-varint p 1)
+           (codec-buf-str p "x")
+           (db-test-rec wal p)
+           (dotimes (slot 3)
+             (codec-buf-clear p)
+             (codec-buf-byte p (char-code #\S))
+             (codec-buf-varint p slot)
+             (codec-buf-varint p 1)
+             (codec-buf-varint p (1- +max-u64+)) ; zigzag of maxInt(i64), plus 1
+             (db-test-rec wal p))
+           (sys-write-atomic root "wal" (codec-buf-items wal))
+           (db-db-recover db now)
+           ;; wrapping: min+1, 2, min+3 (clamped to i32)
+           (check= (1+ +min-i32+) (db-db-value-at db 0 (+ 1796594400 2)))
+           (check= 2 (db-db-value-at db 0 (+ 1796594400 1))))
+      (db-db-deinit db)
+      (store-rm-tree root))))
+
+(deftest db-wal-replay-ignores-absurd-header-start ()
+  ;; regression: start + slot * interval overflowed i64 (daemon crash loop)
+  (let ((root (store-tmp-dir "walstart"))
+        (now (+ 1796594400 5)))
+    (unwind-protect
+         (dolist (start (list (- +max-i64+ 100) (+ +min-i64+ 7) 1796594400))
+           (let* ((reg (make-series-registry))
+                  (db (db-db-init root (make-store-tiers) reg))
+                  (wal (make-codec-buf)) (p (make-codec-buf)))
+             (setf (db-db-log db) #'db-test-quiet)
+             (codec-buf-byte p (char-code #\H))
+             (codec-buf-int p 8 start)
+             (codec-buf-int p 4 (db-db-interval db))
+             (db-test-rec wal p)
+             (codec-buf-clear p)
+             (codec-buf-byte p (char-code #\D))
+             (codec-buf-varint p 0)
+             (codec-buf-varint p 0)     ; scale 0 is invalid too
+             (codec-buf-str p "x")
+             (db-test-rec wal p)
+             (codec-buf-clear p)
+             (codec-buf-byte p (char-code #\S))
+             (codec-buf-varint p 3599)
+             (codec-buf-varint p 1)
+             (codec-buf-varint p 5)
+             (db-test-rec wal p)
+             (sys-write-atomic root "wal" (codec-buf-items wal))
+             (db-db-recover db now)
+             (check= (store-tier-chunk-start (store-tiers-raw (db-db-tiers db)) now) (db-db-open-start db))
+             (let ((id (series-registry-find reg "x")))
+               (if id
+                   (progn
+                     (check (sys-sane-time start)) ; replayed only from a sane header
+                     (check= 1 (series-series-scale (series-registry-get reg id)))
+                     (check= 2 (db-db-value-at db id (+ start 3599))) ; unzigzag(5 - 1)
+                     (db-db-append db (+ now 1) (db-test-vals 7)))
+                   (progn
+                     (check (not (sys-sane-time start)))
+                     (db-db-append db (+ now 1) (db-test-vals)))))
+             (db-db-deinit db)))
+      (store-rm-tree root))))

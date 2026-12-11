@@ -50,17 +50,26 @@ proc encodeResult*(b: var string, res: QResult) =
   let ns = min(res.series.len, 0xffff)
   b.addU16(uint16(ns))
   for k in 0 ..< ns:
-    let s = res.series[k]
+    template s: untyped = res.series[k]
     b.addStr16(s.name)
     b.addU32(if s.scale == 0: 1'u32 else: s.scale)
+    # the buckets: 16 bytes each, written in place (sized once)
+    var o = b.len
+    b.setLen(o + 16 * s.aggs.len)
     for a in s.aggs:
+      var q: array[4, int32]
       if a.n == 0:
-        b.addI32(0); b.addI32(NONE); b.addI32(NONE); b.addI32(NONE)
+        q = [0'i32, NONE, NONE, NONE]
       else:
-        b.addI32(int32(min(a.n, int64(high(int32)))))
-        b.addI32(clamp32(a.min))
-        b.addI32(clamp32(f2i(a.sum / float64(a.n))))
-        b.addI32(clamp32(a.max))
+        q = [int32(min(a.n, int64(high(int32)))), clamp32(a.min), clamp32(f2i(a.sum / float64(a.n))),
+             clamp32(a.max)]
+      when cpuEndian == littleEndian:
+        copyMem(addr b[o], addr q[0], 16)
+        o += 16
+      else:
+        for x in q:
+          b.wrLe32(o, cast[uint32](x))
+          o += 4
   frameEnd(b, at)
 
 type
@@ -95,8 +104,17 @@ proc decodeResult*(payload: openArray[char]): RFrame =
     s.scale = r.u32()
     if uint64(result.nb) * 16 > uint64(r.rest): corrupt()
     s.b = newSeq[Bucket](result.nb)
-    for bk in s.b.mitems:
-      bk = Bucket(n: r.i32(), min: r.i32(), avg: r.i32(), max: r.i32())
+    # length checked above: take the buckets straight from the payload
+    var o = r.pos
+    when cpuEndian == littleEndian and sizeof(Bucket) == 16:
+      if s.b.len > 0: copyMem(addr s.b[0], unsafeAddr payload[o], 16 * s.b.len)
+      o += 16 * s.b.len
+    else:
+      for bk in s.b.mitems:
+        bk = Bucket(n: cast[int32](rdLe32(payload, o)), min: cast[int32](rdLe32(payload, o + 4)),
+                    avg: cast[int32](rdLe32(payload, o + 8)), max: cast[int32](rdLe32(payload, o + 12)))
+        o += 16
+    r.pos = o
 
 proc resultToFrame*(res: QResult): RFrame =
   ## A local result as if it had come over the wire.
@@ -143,15 +161,32 @@ proc connectTimeout(fd: cint, address: ptr SockAddr, len: SockLen, ms: cint): bo
   discard getsockopt(SocketHandle(fd), SOL_SOCKET, SO_ERROR, addr err, addr elen)
   err == 0
 
-proc unixAddr*(path: string, sa: var Sockaddr_un): bool =
+const bsdSun = defined(macosx) or defined(freebsd) or defined(openbsd) or defined(netbsd)
+type
+  UnixSockAddr* = object
+    ## struct sockaddr_un with the platform's real layout: Nim's posix module
+    ## declares sun_path as 92 bytes on macOS, where the kernel allows 104.
+    when bsdSun:
+      len: uint8
+      family: uint8
+      path: array[104, char]
+    else:
+      family: uint16
+      path: array[108, char]
+
+proc unixAddr*(path: string, sa: var UnixSockAddr): bool =
   zeroMem(addr sa, sizeof(sa))
-  sa.sun_family = TSa_Family(AF_UNIX)
-  if path.len >= sizeof(sa.sun_path): return false
-  for i, c in path: sa.sun_path[i] = c
+  when bsdSun:
+    sa.len = uint8(sizeof(sa))
+    sa.family = uint8(AF_UNIX)
+  else:
+    sa.family = uint16(AF_UNIX)
+  if path.len >= sizeof(sa.path): return false
+  for i, c in path: sa.path[i] = c
   true
 
 proc connectUnix(path: string): cint =
-  var sa: Sockaddr_un
+  var sa: UnixSockAddr
   if not unixAddr(path, sa): return -1
   let fd = cint(socket(AF_UNIX, SOCK_STREAM, 0))
   if fd < 0: return -1
@@ -250,7 +285,11 @@ proc await*(c: var Conn, want: char, timeoutMs: cint): string =
     var ty: char
     var p: Slice[int]
     while c.pollFrame(ty, p):
-      if ty == want: return c.inp[p]
+      if ty == want:
+        # one copy of the payload (a slice of a string copies byte by byte)
+        result = newString(p.len)
+        if p.len > 0: copyMem(addr result[0], addr c.inp[p.a], p.len)
+        return
       if ty == respErr:
         eprint("vitals: server error: " & c.inp[p] & "\n")
         raise newException(ServerError, c.inp[p])

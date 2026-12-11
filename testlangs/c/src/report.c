@@ -820,8 +820,11 @@ int cmd_export(config_t *cfg, const char *host, const char *since_arg, const cha
         int64_t ts = start + (int64_t)i * step;
         struct tm tm;
         local_tm(ts, &tm);
-        out_printf("%04d-%02d-%02dT%02d:%02d:%02d,%lld", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
-                   tm.tm_sec, (long long)ts);
+        /* the row timestamp is formatted straight into the output buffer */
+        char *o = out_room(96);
+        int k = snprintf(o, 96, "%04d-%02d-%02dT%02d:%02d:%02d,%lld", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                         tm.tm_hour, tm.tm_min, tm.tm_sec, (long long)ts);
+        out_commit(k < 0 ? 0 : k < 96 ? (size_t)k : 95);
         /* the cells go straight into the output buffer: t[0] is the comma */
         t[0] = ',';
         for (size_t c = 0; c < nn; c++) {

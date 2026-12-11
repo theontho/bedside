@@ -1,8 +1,10 @@
 #include "util.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <dirent.h>
 #include <fcntl.h>
@@ -129,22 +131,40 @@ std::optional<std::string_view> Reader::str16() {
 
 // ------------------------------------------------------------------ crc32
 
+// Slicing-by-8: the same hand-written algorithm as the other ports without a
+// standard-library CRC (8 KiB of tables, 8 bytes per step, then the plain
+// byte-at-a-time table for the tail). Little-endian hosts only.
 namespace {
-constexpr std::array<uint32_t, 256> make_crc_table() {
-    std::array<uint32_t, 256> t{};
+using CrcTables = std::array<std::array<uint32_t, 256>, 8>;
+constexpr CrcTables make_crc_tables() {
+    CrcTables t{};
     for (uint32_t i = 0; i < 256; i++) {
         uint32_t c = i;
         for (int k = 0; k < 8; k++) c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-        t[i] = c;
+        t[0][i] = c;
     }
+    for (uint32_t i = 0; i < 256; i++)
+        for (size_t k = 1; k < 8; k++) t[k][i] = (t[k - 1][i] >> 8) ^ t[0][t[k - 1][i] & 0xff];
     return t;
 }
-constexpr auto kCrcTable = make_crc_table();
+constexpr CrcTables kCrc = make_crc_tables();
 }  // namespace
 
 uint32_t crc32(std::string_view data) {
+    const auto* p = reinterpret_cast<const unsigned char*>(data.data());
+    size_t n = data.size();
     uint32_t c = 0xFFFFFFFFu;
-    for (unsigned char ch : data) c = kCrcTable[(c ^ ch) & 0xff] ^ (c >> 8);
+    while (n >= 8) {
+        uint32_t lo, hi;
+        std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + 4, 4);
+        lo ^= c;
+        c = kCrc[7][lo & 0xff] ^ kCrc[6][(lo >> 8) & 0xff] ^ kCrc[5][(lo >> 16) & 0xff] ^ kCrc[4][lo >> 24] ^
+            kCrc[3][hi & 0xff] ^ kCrc[2][(hi >> 8) & 0xff] ^ kCrc[1][(hi >> 16) & 0xff] ^ kCrc[0][hi >> 24];
+        p += 8;
+        n -= 8;
+    }
+    while (n--) c = kCrc[0][(c ^ *p++) & 0xff] ^ (c >> 8);
     return c ^ 0xFFFFFFFFu;
 }
 
@@ -158,20 +178,30 @@ int64_t f2i(double x) {
 
 // ------------------------------------------------------------------ files
 
+ssize_t read_append(int fd, std::string& s, size_t min_room) {
+    const size_t old = s.size();
+    const size_t room = std::max(s.capacity() - old, min_room);
+    ssize_t r = 0;
+    int err = 0;
+    s.resize_and_overwrite(old + room, [&](char* p, size_t) {
+        r = ::read(fd, p + old, room);
+        if (r < 0) err = errno;
+        return old + (r > 0 ? static_cast<size_t>(r) : 0);
+    });
+    if (r < 0) errno = err;
+    return r;
+}
+
 Result<std::string> read_file(const std::string& path, size_t max) {
     Fd fd = open_fd(path, O_RDONLY);
     if (!fd) return fail_errno(path);
     std::string out;
     for (;;) {
-        size_t old = out.size();
-        out.resize(old + 65536);
-        ssize_t r = ::read(fd.get(), out.data() + old, 65536);
+        ssize_t r = read_append(fd.get(), out);
         if (r < 0) {
-            out.resize(old);
             if (errno == EINTR) continue;
             return fail_errno(path);
         }
-        out.resize(old + static_cast<size_t>(r));
         if (r == 0) break;
         if (out.size() > max) return fail_errno(path, EFBIG);
     }
@@ -624,8 +654,15 @@ std::string human_bytes(double n) {
 // ------------------------------------------------------------------ stdout
 
 namespace {
+// 64 KiB, as every port: a full buffer is written before an append that would
+// overflow it, and a write larger than the buffer goes straight out
+constexpr size_t kOutCap = 65536;
 std::string& obuf() {
-    static std::string b;
+    static std::string b = [] {
+        std::string s;
+        s.reserve(kOutCap);
+        return s;
+    }();
     return b;
 }
 }  // namespace
@@ -638,8 +675,12 @@ void out_flush() {
 
 void out_write(std::string_view s) {
     auto& b = obuf();
+    if (s.size() > kOutCap - b.size()) out_flush();
+    if (s.size() > kOutCap) {
+        (void)write_all(1, s);
+        return;
+    }
     b.append(s);
-    if (b.size() >= 8192) out_flush();
 }
 
 void out_pad(std::string_view s, int width, char align) {
