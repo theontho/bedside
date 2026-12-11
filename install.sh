@@ -47,9 +47,9 @@ if [ "$(uname -s)" = Linux ]; then
     mv -f "$rapl.new" "$rapl"
     if [ -n "$had_cap" ]; then
       echo "installed $rapl; it lost its capability: sudo setcap cap_dac_read_search=ep $rapl"
-      echo "  then restart the daemon (it starts the helper once): systemctl --user restart bedside"
+      echo "  (the daemon picks the helper up within a minute; no restart needed)"
     else
-      echo "installed $rapl (for CPU power: sudo setcap cap_dac_read_search=ep $rapl)"
+      echo "installed $rapl (for CPU power: sudo setcap cap_dac_read_search=ep $rapl; picked up within a minute)"
     fi
   fi
 fi
