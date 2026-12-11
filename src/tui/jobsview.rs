@@ -165,6 +165,20 @@ impl Feed {
         self.have
     }
 
+    /// Running jobs as of the last answer (at most `MAX_ROWS`).
+    pub fn running(&self) -> usize {
+        self.live.len()
+    }
+
+    /// The totals by label held, summed: (the start they count from, jobs,
+    /// Wh), None before a `JOBS_GROUPS` answer. Labels the daemon left out
+    /// (the least energy) are not in them.
+    pub fn group_totals(&self) -> Option<(i64, f64, f64)> {
+        // (0.0 + : an empty sum is -0.0)
+        (self.groups_from != 0)
+            .then(|| (self.groups_from, 0.0 + self.groups.iter().map(|g| g.jobs).sum::<f64>(), 0.0 + self.groups.iter().map(|g| g.wh).sum::<f64>()))
+    }
+
     /// The `since` to ask with: the whole day until an answer came, then
     /// from shortly before the newest end held. (An answer covering more,
     /// as from a daemon that ignores it, is merged all the same.)
