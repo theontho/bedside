@@ -215,11 +215,8 @@ pub fn draw(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Sr
         for cx in 0..w {
             let v = src.at(w, cx);
             let lv = level_n(v, o.top, h * per_row);
-            let val_fg = if o.color == ColorBy::Value && lv > 0 {
-                o.grad.at(if o.top > 0.0 { v.unwrap_or(0.0) as f64 / o.top } else { 0.0 })
-            } else {
-                Ink::Default
-            };
+            let val_fg =
+                if o.color == ColorBy::Value && lv > 0 { o.grad.at(if o.top > 0.0 { v.unwrap_or(0.0) as f64 / o.top } else { 0.0 }) } else { Ink::Default };
             for r in 0..h {
                 let base = if o.dir == Dir::Up { (h - 1 - r) * per_row } else { r * per_row };
                 let f = lv.saturating_sub(base).min(per_row);
@@ -241,11 +238,7 @@ pub fn draw(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Sr
                     _ => ' ',
                 };
                 let fg = if o.color == ColorBy::Height {
-                    if r < row_fg.len() {
-                        row_fg[r]
-                    } else {
-                        o.grad.at((if o.dir == Dir::Up { h - r } else { r + 1 }) as f64 / h as f64)
-                    }
+                    if r < row_fg.len() { row_fg[r] } else { o.grad.at((if o.dir == Dir::Up { h - r } else { r + 1 }) as f64 / h as f64) }
                 } else {
                     val_fg
                 };
@@ -283,11 +276,7 @@ pub fn draw(s: &mut Screen, x: usize, y: usize, w: usize, h: usize, src: &dyn Sr
                 continue;
             }
             let fg = if o.color == ColorBy::Height {
-                if r < row_fg.len() {
-                    row_fg[r]
-                } else {
-                    o.grad.at((if o.dir == Dir::Up { h - r } else { r + 1 }) as f64 / h as f64)
-                }
+                if r < row_fg.len() { row_fg[r] } else { o.grad.at((if o.dir == Dir::Up { h - r } else { r + 1 }) as f64 / h as f64) }
             } else {
                 val_fg
             };

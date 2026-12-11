@@ -438,7 +438,13 @@ fn claude_meta(v: &Value, ctx: &mut Ctx) {
                 let n = |k: &str| num(mu, &[k]);
                 // older lines have no 5m/1h split: their cost stands as logged
                 let t = mu.get("cacheCreationEphemeral1hInputTokens").map(|_| {
-                    [n("inputTokens"), n("outputTokens"), n("cacheReadInputTokens"), n("cacheCreationEphemeral5mInputTokens"), n("cacheCreationEphemeral1hInputTokens")]
+                    [
+                        n("inputTokens"),
+                        n("outputTokens"),
+                        n("cacheReadInputTokens"),
+                        n("cacheCreationEphemeral5mInputTokens"),
+                        n("cacheCreationEphemeral1hInputTokens"),
+                    ]
                 });
                 logged.push((model.clone(), prices::check_logged(model, t, n("webSearchRequests"), cost)));
             }
@@ -857,19 +863,31 @@ mod tests {
         assert_eq!((ctx.session.as_str(), ctx.cwd.as_str()), ("p-1", "/home/u/p"));
 
         let rec = |seq: u32| {
-            format!(r#"{{"type":"session.usage_record","timestamp":"2026-12-08T10:00:00Z","data":{{"usage":{{"model":"m-x","inputTokens":1000,"outputTokens":10,"cacheReadTokens":600,"cacheWriteTokens":300,"reasoningTokens":4,"cost":1.0,"accounting":{{"sequence":{seq}}}}}}}}}"#)
+            format!(
+                r#"{{"type":"session.usage_record","timestamp":"2026-12-08T10:00:00Z","data":{{"usage":{{"model":"m-x","inputTokens":1000,"outputTokens":10,"cacheReadTokens":600,"cacheWriteTokens":300,"reasoningTokens":4,"cost":1.0,"accounting":{{"sequence":{seq}}}}}}}}}"#
+            )
         };
         let (ctx, f) = run(
             Kind::Copilot,
-            &[r#"{"type":"session.start","data":{"sessionId":"c-1","context":{"cwd":"/home/u/c","branch":"dev"}},"timestamp":"2026-12-08T09:00:00Z"}"#, &rec(1), &rec(1), &rec(2)],
+            &[
+                r#"{"type":"session.start","data":{"sessionId":"c-1","context":{"cwd":"/home/u/c","branch":"dev"}},"timestamp":"2026-12-08T09:00:00Z"}"#,
+                &rec(1),
+                &rec(1),
+                &rec(2),
+            ],
         );
         assert_eq!(f.events.len(), 2, "sequence dedupes");
         assert_eq!((f.events[0].usage.inp, f.events[0].usage.cache_r, f.events[0].usage.cache_w), (100, 600, 300));
         assert_eq!(f.events[0].usage.cost, None);
         assert_eq!(ctx.cwd, "/home/u/c");
 
-        let step = |i: u32| format!(r#"{{"step_index":{i},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-08T10:00:00Z","model":"g-1","input_tokens":50,"cache_read_tokens":70,"output_tokens":9,"tool_calls":[]}}"#);
-        let (_, f) = run(Kind::Agy, &[&step(1), r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","input_tokens":5}"#, &step(3), &step(3), &step(2)]);
+        let step = |i: u32| {
+            format!(
+                r#"{{"step_index":{i},"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-08T10:00:00Z","model":"g-1","input_tokens":50,"cache_read_tokens":70,"output_tokens":9,"tool_calls":[]}}"#
+            )
+        };
+        let (_, f) =
+            run(Kind::Agy, &[&step(1), r#"{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","input_tokens":5}"#, &step(3), &step(3), &step(2)]);
         assert_eq!(f.events.len(), 2, "step_index dedupes and orders");
         assert_eq!(f.events[0].usage.tokens(), 129);
     }
@@ -912,7 +930,9 @@ mod tests {
     #[test]
     fn claude_seen_cost_state_and_derived_from() {
         let resp = |sess: &str, id: &str| {
-            format!(r#"{{"type":"assistant","sessionId":"{sess}","isSidechain":false,"timestamp":"2026-12-08T10:00:00Z","requestId":"r{id}","message":{{"id":"m{id}","model":"claude-sonnet-5-5","usage":{{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"server_tool_use":{{"web_search_requests":2}},"inference_geo":"us"}}}}}}"#)
+            format!(
+                r#"{{"type":"assistant","sessionId":"{sess}","isSidechain":false,"timestamp":"2026-12-08T10:00:00Z","requestId":"r{id}","message":{{"id":"m{id}","model":"claude-sonnet-5-5","usage":{{"input_tokens":1000000,"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"server_tool_use":{{"web_search_requests":2}},"inference_geo":"us"}}}}}}"#
+            )
         };
         let mut seen = Seen::default();
         let (ctx, f) = run_seen(Kind::Claude, &[&resp("a", "1")], &mut seen);
@@ -924,7 +944,9 @@ mod tests {
         assert_eq!(seen.keys.len(), 2);
 
         let cs = |sess: &str, split: &str, unknown: bool| {
-            format!(r#"{{"type":"cost-state","sessionId":"{sess}","totalCostUSD":9,"modelUsage":{{"claude-opus-5-5":{{"inputTokens":0,"outputTokens":0,"cacheReadInputTokens":0,"cacheCreationInputTokens":1000000{split},"webSearchRequests":0,"costUSD":8}},"x-model":{{"costUSD":1}}}},"hasUnknownModelCost":{unknown}}}"#)
+            format!(
+                r#"{{"type":"cost-state","sessionId":"{sess}","totalCostUSD":9,"modelUsage":{{"claude-opus-5-5":{{"inputTokens":0,"outputTokens":0,"cacheReadInputTokens":0,"cacheCreationInputTokens":1000000{split},"webSearchRequests":0,"costUSD":8}},"x-model":{{"costUSD":1}}}},"hasUnknownModelCost":{unknown}}}"#
+            )
         };
         let split = r#","cacheCreationEphemeral5mInputTokens":1000000,"cacheCreationEphemeral1hInputTokens":0"#;
         let (ctx, _) = run(Kind::Claude, &[&resp("a", "1"), &cs("a", "", false)]);
@@ -933,11 +955,16 @@ mod tests {
         // 1M 5-minute writes cost $5 on opus 5.5: a log that says $8 is held to $5.10
         let (ctx, _) = run(Kind::Claude, &[&resp("a", "1"), &cs("a", split, false)]);
         assert!((ctx.logged[0].1 - 5.1).abs() < 1e-9);
-        for (lines, why) in [(vec![resp("a", "1"), cs("other", "", false)], "another session"), (vec![resp("a", "1"), cs("a", "", true)], "unknown model cost")] {
+        for (lines, why) in [(vec![resp("a", "1"), cs("other", "", false)], "another session"), (vec![resp("a", "1"), cs("a", "", true)], "unknown model cost")]
+        {
             let l: Vec<&str> = lines.iter().map(String::as_str).collect();
             assert!(!run(Kind::Claude, &l).0.pending, "{why}");
         }
-        let derived = |via: &str| format!(r#"{{"type":"derived-from","v":1,"sessionId":"a","sessions":[{{"type":"claude_code_session","id":"p","via":"{via}"}},{{"type":"claude_code_session","id":"a","via":"compact"}}]}}"#);
+        let derived = |via: &str| {
+            format!(
+                r#"{{"type":"derived-from","v":1,"sessionId":"a","sessions":[{{"type":"claude_code_session","id":"p","via":"{via}"}},{{"type":"claude_code_session","id":"a","via":"compact"}}]}}"#
+            )
+        };
         for (via, foreign) in [("background", true), ("clear", false), ("subprocess", false)] {
             assert_eq!(run(Kind::Claude, &[&derived(via)]).0.foreign, foreign, "{via}");
         }

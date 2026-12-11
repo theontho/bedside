@@ -16,8 +16,8 @@
 //! end of a loopback socket pair by two small threads, one per direction;
 //! the other end is the `LocalStream` the loops read and write. Local
 //! traffic is small, so the extra copy costs nothing measurable.
-use super::ffi::*;
 use super::Handle;
+use super::ffi::*;
 use super::net::{AsRawFd, RawFd, tcp_pair};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -322,7 +322,8 @@ fn create_instance(name: &str, sd: &Sd, first: bool) -> io::Result<Handle> {
     let w = super::wide(name);
     let open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | if first { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
     // SAFETY: w is NUL-terminated; sa and its descriptor are valid.
-    let h = unsafe { CreateNamedPipeW(w.as_ptr(), open, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, PIPE_BUF, PIPE_BUF, 0, &mut sa) };
+    let h =
+        unsafe { CreateNamedPipeW(w.as_ptr(), open, PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, PIPE_UNLIMITED_INSTANCES, PIPE_BUF, PIPE_BUF, 0, &mut sa) };
     if h == INVALID_HANDLE_VALUE {
         let e = last_error();
         if first && e == ERROR_ACCESS_DENIED {

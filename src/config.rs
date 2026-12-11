@@ -222,7 +222,8 @@ pub fn finish(cfg: &mut Config) {
         cfg.socket = default_socket(&cfg.data_dir);
     }
     if cfg.agent_coord_dir.as_os_str().is_empty() {
-        cfg.agent_coord_dir = if sys::IS_WINDOWS { state_home().join("agent-coord") } else { PathBuf::from(format!("{}/.local/state/agent-coord", sys::home())) };
+        cfg.agent_coord_dir =
+            if sys::IS_WINDOWS { state_home().join("agent-coord") } else { PathBuf::from(format!("{}/.local/state/agent-coord", sys::home())) };
     }
     if cfg.cgroup_root.as_os_str().is_empty() {
         let uid = sys::uid();
@@ -236,11 +237,7 @@ pub fn finish(cfg: &mut Config) {
 
 fn unquote(v: &str) -> &str {
     let b = v.as_bytes();
-    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
-        &v[1..v.len() - 1]
-    } else {
-        v
-    }
+    if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] { &v[1..v.len() - 1] } else { v }
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -296,10 +293,12 @@ fn parse_host(name: &str, val_raw: &str) -> Result<Host, String> {
         let val = unquote(val.trim());
         match unquote(k.trim()) {
             "addr" => h.addr = val.to_string(),
-            "token" => h.token = match val.strip_prefix("file:") {
-                Some(p) => format!("file:{}", expand(p)),
-                None => val.to_string(),
-            },
+            "token" => {
+                h.token = match val.strip_prefix("file:") {
+                    Some(p) => format!("file:{}", expand(p)),
+                    None => val.to_string(),
+                }
+            }
             _ => {}
         }
     }
@@ -310,11 +309,7 @@ fn parse_host(name: &str, val_raw: &str) -> Result<Host, String> {
 }
 
 fn parse_array(v: &str) -> Vec<String> {
-    v.trim_matches(|c| c == ' ' || c == '[' || c == ']')
-        .split(',')
-        .map(|item| unquote(item.trim_matches(' ')).to_string())
-        .filter(|t| !t.is_empty())
-        .collect()
+    v.trim_matches(|c| c == ' ' || c == '[' || c == ']').split(',').map(|item| unquote(item.trim_matches(' ')).to_string()).filter(|t| !t.is_empty()).collect()
 }
 
 /// A bare number in the retention section means days.
@@ -408,7 +403,8 @@ pub fn apply(cfg: &mut Config, text: &str) -> Result<(), String> {
                 _ => {}
             },
             "agent_prices" => {
-                let p = crate::agents::prices::parse_entry(val).ok_or_else(|| format!("line {}: want \"input, output, cache_read[, write_5m, write_1h]\" in USD per million tokens", lineno + 1))?;
+                let p = crate::agents::prices::parse_entry(val)
+                    .ok_or_else(|| format!("line {}: want \"input, output, cache_read[, write_5m, write_1h]\" in USD per million tokens", lineno + 1))?;
                 cfg.agent_prices.retain(|(m, _)| m != key);
                 cfg.agent_prices.push((key.to_string(), p));
             }
@@ -510,7 +506,8 @@ url = "http://192.0.2.10"
     #[test]
     fn config_numbers_out_of_range_saturate() {
         let mut cfg = Config::default();
-        apply(&mut cfg, "interval = 1e30\nfsync_seconds = nan\n[retention]\nraw = 999999999y\n1m = -106751991167300\n[plug]\nchannel = -3\ninterval = inf\n").unwrap();
+        apply(&mut cfg, "interval = 1e30\nfsync_seconds = nan\n[retention]\nraw = 999999999y\n1m = -106751991167300\n[plug]\nchannel = -3\ninterval = inf\n")
+            .unwrap();
         assert_eq!(cfg.interval, 3600);
         assert_eq!(cfg.fsync_seconds, 1);
         assert_eq!(cfg.plug.channel, 0);

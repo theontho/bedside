@@ -258,11 +258,7 @@ fn unversioned(bin: &str) -> Option<String> {
         let Some(at) = bin.find(marker) else { continue };
         let rest = &bin[at + marker.len()..];
         let (_version, tail) = rest.split_once(sep)?;
-        return Some(if sep == '/' {
-            format!("{}/opt/bedside/{tail}", &bin[..at])
-        } else {
-            format!("{}{marker}current\\{tail}", &bin[..at])
-        });
+        return Some(if sep == '/' { format!("{}/opt/bedside/{tail}", &bin[..at]) } else { format!("{}{marker}current\\{tail}", &bin[..at]) });
     }
     None
 }
@@ -350,13 +346,23 @@ mod tests {
 
     #[cfg(unix)]
     fn env(os: Os) -> Env {
-        Env { os, bin: "/opt/bedside bin/bedside".into(), home: "/home/mac".into(), uid: 501, unit_dir: "/home/mac/.config/systemd/user".into(), user: String::new() }
+        Env {
+            os,
+            bin: "/opt/bedside bin/bedside".into(),
+            home: "/home/mac".into(),
+            uid: 501,
+            unit_dir: "/home/mac/.config/systemd/user".into(),
+            user: String::new(),
+        }
     }
 
     #[test]
     fn unversioned_paths_survive_upgrades() {
         assert_eq!(unversioned("/opt/homebrew/Cellar/bedside/0.2.0/bin/bedside").as_deref(), Some("/opt/homebrew/opt/bedside/bin/bedside"));
-        assert_eq!(unversioned("/home/linuxbrew/.linuxbrew/Cellar/bedside/0.2.0_1/bin/bedside").as_deref(), Some("/home/linuxbrew/.linuxbrew/opt/bedside/bin/bedside"));
+        assert_eq!(
+            unversioned("/home/linuxbrew/.linuxbrew/Cellar/bedside/0.2.0_1/bin/bedside").as_deref(),
+            Some("/home/linuxbrew/.linuxbrew/opt/bedside/bin/bedside")
+        );
         assert_eq!(unversioned(r"C:\Users\me\scoop\apps\bedside\0.2.0\bedside.exe").as_deref(), Some(r"C:\Users\me\scoop\apps\bedside\current\bedside.exe"));
         assert_eq!(unversioned("/home/me/.local/bin/bedside"), None);
         assert_eq!(unversioned("/usr/bin/bedside"), None);
