@@ -1,0 +1,4 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+mac,tui,600,9.28,3.22,28.33,1123,1118,1134,WindowServer 23%; rustc 10%; ArqAgent 9%; Rex 8%; runningboardd 7%; CodexBar 6%; WhatsApp 5%; Shortcuts 5%
+gpu-box,tui,600,44.31,9.74,83.22,1927,663,3806,python 248%; python3 32%; chromium 8%; [chromium] 4%; [python] 2%; agent-coord 2%; [pt_main_thread] 2%; [kcompactd0] 0%
+nas,tui,600,11.11,4.82,18.46,452,428,474,python3.13 97%; pi 31%; chrome-headless-shell 26%; node 21%; python 17%; gitleaks 15%; tmux 2%; git 1%
