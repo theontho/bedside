@@ -721,6 +721,13 @@ impl<'a> Daemon<'a> {
                 }
             }
             let wait_ns = next_ns - sys::now_ns();
+            if wait_ns > iv {
+                // the clock was set back: sample from now on rather than
+                // waiting for the old time to come round (Db::append then
+                // seals and reopens the earlier hour)
+                next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
+                continue;
+            }
             if wait_ns <= 0 {
                 let t = next_ns.div_euclid(1_000_000_000) as i64;
                 if let Err(e) = self.tick(t) {

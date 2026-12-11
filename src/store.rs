@@ -248,6 +248,57 @@ pub struct RawSeries<'a> {
     pub vals: &'a [i64],
 }
 
+/// One series of a raw chunk, decoded (one value per slot).
+pub struct OwnedSeries {
+    pub name: String,
+    pub scale: u32,
+    pub vals: Vec<i64>,
+}
+
+/// Encode a raw chunk file.
+pub fn encode_raw(scratch: &mut Scratch, start: i64, interval: u32, slots: u32, series: &[OwnedSeries]) -> io::Result<Vec<u8>> {
+    let mut w = ChunkWriter::new(Kind::Raw, start, interval, slots);
+    for s in series {
+        w.add_series(scratch, &s.name, s.scale, &[&s.vals])?;
+    }
+    Ok(w.finish())
+}
+
+/// The series of a raw chunk file for `start` with this interval and slot
+/// count; Corrupt when the data is not one.
+pub fn decode_raw(data: &[u8], start: i64, interval: u32, slots: u32) -> Result<Vec<OwnedSeries>, Corrupt> {
+    let mut r = ChunkReader::open(data)?;
+    if r.kind != Kind::Raw || r.start != start || r.interval != interval || r.slots != slots {
+        return Err(Corrupt);
+    }
+    let (mut out, mut u) = (Vec::new(), Vec::new());
+    while let Some(e) = r.next_entry()? {
+        let mut vals = vec![MISSING; slots as usize];
+        decode_entry(&e, &mut vals, slots as usize, &mut u)?;
+        out.push(OwnedSeries { name: e.name.into_owned(), scale: e.scale.max(1), vals });
+    }
+    Ok(out)
+}
+
+/// Merge the series of a raw chunk already on disk for the same hour into
+/// `into`. A slot keeps the value `into` has and takes the old one only where
+/// `into` has none, so nothing stored before is lost and the newer sample
+/// wins where both have one.
+pub fn merge_raw(into: &mut Vec<OwnedSeries>, old: Vec<OwnedSeries>) {
+    for o in old {
+        match into.iter_mut().find(|s| s.name == o.name) {
+            Some(s) => {
+                for (v, &ov) in s.vals.iter_mut().zip(&o.vals) {
+                    if *v == MISSING && ov != MISSING {
+                        *v = rescale(ov, o.scale, s.scale);
+                    }
+                }
+            }
+            None => into.push(o),
+        }
+    }
+}
+
 pub fn rescale(v: i64, from: u32, to: u32) -> i64 {
     if from == to {
         return v;

@@ -36,16 +36,22 @@ impl Kind {
 /// cache writes), cached input (cache reads), output.
 pub type Tk = [u64; 3];
 
+// Token sums saturate: counts come from agent logs, and an overflow would
+// abort the daemon (release builds check overflow and abort on panic).
+
 /// Tokens of `t` that a rate counts: `skip` is the `g` request's flags,
 /// whose `proto::AGENTS_SKIP_*` bits leave a kind out.
 pub fn counted(t: &Tk, skip: u8) -> u64 {
     use crate::proto::{AGENTS_SKIP_CACHED, AGENTS_SKIP_INPUT, AGENTS_SKIP_OUTPUT};
-    [(AGENTS_SKIP_INPUT, t[0]), (AGENTS_SKIP_CACHED, t[1]), (AGENTS_SKIP_OUTPUT, t[2])].iter().filter(|(b, _)| skip & b == 0).map(|(_, v)| v).sum()
+    [(AGENTS_SKIP_INPUT, t[0]), (AGENTS_SKIP_CACHED, t[1]), (AGENTS_SKIP_OUTPUT, t[2])]
+        .iter()
+        .filter(|(b, _)| skip & b == 0)
+        .fold(0, |a, (_, v)| a.saturating_add(*v))
 }
 
 pub fn tk_add(a: &mut Tk, b: &Tk) {
     for (x, y) in a.iter_mut().zip(b) {
-        *x += y;
+        *x = x.saturating_add(*y);
     }
 }
 
@@ -64,18 +70,18 @@ pub struct Usage {
 
 impl Usage {
     pub fn tokens(&self) -> u64 {
-        self.inp + self.out + self.cache_r + self.cache_w
+        self.inp.saturating_add(self.out).saturating_add(self.cache_r).saturating_add(self.cache_w)
     }
     /// The three kinds a rate can count (`Tk`).
     pub fn tk(&self) -> Tk {
-        [self.inp + self.cache_w, self.cache_r, self.out]
+        [self.inp.saturating_add(self.cache_w), self.cache_r, self.out]
     }
     pub fn add(&mut self, o: &Usage) {
-        self.inp += o.inp;
-        self.out += o.out;
-        self.cache_r += o.cache_r;
-        self.cache_w += o.cache_w;
-        self.reason += o.reason;
+        self.inp = self.inp.saturating_add(o.inp);
+        self.out = self.out.saturating_add(o.out);
+        self.cache_r = self.cache_r.saturating_add(o.cache_r);
+        self.cache_w = self.cache_w.saturating_add(o.cache_w);
+        self.reason = self.reason.saturating_add(o.reason);
         if let Some(c) = o.cost {
             self.cost = Some(self.cost.unwrap_or(0.0) + c);
         }
@@ -219,6 +225,12 @@ fn num(v: &Value, path: &[&str]) -> u64 {
     at(v, path).and_then(Value::as_f64).filter(|x| x.is_finite() && *x > 0.0).map_or(0, |x| x.min(1e15) as u64)
 }
 
+/// A logged cost in USD: finite and not negative, else unknown. Capped
+/// like `num`, so sums of costs stay finite.
+fn cost_of(x: Option<f64>) -> Option<f64> {
+    x.filter(|c| c.is_finite() && *c >= 0.0).map(|c| c.min(1e12))
+}
+
 fn text<'a>(v: &'a Value, path: &[&str]) -> &'a str {
     at(v, path).and_then(Value::as_str).unwrap_or("")
 }
@@ -316,13 +328,17 @@ pub fn parse_iso(s: &str) -> Option<i64> {
 }
 
 /// A time field: ISO text, or Unix seconds / milliseconds as a number.
+/// A time more than a day ahead is rejected (the caller falls back to the
+/// file's mtime): it would make day rows and sparkline minutes that are
+/// never pruned.
 fn time_of(v: Option<&Value>) -> Option<i64> {
-    match v? {
+    let t = match v? {
         Value::Str(s) => parse_iso(s),
         Value::Num(x) if *x > 1e11 => Some((*x / 1000.0) as i64),
         Value::Num(x) if *x > 0.0 => Some(*x as i64),
         _ => None,
-    }
+    }?;
+    (t <= crate::sys::now() + 86400).then_some(t)
 }
 
 fn set_if(dst: &mut String, src: &str) {
@@ -484,7 +500,7 @@ fn claude_meta(v: &Value, ctx: &mut Ctx) {
             let Some(Value::Obj(models)) = v.get("modelUsage") else { return };
             let mut logged = Vec::new();
             for (model, mu) in models {
-                let Some(cost) = mu.num_of("costUSD").filter(|c| c.is_finite() && *c >= 0.0) else { continue };
+                let Some(cost) = cost_of(mu.num_of("costUSD")) else { continue };
                 let n = |k: &str| num(mu, &[k]);
                 // older lines have no 5m/1h split: their cost stands as logged
                 let t = mu.get("cacheCreationEphemeral1hInputTokens").map(|_| {
@@ -537,7 +553,9 @@ fn codex(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
             if let Some(rl) = p.get("rate_limits") {
                 for k in ["primary", "secondary"] {
                     let Some(w) = rl.get(k).filter(|w| matches!(w, Value::Obj(_))) else { continue };
-                    let Some(pct) = w.num_of("used_percent") else { continue };
+                    // 1e999 parses as infinity: written into the `g` answer as `inf`,
+                    // which is not JSON
+                    let Some(pct) = w.num_of("used_percent").filter(|p| p.is_finite()) else { continue };
                     // without its window the reading cannot be named
                     let mins = w.num_of("window_minutes").unwrap_or(0.0) as i64;
                     let name = match mins {
@@ -608,7 +626,7 @@ fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
                 cache_r: num(u, &["cacheRead"]),
                 cache_w: num(u, &["cacheWrite"]),
                 reason: num(u, &["reasoning"]),
-                cost: at(u, &["cost", "total"]).and_then(Value::as_f64).filter(|c| c.is_finite() && *c >= 0.0),
+                cost: cost_of(at(u, &["cost", "total"]).and_then(Value::as_f64)),
             };
             let model = text(m, &["model"]).to_string();
             if us.cost.is_none() {
@@ -654,7 +672,7 @@ fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
                 cache_w: cw,
                 reason: num(u, &["reasoningTokens"]),
                 // what the call cost in AI credits, in billionths
-                cost: at(u, &["copilotUsage", "totalNanoAiu"]).and_then(Value::as_f64).map(|n| n / 1e9 * prices::copilot_usd_per_credit()),
+                cost: cost_of(at(u, &["copilotUsage", "totalNanoAiu"]).and_then(Value::as_f64).map(|n| n / 1e9 * prices::copilot_usd_per_credit())),
             };
             let ts = time_of(v.get("timestamp")).unwrap_or(0);
             let model = text(u, &["model"]).to_string();
@@ -738,7 +756,7 @@ pub fn grok_usage(text_: &str, ctx: &mut Ctx, out: &mut Found) {
             cache_r: cached,
             cache_w: num(t, &["cacheCreationTokens"]),
             reason: num(t, &["reasoningTokens"]),
-            cost: t.num_of("costUsdTicks").map(|x| x / 1e10),
+            cost: cost_of(t.num_of("costUsdTicks").map(|x| x / 1e10)),
         };
         let model = text(t, &["primaryModelId"]).to_string();
         push(ctx, out, time_of(t.get("endedAt")).unwrap_or(0), &model, us);
@@ -845,7 +863,7 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
         last_ids: v.get("ids").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
         tot: arr5("tot"),
         seq: n("seq"),
-        sum: Usage { inp: s[0], out: s[1], cache_r: s[2], cache_w: s[3], reason: s[4], cost: v.num_of("cost") },
+        sum: Usage { inp: s[0], out: s[1], cache_r: s[2], cache_w: s[3], reason: s[4], cost: cost_of(v.num_of("cost")) },
         first_ts: n("first"),
         last_ts: n("last"),
         costs: model_list(v.get("costs")),
@@ -856,6 +874,11 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
         turn_open: matches!(v.get("open"), Some(Value::Bool(true))),
     })
 }
+
+// in its own file: agents/mod.rs is the parent of its other tests
+#[cfg(test)]
+#[path = "fuzz_tests.rs"]
+mod fuzz_tests;
 
 #[cfg(test)]
 mod tests {
@@ -969,6 +992,64 @@ mod tests {
         assert_eq!(ctx.session, "th-1");
         let lim: Vec<(&str, f64)> = f.limits.iter().map(|l| (l.name.as_str(), l.used_pct)).collect();
         assert_eq!(&lim[..2], [("5h", 12.5), ("week", 40.0)]);
+    }
+
+    /// Regression (#47): token sums overflowed u64 after ~18k events at the
+    /// per-field cap, aborting the daemon (again on every restart).
+    #[test]
+    fn huge_token_counts_saturate() {
+        let line = r#"{"type":"message","timestamp":"2026-12-08T10:00:05.000Z","message":{"role":"assistant","model":"m","usage":{"input":1e30,"output":1e30,"cacheRead":1e30,"cacheWrite":1e30,"reasoning":1e30}}}"#;
+        let lines = vec![line; 20_000];
+        let (ctx, f) = run(Kind::Pi, &lines);
+        assert_eq!(f.events.len(), 20_000);
+        assert_eq!(f.events[0].usage.inp, 1_000_000_000_000_000, "one event is capped");
+        let s = ctx.sum;
+        assert_eq!([s.inp, s.out, s.cache_r, s.cache_w, s.reason], [u64::MAX; 5]);
+        assert_eq!((s.tokens(), s.tk()), (u64::MAX, [u64::MAX; 3]));
+        let mut t: Tk = [u64::MAX - 1, 5, 0];
+        tk_add(&mut t, &[7, u64::MAX, 3]);
+        assert_eq!(t, [u64::MAX, u64::MAX, 3]);
+        assert_eq!(counted(&t, 0), u64::MAX);
+        assert_eq!(counted(&t, crate::proto::AGENTS_SKIP_INPUT | crate::proto::AGENTS_SKIP_CACHED), 3);
+    }
+
+    /// Regression (#56): a far-future time (1e30 became i64::MAX) made day
+    /// rows and minutes that were never pruned; it is now unknown (0).
+    #[test]
+    fn times_beyond_tomorrow_are_rejected() {
+        let ts = |t: &str| {
+            let line = format!(r#"{{"type":"message","timestamp":{t},"message":{{"role":"assistant","model":"m","usage":{{"input":1}}}}}}"#);
+            run(Kind::Pi, &[&line]).1.events[0].ts
+        };
+        assert_eq!(ts("1e30"), 0);
+        assert_eq!(ts(r#""9999-12-30T00:00:00Z""#), 0);
+        let soon = crate::sys::now() + 3600;
+        assert_eq!(ts(&soon.to_string()), soon);
+        assert_eq!(ts(&(soon * 1000).to_string()), soon, "milliseconds");
+        assert_eq!(ts(r#""2026-12-08T10:00:00Z""#), 1796724000);
+    }
+
+    /// Regression (#56): Copilot and Grok costs were taken unchecked; all
+    /// logged costs must be finite and not negative (else unknown).
+    #[test]
+    fn invalid_logged_costs_are_unknown() {
+        for bad in ["-1", "1e999", "-1e999"] {
+            let pi = format!(r#"{{"type":"message","message":{{"role":"assistant","model":"m","usage":{{"input":1,"cost":{{"total":{bad}}}}}}}}}"#);
+            assert_eq!(run(Kind::Pi, &[&pi]).1.events[0].usage.cost, None, "pi {bad}");
+            let cp = format!(r#"{{"type":"session.usage_record","data":{{"usage":{{"model":"m","inputTokens":1,"copilotUsage":{{"totalNanoAiu":{bad}}}}}}}}}"#);
+            assert_eq!(run(Kind::Copilot, &[&cp]).1.events[0].usage.cost, None, "copilot {bad}");
+            let gr = format!(r#"{{"turns":[{{"turnNumber":1,"inputTokens":1,"costUsdTicks":{bad},"primaryModelId":"m"}}]}}"#);
+            let (mut ctx, mut f) = (Ctx::default(), Found::default());
+            grok_usage(&gr, &mut ctx, &mut f);
+            assert_eq!(f.events[0].usage.cost, None, "grok {bad}");
+        }
+        assert_eq!(cost_of(Some(0.0)), Some(0.0));
+        assert_eq!(cost_of(Some(f64::NAN)), None);
+        assert_eq!(cost_of(Some(1e300)), Some(1e12), "capped: sums stay finite");
+        let gr = r#"{"turns":[{"turnNumber":1,"inputTokens":1,"costUsdTicks":20000000000,"primaryModelId":"m"}]}"#;
+        let (mut ctx, mut f) = (Ctx::default(), Found::default());
+        grok_usage(gr, &mut ctx, &mut f);
+        assert_eq!(f.events[0].usage.cost, Some(2.0));
     }
 
     #[test]
