@@ -694,7 +694,8 @@ includes calls that leave no response in the log, such as titles and
 compaction), it replaces the estimate for that session and model, on the
 day of its last response. It is not a bill: subscriptions, discounts and
 batch pricing are not known to bedside. Models without a known price show
-no cost. The config's `[agent_prices]` also overrides entries, after
+no cost: the agents view marks such a cost `-?` and names the model above
+its footer (`no price for MODEL: add it to prices.toml (bedside prices)`). The config's `[agent_prices]` also overrides entries, after
 `prices.toml`.
 
 ## Configuration

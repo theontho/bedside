@@ -401,6 +401,10 @@ strings):
   it has added to the day rows).
 - `D day kind model repo in out cache_r cache_w reason cost reqs sessions active_min`:
   per local day, agent, model and git root (`cost` is `-` when unknown).
+- `U day kind model repo tokens`: after a `D` line whose row has tokens of
+  responses without a cost (a model with no price, even where other
+  responses of the row logged one); they name the model in the `g`
+  answer's `unpriced`. Older builds skip it.
 - `L kind name used_pct resets_at ts`: the latest plan-limit reading.
 - `O path cursor ids`: one per OpenCode database. `cursor` is the latest
   completion time (Unix ms) of a message counted; `ids` is a JSON array of
