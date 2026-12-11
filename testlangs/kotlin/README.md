@@ -9,7 +9,7 @@ CLI (`status`, `summary`, `jobs`, `export`, `fsck`,
 
 One Kotlin Multiplatform codebase builds two programs:
 
-- **vitals-kt**: Kotlin/Native, a native executable (macosArm64, linuxX64).
+- **vitals-kt**: Kotlin/Native, a native executable (macosArm64, linuxX64, linuxArm64).
 - **vitals-ktjvm**: Kotlin/JVM, a jar plus a launcher script (JDK 27).
 
 About 91% of the code is common (`src/common`); see
@@ -38,6 +38,8 @@ libraries.
 export JAVA_HOME=/opt/homebrew/opt/openjdk     # or the Temurin 27 directory
 ./gradlew linkReleaseExecutableMacosArm64      # macOS: build/bin/macosArm64/releaseExecutable/vitals-kt.kexe
 ./gradlew linkReleaseExecutableLinuxX64        # Linux: build/bin/linuxX64/releaseExecutable/vitals-kt.kexe
+./gradlew linkReleaseExecutableLinuxArm64      # Linux arm64: build/bin/linuxArm64/releaseExecutable/vitals-kt.kexe
+                                               #   (Kotlin/Native has no linux-arm64 host: build on a linux-x86_64 or macOS host)
 ./gradlew ktjvmAot                             # build/ktjvm/vitals-ktjvm.jar + vitals-ktjvm.aot
 bin/vitals-ktjvm --version                     # the JVM launcher (finds the jar itself)
 ```
@@ -131,7 +133,7 @@ vitals'.
 Not installed by this branch. To install:
 
 ```sh
-install -m 755 build/bin/macosArm64/releaseExecutable/vitals-kt.kexe ~/.local/bin/vitals-kt   # or linuxX64
+install -m 755 build/bin/macosArm64/releaseExecutable/vitals-kt.kexe ~/.local/bin/vitals-kt   # or linuxX64, linuxArm64
 mkdir -p ~/.local/lib && cp build/ktjvm/vitals-ktjvm.jar build/ktjvm/vitals-ktjvm.aot ~/.local/lib/
 install -m 755 bin/vitals-ktjvm ~/.local/bin/vitals-ktjvm      # finds ../lib/vitals-ktjvm.jar
 ```
