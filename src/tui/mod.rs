@@ -405,7 +405,17 @@ impl Tracks {
         }
         let mut out = vec![0.0f32; n];
         let mut any = false;
-        for suf in ["in", "out", "cache_r", "cache_w"] {
+        // the token kinds the rates count (`i` in the agents view)
+        let skip = btheme::opts().rate_skip;
+        for (suf, bit) in [
+            ("in", proto::AGENTS_SKIP_INPUT),
+            ("cache_w", proto::AGENTS_SKIP_INPUT),
+            ("out", proto::AGENTS_SKIP_OUTPUT),
+            ("cache_r", proto::AGENTS_SKIP_CACHED),
+        ] {
+            if skip & bit != 0 {
+                continue;
+            }
             let key = match kind {
                 Some(k) => sf!(40, "tok.{k}.{suf}"),
                 None => sf!(40, "tok.{suf}"),
@@ -1902,6 +1912,10 @@ impl<'c> State<'c> {
                 btheme::set_follow(!btheme::following());
                 self.sync_btop_opts();
             }
+            15 => {
+                btheme::update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
+                self.agents.last_req_ns = 0;
+            }
             _ => return,
         }
         self.persist_btop_opts();
@@ -2067,8 +2081,29 @@ impl<'c> State<'c> {
             if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'j' | b'J' | b'a' | b'A' | b'b' | b'B' | b'?' | b'L') {
                 self.show_menu = false;
             }
+            // i: which token kinds the agents' rates count (saved like the
+            // other options; asked for again at once)
+            if self.show_agents && k == b'i' {
+                btheme::update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
+                self.persist_btop_opts();
+                self.agents.last_req_ns = 0;
+                if let Some(f) = self.fleet.as_mut() {
+                    f.ask_sub_now();
+                }
+                self.set_status(format_args!("tokens/min counts: {}", btheme::rate_kinds(btheme::opts().rate_skip).replace(',', ", ")));
+                changed = true;
+                continue;
+            }
             // process box interactive keys (only while shown and not in overlay)
             if self.show_agents && !self.show_fleet && self.agents.on_key(k) {
+                changed = true;
+                continue;
+            }
+            if self.show_agents
+                && self.show_fleet
+                && let Some(f) = self.fleet.as_mut()
+                && f.agents.on_key(k)
+            {
                 changed = true;
                 continue;
             }
@@ -2278,7 +2313,13 @@ impl<'c> State<'c> {
             return self.menu_scroll != old;
         }
         if self.show_jobs || self.show_agents {
-            return false;
+            let fleet = if self.show_fleet { self.fleet.as_deref_mut() } else { None };
+            return match fleet {
+                Some(f) if self.show_agents => f.agents.scroll.nav(n),
+                Some(f) => f.jobs.scroll.nav(n),
+                None if self.show_agents => self.agents.scroll.nav(n),
+                None => self.jobs.scroll.nav(n),
+            };
         }
         if self.show_fleet {
             let Some(f) = self.fleet.as_mut() else { return false };
@@ -2456,11 +2497,20 @@ impl<'c> State<'c> {
                 if k == b'f' {
                     self.show_jobs = false;
                     self.show_agents = false;
-                } else if matches!(k, b'j' | b'a' | b'\t' | b'b' | b'?') && self.show_fleet {
+                } else if matches!(k, b'\t' | b'b' | b'?') && self.show_fleet {
                     self.toggle_fleet();
                 }
                 self.on_keys(&[k])
             }
+        }
+    }
+
+    /// What the fleet view shows: its cards, or every host's agents or jobs.
+    fn fleet_sub(&self) -> fleet::Sub {
+        match (self.show_fleet, self.show_agents, self.show_jobs) {
+            (true, true, _) => fleet::Sub::Agents,
+            (true, _, true) => fleet::Sub::Jobs,
+            _ => fleet::Sub::Cards,
         }
     }
 
@@ -2564,6 +2614,63 @@ impl<'c> State<'c> {
 }
 
 // ---------------------------------------------------------------- drawing
+
+/// A sub-view's list scrolled by arrows, PgUp/PgDn, Home/End, the wheel:
+/// the first item shown, and the limit and page size the last frame found
+/// (drawing takes `&self`, hence the cells).
+#[derive(Default)]
+pub(crate) struct ListScroll {
+    pub first: usize,
+    max: Cell<usize>,
+    page: Cell<usize>,
+}
+
+impl ListScroll {
+    /// The first item to draw for `items` items, `room` of them fitting;
+    /// remembered for nav().
+    pub fn layout(&self, items: usize, room: usize) -> usize {
+        let max = items.saturating_sub(room);
+        self.max.set(max);
+        self.page.set(room.max(1));
+        self.first.min(max)
+    }
+
+    pub fn nav(&mut self, n: Nav) -> bool {
+        let (max, page) = (self.max.get(), self.page.get());
+        let old = self.first.min(max);
+        self.first = match n {
+            Nav::Up => old.saturating_sub(1),
+            Nav::Down => (old + 1).min(max),
+            Nav::PageUp => old.saturating_sub(page),
+            Nav::PageDown => (old + page).min(max),
+            Nav::Home => 0,
+            Nav::End => max,
+        };
+        self.first != old
+    }
+}
+
+/// " ▲ 3 ▼ 12 more ": items above and below the shown ones ("" when all fit).
+pub(crate) fn more_tag(first: usize, shown: usize, items: usize) -> SBuf<40> {
+    let below = items.saturating_sub(first + shown);
+    match (first, below) {
+        (0, 0) => sf!(40, ""),
+        (a, 0) => sf!(40, " ▲ {a} more "),
+        (0, b) => sf!(40, " ▼ {b} more "),
+        (a, b) => sf!(40, " ▲ {a} ▼ {b} more "),
+    }
+}
+
+/// The way back from a sub-view: the touch dock on a phone, else the
+/// footer's "j back".
+fn subview_back(s: &mut Screen, back: u8, hits: &mut Hits) {
+    if s.w < btop::BARE_BELOW && s.h >= 16 {
+        let lbl = [back];
+        btop::draw_subview_dock(s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, hits);
+    } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq(std::iter::once(back as char).chain(" back".chars())) {
+        hits.add(0, s.h - 1, 6, 1, Act::Key(back));
+    }
+}
 
 /// A sub-view's title line: "host · jobs", and " · cached 12s ago" while
 /// it shows a cached answer (`cached_at` != 0). Returns the columns used.
@@ -2890,7 +2997,13 @@ fn right_width(w: usize) -> usize {
 
 impl State<'_> {
     fn draw(&mut self, s: &mut Screen) {
-        self.draw_view(s);
+        // `?` over whichever view is shown (not over the touch menu, nor a
+        // window too small for any view)
+        if self.draw_view(s) && self.show_help {
+            let mut hits = std::mem::take(&mut self.hits);
+            btop::draw_help_overlay(self, s, &mut hits);
+            self.hits = hits;
+        }
         // after every overlay, dock and menu: no cell keeps the terminal's
         // own colours while the theme paints the rest (classic draws plain)
         if self.style == ViewStyle::Btop || self.show_fleet || self.show_menu {
@@ -2898,7 +3011,9 @@ impl State<'_> {
         }
     }
 
-    fn draw_view(&mut self, s: &mut Screen) {
+    /// Draw the view; false when the window is too small for it or the
+    /// touch menu is shown (nothing to put the help over).
+    fn draw_view(&mut self, s: &mut Screen) -> bool {
         s.clear();
         self.scr_w = s.w;
         self.scr_h = s.h;
@@ -2914,11 +3029,20 @@ impl State<'_> {
         let tiny = if self.style == ViewStyle::Btop && !self.show_jobs && !self.show_agents { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
         if tiny {
             s.text(0, 0, "bedside: too small", Style::DIM, s.w);
-            return;
+            return false;
         }
         if self.show_menu {
             btop::draw_touch_menu(self, s);
-            return;
+            return false;
+        }
+        if self.show_fleet
+            && (self.show_agents || self.show_jobs)
+            && let Some(f) = self.fleet.as_mut()
+        {
+            // every host's agents or jobs
+            fleet::draw_sub(f, s);
+            subview_back(s, if self.show_agents { b'a' } else { b'j' }, &mut self.hits);
+            return true;
         }
         if self.show_fleet
             && let Some(f) = self.fleet.as_mut()
@@ -2927,13 +3051,13 @@ impl State<'_> {
             if s.w < btop::BARE_BELOW && s.h >= 16 {
                 btop::draw_subview_dock(s, "f", "HOST", b'f', &mut self.hits);
             }
-            return;
+            return true;
         }
         if self.show_agents || self.show_jobs {
             if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
                 s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
                 s.text(0, 2, &lm, Style::DIM, s.w);
-                return;
+                return true;
             }
             let back = if self.show_agents {
                 // the daemon answers `g` when its info has `agents=`
@@ -2955,30 +3079,19 @@ impl State<'_> {
                 self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
                 b'j'
             };
-            // the way back: the touch dock on a phone, else the footer's "j back"
-            if s.w < btop::BARE_BELOW && s.h >= 16 {
-                let lbl = [back];
-                btop::draw_subview_dock(s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, &mut self.hits);
-            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq(std::iter::once(back as char).chain(" back".chars())) {
-                self.hits.add(0, s.h - 1, 6, 1, Act::Key(back));
-            }
-            return;
+            subview_back(s, back, &mut self.hits);
+            return true;
         }
         if self.style == ViewStyle::Btop && btop::fits(s.w, s.h) {
             btop::draw(self, s);
-            if self.show_help {
-                let mut hits = std::mem::take(&mut self.hits);
-                btop::draw_help_overlay(self, s, &mut hits);
-                self.hits = hits;
-            }
-            return;
+            return true;
         }
         if let Some(lm) = self.loading_msg() {
             // classic has no frames to keep: host line, message, footer
             s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
             s.text(s.w.saturating_sub(ulen(&lm)) / 2, s.h / 2, &lm, Style::DIM, s.w);
             self.footer(s, s.h - 1, s.w);
-            return;
+            return true;
         }
         let (cols, rows) = (s.w, s.h);
         let two = cols >= 84;
@@ -3031,11 +3144,7 @@ impl State<'_> {
             }
             self.footer(s, bottom, cols);
         }
-        if self.show_help {
-            let mut hits = std::mem::take(&mut self.hits);
-            btop::draw_help_overlay(self, s, &mut hits);
-            self.hits = hits;
-        }
+        true
     }
 
     fn header(&self, s: &mut Screen, d: Derived, w: usize) {
@@ -3633,7 +3742,9 @@ impl App<'_> {
             pfds.push(pfd(wake_r.as_raw_fd()));
             pfds.push(pfd(self.st.conn.as_ref().map_or(-1, Conn::fd)));
             let mut timeout: i32 = 1000;
+            let sub = self.st.fleet_sub();
             if let Some(f) = self.st.fleet.as_mut() {
+                f.set_sub(sub);
                 f.fds(&mut pfds);
                 timeout = timeout.min(f.timeout_ms());
             }
@@ -3767,9 +3878,14 @@ impl App<'_> {
         self.scr.resize(w, h);
         let st = &mut self.st;
         if st.show_fleet {
-            // one live frame from every host, at most 3 s
+            // one live frame from every host, at most 3 s, then the agents or
+            // jobs shown, at most 3 s more
+            let sub = st.fleet_sub();
             if let Some(f) = st.fleet.as_mut() {
                 f.gather(3000);
+                if sub != fleet::Sub::Cards {
+                    f.gather_sub(sub, 3000);
+                }
             }
         } else {
             st.connect_host();

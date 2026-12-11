@@ -92,7 +92,8 @@ const WITH_VALUE: [&str; 25] = [
     "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--log", "--metrics", "--since", "--sleep-ms",
     "--socket", "--step", "--style", "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
 ];
-const FLAGS: [&str; 10] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio"];
+const FLAGS: [&str; 12] =
+    ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio", "--apply", "--defaults"];
 
 /// The positional words of `list` (command, then its arguments), skipping
 /// options and their values; Err(index) for an option that is not known.
@@ -269,6 +270,8 @@ fn main() {
         "jobs" => report::jobs(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--json")),
         "agents" => agents::report::run(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--live"), args.flag("--json"), args.privacy()),
         "bench-agents" => agents::bench(&cfg, &args),
+        "agents-backfill" => agents::backfill::run(&cfg, &args),
+        "prices" => agents::prices::print(&cfg, args.flag("--defaults")),
         "export" => report::export_csv(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")),
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),
         "bench-sample" => status::bench_sample(&args),

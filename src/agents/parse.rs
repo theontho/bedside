@@ -17,17 +17,35 @@ pub enum Kind {
     Copilot = 3,
     Agy = 4,
     OpenCode = 5,
+    Grok = 6,
 }
 
-pub const KINDS: [Kind; 6] = [Kind::Claude, Kind::Codex, Kind::Pi, Kind::Copilot, Kind::Agy, Kind::OpenCode];
+pub const KINDS: [Kind; 7] = [Kind::Claude, Kind::Codex, Kind::Pi, Kind::Copilot, Kind::Agy, Kind::OpenCode, Kind::Grok];
 pub const NKINDS: usize = KINDS.len();
 
 impl Kind {
     pub fn name(self) -> &'static str {
-        ["claude", "codex", "pi", "copilot", "agy", "opencode"][self as usize]
+        ["claude", "codex", "pi", "copilot", "agy", "opencode", "grok"][self as usize]
     }
     pub fn from_name(s: &str) -> Option<Kind> {
         KINDS.iter().copied().find(|k| k.name() == s)
+    }
+}
+
+/// Tokens by the kinds a token rate can count: input (fresh input and
+/// cache writes), cached input (cache reads), output.
+pub type Tk = [u64; 3];
+
+/// Tokens of `t` that a rate counts: `skip` is the `g` request's flags,
+/// whose `proto::AGENTS_SKIP_*` bits leave a kind out.
+pub fn counted(t: &Tk, skip: u8) -> u64 {
+    use crate::proto::{AGENTS_SKIP_CACHED, AGENTS_SKIP_INPUT, AGENTS_SKIP_OUTPUT};
+    [(AGENTS_SKIP_INPUT, t[0]), (AGENTS_SKIP_CACHED, t[1]), (AGENTS_SKIP_OUTPUT, t[2])].iter().filter(|(b, _)| skip & b == 0).map(|(_, v)| v).sum()
+}
+
+pub fn tk_add(a: &mut Tk, b: &Tk) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += y;
     }
 }
 
@@ -47,6 +65,10 @@ pub struct Usage {
 impl Usage {
     pub fn tokens(&self) -> u64 {
         self.inp + self.out + self.cache_r + self.cache_w
+    }
+    /// The three kinds a rate can count (`Tk`).
+    pub fn tk(&self) -> Tk {
+        [self.inp + self.cache_w, self.cache_r, self.out]
     }
     pub fn add(&mut self, o: &Usage) {
         self.inp += o.inp;
@@ -120,6 +142,11 @@ pub struct Ctx {
     /// Claude: a session that continues another one (moved to the
     /// background): its logged cost includes the other session's
     pub foreign: bool,
+    /// Claude: a turn is in progress (the last entry is the user's prompt or
+    /// a tool result the model has not answered yet, or a response that
+    /// called a tool): the session is working even while its log is quiet
+    /// (a long generation, a long tool run). Not persisted.
+    pub turn_open: bool,
 }
 
 /// Add `x` to the entry for `model`.
@@ -142,6 +169,8 @@ pub fn get_of(list: &[(String, f64)], model: &str) -> f64 {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Seen {
     pub keys: std::collections::HashMap<u64, i64>,
+    /// keys added since the seen file was last written (appended to it)
+    pub fresh: Vec<(u64, i64)>,
 }
 
 /// How long a response key is remembered.
@@ -158,12 +187,16 @@ impl Seen {
             std::collections::hash_map::Entry::Occupied(_) => false,
             std::collections::hash_map::Entry::Vacant(e) => {
                 e.insert(ts);
+                self.fresh.push((Self::hash(key), ts));
                 true
             }
         }
     }
-    pub fn prune(&mut self, before: i64) {
+    /// Forget keys older than `before`; true when some were.
+    pub fn prune(&mut self, before: i64) -> bool {
+        let n = self.keys.len();
         self.keys.retain(|_, ts| *ts >= before);
+        self.keys.len() != n
     }
 }
 
@@ -308,6 +341,7 @@ pub fn parse_line(kind: Kind, line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: 
         Kind::Pi => pi(line, ctx, out),
         Kind::Copilot => copilot(line, ctx, out),
         Kind::Agy => agy(line, ctx, out),
+        Kind::Grok => grok(line, ctx),
         Kind::OpenCode => {}
     }
 }
@@ -360,12 +394,28 @@ fn claude(line: &[u8], ctx: &mut Ctx, seen: &mut Seen, out: &mut Found) {
         }
         return;
     }
+    // a user entry (prompt or tool result) opens a turn; an interrupted
+    // one ends it. The top-level type comes before the message, so the
+    // line's start tells (without parsing a large tool result).
+    if has(&line[..line.len().min(512)], b"\"type\":\"user\",\"message\"") {
+        ctx.turn_open = !has(line, b"[Request interrupted by user");
+        return;
+    }
     if !has(line, b"\"usage\"") || !has(line, b"\"assistant\"") {
         return;
     }
     let Some(v) = parse(line) else { return };
     if text(&v, &["type"]) != "assistant" {
         return;
+    }
+    // every line of a response carries its stop reason: a tool call keeps
+    // the turn open, anything else (end_turn, max_tokens, ...) ends it
+    if let Some(m) = v.get("message") {
+        match text(m, &["stop_reason"]) {
+            "" => {}
+            "tool_use" => ctx.turn_open = true,
+            _ => ctx.turn_open = false,
+        }
     }
     set_if(&mut ctx.session, text(&v, &["sessionId"]));
     set_if(&mut ctx.cwd, text(&v, &["cwd"]));
@@ -597,16 +647,20 @@ fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
             }
             let (cr, cw) = (num(u, &["cacheReadTokens"]), num(u, &["cacheWriteTokens"]));
             // inputTokens includes the cached and cache-written part
-            let us = Usage {
+            let mut us = Usage {
                 inp: num(u, &["inputTokens"]).saturating_sub(cr).saturating_sub(cw),
                 out: num(u, &["outputTokens"]),
                 cache_r: cr,
                 cache_w: cw,
                 reason: num(u, &["reasoningTokens"]),
-                cost: None,
+                // what the call cost in AI credits, in billionths
+                cost: at(u, &["copilotUsage", "totalNanoAiu"]).and_then(Value::as_f64).map(|n| n / 1e9 * prices::copilot_usd_per_credit()),
             };
             let ts = time_of(v.get("timestamp")).unwrap_or(0);
             let model = text(u, &["model"]).to_string();
+            if us.cost.is_none() {
+                us.cost = prices::estimate(&model, &us, 0, false);
+            }
             push(ctx, out, ts, &model, us);
         }
         _ => {}
@@ -631,7 +685,7 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         }
         ctx.seq = step;
     }
-    let us = Usage {
+    let mut us = Usage {
         inp: num(&v, &["input_tokens"]),
         out: num(&v, &["output_tokens"]),
         cache_r: num(&v, &["cache_read_tokens"]),
@@ -640,8 +694,55 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         cost: None,
     };
     let model = text(&v, &["model"]).to_string();
+    us.cost = prices::estimate(&model, &us, 0, false);
     let ts = time_of(v.get("created_at")).unwrap_or(0);
     push(ctx, out, ts, &model, us);
+}
+
+/// Grok Build: `~/.grok/sessions/<cwd, percent-encoded>/<session>/`.
+/// `events.jsonl` (tailed here) gives the session, model and whether a turn
+/// is in progress; the tokens are in `usage.json` next to it, a document
+/// rewritten after each turn (`grok_usage`).
+fn grok(line: &[u8], ctx: &mut Ctx) {
+    if !has(line, b"\"turn_started\"") && !has(line, b"\"turn_ended\"") {
+        return;
+    }
+    let Some(v) = parse(line) else { return };
+    match text(&v, &["type"]) {
+        "turn_started" => {
+            ctx.turn_open = true;
+            set_if(&mut ctx.session, text(&v, &["session_id"]));
+            set_if(&mut ctx.model, text(&v, &["model_id"]));
+        }
+        "turn_ended" => ctx.turn_open = false,
+        _ => {}
+    }
+}
+
+/// Grok's `usage.json`: one event per turn not counted yet (`ctx.seq` is
+/// the last turn number counted), at the turn's end. `inputTokens`
+/// includes the cached part, `outputTokens` the reasoning; the cost is in
+/// ticks of 1e-10 USD.
+pub fn grok_usage(text_: &str, ctx: &mut Ctx, out: &mut Found) {
+    let Ok(v) = json::parse(text_) else { return };
+    set_if(&mut ctx.session, text(&v, &["sessionId"]));
+    let Some(turns) = v.get("turns").and_then(Value::as_arr) else { return };
+    let mut list: Vec<(i64, &Value)> = turns.iter().filter_map(|t| t.num_of("turnNumber").map(|n| (n as i64, t))).filter(|(n, _)| *n > ctx.seq).collect();
+    list.sort_by_key(|(n, _)| *n);
+    for (n, t) in list {
+        ctx.seq = n;
+        let cached = num(t, &["cachedReadTokens"]);
+        let us = Usage {
+            inp: num(t, &["inputTokens"]).saturating_sub(cached),
+            out: num(t, &["outputTokens"]),
+            cache_r: cached,
+            cache_w: num(t, &["cacheCreationTokens"]),
+            reason: num(t, &["reasoningTokens"]),
+            cost: t.num_of("costUsdTicks").map(|x| x / 1e10),
+        };
+        let model = text(t, &["primaryModelId"]).to_string();
+        push(ctx, out, time_of(t.get("endedAt")).unwrap_or(0), &model, us);
+    }
 }
 
 // ---------------------------------------------------------------- persistence
@@ -660,10 +761,9 @@ pub fn write_ctx_json(c: &Ctx, s: &mut String) {
     s.push_str(",\"title\":");
     json::write_str(s, &c.title);
     let _ = write!(s, ",\"sub\":{},\"seq\":{},\"first\":{},\"last\":{},\"ids\":[", c.sub, c.seq, c.first_ts, c.last_ts);
-    for (i, k) in c.last_ids.iter().enumerate() {
-        if i > 0 {
-            s.push(',');
-        }
+    // only the last: a response's repeated lines are consecutive, and the
+    // seen keys catch the rest (each id is ~110 bytes, in every log's line)
+    if let Some(k) = c.last_ids.last() {
         json::write_str(s, k);
     }
     let u = &c.sum;
@@ -698,6 +798,9 @@ pub fn write_ctx_json(c: &Ctx, s: &mut String) {
     }
     if c.foreign {
         s.push_str(",\"foreign\":true");
+    }
+    if c.turn_open {
+        s.push_str(",\"open\":true");
     }
     s.push('}');
 }
@@ -750,6 +853,7 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
         adj: model_list(v.get("adj")),
         pending: matches!(v.get("pending"), Some(Value::Bool(true))),
         foreign: matches!(v.get("foreign"), Some(Value::Bool(true))),
+        turn_open: matches!(v.get("open"), Some(Value::Bool(true))),
     })
 }
 
@@ -759,6 +863,25 @@ mod tests {
 
     fn run(kind: Kind, lines: &[&str]) -> (Ctx, Found) {
         run_seen(kind, lines, &mut Seen::default())
+    }
+
+    #[test]
+    fn claude_turn_is_open_until_a_response_ends_it() {
+        let user = r#"{"parentUuid":null,"isSidechain":false,"type":"user","message":{"role":"user","content":"do it"}}"#;
+        let tool = r#"{"type":"assistant","sessionId":"s","requestId":"r1","message":{"id":"m1","model":"claude-opus-5-5","stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        let result = r#"{"parentUuid":"a","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}"#;
+        let done = r#"{"type":"assistant","sessionId":"s","requestId":"r2","message":{"id":"m2","model":"claude-opus-5-5","stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":2}}}"#;
+        let stop = r#"{"parentUuid":"b","isSidechain":false,"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}"#;
+        for (lines, open) in
+            [(vec![user], true), (vec![user, tool], true), (vec![user, tool, result], true), (vec![user, tool, result, done], false), (vec![user, stop], false)]
+        {
+            let (ctx, _) = run(Kind::Claude, &lines);
+            assert_eq!(ctx.turn_open, open, "{lines:?}");
+        }
+        let (ctx, _) = run(Kind::Claude, &[user]);
+        let mut s = String::new();
+        write_ctx_json(&ctx, &mut s);
+        assert!(ctx_from_json(&s).unwrap().turn_open, "kept in the state file");
     }
 
     fn run_seen(kind: Kind, lines: &[&str], seen: &mut Seen) -> (Ctx, Found) {
@@ -878,8 +1001,12 @@ mod tests {
         );
         assert_eq!(f.events.len(), 2, "sequence dedupes");
         assert_eq!((f.events[0].usage.inp, f.events[0].usage.cache_r, f.events[0].usage.cache_w), (100, 600, 300));
-        assert_eq!(f.events[0].usage.cost, None);
+        assert_eq!(f.events[0].usage.cost, None, "no credits recorded: cost unknown");
         assert_eq!(ctx.cwd, "/home/u/c");
+        // copilotUsage.totalNanoAiu: billionths of an AI credit, $0.01 each
+        let priced = rec(3).replace(r#""cost":1.0"#, r#""copilotUsage":{"totalNanoAiu":3854320000},"cost":1.0"#);
+        let (_, f) = run(Kind::Copilot, &[&priced]);
+        assert!((f.events[0].usage.cost.unwrap() - 0.0385432).abs() < 1e-12);
 
         let step = |i: u32| {
             format!(
