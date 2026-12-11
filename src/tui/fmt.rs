@@ -160,3 +160,43 @@ pub(super) fn cut(s: &str, n: usize) -> &str {
     }
     s
 }
+
+/// Where compact per-core numbers go ("51 50 │ 72 53 ..."): a space
+/// between numbers, "│ " before core `brk` (the E|P cluster break), and a
+/// new row when the next one does not fit in `w` cells. The classic panel,
+/// the btop CPU box and its height measurement all wrap with this.
+pub(super) struct CoreWrap {
+    w: usize,
+    brk: Option<usize>,
+    x: usize,
+    /// the row of the last number placed
+    pub(super) row: usize,
+}
+
+impl CoreWrap {
+    pub(super) fn new(w: usize, brk: Option<usize>) -> Self {
+        CoreWrap { w, brk, x: 0, row: 0 }
+    }
+
+    /// Place core `i`'s number, `len` cells wide: (whether it starts a new
+    /// row, the separator's column if one goes before it, its column).
+    pub(super) fn place(&mut self, i: usize, len: usize) -> (bool, Option<usize>, usize) {
+        let sep = self.brk == Some(i) && i > 0;
+        let need = usize::from(self.x > 0) + if sep { 2 } else { 0 } + len;
+        let wrap = self.x > 0 && self.x + need > self.w;
+        if wrap {
+            self.row += 1;
+            self.x = 0;
+        }
+        if self.x > 0 {
+            self.x += 1;
+        }
+        let sep_x = sep.then(|| {
+            self.x += 2;
+            self.x - 2
+        });
+        let x = self.x;
+        self.x += len;
+        (wrap, sep_x, x)
+    }
+}

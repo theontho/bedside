@@ -12,7 +12,7 @@
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hits};
 use super::term::{Ink, Screen, Style};
-use super::{GpuKind, Hist, Power, Src, State, btheme, cut, fmt_temp, human, sf, sys, ulen, watts_str};
+use super::{CoreWrap, GpuKind, Hist, Power, Src, State, btheme, cut, fmt_temp, human, sf, sys, ulen, watts_str};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fmt::Write as _;
