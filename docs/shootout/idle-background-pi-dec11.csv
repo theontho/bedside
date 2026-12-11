@@ -1,0 +1,2 @@
+host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
+pi,idle,900,0.37,0.00,3.00,186,183,187,

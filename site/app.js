@@ -30,7 +30,12 @@ const HOSTS = [
   { id: "mac", name: "Mac (M1 Pro)" },
   { id: "gpu-box", name: "gpu-box" },
   { id: "nas", name: "nas" },
+  { id: "pi", name: "Raspberry Pi 4 (arm64)" },
 ];
+// The Raspberry Pi was measured separately (docs/shootout/*-pi-ROUND.csv,
+// copied to data/NAME-pi.csv by the deploy). Its rows (host "pi") are
+// appended to the main files' rows when those files are loaded.
+const PI_APPEND = ["idle", "idle-background", "procs", "procs-background", "tui", "tui-background", "latency"];
 
 // ---------------------------------------------------------------- CSV
 function parseCSV(text) {
@@ -122,25 +127,51 @@ function niceMax(m) {
   for (const s of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (s * p >= m) return s * p;
   return 10 * p;
 }
-function ticks(max) {
+// Axis ticks: a 1, 2 or 5 step giving at most maxN ticks, so labels never
+// crowd a narrow plot.
+function ticks(max, maxN = 7) {
+  maxN = Math.max(2, maxN);
   const p = 10 ** Math.floor(Math.log10(max));
-  let step = p;
-  if (max / step > 6) step = 2 * p;
-  if (max / step > 6) step = 5 * p;
-  if (max / step < 2.5) step = p / 2;
-  if (max / step < 2.5) step = p / 5;
+  const steps = [p / 5, p / 2, p, 2 * p, 5 * p, 10 * p, 20 * p];
+  const step = steps.find((st) => max / st <= maxN - 1 + 1e-9) || steps[steps.length - 1];
   const out = [];
   for (let t = 0; t <= max + 1e-9; t += step) out.push(+t.toPrecision(6));
   return out;
 }
-function tickText(t, fmt) { return fmt ? fmt(t) : (t >= 1000 ? int(t) : String(+t.toPrecision(4))); }
+// 1,500 -> 1.5k, 2,000,000 -> 2M: short labels for narrow charts.
+function compact(v) {
+  const a = Math.abs(v);
+  const f = (x, u) => +x.toPrecision(x >= 100 ? 3 : 2) + u;
+  if (a >= 1e6) return f(v / 1e6, "M");
+  if (a >= 1000) return f(v / 1000, "k");
+  return String(+v.toPrecision(4));
+}
+// Three significant figures, so short times keep their differences: 0.144, 2.31, 23.4, 118.
+function sig3(v) { const a = Math.abs(v); return a >= 100 ? fx(v, 0) : a >= 10 ? fx(v, 1) : a >= 1 ? fx(v, 2) : fx(v, 3); }
+function tickText(t, fmt) { return fmt ? fmt(t) : compact(t); }
+// A bare number of five or more digits becomes 12.3k; text with units stays.
+function shortVal(text) {
+  const t = String(text ?? "");
+  if (!/^-?\d[\d,]*(\.\d+)?$/.test(t)) return t;
+  const v = +t.replace(/,/g, "");
+  return Math.abs(v) >= 10000 ? (+(v / 1000).toPrecision(4)) + "k" : t;
+}
 
-function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt, valW = 60 } = {}) {
+// px: the column's real width. The chart is then drawn at 1:1 so text keeps
+// its size in a narrow column, and label and value gutters fit their text.
+function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt, valW = 60, px } = {}) {
+  if (px) {
+    const longest = (f) => rows.reduce((a, r) => Math.max(a, String(f(r) || "").length), 0);
+    labelW = Math.min(labelW, Math.ceil(longest((r) => r.label) * 6.7) + 10);
+    valW = Math.min(valW, Math.ceil(longest((r) => r.na ? "" : shortVal(r.text)) * 6.3) + 10);
+    width = Math.max(px, labelW + valW + 60);
+  }
   const top = 4, plotX = labelW, plotW = width - labelW - valW;
   const h = top + rows.length * rowH + 20;
   const sx = (v) => plotX + (Math.max(0, v) / max) * plotW;
-  let s = `<svg class="bars" viewBox="0 0 ${width} ${h}" style="max-width:${Math.round(width * 1.2)}px" role="img" aria-label="${esc(title || "")}">`;
-  for (const t of ticks(max)) {
+  const size = px ? `width:${width}px;max-width:100%` : `max-width:${Math.round(width * 1.2)}px`;
+  let s = `<svg class="bars" viewBox="0 0 ${width} ${h}" style="${size}" role="img" aria-label="${esc(title || "")}">`;
+  for (const t of ticks(max, Math.floor(plotW / 44) + 1)) {
     if (t > max * 1.0001) continue;
     const x = sx(t);
     s += `<line class="gridline" x1="${x}" x2="${x}" y1="${top}" y2="${top + rows.length * rowH}"/>`;
@@ -161,7 +192,7 @@ function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt
         if (wdt > 0) s += `<rect class="bar" x="${xa}" y="${cy - bh / 2}" width="${wdt}" height="${bh}" rx="2" fill="${g.fill}"${g.opacity ? ` fill-opacity="${g.opacity}"` : ""}/>`;
         x0 += g.v;
       });
-      s += `<text class="val" x="${sx(x0) + 5}" y="${cy + 4}">${esc(r.text)}</text>`;
+      s += `<text class="val" x="${sx(x0) + 5}" y="${cy + 4}">${esc(shortVal(r.text))}</text>`;
     } else {
       const x1 = sx(r.v);
       s += `<rect class="bar" x="${plotX}" y="${cy - bh / 2}" width="${Math.max(1.5, x1 - plotX)}" height="${bh}" rx="2" fill="${color(r.id)}"${r.light ? ' fill-opacity="0.45"' : ""}/>`;
@@ -176,7 +207,7 @@ function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt
         s += `<line class="maxtick" x1="${m}" x2="${m}" y1="${cy - 7}" y2="${cy + 7}"/>`;
         end = Math.max(end, m);
       }
-      s += `<text class="val" x="${end + 5}" y="${cy + 4}">${esc(r.text)}</text>`;
+      s += `<text class="val" x="${end + 5}" y="${cy + 4}">${esc(shortVal(r.text))}</text>`;
     }
     s += `</g>`;
   });
@@ -204,42 +235,67 @@ function renderPanels(el, panels, opts = {}) {
     if (a[0].na || b[0].na) return (a[0].na ? 1 : 0) - (b[0].na ? 1 : 0) || a[1] - b[1];
     return (higher ? val(b[0]) - val(a[0]) : val(a[0]) - val(b[0])) || a[1] - b[1];
   }).map(([r]) => r);
-  const svgFor = (p, mode) => barSVG(mode === "original" ? p.rows : bestOrder(p.rows),
-    { ...opts, max: m, title: (opts.title || "") + (p.title ? ": " + p.title : "") });
-  // A chart can be drawn again (a variant toggle): each column keeps its sort.
-  const modes = el._sortModes || (el._sortModes = []);
+  const svgFor = (p, mode, px) => barSVG(mode === "original" ? p.rows : bestOrder(p.rows),
+    { ...opts, max: m, px, title: (opts.title || "") + (p.title ? ": " + p.title : "") });
+  // One sort button per chart sorts every column at once, each by its own
+  // values; the chart keeps its sort when it is drawn again (a variant toggle).
+  el._sortMode = el._sortMode || "original";
   el._panels = panels;
   el._svgFor = svgFor;
-  el.innerHTML = `<div class="panels">${panels.map((p, k) => {
-    const mode = modes[k] || "original";
-    return `<div class="panel" data-k="${k}" data-mode="${mode}">` +
-      `<div class="panel-head">${p.title ? `<h4>${esc(p.title)}</h4>` : "<span></span>"}${sortButton(mode)}</div>` +
-      `${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}<div class="panel-svg">${svgFor(p, mode)}</div></div>`;
-  }).join("")}</div>`;
-  if (el._sortBound) return;
-  el._sortBound = true;
-  el.addEventListener("click", (e) => {
-    const btn = e.target.closest(".sortbtn");
-    if (!btn) return;
-    const pe = btn.closest(".panel");
-    const k = +pe.dataset.k;
-    const mode = pe.dataset.mode === "best" ? "original" : "best";
-    pe.dataset.mode = el._sortModes[k] = mode;
-    btn.outerHTML = sortButton(mode);
-    pe.querySelector(".panel-svg").innerHTML = el._svgFor(el._panels[k], mode);
-    pe.querySelector(".sortbtn").focus();
+  el.innerHTML = `<div class="panels${panels.length === 1 && !panels[0].title ? " single" : ""}" style="--cols:${Math.min(panels.length, 4)};--cols2:${Math.min(panels.length, 2)}">${panels.map((p, k) =>
+    `<div class="panel" data-k="${k}">` +
+    `<h4>${p.title ? esc(p.title) : ""}</h4>` +
+    `<p class="ctx">${p.ctx || ""}</p><div class="panel-svg"></div></div>`).join("")}</div>`;
+  el._redraw = () => el.querySelectorAll(".panel").forEach((pe) => {
+    const box = pe.querySelector(".panel-svg");
+    box.innerHTML = el._svgFor(el._panels[+pe.dataset.k], el._sortMode, Math.floor(box.clientWidth) || undefined);
   });
+  el._redraw();
+  drawnCharts.add(el);
+  const chart = el.closest(".chart");
+  const title = chart && chart.querySelector(":scope > .chart-title");
+  let host = title;
+  if (!host) {
+    el.insertAdjacentHTML("afterbegin", '<div class="chart-tools"></div>');
+    host = el.querySelector(".chart-tools");
+  }
+  const old = host.querySelector(".sortseg");
+  if (old) old.remove();
+  // No switch where sorting would change nothing (a chart already in best order).
+  const sorted = panels.every((p) => bestOrder(p.rows).every((r, k) => r === p.rows[k]));
+  if (!sorted) host.insertAdjacentHTML("beforeend", sortButton(el._sortMode));
+  if (!host._sortBound) {
+    host._sortBound = true;
+    host.addEventListener("click", (e) => {
+      const btn = e.target.closest(".sortseg button");
+      if (!btn || btn.dataset.mode === el._sortMode) return;
+      el._sortMode = btn.dataset.mode;
+      host.querySelectorAll(".sortseg button").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === el._sortMode)));
+      el._redraw();
+    });
+  }
 }
 
-// Icon button: bars of falling length when sorted best to worst, even rows
-// for the fixed language order. The label says what a click does.
+// Charts are drawn at their columns' pixel widths: draw them again when the
+// window's width changes.
+const drawnCharts = new Set();
+let lastW = window.innerWidth, resizeT = 0;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeT);
+  resizeT = setTimeout(() => {
+    if (window.innerWidth === lastW) return;
+    lastW = window.innerWidth;
+    drawnCharts.forEach((el) => el.isConnected ? el._redraw() : drawnCharts.delete(el));
+  }, 120);
+});
+
+// Order switch for a chart: the shared order (a language keeps its row in
+// every column) or each column best to worst by its own values.
 function sortButton(mode) {
-  const best = mode === "best";
-  const icon = best
-    ? '<rect x="2" y="3" width="12" height="2" rx="1"/><rect x="2" y="7" width="8.5" height="2" rx="1"/><rect x="2" y="11" width="5" height="2" rx="1"/>'
-    : '<rect x="2" y="3" width="7" height="2" rx="1"/><rect x="2" y="7" width="12" height="2" rx="1"/><rect x="2" y="11" width="9" height="2" rx="1"/>';
-  const label = best ? "Sorted best to worst; show the original order" : "In the original order; sort best to worst";
-  return `<button type="button" class="sortbtn" aria-label="${label}" title="${label}"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">${icon}</svg></button>`;
+  const b = (m, text, tip) => `<button type="button" data-mode="${m}" aria-pressed="${mode === m}" title="${tip}">${text}</button>`;
+  return `<span class="sortseg" role="group" aria-label="Bar order">` +
+    b("original", "Same order", "Every column in the same order, so a language keeps its row") +
+    b("best", "Best first", "Each column sorted best to worst by its own values") + `</span>`;
 }
 
 
@@ -332,26 +388,36 @@ function idleSections(D) {
   runtimeWindow(D, { file: "idle", role: "daemon", bgFile: "idle-background", chartId: "c-idle-rss", tableId: "t-idle", title: "Idle daemon memory", what: "rss" });
 
   // Many processes: idle window vs the many-process window, gpu-box.
-  const idle = D.idle.filter((r) => r.host === "gpu-box" && r.role === "daemon");
-  const procs = D.procs.filter((r) => r.role === "daemon");
-  const pb = D["procs-background"][0], ib = D["idle-background"].find((b) => b.host === "gpu-box");
-  const order = LANGS.map((l) => l.id).sort((a, b) => +procs.find((r) => lid(r.impl) === a).cpu_pct - +procs.find((r) => lid(r.impl) === b).cpu_pct);
-  const mk = (src, light, name) => order.map((id) => {
+  // gpu-box, and the Raspberry Pi when its file is present.
+  const pHosts = HOSTS.filter((h) => D.procs.some((r) => r.host === h.id && r.role === "daemon"));
+  const idleOf = (h) => D.idle.filter((r) => r.host === h && r.role === "daemon");
+  const procsOf = (h) => D.procs.filter((r) => r.host === h && r.role === "daemon");
+  const gp = procsOf("gpu-box");
+  const order = LANGS.map((l) => l.id).sort((a, b) => +gp.find((r) => lid(r.impl) === a).cpu_pct - +gp.find((r) => lid(r.impl) === b).cpu_pct);
+  const mk = (src, light, hn, name) => order.map((id) => {
     const r = src.find((x) => lid(x.impl) === id);
+    if (!r) return { id, label: LANG[id].name, na: "not measured" };
     return { id, label: LANG[id].name, v: +r.cpu_pct, lo: +r.cpu_pct_min, hi: +r.cpu_pct_max, text: fx(+r.cpu_pct, 3), light,
-      tip: `<b>${LANG[id].name}</b> · gpu-box, ${name}<br>CPU ${cpuCell(r)} %<br>RSS ${rssCell(r)} MB`,
-      tipText: `${LANG[id].name}, ${name}: CPU ${cpuCell(r)} percent` };
+      tip: `<b>${LANG[id].name}</b> · ${hn}, ${name}<br>CPU ${cpuCell(r)} %<br>RSS ${rssCell(r)} MB`,
+      tipText: `${LANG[id].name}, ${hn}, ${name}: CPU ${cpuCell(r)} percent` };
   });
   const el = $("c-procs");
   if (el) {
-    renderPanels(el, [
-      { title: `Idle window (mean ${int(+ib.procs_mean)} processes)`, ctx: bgLine(ib), rows: mk(idle, true, "idle window") },
-      { title: `Many-process window (mean ${int(+pb.procs_mean)} processes)`, ctx: bgLine(pb), rows: mk(procs, false, "many-process window") },
-    ], { title: "Idle daemon CPU on gpu-box with many processes" });
+    renderPanels(el, pHosts.flatMap((h) => {
+      const ib = D["idle-background"].find((b) => b.host === h.id), pb = D["procs-background"].find((b) => b.host === h.id);
+      return [
+        { title: `${h.name}: idle window (mean ${int(+ib.procs_mean)} processes)`, ctx: bgLine(ib), rows: mk(idleOf(h.id), true, h.name, "idle window") },
+        { title: `${h.name}: many-process window (mean ${int(+pb.procs_mean)} processes)`, ctx: bgLine(pb), rows: mk(procsOf(h.id), false, h.name, "many-process window") },
+      ];
+    }), { title: "Idle daemon CPU with many processes" });
     el.insertAdjacentHTML("afterbegin", legendHTML(["bar: % of one core", LEG_WHISK]));
   }
-  const trs = LANGS.map((l) => { const r = procs.find((x) => lid(x.impl) === l.id); return [langCell(l.id), cpuCell(r), rssCell(r)]; });
-  put("t-procs", details("Show the table", table(["port", "gpu-box: CPU %", "gpu-box: RSS MB mean / max"], trs, { numCols: [1, 2] })));
+  const trs = LANGS.map((l) => [langCell(l.id), ...pHosts.flatMap((h) => {
+    const r = procsOf(h.id).find((x) => lid(x.impl) === l.id);
+    return r ? [cpuCell(r), rssCell(r)] : ["-", "-"];
+  })]);
+  const head = ["port", ...pHosts.flatMap((h) => [`${h.name}: CPU %`, `${h.name}: RSS MB mean / max`])];
+  put("t-procs", details("Show the table", table(head, trs, { numCols: head.map((_, i) => i).slice(1) })));
 }
 
 function tuiSections(D) {
@@ -452,8 +518,9 @@ function latencySections(D) {
   // Runs per test, from the data (round 1 and 2: 10, import 5).
   const nOf = (test) => { const ns = [...new Set(L.filter((r) => r.test === test).map((r) => r.n))]; return ns.length === 1 ? ns[0] : ns.join(" to "); };
 
+  const latHosts = HOSTS.filter((h) => L.some((r) => r.host === h.id));
   const chart = (id, test, { value, text, unit, better, title, tipExtra }) => {
-    const hs = HOSTS;
+    const hs = latHosts;
     const key = {};
     for (const l of LANGS) key[l.id] = hs.reduce((a, h) => a + value(get(h.id, l.id, test)), 0);
     const order = LANGS.map((l) => l.id).sort((a, b) => better === "higher" ? key[b] - key[a] : key[a] - key[b]);
@@ -468,7 +535,7 @@ function latencySections(D) {
       }),
     }));
     const el = $(id);
-    renderPanels(el, panels, { title, better, tickFmt: unit === "rows/s" ? (t) => (t >= 1000 ? t / 1000 + "k" : String(t)) : null });
+    renderPanels(el, panels, { title, better, tickFmt: null });
     const nRuns = nOf(test);
     el.insertAdjacentHTML("afterbegin", legendHTML([`bar: ${better === "higher" ? `median throughput of ${nRuns} runs` : `median of ${nRuns} runs`} (${unit}); ${better} is better`, ...(better === "lower" ? [`<span class="whisk" aria-hidden="true"></span> fastest to slowest run`] : [])]));
   };
@@ -481,7 +548,7 @@ function latencySections(D) {
     ["export-1d", "export 1d MB/s"], ["export-7d", "export 7d"], ["summary-1d", "summary 1d"], ["summary-7d", "summary 7d"],
     ["import", "import (ms)"], ["import", "import rows/s"]];
   let html = "";
-  for (const h of HOSTS) {
+  for (const h of latHosts) {
     const trs = LANGS.map((l) => [langCell(l.id), ...tests.map(([t, lab]) => {
       const r = get(h.id, l.id, t);
       if (lab === "import rows/s") return rpsCell(r);
@@ -490,7 +557,7 @@ function latencySections(D) {
     })]);
     html += table(["port", ...tests.map((t) => t[1])], trs, { caption: `<strong>${h.name}</strong> (median of ${nOf("first-paint")}; import median of ${nOf("import")}; ms)`, numCols: tests.map((_, i) => i + 1) });
   }
-  put("t-lat", details("Show the full latency tables (all three hosts)", html));
+  put("t-lat", details(`Show the full latency tables (all ${latHosts.length} hosts)`, html));
 }
 
 // ------------------------------------------------ builds (tools/shootout/build-table.py)
@@ -500,9 +567,9 @@ function buildSections(D) {
   const mean = (v) => v.reduce((a, b) => a + b, 0) / v.length;
   const cell = (v) => {
     if (!v || !v.length) return "n/a";
-    if (v.length === 1) return fx(v[0], 1);
+    if (v.length === 1) return sig3(v[0]);
     const lo = Math.min(...v), hi = Math.max(...v);
-    return hi - lo >= 0.1 ? `${fx(mean(v), 1)} (${fx(lo, 1)}-${fx(hi, 1)})` : fx(mean(v), 1);
+    return hi - lo >= 0.1 ? `${sig3(mean(v))} (${sig3(lo)}-${sig3(hi)})` : sig3(mean(v));
   };
   const ORDER = [["zig", "zig", "Zig, empty global cache"], ["zig-warm", "zig", "Zig, std already compiled"], ["rs", "rs"], ["c", "c"], ["cpp", "cpp"],
     ["odin", "odin"], ["go", "go"], ["nim", "nim"], ["swift", "swift"], ["objc", "objc"], ["ts", "ts"], ["py", "py", "Python (compileall only)"],
@@ -521,7 +588,7 @@ function buildSections(D) {
         if (!v) return { id: o[1], label, na: o[0] === "go" || o[0] === "ts" ? "n/a: cross-compiled on the Mac" : "n/a" };
         const lo = Math.min(...v), hi = Math.max(...v);
         return { id: o[1], label, v: mean(v), lo: v.length > 1 && hi - lo >= 0.1 ? lo : null, hi: v.length > 1 && hi - lo >= 0.1 ? hi : null,
-          text: fx(mean(v), 1) + " s", tip: `<b>${esc(lab(o))}</b> · ${hn}<br>${title}: ${cell(v)} s<br>${v.length} runs`, tipText: `${lab(o)}, ${hn}: ${cell(v)} seconds` };
+          text: sig3(mean(v)) + " s", tip: `<b>${esc(lab(o))}</b> · ${hn}<br>${title}: ${cell(v)} s<br>${v.length} runs`, tipText: `${lab(o)}, ${hn}: ${cell(v)} seconds` };
       }),
     }));
     const el = $(id);
@@ -627,18 +694,33 @@ function sizeSections(D) {
       tip: `<b>${LANG[id].name}</b><br>Mac: ${mb(+r.mac_installed_bytes)} MB<br>gpu-box: ${mb(+r.linux_installed_bytes)} MB installed, ${mb(+r.linux_stripped_bytes)} MB stripped<br>third-party deps: ${esc(r.third_party_deps)}`,
       tipText: `${LANG[id].name}: ${mb(v)} megabytes` };
   });
+  // Raspberry Pi (arm64), when data/binaries-pi.csv is present.
+  const P = D["binaries-pi"] || [];
+  const macBytes = Object.fromEntries(D.binaries.map((r) => [lid(r.port), +r.mac_installed_bytes]));
+  const piRows = P.filter((r) => !NEEDS_RUNTIME.includes(r.port) && /^\d+$/.test(r.pi_installed_bytes)).map((r) => {
+    const id = lid(r.port), v = +(r.pi_stripped_bytes || r.pi_installed_bytes);
+    return { id, label: LANG[id].name, v: v / 1e6, text: mb(v) + " MB" + (id === "objc" ? " + 5.6 MB GNUstep" : ""), sortKey: macBytes[id],
+      tip: `<b>${LANG[id].name}</b> · Raspberry Pi 4 (arm64)<br>${mb(+r.pi_installed_bytes)} MB installed${r.pi_stripped_bytes ? `, ${mb(+r.pi_stripped_bytes)} MB stripped` : ""}<br>third-party deps: ${esc(r.third_party_deps)}`,
+      tipText: `${LANG[id].name} on the Raspberry Pi: ${mb(v)} megabytes` };
+  });
   const el = $("c-size");
   renderPanels(el, [
     { title: "Mac (installed, stripped)", rows: sortRows(mk("mac_installed_bytes")) },
     { title: "gpu-box (stripped)", rows: sortRows(mk(null, { objc: " + 5.5 MB GNUstep" })) },
+    ...(piRows.length ? [{ title: "Raspberry Pi 4 (arm64, stripped)", rows: sortRows(piRows) }] : []),
   ], { title: "Binary size", valW: 130 });
   el.insertAdjacentHTML("afterbegin", legendHTML(["bar: binary size in MB (1 MB = 1,000,000 bytes); smaller is better"]));
   const sz = (s) => /^\d+$/.test(s) ? mb(+s) + " MB" : esc(s.replace(/(\d{4,})/g, (n) => mb(+n) + " MB"));
-  const trs = D.binaries.map((r) => [langCell(lid(r.port)), sz(r.mac_installed_bytes),
-    r.linux_stripped_bytes && r.linux_stripped_bytes !== r.linux_installed_bytes ? `${sz(r.linux_installed_bytes)} / ${sz(r.linux_stripped_bytes)}` : sz(r.linux_installed_bytes),
-    esc(r.linux_runtime_needed), esc(r.third_party_deps)]);
-  put("t-size", table(["port", "Mac", "gpu-box (installed / stripped)", "needs on Linux beyond libc", "third-party packages"], trs,
-    { caption: "Installed artifacts. macOS binaries are stripped as installed; on macOS every port uses only system libraries except where the runtime is named.", numCols: [1, 2] }));
+  const both = (inst, strip) => strip && strip !== inst ? `${sz(inst)} / ${sz(strip)}` : sz(inst);
+  const piOf = (id) => P.find((x) => lid(x.port) === id);
+  const trs = D.binaries.map((r) => {
+    const pr = piOf(lid(r.port));
+    return [langCell(lid(r.port)), sz(r.mac_installed_bytes), both(r.linux_installed_bytes, r.linux_stripped_bytes),
+      ...(P.length ? [pr ? both(pr.pi_installed_bytes, pr.pi_stripped_bytes) : "-"] : []),
+      esc(r.linux_runtime_needed), esc(r.third_party_deps)];
+  });
+  put("t-size", details("Show the table", table(["port", "Mac", "gpu-box (installed / stripped)", ...(P.length ? ["Raspberry Pi 4, arm64 (installed / stripped)"] : []), "needs on Linux beyond libc", "third-party packages"], trs,
+    { caption: "Installed artifacts. macOS binaries are stripped as installed; on macOS every port uses only system libraries except where the runtime is named." + (P.length ? " The Raspberry Pi needs the same runtimes as gpu-box, built for arm64 (its Python is Debian's 3.13)." : ""), numCols: P.length ? [1, 2, 3] : [1, 2] })));
 }
 
 function locSections(D) {
@@ -665,34 +747,37 @@ function paritySections(D) {
     const bad = rs.filter((r) => !["ok", "identical"].includes(r.status));
     return { txt: `${rs.length - bad.length}/${rs.length}`, bad: bad.map((r) => `${esc(r.check)} (${r.status}${r.bad ? ` ${r.bad}/${r.n}` : ""})`) };
   };
-  const sTrs = LANGS.filter((l) => l.id !== "zig" && ["parity-mac", "parity-gpu"].some((f) => (D[f] || []).some((r) => lid(r.impl) === l.id))).map((l) => {
-    const m = sumRow("parity-mac", l.id), g = sumRow("parity-gpu", l.id);
-    const notes = [...m.bad.map((b) => "Mac: " + b), ...g.bad.map((b) => "gpu-box: " + b)];
-    return [langCell(l.id), m.txt, g.txt, notes.length ? notes.join("; ") : "none"];
+  const hasPi = (D["parity-pi"] || []).length > 0;
+  const sTrs = LANGS.filter((l) => l.id !== "zig" && ["parity-mac", "parity-gpu", "parity-pi"].some((f) => (D[f] || []).some((r) => lid(r.impl) === l.id))).map((l) => {
+    const m = sumRow("parity-mac", l.id), g = sumRow("parity-gpu", l.id), pi = sumRow("parity-pi", l.id);
+    const notes = [...m.bad.map((b) => "Mac: " + b), ...g.bad.map((b) => "gpu-box: " + b), ...pi.bad.map((b) => "Raspberry Pi: " + b)];
+    return [langCell(l.id), m.txt, g.txt, ...(hasPi ? [pi.txt] : []), notes.length ? notes.join("; ") : "none"];
   });
   // gpu-box may still be an earlier run that covered fewer implementations
   // (the site falls back to it until the current round's file exists).
   const nImpl = (f) => new Set((D[f] || []).map((r) => lid(r.impl))).size;
   const gpuOlder = nImpl("parity-gpu") < nImpl("parity-mac");
   const gpuNote = gpuOlder ? ` The gpu-box column is the 7 December run, which covered ${nImpl("parity-gpu")} implementations (– = not in that run); this round's gpu-box run is not in yet.` : "";
-  put("t-parity-sum", table(["implementation", "Mac", "gpu-box", "differences"], sTrs,
-    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)." + gpuNote, numCols: [1, 2] }));
+  const piNote = hasPi ? " The Raspberry Pi column is the harness's quick mode (fewer cases per group), run after the arm64 fixes; its <code>cli</code> differences are the clock-anchored summary start and end times." : "";
+  put("t-parity-sum", table(["implementation", "Mac", "gpu-box", ...(hasPi ? ["Raspberry Pi 4 (quick)"] : []), "differences"], sTrs,
+    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)." + gpuNote + piNote, numCols: hasPi ? [1, 2, 3] : [1, 2] }));
 
-  const label = { ok: "✓", identical: "✓", differs: "≠", crash: "✕" };
-  const cls = { ok: "st-ok", identical: "st-ok", differs: "st-diff", crash: "st-crash" };
-  const word = { ok: "ok", identical: "identical", differs: "differs", crash: "crash" };
-  for (const [f, hn0, id] of [["parity-mac", "Mac (M1 Pro)", "t-parity-mac"], ["parity-gpu", "gpu-box", "t-parity-gpu"]]) {
+  const label = { ok: "✓", identical: "✓", differs: "≠", crash: "✕", hang: "⧗" };
+  const cls = { ok: "st-ok", identical: "st-ok", differs: "st-diff", crash: "st-crash", hang: "st-crash" };
+  const word = { ok: "ok", identical: "identical", differs: "differs", crash: "crash", hang: "hang" };
+  for (const [f, hn0, id] of [["parity-mac", "Mac (M1 Pro)", "t-parity-mac"], ["parity-gpu", "gpu-box", "t-parity-gpu"], ["parity-pi", "Raspberry Pi 4 (arm64), quick mode", "t-parity-pi"]]) {
+    if (!(D[f] || []).length || !$(id)) continue;
     const hn = f === "parity-gpu" && gpuOlder ? "gpu-box, 7 December run" : hn0;
     const checks = [...new Set(D[f].map((r) => r.check))];
     const trs = checks.map((c) => [esc(c), ...LANGS.filter((l) => D[f].some((x) => lid(x.impl) === l.id)).map((l) => {
       const r = D[f].find((x) => x.check === c && lid(x.impl) === l.id);
       if (!r) return `<span class="st st-na" title="not run">–</span>`;
       const t = `${word[r.status] || r.status}: ${r.bad} of ${r.n} cases differ`;
-      const shown = r.status === "differs" || r.status === "crash" ? `${label[r.status]} ${r.bad}/${r.n}` : label[r.status] || r.status;
+      const shown = r.status === "differs" || r.status === "crash" || r.status === "hang" ? `${label[r.status]} ${r.bad}/${r.n}` : label[r.status] || r.status;
       return `<span class="st ${cls[r.status] || ""}" title="${esc(t)}">${shown}</span>`;
     })]);
     put(id, details(`Show every check on ${hn} (${checks.length} checks × ${new Set(D[f].map((r) => lid(r.impl))).size} implementations)`,
-      `<p class="small muted">✓ identical to Zig or ok · ≠ differs (cases that differ / cases run) · ✕ crash. The <code>dump-real-daemon-*</code> rows render live daemons one after another and are left out of the score.</p>` +
+      `<p class="small muted">✓ identical to Zig or ok · ≠ differs (cases that differ / cases run) · ✕ crash · ⧗ hang. The <code>dump-real-daemon-*</code> rows render live daemons one after another and are left out of the score.</p>` +
       table(["check", ...LANGS.filter((l) => D[f].some((x) => lid(x.impl) === l.id)).map((l) => esc(l.name))], trs, { cls: "matrix" })));
   }
 }
@@ -781,6 +866,19 @@ async function main() {
   try {
     const texts = await Promise.all(needed.map((f) => fetch(`data/${f}.csv`).then((r) => { if (!r.ok) throw new Error(`data/${f}.csv: HTTP ${r.status}`); return r.text(); })));
     D = Object.fromEntries(needed.map((f, i) => [f, parseCSV(texts[i])]));
+    // Optional Raspberry Pi files: appended rows, or (binaries, parity) a
+    // dataset of their own. A missing file leaves the page as it was.
+    const extra = [...needed.filter((f) => PI_APPEND.includes(f)), ...needed.filter((f) => f === "binaries" || f === "parity-mac")];
+    const piTexts = await Promise.all(extra.map((f) => {
+      const name = f === "parity-mac" ? "parity-pi" : `${f}-pi`;
+      return fetch(`data/${name}.csv`).then((r) => (r.ok ? r.text() : null), () => null);
+    }));
+    extra.forEach((f, i) => {
+      if (piTexts[i] == null) return;
+      const rows = parseCSV(piTexts[i]);
+      if (PI_APPEND.includes(f)) D[f] = D[f].concat(rows);
+      else D[f === "parity-mac" ? "parity-pi" : `${f}-pi`] = rows;
+    });
   } catch (e) {
     for (const el of document.querySelectorAll(".chart")) el.innerHTML = `<p class="loaderr">Could not load the data (${esc(e.message)}). Serve the site over HTTP, e.g. <code>python3 -m http.server --directory site</code>.</p>`;
     return;
