@@ -115,6 +115,8 @@ pub struct FHost {
     agents: SubAnswer,
     jobs: SubAnswer,
     jobs_feed: super::jobsview::Feed,
+    /// when the jobs' totals by label were last asked for (a long period)
+    groups_req_ns: u64,
 }
 
 impl FHost {
@@ -384,6 +386,7 @@ impl Fleet {
                 agents: SubAnswer::default(),
                 jobs: SubAnswer::default(),
                 jobs_feed: Default::default(),
+                groups_req_ns: 0,
             })
             .collect();
         Fleet {
@@ -605,12 +608,15 @@ impl Fleet {
     /// wait of the main loop: while a sub-view is shown it asks each host
     /// that tracks it every 2 s (at once when the sub-view opens) and drops
     /// answers that stopped coming.
-    /// Ask every host for the agents again at the next `set_sub` (a
+    /// Ask every host for the agents and jobs again at the next `set_sub` (a
     /// setting of the request changed).
     pub fn ask_sub_now(&mut self) {
         for h in &mut self.hosts {
             h.agents.req_ns = 0;
+            h.jobs.req_ns = 0;
+            h.groups_req_ns = 0;
         }
+        self.sub_dirty = true;
     }
 
     pub fn set_sub(&mut self, sub: Sub) {
@@ -627,6 +633,7 @@ impl Fleet {
         }
         let now = sys::mono_ns();
         let no_details = super::privacy() >= 1;
+        let days = self.jobs.days();
         for h in &mut self.hosts {
             if h.dup {
                 continue;
@@ -643,6 +650,19 @@ impl Fleet {
             }
             // tracked: the daemon's info has `agents=` / `jobs=1`; only once
             // the handshake is done (see tick)
+            // a long period of jobs: the totals by label, every minute
+            if sub == Sub::Jobs
+                && h.hs.is_none()
+                && h.state == HostState::Live
+                && h.info.get("job_groups") == Some("1")
+                && super::jobsview::groups_due(&h.jobs_feed, days, h.groups_req_ns, now)
+                && let Some(cn) = h.conn.as_mut()
+            {
+                h.groups_req_ns = now;
+                let mut b = Vec::with_capacity(16);
+                super::jobsview::encode_groups_request(&mut b, days, sys::now());
+                let _ = cn.send(&b);
+            }
             let (tracked, a) = match sub {
                 Sub::Agents => (h.info.get("agents").is_some(), &mut h.agents),
                 _ => (h.info.get("jobs") == Some("1"), &mut h.jobs),
@@ -654,11 +674,8 @@ impl Fleet {
             a.req_ns = now;
             let mut b = Vec::with_capacity(16);
             if sub == Sub::Agents {
-                proto::encode_agents(
-                    &mut b,
-                    0,
-                    proto::AGENTS_PERIODS | super::btheme::opts().rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 },
-                );
+                let o = super::btheme::opts();
+                proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
             } else {
                 super::jobsview::encode_request(&mut b, h.jobs_feed.since(sys::now()));
             }
@@ -700,6 +717,7 @@ impl Fleet {
             let prices: Vec<(Option<f64>, String)> =
                 shown().map(|h| (h.info.num("price_per_kwh"), h.info.get("currency").unwrap_or("$").to_string())).collect();
             self.jobs.set_fleet(&feeds, &prices);
+            self.jobs.groups_supported = self.hosts.iter().any(|h| !h.dup && h.info.get("job_groups") == Some("1"));
         }
     }
 

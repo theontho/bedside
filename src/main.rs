@@ -94,8 +94,8 @@ const WITH_VALUE: [&str; 25] = [
     "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--log", "--metrics", "--since", "--sleep-ms",
     "--socket", "--step", "--style", "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
 ];
-const FLAGS: [&str; 12] =
-    ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio", "--apply", "--defaults"];
+const FLAGS: [&str; 13] =
+    ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio", "--apply", "--defaults", "--days-only"];
 
 /// The positional words of `list` (command, then its arguments), skipping
 /// options and their values; Err(index) for an option that is not known.

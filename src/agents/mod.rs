@@ -52,6 +52,13 @@ pub const STATE_FILE: &str = "state";
 /// when old ones are forgotten (at most daily): the state file stays small
 /// and is not rewritten for them every few minutes.
 pub const SEEN_FILE: &str = "seen";
+/// Per-day rows (`D` lines) older than the last three days: rewritten only
+/// when one of them changes (a day ends, a backfill, the retention), so a
+/// year of them does not ride along in every state file write.
+pub const DAYS_FILE: &str = "days";
+/// Days kept in the state file itself: today and the two before (a late
+/// Claude cost figure or a slow log still changes them).
+const RECENT_DAYS: i64 = 3;
 
 /// The token series of one kind (and of the host totals): tokens per minute
 /// (scale 1) and the cost in USD per hour (scale 1000).
@@ -200,6 +207,8 @@ pub struct Tracker {
     capture: Option<Vec<backfill::Captured>>,
     /// the seen file holds every key but `seen.fresh` (else: rewrite it)
     seen_written: bool,
+    /// hash of the days file's text as last written (0: not yet)
+    days_hash: u64,
     /// last time old keys were forgotten
     seen_pruned_t: i64,
     o: Opts,
@@ -347,6 +356,7 @@ impl Tracker {
             files: Vec::new(),
             capture: None,
             seen_written: false,
+            days_hash: 0,
             seen_pruned_t: 0,
             index: HashMap::new(),
             dirs: HashMap::new(),
@@ -942,13 +952,15 @@ impl Tracker {
     /// table from that time. `details`: session ids, paths, branches and
     /// titles are included (the Unix socket, or `agent_details = "all"`).
     pub fn write_json(&mut self, out: &mut String, now: i64, since: i64, details: bool) {
-        self.write_json_with_jobs(out, now, since, details, &[], 0);
+        self.write_json_with_jobs(out, now, since, details, &[], 0, 0);
     }
 
     /// Same as `write_json`, linking live `agent-coord` jobs onto the sessions
     /// that own them (process tree descent, worktree/agent name, or repo).
     /// `flags`: the `g` request's (`proto::AGENTS_PERIODS`, `AGENTS_SKIP_*`).
-    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink], flags: u8) {
+    /// `days`: a period of the last `days` days besides the usual ones (0: none).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink], flags: u8, days: u16) {
         let periods = flags & crate::proto::AGENTS_PERIODS != 0;
         let skip = flags & crate::proto::AGENTS_SKIP;
         self.refresh_procs();
@@ -976,12 +988,15 @@ impl Tracker {
             // calendar days, today included
             out.push_str(",\"periods\":[");
             let yesterday = local_day(now - 86400);
-            let list = [
-                ("today", today.clone(), today.clone()),
-                ("yesterday", yesterday.clone(), yesterday),
-                ("7d", local_day(now - 6 * 86400), today.clone()),
-                ("30d", local_day(now - 29 * 86400), today),
+            let mut list = vec![
+                ("today".to_string(), today.clone(), today.clone()),
+                ("yesterday".to_string(), yesterday.clone(), yesterday),
+                ("7d".to_string(), local_day(now - 6 * 86400), today.clone()),
+                ("30d".to_string(), local_day(now - 29 * 86400), today.clone()),
             ];
+            if days > 0 && days != 7 && days != 30 {
+                list.push((format!("{days}d"), local_day(now - (days as i64 - 1) * 86400), today));
+            }
             for (i, (name, from, to)) in list.iter().enumerate() {
                 if i > 0 {
                     out.push(',');
@@ -991,6 +1006,10 @@ impl Tracker {
                 out.push('}');
             }
             out.push(']');
+            // the oldest day kept: a period reaching back further has no more
+            if let Some(((d, ..), _)) = self.days.first_key_value() {
+                let _ = write!(out, ",\"oldest\":{}", q(d));
+            }
         }
         out.push_str(",\"limits\":");
         write_limits(out, &self.limits, now);
@@ -1229,21 +1248,9 @@ impl Tracker {
             write_minutes(&mut s, &self.spark);
             s.push('\n');
         }
-        for ((d, k, m, r), row) in &self.days {
-            let u = &row.u;
-            let _ = write!(s, "D\t{d}\t{}\t", k.name());
-            json::write_str(&mut s, m);
-            s.push('\t');
-            json::write_str(&mut s, r);
-            let _ = write!(s, "\t{}\t{}\t{}\t{}\t{}\t", u.inp, u.out, u.cache_r, u.cache_w, u.reason);
-            match u.cost {
-                Some(c) => {
-                    let _ = write!(s, "{c}");
-                }
-                None => s.push('-'),
-            }
-            let _ = writeln!(s, "\t{}\t{}\t{}", row.reqs, row.sessions, row.active_min);
-        }
+        let recent = local_day(now - (RECENT_DAYS - 1) * 86400);
+        write_day_rows(&mut s, self.days.iter().filter(|((d, ..), _)| *d >= recent));
+        self.save_old_days(&recent);
         for (k, l) in &self.limits {
             let _ = write!(s, "L\t{}\t", k.name());
             json::write_str(&mut s, &l.name);
@@ -1268,6 +1275,19 @@ impl Tracker {
         }
         self.save_seen(now);
         self.last_save_t = now;
+    }
+
+    /// The days file, when its rows differ from what was last written.
+    fn save_old_days(&mut self, recent: &str) {
+        let mut s = String::from("bedside-agents 1\n");
+        write_day_rows(&mut s, self.days.iter().filter(|((d, ..), _)| d.as_str() < recent));
+        let h = parse::Seen::hash(&s);
+        if h == self.days_hash {
+            return;
+        }
+        if sys::mkdirp(&self.o.dir).is_ok() && sys::write_atomic(&self.o.dir, DAYS_FILE, s.as_bytes()).is_ok() {
+            self.days_hash = h;
+        }
     }
 
     /// The counted Claude responses: new ones appended to the seen file;
@@ -1304,10 +1324,17 @@ impl Tracker {
             return;
         }
         self.loaded = true;
+        // older days from their own file (read even without a state file,
+        // which the next save would otherwise write over with nothing); the
+        // state file's rows (newer, or an older version's, which kept them
+        // all there) win
+        if let Ok(raw) = std::fs::read(self.o.dir.join(DAYS_FILE)) {
+            self.days = parse_state(&String::from_utf8_lossy(&raw)).days;
+        }
         let Ok(raw) = std::fs::read(self.o.dir.join(STATE_FILE)) else { return };
         let text = String::from_utf8_lossy(&raw);
         let st = parse_state(&text);
-        self.days = st.days;
+        self.days.extend(st.days);
         self.limits = st.limits;
         // an older version kept the keys in the state file; now their own
         self.seen = st.seen;
@@ -1590,6 +1617,25 @@ pub struct State {
     pub minutes: Vec<(PathBuf, u64, Minutes)>,
     /// `P` line: the host's per-minute tokens
     pub spark: Minutes,
+}
+
+/// `D` lines.
+pub(super) fn write_day_rows<'a>(s: &mut String, rows: impl Iterator<Item = (&'a DayKey, &'a DayRow)>) {
+    for ((d, k, m, r), row) in rows {
+        let u = &row.u;
+        let _ = write!(s, "D\t{d}\t{}\t", k.name());
+        json::write_str(s, m);
+        s.push('\t');
+        json::write_str(s, r);
+        let _ = write!(s, "\t{}\t{}\t{}\t{}\t{}\t", u.inp, u.out, u.cache_r, u.cache_w, u.reason);
+        match u.cost {
+            Some(c) => {
+                let _ = write!(s, "{c}");
+            }
+            None => s.push('-'),
+        }
+        let _ = writeln!(s, "\t{}\t{}\t{}", row.reqs, row.sessions, row.active_min);
+    }
 }
 
 /// `K` lines: response key hashes by UTC day.
