@@ -898,6 +898,85 @@ fn opencode_paging_and_long_replies() {
     assert!(tr.files.iter().any(|f| f.kind == Some(Kind::OpenCode) && f.ctx.session == "s2" && f.mtime >= now - 1), "the long reply's session is active");
 }
 
+/// A tracker that reads after every change (the query skips rows by
+/// `time_updated`) counts the same as one that reads the final database at
+/// once: a message updated in place while it streams counts once, with its
+/// tokens at completion; an update after completion counts nothing; a
+/// message another process commits late (completed before the cursor) and
+/// a reply that ran for hours are counted.
+#[test]
+fn opencode_incremental_reads_match_a_full_read() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let st = setup();
+    let db = oc::db_path(&st);
+    let now = sys::now();
+    let ms = now * 1000;
+    let streaming = |id: &str, tok: u64, upd: i64| {
+        format!(
+            "UPDATE session_message SET time_updated = {upd}, data = json_set(data, '$.tokens', json('{{\"input\":{tok},\"output\":{tok},\"reasoning\":0,\"cache\":{{\"read\":0,\"write\":0}}}}')) WHERE id = '{id}';\n"
+        )
+    };
+    let complete = |id: &str, tok: u64, at: i64| {
+        format!(
+            "UPDATE session_message SET time_updated = {at}, data = json_set(data, '$.time.completed', {at}, '$.tokens', json('{{\"input\":{tok},\"output\":{},\"reasoning\":1,\"cache\":{{\"read\":{},\"write\":2}}}}'), '$.cost', 0.001) WHERE id = '{id}';\n",
+            tok * 2,
+            tok * 10
+        )
+    };
+    let steps: Vec<String> = vec![
+        oc::V2.to_string()
+            + &oc::session("s1", None, "/nonexistent/inc", ms - 7_200_000)
+            + &oc::session("s2", Some("s1"), "/nonexistent/inc", ms - 7_200_000)
+            + &oc::message("old", "s1", ms - 3_600_000, Some(ms - 3_500_000), [5, 5, 0, 0, 0], 0.01)
+            // a reply that started two hours ago and still runs
+            + &oc::message("long", "s1", ms - 7_200_000, None, [0; 5], 0.0)
+            + &oc::message("m1", "s1", ms, None, [0; 5], 0.0),
+        streaming("m1", 3, ms + 1000) + &streaming("long", 50, ms + 1000),
+        streaming("m1", 7, ms + 2000) + &oc::message("m2", "s2", ms + 2000, None, [0; 5], 0.0),
+        complete("m1", 9, ms + 3000) + &streaming("m2", 4, ms + 3000),
+        // after completion: another write of the row (same tokens)
+        format!("UPDATE session_message SET time_updated = {} WHERE id = 'm1';\n", ms + 4000) + &complete("m2", 6, ms + 4000),
+        // another process commits late: completed three minutes before the
+        // cursor
+        oc::message("late", "s2", ms - 200_000, Some(ms + 4000 - 180_000), [11, 1, 0, 0, 0], 0.002) + &complete("long", 70, ms + 5000),
+        oc::message("m3", "s1", ms + 6000, Some(ms + 6500), [1, 1, 0, 0, 0], 0.0),
+    ];
+    let mut tr = Tracker::new(opts(&st));
+    for (i, s) in steps.iter().enumerate() {
+        oc::run(&db, s);
+        let t = now + 5 * i as i64;
+        tr.pass(t);
+        tr.settle(t);
+        assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
+    }
+    let inc = oc::total(&tr);
+    assert_eq!(inc.reqs, 6, "old, m1, m2, late, long, m3");
+    assert_eq!(inc.u.inp, 5 + 9 + 6 + 11 + 70 + 1);
+
+    // the same database read once
+    let st2 = setup();
+    let db2 = oc::db_path(&st2);
+    oc::run(&db, "PRAGMA wal_checkpoint(TRUNCATE);\n");
+    std::fs::copy(&db, &db2).unwrap();
+    let mut full = Tracker::new(opts(&st2));
+    let t = now + 5 * steps.len() as i64;
+    full.pass(t);
+    full.settle(t);
+    assert_eq!(full.oc[0].errors, 0, "{}", full.oc[0].last_err);
+    // the same rows, costs added in another order
+    let same = |a: &DayRow, b: &DayRow| {
+        let tok = |r: &DayRow| (r.u.inp, r.u.out, r.u.cache_r, r.u.cache_w, r.u.reason, r.reqs);
+        assert_eq!(tok(a), tok(b));
+        assert!((a.u.cost.unwrap() - b.u.cost.unwrap()).abs() < 1e-12, "{a:?} {b:?}");
+    };
+    same(&oc::total(&full), &inc);
+    let (a, b) = (oc::day_rows(&full), oc::day_rows(&tr));
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(&b).for_each(|(a, b)| same(a, b));
+}
+
 /// The state file keeps each database's cursor and the ids counted near it.
 #[test]
 fn opencode_state_lines() {

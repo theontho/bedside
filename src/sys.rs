@@ -40,21 +40,16 @@ pub use std::os::unix::fs::{FileExt, MetadataExt};
 
 /// (device, inode) of an open file: its identity, which replacing it under
 /// the same name (a rename over it) changes. Windows: (volume serial
-/// number, file index).
+/// number, file index). On Unix the file's `Metadata` has them
+/// (`dev()`, `ino()`): no call of its own there.
+#[cfg(windows)]
 pub fn file_id_of(f: &fs::File) -> io::Result<(u64, u64)> {
-    #[cfg(unix)]
-    {
-        let m = f.metadata()?;
-        Ok((m.dev(), m.ino()))
-    }
-    #[cfg(windows)]
-    {
-        crate::win::file_id(f)
-    }
+    crate::win::file_id(f)
 }
 
-/// `file_id_of` by path (Windows opens it for attributes only, sharing
+/// The identity by path (Windows opens it for attributes only, sharing
 /// everything, so a writer or a rename is never blocked).
+#[cfg(any(windows, test))]
 pub fn file_id(p: &Path) -> io::Result<(u64, u64)> {
     #[cfg(unix)]
     {

@@ -6,7 +6,7 @@
 //! budget shared by all files of a pass; a line longer than `MAX_LINE` is
 //! skipped without being held in memory.
 use super::parse::{Ctx, Kind};
-use crate::sys::{self, FileExt, MetadataExt};
+use crate::sys::{FileExt, MetadataExt};
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
@@ -75,6 +75,22 @@ fn head_of(f: &File) -> u64 {
     b[..end].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x100_0000_01b3))
 }
 
+/// (device, inode) of the file at `p`, whose `metadata` is `m`: from `m`
+/// on Unix (no second stat: a pass stats every log), by opening it on
+/// Windows (its volume and file index).
+pub fn id_of(m: &std::fs::Metadata, p: &std::path::Path) -> io::Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        let _ = p;
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let _ = m;
+        crate::sys::file_id(p)
+    }
+}
+
 impl Tail {
     pub fn new(path: PathBuf, kind: Kind) -> Tail {
         Tail { path, kind: Some(kind), ..Tail::default() }
@@ -86,7 +102,7 @@ impl Tail {
         let m = std::fs::metadata(&self.path)?;
         self.size = m.len();
         self.mtime = m.mtime();
-        let (dev, ino) = sys::file_id(&self.path)?;
+        let (dev, ino) = id_of(&m, &self.path)?;
         Ok(dev != self.dev || ino != self.ino || m.len() != self.off)
     }
 
@@ -96,7 +112,11 @@ impl Tail {
     pub fn read_new(&mut self, budget: &mut usize, buf: &mut Vec<u8>, mut on_line: impl FnMut(&[u8], &mut Ctx)) -> io::Result<u64> {
         let f = File::open(&self.path)?;
         let m = f.metadata()?;
-        let ((dev, ino), size) = (sys::file_id_of(&f)?, m.len());
+        #[cfg(unix)]
+        let (dev, ino) = (m.dev(), m.ino());
+        #[cfg(windows)]
+        let (dev, ino) = crate::sys::file_id_of(&f)?;
+        let size = m.len();
         self.size = size;
         self.mtime = m.mtime();
         let replaced = dev != self.dev || ino != self.ino;
