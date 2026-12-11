@@ -105,8 +105,10 @@ pub struct Proc {
 }
 
 impl Proc {
+    /// Linux `comm` may hold any byte but NUL: control characters become
+    /// '?' so a name never carries a terminal escape sequence.
     fn set_name(&mut self, s: &[u8]) {
-        self.name = String::from_utf8_lossy(sys::utf8_prefix(s, 32)).into_owned();
+        self.name = no_controls(String::from_utf8_lossy(sys::utf8_prefix(s, 32)).into_owned(), '?');
     }
 
     /// The value a sort key ranks by (higher first); -1 when unknown.
@@ -266,7 +268,18 @@ pub fn cmdline(raw: &[u8], max: usize) -> String {
     }
     let n = s.len().min(max);
     let b: Vec<u8> = s[..n].iter().map(|&ch| if ch < 0x20 || ch == 0x7f { b' ' } else { ch }).collect();
-    String::from_utf8_lossy(sys::utf8_prefix(&b, n)).into_owned()
+    no_controls(String::from_utf8_lossy(sys::utf8_prefix(&b, n)).into_owned(), ' ')
+}
+
+/// `s` with C0, DEL and C1 control characters replaced by `with` (C1 ones
+/// arrive UTF-8 encoded, so a byte filter alone misses them; some terminals
+/// act on them like ESC sequences).
+fn no_controls(s: String, with: char) -> String {
+    let ctrl = |c: char| c < ' ' || ('\u{7f}'..='\u{9f}').contains(&c);
+    if !s.contains(ctrl) {
+        return s;
+    }
+    s.chars().map(|c| if ctrl(c) { with } else { c }).collect()
 }
 
 /// macOS KERN_PROCARGS2 buffer: i32 argc, exec path, NULs, argc strings.
@@ -307,7 +320,7 @@ pub fn proc_args2(raw: &[u8], max: usize) -> String {
     }
     o.truncate(max);
     let n = o.len();
-    String::from_utf8_lossy(sys::utf8_prefix(&o, n)).into_owned()
+    no_controls(String::from_utf8_lossy(sys::utf8_prefix(&o, n)).into_owned(), ' ')
 }
 
 /// A process's metadata from libproc (macOS), as the helper's `M` query
@@ -1839,6 +1852,8 @@ mod tests {
         assert_eq!(parse_status_uid(b"Name:\tbash\nUmask:\t0022\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n"), Some(1000));
         assert_eq!(cmdline(b"python3\x00-c\x00print(1)\t\x00", 64), "python3 -c print(1) ");
         assert_eq!(cmdline(b"", 64), "");
+        // C1 controls (UTF-8 encoded) and ESC never reach the terminal
+        assert_eq!(cmdline("a\u{9b}2J\x1b]0;x\x07b".as_bytes(), 64), "a 2J ]0;x b");
     }
 
     #[test]
@@ -1868,6 +1883,15 @@ mod tests {
     }
 
     #[test]
+    fn process_names_lose_control_characters() {
+        let mut p = Proc::default();
+        p.set_name(b"\x1b]0;pwned\x07x\x7f\xc2\x9b");
+        assert_eq!(p.name, "?]0;pwned?x??");
+        p.set_name("ok 名前".as_bytes());
+        assert_eq!(p.name, "ok 名前");
+    }
+
+    #[test]
     fn p_payload_round_trip() {
         let mut b = String::from("sort=mem\nkeys=cpu,mem,disk,energy\nenergy=est\nprocs=412\nunreadable=3\nwindow=1.00\ninterval=4\nfuture=ignored\n\n");
         let mut p = Proc {
@@ -1882,7 +1906,8 @@ mod tests {
             wrtot: Some(0),
             ..Default::default()
         };
-        p.set_name(b"my\tproc");
+        // set_name would clean the tab; the wire format must cope anyway
+        p.name = "my\tproc".to_string();
         write_row(&mut b, &p, "alice", "my proc --flag\twith tab");
         b += "88\tbob\t1.0\t-\t-\t-\t-\t-\t-\tsh\t\textra\tcolumns\n";
         let (hdr, rows) = parse(b.as_bytes(), 4);
