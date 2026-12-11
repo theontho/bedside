@@ -8,7 +8,7 @@
 //! shown, every host that tracks them is asked every 2 s over the same
 //! connections, and the answers are merged into one list with a host
 //! column (`agentsview::View::set_fleet`, `jobsview::View::set_fleet`).
-use super::btop::{self, Rect, Reg, gtext, hi_st, paint_theme, pct_style, st_, t, tag, tag_r, title_st, warn_st};
+use super::btop::{self, Rect, Reg, gtext, hi_st, pct_style, st_, t, tag, tag_r, title_st, warn_st};
 use super::graph::{self, ColorBy, Grad};
 use super::input::{Act, Hint, Hits, Nav};
 use super::term::{Ink, Screen, Style};
@@ -1049,7 +1049,6 @@ pub(crate) fn draw(f: &mut Fleet, s: &mut Screen, status: &str, mut hits: Option
             super::input::hint_line(s, fy, s.w, &segs, segs.len() - 2, hits);
         }
     }
-    paint_theme(s);
 }
 
 /// The fleet's agents or jobs view: every host's list merged.

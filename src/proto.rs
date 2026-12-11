@@ -291,6 +291,12 @@ pub fn decode_compact(payload: &[u8]) -> Result<RFrame, Corrupt> {
     let nb_us = nb as usize;
     let tier = read_str16(&mut r)?.to_string();
     let ns = r.u16le()?;
+    // gaps expand to empty buckets without costing wire bytes, so bound the
+    // total the way check_query bounds the answer on the server: the 'R'
+    // form of the same result (16 bytes a bucket) must fit in one frame
+    if ns as u64 * nb as u64 > MAX_FRAME as u64 / 16 {
+        return Err(Corrupt);
+    }
     let mut series = Vec::with_capacity(ns as usize);
     let empty = Bucket { n: 0, min: NONE, avg: NONE, max: NONE };
     let i32_of = |v: Option<i64>| v.and_then(|v| i32::try_from(v).ok()).ok_or(Corrupt);
@@ -819,6 +825,41 @@ mod tests {
         extra[body - 4..body].copy_from_slice(&7u32.to_le_bytes());
         extra.push(0);
         assert!(decode_compact(&extra).is_err());
+    }
+
+    /// A hostile daemon: 65535 series of one gap of 200k buckets each is about
+    /// 13 bytes a series on the wire but 210 GB decoded. It must be refused
+    /// before any bucket is allocated, while the largest answer check_query
+    /// lets the server send still decodes.
+    #[test]
+    fn compact_frame_rejects_bucket_bomb() {
+        fn frame(ns: u16, nb: u32) -> Vec<u8> {
+            let mut b = Vec::new();
+            b.i64le(0);
+            b.u32le(1);
+            b.u32le(nb);
+            str16(&mut b, "raw");
+            b.u16le(ns);
+            for _ in 0..ns {
+                str16(&mut b, "x");
+                b.u32le(1);
+                let mut body = Vec::new();
+                body.varint(nb as u64);
+                b.u32le(body.len() as u32);
+                b.extend_from_slice(&body);
+            }
+            b
+        }
+        let bomb = frame(u16::MAX, MAX_BUCKETS as u32);
+        assert!(bomb.len() < 1 << 20);
+        assert!(decode_compact(&bomb).is_err());
+        // the most check_query allows for 5 one-letter series still decodes
+        let names = ["a"; 5];
+        let nb = ((MAX_FRAME as u64 - 24) / 5 / (2 + 1 + 4 + 16)).min(MAX_BUCKETS) as u32;
+        assert!(check_query(0, nb as i64, 1, &names).is_ok());
+        let ok = decode_compact(&frame(5, nb)).unwrap();
+        assert_eq!(ok.series.len(), 5);
+        assert!(ok.series.iter().all(|s| s.b.len() == nb as usize && s.b.iter().all(|b| b.n == 0)));
     }
 
     #[test]
