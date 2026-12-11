@@ -180,12 +180,7 @@ impl View {
     }
 
     pub fn reset(&mut self) {
-        *self = View {
-            sort: self.sort,
-            period: self.period,
-            scroll: ListScroll::default(),
-            ..View::default()
-        };
+        *self = View { sort: self.sort, period: self.period, scroll: ListScroll::default(), ..View::default() };
     }
 
     /// The totals shown: the picked period's (name, rows), or today's from
@@ -271,31 +266,29 @@ impl View {
         let arr = |k: &str| v.get(k).and_then(Value::as_arr).unwrap_or(&[]);
         let now = v.num_of("t").unwrap_or(0.0) as i64;
         self.now = self.now.max(now);
-        self.rows.extend(arr("live").iter().take(MAX_ROWS).map(|o| {
-            Row {
-                host: host.into(),
-                now,
-                kind: o.str_of("kind").into(),
-                state: o.str_of("state").into(),
-                repo: repo_label(o.str_of("repo"), o.str_of("worktree")),
-                title: o.str_of("title").into(),
-                model: short_model(o.str_of("model")).into(),
-                start: o.num_of("start").unwrap_or(0.0) as i64,
-                last: o.num_of("last").unwrap_or(0.0) as i64,
-                cpu: o.num_of("cpu"),
-                rss: o.num_of("rss"),
-                tok_min: o.num_of("tok_min").unwrap_or(0.0),
-                inp: fresh_in(o),
-                cached: o.num_of("cache_r").unwrap_or(0.0),
-                out: o.num_of("out").unwrap_or(0.0),
-                tok: o.num_of("tok").unwrap_or(0.0),
-                cost: o.num_of("cost"),
-                subs: o.num_of("subagents").unwrap_or(0.0),
-                spark: o.get("spark").and_then(Value::as_arr).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default(),
-                jobs: o.get("jobs").and_then(Value::as_arr).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
-                jobs_cpu_h: o.num_of("jobs_cpu_h").unwrap_or(0.0),
-                jobs_mem_peak: o.num_of("jobs_mem_peak").unwrap_or(0.0),
-            }
+        self.rows.extend(arr("live").iter().take(MAX_ROWS).map(|o| Row {
+            host: host.into(),
+            now,
+            kind: o.str_of("kind").into(),
+            state: o.str_of("state").into(),
+            repo: repo_label(o.str_of("repo"), o.str_of("worktree")),
+            title: o.str_of("title").into(),
+            model: short_model(o.str_of("model")).into(),
+            start: o.num_of("start").unwrap_or(0.0) as i64,
+            last: o.num_of("last").unwrap_or(0.0) as i64,
+            cpu: o.num_of("cpu"),
+            rss: o.num_of("rss"),
+            tok_min: o.num_of("tok_min").unwrap_or(0.0),
+            inp: fresh_in(o),
+            cached: o.num_of("cache_r").unwrap_or(0.0),
+            out: o.num_of("out").unwrap_or(0.0),
+            tok: o.num_of("tok").unwrap_or(0.0),
+            cost: o.num_of("cost"),
+            subs: o.num_of("subagents").unwrap_or(0.0),
+            spark: o.get("spark").and_then(Value::as_arr).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default(),
+            jobs: o.get("jobs").and_then(Value::as_arr).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+            jobs_cpu_h: o.num_of("jobs_cpu_h").unwrap_or(0.0),
+            jobs_mem_peak: o.num_of("jobs_mem_peak").unwrap_or(0.0),
         }));
         merge_kinds(&mut self.today, arr("today"));
         // newer daemons: today, yesterday, 7d, 30d (summed per name)
@@ -319,10 +312,7 @@ impl View {
                 None => self.limits.push((name, pct)),
             }
         }
-        let sp: Vec<f64> = arr("spark")
-            .iter()
-            .map(|x| x.as_f64().unwrap_or(0.0))
-            .collect();
+        let sp: Vec<f64> = arr("spark").iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
         if sp.len() > self.spark.len() {
             let pad = sp.len() - self.spark.len();
             self.spark.splice(0..0, std::iter::repeat_n(0.0, pad));
@@ -342,19 +332,11 @@ impl View {
         }
         let tx = super::view_title(s, host, " · agents", if self.have { self.cached_at } else { 0 });
         let msg = if !connected {
-            Some(if self.fleet {
-                "no host of the fleet is connected yet"
-            } else {
-                "agents need a daemon (bedside daemon)"
-            })
+            Some(if self.fleet { "no host of the fleet is connected yet" } else { "agents need a daemon (bedside daemon)" })
         } else if supported.is_none() || (supported == Some(true) && !self.have) {
             Some("loading…")
         } else if supported == Some(false) {
-            Some(if self.fleet {
-                "no host of the fleet tracks agents"
-            } else {
-                crate::agents::MSG_OFF
-            })
+            Some(if self.fleet { "no host of the fleet tracks agents" } else { crate::agents::MSG_OFF })
         } else {
             None
         };
@@ -366,11 +348,8 @@ impl View {
         }
         // top-right tokens/min sparkline: live 60m spark, or zoomed tok.* series
         let zoomed_hist = zm.mode != Mode::Live && !(zm.mode == Mode::H1 && zm.offset == 0);
-        let hdr_zoom: Option<Vec<f64>> = if zm.mode != Mode::Live {
-            zm.tracks.and_then(|(tr, zn)| tr.tok_zoom(None, zn)).map(|v| v.into_iter().map(f64::from).collect())
-        } else {
-            None
-        };
+        let hdr_zoom: Option<Vec<f64>> =
+            if zm.mode != Mode::Live { zm.tracks.and_then(|(tr, zn)| tr.tok_zoom(None, zn)).map(|v| v.into_iter().map(f64::from).collect()) } else { None };
         let hdr_src: &[f64] = hdr_zoom.as_deref().unwrap_or(&self.spark);
         let max_sw = w.saturating_sub(tx + 14) / 2;
         let sw = if hdr_zoom.is_some() && !hdr_src.is_empty() { max_sw.min(60) } else { hdr_src.len().min(max_sw).min(60) };
@@ -395,20 +374,8 @@ impl View {
         let mut y = 1;
         let working = self.rows.iter().filter(|r| r.state == "working").count();
         if y < foot_y {
-            let hosts = if self.fleet {
-                sf!(24, "· {} hosts ", self.hosts)
-            } else {
-                sf!(24, "")
-            };
-            super::section_rule(
-                s,
-                y,
-                &sf!(
-                    72,
-                    " sessions {} · working {working} {hosts}",
-                    self.rows.len()
-                ),
-            );
+            let hosts = if self.fleet { sf!(24, "· {} hosts ", self.hosts) } else { sf!(24, "") };
+            super::section_rule(s, y, &sf!(72, " sessions {} · working {working} {hosts}", self.rows.len()));
             y += 1;
         }
         let hide = privacy() >= 1;
@@ -431,17 +398,7 @@ impl View {
             ("model", 14),
         ];
         // fleet: the host first, as wide as the longest name (4 to 16)
-        let host_w = if self.fleet {
-            self.rows
-                .iter()
-                .map(|r| ulen(&r.host))
-                .max()
-                .unwrap_or(0)
-                .clamp(4, 16)
-                + 1
-        } else {
-            0
-        };
+        let host_w = if self.fleet { self.rows.iter().map(|r| ulen(&r.host)).max().unwrap_or(0).clamp(4, 16) + 1 } else { 0 };
         let kind_w = 8;
         let min_repo = 10;
         let mut used = host_w + kind_w + min_repo;
@@ -452,9 +409,7 @@ impl View {
                 used += cw + 1;
             }
         }
-        let repo_w = (w.saturating_sub(used - min_repo))
-            .max(1)
-            .min(w.saturating_sub(host_w + kind_w));
+        let repo_w = (w.saturating_sub(used - min_repo)).max(1).min(w.saturating_sub(host_w + kind_w));
         if self.rows.is_empty() {
             if y < foot_y {
                 s.text(0, y, "no agent sessions in the last 15 minutes", Style::DIM, w);
@@ -465,14 +420,7 @@ impl View {
             if host_w > 0 {
                 s.text(0, y, "host", Style::DIM, host_w.min(w));
             }
-            let mut x = host_w
-                + s.text(
-                    host_w,
-                    y,
-                    "kind",
-                    Style::DIM,
-                    kind_w.min(w.saturating_sub(host_w)),
-                );
+            let mut x = host_w + s.text(host_w, y, "kind", Style::DIM, kind_w.min(w.saturating_sub(host_w)));
             x = x.max(host_w + kind_w);
             s.text(x, y, "repo", Style::DIM, repo_w);
             x += repo_w;
@@ -490,11 +438,7 @@ impl View {
         let reserve = 1 + totals.len().clamp(1, 4) + limit_lines;
         // rows first; the totals below only when there is room for both
         let avail = foot_y.saturating_sub(y);
-        let rows_room = if avail > reserve + 1 {
-            avail - reserve
-        } else {
-            avail
-        };
+        let rows_room = if avail > reserve + 1 { avail - reserve } else { avail };
         let first = self.scroll.layout(self.rows.len(), rows_room);
         let row_end = y + rows_room.min(self.rows.len() - first);
         let more = more_tag(first, row_end - y, self.rows.len());
@@ -505,39 +449,19 @@ impl View {
             if y >= row_end {
                 break;
             }
-            let st = if r.state == "working" {
-                Style::fg(Color::Green)
-            } else {
-                Style::PLAIN
-            };
+            let st = if r.state == "working" { Style::fg(Color::Green) } else { Style::PLAIN };
             if host_w > 0 {
                 s.text(0, y, &r.host, Style::fg(Color::Cyan), (host_w - 1).min(w));
             }
-            s.text(
-                host_w,
-                y,
-                &r.kind,
-                Style::BOLD,
-                kind_w.saturating_sub(1).min(w.saturating_sub(host_w)),
-            );
-            let mut name = if hide {
-                "-".to_string()
-            } else {
-                r.repo.clone()
-            };
+            s.text(host_w, y, &r.kind, Style::BOLD, kind_w.saturating_sub(1).min(w.saturating_sub(host_w)));
+            let mut name = if hide { "-".to_string() } else { r.repo.clone() };
             if r.subs > 0.0 {
                 let _ = write!(name, " +{}", r.subs);
             }
             if !hide && !r.title.is_empty() && repo_w > ulen(&name) + 12 {
                 let _ = write!(name, " · {}", r.title);
             }
-            let nw = s.text(
-                host_w + kind_w,
-                y,
-                &super::fmt_cut(repo_w.saturating_sub(1) * 4, format_args!("{name}")),
-                Style::PLAIN,
-                repo_w.saturating_sub(1),
-            );
+            let nw = s.text(host_w + kind_w, y, &super::fmt_cut(repo_w.saturating_sub(1) * 4, format_args!("{name}")), Style::PLAIN, repo_w.saturating_sub(1));
             if !hide && !r.title.is_empty() && nw > ulen(&r.repo) {
                 // the title part, dimmed
                 let tx0 = host_w + kind_w + ulen(&r.repo);
@@ -568,22 +492,12 @@ impl View {
                 }
                 let (txt, sty): (SBuf<32>, Style) = match *name {
                     "state" => (sf!(32, "{}", r.state), st),
-                    "tok/min" => (
-                        sf!(32, "{}", count(r.tok_min)),
-                        if r.tok_min > 0.0 {
-                            Style::fg(Color::Cyan)
-                        } else {
-                            Style::DIM
-                        },
-                    ),
+                    "tok/min" => (sf!(32, "{}", count(r.tok_min)), if r.tok_min > 0.0 { Style::fg(Color::Cyan) } else { Style::DIM }),
                     "total" => (sf!(32, "{}", count(r.tok)), Style::PLAIN),
                     "input" => (sf!(32, "{}", count(r.inp)), Style::PLAIN),
                     "cached" => (sf!(32, "{}", count(r.cached)), Style::DIM),
                     "output" => (sf!(32, "{}", count(r.out)), Style::PLAIN),
-                    "cpu%" => (
-                        r.cpu.map_or(sf!(32, "-"), |c| sf!(32, "{:.0}", c)),
-                        super::pct_color(r.cpu),
-                    ),
+                    "cpu%" => (r.cpu.map_or(sf!(32, "-"), |c| sf!(32, "{:.0}", c)), super::pct_color(r.cpu)),
                     "cost" => (sf!(32, "{}", money(r.cost)), Style::fg(Color::Yellow)),
                     "jobs" => {
                         if r.jobs.is_empty() {
@@ -597,19 +511,8 @@ impl View {
                             (tag, Style::fg(Color::Cyan))
                         }
                     }
-                    "age" => (
-                        if r.start > 0 {
-                            sf!(32, "{}", age(r.now - r.start))
-                        } else {
-                            sf!(32, "-")
-                        },
-                        Style::DIM,
-                    ),
-                    "rss" => (
-                        r.rss
-                            .map_or(sf!(32, "-"), |m| sf!(32, "{}", &*human(m, ""))),
-                        Style::PLAIN,
-                    ),
+                    "age" => (if r.start > 0 { sf!(32, "{}", age(r.now - r.start)) } else { sf!(32, "-") }, Style::DIM),
+                    "rss" => (r.rss.map_or(sf!(32, "-"), |m| sf!(32, "{}", &*human(m, ""))), Style::PLAIN),
                     "model" => (sf!(32, "{}", r.model), Style::DIM),
                     _ => (sf!(32, ""), Style::DIM),
                 };
@@ -662,18 +565,9 @@ impl View {
             }
         }
         let foot = if self.fleet {
-            sf!(
-                160,
-                "a back · q quits · f host view · 1-9 open a host · sort {} (t tok/min c cpu m mem n recent) · d period · ↑↓ scroll",
-                self.sort.name()
-            )
+            sf!(160, "a back · q quits · f host view · 1-9 open a host · sort {} (t tok/min c cpu m mem n recent) · d period · ↑↓ scroll", self.sort.name())
         } else {
-            sf!(
-                160,
-                "a back · q quits · {} · +/- zoom · d period · sort {} (t tok/min c cpu m mem n recent)",
-                zm.mode.name(),
-                self.sort.name()
-            )
+            sf!(160, "a back · q quits · {} · +/- zoom · d period · sort {} (t tok/min c cpu m mem n recent)", zm.mode.name(), self.sort.name())
         };
         s.text(0, foot_y, &foot, Style::DIM, w);
     }
@@ -795,52 +689,25 @@ mod tests {
           "limits":[{"kind":"codex","name":"5h","used_pct":40.0}],
           "spark":[1,2,3]}"#;
         let mut v = View::default();
-        v.set_fleet(&[
-            ("mac".into(), ANSWER),
-            ("gpu-box".into(), other),
-            ("dead".into(), b"not json"),
-        ]);
+        v.set_fleet(&[("mac".into(), ANSWER), ("gpu-box".into(), other), ("dead".into(), b"not json")]);
         assert_eq!((v.rows.len(), v.hosts), (3, 2));
         assert_eq!(v.today.len(), 1);
         let t = &v.today[0];
         // claude today: in 1 + 10, cache_w 4 + 40 -> input 55; cached 3 + 30
-        assert_eq!(
-            (t.tok, t.inp, t.cached, t.out, t.sessions),
-            (110.0, 55.0, 33.0, 22.0, 3.0)
-        );
+        assert_eq!((t.tok, t.inp, t.cached, t.out, t.sessions), (110.0, 55.0, 33.0, 22.0, 3.0));
         assert_eq!(t.cost, Some(2.0));
-        assert_eq!(
-            v.limits,
-            vec![("codex 5h".to_string(), 91.0)],
-            "highest use wins"
-        );
+        assert_eq!(v.limits, vec![("codex 5h".to_string(), 91.0)], "highest use wins");
         assert_eq!(v.spark.len(), 10);
-        assert_eq!(
-            &v.spark[7..],
-            &[161.0, 322.0, 643.0],
-            "summed on the newest minute"
-        );
+        assert_eq!(&v.spark[7..], &[161.0, 322.0, 643.0], "summed on the newest minute");
         let mut s = Screen::default();
         s.resize(200, 12);
         v.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
-        assert!(
-            row(&s, 1).contains("sessions 3 · working 1 · 2 hosts"),
-            "{all}"
-        );
+        assert!(row(&s, 1).contains("sessions 3 · working 1 · 2 hosts"), "{all}");
         assert!(row(&s, 2).starts_with("host"), "{all}");
-        assert!(
-            row(&s, 2).contains("input")
-                && row(&s, 2).contains("cached")
-                && row(&s, 2).contains("output")
-                && row(&s, 2).contains("total"),
-            "{all}"
-        );
+        assert!(row(&s, 2).contains("input") && row(&s, 2).contains("cached") && row(&s, 2).contains("output") && row(&s, 2).contains("total"), "{all}");
         assert!(row(&s, 3).starts_with("mac"), "{all}");
-        assert!(
-            all.contains("gpu-box claude") && all.contains("other"),
-            "{all}"
-        );
+        assert!(all.contains("gpu-box claude") && all.contains("other"), "{all}");
         assert!(row(&s, 11).contains("1-9 open a host"), "{all}");
         // 3 sessions, 2 rows of room: scrolls by one, no further
         s.resize(200, 6);

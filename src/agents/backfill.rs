@@ -24,8 +24,8 @@
 //! `<data>/backfill-backup-<time>/` first.
 use super::parse::{KINDS, Kind, Usage};
 use super::{COST_SCALE, TOK_FIELDS, Tracker};
-use crate::config::Config;
 use crate::codec::{MISSING, Scratch};
+use crate::config::Config;
 use crate::store::{self, ChunkReader, ChunkWriter, RawSeries, Tier};
 use crate::sys;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -282,10 +282,16 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
     tr.settle(now);
     let _ = std::fs::remove_dir_all(&tmp);
     let caps = tr.capture.take().unwrap_or_default();
-    let sessions: Vec<String> = tr.files.iter().map(|f| if f.ctx.session.is_empty() { f.path.to_string_lossy().into_owned() } else { f.ctx.session.clone() }).collect();
+    let sessions: Vec<String> =
+        tr.files.iter().map(|f| if f.ctx.session.is_empty() { f.path.to_string_lossy().into_owned() } else { f.ctx.session.clone() }).collect();
     let n = ((end - start) / 60) as usize;
     let mm = build(&caps, &sessions, start, n);
-    eprintln!("read {} logs, {} MB: {} events in range", tr.files.len(), tr.bytes_read / 1_000_000, caps.iter().filter(|c| c.ts >= start && c.ts < end).count());
+    eprintln!(
+        "read {} logs, {} MB: {} events in range",
+        tr.files.len(),
+        tr.bytes_read / 1_000_000,
+        caps.iter().filter(|c| c.ts >= start && c.ts < end).count()
+    );
 
     // raw chunks in the range
     let raw_dir = store::tier_dir(root, tiers.raw.name);
@@ -401,7 +407,9 @@ fn fill_day_costs(text: &str, days: &BTreeMap<super::DayKey, super::DayRow>) -> 
     let (mut out, mut n, mut usd) = (String::with_capacity(text.len()), 0, 0.0);
     for line in text.split_inclusive('\n') {
         let f: Vec<&str> = line.trim_end_matches('\n').split('\t').collect();
-        if f.len() >= 14 && f[0] == "D" && f[10] == "-"
+        if f.len() >= 14
+            && f[0] == "D"
+            && f[10] == "-"
             && let (Some(kind), Some(model), Some(repo)) = (Kind::from_name(f[2]), unq(f[3]), unq(f[4]))
             && let Some(c) = days.get(&(f[1].to_string(), kind, model, repo)).and_then(|r| r.u.cost)
         {

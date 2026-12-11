@@ -117,7 +117,11 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
             o.push_str("no agent sessions in the last 15 minutes\n");
             return write_out(&o);
         }
-        let _ = writeln!(o, "{:<8} {:<8} {:<28} {:<16} {:>6} {:>6} {:>7} {:>8} {:>8} {:>8} {:>7}", "kind", "state", "repo", "model", "age", "cpu%", "rss", "tok/min", "tokens", "cost", "pid");
+        let _ = writeln!(
+            o,
+            "{:<8} {:<8} {:<28} {:<16} {:>6} {:>6} {:>7} {:>8} {:>8} {:>8} {:>7}",
+            "kind", "state", "repo", "model", "age", "cpu%", "rss", "tok/min", "tokens", "cost", "pid"
+        );
         for r in rows {
             let repo = if details { repo_label(r.str_of("repo"), r.str_of("worktree")) } else { "-".into() };
             let start = r.num_of("start").unwrap_or(0.0) as i64;
@@ -146,7 +150,13 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "BadArgs"));
     }
     let offline = matches!(v.get("offline"), Some(Value::Bool(true)));
-    let _ = writeln!(o, "{}  ·  agents since {}{}\n", if privacy >= 1 { "host" } else { src.label.as_str() }, sys::fmt_local(since_t), if offline { " (state file, no daemon)" } else { "" });
+    let _ = writeln!(
+        o,
+        "{}  ·  agents since {}{}\n",
+        if privacy >= 1 { "host" } else { src.label.as_str() },
+        sys::fmt_local(since_t),
+        if offline { " (state file, no daemon)" } else { "" }
+    );
     let mut groups: BTreeMap<String, Row> = BTreeMap::new();
     let mut total = Row::default();
     for d in arr("days") {
@@ -168,7 +178,11 @@ pub fn run(cfg: &Config, host: Option<&str>, since: Option<&str>, by: Option<&st
     if groups.is_empty() {
         o.push_str("no agent usage recorded in this period\n");
     } else {
-        let _ = writeln!(o, "{:<28} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>8}", by, "tokens", "in", "out", "cache_r", "cache_w", "reason", "cost*", "sessions", "active h", "requests");
+        let _ = writeln!(
+            o,
+            "{:<28} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8} {:>8}",
+            by, "tokens", "in", "out", "cache_r", "cache_w", "reason", "cost*", "sessions", "active h", "requests"
+        );
         let mut list: Vec<(&String, &Row)> = groups.iter().collect();
         if by != "day" {
             list.sort_by(|a, b| {

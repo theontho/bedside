@@ -297,7 +297,15 @@ pub fn cwd(pid: u32) -> Option<String> {
     let mut pbi = PROCESS_BASIC_INFORMATION::default();
     let mut ret = 0u32;
     // SAFETY: pbi is a PROCESS_BASIC_INFORMATION-sized out-buffer.
-    let st = unsafe { NtQueryInformationProcess(p.0, ProcessBasicInformation, (&mut pbi as *mut PROCESS_BASIC_INFORMATION).cast(), std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32, &mut ret) };
+    let st = unsafe {
+        NtQueryInformationProcess(
+            p.0,
+            ProcessBasicInformation,
+            (&mut pbi as *mut PROCESS_BASIC_INFORMATION).cast(),
+            std::mem::size_of::<PROCESS_BASIC_INFORMATION>() as u32,
+            &mut ret,
+        )
+    };
     if st != 0 || pbi.PebBaseAddress == 0 {
         return None;
     }

@@ -110,13 +110,7 @@ pub fn encode_request(b: &mut Vec<u8>) {
 }
 
 fn rows(v: Option<&Value>) -> Vec<Row> {
-    v.and_then(Value::as_arr)
-        .unwrap_or(&[])
-        .iter()
-        .filter(|o| matches!(o, Value::Obj(_)))
-        .take(MAX_ROWS)
-        .map(Row::from_json)
-        .collect()
+    v.and_then(Value::as_arr).unwrap_or(&[]).iter().filter(|o| matches!(o, Value::Obj(_))).take(MAX_ROWS).map(Row::from_json).collect()
 }
 
 fn dur(s: f64) -> SBuf<24> {
@@ -208,8 +202,7 @@ impl View {
     /// Most recent first; busiest first.
     fn sort(&mut self) {
         self.done.sort_by(|x, y| y.end.total_cmp(&x.end));
-        self.live
-            .sort_by(|x, y| y.watts.unwrap_or(0.0).total_cmp(&x.watts.unwrap_or(0.0)));
+        self.live.sort_by(|x, y| y.watts.unwrap_or(0.0).total_cmp(&x.watts.unwrap_or(0.0)));
     }
 
     /// `tracked`: None while the host's info is unknown, Some(false) when its
@@ -217,41 +210,17 @@ impl View {
     /// its config). `macos`: jobs are process trees (measured energy, no pressure
     /// or per-process GPU).
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(
-        &self,
-        s: &mut Screen,
-        host: &str,
-        connected: bool,
-        tracked: Option<bool>,
-        price: Option<f64>,
-        cur: &str,
-        macos: bool,
-    ) {
+    pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str, macos: bool) {
         // a fleet row carries its host's price
         let cost = |r: &Row| match r.price.or(price) {
-            Some(p) => sf!(
-                32,
-                " {}{:.2}",
-                if r.cur.is_empty() { cur } else { &r.cur },
-                r.e_wh / 1000.0 * p
-            ),
+            Some(p) => sf!(32, " {}{:.2}", if r.cur.is_empty() { cur } else { &r.cur }, r.e_wh / 1000.0 * p),
             None => SBuf::new(),
         };
         let w = s.w;
         super::view_title(s, host, " · jobs", if self.have { self.cached_at } else { 0 });
         let mut y = 1;
         if !connected {
-            s.text(
-                0,
-                y + 1,
-                if self.fleet {
-                    "no host of the fleet is connected yet"
-                } else {
-                    "jobs need a daemon (bedside daemon)"
-                },
-                Style::DIM,
-                w,
-            );
+            s.text(0, y + 1, if self.fleet { "no host of the fleet is connected yet" } else { "jobs need a daemon (bedside daemon)" }, Style::DIM, w);
             return;
         }
         match tracked {
@@ -260,17 +229,7 @@ impl View {
                 return;
             }
             Some(false) => {
-                s.text(
-                    0,
-                    y + 1,
-                    if self.fleet {
-                        "no host of the fleet tracks agent-coord jobs"
-                    } else {
-                        crate::jobs::MSG_OFF
-                    },
-                    Style::DIM,
-                    w,
-                );
+                s.text(0, y + 1, if self.fleet { "no host of the fleet tracks agent-coord jobs" } else { crate::jobs::MSG_OFF }, Style::DIM, w);
                 return;
             }
             Some(true) => {}
@@ -285,17 +244,10 @@ impl View {
         let room = {
             let lines = s.h.saturating_sub(4);
             let live_lines = 2 * self.live.len();
-            if live_lines >= lines {
-                lines / 2
-            } else {
-                self.live.len() + (lines - live_lines)
-            }
+            if live_lines >= lines { lines / 2 } else { self.live.len() + (lines - live_lines) }
         };
         let first = self.scroll.layout(items, room);
-        let (skip_live, skip_done) = (
-            first.min(self.live.len()),
-            first.saturating_sub(self.live.len()),
-        );
+        let (skip_live, skip_done) = (first.min(self.live.len()), first.saturating_sub(self.live.len()));
         let mut shown = 0;
         // live jobs: two lines each
         super::section_rule(s, y, &sf!(32, " running {} ", self.live.len()));
@@ -313,21 +265,9 @@ impl View {
             s.text(0, y, r.name(), Style::BOLD, name_w);
             let mut x = name_w + 1;
             if !r.host.is_empty() {
-                x += s.text(
-                    x,
-                    y,
-                    &super::fmt_cut(64, format_args!("{} ", r.host)),
-                    Style::fg(Color::Cyan),
-                    w.saturating_sub(x),
-                );
+                x += s.text(x, y, &super::fmt_cut(64, format_args!("{} ", r.host)), Style::fg(Color::Cyan), w.saturating_sub(x));
             }
-            x += s.text(
-                x,
-                y,
-                &super::fmt_cut(256, format_args!("{} {}", r.who, r.lease)),
-                Style::DIM,
-                w.saturating_sub(x),
-            );
+            x += s.text(x, y, &super::fmt_cut(256, format_args!("{} {}", r.who, r.lease)), Style::DIM, w.saturating_sub(x));
             if !r.agent_kind.is_empty() && x + 4 < w {
                 let tag = if !r.agent_session.is_empty() && super::privacy() == 0 {
                     sf!(48, " · {} {}", r.agent_kind, super::cut(&r.agent_session, 8))
@@ -385,11 +325,7 @@ impl View {
             shown += 1;
             s.text(0, y, r.name(), Style::PLAIN, name_w);
             let tm = sys::local_tm(r.end as i64);
-            let host = if r.host.is_empty() {
-                sf!(24, "")
-            } else {
-                sf!(24, "{} ", super::cut(&r.host, 16))
-            };
+            let host = if r.host.is_empty() { sf!(24, "") } else { sf!(24, "{} ", super::cut(&r.host, 16)) };
             let line = sf!(
                 256,
                 "{}{:02}:{:02} {:>7} cores {:.1}/{:.1} p95 {:.1}  pk {}  {:.1}Wh{}",
@@ -460,34 +396,24 @@ mod tests {
 
     #[test]
     fn fleet_tags_hosts_prices_each_and_scrolls() {
-        let mac: &[u8] = br#"{"live":[{"lease":"L1","label":"build","as":"a","now":{"w":10},"e_wh":1000}],"done":[{"lease":"D1","label":"old","end":100,"wall":60}]}"#;
+        let mac: &[u8] =
+            br#"{"live":[{"lease":"L1","label":"build","as":"a","now":{"w":10},"e_wh":1000}],"done":[{"lease":"D1","label":"old","end":100,"wall":60}]}"#;
         let gpu: &[u8] = br#"{"live":[{"lease":"L9","label":"train","as":"b","now":{"w":300},"e_wh":2000}],"done":[],"agent_coord":true}"#;
         let mut v = View::default();
-        v.set_fleet(
-            &[("mac".into(), mac), ("gpu-box".into(), gpu)],
-            &[(Some(0.5), "$".into()), (Some(0.2), "€".into())],
-        );
+        v.set_fleet(&[("mac".into(), mac), ("gpu-box".into(), gpu)], &[(Some(0.5), "$".into()), (Some(0.2), "€".into())]);
         assert_eq!((v.live.len(), v.done.len()), (2, 1));
         assert_eq!(v.live[0].host, "gpu-box", "busiest first across hosts");
         assert!(!v.no_agent_coord);
         let mut s = Screen::default();
         s.resize(120, 12);
         v.draw(&mut s, "fleet", true, Some(true), None, "$", false);
-        let row = |s: &Screen, y: usize| {
-            s.back[y * s.w..(y + 1) * s.w]
-                .iter()
-                .map(|c| c.ch)
-                .collect::<String>()
-        };
+        let row = |s: &Screen, y: usize| s.back[y * s.w..(y + 1) * s.w].iter().map(|c| c.ch).collect::<String>();
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
         assert!(row(&s, 0).starts_with("fleet · jobs"), "{all}");
         assert!(row(&s, 2).contains("gpu-box b L9"), "{all}");
         assert!(row(&s, 3).contains("€0.40"), "{all}");
         assert!(row(&s, 5).contains("$0.50"), "{all}");
-        assert!(
-            row(&s, 7).contains("mac 00:01") || row(&s, 7).contains("mac "),
-            "{all}"
-        );
+        assert!(row(&s, 7).contains("mac 00:01") || row(&s, 7).contains("mac "), "{all}");
         assert!(row(&s, 11).contains("1-9 open a host"), "{all}");
         // sub-views are drawn from 20x5 up ("too small" below)
         for w in [20usize, 33, 60, 99, 200] {

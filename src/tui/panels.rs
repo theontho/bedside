@@ -3,7 +3,7 @@
 //! drawing. Requests are sent only while a box is on screen and only to
 //! daemons that advertise them (`procs=` / `sensors=1` info keys: no
 //! sensors on Windows, nothing before the host's info has arrived).
-use super::btop::{self, Rect, Reg, Seg, PLAIN};
+use super::btop::{self, PLAIN, Rect, Reg, Seg};
 use super::input::Act;
 use super::term::{Screen, Style};
 use super::{BLOCKS, Info, State, cut, human, privacy, sf, ulen};
@@ -218,7 +218,15 @@ impl PanelState {
 
     /// Standalone TUI: the same answers from an in-process scanner and collector.
     #[allow(clippy::too_many_arguments)]
-    pub fn local_refresh(&mut self, sc: &mut procs::Scanner, pw: &mut procs::PowerMean, col: &mut crate::collect::Collector, reg: &crate::series::Registry, sample: &crate::series::Sample, cpu_w: Option<f64>) {
+    pub fn local_refresh(
+        &mut self,
+        sc: &mut procs::Scanner,
+        pw: &mut procs::PowerMean,
+        col: &mut crate::collect::Collector,
+        reg: &crate::series::Registry,
+        sample: &crate::series::Sample,
+        cpu_w: Option<f64>,
+    ) {
         let mut b = String::new();
         if self.want_procs && !self.paused {
             if self.key == Key::Net {
@@ -520,7 +528,14 @@ impl PanelState {
                 ch.reverse();
             }
         }
-        fn sum_subtree(idx: usize, rows: &[procs::Row], kids: &HashMap<i32, Vec<usize>, sys::FastBuildHasher>, acc: &mut procs::Row, cnt: &mut usize, depth: usize) {
+        fn sum_subtree(
+            idx: usize,
+            rows: &[procs::Row],
+            kids: &HashMap<i32, Vec<usize>, sys::FastBuildHasher>,
+            acc: &mut procs::Row,
+            cnt: &mut usize,
+            depth: usize,
+        ) {
             if depth > 32 {
                 return;
             }
@@ -638,7 +653,11 @@ pub fn args_tail<'a>(name: &str, args: &'a str) -> &'a str {
         while let Some(rel) = args[pos..].find(name) {
             let at = pos + rel;
             let end = at + name.len();
-            if at > 0 && args.as_bytes()[at - 1] == b'/' && (end == args.len() || args.as_bytes()[end] == b' ') && (!args[..at].contains(' ') || args[..at].contains(".app/")) {
+            if at > 0
+                && args.as_bytes()[at - 1] == b'/'
+                && (end == args.len() || args.as_bytes()[end] == b' ')
+                && (!args[..at].contains(' ') || args[..at].contains(".app/"))
+            {
                 return args[end..].trim_start_matches(' ');
             }
             // the next match may start inside this one (one byte further)
@@ -670,7 +689,10 @@ enum Col {
 }
 
 fn is_sort_col(c: Col, k: Key) -> bool {
-    matches!((k, c), (Key::Cpu, Col::Cpu) | (Key::Mem, Col::Mem) | (Key::Disk, Col::Disk) | (Key::Net, Col::Net) | (Key::Energy, Col::Energy) | (Key::Time, Col::Time))
+    matches!(
+        (k, c),
+        (Key::Cpu, Col::Cpu) | (Key::Mem, Col::Mem) | (Key::Disk, Col::Disk) | (Key::Net, Col::Net) | (Key::Energy, Col::Energy) | (Key::Time, Col::Time)
+    )
 }
 
 /// Cumulative CPU time as top's TIME+: "1:23.45" (minutes:seconds.hundredths)
@@ -762,11 +784,8 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             }
             let kb = [SORT_KEYS[i]];
             let ks = std::str::from_utf8(&kb).unwrap_or("?");
-            let name = if mode == 2 {
-                sf!(16, "{}{}", &KEY_NAMES[i][1..], if active { arrow } else { "" })
-            } else {
-                sf!(16, "{}", if active { arrow } else { "" })
-            };
+            let name =
+                if mode == 2 { sf!(16, "{}{}", &KEY_NAMES[i][1..], if active { arrow } else { "" }) } else { sf!(16, "{}", if active { arrow } else { "" }) };
             let segs: [Seg; 2] = [(ks, btop::hi_st()), (&name, if active { btop::title_st() } else { btop::inactive() })];
             if end < left_end + btop::tag_width(&segs) {
                 break;
@@ -840,7 +859,17 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
         let dg = in_.sub(0, 0, in_.r.w, dh);
         let extras = mac_extras(sel, pv.hdr.e12span);
         let insp = pv.insp.as_ref().filter(|(p, _, _)| *p == spid).map(|(_, _, d)| d);
-        let dd = Detail { mem_total: mem_total_bytes, hist: pv.proc_hist.get(&spid), confirm: pv.kill_confirm, menu: pv.sig_menu, insp, wake_rate: pv.wake_rate, local: st_local, cores, extras: &extras };
+        let dd = Detail {
+            mem_total: mem_total_bytes,
+            hist: pv.proc_hist.get(&spid),
+            confirm: pv.kill_confirm,
+            menu: pv.sig_menu,
+            insp,
+            wake_rate: pv.wake_rate,
+            local: st_local,
+            cores,
+            extras: &extras,
+        };
         draw_detail(s, dg, sel, &dd);
         // Tapping the detail header closes it without needing Enter/Esc
         st.hits.add(dg.r.x, dg.r.y, dg.r.w, 1, Act::Key(b'\r'));
@@ -926,9 +955,21 @@ pub(crate) fn proc_box(st: &mut State, s: &mut Screen, r: Rect) {
             }
             let label = match c.0 {
                 Col::User => "User",
-                Col::Cpu => if per_core { "Cpu%" } else { "Cpu%Σ" },
+                Col::Cpu => {
+                    if per_core {
+                        "Cpu%"
+                    } else {
+                        "Cpu%Σ"
+                    }
+                }
                 Col::Time => "TIME+",
-                Col::Mem => if pv.mem_pct { "Mem%" } else { "Mem" },
+                Col::Mem => {
+                    if pv.mem_pct {
+                        "Mem%"
+                    } else {
+                        "Mem"
+                    }
+                }
                 Col::Disk => "Disk/s",
                 Col::Net => "Net/s",
                 Col::Energy => {
@@ -1195,11 +1236,7 @@ fn draw_detail(s: &mut Screen, g: Reg, row: &procs::Row, d: &Detail) {
         _ => sf!(32, "-"),
     };
     let cpu_s = cpu_shown(row.cpu, d.cores).map_or_else(|| sf!(16, "-"), |c| sf!(16, "{:.1}%", c));
-    let io_s = if row.rd.is_some() || row.wr.is_some() {
-        sf!(32, " io {}/{}", rate(row.rd), rate(row.wr))
-    } else {
-        sf!(32, "")
-    };
+    let io_s = if row.rd.is_some() || row.wr.is_some() { sf!(32, " io {}/{}", rate(row.rd), rate(row.wr)) } else { sf!(32, "") };
     let w_s = row.watts.map_or_else(|| sf!(16, ""), |wt| sf!(16, " {:.2}W", wt));
     // short cards have no totals line: TIME+ goes here
     let t_s = match row.time {
@@ -1759,7 +1796,8 @@ mod tests {
         assert_eq!(&*fmt_time(3725.5), "1h02m");
         assert_eq!(&*fmt_time(400_000.0), "4d15h");
         assert_eq!(&*fmt_time(f64::NAN), "0:00.00");
-        let d = procs::Inspect { nice: Some(5), fds: Some(10), sockets: 2, files: 6, pipes: 1, arch: Some("Intel"), idle_wakeups: Some(900), ..Default::default() };
+        let d =
+            procs::Inspect { nice: Some(5), fds: Some(10), sockets: 2, files: 6, pipes: 1, arch: Some("Intel"), idle_wakeups: Some(900), ..Default::default() };
         let l = inspect_line(&d, Some(12.4));
         #[cfg(unix)]
         assert_eq!(l, "nice 5 · 10 fds (2 sock 6 file 1 pipe) · Intel · 12 wakeups/s");

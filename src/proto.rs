@@ -4,9 +4,9 @@
 //! Strings (str16): u16 LE length + bytes.
 use crate::codec::{Corrupt, Put, Reader};
 use crate::store::{Agg, QueryResult};
+use crate::sys::{AsRawFd, LocalStream, RawFd};
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use crate::sys::{AsRawFd, RawFd, LocalStream};
 use std::time::Duration;
 
 pub const MAX_FRAME: u32 = 16 << 20;
@@ -421,8 +421,7 @@ impl Stream {
 /// daemon closes the connection; the end of stdin half-closes it.
 pub fn stdio_bridge(socket: &str) -> io::Result<()> {
     let path = socket.strip_prefix("unix:").unwrap_or(socket);
-    let daemon = LocalStream::connect(path)
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot connect to the daemon at {path}: {e}")))?;
+    let daemon = LocalStream::connect(path).map_err(|e| io::Error::new(e.kind(), format!("cannot connect to the daemon at {path}: {e}")))?;
     let daemon = Stream::Local(daemon);
     let mut up = daemon.try_clone()?;
     std::thread::spawn(move || {
@@ -459,11 +458,12 @@ pub fn stdio_bridge(socket: &str) -> io::Result<()> {
 /// Split "host:port" (IPv6 in brackets); the port defaults to `default_port`.
 pub fn split_host_port(addr: &str, default_port: u16) -> (String, u16) {
     if let Some(rest) = addr.strip_prefix('[')
-        && let Some(close) = rest.find(']') {
-            let host = &rest[..close];
-            let port = rest[close + 1..].strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
-            return (host.to_string(), port);
-        }
+        && let Some(close) = rest.find(']')
+    {
+        let host = &rest[..close];
+        let port = rest[close + 1..].strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(default_port);
+        return (host.to_string(), port);
+    }
     match addr.rfind(':') {
         // a bare IPv6 address has several colons and no port
         Some(i) if addr[..i].contains(':') => (addr.to_string(), default_port),
@@ -497,7 +497,6 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
     }
     Ok(())
 }
-
 
 /// Connect to "unix:/path", "/path", "./path" or "host[:port]" (default port 7777).
 pub fn connect(addr: &str) -> io::Result<Stream> {

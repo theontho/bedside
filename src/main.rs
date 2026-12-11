@@ -89,8 +89,8 @@ impl Args {
 }
 
 const WITH_VALUE: [&str; 25] = [
-    "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--log", "--metrics", "--since", "--sleep-ms", "--socket", "--step", "--style",
-    "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
+    "--by", "--config", "--data", "--dump", "--dump-ansi", "--from", "--gid", "--host", "--interval", "--keys", "--log", "--metrics", "--since", "--sleep-ms",
+    "--socket", "--step", "--style", "--theme", "--privacy", "--scroll", "--uid", "--until", "--zoom", "-n", "--token",
 ];
 const FLAGS: [&str; 11] = ["--jobs", "--agents", "--json", "--wall", "--csv", "--fleet", "--no-mouse", "--dry-run", "--live", "--stdio", "--apply"];
 
@@ -267,26 +267,10 @@ fn main() {
         "service" => service::run(&cfg, pos.get(1).map(String::as_str), args.flag("--dry-run")),
         "summary" => report::summary(&cfg, host, args.opt("--since"), args.flag("--json")),
         "jobs" => report::jobs(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--json")),
-        "agents" => agents::report::run(
-            &cfg,
-            host,
-            args.opt("--since"),
-            args.opt("--by"),
-            args.flag("--live"),
-            args.flag("--json"),
-            args.privacy(),
-        ),
+        "agents" => agents::report::run(&cfg, host, args.opt("--since"), args.opt("--by"), args.flag("--live"), args.flag("--json"), args.privacy()),
         "bench-agents" => agents::bench(&cfg, &args),
         "agents-backfill" => agents::backfill::run(&cfg, &args),
-        "export" => report::export_csv(
-            &cfg,
-            host,
-            args.opt("--since"),
-            args.opt("--until"),
-            args.opt("--step"),
-            args.opt("--metrics"),
-            args.flag("--wall"),
-        ),
+        "export" => report::export_csv(&cfg, host, args.opt("--since"), args.opt("--until"), args.opt("--step"), args.opt("--metrics"), args.flag("--wall")),
         "chunk-stats" => status::chunk_stats(pos.get(1).map(String::as_str).unwrap_or("")),
         "bench-sample" => status::bench_sample(&args),
         "bench-jobs" => status::bench_jobs(&cfg, &args),

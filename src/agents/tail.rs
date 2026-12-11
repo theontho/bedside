@@ -6,9 +6,9 @@
 //! budget shared by all files of a pass; a line longer than `MAX_LINE` is
 //! skipped without being held in memory.
 use super::parse::{Ctx, Kind};
+use crate::sys::{self, FileExt, MetadataExt};
 use std::fs::File;
 use std::io;
-use crate::sys::{self, FileExt, MetadataExt};
 use std::path::PathBuf;
 
 /// Index of the first newline of `b` (libc's memchr; an iterator scan

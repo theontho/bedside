@@ -226,7 +226,6 @@ pub fn cwd(pid: i32) -> String {
     String::from_utf8_lossy(&buf[..k as usize]).into_owned()
 }
 
-
 #[cfg(target_os = "macos")]
 pub fn table() -> Vec<PInfo> {
     use crate::collect::darwin as d;
