@@ -553,7 +553,9 @@ fn codex(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
             if let Some(rl) = p.get("rate_limits") {
                 for k in ["primary", "secondary"] {
                     let Some(w) = rl.get(k).filter(|w| matches!(w, Value::Obj(_))) else { continue };
-                    let Some(pct) = w.num_of("used_percent") else { continue };
+                    // 1e999 parses as infinity: written into the `g` answer as `inf`,
+                    // which is not JSON
+                    let Some(pct) = w.num_of("used_percent").filter(|p| p.is_finite()) else { continue };
                     // without its window the reading cannot be named
                     let mins = w.num_of("window_minutes").unwrap_or(0.0) as i64;
                     let name = match mins {
@@ -861,7 +863,7 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
         last_ids: v.get("ids").and_then(Value::as_arr).unwrap_or(&[]).iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
         tot: arr5("tot"),
         seq: n("seq"),
-        sum: Usage { inp: s[0], out: s[1], cache_r: s[2], cache_w: s[3], reason: s[4], cost: v.num_of("cost") },
+        sum: Usage { inp: s[0], out: s[1], cache_r: s[2], cache_w: s[3], reason: s[4], cost: cost_of(v.num_of("cost")) },
         first_ts: n("first"),
         last_ts: n("last"),
         costs: model_list(v.get("costs")),
@@ -872,6 +874,11 @@ pub fn ctx_from_json(text: &str) -> Option<Ctx> {
         turn_open: matches!(v.get("open"), Some(Value::Bool(true))),
     })
 }
+
+// in its own file: agents/mod.rs is the parent of its other tests
+#[cfg(test)]
+#[path = "fuzz_tests.rs"]
+mod fuzz_tests;
 
 #[cfg(test)]
 mod tests {

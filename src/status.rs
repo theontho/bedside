@@ -387,6 +387,54 @@ pub fn recode(input: &str, output: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// `fuzz-chunks` over chunks a store sealed (raw, 1m and 15m), with
+    /// series of the shapes the codec encodes differently: constant,
+    /// counters, noise, large and negative values, gaps. CI runs it with
+    /// the other tests; `bedside fuzz-chunks -n N` runs more.
+    #[test]
+    fn fuzz_chunks_over_sealed_chunks() {
+        use crate::db::Db;
+        use crate::store::{Tiers, TmpDir};
+        let data = TmpDir::new("fuzz-from");
+        let out = TmpDir::new("fuzz-out");
+        let hour = (sys::now() / 3600 - 2) * 3600;
+        let mut reg = Registry::new();
+        let mut db = Db::new(&data.0, Tiers::default()).unwrap();
+        db.quiet = true;
+        db.recover(&mut reg, hour).unwrap();
+        let names = ["cpu", "mem.used", "p.sys", "c.0", "net.rx", "big", "neg"];
+        for (i, n) in names.iter().enumerate() {
+            reg.add(n, [10, 1, 100, 1000, 1, 1, 10][i]);
+        }
+        let mut rng = codec::Rng(67);
+        let mut ctr = 0i64;
+        // an hour and a bit: the append past the hour seals it (raw, and
+        // its 1m and 15m rollups)
+        for t in (hour..hour + 3600 + 10).step_by(2) {
+            ctr += rng.below(5000) as i64;
+            let gap = t % 600 < 30;
+            let v = [
+                rng.below(1000) as i64,
+                1 << 30,
+                if gap { MISSING } else { (t % 97) * 3 },
+                rng.range(-5, 5),
+                ctr,
+                if gap { MISSING } else { i64::MAX / 4 + rng.below(1 << 40) as i64 },
+                -(rng.below(1 << 20) as i64),
+            ];
+            db.append(&mut reg, t, &v).unwrap();
+        }
+        db.close();
+        for tier in ["raw", "1m", "15m"] {
+            assert!(!store::list_chunks(&data.0.join(tier)).is_empty(), "a {tier} chunk");
+        }
+        let a = |v: &[&str]| Args { list: v.iter().map(|s| s.to_string()).collect() };
+        let (from, to) = (data.0.to_str().unwrap(), out.0.to_str().unwrap());
+        fuzz_chunks(&a(&["fuzz-chunks", "--from", from, "--out", to, "-n", "150", "--seed", "67"])).unwrap();
+        // without --out: decode only
+        fuzz_chunks(&a(&["fuzz-chunks", "--from", from, "-n", "300", "--seed", "68"])).unwrap();
+    }
+
     #[test]
     fn storage_table_shows_use_budgets_and_projection() {
         let day = 86400;
