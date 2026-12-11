@@ -47,8 +47,11 @@ public static unsafe partial class Libc
     public static readonly int O_APPEND = IsMac ? 0x8 : 0x400;
     public static readonly int O_NONBLOCK = IsMac ? 0x4 : 0x800;
     public static readonly int O_CLOEXEC = IsMac ? 0x1000000 : 0x80000;
-    public static readonly int O_DIRECTORY = IsMac ? 0x100000 : 0x10000;
-    public static readonly int O_NOFOLLOW = IsMac ? 0x100 : 0x20000;
+    // O_DIRECTORY and O_NOFOLLOW differ between Linux architectures: x86-64 has
+    // 0x10000/0x20000, arm64 (asm-generic) 0x4000/0x8000; 0x10000 there is O_DIRECT
+    static readonly bool LinuxArm64 = !IsMac && RuntimeInformation.ProcessArchitecture == Architecture.Arm64;
+    public static readonly int O_DIRECTORY = IsMac ? 0x100000 : LinuxArm64 ? 0x4000 : 0x10000;
+    public static readonly int O_NOFOLLOW = IsMac ? 0x100 : LinuxArm64 ? 0x8000 : 0x20000;
 
     public const int F_GETFD = 1, F_SETFD = 2, F_GETFL = 3, F_SETFL = 4, FD_CLOEXEC = 1;
     public const int F_FULLFSYNC = 51; // macOS

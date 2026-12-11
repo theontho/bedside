@@ -176,7 +176,9 @@ public final class Native {
     public static final int O_CREAT = MAC ? 0x200 : 0x40;
     public static final int O_TRUNC = MAC ? 0x400 : 0x200;
     public static final int O_APPEND = MAC ? 0x8 : 0x400;
-    public static final int O_DIRECTORY = MAC ? 0x100000 : 0x10000;
+    // Linux x86-64 has 0x10000; arm64 (asm-generic) 0x4000, where 0x10000 is O_DIRECT
+    public static final int O_DIRECTORY = MAC ? 0x100000
+            : System.getProperty("os.arch").equals("aarch64") ? 0x4000 : 0x10000;
     public static final int O_CLOEXEC = MAC ? 0x1000000 : 0x80000;
     public static final int O_NONBLOCK = MAC ? 0x4 : 0x800;
     public static final int LOCK_EX = 2, LOCK_NB = 4;
