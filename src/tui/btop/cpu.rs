@@ -60,10 +60,11 @@ pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
             let pre = g.prefix;
             let k = |suf: &str| d.get(&sf!(32, "{pre}.{suf}"));
             let (_, used, total) = g.kind.mem_keys();
-            let (temp, watts) = match g.kind {
-                GpuKind::Nvidia | GpuKind::Other => (k("t"), k("pw")),
-                GpuKind::Amd => (d.get("t.agpu").or_else(|| k("t")), d.get("p.apu.gfx").or_else(|| k("pw"))),
-                GpuKind::Apple => (k("t"), d.get("p.gpu")),
+            let temp = d.gpu_temp(g.kind, pre);
+            let watts = match g.kind {
+                GpuKind::Nvidia | GpuKind::Other => k("pw"),
+                GpuKind::Amd => d.get("p.apu.gfx").or_else(|| k("pw")),
+                GpuKind::Apple => d.get("p.gpu"),
             };
             GpuRow {
                 label: if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") },
@@ -82,11 +83,11 @@ pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
 
 /// `with_gpu`: the GPU rows, detail lines and the mirrored GPU graph are
 /// drawn here (false when the dedicated GPU box is on).
-pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, hits: &mut Hits) {
+pub(super) fn cpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect, narrow: bool, with_gpu: bool, hits: &mut Hits) {
     let d = &st.dir;
-    let th = t();
+    let th = cx.th;
     let col = th.cpu_box;
-    let in_ = box_(s, r, col, BOX_CPU, "cpu");
+    let in_ = box_(cx, s, r, col, BOX_CPU, "cpu");
     if in_.r.w == 0 || in_.r.h == 0 {
         return;
     }
@@ -106,18 +107,18 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
         // unlike btop where they set the interval, so no -/+ marks.
         let zl = if st.zoomed() {
             sf!(24, "zoom {}", st.mode.name())
-        } else if btheme::opts().update_ms > 0 {
-            sf!(24, "{}", btheme::update_ms_label(btheme::opts().update_ms))
+        } else if cx.o.update_ms > 0 {
+            sf!(24, "{}", btheme::update_ms_label(cx.o.update_ms))
         } else {
             sf!(24, "{}s", st.interval_s)
         };
         let mut end = r.w - 1;
-        let zw = tag_r(s, r, end, 0, col, &[(&zl, title_st())], false);
+        let zw = tag_r(cx, s, r, end, 0, col, &[(&zl, cx.title_st())], false);
         if zw > 0 {
             hits.add(r.x + end - zw, r.y, zw, 1, if st.zoomed() { Act::Key(b'L') } else { Act::HelpOpt(11) });
         }
         end = end.saturating_sub(zw);
-        if btheme::opts().battery
+        if cx.o.battery
             && let Some(b) = d.get("batt")
         {
             let sym = batt_sym(b, d.get("ac").unwrap_or(0.0) > 0.0);
@@ -135,21 +136,21 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
             let pct_only = tag_width(&[(&bt_pct, PLAIN)]);
             if end > x + full + 1 {
                 let bx = end - full;
-                tag(s, r, bx, 0, col, &[(&bt, title_st())], false);
+                tag(cx, s, r, bx, 0, col, &[(&bt, cx.title_st())], false);
                 // the meter sits inside the tag, before its closing corner
                 let mx = bx + 1 + ulen(&bt);
-                Reg { r }.put(s, mx + mw, 0, '┌', st_(col));
+                cx.reg(r).put(s, mx + mw, 0, '┌', st_(col));
                 graph::meter(s, r.x + mx, r.y, mw, Some(b), graph::MeterOpts { grad: th.cpu, empty: th.meter_bg, reverse: true });
                 end = bx;
             } else if end > x + short + 1 {
-                end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(bt_short, title_st())], false));
+                end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(bt_short, cx.title_st())], false));
             } else if pct_only < short && end > x + pct_only + 1 {
-                end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&bt_pct, title_st())], false));
+                end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&bt_pct, cx.title_st())], false));
             } else {
                 // skinny: "■100%"
                 let tiny = sf!(16, "{sym}{b:.0}%");
                 if end > x + ulen(&tiny) + 3 {
-                    end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&tiny, title_st())], false));
+                    end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&tiny, cx.title_st())], false));
                 }
             }
         }
@@ -157,7 +158,7 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
             let tx = sf!(24, "↯{}", watts_str(w));
             // power does not squeeze the host name (only the battery may)
             if end > hx + host_w + ulen(&tx) + 3 {
-                end = end.saturating_sub(tag_r(s, r, end, 0, col, &[(&tx, warn_st())], false));
+                end = end.saturating_sub(tag_r(cx, s, r, end, 0, col, &[(&tx, cx.warn_st())], false));
             }
         }
         // host, truncated to the room the right-hand tags left (tappable -> next host)
@@ -165,9 +166,9 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
             let room = end.saturating_sub(hx + 1);
             x = hx;
             let tw = if host_w <= room {
-                tag(s, r, hx, 0, col, &[(&host, title_st()), (&cl, gtext())], false)
+                tag(cx, s, r, hx, 0, col, &[(&host, cx.title_st()), (&cl, cx.gtext())], false)
             } else if room >= 5 {
-                tag(s, r, hx, 0, col, &[(cut(&host, room - 2), title_st())], false)
+                tag(cx, s, r, hx, 0, col, &[(cut(&host, room - 2), cx.title_st())], false)
             } else {
                 0
             };
@@ -179,15 +180,15 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
         let tm = sys::local_tm(if st.last_t > 0 { st.last_t } else { sys::now() });
         let clock = sf!(16, "{:02}:{:02}:{:02}", tm.hour, tm.min, tm.sec);
         let cw = ulen(&clock) + 2;
-        let cx = r.w.saturating_sub(cw) / 2;
-        if cx > x + 1 && cx + cw + 1 < end {
-            tag(s, r, cx, 0, col, &[(&clock, title_st())], false);
+        let clk_x = r.w.saturating_sub(cw) / 2;
+        if clk_x > x + 1 && clk_x + cw + 1 < end {
+            tag(cx, s, r, clk_x, 0, col, &[(&clock, cx.title_st())], false);
         }
     }
-    if st.zoomed() && !bare() {
+    if st.zoomed() && !cx.bare {
         let (a, b) = (sys::fmt_local(st.z.start), sys::fmt_local(st.z.end));
         let zl = sf!(80, "{} → {} ({})", a.get(5..).unwrap_or(""), b.get(5..).unwrap_or(""), st.z.tier);
-        tag(s, r, 2, r.h - 1, col, &[(&zl, warn_st())], true);
+        tag(cx, s, r, 2, r.h - 1, col, &[(&zl, cx.warn_st())], true);
     }
     let nc = count_cores(st);
     let gr = if with_gpu { gpu_rows(st) } else { Vec::new() };
@@ -216,7 +217,7 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
             y += core_numbers(st, s, in_.sub(0, y, w, in_.r.h - y), nc);
         }
         if summary_on && y < in_.r.h {
-            in_.text(s, 0, y, &core_summary(st, nc), gtext());
+            in_.text(s, 0, y, &core_summary(st, nc), cx.gtext());
             y += 1;
         }
         for g in &gr {
@@ -250,7 +251,7 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
     }
     let core_rows = if nc == 0 { 0 } else { avail_rows.min(nc.div_ceil(cols)) };
     // per-core temperatures only where the host reports them
-    let temp_on = btheme::opts().coretemp && d.has("t.c.0");
+    let temp_on = cx.o.coretemp && d.has("t.c.0");
     let max_panel = in_.r.w * 48 / 100;
     // entry: "C0  ⣀⣀⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣀⣤  56°C"
     let temp_w = if temp_on { 1 + 5 + 6 } else { 0 };
@@ -271,24 +272,24 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
     let graph_w = in_.r.w - panel_w;
     cpu_graph(st, s, in_.sub(0, 0, graph_w, in_.r.h), ng, false);
     let pr = Rect { x: in_.r.x + graph_w, y: in_.r.y + (in_.r.h - panel_h) / 2, w: panel_w, h: panel_h };
-    frame(s, pr, th.div_line);
-    let pin = Reg { r: pr }.sub(1, 1, pr.w.saturating_sub(2), pr.h.saturating_sub(2));
+    frame(cx, s, pr, th.div_line);
+    let pin = cx.reg(pr).sub(1, 1, pr.w.saturating_sub(2), pr.h.saturating_sub(2));
     {
         let model = st.cpu_model();
-        let freq = match d.get("cpu.mhz").filter(|_| btheme::opts().cpu_freq) {
+        let freq = match d.get("cpu.mhz").filter(|_| cx.o.cpu_freq) {
             Some(m) if m >= 1000.0 => sf!(24, "{:.1} GHz", m / 1000.0),
             Some(m) => sf!(24, "{m:.0} MHz"),
             None => sf!(24, ""),
         };
         let fw = if freq.is_empty() { 0 } else { ulen(&freq) + 3 };
         let mlen = model.len().min(pr.w.saturating_sub(fw + 6));
-        tag(s, pr, 2, 0, th.div_line, &[(cut(&model, mlen), title_st())], false);
+        tag(cx, s, pr, 2, 0, th.div_line, &[(cut(&model, mlen), cx.title_st())], false);
         if !freq.is_empty() {
-            tag_r(s, pr, pr.w - 1, 0, th.div_line, &[(&freq, title_st())], false);
+            tag_r(cx, s, pr, pr.w - 1, 0, th.div_line, &[(&freq, cx.title_st())], false);
         }
         let sum = core_summary(st, nc);
         if !sum.is_empty() && pr.h > 2 {
-            tag(s, pr, 2, pr.h - 1, th.div_line, &[(&sum, gtext())], true);
+            tag(cx, s, pr, 2, pr.h - 1, th.div_line, &[(&sum, cx.gtext())], true);
         }
     }
     if pin.r.w == 0 || pin.r.h == 0 {
@@ -305,7 +306,7 @@ pub(super) fn cpu_box(st: &State, s: &mut Screen, r: Rect, narrow: bool, with_gp
             }
             let x0 = c * (ew + 1);
             if c > 0 {
-                pin.put(s, x0 - 1, y + row, '│', div_st());
+                pin.put(s, x0 - 1, y + row, '│', cx.div_st());
             }
             core_entry(st, s, pin.sub(x0, y + row, ew, 1), i, lw, gw, temp_on);
         }
@@ -342,6 +343,7 @@ fn has_detail(st: &State, row: &GpuRow) -> bool {
 }
 
 fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
+    let cx = g.cx;
     let d = &st.dir;
     let pre = &row.prefix;
     let k = |suf: &str| d.get(&sf!(32, "{pre}.{suf}"));
@@ -364,25 +366,26 @@ fn gpu_detail(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) -> bool {
         && let (Some(u), Some(tt)) = (k("gtt"), k("gttt"))
         && tt > 0.0
     {
-        parts.push(sf!(48, "shared {}/{}", mib(u), mib(tt)));
+        parts.push(sf!(48, "shared {}/{}", cx.mib(u), cx.mib(tt)));
     }
     if parts.is_empty() {
         return false;
     }
-    dot_parts(s, g, 4, 0, parts.iter().enumerate().map(|(i, p)| (&**p, if warn && i == 0 { warn_st() } else { gtext() })));
+    dot_parts(s, g, 4, 0, parts.iter().enumerate().map(|(i, p)| (&**p, if warn && i == 0 { cx.warn_st() } else { cx.gtext() })));
     true
 }
 
 /// Parts joined by " · " from column x of row y, up to the first that does
 /// not fit.
 fn dot_parts<'p>(s: &mut Screen, g: Reg, mut x: usize, y: usize, parts: impl Iterator<Item = (&'p str, Style)>) {
+    let cx = g.cx;
     for (i, (p, sty)) in parts.enumerate() {
         let sep = if i > 0 { 3 } else { 0 };
         if x + sep + ulen(p) > g.r.w {
             break;
         }
         if i > 0 {
-            x += g.text(s, x, y, " · ", gtext());
+            x += g.text(s, x, y, " · ", cx.gtext());
         }
         x += g.text(s, x, y, p, sty);
     }
@@ -395,8 +398,8 @@ fn dot_parts<'p>(s: &mut Screen, g: Reg, mut x: usize, y: usize, parts: impl Ite
 /// has no data for are left out (a Raspberry Pi V3D has utilization only).
 /// When the box is too short to give every GPU a graph, each GPU gets its
 /// one-line row instead.
-pub(super) fn gpu_box(st: &State, s: &mut Screen, r: Rect) {
-    let in_ = box_(s, r, t().cpu_box, BOX_GPU, "gpu");
+pub(super) fn gpu_box(st: &State, cx: &Ctx, s: &mut Screen, r: Rect) {
+    let in_ = box_(cx, s, r, cx.th.cpu_box, BOX_GPU, "gpu");
     if in_.r.w < 8 || in_.r.h < 1 {
         return;
     }
@@ -422,7 +425,7 @@ pub(super) fn gpu_box(st: &State, s: &mut Screen, r: Rect) {
 
 /// The dim detail parts of a GPU section, most useful first, each with
 /// whether it is a warning (throttling).
-pub(super) fn gpu_info_parts(st: &State, row: &GpuRow) -> Vec<(crate::tui::SBuf<40>, bool)> {
+pub(super) fn gpu_info_parts(st: &State, cx: &Ctx, row: &GpuRow) -> Vec<(crate::tui::SBuf<40>, bool)> {
     let d = &st.dir;
     let pre = row.prefix;
     let k = |suf: &str| d.get(&sf!(32, "{pre}.{suf}"));
@@ -456,7 +459,7 @@ pub(super) fn gpu_info_parts(st: &State, row: &GpuRow) -> Vec<(crate::tui::SBuf<
         && let (Some(u), Some(tt)) = (k("gtt"), k("gttt"))
         && tt > 0.0
     {
-        parts.push((sf!(40, "shared {}/{}", mib(u), mib(tt)), false));
+        parts.push((sf!(40, "shared {}/{}", cx.mib(u), cx.mib(tt)), false));
     }
     if let Some(p) = k("ps") {
         parts.push((sf!(40, "P{:.0}", p), false));
@@ -466,6 +469,7 @@ pub(super) fn gpu_info_parts(st: &State, row: &GpuRow) -> Vec<(crate::tui::SBuf<
 
 /// One GPU's section of the GPU box (see gpu_box).
 fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
+    let cx = g.cx;
     let (w, h) = (g.r.w, g.r.h);
     if w == 0 || h == 0 {
         return;
@@ -477,12 +481,12 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
     let pre = row.prefix;
     // title: name, then "37% 61°C 182W" on the right
     let name = match st.gpus().nth(row.gi) {
-        Some(gp) if crate::tui::privacy() < 2 => sf!(48, "{}", gp.name),
+        Some(gp) if cx.privacy < 2 => sf!(48, "{}", gp.name),
         _ => sf!(48, "{}", &*row.label),
     };
     let util = if st.zoomed() { crate::tui::last_z(&st.z.gpu[row.gi][..st.z.n]) } else { row.util };
     let pct = pct_txt(util, "-");
-    let temp = row.temp.map_or(sf!(16, ""), fmt_temp);
+    let temp = row.temp.map_or(sf!(16, ""), |c| cx.temp(c));
     let watts = row.watts.map_or(sf!(16, ""), watts_str);
     let mut rw = ulen(&pct);
     for part in [&temp, &watts] {
@@ -496,9 +500,9 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
     }
     if rw <= w {
         let mut x = w - rw;
-        x += g.text(s, x, 0, &pct, pct_style(util));
+        x += g.text(s, x, 0, &pct, cx.pct_style(util));
         if !temp.is_empty() {
-            x += 1 + g.text(s, x + 1, 0, &temp, temp_style(row.temp.unwrap_or(0.0)));
+            x += 1 + g.text(s, x + 1, 0, &temp, cx.temp_style(row.temp.unwrap_or(0.0)));
         }
         if !watts.is_empty() {
             g.text(s, x + 1, 0, &watts, PLAIN);
@@ -511,7 +515,7 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         (Some(u), Some(tt)) if tt > 0.0 => Some((u, tt)),
         _ => None,
     };
-    let info = gpu_info_parts(st, row);
+    let info = gpu_info_parts(st, cx, row);
     let mut mem_on = mem.is_some();
     let mut info_on = !info.is_empty();
     let body = h - 1;
@@ -524,15 +528,15 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
     }
     let gh = body - usize::from(mem_on) - usize::from(info_on);
     let z = &st.z;
-    g.graph_at(s, 0, 1, w, gh, &pick(st, &st.h_gpu[row.gi], &z.gpu[row.gi][..z.n]), graph::Opts { grad: t().cpu, ..graph::Opts::default() });
+    g.graph_at(s, 0, 1, w, gh, &pick(st, &st.h_gpu[row.gi], &z.gpu[row.gi][..z.n]), graph::Opts { grad: cx.th.cpu, ..graph::Opts::default() });
     let mut y = 1 + gh;
     if mem_on && let Some((u, tt)) = mem {
-        let right = sf!(40, "{}/{}", mib(u), mib(tt));
+        let right = sf!(40, "{}/{}", cx.mib(u), cx.mib(tt));
         meter_line(s, g.sub(0, y, w, 1), mlabel, Some(100.0 * u / tt), &track(st, &sf!(32, "{pre}.{mused}")), tt, &right);
         y += 1;
     }
     if info_on && y < h {
-        dot_parts(s, g, 0, y, info.iter().map(|(p, warn)| (&**p, if *warn { warn_st() } else { gtext() })));
+        dot_parts(s, g, 0, y, info.iter().map(|(p, warn)| (&**p, if *warn { cx.warn_st() } else { cx.gtext() })));
     }
 }
 
@@ -542,27 +546,28 @@ fn gpu_section(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
 /// `chip`: also name the CPU model at the right of the uptime line (the
 /// narrow layout, which has no core panel titled with it).
 fn cpu_graph(st: &State, s: &mut Screen, g: Reg, ng: usize, chip: bool) {
+    let cx = g.cx;
     let (w, h) = (g.r.w, g.r.h);
     if w == 0 || h == 0 {
         return;
     }
     cpu_graph_body(st, s, g, ng);
     let mut used = 0;
-    if btheme::opts().uptime
+    if cx.o.uptime
         && let Some(boot) = st.info.num("boot")
     {
         let now = if st.last_t > 0 { st.last_t } else { sys::now() };
         // boot comes from the daemon: 1e300 or -1e300 must not overflow
         let u = sf!(40, " {}", uptime_str(now.saturating_sub(boot as i64)));
         if h >= 3 && w > ulen(&u) + 2 {
-            used = g.text(s, 0, h - 1, &u, gtext());
+            used = g.text(s, 0, h - 1, &u, cx.gtext());
         }
     }
     let model = st.cpu_model();
     if chip && h >= 3 && st.info.get("cpu").is_some() && model != "CPU" {
         let mw = ulen(&model);
         if w >= used + mw + 3 {
-            g.text(s, w - mw - 1, h - 1, &model, gtext());
+            g.text(s, w - mw - 1, h - 1, &model, cx.gtext());
         }
     }
 }
@@ -578,10 +583,11 @@ fn cpu_stat_src<'a>(st: &'a State, which: btheme::CpuStat) -> BSrc<'a> {
 }
 
 fn cpu_graph_body(st: &State, s: &mut Screen, g: Reg, ng: usize) {
+    let cx = g.cx;
     let (w, h) = (g.r.w, g.r.h);
-    let bo = btheme::opts();
+    let bo = cx.o;
     let up_src = cpu_stat_src(st, bo.cpu_upper);
-    let grad = t().cpu;
+    let grad = cx.th.cpu;
     let o = graph::Opts { grad, ..graph::Opts::default() };
     let lower_dir = if bo.invert_lower { graph::Dir::Down } else { graph::Dir::Up };
     if bo.single_graph || h < 4 {
@@ -598,11 +604,11 @@ fn cpu_graph_body(st: &State, s: &mut Screen, g: Reg, ng: usize) {
         let dn = h - 1 - up;
         g.graph_at(s, 0, 0, w, up, &up_src, o);
         for x in 0..w {
-            g.put(s, x, up, '─', div_st());
+            g.put(s, x, up, '─', cx.div_st());
         }
         let lx = w.saturating_sub(ulen(lbl)) / 2;
         if w > ulen(lbl) + 2 {
-            g.text(s, lx, up, lbl, gtext());
+            g.text(s, lx, up, lbl, cx.gtext());
         }
         g.graph_at(s, 0, up + 1, w, dn, dn_src, graph::Opts { dir: lower_dir, ..o });
     };
@@ -643,18 +649,19 @@ fn cpu_graph_body(st: &State, s: &mut Screen, g: Reg, ng: usize) {
     g.graph_at(s, 0, up, w, h - up, &up_src, graph::Opts { dir: lower_dir, ..o });
 }
 
-pub(super) fn spark_opts(grad: Grad) -> graph::Opts {
-    graph::Opts { grad, color: ColorBy::Value, baseline: Some(t().inactive_fg), ..graph::Opts::default() }
+pub(super) fn spark_opts(cx: &Ctx, grad: Grad) -> graph::Opts {
+    graph::Opts { grad, color: ColorBy::Value, baseline: Some(cx.th.inactive_fg), ..graph::Opts::default() }
 }
 
 /// "CPU ■■■■■■  45% ⣀⣤⣶⣿ 65°C 80W": meter, %, temperature history and
 /// temperature, package power.
 pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
+    let cx = g.cx;
     let d = &st.dir;
     let w = g.r.w;
     let cpu = d.get("cpu");
     let temp = d.get("t.cpu");
-    let ttxt = temp.map_or(sf!(16, ""), fmt_temp);
+    let ttxt = temp.map_or(sf!(16, ""), |c| cx.temp(c));
     let watts = cpu_watts(st).map_or(sf!(16, ""), watts_str);
     let mut right = 5; // " 100%"
     if !ttxt.is_empty() {
@@ -671,15 +678,15 @@ pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
     }
     let mut x = 4 + mw;
     let pt = pct_txt(cpu, "");
-    g.text_r(s, x + 5, 0, &pt, pct_style(cpu));
+    g.text_r(s, x + 5, 0, &pt, cx.pct_style(cpu));
     x += 5;
     if spark > 0 {
-        g.graph_at(s, x + 1, 0, spark, 1, &track(st, "t.cpu"), spark_opts(t().temp));
+        g.graph_at(s, x + 1, 0, spark, 1, &track(st, "t.cpu"), spark_opts(cx, cx.th.temp));
         x += spark + 1;
     }
     if let Some(c) = temp {
         x += 1;
-        x += g.text(s, x, 0, &ttxt, temp_style(c));
+        x += g.text(s, x, 0, &ttxt, cx.temp_style(c));
     }
     if !watts.is_empty() && x + 1 + ulen(&watts) <= w {
         g.text(s, x + 1, 0, &watts, PLAIN);
@@ -689,24 +696,25 @@ pub(super) fn cpu_line(st: &State, s: &mut Screen, g: Reg) {
 /// "C0  ⣀⣀⣀⣀⣀⣀⣦⣤  52% ⣀⣀⣀⣤  56°C"
 #[allow(clippy::too_many_arguments)]
 fn core_entry(st: &State, s: &mut Screen, g: Reg, i: usize, lw: usize, gw: usize, temp_on: bool) {
+    let cx = g.cx;
     g.text(s, 0, 0, &sf!(8, "C{i}"), BOLD);
     let mut x = lw + 1;
     let name = sf!(16, "c.{i}");
     if gw > 0 {
-        g.graph_at(s, x, 0, gw, 1, &track(st, &name), spark_opts(t().cpu));
+        g.graph_at(s, x, 0, gw, 1, &track(st, &name), spark_opts(cx, cx.th.cpu));
         x += gw;
     }
     let v = st.dir.get(&name);
-    g.text_r(s, x + 5, 0, &pct_txt(v, ""), pct_style(v));
+    g.text_r(s, x + 5, 0, &pct_txt(v, ""), cx.pct_style(v));
     x += 5;
     if temp_on {
         let tname = sf!(16, "t.c.{i}");
         if x + 6 <= g.r.w {
-            g.graph_at(s, x + 1, 0, 5, 1, &track(st, &tname), spark_opts(t().temp));
+            g.graph_at(s, x + 1, 0, 5, 1, &track(st, &tname), spark_opts(cx, cx.th.temp));
         }
         x += 6;
         if let Some(c) = st.dir.get(&tname) {
-            g.text_r(s, g.r.w.min(x + 6), 0, &fmt_temp(c), temp_style(c));
+            g.text_r(s, g.r.w.min(x + 6), 0, &cx.temp(c), cx.temp_style(c));
         }
     }
 }
@@ -734,6 +742,7 @@ fn core_number_rows(st: &State, nc: usize, w: usize) -> usize {
 }
 
 fn core_numbers(st: &State, s: &mut Screen, g: Reg, nc: usize) -> usize {
+    let cx = g.cx;
     if nc == 0 {
         return 0;
     }
@@ -747,7 +756,7 @@ fn core_numbers(st: &State, s: &mut Screen, g: Reg, nc: usize) -> usize {
         if let Some(sx) = sep_x {
             g.put(s, sx, wr.row, '│', PLAIN);
         }
-        g.text(s, x, wr.row, &txt, pct_style(v));
+        g.text(s, x, wr.row, &txt, cx.pct_style(v));
     }
     wr.row + 1
 }
@@ -756,12 +765,13 @@ fn core_numbers(st: &State, s: &mut Screen, g: Reg, nc: usize) -> usize {
 /// history, memory, temperature history and temperature, power; fields go
 /// from the right when narrow.
 pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
+    let cx = g.cx;
     let w = g.r.w;
     let mem = match (row.used, row.total) {
-        (Some(u), Some(tt)) => sf!(32, "{}/{}", mib(u), mib(tt)),
+        (Some(u), Some(tt)) => sf!(32, "{}/{}", cx.mib(u), cx.mib(tt)),
         _ => sf!(32, ""),
     };
-    let temp = row.temp.map_or(sf!(16, ""), fmt_temp);
+    let temp = row.temp.map_or(sf!(16, ""), |c| cx.temp(c));
     let watts = row.watts.map_or(sf!(16, ""), watts_str);
     let lw = (ulen(&row.label) + 1).max(4);
     // optional parts, dropped from the right: watts, temp, temp history,
@@ -788,11 +798,11 @@ pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         g.meter_at(s, lw, 0, mw, row.util);
     }
     let mut x = lw + mw;
-    g.text_r(s, x + 5, 0, &pct_txt(row.util, ""), pct_style(row.util));
+    g.text_r(s, x + 5, 0, &pct_txt(row.util, ""), cx.pct_style(row.util));
     x += 5;
     if lens[0] > 0 {
         let z = &st.z;
-        g.graph_at(s, x + 1, 0, 5, 1, &pick(st, &st.h_gpu[row.gi], &z.gpu[row.gi][..z.n]), spark_opts(t().cpu));
+        g.graph_at(s, x + 1, 0, 5, 1, &pick(st, &st.h_gpu[row.gi], &z.gpu[row.gi][..z.n]), spark_opts(cx, cx.th.cpu));
         x += 6;
     }
     if lens[1] > 0 {
@@ -800,12 +810,12 @@ pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
         x += g.text(s, x, 0, &mem, PLAIN);
     }
     if lens[2] > 0 {
-        g.graph_at(s, x + 1, 0, 5, 1, &track(st, &sf!(32, "{}.t", row.prefix)), spark_opts(t().temp));
+        g.graph_at(s, x + 1, 0, 5, 1, &track(st, &sf!(32, "{}.t", row.prefix)), spark_opts(cx, cx.th.temp));
         x += 6;
     }
     if lens[3] > 0 {
         x += 1;
-        x += g.text(s, x, 0, &temp, temp_style(row.temp.unwrap_or(0.0)));
+        x += g.text(s, x, 0, &temp, cx.temp_style(row.temp.unwrap_or(0.0)));
     }
     if lens[4] > 0 {
         x += 1;
@@ -815,6 +825,7 @@ pub(super) fn gpu_line(st: &State, s: &mut Screen, g: Reg, row: &GpuRow) {
 
 /// "Load avg: 9.32 9.42 9.36", right-aligned in the info box.
 fn load_line(st: &State, s: &mut Screen, g: Reg, right: bool) {
+    let cx = g.cx;
     let d = &st.dir;
     let Some(l1) = d.get("load1") else { return };
     let txt = match d.get("load5") {
@@ -824,5 +835,5 @@ fn load_line(st: &State, s: &mut Screen, g: Reg, right: bool) {
     let nc = st.info.num("cores").unwrap_or(1.0);
     let x0 = if right { g.r.w.saturating_sub(10 + ulen(&txt)) } else { 0 };
     let x = x0 + g.text(s, x0, 0, "Load avg: ", PLAIN);
-    g.text(s, x, 0, &txt, pct_style(Some(100.0 * l1 / nc.max(1.0))));
+    g.text(s, x, 0, &txt, cx.pct_style(Some(100.0 * l1 / nc.max(1.0))));
 }

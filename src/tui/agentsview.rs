@@ -9,8 +9,9 @@
 //! sessions at once: the fleet asks each host that tracks agents, and the
 //! answers are merged here with a host column, today's totals summed per
 //! kind, plan limits at their highest use and the tokens/min line summed.
+use super::btop::Ctx;
 use super::term::{Color, Screen, Style};
-use super::{BLOCKS, ListScroll, Mode, SBuf, Tracks, human, more_tag, privacy, sf, ulen};
+use super::{BLOCKS, ListScroll, Mode, SBuf, Tracks, btheme, more_tag, sf, ulen};
 use crate::agents::report::{age, count, money, repo_label, short_model};
 use crate::json::{self, Value};
 use crate::proto::{self, Conn};
@@ -159,24 +160,24 @@ pub struct View {
 impl View {
     /// Ask for the live list at most every 2 s (without details at
     /// privacy 1 and above).
-    pub fn maybe_request(&mut self, cn: &mut Conn) {
+    pub fn maybe_request(&mut self, cn: &mut Conn, o: &btheme::Opts, privacy: u8) {
         let now = sys::mono_ns();
         if self.last_req_ns != 0 && now - self.last_req_ns < 2_000_000_000 {
             return;
         }
         self.last_req_ns = now;
         let mut b = Vec::new();
-        let o = super::btheme::opts();
-        proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if privacy() >= 1 { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
+        proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if privacy >= 1 { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
         let _ = cn.send(&b);
     }
 
-    pub fn on_agents(&mut self, payload: &[u8]) {
+    /// `days`: the custom period (`agent_days`).
+    pub fn on_agents(&mut self, payload: &[u8], days: u16) {
         self.raw.clear();
         self.raw.extend_from_slice(payload);
         self.cached_at = 0;
         self.parse(payload);
-        self.pick_custom();
+        self.pick_custom(days);
     }
 
     pub fn restore(&mut self, payload: &[u8], saved: i64) {
@@ -200,13 +201,13 @@ impl View {
     }
 
     /// Show the custom period (`agent_days`) once it is in an answer.
-    pub fn want_custom(&mut self) {
+    pub fn want_custom(&mut self, days: u16) {
         self.pending_custom = true;
-        self.pick_custom();
+        self.pick_custom(days);
     }
 
-    fn pick_custom(&mut self) {
-        let name = format!("{}d", super::btheme::opts().agent_days);
+    fn pick_custom(&mut self, days: u16) {
+        let name = format!("{days}d");
         if self.pending_custom
             && let Some(i) = self.periods.iter().position(|(n, _)| *n == name)
         {
@@ -256,7 +257,7 @@ impl View {
 
     /// The fleet view: every host's last answer (label, payload), merged.
     /// Nothing to show until one of them parses.
-    pub fn set_fleet(&mut self, answers: &[(String, &[u8])]) {
+    pub fn set_fleet(&mut self, answers: &[(String, &[u8])], days: u16) {
         self.clear_data();
         self.fleet = true;
         self.cached_at = 0;
@@ -269,7 +270,7 @@ impl View {
         self.have = self.hosts > 0;
         self.sort_rows();
         self.rows.truncate(MAX_FLEET_ROWS);
-        self.pick_custom();
+        self.pick_custom(days);
     }
 
     fn clear_data(&mut self) {
@@ -355,7 +356,7 @@ impl View {
 
     /// `supported`: None while the host's info is unknown, Some(false) when
     /// its daemon does not track agents (no `agents=` key: `agents = false`).
-    pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, supported: Option<bool>, zm: &Zoom<'_>) {
+    pub fn draw(&self, cx: &Ctx, s: &mut Screen, host: &str, connected: bool, supported: Option<bool>, zm: &Zoom<'_>) {
         let w = s.w;
         if w == 0 || s.h == 0 {
             return;
@@ -380,7 +381,7 @@ impl View {
         let zoomed_hist = zm.mode != Mode::Live && !(zm.mode == Mode::H1 && zm.offset == 0);
         // one buffer for the header's and every row's zoomed series
         let mut zbuf: Vec<f64> = Vec::new();
-        let hdr_zoomed = zm.mode != Mode::Live && zm.tracks.is_some_and(|(tr, zn)| tr.tok_zoom(None, zn, &mut zbuf));
+        let hdr_zoomed = zm.mode != Mode::Live && zm.tracks.is_some_and(|(tr, zn)| tr.tok_zoom(None, cx.o.rate_skip, zn, &mut zbuf));
         let hdr_zoom: Option<&[f64]> = hdr_zoomed.then_some(&zbuf[..]);
         let hdr_src: &[f64] = hdr_zoom.unwrap_or(&self.spark);
         let max_sw = w.saturating_sub(tx + 14) / 2;
@@ -392,8 +393,8 @@ impl View {
                 } else {
                     sf!(28, "{} {}/m ", zm.mode.name(), count(*hdr_src.last().unwrap_or(&0.0)))
                 }
-            } else if super::btheme::opts().rate_skip != 0 {
-                sf!(28, "{} {}/min ", super::btheme::rate_label_tok(super::btheme::opts().rate_skip), count(*hdr_src.last().unwrap_or(&0.0)))
+            } else if cx.o.rate_skip != 0 {
+                sf!(28, "{} {}/min ", super::btheme::rate_label_tok(cx.o.rate_skip), count(*hdr_src.last().unwrap_or(&0.0)))
             } else {
                 sf!(28, "{}/min ", count(*hdr_src.last().unwrap_or(&0.0)))
             };
@@ -412,7 +413,7 @@ impl View {
             super::section_rule(s, y, &sf!(72, " sessions {} · working {working} {hosts}", self.rows.len()));
             y += 1;
         }
-        let hide = privacy() >= 1;
+        let hide = cx.privacy >= 1;
         let has_jobs = self.rows.iter().any(|r| !r.jobs.is_empty());
         // columns: (title, width); dropped from the end of this priority list
         // as the window narrows; repo takes the rest
@@ -514,7 +515,7 @@ impl View {
                     continue;
                 }
                 if *name == "graph" {
-                    if zoomed_hist && zm.tracks.is_some_and(|(tr, zn)| tr.tok_zoom(Some(&r.kind), zn, &mut zbuf)) {
+                    if zoomed_hist && zm.tracks.is_some_and(|(tr, zn)| tr.tok_zoom(Some(&r.kind), cx.o.rate_skip, zn, &mut zbuf)) {
                         draw_spark_row(s, x + 1, y, *cw, &zbuf, Style::fg(Color::Cyan));
                     } else if !r.spark.is_empty() {
                         draw_spark_row(s, x + 1, y, *cw, &r.spark, Style::fg(Color::Cyan));
@@ -536,15 +537,15 @@ impl View {
                             (sf!(32, "-"), Style::DIM)
                         } else {
                             let tag = if r.jobs.len() == 1 {
-                                sf!(32, "{} {:.1}h {}", r.jobs[0], r.jobs_cpu_h, human(r.jobs_mem_peak, ""))
+                                sf!(32, "{} {:.1}h {}", r.jobs[0], r.jobs_cpu_h, cx.human(r.jobs_mem_peak, ""))
                             } else {
-                                sf!(32, "{}j {:.1}h {}", r.jobs.len(), r.jobs_cpu_h, human(r.jobs_mem_peak, ""))
+                                sf!(32, "{}j {:.1}h {}", r.jobs.len(), r.jobs_cpu_h, cx.human(r.jobs_mem_peak, ""))
                             };
                             (tag, Style::fg(Color::Cyan))
                         }
                     }
                     "age" => (if r.start > 0 { sf!(32, "{}", age(r.now - r.start)) } else { sf!(32, "-") }, Style::DIM),
-                    "rss" => (r.rss.map_or(sf!(32, "-"), |m| sf!(32, "{}", &*human(m, ""))), Style::PLAIN),
+                    "rss" => (r.rss.map_or(sf!(32, "-"), |m| sf!(32, "{}", &*cx.human(m, ""))), Style::PLAIN),
                     "model" => (sf!(32, "{}", r.model), Style::DIM),
                     _ => (sf!(32, ""), Style::DIM),
                 };
@@ -683,12 +684,12 @@ mod tests {
     #[test]
     fn draws_sessions_totals_and_limits_and_hides_repos_at_privacy_1() {
         let mut v = View::default();
-        v.on_agents(ANSWER);
+        v.on_agents(ANSWER, 0);
         assert_eq!(v.rows.len(), 2);
         assert_eq!(v.rows[0].kind, "claude", "busiest first");
         let mut s = Screen::default();
         s.resize(160, 12);
-        v.draw(&mut s, "box", true, Some(true), &Zoom::default());
+        v.draw(&Ctx::DEFAULT, &mut s, "box", true, Some(true), &Zoom::default());
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
         assert!(row(&s, 0).starts_with("box · agents"), "{all}");
         assert!(all.contains("sessions 2 · working 1"), "{all}");
@@ -699,11 +700,9 @@ mod tests {
         // per-session sparkline drawn in the graph column
         assert!(row(&s, 3).contains('█'), "missing per-session sparkline: {}", row(&s, 3));
         assert!(row(&s, 11).starts_with("a back"), "{all}");
-        set_privacy_for_test(1);
         s.clear();
-        v.draw(&mut s, "box", true, Some(true), &Zoom::default());
+        v.draw(&Ctx { privacy: 1, ..Ctx::DEFAULT }, &mut s, "box", true, Some(true), &Zoom::default());
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
-        set_privacy_for_test(0);
         assert!(!all.contains("proj") && !all.contains("Made-up"), "{all}");
         // zoomed mode: draws zoomed tok.* series for header and per-kind rows
         let mut tr = Tracks::default();
@@ -713,7 +712,7 @@ mod tests {
         tr.z[1] = vec![50.0, 100.0, 200.0, 400.0];
         tr.z[2] = vec![10.0, 20.0, 30.0, 40.0];
         s.clear();
-        v.draw(&mut s, "box", true, Some(true), &Zoom { mode: Mode::D1, offset: 0, tracks: Some((&tr, 4)) });
+        v.draw(&Ctx::DEFAULT, &mut s, "box", true, Some(true), &Zoom { mode: Mode::D1, offset: 0, tracks: Some((&tr, 4)) });
         assert!(row(&s, 0).contains("1d "), "{}", row(&s, 0));
         assert!(row(&s, 4).contains('█'), "zoomed codex row missing sparkline: {}", row(&s, 4));
         // linked jobs column appears when a session owns agent-coord leases
@@ -722,9 +721,10 @@ mod tests {
             br#"{"t":1796724000,"details":true,"kinds":["claude"],
               "live":[{"kind":"claude","pid":42,"state":"working","model":"claude-opus-5-5","session":"s1","repo":"/w/proj","worktree":"wt-a","start":1796720000,"last":1796723990,"tok_min":4500,"tok":3070,"cost":1.25,"jobs":["L42"],"jobs_cpu_h":0.5,"jobs_mem_peak":1073741824}],
               "today":[],"limits":[],"spark":[],"days":[]}"#,
+            0,
         );
         s.clear();
-        vj.draw(&mut s, "box", true, Some(true), &Zoom::default());
+        vj.draw(&Ctx::DEFAULT, &mut s, "box", true, Some(true), &Zoom::default());
         assert!(row(&s, 2).contains("jobs"), "{}", row(&s, 2));
         assert!(row(&s, 3).contains("L42 0.5h 1.0G"), "{}", row(&s, 3));
         // sort keys
@@ -741,7 +741,7 @@ mod tests {
           "limits":[{"kind":"codex","name":"5h","used_pct":40.0}],
           "spark":[1,2,3]}"#;
         let mut v = View::default();
-        v.set_fleet(&[("mac".into(), ANSWER), ("gpu-box".into(), other), ("dead".into(), b"not json")]);
+        v.set_fleet(&[("mac".into(), ANSWER), ("gpu-box".into(), other), ("dead".into(), b"not json")], 0);
         assert_eq!((v.rows.len(), v.hosts), (3, 2));
         assert_eq!(v.today.len(), 1);
         let t = &v.today[0];
@@ -753,7 +753,7 @@ mod tests {
         assert_eq!(&v.spark[7..], &[161.0, 322.0, 643.0], "summed on the newest minute");
         let mut s = Screen::default();
         s.resize(200, 12);
-        v.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+        v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), &Zoom::default());
         let all: String = (0..s.h).map(|y| row(&s, y) + "\n").collect();
         assert!(row(&s, 1).contains("sessions 3 · working 1 · 2 hosts"), "{all}");
         assert!(row(&s, 2).starts_with("host"), "{all}");
@@ -764,29 +764,29 @@ mod tests {
         // 3 sessions, 2 rows of room: scrolls by one, no further
         s.resize(200, 6);
         s.clear();
-        v.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+        v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), &Zoom::default());
         assert!(row(&s, 1).contains("▼ 1 more"), "{}", row(&s, 1));
         assert!(v.scroll.nav(super::super::Nav::End));
         assert!(!v.scroll.nav(super::super::Nav::Down));
         s.clear();
-        v.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+        v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), &Zoom::default());
         assert!(row(&s, 1).contains("▲ 1 more"), "{}", row(&s, 1));
         for w in [1usize, 5, 12, 20, 33, 60, 99, 200] {
             for h in [1usize, 2, 3, 5, 8, 30] {
                 let mut s = Screen::default();
                 s.resize(w, h);
-                v.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+                v.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), &Zoom::default());
                 assert_eq!(s.clipped, 0, "{w}x{h}");
             }
         }
         // nothing answered: loading; nobody tracks agents: says so
         let mut e = View::default();
-        e.set_fleet(&[]);
+        e.set_fleet(&[], 0);
         s.clear();
-        e.draw(&mut s, "fleet", true, Some(true), &Zoom::default());
+        e.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(true), &Zoom::default());
         assert!(row(&s, 2).contains("loading"));
         s.clear();
-        e.draw(&mut s, "fleet", true, Some(false), &Zoom::default());
+        e.draw(&Ctx::DEFAULT, &mut s, "fleet", true, Some(false), &Zoom::default());
         assert!(row(&s, 2).contains("no host of the fleet tracks agents"));
     }
 
@@ -797,12 +797,12 @@ mod tests {
                      {"name":"7d","kinds":[{"kind":"claude","tok":7000},{"kind":"codex","tok":5}]},{"name":"30d","kinds":[{"kind":"claude","tok":30000}]}],
           "limits":[],"spark":[]}"#;
         let mut v = View::default();
-        v.on_agents(ans);
+        v.on_agents(ans, 0);
         let mut s = Screen::default();
         s.resize(120, 12);
         let draw = |v: &View, s: &mut Screen| {
             s.clear();
-            v.draw(s, "box", true, Some(true), &Zoom::default());
+            v.draw(&Ctx::DEFAULT, s, "box", true, Some(true), &Zoom::default());
             (0..s.h).map(|y| row(s, y) + "\n").collect::<String>()
         };
         assert!(draw(&v, &mut s).contains(" today "));
@@ -814,18 +814,14 @@ mod tests {
         assert!(draw(&v, &mut s).contains(" today "), "wraps");
         // fleet: periods summed by name across hosts
         let mut f = View::default();
-        f.set_fleet(&[("a".into(), ans), ("b".into(), ans)]);
+        f.set_fleet(&[("a".into(), ans), ("b".into(), ans)], 0);
         f.period = 3;
         assert!(draw(&f, &mut s).contains("60.0k"));
         // an older daemon: today only, d does nothing harmful
         let mut o = View::default();
-        o.on_agents(br#"{"t":1,"live":[],"today":[{"kind":"pi","tok":3}],"limits":[],"spark":[]}"#);
+        o.on_agents(br#"{"t":1,"live":[],"today":[{"kind":"pi","tok":3}],"limits":[],"spark":[]}"#, 0);
         o.on_key(b'd');
         assert!(draw(&o, &mut s).contains(" today "));
-    }
-
-    fn set_privacy_for_test(l: u8) {
-        super::super::set_privacy(l);
     }
 
     /// Nothing is written outside the screen at any size, and the states
@@ -833,24 +829,24 @@ mod tests {
     #[test]
     fn every_size_stays_inside_and_states_say_why() {
         let mut v = View::default();
-        v.on_agents(ANSWER);
+        v.on_agents(ANSWER, 0);
         for w in [1usize, 5, 12, 20, 33, 47, 60, 80, 99, 120, 200] {
             for h in [1usize, 2, 3, 5, 8, 13, 30] {
                 let mut s = Screen::default();
                 s.resize(w, h);
-                v.draw(&mut s, "a-host-name", true, Some(true), &Zoom::default());
+                v.draw(&Ctx::DEFAULT, &mut s, "a-host-name", true, Some(true), &Zoom::default());
                 assert_eq!(s.clipped, 0, "{w}x{h}");
             }
         }
         let mut s = Screen::default();
         s.resize(90, 6);
-        View::default().draw(&mut s, "h", true, Some(false), &Zoom::default());
+        View::default().draw(&Ctx::DEFAULT, &mut s, "h", true, Some(false), &Zoom::default());
         assert!(row(&s, 2).contains("agent tracking is off on this host"));
         s.clear();
-        View::default().draw(&mut s, "h", false, None, &Zoom::default());
+        View::default().draw(&Ctx::DEFAULT, &mut s, "h", false, None, &Zoom::default());
         assert!(row(&s, 2).contains("need a daemon"));
         s.clear();
-        View::default().draw(&mut s, "h", true, Some(true), &Zoom::default());
+        View::default().draw(&Ctx::DEFAULT, &mut s, "h", true, Some(true), &Zoom::default());
         assert!(row(&s, 2).contains("loading"));
     }
 }
