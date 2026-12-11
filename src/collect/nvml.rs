@@ -38,6 +38,18 @@ pub struct ProcessUtil {
     pub dec_util: c_uint,
 }
 
+/// nvmlPciInfo_t (v3)
+#[repr(C)]
+struct PciInfo {
+    bus_id_legacy: [c_char; 16],
+    domain: c_uint,
+    bus: c_uint,
+    device: c_uint,
+    pci_device_id: c_uint,
+    pci_sub_system_id: c_uint,
+    bus_id: [c_char; 32],
+}
+
 type FnU = unsafe extern "C" fn(Dev, *mut c_uint) -> Ret;
 type FnProcs = unsafe extern "C" fn(Dev, *mut c_uint, *mut ProcessInfo) -> Ret;
 
@@ -60,6 +72,7 @@ struct F {
     compute: Option<FnProcs>,
     graphics: Option<FnProcs>,
     putil: Option<unsafe extern "C" fn(Dev, *mut ProcessUtil, *mut c_uint, c_ulonglong) -> Ret>,
+    pci: Option<unsafe extern "C" fn(Dev, *mut PciInfo) -> Ret>,
 }
 
 #[derive(Default, Clone, Copy, Debug)]
@@ -78,6 +91,10 @@ pub struct Stats {
     pub pstate: Option<i32>,
     pub enc: Option<u32>,
     pub dec: Option<u32>,
+    /// the GPU is runtime-suspended (powered down by the kernel, as an
+    /// Optimus laptop's dGPU when unused): nothing was asked of NVML, which
+    /// would wake it; busy and power are reported as 0
+    pub suspended: bool,
 }
 
 pub const MAX_DEVS: usize = 8;
@@ -87,6 +104,9 @@ pub struct Nvml {
     devs: Vec<Dev>,
     names: Vec<String>,
     last_putil_ts: Vec<u64>,
+    /// each GPU's `power/runtime_status` in sysfs, kept open (None: no
+    /// runtime PM there, or not found)
+    rpm: Vec<Option<std::fs::File>>,
 }
 
 use crate::sys::dlsym as sym;
@@ -143,6 +163,7 @@ impl Nvml {
                 compute: sym(lib, c"nvmlDeviceGetComputeRunningProcesses_v3").or_else(|| sym(lib, c"nvmlDeviceGetComputeRunningProcesses_v2")),
                 graphics: sym(lib, c"nvmlDeviceGetGraphicsRunningProcesses_v3").or_else(|| sym(lib, c"nvmlDeviceGetGraphicsRunningProcesses_v2")),
                 putil: sym(lib, c"nvmlDeviceGetProcessUtilization"),
+                pci: sym(lib, c"nvmlDeviceGetPciInfo_v3"),
             };
             if init() != 0 {
                 return None;
@@ -151,7 +172,7 @@ impl Nvml {
             if (f.count)(&mut count) != 0 {
                 return None;
             }
-            let mut nv = Nvml { f, devs: Vec::new(), names: Vec::new(), last_putil_ts: Vec::new() };
+            let mut nv = Nvml { f, devs: Vec::new(), names: Vec::new(), last_putil_ts: Vec::new(), rpm: Vec::new() };
             for i in 0..count {
                 if nv.devs.len() == MAX_DEVS {
                     break;
@@ -173,9 +194,17 @@ impl Nvml {
                 let mut s = s.to_string();
                 let n = crate::sys::str_prefix(&s, 63).len();
                 s.truncate(n);
+                let mut rpm = None;
+                if let Some(pci) = nv.f.pci {
+                    let mut p: PciInfo = std::mem::zeroed();
+                    if pci(h, &mut p) == 0 {
+                        rpm = std::fs::File::open(rpm_path(p.domain, p.bus, p.device)).ok();
+                    }
+                }
                 nv.devs.push(h);
                 nv.names.push(s);
                 nv.last_putil_ts.push(0);
+                nv.rpm.push(rpm);
             }
             if nv.devs.is_empty() { None } else { Some(nv) }
         }
@@ -221,9 +250,25 @@ impl Nvml {
     /// cgroup directories per call (driver 580), against ~5 us for the other
     /// queries. The energy counter is never read per sample (~4 ms of CPU
     /// per call on recent drivers).
+    /// Whether GPU i is runtime-suspended now. Asking NVML anything about
+    /// it would power it up (and keep it up, asked every second).
+    pub fn suspended(&self, i: usize) -> bool {
+        let Some(f) = self.rpm.get(i).and_then(Option::as_ref) else { return false };
+        let mut buf = [0u8; 32];
+        use std::os::unix::fs::FileExt;
+        // sysfs attributes are read again from the start with pread
+        match f.read_at(&mut buf, 0) {
+            Ok(n) => is_suspended(&buf[..n]),
+            Err(_) => false,
+        }
+    }
+
     pub fn read(&self, i: usize, slow: bool, mem: bool) -> Stats {
         let h = self.devs[i];
         let mut s = Stats::default();
+        if self.suspended(i) {
+            return Stats { util: Some(0), mem_util: Some(0), power_w: Some(0.0), suspended: true, ..Stats::default() };
+        }
         let f = &self.f;
         let mut x: c_uint = 0;
         // SAFETY: h is a handle from nvmlDeviceGetHandleByIndex; every out
@@ -303,8 +348,12 @@ impl Nvml {
         s
     }
 
-    /// Processes using device i (compute and graphics), VRAM in bytes.
+    /// Processes using device i (compute and graphics), VRAM in bytes; none
+    /// while it is suspended (asking would wake it).
     pub fn processes(&self, i: usize, out: &mut [ProcessInfo]) -> usize {
+        if self.suspended(i) {
+            return 0;
+        }
         let mut n = 0;
         for g in [self.f.compute, self.f.graphics].into_iter().flatten() {
             let mut cnt = (out.len() - n) as c_uint;
@@ -319,6 +368,9 @@ impl Nvml {
     /// Per-process SM utilization samples since the previous call.
     pub fn process_util(&mut self, i: usize, out: &mut [ProcessUtil]) -> usize {
         let Some(g) = self.f.putil else { return 0 };
+        if self.suspended(i) {
+            return 0;
+        }
         let mut cnt = out.len() as c_uint;
         // SAFETY: out has room for cnt entries.
         if unsafe { g(self.devs[i], out.as_mut_ptr(), &mut cnt, self.last_putil_ts[i]) } != 0 {
@@ -329,6 +381,17 @@ impl Nvml {
         self.last_putil_ts[i] = self.last_putil_ts[i].max(newest);
         cnt
     }
+}
+
+/// sysfs runtime power state of the PCI function at domain:bus:device.0
+fn rpm_path(domain: c_uint, bus: c_uint, device: c_uint) -> String {
+    format!("/sys/bus/pci/devices/{domain:04x}:{bus:02x}:{device:02x}.0/power/runtime_status")
+}
+
+/// `runtime_status` says the device is powered down ("suspended"; not
+/// "active", "suspending" or "resuming").
+fn is_suspended(s: &[u8]) -> bool {
+    s.trim_ascii() == b"suspended"
 }
 
 /// The path of a /proc/self/maps line: everything after the five fields
@@ -353,6 +416,17 @@ fn maps_path(line: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_pm_status() {
+        assert_eq!(rpm_path(0, 7, 0), "/sys/bus/pci/devices/0000:07:00.0/power/runtime_status");
+        assert_eq!(rpm_path(0x10, 0xa1, 0x1f), "/sys/bus/pci/devices/0010:a1:1f.0/power/runtime_status");
+        assert!(is_suspended(b"suspended\n"));
+        for s in [&b"active\n"[..], b"suspending\n", b"resuming", b"unsupported\n", b""] {
+            assert!(!is_suspended(s), "{s:?}");
+        }
+        assert_eq!(std::mem::size_of::<PciInfo>(), 68, "nvmlPciInfo_t v3");
+    }
 
     #[test]
     fn maps_path_keeps_spaces() {
