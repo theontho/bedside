@@ -274,6 +274,8 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
         return Err(io::Error::other("the daemon is running: stop it first (its next seal would overwrite the rollups)"));
     }
     let root = &cfg.data_dir;
+    // count the rewrite in the generation that a daemon's chunk cache checks
+    let _bump = apply.then(|| store::BumpOnDrop(root));
     super::prices::install(cfg);
 
     // read every log from the start with a throwaway tracker
