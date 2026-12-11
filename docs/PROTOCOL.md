@@ -39,7 +39,8 @@ Limits:
   subscribed and for 30 s has neither sent a request nor read any output is
   disconnected. When all 64 slots are taken, a new connection displaces the
   longest-idle client that has not subscribed; only if all 64 are
-  subscribed is the new connection closed at once.
+  subscribed is the new connection closed at once. On the local socket
+  the daemon serves only processes of its own user (and root).
 
 ## Over a byte stream
 
@@ -121,7 +122,8 @@ reset):
 **Limits before authentication.** A TCP client that has not authenticated
 (auth = required) may send frames of at most 1 KiB and must finish the
 handshake within 10 s; when all 64 client slots are taken, such clients
-are displaced before authenticated ones. The malformed-frame and idle rules
+are displaced before authenticated ones. One source address (IPv6 by /64)
+holds at most 8 such connections; a ninth displaces its own oldest. The malformed-frame and idle rules
 above apply too. Failed attempts are limited per source address (IPv6 by
 /64): after a failure the address may try again only after 1 s, and five
 failures within 10 minutes block it for 5 minutes (`E RateLimited` at `a`).
@@ -373,6 +375,9 @@ included), `kinds` (agents with logs on the host), and:
   `name` (`5h`, `week`), `used_pct`, `resets_at`, `ts`.
 - `spark`: the host's tokens per minute over the last 60 minutes, oldest
   first.
+- `unsaved` (only then): why the daemon saves none of its agent totals
+  (its agents files are a newer build's format, FORMAT.md); it counts
+  from scratch in memory.
 
 Details are sent to Unix-socket clients and withheld from TCP clients
 unless `[api] agent_details = "all"`; `"none"` withholds them from both.

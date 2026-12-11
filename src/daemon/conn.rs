@@ -9,6 +9,12 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 
 pub(super) const MAX_CLIENTS: usize = 64;
+/// Unauthenticated TCP connections one source (an IPv4 address, an IPv6
+/// /64) may hold at once; another from it replaces its own oldest. Without
+/// this, one host connecting in a loop pushed everyone else's handshake out
+/// of the slots (the oldest pending connection makes room) before it could
+/// finish, so no new client could authenticate.
+pub(super) const MAX_PENDING_PER_SOURCE: usize = 8;
 /// A client whose unread output passes this is dropped (cannot happen to a
 /// client that sends requests: see `MAX_OUT`; a stalled subscriber is
 /// dropped at `MAX_OUT`).
@@ -25,6 +31,12 @@ pub(super) const AUTH_DEADLINE_NS: u64 = 10_000_000_000;
 /// and dropped (so the close does not reset the connection and lose the
 /// frame) for at most this long.
 const LINGER_NS: u64 = 2_000_000_000;
+/// Reads of one client per poll round (each at most 16 KiB, or the rest of
+/// one request). A client that sent small requests as fast as it read the
+/// answers kept the loop to itself (it stops only when a read leaves the
+/// same partial frame as before, and 16 KiB reads of 5-byte requests never
+/// do): other clients waited 0.4-2 s and the sampling tick ran late.
+const READS_PER_TURN: usize = 64;
 /// Pending-connection queue of each listener. std listens with 128; a
 /// short queue matters when the daemon stalls (a
 /// SIGSTOP, a starved process): once it is full, connects are refused at
@@ -197,8 +209,10 @@ impl Client {
     /// over `MAX_OUT` nothing is read (back-pressure).
     pub(super) fn read_input(&mut self, buf: &mut [u8]) {
         if self.closing {
-            // drop whatever else it sent; EOF ends it
-            loop {
+            // drop whatever else it sent; EOF ends it. Bounded like other
+            // reads: a client that keeps streaming is drained a turn at a
+            // time until the linger deadline closes it.
+            for _ in 0..READS_PER_TURN {
                 match self.stream.read(buf) {
                     Ok(0) => {
                         self.dead = true;
@@ -213,6 +227,7 @@ impl Client {
                     }
                 }
             }
+            return;
         }
         if self.in_pos > 0 {
             self.inbuf.drain(..self.in_pos);
@@ -287,6 +302,61 @@ pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool,
     Ok(())
 }
 
+/// The unauthenticated TCP connection to drop for a newcomer from source
+/// `new`: the oldest of `new`'s own, else the oldest of the source with
+/// the most (ties: the source whose oldest is older).
+fn pending_victim(clients: &[Client], new: Option<IpAddr>) -> Option<usize> {
+    let pending = |c: &Client| c.gate != Gate::Open && !c.subscribed;
+    let src = |c: &Client| c.peer.map(auth::source_key);
+    let oldest_of = |k: Option<IpAddr>| clients.iter().enumerate().filter(|(_, c)| pending(c) && src(c) == k).min_by_key(|(_, c)| c.born_ns).map(|(i, _)| i);
+    if new.is_some()
+        && let Some(i) = oldest_of(new)
+    {
+        return Some(i);
+    }
+    let count = |k: Option<IpAddr>| clients.iter().filter(|c| pending(c) && src(c) == k).count();
+    let (_, i) = clients
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| pending(c))
+        .map(|(i, c)| (count(src(c)), i))
+        .max_by(|(na, ia), (nb, ib)| na.cmp(nb).then(clients[*ib].born_ns.cmp(&clients[*ia].born_ns)))?;
+    oldest_of(src(&clients[i]))
+}
+
+/// Serve a new connection from `peer` (TCP) and put it behind the auth
+/// gate. A source at its `MAX_PENDING_PER_SOURCE` loses its oldest
+/// unauthenticated connection first.
+pub(super) fn add_peer(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, peer: Option<IpAddr>, mode: Mode, now: u64) -> Result<(), &'static str> {
+    if tcp
+        && mode == Mode::Required
+        && let Some(ip) = peer
+    {
+        let key = auth::source_key(ip);
+        let mine = || clients.iter().enumerate().filter(|(_, c)| !c.dead && c.gate != Gate::Open && c.peer.map(auth::source_key) == Some(key));
+        if mine().count() >= MAX_PENDING_PER_SOURCE
+            && let Some((i, _)) = mine().min_by_key(|(_, c)| c.born_ns)
+        {
+            clients[i].dead = true;
+        }
+    }
+    // all slots taken: an unauthenticated connection makes room, taken from
+    // the newcomer's own source if it has any, else from the source holding
+    // the most, so one source's flood never displaces another's handshake
+    // while it holds more of them
+    clients.retain(|c| !c.dead);
+    if clients.len() >= MAX_CLIENTS
+        && let Some(i) = pending_victim(clients, peer.map(auth::source_key))
+    {
+        clients.swap_remove(i);
+    }
+    add_client(clients, s, tcp, now)?;
+    let c = clients.last_mut().expect("just added");
+    c.peer = peer;
+    c.admit(mode);
+    Ok(())
+}
+
 /// Close clients that have not subscribed and have been idle for `IDLE_NS`
 /// (no request, no output taken): idle or half-open connections must not
 /// hold the 64 slots.
@@ -354,17 +424,54 @@ fn set_backlog(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// The user id at the other end of a Unix socket connection.
+#[cfg(unix)]
+pub(super) fn peer_uid(fd: RawFd) -> Option<u32> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: fd is a socket we own; cred and len are valid out pointers.
+        let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+        (r == 0).then_some(cred.uid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let (mut uid, mut gid) = (u32::MAX, u32::MAX);
+        // SAFETY: fd is a socket we own; uid and gid are valid out pointers.
+        let r = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+        (r == 0).then_some(uid)
+    }
+}
+
+/// Whether a local client running as `uid` is served: the daemon's own
+/// user, or root. The socket's mode 0600 is meant to ensure this already,
+/// but the mode is set just after bind, a configured socket path can sit
+/// in a shared directory, and some systems ignore a socket's mode.
+#[cfg(unix)]
+pub(super) fn local_uid_allowed(uid: Option<u32>) -> bool {
+    // SAFETY: geteuid cannot fail.
+    uid.is_some_and(|u| u == 0 || u == unsafe { libc::geteuid() })
+}
+
 impl Daemon<'_> {
     pub(super) fn accept(&mut self, li: usize) {
         loop {
             let Ok((s, peer)) = self.listeners[li].accept() else { return };
             let tcp = matches!(self.listeners[li], Listener::Tcp(_));
-            // refused: dropping the stream closes the connection
-            if add_client(&mut self.clients, s, tcp, sys::mono_ns()).is_ok() {
-                let c = self.clients.last_mut().expect("just added");
-                c.peer = peer;
-                c.admit(self.mode);
+            #[cfg(unix)]
+            if !tcp {
+                let uid = peer_uid(s.as_raw_fd());
+                if !local_uid_allowed(uid) {
+                    if !self.refused_local {
+                        self.refused_local = true;
+                        elog!("refusing local connections from other users (uid {}); further refusals are not logged", uid.map_or(-1, |u| u as i64));
+                    }
+                    continue;
+                }
             }
+            // refused: dropping the stream closes the connection
+            let _ = add_peer(&mut self.clients, s, tcp, peer, self.mode, sys::mono_ns());
         }
     }
 
@@ -382,9 +489,15 @@ impl Daemon<'_> {
         self.pending_listen = still;
     }
 
+    /// Read and answer what client `i` sent, for at most `READS_PER_TURN`
+    /// reads: a client that keeps sending is served again at the next poll
+    /// round, after the other clients and the sampling tick.
     pub(super) fn read_client(&mut self, i: usize) {
         let mut rbuf = std::mem::take(&mut self.read_buf);
-        while !self.clients[i].dead {
+        for _ in 0..READS_PER_TURN {
+            if self.clients[i].dead {
+                break;
+            }
             let before = self.clients[i].unanswered().len();
             self.clients[i].read_input(&mut rbuf);
             self.answer(i);
@@ -469,6 +582,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The local socket serves its own user (and root) only, whatever the
+    /// socket file's mode: the peer's uid is checked at accept.
+    #[test]
+    #[cfg(unix)]
+    fn local_connections_from_other_users_are_refused() {
+        let me = unsafe { libc::geteuid() };
+        let (a, b) = LocalStream::pair().unwrap();
+        assert_eq!(peer_uid(a.as_raw_fd()), Some(me));
+        assert_eq!(peer_uid(b.as_raw_fd()), Some(me));
+        assert!(local_uid_allowed(Some(me)));
+        assert!(local_uid_allowed(Some(0)));
+        assert!(!local_uid_allowed(Some(me.wrapping_add(1).max(1))));
+        assert!(!local_uid_allowed(None), "unknown peer");
+        // our own connection through the listener is served
+        let (root, cfg) = test_cfg("dpeer");
+        let mut d = test_daemon(&cfg);
+        let path = root.0.join("s");
+        let path = path.to_str().unwrap();
+        d.listeners.push(Listener::Local(listen_local(path).unwrap()));
+        let _c = LocalStream::connect(path).unwrap();
+        d.accept(0);
+        assert_eq!(d.clients.len(), 1);
+        assert!(!d.refused_local);
+    }
+
     /// Many small requests sent back to back, cut across reads at odd
     /// places, are each answered once and in order (the input is consumed
     /// through a read offset, not by moving the buffer after every frame).
@@ -512,6 +650,60 @@ mod tests {
         }
         assert_eq!(types, want);
         assert!(got.is_empty());
+    }
+
+    /// Regression: a client that keeps sending small requests and reading
+    /// the answers held `read_client` for as long as it kept sending (see
+    /// `READS_PER_TURN`). Over TCP, so reads take 16 KiB at a time.
+    #[test]
+    fn a_client_that_keeps_sending_yields_after_a_turn() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let (_root, cfg) = test_cfg("dturn");
+        let mut d = test_daemon(&cfg);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (srv, _) = l.accept().unwrap();
+        srv.set_nonblocking(true).unwrap();
+        d.clients.push(Client::new(proto::Stream::Tcp(srv), true, sys::mono_ns()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let (w, r) = (c.try_clone().unwrap(), c);
+        let (s1, s2) = (stop.clone(), stop.clone());
+        let writer = std::thread::spawn(move || {
+            let mut b = Vec::new();
+            for _ in 0..4000 {
+                proto::simple(&mut b, b'z');
+            }
+            // bounded, so the old code (which looped until the input
+            // stopped) fails rather than hangs
+            let t = std::time::Instant::now();
+            while !s1.load(Relaxed) && t.elapsed().as_secs() < 3 {
+                if (&w).write_all(&b).is_err() {
+                    break;
+                }
+            }
+        });
+        let reader = std::thread::spawn(move || {
+            r.set_read_timeout(Some(std::time::Duration::from_millis(50))).unwrap();
+            let mut buf = vec![0u8; 1 << 16];
+            while !s2.load(Relaxed) {
+                let _ = (&r).read(&mut buf);
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let t0 = std::time::Instant::now();
+        let mut longest = std::time::Duration::ZERO;
+        let mut turns = 0;
+        while t0.elapsed().as_millis() < 500 {
+            let t = std::time::Instant::now();
+            d.read_client(0);
+            longest = longest.max(t.elapsed());
+            turns += 1;
+        }
+        stop.store(true, Relaxed);
+        d.clients.clear();
+        writer.join().unwrap();
+        reader.join().unwrap();
+        assert!(turns > 10 && longest.as_millis() < 200, "{turns} turns, the longest {longest:?}");
     }
 
     /// Regression: a client pipelining large
