@@ -93,8 +93,8 @@ if [ -n "$cap" ]; then
   if as_root $set_cap; then
     echo "  bedside-rapl: capability restored"
   else
-    # the daemon starts the helper once, so it needs a restart after this
-    echo "  bedside-rapl: for CPU power run there: sudo $set_cap && systemctl --user restart bedside"
+    # the daemon looks for the helper again every minute (#97)
+    echo "  bedside-rapl: for CPU power run there: sudo $set_cap (picked up within a minute)"
   fi
 fi
 ./bedside service enable > /dev/null
