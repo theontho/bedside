@@ -351,15 +351,36 @@ pub fn encode_query(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[
 }
 
 pub fn encode_agents(b: &mut Vec<u8>, since: i64, flags: u8) {
+    encode_agents_days(b, since, flags, 0);
+}
+
+/// With `AGENTS_PERIODS`, `days` > 0 adds the period of the last `days`
+/// days (named "<days>d"); an older daemon ignores it.
+pub fn encode_agents_days(b: &mut Vec<u8>, since: i64, flags: u8, days: u16) {
     let at = begin(b, req::AGENTS);
     b.i64le(since);
     b.push(flags);
+    if days > 0 {
+        b.u16le(days);
+    }
     end(b, at);
 }
 
 pub fn encode_jobs(b: &mut Vec<u8>, since: i64) {
+    encode_jobs_flags(b, since, 0);
+}
+
+/// `j` flags: with `JOBS_GROUPS`, the finished jobs since `since` come
+/// summed by label (`groups`) instead of one by one; a daemon that
+/// advertises `job_groups=1` in its info understands it.
+pub const JOBS_GROUPS: u8 = 1;
+
+pub fn encode_jobs_flags(b: &mut Vec<u8>, since: i64, flags: u8) {
     let at = begin(b, req::JOBS);
     b.i64le(since);
+    if flags != 0 {
+        b.push(flags);
+    }
     end(b, at);
 }
 

@@ -131,7 +131,7 @@ impl Default for Config {
             cache_ttl: 900,
             thresholds: Vec::new(),
             agents: true,
-            agents_retention: 30 * 86400,
+            agents_retention: 365 * 86400,
             agents_scan: 5,
             agents_read_kib: 4096,
             agent_details: "local".into(),

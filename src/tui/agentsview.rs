@@ -136,6 +136,10 @@ pub struct View {
     /// send them; `period` picks the one shown (d cycles)
     periods: Vec<(String, Vec<Today>)>,
     pub period: usize,
+    /// show the custom period ("<agent_days>d") once an answer has it (`D`)
+    pending_custom: bool,
+    /// the oldest day any host keeps (YYYY-MM-DD; empty: not sent)
+    oldest: String,
     limits: Vec<(String, f64)>,
     spark: Vec<f64>,
     now: i64,
@@ -162,7 +166,8 @@ impl View {
         }
         self.last_req_ns = now;
         let mut b = Vec::new();
-        proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | super::btheme::opts().rate_skip | if privacy() >= 1 { proto::AGENTS_NO_DETAILS } else { 0 });
+        let o = super::btheme::opts();
+        proto::encode_agents_days(&mut b, 0, proto::AGENTS_PERIODS | o.rate_skip | if privacy() >= 1 { proto::AGENTS_NO_DETAILS } else { 0 }, o.agent_days);
         let _ = cn.send(&b);
     }
 
@@ -171,6 +176,7 @@ impl View {
         self.raw.extend_from_slice(payload);
         self.cached_at = 0;
         self.parse(payload);
+        self.pick_custom();
     }
 
     pub fn restore(&mut self, payload: &[u8], saved: i64) {
@@ -181,7 +187,7 @@ impl View {
     }
 
     pub fn reset(&mut self) {
-        *self = View { sort: self.sort, period: self.period, scroll: ListScroll::default(), ..View::default() };
+        *self = View { sort: self.sort, period: self.period, pending_custom: self.pending_custom, scroll: ListScroll::default(), ..View::default() };
     }
 
     /// The totals shown: the picked period's (name, rows), or today's from
@@ -190,6 +196,22 @@ impl View {
         match self.periods.get(self.period) {
             Some((n, list)) => (n.as_str(), list.as_slice()),
             None => ("today", self.today.as_slice()),
+        }
+    }
+
+    /// Show the custom period (`agent_days`) once it is in an answer.
+    pub fn want_custom(&mut self) {
+        self.pending_custom = true;
+        self.pick_custom();
+    }
+
+    fn pick_custom(&mut self) {
+        let name = format!("{}d", super::btheme::opts().agent_days);
+        if self.pending_custom
+            && let Some(i) = self.periods.iter().position(|(n, _)| *n == name)
+        {
+            self.period = i;
+            self.pending_custom = false;
         }
     }
 
@@ -247,12 +269,14 @@ impl View {
         self.have = self.hosts > 0;
         self.sort_rows();
         self.rows.truncate(MAX_FLEET_ROWS);
+        self.pick_custom();
     }
 
     fn clear_data(&mut self) {
         self.rows.clear();
         self.today.clear();
         self.periods.clear();
+        self.oldest.clear();
         self.limits.clear();
         self.spark.clear();
         self.now = 0;
@@ -293,6 +317,10 @@ impl View {
             jobs_mem_peak: o.num_of("jobs_mem_peak").unwrap_or(0.0),
         }));
         merge_kinds(&mut self.today, arr("today"));
+        let oldest = v.str_of("oldest");
+        if !oldest.is_empty() && (self.oldest.is_empty() || oldest < self.oldest.as_str()) {
+            self.oldest = oldest.to_string();
+        }
         // newer daemons: today, yesterday, 7d, 30d (summed per name)
         for p in arr("periods") {
             let name = p.str_of("name");
@@ -533,13 +561,8 @@ impl View {
         }
         // the period's totals per kind
         if y + 1 < foot_y {
-            let title = match pname {
-                "7d" => " last 7 days ",
-                "30d" => " last 30 days ",
-                "yesterday" => " yesterday ",
-                _ => " today ",
-            };
-            super::section_rule(s, y, title);
+            let title = period_title(pname, &self.oldest, self.now);
+            super::section_rule(s, y, &title);
             y += 1;
             if totals.is_empty() && y < foot_y.saturating_sub(limit_lines) {
                 s.text(0, y, "no tokens", Style::DIM, w);
@@ -617,6 +640,27 @@ fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
 /// (`tok` = this + `cache_r` + `out`).
 fn fresh_in(o: &Value) -> f64 {
     o.num_of("in").unwrap_or(0.0) + o.num_of("cache_w").unwrap_or(0.0)
+}
+
+/// " last 90 days " (with " · kept from <day>" when the hosts keep less
+/// than the period), " yesterday ", " today ".
+fn period_title(name: &str, oldest: &str, now: i64) -> String {
+    match name {
+        "today" => " today ".into(),
+        "yesterday" => " yesterday ".into(),
+        n => match n.strip_suffix('d').and_then(|d| d.parse::<i64>().ok()) {
+            Some(days) => {
+                let from = crate::sys::local_tm(now - (days - 1) * 86400);
+                let from = format!("{:04}-{:02}-{:02}", from.year, from.mon, from.mday);
+                if !oldest.is_empty() && now > 0 && oldest > from.as_str() {
+                    format!(" last {days} days · kept from {oldest} ")
+                } else {
+                    format!(" last {days} days ")
+                }
+            }
+            None => format!(" {n} "),
+        },
+    }
 }
 
 fn parse_obj(payload: &[u8]) -> Option<Value> {
