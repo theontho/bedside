@@ -269,6 +269,7 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
         return Err(io::Error::other("the daemon is running: stop it first (its next seal would overwrite the rollups)"));
     }
     let root = &cfg.data_dir;
+    super::prices::install(cfg);
 
     // read every log from the start with a throwaway tracker
     let tmp = std::env::temp_dir().join(format!("bedside-backfill-{}", std::process::id()));

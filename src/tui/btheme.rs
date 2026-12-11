@@ -539,7 +539,55 @@ pub struct Opts {
     pub cpu_lower: CpuLower,    // cpu_graph_lower
     pub update_ms: u32,         // update_ms: 0 = auto (daemon interval), else ms
     pub proc_per_core: bool,    // proc_per_core: process CPU% of one core (true) or of all cores
+    pub rate_skip: u8,          // agent_rate: token kinds the agents' rates count (proto::AGENTS_SKIP_* left out)
     pub follow_btop: Follow,    // follow_btop: btop's btop.conf and theme decide, live
+}
+
+/// The token kinds the agents' rates (tokens/min, graphs) count, in the
+/// order `i` cycles them: every kind, then without cached input, ...
+pub const RATE_CYCLE: [u8; 7] = {
+    use crate::proto::{AGENTS_SKIP_CACHED as C, AGENTS_SKIP_INPUT as I, AGENTS_SKIP_OUTPUT as O};
+    [0, C, I | C, C | O, I | O, O, I]
+};
+
+/// The next choice of `RATE_CYCLE`.
+pub fn next_rate_skip(skip: u8) -> u8 {
+    let i = RATE_CYCLE.iter().position(|&x| x == skip).unwrap_or(0);
+    RATE_CYCLE[(i + 1) % RATE_CYCLE.len()]
+}
+
+/// "input,cached,output" with the kinds counted (`agent_rate`).
+pub fn rate_kinds(skip: u8) -> String {
+    use crate::proto::{AGENTS_SKIP_CACHED as C, AGENTS_SKIP_INPUT as I, AGENTS_SKIP_OUTPUT as O};
+    [(I, "input"), (C, "cached"), (O, "output")].iter().filter(|(b, _)| skip & b == 0).map(|(_, n)| *n).collect::<Vec<_>>().join(",")
+}
+
+/// Short label: "all", "in+out", "cached", ...
+pub fn rate_label_tok(skip: u8) -> String {
+    if skip == 0 {
+        return "all".into();
+    }
+    rate_kinds(skip).replace("input", "in").replace("output", "out").replace(',', "+")
+}
+
+/// `agent_rate = "input,output"`: the kinds listed are counted ("all" or
+/// an empty list: every kind). None when a name is unknown.
+pub fn rate_skip_of(v: &str) -> Option<u8> {
+    use crate::proto::{AGENTS_SKIP, AGENTS_SKIP_CACHED as C, AGENTS_SKIP_INPUT as I, AGENTS_SKIP_OUTPUT as O};
+    let v = v.trim().trim_matches('"');
+    if v.is_empty() || v == "all" {
+        return Some(0);
+    }
+    let mut keep = 0u8;
+    for k in v.split(',').map(str::trim) {
+        keep |= match k {
+            "input" | "in" => I,
+            "cached" | "cache_r" => C,
+            "output" | "out" => O,
+            _ => return None,
+        };
+    }
+    Some(AGENTS_SKIP & !keep)
 }
 
 /// `follow_btop`: whether btop's own config decides the options and palette.
@@ -615,6 +663,7 @@ impl Default for Opts {
             cpu_lower: CpuLower::Auto,
             update_ms: 0,
             proc_per_core: true,
+            rate_skip: 0,
             follow_btop: Follow::Auto,
         }
     }
@@ -761,6 +810,11 @@ pub fn apply_opt(o: &mut Opts, key: &str, val: &str) -> bool {
         "base_10_sizes" => o.base_10_sizes = yes,
         "vim_keys" => o.vim_keys = yes,
         "proc_per_core" => o.proc_per_core = yes,
+        "agent_rate" => {
+            if let Some(sk) = rate_skip_of(val) {
+                o.rate_skip = sk;
+            }
+        }
         "follow_btop" => {
             o.follow_btop = match val.trim() {
                 "auto" | "Auto" => Follow::Auto,
@@ -969,6 +1023,7 @@ pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>)
     let _ = writeln!(s, "base_10_sizes = {}", o.base_10_sizes);
     let _ = writeln!(s, "vim_keys = {}", o.vim_keys);
     let _ = writeln!(s, "proc_per_core = {}", o.proc_per_core);
+    let _ = writeln!(s, "agent_rate = \"{}\"", rate_kinds(o.rate_skip));
     let _ = writeln!(s, "cpu_single_graph = {}", o.single_graph);
     let _ = writeln!(s, "cpu_invert_lower = {}", o.invert_lower);
     let _ = writeln!(s, "cpu_graph_upper = \"{}\"", o.cpu_upper.as_str());
@@ -1426,6 +1481,22 @@ mod tests {
         let none: [(&str, &str); 0] = [];
         assert_eq!(resolve_theme(&none), Auto::default().theme(false));
         assert_eq!(resolve_theme(&[("preset", "missing")]), DEFAULT_THEME);
+    }
+
+    #[test]
+    fn agent_rate_names_the_kinds_counted_and_cycles() {
+        use crate::proto::{AGENTS_SKIP_CACHED as C, AGENTS_SKIP_INPUT as I};
+        assert_eq!(rate_skip_of("input, output"), Some(C));
+        assert_eq!(rate_skip_of("all"), Some(0));
+        assert_eq!(rate_skip_of("\"output\""), Some(I | C));
+        assert_eq!(rate_skip_of("tokens"), None);
+        assert_eq!((rate_kinds(C), rate_label_tok(C), rate_label_tok(0)), ("input,output".into(), "in+out".to_string(), "all".to_string()));
+        let mut sk = 0;
+        for _ in 0..RATE_CYCLE.len() {
+            sk = next_rate_skip(sk);
+            assert_eq!(rate_skip_of(&rate_kinds(sk)), Some(sk), "saved and read back");
+        }
+        assert_eq!(sk, 0, "the cycle comes back to every kind");
     }
 
     #[test]

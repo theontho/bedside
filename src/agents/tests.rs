@@ -264,7 +264,7 @@ fn periods_sum_calendar_days_per_kind() {
     let mut tr = Tracker::new(opts(&st));
     tr.pass(now);
     let mut o = String::new();
-    tr.write_json_with_jobs(&mut o, now, 0, false, &[], true);
+    tr.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS);
     let v = json::parse(&o).unwrap();
     let ps = v.get("periods").and_then(json::Value::as_arr).unwrap();
     let names: Vec<&str> = ps.iter().map(|p| p.str_of("name")).collect();
@@ -315,6 +315,31 @@ fn grok_sessions_count_each_turn_once_with_state_and_cwd() {
     assert_eq!(super::percent_decode("%2Fa%20b%zz"), "/a b%zz");
 }
 
+/// The rates count the token kinds the request asks for; an older
+/// client's request (no skip bits) counts them all.
+#[test]
+fn rates_leave_out_the_kinds_asked() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    // 100 input, 30 output, 1000 cache reads
+    append(&cl, &claude_line(now, "1", 30));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let tok_min = |tr: &mut Tracker, flags: u8| {
+        let mut o = String::new();
+        tr.write_json_with_jobs(&mut o, now, 0, false, &[], flags);
+        let v = json::parse(&o).unwrap();
+        let live = v.get("live").and_then(json::Value::as_arr).unwrap()[0].num_of("tok_min").unwrap();
+        let spark: f64 = v.get("spark").and_then(json::Value::as_arr).unwrap().iter().filter_map(json::Value::as_f64).sum();
+        (live, spark)
+    };
+    use crate::proto::{AGENTS_SKIP_CACHED, AGENTS_SKIP_INPUT};
+    assert_eq!(tok_min(&mut tr, 0), (1130.0, 1130.0));
+    assert_eq!(tok_min(&mut tr, AGENTS_SKIP_CACHED), (130.0, 130.0));
+    assert_eq!(tok_min(&mut tr, AGENTS_SKIP_CACHED | AGENTS_SKIP_INPUT), (30.0, 30.0));
+}
+
 #[test]
 fn seen_keys_live_in_their_own_appended_file() {
     let st = setup();
@@ -348,9 +373,10 @@ fn seen_keys_live_in_their_own_appended_file() {
 
 #[test]
 fn state_file_keeps_minutes_and_start_hashes() {
-    let st = parse_state("bedside-agents 1\nS\t\"/l/a.jsonl\"\tff\t29000:10,29001:20\nP\t29001:30\nS\tbroken\n");
-    assert_eq!(st.minutes, vec![(PathBuf::from("/l/a.jsonl"), 0xff, vec![(29000, 10), (29001, 20)])]);
-    assert_eq!(st.spark, vec![(29001, 30)]);
+    // input/cached/output per minute; an older version's "minute:total" is dropped
+    let st = parse_state("bedside-agents 1\nS\t\"/l/a.jsonl\"\tff\t29000:1/8/1,29001:20\nP\t29001:3/20/7\nS\tbroken\n");
+    assert_eq!(st.minutes, vec![(PathBuf::from("/l/a.jsonl"), 0xff, vec![(29000, [1, 8, 1])])]);
+    assert_eq!(st.spark, vec![(29001, [3, 20, 7])]);
 }
 
 #[test]
@@ -392,13 +418,41 @@ fn processes_are_matched_to_their_logs() {
     tr.pass(now);
     let agent = |pid: i32, cwd: &str| procs::Agent { kind: Some(Kind::Claude), pid, cwd: cwd.into(), rss: 1, nprocs: 1, ..procs::Agent::default() };
     tr.procs = vec![agent(10, "/nonexistent/y"), agent(11, "/nonexistent/w"), agent(12, "/nonexistent/x"), agent(13, "/nonexistent/z")];
-    let live = tr.live(now);
+    let live = tr.live(now, 0);
     let pid_of = |s: &str| live.iter().find(|l| l.session == s).map(|l| l.pid);
     assert_eq!(pid_of("s-moved"), Some(11));
     assert_eq!(pid_of("s-x"), Some(12));
     assert_eq!(pid_of("s-y"), Some(10));
     assert!(live.iter().any(|l| l.pid == 13 && l.session.is_empty()), "a process without a log is listed");
     assert_eq!(live.len(), 4);
+}
+
+/// A session whose own turn ended works while a subagent does (a
+/// background one in a long tool run writes nothing for minutes); the
+/// count of working subagents is reported apart from the total.
+#[test]
+fn a_session_works_while_its_subagents_do() {
+    let st = setup();
+    let now = sys::now();
+    let stop = |t: i64, id: &str, why: &str| claude_line(t, id, 5).replace(r#""content":[]"#, &format!(r#""stop_reason":"{why}","content":[]"#));
+    let dir = st.home.join(".claude/projects/-nonexistent-u-proj");
+    append(&dir.join("sess-a.jsonl"), &stop(now, "1", "end_turn"));
+    let sub = |n: &str| dir.join("sess-a/subagents").join(format!("agent-{n}.jsonl"));
+    let side = |l: String| l.replace(r#""isSidechain":false"#, r#""isSidechain":true"#);
+    append(&sub("bg"), &side(stop(now, "2", "tool_use")));
+    append(&sub("done"), &side(stop(now, "3", "end_turn")));
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    tr.procs = vec![procs::Agent { kind: Some(Kind::Claude), pid: 10, cwd: "/nonexistent/u/proj".into(), rss: 1, nprocs: 1, ..procs::Agent::default() }];
+    // five minutes later: nothing written since
+    let l = tr.live(now + 300, 0).into_iter().find(|l| l.session == "sess-a").unwrap();
+    assert_eq!((l.state, l.subs, l.subs_active), ("working", 2, 1));
+    // the background subagent finishes: the session is idle
+    append(&sub("bg"), &side(stop(now, "4", "end_turn")));
+    tr.pass(now + 300);
+    tr.procs = vec![procs::Agent { kind: Some(Kind::Claude), pid: 10, cwd: "/nonexistent/u/proj".into(), rss: 1, nprocs: 1, ..procs::Agent::default() }];
+    let l = tr.live(now + 600, 0).into_iter().find(|l| l.session == "sess-a").unwrap();
+    assert_eq!((l.state, l.subs_active), ("idle", 0));
 }
 
 // ---------------------------------------------------------------- OpenCode
@@ -842,7 +896,7 @@ fn link_sessions_to_jobs_and_session_spark() {
         },
     ];
     let mut out = String::new();
-    tr.write_json_with_jobs(&mut out, now, 0, true, &jobs, false);
+    tr.write_json_with_jobs(&mut out, now, 0, true, &jobs, 0);
     let v = json::parse(&out).unwrap();
     let row = &v.get("live").unwrap().as_arr().unwrap()[0];
     let sp = row.get("spark").unwrap().as_arr().unwrap();

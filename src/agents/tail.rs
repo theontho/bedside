@@ -48,10 +48,10 @@ pub struct Tail {
     /// missing at the last discovery
     pub gone: bool,
     /// (time, tokens) of recent events, for tokens per minute (not persisted)
-    pub recent: Vec<(i64, u64)>,
+    pub recent: Vec<(i64, super::parse::Tk)>,
     /// per-minute token totals over the last hour (minute, tokens; kept in
     /// the state file's `S` lines)
-    pub spark: Vec<(i64, u64)>,
+    pub spark: Vec<(i64, super::parse::Tk)>,
     /// hash of the log's start (first line, at most HEAD bytes): a file
     /// replaced by one that starts the same is the same log rewritten (a
     /// sync, an editor), read on from where it was instead of counted again

@@ -213,7 +213,7 @@ impl View {
     pub fn draw(&self, s: &mut Screen, host: &str, connected: bool, tracked: Option<bool>, price: Option<f64>, cur: &str, macos: bool) {
         // a fleet row carries its host's price
         let cost = |r: &Row| match r.price.or(price) {
-            Some(p) => sf!(32, " {}{:.2}", if r.cur.is_empty() { cur } else { &r.cur }, r.e_wh / 1000.0 * p),
+            Some(p) => sf!(32, " {}{:.4}", if r.cur.is_empty() { cur } else { &r.cur }, r.e_wh / 1000.0 * p),
             None => SBuf::new(),
         };
         let w = s.w;

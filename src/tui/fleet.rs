@@ -602,6 +602,14 @@ impl Fleet {
     /// wait of the main loop: while a sub-view is shown it asks each host
     /// that tracks it every 2 s (at once when the sub-view opens) and drops
     /// answers that stopped coming.
+    /// Ask every host for the agents again at the next `set_sub` (a
+    /// setting of the request changed).
+    pub fn ask_sub_now(&mut self) {
+        for h in &mut self.hosts {
+            h.agents.req_ns = 0;
+        }
+    }
+
     pub fn set_sub(&mut self, sub: Sub) {
         if sub != self.sub {
             for h in &mut self.hosts {
@@ -640,7 +648,11 @@ impl Fleet {
             a.req_ns = now;
             let mut b = Vec::with_capacity(16);
             if sub == Sub::Agents {
-                proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | if no_details { proto::AGENTS_NO_DETAILS } else { 0 });
+                proto::encode_agents(
+                    &mut b,
+                    0,
+                    proto::AGENTS_PERIODS | super::btheme::opts().rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 },
+                );
             } else {
                 super::jobsview::encode_request(&mut b);
             }

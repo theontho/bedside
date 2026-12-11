@@ -109,6 +109,7 @@ struct Row {
     tok: f64,
     cost: Option<f64>,
     subs: f64,
+    subs_active: f64,
     spark: Vec<f64>,
     jobs: Vec<String>,
     jobs_cpu_h: f64,
@@ -161,7 +162,7 @@ impl View {
         }
         self.last_req_ns = now;
         let mut b = Vec::new();
-        proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | if privacy() >= 1 { proto::AGENTS_NO_DETAILS } else { 0 });
+        proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | super::btheme::opts().rate_skip | if privacy() >= 1 { proto::AGENTS_NO_DETAILS } else { 0 });
         let _ = cn.send(&b);
     }
 
@@ -285,6 +286,7 @@ impl View {
             tok: o.num_of("tok").unwrap_or(0.0),
             cost: o.num_of("cost"),
             subs: o.num_of("subagents").unwrap_or(0.0),
+            subs_active: o.num_of("subs_active").unwrap_or(0.0),
             spark: o.get("spark").and_then(Value::as_arr).map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default(),
             jobs: o.get("jobs").and_then(Value::as_arr).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
             jobs_cpu_h: o.num_of("jobs_cpu_h").unwrap_or(0.0),
@@ -360,6 +362,8 @@ impl View {
                 } else {
                     sf!(28, "{} {}/m ", zm.mode.name(), count(*hdr_src.last().unwrap_or(&0.0)))
                 }
+            } else if super::btheme::opts().rate_skip != 0 {
+                sf!(28, "{} {}/min ", super::btheme::rate_label_tok(super::btheme::opts().rate_skip), count(*hdr_src.last().unwrap_or(&0.0)))
             } else {
                 sf!(28, "{}/min ", count(*hdr_src.last().unwrap_or(&0.0)))
             };
@@ -455,7 +459,10 @@ impl View {
             }
             s.text(host_w, y, &r.kind, Style::BOLD, kind_w.saturating_sub(1).min(w.saturating_sub(host_w)));
             let mut name = if hide { "-".to_string() } else { r.repo.clone() };
-            if r.subs > 0.0 {
+            // subagents: "+5" in all, "+2/5" while 2 of them work
+            if r.subs_active > 0.0 {
+                let _ = write!(name, " +{}/{}", r.subs_active, r.subs);
+            } else if r.subs > 0.0 {
                 let _ = write!(name, " +{}", r.subs);
             }
             if !hide && !r.title.is_empty() && repo_w > ulen(&name) + 12 {
@@ -565,9 +572,13 @@ impl View {
             }
         }
         let foot = if self.fleet {
-            sf!(160, "a back · q quits · f host view · 1-9 open a host · sort {} (t tok/min c cpu m mem n recent) · d period · ↑↓ scroll", self.sort.name())
+            sf!(
+                160,
+                "a back · q quits · f host view · 1-9 open a host · sort {} (t tok/min c cpu m mem n recent) · d period · i tokens · ↑↓ scroll",
+                self.sort.name()
+            )
         } else {
-            sf!(160, "a back · q quits · {} · +/- zoom · d period · sort {} (t tok/min c cpu m mem n recent)", zm.mode.name(), self.sort.name())
+            sf!(160, "a back · q quits · {} · +/- zoom · d period · i tokens · sort {} (t tok/min c cpu m mem n recent)", zm.mode.name(), self.sort.name())
         };
         s.text(0, foot_y, &foot, Style::DIM, w);
     }
