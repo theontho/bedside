@@ -264,7 +264,7 @@ fn periods_sum_calendar_days_per_kind() {
     let mut tr = Tracker::new(opts(&st));
     tr.pass(now);
     let mut o = String::new();
-    tr.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS);
+    tr.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS, 0);
     let v = json::parse(&o).unwrap();
     let ps = v.get("periods").and_then(json::Value::as_arr).unwrap();
     let names: Vec<&str> = ps.iter().map(|p| p.str_of("name")).collect();
@@ -328,7 +328,7 @@ fn rates_leave_out_the_kinds_asked() {
     tr.pass(now);
     let tok_min = |tr: &mut Tracker, flags: u8| {
         let mut o = String::new();
-        tr.write_json_with_jobs(&mut o, now, 0, false, &[], flags);
+        tr.write_json_with_jobs(&mut o, now, 0, false, &[], flags, 0);
         let v = json::parse(&o).unwrap();
         let live = v.get("live").and_then(json::Value::as_arr).unwrap()[0].num_of("tok_min").unwrap();
         let spark: f64 = v.get("spark").and_then(json::Value::as_arr).unwrap().iter().filter_map(json::Value::as_f64).sum();
@@ -338,6 +338,47 @@ fn rates_leave_out_the_kinds_asked() {
     assert_eq!(tok_min(&mut tr, 0), (1130.0, 1130.0));
     assert_eq!(tok_min(&mut tr, AGENTS_SKIP_CACHED), (130.0, 130.0));
     assert_eq!(tok_min(&mut tr, AGENTS_SKIP_CACHED | AGENTS_SKIP_INPUT), (30.0, 30.0));
+}
+
+/// Days older than the last three go to the days file, written only when
+/// they change; a restart reads both; a custom period comes with the
+/// usual ones, and `oldest` says how far back the rows go.
+#[test]
+fn old_days_have_their_own_file_and_custom_periods_reach_them() {
+    let st = setup();
+    let now = sys::now();
+    let cl = st.home.join(".claude/projects/-nonexistent-u-proj/sess-a.jsonl");
+    append(&cl, &(claude_line(now - 60 * 86400, "1", 30) + &claude_line(now - 10 * 86400, "2", 20) + &claude_line(now, "3", 10)));
+    let mut tr = Tracker::new(opts(&st));
+    tr.o.retention = 365 * 86400;
+    tr.pass(now);
+    tr.save(now);
+    let dir = st.data.join("agents");
+    let state = std::fs::read_to_string(dir.join(STATE_FILE)).unwrap();
+    let days = std::fs::read_to_string(dir.join(DAYS_FILE)).unwrap();
+    assert_eq!((state.matches("\nD\t").count(), days.matches("\nD\t").count()), (1, 2), "{state}\n{days}");
+    // unchanged old days: not written again
+    let t0 = std::fs::metadata(dir.join(DAYS_FILE)).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    tr.save(now + 1);
+    assert_eq!(std::fs::metadata(dir.join(DAYS_FILE)).unwrap().modified().unwrap(), t0);
+    // a restart has all three days
+    let mut tr2 = Tracker::new(opts(&st));
+    tr2.o.retention = 365 * 86400;
+    tr2.load();
+    assert_eq!(tr2.days.len(), 3);
+    let mut o = String::new();
+    tr2.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS, 90);
+    let v = json::parse(&o).unwrap();
+    let ps = v.get("periods").and_then(json::Value::as_arr).unwrap();
+    let p90 = ps.iter().find(|p| p.str_of("name") == "90d").expect("the custom period");
+    let out = p90.get("kinds").and_then(json::Value::as_arr).unwrap()[0].num_of("out");
+    assert_eq!(out, Some(60.0));
+    assert_eq!(v.str_of("oldest"), local_day(now - 60 * 86400));
+    // 7 and 30 are among the usual ones: not twice
+    let mut o = String::new();
+    tr2.write_json_with_jobs(&mut o, now, 0, false, &[], crate::proto::AGENTS_PERIODS, 30);
+    assert_eq!(o.matches("\"30d\"").count(), 1);
 }
 
 #[test]
@@ -896,7 +937,7 @@ fn link_sessions_to_jobs_and_session_spark() {
         },
     ];
     let mut out = String::new();
-    tr.write_json_with_jobs(&mut out, now, 0, true, &jobs, 0);
+    tr.write_json_with_jobs(&mut out, now, 0, true, &jobs, 0, 0);
     let v = json::parse(&out).unwrap();
     let row = &v.get("live").unwrap().as_arr().unwrap()[0];
     let sp = row.get("spark").unwrap().as_arr().unwrap();

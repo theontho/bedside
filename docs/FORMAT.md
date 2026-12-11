@@ -70,6 +70,7 @@ span reaches `now` are never deleted (`src/budget.rs`).
   jobs/YYYY-MM.jsonl         per-job summaries, one JSON object per line
   jobs/live.state            accumulators of running jobs (text)
   agents/state               coding-agent log offsets and per-day totals (text)
+  agents/days                per-day totals older than three days (text)
 ```
 
 Every complete file is written atomically: write `.tmp-<name>`, fsync,
@@ -333,8 +334,13 @@ is rewritten when keys older than 7 days are dropped (at most daily). An
 older version kept the `K` lines in `agents/state`; they are read from
 there and moved.
 
+`D` rows older than the last three days are in `agents/days` (the same
+header and `D` lines): they rarely change, so it is rewritten only when
+they do, not at every save. Rows of a day in both files are read from
+`agents/state`.
+
 Unknown or malformed lines are skipped. `D` rows older than
-`[retention] agents` (default 30 days) are dropped. The file holds paths of
+`[retention] agents` (default 365 days) are dropped. The file holds paths of
 session logs and repositories; it lives in the data directory like
 everything else and is not served except through `g` (README, privacy).
 

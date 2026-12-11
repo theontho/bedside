@@ -1000,6 +1000,9 @@ pub(crate) struct State<'c> {
     help_sel: usize,
     /// the storage page (opened with `S` in the `?` overlay)
     show_storage: bool,
+    /// `D` in the agents or jobs view: typing a custom period in days
+    /// (true: the agents view's, false: the jobs view's)
+    days_prompt: Option<(bool, String)>,
     storage: storageview::View,
     /// Full-screen big-button touch menu (opened by tapping `≡ MENU` on mobile).
     show_menu: bool,
@@ -1151,6 +1154,7 @@ impl<'c> State<'c> {
             show_help: false,
             help_sel: 0,
             show_storage: false,
+            days_prompt: None,
             storage: storageview::View::default(),
             show_menu: false,
             menu_scroll: 0,
@@ -1959,6 +1963,47 @@ impl<'c> State<'c> {
         }
     }
 
+    /// A key while typing a custom period (`D`).
+    fn on_days_key(&mut self, k: u8) {
+        let Some((agents, buf)) = self.days_prompt.as_mut() else { return };
+        let agents = *agents;
+        match k {
+            b'0'..=b'9' if buf.len() < 4 => buf.push(k as char),
+            8 | 127 => {
+                buf.pop();
+            }
+            b'\r' | b'\n' => {
+                let days = buf.parse::<u16>().unwrap_or(0);
+                self.days_prompt = None;
+                if !(1..=btheme::MAX_DAYS).contains(&days) {
+                    self.set_status(format_args!("a period of 1 to {} days", btheme::MAX_DAYS));
+                    return;
+                }
+                if agents {
+                    btheme::update_opts(|o| o.agent_days = days);
+                    self.agents.want_custom();
+                    self.agents.last_req_ns = 0;
+                    if let Some(f) = self.fleet.as_mut() {
+                        f.agents.want_custom();
+                        f.ask_sub_now();
+                    }
+                } else {
+                    btheme::update_opts(|o| o.job_days = days);
+                    self.jobs.want_custom();
+                    self.jobs.last_req_ns = 0;
+                    if let Some(f) = self.fleet.as_mut() {
+                        f.jobs.want_custom();
+                        f.ask_sub_now();
+                    }
+                }
+                self.persist_btop_opts();
+                self.set_status(format_args!("{} over the last {days} days", if agents { "agent totals" } else { "jobs" }));
+            }
+            0x1b => self.days_prompt = None,
+            _ => {}
+        }
+    }
+
     /// The config file the storage page edits: the one this TUI loaded.
     fn storage_cfg_path(&self) -> Option<std::path::PathBuf> {
         self.persist_cfg.clone()
@@ -2043,6 +2088,9 @@ impl<'c> State<'c> {
     }
 
     fn on_esc(&mut self) -> bool {
+        if self.days_prompt.take().is_some() {
+            return true;
+        }
         if self.show_menu {
             self.show_menu = false;
             return true;
@@ -2190,6 +2238,20 @@ impl<'c> State<'c> {
             if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'j' | b'J' | b'a' | b'A' | b'b' | b'B' | b'?' | b'L') {
                 self.show_menu = false;
             }
+            // typing a custom period: digits, backspace, Enter, Esc
+            if self.days_prompt.is_some() {
+                self.on_days_key(k);
+                changed = true;
+                continue;
+            }
+            // D: a custom period of the agents' totals or the jobs' history
+            if k == b'D' && (self.show_agents || self.show_jobs) && !self.show_help && !self.show_storage {
+                let o = btheme::opts();
+                let d = if self.show_agents { o.agent_days } else { o.job_days };
+                self.days_prompt = Some((self.show_agents, if d > 0 { d.to_string() } else { String::new() }));
+                changed = true;
+                continue;
+            }
             // i: which token kinds the agents' rates count (saved like the
             // other options; asked for again at once)
             if self.show_agents && k == b'i' {
@@ -2202,6 +2264,21 @@ impl<'c> State<'c> {
                 self.set_status(format_args!("tokens/min counts: {}", btheme::rate_kinds(btheme::opts().rate_skip).replace(',', ", ")));
                 changed = true;
                 continue;
+            }
+            // d: the jobs view's period (24 h of jobs, totals by label)
+            if self.show_jobs && !self.show_help && !self.show_storage {
+                if !self.show_fleet && self.jobs.on_key(k) {
+                    changed = true;
+                    continue;
+                }
+                if self.show_fleet
+                    && let Some(f) = self.fleet.as_mut()
+                    && f.jobs.on_key(k)
+                {
+                    f.ask_sub_now();
+                    changed = true;
+                    continue;
+                }
             }
             // process box interactive keys (only while shown and not in overlay)
             if self.show_agents && !self.show_fleet && self.agents.on_key(k) {
@@ -3132,6 +3209,17 @@ impl State<'_> {
         if self.draw_view(s) && (self.show_help || self.show_storage) {
             self.draw_overlays(s);
         }
+        if let Some((agents, buf)) = &self.days_prompt
+            && s.h > 1
+        {
+            let y = s.h - 1;
+            for x in 0..s.w {
+                s.put(x, y, ' ', Style::PLAIN);
+            }
+            let what = if *agents { "agent totals" } else { "jobs" };
+            let line = format!("{what} over the last {buf}\u{2588} days · Enter sets · Esc cancels (1-{})", btheme::MAX_DAYS);
+            s.text(0, y, &line, Style::BOLD, s.w);
+        }
         // after every overlay, dock and menu: no cell keeps the terminal's
         // own colours while the theme paints the rest (classic draws plain)
         if self.style == ViewStyle::Btop || self.show_fleet || self.show_menu {
@@ -3204,6 +3292,7 @@ impl State<'_> {
                 let tracked = self.info.get("host").map(|_| self.info.get("jobs") == Some("1"));
                 let macos = self.info.get("os") == Some("macos");
                 let cur = self.info.get("currency").unwrap_or("$");
+                self.jobs.groups_supported = self.info.get("job_groups") == Some("1");
                 self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
                 b'j'
             };
@@ -3861,7 +3950,8 @@ impl App<'_> {
             if self.st.show_jobs
                 && let Some(cn) = self.st.conn.as_mut()
             {
-                self.st.jobs.maybe_request(cn);
+                let groups = self.st.info.get("job_groups") == Some("1");
+                self.st.jobs.maybe_request(cn, groups);
             }
             if self.st.show_agents
                 && let Some(cn) = self.st.conn.as_mut()
@@ -4038,7 +4128,7 @@ impl App<'_> {
                     std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
                 } else if let Some(cn) = st.conn.as_mut() {
                     if st.show_jobs {
-                        st.jobs.maybe_request(cn);
+                        st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"));
                     }
                     if st.show_agents {
                         st.agents.maybe_request(cn);

@@ -611,7 +611,7 @@ impl<'a> Daemon<'a> {
             s += &format!("price_per_kwh={p}\ncurrency={}\n", c.currency);
         }
         s += &format!("baseline_watts={}\npsu_efficiency={}\n", c.baseline_watts, c.psu_efficiency);
-        s += if self.jobs.is_some() { "jobs=1\n" } else { "jobs=0\n" };
+        s += if self.jobs.is_some() { "jobs=1\njob_groups=1\n" } else { "jobs=0\n" };
         s += &format!("procs={}\n", self.procs.keys_text());
         if let Some(a) = &self.agents {
             // the daemon answers `g`; the kinds whose logs exist here
@@ -1126,15 +1126,21 @@ impl<'a> Daemon<'a> {
                 proto::encode_result_compact(out, &res, Some(&raw));
             }
             req::JOBS => {
-                let since = Reader::new(payload).i64le().unwrap_or(0);
+                let mut r = Reader::new(payload);
+                let since = r.i64le().unwrap_or(0);
+                let groups = r.byte().unwrap_or(0) & proto::JOBS_GROUPS != 0;
                 let details = disclose(&self.cfg.agent_details, self.clients[ci].tcp);
-                text_frame(&mut self.text_buf, out, resp::JOBS, |s| match &self.jobs {
+                text_frame(&mut self.text_buf, out, resp::JOBS, |s| match &mut self.jobs {
                     Some(j) => {
                         let links = match self.agents.as_mut() {
                             Some(a) => a.match_jobs(sys::now(), &j.live_links(), details),
                             None => Vec::new(),
                         };
-                        j.write_json_with_agents(s, since, &links);
+                        if groups {
+                            j.write_groups_json(s, since, &links);
+                        } else {
+                            j.write_json_with_agents(s, since, &links);
+                        }
                     }
                     None => s.push_str("{\"live\":[],\"done\":[]}"),
                 });
@@ -1152,10 +1158,11 @@ impl<'a> Daemon<'a> {
                 let mut r = Reader::new(payload);
                 let since = r.i64le().unwrap_or(0);
                 let flags = r.byte().unwrap_or(0);
+                let days = r.u16le().unwrap_or(0);
                 let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].tcp);
                 let jlinks = self.jobs.as_ref().map(|j| j.live_links()).unwrap_or_default();
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
-                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks, flags));
+                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks, flags, days));
             }
             req::SENSORS => {
                 use std::fmt::Write as _;

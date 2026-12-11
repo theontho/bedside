@@ -100,10 +100,55 @@ impl Row {
 
 /// One host's jobs, merged from its answers: running jobs as of the last
 /// answer, and the jobs that ended in the last 24 h (newest first).
+/// Finished jobs of one label over a long period (a `groups` answer).
+#[derive(Default, Clone)]
+struct Group {
+    host: String,
+    price: Option<f64>,
+    cur: String,
+    label: String,
+    jobs: f64,
+    wall: f64,
+    used_core_h: f64,
+    res_core_h: f64,
+    p95: f64,
+    mem_peak: f64,
+    vram_peak: f64,
+    gpu_h: f64,
+    wh: f64,
+}
+
+impl Group {
+    fn from_json(o: &Value) -> Group {
+        let n = |k: &str| o.num_of(k).unwrap_or(0.0);
+        Group {
+            label: o.str_of("label").to_string(),
+            jobs: n("jobs"),
+            wall: n("wall_s"),
+            used_core_h: n("used_core_h"),
+            res_core_h: n("res_core_h"),
+            p95: n("cores_p95_max"),
+            mem_peak: n("mem_peak"),
+            vram_peak: n("vram_peak"),
+            gpu_h: n("gpu_h"),
+            wh: n("wh"),
+            ..Group::default()
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Feed {
     live: Vec<Row>,
     done: Vec<Row>,
+    /// totals by label of the jobs that ended since `groups_from` (a
+    /// `JOBS_GROUPS` answer; `groups_from` 0: none came)
+    groups: Vec<Group>,
+    groups_from: i64,
+    /// labels left out of `groups` (the least energy)
+    groups_more: f64,
+    /// the end of the oldest finished job kept, when later than asked
+    oldest: i64,
     /// an answer came
     have: bool,
     /// the last answer says agent-coord's state.json is missing
@@ -127,6 +172,11 @@ impl Feed {
         }
     }
 
+    /// Whether the totals held are for about the last `days` days.
+    fn groups_for(&self, days: u16, now: i64) -> bool {
+        self.groups_from != 0 && (self.groups_from - (now - days as i64 * DAY)).abs() < DAY / 2
+    }
+
     /// Merge a jobs answer at `now`: running jobs are replaced, ended ones
     /// added (a job already held is kept once), those older than 24 h
     /// dropped. False when the answer does not parse (nothing changes).
@@ -135,6 +185,13 @@ impl Feed {
             return false;
         };
         self.no_agent_coord = matches!(val.get("agent_coord"), Some(Value::Bool(false)));
+        // a `JOBS_GROUPS` answer: the running jobs and the totals by label
+        if let Some(g) = val.get("groups").and_then(Value::as_arr) {
+            self.groups = g.iter().filter(|o| matches!(o, Value::Obj(_))).map(Group::from_json).collect();
+            self.groups_from = val.num_of("from").unwrap_or(1.0) as i64;
+            self.groups_more = val.num_of("groups_more").unwrap_or(0.0);
+            self.oldest = val.num_of("oldest").unwrap_or(0.0) as i64;
+        }
         self.live = rows(val.get("live"), MAX_ROWS);
         self.live.sort_by(|x, y| y.watts.unwrap_or(0.0).total_cmp(&x.watts.unwrap_or(0.0)));
         self.done.extend(rows(val.get("done"), usize::MAX));
@@ -163,6 +220,29 @@ pub struct View {
     fleet: bool,
     /// jobs scrolled past, running ones first (arrows, PgUp/PgDn, wheel)
     pub scroll: ListScroll,
+    /// the period shown (`d`): 24 h of jobs, or totals by label over 7,
+    /// 30 or `job_days` days (`D`)
+    pub period: usize,
+    /// when the totals by label were last asked for
+    pub groups_req_ns: u64,
+    /// a daemon shown keeps totals by label (`job_groups=1`); set before
+    /// drawing
+    pub groups_supported: bool,
+}
+
+/// Seconds between asks for the totals by label (they change slowly; the
+/// daemon caches them as long).
+const GROUPS_EVERY_NS: u64 = 60_000_000_000;
+
+/// The periods `d` cycles through, in days: 1 (each job of the last 24 h),
+/// 7, 30 and the custom one (`job_days`, `D`).
+pub fn periods() -> Vec<u16> {
+    let mut p = vec![1, 7, 30];
+    let c = super::btheme::opts().job_days;
+    if c > 0 && !p.contains(&c) {
+        p.push(c);
+    }
+    p
 }
 
 /// The jobs request: live jobs and those that ended at or after `since`
@@ -181,10 +261,58 @@ fn dur(s: f64) -> SBuf<24> {
     sf!(24, "{}", sys::Dur { s: s.max(0.0) as u64, secs: true, days_from: 86400 })
 }
 
+/// The request for the totals by label of the last `days` days.
+pub fn encode_groups_request(b: &mut Vec<u8>, days: u16, now: i64) {
+    crate::proto::encode_jobs_flags(b, now - days as i64 * DAY, crate::proto::JOBS_GROUPS);
+}
+
+/// Whether to ask a host for its totals by label now: a long period is
+/// shown and they are missing, for another period, or a minute old.
+pub fn groups_due(feed: &Feed, days: u16, req_ns: u64, now_ns: u64) -> bool {
+    if days <= 1 {
+        return false;
+    }
+    let since = now_ns.saturating_sub(req_ns);
+    req_ns == 0 || since >= GROUPS_EVERY_NS || (!feed.groups_for(days, sys::now()) && since >= 2_000_000_000)
+}
+
 impl View {
-    /// Ask for the jobs list at most every 2 s.
-    pub fn maybe_request(&mut self, cn: &mut Conn) {
+    /// The period shown, in days (1: each job of the last 24 h).
+    pub fn days(&self) -> u16 {
+        let p = periods();
+        p[self.period.min(p.len() - 1)]
+    }
+
+    /// `d`: the next period.
+    pub fn on_key(&mut self, k: u8) -> bool {
+        if k != b'd' {
+            return false;
+        }
+        self.period = (self.period + 1) % periods().len();
+        self.groups_req_ns = 0;
+        self.scroll = ListScroll::default();
+        true
+    }
+
+    /// Show the custom period (`job_days`, just set).
+    pub fn want_custom(&mut self) {
+        let c = super::btheme::opts().job_days;
+        self.period = periods().iter().position(|&d| d == c).unwrap_or(0);
+        self.groups_req_ns = 0;
+        self.scroll = ListScroll::default();
+    }
+
+    /// Ask for the jobs list at most every 2 s, and for the totals by label
+    /// of a long period when due (`groups`: the daemon has them,
+    /// `job_groups=1` in its info).
+    pub fn maybe_request(&mut self, cn: &mut Conn, groups: bool) {
         let now = sys::mono_ns();
+        if groups && groups_due(&self.feed, self.days(), self.groups_req_ns, now) {
+            self.groups_req_ns = now;
+            let mut b = Vec::with_capacity(16);
+            encode_groups_request(&mut b, self.days(), sys::now());
+            let _ = cn.send(&b);
+        }
         if self.last_req_ns != 0 && now - self.last_req_ns < 2_000_000_000 {
             return;
         }
@@ -214,6 +342,7 @@ impl View {
         self.feed = Feed::default();
         self.cached_at = 0;
         self.last_req_ns = 0;
+        self.groups_req_ns = 0;
         self.scroll = ListScroll::default();
     }
 
@@ -222,9 +351,14 @@ impl View {
     pub fn set_fleet(&mut self, hosts: &[(String, &Feed)], prices: &[(Option<f64>, String)]) {
         self.fleet = true;
         self.cached_at = 0;
+        let days = self.days();
         let f = &mut self.feed;
         f.live.clear();
         f.done.clear();
+        f.groups.clear();
+        f.groups_from = 0;
+        f.groups_more = 0.0;
+        f.oldest = 0;
         f.have = false;
         // "no agent-coord" only when no host has it
         f.no_agent_coord = true;
@@ -238,6 +372,12 @@ impl View {
             for (list, from) in [(&mut f.live, &feed.live), (&mut f.done, &feed.done)] {
                 list.extend(from.iter().map(|r| Row { host: host.clone(), price, cur: cur.clone(), ..r.clone() }));
             }
+            if feed.groups_for(days, sys::now()) {
+                f.groups.extend(feed.groups.iter().map(|g| Group { host: host.clone(), price, cur: cur.clone(), ..g.clone() }));
+                f.groups_from = feed.groups_from;
+                f.groups_more += feed.groups_more;
+                f.oldest = f.oldest.max(feed.oldest);
+            }
         }
         f.no_agent_coord &= f.have;
         // most recent first; busiest first
@@ -245,6 +385,8 @@ impl View {
         f.live.sort_by(|x, y| y.watts.unwrap_or(0.0).total_cmp(&x.watts.unwrap_or(0.0)));
         f.live.truncate(MAX_FLEET_ROWS);
         f.done.truncate(MAX_FLEET_ROWS);
+        f.groups.sort_by(|x, y| y.wh.total_cmp(&x.wh).then(y.jobs.total_cmp(&x.jobs)));
+        f.groups.truncate(MAX_FLEET_ROWS);
     }
 
     /// `tracked`: None while the host's info is unknown, Some(false) when its
@@ -280,9 +422,20 @@ impl View {
             s.text(0, y + 1, "loading…", Style::DIM, w);
             return;
         }
+        // a long period: totals by label in place of each finished job
+        let days = self.days();
+        let long = days > 1;
+        let groups_ok = long && (self.fleet || self.feed.groups_for(days, sys::now()));
+        let second = if !long {
+            self.feed.done.len()
+        } else if groups_ok {
+            self.feed.groups.len()
+        } else {
+            0
+        };
         // running jobs take two lines, ended ones one: room for about this
         // many jobs below the two rules and above the footer
-        let items = self.feed.live.len() + self.feed.done.len();
+        let items = self.feed.live.len() + second;
         let room = {
             let lines = s.h.saturating_sub(4);
             let live_lines = 2 * self.feed.live.len();
@@ -355,12 +508,15 @@ impl View {
             }
             y += 1;
         }
+        if long {
+            self.draw_groups(s, &mut y, skip_done, &mut shown, name_w, groups_ok, price, cur);
+        }
         // finished jobs: one line each
-        if y + 2 < s.h {
+        if !long && y + 2 < s.h {
             super::section_rule(s, y, &sf!(32, " ended in 24h: {} ", self.feed.done.len()));
             y += 1;
         }
-        for r in self.feed.done.iter().skip(skip_done) {
+        for r in self.feed.done.iter().skip(skip_done).take(if long { 0 } else { usize::MAX }) {
             if y + 1 >= s.h {
                 break;
             }
@@ -391,13 +547,79 @@ impl View {
             s.text(w - ulen(&more) - 2, 1, &more, Style::BOLD, ulen(&more));
         }
         let foot = if self.fleet {
-            "j back · q quits · f host view · 1-9 open a host · cores used/reserved · ↑↓ scroll"
+            "j back · q quits · f host view · 1-9 open a host · d period · D days · ↑↓ scroll"
         } else if macos {
-            "j back · q quits · cores used/reserved · energy measured per process · pressure, GPU n/a"
+            "j back · q quits · d period · D days · cores used/reserved · energy measured per process"
         } else {
-            "j back · q quits · cores used/reserved · energy apportioned by CPU share and GPU SM"
+            "j back · q quits · d period · D days · cores used/reserved · energy by CPU share and GPU SM"
         };
         s.text(0, s.h - 1, foot, Style::DIM, w);
+    }
+}
+
+impl View {
+    /// The totals by label of a long period: a rule with the period's sums,
+    /// then one line per label (the most energy first).
+    #[allow(clippy::too_many_arguments)]
+    fn draw_groups(&self, s: &mut Screen, y: &mut usize, skip: usize, shown: &mut usize, name_w: usize, ok: bool, price: Option<f64>, cur: &str) {
+        let w = s.w;
+        if *y + 2 >= s.h {
+            return;
+        }
+        let days = self.days();
+        let gs = &self.feed.groups;
+        let jobs: f64 = gs.iter().map(|g| g.jobs).sum();
+        let wh: f64 = gs.iter().map(|g| g.wh).sum();
+        let mut title = format!(" last {days} days: {jobs:.0} jobs · {wh:.1}Wh ");
+        if self.feed.oldest > 0 {
+            let tm = sys::local_tm(self.feed.oldest);
+            title = format!(" last {days} days: {jobs:.0} jobs · {wh:.1}Wh · kept from {:04}-{:02}-{:02} ", tm.year, tm.mon, tm.mday);
+        }
+        super::section_rule(s, *y, &title);
+        *y += 1;
+        if !ok {
+            let msg = if self.groups_supported { "loading…" } else { "this host's daemon has no totals by label: update bedside there" };
+            s.text(0, *y, msg, Style::DIM, w);
+            *y += 1;
+            return;
+        }
+        if gs.is_empty() {
+            s.text(0, *y, "no jobs ended in this period", Style::DIM, w);
+            *y += 1;
+        }
+        for g in gs.iter().skip(skip) {
+            if *y + 1 >= s.h {
+                break;
+            }
+            *shown += 1;
+            s.text(0, *y, if g.label.is_empty() { "-" } else { &g.label }, Style::PLAIN, name_w);
+            let host = if g.host.is_empty() { sf!(24, "") } else { sf!(24, "{} ", super::cut(&g.host, 16)) };
+            let gpu = if g.gpu_h > 0.0 || g.vram_peak > 0.0 { sf!(48, "  GPU {:.1}h {}", g.gpu_h, human(g.vram_peak, "")) } else { sf!(48, "") };
+            let cost = match g.price.or(price) {
+                Some(p) => sf!(32, " {}{:.4}", if g.cur.is_empty() { cur } else { &g.cur }, g.wh / 1000.0 * p),
+                None => SBuf::new(),
+            };
+            let line = sf!(
+                256,
+                "{}{:>4} jobs {:>7} core-h {:.1}/{:.1} p95 {:.1}  pk {}{}  {:.1}Wh{}",
+                host,
+                g.jobs,
+                &*dur(g.wall),
+                g.used_core_h,
+                g.res_core_h,
+                g.p95,
+                human(g.mem_peak, ""),
+                gpu,
+                g.wh,
+                cost
+            );
+            s.text(name_w + 1, *y, &line, Style::DIM, w.saturating_sub(name_w + 1));
+            *y += 1;
+        }
+        if self.feed.groups_more > 0.0 && *y + 1 < s.h {
+            s.text(0, *y, &sf!(64, "and {:.0} more labels", self.feed.groups_more), Style::DIM, w);
+            *y += 1;
+        }
     }
 }
 
@@ -439,6 +661,53 @@ mod tests {
         assert!(row(5).contains("CPU  3.50/4.0"), "{}", row(5));
         assert!(row(6).contains(" ended in 24h: 2 "));
         assert!(row(11).starts_with("j back"));
+    }
+
+    /// `d` moves to totals by label over 7 days; an answer for another
+    /// window is not shown; the fleet tags and prices each host's labels.
+    #[test]
+    fn long_periods_show_totals_by_label() {
+        let now = sys::now();
+        let ans = |from: i64| {
+            format!(
+                r#"{{"live":[],"from":{from},"groups":[{{"label":"train","jobs":3,"wall_s":7200,"used_core_h":1.5,"res_core_h":8,"cores_p95_max":4,"mem_peak":2147483648,"vram_peak":1073741824,"gpu_h":1.25,"wh":500}},
+                   {{"label":"build","jobs":12,"wall_s":600,"used_core_h":0.5,"res_core_h":1,"cores_p95_max":2,"mem_peak":1048576,"vram_peak":0,"gpu_h":0,"wh":2}}],"groups_more":1,"agent_coord":true}}"#
+            )
+        };
+        let mut v = View::default();
+        v.on_jobs(b"{\"live\":[],\"done\":[],\"agent_coord\":true}");
+        assert_eq!(v.days(), 1);
+        assert!(v.on_key(b'd'));
+        assert_eq!(v.days(), 7);
+        assert!(groups_due(&v.feed, 7, 0, 1));
+        let draw = |v: &View| {
+            let mut s = Screen::default();
+            s.resize(140, 14);
+            v.draw(&mut s, "box", true, Some(true), Some(0.5), "$", false);
+            (0..s.h).map(|y| s.back[y * 140..(y + 1) * 140].iter().map(|c| c.ch).collect::<String>() + "\n").collect::<String>()
+        };
+        v.groups_supported = true;
+        // the totals of a 30-day window are not the 7 days shown
+        v.on_jobs(ans(now - 30 * DAY).as_bytes());
+        assert!(draw(&v).contains("loading…"));
+        v.on_jobs(ans(now - 7 * DAY).as_bytes());
+        let all = draw(&v);
+        assert!(all.contains(" last 7 days: 15 jobs · 502.0Wh "), "{all}");
+        assert!(all.contains("train") && all.contains("GPU 1.2h 1.0G") && all.contains("$0.2500"), "{all}");
+        assert!(all.contains("and 1 more labels"), "{all}");
+        assert!(!groups_due(&v.feed, 7, sys::mono_ns(), sys::mono_ns() + 1), "fresh");
+        // a daemon without totals by label says so
+        let mut old = View { period: 1, ..View::default() };
+        old.on_jobs(b"{\"live\":[],\"done\":[],\"agent_coord\":true}");
+        assert!(draw(&old).contains("no totals by label"));
+        // fleet: each host's labels, tagged and priced
+        let (mut a, mut b) = (Feed::default(), Feed::default());
+        a.merge(ans(now - 7 * DAY).as_bytes(), now);
+        b.merge(ans(now - 7 * DAY).as_bytes(), now);
+        let mut f = View { period: 1, ..View::default() };
+        f.set_fleet(&[("mac".into(), &a), ("gpu-box".into(), &b)], &[(Some(0.5), "$".into()), (Some(0.2), "€".into())]);
+        let all = draw(&f);
+        assert!(all.contains("gpu-box") && all.contains("€0.1000") && all.contains(" 30 jobs "), "{all}");
     }
 
     #[test]

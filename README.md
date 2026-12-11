@@ -432,7 +432,9 @@ in a loop:
   with a fresh count of the agents' logs; `--apply` (daemon stopped)
   rewrites them from the logs, filling hours the daemon missed and dropping
   what a tracker bug counted. Rewritten chunks are copied to
-  `<data>/backfill-backup-<time>/` first.
+  `<data>/backfill-backup-<time>/` first. It also adds the per-day totals
+  of days before the oldest one kept, from the logs still on disk;
+  `--since 400d --days-only` does only that (no token series).
 
 Add `--host NAME` to ask another machine's daemon. Running the daemon is
 opt-in (`bedside service enable`); do not enable or disable it, change its
@@ -451,8 +453,8 @@ TUI keys:
 | `L` / `g` | back to live |
 | `b` | switch between the btop-style and the classic view |
 | `s` | one scale for download and upload (btop view) |
-| `j` | jobs view (in the fleet view: every host's jobs, tagged with their host) |
-| `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days; `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
+| `j` | jobs view (in it, `d` switches between each job of the last 24 h and totals by label over 7 or 30 days or the last `D` days, typed in (`job_days` in `[btop]`): jobs, wall time, core-hours used/reserved, p95 cores, peak memory, GPU hours and VRAM peak, energy and cost; in the fleet view: every host's jobs, tagged with their host) |
+| `a` | agents view: sessions with input, cached input, output and total tokens (in it, `t` `c` `m` `n` sort by tokens/min, CPU, memory, most recent; `d` shows the totals of today, yesterday, the last 7 or 30 days, or the last `D` days (typed in, 1-3650; `agent_days` in `[btop]`, saved); `i` picks the token kinds tokens/min and the graphs count: all, input+output, output, ... (`agent_rate` in `[btop]`, saved); a session's subagents show as `+5`, or `+2/5` while 2 of them work; in the fleet view: every host's sessions with a host column, the totals summed) |
 | `f` | fleet view (from the jobs or agents view: the same view for every host) |
 | `p` | privacy level for screenshots |
 | `r` | reconnect now |
@@ -685,7 +687,7 @@ raw = 30
 1m = 730
 15m = 3650
 jobs = 180                    # per-job series and summaries (jobs/)
-agents = 30                   # how far back a first start reads agent logs; per-day rows kept
+agents = 365                  # how far back a first start reads agent logs; per-day rows kept
 
 [budget]                      # size limits on top of the retention; unset = unlimited
 raw = "500M"                  # 500M, 2G, 800k (binary units); a bare number is MB
