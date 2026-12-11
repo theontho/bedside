@@ -319,6 +319,38 @@ fn grok_sessions_count_each_turn_once_with_state_and_cwd() {
     assert_eq!(super::percent_decode("%2Fa%20b%zz"), "/a b%zz");
 }
 
+/// A Copilot session's background subagents (in its own log) count as
+/// working subagents of the session until they finish.
+#[test]
+fn copilot_background_subagents_are_listed_as_working() {
+    let st = setup();
+    let now = sys::now();
+    let ev = st.home.join(".copilot/session-state/c-sess/events.jsonl");
+    append(
+        &ev,
+        &format!(
+            "{{\"type\":\"session.start\",\"data\":{{\"sessionId\":\"c-sess\",\"context\":{{\"cwd\":\"/nonexistent/cp\"}}}},\"timestamp\":\"{}\"}}\n",
+            iso(now - 60)
+        ),
+    );
+    append(&ev, "{\"type\":\"subagent.started\",\"data\":{\"toolCallId\":\"call_1\"},\"agentId\":\"a1\"}\n");
+    append(&ev, "{\"type\":\"subagent.started\",\"data\":{\"toolCallId\":\"call_2\"},\"agentId\":\"a2\"}\n");
+    append(&ev, "{\"type\":\"subagent.completed\",\"data\":{\"toolCallId\":\"call_1\"},\"agentId\":\"a1\"}\n");
+    let mut tr = Tracker::new(opts(&st));
+    tr.pass(now);
+    let row = |tr: &mut Tracker| {
+        let mut o = String::new();
+        tr.write_json(&mut o, now, now - 86400, true);
+        let v = json::parse(&o).unwrap();
+        let l = v.get("live").and_then(json::Value::as_arr).unwrap().iter().find(|l| l.str_of("kind") == "copilot").cloned().unwrap();
+        (l.num_of("subagents"), l.num_of("subs_active"))
+    };
+    assert_eq!(row(&mut tr), (Some(1.0), Some(1.0)));
+    append(&ev, "{\"type\":\"subagent.failed\",\"data\":{\"toolCallId\":\"call_2\"},\"agentId\":\"a2\"}\n");
+    tr.pass(now + 5);
+    assert_eq!(row(&mut tr), (Some(0.0), Some(0.0)));
+}
+
 /// The rates count the token kinds the request asks for; an older
 /// client's request (no skip bits) counts them all.
 #[test]
@@ -664,6 +696,10 @@ fn opencode_messages_sessions_and_restart() {
     assert!((t.u.cost.unwrap() - 0.012).abs() < 1e-9, "{:?}", t.u.cost);
     assert_eq!(oc::day_rows(&tr).len(), 1);
     assert_eq!(tr.kinds_present(), [Kind::OpenCode]);
+    let open = |tr: &Tracker, s: &str| tr.files.iter().find(|f| f.path.to_string_lossy().ends_with(&format!("#{s}"))).unwrap().ctx.turn_open;
+    // ses-a's newest message is the user's (and a response streams): its
+    // turn is open; the subagent's last response ended
+    assert_eq!((open(&tr, "ses-a"), open(&tr, "ses-b")), (true, false));
 
     let mut reg = Registry::new();
     let mut s = Sample::new();
@@ -697,6 +733,7 @@ fn opencode_messages_sessions_and_restart() {
     tr.settle(now + 5);
     let t = oc::total(&tr);
     assert_eq!((t.reqs, t.u.inp, t.u.out), (4, 114, 31));
+    assert!(!open(&tr, "ses-a"), "the newest message is a completed response that called no tool");
     s.reset(reg.count(), now + 5);
     tr.tick(now + 5, &mut reg, &mut s);
     assert!(value(&reg, &s, "tok.opencode.out").unwrap() > 0.0);
@@ -807,6 +844,74 @@ fn opencode_schema_drift() {
     let (_st, tr) = case("CREATE TABLE conversation (id text, body text);\nINSERT INTO conversation VALUES ('x', 'made-up');\n");
     assert_eq!(oc::total(&tr).reqs, 0);
     assert_eq!(tr.oc[0].queries, 1);
+}
+
+/// A session's turn is open while its newest message is a prompt not
+/// answered yet, a response still running or one that called tools; a
+/// response that ended (or failed) and 2.x's `idle` close it. Message
+/// shapes from OpenCode 2.x and 1.x databases, with made-up ids and text.
+#[test]
+fn opencode_turns() {
+    if oc::sqlite3().is_none() {
+        return;
+    }
+    let now = sys::now();
+    let ms = now * 1000;
+    for v2 in [true, false] {
+        let st = setup();
+        let db = oc::db_path(&st);
+        let mut tr = Tracker::new(opts(&st));
+        if v2 {
+            oc::run(&db, &(oc::V2.to_string() + &oc::session("ses-t", None, "/nonexistent/oc/turns", ms - 60_000)));
+        } else {
+            oc::run(
+                &db,
+                &format!(
+                    "CREATE TABLE session (id text PRIMARY KEY, project_id text, parent_id text, directory text NOT NULL, title text NOT NULL, time_created integer, time_updated integer);
+                     CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL, time_created integer NOT NULL, time_updated integer NOT NULL, data text NOT NULL);
+                     INSERT INTO session VALUES ('ses-t', 'p', NULL, '/nonexistent/oc/turns', 'Made-up', {ms}, {ms});\n"
+                ),
+            );
+        }
+        let steps: &[(&str, &str, bool)] = &[
+            ("user", r#"{"time":{"created":T}}"#, true),
+            ("assistant", r#"{"agent":"build","content":[{"type":"tool"}],"finish":"tool-calls","time":{"created":T,"completed":T}}"#, true),
+            // its tools run (OpenCode completes the message after them)
+            ("assistant", r#"{"agent":"build","content":[{"type":"tool"}],"time":{"created":T}}"#, true),
+            ("assistant", r#"{"agent":"build","content":[{"type":"text"}],"finish":"stop","time":{"created":T,"completed":T}}"#, false),
+            ("idle", r#"{"time":{"created":T},"outcome":"succeeded"}"#, false),
+            ("synthetic", r#"{"text":"made-up","time":{"created":T}}"#, true),
+            ("system", r#"{"time":{"created":T}}"#, true),
+            ("assistant", r#"{"agent":"build","content":[],"error":{"name":"MessageAbortedError"},"time":{"created":T,"completed":T}}"#, false),
+        ];
+        let mut n = 0;
+        for (i, (ty, data, open)) in steps.iter().enumerate() {
+            if !v2 && !matches!(*ty, "user" | "assistant") {
+                continue;
+            }
+            n += 1;
+            let t = ms - 50_000 + i as i64 * 1000;
+            let data = data.replace('T', &t.to_string());
+            let sql = if v2 {
+                format!(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m{i}', 'ses-t', '{ty}', {i}, {t}, {t}, '{data}');\n"
+                )
+            } else {
+                let data = data.replacen('{', &format!("{{\"role\":\"{ty}\","), 1);
+                format!("INSERT INTO message VALUES ('m{i}', 'ses-t', {t}, {t}, '{data}');\n")
+            };
+            oc::run(&db, &sql);
+            tr.pass(now + n * 5);
+            tr.settle(now + n * 5);
+            assert_eq!(tr.oc[0].errors, 0, "{}", tr.oc[0].last_err);
+            // a session is listed once it has a response
+            let Some(f) = tr.files.iter().find(|f| f.kind == Some(Kind::OpenCode)) else {
+                assert_eq!(i, 0);
+                continue;
+            };
+            assert_eq!(f.ctx.turn_open, *open, "v2 {v2}, after {ty} {data}");
+        }
+    }
 }
 
 /// A locked database (a writer holding an exclusive lock in rollback-journal

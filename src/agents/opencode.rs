@@ -99,6 +99,8 @@ pub struct Active {
     pub cwd: String,
     pub title: String,
     pub updated_ms: i64,
+    /// its newest message leaves the turn open (see `query_sql`)
+    pub open: bool,
 }
 
 #[derive(Default, Debug)]
@@ -254,10 +256,28 @@ pub fn query_sql(s: &Schema, lo: i64, after: Option<&(i64, String)>, active_lo: 
         Some((t, id)) => format!("({c} > {t} OR ({c} = {t} AND m.id > '{}'))", id.replace('\'', "''")),
         None => format!("{c} >= {lo}"),
     };
+    // whether the session's newest message leaves its turn open: a prompt
+    // (`user`, or 2.x's `synthetic` continuation) not answered yet, or a
+    // response still running (no completion time: it streams or its tools
+    // run) or that called tools (the next step follows); 2.x ends the
+    // loop with an `idle` message. Other 2.x types (system, compaction,
+    // model switch) are passed over.
+    let open = {
+        let y = |p: &str| format!("json_extract(l.d,'$.{p}')");
+        let assistant = format!("({} IS NULL AND ({} IS NULL OR {} = 'tool-calls'))", y("error"), y("time.completed"), y("finish"));
+        let (kind, only) = if s.typed { ("l.type".to_string(), "AND type IN ('user','synthetic','assistant','idle')") } else { (y("role"), "") };
+        format!(
+            "(SELECT CASE {kind} WHEN 'assistant' THEN {assistant} WHEN 'idle' THEN 0 ELSE 1 END FROM \
+             (SELECT {}, CASE WHEN json_valid(data) THEN data ELSE '{{}}' END AS d FROM \"{}\" WHERE session_id = m.session_id {only} \
+             ORDER BY time_created DESC, id DESC LIMIT 1) l)",
+            if s.typed { "type" } else { "NULL AS type" },
+            s.msg
+        )
+    };
     format!(
         "{} SELECT 'M', m.id, m.session_id, {}, {}, {}, CAST({} AS INTEGER), {}, {}, {}, {}, {}, {}, {} FROM m {join} \
          WHERE {from} {role} ORDER BY 7, 2 LIMIT {BATCH};\n\
-         {} SELECT 'A', m.session_id, {}, {}, {}, max(m.u) FROM m {join} WHERE 1 {role} GROUP BY m.session_id;",
+         {} SELECT 'A', m.session_id, {}, {}, {}, max(m.u), {open} FROM m {join} WHERE 1 {role} GROUP BY m.session_id;",
         cte("", &format!("AND time_updated >= {updated_lo}")),
         scol(s.parent, "parent_id"),
         clean(&format!("coalesce({}, {dir})", x("path.cwd"))),
@@ -328,12 +348,13 @@ pub fn parse_rows(rows: &[Vec<String>]) -> Found {
                     usage: u,
                 });
             }
-            Some("A") if r.len() == 6 => f.active.push(Active {
+            Some("A") if r.len() == 7 => f.active.push(Active {
                 session: short(&r[1], 200),
                 parent: short(&r[2], 200),
                 cwd: short(&r[3], 1024),
                 title: short(&r[4], 200),
                 updated_ms: int(&r[5]),
+                open: r[6] == "1",
             }),
             _ => {}
         }
@@ -554,14 +575,14 @@ mod tests {
     #[test]
     fn rows_schema_and_uri() {
         let out =
-            b"M\x1fm1\x1fs1\x1f\x1f/p\x1ft\x1f1000\x1fclaude-haiku-5-5\x1f10\x1f20\x1f5\x1f100\x1f0\x1f\x1eA\x1fs1\x1f\x1f/p\x1ft\x1f2000\x1eM\x1fshort\x1e\n";
+            b"M\x1fm1\x1fs1\x1f\x1f/p\x1ft\x1f1000\x1fclaude-haiku-5-5\x1f10\x1f20\x1f5\x1f100\x1f0\x1f\x1eA\x1fs1\x1f\x1f/p\x1ft\x1f2000\x1f1\x1eM\x1fshort\x1e\n";
         let f = parse_rows(&split_rows(out));
         assert_eq!(f.msgs.len(), 1, "a row of another shape is skipped");
         let u = f.msgs[0].usage;
         // output includes reasoning; no recorded cost: the price table's
         assert_eq!((u.inp, u.out, u.reason, u.cache_r), (10, 25, 5, 100));
         assert!(u.cost.is_some_and(|c| c > 0.0));
-        assert_eq!(f.active, [Active { session: "s1".into(), cwd: "/p".into(), title: "t".into(), updated_ms: 2000, ..Active::default() }]);
+        assert_eq!(f.active, [Active { session: "s1".into(), cwd: "/p".into(), title: "t".into(), updated_ms: 2000, open: true, ..Active::default() }]);
 
         let probe = [
             row(&["session_message", "id"]),
