@@ -8,10 +8,11 @@
 # built in one Docker container here (Debian bookworm, glibc 2.36, so they
 # run on any distribution with glibc 2.36 or newer); a macOS host other than
 # this one is built for on this Mac. Each host gets ~/.local/bin/bedside (and
-# bedside-rapl on Linux) and its user service restarted. A bedside-rapl that
-# had cap_dac_read_search gets it back (the capability belongs to the file):
+# bedside-rapl on Linux) and its user service restarted. An unchanged
+# bedside-rapl is left in place, keeping its cap_dac_read_search (the
+# capability belongs to the file); a changed one that had it gets it back
 # through `sudo -n` or an active sudo-session there, else the command to run
-# is printed.
+# is printed. On macOS an installed root helper is restarted the same way.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 build=1
@@ -20,7 +21,7 @@ if [ "${1:-}" = --no-build ]; then
   shift
 fi
 case ${1:-} in
-  ''|-h|--help) sed -n '2,15p' "$0"; exit 2 ;;
+  ''|-h|--help) sed -n '2,16p' "$0"; exit 2 ;;
 esac
 
 image=bedside-build:bookworm
@@ -71,6 +72,15 @@ for h in "$@"; do
   ssh -o BatchMode=yes "$h" sh -s <<'EOF'
 set -eu
 cd ~/.local/bin
+# root without a password prompt: sudo -n, or an active sudo-session
+as_root() {
+  sudo -n "$@" 2> /dev/null && return 0
+  command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 && sudo-session run -- "$@"
+}
+# an unchanged helper keeps its file, and with it its capability
+if [ -f bedside-rapl.new ] && [ -e bedside-rapl ] && cmp -s bedside-rapl.new bedside-rapl; then
+  rm -f bedside-rapl.new
+fi
 cap=
 if [ -f bedside-rapl.new ] && [ -e bedside-rapl ] && command -v getcap > /dev/null && getcap bedside-rapl | grep -q cap_dac_read_search; then
   cap=1
@@ -80,15 +90,22 @@ for f in bedside bedside-rapl; do
 done
 if [ -n "$cap" ]; then
   set_cap="setcap cap_dac_read_search=ep $HOME/.local/bin/bedside-rapl"
-  if sudo -n $set_cap 2> /dev/null; then
+  if as_root $set_cap; then
     echo "  bedside-rapl: capability restored"
-  elif command -v sudo-session > /dev/null && sudo-session status > /dev/null 2>&1 && sudo-session run -- $set_cap; then
-    echo "  bedside-rapl: capability restored (sudo-session)"
   else
-    echo "  bedside-rapl: run 'sudo $set_cap' there for CPU power"
+    # the daemon starts the helper once, so it needs a restart after this
+    echo "  bedside-rapl: for CPU power run there: sudo $set_cap && systemctl --user restart bedside"
   fi
 fi
 ./bedside service enable > /dev/null
+helper=/Library/LaunchDaemons/com.theontho.bedside-helper.plist
+if [ -f "$helper" ]; then
+  if as_root launchctl kickstart -k system/com.theontho.bedside-helper > /dev/null; then
+    echo "  root helper restarted"
+  else
+    echo "  root helper still runs the old binary: sudo launchctl kickstart -k system/com.theontho.bedside-helper"
+  fi
+fi
 sleep 2
 echo "  $(./bedside --version) · $(./bedside status 2> /dev/null | grep -E '^  (rapl|note.rapl)=' | sed 's/^ *//' | head -1)"
 EOF
