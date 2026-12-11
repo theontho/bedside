@@ -39,35 +39,35 @@ impl<'c> State<'c> {
 
     pub(super) fn toggle_help_opt(&mut self) {
         match self.help_sel {
-            0 => btheme::update_opts(|o| o.graph_symbol = o.graph_symbol.next()),
-            1 => btheme::update_opts(|o| o.low_color = !o.low_color),
-            2 => btheme::update_opts(|o| o.temp_scale = o.temp_scale.next()),
-            3 => btheme::update_opts(|o| o.base_10_sizes = !o.base_10_sizes),
-            4 => btheme::update_opts(|o| o.rounded = !o.rounded),
-            5 => btheme::update_opts(|o| o.background = !o.background),
-            6 => btheme::update_opts(|o| o.cpu_upper = o.cpu_upper.next()),
-            7 => btheme::update_opts(|o| o.cpu_lower = o.cpu_lower.next()),
-            8 => btheme::update_opts(|o| o.single_graph = !o.single_graph),
+            0 => self.look.update_opts(|o| o.graph_symbol = o.graph_symbol.next()),
+            1 => self.look.update_opts(|o| o.low_color = !o.low_color),
+            2 => self.look.update_opts(|o| o.temp_scale = o.temp_scale.next()),
+            3 => self.look.update_opts(|o| o.base_10_sizes = !o.base_10_sizes),
+            4 => self.look.update_opts(|o| o.rounded = !o.rounded),
+            5 => self.look.update_opts(|o| o.background = !o.background),
+            6 => self.look.update_opts(|o| o.cpu_upper = o.cpu_upper.next()),
+            7 => self.look.update_opts(|o| o.cpu_lower = o.cpu_lower.next()),
+            8 => self.look.update_opts(|o| o.single_graph = !o.single_graph),
             9 => {
                 self.disk_io_mode = !self.disk_io_mode;
                 let on = self.disk_io_mode;
-                btheme::update_opts(|o| o.io_mode = on);
+                self.look.update_opts(|o| o.io_mode = on);
             }
-            10 => btheme::update_opts(|o| o.vim_keys = !o.vim_keys),
-            11 => btheme::update_opts(|o| o.update_ms = btheme::next_update_ms(o.update_ms)),
+            10 => self.look.update_opts(|o| o.vim_keys = !o.vim_keys),
+            11 => self.look.update_opts(|o| o.update_ms = btheme::next_update_ms(o.update_ms)),
             // picking a palette stops following btop's: the palette and the
             // flag are saved as they are after the switch
             12 => {
-                btheme::next_preset();
+                self.look.next_preset();
                 self.sync_btop_opts();
             }
-            13 => btheme::update_opts(|o| o.proc_per_core = !o.proc_per_core),
+            13 => self.look.update_opts(|o| o.proc_per_core = !o.proc_per_core),
             14 => {
-                btheme::set_follow(!btheme::following());
+                self.look.set_follow(!self.look.following());
                 self.sync_btop_opts();
             }
             15 => {
-                btheme::update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
+                self.look.update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
                 self.agents.last_req_ns = 0;
             }
             _ => return,
@@ -78,30 +78,30 @@ impl<'c> State<'c> {
     /// The options `State` keeps its own copy of, after the options were
     /// reloaded (following btop turned on or off, btop.conf edited).
     pub(super) fn sync_btop_opts(&mut self) {
-        let o = btheme::opts();
+        let o = *self.look.opts();
         self.net_sync = o.net_sync;
         self.disk_io_mode = o.io_mode;
-        self.net_iface = btheme::with_text(|t| (!t.net_iface.is_empty()).then(|| t.net_iface.clone()));
+        self.net_iface = Some(self.look.text().net_iface.clone()).filter(|i| !i.is_empty());
         self.layout.valid = false;
     }
 
     /// `C`: process CPU% of one core (can exceed 100) or of the whole machine.
     pub(super) fn toggle_proc_per_core(&mut self) {
-        btheme::update_opts(|o| o.proc_per_core = !o.proc_per_core);
+        self.look.update_opts(|o| o.proc_per_core = !o.proc_per_core);
         self.persist_btop_opts();
-        self.set_status(format_args!("process CPU%: {}", if btheme::opts().proc_per_core { "of one core" } else { "of all cores" }));
+        self.set_status(format_args!("process CPU%: {}", if self.look.opts().proc_per_core { "of one core" } else { "of all cores" }));
     }
 
     pub(super) fn persist_btop_opts(&mut self) {
         let Some(dst) = self.persist_cfg.as_ref() else { return };
-        if let Err(e) = btheme::save_current(dst) {
+        if let Err(e) = self.look.save_current(dst) {
             self.set_status(format_args!("save failed: {e}"));
         }
     }
 
     pub(super) fn save_btop_config(&mut self) {
         let dst = self.persist_cfg.clone().unwrap_or_else(crate::config::default_path);
-        match btheme::save_current(&dst) {
+        match self.look.save_current(&dst) {
             Ok(()) => self.set_status(format_args!("saved [btop] and [theme] to {}", dst.display())),
             Err(e) => self.set_status(format_args!("save failed: {e}")),
         }

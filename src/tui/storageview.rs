@@ -4,7 +4,7 @@
 //! Enter writes the `[retention]` / `[budget]` keys into the config file
 //! (nothing else in it changes) and asks the daemon to reload them. Remote
 //! hosts are read-only (the network API never changes settings).
-use super::btop::{Rect, Reg, bg_ink, gtext, hi_st, panel, t, tag, tag_r, title_st};
+use super::btop::{Ctx, Rect, panel, tag, tag_r};
 use super::input::{Act, Hits};
 use super::term::{Screen, Style};
 use super::ulen;
@@ -91,7 +91,7 @@ fn short(b: f64) -> String {
 
 /// The page over `s` (a framed panel like the `?` overlay). `figs` is the
 /// use as the daemon reports it (`store.*` in its info), else `local_use`.
-pub fn draw(v: &View, s: &mut Screen, hits: &mut Hits, host: &str, local: bool, figs: Option<[Usage; 5]>) {
+pub fn draw(v: &View, cx: &Ctx, s: &mut Screen, hits: &mut Hits, host: &str, local: bool, figs: Option<[Usage; 5]>) {
     hits.clear();
     if s.w < 24 || s.h < 8 {
         // the page still takes the keys: say so rather than draw nothing
@@ -102,30 +102,30 @@ pub fn draw(v: &View, s: &mut Screen, hits: &mut Hits, host: &str, local: bool, 
         }
         return;
     }
-    let th = t();
+    let th = cx.th;
     let mw = s.w.saturating_sub(if s.w < 56 { 2 } else { 4 }).min(96);
     let mh = s.h.saturating_sub(2).min(12);
     let r = Rect { x: (s.w - mw) / 2, y: (s.h - mh) / 2, w: mw, h: mh };
-    let bg = bg_ink();
+    let bg = cx.bg_ink();
     let fill = Style { fg: th.main_fg, bg, bold: false, dim: false };
-    panel(s, r, th.mem_box, fill);
-    tag(s, r, 2, 0, th.mem_box, &[("S", hi_st()), (" storage · ", title_st()), (super::cut(host, mw.saturating_sub(26)), fill)], false);
-    let cw = tag_r(s, r, r.w - 1, 0, th.mem_box, &[("×", hi_st()), (" close", gtext())], false);
+    panel(cx, s, r, th.mem_box, fill);
+    tag(cx, s, r, 2, 0, th.mem_box, &[("S", cx.hi_st()), (" storage · ", cx.title_st()), (super::cut(host, mw.saturating_sub(26)), fill)], false);
+    let cw = tag_r(cx, s, r, r.w - 1, 0, th.mem_box, &[("×", cx.hi_st()), (" close", cx.gtext())], false);
     if cw > 0 {
         hits.add(r.x + r.w - 1 - cw, r.y, cw, 1, Act::Key(b'q'));
     }
-    let in_ = Reg { r }.sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
+    let in_ = cx.reg(r).sub(1, 1, r.w.saturating_sub(2), r.h.saturating_sub(2));
     let (w, h) = (in_.r.w, in_.r.h);
     if h < 4 {
         return;
     }
     if w < 34 {
-        in_.text(s, 0, 0, super::cut("a wider window shows storage", w), gtext());
+        in_.text(s, 0, 0, super::cut("a wider window shows storage", w), cx.gtext());
         return;
     }
     let figs = figs.or(v.local_use);
     let Some(u) = figs else {
-        in_.text(s, 0, 0, super::cut("this host's daemon does not report storage use", w), gtext());
+        in_.text(s, 0, 0, super::cut("this host's daemon does not report storage use", w), cx.gtext());
         return;
     };
     // settings shown: the edited ones locally, else what the daemon uses
@@ -147,7 +147,7 @@ pub fn draw(v: &View, s: &mut Screen, hits: &mut Hits, host: &str, local: bool, 
     let wide = w >= 66;
     let (x_used, x_day, x_ret, x_bud) = if wide { (16, 27, 37, 48) } else { (14, 14, 23, 33) };
     let x_proj = x_bud + 2;
-    let head = gtext();
+    let head = cx.gtext();
     in_.text_r(s, x_used, 0, "used", head);
     if wide {
         in_.text_r(s, x_day, 0, "per day", head);
@@ -167,7 +167,7 @@ pub fn draw(v: &View, s: &mut Screen, hits: &mut Hits, host: &str, local: bool, 
             break;
         }
         let name = if i == 4 { "total" } else { NAMES[i] };
-        in_.text(s, 0, y, name, if i == 4 { title_st() } else { fill });
+        in_.text(s, 0, y, name, if i == 4 { cx.title_st() } else { fill });
         let ws = |b: f64| if wide { sys::human_bytes(b) } else { short(b) };
         in_.text_r(s, x_used, y, &ws(x.bytes as f64), fill);
         if wide {
@@ -208,7 +208,7 @@ pub fn draw(v: &View, s: &mut Screen, hits: &mut Hits, host: &str, local: bool, 
                 (Some(_), Some(_)) => p.push_str(", fits"),
                 _ => {}
             }
-            in_.text(s, x_proj, y, super::cut(&p, w - x_proj), gtext());
+            in_.text(s, x_proj, y, super::cut(&p, w - x_proj), cx.gtext());
         }
     }
     // footer: keys, then the last message or what saving does
@@ -222,7 +222,7 @@ pub fn draw(v: &View, s: &mut Screen, hits: &mut Hits, host: &str, local: bool, 
                 break;
             }
             let x0 = x;
-            x += in_.text(s, x, fy + footer - 2, k, hi_st());
+            x += in_.text(s, x, fy + footer - 2, k, cx.hi_st());
             x += in_.text(s, x, fy + footer - 2, l, fill);
             hits.add(in_.r.x + x0, in_.r.y + fy + footer - 2, x - x0, 1, a);
         }
@@ -233,17 +233,17 @@ pub fn draw(v: &View, s: &mut Screen, hits: &mut Hits, host: &str, local: bool, 
         } else {
             "the daemon applies these at its next hourly retention pass".to_string()
         };
-        in_.text(s, 0, fy + footer - 1, super::cut(&note, w), gtext());
+        in_.text(s, 0, fy + footer - 1, super::cut(&note, w), cx.gtext());
     } else {
-        in_.text(s, 0, fy + footer - 2, super::cut("read-only: set [retention] and [budget] in that host's config.toml", w), gtext());
-        in_.text(s, 0, fy + footer - 1, "q", hi_st());
+        in_.text(s, 0, fy + footer - 2, super::cut("read-only: set [retention] and [budget] in that host's config.toml", w), cx.gtext());
+        in_.text(s, 0, fy + footer - 1, "q", cx.hi_st());
         in_.text(s, 1, fy + footer - 1, " close", fill);
         hits.add(in_.r.x, in_.r.y + fy + footer - 1, 7, 1, Act::Key(b'q'));
     }
     if footer == 3 {
         // a line about the rule, when there is room
         let rule = "over budget: oldest whole files go first; total trims the tier furthest through its retention";
-        in_.text(s, 0, fy, super::cut(rule, w), Style { dim: true, ..gtext() });
+        in_.text(s, 0, fy, super::cut(rule, w), Style { dim: true, ..cx.gtext() });
     }
 }
 

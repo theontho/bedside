@@ -162,7 +162,7 @@ impl Tracks {
     /// Sum zoomed token-rate buckets across `in`/`out`/`cache_r`/`cache_w`
     /// for all kinds (`kind == None`) or one kind (`Some("claude")`).
     /// Into `out` (a buffer reused across rows); false when no series has data.
-    pub(crate) fn tok_zoom(&self, kind: Option<&str>, n: usize, out: &mut Vec<f64>) -> bool {
+    pub(crate) fn tok_zoom(&self, kind: Option<&str>, skip: u8, n: usize, out: &mut Vec<f64>) -> bool {
         out.clear();
         if n == 0 {
             return false;
@@ -170,7 +170,6 @@ impl Tracks {
         out.resize(n, 0.0);
         let mut any = false;
         // the token kinds the rates count (`i` in the agents view)
-        let skip = btheme::opts().rate_skip;
         for (suf, bit) in [
             ("in", proto::AGENTS_SKIP_INPUT),
             ("cache_w", proto::AGENTS_SKIP_INPUT),
@@ -245,6 +244,13 @@ impl Dir {
         let b = self.get("batt")?;
         let ac = if self.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
         Some(sf!(32, "batt {b:.0}%{ac}"))
+    }
+
+    /// A GPU's temperature: its own `{pre}.t`, except that an AMD APU's
+    /// is the SoC sensor `t.agpu` when the host has one.
+    pub(super) fn gpu_temp(&self, kind: GpuKind, pre: &str) -> Option<f64> {
+        let own = || self.get(&sf!(32, "{pre}.t"));
+        if kind == GpuKind::Amd { self.get("t.agpu").or_else(own) } else { own() }
     }
 
     /// Physical disks: each `d.DEV.u` (busy %) series and its DEV (a bare

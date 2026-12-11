@@ -76,30 +76,15 @@ pub struct Dump {
     pub scroll: usize,
 }
 
-thread_local! {
-    /// Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names
-    /// and IP addresses ("host 2", tab number); 2 also hides hardware and OS
-    /// identity: CPU/GPU models, interface, disk and volume names.
-    static PRIVACY: Cell<u8> = const { Cell::new(0) };
-}
-
-pub(crate) fn privacy() -> u8 {
-    PRIVACY.with(Cell::get)
-}
-
-pub(crate) fn set_privacy(level: u8) {
-    PRIVACY.with(|c| c.set(level.min(2)));
-}
-
 /// The label of the tailnet interface's traffic: "vpn" at privacy 2, which
 /// hides interface names (and so the VPN product).
-pub(crate) fn vpn_label() -> &'static str {
-    if privacy() >= 2 { "vpn" } else { "tailscale" }
+pub(crate) fn vpn_label(privacy: u8) -> &'static str {
+    if privacy >= 2 { "vpn" } else { "tailscale" }
 }
 
-/// `real`, or "prefix N" when privacy is at least `level`.
-pub(crate) fn masked<'a>(level: u8, prefix: &str, n: usize, real: &'a str) -> Cow<'a, str> {
-    if privacy() < level { Cow::Borrowed(real) } else { Cow::Owned(format!("{prefix}{n}")) }
+/// `real`, or "prefix N" when `privacy` is at least `level`.
+pub(crate) fn masked<'a>(privacy: u8, level: u8, prefix: &str, n: usize, real: &'a str) -> Cow<'a, str> {
+    if privacy < level { Cow::Borrowed(real) } else { Cow::Owned(format!("{prefix}{n}")) }
 }
 
 /// TUI options from the command line.
@@ -272,6 +257,12 @@ pub(crate) struct State<'c> {
     scr_h: usize,
     /// reusable buffer for incoming daemon frames (avoids a Vec alloc per tick)
     frame_buf: Vec<u8>,
+    /// the palette and `[btop]` options in use, and where they come from
+    look: btheme::Look,
+    /// Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names
+    /// and IP addresses ("host 2", tab number); 2 also hides hardware and OS
+    /// identity: CPU/GPU models, interface, disk and volume names.
+    privacy: u8,
 }
 
 pub struct App<'c> {
@@ -382,6 +373,8 @@ impl<'c> State<'c> {
             scr_w: 0,
             scr_h: 0,
             frame_buf: Vec::new(),
+            look: btheme::Look::default(),
+            privacy: 0,
         }
     }
 
@@ -472,17 +465,17 @@ impl<'c> State<'c> {
     }
 
     fn host_name(&self) -> Cow<'_, str> {
-        masked(1, "host ", self.host_i + 1, self.info.get("host").unwrap_or(&self.hosts[self.host_i].name))
+        masked(self.privacy, 1, "host ", self.host_i + 1, self.info.get("host").unwrap_or(&self.hosts[self.host_i].name))
     }
 
     /// The CPU model, or `[btop] custom_cpu_name`, or "CPU" at privacy 2.
     fn cpu_model(&self) -> Cow<'_, str> {
-        if privacy() >= 2 {
+        if self.privacy >= 2 {
             return Cow::Borrowed("CPU");
         }
-        let custom = btheme::with_text(|t| t.custom_cpu_name.clone());
+        let custom = &self.look.text().custom_cpu_name;
         if !custom.is_empty() {
-            return Cow::Owned(custom);
+            return Cow::Borrowed(custom);
         }
         Cow::Borrowed(self.info.get("cpu").unwrap_or("CPU"))
     }
@@ -492,7 +485,7 @@ impl<'c> State<'c> {
         if self.have_data || self.local.is_some() {
             return None;
         }
-        let host = masked(1, "host ", self.host_i + 1, &self.hosts[self.host_i].name);
+        let host = masked(self.privacy, 1, "host ", self.host_i + 1, &self.hosts[self.host_i].name);
         if self.connecting {
             return Some(sf!(96, "connecting to {host}…"));
         }
