@@ -1079,7 +1079,7 @@ impl<'a> Daemon<'a> {
                 let details = flags & proto::AGENTS_NO_DETAILS == 0 && disclose(&self.cfg.agent_details, self.clients[ci].tcp);
                 let jlinks = self.jobs.as_ref().map(|j| j.live_links()).unwrap_or_default();
                 let a = self.agents.as_mut().ok_or("NoAgents")?;
-                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks));
+                text_frame(&mut self.text_buf, out, resp::AGENTS, |s| a.write_json_with_jobs(s, sys::now(), since, details, &jlinks, flags & proto::AGENTS_PERIODS != 0));
             }
             req::SENSORS => {
                 use std::fmt::Write as _;

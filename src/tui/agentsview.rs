@@ -131,6 +131,10 @@ pub struct View {
     pub last_req_ns: u64,
     rows: Vec<Row>,
     today: Vec<Today>,
+    /// totals per period (today, yesterday, 7d, 30d), from daemons that
+    /// send them; `period` picks the one shown (d cycles)
+    periods: Vec<(String, Vec<Today>)>,
+    pub period: usize,
     limits: Vec<(String, f64)>,
     spark: Vec<f64>,
     now: i64,
@@ -157,7 +161,7 @@ impl View {
         }
         self.last_req_ns = now;
         let mut b = Vec::new();
-        proto::encode_agents(&mut b, 0, if privacy() >= 1 { proto::AGENTS_NO_DETAILS } else { 0 });
+        proto::encode_agents(&mut b, 0, proto::AGENTS_PERIODS | if privacy() >= 1 { proto::AGENTS_NO_DETAILS } else { 0 });
         let _ = cn.send(&b);
     }
 
@@ -178,13 +182,28 @@ impl View {
     pub fn reset(&mut self) {
         *self = View {
             sort: self.sort,
+            period: self.period,
             scroll: ListScroll::default(),
             ..View::default()
         };
     }
 
-    /// Sort keys of the view: t tokens/min, c CPU, m memory, n most recent.
+    /// The totals shown: the picked period's (name, rows), or today's from
+    /// a daemon without periods.
+    fn totals(&self) -> (&str, &[Today]) {
+        match self.periods.get(self.period) {
+            Some((n, list)) => (n.as_str(), list.as_slice()),
+            None => ("today", self.today.as_slice()),
+        }
+    }
+
+    /// Sort keys of the view: t tokens/min, c CPU, m memory, n most recent;
+    /// d the period of the totals (today, yesterday, 7 and 30 days).
     pub fn on_key(&mut self, k: u8) -> bool {
+        if k == b'd' {
+            self.period = (self.period + 1) % self.periods.len().max(1);
+            return true;
+        }
         self.sort = match k {
             b't' => Sort::TokMin,
             b'c' => Sort::Cpu,
@@ -237,6 +256,7 @@ impl View {
     fn clear_data(&mut self) {
         self.rows.clear();
         self.today.clear();
+        self.periods.clear();
         self.limits.clear();
         self.spark.clear();
         self.now = 0;
@@ -277,29 +297,18 @@ impl View {
                 jobs_mem_peak: o.num_of("jobs_mem_peak").unwrap_or(0.0),
             }
         }));
-        for o in arr("today") {
-            let t = Today {
-                kind: o.str_of("kind").into(),
-                tok: o.num_of("tok").unwrap_or(0.0),
-                inp: fresh_in(o),
-                cached: o.num_of("cache_r").unwrap_or(0.0),
-                out: o.num_of("out").unwrap_or(0.0),
-                cost: o.num_of("cost"),
-                sessions: o.num_of("sessions").unwrap_or(0.0),
-            };
-            match self.today.iter_mut().find(|x| x.kind == t.kind) {
-                Some(x) => {
-                    x.tok += t.tok;
-                    x.inp += t.inp;
-                    x.cached += t.cached;
-                    x.out += t.out;
-                    x.sessions += t.sessions;
-                    x.cost = match (x.cost, t.cost) {
-                        (None, None) => None,
-                        (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
-                    };
+        merge_kinds(&mut self.today, arr("today"));
+        // newer daemons: today, yesterday, 7d, 30d (summed per name)
+        for p in arr("periods") {
+            let name = p.str_of("name");
+            let kinds = p.get("kinds").and_then(Value::as_arr).unwrap_or(&[]);
+            match self.periods.iter_mut().find(|(n, _)| n == name) {
+                Some((_, list)) => merge_kinds(list, kinds),
+                None => {
+                    let mut list = Vec::new();
+                    merge_kinds(&mut list, kinds);
+                    self.periods.push((name.to_string(), list));
                 }
-                None => self.today.push(t),
             }
         }
         for o in arr("limits") {
@@ -477,7 +486,8 @@ impl View {
             y += 1;
         }
         let limit_lines = usize::from(!self.limits.is_empty());
-        let reserve = if self.today.is_empty() { 0 } else { 1 + self.today.len().min(4) } + limit_lines;
+        let (pname, totals) = self.totals();
+        let reserve = 1 + totals.len().clamp(1, 4) + limit_lines;
         // rows first; the totals below only when there is room for both
         let avail = foot_y.saturating_sub(y);
         let rows_room = if avail > reserve + 1 {
@@ -611,11 +621,21 @@ impl View {
             }
             y += 1;
         }
-        // today per kind
-        if !self.today.is_empty() && y + 1 < foot_y {
-            super::section_rule(s, y, " today ");
+        // the period's totals per kind
+        if y + 1 < foot_y {
+            let title = match pname {
+                "7d" => " last 7 days ",
+                "30d" => " last 30 days ",
+                "yesterday" => " yesterday ",
+                _ => " today ",
+            };
+            super::section_rule(s, y, title);
             y += 1;
-            for t in &self.today {
+            if totals.is_empty() && y < foot_y.saturating_sub(limit_lines) {
+                s.text(0, y, "no tokens", Style::DIM, w);
+                y += 1;
+            }
+            for t in totals {
                 if y >= foot_y.saturating_sub(limit_lines) || y >= foot_y {
                     break;
                 }
@@ -644,18 +664,47 @@ impl View {
         let foot = if self.fleet {
             sf!(
                 160,
-                "a back · q quits · f host view · 1-9 open a host · sort {} (t tok/min c cpu m mem n recent) · ↑↓ scroll",
+                "a back · q quits · f host view · 1-9 open a host · sort {} (t tok/min c cpu m mem n recent) · d period · ↑↓ scroll",
                 self.sort.name()
             )
         } else {
             sf!(
                 160,
-                "a back · q quits · {} · +/- zoom · sort {} (t tok/min c cpu m mem n recent)",
+                "a back · q quits · {} · +/- zoom · d period · sort {} (t tok/min c cpu m mem n recent)",
                 zm.mode.name(),
                 self.sort.name()
             )
         };
         s.text(0, foot_y, &foot, Style::DIM, w);
+    }
+}
+
+/// Add each `{kind, tok, in, ...}` row to the entry of its kind.
+fn merge_kinds(list: &mut Vec<Today>, rows: &[Value]) {
+    for o in rows {
+        let t = Today {
+            kind: o.str_of("kind").into(),
+            tok: o.num_of("tok").unwrap_or(0.0),
+            inp: fresh_in(o),
+            cached: o.num_of("cache_r").unwrap_or(0.0),
+            out: o.num_of("out").unwrap_or(0.0),
+            cost: o.num_of("cost"),
+            sessions: o.num_of("sessions").unwrap_or(0.0),
+        };
+        match list.iter_mut().find(|x| x.kind == t.kind) {
+            Some(x) => {
+                x.tok += t.tok;
+                x.inp += t.inp;
+                x.cached += t.cached;
+                x.out += t.out;
+                x.sessions += t.sessions;
+                x.cost = match (x.cost, t.cost) {
+                    (None, None) => None,
+                    (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+                };
+            }
+            None => list.push(t),
+        }
     }
 }
 
@@ -820,6 +869,40 @@ mod tests {
         s.clear();
         e.draw(&mut s, "fleet", true, Some(false), &Zoom::default());
         assert!(row(&s, 2).contains("no host of the fleet tracks agents"));
+    }
+
+    #[test]
+    fn d_cycles_the_period_of_the_totals() {
+        let ans = br#"{"t":1796724000,"live":[],"today":[{"kind":"claude","tok":1}],
+          "periods":[{"name":"today","kinds":[{"kind":"claude","tok":1}]},{"name":"yesterday","kinds":[]},
+                     {"name":"7d","kinds":[{"kind":"claude","tok":7000},{"kind":"codex","tok":5}]},{"name":"30d","kinds":[{"kind":"claude","tok":30000}]}],
+          "limits":[],"spark":[]}"#;
+        let mut v = View::default();
+        v.on_agents(ans);
+        let mut s = Screen::default();
+        s.resize(120, 12);
+        let draw = |v: &View, s: &mut Screen| {
+            s.clear();
+            v.draw(s, "box", true, Some(true), &Zoom::default());
+            (0..s.h).map(|y| row(s, y) + "\n").collect::<String>()
+        };
+        assert!(draw(&v, &mut s).contains(" today "));
+        assert!(v.on_key(b'd') && v.on_key(b'd'));
+        let all = draw(&v, &mut s);
+        assert!(all.contains(" last 7 days ") && all.contains("7.0k") && all.contains("codex"), "{all}");
+        v.on_key(b'd');
+        v.on_key(b'd');
+        assert!(draw(&v, &mut s).contains(" today "), "wraps");
+        // fleet: periods summed by name across hosts
+        let mut f = View::default();
+        f.set_fleet(&[("a".into(), ans), ("b".into(), ans)]);
+        f.period = 3;
+        assert!(draw(&f, &mut s).contains("60.0k"));
+        // an older daemon: today only, d does nothing harmful
+        let mut o = View::default();
+        o.on_agents(br#"{"t":1,"live":[],"today":[{"kind":"pi","tok":3}],"limits":[],"spark":[]}"#);
+        o.on_key(b'd');
+        assert!(draw(&o, &mut s).contains(" today "));
     }
 
     fn set_privacy_for_test(l: u8) {

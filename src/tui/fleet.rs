@@ -663,11 +663,7 @@ impl Fleet {
                 proto::encode_agents(
                     &mut b,
                     0,
-                    if no_details {
-                        proto::AGENTS_NO_DETAILS
-                    } else {
-                        0
-                    },
+                    proto::AGENTS_PERIODS | if no_details { proto::AGENTS_NO_DETAILS } else { 0 },
                 );
             } else {
                 super::jobsview::encode_request(&mut b);
