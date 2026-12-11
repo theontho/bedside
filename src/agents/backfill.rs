@@ -290,6 +290,7 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
     let mut o = super::Opts::from_config(cfg);
     o.dir = tmp.clone();
     o.read_per_pass = usize::MAX / 2;
+    o.watch = false;
     o.retention = o.retention.max(now - start + 86400);
     let mut tr = Tracker::new(o);
     tr.capture = Some(Vec::new());

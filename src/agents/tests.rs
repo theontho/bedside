@@ -57,6 +57,7 @@ fn opts(s: &Setup) -> Opts {
         retention: 30 * 86400,
         scan_secs: 5,
         read_per_pass: 1 << 20,
+        watch: false,
     }
 }
 
@@ -317,6 +318,66 @@ fn grok_sessions_count_each_turn_once_with_state_and_cwd() {
     assert_eq!((f.ctx.sum.inp, f.ctx.seq), (400, 2));
     assert!(super::procs::classify("grok-1.0.104", &[]) == Some(Kind::Grok));
     assert_eq!(super::percent_decode("%2Fa%20b%zz"), "/a b%zz");
+}
+
+/// With change notification (inotify, FSEvents), a quiet log is not
+/// stat'ed pass after pass; an append is read once its event comes, and a
+/// new log in a new directory is found at the next pass, not at the next
+/// 30 s discovery. Without it (Windows) this test has nothing to check.
+#[test]
+fn watched_logs_are_looked_at_on_events_only() {
+    if watch::Watch::new().is_none() {
+        return;
+    }
+    let st = setup();
+    let mut t = sys::now();
+    let proj = st.home.join(".claude/projects/-nonexistent-u-proj");
+    let cl = proj.join("sess-a.jsonl");
+    append(&cl, &claude_line(t - 30, "1", 10));
+    for i in 0..50 {
+        append(&st.home.join(format!(".codex/sessions/2026/12/0{}/rollout-q{i}.jsonl", i % 9 + 1)), &codex_lines(t - 3 * 86400, 10, 1));
+    }
+    let mut tr = Tracker::new(Opts { watch: true, ..opts(&st) });
+    let out = |tr: &Tracker| tr.days.values().map(|r| r.u.out).sum::<u64>();
+    // settle: the first passes stat everything (and FSEvents' start asks
+    // for a full look)
+    let mut last = u64::MAX;
+    for _ in 0..40 {
+        tr.pass(t);
+        if tr.fs_ops == last {
+            break;
+        }
+        last = tr.fs_ops;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        t += 1;
+    }
+    assert!(tr.files.iter().all(|f| f.watched), "every log's directory is watched");
+    assert_eq!(out(&tr), 10 + 50);
+    let ops = tr.fs_ops;
+    for _ in 0..5 {
+        t += 1;
+        tr.pass(t);
+    }
+    assert_eq!(tr.fs_ops, ops, "nothing changed: nothing stat'ed or listed");
+
+    let wait = |tr: &mut Tracker, t: &mut i64, want: u64| {
+        for _ in 0..200 {
+            *t += 1;
+            tr.pass(*t);
+            if out(tr) == want {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("not read: {} of {want}", out(tr));
+    };
+    append(&cl, &claude_line(t, "2", 7));
+    wait(&mut tr, &mut t, 67);
+    let ops = tr.fs_ops;
+    assert!(ops - last < 25, "only what the events name, not the 50 others: {} ops", ops - last);
+    // a new session in a new project folder
+    append(&st.home.join(".claude/projects/-nonexistent-u-other/sess-b.jsonl"), &claude_line(t, "3", 5));
+    wait(&mut tr, &mut t, 72);
 }
 
 /// The rates count the token kinds the request asks for; an older
