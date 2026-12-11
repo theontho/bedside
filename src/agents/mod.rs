@@ -1103,7 +1103,10 @@ impl Tracker {
             }
             s.json(out, details);
         }
-        out.push_str("],\"today\":");
+        // the live sessions' models without a price (cost unknown)
+        out.push_str("],\"unpriced\":");
+        write_unpriced(out, live.iter().filter(|s| s.u.cost.is_none() && s.u.tokens() > 0).map(|s| s.model.as_str()));
+        out.push_str(",\"today\":");
         let today = local_day(now);
         self.write_kinds(out, &today, &today);
         if periods {
@@ -1168,7 +1171,20 @@ impl Tracker {
             }
             let _ = write!(out, "{{\"kind\":{},", q(k.name()));
             usage_json(out, &r.u);
-            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}}}", r.reqs, r.sessions, r.active_min);
+            let _ = write!(out, ",\"reqs\":{},\"sessions\":{},\"active_min\":{}", r.reqs, r.sessions, r.active_min);
+            // models of this kind and period whose tokens have no cost
+            let mut models = self
+                .days
+                .iter()
+                .filter(|((d, kk, _, _), r)| kk == k && d.as_str() >= from && d.as_str() <= to && r.u.cost.is_none() && r.u.tokens() > 0)
+                .map(|((_, _, m, _), _)| m.as_str())
+                .filter(|m| !m.is_empty() && !prices::has_price(m))
+                .peekable();
+            if models.peek().is_some() {
+                out.push_str(",\"unpriced\":");
+                write_unpriced(out, models);
+            }
+            out.push('}');
         }
         out.push(']');
     }
@@ -1814,6 +1830,22 @@ impl Live {
         }
         o.push('}');
     }
+}
+
+/// The models of `models` the price table does not know, each once, as a
+/// JSON array (`"unpriced"`: the TUI says to add them to `prices.toml`).
+fn write_unpriced<'a>(out: &mut String, models: impl Iterator<Item = &'a str>) {
+    let mut seen: Vec<&str> = models.filter(|m| !m.is_empty() && !prices::has_price(m)).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    out.push('[');
+    for (i, m) in seen.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&q(m));
+    }
+    out.push(']');
 }
 
 /// The plan limits that are current at `now` as a JSON array.
