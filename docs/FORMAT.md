@@ -49,6 +49,12 @@ fixed, epoch-aligned **chunks** (`chunk_start = t - t mod chunk_secs`):
 
 Retention is configurable (`[retention]` in the config). A chunk is deleted
 when its whole span is older than `now - retention`.
+Size budgets (`[budget]`; none by default) then delete whole files, oldest
+first, from a tier or jobs/ over its budget, and while all four together
+are over `total`, the oldest deletable file of the category whose oldest
+file is furthest through its retention (`(now - start) / retention`, ties in
+raw, 1m, 15m, jobs order). The newest file of each kind and any file whose
+span reaches `now` are never deleted (`src/budget.rs`).
 
 ## Directory layout
 
@@ -280,7 +286,10 @@ Text, one line per running job (macOS: the same with its unit name):
 `unit start e_cpu_j e_gpu_j cores_max mem_peak vram_peak sm_sum sm_n gpu_active_s`,
 so a daemon restart keeps accumulated energy and peaks.
 
-Job files are deleted after `jobs_retention` (default 180 days).
+Job files are deleted after `[retention] jobs` (default 180 days), or
+earlier by a `[budget] jobs` or `total` limit (oldest day or month file
+first; today's `.vjs`, this month's `.jsonl`, the newest of each and
+`live.state` are kept).
 
 ## Coding-agent state (`agents/state`)
 

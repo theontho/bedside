@@ -229,6 +229,8 @@ pub enum Act {
     TouchMenu,
     /// close the touch menu and perform key action `u8`
     MenuDo(u8),
+    /// a setting on the storage page: select it, or step it when selected
+    StorageRow(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

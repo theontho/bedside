@@ -32,6 +32,7 @@ pub mod graph;
 pub mod input;
 pub mod jobsview;
 pub mod panels;
+pub mod storageview;
 pub mod term;
 
 use input::{Act, Ev, Hint, Hits, Key, Mouse, Nav};
@@ -564,7 +565,7 @@ impl Info {
     }
     fn set(&mut self, text: &[u8]) {
         self.text.clear();
-        self.text.push_str(&String::from_utf8_lossy(&text[..text.len().min(8192)]));
+        self.text.push_str(&String::from_utf8_lossy(&text[..text.len().min(16384)]));
         self.kv.clear();
         self.linux = false;
         let b = self.text.as_bytes();
@@ -997,6 +998,9 @@ pub(crate) struct State<'c> {
     /// `?` Help, live options & layout presets overlay.
     show_help: bool,
     help_sel: usize,
+    /// the storage page (opened with `S` in the `?` overlay)
+    show_storage: bool,
+    storage: storageview::View,
     /// Full-screen big-button touch menu (opened by tapping `≡ MENU` on mobile).
     show_menu: bool,
     menu_scroll: usize,
@@ -1146,6 +1150,8 @@ impl<'c> State<'c> {
             disk_io_mode: false,
             show_help: false,
             help_sel: 0,
+            show_storage: false,
+            storage: storageview::View::default(),
             show_menu: false,
             menu_scroll: 0,
             menu_vmax: 0,
@@ -1953,9 +1959,96 @@ impl<'c> State<'c> {
         }
     }
 
+    /// The config file the storage page edits: the one this TUI loaded.
+    fn storage_cfg_path(&self) -> Option<std::path::PathBuf> {
+        self.persist_cfg.clone()
+    }
+
+    /// Open the storage page: on the local host, with the settings in the
+    /// config file now, and figures measured here if the daemon sends none.
+    fn open_storage(&mut self) {
+        self.show_help = false;
+        self.show_storage = true;
+        let mut v = storageview::View { sel: self.storage.sel, ..storageview::View::default() };
+        if self.is_local_host() {
+            let st = match self.storage_cfg_path() {
+                Some(p) if p.exists() => match crate::config::load_storage(&p) {
+                    Ok(st) => Some(st),
+                    Err(e) => {
+                        v.msg = format!("cannot edit: {e}");
+                        None
+                    }
+                },
+                Some(_) => Some(crate::config::Storage::of(&Config::default())),
+                None => {
+                    v.msg = "no config file to edit (read-only)".into();
+                    None
+                }
+            };
+            v.base = st;
+            v.edit = st;
+            if storageview::from_info(|k| self.info.get(k).map(str::to_string)).is_none() {
+                let c = self.cfg;
+                v.local_use = Some(crate::budget::usage(&c.data_dir, &c.tiers, c.jobs_retention, &c.budgets, sys::now()));
+            }
+        }
+        self.storage = v;
+        self.info_refresh_soon();
+    }
+
+    /// Ask the connected daemon for its info again (the storage figures).
+    fn info_refresh_soon(&mut self) {
+        if let Some(c) = self.conn.as_mut() {
+            let mut b = Vec::with_capacity(8);
+            proto::simple(&mut b, proto::req::INFO);
+            let _ = c.send(&b);
+        }
+    }
+
+    fn storage_step(&mut self, dir: i32) {
+        if !self.is_local_host() {
+            self.storage.msg = "read-only: remote hosts are set in their own config".into();
+            return;
+        }
+        if self.storage.step(dir) {
+            self.storage.msg.clear();
+        }
+    }
+
+    /// Write the changed settings into the config file and ask the local
+    /// daemon to reload them (local socket or pipe only).
+    fn storage_save(&mut self) {
+        let (Some(base), Some(edit), Some(path)) = (self.storage.base, self.storage.edit, self.storage_cfg_path()) else { return };
+        if !self.is_local_host() || base == edit {
+            return;
+        }
+        if let Err(e) = crate::config::save_storage(&path, &base, &edit) {
+            self.storage.msg = format!("save failed: {e}");
+            return;
+        }
+        self.storage.base = Some(edit);
+        let addr = match self.hosts.get(self.host_i) {
+            Some(h) if sys::is_socket_path(&h.addr) => h.addr.clone(),
+            _ => self.cfg.socket.clone(),
+        };
+        let mut b = Vec::new();
+        proto::simple(&mut b, proto::req::RELOAD);
+        let r = Conn::open(&addr).map_err(ConnError::Io).and_then(|mut c| c.request(&b, resp::RELOADED, 3000));
+        self.storage.msg = match r {
+            Ok(_) => format!("saved to {}; the daemon reloaded it", path.display()),
+            Err(e) => format!("saved to {}; daemon not reached ({e}): applies when it starts", path.display()),
+        };
+        // the daemon's info has the new figures within a minute; ask now
+        self.info_refresh_soon();
+    }
+
     fn on_esc(&mut self) -> bool {
         if self.show_menu {
             self.show_menu = false;
+            return true;
+        }
+        if self.show_storage {
+            self.show_storage = false;
             return true;
         }
         if self.show_help {
@@ -2052,6 +2145,21 @@ impl<'c> State<'c> {
                 }
             };
             i += len;
+            // the storage page captures keys while open
+            if self.show_storage {
+                match k {
+                    b'q' | b'Q' | b'S' | b'?' => self.show_storage = false,
+                    3 => self.quit = true,
+                    b'j' => self.storage.select(1),
+                    b'k' => self.storage.select(-1),
+                    b'+' | b'=' | b'l' | b' ' => self.storage_step(1),
+                    b'-' | b'_' | b'h' => self.storage_step(-1),
+                    b'\r' | b'\n' | b'w' | b'W' => self.storage_save(),
+                    _ => continue,
+                }
+                changed = true;
+                continue;
+            }
             // `?` help & live options modal captures keys while open
             if self.show_help {
                 match k {
@@ -2073,6 +2181,7 @@ impl<'c> State<'c> {
                         self.layout.valid = false;
                     }
                     b'W' | b'w' => self.save_btop_config(),
+                    b'S' => self.open_storage(),
                     _ => continue,
                 }
                 changed = true;
@@ -2248,6 +2357,16 @@ impl<'c> State<'c> {
             _ => return false,
         };
         if params.is_empty() {
+            if self.show_storage {
+                match a {
+                    b'A' => self.storage.select(-1),
+                    b'B' => self.storage.select(1),
+                    b'C' => self.storage_step(1),
+                    b'D' => self.storage_step(-1),
+                    _ => return false,
+                }
+                return true;
+            }
             if self.show_help {
                 match a {
                     b'A' => self.help_sel = (self.help_sel + btop::HELP_OPT_COUNT - 1) % btop::HELP_OPT_COUNT,
@@ -2480,6 +2599,17 @@ impl<'c> State<'c> {
                 }
             }
             Act::HelpPanel(idx) => self.toggle_panel(idx),
+            Act::StorageRow(idx) => {
+                if !self.show_storage || idx >= storageview::ROWS {
+                    return false;
+                }
+                if self.storage.sel == idx {
+                    self.storage_step(1);
+                } else {
+                    self.storage.sel = idx;
+                }
+                true
+            }
             Act::Quit => {
                 self.quit = true;
                 true
@@ -2999,10 +3129,8 @@ impl State<'_> {
     fn draw(&mut self, s: &mut Screen) {
         // `?` over whichever view is shown (not over the touch menu, nor a
         // window too small for any view)
-        if self.draw_view(s) && self.show_help {
-            let mut hits = std::mem::take(&mut self.hits);
-            btop::draw_help_overlay(self, s, &mut hits);
-            self.hits = hits;
+        if self.draw_view(s) && (self.show_help || self.show_storage) {
+            self.draw_overlays(s);
         }
         // after every overlay, dock and menu: no cell keeps the terminal's
         // own colours while the theme paints the rest (classic draws plain)
@@ -3145,6 +3273,19 @@ impl State<'_> {
             self.footer(s, bottom, cols);
         }
         true
+    }
+
+    /// The `?` overlay or the storage page, over whichever view is shown.
+    fn draw_overlays(&mut self, s: &mut Screen) {
+        let mut hits = std::mem::take(&mut self.hits);
+        if self.show_storage {
+            let figs = storageview::from_info(|k| self.info.get(k).map(str::to_string));
+            let local = self.is_local_host() && self.storage.edit.is_some();
+            storageview::draw(&self.storage, s, &mut hits, &self.host_name(), local, figs);
+        } else if self.show_help {
+            btop::draw_help_overlay(self, s, &mut hits);
+        }
+        self.hits = hits;
     }
 
     fn header(&self, s: &mut Screen, d: Derived, w: usize) {
@@ -4176,6 +4317,85 @@ mod tests {
         assert_eq!(st.style, ViewStyle::Classic);
         st.on_keys(b"r");
         assert!(st.want_connect);
+    }
+
+    /// `S` in the `?` overlay opens the storage page: it draws inside the
+    /// screen at every size; on the local host a change is written into the
+    /// config file (nothing else in it changes); remote hosts are read-only.
+    #[test]
+    fn storage_page_edits_the_local_config_and_stays_inside() {
+        let cfg = Config::default();
+        let mut st = fake_state(&cfg, false);
+        let mut info = st.info.as_str().to_string();
+        info.push_str("store.raw=9646899,2306867,2592000,,102\nstore.1m=2306867,207564,63072000,,31\nstore.15m=239718,6553,315360000,,6\nstore.jobs=223129,42803,15552000,,5\nstore.total=12416613,2563787,,,144\n");
+        st.info.set(info.as_bytes());
+        let dir = crate::store::TmpDir::new("tui-storage");
+        let file = dir.0.join("config.toml");
+        std::fs::write(&file, "# mine\nstyle = \"btop\"\n[retention]\nraw = 30   # a month\n").unwrap();
+        st.persist_cfg = Some(file.clone());
+        assert!(st.on_keys(b"?S"));
+        assert!(st.show_storage && !st.show_help);
+        let mut s = Screen::default();
+        let sizes = [(24, 8), (30, 10), (38, 12), (45, 49), (60, 20), (70, 9), (80, 24), (120, 40), (200, 60)];
+        // the page adds no write outside the screen to what the view below makes
+        let inside = |st: &mut State, s: &mut Screen, what: &str| {
+            for style in [ViewStyle::Btop, ViewStyle::Classic] {
+                st.style = style;
+                for (w, h) in sizes {
+                    s.resize(w, h);
+                    st.show_storage = false;
+                    s.clear();
+                    s.clipped = 0;
+                    st.draw(s);
+                    let below = s.clipped;
+                    st.show_storage = true;
+                    s.clear();
+                    s.clipped = 0;
+                    st.draw(s);
+                    assert_eq!(s.clipped, below, "{what} {style:?} {w}x{h}");
+                }
+            }
+            st.style = ViewStyle::Btop;
+        };
+        inside(&mut st, &mut s, "local");
+        s.resize(100, 30);
+        s.clear();
+        st.draw(&mut s);
+        assert!(screen_has(&s, "storage") && screen_has(&s, "9.2 MiB") && screen_has(&s, "‹30 d›"), "local, raw retention selected");
+        assert!(st.hits.has(Act::StorageRow(1)));
+        // raw retention 30 -> 60 d, raw budget off -> 10 MiB -> 25 MiB
+        assert!(st.on_keys(b"+j++"));
+        assert!(st.storage.dirty());
+        s.clear();
+        st.draw(&mut s);
+        assert!(screen_has(&s, "60 d*") && screen_has(&s, "unsaved"));
+        assert!(st.on_keys(b"\r"));
+        assert!(!st.storage.dirty() && st.storage.msg.starts_with("saved to"), "{}", st.storage.msg);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "# mine\nstyle = \"btop\"\n[retention]\nraw = 60   # a month\n\n[budget]\nraw = \"25M\"\n");
+        // tap: select the total budget, tap again to step it
+        assert!(st.act(Act::StorageRow(8)));
+        assert_eq!(st.storage.sel, 8);
+        assert!(st.act(Act::StorageRow(8)));
+        assert_eq!(st.storage.edit.unwrap().budgets.total, Some(10 << 20));
+        assert!(st.on_keys(b"q") && !st.show_storage);
+        // a remote host: read-only, nothing written
+        st.hosts.push(Host { name: "nas".into(), addr: "192.0.2.9:7777".into(), token: String::new() });
+        st.host_i = 1;
+        let before = std::fs::read_to_string(&file).unwrap();
+        assert!(st.on_keys(b"?S"));
+        assert!(st.storage.edit.is_none());
+        assert!(st.on_keys(b"+\r"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        inside(&mut st, &mut s, "remote");
+        s.resize(100, 30);
+        s.clear();
+        st.draw(&mut s);
+        assert!(screen_has(&s, "read-only") && !screen_has(&s, "‹"));
+        // a host whose daemon sends no storage figures says so
+        st.info.set(b"host=nas\n");
+        s.clear();
+        st.draw(&mut s);
+        assert!(screen_has(&s, "does not report storage"));
     }
 
     #[test]

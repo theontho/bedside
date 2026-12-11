@@ -930,6 +930,11 @@ impl Tracker {
     }
 
     /// Flush blocks and persist live accumulators (also done on Drop).
+    /// A reloaded `[retention] jobs` (used from the next daily pass).
+    pub fn set_retention(&mut self, secs: i64) {
+        self.retention_s = secs;
+    }
+
     pub fn shutdown(&mut self) {
         if self.shut {
             return;

@@ -3109,13 +3109,14 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
     // Bottom presets & actions row (every item clickable)
     let fy = in_.r.h - 1;
     let mut x = 0;
-    let items: [(&str, &str, Act); 6] = if in_.r.w >= 58 {
+    let items: [(&str, &str, Act); 7] = if in_.r.w >= 66 {
         [
             ("0", " def  ", Act::Key(b'0')),
             ("1", " cpu+proc  ", Act::Key(b'1')),
             ("2", " sys  ", Act::Key(b'2')),
             ("b", " view  ", Act::Key(b'b')),
             ("p", " priv  ", Act::Key(b'p')),
+            ("S", " storage  ", Act::Key(b'S')),
             ("q", " quit", Act::Quit),
         ]
     } else {
@@ -3125,6 +3126,7 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
             ("2", "sys ", Act::Key(b'2')),
             ("", "view ", Act::Key(b'b')),
             ("", "priv ", Act::Key(b'p')),
+            ("S", "disk ", Act::Key(b'S')),
             ("", "quit", Act::Quit),
         ]
     };
@@ -3143,13 +3145,13 @@ pub(crate) fn draw_help_overlay(st: &State, s: &mut Screen, hits: &mut Hits) {
 // ---------------------------------------------------------------- mobile touch dock & full-screen menu
 
 /// The theme's background, or the terminal's own with theme_background off.
-fn bg_ink() -> Ink {
+pub(crate) fn bg_ink() -> Ink {
     if btheme::opts().background { t().main_bg } else { Ink::Default }
 }
 
 /// An opaque framed panel over whatever is below (overlays and tiles keep
 /// their sides on bare narrow screens too).
-fn panel(s: &mut Screen, r: Rect, border: Ink, fill: Style) {
+pub(crate) fn panel(s: &mut Screen, r: Rect, border: Ink, fill: Style) {
     for y in r.y..r.y + r.h {
         s.repeat(r.x, y, ' ', r.w, fill);
     }

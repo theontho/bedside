@@ -2,6 +2,7 @@
 //! read-only API on a Unix socket and optional TCP listeners.
 use crate::agents;
 use crate::auth::{self, Mode};
+use crate::budget;
 use crate::codec::{MISSING, Put, Reader};
 use crate::collect::Collector;
 use crate::config::Config;
@@ -45,6 +46,8 @@ const LINGER_NS: u64 = 2_000_000_000;
 /// How often the tokens file is checked for revocations while
 /// authenticated clients are connected.
 const TOKENS_CHECK_NS: u64 = 60_000_000_000;
+/// how often the info's `store.*` disk-use lines are measured again
+const STORE_INFO_NS: u64 = 300_000_000_000;
 /// Pending-connection queue of each listener. std listens with 128; a
 /// short queue matters when the daemon stalls (a
 /// SIGSTOP, a starved process): once it is full, connects are refused at
@@ -54,10 +57,17 @@ const TOKENS_CHECK_NS: u64 = 60_000_000_000;
 const LISTEN_BACKLOG: i32 = 16;
 
 static STOP: AtomicBool = AtomicBool::new(false);
+/// SIGHUP: re-read `[retention]` and `[budget]` (Daemon::reload)
+static RELOAD: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+extern "C" fn on_hup(_: libc::c_int) {
+    RELOAD.store(true, Ordering::Release);
 }
 
 /// ^C, ^Break, closing the console, logoff and shutdown stop the daemon
@@ -78,6 +88,7 @@ pub fn install_signals() {
     unsafe {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_hup as *const () as libc::sighandler_t);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 }
@@ -448,6 +459,11 @@ pub struct Daemon<'a> {
     clients: Vec<Client>,
     socket_path: String,
     info: Vec<u8>,
+    /// the `store.*` info lines (crate::budget::info_lines), refreshed
+    /// every few minutes, after a seal and after a reload
+    store_info: String,
+    store_info_ns: u64,
+    store_sealed: u64,
     host: String,
     _lock: File,
     last_info_ns: u64,
@@ -533,6 +549,8 @@ impl<'a> Daemon<'a> {
         let lock = lock_data_dir(cfg)?;
         let mut db = Db::new(&cfg.data_dir, cfg.tiers)?;
         db.sync_every_ns = cfg.fsync_seconds as u64 * 1_000_000_000;
+        db.budgets = cfg.budgets;
+        db.jobs_retention = cfg.jobs_retention;
         let mut reg = Registry::new();
         let col = Collector::new(&mut reg)?;
         let plug = if cfg.plug.url.is_empty() { None } else { Plug::new(&cfg.plug, &mut reg).map_err(|e| elog!("plug: {e}")).ok() };
@@ -553,6 +571,9 @@ impl<'a> Daemon<'a> {
             clients: Vec::new(),
             socket_path: String::new(),
             info: Vec::new(),
+            store_info: String::new(),
+            store_info_ns: 0,
+            store_sealed: 0,
             host: sys::hostname(),
             _lock: lock,
             last_info_ns: 0,
@@ -598,12 +619,70 @@ impl<'a> Daemon<'a> {
             s += &format!("agents={}\n", if k.is_empty() { "none".to_string() } else { k.join(",") });
         }
         s += &format!("auth={}\n", self.mode.name());
+        let now_ns = sys::mono_ns();
+        if self.store_info.is_empty() || self.db.sealed != self.store_sealed || now_ns.saturating_sub(self.store_info_ns) >= STORE_INFO_NS {
+            self.store_info.clear();
+            let u = budget::usage(&self.db.root, &self.db.tiers, self.db.jobs_retention, &self.db.budgets, sys::now());
+            budget::info_lines(&u, &mut self.store_info);
+            self.store_info_ns = now_ns;
+            self.store_sealed = self.db.sealed;
+        }
+        s += &self.store_info;
         self.info = s.into_bytes();
+    }
+
+    /// Re-read `[retention]` and `[budget]` from the config file (SIGHUP or
+    /// a local `l` request). The tiers and budgets apply from the next
+    /// retention pass (the hourly seal), jobs' from its next daily pass.
+    /// Every other setting needs a restart.
+    pub fn reload(&mut self) -> Result<String, String> {
+        let path = &self.cfg.config_path;
+        let c = if path.as_os_str().is_empty() {
+            Config::default()
+        } else {
+            match crate::config::load(Some(&path.to_string_lossy())) {
+                Ok(c) => c,
+                // a removed config file means the defaults
+                Err(e) if e.kind() == ErrorKind::NotFound => Config::default(),
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        for (t, n) in [(&mut self.db.tiers.raw, c.tiers.raw), (&mut self.db.tiers.m1, c.tiers.m1), (&mut self.db.tiers.m15, c.tiers.m15)] {
+            t.retention = n.retention;
+        }
+        self.db.budgets = c.budgets;
+        self.db.jobs_retention = c.jobs_retention;
+        if let Some(j) = &mut self.jobs {
+            j.set_retention(c.jobs_retention);
+        }
+        if let Some(a) = &mut self.agents {
+            a.set_retention(c.agents_retention);
+        }
+        self.store_info.clear();
+        self.build_info();
+        let d = |s: i64| s.div_euclid(86400);
+        let b = |x: Option<u64>| x.map_or("off".to_string(), budget::fmt_size);
+        let msg = format!(
+            "reloaded {}: retention raw {} d, 1m {} d, 15m {} d, jobs {} d; budget raw {}, 1m {}, 15m {}, jobs {}, total {}",
+            path.display(),
+            d(c.tiers.raw.retention),
+            d(c.tiers.m1.retention),
+            d(c.tiers.m15.retention),
+            d(c.jobs_retention),
+            b(c.budgets.cat[0]),
+            b(c.budgets.cat[1]),
+            b(c.budgets.cat[2]),
+            b(c.budgets.cat[3]),
+            b(c.budgets.total)
+        );
+        Ok(msg)
     }
 
     pub fn run(&mut self) -> io::Result<()> {
         let now = sys::now();
         self.db.recover(&mut self.reg, now)?;
+        // retention and budgets as configured now, not only from the next seal
+        self.db.retention(now);
         match listen_local(&self.cfg.socket) {
             Ok(l) => {
                 self.listeners.push(Listener::Local(l));
@@ -635,6 +714,12 @@ impl<'a> Daemon<'a> {
         let mut next_ns = sys::now_ns().div_euclid(iv) * iv + iv;
         let mut pfds: Vec<crate::sys::PollFd> = Vec::new();
         while !stopping() {
+            if RELOAD.swap(false, Ordering::AcqRel) {
+                match self.reload() {
+                    Ok(m) => elog!("{m}"),
+                    Err(e) => elog!("reload failed, settings unchanged: {e}"),
+                }
+            }
             let wait_ns = next_ns - sys::now_ns();
             if wait_ns <= 0 {
                 let t = next_ns.div_euclid(1_000_000_000) as i64;
@@ -1079,6 +1164,18 @@ impl<'a> Daemon<'a> {
                     self.col.sensor_list(&self.reg, &self.sample, s);
                 });
             }
+            req::RELOAD => {
+                // changes what the daemon deletes: never from the network
+                if self.clients[ci].tcp {
+                    return Err("LocalOnly");
+                }
+                let m = self.reload().map_err(|e| {
+                    elog!("reload failed, settings unchanged: {e}");
+                    "ReloadFailed"
+                })?;
+                elog!("{m}");
+                text_frame(&mut self.text_buf, out, resp::RELOADED, |s| s.push_str(&m));
+            }
             _ => return Err("UnknownRequest"),
         }
         Ok(())
@@ -1215,6 +1312,49 @@ mod tests {
 
     fn read_answer(d: &mut Daemon, c: &mut LocalStream) -> (u8, Vec<u8>) {
         read_answer_of(d, 0, c)
+    }
+
+    /// `l` re-reads [retention] and [budget] from the config file for a
+    /// local client, and is refused over TCP; the info advertises the new
+    /// figures at once.
+    #[test]
+    fn reload_is_local_only_and_takes_new_retention_and_budgets() {
+        let (root, mut cfg) = test_cfg("dreload");
+        let file = root.0.join("config.toml");
+        std::fs::write(&file, "# mine\n[retention]\nraw = 30\n").unwrap();
+        cfg.config_path = file.clone();
+        let mut d = test_daemon(&cfg);
+        d.build_info();
+        let info = String::from_utf8_lossy(&d.info).into_owned();
+        assert!(info.contains("\nstore.raw=0,,2592000,,0\n") && info.contains("\nstore.total=0,,,,0\n"), "{info}");
+        std::fs::write(&file, "# mine\n[retention]\nraw = 7\njobs = 20\n[budget]\nraw = \"1M\"\ntotal = 2G\n").unwrap();
+        let mut reload = Vec::new();
+        proto::simple(&mut reload, req::RELOAD);
+        let mut c = attach(&mut d);
+        d.clients[0].tcp = true;
+        c.write_all(&reload).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        assert_eq!((ty, String::from_utf8_lossy(&body).as_ref()), (resp::ERR, "LocalOnly"));
+        assert_eq!(d.db.tiers.raw.retention, 30 * 86400, "unchanged");
+        d.clients[0].tcp = false;
+        c.write_all(&reload).unwrap();
+        d.read_client(0);
+        let (ty, body) = read_answer(&mut d, &mut c);
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(ty, resp::RELOADED, "{body}");
+        assert!(body.contains("retention raw 7 d") && body.contains("budget raw 1M") && body.contains("total 2G"), "{body}");
+        assert_eq!(
+            (d.db.tiers.raw.retention, d.db.jobs_retention, d.db.budgets.cat[0], d.db.budgets.total),
+            (7 * 86400, 20 * 86400, Some(1 << 20), Some(2 << 30))
+        );
+        assert_eq!(d.db.tiers.m1.retention, Config::default().tiers.m1.retention);
+        let info = String::from_utf8_lossy(&d.info).into_owned();
+        assert!(info.contains("\nstore.raw=0,,604800,1048576,0\n") && info.contains("\nstore.total=0,,,2147483648,0\n"), "{info}");
+        // a broken file leaves the settings as they were
+        std::fs::write(&file, "[budget]\nraw = lots\n").unwrap();
+        assert!(d.reload().is_err());
+        assert_eq!(d.db.budgets.cat[0], Some(1 << 20));
     }
 
     /// `p` scans on demand (rates on a later request), falls back to cpu for
