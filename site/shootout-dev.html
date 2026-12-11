@@ -44,7 +44,7 @@
 <header id="top">
   <nav class="section-tabs" aria-label="Shootout pages"><a href="shootout.html">Performance</a><a class="is-active" aria-current="page" href="shootout-dev.html">Dev experience</a></nav>
   <h1>Dev experience</h1>
-  <p class="lede">Build speed, codebase size, byte-for-byte parity against Zig, bugs uncovered during porting, safety checks, agent effort, and the concrete friction each language introduced. Rust was chosen and is now <code>bedside</code>; the Rust row here is a frozen copy of that implementation, kept with the others in <a href="https://github.com/theontho/bedside/tree/main/testlangs">testlangs/</a>. Build, size and parity figures cover all sixteen implementations (10 December); the bug, safety-tool and effort sections describe how the original eleven were written.</p>
+  <p class="lede">Build speed, codebase size, byte-for-byte parity against Zig, bugs uncovered during porting, safety checks, agent effort, and the concrete friction each language introduced. Rust was chosen and is now <code>bedside</code>; the Rust row here is a frozen copy of that implementation, kept with the others in <a href="https://github.com/theontho/bedside/tree/main/testlangs">testlangs/</a>. Build, size and parity figures cover all sixteen implementations (10 December). The bug, safety-tool and effort sections also cover all sixteen, with Kotlin/Native and Kotlin/JVM counted once, since they are one codebase.</p>
   <noscript><p class="noscript">Charts and expandable tables require JavaScript. The static report is in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p></noscript>
 
   <nav class="subnav" aria-label="On this page">
@@ -58,7 +58,7 @@
     <a href="#friction">Per-language notes</a>
   </nav>
 
-  <p><strong>How the ports were built.</strong> Every implementation was written by Claude agents (<code>claude-opus-5-5</code>), using the Zig source, format and protocol specs, and earlier ports' notes. The original eleven came from one long Claude Code session (19.75 active coordinator hours across 22.3 wall hours); first versions took 1.6 to 3.9 active hours in every language, and most debugging hours went into matching Zig's output quirks byte for byte. Java, C#, Kotlin and Common Lisp followed on 10 December, written to the same rules and checked with the same parity harness. Kotlin is one codebase that builds both a native binary and a JVM jar.</p>
+  <p><strong>How the ports were built.</strong> Every implementation was written by Claude agents (<code>claude-opus-5-5</code>), using the Zig source, format and protocol specs, and earlier ports' notes. The original eleven came from one long Claude Code session (19.75 active coordinator hours across 22.3 wall hours); first versions took 1.6 to 3.9 active hours in every language, and most debugging hours went into matching Zig's output quirks byte for byte. Java, C#, Kotlin and Common Lisp followed on 10 December from a second session (7.24 active coordinator hours across 9.5 wall hours, a session that also ran the leveling fixes and the re-measurement), written to the same rules and checked with the same parity harness. Kotlin is one codebase that builds both a native binary and a JVM jar.</p>
 
   <p class="small muted">One colour per language in every chart:</p>
   <ul id="langkey" class="langkey" aria-label="Language colours"></ul>
@@ -102,7 +102,7 @@
 
 <section id="bugs" aria-labelledby="bugs-h">
   <h2 id="bugs-h">Zig bugs found while porting</h2>
-  <p>Re-reading the Zig reference under ten other type and memory models (the original eleven ports) exposed bugs that unit tests missed. Counts list new bugs per port (duplicates omitted); all are fixed or logged in <a href="https://github.com/theontho/bedside/blob/main/docs/PARITY.md">parity/REPORT.md</a>.</p>
+  <p>Re-reading the Zig reference in fourteen other languages exposed bugs that unit tests missed. Counts list new bugs per port (duplicates omitted). The original eleven's are fixed or logged in <a href="https://github.com/theontho/bedside/blob/main/docs/PARITY.md">parity/REPORT.md</a>; the later four's are listed in each port's <code>docs/COMPARISON.md</code>. The later four ported a Zig source in which the earlier findings were already fixed, and their brief had them read earlier ports' notes first; the Lisp notes say the Rust, Odin, C and Nim notes served as a list of Zig bugs not to copy.</p>
   <div class="chart"><p class="chart-title">New Zig bugs found, by port</p><div id="c-bugs"></div></div>
   <div class="tablewrap">
     <table>
@@ -118,6 +118,10 @@
         <tr><th scope="row">Objective-C</th><td>2</td><td>three mounts on one path labelled <code>data-2-3</code></td></tr>
         <tr><th scope="row">Python</th><td>1 (+1 repeat)</td><td>import panicked on out-of-order timestamps</td></tr>
         <tr><th scope="row">TypeScript</th><td>0 new</td><td>reproduced SIGPIPE, idle-client, and F-key issues</td></tr>
+        <tr><th scope="row">Java</th><td>0 new</td><td>the two <code>collect_macos.zig</code> bugs earlier ports found were already fixed in the source it ported</td></tr>
+        <tr><th scope="row">C#</th><td>3</td><td><code>export --until</code> at the i64 maximum with a negative <code>--since</code> panicked (<code>end - start</code> before the range check); battery text too long for its 24-byte buffer panicked the CPU box; huge CPU times panicked the process box's <code>min</code> unit (<code>@intFromFloat</code>)</td></tr>
+        <tr><th scope="row">Kotlin (Native and JVM)</th><td>0 (+1 latent)</td><td>none that change behaviour with current inputs; latent: <code>readFans</code> reads <code>F{k}Ac</code> by the fan's position, not its SMC index, so a skipped fan would shift the rest</td></tr>
+        <tr><th scope="row">Common Lisp</th><td>3 (+1 also found by C#)</td><td>jobs view drew labels from a freed arena after a failed reparse; 1e300 sensor <code>min</code> panicked the panels; prefilled frames left in the buffer showed "waiting for data"</td></tr>
         <tr><th scope="row">parity harness</th><td>11 (Z1-Z11)</td><td>TUI killed by SIGPIPE when daemon closed; 64 idle clients locking out new connections</td></tr>
       </tbody>
     </table>
@@ -127,7 +131,7 @@
 
 <section id="safety" aria-labelledby="safety-h">
   <h2 id="safety-h">Safety checks, sanitizers, and fuzzing</h2>
-  <p>Runtime checks enabled in the installed release binaries, static/dynamic checkers, and peak recorded fuzz runs for the original eleven. Every port also passed the 440-archive LZMA bit-flip corpus identically to Zig. Of the later five, Java, C# and both Kotlin builds are memory-safe with bounds checks and wrapping integers, with native calls confined to a small FFI layer; Common Lisp runs at SBCL's default safety, which checks types and bounds and has no integer overflow at all, since integers grow into bignums.</p>
+  <p>Runtime checks enabled in the installed release binaries, static/dynamic checkers, and peak recorded fuzz runs. The original eleven each passed the 440-archive LZMA bit-flip corpus identically to Zig; the later four's notes record no run of that corpus, though C# matched Zig on 800 truncations and bit flips of 15 xz archives. Java, C# and both Kotlin builds are memory-safe with bounds checks, with native calls confined to a small FFI layer; Java and Kotlin integers wrap silently, so the ports spell out Zig's checks, while C# turns on checked arithmetic for the whole build. Common Lisp compiles everything at safety 1 or higher, which keeps type and bounds checks, and has no integer overflow at all, since integers grow into bignums.</p>
   <div class="tablewrap">
     <table>
       <thead><tr><th scope="col">port</th><th scope="col">checks left on in release</th><th scope="col">sanitizers / checkers</th><th scope="col">peak fuzz runs</th></tr></thead>
@@ -143,6 +147,10 @@
         <tr><th scope="row">Objective-C</th><td>none in C core; ARC for objects</td><td>ASan + UBSan on unit tests; <code>leaks</code> 0</td><td>chunks 100k (release) + 3k (ASan), WAL 3k</td></tr>
         <tr><th scope="row">Python</th><td>memory-safe outside ctypes; exceptions, arbitrary-precision ints</td><td><code>mypy --strict</code>, <code>python -X dev -W error</code></td><td>5k per target: chunks, WALs, queries, frames, jobs, import</td></tr>
         <tr><th scope="row">TypeScript</th><td>memory-safe; doubles (<code>bigint</code> for i64)</td><td><code>tsc</code> strict + <code>noUncheckedIndexedAccess</code></td><td>20k iterations (95M checks): WAL, chunks, jobs, frames, xz</td></tr>
+        <tr><th scope="row">Java</th><td>JVM bounds and null checks; integers wrap, <code>Math.*Exact</code> where Zig would panic; FFM segments checked except <code>reinterpret</code> of C pointers</td><td><code>javac -Xlint:all</code> (warnings); <code>leaks</code>: no CF/IOKit objects leaked</td><td><code>fuzz-chunks</code> 200k, <code>fuzz-wal</code> 20k (both hosts)</td></tr>
+        <tr><th scope="row">C#</th><td><code>CheckForOverflowUnderflow</code> on the whole build (checked arithmetic and casts); array and span bounds</td><td><code>TreatWarningsAsErrors</code> with analyzers; nullable reference types</td><td><code>fuzz-chunks</code> 200k, <code>fuzz-wal</code> 20k; 260 mutated import corpora; xz 800 truncations and bit flips</td></tr>
+        <tr><th scope="row">Kotlin (Native and JVM)</th><td>bounds checks on both targets; integers wrap, saturating helpers where Zig saturates; untrusted float-to-int saturates</td><td><code>leaks --atExit</code> 0 (native, 100 samples)</td><td>native: <code>fuzz-chunks</code> 200k, <code>fuzz-wal</code> 20k; JVM: chunks 33k, WAL 3k; TUI hostile fuzz 2.5k</td></tr>
+        <tr><th scope="row">Common Lisp</th><td>safety 1 everywhere: bounds, declared types, argument counts; bignums, no overflow; 3 raw-memory primitives range-checked by hand</td><td>build fails on any full compiler WARNING and on a function defined twice (strict mode: also on calls to undefined functions)</td><td><code>fuzz-chunks</code> 200k (both hosts), <code>fuzz-wal</code> 20k; TUI hostile fuzz 2.5k; 91-file corrupt import corpus</td></tr>
       </tbody>
     </table>
   </div>
@@ -155,7 +163,8 @@
   <div class="chart"><p class="chart-title">Writing the first version, active hours</p><div id="c-effort-first"></div></div>
   <div class="chart"><p class="chart-title">All active hours, by phase</p><div id="c-effort-total"></div></div>
   <div id="t-effort"></div>
-  <p>Initial ports finished in 1.6 to 3.9 active hours and 370 to 660 tool calls across all eleven languages (Python, Odin, TypeScript, and Rust fastest at 1.6 to 2.2 h; C++, Zig, Objective-C, Go, and C at 3.2 to 3.9 h). Zig's total includes initial feature design plus harness commands naming <code>vitals-zig</code>; Rust and C carry larger catch-up and QA totals because they were written first while Zig still changed. Every port had to reimplement Zig's <code>{d}</code> float formatter (<code>zfmt</code>) to match output byte for byte.</p>
+  <p>The original eleven's first versions took 1.6 to 3.9 active hours and 370 to 660 tool calls (Python, Odin, TypeScript, and Rust fastest at 1.6 to 2.2 h; C++, Zig, Objective-C, Go, and C at 3.2 to 3.9 h). Zig's total includes initial feature design plus harness commands naming <code>vitals-zig</code>; Rust and C carry larger catch-up and QA totals because they were written first while Zig still changed. Every port had to reimplement Zig's <code>{d}</code> float formatter (<code>zfmt</code>) to match output byte for byte.</p>
+  <p>The later four come from the second session's logs and are not directly comparable. Their first versions took 3.9 h and 543 calls (Java), 5.2 h and 630 (C#), 7.5 h and 713 (Kotlin, both targets) and 7.7 h and 859 (Common Lisp); each port used 5 to 10 helper agents on separate modules in parallel, and parallel hours add up. They were written after the others, with the earlier ports as references: the port brief had each agent read earlier ports' notes and port C's <code>zigfmt.c</code>, and 137 of their calls (1.2 h) named earlier ports' files. Their first-version phase also includes what the brief required before an agent reported done: full parity runs on the Mac and gpu-box, fuzzing, and 5-minute runtime-setting measurements. Calls that named the Zig reference (4.6 h, reading and building it) or earlier ports are not in their rows. Fixes are the leveling passes that evened out hot paths across ports; Java's and Kotlin's audit/QA hours are mostly JVM builds and runs in the re-measurement, which was still running when the logs were read (20:10, 10 December). The second session's leveling of the original eleven (1,630 calls, 10.8 active hours) is not added to their rows.</p>
 </section>
 
 <section id="friction" aria-labelledby="friction-h">
