@@ -2,8 +2,9 @@
 //! for crash safety, hourly sealing into chunk files, rollups and retention.
 use crate::codec::{self, MISSING, Put, Reader, Scratch};
 use crate::series::Registry;
-use crate::store::{self, ChunkWriter, Kind, QueryResult, RawSeries, Tiers};
+use crate::store::{self, OwnedSeries, QueryResult, RawSeries, Tiers};
 use crate::{elog, sys};
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -39,6 +40,33 @@ pub struct Db {
     /// retention they weigh `total` with (crate::budget)
     pub budgets: crate::budget::Budgets,
     pub jobs_retention: i64,
+    /// Sealed hours not yet stored (a full disk), oldest first: stored in
+    /// that order, so that a later seal of the same hour wins
+    pending: VecDeque<Pending>,
+    /// n for the next `wal.<n>`
+    next_pending: u64,
+    last_retry_ns: u64,
+    pub retry_every_ns: u64,
+    /// The last WAL write failed part way: cut the file back to `wal_bytes`
+    /// before writing again
+    wal_torn: bool,
+    wal_failing: bool,
+    /// Steps that fail as on a full disk (see `fault`)
+    #[cfg(test)]
+    faults: Vec<&'static str>,
+}
+
+/// More sealed hours than this waiting to be stored: the oldest leaves
+/// memory (its `wal.<n>`, if any, stays for the next start).
+const MAX_PENDING: usize = 168;
+
+/// A sealed hour waiting to be stored.
+struct Pending {
+    start: i64,
+    /// the hour encoded as a raw chunk file
+    chunk: Vec<u8>,
+    /// `wal.<n>`: the hour's WAL, kept so that a crash does not lose it
+    wal: Option<PathBuf>,
 }
 
 struct Replay {
@@ -77,6 +105,14 @@ impl Db {
             quiet: false,
             budgets: crate::budget::Budgets::default(),
             jobs_retention: 180 * 86400,
+            pending: VecDeque::new(),
+            next_pending: 0,
+            last_retry_ns: 0,
+            retry_every_ns: 60_000_000_000,
+            wal_torn: false,
+            wal_failing: false,
+            #[cfg(test)]
+            faults: Vec::new(),
         }
     }
 
@@ -200,19 +236,68 @@ impl Db {
         self.wal_scratch = p;
     }
 
-    /// Write buffered WAL records and fsync.
+    /// Write buffered WAL records and fsync. On failure the records stay
+    /// buffered (and in memory) for the next call.
     pub fn sync(&mut self) {
-        if self.wal_buf.is_empty() {
+        if self.wal_buf.is_empty() || self.wal.is_none() {
             return;
         }
-        let Some(f) = self.wal.as_mut() else { return };
-        if let Err(e) = f.write_all(&self.wal_buf) {
-            elog!("WAL write failed: {e}");
-            return;
+        match self.write_wal() {
+            Ok(()) => {
+                if self.wal_failing && !self.quiet {
+                    elog!("WAL writes work again");
+                }
+                self.wal_failing = false;
+                self.wal_bytes += self.wal_buf.len() as u64;
+                self.wal_buf.clear();
+            }
+            Err(e) => {
+                // once, not every few seconds while the disk stays full
+                if !self.wal_failing {
+                    elog!("WAL write failed: {e}; retrying");
+                }
+                self.wal_failing = true;
+            }
+        }
+    }
+
+    /// Append `wal_buf` to the WAL and fsync. A write that fails part way
+    /// leaves a torn record; the file is cut back to its last good length
+    /// (`wal_bytes`) before anything else is appended, or replay would stop
+    /// at that record and drop every one after it.
+    fn write_wal(&mut self) -> io::Result<()> {
+        if self.wal_torn {
+            self.truncate_wal()?;
+            self.wal_torn = false;
+        }
+        let fault = self.fault("wal");
+        let f = self.wal.as_mut().expect("checked by sync");
+        let res = match fault {
+            // half a write, as a full disk can leave
+            Err(e) => f.write_all(&self.wal_buf[..self.wal_buf.len() / 2]).and(Err(e)),
+            Ok(()) => f.write_all(&self.wal_buf),
+        };
+        if let Err(e) = res {
+            self.wal_torn = self.truncate_wal().is_err();
+            return Err(e);
         }
         let _ = sys::fsync(f);
-        self.wal_bytes += self.wal_buf.len() as u64;
-        self.wal_buf.clear();
+        Ok(())
+    }
+
+    fn truncate_wal(&self) -> io::Result<()> {
+        // through a second handle: Windows refuses set_len on one opened for append
+        OpenOptions::new().write(true).open(self.wal_path())?.set_len(self.wal_bytes)
+    }
+
+    /// Test hook: fail `step` the way a full disk would.
+    fn fault(&self, step: &str) -> io::Result<()> {
+        #[cfg(test)]
+        if self.faults.contains(&step) {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, format!("injected failure at {step}")));
+        }
+        let _ = step;
+        Ok(())
     }
 
     fn wal_reset(&mut self) -> io::Result<()> {
@@ -227,13 +312,18 @@ impl Db {
         self.wal.as_ref().unwrap().set_len(0)?;
         self.wal_buf.clear();
         self.wal_bytes = 0;
+        self.wal_torn = false;
         self.wal_header();
         Ok(())
     }
 
     /// Recover the open chunk from the WAL (tolerating a torn tail), then start
-    /// a fresh WAL. A stale chunk (not the current hour) is sealed right away.
+    /// a fresh WAL. A chunk that is not the current hour (past, or ahead of a
+    /// clock that was set back) is sealed right away, as is one whose raw
+    /// chunk file exists already (merged into it). Hours whose seal had
+    /// failed (`wal.<n>`) are queued first.
     pub fn recover(&mut self, reg: &mut Registry, now: i64) -> io::Result<()> {
+        self.load_pending();
         let data = match sys::read_file(self.wal_path(), 1 << 30) {
             Ok(d) => d,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -244,12 +334,13 @@ impl Db {
         };
         let res = self.replay(reg, &data);
         if res.ok {
+            // A raw chunk file for the WAL's hour: either sealed before a
+            // crash cut the WAL (then sealing again changes nothing in it,
+            // but rebuilds rollups a crash may have cut short) or an hour
+            // reopened after the clock was set back (then the WAL holds
+            // samples the file lacks). Merging covers both.
             let chunk = self.root.join("raw").join(store::chunk_name(self.open_start));
-            if chunk.exists() {
-                // sealed but not truncated before a crash: the chunk file is complete
-                self.clear_open();
-                self.open_start = self.tiers.raw.chunk_start(now);
-            } else if self.open_start + self.tiers.raw.chunk_secs as i64 <= now {
+            if chunk.exists() || self.open_start != self.tiers.raw.chunk_start(now) {
                 self.seal_open(reg)?;
                 self.open_start = self.tiers.raw.chunk_start(now);
             }
@@ -364,10 +455,13 @@ impl Db {
         if self.wal.is_none() {
             self.recover(reg, t)?;
         }
-        if t < self.open_start {
-            return Ok(()); // clock went backwards; drop
+        if !self.pending.is_empty() && sys::mono_ns().saturating_sub(self.last_retry_ns) >= self.retry_every_ns {
+            self.retry_pending();
         }
-        if t >= self.open_start + self.tiers.raw.chunk_secs as i64 {
+        // The hour is over, or the clock was set back before it: seal it and
+        // open the hour of t. After a step back that hour may have a raw
+        // chunk file already; sealing merges into it.
+        if t >= self.open_start + self.tiers.raw.chunk_secs as i64 || t < self.open_start {
             self.seal_open(reg)?;
             self.open_start = self.tiers.raw.chunk_start(t);
             self.wal_reset()?;
@@ -388,36 +482,147 @@ impl Db {
         Ok(())
     }
 
-    /// Encode the open chunk to raw/<start>.vch, update rollups, apply retention.
-    pub fn seal_open(&mut self, reg: &Registry) -> io::Result<()> {
+    /// The open chunk encoded as a raw chunk file; None when it holds no value.
+    fn encode_open(&mut self, reg: &Registry) -> io::Result<Option<Vec<u8>>> {
         if self.cols.iter().all(|c| c.is_none()) {
-            return Ok(());
+            return Ok(None);
         }
-        let mut w = ChunkWriter::new(Kind::Raw, self.open_start, self.interval, self.slots);
-        // i64 copies of every column, kept for the rollups
-        let mut copies: Vec<(u32, Vec<i64>)> = Vec::new();
-        for (id, c) in self.cols.iter().enumerate() {
-            let Some(c) = c else { continue };
-            let v64: Vec<i64> = c.iter().map(|&x| if x == NONE32 { MISSING } else { x as i64 }).collect();
-            let s = reg.get(id as u32);
-            w.add_series(&mut self.scratch, &s.name, s.scale, &[&v64])?;
-            copies.push((id as u32, v64));
-        }
-        sys::write_atomic(self.root.join("raw"), &store::chunk_name(self.open_start), &w.finish())?;
-        let raws: Vec<RawSeries> = copies
-            .iter()
-            .map(|(id, v)| {
-                let s = reg.get(*id);
-                RawSeries { name: &s.name, scale: s.scale, vals: v }
+        let series: Vec<OwnedSeries> = (self.cols.iter().enumerate())
+            .filter_map(|(id, c)| {
+                let s = reg.get(id as u32);
+                let vals = c.as_ref()?.iter().map(|&x| if x == NONE32 { MISSING } else { x as i64 }).collect();
+                Some(OwnedSeries { name: s.name.clone(), scale: s.scale, vals })
             })
             .collect();
-        for tier in self.tiers.rollups() {
-            if let Err(e) = store::rollup_into(&mut self.scratch, &self.root, &tier, self.open_start, self.interval, &raws) {
-                elog!("rollup {} failed: {e}", tier.name);
+        store::encode_raw(&mut self.scratch, self.open_start, self.interval, self.slots, &series).map(Some)
+    }
+
+    /// Seal the open chunk: queue it, then store every queued hour that can
+    /// be stored now. One that cannot (a full disk) stays queued and is
+    /// retried from `append` about once a minute, while the next hour is
+    /// collected as usual; its WAL is renamed `wal.<n>` so that a crash
+    /// before then does not lose it. The caller starts a new WAL.
+    fn seal_open(&mut self, reg: &Registry) -> io::Result<()> {
+        let Some(chunk) = self.encode_open(reg)? else { return Ok(()) };
+        let start = self.open_start;
+        self.clear_open();
+        self.pending.push_back(Pending { start, chunk, wal: None });
+        let Err(e) = self.store_pending() else { return Ok(()) };
+        // still queued, and last: store_pending stops at the first failure
+        self.sync();
+        self.wal = None;
+        let path = self.root.join(format!("wal.{}", self.next_pending));
+        match std::fs::rename(self.wal_path(), &path) {
+            Ok(()) => {
+                sys::fsync_dir(&self.root);
+                self.next_pending += 1;
+                self.pending.back_mut().expect("queued above").wal = Some(path);
+            }
+            Err(re) => elog!("cannot keep the WAL of hour {start} ({re}); only memory holds it until it is stored"),
+        }
+        if self.pending.len() > MAX_PENDING {
+            let p = self.pending.pop_front().expect("not empty");
+            elog!("{MAX_PENDING} hours wait to be stored: dropping hour {} from memory", p.start);
+        }
+        elog!("storing hour {start} failed: {e}; {} hour(s) kept, retrying every minute", self.pending.len());
+        self.last_retry_ns = sys::mono_ns();
+        Ok(())
+    }
+
+    /// Store queued hours oldest first, stopping at the first failure.
+    fn store_pending(&mut self) -> io::Result<()> {
+        while let Some(p) = self.pending.pop_front() {
+            if let Err(e) = self.store(p.start, &p.chunk) {
+                self.pending.push_front(p);
+                return Err(e);
+            }
+            if let Some(w) = &p.wal {
+                let _ = std::fs::remove_file(w);
             }
         }
-        self.clear_open();
+        Ok(())
+    }
+
+    fn retry_pending(&mut self) {
+        self.last_retry_ns = sys::mono_ns();
+        let n = self.pending.len();
+        if self.store_pending().is_ok() && !self.quiet {
+            elog!("stored {n} hour(s) that had failed to store");
+        }
+    }
+
+    /// Queue the hours left in `wal.<n>` files (seals that failed before a
+    /// restart), in order of n, and try to store them.
+    fn load_pending(&mut self) {
+        let mut ns: Vec<u64> = sys::list_dir(&self.root).iter().filter_map(|n| n.strip_prefix("wal.")?.parse().ok()).collect();
+        ns.sort_unstable();
+        for n in ns {
+            self.next_pending = self.next_pending.max(n + 1);
+            let path = self.root.join(format!("wal.{n}"));
+            if self.pending.iter().any(|p| p.wal.as_ref() == Some(&path)) {
+                continue;
+            }
+            let mut db = Db::detached(&self.root, self.tiers);
+            let mut reg = Registry::new();
+            let data = sys::read_file(&path, 1 << 30).unwrap_or_default();
+            let chunk = if db.replay(&mut reg, &data).ok { db.encode_open(&reg).ok().flatten() } else { None };
+            match chunk {
+                Some(chunk) => self.pending.push_back(Pending { start: db.open_start, chunk, wal: Some(path) }),
+                None => {
+                    elog!("{}: no samples to recover, removing it", path.display());
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        if !self.pending.is_empty() {
+            self.retry_pending();
+        }
+    }
+
+    /// Store one sealed hour: time retention and budgets first (they may
+    /// free the space this needs), then the rollups, then the raw chunk,
+    /// merged with a raw chunk already there for that hour (one sealed
+    /// before a crash cut the WAL, or an hour reopened after the clock was
+    /// set back); a chunk there that does not decode is moved aside. The
+    /// rollups go first so that an existing raw chunk means its rollups were
+    /// written too: running them again is harmless, since an hour only
+    /// overwrites its own buckets.
+    fn store(&mut self, start: i64, chunk: &[u8]) -> io::Result<()> {
+        self.retention(sys::now());
+        let Ok(mut series) = store::decode_raw(chunk, start, self.interval, self.slots) else {
+            // cannot happen (encode_open wrote it); do not block the queue
+            elog!("hour {start} does not decode; dropping it");
+            return Ok(());
+        };
+        let dir = self.root.join("raw");
+        let merged = match store::read_chunk(&dir, start) {
+            Ok(old) => match store::decode_raw(&old, start, self.interval, self.slots) {
+                Ok(old) => {
+                    store::merge_raw(&mut series, old);
+                    true
+                }
+                Err(_) => {
+                    store::preserve_corrupt(&dir, start);
+                    false
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        self.fault("rollup")?;
+        let raws: Vec<RawSeries> = series.iter().map(|s| RawSeries { name: &s.name, scale: s.scale, vals: &s.vals }).collect();
+        for tier in self.tiers.rollups() {
+            store::rollup_into(&mut self.scratch, &self.root, &tier, start, self.interval, &raws)?;
+        }
+        let data = if merged {
+            std::borrow::Cow::Owned(store::encode_raw(&mut self.scratch, start, self.interval, self.slots, &series)?)
+        } else {
+            std::borrow::Cow::Borrowed(chunk)
+        };
+        self.fault("raw")?;
+        sys::write_atomic(&dir, &store::chunk_name(start), &data)?;
         self.sealed += 1;
+        // the budgets again, now counting this chunk
         self.retention(sys::now());
         Ok(())
     }
@@ -463,6 +668,211 @@ mod tests {
         w.u32le(p.len() as u32);
         w.u32le(codec::crc32(p));
         w.extend_from_slice(p);
+    }
+
+    /// An hour well inside raw retention, which every seal applies with
+    /// the real clock.
+    fn recent_hour() -> i64 {
+        Tiers::default().raw.chunk_start(sys::now()) - 10 * 3600
+    }
+
+    /// Value of `name` at `slot` in the raw chunk file of hour `start`.
+    fn raw_at(root: &Path, start: i64, name: &str, slot: usize) -> i64 {
+        let data = store::read_chunk(&root.join("raw"), start).unwrap();
+        let s = store::decode_raw(&data, start, 1, 3600).unwrap();
+        s.iter().find(|s| s.name == name).map_or(MISSING, |s| s.vals[slot])
+    }
+
+    /// Samples of "cpu" in minute `minute` of `hour`, from the 1m files.
+    fn m1_n(root: &Path, hour: i64, minute: usize) -> i64 {
+        let mut res = QueryResult::new(&["cpu"], hour, hour + 3600, 60, "1m");
+        store::query_files(root, &Tiers::default().m1, &mut res);
+        res.series[0].aggs[minute].n
+    }
+
+    fn fresh_db(root: &Path) -> (Db, Registry) {
+        let mut db = Db::new(root, Tiers::default()).unwrap();
+        db.quiet = true;
+        (db, Registry::new())
+    }
+
+    #[test]
+    fn rollups_are_rebuilt_after_a_crash_between_raw_chunk_and_rollups() {
+        // regression (#48): recover took an existing raw chunk as a finished
+        // seal and dropped the WAL, so rollups a crash had cut short were
+        // never built
+        let root = TmpDir::new("sealcrash");
+        let root = &root.0;
+        let hour = recent_hour();
+        let wal = {
+            let (mut db, mut reg) = fresh_db(root);
+            db.recover(&mut reg, hour).unwrap();
+            reg.add("cpu", 1);
+            for t in hour..hour + 100 {
+                db.append(&mut reg, t, &[t - hour]).unwrap();
+            }
+            db.sync();
+            let wal = std::fs::read(root.join("wal")).unwrap();
+            db.append(&mut reg, hour + 3600, &[1]).unwrap();
+            wal
+        };
+        assert_eq!(m1_n(root, hour, 0), 60);
+        // the state such a crash leaves: raw chunk written, rollups not, WAL intact
+        std::fs::remove_dir_all(root.join("1m")).unwrap();
+        std::fs::remove_dir_all(root.join("15m")).unwrap();
+        std::fs::write(root.join("wal"), &wal).unwrap();
+        let (mut db, mut reg) = fresh_db(root);
+        db.recover(&mut reg, hour + 3605).unwrap();
+        assert_eq!((m1_n(root, hour, 0), m1_n(root, hour, 1)), (60, 40));
+        assert_eq!(raw_at(root, hour, "cpu", 99), 99);
+    }
+
+    #[test]
+    fn a_failed_rollup_keeps_the_hour_until_it_can_be_stored() {
+        // regression (#48): a rollup that failed was only logged, after the
+        // raw chunk was written, so its hour never got rollups
+        let root = TmpDir::new("rollupfail");
+        let root = &root.0;
+        let hour = recent_hour();
+        {
+            let (mut db, mut reg) = fresh_db(root);
+            db.recover(&mut reg, hour).unwrap();
+            reg.add("cpu", 1);
+            for t in hour..hour + 10 {
+                db.append(&mut reg, t, &[t - hour]).unwrap();
+            }
+            db.faults = vec!["rollup"];
+            db.append(&mut reg, hour + 3600, &[1]).unwrap();
+            assert!(store::list_chunks(&root.join("raw")).is_empty(), "no raw chunk without its rollups");
+            assert!(root.join("wal.0").exists());
+            db.sync();
+            // a crash
+        }
+        let (mut db, mut reg) = fresh_db(root);
+        db.recover(&mut reg, hour + 3605).unwrap();
+        assert_eq!(raw_at(root, hour, "cpu", 9), 9);
+        assert_eq!(m1_n(root, hour, 0), 10);
+        assert!(!root.join("wal.0").exists());
+        // the open hour survived too
+        assert_eq!(db.value_at(reg.find("cpu").unwrap(), hour + 3600), 1);
+    }
+
+    #[test]
+    fn a_full_disk_keeps_collecting_and_stores_the_hour_later() {
+        // regression (#49): a failed seal dropped every later sample, and
+        // retention, which could have freed space, ran only after a seal
+        // that succeeded
+        let root = TmpDir::new("diskfull");
+        let root = &root.0;
+        let hour = recent_hour();
+        let expired = hour - 40 * 86400;
+        let (mut db, mut reg) = fresh_db(root);
+        std::fs::write(root.join("raw").join(store::chunk_name(expired)), b"old").unwrap();
+        db.recover(&mut reg, hour).unwrap();
+        let cpu = reg.add("cpu", 1);
+        for t in hour..hour + 10 {
+            db.append(&mut reg, t, &[t - hour]).unwrap();
+        }
+        db.faults = vec!["rollup", "raw"];
+        db.append(&mut reg, hour + 3600, &[7]).unwrap();
+        db.append(&mut reg, hour + 3601, &[8]).unwrap();
+        assert_eq!((db.value_at(cpu, hour + 3600), db.value_at(cpu, hour + 3601)), (7, 8));
+        assert_eq!(store::list_chunks(&root.join("raw")), Vec::<i64>::new(), "retention ran before the write");
+        assert!(root.join("wal.0").exists());
+        // space is free again; the next retry (once a minute) stores the hour
+        db.faults.clear();
+        db.append(&mut reg, hour + 3602, &[9]).unwrap();
+        assert!(store::list_chunks(&root.join("raw")).is_empty(), "not retried within the minute");
+        db.retry_every_ns = 0;
+        db.append(&mut reg, hour + 3603, &[9]).unwrap();
+        assert_eq!(raw_at(root, hour, "cpu", 9), 9);
+        assert_eq!(m1_n(root, hour, 0), 10);
+        assert!(!root.join("wal.0").exists());
+        assert_eq!(db.value_at(cpu, hour + 3601), 8);
+    }
+
+    #[test]
+    fn a_wal_write_that_fails_part_way_does_not_corrupt_the_wal() {
+        // regression (#50): the retry appended the whole buffer after the
+        // torn record, where replay stops
+        let root = TmpDir::new("waltorn");
+        let root = &root.0;
+        let hour = recent_hour();
+        {
+            let (mut db, mut reg) = fresh_db(root);
+            db.recover(&mut reg, hour).unwrap();
+            reg.add("cpu", 1);
+            for t in hour..hour + 10 {
+                db.append(&mut reg, t, &[t - hour]).unwrap();
+            }
+            db.sync();
+            for t in hour + 10..hour + 20 {
+                db.append(&mut reg, t, &[t - hour]).unwrap();
+            }
+            db.faults = vec!["wal"];
+            db.sync();
+            db.faults.clear();
+            for t in hour + 20..hour + 30 {
+                db.append(&mut reg, t, &[t - hour]).unwrap();
+            }
+            db.sync();
+            // a crash
+        }
+        let (mut db, mut reg) = fresh_db(root);
+        db.recover(&mut reg, hour + 40).unwrap();
+        let cpu = reg.find("cpu").unwrap();
+        assert_eq!((db.value_at(cpu, hour + 15), db.value_at(cpu, hour + 29)), (15, 29));
+    }
+
+    #[test]
+    fn a_clock_set_back_seals_and_reopens_the_earlier_hour() {
+        // regression (#54): samples before the open hour were dropped until
+        // the clock came round to it again
+        let root = TmpDir::new("clockback");
+        let root = &root.0;
+        let hour = recent_hour();
+        let (mut db, mut reg) = fresh_db(root);
+        db.recover(&mut reg, hour).unwrap();
+        let cpu = reg.add("cpu", 1);
+        for t in hour..hour + 10 {
+            db.append(&mut reg, t, &[t - hour]).unwrap();
+        }
+        // the clock jumps ahead (sealing `hour`), then is set back into `hour`
+        for t in hour + 5 * 3600 + 10..hour + 5 * 3600 + 20 {
+            db.append(&mut reg, t, &[1000]).unwrap();
+        }
+        for t in hour + 20..hour + 30 {
+            db.append(&mut reg, t, &[t - hour]).unwrap();
+        }
+        assert_eq!((db.open_start, db.value_at(cpu, hour + 25)), (hour, 25));
+        assert_eq!(raw_at(root, hour + 5 * 3600, "cpu", 15), 1000);
+        // sealing `hour` again merges with its raw chunk rather than replacing it
+        db.append(&mut reg, hour + 3600, &[1]).unwrap();
+        assert_eq!((raw_at(root, hour, "cpu", 5), raw_at(root, hour, "cpu", 25)), (5, 25));
+        assert_eq!(m1_n(root, hour, 0), 20);
+    }
+
+    #[test]
+    fn recover_seals_a_wal_hour_ahead_of_the_clock() {
+        // regression (#54): a WAL hour in the future survived restarts, and
+        // every sample before it was dropped
+        let root = TmpDir::new("walahead");
+        let root = &root.0;
+        let hour = recent_hour();
+        {
+            let (mut db, mut reg) = fresh_db(root);
+            db.recover(&mut reg, hour + 5 * 3600).unwrap();
+            reg.add("cpu", 1);
+            db.append(&mut reg, hour + 5 * 3600 + 3, &[3]).unwrap();
+            db.close();
+        }
+        let (mut db, mut reg) = fresh_db(root);
+        db.recover(&mut reg, hour + 5).unwrap();
+        assert_eq!(db.open_start, hour);
+        assert_eq!(raw_at(root, hour + 5 * 3600, "cpu", 3), 3);
+        let cpu = reg.find("cpu").unwrap();
+        db.append(&mut reg, hour + 6, &[6]).unwrap();
+        assert_eq!(db.value_at(cpu, hour + 6), 6);
     }
 
     #[test]
