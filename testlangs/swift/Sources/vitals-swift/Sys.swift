@@ -104,6 +104,10 @@ struct Out {
         put(s)
         buf.append(10)
     }
+    /// Flush once 64 KiB are buffered (for writers that append to `buf`).
+    @inline(__always) mutating func maybeFlush() {
+        if buf.count >= 1 << 16 { flush() }
+    }
     mutating func flush() {
         if !buf.isEmpty { writeAll(fd, buf) }
         buf.removeAll(keepingCapacity: true)
@@ -532,6 +536,22 @@ func splitAll(_ s: String, _ sep: Character) -> [String] {
 }
 
 /// Integer with zero padding to `w` digits.
+/// pad0 onto a byte buffer.
+func appendPad0(_ out: inout [UInt8], _ v: Int, _ w: Int) {
+    if v < 0 { out.append(UInt8(ascii: "-")) }
+    let m = v.magnitude
+    var digits = 1
+    var x = m
+    while x >= 10 {
+        x /= 10
+        digits += 1
+    }
+    if digits < w {
+        for _ in digits..<w { out.append(48) }
+    }
+    appendDecimal(&out, UInt64(m))
+}
+
 func pad0(_ v: Int, _ w: Int) -> String {
     var s = String(abs(v))
     while s.count < w { s = "0" + s }
@@ -585,103 +605,178 @@ func cpad(_ s: String, _ w: Int, _ fill: Character = " ") -> String {
 
 // ---------------------------------------------------------------- Zig number formatting
 
-/// The shortest round-trip decimal digits of |v| and the position of the
-/// decimal point relative to them (value = 0.d1d2d3... * 10^point).
-/// Built on Swift's own shortest-digit `description` (stdlib, no Foundation).
-private func shortestDigits(_ desc: String) -> (digits: [UInt8], point: Int) {
-    var mant = Substring(desc)
-    var exp = 0
-    if let e = desc.firstIndex(where: { $0 == "e" || $0 == "E" }) {
-        mant = desc[..<e]
-        exp = Int(desc[desc.index(after: e)...]) ?? 0
-    }
-    var digits: [UInt8] = []
-    var point = -1
-    for c in mant.utf8 {
-        if c == UInt8(ascii: ".") {
-            point = digits.count
-        } else if c >= 48 && c <= 57 {
-            digits.append(c - 48)
-        }
-    }
-    if point < 0 { point = digits.count }
-    point += exp
-    // strip leading zeros
-    var lead = 0
-    while lead < digits.count && digits[lead] == 0 { lead += 1 }
-    if lead == digits.count { return ([], 0) }
-    digits.removeFirst(lead)
-    point -= lead
-    while let l = digits.last, l == 0 { digits.removeLast() }
-    return (digits, point)
-}
-
-private func formatDigits(_ neg: Bool, _ digitsIn: [UInt8], _ pointIn: Int, _ prec: Int?) -> String {
-    var digits = digitsIn
-    var point = pointIn
-    var out = neg ? "-" : ""
-    if let prec = prec {
-        let keep = point + prec
-        if keep < 0 {
-            digits = []
-        } else if keep < digits.count {
-            let up = digits[keep] >= 5
-            digits.removeSubrange(keep...)
-            if up {
-                var i = keep
-                while true {
-                    if i == 0 {
-                        digits.insert(1, at: 0)
-                        point += 1
-                        break
-                    }
-                    i -= 1
-                    if digits[i] == 9 {
-                        digits[i] = 0
-                    } else {
-                        digits[i] += 1
-                        break
-                    }
-                }
-            }
-        }
-    }
-    func at(_ i: Int) -> Character {
-        (i < 0 || i >= digits.count) ? "0" : Character(Unicode.Scalar(digits[i] + 48))
-    }
-    if point <= 0 {
-        out.append("0")
-    } else {
-        for i in 0..<point { out.append(at(i)) }
-    }
-    let fracN: Int
-    if let prec = prec {
-        fracN = prec
-    } else {
-        fracN = max(0, digits.count - point)
-    }
-    if fracN > 0 {
-        out.append(".")
-        for k in 0..<fracN { out.append(at(point + k)) }
-    }
-    return out
-}
-
 /// Zig `{d}` / `{d:.N}` for f64: shortest round-trip decimal in plain
 /// notation; with a precision, those shortest digits rounded half up.
 func zf(_ v: Double, _ prec: Int? = nil) -> String {
-    if v.isNaN { return "nan" }
-    if v.isInfinite { return v < 0 ? "-inf" : "inf" }
-    let (d, p) = shortestDigits(v.magnitude.description)
-    return formatDigits(v.sign == .minus, d, p, prec)
+    var b: [UInt8] = []
+    b.reserveCapacity(24)
+    zfAppend(&b, v, prec)
+    return String(decoding: b, as: UTF8.self)
 }
 
 /// The same for f32 values (their own shortest digits).
 func zf32(_ v: Float, _ prec: Int? = nil) -> String {
-    if v.isNaN { return "nan" }
-    if v.isInfinite { return v < 0 ? "-inf" : "inf" }
-    let (d, p) = shortestDigits(v.magnitude.description)
-    return formatDigits(v.sign == .minus, d, p, prec)
+    var b: [UInt8] = []
+    b.reserveCapacity(24)
+    if v.isNaN || v.isInfinite {
+        zfAppend(&b, Double(v), prec)
+    } else if let i = wholeDigits(Double(v.magnitude), 16_777_216, prec) {
+        zfWhole(&b, v.sign == .minus, i, prec)
+    } else {
+        var d = v.magnitude.description
+        d.withUTF8 { zfDigits(&b, v.sign == .minus, $0, prec) }
+    }
+    return String(decoding: b, as: UTF8.self)
+}
+
+/// `zf` written straight onto a byte buffer (export writes every cell so).
+func zfAppend(_ out: inout [UInt8], _ v: Double, _ prec: Int? = nil) {
+    if v.isNaN {
+        out.append(contentsOf: [110, 97, 110]) // nan
+        return
+    }
+    if v.isInfinite {
+        if v < 0 { out.append(UInt8(ascii: "-")) }
+        out.append(contentsOf: [105, 110, 102]) // inf
+        return
+    }
+    let neg = v.sign == .minus
+    if let i = wholeDigits(v.magnitude, 9_007_199_254_740_992, prec) {
+        zfWhole(&out, neg, i, prec)
+        return
+    }
+    var d = v.magnitude.description
+    d.withUTF8 { zfDigits(&out, neg, $0, prec) }
+}
+
+/// A whole number below `limit` (2^53 for f64, 2^24 for f32): its shortest
+/// round-trip digits are its own (neighbouring values are at most 1 apart),
+/// so they need no float-to-text conversion. Most stored values are whole.
+@inline(__always) private func wholeDigits(_ m: Double, _ limit: Double, _ prec: Int?) -> UInt64? {
+    if m >= limit || m != m.rounded(.towardZero) { return nil }
+    if let p = prec, p < 0 { return nil }
+    return UInt64(m)
+}
+
+@inline(__always) private func zfWhole(_ out: inout [UInt8], _ neg: Bool, _ i: UInt64, _ prec: Int?) {
+    if neg { out.append(UInt8(ascii: "-")) }
+    appendDecimal(&out, i)
+    if let p = prec, p > 0 {
+        out.append(UInt8(ascii: "."))
+        for _ in 0..<p { out.append(UInt8(ascii: "0")) }
+    }
+}
+
+/// Decimal digits of `v` onto `out`.
+@inline(__always) func appendDecimal(_ out: inout [UInt8], _ v: UInt64) {
+    if v < 10 {
+        out.append(UInt8(truncatingIfNeeded: v) &+ 48)
+        return
+    }
+    var tmp: (UInt64, UInt64, UInt64) = (0, 0, 0) // 24 bytes: room for 20 digits
+    var n = 0
+    withUnsafeMutableBytes(of: &tmp) { t in
+        var x = v
+        while x > 0 {
+            t[23 - n] = UInt8(truncatingIfNeeded: x % 10) &+ 48
+            x /= 10
+            n += 1
+        }
+        out.append(contentsOf: UnsafeRawBufferPointer(rebasing: t[(24 - n)...]))
+    }
+}
+
+/// Format a value from its shortest round-trip `description` (Swift's
+/// stdlib, no Foundation; plain or exponent notation): its digits and the
+/// position of the decimal point, then Zig's plain layout with the
+/// precision's rounding. Works in a stack buffer and writes onto `out`.
+private func zfDigits(_ out: inout [UInt8], _ neg: Bool, _ desc: UnsafeBufferPointer<UInt8>, _ prec: Int?) {
+    withUnsafeTemporaryAllocation(of: UInt8.self, capacity: desc.count + 2) { buf in
+        // digits at buf[start..<start+n]; value = 0.d1d2d3... * 10^point
+        var start = 1
+        var n = 0
+        var point = -1
+        var exp = 0
+        var i = 0
+        while i < desc.count {
+            let c = desc[i]
+            i += 1
+            if c == UInt8(ascii: "e") || c == UInt8(ascii: "E") {
+                var eneg = false
+                if i < desc.count && (desc[i] == UInt8(ascii: "-") || desc[i] == UInt8(ascii: "+")) {
+                    eneg = desc[i] == UInt8(ascii: "-")
+                    i += 1
+                }
+                while i < desc.count {
+                    exp = exp * 10 + Int(desc[i] &- 48)
+                    i += 1
+                }
+                if eneg { exp = -exp }
+                break
+            }
+            if c == UInt8(ascii: ".") {
+                point = n
+            } else if c >= 48 && c <= 57 {
+                buf[1 + n] = c - 48
+                n += 1
+            }
+        }
+        if point < 0 { point = n }
+        point += exp
+        // strip leading and trailing zeros
+        var lead = 0
+        while lead < n && buf[start + lead] == 0 { lead += 1 }
+        if lead == n {
+            n = 0
+            point = 0
+        } else {
+            start += lead
+            n -= lead
+            point -= lead
+            while n > 0 && buf[start + n - 1] == 0 { n -= 1 }
+        }
+        if let prec = prec {
+            let keep = point + prec
+            if keep < 0 {
+                n = 0
+            } else if keep < n {
+                let up = buf[start + keep] >= 5
+                n = keep
+                if up {
+                    var k = keep
+                    while true {
+                        if k == 0 {
+                            // all carried: a new leading 1 (start >= 1 here)
+                            start -= 1
+                            buf[start] = 1
+                            n += 1
+                            point += 1
+                            break
+                        }
+                        k -= 1
+                        if buf[start + k] == 9 {
+                            buf[start + k] = 0
+                        } else {
+                            buf[start + k] += 1
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        @inline(__always) func at(_ k: Int) -> UInt8 { (k < 0 || k >= n) ? 48 : buf[start + k] + 48 }
+        if neg { out.append(UInt8(ascii: "-")) }
+        if point <= 0 {
+            out.append(48)
+        } else {
+            for k in 0..<point { out.append(at(k)) }
+        }
+        let fracN = prec ?? max(0, n - point)
+        if fracN > 0 {
+            out.append(UInt8(ascii: "."))
+            for k in 0..<fracN { out.append(at(point + k)) }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- deterministic PRNG

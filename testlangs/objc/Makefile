@@ -33,6 +33,8 @@ WARN := -Wall -Wextra -Werror -Wshadow -Wpointer-arith -Wno-unused-parameter -Wn
         -Wstrict-prototypes -Wno-gnu-zero-variadic-macro-arguments -Wno-nullability-completeness -Wno-nullability-inferred-on-nested-type -Wno-nullability-completeness-on-arrays
 BASE := -fobjc-arc -std=gnu17 -D_GNU_SOURCE -D_DARWIN_C_SOURCE $(OBJCRT) $(WARN) -Isrc
 OPT ?= -O2 -g0
+# link-time optimisation for the release binary (compile and link)
+LTO ?= -flto
 DBG := -O0 -g
 SANFLAGS := -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
 
@@ -41,7 +43,7 @@ ifeq ($(PLAT),mac)
   # the portable /proc-style parsers: the job tracker (VTJobsTracker.m) uses them on macOS too
   SRC += src/linux/VTLinuxParse.m
 endif
-HDR := $(wildcard src/*.h) $(wildcard src/$(PLAT)/*.h) ../c/src/zigfmt.h ../c/src/zigfmt.c
+HDR := $(wildcard src/*.h) $(wildcard src/$(PLAT)/*.h) ../c/src/zigfmt.h ../c/src/zigfmt.c ../c/src/crc32.h ../c/src/crc32.c
 OBJ := $(patsubst src/%.m,build/obj/%.o,$(SRC))
 DOBJ := $(patsubst src/%.m,build/dbg/%.o,$(SRC))
 AOBJ := $(patsubst src/%.m,build/asan/%.o,$(SRC))
@@ -51,12 +53,12 @@ TEST_SRC := $(wildcard tests/*.m)
 all: build/vitals-objc
 
 build/vitals-objc: $(OBJ)
-	$(CC) $(OPT) -fobjc-arc -o $@ $(OBJ) $(LDLIBS)
+	$(CC) $(OPT) $(LTO) -fobjc-arc -o $@ $(OBJ) $(LDLIBS)
 	$(STRIP) $@ 2>/dev/null || true
 
 build/obj/%.o: src/%.m $(HDR)
 	@mkdir -p $(dir $@)
-	$(CC) $(BASE) $(OPT) -c -o $@ $<
+	$(CC) $(BASE) $(OPT) $(LTO) -c -o $@ $<
 
 debug: build/vitals-objc-debug
 build/vitals-objc-debug: $(DOBJ)

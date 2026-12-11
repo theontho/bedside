@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import struct
 import zlib
+from itertools import accumulate, groupby
+from operator import lshift as _lshift
+from operator import sub as _sub
 from collections.abc import Sequence
 
 MISSING = -(1 << 63)
@@ -165,63 +168,52 @@ class Reader:
 
 # ---------------------------------------------------------------- Simple-8b
 
+_SEL_MAX = tuple((1 << b) - 1 for b in SEL_BITS)
+# shifts of each value in a word of selector s: SEL_SHIFTS[s][k] = k * bits
+_SEL_SHIFTS = tuple(tuple(range(0, b * n, b)) if b else () for b, n in zip(SEL_BITS, SEL_COUNT))
+
+
 def s8b_encode(out: bytearray, vals: Sequence[int]) -> int:
-    """Append Simple-8b words for vals (each <= MAX_S8B); returns the word count."""
+    """Append Simple-8b words for vals (each 0 <= v <= MAX_S8B); returns the
+    word count. Each word's selector as the Zig encoder picks it: a full
+    zero run (240 or 120) if one starts here, else the first selector from
+    2 whose count of values all fit its width (each candidate is checked at
+    its first value, then with max() over its slice)."""
     n_all = len(vals)
-    bl = [v.bit_length() for v in vals]
     i = 0
-    words = 0
-    pack = _U64.pack
+    words: list[int] = []
     while i < n_all:
         rem = n_all - i
-        sel = -1
+        v0 = vals[i]
         # zero runs (selectors 0 and 1) only for full runs
-        if rem >= 120 and bl[i] == 0:
-            z = 0
-            lim = 240 if rem >= 240 else 120
-            while z < lim and bl[i + z] == 0:
-                z += 1
-            if z >= 240:
-                sel = 0
-            elif z >= 120:
-                sel = 1
-        if sel < 0:
-            # pm[k] = max bit length of vals[i..i+k]
-            pm: list[int] = []
-            m = 0
-            for s in range(2, 16):
-                n = SEL_COUNT[s] if SEL_COUNT[s] < rem else rem
-                bits = SEL_BITS[s]
-                if n <= len(pm):
-                    if pm[n - 1] <= bits:
-                        sel = s
-                        break
-                    continue
-                ok = True
-                while len(pm) < n:
-                    x = bl[i + len(pm)]
-                    if x > m:
-                        m = x
-                    pm.append(m)
-                    if m > bits:
-                        ok = False
-                        break
-                if ok:
-                    sel = s
-                    break
-            assert sel >= 2
-        n = SEL_COUNT[sel] if SEL_COUNT[sel] < rem else rem
-        word = sel << 60
-        if sel >= 2:
-            bits = SEL_BITS[sel]
-            sh = 0
-            for v in vals[i:i + n]:
-                word |= v << sh
-                sh += bits
-        out += pack(word)
-        words += 1
-        i += n
-    return words
+        if rem >= 120 and v0 == 0:
+            if rem >= 240 and not any(vals[i:i + 240]):
+                words.append(0)
+                i += 240
+                continue
+            if not any(vals[i:i + 120]):
+                words.append(1 << 60)
+                i += 120
+                continue
+        for s in range(2, 16):
+            mx = _SEL_MAX[s]
+            if v0 > mx:
+                continue
+            n = SEL_COUNT[s] if SEL_COUNT[s] < rem else rem
+            if n == 1:
+                words.append((s << 60) | v0)
+                i += 1
+                break
+            seg = vals[i:i + n]
+            if max(seg) <= mx:
+                # the fields do not overlap, so their sum is their OR
+                words.append((s << 60) | sum(map(_lshift, seg, _SEL_SHIFTS[s])))
+                i += n
+                break
+        else:
+            raise Overflow()  # a value above MAX_S8B
+    out += struct.pack("<%dQ" % len(words), *words)
+    return len(words)
 
 
 def s8b_decode(r: Reader, nwords: int, count: int) -> list[int]:
@@ -260,7 +252,42 @@ def s8b_decode(r: Reader, nwords: int, count: int) -> list[int]:
 
 # ---------------------------------------------------------------- columns
 
+I64_MIN, I64_MAX = -(1 << 63), (1 << 63) - 1
+
+
+def _zigzags(ds: list[int]) -> list[int]:
+    """zigzag of each value (each wrapped to i64 first)."""
+    if ds and (min(ds) < I64_MIN or max(ds) > I64_MAX):
+        ds = [wrap(d) for d in ds]
+    # within i64, d >> 63 is 0 or -1: the two's-complement zigzag
+    return [(d << 1) ^ (d >> 63) for d in ds]
+
+
+def _mode_inputs(vals: list[int]) -> list[tuple[int, bytearray, list[int]]]:
+    """(mode, header bytes, Simple-8b inputs) of FRAME, DELTA and DOD for
+    vals within i64. The differences are taken a list at a time, once for
+    both difference modes."""
+    lo = min(vals)
+    frame = bytearray()
+    put_svarint(frame, lo)
+    first = bytearray()
+    put_svarint(first, vals[0])
+    ds = list(map(_sub, vals[1:], vals[:-1]))
+    # vals within i64: v - lo is already within u64
+    out = [(FRAME, frame, [v - lo for v in vals]), (DELTA, first, _zigzags(ds))]
+    dod = bytearray(first)
+    if len(vals) < 2:
+        out.append((DOD, dod, []))
+        return out
+    if min(ds) < I64_MIN or max(ds) > I64_MAX:
+        ds = [wrap(d) for d in ds]
+    put_svarint(dod, ds[0])
+    out.append((DOD, dod, _zigzags(list(map(_sub, ds[1:], ds[:-1])))))
+    return out
+
+
 def _encode_mode(mode: int, vals: list[int]) -> bytearray | None:
+    """One mode's encoding, value by value (vals outside i64)."""
     out = bytearray()
     if mode == FRAME:
         lo = min(vals)
@@ -297,19 +324,19 @@ def _encode_mode(mode: int, vals: list[int]) -> bytearray | None:
 def encode_column(out: bytearray, slots: Sequence[int]) -> None:
     """Encode one column (MISSING = absent) onto out."""
     runs: list[int] = []
-    vals: list[int] = []
-    present = True
-    run = 0
-    for v in slots:
-        p = v != MISSING
-        if p != present:
-            runs.append(run)
-            run = 0
-            present = p
-        run += 1
-        if p:
-            vals.append(v)
-    runs.append(run)
+    vals: list[int]
+    if MISSING not in slots:
+        # every slot present: one run (the common case)
+        runs.append(len(slots))
+        vals = list(slots)
+    else:
+        # runs of present and absent slots, present first (a run of 0 when
+        # the column starts absent)
+        for present, grp in groupby(slots, MISSING.__ne__):
+            if not runs and not present:
+                runs.append(0)
+            runs.append(len(list(grp)))
+        vals = [v for v in slots if v != MISSING]
     put_varint(out, len(runs))
     for x in runs:
         put_varint(out, x)
@@ -321,19 +348,45 @@ def encode_column(out: bytearray, slots: Sequence[int]) -> None:
         out.append(CONSTANT)
         put_svarint(out, v0)
         return
-    best: bytearray | None = None
-    best_mode = 0
-    for m in (FRAME, DELTA, DOD):
-        cand = _encode_mode(m, vals)
-        if cand is None:
+    if min(vals) < I64_MIN or max(vals) > I64_MAX:
+        best: bytearray | None = None
+        best_mode = 0
+        for m in (FRAME, DELTA, DOD):
+            cand = _encode_mode(m, vals)
+            if cand is None:
+                continue
+            if best is None or len(cand) < len(best):
+                best = cand
+                best_mode = m
+        if best is None:
+            raise Overflow()
+        out.append(best_mode)
+        out += best
+        return
+    # every mode encoded in full; the shortest wins (ties: the earlier mode)
+    best_c: bytearray | None = None
+    best_m = 0
+    for m, hdr, u in _mode_inputs(vals):
+        if u and max(u) > MAX_S8B:
             continue
-        if best is None or len(cand) < len(best):
-            best = cand
-            best_mode = m
-    if best is None:
+        words = bytearray()
+        nw = s8b_encode(words, u)
+        put_varint(hdr, nw)
+        hdr += words
+        if best_c is None or len(hdr) < len(best_c):
+            best_c = hdr
+            best_m = m
+    if best_c is None:
         raise Overflow()
-    out.append(best_mode)
-    out += best
+    out.append(best_m)
+    out += best_c
+
+
+def _wrapped(vals: list[int]) -> list[int]:
+    """vals, each wrapped to i64 (the list itself when all already are)."""
+    if vals and (min(vals) < I64_MIN or max(vals) > I64_MAX):
+        return [wrap(v) for v in vals]
+    return vals
 
 
 def _read_words(r: Reader, count: int) -> list[int]:
@@ -378,26 +431,21 @@ def decode_column(r: Reader, nslots: int) -> list[int]:
     elif mode == FRAME:
         lo = r.svarint()
         u = _read_words(r, npresent)
-        vals = [wrap(lo + x) for x in u]
+        vals = _wrapped([lo + x for x in u])
     elif mode == DELTA:
+        # running sums a list at a time; wrapping each sum on the way or
+        # only at the end gives the same i64 values (sums mod 2^64)
         prev = wrap(r.svarint())
         u = _read_words(r, npresent - 1)
-        vals = [prev]
-        for x in u:
-            prev = wrap(prev + ((x >> 1) ^ -(x & 1)))
-            vals.append(prev)
+        vals = _wrapped(list(accumulate([(x >> 1) ^ -(x & 1) for x in u], initial=prev)))
     else:
         prev = wrap(r.svarint())
         vals = [prev]
         if npresent >= 2:
             d = wrap(r.svarint())
-            prev = wrap(prev + d)
-            vals.append(prev)
             u = _read_words(r, npresent - 2)
-            for x in u:
-                d = wrap(d + ((x >> 1) ^ -(x & 1)))
-                prev = wrap(prev + d)
-                vals.append(prev)
+            ds = accumulate([(x >> 1) ^ -(x & 1) for x in u], initial=d)
+            vals = _wrapped(list(accumulate(ds, initial=prev)))
         else:
             _read_words(r, 0)
     if nruns == 1:

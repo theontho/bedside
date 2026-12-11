@@ -9,7 +9,11 @@ repository root as `vitals`. This directory keeps the other ten:
   decision. It also builds `vitals-rapl`, the RAPL helper the Rust daemon
   uses on Linux.
 - the ports to **C, C++, Odin, Go, Nim, Swift, Objective-C, Python and
-  TypeScript**.
+  TypeScript**;
+- ports added after the decision, on 10 December 2026, to widen the
+  comparison: **Java, C#, Kotlin (Native and JVM, one codebase) and Common
+  Lisp (SBCL)**. They were written to the same rules and pass the same
+  parity run against Zig.
 
 **They are not maintained.** They get no new features and no parity
 upkeep, and they will fall behind vitals. None of them is installed by
@@ -39,6 +43,7 @@ toolchain versions, install steps and service files.
 | dir | language | binary | build | unit tests |
 |---|---|---|---|---|
 | `zig/` | Zig 0.17.1 | `vitals-zig` | `zig build -Drelease` (zig-out/bin) | `zig build test` |
+| `rust/` | Rust (frozen at a2ba840, the shootout's Rust) | `vitals-rs` | `cargo build --release` (target/release) | `cargo test` |
 | `c/` | C | `vitals-c` | `make` | `make test` |
 | `cpp/` | C++ | `vitals-cpp` | `make -j4` | `make test` |
 | `odin/` | Odin | `vitals-odin` | `./build.sh` | `./build.sh test` |
@@ -48,6 +53,10 @@ toolchain versions, install steps and service files.
 | `objc/` | Objective-C | `vitals-objc` | `make` (GNUstep on Linux, see objc/README.md) | `make test` |
 | `python/` | Python (stdlib only) | `vitals-py` | none (`PYTHONPATH=. python3 -m vitals_py`) | `python3 -m unittest discover -s tests -t .` |
 | `ts/` | TypeScript (Bun) | `vitals-ts` | `bun install && ./build.sh` | `bun test` |
+| `java/` | Java (JDK 27, java.base + FFM) | `vitals-java` | `./build.sh` (build/) | `./build.sh test` |
+| `csharp/` | C# (.NET 10, NativeAOT) | `vitals-cs` | `dotnet publish src/vitals-cs.csproj -c Release -p:Aot=true -o build` | `dotnet run --project tests` |
+| `kotlin/` | Kotlin 2.5 (Multiplatform: Native and JVM) | `vitals-kt`, `vitals-ktjvm` | `./gradlew` (see kotlin/README.md) | `./gradlew jvmTest macosArm64Test` (or `linuxX64Test`) |
+| `lisp/` | Common Lisp (SBCL 2.6) | `vitals-lisp` | `./build.sh` (build/) | `./build.sh test` |
 | `python/original/` | Python, the first monitor (no daemon) | `vitals-legacy` | none | none |
 
 `parity/run.sh` compares any of them with vitals straight from the build

@@ -221,6 +221,10 @@ int64_t f2i(double x);
 
 // Whole file, failing with EFBIG above max bytes.
 Result<std::string> read_file(const std::string& path, size_t max = size_t{64} << 20);
+// One read(2) into s's spare capacity (at least min_room bytes; growth is
+// geometric and the new bytes are never zeroed), appending what was read.
+// Returns read's result with errno kept.
+ssize_t read_append(int fd, std::string& s, size_t min_room = 65536);
 // Small sysfs-style file, whitespace-trimmed; nullopt when unreadable.
 std::optional<std::string> read_small(const std::string& path, size_t cap = 4096);
 Result<> write_all(int fd, std::string_view data);

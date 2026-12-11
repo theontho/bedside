@@ -298,7 +298,8 @@ int VTConnectFD(NSString *addr) {
     int pr = poll(&p, 1, timeoutMs);
     if (pr == 0) return -2;
     if (pr < 0) return errno == EINTR ? 1 : -1;
-    if (_in.length - _len < 65536) _in.length = _len + 65536;
+    // geometric growth (GNUstep's setLength: grows to the exact size)
+    if (_in.length - _len < 65536) _in.length = MAX(_in.length * 2, _len + 65536);
     ssize_t k = read(_fd, (uint8_t *)_in.mutableBytes + _len, _in.length - _len);
     if (k < 0 && (errno == EINTR || errno == EAGAIN)) return 1;
     if (k <= 0) return 0;

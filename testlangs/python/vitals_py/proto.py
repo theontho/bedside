@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import errno
 import os
+import sys
 import select
 import socket
 import struct
+from array import array
 from dataclasses import dataclass
 
 from .codec import Corrupt, Reader, dec, enc
@@ -106,21 +108,58 @@ def encode_result(b: bytearray, res: object) -> None:
     b += struct.pack("<qII", res.start, res.step, res.nb)
     str16(b, res.tier)
     b += struct.pack("<H", len(res.series))
-    none4 = struct.pack("<iiii", 0, NONE, NONE, NONE)
-    pk = struct.Struct("<iiii").pack
+    nb = res.nb
+    lo = I32_MIN + 1
+    empty = array("i", (0, NONE, NONE, NONE))
     for s in res.series:
         str16(b, s.name)
         b += struct.pack("<I", 1 if s.scale == 0 else s.scale)
-        parts = []
-        sn, mn, mx, sm = s.n, s.mn, s.mx, s.sm
-        for i in range(res.nb):
-            n = sn[i]
-            if n == 0:
-                parts.append(none4)
-            else:
-                parts.append(pk(min(n, I32_MAX), clamp32(mn[i]), clamp32(sat_i64(round_half_away(sm[i] / float(n)))), clamp32(mx[i])))
-        b += b"".join(parts)
+        sn = s.n[:nb]
+        # 16 bytes a bucket, (n, min, avg, max); an empty one is
+        # (0, NONE, NONE, NONE)
+        idx = [i for i, n in enumerate(sn) if n]
+        if 2 * len(idx) >= nb:
+            # mostly filled: whole columns, NONE where empty
+            q = array("i", bytes(16 * nb))
+            q[0::4] = array("i", [n if n <= I32_MAX else I32_MAX for n in sn])
+            q[1::4] = array("i", [(m if lo <= m <= I32_MAX else clamp32(m)) if n else NONE for n, m in zip(sn, s.mn)])
+            q[2::4] = array("i", [_avg32(t, n) if n else NONE for n, t in zip(sn, s.sm)])
+            q[3::4] = array("i", [(m if lo <= m <= I32_MAX else clamp32(m)) if n else NONE for n, m in zip(sn, s.mx)])
+        else:
+            # mostly empty: every bucket starts (0, NONE, NONE, NONE) and
+            # the filled ones are stored in place
+            q = empty * nb
+            mn, mx, sm = s.mn, s.mx, s.sm
+            for i in idx:
+                n = sn[i]
+                m1 = mn[i]
+                m2 = mx[i]
+                j = 4 * i
+                q[j] = n if n <= I32_MAX else I32_MAX
+                q[j + 1] = m1 if lo <= m1 <= I32_MAX else clamp32(m1)
+                q[j + 2] = _avg32(sm[i], n)
+                q[j + 3] = m2 if lo <= m2 <= I32_MAX else clamp32(m2)
+        if _BIG_ENDIAN:
+            q.byteswap()
+        b += q.tobytes()
     end(b, at)
+
+
+_BIG_ENDIAN = sys.byteorder == "big"
+
+
+def _avg32(sm: float, n: int) -> int:
+    """clamp32(sat_i64(round_half_away(sm / n))), the common case inline."""
+    q = sm / float(n)
+    if not (-1e18 < q < 1e18):
+        return clamp32(sat_i64(round_half_away(q)))  # NaN, inf, huge
+    a = -q if q < 0 else q
+    i = int(a)
+    if a - i >= 0.5:
+        i += 1
+    if q < 0:
+        return -i if i < I32_MAX else I32_MIN + 1
+    return i if i < I32_MAX else I32_MAX
 
 
 @dataclass

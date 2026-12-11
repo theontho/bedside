@@ -39,78 +39,157 @@ private func specScale(_ spec: String) -> UInt32 {
 /// underscores between digits; the first digit out of [lo, hi] is an
 /// Overflow, before any later invalid character.
 func zigInt(_ s: Substring.UTF8View, _ lo: Int64, _ hi: Int64) throws -> Int64 {
-    var d = s[...]
+    try Array(s).withUnsafeBufferPointer { try zigInt($0, 0, $0.count, lo, hi) }
+}
+
+private let invalidCharacter = VError("InvalidCharacter")
+private let overflow = VError("Overflow")
+
+/// The same on the bytes p[a..<b] (the import's hot path: no Substring,
+/// no copies).
+@inline(__always)
+private func zigInt(_ p: UnsafeBufferPointer<UInt8>, _ a: Int, _ b: Int, _ lo: Int64, _ hi: Int64) throws -> Int64 {
+    var i = a
     var neg = false
-    if let c = d.first, c == UInt8(ascii: "-") || c == UInt8(ascii: "+") {
-        neg = c == UInt8(ascii: "-")
-        d = d.dropFirst()
+    if i < b, p[i] == UInt8(ascii: "-") || p[i] == UInt8(ascii: "+") {
+        neg = p[i] == UInt8(ascii: "-")
+        i += 1
     }
-    guard let f = d.first, let l = d.last, f != UInt8(ascii: "_"), l != UInt8(ascii: "_") else { throw VError("InvalidCharacter") }
+    guard i < b, p[i] != UInt8(ascii: "_"), p[b - 1] != UInt8(ascii: "_") else { throw invalidCharacter }
     var v: Int64 = 0
-    for c in d {
+    while i < b {
+        let c = p[i]
+        i += 1
         if c == UInt8(ascii: "_") { continue }
-        guard c >= 48 && c <= 57 else { throw VError("InvalidCharacter") }
-        let k = Int64(c - 48)
+        let d = c &- 48
+        guard d < 10 else { throw invalidCharacter }
+        let k = Int64(d)
         let (m, o1) = v.multipliedReportingOverflow(by: 10)
         let (r, o2) = neg ? m.subtractingReportingOverflow(k) : m.addingReportingOverflow(k)
-        if o1 || o2 || r < lo || r > hi { throw VError("Overflow") }
+        if o1 || o2 || r < lo || r > hi { throw overflow }
         v = r
     }
     return v
 }
 
-private func parseI64(_ s: Substring) -> Int64? { try? zigInt(s.utf8, Int64.min, Int64.max) }
+/// Lines of a byte buffer split at "\n" only (as Zig: "\r\n" is not one
+/// separator), the segment after the last "\n" included even when empty.
+private struct LineIter {
+    let p: UnsafeBufferPointer<UInt8>
+    var pos = 0
+    var done = false
+    init(_ p: UnsafeBufferPointer<UInt8>) { self.p = p }
+    mutating func next() -> Range<Int>? {
+        if done { return nil }
+        let n = p.count
+        var i = pos
+        while i < n && p[i] != 10 { i += 1 }
+        let r = pos..<i
+        if i == n { done = true } else { pos = i + 1 }
+        return r
+    }
+}
 
-@inline(__always) private func hasBytePrefix(_ s: Substring, _ p: String) -> Bool { s.utf8.starts(with: p.utf8) }
+@inline(__always) private func hasPrefix(_ p: UnsafeBufferPointer<UInt8>, _ r: Range<Int>, _ s: StaticString) -> Bool {
+    let n = s.utf8CodeUnitCount
+    if r.count < n { return false }
+    let q = s.utf8Start
+    for k in 0..<n where p[r.lowerBound + k] != q[k] { return false }
+    return true
+}
+
+@inline(__always) private func str(_ p: UnsafeBufferPointer<UInt8>, _ a: Int, _ b: Int) -> String {
+    String(decoding: UnsafeBufferPointer(rebasing: p[a..<b]), as: UTF8.self)
+}
 
 /// Parse decompressed .htz text or live .csv text.
 func parseTable(_ text: String, _ archive: Bool) throws -> HTTable {
+    try parseTable(bytes: Array(text.utf8), archive)
+}
+
+/// The same on the raw bytes. Works on the bytes in place: no per-line or
+/// per-field Substrings or arrays; live CSV rows are collected row-major and
+/// turned into columns once at the end of each segment.
+func parseTable(bytes: [UInt8], _ archive: Bool) throws -> HTTable {
+    try bytes.withUnsafeBufferPointer { try parseTable($0, archive) }
+}
+
+private func parseTable(_ p: UnsafeBufferPointer<UInt8>, _ archive: Bool) throws -> HTTable {
     var t = HTTable()
-    // split on bytes, as Zig: "\r\n" is one Character in Swift
-    let lines = text.utf8.split(separator: 10, omittingEmptySubsequences: false).map { Substring($0) }
-    var li = 0
+    var lines = LineIter(p)
     var cur: Int? = nil
-    func next() -> Substring? {
-        guard li < lines.count else { return nil }
-        li += 1
-        return lines[li - 1]
+    // live CSV: rows of the current segment, row-major
+    var flat: [Int64] = []
+    var row = [Int64](repeating: 0, count: 512)
+    func flushLive() {
+        guard let si = cur, !archive else { return }
+        let nc = t.segments[si].specs.count
+        let nr = nc == 0 ? 0 : flat.count / nc
+        var cols: [[Int64]] = []
+        cols.reserveCapacity(nc)
+        flat.withUnsafeBufferPointer { f in
+            for c in 0..<nc {
+                cols.append([Int64](unsafeUninitializedCapacity: nr) { b, n in
+                    for r in 0..<nr { b[r] = f[r * nc + c] }
+                    n = nr
+                })
+            }
+        }
+        t.segments[si].cols = cols
+        flat.removeAll(keepingCapacity: true)
     }
-    while let line = next() {
+    while let line = lines.next() {
         if line.isEmpty { continue }
-        if line.utf8.first == UInt8(ascii: "#") {
-            if hasBytePrefix(line, "#ht1") {
-                for word in line.utf8.split(separator: 32) where word.starts(with: "host=".utf8) { t.host = String(Substring(word.dropFirst(5))) }
-            } else if hasBytePrefix(line, "#cols ") {
-                let specs = line.utf8.dropFirst(6).split(separator: 44, omittingEmptySubsequences: false).map { String(Substring($0)) }
+        if p[line.lowerBound] == UInt8(ascii: "#") {
+            if hasPrefix(p, line, "#ht1") {
+                var i = line.lowerBound
+                while i < line.upperBound {
+                    while i < line.upperBound && p[i] == 32 { i += 1 }
+                    let w = i
+                    while i < line.upperBound && p[i] != 32 { i += 1 }
+                    if i > w && hasPrefix(p, w..<i, "host=") { t.host = str(p, w + 5, i) }
+                }
+            } else if hasPrefix(p, line, "#cols ") {
+                flushLive()
+                var specs: [String] = []
+                var f = line.lowerBound + 6
+                for i in f...line.upperBound where i == line.upperBound || p[i] == 44 {
+                    specs.append(str(p, f, i))
+                    f = i + 1
+                }
                 t.segments.append(HTSegment(specs: specs, cols: Array(repeating: [], count: specs.count)))
                 cur = t.segments.count - 1
                 if archive {
-                    guard let rl = next(), hasBytePrefix(rl, "#rows ") else { throw VError.corrupt }
-                    var rv = rl.utf8.dropFirst(6)
-                    while let c = rv.first, c == 32 || c == 13 { rv = rv.dropFirst() }
-                    while let c = rv.last, c == 32 || c == 13 { rv = rv.dropLast() }
-                    let nrows = Int(try zigInt(Substring(rv).utf8, 0, Int64.max))
+                    guard let rl = lines.next(), hasPrefix(p, rl, "#rows ") else { throw VError.corrupt }
+                    var a = rl.lowerBound + 6, b = rl.upperBound
+                    while a < b && (p[a] == 32 || p[a] == 13) { a += 1 }
+                    while b > a && (p[b - 1] == 32 || p[b - 1] == 13) { b -= 1 }
+                    let nrows = Int(try zigInt(p, a, b, 0, Int64.max))
                     // Zig allocates the column; this many rows cannot fit
                     if nrows >= 1 << 28 { throw VError.corrupt }
                     for c in 0..<specs.count {
-                        guard let cl = next() else { throw VError.corrupt }
+                        guard let cl = lines.next() else { throw VError.corrupt }
                         var col = [Int64](repeating: 0, count: nrows)
                         var prev: Int64 = 0
                         var k = 0
                         if nrows > 0 {
-                            for field in cl.utf8.split(separator: 44, omittingEmptySubsequences: false) {
-                                if k >= nrows { throw VError.corrupt }
-                                if field.isEmpty {
-                                    col[k] = MISSING
-                                } else {
-                                    let delta = try zigInt(field, Int64.min, Int64.max)
-                                    // checked: a corrupt archive must not trap (Zig panicked here once)
-                                    let (s, o) = prev.addingReportingOverflow(delta)
-                                    if o { throw VError.corrupt }
-                                    prev = s
-                                    col[k] = prev
+                            try col.withUnsafeMutableBufferPointer { cb in
+                                var f = cl.lowerBound
+                                for i in cl.lowerBound...cl.upperBound where i == cl.upperBound || p[i] == 44 {
+                                    defer { f = i + 1 }
+                                    if k >= nrows { throw VError.corrupt }
+                                    if i == f {
+                                        cb[k] = MISSING
+                                    } else {
+                                        let delta = try zigInt(p, f, i, Int64.min, Int64.max)
+                                        // checked: a corrupt archive must not trap (Zig panicked here once)
+                                        let (s, o) = prev.addingReportingOverflow(delta)
+                                        if o { throw VError.corrupt }
+                                        prev = s
+                                        cb[k] = prev
+                                    }
+                                    k += 1
                                 }
-                                k += 1
                             }
                         }
                         if k != nrows { throw VError.corrupt }
@@ -123,25 +202,29 @@ func parseTable(_ text: String, _ archive: Bool) throws -> HTTable {
         if archive { continue }
         // live CSV row; a torn last line has the wrong field count
         guard let si = cur else { continue }
-        var vals: [Int64] = []
+        var n = 0
         var ok = true
-        for field in line.utf8.split(separator: 44, omittingEmptySubsequences: false).map({ Substring($0) }) {
-            if vals.count >= 512 {
+        var f = line.lowerBound
+        for i in line.lowerBound...line.upperBound where i == line.upperBound || p[i] == 44 {
+            defer { f = i + 1 }
+            if n >= 512 {
                 ok = false
                 break
             }
-            if field.isEmpty {
-                vals.append(MISSING)
-            } else if let v = parseI64(field) {
-                vals.append(v)
+            if i == f {
+                row[n] = MISSING
+            } else if let v = try? zigInt(p, f, i, Int64.min, Int64.max) {
+                row[n] = v
             } else {
                 ok = false
                 break
             }
+            n += 1
         }
-        if !ok || vals.count != t.segments[si].specs.count || vals[0] == MISSING { continue }
-        for i in 0..<vals.count { t.segments[si].cols[i].append(vals[i]) }
+        if !ok || n != t.segments[si].specs.count || row[0] == MISSING { continue }
+        flat.append(contentsOf: row[0..<n])
     }
+    flushLive()
     // 1970 to about 2514; others cannot be real (as Zig main 8b786d5)
     for sg in t.segments where !sg.cols.isEmpty {
         for ts in sg.cols[0] where ts < 0 || ts >= 1 << 34 { throw VError.corrupt }
@@ -251,21 +334,21 @@ func importHostTelemetry(_ cfg: Config, _ srcDir: String) throws {
                 continue
             }
             let archive = name.hasSuffix(".htz")
-            var text: String
+            var text: [UInt8]
             do {
-                text = String(decoding: archive ? try xzDecode(blob) : blob, as: UTF8.self)
+                text = archive ? try xzDecode(blob) : blob
             } catch {
                 out.put("\(path): \(error)\n")
                 continue
             }
             let table: HTTable
             do {
-                table = try parseTable(text, archive)
+                table = try parseTable(bytes: text, archive)
             } catch {
                 out.put("\(path): \(error)\n")
                 continue
             }
-            text = ""
+            text = []
             if !table.host.isEmpty && table.host != me {
                 out.put("note: \(name) was recorded on host '\(table.host)', importing into this host's data\n")
             }

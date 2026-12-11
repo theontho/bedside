@@ -271,17 +271,16 @@ class Dir:
 
 class Info:
     """key=value text from the daemon or the local collector (8 KiB at most)."""
-    __slots__ = ("text", "lines", "kv", "gen")
+    __slots__ = ("text", "lines", "kv")
 
     def __init__(self) -> None:
         self.text = ""
         self.lines: list[str] = []
         self.kv: dict[str, str] = {}
-        self.gen = 0
 
     def copy(self) -> Info:
         i = Info()
-        i.text, i.lines, i.kv, i.gen = self.text, self.lines, self.kv, self.gen
+        i.text, i.lines, i.kv = self.text, self.lines, self.kv
         return i
 
     def set(self, data: bytes | str) -> None:
@@ -297,7 +296,6 @@ class Info:
             if k not in kv:
                 kv[k] = line[eq + 1:]
         self.kv = kv
-        self.gen += 1
 
     def get(self, key: str) -> str | None:
         return self.kv.get(key)
@@ -357,13 +355,7 @@ class GpuDesc:
         self.name = name
 
 
-_GPU_CACHE: dict[int, tuple[int, list[GpuDesc]]] = {}
-
-
 def gpus_of(info: Info) -> list[GpuDesc]:
-    c = _GPU_CACHE.get(id(info))
-    if c is not None and c[0] == info.gen:
-        return c[1]
     out: list[GpuDesc] = []
     for line in info.lines:
         if not line.startswith("gpu."):
@@ -380,9 +372,6 @@ def gpus_of(info: Info) -> list[GpuDesc]:
         # the prefix is kept to 8 bytes
         pb = pre.encode("utf-8", "surrogateescape")[:8].decode("utf-8", "surrogateescape")
         out.append(GpuDesc(pb, kd, line[eq + 1:]))
-    if len(_GPU_CACHE) > 64:
-        _GPU_CACHE.clear()
-    _GPU_CACHE[id(info)] = (info.gen, out)
     return out
 
 

@@ -410,17 +410,14 @@ void hwmon_scan(hwmon_t *h) {
 
 static void read_item(sitem_t *it) {
     char b[32];
-    size_t n = 0;
-    while (n < sizeof b) {
-        ssize_t r = pread(it->fd, b + n, sizeof b - n, (off_t)n);
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            it->has_value = false;
-            return;
-        }
-        if (r == 0) break;
-        n += (size_t)r;
+    /* a sysfs attribute is one show(): a single read gets all of it */
+    ssize_t r;
+    while ((r = pread(it->fd, b, sizeof b, 0)) < 0 && errno == EINTR) {}
+    if (r < 0) {
+        it->has_value = false;
+        return;
     }
+    size_t n = (size_t)r;
     size_t s = 0;
     while (s < n && (b[s] == ' ' || b[s] == '\n')) s++;
     while (n > s && (b[n - 1] == ' ' || b[n - 1] == '\n')) n--;

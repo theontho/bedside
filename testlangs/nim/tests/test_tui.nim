@@ -719,7 +719,7 @@ suite "hostile frames":
     discard mkdirp(dir)
     let sock = dir / "sock"
     let lfd = socket(AF_UNIX, SOCK_STREAM, 0)
-    var sa: Sockaddr_un
+    var sa: UnixSockAddr
     check unixAddr(sock, sa)
     check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
     check listen(lfd, 4) == 0
@@ -1060,9 +1060,8 @@ suite "input (Zig main)":
     defer: discard unlink(path.cstring)
     let lfd = posix.socket(AF_UNIX, SOCK_STREAM, 0)
     defer: discard posix.close(cint(lfd))
-    var sa: Sockaddr_un
-    sa.sun_family = TSa_Family(AF_UNIX)
-    for i, c in path: sa.sun_path[i] = c
+    var sa: UnixSockAddr
+    check unixAddr(path, sa)
     check bindSocket(lfd, cast[ptr SockAddr](addr sa), SockLen(sizeof(sa))) == 0
     check listen(lfd, 4) == 0
     app.hosts[0].address = path

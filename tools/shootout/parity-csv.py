@@ -26,7 +26,7 @@ for r in rows:
     if r["check"].startswith("dump-real-daemon-"):
         continue
     per[r["impl"]].append(r)
-for impl in ["zig", "rs", "c", "cpp", "odin", "go", "nim", "swift", "objc", "py", "ts"]:
+for impl in ["zig", "rs", "c", "cpp", "odin", "go", "nim", "swift", "objc", "py", "ts", "java", "cs", "kt", "ktjvm", "lisp"]:
     rs = per.get(impl, [])
     good = sum(r["status"] in GOOD for r in rs)
     bad = ["%s %s%s" % (r["check"], r["status"], " %s/%s" % (r["bad"], r["n"]) if r["n"] != "" and r["bad"] != "" else "")

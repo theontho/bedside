@@ -225,9 +225,12 @@ private func pwrBoxInk() -> Ink { blend(gTheme.memBox, gTheme.procBox) }
 func paintTheme(_ s: Screen) {
     let fg = gTheme.mainFg, bg = gTheme.mainBg
     let paintBg = gBOpts.background
-    for i in s.back.indices {
-        if s.back[i].st.fg.isDefault { s.back[i].st.fg = fg }
-        if paintBg && s.back[i].st.bg.isDefault { s.back[i].st.bg = bg }
+    // one access to the grid, not four per cell
+    s.back.withUnsafeMutableBufferPointer { b in
+        for i in b.indices {
+            if b[i].st.fg.isDefault { b[i].st.fg = fg }
+            if paintBg && b[i].st.bg.isDefault { b[i].st.bg = bg }
+        }
     }
 }
 

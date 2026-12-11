@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
 
 	"vitals/internal/codec"
@@ -653,29 +654,31 @@ func Export(cfg *config.Config, host, since, until, stepArg, metrics string, wit
 		t := start + int64(i)*int64(step)
 		tm := sys.LocalTm(t)
 		line = line[:0]
-		line = appendPad(line, tm.Year(), 4)
+		yr, mo, dy := tm.Date()
+		hh, mm, ss := tm.Clock()
+		line = appendPad(line, yr, 4)
 		line = append(line, '-')
-		line = appendPad(line, int(tm.Month()), 2)
+		line = appendPad(line, int(mo), 2)
 		line = append(line, '-')
-		line = appendPad(line, tm.Day(), 2)
+		line = appendPad(line, dy, 2)
 		line = append(line, 'T')
-		line = appendPad(line, tm.Hour(), 2)
+		line = appendPad(line, hh, 2)
 		line = append(line, ':')
-		line = appendPad(line, tm.Minute(), 2)
+		line = appendPad(line, mm, 2)
 		line = append(line, ':')
-		line = appendPad(line, tm.Second(), 2)
+		line = appendPad(line, ss, 2)
 		line = append(line, ',')
-		line = append(line, sys.Itoa(t)...)
+		line = strconv.AppendInt(line, t, 10)
 		for _, col := range cols {
 			line = append(line, ',')
 			if !math.IsNaN(col[i]) {
-				line = append(line, sys.ZF(col[i], -1)...)
+				line = sys.AppendZF(line, col[i], -1)
 			}
 		}
 		if wallCol != nil {
 			line = append(line, ',')
 			if !math.IsNaN(wallCol[i]) {
-				line = append(line, sys.ZF(wallCol[i], 1)...)
+				line = sys.AppendZF(line, wallCol[i], 1)
 			}
 		}
 		line = append(line, '\n')
@@ -685,7 +688,8 @@ func Export(cfg *config.Config, host, since, until, stepArg, metrics string, wit
 }
 
 func appendPad(b []byte, v, w int) []byte {
-	s := sys.Itoa(int64(v))
+	var nb [24]byte
+	s := strconv.AppendInt(nb[:0], int64(v), 10)
 	for i := len(s); i < w; i++ {
 		b = append(b, '0')
 	}

@@ -377,7 +377,7 @@ var cgFiles = [8]string{"cpu.stat", "memory.current", "memory.peak", "io.stat", 
 
 func openFiles(j *job, cdir string) {
 	for i, f := range cgFiles {
-		fh, err := os.Open(cdir + "/" + f)
+		fh, err := sys.OpenRead(cdir + "/" + f)
 		if err == nil {
 			j.files[i] = fh
 		}
@@ -835,7 +835,7 @@ func (t *Tracker) sampleGpu(now int64) {
 // whole path component (Zig matched any substring, so "a.service" also
 // claimed "xa.service").
 func (t *Tracker) jobOfPid(pid uint32) *job {
-	b, err := os.ReadFile("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/cgroup")
+	b, err := sys.ReadFile("/proc/" + strconv.FormatUint(uint64(pid), 10) + "/cgroup")
 	if err != nil {
 		return nil
 	}

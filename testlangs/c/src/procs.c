@@ -319,7 +319,7 @@ void procs_write_row(buf_t *out, const proc_t *p, const char *user, const char *
 typedef struct {
     uint64_t start, cpu, rd, wr, energy;
     bool has_rd, has_wr, has_energy, io_denied;
-    int stat_fd;
+    int stat_fd, io_fd; /* kept /proc/<pid>/stat and io fds (Linux), else -1 */
 } prev_t;
 
 typedef struct {
@@ -527,12 +527,18 @@ pscanner_t *pscanner_new_at(const char *root) {
     return s;
 }
 
+static void drop_fd(pscanner_t *s, int *fd) {
+    if (*fd < 0) return;
+    close(*fd);
+    *fd = -1;
+    if (s->open_fds) s->open_fds--;
+}
+
 static void close_fds(pscanner_t *s, pmap_t *m) {
     for (size_t i = 0; i < m->cap; i++)
-        if (m->s[i].used && m->s[i].v.stat_fd >= 0) {
-            close(m->s[i].v.stat_fd);
-            m->s[i].v.stat_fd = -1;
-            if (s->open_fds) s->open_fds--;
+        if (m->s[i].used) {
+            drop_fd(s, &m->s[i].v.stat_fd);
+            drop_fd(s, &m->s[i].v.io_fd);
         }
 }
 
@@ -607,6 +613,18 @@ static proc_t *push(pscanner_t *s) {
 }
 
 #if IS_LINUX
+/* One pread at offset 0, for files the kernel generates whole on each read
+ * (/proc/<pid>/{stat,io,status}): it returns everything that fits in buf, so
+ * the extra pread that pread_all makes to see end of file would only return
+ * 0. Zig's sys.preadOnce. */
+static long pread_once(int fd, char *buf, size_t cap) {
+    for (;;) {
+        ssize_t r = pread(fd, buf, cap, 0);
+        if (r >= 0) return (long)r;
+        if (errno != EINTR) return -1;
+    }
+}
+
 static long pread_all(int fd, char *buf, size_t cap) {
     size_t n = 0;
     while (n < cap) {
@@ -621,12 +639,49 @@ static long pread_all(int fd, char *buf, size_t cap) {
     return (long)n;
 }
 
-static long read_at(int dirfd, const char *path, char *buf, size_t cap) {
+/* A file under /proc: `once` for files generated whole on each read (see
+ * pread_once); cmdline is read from the process's memory and reads to EOF. */
+static long read_at(int dirfd, const char *path, char *buf, size_t cap, bool once) {
     if (dirfd < 0) return -1;
     int fd = openat(dirfd, path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
-    long n = pread_all(fd, buf, cap);
+    long n = once ? pread_once(fd, buf, cap) : pread_all(fd, buf, cap);
     close(fd);
+    return n;
+}
+
+/* /proc/<pid>/io through the fd kept for the same process (`old`), else a
+ * fresh open. The fd is kept in *keep (within the fd budget) only for a
+ * process seen before that used CPU, so idle processes do not each pin an
+ * open file. A kept fd that fails is retried by a fresh open. As Zig's
+ * Scanner.readIo. */
+static long read_io(pscanner_t *s, prev_t *old, const char *name, int *keep, char *buf, size_t cap) {
+    if (old && old->io_fd >= 0) {
+        int fd = old->io_fd;
+        old->io_fd = -1;
+        long n = pread_once(fd, buf, cap);
+        if (n >= 0) {
+            *keep = fd;
+            return n;
+        }
+        close(fd);
+        if (s->open_fds) s->open_fds--;
+    }
+    char pb[48];
+    if ((size_t)snprintf(pb, sizeof pb, "%s/io", name) >= sizeof pb) return -1;
+    int fd = openat(s->proc_fd, pb, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    long n = pread_once(fd, buf, cap);
+    if (n < 0) {
+        close(fd);
+        return -1;
+    }
+    if (old && s->open_fds < s->fd_budget) {
+        *keep = fd;
+        s->open_fds++;
+    } else {
+        close(fd);
+    }
     return n;
 }
 #endif
@@ -651,7 +706,7 @@ static void scan_linux(pscanner_t *s, double dt, bool has_w, double cpu_w) {
         if (o && o->stat_fd >= 0) {
             fd = o->stat_fd;
             o->stat_fd = -1;
-            tn = pread_all(fd, buf, sizeof buf);
+            tn = pread_once(fd, buf, sizeof buf);
             if (tn < 0) {
                 close(fd);
                 if (s->open_fds) s->open_fds--;
@@ -662,7 +717,7 @@ static void scan_linux(pscanner_t *s, double dt, bool has_w, double cpu_w) {
             if ((size_t)snprintf(pb, sizeof pb, "%s/stat", name) >= sizeof pb) continue;
             fd = openat(s->proc_fd, pb, O_RDONLY | O_CLOEXEC);
             if (fd < 0) continue;
-            tn = pread_all(fd, buf, sizeof buf);
+            tn = pread_once(fd, buf, sizeof buf);
             if (tn < 0 || s->open_fds >= s->fd_budget) {
                 close(fd);
                 fd = -1;
@@ -694,6 +749,7 @@ static void scan_linux(pscanner_t *s, double dt, bool has_w, double cpu_w) {
         np.start = st.start;
         np.cpu = st.ticks;
         np.stat_fd = fd;
+        np.io_fd = -1;
         if (same && dt > 0) {
             uint64_t dtk = st.ticks > old.cpu ? st.ticks - old.cpu : 0;
             total_dticks += dtk;
@@ -707,13 +763,15 @@ static void scan_linux(pscanner_t *s, double dt, bool has_w, double cpu_w) {
             np.has_wr = old.has_wr;
             np.wr = old.wr;
             np.io_denied = old.io_denied;
+            np.io_fd = old.io_fd;
+            o->io_fd = -1;
             if (dt > 0 && np.has_rd) {
                 p.has_rd = p.has_wr = true;
                 p.rd = p.wr = 0;
             }
         } else if (!(same && old.io_denied)) {
             char ib[512];
-            long in = (size_t)snprintf(pb, sizeof pb, "%s/io", name) >= sizeof pb ? -1 : read_at(s->proc_fd, pb, ib, sizeof ib);
+            long in = read_io(s, same ? o : NULL, name, &np.io_fd, ib, sizeof ib);
             if (in >= 0) {
                 uint64_t io[2];
                 if (procs_parse_io(ib, (size_t)in, io)) {
@@ -802,7 +860,7 @@ static void scan_mac(pscanner_t *s, double dt) {
                 np.wr = ri.f[17];
                 np.has_energy = has_e;
                 np.energy = energy;
-                np.stat_fd = -1;
+                np.stat_fd = np.io_fd = -1;
                 prev_t *old = pm_get(&s->prev, pid);
                 if (old && old->start == np.start && dt > 0) {
                     p.has_cpu = p.has_rd = p.has_wr = true;
@@ -965,13 +1023,13 @@ void pscanner_write(pscanner_t *s, buf_t *out, int key, size_t n, bool args) {
 #if IS_LINUX
         char pb[48], sb[2048];
         snprintf(pb, sizeof pb, "%d/status", (int)p->pid);
-        long tn = read_at(s->proc_fd, pb, sb, sizeof sb);
+        long tn = read_at(s->proc_fd, pb, sb, sizeof sb, true);
         uint32_t uid;
         if (tn >= 0 && procs_parse_status_uid(sb, (size_t)tn, &uid)) user = user_name(s, uid);
         if (args) {
             char cb[512];
             snprintf(pb, sizeof pb, "%d/cmdline", (int)p->pid);
-            long cn = read_at(s->proc_fd, pb, cb, sizeof cb);
+            long cn = read_at(s->proc_fd, pb, cb, sizeof cb, false);
             if (cn >= 0) alen = procs_cmdline(cb, (size_t)cn, ab, sizeof ab);
         }
 #else

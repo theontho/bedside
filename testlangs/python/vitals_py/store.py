@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import struct
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 from . import util
@@ -119,6 +119,27 @@ class ChunkReader:
         if ncols != (1 if self.kind == RAW else 4):
             raise Corrupt()
         return Entry(name, min(scale, 0xFFFFFFFF), ncols, body)  # type: ignore[arg-type]
+
+    def wanted(self, want: dict[bytes, int]) -> Iterator[tuple[int, Entry]]:
+        """(want[name], entry) for the entries whose encoded name is in
+        want, in file order. The others are stepped over without building
+        an Entry; a fault raises Corrupt where next() would."""
+        r = self.r
+        ncols_ok = 1 if self.kind == RAW else 4
+        while self.seen < self.nseries:
+            nm = r.str()
+            scale = r.varint()
+            ncols = r.byte()
+            blen = r.varint()
+            if blen > r.rest():
+                raise Corrupt()
+            p = r.skip(blen)
+            self.seen += 1
+            if ncols != ncols_ok:
+                raise Corrupt()
+            si = want.get(nm)
+            if si is not None:
+                yield si, Entry(dec(nm), min(scale, 0xFFFFFFFF), ncols, r.data[p:p + blen])  # type: ignore[arg-type]
 
     def entries(self) -> list[Entry]:
         """Entries until the end or the first corrupt one."""
@@ -573,17 +594,19 @@ class Result:
         end = rs + nb * step
         lim = 1 << 62
         if interval > 0 and -lim < start < lim and -lim < rs < lim and -lim < end < lim and len(vals) * interval < lim:
-            # no saturation can happen: visit only the slots inside the
-            # buckets (a live ring is mostly outside a short query)
-            i0 = max(0, -((start - rs) // interval))
-            i1 = min(len(vals), -((start - end) // interval))
+            # no saturation can happen: Zig's loop over every slot, without
+            # the saturating helpers
             sn, smn, smx, ssm = s.n, s.mn, s.mx, s.sm
             frm, to = scale, s.scale
-            for i in range(i0, i1):
-                v = vals[i]
+            for i, v in enumerate(vals):
                 if v == MISSING or v == -2147483648 or v == none:
                     continue
-                b = (start + i * interval - rs) // step
+                t = start + i * interval
+                if t < rs:
+                    continue
+                b = (t - rs) // step
+                if b >= nb:
+                    continue
                 if frm != to:
                     v = rescale(v, frm, to)
                 sn[b] += 1
@@ -622,7 +645,13 @@ def pick_tier(tiers: Tiers, start: int, step: int, now: int) -> Tier:
 def query_files(root: str, tier: Tier, res: Result) -> None:
     d = tier_dir(root, tier.name)
     end = sat64(res.start + sat64(res.nb * res.step))
-    want = {s.name: i for i, s in reversed(list(enumerate(res.series)))}
+    # by encoded name; a name that cannot be encoded matches no stored one
+    want: dict[bytes, int] = {}
+    for i, sr0 in reversed(list(enumerate(res.series))):
+        try:
+            want[enc(sr0.name)] = i
+        except UnicodeEncodeError:
+            pass
     for s in list_chunks(d):
         if s >= end or sat64(s + tier.chunk_secs) <= res.start:
             continue
@@ -633,16 +662,12 @@ def query_files(root: str, tier: Tier, res: Result) -> None:
             continue
         if not sane_time(cr.start):
             continue
+        it = cr.wanted(want)
         while True:
             try:
-                e = cr.next()
-            except Corrupt:
+                si, e = next(it)
+            except (Corrupt, StopIteration):
                 break
-            if e is None:
-                break
-            si = want.get(e.name)
-            if si is None:
-                continue
             slots = cr.slots
             try:
                 cols = decode_entry(e, slots)
@@ -651,13 +676,12 @@ def query_files(root: str, tier: Tier, res: Result) -> None:
             sr = res.series[si]
             if sr.scale == 0:
                 sr.scale = e.scale
-            # slot range inside [res.start, end)
+            # every slot of the chunk, each tested against [res.start, end)
             cs = cr.start
             iv = cr.interval
-            i0 = 0 if cs >= res.start else -(-(res.start - cs) // iv)
-            i1 = slots if cs + slots * iv <= end else max(0, -(-(end - cs) // iv))
             step = res.step
             rstart = res.start
+            nb = res.nb
             esc = e.scale
             ssc = sr.scale
             same = esc == ssc
@@ -667,12 +691,15 @@ def query_files(root: str, tier: Tier, res: Result) -> None:
                 mn = sr.mn
                 mx = sr.mx
                 sm = sr.sm
-                for i in range(i0, min(i1, slots)):
+                for i in range(slots):
+                    t = cs + i * iv
+                    if t < rstart or t >= end:
+                        continue
+                    b = (t - rstart) // step
+                    if b >= nb:
+                        continue
                     v = col[i]
                     if v == MISSING:
-                        continue
-                    b = (cs + i * iv - rstart) // step
-                    if b >= res.nb:
                         continue
                     if not same:
                         v = rescale(v, esc, ssc)
@@ -684,12 +711,15 @@ def query_files(root: str, tier: Tier, res: Result) -> None:
                     sm[b] += v
             else:
                 cn, cmin, cavg, cmax = cols
-                for i in range(i0, min(i1, slots)):
+                for i in range(slots):
+                    t = cs + i * iv
+                    if t < rstart or t >= end:
+                        continue
+                    b = (t - rstart) // step
+                    if b >= nb:
+                        continue
                     n = cn[i]
                     if n == MISSING or n <= 0:
-                        continue
-                    b = (cs + i * iv - rstart) // step
-                    if b >= res.nb:
                         continue
                     if same:
                         sr.add_rollup(b, n, cmin[i], cavg[i], cmax[i])

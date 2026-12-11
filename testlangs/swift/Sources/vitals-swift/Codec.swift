@@ -22,29 +22,49 @@ let MISSING = Int64.min
 
 // ---------------------------------------------------------------- CRC32
 
-let crcTable: [UInt32] = {
-    var t = [UInt32](repeating: 0, count: 256)
+/// CRC-32 (ISO-HDLC, as zlib), slicing-by-8: eight 256-entry tables, eight
+/// bytes per step (the algorithm every port without a stdlib CRC uses; Zig
+/// sys.crc32). Table k at [k * 256 ..< (k + 1) * 256].
+let crcTables: [UInt32] = {
+    var t = [UInt32](repeating: 0, count: 8 * 256)
     for i in 0..<256 {
         var c = UInt32(i)
         for _ in 0..<8 { c = (c & 1) != 0 ? 0xEDB8_8320 ^ (c >> 1) : c >> 1 }
         t[i] = c
+    }
+    for i in 0..<256 {
+        for k in 1..<8 { t[k * 256 + i] = (t[(k - 1) * 256 + i] >> 8) ^ t[Int(t[(k - 1) * 256 + i] & 0xff)] }
     }
     return t
 }()
 
 /// IEEE CRC32 (zlib/PNG).
 func crc32<C: Collection>(_ data: C) -> UInt32 where C.Element == UInt8 {
-    var c: UInt32 = 0xFFFF_FFFF
-    crcTable.withUnsafeBufferPointer { t in
-        for b in data { c = t[Int((c ^ UInt32(b)) & 0xff)] ^ (c >> 8) }
-    }
-    return c ^ 0xFFFF_FFFF
+    // arrays and slices: over their bytes in place (the daemon checks every
+    // chunk it reads for a query)
+    if let r = data.withContiguousStorageIfAvailable({ crc32(UnsafeRawBufferPointer($0)) }) { return r }
+    return Array(data).withUnsafeBytes { crc32($0) }
 }
 
 func crc32(_ data: UnsafeRawBufferPointer) -> UInt32 {
     var c: UInt32 = 0xFFFF_FFFF
-    crcTable.withUnsafeBufferPointer { t in
-        for b in data { c = t[Int((c ^ UInt32(b)) & 0xff)] ^ (c >> 8) }
+    crcTables.withUnsafeBufferPointer { tb in
+        let t = tb.baseAddress!
+        var i = 0
+        let n = data.count
+        while n - i >= 8 {
+            let one = data.loadUnaligned(fromByteOffset: i, as: UInt32.self).littleEndian ^ c
+            let two = data.loadUnaligned(fromByteOffset: i + 4, as: UInt32.self).littleEndian
+            c = t[7 * 256 + Int(one & 0xff)] ^ t[6 * 256 + Int((one >> 8) & 0xff)] ^
+                t[5 * 256 + Int((one >> 16) & 0xff)] ^ t[4 * 256 + Int(one >> 24)] ^
+                t[3 * 256 + Int(two & 0xff)] ^ t[2 * 256 + Int((two >> 8) & 0xff)] ^
+                t[1 * 256 + Int((two >> 16) & 0xff)] ^ t[Int(two >> 24)]
+            i += 8
+        }
+        while i < n {
+            c = t[Int((c ^ UInt32(data[i])) & 0xff)] ^ (c >> 8)
+            i += 1
+        }
     }
     return c ^ 0xFFFF_FFFF
 }
@@ -193,46 +213,57 @@ let selCount: [Int] = [240, 120, 60, 30, 20, 15, 12, 10, 8, 7, 6, 5, 4, 3, 2, 1]
 let selBits: [UInt64] = [0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 30, 60]
 let MAX_SIMPLE8B: UInt64 = (1 << 60) - 1
 
-@inline(__always) func bitsNeeded(_ v: UInt64) -> UInt64 { UInt64(64 - v.leadingZeroBitCount) }
-
 /// Append Simple-8b words for `vals` (each must be <= MAX_SIMPLE8B).
 /// Returns the number of words written.
 @discardableResult
 func simple8bEncode(_ out: inout [UInt8], _ vals: [UInt64]) -> Int {
-    var i = 0
-    var words = 0
-    let n = vals.count
-    while i < n {
-        let remaining = n - i
-        var sel = 0
-        while sel < 16 {
-            // zero-run selectors only for full runs, so the decoder knows n
-            if sel < 2 && remaining < selCount[sel] {
-                sel += 1
-                continue
+    var w = [UInt64](repeating: 0, count: vals.count)
+    let n = vals.withUnsafeBufferPointer { v in w.withUnsafeMutableBufferPointer { simple8bWords(v, $0) } }
+    for k in 0..<n { out.u64le(w[k]) }
+    return n
+}
+
+/// The Simple-8b words for `v` into `w` (room for v.count words: each word
+/// holds at least one value); returns the word count. Greedy as Zig: the
+/// first selector, in order, whose values all fit.
+@inline(__always)
+private func simple8bWords(_ v: UnsafeBufferPointer<UInt64>, _ w: UnsafeMutableBufferPointer<UInt64>) -> Int {
+    selCount.withUnsafeBufferPointer { sc in
+        selBits.withUnsafeBufferPointer { sb in
+            var i = 0
+            var words = 0
+            let n = v.count
+            while i < n {
+                let remaining = n - i
+                var sel = 0
+                while sel < 16 {
+                    // zero-run selectors only for full runs, so the decoder knows n
+                    if sel < 2 && remaining < sc[sel] {
+                        sel += 1
+                        continue
+                    }
+                    let e = i + min(sc[sel], remaining)
+                    let bits = sb[sel]
+                    var j = i
+                    // x needs more than `bits` bits <=> x >> bits != 0 (bits <= 60)
+                    while j < e && v[j] >> bits == 0 { j += 1 }
+                    if j == e { break }
+                    sel += 1
+                }
+                precondition(sel < 16, "simple8b value exceeds 60 bits")
+                let k = min(sc[sel], remaining)
+                var word = UInt64(sel) << 60
+                if sel >= 2 {
+                    let bits = sb[sel]
+                    for j in 0..<k { word |= v[i + j] << (bits * UInt64(j)) }
+                }
+                w[words] = word
+                words += 1
+                i += k
             }
-            let k = min(selCount[sel], remaining)
-            let bits = selBits[sel]
-            var fits = true
-            for j in i..<(i + k) where bitsNeeded(vals[j]) > bits {
-                fits = false
-                break
-            }
-            if fits { break }
-            sel += 1
+            return words
         }
-        precondition(sel < 16, "simple8b value exceeds 60 bits")
-        let k = min(selCount[sel], remaining)
-        var word = UInt64(sel) << 60
-        if sel >= 2 {
-            let bits = selBits[sel]
-            for j in 0..<k { word |= vals[i + j] << (bits * UInt64(j)) }
-        }
-        out.u64le(word)
-        words += 1
-        i += k
     }
-    return words
 }
 
 /// Decode exactly `count` values from `nwords` words into out[at..<at+count].
@@ -270,34 +301,46 @@ struct Overflow: Error {}
 final class Scratch {
     var vals: [Int64] = []
     var u: [UInt64] = []
+    var w: [UInt64] = []
     var runs: [UInt8] = []
     var cand: [UInt8] = []
     var best: [UInt8] = []
-    var words: [UInt8] = []
 }
 
-private func encodeMode(_ s: Scratch, _ out: inout [UInt8], _ mode: Mode) -> Bool {
-    s.u.removeAll(keepingCapacity: true)
-    let vals = s.vals
+/// One mode's header and Simple-8b payload for `vals` (2 or more values)
+/// onto `out`; false if a value does not fit 60 bits. `u` and `w` are
+/// scratch with room for vals.count values.
+private func encodeMode(_ vals: UnsafeBufferPointer<Int64>, _ u: UnsafeMutableBufferPointer<UInt64>, _ w: UnsafeMutableBufferPointer<UInt64>,
+                        _ out: inout [UInt8], _ mode: Mode) -> Bool {
+    let n = vals.count
+    var m = 0
     switch mode {
     case .frame:
-        let lo = vals.min()!
+        var lo = vals[0]
+        for v in vals where v < lo { lo = v }
         out.svarint(lo)
-        for v in vals { s.u.append(UInt64(bitPattern: v &- lo)) }
+        for v in vals {
+            u[m] = UInt64(bitPattern: v &- lo)
+            m += 1
+        }
     case .delta:
         out.svarint(vals[0])
-        if vals.count > 1 {
-            for i in 1..<vals.count { s.u.append(zigzag(vals[i] &- vals[i - 1])) }
+        if n > 1 {
+            for i in 1..<n {
+                u[m] = zigzag(vals[i] &- vals[i - 1])
+                m += 1
+            }
         }
     case .dod:
         out.svarint(vals[0])
-        if vals.count >= 2 {
+        if n >= 2 {
             var pd = vals[1] &- vals[0]
             out.svarint(pd)
-            if vals.count > 2 {
-                for i in 2..<vals.count {
+            if n > 2 {
+                for i in 2..<n {
                     let d = vals[i] &- vals[i - 1]
-                    s.u.append(zigzag(d &- pd))
+                    u[m] = zigzag(d &- pd)
+                    m += 1
                     pd = d
                 }
             }
@@ -305,60 +348,86 @@ private func encodeMode(_ s: Scratch, _ out: inout [UInt8], _ mode: Mode) -> Boo
     default:
         fatalError("encodeMode")
     }
-    for x in s.u where x > MAX_SIMPLE8B { return false }
-    // the word count comes first, so encode into a side buffer
-    s.words.removeAll(keepingCapacity: true)
-    let n = simple8bEncode(&s.words, s.u)
-    out.varint(n)
-    out.append(contentsOf: s.words)
+    let uv = UnsafeBufferPointer(rebasing: u[0..<m])
+    for x in uv where x > MAX_SIMPLE8B { return false }
+    // the word count comes first
+    let nw = simple8bWords(uv, w)
+    out.varint(nw)
+    for k in 0..<nw { w[k] = w[k].littleEndian }
+    out.append(contentsOf: UnsafeRawBufferPointer(UnsafeBufferPointer(rebasing: w[0..<nw])))
     return true
 }
 
 /// Encode one column (MISSING = absent) onto `out`.
 func encodeColumn<C: Collection>(_ s: Scratch, _ out: inout [UInt8], _ slots: C) throws where C.Element == Int64 {
-    s.vals.removeAll(keepingCapacity: true)
-    s.runs.removeAll(keepingCapacity: true)
+    // the scratch buffers are moved out of the class for the loops (no
+    // exclusivity checks or copies on each access) and back at the end
+    var vals: [Int64] = [], runs: [UInt8] = [], u: [UInt64] = [], w: [UInt64] = [], cand: [UInt8] = [], best: [UInt8] = []
+    swap(&vals, &s.vals)
+    swap(&runs, &s.runs)
+    swap(&u, &s.u)
+    swap(&w, &s.w)
+    swap(&cand, &s.cand)
+    swap(&best, &s.best)
+    defer {
+        swap(&vals, &s.vals)
+        swap(&runs, &s.runs)
+        swap(&u, &s.u)
+        swap(&w, &s.w)
+        swap(&cand, &s.cand)
+        swap(&best, &s.best)
+    }
+    vals.removeAll(keepingCapacity: true)
+    runs.removeAll(keepingCapacity: true)
     var nruns: UInt64 = 0
     var present = true
     var run: UInt64 = 0
     for v in slots {
         let p = v != MISSING
         if p != present {
-            s.runs.varint(run)
+            runs.varint(run)
             nruns += 1
             run = 0
             present = p
         }
         run += 1
-        if p { s.vals.append(v) }
+        if p { vals.append(v) }
     }
-    s.runs.varint(run)
+    runs.varint(run)
     nruns += 1
     out.varint(nruns)
-    out.append(contentsOf: s.runs)
+    out.append(contentsOf: runs)
 
-    if s.vals.isEmpty {
+    if vals.isEmpty {
         out.append(Mode.empty.rawValue)
         return
     }
-    let first = s.vals[0]
-    if s.vals.allSatisfy({ $0 == first }) {
+    let first = vals[0]
+    if vals.allSatisfy({ $0 == first }) {
         out.append(Mode.constant.rawValue)
         out.svarint(first)
         return
     }
-    var best: Mode? = nil
-    for m in [Mode.frame, .delta, .dod] {
-        s.cand.removeAll(keepingCapacity: true)
-        if !encodeMode(s, &s.cand, m) { continue }
-        if best == nil || s.cand.count < s.best.count {
-            best = m
-            swap(&s.cand, &s.best)
+    if u.count < vals.count { u = [UInt64](repeating: 0, count: vals.count) }
+    if w.count < vals.count { w = [UInt64](repeating: 0, count: vals.count) }
+    var best_: Mode? = nil
+    vals.withUnsafeBufferPointer { vb in
+        u.withUnsafeMutableBufferPointer { ub in
+            w.withUnsafeMutableBufferPointer { wb in
+                for m in [Mode.frame, .delta, .dod] {
+                    cand.removeAll(keepingCapacity: true)
+                    if !encodeMode(vb, ub, wb, &cand, m) { continue }
+                    if best_ == nil || cand.count < best.count {
+                        best_ = m
+                        swap(&cand, &best)
+                    }
+                }
+            }
         }
     }
-    guard let m = best else { throw Overflow() }
+    guard let m = best_ else { throw Overflow() }
     out.append(m.rawValue)
-    out.append(contentsOf: s.best)
+    out.append(contentsOf: best)
 }
 
 private func readWords(_ r: inout Reader, _ u: inout [UInt64], at: Int, count: Int) throws {

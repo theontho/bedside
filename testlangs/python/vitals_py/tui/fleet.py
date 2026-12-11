@@ -16,7 +16,7 @@ from ..codec import MISSING, Corrupt, Reader
 from ..util import round_half_away, zfmt
 from . import btheme, graph
 from . import term as T
-from .btop import Rect, Reg, _fit, tag_width
+from .btop import Rect, Reg, _fit, frame_fast, tag_width
 from .graph import fclamp, fdiv
 from .term import Screen, ucut, ulen
 
@@ -764,6 +764,8 @@ def frame(s: Screen, r: Rect, col: int) -> None:
     if r.w < 2 or r.h < 2:
         return
     rd = btheme.opts.rounded
+    if frame_fast(s, r, col, rd):
+        return
     g.put(0, 0, 0x256D if rd else 0x250C, col)
     g.put(r.w - 1, 0, 0x256E if rd else 0x2510, col)
     g.put(0, r.h - 1, 0x2570 if rd else 0x2514, col)

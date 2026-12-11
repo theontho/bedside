@@ -101,9 +101,6 @@ def fmt_cut(s: str, cap: int) -> str:
 
 # ---------------------------------------------------------------- Zig float formatting
 
-_ZCACHE: dict[tuple[float, int], str] = {}
-
-
 _F32 = struct.Struct("<f")
 _DCTX = Context(prec=1000)
 
@@ -118,24 +115,27 @@ def zfmt(v: float, prec: int = -1) -> str:
     if v == -math.inf:
         return "-inf"
     if prec < 0:
-        if v == int(v) and abs(v) < 1e16:
-            s = "%d" % int(v)
-            return "-0" if (s == "0" and math.copysign(1.0, v) < 0) else s
-        d = Decimal(repr(v)).normalize()
+        if v.is_integer() and -1e16 < v < 1e16:
+            if v == 0:
+                return "-0" if math.copysign(1.0, v) < 0 else "0"
+            return "%d" % v
+        rp = repr(v)
+        if "e" not in rp:
+            # repr is already the shortest round-trip digits; only the
+            # exponent form needs spelling out
+            return rp
+        d = Decimal(rp).normalize()
         s = format(d, "f")
         return s
-    key = (v, prec)
-    r = _ZCACHE.get(key)
-    if r is not None:
-        return r
-    # fast path: if the exact-binary rounding agrees with half-up on the
-    # shortest digits, the C-level format is right; ties need Decimal
+    if v.is_integer() and -9007199254740992.0 < v < 9007199254740992.0:
+        # an exact integer: its digits, then the zeros of the precision
+        # (-0 prints as 0, as through Decimal)
+        s = "%d" % v
+        return s + "." + "0" * prec if prec > 0 else s
+    # half-up rounding of the shortest round-trip digits, as Zig's {d:.N}
     s = format(Decimal(repr(v)).quantize(Decimal(1).scaleb(-prec), rounding=ROUND_HALF_UP, context=_DCTX), "f")
     if s.startswith("-") and v == 0 and math.copysign(1.0, v) > 0:
         s = s[1:]
-    if len(_ZCACHE) > 4096:
-        _ZCACHE.clear()
-    _ZCACHE[key] = s
     return s
 
 

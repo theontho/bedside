@@ -821,12 +821,18 @@ cmd_export :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), 
 	if vmem.arena_init_growing(&arena) != nil do return .Protocol
 	defer vmem.arena_destroy(&arena)
 	a := vmem.arena_allocator(&arena)
+	// each column's answer (payload and decoded frame) lives in its own
+	// arena, reset after the column is copied out: only the columns stay
+	qa: vmem.Arena
+	if vmem.arena_init_growing(&qa) != nil do return .Protocol
+	defer vmem.arena_destroy(&qa)
 	nb := int(div_floor(end - start + i64(step) - 1, i64(step)))
 	cols := make([][]f64, len(names), a)
 	for n, ci in names {
 		col := make([]f64, nb, a)
 		for &x in col do x = math.nan_f64()
-		f, qe := source_query(&src, a, {n}, start, end, step)
+		vmem.arena_free_all(&qa)
+		f, qe := source_query(&src, vmem.arena_allocator(&qa), {n}, start, end, step)
 		if qe != .None do return qe
 		s := &f.series[0]
 		for bk, i in s.b do if bk.n > 0 && i < nb do col[i] = real_value(bk.avg, s.scale)
@@ -837,7 +843,8 @@ cmd_export :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), 
 		inputs := make([dynamic]string, context.temp_allocator)
 		energy_inputs(src.names, &inputs)
 		if len(inputs) > 0 {
-			f, qe := source_query(&src, a, inputs[:], start, end, step)
+			vmem.arena_free_all(&qa)
+			f, qe := source_query(&src, vmem.arena_allocator(&qa), inputs[:], start, end, step)
 			if qe != .None do return qe
 			wc := make([]f64, nb, a)
 			for &x in wc do x = math.nan_f64()
@@ -861,14 +868,29 @@ cmd_export :: proc(cfg: ^Config, host: Maybe(string), since_arg: Maybe(string), 
 		if !any do continue
 		t := start + i64(i) * i64(step)
 		tm := local_tm(t)
-		out_printf(&out, "%04d-%02d-%02dT%02d:%02d:%02d,%d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec, t)
+		// written straight into the output buffer: no formatting call or
+		// temporary string per cell
+		ob := &out.buf
+		append_int(ob, i64(tm.tm_year) + 1900, 4)
+		append(ob, '-')
+		append_int(ob, i64(tm.tm_mon) + 1, 2)
+		append(ob, '-')
+		append_int(ob, i64(tm.tm_mday), 2)
+		append(ob, 'T')
+		append_int(ob, i64(tm.tm_hour), 2)
+		append(ob, ':')
+		append_int(ob, i64(tm.tm_min), 2)
+		append(ob, ':')
+		append_int(ob, i64(tm.tm_sec), 2)
+		append(ob, ',')
+		append_int(ob, t)
 		for col in cols {
-			if math.is_nan(col[i]) do out_write(&out, ",")
-			else do out_printf(&out, ",%s", fmt_float(col[i], -1))
+			append(ob, ',')
+			if !math.is_nan(col[i]) do append_float(ob, col[i])
 		}
 		if wall_col != nil {
-			if math.is_nan(wall_col[i]) do out_write(&out, ",")
-			else do out_printf(&out, ",%s", fmt_float(wall_col[i], 1))
+			append(ob, ',')
+			if !math.is_nan(wall_col[i]) do append(ob, fmt_float(wall_col[i], 1))
 		}
 		out_write(&out, "\n")
 		if i % 4096 == 0 do free_all(context.temp_allocator)

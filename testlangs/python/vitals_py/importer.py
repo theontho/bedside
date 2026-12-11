@@ -12,9 +12,11 @@ from __future__ import annotations
 import fcntl
 import lzma
 import os
+import re
 import struct
 import zlib
 from dataclasses import dataclass, field
+from itertools import accumulate
 from typing import Any
 
 from . import store, util
@@ -41,6 +43,30 @@ def zig_int(s: str, lo: int = I64_MIN, hi: int = I64_MAX) -> int:
     if v < lo or v > hi:
         raise ImportError_("Overflow")
     return v
+
+
+# fields that are empty or an optional '-' and ASCII digits: zig_int and
+# int() agree on these, so whole lines and columns skip the per-field checks
+_PLAIN_ROW = re.compile(r"(?:-?[0-9]+)?(?:,(?:-?[0-9]+)?)*")
+
+
+def _archive_col(line: str, nrows: int) -> list[int] | None:
+    """An archive column line (running sums of deltas; empty = missing)
+    parsed a list at a time, or None to take the field-by-field path (other
+    spellings, a wrong count, or a value outside i64: that path reports
+    the error as before)."""
+    fields = line.split(",")
+    if len(fields) != nrows or _PLAIN_ROW.fullmatch(line) is None:
+        return None
+    if "" in fields:
+        return None
+    ds = list(map(int, fields))
+    if min(ds) < I64_MIN or max(ds) > I64_MAX:
+        return None
+    col = list(accumulate(ds))
+    if min(col) < I64_MIN or max(col) > I64_MAX:
+        return None
+    return col
 
 
 @dataclass
@@ -115,6 +141,10 @@ def parse_table(text: str, archive: bool) -> Table:
                         col: list[int] = []
                         prev = 0
                         k = 0
+                        fast = _archive_col(cl, nrows) if nrows > 0 else None
+                        if fast is not None:
+                            cur.cols[ci] = fast
+                            continue
                         if nrows > 0:
                             for fld in cl.split(","):
                                 if k >= nrows:
@@ -138,21 +168,25 @@ def parse_table(text: str, archive: bool) -> Table:
         fields = line.split(",")
         if len(fields) > 512 or len(fields) != len(cur.specs):
             continue
-        vals: list[int] = []
-        try:
-            for fld in fields:
-                vals.append(MISSING if not fld else zig_int(fld))
-        except ImportError_:
-            continue
+        if _PLAIN_ROW.fullmatch(line) is not None:
+            # plain decimal fields: int() parses them as zig_int would
+            vals = [int(f) if f else MISSING for f in fields]
+            if min(vals) < I64_MIN or max(vals) > I64_MAX:
+                continue  # zig_int: Overflow
+        else:
+            vals = []
+            try:
+                for fld in fields:
+                    vals.append(MISSING if not fld else zig_int(fld))
+            except ImportError_:
+                continue
         if vals[0] == MISSING:
             continue
         for i, col in enumerate(cur.cols):
             col.append(vals[i])
     for sg in t.segments:
-        if sg.cols:
-            for ts in sg.cols[0]:
-                if ts < 0 or ts >= MAX_IMPORT_TIME:
-                    raise ImportError_("Corrupt")
+        if sg.cols and sg.cols[0] and (min(sg.cols[0]) < 0 or max(sg.cols[0]) >= MAX_IMPORT_TIME):
+            raise ImportError_("Corrupt")
     return t
 
 
@@ -417,6 +451,8 @@ def import_raw(cfg: Any, t: Table, now: int, st: Stats, batch: store.Batch) -> N
             cursor[si] = r
             if r == first or exists:
                 continue
+            # the rows' slots, shared by every column of the segment
+            row_slots = [(t - h) // iv for t in times[first:r]]
             for ci, mm in enumerate(m):
                 if mm is None:
                     continue
@@ -427,16 +463,14 @@ def import_raw(cfg: Any, t: Table, now: int, st: Stats, batch: store.Batch) -> N
                     sv = [MISSING] * slots
                     by_name[tgt.name] = sv
                     raws.append(RawSeries(tgt.name, scale, sv))
-                col = sg.cols[ci]
-                for row in range(first, r):
-                    v = col[row]
+                same = scale == from_scale and tgt.mul == 1  # convert() is the identity
+                for slot, v in zip(row_slots, sg.cols[ci][first:r]):
                     if v == MISSING:
                         continue
-                    slot = (times[row] - h) // iv
                     # unsorted rows can fall before the hour (Zig panics on the cast)
                     if slot < 0 or slot >= slots:
                         continue
-                    sv[slot] = convert(v, from_scale, tgt)
+                    sv[slot] = v if same else convert(v, from_scale, tgt)
                     anyv = True
         if exists:
             st.skipped += 1

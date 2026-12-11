@@ -79,6 +79,52 @@ export function parseIo(text: string): [number, number] | null {
   return out[0] !== null && out[1] !== null ? [out[0]!, out[1]!] : null;
 }
 
+/** parseIo over the first `len` bytes of `b`, in place: plain decimal values
+ * are summed digit by digit, anything else takes parseIo's string path (the
+ * same result). */
+export function parseIoBytes(b: Uint8Array, len: number): [number, number] | null {
+  let rd: number | null = null;
+  let wr: number | null = null;
+  let i = 0;
+  while (i <= len) {
+    let e = i;
+    while (e < len && b[e] !== 0x0a) e++;
+    // read_bytes: / write_bytes:
+    let k = -1;
+    if (e - i >= 11 && b[i] === 0x72 && b[i + 1] === 0x65 && b[i + 2] === 0x61 && b[i + 3] === 0x64 && matchBytes(b, i + 4, "_bytes:")) k = 0;
+    else if (e - i >= 12 && b[i] === 0x77 && b[i + 1] === 0x72 && b[i + 2] === 0x69 && b[i + 3] === 0x74 && b[i + 4] === 0x65 && matchBytes(b, i + 5, "_bytes:")) k = 1;
+    if (k >= 0) {
+      let a = i + (k === 0 ? 11 : 12);
+      let z = e;
+      while (a < z && (b[a] === 0x20 || b[a] === 0x09)) a++;
+      while (z > a && (b[z - 1] === 0x20 || b[z - 1] === 0x09)) z--;
+      let v: number | null = 0;
+      if (z === a || z - a > 15) v = null;
+      for (let j = a; v !== null && j < z; j++) {
+        const c = b[j]!;
+        if (c < 48 || c > 57) v = null;
+        else v = v * 10 + (c - 48);
+      }
+      if (v === null) {
+        // signs, underscores, long or malformed values: parseIo's own path
+        let t = "";
+        for (let j = a; j < z; j++) t += String.fromCharCode(b[j]!);
+        const w = sys.parseIntZ(t, 0n, 18446744073709551615n);
+        v = w === null ? null : Number(w);
+      }
+      if (k === 0) rd = v;
+      else wr = v;
+    }
+    i = e + 1;
+  }
+  return rd !== null && wr !== null ? [rd, wr] : null;
+}
+
+function matchBytes(b: Uint8Array, at: number, s: string): boolean {
+  for (let j = 0; j < s.length; j++) if (b[at + j] !== s.charCodeAt(j)) return false;
+  return true;
+}
+
 /** Real uid from /proc/<pid>/status ("Uid:\treal\teffective..."). */
 export function parseStatusUid(text: string): number | null {
   for (const line of text.split("\n")) {
@@ -307,6 +353,9 @@ interface Prev {
   io_denied: boolean;
   /** Linux: /proc/<pid>/stat kept open */
   fd: number;
+  /** Linux: /proc/<pid>/io kept open for a process that used CPU (within
+   * the fd budget), -1 when none */
+  ioFd: number;
   /** this scan's index in the lists, -1 when not seen */
   idx: number;
 }
@@ -467,6 +516,15 @@ export class Scanner {
       p.fd = -1;
       this.openFds = Math.max(this.openFds - 1, 0);
     }
+    this.closeIoFd(p);
+  }
+
+  private closeIoFd(p: Prev): void {
+    if (p.ioFd >= 0) {
+      sys.closeFd(p.ioFd);
+      p.ioFd = -1;
+      this.openFds = Math.max(this.openFds - 1, 0);
+    }
   }
 
   /** Forget previous readings (a scan after a long pause would average
@@ -580,7 +638,7 @@ export class Scanner {
       if (old && old.fd >= 0) {
         fd = old.fd;
         old.fd = -1;
-        len = sys.preadAll(fd, buf);
+        len = sys.preadOnce(fd, buf);
         if (len === null) {
           sys.closeFd(fd);
           this.openFds = Math.max(this.openFds - 1, 0);
@@ -590,7 +648,7 @@ export class Scanner {
       if (len === null) {
         fd = sys.openRead(`${this.root}/${name}/stat`);
         if (fd < 0) continue;
-        len = sys.preadAll(fd, buf);
+        len = sys.preadOnce(fd, buf);
         if (len === null || this.openFds >= this.fdBudget) {
           sys.closeFd(fd);
           fd = -1;
@@ -637,7 +695,7 @@ export class Scanner {
       this.mem.a[i] = rss * this.page;
       const same = old !== undefined && old.gen === gen - 1 && old.start === start;
       if (!old) {
-        old = { gen, start, cpu: ticks, rd: -1, wr: -1, energy: -1, io_denied: false, fd, idx: i };
+        old = { gen, start, cpu: ticks, rd: -1, wr: -1, energy: -1, io_denied: false, fd, ioFd: -1, idx: i };
         this.prev.set(pid, old);
         this.readIo(name, old, false, dt, i);
         continue;
@@ -655,7 +713,8 @@ export class Scanner {
       old.idx = i;
       old.cpu = ticks;
       if (!same) {
-        // a new process under a reused pid
+        // a new process under a reused pid: the io fd was the old one's
+        this.closeIoFd(old);
         old.start = start;
         old.rd = -1;
         old.wr = -1;
@@ -683,16 +742,30 @@ export class Scanner {
     }
   }
 
-  /** /proc/<pid>/io into `p` (rates when `same` and the old counters are known). */
+  /** /proc/<pid>/io into `p` (rates when `same` and the old counters are
+   * known), through the fd kept for the same process, else a fresh open. The
+   * fd is kept (within the fd budget) only for a process seen before that
+   * used CPU (`same`), as Zig's readIo; a kept fd that fails is retried by a
+   * fresh open. */
   private readIo(name: string, p: Prev, same: boolean, dt: number, i: number): void {
-    const fd = sys.openRead(`${this.root}/${name}/io`);
-    const len = fd >= 0 ? sys.preadAll(fd, this.ioBuf) : null;
-    sys.closeFd(fd);
+    let len: number | null = null;
+    if (same && p.ioFd >= 0) {
+      len = sys.preadOnce(p.ioFd, this.ioBuf);
+      if (len === null) this.closeIoFd(p);
+    }
+    if (len === null) {
+      const fd = sys.openRead(`${this.root}/${name}/io`);
+      len = fd >= 0 ? sys.preadOnce(fd, this.ioBuf) : null;
+      if (len !== null && same && this.openFds < this.fdBudget) {
+        p.ioFd = fd;
+        this.openFds++;
+      } else sys.closeFd(fd);
+    }
     if (len === null) {
       p.io_denied = true;
       return;
     }
-    const io = parseIo(this.ioBuf.toString("latin1", 0, len));
+    const io = parseIoBytes(this.ioBuf, len);
     if (!io) return;
     if (same && dt > 0 && p.rd >= 0 && p.wr >= 0) {
       this.rd.a[i] = Math.max(io[0] - p.rd, 0) / dt;
@@ -739,7 +812,7 @@ export class Scanner {
         if (energy >= 0 && old.energy >= 0) this.watts.a[i] = Math.fround(Math.max(energy - old.energy, 0) / 1e9 / dt);
       }
       if (!old) {
-        old = { gen, start, cpu: cpuNs, rd, wr, energy, io_denied: false, fd: -1, idx: i };
+        old = { gen, start, cpu: cpuNs, rd, wr, energy, io_denied: false, fd: -1, ioFd: -1, idx: i };
         this.prev.set(pid, old);
       } else {
         old.gen = gen;
@@ -869,7 +942,7 @@ export class Scanner {
           if (uid !== null) user = userName(uid);
         }
         if (args) {
-          const raw = this.readRaw(`${this.root}/${pid}/cmdline`, 512);
+          const raw = this.readRaw(`${this.root}/${pid}/cmdline`, 512, false);
           if (raw !== null) argv = cmdline(raw);
         }
       } else if (sys.isMacos) {
@@ -902,12 +975,14 @@ export class Scanner {
   /** one buffer for every per-row read in `write` (stat, status, cmdline) */
   private rowBuf = Buffer.alloc(2048);
 
-  /** Up to `max` bytes of `path` (a view of `rowBuf`, valid until the next read). */
-  private readRaw(path: string, max: number): Uint8Array | null {
+  /** Up to `max` bytes of `path` (a view of `rowBuf`, valid until the next
+   * read). `once`: one pread, for files generated whole on each read (stat,
+   * status); cmdline is read from the process's memory, to EOF. */
+  private readRaw(path: string, max: number, once = true): Uint8Array | null {
     const fd = sys.openRead(path);
     if (fd < 0) return null;
     const b = this.rowBuf.subarray(0, max);
-    const n = sys.preadAll(fd, b);
+    const n = once ? sys.preadOnce(fd, b) : sys.preadAll(fd, b);
     sys.closeFd(fd);
     return n === null ? null : b.subarray(0, n);
   }

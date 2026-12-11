@@ -18,7 +18,7 @@ the OS frameworks:
 ## Build
 
 ```sh
-make            # build/vitals-objc (clang -fobjc-arc; -Wall -Wextra -Werror)
+make            # build/vitals-objc (clang -fobjc-arc -O2 -flto; -Wall -Wextra -Werror)
 make debug      # build/vitals-objc-debug (-O0 -g)
 make test       # unit tests built with AddressSanitizer + UBSan
 make asan       # build/vitals-objc-asan, the whole program with sanitizers

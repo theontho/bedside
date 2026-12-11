@@ -119,7 +119,7 @@ NSString *VTStringFromData(NSData *d);
 
 // Whole file (up to max bytes) read with read(2): works for /proc and /sys.
 // nil on error, with *err set to errno when err is non-NULL.
-NSMutableData *_Nullable VTReadFile(NSString *path, size_t max, int *_Nullable err);
+NSData *_Nullable VTReadFile(NSString *path, size_t max, int *_Nullable err);
 // Small text file, trimmed of surrounding whitespace; nil when unreadable.
 NSString *_Nullable VTReadSmall(NSString *path);
 int vt_write_all(int fd, const void *p, size_t n); // 0 or -errno

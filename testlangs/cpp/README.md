@@ -21,7 +21,7 @@ or GCC 14+ (tested with Apple clang 21 and GCC 16). It's a plain Makefile;
 header dependencies are tracked, so `make -jN` rebuilds only what changed.
 
 ```sh
-make -j4        # build/vitals-cpp (-O2, stripped; -Wall -Wextra -Werror -Wshadow)
+make -j4        # build/vitals-cpp (-O2 -flto, stripped; -Wall -Wextra -Werror -Wshadow)
 make debug      # build/vitals-cpp-debug (-O0 -g)
 make asan       # build/vitals-cpp-asan, the whole program with ASan + UBSan
 make test       # unit tests (tests/*.cpp) built with ASan + UBSan
