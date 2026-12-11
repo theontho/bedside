@@ -302,6 +302,28 @@ pub(super) fn add_client(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool,
     Ok(())
 }
 
+/// The unauthenticated TCP connection to drop for a newcomer from source
+/// `new`: the oldest of `new`'s own, else the oldest of the source with
+/// the most (ties: the source whose oldest is older).
+fn pending_victim(clients: &[Client], new: Option<IpAddr>) -> Option<usize> {
+    let pending = |c: &Client| c.gate != Gate::Open && !c.subscribed;
+    let src = |c: &Client| c.peer.map(auth::source_key);
+    let oldest_of = |k: Option<IpAddr>| clients.iter().enumerate().filter(|(_, c)| pending(c) && src(c) == k).min_by_key(|(_, c)| c.born_ns).map(|(i, _)| i);
+    if new.is_some()
+        && let Some(i) = oldest_of(new)
+    {
+        return Some(i);
+    }
+    let count = |k: Option<IpAddr>| clients.iter().filter(|c| pending(c) && src(c) == k).count();
+    let (_, i) = clients
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| pending(c))
+        .map(|(i, c)| (count(src(c)), i))
+        .max_by(|(na, ia), (nb, ib)| na.cmp(nb).then(clients[*ib].born_ns.cmp(&clients[*ia].born_ns)))?;
+    oldest_of(src(&clients[i]))
+}
+
 /// Serve a new connection from `peer` (TCP) and put it behind the auth
 /// gate. A source at its `MAX_PENDING_PER_SOURCE` loses its oldest
 /// unauthenticated connection first.
@@ -317,6 +339,16 @@ pub(super) fn add_peer(clients: &mut Vec<Client>, s: proto::Stream, tcp: bool, p
         {
             clients[i].dead = true;
         }
+    }
+    // all slots taken: an unauthenticated connection makes room, taken from
+    // the newcomer's own source if it has any, else from the source holding
+    // the most, so one source's flood never displaces another's handshake
+    // while it holds more of them
+    clients.retain(|c| !c.dead);
+    if clients.len() >= MAX_CLIENTS
+        && let Some(i) = pending_victim(clients, peer.map(auth::source_key))
+    {
+        clients.swap_remove(i);
     }
     add_client(clients, s, tcp, now)?;
     let c = clients.last_mut().expect("just added");
