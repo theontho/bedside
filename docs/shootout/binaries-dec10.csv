@@ -1,0 +1,17 @@
+port,mac_installed_bytes,mac_runtime_needed,linux_installed_bytes,linux_stripped_bytes,linux_shared_libs,linux_runtime_needed,third_party_deps
+zig,1529944,"libSystem, CoreFoundation, IOKit, libobjc (system)",1888376,1888360,"libc",none,0
+rs,1253968,"libSystem, CoreFoundation, IOKit, libiconv (system)",1681656,1681648,"libc, libm, libgcc_s",none,1 (libc crate)
+c,522072,"libSystem, CoreFoundation, IOKit (system)",549080,549080,"libc, libm",none,0
+cpp,924472,"libSystem, libc++, CoreFoundation, IOKit (system)",1187568,1187568,"libc, libm, libstdc++, libgcc_s",none,0
+odin,1700936,"libSystem, CoreFoundation, Foundation, IOKit (system)",2115568,2001784,"libc, libm",none,0
+go,4617138,"libSystem, CoreFoundation, IOKit, libresolv (system)",5013152,5013152,"libc, libresolv",none (cgo for NVML),0
+nim,1066888,"libSystem, CoreFoundation, IOKit (system)",1467608,1467608,"libc, libm",none,0
+swift,1654416,"libSystem, Foundation, CoreFoundation, IOKit, libobjc, the Swift runtime (system)",8806392,8806392,"libc, libm, libstdc++, libgcc_s (Swift runtime linked statically)",none,0
+objc,640856,"libSystem, Foundation, CoreFoundation, IOKit, libobjc (system)",1015440,1015440,"libc, libm, libstdc++, libgcc_s + GNUstep Base and libobjc2 (5.5 MB in ~/.local/lib/vitals-objc) which pull in about 30 system libraries (curl and its TLS/HTTP stack, gmp, libffi, zlib, zstd, krb5, ...)",GNUstep Base 1.31.1 + libobjc2 2.2.1 (built from source),0 (the GNUstep runtime)
+py,2050929,"a Python 3.14+ interpreter (Homebrew python@3.15 on the Mac)",2026353,,"",the system Python 3.14 (gpu-box: a venv --copies of it),0 (standard library only)
+ts,"326509 bundle + 935 launcher + 63072928 bun","Bun 1.3.13 (pinned copy)",102148416,,"libc (Bun runtime inside the executable)",none,0 at run time; 2 for development
+java,"554852 jar + 16564224 AOT cache + 1150 launcher","a JDK 27 (Homebrew OpenJDK 27.0.1)","554854 jar + 16687104 AOT cache",,"",a JDK 27 (Temurin 27.0.1.1+4: 304 MB installed),0 (java.base + FFM)
+cs,2580552,"libSystem, CoreFoundation, Foundation, libobjc (system); NativeAOT, no .NET runtime needed",2887224,2887224,"libc, libm",none (NativeAOT),0
+kt,3287248,"libSystem, libc++, Foundation, CoreFoundation, IOKit and ~15 other system libraries the Kotlin/Native runtime links (libz, libncurses, libedit, Kerberos, ...)",3392712,2818584,"libc, libm, libresolv, libutil, libcrypt, librt, libdl, libpthread, libgcc_s",none,0 (Kotlin stdlib compiled in)
+ktjvm,"2889396 jar + 21184512 AOT cache + 2571 launcher","a JDK 27 (Homebrew OpenJDK 27.0.1)","2889396 jar + 21213184 AOT cache",,"",a JDK 27 (Temurin 27.0.1.1+4),0 (Kotlin stdlib in the jar)
+lisp,46144320,"libSystem, libzstd (Homebrew; the SBCL core is zstd-compressed)",45978616,,"libc, libm (SBCL runtime + core in one executable; strip would cut off the core)",none,0 (SBCL and its contribs only)

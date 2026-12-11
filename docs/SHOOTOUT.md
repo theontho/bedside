@@ -1067,6 +1067,11 @@ Per port, the friction and the notable bugs each document reports:
 
 ## Summary
 
+This table is the state of 7 December. Several of its gaps had ordinary
+causes that were fixed on 10 December; see
+[Known gaps and their fixes](#known-gaps-and-their-fixes-added-10-december)
+and the revised table there.
+
 Each column ranks the ports on one axis, best first, with ties in one
 cell. The rankings come from the sections above. The runtime columns were
 measured under load, so ports in the same cell are not distinguishable.
@@ -1201,6 +1206,237 @@ order the ports were written in (see Caveats) and adding build disk use:
    caused the one crash (worked around since).
 10. **TypeScript**: 1.4 to 3.5 times the CPU, 77 to 126 MB.
 11. **Python**: the costliest TUI and 5 to 30 times slower queries and imports.
+
+## 10 December: sixteen implementations, leveled
+
+The comparison was widened and re-run on 10 December. Five
+implementations were added, written to the same rules and checked with
+the same parity harness: **Java, C#, Kotlin** (one codebase built as
+Kotlin/Native and Kotlin/JVM) and **Common Lisp** (SBCL). The Rust row
+is now a frozen copy of the shootout's Rust implementation
+(`testlangs/rust`, `vitals-rs`, from a2ba840), so it can be fixed and
+measured like the others; today's `bedside` is not part of the
+comparison.
+
+**Leveling.** Before measuring, every implementation was audited hot
+path by hot path for methods that made it faster or slower than the
+rest, and brought to the same method, output byte-identical before and
+after:
+
+- **same work:** shortcuts only some ports took were removed. Python's
+  frame and colour caches went (its TUI frame went from 1.5 to 6 ms),
+  so the Python fixes in the table below that added caches no longer
+  apply. Go's skipped hours and Java's plain `fsync` on macOS went too;
+- **same techniques:** numbers formatted straight into a 64 KiB output
+  buffer with an integer fast path, `/proc` read with one `pread` per
+  file and per-process descriptors kept open, in-place parsing,
+  geometric buffer growth, `F_FULLFSYNC` on macOS;
+- **same build care:** LTO for C, C++, Objective-C, Nim and Rust;
+  NativeAOT for C#; the JVM ports run the daemon and TUI on C1 and
+  one-shot commands with full tiering;
+- runtime checks stay on everywhere;
+- one known difference is kept: CRC-32 comes from the standard library
+  where there is one (Go, Odin, Java, Kotlin/JVM, Python, Bun), and the
+  others use a hand-written slicing-by-8.
+
+**Measurement.** All sixteen were installed as services on the three
+hosts (the same `Nice=5` and no other scheduling weights) and measured
+with the scripts in [tools/shootout/](../tools/shootout/), as on
+7 December. Latency now runs against fixed data: the ht-day2 archive
+imported into a scratch data directory for every implementation, so
+each one does the same work. The numbers are in the `*-dec10.csv` files
+in [shootout/](shootout/), the raw samples in `shootout/raw/*-dec10/`,
+and the charts on the project site's shootout pages.
+
+**Not yet redone.** Build time and disk were measured on the Mac only
+(gpu-box was skipped), and the parity re-run was still in progress
+when these numbers were published. The daemons sampled every 2 s on the
+Mac and every 1 s on Linux, as before; a run with the same interval
+everywhere is planned. The sections above remain the 7 December round.
+
+## Known gaps and their fixes (added 10 December)
+
+Several ports looked worse in the tables above for reasons that had
+nothing to do with their language: a slow algorithm, a missing fast path,
+a buffer that grew linearly. C's and Objective-C's export was the first
+case found ([section 3](#why-c-and-objective-c-export-slowly-profiled-7-december)).
+On 10 December every remaining unexplained gap was profiled in the same
+way: find the cause, apply the ordinary fix, check that the output is
+byte-identical, and measure before and after. Where the cause turned out
+to be the language's runtime, it is recorded and left alone.
+
+**How these were measured.** Each port was built from
+`testlangs/<port>` and run against its own scratch daemon with a scratch
+data directory. Nothing was installed. Every run was interleaved:
+before, after, then C++ as the reference in the same rounds, with the
+median of 7 to 10 runs. Export, summary and import used the same
+host-telemetry archive as section 3 (one day of gpu-box data, 77,157
+rows), imported into each daemon's data directory, and a fixed time range
+(`--since`/`--until`). Every port therefore exported the same rows, which
+removes the different-history caveat of section 3. CPU windows were 5 to
+10 minutes with all variants side by side. The machines were heavily
+loaded, more so than on 7 December: load averages of 6 to 36 on gpu-box
+and 7 to 117 on the Mac (the Mac also slept for an hour on battery during
+some runs; those windows were discarded and rerun). Compare within a
+table, not with the 7 December tables. Profiles came from `sample` and
+xctrace on the Mac, and from pprof, Bun's profiler and cProfile. `perf` is
+not permitted on gpu-box, so the Linux evidence there is timings, page
+faults and syscall counts.
+
+For every change:
+- export CSV, import data directories and TUI frames are byte-identical
+  before and after (`cmp`, `diff -r`, `--dump-ansi`);
+- each port's unit tests pass on the Mac and gpu-box;
+- runtime checks stay on: Zig stays ReleaseSafe, Nim keeps its checks,
+  Swift keeps exclusivity checking.
+
+### What was wrong, port by port
+
+| port | gap in the tables above | cause | fix |
+|---|---|---|---|
+| Zig | export 12-14 MB/s, Rust 19-23 | in the client: ReleaseSafe fills every `undefined` buffer with 0xaa, and `Out.print` formatted each cell into a fresh 4 KB stack buffer (36% of client samples in `memset`); every column's answer was also kept in one arena until exit (529 MB peak on gpu-box) | format straight into the output buffer; one arena per column, reset after use (2 files, about 30 lines) |
+| Zig | summary 1.3-1.5x Rust/C++ | **not a gap.** On identical data Zig's summary is as fast as C++'s. In the shootout Zig's daemon held 1.4 to 1.5 times more history, which matches the ratio; unlike export, summary had no MB/s column to correct for it | none |
+| Nim | export 8.5-9 MB/s, slowest compiled summary | query answers were copied and decoded one byte at a time on both sides. In Nim 2.4 a string slice copies byte by byte with a check per byte (24% of client time); `addU32` appended one byte at a time (34% of the daemon's query time); float formatting was only 15% | `copyMem` for payloads and bucket blocks; set the length once in `addU32`/`addU64`; an integer fast path in `zfmt`, writing straight into the row |
+| Nim | import 115-137k rows/s | `split(',')` made a string for every field; Simple-8b paid a bounds check per value | an in-place field iterator; Simple-8b over `toOpenArray` ranges (checks stay on) |
+| Odin | import 54-59k rows/s on Linux | `read_file` grew its buffer by a fixed 64 KiB inside an arena that never frees, so the 14 MB CSV took about 220 copies and 1.6 GB of memory (425,000 page faults against C++'s 21,000). Linux's 4 KB pages make it four times worse than the Mac's 16 KB | grow the buffer geometrically, without zeroing |
+| Odin | export 11-15.7 MB/s; 7d slow on the Mac | `out_printf` plus a string builder per cell; no integer fast path; the client's receive buffer had the same linear growth and zeroed its spare space on every read (57% of the client in the 7d export) | integer fast path; cells written straight into the output buffer; geometric receive buffer |
+| Swift | import 2-3x the others | CSV parsed as arrays of `Substring` per line and per field (57%); the encoder's scratch arrays lived in a class, so every `append` paid exclusivity and uniqueness checks (23%) | byte-index parsing over a buffer pointer; arrays moved out of the class for the hot loops; Simple-8b words stored whole |
+| Swift | export 6-8 MB/s | `zf` went from `Double.description` to a digit array to a `String` built one `Character` at a time, for every cell; the daemon's `crc32` ran generically over `ArraySlice` (35% of its time) | `zfAppend` writes digits into the output buffer, with an integer fast path; `crc32` over contiguous storage; bulk bucket encoding and decoding |
+| Swift | TUI about 1.85x C++ | exclusivity checks per cell in `paintTheme`, `Screen.text` and `flush` (23%); `zf` (17%); a `Dictionary` lookup and an `Array(utf8)` allocation in the sensor-sort comparator | one grid access per call; non-allocating sort keys; `cut()` stops after n scalars |
+| C, Objective-C | TUI about 2x Zig/C++ | mostly the trial-loop float formatting, already removed by the Ryu change (smallfix5). The rest, on the Mac only, was the sensors-box `qsort` comparator recomputing each entry's group rank (12 `strlen`/`memcmp` scans) on every comparison | compute the rank once per frame (about 10 lines each) |
+| C | daemon with a client 0.64%, the highest of the C family | the trial-loop formatting of every sensor value sent, also removed by Ryu; the profile is now the same as C++'s | none needed |
+| Go | idle daemon +20-55% CPU on Linux | on Linux every `os.Open` offers the file to the network poller: O_NONBLOCK on, a failing `epoll_ctl`, O_NONBLOCK off. That is 4 to 5 extra syscalls for every /proc, /sys and cgroup file (73,000 syscalls in 120 s against C++'s 38,800). An idle-client sweep timer also ran with no clients | open with `syscall.Open` plus `os.NewFile`; the sweep timer runs only while a client is connected |
+| Go | daemon with a client +40-80% on Linux | `procs.ParseStat` ran `strings.FieldsFunc` over a copy of every process's stat file on every scan: 80% of allocated bytes and one GC per scan | parse in place, without copies |
+| TypeScript | export 3.7-4.2 MB/s, summary 3-4x | in the daemon: CRC-32 as a JavaScript table loop on every chunk for every series (`Bun.hash.crc32` is 80 times faster); answers written one `DataView.setInt32` at a time; Bun's `node:net` is slow with large writes the socket cannot take at once | `Bun.hash.crc32`; bulk typed-array copies; output handed to the socket 64 KB at a time |
+| TypeScript | import 32-53k rows/s | one BigInt operation per digit for every CSV field; Simple-8b packing in floating-point division and modulo | a number fast path for up to 15 digits; 32-bit shifts where a word's width allows |
+| Python | TUI about 1%, fleet 1.9-2.5% | the frame was already diffed. The cost was setting 7,680 cells one Python call at a time, mostly in the braille graphs (72% of a fleet frame) | cached graph and meter columns written with slice assignment; whole-grid theme painting |
+| Python | import 4-9k rows/s, export 1-2.2 MB/s | Simple-8b's selector chosen value by value, with all three modes packed in full; result frames built per bucket; `Decimal` in `zfmt` | plan the word, then pack only the shortest mode; column-at-a-time result frames with `array`; `accumulate` for delta decoding; `repr`/`%d` in `zfmt` |
+
+### Before and after
+
+The C++ column was measured in the same rounds as the port's own before
+and after, so compare it with that row's figures only. Times are medians
+in ms, CPU is % of one core.
+
+**Export, summary and import, gpu-box**
+- Export: the fixed range, 16.4 MB of CSV, wall time (MB/s).
+- Import: the archive into a fresh data directory, wall time (rows/s).
+
+| port | export before | export after | export C++ | summary before → after (C++) | import before | import after | import C++ |
+|---|---|---|---|---|---|---|---|
+| Zig | 1400 (11.7) | 1100 (14.9) | 1300 (12.6) | 480 → 480 (520) | | | |
+| Nim | 2013 | 779 (21.1) | 1044 | 800 → 501 (539) | 639 (121k) | 495 (156k) | 448 (172k) |
+| Odin | 995 (16.5) | 596 (27.5) | 825 (19.9) | | 1345 (57k) | 494 (156k) | 431 (179k) |
+| Swift | 3605 (4.6) | 1305 (12.6) | 1596 (10.3) | | 1487 | 648 | 589 |
+| TypeScript | 4544 | 1375 | 1008 | 1807 → 444 (446) | 2242 | 1122 | 382 |
+| Python | 9560 | 6560 | 853 | | 14080 | 8840 | 435 |
+
+On the Mac the direction was the same in every case. Some examples, as
+client CPU or wall time against C++ in the same runs:
+- Nim export: 778 → 412 ms (C++ 438).
+- Odin export client CPU: 265 → 64 ms (C++ 130).
+- Swift import CPU: 763 → 300 ms (C++ 298).
+- Zig export client CPU: 340 → 200 ms (C++ 200).
+- TypeScript export: 3429 → 1215 ms (C++ 911).
+
+**CPU windows, % of one core** (each against its own daemon, all side by
+side; 160x48 TUIs)
+
+| port | what | host | before | after | C++ |
+|---|---|---|---|---|---|
+| C | TUI | Mac | 0.086 before Ryu, 0.056 with Ryu | 0.040 | 0.042 |
+| Objective-C | TUI | Mac | 0.090 before Ryu, 0.061 with Ryu | 0.044 | 0.042 |
+| C | TUI | gpu-box | 0.127 before Ryu | 0.077 | 0.092 |
+| Objective-C | TUI | gpu-box | 0.152 before Ryu | 0.093 | 0.092 |
+| Swift | TUI | Mac | 0.083 | 0.060 | 0.045 |
+| Swift | TUI | gpu-box | 0.117 | 0.100 | 0.092 |
+| Python | TUI | Mac | 0.581 | 0.375 | 0.050 |
+| Python | fleet TUI | Mac | 1.433 | 0.683 | 0.083 |
+| Go | idle daemon | gpu-box | 0.193 | 0.163 | 0.137 |
+| Go | daemon with its TUI | gpu-box | 0.596 | 0.495 | 0.417 |
+
+### What is left, and why it stays
+
+- **Go.** The daemon is still about 20% above C++ on Linux (+0.03
+  points idle, +0.08 with a client), and its TUI is 0.11 against 0.08.
+  This is the runtime, not the code:
+  - sysmon's `nanosleep` polling and scheduler wake-ups give 16 to 40
+    context switches a second against C++'s 7;
+  - the goroutine connection reader makes three times as many read
+    syscalls (read, EAGAIN, `epoll_wait`, read for each frame);
+  - the runtime's heap, stacks and metadata take 7.5 to 11 MB of
+    anonymous memory, against 3.8 MB for C++.
+
+  `GOMAXPROCS=1` changed nothing measurable.
+- **Objective-C memory on Linux** is GNUstep. An empty Foundation program
+  is 14.4 MB resident on gpu-box, of which about 12.7 MB is the runtime:
+  libgnustep-base and the 33 libraries it pulls in (curl, TLS, ICU and the
+  rest). That accounts for nearly all of the daemon's 15 MB over C.
+- **TypeScript.** The idle daemon and the TUI are mostly the Bun runtime:
+  - JSC's background threads, and a JIT worker that keeps compiling for
+    minutes (0.21% of a core in the TUI);
+  - a memory baseline of about 65 MB;
+  - JavaScript itself is a small share of the idle daemon.
+
+  Of the standard settings:
+  - the launcher's existing single GC marker thread is the best;
+  - without it the idle daemon costs 0.46% on the Mac and 1.24% on
+    gpu-box, against 0.24% and 0.41% with it;
+  - `--smol` cuts the TUI from 113 to 75 MB for 0.12 points more CPU, and
+    does not help the daemon;
+  - the launcher is unchanged.
+- **Python.** It is still 7 to 20 times C++ on the TUI, export and import.
+  What remains is per-cell and per-value interpreter work spread thinly
+  over everything. The next large saving would be to write each
+  import's rollup chunks once instead of once per imported hour. That is
+  the algorithm every port shares, so Python would then be doing less
+  work than the others, and it was not done.
+- **Swift's TUI** is still about 1.3x C++, spread over per-cell `Screen.put`
+  exclusivity checks, `String` use in the boxes and ARC. Removing it would
+  be a redesign of the screen storage, not a fix.
+- **Odin's build.** There is still no incremental build. Every build sends
+  the whole program through LLVM as one unit on one thread:
+
+  | flag | build | program |
+  |---|---|---|
+  | `-o:speed` (current) | 24 s Mac, 44 s gpu-box | |
+  | `-use-separate-modules` | 2.9 s Mac | 2.7 to 3.5 times slower (no inlining across packages) |
+  | `-o:size` | half the time | twice as slow |
+  | `-lto:thin` | halves the Mac build | no runtime cost |
+
+  `-lto:thin` needs `ld.lld`, which gpu-box lacks, so `build.sh` is
+  unchanged.
+- **Nim** gains about 10% more on export with `-d:lto`, within noise on
+  wall time, so `build.sh` is unchanged. `--mm:arc` against `orc` makes
+  no difference.
+
+### The summary, revised
+
+The rows of the [Summary](#summary) table that change. The others stand.
+
+| axis | best | middle | worst |
+|---|---|---|---|
+| export / summary (§3) | Odin, Nim, Rust, C, C++, Zig, Swift, Objective-C (within about 1.3x of C++ on the same data; Odin and Nim now ahead of it on gpu-box) | TypeScript (about 1.4x C++ on export, level on summary) | Python (7-8x) |
+| import (§3) | C, C++, Objective-C, Zig, Rust, Odin, Nim, Swift (within about 1.15x of C++ on gpu-box) | Go | TypeScript (about 3x), Python (about 20x) |
+| TUI cost (§2) | Zig, C++, Odin, Rust, C, Objective-C | Nim, Go, Swift (1.1-1.4x C++) | TypeScript (runtime-bound), Python (about 7x C++ after the fix; fleet about 8x) |
+| daemon cost (§1, §2) | all compiled ports except Go | Go (about 20% above on Linux after the fix, down from 40-80%) | Python, TypeScript |
+
+**What this does to the conclusion.**
+- Speed no longer separates the compiled ports on any axis: once the
+  ordinary mistakes are fixed, every one of them exports, summarises and
+  imports within about 1.3 times C++.
+- C's "slow export" no longer counts against it in the
+  [full order](#full-order-added-after-the-shootout); it was fixed on
+  7 December.
+- The decision for Rust rested on safety, parity, tooling and
+  stability, not on these gaps, so it stands.
+- The gaps also say something about the languages:
+  - the ones that hurt most were in code that is idiomatic and convenient
+    in the language: Nim's string slices, Swift's `Substring` and class
+    arrays, Go's `os.Open`, Bun's `node:net`;
+  - in Zig and Odin they came from allocator and safety defaults: Zig's
+    ReleaseSafe 0xaa fill, Odin's arena without frees;
+  - in every case a profile found the cause within minutes.
 
 ## Caveats
 

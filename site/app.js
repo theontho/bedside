@@ -15,6 +15,11 @@ const LANGS = [
   { id: "objc", name: "Objective-C", alias: ["objc", "Objective-C"] },
   { id: "py", name: "Python", alias: ["py", "python", "Python"] },
   { id: "ts", name: "TypeScript", alias: ["ts", "TypeScript"] },
+  { id: "java", name: "Java", alias: ["java", "Java"] },
+  { id: "cs", name: "C#", alias: ["cs", "csharp", "C#"] },
+  { id: "kt", name: "Kotlin/Native", alias: ["kt", "Kotlin/Native", "Kotlin"] },
+  { id: "ktjvm", name: "Kotlin/JVM", alias: ["ktjvm", "Kotlin/JVM"] },
+  { id: "lisp", name: "Common Lisp", alias: ["lisp", "Common Lisp", "SBCL"] },
 ];
 const LANG = Object.fromEntries(LANGS.map((l) => [l.id, l]));
 const ALIAS = {};
@@ -190,9 +195,43 @@ function renderPanels(el, panels, opts = {}) {
     }
     m = m * 1.02;
   }
-  const html = panels.map((p) => `<div class="panel">${p.title ? `<h4>${esc(p.title)}</h4>` : ""}${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}${barSVG(p.rows, { ...opts, max: m, title: (opts.title || "") + (p.title ? ": " + p.title : "") })}</div>`).join("");
-  el.innerHTML = `<div class="panels">${html}</div>`;
+  // "original": the order the chart was built in, shared by every column so a
+  // language keeps its row. "best": this column alone, best to worst by its
+  // own values. One icon button per column switches between them.
+  const higher = opts.better === "higher";
+  const val = (r) => (r.segs ? r.segs.reduce((a, g) => a + g.v, 0) : r.v);
+  const bestOrder = (rows) => rows.map((r, k) => [r, k]).sort((a, b) => {
+    if (a[0].na || b[0].na) return (a[0].na ? 1 : 0) - (b[0].na ? 1 : 0) || a[1] - b[1];
+    return (higher ? val(b[0]) - val(a[0]) : val(a[0]) - val(b[0])) || a[1] - b[1];
+  }).map(([r]) => r);
+  const svgFor = (p, mode) => barSVG(mode === "original" ? p.rows : bestOrder(p.rows),
+    { ...opts, max: m, title: (opts.title || "") + (p.title ? ": " + p.title : "") });
+  el.innerHTML = `<div class="panels">${panels.map((p, k) => `<div class="panel" data-k="${k}" data-mode="original">` +
+    `<div class="panel-head">${p.title ? `<h4>${esc(p.title)}</h4>` : "<span></span>"}${sortButton("original")}</div>` +
+    `${p.ctx ? `<p class="ctx">${p.ctx}</p>` : ""}<div class="panel-svg">${svgFor(p, "original")}</div></div>`).join("")}</div>`;
+  el.addEventListener("click", (e) => {
+    const btn = e.target.closest(".sortbtn");
+    if (!btn) return;
+    const pe = btn.closest(".panel");
+    const mode = pe.dataset.mode === "best" ? "original" : "best";
+    pe.dataset.mode = mode;
+    btn.outerHTML = sortButton(mode);
+    pe.querySelector(".panel-svg").innerHTML = svgFor(panels[+pe.dataset.k], mode);
+    pe.querySelector(".sortbtn").focus();
+  });
 }
+
+// Icon button: bars of falling length when sorted best to worst, even rows
+// for the fixed language order. The label says what a click does.
+function sortButton(mode) {
+  const best = mode === "best";
+  const icon = best
+    ? '<rect x="2" y="3" width="12" height="2" rx="1"/><rect x="2" y="7" width="8.5" height="2" rx="1"/><rect x="2" y="11" width="5" height="2" rx="1"/>'
+    : '<rect x="2" y="3" width="7" height="2" rx="1"/><rect x="2" y="7" width="12" height="2" rx="1"/><rect x="2" y="11" width="9" height="2" rx="1"/>';
+  const label = best ? "Sorted best to worst; show the original order" : "In the original order; sort best to worst";
+  return `<button type="button" class="sortbtn" aria-label="${label}" title="${label}"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="currentColor">${icon}</svg></button>`;
+}
+
 
 function legendHTML(items) {
   return `<ul class="legend">${items.map((it) => `<li>${it}</li>`).join("")}</ul>`;
@@ -267,7 +306,7 @@ function runtimeWindow(D, { file, role, chartId, tableId, title, unit = "% of on
   if (el) {
     renderPanels(el, panels, { title });
     el.insertAdjacentHTML("afterbegin", legendHTML(what === "cpu"
-      ? [`bar: ${unit} over the window`, LEG_WHISK, "rows sorted by the mean over the hosts"]
+      ? [`bar: ${unit} over the window`, LEG_WHISK]
       : ["bar: mean resident memory (MB)", LEG_MAX]));
   }
   if (tableId) {
@@ -311,8 +350,8 @@ function tuiSections(D) {
   runtimeWindow(D, { file: "tui", role: "daemon", bgFile: "tui-background", chartId: "c-tuid-cpu", tableId: "t-tuid", title: "Daemon CPU while serving its TUI" });
 
   // Fleet view (post-fix binaries on Mac + gpu-box): TUI CPU side by side.
-  const fp = D.fleet.filter((r) => r.window === "fleet-postfix");
-  const fb = (h) => D["fleet-background"].find((b) => b.host === h && b.window === "fleet-postfix");
+  const fp = D.fleet.filter((r) => r.window === "fleet" || r.window === "fleet-postfix");
+  const fb = (h) => D["fleet-background"].find((b) => b.host === h && (b.window === "fleet" || b.window === "fleet-postfix"));
   const getF = (h, id, role) => fp.find((r) => r.host === h && lid(r.impl) === id && r.role === role);
   const fOrder = LANGS.map((l) => l.id).sort((a, b) =>
     (+getF("mac", a, "tui").cpu_pct + +getF("gpu-box", a, "tui").cpu_pct) -
@@ -329,15 +368,15 @@ function tuiSections(D) {
       { title: "Mac (M1 Pro)", ctx: fb("mac") ? bgLine(fb("mac")) : "", rows: mkF("mac", "Mac (M1 Pro)") },
       { title: "gpu-box", ctx: fb("gpu-box") ? bgLine(fb("gpu-box")) : "", rows: mkF("gpu-box", "gpu-box") },
     ], { title: "Fleet view TUI CPU (Mac and gpu-box)" });
-    el.insertAdjacentHTML("afterbegin", legendHTML(["bar: TUI % of one core (post-fix binaries, 3-host fleet)", LEG_WHISK]));
+    el.insertAdjacentHTML("afterbegin", legendHTML(["bar: TUI % of one core (3-host fleet)", LEG_WHISK]));
   }
   const fTrs = LANGS.map((l) => {
     const mt = getF("mac", l.id, "tui"), md = getF("mac", l.id, "daemon");
     const gt = getF("gpu-box", l.id, "tui"), gd = getF("gpu-box", l.id, "daemon");
     return [langCell(l.id), cpuCell(mt), rssCell(mt), cpuCell(md), cpuCell(gt), rssCell(gt), cpuCell(gd)];
   });
-  put("t-fleet", details("Show the table", table(["port", "Mac TUI %", "Mac TUI RSS", "Mac daemon %", "gpu-box TUI %", "gpu-box TUI RSS", "gpu-box daemon %*"], fTrs, {
-    caption: "*gpu-box daemon column also served a single-host TUI wall during this window.",
+  put("t-fleet", details("Show the table", table(["port", "Mac TUI %", "Mac TUI RSS", "Mac daemon %", "gpu-box TUI %", "gpu-box TUI RSS", "gpu-box daemon %"], fTrs, {
+    caption: "Each daemon column is the local daemon serving its own fleet TUI and nothing else.",
     numCols: [1, 2, 3, 4, 5, 6],
   })));
 
@@ -417,7 +456,7 @@ function latencySections(D) {
       }),
     }));
     const el = $(id);
-    renderPanels(el, panels, { title, tickFmt: unit === "rows/s" ? (t) => (t >= 1000 ? t / 1000 + "k" : String(t)) : null });
+    renderPanels(el, panels, { title, better, tickFmt: unit === "rows/s" ? (t) => (t >= 1000 ? t / 1000 + "k" : String(t)) : null });
     el.insertAdjacentHTML("afterbegin", legendHTML([`bar: ${better === "higher" ? "median throughput" : "median of 5 runs"} (${unit}); ${better} is better`, ...(better === "lower" ? [`<span class="whisk" aria-hidden="true"></span> fastest to slowest run`] : [])]));
   };
   chart("c-lat-first", "first-paint", { value: (r) => +r.ms_median, text: msCell, unit: "ms", better: "lower", title: "First paint" });
@@ -453,10 +492,11 @@ function buildSections(D) {
     return hi - lo >= 0.1 ? `${fx(mean(v), 1)} (${fx(lo, 1)}-${fx(hi, 1)})` : fx(mean(v), 1);
   };
   const ORDER = [["zig", "zig", "Zig, empty global cache"], ["zig-warm", "zig", "Zig, std already compiled"], ["rs", "rs"], ["c", "c"], ["cpp", "cpp"],
-    ["odin", "odin"], ["go", "go"], ["nim", "nim"], ["swift", "swift"], ["objc", "objc"], ["ts", "ts"], ["py", "py", "Python (compileall only)"]];
+    ["odin", "odin"], ["go", "go"], ["nim", "nim"], ["swift", "swift"], ["objc", "objc"], ["ts", "ts"], ["py", "py", "Python (compileall only)"],
+    ["java", "java"], ["cs", "cs"], ["kt", "kt"], ["ktjvm", "ktjvm"], ["lisp", "lisp"]];
   const lab = (o) => o[2] || LANG[o[1]].name;
   const short = { "zig": "Zig (empty caches)", "zig-warm": "Zig (std cached)", "py": "Python" };
-  const hostsB = [["mac", "Mac (M1 Pro)"], ["gpu-box", "gpu-box"]];
+  const hostsB = [["mac", "Mac (M1 Pro)"], ["gpu-box", "gpu-box"]].filter(([h]) => D.builds.some((r) => r.host === h));
   for (const [kind, id, title] of [["clean", "c-build-clean", "Clean release build"], ["noop", "c-build-noop", "No-op rebuild"]]) {
     const key = (o) => { const v = d[`${o[0]}|mac|${kind}`]; return v ? mean(v) : 1e9; };
     const order = ORDER.slice().sort((a, b) => key(a) - key(b));
@@ -476,10 +516,11 @@ function buildSections(D) {
     el.insertAdjacentHTML("afterbegin", legendHTML([`bar: mean seconds over ${kind === "clean" ? "2 to 3 runs, every compiler cache empty" : "2 to 3 runs"}; lower is better`, LEG_WHISK.replace("sub-window", "run")]));
   }
   const trs = ORDER.map((o) => [langCell(o[1], lab(o)), ...hostsB.flatMap(([h]) => ["clean", "noop"].map((k) => cell(d[`${o[0]}|${h}|${k}`])))]);
-  put("t-build", details("Show the table", table(["port", "clean, Mac", "no-op, Mac", "clean, gpu-box", "no-op, gpu-box"], trs, { numCols: [1, 2, 3, 4] })));
+  put("t-build", details("Show the table", table(["port", ...hostsB.flatMap(([, hn]) => [`clean, ${hn}`, `no-op, ${hn}`])], trs, { numCols: hostsB.flatMap((_, i) => [2 * i + 1, 2 * i + 2]) })));
 
-  const tc = D.toolchains.map((r) => [langCell(lid(r.port)), esc(r.mac_toolchain), esc(r.gpu_box_toolchain), `<code>${esc(r.release_build_command)}</code>`]);
-  put("t-toolchains", details("Show the toolchains", table(["port", "Mac", "gpu-box", "release build"], tc)));
+  const tc = D.toolchains.map((r) => [langCell(lid(r.port)), esc(r.mac_toolchain), esc(r.gpu_box_toolchain), ...(r.nas_toolchain != null ? [esc(r.nas_toolchain)] : []), `<code>${esc(r.release_build_command)}</code>`]);
+  const hasNas = D.toolchains.length && D.toolchains[0].nas_toolchain != null;
+  put("t-toolchains", details("Show the toolchains", table(["port", "Mac", "gpu-box", ...(hasNas ? ["nas"] : []), "release build"], tc)));
 }
 
 function buildDiskSections(D) {
@@ -511,16 +552,17 @@ function buildDiskSections(D) {
       : `<b>${LANG[r.id].name}</b> · ${hn}<br>dev build (debug + tests): ${fmtMB(p)}<br>release build: ${fmtMB(r[relKey])}`;
     return { id: r.id, label: LANG[r.id].name, segs, text, tip, tipText: `${LANG[r.id].name} on ${hn}: dev build ${text}` };
   });
+  const linux = D["build-disk"].every((r) => r.linux_dev_project_kb !== "" && r.linux_toolchain_mb !== "");
   const el = $("c-build-disk");
   if (el) {
     renderPanels(el, [
       { title: "Mac (M1 Pro): dev build (MB)", rows: mkDev("mDevP", "mSh", "mDevT", "mRelP", "Mac (M1 Pro)") },
-      { title: "gpu-box (Linux): dev build (MB)", rows: mkDev("lDevP", "lSh", "lDevT", "lRelP", "gpu-box") },
-    ], { title: "Development build disk usage (Mac and gpu-box)", valW: 112 });
+      ...(linux ? [{ title: "gpu-box (Linux): dev build (MB)", rows: mkDev("lDevP", "lSh", "lDevT", "lRelP", "gpu-box") }] : []),
+    ], { title: "Development build disk usage", valW: 112 });
     el.insertAdjacentHTML("afterbegin", legendHTML([
       `<span class="sw" style="background:var(--text-2)"></span> project dev build (debug + tests, MiB)`,
       `<span class="sw" style="background:var(--text-2);opacity:.35"></span> shared std cache (written once per machine)`,
-      "sorted by Mac project dev build; smaller is better",
+      "smaller is better",
     ]));
   }
   const tel = $("c-toolchain-disk");
@@ -535,21 +577,22 @@ function buildDiskSections(D) {
       });
     renderPanels(tel, [
       { title: "Mac (M1 Pro) toolchain (excl. 1.35 GB CLT)", rows: mkTC("mTc", "mTcNote", "Mac (M1 Pro)") },
-      { title: "gpu-box (Linux) toolchain", rows: mkTC("lTc", "lTcNote", "gpu-box") },
-    ], { title: "Installed toolchain size (Mac and gpu-box)", valW: 72 });
+      ...(linux ? [{ title: "gpu-box (Linux) toolchain", rows: mkTC("lTc", "lTcNote", "gpu-box") }] : []),
+    ], { title: "Installed toolchain size", valW: 72 });
     tel.insertAdjacentHTML("afterbegin", legendHTML(["bar: installed toolchain size in MB (Mac excludes Apple's 1.35 GB Command Line Tools)"]));
   }
-  const trs = rows.map((r) => [
+  const trs = rows.map((r) => linux ? [
     langCell(r.id),
     `${fmtMB(r.mRelP)} / ${fmtMB(r.lRelP)}`,
     `${fmtMB(r.mDevP)} / ${fmtMB(r.lDevP)}`,
     r.mSh > 0 || r.lSh > 0 ? `${fmtMB(r.mSh)} / ${fmtMB(r.lSh)}` : "none",
     fmtTC(r.mTc),
     fmtTC(r.lTc),
-  ]);
+  ] : [langCell(r.id), fmtMB(r.mRelP), fmtMB(r.mDevP), r.mSh > 0 ? fmtMB(r.mSh) : "none", fmtTC(r.mTc)]);
   put("t-build-disk", details("Show the table", table(
-    ["port", "release (Mac / Linux)", "dev (Mac / Linux)", "shared std (Mac / Linux)", "Mac toolchain", "Linux toolchain"],
-    trs, { numCols: [1, 2, 3, 4, 5] }
+    linux ? ["port", "release (Mac / Linux)", "dev (Mac / Linux)", "shared std (Mac / Linux)", "Mac toolchain", "Linux toolchain"]
+      : ["port", "release (Mac)", "dev (Mac)", "shared std (Mac)", "Mac toolchain"],
+    trs, { numCols: linux ? [1, 2, 3, 4, 5] : [1, 2, 3, 4] }
   )));
 }
 
@@ -557,9 +600,10 @@ function sizeSections(D) {
   // Compiled, self-contained binaries only; Python and TypeScript need a
   // 60 to 100 MB runtime and are described in the table below.
   const mb = (b) => { const x = b / 1e6; return x < 5 ? fx(x, 2) : fx(x, 1); };
-  const rows = D.binaries.filter((r) => !["py", "ts"].includes(r.port));
+  const NEEDS_RUNTIME = ["py", "ts", "java", "ktjvm"];
+  const rows = D.binaries.filter((r) => !NEEDS_RUNTIME.includes(r.port) && /^\d+$/.test(r.mac_installed_bytes));
   const mk = (field, extra) => rows.map((r) => {
-    const id = lid(r.port), v = +r[field];
+    const id = lid(r.port), v = field ? +r[field] : +(r.linux_stripped_bytes || r.linux_installed_bytes);
     return { id, label: LANG[id].name, v: v / 1e6, text: mb(v) + " MB" + (extra && extra[id] ? extra[id] : ""), sortKey: +r.mac_installed_bytes,
       tip: `<b>${LANG[id].name}</b><br>Mac: ${mb(+r.mac_installed_bytes)} MB<br>gpu-box: ${mb(+r.linux_installed_bytes)} MB installed, ${mb(+r.linux_stripped_bytes)} MB stripped<br>third-party deps: ${esc(r.third_party_deps)}`,
       tipText: `${LANG[id].name}: ${mb(v)} megabytes` };
@@ -567,9 +611,15 @@ function sizeSections(D) {
   const el = $("c-size");
   renderPanels(el, [
     { title: "Mac (installed, stripped)", rows: sortRows(mk("mac_installed_bytes")) },
-    { title: "gpu-box (stripped)", rows: sortRows(mk("linux_stripped_bytes", { objc: " + 5.5 MB GNUstep" })) },
+    { title: "gpu-box (stripped)", rows: sortRows(mk(null, { objc: " + 5.5 MB GNUstep" })) },
   ], { title: "Binary size", valW: 130 });
   el.insertAdjacentHTML("afterbegin", legendHTML(["bar: binary size in MB (1 MB = 1,000,000 bytes); smaller is better"]));
+  const sz = (s) => /^\d+$/.test(s) ? mb(+s) + " MB" : esc(s.replace(/(\d{4,})/g, (n) => mb(+n) + " MB"));
+  const trs = D.binaries.map((r) => [langCell(lid(r.port)), sz(r.mac_installed_bytes),
+    r.linux_stripped_bytes && r.linux_stripped_bytes !== r.linux_installed_bytes ? `${sz(r.linux_installed_bytes)} / ${sz(r.linux_stripped_bytes)}` : sz(r.linux_installed_bytes),
+    esc(r.linux_runtime_needed), esc(r.third_party_deps)]);
+  put("t-size", table(["port", "Mac", "gpu-box (installed / stripped)", "needs on Linux beyond libc", "third-party packages"], trs,
+    { caption: "Installed artifacts. macOS binaries are stripped as installed; on macOS every port uses only system libraries except where the runtime is named.", numCols: [1, 2] }));
 }
 
 function locSections(D) {
@@ -577,7 +627,7 @@ function locSections(D) {
     .sort((a, b) => a.tot - b.tot);
   const el = $("c-loc");
   const svgRows = rows.map((r) => ({
-    id: r.id, label: LANG[r.id].name, segs: [{ v: r.s, fill: color(r.id) }, { v: r.t, fill: color(r.id), opacity: 0.4 }],
+    id: r.id, label: r.id === "kt" ? "Kotlin (both)" : LANG[r.id].name, segs: [{ v: r.s, fill: color(r.id) }, { v: r.t, fill: color(r.id), opacity: 0.4 }],
     text: int(r.tot), tip: `<b>${LANG[r.id].name}</b><br>source ${int(r.s)}<br>tests ${int(r.t)}<br>total ${int(r.tot)}`,
     tipText: `${LANG[r.id].name}: ${int(r.s)} source, ${int(r.t)} tests, ${int(r.tot)} total lines`,
   }));
@@ -588,22 +638,38 @@ function locSections(D) {
 
 // ------------------------------------------------ correctness
 function paritySections(D) {
+  // Summary: check groups identical to Zig, per host (live-daemon rows and the auth group excluded).
+  const skip = (c) => c.startsWith("dump-real-daemon") || c.startsWith("hostile-auth");
+  const sumRow = (f, id) => {
+    const rs = (D[f] || []).filter((r) => lid(r.impl) === id && !skip(r.check));
+    if (!rs.length) return { txt: "–", bad: [] };
+    const bad = rs.filter((r) => !["ok", "identical"].includes(r.status));
+    return { txt: `${rs.length - bad.length}/${rs.length}`, bad: bad.map((r) => `${esc(r.check)} (${r.status}${r.bad ? ` ${r.bad}/${r.n}` : ""})`) };
+  };
+  const sTrs = LANGS.filter((l) => l.id !== "zig" && ["parity-mac", "parity-gpu"].some((f) => (D[f] || []).some((r) => lid(r.impl) === l.id))).map((l) => {
+    const m = sumRow("parity-mac", l.id), g = sumRow("parity-gpu", l.id);
+    const notes = [...m.bad.map((b) => "Mac: " + b), ...g.bad.map((b) => "gpu-box: " + b)];
+    return [langCell(l.id), m.txt, g.txt, notes.length ? notes.join("; ") : "none"];
+  });
+  put("t-parity-sum", table(["implementation", "Mac", "gpu-box", "differences"], sTrs,
+    { caption: "Check groups matching the Zig reference (live-daemon rows and the auth group left out)", numCols: [1, 2] }));
+
   const label = { ok: "✓", identical: "✓", differs: "≠", crash: "✕" };
   const cls = { ok: "st-ok", identical: "st-ok", differs: "st-diff", crash: "st-crash" };
   const word = { ok: "ok", identical: "identical", differs: "differs", crash: "crash" };
   const hostTables = [["parity-mac", "Mac (M1 Pro)"], ["parity-gpu", "gpu-box"]];
   for (const [f, hn, id] of [["parity-mac", "Mac (M1 Pro)", "t-parity-mac"], ["parity-gpu", "gpu-box", "t-parity-gpu"]]) {
     const checks = [...new Set(D[f].map((r) => r.check))];
-    const trs = checks.map((c) => [esc(c), ...LANGS.map((l) => {
+    const trs = checks.map((c) => [esc(c), ...LANGS.filter((l) => D[f].some((x) => lid(x.impl) === l.id)).map((l) => {
       const r = D[f].find((x) => x.check === c && lid(x.impl) === l.id);
       if (!r) return `<span class="st st-na" title="not run">–</span>`;
       const t = `${word[r.status] || r.status}: ${r.bad} of ${r.n} cases differ`;
       const shown = r.status === "differs" || r.status === "crash" ? `${label[r.status]} ${r.bad}/${r.n}` : label[r.status] || r.status;
       return `<span class="st ${cls[r.status] || ""}" title="${esc(t)}">${shown}</span>`;
     })]);
-    put(id, details(`Show every check on ${hn} (${checks.length} checks × 11 ports)`,
+    put(id, details(`Show every check on ${hn} (${checks.length} checks × ${new Set(D[f].map((r) => lid(r.impl))).size} implementations)`,
       `<p class="small muted">✓ identical to Zig or ok · ≠ differs (cases that differ / cases run) · ✕ crash. The <code>dump-real-daemon-*</code> rows render live daemons one after another and are left out of the score.</p>` +
-      table(["check", ...LANGS.map((l) => esc(l.name))], trs, { cls: "matrix" })));
+      table(["check", ...LANGS.filter((l) => D[f].some((x) => lid(x.impl) === l.id)).map((l) => esc(l.name))], trs, { cls: "matrix" })));
   }
 }
 
@@ -616,7 +682,7 @@ function bugSections(D) {
       tipText: `${id === "harness" ? "parity harness" : LANG[id].name}: ${r.bugs_in_zig_reported} Zig bugs` };
   });
   const el = $("c-bugs");
-  renderPanels(el, [{ rows: rows.sort((a, b) => b.v - a.v) }], { title: "Zig bugs found by each port", width: 640, labelW: 110, valW: 190 });
+  renderPanels(el, [{ rows: rows.sort((a, b) => b.v - a.v) }], { better: "higher", title: "Zig bugs found by each port", width: 640, labelW: 110, valW: 190 });
   el.insertAdjacentHTML("afterbegin", legendHTML(["bar: new Zig bugs each port's notes list (already-listed bugs not counted again); grey: found by the parity harness, not a port"]));
 }
 
@@ -669,7 +735,7 @@ const PAGE_SECTIONS = [
   { id: "c-build-disk", fn: buildDiskSections, files: ["build-disk"] },
   { id: "c-size", fn: sizeSections, files: ["binaries"] },
   { id: "c-loc", fn: locSections, files: ["loc"] },
-  { id: "t-parity-mac", fn: paritySections, files: ["parity-mac", "parity-gpu"] },
+  { id: "t-parity-sum", fn: paritySections, files: ["parity-mac", "parity-gpu"] },
   { id: "c-bugs", fn: bugSections, files: ["zig-bugs-found"] },
   { id: "c-effort-first", fn: effortSections, files: ["effort"] },
 ];

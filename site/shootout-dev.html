@@ -3,24 +3,24 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Dev experience · 11-language shootout · bedside</title>
-<meta name="description" content="Build times, lines of code, parity results, Zig bugs uncovered during porting, safety tooling, agent effort, and per-language engineering notes across eleven bedside ports.">
+<title>Dev experience · 16-language shootout · bedside</title>
+<meta name="description" content="Build times, lines of code, parity results, Zig bugs uncovered during porting, safety tooling, agent effort, and per-language engineering notes across sixteen bedside ports.">
 <link rel="canonical" href="https://theontho.github.io/bedside/shootout-dev.html">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="bedside">
 <meta property="og:url" content="https://theontho.github.io/bedside/shootout-dev.html">
-<meta property="og:title" content="bedside shootout dev experience: builds, disk, parity, and friction in 11 languages">
+<meta property="og:title" content="bedside shootout dev experience: builds, disk, parity, and friction in 16 languages">
 <meta property="og:description" content="Clean and incremental build times, dev build and toolchain disk size, 22-group parity matrices, ~80 Zig bugs caught while porting, fuzzing, and per-language notes.">
 <meta property="og:image" content="https://theontho.github.io/bedside/img/og-card.png">
 <meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 11-language shootout metrics">
+<meta property="og:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 16-language shootout metrics">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="bedside shootout dev experience: builds, disk, parity, and friction in 11 languages">
+<meta name="twitter:title" content="bedside shootout dev experience: builds, disk, parity, and friction in 16 languages">
 <meta name="twitter:description" content="Build times, dev disk usage, 22-group parity matrices, ~80 Zig bugs caught, safety tooling, and per-language notes.">
 <meta name="twitter:image" content="https://theontho.github.io/bedside/img/og-card.png">
-<meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 11-language shootout metrics">
+<meta name="twitter:image:alt" content="bedside terminal UI showing CPU, GPU, memory, disks, network, and power panels alongside 16-language shootout metrics">
 <meta name="theme-color" content="#111419">
 <meta name="color-scheme" content="light dark">
 <link rel="icon" href="img/bedside.svg" type="image/svg+xml">
@@ -34,7 +34,7 @@
     <ul class="page-tabs">
       <li><a href="index.html">Overview</a></li>
       <li><a href="performance.html">Performance</a></li>
-      <li><a class="is-active" aria-current="page" href="shootout.html">11-language shootout</a></li>
+      <li><a class="is-active" aria-current="page" href="shootout.html">16-language shootout</a></li>
     </ul>
     <a class="nav-ext" href="https://github.com/theontho/bedside">GitHub</a>
   </div>
@@ -44,7 +44,7 @@
 <header id="top">
   <nav class="section-tabs" aria-label="Shootout pages"><a href="shootout.html">Performance</a><a class="is-active" aria-current="page" href="shootout-dev.html">Dev experience</a></nav>
   <h1>Dev experience</h1>
-  <p class="lede">Build speed, codebase size, byte-for-byte parity against Zig, bugs uncovered during porting, safety checks, agent effort, and the concrete friction each language introduced. Rust was chosen: it is now <code>bedside</code> at the root of the repository, and the other ten are a frozen comparison set in <a href="https://github.com/theontho/bedside/tree/main/testlangs">testlangs/</a>. The Rust row here is today’s <code>bedside</code>.</p>
+  <p class="lede">Build speed, codebase size, byte-for-byte parity against Zig, bugs uncovered during porting, safety checks, agent effort, and the concrete friction each language introduced. Rust was chosen and is now <code>bedside</code>; the Rust row here is a frozen copy of that implementation, kept with the others in <a href="https://github.com/theontho/bedside/tree/main/testlangs">testlangs/</a>. Build, size and parity figures cover all sixteen implementations (10 December); the bug, safety-tool and effort sections describe how the original eleven were written.</p>
   <noscript><p class="noscript">Charts and expandable tables require JavaScript. The static report is in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p></noscript>
 
   <nav class="subnav" aria-label="On this page">
@@ -58,7 +58,7 @@
     <a href="#friction">Per-language notes</a>
   </nav>
 
-  <p><strong>How the ports were built.</strong> Every implementation was written by Claude agents (<code>claude-opus-5-5</code>) in one long Claude Code session (19.75 active coordinator hours across 22.3 wall hours), using the Zig source, format and protocol specs, and earlier ports' notes. First versions took 1.6 to 3.9 active hours in every language; most debugging hours went into matching Zig's output quirks byte for byte.</p>
+  <p><strong>How the ports were built.</strong> Every implementation was written by Claude agents (<code>claude-opus-5-5</code>), using the Zig source, format and protocol specs, and earlier ports' notes. The original eleven came from one long Claude Code session (19.75 active coordinator hours across 22.3 wall hours); first versions took 1.6 to 3.9 active hours in every language, and most debugging hours went into matching Zig's output quirks byte for byte. Java, C#, Kotlin and Common Lisp followed on 10 December, written to the same rules and checked with the same parity harness. Kotlin is one codebase that builds both a native binary and a JVM jar.</p>
 
   <p class="small muted">One colour per language in every chart:</p>
   <ul id="langkey" class="langkey" aria-label="Language colours"></ul>
@@ -66,21 +66,21 @@
 
 <section id="build" aria-labelledby="build-h">
   <h2 id="build-h">Build times and toolchains</h2>
-  <p>Clean release build and immediate no-op rebuild from a fresh source copy with empty compiler caches (downloaded crates reused), capped at 4 jobs under a 4-core lease, 2 to 3 runs per cell. Differences under ~20% are load noise.</p>
+  <p>Clean release build and immediate no-op rebuild from a fresh source copy with empty compiler caches (downloaded dependencies reused), capped at 4 jobs under a 4-core lease, 2 to 3 runs per cell. This round was measured on the Mac only, under heavy load from other work (load average 11 to 35), so every figure runs up to 2.5 times the quieter 7 December numbers; compare the implementations with each other.</p>
   <div class="chart"><p class="chart-title">Clean release build, seconds</p><div id="c-build-clean"></div></div>
   <div class="chart"><p class="chart-title">No-op rebuild, seconds</p><div id="c-build-noop"></div></div>
   <div id="t-build"></div>
-  <p>C, Objective-C, Go, and Nim build clean in under 7.5 s (Python and TypeScript skip compilation; TypeScript's native <code>bun build --compile</code> on Linux takes 0.3 s). Zig takes 80 s on Mac and 136 s on gpu-box with cold caches because it compiles its standard library and <code>compiler_rt</code> from source; with warm global caches the project builds in 20 to 26 s, matching Rust's fat-LTO release build. Swift's whole-module release builds and GCC 16 C++23 headers are the slowest compiled builds on Linux. No-op rebuilds finish in under 2.5 s everywhere except Odin, which recompiles the whole program in one LLVM thread every time (18 s Mac, 38 s gpu-box). Go (7.2 s) and TypeScript (0.3 s) Linux times were measured natively with user-level toolchains on gpu-box, while the installed Linux binaries are cross-compiled on the Mac.</p>
+  <p>C, Go, Objective-C, Common Lisp and Java build clean in under 8 s (Python and TypeScript skip compilation); C# with NativeAOT takes about 10 s and Nim about 12 s. Rust, Odin and C++ take 18 to 22 s, Zig 24 s with its standard library already cached and 83 s from empty caches, Kotlin/JVM 44 s, Swift 47 s and Kotlin/Native 72 s, most of it Gradle and the Kotlin/Native compiler. No-op rebuilds finish in under 2 s except where the build tool always recompiles: Odin (21 s, one LLVM thread every time), Nim (10 s, its script always calls the compiler), Java (7 s, its script always rebuilds the jar and AOT cache) and Gradle's 5 s for both Kotlin builds.</p>
   <div id="t-toolchains"></div>
 </section>
 
 <section id="disk" aria-labelledby="disk-h">
   <h2 id="disk-h">Disk used by builds and toolchains</h2>
-  <p>Measured on both macOS and Linux (gpu-box) from a fresh source copy with empty compiler caches, counting everything written inside the tree and caches. "Development" is the normal edit loop (debug build plus test build, including ASan for C and <code>bun install</code> + <code>tsc</code> for TypeScript). On macOS every native port also requires Apple's Command Line Tools (1.35 GB).</p>
-  <div class="chart"><p class="chart-title">Development build disk usage, Mac vs. Linux (MB, lower is better)</p><div id="c-build-disk"></div></div>
-  <div class="chart"><p class="chart-title">Installed toolchain size, Mac vs. Linux (MB)</p><div id="c-toolchain-disk"></div></div>
+  <p>Measured on the Mac from a fresh source copy with empty compiler caches, counting everything written inside the tree and caches. "Development" is the normal edit loop (debug build plus test build, including ASan for C and <code>bun install</code> + <code>tsc</code> for TypeScript). On macOS every native port also requires Apple's Command Line Tools (1.35 GB). The Linux build measurements of 7 December are in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p>
+  <div class="chart"><p class="chart-title">Development build disk usage on the Mac (MB, lower is better)</p><div id="c-build-disk"></div></div>
+  <div class="chart"><p class="chart-title">Installed toolchain size on the Mac (MB)</p><div id="c-toolchain-disk"></div></div>
   <div id="t-build-disk"></div>
-  <p>Project build columns count this project's own output; Zig (58 / 61 MB) and Go (~66-79 / 64-67 MB) also compile their standard library on first use into a per-machine shared cache. On Linux, debug builds for C, C++, Objective-C, Zig, and Rust run 1.5 to 2.6x larger than on macOS (C++ 309 MB, Rust 282 MB, Zig 155 MB), while Swift drops by half (163 to 81 MB) yet requires a 3.2 GB unpacked Linux toolchain tarball. Rust stays under 300 MB here only because it has a single dependency (<code>libc</code>). Odin writes tiny build artifacts (3.9 / 4.3 MB dev) while pulling 1.6 GB of LLVM on macOS (539 MB on Linux).</p>
+  <p>Project build columns count this project's own output; Zig and Go also compile their standard library on first use into a per-machine shared cache. Rust stays small here only because it has a single dependency (<code>libc</code>). The managed runtimes bring the largest toolchains: a JDK for Java and Kotlin, the .NET SDK with its NativeAOT compiler for C#, and the Kotlin/Native distribution with its bundled LLVM; Odin pulls 1.6 GB of LLVM on macOS.</p>
 </section>
 
 <section id="loc" aria-labelledby="loc-h">
@@ -88,39 +88,21 @@
   <p>Non-blank, non-comment lines (Rust and Zig inline <code>test</code> blocks count as tests).</p>
   <div class="chart"><p class="chart-title">Source and test lines per port</p><div id="c-loc"></div></div>
   <div id="t-loc"></div>
-  <p>Source size stays clustered between 15,100 (Nim) and 23,400 lines (Go). Nim, Swift, Python, and TypeScript are shortest; Go, C, and Objective-C are longest due to explicit error handling, hand-written containers, and wrapper classes. Matching Zig's output quirks byte for byte inflates every port slightly compared to idiomatic code.</p>
+  <p>Source size stays clustered between 15,700 (Nim) and 24,300 lines (Go). Nim, Swift, Python and TypeScript are shortest; Kotlin needs 19,700 lines for both its builds, with 88% of the code shared between them; Common Lisp, Java and C# sit at 19,000 to 22,700; Go, C, C# and Objective-C are longest because of explicit error handling, hand-written containers and wrapper classes. Matching Zig's output quirks byte for byte inflates every port slightly compared to idiomatic code.</p>
 </section>
 
 <section id="correctness" aria-labelledby="correctness-h">
   <h2 id="correctness-h">Parity with the Zig reference</h2>
-  <p>The parity suite ran all eleven binaries on Mac and gpu-box (~95 min per host under a 4-core lease), checking CLI flags, <code>--dump</code> frames across 4 views and 3 sizes, history dumps, live cross-port daemon/TUI pairs, 125 hostile-daemon cases, 41 hostile-client cases, stall recovery, standalone fallback, and key parsing.</p>
-  <div class="tablewrap">
-    <table>
-      <caption>Check groups matching Zig out of 22 (21 for Zig itself)</caption>
-      <thead><tr><th scope="col">port</th><th scope="col" class="num">Mac</th><th scope="col" class="num">gpu-box</th><th scope="col">differences</th></tr></thead>
-      <tbody>
-        <tr><th scope="row">Zig</th><td class="num">21/21</td><td class="num">21/21</td><td>reference</td></tr>
-        <tr><th scope="row">Rust</th><td class="num">22/22</td><td class="num">22/22</td><td>none</td></tr>
-        <tr><th scope="row">C</th><td class="num">21/22</td><td class="num">21/22</td><td><code>cli</code> summary-1d JSON (1-3 s wall-clock shift)</td></tr>
-        <tr><th scope="row">C++</th><td class="num">21/22</td><td class="num">21/22</td><td>same</td></tr>
-        <tr><th scope="row">Odin</th><td class="num">21/22</td><td class="num">21/22</td><td>same</td></tr>
-        <tr><th scope="row">Go</th><td class="num">20/22</td><td class="num">19/22</td><td>same, plus extra <code>--listen</code> flag in help (3/29) and empty job key rejected on gpu-box (1/41)</td></tr>
-        <tr><th scope="row">Nim</th><td class="num">21/22</td><td class="num">21/22</td><td><code>cli</code> timing (2/26 on gpu-box)</td></tr>
-        <tr><th scope="row">Swift</th><td class="num">21/22</td><td class="num">21/22</td><td>same</td></tr>
-        <tr><th scope="row">Objective-C</th><td class="num">21/22</td><td class="num">20/22</td><td>same, plus <strong>1/125 hostile-daemon crash</strong> on gpu-box (SIGSEGV on bit-flipped jobs frame, seed 3)</td></tr>
-        <tr><th scope="row">Python</th><td class="num">21/22</td><td class="num">20/22</td><td>same, plus 1/41 pipelined 1.5 MiB client connect timeout under heavy load</td></tr>
-        <tr><th scope="row">TypeScript</th><td class="num">21/22</td><td class="num">21/22</td><td><code>cli</code> timing</td></tr>
-      </tbody>
-    </table>
-  </div>
+  <p>The parity harness runs every implementation against the Zig reference: CLI flags, <code>--dump</code> frames across views and sizes, history dumps, live cross-implementation daemon/TUI pairs, hostile daemons and clients, stall recovery, standalone fallback, and key parsing. The 10 December re-run of the harness for all sixteen was still in progress when this page was published, so the tables below are the 7 December results for the original eleven; the later five passed the quick mode of the harness against Zig while they were written and after every leveling change.</p>
+  <div id="t-parity-sum"></div>
   <div id="t-parity-mac"></div>
   <div id="t-parity-gpu"></div>
-  <p>Every port matches Zig byte for byte on all fixed-daemon <code>--dump</code> views, history dumps, stall recovery, and hostile-client abuse. The recurring <code>cli</code> diff is a clock artifact: <code>summary --since 1d --json</code> ends at "now", so binaries invoked 1 to 3 s after Zig report a shifted window (Rust happened to land in the same second). Three real issues surfaced in the main run: Objective-C's ~1% exit SIGSEGV on GNUstep (caused by libobjc2 2.2 freeing its weak-reference table before GNUstep released <code>NSUserDefaults</code>), Go's empty job-key rejection and extra <code>--listen</code> help entry, and Python's single connect timeout while gpu-box held ~2,400 processes. Follow-up commits on <code>fixes4</code> resolved both Go diffs and bypassed GNUstep's exit handler with <code>_exit</code> (0 crashes in 2,020 test runs). Live <code>dump-real-daemon-*</code> rows are excluded from scoring because values change between sequential runs.</p>
+  <p>The <code>hostile-auth</code> group tests the token authentication that only today's <code>bedside</code> implements, so it does not apply to the frozen implementations and is left out of the score, as are the live <code>dump-real-daemon-*</code> rows, whose values change between sequential runs. The 7 December full-mode results, with the three real issues they found and their fixes, are in <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">docs/SHOOTOUT.md</a>.</p>
 </section>
 
 <section id="bugs" aria-labelledby="bugs-h">
   <h2 id="bugs-h">Zig bugs found while porting</h2>
-  <p>Re-reading the Zig reference under ten other type and memory models exposed bugs that unit tests missed. Counts list new bugs per port (duplicates omitted); all are fixed or logged in <a href="https://github.com/theontho/bedside/blob/main/parity/REPORT.md">parity/REPORT.md</a>.</p>
+  <p>Re-reading the Zig reference under ten other type and memory models (the original eleven ports) exposed bugs that unit tests missed. Counts list new bugs per port (duplicates omitted); all are fixed or logged in <a href="https://github.com/theontho/bedside/blob/main/parity/REPORT.md">parity/REPORT.md</a>.</p>
   <div class="chart"><p class="chart-title">New Zig bugs found, by port</p><div id="c-bugs"></div></div>
   <div class="tablewrap">
     <table>
@@ -145,7 +127,7 @@
 
 <section id="safety" aria-labelledby="safety-h">
   <h2 id="safety-h">Safety checks, sanitizers, and fuzzing</h2>
-  <p>Runtime checks enabled in the installed release binaries, static/dynamic checkers, and peak recorded fuzz runs. Every port also passed the 440-archive LZMA bit-flip corpus identically to Zig.</p>
+  <p>Runtime checks enabled in the installed release binaries, static/dynamic checkers, and peak recorded fuzz runs for the original eleven. Every port also passed the 440-archive LZMA bit-flip corpus identically to Zig. Of the later five, Java, C# and both Kotlin builds are memory-safe with bounds checks and wrapping integers, with native calls confined to a small FFI layer; Common Lisp runs at SBCL's default safety, which checks types and bounds and has no integer overflow at all, since integers grow into bignums.</p>
   <div class="tablewrap">
     <table>
       <thead><tr><th scope="col">port</th><th scope="col">checks left on in release</th><th scope="col">sanitizers / checkers</th><th scope="col">peak fuzz runs</th></tr></thead>
@@ -224,6 +206,22 @@
       <h3><span class="sw" style="background:var(--ts)"></span>TypeScript (Bun)</h3>
       <p><code>bun:ffi</code> calls IOKit, IOReport, SMC, and NVML without a C compiler; <code>tsc</code> runs in 0.25 s. Friction: every <code>i64</code> requires a <code>number</code>/<code>bigint</code> split (double precision loss hung WAL recovery in fuzzing); Bun ignores listen backlog; JSC spawned one GC thread per core until capped; macOS code signing kills compiled binaries, requiring a pinned <code>bun</code> bundle.</p>
     </article>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--java)"></span>Java</h3>
+      <p>The FFM API reaches libc, IOKit and NVML without JNI, and the standard library has the CRC and the sorting. Friction: JVM start-up needs an ahead-of-time class cache and C1-only flags to keep the daemon and TUI small, and variadic C functions must be declared as such: <code>open</code> without that option got a garbage file mode on Apple Silicon, a bug this round's latency run found.</p>
+    </article>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--cs)"></span>C#</h3>
+      <p>NativeAOT produces a 2.6 MB self-contained binary that starts as fast as Zig, and spans and <code>stackalloc</code> allow allocation-free parsing. Friction: variadic libc calls need hand-written stack-passing shims on arm64, and the default GC nursery is sized for servers, so an idle daemon needs <code>DOTNET_GCgen0size</code> to stay at 11 to 22 MB.</p>
+    </article>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--kt)"></span>Kotlin (Native and JVM)</h3>
+      <p>One codebase, 88% of it in common code, builds both a native binary and a jar, with <code>expect</code>/<code>actual</code> for the platform layer. Friction: Gradle and the Kotlin/Native compiler make the slowest clean builds here, <code>platform.posix</code> lacks <code>openat</code> (a small C shim fills in), and the JVM build needs the same start-up care as Java.</p>
+    </article>
+    <article class="lang-note">
+      <h3><span class="sw" style="background:var(--lisp)"></span>Common Lisp (SBCL)</h3>
+      <p>Interactive development and compile-time macros (the format strings are resolved when compiled), with type and bounds checks left on. Friction: 64-bit arithmetic boxes into bignums unless every hot path is typed; strings are 4 bytes per character, so byte data needs octet vectors; and the saved image makes a 46 MB binary.</p>
+    </article>
   </div>
 
   <nav class="pager" aria-label="Page navigation">
@@ -242,7 +240,7 @@
 <footer>
   <div class="inner">
     <p><a href="index.html">Overview</a> · <a href="performance.html">Performance</a> · <a href="shootout.html">Shootout: performance</a> · <a href="shootout-dev.html">Shootout: dev experience</a> · <a href="https://github.com/theontho/bedside">GitHub</a> · <a href="https://github.com/theontho/bedside/blob/main/docs/SHOOTOUT.md">full report</a> · <a href="https://github.com/theontho/bedside/tree/main/docs/shootout">raw CSVs</a></p>
-    <p>Measured 7 December 2026.</p>
+    <p>Measured 7 and 10 December 2026.</p>
   </div>
 </footer>
 <script src="app.js" defer></script>

@@ -33,6 +33,11 @@
   --objc: #614596;
   --py: #1251cc;
   --ts: #a9aa7d;
+  --java: #c9961a;
+  --cs: #2e8b57;
+  --kt: #9b3fa6;
+  --ktjvm: #d08fd6;
+  --lisp: #7a1f3d;
   --other: #8a8f98;
 
   --phase-1: #0f4a96;
@@ -76,6 +81,11 @@
     --objc: #8468bd;
     --py: #3b7bf9;
     --ts: #d4d5a7;
+    --java: #f0c14b;
+    --cs: #5fd38d;
+    --kt: #cf72da;
+    --ktjvm: #efc0f3;
+    --lisp: #c4597d;
     --other: #8a8f98;
 
     --phase-1: #b6d5f8;
@@ -324,6 +334,10 @@ svg.bars .hit { fill: transparent; }
 svg.bars g.row:hover .hit, svg.bars g.row:focus .hit { fill: var(--bg-3); }
 svg.bars g.row:focus { outline: none; }
 svg.bars .na { font-size: 11px; fill: var(--text-3); font-style: italic; }
+.panel-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.sortbtn { display: inline-flex; align-items: center; justify-content: center; width: 1.7rem; height: 1.7rem; padding: 0; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text-2); cursor: pointer; flex: none; }
+.sortbtn:hover { color: var(--text); background: var(--bg-2); }
+.sortbtn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .legend { display: flex; flex-wrap: wrap; gap: 0.3rem 1.1rem; font-size: 0.82rem; color: var(--text-2); margin: 0.25rem 0 0.5rem; padding: 0; list-style: none; }
 .legend li { display: inline-flex; align-items: center; gap: 0.35rem; }
 .legend .tick { width: 2px; height: 0.9rem; background: var(--text); display: inline-block; }
