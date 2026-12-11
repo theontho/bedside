@@ -1338,12 +1338,41 @@ fn scaling_with_a_year_of_logs() {
 // Unit tests of single parts of the tracker (agents/mod.rs): the rules
 // above are checked end to end, these pin down the edges of each one.
 
-/// The last local midnight at or before `t`.
+/// The last local midnight at or before `t`: found by walking back a
+/// minute at a time (DST changes are whole minutes, of any size), not by
+/// subtracting the wall-clock time alone.
 fn local_midnight(t: i64) -> i64 {
+    // the wall clock's estimate is off by at most the day's DST change
+    // (at most 2 hours): walk back from 2 hours after it
     let tm = sys::local_tm(t);
-    let m = t - (tm.hour * 3600 + tm.min * 60 + tm.sec) as i64;
-    // a DST change earlier in the day moves the wall clock by an hour
-    [m, m - 3600, m + 3600].into_iter().find(|&c| local_day(c - 1) != local_day(c)).unwrap_or(m)
+    let est = t - (tm.hour * 3600 + tm.min * 60 + tm.sec) as i64;
+    let mut c = (est + 7200).min(t - t.rem_euclid(60));
+    while local_day(c - 1) == local_day(c) && t - c < 27 * 3600 {
+        c -= 60;
+    }
+    c
+}
+
+/// "n days back" is n calendar days back at every hour of a year, DST
+/// changes included (run with TZ set to a zone that has them, e.g.
+/// America/New_York or Australia/Lord_Howe, whose change is 30 minutes).
+#[test]
+fn days_back_count_calendar_days_through_dst_changes() {
+    let start = sys::now();
+    for h in 0..366 * 24 + 1 {
+        for t in [start + h * 3600, start + h * 3600 + 1800] {
+            let today = local_day(t);
+            assert_eq!(local_day_back(t, 0), today);
+            let y = local_day_back(t, 1);
+            assert!(y < today, "{t}: {y} !< {today}");
+            // yesterday is the day just before local midnight
+            assert_eq!(y, local_day(local_midnight(t) - 1), "{t}");
+            // a week back is 7 distinct earlier days
+            let mut seen: Vec<String> = (0..7).map(|n| local_day_back(t, n)).collect();
+            seen.dedup();
+            assert_eq!(seen.len(), 7, "{t}: {seen:?}");
+        }
+    }
 }
 
 /// A session that runs past local midnight is a session on both days;
@@ -1387,7 +1416,7 @@ fn period_totals_and_their_edges() {
     assert!(!o.contains("\"oldest\""), "{o}");
     let row = |out: u64| DayRow { u: Usage { out, ..Usage::default() }, reqs: 1, sessions: 1, active_min: 1 };
     for (ago, out) in [(0, 1), (1, 2), (6, 4), (7, 8), (29, 16), (30, 32)] {
-        tr.days.insert((local_day(now - ago * 86400), Kind::Claude, "m".into(), "/r".into()), row(out));
+        tr.days.insert((local_day_back(now, ago), Kind::Claude, "m".into(), "/r".into()), row(out));
     }
     tr.days.insert((local_day(now), Kind::Codex, "m".into(), "/r".into()), row(100));
     let periods = |tr: &mut Tracker, days: u16, since: i64| {
@@ -1406,7 +1435,7 @@ fn period_totals_and_their_edges() {
             (p.str_of("name").to_string(), p.str_of("from").to_string(), outs.join(" "))
         })
         .collect();
-    let day = |ago: i64| local_day(now - ago * 86400);
+    let day = |ago: i64| local_day_back(now, ago);
     let want = |name: &str, ago: i64, outs: &str| (name.to_string(), day(ago), outs.to_string());
     assert_eq!(
         got,
@@ -1421,7 +1450,7 @@ fn period_totals_and_their_edges() {
     assert_eq!(v.str_of("oldest"), day(30));
     assert_eq!(v.get("days").and_then(json::Value::as_arr).map(|d| d.len()), Some(0), "since 0: no table");
     // 7 is one of the usual periods; the table from yesterday's local day
-    let v = periods(&mut tr, 7, now - 86400);
+    let v = periods(&mut tr, 7, local_midnight(now) - 12 * 3600);
     assert_eq!(v.get("periods").and_then(json::Value::as_arr).unwrap().len(), 4);
     let days = v.get("days").and_then(json::Value::as_arr).unwrap();
     let mut listed: Vec<(&str, &str)> = days.iter().map(|d| (d.str_of("day"), d.str_of("kind"))).collect();
@@ -1438,7 +1467,7 @@ fn saved_day_rows_split_between_state_and_days_files() {
     let now = sys::now();
     let mut tr = Tracker::new(opts(&st));
     for ago in [0, 2, 3, 29, 31] {
-        tr.days.insert((local_day(now - ago * 86400), Kind::Pi, "m".into(), "/r".into()), DayRow { reqs: ago as u64 + 1, ..DayRow::default() });
+        tr.days.insert((local_day_back(now, ago), Kind::Pi, "m".into(), "/r".into()), DayRow { reqs: ago as u64 + 1, ..DayRow::default() });
     }
     tr.save(now);
     let dir = st.data.join("agents");
@@ -1446,7 +1475,7 @@ fn saved_day_rows_split_between_state_and_days_files() {
         let text = std::fs::read_to_string(dir.join(f)).unwrap();
         text.lines().filter(|l| l.starts_with("D\t")).map(|l| l.split('\t').nth(1).unwrap().to_string()).collect()
     };
-    let day = |ago: i64| local_day(now - ago * 86400);
+    let day = |ago: i64| local_day_back(now, ago);
     assert_eq!(lines(STATE_FILE), [day(2), day(0)]);
     assert_eq!(lines(DAYS_FILE), [day(29), day(3)]);
     assert_eq!(tr.days.len(), 4, "the row past the 30 days is gone");

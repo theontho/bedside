@@ -280,6 +280,15 @@ fn local_day(ts: i64) -> String {
     format!("{:04}-{:02}-{:02}", tm.year, tm.mon, tm.mday)
 }
 
+/// The local day `n` calendar days before the day of `now`. Counted from
+/// local noon: `now - n * 86400` lands on the wrong day near midnight when
+/// a DST change made a day 23 or 25 hours long (or 23.5, 24.5).
+fn local_day_back(now: i64, n: i64) -> String {
+    let tm = sys::local_tm(now);
+    let noon = now - (tm.hour * 3600 + tm.min * 60 + tm.sec) as i64 + 12 * 3600;
+    local_day(noon - n * 86400)
+}
+
 /// The repository of a working directory: its git root, or for a linked
 /// worktree the main repository and the worktree's name.
 #[cfg(test)]
@@ -1016,15 +1025,15 @@ impl Tracker {
         if periods {
             // calendar days, today included
             out.push_str(",\"periods\":[");
-            let yesterday = local_day(now - 86400);
+            let yesterday = local_day_back(now, 1);
             let mut list = vec![
                 ("today".to_string(), today.clone(), today.clone()),
                 ("yesterday".to_string(), yesterday.clone(), yesterday),
-                ("7d".to_string(), local_day(now - 6 * 86400), today.clone()),
-                ("30d".to_string(), local_day(now - 29 * 86400), today.clone()),
+                ("7d".to_string(), local_day_back(now, 6), today.clone()),
+                ("30d".to_string(), local_day_back(now, 29), today.clone()),
             ];
             if days > 0 && days != 7 && days != 30 {
-                list.push((format!("{days}d"), local_day(now - (days as i64 - 1) * 86400), today));
+                list.push((format!("{days}d"), local_day_back(now, days as i64 - 1), today));
             }
             for (i, (name, from, to)) in list.iter().enumerate() {
                 if i > 0 {
@@ -1318,7 +1327,7 @@ impl Tracker {
             write_minutes(&mut s, &self.spark);
             s.push('\n');
         }
-        let recent = local_day(now - (RECENT_DAYS - 1) * 86400);
+        let recent = local_day_back(now, RECENT_DAYS - 1);
         write_day_rows(&mut s, self.days.iter().filter(|((d, ..), _)| *d >= recent));
         self.save_old_days(&recent);
         for (k, l) in &self.limits {
