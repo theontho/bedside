@@ -56,6 +56,9 @@ pub struct Tail {
     /// replaced by one that starts the same is the same log rewritten (a
     /// sync, an editor), read on from where it was instead of counted again
     pub head: u64,
+    /// kept in the cold file (a log quiet for a week), not the state file:
+    /// cleared when it changes again
+    pub cold: bool,
 }
 
 /// Bytes of a log's start that identify it.
