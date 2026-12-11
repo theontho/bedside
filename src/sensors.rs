@@ -336,6 +336,63 @@ impl Default for Hwmon {
     }
 }
 
+/// What the Linux collector takes from an hwmon tree at a rescan: the
+/// temperature series (t.NAME) with their input files, in hwmonN order, and
+/// the chips it reads otherwise.
+#[derive(Default, Debug, PartialEq)]
+pub struct TempSources {
+    /// (series name, temp1_input path): cpu, nvmeN, sdX
+    pub temps: Vec<(String, String)>,
+    /// hwmonN directories of Intel coretemp chips (per-core temperatures)
+    pub coretemp: Vec<String>,
+    /// directory of the Raspberry Pi firmware voltage monitor
+    pub rpi_volt: Option<String>,
+}
+
+/// hwmonN entries of `root` in numeric order, so order-dependent names
+/// (nvme fallbacks) are stable.
+fn hwmon_dirs(root: &str) -> Vec<String> {
+    let mut names: Vec<String> = crate::sys::list_dir(root).into_iter().take(64).map(|n| crate::sys::str_prefix(&n, 15).to_string()).collect();
+    names.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    names
+}
+
+/// The temperature sources an hwmon tree (/sys/class/hwmon) offers now.
+/// A device that went away is not listed; one that came back under a new
+/// hwmonN is listed with its new path.
+pub fn temp_sources(root: &str) -> TempSources {
+    let mut out = TempSources::default();
+    let mut nvme_n = 0;
+    for hw in hwmon_dirs(root) {
+        let base = format!("{root}/{hw}");
+        let Some(name) = read_trim(&format!("{base}/name")) else { continue };
+        let input = format!("{base}/temp1_input");
+        match name.as_str() {
+            // ARM SoCs: the thermal zone's hwmon (Raspberry Pi
+            // "cpu_thermal", Rockchip "soc_thermal", ...)
+            "k10temp" | "zenpower" | "cpu_thermal" | "cpu-thermal" | "soc_thermal" | "soc-thermal" | "cpu0_thermal" => out.temps.push(("cpu".into(), input)),
+            "rpi_volt" if out.rpi_volt.is_none() => out.rpi_volt = Some(base),
+            "coretemp" => {
+                out.temps.push(("cpu".into(), input));
+                out.coretemp.push(hw);
+            }
+            "nvme" => {
+                let target = std::fs::read_link(format!("{base}/device")).ok();
+                let dev = target.as_ref().and_then(|t| t.file_name()).and_then(|s| s.to_str()).unwrap_or("");
+                let key = if dev.starts_with("nvme") { dev.to_string() } else { format!("nvme{nvme_n}") };
+                nvme_n += 1;
+                out.temps.push((key, input));
+            }
+            "drivetemp" => {
+                let Some(disk) = crate::sys::list_dir(format!("{base}/device/block")).into_iter().next() else { continue };
+                out.temps.push((disk, input));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn read_trim(path: &str) -> Option<String> {
     let mut s = std::fs::read_to_string(path).ok()?;
     let t = s.trim_end_matches(['\n', ' ']).len();
@@ -346,10 +403,8 @@ fn read_trim(path: &str) -> Option<String> {
 impl Hwmon {
     pub fn scan(&mut self) {
         self.items.clear();
-        let mut names: Vec<String> = crate::sys::list_dir(&self.root).into_iter().take(64).map(|n| crate::sys::str_prefix(&n, 15).to_string()).collect();
         // hwmonN in numeric order, so the list order is stable
-        names.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-        for hw in names {
+        for hw in hwmon_dirs(&self.root) {
             self.scan_chip(&hw);
         }
     }
@@ -683,6 +738,38 @@ mod tests {
         assert_eq!(rows[7].value, Some(32.0)); // input, not average
         assert_eq!(rows.len(), 8);
         assert_eq!(h.board_max(), Some(52.0));
+    }
+
+    #[test]
+    fn temp_sources_follow_the_tree() {
+        let root = crate::store::TmpDir::new("tsrc");
+        let put = |p: &str, body: &str| {
+            let path = root.0.join(p);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        };
+        put("hwmon0/name", "coretemp\n");
+        put("hwmon0/temp1_input", "50000\n");
+        put("hwmon2/name", "nvme\n");
+        put("hwmon2/temp1_input", "40000\n");
+        put("dev/nvme1/x", "");
+        std::os::unix::fs::symlink(root.0.join("dev/nvme1"), root.0.join("hwmon2/device")).unwrap();
+        put("hwmon10/name", "drivetemp\n");
+        put("hwmon10/device/block/sdb/size", "1\n");
+        put("hwmon3/name", "rpi_volt\n");
+        put("hwmon4/name", "acpitz\n");
+        let r = root.0.to_string_lossy().into_owned();
+        let pair = |n: &str, hw: &str| (n.to_string(), format!("{r}/{hw}/temp1_input"));
+        let found = temp_sources(&r);
+        assert_eq!(found.temps, vec![pair("cpu", "hwmon0"), pair("nvme1", "hwmon2"), pair("sdb", "hwmon10")]);
+        assert_eq!(found.coretemp, vec!["hwmon0".to_string()]);
+        assert_eq!(found.rpi_volt, Some(format!("{r}/hwmon3")));
+        // the drive leaves and comes back as hwmon11
+        std::fs::remove_dir_all(root.0.join("hwmon10")).unwrap();
+        assert_eq!(temp_sources(&r).temps, vec![pair("cpu", "hwmon0"), pair("nvme1", "hwmon2")]);
+        put("hwmon11/name", "drivetemp\n");
+        put("hwmon11/device/block/sdb/size", "1\n");
+        assert_eq!(temp_sources(&r).temps.last(), Some(&pair("sdb", "hwmon11")));
     }
 
     #[test]
