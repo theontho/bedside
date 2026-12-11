@@ -2067,6 +2067,14 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
+            if self.show_agents
+                && self.show_fleet
+                && let Some(f) = self.fleet.as_mut()
+                && f.agents.on_key(k)
+            {
+                changed = true;
+                continue;
+            }
             if self.pv.want_procs && !self.show_jobs && !self.show_agents && !self.show_fleet {
                 // step 2 of a process action: y runs it, any other key cancels
                 if let Some((kpid, act)) = self.pv.kill_confirm {
@@ -2273,7 +2281,17 @@ impl<'c> State<'c> {
             return self.menu_scroll != old;
         }
         if self.show_jobs || self.show_agents {
-            return false;
+            let fleet = if self.show_fleet {
+                self.fleet.as_deref_mut()
+            } else {
+                None
+            };
+            return match fleet {
+                Some(f) if self.show_agents => f.agents.scroll.nav(n),
+                Some(f) => f.jobs.scroll.nav(n),
+                None if self.show_agents => self.agents.scroll.nav(n),
+                None => self.jobs.scroll.nav(n),
+            };
         }
         if self.show_fleet {
             let Some(f) = self.fleet.as_mut() else { return false };
@@ -2451,11 +2469,20 @@ impl<'c> State<'c> {
                 if k == b'f' {
                     self.show_jobs = false;
                     self.show_agents = false;
-                } else if matches!(k, b'j' | b'a' | b'\t' | b'b' | b'?') && self.show_fleet {
+                } else if matches!(k, b'\t' | b'b' | b'?') && self.show_fleet {
                     self.toggle_fleet();
                 }
                 self.on_keys(&[k])
             }
+        }
+    }
+
+    /// What the fleet view shows: its cards, or every host's agents or jobs.
+    fn fleet_sub(&self) -> fleet::Sub {
+        match (self.show_fleet, self.show_agents, self.show_jobs) {
+            (true, true, _) => fleet::Sub::Agents,
+            (true, _, true) => fleet::Sub::Jobs,
+            _ => fleet::Sub::Cards,
         }
     }
 
@@ -2559,6 +2586,74 @@ impl<'c> State<'c> {
 }
 
 // ---------------------------------------------------------------- drawing
+
+/// A sub-view's list scrolled by arrows, PgUp/PgDn, Home/End, the wheel:
+/// the first item shown, and the limit and page size the last frame found
+/// (drawing takes `&self`, hence the cells).
+#[derive(Default)]
+pub(crate) struct ListScroll {
+    pub first: usize,
+    max: Cell<usize>,
+    page: Cell<usize>,
+}
+
+impl ListScroll {
+    /// The first item to draw for `items` items, `room` of them fitting;
+    /// remembered for nav().
+    pub fn layout(&self, items: usize, room: usize) -> usize {
+        let max = items.saturating_sub(room);
+        self.max.set(max);
+        self.page.set(room.max(1));
+        self.first.min(max)
+    }
+
+    pub fn nav(&mut self, n: Nav) -> bool {
+        let (max, page) = (self.max.get(), self.page.get());
+        let old = self.first.min(max);
+        self.first = match n {
+            Nav::Up => old.saturating_sub(1),
+            Nav::Down => (old + 1).min(max),
+            Nav::PageUp => old.saturating_sub(page),
+            Nav::PageDown => (old + page).min(max),
+            Nav::Home => 0,
+            Nav::End => max,
+        };
+        self.first != old
+    }
+}
+
+/// " ▲ 3 ▼ 12 more ": items above and below the shown ones ("" when all fit).
+pub(crate) fn more_tag(first: usize, shown: usize, items: usize) -> SBuf<40> {
+    let below = items.saturating_sub(first + shown);
+    match (first, below) {
+        (0, 0) => sf!(40, ""),
+        (a, 0) => sf!(40, " ▲ {a} more "),
+        (0, b) => sf!(40, " ▼ {b} more "),
+        (a, b) => sf!(40, " ▲ {a} ▼ {b} more "),
+    }
+}
+
+/// The way back from a sub-view: the touch dock on a phone, else the
+/// footer's "j back".
+fn subview_back(s: &mut Screen, back: u8, hits: &mut Hits) {
+    if s.w < btop::BARE_BELOW && s.h >= 16 {
+        let lbl = [back];
+        btop::draw_subview_dock(
+            s,
+            std::str::from_utf8(&lbl).unwrap_or("?"),
+            "BACK",
+            back,
+            hits,
+        );
+    } else if s.w >= 6
+        && s.back[(s.h - 1) * s.w..][..6]
+            .iter()
+            .map(|c| c.ch)
+            .eq(std::iter::once(back as char).chain(" back".chars()))
+    {
+        hits.add(0, s.h - 1, 6, 1, Act::Key(back));
+    }
+}
 
 /// A sub-view's title line: "host · jobs", and " · cached 12s ago" while
 /// it shows a cached answer (`cached_at` != 0). Returns the columns used.
@@ -2916,6 +3011,19 @@ impl State<'_> {
             return;
         }
         if self.show_fleet
+            && (self.show_agents || self.show_jobs)
+            && let Some(f) = self.fleet.as_mut()
+        {
+            // every host's agents or jobs
+            fleet::draw_sub(f, s);
+            subview_back(
+                s,
+                if self.show_agents { b'a' } else { b'j' },
+                &mut self.hits,
+            );
+            return;
+        }
+        if self.show_fleet
             && let Some(f) = self.fleet.as_mut()
         {
             fleet::draw(f, s, &self.status, Some(&mut self.hits));
@@ -2950,13 +3058,7 @@ impl State<'_> {
                 self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
                 b'j'
             };
-            // the way back: the touch dock on a phone, else the footer's "j back"
-            if s.w < btop::BARE_BELOW && s.h >= 16 {
-                let lbl = [back];
-                btop::draw_subview_dock(s, std::str::from_utf8(&lbl).unwrap_or("?"), "BACK", back, &mut self.hits);
-            } else if s.w >= 6 && s.back[(s.h - 1) * s.w..][..6].iter().map(|c| c.ch).eq(std::iter::once(back as char).chain(" back".chars())) {
-                self.hits.add(0, s.h - 1, 6, 1, Act::Key(back));
-            }
+            subview_back(s, back, &mut self.hits);
             return;
         }
         if self.style == ViewStyle::Btop && btop::fits(s.w, s.h) {
@@ -3638,7 +3740,9 @@ impl App<'_> {
             pfds.push(pfd(wake_r.as_raw_fd()));
             pfds.push(pfd(self.st.conn.as_ref().map_or(-1, Conn::fd)));
             let mut timeout: i32 = 1000;
+            let sub = self.st.fleet_sub();
             if let Some(f) = self.st.fleet.as_mut() {
+                f.set_sub(sub);
                 f.fds(&mut pfds);
                 timeout = timeout.min(f.timeout_ms());
             }
@@ -3775,9 +3879,14 @@ impl App<'_> {
         self.scr.resize(w, h);
         let st = &mut self.st;
         if st.show_fleet {
-            // one live frame from every host, at most 3 s
+            // one live frame from every host, at most 3 s, then the agents or
+            // jobs shown, at most 3 s more
+            let sub = st.fleet_sub();
             if let Some(f) = st.fleet.as_mut() {
                 f.gather(3000);
+                if sub != fleet::Sub::Cards {
+                    f.gather_sub(sub, 3000);
+                }
             }
         } else {
             st.connect_host();
