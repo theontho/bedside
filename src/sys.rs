@@ -295,6 +295,26 @@ pub fn fsync(f: &File) -> io::Result<()> {
     if unsafe { libc::fsync(fd) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
 }
 
+/// Order a file's writes before later ones, for a log that tolerates losing
+/// its tail: on macOS F_BARRIERFSYNC, a write barrier that does not flush
+/// the drive's whole cache as F_FULLFSYNC does (each one costs every app on
+/// the machine a cache flush). Elsewhere, and where the file system does
+/// not support it, the same as `fsync`.
+#[cfg(target_os = "macos")]
+pub fn fsync_barrier(f: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = f.as_raw_fd();
+    if unsafe { libc::fcntl(fd, libc::F_BARRIERFSYNC) } == 0 {
+        return Ok(());
+    }
+    if unsafe { libc::fsync(fd) } == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn fsync_barrier(f: &File) -> io::Result<()> {
+    fsync(f)
+}
+
 pub fn fsync_dir(dir: impl AsRef<Path>) {
     // Windows cannot open a directory as a file (and NTFS journals renames)
     #[cfg(windows)]
