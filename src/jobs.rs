@@ -8,8 +8,7 @@
 //! VRAM/SM on NVIDIA, DRM fdinfo engine time and VRAM on other drivers
 //! (see jobgpu.rs).
 //!
-//! macOS (no cgroups), every 2 s: read state.json when it changed (checked
-//! every 10 s, or every tick while a lease's process is still unseen), take one
+//! macOS (no cgroups), every 2 s: read state.json when it changed, take one
 //! process table snapshot (sysctl KERN_PROC_ALL) and walk each lease's
 //! process tree from its `pid`, summing proc_pid_rusage: CPU time (own plus
 //! reaped children), phys_footprint, disk bytes and ri_energy_nj, plus GPU
@@ -37,9 +36,6 @@ pub const INTERVAL: u32 = 2;
 /// Job tracking is off in the daemon's config.
 pub const MSG_OFF: &str = "job tracking is off on this host (jobs = false in its bedside config)";
 /// No agent-coord state on the host: agent-coord is optional.
-/// How often macOS (process tree) tracking looks for new leases while none
-/// is waiting for its process.
-const TREE_LEASES_EVERY_NS: u64 = 9_900_000_000;
 pub const MSG_NO_AGENT_COORD: &str = "agent-coord not found on this host (no state.json): no jobs to track";
 
 /// Why `bedside jobs` lists nothing: tracking off (info `jobs=0`), agent-coord
@@ -461,14 +457,8 @@ impl Tracker {
 
     /// Re-read the leases from state.json if it changed (rate-limited).
     fn refresh_leases(&mut self, force: bool) {
-        self.refresh_leases_within(if force { 0 } else { 60_000_000_000 });
-    }
-
-    /// Re-read the leases from state.json if it changed, checking at most
-    /// once per `every_ns`.
-    fn refresh_leases_within(&mut self, every_ns: u64) {
         let now_ns = sys::mono_ns();
-        if every_ns > 0 && self.state_checked_ns.is_some_and(|t| now_ns.saturating_sub(t) < every_ns) {
+        if !force && self.state_checked_ns.is_some_and(|t| now_ns - t < 60_000_000_000) {
             return;
         }
         self.state_checked_ns = Some(now_ns);
@@ -708,10 +698,7 @@ impl Tracker {
     /// Leases with a pid become jobs; each job's process tree is walked in
     /// one process table snapshot.
     fn tick_trees(&mut self, now: i64, pt: &mut u64) {
-        // A cold stat of state.json costs 10-50 us: check every tick only
-        // while a lease's process is still to become a job.
-        let pending = self.leases.iter().any(|l| l.pid > 0 && !self.jobs.iter().any(|j| j.lease.id == l.id));
-        self.refresh_leases_within(if pending { 0 } else { TREE_LEASES_EVERY_NS });
+        self.refresh_leases(true);
         mark(&mut self.prof_ns, 0, pt);
         for j in &mut self.jobs {
             j.alive = false;
@@ -2200,49 +2187,6 @@ impl Recent {
 mod tests {
     use super::*;
     use crate::store::TmpDir;
-
-    /// macOS tracking re-reads state.json every tick only while a lease's
-    /// process has not become a job yet; otherwise about every 10 s.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn tree_leases_checked_every_tick_only_while_pending() {
-        let tmp = TmpDir::new("treeleases");
-        let coord = tmp.0.join("coord");
-        sys::mkdirp(&coord).unwrap();
-        let cfg = Config { data_dir: tmp.0.join("data"), agent_coord_dir: coord.clone(), ..Default::default() };
-        let mut t = Tracker::new(&cfg).unwrap();
-        let me = std::process::id();
-        let mut mtime = std::time::SystemTime::now();
-        let mut write = |leases: &str| {
-            let p = coord.join("state.json");
-            std::fs::write(&p, format!(r#"{{"leases": [{leases}]}}"#)).unwrap();
-            // distinct mtimes even within the file system's granularity
-            mtime += std::time::Duration::from_secs(5);
-            File::options().write(true).open(&p).unwrap().set_modified(mtime).unwrap();
-        };
-        let lease = |id: &str, pid: u32| format!(r#"{{"id": "{id}", "label": "x", "pid": {pid}}}"#);
-        let now = sys::now();
-        let mut pt = 0;
-        write(&lease("L1", me));
-        t.tick_trees(now, &mut pt);
-        assert_eq!((t.leases.len(), t.jobs.len()), (1, 1), "L1's process is this test");
-        // nothing pending: a new lease waits for the ~10 s check
-        write(&[lease("L1", me), lease("L2", me)].join(","));
-        t.tick_trees(now + 2, &mut pt);
-        assert_eq!(t.leases.len(), 1);
-        t.state_checked_ns = t.state_checked_ns.map(|c| c - TREE_LEASES_EVERY_NS);
-        t.tick_trees(now + 4, &mut pt);
-        assert_eq!((t.leases.len(), t.jobs.len()), (2, 2));
-        // a lease whose process is not seen (pid beyond any real one) stays
-        // pending: state.json is checked on every tick
-        write(&[lease("L1", me), lease("L2", me), lease("L3", 99_999_999)].join(","));
-        t.state_checked_ns = t.state_checked_ns.map(|c| c - TREE_LEASES_EVERY_NS);
-        t.tick_trees(now + 6, &mut pt);
-        assert_eq!((t.leases.len(), t.jobs.len()), (3, 2));
-        write(&[lease("L1", me), lease("L2", me), lease("L3", 99_999_999), lease("L4", me)].join(","));
-        t.tick_trees(now + 8, &mut pt);
-        assert_eq!((t.leases.len(), t.jobs.len()), (4, 3), "re-read at once while L3 is pending");
-    }
 
     #[test]
     fn leases_slice_extracts_the_array() {
