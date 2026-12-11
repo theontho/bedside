@@ -32,6 +32,23 @@ impl Kind {
     }
 }
 
+/// Tokens by the kinds a token rate can count: input (fresh input and
+/// cache writes), cached input (cache reads), output.
+pub type Tk = [u64; 3];
+
+/// Tokens of `t` that a rate counts: `skip` is the `g` request's flags,
+/// whose `proto::AGENTS_SKIP_*` bits leave a kind out.
+pub fn counted(t: &Tk, skip: u8) -> u64 {
+    use crate::proto::{AGENTS_SKIP_CACHED, AGENTS_SKIP_INPUT, AGENTS_SKIP_OUTPUT};
+    [(AGENTS_SKIP_INPUT, t[0]), (AGENTS_SKIP_CACHED, t[1]), (AGENTS_SKIP_OUTPUT, t[2])].iter().filter(|(b, _)| skip & b == 0).map(|(_, v)| v).sum()
+}
+
+pub fn tk_add(a: &mut Tk, b: &Tk) {
+    for (x, y) in a.iter_mut().zip(b) {
+        *x += y;
+    }
+}
+
 /// Token counts of one model response (or a sum of them). `inp` excludes
 /// cached input; `out` includes reasoning, and `reason` is that part.
 #[derive(Clone, Copy, Default, Debug, PartialEq)]
@@ -48,6 +65,10 @@ pub struct Usage {
 impl Usage {
     pub fn tokens(&self) -> u64 {
         self.inp + self.out + self.cache_r + self.cache_w
+    }
+    /// The three kinds a rate can count (`Tk`).
+    pub fn tk(&self) -> Tk {
+        [self.inp + self.cache_w, self.cache_r, self.out]
     }
     pub fn add(&mut self, o: &Usage) {
         self.inp += o.inp;
@@ -602,9 +623,6 @@ fn pi(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
 
 /// GitHub Copilot CLI: `~/.copilot/session-state/<session>/events.jsonl`.
 /// Copilot bills in premium requests, not dollars: no cost.
-/// GitHub's price of one Copilot AI credit.
-pub const COPILOT_USD_PER_CREDIT: f64 = 0.01;
-
 fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
     if !has(line, b"\"session.usage_record\"") && !has(line, b"\"session.start\"") && !has(line, b"\"session.model_change\"") {
         return;
@@ -629,17 +647,20 @@ fn copilot(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
             }
             let (cr, cw) = (num(u, &["cacheReadTokens"]), num(u, &["cacheWriteTokens"]));
             // inputTokens includes the cached and cache-written part
-            let us = Usage {
+            let mut us = Usage {
                 inp: num(u, &["inputTokens"]).saturating_sub(cr).saturating_sub(cw),
                 out: num(u, &["outputTokens"]),
                 cache_r: cr,
                 cache_w: cw,
                 reason: num(u, &["reasoningTokens"]),
                 // what the call cost in AI credits, in billionths
-                cost: at(u, &["copilotUsage", "totalNanoAiu"]).and_then(Value::as_f64).map(|n| n / 1e9 * COPILOT_USD_PER_CREDIT),
+                cost: at(u, &["copilotUsage", "totalNanoAiu"]).and_then(Value::as_f64).map(|n| n / 1e9 * prices::copilot_usd_per_credit()),
             };
             let ts = time_of(v.get("timestamp")).unwrap_or(0);
             let model = text(u, &["model"]).to_string();
+            if us.cost.is_none() {
+                us.cost = prices::estimate(&model, &us, 0, false);
+            }
             push(ctx, out, ts, &model, us);
         }
         _ => {}
@@ -664,7 +685,7 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         }
         ctx.seq = step;
     }
-    let us = Usage {
+    let mut us = Usage {
         inp: num(&v, &["input_tokens"]),
         out: num(&v, &["output_tokens"]),
         cache_r: num(&v, &["cache_read_tokens"]),
@@ -673,6 +694,7 @@ fn agy(line: &[u8], ctx: &mut Ctx, out: &mut Found) {
         cost: None,
     };
     let model = text(&v, &["model"]).to_string();
+    us.cost = prices::estimate(&model, &us, 0, false);
     let ts = time_of(v.get("created_at")).unwrap_or(0);
     push(ctx, out, ts, &model, us);
 }

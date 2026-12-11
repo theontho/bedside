@@ -223,7 +223,7 @@ pub struct Tracker {
     pub days: BTreeMap<DayKey, DayRow>,
     pub limits: Vec<(Kind, Limit)>,
     /// tokens per minute of the last hour, all kinds (minute, tokens)
-    spark: Vec<(i64, u64)>,
+    spark: Minutes,
     repos: HashMap<String, (String, String)>,
     /// `.git` lookups of the current pass or live request (see git_root_cached)
     git_dirs: GitDirs,
@@ -770,7 +770,7 @@ impl Tracker {
             if let Some(c) = self.capture.as_mut() {
                 c.push(backfill::Captured { kind, ts, u: ev.usage, file: i, sub });
             }
-            let tok = ev.usage.tokens();
+            let tok = ev.usage.tk();
             if ts >= self.start_t - 1 && ts > t - LIVE_LAG_SECS {
                 self.acc[kind as usize].add(&ev.usage);
                 let f = &mut self.files[i];
@@ -779,15 +779,15 @@ impl Tracker {
                     f.recent.drain(..128);
                 }
                 match self.spark.last_mut() {
-                    Some((m, v)) if *m == t / 60 => *v += tok,
+                    Some((m, v)) if *m == t / 60 => parse::tk_add(v, &tok),
                     _ => self.spark.push((t / 60, tok)),
                 }
             }
-            if tok > 0 && ts > t - 3600 {
+            if tok.iter().any(|&x| x > 0) && ts > t - 3600 {
                 let m = ts.div_euclid(60);
                 let sp = &mut self.files[i].spark;
                 if let Some((_, v)) = sp.iter_mut().find(|(x, _)| *x == m) {
-                    *v += tok;
+                    parse::tk_add(v, &tok);
                 } else {
                     sp.push((m, tok));
                 }
@@ -942,14 +942,17 @@ impl Tracker {
     /// table from that time. `details`: session ids, paths, branches and
     /// titles are included (the Unix socket, or `agent_details = "all"`).
     pub fn write_json(&mut self, out: &mut String, now: i64, since: i64, details: bool) {
-        self.write_json_with_jobs(out, now, since, details, &[], false);
+        self.write_json_with_jobs(out, now, since, details, &[], 0);
     }
 
     /// Same as `write_json`, linking live `agent-coord` jobs onto the sessions
     /// that own them (process tree descent, worktree/agent name, or repo).
-    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink], periods: bool) {
+    /// `flags`: the `g` request's (`proto::AGENTS_PERIODS`, `AGENTS_SKIP_*`).
+    pub fn write_json_with_jobs(&mut self, out: &mut String, now: i64, since: i64, details: bool, jobs: &[crate::jobs::JobLink], flags: u8) {
+        let periods = flags & crate::proto::AGENTS_PERIODS != 0;
+        let skip = flags & crate::proto::AGENTS_SKIP;
         self.refresh_procs();
-        let mut live = self.live(now);
+        let mut live = self.live(now, skip);
         attach_jobs(&mut live, &self.procs, jobs);
         out.push_str("{\"t\":");
         let _ = write!(out, "{now},\"details\":{details},\"kinds\":[");
@@ -997,7 +1000,7 @@ impl Tracker {
             if m > m0 {
                 out.push(',');
             }
-            let v = self.spark.iter().find(|(x, _)| *x == m).map_or(0, |(_, v)| *v);
+            let v = self.spark.iter().find(|(x, _)| *x == m).map_or(0, |(_, v)| parse::counted(v, skip));
             let _ = write!(out, "{v}");
         }
         out.push_str("],\"days\":");
@@ -1031,7 +1034,7 @@ impl Tracker {
             return Vec::new();
         }
         self.refresh_procs();
-        let live = self.live(now);
+        let live = self.live(now, 0);
         let mut out = Vec::new();
         for j in jobs {
             if let Some(si) = best_session_for_job(&live, &self.procs, j) {
@@ -1070,7 +1073,8 @@ impl Tracker {
     /// Sessions to show: every running agent process (matched to the most
     /// recent session log of its kind and working directory), and every
     /// session whose log was written in the last 15 minutes.
-    fn live(&mut self, now: i64) -> Vec<Live> {
+    /// `skip`: the kinds of token the rates leave out (`proto::AGENTS_SKIP_*`).
+    fn live(&mut self, now: i64, skip: u8) -> Vec<Live> {
         self.git_dirs.clear();
         // group logs by session (a Claude subagent log joins its parent)
         let m0 = now / 60 - 59;
@@ -1084,10 +1088,10 @@ impl Tracker {
             if f.ctx.first_ts > 0 && (e.start == 0 || f.ctx.first_ts < e.start) {
                 e.start = f.ctx.first_ts;
             }
-            e.tok_min += f.recent.iter().filter(|(ts, _)| *ts > now - 60).map(|(_, v)| *v).sum::<u64>();
-            for &(m, v) in &f.spark {
-                if m >= m0 && m < m0 + 60 {
-                    e.spark[(m - m0) as usize] += v;
+            e.tok_min += f.recent.iter().filter(|(ts, _)| *ts > now - 60).map(|(_, v)| parse::counted(v, skip)).sum::<u64>();
+            for (m, v) in &f.spark {
+                if *m >= m0 && *m < m0 + 60 {
+                    e.spark[(m - m0) as usize] += parse::counted(v, skip);
                 }
             }
             if !f.ctx.sub && f.mtime >= e.main_mtime {
@@ -1107,6 +1111,9 @@ impl Tracker {
             }
             if f.ctx.sub {
                 e.subs += 1;
+                if f.mtime >= now - WORKING_SECS || (f.ctx.turn_open && f.mtime >= now - OPEN_SECS) {
+                    e.subs_active += 1;
+                }
             }
         }
         let mut out: Vec<Live> = Vec::new();
@@ -1171,7 +1178,9 @@ impl Tracker {
             let busy = l.cpu.is_some_and(|c| c > 5.0);
             // a running agent whose turn is open is working while its log is
             // quiet (a long generation or tool run), for up to OPEN_SECS
-            let open = l.pid > 0 && l.open && l.last >= now - OPEN_SECS;
+            // so is one whose subagents work (background ones, after its
+            // own turn ended)
+            let open = l.pid > 0 && ((l.open && l.last >= now - OPEN_SECS) || l.subs_active > 0);
             l.state = if l.last >= now - WORKING_SECS || (l.pid > 0 && busy) || open {
                 "working"
             } else if l.pid > 0 {
@@ -1361,6 +1370,9 @@ struct Live {
     /// each non-alphanumeric character as '-')
     launch: String,
     subs: u32,
+    /// subagents working now: written in the last WORKING_SECS, or in a
+    /// turn (a long generation or tool run) that has not ended
+    subs_active: u32,
     cpu: Option<f64>,
     rss: Option<u64>,
     nprocs: u32,
@@ -1392,6 +1404,7 @@ impl Default for Live {
             open: false,
             launch: String::new(),
             subs: 0,
+            subs_active: 0,
             cpu: None,
             rss: None,
             nprocs: 0,
@@ -1478,7 +1491,11 @@ impl Live {
                 q(&self.title)
             );
         }
-        let _ = write!(o, ",\"start\":{},\"last\":{},\"subagents\":{},\"procs\":{},\"cpu\":", self.start, self.last, self.subs, self.nprocs);
+        let _ = write!(
+            o,
+            ",\"start\":{},\"last\":{},\"subagents\":{},\"subs_active\":{},\"procs\":{},\"cpu\":",
+            self.start, self.last, self.subs, self.subs_active, self.nprocs
+        );
         match self.cpu {
             Some(c) => {
                 let _ = write!(o, "{:.1}", c);
@@ -1567,7 +1584,7 @@ pub struct State {
     /// `S` lines: a log's per-minute tokens and start hash
     pub minutes: Vec<(PathBuf, u64, Minutes)>,
     /// `P` line: the host's per-minute tokens
-    pub spark: Vec<(i64, u64)>,
+    pub spark: Minutes,
 }
 
 /// `K` lines: response key hashes by UTC day.
@@ -1590,20 +1607,29 @@ fn write_seen(s: &mut String, keys: &[(u64, i64)]) {
 }
 
 /// Per-minute token totals: (Unix minute, tokens).
-pub type Minutes = Vec<(i64, u64)>;
+pub type Minutes = Vec<(i64, parse::Tk)>;
 
-/// "minute:tokens,..." (an `S` or `P` line's list).
-fn write_minutes(s: &mut String, v: &[(i64, u64)]) {
+/// "minute:input/cached/output,..." (an `S` or `P` line's list).
+fn write_minutes(s: &mut String, v: &[(i64, parse::Tk)]) {
     for (i, (m, t)) in v.iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
-        let _ = write!(s, "{m}:{t}");
+        let _ = write!(s, "{m}:{}/{}/{}", t[0], t[1], t[2]);
     }
 }
 
-fn read_minutes(s: &str) -> Vec<(i64, u64)> {
-    s.split(',').filter_map(|e| e.split_once(':')).filter_map(|(m, t)| Some((m.parse().ok()?, t.parse().ok()?))).collect()
+/// An older version's "minute:tokens" (not split by kind) is dropped: the
+/// graphs of the hour before the upgrade start empty.
+fn read_minutes(s: &str) -> Minutes {
+    s.split(',')
+        .filter_map(|e| e.split_once(':'))
+        .filter_map(|(m, t)| {
+            let mut p = t.split('/').map(|x| x.parse::<u64>().ok());
+            let v = [p.next()??, p.next()??, p.next()??];
+            Some((m.parse().ok()?, v))
+        })
+        .collect()
 }
 
 fn unq(s: &str) -> Option<String> {

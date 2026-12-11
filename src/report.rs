@@ -1186,7 +1186,7 @@ fn job_row(o: &mut String, r: &JobRow, price: Option<f64>, cur: &str) {
         if r.vram_peak > 0.0 { sys::human_bytes(r.vram_peak) } else { "-".into() },
         r.gpu_s / 3600.0,
         format!("{:.1}Wh", r.wh),
-        price.map_or("-".into(), |p| format!("{cur}{:.2}", r.wh / 1000.0 * p)),
+        price.map_or("-".into(), |p| format!("{cur}{:.4}", r.wh / 1000.0 * p)),
         if r.live > 0 { "  (running)" } else { "" }
     );
 }

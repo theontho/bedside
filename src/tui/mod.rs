@@ -405,7 +405,17 @@ impl Tracks {
         }
         let mut out = vec![0.0f32; n];
         let mut any = false;
-        for suf in ["in", "out", "cache_r", "cache_w"] {
+        // the token kinds the rates count (`i` in the agents view)
+        let skip = btheme::opts().rate_skip;
+        for (suf, bit) in [
+            ("in", proto::AGENTS_SKIP_INPUT),
+            ("cache_w", proto::AGENTS_SKIP_INPUT),
+            ("out", proto::AGENTS_SKIP_OUTPUT),
+            ("cache_r", proto::AGENTS_SKIP_CACHED),
+        ] {
+            if skip & bit != 0 {
+                continue;
+            }
             let key = match kind {
                 Some(k) => sf!(40, "tok.{k}.{suf}"),
                 None => sf!(40, "tok.{suf}"),
@@ -1902,6 +1912,10 @@ impl<'c> State<'c> {
                 btheme::set_follow(!btheme::following());
                 self.sync_btop_opts();
             }
+            15 => {
+                btheme::update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
+                self.agents.last_req_ns = 0;
+            }
             _ => return,
         }
         self.persist_btop_opts();
@@ -2066,6 +2080,19 @@ impl<'c> State<'c> {
             }
             if self.show_menu && matches!(k, b'f' | b'F' | b'\t' | b'j' | b'J' | b'a' | b'A' | b'b' | b'B' | b'?' | b'L') {
                 self.show_menu = false;
+            }
+            // i: which token kinds the agents' rates count (saved like the
+            // other options; asked for again at once)
+            if self.show_agents && k == b'i' {
+                btheme::update_opts(|o| o.rate_skip = btheme::next_rate_skip(o.rate_skip));
+                self.persist_btop_opts();
+                self.agents.last_req_ns = 0;
+                if let Some(f) = self.fleet.as_mut() {
+                    f.ask_sub_now();
+                }
+                self.set_status(format_args!("tokens/min counts: {}", btheme::rate_kinds(btheme::opts().rate_skip).replace(',', ", ")));
+                changed = true;
+                continue;
             }
             // process box interactive keys (only while shown and not in overlay)
             if self.show_agents && !self.show_fleet && self.agents.on_key(k) {
@@ -2970,7 +2997,13 @@ fn right_width(w: usize) -> usize {
 
 impl State<'_> {
     fn draw(&mut self, s: &mut Screen) {
-        self.draw_view(s);
+        // `?` over whichever view is shown (not over the touch menu, nor a
+        // window too small for any view)
+        if self.draw_view(s) && self.show_help {
+            let mut hits = std::mem::take(&mut self.hits);
+            btop::draw_help_overlay(self, s, &mut hits);
+            self.hits = hits;
+        }
         // after every overlay, dock and menu: no cell keeps the terminal's
         // own colours while the theme paints the rest (classic draws plain)
         if self.style == ViewStyle::Btop || self.show_fleet || self.show_menu {
@@ -2978,7 +3011,9 @@ impl State<'_> {
         }
     }
 
-    fn draw_view(&mut self, s: &mut Screen) {
+    /// Draw the view; false when the window is too small for it or the
+    /// touch menu is shown (nothing to put the help over).
+    fn draw_view(&mut self, s: &mut Screen) -> bool {
         s.clear();
         self.scr_w = s.w;
         self.scr_h = s.h;
@@ -2994,11 +3029,11 @@ impl State<'_> {
         let tiny = if self.style == ViewStyle::Btop && !self.show_jobs && !self.show_agents { s.w < 16 || s.h < 2 } else { s.w < 20 || s.h < 5 };
         if tiny {
             s.text(0, 0, "bedside: too small", Style::DIM, s.w);
-            return;
+            return false;
         }
         if self.show_menu {
             btop::draw_touch_menu(self, s);
-            return;
+            return false;
         }
         if self.show_fleet
             && (self.show_agents || self.show_jobs)
@@ -3007,7 +3042,7 @@ impl State<'_> {
             // every host's agents or jobs
             fleet::draw_sub(f, s);
             subview_back(s, if self.show_agents { b'a' } else { b'j' }, &mut self.hits);
-            return;
+            return true;
         }
         if self.show_fleet
             && let Some(f) = self.fleet.as_mut()
@@ -3016,13 +3051,13 @@ impl State<'_> {
             if s.w < btop::BARE_BELOW && s.h >= 16 {
                 btop::draw_subview_dock(s, "f", "HOST", b'f', &mut self.hits);
             }
-            return;
+            return true;
         }
         if self.show_agents || self.show_jobs {
             if let Some(lm) = self.loading_msg().filter(|_| self.connecting) {
                 s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
                 s.text(0, 2, &lm, Style::DIM, s.w);
-                return;
+                return true;
             }
             let back = if self.show_agents {
                 // the daemon answers `g` when its info has `agents=`
@@ -3045,23 +3080,18 @@ impl State<'_> {
                 b'j'
             };
             subview_back(s, back, &mut self.hits);
-            return;
+            return true;
         }
         if self.style == ViewStyle::Btop && btop::fits(s.w, s.h) {
             btop::draw(self, s);
-            if self.show_help {
-                let mut hits = std::mem::take(&mut self.hits);
-                btop::draw_help_overlay(self, s, &mut hits);
-                self.hits = hits;
-            }
-            return;
+            return true;
         }
         if let Some(lm) = self.loading_msg() {
             // classic has no frames to keep: host line, message, footer
             s.text(0, 0, &self.host_name(), Style::BOLD, s.w);
             s.text(s.w.saturating_sub(ulen(&lm)) / 2, s.h / 2, &lm, Style::DIM, s.w);
             self.footer(s, s.h - 1, s.w);
-            return;
+            return true;
         }
         let (cols, rows) = (s.w, s.h);
         let two = cols >= 84;
@@ -3114,11 +3144,7 @@ impl State<'_> {
             }
             self.footer(s, bottom, cols);
         }
-        if self.show_help {
-            let mut hits = std::mem::take(&mut self.hits);
-            btop::draw_help_overlay(self, s, &mut hits);
-            self.hits = hits;
-        }
+        true
     }
 
     fn header(&self, s: &mut Screen, d: Derived, w: usize) {
