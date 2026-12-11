@@ -1059,6 +1059,10 @@ pub(crate) struct State<'c> {
     /// The current host refused our token (or wants one we do not have):
     /// shown instead of "loading", not retried until `r` or a host switch.
     auth_err: Option<String>,
+    /// How long the history fill-in may take (PREFILL_NS; short in tests).
+    prefill_ns: u64,
+    /// Live samples shown so far (`--dump` waits for two).
+    live_n: u32,
     /// an escape sequence cut at the end of a read, and when a lone ESC
     /// at the end of a read was held back
     key_pend: Vec<u8>,
@@ -1186,6 +1190,8 @@ impl<'c> State<'c> {
             show_fleet: false,
             want_connect: false,
             auth_err: None,
+            prefill_ns: PREFILL_NS,
+            live_n: 0,
             key_pend: Vec::with_capacity(input::KEY_PEND_MAX),
             key_pend_ns: 0,
             bg_known: false,
@@ -1396,7 +1402,7 @@ impl<'c> State<'c> {
                 self.connected(cn, retry);
                 self.start_prefill(since);
                 // without a terminal nothing else runs meanwhile: wait for it
-                let until = sys::mono_ns() + PREFILL_NS;
+                let until = sys::mono_ns() + self.prefill_ns;
                 while self.prefill.is_some() && sys::mono_ns() < until {
                     let Some(cn) = self.conn.as_mut() else { break };
                     match cn.fill(100) {
@@ -1455,6 +1461,7 @@ impl<'c> State<'c> {
         }
         self.have_data = true;
         self.last_t = l.sample.t;
+        self.live_n += 1;
         self.push_hist();
         self.local_panels();
     }
@@ -1658,6 +1665,7 @@ impl<'c> State<'c> {
         if let Ok(t) = self.dir.on_live(p) {
             self.last_t = t;
             self.have_data = true;
+            self.live_n += 1;
             self.cached_at = 0;
             if self.await_live {
                 self.await_live = false;
@@ -4035,7 +4043,7 @@ impl App<'_> {
             if self.finish_connect() {
                 dirty = true;
             }
-            if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > PREFILL_NS) {
+            if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > self.st.prefill_ns) {
                 self.st.end_prefill();
                 dirty = true;
             }
@@ -4150,13 +4158,18 @@ impl App<'_> {
                 }
             }
         } else {
+            let n0 = st.live_n;
             st.connect_host();
-            // gather ~2 samples
+            // gather 2 samples, at most 2.5 s; the jobs and agents views
+            // take the whole time (their answers and totals come later)
             let until = sys::mono_ns() + 2_500_000_000;
-            while sys::mono_ns() < until {
+            let lists = st.show_jobs || st.show_agents;
+            while sys::mono_ns() < until && !(st.live_n - n0 >= 2 && !lists) {
                 if st.local.is_some() {
                     st.local_sample();
-                    std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
+                    if st.live_n - n0 < 2 || lists {
+                        std::thread::sleep(std::time::Duration::from_secs(st.interval_s as u64));
+                    }
                 } else if let Some(cn) = st.conn.as_mut() {
                     if st.show_jobs {
                         st.jobs.maybe_request(cn, st.info.get("job_groups") == Some("1"));
@@ -4164,10 +4177,14 @@ impl App<'_> {
                     if st.show_agents {
                         st.agents.maybe_request(cn);
                     }
-                    let _ = cn.fill(200);
+                    let gone = matches!(cn.fill(200), Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt));
                     st.drain_frames();
+                    if gone {
+                        break;
+                    }
                 } else {
-                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    // auth failed or no connection: nothing more comes
+                    break;
                 }
             }
         }

@@ -3877,6 +3877,7 @@ pub(crate) mod tests {
 
     pub(crate) fn fake_state(cfg: &Config, mac: bool) -> State<'_> {
         let mut st = State::new(cfg);
+        st.prefill_ns = 100_000_000;
         st.hosts.push(Host { name: "local".into(), addr: "/nonexistent".into(), token: String::new() });
         let ncores = if mac { 10 } else { 12 };
         let fixed = [
