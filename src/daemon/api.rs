@@ -299,7 +299,7 @@ impl Daemon<'_> {
 mod tests {
     use super::*;
     use crate::codec::Put;
-    use crate::daemon::conn::{AUTH_DEADLINE_NS, Client, MAX_CLIENTS, PREAUTH_REQ, add_client, sweep_idle};
+    use crate::daemon::conn::{AUTH_DEADLINE_NS, Client, MAX_CLIENTS, MAX_PENDING_PER_SOURCE, PREAUTH_REQ, add_client, add_peer, sweep_idle};
     use crate::daemon::tests::*;
     use crate::sys::AsRawFd;
     use std::io::{Read, Write};
@@ -454,6 +454,10 @@ mod tests {
         assert_eq!(check_query(5, 5, 1, &names), Err("BadRange"));
         assert_eq!(check_query(0, 200_001, 1, &names), Err("BadRange"));
         assert!(check_query(0, 200_000, 1, &names[..1]).is_ok());
+        // the limit is on the rounded-up bucket count the answer holds
+        assert!(check_query(0, 400_000, 2, &names[..1]).is_ok());
+        assert_eq!(check_query(0, 400_001, 2, &names[..1]), Err("BadRange"));
+        assert_eq!(crate::store::QueryResult::new(&["cpu"], 0, 400_001, 2, "raw").nb as u64, proto::MAX_BUCKETS + 1);
         let many = ["x"; 80];
         assert_eq!(check_query(0, 200_000, 1, &many), Err("TooLarge"));
         assert!(check_query(0, 3600, 1, &many).is_ok());
@@ -675,6 +679,189 @@ mod tests {
         assert!(Daemon::new(&cfg).is_err());
         cfg.auth = "off".into();
         assert_eq!(auth_setup(&cfg).unwrap().0, Mode::Off);
+    }
+
+    /// Regression: a host that connected in a loop and never authenticated
+    /// evicted every other client's pending handshake (the oldest pending
+    /// connection makes room), so over a link slower than its loop nobody
+    /// could authenticate (measured: 0 of 10 with a 200 ms handshake against
+    /// ~1000 connects/s). Now it only replaces its own connections.
+    #[test]
+    fn one_source_cannot_push_other_handshakes_out() {
+        let (_root, cfg) = auth_daemon("dauthflood", "required");
+        let mut d = test_daemon(&cfg);
+        let mode = d.mode;
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let (mut legit, b) = pair_stream();
+        add_peer(&mut d.clients, b, true, ip("100.64.0.60"), mode, 1).unwrap();
+        // an authenticated client that is idle
+        let (_idle, b) = pair_stream();
+        add_peer(&mut d.clients, b, true, ip("100.64.0.61"), mode, 2).unwrap();
+        d.clients[1].gate = Gate::Open;
+        for k in 0..500u64 {
+            // the far ends close at once; the daemon's side stays pending
+            let (_far, b) = pair_stream();
+            add_peer(&mut d.clients, b, true, ip("100.64.0.66"), mode, 10 + k).unwrap();
+            // a whole IPv6 /64 is one source
+            let (_far, b) = pair_stream();
+            add_peer(&mut d.clients, b, true, ip(&format!("fd7a:115c:a1e0:7::{k:x}")), mode, 10 + k).unwrap();
+        }
+        d.clients.retain(|c| !c.dead);
+        let from = |s: &str| d.clients.iter().filter(|c| c.peer.map(auth::source_key) == ip(s).map(auth::source_key)).count();
+        assert_eq!(from("100.64.0.66"), MAX_PENDING_PER_SOURCE);
+        assert_eq!(from("fd7a:115c:a1e0:7::1"), MAX_PENDING_PER_SOURCE);
+        assert!(d.clients[1].gate == Gate::Open && d.clients[1].born_ns == 2, "the authenticated client stays");
+        // the first client still finishes its handshake
+        assert_eq!(d.clients[0].born_ns, 1);
+        let (_, n) = hello(&mut d, 0, &mut legit);
+        let (ty, _) = roundtrip(&mut d, 0, &mut legit, &response("laptop", &auth::mac(&SECRET, &n.unwrap())));
+        assert_eq!(ty, auth::resp::OK);
+        // auth off, or the Unix socket: no pending clients, no per-source limit
+        let mut clients = Vec::new();
+        for k in 0..20 {
+            let (_far, b) = pair_stream();
+            add_peer(&mut clients, b, true, ip("100.64.0.66"), Mode::Off, k).unwrap();
+        }
+        assert_eq!(clients.len(), 20);
+    }
+
+    /// Regression (review of #109): with 57 authenticated subscribers, an
+    /// older legitimate handshake and six pending connections from one
+    /// attacker filled the 64 slots; the attacker's seventh was within its
+    /// per-source quota, so the oldest pending connection, the legitimate
+    /// one, made room. Now the attacker's own oldest does, and a newcomer
+    /// from a third source takes room from the source holding the most.
+    #[test]
+    fn a_full_table_takes_room_from_the_flooding_source_not_a_handshake() {
+        let (_root, cfg) = auth_daemon("dauthfull", "required");
+        let mut d = test_daemon(&cfg);
+        let mode = d.mode;
+        let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
+        let key = |s: &str| ip(s).map(auth::source_key);
+        let mut far = Vec::new();
+        for k in 0..57u64 {
+            let (a, b) = pair_stream();
+            far.push(a);
+            add_peer(&mut d.clients, b, true, ip(&format!("100.64.1.{k}")), mode, k).unwrap();
+            let c = d.clients.last_mut().unwrap();
+            c.gate = Gate::Open;
+            c.subscribed = true;
+        }
+        let (mut legit, b) = pair_stream();
+        add_peer(&mut d.clients, b, true, ip("100.64.0.60"), mode, 100).unwrap();
+        for k in 0..7u64 {
+            let (a, b) = pair_stream();
+            far.push(a);
+            add_peer(&mut d.clients, b, true, ip("100.64.0.66"), mode, 200 + k).unwrap();
+            assert!(d.clients.len() <= MAX_CLIENTS);
+        }
+        let from = |d: &Daemon, s: &str| d.clients.iter().filter(|c| c.peer.map(auth::source_key) == key(s)).count();
+        assert_eq!(d.clients.len(), MAX_CLIENTS);
+        assert_eq!(from(&d, "100.64.0.60"), 1, "the legitimate handshake stays");
+        assert_eq!(from(&d, "100.64.0.66"), 6);
+        assert!(d.clients.iter().all(|c| c.born_ns != 200), "the attacker's oldest made room");
+        // a newcomer from a third source: room comes from the attacker (6) not the legit client (1)
+        let (_c, b) = pair_stream();
+        add_peer(&mut d.clients, b, true, ip("100.64.0.70"), mode, 300).unwrap();
+        assert_eq!((from(&d, "100.64.0.60"), from(&d, "100.64.0.66"), from(&d, "100.64.0.70")), (1, 5, 1));
+        // and the legitimate client still finishes its handshake
+        let i = d.clients.iter().position(|c| c.born_ns == 100).unwrap();
+        let (_, n) = hello(&mut d, i, &mut legit);
+        let (ty, _) = roundtrip(&mut d, i, &mut legit, &response("laptop", &auth::mac(&SECRET, &n.unwrap())));
+        assert_eq!(ty, auth::resp::OK);
+    }
+
+    /// Regression (review of #109): a client being closed after an error
+    /// frame had all its further input drained in one loop, so one that kept
+    /// streaming held the daemon. The drain now takes a bounded turn, and
+    /// the linger deadline ends the connection.
+    #[test]
+    fn a_rejected_client_that_keeps_sending_does_not_hold_the_loop() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let (_root, cfg) = auth_daemon("dauthstream", "required");
+        let mut d = test_daemon(&cfg);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (srv, _) = l.accept().unwrap();
+        srv.set_nonblocking(true).unwrap();
+        // room for a few MiB of unread input, so one turn's bound shows
+        #[cfg(unix)]
+        let fd = {
+            let fd = srv.as_raw_fd();
+            let n: libc::c_int = 4 << 20;
+            // SAFETY: fd is a valid socket; n is a c_int option value.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&n as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            fd
+        };
+        #[cfg(unix)]
+        let unread = move || {
+            let mut n: libc::c_int = 0;
+            // SAFETY: FIONREAD writes a c_int.
+            unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) };
+            n as usize
+        };
+        let mut cl = Client::new(proto::Stream::Tcp(srv), true, sys::mono_ns());
+        cl.peer = Some("100.64.0.80".parse().unwrap());
+        cl.admit(d.mode);
+        d.clients.push(cl);
+        // a request before authenticating: E AuthRequired, then closing
+        (&c).write_all(&frame(req::INFO, b"")).unwrap();
+        for _ in 0..200 {
+            d.read_client(0);
+            if d.clients[0].closing {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(d.clients[0].closing);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let s1 = stop.clone();
+        let w = c.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let junk = vec![0x41u8; 1 << 16];
+            let t = std::time::Instant::now();
+            while !s1.load(Relaxed) && t.elapsed().as_secs() < 3 {
+                if (&w).write_all(&junk).is_err() {
+                    break;
+                }
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // one turn reads at most READS_PER_TURN x 16 KiB of what is waiting
+        #[cfg(unix)]
+        {
+            let before = unread();
+            d.read_client(0);
+            let after = unread();
+            if before > 2 << 20 {
+                assert!(after > 0, "one turn drained all {before} bytes waiting");
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let (mut turns, mut longest) = (0, std::time::Duration::ZERO);
+        while t0.elapsed().as_millis() < 500 && !d.clients[0].dead {
+            let t = std::time::Instant::now();
+            d.read_client(0);
+            longest = longest.max(t.elapsed());
+            turns += 1;
+        }
+        // past the linger deadline the sweep ends it
+        let at = d.clients[0].close_at_ns;
+        sweep_idle(&mut d.clients, at);
+        assert!(d.clients[0].dead);
+        stop.store(true, Relaxed);
+        d.clients.clear();
+        drop(c);
+        writer.join().unwrap();
+        assert!(turns > 10 && longest.as_millis() < 200, "{turns} turns, the longest {longest:?}");
     }
 
     /// A handshake that never finishes does not hold a slot.

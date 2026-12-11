@@ -793,7 +793,7 @@ On the host running the daemon (here `nas`), for a client called `laptop`:
 bedside token add laptop       # appends to ~/.config/bedside/tokens (mode 0600)
                               # and prints "laptop <64 hex digits>" once
 bedside token list             # names and fingerprints, never the secrets
-bedside token revoke laptop    # takes effect at once, also for open connections
+bedside token revoke laptop    # new connections at once, open ones within a minute
 ```
 
 On the client, save the printed line in a file only you can read and name
@@ -828,6 +828,48 @@ a warning when TCP listeners are configured) when it does not. Any other
 value, including the former `"optional"`, stops the daemon with a config
 error. A TCP request sent before authenticating gets `AuthRequired` and the
 connection closes.
+
+### Security / exposure
+
+What the TCP API protects, and what it does not:
+
+- **Who may read.** With tokens (`auth = required`), only clients holding a
+  token in the daemon's tokens file get past the handshake. Each token is
+  256 random bits, checked by HMAC-SHA256 challenge-response in constant
+  time, with a fresh nonce per connection, so it is never sent and a
+  captured answer cannot be replayed. Revoke a token with `bedside token
+  revoke NAME`; to rotate one, revoke it and add a new one. Tokens do not
+  expire.
+- **What it does not protect.** The traffic is neither encrypted nor
+  integrity-protected, and the client does not authenticate the daemon.
+  Anyone on the path can read the metrics, process names, jobs and agent
+  totals that go by, and an active attacker can pose as a daemon or take
+  over a connection after its handshake. Tokens keep strangers on a
+  trusted network out; they do not make an untrusted network safe.
+- **Safe setups.** Listen on a private, encrypted network: a Tailscale or
+  WireGuard address, or `127.0.0.1` behind an SSH tunnel. Simpler still,
+  skip TCP and use `ssh HOST bedside connect --stdio` (see
+  [Over SSH](#over-ssh)), which SSH authenticates and encrypts. On a
+  trusted LAN, `listen` on the LAN address with tokens is reasonable.
+  Never expose the port to the internet, and do not run `auth = off` on
+  anything but loopback or a network where every host may read
+  everything.
+- **Before authenticating** a TCP client may only ask for a challenge
+  (1 KiB frames, 10 s to finish); anything else closes the connection.
+  64 connections are served at once; one address (or IPv6 /64) holds at
+  most 8 unauthenticated ones, failed attempts are rate-limited per
+  address, and idle connections close after 30 s. Many addresses together
+  can still keep new clients from connecting; an authenticated client is
+  trusted not to flood the daemon with expensive queries.
+- **What it serves.** The API is read-only: no request names a file or
+  writes data; `reload` re-reads the daemon's own config file and is
+  refused over TCP. Command lines and agent session details go to TCP
+  clients only if `proc_args` / `agent_details` say `all`.
+- **The local socket** is mode 0600 in a directory created mode 0700, and the daemon
+  also checks that each connecting process runs as its own user (or
+  root); on Windows the pipe admits only its user and SYSTEM and refuses
+  other machines. Anyone who can run as your user can read everything,
+  as with any of your files.
 
 ## Storage
 

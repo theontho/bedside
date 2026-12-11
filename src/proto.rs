@@ -269,6 +269,11 @@ pub fn decode_result(payload: &[u8]) -> Result<RFrame, Corrupt> {
     let start = r.i64le()?;
     let step = r.u32le()?;
     let nb = r.u32le()?;
+    // no series means no bytes to check `nb` against, and clients loop over
+    // 0..nb: a daemon never sends more than a query may ask for
+    if nb as u64 > MAX_BUCKETS {
+        return Err(Corrupt);
+    }
     let tier = read_str16(&mut r)?.to_string();
     let ns = r.u16le()?;
     let mut series = Vec::with_capacity(ns as usize);
@@ -528,10 +533,12 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
     }
     let span = (stop - start) as u64;
     let step = step.max(1) as u64;
-    if span / step > MAX_BUCKETS {
+    // the answer holds the rounded-up count (QueryResult::new), and clients
+    // refuse an answer of more than MAX_BUCKETS
+    let nb = span.div_ceil(step);
+    if nb > MAX_BUCKETS {
         return Err("BadRange");
     }
-    let nb = span.div_ceil(step);
     // 'R' frame: type, start, step, nb, tier, count, then per series its
     // name, scale and 16 bytes per bucket
     let mut size: u64 = 1 + 8 + 4 + 4 + 2 + 3 + 2;
@@ -679,7 +686,10 @@ impl Conn {
         Ok(self.poll_frame_ref()?.map(|(ty, p)| (ty, p.to_vec())))
     }
 
-    /// Read more bytes (wait up to timeout_ms). Ok(false) at EOF.
+    /// Read more bytes (wait up to timeout_ms). Ok(false) at EOF; Corrupt
+    /// when the next frame claims a length over `MAX_FRAME` (the callers'
+    /// drain loops stop at the first frame they cannot take, so without this
+    /// a peer could make the buffer grow for as long as it keeps sending).
     pub fn fill(&mut self, timeout_ms: i32) -> Result<bool, ConnError> {
         if self.start > 0 {
             if self.start == self.inbuf.len() {
@@ -689,6 +699,7 @@ impl Conn {
             }
             self.start = 0;
         }
+        frame_size(&self.inbuf, MAX_FRAME as usize)?;
         if !wait_readable(self.fd(), timeout_ms)? {
             return Err(ConnError::Timeout);
         }
@@ -696,6 +707,7 @@ impl Conn {
             Ok(0) => Ok(false),
             Ok(k) => {
                 self.inbuf.extend_from_slice(&self.read_buf[..k]);
+                frame_size(&self.inbuf, MAX_FRAME as usize)?;
                 Ok(true)
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted || e.kind() == io::ErrorKind::WouldBlock => Ok(true),
@@ -870,6 +882,72 @@ mod tests {
         assert!(ok.series.iter().all(|s| s.b.len() == nb as usize && s.b.iter().all(|b| b.n == 0)));
     }
 
+    /// Regression: an `R` frame with no series and a bucket count of 4e9 (23
+    /// bytes from a hostile daemon) decoded, and the TUI's history fill and
+    /// the fleet's `on_result` then looped 4e9 times.
+    #[test]
+    fn result_frame_refuses_more_buckets_than_a_query_may_ask_for() {
+        let mut b = Vec::new();
+        b.i64le(0);
+        b.u32le(1);
+        b.u32le(u32::MAX);
+        str16(&mut b, "raw");
+        b.u16le(0);
+        assert!(decode_result(&b).is_err());
+        b[12..16].copy_from_slice(&(MAX_BUCKETS as u32 + 1).to_le_bytes());
+        assert!(decode_result(&b).is_err());
+        b[12..16].copy_from_slice(&(MAX_BUCKETS as u32).to_le_bytes());
+        assert_eq!(decode_result(&b).unwrap().nb as u64, MAX_BUCKETS);
+    }
+
+    /// Fuzz the answer decoders as the chunk fuzzers do: random and mutated
+    /// `R` and `C` payloads never panic, and whatever decodes is consistent
+    /// (every series holds `nb` buckets, `nb` within the query limit), so
+    /// clients may index and loop over it.
+    #[test]
+    fn fuzz_result_decoders() {
+        let mut res = QueryResult::new(&["cpu", "mem.used", "g"], 1000, 1300, 10, "raw");
+        for (i, v) in [(0, 5), (3, -9), (4, 1 << 20), (29, 7)] {
+            res.series[0].aggs[i].add_raw(v);
+            res.series[1].aggs[29 - i].add_raw(v);
+        }
+        let (mut r, mut c) = (Vec::new(), Vec::new());
+        encode_result(&mut r, &res);
+        encode_result_compact(&mut c, &res, None);
+        assert_eq!((r[4], c[4]), (resp::RESULT, resp::COMPACT));
+        let seeds = [r[5..].to_vec(), c[5..].to_vec()];
+        let mut rng = crate::codec::Rng(0xF1EE7);
+        let mut decoded = 0;
+        for i in 0..100_000u32 {
+            let base = &seeds[(i % 2) as usize];
+            let mut p = base.clone();
+            if rng.below(8) == 0 {
+                p = (0..rng.below(64)).map(|_| rng.next() as u8).collect();
+            } else {
+                for _ in 0..1 + rng.below(4) {
+                    let k = rng.below(p.len().max(1) as u64) as usize;
+                    match rng.below(5) {
+                        0 if k < p.len() => p[k] = rng.next() as u8,
+                        // bucket count and series count, the fields that size allocations
+                        1 if p.len() >= 16 => p[12 + rng.below(4) as usize] = rng.next() as u8,
+                        2 if p.len() >= 23 => p[21 + rng.below(2) as usize] = rng.next() as u8,
+                        3 => p.truncate(k),
+                        _ => p.insert(k.min(p.len()), rng.next() as u8),
+                    }
+                }
+            }
+            for ty in [resp::RESULT, resp::COMPACT] {
+                if let Ok(f) = decode_any(ty, &p) {
+                    decoded += 1;
+                    assert!(f.nb as u64 <= MAX_BUCKETS);
+                    assert!(f.series.iter().all(|s| s.b.len() == f.nb as usize));
+                    assert!(f.series.len() as u64 * f.nb as u64 <= MAX_FRAME as u64 / 16);
+                }
+            }
+        }
+        assert!(decoded > 1000, "the mutations should still decode sometimes ({decoded})");
+    }
+
     #[test]
     fn frame_sizes() {
         assert!(matches!(frame_size(&[3, 0, 0], 9), Ok(None)));
@@ -877,6 +955,49 @@ mod tests {
         assert!(matches!(frame_size(&[3, 0, 0, 0, 1, 2, 3, 4], 9), Ok(Some(7))));
         assert!(matches!(frame_size(&[0, 0, 0, 0], 9), Err(ConnError::Corrupt)));
         assert!(matches!(frame_size(&[10, 0, 0, 0], 9), Err(ConnError::Corrupt)));
+    }
+
+    /// Regression: a peer that announced a frame over `MAX_FRAME` and kept
+    /// sending made the TUI and fleet buffers grow without end (their drain
+    /// loops stop quietly at a frame they cannot take, and `fill` kept
+    /// appending). `fill` now reports Corrupt, which every caller treats as
+    /// a lost connection.
+    #[test]
+    fn fill_refuses_an_oversized_frame_instead_of_buffering_it() {
+        let (a, b) = LocalStream::pair().unwrap();
+        let mut cn = Conn::new(Stream::Local(b));
+        let mut peer = Stream::Local(a);
+        // good frames first, then a length past the limit and junk after it
+        let mut data = Vec::new();
+        simple(&mut data, resp::INFO);
+        simple(&mut data, resp::LIVE);
+        data.extend_from_slice(&(MAX_FRAME + 1).to_le_bytes());
+        data.extend_from_slice(&[0x55; 1000]);
+        peer.write_all(&data).unwrap();
+        // the good frames are delivered ...
+        let mut got = Vec::new();
+        loop {
+            match cn.fill(1000) {
+                Ok(true) => {}
+                Err(ConnError::Corrupt) => break,
+                other => panic!("{other:?}"),
+            }
+            while let Ok(Some((ty, _))) = cn.poll_frame() {
+                got.push(ty);
+            }
+        }
+        assert_eq!(got, [resp::INFO, resp::LIVE]);
+        // ... and every later fill refuses, without buffering what follows
+        peer.write_all(&[0x55; 2000]).unwrap();
+        for _ in 0..3 {
+            assert!(matches!(cn.fill(1000), Err(ConnError::Corrupt)));
+        }
+        assert!(cn.inbuf.len() < 4 + 1000 + 2000, "{} bytes buffered", cn.inbuf.len());
+        // a zero length too
+        let (a, b) = LocalStream::pair().unwrap();
+        let mut cn = Conn::new(Stream::Local(b));
+        Stream::Local(a).write_all(&[0, 0, 0, 0, 9]).unwrap();
+        assert!(matches!(cn.fill(1000), Err(ConnError::Corrupt)));
     }
 
     #[test]
