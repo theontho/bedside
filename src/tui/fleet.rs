@@ -111,8 +111,10 @@ pub struct FHost {
     /// reusable buffer for incoming frames (avoids per-frame Vec allocation)
     frame_buf: Vec<u8>,
     /// last agents (`g`) and jobs (`j`) answers, for the fleet sub-views
+    /// (the jobs answers are merged into `jobs_feed`, not kept raw)
     agents: SubAnswer,
     jobs: SubAnswer,
+    jobs_feed: super::jobsview::Feed,
 }
 
 impl FHost {
@@ -381,6 +383,7 @@ impl Fleet {
                 frame_buf: Vec::new(),
                 agents: SubAnswer::default(),
                 jobs: SubAnswer::default(),
+                jobs_feed: Default::default(),
             })
             .collect();
         Fleet {
@@ -635,6 +638,9 @@ impl Fleet {
                     self.sub_dirty = true;
                 }
             }
+            if h.jobs.at_ns == 0 && h.jobs_feed.have() {
+                h.jobs_feed = Default::default();
+            }
             // tracked: the daemon's info has `agents=` / `jobs=1`; only once
             // the handshake is done (see tick)
             let (tracked, a) = match sub {
@@ -654,7 +660,7 @@ impl Fleet {
                     proto::AGENTS_PERIODS | super::btheme::opts().rate_skip | if no_details { proto::AGENTS_NO_DETAILS } else { 0 },
                 );
             } else {
-                super::jobsview::encode_request(&mut b);
+                super::jobsview::encode_request(&mut b, h.jobs_feed.since(sys::now()));
             }
             let _ = cn.send(&b);
         }
@@ -684,22 +690,16 @@ impl Fleet {
         if !std::mem::take(&mut self.sub_dirty) {
             return;
         }
-        let agents = self.sub == Sub::Agents;
-        fn pick(h: &FHost, agents: bool) -> &SubAnswer {
-            if agents { &h.agents } else { &h.jobs }
-        }
-        let answers: Vec<(String, &[u8])> =
-            self.hosts.iter().filter(|h| !h.dup && !pick(h, agents).raw.is_empty()).map(|h| (h.label().into_owned(), pick(h, agents).raw.as_slice())).collect();
-        if agents {
+        if self.sub == Sub::Agents {
+            let answers: Vec<(String, &[u8])> =
+                self.hosts.iter().filter(|h| !h.dup && !h.agents.raw.is_empty()).map(|h| (h.label().into_owned(), h.agents.raw.as_slice())).collect();
             self.agents.set_fleet(&answers);
         } else {
-            let prices: Vec<(Option<f64>, String)> = self
-                .hosts
-                .iter()
-                .filter(|h| !h.dup && !pick(h, agents).raw.is_empty())
-                .map(|h| (h.info.num("price_per_kwh"), h.info.get("currency").unwrap_or("$").to_string()))
-                .collect();
-            self.jobs.set_fleet(&answers, &prices);
+            let shown = || self.hosts.iter().filter(|h| !h.dup && h.jobs_feed.have());
+            let feeds: Vec<(String, &super::jobsview::Feed)> = shown().map(|h| (h.label().into_owned(), &h.jobs_feed)).collect();
+            let prices: Vec<(Option<f64>, String)> =
+                shown().map(|h| (h.info.num("price_per_kwh"), h.info.get("currency").unwrap_or("$").to_string())).collect();
+            self.jobs.set_fleet(&feeds, &prices);
         }
     }
 
@@ -812,7 +812,10 @@ fn drain(h: &mut FHost) {
             resp::RESULT | resp::COMPACT => on_result(h, ty, &p),
             resp::PROCS => h.on_top(&p),
             resp::AGENTS => keep_answer(&mut h.agents, &p),
-            resp::JOBS => keep_answer(&mut h.jobs, &p),
+            resp::JOBS => {
+                h.jobs_feed.merge(&p, sys::now());
+                h.jobs.at_ns = sys::mono_ns().max(1);
+            }
             resp::INFO => {
                 h.info.set(&p);
                 if let Some(iv) = h.info.num("interval") {
@@ -1516,6 +1519,47 @@ mod tests {
         assert!(matches!(h.conn.as_mut().unwrap().fill(1000), Ok(true)));
         drain(h);
         assert_eq!(&*state_label(h).0, "live");
+    }
+
+    #[test]
+    fn fleet_jobs_asks_for_the_day_once_then_only_what_ended_since() {
+        use std::io::{Read, Write};
+        // the `since` of the jobs request the fleet sends now
+        fn ask(f: &mut Fleet, srv: &mut crate::sys::LocalStream) -> i64 {
+            f.hosts[0].jobs.req_ns = 0;
+            f.set_sub(Sub::Jobs);
+            let mut fr = [0u8; 13];
+            srv.read_exact(&mut fr).unwrap();
+            assert_eq!(fr[4], proto::req::JOBS);
+            i64::from_le_bytes(fr[5..].try_into().unwrap())
+        }
+        let mut f = Fleet::new(&hosts(&[("gpu-box", "127.0.0.1:1")]));
+        fake_host(&mut f, 0, b'g');
+        let (a, mut srv) = crate::sys::LocalStream::pair().unwrap();
+        srv.set_read_timeout(Some(std::time::Duration::from_millis(500))).unwrap();
+        let h = &mut f.hosts[0];
+        h.info.set(b"host=gpu-box\njobs=1\n");
+        h.conn = Some(Conn::new(Stream::Local(a)));
+        f.open = true;
+        let now = sys::now();
+        let s0 = ask(&mut f, &mut srv);
+        assert!((now - 86400..=now - 86400 + 5).contains(&s0), "the whole day first");
+        // the answer: one job ended 100 s ago
+        let end = now - 100;
+        let body = format!(r#"{{"live":[],"done":[{{"lease":"L3","unit":"u","start":{},"end":{end},"label":"lint"}}]}}"#, end - 50);
+        let mut fr = ((body.len() + 1) as u32).to_le_bytes().to_vec();
+        fr.push(resp::JOBS);
+        fr.extend_from_slice(body.as_bytes());
+        srv.write_all(&fr).unwrap();
+        let h = &mut f.hosts[0];
+        assert!(matches!(h.conn.as_mut().unwrap().fill(1000), Ok(true)));
+        drain(h);
+        assert!(h.jobs_feed.have());
+        assert_eq!(ask(&mut f, &mut srv), end - 120, "then only what ended since the newest end held");
+        f.sub_dirty = true;
+        f.rebuild_sub();
+        assert!(f.jobs.feed.have());
+        assert_eq!(f.jobs.feed.since(now), end - 120);
     }
 
     #[test]
