@@ -288,6 +288,17 @@ impl App<'_> {
         Ok(())
     }
 
+    /// Headless: the answers the fleet view shown asks for (the table's
+    /// running jobs, the period view's totals), at most 3 s. True when it
+    /// asked for any.
+    fn gather_fleet_shown(st: &mut State) -> bool {
+        let sub = st.fleet_sub();
+        let (o, privacy) = (*st.look.opts(), st.privacy);
+        let Some(f) = st.fleet.as_mut() else { return false };
+        f.gather_sub(sub, 3000, &o, privacy);
+        true
+    }
+
     /// Render one frame as text (tests and screenshots).
     fn dump(&mut self, spec: &str, ansi: bool, keys: Option<&[u8]>, scroll: usize) -> io::Result<()> {
         let (w, h) = dump_size(spec).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("bad --dump size '{spec}' (want WxH)")))?;
@@ -344,6 +355,11 @@ impl App<'_> {
             }
         }
         st.draw(&mut self.scr);
+        // the fleet's table (its running jobs) and period view ask once
+        // they are shown
+        if st.show_fleet && Self::gather_fleet_shown(st) {
+            st.draw(&mut self.scr);
+        }
         // --scroll N: card rows (fleet) or page rows (host view) scrolled
         if scroll > 0 {
             if st.show_fleet {
@@ -367,6 +383,10 @@ impl App<'_> {
                 }
                 st.draw(&mut self.scr);
                 i += n;
+            }
+            // a key that showed another fleet view (e, v, a, j): its answers
+            if st.show_fleet && Self::gather_fleet_shown(st) {
+                st.draw(&mut self.scr);
             }
         }
         // the process and sensors boxes ask once they are on screen

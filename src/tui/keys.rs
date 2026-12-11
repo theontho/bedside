@@ -29,12 +29,14 @@ impl<'c> State<'c> {
                     self.set_status(format_args!("a period of 1 to {} days", btheme::MAX_DAYS));
                     return;
                 }
+                let fleet_period = self.show_fleet && !self.show_agents && !self.show_jobs && self.fleet.as_ref().is_some_and(|f| f.period_on);
                 if agents {
                     self.look.update_opts(|o| o.agent_days = days);
                     self.agents.want_custom(days);
                     self.agents.last_req_ns = 0;
                     if let Some(f) = self.fleet.as_mut() {
                         f.agents.want_custom(days);
+                        f.want_custom_period(days);
                         f.ask_sub_now();
                     }
                 } else {
@@ -47,7 +49,14 @@ impl<'c> State<'c> {
                     }
                 }
                 self.persist_btop_opts();
-                self.set_status(format_args!("{} over the last {days} days", if agents { "agent totals" } else { "jobs" }));
+                let what = if fleet_period {
+                    "the fleet's energy, cost and tokens"
+                } else if agents {
+                    "agent totals"
+                } else {
+                    "jobs"
+                };
+                self.set_status(format_args!("{what} over the last {days} days"));
             }
             0x1b => self.days_prompt = None,
             _ => {}
@@ -56,6 +65,17 @@ impl<'c> State<'c> {
 
     fn on_esc(&mut self) -> bool {
         if self.days_prompt.take().is_some() {
+            return true;
+        }
+        // the fleet's filter: typed or set, Esc drops it
+        if self.show_fleet
+            && !self.show_agents
+            && !self.show_jobs
+            && !self.show_help
+            && !self.show_menu
+            && let Some(f) = self.fleet.as_mut()
+            && f.end_filter()
+        {
             return true;
         }
         if self.show_menu {
@@ -208,11 +228,24 @@ impl<'c> State<'c> {
                 changed = true;
                 continue;
             }
+            let fleet_own = self.show_fleet && !self.show_agents && !self.show_jobs && !self.show_help && !self.show_storage && !self.show_menu;
+            let fleet_period = fleet_own && self.fleet.as_ref().is_some_and(|f| f.period_on);
             // D: a custom period of the agents' totals or the jobs' history
-            if k == b'D' && (self.show_agents || self.show_jobs) && !self.show_help && !self.show_storage {
+            // (the fleet's period view: the agents' custom period)
+            if k == b'D' && (self.show_agents || self.show_jobs || fleet_period) && !self.show_help && !self.show_storage && !self.fleet_filtering() {
                 let o = *self.look.opts();
-                let d = if self.show_agents { o.agent_days } else { o.job_days };
-                self.days_prompt = Some((self.show_agents, if d > 0 { d.to_string() } else { String::new() }));
+                let ag = self.show_agents || fleet_period;
+                let d = if ag { o.agent_days } else { o.job_days };
+                self.days_prompt = Some((ag, if d > 0 { d.to_string() } else { String::new() }));
+                changed = true;
+                continue;
+            }
+            // the fleet's cards, table and period view: sort keys, `/`
+            // filter, `v` cards or table, `e` periods, `d` period
+            if fleet_own
+                && let Some(f) = self.fleet.as_mut()
+                && f.on_key(k, self.look.opts().agent_days)
+            {
                 changed = true;
                 continue;
             }
@@ -473,21 +506,7 @@ impl<'c> State<'c> {
         }
         if self.show_fleet {
             let Some(f) = self.fleet.as_mut() else { return false };
-            let g = f.grid;
-            if !g.scrolls() {
-                return false;
-            }
-            let step = match n {
-                Nav::Up | Nav::Down => 1,
-                Nav::PageUp | Nav::PageDown => g.vis.max(2) - 1,
-                Nav::Home | Nav::End => g.rows,
-            };
-            let old = f.scroll;
-            f.scroll = match n {
-                Nav::Up | Nav::PageUp | Nav::Home => f.scroll.saturating_sub(step),
-                Nav::Down | Nav::PageDown | Nav::End => (f.scroll + step).min(g.max_first()),
-            };
-            return f.scroll != old;
+            return f.nav(n);
         }
         if !page && self.pv.want_procs && self.procs_on_screen && n != Nav::Home && n != Nav::End {
             let before = self.pv.scroll;
@@ -576,7 +595,7 @@ impl<'c> State<'c> {
         if self.show_fleet {
             let Some(f) = self.fleet.as_ref() else { return false };
             p.acc += d;
-            let rh = f.grid.row_h(0).max(1) as isize;
+            let rh = f.drag_row_h() as isize;
             let mut moved = false;
             while p.acc >= rh {
                 moved = self.nav(Nav::Down, false) || moved;
@@ -615,6 +634,7 @@ impl<'c> State<'c> {
                 true
             }
             Act::Nav(n) => self.nav(n, true),
+            Act::FleetSort(c) => self.show_fleet && self.fleet.as_mut().is_some_and(|f| f.sort_col(c)),
             Act::Procs => false,
             Act::ProcRow(pid) => {
                 self.pv.select_pid(pid);
@@ -671,8 +691,14 @@ impl<'c> State<'c> {
         match (self.show_fleet, self.show_agents, self.show_jobs) {
             (true, true, _) => fleet::Sub::Agents,
             (true, _, true) => fleet::Sub::Jobs,
+            (true, ..) if self.fleet.as_ref().is_some_and(|f| f.period_on) => fleet::Sub::Period,
             _ => fleet::Sub::Cards,
         }
+    }
+
+    /// The fleet's filter is being typed (keys are its own).
+    fn fleet_filtering(&self) -> bool {
+        self.show_fleet && self.fleet.as_ref().is_some_and(|f| f.filter_edit)
     }
 
     /// Show or leave the fleet view; its connections are open only while
