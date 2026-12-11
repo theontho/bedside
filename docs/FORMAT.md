@@ -233,10 +233,11 @@ nseries times: varint+bytes name, varint scale, one encoded column of `slots` sl
 Job series (scale in parentheses): `cpu` cores used (100), `cpu.sys` (100),
 `mem` memory.current MiB (1), `io.r`/`io.w` KiB/s (1, 2 significant
 digits), `psi.cpu`/`psi.mem`/`psi.io` % of time stalled (1), `vram` MiB (1),
-`sm` % SM utilization (1), `w` apportioned watts (10). On macOS `mem` is the
-process tree's phys_footprint, `io.*` its disk bytes, `w` its measured
-energy (`ri_energy_nj`), and the `psi.*`, `vram` and `sm` series have no
-data.
+`sm` % GPU busy (1: NVIDIA SM utilization, other GPUs engine busy time),
+`w` apportioned watts (10). On macOS `mem` is the process tree's
+phys_footprint, `io.*` its disk bytes, `w` its measured energy
+(`ri_energy_nj`) plus its share of GPU power, `sm` its Apple GPU busy %,
+and the `psi.*` and `vram` series have no data.
 
 ### `YYYY-MM.jsonl`: summaries
 
@@ -250,12 +251,47 @@ bedside), `cores_avg`, `cores_p95`, `cores_max`, `mem_peak`, `mem_avg`
 (stalled seconds), `vram_peak` (bytes), `sm_avg` (%), `gpu_active_s`,
 `e_cpu_wh`, `e_gpu_wh`, `e_wh` (apportioned energy). A field that the host
 cannot measure is `null`: on macOS `psi_cpu_s`, `psi_mem_s`, `psi_io_s`,
-`vram_peak`, `sm_avg` and `gpu_active_s`.
+`vram_peak`, and `sm_avg` and `gpu_active_s` on a Mac without an Apple GPU.
+`sm_avg` is the mean GPU busy % over the samples in which the job had a GPU
+client; `gpu_active_s` the seconds in which it was above 0.
+
+Per-process GPU use is read every 10 s while a job is alive (values held in
+between):
+
+- NVIDIA (Linux): NVML per-process used memory and SM utilization, mapped
+  pid → cgroup.
+- Other Linux GPUs (amdgpu, i915, xe and any driver with the standard DRM
+  fdinfo keys): the DRM file descriptors of the processes in each job's
+  `cgroup.procs`, from `/proc/PID/fdinfo/FD`. Busy % is the growth of the
+  compute/render engines' `drm-engine-<name>` ns (divided by
+  `drm-engine-capacity-<name>`; video, copy and DMA engines are left out),
+  or of `drm-cycles-<name>` against `drm-total-cycles-<name>` (xe), over
+  the wall time, summed over the job's clients and capped at 100. VRAM is
+  the `drm-resident-` (else `drm-memory-`, else `drm-total-`) size of the
+  `vram*`/`local*` regions. `drm-client-id` (with `drm-pdev`) counts a
+  client shared by several fds or processes once. Only processes directly
+  in the job's cgroup are read (not nested child cgroups). Work submitted
+  through ROCm's `/dev/kfd` user queues is not in the DRM engine counters.
+- macOS (Apple GPU): the `AGXDeviceUserClient` entries under
+  `AGXAccelerator`, whose `IOUserClientCreator` names the pid; the
+  `accumulatedGPUTime` (ns) of their `AppUsage` entries summed per process
+  of the job's tree. No per-process VRAM (unified memory).
+
+For DRM and Apple GPU clients, a client that appeared since the job's
+previous read (or since the job was found) counts from zero, and its busy %
+also fills the 2 s ticks since then, so a short job's GPU time does not
+depend on where the 10 s reads fall. GPU time of a client that closes
+between two reads is lost for that interval, and the clients of a job that
+was already running when the daemon started only set the baseline at the
+first read.
 
 Energy apportioning (Linux): CPU package energy over each 2 s tick is split
-by each job's share of busy CPU time; GPU energy is split by per-process SM
-utilization (NVML, mapped pid → cgroup), or evenly among jobs holding the
-`gpu` lock when no utilization is reported.
+by each job's share of busy CPU time; GPU energy is split by per-process GPU
+busy % (SM utilization or DRM engine time), or evenly among jobs holding the
+`gpu` lock when no utilization is reported. GPU energy comes from NVML power
+readings, so a GPU without them (an AMD APU) gives `e_gpu_wh` 0. macOS: GPU
+power over each tick goes to each job in proportion to its GPU busy %
+(shares scaled down when they add up past 100%).
 
 macOS (no cgroups): a job is a lease of agent-coord's `state.json` with a
 `pid` (`run`, `hold --pid`, and `--pidfile`/`--unit` leases, whose pid
@@ -265,7 +301,7 @@ each lease's descendants by parent pid and sums `proc_pid_rusage`
 (`RUSAGE_INFO_V6`, V4 before macOS 14, then without energy): user and
 system CPU time, `phys_footprint` (the same memory figure agent-coord
 reports as `mem_used`), disk bytes read and written, and `ri_energy_nj`
-(`e_cpu_wh`; `e_gpu_wh` is 0). The totals are monotonic: a process that
+(`e_cpu_wh`; `e_gpu_wh` is the GPU power share above). The totals are monotonic: a process that
 leaves the tree stops adding. CPU of children that exit between samples is
 counted exactly when a tree member reaps them (the reaper's
 `ri_child_user/system_time` grows by their total; the part already counted
