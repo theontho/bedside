@@ -980,4 +980,93 @@ mod tests {
         assert_eq!(r2.nb, 1);
         let _ = r2.end();
     }
+
+    #[test]
+    fn rescaled_and_rollup_queries_match_slot_by_slot_bucketing() {
+        // the paths raw_queries_match_slot_by_slot_bucketing leaves out:
+        // raw values at another scale than the result's, and rollup chunks
+        // (one at another scale), for steps below, at and above the slot
+        // interval, against a reference that places each slot on its own
+        let root = TmpDir::new("rollq");
+        let root = &root.0;
+        let tiers = Tiers::default();
+        let mut s = Scratch::new();
+        let mut rng = codec::Rng(11);
+        let day: i64 = 1_796_515_200;
+        let mut r = || {
+            let v: Vec<i64> = (0..3600).map(|i| if i % 11 == 3 { MISSING } else { rng.range(-1000, 1_000_000) }).collect();
+            v
+        };
+        // raw: the first hour at scale 1 (the result's), the next at 10
+        let raw_dir = tier_dir(root, "raw");
+        sys::mkdirp(&raw_dir).unwrap();
+        let hours = [(day, 1u32, r()), (day + 3600, 10, r())];
+        for (h, scale, vals) in &hours {
+            let mut w = ChunkWriter::new(Kind::Raw, *h, 1, 3600);
+            w.add_series(&mut s, "x", *scale, &[vals]).unwrap();
+            sys::write_atomic(&raw_dir, &chunk_name(*h), &w.finish()).unwrap();
+        }
+        for step in [1u32, 2, 7, 60, 3600, 7200] {
+            for (s0, e0) in [(day, day + 7200), (day + 13, day + 7000), (day + 3590, day + 3700)] {
+                let mut got = QueryResult::new(&["x"], s0, e0, step, "raw");
+                query_files(root, &tiers.raw, &mut got);
+                let mut want = QueryResult::new(&["x"], s0, e0, step, "raw");
+                for (h, scale, vals) in &hours {
+                    want.add_raw_slots(0, *h, 1, vals.iter().copied(), *scale);
+                }
+                for (b, (g, w)) in got.series[0].aggs.iter().zip(&want.series[0].aggs).enumerate() {
+                    assert_eq!((g.n, g.min, g.max, g.sum.to_bits()), (w.n, w.min, w.max, w.sum.to_bits()), "raw step {step} from {s0} bucket {b}");
+                }
+            }
+        }
+        // 1m rollups: the first day at scale 1, the next at 100
+        let m1_dir = tier_dir(root, "1m");
+        sys::mkdirp(&m1_dir).unwrap();
+        let mut days = Vec::new();
+        for (d, scale) in [(day, 1u32), (day + 86400, 100)] {
+            let mut cols = vec![MISSING; 4 * 1440];
+            for i in 0..1440 {
+                if i % 17 == 4 {
+                    continue;
+                }
+                let (lo, hi) = (rng.range(-500, 500), rng.range(500, 5000));
+                cols[COL_N * 1440 + i] = rng.range(1, 60);
+                cols[COL_MIN * 1440 + i] = lo;
+                cols[COL_AVG * 1440 + i] = (lo + hi) / 2;
+                cols[COL_MAX * 1440 + i] = hi;
+            }
+            let mut w = ChunkWriter::new(Kind::Rollup, d, 60, 1440);
+            let c: Vec<&[i64]> = cols.chunks(1440).collect();
+            w.add_series(&mut s, "x", scale, &c).unwrap();
+            sys::write_atomic(&m1_dir, &chunk_name(d), &w.finish()).unwrap();
+            days.push((d, scale, cols));
+        }
+        for step in [1u32, 30, 60, 90, 3600, 7000, 86400] {
+            for (s0, e0) in [(day, day + 2 * 86400), (day + 59, day + 86400 + 61), (day + 86000, day + 87000)] {
+                let mut got = QueryResult::new(&["x"], s0, e0, step, "1m");
+                query_files(root, &tiers.m1, &mut got);
+                let mut want = QueryResult::new(&["x"], s0, e0, step, "1m");
+                let end = want.end();
+                let sr = &mut want.series[0];
+                for (d, scale, cols) in &days {
+                    if sr.scale == 0 {
+                        sr.scale = *scale;
+                    }
+                    let to = sr.scale;
+                    for i in 0..1440 {
+                        let t = d + i as i64 * 60;
+                        let n = cols[COL_N * 1440 + i];
+                        if t < s0 || t >= end || n == MISSING || n <= 0 {
+                            continue;
+                        }
+                        let rs = |c: usize| rescale(cols[c * 1440 + i], *scale, to);
+                        sr.aggs[((t - s0) / step as i64) as usize].add_rollup(n, rs(COL_MIN), rs(COL_AVG), rs(COL_MAX));
+                    }
+                }
+                for (b, (g, w)) in got.series[0].aggs.iter().zip(&want.series[0].aggs).enumerate() {
+                    assert_eq!((g.n, g.min, g.max, g.sum.to_bits()), (w.n, w.min, w.max, w.sum.to_bits()), "1m step {step} from {s0} bucket {b}");
+                }
+            }
+        }
+    }
 }
