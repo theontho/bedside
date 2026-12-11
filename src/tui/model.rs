@@ -246,6 +246,13 @@ impl Dir {
         Some(sf!(32, "batt {b:.0}%{ac}"))
     }
 
+    /// A GPU's temperature: its own `{pre}.t`, except that an AMD APU's
+    /// is the SoC sensor `t.agpu` when the host has one.
+    pub(super) fn gpu_temp(&self, kind: GpuKind, pre: &str) -> Option<f64> {
+        let own = || self.get(&sf!(32, "{pre}.t"));
+        if kind == GpuKind::Amd { self.get("t.agpu").or_else(own) } else { own() }
+    }
+
     /// Physical disks: each `d.DEV.u` (busy %) series and its DEV (a bare
     /// `d.u` names no disk).
     pub(super) fn disks(&self) -> impl Iterator<Item = (&str, &str)> {

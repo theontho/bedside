@@ -60,10 +60,11 @@ pub(super) fn gpu_rows<'a>(st: &'a State<'_>) -> Vec<GpuRow<'a>> {
             let pre = g.prefix;
             let k = |suf: &str| d.get(&sf!(32, "{pre}.{suf}"));
             let (_, used, total) = g.kind.mem_keys();
-            let (temp, watts) = match g.kind {
-                GpuKind::Nvidia | GpuKind::Other => (k("t"), k("pw")),
-                GpuKind::Amd => (d.get("t.agpu").or_else(|| k("t")), d.get("p.apu.gfx").or_else(|| k("pw"))),
-                GpuKind::Apple => (k("t"), d.get("p.gpu")),
+            let temp = d.gpu_temp(g.kind, pre);
+            let watts = match g.kind {
+                GpuKind::Nvidia | GpuKind::Other => k("pw"),
+                GpuKind::Amd => d.get("p.apu.gfx").or_else(|| k("pw")),
+                GpuKind::Apple => d.get("p.gpu"),
             };
             GpuRow {
                 label: if ng > 1 { sf!(8, "GPU{gi}") } else { sf!(8, "GPU") },

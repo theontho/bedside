@@ -772,8 +772,7 @@ impl State<'_> {
         let pre = g.prefix;
         p.section(if cx.privacy >= 2 { "GPU" } else { g.name });
         let rw = right_width(p.w);
-        let tkey = if g.kind == GpuKind::Amd { sf!(32, "t.agpu") } else { sf!(32, "{pre}.t") };
-        let temp = d.get(&tkey).map_or_else(SBuf::new, |c| cx.temp(c));
+        let temp = d.gpu_temp(g.kind, pre).map_or_else(SBuf::new, |c| cx.temp(c));
         let z = &self.z;
         let util = if self.zoomed() { last_z(&z.gpu[gi][..z.n]) } else { d.get(&sf!(32, "{pre}.u")) };
         p.bar_line("GPU", util, &temp, rw, None, 4);
