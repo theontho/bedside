@@ -1033,7 +1033,8 @@ impl CachedChunk {
         // the file read: chunk files are replaced by rename, never written
         // in place
         let m = f.metadata().ok()?;
-        let mut data = Vec::new();
+        // sized up front, so that boxing it below does not reallocate
+        let mut data = Vec::with_capacity((m.len() as usize).min(MAX));
         if (&mut f).take(MAX as u64 + 1).read_to_end(&mut data).ok()? > MAX {
             return None;
         }
