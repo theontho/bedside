@@ -1042,12 +1042,17 @@ impl CachedChunk {
         let mut cr = ChunkReader::open(&data).ok()?;
         let mut entries = Vec::with_capacity(cr.nseries.min(4096) as usize);
         let base = data.as_ptr() as usize;
+        // the boxed file, this struct and its key (a copy of `path`)
         let mut bytes = data.len() + std::mem::size_of::<CachedChunk>() + path.as_os_str().len();
         while let Ok(Some(e)) = cr.next_entry() {
             let at = e.body.as_ptr() as usize - base;
-            bytes += std::mem::size_of::<CachedEntry>() + e.name.len();
+            bytes += e.name.len();
             entries.push(CachedEntry { name: e.name.into(), scale: e.scale, ncols: e.ncols, body: (at, at + e.body.len()), vals: Decoded::Not });
         }
+        // the header's series count only sized the vector: keep (and count)
+        // room for the entries that parsed, not for the ones it claimed
+        entries.shrink_to_fit();
+        bytes += entries.capacity() * std::mem::size_of::<CachedEntry>();
         let (kind, start, interval, slots) = (cr.kind, cr.start, cr.interval, cr.slots);
         Some(CachedChunk { stamp: (m.len(), m.modified().ok()), data, kind, start, interval, slots, entries, bytes, used: 0 })
     }
@@ -1701,5 +1706,36 @@ mod tests {
             }
             assert_eq!(last, N);
         });
+    }
+
+    #[test]
+    fn a_header_claiming_more_series_than_parse_is_charged_for_what_is_kept() {
+        // a CRC-valid chunk whose header claims 4096 series but holds one
+        let root = TmpDir::new("qclaim");
+        let dir = tier_dir(&root.0, "raw");
+        sys::mkdirp(&dir).unwrap();
+        let mut s = Scratch::new();
+        let day: i64 = 1_796_515_200;
+        let vals = vec![5i64; 3600];
+        let mut w = ChunkWriter::new(Kind::Raw, day, 1, 3600);
+        w.add_series(&mut s, "x", 1, &[&vals]).unwrap();
+        let mut data = w.finish();
+        data.truncate(data.len() - 4);
+        data[24..28].copy_from_slice(&4096u32.to_le_bytes());
+        let crc = codec::crc32(&data);
+        data.u32le(crc);
+        sys::write_atomic(&dir, &chunk_name(day), &data).unwrap();
+        let path = dir.join(chunk_name(day));
+        let c = CachedChunk::load(&path).unwrap();
+        assert_eq!((c.entries.len(), c.entries.capacity()), (1, 1));
+        let held = data.len() + std::mem::size_of::<CachedChunk>() + path.as_os_str().len() + std::mem::size_of::<CachedEntry>() + 1;
+        assert_eq!(c.bytes, held);
+        // the query reads it like any other, and the cache counts it so
+        let raw = Tiers::default().raw;
+        let mut cache = ChunkCache::new(CACHE_BYTES);
+        let got = cached_query(&root.0, &raw, &["x"], day, day + 3600, 3600, &mut cache);
+        assert_same(&got, &uncached_query(&root.0, &raw, &["x"], day, day + 3600, 3600), "claimed");
+        assert_eq!(got.series[0].aggs[0].n, 3600);
+        assert_eq!(cache.bytes(), held + 3600 * 8);
     }
 }
