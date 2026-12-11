@@ -6,8 +6,8 @@ one could be chosen on measurements rather than taste. The comparison is
 repository root as `vitals`. This directory keeps the other ten:
 
 - **zig/**: the original implementation and the parity reference until the
-  decision. It also builds `vitals-rapl`, the RAPL helper the Rust daemon
-  uses on Linux.
+  decision. It also builds `vitals-rapl`, the RAPL helper the ports use;
+  bedside has its own, `bedside-rapl`, written in Rust.
 - the ports to **C, C++, Odin, Go, Nim, Swift, Objective-C, Python and
   TypeScript**;
 - ports added after the decision, on 10 December 2026, to widen the
@@ -59,6 +59,9 @@ toolchain versions, install steps and service files.
 | `lisp/` | Common Lisp (SBCL 2.6) | `vitals-lisp` | `./build.sh` (build/) | `./build.sh test` |
 | `python/original/` | Python, the first monitor (no daemon) | `vitals-legacy` | none | none |
 
-`parity/run.sh` compares any of them with vitals straight from the build
-directory, e.g.
-`parity/run.sh --quick vitals testlangs/c/build/vitals-c`.
+`parity/run.sh` (the parity harness, kept here with the implementations it
+checks) compares any of them with the Zig reference, installed or straight
+from the build directory, e.g.
+`parity/run.sh --quick testlangs/zig/zig-out/bin/vitals-zig testlangs/c/build/vitals-c`
+from the repository root as `testlangs/parity/run.sh`. Its history is in
+[docs/PARITY.md](../docs/PARITY.md).

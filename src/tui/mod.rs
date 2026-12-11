@@ -52,8 +52,6 @@ pub struct Dump {
     pub scroll: usize,
 }
 
-pub use crate::sys::zf;
-
 thread_local! {
     /// Screenshot privacy (p cycles, --privacy N): 0 off; 1 hides host names
     /// and IP addresses ("host 2", tab number); 2 also hides hardware and OS
@@ -145,7 +143,7 @@ impl<const N: usize> fmt::Display for SBuf<N> {
 /// STATUS_MAX - 3 bytes (cut on a character boundary) and "…" (set_status).
 pub(crate) const STATUS_MAX: usize = 512;
 
-/// `args` formatted for a buffer of `max` bytes (as Zig's sys.fmtCut): text
+/// `args` formatted for a buffer of `max` bytes: text
 /// that does not fit is cut rather than dropped, to the longest prefix that
 /// ends on a character boundary and leaves room for "…" (3 bytes), then "…".
 /// Under 3 bytes only the cut prefix is kept.
@@ -194,9 +192,9 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
     for (i, u) in units.iter().enumerate() {
         if n.abs() < 1000.0 || i == units.len() - 1 {
             return match i {
-                0 => sf!(24, "{n:.0}B{suffix}", n = zf(n)),
-                _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}", n = zf(n)),
-                _ => sf!(24, "{n:.0}{u}{suffix}", n = zf(n)),
+                0 => sf!(24, "{n:.0}B{suffix}"),
+                _ if n.abs() < 100.0 => sf!(24, "{n:.1}{u}{suffix}"),
+                _ => sf!(24, "{n:.0}{u}{suffix}"),
             };
         }
         n /= base;
@@ -207,9 +205,9 @@ pub(crate) fn human(mut n: f64, suffix: &str) -> SBuf<24> {
 /// Format a temperature in °C according to `[btop] temp_scale`.
 pub(crate) fn fmt_temp(c: f64) -> SBuf<16> {
     match btheme::opts().temp_scale {
-        btheme::TempScale::Celsius => sf!(16, "{:.0}°C", zf(c)),
-        btheme::TempScale::Fahrenheit => sf!(16, "{:.0}°F", zf(c * 9.0 / 5.0 + 32.0)),
-        btheme::TempScale::Kelvin => sf!(16, "{:.0}K", zf(c + 273.15)),
+        btheme::TempScale::Celsius => sf!(16, "{:.0}°C", c),
+        btheme::TempScale::Fahrenheit => sf!(16, "{:.0}°F", c * 9.0 / 5.0 + 32.0),
+        btheme::TempScale::Kelvin => sf!(16, "{:.0}K", c + 273.15),
     }
 }
 
@@ -223,20 +221,18 @@ pub(crate) fn mem_press_word(level: Option<f64>) -> Option<&'static str> {
 }
 
 /// macOS memory pressure label for the TUI memory box: percentage from
-/// `mem.press.pct` plus the band word when warn/critical, or the band word
-/// alone on older daemons. Returns `(label, warn_style)`.
+/// `mem.press.pct` plus the band word when warn/critical. Returns
+/// `(label, warn_style)`.
 pub(crate) fn mem_press_label(pct: Option<f64>, level: Option<f64>) -> Option<(SBuf<32>, bool)> {
-    let word = mem_press_word(level);
-    match (pct, word) {
-        (Some(p), Some(w)) => Some((sf!(32, "{p:.0}% {w}", p = zf(p)), true)),
-        (Some(p), None) => Some((sf!(32, "{p:.0}%", p = zf(p)), p >= 50.0)),
-        (None, Some(w)) => Some((sf!(32, "{w}"), true)),
-        (None, None) => None,
-    }
+    let p = pct?;
+    Some(match mem_press_word(level) {
+        Some(w) => (sf!(32, "{p:.0}% {w}"), true),
+        None => (sf!(32, "{p:.0}%"), p >= 50.0),
+    })
 }
 
 pub(crate) fn watts_str(w: f64) -> SBuf<16> {
-    if w < 10.0 { sf!(16, "{w:.1}W", w = zf(w)) } else { sf!(16, "{w:.0}W", w = zf(w)) }
+    if w < 10.0 { sf!(16, "{w:.1}W") } else { sf!(16, "{w:.0}W") }
 }
 
 pub(crate) fn ulen(s: &str) -> usize {
@@ -945,6 +941,7 @@ struct HostCache {
     h_tx: Hist,
     jobs: Vec<u8>,
     agents: Vec<u8>,
+    panels: panels::PanelData,
 }
 
 /// Everything but the screen, so drawing can borrow state and screen apart.
@@ -1009,6 +1006,14 @@ pub(crate) struct State<'c> {
     cached_at: i64,
     /// A connection attempt is in progress (painted as "connecting to …").
     connecting: bool,
+    /// After a switch to a host with nothing cached: frames are drawn but
+    /// not shown until the screen is complete or this time (monotonic ns)
+    /// passes, so a host that answers within `SETTLE_NS` shows no
+    /// "connecting"/"loading" frame and no box layout that then changes.
+    settle_until_ns: u64,
+    /// The boxes the screen showed before switching to a host whose own are
+    /// not known yet: the placeholder keeps them instead of a bare layout.
+    layout_hint: Option<btop::Opts>,
     connect_ns: u64,
     // automatic reconnection: when the daemon connection drops, goes silent
     // or cannot be made, retry with backoff (1 s doubling to 10 s); while the
@@ -1022,6 +1027,8 @@ pub(crate) struct State<'c> {
     /// Live frame received while waiting for the prefill result; applied
     /// after the history so it stays in time order.
     pend_live: Vec<u8>,
+    /// history being filled in after connecting (see `start_prefill`)
+    prefill: Option<Prefill>,
     /// Fleet view (f): every host at once over its own connections.
     fleet: Option<Box<fleet::Fleet>>,
     show_fleet: bool,
@@ -1076,6 +1083,18 @@ pub struct App<'c> {
     bytes_out: u64,
     /// mouse reporting while the TUI runs (config `mouse`, --no-mouse)
     mouse: bool,
+    /// a connection being opened on a thread: (host index, retry, cache
+    /// time, the thread's answer); a newer switch replaces it
+    opening: Option<Opening>,
+    /// written by a connect thread when it is done, to wake the loop
+    wake: Option<LocalStream>,
+}
+
+struct Opening {
+    host_i: usize,
+    retry: bool,
+    since: Option<i64>,
+    rx: std::sync::mpsc::Receiver<Result<Conn, ConnError>>,
 }
 
 impl<'c> State<'c> {
@@ -1128,6 +1147,8 @@ impl<'c> State<'c> {
             have_data: false,
             cached_at: 0,
             connecting: false,
+            settle_until_ns: 0,
+            layout_hint: None,
             connect_ns: 0,
             reconnect_at_ns: 0,
             backoff_ms: 0,
@@ -1135,6 +1156,7 @@ impl<'c> State<'c> {
             tty: false,
             slow_painted: false,
             pend_live: Vec::new(),
+            prefill: None,
             fleet: None,
             show_fleet: false,
             want_connect: false,
@@ -1161,7 +1183,7 @@ impl<'c> State<'c> {
     }
 
     fn set_status(&mut self, args: fmt::Arguments) {
-        // cut with "…" past STATUS_MAX bytes, as the Zig TUI's 512-byte buffer
+        // cut with "…" past STATUS_MAX bytes, so a long path cannot flood the line
         self.status = fmt_cut(STATUS_MAX, args);
     }
 
@@ -1189,6 +1211,7 @@ impl<'c> State<'c> {
             h_tx: self.h_tx.clone(),
             jobs: std::mem::take(&mut self.jobs.raw),
             agents: std::mem::take(&mut self.agents.raw),
+            panels: self.pv.take_data(),
         }));
     }
 
@@ -1217,6 +1240,7 @@ impl<'c> State<'c> {
         if !hc.agents.is_empty() {
             self.agents.restore(&hc.agents, hc.saved);
         }
+        self.pv.restore_data(hc.panels);
         Some(hc.saved)
     }
 
@@ -1225,6 +1249,7 @@ impl<'c> State<'c> {
     /// Nothing of the previous host stays on screen. Returns the restored
     /// snapshot's time, if any.
     fn switch_state(&mut self) -> Option<i64> {
+        let shown = self.info.get("host").is_some().then(|| self.box_opts(self.has_power()));
         self.save_host();
         self.jobs.reset();
         self.agents.reset();
@@ -1248,6 +1273,10 @@ impl<'c> State<'c> {
         self.z_dirty = true;
         self.have_data = since.is_some();
         self.connect_ns = sys::mono_ns();
+        if since.is_none() {
+            self.layout_hint = shown.or(self.layout_hint);
+        }
+        self.settle_until_ns = if since.is_none() { self.connect_ns + SETTLE_NS } else { 0 };
         self.slow_painted = false;
         self.status.clear();
         since
@@ -1340,8 +1369,20 @@ impl<'c> State<'c> {
         match crate::auth::open(&addr, &token, 3000) {
             Ok(cn) => {
                 self.connected(cn, retry);
-                self.prefill(since);
-                self.apply_pend_live();
+                self.start_prefill(since);
+                // without a terminal nothing else runs meanwhile: wait for it
+                let until = sys::mono_ns() + PREFILL_NS;
+                while self.prefill.is_some() && sys::mono_ns() < until {
+                    let Some(cn) = self.conn.as_mut() else { break };
+                    match cn.fill(100) {
+                        Ok(true) => {
+                            self.drain_frames();
+                        }
+                        Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => break,
+                        Err(_) => {}
+                    }
+                }
+                self.end_prefill();
             }
             Err(ConnError::Auth(why)) => self.auth_failed(why),
             Err(_) => self.connect_failed(),
@@ -1426,6 +1467,35 @@ impl<'c> State<'c> {
         }
     }
 
+    /// The boxes a placeholder ("connecting", "loading") is drawn with: the
+    /// host's own once its info is known, else those shown before the
+    /// switch, so the layout does not change when the data arrives.
+    fn loading_layout(&self) -> btop::Opts {
+        if self.info.get("host").is_some() {
+            return self.box_opts(self.has_power());
+        }
+        let mut o = self.layout_hint.unwrap_or_default();
+        o.show = self.panel_show;
+        o
+    }
+
+    /// Whether the frame just drawn is complete: data, and the process and
+    /// sensor rows of the boxes it shows; or a failure to report.
+    fn settled(&self) -> bool {
+        if self.local.is_some() || self.conn.is_none() && !self.connecting {
+            return true;
+        }
+        self.have_data && (!self.pv.want_procs || self.pv.have_procs) && (!self.pv.want_sensors || self.pv.have_sensors)
+    }
+
+    /// Frames are being held back after a switch (see `settle_until_ns`).
+    fn settling(&mut self) -> bool {
+        if self.settle_until_ns != 0 && (sys::mono_ns() >= self.settle_until_ns || self.settled()) {
+            self.settle_until_ns = 0;
+        }
+        self.settle_until_ns != 0
+    }
+
     /// Toggle one of the 8 numbered btop boxes (`1`–`8`), keeping at least
     /// one box visible. Returns true when visibility changed.
     fn toggle_panel(&mut self, idx: usize) -> bool {
@@ -1455,96 +1525,103 @@ impl<'c> State<'c> {
         true
     }
 
-    /// Load history for every graphed series (the whole ring, or only the gap
-    /// since `since` for a host restored from the cache), then seed values
-    /// still missing from the newest bucket so bars show numbers at once.
-    /// Waits for info and the directory first (the query names depend on both).
-    fn prefill(&mut self, since: Option<i64>) {
-        let Ok(info) = self.await_frame(resp::INFO, 3000) else { return };
-        self.info.set(&info);
-        self.interval_s = self.info.num("interval").unwrap_or(1.0).clamp(1.0, 3600.0) as u32;
-        if self.dir.names.is_empty() {
-            let Ok(d) = self.await_frame(resp::DIRECTORY, 3000) else { return };
-            self.on_directory(&d);
+    /// Fill in the history since the cached snapshot (or the whole graph
+    /// width) once the host's info and directory have arrived: no waiting,
+    /// the steps run as their frames come in (`drain_frames`). Live samples
+    /// meanwhile are held so the history stays in time order.
+    fn start_prefill(&mut self, since: Option<i64>) {
+        self.prefill = Some(Prefill { since, sent: false, info: false, at_ns: sys::mono_ns() });
+    }
+
+    /// Send the history query once info and directory are in.
+    fn prefill_step(&mut self) {
+        let Some(pf) = self.prefill.as_ref() else { return };
+        if pf.sent || !pf.info || self.dir.names.is_empty() {
+            return;
         }
+        let since = pf.since;
         let now = sys::now();
         let iv = self.interval_s as i64;
         let mut start = now - HIST as i64 * iv;
         if let Some(s0) = since {
             if now - s0 < iv {
-                return;
+                return self.end_prefill();
             }
             start = start.max(s0);
         }
         let mut b = Vec::new();
         proto::encode_query(&mut b, start, now, iv as u32, &self.graph_names());
         if self.conn.as_mut().is_none_or(|c| c.send(&b).is_err()) {
-            return;
+            return self.end_prefill();
         }
-        let Ok(payload) = self.await_frame(resp::RESULT, 5000) else { return };
-        let Ok(f) = proto::decode_result(&payload) else { return };
-        for i in 0..f.nb as usize {
-            let look = f.at(i);
-            let d = self.derive(&look);
-            self.push_derived(d);
-            self.tracks.push(&look);
-        }
-        for di in 0..self.dir.names.len() {
-            if self.dir.vals[di] != MISSING {
-                continue;
-            }
-            let Some(sr) = f.find(&self.dir.names[di]) else { continue };
-            if let Some(v) = (0..f.nb as usize).rev().find_map(|k| sr.avg(k)) {
-                self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
-                self.have_data = true;
-            }
+        if let Some(pf) = self.prefill.as_mut() {
+            pf.sent = true;
         }
     }
 
-    /// Wait for one frame of type `want`. Directory, info and jobs frames
-    /// that arrive meanwhile are applied; a live sample is kept for after
-    /// the history so it stays in time order.
-    fn await_frame(&mut self, want: u8, timeout_ms: i32) -> Result<Vec<u8>, ConnError> {
-        loop {
-            let cn = self.conn.as_mut().ok_or(ConnError::Closed)?;
-            match cn.poll_frame()? {
-                Some((ty, p)) => match ty {
-                    t if t == want => return Ok(p),
-                    resp::DIRECTORY => self.on_directory(&p),
-                    resp::INFO => self.info.set(&p),
-                    resp::JOBS => self.jobs.on_jobs(&p),
-                    resp::AGENTS => self.agents.on_agents(&p),
-                    resp::LIVE => self.pend_live = p,
-                    resp::ERR => return Err(ConnError::Server(String::from_utf8_lossy(&p).into())),
-                    _ => {}
-                },
-                None => {
-                    if !cn.fill(timeout_ms)? {
-                        return Err(ConnError::Closed);
-                    }
+    /// The history query's answer.
+    fn prefill_answer(&mut self, ty: u8, payload: &[u8]) {
+        if let Ok(f) = proto::decode_any(ty, payload) {
+            for i in 0..f.nb as usize {
+                let look = f.at(i);
+                let d = self.derive(&look);
+                self.push_derived(d);
+                self.tracks.push(&look);
+            }
+            for di in 0..self.dir.names.len() {
+                if self.dir.vals[di] != MISSING {
+                    continue;
+                }
+                let Some(sr) = f.find(&self.dir.names[di]) else { continue };
+                if let Some(v) = (0..f.nb as usize).rev().find_map(|k| sr.avg(k)) {
+                    self.dir.vals[di] = (v * self.dir.scales[di] as f64).round() as i64;
+                    self.have_data = true;
                 }
             }
         }
+        self.end_prefill();
     }
 
-    /// Process every buffered frame from the daemon without per-frame allocation.
-    fn drain_frames(&mut self) {
+    /// Done (or given up): the held live sample follows the history.
+    fn end_prefill(&mut self) {
+        self.prefill = None;
+        self.apply_pend_live();
+    }
+
+    fn drain_frames(&mut self) -> bool {
         let mut p = std::mem::take(&mut self.frame_buf);
+        let mut now = false;
         while let Some(cn) = self.conn.as_mut() {
             let Ok(Some(ty)) = cn.poll_frame_into(&mut p) else { break };
+            now |= ty != resp::LIVE || !self.have_data;
             match ty {
-                resp::DIRECTORY => self.on_directory(&p),
+                resp::DIRECTORY => {
+                    self.on_directory(&p);
+                    self.prefill_step();
+                }
+                resp::LIVE if self.prefill.is_some() => self.pend_live = p.clone(),
                 resp::LIVE => self.on_live(&p),
-                resp::INFO => self.info.set(&p),
+                resp::INFO => {
+                    self.info.set(&p);
+                    if let Some(pf) = self.prefill.as_mut() {
+                        pf.info = true;
+                        self.interval_s = self.info.num("interval").unwrap_or(1.0).clamp(1.0, 3600.0) as u32;
+                        self.prefill_step();
+                    }
+                }
                 resp::JOBS => self.jobs.on_jobs(&p),
                 resp::AGENTS => self.agents.on_agents(&p),
-                resp::RESULT => self.on_result(&p),
+                resp::RESULT | resp::COMPACT if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.prefill_answer(ty, &p),
+                resp::RESULT | resp::COMPACT => self.on_result(ty, &p),
+                // the history query failed: go on without it
+                resp::ERR if self.prefill.as_ref().is_some_and(|pf| pf.sent) => self.end_prefill(),
                 proto::resp::PROCS => self.pv.on_procs(&p),
                 proto::resp::SENSORS => self.pv.on_sensors(&p),
                 _ => {}
             }
         }
         self.frame_buf = p;
+        now
     }
 
     fn on_directory(&mut self, p: &[u8]) {
@@ -1666,7 +1743,7 @@ impl<'c> State<'c> {
         let cur = self.info.get("currency").unwrap_or("$");
         if self.zoomed() {
             let kwh = self.z.kwh;
-            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), zf(kwh * price), kwh = zf(kwh), price = zf(price)));
+            return Some(sf!(128, "{} window: {kwh:.2} kWh = {cur}{:.2} ({cur}{price:.2}/kWh)", self.mode.name(), kwh * price));
         }
         let t = pw.total?;
         let plug = self.dir.get("p.wall");
@@ -1682,7 +1759,7 @@ impl<'c> State<'c> {
         } else {
             " wall est."
         };
-        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", zf(wall / 1000.0 * price), zf(wall * 24.0 / 1000.0 * price), wall = zf(wall)))
+        Some(sf!(128, "{cur}{:.3}/h · {cur}{:.2}/day at {approx}{wall:.0}W{tag}", wall / 1000.0 * price, wall * 24.0 / 1000.0 * price))
     }
 
     fn power(&self, look: Look) -> Power<'_> {
@@ -1713,8 +1790,8 @@ impl<'c> State<'c> {
         }
     }
 
-    fn on_result(&mut self, payload: &[u8]) {
-        let Ok(f) = proto::decode_result(payload) else { return };
+    fn on_result(&mut self, ty: u8, payload: &[u8]) {
+        let Ok(f) = proto::decode_any(ty, payload) else { return };
         let mut z = std::mem::take(&mut self.z);
         let n = (f.nb as usize).min(ZMAX);
         z.n = n;
@@ -1792,38 +1869,54 @@ impl<'c> State<'c> {
     }
 
     fn toggle_help_opt(&mut self) {
-        let mut o = btheme::opts();
         match self.help_sel {
-            0 => o.graph_symbol = o.graph_symbol.next(),
-            1 => o.low_color = !o.low_color,
-            2 => o.temp_scale = o.temp_scale.next(),
-            3 => o.base_10_sizes = !o.base_10_sizes,
-            4 => o.rounded = !o.rounded,
-            5 => o.background = !o.background,
-            6 => o.cpu_upper = o.cpu_upper.next(),
-            7 => o.cpu_lower = o.cpu_lower.next(),
-            8 => o.single_graph = !o.single_graph,
+            0 => btheme::update_opts(|o| o.graph_symbol = o.graph_symbol.next()),
+            1 => btheme::update_opts(|o| o.low_color = !o.low_color),
+            2 => btheme::update_opts(|o| o.temp_scale = o.temp_scale.next()),
+            3 => btheme::update_opts(|o| o.base_10_sizes = !o.base_10_sizes),
+            4 => btheme::update_opts(|o| o.rounded = !o.rounded),
+            5 => btheme::update_opts(|o| o.background = !o.background),
+            6 => btheme::update_opts(|o| o.cpu_upper = o.cpu_upper.next()),
+            7 => btheme::update_opts(|o| o.cpu_lower = o.cpu_lower.next()),
+            8 => btheme::update_opts(|o| o.single_graph = !o.single_graph),
             9 => {
                 self.disk_io_mode = !self.disk_io_mode;
-                o.io_mode = self.disk_io_mode;
+                let on = self.disk_io_mode;
+                btheme::update_opts(|o| o.io_mode = on);
             }
-            10 => o.vim_keys = !o.vim_keys,
-            11 => o.update_ms = btheme::next_update_ms(o.update_ms),
-            12 => btheme::next_preset(),
-            13 => o.proc_per_core = !o.proc_per_core,
+            10 => btheme::update_opts(|o| o.vim_keys = !o.vim_keys),
+            11 => btheme::update_opts(|o| o.update_ms = btheme::next_update_ms(o.update_ms)),
+            // picking a palette stops following btop's: the palette and the
+            // flag are saved as they are after the switch
+            12 => {
+                btheme::next_preset();
+                self.sync_btop_opts();
+            }
+            13 => btheme::update_opts(|o| o.proc_per_core = !o.proc_per_core),
+            14 => {
+                btheme::set_follow(!btheme::following());
+                self.sync_btop_opts();
+            }
             _ => return,
         }
-        btheme::set_opts(o);
         self.persist_btop_opts();
+    }
+
+    /// The options `State` keeps its own copy of, after the options were
+    /// reloaded (following btop turned on or off, btop.conf edited).
+    fn sync_btop_opts(&mut self) {
+        let o = btheme::opts();
+        self.net_sync = o.net_sync;
+        self.disk_io_mode = o.io_mode;
+        self.net_iface = btheme::with_text(|t| (!t.net_iface.is_empty()).then(|| t.net_iface.clone()));
+        self.layout.valid = false;
     }
 
     /// `C`: process CPU% of one core (can exceed 100) or of the whole machine.
     fn toggle_proc_per_core(&mut self) {
-        let mut o = btheme::opts();
-        o.proc_per_core = !o.proc_per_core;
-        btheme::set_opts(o);
+        btheme::update_opts(|o| o.proc_per_core = !o.proc_per_core);
         self.persist_btop_opts();
-        self.set_status(format_args!("process CPU%: {}", if o.proc_per_core { "of one core" } else { "of all cores" }));
+        self.set_status(format_args!("process CPU%: {}", if btheme::opts().proc_per_core { "of one core" } else { "of all cores" }));
     }
 
     fn persist_btop_opts(&mut self) {
@@ -2065,17 +2158,15 @@ impl<'c> State<'c> {
                 }
                 b's' | b'S' => {
                     self.net_sync = !self.net_sync;
-                    let mut o = btheme::opts();
-                    o.net_sync = self.net_sync;
-                    btheme::set_opts(o);
+                    let on = self.net_sync;
+                    btheme::update_opts(|o| o.net_sync = on);
                     self.persist_btop_opts();
                 }
                 b'i' => self.cycle_net_iface(),
                 b'I' => {
                     self.disk_io_mode = !self.disk_io_mode;
-                    let mut o = btheme::opts();
-                    o.io_mode = self.disk_io_mode;
-                    btheme::set_opts(o);
+                    let on = self.disk_io_mode;
+                    btheme::update_opts(|o| o.io_mode = on);
                     self.persist_btop_opts();
                 }
                 b'f' | b'F' => self.toggle_fleet(),
@@ -2557,7 +2648,7 @@ impl P<'_> {
     /// `LABEL ████░░░ 42% right` (the bar takes the width left over).
     fn bar_line(&mut self, label: &str, pct: Option<f64>, right: &str, rw: usize, value: Option<&str>, lw: usize) {
         let vb = match pct {
-            Some(v) => sf!(16, "{v:3.0}%", v = zf(v)),
+            Some(v) => sf!(16, "{v:3.0}%"),
             None => sf!(16, " n/a"),
         };
         let value = value.unwrap_or(&vb);
@@ -2625,7 +2716,7 @@ impl P<'_> {
         let segs: Vec<_> = all.iter().enumerate().filter(|(i, _)| *i != 2 || comp_v.is_some()).map(|(_, s)| *s).collect();
         let used = app + wired + comp;
         let pct = 100.0 * used / mt;
-        let value = sf!(16, "{pct:3.0}%", pct = zf(pct));
+        let value = sf!(16, "{pct:3.0}%");
         let vw = ulen(&value).max(4);
         let need = 4 + 1 + 1 + vw + 1 + rw;
         let bw = if self.w > need + 4 { self.w - need } else { 4 };
@@ -2773,7 +2864,7 @@ impl P<'_> {
 }
 
 /// `--dump WxH`: None when it is not two numbers or larger than a terminal
-/// (as in Zig, over 900 columns or 1000 rows).
+/// (over 900 columns or 1000 rows).
 pub fn dump_size(spec: &str) -> Option<(usize, usize)> {
     let (w, h) = spec.split_once('x')?;
     let (w, h): (usize, usize) = (w.parse().ok()?, h.parse().ok()?);
@@ -2850,12 +2941,10 @@ impl State<'_> {
                 self.agents.draw(s, &self.host_name(), self.conn.is_some(), supported, &zm);
                 b'a'
             } else {
-                // the daemon advertises job tracking with jobs=1 (Linux and
-                // macOS); only judge once the host's info has arrived
-                // (jobs=0: off in its config)
-                let jv = self.info.get("jobs");
-                self.jobs.off = jv == Some("0");
-                let tracked = self.info.get("host").map(|_| jv == Some("1"));
+                // the daemon advertises job tracking with jobs=1, jobs=0 when
+                // it is off in its config; only judge once the host's info
+                // has arrived
+                let tracked = self.info.get("host").map(|_| self.info.get("jobs") == Some("1"));
                 let macos = self.info.get("os") == Some("macos");
                 let cur = self.info.get("currency").unwrap_or("$");
                 self.jobs.draw(s, &self.host_name(), self.conn.is_some(), tracked, self.info.num("price_per_kwh"), cur, macos);
@@ -3010,9 +3099,9 @@ impl State<'_> {
         let m = self.mode.name();
         let mode = if self.offset > 0 { sf!(32, "{m} -{}h", self.offset.div_euclid(3600)) } else { sf!(32, "{m}") };
         let ivl = if btheme::opts().update_ms > 0 {
-            btheme::update_ms_label(btheme::opts().update_ms)
+            btheme::rate_label(btheme::opts().update_ms, self.interval_s)
         } else {
-            sf!(16, "{}s", self.interval_s)
+            sf!(32, "{}s", self.interval_s)
         };
         let btop_ = self.style == ViewStyle::Btop;
         let sync = match (btop_, self.net_sync) {
@@ -3123,13 +3212,13 @@ impl State<'_> {
             }
             let hot = cores.iter().filter(|&&v| v >= 90.0).count();
             let detail = match (d.get("cpu.e"), d.get("cpu.p")) {
-                (Some(e), Some(pp)) => sf!(48, "E {e:.0}%  P {pp:.0}%  ·  ", e = zf(e), pp = zf(pp)),
+                (Some(e), Some(pp)) => sf!(48, "E {e:.0}%  P {pp:.0}%  ·  "),
                 _ => SBuf::new(),
             };
             let line = if hot > 0 {
-                sf!(160, "{detail}max c{top} {:.0}%  ·  {hot} of {nc} ≥90%", zf(cores[top]))
+                sf!(160, "{detail}max c{top} {:.0}%  ·  {hot} of {nc} ≥90%", cores[top])
             } else {
-                sf!(160, "{detail}max c{top} {:.0}%  ·  {nc} cores", zf(cores[top]))
+                sf!(160, "{detail}max c{top} {:.0}%  ·  {nc} cores", cores[top])
             };
             p.txt(0, &line, Style::DIM);
             p.nl();
@@ -3158,7 +3247,7 @@ impl State<'_> {
             p.bar_line("SWAP", Some(100.0 * su / st), &right, rw, None, 4);
         }
         if let Some(pm) = d.get("psi.mem").filter(|&pm| pm >= 1.0) {
-            p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", zf(d.get("psi.io").unwrap_or(0.0)), pm = zf(pm)), Style::fg(Color::Yellow));
+            p.txt(0, &sf!(96, "memory pressure {pm:.0}% stalled  io {:.0}%", d.get("psi.io").unwrap_or(0.0)), Style::fg(Color::Yellow));
             p.nl();
         } else if let Some((lbl, warn)) = mem_press_label(d.get("mem.press.pct"), d.get("mem.press")) {
             let st = if warn { Style::fg(Color::Yellow) } else { Style::DIM };
@@ -3202,7 +3291,7 @@ impl State<'_> {
             && let Some(clk) = d.get(&sf!(32, "{pre}.sm")) {
                 let why = btop::gpu_throttle(d.get(&sf!(32, "{pre}.thr")));
                 let sep = if why.is_some() { "  " } else { "" };
-                p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or(""), clk = zf(clk)), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
+                p.txt(0, &sf!(96, "{clk:.0} MHz{sep}{}", why.unwrap_or("")), if why.is_none() { Style::DIM } else { Style::fg(Color::Yellow) });
                 p.nl();
             }
     }
@@ -3221,7 +3310,7 @@ impl State<'_> {
         // extras (right aligned)
         if let Some(b) = self.dir.get("batt") {
             let ac = if self.dir.get("ac").unwrap_or(0.0) > 0.0 { " AC" } else { "" };
-            let extra = sf!(96, "batt {b:.0}%{ac}", b = zf(b));
+            let extra = sf!(96, "batt {b:.0}%{ac}");
             let el = ulen(&extra);
             if x + 2 + el <= p.w {
                 p.txt(p.w - el, &extra, Style::DIM);
@@ -3250,8 +3339,8 @@ impl State<'_> {
                 continue;
             };
             let right = match (pt.limit, pw.total) {
-                (Some(l), _) => sf!(32, "of {l:.0}W", l = zf(l)),
-                (None, Some(_)) => sf!(32, "{:.0}% of total", zf(100.0 * w / reference)),
+                (Some(l), _) => sf!(32, "of {l:.0}W"),
+                (None, Some(_)) => sf!(32, "{:.0}% of total", 100.0 * w / reference),
                 _ => SBuf::new(),
             };
             p.bar_line(pt.label, Some(100.0 * w / pt.limit.unwrap_or(reference)), &right, rw, Some(&watts_str(w)), lw);
@@ -3363,44 +3452,56 @@ fn pfd(fd: crate::sys::RawFd) -> crate::sys::PollFd {
 }
 
 impl App<'_> {
-    /// Draw and flush now (connect progress, before the event loop runs).
-    fn paint_now(&mut self) {
-        if !self.st.tty {
-            return;
-        }
-        let (w, h) = term::Term::default().size();
-        if w != self.scr.w || h != self.scr.h {
-            self.scr.resize(w, h);
-        }
-        self.st.draw(&mut self.scr);
-        self.bytes_out += self.scr.flush(&mut io::stdout()) as u64;
-    }
-
-    /// (Re)connect the current host, painting "connecting to …" while the
-    /// connection is made.
+    /// (Re)connect the current host. The connection is opened on a thread
+    /// and the loop goes on (keys, drawing): a cached host shows at once,
+    /// and holding Tab never waits for the network. `finish_connect` takes
+    /// the connection when the thread is done.
     fn connect_host(&mut self) {
         if !self.st.tty {
             return self.st.connect_host();
         }
         self.st.conn = None;
+        self.st.prefill = None;
         let retry = self.st.is_retry();
         let since = self.st.switch_state();
         self.st.connecting = true;
-        self.paint_now();
         let (addr, token) = (self.st.hosts[self.st.host_i].addr.clone(), self.st.hosts[self.st.host_i].token.clone());
         self.st.auth_err = None;
-        let res = crate::auth::open(&addr, &token, 3000);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = self.wake.as_ref().and_then(|w| w.try_clone().ok());
+        std::thread::spawn(move || {
+            // after a newer switch nobody listens: the connection is dropped
+            if tx.send(crate::auth::open(&addr, &token, 3000)).is_ok()
+                && let Some(mut w) = wake
+            {
+                let _ = io::Write::write(&mut w, b"c");
+            }
+        });
+        self.opening = Some(Opening { host_i: self.st.host_i, retry, since, rx });
+    }
+
+    /// Take the connection the thread opened, if it is done. True when it was.
+    fn finish_connect(&mut self) -> bool {
+        let Some(op) = self.opening.as_ref() else { return false };
+        let res = match op.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(ConnError::Closed),
+        };
+        let Some(op) = self.opening.take() else { return false };
+        if op.host_i != self.st.host_i {
+            return false;
+        }
         self.st.connecting = false;
         match res {
             Ok(cn) => {
-                self.st.connected(cn, retry);
-                self.paint_now();
-                self.st.prefill(since);
-                self.st.apply_pend_live();
+                self.st.connected(cn, op.retry);
+                self.st.start_prefill(op.since);
             }
             Err(ConnError::Auth(why)) => self.st.auth_failed(why),
             Err(_) => self.st.connect_failed(),
         }
+        true
     }
 
     fn run(&mut self) -> io::Result<()> {
@@ -3430,16 +3531,28 @@ impl App<'_> {
         wake_r.set_nonblocking(true)?;
         wake_w.set_nonblocking(true)?;
         term::install_signals(wake_w.as_raw_fd());
+        self.wake = wake_w.try_clone().ok();
         self.connect_host();
         let mut next_local_ns = sys::mono_ns() + 300_000_000;
         let mut dirty = true;
         let mut last_draw_ns = 0u64;
+        // a live sample held back by the update_ms limit, drawn at this time
+        let mut held_ns = 0u64;
         let mut last_age_s = 0;
         let mut stdout = io::stdout();
         let mut kb = [0u8; input::READ_MAX];
         let mut pfds: Vec<crate::sys::PollFd> = Vec::with_capacity(3 + fleet::MAX_HOSTS);
         let mut next_bg_query_ns = sys::mono_ns() + BG_QUERY_NS;
+        let mut next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
         while !self.st.quit && !term::QUIT.load(Ordering::Relaxed) {
+            // follow_btop: a theme switch (Omarchy's) or an edit to btop.conf
+            if sys::mono_ns() >= next_btop_poll_ns {
+                next_btop_poll_ns = sys::mono_ns() + BTOP_POLL_NS;
+                if btheme::poll_btop() {
+                    self.st.sync_btop_opts();
+                    dirty = true;
+                }
+            }
             // auto theme: ask a terminal that answered before again now and
             // then, since not every one reports a change by itself
             if sys::mono_ns() >= next_bg_query_ns {
@@ -3464,7 +3577,8 @@ impl App<'_> {
                     self.st.z_dirty = true;
                 }
             }
-            if self.st.mode != Mode::Live && (self.st.z_dirty || sys::mono_ns() - self.st.z_last_ns > 30_000_000_000) {
+            // after the history fill-in: its answer is the next result frame
+            if self.st.mode != Mode::Live && self.st.prefill.is_none() && (self.st.z_dirty || sys::mono_ns() - self.st.z_last_ns > 30_000_000_000) {
                 self.st.refresh_zoom(graph_width(self.scr.w), self.scr.w);
             }
             if !self.st.have_data && self.st.conn.is_some() && !self.st.slow_painted && sys::mono_ns().saturating_sub(self.st.connect_ns) > 10_000_000_000 {
@@ -3482,9 +3596,13 @@ impl App<'_> {
             }
             if dirty {
                 self.st.draw(&mut self.scr);
-                self.bytes_out += self.scr.flush(&mut stdout) as u64;
-                self.frames += 1;
-                last_draw_ns = sys::mono_ns();
+                // drawn either way: the drawing decides what is asked for below
+                if !self.st.settling() {
+                    self.bytes_out += self.scr.flush(&mut stdout) as u64;
+                    self.frames += 1;
+                    last_draw_ns = sys::mono_ns();
+                    held_ns = 0;
+                }
                 dirty = false;
             }
             // ask for what the frame just drawn shows (the drawing decides
@@ -3533,6 +3651,12 @@ impl App<'_> {
                 let until = if self.st.reconnect_at_ns > now { ((self.st.reconnect_at_ns - now) / 1_000_000 + 1) as i32 } else { 0 };
                 timeout = timeout.min(until);
             }
+            if held_ns != 0 {
+                timeout = timeout.min((held_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+            }
+            if self.st.settle_until_ns != 0 {
+                timeout = timeout.min((self.st.settle_until_ns.saturating_sub(sys::mono_ns()) / 1_000_000) as i32 + 1);
+            }
             // a held lone ESC is a typed Escape once no sequence follows:
             // wake for it instead of waiting for the next key
             if self.st.key_pend.len() == 1 {
@@ -3540,7 +3664,21 @@ impl App<'_> {
                 timeout = timeout.min((left / 1_000_000) as i32 + 1);
             }
             poll_fds(&mut pfds, timeout);
+            if self.finish_connect() {
+                dirty = true;
+            }
+            if self.st.prefill.as_ref().is_some_and(|pf| sys::mono_ns().saturating_sub(pf.at_ns) > PREFILL_NS) {
+                self.st.end_prefill();
+                dirty = true;
+            }
             if self.st.take_lone_esc() {
+                dirty = true;
+            }
+            if held_ns != 0 && sys::mono_ns() >= held_ns {
+                dirty = true;
+            }
+            // held back after a switch: show what there is once the wait ends
+            if self.st.settle_until_ns != 0 && sys::mono_ns() >= self.st.settle_until_ns {
                 dirty = true;
             }
             let rev = |i: usize| pfds[i].revents;
@@ -3581,10 +3719,11 @@ impl App<'_> {
             {
                 // timeout/interrupt: nothing new yet, the liveness check decides
                 let mut closed = false;
+                let mut at_once = false;
                 match cn.fill(0) {
                     Ok(true) => {
                         self.st.last_frame_ns = sys::mono_ns();
-                        self.st.drain_frames();
+                        at_once = self.st.drain_frames();
                     }
                     Ok(false) | Err(ConnError::Io(_)) | Err(ConnError::Corrupt) => {
                         self.st.conn_lost("closed");
@@ -3593,8 +3732,12 @@ impl App<'_> {
                     Err(_) => {}
                 }
                 let min_ns = btheme::opts().update_ms as u64 * 1_000_000;
-                if closed || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
+                if closed || at_once || min_ns == 0 || sys::mono_ns().saturating_sub(last_draw_ns) >= min_ns {
                     dirty = true;
+                } else {
+                    // a live sample inside the limit: draw it when the limit
+                    // ends, not at the next sample (which would skip a beat)
+                    held_ns = last_draw_ns + min_ns;
                 }
             }
             // a connection that silently died (network change, sleep) sends
@@ -3780,6 +3923,26 @@ fn os_dark() -> Option<bool> {
 /// How often the auto theme re-asks the terminal for its colour scheme.
 const BG_QUERY_NS: u64 = 5_000_000_000;
 
+/// How often `follow_btop` looks at btop's config and theme for changes.
+const BTOP_POLL_NS: u64 = 2_000_000_000;
+/// How long the history fill-in after connecting may take before it is
+/// given up (live samples are held meanwhile).
+const PREFILL_NS: u64 = 5_000_000_000;
+
+struct Prefill {
+    since: Option<i64>,
+    /// the host's info has arrived
+    info: bool,
+    /// the query is sent; the next `R`/`C` is its answer
+    sent: bool,
+    at_ns: u64,
+}
+
+/// After a switch, how long frames wait for the host's data before an
+/// incomplete one ("connecting", "loading") is shown: a host that answers
+/// sooner goes straight from the previous screen to its full one.
+const SETTLE_NS: u64 = 100_000_000;
+
 /// Zoom levels `--zoom` accepts (0 = live .. 4 = 1 month).
 pub const ZOOM_LEVELS: usize = Mode::ALL.len();
 
@@ -3790,11 +3953,8 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if dump.is_none() && !cfg.config_path.as_os_str().is_empty() {
         st.persist_cfg = Some(cfg.config_path.clone());
     }
-    st.net_sync = btheme::opts().net_sync;
-    st.disk_io_mode = btheme::opts().io_mode;
-    if !cfg.btop_text.net_iface.is_empty() {
-        st.net_iface = Some(cfg.btop_text.net_iface.clone());
-    }
+    // from the resolved options: btop.conf's when following it
+    st.sync_btop_opts();
     set_privacy(opts.privacy);
     if let Some(s) = &opts.style {
         st.style = if s == "classic" { ViewStyle::Classic } else { ViewStyle::Btop };
@@ -3824,7 +3984,7 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
     if opts.fleet {
         st.toggle_fleet();
     }
-    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse };
+    let mut app = App { scr: Screen::default(), st, frames: 0, bytes_out: 0, mouse: cfg.mouse && !opts.no_mouse, opening: None, wake: None };
     if let Some(d) = dump {
         if d.zoom > 0 {
             app.st.mode = Mode::ALL[(d.zoom as usize).min(4)];
@@ -3841,10 +4001,10 @@ pub fn main(cfg: &Config, host: Option<&str>, dump: Option<Dump>, opts: Opts) ->
         eprintln!(
             "tui: {wall_s:.1}s wall, {} ms CPU ({:.3}% of a core), max RSS {rss_kib} KiB, {} frames, {} bytes out",
             cpu_us / 1000,
-            zf(cpu_us as f64 / 1e4 / wall_s),
+            cpu_us as f64 / 1e4 / wall_s,
             app.frames,
             app.bytes_out
-        , wall_s = zf(wall_s));
+        );
     }
     Ok(())
 }
@@ -3866,7 +4026,7 @@ mod tests {
         assert_eq!(&*human(660.0, ""), "660B");
         assert_eq!(&*human(7.1 * 1024.0 * 1024.0 * 1024.0, ""), "7.1G");
         assert_eq!(&*human(512.0 * 1048576.0, "/s"), "512M/s");
-        assert_eq!(&*watts_str(4.25), "4.3W"); // half up, as the Zig twin
+        assert_eq!(&*watts_str(4.25), "4.2W");
         assert_eq!(&*watts_str(142.0), "142W");
         let s = sf!(4, "héllo");
         assert_eq!(&*s, "hél");
@@ -4160,15 +4320,14 @@ mod tests {
         assert_eq!(mem_press_label(Some(55.0), Some(1.0)).map(|(s, w)| (s.to_string(), w)), Some(("55%".into(), true)));
         assert_eq!(mem_press_label(Some(68.0), Some(2.0)).map(|(s, w)| (s.to_string(), w)), Some(("68% warn".into(), true)));
         assert_eq!(mem_press_label(Some(91.0), Some(4.0)).map(|(s, w)| (s.to_string(), w)), Some(("91% critical".into(), true)));
-        assert_eq!(mem_press_label(None, Some(2.0)).map(|(s, w)| (s.to_string(), w)), Some(("warn".into(), true)));
+        assert!(mem_press_label(None, Some(2.0)).is_none());
     }
 
     #[test]
     fn a_status_message_too_long_for_its_buffer_is_cut_with_an_ellipsis() {
-        // as the Zig TUI's 512-byte status buffer (Z6/RC2 there)
         let cfg = Config::default();
         let mut st = fake_state(&cfg, false);
-        let addr = format!("/private/var/folders/xy/{}/T/vitals-parity/host-unknown/bedside.sock", "d".repeat(120));
+        let addr = format!("/private/var/folders/xy/{}/T/bedside-test/host-unknown/bedside.sock", "d".repeat(120));
         st.set_status(format_args!("cannot connect to {} ({}); retrying in {}s (r now)", "nope", addr, 1));
         assert!(st.status.starts_with("cannot connect to nope (/private"));
         assert!(st.status.ends_with("retrying in 1s (r now)")); // 191 bytes: fits

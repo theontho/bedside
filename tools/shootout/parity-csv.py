@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Turn parity/run.sh results.json into a path-free CSV and a per-port summary.
+"""Turn testlangs/parity/run.sh results.json into a path-free CSV and a per-port summary.
 
     parity-csv.py HOST RESULTS.json OUT.csv
 

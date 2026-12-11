@@ -100,6 +100,9 @@ jobs:
             pwsh -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; [IO.Compression.ZipFile]::OpenRead('dist/$name.zip').Entries | % FullName"
           else
             install -m 0755 "target/$TARGET/release/bedside" "dist/$name/bedside"
+            if [[ "$TARGET" == *linux* ]]; then
+              install -m 0755 "target/$TARGET/release/bedside-rapl" "dist/$name/bedside-rapl"
+            fi
             tar -C dist -czf "dist/$name.tar.gz" "$name"
             tar -tzvf "dist/$name.tar.gz"
           fi
@@ -120,6 +123,7 @@ jobs:
           # `bedside service enable` opts in)
           root=$PWD/pkgroot
           install -Dm 0755 "target/$TARGET/release/bedside" "$root/usr/bin/bedside"
+          install -Dm 0755 "target/$TARGET/release/bedside-rapl" "$root/usr/bin/bedside-rapl"
           install -Dm 0644 README.md "$root/usr/share/doc/bedside/README.md"
           install -Dm 0644 INSTALL.md "$root/usr/share/doc/bedside/INSTALL.md"
           install -Dm 0644 LICENSE "$root/usr/share/licenses/bedside/LICENSE"
@@ -161,6 +165,7 @@ jobs:
           cp -a $root/. %{buildroot}/
           %files
           /usr/bin/bedside
+          /usr/bin/bedside-rapl
           /usr/lib/systemd/user/bedside.service
           %doc /usr/share/doc/bedside
           %license /usr/share/licenses/bedside/LICENSE

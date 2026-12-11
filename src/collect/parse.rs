@@ -221,7 +221,7 @@ pub fn stall_ms_per_s(prev_us: Option<u64>, cur_us: Option<u64>, dt: f64) -> Opt
     Some(((c - p) as f64 / 1000.0 / dt).min(1000.0))
 }
 
-/// A core counts as busy at or above this share (host-telemetry's `cbusy`).
+/// A core counts as busy at or above this share.
 pub const BUSY_CORE_PCT: f64 = 80.0;
 
 /// Busiest core % and the number of cores at or above BUSY_CORE_PCT, from

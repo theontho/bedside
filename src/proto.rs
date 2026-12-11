@@ -12,15 +12,20 @@ use std::time::Duration;
 pub const MAX_FRAME: u32 = 16 << 20;
 pub const MAX_REQUEST: u32 = 1 << 20;
 /// 2: TCP authentication (`a`/`A`, `h`/`K`; see crate::auth)
-pub const VERSION: u32 = 2;
-/// Default TCP port of bedside (the frozen vitals-zig uses 7788; both can run side by side).
+/// 3: the history query is `c`, answered by `C` (packed buckets), or by
+/// `R` when that is no larger; `q` is gone
+pub const VERSION: u32 = 3;
+/// Most buckets one query may ask for.
+pub const MAX_BUCKETS: u64 = 200_000;
+/// Default TCP port of bedside.
 pub const PORT_DEFAULT: u16 = 7777;
 pub const NONE: i32 = i32::MIN;
 
 pub mod req {
     pub const INFO: u8 = b'i';
     pub const SUBSCRIBE: u8 = b's';
-    pub const QUERY: u8 = b'q';
+    /// history: the answer is `C`, or `R` when that is no larger
+    pub const QUERY: u8 = b'c';
     pub const JOBS: u8 = b'j';
     pub const JOB_SERIES: u8 = b'k';
     /// u8 sort key, u16 rows: top processes (answer `P`, text)
@@ -39,6 +44,7 @@ pub mod resp {
     pub const DIRECTORY: u8 = b'D';
     pub const LIVE: u8 = b'L';
     pub const RESULT: u8 = b'R';
+    pub const COMPACT: u8 = b'C';
     pub const JOBS: u8 = b'J';
     pub const ERR: u8 = b'E';
     pub const PROCS: u8 = b'P';
@@ -86,6 +92,7 @@ pub fn clamp32(v: i64) -> i32 {
 }
 
 /// Encode a query result ('R').
+#[cfg(test)]
 pub fn encode_result(b: &mut Vec<u8>, res: &QueryResult) {
     encode_result_raw(b, res, None)
 }
@@ -108,6 +115,63 @@ pub fn encode_result_raw(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]
             b.i32le(bk.avg);
             b.i32le(bk.max);
         }
+    }
+    end(b, at);
+}
+
+/// The size of the `R` frame for `res` (type and payload, no length).
+fn result_len(res: &QueryResult, raw: Option<&[&[u8]]>) -> usize {
+    let names: usize = res.series.iter().enumerate().map(|(i, s)| raw.and_then(|r| r.get(i)).map_or(s.name.len(), |r| r.len())).sum();
+    1 + 8 + 4 + 4 + 2 + res.tier.len() + 2 + names + res.series.len() * (2 + 4 + res.nb * 16)
+}
+
+/// Answer a query (`c`, `k`): a `C` frame, or the `R` frame when that is
+/// not larger (so no answer exceeds the size `check_query` allows for `R`).
+///
+/// `C` has the header of `R`; each series is str16 name, u32 scale, u32 len,
+/// then `len` bytes: for each bucket with data, varint count of empty
+/// buckets before it, varint n, svarint avg minus the previous such
+/// bucket's avg (0 before the first), svarint avg - min, svarint max - avg;
+/// then the varint count of trailing empty buckets, if any.
+pub fn encode_result_compact(b: &mut Vec<u8>, res: &QueryResult, raw: Option<&[&[u8]]>) {
+    let at = begin(b, resp::COMPACT);
+    b.i64le(res.start);
+    b.u32le(res.step);
+    b.u32le(res.nb as u32);
+    str16(b, &res.tier);
+    b.u16le(res.series.len() as u16);
+    for (i, s) in res.series.iter().enumerate() {
+        bytes16(b, raw.and_then(|r| r.get(i)).copied().unwrap_or(s.name.as_bytes()));
+        b.u32le(if s.scale == 0 { 1 } else { s.scale });
+        let len_at = b.len();
+        b.u32le(0);
+        let mut empty = 0u64;
+        let mut prev = 0i64;
+        for a in &s.aggs {
+            let bk = Bucket::of(a);
+            if bk.n <= 0 {
+                empty += 1;
+                continue;
+            }
+            b.varint(empty);
+            empty = 0;
+            b.varint(bk.n as u64);
+            let avg = bk.avg as i64;
+            b.svarint(avg - prev);
+            b.svarint(avg - bk.min as i64);
+            b.svarint(bk.max as i64 - avg);
+            prev = avg;
+        }
+        if empty > 0 {
+            b.varint(empty);
+        }
+        let len = (b.len() - len_at - 4) as u32;
+        b[len_at..len_at + 4].copy_from_slice(&len.to_le_bytes());
+    }
+    if b.len() - at - 4 > result_len(res, raw) {
+        b.truncate(at);
+        encode_result_raw(b, res, raw);
+        return;
     }
     end(b, at);
 }
@@ -201,6 +265,65 @@ pub fn decode_result(payload: &[u8]) -> Result<RFrame, Corrupt> {
     Ok(RFrame { start, step, nb, tier, series })
 }
 
+/// Decode a `C` frame (see `encode_result_compact`).
+pub fn decode_compact(payload: &[u8]) -> Result<RFrame, Corrupt> {
+    let mut r = Reader::new(payload);
+    let start = r.i64le()?;
+    let step = r.u32le()?;
+    let nb = r.u32le()?;
+    if nb as u64 > MAX_BUCKETS {
+        return Err(Corrupt);
+    }
+    let nb_us = nb as usize;
+    let tier = read_str16(&mut r)?.to_string();
+    let ns = r.u16le()?;
+    let mut series = Vec::with_capacity(ns as usize);
+    let empty = Bucket { n: 0, min: NONE, avg: NONE, max: NONE };
+    let i32_of = |v: Option<i64>| v.and_then(|v| i32::try_from(v).ok()).ok_or(Corrupt);
+    for _ in 0..ns {
+        let name = read_str16(&mut r)?.to_string();
+        let scale = r.u32le()?;
+        let len = r.u32le()? as usize;
+        let mut br = Reader::new(r.take(len)?);
+        let mut b = Vec::with_capacity(nb_us);
+        let mut prev = 0i64;
+        while b.len() < nb_us {
+            let gap = br.varint()?;
+            if gap > (nb_us - b.len()) as u64 {
+                return Err(Corrupt);
+            }
+            b.resize(b.len() + gap as usize, empty);
+            if b.len() == nb_us {
+                break;
+            }
+            let n = br.varint()?;
+            if n == 0 || n > i32::MAX as u64 {
+                return Err(Corrupt);
+            }
+            let avg = i32_of(prev.checked_add(br.svarint()?))?;
+            let min = i32_of((avg as i64).checked_sub(br.svarint()?))?;
+            let max = i32_of((avg as i64).checked_add(br.svarint()?))?;
+            prev = avg as i64;
+            b.push(Bucket { n: n as i32, min, avg, max });
+        }
+        if br.rest() != 0 {
+            return Err(Corrupt);
+        }
+        series.push(RSeries { name, scale, b });
+    }
+    Ok(RFrame { start, step, nb, tier, series })
+}
+
+/// Decode the answer to a query: `R` or `C`.
+pub fn decode_any(ty: u8, payload: &[u8]) -> Result<RFrame, Corrupt> {
+    match ty {
+        resp::RESULT => decode_result(payload),
+        resp::COMPACT => decode_compact(payload),
+        _ => Err(Corrupt),
+    }
+}
+
+/// A history query frame (`c`).
 pub fn encode_query(b: &mut Vec<u8>, start: i64, stop: i64, step: u32, names: &[&str]) {
     let at = begin(b, req::QUERY);
     b.i64le(start);
@@ -279,6 +402,55 @@ impl Stream {
             Stream::Tcp(s) => s.set_nonblocking(nb),
         }
     }
+
+    pub fn try_clone(&self) -> io::Result<Stream> {
+        Ok(match self {
+            Stream::Local(s) => Stream::Local(s.try_clone()?),
+            Stream::Tcp(s) => Stream::Tcp(s.try_clone()?),
+        })
+    }
+}
+
+/// `bedside connect --stdio`: carry the protocol between stdin/stdout and the
+/// daemon's local socket, so a client can reach a host's daemon over a
+/// transport it already has (`ssh HOST bedside connect --stdio`) with no TCP
+/// port or token; the transport authenticates and encrypts. Returns when the
+/// daemon closes the connection; the end of stdin half-closes it.
+pub fn stdio_bridge(socket: &str) -> io::Result<()> {
+    let path = socket.strip_prefix("unix:").unwrap_or(socket);
+    let daemon = LocalStream::connect(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("cannot connect to the daemon at {path}: {e}")))?;
+    let daemon = Stream::Local(daemon);
+    let mut up = daemon.try_clone()?;
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        let mut buf = vec![0u8; 64 << 10];
+        loop {
+            match stdin.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if up.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = up.shutdown_write();
+    });
+    // stdout is line-buffered: flush each read, or frames would wait for a newline
+    let mut down = daemon;
+    let mut stdout = io::stdout().lock();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = match down.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        stdout.write_all(&buf[..n])?;
+        stdout.flush()?;
+    }
 }
 
 /// Split "host:port" (IPv6 in brackets); the port defaults to `default_port`.
@@ -307,7 +479,7 @@ pub fn check_query<N: AsRef<[u8]>>(start: i64, stop: i64, step: u32, names: &[N]
     }
     let span = (stop - start) as u64;
     let step = step.max(1) as u64;
-    if span / step > 200_000 {
+    if span / step > MAX_BUCKETS {
         return Err("BadRange");
     }
     let nb = span.div_ceil(step);
@@ -485,10 +657,15 @@ impl Conn {
 
     /// Wait for a frame of type `want` (skipping live frames); returns its payload.
     pub fn await_frame(&mut self, want: u8, timeout_ms: i32) -> Result<Vec<u8>, ConnError> {
+        self.await_any(&[want], timeout_ms).map(|(_, p)| p)
+    }
+
+    /// Wait for a frame of any type in `want`; returns its type and payload.
+    pub fn await_any(&mut self, want: &[u8], timeout_ms: i32) -> Result<(u8, Vec<u8>), ConnError> {
         loop {
             while let Some((ty, p)) = self.poll_frame()? {
-                if ty == want {
-                    return Ok(p);
+                if want.contains(&ty) {
+                    return Ok((ty, p));
                 }
                 if ty == resp::ERR {
                     return Err(ConnError::Server(String::from_utf8_lossy(&p).into()));
@@ -530,6 +707,84 @@ mod tests {
         assert_eq!(cpu.b[0].n, 2);
         assert_eq!(cpu.b[0].avg, 60);
         assert_eq!(cpu.b[1].avg, NONE);
+    }
+
+    type Plain = Vec<(String, u32, Vec<(i32, i32, i32, i32)>)>;
+
+    fn buckets(f: &RFrame) -> Plain {
+        f.series.iter().map(|s| (s.name.clone(), s.scale, s.b.iter().map(|b| (b.n, b.min, b.avg, b.max)).collect())).collect()
+    }
+
+    /// `C` decodes to the same buckets as `R`: leading, inner and trailing
+    /// empty buckets, negative and extreme values, an unknown series.
+    #[test]
+    fn compact_frame_matches_result_frame() {
+        let mut res = QueryResult::new(&["cpu", "t", "gone"], 1000, 1200, 10, "raw");
+        res.series[0].scale = 10;
+        for (i, v) in [(2, 5), (2, 9), (3, 7), (7, -40), (12, 1000), (13, 1000), (19, 3)] {
+            res.series[0].aggs[i].add_raw(v);
+        }
+        res.series[1].scale = 1;
+        for i in 0..20 {
+            res.series[1].aggs[i].add_raw(if i % 2 == 0 { i32::MAX as i64 } else { NONE as i64 + 1 });
+        }
+        let (mut r, mut c) = (Vec::new(), Vec::new());
+        encode_result(&mut r, &res);
+        encode_result_compact(&mut c, &res, None);
+        assert_eq!(c[4], b'C');
+        let n = u32::from_le_bytes(c[..4].try_into().unwrap()) as usize;
+        assert_eq!(n + 4, c.len());
+        let (fr, fc) = (decode_result(&r[5..]).unwrap(), decode_any(c[4], &c[5..]).unwrap());
+        assert_eq!((fc.start, fc.step, fc.nb, fc.tier.as_str()), (fr.start, fr.step, fr.nb, fr.tier.as_str()));
+        assert_eq!(buckets(&fc), buckets(&fr));
+    }
+
+    /// A dense series of far-apart values packs worse than `R`: the answer
+    /// is then `R`, so it is never larger than `check_query` allows.
+    #[test]
+    fn compact_falls_back_to_result_when_larger() {
+        let mut res = QueryResult::new(&["x"], 0, 40, 1, "raw");
+        res.series[0].scale = 1;
+        // 17 bytes a bucket: gap, n, avg step, avg - min, max - avg
+        let hi = i32::MAX as i64;
+        for (i, a) in res.series[0].aggs.iter_mut().enumerate() {
+            *a = Agg { n: hi, min: -hi, max: hi, sum: if i % 2 == 0 { hi } else { -hi } as f64 * hi as f64 };
+        }
+        let mut c = Vec::new();
+        encode_result_compact(&mut c, &res, None);
+        assert_eq!(c[4], b'R');
+        let mut r = Vec::new();
+        encode_result(&mut r, &res);
+        assert_eq!(c, r);
+    }
+
+    #[test]
+    fn compact_frame_rejects_corrupt_input() {
+        let mut res = QueryResult::new(&["cpu"], 1000, 1100, 10, "raw");
+        res.series[0].aggs[3].add_raw(5);
+        let mut c = Vec::new();
+        encode_result_compact(&mut c, &res, None);
+        let p = &c[5..];
+        for cut in 0..p.len() {
+            assert!(decode_compact(&p[..cut]).is_err(), "cut at {cut}");
+        }
+        // too many buckets claimed
+        let mut big = p.to_vec();
+        big[12..16].copy_from_slice(&(MAX_BUCKETS as u32 + 1).to_le_bytes());
+        assert!(decode_compact(&big).is_err());
+        // a gap past the end, then trailing bytes
+        // header 23 bytes, then "cpu" str16, scale, len: the body is
+        // gap 3, n, avg, avg - min, max - avg, trailing gap 6
+        let body = 23 + 5 + 4 + 4;
+        assert_eq!(&p[body..], [3, 1, 10, 0, 0, 6]);
+        let mut gap = p.to_vec();
+        gap[body] = 11;
+        assert!(decode_compact(&gap).is_err());
+        // a series body with a byte after its last bucket
+        let mut extra = p.to_vec();
+        extra[body - 4..body].copy_from_slice(&7u32.to_le_bytes());
+        extra.push(0);
+        assert!(decode_compact(&extra).is_err());
     }
 
     #[test]

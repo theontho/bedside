@@ -912,7 +912,7 @@ impl Mac {
             s.set(self.id.mwired, (wired >> 20) as i64);
             s.set(self.id.mcomp, (compressed >> 20) as i64);
             s.set(self.id.mfree, (((vm.free_count as u64 + vm.speculative_count as u64) * pg) >> 20) as i64);
-            // what the compressor holds, uncompressed (host-telemetry's mcsrc)
+            // what the compressor holds, uncompressed
             s.set(self.id.mcorig, ((vm.total_uncompressed_pages_in_compressor * pg) >> 20) as i64);
             if let Some(p) = self.prev_vm
                 && dt > 0.0
@@ -1442,7 +1442,7 @@ impl Mac {
         for k in 0..self.fan_ids.len() {
             let _ = writeln!(out, "fan.{k}=Fan {}", k + 1);
             if let Some(x) = self.fan_max[k] {
-                let _ = writeln!(out, "fan.{k}.max={:.0}", crate::sys::zf(x));
+                let _ = writeln!(out, "fan.{k}.max={:.0}", x);
             }
         }
         if self.smc.is_some() || self.batt != 0 {
@@ -1666,7 +1666,7 @@ mod tests {
         assert_eq!(telemetry_watts(None), None);
     }
 
-    /// Throwaway comparison against `vitals-zig bench-sample`:
+    /// Prints every series of a live sample, to check the collector by eye:
     /// `cargo test --release dump_sample -- --ignored --nocapture`.
     #[test]
     #[ignore]

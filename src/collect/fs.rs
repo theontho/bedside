@@ -18,14 +18,14 @@ pub const MAX_FS: usize = 32;
 const REFRESH_NS: u64 = 30_000_000_000;
 const MIN_SIZE: u64 = 1 << 30;
 /// Longest mount path or key kept (PATH_MAX on macOS; longer Linux paths are
-/// cut), as the Zig version.
+/// cut).
 const PATH_MAX: usize = 1024;
 /// Mounts considered per refresh.
 const MAX_MOUNTS: usize = 512;
 /// Labels are at most this many bytes.
 const LABEL_MAX: usize = 80;
 /// The block-device list (`fs.X.dev`) is kept to PATH_MAX bytes (about 100
-/// disk names), as Zig's.
+/// disk names).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const DEVS_MAX: usize = PATH_MAX;
 
@@ -647,7 +647,7 @@ mod tests {
         assert_eq!(f2.entries[0].used_mib, Some(30 << 10));
     }
 
-    /// Regression (Zig 0d0eb43): the list was joined in 96 bytes; disks after ~12 were dropped.
+    /// Regression: the list was joined in 96 bytes; disks after ~12 were dropped.
     #[test]
     fn disk_lists_hold_more_than_a_dozen_disks() {
         let mut s = String::new();

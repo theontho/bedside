@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """vitals parity harness: run the same checks against several implementations
-and compare each with the first (the reference). See parity/README section
-in parity/REPORT.md and `parity/run.sh --help`.
+and compare each with the first (the reference, Zig by default). See
+docs/PARITY.md for its history and `testlangs/parity/run.sh --help`.
 
 Everything runs in a scratch directory with HOME pointed into it, so no
 user config, data, socket or installed daemon is touched: CLI commands read
@@ -1314,13 +1314,16 @@ def group_keys(ctx, res):
 
 
 # --------------------------------------------------------------------- main
-# vitals (the Rust implementation) is the reference; the frozen ports follow.
-DEFAULT_IMPLS = ["vitals", "vitals-zig", "vitals-c", "vitals-odin", "vitals-nim", "vitals-swift"]
-REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# Where each frozen port's own build puts its binary, for hosts where only
-# vitals is installed: the default set falls back to these.
+# Zig, the original implementation, is the reference; the other comparison
+# implementations follow. (bedside, at the repository root, no longer keeps
+# its output identical to Zig's and is not checked here.)
+DEFAULT_IMPLS = ["vitals-zig", "vitals-rs", "vitals-c", "vitals-odin", "vitals-nim", "vitals-swift"]
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Where each implementation's own build puts its binary, for hosts where it is
+# not installed: the default set falls back to these.
 BUILT = {
     "vitals-zig": "testlangs/zig/zig-out/bin/vitals-zig",
+    "vitals-rs": "testlangs/rust/target/release/vitals-rs",
     "vitals-c": "testlangs/c/build/vitals-c",
     "vitals-cpp": "testlangs/cpp/build/vitals-cpp",
     "vitals-odin": "testlangs/odin/build/vitals-odin",
@@ -1331,42 +1334,32 @@ BUILT = {
 }
 
 
+def find_impl(name):
+    """name on PATH if installed, else its build under testlangs/, else None."""
+    if shutil.which(name):
+        return name
+    built = os.path.join(REPO, BUILT.get(name, ""))
+    if name in BUILT and os.access(built, os.X_OK):
+        return built
+    return None
+
+
 def default_ports():
-    """The frozen ports of the default set: on PATH if installed, else built in
-    testlangs/; ports found in neither place are left out, with a note."""
+    """The default set after the reference; ones found neither on PATH nor
+    built in testlangs/ are left out, with a note."""
     out = []
     for name in DEFAULT_IMPLS[1:]:
-        built = os.path.join(REPO, BUILT[name])
-        if shutil.which(name):
-            out.append(name)
-        elif os.access(built, os.X_OK):
-            out.append(built)
+        p = find_impl(name)
+        if p:
+            out.append(p)
         else:
             print("parity: %s is neither on PATH nor built at %s; left out" % (name, BUILT[name]), file=sys.stderr)
     return out
 
 
 def default_ref():
-    """The reference binary: PARITY_REF if set, else vitals. On a host not yet
-    migrated to the new names, `vitals` on PATH is still the legacy Python
-    script (Rust was installed as vitals-rs, port 7778); then vitals-rs is
-    used, with a note."""
-    ref = os.environ.get("PARITY_REF")
-    if ref:
-        return ref
-    p = shutil.which("vitals")
-    legacy = False
-    if p:
-        try:
-            with open(p, "rb") as f:
-                legacy = f.read(2) == b"#!"
-        except OSError:
-            pass
-    if (not p or legacy) and shutil.which("vitals-rs"):
-        print("parity: %s; using vitals-rs as the reference (set PARITY_REF to choose)" % (
-            "vitals on PATH is a script, not the Rust build" if p else "vitals is not on PATH"), file=sys.stderr)
-        return "vitals-rs"
-    return "vitals"
+    """The reference binary: PARITY_REF if set, else vitals-zig."""
+    return os.environ.get("PARITY_REF") or find_impl("vitals-zig") or "vitals-zig"
 
 
 def main():

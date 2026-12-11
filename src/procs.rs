@@ -22,7 +22,7 @@
 // SMC on macOS) are unused on the other; their tests run everywhere.
 #![allow(dead_code)]
 use crate::sensors::field;
-use crate::sys::{self, zf};
+use crate::sys;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -393,7 +393,7 @@ pub struct Header {
     pub procs: usize,
     pub unreadable: usize,
     pub window: f64,
-    /// seconds between the daemon's scans (0: not sent, an older daemon)
+    /// seconds between the daemon's scans (0: no answer yet)
     pub interval: f64,
     /// seconds the 12-hour energy column covers (0: not offered)
     pub e12span: f64,
@@ -416,7 +416,7 @@ pub struct Row {
     pub name: String,
     pub args: String,
     /// cumulative CPU seconds; disk and network byte totals (None: not
-    /// sent, an older daemon, or not readable)
+    /// readable)
     pub time: Option<f64>,
     pub rdtot: Option<f64>,
     pub wrtot: Option<f64>,
@@ -508,7 +508,7 @@ pub fn parse(payload: &[u8], max: usize) -> (Header, Vec<Row>) {
 fn num(out: &mut String, v: Option<f64>, prec: usize) {
     match v {
         Some(x) if x.is_finite() => {
-            let _ = write!(out, "{:.*}", prec, zf(x));
+            let _ = write!(out, "{:.*}", prec, x);
         }
         _ => out.push('-'),
     }
@@ -1226,7 +1226,7 @@ impl Scanner {
             if self.energy_est { "est" } else { "measured" },
             self.list.len() + self.unreadable,
             self.unreadable,
-            zf(self.window_s),
+            self.window_s,
             self.period_ns / 1_000_000_000
         );
         #[cfg(target_os = "macos")]
