@@ -21,6 +21,7 @@ use crate::config::Config;
 use crate::json::{self, Value};
 use crate::store::QueryResult;
 use crate::sys;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Write as _};
@@ -355,6 +356,8 @@ pub struct Tracker {
     persisted: Option<String>,
     last_retention: i64,
     files: Files,
+    /// summaries of the jobs that ended in the last 25 h
+    recent: Recent,
     #[cfg(target_os = "linux")]
     procs_buf: Vec<crate::collect::nvml::ProcessInfo>,
     #[cfg(target_os = "linux")]
@@ -378,6 +381,7 @@ impl Tracker {
     pub fn new(cfg: &Config) -> io::Result<Tracker> {
         let dir = cfg.data_dir.join("jobs");
         sys::mkdirp(&dir)?;
+        let recent = Recent::load(&dir, sys::now());
         Ok(Tracker {
             agent_coord_dir: cfg.agent_coord_dir.clone(),
             cgroup_root: cfg.cgroup_root.clone(),
@@ -397,6 +401,7 @@ impl Tracker {
             persisted: None,
             last_retention: 0,
             files: Files { dir, scratch: Scratch::new() },
+            recent,
             #[cfg(target_os = "linux")]
             procs_buf: vec![Default::default(); 256],
             #[cfg(target_os = "linux")]
@@ -633,6 +638,7 @@ impl Tracker {
                 i += 1;
             }
         }
+        self.recent.prune(now);
         mark(&mut self.prof_ns, 5, pt);
         if now - self.last_persist >= 60 {
             self.persist();
@@ -780,10 +786,13 @@ impl Tracker {
         summary_json(&mut b, j, now);
         b.push('\n');
         let path = self.files.dir.join(format!("{}.jsonl", month_name(now)));
-        let Ok(mut f) = sys::open_append(&path) else { return };
-        if f.write_all(b.as_bytes()).is_ok() {
+        if let Ok(mut f) = sys::open_append(&path)
+            && f.write_all(b.as_bytes()).is_ok()
+        {
             let _ = sys::fsync(&f);
         }
+        b.pop();
+        self.recent.push(now, b);
     }
 
     /// Persist live accumulators so a daemon restart keeps job energy and peaks.
@@ -899,7 +908,8 @@ impl Tracker {
             live_json_with_agent(out, j, now, al);
         }
         out.push_str("],\"done\":[");
-        if since > 0 {
+        // from memory; only a request reaching back past 25 h reads the files
+        if since > 0 && !self.recent.write(since, out) {
             append_summaries(&self.files.dir, since, out);
         }
         // agent-coord is optional: say whether its state file exists
@@ -1784,10 +1794,22 @@ fn month_start(y: i32, m: i32) -> i64 {
 
 /// Append summary objects (comma-separated) of jobs that ended at or after `since`.
 pub fn append_summaries(dir: &Path, since: i64, out: &mut String) {
+    let mut first = true;
+    for_each_summary(dir, since, |_, line| {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(line);
+    });
+}
+
+/// Call `f(end, line)` for each summary line of the month files that ended
+/// at or after `since`, in file order (oldest month first).
+fn for_each_summary(dir: &Path, since: i64, mut f: impl FnMut(i64, &str)) {
     let mut names: Vec<String> = sys::list_dir(dir).into_iter().filter(|n| n.len() == 13 && n.ends_with(".jsonl")).collect();
     names.sort();
     let since_month = month_name(since);
-    let mut first = true;
     for name in names {
         if name.as_bytes()[..7] < *since_month.as_bytes() {
             continue;
@@ -1798,19 +1820,87 @@ pub fn append_summaries(dir: &Path, since: i64, out: &mut String) {
             if line.len() < 2 || !line.starts_with('{') || !line.ends_with('}') {
                 continue;
             }
-            let Some(e) = line.find("\"end\":") else { continue };
-            let rest = &line[e + 6..];
-            let k = rest.find(|c: char| !(c.is_ascii_digit() || c == '-')).unwrap_or(rest.len());
-            let Ok(end) = rest[..k].parse::<i64>() else { continue };
-            if end < since {
-                continue;
+            let Some(end) = summary_end(line) else { continue };
+            if end >= since {
+                f(end, line);
             }
+        }
+    }
+}
+
+/// The `end` field of a summary line.
+fn summary_end(line: &str) -> Option<i64> {
+    let e = line.find("\"end\":")?;
+    let rest = &line[e + 6..];
+    let k = rest.find(|c: char| !(c.is_ascii_digit() || c == '-')).unwrap_or(rest.len());
+    rest[..k].parse::<i64>().ok()
+}
+
+/// Seconds of finished-job summaries the daemon keeps in memory: the 24 h
+/// the clients ask for, plus an hour of slack for clock differences.
+const RECENT_S: i64 = 25 * 3600;
+/// Bounds of that memory (a summary line is about 600 bytes: 20,000 jobs a
+/// day fit). Past either, the oldest go first and older requests read the
+/// month files.
+const RECENT_MAX_LINES: usize = 20_000;
+const RECENT_MAX_BYTES: usize = 16 << 20;
+
+/// Summaries of the jobs that ended lately (one JSON line each, as in the
+/// month files), so a 'j' request does not re-read the files.
+#[derive(Default)]
+struct Recent {
+    lines: VecDeque<(i64, String)>,
+    bytes: usize,
+    /// every summary that ended at or after this is held
+    floor: i64,
+}
+
+impl Recent {
+    /// Load the summaries of the last RECENT_S from the month files.
+    fn load(dir: &Path, now: i64) -> Recent {
+        let floor = now.saturating_sub(RECENT_S);
+        let mut r = Recent { floor, ..Recent::default() };
+        for_each_summary(dir, floor, |end, line| r.push(end, line.to_string()));
+        r
+    }
+
+    fn push(&mut self, end: i64, line: String) {
+        self.bytes += line.len();
+        self.lines.push_back((end, line));
+        while self.lines.len() > RECENT_MAX_LINES || self.bytes > RECENT_MAX_BYTES {
+            let Some((e, l)) = self.lines.pop_front() else { break };
+            self.bytes -= l.len();
+            self.floor = self.floor.max(e.saturating_add(1));
+        }
+    }
+
+    /// Forget summaries older than RECENT_S.
+    fn prune(&mut self, now: i64) {
+        self.floor = self.floor.max(now.saturating_sub(RECENT_S));
+        while let Some((e, l)) = self.lines.front() {
+            if *e >= self.floor {
+                break;
+            }
+            self.bytes -= l.len();
+            self.lines.pop_front();
+        }
+    }
+
+    /// Append the summaries that ended at or after `since` (comma-separated);
+    /// false, writing nothing, when `since` reaches back past what is held.
+    fn write(&self, since: i64, out: &mut String) -> bool {
+        if since < self.floor {
+            return false;
+        }
+        let mut first = true;
+        for (_, l) in self.lines.iter().filter(|(e, _)| *e >= since) {
             if !first {
                 out.push(',');
             }
             first = false;
-            out.push_str(line);
+            out.push_str(l);
         }
+        true
     }
 }
 
@@ -1916,6 +2006,94 @@ mod tests {
         j.last[s::CPU] = 150;
         live_json(&mut live, &j, 1100);
         assert!(live.contains(r#","now":{"cpu":1.5},"spark":[null,"#));
+    }
+
+    #[test]
+    fn recent_summaries_load_append_cap_and_fall_back() {
+        let dir = TmpDir::new("jobrecent");
+        let now = 1_800_000_000;
+        let line = |l: &str, end: i64| format!(r#"{{"lease":"{l}","end":{end}}}"#);
+        // two months of history: one job too old for the cache
+        let old = now - RECENT_S - 10;
+        let body = |ls: &[(&str, i64)]| ls.iter().map(|(l, e)| line(l, *e) + "\n").collect::<String>();
+        std::fs::write(dir.0.join(format!("{}.jsonl", month_name(old))), body(&[("old", old)])).unwrap();
+        std::fs::write(dir.0.join(format!("{}.jsonl", month_name(now))), body(&[("a", now - 3600), ("b", now - 60)])).unwrap();
+        let mut r = Recent::load(&dir.0, now);
+        assert_eq!(r.lines.len(), 2);
+        assert_eq!(r.floor, now - RECENT_S);
+        let mut out = String::new();
+        assert!(r.write(now - 86400, &mut out));
+        assert_eq!(out, format!("{},{}", line("a", now - 3600), line("b", now - 60)));
+        // same as reading the files
+        let mut files = String::new();
+        append_summaries(&dir.0, now - 86400, &mut files);
+        assert_eq!(out, files);
+        // incremental: only what ended since
+        out.clear();
+        assert!(r.write(now - 120, &mut out));
+        assert_eq!(out, line("b", now - 60));
+        // older than the cache: the caller reads the files
+        out.clear();
+        assert!(!r.write(old, &mut out));
+        assert!(out.is_empty());
+        // a job ends: appended; time passes: the old ones go
+        r.push(now + 5, line("c", now + 5));
+        r.prune(now + RECENT_S - 1800);
+        assert_eq!(r.lines.len(), 2, "a ended before the new floor");
+        assert_eq!(r.lines.front().unwrap().1, line("b", now - 60));
+        assert_eq!(r.bytes, r.lines.iter().map(|(_, l)| l.len()).sum::<usize>());
+        // the line cap drops the oldest and raises the floor past them
+        for i in 0..RECENT_MAX_LINES as i64 + 3 {
+            r.push(now + 10 + i, line("x", now + 10 + i));
+        }
+        assert_eq!(r.lines.len(), RECENT_MAX_LINES);
+        assert_eq!(r.floor, now + 10 + 3);
+        assert!(!r.write(now, &mut out));
+        assert!(r.write(now + 13, &mut out));
+    }
+
+    #[test]
+    fn finished_job_is_answered_from_memory() {
+        let tmp = TmpDir::new("jobfin");
+        let cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
+        let mut t = Tracker::new(&cfg).unwrap();
+        let now = sys::now();
+        let lease = Lease { id: "L5".into(), label: "lint".into(), granted: (now - 100) as f64, ..Default::default() };
+        let mut j = Job::new(lease, "agent-coord-L5-1.scope", now - 100);
+        t.finish(&mut j, now);
+        let mut out = String::new();
+        t.write_json(&mut out, now - 86400);
+        assert!(out.contains(r#""done":[{"v":1,"lease":"L5""#), "{out}");
+        // the file holds it too (a restart loads it back)
+        let again = Recent::load(&t.files.dir, now);
+        assert_eq!(again.lines.len(), 1);
+        assert_eq!(again.lines[0].1, t.recent.lines[0].1);
+        // incremental: nothing ended since
+        out.clear();
+        t.write_json(&mut out, now + 1);
+        assert!(out.contains(r#""done":[]"#), "{out}");
+    }
+
+    /// Answer bytes per 'j' request with a synthetic busy day of 200 finished
+    /// jobs: the full 24 h window against the incremental ask.
+    #[test]
+    fn incremental_answer_is_small() {
+        let tmp = TmpDir::new("jobbytes");
+        let cfg = Config { data_dir: tmp.0.clone(), ..Default::default() };
+        let mut t = Tracker::new(&cfg).unwrap();
+        let now = sys::now();
+        for i in 0..200i64 {
+            let lease = Lease { id: format!("L{i}"), label: format!("cargo test -p crate{i}"), agent: "agent-x".into(), cores: 4.0, mem: 8e9, granted: (now - 86000 + i * 400) as f64, ..Default::default() };
+            let mut j = Job::new(lease, &format!("agent-coord-L{i}-1.scope"), now - 86000 + i * 400);
+            t.finish(&mut j, now - 85000 + i * 420);
+        }
+        let newest = t.recent.lines.back().unwrap().0;
+        let (mut full, mut inc) = (String::new(), String::new());
+        t.write_json(&mut full, now - 86400);
+        t.write_json(&mut inc, newest - 60);
+        eprintln!("j answer: full 24 h {} B, incremental {} B", full.len(), inc.len());
+        assert!(full.len() > 90_000, "{}", full.len());
+        assert!(inc.len() < 1000, "{}", inc.len());
     }
 
     /// Live, read-only check against the running agent-coord jobs (writes only
