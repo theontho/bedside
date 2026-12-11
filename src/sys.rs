@@ -184,8 +184,7 @@ pub fn now() -> i64 {
 
 /// Unix nanoseconds (wall clock).
 pub fn now_ns() -> i128 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0)
-        + test_skew() as i128 * 1_000_000_000
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i128).unwrap_or(0) + test_skew() as i128 * 1_000_000_000
 }
 
 /// Tests only: BEDSIDE_TEST_SKEW_DAYS=N moves the wall clock N days ahead,
@@ -193,9 +192,7 @@ pub fn now_ns() -> i128 {
 #[cfg(test)]
 fn test_skew() -> i64 {
     static SKEW: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *SKEW.get_or_init(|| {
-        std::env::var("BEDSIDE_TEST_SKEW_DAYS").ok().and_then(|d| d.parse::<i64>().ok()).unwrap_or(0) * 86400
-    })
+    *SKEW.get_or_init(|| std::env::var("BEDSIDE_TEST_SKEW_DAYS").ok().and_then(|d| d.parse::<i64>().ok()).unwrap_or(0) * 86400)
 }
 
 #[cfg(not(test))]
@@ -291,18 +288,59 @@ pub fn mkdirp(path: impl AsRef<Path>) -> io::Result<()> {
     b.create(path)
 }
 
+#[cfg(test)]
+thread_local! {
+    static NO_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: fsync() on this thread does nothing while the guard lives,
+/// for tests that write many files and do not test durability (a full
+/// flush takes ~10 ms on macOS).
+#[cfg(test)]
+#[must_use]
+pub fn test_no_flush() -> NoFlush {
+    NO_FLUSH.with(|f| f.set(true));
+    NoFlush
+}
+
+#[cfg(test)]
+pub struct NoFlush;
+
+#[cfg(test)]
+impl Drop for NoFlush {
+    fn drop(&mut self) {
+        NO_FLUSH.with(|f| f.set(false));
+    }
+}
+
+#[cfg(test)]
+fn no_flush() -> bool {
+    NO_FLUSH.with(|f| f.get())
+}
+
+#[cfg(not(test))]
+fn no_flush() -> bool {
+    false
+}
+
 /// Make a file's data and metadata durable, like fsync. On macOS fsync()
 /// only hands the data to the drive, which may keep it in its write cache;
 /// F_FULLFSYNC also flushes that cache. It falls back to fsync() where the
 /// file system does not support it.
 #[cfg(windows)]
 pub fn fsync(f: &File) -> io::Result<()> {
+    if no_flush() {
+        return Ok(());
+    }
     f.sync_all()
 }
 
 #[cfg(unix)]
 pub fn fsync(f: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    if no_flush() {
+        return Ok(());
+    }
     let fd = f.as_raw_fd();
     #[cfg(target_os = "macos")]
     if unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) } == 0 {
