@@ -2,6 +2,7 @@
 mod agents;
 mod appenergy;
 mod auth;
+mod budget;
 mod codec;
 mod collect;
 mod config;
@@ -44,6 +45,7 @@ usage: bedside [--host NAME|ADDR] [--config PATH]         TUI (default)
        bedside daemon [--data DIR] [--socket PATH]        collector + read-only API
               [--log FILE]                             messages to FILE, not stderr (the service's)
        bedside status                                     daemon and storage status
+       bedside reload                                     the daemon re-reads [retention] and [budget]
        bedside show [-n 30]                               the latest samples, one line each
        bedside tail [-n 10]                               the same, then follow new samples
        bedside summary --since 7d [--json]                metric statistics, power and cost
@@ -276,6 +278,7 @@ fn main() {
         "fuzz-chunks" => status::fuzz_chunks(&args),
         "recode" => status::recode(pos.get(1).map(String::as_str).unwrap_or(""), pos.get(2).map(String::as_str).unwrap_or("")),
         "status" => status::status(&cfg),
+        "reload" => status::reload(&cfg),
         "connect" if args.flag("--stdio") => proto::stdio_bridge(&cfg.socket),
         "connect" => {
             eprintln!("bedside: connect needs --stdio (the only transport so far)");
