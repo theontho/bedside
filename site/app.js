@@ -127,18 +127,35 @@ function niceMax(m) {
   for (const s of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (s * p >= m) return s * p;
   return 10 * p;
 }
-function ticks(max) {
+// Axis ticks: a 1, 2 or 5 step giving at most maxN ticks, so labels never
+// crowd a narrow plot.
+function ticks(max, maxN = 7) {
+  maxN = Math.max(2, maxN);
   const p = 10 ** Math.floor(Math.log10(max));
-  let step = p;
-  if (max / step > 6) step = 2 * p;
-  if (max / step > 6) step = 5 * p;
-  if (max / step < 2.5) step = p / 2;
-  if (max / step < 2.5) step = p / 5;
+  const steps = [p / 5, p / 2, p, 2 * p, 5 * p, 10 * p, 20 * p];
+  const step = steps.find((st) => max / st <= maxN - 1 + 1e-9) || steps[steps.length - 1];
   const out = [];
   for (let t = 0; t <= max + 1e-9; t += step) out.push(+t.toPrecision(6));
   return out;
 }
-function tickText(t, fmt) { return fmt ? fmt(t) : (t >= 1000 ? int(t) : String(+t.toPrecision(4))); }
+// 1,500 -> 1.5k, 2,000,000 -> 2M: short labels for narrow charts.
+function compact(v) {
+  const a = Math.abs(v);
+  const f = (x, u) => +x.toPrecision(x >= 100 ? 3 : 2) + u;
+  if (a >= 1e6) return f(v / 1e6, "M");
+  if (a >= 1000) return f(v / 1000, "k");
+  return String(+v.toPrecision(4));
+}
+// Three significant figures, so short times keep their differences: 0.144, 2.31, 23.4, 118.
+function sig3(v) { const a = Math.abs(v); return a >= 100 ? fx(v, 0) : a >= 10 ? fx(v, 1) : a >= 1 ? fx(v, 2) : fx(v, 3); }
+function tickText(t, fmt) { return fmt ? fmt(t) : compact(t); }
+// A bare number of five or more digits becomes 12.3k; text with units stays.
+function shortVal(text) {
+  const t = String(text ?? "");
+  if (!/^-?\d[\d,]*(\.\d+)?$/.test(t)) return t;
+  const v = +t.replace(/,/g, "");
+  return Math.abs(v) >= 10000 ? (+(v / 1000).toPrecision(4)) + "k" : t;
+}
 
 // px: the column's real width. The chart is then drawn at 1:1 so text keeps
 // its size in a narrow column, and label and value gutters fit their text.
@@ -146,7 +163,7 @@ function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt
   if (px) {
     const longest = (f) => rows.reduce((a, r) => Math.max(a, String(f(r) || "").length), 0);
     labelW = Math.min(labelW, Math.ceil(longest((r) => r.label) * 6.7) + 10);
-    valW = Math.min(valW, Math.ceil(longest((r) => r.na ? "" : r.text) * 6.3) + 10);
+    valW = Math.min(valW, Math.ceil(longest((r) => r.na ? "" : shortVal(r.text)) * 6.3) + 10);
     width = Math.max(px, labelW + valW + 60);
   }
   const top = 4, plotX = labelW, plotW = width - labelW - valW;
@@ -154,7 +171,7 @@ function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt
   const sx = (v) => plotX + (Math.max(0, v) / max) * plotW;
   const size = px ? `width:${width}px;max-width:100%` : `max-width:${Math.round(width * 1.2)}px`;
   let s = `<svg class="bars" viewBox="0 0 ${width} ${h}" style="${size}" role="img" aria-label="${esc(title || "")}">`;
-  for (const t of ticks(max)) {
+  for (const t of ticks(max, Math.floor(plotW / 44) + 1)) {
     if (t > max * 1.0001) continue;
     const x = sx(t);
     s += `<line class="gridline" x1="${x}" x2="${x}" y1="${top}" y2="${top + rows.length * rowH}"/>`;
@@ -175,7 +192,7 @@ function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt
         if (wdt > 0) s += `<rect class="bar" x="${xa}" y="${cy - bh / 2}" width="${wdt}" height="${bh}" rx="2" fill="${g.fill}"${g.opacity ? ` fill-opacity="${g.opacity}"` : ""}/>`;
         x0 += g.v;
       });
-      s += `<text class="val" x="${sx(x0) + 5}" y="${cy + 4}">${esc(r.text)}</text>`;
+      s += `<text class="val" x="${sx(x0) + 5}" y="${cy + 4}">${esc(shortVal(r.text))}</text>`;
     } else {
       const x1 = sx(r.v);
       s += `<rect class="bar" x="${plotX}" y="${cy - bh / 2}" width="${Math.max(1.5, x1 - plotX)}" height="${bh}" rx="2" fill="${color(r.id)}"${r.light ? ' fill-opacity="0.45"' : ""}/>`;
@@ -190,7 +207,7 @@ function barSVG(rows, { max, title, labelW = 96, width = 380, rowH = 22, tickFmt
         s += `<line class="maxtick" x1="${m}" x2="${m}" y1="${cy - 7}" y2="${cy + 7}"/>`;
         end = Math.max(end, m);
       }
-      s += `<text class="val" x="${end + 5}" y="${cy + 4}">${esc(r.text)}</text>`;
+      s += `<text class="val" x="${end + 5}" y="${cy + 4}">${esc(shortVal(r.text))}</text>`;
     }
     s += `</g>`;
   });
@@ -244,7 +261,9 @@ function renderPanels(el, panels, opts = {}) {
   }
   const old = host.querySelector(".sortseg");
   if (old) old.remove();
-  host.insertAdjacentHTML("beforeend", sortButton(el._sortMode));
+  // No switch where sorting would change nothing (a chart already in best order).
+  const sorted = panels.every((p) => bestOrder(p.rows).every((r, k) => r === p.rows[k]));
+  if (!sorted) host.insertAdjacentHTML("beforeend", sortButton(el._sortMode));
   if (!host._sortBound) {
     host._sortBound = true;
     host.addEventListener("click", (e) => {
@@ -516,7 +535,7 @@ function latencySections(D) {
       }),
     }));
     const el = $(id);
-    renderPanels(el, panels, { title, better, tickFmt: unit === "rows/s" ? (t) => (t >= 1000 ? t / 1000 + "k" : String(t)) : null });
+    renderPanels(el, panels, { title, better, tickFmt: null });
     const nRuns = nOf(test);
     el.insertAdjacentHTML("afterbegin", legendHTML([`bar: ${better === "higher" ? `median throughput of ${nRuns} runs` : `median of ${nRuns} runs`} (${unit}); ${better} is better`, ...(better === "lower" ? [`<span class="whisk" aria-hidden="true"></span> fastest to slowest run`] : [])]));
   };
@@ -548,9 +567,9 @@ function buildSections(D) {
   const mean = (v) => v.reduce((a, b) => a + b, 0) / v.length;
   const cell = (v) => {
     if (!v || !v.length) return "n/a";
-    if (v.length === 1) return fx(v[0], 1);
+    if (v.length === 1) return sig3(v[0]);
     const lo = Math.min(...v), hi = Math.max(...v);
-    return hi - lo >= 0.1 ? `${fx(mean(v), 1)} (${fx(lo, 1)}-${fx(hi, 1)})` : fx(mean(v), 1);
+    return hi - lo >= 0.1 ? `${sig3(mean(v))} (${sig3(lo)}-${sig3(hi)})` : sig3(mean(v));
   };
   const ORDER = [["zig", "zig", "Zig, empty global cache"], ["zig-warm", "zig", "Zig, std already compiled"], ["rs", "rs"], ["c", "c"], ["cpp", "cpp"],
     ["odin", "odin"], ["go", "go"], ["nim", "nim"], ["swift", "swift"], ["objc", "objc"], ["ts", "ts"], ["py", "py", "Python (compileall only)"],
@@ -569,7 +588,7 @@ function buildSections(D) {
         if (!v) return { id: o[1], label, na: o[0] === "go" || o[0] === "ts" ? "n/a: cross-compiled on the Mac" : "n/a" };
         const lo = Math.min(...v), hi = Math.max(...v);
         return { id: o[1], label, v: mean(v), lo: v.length > 1 && hi - lo >= 0.1 ? lo : null, hi: v.length > 1 && hi - lo >= 0.1 ? hi : null,
-          text: fx(mean(v), 1) + " s", tip: `<b>${esc(lab(o))}</b> · ${hn}<br>${title}: ${cell(v)} s<br>${v.length} runs`, tipText: `${lab(o)}, ${hn}: ${cell(v)} seconds` };
+          text: sig3(mean(v)) + " s", tip: `<b>${esc(lab(o))}</b> · ${hn}<br>${title}: ${cell(v)} s<br>${v.length} runs`, tipText: `${lab(o)}, ${hn}: ${cell(v)} seconds` };
       }),
     }));
     const el = $(id);
@@ -700,8 +719,8 @@ function sizeSections(D) {
       ...(P.length ? [pr ? both(pr.pi_installed_bytes, pr.pi_stripped_bytes) : "-"] : []),
       esc(r.linux_runtime_needed), esc(r.third_party_deps)];
   });
-  put("t-size", table(["port", "Mac", "gpu-box (installed / stripped)", ...(P.length ? ["Raspberry Pi 4, arm64 (installed / stripped)"] : []), "needs on Linux beyond libc", "third-party packages"], trs,
-    { caption: "Installed artifacts. macOS binaries are stripped as installed; on macOS every port uses only system libraries except where the runtime is named." + (P.length ? " The Raspberry Pi needs the same runtimes as gpu-box, built for arm64 (its Python is Debian's 3.13)." : ""), numCols: P.length ? [1, 2, 3] : [1, 2] }));
+  put("t-size", details("Show the table", table(["port", "Mac", "gpu-box (installed / stripped)", ...(P.length ? ["Raspberry Pi 4, arm64 (installed / stripped)"] : []), "needs on Linux beyond libc", "third-party packages"], trs,
+    { caption: "Installed artifacts. macOS binaries are stripped as installed; on macOS every port uses only system libraries except where the runtime is named." + (P.length ? " The Raspberry Pi needs the same runtimes as gpu-box, built for arm64 (its Python is Debian's 3.13)." : ""), numCols: P.length ? [1, 2, 3] : [1, 2] })));
 }
 
 function locSections(D) {
