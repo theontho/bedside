@@ -1207,6 +1207,296 @@ order the ports were written in (see Caveats) and adding build disk use:
 10. **TypeScript**: 1.4 to 3.5 times the CPU, 77 to 126 MB.
 11. **Python**: the costliest TUI and 5 to 30 times slower queries and imports.
 
+## 11 December: same interval everywhere (round 2)
+
+Round 1 (the [10 December](#10-december-sixteen-implementations-leveled)
+measurement) sampled every 2 s on the Mac, macOS's default, and every
+1 s on Linux. Round 2 repeated the whole measurement the same evening
+with every daemon at 1 s. The numbers are in the `*-dec11.csv` files in
+[shootout/](shootout/), the raw samples in `shootout/raw/*-dec11/`, and
+the charts on the project site's shootout pages, which now show round 2.
+
+**What changed in the method.**
+- Every port's `config.toml` on all three hosts got `interval = 1`, and
+  so did every latency scratch daemon (`latency.sh`, `SCRATCH_INTERVAL=1`).
+  Every daemon reported a 1 s interval in `status`. On the Mac, where the
+  default is 2 s, a 20 s export had 19 to 20 samples for every port, so
+  every port honoured the setting. Linux already sampled at 1 s, so the
+  same check cannot show that the Linux ports read the key.
+- The runtime windows started at 21:20 PST on 10 December (epoch
+  1796966400), with round 1's offsets: idle 21:20 to 21:35, TUI 21:36:30
+  to 21:46:30, the remote no-client windows 21:47:30, the gpu-box fleet
+  window 21:53:35, the Mac fleet window 21:59:55, and the many-process
+  window on gpu-box 22:06 to 22:21. The daemons had run for 81 to 85
+  minutes (round 1: at least 49).
+- Build time and build disk were measured on gpu-box as well as the
+  Mac. Round 1 had the Mac only.
+- Parity ran the full harness, not `--quick`, with `--skip hostile-auth`.
+  Round 1's parity runs never finished, so no `parity-*-dec10.csv` exists.
+- The services and scripts were otherwise as in round 1: the same units
+  (`Nice=5`, `Restart=on-failure`, no CPU or IO weights), the same build
+  commands, and the same fixed-data latency method with 10 runs (import 5).
+
+**What repeated.** On Linux, round 2 reproduced round 1. Per port, the
+idle daemons came to ×1.00 of round 1 on gpu-box and ×0.99 on nas, and
+the TUIs ×0.98 and ×0.99 (medians over the sixteen), with the same three
+leaders and the same three trailers in each. The single exception is
+TypeScript's idle daemon, below. Two gpu-box windows rose for every port,
+and in both gpu-box held more processes than in round 1:
+
+| window (gpu-box) | median ratio, round 2 / round 1 | processes, round 1 → round 2 | load (1 min), round 1 → round 2 |
+|---|---|---|---|
+| daemon serving its TUI | ×1.19 (×1.02 to ×1.25) | 1,580 → 1,927 (663 to 3,806) | 20.7 → 44.3 |
+| idle, many processes | ×1.28 (×1.17 to ×1.36) | 2,180 → 3,723 (2,637 to 5,632) | 10.7 → 34.9 |
+| fleet TUI | ×1.11 | 1,426 → 1,635 | 16.4 → 27.1 |
+
+In the many-process window, other users' processes came on top of the
+1,700 `sleep` processes the window adds, so walking `/proc` added 0.09
+to 0.13 points to each daemon over its idle window, against 0.03 to 0.05
+in round 1 (TypeScript 0.05, because its idle window held the garbage
+collection described below). On nas, whose process count did not change (about 450), the
+daemons serving a TUI came to ×0.99 of round 1.
+
+**What changed: the Mac.** Sampling every second raised the Mac's costs
+by about the same factor for every port (medians over ports):
+
+| window (Mac) | median ratio, round 2 / round 1 | range over ports |
+|---|---|---|
+| idle daemon | ×1.37 | ×1.31 (Objective-C) to ×1.85 (TypeScript) |
+| daemon serving its TUI | ×1.44 | ×1.40 (Kotlin/Native) to ×1.62 (Go) |
+| TUI | ×1.52 | ×1.40 (Java) to ×1.76 (TypeScript) |
+| remote daemon, no client | ×1.35 | ×1.23 (Odin) to ×1.51 (Go) |
+| daemon serving a fleet TUI | ×1.17 | ×1.11 (Odin) to ×1.38 (Go) |
+| fleet TUI | ×1.10 | ×0.93 (TypeScript) to ×1.23 (Python) |
+
+Idle daemon CPU, % of one core:
+
+| port | Mac round 1 (2 s) | Mac round 2 (1 s) | ratio | gpu-box round 1 | gpu-box round 2 | nas round 1 | nas round 2 |
+|---|---|---|---|---|---|---|---|
+| Zig | 0.184 | 0.251 | 1.36x | 0.151 | 0.149 | 0.093 | 0.090 |
+| Rust | 0.172 | 0.229 | 1.33x | 0.151 | 0.149 | 0.092 | 0.089 |
+| C | 0.186 | 0.249 | 1.34x | 0.149 | 0.149 | 0.089 | 0.088 |
+| C++ | 0.186 | 0.251 | 1.35x | 0.147 | 0.144 | 0.092 | 0.088 |
+| Odin | 0.178 | 0.238 | 1.34x | 0.149 | 0.146 | 0.090 | 0.088 |
+| Go | 0.193 | 0.310 | 1.61x | 0.199 | 0.179 | 0.129 | 0.128 |
+| Nim | 0.183 | 0.254 | 1.39x | 0.150 | 0.152 | 0.093 | 0.091 |
+| Swift | 0.196 | 0.262 | 1.34x | 0.156 | 0.157 | 0.097 | 0.093 |
+| Objective-C | 0.189 | 0.248 | 1.31x | 0.169 | 0.169 | 0.104 | 0.101 |
+| Python | 0.267 | 0.409 | 1.53x | 0.240 | 0.248 | 0.162 | 0.164 |
+| TypeScript | 0.284 | 0.526 | 1.85x | 0.396 | 0.466 | 0.312 | 0.463 |
+| Java | 0.220 | 0.308 | 1.40x | 0.217 | 0.216 | 0.163 | 0.162 |
+| C# | 0.192 | 0.259 | 1.35x | 0.177 | 0.178 | 0.121 | 0.120 |
+| Kotlin/Native | 0.203 | 0.283 | 1.39x | 0.187 | 0.190 | 0.131 | 0.132 |
+| Kotlin/JVM | 0.240 | 0.331 | 1.38x | 0.219 | 0.216 | 0.149 | 0.149 |
+| Common Lisp | 0.207 | 0.283 | 1.37x | 0.172 | 0.172 | 0.109 | 0.109 |
+
+**Go on the Mac** rose most (×1.61 idle, ×1.62 serving a TUI). With two
+sampling rates, each port's Mac idle cost splits into a fixed part and a
+part per sample. Going from one sample every 2 s to one a second added
+0.117 points to Go, against 0.057 to 0.091 for the other compiled ports
+(Java and Kotlin/JVM included), while Go's fixed part is the smallest
+(0.076 points; Zig's is 0.117). Go's cost on macOS is therefore dominated
+by the work it does on each sample, plausibly the cgo calls into
+IOReport, SMC and IOKit made on every sample (each cgo call switches
+stacks and threads). It was not profiled further. Python (×1.53) and
+TypeScript (×1.85) show the same pattern, more strongly.
+
+**TypeScript's idle daemon on Linux** rose from 0.312 to 0.463% on nas
+and from 0.396 to 0.466% on gpu-box. Nothing about the build or the
+settings changed: `testlangs/ts` is byte-identical between the rounds,
+both were built on gpu-box with Bun 1.3.13 and the same flags, and the
+units run the same command with only `BUN_JSC_numberOfGCMarkers=1` set.
+In the 10-second samples each host's idle window has exactly one interval
+with a burst of 1.1 to 1.55 s of CPU (gpu-box 11.2% at about 21:27:50,
+nas 15.5% at about 21:32:20); every other interval is at 0.1 to 0.8%, as
+in round 1. The burst is a JavaScriptCore full collection: on nas the
+resident memory fell from 89 to 52 MB around it, and on gpu-box it had
+grown steadily (124 MB mean, against 72 MB in round 1) up to the burst.
+The idle heap grows by roughly 0.1 to 0.2 MB/s and is collected in a
+1 to 1.5 s burst every so often, so a 15-minute window catches none or
+one. The daemons were about 90 minutes old in this window, against about
+50 in round 1, so the heap probably reached the full-collection threshold
+inside the window this time and not last time.
+- Mean over the window, collection included: 0.463% (nas), 0.466% (gpu-box).
+- Steady state, the window without that interval: 0.294% (nas), 0.345%
+  (gpu-box), at or below round 1.
+
+Both are real costs of a garbage-collected daemon: the first is what it
+costs over time, the second what it costs between collections. No other
+window of either round, and no other port, had such a burst. This is
+also why TypeScript's sub-windows spread so widely (nas 0.277 to 0.797).
+
+**Tie groups.** The compiled ports (Zig, Rust, C, C++, Odin, Nim, Swift,
+Objective-C) are often closer to each other than the measurement can
+separate. The spread is taken two ways: each port's lowest to highest
+sub-window (median over the eight), and, on Linux, the largest change of
+a compiled port between rounds, which used the same settings there.
+Where their whole range is about that size, their order is not a result,
+and the pairs that swapped places between rounds (out of 28) show it:
+
+| window | host | tie group | range (% of a core) | sub-window spread | largest change between rounds | pairs swapped |
+|---|---|---|---|---|---|---|
+| idle daemon | nas | Zig, Rust, C, C++, Odin, Nim (Swift 0.093, Objective-C 0.101) | 0.088-0.091 | 0.003 | 0.004 | 0 |
+| idle daemon | gpu-box | Zig, Rust, C, C++, Odin, Nim (Swift 0.157, Objective-C 0.169) | 0.144-0.152 | 0.007 | 0.003 | 2 |
+| idle daemon | Mac | all eight, and C# | 0.229-0.262 | 0.055 | (interval changed) | 8 |
+| daemon serving its TUI | nas | all eight | 0.325-0.368 | 0.042 | 0.033 | 8 |
+| daemon serving its TUI | gpu-box | all eight | 0.695-0.778 | 0.367 | 0.145 | 9 |
+| daemon serving its TUI | Mac | all eight, C# and Go | 0.593-0.653 | 0.113 | (interval changed) | 7 |
+| daemon serving a fleet TUI | gpu-box | all eight | 0.473-0.547 | 0.484 | 0.067 | 6 |
+| daemon serving a fleet TUI | Mac | all eight, C# and Go | 0.367-0.403 | 0.059 | (interval changed) | 13 |
+| remote daemon, one fleet TUI from gpu-box | nas | all eight | 0.237-0.273 | 0.026 | 0.010 | 1 |
+| remote daemon, one fleet TUI from gpu-box | Mac | all eight, and C# | 0.470-0.523 | 0.142 | (interval changed) | 5 |
+| idle, many processes | gpu-box | all eight | 0.239-0.261 | 0.052 | (process count changed) | 7 |
+
+The sub-window spread is large on gpu-box because load spikes there lift
+every port at once; on nas, where the load was similar in both rounds,
+single compiled daemons serving a TUI still moved by up to 0.033 points
+between rounds, against a group range of 0.043. The TUIs are the
+exception: their order repeated (0 to 2 pairs swapped on each host), and
+Zig had the cheapest TUI on all three hosts in both rounds.
+
+**Export size.** The one-day export of the fixed data is 9,463,648 bytes
+on the Mac in round 2, against 4,740,059 in round 1: the 2 s step halved
+the rows. Linux is unchanged at 13,393,493 bytes on nas and 16,445,809 on
+gpu-box. So of round 1's gap between the Mac's export and the Linux
+hosts', a factor of two was the sampling interval, and the rest is the
+different set of series each host collects. Mac export and summary times
+in round 2 are therefore not comparable with round 1's; the 7-day export is
+the same size in both rounds (2.40 MB on the Mac).
+
+**Latency.** Every host was busier than in round 1 (load averages of
+13 to 35 against 7 to 17), so compare ports within the round. On nas,
+at nearly twice round 1's load, the latency tests took a median 1.23
+times as long as in round 1; on gpu-box, at twice the load, 0.96 times,
+with ports moving both ways. The orders of the groups did not change:
+the compiled ports first paint in 30 to 64 ms, TypeScript and Python in
+84 to 145 ms, the JVM ports in 156 to 271 ms; Python remains 7 to 28
+times slower than C++ at export and import. On the Mac, the Common
+Lisp and Kotlin/JVM imports took twice as long as in round 1 (43k and
+57k rows/s, against 97k and 116k); both come from the rerun described
+below.
+
+**Builds.** The Mac's build times repeated round 1's within 15% (most
+within 5%). gpu-box, measured for the first time since 7 December, is
+the slower host for most ports: Zig 120 s from empty caches (Mac 84 s),
+Kotlin/Native 106 s (74 s), Kotlin/JVM 63 s (44 s), Odin 32 s (21 s),
+C# 17 s (10 s), and Odin's no-op rebuild 33 s (20 s). The development
+builds of Zig, C, C++, Rust and Objective-C take 1.4 to 2.6 times their
+Mac size on gpu-box, and Swift's half (82 MB against 165). Lines of code
+differ from round 1 only in Nim (+13), Java (+1) and Common Lisp (+2
+test lines). Data: `builds-dec11.csv`, `build-disk-dec11.csv`,
+`loc-dec11.csv`, `toolchains-dec11.csv` (the same toolchains as round 1).
+
+**Parity** (full harness, `--skip hostile-auth`, Zig as the reference).
+- **Mac** (22:23 on 10 December to 00:54 on 11 December, 4 parallel jobs,
+  `parity-mac-dec11.csv`): Rust, C, C++, Odin, Nim, Swift, Objective-C,
+  TypeScript, Java, C#, Kotlin/Native and Kotlin/JVM matched Zig in all 22
+  scored check groups. Go, Python and Common Lisp matched in 21: each
+  differed in 1 of the 41 `hostile-client-answers` cases, the 1.5 MiB
+  pipelined burst (39,321 queries), which failed with "connect failed:
+  TimeoutError('timed out')". That is the probe's 5-second socket timeout
+  on `sendall`: the daemon had not read the burst within 5 s. The daemons
+  stayed alive and answered "ok". The run was under heavy load (the
+  15-minute load average was about 21 at its end). Rechecked alone at
+  00:55 with `--only hostile-client -j 1 vitals-zig vitals-go vitals-py
+  vitals-lisp`, all three answered `R(nb=10,ns=1,tier=1m)` like Zig and
+  were identical in all 41 cases. So the difference is load-dependent
+  timing, not protocol. [PARITY.md](PARITY.md) already records that
+  Python needs 4.2 s to read the burst; under load, Go and Common Lisp
+  are now as close to the limit.
+- **gpu-box** (third run, 01:27 to 04:00 on 11 December, kernel 7.3.6;
+  the first two were cut off by gpu-box's shutdown at 23:11 and by the
+  system-update reboot of both Linux hosts at 01:24, see the deviations):
+  Rust, C, C++, Odin, Go, Nim, Swift, Objective-C, TypeScript and C#
+  matched Zig in every check group. The other five differed in one or two
+  groups, for two reasons, neither a protocol difference:
+  - timing under load: Python missed the same 1.5 MiB burst as on the
+    Mac, and Common Lisp also timed out on a 65,535-series query. Rerun
+    alone, Common Lisp matched Zig; Python still needs longer than the
+    5-second probe on gpu-box, as [PARITY.md](PARITY.md) records;
+  - clock-anchored summaries: Java, Kotlin/Native, Kotlin/JVM and Common
+    Lisp start 1 to 2 s after Zig and their summary windows end at "now",
+    so only the start and end times differ (the end minute in the text
+    output). Every other field matched, and a recheck reproduced it.
+
+**Deviations, in order.**
+- The Mac ports were rebuilt and reinstalled at 19:53 to 19:54, on battery
+  power, overlapping the start of the Mac's leased build-timing run, which
+  may inflate its first clean build times. All 16 LaunchAgents restarted
+  at 19:54:16.
+- Java's Mac daemon then exited 1 with no message: round 1's `vitals-java`
+  had left `lock` at mode 0240 and three `jobs/` files at 000 in
+  `~/.local/state/vitals-java`, and the new daemon fails on EACCES without
+  saying so (a Java port finding). The four files were set to 0600,
+  nothing was deleted, and Java started at 19:55:53.
+- A round-1 Mac latency sampler, orphaned at 17:30, sampled every 10 s
+  until it was stopped at 19:59, during the reinstall and the build runs.
+  It was stopped before any round-2 window.
+- Round 1's gpu-box full parity run, which a stop at 18:18 had missed, ran
+  until it was killed at 20:02. It overlapped the gpu-box reinstall but no
+  window and none of the gpu-box timed builds, whose lease queued behind
+  other projects' until 20:15.
+- gpu-box's development-disk row for TypeScript failed (exit 127; the
+  user-level Bun install has no `bunx` link) and was rerun alone at 21:10
+  with a `bunx` link; it measured the same 86,632 KB.
+- gpu-box's windows held more processes than in round 1 (above), from
+  other users' jobs: 3,723 on average in the many-process window, up to
+  5,632.
+- The Mac switched to battery at 22:17:12, during the fixed-data latency
+  run (22:05:31 to 22:22:56). The ports up to TypeScript had finished on
+  AC by 22:16:47; Java (mixed), C#, Kotlin/Native, Kotlin/JVM and Common
+  Lisp ran on battery, and their rows were discarded. No runtime window
+  overlapped the battery period: the Mac's last window ended at 22:04:57
+  and every power snapshot at the window edges reads "AC Power".
+- Those five were rerun on the Mac after parity. Rerun 1 (01:12 to 01:19)
+  had an 8-second battery blip during Kotlin/Native, picked a JVM without
+  AOT-cache support for Kotlin/JVM because `JAVA_HOME` was not set, and ran
+  at a load of 59 to 258 from someone else's `rustc` builds. Rerun 2
+  (01:20 to 01:22, the two Kotlin builds) ran at a load of 42 to 139. Both
+  are discarded. Rerun 3 (01:23:15 to 01:29:47, all five, on AC, with
+  `JAVA_HOME`) is the one used, at a load of 17.7 (8.6 to 26.9) against
+  19.1 (6.6 to 47.7) in the main run. `latency-background-dec11.csv` has
+  both Mac rows (`latency` and `latency-rerun`); it does not break the load
+  down per port.
+- The latency runs shared their hosts with other work: an unrelated
+  Python job using about 1.3 cores on the Mac (load 19.1), other users'
+  Chromium and Python using about 3.5 cores on gpu-box (load 35.4), and
+  Python jobs on nas (load 12.8). Every row is valid: each export matches
+  Zig's byte count exactly, each summary is within 2% of Zig's, every
+  command exited 0, and every first-frame run reached a full frame.
+- The Mac ran on battery during parity from 23:10:41 to 23:15:46 and from
+  00:33:46. Parity does not measure time, so it was not rerun.
+- gpu-box shut down cleanly at 23:11 on 10 December (the journal ends with
+  an orderly stop) and was back at about 23:58. Its first full parity run
+  had finished the cli, flags and dump groups and was in dump-hist; it is
+  discarded. A second run started from scratch at 00:06.
+- Both gpu-box and nas shut down cleanly at 01:24 on 11 December and came
+  back at 01:25 on kernel 7.3.6 (from 7.2.15), a system update unrelated
+  to this measurement. Every Linux runtime and latency measurement had
+  finished by 22:49 on 10 December, on 7.2.15. The second gpu-box parity
+  run was killed in dump-hist by this reboot; the third started at 01:27.
+- All 16 services were stopped and disabled at 01:30 on 11 December on
+  all three hosts (LaunchAgents booted out and disabled, systemd user
+  units disabled with `--now`); their binaries, configurations and unit
+  files are kept.
+
+**Files.** Runtime: [idle-dec11.csv](shootout/idle-dec11.csv),
+[procs-dec11.csv](shootout/procs-dec11.csv),
+[tui-dec11.csv](shootout/tui-dec11.csv),
+[fleet-dec11.csv](shootout/fleet-dec11.csv),
+[fleet-remote-dec11.csv](shootout/fleet-remote-dec11.csv) and their
+`*-background-dec11.csv` load and process files. Latency:
+[latency-dec11.csv](shootout/latency-dec11.csv),
+[latency-background-dec11.csv](shootout/latency-background-dec11.csv).
+Builds: [builds-dec11.csv](shootout/builds-dec11.csv),
+[build-disk-dec11.csv](shootout/build-disk-dec11.csv),
+[binaries-dec11.csv](shootout/binaries-dec11.csv),
+[loc-dec11.csv](shootout/loc-dec11.csv),
+[toolchains-dec11.csv](shootout/toolchains-dec11.csv). Parity:
+[parity-mac-dec11.csv](shootout/parity-mac-dec11.csv),
+[parity-gpu-dec11.csv](shootout/parity-gpu-dec11.csv). Raw samples: `shootout/raw/*-dec11/`.
+`shootout/CURRENT` is `dec11`, so the site shows these files.
+
 ## 10 December: sixteen implementations, leveled
 
 The comparison was widened and re-run on 10 December. Five
@@ -1253,6 +1543,12 @@ and the charts on the project site's shootout pages.
 when these numbers were published. The daemons sampled every 2 s on the
 Mac and every 1 s on Linux, as before; a run with the same interval
 everywhere is planned. The sections above remain the 7 December round.
+(All three were done in round 2: see
+[11 December](#11-december-same-interval-everywhere-round-2). The parity
+re-run of round 1 never finished. Round 2 also shows that the Mac's
+one-day export in this round, 4.74 MB, is half its size at 1 s: of the
+difference from Linux's 13.4 to 16.4 MB, a factor of two was the sampling
+interval and the rest the different set of series each host collects.)
 
 ## Known gaps and their fixes (added 10 December)
 

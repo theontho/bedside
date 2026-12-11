@@ -1,2 +1,2 @@
 host,window,seconds,load1_mean,load1_min,load1_max,procs_mean,procs_min,procs_max,busiest_other (mean % of a core over the window)
-gpu-box,procs,900,10.65,5.01,23.53,2180,2156,2195,qemu-system-x86_64 391%; python 272%; claude 1%; tailscaled 0%; java 0%; [kcompactd0] 0%; systemd 0%; 1:2-memcg] 0%
+gpu-box,procs,900,34.93,12.21,70.92,3723,2637,5632,python 295%; chromium 50%; python3 33%; claude 4%; agent-coord 1%; [pt_main_thread] 1%; [kswapd0] 0%; node 0%
