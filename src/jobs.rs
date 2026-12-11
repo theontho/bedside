@@ -357,6 +357,9 @@ pub struct Tracker {
     files: Files,
     /// summaries of the jobs that ended in the last 25 h
     recent: Recent,
+    /// the last per-label totals answered: (since, computed at, JSON);
+    /// reused for a minute by requests for about the same window
+    groups_cache: Option<(i64, i64, String)>,
     #[cfg(target_os = "linux")]
     procs_buf: Vec<crate::collect::nvml::ProcessInfo>,
     #[cfg(target_os = "linux")]
@@ -401,6 +404,7 @@ impl Tracker {
             last_retention: 0,
             files: Files { dir, scratch: Scratch::new() },
             recent,
+            groups_cache: None,
             #[cfg(target_os = "linux")]
             procs_buf: vec![Default::default(); 256],
             #[cfg(target_os = "linux")]
@@ -912,6 +916,34 @@ impl Tracker {
         // agent-coord is optional: say whether its state file exists
         let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
         out.push_str(if found { "],\"agent_coord\":true}" } else { "],\"agent_coord\":false}" });
+    }
+
+    /// The `j` answer with `proto::JOBS_GROUPS`: the running jobs and, in
+    /// place of every finished one, their totals by label since `since`
+    /// (`groups`), and `oldest`, the end of the oldest finished job kept
+    /// when the files keep less than asked.
+    pub fn write_groups_json(&mut self, out: &mut String, since: i64, agents: &[AgentLink]) {
+        let now = sys::now();
+        out.push_str("{\"live\":[");
+        for (i, j) in self.jobs.iter().filter(|j| j.alive).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let al = agents.iter().find(|a| !a.lease.is_empty() && a.lease == j.lease.id);
+            live_json_with_agent(out, j, now, al);
+        }
+        let _ = write!(out, "],\"from\":{since}");
+        let fresh = matches!(&self.groups_cache, Some((s, at, _)) if (s - since).abs() < 300 && now - at < 60);
+        if !fresh {
+            let mut g = String::new();
+            groups_json(&self.files.dir, since, &mut g);
+            self.groups_cache = Some((since, now, g));
+        }
+        if let Some((_, _, g)) = &self.groups_cache {
+            out.push_str(g);
+        }
+        let found = std::fs::metadata(self.agent_coord_dir.join("state.json")).is_ok();
+        out.push_str(if found { ",\"agent_coord\":true}" } else { ",\"agent_coord\":false}" });
     }
 
     /// Series of one job (lease id or unit) as a query result (tier "job").
@@ -1788,6 +1820,94 @@ pub fn append_summaries(dir: &Path, since: i64, out: &mut String) {
     });
 }
 
+/// Most labels a `groups` answer lists (the most energy first).
+const MAX_GROUPS: usize = 200;
+
+/// `,"groups":[...]` (and `,"oldest":T`): the finished jobs that ended at
+/// or after `since`, summed by label.
+fn groups_json(dir: &Path, since: i64, out: &mut String) {
+    #[derive(Default)]
+    struct G {
+        jobs: u64,
+        wall: f64,
+        used_core_s: f64,
+        res_core_s: f64,
+        p95_max: f64,
+        mem_peak: f64,
+        vram_peak: f64,
+        gpu_s: f64,
+        e_gpu_wh: f64,
+        wh: f64,
+        last: i64,
+    }
+    let mut by: std::collections::HashMap<String, G> = std::collections::HashMap::new();
+    for_each_summary(dir, since, |end, line| {
+        let Ok(v) = crate::json::parse(line) else { return };
+        let n = |k: &str| v.num_of(k).unwrap_or(0.0);
+        let label = v.str_of("label");
+        let g = by.entry(if label.is_empty() { v.str_of("unit").to_string() } else { label.to_string() }).or_default();
+        let wall = n("wall");
+        g.jobs += 1;
+        g.wall += wall;
+        g.used_core_s += n("cores_avg") * wall;
+        g.res_core_s += n("res_cores") * wall;
+        g.p95_max = g.p95_max.max(n("cores_p95"));
+        g.mem_peak = g.mem_peak.max(n("mem_peak"));
+        g.vram_peak = g.vram_peak.max(n("vram_peak"));
+        g.gpu_s += n("gpu_active_s");
+        g.e_gpu_wh += n("e_gpu_wh");
+        g.wh += n("e_wh");
+        g.last = g.last.max(end);
+    });
+    let mut list: Vec<(String, G)> = by.into_iter().collect();
+    list.sort_by(|a, b| b.1.wh.total_cmp(&a.1.wh).then(b.1.jobs.cmp(&a.1.jobs)));
+    out.push_str(",\"groups\":[");
+    for (i, (label, g)) in list.iter().take(MAX_GROUPS).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"label\":");
+        crate::json::write_str(out, label);
+        let _ = write!(
+            out,
+            ",\"jobs\":{},\"wall_s\":{:.0},\"used_core_h\":{:.3},\"res_core_h\":{:.3},\"cores_p95_max\":{:.2},\"mem_peak\":{:.0},\"vram_peak\":{:.0},\"gpu_h\":{:.3},\"e_gpu_wh\":{:.3},\"wh\":{:.3},\"last\":{}}}",
+            g.jobs,
+            g.wall,
+            g.used_core_s / 3600.0,
+            g.res_core_s / 3600.0,
+            g.p95_max,
+            g.mem_peak,
+            g.vram_peak,
+            g.gpu_s / 3600.0,
+            g.e_gpu_wh,
+            g.wh,
+            g.last
+        );
+    }
+    let _ = write!(out, "],\"groups_more\":{}", list.len().saturating_sub(MAX_GROUPS));
+    // the files reach back less far than asked (a day of slack)
+    if let Some(oldest) = oldest_kept(dir)
+        && oldest > since + 86400
+    {
+        let _ = write!(out, ",\"oldest\":{oldest}");
+    }
+}
+
+/// The end of the oldest finished job kept: the first summary of the
+/// oldest month file.
+fn oldest_kept(dir: &Path) -> Option<i64> {
+    let mut names: Vec<String> = sys::list_dir(dir).into_iter().filter(|n| n.len() == 13 && n.ends_with(".jsonl")).collect();
+    names.sort();
+    for name in names {
+        let Ok(data) = sys::read_file(dir.join(&name), 256 << 20) else { continue };
+        let data = String::from_utf8_lossy(&data);
+        if let Some(end) = data.split('\n').filter(|l| l.starts_with('{') && l.ends_with('}')).filter_map(summary_end).min() {
+            return Some(end);
+        }
+    }
+    None
+}
+
 /// Call `f(end, line)` for each summary line of the month files that ended
 /// at or after `since`, in file order (oldest month first).
 fn for_each_summary(dir: &Path, since: i64, mut f: impl FnMut(i64, &str)) {
@@ -1990,6 +2110,40 @@ mod tests {
         j.last[s::CPU] = 150;
         live_json(&mut live, &j, 1100);
         assert!(live.contains(r#","now":{"cpu":1.5},"spark":[null,"#));
+    }
+
+    /// Totals by label: summed per label (the most energy first), the
+    /// window from `since`, and `oldest` when the files keep less.
+    #[test]
+    fn groups_sum_by_label_and_say_how_far_back() {
+        let dir = TmpDir::new("jobgroups");
+        let now = 1_800_000_000;
+        let line = |l: &str, end: i64, wh: f64, gpu: &str| {
+            format!(
+                r#"{{"lease":"x","label":"{l}","end":{end},"wall":3600,"res_cores":4,"cores_avg":2,"cores_p95":3.5,"mem_peak":1000,"vram_peak":{gpu},"gpu_active_s":{gpu},"e_gpu_wh":1,"e_wh":{wh}}}"#
+            )
+        };
+        let body = [
+            line("build", now - 5 * 86400, 2.0, "null"),
+            line("train", now - 3 * 86400, 50.0, "1800"),
+            line("build", now - 86400, 3.0, "null"),
+            line("old", now - 40 * 86400, 1.0, "null"),
+        ]
+        .join("\n");
+        std::fs::write(dir.0.join(format!("{}.jsonl", month_name(now))), body).unwrap();
+        let mut out = String::new();
+        groups_json(&dir.0, now - 7 * 86400, &mut out);
+        let v = crate::json::parse(&format!("{{\"x\":0{out}}}")).unwrap();
+        let g = v.get("groups").and_then(crate::json::Value::as_arr).unwrap();
+        assert_eq!(g.len(), 2, "{out}");
+        assert_eq!((g[0].str_of("label"), g[0].num_of("gpu_h"), g[0].num_of("vram_peak")), ("train", Some(0.5), Some(1800.0)));
+        assert_eq!((g[1].str_of("label"), g[1].num_of("jobs"), g[1].num_of("wh")), ("build", Some(2.0), Some(5.0)));
+        assert_eq!((g[1].num_of("used_core_h"), g[1].num_of("res_core_h")), (Some(4.0), Some(8.0)));
+        assert_eq!(v.num_of("oldest"), None, "the files reach back far enough");
+        // a year asked, the files keep from the oldest job on
+        let mut out = String::new();
+        groups_json(&dir.0, now - 365 * 86400, &mut out);
+        assert!(out.contains(&format!(r#""oldest":{}"#, now - 40 * 86400)), "{out}");
     }
 
     #[test]

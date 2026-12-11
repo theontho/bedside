@@ -146,11 +146,11 @@ would only run into the rate limit.
 | `i`  | info        | none | `I` |
 | `s`  | subscribe   | none | `D`, then `L` every sample (and a new `D` before the first `L` whose directory changed) |
 | `c`  | query       | i64 start, i64 end, u32 step, u16 n, n × str16 name | `C`, or `R` when that is not larger |
-| `j`  | jobs        | i64 since (0 = live jobs only) | `J` |
+| `j`  | jobs        | i64 since (0 = live jobs only), optional u8 flags (1 = `groups`: the finished jobs since `since` summed by label instead of listed; daemons with `job_groups=1` in their info) | `J`; with `groups`: `live`, `from`, `groups` (label, jobs, wall_s, used_core_h, res_core_h, cores_p95_max, mem_peak, vram_peak, gpu_h, e_gpu_wh, wh, last; the most energy first, at most 200), `groups_more`, and `oldest` when the files keep less than asked |
 | `k`  | job series  | str16 key (lease id such as `L123`, or the job's unit name) | `C` or `R` (tier `job`), as for `c` |
 | `p`  | processes   | u8 sort key (0 cpu, 1 mem, 2 disk, 3 net, 4 energy, 5 time), u16 n | `P` |
 | `n`  | sensors     | none | `N` |
-| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days) | `G` |
+| `g`  | agents      | i64 since (0 = no per-day rows), u8 flags (1 = no details, 2 = `periods`: per-kind totals for today, yesterday, the last 7 and 30 days), optional u16 days (with 2: a period of the last that many days too, named `<days>d`) | `G`; with `periods`, `oldest`: the first day kept |
 | `l`  | reload      | none | `O`; over TCP always `E` `LocalOnly` |
 
 The info says which of `p`, `n` and `g` a daemon serves (`procs=…`;

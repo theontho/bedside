@@ -257,6 +257,9 @@ fn tokens_of(v: &[i64], interval: u32) -> f64 {
 pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
     let now = sys::now();
     let apply = args.flag("--apply");
+    // only the per-day totals (no token series: a long --since would fill
+    // the rollups with history nobody plots)
+    let days_only = args.flag("--days-only");
     let since = crate::report::parse_since(args.opt("--since"), "30d")?;
     let tiers = cfg.tiers;
     // whole minutes; the open hour belongs to the daemon's write-ahead log
@@ -296,7 +299,11 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
 
     // raw chunks in the range
     let raw_dir = store::tier_dir(root, tiers.raw.name);
-    let raw_starts: Vec<i64> = store::list_chunks(&raw_dir).into_iter().filter(|&s| s >= start && s + tiers.raw.chunk_secs as i64 <= end).collect();
+    let raw_starts: Vec<i64> = if days_only {
+        Vec::new()
+    } else {
+        store::list_chunks(&raw_dir).into_iter().filter(|&s| s >= start && s + tiers.raw.chunk_secs as i64 <= end).collect()
+    };
     // compare: tokens per kind, stored (raw chunks) and from the logs
     let mut stored: BTreeMap<String, f64> = BTreeMap::new();
     let mut fresh: BTreeMap<String, f64> = BTreeMap::new();
@@ -357,7 +364,7 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
     // hours without a raw chunk: the rollups get the per-minute values
     let mut gap_hours = 0;
     let mut h = start.div_euclid(3600) * 3600;
-    while h < end {
+    while !days_only && h < end {
         let (a, b) = (h.max(start), (h + 3600).min(end));
         h += 3600;
         if raw_minutes.contains(&a.div_euclid(60)) {
@@ -377,22 +384,59 @@ pub fn run(cfg: &Config, args: &crate::Args) -> io::Result<()> {
         }
     }
     // per-day rows stored without a cost that the recount can price (a
-    // newer parser reads the cost from the log)
-    let state_path = root.join("agents").join(super::STATE_FILE);
-    if let Ok(text) = std::fs::read_to_string(&state_path) {
+    // newer parser reads the cost from the log), in the state file (the
+    // last days) and the days file (older ones)
+    let adir = root.join("agents");
+    let mut stored_oldest: Option<String> = None;
+    for name in [super::STATE_FILE, super::DAYS_FILE] {
+        let path = adir.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        if let Some(((d, ..), _)) = super::parse_state(&text).days.first_key_value()
+            && stored_oldest.as_ref().is_none_or(|o| d < o)
+        {
+            stored_oldest = Some(d.clone());
+        }
         let (fixed, n, usd) = fill_day_costs(&text, &tr.days);
-        if n > 0 {
-            if apply {
-                sys::mkdirp(&bdir)?;
-                std::fs::copy(&state_path, bdir.join("agents-state"))?;
-                sys::write_atomic(root.join("agents"), super::STATE_FILE, fixed.as_bytes())?;
-                println!("priced {n} per-day rows that had no cost: ${usd:.2}");
-            } else {
-                println!("{n} per-day rows without a cost would be priced: ${usd:.2}");
-            }
+        if n == 0 {
+            continue;
+        }
+        if apply {
+            sys::mkdirp(&bdir)?;
+            std::fs::copy(&path, bdir.join(format!("agents-{name}")))?;
+            sys::write_atomic(&adir, name, fixed.as_bytes())?;
+            println!("priced {n} per-day rows that had no cost ({name}): ${usd:.2}");
+        } else {
+            println!("{n} per-day rows without a cost would be priced ({name}): ${usd:.2}");
         }
     }
-    if apply {
+    // days before the oldest one kept (before tracking began, or dropped
+    // by an older default retention): from the logs that are still there
+    let older: Vec<(&super::DayKey, &super::DayRow)> = tr.days.iter().filter(|((d, ..), _)| stored_oldest.as_ref().is_none_or(|o| d < o)).collect();
+    if !older.is_empty() {
+        let (first, last) = (&older[0].0.0, &older[older.len() - 1].0.0);
+        let usd: f64 = older.iter().filter_map(|(_, r)| r.u.cost).sum();
+        if apply {
+            let path = adir.join(super::DAYS_FILE);
+            let mut days = std::fs::read_to_string(&path).map(|t| super::parse_state(&t).days).unwrap_or_default();
+            if path.exists() {
+                sys::mkdirp(&bdir)?;
+                std::fs::copy(&path, bdir.join("agents-days-before-older"))?;
+            }
+            for (k, r) in &older {
+                days.insert((*k).clone(), (*r).clone());
+            }
+            let mut s = String::from("bedside-agents 1\n");
+            super::write_day_rows(&mut s, days.iter());
+            sys::mkdirp(&adir)?;
+            sys::write_atomic(&adir, super::DAYS_FILE, s.as_bytes())?;
+            println!("added {} per-day rows from {first} to {last}, before the oldest kept: ${usd:.2}", older.len());
+        } else {
+            println!("{} per-day rows from {first} to {last} (before the oldest kept) would be added: ${usd:.2}", older.len());
+        }
+    }
+    if days_only {
+        println!("token series left as they are (--days-only)");
+    } else if apply {
         println!("rewrote {rewritten} raw chunks and backfilled {gap_hours} hours without one; originals in {}", bdir.display());
     } else {
         println!("{} raw chunks and {gap_hours} hours without one would be rewritten (dry run: --apply writes, with the daemon stopped)", raw_starts.len());

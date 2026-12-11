@@ -540,8 +540,13 @@ pub struct Opts {
     pub update_ms: u32,         // update_ms: 0 = auto (daemon interval), else ms
     pub proc_per_core: bool,    // proc_per_core: process CPU% of one core (true) or of all cores
     pub rate_skip: u8,          // agent_rate: token kinds the agents' rates count (proto::AGENTS_SKIP_* left out)
+    pub agent_days: u16,        // agent_days: the agents view's custom period in days (0: none; D sets it)
+    pub job_days: u16,          // job_days: the jobs view's custom period in days (0: none; D sets it)
     pub follow_btop: Follow,    // follow_btop: btop's btop.conf and theme decide, live
 }
+
+/// The longest custom period, in days (ten years: the 15m tier's keep).
+pub const MAX_DAYS: u16 = 3650;
 
 /// The token kinds the agents' rates (tokens/min, graphs) count, in the
 /// order `i` cycles them: every kind, then without cached input, ...
@@ -664,6 +669,8 @@ impl Default for Opts {
             update_ms: 0,
             proc_per_core: true,
             rate_skip: 0,
+            agent_days: 0,
+            job_days: 0,
             follow_btop: Follow::Auto,
         }
     }
@@ -810,6 +817,8 @@ pub fn apply_opt(o: &mut Opts, key: &str, val: &str) -> bool {
         "base_10_sizes" => o.base_10_sizes = yes,
         "vim_keys" => o.vim_keys = yes,
         "proc_per_core" => o.proc_per_core = yes,
+        "agent_days" => o.agent_days = val.trim().parse::<u16>().map_or(0, |d| d.min(MAX_DAYS)),
+        "job_days" => o.job_days = val.trim().parse::<u16>().map_or(0, |d| d.min(MAX_DAYS)),
         "agent_rate" => {
             if let Some(sk) = rate_skip_of(val) {
                 o.rate_skip = sk;
@@ -1024,6 +1033,12 @@ pub fn format_toml_auto(o: &Opts, to: &TextOpts, t: &Theme, auto: Option<&Auto>)
     let _ = writeln!(s, "vim_keys = {}", o.vim_keys);
     let _ = writeln!(s, "proc_per_core = {}", o.proc_per_core);
     let _ = writeln!(s, "agent_rate = \"{}\"", rate_kinds(o.rate_skip));
+    if o.agent_days > 0 {
+        let _ = writeln!(s, "agent_days = {}", o.agent_days);
+    }
+    if o.job_days > 0 {
+        let _ = writeln!(s, "job_days = {}", o.job_days);
+    }
     let _ = writeln!(s, "cpu_single_graph = {}", o.single_graph);
     let _ = writeln!(s, "cpu_invert_lower = {}", o.invert_lower);
     let _ = writeln!(s, "cpu_graph_upper = \"{}\"", o.cpu_upper.as_str());
