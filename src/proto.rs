@@ -269,6 +269,11 @@ pub fn decode_result(payload: &[u8]) -> Result<RFrame, Corrupt> {
     let start = r.i64le()?;
     let step = r.u32le()?;
     let nb = r.u32le()?;
+    // no series means no bytes to check `nb` against, and clients loop over
+    // 0..nb: a daemon never sends more than a query may ask for
+    if nb as u64 > MAX_BUCKETS {
+        return Err(Corrupt);
+    }
     let tier = read_str16(&mut r)?.to_string();
     let ns = r.u16le()?;
     let mut series = Vec::with_capacity(ns as usize);
@@ -873,6 +878,72 @@ mod tests {
         let ok = decode_compact(&frame(5, nb)).unwrap();
         assert_eq!(ok.series.len(), 5);
         assert!(ok.series.iter().all(|s| s.b.len() == nb as usize && s.b.iter().all(|b| b.n == 0)));
+    }
+
+    /// Regression: an `R` frame with no series and a bucket count of 4e9 (23
+    /// bytes from a hostile daemon) decoded, and the TUI's history fill and
+    /// the fleet's `on_result` then looped 4e9 times.
+    #[test]
+    fn result_frame_refuses_more_buckets_than_a_query_may_ask_for() {
+        let mut b = Vec::new();
+        b.i64le(0);
+        b.u32le(1);
+        b.u32le(u32::MAX);
+        str16(&mut b, "raw");
+        b.u16le(0);
+        assert!(decode_result(&b).is_err());
+        b[12..16].copy_from_slice(&(MAX_BUCKETS as u32 + 1).to_le_bytes());
+        assert!(decode_result(&b).is_err());
+        b[12..16].copy_from_slice(&(MAX_BUCKETS as u32).to_le_bytes());
+        assert_eq!(decode_result(&b).unwrap().nb as u64, MAX_BUCKETS);
+    }
+
+    /// Fuzz the answer decoders as the chunk fuzzers do: random and mutated
+    /// `R` and `C` payloads never panic, and whatever decodes is consistent
+    /// (every series holds `nb` buckets, `nb` within the query limit), so
+    /// clients may index and loop over it.
+    #[test]
+    fn fuzz_result_decoders() {
+        let mut res = QueryResult::new(&["cpu", "mem.used", "g"], 1000, 1300, 10, "raw");
+        for (i, v) in [(0, 5), (3, -9), (4, 1 << 20), (29, 7)] {
+            res.series[0].aggs[i].add_raw(v);
+            res.series[1].aggs[29 - i].add_raw(v);
+        }
+        let (mut r, mut c) = (Vec::new(), Vec::new());
+        encode_result(&mut r, &res);
+        encode_result_compact(&mut c, &res, None);
+        assert_eq!((r[4], c[4]), (resp::RESULT, resp::COMPACT));
+        let seeds = [r[5..].to_vec(), c[5..].to_vec()];
+        let mut rng = crate::codec::Rng(0xF1EE7);
+        let mut decoded = 0;
+        for i in 0..100_000u32 {
+            let base = &seeds[(i % 2) as usize];
+            let mut p = base.clone();
+            if rng.below(8) == 0 {
+                p = (0..rng.below(64)).map(|_| rng.next() as u8).collect();
+            } else {
+                for _ in 0..1 + rng.below(4) {
+                    let k = rng.below(p.len().max(1) as u64) as usize;
+                    match rng.below(5) {
+                        0 if k < p.len() => p[k] = rng.next() as u8,
+                        // bucket count and series count, the fields that size allocations
+                        1 if p.len() >= 16 => p[12 + rng.below(4) as usize] = rng.next() as u8,
+                        2 if p.len() >= 23 => p[21 + rng.below(2) as usize] = rng.next() as u8,
+                        3 => p.truncate(k),
+                        _ => p.insert(k.min(p.len()), rng.next() as u8),
+                    }
+                }
+            }
+            for ty in [resp::RESULT, resp::COMPACT] {
+                if let Ok(f) = decode_any(ty, &p) {
+                    decoded += 1;
+                    assert!(f.nb as u64 <= MAX_BUCKETS);
+                    assert!(f.series.iter().all(|s| s.b.len() == f.nb as usize));
+                    assert!(f.series.len() as u64 * f.nb as u64 <= MAX_FRAME as u64 / 16);
+                }
+            }
+        }
+        assert!(decoded > 1000, "the mutations should still decode sometimes ({decoded})");
     }
 
     #[test]
