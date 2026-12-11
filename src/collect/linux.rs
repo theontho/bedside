@@ -417,12 +417,13 @@ impl Linux {
                 l.nv_mem.push((None, None));
             }
         }
-        l.rapl = Rapl::new(sys::mono_ns());
+        let now_ns = sys::mono_ns();
+        l.rapl = Rapl::new(now_ns);
         if l.rapl.mode != Mode::None {
             l.add_rapl(reg);
         }
-        l.rescan(reg);
-        l.last_scan = sys::mono_ns();
+        l.rescan(reg, now_ns);
+        l.last_scan = now_ns;
         Ok(l)
     }
 
@@ -569,7 +570,8 @@ impl Linux {
 
     // ------------------------------------------------------------ discovery
 
-    fn rescan(&mut self, reg: &mut Registry) {
+    /// `now_ns` is the timestamp the minute gate in `sample` records.
+    fn rescan(&mut self, reg: &mut Registry, now_ns: u64) {
         self.scan_disks(reg);
         self.scan_nets(reg);
         // hwmon: reopen every file only when a chip came, went or was
@@ -584,7 +586,7 @@ impl Linux {
         self.scan_v3d(reg);
         self.scan_sensors(reg, hw_changed);
         // a missing CPU power helper: one stat per candidate, spawn on change
-        if self.rapl.retry(sys::mono_ns()) {
+        if self.rapl.retry(now_ns) {
             self.add_rapl(reg);
         }
     }
@@ -826,7 +828,7 @@ impl Linux {
         let now_ns = sys::mono_ns();
         let mut pt = self.prof.start();
         if now_ns - self.last_scan >= RESCAN_NS {
-            self.rescan(reg);
+            self.rescan(reg, now_ns);
             self.last_scan = now_ns;
         }
         let dt = if self.prev_ns != 0 { (now_ns - self.prev_ns) as f64 / 1e9 } else { 0.0 };

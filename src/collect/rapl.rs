@@ -202,8 +202,15 @@ impl Rapl {
     }
 
     /// Read through the helper found among `paths`, now or by `retry` later.
-    fn use_helpers(&mut self, paths: Vec<PathBuf>, now_ns: u64) {
+    fn use_helpers(&mut self, mut paths: Vec<PathBuf>, now_ns: u64) {
         self.want_helper = true;
+        // the binary may itself live in /usr/local/bin
+        let mut seen = Vec::new();
+        paths.retain(|p| {
+            let new = !seen.contains(p);
+            seen.push(p.clone());
+            new
+        });
         self.sigs = vec![None; paths.len()];
         self.paths = paths;
         self.next_check_ns = now_ns + RETRY_NS;
@@ -212,12 +219,13 @@ impl Rapl {
         }
     }
 
-    /// Start the first candidate that answers, noting each file's signature.
+    /// Start the first candidate that answers. Every candidate's signature
+    /// is noted first, so a later one left unprobed does not look changed.
     fn spawn_helper(&mut self, now_ns: u64) -> bool {
         use std::os::unix::fs::PermissionsExt;
+        self.sigs = self.paths.iter().map(|p| sig(p)).collect();
         for i in 0..self.paths.len() {
             let p = self.paths[i].clone();
-            self.sigs[i] = sig(&p);
             let executable = std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0);
             if executable && self.try_helper(&p) {
                 self.started_ns = now_ns;
@@ -229,7 +237,8 @@ impl Rapl {
     }
 
     /// While the helper is wanted but not running, look again at most once
-    /// per RETRY_NS: spawn when a candidate file changed since the last
+    /// per RETRY_NS (`now_ns` must be the caller's minute-gate timestamp, so
+    /// the two gates agree): spawn when a candidate file changed since the last
     /// failed try, or when a helper that died is due for a restart. True
     /// when CPU power has just become available.
     pub fn retry(&mut self, now_ns: u64) -> bool {
@@ -465,8 +474,12 @@ mod tests {
                 "#!/bin/sh\necho x >> {d}/count\nread -r line; echo \"2000000 500000 10000000 10000000\"\nread -r line; echo \"2000000 500000 10000000 10000000\"\n"
             ),
         );
+        // a second candidate that is never probed, and a duplicate path (the
+        // binary itself in /usr/local/bin): neither may look "changed"
+        let other = write_script(&dir, "other-rapl", "#!/bin/sh\nexit 1\n");
         let mut r = Rapl::new_inactive();
-        r.use_helpers(vec![script], 0);
+        r.use_helpers(vec![script.clone(), script, other], 0);
+        assert_eq!(r.paths.len(), 2);
         assert_eq!(r.mode, Mode::Helper);
         let _ = r.watts(S);
         let _ = r.watts(2 * S); // dies here
@@ -493,6 +506,33 @@ mod tests {
         assert!(r.retry(420 * S));
         assert_eq!(spawns(&dir), 4);
 
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The collector's minute gate and retry's own share one timestamp, so a
+    /// rescan that comes exactly 60 s (or a little more) after the previous
+    /// one is always a check, however its timing jitters.
+    #[test]
+    fn retry_checks_at_every_minute_rescan() {
+        let dir = scratch("gate");
+        let d = dir.display();
+        let script = write_script(&dir, "fake-rapl", &format!("#!/bin/sh\necho x >> {d}/count\nwhile read -r line; do echo \"- - - -\"; done\n"));
+        let mut r = Rapl::new_inactive();
+        let t0 = 5 * S + 37_000_000;
+        r.use_helpers(vec![script.clone()], t0);
+        assert_eq!(spawns(&dir), 1);
+        // as Linux::sample does: rescan when now - last >= 60 s, with that now
+        let mut last = t0;
+        for (k, late_ns) in [100_000_000u64, 10_000_000, 0, 1, 250_000_000, 0].into_iter().enumerate() {
+            let now = last + RETRY_NS + late_ns;
+            // the file changes before every rescan (chmod: new ctime)
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!r.retry(now));
+            assert_eq!(spawns(&dir), k + 2, "rescan {k} at +{late_ns} ns did not check");
+            last = now;
+        }
         drop(r);
         let _ = std::fs::remove_dir_all(&dir);
     }
