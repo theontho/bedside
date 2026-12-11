@@ -725,6 +725,99 @@ mod tests {
         assert_eq!(clients.len(), 20);
     }
 
+    /// Regression (review of #109): a client being closed after an error
+    /// frame had all its further input drained in one loop, so one that kept
+    /// streaming held the daemon. The drain now takes a bounded turn, and
+    /// the linger deadline ends the connection.
+    #[test]
+    fn a_rejected_client_that_keeps_sending_does_not_hold_the_loop() {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        let (_root, cfg) = auth_daemon("dauthstream", "required");
+        let mut d = test_daemon(&cfg);
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (srv, _) = l.accept().unwrap();
+        srv.set_nonblocking(true).unwrap();
+        // room for a few MiB of unread input, so one turn's bound shows
+        #[cfg(unix)]
+        let fd = {
+            let fd = srv.as_raw_fd();
+            let n: libc::c_int = 4 << 20;
+            // SAFETY: fd is a valid socket; n is a c_int option value.
+            unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&n as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            fd
+        };
+        #[cfg(unix)]
+        let unread = move || {
+            let mut n: libc::c_int = 0;
+            // SAFETY: FIONREAD writes a c_int.
+            unsafe { libc::ioctl(fd, libc::FIONREAD, &mut n) };
+            n as usize
+        };
+        let mut cl = Client::new(proto::Stream::Tcp(srv), true, sys::mono_ns());
+        cl.peer = Some("100.64.0.80".parse().unwrap());
+        cl.admit(d.mode);
+        d.clients.push(cl);
+        // a request before authenticating: E AuthRequired, then closing
+        (&c).write_all(&frame(req::INFO, b"")).unwrap();
+        for _ in 0..200 {
+            d.read_client(0);
+            if d.clients[0].closing {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(d.clients[0].closing);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let s1 = stop.clone();
+        let w = c.try_clone().unwrap();
+        let writer = std::thread::spawn(move || {
+            let junk = vec![0x41u8; 1 << 16];
+            let t = std::time::Instant::now();
+            while !s1.load(Relaxed) && t.elapsed().as_secs() < 3 {
+                if (&w).write_all(&junk).is_err() {
+                    break;
+                }
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // one turn reads at most READS_PER_TURN x 16 KiB of what is waiting
+        #[cfg(unix)]
+        {
+            let before = unread();
+            d.read_client(0);
+            let after = unread();
+            if before > 2 << 20 {
+                assert!(after > 0, "one turn drained all {before} bytes waiting");
+            }
+        }
+        let t0 = std::time::Instant::now();
+        let (mut turns, mut longest) = (0, std::time::Duration::ZERO);
+        while t0.elapsed().as_millis() < 500 && !d.clients[0].dead {
+            let t = std::time::Instant::now();
+            d.read_client(0);
+            longest = longest.max(t.elapsed());
+            turns += 1;
+        }
+        // past the linger deadline the sweep ends it
+        let at = d.clients[0].close_at_ns;
+        sweep_idle(&mut d.clients, at);
+        assert!(d.clients[0].dead);
+        stop.store(true, Relaxed);
+        d.clients.clear();
+        drop(c);
+        writer.join().unwrap();
+        assert!(turns > 10 && longest.as_millis() < 200, "{turns} turns, the longest {longest:?}");
+    }
+
     /// A handshake that never finishes does not hold a slot.
     #[test]
     fn auth_pending_clients_time_out_and_are_evicted_first() {
